@@ -334,38 +334,43 @@ else()
         set (EXTRA_CFLAGS "${EXTRA_CFLAGS} -isysroot ${CMAKE_OSX_SYSROOT} ")
     endif()
 
-    set(TARGET_LIST "--target-list=")
+    set(qemu_targets "")
     if(UNICORN_HAS_X86)
-        set(TARGET_LIST "${TARGET_LIST}x86_64-softmmu, ")
+        list(APPEND qemu_targets x86_64-softmmu)
     endif()
     if(UNICORN_HAS_ARM)
-        set(TARGET_LIST "${TARGET_LIST}arm-softmmu, ")
+        list(APPEND qemu_targets arm-softmmu)
     endif()
     if(UNICORN_HAS_AARCH64)
-        set(TARGET_LIST "${TARGET_LIST}aarch64-softmmu, ")
+        list(APPEND qemu_targets aarch64-softmmu)
     endif()
     if(UNICORN_HAS_M68K)
-        set(TARGET_LIST "${TARGET_LIST}m68k-softmmu, ")
+        list(APPEND qemu_targets m68k-softmmu)
     endif()
     if(UNICORN_HAS_MIPS)
-        set(TARGET_LIST "${TARGET_LIST}mips-softmmu, mipsel-softmmu, mips64-softmmu, mips64el-softmmu, ")
+        list(APPEND qemu_targets mips-softmmu mipsel-softmmu mips64-softmmu mips64el-softmmu)
     endif()
     if(UNICORN_HAS_SPARC)
-        set(TARGET_LIST "${TARGET_LIST}sparc-softmmu, sparc64-softmmu, ")
+        list(APPEND qemu_targets sparc-softmmu sparc64-softmmu)
     endif()
     if(UNICORN_HAS_PPC)
-        set(TARGET_LIST "${TARGET_LIST}ppc-softmmu, ppc64-softmmu, ")
+        list(APPEND qemu_targets ppc-softmmu ppc64-softmmu)
     endif()
     if(UNICORN_HAS_RISCV)
-        set(TARGET_LIST "${TARGET_LIST}riscv32-softmmu, riscv64-softmmu, ")
+        list(APPEND qemu_targets riscv32-softmmu riscv64-softmmu)
     endif()
     if(UNICORN_HAS_S390X)
-        set(TARGET_LIST "${TARGET_LIST}s390x-softmmu, ")
+        list(APPEND qemu_targets s390x-softmmu)
     endif()
-    if (UNICORN_HAS_TRICORE)
-        set (TARGET_LIST "${TARGET_LIST}tricore-softmmu, ")
+    if(UNICORN_HAS_TRICORE)
+        list(APPEND qemu_targets tricore-softmmu)
     endif()
-    set(TARGET_LIST "${TARGET_LIST} ")
+
+    set(TARGET_LIST "--target-list=")
+    foreach(target IN LISTS qemu_targets)
+        string(APPEND TARGET_LIST "${target}, ")
+    endforeach()
+    string(APPEND TARGET_LIST " ")
 
     # GEN config-host.mak & target directories
     # MESSAGE(STATUS "sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/configure
@@ -380,94 +385,35 @@ else()
         ${TARGET_LIST}
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     )
-    execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-        INPUT_FILE ${CMAKE_BINARY_DIR}/config-host.mak
-        OUTPUT_FILE ${CMAKE_BINARY_DIR}/config-host.h
-    )
-    if(UNICORN_HAS_X86)
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/x86_64-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/x86_64-softmmu/config-target.h
+    function(unicorn_generate_config_header stem)
+        set(header "${CMAKE_BINARY_DIR}/${stem}.h")
+        execute_process(
+            COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config"
+            INPUT_FILE "${CMAKE_BINARY_DIR}/${stem}.mak"
+            OUTPUT_FILE "${header}.tmp"
+            RESULT_VARIABLE status
         )
-    endif()
-    if(UNICORN_HAS_ARM)
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/arm-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/arm-softmmu/config-target.h
-        )
-    endif()
-    if(UNICORN_HAS_AARCH64)
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/aarch64-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/aarch64-softmmu/config-target.h
-        )
-    endif()
-    if(UNICORN_HAS_M68K)
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/m68k-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/m68k-softmmu/config-target.h
-        )
-    endif()
-    if(UNICORN_HAS_MIPS)
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/mips-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/mips-softmmu/config-target.h
-        )
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/mipsel-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/mipsel-softmmu/config-target.h
-        )
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/mips64-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/mips64-softmmu/config-target.h
-        )
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/mips64el-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/mips64el-softmmu/config-target.h
-        )
-    endif()
-    if(UNICORN_HAS_SPARC)
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/sparc-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/sparc-softmmu/config-target.h
-        )
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/sparc64-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/sparc64-softmmu/config-target.h
-        )
-    endif()
-    if(UNICORN_HAS_PPC)
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/ppc-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/ppc-softmmu/config-target.h
-        )
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/ppc64-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/ppc64-softmmu/config-target.h
-        )
-    endif()
-    if(UNICORN_HAS_RISCV)
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/riscv32-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/riscv32-softmmu/config-target.h
-        )
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/riscv64-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/riscv64-softmmu/config-target.h
-        )
-    endif()
-    if (UNICORN_HAS_S390X)
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/s390x-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/s390x-softmmu/config-target.h
-        )
-    endif()
-    if (UNICORN_HAS_TRICORE)
-        execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
-            INPUT_FILE ${CMAKE_BINARY_DIR}/tricore-softmmu/config-target.mak
-            OUTPUT_FILE ${CMAKE_BINARY_DIR}/tricore-softmmu/config-target.h
-        )
-    endif()
+        if(NOT status STREQUAL "0")
+            file(REMOVE "${header}.tmp")
+            message(FATAL_ERROR "Failed to generate ${header} (${status})")
+        endif()
+
+        # Preserve the timestamp of an identical header across reconfiguration.
+        if(EXISTS "${header}")
+            file(READ "${header}" previous HEX)
+            file(READ "${header}.tmp" generated HEX)
+            if(previous STREQUAL generated)
+                file(REMOVE "${header}.tmp")
+                return()
+            endif()
+        endif()
+        file(RENAME "${header}.tmp" "${header}")
+    endfunction()
+
+    unicorn_generate_config_header(config-host)
+    foreach(target IN LISTS qemu_targets)
+        unicorn_generate_config_header("${target}/config-target")
+    endforeach()
     add_compile_options(
         ${UNICORN_CFLAGS}
         # QEMU's configure requires wrapping signed arithmetic and shifts.
