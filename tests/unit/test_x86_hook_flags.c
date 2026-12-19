@@ -216,7 +216,51 @@ static void hook_saved_flags(void)
     }
 }
 
+static void replace_and_stop(uc_engine *uc, uint64_t pc, uint32_t size,
+                             void *opaque)
+{
+    uint32_t flags = 0xc47; /* OF, DF, ZF, PF, CF */
+    TEST_CHECK(pc == Code + 3 && size == 3);
+    ++*(unsigned *)opaque;
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+    OK(uc_emu_stop(uc));
+}
+
+static void hook_stopped_flags(void)
+{
+    /* An observer replaces the lazy ADD flags before the second ADD.
+     * Returning through a cached TB must preserve that replacement. */
+    const uint8_t bytes[] = {0x83, 0xc0, 1, 0x83, 0xc3, 1, 0xf4};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook hook;
+        unsigned seen = 0;
+        int pc = modes[m] == UC_MODE_32 ? UC_X86_REG_EIP : UC_X86_REG_RIP;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, bytes, sizeof(bytes)));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, replace_and_stop, &seen,
+                       Code + 3, Code + 3));
+        for (unsigned i = 0; i < 128; ++i) {
+            uint32_t flags, a, b;
+            uint64_t stopped = 0;
+            OK(uc_emu_start(uc, Code, UINT64_MAX, 0, 0));
+            OK(uc_reg_read(uc, pc, &stopped));
+            OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
+            OK(uc_reg_read(uc, UC_X86_REG_EAX, &a));
+            OK(uc_reg_read(uc, UC_X86_REG_EBX, &b));
+            TEST_CHECK(stopped == Code + 3 && seen == i + 1);
+            TEST_CHECK(a == i + 1 && b == 0);
+            TEST_CHECK((flags & 0xcd5) == 0xc45);
+            TEST_MSG("mode=%d run=%u flags=0x%x", modes[m], i, flags);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"observed_memory", observed_memory},
+             {"hook_stopped_flags", hook_stopped_flags},
              {"unmapped_memory", unmapped_memory},
              {"protected_memory", protected_memory},
              {"hook_replaced_flags", hook_replaced_flags},

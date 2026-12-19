@@ -17504,6 +17504,29 @@ static bool relativeBranchIs16Bit(DisasContext *s, CPUX86State *env,
   return dflag == MO_16 && (!CODE64(s) || !IS_INTEL_CPU(env));
 }
 
+/* A code callback sees the current EIP and lazy flags before the
+ * instruction starts. Unlike a fault inside a memory operation, a stop
+ * here needs no recovery from a host PC. Return to dispatch with the
+ * live register state, including any PC written by the callback. */
+static void gen_trace_exit(TCGContext *ctx)
+{
+    const int decr = (int)offsetof(X86CPU, neg.icount_decr.u32) -
+                     (int)offsetof(X86CPU, env);
+    TCGLabel *resume = gen_new_label(ctx);
+    TCGv_i32 request = tcg_temp_new_i32(ctx);
+
+    tcg_gen_ld_i32(ctx, request, ctx->cpu_env, decr);
+    tcg_gen_brcondi_i32(ctx, TCG_COND_GE, request, 0, resume);
+    tcg_temp_free_i32(ctx, request);
+    TCGv_ptr engine = tcg_const_ptr(ctx, ctx->uc);
+    TCGv_i32 zero = tcg_const_i32(ctx, 0);
+    tcg_gen_st8_i32(ctx, zero, engine, offsetof(uc_engine, skip_sync_pc_on_exit));
+    tcg_temp_free_i32(ctx, zero);
+    tcg_temp_free_ptr(ctx, engine);
+    tcg_gen_exit_tb(ctx, NULL, 0);
+    gen_set_label(ctx, resume);
+}
+
 /* convert one instruction. s->base.is_jmp is set if the translation must
    be stopped. Return the next pc value */
 static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
@@ -17550,7 +17573,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         insn_hook = true;
         gen_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, env->uc, pc_start);
 
-        check_exit_request(tcg_ctx);
+        gen_trace_exit(tcg_ctx);
 
         /* A callback may replace both the flags and their lazy operation.
          * Subsequent users must consult the live tag until the next writer. */
