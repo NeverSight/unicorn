@@ -44,6 +44,21 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
     } else if (!code64 && (op & 0xf0) == 0x40) {
         insn->op = op & 8 ? SC_DEC : SC_INC;
         insn->dst = op & 7;
+    } else if (op == 0xa8) {
+        insn->op = SC_TEST_BYTE;
+        insn->wide = false;
+        insn->dst = R_EAX;
+        bytes = 1;
+    } else if (op == 0x0f) {
+        if (n == available) {
+            return -1;
+        }
+        op = code[n++];
+        if (op != 0x84 && op != 0x85) {
+            return 0;
+        }
+        insn->op = op == 0x84 ? SC_JZ : SC_JNZ;
+        bytes = 4;
     } else if (op == 0xeb || op == 0xe9 || op == 0x74 || op == 0x75) {
         insn->op = op == 0x74 ? SC_JZ : op == 0x75 ? SC_JNZ : SC_JMP;
         bytes = op == 0xe9 ? 4 : 1;
@@ -55,7 +70,8 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
         /* Only request a ModR/M byte for an admitted opcode. */
         if (!((op & 0xc5) == 1 || op == 0x81 || op == 0x83 ||
               op == 0x85 || op == 0x89 || op == 0x8b || op == 0xc1 ||
-              op == 0xc7 || op == 0xd1 || op == 0xff)) {
+              op == 0xc7 || op == 0xd1 || op == 0xf6 || op == 0xf7 ||
+              op == 0xff)) {
             return 0;
         }
         if (n == available) {
@@ -102,6 +118,14 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
             insn->op = ext ? SC_ROR : SC_ROL;
             insn->value = 1;
             bytes = op == 0xc1;
+        } else if (op == 0xf7 && !ext) {
+            insn->op = SC_TEST;
+            bytes = 4;
+        } else if (op == 0xf6 && !ext && (rex || rm < 4)) {
+            /* Leave AH..BH to TCG. REX selects the low byte instead. */
+            insn->op = SC_TEST_BYTE;
+            insn->wide = false;
+            bytes = 1;
         } else if (op == 0x85) {
             insn->op = SC_TEST;
         } else if ((op & 0xc5) == 1 || op == 0x89 || op == 0x8b) {
@@ -121,7 +145,7 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
         }
         insn->immediate = true;
         if (bytes == 1) {
-            insn->value = (int8_t)code[n];
+            insn->value = insn->op == SC_TEST_BYTE ? code[n] : (int8_t)code[n];
         } else if (bytes == 4) {
             insn->value = (int32_t)ldl_le_p(code + n);
         } else {
@@ -261,6 +285,10 @@ static inline bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
         env->cc_src = b;
         op = insn->wide ? CC_OP_SUBQ : CC_OP_SUBL;
         break;
+    case SC_TEST_BYTE:
+        result = (uint8_t)(a & b);
+        op = CC_OP_LOGICB;
+        break;
     case SC_OR:
     case SC_AND:
     case SC_TEST:
@@ -307,7 +335,7 @@ static inline bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
     }
     env->cc_op = op;
     env->cc_dst = result & mask;
-    if (insn->op != SC_CMP && insn->op != SC_TEST) {
+    if (insn->op != SC_CMP && insn->op != SC_TEST && insn->op != SC_TEST_BYTE) {
         env->regs[insn->dst] = env->cc_dst;
     }
     return true;
@@ -485,7 +513,7 @@ static bool x86_loop_allowed(CPUX86State *env, const TranslationBlock *tb)
            uc->active_hook_entries == data_hooks && !uc->mapped_mmio_count &&
            !uc->snapshot_level && !uc->stop_request &&
            !cpu->interrupt_request && !cpu_loop_exit_requested(cpu) &&
-           uc->exits[0] - tb->pc >= tb->size &&
+           uc->exits[0] - tb->pc >= tb_code_span(tb) &&
            !((env->hflags ^ tb->flags) & HF_CS64_MASK) &&
            scalar_mode(cpu, env, (tb->flags & HF_CS64_MASK) != 0);
 }
@@ -562,8 +590,51 @@ static bool scalar_writes_carry(const X86ScalarInsn *op)
     return op->op >= SC_ADD && op->op <= SC_XOR;
 }
 
-/* Recognize a complete, single-page countdown loop. The canonical TB owns
- * all source bytes and remains the fallback for every rejected entry. */
+/* A forward zero/nonzero branch over one register operation can use a
+ * conditional move. Only inspect the already resident executable page, and
+ * include every decoded byte in the TB's invalidation coverage. */
+static unsigned scalar_loop_tail(X86ScalarLoop *loop, unsigned n,
+                                 const uint8_t *code, unsigned available,
+                                 bool code64)
+{
+    X86ScalarInsn *branch = &loop->ops[n - 1];
+    X86ScalarOp test = loop->ops[n - 2].op;
+
+    if ((branch->op != SC_JZ && branch->op != SC_JNZ) || !branch->value ||
+        branch->value > TARGET_MAX_INSN_SIZE ||
+        (test != SC_TEST && test != SC_TEST_BYTE && test != SC_CMP)) {
+        return n;
+    }
+    loop->select = n - 1;
+    while (n < X86_LOOP_MAX_INSNS && loop->extent < available) {
+        X86ScalarInsn *op = &loop->ops[n];
+        int size = x86_decode_scalar(code + loop->extent,
+                                     available - loop->extent, code64, op);
+        if (size <= 0) {
+            return 0;
+        }
+        if (n == loop->select + 1 &&
+            (size != branch->value ||
+             !(op->op == SC_MOV || op->op == SC_ADD || op->op == SC_SUB ||
+               op->op == SC_AND || op->op == SC_OR || op->op == SC_XOR ||
+               op->op == SC_INC || op->op == SC_DEC || op->op == SC_ROL ||
+               op->op == SC_ROR))) {
+            return 0;
+        }
+        loop->extent += size;
+        ++n;
+        if (op->op == SC_JNZ) {
+            return n;
+        }
+        if (op->op == SC_JZ || op->op == SC_JMP) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* Recognize a complete, single-page countdown loop. The canonical TB
+ * remains the fallback for every rejected entry. */
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
                    X86ScalarLoop *loop)
 {
@@ -573,7 +644,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     const uint8_t *code;
     X86ScalarInsn *counter, *branch;
 
-    if (n < 3 || n > X86_LOOP_MAX_INSNS || !tb->size || tb->cs_base ||
+    if (n < 2 || n > X86_LOOP_MAX_INSNS || !tb->size || tb->cs_base ||
         (tb->pc & ~TARGET_PAGE_MASK) + tb->size > TARGET_PAGE_SIZE ||
         tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - tb->size ||
         !x86_loop_allowed(env, tb)) {
@@ -592,11 +663,23 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         }
         offset += size;
     }
+    if (offset != tb->size) {
+        return false;
+    }
+    loop->extent = offset;
+    loop->select = 0;
+    n = scalar_loop_tail(
+        loop, n, code, TARGET_PAGE_SIZE - (tb->pc & ~TARGET_PAGE_MASK), code64);
+    if (n < 3 || tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - loop->extent) {
+        return false;
+    }
     loop->body = n - 2;
+    if (loop->select && loop->select + 1 >= loop->body) {
+        return false;
+    }
     counter = &loop->ops[loop->body];
     branch = &loop->ops[n - 1];
-    if (offset != tb->size || branch->op != SC_JNZ ||
-        branch->value + offset != 0 ||
+    if (branch->op != SC_JNZ || branch->value + loop->extent != 0 ||
         !(counter->op == SC_DEC ||
           (counter->op == SC_SUB && counter->immediate &&
            counter->value == 1))) {
@@ -610,6 +693,9 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->access = 0;
     for (unsigned i = 0; i < loop->body; ++i) {
         X86ScalarInsn *op = &loop->ops[i];
+        if (loop->select && i == loop->select) {
+            continue;
+        }
         if (op->op == SC_LOAD || op->op == SC_STORE) {
             if (!scalar_loop_memory(loop, op)) {
                 return false;
@@ -622,15 +708,19 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             return false;
         }
         loop->used |= 1u << op->dst;
-        if (op->op != SC_CMP && op->op != SC_TEST && op->op != SC_STORE) {
+        if (op->op != SC_CMP && op->op != SC_TEST && op->op != SC_TEST_BYTE &&
+            op->op != SC_STORE) {
             loop->written |= 1u << op->dst;
         }
         if (scalar_writes_carry(op)) {
             loop->carry = i;
         }
     }
+    /* A conditional result must not supply the carry for DEC. */
     if ((loop->written & (1u << counter->dst)) ||
-        (counter->op == SC_DEC && loop->carry < 0)) {
+        (counter->op == SC_DEC &&
+         (loop->carry < 0 ||
+          (loop->select && loop->carry <= (int)loop->select + 1)))) {
         return false;
     }
     loop->reads_counter = loop->used & (1u << counter->dst);

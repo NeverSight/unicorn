@@ -346,6 +346,11 @@ struct TranslationBlock {
      * two of such jumps are supported.
      */
     uint16_t jmp_reset_offset[2]; /* offset of original jump target */
+#ifdef TARGET_I386
+    /* Extra source coverage for a guarded loop, in the same guest page.
+     * Keep size/icount unchanged for callbacks and public TB queries. */
+    uint16_t x86_loop_size;
+#endif
 #define TB_JMP_RESET_OFFSET_INVALID 0xffff /* indicates no jump generated */
     uintptr_t jmp_target_arg[2];  /* target address or offset */
 
@@ -378,6 +383,16 @@ struct TranslationBlock {
 static inline uint32_t tb_cflags(const TranslationBlock *tb)
 {
     return tb->cflags;
+}
+
+static inline unsigned tb_code_span(const TranslationBlock *tb)
+{
+#ifdef TARGET_I386
+    if (tb->x86_loop_size) {
+        return tb->x86_loop_size;
+    }
+#endif
+    return tb->size;
 }
 
 /* current cflags for hashing/comparison */

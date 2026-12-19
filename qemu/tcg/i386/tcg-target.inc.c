@@ -517,6 +517,7 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define SHIFT_SAR 7
 
 /* Group 3 opcode extensions for 0xf6, 0xf7.  To be used with OPC_GRP3.  */
+#define EXT3_TEST  0
 #define EXT3_NOT   2
 #define EXT3_NEG   3
 #define EXT3_MUL   4

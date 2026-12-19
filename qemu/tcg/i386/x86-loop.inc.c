@@ -7,9 +7,8 @@
 /* Lower typed operands with the ordinary backend encoders. No guest register
  * number is used as a host register, including for the stack and frame. */
 static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
-                            const TCGReg *regs, bool carry)
+                            const TCGReg *regs, TCGReg dst, bool carry)
 {
-    TCGReg dst = regs[op->dst];
     int w = op->wide ? P_REXW : 0;
     static const int arithmetic[] = {
         [SC_ADD] = ARITH_ADD, [SC_SUB] = ARITH_SUB, [SC_CMP] = ARITH_CMP,
@@ -50,6 +49,7 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
         }
         break;
     case SC_TEST:
+    case SC_TEST_BYTE:
         /* TEST only clears the live carry, already initialized to zero. */
         return;
     case SC_ADD:
@@ -75,6 +75,36 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
     if (carry) {
         tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, TCG_REG_EDX);
     }
+}
+
+/* Evaluate the optional register update in a scratch register, then test
+ * the unmodified inputs. A full-width selection preserves the high half of
+ * a skipped 32-bit destination, even when the guest writes it on one arm. */
+static void tcg_out_loop_select(TCGContext *s, const X86ScalarLoop *loop,
+                                const TCGReg *regs, TCGReg tmp)
+{
+    const X86ScalarInsn *branch = &loop->ops[loop->select];
+    const X86ScalarInsn *test = branch - 1, *op = branch + 1;
+    TCGReg dst = regs[op->dst], lhs = regs[test->dst];
+    int w = test->wide ? P_REXW : 0;
+    int update = branch->op == SC_JZ ? JCC_JNE : JCC_JE;
+
+    tcg_out_mov(s, TCG_TYPE_I64, tmp, dst);
+    tcg_out_loop_op(s, op, regs, tmp, false);
+    if (test->op == SC_CMP) {
+        if (test->immediate) {
+            tgen_arithi(s, ARITH_CMP | w, lhs, test->value, 0);
+        } else {
+            tgen_arithr(s, ARITH_CMP | w, lhs, regs[test->src]);
+        }
+    } else if (test->immediate) {
+        /* For TEST r8,imm8 the zero-extended mask gives the same ZF. */
+        tcg_out_modrm(s, OPC_GRP3_Ev | w, EXT3_TEST, lhs);
+        tcg_out32(s, test->value);
+    } else {
+        tcg_out_modrm(s, OPC_TESTL | w, lhs, regs[test->src]);
+    }
+    tcg_out_modrm(s, OPC_CMOVCC | P_REXW | update, dst, tmp);
 }
 
 /* Form the guest address in the ABI argument registers before borrowing a
@@ -151,6 +181,10 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
             regs[r] = available[assigned++];
         }
     }
+    if (loop.select && assigned == ARRAY_SIZE(available)) {
+        return;
+    }
+    tb->x86_loop_size = loop.extent;
     const X86ScalarInsn *latch = &loop.ops[loop.body];
     TCGReg count = regs[latch->dst];
     TCGType width = latch->wide ? TCG_TYPE_I64 : TCG_TYPE_I32;
@@ -204,8 +238,13 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tcg_out_jxx(s, JCC_JA, spill, 0);
     }
     for (unsigned i = 0; i < loop.body; ++i) {
-        tcg_out_loop_op(s, &loop.ops[i], regs,
-                        !recover && loop.carry == (int)i);
+        if (loop.select == i + 1) {
+            tcg_out_loop_select(s, &loop, regs, available[assigned]);
+            i += 2;
+        } else {
+            tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
+                            !recover && loop.carry == (int)i);
+        }
     }
     /* Leave the last trip to the normal TB. Poll at each back edge even
      * when a timeout or uc_emu_stop arrives after the entry guard. */

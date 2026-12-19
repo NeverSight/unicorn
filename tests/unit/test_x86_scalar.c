@@ -105,6 +105,41 @@ static void differential(bool wide, bool loop)
         uint64_t start = loop ? Code : Code + Page - 1 - (sample % 32);
         size_t n = 0;
         unsigned length = 1 + sample % (loop ? 12 : 53);
+        if (loop && (sample & 4)) {
+            /* Select one register operation from varying flags. Exercise
+             * near and short branches with the same fallthrough length. */
+            switch ((sample >> 3) & 3) {
+            case 0:
+                code[n++] = 0xf6;
+                code[n++] = 0xc3; /* test bl,imm8 */
+                code[n++] = next_value(&seed) >> 24;
+                break;
+            case 1:
+                code[n++] = 0x39;
+                code[n++] = 0xc2; /* cmp edx,eax */
+                break;
+            case 2:
+                code[n++] = 0x85;
+                code[n++] = 0xda; /* test edx,ebx */
+                break;
+            default:
+                code[n++] = 0x83;
+                code[n++] = 0xf8;
+                code[n++] = 1; /* cmp eax,1 */
+                break;
+            }
+            bool near_branch = sample & 32;
+            if (near_branch) {
+                code[n++] = 0x0f;
+            }
+            code[n++] = (near_branch ? 0x84 : 0x74) + (sample & 1);
+            size_t displacement = n;
+            memset(code + n, 0, 4);
+            n += near_branch ? 4 : 1;
+            size_t skipped = append_instruction(code + n, &seed, wide, true);
+            code[displacement] = (uint8_t)skipped;
+            n += skipped;
+        }
         if (loop) {
             /* add eax,-1 provides a carry input even in a loop of INCs. */
             code[n++] = 0x83;
@@ -527,6 +562,61 @@ static void test_extended_index(void)
     free(storage);
 }
 
+static void test_conditional_loop(void)
+{
+    /* test al,0x80 / jz skip / add ebx,edx / add eax,13 / dec ecx / jnz.
+     * Keep the high half of RBX when every 32-bit write is skipped. */
+    uint8_t code[] = {0xa8, 0x80, 0x74, 2,    0x01, 0xd3, 0x83,
+                      0xc0, 13,   0xff, 0xc9, 0x75, 0xf3};
+    uint64_t initial = UINT64_C(0xffffffffff000010);
+    uint32_t d = 7;
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &d));
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t a = 0, n = i == 0 ? 10 : 191;
+        uint64_t b = initial;
+        if (i == 2) {
+            /* Change only the second basic block. */
+            code[4] = 0x29; /* sub ebx,edx */
+            OK(uc_mem_write(uc, Code + 4, code + 4, 1));
+            OK(uc_ctl_remove_cache(uc, Code + 4, Code + 5));
+        }
+        if (i == 3) {
+            code[2] = 0x75; /* jnz skip */
+            OK(uc_mem_write(uc, Code + 2, code + 2, 1));
+            OK(uc_ctl_remove_cache(uc, Code + 2, Code + 3));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_reg_write(uc, UC_X86_REG_RBX, &initial));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        for (unsigned j = 0; j < n; ++j) {
+            if (((a & 0x80) != 0) == (i != 3)) {
+                b = (uint32_t)(i >= 2 ? b - d : b + d);
+            }
+            a += 13;
+        }
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RBX, true) == b);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == a);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+    }
+    /* The public cache query must still expose just the first block. */
+    uc_tb tb;
+    OK(uc_ctl_request_cache(uc, Code, &tb));
+    TEST_CHECK(tb.size == 4 && tb.icount == 2);
+    uint32_t a = 128, n = 30;
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+    OK(uc_emu_start(uc, Code, Code + 6, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 6);
+    TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8c5) == 0x80);
+    OK(uc_close(uc));
+}
+
 static void test_fallback(void)
 {
     /* mov eax,-1 / add eax,1 / adc ebx,0 / mov [rdi],ebx /
@@ -579,6 +669,7 @@ TEST_LIST = {{"scalar32", test_scalar32},
              {"loop_stops", test_loop_stops},
              {"loop_memory_guards", test_loop_memory_guards},
              {"indexed_loop", test_indexed_loop},
+             {"conditional_loop", test_conditional_loop},
              {"extended_index", test_extended_index},
              {"preserve_arithmetic_flags", test_preserve_arithmetic_flags},
              {"rotate_through_carry", test_rotate_through_carry},

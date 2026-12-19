@@ -1622,13 +1622,13 @@ static void build_page_bitmap(struct uc_struct *uc, PageDesc *p)
             /* NOTE: tb_end may be after the end of the page, but
                it is not a problem */
             tb_start = tb->pc & ~TARGET_PAGE_MASK;
-            tb_end = tb_start + tb->size;
+            tb_end = tb_start + tb_code_span(tb);
             if (tb_end > TARGET_PAGE_SIZE) {
                 tb_end = TARGET_PAGE_SIZE;
              }
         } else {
             tb_start = 0;
-            tb_end = ((tb->pc + tb->size) & ~TARGET_PAGE_MASK);
+            tb_end = ((tb->pc + tb_code_span(tb)) & ~TARGET_PAGE_MASK);
         }
         qemu_bitmap_set(p->code_bitmap, tb_start, tb_end - tb_start);
     }
@@ -1805,7 +1805,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tb->trace_vcpu_dstate = *cpu->trace_dstate;
     tcg_ctx->tb_cflags = cflags;
  tb_overflow:
-
+#ifdef TARGET_I386
+    tb->x86_loop_size = 0;
+#endif
     tcg_func_start(tcg_ctx);
 
     tcg_ctx->cpu = env_cpu(env);
@@ -1886,7 +1888,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     }
 
     /* check next page if needed */
-    virt_page2 = (pc + tb->size - 1) & TARGET_PAGE_MASK;
+    virt_page2 = (pc + tb_code_span(tb) - 1) & TARGET_PAGE_MASK;
     phys_page2 = -1;
     if ((pc & TARGET_PAGE_MASK) != virt_page2) {
         phys_page2 = get_page_addr_code(env, virt_page2);
@@ -1951,7 +1953,7 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
         /* Invalidation at exit_pc - 1 is conservative. A terminating branch
          * ending exactly there has no embedded halt and remains valid. Never
          * apply this exception to code writes or explicit cache removal. */
-        if (exit_pc && tb->size && tb->pc + tb->size == exit_pc &&
+        if (exit_pc && tb->size && tb->pc + tb_code_span(tb) == exit_pc &&
             !(tb_cflags(tb) & CF_UC_EXIT)) {
             continue;
         }
@@ -1961,10 +1963,10 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
             /* NOTE: tb_end may be after the end of the page, but
                it is not a problem */
             tb_start = tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK);
-            tb_end = tb_start + tb->size;
+            tb_end = tb_start + tb_code_span(tb);
         } else {
             tb_start = tb->page_addr[1];
-            tb_end = tb_start + ((tb->pc + tb->size) & ~TARGET_PAGE_MASK);
+            tb_end = tb_start + ((tb->pc + tb_code_span(tb)) & ~TARGET_PAGE_MASK);
         }
         // Unicorn: We may indeed generate a TB without any instruction which breaks qemu assumption.
         if ( (!(tb_end <= start || tb_start >= end)) || (tb_start == tb_end) ) {

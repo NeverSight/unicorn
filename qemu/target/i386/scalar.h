@@ -2,11 +2,11 @@
 #ifndef I386_SCALAR_H
 #define I386_SCALAR_H
 
-/* Plain scalar instructions admitted for one pass through cold code. */
+/* Typed scalar operations shared by first-pass execution and loop planning. */
 typedef enum X86ScalarOp {
     SC_INVALID, SC_MOV, SC_LOAD, SC_STORE,
     /* Operations from SC_ADD through SC_ROR can update arithmetic flags. */
-    SC_ADD, SC_SUB, SC_CMP, SC_TEST, SC_OR, SC_AND, SC_XOR, SC_INC, SC_DEC,
+    SC_ADD, SC_SUB, SC_CMP, SC_TEST, SC_TEST_BYTE, SC_OR, SC_AND, SC_XOR, SC_INC, SC_DEC,
     SC_ROL, SC_ROR,
     SC_JMP, SC_JZ, SC_JNZ
 } X86ScalarOp;

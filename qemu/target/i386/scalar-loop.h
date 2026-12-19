@@ -20,6 +20,8 @@ enum X86LoopAccess {
 typedef struct X86ScalarLoop {
     X86ScalarInsn ops[X86_LOOP_MAX_INSNS];
     unsigned body;
+    unsigned select; /* index of a forward Jcc, or zero for a linear body */
+    unsigned extent;
     unsigned used;
     unsigned written;
     int carry;
