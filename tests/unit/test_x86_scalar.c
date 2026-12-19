@@ -1866,8 +1866,9 @@ static void record_access(uc_engine *uc, uc_mem_type type, uint64_t addr,
 }
 
 static void run_observed(uc_mode mode, struct trace_log *log, bool force_tcg,
-                         unsigned arithmetic, bool step)
+                         unsigned arithmetic, size_t count)
 {
+    bool step = count == 1;
     /* ADD EDX,1 / MOV EAX,[EDI] / ADD EAX,EDX / MOV [EDI],EAX /
      * ROL EAX,1 / ADC EDX,0. ADC forces a transition back to TCG. */
     uint8_t bytes[] = {0x83, 0xc2, 1, 0x8b, 7, 1, 0xd0, 0x89,
@@ -1925,7 +1926,7 @@ static void run_observed(uc_mode mode, struct trace_log *log, bool force_tcg,
         uc_assert_err(expected, err);
     } else {
         uc_assert_err(expected,
-                      uc_emu_start(uc, Code, Code + sizeof(bytes), 0, 0));
+                      uc_emu_start(uc, Code, Code + sizeof(bytes), 0, count));
     }
     record_event(uc, log, 0, 0, 0, 0);
     OK(uc_mem_read(uc, ptr, &log->word, sizeof(log->word)));
@@ -1991,15 +1992,16 @@ static void test_observed_forward_branches(void)
     }
 }
 
-static void compare_observed_prefix(unsigned arithmetic, bool step)
+static void compare_observed_prefix(unsigned arithmetic, size_t count)
 {
     const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
     for (unsigned m = 0; m < 2; ++m) {
         for (unsigned a = 0; a < TraceCount; ++a) {
             struct trace_log log[2] = {{0}};
             log[0].action = log[1].action = a;
-            run_observed(modes[m], &log[0], false, arithmetic, step);
-            run_observed(modes[m], &log[1], true, arithmetic, step);
+            run_observed(modes[m], &log[0], false, arithmetic, count);
+            run_observed(modes[m], &log[1], true, arithmetic,
+                         count == 1 ? 1 : 0);
             TEST_CHECK(log[0].count == log[1].count);
             TEST_MSG("mode=%d op=%x action=%u", modes[m], arithmetic, a);
             TEST_CHECK(log[0].word == log[1].word);
@@ -2018,14 +2020,14 @@ static void compare_observed_prefix(unsigned arithmetic, bool step)
 
 static void test_observed_prefix(void)
 {
-    compare_observed_prefix(0, false);
+    compare_observed_prefix(0, 0);
 }
 
 static void test_observed_arithmetic(void)
 {
     const unsigned binary[] = {1, 9, 0x21, 0x29, 0x31};
     for (unsigned i = 0; i < sizeof(binary) / sizeof(binary[0]); ++i) {
-        compare_observed_prefix(binary[i], false);
+        compare_observed_prefix(binary[i], 0);
     }
 }
 
@@ -2033,11 +2035,22 @@ static void test_observed_steps(void)
 {
     const unsigned binary[] = {0, 1, 9, 0x21, 0x29, 0x31};
     for (unsigned i = 0; i < sizeof(binary) / sizeof(binary[0]); ++i) {
-        compare_observed_prefix(binary[i], true);
+        compare_observed_prefix(binary[i], 1);
+    }
+}
+
+static void test_observed_budget(void)
+{
+    /* Compare the exact six-instruction budget against the ordinary
+     * exit address, including all fault and stop points in the trace. */
+    const unsigned binary[] = {0, 1, 9, 0x21, 0x29, 0x31};
+    for (unsigned i = 0; i < sizeof(binary) / sizeof(binary[0]); ++i) {
+        compare_observed_prefix(binary[i], 6);
     }
 }
 
 TEST_LIST = {{"observed_prefix", test_observed_prefix},
+             {"observed_budget", test_observed_budget},
              {"observed_steps", test_observed_steps},
              {"observed_arithmetic", test_observed_arithmetic},
              {"observed_fetch", test_observed_fetch},

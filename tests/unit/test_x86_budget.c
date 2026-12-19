@@ -311,6 +311,46 @@ static void test_counted_probes(void)
     }
 }
 
+static void redirect_access(uc_engine *uc, uc_mem_type type, uint64_t addr,
+                            int size, int64_t value, void *opaque)
+{
+    struct budget_probe *p = opaque;
+    TEST_CHECK(type == UC_MEM_READ && addr == Data && size == 4);
+    redirect_probe(uc, Code + 2, 2, p);
+}
+
+static void test_counted_memory_redirect(void)
+{
+    /* INC EAX / MOV ECX,[EDI] / INC EBX / INC EBX. The read hook
+     * redirects to INC ESI without changing the remaining allowance. */
+    const uint8_t code[] = {0xff, 0xc0, 0x8b, 7, 0xff, 0xc3, 0xff, 0xc3};
+    const uint8_t other[] = {0xff, 0xc6, 0xff, 0xc6, 0xf4};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned a = WritePC; a <= BatchPC2; ++a) {
+            struct budget_probe p = {.action = a};
+            uint32_t ptr = Data;
+            uc_engine *uc;
+            uc_hook h;
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+            OK(uc_mem_write(uc, Code, code, sizeof(code)));
+            OK(uc_mem_write(uc, Code + 16, other, sizeof(other)));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+            OK(uc_hook_add(uc, &h, UC_HOOK_MEM_READ, redirect_access, &p, 1, 0));
+            OK(uc_emu_start(uc, Code, Code + 8, 0, 3));
+            TEST_CHECK(p.calls == 1);
+            TEST_MSG("mode %d action %u", modes[m], a);
+            check_reg(uc, UC_X86_REG_EIP, Code + 18);
+            check_reg(uc, UC_X86_REG_EAX, 1);
+            check_reg(uc, UC_X86_REG_EBX, 0);
+            check_reg(uc, UC_X86_REG_ESI, 1);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 struct step_events {
     unsigned blocks, instructions;
     uint64_t pc;
@@ -963,6 +1003,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"observed_step", test_observed_step},
              {"counted_blocks", test_counted_blocks},
              {"counted_probes", test_counted_probes},
+             {"counted_memory_redirect", test_counted_memory_redirect},
              {"nested_step", test_nested_step},
              {"cached_trace_changes", test_cached_trace_changes},
              {"traced_slices", test_traced_slices},
