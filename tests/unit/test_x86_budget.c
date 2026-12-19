@@ -156,6 +156,81 @@ static void test_callback_transition(void)
     OK(uc_close(uc));
 }
 
+struct block_budget {
+    unsigned calls, last;
+    bool stop, redirect, nest;
+};
+
+static void budget_block(uc_engine *uc, uint64_t pc, uint32_t size, void *data)
+{
+    struct block_budget *s = data;
+    TEST_CHECK(pc == Code);
+    if (s->calls) {
+        TEST_CHECK(s->last == 6);
+    }
+    ++s->calls;
+    s->last = size;
+    if (s->calls == 2) {
+        if (s->stop) {
+            OK(uc_emu_stop(uc));
+        } else if (s->redirect) {
+            uint32_t dest = Code + 16;
+            OK(uc_reg_write(uc, UC_X86_REG_EIP, &dest));
+        } else if (s->nest) {
+            OK(uc_emu_start(uc, Code + 16, Code + 18, 0, 0));
+        }
+    }
+}
+
+static void test_counted_blocks(void)
+{
+    /* INC EAX / DEC ECX / JNZ start, plus an independent INC EDX. */
+    const uint8_t code[] = {0xff, 0xc0, 0xff, 0xc9, 0x75, 0xfa};
+    const uint8_t other[] = {0xff, 0xc2};
+    const unsigned counts[] = {2, 387, 4, 1, 3, 8, 6, 17, 18, 2, 13, 15};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook h;
+        struct block_budget s;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_mem_write(uc, Code + 16, other, sizeof(other)));
+        OK(uc_hook_add(uc, &h, UC_HOOK_BLOCK, budget_block, &s, Code, Code));
+        for (unsigned i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+            uint32_t zero = 0, loops = 200, n = counts[i];
+            s = (struct block_budget){0};
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &loops));
+            OK(uc_emu_start(uc, Code, Code + 6, 0, n));
+            check_reg(uc, UC_X86_REG_EIP, Code + 2 * (n % 3));
+            check_reg(uc, UC_X86_REG_EAX, (n + 2) / 3);
+            check_reg(uc, UC_X86_REG_ECX, loops - (n + 1) / 3);
+            TEST_CHECK(s.calls == (n + 2) / 3);
+            TEST_MSG("budget %u, callbacks %u", n, s.calls);
+            TEST_CHECK(s.last == 2 * (1 + (n - 1) % 3));
+            TEST_MSG("budget %u, final block size %u", n, s.last);
+        }
+        for (unsigned action = 0; action < 3; ++action) {
+            uint32_t zero = 0, loops = 8;
+            s = (struct block_budget){.stop = action == 0,
+                                      .redirect = action == 1,
+                                      .nest = action == 2};
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_EDX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &loops));
+            OK(uc_emu_start(uc, Code, Code + 6, 0, 4));
+            TEST_CHECK(s.calls == 2);
+            check_reg(uc, UC_X86_REG_EIP, s.stop ? Code :
+                      s.redirect ? Code + 18 : Code + 2);
+            check_reg(uc, UC_X86_REG_EAX, s.nest ? 2 : 1);
+            check_reg(uc, UC_X86_REG_EDX, s.stop ? 0 : 1);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 struct step_events {
     unsigned blocks, instructions;
     uint64_t pc;
@@ -806,6 +881,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"repeated_exit", test_repeated_exit},
              {"callback_transition", test_callback_transition},
              {"observed_step", test_observed_step},
+             {"counted_blocks", test_counted_blocks},
              {"nested_step", test_nested_step},
              {"cached_trace_changes", test_cached_trace_changes},
              {"traced_slices", test_traced_slices},
