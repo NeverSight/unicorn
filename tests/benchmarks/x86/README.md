@@ -27,6 +27,9 @@ the run order, and compare medians from multiple runs.
 | ascending | Add and XOR using an increasing index compared with a live register bound |
 | cold-jumps | First execution of cold-branches with a callback at each executed instruction |
 | short-observed | Repeat short-memory with the same six observers as observed-memory |
+| cold-hook, short-hook | Run cold-memory or short-memory with a page-bounded read and write observer |
+| short-traced | Repeat short-program with one callback per instruction |
+| slice-stop | Repeat short-observed with an open-ended exit and stop in the callback before an extra INC. Check the stop events separately from executed instructions |
 | memory, wide-memory | Read, update and write a single word in RAM |
 | stream | Update a circular 16 KiB buffer with scaled indexing |
 | calls | Direct call, register save and restore, arithmetic and return |

@@ -59,6 +59,10 @@ enum workload {
     ascending,
     short_observed,
     cold_jumps,
+    cold_hook,
+    short_hook,
+    short_traced,
+    slice_stop,
     workload_count
 };
 
@@ -70,16 +74,19 @@ static const char *const names[] = {
     "cold-mixed",   "mixed",         "byte-table",   "short-program",
     "vector",       "string-copy",   "string-fill",  "short-memory",
     "pointer-chase", "block-traced", "observed-memory", "cold-traced",
-    "cold-observed", "ascending", "short-observed", "cold-jumps"};
+    "cold-observed", "ascending", "short-observed", "cold-jumps",
+    "cold-hook", "short-hook", "short-traced", "slice-stop"};
 
 static bool repeated_start(enum workload w)
 {
-    return w == short_program || w == short_memory || w == short_observed;
+    return w == short_program || w == short_memory || w == short_observed ||
+           w == short_hook || w == short_traced || w == slice_stop;
 }
 
 static bool combined_hooks(enum workload w)
 {
-    return w == observed_memory || w == cold_observed || w == short_observed;
+    return w == observed_memory || w == cold_observed || w == short_observed ||
+           w == slice_stop;
 }
 
 static void check(uc_err err)
@@ -106,6 +113,21 @@ static void trace(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
     (void)pc;
     (void)size;
     (*(uint64_t *)opaque)++;
+}
+
+struct stop_trace {
+    uint64_t end;
+    uint64_t count;
+};
+
+static void stop_at_end(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
+{
+    struct stop_trace *s = opaque;
+    (void)size;
+    ++s->count;
+    if (pc == s->end) {
+        check(uc_emu_stop(uc));
+    }
 }
 
 static void observe(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
@@ -224,7 +246,8 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         0x75, 0xf4, 0xeb, 5, 0x52, 0x01, 0xd0, 0x5a, 0xc3};
     bool memory = w == memory_loop || w == wide_memory || w == cold_memory ||
                   w == distant_hook || w == local_hook || w == step_memory ||
-                  w == short_memory || combined_hooks(w);
+                  w == short_memory || w == short_hook || w == cold_hook ||
+                  combined_hooks(w);
     bool repeated = repeated_start(w);
     bool forward_jumps = w == cold_branches || w == cold_jumps;
     const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
@@ -445,9 +468,11 @@ static void run(uc_mode mode, enum workload w)
     }
     const bool cold = w == cold_linear || w == cold_branches ||
                       w == cold_memory || w == cold_mixed ||
-                      w == cold_traced || w == cold_observed || w == cold_jumps;
+                      w == cold_traced || w == cold_observed || w == cold_jumps ||
+                      w == cold_hook;
     const bool observe_all = combined_hooks(w);
-    const bool trace_code = w == traced || w == cold_traced || w == cold_jumps;
+    const bool trace_code = w == traced || w == cold_traced || w == cold_jumps ||
+                            w == short_traced;
     const bool wide = w == wide_integer || w == wide_memory;
     const bool step = w == single_step || w == step_memory;
     const bool long_mode = mode == UC_MODE_64;
@@ -469,13 +494,21 @@ static void run(uc_mode mode, enum workload w)
     uint64_t events = 0, reads = 0, writes = 0, faults = 0;
     build(&p, w, loops, cold, wide, long_mode);
     uint64_t end = code_base + p.length;
+    struct stop_trace stop = {end, 0};
+    if (w == slice_stop) {
+        /* A callback must stop before this INC can execute. */
+        p.code[p.length++] = 0xff;
+        p.code[p.length++] = 0xc0;
+        p.code[p.length++] = 0xf4;
+    }
     check(uc_open(UC_ARCH_X86, mode, &uc));
     check(uc_mem_map(uc, code_base, (p.length / page_size + 1) * page_size,
                      UC_PROT_ALL));
     check(uc_mem_write(uc, code_base, p.code, p.length));
     check(uc_mem_map(uc, data_base, data_size, UC_PROT_READ | UC_PROT_WRITE));
     write_reg(uc, UC_X86_REG_EDI, data_base, false);
-    if (w == distant_hook || w == local_hook) {
+    if (w == distant_hook || w == local_hook || w == cold_hook ||
+        w == short_hook) {
         uint64_t watched = data_base + (w == distant_hook ? page_size : 0);
         check(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
                           observe, &events, watched, watched + page_size - 1));
@@ -483,7 +516,11 @@ static void run(uc_mode mode, enum workload w)
         int kind = trace_code ? UC_HOOK_CODE : UC_HOOK_BLOCK;
         check(uc_hook_add(uc, &hook, kind, trace, &events, 1, 0));
     } else if (observe_all) {
-        check(uc_hook_add(uc, &hook, UC_HOOK_CODE, trace, &events, 1, 0));
+        if (w == slice_stop) {
+            check(uc_hook_add(uc, &hook, UC_HOOK_CODE, stop_at_end, &stop, 1, 0));
+        } else {
+            check(uc_hook_add(uc, &hook, UC_HOOK_CODE, trace, &events, 1, 0));
+        }
         check(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, observe, &reads, 1, 0));
         check(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, observe, &writes, 1, 0));
         check(uc_hook_add(uc, &hook, UC_HOOK_MEM_INVALID, unexpected_access,
@@ -508,12 +545,13 @@ static void run(uc_mode mode, enum workload w)
             put_le(data, w == wide_memory ? a : 17, 8);
         }
         check(uc_mem_write(uc, data_base, data, sizeof(data)));
-        events = reads = writes = 0;
+        events = reads = writes = stop.count = 0;
         uint64_t cpu_start = now(CLOCK_THREAD_CPUTIME_ID);
         uint64_t start = now(CLOCK_MONOTONIC);
         if (repeated) {
             for (unsigned i = 0; i < remaining; ++i) {
-                check(uc_emu_start(uc, code_base, end, 0, 0));
+                check(uc_emu_start(uc, code_base,
+                                   w == slice_stop ? UINT64_MAX : end, 0, 0));
             }
         } else if (step) {
             uint64_t pc = code_base;
@@ -563,11 +601,14 @@ static void run(uc_mode mode, enum workload w)
     }
     check(uc_mem_read(uc, data_base, data, sizeof(data)));
     verify("ram mismatch", memcmp(data, p.expected, sizeof(data)) != 0, 0);
-    verify("callbacks", events,
-           trace_code || observe_all ? p.instructions
-           : w == local_hook         ? 2 * loops
-           : w == block_traced       ? loops
-                                     : 0);
+    if (w == slice_stop) {
+        verify("callbacks including stops", stop.count, p.instructions + loops);
+    } else {
+        verify("callbacks", events,
+               trace_code || observe_all ? p.instructions :
+               w == local_hook || w == cold_hook || w == short_hook ? 2 * loops :
+               w == block_traced ? loops : 0);
+    }
     verify("reads", reads, observe_all ? loops : 0);
     verify("writes", writes, observe_all ? loops : 0);
     verify("faults", faults, 0);
