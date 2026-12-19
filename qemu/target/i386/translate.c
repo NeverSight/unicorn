@@ -164,7 +164,6 @@ typedef struct DisasContext {
     int vex_v;  /* vex vvvv register, without 1's complement.  */
     int ss32;   /* 32 bit stack segment */
     CCOp cc_op;  /* current CC operation */
-    CCOp last_cc_op;  /* Unicorn: last CC operation. Save this to see if cc_op has changed */
     bool cc_op_dirty;
 #ifdef TARGET_X86_64
     bool x86_64_hregs;
@@ -8250,14 +8249,6 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     }
     if (mmx_write_reg >= 0)
         gen_mmx_set_x87_exp(s, mmx_write_reg);
-}
-
-// Unicorn: sync EFLAGS on demand
-static void sync_eflags(DisasContext *s, TCGContext *tcg_ctx)
-{
-    gen_update_cc_op(s);
-    gen_helper_read_eflags(tcg_ctx, s->T0, tcg_ctx->cpu_env);
-    tcg_gen_st_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, eflags));
 }
 
 typedef enum VEXOpmaskDecodeResult {
@@ -17549,12 +17540,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     // Unicorn: callback might need to access to EFLAGS,
     // or want to stop emulation immediately
     if (HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_CODE, pc_start)) {
-        if (s->last_cc_op != s->cc_op || s->cc_op_dirty) {
-            sync_eflags(s, tcg_ctx);
-            s->last_cc_op = s->cc_op;
-        }
-
-        // Sync PC in advance
+        /* Publish the lazy operation for register reads and snapshots.
+         * A hook that never reads flags need not compute or pack them. */
+        gen_update_cc_op(s);
         gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
 
         // save the last operand
