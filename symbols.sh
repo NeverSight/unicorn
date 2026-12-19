@@ -1779,7 +1779,6 @@ cpu_x86_get_descr_debug \
 do_cpu_init \
 do_cpu_sipi \
 x86_cpu_exec_enter \
-x86_cpu_exec_exit \
 x86_ldub_phys \
 x86_lduw_phys \
 x86_ldl_phys \

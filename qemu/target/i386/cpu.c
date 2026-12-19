@@ -5346,7 +5346,8 @@ static void x86_cpu_common_class_init(struct uc_struct *uc, CPUClass *oc, void *
     cc->get_phys_page_attrs_debug = x86_cpu_get_phys_page_attrs_debug;
     cc->debug_excp_handler = breakpoint_handler;
     cc->cpu_exec_enter = x86_cpu_exec_enter;
-    cc->cpu_exec_exit = x86_cpu_exec_exit;
+    /* EFLAGS reads and context accessors already use the lazy CCs and
+     * direction flag. Leave them live across execution boundaries. */
     cc->tcg_initialize = tcg_x86_init;
     cc->tlb_fill_cpu = x86_cpu_tlb_fill;
 }

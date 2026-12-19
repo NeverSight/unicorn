@@ -172,6 +172,44 @@ static void save_on_write(uc_engine *uc, uc_mem_type type, uint64_t address,
     save_flags(uc, pc, size, opaque);
 }
 
+static void flags_between_runs(void)
+{
+    /* STD / ADD AL,1 / PUSHF / POP BX or EBX or RBX / ADC DX or EDX,0 /
+     * LODSB. Save before reading any flags, overwrite them, then verify
+     * both the register API and the instructions consuming lazy flags. */
+    const uint8_t code[] = {0xfd, 0x04, 1, 0x9c, 0x5b, 0x83, 0xd2, 0, 0xac};
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < sizeof(modes) / sizeof(modes[0]); ++m) {
+        uc_engine *uc;
+        uc_context *ctx;
+        uint32_t a = 0xff, si = Data + 4, sp = Data + Page, flags = 2, dx = 0;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_context_alloc(uc, &ctx));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &dx));
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &si));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &sp));
+        OK(uc_emu_start(uc, Code, Code + 3, 0, 0));
+        OK(uc_context_save(uc, ctx));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_context_reg_read(ctx, UC_X86_REG_EFLAGS, &flags));
+        TEST_CHECK((flags & 0xcd5) == 0x455);
+        OK(uc_context_restore(uc, ctx));
+        OK(uc_emu_start(uc, Code + 3, Code + sizeof(code), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EBX, &flags));
+        OK(uc_reg_read(uc, UC_X86_REG_EDX, &dx));
+        OK(uc_reg_read(uc, UC_X86_REG_ESI, &si));
+        TEST_CHECK((flags & 0xcd5) == 0x455);
+        TEST_CHECK(dx == 1);
+        TEST_CHECK(si == Data + 3);
+        OK(uc_context_free(ctx));
+        OK(uc_close(uc));
+    }
+}
+
 static void hook_saved_flags(void)
 {
     /* STD / ADD AL,1 / MOV [EDI],AL / CLD / LODSB. Save at the store,
@@ -265,4 +303,5 @@ TEST_LIST = {{"observed_memory", observed_memory},
              {"protected_memory", protected_memory},
              {"hook_replaced_flags", hook_replaced_flags},
              {"hook_saved_flags", hook_saved_flags},
+             {"flags_between_runs", flags_between_runs},
              {NULL, NULL}};
