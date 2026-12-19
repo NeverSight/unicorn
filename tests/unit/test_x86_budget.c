@@ -580,6 +580,52 @@ static void test_nested_step(void)
     }
 }
 
+struct recursion {
+    unsigned calls;
+    unsigned rejected;
+};
+
+static void run_nested(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
+{
+    struct recursion *r = opaque;
+    ++r->calls;
+    uc_err err = uc_emu_start(uc, Code, 0, 0, 2);
+    if (err == UC_ERR_RESOURCE) {
+        ++r->rejected;
+        /* The failed start must leave the in-flight instruction alone. */
+        check_reg(uc, UC_X86_REG_EIP, pc);
+    } else {
+        OK(err);
+        check_reg(uc, UC_X86_REG_EIP, Code + 4);
+    }
+}
+
+static void test_nested_limit(void)
+{
+    /* inc eax / inc ebx / int3. Stop each level by count alone. */
+    const uint8_t code[] = {0xff, 0xc0, 0xff, 0xc3, 0xcc};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook hook;
+        struct recursion r = {0};
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, run_nested, &r, Code, Code));
+        OK(uc_emu_start(uc, Code, 0, 0, 2));
+        TEST_CHECK(r.rejected == 1 && r.calls > 1);
+        check_reg(uc, UC_X86_REG_EIP, Code + 4);
+        check_reg(uc, UC_X86_REG_EAX, r.calls);
+        check_reg(uc, UC_X86_REG_EBX, r.calls);
+        OK(uc_hook_del(uc, hook));
+        OK(uc_emu_start(uc, Code, 0, 0, 1));
+        check_reg(uc, UC_X86_REG_EAX, r.calls + 1);
+        check_reg(uc, UC_X86_REG_EBX, r.calls);
+        OK(uc_close(uc));
+    }
+}
+
 static void test_page_tail_and_fault(void)
 {
     /* inc eax / mov ecx,[rdi] */
@@ -1140,6 +1186,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"opcode_stop", test_opcode_stop},
              {"counted_memory_redirect", test_counted_memory_redirect},
              {"nested_step", test_nested_step},
+             {"nested_limit", test_nested_limit},
              {"cached_trace_changes", test_cached_trace_changes},
              {"traced_slices", test_traced_slices},
              {"cached_opcode_changes", test_cached_opcode_changes},

@@ -1300,39 +1300,62 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
     return UC_ERR_OK;
 }
 
-UNICORN_EXPORT
-uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
-                    uint64_t timeout, size_t count)
+static inline void reset_run(uc_engine *uc)
 {
-    uc_err err;
-
-    /* A failed nested start must not reset the suspended run. */
-    if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
-        return UC_ERR_RESOURCE;
-    }
-
-    /* Restore the outer x86 budget when returning from a callback. */
-    size_t saved_count = uc->emu_count;
-    size_t saved_counter = uc->emu_counter;
-    // reset the counter
     uc->emu_counter = 0;
     uc->invalid_error = UC_ERR_OK;
     uc->emulation_done = false;
     uc->size_recur_mem = 0;
     uc->timed_out = false;
+}
 
-    // Avoid nested uc_emu_start saves wrong jit states.
-    if (uc->nested_level == 0) {
-        UC_INIT(uc);
+static inline uc_err take_run_error(uc_engine *uc)
+{
+    uc_err err = uc->invalid_error;
+    uc->invalid_error = UC_ERR_OK;
+    return err;
+}
+
+/* Only a callback can suspend another run. Keep the outer x86
+ * instruction budget live across both normal and failed nested starts. */
+static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
+                                        uint64_t until, uint64_t timeout,
+                                        size_t count)
+{
+    if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
+        return UC_ERR_RESOURCE;
     }
+    size_t saved_count = uc->emu_count;
+    size_t saved_counter = uc->emu_counter;
+    reset_run(uc);
+    ++uc->nested_level;
+    uc_err err = start_vm(uc, begin, until, timeout, count);
+    --uc->nested_level;
+    if (timeout && err == UC_ERR_OK) {
+        qemu_thread_join(&uc->timer);
+    }
+    if (uc->arch == UC_ARCH_X86) {
+        uc->emu_count = saved_count;
+        uc->emu_counter = saved_counter;
+    }
+    return err ? err : take_run_error(uc);
+}
 
-    // Advance the nested levels. We must decrease the level count by one when
-    // we return from uc_emu_start.
-    uc->nested_level++;
+UNICORN_EXPORT
+uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+                    uint64_t timeout, size_t count)
+{
+    if (unlikely(uc->nested_level)) {
+        return start_nested(uc, begin, until, timeout, count);
+    }
+    reset_run(uc);
+    UC_INIT(uc);
+    uc->nested_level = 1;
+    uc_err err = UC_ERR_OK;
 
 #ifdef UNICORN_HAS_X86
     bool resident = false;
-    if (count <= 1 && !timeout && uc->nested_level == 1 && x86_block_budget(uc) &&
+    if (count <= 1 && !timeout && x86_block_budget(uc) &&
         !uc->use_exits && !uc->snapshot_level && !uc->count_hook &&
         !uc->mapped_mmio_count) {
         uint64_t pc = uc->mode == UC_MODE_32 ? READ_DWORD(begin) : begin;
@@ -1352,47 +1375,18 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 #endif
     {
         err = start_vm(uc, begin, until, timeout, count);
-        if (err != UC_ERR_OK) {
-            uc->nested_level--;
-            if (!uc->nested_level) {
-                uc->emulation_done = true;
-                restore_jit_state(uc);
-            }
-            return err;
-        }
     }
 
-    uc->nested_level--;
-
-    // emulation is done if and only if we exit the outer uc_emu_start
-    // or we may lost uc_emu_stop
-    if (uc->nested_level == 0) {
-        uc->emulation_done = true;
-
-        // remove hooks to delete
-        // make sure we delete all hooks at the first level.
-        if (uc->hooks_to_del.head) {
-            clear_deleted_hooks(uc);
-        }
-
-        restore_jit_state(uc);
+    uc->nested_level = 0;
+    uc->emulation_done = true;
+    if (uc->hooks_to_del.head) {
+        clear_deleted_hooks(uc);
     }
-
-    if (timeout) {
-        // wait for the timer to finish
+    restore_jit_state(uc);
+    if (timeout && err == UC_ERR_OK) {
         qemu_thread_join(&uc->timer);
     }
-
-    if (uc->nested_level && uc->arch == UC_ARCH_X86) {
-        uc->emu_count = saved_count;
-        uc->emu_counter = saved_counter;
-    }
-
-    // We may be in a nested uc_emu_start and thus clear invalid_error
-    // once we are done.
-    err = uc->invalid_error;
-    uc->invalid_error = 0;
-    return err;
+    return err ? err : take_run_error(uc);
 }
 
 UNICORN_EXPORT
