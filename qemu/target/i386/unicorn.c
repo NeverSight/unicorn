@@ -349,61 +349,11 @@ static inline const X86GprView *gpr_view(int mode, unsigned regid)
                ? view : NULL;
 }
 
-DEFAULT_VISIBILITY
-uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
-                size_t *size)
+static QEMU_NOINLINE uc_err
+x86_read_special(CPUX86State *env, int mode, unsigned regid,
+                 void *value, size_t *size)
 {
-    CPUX86State *env = _env;
     uc_err ret = UC_ERR_ARG;
-
-    /* PC reads dominate external stepping. Share each width across modes
-     * and preserve the checked size contract of uc_reg_read2. */
-#ifdef TARGET_X86_64
-    if (regid == UC_X86_REG_RIP && mode == UC_MODE_64) {
-        CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->eip;
-        return ret;
-    }
-#endif
-    if (regid == UC_X86_REG_EIP || regid == UC_X86_REG_IP) {
-        if (mode != UC_MODE_16 && mode != UC_MODE_32 && mode != UC_MODE_64) {
-            return UC_ERR_ARG;
-        }
-        if (regid == UC_X86_REG_EIP) {
-            CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = (uint32_t)env->eip;
-        } else {
-            CHECK_REG_TYPE(uint16_t);
-            *(uint16_t *)value = (uint16_t)env->eip;
-        }
-        return ret;
-    }
-
-    const X86GprView *view = gpr_view(mode, regid);
-    if (view) {
-        target_ulong reg = env->regs[view->index];
-        switch (view->bytes) {
-        case 1:
-            CHECK_REG_TYPE(uint8_t);
-            *(uint8_t *)value = view->high ? READ_BYTE_H(reg) : READ_BYTE_L(reg);
-            break;
-        case 2:
-            CHECK_REG_TYPE(uint16_t);
-            stw_he_p(value, reg);
-            break;
-        case 4:
-            CHECK_REG_TYPE(uint32_t);
-            stl_he_p(value, reg);
-            break;
-        case 8:
-            CHECK_REG_TYPE(uint64_t);
-            stq_he_p(value, reg);
-            break;
-        default:
-            g_assert_not_reached();
-        }
-        return ret;
-    }
 
     switch (regid) {
     default:
@@ -636,14 +586,6 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             CHECK_REG_TYPE(int32_t);
             *(int32_t *)value = env->dr[regid - UC_X86_REG_DR0];
             break;
-        case UC_X86_REG_FLAGS:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = cpu_compute_eflags(env);
-            break;
-        case UC_X86_REG_EFLAGS:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = cpu_compute_eflags(env);
-            break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(int16_t);
             *(int16_t *)value = (uint16_t)env->segs[R_CS].selector;
@@ -755,18 +697,6 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         case UC_X86_REG_DR7:
             CHECK_REG_TYPE(int64_t);
             *(int64_t *)value = env->dr[regid - UC_X86_REG_DR0];
-            break;
-        case UC_X86_REG_FLAGS:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = cpu_compute_eflags(env);
-            break;
-        case UC_X86_REG_EFLAGS:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = cpu_compute_eflags(env);
-            break;
-        case UC_X86_REG_RFLAGS:
-            CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = cpu_compute_eflags(env);
             break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(int16_t);
@@ -956,45 +886,90 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
 }
 
 DEFAULT_VISIBILITY
-uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
-                 size_t *size, int *setpc)
+uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
+                size_t *size)
 {
     CPUX86State *env = _env;
     uc_err ret = UC_ERR_ARG;
 
+    /* PC reads dominate external stepping. Share each width across modes
+     * and preserve the checked size contract of uc_reg_read2. */
+#ifdef TARGET_X86_64
+    if (regid == UC_X86_REG_RIP && mode == UC_MODE_64) {
+        CHECK_REG_TYPE(uint64_t);
+        *(uint64_t *)value = env->eip;
+        return ret;
+    }
+#endif
+    if (regid == UC_X86_REG_EIP || regid == UC_X86_REG_IP) {
+        if (mode != UC_MODE_16 && mode != UC_MODE_32 && mode != UC_MODE_64) {
+            return UC_ERR_ARG;
+        }
+        if (regid == UC_X86_REG_EIP) {
+            CHECK_REG_TYPE(uint32_t);
+            *(uint32_t *)value = (uint32_t)env->eip;
+        } else {
+            CHECK_REG_TYPE(uint16_t);
+            *(uint16_t *)value = (uint16_t)env->eip;
+        }
+        return ret;
+    }
+
     const X86GprView *view = gpr_view(mode, regid);
     if (view) {
-        target_ulong *reg = &env->regs[view->index];
+        target_ulong reg = env->regs[view->index];
         switch (view->bytes) {
         case 1:
             CHECK_REG_TYPE(uint8_t);
-            if (view->high) {
-                WRITE_BYTE_H(*reg, *(const uint8_t *)value);
-            } else {
-                WRITE_BYTE_L(*reg, *(const uint8_t *)value);
-            }
+            *(uint8_t *)value = view->high ? READ_BYTE_H(reg) : READ_BYTE_L(reg);
             break;
         case 2:
             CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(*reg, lduw_he_p(value));
+            stw_he_p(value, reg);
             break;
         case 4:
             CHECK_REG_TYPE(uint32_t);
-            if (mode == UC_MODE_64) {
-                WRITE_DWORD(*reg, (uint32_t)ldl_he_p(value));
-            } else {
-                *reg = (uint32_t)ldl_he_p(value);
-            }
+            stl_he_p(value, reg);
             break;
         case 8:
             CHECK_REG_TYPE(uint64_t);
-            *reg = ldq_he_p(value);
+            stq_he_p(value, reg);
             break;
         default:
             g_assert_not_reached();
         }
         return ret;
     }
+
+    switch (regid) {
+    case UC_X86_REG_FLAGS:
+        CHECK_REG_TYPE(uint16_t);
+        stw_he_p(value, cpu_compute_eflags(env));
+        return ret;
+    case UC_X86_REG_EFLAGS:
+        CHECK_REG_TYPE(uint32_t);
+        stl_he_p(value, cpu_compute_eflags(env));
+        return ret;
+#ifdef TARGET_X86_64
+    case UC_X86_REG_RFLAGS:
+        if (mode == UC_MODE_64) {
+            CHECK_REG_TYPE(uint64_t);
+            stq_he_p(value, cpu_compute_eflags(env));
+            return ret;
+        }
+        break;
+#endif
+    default:
+        break;
+    }
+    return x86_read_special(env, mode, regid, value, size);
+}
+
+static QEMU_NOINLINE uc_err
+x86_write_special(CPUX86State *env, int mode, unsigned regid,
+                  const void *value, size_t *size, int *setpc)
+{
+    uc_err ret = UC_ERR_ARG;
 
     switch (regid) {
     default:
@@ -1223,14 +1198,6 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             CHECK_REG_TYPE(uint32_t);
             env->dr[regid - UC_X86_REG_DR0] = *(uint32_t *)value;
             break;
-        case UC_X86_REG_FLAGS:
-            CHECK_REG_TYPE(uint16_t);
-            cpu_load_eflags(env, *(uint16_t *)value, -1);
-            break;
-        case UC_X86_REG_EFLAGS:
-            CHECK_REG_TYPE(uint32_t);
-            cpu_load_eflags(env, *(uint32_t *)value, -1);
-            break;
         case UC_X86_REG_EIP:
             CHECK_REG_TYPE(uint32_t);
             env->eip = *(uint32_t *)value;
@@ -1396,18 +1363,6 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         case UC_X86_REG_DR7:
             CHECK_REG_TYPE(uint64_t);
             env->dr[regid - UC_X86_REG_DR0] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_FLAGS:
-            CHECK_REG_TYPE(uint16_t);
-            cpu_load_eflags(env, *(uint16_t *)value, -1);
-            break;
-        case UC_X86_REG_EFLAGS:
-            CHECK_REG_TYPE(uint32_t);
-            cpu_load_eflags(env, *(uint32_t *)value, -1);
-            break;
-        case UC_X86_REG_RFLAGS:
-            CHECK_REG_TYPE(uint64_t);
-            cpu_load_eflags(env, *(uint64_t *)value, -1);
             break;
         case UC_X86_REG_RIP:
             CHECK_REG_TYPE(uint64_t);
@@ -1628,6 +1583,71 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
 
     CHECK_RET_DEPRECATE(ret, regid);
     return ret;
+}
+
+DEFAULT_VISIBILITY
+uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+                 size_t *size, int *setpc)
+{
+    CPUX86State *env = _env;
+    uc_err ret = UC_ERR_ARG;
+
+    const X86GprView *view = gpr_view(mode, regid);
+    if (view) {
+        target_ulong *reg = &env->regs[view->index];
+        switch (view->bytes) {
+        case 1:
+            CHECK_REG_TYPE(uint8_t);
+            if (view->high) {
+                WRITE_BYTE_H(*reg, *(const uint8_t *)value);
+            } else {
+                WRITE_BYTE_L(*reg, *(const uint8_t *)value);
+            }
+            break;
+        case 2:
+            CHECK_REG_TYPE(uint16_t);
+            WRITE_WORD(*reg, lduw_he_p(value));
+            break;
+        case 4:
+            CHECK_REG_TYPE(uint32_t);
+            if (mode == UC_MODE_64) {
+                WRITE_DWORD(*reg, (uint32_t)ldl_he_p(value));
+            } else {
+                *reg = (uint32_t)ldl_he_p(value);
+            }
+            break;
+        case 8:
+            CHECK_REG_TYPE(uint64_t);
+            *reg = ldq_he_p(value);
+            break;
+        default:
+            g_assert_not_reached();
+        }
+        return ret;
+    }
+
+    switch (regid) {
+    case UC_X86_REG_FLAGS:
+        CHECK_REG_TYPE(uint16_t);
+        cpu_load_eflags(env, lduw_he_p(value), -1);
+        return ret;
+    case UC_X86_REG_EFLAGS:
+        CHECK_REG_TYPE(uint32_t);
+        cpu_load_eflags(env, ldl_he_p(value), -1);
+        return ret;
+#ifdef TARGET_X86_64
+    case UC_X86_REG_RFLAGS:
+        if (mode == UC_MODE_64) {
+            CHECK_REG_TYPE(uint64_t);
+            cpu_load_eflags(env, ldq_he_p(value), -1);
+            return ret;
+        }
+        break;
+#endif
+    default:
+        break;
+    }
+    return x86_write_special(env, mode, regid, value, size, setpc);
 }
 
 static bool x86_stop_interrupt(struct uc_struct *uc, int intno)

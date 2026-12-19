@@ -172,6 +172,41 @@ static void save_on_write(uc_engine *uc, uc_mem_type type, uint64_t address,
     save_flags(uc, pc, size, opaque);
 }
 
+static void flags_api_widths(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const int regs[] = {UC_X86_REG_FLAGS, UC_X86_REG_EFLAGS, UC_X86_REG_RFLAGS};
+    uint16_t word = 0x457;
+    uint32_t dword = 0x40047;
+    uint64_t qword = UINT64_C(0x200457);
+    const void *values[] = {&word, &dword, &qword};
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        for (unsigned r = 0; r < (m == 2 ? 3 : 2); ++r) {
+            uint8_t buf[sizeof(uint64_t) + 2];
+            size_t width = 2u << r;
+            size_t size = width - 1;
+            memset(buf, 0x5a, sizeof(buf));
+            uc_assert_err(UC_ERR_OVERFLOW,
+                          uc_reg_write2(uc, regs[r], values[r], &size));
+            uc_assert_err(UC_ERR_OVERFLOW,
+                          uc_reg_read2(uc, regs[r], buf + 1, &size));
+            TEST_CHECK(buf[1] == 0x5a);
+            size = sizeof(uint64_t);
+            OK(uc_reg_write2(uc, regs[r], values[r], &size));
+            TEST_CHECK(size == width);
+            size = sizeof(uint64_t);
+            OK(uc_reg_read2(uc, regs[r], buf + 1, &size));
+            TEST_CHECK(size == width);
+            TEST_CHECK(buf[0] == 0x5a && buf[width + 1] == 0x5a);
+            TEST_CHECK(memcmp(buf + 1, values[r], width) == 0);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void flags_between_runs(void)
 {
     /* STD / ADD AL,1 / PUSHF / POP BX or EBX or RBX / ADC DX or EDX,0 /
@@ -304,4 +339,5 @@ TEST_LIST = {{"observed_memory", observed_memory},
              {"hook_replaced_flags", hook_replaced_flags},
              {"hook_saved_flags", hook_saved_flags},
              {"flags_between_runs", flags_between_runs},
+             {"flags_api_widths", flags_api_widths},
              {NULL, NULL}};
