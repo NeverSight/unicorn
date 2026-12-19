@@ -1,0 +1,242 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Exercise the same scalar programs with and without instrumentation.
+ */
+#include "unicorn_test.h"
+
+enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
+
+static uint64_t read_reg(uc_engine *uc, int reg, bool wide)
+{
+    if (wide) {
+        uint64_t value = 0;
+        OK(uc_reg_read(uc, reg, &value));
+        return value;
+    }
+    uint32_t value = 0;
+    OK(uc_reg_read(uc, reg, &value));
+    return value;
+}
+
+static void unreachable_block(uc_engine *uc, uint64_t pc, uint32_t size,
+                              void *opaque)
+{
+    TEST_CHECK(false);
+}
+
+static uint32_t next_value(uint32_t *state)
+{
+    *state = *state * 1664525u + 1013904223u;
+    return *state;
+}
+
+static size_t append_instruction(uint8_t *out, uint32_t *state, bool wide)
+{
+    static const uint8_t binary[] = {0x01, 0x03, 0x09, 0x0b, 0x21,
+                                     0x23, 0x29, 0x2b, 0x31, 0x33,
+                                     0x39, 0x3b, 0x85, 0x89, 0x8b};
+    static const uint8_t groups[] = {0, 1, 4, 5, 6, 7};
+    uint32_t bits = next_value(state) >> 8;
+    unsigned reg = bits & 7;
+    size_t n = 0;
+    if (wide && (bits & 0x40))
+        out[n++] = 0x40 | ((bits >> 8) & 15);
+    switch ((bits >> 12) % 6) {
+    case 0:
+    case 1:
+        out[n++] = binary[(bits >> 16) % sizeof(binary)];
+        out[n++] = 0xc0 | (bits & 63);
+        break;
+    case 2:
+        out[n++] = 0x83;
+        out[n++] = 0xc0 | (groups[(bits >> 16) % sizeof(groups)] << 3) | reg;
+        out[n++] = bits >> 16;
+        break;
+    case 3:
+        out[n++] = 0xc1;
+        out[n++] = 0xc0 | (bits & 15);
+        out[n++] = bits >> 16;
+        break;
+    case 4:
+        out[n++] = 0xff;
+        out[n++] = 0xc0 | (bits & 15);
+        break;
+    default:
+        out[n++] = 0x81;
+        out[n++] = 0xc0 | (groups[(bits >> 16) % sizeof(groups)] << 3) | reg;
+        for (unsigned i = 0; i < 4; i++)
+            out[n++] = next_value(state) >> 24;
+        break;
+    }
+    return n;
+}
+
+static void differential(bool wide)
+{
+    const int regs32[] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX,
+                          UC_X86_REG_EBX, UC_X86_REG_ESP, UC_X86_REG_EBP,
+                          UC_X86_REG_ESI, UC_X86_REG_EDI};
+    const int regs64[] = {
+        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+        UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
+        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+    const int *regs = wide ? regs64 : regs32;
+    int pc = wide ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+    unsigned nr = wide ? RegisterCount : RegisterCount / 2;
+    uint32_t seed = 314159;
+    uc_engine *cpu[2];
+    uc_hook hook;
+    for (unsigned i = 0; i < 2; i++) {
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &cpu[i]));
+        OK(uc_mem_map(cpu[i], Code, 2 * Page, UC_PROT_ALL));
+    }
+    /* An out-of-range observer keeps the second engine on the translator. */
+    OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
+                   Data));
+    for (unsigned sample = 0; sample < 256; ++sample) {
+        uint8_t code[512];
+        uint64_t start = Code + Page - 1 - (sample % 32);
+        size_t n = 0;
+        unsigned length = 1 + sample % 53;
+        for (unsigned i = 0; i < length; ++i)
+            n += append_instruction(code + n, &seed, wide);
+        for (unsigned r = 0; r < nr; ++r) {
+            uint64_t high = next_value(&seed);
+            uint32_t low = next_value(&seed);
+            uint64_t full = (high << 32) | low;
+            for (unsigned i = 0; i < 2; i++) {
+                if (wide) {
+                    OK(uc_reg_write(cpu[i], regs[r], &full));
+                } else {
+                    OK(uc_reg_write(cpu[i], regs[r], &low));
+                }
+            }
+        }
+        uint32_t flags = (next_value(&seed) & 0x8d5) | 2;
+        size_t limit = sample % 3 == 0 ? 1 : sample % 3 == 1 ? length / 2 : 0;
+        for (unsigned i = 0; i < 2; i++) {
+            OK(uc_reg_write(cpu[i], UC_X86_REG_EFLAGS, &flags));
+            OK(uc_ctl_flush_tb(cpu[i]));
+            OK(uc_mem_write(cpu[i], start, code, n));
+            OK(uc_emu_start(cpu[i], start, start + n, 0, limit));
+        }
+        for (unsigned r = 0; r < nr + 2; ++r) {
+            int reg = r < nr ? regs[r] : r == nr ? pc : UC_X86_REG_EFLAGS;
+            uint64_t a = read_reg(cpu[0], reg, wide && r <= nr);
+            uint64_t b = read_reg(cpu[1], reg, wide && r <= nr);
+            TEST_CHECK(a == b);
+            TEST_MSG("sample %u, reg %d, got %llx and %llx", sample, reg,
+                     (unsigned long long)a, (unsigned long long)b);
+        }
+    }
+    OK(uc_close(cpu[0]));
+    OK(uc_close(cpu[1]));
+}
+
+static void test_scalar32(void)
+{
+    differential(false);
+}
+
+static void test_scalar64(void)
+{
+    differential(true);
+}
+
+static void test_preserve_arithmetic_flags(void)
+{
+    /* The ADD yields zero with AF, ZF, PF and CF set. ROL only replaces
+     * CF and OF, both clear for a zero input. */
+    const uint8_t code[] = {0xb8, 0xff, 0xff, 0xff, 0xff, 0x83,
+                            0xc0, 1,    0xc1, 0xc0, 1};
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    for (unsigned i = 0; i < 2; ++i) {
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, i ? 3 : 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == 0);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x54);
+    }
+    OK(uc_close(uc));
+}
+
+static void test_rotate_through_carry(void)
+{
+    /* mov eax,-1 / add eax,1 / rcl byte [rdi],1 */
+    const uint8_t code[] = {0xb8, 0xff, 0xff, 0xff, 0xff,
+                            0x83, 0xc0, 1,    0xd0, 0x17};
+    uc_engine *uc;
+    uint64_t ptr = Data;
+    uint8_t byte = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    uc_assert_err(UC_ERR_WRITE_PROT,
+                  uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 8);
+    TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x55);
+    OK(uc_mem_read(uc, Data, &byte, sizeof(byte)));
+    TEST_CHECK(byte == 0);
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x54);
+    OK(uc_mem_read(uc, Data, &byte, sizeof(byte)));
+    TEST_CHECK(byte == 1);
+    OK(uc_close(uc));
+}
+
+static void test_fallback(void)
+{
+    /* mov eax,-1 / add eax,1 / adc ebx,0 / mov [rdi],ebx /
+     * mov ecx,[rdi] / ud2. ADC consumes carry on entry to the translator. */
+    const uint8_t code[] = {0xb8, 0xff, 0xff, 0xff, 0xff, 0x83, 0xc0, 1,   0x83,
+                            0xd3, 0,    0x89, 0x1f, 0x8b, 0x0f, 0x0f, 0x0b};
+    uc_engine *uc;
+    uint64_t ptr = Data;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    OK(uc_emu_start(uc, Code, 0, 0, 5));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 1);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 15);
+    uc_assert_err(UC_ERR_INSN_INVALID, uc_emu_start(uc, Code, 0, 0, 6));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 15);
+    OK(uc_close(uc));
+}
+
+static void test_fetch_boundaries(void)
+{
+    const uint8_t code[] = {0xff, 0xc0, 0x48, 0xb9, 1, 2, 3, 4, 5, 6, 7, 8};
+    uint64_t start = Code + Page - 5;
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_EXEC));
+    OK(uc_mem_map(uc, Code + Page, Page, UC_PROT_READ));
+    OK(uc_mem_write(uc, start, code, sizeof(code)));
+    OK(uc_emu_start(uc, start, 0, 0, 1));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == start + 2);
+    uc_assert_err(UC_ERR_FETCH_PROT, uc_emu_start(uc, start, 0, 0, 2));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == start + 2);
+    OK(uc_mem_protect(uc, Code + Page, Page, UC_PROT_EXEC));
+    OK(uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) ==
+               UINT64_C(0x0807060504030201));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 3);
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"scalar32", test_scalar32},
+             {"scalar64", test_scalar64},
+             {"preserve_arithmetic_flags", test_preserve_arithmetic_flags},
+             {"rotate_through_carry", test_rotate_through_carry},
+             {"fallback", test_fallback},
+             {"fetch_boundaries", test_fetch_boundaries},
+             {NULL, NULL}};

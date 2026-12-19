@@ -866,52 +866,6 @@ static void gen_op_update_neg_cc(DisasContext *s)
     tcg_gen_movi_tl(tcg_ctx, s->cc_srcT, 0);
 }
 
-/* compute all eflags to cc_src */
-static void gen_compute_eflags(DisasContext *s)
-{
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv zero, dst, src1, src2;
-    int live, dead;
-
-    if (s->cc_op == CC_OP_EFLAGS) {
-        return;
-    }
-    if (s->cc_op == CC_OP_CLR) {
-        tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_cc_src, CC_Z | CC_P);
-        set_cc_op(s, CC_OP_EFLAGS);
-        return;
-    }
-
-    zero = NULL;
-    dst = tcg_ctx->cpu_cc_dst;
-    src1 = tcg_ctx->cpu_cc_src;
-    src2 = tcg_ctx->cpu_cc_src2;
-
-    /* Take care to not read values that are not live.  */
-    live = cc_op_live[s->cc_op] & ~USES_CC_SRCT;
-    dead = live ^ (USES_CC_DST | USES_CC_SRC | USES_CC_SRC2);
-    if (dead) {
-        zero = tcg_const_tl(tcg_ctx, 0);
-        if (dead & USES_CC_DST) {
-            dst = zero;
-        }
-        if (dead & USES_CC_SRC) {
-            src1 = zero;
-        }
-        if (dead & USES_CC_SRC2) {
-            src2 = zero;
-        }
-    }
-
-    gen_helper_cc_compute_all(tcg_ctx, tcg_ctx->cpu_cc_src, dst, src1, src2, tcg_ctx->cpu_cc_op);
-    set_cc_op(s, CC_OP_EFLAGS);
-    gen_update_cc_op(s);
-
-    if (dead) {
-        tcg_temp_free(tcg_ctx, zero);
-    }
-}
-
 /* Compute all EFLAGS into REG without changing the lazy-flag state.  This is
    used for conditional evaluation, which may be followed by a faulting store
    and therefore must not commit the current instruction's flag state. */
@@ -962,6 +916,17 @@ static void gen_mov_eflags(DisasContext *s, TCGv reg)
     }
     if (zero != NULL) {
         tcg_temp_free(tcg_ctx, zero);
+    }
+}
+
+/* Use the translator's current CC operation, which may not yet have
+ * reached env->cc_op. A rotate must preserve all unrelated status bits. */
+static void gen_compute_eflags(DisasContext *s)
+{
+    if (s->cc_op != CC_OP_EFLAGS) {
+        gen_mov_eflags(s, s->uc->tcg_ctx->cpu_cc_src);
+        set_cc_op(s, CC_OP_EFLAGS);
+        gen_update_cc_op(s);
     }
 }
 
@@ -2032,15 +1997,19 @@ static void gen_rotc_rm_T1(DisasContext *s, MemOp ot, int op1,
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
-    gen_compute_eflags(s);
-    // assert(s->cc_op == CC_OP_EFLAGS);
-
-    /* load */
-    if (op1 == OR_TMP0)
+    /* The helpers use CC_SRC as an input and output. Keep the original
+     * lazy operands visible until a faulting memory write has committed. */
+    bool save_src = op1 == OR_TMP0 && (cc_op_live[s->cc_op] & USES_CC_SRC);
+    if (op1 == OR_TMP0) {
         gen_op_ld_v(s, ot, s->T0, s->A0);
-    else
+        if (save_src) {
+            tcg_gen_mov_tl(tcg_ctx, s->tmp4, tcg_ctx->cpu_cc_src);
+        }
+    } else {
         gen_op_mov_v_reg(s, ot, s->T0, op1);
-    
+    }
+    gen_mov_eflags(s, tcg_ctx->cpu_cc_src);
+
     if (is_right) {
         switch (ot) {
         case MO_8:
@@ -2080,8 +2049,15 @@ static void gen_rotc_rm_T1(DisasContext *s, MemOp ot, int op1,
             tcg_abort();
         }
     }
-    /* store */
+    if (save_src) {
+        tcg_gen_mov_tl(tcg_ctx, s->T1, tcg_ctx->cpu_cc_src);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src, s->tmp4);
+    }
     gen_op_st_rm_T0_A0(s, ot, op1);
+    if (save_src) {
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src, s->T1);
+    }
+    set_cc_op(s, CC_OP_EFLAGS);
 }
 
 /* XXX: add faster immediate case */
@@ -17557,8 +17533,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
         check_exit_request(tcg_ctx);
 
-        // Unicorn: Previous hook might change eflags to any state, let's sync it
-        gen_compute_eflags(s);
+        /* A callback may replace both the flags and their lazy operation.
+         * Subsequent users must consult the live tag until the next writer. */
+        set_cc_op(s, CC_OP_DYNAMIC);
     }
 
     s->override = -1;
