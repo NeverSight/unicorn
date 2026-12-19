@@ -257,33 +257,55 @@ static inline void scalar_transfer(CPUX86State *env, const X86ScalarInsn *insn,
     }
 }
 
-/* The regular TLB is the sole authority for access permissions and slow
- * paths. Never bypass a write trap, observer, device or split access. */
-static bool scalar_memory(CPUX86State *env, const X86ScalarInsn *insn,
-                          bool code64, bool probe)
+static unsigned scalar_memory_access(const X86ScalarInsn *op)
+{
+    switch (op->op) {
+    case SC_LOAD8:
+    case SC_LOAD16:
+    case SC_LOAD:
+    case SC_ALU_LOAD:
+        return X86_LOOP_READ;
+    case SC_STORE:
+        return X86_LOOP_WRITE;
+    case SC_ALU_STORE:
+        return X86_LOOP_READ | X86_LOOP_WRITE;
+    default:
+        return 0;
+    }
+}
+
+/* The regular TLB is the authority for permissions and slow paths.
+ * Resolve both halves of a read-modify-write before changing flags or
+ * memory. Never complete an access partially and then retry it in TCG. */
+static inline void *scalar_memory_ptr(CPUX86State *env,
+                                      const X86ScalarInsn *insn,
+                                      bool code64, bool probe)
 {
     target_ulong addr = scalar_address(env, insn, code64);
     unsigned width = scalar_memory_width(insn);
-    bool load = insn->op != SC_STORE;
-    void *p;
+    unsigned access = scalar_memory_access(insn);
 
     if ((addr & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - width) {
-        return false;
+        return NULL;
     }
+    uintptr_t ptr = scalar_resident_ram(env, addr, access);
+    if (ptr || !probe) {
+        return (void *)ptr;
+    }
+
     int mmu = cpu_mmu_index(env, false);
-    MMUAccessType access = load ? MMU_DATA_LOAD : MMU_DATA_STORE;
-    p = scalar_cached_ptr(env, addr, mmu, access);
-    if (!p) {
-        if (!probe) {
-            return false;
-        }
-        p = tlb_vaddr_to_host(env, addr, access, mmu);
-        if (!p) {
-            return false;
+    void *src = NULL;
+    if (access & X86_LOOP_READ) {
+        src = tlb_vaddr_to_host(env, addr, MMU_DATA_LOAD, mmu);
+        if (!src) {
+            return NULL;
         }
     }
-    scalar_transfer(env, insn, p);
-    return true;
+    if (access & X86_LOOP_WRITE) {
+        void *dst = tlb_vaddr_to_host(env, addr, MMU_DATA_STORE, mmu);
+        return (!src || src == dst) ? dst : NULL;
+    }
+    return src;
 }
 
 /* All entries share TCG's lazy flag representation. Only execution
@@ -309,7 +331,23 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
     bool dead = run == SCALAR_DEAD_FLAGS;
     bool cached_block = dead || run == SCALAR_SHORT;
 
-    switch (insn->op) {
+    X86ScalarOp kind = insn->op;
+    if (kind == SC_ALU_LOAD || kind == SC_ALU_STORE) {
+        if (!cached_block) {
+            resident = scalar_memory_ptr(env, insn, code64, run == SCALAR_PREFIX);
+            if (!resident) {
+                return false;
+            }
+        }
+        b = insn->wide ? ldq_le_p(resident) : ldl_le_p(resident);
+        if (kind == SC_ALU_STORE) {
+            target_ulong reg = a;
+            a = b;
+            b = reg;
+        }
+        kind = insn->arithmetic;
+    }
+    switch (kind) {
     case SC_LEA:
         env->regs[insn->dst] = scalar_address(env, insn, code64) & mask;
         return true;
@@ -317,11 +355,14 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
     case SC_LOAD16:
     case SC_LOAD:
     case SC_STORE:
-        if (cached_block) {
-            scalar_transfer(env, insn, resident);
-            return true;
+        if (!cached_block) {
+            resident = scalar_memory_ptr(env, insn, code64, run == SCALAR_PREFIX);
+            if (!resident) {
+                return false;
+            }
         }
-        return scalar_memory(env, insn, code64, run == SCALAR_PREFIX);
+        scalar_transfer(env, insn, resident);
+        return true;
     case SC_MOV:
         env->regs[insn->dst] = b & mask;
         return true;
@@ -364,8 +405,7 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
     case SC_AND:
     case SC_TEST:
     case SC_XOR:
-        result = insn->op == SC_OR ? a | b :
-                 insn->op == SC_XOR ? a ^ b : a & b;
+        result = kind == SC_OR ? a | b : kind == SC_XOR ? a ^ b : a & b;
         op = insn->wide ? CC_OP_LOGICQ : CC_OP_LOGICL;
         break;
     case SC_IMUL:
@@ -465,7 +505,13 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
         env->cc_op = op;
         env->cc_dst = result;
     }
-    if (insn->op != SC_CMP && insn->op != SC_TEST && insn->op != SC_TEST_BYTE) {
+    if (insn->op == SC_ALU_STORE) {
+        if (insn->wide) {
+            stq_le_p(resident, result);
+        } else {
+            stl_le_p(resident, result);
+        }
+    } else if (kind != SC_CMP && kind != SC_TEST && kind != SC_TEST_BYTE) {
         env->regs[insn->dst] = result;
     }
     return true;
@@ -913,23 +959,6 @@ static bool scalar_same_operand(const X86ScalarInsn *a, const X86ScalarInsn *b)
            (!a->indexed || (a->index == b->index && a->scale == b->scale));
 }
 
-static unsigned scalar_memory_access(const X86ScalarInsn *op)
-{
-    switch (op->op) {
-    case SC_LOAD8:
-    case SC_LOAD16:
-    case SC_LOAD:
-    case SC_ALU_LOAD:
-        return X86_LOOP_READ;
-    case SC_STORE:
-        return X86_LOOP_WRITE;
-    case SC_ALU_STORE:
-        return X86_LOOP_READ | X86_LOOP_WRITE;
-    default:
-        return 0;
-    }
-}
-
 static bool scalar_writes_register(const X86ScalarInsn *op)
 {
     return op->op != SC_CMP && op->op != SC_TEST && op->op != SC_TEST_BYTE &&
@@ -952,7 +981,8 @@ static bool scalar_prepare_short(X86ShortBlock *block, const uint8_t *code,
         if (size <= 0) {
             return false;
         }
-        if (op->op >= SC_LOAD8 && op->op <= SC_STORE) {
+        unsigned access = scalar_memory_access(op);
+        if (access) {
             unsigned inputs = (1u << op->src) |
                               (op->indexed ? 1u << op->index : 0);
             if ((written & inputs) ||
@@ -961,7 +991,7 @@ static bool scalar_prepare_short(X86ShortBlock *block, const uint8_t *code,
                 return false;
             }
             block->memory_index = count - 1;
-            block->access |= op->op == SC_STORE ? X86_LOOP_WRITE : X86_LOOP_READ;
+            block->access |= access;
         } else if (!(op->op == SC_MOV || op->op == SC_LEA ||
                      (op->op >= SC_ADD && op->op <= SC_ROR))) {
             return false;
@@ -973,6 +1003,7 @@ static bool scalar_prepare_short(X86ShortBlock *block, const uint8_t *code,
          * for their result. A full flags definition kills all earlier
          * definitions, including partial updates by INC and rotates. */
         if ((op->op >= SC_ADD && op->op <= SC_IMUL) ||
+            op->op == SC_ALU_LOAD || op->op == SC_ALU_STORE ||
             (op->op >= SC_SHL && op->op <= SC_SAR &&
              (op->value & (op->wide ? 63 : 31)))) {
             block->first_live_flags = count - 1;

@@ -919,10 +919,29 @@ static void test_memory_alu_permissions(void)
     for (unsigned i = 0; i < 2; ++i) {
         OK(uc_mem_protect(uc, Data, Page, perms[i]));
         OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
-        uc_assert_err(errors[i], uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        uc_assert_err(errors[i],
+                      uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
         TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code);
         TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == count);
         TEST_CHECK(read_word(uc, Data) == count);
+    }
+
+    /* Adding either observer to a warm RMW must force both the short
+     * interval and the loop through the observable memory path. */
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
+    for (unsigned i = 0; i < 2; ++i) {
+        uc_hook hook;
+        unsigned observed = 0;
+        int kind = i ? UC_HOOK_MEM_WRITE : UC_HOOK_MEM_READ;
+        OK(uc_hook_add(uc, &hook, kind, count_access, &observed, Data, Data));
+        OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
+        TEST_CHECK(observed == 1);
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(observed == count + 1);
+        TEST_CHECK(read_word(uc, Data) == count + 1 + (i + 1) * (count + 1));
+        OK(uc_hook_del(uc, hook));
     }
     OK(uc_close(uc));
 }
