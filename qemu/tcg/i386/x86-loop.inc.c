@@ -17,12 +17,22 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
     int arith;
 
     switch (op->op) {
-    case SC_LOAD:
-    case SC_STORE:
-        tcg_out_modrm_sib_offset(
-            s, w | (op->op == SC_LOAD ? OPC_MOVL_GvEv : OPC_MOVL_EvGv), dst,
-            TCG_REG_RAX, op->indexed ? TCG_REG_RSI : -1, 0, 0);
+    case SC_LEA:
+        tcg_out_modrm_sib_offset(s, OPC_LEA | w, dst, regs[op->src],
+                                 op->indexed ? (int)regs[op->index] : -1,
+                                 op->scale, (int32_t)op->value);
         return;
+    case SC_LOAD8:
+    case SC_LOAD16:
+    case SC_LOAD:
+    case SC_STORE: {
+        int opc = op->op == SC_LOAD8 ? OPC_MOVZBL :
+                  op->op == SC_LOAD16 ? OPC_MOVZWL :
+                  op->op == SC_LOAD ? OPC_MOVL_GvEv | w : OPC_MOVL_EvGv | w;
+        tcg_out_modrm_sib_offset(s, opc, dst, TCG_REG_RAX,
+                                 op->indexed ? TCG_REG_RSI : -1, 0, 0);
+        return;
+    }
     case SC_MOV:
         if (op->immediate) {
             tcg_out_movi(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, dst, op->value);
@@ -32,6 +42,32 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
             tcg_out_mov(s, TCG_TYPE_I64, dst, regs[op->src]);
         }
         return;
+    case SC_IMUL:
+        if (!op->immediate) {
+            tcg_out_modrm(s, OPC_IMUL_GvEv | w, dst, regs[op->src]);
+        } else if (!carry && (op->value == 2 || op->value == 3 ||
+                              op->value == 5 || op->value == 9)) {
+            /* x * (1 + 2^k) is one scaled address calculation if the
+             * signed overflow flag is dead at the next carry producer. */
+            TCGReg src = regs[op->src];
+            tcg_out_modrm_sib_offset(s, OPC_LEA | w, dst, src, src,
+                                     ctz32(op->value - 1), 0);
+        } else if ((int64_t)op->value == (int8_t)op->value) {
+            tcg_out_modrm(s, OPC_IMUL_GvEvIb | w, dst, regs[op->src]);
+            tcg_out8(s, op->value);
+        } else {
+            tcg_out_modrm(s, OPC_IMUL_GvEvIz | w, dst, regs[op->src]);
+            tcg_out32(s, op->value);
+        }
+        break;
+    case SC_SHL:
+    case SC_SHR:
+    case SC_SAR: {
+        int shift = op->op == SC_SHL ? SHIFT_SHL :
+                    op->op == SC_SHR ? SHIFT_SHR : SHIFT_SAR;
+        tcg_out_shifti(s, w | shift, dst, op->value & (op->wide ? 63 : 31));
+        break;
+    }
     case SC_INC:
     case SC_DEC:
         tgen_arithi(s, w | (op->op == SC_INC ? ARITH_ADD : ARITH_SUB), dst, 1,
@@ -234,7 +270,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tcg_out_modrm_sib_offset(s, OPC_LEA | addr_w, TCG_REG_RSI, TCG_REG_R11,
                                  regs[mem->index], mem->scale, 0);
         tgen_arithi(s, ARITH_CMP | addr_w, TCG_REG_RSI,
-                    TARGET_PAGE_SIZE - (mem->wide ? 8 : 4), 0);
+                    TARGET_PAGE_SIZE - scalar_memory_width(mem), 0);
         tcg_out_jxx(s, JCC_JA, spill, 0);
     }
     for (unsigned i = 0; i < loop.body; ++i) {

@@ -13,8 +13,8 @@
 enum X86LoopAccess {
     X86_LOOP_READ = 1,
     X86_LOOP_WRITE = 2,
-    X86_LOOP_QUAD = 4,
-    X86_LOOP_INDEXED = 8,
+    X86_LOOP_INDEXED = 4,
+    X86_LOOP_WIDTH_SHIFT = 3, /* Remaining bits encode the access size. */
 };
 
 typedef struct X86ScalarLoop {

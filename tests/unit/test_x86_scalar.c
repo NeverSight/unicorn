@@ -30,7 +30,7 @@ static uint32_t next_value(uint32_t *state)
 }
 
 static size_t append_instruction(uint8_t *out, uint32_t *state, bool wide,
-                                 bool keep_counter)
+                                 bool keep_counter, bool extended)
 {
     static const uint8_t binary[] = {0x01, 0x03, 0x09, 0x0b, 0x21,
                                      0x23, 0x29, 0x2b, 0x31, 0x33,
@@ -44,7 +44,7 @@ static size_t append_instruction(uint8_t *out, uint32_t *state, bool wide,
     size_t n = 0;
     if (wide && (bits & 0x40))
         out[n++] = 0x40 | ((bits >> 8) & 15);
-    switch ((bits >> 12) % 6) {
+    switch ((bits >> 12) % (extended ? 11 : 6)) {
     case 0:
     case 1:
         if (keep_counter && ((bits >> 3) & 7) == 1) {
@@ -67,6 +67,33 @@ static size_t append_instruction(uint8_t *out, uint32_t *state, bool wide,
         out[n++] = 0xff;
         out[n++] = 0xc0 | (bits & 15);
         break;
+    case 6:
+    case 7:
+        /* Non-destructive signed multiply. Exercise both immediate sizes. */
+        out[n++] = bits & 8 ? 0x69 : 0x6b;
+        out[n++] = 0xc0 | (reg << 3) | ((bits >> 4) & 7);
+        for (unsigned i = 0; i < (bits & 8 ? 4 : 1); ++i)
+            out[n++] = next_value(state) >> 24;
+        break;
+    case 8:
+        out[n++] = 0x0f;
+        out[n++] = 0xaf;
+        out[n++] = 0xc0 | (reg << 3) | ((bits >> 4) & 7);
+        break;
+    case 9:
+        out[n++] = 0x8d; /* lea reg,[base+index*scale+disp8] */
+        out[n++] = 0x44 | (reg << 3);
+        out[n++] = bits >> 5;
+        out[n++] = bits >> 16;
+        break;
+    case 10: {
+        static const uint8_t shifts[] = {4, 5, 7};
+        out[n++] = bits & 8 ? 0xd1 : 0xc1;
+        out[n++] = 0xc0 | (shifts[(bits >> 5) % 3] << 3) | reg;
+        if (!(bits & 8))
+            out[n++] = bits >> 16;
+        break;
+    }
     default:
         out[n++] = 0x81;
         out[n++] = 0xc0 | (groups[(bits >> 16) % sizeof(groups)] << 3) | reg;
@@ -100,7 +127,8 @@ static void differential(bool wide, bool loop)
     /* An out-of-range observer keeps the second engine on the translator. */
     OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
                    Data));
-    for (unsigned sample = 0; sample < 256; ++sample) {
+    for (unsigned sample = 0; sample < 512; ++sample) {
+        bool extended = sample >= 256;
         uint8_t code[512];
         uint64_t start = loop ? Code : Code + Page - 1 - (sample % 32);
         size_t n = 0;
@@ -136,7 +164,8 @@ static void differential(bool wide, bool loop)
             size_t displacement = n;
             memset(code + n, 0, 4);
             n += near_branch ? 4 : 1;
-            size_t skipped = append_instruction(code + n, &seed, wide, true);
+            size_t skipped =
+                append_instruction(code + n, &seed, wide, true, extended);
             code[displacement] = (uint8_t)skipped;
             n += skipped;
         }
@@ -147,7 +176,7 @@ static void differential(bool wide, bool loop)
             code[n++] = 0xff;
         }
         for (unsigned i = 0; i < length; ++i)
-            n += append_instruction(code + n, &seed, wide, loop);
+            n += append_instruction(code + n, &seed, wide, loop, extended);
         if (loop) {
             if (wide && (sample & 1))
                 code[n++] = 0x48;
@@ -528,6 +557,86 @@ static void test_indexed_loop(void)
     indexed_loop(true);
 }
 
+static void test_multiply_flags(void)
+{
+    /* Only the second product feeds the final DEC's carry. */
+    uint8_t code[] = {0x6b, 0xc2, 3, 0x6b, 0xd0, 3, 0xff, 0xc9, 0x75, 0xf6};
+    static const uint8_t factors[] = {2, 3, 5, 9, 0xff, 0x80};
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    for (unsigned i = 0; i < sizeof(factors); ++i) {
+        int32_t factor = (int8_t)factors[i];
+        uint32_t trips = 37;
+        uint64_t initial = UINT64_C(0x1188447770000003);
+        uint32_t a = 0, d = (uint32_t)initial;
+        bool carry = false;
+
+        code[2] = code[5] = factors[i];
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_ctl_remove_cache(uc, Code, Code + sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_RDX, &initial));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        for (unsigned j = 0; j < trips; ++j) {
+            a = d * (uint32_t)factor;
+            int64_t product = (int64_t)(int32_t)a * factor;
+            d = (uint32_t)product;
+            carry = product != (int32_t)d;
+        }
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == a);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == d);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 1) == carry);
+    }
+    OK(uc_close(uc));
+}
+
+static void test_narrow_loads(void)
+{
+    /* movzx (r|e)ax,byte/word [edi+ebx] / add edx,eax / inc ebx /
+     * dec ecx / jnz. End at the first inaccessible element. */
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        uc_engine *uc;
+        bool wide = mode & 2;
+        unsigned width = 1 + (mode & 1);
+        uint8_t code[] = {0x48, 0x0f, 0xb6 + (mode & 1), 0x04, 0x1f,
+                          0x01, 0xc2, 0xff, 0xc3, 0xff, 0xc9, 0x75, 0};
+        unsigned skip = !wide;
+        uint8_t bytes[Page];
+        uint32_t base = Data, count = Page + 1, sum = 0;
+        uint64_t initial = UINT64_MAX;
+
+        code[sizeof(code) - 1] = (uint8_t)(skip - sizeof(code));
+        memset(bytes, 0xa5, sizeof(bytes));
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+        OK(uc_mem_write(uc, Code, code + skip, sizeof(code) - skip));
+        OK(uc_mem_write(uc, Data, bytes, sizeof(bytes)));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &base));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        if (wide)
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &initial));
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, Code, Code + sizeof(code) - skip, 0, 0));
+        uint32_t done = Page + 1 - width;
+        uint32_t item = width == 1 ? 0xa5 : 0xa5a5;
+        sum = done * item;
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == width);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == done);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == sum);
+        TEST_CHECK(read_reg(uc, wide ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+                            wide) == item);
+        OK(uc_mem_map(uc, Data + Page, Page, UC_PROT_READ));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code) - skip, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) ==
+                   sum + (width == 2 ? 0xa5 : 0));
+        OK(uc_close(uc));
+    }
+}
+
 static void test_extended_index(void)
 {
     /* mov r8,[r13+r12*8-8] / add r8,1 / mov [r13+r12*8-8],r8 /
@@ -715,6 +824,8 @@ TEST_LIST = {{"scalar32", test_scalar32},
              {"loop_stops", test_loop_stops},
              {"loop_memory_guards", test_loop_memory_guards},
              {"indexed_loop", test_indexed_loop},
+             {"narrow_loads", test_narrow_loads},
+             {"multiply_flags", test_multiply_flags},
              {"return_targets", test_return_targets},
              {"conditional_loop", test_conditional_loop},
              {"extended_index", test_extended_index},

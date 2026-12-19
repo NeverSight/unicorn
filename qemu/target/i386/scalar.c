@@ -8,6 +8,7 @@
 #include "exec/helper-proto.h"
 #include "exec/cpu_ldst.h"
 #include "qemu/atomic.h"
+#include "qemu/host-utils.h"
 #include "scalar.h"
 #include "scalar-loop.h"
 #include "uc_priv.h"
@@ -36,12 +37,18 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
         }
         op = code[n++];
     }
+    if (op == 0x0f) {
+        if (n == available) {
+            return -1;
+        }
+        op = 0x100 | code[n++];
+    }
     *insn = (X86ScalarInsn){ .wide = (rex & 8) != 0 };
-    if ((op & 0xf8) == 0xb8) {
+    if ((op & ~7u) == 0xb8) {
         insn->op = SC_MOV;
         insn->dst = (op & 7) | ((rex & 1) << 3);
         bytes = insn->wide ? 8 : 4;
-    } else if (!code64 && (op & 0xf0) == 0x40) {
+    } else if (!code64 && (op & ~15u) == 0x40) {
         insn->op = op & 8 ? SC_DEC : SC_INC;
         insn->dst = op & 7;
     } else if (op == 0xa8) {
@@ -49,15 +56,8 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
         insn->wide = false;
         insn->dst = R_EAX;
         bytes = 1;
-    } else if (op == 0x0f) {
-        if (n == available) {
-            return -1;
-        }
-        op = code[n++];
-        if (op != 0x84 && op != 0x85) {
-            return 0;
-        }
-        insn->op = op == 0x84 ? SC_JZ : SC_JNZ;
+    } else if (op == 0x184 || op == 0x185) {
+        insn->op = op == 0x184 ? SC_JZ : SC_JNZ;
         bytes = 4;
     } else if (op == 0xeb || op == 0xe9 || op == 0x74 || op == 0x75) {
         insn->op = op == 0x74 ? SC_JZ : op == 0x75 ? SC_JNZ : SC_JMP;
@@ -68,10 +68,12 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
         bytes = 4;
     } else {
         /* Only request a ModR/M byte for an admitted opcode. */
-        if (!((op & 0xc5) == 1 || op == 0x81 || op == 0x83 ||
-              op == 0x85 || op == 0x89 || op == 0x8b || op == 0xc1 ||
-              op == 0xc7 || op == 0xd1 || op == 0xf6 || op == 0xf7 ||
-              op == 0xff)) {
+        bool binary = op < 0x40 && (op & 5) == 1;
+        if (!(binary || op == 0x69 || op == 0x6b || op == 0x81 ||
+              op == 0x83 || op == 0x85 || op == 0x89 || op == 0x8b ||
+              op == 0x8d || op == 0xc1 || op == 0xc7 || op == 0xd1 ||
+              op == 0xf6 || op == 0xf7 || op == 0xff || op == 0x1af ||
+              op == 0x1b6 || op == 0x1b7)) {
             return 0;
         }
         if (n == available) {
@@ -86,7 +88,8 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
         if (modrm < 0xc0) {
             /* Base plus optional scaled index and displacement. No-base
              * SIB, absolute and PC-relative addresses remain with TCG. */
-            if (op != 0x89 && op != 0x8b) {
+            if (op != 0x89 && op != 0x8b && op != 0x8d &&
+                op != 0x1b6 && op != 0x1b7) {
                 return 0;
             }
             if ((modrm & 7) == 4) {
@@ -102,10 +105,17 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
             if (modrm < 0x40 && (rm & 7) == 5) {
                 return 0;
             }
-            insn->op = op == 0x89 ? SC_STORE : SC_LOAD;
+            insn->op = op == 0x89 ? SC_STORE : op == 0x8d ? SC_LEA :
+                       op == 0x1b6 ? SC_LOAD8 : op == 0x1b7 ? SC_LOAD16 :
+                       SC_LOAD;
             insn->dst = reg;
             insn->src = rm;
             bytes = modrm >= 0x80 ? 4 : modrm >= 0x40 ? 1 : 0;
+        } else if (op == 0x69 || op == 0x6b || op == 0x1af) {
+            insn->op = SC_IMUL;
+            insn->dst = reg;
+            insn->src = rm;
+            bytes = op == 0x69 ? 4 : op == 0x6b ? 1 : 0;
         } else if (op == 0x81 || op == 0x83) {
             insn->op = group1[ext];
             bytes = op == 0x83 ? 1 : 4;
@@ -114,8 +124,12 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
             bytes = 4;
         } else if (op == 0xff && ext <= 1) {
             insn->op = ext ? SC_DEC : SC_INC;
-        } else if ((op == 0xc1 || op == 0xd1) && ext <= 1) {
-            insn->op = ext ? SC_ROR : SC_ROL;
+        } else if (op == 0xc1 || op == 0xd1) {
+            static const X86ScalarOp shifts[] = {
+                SC_ROL, SC_ROR, SC_INVALID, SC_INVALID,
+                SC_SHL, SC_SHR, SC_INVALID, SC_SAR,
+            };
+            insn->op = shifts[ext];
             insn->value = 1;
             bytes = op == 0xc1;
         } else if (op == 0xf7 && !ext) {
@@ -128,7 +142,7 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
             bytes = 1;
         } else if (op == 0x85) {
             insn->op = SC_TEST;
-        } else if ((op & 0xc5) == 1 || op == 0x89 || op == 0x8b) {
+        } else if (binary || op == 0x89 || op == 0x8b) {
             insn->op = op >= 0x80 ? SC_MOV : group1[op >> 3];
             if (op & 2) {
                 insn->dst = reg;
@@ -202,8 +216,8 @@ static bool scalar_memory(CPUX86State *env, const X86ScalarInsn *insn,
                           bool code64, bool probe)
 {
     target_ulong addr = scalar_address(env, insn, code64);
-    unsigned width = insn->wide ? 8 : 4;
-    bool load = insn->op == SC_LOAD;
+    unsigned width = scalar_memory_width(insn);
+    bool load = insn->op != SC_STORE;
     void *p;
 
     if ((addr & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - width) {
@@ -222,7 +236,9 @@ static bool scalar_memory(CPUX86State *env, const X86ScalarInsn *insn,
         }
     }
     if (load) {
-        env->regs[insn->dst] = insn->wide ? ldq_le_p(p) : ldl_le_p(p);
+        env->regs[insn->dst] = width == 1 ? ldub_p(p) :
+                               width == 2 ? lduw_le_p(p) :
+                               width == 4 ? ldl_le_p(p) : ldq_le_p(p);
     } else if (insn->wide) {
         stq_le_p(p, env->regs[insn->dst]);
     } else {
@@ -258,6 +274,11 @@ static inline bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
     CCOp op;
 
     switch (insn->op) {
+    case SC_LEA:
+        env->regs[insn->dst] = scalar_address(env, insn, code64) & mask;
+        return true;
+    case SC_LOAD8:
+    case SC_LOAD16:
     case SC_LOAD:
     case SC_STORE:
         return scalar_memory(env, insn, code64, run == SCALAR_PREFIX);
@@ -297,6 +318,49 @@ static inline bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
                  insn->op == SC_XOR ? a ^ b : a & b;
         op = insn->wide ? CC_OP_LOGICQ : CC_OP_LOGICL;
         break;
+    case SC_IMUL:
+        if (insn->immediate) {
+            a = env->regs[insn->src];
+        }
+        if (insn->wide) {
+            uint64_t low, high;
+            muls64(&low, &high, (int64_t)a, (int64_t)b);
+            result = low;
+            env->cc_src = high != ((int64_t)low < 0 ? UINT64_MAX : 0);
+            op = CC_OP_MULQ;
+        } else {
+            int64_t full = (int64_t)(int32_t)a * (int32_t)b;
+            result = full;
+            env->cc_src = full != (int32_t)full;
+            op = CC_OP_MULL;
+        }
+        break;
+    case SC_SHL:
+    case SC_SHR:
+    case SC_SAR: {
+        unsigned shift = insn->value & (insn->wide ? 63 : 31);
+        if (!shift) {
+            env->regs[insn->dst] = a;
+            return true;
+        }
+        /* The flag helpers need the penultimate shifted value. */
+        if (insn->op == SC_SHL) {
+            env->cc_src = a << (shift - 1);
+            result = a << shift;
+            op = insn->wide ? CC_OP_SHLQ : CC_OP_SHLL;
+        } else {
+            if (insn->op == SC_SAR) {
+                int64_t value = insn->wide ? (int64_t)a : (int32_t)a;
+                env->cc_src = value >> (shift - 1);
+                result = value >> shift;
+            } else {
+                env->cc_src = a >> (shift - 1);
+                result = a >> shift;
+            }
+            op = insn->wide ? CC_OP_SARQ : CC_OP_SARL;
+        }
+        break;
+    }
     case SC_INC:
     case SC_DEC:
         env->cc_src = run == SCALAR_STEP ? env->eflags & CC_C :
@@ -673,7 +737,7 @@ static bool x86_loop_allowed(CPUX86State *env, const TranslationBlock *tb)
 uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
                          target_ulong addr, unsigned access)
 {
-    unsigned width = access & X86_LOOP_QUAD ? 8 : 4;
+    unsigned width = access >> X86_LOOP_WIDTH_SHIFT;
     unsigned offset = addr & ~TARGET_PAGE_MASK;
     int mmu = cpu_mmu_index(env, false);
     void *ptr = NULL;
@@ -710,7 +774,8 @@ static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
     const X86ScalarInsn *mem = loop->memory;
 
     if (mem && (mem->src != op->src || mem->value != op->value ||
-                mem->wide != op->wide || mem->indexed != op->indexed ||
+                scalar_memory_width(mem) != scalar_memory_width(op) ||
+                mem->indexed != op->indexed ||
                 (op->indexed &&
                  (mem->index != op->index || mem->scale != op->scale)))) {
         return false;
@@ -722,22 +787,20 @@ static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
         loop->used |= 1u << op->index;
         loop->access |= X86_LOOP_INDEXED;
     }
-    if (op->wide) {
-        loop->access |= X86_LOOP_QUAD;
-    }
-    loop->access |= op->op == SC_LOAD ? X86_LOOP_READ : X86_LOOP_WRITE;
+    loop->access |= scalar_memory_width(op) << X86_LOOP_WIDTH_SHIFT;
+    loop->access |= op->op == SC_STORE ? X86_LOOP_WRITE : X86_LOOP_READ;
     loop->memory = op;
     return true;
 }
 
 /* DEC preserves carry. Track its last producer, including the zero-count
- * rotation exception. No other flag is live across the loop latch. */
+ * shift or rotation exception. No other flag is live across the loop latch. */
 static bool scalar_writes_carry(const X86ScalarInsn *op)
 {
-    if (op->op == SC_ROL || op->op == SC_ROR) {
+    if (op->op >= SC_SHL && op->op <= SC_ROR) {
         return (op->value & (op->wide ? 63 : 31)) != 0;
     }
-    return op->op >= SC_ADD && op->op <= SC_XOR;
+    return op->op >= SC_ADD && op->op <= SC_IMUL;
 }
 
 /* A forward zero/nonzero branch over one register operation can use a
@@ -768,7 +831,8 @@ static unsigned scalar_loop_tail(X86ScalarLoop *loop, unsigned n,
              !(op->op == SC_MOV || op->op == SC_ADD || op->op == SC_SUB ||
                op->op == SC_AND || op->op == SC_OR || op->op == SC_XOR ||
                op->op == SC_INC || op->op == SC_DEC || op->op == SC_ROL ||
-               op->op == SC_ROR))) {
+               op->op == SC_ROR || op->op == SC_IMUL || op->op == SC_LEA ||
+               op->op == SC_SHL || op->op == SC_SHR || op->op == SC_SAR))) {
             return 0;
         }
         loop->extent += size;
@@ -846,12 +910,17 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         if (loop->select && i == loop->select) {
             continue;
         }
-        if (op->op == SC_LOAD || op->op == SC_STORE) {
+        if (op->op >= SC_LOAD8 && op->op <= SC_STORE) {
             if (!scalar_loop_memory(loop, op)) {
                 return false;
             }
+        } else if (op->op == SC_LEA) {
+            loop->used |= 1u << op->src;
+            if (op->indexed) {
+                loop->used |= 1u << op->index;
+            }
         } else if (op->op == SC_MOV || (op->op >= SC_ADD && op->op <= SC_ROR)) {
-            if (!op->immediate && op->op < SC_INC) {
+            if (op->op == SC_IMUL || (!op->immediate && op->op < SC_INC)) {
                 loop->used |= 1u << op->src;
             }
         } else {

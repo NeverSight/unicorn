@@ -4,10 +4,10 @@
 
 /* Typed scalar operations shared by first-pass execution and loop planning. */
 typedef enum X86ScalarOp {
-    SC_INVALID, SC_MOV, SC_LOAD, SC_STORE,
+    SC_INVALID, SC_MOV, SC_LEA, SC_LOAD8, SC_LOAD16, SC_LOAD, SC_STORE,
     /* Operations from SC_ADD through SC_ROR can update arithmetic flags. */
-    SC_ADD, SC_SUB, SC_CMP, SC_TEST, SC_TEST_BYTE, SC_OR, SC_AND, SC_XOR, SC_INC, SC_DEC,
-    SC_ROL, SC_ROR,
+    SC_ADD, SC_SUB, SC_CMP, SC_TEST, SC_TEST_BYTE, SC_OR, SC_AND, SC_XOR,
+    SC_IMUL, SC_INC, SC_DEC, SC_SHL, SC_SHR, SC_SAR, SC_ROL, SC_ROR,
     SC_JMP, SC_JZ, SC_JNZ
 } X86ScalarOp;
 
@@ -22,6 +22,13 @@ typedef struct X86ScalarInsn {
     uint8_t scale;
     target_ulong value;
 } X86ScalarInsn;
+
+/* A MOVZX memory source is narrower than its register destination. */
+static inline unsigned scalar_memory_width(const X86ScalarInsn *op)
+{
+    return op->op == SC_LOAD8 ? 1 : op->op == SC_LOAD16 ? 2 :
+           op->wide ? 8 : 4;
+}
 
 /* A hit verifies every byte of the decoded instruction on the current
  * executable page. No pointers into guest mappings are retained. */
