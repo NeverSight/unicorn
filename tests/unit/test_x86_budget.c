@@ -231,6 +231,86 @@ static void test_counted_blocks(void)
     }
 }
 
+enum probe_action {
+    WritePC, WritePC2, BatchPC, BatchPC2, NestedRun, NestedCount, StopProbe
+};
+
+struct budget_probe {
+    enum probe_action action;
+    unsigned calls;
+};
+
+static void redirect_probe(uc_engine *uc, uint64_t pc, uint32_t size, void *data)
+{
+    struct budget_probe *p = data;
+    uint32_t target = Code + 16;
+    int reg = UC_X86_REG_EIP;
+    size_t width = sizeof(target);
+    void *value = &target;
+    const void *input = &target;
+    TEST_CHECK(pc == Code + 2 && size == 2);
+    check_reg(uc, UC_X86_REG_EIP, pc);
+    ++p->calls;
+    switch (p->action) {
+    case WritePC:
+        OK(uc_reg_write(uc, reg, &target));
+        break;
+    case WritePC2:
+        OK(uc_reg_write2(uc, reg, &target, &width));
+        break;
+    case BatchPC:
+        OK(uc_reg_write_batch(uc, &reg, &value, 1));
+        break;
+    case BatchPC2:
+        OK(uc_reg_write_batch2(uc, &reg, &input, &width, 1));
+        break;
+    case NestedRun:
+        OK(uc_emu_start(uc, target, target + 2, 0, 0));
+        break;
+    case NestedCount:
+        OK(uc_emu_start(uc, target, target + 4, 0, 1));
+        break;
+    case StopProbe:
+        OK(uc_emu_stop(uc));
+        break;
+    }
+}
+
+static void test_counted_probes(void)
+{
+    /* INC EAX / INC EBX / INC ECX / INC EDX. A redirect consumes one
+     * instruction at the probe, leaving one INC ESI at its destination. */
+    const uint8_t code[] = {0xff, 0xc0, 0xff, 0xc3, 0xff, 0xc1, 0xff, 0xc2};
+    const uint8_t other[] = {0xff, 0xc6, 0xff, 0xc6, 0xf4};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned a = WritePC; a <= StopProbe; ++a) {
+            struct budget_probe p = {.action = a};
+            bool nested = a == NestedRun || a == NestedCount;
+            uint32_t next = a == StopProbe ? Code + 2 :
+                            nested ? Code + 6 : Code + 18;
+            uc_engine *uc;
+            uc_hook h;
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            OK(uc_mem_write(uc, Code, code, sizeof(code)));
+            OK(uc_mem_write(uc, Code + 16, other, sizeof(other)));
+            OK(uc_hook_add(uc, &h, UC_HOOK_CODE, redirect_probe, &p,
+                           Code + 2, Code + 2));
+            OK(uc_emu_start(uc, Code, Code + 8, 0, 3));
+            TEST_CHECK(p.calls == 1);
+            TEST_MSG("mode %d action %u", modes[m], a);
+            check_reg(uc, UC_X86_REG_EIP, next);
+            check_reg(uc, UC_X86_REG_EAX, 1);
+            check_reg(uc, UC_X86_REG_EBX, nested);
+            check_reg(uc, UC_X86_REG_ECX, nested);
+            check_reg(uc, UC_X86_REG_EDX, 0);
+            check_reg(uc, UC_X86_REG_ESI, a != StopProbe);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 struct step_events {
     unsigned blocks, instructions;
     uint64_t pc;
@@ -882,6 +962,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"callback_transition", test_callback_transition},
              {"observed_step", test_observed_step},
              {"counted_blocks", test_counted_blocks},
+             {"counted_probes", test_counted_probes},
              {"nested_step", test_nested_step},
              {"cached_trace_changes", test_cached_trace_changes},
              {"traced_slices", test_traced_slices},
