@@ -26,17 +26,25 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
     case SC_LOAD8:
     case SC_LOAD16:
     case SC_LOAD:
-    case SC_STORE: {
-        int opc = op->op == SC_LOAD8 ? OPC_MOVZBL :
+    case SC_STORE:
+    case SC_ALU_LOAD:
+    case SC_ALU_STORE: {
+        int opc;
+        if (op->op == SC_ALU_LOAD || op->op == SC_ALU_STORE) {
+            int base = op->op == SC_ALU_LOAD ? OPC_ARITH_GvEv : OPC_ARITH_EvGv;
+            opc = base | (arithmetic[op->arithmetic] << 3) | w;
+        } else {
+            opc = op->op == SC_LOAD8 ? OPC_MOVZBL :
                   op->op == SC_LOAD16 ? OPC_MOVZWL :
                   op->op == SC_LOAD ? OPC_MOVL_GvEv | w : OPC_MOVL_EvGv | w;
+        }
         int index = -1;
         if (op->indexed) {
             index = direct_index ? regs[op->index] : TCG_REG_RSI;
         }
         tcg_out_modrm_sib_offset(s, opc, dst, TCG_REG_RAX, index,
                                  direct_index ? op->scale : 0, 0);
-        return;
+        break;
     }
     case SC_MOV:
         if (op->immediate) {

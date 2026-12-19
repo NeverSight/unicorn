@@ -88,8 +88,15 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
         if (modrm < 0xc0) {
             /* Base plus optional scaled index and displacement. No-base
              * SIB, absolute and PC-relative addresses remain with TCG. */
-            if (op != 0x89 && op != 0x8b && op != 0x8d &&
-                op != 0x1b6 && op != 0x1b7) {
+            /* Only non-locking arithmetic with no carry input writes its
+             * first operand and has no other visible side effect. */
+            if (binary) {
+                insn->arithmetic = group1[op >> 3];
+                if (insn->arithmetic == SC_INVALID || insn->arithmetic == SC_CMP) {
+                    return 0;
+                }
+            } else if (op != 0x89 && op != 0x8b && op != 0x8d &&
+                       op != 0x1b6 && op != 0x1b7) {
                 return 0;
             }
             if ((modrm & 7) == 4) {
@@ -105,7 +112,8 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
             if (modrm < 0x40 && (rm & 7) == 5) {
                 return 0;
             }
-            insn->op = op == 0x89 ? SC_STORE : op == 0x8d ? SC_LEA :
+            insn->op = binary ? (op & 2 ? SC_ALU_LOAD : SC_ALU_STORE) :
+                       op == 0x89 ? SC_STORE : op == 0x8d ? SC_LEA :
                        op == 0x1b6 ? SC_LOAD8 : op == 0x1b7 ? SC_LOAD16 :
                        SC_LOAD;
             insn->dst = reg;
@@ -905,10 +913,27 @@ static bool scalar_same_operand(const X86ScalarInsn *a, const X86ScalarInsn *b)
            (!a->indexed || (a->index == b->index && a->scale == b->scale));
 }
 
+static unsigned scalar_memory_access(const X86ScalarInsn *op)
+{
+    switch (op->op) {
+    case SC_LOAD8:
+    case SC_LOAD16:
+    case SC_LOAD:
+    case SC_ALU_LOAD:
+        return X86_LOOP_READ;
+    case SC_STORE:
+        return X86_LOOP_WRITE;
+    case SC_ALU_STORE:
+        return X86_LOOP_READ | X86_LOOP_WRITE;
+    default:
+        return 0;
+    }
+}
+
 static bool scalar_writes_register(const X86ScalarInsn *op)
 {
     return op->op != SC_CMP && op->op != SC_TEST && op->op != SC_TEST_BYTE &&
-           op->op != SC_STORE;
+           op->op != SC_STORE && op->op != SC_ALU_STORE;
 }
 
 /* Validate the exact end boundary before execution. All memory accesses
@@ -1206,7 +1231,7 @@ static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
         loop->access |= X86_LOOP_INDEXED;
     }
     loop->access |= scalar_memory_width(op) << X86_LOOP_WIDTH_SHIFT;
-    loop->access |= op->op == SC_STORE ? X86_LOOP_WRITE : X86_LOOP_READ;
+    loop->access |= scalar_memory_access(op);
     loop->memory = op;
     return true;
 }
@@ -1218,7 +1243,8 @@ static bool scalar_writes_carry(const X86ScalarInsn *op)
     if (op->op >= SC_SHL && op->op <= SC_ROR) {
         return (op->value & (op->wide ? 63 : 31)) != 0;
     }
-    return op->op >= SC_ADD && op->op <= SC_IMUL;
+    return (op->op >= SC_ADD && op->op <= SC_IMUL) ||
+           op->op == SC_ALU_LOAD || op->op == SC_ALU_STORE;
 }
 
 /* Legacy SSE2 with register operands writes exactly 128 bits. Memory
@@ -1394,7 +1420,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             loop->access |= X86_LOOP_SSE2;
             continue;
         }
-        if (op->op >= SC_LOAD8 && op->op <= SC_STORE) {
+        if (scalar_memory_access(op)) {
             if (!scalar_loop_memory(loop, op)) {
                 return false;
             }

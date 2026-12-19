@@ -8,7 +8,9 @@ typedef enum X86ScalarOp {
     /* Operations from SC_ADD through SC_ROR can update arithmetic flags. */
     SC_ADD, SC_SUB, SC_CMP, SC_TEST, SC_TEST_BYTE, SC_OR, SC_AND, SC_XOR,
     SC_IMUL, SC_INC, SC_DEC, SC_SHL, SC_SHR, SC_SAR, SC_ROL, SC_ROR,
-    SC_JMP, SC_JZ, SC_JNZ, SC_PACKED
+    SC_JMP, SC_JZ, SC_JNZ, SC_PACKED,
+    /* The register operand is dst in either direction. */
+    SC_ALU_LOAD, SC_ALU_STORE
 } X86ScalarOp;
 
 typedef struct X86ScalarInsn {
@@ -19,7 +21,8 @@ typedef struct X86ScalarInsn {
     bool immediate;
     bool indexed;
     uint8_t index;
-    uint8_t scale;
+    uint8_t scale : 2;
+    uint8_t arithmetic : 6; /* X86ScalarOp for a binary memory operation. */
     target_ulong value;
 } X86ScalarInsn;
 
