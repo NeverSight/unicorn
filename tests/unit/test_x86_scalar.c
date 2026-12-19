@@ -1231,6 +1231,79 @@ static void test_dependent_loads(void)
     OK(uc_close(uc));
 }
 
+static void moving_base(bool wide)
+{
+    /* ADD [EDI-4],EAX / ADD EDI,4 / DEC ECX / JNZ */
+    const uint8_t advance[] = {1, 0x47, 0xfc, 0x83, 0xc7, 4,
+                               0xff, 0xc9, 0x75, 0xf6};
+    /* A change between equal address expressions must not be hoisted.
+     * MOV EAX,[EDI] / ADD EDI,4 / MOV [EDI],EAX / XOR EDX,EAX / DEC / JNZ */
+    const uint8_t propagate[] = {0x8b, 7, 0x83, 0xc7, 4, 0x89, 7,
+                                 0x31, 0xc2, 0xff, 0xc9, 0x75, 0xf3};
+    /* The counter can itself be the address. Read bytes in reverse. */
+    const uint8_t reverse[] = {0x0f, 0xb6, 0x81, 0xff, 0x3f, 0, 0,
+                               1, 0xc2, 0xff, 0xc9, 0x75, 0xf3};
+    uc_engine *uc;
+    enum { first = 71, second = 26, length = first + second };
+    uint32_t start = Data + Page - 4 * first, ptr = start + 4;
+    uint32_t trips = length, value = 0x12345678, sum = 0;
+    uint8_t bytes[length];
+
+    OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ));
+    OK(uc_mem_write(uc, Code, advance, sizeof(advance)));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
+    OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(uc, Code, Code + sizeof(advance),
+                                                 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == second);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDI, false) == Data + Page + 4);
+    TEST_CHECK(read_word(uc, Data + Page - 4) == value);
+    TEST_CHECK(read_word(uc, Data + Page) == 0);
+    OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_emu_start(uc, Code, Code + sizeof(advance), 0, 0));
+    for (unsigned i = 0; i < length; i++) {
+        TEST_CHECK(read_word(uc, start + 4 * i) == value);
+    }
+    TEST_CHECK(read_word(uc, start + 4 * length) == 0);
+
+    ptr = Data;
+    uint32_t seed = LEINT32(value);
+    OK(uc_mem_write(uc, Data, &seed, sizeof(seed)));
+    OK(uc_mem_write(uc, Code, propagate, sizeof(propagate)));
+    OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    OK(uc_emu_start(uc, Code, Code + sizeof(propagate), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == value);
+    for (unsigned i = 0; i <= length; i++) {
+        TEST_CHECK(read_word(uc, Data + 4 * i) == value);
+    }
+
+    for (unsigned i = 0; i < length; ++i) {
+        bytes[i] = i + 1;
+    }
+    OK(uc_mem_write(uc, Data, bytes, length));
+    OK(uc_mem_write(uc, Code, reverse, sizeof(reverse)));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &sum));
+    OK(uc_emu_start(uc, Code, Code + sizeof(reverse), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) ==
+               length * (length + 1) / 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+    OK(uc_close(uc));
+}
+
+static void test_moving_base(void)
+{
+    moving_base(false);
+    moving_base(true);
+}
+
 static void test_indexed_loop(void)
 {
     indexed_loop(false);
@@ -1808,6 +1881,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"memory_alu_permissions", test_memory_alu_permissions},
              {"loop_memory_guards", test_loop_memory_guards},
              {"indexed_loop", test_indexed_loop},
+             {"moving_base", test_moving_base},
              {"dependent_loads", test_dependent_loads},
              {"scaled_address_wrap", test_scaled_address_wrap},
              {"narrow_loads", test_narrow_loads},
