@@ -1,5 +1,6 @@
 /*
  *  i386 CPUID helper functions
+ * Modified by NeverD contributors, 2026-12-19: initialize lazy flags on reset.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -4780,7 +4781,7 @@ static void x86_cpu_reset(CPUState *dev)
     env->eip = 0xfff0;
     env->regs[R_EDX] = env->cpuid_version;
 
-    env->eflags = 0x2;
+    cpu_load_eflags(env, 0x2, -1);
 
     /* FPU init */
     for (i = 0; i < 8; i++) {

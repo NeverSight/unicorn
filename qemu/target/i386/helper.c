@@ -2,6 +2,7 @@
  *  i386 helpers (without register variable usage)
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-19: retain lazy arithmetic flags.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -420,9 +421,10 @@ void x86_cpu_exec_enter(CPUState *cs)
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
 
-    CC_SRC = env->eflags & (CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+    /* Register writes and reset initialize the lazy flags, and public
+     * EFLAGS reads already use cpu_compute_eflags. Keep CC_OP and its
+     * operands across steps, context restores and re-entry from hooks. */
     env->df = 1 - (2 * ((env->eflags >> 10) & 1));
-    CC_OP = CC_OP_EFLAGS;
     env->eflags &= ~(DF_MASK | CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
 }
 

@@ -452,6 +452,43 @@ static void test_resident_programs(void)
     OK(uc_close(uc));
 }
 
+static void test_resident_flags(void)
+{
+    /* ADD defines CF, INC and a zero rotation retain it. ADC consumes it
+     * in the translator. Save and restore the intermediate lazy flags. */
+    static const uint8_t code[] = {0x83, 0xc0, 1, 0xff, 0xc3, 0xc1,
+                                   0xc2, 0, 0x83, 0xd0, 0};
+    uint32_t input = UINT32_MAX, flags = 0x402;
+    uc_engine *uc;
+    uc_context *saved;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_context_alloc(uc, &saved));
+    for (unsigned i = 0; i < 4; ++i) {
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &input));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_emu_start(uc, Code, Code + 3, 0, i & 1));
+        OK(uc_context_save(uc, saved));
+        uint32_t snapshot = 0;
+        OK(uc_context_reg_read(saved, UC_X86_REG_EFLAGS, &snapshot));
+        TEST_CHECK(snapshot == 0x457);
+        OK(uc_emu_start(uc, Code + 3, Code + 8, 0, 0));
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x401) == 0x401);
+        OK(uc_emu_start(uc, Code + 8, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+        OK(uc_context_restore(uc, saved));
+        OK(uc_emu_start(uc, Code + 8, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+        OK(uc_context_restore(uc, saved));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_emu_start(uc, Code + 8, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 0);
+    }
+    OK(uc_context_free(saved));
+    OK(uc_close(uc));
+}
+
 static void test_pc_widths(void)
 {
     const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
@@ -971,6 +1008,7 @@ TEST_LIST = {{"scalar32", test_scalar32},
              {"stepping_permissions", test_stepping_permissions},
              {"step_code_changes", test_step_code_changes},
              {"resident_programs", test_resident_programs},
+             {"resident_flags", test_resident_flags},
              {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},
              {"fetch_boundaries", test_fetch_boundaries},

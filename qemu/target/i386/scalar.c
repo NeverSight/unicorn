@@ -247,22 +247,14 @@ static bool scalar_memory(CPUX86State *env, const X86ScalarInsn *insn,
     return true;
 }
 
-/* Single steps enter with the public, materialized flags. A run inside
- * cpu_exec uses the same lazy flag representation as TCG. */
+/* All entries share TCG's lazy flag representation. Only execution
+ * inside cpu_exec may fill a missing translation. */
 typedef enum ScalarRun {
     SCALAR_STEP,
     SCALAR_PREFIX,
     SCALAR_SHORT,
     SCALAR_DEAD_FLAGS,
 } ScalarRun;
-
-static inline uint32_t scalar_flags(CPUX86State *env, ScalarRun run)
-{
-    if (run == SCALAR_STEP) {
-        return env->eflags & (CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
-    }
-    return cpu_cc_compute_all(env, env->cc_op);
-}
 
 /* Keep the same lazy flag representation as the translator. In particular
  * INC and DEC retain carry, and ROL/ROR replace only overflow and carry. */
@@ -296,7 +288,7 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
         if (registers_only) {
             return false;
         }
-        if (!!(scalar_flags(env, run) & CC_Z) !=
+        if (!!(cpu_cc_compute_all(env, env->cc_op) & CC_Z) !=
             (insn->op == SC_JZ)) {
             return true;
         }
@@ -390,9 +382,8 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
     case SC_INC:
     case SC_DEC:
         if (!dead) {
-            env->cc_src = run == SCALAR_STEP ? env->eflags & CC_C :
-                helper_cc_compute_c(env->cc_dst, env->cc_src, env->cc_src2,
-                                    env->cc_op);
+            env->cc_src = helper_cc_compute_c(env->cc_dst, env->cc_src,
+                                               env->cc_src2, env->cc_op);
         }
         if (insn->op == SC_INC) {
             result = a + 1;
@@ -416,7 +407,7 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
         }
         result = ((a << shift) | (a >> (bits - shift))) & mask;
         if (!dead) {
-            env->cc_src = scalar_flags(env, run);
+            env->cc_src = cpu_cc_compute_all(env, env->cc_op);
             env->cc_dst = right ? result >> (bits - 1) : result & 1;
             env->cc_src2 = ((result >> (bits - 1 - right)) & 1) ^ env->cc_dst;
             env->cc_op = CC_OP_ADCOX;
@@ -745,7 +736,6 @@ static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
             g_assert_not_reached();
         }
     }
-    env->eflags = cpu_compute_eflags(env);
     env->eip = until;
     return true;
 }
@@ -811,9 +801,6 @@ bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, bool step)
     }
     if (!scalar_execute(env, insn, code64, &next, SCALAR_STEP)) {
         return false;
-    }
-    if (insn->op >= SC_ADD && insn->op <= SC_ROR) {
-        env->eflags = cpu_compute_eflags(env);
     }
     env->eip = next;
     uc->emu_counter = 1;
