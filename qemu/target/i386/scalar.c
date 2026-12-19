@@ -520,27 +520,29 @@ static unsigned string_page_count(target_ulong addr, unsigned width,
 static void string_fill(uint8_t *dst, target_ulong value, unsigned width,
                         unsigned bytes)
 {
-    switch (width) {
-    case 1:
+    /* Broadcast in guest byte order. Fixed-size copies permit unaligned
+     * stores on all hosts without a separate alignment prologue. */
+    uint64_t block[2], word = value;
+    if (width == 1) {
         memset(dst, value, bytes);
-        break;
-    case 2:
-        for (unsigned i = 0; i < bytes; i += 2) {
-            stw_le_p(dst + i, value);
-        }
-        break;
-    case 4:
-        for (unsigned i = 0; i < bytes; i += 4) {
-            stl_le_p(dst + i, value);
-        }
-        break;
-    case 8:
-        for (unsigned i = 0; i < bytes; i += 8) {
-            stq_le_p(dst + i, value);
-        }
-        break;
-    default:
-        g_assert_not_reached();
+        return;
+    }
+    if (width == 2) {
+        word = (uint16_t)word;
+        word |= word << 16;
+    }
+    if (width <= 4) {
+        word = (uint32_t)word;
+        word |= word << 32;
+    }
+    block[0] = block[1] = cpu_to_le64(word);
+    while (bytes >= sizeof(block)) {
+        memcpy(dst, block, sizeof(block));
+        bytes -= sizeof(block);
+        dst += sizeof(block);
+    }
+    if (bytes) {
+        memcpy(dst, block, bytes);
     }
 }
 
@@ -559,6 +561,37 @@ static void string_copy(uint8_t *dst, const uint8_t *src, unsigned width,
         unsigned offset = backward ? bytes - i - width : i;
         memmove(dst + offset, src + offset, width);
     }
+}
+
+/* scalar_mode already excludes paging, non-flat segments, nested page
+ * tables and custom TLB fills. In an unobserved run the whole span can
+ * share one translation if it fits one plain RAM section. Executable,
+ * aliased and copy-on-write destinations still need per-page checks. */
+static uint8_t *string_ram(CPUX86State *env, target_ulong addr, size_t bytes,
+                           size_t retreat, bool write)
+{
+    target_ulong limit = env->hflags & HF_LMA_MASK
+                             ? PG_ADDRESS_MASK | ~TARGET_PAGE_MASK
+                             : UINT32_MAX;
+    hwaddr len = bytes, offset;
+    MemoryRegion *mr;
+
+    if (addr < retreat || addr - retreat > limit ||
+        bytes - 1 > limit - (addr - retreat)) {
+        return NULL;
+    }
+    mr = address_space_translate(&env->uc->address_space_memory, addr - retreat,
+                                 &offset, &len, write, cpu_get_mem_attrs(env));
+    if (len != bytes || !memory_region_is_ram(mr) ||
+        !(mr->perms & (write ? UC_PROT_WRITE : UC_PROT_READ))) {
+        return NULL;
+    }
+    if (write && (mr->readonly || (mr->perms & UC_PROT_EXEC) ||
+                  mr->ram_block->host_aliases ||
+                  mr->priority < env->uc->snapshot_level)) {
+        return NULL;
+    }
+    return (uint8_t *)memory_region_get_ram_ptr(mr) + offset;
 }
 
 /* Only the ordinary address size and flat DS/ES are admitted. Counted
@@ -601,42 +634,75 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
         return 0;
     }
 
+    target_ulong total = left;
+    uint8_t *out = NULL;
+    const uint8_t *in = NULL;
+    if (left > TARGET_PAGE_SIZE / width && left <= SIZE_MAX / width &&
+        x86_get_a20_mask(env) == -1) {
+        size_t bytes = left * width;
+        size_t retreat = backward ? bytes - width : 0;
+        if (copy) {
+            in = string_ram(env, env->regs[R_ESI] & mask, bytes, retreat, false);
+        }
+        if (!copy || in) {
+            out = string_ram(env, env->regs[R_EDI] & mask, bytes, retreat, true);
+        }
+    }
+
     while (left) {
         target_ulong si = env->regs[R_ESI] & mask;
         target_ulong di = env->regs[R_EDI] & mask;
-        unsigned count = MIN(left, string_page_count(di, width, backward));
+        unsigned count;
         const uint8_t *src = NULL;
         uint8_t *dst;
 
-        if (copy) {
-            count = MIN(count, string_page_count(si, width, backward));
-        }
-        if (!count || atomic_read(&cpu->exit_request)) {
+        if (atomic_read(&cpu->exit_request)) {
             return 0;
         }
-        if (copy) {
-            src = tlb_vaddr_to_host(env, si, MMU_DATA_LOAD, mmu);
-            if (!src) {
+        if (out) {
+            /* Keep the stop granularity bounded and commit the pointers
+             * after each piece, including for overlapping operands. */
+            count = MIN(left, TARGET_PAGE_SIZE / width);
+            size_t offset = (backward ? left - count : total - left) * width;
+            dst = out + offset;
+            if (copy) {
+                src = in + offset;
+            }
+        } else {
+            count = string_page_count(di, width, backward);
+            if (copy) {
+                count = MIN(count, string_page_count(si, width, backward));
+            }
+            count = MIN(left, count);
+            if (!count) {
                 return 0;
             }
-        }
-        dst = tlb_vaddr_to_host(env, di, MMU_DATA_STORE, mmu);
-        if (!dst) {
-            return 0;
+            unsigned adjust = backward ? (count - 1) * width : 0;
+            if (copy) {
+                src = tlb_vaddr_to_host(env, si, MMU_DATA_LOAD, mmu);
+                if (!src) {
+                    return 0;
+                }
+                src -= adjust;
+            }
+            dst = tlb_vaddr_to_host(env, di, MMU_DATA_STORE, mmu);
+            if (!dst) {
+                return 0;
+            }
+            dst -= adjust;
         }
         unsigned bytes = count * width;
-        unsigned adjust = backward ? bytes - width : 0;
-        uintptr_t start = (uintptr_t)dst - adjust;
+        uintptr_t start = (uintptr_t)dst;
         if (start - (uintptr_t)page < TARGET_PAGE_SIZE ||
             (uintptr_t)page - start < bytes) {
             return 0; /* Keep writes to the executing page on the SMC path. */
         }
         target_ulong delta = backward ? -(target_ulong)bytes : bytes;
         if (copy) {
-            string_copy(dst - adjust, src - adjust, width, bytes, backward);
+            string_copy(dst, src, width, bytes, backward);
             env->regs[R_ESI] = (si + delta) & mask;
         } else {
-            string_fill(dst - adjust, env->regs[R_EAX], width, bytes);
+            string_fill(dst, env->regs[R_EAX], width, bytes);
         }
         env->regs[R_EDI] = (di + delta) & mask;
         left -= count;

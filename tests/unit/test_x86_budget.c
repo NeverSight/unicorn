@@ -264,6 +264,95 @@ static void test_rep_fault_resume(void)
     OK(uc_close(uc));
 }
 
+static void test_rep_ranges(void)
+{
+    /* Cross multiple pages in each direction with different source and
+     * destination alignments. A protected source must stop before its
+     * first inaccessible element, even with the rest of the range mapped. */
+    const uint8_t movsd[] = {0xf3, 0xa5};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    enum { Size = 3 * Page, Width = 4, Bytes = Size - 24 };
+    uint8_t input[Size], output[Size];
+    for (unsigned i = 0; i < Size; ++i) {
+        input[i] = (uint8_t)(i * 11 + (i >> 12) + 1);
+    }
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned reverse = 0; reverse < 2; ++reverse) {
+            for (unsigned fault = 0; fault < 2; ++fault) {
+                uc_engine *uc;
+                uint32_t offset = reverse ? Bytes - Width : 0;
+                uint32_t src = Data + 12 + offset, dst = Far + 5 + offset;
+                uint32_t count = Bytes / Width, flags = 2 | (reverse << 10);
+                int sign = reverse ? -1 : 1;
+                OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+                OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+                OK(uc_mem_map(uc, Data, Size, UC_PROT_READ));
+                OK(uc_mem_map(uc, Far, Size, UC_PROT_WRITE));
+                OK(uc_mem_write(uc, Code, movsd, sizeof(movsd)));
+                OK(uc_mem_write(uc, Data, input, Size));
+                OK(uc_reg_write(uc, UC_X86_REG_ESI, &src));
+                OK(uc_reg_write(uc, UC_X86_REG_EDI, &dst));
+                OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+                OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+                if (fault) {
+                    int moved = sign * (Page - 12);
+                    OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_WRITE));
+                    uc_assert_err(UC_ERR_READ_PROT,
+                                  uc_emu_start(uc, Code, Code + 2, 0, 0));
+                    check_reg(uc, UC_X86_REG_ESI, src + moved);
+                    check_reg(uc, UC_X86_REG_EDI, dst + moved);
+                    check_reg(uc, UC_X86_REG_ECX, count - (Page - 12) / Width);
+                    OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ));
+                }
+                OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
+                check_reg(uc, UC_X86_REG_ESI, src + sign * Bytes);
+                check_reg(uc, UC_X86_REG_EDI, dst + sign * Bytes);
+                check_reg(uc, UC_X86_REG_ECX, 0);
+                OK(uc_mem_read(uc, Far, output, Size));
+                TEST_CHECK(output[4] == 0 && output[5 + Bytes] == 0);
+                TEST_CHECK(memcmp(output + 5, input + 12, Bytes) == 0);
+                OK(uc_close(uc));
+            }
+        }
+    }
+}
+
+static void test_rep_fill_edges(void)
+{
+    static const uint8_t stos[][3] = {
+        {0xf3, 0xaa}, {0xf3, 0x66, 0xab}, {0xf3, 0xab}, {0xf3, 0x48, 0xab}};
+    const uint64_t pattern = UINT64_C(0xdef06543897123ab);
+    uint8_t actual[2 * Page], expected[2 * Page];
+    for (unsigned k = 0; k < 4; ++k) {
+        uc_engine *uc;
+        unsigned width = 1u << k;
+        unsigned length = 2 + (k & 1);
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, sizeof(actual), UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, stos[k], length));
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &pattern));
+        for (unsigned n = 1; n <= 9; ++n) {
+            uint32_t count = Page / width + n;
+            uint32_t di = Data + 3;
+            memset(expected, 0x5a, sizeof(expected));
+            OK(uc_mem_write(uc, Data, expected, sizeof(expected)));
+            for (unsigned i = 0; i < count * width; ++i) {
+                expected[3 + i] = (uint8_t)(pattern >> (8 * (i % width)));
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &di));
+            OK(uc_emu_start(uc, Code, Code + length, 0, 0));
+            check_reg(uc, UC_X86_REG_RDI, di + count * width);
+            check_reg(uc, UC_X86_REG_RCX, 0);
+            OK(uc_mem_read(uc, Data, actual, sizeof(actual)));
+            TEST_CHECK(memcmp(actual, expected, sizeof(actual)) == 0);
+            TEST_MSG("width=%u count=%u", width, count);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_rep_fill_backward(void)
 {
     const uint8_t code[] = {0xf3, 0x48, 0xab}; /* rep stosq */
@@ -553,6 +642,8 @@ static void test_exit_page_boundary(void)
 TEST_LIST = {{"repeat", test_repeat},
              {"rep_overlap", test_rep_overlap},
              {"rep_fill_backward", test_rep_fill_backward},
+             {"rep_fill_edges", test_rep_fill_edges},
+             {"rep_ranges", test_rep_ranges},
              {"rep_fault_resume", test_rep_fault_resume},
              {"exit_page_boundary", test_exit_page_boundary},
              {"repeated_exit", test_repeated_exit},
