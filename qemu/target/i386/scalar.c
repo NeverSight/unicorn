@@ -9,6 +9,7 @@
 #include "exec/cpu_ldst.h"
 #include "qemu/atomic.h"
 #include "scalar.h"
+#include "scalar-loop.h"
 #include "uc_priv.h"
 #include "unicorn.h"
 
@@ -444,5 +445,104 @@ bool x86_step_scalar(uc_engine *uc, uint64_t pc, uint64_t until)
     }
     env->eip = next;
     uc->emu_counter = 1;
+    return true;
+}
+
+/* Direct chaining can reuse a TB across starts. Check the live execution
+ * contract both at translation and before committing any iterations. */
+uint32_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb)
+{
+    CPUState *cpu = env_cpu(env);
+    uc_engine *uc = cpu->uc;
+
+    return !(tb_cflags(tb) & ~CF_CLUSTER_MASK) && uc->nested_level == 1 &&
+           !uc->emu_count && !uc->use_exits && !uc->active_hook_entries &&
+           !uc->mapped_mmio_count && !uc->snapshot_level && !uc->stop_request &&
+           !cpu->interrupt_request && !cpu_loop_exit_requested(cpu) &&
+           uc->exits[0] - tb->pc >= tb->size &&
+           !((env->hflags ^ tb->flags) & HF_CS64_MASK) &&
+           scalar_mode(cpu, env, (tb->flags & HF_CS64_MASK) != 0);
+}
+
+/* DEC preserves carry. Track its last producer, including the zero-count
+ * rotation exception. No other flag is live across the loop latch. */
+static bool scalar_writes_carry(const X86ScalarInsn *op)
+{
+    if (op->op == SC_ROL || op->op == SC_ROR) {
+        return (op->value & (op->wide ? 63 : 31)) != 0;
+    }
+    return op->op >= SC_ADD && op->op <= SC_XOR;
+}
+
+/* Recognize a complete, single-page countdown loop. The canonical TB owns
+ * all source bytes and remains the fallback for every rejected entry. */
+bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
+                   X86ScalarLoop *loop)
+{
+    CPUX86State *env = cpu->env_ptr;
+    bool code64 = (tb->flags & HF_CS64_MASK) != 0;
+    unsigned n = tb->icount, offset = 0;
+    const uint8_t *code;
+    X86ScalarInsn *counter, *branch;
+
+    if (n < 3 || n > X86_LOOP_MAX_INSNS || !tb->size || tb->cs_base ||
+        (tb->pc & ~TARGET_PAGE_MASK) + tb->size > TARGET_PAGE_SIZE ||
+        tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - tb->size ||
+        !x86_loop_enter(env, tb)) {
+        return false;
+    }
+    code = scalar_cached_ptr(env, tb->pc, cpu_mmu_index(env, true),
+                             MMU_INST_FETCH);
+    if (!code) {
+        return false;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        int size = x86_decode_scalar(code + offset, tb->size - offset, code64,
+                                     &loop->ops[i]);
+        if (size <= 0) {
+            return false;
+        }
+        offset += size;
+    }
+    loop->body = n - 2;
+    counter = &loop->ops[loop->body];
+    branch = &loop->ops[n - 1];
+    if (offset != tb->size || branch->op != SC_JNZ ||
+        branch->value + offset != 0 ||
+        !(counter->op == SC_DEC ||
+          (counter->op == SC_SUB && counter->immediate &&
+           counter->value == 1))) {
+        return false;
+    }
+
+    loop->used = 0;
+    loop->written = 0;
+    loop->carry = -1;
+    for (unsigned i = 0; i < loop->body; ++i) {
+        X86ScalarInsn *op = &loop->ops[i];
+        if (op->op != SC_MOV && !(op->op >= SC_ADD && op->op <= SC_ROR)) {
+            return false;
+        }
+        loop->used |= 1u << op->dst;
+        if (!op->immediate && op->op < SC_INC) {
+            loop->used |= 1u << op->src;
+        }
+        if (op->op != SC_CMP && op->op != SC_TEST) {
+            loop->written |= 1u << op->dst;
+        }
+        if (scalar_writes_carry(op)) {
+            loop->carry = i;
+        }
+    }
+    if ((loop->written & (1u << counter->dst)) ||
+        (counter->op == SC_DEC && loop->carry < 0)) {
+        return false;
+    }
+    loop->reads_counter = loop->used & (1u << counter->dst);
+    loop->used |= 1u << counter->dst;
+    loop->written |= 1u << counter->dst;
+    if (counter->op == SC_SUB) {
+        loop->carry = -1;
+    }
     return true;
 }

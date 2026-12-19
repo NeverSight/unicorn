@@ -1,0 +1,193 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ * Lower guarded x86 countdown loops in the x86-64 TCG backend.
+ * Copyright (c) 2026 NeverD contributors
+ */
+#include "scalar-loop.h"
+
+/* Lower typed operands with the ordinary backend encoders. No guest register
+ * number is used as a host register, including for the stack and frame. */
+static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
+                            const TCGReg *regs, bool carry)
+{
+    TCGReg dst = regs[op->dst];
+    int w = op->wide ? P_REXW : 0;
+    static const int arithmetic[] = {
+        [SC_ADD] = ARITH_ADD, [SC_SUB] = ARITH_SUB, [SC_CMP] = ARITH_CMP,
+        [SC_OR] = ARITH_OR,   [SC_AND] = ARITH_AND, [SC_XOR] = ARITH_XOR,
+    };
+    int arith;
+
+    switch (op->op) {
+    case SC_MOV:
+        if (op->immediate) {
+            tcg_out_movi(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, dst, op->value);
+        } else if (!w) {
+            tcg_out_ext32u(s, dst, regs[op->src]);
+        } else {
+            tcg_out_mov(s, TCG_TYPE_I64, dst, regs[op->src]);
+        }
+        return;
+    case SC_INC:
+    case SC_DEC:
+        tgen_arithi(s, w | (op->op == SC_INC ? ARITH_ADD : ARITH_SUB), dst, 1,
+                    0);
+        return;
+    case SC_ROL:
+    case SC_ROR:
+        if (have_bmi2 && !carry) {
+            tcg_out_vex_modrm(s, OPC_RORX | w, dst, 0, dst);
+            tcg_out8(s, (op->op == SC_ROR ? op->value : -op->value) &
+                            (op->wide ? 63 : 31));
+        } else {
+            tcg_out_shifti(s, w | (op->op == SC_ROL ? SHIFT_ROL : SHIFT_ROR),
+                           dst, op->value & (op->wide ? 63 : 31));
+        }
+        break;
+    case SC_TEST:
+        /* TEST only clears the live carry, already initialized to zero. */
+        return;
+    case SC_ADD:
+    case SC_SUB:
+    case SC_XOR:
+    case SC_AND:
+    case SC_OR:
+    case SC_CMP:
+        arith = arithmetic[op->op];
+        if (op->immediate) {
+            tgen_arithi(s, w | arith, dst, op->value, carry);
+        } else {
+            tgen_arithr(s, w | arith, dst, regs[op->src]);
+        }
+        /* A constant AND can become zero-extension without setting flags. */
+        if (arith == ARITH_AND || arith == ARITH_OR || arith == ARITH_XOR) {
+            return;
+        }
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    if (carry) {
+        tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, TCG_REG_EDX);
+    }
+}
+
+static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
+{
+    static const TCGReg available[] = {
+        TCG_REG_RCX, TCG_REG_RBX, TCG_REG_RDI, TCG_REG_R8,
+        TCG_REG_R9,  TCG_REG_R10, TCG_REG_R11, TCG_REG_R12,
+        TCG_REG_R13, TCG_REG_R14, TCG_REG_R15,
+    };
+    const int decr = (int)offsetof(ArchCPU, neg.icount_decr.u32) -
+                     (int)offsetof(ArchCPU, env);
+    TCGReg regs[CPU_NB_REGS];
+    X86ScalarLoop loop;
+    unsigned assigned = 0;
+
+    /* At most one host operation per body instruction, two register transfers
+     * per guest register, plus the guards, flag save and back edge. */
+    QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS * 16 + CPU_NB_REGS * 16 + 256 >
+                      TCG_HIGHWATER);
+    if (!x86_plan_loop(s->uc->cpu, tb, &loop)) {
+        return;
+    }
+    for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
+        if (loop.used & (1u << r)) {
+            if (assigned == ARRAY_SIZE(available)) {
+                return;
+            }
+            regs[r] = available[assigned++];
+        }
+    }
+    const X86ScalarInsn *latch = &loop.ops[loop.body];
+    TCGReg count = regs[latch->dst];
+    TCGType width = latch->wide ? TCG_TYPE_I64 : TCG_TYPE_I32;
+    int w = latch->wide ? P_REXW : 0;
+    TCGLabel *normal = gen_new_label(s);
+    TCGLabel *body = gen_new_label(s);
+    TCGLabel *spill = gen_new_label(s);
+
+    tcg_out_ld(s, width, count, TCG_AREG0,
+               offsetof(CPUX86State, regs[latch->dst]));
+    tgen_arithi(s, w | ARITH_CMP, count, X86_LOOP_MIN_TRIPS, 0);
+    tcg_out_jxx(s, JCC_JB, normal, 0);
+    if (!loop.reads_counter) {
+        tgen_arithi(s, w | ARITH_CMP, count, INT32_MAX, 0);
+        tcg_out_jxx(s, JCC_JA, normal, 0);
+    }
+    tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
+    tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[1], (uintptr_t)tb);
+    tcg_out_call(s, (tcg_insn_unit *)x86_loop_enter);
+    tcg_out_brcond32(s, TCG_COND_EQ, TCG_REG_EAX, 0, 1, normal, 0);
+
+    for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
+        if (loop.used & (1u << r)) {
+            tcg_out_ld(s, TCG_TYPE_I64, regs[r], TCG_AREG0,
+                       offsetof(CPUX86State, regs[r]));
+        }
+    }
+    tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_EDX, latch->op == SC_SUB);
+    if (!loop.reads_counter) {
+        tgen_arithi(s, w | ARITH_SUB, count, 1, 0);
+    }
+    /* An immediate ADD or SUB can recover carry by undoing the operation
+     * on the spilled result. Avoid materializing it on every iteration. */
+    const X86ScalarInsn *last = &loop.ops[loop.body - 1];
+    bool recover = loop.carry == (int)loop.body - 1 && last->immediate &&
+                   (last->op == SC_ADD || last->op == SC_SUB);
+    /* Align short bodies to a host instruction fetch boundary. */
+    unsigned padding = -(uintptr_t)s->code_ptr & 31;
+    memset(s->code_ptr, 0x90, padding);
+    s->code_ptr += padding;
+    tcg_out_label(s, body, s->code_ptr);
+    for (unsigned i = 0; i < loop.body; ++i) {
+        tcg_out_loop_op(s, &loop.ops[i], regs,
+                        !recover && loop.carry == (int)i);
+    }
+    /* Leave the last trip to the normal TB. Poll at each back edge even
+     * when a timeout or uc_emu_stop arrives after the entry guard. */
+    tgen_arithi(s, w | ARITH_SUB, count, 1, 0);
+    if (loop.reads_counter) {
+        tgen_arithi(s, w | ARITH_CMP, count, 1, 0);
+        tcg_out_jxx(s, JCC_JE, spill, 1);
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, decr);
+        tcg_out8(s, 0);
+        tcg_out_jxx(s, JCC_JNS, body, 0);
+    } else {
+        /* With the last trip reserved and count <= INT32_MAX, one unsigned
+         * comparison tests both for zero remaining trips and for the sign
+         * bit set by cpu_exit. A nonzero low half can only exit earlier. */
+        tcg_out_modrm_offset(s, OPC_CMP_GvEv, count, TCG_AREG0, decr);
+        tcg_out_jxx(s, JCC_JA, body, 0);
+    }
+
+    tcg_out_label(s, spill, s->code_ptr);
+    if (!loop.reads_counter) {
+        tgen_arithi(s, w | ARITH_ADD, count, 1, 0);
+    }
+    for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
+        if (loop.written & (1u << r)) {
+            tcg_out_st(s, TCG_TYPE_I64, regs[r], TCG_AREG0,
+                       offsetof(CPUX86State, regs[r]));
+        }
+    }
+    if (recover) {
+        int undo = last->op == SC_ADD ? ARITH_SUB : ARITH_ADD;
+        tgen_arithi(s, undo | (last->wide ? P_REXW : 0), regs[last->dst],
+                    last->value, 1);
+        tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, TCG_REG_EDX);
+    }
+    /* Entry may observe cancellation before the remaining trip. Restore
+     * exactly the lazy state produced by the last completed decrement. */
+    CCOp cc = latch->op == SC_SUB ? (w ? CC_OP_SUBQ : CC_OP_SUBL)
+                                  : (w ? CC_OP_DECQ : CC_OP_DECL);
+    tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RDX, TCG_AREG0,
+               offsetof(CPUX86State, cc_src));
+    tcg_out_st(s, TCG_TYPE_I64, count, TCG_AREG0,
+               offsetof(CPUX86State, cc_dst));
+    tcg_out_sti(s, TCG_TYPE_I32, cc, TCG_AREG0, offsetof(CPUX86State, cc_op));
+    tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RAX, tb->pc);
+    tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_AREG0,
+               offsetof(CPUX86State, eip));
+    tcg_out_label(s, normal, s->code_ptr);
+}

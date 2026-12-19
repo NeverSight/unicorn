@@ -2,7 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
- * Modified by NeverD contributors, 2026-12-19: guard exit checks.
+ * Modified by NeverD contributors, 2026-12-19: guard exits and lower scalar loops.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -467,6 +467,7 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define OPC_SHIFT_cl	(0xd3)
 #define OPC_SARX        (0xf7 | P_EXT38 | P_SIMDF3)
 #define OPC_SHUFPS      (0xc6 | P_EXT)
+#define OPC_RORX        (0xf0 | P_EXT3A | P_SIMDF2)
 #define OPC_SHLX        (0xf7 | P_EXT38 | P_DATA16)
 #define OPC_SHRX        (0xf7 | P_EXT38 | P_SIMDF2)
 #define OPC_SHRD_Ib     (0xac | P_EXT)
@@ -1678,6 +1679,11 @@ static inline void tcg_out_call(TCGContext *s, tcg_insn_unit *dest)
 #endif
     tcg_out_branch(s, 1, dest);
 }
+
+#if defined(TARGET_X86_64) && TCG_TARGET_REG_BITS == 64 && UINTPTR_MAX == UINT64_MAX
+#define TCG_TARGET_HAS_TB_PREFIX
+#include "x86-loop.inc.c"
+#endif
 
 static void tcg_out_jmp(TCGContext *s, tcg_insn_unit *dest)
 {

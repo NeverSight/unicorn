@@ -29,13 +29,17 @@ static uint32_t next_value(uint32_t *state)
     return *state;
 }
 
-static size_t append_instruction(uint8_t *out, uint32_t *state, bool wide)
+static size_t append_instruction(uint8_t *out, uint32_t *state, bool wide,
+                                 bool keep_counter)
 {
     static const uint8_t binary[] = {0x01, 0x03, 0x09, 0x0b, 0x21,
                                      0x23, 0x29, 0x2b, 0x31, 0x33,
                                      0x39, 0x3b, 0x85, 0x89, 0x8b};
     static const uint8_t groups[] = {0, 1, 4, 5, 6, 7};
     uint32_t bits = next_value(state) >> 8;
+    if (keep_counter && (bits & 7) == 1) {
+        bits ^= 1; /* ECX is reserved for the loop latch. */
+    }
     unsigned reg = bits & 7;
     size_t n = 0;
     if (wide && (bits & 0x40))
@@ -43,6 +47,9 @@ static size_t append_instruction(uint8_t *out, uint32_t *state, bool wide)
     switch ((bits >> 12) % 6) {
     case 0:
     case 1:
+        if (keep_counter && ((bits >> 3) & 7) == 1) {
+            bits ^= 8;
+        }
         out[n++] = binary[(bits >> 16) % sizeof(binary)];
         out[n++] = 0xc0 | (bits & 63);
         break;
@@ -70,7 +77,7 @@ static size_t append_instruction(uint8_t *out, uint32_t *state, bool wide)
     return n;
 }
 
-static void differential(bool wide)
+static void differential(bool wide, bool loop)
 {
     const int regs32[] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX,
                           UC_X86_REG_EBX, UC_X86_REG_ESP, UC_X86_REG_EBP,
@@ -95,15 +102,40 @@ static void differential(bool wide)
                    Data));
     for (unsigned sample = 0; sample < 256; ++sample) {
         uint8_t code[512];
-        uint64_t start = Code + Page - 1 - (sample % 32);
+        uint64_t start = loop ? Code : Code + Page - 1 - (sample % 32);
         size_t n = 0;
-        unsigned length = 1 + sample % 53;
+        unsigned length = 1 + sample % (loop ? 12 : 53);
+        if (loop) {
+            /* add eax,-1 provides a carry input even in a loop of INCs. */
+            code[n++] = 0x83;
+            code[n++] = 0xc0;
+            code[n++] = 0xff;
+        }
         for (unsigned i = 0; i < length; ++i)
-            n += append_instruction(code + n, &seed, wide);
+            n += append_instruction(code + n, &seed, wide, loop);
+        if (loop) {
+            if (wide && (sample & 1))
+                code[n++] = 0x48;
+            if (sample & 2) {
+                code[n++] = 0x83; /* sub (e|r)cx,1 */
+                code[n++] = 0xe9;
+                code[n++] = 1;
+            } else {
+                code[n++] = 0xff; /* dec (e|r)cx */
+                code[n++] = 0xc9;
+            }
+            code[n++] = 0x75;
+            code[n] = (uint8_t)(0 - (n + 1));
+            ++n;
+        }
         for (unsigned r = 0; r < nr; ++r) {
             uint64_t high = next_value(&seed);
             uint32_t low = next_value(&seed);
             uint64_t full = (high << 32) | low;
+            if (loop && r == 1) {
+                low = 32 + sample;
+                full = (sample & 1) ? low : (high << 32) | low;
+            }
             for (unsigned i = 0; i < 2; i++) {
                 if (wide) {
                     OK(uc_reg_write(cpu[i], regs[r], &full));
@@ -113,7 +145,10 @@ static void differential(bool wide)
             }
         }
         uint32_t flags = (next_value(&seed) & 0x8d5) | 2;
-        size_t limit = sample % 3 == 0 ? 1 : sample % 3 == 1 ? length / 2 : 0;
+        size_t limit = loop              ? 0
+                       : sample % 3 == 0 ? 1
+                       : sample % 3 == 1 ? length / 2
+                                         : 0;
         for (unsigned i = 0; i < 2; i++) {
             OK(uc_reg_write(cpu[i], UC_X86_REG_EFLAGS, &flags));
             OK(uc_ctl_flush_tb(cpu[i]));
@@ -135,12 +170,65 @@ static void differential(bool wide)
 
 static void test_scalar32(void)
 {
-    differential(false);
+    differential(false, false);
 }
 
 static void test_scalar64(void)
 {
-    differential(true);
+    differential(true, false);
+}
+
+static void test_loops32(void)
+{
+    differential(false, true);
+}
+
+static void test_loops64(void)
+{
+    differential(true, true);
+}
+
+static void test_loop_stops(void)
+{
+    /* add eax,1 / dec ecx / jnz start */
+    const uint8_t code[] = {0x83, 0xc0, 1, 0xff, 0xc9, 0x75, 0xf9};
+    uc_engine *uc;
+    size_t timed_out = 0;
+    uint32_t a = 0, n = 128;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n);
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+    OK(uc_emu_start(uc, Code, Code + 3, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 3);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n + 1);
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 7));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 3);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n - 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n + 4);
+
+    n = INT32_MAX;
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 5000, 0));
+    OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
+    TEST_CHECK(timed_out != 0);
+    uint64_t pc = read_reg(uc, UC_X86_REG_RIP, true);
+    uint32_t left = read_reg(uc, UC_X86_REG_ECX, false);
+    a = read_reg(uc, UC_X86_REG_EAX, false);
+    TEST_CHECK(pc == Code || pc == Code + 3 || pc == Code + 5);
+    TEST_CHECK(left != 0);
+    TEST_CHECK(a == n - left + (pc == Code + 3));
+    if (left != n && pc == Code) {
+        uint32_t flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+        /* No carry from this ADD. DEC sets AF on a borrow from bit 4. */
+        TEST_CHECK((flags & 0x8d1) == ((left & 15) == 15 ? 0x10 : 0));
+    }
+    OK(uc_close(uc));
 }
 
 static void test_preserve_arithmetic_flags(void)
@@ -333,6 +421,9 @@ static void test_fetch_boundaries(void)
 
 TEST_LIST = {{"scalar32", test_scalar32},
              {"scalar64", test_scalar64},
+             {"loops32", test_loops32},
+             {"loops64", test_loops64},
+             {"loop_stops", test_loop_stops},
              {"preserve_arithmetic_flags", test_preserve_arithmetic_flags},
              {"rotate_through_carry", test_rotate_through_carry},
              {"stepping_permissions", test_stepping_permissions},

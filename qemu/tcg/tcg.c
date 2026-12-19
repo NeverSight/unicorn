@@ -2,7 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
- * Modified by NeverD contributors, 2026-12-19: cache instruction recovery data.
+ * Modified by NeverD contributors, 2026-12-19: cache recovery data and emit TB prefixes.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -3766,6 +3766,14 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
 #ifndef NDEBUG
     if (is_log_level_active(CPU_LOG_TB_IN_ASM)) {
         tcg_dump_ops(s, false, "TCG before codegen:");
+    }
+#endif
+#ifdef TCG_TARGET_HAS_TB_PREFIX
+    /* No register-allocated values are live yet. The prefix must fall
+     * through to the canonical block at a guest instruction boundary. */
+    tcg_out_tb_prefix(s, tb);
+    if (unlikely((void *)s->code_ptr > s->code_gen_highwater)) {
+        return -1;
     }
 #endif
     num_insns = -1;
