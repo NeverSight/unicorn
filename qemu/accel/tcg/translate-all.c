@@ -2,7 +2,7 @@
  *  Host code generation
  *
  *  Copyright (c) 2003 Fabrice Bellard
- *  Modified by NeverD contributors, 2026-12-19: protect translated RAM pages.
+ *  Modified by NeverD contributors, 2026-12-19: RAM protection and exit invalidation.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1146,7 +1146,11 @@ static void uc_tb_flush(struct uc_struct *uc) {
     tb_exec_lock(uc);
 }
 
-static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t len) 
+static void invalidate_phys_range(struct uc_struct *uc, ram_addr_t start,
+                                  ram_addr_t end, uint64_t exit_pc);
+
+static void invalidate_virtual_range(struct uc_struct *uc, uint64_t start_addr,
+                                     size_t len, uint64_t exit_pc)
 {
     tb_page_addr_t start, end;
 
@@ -1176,7 +1180,17 @@ static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t l
         return;
     }
 
-    tb_invalidate_phys_range(uc, start, end);
+    invalidate_phys_range(uc, start, end, exit_pc);
+}
+
+static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start, size_t len)
+{
+    invalidate_virtual_range(uc, start, len, 0);
+}
+
+static void uc_invalidate_exit(struct uc_struct *uc, uint64_t exit_pc)
+{
+    invalidate_virtual_range(uc, exit_pc - 1, 1, exit_pc);
 }
 
 static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb) 
@@ -1258,6 +1272,7 @@ void tcg_exec_init(struct uc_struct *uc, uint32_t tb_size)
     uc->l1_map = g_malloc0(sizeof(void *) * V_L1_MAX_SIZE);
     /* Invalidate / Cache TBs */
     uc->uc_invalidate_tb = uc_invalidate_tb;
+    uc->invalidate_exit = uc_invalidate_exit;
     uc->uc_gen_tb = uc_gen_tb;
     uc->tb_flush = uc_tb_flush;
 
@@ -1903,7 +1918,7 @@ static void
 tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collection *pages,
                                       PageDesc *p, tb_page_addr_t start,
                                       tb_page_addr_t end,
-                                      uintptr_t retaddr)
+                                      uintptr_t retaddr, uint64_t exit_pc)
 {
     TranslationBlock *tb;
     tb_page_addr_t tb_start, tb_end;
@@ -1932,6 +1947,15 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
        the code */
     PAGE_FOR_EACH_TB(p, tb, n) {
         assert_page_locked(p);
+#ifdef TARGET_I386
+        /* Invalidation at exit_pc - 1 is conservative. A terminating branch
+         * ending exactly there has no embedded halt and remains valid. Never
+         * apply this exception to code writes or explicit cache removal. */
+        if (exit_pc && tb->size && tb->pc + tb->size == exit_pc &&
+            !(tb_cflags(tb) & CF_UC_EXIT)) {
+            continue;
+        }
+#endif
         /* NOTE: this is subtle as a TB may span two physical pages */
         if (n == 0) {
             /* NOTE: tb_end may be after the end of the page, but
@@ -2007,7 +2031,7 @@ void tb_invalidate_phys_page_range(struct uc_struct *uc, tb_page_addr_t start, t
         return;
     }
     pages = page_collection_lock(uc, start, end);
-    tb_invalidate_phys_page_range__locked(uc, pages, p, start, end, 0);
+    tb_invalidate_phys_page_range__locked(uc, pages, p, start, end, 0, 0);
     page_collection_unlock(pages);
 }
 
@@ -2020,7 +2044,8 @@ void tb_invalidate_phys_page_range(struct uc_struct *uc, tb_page_addr_t start, t
  *
  * Called with mmap_lock held for user-mode emulation.
  */
-void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t end)
+static void invalidate_phys_range(struct uc_struct *uc, ram_addr_t start,
+                                  ram_addr_t end, uint64_t exit_pc)
 {
     struct page_collection *pages;
     tb_page_addr_t next;
@@ -2038,9 +2063,15 @@ void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t
         if (pd == NULL) {
             continue;
         }
-        tb_invalidate_phys_page_range__locked(uc, pages, pd, start, bound, 0);
+        tb_invalidate_phys_page_range__locked(uc, pages, pd, start, bound, 0,
+                                              exit_pc);
     }
     page_collection_unlock(pages);
+}
+
+void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t end)
+{
+    invalidate_phys_range(uc, start, end, 0);
 }
 
 /* len must be <= 8 and start must be a multiple of len.
@@ -2079,7 +2110,7 @@ bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *
     } else {
     do_invalidate:
         tb_invalidate_phys_page_range__locked(uc, pages, p, start, start + len,
-                                              retaddr);
+                                              retaddr, 0);
     }
     return true;
 }

@@ -651,6 +651,19 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
                 cflags = (cflags & ~CF_COUNT_MASK) | 1;
             }
 
+#ifdef TARGET_I386
+            /* A taken branch can land exactly on the exit. With no
+             * observers, avoid translating an empty synthetic halt or
+             * looking up a page past the last executed instruction. */
+            if (!uc->active_hook_entries && !uc->use_exits) {
+                CPUX86State *env = cpu->env_ptr;
+                target_ulong pc = env->segs[R_CS].base + env->eip;
+                if (unlikely(uc_addr_is_exit(uc, pc))) {
+                    cpu->exception_index = EXCP_HLT;
+                    break;
+                }
+            }
+#endif
             tb = tb_find(cpu, last_tb, tb_exit, cflags);
             if (unlikely(cpu->exit_request)) {
                 continue;

@@ -162,7 +162,84 @@ static void test_repeat(void)
     OK(uc_close(uc));
 }
 
+static void count_generated(uc_engine *uc, uc_tb *current, uc_tb *previous,
+                            void *opaque)
+{
+    ++*(unsigned *)opaque;
+}
+
+static void test_repeated_exit(void)
+{
+    /* A branch ending exactly at the exit owns only real instructions.
+     * Reusing the same exit should not generate this block twice. */
+    const uint8_t code[] = {0xeb, 1, 0xcc, 0x83, 0xc0, 1, 0xff, 0xc9, 0x75,
+                            0xf9, 0xff, 0xc3, 0xf4};
+    const uint64_t loop = Code + 3;
+    const uint64_t end = Code + 10;
+    uint32_t n = 16;
+    unsigned generated = 0;
+    uc_engine *uc;
+    uc_hook hook;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_EDGE_GENERATED, count_generated,
+                   &generated, loop, loop));
+    for (unsigned i = 0; i < 2; ++i) {
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_emu_start(uc, Code, end, 0, 0));
+        check_reg(uc, UC_X86_REG_RIP, end);
+        check_reg(uc, UC_X86_REG_EAX, (i + 1) * n);
+        TEST_CHECK(generated == 1);
+    }
+    /* Move the exit into the loop, then past the former exit. */
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+    OK(uc_emu_start(uc, Code, loop + 3, 0, 0));
+    check_reg(uc, UC_X86_REG_ECX, n);
+    check_reg(uc, UC_X86_REG_EAX, 2 * n + 1);
+    OK(uc_emu_start(uc, Code, end + 2, 0, 0));
+    check_reg(uc, UC_X86_REG_ECX, 0);
+    check_reg(uc, UC_X86_REG_EAX, 3 * n + 1);
+    check_reg(uc, UC_X86_REG_EBX, 1);
+    OK(uc_close(uc));
+}
+
+static void count_blocks(uc_engine *uc, uint64_t pc, uint32_t size, void *p)
+{
+    ++*(unsigned *)p;
+}
+
+static void test_exit_page_boundary(void)
+{
+    /* JMP to the next page, where the first run must not fetch anything.
+     * A later run must execute the real INC, even if the previous exit
+     * had a mapped page and the new exit is on a third page. */
+    const uint8_t jump[] = {0xeb, 0};
+    const uint8_t body[] = {0xff, 0xc0, 0xf4}; /* inc eax / hlt */
+    uc_engine *uc;
+    uc_hook hook;
+    uint64_t dest = Code + Page;
+    unsigned blocks = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, dest - 2, jump, sizeof(jump)));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, count_blocks, &blocks, 1, 0));
+    OK(uc_emu_start(uc, dest - 2, dest, 0, 0));
+    check_reg(uc, UC_X86_REG_RIP, dest);
+    OK(uc_mem_map(uc, dest, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, dest, body, sizeof(body)));
+    OK(uc_emu_start(uc, dest - 2, dest, 0, 0));
+    check_reg(uc, UC_X86_REG_RIP, dest);
+    TEST_CHECK(blocks == 2);
+    OK(uc_emu_start(uc, dest, Far, 0, 0));
+    check_reg(uc, UC_X86_REG_EAX, 1);
+    TEST_CHECK(blocks == 3);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"repeat", test_repeat},
+             {"exit_page_boundary", test_exit_page_boundary},
+             {"repeated_exit", test_repeated_exit},
              {"callback_transition", test_callback_transition},
              {"page_tail_and_fault", test_page_tail_and_fault},
              {"warm_loop", test_warm_loop},

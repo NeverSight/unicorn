@@ -316,6 +316,7 @@ struct uc_struct {
     uc_tcg_flush_tlb tcg_flush_tlb;
     uc_args_uc_t refresh_tlb_hooks;
     uc_invalidate_tb_t uc_invalidate_tb;
+    void (*invalidate_exit)(struct uc_struct *uc, uint64_t exit_pc);
     uc_gen_tb_t uc_gen_tb;
     uc_tb_flush_t tb_flush;
     uc_add_inline_hook_t add_inline_hook;
@@ -489,7 +490,8 @@ static inline int uc_addr_is_exit(uc_engine *uc, uint64_t addr)
     if (uc->use_exits) {
         return g_tree_lookup(uc->ctl_exits, (gpointer)(&addr)) == (gpointer)1;
     } else {
-        return uc->exits[uc->nested_level - 1] == addr;
+        /* Cache requests made outside a run have no active exit. */
+        return uc->nested_level && uc->exits[uc->nested_level - 1] == addr;
     }
 }
 

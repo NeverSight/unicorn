@@ -2,7 +2,7 @@
  * internal execution defines for qemu
  *
  *  Copyright (c) 2003 Fabrice Bellard
- * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
+ * Modified by NeverD contributors, 2026-12-19: identify counted and exit-dependent TBs.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -316,6 +316,8 @@ struct TranslationBlock {
 #define CF_PARALLEL    0x00080000 /* Generate code for a parallel context */
 #define CF_UC_COUNT    0x00100000 /* Charge the x86 instruction budget at entry */
 #define CF_UC_COUNT_HOOK 0x00200000 /* Charge via an instruction callback */
+/* Translation property only, not part of the cache key. */
+#define CF_UC_EXIT     0x00400000 /* Contains a synthetic x86 exit */
 #define CF_CLUSTER_MASK 0xff000000 /* Top 8 bits are cluster ID */
 #define CF_CLUSTER_SHIFT 24
 /* cflags' mask for hashing/comparison */

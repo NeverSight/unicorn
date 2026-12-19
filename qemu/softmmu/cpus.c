@@ -2,6 +2,7 @@
  * QEMU System Emulator
  *
  * Copyright (c) 2003-2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: invalidate exit-dependent TBs.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -206,7 +207,7 @@ static inline gboolean uc_exit_invalidate_iter(gpointer key, gpointer val, gpoin
         // While tb_invalidate_phys_range invalides [start, end)
         //
         // This function is designed to used with g_tree_foreach
-        uc->uc_invalidate_tb(uc, exit - 1, 1);
+        uc->invalidate_exit(uc, exit);
     }
 
     return false;

@@ -2,7 +2,7 @@
  *  i386 translation
  *
  *  Copyright (c) 2003 Fabrice Bellard
- * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
+ * Modified by NeverD contributors, 2026-12-19: counted execution and exit dependencies.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -17506,6 +17506,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(env->uc, s->pc)) {
+        s->base.tb->cflags |= CF_UC_EXIT;
         // imitate the HLT instruction
         gen_update_cc_op(s);
         gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
