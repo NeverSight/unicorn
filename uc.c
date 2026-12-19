@@ -576,6 +576,13 @@ UNICORN_EXPORT
 uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
 {
     UC_INIT(uc);
+#ifdef UNICORN_HAS_X86
+    if (uc->arch == UC_ARCH_X86) {
+        uc_err err = x86_read_batch(uc, regs, vals, count);
+        restore_jit_state(uc);
+        return err;
+    }
+#endif
     reg_read_t reg_read = uc->reg_read;
     void *env = uc->cpu->env_ptr;
     int mode = uc->mode;
@@ -613,10 +620,20 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
                           int count)
 {
     UC_INIT(uc);
+    int setpc = 0;
+#ifdef UNICORN_HAS_X86
+    if (uc->arch == UC_ARCH_X86) {
+        uc_err err = x86_write_batch(uc, regs, vals, count, &setpc);
+        if (!err && setpc) {
+            request_pc_change(uc, false);
+        }
+        restore_jit_state(uc);
+        return err;
+    }
+#endif
     reg_write_t reg_write = uc->reg_write;
     void *env = uc->cpu->env_ptr;
     int mode = uc->mode;
-    int setpc = 0;
     int i;
 
     for (i = 0; i < count; i++) {
@@ -689,14 +706,37 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
     return UC_ERR_OK;
 }
 
+/* Keep the addressable size argument off the stack of the direct
+ * x86 register paths. Other architectures retain the sized dispatch. */
+static QEMU_NOINLINE uc_err
+generic_read_reg(uc_engine *uc, int regid, void *value)
+{
+    size_t size = SIZE_MAX;
+    return uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, &size);
+}
+
 UNICORN_EXPORT
 uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
 {
     UC_INIT(uc);
-    size_t size = (size_t)-1;
-    uc_err err = uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, &size);
+    uc_err err;
+#ifdef UNICORN_HAS_X86
+    if (uc->arch == UC_ARCH_X86) {
+        err = x86_read_reg(uc, regid, value);
+    } else
+#endif
+    {
+        err = generic_read_reg(uc, regid, value);
+    }
     restore_jit_state(uc);
     return err;
+}
+
+static QEMU_NOINLINE uc_err
+generic_write_reg(uc_engine *uc, int regid, const void *value, int *setpc)
+{
+    size_t size = SIZE_MAX;
+    return uc->reg_write(uc->cpu->env_ptr, uc->mode, regid, value, &size, setpc);
 }
 
 UNICORN_EXPORT
@@ -704,9 +744,15 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
 {
     UC_INIT(uc);
     int setpc = 0;
-    size_t size = (size_t)-1;
-    uc_err err =
-        uc->reg_write(uc->cpu->env_ptr, uc->mode, regid, value, &size, &setpc);
+    uc_err err;
+#ifdef UNICORN_HAS_X86
+    if (uc->arch == UC_ARCH_X86) {
+        err = x86_write_reg(uc, regid, value, &setpc);
+    } else
+#endif
+    {
+        err = generic_write_reg(uc, regid, value, &setpc);
+    }
     if (err) {
         restore_jit_state(uc);
         return err;

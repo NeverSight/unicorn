@@ -1016,6 +1016,16 @@ static void test_register_batches(void)
     OK(uc_context_save(uc, ctx));
     for (unsigned saved = 0; saved < 2; ++saved) {
         size_t sizes[] = {8, 15, 8};
+        /* An absent size in a checked API must not select an unchecked
+         * register transfer, including through a saved context. */
+        uint32_t guard = 0xcccccccc;
+        uc_assert_err(UC_ERR_ARG,
+                      saved ? uc_context_reg_read2(ctx, ids[0], &guard, NULL) :
+                              uc_reg_read2(uc, ids[0], &guard, NULL));
+        TEST_CHECK(guard == 0xcccccccc);
+        uc_assert_err(UC_ERR_ARG,
+                      saved ? uc_context_reg_write2(ctx, ids[2], &guard, NULL) :
+                              uc_reg_write2(uc, ids[2], &guard, NULL));
         uc_assert_err(UC_ERR_OVERFLOW,
                       saved ? uc_context_reg_write_batch2(ctx, ids, checked,
                                                           sizes, 3) :

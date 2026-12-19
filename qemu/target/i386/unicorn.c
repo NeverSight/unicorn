@@ -391,11 +391,19 @@ static inline void write_vector(ZMMReg *reg, const void *value, unsigned lanes)
     }
 }
 
+/* An unsized operation passes NULL internally. Keep its SIZE_MAX
+ * placeholder local to each tier so the fast paths neither spill the
+ * capacity nor pass its address to the out-of-line special cases. */
 static QEMU_NOINLINE uc_err
 x86_read_special(CPUX86State *env, int mode, unsigned regid,
                  void *value, size_t *size)
 {
+    size_t capacity = SIZE_MAX;
     uc_err ret = UC_ERR_ARG;
+
+    if (!size) {
+        size = &capacity;
+    }
 
     switch (regid) {
     default:
@@ -771,11 +779,12 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
     return ret;
 }
 
-DEFAULT_VISIBILITY
-uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
-                size_t *size)
+static inline QEMU_ALWAYS_INLINE uc_err
+x86_read_value(CPUX86State *env, int mode, unsigned regid, void *value,
+               size_t *capacity)
 {
-    CPUX86State *env = _env;
+    size_t unchecked = SIZE_MAX;
+    size_t *size = capacity ? capacity : &unchecked;
     uc_err ret = UC_ERR_ARG;
 
     /* PC reads dominate external stepping. Share each width across modes
@@ -870,15 +879,49 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         read_vector(&env->xmm_regs[index], value, 8);
         return ret;
     default:
-        return x86_read_special(env, mode, regid, value, size);
+        return x86_read_special(env, mode, regid, value, capacity);
     }
+}
+
+DEFAULT_VISIBILITY
+uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
+                size_t *size)
+{
+    if (unlikely(!size)) {
+        return UC_ERR_ARG;
+    }
+    return x86_read_value(_env, mode, regid, value, size);
+}
+
+uc_err x86_read_reg(struct uc_struct *uc, unsigned regid, void *value)
+{
+    return x86_read_value(uc->cpu->env_ptr, uc->mode, regid, value, NULL);
+}
+
+uc_err x86_read_batch(struct uc_struct *uc, const int *regs,
+                      void *const *vals, int count)
+{
+    CPUX86State *env = uc->cpu->env_ptr;
+    int mode = uc->mode;
+    for (int i = 0; i < count; ++i) {
+        uc_err err = x86_read_value(env, mode, regs[i], vals[i], NULL);
+        if (err) {
+            return err;
+        }
+    }
+    return UC_ERR_OK;
 }
 
 static QEMU_NOINLINE uc_err
 x86_write_special(CPUX86State *env, int mode, unsigned regid,
                   const void *value, size_t *size, int *setpc)
 {
+    size_t capacity = SIZE_MAX;
     uc_err ret = UC_ERR_ARG;
+
+    if (!size) {
+        size = &capacity;
+    }
 
     switch (regid) {
     default:
@@ -1327,11 +1370,12 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
     return ret;
 }
 
-DEFAULT_VISIBILITY
-uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
-                 size_t *size, int *setpc)
+static inline QEMU_ALWAYS_INLINE uc_err
+x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
+                size_t *capacity, int *setpc)
 {
-    CPUX86State *env = _env;
+    size_t unchecked = SIZE_MAX;
+    size_t *size = capacity ? capacity : &unchecked;
     uc_err ret = UC_ERR_ARG;
 
     const X86GprView *view = gpr_view(mode, regid);
@@ -1411,7 +1455,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         write_vector(&env->xmm_regs[index], value, 8);
         break;
     default:
-        return x86_write_special(env, mode, regid, value, size, setpc);
+        return x86_write_special(env, mode, regid, value, capacity, setpc);
     }
     if (index >= 16) {
         env->xstate_bv |= XSTATE_Hi16_ZMM_MASK;
@@ -1419,6 +1463,38 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         env->xstate_bv |= XSTATE_ZMM_Hi256_MASK;
     }
     return ret;
+}
+
+DEFAULT_VISIBILITY
+uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+                 size_t *size, int *setpc)
+{
+    if (unlikely(!size)) {
+        return UC_ERR_ARG;
+    }
+    return x86_write_value(_env, mode, regid, value, size, setpc);
+}
+
+uc_err x86_write_reg(struct uc_struct *uc, unsigned regid, const void *value,
+                     int *setpc)
+{
+    return x86_write_value(uc->cpu->env_ptr, uc->mode, regid, value, NULL,
+                           setpc);
+}
+
+uc_err x86_write_batch(struct uc_struct *uc, const int *regs,
+                       void *const *vals, int count, int *setpc)
+{
+    CPUX86State *env = uc->cpu->env_ptr;
+    int mode = uc->mode;
+    for (int i = 0; i < count; ++i) {
+        uc_err err = x86_write_value(env, mode, regs[i], vals[i], NULL,
+                                     setpc);
+        if (err) {
+            return err;
+        }
+    }
+    return UC_ERR_OK;
 }
 
 static bool x86_stop_interrupt(struct uc_struct *uc, int intno)
