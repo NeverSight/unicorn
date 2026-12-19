@@ -151,8 +151,74 @@ static void hook_replaced_flags(void)
         run_matrix(fault, true);
 }
 
+static void save_flags(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
+{
+    uc_context *saved = opaque;
+    uint32_t flags = 0;
+    (void)size;
+    TEST_CHECK(pc == Code + 3);
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
+    TEST_CHECK((flags & 0xcd5) == 0x455);
+    OK(uc_context_save(uc, saved));
+}
+
+static void save_on_write(uc_engine *uc, uc_mem_type type, uint64_t address,
+                          int size, int64_t value, void *opaque)
+{
+    uint32_t pc = 0;
+    TEST_CHECK(type == UC_MEM_WRITE && address == Data && size == 1);
+    TEST_CHECK(value == 0);
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &pc));
+    save_flags(uc, pc, size, opaque);
+}
+
+static void hook_saved_flags(void)
+{
+    /* STD / ADD AL,1 / MOV [EDI],AL / CLD / LODSB. Save at the store,
+     * restore after CLD and consume the saved direction in LODSB. */
+    const uint8_t bytes[] = {0xfd, 0x04, 1, 0x88, 7, 0xfc, 0xac};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned on_write = 0; on_write < 2; ++on_write) {
+            uc_engine *uc;
+            uc_context *saved;
+            uc_hook hook;
+            uint32_t a = 0xff, di = Data, si = Data + 4, flags = 0;
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            OK(uc_context_alloc(uc, &saved));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+            OK(uc_mem_write(uc, Code, bytes, sizeof(bytes)));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &di));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &si));
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+            if (on_write) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, save_on_write,
+                               saved, 1, 0));
+            } else {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, save_flags, saved,
+                               Code + 3, Code + 3));
+            }
+            OK(uc_emu_start(uc, Code, Code + 6, 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
+            TEST_CHECK((flags & 0xcd5) == 0x55);
+            OK(uc_context_reg_read(saved, UC_X86_REG_EFLAGS, &flags));
+            TEST_CHECK((flags & 0xcd5) == 0x455);
+            OK(uc_context_restore(uc, saved));
+            OK(uc_emu_start(uc, Code + 6, Code + sizeof(bytes), 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_ESI, &si));
+            TEST_CHECK(si == Data + 3);
+            TEST_MSG("mode=%d write=%u si=0x%x", modes[m], on_write, si);
+            OK(uc_context_free(saved));
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"observed_memory", observed_memory},
              {"unmapped_memory", unmapped_memory},
              {"protected_memory", protected_memory},
              {"hook_replaced_flags", hook_replaced_flags},
+             {"hook_saved_flags", hook_saved_flags},
              {NULL, NULL}};

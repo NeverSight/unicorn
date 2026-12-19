@@ -421,10 +421,9 @@ void x86_cpu_exec_enter(CPUState *cs)
     X86CPU *cpu = X86_CPU(cs);
     CPUX86State *env = &cpu->env;
 
-    /* Register writes and reset initialize the lazy flags, and public
-     * EFLAGS reads already use cpu_compute_eflags. Keep CC_OP and its
-     * operands across steps, context restores and re-entry from hooks. */
-    env->df = 1 - (2 * ((env->eflags >> 10) & 1));
+    /* Reset and register writes initialize both DF and the lazy CCs.
+     * A context saved in a callback can have a newer direction in env->df
+     * than in the packed flags. Keep both live across re-entry. */
     env->eflags &= ~(DF_MASK | CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
 }
 
