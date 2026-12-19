@@ -3,7 +3,7 @@
  */
 #include "unicorn_test.h"
 
-enum { Code = 0x1000, Page = 0x1000, Far = 0x8000 };
+enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, Far = 0x8000 };
 
 static void check_reg(uc_engine *uc, int reg, uint64_t expected)
 {
@@ -129,6 +129,127 @@ static void test_page_tail_and_fault(void)
     OK(uc_close(uc));
 }
 
+static void test_rep_overlap(void)
+{
+    /* The destination overlaps later source elements. A snapshot-style
+     * memmove produces the wrong bytes for this direction of propagation. */
+    static const uint8_t movs[][3] = {
+        {0xf3, 0xa4}, {0xf3, 0x66, 0xa5}, {0xf3, 0xa5}, {0xf3, 0x48, 0xa5}};
+    for (unsigned k = 0; k < 4; ++k) {
+        for (unsigned reverse = 0; reverse < 2; ++reverse) {
+            unsigned width = 1u << k;
+            uint8_t expected[2 * Page], actual[2 * Page];
+            uint32_t count = 513;
+            uint32_t src = reverse ? Data + 2 * Page - 16 : Data + 8;
+            uint32_t dst = reverse ? src - 1 : src + 1;
+            uint32_t flags = 0x47 | (reverse << 10);
+            int delta = reverse ? -(int)width : (int)width;
+            uc_engine *uc;
+            for (unsigned i = 0; i < sizeof(expected); ++i) {
+                expected[i] = (uint8_t)(i * 77 + 41);
+            }
+            OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            OK(uc_mem_map(uc, Data, sizeof(expected),
+                          UC_PROT_READ | UC_PROT_WRITE));
+            OK(uc_mem_write(uc, Data, expected, sizeof(expected)));
+            unsigned length = 2 + (k & 1);
+            OK(uc_mem_write(uc, Code, movs[k], length));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &src));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &dst));
+            OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+            OK(uc_emu_start(uc, Code, Code + length, 0, 0));
+            for (unsigned i = 0; i < count; ++i) {
+                memmove(expected + (dst - Data), expected + (src - Data),
+                        width);
+                src += delta;
+                dst += delta;
+            }
+            uint32_t live_flags = 0;
+            OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &live_flags));
+            TEST_CHECK(live_flags == flags);
+            check_reg(uc, UC_X86_REG_RSI, src);
+            check_reg(uc, UC_X86_REG_RDI, dst);
+            check_reg(uc, UC_X86_REG_RCX, 0);
+            OK(uc_mem_read(uc, Data, actual, sizeof(actual)));
+            TEST_CHECK(memcmp(expected, actual, sizeof(expected)) == 0);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+static void test_rep_fault_resume(void)
+{
+    const uint8_t code[] = {0xf3, 0xa4}; /* rep movsb */
+    uc_engine *uc;
+    uint32_t src = Data, dst = Far + 7, count = Page + 17;
+    uint8_t input[Page + 17], output[Page + 17];
+    for (unsigned i = 0; i < count; ++i) {
+        input[i] = (uint8_t)(i * 17 + (i >> 8));
+    }
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_map(uc, Far, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_map(uc, Far + Page, Page, UC_PROT_READ));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_mem_write(uc, src, input, sizeof(input)));
+    OK(uc_reg_write(uc, UC_X86_REG_ESI, &src));
+    OK(uc_reg_write(uc, UC_X86_REG_EDI, &dst));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+    uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(uc, Code, Code + 2, 0, 0));
+    check_reg(uc, UC_X86_REG_EIP, Code);
+    check_reg(uc, UC_X86_REG_EDI, Far + Page);
+    check_reg(uc, UC_X86_REG_ESI, Data + Page - 7);
+    check_reg(uc, UC_X86_REG_ECX, 24);
+    OK(uc_mem_read(uc, dst, output, sizeof(output)));
+    TEST_CHECK(memcmp(input, output, Page - 7) == 0);
+    TEST_CHECK(output[Page - 7] == 0);
+    OK(uc_mem_protect(uc, Far + Page, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
+    check_reg(uc, UC_X86_REG_ECX, 0);
+    check_reg(uc, UC_X86_REG_ESI, src + count);
+    check_reg(uc, UC_X86_REG_EDI, dst + count);
+    OK(uc_mem_read(uc, dst, output, sizeof(output)));
+    TEST_CHECK(memcmp(input, output, sizeof(input)) == 0);
+    OK(uc_close(uc));
+}
+
+static void test_rep_fill_backward(void)
+{
+    const uint8_t code[] = {0xf3, 0x48, 0xab}; /* rep stosq */
+    const uint64_t pattern = UINT64_C(0xaded25961f03aab2);
+    uint64_t count = Page / 8 + 9, end = Data + 2 * Page;
+    uint64_t dst = end - 8, zero = 0;
+    uint32_t flags = 0x447;
+    uint8_t bytes[2 * Page];
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &pattern));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &dst));
+    OK(uc_reg_write(uc, UC_X86_REG_RCX, &zero));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    check_reg(uc, UC_X86_REG_RDI, dst);
+    OK(uc_mem_map(uc, Data, sizeof(bytes), UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_reg_write(uc, UC_X86_REG_RCX, &count));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    check_reg(uc, UC_X86_REG_RDI, dst - count * 8);
+    check_reg(uc, UC_X86_REG_RCX, 0);
+    check_reg(uc, UC_X86_REG_EFLAGS, flags);
+    OK(uc_mem_read(uc, Data, bytes, sizeof(bytes)));
+    for (unsigned i = 0; i < sizeof(bytes); ++i) {
+        uint8_t expect = Data + i < end - count * 8
+                             ? 0
+                             : (uint8_t)(pattern >> (8 * (i % 8)));
+        TEST_CHECK(bytes[i] == expect);
+    }
+    OK(uc_close(uc));
+}
+
 static void test_repeat(void)
 {
     /* A repeated string instruction can branch back to itself. Count
@@ -238,6 +359,9 @@ static void test_exit_page_boundary(void)
 }
 
 TEST_LIST = {{"repeat", test_repeat},
+             {"rep_overlap", test_rep_overlap},
+             {"rep_fill_backward", test_rep_fill_backward},
+             {"rep_fault_resume", test_rep_fault_resume},
              {"exit_page_boundary", test_exit_page_boundary},
              {"repeated_exit", test_repeated_exit},
              {"callback_transition", test_callback_transition},

@@ -379,6 +379,148 @@ static int scalar_cross_page(CPUX86State *env, target_ulong pc,
     return x86_decode_scalar(bytes, sizeof(bytes), code64, insn);
 }
 
+/* A chunk contains only whole elements on one page. A split element, a
+ * slow tag or an inaccessible page resumes at REP with the registers from
+ * the preceding completed chunk. */
+static unsigned string_page_count(target_ulong addr, unsigned width,
+                                  bool backward)
+{
+    unsigned offset = addr & ~TARGET_PAGE_MASK;
+
+    if (offset > TARGET_PAGE_SIZE - width) {
+        return 0;
+    }
+    return backward ? 1 + offset / width : (TARGET_PAGE_SIZE - offset) / width;
+}
+
+static void string_fill(uint8_t *dst, target_ulong value, unsigned width,
+                        unsigned bytes)
+{
+    switch (width) {
+    case 1:
+        memset(dst, value, bytes);
+        break;
+    case 2:
+        for (unsigned i = 0; i < bytes; i += 2) {
+            stw_le_p(dst + i, value);
+        }
+        break;
+    case 4:
+        for (unsigned i = 0; i < bytes; i += 4) {
+            stl_le_p(dst + i, value);
+        }
+        break;
+    case 8:
+        for (unsigned i = 0; i < bytes; i += 8) {
+            stq_le_p(dst + i, value);
+        }
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static void string_copy(uint8_t *dst, const uint8_t *src, unsigned width,
+                        unsigned bytes, bool backward)
+{
+    uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
+
+    if (d - s >= bytes && s - d >= bytes) {
+        memcpy(dst, src, bytes);
+        return;
+    }
+    /* A later MOVS can read a previous store. For aliasing operands the
+     * guest order, including overlapping bytes in one element, matters. */
+    for (unsigned i = 0; i < bytes; i += width) {
+        unsigned offset = backward ? bytes - i - width : i;
+        memmove(dst + offset, src + offset, width);
+    }
+}
+
+/* Only the ordinary address size and flat DS/ES are admitted. Counted
+ * execution retains TCG's per-iteration instruction boundaries. */
+static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
+                      unsigned available, bool code64)
+{
+    CPUX86State *env = cpu->env_ptr;
+    const uint8_t *code = page + (pc & ~TARGET_PAGE_MASK);
+    target_ulong mask = code64 ? UINT64_MAX : UINT32_MAX;
+    target_ulong left = env->regs[R_ECX] & mask;
+    bool backward = env->df < 0;
+    int mmu = cpu_mmu_index(env, false);
+    unsigned n = 1, width = 4;
+    bool copy;
+
+    if (available < 2 || env->segs[R_ES].base) {
+        return 0;
+    }
+    if (code[n] == 0x66 || (code64 && code[n] == 0x48)) {
+        width = code[n++] == 0x66 ? 2 : 8;
+    }
+    if (n == available || pc > mask - (n + 1)) {
+        return 0;
+    }
+    switch (code[n++]) {
+    case 0xa4: /* MOVSB */
+        width = 1;
+        /* fall through */
+    case 0xa5:
+        copy = true;
+        break;
+    case 0xaa: /* STOSB */
+        width = 1;
+        /* fall through */
+    case 0xab:
+        copy = false;
+        break;
+    default:
+        return 0;
+    }
+
+    while (left) {
+        target_ulong si = env->regs[R_ESI] & mask;
+        target_ulong di = env->regs[R_EDI] & mask;
+        unsigned count = MIN(left, string_page_count(di, width, backward));
+        const uint8_t *src = NULL;
+        uint8_t *dst;
+
+        if (copy) {
+            count = MIN(count, string_page_count(si, width, backward));
+        }
+        if (!count || atomic_read(&cpu->exit_request)) {
+            return 0;
+        }
+        if (copy) {
+            src = tlb_vaddr_to_host(env, si, MMU_DATA_LOAD, mmu);
+            if (!src) {
+                return 0;
+            }
+        }
+        dst = tlb_vaddr_to_host(env, di, MMU_DATA_STORE, mmu);
+        if (!dst) {
+            return 0;
+        }
+        unsigned bytes = count * width;
+        unsigned adjust = backward ? bytes - width : 0;
+        uintptr_t start = (uintptr_t)dst - adjust;
+        if (start - (uintptr_t)page < TARGET_PAGE_SIZE ||
+            (uintptr_t)page - start < bytes) {
+            return 0; /* Keep writes to the executing page on the SMC path. */
+        }
+        target_ulong delta = backward ? -(target_ulong)bytes : bytes;
+        if (copy) {
+            string_copy(dst - adjust, src - adjust, width, bytes, backward);
+            env->regs[R_ESI] = (si + delta) & mask;
+        } else {
+            string_fill(dst - adjust, env->regs[R_EAX], width, bytes);
+        }
+        env->regs[R_EDI] = (di + delta) & mask;
+        left -= count;
+        env->regs[R_ECX] = left;
+    }
+    return n;
+}
+
 bool x86_run_scalar(CPUState *cpu)
 {
     CPUX86State *env = cpu->env_ptr;
@@ -406,6 +548,14 @@ bool x86_run_scalar(CPUState *cpu)
             if (!base) {
                 break;
             }
+        }
+        if (unlikely(base[offset] == 0xf3) && !left) {
+            size = scalar_rep(cpu, base, pc, available, code64);
+            if (!size) {
+                break;
+            }
+            pc += size;
+            continue;
         }
         size = x86_decode_scalar(base + offset, available, code64, &insn);
         if (unlikely(size < 0)) {
