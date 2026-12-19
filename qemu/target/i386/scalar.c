@@ -56,11 +56,13 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
         insn->wide = false;
         insn->dst = R_EAX;
         bytes = 1;
-    } else if (op == 0x184 || op == 0x185) {
-        insn->op = op == 0x184 ? SC_JZ : SC_JNZ;
-        bytes = 4;
-    } else if (op == 0xeb || op == 0xe9 || op == 0x74 || op == 0x75) {
-        insn->op = op == 0x74 ? SC_JZ : op == 0x75 ? SC_JNZ : SC_JMP;
+    } else if ((op & ~X86_CONDITION_MASK) == 0x70 ||
+               (op & ~X86_CONDITION_MASK) == 0x180) {
+        insn->op = SC_JCC;
+        insn->condition = op & X86_CONDITION_MASK;
+        bytes = op < 0x100 ? 1 : 4;
+    } else if (op == 0xeb || op == 0xe9) {
+        insn->op = SC_JMP;
         bytes = op == 0xe9 ? 4 : 1;
     } else if ((op < 0x40 && (op & 7) == 5) || op == 0xa9) {
         insn->op = op == 0xa9 ? SC_TEST : group1[op >> 3];
@@ -393,13 +395,12 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
     case SC_MOV:
         env->regs[insn->dst] = b & mask;
         return true;
-    case SC_JZ:
-    case SC_JNZ:
+    case SC_JCC:
         if (cached_block) {
             return false;
         }
-        if (!!(cpu_cc_compute_all(env, env->cc_op) & CC_Z) !=
-            (insn->op == SC_JZ)) {
+        if (!x86_condition_holds(insn->condition,
+                                 cpu_cc_compute_all(env, env->cc_op))) {
             return true;
         }
         /* fall through */
@@ -900,11 +901,11 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
             size = scalar_cross_page(env, pc, code, available, code64, &op);
         }
         target_ulong limit = code64 ? UINT64_MAX : UINT32_MAX;
-        if (size <= 0 || op.op > SC_JNZ || pc > limit - size) {
+        if (size <= 0 || op.op > SC_JCC || pc > limit - size) {
             break;
         }
         target_ulong next = pc + size;
-        /* Ensure both successors fit before the hook can change ZF. */
+        /* Ensure both successors fit before the hook can change flags. */
         if (op.op >= SC_JMP &&
             ((target_long)op.value < 0 || op.value > limit - next)) {
             break;
@@ -1377,7 +1378,12 @@ static int decode_loop_op(const uint8_t *code, unsigned available, bool code64,
     return n + 3;
 }
 
-/* A forward zero/nonzero branch over one register operation can use a
+static bool scalar_loop_backedge(const X86ScalarInsn *op)
+{
+    return op->op == SC_JCC && op->condition == X86_CONDITION_NE;
+}
+
+/* A forward conditional branch over one register operation can use a
  * conditional move. Only inspect the already resident executable page, and
  * include every decoded byte in the TB's invalidation coverage. */
 static unsigned scalar_loop_tail(X86ScalarLoop *loop, unsigned n,
@@ -1387,7 +1393,7 @@ static unsigned scalar_loop_tail(X86ScalarLoop *loop, unsigned n,
     X86ScalarInsn *branch = &loop->ops[n - 1];
     X86ScalarOp test = loop->ops[n - 2].op;
 
-    if ((branch->op != SC_JZ && branch->op != SC_JNZ) || !branch->value ||
+    if (branch->op != SC_JCC || !branch->value ||
         branch->value > TARGET_MAX_INSN_SIZE ||
         (test != SC_TEST && test != SC_TEST_BYTE && test != SC_CMP)) {
         return n;
@@ -1411,10 +1417,10 @@ static unsigned scalar_loop_tail(X86ScalarLoop *loop, unsigned n,
         }
         loop->extent += size;
         ++n;
-        if (op->op == SC_JNZ) {
+        if (scalar_loop_backedge(op)) {
             return n;
         }
-        if (op->op == SC_JZ || op->op == SC_JMP) {
+        if (op->op == SC_JCC || op->op == SC_JMP) {
             return 0;
         }
     }
@@ -1461,7 +1467,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         return false;
     }
     branch = &loop->ops[n - 1];
-    if (branch->op != SC_JNZ || branch->value + loop->extent != 0) {
+    if (!scalar_loop_backedge(branch) || branch->value + loop->extent != 0) {
         return false;
     }
     loop->body = n - 2;

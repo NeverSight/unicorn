@@ -119,6 +119,56 @@ typedef enum X86Seg {
 #define CC_S    0x0080
 #define CC_O    0x0800
 
+/* Four-bit conditions used by Jcc, CMOVcc and CMPccXADD. */
+#define X86_CONDITION_MASK 0xf
+#define X86_CONDITION_NE 0x5
+
+static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
+{
+    const bool overflow = (flags & CC_O) != 0;
+    const bool carry = (flags & CC_C) != 0;
+    const bool zero = (flags & CC_Z) != 0;
+    const bool sign = (flags & CC_S) != 0;
+    const bool parity = (flags & CC_P) != 0;
+
+    switch (condition & X86_CONDITION_MASK) {
+    case 0x0:
+        return overflow;
+    case 0x1:
+        return !overflow;
+    case 0x2:
+        return carry;
+    case 0x3:
+        return !carry;
+    case 0x4:
+        return zero;
+    case X86_CONDITION_NE:
+        return !zero;
+    case 0x6:
+        return carry || zero;
+    case 0x7:
+        return !carry && !zero;
+    case 0x8:
+        return sign;
+    case 0x9:
+        return !sign;
+    case 0xa:
+        return parity;
+    case 0xb:
+        return !parity;
+    case 0xc:
+        return sign != overflow;
+    case 0xd:
+        return sign == overflow;
+    case 0xe:
+        return zero || sign != overflow;
+    case 0xf:
+        return !zero && sign == overflow;
+    default:
+        g_assert_not_reached();
+    }
+}
+
 #define TF_SHIFT   8
 #define IOPL_SHIFT 12
 #define VM_SHIFT   17
@@ -1917,7 +1967,7 @@ typedef enum APXScalarOp {
 
 /* Internal descriptor for APX CMPccXADD. */
 #define APX_CMPCC_CONDITION_SHIFT 0
-#define APX_CMPCC_CONDITION_MASK 0xf
+#define APX_CMPCC_CONDITION_MASK X86_CONDITION_MASK
 #define APX_CMPCC_COMPARE_SHIFT 4
 #define APX_CMPCC_ADD_SHIFT 9
 #define APX_CMPCC_REG_MASK 0x1f

@@ -131,7 +131,9 @@ static void tcg_out_loop_select(TCGContext *s, const X86ScalarLoop *loop,
     const X86ScalarInsn *test = branch - 1, *op = branch + 1;
     TCGReg dst = regs[op->dst], lhs = regs[test->dst];
     int w = test->wide ? P_REXW : 0;
-    int update = branch->op == SC_JZ ? JCC_JNE : JCC_JE;
+    /* A taken branch skips the operation. Invert just the low bit of
+     * the four-bit condition validated by the decoder. */
+    int update = branch->condition ^ 1;
 
     tcg_out_mov(s, TCG_TYPE_I64, tmp, dst);
     tcg_out_loop_op(s, op, regs, tmp, false, -1, 0);
@@ -141,8 +143,11 @@ static void tcg_out_loop_select(TCGContext *s, const X86ScalarLoop *loop,
         } else {
             tgen_arithr(s, ARITH_CMP | w, lhs, regs[test->src]);
         }
+    } else if (test->op == SC_TEST_BYTE) {
+        /* SF must come from bit seven, including for a signed branch. */
+        tcg_out_modrm(s, OPC_GRP3_Eb, EXT3_TEST, lhs);
+        tcg_out8(s, test->value);
     } else if (test->immediate) {
-        /* For TEST r8,imm8 the zero-extended mask gives the same ZF. */
         tcg_out_modrm(s, OPC_GRP3_Ev | w, EXT3_TEST, lhs);
         tcg_out32(s, test->value);
     } else {

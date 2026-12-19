@@ -495,6 +495,7 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define OPC_VZEROUPPER  (0x77 | P_EXT)
 #define OPC_XCHG_ax_r32	(0x90)
 
+#define OPC_GRP3_Eb	(0xf6 | P_REXB_RM)
 #define OPC_GRP3_Ev	(0xf7)
 #define OPC_GRP5	(0xff)
 #define OPC_GRP14       (0x73 | P_EXT | P_DATA16)
