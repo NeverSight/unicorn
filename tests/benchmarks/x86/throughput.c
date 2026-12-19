@@ -65,6 +65,9 @@ enum workload {
     slice_stop,
     array_sum,
     array_update,
+    cold_alu,
+    short_alu,
+    step_alu,
     workload_count
 };
 
@@ -78,12 +81,13 @@ static const char *const names[] = {
     "pointer-chase", "block-traced", "observed-memory", "cold-traced",
     "cold-observed", "ascending", "short-observed", "cold-jumps",
     "cold-hook", "short-hook", "short-traced", "slice-stop",
-    "array-sum", "array-update"};
+    "array-sum", "array-update", "cold-alu", "short-alu", "step-alu"};
 
 static bool repeated_start(enum workload w)
 {
     return w == short_program || w == short_memory || w == short_observed ||
-           w == short_hook || w == short_traced || w == slice_stop;
+           w == short_hook || w == short_traced || w == slice_stop ||
+           w == short_alu;
 }
 
 static bool combined_hooks(enum workload w)
@@ -229,6 +233,9 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     /* add eax,ebx / xor eax,edx / add edx,3 / inc ebx / cmp ebx,ecx */
     static const uint8_t ascend[] = {1, 0xd8, 0x31, 0xd0, 0x83, 0xc2,
                                      3, 0xff, 0xc3, 0x39, 0xcb};
+    /* ADD EAX,[EDI] / XOR [EDI],EDX / ROL EAX,5 / ADD EDX,3 */
+    static const uint8_t direct[] = {3,    7, 0x31, 0x17, 0xc1,
+                                     0xc0, 5, 0x83, 0xc2, 3};
     /* ADD EAX,[EDI+EBX*4] or ADD [EDI+EBX*4],EDX and ADD EDX,3.
      * Increment EBX modulo the number of 32-bit words in either case. */
     static const uint8_t sum[] = {3,    4,    0x9f, 0xff, 0xc3, 0x81,
@@ -253,6 +260,7 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     static const uint8_t call_loop[] = {
         0xe8, 9,    0,    0, 0,    0x83, 0xc2, 3,    0xff, 0xc9,
         0x75, 0xf4, 0xeb, 5, 0x52, 0x01, 0xd0, 0x5a, 0xc3};
+    bool alu = w == cold_alu || w == short_alu || w == step_alu;
     bool memory = w == memory_loop || w == wide_memory || w == cold_memory ||
                   w == distant_hook || w == local_hook || w == step_memory ||
                   w == short_memory || w == short_hook || w == cold_hook ||
@@ -293,6 +301,9 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             } else if (w == conditional) {
                 body = branch;
                 size = sizeof(branch);
+            } else if (alu) {
+                body = direct;
+                size = sizeof(direct);
             } else if (w == array_sum) {
                 body = sum;
                 size = sizeof(sum);
@@ -346,6 +357,11 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             p->a = (uint32_t)(p->a + words[i % stream_words]);
             p->instructions += 5;
             continue;
+        } else if (alu) {
+            uint32_t value = p->a + words[0];
+            words[0] ^= (uint32_t)p->d;
+            p->a = (value << 5) | (value >> 27);
+            p->instructions += cold || repeated ? 4 : 6;
         } else if (w == array_update) {
             words[i % stream_words] += (uint32_t)p->d;
             p->instructions += 6;
@@ -382,7 +398,7 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     }
     if (memory) {
         put_le(p->expected, p->a, wide ? 8 : 4);
-    } else if (w == stream || w == array_update) {
+    } else if (w == stream || w == array_update || alu) {
         for (unsigned i = 0; i < stream_words; ++i) {
             put_le(p->expected + 4 * i, words[i], 4);
         }
@@ -491,12 +507,12 @@ static void run(uc_mode mode, enum workload w)
     const bool cold = w == cold_linear || w == cold_branches ||
                       w == cold_memory || w == cold_mixed ||
                       w == cold_traced || w == cold_observed || w == cold_jumps ||
-                      w == cold_hook;
+                      w == cold_hook || w == cold_alu;
     const bool observe_all = combined_hooks(w);
     const bool trace_code = w == traced || w == cold_traced || w == cold_jumps ||
                             w == short_traced;
     const bool wide = w == wide_integer || w == wide_memory;
-    const bool step = w == single_step || w == step_memory;
+    const bool step = w == single_step || w == step_memory || w == step_alu;
     const bool long_mode = mode == UC_MODE_64;
     const bool repeated = repeated_start(w);
     const unsigned loops = repeated ? short_runs
@@ -593,7 +609,7 @@ static void run(uc_mode mode, enum workload w)
     verify("a", read_reg(uc, a_reg, wide), p.a);
     verify("d", read_reg(uc, d_reg, wide), p.d);
     verify("ebx", read_reg(uc, UC_X86_REG_EBX, false),
-           w == stream || w == array_sum || w == array_update
+           (w == stream || w == array_sum || w == array_update)
                ? loops % stream_words
            : w == byte_table    ? loops % data_size
            : w == pointer_chase ? p.index
