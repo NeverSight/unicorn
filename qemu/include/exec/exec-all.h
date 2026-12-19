@@ -409,8 +409,15 @@ TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
                                    target_ulong cs_base, uint32_t flags,
                                    uint32_t cf_mask);
 void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr);
+/* No JIT write-protection transition is needed on other hosts. Keep
+ * that case visible at call sites, including non-LTO library builds. */
+#ifdef HAVE_PTHREAD_JIT_PROTECT
 void tb_exec_lock(struct uc_struct*);
 void tb_exec_unlock(struct uc_struct*);
+#else
+static inline void tb_exec_lock(struct uc_struct *uc) { (void)uc; }
+static inline void tb_exec_unlock(struct uc_struct *uc) { (void)uc; }
+#endif
 
 /* GETPC is the true target of the return instruction that we'll execute.  */
 #ifdef _MSC_VER

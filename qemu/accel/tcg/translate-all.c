@@ -2296,6 +2296,7 @@ static bool tb_exec_is_locked(struct uc_struct *uc)
 static void tb_exec_change(struct uc_struct *uc, bool locked) {}
 #endif
 
+#ifdef HAVE_PTHREAD_JIT_PROTECT
 void tb_exec_lock(struct uc_struct *uc)
 {
     /* assumes sys_icache_invalidate already called */
@@ -2306,3 +2307,4 @@ void tb_exec_unlock(struct uc_struct *uc)
 {
     tb_exec_change(uc, false);
 }
+#endif
