@@ -1193,7 +1193,10 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
         uc->tb_flush(uc);
     }
     const bool unobserved = unobserved_x86_run(uc);
-    uc->scalar_entry = unobserved && !uc->use_exits && !uc->snapshot_level;
+    const bool traced = uc->arch == UC_ARCH_X86 && !count &&
+                        uc->nested_level == 1 && uc->hooks_count[UC_HOOK_CODE_IDX];
+    uc->scalar_entry = (unobserved || traced) && !uc->use_exits &&
+                       !uc->snapshot_level && !uc->mapped_mmio_count;
     // set up count hook to count instructions.
     if (count > 0 && uc->count_hook == 0 && !unobserved) {
         uc_err err;

@@ -104,8 +104,26 @@ static size_t append_instruction(uint8_t *out, uint32_t *state, bool wide,
     return n;
 }
 
-static void differential(bool wide, bool loop)
+struct instruction_trace {
+    struct {
+        uint32_t pc, size, flags;
+    } steps[64];
+    unsigned count;
+};
+
+static void trace_flags(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
 {
+    struct instruction_trace *trace = opaque;
+    unsigned index = trace->count++;
+    TEST_ASSERT(index < sizeof(trace->steps) / sizeof(trace->steps[0]));
+    trace->steps[index].pc = pc;
+    trace->steps[index].size = size;
+    trace->steps[index].flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+}
+
+static void differential(bool wide, bool loop, bool traced)
+{
+    struct instruction_trace traces[2] = {0};
     const int regs32[] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX,
                           UC_X86_REG_EBX, UC_X86_REG_ESP, UC_X86_REG_EBP,
                           UC_X86_REG_ESI, UC_X86_REG_EDI};
@@ -123,6 +141,12 @@ static void differential(bool wide, bool loop)
     for (unsigned i = 0; i < 2; i++) {
         OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &cpu[i]));
         OK(uc_mem_map(cpu[i], Code, 2 * Page, UC_PROT_ALL));
+    }
+    if (traced) {
+        for (unsigned i = 0; i < 2; ++i) {
+            OK(uc_hook_add(cpu[i], &hook, UC_HOOK_CODE, trace_flags,
+                           &traces[i], 1, 0));
+        }
     }
     /* An out-of-range observer keeps the second engine on the translator. */
     OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
@@ -212,7 +236,7 @@ static void differential(bool wide, bool loop)
             }
         }
         uint32_t flags = (next_value(&seed) & 0x8d5) | 2;
-        size_t limit = loop || short_run ? 0
+        size_t limit = loop || short_run || traced ? 0
                        : sample % 3 == 0 ? 1
                        : sample % 3 == 1 ? length / 2
                                          : 0;
@@ -221,6 +245,7 @@ static void differential(bool wide, bool loop)
             limit = 1 + (next_value(&seed) >> 8) % ((length + 3) * 640);
         }
         for (unsigned i = 0; i < 2; i++) {
+            traces[i].count = 0;
             OK(uc_reg_write(cpu[i], UC_X86_REG_EFLAGS, &flags));
             OK(uc_ctl_flush_tb(cpu[i]));
             OK(uc_mem_write(cpu[i], start, code, n));
@@ -229,6 +254,16 @@ static void differential(bool wide, bool loop)
                 /* Resident decode, then byte-validated reuse. */
                 OK(uc_emu_start(cpu[i], start, start + n, 0, 0));
                 OK(uc_emu_start(cpu[i], start, start + n, 0, 0));
+            }
+        }
+        if (traced) {
+            TEST_CHECK(traces[0].count == length * (short_run ? 3 : 1));
+            TEST_CHECK(traces[0].count == traces[1].count);
+            for (unsigned i = 0; i < traces[0].count; ++i) {
+                TEST_CHECK(!memcmp(&traces[0].steps[i], &traces[1].steps[i],
+                                   sizeof(traces[0].steps[i])));
+                TEST_MSG("sample %u, insn %u, flags %x/%x", sample, i,
+                         traces[0].steps[i].flags, traces[1].steps[i].flags);
             }
         }
         for (unsigned r = 0; r < nr + 2; ++r) {
@@ -244,24 +279,30 @@ static void differential(bool wide, bool loop)
     OK(uc_close(cpu[1]));
 }
 
+static void test_traced_matrix(void)
+{
+    differential(false, false, true);
+    differential(true, false, true);
+}
+
 static void test_scalar32(void)
 {
-    differential(false, false);
+    differential(false, false, false);
 }
 
 static void test_scalar64(void)
 {
-    differential(true, false);
+    differential(true, false, false);
 }
 
 static void test_loops32(void)
 {
-    differential(false, true);
+    differential(false, true, false);
 }
 
 static void test_loops64(void)
 {
-    differential(true, true);
+    differential(true, true, false);
 }
 
 static void test_loop_stops(void)
@@ -1147,7 +1188,160 @@ static void test_fetch_boundaries(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"scalar32", test_scalar32},
+/* Compare the full callback sequence with an engine forced through TCG.
+ * Include callbacks that edit registers, redirect PC or stop an access. */
+enum trace_action {
+    TraceRun, TraceMutate, TraceRedirect, TraceStop, TraceStopLoad,
+    TraceStopStore, TraceFaultLoad, TraceFaultStore, TraceSplit, TraceCount
+};
+
+struct trace_event {
+    uint32_t pc, address, size, kind, value, a, d, flags;
+};
+
+struct trace_log {
+    enum trace_action action;
+    unsigned count;
+    struct trace_event events[24];
+    uint32_t word;
+};
+
+static void record_event(uc_engine *uc, struct trace_log *log, uint64_t addr,
+                         unsigned size, unsigned kind, uint32_t value)
+{
+    TEST_ASSERT(log->count < sizeof(log->events) / sizeof(log->events[0]));
+    struct trace_event *e = &log->events[log->count++];
+    e->pc = read_reg(uc, UC_X86_REG_EIP, false);
+    e->address = addr;
+    e->size = size;
+    e->kind = kind;
+    e->value = value;
+    e->a = read_reg(uc, UC_X86_REG_EAX, false);
+    e->d = read_reg(uc, UC_X86_REG_EDX, false);
+    e->flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+}
+
+static void record_insn(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
+{
+    struct trace_log *log = opaque;
+    record_event(uc, log, pc, size, 0, 0);
+    if (pc == Code + 5) {
+        if (log->action == TraceMutate) {
+            uint32_t value = 0x7fffffff;
+            OK(uc_reg_write(uc, UC_X86_REG_EDX, &value));
+        } else if (log->action == TraceRedirect) {
+            uint32_t next = Code + 9;
+            OK(uc_reg_write(uc, UC_X86_REG_EIP, &next));
+        } else if (log->action == TraceStop) {
+            OK(uc_emu_stop(uc));
+        }
+    }
+}
+
+static void record_access(uc_engine *uc, uc_mem_type type, uint64_t addr,
+                          int size, int64_t value, void *opaque)
+{
+    struct trace_log *log = opaque;
+    record_event(uc, log, addr, size, type, value);
+    if ((type == UC_MEM_READ && log->action == TraceStopLoad) ||
+        (type == UC_MEM_WRITE && log->action == TraceStopStore)) {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+static void run_observed(uc_mode mode, struct trace_log *log, bool force_tcg)
+{
+    /* ADD EDX,1 / MOV EAX,[EDI] / ADD EAX,EDX / MOV [EDI],EAX /
+     * ROL EAX,1 / ADC EDX,0. ADC forces a transition back to TCG. */
+    const uint8_t bytes[] = {0x83, 0xc2, 1, 0x8b, 7, 1, 0xd0, 0x89,
+                             7, 0xd1, 0xc0, 0x83, 0xd2, 0};
+    uint32_t ptr = log->action == TraceSplit ? Data + Page - 1 : Data;
+    uint32_t d = UINT32_MAX, word = LEINT32(0x80000015);
+    uc_err expected = log->action == TraceFaultLoad ? UC_ERR_READ_PROT :
+                      log->action == TraceFaultStore ? UC_ERR_WRITE_PROT :
+                                                       UC_ERR_OK;
+    uc_engine *uc;
+    uc_hook h;
+    OK(uc_open(UC_ARCH_X86, mode, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, bytes, sizeof(bytes)));
+    OK(uc_mem_write(uc, ptr, &word, sizeof(word)));
+    if (expected != UC_ERR_OK) {
+        OK(uc_mem_protect(uc, Data, Page, log->action == TraceFaultLoad ?
+                          UC_PROT_WRITE : UC_PROT_READ));
+    }
+    OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &d));
+    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, record_insn, log, 1, 0));
+    OK(uc_hook_add(uc, &h, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE |
+                   UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE_AFTER,
+                   record_access, log, 1, 0));
+    if (force_tcg) {
+        OK(uc_hook_add(uc, &h, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
+                       Data));
+    }
+    uc_assert_err(expected, uc_emu_start(uc, Code, Code + sizeof(bytes), 0, 0));
+    record_event(uc, log, 0, 0, 0, 0);
+    OK(uc_mem_read(uc, ptr, &log->word, sizeof(log->word)));
+    OK(uc_close(uc));
+}
+
+static void test_observed_fetch(void)
+{
+    /* The second instruction needs bytes from both pages. */
+    const uint8_t code[] = {0xff, 0xc0, 0x48, 0xb9, 1, 2, 3, 4, 5, 6, 7, 8};
+    uint64_t start = Code + Page - 5;
+    struct trace_log log = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_EXEC));
+    OK(uc_mem_map(uc, Code + Page, Page, UC_PROT_READ));
+    OK(uc_mem_write(uc, start, code, sizeof(code)));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, record_insn, &log, 1, 0));
+    uc_assert_err(UC_ERR_FETCH_PROT,
+                  uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+    TEST_CHECK(log.count == 1 && log.events[0].pc == start);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == start + 2);
+    OK(uc_mem_protect(uc, Code + Page, Page, UC_PROT_EXEC));
+    OK(uc_emu_start(uc, start + 2, start + sizeof(code), 0, 0));
+    TEST_CHECK(log.count == 2 && log.events[1].pc == start + 2);
+    TEST_CHECK(log.events[1].size == 10);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) ==
+               UINT64_C(0x0807060504030201));
+    OK(uc_close(uc));
+}
+
+static void test_observed_prefix(void)
+{
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned a = 0; a < TraceCount; ++a) {
+            struct trace_log log[2] = {{0}};
+            log[0].action = log[1].action = a;
+            run_observed(modes[m], &log[0], false);
+            run_observed(modes[m], &log[1], true);
+            TEST_CHECK(log[0].count == log[1].count);
+            TEST_MSG("mode=%d action=%u", modes[m], a);
+            TEST_CHECK(log[0].word == log[1].word);
+            for (unsigned i = 0; i < log[0].count; ++i) {
+                struct trace_event *x = &log[0].events[i];
+                struct trace_event *y = &log[1].events[i];
+                TEST_CHECK(!memcmp(x, y, sizeof(*x)));
+                TEST_MSG("mode=%d action=%u event=%u pc=%x/%x flags=%x/%x",
+                         modes[m], a, i, x->pc, y->pc, x->flags, y->flags);
+            }
+        }
+    }
+}
+
+TEST_LIST = {{"observed_prefix", test_observed_prefix},
+             {"observed_fetch", test_observed_fetch},
+             {"traced_matrix", test_traced_matrix},
+             {"scalar32", test_scalar32},
              {"scalar64", test_scalar64},
              {"loops32", test_loops32},
              {"loops64", test_loops64},

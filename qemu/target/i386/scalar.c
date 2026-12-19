@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
- * First-pass execution of unobserved scalar x86 instructions.
+ * First-pass execution of scalar x86 instructions.
  * Copyright (c) 2026 NeverD contributors
  */
 #include "qemu/osdep.h"
@@ -645,6 +645,107 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
     return n;
 }
 
+/* An observed access must use the normal softmmu path, including its
+ * before/after hooks, remapping, split accesses and protection faults.
+ * The current instruction PC is already live, so there is no generated
+ * return address from which to reconstruct it. */
+static void scalar_observed_memory(CPUX86State *env, const X86ScalarInsn *op,
+                                   bool code64)
+{
+    target_ulong addr = scalar_address(env, op, code64);
+    if (op->op == SC_STORE) {
+        if (op->wide) {
+            cpu_stq_data_ra(env, addr, env->regs[op->dst], 0);
+        } else {
+            cpu_stl_data_ra(env, addr, env->regs[op->dst], 0);
+        }
+        if (cpu_loop_exit_requested(env_cpu(env))) {
+            helper_x86_check_stop(env);
+        }
+    } else {
+        unsigned width = scalar_memory_width(op);
+        target_ulong value = width == 1 ? cpu_ldub_data_ra(env, addr, 0) :
+                             width == 2 ? cpu_lduw_data_ra(env, addr, 0) :
+                             width == 4 ? cpu_ldl_data_ra(env, addr, 0) :
+                                          cpu_ldq_data_ra(env, addr, 0);
+        /* A stop inside a read hook precedes destination writeback. */
+        if (cpu_loop_exit_requested(env_cpu(env))) {
+            helper_x86_check_stop(env);
+        }
+        env->regs[op->dst] = value;
+    }
+}
+
+/* Only instruction, data and exception hooks can be served without a TB.
+ * Recheck after callbacks: they may add hooks or change the CPU mode. */
+static bool scalar_trace_allowed(CPUState *cpu, CPUX86State *env, bool code64)
+{
+    uc_engine *uc = cpu->uc;
+    return uc->nested_level == 1 && !uc->emu_count && !uc->count_hook &&
+           !uc->use_exits && !uc->mapped_mmio_count && !uc->snapshot_level &&
+           uc->hooks_count[UC_HOOK_CODE_IDX] &&
+           !uc->hooks_count[UC_HOOK_BLOCK_IDX] &&
+           !uc->hooks_count[UC_HOOK_INSN_IDX] &&
+           !uc->hooks_count[UC_HOOK_EDGE_GENERATED_IDX] &&
+           !uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] &&
+           !uc->hooks_count[UC_HOOK_TLB_FILL_IDX] &&
+           !uc->hooks_count[UC_HOOK_MEM_FETCH_IDX] &&
+           !cpu->interrupt_request && !cpu->halted &&
+           ((env->hflags & HF_CS64_MASK) != 0) == code64 &&
+           scalar_mode(cpu, env, code64);
+}
+
+static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
+{
+    uc_engine *uc = cpu->uc;
+    if ((uc->mode != UC_MODE_32 && uc->mode != UC_MODE_64) ||
+        !scalar_trace_allowed(cpu, env, code64)) {
+        return false;
+    }
+    tb_exec_lock(uc);
+    while (env->eip != uc->exits[0] && !atomic_read(&cpu->exit_request)) {
+        target_ulong pc = env->eip;
+        unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
+        int mmu = cpu_mmu_index(env, true);
+        const uint8_t *code = scalar_cached_ptr(env, pc, mmu, MMU_INST_FETCH);
+        X86ScalarInsn op;
+        if (!code) {
+            code = tlb_vaddr_to_host(env, pc, MMU_INST_FETCH, mmu);
+            if (!code) {
+                break;
+            }
+        }
+        /* Commit to handling the instruction before notifying observers.
+         * Leave branches and unknown encodings to TCG. Never retain a
+         * pointer to guest memory across a callback. */
+        int size = x86_decode_scalar(code, available, code64, &op);
+        if (unlikely(size < 0)) {
+            size = scalar_cross_page(env, pc, code, available, code64, &op);
+        }
+        if (size <= 0 || op.op > SC_ROR ||
+            pc > (code64 ? UINT64_MAX : UINT32_MAX) - size) {
+            break;
+        }
+        target_ulong next = pc + size;
+        helper_uc_tracecode(size, UC_HOOK_CODE_IDX, uc, pc);
+        if (cpu_loop_exit_requested(cpu)) {
+            helper_x86_check_stop(env);
+        }
+        if (op.op >= SC_LOAD8 && op.op <= SC_STORE) {
+            scalar_observed_memory(env, &op, code64);
+        } else if (!scalar_execute(env, &op, code64, &next, SCALAR_PREFIX,
+                                   NULL)) {
+            g_assert_not_reached();
+        }
+        env->eip = next;
+        if (!scalar_trace_allowed(cpu, env, code64)) {
+            break;
+        }
+    }
+    tb_exec_unlock(uc);
+    return env->eip == uc->exits[0] && !uc->use_exits;
+}
+
 bool x86_run_scalar(CPUState *cpu)
 {
     CPUX86State *env = cpu->env_ptr;
@@ -657,6 +758,9 @@ bool x86_run_scalar(CPUState *cpu)
 
     if (!scalar_mode(cpu, env, code64)) {
         return false;
+    }
+    if (uc->active_hook_entries) {
+        return scalar_traced_prefix(cpu, env, code64);
     }
     while (pc != until && !atomic_read(&cpu->exit_request)) {
         X86ScalarInsn insn;
