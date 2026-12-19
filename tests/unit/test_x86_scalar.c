@@ -1798,7 +1798,7 @@ static void record_access(uc_engine *uc, uc_mem_type type, uint64_t addr,
 }
 
 static void run_observed(uc_mode mode, struct trace_log *log, bool force_tcg,
-                         unsigned arithmetic)
+                         unsigned arithmetic, bool step)
 {
     /* ADD EDX,1 / MOV EAX,[EDI] / ADD EAX,EDX / MOV [EDI],EAX /
      * ROL EAX,1 / ADC EDX,0. ADC forces a transition back to TCG. */
@@ -1833,10 +1833,32 @@ static void run_observed(uc_mode mode, struct trace_log *log, bool force_tcg,
                    UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE_AFTER,
                    record_access, log, 1, 0));
     if (force_tcg) {
-        OK(uc_hook_add(uc, &h, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
-                       Data));
+        if (step) {
+            /* An empty explicit exit list forces the normal one-instruction
+             * translator path without adding observable events. */
+            OK(uc_ctl_exits_enable(uc));
+        } else {
+            OK(uc_hook_add(uc, &h, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
+                           Data));
+        }
     }
-    uc_assert_err(expected, uc_emu_start(uc, Code, Code + sizeof(bytes), 0, 0));
+    if (step) {
+        uint64_t pc = Code;
+        uc_err err = UC_ERR_OK;
+        while (pc < Code + sizeof(bytes)) {
+            err = uc_emu_start(uc, pc, 0, 0, 1);
+            uint64_t next = read_reg(uc, UC_X86_REG_EIP, false);
+            if (err || next == pc) {
+                break;
+            }
+            TEST_ASSERT(next > pc);
+            pc = next;
+        }
+        uc_assert_err(expected, err);
+    } else {
+        uc_assert_err(expected,
+                      uc_emu_start(uc, Code, Code + sizeof(bytes), 0, 0));
+    }
     record_event(uc, log, 0, 0, 0, 0);
     OK(uc_mem_read(uc, ptr, &log->word, sizeof(log->word)));
     OK(uc_close(uc));
@@ -1901,15 +1923,15 @@ static void test_observed_forward_branches(void)
     }
 }
 
-static void compare_observed_prefix(unsigned arithmetic)
+static void compare_observed_prefix(unsigned arithmetic, bool step)
 {
     const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
     for (unsigned m = 0; m < 2; ++m) {
         for (unsigned a = 0; a < TraceCount; ++a) {
             struct trace_log log[2] = {{0}};
             log[0].action = log[1].action = a;
-            run_observed(modes[m], &log[0], false, arithmetic);
-            run_observed(modes[m], &log[1], true, arithmetic);
+            run_observed(modes[m], &log[0], false, arithmetic, step);
+            run_observed(modes[m], &log[1], true, arithmetic, step);
             TEST_CHECK(log[0].count == log[1].count);
             TEST_MSG("mode=%d op=%x action=%u", modes[m], arithmetic, a);
             TEST_CHECK(log[0].word == log[1].word);
@@ -1928,18 +1950,27 @@ static void compare_observed_prefix(unsigned arithmetic)
 
 static void test_observed_prefix(void)
 {
-    compare_observed_prefix(0);
+    compare_observed_prefix(0, false);
 }
 
 static void test_observed_arithmetic(void)
 {
     const unsigned binary[] = {1, 9, 0x21, 0x29, 0x31};
     for (unsigned i = 0; i < sizeof(binary) / sizeof(binary[0]); ++i) {
-        compare_observed_prefix(binary[i]);
+        compare_observed_prefix(binary[i], false);
+    }
+}
+
+static void test_observed_steps(void)
+{
+    const unsigned binary[] = {0, 1, 9, 0x21, 0x29, 0x31};
+    for (unsigned i = 0; i < sizeof(binary) / sizeof(binary[0]); ++i) {
+        compare_observed_prefix(binary[i], true);
     }
 }
 
 TEST_LIST = {{"observed_prefix", test_observed_prefix},
+             {"observed_steps", test_observed_steps},
              {"observed_arithmetic", test_observed_arithmetic},
              {"observed_fetch", test_observed_fetch},
              {"observed_forward_branches", test_observed_forward_branches},
