@@ -24,6 +24,9 @@ the run order, and compare medians from multiple runs.
 | cold-traced, cold-observed | First execution of the linear integer or RAM program with the same observers as traced or observed-memory |
 | integer, wide-integer | Dependent add, XOR and rotate loop with 32-bit or 64-bit operands |
 | conditional | A data-dependent branch inside the loop |
+| ascending | Add and XOR using an increasing index compared with a live register bound |
+| cold-jumps | First execution of cold-branches with a callback at each executed instruction |
+| short-observed | Repeat short-memory with the same six observers as observed-memory |
 | memory, wide-memory | Read, update and write a single word in RAM |
 | stream | Update a circular 16 KiB buffer with scaled indexing |
 | calls | Direct call, register save and restore, arithmetic and return |
@@ -49,8 +52,8 @@ cases run in both 32-bit and 64-bit mode. The timed interval excludes setup,
 reference computation, validation and teardown.
 
 The benchmark checks the final PC, register results and complete data buffers.
-Scalar loops also check the stack pointer, callback count and the flags
-produced by the last loop decrement. The bulk cases check both buffers. A
+Scalar programs also check the stack pointer, callback count and the defined
+arithmetic flags at the end of execution. The bulk cases check both buffers. A
 mismatch or API error terminates the process with a nonzero exit status. Discard
 the entire sample if that happens. Timings are observations, never pass/fail
 thresholds for unit tests.
