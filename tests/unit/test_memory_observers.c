@@ -166,6 +166,58 @@ static void test_writable_alias(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"cached_data_hooks", test_cached_data_hooks},
+struct observed_loop {
+    uint64_t pc;
+    uint32_t left;
+};
+
+static void check_access_state(uc_engine *uc, uc_mem_type type,
+                               uint64_t address, int size, int64_t value,
+                               void *opaque)
+{
+    struct observed_loop *loop = opaque;
+    uint64_t pc = 0;
+    uint32_t count = 0, flags = 0;
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &pc));
+    OK(uc_reg_read(uc, UC_X86_REG_ECX, &count));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
+    TEST_CHECK(pc == loop->pc);
+    TEST_CHECK(loop->left > 0);
+    --loop->left;
+    TEST_CHECK(count == loop->left);
+    TEST_CHECK(!!(flags & 0x40) == (loop->left == 0));
+}
+
+static void test_access_state_after_flush(void)
+{
+    /* dec ecx / mov eax,[rdi] / jnz start / jmp over int3 */
+    const uint8_t code[] = {0xff, 0xc9, 0x8b, 0x07, 0x75, 0xfa, 0xeb, 1, 0xcc};
+    uc_engine *uc;
+    uc_hook hook;
+    struct observed_loop loop;
+    uint64_t ptr = Data;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, check_access_state, &loop, 1,
+                   0));
+    for (unsigned i = 0; i < 8; ++i) {
+        /* Reuse the translation buffer for an identical load at a new PC.
+         * Each iteration has the same host return address but live flags. */
+        uint64_t start = Code + i * 32;
+        OK(uc_ctl_flush_tb(uc));
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        loop.pc = start + 2;
+        loop.left = 100;
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &loop.left));
+        OK(uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+        TEST_CHECK(loop.left == 0);
+    }
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"access_state_after_flush", test_access_state_after_flush},
+             {"cached_data_hooks", test_cached_data_hooks},
              {"writable_alias", test_writable_alias},
              {NULL, NULL}};

@@ -2,6 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: cache instruction recovery data.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -612,6 +613,15 @@ struct tcg_region_state {
     size_t agg_size_full; /* aggregate size of full regions */
 };
 
+/* Cache only decoded instruction boundaries. The guest's registers, flags
+ * and memory always come from the live CPU at the time of the callback. */
+#define TCG_RESTORE_CACHE_SIZE 64
+typedef struct TCGRestoreEntry {
+    uintptr_t host_pc;
+    TranslationBlock *tb;
+    target_ulong data[TARGET_INSN_START_WORDS];
+} TCGRestoreEntry;
+
 struct TCGContext {
     uint8_t *pool_cur, *pool_end;
     TCGPool *pool_first, *pool_current, *pool_first_large;
@@ -688,6 +698,7 @@ struct TCGContext {
 
     /* qemu/accel/tcg/translate-all.c */
     TBContext tb_ctx;
+    TCGRestoreEntry restore_cache[TCG_RESTORE_CACHE_SIZE];
     /* qemu/include/exec/gen-icount.h */
     TCGOp *icount_start_insn;
     /* qemu/tcg/tcg.c */

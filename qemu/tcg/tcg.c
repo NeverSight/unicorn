@@ -2,6 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: cache instruction recovery data.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -450,6 +451,8 @@ static inline bool tcg_region_initial_alloc__locked(TCGContext *s)
 /* Call from a safe-work context */
 void tcg_region_reset_all(TCGContext *tcg_ctx)
 {
+    /* Return addresses and TB storage can both be reused after a flush. */
+    memset(tcg_ctx->restore_cache, 0, sizeof(tcg_ctx->restore_cache));
     tcg_ctx->region.current = 0;
     tcg_ctx->region.agg_size_full = 0;
 
