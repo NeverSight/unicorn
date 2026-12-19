@@ -215,6 +215,11 @@ static inline gboolean uc_exit_invalidate_iter(gpointer key, gpointer val, gpoin
 
 static void uc_invalidate_exit_tbs(struct uc_struct *uc)
 {
+    /* A scalar-only run may never create a TB. There is then no cached
+     * block crossing the exit and no reason to probe its guest page. */
+    if (!tcg_nb_tbs(uc->tcg_ctx)) {
+        return;
+    }
     if (uc->use_exits) {
         g_tree_foreach(uc->ctl_exits, uc_exit_invalidate_iter, (void *)uc);
     } else {
