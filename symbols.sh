@@ -1,4 +1,5 @@
 #!/bin/bash
+# Modified by NeverD contributors, 2026-12-19: remove the obsolete x86 execution exit alias.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})

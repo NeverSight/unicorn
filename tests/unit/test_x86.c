@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-19: callback types and fixture cleanup. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;

@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-19: full-width vector register inputs. */
 #include "unicorn_test.h"
 
 static const uint64_t test_code_start = UINT64_C(0x1000);

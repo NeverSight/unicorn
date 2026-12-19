@@ -1,4 +1,5 @@
 # CMake setup for Unicorn 2.
+# Modified by NeverD contributors, 2026-12-19: x86 scalar execution, unit tests and throughput benchmark.
 # By Huitao Chen & Nguyen Anh Quynh, 2019-2020
 
 cmake_minimum_required(VERSION 3.5...3.20)

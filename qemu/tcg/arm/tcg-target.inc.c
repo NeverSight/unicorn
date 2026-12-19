@@ -1,5 +1,6 @@
 /*
  * Tiny Code Generator for QEMU
+ * Modified by NeverD contributors, 2026-12-19: per-page observer checks.
  *
  * Copyright (c) 2008 Andrzej Zaborowski
  *

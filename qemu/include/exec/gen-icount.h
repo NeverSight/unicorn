@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-19: x86 block entry checks. */
 #ifndef GEN_ICOUNT_H
 #define GEN_ICOUNT_H
 

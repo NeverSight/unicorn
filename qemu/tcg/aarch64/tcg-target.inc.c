@@ -1,5 +1,6 @@
 /*
  * Initial TCG Implementation for aarch64
+ * Modified by NeverD contributors, 2026-12-19: per-page observer checks.
  *
  * Copyright (c) 2013 Huawei Technologies Duesseldorf GmbH
  * Written by Claudio Fontana

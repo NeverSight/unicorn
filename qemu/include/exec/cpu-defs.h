@@ -1,5 +1,6 @@
 /*
  * common defines for all CPUs
+ * Modified by NeverD contributors, 2026-12-19: track observed TLB permissions.
  *
  * Copyright (c) 2003 Fabrice Bellard
  *
