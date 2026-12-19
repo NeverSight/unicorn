@@ -352,7 +352,16 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
     struct uc_struct *uc = cpu->uc;
     struct hook *hook;
 
-    // printf(">> exception index = %u\n", cpu->exception_index); qq
+    /* Avoid invoking the architecture's invalid-instruction classifier
+     * at normal entry or when the requested exit has been reached. */
+    if (likely(cpu->exception_index < 0)) {
+        return false;
+    }
+    if (cpu->exception_index == EXCP_HLT) {
+        cpu->exception_index = -1;
+        *ret = EXCP_HLT;
+        return true;
+    }
 
     if (cpu->uc->stop_interrupt && cpu->uc->stop_interrupt(cpu->uc, cpu->exception_index)) {
         // Unicorn: call registered invalid instruction callbacks
@@ -372,13 +381,9 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
             // we want to stop emulation
             *ret = EXCP_HLT;
             return true;
-        } else {
-            // Continue execution because user hints us it has been handled
-            cpu->exception_index = -1;
         }
-    }
-
-    if (cpu->exception_index < 0) {
+        // Continue execution because user hints us it has been handled
+        cpu->exception_index = -1;
         return false;
     }
 
