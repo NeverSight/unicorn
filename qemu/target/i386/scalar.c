@@ -1247,13 +1247,14 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
     return ptr;
 }
 
-/* Only a single address expression is hoisted. Its base must be invariant
- * and each access must see the index from the start of the iteration. */
+/* A single address expression is checked before each iteration. All of
+ * its operands must still have their entry values at every access. */
 static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
 {
     const X86ScalarInsn *mem = loop->memory;
 
-    if (mem && !scalar_same_operand(mem, op)) {
+    if ((loop->written & (1u << op->src)) ||
+        (mem && !scalar_same_operand(mem, op))) {
         return false;
     }
     if (op->indexed) {
@@ -1494,14 +1495,20 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         }
         loop->access |= X86_LOOP_KEEP_CARRY;
     }
+    loop->written |= 1u << counter->dst;
+    if (loop->memory && (loop->written & (1u << loop->memory->src))) {
+        /* A changing base without a SIB index is itself the variable
+         * component. Keep the original counter if it forms the address. */
+        if (loop->memory->indexed) {
+            return false;
+        }
+        loop->access |= X86_LOOP_INDEXED;
+        loop->used |= 1u << loop->memory->src;
+    }
     loop->reads_counter = loop->limit || (loop->used & (1u << counter->dst));
     loop->used |= 1u << counter->dst;
-    loop->written |= 1u << counter->dst;
     if (loop->limit && !loop->limit->immediate &&
         (loop->written & (1u << loop->limit->src))) {
-        return false;
-    }
-    if (loop->memory && (loop->written & (1u << loop->memory->src))) {
         return false;
     }
     if (loop->memory && cpu->uc->active_hook_entries) {

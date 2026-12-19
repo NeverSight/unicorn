@@ -8,7 +8,7 @@
  * number is used as a host register, including for the stack and frame. */
 static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
                             const TCGReg *regs, TCGReg dst, bool carry,
-                            bool direct_index)
+                            int index, unsigned scale)
 {
     int w = op->wide ? P_REXW : 0;
     static const int arithmetic[] = {
@@ -38,12 +38,7 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
                   op->op == SC_LOAD16 ? OPC_MOVZWL :
                   op->op == SC_LOAD ? OPC_MOVL_GvEv | w : OPC_MOVL_EvGv | w;
         }
-        int index = -1;
-        if (op->indexed) {
-            index = direct_index ? regs[op->index] : TCG_REG_RSI;
-        }
-        tcg_out_modrm_sib_offset(s, opc, dst, TCG_REG_RAX, index,
-                                 direct_index ? op->scale : 0, 0);
+        tcg_out_modrm_sib_offset(s, opc, dst, TCG_REG_RAX, index, scale, 0);
         break;
     }
     case SC_MOV:
@@ -139,7 +134,7 @@ static void tcg_out_loop_select(TCGContext *s, const X86ScalarLoop *loop,
     int update = branch->op == SC_JZ ? JCC_JNE : JCC_JE;
 
     tcg_out_mov(s, TCG_TYPE_I64, tmp, dst);
-    tcg_out_loop_op(s, op, regs, tmp, false, false);
+    tcg_out_loop_op(s, op, regs, tmp, false, -1, 0);
     if (test->op == SC_CMP) {
         if (test->immediate) {
             tgen_arithi(s, ARITH_CMP | w, lhs, test->value, 0);
@@ -209,14 +204,19 @@ static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
     tcg_out_brcond64(s, TCG_COND_EQ, TCG_REG_RAX, 0, 1, normal, 0);
 }
 
-/* Compute base + displacement relative to the first validated guest
- * page. Host allocations need not have the same alignment. */
+/* Compute the invariant part of the address relative to the first
+ * validated page. A moving base contributes only its displacement here. */
 static void tcg_out_loop_bias(TCGContext *s, const X86ScalarInsn *mem, int w)
 {
-    tcg_out_ld(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, TCG_REG_R11, TCG_AREG0,
-               offsetof(CPUX86State, regs[mem->src]));
-    if (mem->value) {
-        tgen_arithi(s, ARITH_ADD | w, TCG_REG_R11, mem->value, 0);
+    TCGType type = w ? TCG_TYPE_I64 : TCG_TYPE_I32;
+    if (mem->indexed) {
+        tcg_out_ld(s, type, TCG_REG_R11, TCG_AREG0,
+                   offsetof(CPUX86State, regs[mem->src]));
+        if (mem->value) {
+            tgen_arithi(s, ARITH_ADD | w, TCG_REG_R11, mem->value, 0);
+        }
+    } else {
+        tcg_out_movi(s, type, TCG_REG_R11, mem->value);
     }
     tcg_out_modrm_offset(s, OPC_ARITH_GvEv | (ARITH_SUB << 3) | w,
                          TCG_REG_R11, TCG_AREG0,
@@ -347,7 +347,11 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     }
     const X86ScalarInsn *mem = loop.memory;
     int addr_w = tb->flags & HF_CS64_MASK ? P_REXW : 0;
-    if (mem && mem->indexed) {
+    int index = -1;
+    unsigned scale = 0;
+    if (loop.access & X86_LOOP_INDEXED) {
+        index = regs[mem->indexed ? mem->index : mem->src];
+        scale = mem->indexed ? mem->scale : 0;
         tcg_out_loop_bias(s, mem, addr_w);
         if (addr_w) {
             /* The checked offset and the host address use identical
@@ -398,15 +402,19 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     memset(s->code_ptr, 0x90, padding);
     s->code_ptr += padding;
     tcg_out_label(s, body, s->code_ptr);
-    if (mem && mem->indexed) {
+    if (index >= 0) {
         /* On leaving the checked range, spill the preceding iteration
          * and retry through the normal TB. */
         tcg_out_modrm_sib_offset(s, OPC_LEA | addr_w, TCG_REG_RSI, TCG_REG_R11,
-                                 regs[mem->index], mem->scale, 0);
+                                 index, scale, 0);
         tcg_out_modrm_offset(s, OPC_CMP_GvEv | addr_w, TCG_REG_RSI, TCG_AREG0,
                              offsetof(X86CPU, loop_window_limit) -
                              offsetof(X86CPU, env));
         tcg_out_jxx(s, JCC_JA, spill, 0);
+        if (!addr_w) {
+            index = TCG_REG_RSI;
+            scale = 0;
+        }
     }
     for (unsigned i = 0; i < loop.body; ++i) {
         if (loop.select == i + 1) {
@@ -416,7 +424,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
             tcg_out_loop_packed(s, &loop.ops[i], vectors);
         } else {
             tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
-                            !recover && loop.carry == (int)i, addr_w != 0);
+                            !recover && loop.carry == (int)i, index, scale);
         }
     }
     /* Leave the last trip to the normal TB. Poll at each back edge even
