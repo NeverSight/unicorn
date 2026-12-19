@@ -1541,6 +1541,34 @@ load_memop(const void *haddr, MemOp op)
     }
 }
 
+/* Synchronize guest state once per access, even when both before and
+ * after observers are installed. Hook removal is deferred during a run. */
+static inline bool notify_memory(uc_engine *uc, uc_hook_idx index,
+                                 uc_mem_type type, hwaddr addr, int size,
+                                 int64_t value, uintptr_t retaddr, bool *synced)
+{
+    struct list_item *item;
+    bool called = false;
+
+    for (item = uc->hook[index].head; item; item = item->next) {
+        struct hook *hook = item->data;
+        if (!HOOK_BOUND_CHECK(hook, addr)) {
+            continue;
+        }
+        if (!*synced && !uc->skip_sync_pc_on_exit && retaddr) {
+            cpu_restore_state(uc->cpu, retaddr, false);
+            *synced = true;
+        }
+        called = true;
+        JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(
+            uc, type, addr, size, value, hook->user_data));
+        if (uc->stop_request) {
+            break;
+        }
+    }
+    return called;
+}
+
 /* A hook-only tag is a checked RAM translation. Keep permissions,
  * watchpoints, code traps, split accesses and devices on the slow path. */
 static inline bool observed_ram(const CPUTLBEntry *entry, target_ulong addr,
@@ -1697,33 +1725,26 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
         }
     }
 
-    // now it is read on mapped memory
-    // patch issue #1041 multiple UC_HOOK_MEM callbacks for unaligned access
+    /* Report a split read only once. A callback may replace the TLB or
+     * change permissions. Recheck the live tag before using the addend. */
     if (!code_read && !uc->size_recur_mem && !read_hook_called) {
-        HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ) {
-            if (hook->to_delete)
-                continue;
-            if (!HOOK_BOUND_CHECK(hook, paddr))
-                continue;
-            if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-                synced = true;
-            }
-            read_hook_called = true;
-            JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(env->uc, UC_MEM_READ, paddr, size, 0, hook->user_data));
-            // the last callback may already asked to stop emulation
-            if (uc->stop_request)
-                break;
-        }
-
-        /* Callbacks can unmap RAM, change permissions or replace the TLB
-         * during nested execution. Re-resolve without replaying the hook. */
+        read_hook_called = notify_memory(uc, UC_HOOK_MEM_READ_IDX, UC_MEM_READ,
+                                         paddr, size, 0, retaddr, &synced);
         if (read_hook_called) {
-            index = tlb_index(env, mmu_idx, addr);
             entry = tlb_entry(env, mmu_idx, addr);
-            tlb_addr = entry->addr_read;
-            goto retry_read;
+            if (!observed_ram(entry, addr, size, PAGE_READ)) {
+                index = tlb_index(env, mmu_idx, addr);
+                tlb_addr = entry->addr_read;
+                goto retry_read;
+            }
+            paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+            hooked_ram = true;
         }
+    }
+    if (hooked_ram) {
+        haddr = (void *)((uintptr_t)addr + entry->addend);
+        res = load_memop(haddr, op);
+        goto _out;
     }
 
     if (!code_read) {
@@ -1894,26 +1915,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     res = load_memop(haddr, op);
 
 _out:
-    // Unicorn: callback on successful data read
-    if (!code_read) {
-        if (!uc->size_recur_mem) { // disabling read callback if in recursive call
-            HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ_AFTER) {
-                if (hook->to_delete)
-                    continue;
-                if (!HOOK_BOUND_CHECK(hook, paddr))
-                    continue;
-                if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                    cpu_restore_state(uc->cpu, retaddr, false);
-                    synced = true;
-                }
-                JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(env->uc, UC_MEM_READ_AFTER, paddr, size, res, hook->user_data));
-                // the last callback may already asked to stop emulation
-                if (uc->stop_request)
-                    break;
-            }
-        }
+    if (!code_read && !uc->size_recur_mem) {
+        notify_memory(uc, UC_HOOK_MEM_READ_AFTER_IDX, UC_MEM_READ_AFTER,
+                      paddr, size, res, retaddr, &synced);
     }
-
     return res;
 }
 
@@ -2454,25 +2459,10 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
     }
 
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
-    if (!uc->size_recur_mem) { // disabling write callback if in recursive call
-        // Unicorn: callback on memory write
-        HOOK_FOREACH(uc, hook, UC_HOOK_MEM_WRITE)
-        {
-            if (hook->to_delete)
-                continue;
-            if (!HOOK_BOUND_CHECK(hook, paddr))
-                continue;
-            if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-                synced = true;
-            }
-            write_hook_called = true;
-            JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(
-                uc, UC_MEM_WRITE, paddr, size, val, hook->user_data));
-            // the last callback may already asked to stop emulation
-            if (uc->stop_request)
-                break;
-        }
+    if (!uc->size_recur_mem) {
+        write_hook_called = notify_memory(uc, UC_HOOK_MEM_WRITE_IDX,
+                                          UC_MEM_WRITE, paddr, size, val,
+                                          retaddr, &synced);
     }
 
     /* A write hook may change mappings, flush the TLB, or run nested
@@ -2764,20 +2754,10 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
     store_memop(haddr, val, op);
 
 store_done:
-    // Recursive byte stores are reported once, after the whole access.
+    /* Report recursive byte stores once, after the whole access. */
     if (!uc->size_recur_mem) {
-        HOOK_FOREACH(uc, hook, UC_HOOK_MEM_WRITE_AFTER) {
-            if (hook->to_delete || !HOOK_BOUND_CHECK(hook, paddr))
-                continue;
-            if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-                synced = true;
-            }
-            JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(
-                uc, UC_MEM_WRITE_AFTER, paddr, size, val, hook->user_data));
-            if (uc->stop_request)
-                break;
-        }
+        notify_memory(uc, UC_HOOK_MEM_WRITE_AFTER_IDX, UC_MEM_WRITE_AFTER,
+                      paddr, size, val, retaddr, &synced);
     }
 }
 

@@ -303,6 +303,72 @@ static void test_read_hook_remap(void)
     }
 }
 
+struct store_events {
+    uint32_t perms;
+    unsigned before, after;
+};
+
+static void remap_second_store(uc_engine *uc, uc_mem_type type,
+                               uint64_t address, int size, int64_t value,
+                               void *opaque)
+{
+    struct store_events *events = opaque;
+    uint64_t pc = 0;
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &pc));
+    TEST_CHECK(pc == Code);
+    TEST_CHECK(address == Data && size == 4);
+    if (type == UC_MEM_WRITE_AFTER) {
+        uint32_t actual = 0;
+        ++events->after;
+        OK(uc_mem_read(uc, Data, &actual, sizeof(actual)));
+        TEST_CHECK(LEINT32(actual) == value);
+        return;
+    }
+    TEST_CHECK(type == UC_MEM_WRITE);
+    if (++events->before == 2) {
+        OK(uc_mem_unmap(uc, Data, Page));
+        if (events->perms)
+            OK(uc_mem_map(uc, Data, Page, events->perms));
+    }
+}
+
+static void test_write_hook_remap(void)
+{
+    const uint8_t code[] = {0x89, 0x07}; /* mov [rdi],eax */
+    const uint32_t modes[] = {UC_PROT_WRITE, UC_PROT_READ, 0};
+    const uc_err errors[] = {UC_ERR_OK, UC_ERR_WRITE_PROT,
+                             UC_ERR_WRITE_UNMAPPED};
+    for (unsigned i = 0; i < 3; ++i) {
+        uc_engine *uc;
+        uc_hook hook;
+        struct store_events events = {modes[i], 0, 0};
+        uint64_t ptr = Data, pc;
+        uint32_t value = 17;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE | UC_HOOK_MEM_WRITE_AFTER,
+                       remap_second_store, &events, Data, Data));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        value = 23;
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
+        uc_assert_err(errors[i], uc_emu_start(uc, Code, Code + sizeof(code),
+                                              0, 0));
+        TEST_CHECK(events.before == 2);
+        TEST_CHECK(events.after == (i == 0 ? 2 : 1));
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &pc));
+        TEST_CHECK(pc == Code + (i == 0 ? sizeof(code) : 0));
+        if (modes[i]) {
+            OK(uc_mem_read(uc, Data, &value, sizeof(value)));
+            TEST_CHECK(LEINT32(value) == (i == 0 ? 23 : 0));
+        }
+        OK(uc_close(uc));
+    }
+}
+
 struct observed_loop {
     uint64_t pc;
     uint32_t left;
@@ -359,4 +425,5 @@ TEST_LIST = {{"access_state_after_flush", test_access_state_after_flush},
              {"writable_alias", test_writable_alias},
              {"external_alias", test_external_alias},
              {"read_hook_remap", test_read_hook_remap},
+             {"write_hook_remap", test_write_hook_remap},
              {NULL, NULL}};
