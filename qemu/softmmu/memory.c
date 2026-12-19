@@ -2,7 +2,7 @@
  * Physical memory management
  *
  * Copyright 2011 Red Hat, Inc. and/or its affiliates
- * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
+ * Modified by NeverD contributors, 2026-12-19: track MMIO and release flat views.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -911,6 +911,11 @@ static void address_space_update_topology_pass(AddressSpace *as,
     }
 }
 
+static void flatview_destroy_notify(gpointer value)
+{
+    flatview_unref(value);
+}
+
 static void flatviews_init(struct uc_struct *uc)
 {
     if (uc->flat_views) {
@@ -918,7 +923,7 @@ static void flatviews_init(struct uc_struct *uc)
     }
 
     uc->flat_views = g_hash_table_new_full(NULL, NULL, NULL,
-                                       (GDestroyNotify) flatview_unref);
+                                           flatview_destroy_notify);
 
     if (!uc->empty_view) {
         uc->empty_view = generate_memory_topology(uc, NULL);

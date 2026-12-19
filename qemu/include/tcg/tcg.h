@@ -2,7 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
- * Modified by NeverD contributors, 2026-12-19: cache instruction recovery data.
+ * Modified by NeverD contributors, 2026-12-19: cache recovery data and check pool bounds.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -989,19 +989,19 @@ size_t tcg_nb_tbs(TCGContext *tcg_ctx);
 static inline void *tcg_malloc(TCGContext *tcg_ctx, int size)
 {
     TCGContext *s = tcg_ctx;
-    uint8_t *ptr, *ptr_end;
+    uint8_t *ptr;
 
     /* ??? This is a weak placeholder for minimum malloc alignment.  */
     size = QEMU_ALIGN_UP(size, 8);
 
     ptr = s->pool_cur;
-    ptr_end = ptr + size;
-    if (unlikely(ptr_end > s->pool_end)) {
+    /* The pool starts empty. Do not form a pointer outside an allocation
+     * just to test whether the next allocation fits. */
+    if (unlikely(!ptr || size > s->pool_end - ptr)) {
         return tcg_malloc_internal(tcg_ctx, size);
-    } else {
-        s->pool_cur = ptr_end;
-        return ptr;
     }
+    s->pool_cur = ptr + size;
+    return ptr;
 }
 
 void tcg_context_init(TCGContext *s);

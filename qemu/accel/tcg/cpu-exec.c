@@ -2,7 +2,7 @@
  *  emulator main execution loop
  *
  *  Copyright (c) 2003-2005 Fabrice Bellard
- * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
+ *  Modified by NeverD contributors, 2026-12-19: counts and generated code entry.
  *  Modified by NeverD contributors, 2026-10-04: count-one execution boundaries.
  *
  * This library is free software; you can redistribute it and/or
@@ -48,6 +48,17 @@ typedef struct SyncClocks {
 #define MAX_DELAY_PRINT_RATE 2000000000LL
 #define MAX_NB_PRINTS 100
 
+/* The JIT entry is generated at the beginning of a code mapping. Clang's
+ * function-type sanitizer expects a compiler-supplied type word immediately
+ * before each callee. Only the generated entry lacks this metadata. */
+#if defined(__clang__) && !defined(HAVE_TCG_QEMU_TB_EXEC)
+__attribute__((no_sanitize("function")))
+#endif
+static inline uintptr_t enter_generated_code(CPUArchState *env, uint8_t *code)
+{
+    return tcg_qemu_tb_exec(env, code);
+}
+
 /* Execute a TB, and fix up the CPU state afterwards if necessary */
 static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
 {
@@ -59,7 +70,7 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
 
     UC_TRACE_START(UC_TRACE_TB_EXEC);
     tb_exec_lock(cpu->uc);
-    ret = tcg_qemu_tb_exec(env, tb_ptr);
+    ret = enter_generated_code(env, tb_ptr);
     if (cpu->uc->nested_level == 1) {
         // Only unlock (allow writing to JIT area) if we are the outmost uc_emu_start
         tb_exec_unlock(cpu->uc);
