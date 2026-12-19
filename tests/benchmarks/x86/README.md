@@ -32,6 +32,7 @@ the run order, and compare medians from multiple runs.
 | slice-stop | Repeat short-observed with an open-ended exit and stop in the callback before an extra INC. Check the stop events separately from executed instructions |
 | memory, wide-memory | Read, update and write a single word in RAM |
 | stream | Update a circular 16 KiB buffer with scaled indexing |
+| array-sum, array-update | Sum a circular array or add a changing value to its elements using memory-source or memory-destination arithmetic |
 | calls | Direct call, register save and restore, arithmetic and return |
 | distant-hook, local-hook | The memory loop with a read/write observer on a different page or the accessed page |
 | counted, traced | Integer loop with an exact instruction limit or one callback per instruction |

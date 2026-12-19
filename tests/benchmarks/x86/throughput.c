@@ -63,6 +63,8 @@ enum workload {
     short_hook,
     short_traced,
     slice_stop,
+    array_sum,
+    array_update,
     workload_count
 };
 
@@ -75,7 +77,8 @@ static const char *const names[] = {
     "vector",       "string-copy",   "string-fill",  "short-memory",
     "pointer-chase", "block-traced", "observed-memory", "cold-traced",
     "cold-observed", "ascending", "short-observed", "cold-jumps",
-    "cold-hook", "short-hook", "short-traced", "slice-stop"};
+    "cold-hook", "short-hook", "short-traced", "slice-stop",
+    "array-sum", "array-update"};
 
 static bool repeated_start(enum workload w)
 {
@@ -226,6 +229,12 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     /* add eax,ebx / xor eax,edx / add edx,3 / inc ebx / cmp ebx,ecx */
     static const uint8_t ascend[] = {1, 0xd8, 0x31, 0xd0, 0x83, 0xc2,
                                      3, 0xff, 0xc3, 0x39, 0xcb};
+    /* ADD EAX,[EDI+EBX*4] or ADD [EDI+EBX*4],EDX and ADD EDX,3.
+     * Increment EBX modulo the number of 32-bit words in either case. */
+    static const uint8_t sum[] = {3,    4,    0x9f, 0xff, 0xc3, 0x81,
+                                  0xe3, 0xff, 0x0f, 0,    0};
+    static const uint8_t update[] = {1,    0x14, 0x9f, 0x83, 0xc2, 3, 0xff,
+                                     0xc3, 0x81, 0xe3, 0xff, 0x0f, 0, 0};
     /* Add to successive words using [edi + ebx*4], wrapping at 4096. */
     static const uint8_t walk[] = {0x8b, 0x04, 0x9f, 0x01, 0xd0, 0x89, 0x04,
                                    0x9f, 0x83, 0xc2, 3,    0xff, 0xc3, 0x81,
@@ -253,7 +262,7 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
     uint32_t words[stream_words] = {17};
     p->expected[0] = 17;
-    if (w == pointer_chase) {
+    if (w == pointer_chase || w == array_sum) {
         /* A full-period permutation. Every load supplies the next index. */
         for (unsigned i = 0; i < stream_words; ++i) {
             words[i] = (5 * i + 137) % stream_words;
@@ -284,6 +293,12 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             } else if (w == conditional) {
                 body = branch;
                 size = sizeof(branch);
+            } else if (w == array_sum) {
+                body = sum;
+                size = sizeof(sum);
+            } else if (w == array_update) {
+                body = update;
+                size = sizeof(update);
             } else if (w == stream) {
                 body = walk;
                 size = sizeof(walk);
@@ -327,6 +342,13 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         } else if (w == ascending) {
             p->a = (uint32_t)(p->a + i) ^ p->d;
             p->instructions += 6;
+        } else if (w == array_sum) {
+            p->a = (uint32_t)(p->a + words[i % stream_words]);
+            p->instructions += 5;
+            continue;
+        } else if (w == array_update) {
+            words[i % stream_words] += (uint32_t)p->d;
+            p->instructions += 6;
         } else if (w == stream) {
             p->a = words[i % stream_words] += (uint32_t)p->d;
             p->instructions += 8;
@@ -360,7 +382,7 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     }
     if (memory) {
         put_le(p->expected, p->a, wide ? 8 : 4);
-    } else if (w == stream) {
+    } else if (w == stream || w == array_update) {
         for (unsigned i = 0; i < stream_words; ++i) {
             put_le(p->expected + 4 * i, words[i], 4);
         }
@@ -539,7 +561,7 @@ static void run(uc_mode mode, enum workload w)
         write_reg(uc, UC_X86_REG_EBX, 0, false);
         write_reg(uc, UC_X86_REG_ECX, remaining, false);
         write_reg(uc, sp_reg, stack_top, long_mode);
-        if (w == byte_table || w == pointer_chase) {
+        if (w == byte_table || w == pointer_chase || w == array_sum) {
             memcpy(data, p.expected, sizeof(data));
         } else {
             put_le(data, w == wide_memory ? a : 17, 8);
@@ -571,7 +593,8 @@ static void run(uc_mode mode, enum workload w)
     verify("a", read_reg(uc, a_reg, wide), p.a);
     verify("d", read_reg(uc, d_reg, wide), p.d);
     verify("ebx", read_reg(uc, UC_X86_REG_EBX, false),
-           w == stream          ? loops % stream_words
+           w == stream || w == array_sum || w == array_update
+               ? loops % stream_words
            : w == byte_table    ? loops % data_size
            : w == pointer_chase ? p.index
            : w == ascending     ? loops
