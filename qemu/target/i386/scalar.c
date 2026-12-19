@@ -187,25 +187,33 @@ static inline target_ulong scalar_tag(const CPUTLBEntry *entry,
            access == MMU_DATA_LOAD ? entry->addr_read : entry->addr_write;
 }
 
-static inline void *scalar_cached_ptr(CPUX86State *env, target_ulong addr,
-                                      int mmu, MMUAccessType access)
+static inline CPUTLBEntry *scalar_cached_entry(CPUX86State *env,
+                                                target_ulong addr, int mmu,
+                                                MMUAccessType access)
 {
     target_ulong page = addr & TARGET_PAGE_MASK;
     CPUTLBEntry *entry = tlb_entry(env, mmu, addr);
     target_ulong tag = scalar_tag(entry, access);
 
     if (tag == page) {
-        return (void *)((uintptr_t)addr + entry->addend);
+        return entry;
     }
     if ((tag & TARGET_PAGE_MASK) != page) {
         for (unsigned i = 0; i < CPU_VTLB_SIZE; ++i) {
             entry = &env_tlb(env)->d[mmu].vtable[i];
             if (scalar_tag(entry, access) == page) {
-                return (void *)((uintptr_t)addr + entry->addend);
+                return entry;
             }
         }
     }
     return NULL;
+}
+
+static inline const uint8_t *scalar_cached_code(CPUX86State *env,
+                                                target_ulong addr, int mmu)
+{
+    CPUTLBEntry *entry = scalar_cached_entry(env, addr, mmu, MMU_INST_FETCH);
+    return entry ? (void *)((uintptr_t)addr + entry->addend) : NULL;
 }
 
 static target_ulong scalar_address(CPUX86State *env, const X86ScalarInsn *insn,
@@ -224,22 +232,16 @@ static inline uintptr_t scalar_resident_ram(CPUX86State *env, target_ulong addr,
                                             unsigned access)
 {
     int mmu = cpu_mmu_index(env, false);
-    void *ptr = NULL;
-
-    if (access & X86_LOOP_READ) {
-        ptr = scalar_cached_ptr(env, addr, mmu, MMU_DATA_LOAD);
-        if (!ptr) {
-            return 0;
-        }
+    bool read = access & X86_LOOP_READ;
+    MMUAccessType type = read ? MMU_DATA_LOAD : MMU_DATA_STORE;
+    CPUTLBEntry *entry = scalar_cached_entry(env, addr, mmu, type);
+    /* A read-modify-write must have both exact tags on the same entry.
+     * Its addend already identifies the common host storage. */
+    if (!entry || (read && (access & X86_LOOP_WRITE) &&
+                   entry->addr_write != (addr & TARGET_PAGE_MASK))) {
+        return 0;
     }
-    if (access & X86_LOOP_WRITE) {
-        void *dest = scalar_cached_ptr(env, addr, mmu, MMU_DATA_STORE);
-        if (!dest || (ptr && ptr != dest)) {
-            return 0;
-        }
-        ptr = dest;
-    }
-    return (uintptr_t)ptr;
+    return (uintptr_t)addr + entry->addend;
 }
 
 static inline void scalar_transfer(CPUX86State *env, const X86ScalarInsn *insn,
@@ -829,7 +831,7 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
         target_ulong pc = env->eip;
         unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
         int mmu = cpu_mmu_index(env, true);
-        const uint8_t *code = scalar_cached_ptr(env, pc, mmu, MMU_INST_FETCH);
+        const uint8_t *code = scalar_cached_code(env, pc, mmu);
         X86ScalarInsn op;
         if (!code) {
             code = tlb_vaddr_to_host(env, pc, MMU_INST_FETCH, mmu);
@@ -1096,7 +1098,7 @@ bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, bool step)
         env->eip = pc;
         return true;
     }
-    code = scalar_cached_ptr(env, pc, cpu_mmu_index(env, true), MMU_INST_FETCH);
+    code = scalar_cached_code(env, pc, cpu_mmu_index(env, true));
     if (!code) {
         return false;
     }
@@ -1382,8 +1384,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         !x86_loop_allowed(env, tb)) {
         return false;
     }
-    code = scalar_cached_ptr(env, tb->pc, cpu_mmu_index(env, true),
-                             MMU_INST_FETCH);
+    code = scalar_cached_code(env, tb->pc, cpu_mmu_index(env, true));
     if (!code) {
         return false;
     }
