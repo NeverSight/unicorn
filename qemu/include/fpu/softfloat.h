@@ -1,5 +1,6 @@
 /*
  * QEMU float support
+ * Modified by NeverD contributors, 2026-12-19: use an unsigned sign mask.
  *
  * The code in this source file is derived from release 2a of the SoftFloat
  * IEC/IEEE Floating-point Arithmetic Package. Those parts of the code (and
@@ -393,7 +394,7 @@ static inline int float32_is_zero(float32 a)
 
 static inline int float32_is_any_nan(float32 a)
 {
-    return ((float32_val(a) & ~(1 << 31)) > 0x7f800000UL);
+    return ((float32_val(a) & ~(1u << 31)) > 0x7f800000UL);
 }
 
 static inline int float32_is_zero_or_denormal(float32 a)
