@@ -934,6 +934,52 @@ static void test_vector_views(void)
     }
 }
 
+/* Checked batches stop at the first small buffer. Unchecked transfers
+ * must use the same register layout, including in saved contexts. */
+static void test_register_batches(void)
+{
+    const int ids[] = {UC_X86_REG_EAX, UC_X86_REG_XMM0, UC_X86_REG_ECX};
+    uint64_t lanes[] = {UINT64_C(0x8123456789abcdef), 47};
+    uint64_t vector[2] = {0};
+    uint32_t a = 1, c = 2, read_a = 0, read_c = 0;
+    void *src[] = {&a, lanes, &c};
+    const void *checked[] = {&a, lanes, &c};
+    void *dst[] = {&read_a, vector, &read_c};
+    uc_engine *uc;
+    uc_context *ctx;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    for (unsigned saved = 0; saved < 2; ++saved) {
+        size_t sizes[] = {8, 15, 8};
+        uc_assert_err(UC_ERR_OVERFLOW,
+                      saved ? uc_context_reg_write_batch2(ctx, ids, checked,
+                                                          sizes, 3) :
+                              uc_reg_write_batch2(uc, ids, checked, sizes, 3));
+        TEST_CHECK(sizes[0] == sizeof(a) && sizes[1] == 15 && sizes[2] == 8);
+        read_a = read_c = 0;
+        memset(vector, 0, sizeof(vector));
+        OK(saved ? uc_context_reg_read_batch(ctx, ids, dst, 3) :
+                   uc_reg_read_batch(uc, ids, dst, 3));
+        TEST_CHECK(read_a == a && read_c == 0 && !vector[0] && !vector[1]);
+        OK(saved ? uc_context_reg_write_batch(ctx, ids, src, 3) :
+                   uc_reg_write_batch(uc, ids, src, 3));
+        read_a = 0;
+        uc_assert_err(UC_ERR_OVERFLOW,
+                      saved ? uc_context_reg_read_batch2(ctx, ids, dst, sizes, 3) :
+                              uc_reg_read_batch2(uc, ids, dst, sizes, 3));
+        TEST_CHECK(read_a == a && read_c == 0 && !vector[0] && !vector[1]);
+        sizes[1] = sizeof(vector);
+        OK(saved ? uc_context_reg_read_batch2(ctx, ids, dst, sizes, 3) :
+                   uc_reg_read_batch2(uc, ids, dst, sizes, 3));
+        TEST_CHECK(read_a == a && read_c == c &&
+                   !memcmp(lanes, vector, sizeof(lanes)));
+        TEST_CHECK(sizes[1] == sizeof(vector) && sizes[2] == sizeof(c));
+    }
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+}
+
 static void test_pc_widths(void)
 {
     const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
@@ -2088,6 +2134,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"resident_ram", test_resident_ram},
              {"gpr_views", test_gpr_views},
              {"vector_views", test_vector_views},
+             {"register_batches", test_register_batches},
              {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},
              {"fetch_boundaries", test_fetch_boundaries},
