@@ -692,52 +692,43 @@ static void process_op_defs(TCGContext *s);
 static TCGTemp *tcg_global_reg_new_internal(TCGContext *s, TCGType type,
                                             TCGReg reg, const char *name);
 
-void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void** args, int args_len)
+typedef struct TCGHookInfo {
+    TCGHelperInfo helper;
+    char name[sizeof("hookcode_") + 2 * sizeof(uintptr_t)];
+} TCGHookInfo;
+
+/* CODE and BLOCK use the same uc_cb_hookcode_t ABI, including a single
+ * handle registered for both. Only callback metadata is shared: address,
+ * instruction size and user data are operands of each generated call. */
+void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void **args, int args_len)
 {
-    TCGHelperInfo* info = g_malloc(sizeof(TCGHelperInfo));
-    char *name = g_malloc(64);
-    unsigned sizemask = 0xFFFFFFFF;
-    TCGContext *tcg_ctx = uc->tcg_ctx;
-    GHashTable *helper_table = uc->tcg_ctx->helper_table;
-
-    info->func = hk->callback;
-    info->name = name;
-    info->flags = 0; // From helper-head.h
-
-    // Only UC_HOOK_BLOCK and UC_HOOK_CODE is generated into tcg code and can be inlined.
-    switch (hk->type) {
-    case UC_HOOK_BLOCK:
-    case UC_HOOK_CODE:
-        // (*uc_cb_hookcode_t)(uc_engine *uc, uint64_t address, uint32_t size, void *user_data);
-        sizemask = dh_sizemask(void, 0) | dh_sizemask(ptr, 1) | dh_sizemask(i64, 2) | dh_sizemask(i32, 3) | dh_sizemask(ptr, 4);
-        snprintf(name, 63, "hookcode_%d_%" PRIxPTR , hk->type, (uintptr_t)hk->callback);
-        break;
-
-    default:
-        break;
+    TCGContext *ctx = uc->tcg_ctx;
+    TCGHelperInfo *info = g_hash_table_lookup(ctx->custom_helper_infos,
+                                              hk->callback);
+    if (!info) {
+        TCGHookInfo *hook = g_malloc(sizeof(*hook));
+        info = &hook->helper;
+        info->func = hk->callback;
+        info->flags = 0;
+        info->sizemask = dh_sizemask(void, 0) | dh_sizemask(ptr, 1) |
+                         dh_sizemask(i64, 2) | dh_sizemask(i32, 3) |
+                         dh_sizemask(ptr, 4);
+        snprintf(hook->name, sizeof(hook->name), "hookcode_%" PRIxPTR,
+                 (uintptr_t)hk->callback);
+        info->name = hook->name;
+        g_hash_table_insert(ctx->helper_table, hk->callback, info);
+        g_hash_table_insert(ctx->custom_helper_infos, hk->callback, info);
     }
-
-    name[63] = 0;
-    info->name = name;
-    info->sizemask = sizemask;
-
-    g_hash_table_insert(helper_table, (gpointer)info->func, (gpointer)info);
-    g_hash_table_insert(uc->tcg_ctx->custom_helper_infos, (gpointer)info->func, (gpointer)info);
-
-    tcg_gen_callN(tcg_ctx, info->func, NULL, args_len, (TCGTemp**)args);
-}
-
-static void uc_free_inline_hook_info(void *p)
-{
-    TCGHelperInfo *info = (TCGHelperInfo *)p;
-
-    g_free((void*)(info->name));
-    g_free(info);
+    tcg_gen_callN(ctx, info->func, NULL, args_len, (TCGTemp **)args);
 }
 
 void uc_del_inline_hook(uc_engine *uc, struct hook *hk)
 {
-    g_hash_table_remove(uc->tcg_ctx->custom_helper_infos, hk->callback);
+    TCGContext *ctx = uc->tcg_ctx;
+    if (g_hash_table_lookup(ctx->custom_helper_infos, hk->callback)) {
+        g_hash_table_remove(ctx->helper_table, hk->callback);
+        g_hash_table_remove(ctx->custom_helper_infos, hk->callback);
+    }
 }
 
 void tcg_context_init(TCGContext *s)
@@ -783,7 +774,7 @@ void tcg_context_init(TCGContext *s)
     s->helper_table = helper_table;
 
     // Unicorn: Store our custom inline hooks infomation
-    s->custom_helper_infos = g_hash_table_new_full(NULL, NULL, NULL, uc_free_inline_hook_info);
+    s->custom_helper_infos = g_hash_table_new_full(NULL, NULL, NULL, g_free);
 
     for (i = 0; i < ARRAY_SIZE(all_helpers); ++i) {
         g_hash_table_insert(helper_table, (gpointer)all_helpers[i].func,

@@ -429,6 +429,16 @@ static void test_cached_trace_changes(void)
     run_trace_loop(uc);
     TEST_CHECK(first == 16 && second == 32 && blocks == 32);
     check_reg(uc, UC_X86_REG_EAX, 96);
+
+    /* One handle can also share its callback across both call sites. */
+    unsigned combined = 0;
+    OK(uc_hook_add(uc, &code_hook, UC_HOOK_CODE | UC_HOOK_BLOCK, count_blocks,
+                   &combined, 1, 0));
+    run_trace_loop(uc);
+    TEST_CHECK(combined == 16 * (1 + 3));
+    OK(uc_hook_del(uc, code_hook));
+    run_trace_loop(uc);
+    TEST_CHECK(combined == 16 * (1 + 3));
     OK(uc_close(uc));
 }
 
