@@ -8,7 +8,7 @@ typedef enum X86ScalarOp {
     /* Operations from SC_ADD through SC_ROR can update arithmetic flags. */
     SC_ADD, SC_SUB, SC_CMP, SC_TEST, SC_TEST_BYTE, SC_OR, SC_AND, SC_XOR,
     SC_IMUL, SC_INC, SC_DEC, SC_SHL, SC_SHR, SC_SAR, SC_ROL, SC_ROR,
-    SC_JMP, SC_JZ, SC_JNZ
+    SC_JMP, SC_JZ, SC_JNZ, SC_PACKED
 } X86ScalarOp;
 
 typedef struct X86ScalarInsn {

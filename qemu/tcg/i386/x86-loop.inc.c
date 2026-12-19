@@ -190,6 +190,32 @@ static void tcg_out_loop_bias(TCGContext *s, const X86ScalarInsn *mem,
     tgen_arithr(s, ARITH_SUB | w, TCG_REG_R11, TCG_REG_RSI);
 }
 
+/* Use only volatile vector registers on both x86-64 ABIs. Legacy SSE2
+ * is part of the host baseline and leaves the guest's upper lanes intact. */
+#define LOOP_XMM_COUNT 6
+
+static void tcg_out_loop_packed(TCGContext *s, const X86ScalarInsn *op,
+                                const TCGReg *vectors)
+{
+    static const int opcode[] = {
+        [PACKED_PADDB] = OPC_PADDB, [PACKED_PADDW] = OPC_PADDW,
+        [PACKED_PADDD] = OPC_PADDD, [PACKED_PADDQ] = OPC_PADDQ,
+        [PACKED_PSUBB] = OPC_PSUBB, [PACKED_PSUBW] = OPC_PSUBW,
+        [PACKED_PSUBD] = OPC_PSUBD, [PACKED_PSUBQ] = OPC_PSUBQ,
+        [PACKED_PAND] = OPC_PAND, [PACKED_PANDN] = OPC_PANDN,
+        [PACKED_POR] = OPC_POR, [PACKED_PXOR] = OPC_PXOR,
+        [PACKED_PMULLW] = OPC_PMULLW, [PACKED_PCMPEQB] = OPC_PCMPEQB,
+        [PACKED_PCMPEQW] = OPC_PCMPEQW, [PACKED_PCMPEQD] = OPC_PCMPEQD,
+        [PACKED_PCMPGTB] = OPC_PCMPGTB, [PACKED_PCMPGTW] = OPC_PCMPGTW,
+        [PACKED_PCMPGTD] = OPC_PCMPGTD, [PACKED_PADDSB] = OPC_PADDSB,
+        [PACKED_PADDSW] = OPC_PADDSW, [PACKED_PADDUB] = OPC_PADDUB,
+        [PACKED_PADDUW] = OPC_PADDUW, [PACKED_PSUBSB] = OPC_PSUBSB,
+        [PACKED_PSUBSW] = OPC_PSUBSW, [PACKED_PSUBUB] = OPC_PSUBUB,
+        [PACKED_PSUBUW] = OPC_PSUBUW,
+    };
+    tcg_out_modrm(s, opcode[op->value], vectors[op->dst], vectors[op->src]);
+}
+
 static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
 {
     static const TCGReg available[] = {
@@ -198,14 +224,14 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     };
     const int decr = (int)offsetof(ArchCPU, neg.icount_decr.u32) -
                      (int)offsetof(ArchCPU, env);
-    TCGReg regs[CPU_NB_REGS];
+    TCGReg regs[CPU_NB_REGS], vectors[CPU_NB_REGS];
     X86ScalarLoop loop;
-    unsigned assigned = 0;
+    unsigned assigned = 0, nvec = 0;
 
     /* At most one host operation per body instruction, two register transfers
      * per guest register, plus the guards, flag save and back edge. */
-    QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS * 16 + CPU_NB_REGS * 16 + 256 >
-                      TCG_HIGHWATER);
+    QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS * 16 + CPU_NB_REGS * 16 +
+                      LOOP_XMM_COUNT * 16 + 256 > TCG_HIGHWATER);
     if (!x86_plan_loop(s->uc->cpu, tb, &loop)) {
         return;
     }
@@ -215,6 +241,12 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
                 return;
             }
             regs[r] = available[assigned++];
+        }
+        if (loop.vectors & (1u << r)) {
+            if (nvec == LOOP_XMM_COUNT) {
+                return;
+            }
+            vectors[r] = TCG_REG_XMM0 + nvec++;
         }
     }
     if (loop.select && assigned == ARRAY_SIZE(available)) {
@@ -244,13 +276,21 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
             tcg_out_ld(s, TCG_TYPE_I64, regs[r], TCG_AREG0,
                        offsetof(CPUX86State, regs[r]));
         }
+        if (loop.vectors & (1u << r)) {
+            tcg_out_modrm_offset(s, OPC_MOVDQU_VxWx, vectors[r], TCG_AREG0,
+                                 offsetof(CPUX86State, xmm_regs[r]));
+        }
     }
     const X86ScalarInsn *mem = loop.memory;
     int addr_w = tb->flags & HF_CS64_MASK ? P_REXW : 0;
     if (mem && mem->indexed) {
         tcg_out_loop_bias(s, mem, regs[mem->index], addr_w);
     }
-    tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_EDX, latch->op == SC_SUB);
+    if (loop.access & X86_LOOP_KEEP_CARRY) {
+        tcg_out_modrm_offset(s, OPC_LEA, TCG_REG_EDX, TCG_REG_EAX, -1);
+    } else {
+        tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_EDX, latch->op == SC_SUB);
+    }
     if (!loop.reads_counter) {
         tgen_arithi(s, w | ARITH_SUB, count, 1, 0);
     }
@@ -277,6 +317,8 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         if (loop.select == i + 1) {
             tcg_out_loop_select(s, &loop, regs, available[assigned]);
             i += 2;
+        } else if (loop.ops[i].op == SC_PACKED) {
+            tcg_out_loop_packed(s, &loop.ops[i], vectors);
         } else {
             tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
                             !recover && loop.carry == (int)i);
@@ -307,6 +349,10 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         if (loop.written & (1u << r)) {
             tcg_out_st(s, TCG_TYPE_I64, regs[r], TCG_AREG0,
                        offsetof(CPUX86State, regs[r]));
+        }
+        if (loop.vector_writes & (1u << r)) {
+            tcg_out_modrm_offset(s, OPC_MOVDQU_WxVx, vectors[r], TCG_AREG0,
+                                 offsetof(CPUX86State, xmm_regs[r]));
         }
     }
     if (recover) {

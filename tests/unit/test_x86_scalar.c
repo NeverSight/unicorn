@@ -610,6 +610,89 @@ static void test_indexed_loop(void)
     indexed_loop(true);
 }
 
+static void packed_loops(bool wide)
+{
+    /* Legacy SSE2 only updates the low half of each YMM register. Compare
+     * packed saturation, comparisons and wrapping operations to TCG. */
+    static const uint8_t ops[] = {
+        0xfc, 0xfd, 0xfe, 0xd4, 0xf8, 0xf9, 0xfa, 0xfb, 0xdb,
+        0xdf, 0xeb, 0xef, 0xd5, 0x74, 0x75, 0x76, 0x64, 0x65,
+        0x66, 0xec, 0xed, 0xdc, 0xdd, 0xe8, 0xe9, 0xd8, 0xd9,
+    };
+    uc_engine *cpu[2];
+    uc_hook hook;
+    uint32_t seed = 12345;
+    unsigned regs = wide ? 16 : 8;
+
+    for (unsigned i = 0; i < 2; ++i) {
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &cpu[i]));
+        OK(uc_mem_map(cpu[i], Code, Page, UC_PROT_ALL));
+    }
+    OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
+                   Data));
+    for (unsigned sample = 0; sample < 4 * sizeof(ops); ++sample) {
+        uint8_t code[64];
+        unsigned n = 0;
+        uint32_t count = 35 + sample;
+        uint32_t flags = 2 | (sample & 1);
+        uint32_t initial[16][8];
+
+        for (unsigned r = 0; r < regs; ++r)
+            for (unsigned j = 0; j < 8; ++j)
+                initial[r][j] = next_value(&seed);
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned dst = (sample + j) % regs;
+            unsigned src = (dst + 1) % regs;
+            code[n++] = 0x66;
+            if (wide && ((dst | src) & 8))
+                code[n++] = 0x40 | ((dst & 8) >> 1) | (src >> 3);
+            code[n++] = 0x0f;
+            code[n++] = ops[(sample + j) % sizeof(ops)];
+            code[n++] = 0xc0 | ((dst & 7) << 3) | (src & 7);
+        }
+        if (sample & 2) {
+            code[n++] = 0x83; /* sub ecx,1 */
+            code[n++] = 0xe9;
+            code[n++] = 1;
+        } else {
+            code[n++] = 0xff; /* dec ecx */
+            code[n++] = 0xc9;
+        }
+        code[n++] = 0x75;
+        code[n] = (uint8_t)(0 - (n + 1));
+        ++n;
+        for (unsigned i = 0; i < 2; ++i) {
+            OK(uc_ctl_flush_tb(cpu[i]));
+            OK(uc_mem_write(cpu[i], Code, code, n));
+            for (unsigned r = 0; r < regs; ++r)
+                OK(uc_reg_write(cpu[i], UC_X86_REG_YMM0 + r, initial[r]));
+            OK(uc_reg_write(cpu[i], UC_X86_REG_ECX, &count));
+            OK(uc_reg_write(cpu[i], UC_X86_REG_EFLAGS, &flags));
+            OK(uc_emu_start(cpu[i], Code, Code + n, 0, 0));
+            TEST_CHECK(read_reg(cpu[i], UC_X86_REG_ECX, false) == 0);
+            TEST_CHECK(read_reg(cpu[i], UC_X86_REG_EIP, false) == Code + n);
+            TEST_CHECK((read_reg(cpu[i], UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                       (0x44 | ((sample & 2) ? 0 : flags & 1)));
+        }
+        for (unsigned r = 0; r < regs; ++r) {
+            uint32_t actual[2][8];
+            for (unsigned i = 0; i < 2; ++i)
+                OK(uc_reg_read(cpu[i], UC_X86_REG_YMM0 + r, actual[i]));
+            TEST_CHECK(!memcmp(actual[0], actual[1], sizeof(actual[0])));
+            TEST_MSG("sample %u, ymm%u", sample, r);
+            TEST_CHECK(!memcmp(&actual[0][4], &initial[r][4], 16));
+        }
+    }
+    OK(uc_close(cpu[0]));
+    OK(uc_close(cpu[1]));
+}
+
+static void test_packed_loops(void)
+{
+    packed_loops(false);
+    packed_loops(true);
+}
+
 static void test_multiply_flags(void)
 {
     /* Only the second product feeds the final DEC's carry. */
@@ -879,6 +962,7 @@ TEST_LIST = {{"scalar32", test_scalar32},
              {"indexed_loop", test_indexed_loop},
              {"narrow_loads", test_narrow_loads},
              {"multiply_flags", test_multiply_flags},
+             {"packed_loops", test_packed_loops},
              {"return_targets", test_return_targets},
              {"conditional_loop", test_conditional_loop},
              {"extended_index", test_extended_index},

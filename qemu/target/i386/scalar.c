@@ -843,6 +843,13 @@ static bool x86_loop_allowed(CPUX86State *env, const TranslationBlock *tb)
            scalar_mode(cpu, env, (tb->flags & HF_CS64_MASK) != 0);
 }
 
+static bool loop_sse2_enabled(const CPUX86State *env)
+{
+    return (env->features[FEAT_1_EDX] & CPUID_SSE2) &&
+           (env->hflags & (HF_TS_MASK | HF_EM_MASK | HF_OSFXSR_MASK)) ==
+               HF_OSFXSR_MASK;
+}
+
 /* A direct RAM pointer is borrowed only until the next page transition,
  * callback, or return to TCG. Never fill a TLB or throw from this guard. */
 uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
@@ -853,10 +860,17 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
     int mmu = cpu_mmu_index(env, false);
     void *ptr = NULL;
 
-    if (!x86_loop_allowed(env, tb)) {
+    if (!x86_loop_allowed(env, tb) ||
+        ((access & X86_LOOP_SSE2) && !loop_sse2_enabled(env))) {
         return 0;
     }
-    if (!access) {
+    if (!width) {
+        /* A register-only loop can use the nonzero return value to carry
+         * the incoming CF across a sequence of flag-neutral operations. */
+        if (access & X86_LOOP_KEEP_CARRY) {
+            return 1 + helper_cc_compute_c(env->cc_dst, env->cc_src,
+                                           env->cc_src2, env->cc_op);
+        }
         return 1;
     }
     if (offset > TARGET_PAGE_SIZE - width) {
@@ -914,6 +928,49 @@ static bool scalar_writes_carry(const X86ScalarInsn *op)
     return op->op >= SC_ADD && op->op <= SC_IMUL;
 }
 
+/* Legacy SSE2 with register operands writes exactly 128 bits. Memory
+ * forms, VEX/EVEX and instructions with other prefixes stay with TCG. */
+static int decode_loop_op(const uint8_t *code, unsigned available, bool code64,
+                          X86ScalarInsn *insn)
+{
+    static const uint8_t packed[256] = {
+        [0xfc] = PACKED_PADDB, [0xfd] = PACKED_PADDW,
+        [0xfe] = PACKED_PADDD, [0xd4] = PACKED_PADDQ,
+        [0xf8] = PACKED_PSUBB, [0xf9] = PACKED_PSUBW,
+        [0xfa] = PACKED_PSUBD, [0xfb] = PACKED_PSUBQ,
+        [0xdb] = PACKED_PAND, [0xdf] = PACKED_PANDN,
+        [0xeb] = PACKED_POR, [0xef] = PACKED_PXOR,
+        [0xd5] = PACKED_PMULLW, [0x74] = PACKED_PCMPEQB,
+        [0x75] = PACKED_PCMPEQW, [0x76] = PACKED_PCMPEQD,
+        [0x64] = PACKED_PCMPGTB, [0x65] = PACKED_PCMPGTW,
+        [0x66] = PACKED_PCMPGTD, [0xec] = PACKED_PADDSB,
+        [0xed] = PACKED_PADDSW, [0xdc] = PACKED_PADDUB,
+        [0xdd] = PACKED_PADDUW, [0xe8] = PACKED_PSUBSB,
+        [0xe9] = PACKED_PSUBSW, [0xd8] = PACKED_PSUBUB,
+        [0xd9] = PACKED_PSUBUW,
+    };
+    unsigned n = 1, rex = 0;
+
+    if (!available || code[0] != 0x66) {
+        return x86_decode_scalar(code, available, code64, insn);
+    }
+    if (code64 && n < available && (code[n] & 0xf0) == 0x40) {
+        rex = code[n++];
+    }
+    if (available < n + 3 || code[n] != 0x0f || !packed[code[n + 1]] ||
+        code[n + 2] < 0xc0) {
+        return 0;
+    }
+    unsigned modrm = code[n + 2];
+    *insn = (X86ScalarInsn){
+        .op = SC_PACKED,
+        .value = packed[code[n + 1]],
+        .dst = ((modrm >> 3) & 7) | ((rex & 4) << 1),
+        .src = (modrm & 7) | ((rex & 1) << 3),
+    };
+    return n + 3;
+}
+
 /* A forward zero/nonzero branch over one register operation can use a
  * conditional move. Only inspect the already resident executable page, and
  * include every decoded byte in the TB's invalidation coverage. */
@@ -932,8 +989,8 @@ static unsigned scalar_loop_tail(X86ScalarLoop *loop, unsigned n,
     loop->select = n - 1;
     while (n < X86_LOOP_MAX_INSNS && loop->extent < available) {
         X86ScalarInsn *op = &loop->ops[n];
-        int size = x86_decode_scalar(code + loop->extent,
-                                     available - loop->extent, code64, op);
+        int size = decode_loop_op(code + loop->extent,
+                                  available - loop->extent, code64, op);
         if (size <= 0) {
             return 0;
         }
@@ -981,8 +1038,8 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         return false;
     }
     for (unsigned i = 0; i < n; ++i) {
-        int size = x86_decode_scalar(code + offset, tb->size - offset, code64,
-                                     &loop->ops[i]);
+        int size = decode_loop_op(code + offset, tb->size - offset, code64,
+                                  &loop->ops[i]);
         if (size <= 0) {
             return false;
         }
@@ -1013,12 +1070,20 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
 
     loop->used = 0;
     loop->written = 0;
+    loop->vectors = 0;
+    loop->vector_writes = 0;
     loop->carry = -1;
     loop->memory = NULL;
     loop->access = 0;
     for (unsigned i = 0; i < loop->body; ++i) {
         X86ScalarInsn *op = &loop->ops[i];
         if (loop->select && i == loop->select) {
+            continue;
+        }
+        if (op->op == SC_PACKED) {
+            loop->vectors |= (1u << op->dst) | (1u << op->src);
+            loop->vector_writes |= 1u << op->dst;
+            loop->access |= X86_LOOP_SSE2;
             continue;
         }
         if (op->op >= SC_LOAD8 && op->op <= SC_STORE) {
@@ -1048,10 +1113,16 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     }
     /* A conditional result must not supply the carry for DEC. */
     if ((loop->written & (1u << counter->dst)) ||
-        (counter->op == SC_DEC &&
-         (loop->carry < 0 ||
-          (loop->select && loop->carry <= (int)loop->select + 1)))) {
+        (loop->vectors && !loop_sse2_enabled(env)) ||
+        (counter->op == SC_DEC && loop->select &&
+         loop->carry <= (int)loop->select + 1)) {
         return false;
+    }
+    if (counter->op == SC_DEC && loop->carry < 0) {
+        if (loop->memory) {
+            return false;
+        }
+        loop->access |= X86_LOOP_KEEP_CARRY;
     }
     loop->reads_counter = loop->used & (1u << counter->dst);
     loop->used |= 1u << counter->dst;

@@ -14,8 +14,23 @@ enum X86LoopAccess {
     X86_LOOP_READ = 1,
     X86_LOOP_WRITE = 2,
     X86_LOOP_INDEXED = 4,
-    X86_LOOP_WIDTH_SHIFT = 3, /* Remaining bits encode the access size. */
+    X86_LOOP_SSE2 = 8,
+    X86_LOOP_KEEP_CARRY = 16,
+    X86_LOOP_WIDTH_SHIFT = 5, /* Remaining bits encode the access size. */
 };
+
+/* A closed set of non-faulting register operations. The backend selects
+ * an encoding from the decoded operation and its own register assignment. */
+typedef enum X86PackedOp {
+    PACKED_INVALID,
+    PACKED_PADDB, PACKED_PADDW, PACKED_PADDD, PACKED_PADDQ,
+    PACKED_PSUBB, PACKED_PSUBW, PACKED_PSUBD, PACKED_PSUBQ,
+    PACKED_PAND, PACKED_PANDN, PACKED_POR, PACKED_PXOR,
+    PACKED_PMULLW, PACKED_PCMPEQB, PACKED_PCMPEQW, PACKED_PCMPEQD,
+    PACKED_PCMPGTB, PACKED_PCMPGTW, PACKED_PCMPGTD, PACKED_PADDSB,
+    PACKED_PADDSW, PACKED_PADDUB, PACKED_PADDUW, PACKED_PSUBSB,
+    PACKED_PSUBSW, PACKED_PSUBUB, PACKED_PSUBUW,
+} X86PackedOp;
 
 typedef struct X86ScalarLoop {
     X86ScalarInsn ops[X86_LOOP_MAX_INSNS];
@@ -24,6 +39,8 @@ typedef struct X86ScalarLoop {
     unsigned extent;
     unsigned used;
     unsigned written;
+    unsigned vectors;
+    unsigned vector_writes;
     int carry;
     bool reads_counter;
     const X86ScalarInsn *memory;
