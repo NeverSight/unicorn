@@ -18,6 +18,12 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
     int arith;
 
     switch (op->op) {
+    case SC_LOAD:
+    case SC_STORE:
+        tcg_out_modrm_sib_offset(
+            s, w | (op->op == SC_LOAD ? OPC_MOVL_GvEv : OPC_MOVL_EvGv), dst,
+            TCG_REG_RAX, op->indexed ? TCG_REG_RSI : -1, 0, 0);
+        return;
     case SC_MOV:
         if (op->immediate) {
             tcg_out_movi(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, dst, op->value);
@@ -71,12 +77,58 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
     }
 }
 
+/* Form the guest address in the ABI argument registers before borrowing a
+ * host pointer. The helper must decline on any non-resident or slow page. */
+static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
+                               const X86ScalarLoop *loop, TCGLabel *normal)
+{
+    const X86ScalarInsn *mem = loop->memory;
+    TCGReg addr = tcg_target_call_iarg_regs[2];
+    TCGReg flags = tcg_target_call_iarg_regs[3];
+    bool code64 = tb->flags & HF_CS64_MASK;
+    TCGType type = code64 ? TCG_TYPE_I64 : TCG_TYPE_I32;
+
+    tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
+    tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[1], (uintptr_t)tb);
+    if (mem) {
+        tcg_out_ld(s, type, addr, TCG_AREG0,
+                   offsetof(CPUX86State, regs[mem->src]));
+        if (mem->indexed) {
+            tcg_out_ld(s, type, flags, TCG_AREG0,
+                       offsetof(CPUX86State, regs[mem->index]));
+        }
+        tcg_out_modrm_sib_offset(s, OPC_LEA | (code64 ? P_REXW : 0), addr, addr,
+                                 mem->indexed ? (int)flags : -1, mem->scale,
+                                 (int32_t)mem->value);
+    } else {
+        tcg_out_movi(s, TCG_TYPE_I32, addr, 0);
+    }
+    tcg_out_movi(s, TCG_TYPE_I32, flags, loop->access);
+    tcg_out_call(s, (tcg_insn_unit *)x86_loop_enter);
+    tcg_out_brcond64(s, TCG_COND_EQ, TCG_REG_RAX, 0, 1, normal, 0);
+}
+
+/* Compute base + displacement relative to the current guest page. Host
+ * allocations need not have the same alignment as the guest mapping. */
+static void tcg_out_loop_bias(TCGContext *s, const X86ScalarInsn *mem,
+                              TCGReg index, int w)
+{
+    tcg_out_ld(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, TCG_REG_R11, TCG_AREG0,
+               offsetof(CPUX86State, regs[mem->src]));
+    if (mem->value) {
+        tgen_arithi(s, ARITH_ADD | w, TCG_REG_R11, mem->value, 0);
+    }
+    tcg_out_modrm_sib_offset(s, OPC_LEA | w, TCG_REG_RSI, TCG_REG_R11, index,
+                             mem->scale, 0);
+    tgen_arithi(s, ARITH_AND | w, TCG_REG_RSI, TARGET_PAGE_MASK, 0);
+    tgen_arithr(s, ARITH_SUB | w, TCG_REG_R11, TCG_REG_RSI);
+}
+
 static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
 {
     static const TCGReg available[] = {
-        TCG_REG_RCX, TCG_REG_RBX, TCG_REG_RDI, TCG_REG_R8,
-        TCG_REG_R9,  TCG_REG_R10, TCG_REG_R11, TCG_REG_R12,
-        TCG_REG_R13, TCG_REG_R14, TCG_REG_R15,
+        TCG_REG_RCX, TCG_REG_RBX, TCG_REG_RDI, TCG_REG_R8,  TCG_REG_R9,
+        TCG_REG_R10, TCG_REG_R12, TCG_REG_R13, TCG_REG_R14, TCG_REG_R15,
     };
     const int decr = (int)offsetof(ArchCPU, neg.icount_decr.u32) -
                      (int)offsetof(ArchCPU, env);
@@ -115,16 +167,18 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tgen_arithi(s, w | ARITH_CMP, count, INT32_MAX, 0);
         tcg_out_jxx(s, JCC_JA, normal, 0);
     }
-    tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
-    tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[1], (uintptr_t)tb);
-    tcg_out_call(s, (tcg_insn_unit *)x86_loop_enter);
-    tcg_out_brcond32(s, TCG_COND_EQ, TCG_REG_EAX, 0, 1, normal, 0);
+    tcg_out_loop_guard(s, tb, &loop, normal);
 
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
         if (loop.used & (1u << r)) {
             tcg_out_ld(s, TCG_TYPE_I64, regs[r], TCG_AREG0,
                        offsetof(CPUX86State, regs[r]));
         }
+    }
+    const X86ScalarInsn *mem = loop.memory;
+    int addr_w = tb->flags & HF_CS64_MASK ? P_REXW : 0;
+    if (mem && mem->indexed) {
+        tcg_out_loop_bias(s, mem, regs[mem->index], addr_w);
     }
     tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_EDX, latch->op == SC_SUB);
     if (!loop.reads_counter) {
@@ -140,6 +194,15 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     memset(s->code_ptr, 0x90, padding);
     s->code_ptr += padding;
     tcg_out_label(s, body, s->code_ptr);
+    if (mem && mem->indexed) {
+        /* The entry address was already checked. On a later page change
+         * spill the preceding iteration and retry through the normal TB. */
+        tcg_out_modrm_sib_offset(s, OPC_LEA | addr_w, TCG_REG_RSI, TCG_REG_R11,
+                                 regs[mem->index], mem->scale, 0);
+        tgen_arithi(s, ARITH_CMP | addr_w, TCG_REG_RSI,
+                    TARGET_PAGE_SIZE - (mem->wide ? 8 : 4), 0);
+        tcg_out_jxx(s, JCC_JA, spill, 0);
+    }
     for (unsigned i = 0; i < loop.body; ++i) {
         tcg_out_loop_op(s, &loop.ops[i], regs,
                         !recover && loop.carry == (int)i);

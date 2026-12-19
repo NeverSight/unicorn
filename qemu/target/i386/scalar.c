@@ -68,10 +68,22 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
         insn->dst = rm;
         insn->src = reg;
         if (modrm < 0xc0) {
-            /* A plain base plus an optional displacement. SIB and
-             * absolute or PC-relative addresses remain with TCG. */
-            if ((op != 0x89 && op != 0x8b) || (modrm & 7) == 4 ||
-                (modrm & 0xc7) == 5) {
+            /* Base plus optional scaled index and displacement. No-base
+             * SIB, absolute and PC-relative addresses remain with TCG. */
+            if (op != 0x89 && op != 0x8b) {
+                return 0;
+            }
+            if ((modrm & 7) == 4) {
+                if (n == available) {
+                    return -1;
+                }
+                unsigned sib = code[n++];
+                rm = (sib & 7) | ((rex & 1) << 3);
+                insn->index = ((sib >> 3) & 7) | ((rex & 2) << 2);
+                insn->indexed = insn->index != R_ESP;
+                insn->scale = sib >> 6;
+            }
+            if (modrm < 0x40 && (rm & 7) == 5) {
                 return 0;
             }
             insn->op = op == 0x89 ? SC_STORE : SC_LOAD;
@@ -150,19 +162,26 @@ static inline void *scalar_cached_ptr(CPUX86State *env, target_ulong addr,
     return NULL;
 }
 
+static target_ulong scalar_address(CPUX86State *env, const X86ScalarInsn *insn,
+                                   bool code64)
+{
+    target_ulong addr = env->regs[insn->src] + insn->value;
+    if (insn->indexed) {
+        addr += env->regs[insn->index] << insn->scale;
+    }
+    return code64 ? addr : (uint32_t)addr;
+}
+
 /* The regular TLB is the sole authority for access permissions and slow
  * paths. Never bypass a write trap, observer, device or split access. */
 static bool scalar_memory(CPUX86State *env, const X86ScalarInsn *insn,
                           bool code64, bool probe)
 {
-    target_ulong addr = env->regs[insn->src] + insn->value;
+    target_ulong addr = scalar_address(env, insn, code64);
     unsigned width = insn->wide ? 8 : 4;
     bool load = insn->op == SC_LOAD;
     void *p;
 
-    if (!code64) {
-        addr = (uint32_t)addr;
-    }
     if ((addr & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - width) {
         return false;
     }
@@ -450,18 +469,87 @@ bool x86_step_scalar(uc_engine *uc, uint64_t pc, uint64_t until)
 
 /* Direct chaining can reuse a TB across starts. Check the live execution
  * contract both at translation and before committing any iterations. */
-uint32_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb)
+static bool x86_loop_allowed(CPUX86State *env, const TranslationBlock *tb)
 {
     CPUState *cpu = env_cpu(env);
     uc_engine *uc = cpu->uc;
 
+    /* Data observers are represented in the exact read and write tags.
+     * All other observers require the canonical block. */
+    int data_hooks = uc->hooks_count[UC_HOOK_MEM_READ_IDX] +
+                     uc->hooks_count[UC_HOOK_MEM_WRITE_IDX] +
+                     uc->hooks_count[UC_HOOK_MEM_READ_AFTER_IDX] +
+                     uc->hooks_count[UC_HOOK_MEM_WRITE_AFTER_IDX];
     return !(tb_cflags(tb) & ~CF_CLUSTER_MASK) && uc->nested_level == 1 &&
-           !uc->emu_count && !uc->use_exits && !uc->active_hook_entries &&
-           !uc->mapped_mmio_count && !uc->snapshot_level && !uc->stop_request &&
+           !uc->emu_count && !uc->use_exits &&
+           uc->active_hook_entries == data_hooks && !uc->mapped_mmio_count &&
+           !uc->snapshot_level && !uc->stop_request &&
            !cpu->interrupt_request && !cpu_loop_exit_requested(cpu) &&
            uc->exits[0] - tb->pc >= tb->size &&
            !((env->hflags ^ tb->flags) & HF_CS64_MASK) &&
            scalar_mode(cpu, env, (tb->flags & HF_CS64_MASK) != 0);
+}
+
+/* A direct RAM pointer is borrowed only until the next page transition,
+ * callback, or return to TCG. Never fill a TLB or throw from this guard. */
+uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
+                         target_ulong addr, unsigned access)
+{
+    unsigned width = access & X86_LOOP_QUAD ? 8 : 4;
+    unsigned offset = addr & ~TARGET_PAGE_MASK;
+    int mmu = cpu_mmu_index(env, false);
+    void *ptr = NULL;
+
+    if (!x86_loop_allowed(env, tb)) {
+        return 0;
+    }
+    if (!access) {
+        return 1;
+    }
+    if (offset > TARGET_PAGE_SIZE - width) {
+        return 0;
+    }
+    if (access & X86_LOOP_READ) {
+        ptr = scalar_cached_ptr(env, addr, mmu, MMU_DATA_LOAD);
+        if (!ptr) {
+            return 0;
+        }
+    }
+    if (access & X86_LOOP_WRITE) {
+        void *dest = scalar_cached_ptr(env, addr, mmu, MMU_DATA_STORE);
+        if (!dest || (ptr && ptr != dest)) {
+            return 0;
+        }
+        ptr = dest;
+    }
+    return (uintptr_t)ptr - (access & X86_LOOP_INDEXED ? offset : 0);
+}
+
+/* Only a single address expression is hoisted. Its base must be invariant
+ * and each access must see the index from the start of the iteration. */
+static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
+{
+    const X86ScalarInsn *mem = loop->memory;
+
+    if (mem && (mem->src != op->src || mem->value != op->value ||
+                mem->wide != op->wide || mem->indexed != op->indexed ||
+                (op->indexed &&
+                 (mem->index != op->index || mem->scale != op->scale)))) {
+        return false;
+    }
+    if (op->indexed) {
+        if (loop->written & (1u << op->index)) {
+            return false;
+        }
+        loop->used |= 1u << op->index;
+        loop->access |= X86_LOOP_INDEXED;
+    }
+    if (op->wide) {
+        loop->access |= X86_LOOP_QUAD;
+    }
+    loop->access |= op->op == SC_LOAD ? X86_LOOP_READ : X86_LOOP_WRITE;
+    loop->memory = op;
+    return true;
 }
 
 /* DEC preserves carry. Track its last producer, including the zero-count
@@ -488,7 +576,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     if (n < 3 || n > X86_LOOP_MAX_INSNS || !tb->size || tb->cs_base ||
         (tb->pc & ~TARGET_PAGE_MASK) + tb->size > TARGET_PAGE_SIZE ||
         tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - tb->size ||
-        !x86_loop_enter(env, tb)) {
+        !x86_loop_allowed(env, tb)) {
         return false;
     }
     code = scalar_cached_ptr(env, tb->pc, cpu_mmu_index(env, true),
@@ -518,16 +606,23 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->used = 0;
     loop->written = 0;
     loop->carry = -1;
+    loop->memory = NULL;
+    loop->access = 0;
     for (unsigned i = 0; i < loop->body; ++i) {
         X86ScalarInsn *op = &loop->ops[i];
-        if (op->op != SC_MOV && !(op->op >= SC_ADD && op->op <= SC_ROR)) {
+        if (op->op == SC_LOAD || op->op == SC_STORE) {
+            if (!scalar_loop_memory(loop, op)) {
+                return false;
+            }
+        } else if (op->op == SC_MOV || (op->op >= SC_ADD && op->op <= SC_ROR)) {
+            if (!op->immediate && op->op < SC_INC) {
+                loop->used |= 1u << op->src;
+            }
+        } else {
             return false;
         }
         loop->used |= 1u << op->dst;
-        if (!op->immediate && op->op < SC_INC) {
-            loop->used |= 1u << op->src;
-        }
-        if (op->op != SC_CMP && op->op != SC_TEST) {
+        if (op->op != SC_CMP && op->op != SC_TEST && op->op != SC_STORE) {
             loop->written |= 1u << op->dst;
         }
         if (scalar_writes_carry(op)) {
@@ -541,6 +636,22 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->reads_counter = loop->used & (1u << counter->dst);
     loop->used |= 1u << counter->dst;
     loop->written |= 1u << counter->dst;
+    if (loop->memory && (loop->written & (1u << loop->memory->src))) {
+        return false;
+    }
+    if (loop->memory && cpu->uc->active_hook_entries) {
+        /* Avoid emitting a guard that is already known to fail for a
+         * watched operand. The runtime TLB check remains authoritative. */
+        target_ulong addr = scalar_address(env, loop->memory, code64);
+        if (((loop->access & X86_LOOP_READ) &&
+             (HOOK_EXISTS_BOUNDED(cpu->uc, UC_HOOK_MEM_READ, addr) ||
+              HOOK_EXISTS_BOUNDED(cpu->uc, UC_HOOK_MEM_READ_AFTER, addr))) ||
+            ((loop->access & X86_LOOP_WRITE) &&
+             (HOOK_EXISTS_BOUNDED(cpu->uc, UC_HOOK_MEM_WRITE, addr) ||
+              HOOK_EXISTS_BOUNDED(cpu->uc, UC_HOOK_MEM_WRITE_AFTER, addr)))) {
+            return false;
+        }
+    }
     if (counter->op == SC_SUB) {
         loop->carry = -1;
     }

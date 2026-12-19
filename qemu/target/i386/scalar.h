@@ -12,11 +12,14 @@ typedef enum X86ScalarOp {
 } X86ScalarOp;
 
 typedef struct X86ScalarInsn {
-    X86ScalarOp op;
+    uint8_t op; /* X86ScalarOp, kept compact for the step cache. */
     uint8_t dst;
     uint8_t src;
     bool wide;
     bool immediate;
+    bool indexed;
+    uint8_t index;
+    uint8_t scale;
     target_ulong value;
 } X86ScalarInsn;
 
