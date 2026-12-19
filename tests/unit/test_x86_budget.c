@@ -1017,6 +1017,55 @@ static void record_sub(uc_engine *uc, uint64_t pc, uint64_t left, uint64_t right
     trace->count++;
 }
 
+static void finish_sub(uc_engine *uc, uint64_t pc, uint64_t left, uint64_t right,
+                       uint32_t size, void *opaque)
+{
+    struct special_probe *s = opaque;
+    TEST_CHECK(pc == Code + 2);
+    ++s->calls;
+    if (s->redirect) {
+        uint32_t dest = Code + 8;
+        OK(uc_reg_write(uc, UC_X86_REG_EIP, &dest));
+    } else {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+static void test_opcode_stop(void)
+{
+    /* INC EAX / SUB EAX,EBX / INC ECX / INC ECX / INC ESI / INC ESI */
+    const uint8_t code[] = {0xff, 0xc0, 0x29, 0xd8, 0xff, 0xc1,
+                            0xff, 0xc1, 0xff, 0xc6, 0xff, 0xc6};
+    const unsigned limits[] = {0, 2, 3};
+    uc_engine *uc;
+    uc_hook h;
+    struct special_probe s;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_hook_add(uc, &h, UC_HOOK_TCG_OPCODE, finish_sub, &s, Code + 2,
+                   Code + 2, UC_TCG_OP_SUB, UC_TCG_OP_FLAG_DIRECT));
+    for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
+        for (unsigned redirect = 0; redirect < 2; ++redirect) {
+            unsigned remaining = limits[i] ? limits[i] - 2 : 2;
+            uint32_t zero = 0, two = 2;
+            s = (struct special_probe){.redirect = redirect};
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_EBX, &two));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &zero));
+            OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, limits[i]));
+            TEST_CHECK(s.calls == 1);
+            check_reg(uc, UC_X86_REG_EIP,
+                      Code + (redirect ? 8 + 2 * remaining : 4));
+            check_reg(uc, UC_X86_REG_EAX, UINT32_MAX);
+            check_reg(uc, UC_X86_REG_ECX, 0);
+            check_reg(uc, UC_X86_REG_ESI, redirect ? remaining : 0);
+        }
+    }
+    OK(uc_close(uc));
+}
+
 static void test_cached_opcode_changes(void)
 {
     /* A cached back edge survives the end of each run. Both observers use
@@ -1088,6 +1137,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"counted_blocks", test_counted_blocks},
              {"counted_probes", test_counted_probes},
              {"special_probe", test_special_probe},
+             {"opcode_stop", test_opcode_stop},
              {"counted_memory_redirect", test_counted_memory_redirect},
              {"nested_step", test_nested_step},
              {"cached_trace_changes", test_cached_trace_changes},
