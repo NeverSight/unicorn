@@ -35,6 +35,7 @@ the run order, and compare medians from multiple runs.
 | short-memory | Start a four-instruction RAM update 50,000 times, retaining registers and data |
 | pointer-chase | Follow dependent 32-bit indexes through a 16 KiB permutation, updating two checksums |
 | block-traced | Integer loop with one basic-block callback per iteration |
+| observed-memory | RAM loop with global instruction, read, write, invalid access, interrupt and invalid instruction hooks. Check each event count independently and reject any exception |
 | vector | Packed SSE2 integer additions and XORs with independent checks for every lane |
 | string-copy, string-fill | Copy 1 MiB with REP MOVSB or fill 1 MiB with REP STOSD |
 

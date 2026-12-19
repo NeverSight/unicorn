@@ -53,6 +53,7 @@ enum workload {
     short_memory,
     pointer_chase,
     block_traced,
+    observed_memory,
     workload_count
 };
 
@@ -63,7 +64,7 @@ static const char *const names[] = {
     "counted",      "traced",        "single-step",  "step-memory",
     "cold-mixed",   "mixed",         "byte-table",   "short-program",
     "vector",       "string-copy",   "string-fill",  "short-memory",
-    "pointer-chase", "block-traced"};
+    "pointer-chase", "block-traced", "observed-memory"};
 
 static void check(uc_err err)
 {
@@ -100,6 +101,26 @@ static void observe(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
     (void)size;
     (void)value;
     (*(uint64_t *)opaque)++;
+}
+
+static bool unexpected_access(uc_engine *uc, uc_mem_type type, uint64_t addr,
+                              int size, int64_t value, void *opaque)
+{
+    observe(uc, type, addr, size, value, opaque);
+    return false;
+}
+
+static bool unexpected_insn(uc_engine *uc, void *opaque)
+{
+    (void)uc;
+    (*(uint64_t *)opaque)++;
+    return false;
+}
+
+static void unexpected_interrupt(uc_engine *uc, uint32_t vector, void *opaque)
+{
+    (void)vector;
+    unexpected_insn(uc, opaque);
 }
 
 static void verify(const char *field, uint64_t actual, uint64_t expected)
@@ -184,7 +205,7 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         0x75, 0xf4, 0xeb, 5, 0x52, 0x01, 0xd0, 0x5a, 0xc3};
     bool memory = w == memory_loop || w == wide_memory || w == cold_memory ||
                   w == distant_hook || w == local_hook || w == step_memory ||
-                  w == short_memory;
+                  w == short_memory || w == observed_memory;
     bool repeated = w == short_program || w == short_memory;
     const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
     uint32_t words[stream_words] = {17};
@@ -414,7 +435,7 @@ static void run(uc_mode mode, enum workload w)
     uint8_t data[data_size] = {0};
     uc_engine *uc;
     uc_hook hook;
-    uint64_t events = 0;
+    uint64_t events = 0, reads = 0, writes = 0, faults = 0;
     build(&p, w, loops, cold, wide, long_mode);
     uint64_t end = code_base + p.length;
     check(uc_open(UC_ARCH_X86, mode, &uc));
@@ -430,6 +451,16 @@ static void run(uc_mode mode, enum workload w)
     } else if (w == traced || w == block_traced) {
         int kind = w == traced ? UC_HOOK_CODE : UC_HOOK_BLOCK;
         check(uc_hook_add(uc, &hook, kind, trace, &events, 1, 0));
+    } else if (w == observed_memory) {
+        check(uc_hook_add(uc, &hook, UC_HOOK_CODE, trace, &events, 1, 0));
+        check(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, observe, &reads, 1, 0));
+        check(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, observe, &writes, 1, 0));
+        check(uc_hook_add(uc, &hook, UC_HOOK_MEM_INVALID, unexpected_access,
+                          &faults, 1, 0));
+        check(uc_hook_add(uc, &hook, UC_HOOK_INTR, unexpected_interrupt,
+                          &faults, 1, 0));
+        check(uc_hook_add(uc, &hook, UC_HOOK_INSN_INVALID, unexpected_insn,
+                          &faults, 1, 0));
     }
 
     uint64_t elapsed = 0, cpu_ns = 0;
@@ -446,7 +477,7 @@ static void run(uc_mode mode, enum workload w)
             put_le(data, w == wide_memory ? a : 17, 8);
         }
         check(uc_mem_write(uc, data_base, data, sizeof(data)));
-        events = 0;
+        events = reads = writes = 0;
         uint64_t cpu_start = now(CLOCK_THREAD_CPUTIME_ID);
         uint64_t start = now(CLOCK_MONOTONIC);
         if (repeated) {
@@ -485,10 +516,13 @@ static void run(uc_mode mode, enum workload w)
     check(uc_mem_read(uc, data_base, data, sizeof(data)));
     verify("ram mismatch", memcmp(data, p.expected, sizeof(data)) != 0, 0);
     verify("callbacks", events,
-           w == traced       ? p.instructions
-           : w == local_hook ? 2 * loops
-           : w == block_traced ? loops
-                             : 0);
+           w == traced || w == observed_memory ? p.instructions
+           : w == local_hook                   ? 2 * loops
+           : w == block_traced                 ? loops
+                                               : 0);
+    verify("reads", reads, w == observed_memory ? loops : 0);
+    verify("writes", writes, w == observed_memory ? loops : 0);
+    verify("faults", faults, 0);
     check(uc_close(uc));
     printf("%d,%s,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n", long_mode ? 64 : 32,
            names[w], p.instructions, elapsed, cpu_ns);
