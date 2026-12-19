@@ -349,6 +349,47 @@ static inline const X86GprView *gpr_view(int mode, unsigned regid)
                ? view : NULL;
 }
 
+/* XMM, YMM and ZMM expose overlapping low lanes of the same register.
+ * Only the first eight XMM/YMM views exist outside long mode. */
+static inline unsigned vector_view(int mode, unsigned regid, unsigned *index)
+{
+    bool full = false;
+#ifdef TARGET_X86_64
+    full = mode == UC_MODE_64;
+#endif
+    unsigned count = 1 + (full ? UC_X86_REG_XMM31 : UC_X86_REG_XMM7) -
+                     UC_X86_REG_XMM0;
+    if (regid - UC_X86_REG_XMM0 < count) {
+        *index = regid - UC_X86_REG_XMM0;
+        return 2;
+    }
+    if (regid - UC_X86_REG_YMM0 < count) {
+        *index = regid - UC_X86_REG_YMM0;
+        return 4;
+    }
+    if (full && regid - UC_X86_REG_ZMM0 < count) {
+        *index = regid - UC_X86_REG_ZMM0;
+        return 8;
+    }
+    return 0;
+}
+
+/* The public buffer contains host-endian qwords in low-to-high order.
+ * ZMM_Q also handles hosts with reversed internal lane numbering. */
+static inline void read_vector(const ZMMReg *reg, void *value, unsigned lanes)
+{
+    for (unsigned i = 0; i < lanes; ++i) {
+        stq_he_p((uint8_t *)value + i * sizeof(uint64_t), reg->ZMM_Q(i));
+    }
+}
+
+static inline void write_vector(ZMMReg *reg, const void *value, unsigned lanes)
+{
+    for (unsigned i = 0; i < lanes; ++i) {
+        reg->ZMM_Q(i) = ldq_he_p((const uint8_t *)value + i * sizeof(uint64_t));
+    }
+}
+
 static QEMU_NOINLINE uc_err
 x86_read_special(CPUX86State *env, int mode, unsigned regid,
                  void *value, size_t *size)
@@ -440,21 +481,6 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         CHECK_REG_TYPE(uint8_t[1024]);
         memcpy(value, env->xtiledata[regid - UC_X86_REG_TMM0], 1024);
         return ret;
-    case UC_X86_REG_XMM0:
-    case UC_X86_REG_XMM1:
-    case UC_X86_REG_XMM2:
-    case UC_X86_REG_XMM3:
-    case UC_X86_REG_XMM4:
-    case UC_X86_REG_XMM5:
-    case UC_X86_REG_XMM6:
-    case UC_X86_REG_XMM7: {
-        CHECK_REG_TYPE(uint64_t[2]);
-        uint64_t *dst = (uint64_t *)value;
-        const ZMMReg *const reg = &env->xmm_regs[regid - UC_X86_REG_XMM0];
-        dst[0] = reg->ZMM_Q(0);
-        dst[1] = reg->ZMM_Q(1);
-        return ret;
-    }
     case UC_X86_REG_ST0:
     case UC_X86_REG_ST1:
     case UC_X86_REG_ST2:
@@ -467,24 +493,6 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         memcpy(value, &FPST(regid - UC_X86_REG_ST0), 10);
         return ret;
     }
-    case UC_X86_REG_YMM0:
-    case UC_X86_REG_YMM1:
-    case UC_X86_REG_YMM2:
-    case UC_X86_REG_YMM3:
-    case UC_X86_REG_YMM4:
-    case UC_X86_REG_YMM5:
-    case UC_X86_REG_YMM6:
-    case UC_X86_REG_YMM7: {
-        CHECK_REG_TYPE(uint64_t[4]);
-        uint64_t *dst = (uint64_t *)value;
-        const ZMMReg *const reg = &env->xmm_regs[regid - UC_X86_REG_YMM0];
-        dst[0] = reg->ZMM_Q(0);
-        dst[1] = reg->ZMM_Q(1);
-        dst[2] = reg->ZMM_Q(2);
-        dst[3] = reg->ZMM_Q(3);
-        return ret;
-    }
-
     case UC_X86_REG_FIP:
         CHECK_REG_TYPE(uint64_t);
         *(uint64_t *)value = env->fpip;
@@ -755,115 +763,6 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
             update_mxcsr_from_sse_status(env);
             *(uint32_t *)value = env->mxcsr;
             break;
-        case UC_X86_REG_XMM8:
-        case UC_X86_REG_XMM9:
-        case UC_X86_REG_XMM10:
-        case UC_X86_REG_XMM11:
-        case UC_X86_REG_XMM12:
-        case UC_X86_REG_XMM13:
-        case UC_X86_REG_XMM14:
-        case UC_X86_REG_XMM15:
-        case UC_X86_REG_XMM16:
-        case UC_X86_REG_XMM17:
-        case UC_X86_REG_XMM18:
-        case UC_X86_REG_XMM19:
-        case UC_X86_REG_XMM20:
-        case UC_X86_REG_XMM21:
-        case UC_X86_REG_XMM22:
-        case UC_X86_REG_XMM23:
-        case UC_X86_REG_XMM24:
-        case UC_X86_REG_XMM25:
-        case UC_X86_REG_XMM26:
-        case UC_X86_REG_XMM27:
-        case UC_X86_REG_XMM28:
-        case UC_X86_REG_XMM29:
-        case UC_X86_REG_XMM30:
-        case UC_X86_REG_XMM31: {
-            CHECK_REG_TYPE(uint64_t[2]);
-            uint64_t *dst = (uint64_t *)value;
-            const ZMMReg *const reg = &env->xmm_regs[regid - UC_X86_REG_XMM0];
-            dst[0] = reg->ZMM_Q(0);
-            dst[1] = reg->ZMM_Q(1);
-            break;
-        }
-        case UC_X86_REG_YMM8:
-        case UC_X86_REG_YMM9:
-        case UC_X86_REG_YMM10:
-        case UC_X86_REG_YMM11:
-        case UC_X86_REG_YMM12:
-        case UC_X86_REG_YMM13:
-        case UC_X86_REG_YMM14:
-        case UC_X86_REG_YMM15:
-        case UC_X86_REG_YMM16:
-        case UC_X86_REG_YMM17:
-        case UC_X86_REG_YMM18:
-        case UC_X86_REG_YMM19:
-        case UC_X86_REG_YMM20:
-        case UC_X86_REG_YMM21:
-        case UC_X86_REG_YMM22:
-        case UC_X86_REG_YMM23:
-        case UC_X86_REG_YMM24:
-        case UC_X86_REG_YMM25:
-        case UC_X86_REG_YMM26:
-        case UC_X86_REG_YMM27:
-        case UC_X86_REG_YMM28:
-        case UC_X86_REG_YMM29:
-        case UC_X86_REG_YMM30:
-        case UC_X86_REG_YMM31: {
-            CHECK_REG_TYPE(uint64_t[4]);
-            uint64_t *dst = (uint64_t *)value;
-            const ZMMReg *const reg = &env->xmm_regs[regid - UC_X86_REG_YMM0];
-            dst[0] = reg->ZMM_Q(0);
-            dst[1] = reg->ZMM_Q(1);
-            dst[2] = reg->ZMM_Q(2);
-            dst[3] = reg->ZMM_Q(3);
-            break;
-        }
-        case UC_X86_REG_ZMM0:
-        case UC_X86_REG_ZMM1:
-        case UC_X86_REG_ZMM2:
-        case UC_X86_REG_ZMM3:
-        case UC_X86_REG_ZMM4:
-        case UC_X86_REG_ZMM5:
-        case UC_X86_REG_ZMM6:
-        case UC_X86_REG_ZMM7:
-        case UC_X86_REG_ZMM8:
-        case UC_X86_REG_ZMM9:
-        case UC_X86_REG_ZMM10:
-        case UC_X86_REG_ZMM11:
-        case UC_X86_REG_ZMM12:
-        case UC_X86_REG_ZMM13:
-        case UC_X86_REG_ZMM14:
-        case UC_X86_REG_ZMM15:
-        case UC_X86_REG_ZMM16:
-        case UC_X86_REG_ZMM17:
-        case UC_X86_REG_ZMM18:
-        case UC_X86_REG_ZMM19:
-        case UC_X86_REG_ZMM20:
-        case UC_X86_REG_ZMM21:
-        case UC_X86_REG_ZMM22:
-        case UC_X86_REG_ZMM23:
-        case UC_X86_REG_ZMM24:
-        case UC_X86_REG_ZMM25:
-        case UC_X86_REG_ZMM26:
-        case UC_X86_REG_ZMM27:
-        case UC_X86_REG_ZMM28:
-        case UC_X86_REG_ZMM29:
-        case UC_X86_REG_ZMM30:
-        case UC_X86_REG_ZMM31: {
-            CHECK_REG_TYPE(uint64_t[8]);
-            uint64_t *dst = (uint64_t *)value;
-            const ZMMReg *const reg = &env->xmm_regs[regid - UC_X86_REG_ZMM0];
-            dst[0] = reg->ZMM_Q(0);
-            dst[1] = reg->ZMM_Q(1);
-            dst[2] = reg->ZMM_Q(2);
-            dst[3] = reg->ZMM_Q(3);
-            dst[4] = reg->ZMM_Q(4);
-            dst[5] = reg->ZMM_Q(5);
-            dst[6] = reg->ZMM_Q(6);
-            dst[7] = reg->ZMM_Q(7);
-            break;
-        }
         case UC_X86_REG_FS_BASE:
             CHECK_REG_TYPE(uint64_t);
             *(uint64_t *)value = (uint64_t)env->segs[R_FS].base;
@@ -962,7 +861,24 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     default:
         break;
     }
-    return x86_read_special(env, mode, regid, value, size);
+
+    unsigned index;
+    switch (vector_view(mode, regid, &index)) {
+    case 2:
+        CHECK_REG_TYPE(uint64_t[2]);
+        read_vector(&env->xmm_regs[index], value, 2);
+        return ret;
+    case 4:
+        CHECK_REG_TYPE(uint64_t[4]);
+        read_vector(&env->xmm_regs[index], value, 4);
+        return ret;
+    case 8:
+        CHECK_REG_TYPE(uint64_t[8]);
+        read_vector(&env->xmm_regs[index], value, 8);
+        return ret;
+    default:
+        return x86_read_special(env, mode, regid, value, size);
+    }
 }
 
 static QEMU_NOINLINE uc_err
@@ -1043,21 +959,6 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         memcpy(env->xtiledata[regid - UC_X86_REG_TMM0], value, 1024);
         env->xstate_bv |= XSTATE_XTILE_DATA_MASK;
         return ret;
-    case UC_X86_REG_XMM0:
-    case UC_X86_REG_XMM1:
-    case UC_X86_REG_XMM2:
-    case UC_X86_REG_XMM3:
-    case UC_X86_REG_XMM4:
-    case UC_X86_REG_XMM5:
-    case UC_X86_REG_XMM6:
-    case UC_X86_REG_XMM7: {
-        CHECK_REG_TYPE(uint64_t[2]);
-        const uint64_t *src = (const uint64_t *)value;
-        ZMMReg *reg = &env->xmm_regs[regid - UC_X86_REG_XMM0];
-        reg->ZMM_Q(0) = src[0];
-        reg->ZMM_Q(1) = src[1];
-        return ret;
-    }
     case UC_X86_REG_ST0:
     case UC_X86_REG_ST1:
     case UC_X86_REG_ST2:
@@ -1070,24 +971,6 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         memcpy(&FPST(regid - UC_X86_REG_ST0), value, 10);
         return ret;
     }
-    case UC_X86_REG_YMM0:
-    case UC_X86_REG_YMM1:
-    case UC_X86_REG_YMM2:
-    case UC_X86_REG_YMM3:
-    case UC_X86_REG_YMM4:
-    case UC_X86_REG_YMM5:
-    case UC_X86_REG_YMM6:
-    case UC_X86_REG_YMM7: {
-        CHECK_REG_TYPE(uint64_t[4]);
-        const uint64_t *src = (const uint64_t *)value;
-        ZMMReg *reg = &env->xmm_regs[regid - UC_X86_REG_YMM0];
-        reg->ZMM_Q(0) = src[0];
-        reg->ZMM_Q(1) = src[1];
-        reg->ZMM_Q(2) = src[2];
-        reg->ZMM_Q(3) = src[3];
-        return ret;
-    }
-
     case UC_X86_REG_FIP:
         CHECK_REG_TYPE(uint64_t);
         env->fpip = *(uint64_t *)value;
@@ -1443,126 +1326,6 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             CHECK_REG_TYPE(uint32_t);
             cpu_set_mxcsr(env, *(uint32_t *)value);
             break;
-        case UC_X86_REG_XMM8:
-        case UC_X86_REG_XMM9:
-        case UC_X86_REG_XMM10:
-        case UC_X86_REG_XMM11:
-        case UC_X86_REG_XMM12:
-        case UC_X86_REG_XMM13:
-        case UC_X86_REG_XMM14:
-        case UC_X86_REG_XMM15:
-        case UC_X86_REG_XMM16:
-        case UC_X86_REG_XMM17:
-        case UC_X86_REG_XMM18:
-        case UC_X86_REG_XMM19:
-        case UC_X86_REG_XMM20:
-        case UC_X86_REG_XMM21:
-        case UC_X86_REG_XMM22:
-        case UC_X86_REG_XMM23:
-        case UC_X86_REG_XMM24:
-        case UC_X86_REG_XMM25:
-        case UC_X86_REG_XMM26:
-        case UC_X86_REG_XMM27:
-        case UC_X86_REG_XMM28:
-        case UC_X86_REG_XMM29:
-        case UC_X86_REG_XMM30:
-        case UC_X86_REG_XMM31: {
-            CHECK_REG_TYPE(uint64_t[2]);
-            const uint64_t *src = (const uint64_t *)value;
-            ZMMReg *reg = &env->xmm_regs[regid - UC_X86_REG_XMM0];
-            reg->ZMM_Q(0) = src[0];
-            reg->ZMM_Q(1) = src[1];
-            if (regid >= UC_X86_REG_XMM16) {
-                env->xstate_bv |= XSTATE_Hi16_ZMM_MASK;
-            }
-            break;
-        }
-        case UC_X86_REG_YMM8:
-        case UC_X86_REG_YMM9:
-        case UC_X86_REG_YMM10:
-        case UC_X86_REG_YMM11:
-        case UC_X86_REG_YMM12:
-        case UC_X86_REG_YMM13:
-        case UC_X86_REG_YMM14:
-        case UC_X86_REG_YMM15:
-        case UC_X86_REG_YMM16:
-        case UC_X86_REG_YMM17:
-        case UC_X86_REG_YMM18:
-        case UC_X86_REG_YMM19:
-        case UC_X86_REG_YMM20:
-        case UC_X86_REG_YMM21:
-        case UC_X86_REG_YMM22:
-        case UC_X86_REG_YMM23:
-        case UC_X86_REG_YMM24:
-        case UC_X86_REG_YMM25:
-        case UC_X86_REG_YMM26:
-        case UC_X86_REG_YMM27:
-        case UC_X86_REG_YMM28:
-        case UC_X86_REG_YMM29:
-        case UC_X86_REG_YMM30:
-        case UC_X86_REG_YMM31: {
-            CHECK_REG_TYPE(uint64_t[4]);
-            const uint64_t *src = (const uint64_t *)value;
-            ZMMReg *reg = &env->xmm_regs[regid - UC_X86_REG_YMM0];
-            reg->ZMM_Q(0) = src[0];
-            reg->ZMM_Q(1) = src[1];
-            reg->ZMM_Q(2) = src[2];
-            reg->ZMM_Q(3) = src[3];
-            if (regid >= UC_X86_REG_YMM16) {
-                env->xstate_bv |= XSTATE_Hi16_ZMM_MASK;
-            }
-            break;
-        }
-        case UC_X86_REG_ZMM0:
-        case UC_X86_REG_ZMM1:
-        case UC_X86_REG_ZMM2:
-        case UC_X86_REG_ZMM3:
-        case UC_X86_REG_ZMM4:
-        case UC_X86_REG_ZMM5:
-        case UC_X86_REG_ZMM6:
-        case UC_X86_REG_ZMM7:
-        case UC_X86_REG_ZMM8:
-        case UC_X86_REG_ZMM9:
-        case UC_X86_REG_ZMM10:
-        case UC_X86_REG_ZMM11:
-        case UC_X86_REG_ZMM12:
-        case UC_X86_REG_ZMM13:
-        case UC_X86_REG_ZMM14:
-        case UC_X86_REG_ZMM15:
-        case UC_X86_REG_ZMM16:
-        case UC_X86_REG_ZMM17:
-        case UC_X86_REG_ZMM18:
-        case UC_X86_REG_ZMM19:
-        case UC_X86_REG_ZMM20:
-        case UC_X86_REG_ZMM21:
-        case UC_X86_REG_ZMM22:
-        case UC_X86_REG_ZMM23:
-        case UC_X86_REG_ZMM24:
-        case UC_X86_REG_ZMM25:
-        case UC_X86_REG_ZMM26:
-        case UC_X86_REG_ZMM27:
-        case UC_X86_REG_ZMM28:
-        case UC_X86_REG_ZMM29:
-        case UC_X86_REG_ZMM30:
-        case UC_X86_REG_ZMM31: {
-            CHECK_REG_TYPE(uint64_t[8]);
-            const uint64_t *src = (const uint64_t *)value;
-            ZMMReg *reg = &env->xmm_regs[regid - UC_X86_REG_ZMM0];
-            reg->ZMM_Q(0) = src[0];
-            reg->ZMM_Q(1) = src[1];
-            reg->ZMM_Q(2) = src[2];
-            reg->ZMM_Q(3) = src[3];
-            reg->ZMM_Q(4) = src[4];
-            reg->ZMM_Q(5) = src[5];
-            reg->ZMM_Q(6) = src[6];
-            reg->ZMM_Q(7) = src[7];
-            if (regid <= UC_X86_REG_ZMM15) {
-                env->xstate_bv |= XSTATE_ZMM_Hi256_MASK;
-            } else {
-                env->xstate_bv |= XSTATE_Hi16_ZMM_MASK;
-            }
-            break;
-        }
         case UC_X86_REG_FS_BASE:
             CHECK_REG_TYPE(uint64_t);
             env->segs[R_FS].base = *(uint64_t *)value;
@@ -1647,7 +1410,30 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     default:
         break;
     }
-    return x86_write_special(env, mode, regid, value, size, setpc);
+
+    unsigned index;
+    switch (vector_view(mode, regid, &index)) {
+    case 2:
+        CHECK_REG_TYPE(uint64_t[2]);
+        write_vector(&env->xmm_regs[index], value, 2);
+        break;
+    case 4:
+        CHECK_REG_TYPE(uint64_t[4]);
+        write_vector(&env->xmm_regs[index], value, 4);
+        break;
+    case 8:
+        CHECK_REG_TYPE(uint64_t[8]);
+        write_vector(&env->xmm_regs[index], value, 8);
+        break;
+    default:
+        return x86_write_special(env, mode, regid, value, size, setpc);
+    }
+    if (index >= 16) {
+        env->xstate_bv |= XSTATE_Hi16_ZMM_MASK;
+    } else if (regid >= UC_X86_REG_ZMM0) {
+        env->xstate_bv |= XSTATE_ZMM_Hi256_MASK;
+    }
+    return ret;
 }
 
 static bool x86_stop_interrupt(struct uc_struct *uc, int intno)
