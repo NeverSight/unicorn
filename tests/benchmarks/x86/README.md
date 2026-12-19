@@ -32,6 +32,9 @@ the run order, and compare medians from multiple runs.
 | cold-mixed, mixed | Signed multiply, scaled LEA, logical shift and XOR in a linear program or steady-state loop |
 | byte-table | Sum indexed bytes from a 16 KiB circular buffer |
 | short-program | Start a four-instruction program 50,000 times, retaining state between starts |
+| short-memory | Start a four-instruction RAM update 50,000 times, retaining registers and data |
+| pointer-chase | Follow dependent 32-bit indexes through a 16 KiB permutation, updating two checksums |
+| block-traced | Integer loop with one basic-block callback per iteration |
 | vector | Packed SSE2 integer additions and XORs with independent checks for every lane |
 | string-copy, string-fill | Copy 1 MiB with REP MOVSB or fill 1 MiB with REP STOSD |
 

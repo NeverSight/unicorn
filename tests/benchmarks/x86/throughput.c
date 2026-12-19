@@ -50,6 +50,9 @@ enum workload {
     vector,
     string_copy,
     string_fill,
+    short_memory,
+    pointer_chase,
+    block_traced,
     workload_count
 };
 
@@ -59,7 +62,8 @@ static const char *const names[] = {
     "stream",       "calls",         "distant-hook", "local-hook",
     "counted",      "traced",        "single-step",  "step-memory",
     "cold-mixed",   "mixed",         "byte-table",   "short-program",
-    "vector",       "string-copy",   "string-fill"};
+    "vector",       "string-copy",   "string-fill",  "short-memory",
+    "pointer-chase", "block-traced"};
 
 static void check(uc_err err)
 {
@@ -138,6 +142,7 @@ struct program {
     uint8_t code[cold_groups * 16];
     size_t length;
     uint64_t instructions, a, d;
+    uint32_t index;
     uint8_t expected[data_size];
 };
 
@@ -169,17 +174,28 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     /* movzx eax,byte [edi+ebx] / add edx,eax / inc ebx / and ebx,0x3fff */
     static const uint8_t lookup[] = {0x0f, 0xb6, 4,    0x1f, 1,    0xc2, 0xff,
                                      0xc3, 0x81, 0xe3, 0xff, 0x3f, 0,    0};
+    /* mov ebx,[edi+ebx*4] / add edx,ebx / xor eax,edx / rol eax,3 */
+    static const uint8_t chase[] = {0x8b, 0x1c, 0x9f, 0x01, 0xda,
+                                    0x31, 0xd0, 0xc1, 0xc0, 3};
     /* call sub / add edx,3 / dec ecx / jnz start / jmp end /
      * sub: push edx / add eax,edx / pop edx / ret */
     static const uint8_t call_loop[] = {
         0xe8, 9,    0,    0, 0,    0x83, 0xc2, 3,    0xff, 0xc9,
         0x75, 0xf4, 0xeb, 5, 0x52, 0x01, 0xd0, 0x5a, 0xc3};
     bool memory = w == memory_loop || w == wide_memory || w == cold_memory ||
-                  w == distant_hook || w == local_hook || w == step_memory;
+                  w == distant_hook || w == local_hook || w == step_memory ||
+                  w == short_memory;
+    bool repeated = w == short_program || w == short_memory;
     const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
     uint32_t words[stream_words] = {17};
     p->expected[0] = 17;
-    if (w == byte_table) {
+    if (w == pointer_chase) {
+        /* A full-period permutation. Every load supplies the next index. */
+        for (unsigned i = 0; i < stream_words; ++i) {
+            words[i] = (5 * i + 137) % stream_words;
+            put_le(p->expected + 4 * i, words[i], 4);
+        }
+    } else if (w == byte_table) {
         for (unsigned i = 0; i < data_size; ++i) {
             p->expected[i] = (uint8_t)(i * 83 + 13);
         }
@@ -192,6 +208,9 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             if (w == mixed || w == cold_mixed) {
                 body = arithmetic;
                 size = sizeof(arithmetic);
+            } else if (w == pointer_chase) {
+                body = chase;
+                size = sizeof(chase);
             } else if (w == byte_table) {
                 body = lookup;
                 size = sizeof(lookup);
@@ -226,6 +245,13 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             p->d = (p->d >> 1) ^ p->a;
             p->instructions += cold ? 4 : 6;
             continue;
+        } else if (w == pointer_chase) {
+            p->index = words[p->index];
+            p->d = (uint32_t)(p->d + p->index);
+            uint32_t value = (uint32_t)(p->a ^ p->d);
+            p->a = (value << 3) | (value >> 29);
+            p->instructions += 6;
+            continue;
         } else if (w == byte_table) {
             p->a = p->expected[i % data_size];
             p->d = (uint32_t)(p->d + p->a);
@@ -247,13 +273,13 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
                 p->a ^= imm;
                 p->a = ((p->a << 5) | (p->a >> (wide ? 59 : 27))) & mask;
             }
-            p->instructions += cold || w == short_program
+            p->instructions += cold || repeated
                                    ? 4 + (w == cold_branches)
                                    : (w == calls ? 8 : 6);
         }
         p->d = (p->d + 3) & mask;
     }
-    if (!cold && w != calls && w != short_program) {
+    if (!cold && w != calls && !repeated) {
         p->code[p->length++] = 0xff; /* dec ecx */
         p->code[p->length++] = 0xc9;
         p->code[p->length++] = 0x75; /* jnz start */
@@ -373,7 +399,8 @@ static void run(uc_mode mode, enum workload w)
     const bool wide = w == wide_integer || w == wide_memory;
     const bool step = w == single_step || w == step_memory;
     const bool long_mode = mode == UC_MODE_64;
-    const unsigned loops = w == short_program ? short_runs
+    const bool repeated = w == short_program || w == short_memory;
+    const unsigned loops = repeated ? short_runs
                            : cold             ? cold_groups
                            : step             ? step_iterations
                                               : hot_iterations;
@@ -400,8 +427,9 @@ static void run(uc_mode mode, enum workload w)
         uint64_t watched = data_base + (w == distant_hook ? page_size : 0);
         check(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
                           observe, &events, watched, watched + page_size - 1));
-    } else if (w == traced) {
-        check(uc_hook_add(uc, &hook, UC_HOOK_CODE, trace, &events, 1, 0));
+    } else if (w == traced || w == block_traced) {
+        int kind = w == traced ? UC_HOOK_CODE : UC_HOOK_BLOCK;
+        check(uc_hook_add(uc, &hook, kind, trace, &events, 1, 0));
     }
 
     uint64_t elapsed = 0, cpu_ns = 0;
@@ -412,7 +440,7 @@ static void run(uc_mode mode, enum workload w)
         write_reg(uc, UC_X86_REG_EBX, 0, false);
         write_reg(uc, UC_X86_REG_ECX, remaining, false);
         write_reg(uc, sp_reg, stack_top, long_mode);
-        if (w == byte_table) {
+        if (w == byte_table || w == pointer_chase) {
             memcpy(data, p.expected, sizeof(data));
         } else {
             put_le(data, w == wide_memory ? a : 17, 8);
@@ -421,7 +449,7 @@ static void run(uc_mode mode, enum workload w)
         events = 0;
         uint64_t cpu_start = now(CLOCK_THREAD_CPUTIME_ID);
         uint64_t start = now(CLOCK_MONOTONIC);
-        if (w == short_program) {
+        if (repeated) {
             for (unsigned i = 0; i < remaining; ++i) {
                 check(uc_emu_start(uc, code_base, end, 0, 0));
             }
@@ -445,11 +473,12 @@ static void run(uc_mode mode, enum workload w)
     verify("ebx", read_reg(uc, UC_X86_REG_EBX, false),
            w == stream       ? loops % stream_words
            : w == byte_table ? loops % data_size
+           : w == pointer_chase ? p.index
                              : 0);
     verify("ecx", read_reg(uc, UC_X86_REG_ECX, false),
-           cold || w == short_program ? loops : 0);
+           cold || repeated ? loops : 0);
     verify("sp", read_reg(uc, sp_reg, long_mode), stack_top);
-    if (!cold && w != short_program) {
+    if (!cold && !repeated) {
         /* Final dec ecx yields zero, preserving carry from the body. */
         verify("status", read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d4, 0x44);
     }
@@ -458,6 +487,7 @@ static void run(uc_mode mode, enum workload w)
     verify("callbacks", events,
            w == traced       ? p.instructions
            : w == local_hook ? 2 * loops
+           : w == block_traced ? loops
                              : 0);
     check(uc_close(uc));
     printf("%d,%s,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n", long_mode ? 64 : 32,
