@@ -259,7 +259,8 @@ static void test_uc_ctl_arm_cpu(void)
 }
 #endif
 
-static void test_uc_hook_cached_cb(uc_engine *uc, uint64_t addr, size_t size,
+/* Modified by NeverD contributors, 2026-12-19: match uc_cb_hookcode_t. */
+static void test_uc_hook_cached_cb(uc_engine *uc, uint64_t addr, uint32_t size,
                                    void *user_data)
 {
     uint64_t *p = (uint64_t *)user_data;
@@ -277,7 +278,7 @@ static void test_uc_hook_cached_uaf(void)
 
     uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
 
-    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)test_uc_hook_cached_cb,
+    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, test_uc_hook_cached_cb,
                    (void *)&count, 1, 0));
 
     OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
