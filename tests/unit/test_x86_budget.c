@@ -156,6 +156,97 @@ static void test_callback_transition(void)
     OK(uc_close(uc));
 }
 
+struct step_events {
+    unsigned blocks, instructions;
+    uint64_t pc;
+    bool stop_block, stop_code, redirect;
+};
+
+static void step_block(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
+{
+    struct step_events *events = opaque;
+    TEST_CHECK(pc == events->pc);
+    TEST_CHECK(size == 2);
+    check_reg(uc, UC_X86_REG_EIP, pc);
+    ++events->blocks;
+    if (events->stop_block) {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+static void step_code(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
+{
+    struct step_events *events = opaque;
+    TEST_CHECK(pc == events->pc);
+    TEST_CHECK(size == 2);
+    TEST_CHECK(events->blocks == 1);
+    ++events->instructions;
+    if (events->stop_code) {
+        OK(uc_emu_stop(uc));
+    } else if (events->redirect) {
+        uint32_t target = Code + 4;
+        OK(uc_reg_write(uc, UC_X86_REG_EIP, &target));
+    }
+}
+
+static void test_observed_step(void)
+{
+    /* INC EAX / ADD EAX,[EDI] / JNZ start */
+    const uint8_t code[] = {0xff, 0xc0, 3, 7, 0x75, 0xfa};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook block, insn;
+        uint32_t ptr = Data, word = LEINT32(7);
+        struct step_events events;
+
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+        OK(uc_mem_write(uc, Data, &word, sizeof(word)));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+        OK(uc_hook_add(uc, &block, UC_HOOK_BLOCK, step_block, &events, 1, 0));
+        OK(uc_hook_add(uc, &insn, UC_HOOK_CODE, step_code, &events, 1, 0));
+
+        for (unsigned i = 0; i < 60; ++i) {
+            uint64_t pc = Code + 2 * (i % 3);
+            events = (struct step_events){.pc = pc};
+            OK(uc_emu_start(uc, pc, 0, 0, 1));
+            check_reg(uc, UC_X86_REG_EIP, Code + 2 * ((i + 1) % 3));
+            TEST_CHECK(events.blocks == 1 && events.instructions == 1);
+        }
+        check_reg(uc, UC_X86_REG_EAX, 160);
+        events = (struct step_events){.pc = Code, .stop_block = true};
+        OK(uc_emu_start(uc, Code, 0, 0, 1));
+        TEST_CHECK(events.blocks == 1 && events.instructions == 0);
+        check_reg(uc, UC_X86_REG_EIP, Code);
+        events = (struct step_events){.pc = Code, .stop_code = true};
+        OK(uc_emu_start(uc, Code, 0, 0, 1));
+        TEST_CHECK(events.blocks == 1 && events.instructions == 1);
+        check_reg(uc, UC_X86_REG_EIP, Code);
+        events = (struct step_events){.pc = Code, .redirect = true};
+        OK(uc_emu_start(uc, Code, 0, 0, 1));
+        TEST_CHECK(events.blocks == 1 && events.instructions == 1);
+        check_reg(uc, UC_X86_REG_EIP, Code + 4);
+        check_reg(uc, UC_X86_REG_EAX, 160);
+        OK(uc_mem_protect(uc, Data, Page, UC_PROT_WRITE));
+        events = (struct step_events){.pc = Code + 2};
+        uc_assert_err(UC_ERR_READ_PROT, uc_emu_start(uc, Code + 2, 0, 0, 1));
+        TEST_CHECK(events.blocks == 1 && events.instructions == 1);
+        check_reg(uc, UC_X86_REG_EIP, Code + 2);
+        check_reg(uc, UC_X86_REG_EAX, 160);
+
+        OK(uc_hook_del(uc, block));
+        OK(uc_hook_del(uc, insn));
+        OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ));
+        OK(uc_emu_start(uc, Code, 0, 0, 2));
+        check_reg(uc, UC_X86_REG_EAX, 168);
+        check_reg(uc, UC_X86_REG_EIP, Code + 4);
+        OK(uc_close(uc));
+    }
+}
+
 static void test_page_tail_and_fault(void)
 {
     /* inc eax / mov ecx,[rdi] */
@@ -660,6 +751,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"exit_page_boundary", test_exit_page_boundary},
              {"repeated_exit", test_repeated_exit},
              {"callback_transition", test_callback_transition},
+             {"observed_step", test_observed_step},
              {"cached_trace_changes", test_cached_trace_changes},
              {"traced_slices", test_traced_slices},
              {"cached_opcode_changes", test_cached_opcode_changes},
