@@ -681,15 +681,8 @@ static void scalar_observed_memory(CPUX86State *env, const X86ScalarInsn *op,
 static bool scalar_trace_allowed(CPUState *cpu, CPUX86State *env, bool code64)
 {
     uc_engine *uc = cpu->uc;
-    return uc->nested_level == 1 && !uc->emu_count && !uc->count_hook &&
-           !uc->use_exits && !uc->mapped_mmio_count && !uc->snapshot_level &&
-           uc->hooks_count[UC_HOOK_CODE_IDX] &&
-           !uc->hooks_count[UC_HOOK_BLOCK_IDX] &&
-           !uc->hooks_count[UC_HOOK_INSN_IDX] &&
-           !uc->hooks_count[UC_HOOK_EDGE_GENERATED_IDX] &&
-           !uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] &&
-           !uc->hooks_count[UC_HOOK_TLB_FILL_IDX] &&
-           !uc->hooks_count[UC_HOOK_MEM_FETCH_IDX] &&
+    return uc_x86_trace_eligible(uc) && !uc->mapped_mmio_count &&
+           !uc->snapshot_level &&
            !cpu->interrupt_request && !cpu->halted &&
            ((env->hflags & HF_CS64_MASK) != 0) == code64 &&
            scalar_mode(cpu, env, code64);

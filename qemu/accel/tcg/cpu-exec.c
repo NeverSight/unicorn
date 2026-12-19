@@ -663,13 +663,13 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
             }
 
 #ifdef TARGET_I386
-            /* A taken branch can land exactly on the exit. With no
-             * observers, avoid translating an empty synthetic halt or
-             * looking up a page past the last executed instruction. */
-            if (!uc->active_hook_entries && !uc->use_exits) {
+            /* Test the live exit before fetching a successor, including
+             * a traced block that ended without an embedded halt. */
+            if (!uc->use_exits) {
                 CPUX86State *env = cpu->env_ptr;
                 target_ulong pc = env->segs[R_CS].base + env->eip;
-                if (unlikely(uc_addr_is_exit(uc, pc))) {
+                if (unlikely(uc_addr_is_exit(uc, pc)) &&
+                    (!uc->active_hook_entries || uc_x86_trace_eligible(uc))) {
                     cpu->exception_index = EXCP_HLT;
                     break;
                 }

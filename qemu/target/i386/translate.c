@@ -22291,6 +22291,12 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
            the flag and abort the translation to give the irqs a
            chance to happen */
         dc->base.is_jmp = DISAS_TOO_MANY;
+    } else if (dc->base.is_jmp == DISAS_NEXT && !dc->cs_base &&
+               (CODE64(dc) || pc_next <= UINT32_MAX) &&
+               uc_addr_is_exit(dc->uc, pc_next) && uc_x86_trace_eligible(dc->uc)) {
+        /* End at an instruction boundary without baking a halt into a
+         * reusable block. Dispatch tests the live exit before fetching. */
+        dc->base.is_jmp = DISAS_TOO_MANY;
     } else if (dc->base.is_jmp == DISAS_NEXT
                && ((pc_next & TARGET_PAGE_MASK)
                    != ((pc_next + TARGET_MAX_INSN_SIZE - 1)

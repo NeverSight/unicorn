@@ -432,6 +432,43 @@ static void test_cached_trace_changes(void)
     OK(uc_close(uc));
 }
 
+static void test_traced_slices(void)
+{
+    /* Vary the live exit across a translated instruction, then extend it
+     * past a previous end on the last executable page. */
+    const uint8_t bytes[] = {0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0};
+    const unsigned ends[] = {8, 4, 6, 2, 8};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    uint64_t start = Code + Page - sizeof(bytes);
+
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook hook;
+        unsigned events = 0, expected = 0;
+        int pc = modes[m] == UC_MODE_32 ? UC_X86_REG_EIP : UC_X86_REG_RIP;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, start, bytes, sizeof(bytes)));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, count_blocks, &events, 1, 0));
+        for (unsigned i = 0; i < sizeof(ends) / sizeof(ends[0]); ++i) {
+            for (unsigned rep = 0; rep < 128; ++rep) {
+                OK(uc_emu_start(uc, start, start + ends[i], 0, 0));
+                expected += ends[i] / 2;
+                check_reg(uc, pc, start + ends[i]);
+                check_reg(uc, UC_X86_REG_EAX, expected);
+                TEST_CHECK(events == expected);
+            }
+        }
+        /* A user code write must invalidate the retained block as usual. */
+        const uint8_t dec = 0xc8;
+        OK(uc_mem_write(uc, start + 1, &dec, 1));
+        OK(uc_emu_start(uc, start, start + sizeof(bytes), 0, 0));
+        check_reg(uc, UC_X86_REG_EAX, expected + 2);
+        TEST_CHECK(events == expected + 4);
+        OK(uc_close(uc));
+    }
+}
+
 static void test_exit_page_boundary(void)
 {
     /* JMP to the next page, where the first run must not fetch anything.
@@ -468,6 +505,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"repeated_exit", test_repeated_exit},
              {"callback_transition", test_callback_transition},
              {"cached_trace_changes", test_cached_trace_changes},
+             {"traced_slices", test_traced_slices},
              {"page_tail_and_fault", test_page_tail_and_fault},
              {"warm_loop", test_warm_loop},
              {"counted_loop_tail", test_counted_loop_tail},

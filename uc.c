@@ -1088,6 +1088,26 @@ static QEMU_NOINLINE void clear_deleted_hooks(uc_engine *uc)
     list_clear(&uc->hooks_to_del);
 }
 
+/* Give one-off traces a cheap first pass and amortize translation only
+ * after repeated calls to the same interval. This is a scheduling hint,
+ * never a cache key. Each translated entry still goes through tb_find. */
+#define X86_TRACE_JIT_AFTER 64
+static bool cold_x86_trace(uc_engine *uc, uint64_t begin, uint64_t until)
+{
+    if (uc->arch != UC_ARCH_X86 || !uc_x86_trace_eligible(uc)) {
+        return false;
+    }
+    if (uc->traced_begin != begin || uc->exits[0] != until) {
+        uc->traced_begin = begin;
+        uc->traced_runs = 0;
+    }
+    if (uc->traced_runs >= X86_TRACE_JIT_AFTER) {
+        return false;
+    }
+    uc->traced_runs++;
+    return true;
+}
+
 /* Keep VM setup, timer creation and callbacks off the resident step path. */
 static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
                                      uint64_t until, uint64_t timeout,
@@ -1200,9 +1220,8 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
         uc->tb_flush(uc);
     }
     const bool unobserved = unobserved_x86_run(uc);
-    const bool traced = uc->arch == UC_ARCH_X86 && !count &&
-                        uc->nested_level == 1 && uc->hooks_count[UC_HOOK_CODE_IDX];
-    uc->scalar_entry = (unobserved || traced) && !uc->use_exits &&
+    uc->scalar_entry = (unobserved || cold_x86_trace(uc, begin, until)) &&
+                       !uc->use_exits &&
                        !uc->snapshot_level && !uc->mapped_mmio_count;
     // set up count hook to count instructions.
     if (count > 0 && uc->count_hook == 0 && !unobserved) {

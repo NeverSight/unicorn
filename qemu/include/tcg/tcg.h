@@ -699,6 +699,8 @@ struct TCGContext {
     /* qemu/accel/tcg/translate-all.c */
     TBContext tb_ctx;
     TCGRestoreEntry restore_cache[TCG_RESTORE_CACHE_SIZE];
+    /* Upper bound on x86 exits that can intersect a cached block. */
+    uint64_t x86_last_code_byte;
     /* qemu/include/exec/gen-icount.h */
     TCGOp *icount_start_insn;
     /* qemu/tcg/tcg.c */

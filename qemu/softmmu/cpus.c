@@ -215,6 +215,12 @@ static inline gboolean uc_exit_invalidate_iter(gpointer key, gpointer val, gpoin
 
 static void uc_invalidate_exit_tbs(struct uc_struct *uc)
 {
+#ifdef TARGET_I386
+    if (!uc->use_exits && uc->nested_level == 1 &&
+        uc->exits[0] > uc->tcg_ctx->x86_last_code_byte) {
+        return;
+    }
+#endif
     /* A scalar-only run may never create a TB. There is then no cached
      * block crossing the exit and no reason to probe its guest page. */
     if (!tcg_nb_tbs(uc->tcg_ctx)) {

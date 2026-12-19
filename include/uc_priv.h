@@ -398,6 +398,8 @@ struct uc_struct {
     uint64_t invalid_addr; // invalid address to be accessed
     int invalid_error;     // invalid memory code: 1 = READ, 2 = WRITE, 3 = CODE
 
+    uint64_t traced_begin;
+    unsigned traced_runs;
     int use_exits;
     uint64_t exits[UC_MAX_NESTED_LEVEL]; // When multiple exits is not enabled.
     GTree *ctl_exits; // addresses where emulation stops (@until param of
@@ -486,6 +488,21 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
     default:
         return false;
     }
+}
+
+/* x86 may stop a straight-line trace at dispatch without generating an
+ * extra block. Keep observers of translation, blocks and fetches on the
+ * full path, including when they are added by a callback. */
+static inline bool uc_x86_trace_eligible(const uc_engine *uc)
+{
+    return uc->hooks_count[UC_HOOK_CODE_IDX] && uc->nested_level == 1 &&
+           !uc->emu_count && !uc->count_hook && !uc->use_exits &&
+           !uc->hooks_count[UC_HOOK_BLOCK_IDX] &&
+           !uc->hooks_count[UC_HOOK_INSN_IDX] &&
+           !uc->hooks_count[UC_HOOK_EDGE_GENERATED_IDX] &&
+           !uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] &&
+           !uc->hooks_count[UC_HOOK_TLB_FILL_IDX] &&
+           !uc->hooks_count[UC_HOOK_MEM_FETCH_IDX];
 }
 
 // This function has to exist since we would like to accept uint32_t or

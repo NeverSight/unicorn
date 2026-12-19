@@ -339,6 +339,21 @@ static gint tb_tc_cmp(gconstpointer ap, gconstpointer bp, gpointer data)
 
 void tcg_tb_insert(TCGContext *tcg_ctx, TranslationBlock *tb)
 {
+#ifdef TARGET_I386
+    /* The last instruction byte can lie past tb->size for an inline loop.
+     * A synthetic halt also depends on the exit immediately after the
+     * covered bytes. Keep the bound conservative across deletions and wrap. */
+    unsigned span = tb_code_span(tb);
+    uint64_t last = tb->pc + span;
+    if (last < tb->pc) {
+        last = UINT64_MAX;
+    } else if (span && !(tb_cflags(tb) & CF_UC_EXIT)) {
+        --last;
+    }
+    if (last > tcg_ctx->x86_last_code_byte) {
+        tcg_ctx->x86_last_code_byte = last;
+    }
+#endif
     g_tree_insert(tcg_ctx->tree, &tb->tc, tb);
 }
 
@@ -454,6 +469,7 @@ void tcg_region_reset_all(TCGContext *tcg_ctx)
 {
     /* Return addresses and TB storage can both be reused after a flush. */
     tcg_ctx->uc->last_tb = NULL;
+    tcg_ctx->x86_last_code_byte = 0;
     memset(tcg_ctx->restore_cache, 0, sizeof(tcg_ctx->restore_cache));
     tcg_ctx->region.current = 0;
     tcg_ctx->region.agg_size_full = 0;
