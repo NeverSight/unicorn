@@ -1688,7 +1688,8 @@ static void test_fetch_boundaries(void)
  * Include callbacks that edit registers, redirect PC or stop an access. */
 enum trace_action {
     TraceRun, TraceMutate, TraceRedirect, TraceStop, TraceStopLoad,
-    TraceStopStore, TraceFaultLoad, TraceFaultStore, TraceSplit, TraceCount
+    TraceStopStore, TraceFaultLoad, TraceFaultStore, TraceSplit,
+    TraceChangeLoadReg, TraceChangeStoreReg, TraceStopRmw, TraceCount
 };
 
 struct trace_event {
@@ -1739,18 +1740,38 @@ static void record_access(uc_engine *uc, uc_mem_type type, uint64_t addr,
 {
     struct trace_log *log = opaque;
     record_event(uc, log, addr, size, type, value);
+    uint32_t pc = log->events[log->count - 1].pc;
     if ((type == UC_MEM_READ && log->action == TraceStopLoad) ||
-        (type == UC_MEM_WRITE && log->action == TraceStopStore)) {
+        (type == UC_MEM_WRITE && log->action == TraceStopStore) ||
+        (type == UC_MEM_READ && pc == Code + 7 &&
+         log->action == TraceStopRmw)) {
         OK(uc_emu_stop(uc));
+    }
+    if (type == UC_MEM_READ &&
+        ((pc == Code + 3 && log->action == TraceChangeLoadReg) ||
+         (pc == Code + 7 && log->action == TraceChangeStoreReg))) {
+        uint32_t value = 0x7654abcd;
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
+        if (pc == Code + 7) {
+            uint32_t moved = Data + 32;
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &moved));
+        }
     }
 }
 
-static void run_observed(uc_mode mode, struct trace_log *log, bool force_tcg)
+static void run_observed(uc_mode mode, struct trace_log *log, bool force_tcg,
+                         unsigned arithmetic)
 {
     /* ADD EDX,1 / MOV EAX,[EDI] / ADD EAX,EDX / MOV [EDI],EAX /
      * ROL EAX,1 / ADC EDX,0. ADC forces a transition back to TCG. */
-    const uint8_t bytes[] = {0x83, 0xc2, 1, 0x8b, 7, 1, 0xd0, 0x89,
-                             7, 0xd1, 0xc0, 0x83, 0xd2, 0};
+    uint8_t bytes[] = {0x83, 0xc2, 1, 0x8b, 7, 1, 0xd0, 0x89,
+                       7, 0xd1, 0xc0, 0x83, 0xd2, 0};
+    if (arithmetic) {
+        /* Preserve the offsets, replacing MOV with the register and
+         * memory destination forms of the same binary operation. */
+        bytes[3] = arithmetic | 2;
+        bytes[7] = arithmetic;
+    }
     uint32_t ptr = log->action == TraceSplit ? Data + Page - 1 : Data;
     uint32_t d = UINT32_MAX, word = LEINT32(0x80000015);
     uc_err expected = log->action == TraceFaultLoad ? UC_ERR_READ_PROT :
@@ -1842,30 +1863,46 @@ static void test_observed_forward_branches(void)
     }
 }
 
-static void test_observed_prefix(void)
+static void compare_observed_prefix(unsigned arithmetic)
 {
     const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
     for (unsigned m = 0; m < 2; ++m) {
         for (unsigned a = 0; a < TraceCount; ++a) {
             struct trace_log log[2] = {{0}};
             log[0].action = log[1].action = a;
-            run_observed(modes[m], &log[0], false);
-            run_observed(modes[m], &log[1], true);
+            run_observed(modes[m], &log[0], false, arithmetic);
+            run_observed(modes[m], &log[1], true, arithmetic);
             TEST_CHECK(log[0].count == log[1].count);
-            TEST_MSG("mode=%d action=%u", modes[m], a);
+            TEST_MSG("mode=%d op=%x action=%u", modes[m], arithmetic, a);
             TEST_CHECK(log[0].word == log[1].word);
             for (unsigned i = 0; i < log[0].count; ++i) {
                 struct trace_event *x = &log[0].events[i];
                 struct trace_event *y = &log[1].events[i];
                 TEST_CHECK(!memcmp(x, y, sizeof(*x)));
-                TEST_MSG("mode=%d action=%u event=%u pc=%x/%x flags=%x/%x",
-                         modes[m], a, i, x->pc, y->pc, x->flags, y->flags);
+                TEST_MSG("mode=%d op=%x action=%u event=%u pc=%x/%x "
+                         "flags=%x/%x eax=%x/%x value=%x/%x",
+                         modes[m], arithmetic, a, i, x->pc, y->pc,
+                         x->flags, y->flags, x->a, y->a, x->value, y->value);
             }
         }
     }
 }
 
+static void test_observed_prefix(void)
+{
+    compare_observed_prefix(0);
+}
+
+static void test_observed_arithmetic(void)
+{
+    const unsigned binary[] = {1, 9, 0x21, 0x29, 0x31};
+    for (unsigned i = 0; i < sizeof(binary) / sizeof(binary[0]); ++i) {
+        compare_observed_prefix(binary[i]);
+    }
+}
+
 TEST_LIST = {{"observed_prefix", test_observed_prefix},
+             {"observed_arithmetic", test_observed_arithmetic},
              {"observed_fetch", test_observed_fetch},
              {"observed_forward_branches", test_observed_forward_branches},
              {"traced_matrix", test_traced_matrix},
