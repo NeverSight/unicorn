@@ -187,7 +187,11 @@ static void differential(bool wide, bool loop, bool traced)
             if (near_branch) {
                 code[n++] = 0x0f;
             }
-            code[n++] = (near_branch ? 0x84 : 0x74) + (sample & 1);
+            /* Keep the original JE/JNE set, then exercise every condition
+             * with all four preceding flag producers and both encodings. */
+            unsigned cc = sample < 256 ? 4 + (sample & 1) :
+                                          ((sample >> 4) & 12) | (sample & 3);
+            code[n++] = (near_branch ? 0x80 : 0x70) + cc;
             size_t displacement = n;
             memset(code + n, 0, 4);
             n += near_branch ? 4 : 1;
@@ -1538,6 +1542,40 @@ static void test_extended_index(void)
     free(storage);
 }
 
+static void test_condition_steps(void)
+{
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        for (unsigned cc = 0; cc < 16; ++cc) {
+            /* Forward short and backwards near Jcc, without executing
+             * either successor. Each encoding sees all five input flags. */
+            uint8_t code[] = {0x70 + cc, 6, 0x0f, 0x80 + cc, 0xf8,
+                              0xff, 0xff, 0xff};
+            OK(uc_mem_write(uc, Code, code, sizeof(code)));
+            for (unsigned f = 0; f < 32; ++f) {
+                bool c = f & 1, p = f & 2, z = f & 4, s = f & 8, o = f & 16;
+                bool positive[] = {o, c, z, c || z, s, p, s != o, z || s != o};
+                bool taken = positive[cc / 2] != (cc & 1);
+                uint32_t flags = 2 | c | (p << 2) | (z << 6) | (s << 7) |
+                                 (o << 11);
+                OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+                OK(uc_emu_start(uc, Code, 0, 0, 1));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                           Code + (taken ? 8 : 2));
+                OK(uc_emu_start(uc, Code + 2, 0, 0, 1));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                           Code + (taken ? 0 : 8));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EFLAGS, false) == flags);
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_conditional_loop(void)
 {
     /* test al,0x80 / jz skip / add ebx,edx / add eax,13 / dec ecx / jnz.
@@ -1927,6 +1965,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"packed_products", test_packed_products},
              {"return_targets", test_return_targets},
              {"conditional_loop", test_conditional_loop},
+             {"condition_steps", test_condition_steps},
              {"extended_index", test_extended_index},
              {"preserve_arithmetic_flags", test_preserve_arithmetic_flags},
              {"rotate_through_carry", test_rotate_through_carry},
