@@ -716,17 +716,22 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
             }
         }
         /* Commit to handling the instruction before notifying observers.
-         * Leave branches and unknown encodings to TCG. Never retain a
-         * pointer to guest memory across a callback. */
+         * Leave back edges and unknown encodings to TCG. Never retain
+         * a pointer to guest memory across a callback. */
         int size = x86_decode_scalar(code, available, code64, &op);
         if (unlikely(size < 0)) {
             size = scalar_cross_page(env, pc, code, available, code64, &op);
         }
-        if (size <= 0 || op.op > SC_ROR ||
-            pc > (code64 ? UINT64_MAX : UINT32_MAX) - size) {
+        target_ulong limit = code64 ? UINT64_MAX : UINT32_MAX;
+        if (size <= 0 || op.op > SC_JNZ || pc > limit - size) {
             break;
         }
         target_ulong next = pc + size;
+        /* Ensure both successors fit before the hook can change ZF. */
+        if (op.op >= SC_JMP &&
+            ((target_long)op.value < 0 || op.value > limit - next)) {
+            break;
+        }
         helper_uc_tracecode(size, UC_HOOK_CODE_IDX, uc, pc);
         if (cpu_loop_exit_requested(cpu)) {
             helper_x86_check_stop(env);

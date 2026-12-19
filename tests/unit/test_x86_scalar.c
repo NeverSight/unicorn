@@ -1345,6 +1345,37 @@ static void test_observed_fetch(void)
     OK(uc_close(uc));
 }
 
+static void test_observed_forward_branches(void)
+{
+    /* XOR EAX,EAX / JNZ / JZ over UD2 / INC EAX / near JZ /
+     * JMP over UD2 / INC EBX. The near JZ crosses the page boundary. */
+    const uint8_t code[] = {0x31, 0xc0, 0x75, 4, 0x74, 2, 0x0f, 0x0b,
+                            0xff, 0xc0, 0x0f, 0x84, 2, 0, 0, 0, 0xeb, 2,
+                            0x0f, 0x0b, 0xff, 0xc3};
+    const uint8_t offsets[] = {0, 2, 4, 8, 10, 16, 20};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    uint64_t start = Code + Page - 12;
+    for (unsigned i = 0; i < 2; ++i) {
+        struct trace_log log = {0};
+        uc_engine *uc;
+        uc_hook hook;
+        OK(uc_open(UC_ARCH_X86, modes[i], &uc));
+        OK(uc_mem_map(uc, Code, 2 * Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, record_insn, &log, 1, 0));
+        OK(uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+        TEST_CHECK(log.count == sizeof(offsets));
+        for (unsigned j = 0; j < sizeof(offsets); ++j) {
+            TEST_CHECK(log.events[j].address == start + offsets[j]);
+            TEST_CHECK(log.events[j].pc == start + offsets[j]);
+            TEST_CHECK(log.events[j].size == (j == 4 ? 6 : 2));
+        }
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == 1);
+        OK(uc_close(uc));
+    }
+}
+
 static void test_observed_prefix(void)
 {
     const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
@@ -1370,6 +1401,7 @@ static void test_observed_prefix(void)
 
 TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"observed_fetch", test_observed_fetch},
+             {"observed_forward_branches", test_observed_forward_branches},
              {"traced_matrix", test_traced_matrix},
              {"scalar32", test_scalar32},
              {"scalar64", test_scalar64},
