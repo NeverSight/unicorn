@@ -897,7 +897,7 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
 #ifdef TARGET_X86_64
     if (regid == UC_X86_REG_RIP && mode == UC_MODE_64) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->eip;
+        stq_he_p(value, env->eip);
         return ret;
     }
 #endif
@@ -907,10 +907,10 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         }
         if (regid == UC_X86_REG_EIP) {
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = (uint32_t)env->eip;
+            stl_he_p(value, env->eip);
         } else {
             CHECK_REG_TYPE(uint16_t);
-            *(uint16_t *)value = (uint16_t)env->eip;
+            stw_he_p(value, env->eip);
         }
         return ret;
     }
@@ -1200,12 +1200,12 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_EIP:
             CHECK_REG_TYPE(uint32_t);
-            env->eip = *(uint32_t *)value;
+            env->eip = ldl_he_p(value);
             *setpc = 1;
             break;
         case UC_X86_REG_IP:
             CHECK_REG_TYPE(uint16_t);
-            env->eip = *(uint16_t *)value;
+            env->eip = lduw_he_p(value);
             *setpc = 1;
             break;
         case UC_X86_REG_CS:
@@ -1366,17 +1366,17 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_RIP:
             CHECK_REG_TYPE(uint64_t);
-            env->eip = *(uint64_t *)value;
+            env->eip = ldq_he_p(value);
             *setpc = 1;
             break;
         case UC_X86_REG_EIP:
             CHECK_REG_TYPE(uint32_t);
-            env->eip = *(uint32_t *)value;
+            env->eip = ldl_he_p(value);
             *setpc = 1;
             break;
         case UC_X86_REG_IP:
             CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->eip, *(uint16_t *)value);
+            WRITE_WORD(env->eip, lduw_he_p(value));
             *setpc = 1;
             break;
         case UC_X86_REG_CS:
