@@ -9,6 +9,8 @@
 /* Keep each inline prefix smaller than one TCG high-water allowance. */
 #define X86_LOOP_MAX_INSNS 24
 #define X86_LOOP_MIN_TRIPS 8
+/* Bound the work done probing adjacent translations on a loop entry. */
+#define X86_LOOP_WINDOW_PAGES 16
 
 enum X86LoopAccess {
     X86_LOOP_READ = 1,

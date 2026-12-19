@@ -178,20 +178,19 @@ static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
     tcg_out_brcond64(s, TCG_COND_EQ, TCG_REG_RAX, 0, 1, normal, 0);
 }
 
-/* Compute base + displacement relative to the current guest page. Host
- * allocations need not have the same alignment as the guest mapping. */
-static void tcg_out_loop_bias(TCGContext *s, const X86ScalarInsn *mem,
-                              TCGReg index, int w)
+/* Compute base + displacement relative to the first validated guest
+ * page. Host allocations need not have the same alignment. */
+static void tcg_out_loop_bias(TCGContext *s, const X86ScalarInsn *mem, int w)
 {
     tcg_out_ld(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, TCG_REG_R11, TCG_AREG0,
                offsetof(CPUX86State, regs[mem->src]));
     if (mem->value) {
         tgen_arithi(s, ARITH_ADD | w, TCG_REG_R11, mem->value, 0);
     }
-    tcg_out_modrm_sib_offset(s, OPC_LEA | w, TCG_REG_RSI, TCG_REG_R11, index,
-                             mem->scale, 0);
-    tgen_arithi(s, ARITH_AND | w, TCG_REG_RSI, TARGET_PAGE_MASK, 0);
-    tgen_arithr(s, ARITH_SUB | w, TCG_REG_R11, TCG_REG_RSI);
+    tcg_out_modrm_offset(s, OPC_ARITH_GvEv | (ARITH_SUB << 3) | w,
+                         TCG_REG_R11, TCG_AREG0,
+                         offsetof(X86CPU, loop_window_start) -
+                         offsetof(X86CPU, env));
 }
 
 /* Use only volatile vector registers on both x86-64 ABIs. Legacy SSE2
@@ -308,7 +307,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     const X86ScalarInsn *mem = loop.memory;
     int addr_w = tb->flags & HF_CS64_MASK ? P_REXW : 0;
     if (mem && mem->indexed) {
-        tcg_out_loop_bias(s, mem, regs[mem->index], addr_w);
+        tcg_out_loop_bias(s, mem, addr_w);
     }
     if (loop.access & X86_LOOP_KEEP_CARRY) {
         tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_EDX, TCG_REG_EAX);
@@ -340,12 +339,13 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     s->code_ptr += padding;
     tcg_out_label(s, body, s->code_ptr);
     if (mem && mem->indexed) {
-        /* The entry address was already checked. On a later page change
-         * spill the preceding iteration and retry through the normal TB. */
+        /* On leaving the checked range, spill the preceding iteration
+         * and retry through the normal TB. */
         tcg_out_modrm_sib_offset(s, OPC_LEA | addr_w, TCG_REG_RSI, TCG_REG_R11,
                                  regs[mem->index], mem->scale, 0);
-        tgen_arithi(s, ARITH_CMP | addr_w, TCG_REG_RSI,
-                    TARGET_PAGE_SIZE - scalar_memory_width(mem), 0);
+        tcg_out_modrm_offset(s, OPC_CMP_GvEv | addr_w, TCG_REG_RSI, TCG_AREG0,
+                             offsetof(X86CPU, loop_window_limit) -
+                             offsetof(X86CPU, env));
         tcg_out_jxx(s, JCC_JA, spill, 0);
     }
     for (unsigned i = 0; i < loop.body; ++i) {

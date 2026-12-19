@@ -650,6 +650,59 @@ static void indexed_loop(bool wide)
     OK(uc_close(uc));
 }
 
+static void test_dependent_loads(void)
+{
+    /* mov ebx,[rdi+rbx*4] / add edx,ebx / dec ecx / jnz. The next
+     * load alternates between pages above and below the current one. */
+    const uint8_t code[] = {0x8b, 0x1c, 0x9f, 0x01, 0xda, 0xff, 0xc9, 0x75, 0xf7};
+    const unsigned next[] = {2, 3, 1, 0};
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t base = Data, trips = 400, zero = 0;
+    uint8_t replacement[Page] = {0};
+    unsigned observed = 0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 4 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_EDI, &base));
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t index = LEINT32(next[i] * (Page / 4));
+        OK(uc_mem_write(uc, Data + i * Page, &index, sizeof(index)));
+    }
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        if (pass) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, count_access,
+                           &observed, Data + Page, Data + Page));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &zero));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == 0);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) ==
+                   (trips / 4) * 6 * (Page / 4));
+    }
+    TEST_CHECK(observed == trips / 4);
+    OK(uc_hook_del(uc, hook));
+    OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_WRITE));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &zero));
+    uc_assert_err(UC_ERR_READ_PROT,
+                  uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == trips - 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == Page / 4);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 3 * (Page / 4));
+    OK(uc_mem_unmap(uc, Data + Page, Page));
+    OK(uc_mem_map_ptr(uc, Data + Page, Page, UC_PROT_READ, replacement));
+    trips = 301;
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == 0);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 101 * 3 * (Page / 4));
+    OK(uc_close(uc));
+}
+
 static void test_indexed_loop(void)
 {
     indexed_loop(false);
@@ -1037,6 +1090,7 @@ TEST_LIST = {{"scalar32", test_scalar32},
              {"loop_stops", test_loop_stops},
              {"loop_memory_guards", test_loop_memory_guards},
              {"indexed_loop", test_indexed_loop},
+             {"dependent_loads", test_dependent_loads},
              {"narrow_loads", test_narrow_loads},
              {"multiply_flags", test_multiply_flags},
              {"packed_loops", test_packed_loops},

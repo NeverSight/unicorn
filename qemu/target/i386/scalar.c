@@ -838,15 +838,70 @@ static bool loop_sse2_enabled(const CPUX86State *env)
                HF_OSFXSR_MASK;
 }
 
-/* A direct RAM pointer is borrowed only until the next page transition,
- * callback, or return to TCG. Never fill a TLB or throw from this guard. */
+/* No fills or exceptions are possible here. A read-modify-write needs
+ * both permissions and identical host storage for its two translations. */
+static inline uintptr_t scalar_resident_ram(CPUX86State *env, target_ulong addr,
+                                            unsigned access)
+{
+    int mmu = cpu_mmu_index(env, false);
+    void *ptr = NULL;
+
+    if (access & X86_LOOP_READ) {
+        ptr = scalar_cached_ptr(env, addr, mmu, MMU_DATA_LOAD);
+        if (!ptr) {
+            return 0;
+        }
+    }
+    if (access & X86_LOOP_WRITE) {
+        void *dest = scalar_cached_ptr(env, addr, mmu, MMU_DATA_STORE);
+        if (!dest || (ptr && ptr != dest)) {
+            return 0;
+        }
+        ptr = dest;
+    }
+    return (uintptr_t)ptr;
+}
+
+/* Grow from the checked first address in both directions. Only guest
+ * pages with consecutive host storage and the same fast permissions can
+ * be combined. A watched page or an unfilled translation ends the range. */
+static uintptr_t scalar_loop_window(CPUX86State *env, target_ulong addr,
+                                    uintptr_t ptr, unsigned access)
+{
+    X86CPU *cpu = X86_CPU(env_cpu(env));
+    target_ulong start = addr & TARGET_PAGE_MASK;
+    target_ulong last = env->hflags & HF_CS64_MASK ? UINT64_MAX : UINT32_MAX;
+    uintptr_t host = ptr - (addr & ~TARGET_PAGE_MASK);
+    const unsigned cap = X86_LOOP_WINDOW_PAGES * TARGET_PAGE_SIZE;
+    unsigned bytes = TARGET_PAGE_SIZE;
+
+    while (bytes < cap && start && host > TARGET_PAGE_SIZE) {
+        target_ulong prev = start - TARGET_PAGE_SIZE;
+        if (scalar_resident_ram(env, prev, access) != host - TARGET_PAGE_SIZE) {
+            break;
+        }
+        start = prev;
+        host -= TARGET_PAGE_SIZE;
+        bytes += TARGET_PAGE_SIZE;
+    }
+    while (bytes < cap && start <= last - bytes && host <= UINTPTR_MAX - bytes) {
+        if (scalar_resident_ram(env, start + bytes, access) != host + bytes) {
+            break;
+        }
+        bytes += TARGET_PAGE_SIZE;
+    }
+    cpu->loop_window_start = start;
+    cpu->loop_window_limit = bytes - (access >> X86_LOOP_WIDTH_SHIFT);
+    return host;
+}
+
+/* A direct RAM pointer is borrowed only until the first address outside
+ * the validated range, a callback, or a return to TCG. */
 uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
                          target_ulong addr, unsigned access)
 {
     unsigned width = access >> X86_LOOP_WIDTH_SHIFT;
     unsigned offset = addr & ~TARGET_PAGE_MASK;
-    int mmu = cpu_mmu_index(env, false);
-    void *ptr = NULL;
 
     if (!x86_loop_allowed(env, tb) ||
         ((access & X86_LOOP_SSE2) && !loop_sse2_enabled(env))) {
@@ -879,20 +934,11 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
     if (offset > TARGET_PAGE_SIZE - width) {
         return 0;
     }
-    if (access & X86_LOOP_READ) {
-        ptr = scalar_cached_ptr(env, addr, mmu, MMU_DATA_LOAD);
-        if (!ptr) {
-            return 0;
-        }
+    uintptr_t ptr = scalar_resident_ram(env, addr, access);
+    if (ptr && (access & X86_LOOP_INDEXED)) {
+        return scalar_loop_window(env, addr, ptr, access);
     }
-    if (access & X86_LOOP_WRITE) {
-        void *dest = scalar_cached_ptr(env, addr, mmu, MMU_DATA_STORE);
-        if (!dest || (ptr && ptr != dest)) {
-            return 0;
-        }
-        ptr = dest;
-    }
-    return (uintptr_t)ptr - (access & X86_LOOP_INDEXED ? offset : 0);
+    return ptr;
 }
 
 /* Only a single address expression is hoisted. Its base must be invariant
