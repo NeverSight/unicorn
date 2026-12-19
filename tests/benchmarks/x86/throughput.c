@@ -54,6 +54,8 @@ enum workload {
     pointer_chase,
     block_traced,
     observed_memory,
+    cold_traced,
+    cold_observed,
     workload_count
 };
 
@@ -64,7 +66,8 @@ static const char *const names[] = {
     "counted",      "traced",        "single-step",  "step-memory",
     "cold-mixed",   "mixed",         "byte-table",   "short-program",
     "vector",       "string-copy",   "string-fill",  "short-memory",
-    "pointer-chase", "block-traced", "observed-memory"};
+    "pointer-chase", "block-traced", "observed-memory", "cold-traced",
+    "cold-observed"};
 
 static void check(uc_err err)
 {
@@ -205,7 +208,8 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         0x75, 0xf4, 0xeb, 5, 0x52, 0x01, 0xd0, 0x5a, 0xc3};
     bool memory = w == memory_loop || w == wide_memory || w == cold_memory ||
                   w == distant_hook || w == local_hook || w == step_memory ||
-                  w == short_memory || w == observed_memory;
+                  w == short_memory || w == observed_memory ||
+                  w == cold_observed;
     bool repeated = w == short_program || w == short_memory;
     const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
     uint32_t words[stream_words] = {17};
@@ -416,7 +420,10 @@ static void run(uc_mode mode, enum workload w)
         return;
     }
     const bool cold = w == cold_linear || w == cold_branches ||
-                      w == cold_memory || w == cold_mixed;
+                      w == cold_memory || w == cold_mixed ||
+                      w == cold_traced || w == cold_observed;
+    const bool observe_all = w == observed_memory || w == cold_observed;
+    const bool trace_code = w == traced || w == cold_traced;
     const bool wide = w == wide_integer || w == wide_memory;
     const bool step = w == single_step || w == step_memory;
     const bool long_mode = mode == UC_MODE_64;
@@ -448,10 +455,10 @@ static void run(uc_mode mode, enum workload w)
         uint64_t watched = data_base + (w == distant_hook ? page_size : 0);
         check(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
                           observe, &events, watched, watched + page_size - 1));
-    } else if (w == traced || w == block_traced) {
-        int kind = w == traced ? UC_HOOK_CODE : UC_HOOK_BLOCK;
+    } else if (trace_code || w == block_traced) {
+        int kind = trace_code ? UC_HOOK_CODE : UC_HOOK_BLOCK;
         check(uc_hook_add(uc, &hook, kind, trace, &events, 1, 0));
-    } else if (w == observed_memory) {
+    } else if (observe_all) {
         check(uc_hook_add(uc, &hook, UC_HOOK_CODE, trace, &events, 1, 0));
         check(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, observe, &reads, 1, 0));
         check(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, observe, &writes, 1, 0));
@@ -516,12 +523,12 @@ static void run(uc_mode mode, enum workload w)
     check(uc_mem_read(uc, data_base, data, sizeof(data)));
     verify("ram mismatch", memcmp(data, p.expected, sizeof(data)) != 0, 0);
     verify("callbacks", events,
-           w == traced || w == observed_memory ? p.instructions
-           : w == local_hook                   ? 2 * loops
-           : w == block_traced                 ? loops
-                                               : 0);
-    verify("reads", reads, w == observed_memory ? loops : 0);
-    verify("writes", writes, w == observed_memory ? loops : 0);
+           trace_code || observe_all ? p.instructions
+           : w == local_hook         ? 2 * loops
+           : w == block_traced       ? loops
+                                     : 0);
+    verify("reads", reads, observe_all ? loops : 0);
+    verify("writes", writes, observe_all ? loops : 0);
     verify("faults", faults, 0);
     check(uc_close(uc));
     printf("%d,%s,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n", long_mode ? 64 : 32,

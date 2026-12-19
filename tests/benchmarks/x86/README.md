@@ -21,6 +21,7 @@ the run order, and compare medians from multiple runs.
 | Workload | Timed work |
 | --- | --- |
 | cold-linear, cold-branches, cold-memory | First execution of 8,192 groups of integer operations, with forward jumps over traps or with RAM accesses in the latter two cases |
+| cold-traced, cold-observed | First execution of the linear integer or RAM program with the same observers as traced or observed-memory |
 | integer, wide-integer | Dependent add, XOR and rotate loop with 32-bit or 64-bit operands |
 | conditional | A data-dependent branch inside the loop |
 | memory, wide-memory | Read, update and write a single word in RAM |
