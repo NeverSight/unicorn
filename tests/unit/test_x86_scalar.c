@@ -305,6 +305,176 @@ static void test_loops64(void)
     differential(true, true, false);
 }
 
+/* The first engine can optimize the loop. An out-of-range block observer
+ * keeps the second one on TCG, including for instruction budgets. */
+static void ascending_loop(bool long_mode, bool wide, bool immediate,
+                           bool moving_limit)
+{
+    uint8_t code[32];
+    unsigned n = 0;
+    uc_engine *engines[2];
+    uc_hook hook;
+    const int regs[] = {
+        long_mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+        long_mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+        long_mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+        long_mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+        UC_X86_REG_EFLAGS,
+    };
+    /* Read RBX before the first 32-bit increment clears its high half. */
+    if (long_mode)
+        code[n++] = 0x48;
+    code[n++] = 0x01; /* add (r/e)ax, (r/e)bx */
+    code[n++] = 0xd8;
+    if (moving_limit) {
+        code[n++] = 0xff; /* dec ecx: no invariant upper bound */
+        code[n++] = 0xc9;
+    }
+    if (wide)
+        code[n++] = 0x48;
+    if (immediate) {
+        code[n++] = 0x83; /* add (r/e)bx,1 */
+        code[n++] = 0xc3;
+        code[n++] = 1;
+    } else {
+        code[n++] = 0xff; /* inc (r/e)bx */
+        code[n++] = 0xc3;
+    }
+    if (wide)
+        code[n++] = 0x48;
+    if (immediate) {
+        code[n++] = 0x83; /* cmp (r/e)bx,-1 */
+        code[n++] = 0xfb;
+        code[n++] = 0xff;
+    } else {
+        code[n++] = 0x39; /* cmp (r/e)bx,(r/e)cx */
+        code[n++] = 0xcb;
+    }
+    code[n++] = 0x75;
+    code[n] = (uint8_t)(0 - (n + 1));
+    ++n;
+
+    for (unsigned r = 0; r < 2; ++r) {
+        OK(uc_open(UC_ARCH_X86, long_mode ? UC_MODE_64 : UC_MODE_32,
+                   &engines[r]));
+        OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(engines[r], Code, code, n));
+    }
+    OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL,
+                   Data, Data));
+
+    const unsigned budgets[] = {0, 1, 7, 32, 33, 34, 35, 36, 63, 128, 0};
+    for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
+        uint64_t limit = immediate ? UINT64_MAX : 40 + i * 2;
+        uint64_t start = moving_limit ? 0 : limit - (i == 10 ? 3 : 96);
+        if (!wide) {
+            start = (uint32_t)start | UINT64_C(0x1234567800000000);
+            limit = (uint32_t)limit | UINT64_C(0x7654321000000000);
+        }
+        const uint64_t values[] = {17, start, limit};
+        for (unsigned r = 0; r < 2; ++r) {
+            uc_engine *uc = engines[r];
+            for (unsigned j = 0; j < 3; ++j) {
+                uint32_t lo = values[j];
+                if (long_mode)
+                    OK(uc_reg_write(uc, regs[j], &values[j]));
+                else
+                    OK(uc_reg_write(uc, regs[j], &lo));
+            }
+            OK(uc_emu_start(uc, Code, Code + n, 0, budgets[i]));
+        }
+        for (unsigned j = 0; j < sizeof(regs) / sizeof(regs[0]); ++j) {
+            bool full = long_mode && regs[j] != UC_X86_REG_EFLAGS;
+            uint64_t a = read_reg(engines[0], regs[j], full);
+            uint64_t b = read_reg(engines[1], regs[j], full);
+            TEST_CHECK(a == b);
+            TEST_MSG("wide=%d imm=%d moving=%d run=%u reg=%d", wide, immediate,
+                     moving_limit, i, regs[j]);
+        }
+    }
+    OK(uc_close(engines[0]));
+    OK(uc_close(engines[1]));
+}
+
+static void test_ascending_loops(void)
+{
+    for (unsigned m = 0; m < 2; ++m) {
+        ascending_loop(m, false, false, false);
+        ascending_loop(m, false, true, false);
+        ascending_loop(m, false, false, true);
+    }
+    ascending_loop(true, true, false, false);
+    ascending_loop(true, true, true, false);
+}
+
+static void test_ascending_fault(void)
+{
+    /* mov eax,[edi+ebx*4] / add edx,eax / inc ebx / cmp ebx,ecx / jnz */
+    const uint8_t code[] = {0x8b, 4,    0x9f, 1,    0xc2, 0xff,
+                            0xc3, 0x39, 0xcb, 0x75, 0xf5};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    uint32_t base = Data, limit = Page / 4 + 1;
+    uint32_t last = LEINT32(17), next = LEINT32(23);
+
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_mem_write(uc, Data + Page - 4, &last, sizeof(last)));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &base));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &limit));
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == limit - 1);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 17);
+        /* CMP produced -1 including the borrow from bit 4. */
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x95);
+        OK(uc_mem_map(uc, Data + Page, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Data + Page, &next, sizeof(next)));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == limit);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 40);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x44);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_ascending_stops(void)
+{
+    /* add eax,1 / inc ebx / cmp ebx,ecx / jnz */
+    const uint8_t code[] = {0x83, 0xc0, 1,    0xff, 0xc3,
+                            0x39, 0xcb, 0x75, 0xf7};
+    uc_engine *uc;
+    uint32_t limit = INT32_MAX, zero = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &limit));
+    for (unsigned counted = 0; counted < 2; ++counted) {
+        size_t timed_out = 0;
+        size_t budget = counted ? SIZE_MAX : 0;
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &zero));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 5000, budget));
+        OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
+        uint64_t pc = read_reg(uc, UC_X86_REG_RIP, true);
+        uint32_t index = read_reg(uc, UC_X86_REG_EBX, false);
+        TEST_CHECK(timed_out && index < limit);
+        TEST_CHECK(pc == Code || pc == Code + 3 || pc == Code + 5 ||
+                   pc == Code + 7);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                   index + (pc == Code + 3));
+        if (index && (pc == Code || pc == Code + 7)) {
+            uint32_t flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+            TEST_CHECK((flags & 0x8d1) == ((index & 15) < 15 ? 0x91 : 0x81));
+        }
+    }
+    OK(uc_close(uc));
+}
+
 static void test_loop_stops(void)
 {
     /* add eax,1 / dec ecx / jnz start */
@@ -1407,6 +1577,9 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"scalar64", test_scalar64},
              {"loops32", test_loops32},
              {"loops64", test_loops64},
+             {"ascending_loops", test_ascending_loops},
+             {"ascending_fault", test_ascending_fault},
+             {"ascending_stops", test_ascending_stops},
              {"loop_stops", test_loop_stops},
              {"loop_memory_guards", test_loop_memory_guards},
              {"indexed_loop", test_indexed_loop},

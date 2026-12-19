@@ -45,6 +45,7 @@ typedef struct X86ScalarLoop {
     unsigned vector_writes;
     int carry;
     bool reads_counter;
+    const X86ScalarInsn *limit; /* CMP after an increasing counter, if any */
     const X86ScalarInsn *memory;
     unsigned access;
 } X86ScalarLoop;

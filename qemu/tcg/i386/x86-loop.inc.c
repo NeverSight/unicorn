@@ -148,6 +148,18 @@ static void tcg_out_loop_select(TCGContext *s, const X86ScalarLoop *loop,
     tcg_out_modrm(s, OPC_CMOVCC | P_REXW | update, dst, tmp);
 }
 
+static void tcg_out_loop_limit(TCGContext *s, const X86ScalarInsn *limit,
+                               TCGReg reg)
+{
+    TCGType width = limit->wide ? TCG_TYPE_I64 : TCG_TYPE_I32;
+    if (limit->immediate) {
+        tcg_out_movi(s, width, reg, limit->value);
+    } else {
+        tcg_out_ld(s, width, reg, TCG_AREG0,
+                   offsetof(CPUX86State, regs[limit->src]));
+    }
+}
+
 /* Form the guest address in the ABI argument registers before borrowing a
  * host pointer. The helper must decline on any non-resident or slow page. */
 static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
@@ -173,8 +185,14 @@ static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
                                  (int32_t)mem->value);
     } else if (tb_cflags(tb) & CF_UC_COUNT) {
         const X86ScalarInsn *latch = &loop->ops[loop->body];
-        tcg_out_ld(s, latch->wide ? TCG_TYPE_I64 : TCG_TYPE_I32, addr,
-                   TCG_AREG0, offsetof(CPUX86State, regs[latch->dst]));
+        TCGType width = latch->wide ? TCG_TYPE_I64 : TCG_TYPE_I32;
+        if (loop->limit) {
+            /* RAX still holds the distance computed by the trip guard. */
+            tcg_out_mov(s, width, addr, TCG_REG_RAX);
+        } else {
+            tcg_out_ld(s, width, addr, TCG_AREG0,
+                       offsetof(CPUX86State, regs[latch->dst]));
+        }
     } else {
         tcg_out_movi(s, TCG_TYPE_I32, addr, 0);
     }
@@ -233,6 +251,9 @@ static void tcg_out_loop_account(TCGContext *s, const X86ScalarInsn *latch,
     tcg_out_ld(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, TCG_REG_RAX, TCG_AREG0,
                offsetof(CPUX86State, regs[latch->dst]));
     tgen_arithr(s, ARITH_SUB | w, TCG_REG_RAX, count);
+    if (latch->op == SC_INC || latch->op == SC_ADD) {
+        tcg_out_modrm(s, OPC_GRP3_Ev | w, EXT3_NEG, TCG_REG_RAX);
+    }
     tcg_out_modrm(s, OPC_IMUL_GvEvIb | P_REXW, TCG_REG_RAX, TCG_REG_RAX);
     tcg_out8(s, cost);
     tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_RSI, TCG_AREG0,
@@ -291,10 +312,17 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
 
     tcg_out_ld(s, width, count, TCG_AREG0,
                offsetof(CPUX86State, regs[latch->dst]));
-    tgen_arithi(s, w | ARITH_CMP, count, X86_LOOP_MIN_TRIPS, 0);
+    int advance = loop.limit ? ARITH_ADD : ARITH_SUB;
+    TCGReg trips = count;
+    if (loop.limit) {
+        trips = TCG_REG_RAX;
+        tcg_out_loop_limit(s, loop.limit, trips);
+        tgen_arithr(s, w | ARITH_SUB, trips, count);
+    }
+    tgen_arithi(s, w | ARITH_CMP, trips, X86_LOOP_MIN_TRIPS, 0);
     tcg_out_jxx(s, JCC_JB, normal, 0);
-    if (!loop.reads_counter && !counted) {
-        tgen_arithi(s, w | ARITH_CMP, count, INT32_MAX, 0);
+    if ((!loop.reads_counter || loop.limit) && !counted) {
+        tgen_arithi(s, w | ARITH_CMP, trips, INT32_MAX, 0);
         tcg_out_jxx(s, JCC_JA, normal, 0);
     }
     tcg_out_loop_guard(s, tb, &loop, normal);
@@ -324,14 +352,26 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     if (loop.access & X86_LOOP_KEEP_CARRY) {
         tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_EDX, TCG_REG_EAX);
         tgen_arithi(s, ARITH_AND, TCG_REG_EDX, 1, 0);
-    } else {
+    } else if (!loop.limit) {
         tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_EDX, latch->op == SC_SUB);
     }
     if (counted) {
+        tcg_out_shifti(s, P_REXW | SHIFT_SHR, TCG_REG_RAX, 1);
+    }
+    if (loop.limit) {
+        /* CMP defines carry. Use the free register for the remaining
+         * trips so the guest counter can be read anywhere in the body. */
+        if (counted) {
+            tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_EDX, TCG_REG_EAX);
+        } else {
+            tcg_out_loop_limit(s, loop.limit, TCG_REG_RDX);
+            tgen_arithr(s, w | ARITH_SUB, TCG_REG_RDX, count);
+            tgen_arithi(s, w | ARITH_SUB, TCG_REG_RDX, 1, 0);
+        }
+    } else if (counted) {
         /* R11 is free in register-only loops. Save the counter value
          * at the budget boundary, or use it as a bias if the body does
          * not read the counter. The guard caps trips at INT32_MAX. */
-        tcg_out_shifti(s, P_REXW | SHIFT_SHR, TCG_REG_RAX, 1);
         tcg_out_mov(s, width, TCG_REG_R11, count);
         tgen_arithr(s, ARITH_SUB | w, TCG_REG_R11, TCG_REG_RAX);
         if (!loop.reads_counter) {
@@ -373,8 +413,8 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     }
     /* Leave the last trip to the normal TB. Poll at each back edge even
      * when a timeout or uc_emu_stop arrives after the entry guard. */
-    tgen_arithi(s, w | ARITH_SUB, count, 1, 0);
-    if (loop.reads_counter) {
+    tgen_arithi(s, w | advance, count, 1, 0);
+    if (loop.reads_counter && !loop.limit) {
         if (counted) {
             tgen_arithr(s, w | ARITH_CMP, count, TCG_REG_R11);
         } else {
@@ -388,7 +428,12 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         /* With the last trip reserved and count <= INT32_MAX, one unsigned
          * comparison tests both for zero remaining trips and for the sign
          * bit set by cpu_exit. A nonzero low half can only exit earlier. */
-        tcg_out_modrm_offset(s, OPC_CMP_GvEv, count, TCG_AREG0, decr);
+        TCGReg left = count;
+        if (loop.limit) {
+            left = TCG_REG_EDX;
+            tgen_arithi(s, ARITH_SUB, left, 1, 0);
+        }
+        tcg_out_modrm_offset(s, OPC_CMP_GvEv, left, TCG_AREG0, decr);
         tcg_out_jxx(s, JCC_JA, body, 0);
     }
 
@@ -418,9 +463,13 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, TCG_REG_EDX);
     }
     /* Entry may observe cancellation before the remaining trip. Restore
-     * exactly the lazy state produced by the last completed decrement. */
-    CCOp cc = latch->op == SC_SUB ? (w ? CC_OP_SUBQ : CC_OP_SUBL)
-                                  : (w ? CC_OP_DECQ : CC_OP_DECL);
+     * the lazy state of the last completed counter update or compare. */
+    if (loop.limit) {
+        tcg_out_loop_limit(s, loop.limit, TCG_REG_RDX);
+        tgen_arithr(s, w | ARITH_SUB, count, TCG_REG_RDX);
+    }
+    CCOp cc = latch->op == SC_DEC ? (w ? CC_OP_DECQ : CC_OP_DECL)
+                                  : (w ? CC_OP_SUBQ : CC_OP_SUBL);
     tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RDX, TCG_AREG0,
                offsetof(CPUX86State, cc_src));
     tcg_out_st(s, TCG_TYPE_I64, count, TCG_AREG0,

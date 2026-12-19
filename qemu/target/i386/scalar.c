@@ -1242,7 +1242,7 @@ static unsigned scalar_loop_tail(X86ScalarLoop *loop, unsigned n,
     return 0;
 }
 
-/* Recognize a complete, single-page countdown loop. The canonical TB
+/* Recognize a complete, single-page counter loop. The canonical TB
  * remains the fallback for every rejected entry. */
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
                    X86ScalarLoop *loop)
@@ -1282,16 +1282,31 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     if (n < 3 || tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - loop->extent) {
         return false;
     }
-    loop->body = n - 2;
-    if (loop->select && loop->select + 1 >= loop->body) {
+    branch = &loop->ops[n - 1];
+    if (branch->op != SC_JNZ || branch->value + loop->extent != 0) {
         return false;
     }
+    loop->body = n - 2;
+    loop->limit = NULL;
     counter = &loop->ops[loop->body];
-    branch = &loop->ops[n - 1];
-    if (branch->op != SC_JNZ || branch->value + loop->extent != 0 ||
-        !(counter->op == SC_DEC ||
-          (counter->op == SC_SUB && counter->immediate &&
-           counter->value == 1))) {
+    if (counter->op == SC_CMP && loop->body > 1) {
+        /* Equality after INC or ADD 1 is a modular trip count. The
+         * comparison must read exactly the width that was incremented. */
+        loop->limit = counter;
+        counter = &loop->ops[--loop->body];
+        if (counter->dst != loop->limit->dst ||
+            counter->wide != loop->limit->wide ||
+            !(counter->op == SC_INC ||
+              (counter->op == SC_ADD && counter->immediate &&
+               counter->value == 1))) {
+            return false;
+        }
+    } else if (!(counter->op == SC_DEC ||
+                 (counter->op == SC_SUB && counter->immediate &&
+                  counter->value == 1))) {
+        return false;
+    }
+    if (loop->select && loop->select + 1 >= loop->body) {
         return false;
     }
 
@@ -1355,9 +1370,13 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         }
         loop->access |= X86_LOOP_KEEP_CARRY;
     }
-    loop->reads_counter = loop->used & (1u << counter->dst);
+    loop->reads_counter = loop->limit || (loop->used & (1u << counter->dst));
     loop->used |= 1u << counter->dst;
     loop->written |= 1u << counter->dst;
+    if (loop->limit && !loop->limit->immediate &&
+        (loop->written & (1u << loop->limit->src))) {
+        return false;
+    }
     if (loop->memory && (loop->written & (1u << loop->memory->src))) {
         return false;
     }
@@ -1374,7 +1393,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             return false;
         }
     }
-    if (counter->op == SC_SUB) {
+    if (counter->op == SC_SUB || loop->limit) {
         loop->carry = -1;
     }
     return true;
