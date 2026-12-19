@@ -351,6 +351,90 @@ static void test_counted_memory_redirect(void)
     }
 }
 
+struct special_probe {
+    unsigned calls;
+    bool redirect;
+};
+
+static int finish_special(uc_engine *uc, void *data)
+{
+    struct special_probe *p = data;
+    check_reg(uc, UC_X86_REG_EIP, Code + 2);
+    ++p->calls;
+    if (p->redirect) {
+        uint32_t dest = Code + 16;
+        OK(uc_reg_write(uc, UC_X86_REG_EIP, &dest));
+    } else {
+        OK(uc_emu_stop(uc));
+    }
+    return 1;
+}
+
+static uint32_t finish_input(uc_engine *uc, uint32_t port, int size, void *data)
+{
+    TEST_CHECK(port == 12 && size == 1);
+    finish_special(uc, data);
+    return 9;
+}
+
+static void finish_output(uc_engine *uc, uint32_t port, int size, uint32_t value,
+                          void *data)
+{
+    TEST_CHECK(port == 12 && size == 1);
+    finish_special(uc, data);
+}
+
+static void test_special_probe(void)
+{
+    const int ids[] = {UC_X86_INS_CPUID, UC_X86_INS_RDTSC, UC_X86_INS_RDTSCP,
+                       UC_X86_INS_IN, UC_X86_INS_OUT};
+    const uint8_t ops[][3] = {{0x0f, 0xa2}, {0x0f, 0x31}, {0x0f, 1, 0xf9},
+                              {0xe4, 12}, {0xe6, 12}};
+    const unsigned limits[] = {0, 2, 3};
+    for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        /* INC EBX / hooked instruction / INC ECX / INC ECX, with
+         * two INC ESI instructions at the redirect destination. */
+        uint8_t code[20] = {0xff, 0xc3};
+        unsigned next = ids[i] == UC_X86_INS_RDTSCP ? 5 : 4;
+        memcpy(code + 2, ops[i], next - 2);
+        memcpy(code + next, "\xff\xc1\xff\xc1\xf4", 5);
+        memcpy(code + 16, "\xff\xc6\xff\xc6", 4);
+        uc_engine *uc;
+        uc_hook hook;
+        struct special_probe s;
+        void *callback = ids[i] == UC_X86_INS_IN ? (void *)finish_input :
+                         ids[i] == UC_X86_INS_OUT ? (void *)finish_output :
+                                                   (void *)finish_special;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_ctl_set_cpu_model(uc, UC_CPU_X86_HASWELL));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        /* Install the hook after both forms have been translated. */
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 3));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INSN, callback, &s, Code + 2,
+                       Code + 2, ids[i]));
+        for (unsigned l = 0; l < sizeof(limits) / sizeof(limits[0]); ++l) {
+            for (unsigned redirect = 0; redirect < 2; ++redirect) {
+                unsigned remaining = limits[l] ? limits[l] - 2 : 2;
+                uint32_t zero = 0;
+                s = (struct special_probe){.redirect = redirect};
+                OK(uc_reg_write(uc, UC_X86_REG_ECX, &zero));
+                OK(uc_reg_write(uc, UC_X86_REG_ESI, &zero));
+                OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, limits[l]));
+                TEST_CHECK(s.calls == 1);
+                TEST_MSG("id %d limit %u redirect %u", ids[i], limits[l],
+                         redirect);
+                check_reg(uc, UC_X86_REG_EIP,
+                          Code + (redirect ? 16 + 2 * remaining : next));
+                check_reg(uc, UC_X86_REG_ECX, 0);
+                check_reg(uc, UC_X86_REG_ESI, redirect ? remaining : 0);
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
 struct step_events {
     unsigned blocks, instructions;
     uint64_t pc;
@@ -1003,6 +1087,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"observed_step", test_observed_step},
              {"counted_blocks", test_counted_blocks},
              {"counted_probes", test_counted_probes},
+             {"special_probe", test_special_probe},
              {"counted_memory_redirect", test_counted_memory_redirect},
              {"nested_step", test_nested_step},
              {"cached_trace_changes", test_cached_trace_changes},
