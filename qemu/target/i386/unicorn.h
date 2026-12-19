@@ -16,4 +16,6 @@ uc_err reg_write_x86_64(void *env, int mode, unsigned int regid,
 void uc_init_x86_64(struct uc_struct *uc);
 bool x86_resident_scalar(struct uc_struct *uc, uint64_t pc, uint64_t until,
                          bool step);
+bool x86_observed_step(struct uc_struct *uc, uint64_t pc, uint64_t until);
+bool x86_run_observed_step(struct uc_struct *uc, uint64_t pc, uint64_t until);
 #endif

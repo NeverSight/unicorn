@@ -34,6 +34,9 @@
 #include "accel/tcg/translate-all.h"
 
 #include "uc_priv.h"
+#ifdef TARGET_I386
+#include "target/i386/unicorn.h"
+#endif
 
 
 int64_t cpu_icount_to_ns(int64_t icount)
@@ -240,6 +243,29 @@ static void uc_invalidate_exit_tbs(struct uc_struct *uc)
         }
     }
 }
+
+#ifdef TARGET_I386
+/* A single observed instruction still needs an exception target. On
+ * non-local exit, resume the ordinary loop with the original fault or
+ * stop request, without reissuing callbacks for the same instruction. */
+bool x86_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
+{
+    CPUState *cpu = uc->cpu;
+    uc->stop_request = false;
+    if (!sigsetjmp(uc->jmp_bufs[0], 0)) {
+        bool done = x86_run_observed_step(uc, pc, until);
+        if (done) {
+            cpu->created = false;
+        }
+        return done;
+    }
+    uc->size_recur_mem = 0;
+    while (!tcg_cpu_exec(uc)) {
+    }
+    cpu->created = false;
+    return true;
+}
+#endif
 
 void resume_all_vcpus(struct uc_struct* uc)
 {

@@ -1051,16 +1051,10 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
     }
 }
 
-/* Callbacks may stop, redirect or re-enter execution between instructions.
- * Preserve their existing instruction-by-instruction counting contract. */
-static bool unobserved_x86_run(const uc_engine *uc)
+static bool top_level_x86(const uc_engine *uc)
 {
-    if (uc->arch != UC_ARCH_X86 ||
-        (uc->mode != UC_MODE_32 && uc->mode != UC_MODE_64) ||
-        uc->nested_level != 1 || uc->mapped_mmio_count) {
-        return false;
-    }
-    return uc->active_hook_entries == 0;
+    return uc->arch == UC_ARCH_X86 && uc->nested_level == 1 &&
+           (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64);
 }
 
 static void adjust_hook_entries(uc_engine *uc, int index, int delta)
@@ -1220,12 +1214,17 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
         // In this case, we have to drop all translated blocks.
         uc->tb_flush(uc);
     }
-    const bool unobserved = unobserved_x86_run(uc);
+    const bool x86 = top_level_x86(uc);
+    const bool unobserved = x86 && !uc->active_hook_entries &&
+                            !uc->mapped_mmio_count;
     uc->scalar_entry = (unobserved || cold_x86_trace(uc, begin, until)) &&
                        !uc->use_exits &&
                        !uc->snapshot_level && !uc->mapped_mmio_count;
-    // set up count hook to count instructions.
-    if (count > 0 && uc->count_hook == 0 && !unobserved) {
+    /* A one-instruction x86 TB is already an exact budget boundary,
+     * even in the presence of observers. Keep an existing hook for
+     * nested runs and switches between step and longer counted runs. */
+    const bool bounded_step = x86 && count == 1;
+    if (count > 0 && uc->count_hook == 0 && !unobserved && !bounded_step) {
         uc_err err;
         // callback to count instructions must be run before everything else,
         // so instead of appending, we must insert the hook at the begin
@@ -1281,15 +1280,24 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     uc->nested_level++;
 
 #ifdef UNICORN_HAS_X86
-    /* Resident execution needs no exception target. It must decline
-     * before any architectural effects if the whole run is not safe. */
-    if (count <= 1 && !timeout && unobserved_x86_run(uc) &&
+    bool resident = false;
+    if (count <= 1 && !timeout && top_level_x86(uc) &&
         !uc->use_exits && !uc->snapshot_level && !uc->count_hook &&
-        x86_resident_scalar(uc, uc->mode == UC_MODE_32 ? READ_DWORD(begin) : begin,
-                            until, count == 1)) {
-        uc->emu_count = count;
-        uc->exits[0] = until;
-    } else
+        !uc->mapped_mmio_count) {
+        uint64_t pc = uc->mode == UC_MODE_32 ? READ_DWORD(begin) : begin;
+        if (!uc->active_hook_entries) {
+            resident = x86_resident_scalar(uc, pc, until, count == 1);
+            if (resident) {
+                uc->emu_count = count;
+                uc->exits[0] = until;
+            }
+        } else if (count == 1) {
+            /* The callback path owns an exception target and publishes
+             * the count and PC before calling any observers. */
+            resident = x86_observed_step(uc, pc, until);
+        }
+    }
+    if (!resident)
 #endif
     {
         err = start_vm(uc, begin, until, timeout, count);

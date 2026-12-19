@@ -9,6 +9,7 @@
 #include "exec/cpu_ldst.h"
 #include "qemu/atomic.h"
 #include "qemu/host-utils.h"
+#include "tcg/tcg-apple-jit.h"
 #include "scalar.h"
 #include "scalar-loop.h"
 #include "uc_priv.h"
@@ -874,6 +875,130 @@ static bool scalar_may_modify_code(uc_engine *uc, target_ulong pc,
            mr->ram_block->host_aliases;
 }
 
+/* Both fast step paths run only at the top level. A nested run cannot
+ * replace this CPU-owned slot. No guest pointer survives a callback. */
+static inline QEMU_ALWAYS_INLINE const X86ScalarInsn *
+scalar_decode_step(CPUState *cpu, target_ulong pc, const uint8_t *code,
+                   unsigned available, bool code64, X86ScalarInsn *decoded,
+                   int *size)
+{
+    X86StepEntry *entry =
+        &X86_CPU(cpu)->step_cache[pc & (X86_STEP_CACHE_SIZE - 1)];
+    uint64_t bytes = available >= sizeof(bytes) ? ldq_le_p(code) : 0;
+    if (likely(entry->length && available >= sizeof(bytes) &&
+               entry->bytes == bytes && entry->code64 == code64)) {
+        *size = entry->length;
+        return &entry->insn;
+    }
+    *size = x86_decode_scalar(code, available, code64, decoded);
+    if (*size <= 0) {
+        return NULL;
+    }
+    if (available >= sizeof(bytes) && *size <= sizeof(bytes)) {
+        entry->length = *size;
+        entry->bytes = bytes;
+        entry->code64 = code64;
+        entry->insn = *decoded;
+    }
+    return decoded;
+}
+
+/* One observer is common in stepped execution. Multiple or deferred
+ * entries require the normal list walk and stop checks. */
+static inline QEMU_ALWAYS_INLINE void
+scalar_step_hook(uc_engine *uc, uc_hook_idx index, target_ulong pc, unsigned size)
+{
+    struct list_item *item = uc->hook[index].head;
+    if (!item || item->next) {
+        helper_uc_tracecode(size, index, uc, pc);
+        return;
+    }
+    struct hook *hook = item->data;
+    if (!uc->stop_request && HOOK_BOUND_CHECK(hook, pc)) {
+        JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
+            uc, pc, size, hook->user_data));
+    }
+}
+
+/* Decode and validate both successors before notifying observers. A
+ * bounded step is a one-instruction block. No scalar operation has a
+ * dedicated x86 instruction hook (see x86_insn_hook_validate). Hooks
+ * observing edges, translation or fetch still require an ordinary TB. */
+bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
+{
+    CPUState *cpu = uc->cpu;
+    CPUX86State *env = cpu->env_ptr;
+    bool code64 = (env->hflags & HF_CS64_MASK) != 0;
+    unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
+    X86ScalarInsn decoded;
+    const X86ScalarInsn *op;
+    const uint8_t *code;
+    target_ulong next;
+    int size;
+
+    if (cpu->stopped || cpu->halted || cpu->interrupt_request ||
+        cpu->exit_request || cpu->cflags_next_tb != -1 || uc->exit_request ||
+        uc->hooks_count[UC_HOOK_EDGE_GENERATED_IDX] ||
+        uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] ||
+        uc->hooks_count[UC_HOOK_TLB_FILL_IDX] ||
+        uc->hooks_count[UC_HOOK_MEM_FETCH_IDX] ||
+        !scalar_mode(cpu, env, code64) || pc == until) {
+        return false;
+    }
+    code = scalar_cached_code(env, pc, cpu_mmu_index(env, true));
+    if (!code) {
+        return false;
+    }
+    op = scalar_decode_step(cpu, pc, code, available, code64, &decoded, &size);
+    if (!op || op->op > SC_JCC) {
+        return false;
+    }
+    next = pc + size;
+    if (next < pc || (!code64 && next > UINT32_MAX) ||
+        (!code64 && op->op >= SC_JMP && next + op->value > UINT32_MAX)) {
+        return false;
+    }
+    if (op->op == SC_STORE || op->op == SC_ALU_STORE) {
+        target_ulong addr = scalar_address(env, op, code64);
+        if ((addr & ~TARGET_PAGE_MASK) >
+                TARGET_PAGE_SIZE - scalar_memory_width(op) ||
+            scalar_may_modify_code(uc, pc, addr)) {
+            return false;
+        }
+    }
+    cpu->created = true;
+    cpu->exception_index = -1;
+    uc->emu_count = 1;
+    uc->exits[0] = until;
+    uc->quit_request = false;
+    uc->scalar_entry = false;
+    uc->skip_sync_pc_on_exit = false;
+    env->eip = pc;
+    x86_cpu_exec_enter(cpu);
+    tb_exec_lock(uc);
+    if (uc->hooks_count[UC_HOOK_BLOCK_IDX]) {
+        scalar_step_hook(uc, UC_HOOK_BLOCK_IDX, pc, size);
+        if (cpu_loop_exit_requested(cpu)) {
+            helper_x86_check_stop(env);
+        }
+    }
+    uc->emu_counter = 1;
+    if (uc->hooks_count[UC_HOOK_CODE_IDX]) {
+        scalar_step_hook(uc, UC_HOOK_CODE_IDX, pc, size);
+        if (cpu_loop_exit_requested(cpu)) {
+            helper_x86_check_stop(env);
+        }
+    }
+    if (op->op >= SC_LOAD8 && op->op <= SC_ALU_STORE) {
+        scalar_observed_memory(env, op, code64);
+    } else if (!scalar_execute(env, op, code64, &next, SCALAR_STEP, NULL)) {
+        g_assert_not_reached();
+    }
+    env->eip = next;
+    tb_exec_unlock(uc);
+    return true;
+}
+
 static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
 {
     uc_engine *uc = cpu->uc;
@@ -1159,25 +1284,9 @@ bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, bool step)
     if (!step) {
         return scalar_short(cpu, code, until - pc, code64, until);
     }
-    X86StepEntry *entry =
-        &X86_CPU(cpu)->step_cache[pc & (X86_STEP_CACHE_SIZE - 1)];
-    uint64_t bytes = available >= sizeof(bytes) ? ldq_le_p(code) : 0;
-    if (likely(entry->length && available >= sizeof(bytes) &&
-               entry->bytes == bytes && entry->code64 == code64)) {
-        size = entry->length;
-        insn = &entry->insn;
-    } else {
-        size = x86_decode_scalar(code, available, code64, &decoded);
-        if (size <= 0) {
-            return false;
-        }
-        insn = &decoded;
-        if (available >= sizeof(bytes) && size <= sizeof(bytes)) {
-            entry->length = size;
-            entry->bytes = bytes;
-            entry->code64 = code64;
-            entry->insn = decoded;
-        }
+    insn = scalar_decode_step(cpu, pc, code, available, code64, &decoded, &size);
+    if (!insn) {
+        return false;
     }
     next = pc + size;
     if (next < pc || (!code64 && next > UINT32_MAX)) {
