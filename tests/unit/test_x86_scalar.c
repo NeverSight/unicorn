@@ -733,6 +733,37 @@ static void packed_loops(bool wide)
     OK(uc_close(cpu[1]));
 }
 
+static void test_packed_products(void)
+{
+    /* PMULLW, PMULHUW and PMULLD with inputs whose products exceed INT_MAX. */
+    uint8_t code[] = {0x66, 0x0f, 0xd5, 0xc1, 0x66, 0x0f, 0xe4, 0xd1,
+                      0x66, 0x0f, 0x38, 0x40, 0xd9};
+    uint64_t a[2] = {UINT64_MAX, UINT64_MAX};
+    uint64_t b[2] = {UINT64_C(0x8000800080008000), UINT64_C(0x8000800080008000)};
+    uint64_t d[2] = {UINT64_C(0x7000000370000003), UINT64_C(0x7000000370000003)};
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_X86_HASWELL));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM0, a));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM1, b));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM2, a));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM3, d));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_XMM0, a));
+    OK(uc_reg_read(uc, UC_X86_REG_XMM2, b));
+    OK(uc_reg_read(uc, UC_X86_REG_XMM3, d));
+    uint64_t low = UINT32_C(0x70000003) * UINT32_C(0x80008000);
+    for (unsigned i = 0; i < 2; ++i) {
+        TEST_CHECK(a[i] == UINT64_C(0x8000800080008000));
+        TEST_CHECK(b[i] == UINT64_C(0x7fff7fff7fff7fff));
+        TEST_CHECK(d[i] == (low | (low << 32)));
+    }
+    OK(uc_close(uc));
+}
+
 static void test_packed_loops(void)
 {
     packed_loops(false);
@@ -1009,6 +1040,7 @@ TEST_LIST = {{"scalar32", test_scalar32},
              {"narrow_loads", test_narrow_loads},
              {"multiply_flags", test_multiply_flags},
              {"packed_loops", test_packed_loops},
+             {"packed_products", test_packed_products},
              {"return_targets", test_return_targets},
              {"conditional_loop", test_conditional_loop},
              {"extended_index", test_extended_index},
