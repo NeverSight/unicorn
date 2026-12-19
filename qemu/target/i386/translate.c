@@ -22347,7 +22347,7 @@ void gen_intermediate_code(CPUState *cpu, TranslationBlock *tb, int max_insns)
 }
 
 void restore_state_to_opc(CPUX86State *env, TranslationBlock *tb,
-                          target_ulong *data)
+                          const target_ulong *data)
 {
     int cc_op = data[1];
     env->eip = data[0] - tb->cs_base;

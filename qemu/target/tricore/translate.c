@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
 
 /*
    Modified for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
@@ -9323,7 +9324,7 @@ void gen_intermediate_code(CPUState *cs, TranslationBlock *tb, int max_insns)
 
 void
 restore_state_to_opc(CPUTriCoreState *env, TranslationBlock *tb,
-                     target_ulong *data)
+                     const target_ulong *data)
 {
     env->PC = data[0];
 }

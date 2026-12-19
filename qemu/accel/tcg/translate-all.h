@@ -2,6 +2,7 @@
  *  Translated block handling
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-19: cached callback state.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -20,7 +21,27 @@
 #define TRANSLATE_ALL_H
 
 #include "exec/exec-all.h"
+#include "tcg/tcg.h"
 
+static inline TCGRestoreEntry *restore_entry(TCGContext *s, uintptr_t pc)
+{
+    return &s->restore_cache[((pc >> 2) ^ (pc >> 8)) &
+                             (TCG_RESTORE_CACHE_SIZE - 1)];
+}
+
+/* Only memory and instruction observers can reuse a decoded boundary.
+ * Faults and restarts always need the exact instruction index. */
+static inline bool restore_cached_opc(TCGContext *s, CPUArchState *env,
+                                      uintptr_t pc)
+{
+    const TCGRestoreEntry *entry = restore_entry(s, pc);
+    if (entry->host_pc != pc || !entry->tb ||
+        (tb_cflags(entry->tb) & CF_INVALID)) {
+        return false;
+    }
+    restore_state_to_opc(env, entry->tb, entry->data);
+    return true;
+}
 
 /* translate-all.c */
 struct page_collection *page_collection_lock(struct uc_struct *uc, tb_page_addr_t start,

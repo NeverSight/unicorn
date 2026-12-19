@@ -275,12 +275,6 @@ static int encode_search(struct uc_struct *uc, TranslationBlock *tb, uint8_t *bl
     return p - block;
 }
 
-static inline TCGRestoreEntry *restore_entry(TCGContext *s, uintptr_t pc)
-{
-    return &s->restore_cache[((pc >> 2) ^ (pc >> 8)) &
-                             (TCG_RESTORE_CACHE_SIZE - 1)];
-}
-
 /* The cpu state corresponding to 'searched_pc' is restored.
  * When reset_icount is true, current TB will be interrupted and
  * icount should be recalculated.
@@ -360,18 +354,8 @@ bool cpu_restore_state(CPUState *cpu, uintptr_t host_pc, bool will_exit)
     check_offset = host_pc - (uintptr_t) uc->tcg_ctx->code_gen_buffer;
 
     if (check_offset < uc->tcg_ctx->code_gen_buffer_size) {
-        /* Memory callbacks repeat at the same host call sites. Bypass the
-         * tree lookup and SLEB walk, never the target-specific restore.
-         * Faults and restarts still need the precise instruction index. */
-        if (!will_exit) {
-            TCGRestoreEntry *entry = restore_entry(tcg_ctx, host_pc);
-            if (entry->host_pc == host_pc && entry->tb &&
-                !(tb_cflags(entry->tb) & CF_INVALID)) {
-                target_ulong data[TARGET_INSN_START_WORDS];
-                memcpy(data, entry->data, sizeof(data));
-                restore_state_to_opc(cpu->env_ptr, entry->tb, data);
-                return true;
-            }
+        if (!will_exit && restore_cached_opc(tcg_ctx, cpu->env_ptr, host_pc)) {
+            return true;
         }
         tb = tcg_tb_lookup(tcg_ctx, host_pc);
         if (tb) {

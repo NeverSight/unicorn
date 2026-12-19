@@ -39,7 +39,7 @@ typedef ram_addr_t tb_page_addr_t;
 
 void gen_intermediate_code(CPUState *cpu, TranslationBlock *tb, int max_insns);
 void restore_state_to_opc(CPUArchState *env, TranslationBlock *tb,
-                          target_ulong *data);
+                          const target_ulong *data);
 
 /**
  * cpu_restore_state:

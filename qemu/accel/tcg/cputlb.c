@@ -1556,7 +1556,9 @@ static inline bool notify_memory(uc_engine *uc, uc_hook_idx index,
             continue;
         }
         if (!*synced && !uc->skip_sync_pc_on_exit && retaddr) {
-            cpu_restore_state(uc->cpu, retaddr, false);
+            if (!restore_cached_opc(uc->tcg_ctx, uc->cpu->env_ptr, retaddr)) {
+                cpu_restore_state(uc->cpu, retaddr, false);
+            }
             *synced = true;
         }
         called = true;
@@ -1571,10 +1573,11 @@ static inline bool notify_memory(uc_engine *uc, uc_hook_idx index,
 
 /* A hook-only tag is a checked RAM translation. Keep permissions,
  * watchpoints, code traps, split accesses and devices on the slow path. */
-static inline bool observed_ram(const CPUTLBEntry *entry, target_ulong addr,
-                                size_t size, int access)
+static inline bool observed_ram(uc_engine *uc, const CPUTLBEntry *entry,
+                                target_ulong addr, size_t size, int access)
 {
     target_ulong tag = access == PAGE_READ ? entry->addr_read : entry->addr_write;
+    (void)uc; /* Targets with variable page sizes read the mask from uc. */
     return (entry->hook_slow & access) &&
            tag == ((addr & TARGET_PAGE_MASK) | TLB_FORCE_SLOW) &&
            (addr & ~TARGET_PAGE_MASK) <= TARGET_PAGE_SIZE - size;
@@ -1629,7 +1632,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     }
 
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
-    hooked_ram = !code_read && observed_ram(entry, addr, size, PAGE_READ);
+    hooked_ram = !code_read && observed_ram(uc, entry, addr, size, PAGE_READ);
     mr = hooked_ram ? NULL : uc->memory_mapping(uc, paddr);
 
     // memory might be still unmapped while reading or fetching
@@ -1732,7 +1735,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                                          paddr, size, 0, retaddr, &synced);
         if (read_hook_called) {
             entry = tlb_entry(env, mmu_idx, addr);
-            if (!observed_ram(entry, addr, size, PAGE_READ)) {
+            if (!observed_ram(uc, entry, addr, size, PAGE_READ)) {
                 index = tlb_index(env, mmu_idx, addr);
                 tlb_addr = entry->addr_read;
                 goto retry_read;
@@ -2483,7 +2486,8 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
         }
         paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
     }
-    if (!uc->snapshot_level && observed_ram(entry, addr, size, PAGE_WRITE)) {
+    if (!uc->snapshot_level &&
+        observed_ram(uc, entry, addr, size, PAGE_WRITE)) {
         haddr = (void *)((uintptr_t)addr + entry->addend);
         store_memop(haddr, val, op);
         goto store_done;

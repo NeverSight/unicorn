@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
 
 #include "qemu/osdep.h"
 #include "qemu/ctype.h"
@@ -162,7 +163,7 @@ static bool riscv_cpu_has_work(CPUState *cs)
 }
 
 void restore_state_to_opc(CPURISCVState *env, TranslationBlock *tb,
-                          target_ulong *data)
+                          const target_ulong *data)
 {
     env->pc = data[0];
 }
