@@ -270,6 +270,13 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
     struct hook *hook;
 
     tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, cf_mask);
+    if (!tb && (cf_mask & CF_UC_COUNT) && !(cf_mask & CF_COUNT_MASK)) {
+        size_t left = uc->emu_count - uc->emu_counter;
+        if (left < TCG_MAX_INSNS) {
+            tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags,
+                                      cf_mask | (uint32_t)left);
+        }
+    }
     if (tb == NULL) {
         mmap_lock();
         tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask);
@@ -296,7 +303,10 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
      * system emulation. So it's not safe to make a direct jump to a TB
      * spanning two pages because the mapping for the second page can change.
      */
-    if (tb->page_addr[1] != -1) {
+    /* Never chain to a budget tail. A future run could enter it with
+     * enough allowance for the entire block. */
+    if (tb->page_addr[1] != -1 ||
+        ((cf_mask & CF_UC_COUNT) && (tb_cflags(tb) & CF_COUNT_MASK))) {
         last_tb = NULL;
     }
     /* See if we can patch the calling TB. */

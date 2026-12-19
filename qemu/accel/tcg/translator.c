@@ -74,7 +74,10 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
      * Only hook this block if it is not broken from previous translation due to
      * full translation cache
      */
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc)) {
+    /* The x86 budget helper must reject an oversized block before a
+     * callback can see it. It delivers the accepted block itself. */
+    if (!(tb_cflags(tb) & CF_UC_COUNT) &&
+        HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc)) {
         ops->pc_sync(db, cpu);
         prev_op = tcg_last_op(tcg_ctx);
         block_hook = true;

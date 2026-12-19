@@ -1220,11 +1220,15 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
     uc->scalar_entry = (unobserved || cold_x86_trace(uc, begin, until)) &&
                        !uc->use_exits &&
                        !uc->snapshot_level && !uc->mapped_mmio_count;
-    /* A one-instruction x86 TB is already an exact budget boundary,
-     * even in the presence of observers. Keep an existing hook for
-     * nested runs and switches between step and longer counted runs. */
-    const bool bounded_step = x86 && count == 1;
-    if (count > 0 && uc->count_hook == 0 && !unobserved && !bounded_step) {
+    /* A one-instruction x86 TB is already an exact budget boundary.
+     * A block observer runs before any instruction, so it can also use
+     * block accounting. Keep instruction counting for callbacks that
+     * can interrupt a longer TB partway through. */
+    const bool block_budget = x86 &&
+        (count == 1 || (!uc->mapped_mmio_count &&
+                        uc->active_hook_entries ==
+                            uc->hooks_count[UC_HOOK_BLOCK_IDX]));
+    if (count > 0 && uc->count_hook == 0 && !block_budget) {
         uc_err err;
         // callback to count instructions must be run before everything else,
         // so instead of appending, we must insert the hook at the begin
@@ -1259,6 +1263,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 {
     uc_err err;
 
+    /* A nested start from a block observer must not replace the
+     * suspended run's budget. */
+    size_t saved_count = uc->emu_count;
+    size_t saved_counter = uc->emu_counter;
     // reset the counter
     uc->emu_counter = 0;
     uc->invalid_error = UC_ERR_OK;
@@ -1330,6 +1338,11 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     if (timeout) {
         // wait for the timer to finish
         qemu_thread_join(&uc->timer);
+    }
+
+    if (uc->nested_level && uc->arch == UC_ARCH_X86) {
+        uc->emu_count = saved_count;
+        uc->emu_counter = saved_counter;
     }
 
     // We may be in a nested uc_emu_start and thus clear invalid_error

@@ -1786,6 +1786,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     target_ulong virt_page2;
     tcg_insn_unit *gen_code_buf;
     int gen_code_size, search_size, max_insns;
+    unsigned budget_cap = 0;
 
     assert_memory_lock();
 #ifdef HAVE_PTHREAD_JIT_PROTECT
@@ -1813,6 +1814,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         size_t left = cpu->uc->emu_count - cpu->uc->emu_counter;
         if (left < max_insns) {
             max_insns = left;
+            budget_cap = left;
         }
     }
     if (cpu->singlestep_enabled) {
@@ -1848,6 +1850,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tcg_ctx->cpu = env_cpu(env);
     UC_TRACE_START(UC_TRACE_TB_TRANS);
     gen_intermediate_code(cpu, tb, max_insns);
+    /* Key a translation that reached the budget cap by its exact
+     * length. It must not split a later run's block or its callback. */
+    if (budget_cap && tb->icount == budget_cap) {
+        tb->cflags = (tb->cflags & ~CF_COUNT_MASK) | budget_cap;
+    }
     UC_TRACE_END(UC_TRACE_TB_TRANS, "[uc] translate tb 0x%" PRIx64 ": ", tb->pc);
     tcg_ctx->cpu = NULL;
 

@@ -38,6 +38,15 @@ void helper_x86_count_block(CPUX86State *env, void *opaque)
     size_t left = uc->emu_count - uc->emu_counter;
 
     if (likely(left >= tb->icount)) {
+        /* Do not charge the block if its observer stops or redirects
+         * execution. A shorter retry must report its own byte length. */
+        if (uc->hooks_count[UC_HOOK_BLOCK_IDX]) {
+            env->eip = tb->pc - tb->cs_base;
+            helper_uc_tracecode(tb->size, UC_HOOK_BLOCK_IDX, uc, tb->pc);
+            if (cpu_loop_exit_requested(uc->cpu)) {
+                helper_x86_check_stop(env);
+            }
+        }
         uc->emu_counter += tb->icount;
         return;
     }
