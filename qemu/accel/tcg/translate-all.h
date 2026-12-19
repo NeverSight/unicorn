@@ -26,7 +26,8 @@
 struct page_collection *page_collection_lock(struct uc_struct *uc, tb_page_addr_t start,
                                              tb_page_addr_t end);
 void page_collection_unlock(struct page_collection *set);
-void tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
+/* False only if the page has no translated code to protect. */
+bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
                                   tb_page_addr_t start, int len,
                                   uintptr_t retaddr);
 void tb_invalidate_phys_page_range(struct uc_struct *uc, tb_page_addr_t start, tb_page_addr_t end);

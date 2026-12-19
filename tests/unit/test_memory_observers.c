@@ -1,0 +1,171 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Data hooks must match the current physical page even for cached code.
+ */
+#include "unicorn_test.h"
+
+enum { Code = 0x1000, Data = 0x4000, Alias = 0x8000, Page = 0x1000 };
+
+struct events {
+    uint64_t watched;
+    unsigned reads, writes, read_after, write_after;
+    uint32_t loaded, stored;
+};
+
+static void observe(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
+                    int64_t value, void *opaque)
+{
+    struct events *e = opaque;
+    uint64_t pc = 0;
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &pc));
+    TEST_CHECK(address == e->watched);
+    TEST_CHECK(size == 4);
+    switch (type) {
+    case UC_MEM_READ:
+        TEST_CHECK(pc == Code);
+        e->reads++;
+        break;
+    case UC_MEM_READ_AFTER:
+        TEST_CHECK(pc == Code);
+        e->read_after++;
+        e->loaded = (uint32_t)value;
+        break;
+    case UC_MEM_WRITE:
+        TEST_CHECK(pc == Code + 4);
+        e->writes++;
+        break;
+    case UC_MEM_WRITE_AFTER:
+        TEST_CHECK(pc == Code + 4);
+        e->write_after++;
+        e->stored = (uint32_t)value;
+        break;
+    default:
+        TEST_CHECK(false);
+    }
+}
+
+static bool alias_page(uc_engine *uc, uint64_t page, uc_mem_type type,
+                       uc_tlb_entry *entry, void *opaque)
+{
+    if (page == Alias || page == Alias + Page) {
+        ++*(unsigned *)opaque;
+    }
+    entry->paddr = page >= Alias ? page - Alias + Data : page;
+    entry->perms = UC_PROT_ALL;
+    return true;
+}
+
+static void run_cached_access(unsigned offset, bool alias, int hooks)
+{
+    /* mov eax,[rdi] / inc eax / mov [rdi],eax / jmp over int3.
+     * Keep the exit separate so exit invalidation leaves the body cached. */
+    static const uint8_t code[] = {0x8b, 0x07, 0xff, 0xc0, 0x89,
+                                   0x07, 0xeb, 0x01, 0xcc};
+    uc_engine *uc;
+    uc_hook mapping, observer;
+    struct events e = {0};
+    uint64_t ptr = (alias ? Alias : Data) + offset;
+    uint32_t actual = 0;
+    unsigned fills = 0;
+    e.watched = Data + offset;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    if (alias) {
+        OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+        OK(uc_hook_add(uc, &mapping, UC_HOOK_TLB_FILL, alias_page, &fills, 1,
+                       0));
+    }
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    if (alias) {
+        /* Displace the data translation into the victim cache. */
+        uint64_t phys;
+        OK(uc_vmem_translate(uc, Alias + 0x100000, UC_PROT_READ, &phys));
+    }
+    unsigned warm_fills = fills;
+    OK(uc_hook_add(uc, &observer, hooks, observe, &e, e.watched, e.watched));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    OK(uc_hook_del(uc, observer));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(fills == warm_fills);
+    TEST_CHECK(e.reads == !!(hooks & UC_HOOK_MEM_READ));
+    TEST_CHECK(e.writes == !!(hooks & UC_HOOK_MEM_WRITE));
+    TEST_CHECK(e.read_after == !!(hooks & UC_HOOK_MEM_READ_AFTER));
+    TEST_CHECK(e.write_after == !!(hooks & UC_HOOK_MEM_WRITE_AFTER));
+    if (hooks & UC_HOOK_MEM_READ_AFTER)
+        TEST_CHECK(e.loaded == 1);
+    if (hooks & UC_HOOK_MEM_WRITE_AFTER)
+        TEST_CHECK(e.stored == 2);
+    OK(uc_mem_read(uc, e.watched, &actual, sizeof(actual)));
+    TEST_CHECK(LEINT32(actual) == 3);
+    OK(uc_close(uc));
+}
+
+static void test_cached_data_hooks(void)
+{
+    const int types[] = {UC_HOOK_MEM_READ, UC_HOOK_MEM_READ_AFTER,
+                         UC_HOOK_MEM_WRITE, UC_HOOK_MEM_WRITE_AFTER,
+                         UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE |
+                             UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE_AFTER};
+    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+        run_cached_access(0, false, types[i]);
+        run_cached_access(0x1a1, false, types[i]);
+        run_cached_access(Page - 4, true, types[i]);
+        run_cached_access(Page - 1, true, types[i]);
+    }
+}
+
+/* A writable virtual alias can already be in the TLB when the executable
+ * mapping of the same RAM page gets its first translated block. */
+static bool split_permissions(uc_engine *uc, uint64_t page, uc_mem_type type,
+                              uc_tlb_entry *entry, void *opaque)
+{
+    unsigned *fills = opaque;
+    if (page == Alias) {
+        ++*fills;
+        entry->paddr = Data;
+        entry->perms = UC_PROT_READ | UC_PROT_WRITE;
+    } else {
+        entry->paddr = page;
+        entry->perms = UC_PROT_READ | UC_PROT_EXEC;
+    }
+    return true;
+}
+
+static void test_writable_alias(void)
+{
+    /* mov [rdi],eax / jmp over int3 */
+    static const uint8_t writer[] = {0x89, 0x07, 0xeb, 1, 0xcc};
+    /* mov eax,imm32 / jmp over int3 */
+    static const uint8_t target[] = {0xb8, 0, 0, 0, 0, 0xeb, 1, 0xcc};
+    uc_engine *uc;
+    uc_hook mapping;
+    uint64_t ptr = Alias + 0x101;
+    unsigned fills = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+    OK(uc_hook_add(uc, &mapping, UC_HOOK_TLB_FILL, split_permissions, &fills, 1,
+                   0));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, writer, sizeof(writer)));
+    OK(uc_mem_write(uc, Data + 0x100, target, sizeof(target)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    for (uint32_t expected = 1; expected <= 4; ++expected) {
+        uint32_t value = 0;
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &expected));
+        OK(uc_emu_start(uc, Code, Code + sizeof(writer), 0, 0));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
+        OK(uc_emu_start(uc, Data + 0x100, Data + 0x100 + sizeof(target), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+        TEST_CHECK(value == expected);
+        TEST_MSG("expected %u, got %u", expected, value);
+    }
+    TEST_CHECK(fills == 1);
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"cached_data_hooks", test_cached_data_hooks},
+             {"writable_alias", test_writable_alias},
+             {NULL, NULL}};

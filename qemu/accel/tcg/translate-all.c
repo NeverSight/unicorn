@@ -2,6 +2,7 @@
  *  Host code generation
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-19: protect translated RAM pages.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1838,12 +1839,6 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         phys_page2 = get_page_addr_code(env, virt_page2);
     }
 
-    /* Undoes tlb_set_dirty in notdirty_write. */
-    if (!uc_mem_hook_installed(cpu->uc, tb->pc)) {
-        tlb_reset_dirty_by_vaddr(cpu, pc & TARGET_PAGE_MASK,
-                                (pc & ~TARGET_PAGE_MASK) + tb->size);
-    }
-
     /*
      * No explicit memory barrier is required -- tb_link_page() makes the
      * TB visible in a consistent state.
@@ -2016,7 +2011,7 @@ void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t
  *
  * Call with all @pages in the range [@start, @start + len[ locked.
  */
-void tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
+bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
                                   tb_page_addr_t start, int len,
                                   uintptr_t retaddr)
 {
@@ -2025,8 +2020,8 @@ void tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *
     assert_memory_lock();
 
     p = page_find(uc, start >> TARGET_PAGE_BITS);
-    if (!p) {
-        return;
+    if (!p || !p->first_tb) {
+        return false;
     }
 
     assert_page_locked(p);
@@ -2048,6 +2043,7 @@ void tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *
         tb_invalidate_phys_page_range__locked(uc, pages, p, start, start + len,
                                               retaddr);
     }
+    return true;
 }
 
 /* user-mode: call with mmap_lock held */

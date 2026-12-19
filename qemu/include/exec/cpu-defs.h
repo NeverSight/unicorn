@@ -116,6 +116,9 @@ typedef struct CPUTLBEntry {
             /* Addend to virtual address to get host address.  IO accesses
                use the corresponding iotlb value.  */
             uintptr_t addend;
+            /* PAGE_READ/WRITE bits for TLB_FORCE_SLOW added by observers,
+             * independent of permissions and code write protection. */
+            uint8_t hook_slow;
         };
         /* padding to get a power of two size */
         uint8_t dummy[1 << CPU_TLB_ENTRY_BITS];

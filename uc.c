@@ -1924,6 +1924,14 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
     return UC_ERR_OK;
 }
 
+static void refresh_memory_hooks(uc_engine *uc, int type)
+{
+    if (type & (UC_HOOK_MEM_READ | UC_HOOK_MEM_READ_AFTER |
+                UC_HOOK_MEM_WRITE | UC_HOOK_MEM_WRITE_AFTER)) {
+        uc->refresh_tlb_hooks(uc);
+    }
+}
+
 UNICORN_EXPORT
 uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
                    void *user_data, uint64_t begin, uint64_t end, ...)
@@ -2046,6 +2054,8 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     // TODO: return an error?
     if (hook->refs == 0) {
         free(hook);
+    } else {
+        refresh_memory_hooks(uc, type);
     }
 
     restore_jit_state(uc);
@@ -2056,6 +2066,7 @@ UNICORN_EXPORT
 uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
 {
     int i;
+    int removed = 0;
     struct hook *hook = (struct hook *)hh;
 
     UC_INIT(uc);
@@ -2071,11 +2082,13 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
                                  uc);
             g_hash_table_remove_all(hook->hooked_regions);
             hook->to_delete = true;
+            removed = hook->type;
             uc->hooks_count[i]--;
             hook_append(&uc->hooks_to_del, hook);
         }
     }
 
+    refresh_memory_hooks(uc, removed);
     restore_jit_state(uc);
     return UC_ERR_OK;
 }
