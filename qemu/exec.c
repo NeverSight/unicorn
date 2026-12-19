@@ -2,6 +2,7 @@
  *  Virtual page mapping
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-19: external RAM aliases.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1049,6 +1050,30 @@ size_t qemu_ram_pagesize(RAMBlock *rb)
     return rb->page_size;
 }
 
+/* External mappings can share any subrange, including at different
+ * offsets within their guest pages. Keep ordinary RAM off this path. */
+static void update_host_aliases(struct uc_struct *uc, RAMBlock *block, bool add)
+{
+    RAMBlock *other;
+    uintptr_t start = (uintptr_t)block->host;
+
+    RAMBLOCK_FOREACH(other) {
+        uintptr_t base = (uintptr_t)other->host;
+        if (other == block || !(other->flags & RAM_PREALLOC) ||
+            (start - base >= other->used_length &&
+             base - start >= block->used_length)) {
+            continue;
+        }
+        if (add) {
+            ++other->host_aliases;
+            ++block->host_aliases;
+        } else {
+            assert(other->host_aliases);
+            --other->host_aliases;
+        }
+    }
+}
+
 static void ram_block_add(struct uc_struct *uc, RAMBlock *new_block)
 {
     RAMBlock *block;
@@ -1140,6 +1165,9 @@ RAMBlock *qemu_ram_alloc_from_ptr(struct uc_struct *uc, ram_addr_t size, void *h
         return NULL;
     }
 
+    if (host) {
+        update_host_aliases(uc, new_block, true);
+    }
     return new_block;
 }
 
@@ -1169,6 +1197,9 @@ void qemu_ram_free(struct uc_struct *uc, RAMBlock *block)
     //    ram_block_notify_remove(block->host, block->max_length);
     //}
 
+    if (block->host_aliases) {
+        update_host_aliases(uc, block, false);
+    }
     QLIST_REMOVE_RCU(block, next);
     uc->ram_list.mru_block = NULL;
     uc->ram_list.freed = true;

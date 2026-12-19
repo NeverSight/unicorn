@@ -166,6 +166,94 @@ static void test_writable_alias(void)
     OK(uc_close(uc));
 }
 
+/* Two guest physical mappings can share the same external RAM. Prime
+ * both translations, then change code through the writable mapping. */
+static void external_alias(bool late, unsigned skew)
+{
+    static const uint8_t writer[] = {0x89, 0x07, 0xeb, 1, 0xcc};
+    static const uint8_t target[] = {0xb8, 0, 0, 0, 0, 0xeb, 1, 0xcc};
+    uint8_t storage[2 * Page + 8] = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    struct events events = {0};
+    uint64_t pc = Data + 0x100;
+    uint64_t ptr = Alias + 0x101 - skew;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map_ptr(uc, Data, Page, UC_PROT_READ | UC_PROT_EXEC, storage));
+    OK(uc_mem_write(uc, Code, writer, sizeof(writer)));
+    OK(uc_mem_write(uc, pc, target, sizeof(target)));
+    /* Keep the target on the translator to detect stale code immediately. */
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, observe, &events, Data, Data));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    if (late) {
+        OK(uc_emu_start(uc, pc, pc + sizeof(target), 0, 0));
+    }
+    OK(uc_mem_map_ptr(uc, Alias, Page, UC_PROT_READ | UC_PROT_WRITE,
+                      storage + skew));
+    for (uint32_t expected = 1; expected < 5; ++expected) {
+        uint32_t value = 0;
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &expected));
+        OK(uc_emu_start(uc, Code, Code + sizeof(writer), 0, 0));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
+        OK(uc_emu_start(uc, pc, pc + sizeof(target), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+        TEST_CHECK(value == expected);
+        TEST_MSG("late %d, offset %u, expected %u, got %u", late, skew,
+                 expected, value);
+    }
+    OK(uc_close(uc));
+}
+
+/* An aligned word in the writer can cross a page or a code bitmap word
+ * in the other mapping. Repeated unrelated writes exercise bitmap lookup. */
+static void external_alias_boundary(unsigned offset)
+{
+    static const uint8_t writer[] = {0x89, 0x07, 0xeb, 1, 0xcc};
+    static const uint8_t target[] = {0xb8, 1, 0, 0, 0, 0xeb, 1, 0xcc};
+    uint8_t storage[2 * Page + 3] = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    struct events events = {0};
+    uint64_t pc = Data + Page + offset;
+    uint64_t ptr = Alias + Page + 128;
+    uint32_t value = 0x0037b800;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map_ptr(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_EXEC,
+                      storage));
+    OK(uc_mem_map_ptr(uc, Alias, 2 * Page, UC_PROT_READ | UC_PROT_WRITE,
+                      storage + 3));
+    OK(uc_mem_write(uc, Code, writer, sizeof(writer)));
+    OK(uc_mem_write(uc, pc, target, sizeof(target)));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, observe, &events, Data, Data));
+    OK(uc_emu_start(uc, pc, pc + sizeof(target), 0, 0));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
+    for (unsigned i = 0; i < 32; ++i)
+        OK(uc_emu_start(uc, Code, Code + sizeof(writer), 0, 0));
+    ptr = Alias + Page + offset - 4;
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    OK(uc_emu_start(uc, Code, Code + sizeof(writer), 0, 0));
+    OK(uc_emu_start(uc, pc, pc + sizeof(target), 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+    TEST_CHECK(value == 0x37);
+    OK(uc_mem_unmap(uc, Alias, 2 * Page));
+    OK(uc_close(uc));
+}
+
+static void test_external_alias(void)
+{
+    external_alias(false, 0);
+    external_alias(false, 1);
+    external_alias(true, 0);
+    external_alias(true, 1);
+    external_alias_boundary(0);
+    external_alias_boundary(64);
+}
+
 struct observed_loop {
     uint64_t pc;
     uint32_t left;
@@ -220,4 +308,5 @@ static void test_access_state_after_flush(void)
 TEST_LIST = {{"access_state_after_flush", test_access_state_after_flush},
              {"cached_data_hooks", test_cached_data_hooks},
              {"writable_alias", test_writable_alias},
+             {"external_alias", test_external_alias},
              {NULL, NULL}};

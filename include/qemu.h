@@ -1,6 +1,8 @@
 /* By Dang Hoang Vu <dang.hvu -at- gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
+/* Modified by NeverD contributors, 2026-12-19: track external RAM aliases. */
+
 #ifndef UC_QEMU_H
 #define UC_QEMU_H
 
@@ -27,6 +29,7 @@ struct RAMBlock {
     ram_addr_t used_length;
     ram_addr_t max_length;
     uint32_t flags;
+    unsigned host_aliases;
     /* RCU-enabled, writes protected by the ramlist lock */
     QLIST_ENTRY(RAMBlock) next;
     size_t page_size;

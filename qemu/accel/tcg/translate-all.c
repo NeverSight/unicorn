@@ -2101,12 +2101,10 @@ bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *
         build_page_bitmap(uc, p);
     }
     if (p->code_bitmap) {
-        unsigned int nr;
-        unsigned long b;
-
-        nr = start & ~TARGET_PAGE_MASK;
-        b = p->code_bitmap[BIT_WORD(nr)] >> (nr & (BITS_PER_LONG - 1));
-        if (b & ((1 << len) - 1)) {
+        unsigned nr = start & ~TARGET_PAGE_MASK;
+        /* Aliased host buffers need not have the same alignment. Check
+         * all affected bytes even when they span two bitmap words. */
+        if (find_next_bit(p->code_bitmap, nr + len, nr) < nr + len) {
             goto do_invalidate;
         }
     } else {

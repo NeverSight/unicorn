@@ -26,6 +26,7 @@
 #include "exec/cputlb.h"
 #include "exec/memory-internal.h"
 #include "exec/ram_addr.h"
+#include "exec/ramlist.h"
 #include "tcg/tcg.h"
 #include "exec/helper-proto.h"
 #include "qemu/atomic.h"
@@ -724,7 +725,7 @@ static void tlb_reset_dirty_range_locked(struct uc_struct *uc, CPUTLBEntry *tlb_
 
     if (!(addr & (TLB_INVALID_MASK | TLB_MMIO | TLB_NOTDIRTY))) {
         uintptr_t host = (uintptr_t)(addr & TARGET_PAGE_MASK) + tlb_entry->addend;
-        if (host - start < length) {
+        if (host - start < length || start - host < TARGET_PAGE_SIZE) {
             tlb_entry->addr_write |= TLB_NOTDIRTY;
         }
     }
@@ -861,6 +862,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
             if (section->readonly) {
                 write_address |= TLB_FORCE_SLOW;
             } else if (((section->mr->perms & UC_PROT_EXEC) ||
+                        section->mr->ram_block->host_aliases ||
                         section->mr->priority < cpu->uc->snapshot_level) &&
                        cpu_physical_memory_is_clean(iotlb)) {
                 write_address |= TLB_NOTDIRTY;
@@ -981,18 +983,6 @@ void tlb_set_page(CPUState *cpu, target_ulong vaddr,
 {
     tlb_set_page_with_attrs(cpu, vaddr, paddr, MEMTXATTRS_UNSPECIFIED,
                             prot, mmu_idx, size);
-}
-
-static inline ram_addr_t qemu_ram_addr_from_host_nofail(struct uc_struct *uc, void *ptr)
-{
-    ram_addr_t ram_addr;
-
-    ram_addr = qemu_ram_addr_from_host(uc, ptr);
-    if (ram_addr == RAM_ADDR_INVALID) {
-        // error_report("Bad ram pointer %p", ptr);
-        abort();
-    }
-    return ram_addr;
 }
 
 /*
@@ -1180,12 +1170,52 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
     if (hostp) {
         *hostp = p;
     }
-    return qemu_ram_addr_from_host_nofail(env->uc, p);
+    /* The IOTLB identifies this mapping even when two physical pages
+     * share a host pointer. Reverse lookup by pointer is ambiguous. */
+    return env_tlb(env)->d[mmu_idx].iotlb[index].addr + addr;
 }
 
 tb_page_addr_t get_page_addr_code(CPUArchState *env, target_ulong addr)
 {
     return get_page_addr_code_hostp(env, addr, NULL);
+}
+
+static bool invalidate_ram_write(struct uc_struct *uc, ram_addr_t addr,
+                                 unsigned size, uintptr_t retaddr)
+{
+    struct page_collection *pages = page_collection_lock(uc, addr, addr + size);
+    bool has_code = tb_invalidate_phys_page_fast(uc, pages, addr, size, retaddr);
+    page_collection_unlock(pages);
+    return has_code;
+}
+
+/* Only aliased external RAM needs this walk. A naturally aligned store can
+ * straddle two executable pages in another mapping of the same bytes. */
+static void invalidate_host_aliases(struct uc_struct *uc, RAMBlock *source,
+                                    uintptr_t host, unsigned size,
+                                    uintptr_t retaddr)
+{
+    RAMBlock *other;
+
+    RAMBLOCK_FOREACH(other) {
+        uintptr_t base = (uintptr_t)other->host;
+        if (other == source || !(other->flags & RAM_PREALLOC) ||
+            !(other->mr->perms & UC_PROT_EXEC) ||
+            (host - base >= other->used_length && base - host >= size)) {
+            continue;
+        }
+        uintptr_t first = MAX(base, host);
+        ram_addr_t offset = first - base;
+        unsigned left = MIN(size - (first - host), other->used_length - offset);
+        ram_addr_t addr = other->offset + offset;
+        while (left) {
+            unsigned remaining = TARGET_PAGE_SIZE - (addr & ~TARGET_PAGE_MASK);
+            unsigned chunk = MIN(left, remaining);
+            invalidate_ram_write(uc, addr, chunk, retaddr);
+            addr += chunk;
+            left -= chunk;
+        }
+    }
 }
 
 static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
@@ -1199,15 +1229,17 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     hwaddr paddr = tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK);
     MemoryRegion *mr = cpu->uc->memory_mapping(cpu->uc, paddr);
 
-    if (mr && (mr->perms & UC_PROT_EXEC)) {
-        struct page_collection *pages =
-            page_collection_lock(cpu->uc, ram_addr, ram_addr + size);
-        bool has_code = tb_invalidate_phys_page_fast(cpu->uc, pages, ram_addr,
-                                                     size, retaddr);
-        page_collection_unlock(pages);
-        if (has_code) {
-            return;
-        }
+    bool has_code = mr && (mr->perms & UC_PROT_EXEC) &&
+                    invalidate_ram_write(cpu->uc, ram_addr, size, retaddr);
+    if (mr && mr->ram_block && mr->ram_block->host_aliases) {
+        invalidate_host_aliases(cpu->uc, mr->ram_block,
+                                (uintptr_t)mem_vaddr + tlbe->addend,
+                                size, retaddr);
+        /* Other bytes on this page can alias a different code page. */
+        return;
+    }
+    if (has_code) {
+        return;
     }
 
     /* Only this translation was checked. Other MMU modes can map this
