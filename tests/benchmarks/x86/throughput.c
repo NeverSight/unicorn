@@ -68,6 +68,10 @@ enum workload {
     cold_alu,
     short_alu,
     step_alu,
+    pointer_ring,
+    signed_branch,
+    cold_observed_alu,
+    short_observed_alu,
     workload_count
 };
 
@@ -81,19 +85,20 @@ static const char *const names[] = {
     "pointer-chase", "block-traced", "observed-memory", "cold-traced",
     "cold-observed", "ascending", "short-observed", "cold-jumps",
     "cold-hook", "short-hook", "short-traced", "slice-stop",
-    "array-sum", "array-update", "cold-alu", "short-alu", "step-alu"};
+    "array-sum", "array-update", "cold-alu", "short-alu", "step-alu",
+    "pointer-ring", "signed-branch", "cold-observed-alu", "short-observed-alu"};
 
 static bool repeated_start(enum workload w)
 {
     return w == short_program || w == short_memory || w == short_observed ||
            w == short_hook || w == short_traced || w == slice_stop ||
-           w == short_alu;
+           w == short_alu || w == short_observed_alu;
 }
 
 static bool combined_hooks(enum workload w)
 {
     return w == observed_memory || w == cold_observed || w == short_observed ||
-           w == slice_stop;
+           w == slice_stop || w == cold_observed_alu || w == short_observed_alu;
 }
 
 static void check(uc_err err)
@@ -230,6 +235,10 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
      */
     static const uint8_t branch[] = {0xa8, 4, 0x74, 2,    0x01, 0xd0, 0xc1,
                                      0xc0, 5, 0x31, 0xd0, 0x83, 0xc2, 3};
+    /* cmp eax,edx / jge skip / add eax,edx / rol eax,5 / xor eax,edx /
+     * add edx,3 */
+    static const uint8_t compare[] = {0x39, 0xd0, 0x7d, 2,    0x01, 0xd0, 0xc1,
+                                      0xc0, 5,    0x31, 0xd0, 0x83, 0xc2, 3};
     /* add eax,ebx / xor eax,edx / add edx,3 / inc ebx / cmp ebx,ecx */
     static const uint8_t ascend[] = {1, 0xd8, 0x31, 0xd0, 0x83, 0xc2,
                                      3, 0xff, 0xc3, 0x39, 0xcb};
@@ -255,26 +264,31 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     /* mov ebx,[edi+ebx*4] / add edx,ebx / xor eax,edx / rol eax,3 */
     static const uint8_t chase[] = {0x8b, 0x1c, 0x9f, 0x01, 0xda,
                                     0x31, 0xd0, 0xc1, 0xc0, 3};
+    /* mov edi,[edi] / add edx,edi / xor eax,edx / rol eax,3 */
+    static const uint8_t ring[] = {0x8b, 0x3f, 1, 0xfa, 0x31, 0xd0, 0xc1, 0xc0, 3};
     /* call sub / add edx,3 / dec ecx / jnz start / jmp end /
      * sub: push edx / add eax,edx / pop edx / ret */
     static const uint8_t call_loop[] = {
         0xe8, 9,    0,    0, 0,    0x83, 0xc2, 3,    0xff, 0xc9,
         0x75, 0xf4, 0xeb, 5, 0x52, 0x01, 0xd0, 0x5a, 0xc3};
-    bool alu = w == cold_alu || w == short_alu || w == step_alu;
+    bool alu = w == cold_alu || w == short_alu || w == step_alu ||
+               w == cold_observed_alu || w == short_observed_alu;
     bool memory = w == memory_loop || w == wide_memory || w == cold_memory ||
                   w == distant_hook || w == local_hook || w == step_memory ||
                   w == short_memory || w == short_hook || w == cold_hook ||
-                  combined_hooks(w);
+                  (combined_hooks(w) && !alu);
     bool repeated = repeated_start(w);
     bool forward_jumps = w == cold_branches || w == cold_jumps;
     const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
     uint32_t words[stream_words] = {17};
     p->expected[0] = 17;
-    if (w == pointer_chase || w == array_sum) {
+    if (w == pointer_chase || w == array_sum || w == pointer_ring) {
         /* A full-period permutation. Every load supplies the next index. */
         for (unsigned i = 0; i < stream_words; ++i) {
             words[i] = (5 * i + 137) % stream_words;
-            put_le(p->expected + 4 * i, words[i], 4);
+            uint32_t next = w == pointer_ring ? data_base + 4 * words[i]
+                                               : words[i];
+            put_le(p->expected + 4 * i, next, 4);
         }
     } else if (w == byte_table) {
         for (unsigned i = 0; i < data_size; ++i) {
@@ -289,6 +303,12 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             if (w == mixed || w == cold_mixed) {
                 body = arithmetic;
                 size = sizeof(arithmetic);
+            } else if (w == pointer_ring) {
+                body = ring;
+                size = sizeof(ring);
+            } else if (w == signed_branch) {
+                body = compare;
+                size = sizeof(compare);
             } else if (w == pointer_chase) {
                 body = chase;
                 size = sizeof(chase);
@@ -338,9 +358,11 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             p->d = (p->d >> 1) ^ p->a;
             p->instructions += cold ? 4 : 6;
             continue;
-        } else if (w == pointer_chase) {
+        } else if (w == pointer_chase || w == pointer_ring) {
             p->index = words[p->index];
-            p->d = (uint32_t)(p->d + p->index);
+            uint32_t next = w == pointer_ring ? data_base + 4 * p->index
+                                               : p->index;
+            p->d = (uint32_t)(p->d + next);
             uint32_t value = (uint32_t)(p->a ^ p->d);
             p->a = (value << 3) | (value >> 29);
             p->instructions += 6;
@@ -368,8 +390,10 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         } else if (w == stream) {
             p->a = words[i % stream_words] += (uint32_t)p->d;
             p->instructions += 8;
-        } else if (w == conditional) {
-            if (p->a & 4) {
+        } else if (w == conditional || w == signed_branch) {
+            bool less = ((uint32_t)p->a ^ 0x80000000u) <
+                        ((uint32_t)p->d ^ 0x80000000u);
+            if (w == signed_branch ? less : (p->a & 4) != 0) {
                 p->a = (p->a + p->d) & mask;
                 p->instructions++;
             }
@@ -507,7 +531,7 @@ static void run(uc_mode mode, enum workload w)
     const bool cold = w == cold_linear || w == cold_branches ||
                       w == cold_memory || w == cold_mixed ||
                       w == cold_traced || w == cold_observed || w == cold_jumps ||
-                      w == cold_hook || w == cold_alu;
+                      w == cold_hook || w == cold_alu || w == cold_observed_alu;
     const bool observe_all = combined_hooks(w);
     const bool trace_code = w == traced || w == cold_traced || w == cold_jumps ||
                             w == short_traced;
@@ -544,7 +568,6 @@ static void run(uc_mode mode, enum workload w)
                      UC_PROT_ALL));
     check(uc_mem_write(uc, code_base, p.code, p.length));
     check(uc_mem_map(uc, data_base, data_size, UC_PROT_READ | UC_PROT_WRITE));
-    write_reg(uc, UC_X86_REG_EDI, data_base, false);
     if (w == distant_hook || w == local_hook || w == cold_hook ||
         w == short_hook) {
         uint64_t watched = data_base + (w == distant_hook ? page_size : 0);
@@ -577,7 +600,9 @@ static void run(uc_mode mode, enum workload w)
         write_reg(uc, UC_X86_REG_EBX, 0, false);
         write_reg(uc, UC_X86_REG_ECX, remaining, false);
         write_reg(uc, sp_reg, stack_top, long_mode);
-        if (w == byte_table || w == pointer_chase || w == array_sum) {
+        write_reg(uc, UC_X86_REG_EDI, data_base, false);
+        if (w == byte_table || w == pointer_chase || w == array_sum ||
+            w == pointer_ring) {
             memcpy(data, p.expected, sizeof(data));
         } else {
             put_le(data, w == wide_memory ? a : 17, 8);
@@ -617,12 +642,14 @@ static void run(uc_mode mode, enum workload w)
                                 : 0);
     verify("ecx", read_reg(uc, UC_X86_REG_ECX, false),
            cold || repeated || w == ascending ? loops : 0);
+    verify("edi", read_reg(uc, UC_X86_REG_EDI, false),
+           w == pointer_ring ? data_base + 4 * p.index : data_base);
     verify("sp", read_reg(uc, sp_reg, long_mode), stack_top);
     uint32_t flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
     if (!cold && !repeated) {
         /* CMP ends with equality. DEC preserves the preceding carry, which
          * is clear except for the final ROL in the dependent load loop. */
-        unsigned carry = w == pointer_chase ? p.a & 1 : 0;
+        unsigned carry = w == pointer_chase || w == pointer_ring ? p.a & 1 : 0;
         verify("status", flags & 0x8d5, 0x44 | carry);
     } else {
         /* Cold and short programs finish with ADD EDX,3 or XOR EDX,EAX.
@@ -648,7 +675,9 @@ static void run(uc_mode mode, enum workload w)
                w == local_hook || w == cold_hook || w == short_hook ? 2 * loops :
                w == block_traced ? loops : 0);
     }
-    verify("reads", reads, observe_all ? loops : 0);
+    unsigned reads_per_group = w == cold_observed_alu || w == short_observed_alu
+                                   ? 2 : observe_all ? 1 : 0;
+    verify("reads", reads, loops * reads_per_group);
     verify("writes", writes, observe_all ? loops : 0);
     verify("faults", faults, 0);
     check(uc_close(uc));
