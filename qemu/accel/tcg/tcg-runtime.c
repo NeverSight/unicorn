@@ -177,11 +177,10 @@ void HELPER(exit_atomic)(CPUArchState *env)
     cpu_loop_exit_atomic(env_cpu(env), GETPC());
 }
 
-void HELPER(check_exit_request)(void *p, target_ulong pc,
-                                uint32_t check_exit_address,
-                                uint32_t in_delay_slot) {
-    uc_engine *uc = p;
-
+static inline void check_run_exit(uc_engine *uc, target_ulong pc,
+                                  bool check_exit_address, bool in_delay_slot,
+                                  uintptr_t retaddr)
+{
     /*
      * Exit addresses are run-specific while translated blocks are cached.
      * Check at execution time so a block chained during an earlier run cannot
@@ -195,11 +194,8 @@ void HELPER(check_exit_request)(void *p, target_ulong pc,
     }
 
     if (cpu_loop_exit_requested(uc->cpu) && !in_delay_slot) {
-        // There are stil something we have to before exiting to be compatible with previous behaviors
-
-        // from cpu_tb_exec
         if (uc->nested_level == 1) {
-            // Only unlock (allow writing to JIT area) if we are the outmost uc_emu_start
+            /* Only the outermost run owns the executable buffer. */
             tb_exec_unlock(uc);
         }
         uc->cpu->tcg_exit_req = 0;
@@ -208,7 +204,28 @@ void HELPER(check_exit_request)(void *p, target_ulong pc,
             uc->skip_sync_pc_on_exit = false;
             cpu_loop_exit(uc->cpu);
         } else {
-            cpu_loop_exit_restore(uc->cpu, GETPC());
+            cpu_loop_exit_restore(uc->cpu, retaddr);
         }
     }
 }
+
+void HELPER(check_exit_request)(void *p, target_ulong pc,
+                                uint32_t check_exit_address,
+                                uint32_t in_delay_slot)
+{
+    check_run_exit(p, pc, check_exit_address, in_delay_slot, GETPC());
+}
+
+#ifdef TARGET_I386
+/* Split the two common checks so the backend can guard the calls without
+ * decoding argument values or changing the register allocator's barriers. */
+void HELPER(x86_check_entry)(void *p, target_ulong pc)
+{
+    check_run_exit(p, pc, true, false, GETPC());
+}
+
+void HELPER(x86_check_stop)(CPUArchState *env)
+{
+    check_run_exit(env->uc, 0, false, false, GETPC());
+}
+#endif

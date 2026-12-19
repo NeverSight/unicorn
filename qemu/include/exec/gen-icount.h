@@ -34,6 +34,9 @@ static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
 {
     TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
     TCGv pc = tcg_const_tl(tcg_ctx, tb->pc);
+#ifdef TARGET_I386
+    gen_helper_x86_check_entry(tcg_ctx, puc, pc);
+#else
     TCGv_i32 check_exit_address = tcg_const_i32(tcg_ctx, 1);
     TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
     // Unicorn:
@@ -45,6 +48,7 @@ static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
     gen_helper_check_exit_request(tcg_ctx, puc, pc, check_exit_address, tmp);
     tcg_temp_free_i32(tcg_ctx, tmp);
     tcg_temp_free_i32(tcg_ctx, check_exit_address);
+#endif
     tcg_temp_free(tcg_ctx, pc);
     tcg_temp_free_ptr(tcg_ctx, puc);
 }

@@ -2,6 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: guard exit checks.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1626,8 +1627,55 @@ static void tcg_out_branch(TCGContext *s, int call, tcg_insn_unit *dest)
     }
 }
 
+#if defined(TARGET_I386) && TCG_TARGET_REG_BITS == 64
+/* Preserve the full TCG call boundary, including callback register writes.
+ * Only skip the call itself when neither stop condition can be true. */
+static void tcg_out_x86_exit_guard(TCGContext *s, tcg_insn_unit *dest,
+                                   bool entry)
+{
+    const int decr = (int)offsetof(ArchCPU, neg.icount_decr.u32) -
+                     (int)offsetof(ArchCPU, env);
+    TCGLabel *done = gen_new_label(s);
+
+    /* Match cpu_loop_exit_requested, including asynchronous cancellation. */
+    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, decr);
+    tcg_out8(s, 0);
+    if (entry) {
+        TCGLabel *slow = gen_new_label(s);
+        TCGReg uc = tcg_target_call_iarg_regs[0];
+        TCGReg pc = tcg_target_call_iarg_regs[1];
+        TCGReg level = tcg_target_call_iarg_regs[2];
+
+        /* Multiple exits need a tree lookup. Otherwise compare against
+         * exits[nested_level - 1] at run time, even on a direct chain. */
+        tcg_out_jxx(s, JCC_JS, slow, 1);
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, uc,
+                             offsetof(uc_engine, use_exits));
+        tcg_out8(s, 0);
+        tcg_out_jxx(s, JCC_JNE, slow, 1);
+        tcg_out_ld(s, TCG_TYPE_I32, level, uc, offsetof(uc_engine, nested_level));
+        tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv | P_REXW, pc, uc, level, 3,
+                                 offsetof(uc_engine, exits) - sizeof(uint64_t));
+        tcg_out_jxx(s, JCC_JNE, done, 1);
+        tcg_out_label(s, slow, s->code_ptr);
+    } else {
+        tcg_out_jxx(s, JCC_JNS, done, 1);
+    }
+    tcg_out_branch(s, 1, dest);
+    tcg_out_label(s, done, s->code_ptr);
+}
+#endif
+
 static inline void tcg_out_call(TCGContext *s, tcg_insn_unit *dest)
 {
+#if defined(TARGET_I386) && TCG_TARGET_REG_BITS == 64
+    if (dest == (tcg_insn_unit *)helper_x86_check_stop ||
+        dest == (tcg_insn_unit *)helper_x86_check_entry) {
+        tcg_out_x86_exit_guard(s, dest,
+                               dest == (tcg_insn_unit *)helper_x86_check_entry);
+        return;
+    }
+#endif
     tcg_out_branch(s, 1, dest);
 }
 
