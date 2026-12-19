@@ -7,7 +7,8 @@
 /* Lower typed operands with the ordinary backend encoders. No guest register
  * number is used as a host register, including for the stack and frame. */
 static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
-                            const TCGReg *regs, TCGReg dst, bool carry)
+                            const TCGReg *regs, TCGReg dst, bool carry,
+                            bool direct_index)
 {
     int w = op->wide ? P_REXW : 0;
     static const int arithmetic[] = {
@@ -29,8 +30,12 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
         int opc = op->op == SC_LOAD8 ? OPC_MOVZBL :
                   op->op == SC_LOAD16 ? OPC_MOVZWL :
                   op->op == SC_LOAD ? OPC_MOVL_GvEv | w : OPC_MOVL_EvGv | w;
-        tcg_out_modrm_sib_offset(s, opc, dst, TCG_REG_RAX,
-                                 op->indexed ? TCG_REG_RSI : -1, 0, 0);
+        int index = -1;
+        if (op->indexed) {
+            index = direct_index ? regs[op->index] : TCG_REG_RSI;
+        }
+        tcg_out_modrm_sib_offset(s, opc, dst, TCG_REG_RAX, index,
+                                 direct_index ? op->scale : 0, 0);
         return;
     }
     case SC_MOV:
@@ -126,7 +131,7 @@ static void tcg_out_loop_select(TCGContext *s, const X86ScalarLoop *loop,
     int update = branch->op == SC_JZ ? JCC_JNE : JCC_JE;
 
     tcg_out_mov(s, TCG_TYPE_I64, tmp, dst);
-    tcg_out_loop_op(s, op, regs, tmp, false);
+    tcg_out_loop_op(s, op, regs, tmp, false, false);
     if (test->op == SC_CMP) {
         if (test->immediate) {
             tgen_arithi(s, ARITH_CMP | w, lhs, test->value, 0);
@@ -308,6 +313,13 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     int addr_w = tb->flags & HF_CS64_MASK ? P_REXW : 0;
     if (mem && mem->indexed) {
         tcg_out_loop_bias(s, mem, addr_w);
+        if (addr_w) {
+            /* The checked offset and the host address use identical
+             * 64-bit arithmetic. Fold the invariant bias into the host
+             * base so the load need not wait for the guard's LEA. A
+             * 32-bit guest must retain the zero-extended checked offset. */
+            tgen_arithr(s, ARITH_ADD | P_REXW, TCG_REG_RAX, TCG_REG_R11);
+        }
     }
     if (loop.access & X86_LOOP_KEEP_CARRY) {
         tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_EDX, TCG_REG_EAX);
@@ -356,7 +368,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
             tcg_out_loop_packed(s, &loop.ops[i], vectors);
         } else {
             tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
-                            !recover && loop.carry == (int)i);
+                            !recover && loop.carry == (int)i, addr_w != 0);
         }
     }
     /* Leave the last trip to the normal TB. Poll at each back edge even

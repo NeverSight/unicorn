@@ -755,6 +755,36 @@ static void indexed_loop(bool wide)
     OK(uc_close(uc));
 }
 
+static void test_scaled_address_wrap(void)
+{
+    /* MOV EAX,[EDI+ESI*4+8] / ADD EDX,EAX / DEC ECX / JNZ.
+     * The top two index bits vanish in the guest address width. */
+    const uint8_t code[] = {0x8b, 0x44, 0xb7, 8, 1, 0xc2, 0xff, 0xc9, 0x75, 0xf6};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uint64_t index = (UINT64_C(1) << (m ? 62 : 30)) + (Data - 16) / 4;
+        uint32_t low = index, base = 8, word = LEINT32(17), count = 201;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_mem_write(uc, Data, &word, sizeof(word)));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &base));
+        if (m) {
+            OK(uc_reg_write(uc, UC_X86_REG_RSI, &index));
+        } else {
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &low));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 17 * count);
+        TEST_CHECK(read_reg(uc, m ? UC_X86_REG_RSI : UC_X86_REG_ESI, m) ==
+                   index);
+        OK(uc_close(uc));
+    }
+}
+
 static void test_dependent_loads(void)
 {
     /* mov ebx,[rdi+rbx*4] / add edx,ebx / dec ecx / jnz. The next
@@ -1349,6 +1379,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"loop_memory_guards", test_loop_memory_guards},
              {"indexed_loop", test_indexed_loop},
              {"dependent_loads", test_dependent_loads},
+             {"scaled_address_wrap", test_scaled_address_wrap},
              {"narrow_loads", test_narrow_loads},
              {"multiply_flags", test_multiply_flags},
              {"packed_loops", test_packed_loops},
