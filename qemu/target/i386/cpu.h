@@ -2373,6 +2373,7 @@ struct X86CPU {
     CPUNegativeOffsetState neg;
     CPUX86State env;
     X86StepEntry step_cache[X86_STEP_CACHE_SIZE];
+    X86ShortBlock short_block;
 
     uint64_t ucode_rev;
 

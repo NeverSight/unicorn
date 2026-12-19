@@ -130,9 +130,11 @@ static void differential(bool wide, bool loop)
     for (unsigned sample = 0; sample < 512; ++sample) {
         bool extended = sample >= 256;
         uint8_t code[512];
-        uint64_t start = loop ? Code : Code + Page - 1 - (sample % 32);
+        bool short_run = !loop && sample % 4 == 3;
+        uint64_t start = loop || short_run ? Code :
+                         Code + Page - 1 - (sample % 32);
         size_t n = 0;
-        unsigned length = 1 + sample % (loop ? 12 : 53);
+        unsigned length = 1 + sample % (loop || short_run ? 12 : 53);
         if (loop && (sample & 4)) {
             /* Select one register operation from varying flags. Exercise
              * near and short branches with the same fallthrough length. */
@@ -209,7 +211,7 @@ static void differential(bool wide, bool loop)
             }
         }
         uint32_t flags = (next_value(&seed) & 0x8d5) | 2;
-        size_t limit = loop              ? 0
+        size_t limit = loop || short_run ? 0
                        : sample % 3 == 0 ? 1
                        : sample % 3 == 1 ? length / 2
                                          : 0;
@@ -218,6 +220,11 @@ static void differential(bool wide, bool loop)
             OK(uc_ctl_flush_tb(cpu[i]));
             OK(uc_mem_write(cpu[i], start, code, n));
             OK(uc_emu_start(cpu[i], start, start + n, 0, limit));
+            if (short_run) {
+                /* Resident decode, then byte-validated reuse. */
+                OK(uc_emu_start(cpu[i], start, start + n, 0, 0));
+                OK(uc_emu_start(cpu[i], start, start + n, 0, 0));
+            }
         }
         for (unsigned r = 0; r < nr + 2; ++r) {
             int reg = r < nr ? regs[r] : r == nr ? pc : UC_X86_REG_EFLAGS;
@@ -396,6 +403,52 @@ static void test_step_code_changes(void)
                        ((uint64_t)i << 56));
         }
     }
+    OK(uc_close(uc));
+}
+
+static void test_resident_programs(void)
+{
+    /* Retain flags across API calls, change the last byte and alternate the
+     * end address. A rejected prefix must not execute twice on fallback. */
+    uint8_t code[] = {0x83, 0xc0, 0x01, 0xc1, 0xc0, 0x03, 0xff, 0xc2,
+                      0x48, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t fault[] = {0xff, 0xc2, 0x8b, 0x07};
+    uint64_t start = Code + Page - sizeof(code);
+    uc_engine *uc;
+    uint32_t a = UINT32_MAX, d = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+    for (unsigned i = 1; i <= 4; ++i) {
+        code[sizeof(code) - 1] = i;
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        for (unsigned j = 0; j < 32; ++j) {
+            uint64_t end = start + (j % 7 ? sizeof(code) : 8);
+            OK(uc_emu_start(uc, start, end, 0, 0));
+            a++;
+            bool carry = (a >> 29) & 1;
+            a = (a << 3) | (a >> 29);
+            ++d;
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == a);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == d);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == end);
+            TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 1) == carry);
+            if (j % 7) {
+                TEST_CHECK(read_reg(uc, UC_X86_REG_RBX, true) ==
+                           ((uint64_t)i << 56));
+            }
+        }
+    }
+    OK(uc_mem_protect(uc, Code, Page, UC_PROT_READ));
+    uc_assert_err(UC_ERR_FETCH_PROT,
+                  uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == d);
+    OK(uc_mem_protect(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, start, fault, sizeof(fault)));
+    uc_assert_err(UC_ERR_READ_UNMAPPED,
+                  uc_emu_start(uc, start, start + sizeof(fault), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == start + 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == d + 1);
     OK(uc_close(uc));
 }
 
@@ -833,6 +886,7 @@ TEST_LIST = {{"scalar32", test_scalar32},
              {"rotate_through_carry", test_rotate_through_carry},
              {"stepping_permissions", test_stepping_permissions},
              {"step_code_changes", test_step_code_changes},
+             {"resident_programs", test_resident_programs},
              {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},
              {"fetch_boundaries", test_fetch_boundaries},

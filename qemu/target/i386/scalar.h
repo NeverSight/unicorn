@@ -40,6 +40,19 @@ typedef struct X86StepEntry {
     bool code64;
 } X86StepEntry;
 
+/* One straight-line block per CPU, outside the architectural snapshot.
+ * Revalidate the entire code range before any register update. */
+#define X86_SHORT_MAX_BYTES 64
+#define X86_SHORT_MAX_INSNS 12
+typedef struct X86ShortBlock {
+    uint8_t bytes[X86_SHORT_MAX_BYTES];
+    X86ScalarInsn ops[X86_SHORT_MAX_INSNS];
+    uint8_t length;
+    uint8_t count;
+    uint8_t first_live_flags;
+    bool code64;
+} X86ShortBlock;
+
 /* Positive byte length, zero for TCG, negative for an incomplete encoding. */
 int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
                       X86ScalarInsn *insn);

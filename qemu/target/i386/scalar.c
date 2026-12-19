@@ -252,6 +252,8 @@ static bool scalar_memory(CPUX86State *env, const X86ScalarInsn *insn,
 typedef enum ScalarRun {
     SCALAR_STEP,
     SCALAR_PREFIX,
+    SCALAR_SHORT,
+    SCALAR_DEAD_FLAGS,
 } ScalarRun;
 
 static inline uint32_t scalar_flags(CPUX86State *env, ScalarRun run)
@@ -264,14 +266,17 @@ static inline uint32_t scalar_flags(CPUX86State *env, ScalarRun run)
 
 /* Keep the same lazy flag representation as the translator. In particular
  * INC and DEC retain carry, and ROL/ROR replace only overflow and carry. */
-static inline bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
-                                  bool code64, target_ulong *next, ScalarRun run)
+static inline QEMU_ALWAYS_INLINE bool
+scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
+               target_ulong *next, ScalarRun run)
 {
     target_ulong mask = insn->wide ? UINT64_MAX : UINT32_MAX;
     target_ulong a = env->regs[insn->dst] & mask;
     target_ulong b = insn->immediate ? insn->value : env->regs[insn->src];
     target_ulong result;
     CCOp op;
+    bool dead = run == SCALAR_DEAD_FLAGS;
+    bool registers_only = dead || run == SCALAR_SHORT;
 
     switch (insn->op) {
     case SC_LEA:
@@ -281,29 +286,40 @@ static inline bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
     case SC_LOAD16:
     case SC_LOAD:
     case SC_STORE:
-        return scalar_memory(env, insn, code64, run == SCALAR_PREFIX);
+        return !registers_only &&
+               scalar_memory(env, insn, code64, run == SCALAR_PREFIX);
     case SC_MOV:
         env->regs[insn->dst] = b & mask;
         return true;
     case SC_JZ:
     case SC_JNZ:
+        if (registers_only) {
+            return false;
+        }
         if (!!(scalar_flags(env, run) & CC_Z) !=
             (insn->op == SC_JZ)) {
             return true;
         }
         /* fall through */
     case SC_JMP:
+        if (registers_only) {
+            return false;
+        }
         *next += insn->value;
         return code64 || *next <= UINT32_MAX;
     case SC_ADD:
         result = a + b;
-        env->cc_src = b;
+        if (!dead) {
+            env->cc_src = b;
+        }
         op = insn->wide ? CC_OP_ADDQ : CC_OP_ADDL;
         break;
     case SC_CMP:
     case SC_SUB:
         result = a - b;
-        env->cc_src = b;
+        if (!dead) {
+            env->cc_src = b;
+        }
         op = insn->wide ? CC_OP_SUBQ : CC_OP_SUBL;
         break;
     case SC_TEST_BYTE:
@@ -321,6 +337,10 @@ static inline bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
     case SC_IMUL:
         if (insn->immediate) {
             a = env->regs[insn->src];
+        }
+        if (dead) {
+            env->regs[insn->dst] = (a * b) & mask;
+            return true;
         }
         if (insn->wide) {
             uint64_t low, high;
@@ -345,16 +365,22 @@ static inline bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
         }
         /* The flag helpers need the penultimate shifted value. */
         if (insn->op == SC_SHL) {
-            env->cc_src = a << (shift - 1);
+            if (!dead) {
+                env->cc_src = a << (shift - 1);
+            }
             result = a << shift;
             op = insn->wide ? CC_OP_SHLQ : CC_OP_SHLL;
         } else {
             if (insn->op == SC_SAR) {
                 int64_t value = insn->wide ? (int64_t)a : (int32_t)a;
-                env->cc_src = value >> (shift - 1);
+                if (!dead) {
+                    env->cc_src = value >> (shift - 1);
+                }
                 result = value >> shift;
             } else {
-                env->cc_src = a >> (shift - 1);
+                if (!dead) {
+                    env->cc_src = a >> (shift - 1);
+                }
                 result = a >> shift;
             }
             op = insn->wide ? CC_OP_SARQ : CC_OP_SARL;
@@ -363,9 +389,11 @@ static inline bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
     }
     case SC_INC:
     case SC_DEC:
-        env->cc_src = run == SCALAR_STEP ? env->eflags & CC_C :
-            helper_cc_compute_c(env->cc_dst, env->cc_src, env->cc_src2,
-                                env->cc_op);
+        if (!dead) {
+            env->cc_src = run == SCALAR_STEP ? env->eflags & CC_C :
+                helper_cc_compute_c(env->cc_dst, env->cc_src, env->cc_src2,
+                                    env->cc_op);
+        }
         if (insn->op == SC_INC) {
             result = a + 1;
             op = insn->wide ? CC_OP_INCQ : CC_OP_INCL;
@@ -387,34 +415,41 @@ static inline bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
             shift = bits - shift;
         }
         result = ((a << shift) | (a >> (bits - shift))) & mask;
-        env->cc_src = scalar_flags(env, run);
-        env->cc_dst = right ? result >> (bits - 1) : result & 1;
-        env->cc_src2 = ((result >> (bits - 1 - right)) & 1) ^ env->cc_dst;
-        env->cc_op = CC_OP_ADCOX;
+        if (!dead) {
+            env->cc_src = scalar_flags(env, run);
+            env->cc_dst = right ? result >> (bits - 1) : result & 1;
+            env->cc_src2 = ((result >> (bits - 1 - right)) & 1) ^ env->cc_dst;
+            env->cc_op = CC_OP_ADCOX;
+        }
         env->regs[insn->dst] = result;
         return true;
     }
     default:
         return false;
     }
-    env->cc_op = op;
-    env->cc_dst = result & mask;
+    result &= mask;
+    if (!dead) {
+        env->cc_op = op;
+        env->cc_dst = result;
+    }
     if (insn->op != SC_CMP && insn->op != SC_TEST && insn->op != SC_TEST_BYTE) {
-        env->regs[insn->dst] = env->cc_dst;
+        env->regs[insn->dst] = result;
     }
     return true;
 }
 
-static inline bool scalar_mode(CPUState *cpu, CPUX86State *env, bool code64)
+static inline QEMU_ALWAYS_INLINE bool
+scalar_mode(CPUState *cpu, CPUX86State *env, bool code64)
 {
-    return (env->hflags & HF_CS32_MASK) &&
+    const uint32_t forbidden = HF_INHIBIT_IRQ_MASK | HF_GUEST_MASK |
+                               HF_MPX_EN_MASK | HF_MPX_IU_MASK | HF_SMM_MASK;
+    target_ulong segment_bases = env->segs[R_CS].base | env->segs[R_DS].base |
+                                 env->segs[R_SS].base;
+    return (env->hflags & (HF_CS32_MASK | forbidden)) == HF_CS32_MASK &&
            code64 == (cpu->uc->mode == UC_MODE_64) &&
-           !(env->hflags & (HF_INHIBIT_IRQ_MASK | HF_GUEST_MASK |
-                            HF_MPX_EN_MASK | HF_MPX_IU_MASK | HF_SMM_MASK)) &&
            !(env->hflags2 & HF2_NPT_MASK) &&
            !(env->eflags & (TF_MASK | RF_MASK | VM_MASK | AC_MASK)) &&
-           !(env->cr[0] & CR0_PG_MASK) && !env->segs[R_CS].base &&
-           !env->segs[R_DS].base && !env->segs[R_SS].base &&
+           !(env->cr[0] & CR0_PG_MASK) && !segment_bases &&
            !cpu->singlestep_enabled && QTAILQ_EMPTY(&cpu->breakpoints) &&
            QTAILQ_EMPTY(&cpu->watchpoints) &&
            cpu->cc->tlb_fill == cpu->cc->tlb_fill_cpu;
@@ -647,10 +682,78 @@ bool x86_run_scalar(CPUState *cpu)
     return pc == until || (uc->emu_count && !left);
 }
 
+/* Validate the exact end boundary before execution. A register-only block
+ * cannot fault, branch out of the interval, or modify its own code. */
+static bool scalar_prepare_short(X86ShortBlock *block, const uint8_t *code,
+                                 unsigned length, bool code64)
+{
+    unsigned offset = 0, count = 0;
+
+    block->length = 0;
+    block->first_live_flags = 0;
+    while (offset < length && count < X86_SHORT_MAX_INSNS) {
+        X86ScalarInsn *op = &block->ops[count++];
+        int size = x86_decode_scalar(code + offset, length - offset, code64, op);
+        if (size <= 0 ||
+            !(op->op == SC_MOV || op->op == SC_LEA ||
+              (op->op >= SC_ADD && op->op <= SC_ROR))) {
+            return false;
+        }
+        /* Admitted register operations never consume an incoming flag
+         * for their result. A full flags definition kills all earlier
+         * definitions, including partial updates by INC and rotates. */
+        if ((op->op >= SC_ADD && op->op <= SC_IMUL) ||
+            (op->op >= SC_SHL && op->op <= SC_SAR &&
+             (op->value & (op->wide ? 63 : 31)))) {
+            block->first_live_flags = count - 1;
+        }
+        offset += size;
+    }
+    if (offset != length) {
+        return false;
+    }
+    memcpy(block->bytes, code, length);
+    block->code64 = code64;
+    block->count = count;
+    block->length = length;
+    return true;
+}
+
+static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
+                                       unsigned length, bool code64,
+                                       target_ulong until)
+{
+    CPUX86State *env = cpu->env_ptr;
+    X86ShortBlock *block = &X86_CPU(cpu)->short_block;
+
+    if (block->length != length || block->code64 != code64 ||
+        memcmp(block->bytes, code, length)) {
+        if (!scalar_prepare_short(block, code, length, code64)) {
+            return false;
+        }
+    }
+    unsigned i = 0;
+    for (; i < block->first_live_flags; ++i) {
+        if (!scalar_execute(env, &block->ops[i], code64, &until,
+                            SCALAR_DEAD_FLAGS)) {
+            g_assert_not_reached();
+        }
+    }
+    for (; i < block->count; ++i) {
+        if (!scalar_execute(env, &block->ops[i], code64, &until,
+                            SCALAR_SHORT)) {
+            g_assert_not_reached();
+        }
+    }
+    env->eflags = cpu_compute_eflags(env);
+    env->eip = until;
+    return true;
+}
+
 /* Outside cpu_exec there is no exception target. Only exact, already
  * resident TLB hits are allowed. All misses, faults and retries use the
  * normal run loop, including instruction fetches spanning two pages. */
-bool x86_step_scalar(uc_engine *uc, uint64_t pc, uint64_t until)
+bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, bool step)
 {
     CPUState *cpu = uc->cpu;
     CPUX86State *env = cpu->env_ptr;
@@ -662,6 +765,10 @@ bool x86_step_scalar(uc_engine *uc, uint64_t pc, uint64_t until)
     target_ulong next;
     int size;
 
+    if (!step && (until <= pc || until - pc > X86_SHORT_MAX_BYTES ||
+                  until - pc > available || (!code64 && until > UINT32_MAX))) {
+        return false;
+    }
     if (cpu->stopped || cpu->halted || cpu->interrupt_request ||
         cpu->exit_request || cpu->cflags_next_tb != -1 || uc->stop_request ||
         uc->exit_request || !scalar_mode(cpu, env, code64)) {
@@ -675,7 +782,11 @@ bool x86_step_scalar(uc_engine *uc, uint64_t pc, uint64_t until)
     if (!code) {
         return false;
     }
-    X86StepEntry *entry = &X86_CPU(cpu)->step_cache[pc & (X86_STEP_CACHE_SIZE - 1)];
+    if (!step) {
+        return scalar_short(cpu, code, until - pc, code64, until);
+    }
+    X86StepEntry *entry =
+        &X86_CPU(cpu)->step_cache[pc & (X86_STEP_CACHE_SIZE - 1)];
     uint64_t bytes = available >= sizeof(bytes) ? ldq_le_p(code) : 0;
     if (likely(entry->length && available >= sizeof(bytes) &&
                entry->bytes == bytes && entry->code64 == code64)) {

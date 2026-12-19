@@ -1,5 +1,6 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
+/* Modified by NeverD contributors, 2026-12-19: x86 execution and observers. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -1259,12 +1260,12 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     uc->nested_level++;
 
 #ifdef UNICORN_HAS_X86
-    /* A resident step performs no translation and needs no exception
-     * target. The target must decline before any architectural effects. */
-    if (count == 1 && !timeout && unobserved_x86_run(uc) &&
+    /* Resident execution needs no exception target. It must decline
+     * before any architectural effects if the whole run is not safe. */
+    if (count <= 1 && !timeout && unobserved_x86_run(uc) &&
         !uc->use_exits && !uc->snapshot_level && !uc->count_hook &&
-        x86_step_scalar(uc, uc->mode == UC_MODE_32 ? READ_DWORD(begin) : begin,
-                        until)) {
+        x86_resident_scalar(uc, uc->mode == UC_MODE_32 ? READ_DWORD(begin) : begin,
+                            until, count == 1)) {
         uc->emu_count = count;
         uc->exits[0] = until;
     } else
