@@ -4,13 +4,14 @@
 
 /* Typed scalar operations shared by first-pass execution and loop planning. */
 typedef enum X86ScalarOp {
-    SC_INVALID, SC_MOV, SC_LEA, SC_LOAD8, SC_LOAD16, SC_LOAD, SC_STORE,
+    SC_INVALID, SC_MOV, SC_LEA,
+    /* Memory operations are contiguous. For both binary forms dst
+     * names the register operand, including a store's source. */
+    SC_LOAD8, SC_LOAD16, SC_LOAD, SC_STORE, SC_ALU_LOAD, SC_ALU_STORE,
     /* Operations from SC_ADD through SC_ROR can update arithmetic flags. */
     SC_ADD, SC_SUB, SC_CMP, SC_TEST, SC_TEST_BYTE, SC_OR, SC_AND, SC_XOR,
     SC_IMUL, SC_INC, SC_DEC, SC_SHL, SC_SHR, SC_SAR, SC_ROL, SC_ROR,
     SC_JMP, SC_JZ, SC_JNZ, SC_PACKED,
-    /* The register operand is dst in either direction. */
-    SC_ALU_LOAD, SC_ALU_STORE
 } X86ScalarOp;
 
 typedef struct X86ScalarInsn {

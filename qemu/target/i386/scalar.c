@@ -319,6 +319,31 @@ typedef enum ScalarRun {
     SCALAR_DEAD_FLAGS,
 } ScalarRun;
 
+/* Return the untruncated result and the corresponding lazy flag operation.
+ * Callers publish the flags only after any faulting store has completed. */
+static inline QEMU_ALWAYS_INLINE target_ulong
+scalar_binary(X86ScalarOp kind, bool wide, target_ulong a, target_ulong b,
+              CCOp *op)
+{
+    switch (kind) {
+    case SC_ADD:
+        *op = wide ? CC_OP_ADDQ : CC_OP_ADDL;
+        return a + b;
+    case SC_CMP:
+    case SC_SUB:
+        *op = wide ? CC_OP_SUBQ : CC_OP_SUBL;
+        return a - b;
+    case SC_OR:
+    case SC_AND:
+    case SC_TEST:
+    case SC_XOR:
+        *op = wide ? CC_OP_LOGICQ : CC_OP_LOGICL;
+        return kind == SC_OR ? a | b : kind == SC_XOR ? a ^ b : a & b;
+    default:
+        g_assert_not_reached();
+    }
+}
+
 /* Keep the same lazy flag representation as the translator. In particular
  * INC and DEC retain carry, and ROL/ROR replace only overflow and carry. */
 static inline QEMU_ALWAYS_INLINE bool
@@ -384,31 +409,21 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
         }
         *next += insn->value;
         return code64 || *next <= UINT32_MAX;
-    case SC_ADD:
-        result = a + b;
-        if (!dead) {
-            env->cc_src = b;
-        }
-        op = insn->wide ? CC_OP_ADDQ : CC_OP_ADDL;
-        break;
-    case SC_CMP:
-    case SC_SUB:
-        result = a - b;
-        if (!dead) {
-            env->cc_src = b;
-        }
-        op = insn->wide ? CC_OP_SUBQ : CC_OP_SUBL;
-        break;
     case SC_TEST_BYTE:
         result = (uint8_t)(a & b);
         op = CC_OP_LOGICB;
         break;
+    case SC_ADD:
+    case SC_CMP:
+    case SC_SUB:
     case SC_OR:
     case SC_AND:
     case SC_TEST:
     case SC_XOR:
-        result = kind == SC_OR ? a | b : kind == SC_XOR ? a ^ b : a & b;
-        op = insn->wide ? CC_OP_LOGICQ : CC_OP_LOGICL;
+        result = scalar_binary(kind, insn->wide, a, b, &op);
+        if (!dead && (kind == SC_ADD || kind == SC_SUB || kind == SC_CMP)) {
+            env->cc_src = b;
+        }
         break;
     case SC_IMUL:
         if (insn->immediate) {
@@ -771,30 +786,68 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
  * before/after hooks, remapping, split accesses and protection faults.
  * The current instruction PC is already live, so there is no generated
  * return address from which to reconstruct it. */
+static inline target_ulong scalar_observed_load(CPUX86State *env,
+                                                 target_ulong addr,
+                                                 unsigned width)
+{
+    target_ulong value = width == 1 ? cpu_ldub_data_ra(env, addr, 0) :
+                         width == 2 ? cpu_lduw_data_ra(env, addr, 0) :
+                         width == 4 ? cpu_ldl_data_ra(env, addr, 0) :
+                                      cpu_ldq_data_ra(env, addr, 0);
+    if (cpu_loop_exit_requested(env_cpu(env))) {
+        helper_x86_check_stop(env);
+    }
+    return value;
+}
+
+static inline void scalar_observed_store(CPUX86State *env, target_ulong addr,
+                                         target_ulong value, bool wide)
+{
+    if (wide) {
+        cpu_stq_data_ra(env, addr, value, 0);
+    } else {
+        cpu_stl_data_ra(env, addr, value, 0);
+    }
+    if (cpu_loop_exit_requested(env_cpu(env))) {
+        helper_x86_check_stop(env);
+    }
+}
+
 static void scalar_observed_memory(CPUX86State *env, const X86ScalarInsn *op,
                                    bool code64)
 {
     target_ulong addr = scalar_address(env, op, code64);
+    unsigned width = scalar_memory_width(op);
     if (op->op == SC_STORE) {
-        if (op->wide) {
-            cpu_stq_data_ra(env, addr, env->regs[op->dst], 0);
+        scalar_observed_store(env, addr, env->regs[op->dst], op->wide);
+    } else if (op->op == SC_ALU_LOAD || op->op == SC_ALU_STORE) {
+        /* TCG captures the source of an RMW before the read. A register
+         * destination, however, is read after the load hooks. Keep the
+         * original address and defer flags until the store succeeds. */
+        target_ulong lhs, rhs;
+        CCOp cc;
+        if (op->op == SC_ALU_STORE) {
+            rhs = env->regs[op->dst];
+            lhs = scalar_observed_load(env, addr, width);
         } else {
-            cpu_stl_data_ra(env, addr, env->regs[op->dst], 0);
+            rhs = scalar_observed_load(env, addr, width);
+            lhs = env->regs[op->dst];
         }
-        if (cpu_loop_exit_requested(env_cpu(env))) {
-            helper_x86_check_stop(env);
+        target_ulong result = scalar_binary(op->arithmetic, op->wide,
+                                            lhs, rhs, &cc);
+        if (!op->wide) {
+            result = (uint32_t)result;
         }
+        if (op->op == SC_ALU_STORE) {
+            scalar_observed_store(env, addr, result, op->wide);
+        } else {
+            env->regs[op->dst] = result;
+        }
+        env->cc_src = rhs;
+        env->cc_dst = result;
+        env->cc_op = cc;
     } else {
-        unsigned width = scalar_memory_width(op);
-        target_ulong value = width == 1 ? cpu_ldub_data_ra(env, addr, 0) :
-                             width == 2 ? cpu_lduw_data_ra(env, addr, 0) :
-                             width == 4 ? cpu_ldl_data_ra(env, addr, 0) :
-                                          cpu_ldq_data_ra(env, addr, 0);
-        /* A stop inside a read hook precedes destination writeback. */
-        if (cpu_loop_exit_requested(env_cpu(env))) {
-            helper_x86_check_stop(env);
-        }
-        env->regs[op->dst] = value;
+        env->regs[op->dst] = scalar_observed_load(env, addr, width);
     }
 }
 
@@ -856,7 +909,7 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
             ((target_long)op.value < 0 || op.value > limit - next)) {
             break;
         }
-        if (op.op == SC_STORE) {
+        if (op.op == SC_STORE || op.op == SC_ALU_STORE) {
             /* Check both instruction pages before notifying observers. */
             target_ulong addr = scalar_address(env, &op, code64);
             if ((addr & ~TARGET_PAGE_MASK) >
@@ -873,7 +926,7 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
         if (cpu_loop_exit_requested(cpu)) {
             helper_x86_check_stop(env);
         }
-        if (op.op >= SC_LOAD8 && op.op <= SC_STORE) {
+        if (op.op >= SC_LOAD8 && op.op <= SC_ALU_STORE) {
             scalar_observed_memory(env, &op, code64);
         } else if (!scalar_execute(env, &op, code64, &next, SCALAR_PREFIX,
                                    NULL)) {
