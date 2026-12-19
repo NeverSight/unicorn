@@ -247,6 +247,60 @@ static void test_observed_step(void)
     }
 }
 
+struct nested_step {
+    uc_hook remove;
+    unsigned visits, removed;
+};
+
+static void nested_callback(uc_engine *uc, uint64_t pc, uint32_t size,
+                            void *opaque)
+{
+    struct nested_step *s = opaque;
+    TEST_CHECK(pc == Code && size == 2);
+    ++s->visits;
+    if (s->remove) {
+        OK(uc_hook_del(uc, s->remove));
+        s->remove = 0;
+    }
+    /* The nested instruction maps to the same decoded slot. */
+    OK(uc_emu_start(uc, Code + 32, Code + 34, 0, 0));
+}
+
+static void removed_callback(uc_engine *uc, uint64_t pc, uint32_t size,
+                             void *opaque)
+{
+    struct nested_step *s = opaque;
+    ++s->removed;
+}
+
+static void test_nested_step(void)
+{
+    const uint8_t inc[] = {0xff, 0xc0}, dec[] = {0xff, 0xca};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        struct nested_step s = {0};
+        uc_engine *uc;
+        uc_hook first;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, inc, sizeof(inc)));
+        OK(uc_mem_write(uc, Code + 32, dec, sizeof(dec)));
+        OK(uc_emu_start(uc, Code, Code + 2, 0, 1));
+        OK(uc_hook_add(uc, &first, UC_HOOK_CODE, nested_callback, &s,
+                       Code, Code));
+        OK(uc_hook_add(uc, &s.remove, UC_HOOK_CODE, removed_callback, &s,
+                       Code, Code));
+        for (unsigned i = 1; i <= 4; ++i) {
+            OK(uc_emu_start(uc, Code, Code + 2, 0, 1));
+            TEST_CHECK(s.visits == i && !s.removed);
+            check_reg(uc, UC_X86_REG_EAX, 1 + i);
+            check_reg(uc, UC_X86_REG_EDX, (uint32_t)-i);
+            check_reg(uc, UC_X86_REG_EIP, Code + 2);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_page_tail_and_fault(void)
 {
     /* inc eax / mov ecx,[rdi] */
@@ -752,6 +806,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"repeated_exit", test_repeated_exit},
              {"callback_transition", test_callback_transition},
              {"observed_step", test_observed_step},
+             {"nested_step", test_nested_step},
              {"cached_trace_changes", test_cached_trace_changes},
              {"traced_slices", test_traced_slices},
              {"cached_opcode_changes", test_cached_opcode_changes},
