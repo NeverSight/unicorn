@@ -1058,10 +1058,8 @@ static void update_host_aliases(struct uc_struct *uc, RAMBlock *block, bool add)
     uintptr_t start = (uintptr_t)block->host;
 
     RAMBLOCK_FOREACH(other) {
-        uintptr_t base = (uintptr_t)other->host;
         if (other == block || !(other->flags & RAM_PREALLOC) ||
-            (start - base >= other->used_length &&
-             base - start >= block->used_length)) {
+            !ramblock_host_overlap(other, start, block->used_length, NULL)) {
             continue;
         }
         if (add) {
@@ -1600,6 +1598,42 @@ static bool prepare_mmio_access(MemoryRegion *mr)
     return true;
 }
 
+#ifdef TARGET_I386
+/* A host edit between runs can affect reusable translations, even through
+ * a non-executable alias. Use RAM offsets, never a guest virtual lookup.
+ * Writes from a live callback still use the explicit PC restart contract. */
+static void invalidate_host_write(struct uc_struct *uc, MemoryRegion *mr,
+                                  uintptr_t host, ram_addr_t size)
+{
+    RAMBlock *block = mr->ram_block;
+    RAMBlock *other;
+    if (!uc->init_done || uc->nested_level ||
+        (!(mr->perms & UC_PROT_EXEC) && !block->host_aliases) ||
+        !tcg_nb_tbs(uc->tcg_ctx)) {
+        return;
+    }
+    mmap_lock();
+    if (mr->perms & UC_PROT_EXEC) {
+        ram_addr_t first = block->offset + (host - (uintptr_t)block->host);
+        tb_invalidate_phys_range(uc, first, first + size);
+    }
+    if (block->host_aliases) {
+        RAMBLOCK_FOREACH(other) {
+            ram_addr_t start;
+            if (other == block || !(other->flags & RAM_PREALLOC) ||
+                !(other->mr->perms & UC_PROT_EXEC)) {
+                continue;
+            }
+            ram_addr_t len = ramblock_host_overlap(other, host, size, &start);
+            if (len) {
+                tb_invalidate_phys_range(uc, start, start + len);
+            }
+        }
+    }
+    mmap_unlock();
+}
+#endif
+
 /* Called within RCU critical section.  */
 static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, hwaddr addr,
                                            MemTxAttrs attrs,
@@ -1626,6 +1660,9 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
             /* RAM case */
             ram_ptr = qemu_ram_ptr_length(fv->root->uc, mr->ram_block, addr1, &l, false);
             memcpy(ram_ptr, buf, l);
+#ifdef TARGET_I386
+            invalidate_host_write(uc, mr, (uintptr_t)ram_ptr, l);
+#endif
         }
 
         if (release_lock) {

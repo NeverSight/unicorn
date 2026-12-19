@@ -35,6 +35,27 @@ struct RAMBlock {
     size_t page_size;
 };
 
+/* Intersect host bytes with one RAM block without forming a one-past
+ * pointer. Aliases can start at unrelated offsets within a guest page. */
+static inline ram_addr_t ramblock_host_overlap(const RAMBlock *block,
+                                              uintptr_t host, ram_addr_t size,
+                                              ram_addr_t *start)
+{
+    uintptr_t base = (uintptr_t)block->host;
+    uintptr_t first = host > base ? host : base;
+    ram_addr_t offset = first - base;
+    ram_addr_t skip = first - host;
+    if (offset >= block->used_length || skip >= size) {
+        return 0;
+    }
+    if (start) {
+        *start = block->offset + offset;
+    }
+    return block->used_length - offset < size - skip
+               ? block->used_length - offset
+               : size - skip;
+}
+
 typedef struct {
     MemoryRegion *mr;
     void *buffer;

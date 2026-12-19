@@ -1198,16 +1198,12 @@ static void invalidate_host_aliases(struct uc_struct *uc, RAMBlock *source,
     RAMBlock *other;
 
     RAMBLOCK_FOREACH(other) {
-        uintptr_t base = (uintptr_t)other->host;
+        ram_addr_t addr;
         if (other == source || !(other->flags & RAM_PREALLOC) ||
-            !(other->mr->perms & UC_PROT_EXEC) ||
-            (host - base >= other->used_length && base - host >= size)) {
+            !(other->mr->perms & UC_PROT_EXEC)) {
             continue;
         }
-        uintptr_t first = MAX(base, host);
-        ram_addr_t offset = first - base;
-        unsigned left = MIN(size - (first - host), other->used_length - offset);
-        ram_addr_t addr = other->offset + offset;
+        unsigned left = ramblock_host_overlap(other, host, size, &addr);
         while (left) {
             unsigned remaining = TARGET_PAGE_SIZE - (addr & ~TARGET_PAGE_MASK);
             unsigned chunk = MIN(left, remaining);

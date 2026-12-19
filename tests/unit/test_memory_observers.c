@@ -203,6 +203,18 @@ static void external_alias(bool late, unsigned skew)
         TEST_MSG("late %d, offset %u, expected %u, got %u", late, skew,
                  expected, value);
     }
+    /* Between runs the host can also update an immediate through either
+     * mapping. Exercise both the writable alias and the RX mapping. */
+    for (unsigned i = 0; i < 2; ++i) {
+        uint8_t next = 17 + i;
+        uint32_t value = 0;
+        OK(uc_mem_write(uc, i ? pc + 1 : ptr, &next, 1));
+        OK(uc_emu_start(uc, pc, pc + sizeof(target), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+        TEST_CHECK(value == next);
+        TEST_MSG("late %d, offset %u, mapping %u, got %u", late, skew, i,
+                 value);
+    }
     OK(uc_close(uc));
 }
 
