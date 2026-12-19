@@ -166,6 +166,12 @@ static void test_writable_alias(void)
     OK(uc_close(uc));
 }
 
+static void unexpected_block(uc_engine *uc, uint64_t pc, uint32_t size,
+                             void *opaque)
+{
+    TEST_CHECK(false);
+}
+
 /* Two guest physical mappings can share the same external RAM. Prime
  * both translations, then change code through the writable mapping. */
 static void external_alias(bool late, unsigned skew)
@@ -175,7 +181,6 @@ static void external_alias(bool late, unsigned skew)
     uint8_t storage[2 * Page + 8] = {0};
     uc_engine *uc;
     uc_hook hook;
-    struct events events = {0};
     uint64_t pc = Data + 0x100;
     uint64_t ptr = Alias + 0x101 - skew;
 
@@ -185,7 +190,8 @@ static void external_alias(bool late, unsigned skew)
     OK(uc_mem_write(uc, Code, writer, sizeof(writer)));
     OK(uc_mem_write(uc, pc, target, sizeof(target)));
     /* Keep the target on the translator to detect stale code immediately. */
-    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, observe, &events, Data, Data));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, unexpected_block, NULL, Alias,
+                   Alias));
     OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
     if (late) {
         OK(uc_emu_start(uc, pc, pc + sizeof(target), 0, 0));
@@ -227,7 +233,6 @@ static void external_alias_boundary(unsigned offset)
     uint8_t storage[2 * Page + 3] = {0};
     uc_engine *uc;
     uc_hook hook;
-    struct events events = {0};
     uint64_t pc = Data + Page + offset;
     uint64_t ptr = Alias + Page + 128;
     uint32_t value = 0x0037b800;
@@ -240,7 +245,8 @@ static void external_alias_boundary(unsigned offset)
                       storage + 3));
     OK(uc_mem_write(uc, Code, writer, sizeof(writer)));
     OK(uc_mem_write(uc, pc, target, sizeof(target)));
-    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, observe, &events, Data, Data));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, unexpected_block, NULL, Alias,
+                   Alias));
     OK(uc_emu_start(uc, pc, pc + sizeof(target), 0, 0));
     OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
     OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));

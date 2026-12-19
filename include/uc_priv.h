@@ -495,7 +495,8 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
  * full path, including when they are added by a callback. */
 static inline bool uc_x86_trace_eligible(const uc_engine *uc)
 {
-    return uc->hooks_count[UC_HOOK_CODE_IDX] && uc->nested_level == 1 &&
+    return uc->active_hook_entries && uc->nested_level == 1 &&
+           (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64) &&
            !uc->emu_count && !uc->count_hook && !uc->use_exits &&
            !uc->hooks_count[UC_HOOK_BLOCK_IDX] &&
            !uc->hooks_count[UC_HOOK_INSN_IDX] &&

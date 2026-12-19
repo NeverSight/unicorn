@@ -688,11 +688,20 @@ static bool scalar_trace_allowed(CPUState *cpu, CPUX86State *env, bool code64)
            scalar_mode(cpu, env, code64);
 }
 
+/* A store to the executing page can trigger a precise retry. An external
+ * mapping can alias that page at a different guest address. */
+static bool scalar_may_modify_code(uc_engine *uc, target_ulong pc,
+                                   target_ulong addr)
+{
+    const MemoryRegion *mr = uc->memory_mapping(uc, pc);
+    return ((addr ^ pc) & TARGET_PAGE_MASK) == 0 || !mr || !mr->ram_block ||
+           mr->ram_block->host_aliases;
+}
+
 static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
 {
     uc_engine *uc = cpu->uc;
-    if ((uc->mode != UC_MODE_32 && uc->mode != UC_MODE_64) ||
-        !scalar_trace_allowed(cpu, env, code64)) {
+    if (!scalar_trace_allowed(cpu, env, code64)) {
         return false;
     }
     tb_exec_lock(uc);
@@ -725,7 +734,20 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
             ((target_long)op.value < 0 || op.value > limit - next)) {
             break;
         }
-        helper_uc_tracecode(size, UC_HOOK_CODE_IDX, uc, pc);
+        if (op.op == SC_STORE) {
+            /* Check both instruction pages before notifying observers. */
+            target_ulong addr = scalar_address(env, &op, code64);
+            if ((addr & ~TARGET_PAGE_MASK) >
+                    TARGET_PAGE_SIZE - scalar_memory_width(&op) ||
+                scalar_may_modify_code(uc, pc, addr) ||
+                (size > available &&
+                 scalar_may_modify_code(uc, next - 1, addr))) {
+                break;
+            }
+        }
+        if (uc->hooks_count[UC_HOOK_CODE_IDX]) {
+            helper_uc_tracecode(size, UC_HOOK_CODE_IDX, uc, pc);
+        }
         if (cpu_loop_exit_requested(cpu)) {
             helper_x86_check_stop(env);
         }
