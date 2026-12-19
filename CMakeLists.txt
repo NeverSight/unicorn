@@ -1505,6 +1505,11 @@ endif()
 
 if(UNICORN_BUILD_TESTS)
     enable_testing()
+    if(UNICORN_HAS_X86 AND UNIX)
+        add_executable(bench_x86_throughput EXCLUDE_FROM_ALL
+            tests/benchmarks/x86/throughput.c)
+        target_link_libraries(bench_x86_throughput PRIVATE ${SAMPLES_LIB})
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
        (UNICORN_HAS_X86 OR UNICORN_HAS_ARM OR UNICORN_HAS_AARCH64))
         add_executable(test_pre_entry_deadline
