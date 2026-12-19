@@ -22,6 +22,8 @@ enum {
     warm_iterations = 32,
     hot_iterations = 1000000,
     step_iterations = 20000,
+    short_runs = 50000,
+    bulk_size = 1024 * 1024,
 };
 
 enum workload {
@@ -41,6 +43,13 @@ enum workload {
     traced,
     single_step,
     step_memory,
+    cold_mixed,
+    mixed,
+    byte_table,
+    short_program,
+    vector,
+    string_copy,
+    string_fill,
     workload_count
 };
 
@@ -48,7 +57,9 @@ static const char *const names[] = {
     "cold-linear",  "cold-branches", "cold-memory",  "integer",
     "wide-integer", "conditional",   "memory",       "wide-memory",
     "stream",       "calls",         "distant-hook", "local-hook",
-    "counted",      "traced",        "single-step",  "step-memory"};
+    "counted",      "traced",        "single-step",  "step-memory",
+    "cold-mixed",   "mixed",         "byte-table",   "short-program",
+    "vector",       "string-copy",   "string-fill"};
 
 static void check(uc_err err)
 {
@@ -152,6 +163,12 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     static const uint8_t walk[] = {0x8b, 0x04, 0x9f, 0x01, 0xd0, 0x89, 0x04,
                                    0x9f, 0x83, 0xc2, 3,    0xff, 0xc3, 0x81,
                                    0xe3, 0xff, 0x0f, 0,    0};
+    /* imul eax,eax,imm8 / lea eax,[eax+edx*2+11] / shr edx,1 / xor edx,eax */
+    static const uint8_t arithmetic[] = {0x6b, 0xc0, 5,    0x8d, 0x44, 0x50,
+                                         11,   0xd1, 0xea, 0x31, 0xc2};
+    /* movzx eax,byte [edi+ebx] / add edx,eax / inc ebx / and ebx,0x3fff */
+    static const uint8_t lookup[] = {0x0f, 0xb6, 4,    0x1f, 1,    0xc2, 0xff,
+                                     0xc3, 0x81, 0xe3, 0xff, 0x3f, 0,    0};
     /* call sub / add edx,3 / dec ecx / jnz start / jmp end /
      * sub: push edx / add eax,edx / pop edx / ret */
     static const uint8_t call_loop[] = {
@@ -162,12 +179,23 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
     uint32_t words[stream_words] = {17};
     p->expected[0] = 17;
+    if (w == byte_table) {
+        for (unsigned i = 0; i < data_size; ++i) {
+            p->expected[i] = (uint8_t)(i * 83 + 13);
+        }
+    }
     for (unsigned i = 0; i < loops; i++) {
         uint8_t imm = cold ? 1 + i % 127 : 1;
         if (cold || !i) {
             const uint8_t *body = memory ? ram : mix;
             size_t size = memory ? sizeof(ram) : sizeof(mix);
-            if (w == conditional) {
+            if (w == mixed || w == cold_mixed) {
+                body = arithmetic;
+                size = sizeof(arithmetic);
+            } else if (w == byte_table) {
+                body = lookup;
+                size = sizeof(lookup);
+            } else if (w == conditional) {
                 body = branch;
                 size = sizeof(branch);
             } else if (w == stream) {
@@ -183,6 +211,8 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             memcpy(p->code + p->length, body, size);
             if (body == mix) {
                 p->code[p->length + 4] = imm;
+            } else if (w == cold_mixed) {
+                p->code[p->length + 2] = imm;
             }
             p->length += size;
             if (w == cold_branches) {
@@ -191,7 +221,17 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
                 p->code[p->length++] = 0xcc;
             }
         }
-        if (w == stream) {
+        if (w == mixed || w == cold_mixed) {
+            p->a = (uint32_t)(p->a * (cold ? imm : 5) + p->d * 2 + 11);
+            p->d = (p->d >> 1) ^ p->a;
+            p->instructions += cold ? 4 : 6;
+            continue;
+        } else if (w == byte_table) {
+            p->a = p->expected[i % data_size];
+            p->d = (uint32_t)(p->d + p->a);
+            p->instructions += 6;
+            continue;
+        } else if (w == stream) {
             p->a = words[i % stream_words] += (uint32_t)p->d;
             p->instructions += 8;
         } else if (w == conditional) {
@@ -207,12 +247,13 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
                 p->a ^= imm;
                 p->a = ((p->a << 5) | (p->a >> (wide ? 59 : 27))) & mask;
             }
-            p->instructions +=
-                cold ? 4 + (w == cold_branches) : (w == calls ? 8 : 6);
+            p->instructions += cold || w == short_program
+                                   ? 4 + (w == cold_branches)
+                                   : (w == calls ? 8 : 6);
         }
         p->d = (p->d + 3) & mask;
     }
-    if (!cold && w != calls) {
+    if (!cold && w != calls && w != short_program) {
         p->code[p->length++] = 0xff; /* dec ecx */
         p->code[p->length++] = 0xc9;
         p->code[p->length++] = 0x75; /* jnz start */
@@ -233,16 +274,109 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     }
 }
 
+/* Exercise packed integer arithmetic and the architectural string operations.
+ * Keep the independent reference and all memory initialization outside timing.
+ */
+static void run_bulk(uc_mode mode, enum workload w)
+{
+    /* Load three vectors, then paddd, pxor, paddd, dec, jnz and two stores. */
+    static const uint8_t packed[] = {
+        0xf3, 0x0f, 0x6f, 7,    0xf3, 0x0f, 0x6f, 0x4f, 16,   0xf3,
+        0x0f, 0x6f, 0x57, 32,   0x66, 0x0f, 0xfe, 0xc1, 0x66, 0x0f,
+        0xef, 0xc2, 0x66, 0x0f, 0xfe, 0xca, 0xff, 0xc9, 0x75, 0xf0,
+        0xf3, 0x0f, 0x7f, 0x47, 48,   0xf3, 0x0f, 0x7f, 0x4f, 64};
+    static const uint8_t copy[] = {0xf3, 0xa4}; /* rep movsb */
+    static const uint8_t fill[] = {0xf3, 0xab}; /* rep stosd */
+    const bool simd = w == vector;
+    const bool long_mode = mode == UC_MODE_64;
+    const uint8_t *code = simd ? packed : w == string_copy ? copy : fill;
+    const size_t length = simd ? sizeof(packed) : sizeof(copy);
+    const unsigned size = simd ? page_size : bulk_size;
+    const unsigned iterations = simd               ? hot_iterations
+                                : w == string_copy ? size
+                                                   : size / 4;
+    const uint32_t pattern = 0x9b35a7cf;
+    uint8_t *actual = calloc(2, size);
+    uint8_t *expected = calloc(2, size);
+    uint64_t wall = 0, cpu = 0;
+    uc_engine *uc;
+    if (!actual || !expected) {
+        perror("calloc");
+        exit(EXIT_FAILURE);
+    }
+    if (simd) {
+        for (unsigned i = 0; i < 4; ++i) {
+            uint32_t a = pattern + i, b = 37 + i * 5, c = pattern * (i + 3);
+            put_le(actual + i * 4, a, 4);
+            put_le(actual + 16 + i * 4, b, 4);
+            put_le(actual + 32 + i * 4, c, 4);
+            for (unsigned j = 0; j < iterations; ++j) {
+                a = (a + b) ^ c;
+                b += c;
+            }
+            put_le(expected + 48 + i * 4, a, 4);
+            put_le(expected + 64 + i * 4, b, 4);
+        }
+        memcpy(expected, actual, 48);
+    } else {
+        for (unsigned i = 0; i < size; ++i) {
+            uint8_t byte = (uint8_t)((i * 13) ^ (i >> 8));
+            actual[size + i] = expected[size + i] = byte;
+            expected[i] = w == string_copy ? byte : pattern >> (8 * (i % 4));
+        }
+    }
+    check(uc_open(UC_ARCH_X86, mode, &uc));
+    check(uc_mem_map(uc, code_base, page_size, UC_PROT_ALL));
+    check(uc_mem_write(uc, code_base, code, length));
+    check(uc_mem_map(uc, data_base, 2 * size, UC_PROT_READ | UC_PROT_WRITE));
+    for (unsigned pass = 0; pass <= 1; ++pass) {
+        write_reg(uc, UC_X86_REG_EAX, pattern, false);
+        write_reg(uc, UC_X86_REG_ESI, data_base + size, false);
+        write_reg(uc, UC_X86_REG_EDI, data_base, false);
+        write_reg(uc, UC_X86_REG_ECX, pass ? iterations : warm_iterations,
+                  false);
+        check(uc_mem_write(uc, data_base, actual, 2 * size));
+        uint64_t cpu_start = now(CLOCK_THREAD_CPUTIME_ID);
+        uint64_t start = now(CLOCK_MONOTONIC);
+        check(uc_emu_start(uc, code_base, code_base + length, 0, 0));
+        wall = now(CLOCK_MONOTONIC) - start;
+        cpu = now(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
+    }
+    verify("pc",
+           read_reg(uc, long_mode ? UC_X86_REG_RIP : UC_X86_REG_EIP, long_mode),
+           code_base + length);
+    verify("ecx", read_reg(uc, UC_X86_REG_ECX, false), 0);
+    verify("eax", read_reg(uc, UC_X86_REG_EAX, false), pattern);
+    verify("edi", read_reg(uc, UC_X86_REG_EDI, false),
+           data_base + (simd ? 0 : size));
+    verify("esi", read_reg(uc, UC_X86_REG_ESI, false),
+           data_base + size + (w == string_copy ? size : 0));
+    check(uc_mem_read(uc, data_base, actual, 2 * size));
+    verify("output or source changed", memcmp(actual, expected, 2 * size) != 0,
+           0);
+    check(uc_close(uc));
+    free(expected);
+    free(actual);
+    printf("%d,%s,%u,%" PRIu64 ",%" PRIu64 "\n", long_mode ? 64 : 32, names[w],
+           simd ? 5 * iterations + 5 : 1, wall, cpu);
+    fflush(stdout);
+}
+
 static void run(uc_mode mode, enum workload w)
 {
-    const bool cold =
-        w == cold_linear || w == cold_branches || w == cold_memory;
+    if (w == vector || w == string_copy || w == string_fill) {
+        run_bulk(mode, w);
+        return;
+    }
+    const bool cold = w == cold_linear || w == cold_branches ||
+                      w == cold_memory || w == cold_mixed;
     const bool wide = w == wide_integer || w == wide_memory;
     const bool step = w == single_step || w == step_memory;
     const bool long_mode = mode == UC_MODE_64;
-    const unsigned loops = cold   ? cold_groups
-                           : step ? step_iterations
-                                  : hot_iterations;
+    const unsigned loops = w == short_program ? short_runs
+                           : cold             ? cold_groups
+                           : step             ? step_iterations
+                                              : hot_iterations;
     const int pc_reg = long_mode ? UC_X86_REG_RIP : UC_X86_REG_EIP;
     const int sp_reg = long_mode ? UC_X86_REG_RSP : UC_X86_REG_ESP;
     const int a_reg = wide ? UC_X86_REG_RAX : UC_X86_REG_EAX;
@@ -278,12 +412,20 @@ static void run(uc_mode mode, enum workload w)
         write_reg(uc, UC_X86_REG_EBX, 0, false);
         write_reg(uc, UC_X86_REG_ECX, remaining, false);
         write_reg(uc, sp_reg, stack_top, long_mode);
-        put_le(data, w == wide_memory ? a : 17, 8);
+        if (w == byte_table) {
+            memcpy(data, p.expected, sizeof(data));
+        } else {
+            put_le(data, w == wide_memory ? a : 17, 8);
+        }
         check(uc_mem_write(uc, data_base, data, sizeof(data)));
         events = 0;
         uint64_t cpu_start = now(CLOCK_THREAD_CPUTIME_ID);
         uint64_t start = now(CLOCK_MONOTONIC);
-        if (step) {
+        if (w == short_program) {
+            for (unsigned i = 0; i < remaining; ++i) {
+                check(uc_emu_start(uc, code_base, end, 0, 0));
+            }
+        } else if (step) {
             uint64_t pc = code_base;
             for (uint64_t i = 0; i < 6 * remaining; i++) {
                 check(uc_emu_start(uc, pc, 0, 0, 1));
@@ -301,10 +443,13 @@ static void run(uc_mode mode, enum workload w)
     verify("a", read_reg(uc, a_reg, wide), p.a);
     verify("d", read_reg(uc, d_reg, wide), p.d);
     verify("ebx", read_reg(uc, UC_X86_REG_EBX, false),
-           w == stream ? loops % stream_words : 0);
-    verify("ecx", read_reg(uc, UC_X86_REG_ECX, false), cold ? loops : 0);
+           w == stream       ? loops % stream_words
+           : w == byte_table ? loops % data_size
+                             : 0);
+    verify("ecx", read_reg(uc, UC_X86_REG_ECX, false),
+           cold || w == short_program ? loops : 0);
     verify("sp", read_reg(uc, sp_reg, long_mode), stack_top);
-    if (!cold) {
+    if (!cold && w != short_program) {
         /* Final dec ecx yields zero, preserving carry from the body. */
         verify("status", read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d4, 0x44);
     }
