@@ -467,15 +467,29 @@ static void run(uc_mode mode, enum workload w)
 
 int main(int argc, char **argv)
 {
+    bool list = argc == 2 && !strcmp(argv[1], "--list");
+    bool run64 = argc < 3 || (argc == 3 && !strcmp(argv[2], "64"));
+    bool run32 = argc < 3 || (argc == 3 && !strcmp(argv[2], "32"));
     bool matched = false;
     for (unsigned i = 0; i < workload_count; i++) {
-        if (argc == 1 || (argc == 2 && !strcmp(argv[1], names[i]))) {
-            run(UC_MODE_64, i);
-            if (i != wide_integer && i != wide_memory) {
-                run(UC_MODE_32, i);
-            }
+        bool both = i != wide_integer && i != wide_memory;
+        if (list) {
+            printf("%s,64%s\n", names[i], both ? ",32" : "");
             matched = true;
+        } else if (argc == 1 || !strcmp(argv[1], names[i])) {
+            if (run64) {
+                run(UC_MODE_64, i);
+                matched = true;
+            }
+            if (both && run32) {
+                run(UC_MODE_32, i);
+                matched = true;
+            }
         }
     }
-    return matched ? EXIT_SUCCESS : EXIT_FAILURE;
+    if (!matched) {
+        fprintf(stderr, "usage: %s [--list | workload [32 | 64]]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
 }

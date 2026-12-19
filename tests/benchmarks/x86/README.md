@@ -49,3 +49,31 @@ produced by the last loop decrement. The bulk cases check both buffers. A
 mismatch or API error terminates the process with a nonzero exit status. Discard
 the entire sample if that happens. Timings are observations, never pass/fail
 thresholds for unit tests.
+
+## Comparing revisions
+
+Build the same benchmark source against both Release libraries. Save a copy
+of each executable before rebuilding. Use `--list` to see supported workloads
+and guest widths. A second argument selects just one width, for example
+`build-perf/bench_x86_throughput mixed 32`.
+
+With Python 3.8 or newer, run the paired comparison from the source directory.
+
+```sh
+python3 tests/benchmarks/x86/compare.py --rounds 12 --cpu 4 --csv runs.csv \
+  current=build-perf/bench_x86_throughput previous=/path/to/previous-bench
+```
+
+Pick an available logical CPU on Linux. Omit `--cpu` for platforms without
+process affinity. The first binary supplies the workload list. Repeat
+`--only NAME` to select a subset or `--exclude NAME` to omit specified cases.
+Each sampled process runs one workload with its supported guest widths.
+The script reverses each pair of rounds and rotates the starting engine.
+A failed process, missing mode, instruction-count mismatch or nonpositive
+time invalidates the comparison. The CSV is written only after all runs pass.
+
+For each workload and width, the reported speedup divides the comparison
+engine's median time by the first engine's median time. A value above one
+favors the first engine. The geometric mean weights each mode and workload
+pair equally. The two clocks are summarized independently. Review the raw
+samples when differences are small or scheduling varies across runs.
