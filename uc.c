@@ -1059,6 +1059,22 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
     }
 }
 
+/* Callbacks may stop, redirect or re-enter execution between instructions.
+ * Preserve their existing instruction-by-instruction counting contract. */
+static bool can_count_blocks(const uc_engine *uc)
+{
+    if (uc->arch != UC_ARCH_X86 || uc->mode == UC_MODE_16 ||
+        uc->nested_level != 1 || uc->mapped_mmio_count) {
+        return false;
+    }
+    for (int i = 0; i < UC_HOOK_MAX; ++i) {
+        if (uc->hooks_count[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void clear_deleted_hooks(uc_engine *uc)
 {
     struct list_item *cur;
@@ -1205,7 +1221,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         uc->tb_flush(uc);
     }
     // set up count hook to count instructions.
-    if (count > 0 && uc->count_hook == 0) {
+    if (count > 0 && uc->count_hook == 0 && !can_count_blocks(uc)) {
         uc_err err;
         // callback to count instructions must be run before everything else,
         // so instead of appending, we must insert the hook at the begin
@@ -1352,6 +1368,9 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
 
     uc->mapped_blocks[pos] = block;
     uc->mapped_block_count++;
+    if (!block->ram) {
+        uc->mapped_mmio_count++;
+    }
 
     return UC_ERR_OK;
 }

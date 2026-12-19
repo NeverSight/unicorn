@@ -2,6 +2,7 @@
  *  i386 translation
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -22236,6 +22237,12 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
 
 static void i386_tr_tb_start(DisasContextBase *db, CPUState *cpu)
 {
+    if (tb_cflags(db->tb) & CF_UC_COUNT) {
+        TCGContext *tcg_ctx = cpu->uc->tcg_ctx;
+        TCGv_ptr tb = tcg_const_ptr(tcg_ctx, db->tb);
+        gen_helper_x86_count_block(tcg_ctx, tcg_ctx->cpu_env, tb);
+        tcg_temp_free_ptr(tcg_ctx, tb);
+    }
 }
 
 static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)

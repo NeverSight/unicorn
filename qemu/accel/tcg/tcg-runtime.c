@@ -2,6 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
  * Modified by NeverD contributors, 2026-10-04: bounded successor lookup.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -157,11 +158,14 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     /* An indirect exit can walk the successor's page tables before returning
      * to cpu_exec. Retire a completed single step before this speculative
      * translation can raise a guest instruction abort. */
-    if (uc_use_bounded_step(uc) && uc->emu_counter >= uc->emu_count) {
+    uint32_t count_flags = uc_count_cflags(uc);
+    if ((count_flags == CF_UC_COUNT || uc_use_bounded_step(uc)) &&
+        uc->emu_counter >= uc->emu_count) {
         return uc->tcg_ctx->code_gen_epilogue;
     }
 
-    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, curr_cflags());
+    uint32_t cflags = curr_cflags() | count_flags;
+    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, cflags);
     if (tb == NULL) {
         return uc->tcg_ctx->code_gen_epilogue;
     }

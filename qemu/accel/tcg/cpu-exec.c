@@ -2,6 +2,7 @@
  *  emulator main execution loop
  *
  *  Copyright (c) 2003-2005 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
  *  Modified by NeverD contributors, 2026-10-04: count-one execution boundaries.
  *
  * This library is free software; you can redistribute it and/or
@@ -626,11 +627,15 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
              * precise-SMC restart that counts the same store twice before
              * it commits. Guest exceptions are handled by the outer loop
              * before this completed-step boundary is considered. */
-            if (uc_use_bounded_step(uc)) {
-                if (uc->emu_counter >= uc->emu_count) {
-                    uc_emu_stop(uc);
-                    continue;
-                }
+            uint32_t count_flags = uc_count_cflags(uc);
+            bool step = uc_use_bounded_step(uc);
+            if ((count_flags == CF_UC_COUNT || step) &&
+                uc->emu_counter >= uc->emu_count) {
+                uc_emu_stop(uc);
+                continue;
+            }
+            cflags |= count_flags;
+            if (step) {
                 cflags = (cflags & ~CF_COUNT_MASK) | 1;
             }
 

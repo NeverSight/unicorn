@@ -313,6 +313,11 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
            and shift if to the number of actually executed instructions */
         cpu_neg(cpu)->icount_decr.u16.low += num_insns - i;
     }
+    if (reset_icount && (tb_cflags(tb) & CF_UC_COUNT)) {
+        /* A precise SMC retry resumes at instruction i. Refund both the
+         * uncommitted instruction and its unexecuted successors. */
+        cpu->uc->emu_counter -= num_insns - i;
+    }
     restore_state_to_opc(env, tb, data);
 
     return 0;
@@ -1726,6 +1731,13 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     }
     if (max_insns > TCG_MAX_INSNS) {
         max_insns = TCG_MAX_INSNS;
+    }
+    if (cflags & CF_UC_COUNT) {
+        /* Do not fetch beyond a short run just to determine the TB size. */
+        size_t left = cpu->uc->emu_count - cpu->uc->emu_counter;
+        if (left < max_insns) {
+            max_insns = left;
+        }
     }
     if (cpu->singlestep_enabled) {
         max_insns = 1;

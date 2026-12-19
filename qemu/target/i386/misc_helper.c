@@ -2,6 +2,7 @@
  *  x86 misc helpers
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -27,6 +28,28 @@
 
 #include "uc_priv.h"
 #include "tcg/tcg-apple-jit.h"
+
+/* Called on every entry, including direct chains. A cached TB can exceed
+ * the final allowance. Redispatch only that tail with an exact count key. */
+void helper_x86_count_block(CPUX86State *env, void *opaque)
+{
+    const TranslationBlock *tb = opaque;
+    uc_engine *uc = env->uc;
+    size_t left = uc->emu_count - uc->emu_counter;
+
+    if (likely(left >= tb->icount)) {
+        uc->emu_counter += tb->icount;
+        return;
+    }
+
+    env->eip = tb->pc - tb->cs_base;
+    if (!left) {
+        uc_emu_stop(uc);
+    } else {
+        uc->cpu->cflags_next_tb = curr_cflags() | (uint32_t)left;
+    }
+    cpu_loop_exit_noexc(uc->cpu);
+}
 
 void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
 {

@@ -2,6 +2,7 @@
  * Physical memory management
  *
  * Copyright 2011 Red Hat, Inc. and/or its affiliates
+ * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -232,6 +233,9 @@ static void memory_region_remove_mapped_block(struct uc_struct *uc, MemoryRegion
     for (i = 0; i < uc->mapped_block_count; i++) {
         if (uc->mapped_blocks[i] == mr) {
             uc->mapped_block_count--;
+            if (!mr->ram) {
+                uc->mapped_mmio_count--;
+            }
             //shift remainder of array down over deleted pointer
             memmove(&uc->mapped_blocks[i], &uc->mapped_blocks[i + 1], sizeof(MemoryRegion*) * (uc->mapped_block_count - i));
             if (free) {
