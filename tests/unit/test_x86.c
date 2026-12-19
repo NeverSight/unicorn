@@ -127,8 +127,8 @@ typedef struct _INSN_IN_RESULT {
     int size;
 } INSN_IN_RESULT;
 
-static void test_x86_in_callback(uc_engine *uc, uint32_t port, int size,
-                                 void *user_data)
+static uint32_t test_x86_in_callback(uc_engine *uc, uint32_t port, int size,
+                                     void *user_data)
 {
     INSN_IN_RESULT *result = (INSN_IN_RESULT *)user_data;
     uint32_t eip;
@@ -138,6 +138,7 @@ static void test_x86_in_callback(uc_engine *uc, uint32_t port, int size,
 
     OK(uc_reg_read(uc, UC_X86_REG_EIP, (void*)&eip));
     TEST_CHECK(eip == code_start);
+    return 0x12345678;
 }
 
 static void test_x86_in(void)
@@ -154,6 +155,9 @@ static void test_x86_in(void)
     OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
     TEST_CHECK(result.port == 0x10);
     TEST_CHECK(result.size == 4);
+    uint32_t eax;
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == 0x12345678);
 
     OK(uc_hook_del(uc, hook));
     OK(uc_close(uc));
@@ -207,9 +211,9 @@ typedef struct _MEM_HOOK_RESULTS {
     MEM_HOOK_RESULT results[16];
 } MEM_HOOK_RESULTS;
 
-static bool test_x86_mem_hook_all_callback(uc_engine *uc, uc_mem_type type,
+static void test_x86_mem_hook_all_callback(uc_engine *uc, uc_mem_type type,
                                            uint64_t address, int size,
-                                           uint64_t value, void *user_data)
+                                           int64_t value, void *user_data)
 {
     MEM_HOOK_RESULTS *r = (MEM_HOOK_RESULTS *)user_data;
     uint64_t count = r->count;
@@ -223,18 +227,21 @@ static bool test_x86_mem_hook_all_callback(uc_engine *uc, uc_mem_type type,
     r->results[count].size = size;
     r->results[count].value = value;
     r->count++;
+}
 
-    if (type == UC_MEM_READ_UNMAPPED) {
-        uc_mem_map(uc, address, 0x1000, UC_PROT_ALL);
-    }
-
-    return true;
+static bool test_x86_mem_hook_all_fault(uc_engine *uc, uc_mem_type type,
+                                        uint64_t address, int size,
+                                        int64_t value, void *user_data)
+{
+    test_x86_mem_hook_all_callback(uc, type, address, size, value, user_data);
+    return type == UC_MEM_READ_UNMAPPED &&
+           uc_mem_map(uc, address, 0x1000, UC_PROT_ALL) == UC_ERR_OK;
 }
 
 static void test_x86_mem_hook_all(void)
 {
     uc_engine *uc;
-    uc_hook hook;
+    uc_hook hook, fault;
     // mov eax, 0xdeadbeef;
     // mov [0x8000], eax;
     // mov eax, [0x10000];
@@ -247,8 +254,10 @@ static void test_x86_mem_hook_all(void)
 
     uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
     OK(uc_mem_map(uc, 0x8000, 0x1000, UC_PROT_ALL));
-    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_VALID | UC_HOOK_MEM_INVALID,
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_VALID,
                    test_x86_mem_hook_all_callback, &r, 1, 0));
+    OK(uc_hook_add(uc, &fault, UC_HOOK_MEM_INVALID,
+                   test_x86_mem_hook_all_fault, &r, 1, 0));
 
     OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
     TEST_CHECK(r.count == 3);
@@ -260,6 +269,7 @@ static void test_x86_mem_hook_all(void)
     }
 
     OK(uc_hook_del(uc, hook));
+    OK(uc_hook_del(uc, fault));
     OK(uc_close(uc));
 }
 
@@ -6834,7 +6844,7 @@ typedef struct TestX86ApxWriteRepair {
 static bool test_x86_apx_repair_cross_page_write(uc_engine *uc,
                                                  uc_mem_type type,
                                                  uint64_t address, int size,
-                                                 uint64_t value,
+                                                 int64_t value,
                                                  void *user_data)
 {
     TestX86ApxWriteRepair *repair = user_data;
