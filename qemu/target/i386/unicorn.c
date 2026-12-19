@@ -10,6 +10,10 @@
 #include <unicorn/x86.h> /* needed for uc_x86_mmr */
 #include "unicorn.h"
 
+/* FPn and STn expose the same two host-endian fields without trailing
+ * structure padding, even in unaligned buffers from packed contexts. */
+enum { X86_FP_BYTES = sizeof(uint64_t) + sizeof(uint16_t) };
+QEMU_BUILD_BUG_ON(offsetof(floatx80, high) != sizeof(uint64_t));
 #define FPST(n) (env->fpregs[(env->fpstt + (n)) & 7].d)
 
 #define X86_NON_CS_FLAGS (DESC_P_MASK | DESC_S_MASK | DESC_W_MASK | DESC_A_MASK)
@@ -18,9 +22,6 @@ static void load_seg_16_helper(CPUX86State *env, int seg, uint32_t selector)
     cpu_x86_load_seg_cache(env, seg, selector, (selector << 4), 0xffff,
                            X86_NON_CS_FLAGS);
 }
-
-void cpu_get_fp80(uint64_t *pmant, uint16_t *pexp, floatx80 f);
-floatx80 cpu_set_fp80(uint64_t mant, uint16_t upper);
 
 extern void helper_wrmsr(CPUX86State *env);
 extern void helper_rdmsr(CPUX86State *env);
@@ -399,31 +400,17 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
     switch (regid) {
     default:
         break;
-    case UC_X86_REG_FP0:
-    case UC_X86_REG_FP1:
-    case UC_X86_REG_FP2:
-    case UC_X86_REG_FP3:
-    case UC_X86_REG_FP4:
-    case UC_X86_REG_FP5:
-    case UC_X86_REG_FP6:
-    case UC_X86_REG_FP7: {
-        CHECK_REG_TYPE(char[10]);
-        floatx80 reg = env->fpregs[regid - UC_X86_REG_FP0].d;
-        cpu_get_fp80(value, (uint16_t *)((char *)value + sizeof(uint64_t)),
-                     reg);
-        return ret;
-    }
     case UC_X86_REG_FPSW: {
         CHECK_REG_TYPE(uint16_t);
         uint16_t fpus = env->fpus;
         fpus = fpus & ~0x3800;
         fpus |= (env->fpstt & 0x7) << 11;
-        *(uint16_t *)value = fpus;
+        stw_he_p(value, fpus);
         return ret;
     }
     case UC_X86_REG_FPCW:
         CHECK_REG_TYPE(uint16_t);
-        *(uint16_t *)value = env->fpuc;
+        stw_he_p(value, env->fpuc);
         return ret;
     case UC_X86_REG_FPTAG: {
         CHECK_REG_TYPE(uint16_t);
@@ -446,13 +433,13 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
                     /* zero */
                     fptag |= 1;
                 } else if (exp == 0 || exp == MAXEXPD ||
-                           (mant & (1LL << 63)) == 0) {
+                           (mant & (UINT64_C(1) << 63)) == 0) {
                     /* NaNs, infinity, denormal */
                     fptag |= 2;
                 }
             }
         }
-        *(uint16_t *)value = fptag;
+        stw_he_p(value, fptag);
         return ret;
     }
     case UC_X86_REG_K0:
@@ -489,29 +476,29 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
     case UC_X86_REG_ST5:
     case UC_X86_REG_ST6:
     case UC_X86_REG_ST7: {
-        CHECK_REG_TYPE(char[10]);
-        memcpy(value, &FPST(regid - UC_X86_REG_ST0), 10);
+        CHECK_REG_TYPE(char[X86_FP_BYTES]);
+        memcpy(value, &FPST(regid - UC_X86_REG_ST0), X86_FP_BYTES);
         return ret;
     }
     case UC_X86_REG_FIP:
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->fpip;
+        stq_he_p(value, env->fpip);
         return ret;
     case UC_X86_REG_FCS:
         CHECK_REG_TYPE(uint16_t);
-        *(uint16_t *)value = env->fpcs;
+        stw_he_p(value, env->fpcs);
         return ret;
     case UC_X86_REG_FDP:
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->fpdp;
+        stq_he_p(value, env->fpdp);
         return ret;
     case UC_X86_REG_FDS:
         CHECK_REG_TYPE(uint16_t);
-        *(uint16_t *)value = env->fpds;
+        stw_he_p(value, env->fpds);
         return ret;
     case UC_X86_REG_FOP:
         CHECK_REG_TYPE(uint16_t);
-        *(uint16_t *)value = env->fpop;
+        stw_he_p(value, env->fpop);
         return ret;
     }
 
@@ -862,6 +849,12 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         break;
     }
 
+    if (regid - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
+        CHECK_REG_TYPE(char[X86_FP_BYTES]);
+        memcpy(value, &env->fpregs[regid - UC_X86_REG_FP0].d, X86_FP_BYTES);
+        return ret;
+    }
+
     unsigned index;
     switch (vector_view(mode, regid, &index)) {
     case 2:
@@ -890,35 +883,21 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
     switch (regid) {
     default:
         break;
-    case UC_X86_REG_FP0:
-    case UC_X86_REG_FP1:
-    case UC_X86_REG_FP2:
-    case UC_X86_REG_FP3:
-    case UC_X86_REG_FP4:
-    case UC_X86_REG_FP5:
-    case UC_X86_REG_FP6:
-    case UC_X86_REG_FP7: {
-        CHECK_REG_TYPE(char[10]);
-        uint64_t mant = *(uint64_t *)value;
-        uint16_t upper = *(uint16_t *)((char *)value + sizeof(uint64_t));
-        env->fpregs[regid - UC_X86_REG_FP0].d = cpu_set_fp80(mant, upper);
-        return ret;
-    }
     case UC_X86_REG_FPSW: {
         CHECK_REG_TYPE(uint16_t);
-        uint16_t fpus = *(uint16_t *)value;
+        uint16_t fpus = lduw_he_p(value);
         env->fpus = fpus & ~0x3800;
         env->fpstt = (fpus >> 11) & 0x7;
         return ret;
     }
     case UC_X86_REG_FPCW:
         CHECK_REG_TYPE(uint16_t);
-        cpu_set_fpuc(env, *(uint16_t *)value);
+        cpu_set_fpuc(env, lduw_he_p(value));
         return ret;
     case UC_X86_REG_FPTAG: {
         CHECK_REG_TYPE(uint16_t);
         int i;
-        uint16_t fptag = *(uint16_t *)value;
+        uint16_t fptag = lduw_he_p(value);
         for (i = 0; i < 8; i++) {
             env->fptags[i] = ((fptag & 3) == 3);
             fptag >>= 2;
@@ -967,29 +946,29 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
     case UC_X86_REG_ST5:
     case UC_X86_REG_ST6:
     case UC_X86_REG_ST7: {
-        CHECK_REG_TYPE(char[10]);
-        memcpy(&FPST(regid - UC_X86_REG_ST0), value, 10);
+        CHECK_REG_TYPE(char[X86_FP_BYTES]);
+        memcpy(&FPST(regid - UC_X86_REG_ST0), value, X86_FP_BYTES);
         return ret;
     }
     case UC_X86_REG_FIP:
         CHECK_REG_TYPE(uint64_t);
-        env->fpip = *(uint64_t *)value;
+        env->fpip = ldq_he_p(value);
         return ret;
     case UC_X86_REG_FCS:
         CHECK_REG_TYPE(uint16_t);
-        env->fpcs = *(uint16_t *)value;
+        env->fpcs = lduw_he_p(value);
         return ret;
     case UC_X86_REG_FDP:
         CHECK_REG_TYPE(uint64_t);
-        env->fpdp = *(uint64_t *)value;
+        env->fpdp = ldq_he_p(value);
         return ret;
     case UC_X86_REG_FDS:
         CHECK_REG_TYPE(uint16_t);
-        env->fpds = *(uint16_t *)value;
+        env->fpds = lduw_he_p(value);
         return ret;
     case UC_X86_REG_FOP:
         CHECK_REG_TYPE(uint16_t);
-        env->fpop = *(uint16_t *)value;
+        env->fpop = lduw_he_p(value);
         return ret;
     }
 
@@ -1409,6 +1388,12 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
 #endif
     default:
         break;
+    }
+
+    if (regid - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
+        CHECK_REG_TYPE(char[X86_FP_BYTES]);
+        memcpy(&env->fpregs[regid - UC_X86_REG_FP0].d, value, X86_FP_BYTES);
+        return ret;
     }
 
     unsigned index;

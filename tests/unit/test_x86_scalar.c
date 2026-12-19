@@ -934,6 +934,70 @@ static void test_vector_views(void)
     }
 }
 
+/* The x87 API exposes an 80-bit value even when the host pads floatx80.
+ * FPn is a physical register. STn is relative to TOP in the status word. */
+static void test_fp_views(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const uint64_t mantissa[] = {UINT64_C(0x8000000000000001), 0, 1, 3,
+                                 UINT64_C(0xd23456789abcdef0), 0, 5, 7};
+    const uint16_t exponent[] = {0x3fff, 0, 0, 3, 0xbfff, 0x8000, 6, 7};
+    const int controls[] = {UC_X86_REG_FPSW, UC_X86_REG_FPCW, UC_X86_REG_FPTAG,
+                            UC_X86_REG_FIP, UC_X86_REG_FDP, UC_X86_REG_FOP,
+                            UC_X86_REG_FCS, UC_X86_REG_FDS};
+    const uint16_t words[] = {5 << 11, 0x037f, 0xe4e4, 0, 0, 0x345, 7, 8};
+    const uint64_t pointer = UINT64_C(0xffeeddccbbaa9988);
+    enum { width = sizeof(uint64_t) + sizeof(uint16_t) };
+    uint8_t expected[8][width];
+    union {
+        uint64_t align;
+        uint8_t bytes[width + 2];
+    } buf;
+    uint8_t *value = buf.bytes + 1;
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        for (unsigned i = 0; i < 8; ++i) {
+            int id = UC_X86_REG_FP0 + i;
+            size_t size = width + 1;
+            memcpy(expected[i], &mantissa[i], sizeof(uint64_t));
+            memcpy(expected[i] + sizeof(uint64_t), &exponent[i], sizeof(uint16_t));
+            memcpy(value, expected[i], width);
+            OK(uc_reg_write2(uc, id, value, &size));
+            TEST_CHECK(size == width);
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            size = width - 1;
+            uc_assert_err(UC_ERR_OVERFLOW, uc_reg_write2(uc, id, value, &size));
+            uc_assert_err(UC_ERR_OVERFLOW, uc_reg_read2(uc, id, value, &size));
+            TEST_CHECK(value[0] == 0xa5 && value[width - 1] == 0xa5);
+        }
+        for (unsigned i = 0; i < sizeof(controls) / sizeof(controls[0]); ++i) {
+            int id = controls[i];
+            bool wide = id == UC_X86_REG_FIP || id == UC_X86_REG_FDP;
+            size_t bytes = wide ? sizeof(pointer) : sizeof(words[i]);
+            const void *src = wide ? (const void *)&pointer : &words[i];
+            memcpy(value, src, bytes);
+            OK(uc_reg_write(uc, id, value));
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            OK(uc_reg_read(uc, id, value));
+            TEST_CHECK(!memcmp(value, src, bytes));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[bytes] == 0xa5);
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            size_t size = width + 1;
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            OK(uc_reg_read2(uc, UC_X86_REG_FP0 + i, value, &size));
+            TEST_CHECK(size == width && !memcmp(value, expected[i], width));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[width] == 0xa5);
+            OK(uc_reg_read(uc, UC_X86_REG_ST0 + i, value));
+            TEST_CHECK(!memcmp(value, expected[(5 + i) % 8], width));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[width] == 0xa5);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 /* Checked batches stop at the first small buffer. Unchecked transfers
  * must use the same register layout, including in saved contexts. */
 static void test_register_batches(void)
@@ -2134,6 +2198,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"resident_ram", test_resident_ram},
              {"gpr_views", test_gpr_views},
              {"vector_views", test_vector_views},
+             {"fp_views", test_fp_views},
              {"register_batches", test_register_batches},
              {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},
