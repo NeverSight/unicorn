@@ -1193,7 +1193,7 @@ static gboolean invalidate_trace_tb(gpointer key, gpointer value, gpointer data)
      * so the final byte of an interval cannot overflow the comparison. */
     if (hook->begin > hook->end ||
         (tb->pc >= hook->begin && tb->pc <= hook->end) ||
-        ((hook->type & UC_HOOK_CODE) &&
+        ((hook->type & (UC_HOOK_CODE | UC_HOOK_TCG_OPCODE)) &&
          (target_ulong)(hook->begin - tb->pc) < tb_code_span(tb))) {
         tb_phys_invalidate(change->tcg, tb, -1);
     }

@@ -2096,6 +2096,9 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         }
 
         adjust_hook_entries(uc, UC_HOOK_TCG_OPCODE_IDX, 1);
+        /* An opcode call site embeds the hook pointer in generated code. */
+        uc->invalidate_trace(uc, hook);
+        restore_jit_state(uc);
         return UC_ERR_OK;
     }
 
@@ -2160,8 +2163,9 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
             if (!removed && hook->to_delete) {
                 break;
             }
-            if (!removed && (hook->type & (UC_HOOK_CODE | UC_HOOK_BLOCK)) &&
-                hh != uc->count_hook) {
+            if (!removed && hh != uc->count_hook &&
+                (hook->type &
+                 (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_TCG_OPCODE))) {
                 uc->invalidate_trace(uc, hook);
             }
             hook->to_delete = true;

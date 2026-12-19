@@ -469,6 +469,49 @@ static void test_traced_slices(void)
     }
 }
 
+struct sub_trace {
+    uint64_t pc;
+    unsigned count;
+};
+
+static void record_sub(uc_engine *uc, uint64_t pc, uint64_t left, uint64_t right,
+                       uint32_t size, void *opaque)
+{
+    struct sub_trace *trace = opaque;
+    TEST_CHECK(pc == trace->pc);
+    trace->count++;
+}
+
+static void test_cached_opcode_changes(void)
+{
+    /* A cached back edge survives the end of each run. Both observers use
+     * the same callback with disjoint bounds in the middle of one TB. */
+    const uint8_t code[] = {0x90, 0x29, 0xd8, 0x29, 0xd8, 0xff, 0xc9, 0x75, 0xf7};
+    struct sub_trace one = {Code + 1}, two = {Code + 3};
+    uc_engine *uc;
+    uc_hook first, second;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    for (unsigned i = 0; i < 6; ++i) {
+        uint32_t trips = 8;
+        if (i == 1 || i == 2) {
+            struct sub_trace *trace = i == 1 ? &one : &two;
+            OK(uc_hook_add(uc, i == 1 ? &first : &second, UC_HOOK_TCG_OPCODE,
+                           record_sub, trace, trace->pc, trace->pc,
+                           UC_TCG_OP_SUB, UC_TCG_OP_FLAG_DIRECT));
+        } else if (i == 3 || i == 4) {
+            OK(uc_hook_del(uc, i == 3 ? first : second));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(one.count == (i == 0 ? 0 : i == 1 ? 8 : 16));
+        TEST_CHECK(two.count == (i < 2 ? 0 : i == 2 ? 8 : 16));
+        check_reg(uc, UC_X86_REG_RIP, Code + sizeof(code));
+    }
+    OK(uc_close(uc));
+}
+
 static void test_exit_page_boundary(void)
 {
     /* JMP to the next page, where the first run must not fetch anything.
@@ -506,6 +549,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"callback_transition", test_callback_transition},
              {"cached_trace_changes", test_cached_trace_changes},
              {"traced_slices", test_traced_slices},
+             {"cached_opcode_changes", test_cached_opcode_changes},
              {"page_tail_and_fault", test_page_tail_and_fault},
              {"warm_loop", test_warm_loop},
              {"counted_loop_tail", test_counted_loop_tail},
