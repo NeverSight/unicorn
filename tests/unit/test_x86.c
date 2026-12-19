@@ -10416,7 +10416,7 @@ static void test_x86_mmio(void)
 
 static bool test_x86_missing_code_callback(uc_engine *uc, uc_mem_type type,
                                            uint64_t address, int size,
-                                           uint64_t value, void *user_data)
+                                           int64_t value, void *user_data)
 {
     char code[] = "\x41\x4a"; // inc ecx; dec edx;
     uint64_t algined_address = address & 0xFFFFFFFFFFFFF000ULL;
@@ -10504,7 +10504,7 @@ static void test_x86_smc_add(void)
 
 static void test_x86_smc_mem_hook_callback(uc_engine *uc, uc_mem_type t,
                                            uint64_t addr, int size,
-                                           uint64_t value, void *user_data)
+                                           int64_t value, void *user_data)
 {
     uint64_t write_addresses[] = {0x1030, 0x1010, 0x1010, 0x1018,
                                   0x1018, 0x1029, 0x1029};
@@ -11163,7 +11163,7 @@ static void test_x86_hook_tcg_op(void)
     OK(uc_close(uc));
 }
 
-static bool test_x86_cmpxchg_mem_hook(uc_engine *uc, uc_mem_type type,
+static void test_x86_cmpxchg_mem_hook(uc_engine *uc, uc_mem_type type,
                                       uint64_t address, int size, int64_t val,
                                       void *data)
 {
@@ -11172,8 +11172,6 @@ static bool test_x86_cmpxchg_mem_hook(uc_engine *uc, uc_mem_type type,
     } else {
         *((int *)data) |= 2;
     }
-
-    return true;
 }
 
 static void test_x86_cmpxchg(void)
@@ -11400,7 +11398,7 @@ static void test_x86_pdep32_zero_extend(void)
 }
 
 static void test_x86_nested_emu_start_cb(uc_engine *uc, uint64_t addr,
-                                         size_t size, void *data)
+                                         uint32_t size, void *data)
 {
     OK(uc_emu_start(uc, code_start + 1, code_start + 2, 0, 0));
 }
@@ -11433,7 +11431,7 @@ static void test_x86_nested_emu_start(void)
 }
 
 static void test_x86_nested_emu_stop_cb(uc_engine *uc, uint64_t addr,
-                                        size_t size, void *data)
+                                        uint32_t size, void *data)
 {
     OK(uc_emu_start(uc, code_start + 1, code_start + 2, 0, 0));
     // ecx shouldn't be changed!
@@ -11512,7 +11510,7 @@ static void test_x86_eflags_reserved_bit(void)
 }
 
 static void test_x86_nested_uc_emu_start_exits_cb(uc_engine *uc, uint64_t addr,
-                                                  size_t size, void *data)
+                                                  uint32_t size, void *data)
 {
     OK(uc_emu_start(uc, code_start + 5, code_start + 6, 0, 0));
 }
@@ -11541,7 +11539,7 @@ static void test_x86_nested_uc_emu_start_exits(void)
 }
 
 static bool test_x86_correct_address_in_small_jump_hook_callback(
-    uc_engine *uc, int type, uint64_t address, int size, int64_t value,
+    uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value,
     void *user_data)
 {
     // Check registers
@@ -11588,7 +11586,7 @@ static void test_x86_correct_address_in_small_jump_hook(void)
 }
 
 static bool test_x86_correct_address_in_long_jump_hook_callback(
-    uc_engine *uc, int type, uint64_t address, int size, int64_t value,
+    uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value,
     void *user_data)
 {
     // Check registers
@@ -12059,6 +12057,8 @@ static void test_x86_read_virtual(void)
         uc_vmem_read(uc, 0x1000, UC_PROT_WRITE, &tmp, sizeof(tmp)));
     TEST_CHECK(parrent == 60);
     TEST_CHECK(child == 42);
+    OK(uc_context_free(context));
+    OK(uc_close(uc));
 }
 
 static bool test_x86_vtlb_callback(uc_engine *uc, uint64_t addr,
@@ -12141,11 +12141,10 @@ static void test_x86_0xff_lcall(void)
     OK(uc_close(uc));
 }
 
-static bool test_x86_64_not_overwriting_tmp0_for_pc_update_cb(
-    uc_engine *uc, uc_mem_type type, uint64_t address, int size, uint64_t value,
+static void test_x86_64_not_overwriting_tmp0_for_pc_update_cb(
+    uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value,
     void *user_data)
 {
-    return true;
 }
 
 // https://github.com/unicorn-engine/unicorn/issues/1717
@@ -12434,13 +12433,12 @@ static void test_rex_x64(void)
     }
 }
 
-static bool test_x86_ro_segfault_cb(uc_engine *uc, uc_mem_type type,
-                                    uint64_t address, int size, uint64_t value,
+static void test_x86_ro_segfault_cb(uc_engine *uc, uc_mem_type type,
+                                    uint64_t address, int size, int64_t value,
                                     void *user_data)
 {
     const char code[] = "\xA1\x00\x10\x00\x00\xA1\x00\x10\x00\x00";
     OK(uc_mem_write(uc, address, code, sizeof(code) - 1));
-    return true;
 }
 
 static void test_x86_ro_segfault(void)
@@ -12466,7 +12464,7 @@ static void test_x86_ro_segfault(void)
     OK(uc_close(uc));
 }
 
-static bool test_x86_hook_insn_rdtsc_cb(uc_engine *uc, void *user_data)
+static int test_x86_hook_insn_rdtsc_cb(uc_engine *uc, void *user_data)
 {
     uint64_t h = 0x00000000FEDCBA98;
     OK(uc_reg_write(uc, UC_X86_REG_RDX, &h));
@@ -12503,7 +12501,7 @@ static void test_x86_hook_insn_rdtsc(void)
     OK(uc_close(uc));
 }
 
-static bool test_x86_hook_insn_rdtscp_cb(uc_engine *uc, void *user_data)
+static int test_x86_hook_insn_rdtscp_cb(uc_engine *uc, void *user_data)
 {
     uint64_t h = 0x0000000001234567;
     OK(uc_reg_write(uc, UC_X86_REG_RDX, &h));
@@ -12552,7 +12550,7 @@ static void test_x86_hook_insn_rdtscp(void)
     OK(uc_close(uc));
 }
 
-static void test_x86_dr7()
+static void test_x86_dr7(void)
 {
     uc_engine *uc;
     char code[] =
@@ -12575,7 +12573,7 @@ static void test_x86_hook_block_cb(uc_engine *uc, uint64_t address,
     *((uint64_t *)user_data) += 1;
 }
 
-static void test_x86_hook_block()
+static void test_x86_hook_block(void)
 {
     uc_engine *uc;
     char code[] = "\xeb\x02\x90\x90\x90\x90\x90\x90"; // jmp 4; nop; nop; nop;
@@ -12593,7 +12591,7 @@ static void test_x86_hook_block()
     OK(uc_close(uc));
 }
 
-static bool test_x86_mem_hooks_pc_guarante_mem(uc_engine *uc, uc_mem_type type,
+static void test_x86_mem_hooks_pc_guarante_mem(uc_engine *uc, uc_mem_type type,
                                                uint64_t addr, int size,
                                                int64_t val, void *data)
 {
@@ -12602,7 +12600,6 @@ static bool test_x86_mem_hooks_pc_guarante_mem(uc_engine *uc, uc_mem_type type,
         OK(uc_reg_read(uc, UC_X86_REG_EIP, (void*)&eip));
         TEST_CHECK(eip == code_start + 1);
     }
-    return true;
 }
 
 static void test_x86_mem_hooks_pc_guarantee(void)
