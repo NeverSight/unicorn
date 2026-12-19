@@ -2,6 +2,8 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
+/* Modified by NeverD contributors, 2026-12-19: execution state and contexts. */
+
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
 
@@ -446,6 +448,10 @@ struct uc_struct {
     bool skip_sync_pc_on_exit;
 };
 
+/* Context register access casts the payload to its target CPU state.
+ * Match the alignment of SIMD and floating-point register storage. */
+#define UC_CONTEXT_ALIGNMENT 16
+
 // Metadata stub for the variable-size cpu context used with uc_context_*()
 struct uc_context {
     size_t context_size;  // size of the real internal context structure
@@ -455,7 +461,7 @@ struct uc_context {
     bool ramblock_freed;  // wheter there was a some ramblock freed
     RAMBlock *last_block; // The last element of the ramblock list
     FlatView *fv;         // The current flatview of the memory
-    char data[0];         // context
+    QEMU_ALIGN(UC_CONTEXT_ALIGNMENT, char data[0]);
 };
 
 // We have to support 32bit system so we can't hold uint64_t on void*

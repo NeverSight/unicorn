@@ -2348,8 +2348,9 @@ uc_err uc_context_alloc(uc_engine *uc, uc_context **context)
 
     UC_INIT(uc);
 
-    *_context = g_malloc(size);
+    *_context = qemu_try_memalign(UC_CONTEXT_ALIGNMENT, size);
     if (*_context) {
+        memset(*_context, 0, sizeof(uc_context));
         (*_context)->context_size = size - sizeof(uc_context);
         (*_context)->arch = uc->arch;
         (*_context)->mode = uc->mode;
@@ -2711,7 +2712,8 @@ uc_err uc_context_free(uc_context *context)
         free(context->fv->ranges);
         g_free(context->fv);
     }
-    return uc_free(context);
+    qemu_vfree(context);
+    return UC_ERR_OK;
 }
 
 typedef struct _uc_ctl_exit_request {
