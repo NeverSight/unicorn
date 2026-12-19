@@ -12,4 +12,5 @@ uc_err reg_write_x86_64(void *env, int mode, unsigned int regid,
                         const void *value, size_t *size, int *setpc);
 
 void uc_init_x86_64(struct uc_struct *uc);
+bool x86_step_scalar(struct uc_struct *uc, uint64_t pc, uint64_t until);
 #endif

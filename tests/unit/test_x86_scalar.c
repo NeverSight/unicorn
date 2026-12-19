@@ -188,6 +188,104 @@ static void test_rotate_through_carry(void)
     OK(uc_close(uc));
 }
 
+static void test_stepping_permissions(void)
+{
+    /* mov eax,[rdi] / inc eax / mov [rdi],eax / jmp start */
+    const uint8_t code[] = {0x8b, 0x07, 0xff, 0xc0, 0x89, 0x07, 0xeb, 0xf8};
+    uc_engine *uc;
+    uint64_t ptr = Data;
+    uint32_t word = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    for (unsigned i = 0; i < 64; ++i) {
+        uint64_t start = Code + 2 * (i % 4);
+        OK(uc_emu_start(uc, start, 0, 0, 1));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) ==
+                   Code + 2 * ((i + 1) % 4));
+    }
+    OK(uc_mem_read(uc, Data, &word, sizeof(word)));
+    TEST_CHECK(LEINT32(word) == 16);
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ));
+    OK(uc_emu_start(uc, Code + 2, Code + 2, 0, 1));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 16);
+    OK(uc_emu_start(uc, Code + 2, 0, 0, 1));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 17);
+    uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(uc, Code + 4, 0, 0, 1));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 4);
+    OK(uc_mem_read(uc, Data, &word, sizeof(word)));
+    TEST_CHECK(LEINT32(word) == 16);
+    OK(uc_mem_protect(uc, Code, Page, UC_PROT_READ));
+    uc_assert_err(UC_ERR_FETCH_PROT, uc_emu_start(uc, Code + 2, 0, 0, 1));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 17);
+    OK(uc_close(uc));
+}
+
+static void test_step_code_changes(void)
+{
+    uc_engine *uc;
+    uint8_t mov[] = {0xb8, 0, 0, 0, 0};
+    uint8_t movabs[] = {0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0};
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    for (unsigned i = 1; i <= 8; ++i) {
+        mov[1] = i;
+        movabs[9] = i;
+        OK(uc_mem_write(uc, Code, mov, sizeof(mov)));
+        OK(uc_mem_write(uc, Code + 16, movabs, sizeof(movabs)));
+        OK(uc_ctl_remove_cache(uc, Code, Code + Page));
+        for (unsigned j = 0; j < 2; ++j) {
+            OK(uc_emu_start(uc, Code, 0, 0, 1));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == i);
+            OK(uc_emu_start(uc, Code + 16, 0, 0, 1));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) ==
+                       ((uint64_t)i << 56));
+        }
+    }
+    OK(uc_close(uc));
+}
+
+static void test_pc_widths(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const int regs[] = {UC_X86_REG_IP, UC_X86_REG_EIP, UC_X86_REG_RIP};
+    for (unsigned i = 0; i < 3; ++i) {
+        uc_engine *uc;
+        uint64_t initial = UINT64_C(0x1122334455667788);
+        OK(uc_open(UC_ARCH_X86, modes[i], &uc));
+        if (i == 2) {
+            OK(uc_reg_write(uc, UC_X86_REG_RIP, &initial));
+        } else {
+            uint32_t low = (uint32_t)initial;
+            OK(uc_reg_write(uc, UC_X86_REG_EIP, &low));
+        }
+        for (unsigned j = 0; j < (i == 2 ? 3 : 2); ++j) {
+            uint64_t value = UINT64_MAX;
+            size_t bytes = (2u << j) - 1;
+            uc_assert_err(UC_ERR_OVERFLOW,
+                          uc_reg_read2(uc, regs[j], &value, &bytes));
+            TEST_CHECK(value == UINT64_MAX);
+            bytes = sizeof(value);
+            OK(uc_reg_read2(uc, regs[j], &value, &bytes));
+            TEST_CHECK(bytes == (2u << j));
+            if (j == 0) {
+                uint16_t ip;
+                memcpy(&ip, &value, sizeof(ip));
+                TEST_CHECK(ip == (uint16_t)initial);
+            } else if (j == 1) {
+                uint32_t eip;
+                memcpy(&eip, &value, sizeof(eip));
+                TEST_CHECK(eip == (uint32_t)initial);
+            } else {
+                TEST_CHECK(value == initial);
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_fallback(void)
 {
     /* mov eax,-1 / add eax,1 / adc ebx,0 / mov [rdi],ebx /
@@ -237,6 +335,9 @@ TEST_LIST = {{"scalar32", test_scalar32},
              {"scalar64", test_scalar64},
              {"preserve_arithmetic_flags", test_preserve_arithmetic_flags},
              {"rotate_through_carry", test_rotate_through_carry},
+             {"stepping_permissions", test_stepping_permissions},
+             {"step_code_changes", test_step_code_changes},
+             {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},
              {"fetch_boundaries", test_fetch_boundaries},
              {NULL, NULL}};

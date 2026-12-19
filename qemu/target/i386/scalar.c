@@ -10,6 +10,7 @@
 #include "qemu/atomic.h"
 #include "scalar.h"
 #include "uc_priv.h"
+#include "unicorn.h"
 
 /* Group 1 extensions and the corresponding primary opcodes. Carry-consuming
  * instructions, prefixes other than one REX, and all other forms use TCG. */
@@ -117,10 +118,41 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
     return n + bytes;
 }
 
+/* Peek without promoting a victim. This keeps a code page and a data page
+ * resident when they have the same direct-mapped index. Exact comparison
+ * intentionally rejects every slow flag, including write protection. */
+static inline target_ulong scalar_tag(const CPUTLBEntry *entry,
+                                      MMUAccessType access)
+{
+    return access == MMU_INST_FETCH ? entry->addr_code :
+           access == MMU_DATA_LOAD ? entry->addr_read : entry->addr_write;
+}
+
+static inline void *scalar_cached_ptr(CPUX86State *env, target_ulong addr,
+                                      int mmu, MMUAccessType access)
+{
+    target_ulong page = addr & TARGET_PAGE_MASK;
+    CPUTLBEntry *entry = tlb_entry(env, mmu, addr);
+    target_ulong tag = scalar_tag(entry, access);
+
+    if (tag == page) {
+        return (void *)((uintptr_t)addr + entry->addend);
+    }
+    if ((tag & TARGET_PAGE_MASK) != page) {
+        for (unsigned i = 0; i < CPU_VTLB_SIZE; ++i) {
+            entry = &env_tlb(env)->d[mmu].vtable[i];
+            if (scalar_tag(entry, access) == page) {
+                return (void *)((uintptr_t)addr + entry->addend);
+            }
+        }
+    }
+    return NULL;
+}
+
 /* The regular TLB is the sole authority for access permissions and slow
  * paths. Never bypass a write trap, observer, device or split access. */
 static bool scalar_memory(CPUX86State *env, const X86ScalarInsn *insn,
-                          bool code64)
+                          bool code64, bool probe)
 {
     target_ulong addr = env->regs[insn->src] + insn->value;
     unsigned width = insn->wide ? 8 : 4;
@@ -133,10 +165,17 @@ static bool scalar_memory(CPUX86State *env, const X86ScalarInsn *insn,
     if ((addr & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - width) {
         return false;
     }
-    p = tlb_vaddr_to_host(env, addr, load ? MMU_DATA_LOAD : MMU_DATA_STORE,
-                          cpu_mmu_index(env, false));
+    int mmu = cpu_mmu_index(env, false);
+    MMUAccessType access = load ? MMU_DATA_LOAD : MMU_DATA_STORE;
+    p = scalar_cached_ptr(env, addr, mmu, access);
     if (!p) {
-        return false;
+        if (!probe) {
+            return false;
+        }
+        p = tlb_vaddr_to_host(env, addr, access, mmu);
+        if (!p) {
+            return false;
+        }
     }
     if (load) {
         env->regs[insn->dst] = insn->wide ? ldq_le_p(p) : ldl_le_p(p);
@@ -148,10 +187,25 @@ static bool scalar_memory(CPUX86State *env, const X86ScalarInsn *insn,
     return true;
 }
 
+/* Single steps enter with the public, materialized flags. A run inside
+ * cpu_exec uses the same lazy flag representation as TCG. */
+typedef enum ScalarRun {
+    SCALAR_STEP,
+    SCALAR_PREFIX,
+} ScalarRun;
+
+static inline uint32_t scalar_flags(CPUX86State *env, ScalarRun run)
+{
+    if (run == SCALAR_STEP) {
+        return env->eflags & (CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+    }
+    return cpu_cc_compute_all(env, env->cc_op);
+}
+
 /* Keep the same lazy flag representation as the translator. In particular
  * INC and DEC retain carry, and ROL/ROR replace only overflow and carry. */
-static bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
-                           bool code64, target_ulong *next)
+static inline bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
+                                  bool code64, target_ulong *next, ScalarRun run)
 {
     target_ulong mask = insn->wide ? UINT64_MAX : UINT32_MAX;
     target_ulong a = env->regs[insn->dst] & mask;
@@ -162,13 +216,13 @@ static bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
     switch (insn->op) {
     case SC_LOAD:
     case SC_STORE:
-        return scalar_memory(env, insn, code64);
+        return scalar_memory(env, insn, code64, run == SCALAR_PREFIX);
     case SC_MOV:
         env->regs[insn->dst] = b & mask;
         return true;
     case SC_JZ:
     case SC_JNZ:
-        if (!!(cpu_cc_compute_all(env, env->cc_op) & CC_Z) !=
+        if (!!(scalar_flags(env, run) & CC_Z) !=
             (insn->op == SC_JZ)) {
             return true;
         }
@@ -197,8 +251,9 @@ static bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
         break;
     case SC_INC:
     case SC_DEC:
-        env->cc_src = helper_cc_compute_c(env->cc_dst, env->cc_src,
-                                          env->cc_src2, env->cc_op);
+        env->cc_src = run == SCALAR_STEP ? env->eflags & CC_C :
+            helper_cc_compute_c(env->cc_dst, env->cc_src, env->cc_src2,
+                                env->cc_op);
         if (insn->op == SC_INC) {
             result = a + 1;
             op = insn->wide ? CC_OP_INCQ : CC_OP_INCL;
@@ -220,7 +275,7 @@ static bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
             shift = bits - shift;
         }
         result = ((a << shift) | (a >> (bits - shift))) & mask;
-        env->cc_src = cpu_cc_compute_all(env, env->cc_op);
+        env->cc_src = scalar_flags(env, run);
         env->cc_dst = right ? result >> (bits - 1) : result & 1;
         env->cc_src2 = ((result >> (bits - 1 - right)) & 1) ^ env->cc_dst;
         env->cc_op = CC_OP_ADCOX;
@@ -238,7 +293,7 @@ static bool scalar_execute(CPUX86State *env, const X86ScalarInsn *insn,
     return true;
 }
 
-static bool scalar_mode(CPUState *cpu, CPUX86State *env, bool code64)
+static inline bool scalar_mode(CPUState *cpu, CPUX86State *env, bool code64)
 {
     return (env->hflags & HF_CS32_MASK) &&
            code64 == (cpu->uc->mode == UC_MODE_64) &&
@@ -314,7 +369,7 @@ bool x86_run_scalar(CPUState *cpu)
         }
         next = pc + size;
         if (next < pc || (!code64 && next > UINT32_MAX) ||
-            !scalar_execute(env, &insn, code64, &next)) {
+            !scalar_execute(env, &insn, code64, &next, SCALAR_PREFIX)) {
             break;
         }
         /* Give back edges to the normal JIT. Commit an exact budget before
@@ -328,4 +383,66 @@ bool x86_run_scalar(CPUState *cpu)
     env->eip = pc;
     uc->emu_counter = uc->emu_count - left;
     return pc == until || (uc->emu_count && !left);
+}
+
+/* Outside cpu_exec there is no exception target. Only exact, already
+ * resident TLB hits are allowed. All misses, faults and retries use the
+ * normal run loop, including instruction fetches spanning two pages. */
+bool x86_step_scalar(uc_engine *uc, uint64_t pc, uint64_t until)
+{
+    CPUState *cpu = uc->cpu;
+    CPUX86State *env = cpu->env_ptr;
+    bool code64 = (env->hflags & HF_CS64_MASK) != 0;
+    unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
+    X86ScalarInsn decoded;
+    const X86ScalarInsn *insn;
+    const uint8_t *code;
+    target_ulong next;
+    int size;
+
+    if (cpu->stopped || cpu->halted || cpu->interrupt_request ||
+        cpu->exit_request || cpu->cflags_next_tb != -1 || uc->stop_request ||
+        uc->exit_request || !scalar_mode(cpu, env, code64)) {
+        return false;
+    }
+    if (pc == until) {
+        env->eip = pc;
+        return true;
+    }
+    code = scalar_cached_ptr(env, pc, cpu_mmu_index(env, true), MMU_INST_FETCH);
+    if (!code) {
+        return false;
+    }
+    X86StepEntry *entry = &X86_CPU(cpu)->step_cache[pc & (X86_STEP_CACHE_SIZE - 1)];
+    uint64_t bytes = available >= sizeof(bytes) ? ldq_le_p(code) : 0;
+    if (likely(entry->length && available >= sizeof(bytes) &&
+               entry->bytes == bytes && entry->code64 == code64)) {
+        size = entry->length;
+        insn = &entry->insn;
+    } else {
+        size = x86_decode_scalar(code, available, code64, &decoded);
+        if (size <= 0) {
+            return false;
+        }
+        insn = &decoded;
+        if (available >= sizeof(bytes) && size <= sizeof(bytes)) {
+            entry->length = size;
+            entry->bytes = bytes;
+            entry->code64 = code64;
+            entry->insn = decoded;
+        }
+    }
+    next = pc + size;
+    if (next < pc || (!code64 && next > UINT32_MAX)) {
+        return false;
+    }
+    if (!scalar_execute(env, insn, code64, &next, SCALAR_STEP)) {
+        return false;
+    }
+    if (insn->op >= SC_ADD && insn->op <= SC_ROR) {
+        env->eflags = cpu_compute_eflags(env);
+    }
+    env->eip = next;
+    uc->emu_counter = 1;
+    return true;
 }

@@ -28,9 +28,6 @@
 #include "qemu/timer.h"
 #include "exec/tb-hash.h"
 #include "exec/tb-lookup.h"
-#ifdef TARGET_I386
-#include "scalar.h"
-#endif
 #include "sysemu/cpus.h"
 #include "uc_priv.h"
 

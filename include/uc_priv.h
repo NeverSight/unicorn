@@ -372,6 +372,7 @@ struct uc_struct {
     struct list hook[UC_HOOK_MAX];
     struct list hooks_to_del;
     int hooks_count[UC_HOOK_MAX];
+    int active_hook_entries;
 
     // hook to count number of instructions for uc_emu_start()
     uc_hook count_hook;

@@ -2,6 +2,7 @@
  * i386 virtual CPU header
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: cache scalar steps outside CPU snapshots.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -23,6 +24,7 @@
 #include "sysemu/tcg.h"
 #include "cpu-qom.h"
 #include "exec/cpu-defs.h"
+#include "scalar.h"
 
 /* The x86 has a strong memory model with some store-after-load re-ordering */
 #define TCG_GUEST_DEFAULT_MO      (TCG_MO_ALL & ~TCG_MO_ST_LD)
@@ -2370,6 +2372,7 @@ struct X86CPU {
 
     CPUNegativeOffsetState neg;
     CPUX86State env;
+    X86StepEntry step_cache[X86_STEP_CACHE_SIZE];
 
     uint64_t ucode_rev;
 

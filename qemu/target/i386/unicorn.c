@@ -260,6 +260,29 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     CPUX86State *env = _env;
     uc_err ret = UC_ERR_ARG;
 
+    /* PC reads dominate external stepping. Share each width across modes
+     * and preserve the checked size contract of uc_reg_read2. */
+#ifdef TARGET_X86_64
+    if (regid == UC_X86_REG_RIP && mode == UC_MODE_64) {
+        CHECK_REG_TYPE(uint64_t);
+        *(uint64_t *)value = env->eip;
+        return ret;
+    }
+#endif
+    if (regid == UC_X86_REG_EIP || regid == UC_X86_REG_IP) {
+        if (mode != UC_MODE_16 && mode != UC_MODE_32 && mode != UC_MODE_64) {
+            return UC_ERR_ARG;
+        }
+        if (regid == UC_X86_REG_EIP) {
+            CHECK_REG_TYPE(uint32_t);
+            *(uint32_t *)value = (uint32_t)env->eip;
+        } else {
+            CHECK_REG_TYPE(uint16_t);
+            *(uint16_t *)value = (uint16_t)env->eip;
+        }
+        return ret;
+    }
+
     switch (regid) {
     default:
         break;
@@ -595,14 +618,6 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             CHECK_REG_TYPE(int16_t);
             *(int16_t *)value = READ_WORD(env->regs[R_EDI]);
             break;
-        case UC_X86_REG_EIP:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = env->eip;
-            break;
-        case UC_X86_REG_IP:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->eip);
-            break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(int16_t);
             *(int16_t *)value = (uint16_t)env->segs[R_CS].selector;
@@ -870,18 +885,6 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         case UC_X86_REG_DIL:
             CHECK_REG_TYPE(int8_t);
             *(int8_t *)value = READ_BYTE_L(env->regs[R_EDI]);
-            break;
-        case UC_X86_REG_RIP:
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->eip;
-            break;
-        case UC_X86_REG_EIP:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->eip);
-            break;
-        case UC_X86_REG_IP:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->eip);
             break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(int16_t);

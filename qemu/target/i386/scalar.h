@@ -4,9 +4,11 @@
 
 /* Plain scalar instructions admitted for one pass through cold code. */
 typedef enum X86ScalarOp {
-    SC_INVALID, SC_MOV, SC_LOAD, SC_STORE, SC_ADD, SC_SUB, SC_CMP, SC_TEST,
-    SC_OR, SC_AND, SC_XOR, SC_INC, SC_DEC, SC_ROL, SC_ROR, SC_JMP, SC_JZ,
-    SC_JNZ
+    SC_INVALID, SC_MOV, SC_LOAD, SC_STORE,
+    /* Operations from SC_ADD through SC_ROR can update arithmetic flags. */
+    SC_ADD, SC_SUB, SC_CMP, SC_TEST, SC_OR, SC_AND, SC_XOR, SC_INC, SC_DEC,
+    SC_ROL, SC_ROR,
+    SC_JMP, SC_JZ, SC_JNZ
 } X86ScalarOp;
 
 typedef struct X86ScalarInsn {
@@ -17,6 +19,16 @@ typedef struct X86ScalarInsn {
     bool immediate;
     target_ulong value;
 } X86ScalarInsn;
+
+/* A hit verifies every byte of the decoded instruction on the current
+ * executable page. No pointers into guest mappings are retained. */
+#define X86_STEP_CACHE_SIZE 32
+typedef struct X86StepEntry {
+    uint64_t bytes;
+    X86ScalarInsn insn;
+    uint8_t length;
+    bool code64;
+} X86StepEntry;
 
 /* Positive byte length, zero for TCG, negative for an incomplete encoding. */
 int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,

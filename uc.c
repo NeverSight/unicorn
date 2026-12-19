@@ -1068,15 +1068,16 @@ static bool unobserved_x86_run(const uc_engine *uc)
         uc->nested_level != 1 || uc->mapped_mmio_count) {
         return false;
     }
-    for (int i = 0; i < UC_HOOK_MAX; ++i) {
-        if (uc->hooks_count[i]) {
-            return false;
-        }
-    }
-    return true;
+    return uc->active_hook_entries == 0;
 }
 
-static void clear_deleted_hooks(uc_engine *uc)
+static void adjust_hook_entries(uc_engine *uc, int index, int delta)
+{
+    uc->hooks_count[index] += delta;
+    uc->active_hook_entries += delta;
+}
+
+static QEMU_NOINLINE void clear_deleted_hooks(uc_engine *uc)
 {
     struct list_item *cur;
     struct hook *hook;
@@ -1095,32 +1096,11 @@ static void clear_deleted_hooks(uc_engine *uc)
     list_clear(&uc->hooks_to_del);
 }
 
-UNICORN_EXPORT
-uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
-                    uint64_t timeout, size_t count)
+/* Keep VM setup, timer creation and callbacks off the resident step path. */
+static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
+                                     uint64_t until, uint64_t timeout,
+                                     size_t count)
 {
-    uc_err err;
-
-    // reset the counter
-    uc->emu_counter = 0;
-    uc->invalid_error = UC_ERR_OK;
-    uc->emulation_done = false;
-    uc->size_recur_mem = 0;
-    uc->timed_out = false;
-
-    // Avoid nested uc_emu_start saves wrong jit states.
-    if (uc->nested_level == 0) {
-        UC_INIT(uc);
-    }
-
-    // Advance the nested levels. We must decrease the level count by one when
-    // we return from uc_emu_start.
-    if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
-        // We can't support so many nested levels.
-        return UC_ERR_RESOURCE;
-    }
-    uc->nested_level++;
-
     uint32_t begin_pc32 = READ_DWORD(begin);
     switch (uc->arch) {
     default:
@@ -1234,7 +1214,6 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         // restore to append mode for uc_hook_add()
         uc->hook_insert = 0;
         if (err != UC_ERR_OK) {
-            uc->nested_level--;
             return err;
         }
     }
@@ -1250,6 +1229,57 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     }
 
     uc->vm_start(uc);
+    return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
+uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+                    uint64_t timeout, size_t count)
+{
+    uc_err err;
+
+    // reset the counter
+    uc->emu_counter = 0;
+    uc->invalid_error = UC_ERR_OK;
+    uc->emulation_done = false;
+    uc->size_recur_mem = 0;
+    uc->timed_out = false;
+
+    // Avoid nested uc_emu_start saves wrong jit states.
+    if (uc->nested_level == 0) {
+        UC_INIT(uc);
+    }
+
+    // Advance the nested levels. We must decrease the level count by one when
+    // we return from uc_emu_start.
+    if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
+        // We can't support so many nested levels.
+        return UC_ERR_RESOURCE;
+    }
+    uc->nested_level++;
+
+#ifdef UNICORN_HAS_X86
+    /* A resident step performs no translation and needs no exception
+     * target. The target must decline before any architectural effects. */
+    if (count == 1 && !timeout && unobserved_x86_run(uc) &&
+        !uc->use_exits && !uc->snapshot_level && !uc->count_hook &&
+        x86_step_scalar(uc, uc->mode == UC_MODE_32 ? READ_DWORD(begin) : begin,
+                        until)) {
+        uc->emu_count = count;
+        uc->exits[0] = until;
+    } else
+#endif
+    {
+        err = start_vm(uc, begin, until, timeout, count);
+        if (err != UC_ERR_OK) {
+            uc->nested_level--;
+            if (!uc->nested_level) {
+                uc->emulation_done = true;
+                restore_jit_state(uc);
+            }
+            return err;
+        }
+    }
 
     uc->nested_level--;
 
@@ -1260,7 +1290,9 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 
         // remove hooks to delete
         // make sure we delete all hooks at the first level.
-        clear_deleted_hooks(uc);
+        if (uc->hooks_to_del.head) {
+            clear_deleted_hooks(uc);
+        }
 
         restore_jit_state(uc);
     }
@@ -2009,7 +2041,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
             }
         }
 
-        uc->hooks_count[UC_HOOK_INSN_IDX]++;
+        adjust_hook_entries(uc, UC_HOOK_INSN_IDX, 1);
         restore_jit_state(uc);
         return UC_ERR_OK;
     }
@@ -2044,7 +2076,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
             }
         }
 
-        uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX]++;
+        adjust_hook_entries(uc, UC_HOOK_TCG_OPCODE_IDX, 1);
         return UC_ERR_OK;
     }
 
@@ -2065,7 +2097,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
                         return UC_ERR_NOMEM;
                     }
                 }
-                uc->hooks_count[i]++;
+                adjust_hook_entries(uc, i, 1);
             }
         }
         i++;
@@ -2099,12 +2131,17 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
     // and store the type mask in the hook pointer.
     for (i = 0; i < UC_HOOK_MAX; i++) {
         if (list_exists(&uc->hook[i], (void *)hook)) {
+            /* Deletion of one handle may span several lists. A second
+             * request before deferred cleanup must not decrement twice. */
+            if (!removed && hook->to_delete) {
+                break;
+            }
             g_hash_table_foreach(hook->hooked_regions, hook_invalidate_region,
                                  uc);
             g_hash_table_remove_all(hook->hooked_regions);
             hook->to_delete = true;
             removed = hook->type;
-            uc->hooks_count[i]--;
+            adjust_hook_entries(uc, i, -1);
             hook_append(&uc->hooks_to_del, hook);
         }
     }
