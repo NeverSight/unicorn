@@ -1172,6 +1172,51 @@ static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start, size_t len)
     invalidate_virtual_range(uc, start, len, 0);
 }
 
+struct trace_change {
+    TCGContext *tcg;
+    const struct hook *hook;
+};
+
+/* Invalidation unlinks chains and removes the TB from the page and jump
+ * tables. The host-PC tree itself stays intact until a flush. */
+static gboolean invalidate_trace_tb(gpointer key, gpointer value, gpointer data)
+{
+    struct trace_change *change = data;
+    const struct hook *hook = change->hook;
+    TranslationBlock *tb = value;
+    (void)key;
+
+    if (tb_cflags(tb) & (CF_INVALID | CF_NOCACHE)) {
+        return false;
+    }
+    /* A code observer may start inside the TB. Subtract in guest width
+     * so the final byte of an interval cannot overflow the comparison. */
+    if (hook->begin > hook->end ||
+        (tb->pc >= hook->begin && tb->pc <= hook->end) ||
+        ((hook->type & UC_HOOK_CODE) &&
+         (target_ulong)(hook->begin - tb->pc) < tb_code_span(tb))) {
+        tb_phys_invalidate(change->tcg, tb, -1);
+    }
+    return false;
+}
+
+/* Check cached guest intervals only when trace hooks change. No guest
+ * address translation, page fault or per-hook region allocation is needed. */
+static void uc_invalidate_trace(struct uc_struct *uc, const struct hook *hook)
+{
+    struct trace_change change = { uc->tcg_ctx, hook };
+    if (!tcg_nb_tbs(change.tcg)) {
+        return;
+    }
+    if (!uc->nested_level && hook->begin > hook->end) {
+        uc_tb_flush(uc);
+        return;
+    }
+    mmap_lock();
+    tcg_tb_foreach(change.tcg, invalidate_trace_tb, &change);
+    mmap_unlock();
+}
+
 static void uc_invalidate_exit(struct uc_struct *uc, uint64_t exit_pc)
 {
     invalidate_virtual_range(uc, exit_pc - 1, 1, exit_pc);
@@ -1256,6 +1301,7 @@ void tcg_exec_init(struct uc_struct *uc, uint32_t tb_size)
     uc->l1_map = g_malloc0(sizeof(void *) * V_L1_MAX_SIZE);
     /* Invalidate / Cache TBs */
     uc->uc_invalidate_tb = uc_invalidate_tb;
+    uc->invalidate_trace = uc_invalidate_trace;
     uc->invalidate_exit = uc_invalidate_exit;
     uc->uc_gen_tb = uc_gen_tb;
     uc->tb_flush = uc_tb_flush;

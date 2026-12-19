@@ -1,5 +1,6 @@
 /*
  * Generic intermediate code generation.
+ * Modified by NeverD contributors, 2026-12-19: trace invalidation at mutation.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -147,8 +148,6 @@ _end_loop:
     /* The disas_log hook may use these values rather than recompute.  */
     db->tb->size = db->pc_next - db->pc_first;
     db->tb->icount = db->num_insns;
-
-    hooked_regions_check(uc, db->tb->pc, db->tb->size);
 
     if (block_hook) {
         TCGOp *tcg_op;

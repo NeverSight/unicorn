@@ -92,14 +92,6 @@ static void *hook_append(struct list *l, struct hook *h)
     return item;
 }
 
-static void hook_invalidate_region(void *key, void *data, void *opaq)
-{
-    uc_engine *uc = (uc_engine *)opaq;
-    HookedRegion *region = (HookedRegion *)key;
-
-    uc->uc_invalidate_tb(uc, region->start, region->length);
-}
-
 static void hook_delete(void *data)
 {
     struct hook *h = (struct hook *)data;
@@ -107,7 +99,6 @@ static void hook_delete(void *data)
     h->refs--;
 
     if (h->refs == 0) {
-        g_hash_table_destroy(h->hooked_regions);
         free(h);
     }
 }
@@ -2008,8 +1999,6 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     hook->user_data = user_data;
     hook->refs = 0;
     hook->to_delete = false;
-    hook->hooked_regions = g_hash_table_new_full(
-        hooked_regions_hash, hooked_regions_equal, g_free, NULL);
     *hh = (uc_hook)hook;
 
     // UC_HOOK_INSN has an extra argument for instruction ID
@@ -2110,6 +2099,11 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         free(hook);
     } else {
         refresh_memory_hooks(uc, type);
+        /* The internal x86 instruction counter has a dedicated TB key. */
+        if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK)) &&
+            !(uc->hook_insert && uc->arch == UC_ARCH_X86)) {
+            uc->invalidate_trace(uc, hook);
+        }
     }
 
     restore_jit_state(uc);
@@ -2137,9 +2131,10 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
             if (!removed && hook->to_delete) {
                 break;
             }
-            g_hash_table_foreach(hook->hooked_regions, hook_invalidate_region,
-                                 uc);
-            g_hash_table_remove_all(hook->hooked_regions);
+            if (!removed && (hook->type & (UC_HOOK_CODE | UC_HOOK_BLOCK)) &&
+                hh != uc->count_hook) {
+                uc->invalidate_trace(uc, hook);
+            }
             hook->to_delete = true;
             removed = hook->type;
             adjust_hook_entries(uc, i, -1);
@@ -2156,15 +2151,13 @@ UNICORN_EXPORT
 uc_err uc_hook_set_user_data(uc_engine *uc, uc_hook hh, void *user_data)
 {
     struct hook *hook = (struct hook *)hh;
-    if (hook->type == UC_HOOK_BLOCK || hook->type == UC_HOOK_CODE) {
+    if (hook->type & (UC_HOOK_BLOCK | UC_HOOK_CODE)) {
         if (uc->nested_level) {
             return UC_ERR_ARG;
         }
-        if (hook->end < hook->begin) {
-            uc->tb_flush(uc);
-        } else {
-            uc->uc_invalidate_tb(uc, hook->begin, hook->end - hook->begin);
-        }
+        UC_INIT(uc);
+        uc->invalidate_trace(uc, hook);
+        restore_jit_state(uc);
     }
     hook->user_data = user_data;
     return UC_ERR_OK;

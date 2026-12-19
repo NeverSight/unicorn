@@ -361,14 +361,26 @@ static void test_repeated_exit(void)
         check_reg(uc, UC_X86_REG_EAX, (i + 1) * n);
         TEST_CHECK(generated == 1);
     }
+    /* Changing a hook outside the cached interval must leave the loop
+     * and its incoming edge intact, even for an unmapped hook address. */
+    uc_hook other;
+    unsigned other_calls = 0;
+    OK(uc_hook_add(uc, &other, UC_HOOK_CODE, traced_instruction,
+                   &other_calls, Far, Far));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+    OK(uc_emu_start(uc, Code, end, 0, 0));
+    TEST_CHECK(generated == 1 && !other_calls);
+    OK(uc_hook_del(uc, other));
+    check_reg(uc, UC_X86_REG_EAX, 3 * n);
+
     /* Move the exit into the loop, then past the former exit. */
     OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
     OK(uc_emu_start(uc, Code, loop + 3, 0, 0));
     check_reg(uc, UC_X86_REG_ECX, n);
-    check_reg(uc, UC_X86_REG_EAX, 2 * n + 1);
+    check_reg(uc, UC_X86_REG_EAX, 3 * n + 1);
     OK(uc_emu_start(uc, Code, end + 2, 0, 0));
     check_reg(uc, UC_X86_REG_ECX, 0);
-    check_reg(uc, UC_X86_REG_EAX, 3 * n + 1);
+    check_reg(uc, UC_X86_REG_EAX, 4 * n + 1);
     check_reg(uc, UC_X86_REG_EBX, 1);
     OK(uc_close(uc));
 }
@@ -376,6 +388,48 @@ static void test_repeated_exit(void)
 static void count_blocks(uc_engine *uc, uint64_t pc, uint32_t size, void *p)
 {
     ++*(unsigned *)p;
+}
+
+static void run_trace_loop(uc_engine *uc)
+{
+    uint32_t loops = 16;
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &loops));
+    OK(uc_emu_start(uc, Code, Code + 6, 0, 0));
+    check_reg(uc, UC_X86_REG_RIP, Code + 6);
+    check_reg(uc, UC_X86_REG_ECX, 0);
+}
+
+static void test_cached_trace_changes(void)
+{
+    /* A branch block ending exactly at the exit is reusable. A new
+     * observer in its middle must be visible on the very next start. */
+    const uint8_t code[] = {0xff, 0xc0, 0xff, 0xc9, 0x75, 0xfa};
+    uc_engine *uc;
+    uc_hook code_hook, block_hook;
+    unsigned first = 0, second = 0, blocks = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    run_trace_loop(uc);
+    OK(uc_hook_add(uc, &code_hook, UC_HOOK_CODE, count_blocks, &first,
+                   Code + 2, Code + 2));
+    run_trace_loop(uc);
+    TEST_CHECK(first == 16);
+    OK(uc_hook_set_user_data(uc, code_hook, &second));
+    run_trace_loop(uc);
+    TEST_CHECK(first == 16 && second == 16);
+    OK(uc_hook_add(uc, &block_hook, UC_HOOK_BLOCK, count_blocks, &blocks,
+                   Code, Code));
+    run_trace_loop(uc);
+    TEST_CHECK(first == 16 && second == 32 && blocks == 16);
+    OK(uc_hook_del(uc, code_hook));
+    run_trace_loop(uc);
+    TEST_CHECK(first == 16 && second == 32 && blocks == 32);
+    OK(uc_hook_del(uc, block_hook));
+    run_trace_loop(uc);
+    TEST_CHECK(first == 16 && second == 32 && blocks == 32);
+    check_reg(uc, UC_X86_REG_EAX, 96);
+    OK(uc_close(uc));
 }
 
 static void test_exit_page_boundary(void)
@@ -413,6 +467,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"exit_page_boundary", test_exit_page_boundary},
              {"repeated_exit", test_repeated_exit},
              {"callback_transition", test_callback_transition},
+             {"cached_trace_changes", test_cached_trace_changes},
              {"page_tail_and_fault", test_page_tail_and_fault},
              {"warm_loop", test_warm_loop},
              {"counted_loop_tail", test_counted_loop_tail},
