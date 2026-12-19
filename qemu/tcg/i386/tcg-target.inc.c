@@ -1674,6 +1674,7 @@ static inline void tcg_out_call(TCGContext *s, tcg_insn_unit *dest)
 {
 #if defined(TARGET_I386) && TCG_TARGET_REG_BITS == 64
     if (dest == (tcg_insn_unit *)helper_x86_check_stop ||
+        dest == (tcg_insn_unit *)helper_x86_check_insn ||
         dest == (tcg_insn_unit *)helper_x86_check_entry) {
         tcg_out_x86_exit_guard(s, dest,
                                dest == (tcg_insn_unit *)helper_x86_check_entry);

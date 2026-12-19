@@ -51,6 +51,9 @@ static inline bool restore_cached_opc(TCGContext *s, CPUArchState *env,
 }
 
 /* translate-all.c */
+#ifdef TARGET_I386
+void x86_refund_redirect(CPUState *cpu, uintptr_t host_pc);
+#endif
 struct page_collection *page_collection_lock(struct uc_struct *uc, tb_page_addr_t start,
                                              tb_page_addr_t end);
 void page_collection_unlock(struct page_collection *set);

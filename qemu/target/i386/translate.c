@@ -1352,6 +1352,17 @@ static inline void gen_cmps(DisasContext *s, MemOp ot)
     gen_op_add_reg_T0(s, s->aflag, R_EDI);
 }
 
+/* Instruction hooks are looked up at execution time, even when the
+ * block predates registration. They can replace flags or request a stop. */
+static void gen_insn_hook_exit(DisasContext *s)
+{
+    TCGContext *ctx = s->uc->tcg_ctx;
+    TCGv next = tcg_const_tl(ctx, s->pc - s->cs_base);
+    gen_helper_x86_check_insn(ctx, ctx->cpu_env, next);
+    tcg_temp_free(ctx, next);
+    set_cc_op(s, CC_OP_DYNAMIC);
+}
+
 static void gen_bpt_io(DisasContext *s, TCGv_i32 t_port, int ot)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -17573,7 +17584,12 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         insn_hook = true;
         gen_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, env->uc, pc_start);
 
-        gen_trace_exit(tcg_ctx);
+        if (tb_cflags(s->base.tb) & CF_UC_COUNT) {
+            /* A redirected probe must also refund its unused TB tail. */
+            gen_helper_x86_check_stop(tcg_ctx, tcg_ctx->cpu_env);
+        } else {
+            gen_trace_exit(tcg_ctx);
+        }
 
         /* A callback may replace both the flags and their lazy operation.
          * Subsequent users must consult the live tag until the next writer. */
@@ -19860,9 +19876,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_io_start(tcg_ctx);
         }
         tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, val);
+        gen_update_cc_op(s);
         gen_helper_in_func(tcg_ctx, ot, s->T1, s->tmp2_i32);
         gen_op_mov_reg_v(s, ot, R_EAX, s->T1);
         gen_bpt_io(s, s->tmp2_i32, ot);
+        gen_insn_hook_exit(s);
         if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
             gen_jmp(s, s->pc - s->cs_base);
         }
@@ -19881,8 +19899,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         }
         tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, val);
         tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp3_i32, s->T1);
+        gen_update_cc_op(s);
         gen_helper_out_func(tcg_ctx, ot, s->tmp2_i32, s->tmp3_i32);
         gen_bpt_io(s, s->tmp2_i32, ot);
+        gen_insn_hook_exit(s);
         if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
             gen_jmp(s, s->pc - s->cs_base);
         }
@@ -19897,9 +19917,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_io_start(tcg_ctx);
         }
         tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
+        gen_update_cc_op(s);
         gen_helper_in_func(tcg_ctx, ot, s->T1, s->tmp2_i32);
         gen_op_mov_reg_v(s, ot, R_EAX, s->T1);
         gen_bpt_io(s, s->tmp2_i32, ot);
+        gen_insn_hook_exit(s);
         if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
             gen_jmp(s, s->pc - s->cs_base);
         }
@@ -19917,8 +19939,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         }
         tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
         tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp3_i32, s->T1);
+        gen_update_cc_op(s);
         gen_helper_out_func(tcg_ctx, ot, s->tmp2_i32, s->tmp3_i32);
         gen_bpt_io(s, s->tmp2_i32, ot);
+        gen_insn_hook_exit(s);
         if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
             gen_jmp(s, s->pc - s->cs_base);
         }
@@ -20785,6 +20809,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_io_start(tcg_ctx);
         }
         gen_helper_rdtsc(tcg_ctx, tcg_ctx->cpu_env);
+        gen_insn_hook_exit(s);
         if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
             gen_jmp(s, s->pc - s->cs_base);
         }
@@ -20850,6 +20875,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         gen_update_cc_op(s);
         gen_jmp_im(s, pc_start - s->cs_base);
         gen_helper_cpuid(tcg_ctx, tcg_ctx->cpu_env);
+        gen_insn_hook_exit(s);
         break;
     case 0xf4: /* hlt */
         if (s->cpl != 0) {
@@ -21246,6 +21272,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 gen_io_start(tcg_ctx);
             }
             gen_helper_rdtscp(tcg_ctx, tcg_ctx->cpu_env);
+            gen_insn_hook_exit(s);
             if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
                 gen_jmp(s, s->pc - s->cs_base);
             }
@@ -22306,6 +22333,16 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     target_ulong pc_next;
 
     pc_next = disas_insn(dc, cpu);
+
+    /* An opcode observer can stop in the middle of the generated
+     * arithmetic. Finish that guest instruction, including flag
+     * writeback, before checking whether to start its successor. */
+    if (dc->base.is_jmp == DISAS_NEXT &&
+        dc->uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] &&
+        HOOK_EXISTS_BOUNDED(dc->uc, UC_HOOK_TCG_OPCODE, dc->base.pc_next)) {
+        gen_update_cc_op(dc);
+        gen_insn_hook_exit(dc);
+    }
 
     if (dc->tf || (dc->base.tb->flags & HF_INHIBIT_IRQ_MASK)) {
         /* if single step mode, we generate only one instruction and

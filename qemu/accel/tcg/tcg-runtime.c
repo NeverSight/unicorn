@@ -31,6 +31,9 @@
 #include "exec/exec-all.h"
 #include "exec/tb-lookup.h"
 #include "tcg/tcg.h"
+#ifdef TARGET_I386
+#include "translate-all.h"
+#endif
 
 #include <uc_priv.h>
 
@@ -201,6 +204,11 @@ static inline void check_run_exit(uc_engine *uc, target_ulong pc,
         uc->cpu->tcg_exit_req = 0;
 
         if (uc->skip_sync_pc_on_exit) {
+#ifdef TARGET_I386
+            if (uc->emu_count > 1 && !uc->count_hook) {
+                x86_refund_redirect(uc->cpu, retaddr);
+            }
+#endif
             uc->skip_sync_pc_on_exit = false;
             cpu_loop_exit(uc->cpu);
         } else {
@@ -227,5 +235,20 @@ void HELPER(x86_check_entry)(void *p, target_ulong pc)
 void HELPER(x86_check_stop)(CPUArchState *env)
 {
     check_run_exit(env->uc, 0, false, false, GETPC());
+}
+
+/* These hooks supply a completed instruction, not a before-instruction
+ * event. Stop at its successor unless the observer wrote a different PC.
+ * The completed instruction keeps its charge in either case. */
+void HELPER(x86_check_insn)(CPUArchState *env, target_ulong next)
+{
+    uc_engine *uc = env->uc;
+    if (cpu_loop_exit_requested(uc->cpu)) {
+        if (!uc->skip_sync_pc_on_exit) {
+            env->eip = next;
+            uc->skip_sync_pc_on_exit = true;
+        }
+        check_run_exit(uc, 0, false, false, GETPC());
+    }
 }
 #endif

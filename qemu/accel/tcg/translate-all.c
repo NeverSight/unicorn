@@ -275,16 +275,12 @@ static int encode_search(struct uc_struct *uc, TranslationBlock *tb, uint8_t *bl
     return p - block;
 }
 
-/* The cpu state corresponding to 'searched_pc' is restored.
- * When reset_icount is true, current TB will be interrupted and
- * icount should be recalculated.
- */
-static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
-                                     uintptr_t searched_pc, bool reset_icount)
+/* Return the guest instruction containing this generated return
+ * address. A redirect only needs its index, not a state restore. */
+static int tb_search_insn(const TranslationBlock *tb, uintptr_t searched_pc,
+                          target_ulong *data)
 {
-    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
     uintptr_t host_pc = (uintptr_t)tb->tc.ptr;
-    CPUArchState *env = cpu->env_ptr;
     uint8_t *p = (uint8_t *)tb->tc.ptr + tb->tc.size;
     int i, j, num_insns = tb->icount;
 
@@ -302,12 +298,42 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
         }
         host_pc += decode_sleb128(&p);
         if (host_pc > searched_pc) {
-            goto found;
+            return i;
         }
     }
     return -1;
+}
 
- found:
+#ifdef TARGET_I386
+void x86_refund_redirect(CPUState *cpu, uintptr_t host_pc)
+{
+    TranslationBlock *tb = tcg_tb_lookup(cpu->uc->tcg_ctx, host_pc);
+    if (tb && (tb_cflags(tb) & CF_UC_COUNT)) {
+        target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
+        int i = tb_search_insn(tb, host_pc, data);
+        if (i >= 0) {
+            /* A probe that changes PC consumes its own instruction,
+             * unlike a precise retry of a self-modifying store. */
+            cpu->uc->emu_counter -= tb->icount - i - 1;
+        }
+    }
+}
+#endif
+
+/* The cpu state corresponding to 'searched_pc' is restored.
+ * When reset_icount is true, current TB will be interrupted and
+ * icount should be recalculated.
+ */
+static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
+                                     uintptr_t searched_pc, bool reset_icount)
+{
+    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
+    CPUArchState *env = cpu->env_ptr;
+    int i = tb_search_insn(tb, searched_pc, data);
+    int num_insns = tb->icount;
+    if (i < 0) {
+        return -1;
+    }
     if (reset_icount && (tb_cflags(tb) & CF_USE_ICOUNT)) {
         /* Reset the cycle counter to the start of the block
            and shift if to the number of actually executed instructions */
@@ -319,7 +345,7 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
         cpu->uc->emu_counter -= num_insns - i;
     }
     if (!reset_icount && !(tb_cflags(tb) & (CF_NOCACHE | CF_INVALID))) {
-        uintptr_t retaddr = searched_pc + GETPC_ADJ;
+        uintptr_t retaddr = searched_pc;
         TCGRestoreEntry *entry = restore_set(cpu->uc->tcg_ctx, retaddr);
         /* Move entries only on a miss. Both ways retain the full host PC
          * and use the same TB validity check and flush lifetime. */

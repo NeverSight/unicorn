@@ -53,10 +53,10 @@ void helper_x86_count_block(CPUX86State *env, void *opaque)
 
     env->eip = tb->pc - tb->cs_base;
     if (!left) {
-        uc_emu_stop(uc);
-    } else {
-        uc->cpu->cflags_next_tb = curr_cflags() | (uint32_t)left;
+        uc->cpu->exception_index = EXCP_HLT;
+        cpu_loop_exit(uc->cpu);
     }
+    uc->cpu->cflags_next_tb = curr_cflags() | (uint32_t)left;
     cpu_loop_exit_noexc(uc->cpu);
 }
 

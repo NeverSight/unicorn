@@ -596,6 +596,18 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
     return UC_ERR_OK;
 }
 
+/* A callback can write a new PC while a memory operation is in flight.
+ * Preserve that PC when x86 restores the instruction's budget on exit.
+ * Other targets retain the original scalar write API's behavior. */
+static inline void request_pc_change(uc_engine *uc, bool preserve_pc)
+{
+    uc->quit_request = true;
+    if (preserve_pc || uc->arch == UC_ARCH_X86) {
+        uc->skip_sync_pc_on_exit = true;
+    }
+    break_translation_loop(uc);
+}
+
 UNICORN_EXPORT
 uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
                           int count)
@@ -618,9 +630,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
         }
     }
     if (setpc) {
-        // force to quit execution and flush TB
-        uc->quit_request = true;
-        break_translation_loop(uc);
+        request_pc_change(uc, false);
     }
 
     restore_jit_state(uc);
@@ -672,9 +682,7 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
         }
     }
     if (setpc) {
-        // force to quit execution and flush TB
-        uc->quit_request = true;
-        break_translation_loop(uc);
+        request_pc_change(uc, false);
     }
 
     restore_jit_state(uc);
@@ -704,10 +712,7 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
         return err;
     }
     if (setpc) {
-        // force to quit execution and flush TB
-        uc->quit_request = true;
-        uc->skip_sync_pc_on_exit = true;
-        break_translation_loop(uc);
+        request_pc_change(uc, true);
     }
 
     restore_jit_state(uc);
@@ -735,9 +740,7 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
         return err;
     }
     if (setpc) {
-        // force to quit execution and flush TB
-        uc->quit_request = true;
-        break_translation_loop(uc);
+        request_pc_change(uc, false);
     }
 
     restore_jit_state(uc);
@@ -1051,9 +1054,9 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
     }
 }
 
-static bool top_level_x86(const uc_engine *uc)
+static bool x86_block_budget(const uc_engine *uc)
 {
-    return uc->arch == UC_ARCH_X86 && uc->nested_level == 1 &&
+    return uc->arch == UC_ARCH_X86 &&
            (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64);
 }
 
@@ -1214,20 +1217,14 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
         // In this case, we have to drop all translated blocks.
         uc->tb_flush(uc);
     }
-    const bool x86 = top_level_x86(uc);
-    const bool unobserved = x86 && !uc->active_hook_entries &&
-                            !uc->mapped_mmio_count;
+    const bool block_budget = x86_block_budget(uc);
+    const bool unobserved = block_budget && uc->nested_level == 1 &&
+                            !uc->active_hook_entries && !uc->mapped_mmio_count;
     uc->scalar_entry = (unobserved || cold_x86_trace(uc, begin, until)) &&
                        !uc->use_exits &&
                        !uc->snapshot_level && !uc->mapped_mmio_count;
-    /* A one-instruction x86 TB is already an exact budget boundary.
-     * A block observer runs before any instruction, so it can also use
-     * block accounting. Keep instruction counting for callbacks that
-     * can interrupt a longer TB partway through. */
-    const bool block_budget = x86 &&
-        (count == 1 || (!uc->mapped_mmio_count &&
-                        uc->active_hook_entries ==
-                            uc->hooks_count[UC_HOOK_BLOCK_IDX]));
+    /* A counted x86 TB checks its own allowance, including on direct
+     * and nested entries. No synthetic instruction observer is needed. */
     if (count > 0 && uc->count_hook == 0 && !block_budget) {
         uc_err err;
         // callback to count instructions must be run before everything else,
@@ -1263,8 +1260,12 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 {
     uc_err err;
 
-    /* A nested start from a block observer must not replace the
-     * suspended run's budget. */
+    /* A failed nested start must not reset the suspended run. */
+    if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
+        return UC_ERR_RESOURCE;
+    }
+
+    /* Restore the outer x86 budget when returning from a callback. */
     size_t saved_count = uc->emu_count;
     size_t saved_counter = uc->emu_counter;
     // reset the counter
@@ -1281,15 +1282,11 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 
     // Advance the nested levels. We must decrease the level count by one when
     // we return from uc_emu_start.
-    if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
-        // We can't support so many nested levels.
-        return UC_ERR_RESOURCE;
-    }
     uc->nested_level++;
 
 #ifdef UNICORN_HAS_X86
     bool resident = false;
-    if (count <= 1 && !timeout && top_level_x86(uc) &&
+    if (count <= 1 && !timeout && uc->nested_level == 1 && x86_block_budget(uc) &&
         !uc->use_exits && !uc->snapshot_level && !uc->count_hook &&
         !uc->mapped_mmio_count) {
         uint64_t pc = uc->mode == UC_MODE_32 ? READ_DWORD(begin) : begin;

@@ -669,6 +669,10 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
             bool step = uc_use_bounded_step(uc);
             if ((count_flags == CF_UC_COUNT || step) &&
                 uc->emu_counter >= uc->emu_count) {
+                if (count_flags == CF_UC_COUNT) {
+                    cpu->exception_index = EXCP_HLT;
+                    break;
+                }
                 uc_emu_stop(uc);
                 continue;
             }
