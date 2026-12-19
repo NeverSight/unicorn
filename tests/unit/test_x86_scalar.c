@@ -461,6 +461,70 @@ static void test_resident_programs(void)
     OK(uc_close(uc));
 }
 
+static void test_resident_ram(void)
+{
+    /* inc edx / mov eax,[rdi] / add eax,edx / mov [rdi],eax. A failed
+     * store must leave the preceding effects visible exactly once. */
+    const uint8_t code[] = {0xff, 0xc2, 0x8b, 7, 1, 0xd0, 0x89, 7};
+    /* mov [rdi],eax / mov ebx,imm32. The store updates the immediate. */
+    const uint8_t patch[] = {0x89, 7, 0xbb, 0, 0, 0, 0};
+    /* mov edi,[rdi] / mov eax,[rdi]. The second address depends on the load. */
+    const uint8_t chain[] = {0x8b, 0x3f, 0x8b, 7};
+    uint64_t ptr = Data + 17;
+    uint32_t sum = 0, input = 0;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    for (unsigned i = 1; i <= 40; ++i) {
+        if (i == 21) {
+            ptr = Data + Page - 1;
+            sum = 0;
+            OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+        }
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        sum += i;
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == sum);
+        OK(uc_mem_read(uc, ptr, &input, sizeof(input)));
+        TEST_CHECK(LEINT32(input) == sum);
+    }
+    ptr = Data + 17;
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ));
+    uc_assert_err(UC_ERR_WRITE_PROT,
+                  uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 6);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 41);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 210 + 41);
+    OK(uc_mem_read(uc, ptr, &input, sizeof(input)));
+    TEST_CHECK(LEINT32(input) == 210);
+
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, patch, sizeof(patch)));
+    ptr = Code + 3;
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    for (unsigned i = 0; i < 8; ++i) {
+        input = i + 0x11223300;
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &input));
+        OK(uc_emu_start(uc, Code, Code + sizeof(patch), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == input);
+    }
+
+    OK(uc_mem_write(uc, Code, chain, sizeof(chain)));
+    ptr = Data + 24;
+    input = LEINT32(Data + 17);
+    OK(uc_mem_write(uc, ptr, &input, sizeof(input)));
+    for (unsigned i = 0; i < 8; ++i) {
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+        OK(uc_emu_start(uc, Code, Code + sizeof(chain), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 210);
+    }
+    OK(uc_close(uc));
+}
+
 static void test_resident_flags(void)
 {
     /* ADD defines CF, INC and a zero rotation retain it. ADC consumes it
@@ -1104,6 +1168,7 @@ TEST_LIST = {{"scalar32", test_scalar32},
              {"step_code_changes", test_step_code_changes},
              {"resident_programs", test_resident_programs},
              {"resident_flags", test_resident_flags},
+             {"resident_ram", test_resident_ram},
              {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},
              {"fetch_boundaries", test_fetch_boundaries},

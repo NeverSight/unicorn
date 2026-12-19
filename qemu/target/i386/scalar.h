@@ -50,6 +50,8 @@ typedef struct X86ShortBlock {
     uint8_t length;
     uint8_t count;
     uint8_t first_live_flags;
+    uint8_t access;
+    uint8_t memory_index;
     bool code64;
 } X86ShortBlock;
 

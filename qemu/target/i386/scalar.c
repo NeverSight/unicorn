@@ -210,6 +210,45 @@ static target_ulong scalar_address(CPUX86State *env, const X86ScalarInsn *insn,
     return code64 ? addr : (uint32_t)addr;
 }
 
+/* No fills or exceptions are possible here. A read-modify-write needs
+ * both permissions and identical host storage for its two translations. */
+static inline uintptr_t scalar_resident_ram(CPUX86State *env, target_ulong addr,
+                                            unsigned access)
+{
+    int mmu = cpu_mmu_index(env, false);
+    void *ptr = NULL;
+
+    if (access & X86_LOOP_READ) {
+        ptr = scalar_cached_ptr(env, addr, mmu, MMU_DATA_LOAD);
+        if (!ptr) {
+            return 0;
+        }
+    }
+    if (access & X86_LOOP_WRITE) {
+        void *dest = scalar_cached_ptr(env, addr, mmu, MMU_DATA_STORE);
+        if (!dest || (ptr && ptr != dest)) {
+            return 0;
+        }
+        ptr = dest;
+    }
+    return (uintptr_t)ptr;
+}
+
+static inline void scalar_transfer(CPUX86State *env, const X86ScalarInsn *insn,
+                                   void *p)
+{
+    unsigned width = scalar_memory_width(insn);
+    if (insn->op != SC_STORE) {
+        env->regs[insn->dst] = width == 1 ? ldub_p(p) :
+                               width == 2 ? lduw_le_p(p) :
+                               width == 4 ? ldl_le_p(p) : ldq_le_p(p);
+    } else if (insn->wide) {
+        stq_le_p(p, env->regs[insn->dst]);
+    } else {
+        stl_le_p(p, env->regs[insn->dst]);
+    }
+}
+
 /* The regular TLB is the sole authority for access permissions and slow
  * paths. Never bypass a write trap, observer, device or split access. */
 static bool scalar_memory(CPUX86State *env, const X86ScalarInsn *insn,
@@ -235,15 +274,7 @@ static bool scalar_memory(CPUX86State *env, const X86ScalarInsn *insn,
             return false;
         }
     }
-    if (load) {
-        env->regs[insn->dst] = width == 1 ? ldub_p(p) :
-                               width == 2 ? lduw_le_p(p) :
-                               width == 4 ? ldl_le_p(p) : ldq_le_p(p);
-    } else if (insn->wide) {
-        stq_le_p(p, env->regs[insn->dst]);
-    } else {
-        stl_le_p(p, env->regs[insn->dst]);
-    }
+    scalar_transfer(env, insn, p);
     return true;
 }
 
@@ -260,7 +291,7 @@ typedef enum ScalarRun {
  * INC and DEC retain carry, and ROL/ROR replace only overflow and carry. */
 static inline QEMU_ALWAYS_INLINE bool
 scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
-               target_ulong *next, ScalarRun run)
+               target_ulong *next, ScalarRun run, void *resident)
 {
     target_ulong mask = insn->wide ? UINT64_MAX : UINT32_MAX;
     target_ulong a = env->regs[insn->dst] & mask;
@@ -268,7 +299,7 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
     target_ulong result;
     CCOp op;
     bool dead = run == SCALAR_DEAD_FLAGS;
-    bool registers_only = dead || run == SCALAR_SHORT;
+    bool cached_block = dead || run == SCALAR_SHORT;
 
     switch (insn->op) {
     case SC_LEA:
@@ -278,14 +309,17 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
     case SC_LOAD16:
     case SC_LOAD:
     case SC_STORE:
-        return !registers_only &&
-               scalar_memory(env, insn, code64, run == SCALAR_PREFIX);
+        if (cached_block) {
+            scalar_transfer(env, insn, resident);
+            return true;
+        }
+        return scalar_memory(env, insn, code64, run == SCALAR_PREFIX);
     case SC_MOV:
         env->regs[insn->dst] = b & mask;
         return true;
     case SC_JZ:
     case SC_JNZ:
-        if (registers_only) {
+        if (cached_block) {
             return false;
         }
         if (!!(cpu_cc_compute_all(env, env->cc_op) & CC_Z) !=
@@ -294,7 +328,7 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
         }
         /* fall through */
     case SC_JMP:
-        if (registers_only) {
+        if (cached_block) {
             return false;
         }
         *next += insn->value;
@@ -657,7 +691,7 @@ bool x86_run_scalar(CPUState *cpu)
         }
         next = pc + size;
         if (next < pc || (!code64 && next > UINT32_MAX) ||
-            !scalar_execute(env, &insn, code64, &next, SCALAR_PREFIX)) {
+            !scalar_execute(env, &insn, code64, &next, SCALAR_PREFIX, NULL)) {
             break;
         }
         /* Give back edges to the normal JIT. Commit an exact budget before
@@ -673,22 +707,52 @@ bool x86_run_scalar(CPUState *cpu)
     return pc == until || (uc->emu_count && !left);
 }
 
-/* Validate the exact end boundary before execution. A register-only block
- * cannot fault, branch out of the interval, or modify its own code. */
+static bool scalar_same_operand(const X86ScalarInsn *a, const X86ScalarInsn *b)
+{
+    return a->src == b->src && a->value == b->value &&
+           scalar_memory_width(a) == scalar_memory_width(b) &&
+           a->indexed == b->indexed &&
+           (!a->indexed || (a->index == b->index && a->scale == b->scale));
+}
+
+static bool scalar_writes_register(const X86ScalarInsn *op)
+{
+    return op->op != SC_CMP && op->op != SC_TEST && op->op != SC_TEST_BYTE &&
+           op->op != SC_STORE;
+}
+
+/* Validate the exact end boundary before execution. All memory accesses
+ * must use one expression with its original base and index. */
 static bool scalar_prepare_short(X86ShortBlock *block, const uint8_t *code,
                                  unsigned length, bool code64)
 {
-    unsigned offset = 0, count = 0;
+    unsigned offset = 0, count = 0, written = 0;
 
     block->length = 0;
+    block->access = 0;
     block->first_live_flags = 0;
     while (offset < length && count < X86_SHORT_MAX_INSNS) {
         X86ScalarInsn *op = &block->ops[count++];
         int size = x86_decode_scalar(code + offset, length - offset, code64, op);
-        if (size <= 0 ||
-            !(op->op == SC_MOV || op->op == SC_LEA ||
-              (op->op >= SC_ADD && op->op <= SC_ROR))) {
+        if (size <= 0) {
             return false;
+        }
+        if (op->op >= SC_LOAD8 && op->op <= SC_STORE) {
+            unsigned inputs = (1u << op->src) |
+                              (op->indexed ? 1u << op->index : 0);
+            if ((written & inputs) ||
+                (block->access &&
+                 !scalar_same_operand(&block->ops[block->memory_index], op))) {
+                return false;
+            }
+            block->memory_index = count - 1;
+            block->access |= op->op == SC_STORE ? X86_LOOP_WRITE : X86_LOOP_READ;
+        } else if (!(op->op == SC_MOV || op->op == SC_LEA ||
+                     (op->op >= SC_ADD && op->op <= SC_ROR))) {
+            return false;
+        }
+        if (scalar_writes_register(op)) {
+            written |= 1u << op->dst;
         }
         /* Admitted register operations never consume an incoming flag
          * for their result. A full flags definition kills all earlier
@@ -723,16 +787,34 @@ static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
             return false;
         }
     }
+    void *resident = NULL;
+    if (block->access) {
+        const X86ScalarInsn *mem = &block->ops[block->memory_index];
+        unsigned width = scalar_memory_width(mem);
+        target_ulong addr = scalar_address(env, mem, code64);
+        if ((addr & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - width) {
+            return false;
+        }
+        uintptr_t ptr = scalar_resident_ram(env, addr, block->access);
+        /* Check host ranges so a writable alias cannot modify the bytes
+         * of a later instruction in the decoded interval. */
+        if (!ptr || ((block->access & X86_LOOP_WRITE) &&
+                     (ptr - (uintptr_t)code < length ||
+                      (uintptr_t)code - ptr < width))) {
+            return false;
+        }
+        resident = (void *)ptr;
+    }
     unsigned i = 0;
     for (; i < block->first_live_flags; ++i) {
         if (!scalar_execute(env, &block->ops[i], code64, &until,
-                            SCALAR_DEAD_FLAGS)) {
+                            SCALAR_DEAD_FLAGS, resident)) {
             g_assert_not_reached();
         }
     }
     for (; i < block->count; ++i) {
         if (!scalar_execute(env, &block->ops[i], code64, &until,
-                            SCALAR_SHORT)) {
+                            SCALAR_SHORT, resident)) {
             g_assert_not_reached();
         }
     }
@@ -799,7 +881,7 @@ bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, bool step)
     if (next < pc || (!code64 && next > UINT32_MAX)) {
         return false;
     }
-    if (!scalar_execute(env, insn, code64, &next, SCALAR_STEP)) {
+    if (!scalar_execute(env, insn, code64, &next, SCALAR_STEP, NULL)) {
         return false;
     }
     env->eip = next;
@@ -836,30 +918,6 @@ static bool loop_sse2_enabled(const CPUX86State *env)
     return (env->features[FEAT_1_EDX] & CPUID_SSE2) &&
            (env->hflags & (HF_TS_MASK | HF_EM_MASK | HF_OSFXSR_MASK)) ==
                HF_OSFXSR_MASK;
-}
-
-/* No fills or exceptions are possible here. A read-modify-write needs
- * both permissions and identical host storage for its two translations. */
-static inline uintptr_t scalar_resident_ram(CPUX86State *env, target_ulong addr,
-                                            unsigned access)
-{
-    int mmu = cpu_mmu_index(env, false);
-    void *ptr = NULL;
-
-    if (access & X86_LOOP_READ) {
-        ptr = scalar_cached_ptr(env, addr, mmu, MMU_DATA_LOAD);
-        if (!ptr) {
-            return 0;
-        }
-    }
-    if (access & X86_LOOP_WRITE) {
-        void *dest = scalar_cached_ptr(env, addr, mmu, MMU_DATA_STORE);
-        if (!dest || (ptr && ptr != dest)) {
-            return 0;
-        }
-        ptr = dest;
-    }
-    return (uintptr_t)ptr;
 }
 
 /* Grow from the checked first address in both directions. Only guest
@@ -947,11 +1005,7 @@ static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
 {
     const X86ScalarInsn *mem = loop->memory;
 
-    if (mem && (mem->src != op->src || mem->value != op->value ||
-                scalar_memory_width(mem) != scalar_memory_width(op) ||
-                mem->indexed != op->indexed ||
-                (op->indexed &&
-                 (mem->index != op->index || mem->scale != op->scale)))) {
+    if (mem && !scalar_same_operand(mem, op)) {
         return false;
     }
     if (op->indexed) {
@@ -1152,8 +1206,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             return false;
         }
         loop->used |= 1u << op->dst;
-        if (op->op != SC_CMP && op->op != SC_TEST && op->op != SC_TEST_BYTE &&
-            op->op != SC_STORE) {
+        if (scalar_writes_register(op)) {
             loop->written |= 1u << op->dst;
         }
         if (scalar_writes_carry(op)) {
