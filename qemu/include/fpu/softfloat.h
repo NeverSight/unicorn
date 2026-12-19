@@ -419,7 +419,7 @@ static inline bool float32_is_zero_or_normal(float32 a)
 
 static inline float32 float32_set_sign(float32 a, int sign)
 {
-    return make_float32((float32_val(a) & 0x7fffffff) | (sign << 31));
+    return make_float32((float32_val(a) & 0x7fffffff) | ((uint32_t)sign << 31));
 }
 
 #define float32_zero make_float32(0)
@@ -576,7 +576,7 @@ static inline bool float64_is_zero_or_normal(float64 a)
 static inline float64 float64_set_sign(float64 a, int sign)
 {
     return make_float64((float64_val(a) & 0x7fffffffffffffffULL)
-                        | ((int64_t)sign << 63));
+                        | ((uint64_t)sign << 63));
 }
 
 #define float64_zero make_float64(0)
