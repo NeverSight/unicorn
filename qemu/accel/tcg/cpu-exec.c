@@ -28,6 +28,9 @@
 #include "qemu/timer.h"
 #include "exec/tb-hash.h"
 #include "exec/tb-lookup.h"
+#ifdef TARGET_I386
+#include "scalar.h"
+#endif
 #include "sysemu/cpus.h"
 #include "uc_priv.h"
 
@@ -611,6 +614,18 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
             uint32_t cflags = cpu->cflags_next_tb;
             TranslationBlock *tb;
 
+#ifdef TARGET_I386
+            if (uc->scalar_entry) {
+                uc->scalar_entry = false;
+                if (cflags == -1 && x86_run_scalar(cpu)) {
+                    cpu->exception_index = EXCP_HLT;
+                    break;
+                }
+                if (unlikely(cpu->exit_request)) {
+                    continue;
+                }
+            }
+#endif
             /* When requested, use an exact setting for cflags for the next
                execution.  This is used for icount, precise smc, and stop-
                after-access watchpoints.  Since this request should never

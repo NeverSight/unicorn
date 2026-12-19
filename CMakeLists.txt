@@ -539,6 +539,7 @@ add_library(x86_64-softmmu STATIC
     qemu/target/i386/mem_helper.c
     qemu/target/i386/misc_helper.c
     qemu/target/i386/mpx_helper.c
+    qemu/target/i386/scalar.c
     qemu/target/i386/seg_helper.c
     qemu/target/i386/smm_helper.c
     qemu/target/i386/svm_helper.c

@@ -1061,9 +1061,10 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
 
 /* Callbacks may stop, redirect or re-enter execution between instructions.
  * Preserve their existing instruction-by-instruction counting contract. */
-static bool can_count_blocks(const uc_engine *uc)
+static bool unobserved_x86_run(const uc_engine *uc)
 {
-    if (uc->arch != UC_ARCH_X86 || uc->mode == UC_MODE_16 ||
+    if (uc->arch != UC_ARCH_X86 ||
+        (uc->mode != UC_MODE_32 && uc->mode != UC_MODE_64) ||
         uc->nested_level != 1 || uc->mapped_mmio_count) {
         return false;
     }
@@ -1106,7 +1107,6 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     uc->emulation_done = false;
     uc->size_recur_mem = 0;
     uc->timed_out = false;
-    uc->first_tb = true;
 
     // Avoid nested uc_emu_start saves wrong jit states.
     if (uc->nested_level == 0) {
@@ -1220,8 +1220,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         // In this case, we have to drop all translated blocks.
         uc->tb_flush(uc);
     }
+    const bool unobserved = unobserved_x86_run(uc);
+    uc->scalar_entry = unobserved && !uc->use_exits && !uc->snapshot_level;
     // set up count hook to count instructions.
-    if (count > 0 && uc->count_hook == 0 && !can_count_blocks(uc)) {
+    if (count > 0 && uc->count_hook == 0 && !unobserved) {
         uc_err err;
         // callback to count instructions must be run before everything else,
         // so instead of appending, we must insert the hook at the begin

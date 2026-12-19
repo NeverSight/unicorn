@@ -946,6 +946,11 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
 
     if (prot & PAGE_EXEC) {
         tn.addr_code = address;
+        /* A non-faulting instruction probe may only expose executable RAM.
+         * The normal fetch helper still reports the precise access error. */
+        if (is_ram && !(section->mr->perms & UC_PROT_EXEC)) {
+            tn.addr_code |= TLB_FORCE_SLOW;
+        }
     } else {
         tn.addr_code = -1;
     }
