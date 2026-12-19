@@ -880,6 +880,60 @@ static void test_gpr_views(void)
     }
 }
 
+/* A register buffer can be part of a packed context. Exercise every
+ * overlapping vector view at an odd address, including size failures. */
+static void test_vector_views(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const int base[] = {UC_X86_REG_XMM0, UC_X86_REG_YMM0, UC_X86_REG_ZMM0};
+    union {
+        uint64_t align;
+        uint8_t bytes[66];
+    } src, dst;
+    uint8_t expected[32][64];
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        unsigned count = modes[m] == UC_MODE_64 ? 32 : 8;
+        unsigned views = modes[m] == UC_MODE_64 ? 3 : 2;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        for (unsigned width = views; width > 0; --width) {
+            unsigned bytes = 8u << width;
+            for (unsigned i = 0; i < count; ++i) {
+                int reg = base[width - 1] + i;
+                size_t size = sizeof(src.bytes) - 1;
+                for (unsigned b = 0; b < bytes; ++b) {
+                    src.bytes[1 + b] = (uint8_t)(b * 31 + i + 47 * width);
+                }
+                memcpy(expected[i], src.bytes + 1, bytes);
+                OK(uc_reg_write2(uc, reg, src.bytes + 1, &size));
+                TEST_CHECK(size == bytes);
+                memset(src.bytes, 0, sizeof(src.bytes));
+                size = bytes - 1;
+                uc_assert_err(UC_ERR_OVERFLOW,
+                              uc_reg_write2(uc, reg, src.bytes + 1, &size));
+            }
+            for (unsigned i = 0; i < count; ++i) {
+                for (unsigned v = width; v <= views; ++v) {
+                    int reg = base[v - 1] + i;
+                    size_t size = (8u << v) - 1;
+                    memset(dst.bytes, 0xa5, sizeof(dst.bytes));
+                    uc_assert_err(UC_ERR_OVERFLOW,
+                                  uc_reg_read2(uc, reg, dst.bytes + 1, &size));
+                    TEST_CHECK(dst.bytes[1] == 0xa5);
+                    size = sizeof(dst.bytes) - 1;
+                    OK(uc_reg_read2(uc, reg, dst.bytes + 1, &size));
+                    TEST_CHECK(size == (8u << v));
+                    TEST_CHECK(dst.bytes[0] == 0xa5 &&
+                               dst.bytes[1 + (8u << v)] == 0xa5);
+                    TEST_CHECK(!memcmp(dst.bytes + 1, expected[i], 8u << v));
+                }
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_pc_widths(void)
 {
     const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
@@ -913,6 +967,20 @@ static void test_pc_widths(void)
                 TEST_CHECK(eip == (uint32_t)initial);
             } else {
                 TEST_CHECK(value == initial);
+            }
+            /* Both PC directions must also work on packed buffers. */
+            uint64_t packed[2] = {0};
+            uint8_t *data = (uint8_t *)packed + 1;
+            memset(data, 0x69, bytes);
+            OK(uc_reg_write2(uc, regs[j], data, &bytes));
+            memset(data, 0, bytes);
+            OK(uc_reg_read2(uc, regs[j], data, &bytes));
+            TEST_CHECK(data[0] == 0x69 && data[bytes - 1] == 0x69);
+            if (i == 2) {
+                OK(uc_reg_write(uc, UC_X86_REG_RIP, &initial));
+            } else {
+                uint32_t eip = (uint32_t)initial;
+                OK(uc_reg_write(uc, UC_X86_REG_EIP, &eip));
             }
         }
         OK(uc_close(uc));
@@ -2006,6 +2074,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"resident_flags", test_resident_flags},
              {"resident_ram", test_resident_ram},
              {"gpr_views", test_gpr_views},
+             {"vector_views", test_vector_views},
              {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},
              {"fetch_boundaries", test_fetch_boundaries},
