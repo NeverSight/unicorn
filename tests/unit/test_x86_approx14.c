@@ -278,7 +278,8 @@ static void run_daz_ftz_cases(void)
     static const TestApprox14Op rsqrt32_op = {
         "VRSQRT14PS", true, false, false,
     };
-    static const uint32_t input32[4] = {
+    /* The instruction reads four lanes, but the API writes all of ZMM30. */
+    static const uint32_t input32[16] = {
         UINT32_C(0x00400001), UINT32_C(0x7f000000),
         UINT32_C(0xff000000), UINT32_C(0x40400000),
     };
@@ -332,7 +333,7 @@ static void run_daz_ftz_cases(void)
         static const TestApprox14Op rcp64_op = {
             "VRCP14PD", false, false, true,
         };
-        static const uint64_t input[2] = {
+        static const uint64_t input[8] = {
             UINT64_C(0x0008000000000001), UINT64_C(0xffe0000000000000),
         };
         static const struct {
