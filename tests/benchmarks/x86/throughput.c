@@ -75,6 +75,8 @@ enum workload {
     step_block,
     step_observed,
     counted_block,
+    counted_probes,
+    counted_observed,
     workload_count
 };
 
@@ -90,7 +92,8 @@ static const char *const names[] = {
     "cold-hook", "short-hook", "short-traced", "slice-stop",
     "array-sum", "array-update", "cold-alu", "short-alu", "step-alu",
     "pointer-ring", "signed-branch", "cold-observed-alu", "short-observed-alu",
-    "step-block", "step-observed", "counted-block"};
+    "step-block", "step-observed", "counted-block", "counted-probes",
+    "counted-observed"};
 
 static bool repeated_start(enum workload w)
 {
@@ -103,7 +106,7 @@ static bool combined_hooks(enum workload w)
 {
     return w == observed_memory || w == cold_observed || w == short_observed ||
            w == slice_stop || w == cold_observed_alu || w == short_observed_alu ||
-           w == step_observed;
+           w == step_observed || w == counted_observed;
 }
 
 static void check(uc_err err)
@@ -544,7 +547,7 @@ static void run(uc_mode mode, enum workload w)
     const bool step = w == single_step || w == step_memory || w == step_alu ||
                       w == step_block || w == step_observed;
     const bool trace_block = w == block_traced || w == step_block ||
-                             w == counted_block;
+                             w == counted_block || w == counted_probes;
     const bool long_mode = mode == UC_MODE_64;
     const bool repeated = repeated_start(w);
     const unsigned loops = repeated ? short_runs
@@ -561,7 +564,7 @@ static void run(uc_mode mode, enum workload w)
     uint8_t data[data_size] = {0};
     uc_engine *uc;
     uc_hook hook;
-    uint64_t events = 0, reads = 0, writes = 0, faults = 0;
+    uint64_t events = 0, probes = 0, reads = 0, writes = 0, faults = 0;
     build(&p, w, loops, cold, wide, long_mode);
     uint64_t end = code_base + p.length;
     struct stop_trace stop = {end, 0};
@@ -584,6 +587,15 @@ static void run(uc_mode mode, enum workload w)
     } else if (trace_code || trace_block) {
         int kind = trace_code ? UC_HOOK_CODE : UC_HOOK_BLOCK;
         check(uc_hook_add(uc, &hook, kind, trace, &events, 1, 0));
+        if (w == counted_probes) {
+            /* Only the second instruction is inside the probe range. */
+            check(uc_hook_add(uc, &hook, UC_HOOK_CODE, trace, &probes,
+                              code_base + 2, code_base + 2));
+            check(uc_hook_add(uc, &hook, UC_HOOK_INTR, unexpected_interrupt,
+                              &faults, 1, 0));
+            check(uc_hook_add(uc, &hook, UC_HOOK_INSN_INVALID, unexpected_insn,
+                              &faults, 1, 0));
+        }
     } else if (observe_all) {
         if (w == slice_stop) {
             check(uc_hook_add(uc, &hook, UC_HOOK_CODE, stop_at_end, &stop, 1, 0));
@@ -616,7 +628,7 @@ static void run(uc_mode mode, enum workload w)
             put_le(data, w == wide_memory ? a : 17, 8);
         }
         check(uc_mem_write(uc, data_base, data, sizeof(data)));
-        events = reads = writes = stop.count = 0;
+        events = probes = reads = writes = stop.count = 0;
         uint64_t cpu_start = now(CLOCK_THREAD_CPUTIME_ID);
         uint64_t start = now(CLOCK_MONOTONIC);
         if (repeated) {
@@ -631,7 +643,8 @@ static void run(uc_mode mode, enum workload w)
                 pc = read_reg(uc, pc_reg, long_mode);
             }
         } else {
-            bool budget = w == counted || w == counted_block;
+            bool budget = w == counted || w == counted_block ||
+                          w == counted_probes || w == counted_observed;
             check(uc_emu_start(uc, code_base, end, 0,
                                budget ? p.instructions : 0));
         }
@@ -688,6 +701,7 @@ static void run(uc_mode mode, enum workload w)
                                    ? 2 : observe_all ? 1 : 0;
     verify("reads", reads, loops * reads_per_group);
     verify("writes", writes, observe_all ? loops : 0);
+    verify("probes", probes, w == counted_probes ? loops : 0);
     verify("faults", faults, 0);
     check(uc_close(uc));
     printf("%d,%s,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n", long_mode ? 64 : 32,

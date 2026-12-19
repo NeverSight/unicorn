@@ -47,6 +47,8 @@ the run order, and compare medians from multiple runs.
 | signed-branch | Use a signed register comparison to decide whether to execute a dependent ADD |
 | cold-observed-alu, short-observed-alu | Run cold-alu or short-alu with six observers and check for two reads and one write per group |
 | block-traced, counted-block | Integer loop with one basic-block callback per iteration, with an exact instruction budget for counted-block |
+| counted-probes | Counted integer loop with a block callback, a code callback on one instruction per iteration, and interrupt and invalid instruction hooks |
+| counted-observed | RAM loop with an exact instruction budget and all six observers from observed-memory |
 | step-block | Single-step the integer loop with one block callback per instruction |
 | step-observed | Single-step the RAM loop with all six observers from observed-memory |
 | observed-memory | RAM loop with global instruction, read, write, invalid access, interrupt and invalid instruction hooks. Check each event count independently and reject any exception |
