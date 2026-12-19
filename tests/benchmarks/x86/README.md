@@ -46,7 +46,9 @@ the run order, and compare medians from multiple runs.
 | pointer-ring | Follow absolute addresses through the same permutation, with each load providing the base of the next load |
 | signed-branch | Use a signed register comparison to decide whether to execute a dependent ADD |
 | cold-observed-alu, short-observed-alu | Run cold-alu or short-alu with six observers and check for two reads and one write per group |
-| block-traced | Integer loop with one basic-block callback per iteration |
+| block-traced, counted-block | Integer loop with one basic-block callback per iteration, with an exact instruction budget for counted-block |
+| step-block | Single-step the integer loop with one block callback per instruction |
+| step-observed | Single-step the RAM loop with all six observers from observed-memory |
 | observed-memory | RAM loop with global instruction, read, write, invalid access, interrupt and invalid instruction hooks. Check each event count independently and reject any exception |
 | vector | Packed SSE2 integer additions and XORs with independent checks for every lane |
 | string-copy, string-fill | Copy 1 MiB with REP MOVSB or fill 1 MiB with REP STOSD |

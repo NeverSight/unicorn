@@ -72,6 +72,9 @@ enum workload {
     signed_branch,
     cold_observed_alu,
     short_observed_alu,
+    step_block,
+    step_observed,
+    counted_block,
     workload_count
 };
 
@@ -86,7 +89,8 @@ static const char *const names[] = {
     "cold-observed", "ascending", "short-observed", "cold-jumps",
     "cold-hook", "short-hook", "short-traced", "slice-stop",
     "array-sum", "array-update", "cold-alu", "short-alu", "step-alu",
-    "pointer-ring", "signed-branch", "cold-observed-alu", "short-observed-alu"};
+    "pointer-ring", "signed-branch", "cold-observed-alu", "short-observed-alu",
+    "step-block", "step-observed", "counted-block"};
 
 static bool repeated_start(enum workload w)
 {
@@ -98,7 +102,8 @@ static bool repeated_start(enum workload w)
 static bool combined_hooks(enum workload w)
 {
     return w == observed_memory || w == cold_observed || w == short_observed ||
-           w == slice_stop || w == cold_observed_alu || w == short_observed_alu;
+           w == slice_stop || w == cold_observed_alu || w == short_observed_alu ||
+           w == step_observed;
 }
 
 static void check(uc_err err)
@@ -536,7 +541,10 @@ static void run(uc_mode mode, enum workload w)
     const bool trace_code = w == traced || w == cold_traced || w == cold_jumps ||
                             w == short_traced;
     const bool wide = w == wide_integer || w == wide_memory;
-    const bool step = w == single_step || w == step_memory || w == step_alu;
+    const bool step = w == single_step || w == step_memory || w == step_alu ||
+                      w == step_block || w == step_observed;
+    const bool trace_block = w == block_traced || w == step_block ||
+                             w == counted_block;
     const bool long_mode = mode == UC_MODE_64;
     const bool repeated = repeated_start(w);
     const unsigned loops = repeated ? short_runs
@@ -573,7 +581,7 @@ static void run(uc_mode mode, enum workload w)
         uint64_t watched = data_base + (w == distant_hook ? page_size : 0);
         check(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
                           observe, &events, watched, watched + page_size - 1));
-    } else if (trace_code || w == block_traced) {
+    } else if (trace_code || trace_block) {
         int kind = trace_code ? UC_HOOK_CODE : UC_HOOK_BLOCK;
         check(uc_hook_add(uc, &hook, kind, trace, &events, 1, 0));
     } else if (observe_all) {
@@ -623,8 +631,9 @@ static void run(uc_mode mode, enum workload w)
                 pc = read_reg(uc, pc_reg, long_mode);
             }
         } else {
+            bool budget = w == counted || w == counted_block;
             check(uc_emu_start(uc, code_base, end, 0,
-                               w == counted ? p.instructions : 0));
+                               budget ? p.instructions : 0));
         }
         elapsed = now(CLOCK_MONOTONIC) - start;
         cpu_ns = now(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
@@ -671,9 +680,9 @@ static void run(uc_mode mode, enum workload w)
         verify("callbacks including stops", stop.count, p.instructions + loops);
     } else {
         verify("callbacks", events,
-               trace_code || observe_all ? p.instructions :
+               trace_code || observe_all || w == step_block ? p.instructions :
                w == local_hook || w == cold_hook || w == short_hook ? 2 * loops :
-               w == block_traced ? loops : 0);
+               trace_block ? loops : 0);
     }
     unsigned reads_per_group = w == cold_observed_alu || w == short_observed_alu
                                    ? 2 : observe_all ? 1 : 0;
