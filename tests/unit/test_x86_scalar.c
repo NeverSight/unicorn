@@ -127,7 +127,8 @@ static void differential(bool wide, bool loop)
     /* An out-of-range observer keeps the second engine on the translator. */
     OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
                    Data));
-    for (unsigned sample = 0; sample < 512; ++sample) {
+    unsigned samples = loop ? 768 : 512;
+    for (unsigned sample = 0; sample < samples; ++sample) {
         bool extended = sample >= 256;
         uint8_t code[512];
         bool short_run = !loop && sample % 4 == 3;
@@ -215,6 +216,10 @@ static void differential(bool wide, bool loop)
                        : sample % 3 == 0 ? 1
                        : sample % 3 == 1 ? length / 2
                                          : 0;
+        if (loop && sample >= 512) {
+            /* Exercise prefixes, exact back edges and partial final trips. */
+            limit = 1 + (next_value(&seed) >> 8) % ((length + 3) * 640);
+        }
         for (unsigned i = 0; i < 2; i++) {
             OK(uc_reg_write(cpu[i], UC_X86_REG_EFLAGS, &flags));
             OK(uc_ctl_flush_tb(cpu[i]));
@@ -282,22 +287,26 @@ static void test_loop_stops(void)
     TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n - 2);
     TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n + 4);
 
-    n = INT32_MAX;
-    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
-    OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
-    OK(uc_emu_start(uc, Code, Code + sizeof(code), 5000, 0));
-    OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
-    TEST_CHECK(timed_out != 0);
-    uint64_t pc = read_reg(uc, UC_X86_REG_RIP, true);
-    uint32_t left = read_reg(uc, UC_X86_REG_ECX, false);
-    a = read_reg(uc, UC_X86_REG_EAX, false);
-    TEST_CHECK(pc == Code || pc == Code + 3 || pc == Code + 5);
-    TEST_CHECK(left != 0);
-    TEST_CHECK(a == n - left + (pc == Code + 3));
-    if (left != n && pc == Code) {
-        uint32_t flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
-        /* No carry from this ADD. DEC sets AF on a borrow from bit 4. */
-        TEST_CHECK((flags & 0x8d1) == ((left & 15) == 15 ? 0x10 : 0));
+    for (unsigned counted = 0; counted < 2; ++counted) {
+        size_t budget = counted ? SIZE_MAX : 0;
+        n = INT32_MAX;
+        a = 0;
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 5000, budget));
+        OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
+        TEST_CHECK(timed_out != 0);
+        uint64_t pc = read_reg(uc, UC_X86_REG_RIP, true);
+        uint32_t left = read_reg(uc, UC_X86_REG_ECX, false);
+        a = read_reg(uc, UC_X86_REG_EAX, false);
+        TEST_CHECK(pc == Code || pc == Code + 3 || pc == Code + 5);
+        TEST_CHECK(left != 0);
+        TEST_CHECK(a == n - left + (pc == Code + 3));
+        if (left != n && pc == Code) {
+            uint32_t flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+            /* No carry from this ADD. DEC sets AF on a borrow from bit 4. */
+            TEST_CHECK((flags & 0x8d1) == ((left & 15) == 15 ? 0x10 : 0));
+        }
     }
     OK(uc_close(uc));
 }

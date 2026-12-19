@@ -166,6 +166,10 @@ static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
         tcg_out_modrm_sib_offset(s, OPC_LEA | (code64 ? P_REXW : 0), addr, addr,
                                  mem->indexed ? (int)flags : -1, mem->scale,
                                  (int32_t)mem->value);
+    } else if (tb_cflags(tb) & CF_UC_COUNT) {
+        const X86ScalarInsn *latch = &loop->ops[loop->body];
+        tcg_out_ld(s, latch->wide ? TCG_TYPE_I64 : TCG_TYPE_I32, addr,
+                   TCG_AREG0, offsetof(CPUX86State, regs[latch->dst]));
     } else {
         tcg_out_movi(s, TCG_TYPE_I32, addr, 0);
     }
@@ -216,6 +220,25 @@ static void tcg_out_loop_packed(TCGContext *s, const X86ScalarInsn *op,
     tcg_out_modrm(s, opcode[op->value], vectors[op->dst], vectors[op->src]);
 }
 
+/* Charge exactly the completed iterations, including on an asynchronous
+ * stop. The original register is still in the CPU state until the spill. */
+static void tcg_out_loop_account(TCGContext *s, const X86ScalarInsn *latch,
+                                 TCGReg count, unsigned cost)
+{
+    int w = latch->wide ? P_REXW : 0;
+    tcg_out_ld(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, TCG_REG_RAX, TCG_AREG0,
+               offsetof(CPUX86State, regs[latch->dst]));
+    tgen_arithr(s, ARITH_SUB | w, TCG_REG_RAX, count);
+    tcg_out_modrm(s, OPC_IMUL_GvEvIb | P_REXW, TCG_REG_RAX, TCG_REG_RAX);
+    tcg_out8(s, cost);
+    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_RSI, TCG_AREG0,
+               offsetof(CPUX86State, uc));
+    tcg_out_modrm_offset(s, OPC_ADD_GvEv | P_REXW, TCG_REG_RAX, TCG_REG_RSI,
+                         offsetof(uc_engine, emu_counter));
+    tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_REG_RSI,
+               offsetof(uc_engine, emu_counter));
+}
+
 static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
 {
     static const TCGReg available[] = {
@@ -253,6 +276,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         return;
     }
     tb->x86_loop_size = loop.extent;
+    bool counted = tb_cflags(tb) & CF_UC_COUNT;
     const X86ScalarInsn *latch = &loop.ops[loop.body];
     TCGReg count = regs[latch->dst];
     TCGType width = latch->wide ? TCG_TYPE_I64 : TCG_TYPE_I32;
@@ -265,7 +289,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
                offsetof(CPUX86State, regs[latch->dst]));
     tgen_arithi(s, w | ARITH_CMP, count, X86_LOOP_MIN_TRIPS, 0);
     tcg_out_jxx(s, JCC_JB, normal, 0);
-    if (!loop.reads_counter) {
+    if (!loop.reads_counter && !counted) {
         tgen_arithi(s, w | ARITH_CMP, count, INT32_MAX, 0);
         tcg_out_jxx(s, JCC_JA, normal, 0);
     }
@@ -287,11 +311,22 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tcg_out_loop_bias(s, mem, regs[mem->index], addr_w);
     }
     if (loop.access & X86_LOOP_KEEP_CARRY) {
-        tcg_out_modrm_offset(s, OPC_LEA, TCG_REG_EDX, TCG_REG_EAX, -1);
+        tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_EDX, TCG_REG_EAX);
+        tgen_arithi(s, ARITH_AND, TCG_REG_EDX, 1, 0);
     } else {
         tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_EDX, latch->op == SC_SUB);
     }
-    if (!loop.reads_counter) {
+    if (counted) {
+        /* R11 is free in register-only loops. Save the counter value
+         * at the budget boundary, or use it as a bias if the body does
+         * not read the counter. The guard caps trips at INT32_MAX. */
+        tcg_out_shifti(s, P_REXW | SHIFT_SHR, TCG_REG_RAX, 1);
+        tcg_out_mov(s, width, TCG_REG_R11, count);
+        tgen_arithr(s, ARITH_SUB | w, TCG_REG_R11, TCG_REG_RAX);
+        if (!loop.reads_counter) {
+            tcg_out_mov(s, width, count, TCG_REG_RAX);
+        }
+    } else if (!loop.reads_counter) {
         tgen_arithi(s, w | ARITH_SUB, count, 1, 0);
     }
     /* An immediate ADD or SUB can recover carry by undoing the operation
@@ -328,7 +363,11 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
      * when a timeout or uc_emu_stop arrives after the entry guard. */
     tgen_arithi(s, w | ARITH_SUB, count, 1, 0);
     if (loop.reads_counter) {
-        tgen_arithi(s, w | ARITH_CMP, count, 1, 0);
+        if (counted) {
+            tgen_arithr(s, w | ARITH_CMP, count, TCG_REG_R11);
+        } else {
+            tgen_arithi(s, w | ARITH_CMP, count, 1, 0);
+        }
         tcg_out_jxx(s, JCC_JE, spill, 1);
         tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, decr);
         tcg_out8(s, 0);
@@ -342,7 +381,12 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     }
 
     tcg_out_label(s, spill, s->code_ptr);
-    if (!loop.reads_counter) {
+    if (counted) {
+        if (!loop.reads_counter) {
+            tgen_arithr(s, w | ARITH_ADD, count, TCG_REG_R11);
+        }
+        tcg_out_loop_account(s, latch, count, tb->icount);
+    } else if (!loop.reads_counter) {
         tgen_arithi(s, w | ARITH_ADD, count, 1, 0);
     }
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {

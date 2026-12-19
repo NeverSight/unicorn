@@ -40,6 +40,54 @@ static void test_warm_loop(void)
     }
 }
 
+static void test_counted_loop_tail(void)
+{
+    /* add rax,rcx / inc edx / dec (r|e)cx / jnz. A 32-bit counter can
+     * start with high bits that are visible until the first decrement. */
+    uint8_t code[] = {0x48, 0x01, 0xc8, 0xff, 0xc2, 0x48, 0xff, 0xc9,
+                      0x75, 0xf6, 0xeb, 1, 0xcc};
+    uc_engine *uc;
+    const size_t limits[] = {4097, 4096, 4095, 20, 19, 18, 17, 16, 15, 8, 1};
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        code[5] = wide ? 0x48 : 0x40;
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_ctl_remove_cache(uc, Code, Code + Page));
+        for (unsigned k = 0; k < sizeof(limits) / sizeof(limits[0]); ++k) {
+            uint64_t c = UINT64_C(0xabc0000000000400), a = 0, d = 0;
+            size_t budget = limits[k];
+            unsigned offset = 0;
+            OK(uc_reg_write(uc, UC_X86_REG_RCX, &c));
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &a));
+            OK(uc_reg_write(uc, UC_X86_REG_RDX, &d));
+            OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, budget));
+            for (size_t i = 0; i < budget; ++i) {
+                if (offset == 0) {
+                    a += c;
+                    offset = 3;
+                } else if (offset == 3) {
+                    d++;
+                    offset = 5;
+                } else if (offset == 5) {
+                    c = wide ? c - 1 : (uint32_t)(c - 1);
+                    offset = 8;
+                } else if (offset == 8) {
+                    offset = c ? 0 : 10;
+                } else {
+                    offset = sizeof(code);
+                    break;
+                }
+            }
+            check_reg(uc, UC_X86_REG_RCX, c);
+            check_reg(uc, UC_X86_REG_RAX, a);
+            check_reg(uc, UC_X86_REG_RDX, d);
+            check_reg(uc, UC_X86_REG_RIP, Code + offset);
+        }
+    }
+    OK(uc_close(uc));
+}
+
 static void test_indirect_at_limit(void)
 {
     /* inc eax / jmp rdi */
@@ -367,6 +415,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"callback_transition", test_callback_transition},
              {"page_tail_and_fault", test_page_tail_and_fault},
              {"warm_loop", test_warm_loop},
+             {"counted_loop_tail", test_counted_loop_tail},
              {"indirect_at_limit", test_indirect_at_limit},
              {"smc_retry", test_smc_retry},
              {NULL, NULL}};

@@ -820,8 +820,9 @@ static bool x86_loop_allowed(CPUX86State *env, const TranslationBlock *tb)
                      uc->hooks_count[UC_HOOK_MEM_WRITE_IDX] +
                      uc->hooks_count[UC_HOOK_MEM_READ_AFTER_IDX] +
                      uc->hooks_count[UC_HOOK_MEM_WRITE_AFTER_IDX];
-    return !(tb_cflags(tb) & ~CF_CLUSTER_MASK) && uc->nested_level == 1 &&
-           !uc->emu_count && !uc->use_exits &&
+    uint32_t flags = tb_cflags(tb) & ~CF_CLUSTER_MASK;
+    return flags == (uc->emu_count ? CF_UC_COUNT : 0) &&
+           uc->nested_level == 1 && !uc->use_exits && !uc->count_hook &&
            uc->active_hook_entries == data_hooks && !uc->mapped_mmio_count &&
            !uc->snapshot_level && !uc->stop_request &&
            !cpu->interrupt_request && !cpu_loop_exit_requested(cpu) &&
@@ -852,13 +853,28 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
         return 0;
     }
     if (!width) {
-        /* A register-only loop can use the nonzero return value to carry
-         * the incoming CF across a sequence of flag-neutral operations. */
-        if (access & X86_LOOP_KEEP_CARRY) {
-            return 1 + helper_cc_compute_c(env->cc_dst, env->cc_src,
-                                           env->cc_src2, env->cc_op);
+        /* Register loops return a nonzero trip allowance and incoming CF.
+         * A counted loop passes its counter instead of a memory address.
+         * Leave at least one instruction and the final trip to TCG. */
+        uintptr_t trips = 1;
+        if (tb_cflags(tb) & CF_UC_COUNT) {
+            uc_engine *uc = env->uc;
+            if (uc->emu_counter >= uc->emu_count || addr <= 1) {
+                return 0;
+            }
+            size_t left = uc->emu_count - uc->emu_counter;
+            trips = MIN((left - 1) / tb->icount, addr - 1);
+            trips = MIN(trips, INT32_MAX);
+            if (!trips) {
+                return 0;
+            }
         }
-        return 1;
+        unsigned carry = 0;
+        if (access & X86_LOOP_KEEP_CARRY) {
+            carry = helper_cc_compute_c(env->cc_dst, env->cc_src,
+                                        env->cc_src2, env->cc_op);
+        }
+        return (trips << 1) | carry;
     }
     if (offset > TARGET_PAGE_SIZE - width) {
         return 0;
@@ -1097,6 +1113,11 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         if (scalar_writes_carry(op)) {
             loop->carry = i;
         }
+    }
+    /* Only a linear register loop has a constant cost and no fault
+     * boundary between the entry guard and the completed back edge. */
+    if ((tb_cflags(tb) & CF_UC_COUNT) && (loop->select || loop->memory)) {
+        return false;
     }
     /* A conditional result must not supply the carry for DEC. */
     if ((loop->written & (1u << counter->dst)) ||
