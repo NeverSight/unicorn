@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-19: register access and PC reads. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -253,6 +254,101 @@ static bool x86_tilecfg_is_init_state(const uint8_t tilecfg[64])
     return true;
 }
 
+/* Keep the register API's subregister views separate from instruction
+ * writeback. In particular, an EAX API write in long mode preserves the
+ * high half of RAX. Guest instructions that write EAX zero it instead. */
+typedef struct X86GprView {
+    uint8_t index;
+    uint8_t bytes;
+    bool high;
+    bool long_only;
+} X86GprView;
+
+static inline const X86GprView *gpr_view(int mode, unsigned regid)
+{
+    static const X86GprView views[] = {
+        [UC_X86_REG_RAX] = {R_EAX, 8, false, true},
+        [UC_X86_REG_EAX] = {R_EAX, 4, false, false},
+        [UC_X86_REG_AX] = {R_EAX, 2, false, false},
+        [UC_X86_REG_AL] = {R_EAX, 1, false, false},
+        [UC_X86_REG_AH] = {R_EAX, 1, true, false},
+        [UC_X86_REG_RCX] = {R_ECX, 8, false, true},
+        [UC_X86_REG_ECX] = {R_ECX, 4, false, false},
+        [UC_X86_REG_CX] = {R_ECX, 2, false, false},
+        [UC_X86_REG_CL] = {R_ECX, 1, false, false},
+        [UC_X86_REG_CH] = {R_ECX, 1, true, false},
+        [UC_X86_REG_RDX] = {R_EDX, 8, false, true},
+        [UC_X86_REG_EDX] = {R_EDX, 4, false, false},
+        [UC_X86_REG_DX] = {R_EDX, 2, false, false},
+        [UC_X86_REG_DL] = {R_EDX, 1, false, false},
+        [UC_X86_REG_DH] = {R_EDX, 1, true, false},
+        [UC_X86_REG_RBX] = {R_EBX, 8, false, true},
+        [UC_X86_REG_EBX] = {R_EBX, 4, false, false},
+        [UC_X86_REG_BX] = {R_EBX, 2, false, false},
+        [UC_X86_REG_BL] = {R_EBX, 1, false, false},
+        [UC_X86_REG_BH] = {R_EBX, 1, true, false},
+        [UC_X86_REG_RSP] = {R_ESP, 8, false, true},
+        [UC_X86_REG_ESP] = {R_ESP, 4, false, false},
+        [UC_X86_REG_SP] = {R_ESP, 2, false, false},
+        [UC_X86_REG_SPL] = {R_ESP, 1, false, true},
+        [UC_X86_REG_RBP] = {R_EBP, 8, false, true},
+        [UC_X86_REG_EBP] = {R_EBP, 4, false, false},
+        [UC_X86_REG_BP] = {R_EBP, 2, false, false},
+        [UC_X86_REG_BPL] = {R_EBP, 1, false, true},
+        [UC_X86_REG_RSI] = {R_ESI, 8, false, true},
+        [UC_X86_REG_ESI] = {R_ESI, 4, false, false},
+        [UC_X86_REG_SI] = {R_ESI, 2, false, false},
+        [UC_X86_REG_SIL] = {R_ESI, 1, false, true},
+        [UC_X86_REG_RDI] = {R_EDI, 8, false, true},
+        [UC_X86_REG_EDI] = {R_EDI, 4, false, false},
+        [UC_X86_REG_DI] = {R_EDI, 2, false, false},
+        [UC_X86_REG_DIL] = {R_EDI, 1, false, true},
+        [UC_X86_REG_R8] = {8, 8, false, true},
+        [UC_X86_REG_R8D] = {8, 4, false, true},
+        [UC_X86_REG_R8W] = {8, 2, false, true},
+        [UC_X86_REG_R8B] = {8, 1, false, true},
+        [UC_X86_REG_R9] = {9, 8, false, true},
+        [UC_X86_REG_R9D] = {9, 4, false, true},
+        [UC_X86_REG_R9W] = {9, 2, false, true},
+        [UC_X86_REG_R9B] = {9, 1, false, true},
+        [UC_X86_REG_R10] = {10, 8, false, true},
+        [UC_X86_REG_R10D] = {10, 4, false, true},
+        [UC_X86_REG_R10W] = {10, 2, false, true},
+        [UC_X86_REG_R10B] = {10, 1, false, true},
+        [UC_X86_REG_R11] = {11, 8, false, true},
+        [UC_X86_REG_R11D] = {11, 4, false, true},
+        [UC_X86_REG_R11W] = {11, 2, false, true},
+        [UC_X86_REG_R11B] = {11, 1, false, true},
+        [UC_X86_REG_R12] = {12, 8, false, true},
+        [UC_X86_REG_R12D] = {12, 4, false, true},
+        [UC_X86_REG_R12W] = {12, 2, false, true},
+        [UC_X86_REG_R12B] = {12, 1, false, true},
+        [UC_X86_REG_R13] = {13, 8, false, true},
+        [UC_X86_REG_R13D] = {13, 4, false, true},
+        [UC_X86_REG_R13W] = {13, 2, false, true},
+        [UC_X86_REG_R13B] = {13, 1, false, true},
+        [UC_X86_REG_R14] = {14, 8, false, true},
+        [UC_X86_REG_R14D] = {14, 4, false, true},
+        [UC_X86_REG_R14W] = {14, 2, false, true},
+        [UC_X86_REG_R14B] = {14, 1, false, true},
+        [UC_X86_REG_R15] = {15, 8, false, true},
+        [UC_X86_REG_R15D] = {15, 4, false, true},
+        [UC_X86_REG_R15W] = {15, 2, false, true},
+        [UC_X86_REG_R15B] = {15, 1, false, true},
+    };
+    if (regid >= ARRAY_SIZE(views) || !views[regid].bytes) {
+        return NULL;
+    }
+    const X86GprView *view = &views[regid];
+#ifdef TARGET_X86_64
+    if (mode == UC_MODE_64) {
+        return view;
+    }
+#endif
+    return !view->long_only && (mode == UC_MODE_32 || mode == UC_MODE_16)
+               ? view : NULL;
+}
+
 DEFAULT_VISIBILITY
 uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
                 size_t *size)
@@ -279,6 +375,32 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         } else {
             CHECK_REG_TYPE(uint16_t);
             *(uint16_t *)value = (uint16_t)env->eip;
+        }
+        return ret;
+    }
+
+    const X86GprView *view = gpr_view(mode, regid);
+    if (view) {
+        target_ulong reg = env->regs[view->index];
+        switch (view->bytes) {
+        case 1:
+            CHECK_REG_TYPE(uint8_t);
+            *(uint8_t *)value = view->high ? READ_BYTE_H(reg) : READ_BYTE_L(reg);
+            break;
+        case 2:
+            CHECK_REG_TYPE(uint16_t);
+            stw_he_p(value, reg);
+            break;
+        case 4:
+            CHECK_REG_TYPE(uint32_t);
+            stl_he_p(value, reg);
+            break;
+        case 8:
+            CHECK_REG_TYPE(uint64_t);
+            stq_he_p(value, reg);
+            break;
+        default:
+            g_assert_not_reached();
         }
         return ret;
     }
@@ -522,102 +644,6 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             CHECK_REG_TYPE(int32_t);
             *(int32_t *)value = cpu_compute_eflags(env);
             break;
-        case UC_X86_REG_EAX:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = env->regs[R_EAX];
-            break;
-        case UC_X86_REG_AX:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_EAX]);
-            break;
-        case UC_X86_REG_AH:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_H(env->regs[R_EAX]);
-            break;
-        case UC_X86_REG_AL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_EAX]);
-            break;
-        case UC_X86_REG_EBX:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = env->regs[R_EBX];
-            break;
-        case UC_X86_REG_BX:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_EBX]);
-            break;
-        case UC_X86_REG_BH:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_H(env->regs[R_EBX]);
-            break;
-        case UC_X86_REG_BL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_EBX]);
-            break;
-        case UC_X86_REG_ECX:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = env->regs[R_ECX];
-            break;
-        case UC_X86_REG_CX:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_ECX]);
-            break;
-        case UC_X86_REG_CH:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_H(env->regs[R_ECX]);
-            break;
-        case UC_X86_REG_CL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_ECX]);
-            break;
-        case UC_X86_REG_EDX:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = env->regs[R_EDX];
-            break;
-        case UC_X86_REG_DX:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_EDX]);
-            break;
-        case UC_X86_REG_DH:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_H(env->regs[R_EDX]);
-            break;
-        case UC_X86_REG_DL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_EDX]);
-            break;
-        case UC_X86_REG_ESP:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = env->regs[R_ESP];
-            break;
-        case UC_X86_REG_SP:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_ESP]);
-            break;
-        case UC_X86_REG_EBP:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = env->regs[R_EBP];
-            break;
-        case UC_X86_REG_BP:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_EBP]);
-            break;
-        case UC_X86_REG_ESI:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = env->regs[R_ESI];
-            break;
-        case UC_X86_REG_SI:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_ESI]);
-            break;
-        case UC_X86_REG_EDI:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = env->regs[R_EDI];
-            break;
-        case UC_X86_REG_DI:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_EDI]);
-            break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(int16_t);
             *(int16_t *)value = (uint16_t)env->segs[R_CS].selector;
@@ -742,150 +768,6 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             CHECK_REG_TYPE(int64_t);
             *(int64_t *)value = cpu_compute_eflags(env);
             break;
-        case UC_X86_REG_RAX:
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->regs[R_EAX];
-            break;
-        case UC_X86_REG_EAX:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[R_EAX]);
-            break;
-        case UC_X86_REG_AX:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_EAX]);
-            break;
-        case UC_X86_REG_AH:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_H(env->regs[R_EAX]);
-            break;
-        case UC_X86_REG_AL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_EAX]);
-            break;
-        case UC_X86_REG_RBX:
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->regs[R_EBX];
-            break;
-        case UC_X86_REG_EBX:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[R_EBX]);
-            break;
-        case UC_X86_REG_BX:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_EBX]);
-            break;
-        case UC_X86_REG_BH:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_H(env->regs[R_EBX]);
-            break;
-        case UC_X86_REG_BL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_EBX]);
-            break;
-        case UC_X86_REG_RCX:
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->regs[R_ECX];
-            break;
-        case UC_X86_REG_ECX:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[R_ECX]);
-            break;
-        case UC_X86_REG_CX:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_ECX]);
-            break;
-        case UC_X86_REG_CH:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_H(env->regs[R_ECX]);
-            break;
-        case UC_X86_REG_CL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_ECX]);
-            break;
-        case UC_X86_REG_RDX:
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->regs[R_EDX];
-            break;
-        case UC_X86_REG_EDX:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[R_EDX]);
-            break;
-        case UC_X86_REG_DX:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_EDX]);
-            break;
-        case UC_X86_REG_DH:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_H(env->regs[R_EDX]);
-            break;
-        case UC_X86_REG_DL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_EDX]);
-            break;
-        case UC_X86_REG_RSP:
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->regs[R_ESP];
-            break;
-        case UC_X86_REG_ESP:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[R_ESP]);
-            break;
-        case UC_X86_REG_SP:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_ESP]);
-            break;
-        case UC_X86_REG_SPL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_ESP]);
-            break;
-        case UC_X86_REG_RBP:
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->regs[R_EBP];
-            break;
-        case UC_X86_REG_EBP:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[R_EBP]);
-            break;
-        case UC_X86_REG_BP:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_EBP]);
-            break;
-        case UC_X86_REG_BPL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_EBP]);
-            break;
-        case UC_X86_REG_RSI:
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->regs[R_ESI];
-            break;
-        case UC_X86_REG_ESI:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[R_ESI]);
-            break;
-        case UC_X86_REG_SI:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_ESI]);
-            break;
-        case UC_X86_REG_SIL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_ESI]);
-            break;
-        case UC_X86_REG_RDI:
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->regs[R_EDI];
-            break;
-        case UC_X86_REG_EDI:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[R_EDI]);
-            break;
-        case UC_X86_REG_DI:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[R_EDI]);
-            break;
-        case UC_X86_REG_DIL:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[R_EDI]);
-            break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(int16_t);
             *(int16_t *)value = (uint16_t)env->segs[R_CS].selector;
@@ -909,134 +791,6 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         case UC_X86_REG_GS:
             CHECK_REG_TYPE(int16_t);
             *(int16_t *)value = (uint16_t)env->segs[R_GS].selector;
-            break;
-        case UC_X86_REG_R8:
-            CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = READ_QWORD(env->regs[8]);
-            break;
-        case UC_X86_REG_R8D:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[8]);
-            break;
-        case UC_X86_REG_R8W:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[8]);
-            break;
-        case UC_X86_REG_R8B:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[8]);
-            break;
-        case UC_X86_REG_R9:
-            CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = READ_QWORD(env->regs[9]);
-            break;
-        case UC_X86_REG_R9D:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[9]);
-            break;
-        case UC_X86_REG_R9W:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[9]);
-            break;
-        case UC_X86_REG_R9B:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[9]);
-            break;
-        case UC_X86_REG_R10:
-            CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = READ_QWORD(env->regs[10]);
-            break;
-        case UC_X86_REG_R10D:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[10]);
-            break;
-        case UC_X86_REG_R10W:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[10]);
-            break;
-        case UC_X86_REG_R10B:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[10]);
-            break;
-        case UC_X86_REG_R11:
-            CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = READ_QWORD(env->regs[11]);
-            break;
-        case UC_X86_REG_R11D:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[11]);
-            break;
-        case UC_X86_REG_R11W:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[11]);
-            break;
-        case UC_X86_REG_R11B:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[11]);
-            break;
-        case UC_X86_REG_R12:
-            CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = READ_QWORD(env->regs[12]);
-            break;
-        case UC_X86_REG_R12D:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[12]);
-            break;
-        case UC_X86_REG_R12W:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[12]);
-            break;
-        case UC_X86_REG_R12B:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[12]);
-            break;
-        case UC_X86_REG_R13:
-            CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = READ_QWORD(env->regs[13]);
-            break;
-        case UC_X86_REG_R13D:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[13]);
-            break;
-        case UC_X86_REG_R13W:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[13]);
-            break;
-        case UC_X86_REG_R13B:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[13]);
-            break;
-        case UC_X86_REG_R14:
-            CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = READ_QWORD(env->regs[14]);
-            break;
-        case UC_X86_REG_R14D:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[14]);
-            break;
-        case UC_X86_REG_R14W:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[14]);
-            break;
-        case UC_X86_REG_R14B:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[14]);
-            break;
-        case UC_X86_REG_R15:
-            CHECK_REG_TYPE(int64_t);
-            *(int64_t *)value = READ_QWORD(env->regs[15]);
-            break;
-        case UC_X86_REG_R15D:
-            CHECK_REG_TYPE(int32_t);
-            *(int32_t *)value = READ_DWORD(env->regs[15]);
-            break;
-        case UC_X86_REG_R15W:
-            CHECK_REG_TYPE(int16_t);
-            *(int16_t *)value = READ_WORD(env->regs[15]);
-            break;
-        case UC_X86_REG_R15B:
-            CHECK_REG_TYPE(int8_t);
-            *(int8_t *)value = READ_BYTE_L(env->regs[15]);
             break;
         case UC_X86_REG_IDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
@@ -1207,6 +961,40 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
 {
     CPUX86State *env = _env;
     uc_err ret = UC_ERR_ARG;
+
+    const X86GprView *view = gpr_view(mode, regid);
+    if (view) {
+        target_ulong *reg = &env->regs[view->index];
+        switch (view->bytes) {
+        case 1:
+            CHECK_REG_TYPE(uint8_t);
+            if (view->high) {
+                WRITE_BYTE_H(*reg, *(const uint8_t *)value);
+            } else {
+                WRITE_BYTE_L(*reg, *(const uint8_t *)value);
+            }
+            break;
+        case 2:
+            CHECK_REG_TYPE(uint16_t);
+            WRITE_WORD(*reg, lduw_he_p(value));
+            break;
+        case 4:
+            CHECK_REG_TYPE(uint32_t);
+            if (mode == UC_MODE_64) {
+                WRITE_DWORD(*reg, (uint32_t)ldl_he_p(value));
+            } else {
+                *reg = (uint32_t)ldl_he_p(value);
+            }
+            break;
+        case 8:
+            CHECK_REG_TYPE(uint64_t);
+            *reg = ldq_he_p(value);
+            break;
+        default:
+            g_assert_not_reached();
+        }
+        return ret;
+    }
 
     switch (regid) {
     default:
@@ -1443,102 +1231,6 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             CHECK_REG_TYPE(uint32_t);
             cpu_load_eflags(env, *(uint32_t *)value, -1);
             break;
-        case UC_X86_REG_EAX:
-            CHECK_REG_TYPE(uint32_t);
-            env->regs[R_EAX] = *(uint32_t *)value;
-            break;
-        case UC_X86_REG_AX:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_EAX], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_AH:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_H(env->regs[R_EAX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_AL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_EAX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_EBX:
-            CHECK_REG_TYPE(uint32_t);
-            env->regs[R_EBX] = *(uint32_t *)value;
-            break;
-        case UC_X86_REG_BX:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_EBX], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_BH:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_H(env->regs[R_EBX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_BL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_EBX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_ECX:
-            CHECK_REG_TYPE(uint32_t);
-            env->regs[R_ECX] = *(uint32_t *)value;
-            break;
-        case UC_X86_REG_CX:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_ECX], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_CH:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_H(env->regs[R_ECX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_CL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_ECX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_EDX:
-            CHECK_REG_TYPE(uint32_t);
-            env->regs[R_EDX] = *(uint32_t *)value;
-            break;
-        case UC_X86_REG_DX:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_EDX], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_DH:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_H(env->regs[R_EDX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_DL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_EDX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_ESP:
-            CHECK_REG_TYPE(uint32_t);
-            env->regs[R_ESP] = *(uint32_t *)value;
-            break;
-        case UC_X86_REG_SP:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_ESP], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_EBP:
-            CHECK_REG_TYPE(uint32_t);
-            env->regs[R_EBP] = *(uint32_t *)value;
-            break;
-        case UC_X86_REG_BP:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_EBP], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_ESI:
-            CHECK_REG_TYPE(uint32_t);
-            env->regs[R_ESI] = *(uint32_t *)value;
-            break;
-        case UC_X86_REG_SI:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_ESI], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_EDI:
-            CHECK_REG_TYPE(uint32_t);
-            env->regs[R_EDI] = *(uint32_t *)value;
-            break;
-        case UC_X86_REG_DI:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_EDI], *(uint16_t *)value);
-            break;
         case UC_X86_REG_EIP:
             CHECK_REG_TYPE(uint32_t);
             env->eip = *(uint32_t *)value;
@@ -1717,150 +1409,6 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             CHECK_REG_TYPE(uint64_t);
             cpu_load_eflags(env, *(uint64_t *)value, -1);
             break;
-        case UC_X86_REG_RAX:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[R_EAX] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_EAX:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[R_EAX], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_AX:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_EAX], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_AH:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_H(env->regs[R_EAX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_AL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_EAX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_RBX:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[R_EBX] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_EBX:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[R_EBX], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_BX:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_EBX], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_BH:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_H(env->regs[R_EBX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_BL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_EBX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_RCX:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[R_ECX] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_ECX:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[R_ECX], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_CX:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_ECX], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_CH:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_H(env->regs[R_ECX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_CL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_ECX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_RDX:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[R_EDX] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_EDX:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[R_EDX], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_DX:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_EDX], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_DH:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_H(env->regs[R_EDX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_DL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_EDX], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_RSP:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[R_ESP] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_ESP:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[R_ESP], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_SP:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_ESP], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_SPL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_ESP], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_RBP:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[R_EBP] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_EBP:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[R_EBP], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_BP:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_EBP], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_BPL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_EBP], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_RSI:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[R_ESI] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_ESI:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[R_ESI], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_SI:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_ESI], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_SIL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_ESI], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_RDI:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[R_EDI] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_EDI:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[R_EDI], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_DI:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[R_EDI], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_DIL:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[R_EDI], *(uint8_t *)value);
-            break;
         case UC_X86_REG_RIP:
             CHECK_REG_TYPE(uint64_t);
             env->eip = *(uint64_t *)value;
@@ -1907,134 +1455,6 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
                 return ret;
             }
             cpu_x86_load_seg(env, R_GS, *(uint16_t *)value);
-            break;
-        case UC_X86_REG_R8:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[8] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_R8D:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[8], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_R8W:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[8], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_R8B:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[8], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_R9:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[9] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_R9D:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[9], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_R9W:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[9], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_R9B:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[9], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_R10:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[10] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_R10D:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[10], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_R10W:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[10], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_R10B:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[10], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_R11:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[11] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_R11D:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[11], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_R11W:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[11], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_R11B:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[11], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_R12:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[12] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_R12D:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[12], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_R12W:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[12], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_R12B:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[12], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_R13:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[13] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_R13D:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[13], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_R13W:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[13], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_R13B:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[13], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_R14:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[14] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_R14D:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[14], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_R14W:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[14], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_R14B:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[14], *(uint8_t *)value);
-            break;
-        case UC_X86_REG_R15:
-            CHECK_REG_TYPE(uint64_t);
-            env->regs[15] = *(uint64_t *)value;
-            break;
-        case UC_X86_REG_R15D:
-            CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->regs[15], *(uint32_t *)value);
-            break;
-        case UC_X86_REG_R15W:
-            CHECK_REG_TYPE(uint16_t);
-            WRITE_WORD(env->regs[15], *(uint16_t *)value);
-            break;
-        case UC_X86_REG_R15B:
-            CHECK_REG_TYPE(uint8_t);
-            WRITE_BYTE_L(env->regs[15], *(uint8_t *)value);
             break;
         case UC_X86_REG_IDTR:
             CHECK_REG_TYPE(uc_x86_mmr);

@@ -773,6 +773,109 @@ static void test_resident_flags(void)
     OK(uc_close(uc));
 }
 
+/* Index these IDs by the actual MOV opcode encoding, independent of
+ * the engine's register table. The first eight are also 16/32-bit GPRs. */
+static void test_gpr_views(void)
+{
+    static const int qwords[] = {
+        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+        UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
+        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+    static const int dwords[] = {
+        UC_X86_REG_EAX,  UC_X86_REG_ECX,  UC_X86_REG_EDX,  UC_X86_REG_EBX,
+        UC_X86_REG_ESP,  UC_X86_REG_EBP,  UC_X86_REG_ESI,  UC_X86_REG_EDI,
+        UC_X86_REG_R8D,  UC_X86_REG_R9D,  UC_X86_REG_R10D, UC_X86_REG_R11D,
+        UC_X86_REG_R12D, UC_X86_REG_R13D, UC_X86_REG_R14D, UC_X86_REG_R15D};
+    static const int words[] = {
+        UC_X86_REG_AX,   UC_X86_REG_CX,   UC_X86_REG_DX,   UC_X86_REG_BX,
+        UC_X86_REG_SP,   UC_X86_REG_BP,   UC_X86_REG_SI,   UC_X86_REG_DI,
+        UC_X86_REG_R8W,  UC_X86_REG_R9W,  UC_X86_REG_R10W, UC_X86_REG_R11W,
+        UC_X86_REG_R12W, UC_X86_REG_R13W, UC_X86_REG_R14W, UC_X86_REG_R15W};
+    static const int low[] = {
+        UC_X86_REG_AL,   UC_X86_REG_CL,   UC_X86_REG_DL,   UC_X86_REG_BL,
+        UC_X86_REG_SPL,  UC_X86_REG_BPL,  UC_X86_REG_SIL,  UC_X86_REG_DIL,
+        UC_X86_REG_R8B,  UC_X86_REG_R9B,  UC_X86_REG_R10B, UC_X86_REG_R11B,
+        UC_X86_REG_R12B, UC_X86_REG_R13B, UC_X86_REG_R14B, UC_X86_REG_R15B};
+    static const int high[] = {UC_X86_REG_AH, UC_X86_REG_CH, UC_X86_REG_DH,
+                               UC_X86_REG_BH};
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        uint8_t code[RegisterCount * 10];
+        uint64_t expected[RegisterCount];
+        bool full = modes[m] == UC_MODE_64;
+        unsigned count = full ? RegisterCount : 8;
+        const int *ids = full ? qwords : dwords;
+        unsigned n = 0;
+        for (unsigned r = 0; r < count; ++r) {
+            expected[r] = UINT64_C(0x12345678ace05b10) + r * 0x01010101;
+            if (!full)
+                expected[r] = (uint32_t)expected[r];
+            if (full)
+                code[n++] = 0x48 | (r >> 3);
+            if (modes[m] == UC_MODE_16)
+                code[n++] = 0x66;
+            code[n++] = 0xb8 + (r & 7);
+            for (unsigned i = 0; i < (full ? 8 : 4); ++i) {
+                code[n++] = (uint8_t)(expected[r] >> (8 * i));
+            }
+        }
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, n));
+        OK(uc_emu_start(uc, Code, Code + n, 0, 0));
+        for (unsigned r = 0; r < count; ++r) {
+            uint64_t value = expected[r], canary = UINT64_MAX;
+            uint8_t byte;
+            uint16_t word;
+            uint32_t dword;
+            size_t size = (full ? 8 : 4) - 1;
+            uc_assert_err(UC_ERR_OVERFLOW,
+                          uc_reg_read2(uc, ids[r], &canary, &size));
+            TEST_CHECK(canary == UINT64_MAX);
+            uc_assert_err(UC_ERR_OVERFLOW,
+                          uc_reg_write2(uc, ids[r], &canary, &size));
+            TEST_CHECK(read_reg(uc, ids[r], full) == value);
+            size = sizeof(canary);
+            OK(uc_reg_read2(uc, dwords[r], &dword, &size));
+            TEST_CHECK(size == 4 && dword == (uint32_t)value);
+            OK(uc_reg_read(uc, words[r], &word));
+            TEST_CHECK(word == (uint16_t)value);
+            if (r < 4 || full) {
+                OK(uc_reg_read(uc, low[r], &byte));
+                TEST_CHECK(byte == (uint8_t)value);
+            }
+            if (r < 4) {
+                OK(uc_reg_read(uc, high[r], &byte));
+                TEST_CHECK(byte == (uint8_t)(value >> 8));
+            }
+            /* The register API preserves the other bits of an alias,
+             * including the high half on a 32-bit write in long mode. */
+            dword = 0xf036cede;
+            OK(uc_reg_write(uc, dwords[r], &dword));
+            value = (value & ~UINT64_C(0xffffffff)) | dword;
+            TEST_CHECK(read_reg(uc, ids[r], full) == value);
+            word = 0x2671;
+            OK(uc_reg_write(uc, words[r], &word));
+            value = (value & ~UINT64_C(0xffff)) | word;
+            if (r < 4 || full) {
+                byte = 0xff;
+                OK(uc_reg_write(uc, low[r], &byte));
+                value |= 0xff;
+            }
+            if (r < 4) {
+                byte = 0;
+                OK(uc_reg_write(uc, high[r], &byte));
+                value &= ~UINT64_C(0xff00);
+            }
+            TEST_CHECK(read_reg(uc, ids[r], full) == value);
+            TEST_MSG("mode=%d reg=%d", modes[m], ids[r]);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_pc_widths(void)
 {
     const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
@@ -1721,6 +1824,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"resident_programs", test_resident_programs},
              {"resident_flags", test_resident_flags},
              {"resident_ram", test_resident_ram},
+             {"gpr_views", test_gpr_views},
              {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},
              {"fetch_boundaries", test_fetch_boundaries},
