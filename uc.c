@@ -1104,6 +1104,13 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
 #endif
 #ifdef UNICORN_HAS_X86
     case UC_ARCH_X86:
+        /* At top level there is no running TB to interrupt. Nested starts
+         * still need the PC-write side effects for the suspended caller. */
+        if (uc->nested_level == 1 &&
+            (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64)) {
+            uc->set_pc(uc, uc->mode == UC_MODE_32 ? begin_pc32 : begin);
+            break;
+        }
         switch (uc->mode) {
         default:
             break;
