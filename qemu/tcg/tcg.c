@@ -452,6 +452,7 @@ static inline bool tcg_region_initial_alloc__locked(TCGContext *s)
 void tcg_region_reset_all(TCGContext *tcg_ctx)
 {
     /* Return addresses and TB storage can both be reused after a flush. */
+    tcg_ctx->uc->last_tb = NULL;
     memset(tcg_ctx->restore_cache, 0, sizeof(tcg_ctx->restore_cache));
     tcg_ctx->region.current = 0;
     tcg_ctx->region.agg_size_full = 0;

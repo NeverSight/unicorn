@@ -617,6 +617,52 @@ static void test_conditional_loop(void)
     OK(uc_close(uc));
 }
 
+static void test_return_targets(void)
+{
+    /* Two callers share the same RET but resume at different instructions. */
+    const uint8_t code[] = {0xe8, 11,   0,    0,    0,   0xe8, 6,
+                            0,    0,    0,    0xeb, 7,   0xcc, 0xcc,
+                            0xcc, 0xcc, 0xff, 0xc0, 0xc3};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uint32_t top = Data + Page;
+        uint64_t end = Code + sizeof(code);
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        for (unsigned i = 0; i < 3; ++i) {
+            OK(uc_emu_start(uc, Code, end, 0, 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 2 * (i + 1));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == end);
+        }
+        OK(uc_emu_start(uc, Code, Code + 5, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 7);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 5);
+        OK(uc_emu_start(uc, Code, end, 0, 3));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 8);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 5);
+        /* Replace the return word, then check an inaccessible stack.
+         * Neither may reuse a cached caller without reading the stack. */
+        uint32_t sp = top - (m ? 8 : 4);
+        uint8_t target[8] = {0, 0x70};
+        OK(uc_mem_write(uc, sp, target, m ? 8 : 4));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &sp));
+        uc_assert_err(UC_ERR_FETCH_UNMAPPED,
+                      uc_emu_start(uc, Code + 16, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == 0x7000);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top);
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, Code + 16, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 18);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top);
+        OK(uc_close(uc));
+    }
+}
+
 static void test_fallback(void)
 {
     /* mov eax,-1 / add eax,1 / adc ebx,0 / mov [rdi],ebx /
@@ -669,6 +715,7 @@ TEST_LIST = {{"scalar32", test_scalar32},
              {"loop_stops", test_loop_stops},
              {"loop_memory_guards", test_loop_memory_guards},
              {"indexed_loop", test_indexed_loop},
+             {"return_targets", test_return_targets},
              {"conditional_loop", test_conditional_loop},
              {"extended_index", test_extended_index},
              {"preserve_arithmetic_flags", test_preserve_arithmetic_flags},

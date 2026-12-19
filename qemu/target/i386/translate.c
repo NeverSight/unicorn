@@ -2980,6 +2980,36 @@ static void gen_jmp(DisasContext *s, target_ulong eip)
     gen_jmp_tb(s, eip, 0);
 }
 
+/* A leaf often returns to the fallthrough of the block that brought us
+ * here. This is a translation-time hint only. Always load the real stack
+ * word, commit the stack adjustment and compare the actual return PC.
+ * A hit uses TCG's normal same-page chaining and invalidation machinery. */
+static void gen_near_return(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const TranslationBlock *caller = s->uc->last_tb;
+
+    gen_op_jmp_v(tcg_ctx, s->T0);
+    gen_bnd_jmp(s);
+    if (caller && s->jmp_opt && !s->cs_base && !s->uc->active_hook_entries &&
+        !(s->flags & (HF_RF_MASK | HF_MPX_EN_MASK)) &&
+        !(tb_cflags(s->base.tb) & ~CF_CLUSTER_MASK) &&
+        !(tb_cflags(caller) & (CF_INVALID | CF_NOCACHE))) {
+        target_ulong hint = caller->pc + caller->size;
+        if (use_goto_tb(s, hint)) {
+            TCGLabel *indirect = gen_new_label(tcg_ctx);
+
+            gen_update_cc_op(s);
+            set_cc_op(s, CC_OP_DYNAMIC);
+            tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_NE, s->T0, hint, indirect);
+            tcg_gen_goto_tb(tcg_ctx, 0);
+            tcg_gen_exit_tb(tcg_ctx, s->base.tb, 0);
+            gen_set_label(tcg_ctx, indirect);
+        }
+    }
+    gen_jr(s, s->T0);
+}
+
 static inline void gen_ldq_env_A0(DisasContext *s, int offset)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -19890,17 +19920,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         ot = gen_pop_T0(s);
         gen_stack_update(s, val + (1 << ot));
         /* Note that gen_pop_T0 uses a zero-extending load.  */
-        gen_op_jmp_v(tcg_ctx, s->T0);
-        gen_bnd_jmp(s);
-        gen_jr(s, s->T0);
+        gen_near_return(s);
         break;
     case 0xc3: /* ret */
         ot = gen_pop_T0(s);
         gen_pop_update(s, ot);
         /* Note that gen_pop_T0 uses a zero-extending load.  */
-        gen_op_jmp_v(tcg_ctx, s->T0);
-        gen_bnd_jmp(s);
-        gen_jr(s, s->T0);
+        gen_near_return(s);
         break;
     case 0xca: /* lret im */
         val = x86_lduw_code(env, s);
