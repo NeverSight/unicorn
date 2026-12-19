@@ -320,7 +320,12 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
     }
     if (!reset_icount && !(tb_cflags(tb) & (CF_NOCACHE | CF_INVALID))) {
         uintptr_t retaddr = searched_pc + GETPC_ADJ;
-        TCGRestoreEntry *entry = restore_entry(cpu->uc->tcg_ctx, retaddr);
+        TCGRestoreEntry *entry = restore_set(cpu->uc->tcg_ctx, retaddr);
+        /* Move entries only on a miss. Both ways retain the full host PC
+         * and use the same TB validity check and flush lifetime. */
+        if (entry->host_pc != retaddr) {
+            entry[1] = entry[0];
+        }
         entry->host_pc = retaddr;
         entry->tb = tb;
         memcpy(entry->data, data, sizeof(data));

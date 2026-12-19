@@ -23,10 +23,14 @@
 #include "exec/exec-all.h"
 #include "tcg/tcg.h"
 
-static inline TCGRestoreEntry *restore_entry(TCGContext *s, uintptr_t pc)
+/* Keep two adjacent entries per set. A load and a store in a tight loop
+ * can have identical hashes after a small change to generated code. */
+static inline TCGRestoreEntry *restore_set(TCGContext *s, uintptr_t pc)
 {
+    QEMU_BUILD_BUG_ON(TCG_RESTORE_CACHE_SIZE < 2 ||
+                      (TCG_RESTORE_CACHE_SIZE & (TCG_RESTORE_CACHE_SIZE - 1)));
     return &s->restore_cache[((pc >> 2) ^ (pc >> 8)) &
-                             (TCG_RESTORE_CACHE_SIZE - 1)];
+                             (TCG_RESTORE_CACHE_SIZE - 2)];
 }
 
 /* Only memory and instruction observers can reuse a decoded boundary.
@@ -34,7 +38,10 @@ static inline TCGRestoreEntry *restore_entry(TCGContext *s, uintptr_t pc)
 static inline bool restore_cached_opc(TCGContext *s, CPUArchState *env,
                                       uintptr_t pc)
 {
-    const TCGRestoreEntry *entry = restore_entry(s, pc);
+    const TCGRestoreEntry *entry = restore_set(s, pc);
+    if (entry->host_pc != pc) {
+        ++entry;
+    }
     if (entry->host_pc != pc || !entry->tb ||
         (tb_cflags(entry->tb) & CF_INVALID)) {
         return false;
