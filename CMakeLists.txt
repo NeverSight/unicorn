@@ -1512,6 +1512,9 @@ if(UNICORN_BUILD_TESTS)
         add_executable(bench_x86_throughput EXCLUDE_FROM_ALL
             tests/benchmarks/x86/throughput.c)
         target_link_libraries(bench_x86_throughput PRIVATE ${SAMPLES_LIB})
+        add_executable(bench_x86_state EXCLUDE_FROM_ALL
+            tests/benchmarks/x86/state.c)
+        target_link_libraries(bench_x86_state PRIVATE ${SAMPLES_LIB})
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
        (UNICORN_HAS_X86 OR UNICORN_HAS_ARM OR UNICORN_HAS_AARCH64))

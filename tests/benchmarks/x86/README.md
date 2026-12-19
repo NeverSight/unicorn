@@ -11,6 +11,24 @@ build-perf/bench_x86_throughput
 build-perf/bench_x86_throughput conditional
 ```
 
+The companion state benchmark measures a whole x86-64 step. It imports
+registers, runs one observed `INC RAX` and exports the registers on every
+iteration. It checks the block PC, size and call count, plus all exported
+state after the warmup and after 30,000 measured steps. It runs separately
+so a pure execution result never includes the cost of transferring a frame.
+
+```sh
+cmake --build build-perf --target bench_x86_state --parallel
+build-perf/bench_x86_state
+```
+
+- `gpr-step` transfers the 16 integer registers, RIP and RFLAGS.
+- `frame-step` also transfers FS and GS bases, 16 XMM registers, MXCSR,
+  the x87 control, status, opcode, pointers, eight values and tag word.
+- `frame-batch` transfers the same 51 registers with one write batch and
+  one read batch per step.
+
+Both executables support `--list` and the comparison tool below.
 Each line is CSV without a header, ordered as
 `mode_bits,workload,guest_instructions,wall_ns,thread_cpu_ns`.
 Divide guest instructions by nanoseconds for billions of guest instructions per
