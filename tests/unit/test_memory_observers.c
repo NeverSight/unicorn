@@ -287,7 +287,7 @@ static void replace_before_read(uc_engine *uc, uc_mem_type type,
     }
 }
 
-static void test_read_hook_remap(void)
+static void read_hook_remap(bool warm)
 {
     const uint8_t code[] = {0x8b, 0x07}; /* mov eax,[rdi] */
     uint32_t modes[] = {UC_PROT_READ, UC_PROT_WRITE, 0};
@@ -303,6 +303,11 @@ static void test_read_hook_remap(void)
         OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
         OK(uc_mem_write(uc, Code, code, sizeof(code)));
         OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+        if (warm) {
+            /* Prime the data translation before adding the read observer.
+             * Revalidation must never replay its notification. */
+            OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        }
         OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
         OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, replace_before_read,
                        &state, Data, Data));
@@ -313,6 +318,12 @@ static void test_read_hook_remap(void)
         TEST_CHECK(state.calls == 1);
         OK(uc_close(uc));
     }
+}
+
+static void test_read_hook_remap(void)
+{
+    read_hook_remap(false);
+    read_hook_remap(true);
 }
 
 struct store_events {

@@ -1539,9 +1539,9 @@ load_memop(const void *haddr, MemOp op)
 
 /* Synchronize guest state once per access, even when both before and
  * after observers are installed. Hook removal is deferred during a run. */
-static inline bool notify_memory(uc_engine *uc, uc_hook_idx index,
-                                 uc_mem_type type, hwaddr addr, int size,
-                                 int64_t value, uintptr_t retaddr, bool *synced)
+static inline QEMU_ALWAYS_INLINE bool
+notify_memory(uc_engine *uc, uc_hook_idx index, uc_mem_type type, hwaddr addr,
+              int size, int64_t value, uintptr_t retaddr, bool *synced)
 {
     struct list_item *item;
     bool called = false;
@@ -1579,10 +1579,66 @@ static inline bool observed_ram(uc_engine *uc, const CPUTLBEntry *entry,
            (addr & ~TARGET_PAGE_MASK) <= TARGET_PAGE_SIZE - size;
 }
 
-static inline uint64_t
-load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
-            uintptr_t retaddr, MemOp op, bool code_read,
-            FullLoadHelper *full_load)
+typedef struct MemoryNotification {
+    bool called;
+    bool synced;
+} MemoryNotification;
+
+static inline void store_memop(void *haddr, uint64_t val, MemOp op);
+
+/* Keep resident data accesses out of the fault, split and device handlers.
+ * If the callback changed the mapping, retry there with the notification
+ * state intact. No TLB entry or host pointer survives a callback. */
+static inline QEMU_ALWAYS_INLINE bool
+access_observed_ram(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+                    uintptr_t retaddr, MemOp op, bool write, uint64_t *val,
+                    MemoryNotification *state)
+{
+    uc_engine *uc = env->uc;
+    unsigned mmu = get_mmuidx(oi);
+    CPUTLBEntry *entry = tlb_entry(env, mmu, addr);
+    unsigned size = memop_size(op);
+    int access = write ? PAGE_WRITE : PAGE_READ;
+    unsigned align = get_alignment_bits(get_memop(oi));
+    hwaddr paddr;
+    void *host;
+
+    if (uc->size_recur_mem || (write && uc->snapshot_level) ||
+        (addr & ((1u << align) - 1)) ||
+        !observed_ram(uc, entry, addr, size, access)) {
+        return false;
+    }
+
+    paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+    state->called = notify_memory(
+        uc, write ? UC_HOOK_MEM_WRITE_IDX : UC_HOOK_MEM_READ_IDX,
+        write ? UC_MEM_WRITE : UC_MEM_READ, paddr, size, *val, retaddr,
+        &state->synced);
+    if (state->called) {
+        entry = tlb_entry(env, mmu, addr);
+        if ((write && uc->snapshot_level) ||
+            !observed_ram(uc, entry, addr, size, access)) {
+            return false;
+        }
+        paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+    }
+    host = (void *)((uintptr_t)addr + entry->addend);
+    if (write) {
+        store_memop(host, *val, op);
+    } else {
+        *val = load_memop(host, op);
+    }
+    notify_memory(
+        uc, write ? UC_HOOK_MEM_WRITE_AFTER_IDX : UC_HOOK_MEM_READ_AFTER_IDX,
+        write ? UC_MEM_WRITE_AFTER : UC_MEM_READ_AFTER, paddr, size, *val,
+        retaddr, &state->synced);
+    return true;
+}
+
+static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
+                                 TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
+                                 bool code_read, FullLoadHelper *full_load,
+                                 MemoryNotification state)
 {
     uintptr_t mmu_idx = get_mmuidx(oi);
     uintptr_t index = tlb_index(env, mmu_idx, addr);
@@ -1603,8 +1659,8 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     HOOK_FOREACH_VAR_DECLARE;
     struct uc_struct *uc = env->uc;
     MemoryRegion *mr;
-    bool synced = false;
-    bool read_hook_called = false;
+    bool synced = state.synced;
+    bool read_hook_called = state.called;
     bool hooked_ram;
 
     /* Handle CPU specific unaligned behaviour */
@@ -1919,6 +1975,21 @@ _out:
                       paddr, size, res, retaddr, &synced);
     }
     return res;
+}
+
+static inline uint64_t
+load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+            uintptr_t retaddr, MemOp op, bool code_read,
+            FullLoadHelper *full_load)
+{
+    MemoryNotification state = {0};
+    uint64_t val = 0;
+    if (!code_read &&
+        access_observed_ram(env, addr, oi, retaddr, op, false, &val, &state)) {
+        return val;
+    }
+    return load_helper_slow(env, addr, oi, retaddr, op, code_read, full_load,
+                            state);
 }
 
 /*
@@ -2418,9 +2489,9 @@ bool x86_probe_write(CPUArchState *env, target_ulong addr, size_t size,
 }
 #endif
 
-static inline void store_helper(CPUArchState *env, target_ulong addr,
-                                uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr,
-                                MemOp op)
+static void store_helper_slow(CPUArchState *env, target_ulong addr,
+                              uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr,
+                              MemOp op, MemoryNotification state)
 {
     struct uc_struct *uc = env->uc;
     HOOK_FOREACH_VAR_DECLARE;
@@ -2436,8 +2507,8 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
     struct hook *hook;
     bool handled;
     MemoryRegion *mr;
-    bool synced = false;
-    bool write_hook_called = false;
+    bool synced = state.synced;
+    bool write_hook_called = state.called;
 
     /* Handle CPU specific unaligned behaviour */
     if (addr & ((1 << a_bits) - 1)) {
@@ -2458,7 +2529,7 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
     }
 
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
-    if (!uc->size_recur_mem) {
+    if (!uc->size_recur_mem && !write_hook_called) {
         write_hook_called = notify_memory(uc, UC_HOOK_MEM_WRITE_IDX,
                                           UC_MEM_WRITE, paddr, size, val,
                                           retaddr, &synced);
@@ -2758,6 +2829,16 @@ store_done:
     if (!uc->size_recur_mem) {
         notify_memory(uc, UC_HOOK_MEM_WRITE_AFTER_IDX, UC_MEM_WRITE_AFTER,
                       paddr, size, val, retaddr, &synced);
+    }
+}
+
+static inline void store_helper(CPUArchState *env, target_ulong addr,
+                                uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr,
+                                MemOp op)
+{
+    MemoryNotification state = {0};
+    if (!access_observed_ram(env, addr, oi, retaddr, op, true, &val, &state)) {
+        store_helper_slow(env, addr, val, oi, retaddr, op, state);
     }
 }
 
