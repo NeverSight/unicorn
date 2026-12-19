@@ -531,14 +531,17 @@ static void test_cached_trace_changes(void)
     OK(uc_close(uc));
 }
 
-static void test_traced_slices(void)
+static void run_slices(bool traced)
 {
     /* Vary the live exit across a translated instruction, then extend it
-     * past a previous end on the last executable page. */
-    const uint8_t bytes[] = {0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0};
+     * past a previous end on the last executable page. Use ADC EAX,EDX
+     * without hooks to exercise TCG even on short intervals. */
+    const uint8_t inc[] = {0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0};
+    const uint8_t adc[] = {0x11, 0xd0, 0x11, 0xd0, 0x11, 0xd0, 0x11, 0xd0};
+    uint32_t one = 1;
     const unsigned ends[] = {8, 4, 6, 2, 8};
     const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
-    uint64_t start = Code + Page - sizeof(bytes);
+    uint64_t start = Code + Page - sizeof(inc);
 
     for (unsigned m = 0; m < 2; ++m) {
         uc_engine *uc;
@@ -547,25 +550,34 @@ static void test_traced_slices(void)
         int pc = modes[m] == UC_MODE_32 ? UC_X86_REG_EIP : UC_X86_REG_RIP;
         OK(uc_open(UC_ARCH_X86, modes[m], &uc));
         OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
-        OK(uc_mem_write(uc, start, bytes, sizeof(bytes)));
-        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, count_blocks, &events, 1, 0));
+        OK(uc_mem_write(uc, start, traced ? inc : adc, sizeof(inc)));
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &one));
+        if (traced) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, count_blocks, &events, 1, 0));
+        }
         for (unsigned i = 0; i < sizeof(ends) / sizeof(ends[0]); ++i) {
             for (unsigned rep = 0; rep < 128; ++rep) {
                 OK(uc_emu_start(uc, start, start + ends[i], 0, 0));
                 expected += ends[i] / 2;
                 check_reg(uc, pc, start + ends[i]);
                 check_reg(uc, UC_X86_REG_EAX, expected);
-                TEST_CHECK(events == expected);
+                TEST_CHECK(events == (traced ? expected : 0));
             }
         }
         /* A user code write must invalidate the retained block as usual. */
-        const uint8_t dec = 0xc8;
-        OK(uc_mem_write(uc, start + 1, &dec, 1));
-        OK(uc_emu_start(uc, start, start + sizeof(bytes), 0, 0));
+        const uint8_t subtract = traced ? 0xc8 : 0x19; /* DEC or SBB */
+        OK(uc_mem_write(uc, start + traced, &subtract, 1));
+        OK(uc_emu_start(uc, start, start + sizeof(inc), 0, 0));
         check_reg(uc, UC_X86_REG_EAX, expected + 2);
-        TEST_CHECK(events == expected + 4);
+        TEST_CHECK(events == (traced ? expected + 4 : 0));
         OK(uc_close(uc));
     }
+}
+
+static void test_traced_slices(void)
+{
+    run_slices(false);
+    run_slices(true);
 }
 
 struct sub_trace {

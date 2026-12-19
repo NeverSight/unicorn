@@ -1094,7 +1094,8 @@ static QEMU_NOINLINE void clear_deleted_hooks(uc_engine *uc)
 #define X86_TRACE_JIT_AFTER 64
 static bool cold_x86_trace(uc_engine *uc, uint64_t begin, uint64_t until)
 {
-    if (uc->arch != UC_ARCH_X86 || !uc_x86_trace_eligible(uc)) {
+    if (uc->arch != UC_ARCH_X86 || !uc->active_hook_entries ||
+        !uc_x86_trace_eligible(uc)) {
         return false;
     }
     if (uc->traced_begin != begin || uc->exits[0] != until) {
