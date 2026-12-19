@@ -254,6 +254,55 @@ static void test_external_alias(void)
     external_alias_boundary(64);
 }
 
+struct remap_read {
+    unsigned calls;
+    uint32_t perms;
+    uint32_t replacement;
+};
+
+static void replace_before_read(uc_engine *uc, uc_mem_type type,
+                                uint64_t address, int size, int64_t value,
+                                void *opaque)
+{
+    struct remap_read *state = opaque;
+    TEST_CHECK(type == UC_MEM_READ && address == Data && size == 4);
+    ++state->calls;
+    OK(uc_mem_unmap(uc, Data, Page));
+    if (state->perms) {
+        uint32_t word = LEINT32(state->replacement);
+        OK(uc_mem_map(uc, Data, Page, state->perms));
+        OK(uc_mem_write(uc, Data, &word, sizeof(word)));
+    }
+}
+
+static void test_read_hook_remap(void)
+{
+    const uint8_t code[] = {0x8b, 0x07}; /* mov eax,[rdi] */
+    uint32_t modes[] = {UC_PROT_READ, UC_PROT_WRITE, 0};
+    uc_err errors[] = {UC_ERR_OK, UC_ERR_READ_PROT, UC_ERR_READ_UNMAPPED};
+    for (unsigned i = 0; i < 3; ++i) {
+        uc_engine *uc;
+        uc_hook hook;
+        struct remap_read state = {0, modes[i], 0x89abcdef};
+        uint64_t ptr = Data;
+        uint32_t value = 17;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, replace_before_read,
+                       &state, Data, Data));
+        uc_assert_err(errors[i], uc_emu_start(uc, Code, Code + sizeof(code),
+                                              0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+        TEST_CHECK(value == (i == 0 ? state.replacement : 17));
+        TEST_CHECK(state.calls == 1);
+        OK(uc_close(uc));
+    }
+}
+
 struct observed_loop {
     uint64_t pc;
     uint32_t left;
@@ -309,4 +358,5 @@ TEST_LIST = {{"access_state_after_flush", test_access_state_after_flush},
              {"cached_data_hooks", test_cached_data_hooks},
              {"writable_alias", test_writable_alias},
              {"external_alias", test_external_alias},
+             {"read_hook_remap", test_read_hook_remap},
              {NULL, NULL}};

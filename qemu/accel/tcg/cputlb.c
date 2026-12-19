@@ -1541,6 +1541,17 @@ load_memop(const void *haddr, MemOp op)
     }
 }
 
+/* A hook-only tag is a checked RAM translation. Keep permissions,
+ * watchpoints, code traps, split accesses and devices on the slow path. */
+static inline bool observed_ram(const CPUTLBEntry *entry, target_ulong addr,
+                                size_t size, int access)
+{
+    target_ulong tag = access == PAGE_READ ? entry->addr_read : entry->addr_write;
+    return (entry->hook_slow & access) &&
+           tag == ((addr & TARGET_PAGE_MASK) | TLB_FORCE_SLOW) &&
+           (addr & ~TARGET_PAGE_MASK) <= TARGET_PAGE_SIZE - size;
+}
+
 static inline uint64_t
 load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
             uintptr_t retaddr, MemOp op, bool code_read,
@@ -1566,6 +1577,8 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     struct uc_struct *uc = env->uc;
     MemoryRegion *mr;
     bool synced = false;
+    bool read_hook_called = false;
+    bool hooked_ram;
 
     /* Handle CPU specific unaligned behaviour */
     if (addr & ((1 << a_bits) - 1)) {
@@ -1573,6 +1586,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                              mmu_idx, retaddr);
     }
 
+ retry_read:
     /* If the TLB entry is for a different page, reload and try again.  */
     if (!tlb_hit(env->uc, tlb_addr, addr)) {
         if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
@@ -1587,10 +1601,11 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     }
 
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
-    mr = uc->memory_mapping(uc, paddr);
+    hooked_ram = !code_read && observed_ram(entry, addr, size, PAGE_READ);
+    mr = hooked_ram ? NULL : uc->memory_mapping(uc, paddr);
 
     // memory might be still unmapped while reading or fetching
-    if (mr == NULL) {
+    if (!hooked_ram && mr == NULL) {
         handled = false;
         // if there is already an unhandled eror, skip callbacks.
         if (uc->invalid_error == UC_ERR_OK) {
@@ -1684,8 +1699,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
 
     // now it is read on mapped memory
     // patch issue #1041 multiple UC_HOOK_MEM callbacks for unaligned access
-    if (!code_read && !uc->size_recur_mem) {
-        // this is date reading
+    if (!code_read && !uc->size_recur_mem && !read_hook_called) {
         HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ) {
             if (hook->to_delete)
                 continue;
@@ -1695,24 +1709,20 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                 cpu_restore_state(uc->cpu, retaddr, false);
                 synced = true;
             }
+            read_hook_called = true;
             JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(env->uc, UC_MEM_READ, paddr, size, 0, hook->user_data));
             // the last callback may already asked to stop emulation
             if (uc->stop_request)
                 break;
         }
 
-        /* Unicorn: Previous callbacks may invalidate TLB, reload everything.
-                    This may have impact on performance but generally fine.
-                    A better approach is not always invalidating tlb but this
-                    might cause more chaos regarding re-entry (nested uc_emu_start).
-        */
-        if (tlb_entry_is_empty(entry)) {
-            tlb_fill(env_cpu(env), addr, size,
-                        access_type, mmu_idx, retaddr);
+        /* Callbacks can unmap RAM, change permissions or replace the TLB
+         * during nested execution. Re-resolve without replaying the hook. */
+        if (read_hook_called) {
             index = tlb_index(env, mmu_idx, addr);
             entry = tlb_entry(env, mmu_idx, addr);
-            tlb_addr = code_read ? entry->addr_code : entry->addr_read;
-            tlb_addr &= ~TLB_INVALID_MASK;
+            tlb_addr = entry->addr_read;
+            goto retry_read;
         }
     }
 
@@ -2443,10 +2453,7 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
         tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
     }
 
-    // Load the latest memory mapping.
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
-    mr = uc->memory_mapping(uc, paddr);
-
     if (!uc->size_recur_mem) { // disabling write callback if in recursive call
         // Unicorn: callback on memory write
         HOOK_FOREACH(uc, hook, UC_HOOK_MEM_WRITE)
@@ -2485,8 +2492,13 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
             tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
         }
         paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
-        mr = uc->memory_mapping(uc, paddr);
     }
+    if (!uc->snapshot_level && observed_ram(entry, addr, size, PAGE_WRITE)) {
+        haddr = (void *)((uintptr_t)addr + entry->addend);
+        store_memop(haddr, val, op);
+        goto store_done;
+    }
+    mr = uc->memory_mapping(uc, paddr);
 
     // Unicorn: callback on invalid memory
     if (mr == NULL) {
