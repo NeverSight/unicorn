@@ -2577,6 +2577,9 @@ static inline void gen_jcc(DisasContext *s, int b,
 
     if (s->jmp_opt) {
         l1 = gen_new_label(tcg_ctx);
+        if (use_goto_tb(s, s->cs_base + val)) {
+            tcg_ctx->x86_cond_exit = l1;
+        }
         gen_jcc1(s, b, l1);
 
         gen_goto_tb(s, 0, next_eip);

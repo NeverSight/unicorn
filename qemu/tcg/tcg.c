@@ -978,6 +978,9 @@ void tcg_func_start(TCGContext *s)
 
     s->nb_ops = 0;
     s->nb_labels = 0;
+#ifdef TARGET_I386
+    s->x86_cond_exit = NULL;
+#endif
     s->current_frame_offset = s->frame_start;
 
 #ifdef CONFIG_DEBUG_TCG

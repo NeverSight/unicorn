@@ -702,6 +702,8 @@ struct TCGContext {
     TCGRestoreEntry restore_cache[TCG_RESTORE_CACHE_SIZE];
     /* Upper bound on x86 exits that can intersect a cached block. */
     uint64_t x86_last_code_byte;
+    /* Same-page taken edge of the current x86 conditional branch. */
+    TCGLabel *x86_cond_exit;
     /* qemu/include/exec/gen-icount.h */
     TCGOp *icount_start_insn;
     /* qemu/tcg/tcg.c */

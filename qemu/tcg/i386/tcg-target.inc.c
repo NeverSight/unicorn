@@ -1316,6 +1316,31 @@ static void tcg_out_addi(TCGContext *s, int reg, tcg_target_long val)
     }
 }
 
+static void tcg_out_nopn(TCGContext *s, int n)
+{
+    int i;
+    /* Emit 1 or 2 operand size prefixes for the standard one byte nop,
+     * "xchg %eax,%eax", forming "xchg %ax,%ax". All cores accept the
+     * duplicate prefix, and all of the interesting recent cores can
+     * decode and discard the duplicates in a single cycle.
+     */
+    tcg_debug_assert(n >= 1);
+    for (i = 1; i < n; ++i) {
+        tcg_out8(s, 0x66);
+    }
+    tcg_out8(s, 0x90);
+}
+
+/* A patchable direct branch has an aligned rel32 displacement. */
+static void tcg_out_align_jump(TCGContext *s, unsigned prefix)
+{
+    tcg_insn_unit *disp = s->code_ptr + prefix;
+    int gap = tcg_ptr_byte_diff(QEMU_ALIGN_PTR_UP(disp, 4), disp);
+    if (gap) {
+        tcg_out_nopn(s, gap);
+    }
+}
+
 /* Use SMALL != 0 to force a short forward branch.  */
 static void tcg_out_jxx(TCGContext *s, int opc, TCGLabel *l, int _small)
 {
@@ -1352,6 +1377,11 @@ static void tcg_out_jxx(TCGContext *s, int opc, TCGLabel *l, int _small)
         tcg_out_reloc(s, s->code_ptr, R_386_PC8, l, -1);
         s->code_ptr += 1;
     } else {
+#ifdef TARGET_I386
+        if (l == s->x86_cond_exit) {
+            tcg_out_align_jump(s, opc == -1 ? 1 : 2);
+        }
+#endif
         if (opc == -1) {
             tcg_out8(s, OPC_JMP_long);
         } else {
@@ -1692,28 +1722,23 @@ static void tcg_out_jmp(TCGContext *s, tcg_insn_unit *dest)
     tcg_out_branch(s, 0, dest);
 }
 
-static void tcg_out_nopn(TCGContext *s, int n)
-{
-    int i;
-    /* Emit 1 or 2 operand size prefixes for the standard one byte nop,
-     * "xchg %eax,%eax", forming "xchg %ax,%ax". All cores accept the
-     * duplicate prefix, and all of the interesting recent cores can
-     * decode and discard the duplicates in a single cycle.
-     */
-    tcg_debug_assert(n >= 1);
-    for (i = 1; i < n; ++i) {
-        tcg_out8(s, 0x66);
-    }
-    tcg_out8(s, 0x90);
-}
-
-/* Direct jump displacements must be aligned for atomic patching. */
 static void tcg_out_direct_jump(TCGContext *s, unsigned idx)
 {
-    int gap = tcg_pcrel_diff(s, QEMU_ALIGN_PTR_UP(s->code_ptr + 1, 4));
-    if (gap != 1) {
-        tcg_out_nopn(s, gap - 1);
+#ifdef TARGET_I386
+    /* When the sole incoming branch still points exactly at goto_tb,
+     * its own displacement can be the patch site. The following EIP
+     * store and exit_tb remain the ordinary unlinked continuation. */
+    TCGLabel *l = s->x86_cond_exit;
+    if (idx == 1 && l && l->has_value && l->u.value_ptr == s->code_ptr) {
+        TCGRelocation *r = QSIMPLEQ_FIRST(&l->relocs);
+        if (r && !QSIMPLEQ_NEXT(r, next) && r->type == R_386_PC32 &&
+            r->addend == -4 && !((uintptr_t)r->ptr & 3)) {
+            s->tb_jmp_insn_offset[idx] = tcg_ptr_byte_diff(r->ptr, s->code_buf);
+            return;
+        }
     }
+#endif
+    tcg_out_align_jump(s, 1);
     tcg_out8(s, OPC_JMP_long);
     s->tb_jmp_insn_offset[idx] = tcg_current_code_size(s);
     tcg_out32(s, 0);
@@ -2325,7 +2350,7 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
             /* The guarded prefix and canonical path both commit EIP
              * before chaining. Reuse the prefix jump (one opcode byte
              * before the aligned displacement) and its reset stub. */
-            if (s->tb_jmp_reset_offset[a0] != TB_JMP_RESET_OFFSET_INVALID) {
+            if (a0 == 0 && s->tb_jmp_reset_offset[0] != TB_JMP_RESET_OFFSET_INVALID) {
                 tcg_out_branch(s, 0,
                                s->code_buf + s->tb_jmp_insn_offset[a0] - 1);
                 break;
