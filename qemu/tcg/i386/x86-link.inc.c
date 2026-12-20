@@ -82,20 +82,20 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
     tcg_out_jxx(s, JCC_JNE, normal, 0);
 
     /* The selected exit was outside this block at translation.
-     * Only enter while it remains on the same side. */
+     * Only enter while it remains on the same side. Load it once; RCX
+     * and RDX hold no guest state before the register loads below. */
     bool after = s->uc->exits[0] >= tb->pc + tb->size;
     uint64_t bound = after ? tb->pc + tb->size : tb->pc;
+    tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_RDX, TCG_REG_RAX,
+               offsetof(uc_engine, exits));
     if ((int64_t)bound == (int32_t)bound) {
-        tcg_out_modrm_offset(s, OPC_ARITH_EvIz | P_REXW, ARITH_CMP, TCG_REG_RAX,
-                             offsetof(uc_engine, exits));
+        tcg_out_modrm(s, OPC_ARITH_EvIz | P_REXW, ARITH_CMP, TCG_REG_RDX);
         tcg_out32(s, bound);
-        tcg_out_jxx(s, after ? JCC_JB : JCC_JAE, normal, compact);
     } else {
-        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RDX, bound);
-        tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, TCG_REG_RDX, TCG_REG_RAX,
-                             offsetof(uc_engine, exits));
-        tcg_out_jxx(s, after ? JCC_JA : JCC_JBE, normal, compact);
+        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RCX, bound);
+        tcg_out_modrm(s, OPC_CMP_GvEv | P_REXW, TCG_REG_RDX, TCG_REG_RCX);
     }
+    tcg_out_jxx(s, after ? JCC_JB : JCC_JAE, normal, compact);
 
     if (slot) {
         /* -2 includes one trailing immediate byte in RIP-relative
@@ -104,10 +104,22 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
                              (intptr_t)&tb->x86_dispatch_ready);
         tcg_out8(s, 0);
         tcg_out_jxx(s, JCC_JE, normal, 0);
-        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RDX, link.dispatch_pc);
-        tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, TCG_REG_RDX, TCG_REG_RAX,
-                             offsetof(uc_engine, exits));
-        tcg_out_jxx(s, JCC_JE, normal, 0);
+        /* The skipped dispatcher must not be the exit. The side check
+         * already refuses it when it lies on the excluded side. */
+        bool covered = after ? link.dispatch_pc < bound
+                             : link.dispatch_pc >= bound;
+        if (!covered) {
+            if ((int64_t)link.dispatch_pc == (int32_t)link.dispatch_pc) {
+                tcg_out_modrm(s, OPC_ARITH_EvIz | P_REXW, ARITH_CMP,
+                              TCG_REG_RDX);
+                tcg_out32(s, link.dispatch_pc);
+            } else {
+                tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RCX, link.dispatch_pc);
+                tcg_out_modrm(s, OPC_CMP_GvEv | P_REXW, TCG_REG_RDX,
+                              TCG_REG_RCX);
+            }
+            tcg_out_jxx(s, JCC_JE, normal, 0);
+        }
     }
 
     /* A full flag producer in this block kills the incoming flags. */
@@ -156,19 +168,18 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
     }
     tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, regs[link.target], -1,
                          (intptr_t)&tb->x86_linked_pc);
+    TCGLabel *match = gen_new_label(s);
+    TCGLabel *miss = NULL;
     if (slot) {
-        /* A reset slot can learn a new destination. Its unpatched
-         * stub goes to tb_find with the computed EIP already committed. */
-        TCGLabel *match = gen_new_label(s);
-        tcg_out_jxx(s, JCC_JE, match, 1);
-        tcg_out_modrm_offset(s, OPC_ARITH_EvIb | P_REXW, ARITH_CMP, -2,
-                             (intptr_t)&tb->jmp_dest[1]);
-        tcg_out8(s, 0);
-        tcg_out_jxx(s, JCC_JNE, normal, 0);
-        tcg_out_label(s, match, s->code_ptr);
+        /* The miss path is out of line. Stores, the patched exit and its
+         * reset path take at most 102 bytes, so a short branch reaches. */
+        QEMU_BUILD_BUG_ON(CPU_NB_REGS * 4 + 7 + 7 + 10 + 8 + 7 + 10 + 5 > 127);
+        miss = gen_new_label(s);
+        tcg_out_jxx(s, JCC_JNE, miss, 1);
     } else {
         tcg_out_jxx(s, JCC_JNE, normal, compact);
     }
+    tcg_out_label(s, match, s->code_ptr);
 
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
         if (link.written & (1u << r)) {
@@ -188,12 +199,24 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
                         offsetof(CPUX86State, cc_op));
         }
     }
-    tcg_out_st(s, TCG_TYPE_I64, regs[link.target], TCG_AREG0,
-               offsetof(CPUX86State, eip));
+    /* As with goto_tb, a linked successor needs no stored EIP. Only the
+     * reset path returns to the loop, which looks the target up. */
     tcg_out_direct_jump(s, slot);
     set_jmp_reset_offset(s, slot);
+    tcg_out_st(s, TCG_TYPE_I64, regs[link.target], TCG_AREG0,
+               offsetof(CPUX86State, eip));
     tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_RAX, (uintptr_t)tb | slot);
     tcg_out_branch(s, 0, s->tb_ret_addr);
+    if (miss) {
+        /* A reset slot can learn a new destination: commit the block and
+         * leave through the unpatched exit with the computed EIP. */
+        tcg_out_label(s, miss, s->code_ptr);
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb | P_REXW, ARITH_CMP, -2,
+                             (intptr_t)&tb->jmp_dest[1]);
+        tcg_out8(s, 0);
+        tcg_out_jxx(s, JCC_JNE, normal, 0);
+        tcg_out_jxx(s, JCC_JMP, match, 0);
+    }
     tcg_out_label(s, normal, s->code_ptr);
     return true;
 }
