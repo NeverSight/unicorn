@@ -328,6 +328,24 @@ typedef enum ScalarRun {
     SCALAR_DEAD_FLAGS,
 } ScalarRun;
 
+static inline CCOp scalar_binary_cc(X86ScalarOp kind, bool wide)
+{
+    switch (kind) {
+    case SC_ADD:
+        return wide ? CC_OP_ADDQ : CC_OP_ADDL;
+    case SC_CMP:
+    case SC_SUB:
+        return wide ? CC_OP_SUBQ : CC_OP_SUBL;
+    case SC_OR:
+    case SC_AND:
+    case SC_TEST:
+    case SC_XOR:
+        return wide ? CC_OP_LOGICQ : CC_OP_LOGICL;
+    default:
+        g_assert_not_reached();
+    }
+}
+
 /* Return the untruncated result and the corresponding lazy flag operation.
  * Callers publish the flags only after any faulting store has completed. */
 static inline QEMU_ALWAYS_INLINE target_ulong
@@ -336,17 +354,17 @@ scalar_binary(X86ScalarOp kind, bool wide, target_ulong a, target_ulong b,
 {
     switch (kind) {
     case SC_ADD:
-        *op = wide ? CC_OP_ADDQ : CC_OP_ADDL;
+        *op = scalar_binary_cc(kind, wide);
         return a + b;
     case SC_CMP:
     case SC_SUB:
-        *op = wide ? CC_OP_SUBQ : CC_OP_SUBL;
+        *op = scalar_binary_cc(kind, wide);
         return a - b;
     case SC_OR:
     case SC_AND:
     case SC_TEST:
     case SC_XOR:
-        *op = wide ? CC_OP_LOGICQ : CC_OP_LOGICL;
+        *op = scalar_binary_cc(kind, wide);
         return kind == SC_OR ? a | b : kind == SC_XOR ? a ^ b : a & b;
     default:
         g_assert_not_reached();
@@ -1175,6 +1193,21 @@ static bool scalar_writes_register(const X86ScalarInsn *op)
            op->op != SC_STORE && op->op != SC_ALU_STORE;
 }
 
+/* Source registers other than dst. Memory addresses are handled by
+ * the operand check and passed to generated code separately. */
+static unsigned scalar_sources(const X86ScalarInsn *op)
+{
+    if (op->op == SC_LEA) {
+        return (1u << op->src) | (op->indexed ? 1u << op->index : 0);
+    }
+    if (op->op == SC_IMUL ||
+        (!op->immediate && (op->op == SC_MOV ||
+                            (op->op >= SC_ADD && op->op <= SC_XOR)))) {
+        return 1u << op->src;
+    }
+    return 0;
+}
+
 /* Validate the exact end boundary before execution. All memory accesses
  * must use one expression with its original base and index. */
 static QEMU_NOINLINE bool
@@ -1229,6 +1262,10 @@ scalar_prepare_short(X86ShortBlock *block, const uint8_t *code, bool code64,
     block->code64 = code64;
     block->count = count;
     block->length = offset;
+#ifdef X86_SHORT_NATIVE
+    block->entry = NULL;
+    block->warmup = count > 1 ? X86_SHORT_COMPILE_AFTER : 0;
+#endif
     return true;
 }
 
@@ -1243,6 +1280,45 @@ static inline bool scalar_bytes_equal(const uint8_t *a, const uint8_t *b,
     }
     return !memcmp(a, b, length);
 }
+
+#ifdef X86_SHORT_NATIVE
+/* Stop before the first live flag operation that cannot be emitted
+ * exactly. Leave it and any following operations to scalar_execute. */
+static QEMU_NOINLINE void scalar_compile_short(CPUState *cpu,
+                                              X86ShortBlock *block)
+{
+    X86ShortPlan plan = { .cc = CC_OP_DYNAMIC };
+    for (; plan.count < block->count; ++plan.count) {
+        const X86ScalarInsn *op = &block->ops[plan.count];
+        if (plan.count >= block->first_live_flags && op->op >= SC_ALU_LOAD) {
+            if (plan.count != block->first_live_flags ||
+                !(op->op == SC_ADD || op->op == SC_SUB || op->op == SC_OR ||
+                  op->op == SC_AND || op->op == SC_XOR)) {
+                break;
+            }
+            plan.cc = scalar_binary_cc(op->op, op->wide);
+        }
+        plan.used |= (1u << op->dst) | scalar_sources(op);
+        if (scalar_writes_register(op)) {
+            plan.written |= 1u << op->dst;
+        }
+    }
+    if (plan.count > 1) {
+        block->compiled = plan.count;
+        block->entry = x86_compile_short(cpu, block, &plan);
+    }
+}
+
+/* As for a translated block, the generated entry has no Clang type word. */
+#if defined(__clang__)
+__attribute__((no_sanitize("function")))
+#endif
+static inline void scalar_enter_short(X86ShortEntry entry, CPUX86State *env,
+                                      void *resident)
+{
+    entry(env, resident);
+}
+#endif
 
 static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
                                        uint64_t pc, uint64_t until,
@@ -1299,6 +1375,14 @@ static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
         resident = (void *)ptr;
     }
     unsigned i = 0;
+#ifdef X86_SHORT_NATIVE
+    if (block->entry) {
+        scalar_enter_short(block->entry, env, resident);
+        i = block->compiled;
+    } else if (block->warmup && !--block->warmup) {
+        scalar_compile_short(cpu, block);
+    }
+#endif
     for (; i < block->first_live_flags; ++i) {
         if (!scalar_execute(env, &block->ops[i], code64, &until,
                             SCALAR_DEAD_FLAGS, resident)) {
@@ -1878,19 +1962,10 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             if (call || !scalar_loop_memory(loop, op)) {
                 return false;
             }
-        } else if (op->op == SC_LEA) {
-            loop->used |= 1u << op->src;
-            if (op->indexed) {
-                loop->used |= 1u << op->index;
-            }
-        } else if (scalar_register_op(op)) {
-            if (op->op == SC_IMUL || (!op->immediate && op->op < SC_INC)) {
-                loop->used |= 1u << op->src;
-            }
-        } else {
+        } else if (!scalar_register_op(op)) {
             return false;
         }
-        loop->used |= 1u << op->dst;
+        loop->used |= (1u << op->dst) | scalar_sources(op);
         if (scalar_writes_register(op)) {
             loop->written |= 1u << op->dst;
         }

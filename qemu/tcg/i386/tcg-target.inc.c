@@ -2,7 +2,8 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
- * Modified by NeverD contributors, 2026-12-19: guard exits and lower scalar loops.
+ * Modified by NeverD contributors, 2026-12-19: guard exits and lower scalar
+ * loops and short runs.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1687,6 +1688,9 @@ static inline void tcg_out_call(TCGContext *s, tcg_insn_unit *dest)
 #if defined(TARGET_X86_64) && TCG_TARGET_REG_BITS == 64 && UINTPTR_MAX == UINT64_MAX
 #define TCG_TARGET_HAS_TB_PREFIX
 #include "x86-loop.inc.c"
+#ifdef X86_SHORT_NATIVE
+#include "x86-short.inc.c"
+#endif
 #endif
 
 static void tcg_out_jmp(TCGContext *s, tcg_insn_unit *dest)
@@ -3723,6 +3727,11 @@ static void tcg_target_qemu_prologue(TCGContext *s)
 {
     int i, stack_addend;
 
+#if defined(TCG_TARGET_HAS_TB_PREFIX) && defined(X86_SHORT_NATIVE)
+    /* Private short-code slots live outside the resettable TB regions. */
+    s->code_ptr += X86_SHORT_CACHE_SIZE * X86_SHORT_SLOT_BYTES;
+    s->code_gen_prologue = s->code_ptr;
+#endif
     /* TB prologue */
 
     /* Reserve some stack space, also for TCG temps.  */

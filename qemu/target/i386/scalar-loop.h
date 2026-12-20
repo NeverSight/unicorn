@@ -6,6 +6,20 @@
 
 #include "scalar.h"
 
+#ifdef X86_SHORT_NATIVE
+/* Arithmetic flags preceding first_live_flags are dead. The last live
+ * binary update, if included, uses the same lazy flags as scalar execution. */
+typedef struct X86ShortPlan {
+    unsigned count;
+    unsigned used;
+    unsigned written;
+    CCOp cc;
+} X86ShortPlan;
+
+X86ShortEntry x86_compile_short(CPUState *cpu, const X86ShortBlock *block,
+                                const X86ShortPlan *plan);
+#endif
+
 /* Keep each inline prefix smaller than one TCG high-water allowance. */
 #define X86_LOOP_MAX_INSNS 24
 #define X86_LOOP_MIN_TRIPS 8

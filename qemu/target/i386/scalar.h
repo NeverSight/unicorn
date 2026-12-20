@@ -54,6 +54,12 @@ typedef struct X86StepEntry {
 #define X86_SHORT_CACHE_SIZE (1u << X86_SHORT_CACHE_BITS)
 #define X86_SHORT_MAX_BYTES 64
 #define X86_SHORT_MAX_INSNS 12
+#if defined(HOST_X86_64) && UINTPTR_MAX == UINT64_MAX && \
+    !defined(HAVE_PTHREAD_JIT_PROTECT) && !defined(CONFIG_TCG_INTERPRETER)
+#define X86_SHORT_NATIVE
+typedef void (*X86ShortEntry)(void *env, void *ram);
+#define X86_SHORT_COMPILE_AFTER 8
+#endif
 typedef struct X86ShortBlock {
     uint8_t bytes[X86_SHORT_MAX_BYTES];
     X86ScalarInsn ops[X86_SHORT_MAX_INSNS];
@@ -63,6 +69,11 @@ typedef struct X86ShortBlock {
     uint8_t access;
     uint8_t memory_index;
     bool code64;
+#ifdef X86_SHORT_NATIVE
+    uint8_t warmup;
+    uint8_t compiled;
+    X86ShortEntry entry;
+#endif
 } X86ShortBlock;
 
 /* Positive byte length, zero for TCG, negative for an incomplete encoding. */
