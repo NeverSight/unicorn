@@ -247,6 +247,12 @@ static inline uintptr_t scalar_resident_ram(CPUX86State *env, target_ulong addr,
     return (uintptr_t)addr + entry->addend;
 }
 
+static inline target_ulong scalar_load_word(const void *p, bool wide)
+{
+    /* ldl_le_p returns signed int. A dword load clears the high half. */
+    return wide ? ldq_le_p(p) : (uint32_t)ldl_le_p(p);
+}
+
 static inline void scalar_transfer(CPUX86State *env, const X86ScalarInsn *insn,
                                    void *p)
 {
@@ -254,7 +260,7 @@ static inline void scalar_transfer(CPUX86State *env, const X86ScalarInsn *insn,
     if (insn->op != SC_STORE) {
         env->regs[insn->dst] = width == 1 ? ldub_p(p) :
                                width == 2 ? lduw_le_p(p) :
-                               width == 4 ? ldl_le_p(p) : ldq_le_p(p);
+                               scalar_load_word(p, insn->wide);
     } else if (insn->wide) {
         stq_le_p(p, env->regs[insn->dst]);
     } else {
@@ -386,7 +392,7 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
                 return false;
             }
         }
-        b = insn->wide ? ldq_le_p(resident) : ldl_le_p(resident);
+        b = scalar_load_word(resident, insn->wide);
         if (kind == SC_ALU_STORE) {
             target_ulong reg = a;
             a = b;

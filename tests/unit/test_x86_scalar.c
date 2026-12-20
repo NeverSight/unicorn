@@ -1347,6 +1347,42 @@ static uint32_t read_word(uc_engine *uc, uint64_t addr)
     return LEINT32(value);
 }
 
+static void test_dword_load(void)
+{
+    /* MOV EAX,[RDI] / MOV RDX,RAX. Even when bit 31 is set, the second
+     * instruction must see a zero-extended value on all execution paths. */
+    const uint8_t code[] = {0x8b, 7, 0x48, 0x89, 0xc2};
+    const size_t budgets[] = {0, 0, 1, 2, 0};
+    uint32_t input = LEINT32(0x80001234u);
+    uint64_t addr = Data + 17, initial = UINT64_MAX;
+    uc_engine *uc;
+    uc_hook hook;
+    unsigned reads = 0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_mem_write(uc, addr, &input, sizeof(input)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &addr));
+    for (unsigned traced = 0; traced < 2; ++traced) {
+        if (traced) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, count_access, &reads,
+                           addr, addr));
+        }
+        for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &initial));
+            OK(uc_reg_write(uc, UC_X86_REG_RDX, &initial));
+            OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, budgets[i]));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == 0x80001234u);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) ==
+                       (budgets[i] == 1 ? initial : 0x80001234u));
+            TEST_CHECK(reads == (traced ? i + 1 : 0));
+        }
+    }
+    OK(uc_close(uc));
+}
+
 static void memory_alu(bool long_mode, bool wide)
 {
     /* Exercise both operand orders of ADD, OR, AND, SUB and XOR. Keep
@@ -2669,6 +2705,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"ascending_fault", test_ascending_fault},
              {"ascending_stops", test_ascending_stops},
              {"loop_stops", test_loop_stops},
+             {"dword_load", test_dword_load},
              {"memory_alu", test_memory_alu},
              {"counted_ram", test_counted_ram},
              {"memory_alu_permissions", test_memory_alu_permissions},
