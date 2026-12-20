@@ -82,6 +82,8 @@ enum workload {
     unsigned_bound,
     signed_bound,
     signed_count,
+    counted_memory,
+    counted_array,
     workload_count
 };
 
@@ -99,7 +101,7 @@ static const char *const names[] = {
     "pointer-ring", "signed-branch", "cold-observed-alu", "short-observed-alu",
     "step-block", "step-observed", "counted-block", "counted-probes",
     "counted-observed", "short-switch", "unsigned-bound", "signed-bound",
-    "signed-count"};
+    "signed-count", "counted-memory", "counted-array"};
 
 static bool increasing(enum workload w)
 {
@@ -556,8 +558,14 @@ static void run_bulk(uc_mode mode, enum workload w)
     fflush(stdout);
 }
 
-static void run(uc_mode mode, enum workload w)
+static void run(uc_mode mode, enum workload workload)
 {
+    /* Use identical guest bytes and expected state with and without a budget. */
+    const enum workload w = workload == counted_memory ? memory_loop :
+                            workload == counted_array ? array_update : workload;
+    const bool budget = w == counted || w == counted_block ||
+                        w == counted_probes || w == counted_observed ||
+                        workload == counted_memory || workload == counted_array;
     if (w == vector || w == string_copy || w == string_fill) {
         run_bulk(mode, w);
         return;
@@ -675,8 +683,6 @@ static void run(uc_mode mode, enum workload w)
                 pc = read_reg(uc, pc_reg, long_mode);
             }
         } else {
-            bool budget = w == counted || w == counted_block ||
-                          w == counted_probes || w == counted_observed;
             check(uc_emu_start(uc, code_base, end, 0,
                                budget ? p.instructions : 0));
         }
@@ -737,7 +743,7 @@ static void run(uc_mode mode, enum workload w)
     verify("faults", faults, 0);
     check(uc_close(uc));
     printf("%d,%s,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n", long_mode ? 64 : 32,
-           names[w], p.instructions, elapsed, cpu_ns);
+           names[workload], p.instructions, elapsed, cpu_ns);
     fflush(stdout);
 }
 

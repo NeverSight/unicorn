@@ -57,6 +57,7 @@ the run order, and compare medians from multiple runs.
 | calls | Direct call, register save and restore, arithmetic and return |
 | distant-hook, local-hook | The memory loop with a read/write observer on a different page or the accessed page |
 | counted, traced | Integer loop with an exact instruction limit or one callback per instruction |
+| counted-memory, counted-array | Repeat memory and array-update with an exact instruction budget. Check the full RAM image and final registers |
 | single-step, step-memory | Integer or memory loop with one start and one PC read per instruction |
 | cold-mixed, mixed | Signed multiply, scaled LEA, logical shift and XOR in a linear program or steady-state loop |
 | byte-table | Sum indexed bytes from a 16 KiB circular buffer |
