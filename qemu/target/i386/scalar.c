@@ -2328,6 +2328,9 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
     link->save_flags = false;
     link->cc = CC_OP_DYNAMIC;
     link->count = tb->icount - 1;
+    link->last_binary = link->count;
+    link->input_cc = CC_OP_DYNAMIC;
+    link->write_source = false;
     for (unsigned i = 0; i < link->count; ++i) {
         X86ScalarInsn *op = &link->ops[i];
         int size = decode_loop_op(code + offset, tb->size - offset, code64, op);
@@ -2344,6 +2347,15 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
         case SC_BSWAP:
             input = 1u << op->dst;
             break;
+        case SC_ADD:
+        case SC_SUB:
+        case SC_XOR:
+        case SC_OR:
+        case SC_AND:
+            link->cc = scalar_binary_cc(op->op, op->wide);
+            link->last_binary = link->last_flags = i;
+            input = (1u << op->dst) | scalar_sources(op);
+            break;
         case SC_INC:
         case SC_DEC:
             link->cc = (op->op == SC_INC ? CC_OP_INCL : CC_OP_DECL) +
@@ -2355,6 +2367,7 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
             /* The host producer must immediately precede this consumer.
              * INC/DEC preserve guest carry, not the host's incoming CF. */
             if (!i || link->cc == CC_OP_DYNAMIC || link->last_flags != i - 1 ||
+                link->cc == CC_OP_LOGICL || link->cc == CC_OP_LOGICQ ||
                 !(env->features[FEAT_1_EDX] & CPUID_CMOV) ||
                 (op->condition & ~1) == X86_CONDITION_B ||
                 (op->condition | 1) == X86_CONDITION_A) {
@@ -2380,10 +2393,22 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
     link->read |= (1u << link->target) & ~link->written;
     /* Specialize for a common incoming carry representation. The
      * emitter checks the actual tag before reusing CC_SRC. */
-    link->input_cc = link->cc;
     if (link->cc != CC_OP_DYNAMIC) {
-        if (env->cc_op >= CC_OP_INCB && env->cc_op <= CC_OP_DECQ) {
+        if (link->last_binary != link->count) {
+            X86ScalarOp kind = link->ops[link->last_binary].op;
+            /* Either save the input of the final ADD/SUB, or just
+             * its carry if a later INC/DEC produces the live flags. */
+            link->write_source = link->last_binary != link->last_flags ||
+                                 kind == SC_ADD || kind == SC_SUB;
+        } else if (env->cc_op >= CC_OP_INCB && env->cc_op <= CC_OP_DECQ) {
             link->input_cc = env->cc_op;
+        } else if (env->cc_op == CC_OP_ADDL || env->cc_op == CC_OP_ADDQ ||
+                   env->cc_op == CC_OP_SUBL || env->cc_op == CC_OP_SUBQ ||
+                   env->cc_op == CC_OP_LOGICL || env->cc_op == CC_OP_LOGICQ) {
+            link->input_cc = env->cc_op;
+            link->write_source = true;
+        } else {
+            link->input_cc = link->cc;
         }
         /* Later writes can replace the result without changing flags. */
         for (unsigned i = link->last_flags + 1; i < link->count; ++i) {

@@ -318,6 +318,25 @@ static void tcg_out_loop_account(TCGContext *s, const X86ScalarInsn *latch,
                offsetof(uc_engine, emu_counter));
 }
 
+/* Materialize only the live carry bit for a following INC or DEC.
+ * An ADD carried iff the result is below its addend. Reversing a SUB
+ * with ADD sets CF exactly when the original subtraction borrowed. */
+static void tcg_out_link_carry(TCGContext *s, CCOp cc)
+{
+    if (cc == CC_OP_LOGICL || cc == CC_OP_LOGICQ) {
+        tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_RDX, 0);
+        return;
+    }
+    bool wide = cc == CC_OP_ADDQ || cc == CC_OP_SUBQ;
+    int op = cc == CC_OP_ADDL || cc == CC_OP_ADDQ ? ARITH_CMP : ARITH_ADD;
+    tcg_out_ld(s, wide ? TCG_TYPE_I64 : TCG_TYPE_I32, TCG_REG_RDX, TCG_AREG0,
+               offsetof(CPUX86State, cc_dst));
+    tcg_out_modrm_offset(s, OPC_ARITH_GvEv | (op << 3) | (wide ? P_REXW : 0),
+                         TCG_REG_RDX, TCG_AREG0, offsetof(CPUX86State, cc_src));
+    tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, TCG_REG_EDX);
+    tcg_out_ext8u(s, TCG_REG_EDX, TCG_REG_EDX);
+}
+
 /* All guest writes wait for the target comparison. The slow path
  * re-enters the original block with no CPU state changes. */
 static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
@@ -360,7 +379,8 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
                       2 * ARRAY_SIZE(available) * MaxGpr + 192 > TCG_HIGHWATER);
     body = link.count * MaxOp +
            (ctpop32(link.read) + ctpop32(link.written)) * MaxGpr;
-    compact = body + MaxTail + (link.input_cc != link.cc ? 10 : 0) <= INT8_MAX;
+    compact = !link.write_source &&
+              body + MaxTail + (link.input_cc != link.cc ? 10 : 0) <= INT8_MAX;
     normal = gen_new_label(s);
     tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, decr);
     tcg_out8(s, 0);
@@ -392,13 +412,15 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
         tcg_out_jxx(s, after ? JCC_JA : JCC_JBE, normal, compact);
     }
 
-    /* INC and DEC leave the incoming carry intact. Only reuse it
-     * if the lazy input already holds carry by itself in CC_SRC. */
-    if (link.cc != CC_OP_DYNAMIC) {
+    /* A full flag producer in this block kills the incoming flags. */
+    if (link.input_cc != CC_OP_DYNAMIC) {
         tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0,
                              offsetof(CPUX86State, cc_op));
         tcg_out8(s, link.input_cc);
         tcg_out_jxx(s, JCC_JNE, normal, compact);
+        if (link.write_source) {
+            tcg_out_link_carry(s, link.input_cc);
+        }
     }
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
         if (used & (1u << r)) {
@@ -411,13 +433,26 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
     }
     for (unsigned i = 0; i < link.count; ++i) {
         const X86ScalarInsn *op = &link.ops[i];
-        tcg_out_loop_op(s, op, regs, regs[op->dst], false, TCG_REG_RAX,
+        bool carry = false;
+        if (link.write_source && i == link.last_binary) {
+            if (i != link.last_flags) {
+                /* SETB replaces the low byte after ADD or SUB. Logical
+                 * operations clear carry even if lowered to MOVZX. */
+                tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_RDX, 0);
+                carry = true;
+            } else if (op->immediate) {
+                tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RDX, op->value);
+            } else {
+                tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RDX, regs[op->src]);
+            }
+        }
+        tcg_out_loop_op(s, op, regs, regs[op->dst], carry, TCG_REG_RAX,
                         -1, 0, op->value);
         if (link.cc != CC_OP_DYNAMIC && i == link.last_flags) {
             cc = regs[op->dst];
             if (link.save_flags) {
-                tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RDX, cc);
-                cc = TCG_REG_RDX;
+                tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RAX, cc);
+                cc = TCG_REG_RAX;
             }
         }
     }
@@ -434,6 +469,10 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
     if (link.cc != CC_OP_DYNAMIC) {
         tcg_out_st(s, TCG_TYPE_I64, cc, TCG_AREG0,
                    offsetof(CPUX86State, cc_dst));
+        if (link.write_source) {
+            tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RDX, TCG_AREG0,
+                       offsetof(CPUX86State, cc_src));
+        }
         if (link.input_cc != link.cc) {
             tcg_out_sti(s, TCG_TYPE_I32, link.cc, TCG_AREG0,
                         offsetof(CPUX86State, cc_op));

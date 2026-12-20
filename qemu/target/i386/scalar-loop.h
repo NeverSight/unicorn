@@ -86,7 +86,9 @@ typedef struct X86RegisterLink {
     unsigned count;
     unsigned target;
     unsigned last_flags;
+    unsigned last_binary; /* Last full flag producer, count if absent. */
     bool save_flags;
+    bool write_source;
     CCOp input_cc, cc;
 } X86RegisterLink;
 
