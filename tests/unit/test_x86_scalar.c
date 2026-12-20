@@ -3194,6 +3194,119 @@ static void test_indirect_targets(void)
     }
 }
 
+static void indirect_block(uc_engine *uc, uint64_t pc, uint32_t size,
+                           void *opaque)
+{
+    unsigned *hits = opaque;
+    ++*hits;
+}
+
+static void test_indirect_register_loop(void)
+{
+    const uint8_t loop[] = {
+        0xbb, Code & 0xff, Code >> 8, 0, 0, /* mov ebx, Code */
+        0xff, 0xc0,                         /* inc eax */
+        0xff, 0xc9,                         /* dec ecx */
+        0x0f, 0x44, 0xda,                   /* cmovz ebx, edx */
+        0xff, 0xe3                          /* jmp ebx/rbx */
+    };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook hook;
+        unsigned hits = 0;
+        int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+        uint32_t end = Code + sizeof(loop), flags = 3, zero = 0, n = 33;
+        uint32_t bad = Data;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, loop, sizeof(loop)));
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &end));
+        for (unsigned i = 0; i < 2; ++i) {
+            OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_emu_start(uc, Code, end, 0, 0));
+            TEST_CHECK(read_reg(uc, ip, m) == end);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == end);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+            TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                       0x45);
+        }
+
+        /* The exit changes on the last iteration. The body must commit
+         * once even if fetching the new target fails. */
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &bad));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        uc_assert_err(UC_ERR_FETCH_UNMAPPED,
+                      uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, ip, m) == bad);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 2 * n);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &end));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_emu_start(uc, Code, end, 0, 7));
+        TEST_CHECK(read_reg(uc, ip, m) == Code + 7);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 2 * n + 2);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n - 1);
+        OK(uc_emu_start(uc, Code, Code + 9, 0, 0));
+        TEST_CHECK(read_reg(uc, ip, m) == Code + 9);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n - 2);
+
+        OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, indirect_block, &hits, 1, 0));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(hits == n);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 3 * n + 3);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_indirect_long_register_block(void)
+{
+    /* DEC R8, jump over padding, then enough MOVABS instructions to
+     * require long conditional branches in a guarded translation. */
+    uint8_t code[320] = {0x49, 0xff, 0xc8, 0xeb, 3};
+    const uint8_t tail[] = {
+        0x49, 0xff, 0xcd,                           /* dec r13 */
+        0x49, 0xbd, 4, 3, 2, 1, 4, 3, 2, 1,         /* movabs r13, ... */
+        0x4f, 0x8d, 0x4c, 0x7d, 5,                  /* lea r9,[r13+2*r15+5] */
+        0x41, 0xff, 0xe4                            /* jmp r12 */
+    };
+    const uint64_t value = UINT64_C(0x0102030401020304);
+    size_t n = 8;
+    uint64_t target = Code + sizeof(code) - 2;
+    uint32_t flags = 3;
+    uc_engine *uc;
+    for (unsigned i = 0; i < 21; ++i) {
+        code[n++] = 0x49;
+        code[n++] = 0xbf; /* movabs r15, ... */
+        code[n++] = i;
+        n += 6;
+        code[n++] = 1;
+    }
+    memcpy(code + n, tail, sizeof(tail));
+    code[sizeof(code) - 2] = 0xeb;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_R12, &target));
+    for (unsigned i = 0; i < 8; ++i) {
+        uint64_t count = 1 + (i & 1);
+        OK(uc_reg_write(uc, UC_X86_REG_R13, &count));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_emu_start(uc, Code, target + 2, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_R13, true) == value);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_R9, true) ==
+                   value + UINT64_C(0x020000000000002d));
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                   (count == 1 ? 0x45 : 1));
+    }
+    OK(uc_close(uc));
+}
+
 static void test_indirect_call_operand(void)
 {
     /* call [rdi] / int3. Change the pointer, then revoke access to it.
@@ -3656,6 +3769,8 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"leaf_call_loops", test_leaf_call_loops},
              {"leaf_call_guards", test_leaf_call_guards},
              {"indirect_targets", test_indirect_targets},
+             {"indirect_register_loop", test_indirect_register_loop},
+             {"indirect_long_register_block", test_indirect_long_register_block},
              {"indirect_call_operand", test_indirect_call_operand},
              {"indirect_carry", test_indirect_carry},
              {"return_targets", test_return_targets},
