@@ -229,6 +229,13 @@ typedef struct CPUTLB {
 typedef struct CPUNegativeOffsetState {
     CPUTLB tlb;
     IcountDecr icount_decr;
+#ifdef TARGET_I386
+    /* Zero only in an outermost run with a single exit and no observers,
+     * where guarded register exits may run. It follows icount_decr, so
+     * one 8-byte comparison also sees a pending exit request. */
+    uint32_t x86_fast_guard;
+    uint64_t x86_fast_exit; /* The single exit of that run. */
+#endif
 } CPUNegativeOffsetState;
 
 #endif

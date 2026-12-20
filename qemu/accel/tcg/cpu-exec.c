@@ -635,6 +635,9 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
     // rcu_read_lock();
 
     cc->cpu_exec_enter(cpu);
+    if (uc->refresh_fast_guard) {
+        uc->refresh_fast_guard(uc);
+    }
 
     /* Calculate difference between guest clock and host clock.
      * This delay includes the delay of the last cycle, so

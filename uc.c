@@ -1075,6 +1075,9 @@ static void adjust_hook_entries(uc_engine *uc, int index, int delta)
 {
     uc->hooks_count[index] += delta;
     uc->active_hook_entries += delta;
+    if (uc->refresh_fast_guard) {
+        uc->refresh_fast_guard(uc);
+    }
 }
 
 static QEMU_NOINLINE void clear_deleted_hooks(uc_engine *uc)
@@ -1296,6 +1299,10 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
     ++uc->nested_level;
     uc_err err = start_vm(uc, begin, until, timeout, count);
     --uc->nested_level;
+    /* The outer run resumes inside a callback with its own exit. */
+    if (uc->refresh_fast_guard) {
+        uc->refresh_fast_guard(uc);
+    }
     if (timeout && err == UC_ERR_OK) {
         qemu_thread_join(&uc->timer);
     }
@@ -2686,6 +2693,9 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
         if (rw == UC_CTL_IO_WRITE) {
             int use_exits = va_arg(args, int);
             uc->use_exits = use_exits != 0;
+            if (uc->refresh_fast_guard) {
+                uc->refresh_fast_guard(uc);
+            }
         } else {
             err = UC_ERR_ARG;
         }

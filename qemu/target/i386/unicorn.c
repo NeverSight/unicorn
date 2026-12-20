@@ -35,6 +35,23 @@ static void x86_set_pc(struct uc_struct *uc, uint64_t address)
         ((CPUX86State *)uc->cpu->env_ptr)->eip = address;
 }
 
+/* Guarded register exits test this mirror instead of the engine. It must
+ * change before generated code can run under different conditions: at
+ * every execution entry and when a callback changes observers, nesting or
+ * the exit list. Nonzero keeps every guarded exit on its normal path. */
+static void x86_refresh_fast_guard(struct uc_struct *uc)
+{
+    CPUNegativeOffsetState *neg;
+
+    if (!uc->cpu) {
+        return;
+    }
+    neg = cpu_neg(uc->cpu);
+    neg->x86_fast_guard = uc->nested_level != 1 || uc->use_exits ||
+                          uc->active_hook_entries;
+    neg->x86_fast_exit = uc->exits[0];
+}
+
 static uint64_t x86_get_pc(struct uc_struct *uc)
 {
     if (uc->mode == UC_MODE_16) {
@@ -1629,6 +1646,7 @@ void uc_init(struct uc_struct *uc)
     uc->reg_reset = reg_reset;
     uc->release = x86_release;
     uc->set_pc = x86_set_pc;
+    uc->refresh_fast_guard = x86_refresh_fast_guard;
     uc->get_pc = x86_get_pc;
     uc->stop_interrupt = x86_stop_interrupt;
     uc->insn_hook_validate = x86_insn_hook_validate;

@@ -324,6 +324,8 @@ struct uc_struct {
     uc_softfloat_initialize softfloat_initialize;
     uc_tcg_flush_tlb tcg_flush_tlb;
     uc_args_uc_t refresh_tlb_hooks;
+    // Republish run state that generated code tests without the engine.
+    uc_args_uc_t refresh_fast_guard;
     uc_invalidate_tb_t uc_invalidate_tb;
     void (*invalidate_trace)(struct uc_struct *uc, const struct hook *hook);
     void (*invalidate_exit)(struct uc_struct *uc, uint64_t exit_pc);
