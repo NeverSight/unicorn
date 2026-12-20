@@ -915,6 +915,20 @@ static void register_multipage(struct uc_struct *uc, FlatView *fv,
     phys_page_set(d, start_addr >> TARGET_PAGE_BITS, num_pages, section_index);
 }
 
+/* Permission changes leave the interval and its IOTLB index intact.
+ * A split section or an inherited attribute needs a full update. */
+bool flatview_update_readonly(FlatView *fv, MemoryRegion *mr)
+{
+    MemoryRegionSection *s = phys_page_find(fv->dispatch, mr->addr);
+    if (s->mr != mr || s->offset_within_region ||
+        s->offset_within_address_space != mr->addr ||
+        !int128_eq(s->size, mr->size)) {
+        return false;
+    }
+    s->readonly = mr->readonly;
+    return true;
+}
+
 /* Extend a live dispatch of disjoint whole pages. A direct leaf or a
  * previously compacted tree cannot be edited in place. Reconstruct its
  * paths once, retaining the section numbers used by the IOTLB. */

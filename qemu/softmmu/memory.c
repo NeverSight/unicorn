@@ -1031,6 +1031,11 @@ static bool flatview_update(FlatView *fv, MemoryRegion *mr)
     if (!addrrange_equal(fv->ranges[lo].addr, r)) {
         return false;
     }
+    if (fv->ranges[lo].mr == mr && mr->container == uc->system_memory &&
+        !mr->container->readonly && flatview_update_readonly(fv, mr)) {
+        fv->ranges[lo].readonly = mr->readonly;
+        return true;
+    }
     fv->ranges[lo].mr = mr;
     fv->ranges[lo].offset_in_region = 0;
     fv->ranges[lo].readonly = mr->readonly;

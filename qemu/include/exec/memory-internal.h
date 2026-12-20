@@ -47,6 +47,9 @@ void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSe
     glue(flatview_extend_dispatch, UNICORN_ARCH_POSTFIX)
 bool flatview_extend_dispatch(FlatView *fv, MemoryRegionSection *section,
                               hwaddr first, hwaddr last);
+#define flatview_update_readonly \
+    glue(flatview_update_readonly, UNICORN_ARCH_POSTFIX)
+bool flatview_update_readonly(FlatView *fv, MemoryRegion *mr);
 AddressSpaceDispatch *address_space_dispatch_new(struct uc_struct *uc, FlatView *fv);
 void address_space_dispatch_compact(AddressSpaceDispatch *d);
 void address_space_dispatch_free(AddressSpaceDispatch *d);
