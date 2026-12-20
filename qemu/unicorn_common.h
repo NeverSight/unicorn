@@ -158,17 +158,33 @@ static inline void target_page_init(struct uc_struct* uc)
     uc->target_page_align = TARGET_PAGE_SIZE - 1;
 }
 
-static uc_err uc_set_tlb(struct uc_struct *uc, int mode) {
+static uc_err uc_set_tlb(struct uc_struct *uc, int mode)
+{
+    CPUClass *cc = uc->cpu->cc;
+    bool initialized = cc->tlb_fill != NULL;
+
     switch (mode) {
-        case UC_TLB_VIRTUAL:
-            uc->cpu->cc->tlb_fill = unicorn_fill_tlb;
+    case UC_TLB_VIRTUAL:
+        if (cc->tlb_fill == unicorn_fill_tlb) {
             return UC_ERR_OK;
-        case UC_TLB_CPU:
-            uc->cpu->cc->tlb_fill = uc->cpu->cc->tlb_fill_cpu;
+        }
+        cc->tlb_fill = unicorn_fill_tlb;
+        break;
+    case UC_TLB_CPU:
+        if (cc->tlb_fill == cc->tlb_fill_cpu) {
             return UC_ERR_OK;
-        default:
-            return UC_ERR_ARG;
+        }
+        cc->tlb_fill = cc->tlb_fill_cpu;
+        break;
+    default:
+        return UC_ERR_ARG;
     }
+    /* The old provider's cached translations need not describe the same
+     * pages or permissions. The first provider has no entries to retire. */
+    if (initialized) {
+        uc->tcg_flush_tlb(uc);
+    }
+    return UC_ERR_OK;
 }
 
 MemoryRegion *find_memory_mapping(struct uc_struct *uc, hwaddr address)
