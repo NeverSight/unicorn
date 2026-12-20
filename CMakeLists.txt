@@ -1525,11 +1525,23 @@ if(UNICORN_BUILD_TESTS)
         target_compile_options(test_pre_entry_deadline PRIVATE
             ${UNICORN_COMPILE_OPTIONS})
         if(TARGET unicorn_static)
-            target_link_libraries(test_pre_entry_deadline PRIVATE
-                unicorn_static pthread)
+            set(WRAP_TEST_LIB unicorn_static)
         else()
-            target_link_libraries(test_pre_entry_deadline PRIVATE
-                unicorn pthread)
+            set(WRAP_TEST_LIB unicorn)
+        endif()
+        target_link_libraries(test_pre_entry_deadline PRIVATE
+            ${WRAP_TEST_LIB} pthread)
+        if(UNICORN_HAS_X86 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+           NOT CMAKE_SYSTEM_PROCESSOR MATCHES "mips")
+            add_executable(test_x86_code_buffer
+                tests/unit/test_x86_code_buffer.c)
+            target_compile_options(test_x86_code_buffer PRIVATE
+                ${UNICORN_COMPILE_OPTIONS})
+            target_link_libraries(test_x86_code_buffer PRIVATE
+                ${WRAP_TEST_LIB} pthread)
+            set_property(TARGET test_x86_code_buffer APPEND_STRING PROPERTY
+                LINK_FLAGS " -Wl,--wrap=mmap,--wrap=mmap64")
+            add_test(test_x86_code_buffer test_x86_code_buffer)
         endif()
         set_property(TARGET test_pre_entry_deadline APPEND_STRING PROPERTY
             LINK_FLAGS " -Wl,--wrap=pthread_create")
