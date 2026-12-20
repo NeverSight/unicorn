@@ -708,7 +708,6 @@ static const TCGOpDef tcg_op_defs_org[] = {
 #undef DEF
 };
 
-static void process_op_defs(TCGContext *s);
 static TCGTemp *tcg_global_reg_new_internal(TCGContext *s, TCGType type,
                                             TCGReg reg, const char *name);
 
@@ -789,12 +788,12 @@ static void tcg_init_codegen(TCGContext *s)
         def->args_ct = args_ct;
         def->sorted_args = sorted_args;
         n = def->nb_iargs + def->nb_oargs;
+        def->constraints_ready = n == 0 || (def->flags & TCG_OPF_NOT_PRESENT);
         sorted_args += n;
         args_ct += n;
     }
 
     tcg_target_init(s);
-    process_op_defs(s);
 
     /* Reverse the order of the saved registers, assuming they're all at
        the start of tcg_target_reg_alloc_order.  */
@@ -2034,88 +2033,87 @@ static void sort_constraints(TCGOpDef *def, int start, int n)
     }
 }
 
-static void process_op_defs(TCGContext *s)
+static void process_op_def(TCGOpDef *def, TCGOpcode op)
 {
-    TCGOpcode op;
+    const TCGTargetOpDef *tdefs;
+    TCGType type;
+    int i, nb_args = def->nb_iargs + def->nb_oargs;
 
-    for (op = 0; op < NB_OPS; op++) {
-        TCGOpDef *def = &s->tcg_op_defs[op];
-        const TCGTargetOpDef *tdefs;
-        TCGType type;
-        int i, nb_args;
+    tdefs = tcg_target_op_def(op);
+    /* Missing TCGTargetOpDef entry. */
+    tcg_debug_assert(tdefs != NULL);
 
-        if (def->flags & TCG_OPF_NOT_PRESENT) {
-            continue;
-        }
+    type = (def->flags & TCG_OPF_64BIT ? TCG_TYPE_I64 : TCG_TYPE_I32);
+    for (i = 0; i < nb_args; i++) {
+        const char *ct_str = tdefs->args_ct_str[i];
+        /* Incomplete TCGTargetOpDef entry. */
+        tcg_debug_assert(ct_str != NULL);
 
-        nb_args = def->nb_iargs + def->nb_oargs;
-        if (nb_args == 0) {
-            continue;
-        }
-
-        tdefs = tcg_target_op_def(op);
-        /* Missing TCGTargetOpDef entry. */
-        tcg_debug_assert(tdefs != NULL);
-
-        type = (def->flags & TCG_OPF_64BIT ? TCG_TYPE_I64 : TCG_TYPE_I32);
-        for (i = 0; i < nb_args; i++) {
-            const char *ct_str = tdefs->args_ct_str[i];
-            /* Incomplete TCGTargetOpDef entry. */
-            tcg_debug_assert(ct_str != NULL);
-
-            def->args_ct[i].u.regs = 0;
-            def->args_ct[i].ct = 0;
-            while (*ct_str != '\0') {
-                switch(*ct_str) {
-                case '0':
-                case '1':
-                case '2':
-                case '3':
-                case '4':
-                case '5':
-                case '6':
-                case '7':
-                case '8':
-                case '9':
-                    {
-                        int oarg = *ct_str - '0';
-                        tcg_debug_assert(ct_str == tdefs->args_ct_str[i]);
-                        tcg_debug_assert(oarg < def->nb_oargs);
-                        tcg_debug_assert(def->args_ct[oarg].ct & TCG_CT_REG);
-                        /* TCG_CT_ALIAS is for the output arguments.
-                           The input is tagged with TCG_CT_IALIAS. */
-                        def->args_ct[i] = def->args_ct[oarg];
-                        def->args_ct[oarg].ct |= TCG_CT_ALIAS;
-                        def->args_ct[oarg].alias_index = i;
-                        def->args_ct[i].ct |= TCG_CT_IALIAS;
-                        def->args_ct[i].alias_index = oarg;
-                    }
-                    ct_str++;
-                    break;
-                case '&':
-                    def->args_ct[i].ct |= TCG_CT_NEWREG;
-                    ct_str++;
-                    break;
-                case 'i':
-                    def->args_ct[i].ct |= TCG_CT_CONST;
-                    ct_str++;
-                    break;
-                default:
-                    ct_str = target_parse_constraint(&def->args_ct[i],
-                                                     ct_str, type);
-                    /* Typo in TCGTargetOpDef constraint. */
-                    tcg_debug_assert(ct_str != NULL);
+        def->args_ct[i].u.regs = 0;
+        def->args_ct[i].ct = 0;
+        while (*ct_str != '\0') {
+            switch(*ct_str) {
+            case '0':
+            case '1':
+            case '2':
+            case '3':
+            case '4':
+            case '5':
+            case '6':
+            case '7':
+            case '8':
+            case '9':
+                {
+                    int oarg = *ct_str - '0';
+                    tcg_debug_assert(ct_str == tdefs->args_ct_str[i]);
+                    tcg_debug_assert(oarg < def->nb_oargs);
+                    tcg_debug_assert(def->args_ct[oarg].ct & TCG_CT_REG);
+                    /* TCG_CT_ALIAS is for the output arguments.
+                       The input is tagged with TCG_CT_IALIAS. */
+                    def->args_ct[i] = def->args_ct[oarg];
+                    def->args_ct[oarg].ct |= TCG_CT_ALIAS;
+                    def->args_ct[oarg].alias_index = i;
+                    def->args_ct[i].ct |= TCG_CT_IALIAS;
+                    def->args_ct[i].alias_index = oarg;
                 }
+                ct_str++;
+                break;
+            case '&':
+                def->args_ct[i].ct |= TCG_CT_NEWREG;
+                ct_str++;
+                break;
+            case 'i':
+                def->args_ct[i].ct |= TCG_CT_CONST;
+                ct_str++;
+                break;
+            default:
+                ct_str = target_parse_constraint(&def->args_ct[i],
+                                                 ct_str, type);
+                /* Typo in TCGTargetOpDef constraint. */
+                tcg_debug_assert(ct_str != NULL);
             }
         }
-
-        /* TCGTargetOpDef entry with too much information? */
-        tcg_debug_assert(i == TCG_MAX_OP_ARGS || tdefs->args_ct_str[i] == NULL);
-
-        /* sort the constraints (XXX: this is just an heuristic) */
-        sort_constraints(def, 0, def->nb_oargs);
-        sort_constraints(def, def->nb_oargs, def->nb_iargs);
     }
+
+    /* TCGTargetOpDef entry with too much information? */
+    tcg_debug_assert(i == TCG_MAX_OP_ARGS || tdefs->args_ct_str[i] == NULL);
+
+    /* sort the constraints (XXX: this is just an heuristic) */
+    sort_constraints(def, 0, def->nb_oargs);
+    sort_constraints(def, def->nb_oargs, def->nb_iargs);
+    def->constraints_ready = true;
+}
+
+/* Host constraints are private to this engine. Most translations use
+ * only a fraction of the opcodes. Build the constraints once, just before
+ * the first liveness or register allocation pass that can read them. */
+static inline const TCGOpDef *tcg_constrained_op(TCGContext *s, TCGOpcode op)
+{
+    TCGOpDef *def = &s->tcg_op_defs[op];
+    if (unlikely(!def->constraints_ready)) {
+        process_op_def(def, op);
+    }
+    return def;
 }
 
 void tcg_op_remove(TCGContext *s, TCGOp *op)
@@ -2388,7 +2386,7 @@ static void liveness_pass_1(TCGContext *s)
         TCGLifeData arg_life = 0;
         TCGTemp *ts;
         TCGOpcode opc = op->opc;
-        const TCGOpDef *def = &s->tcg_op_defs[opc];
+        const TCGOpDef *def = tcg_constrained_op(s, opc);
 
         switch (opc) {
         case INDEX_op_call:
@@ -3319,8 +3317,9 @@ static void tcg_reg_alloc_dup(TCGContext *s, const TCGOp *op)
         return;
     }
 
-    dup_out_regs = s->tcg_op_defs[INDEX_op_dup_vec].args_ct[0].u.regs;
-    dup_in_regs = s->tcg_op_defs[INDEX_op_dup_vec].args_ct[1].u.regs;
+    const TCGOpDef *def = tcg_constrained_op(s, INDEX_op_dup_vec);
+    dup_out_regs = def->args_ct[0].u.regs;
+    dup_in_regs = def->args_ct[1].u.regs;
 
     /* Allocate the output register now.  */
     if (ots->val_type != TEMP_VAL_REG) {
@@ -3401,7 +3400,7 @@ static void tcg_reg_alloc_dup(TCGContext *s, const TCGOp *op)
 static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 {
     const TCGLifeData arg_life = op->life;
-    const TCGOpDef * const def = &s->tcg_op_defs[op->opc];
+    const TCGOpDef * const def = tcg_constrained_op(s, op->opc);
     TCGRegSet i_allocated_regs;
     TCGRegSet o_allocated_regs;
     int i, k, nb_iargs, nb_oargs;
