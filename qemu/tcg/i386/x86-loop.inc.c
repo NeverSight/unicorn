@@ -392,8 +392,8 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         }
     }
     if (loop.access & X86_LOOP_KEEP_CARRY) {
-        tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_EDX, TCG_REG_EAX);
-        tgen_arithi(s, ARITH_AND, TCG_REG_EDX, 1, 0);
+        tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_EDX, TCG_AREG0,
+                   offsetof(X86CPU, loop_carry) - offsetof(X86CPU, env));
     } else if (!loop.limit) {
         tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_EDX, latch->op == SC_SUB);
     }

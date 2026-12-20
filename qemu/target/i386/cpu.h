@@ -2432,6 +2432,7 @@ struct X86CPU {
     target_ulong loop_window_start;
     target_ulong loop_window_limit;
     uint64_t loop_trips; /* Distance in, budgeted whole iterations out. */
+    uint32_t loop_carry; /* Incoming CF when no body operation defines it. */
 
     uint64_t ucode_rev;
 

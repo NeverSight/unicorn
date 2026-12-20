@@ -1394,6 +1394,7 @@ static uintptr_t scalar_loop_window(CPUX86State *env, target_ulong addr,
 uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
                          target_ulong addr, unsigned access)
 {
+    X86CPU *cpu = X86_CPU(env_cpu(env));
     unsigned width = access >> X86_LOOP_WIDTH_SHIFT;
     unsigned offset = addr & ~TARGET_PAGE_MASK;
 
@@ -1404,7 +1405,6 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
     if (tb_cflags(tb) & CF_UC_COUNT) {
         /* Charge only whole iterations. Reserve one instruction and the
          * final iteration for the ordinary TB, including partial calls. */
-        X86CPU *cpu = X86_CPU(env_cpu(env));
         uc_engine *uc = env->uc;
         if (!tb->x86_loop_icount || uc->emu_counter >= uc->emu_count ||
             cpu->loop_trips <= 1) {
@@ -1418,14 +1418,14 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
         }
         cpu->loop_trips = MIN(allowed, INT32_MAX);
     }
+    if (access & X86_LOOP_KEEP_CARRY) {
+        /* Even an unaligned RAM pointer needs all its bits. Keep carry
+         * separate so a memory loop can preserve CF across DEC. */
+        cpu->loop_carry = helper_cc_compute_c(env->cc_dst, env->cc_src,
+                                              env->cc_src2, env->cc_op) & 1;
+    }
     if (!width) {
-        /* Register loops return a nonzero tag and the incoming CF. */
-        unsigned carry = 0;
-        if (access & X86_LOOP_KEEP_CARRY) {
-            carry = helper_cc_compute_c(env->cc_dst, env->cc_src,
-                                        env->cc_src2, env->cc_op);
-        }
-        return 2 | carry;
+        return 1;
     }
     if (offset > TARGET_PAGE_SIZE - width) {
         return 0;
@@ -1864,9 +1864,6 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         return false;
     }
     if (counter->op == SC_DEC && loop->carry < 0) {
-        if (loop->memory) {
-            return false;
-        }
         loop->access |= X86_LOOP_KEEP_CARRY;
     }
     loop->written |= 1u << counter->dst;
