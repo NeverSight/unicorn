@@ -331,9 +331,17 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         trips = TCG_REG_RAX;
         tcg_out_loop_limit(s, loop.limit, trips);
         tgen_arithr(s, w | ARITH_SUB, trips, count);
+        /* Only JNZ can take a modular distance across the boundary.
+         * SUB also gives the signed or unsigned comparison for free. */
+        if (loop.condition == X86_CONDITION_B) {
+            tcg_out_jxx(s, JCC_JBE, normal, 0);
+        } else if (loop.condition == X86_CONDITION_L) {
+            tcg_out_jxx(s, JCC_JLE, normal, 0);
+        }
     }
     tgen_arithi(s, w | ARITH_CMP, trips, X86_LOOP_MIN_TRIPS, 0);
-    tcg_out_jxx(s, JCC_JB, normal, 0);
+    tcg_out_jxx(s, loop.condition == X86_CONDITION_G ? JCC_JL : JCC_JB,
+                normal, 0);
     if ((!loop.reads_counter || loop.limit) && !counted) {
         tgen_arithi(s, w | ARITH_CMP, trips, INT32_MAX, 0);
         tcg_out_jxx(s, JCC_JA, normal, 0);
@@ -485,15 +493,17 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     }
     /* Entry may observe cancellation before the remaining trip. Restore
      * the lazy state of the last completed counter update or compare. */
+    TCGReg cc_src = loop.reversed ? count : TCG_REG_RDX;
+    TCGReg cc_dst = loop.reversed ? TCG_REG_RDX : count;
     if (loop.limit) {
         tcg_out_loop_limit(s, loop.limit, TCG_REG_RDX);
-        tgen_arithr(s, w | ARITH_SUB, count, TCG_REG_RDX);
+        tgen_arithr(s, w | ARITH_SUB, cc_dst, cc_src);
     }
     CCOp cc = latch->op == SC_DEC ? (w ? CC_OP_DECQ : CC_OP_DECL)
                                   : (w ? CC_OP_SUBQ : CC_OP_SUBL);
-    tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RDX, TCG_AREG0,
+    tcg_out_st(s, TCG_TYPE_I64, cc_src, TCG_AREG0,
                offsetof(CPUX86State, cc_src));
-    tcg_out_st(s, TCG_TYPE_I64, count, TCG_AREG0,
+    tcg_out_st(s, TCG_TYPE_I64, cc_dst, TCG_AREG0,
                offsetof(CPUX86State, cc_dst));
     tcg_out_sti(s, TCG_TYPE_I32, cc, TCG_AREG0, offsetof(CPUX86State, cc_op));
     tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RAX, tb->pc);

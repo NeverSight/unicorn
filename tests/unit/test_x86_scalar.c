@@ -312,7 +312,7 @@ static void test_loops64(void)
 /* The first engine can optimize the loop. An out-of-range block observer
  * keeps the second one on TCG, including for instruction budgets. */
 static void ascending_loop(bool long_mode, bool wide, bool immediate,
-                           bool moving_limit)
+                           bool moving_limit, uint8_t branch)
 {
     uint8_t code[32];
     unsigned n = 0;
@@ -351,10 +351,11 @@ static void ascending_loop(bool long_mode, bool wide, bool immediate,
         code[n++] = 0xfb;
         code[n++] = 0xff;
     } else {
-        code[n++] = 0x39; /* cmp (r/e)bx,(r/e)cx */
-        code[n++] = 0xcb;
+        /* JA/JG encode the same bound with reversed CMP operands. */
+        code[n++] = 0x39;
+        code[n++] = branch == 0x77 || branch == 0x7f ? 0xd9 : 0xcb;
     }
-    code[n++] = 0x75;
+    code[n++] = branch;
     code[n] = (uint8_t)(0 - (n + 1));
     ++n;
 
@@ -370,7 +371,18 @@ static void ascending_loop(bool long_mode, bool wide, bool immediate,
     const unsigned budgets[] = {0, 1, 7, 32, 33, 34, 35, 36, 63, 128, 0};
     for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
         uint64_t limit = immediate ? UINT64_MAX : 40 + i * 2;
+        if (!immediate && (branch == 0x72 || branch == 0x77) && i != 7) {
+            limit += 200;
+        }
+        if (!immediate && (branch == 0x7c || branch == 0x7f) && i == 7) {
+            /* A small modular distance, but a positive starting count
+             * already exceeds the negative signed limit. */
+            limit = (wide ? UINT64_C(1) << 63 : UINT64_C(1) << 31) + 32;
+        }
         uint64_t start = moving_limit ? 0 : limit - (i == 10 ? 3 : 96);
+        if (branch != 0x75 && i == 6 && !moving_limit) {
+            start = limit;
+        }
         if (!wide) {
             start = (uint32_t)start | UINT64_C(0x1234567800000000);
             limit = (uint32_t)limit | UINT64_C(0x7654321000000000);
@@ -402,13 +414,75 @@ static void ascending_loop(bool long_mode, bool wide, bool immediate,
 
 static void test_ascending_loops(void)
 {
-    for (unsigned m = 0; m < 2; ++m) {
-        ascending_loop(m, false, false, false);
-        ascending_loop(m, false, true, false);
-        ascending_loop(m, false, false, true);
+    /* JNZ, JB, JL, JA, JG. Compare a warm accelerated loop with the
+     * instrumented translator, including stops between INC, CMP and Jcc. */
+    const uint8_t branches[] = {0x75, 0x72, 0x7c, 0x77, 0x7f};
+    for (unsigned i = 0; i < sizeof(branches); ++i) {
+        uint8_t jcc = branches[i];
+        for (unsigned m = 0; m < 2; ++m) {
+            ascending_loop(m, false, false, false, jcc);
+            ascending_loop(m, false, false, true, jcc);
+            if (jcc != 0x77 && jcc != 0x7f) {
+                ascending_loop(m, false, true, false, jcc);
+            }
+        }
+        ascending_loop(true, true, false, false, jcc);
+        if (jcc != 0x77 && jcc != 0x7f) {
+            ascending_loop(true, true, true, false, jcc);
+        }
     }
-    ascending_loop(true, true, false, false);
-    ascending_loop(true, true, true, false);
+}
+
+static void test_descending_bounds(void)
+{
+    /* ADD EAX,1 followed by DEC ECX or SUB ECX,1 and JG or JA.
+     * DEC preserves ADD's carry. With JA the first trip can be the last
+     * even for a large positive count. */
+    const uint8_t programs[][8] = {
+        {0x83, 0xc0, 1, 0xff, 0xc9, 0x7f, 0xf9},
+        {0x83, 0xc0, 1, 0x83, 0xe9, 1, 0x7f, 0xf8},
+        {0x83, 0xc0, 1, 0x83, 0xe9, 1, 0x77, 0xf8},
+        {0x83, 0xc0, 1, 0xff, 0xc9, 0x77, 0xf9},
+    };
+    const uint32_t inputs[] = {80, 0, 1, 7, 8, 9, 163, UINT32_MAX,
+                               UINT32_C(0x80000000), 97};
+    const int ids[] = {UC_X86_REG_EIP, UC_X86_REG_EAX, UC_X86_REG_ECX,
+                       UC_X86_REG_EFLAGS};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *cpu[2];
+        uc_hook hook;
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, modes[m], &cpu[r]));
+            OK(uc_mem_map(cpu[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL,
+                       Data, Data));
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned length = j == 0 || j == 3 ? 7 : 8;
+            for (unsigned r = 0; r < 2; ++r) {
+                OK(uc_mem_write(cpu[r], Code, programs[j], length));
+            }
+            for (unsigned i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+                uint32_t a = i ? 17 : UINT32_MAX;
+                bool wraps = inputs[i] > INT32_MAX || (!inputs[i] && j == 3);
+                size_t budget = wraps ? 63 : i == 6 ? 68 : 0;
+                for (unsigned r = 0; r < 2; ++r) {
+                    OK(uc_reg_write(cpu[r], UC_X86_REG_EAX, &a));
+                    OK(uc_reg_write(cpu[r], UC_X86_REG_ECX, &inputs[i]));
+                    OK(uc_emu_start(cpu[r], Code, Code + length, 0, budget));
+                }
+                for (unsigned k = 0; k < sizeof(ids) / sizeof(ids[0]); ++k) {
+                    TEST_CHECK(read_reg(cpu[0], ids[k], false) ==
+                               read_reg(cpu[1], ids[k], false));
+                    TEST_MSG("mode=%u program=%u input=%u reg=%d", m, j, i,
+                             ids[k]);
+                }
+            }
+        }
+        OK(uc_close(cpu[0]));
+        OK(uc_close(cpu[1]));
+    }
 }
 
 static void test_ascending_fault(void)
@@ -2276,6 +2350,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"loops32", test_loops32},
              {"loops64", test_loops64},
              {"ascending_loops", test_ascending_loops},
+             {"descending_bounds", test_descending_bounds},
              {"ascending_fault", test_ascending_fault},
              {"ascending_stops", test_ascending_stops},
              {"loop_stops", test_loop_stops},

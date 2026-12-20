@@ -121,7 +121,11 @@ typedef enum X86Seg {
 
 /* Four-bit conditions used by Jcc, CMOVcc and CMPccXADD. */
 #define X86_CONDITION_MASK 0xf
+#define X86_CONDITION_B 0x2
 #define X86_CONDITION_NE 0x5
+#define X86_CONDITION_A 0x7
+#define X86_CONDITION_L 0xc
+#define X86_CONDITION_G 0xf
 
 static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 {
@@ -136,7 +140,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
         return overflow;
     case 0x1:
         return !overflow;
-    case 0x2:
+    case X86_CONDITION_B:
         return carry;
     case 0x3:
         return !carry;
@@ -146,7 +150,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
         return !zero;
     case 0x6:
         return carry || zero;
-    case 0x7:
+    case X86_CONDITION_A:
         return !carry && !zero;
     case 0x8:
         return sign;
@@ -156,13 +160,13 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
         return parity;
     case 0xb:
         return !parity;
-    case 0xc:
+    case X86_CONDITION_L:
         return sign != overflow;
     case 0xd:
         return sign == overflow;
     case 0xe:
         return zero || sign != overflow;
-    case 0xf:
+    case X86_CONDITION_G:
         return !zero && sign == overflow;
     default:
         g_assert_not_reached();

@@ -1508,7 +1508,19 @@ static int decode_loop_op(const uint8_t *code, unsigned available, bool code64,
 
 static bool scalar_loop_backedge(const X86ScalarInsn *op)
 {
-    return op->op == SC_JCC && op->condition == X86_CONDITION_NE;
+    if (op->op != SC_JCC) {
+        return false;
+    }
+    switch (op->condition) {
+    case X86_CONDITION_NE:
+    case X86_CONDITION_B:
+    case X86_CONDITION_A:
+    case X86_CONDITION_L:
+    case X86_CONDITION_G:
+        return true;
+    default:
+        return false;
+    }
 }
 
 /* A forward conditional branch over one register operation can use a
@@ -1600,10 +1612,24 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     }
     loop->body = n - 2;
     loop->limit = NULL;
+    loop->condition = branch->condition;
+    loop->reversed = false;
     counter = &loop->ops[loop->body];
     if (counter->op == SC_CMP && loop->body > 1) {
-        /* Equality after INC or ADD 1 is a modular trip count. The
-         * comparison must read exactly the width that was incremented. */
+        /* Normalize CMP limit,counter + JA/JG to counter < limit.
+         * Keep the original operand order for restoring lazy flags. */
+        if (loop->condition == X86_CONDITION_A ||
+            loop->condition == X86_CONDITION_G) {
+            if (counter->immediate) {
+                return false;
+            }
+            loop->reversed = true;
+            uint8_t reg = counter->dst;
+            counter->dst = counter->src;
+            counter->src = reg;
+            loop->condition = loop->condition == X86_CONDITION_A ?
+                              X86_CONDITION_B : X86_CONDITION_L;
+        }
         loop->limit = counter;
         counter = &loop->ops[--loop->body];
         if (counter->dst != loop->limit->dst ||
@@ -1613,10 +1639,16 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
                counter->value == 1))) {
             return false;
         }
-    } else if (!(counter->op == SC_DEC ||
-                 (counter->op == SC_SUB && counter->immediate &&
-                  counter->value == 1))) {
-        return false;
+    } else {
+        bool sub = counter->op == SC_SUB && counter->immediate &&
+                   counter->value == 1;
+        /* JA consumes CF, which DEC preserves from the loop body. */
+        if ((!sub && counter->op != SC_DEC) ||
+            !(loop->condition == X86_CONDITION_NE ||
+              loop->condition == X86_CONDITION_G ||
+              (sub && loop->condition == X86_CONDITION_A))) {
+            return false;
+        }
     }
     if (loop->select && loop->select + 1 >= loop->body) {
         return false;
