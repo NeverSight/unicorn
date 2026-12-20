@@ -1796,6 +1796,75 @@ static bool scalar_loop_table(X86ScalarLoop *loop, unsigned i)
     return true;
 }
 
+/* Two common orders for advancing an output cursor: store then
+ * increment, or save a copy, increment and store through the copy.
+ * The complete sequence must form a single optional arm. Reserve room
+ * for every store, even if some branches skip it on this iteration. */
+static bool scalar_loop_output(X86ScalarLoop *loop, unsigned i, bool code64)
+{
+    const X86ScalarInsn *store = &loop->ops[i];
+    unsigned cursor = store->index;
+    unsigned at;
+    bool zext = false;
+
+    if (i && loop->ops[i - 1].op == SC_JCC && i + 1 < loop->body &&
+        (loop->joins & (1u << (i + 2)))) {
+        at = i + 1;
+    } else if (i >= 3 && loop->ops[i - 3].op == SC_JCC &&
+               (loop->joins & (1u << (i + 1)))) {
+        const X86ScalarInsn *copy = &loop->ops[i - 2];
+        if (copy->op != SC_MOV || copy->immediate || copy->dst != cursor ||
+            copy->src == cursor) {
+            return false;
+        }
+        cursor = copy->src;
+        zext = code64 && !copy->wide;
+        at = i - 1;
+    } else {
+        return false;
+    }
+    const X86ScalarInsn *inc = &loop->ops[at];
+    if (inc->dst != cursor || inc->wide != (code64 && !zext) ||
+        !(inc->op == SC_INC ||
+          (inc->op == SC_ADD && inc->immediate && inc->value == 1))) {
+        return false;
+    }
+    unsigned width = scalar_memory_width(store);
+    if (!loop->table_ops) {
+        loop->table = *store;
+        loop->table.index = cursor;
+        loop->output_zext = zext;
+        loop->table_access = X86_LOOP_TABLE | X86_LOOP_WRITE |
+                             (width << X86_LOOP_WIDTH_SHIFT);
+    } else {
+        const X86ScalarInsn *out = &loop->table;
+        if (out->src != store->src || out->index != cursor ||
+            out->scale != store->scale || out->value != store->value ||
+            scalar_memory_width(out) != width || loop->output_zext != zext) {
+            return false;
+        }
+        loop->table_access += (1u << store->scale) << X86_LOOP_WIDTH_SHIFT;
+    }
+    loop->output_updates |= 1u << at;
+    loop->table_ops |= 1u << i;
+    return true;
+}
+
+/* The borrowed host pointer advances exactly once per store. No other
+ * instruction may change its corresponding guest cursor. */
+static bool scalar_output_consistent(const X86ScalarLoop *loop)
+{
+    for (unsigned i = 0; i < loop->body; ++i) {
+        const X86ScalarInsn *op = &loop->ops[i];
+        if (!(loop->output_updates & (1u << i)) && op->op != SC_JCC &&
+            op->op != SC_PACKED && op->dst == loop->table.index &&
+            scalar_writes_register(op)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* DEC preserves carry. Track its last producer, including the zero-count
  * shift or rotation exception. No other flag is live across the loop latch. */
 static bool scalar_writes_carry(const X86ScalarInsn *op)
@@ -2259,6 +2328,8 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->memory = call ? &loop->stack : NULL;
     loop->table_ops = 0;
     loop->table_access = 0;
+    loop->output_updates = 0;
+    loop->output_zext = false;
     for (unsigned i = 0; i < loop->body; ++i) {
         X86ScalarInsn *op = &loop->ops[i];
         if ((loop->select && i == loop->select) ||
@@ -2312,8 +2383,13 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             if (call) {
                 return false;
             }
-            if (loop->limit && !loop->select && !loop->joins && op->indexed &&
-                scalar_byte_index(loop, i, op->index)) {
+            if (loop->joins && loop->memory && op->op == SC_STORE &&
+                op->indexed && !scalar_same_base(loop->memory, op)) {
+                if (!scalar_loop_output(loop, i, code64)) {
+                    return false;
+                }
+            } else if (loop->limit && !loop->select && !loop->joins &&
+                       op->indexed && scalar_byte_index(loop, i, op->index)) {
                 if (!scalar_loop_table(loop, i)) {
                     return false;
                 }
@@ -2352,6 +2428,9 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     }
     loop->written |= 1u << counter->dst;
     if (loop->table_ops && (loop->written & (1u << loop->table.src))) {
+        return false;
+    }
+    if (loop->output_updates && !scalar_output_consistent(loop)) {
         return false;
     }
     if (loop->memory && (loop->written & (1u << loop->memory->src))) {

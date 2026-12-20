@@ -71,9 +71,11 @@ typedef struct X86ScalarLoop {
     const X86ScalarInsn *memory;
     X86ScalarInsn stack; /* Lowest address of the complete leaf frame. */
     unsigned access;
-    X86ScalarInsn table; /* Invariant address without the byte index. */
+    X86ScalarInsn table; /* Second span, with an optional output cursor. */
     unsigned table_access;
     unsigned table_ops; /* Body operations using the second RAM span. */
+    unsigned output_updates; /* One increment per conditional store. */
+    bool output_zext; /* The address uses a zero-extended dword cursor. */
 } X86ScalarLoop;
 
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,

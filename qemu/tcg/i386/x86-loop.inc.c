@@ -195,7 +195,7 @@ static void tcg_out_loop_limit(TCGContext *s, const X86ScalarInsn *limit,
  * host pointer. The helper must decline on any non-resident or slow page. */
 static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
                                const X86ScalarInsn *mem, unsigned access,
-                               TCGLabel *normal)
+                               int output_end, bool zext, TCGLabel *normal)
 {
     TCGReg addr = tcg_target_call_iarg_regs[2];
     TCGReg flags = tcg_target_call_iarg_regs[3];
@@ -208,12 +208,24 @@ static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
         tcg_out_ld(s, type, addr, TCG_AREG0,
                    offsetof(CPUX86State, regs[mem->src]));
         if (mem->indexed) {
-            tcg_out_ld(s, type, flags, TCG_AREG0,
+            tcg_out_ld(s, zext ? TCG_TYPE_I32 : type, flags, TCG_AREG0,
                        offsetof(CPUX86State, regs[mem->index]));
+            if (zext) {
+                /* A dword cursor wrapping in long mode would restart at
+                 * the guest base. No single page can hold more than
+                 * TARGET_PAGE_SIZE increments, even with scale zero. */
+                tgen_arithi(s, ARITH_CMP, flags, -(int)TARGET_PAGE_SIZE, 0);
+                tcg_out_jxx(s, JCC_JAE, normal, 0);
+            }
         }
         tcg_out_modrm_sib_offset(s, OPC_LEA | (code64 ? P_REXW : 0), addr, addr,
                                  mem->indexed ? (int)flags : -1, mem->scale,
                                  (int32_t)mem->value);
+        if (output_end >= 0) {
+            /* The guest page offset need not equal the host offset. */
+            tcg_out_mov(s, TCG_TYPE_I32, output_end, addr);
+            tgen_arithi(s, ARITH_AND, output_end, TARGET_PAGE_SIZE - 1, 0);
+        }
     } else {
         tcg_out_movi(s, TCG_TYPE_I32, addr, 0);
     }
@@ -327,7 +339,8 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
             vectors[r] = TCG_REG_XMM0 + nvec++;
         }
     }
-    if ((loop.select || loop.table_ops) && assigned == ARRAY_SIZE(available)) {
+    unsigned extra = loop.output_updates ? 2 : !!(loop.select || loop.table_ops);
+    if (assigned + extra > ARRAY_SIZE(available)) {
         return;
     }
     bool counted = tb_cflags(tb) & CF_UC_COUNT;
@@ -388,14 +401,23 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     if (counted) {
         tcg_out_st(s, TCG_TYPE_I64, trips, TCG_AREG0, trip_offset);
     }
-    /* The last available GPR is nonvolatile on both x86-64 ABIs. Keep
-     * the second pointer there only for this guarded invocation. */
+    /* Both trailing GPRs are nonvolatile on both x86-64 ABIs. Retain
+     * the second pointer and optional bound only for this invocation. */
     const TCGReg table = available[ARRAY_SIZE(available) - 1];
+    const TCGReg end = available[ARRAY_SIZE(available) - 2];
     if (loop.table_ops) {
-        tcg_out_loop_guard(s, tb, &loop.table, loop.table_access, normal);
+        tcg_out_loop_guard(s, tb, &loop.table, loop.table_access,
+                           loop.output_updates ? (int)end : -1,
+                           loop.output_zext, normal);
         tcg_out_mov(s, TCG_TYPE_PTR, table, TCG_REG_RAX);
+        if (loop.output_updates) {
+            unsigned span = loop.table_access >> X86_LOOP_WIDTH_SHIFT;
+            tgen_arithr(s, ARITH_SUB | P_REXW, TCG_REG_RAX, end);
+            tcg_out_modrm_offset(s, OPC_LEA | P_REXW, end, TCG_REG_RAX,
+                                 TARGET_PAGE_SIZE - span);
+        }
     }
-    tcg_out_loop_guard(s, tb, loop.memory, loop.access, normal);
+    tcg_out_loop_guard(s, tb, loop.memory, loop.access, -1, false, normal);
 
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
         if (loop.used & (1u << r)) {
@@ -491,6 +513,10 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
             scale = 0;
         }
     }
+    if (loop.output_updates) {
+        tgen_arithr(s, ARITH_CMP | P_REXW, table, end);
+        tcg_out_jxx(s, JCC_JA, spill, 0);
+    }
     TCGLabel *join = NULL;
     for (unsigned i = 0; i < loop.body; ++i) {
         if (loop.joins & (1u << i)) {
@@ -514,8 +540,14 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         } else if (loop.table_ops & (1u << i)) {
             const X86ScalarInsn *op = &loop.ops[i];
             TCGReg dst = op->op == SC_TABLE_IMM ? TCG_REG_RAX : regs[op->dst];
-            tcg_out_loop_op(s, op, regs, dst, false, table, regs[op->index],
-                            op->scale, loop.table.value);
+            if (loop.output_updates) {
+                tcg_out_loop_op(s, op, regs, dst, false, table, -1, 0,
+                                op->value);
+                tgen_arithi(s, ARITH_ADD | P_REXW, table, 1 << op->scale, 1);
+            } else {
+                tcg_out_loop_op(s, op, regs, dst, false, table, regs[op->index],
+                                op->scale, loop.table.value);
+            }
         } else {
             tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
                             !recover && loop.carry == (int)i, TCG_REG_RAX,
