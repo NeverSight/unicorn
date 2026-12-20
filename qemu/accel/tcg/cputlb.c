@@ -223,7 +223,10 @@ static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx,
     CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
     CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
 
-    tlb_mmu_resize_locked(env->uc, desc, fast, now);
+    /* A one-entry initial table has no useful occupancy history yet. */
+    if (fast->mask) {
+        tlb_mmu_resize_locked(env->uc, desc, fast, now);
+    }
     tlb_mmu_flush_locked(desc, fast);
 }
 
@@ -233,7 +236,14 @@ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
 
     tlb_window_reset(desc, now, 0);
     desc->n_used_entries = 0;
+#ifdef TARGET_I386
+    /* Reserve normal capacity, but initialize only slot zero until
+     * another translation needs this MMU mode. Both generated and
+     * interpreted lookups use the mask to determine the visible slots. */
+    fast->mask = 0;
+#else
     fast->mask = (n_entries - 1) << CPU_TLB_ENTRY_BITS;
+#endif
     fast->table = g_new(CPUTLBEntry, n_entries);
     desc->iotlb = g_new(CPUIOTLBEntry, n_entries);
     tlb_mmu_flush_locked(desc, fast);
@@ -792,6 +802,34 @@ static void tlb_add_large_page(CPUArchState *env, int mmu_idx,
     env_tlb(env)->d[mmu_idx].large_page_mask = lp_mask;
 }
 
+#ifdef TARGET_I386
+/* The first mapping may already be executable, observed or a virtual
+ * alias. Move its exact tags and I/O metadata to the normal direct-map
+ * slot without a new translation or a second user fill callback. */
+static void tlb_expand_initial(CPUArchState *env, int mmu_idx)
+{
+    CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
+    CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
+    CPUTLBEntry *first = fast->table;
+    size_t capacity = 1 << CPU_TLB_DYN_DEFAULT_BITS;
+
+    if (tlb_entry_is_empty(first)) {
+        return;
+    }
+    target_ulong tag = first->addr_read != -1 ? first->addr_read :
+                       first->addr_write != -1 ? first->addr_write :
+                                                 first->addr_code;
+    memset(first + 1, -1, (capacity - 1) * sizeof(*first));
+    fast->mask = (capacity - 1) << CPU_TLB_ENTRY_BITS;
+    unsigned slot = tlb_index(env, mmu_idx, tag);
+    if (slot) {
+        copy_tlb_helper_locked(&first[slot], first);
+        desc->iotlb[slot] = desc->iotlb[0];
+        memset(first, -1, sizeof(*first));
+    }
+}
+#endif
+
 /* Add a new TLB entry. At most one entry for a given virtual address
  * is permitted. Only a single TARGET_PAGE_SIZE region is mapped, the
  * supplied size is only used by tlb_flush_page.
@@ -899,6 +937,11 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     wp_flags = cpu_watchpoint_address_matches(cpu, vaddr_page,
                                               TARGET_PAGE_SIZE);
 
+#ifdef TARGET_I386
+    if (unlikely(!tlb->f[mmu_idx].mask)) {
+        tlb_expand_initial(env, mmu_idx);
+    }
+#endif
     index = tlb_index(env, mmu_idx, vaddr_page);
     te = tlb_entry(env, mmu_idx, vaddr_page);
 
