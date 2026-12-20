@@ -1012,13 +1012,23 @@ bool flatview_change_dispatch(FlatView *fv, MemoryRegionSection *section,
     /* Keep the original direct leaf as the first lookup. Slot zero is
      * unassigned. A larger insertion expands all entries into the radix
      * tree via prepare_dispatch_update, preserving their IOTLB indices. */
-    if (!map->nodes_nb && !d->phys_map.skip &&
-        (removing || map->sections_nb <= P_DIRECT_SECTIONS)) {
+    if (removing && fv->nr == 1) {
+        d->mru_section = NULL;
+        --map->sections_nb;
+        map->nodes_nb = 0;
+        d->full_root = (PhysPageEntry){ 0 };
+        d->phys_map = (PhysPageEntry){ .ptr = PHYS_MAP_NODE_NIL, .skip = 1 };
+        return true;
+    }
+    if (!map->nodes_nb && (removing || map->sections_nb <= P_DIRECT_SECTIONS)) {
         d->mru_section = NULL;
         if (removing) {
             map->sections[index] = map->sections[--map->sections_nb];
         } else {
-            phys_section_add(uc, map, section);
+            unsigned slot = phys_section_add(uc, map, section);
+            if (!fv->nr) {
+                d->phys_map = (PhysPageEntry){ .ptr = slot };
+            }
         }
         return true;
     }

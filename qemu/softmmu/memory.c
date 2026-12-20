@@ -837,6 +837,12 @@ static void render_memory_region(FlatView *view,
 
 static MemoryRegion *memory_region_get_flatview_root(MemoryRegion *mr)
 {
+    /* Keep system memory private even when empty or when its only
+     * mapping starts at zero. Its dispatch can then survive both the
+     * first insertion and the last removal, independently of I/O. */
+    if (mr->enabled && mr == mr->uc->system_memory) {
+        return mr;
+    }
     while (mr->enabled) {
         if (!mr->terminates) {
             unsigned int found = 0;
@@ -1034,7 +1040,7 @@ static bool flatview_change_region(FlatView *fv, unsigned pos, MemoryRegion *mr,
     if (uc->nested_level || uc->snapshot_level || mr->priority ||
         !mr->enabled || !mr->terminates ||
         (!removing && mr->container != uc->system_memory) ||
-        fv->root != uc->system_memory || fv->root->readonly || !fv->nr ||
+        fv->root != uc->system_memory || fv->root->readonly ||
         fv->ref != 2 || int128_gethi(r.size) ||
         ((mr->addr | int128_getlo(r.size)) & ~TARGET_PAGE_MASK) ||
         int128_gt(addrrange_end(r), fv->root->size)) {
@@ -1047,14 +1053,17 @@ static bool flatview_change_region(FlatView *fv, unsigned pos, MemoryRegion *mr,
         }
     }
     if (removing) {
-        /* Returning to a single leaf can change the flatview root. */
-        if (fv->nr <= 2 || fv->nr != uc->mapped_block_count ||
-            fv->ranges[pos].mr != mr) {
+        if (fv->nr != uc->mapped_block_count || fv->ranges[pos].mr != mr) {
             return false;
         }
-        first = fv->ranges[pos == 0 ? 1 : 0].addr.start;
+        /* A final removal needs no prefix. Supply the old bounds in
+         * that case, so there is no access past the only range. */
         unsigned last = fv->nr - 1;
-        end = addrrange_end(fv->ranges[pos == last ? last - 1 : last].addr);
+        first = fv->ranges[pos == 0 && last ? 1 : 0].addr.start;
+        if (last && pos == last) {
+            --last;
+        }
+        end = addrrange_end(fv->ranges[last].addr);
     } else {
         first = pos ? fv->ranges[0].addr.start : r.start;
         end = addrrange_end(pos == fv->nr ? r : fv->ranges[fv->nr - 1].addr);
