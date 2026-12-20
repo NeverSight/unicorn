@@ -1721,6 +1721,87 @@ static void test_conditional_output(void)
     }
 }
 
+static void count_header(uc_engine *uc, uint64_t pc, uint32_t size,
+                         void *opaque)
+{
+    ++*(unsigned *)opaque;
+}
+
+/* Both paths jump to a comparison before the loop's public entry TB.
+ * Changing just that earlier header must retire the fast path. */
+static void test_rotated_loop(void)
+{
+    uint8_t code[] = {
+        0x83, 0xc7, 2, 0x39, 0xfe, 0x74, 20,  /* add edi,2 / cmp esi,edi / je */
+        0x39, 0xd8, 0x73, 4,                  /* cmp eax,ebx / jae */
+        0xff, 0xc1, 0xff, 0xc3,               /* inc ecx / inc ebx */
+        0x83, 0xc0, 1, 0x39, 0xe8, 0x73, 0xea, /* add eax,1 / cmp eax,ebp / jae */
+        0x83, 0xc2, 1, 0xeb, 0xe5,            /* add edx,1 / jmp header */
+    };
+    enum { Header = 7, Limit = 240 };
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        for (unsigned split = 0; split < 2; ++split) {
+            uint64_t pc = split ? Code + Page - Header : Code;
+            uc_engine *uc;
+            uc_hook hook;
+            unsigned visits = 0;
+            OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+            OK(uc_mem_map(uc, Code, 2 * Page, UC_PROT_ALL));
+            code[2] = 2;
+            OK(uc_mem_write(uc, pc, code, sizeof(code)));
+            for (unsigned pass = 0; pass < 7; ++pass) {
+                uint32_t zero = 0, one = 1, threshold = 31, limit = Limit;
+                uint64_t until = pc + sizeof(code);
+                if (pass == 1) {
+                    code[2] = 4;
+                    OK(uc_mem_write(uc, pc + 2, code + 2, 1));
+                    OK(uc_ctl_remove_cache(uc, pc + 2, pc + 3));
+                } else if (pass == 2) {
+                    until = pc;
+                } else if (pass == 4) {
+                    until = pc + 3;
+                } else if (pass == 5) {
+                    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, count_header,
+                                   &visits, pc, pc));
+                } else if (pass == 6) {
+                    OK(uc_hook_del(uc, hook));
+                }
+                OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+                OK(uc_reg_write(uc, UC_X86_REG_EBX, &one));
+                OK(uc_reg_write(uc, UC_X86_REG_ECX, &zero));
+                OK(uc_reg_write(uc, UC_X86_REG_EDX, &zero));
+                OK(uc_reg_write(uc, UC_X86_REG_EDI, &zero));
+                OK(uc_reg_write(uc, UC_X86_REG_ESI, &limit));
+                OK(uc_reg_write(uc, UC_X86_REG_EBP, &threshold));
+                OK(uc_emu_start(uc, pc + Header, until, 0, 0));
+                unsigned n = pass == 2 || pass == 4 ? 1 : Limit / code[2];
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == n + 1);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) ==
+                           (n < threshold ? n : threshold - 1));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EDI, false) ==
+                           (pass == 2 ? 0 : n * code[2]));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == until);
+                TEST_CHECK(visits == (pass >= 5 ? Limit / 4 : 0));
+                uc_tb tb;
+                OK(uc_ctl_request_cache(uc, pc + Header, &tb));
+                TEST_CHECK(tb.size == 4 && tb.icount == 2);
+            }
+            OK(uc_close(uc));
+        }
+    }
+    const uint8_t filter[] = {
+        0x83, 0xc7, 4, 0x39, 0xfe, 0x74, 0x1d,
+        0x8b, 0x17, 0x39, 0xea, 0x73, 7,
+        0x89, 0xc8, 0xff, 0xc1, 0x89, 0x14, 0x83,
+        0x8b, 0x57, 1, 0x39, 0xea, 0x73, 0xe5,
+        0x89, 0xc8, 0xff, 0xc1, 0x89, 0x14, 0x83, 0xeb, 0xdc,
+    };
+    check_filter(filter, sizeof(filter), false, true);
+    check_filter(filter, sizeof(filter), true, true);
+}
+
 /* Walk a byte stream and update an independent table. The largest
  * legal index lands at the last word of the resident page. Moving the
  * table by one word must return to TCG before touching the next page. */
@@ -3343,6 +3424,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"descending_bounds", test_descending_bounds},
              {"conditional_carry", test_conditional_carry},
              {"conditional_output", test_conditional_output},
+             {"rotated_loop", test_rotated_loop},
              {"byte_table", test_byte_table},
              {"strided_loops", test_strided_loops},
              {"ascending_fault", test_ascending_fault},
