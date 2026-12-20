@@ -350,6 +350,7 @@ struct TranslationBlock {
     /* Extra source coverage for a guarded loop, in the same guest page.
      * Keep size/icount unchanged for callbacks and public TB queries. */
     uint16_t x86_loop_size;
+    uint16_t x86_loop_icount; /* Guest instructions per budgeted iteration. */
 #endif
 #define TB_JMP_RESET_OFFSET_INVALID 0xffff /* indicates no jump generated */
     uintptr_t jmp_target_arg[2];  /* target address or offset */

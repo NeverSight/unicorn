@@ -40,6 +40,7 @@ typedef struct X86ScalarLoop {
     unsigned body;
     unsigned select; /* index of a forward Jcc, or zero for a linear body */
     unsigned extent;
+    unsigned icount;
     unsigned used;
     unsigned written;
     unsigned vectors;

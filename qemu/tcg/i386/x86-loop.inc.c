@@ -312,7 +312,10 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         }
         counter_bias = available[assigned];
     }
+    /* The accounting IMUL uses a signed byte, including CALL and RET. */
+    QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS + 2 > INT8_MAX);
     tb->x86_loop_size = loop.extent;
+    tb->x86_loop_icount = counted ? loop.icount : 0;
     const X86ScalarInsn *latch = &loop.ops[loop.body];
     TCGReg count = regs[latch->dst];
     TCGType width = latch->wide ? TCG_TYPE_I64 : TCG_TYPE_I32;
@@ -493,7 +496,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         if (!loop.reads_counter) {
             tgen_arithr(s, w | ARITH_ADD, count, counter_bias);
         }
-        tcg_out_loop_account(s, latch, count, tb->icount);
+        tcg_out_loop_account(s, latch, count, tb->x86_loop_icount);
     } else if (!loop.reads_counter) {
         tgen_arithi(s, w | ARITH_ADD, count, 1, 0);
     }

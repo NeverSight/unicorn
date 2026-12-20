@@ -1870,6 +1870,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
  tb_overflow:
 #ifdef TARGET_I386
     tb->x86_loop_size = 0;
+    tb->x86_loop_icount = 0;
 #endif
     tcg_func_start(tcg_ctx);
 

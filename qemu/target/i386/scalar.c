@@ -1402,15 +1402,17 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
         return 0;
     }
     if (tb_cflags(tb) & CF_UC_COUNT) {
-        /* The complete linear body costs exactly tb->icount. Leave one
-         * instruction and the final iteration for the ordinary TB. */
+        /* Charge only whole iterations. Reserve one instruction and the
+         * final iteration for the ordinary TB, including partial calls. */
         X86CPU *cpu = X86_CPU(env_cpu(env));
         uc_engine *uc = env->uc;
-        if (uc->emu_counter >= uc->emu_count || cpu->loop_trips <= 1) {
+        if (!tb->x86_loop_icount || uc->emu_counter >= uc->emu_count ||
+            cpu->loop_trips <= 1) {
             return 0;
         }
         size_t left = uc->emu_count - uc->emu_counter;
-        uint64_t allowed = MIN((left - 1) / tb->icount, cpu->loop_trips - 1);
+        uint64_t allowed = MIN((left - 1) / tb->x86_loop_icount,
+                               cpu->loop_trips - 1);
         if (!allowed) {
             return 0;
         }
@@ -1734,7 +1736,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->select = 0;
     loop->access = 0;
     if (call) {
-        if ((tb_cflags(tb) & CF_UC_COUNT) || cpu->uc->active_hook_entries) {
+        if (cpu->uc->active_hook_entries) {
             return false;
         }
         n = scalar_loop_call(loop, n, code, available, code64, &span);
@@ -1754,6 +1756,9 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     if (tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - loop->extent) {
         return false;
     }
+    /* Each decoded operation costs one instruction. A balanced leaf
+     * also executes the CALL and RET omitted from the operation array. */
+    loop->icount = n + (call ? 2 : 0);
     loop->body = n - 2;
     loop->limit = NULL;
     loop->condition = branch->condition;
