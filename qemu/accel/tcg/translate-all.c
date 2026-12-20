@@ -1325,9 +1325,11 @@ void tcg_exec_init(struct uc_struct *uc, uint32_t tb_size)
     page_init(uc);
     tb_htable_init(uc);
     code_gen_alloc(uc, tb_size);
+#ifndef TARGET_I386
     tb_exec_unlock(uc);
     tcg_prologue_init(uc->tcg_ctx);
     tb_exec_lock(uc);
+#endif
     /* cpu_interrupt_handler is not used in uc1 */
     uc->l1_map = g_malloc0(sizeof(void *) * V_L1_MAX_SIZE);
     /* Invalidate / Cache TBs */

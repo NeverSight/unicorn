@@ -292,6 +292,20 @@ static void set_jmp_reset_offset(TCGContext *s, int which)
     assert(s->tb_jmp_reset_offset[which] == off);
 }
 
+/* The x86 scalar path can run without emitting host code. Either a
+ * normal TB or a native short prefix may be the first user of the
+ * reserved buffer. Initialize the frame, globals and region in order. */
+static inline void tcg_ensure_codegen(TCGContext *s)
+{
+#ifdef TARGET_I386
+    if (unlikely(!s->code_gen_prologue)) {
+        tcg_prologue_init(s);
+        CPU_GET_CLASS(s->uc->cpu)->tcg_initialize(s->uc);
+        tcg_region_init(s);
+    }
+#endif
+}
+
 #include "tcg-target.inc.c"
 
 /* compare a pointer @ptr and a tb_tc @s */
@@ -471,6 +485,9 @@ void tcg_region_reset_all(TCGContext *tcg_ctx)
     tcg_ctx->uc->last_tb = NULL;
     tcg_ctx->x86_last_code_byte = 0;
     memset(tcg_ctx->restore_cache, 0, sizeof(tcg_ctx->restore_cache));
+    if (!tcg_ctx->code_gen_prologue) {
+        return;
+    }
     tcg_ctx->region.current = 0;
     tcg_ctx->region.agg_size_full = 0;
 
@@ -558,7 +575,6 @@ void tcg_region_init(TCGContext *tcg_ctx)
         (void)qemu_mprotect_none(end, page_size);
     }
 
-    tcg_ctx->tree = g_tree_new_full(tb_tc_cmp, NULL, NULL, NULL);
     // Unicorn: Though this code is taken from CONFIG_USER_ONLY, it is crucial or
     //          tcg_ctx->region.current is 0 and we will miss a tb_flush when the
     //          buffer gets full.
@@ -739,14 +755,18 @@ void uc_del_inline_hook(uc_engine *uc, struct hook *hk)
 
 void tcg_context_init(TCGContext *s)
 {
+    memset(s, 0, sizeof(*s));
+    /* Even scalar-only engines can query or invalidate cached blocks. */
+    s->tree = g_tree_new_full(tb_tc_cmp, NULL, NULL, NULL);
+}
+
+static void tcg_init_codegen(TCGContext *s)
+{
     int op, total_args, n, i;
     TCGOpDef *def;
     TCGArgConstraint *args_ct;
     int *sorted_args;
     TCGTemp *ts;
-
-    memset(s, 0, sizeof(*s));
-    s->nb_globals = 0;
 
     // copy original tcg_op_defs_org for private usage
     s->tcg_op_defs = g_malloc0(sizeof(tcg_op_defs_org));
@@ -811,6 +831,7 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
     TranslationBlock *tb;
     void *next;
 
+    tcg_ensure_codegen(s);
  retry:
     tb = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, align);
     next = (void *)ROUND_UP((uintptr_t)(tb + 1), align);
@@ -832,6 +853,7 @@ void tcg_prologue_init(TCGContext *s)
     size_t prologue_size, total_size;
     void *buf0, *buf1;
 
+    tcg_init_codegen(s);
     /* Put the prologue at the beginning of code_gen_buffer.  */
     buf0 = s->code_gen_buffer;
     total_size = s->code_gen_buffer_size;

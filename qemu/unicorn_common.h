@@ -109,10 +109,11 @@ static void release_common(void *t)
     cpu_breakpoint_remove_all(CPU(s->uc->cpu), BP_CPU);
 
     // Clean TCG.
-    TCGOpDef* def = s->tcg_op_defs;
-    g_free(def->args_ct);
-    g_free(def->sorted_args);
-    g_free(s->tcg_op_defs);
+    if (s->tcg_op_defs) {
+        g_free(s->tcg_op_defs->args_ct);
+        g_free(s->tcg_op_defs->sorted_args);
+        g_free(s->tcg_op_defs);
+    }
 
     for (po = s->pool_first; po; po = to) {
         to = po->next;
@@ -123,10 +124,10 @@ static void release_common(void *t)
         g_hash_table_destroy(s->custom_helper_infos);
     }
     g_free(s->indirect_reg_alloc_order);
-    /* qemu/tcg/tcg/c:4018: img = g_malloc(img_size); */
-    g_free((void *)(s->one_entry->symfile_addr));
-    g_free(s->one_entry);
-    /* qemu/tcg/tcg/c:574: tcg_ctx->tree = g_tree_new(tb_tc_cmp); */
+    if (s->one_entry) {
+        g_free((void *)s->one_entry->symfile_addr);
+        g_free(s->one_entry);
+    }
     g_tree_destroy(s->tree);
 
     // these function is not available outside qemu

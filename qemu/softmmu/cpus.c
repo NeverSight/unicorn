@@ -169,7 +169,9 @@ static void qemu_tcg_init_vcpu(CPUState *cpu)
      * (2) qemu_tcg_mttcg_enabled() works now (TCG init code runs before the
      *     -accel flag is processed, so the check doesn't work then).
      */
-    tcg_region_init(cpu->uc->tcg_ctx);
+    if (cpu->uc->tcg_ctx->code_gen_prologue) {
+        tcg_region_init(cpu->uc->tcg_ctx);
+    }
 
     cpu->created = true;
 }

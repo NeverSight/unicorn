@@ -18,9 +18,8 @@ X86ShortEntry x86_compile_short(CPUState *cpu, const X86ShortBlock *block,
     TCGReg regs[CPU_NB_REGS];
     unsigned assigned = 0;
     unsigned slot = block - X86_CPU(cpu)->short_blocks;
-    uint8_t *begin = (uint8_t *)s->code_gen_prologue -
-                     (X86_SHORT_CACHE_SIZE - slot) * X86_SHORT_SLOT_BYTES;
-    tcg_insn_unit *saved = s->code_ptr;
+    uint8_t *begin;
+    tcg_insn_unit *saved;
 
     /* One instruction per operation, two transfers per register,
      * three lazy flag stores, argument setup and return. No labels,
@@ -30,6 +29,10 @@ X86ShortEntry x86_compile_short(CPUState *cpu, const X86ShortBlock *block,
     if (ctpop32(plan->used) > ARRAY_SIZE(available)) {
         return NULL;
     }
+    tcg_ensure_codegen(s);
+    begin = (uint8_t *)s->code_gen_prologue -
+            (X86_SHORT_CACHE_SIZE - slot) * X86_SHORT_SLOT_BYTES;
+    saved = s->code_ptr;
     s->code_ptr = begin;
     tcg_out32(s, 0xfa1e0ff3); /* ENDBR64 */
     if (block->access) {
