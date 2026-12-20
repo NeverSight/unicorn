@@ -210,7 +210,7 @@ static void test_uc_ctl_first_translation(void)
 {
     const uint8_t code[] = {
         0x83, 0xc0, 42,           /* add eax,42 */
-        0x0f, 0xc8,               /* bswap eax */
+        0x2e, 0x0f, 0xc8,         /* prefixed bswap eax via TCG */
         0xeb, 1, 0xcc             /* jmp over int3 */
     };
     const uint64_t start = 0x10000;
@@ -237,7 +237,7 @@ static void test_uc_ctl_first_translation(void)
                 uc_tb tb;
                 OK(uc_ctl_request_cache(uc, start + 3, &tb));
                 TEST_CHECK(tb.pc == start + 3 && tb.icount == 2 &&
-                           tb.size == 4);
+                           tb.size == 5);
             }
             for (unsigned i = 0; i < 2; ++i) {
                 OK(uc_emu_start(uc, start + 3, start + sizeof(code), 0, 0));

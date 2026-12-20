@@ -353,6 +353,57 @@ static void test_traced_matrix(void)
     differential(true, false, true);
 }
 
+/* Cover every embedded GPR number with and without REX.W. A 32-bit
+ * BSWAP in long mode clears the upper half, including for R8D..R15D.
+ * The second instruction makes the same code eligible for a short prefix. */
+static void test_bswap(void)
+{
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        bool long_mode = mode != 0, wide = mode == 2;
+        unsigned nr = long_mode ? RegisterCount : RegisterCount / 2;
+        const int *regs = long_mode ? regs64 : regs32;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, long_mode ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        for (unsigned r = 0; r < nr; ++r) {
+            uint8_t code[8];
+            unsigned n = 0;
+            if (wide || r >= 8) {
+                code[n++] = 0x40 | (wide ? 8 : 0) | (r >> 3);
+            }
+            code[n++] = 0x0f;
+            code[n++] = 0xc8 + (r & 7);
+            unsigned one = n;
+            if (long_mode) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x89;
+            code[n++] = 0xc0; /* mov (r/e)ax,(r/e)ax */
+            OK(uc_mem_write(uc, Code, code, n));
+            for (unsigned run = 0; run < 21; ++run) {
+                uint64_t v = UINT64_C(0x0123456789abcdef);
+                uint32_t low = v, flags = 0x8d7;
+                uint64_t expected = wide ? UINT64_C(0xefcdab8967452301)
+                                         : UINT64_C(0xefcdab89);
+                if (long_mode) {
+                    OK(uc_reg_write(uc, regs[r], &v));
+                } else {
+                    OK(uc_reg_write(uc, regs[r], &low));
+                }
+                OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+                OK(uc_emu_start(uc, Code, Code + n, 0, run == 0));
+                TEST_CHECK(read_reg(uc, regs[r], long_mode) == expected);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                           Code + (run ? n : one));
+                TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5)
+                           == 0x8d5);
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_scalar32(void)
 {
     differential(false, false, false);
@@ -3052,6 +3103,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"observed_forward_branches", test_observed_forward_branches},
              {"traced_matrix", test_traced_matrix},
              {"virtual_steps", test_virtual_steps},
+             {"bswap", test_bswap},
              {"scalar32", test_scalar32},
              {"scalar64", test_scalar64},
              {"loops32", test_loops32},
