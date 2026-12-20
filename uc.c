@@ -503,10 +503,8 @@ uc_err uc_close(uc_engine *uc)
         return UC_ERR_OK;
     }
 
-    // Flush all translation buffers or we leak memory allocated by MMU
-    uc->tb_flush(uc);
-
-    // Cleanup internally.
+    /* Release owns the live TB tables, code pages and SMC bitmaps.
+     * Flushing here would reset and resize them just before freeing. */
     if (uc->release) {
         uc->release(uc->tcg_ctx);
     }

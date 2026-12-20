@@ -1369,55 +1369,42 @@ static inline void invalidate_page_bitmap(PageDesc *p)
     p->code_write_count = 0;
 }
 
-static void tb_clean_internal(void **p, int x)
+/* At final release there are no more lookups. Only the SMC bitmaps
+ * have separate ownership within a leaf. Free them as we walk the
+ * radix tree, without first clearing every descriptor for reuse. */
+static void tb_free_pages(void *node, int level)
 {
     int i;
-    void **q;
 
-    if (x <= 1) {
-        for (i = 0; i < V_L2_SIZE; i++) {
-            q = p[i];
-            if (q) {
-                g_free(q);
+    if (level == 0) {
+        PageDesc *pages = node;
+        for (i = 0; i < V_L2_SIZE; ++i) {
+            if (pages[i].code_bitmap) {
+                g_free(pages[i].code_bitmap);
             }
         }
-        g_free(p);
     } else {
-        for (i = 0; i < V_L2_SIZE; i++) {
-            q = p[i];
-            if (q) {
-                tb_clean_internal(q, x - 1);
+        void **children = node;
+        for (i = 0; i < V_L2_SIZE; ++i) {
+            if (children[i]) {
+                tb_free_pages(children[i], level - 1);
             }
         }
-        g_free(p);
     }
+    g_free(node);
 }
 
 void tb_cleanup(struct uc_struct *uc)
 {
-    int i, x;
-    void **p;
+    int i;
 
-    if (uc) {
-        if (uc->l1_map) {
-            x = uc->v_l2_levels;
-            if (x <= 0) {
-                for (i = 0; i < uc->v_l1_size; i++) {
-                    p = uc->l1_map[i];
-                    if (p) {
-                        g_free(p);
-                        uc->l1_map[i] = NULL;
-                    }
-                }
-            } else {
-                for (i = 0; i < uc->v_l1_size; i++) {
-                    p = uc->l1_map[i];
-                    if (p) {
-                        tb_clean_internal(p, x);
-                        uc->l1_map[i] = NULL;
-                    }
-                }
-            }
+    if (!uc->l1_map) {
+        return;
+    }
+    for (i = 0; i < uc->v_l1_size; ++i) {
+        if (uc->l1_map[i]) {
+            tb_free_pages(uc->l1_map[i], uc->v_l2_levels);
+            uc->l1_map[i] = NULL;
         }
     }
 }
