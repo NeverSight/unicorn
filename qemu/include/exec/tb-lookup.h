@@ -55,7 +55,7 @@ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
     if (tb == NULL) {
         return NULL;
     }
-    cpu->tb_jmp_cache[hash] = tb;
+    cpu_tb_jmp_cache_set(cpu, hash, tb);
     return tb;
 }
 

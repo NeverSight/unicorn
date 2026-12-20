@@ -1300,14 +1300,14 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
                    (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cflags))) {
 
         tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
-        cpu->tb_jmp_cache[hash] = tb;
+        cpu_tb_jmp_cache_set(cpu, hash, tb);
 
         if (tb == NULL) {
             mmap_lock();
             tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
             mmap_unlock();
             /* We add the TB in the virtual pc hash table for the fast lookup */
-            cpu->tb_jmp_cache[hash] = tb;
+            cpu_tb_jmp_cache_set(cpu, hash, tb);
         }
     }
 
@@ -2294,10 +2294,13 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
 
 static void tb_jmp_cache_clear_page(CPUState *cpu, target_ulong page_addr)
 {
-    unsigned int i, i0 = tb_jmp_cache_hash_page(cpu->uc, page_addr);
+    unsigned base = tb_jmp_cache_hash_page(cpu->uc, page_addr);
+    unsigned group = base >> TB_JMP_PAGE_BITS;
+    uint64_t bit = UINT64_C(1) << group;
 
-    for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
-        cpu->tb_jmp_cache[i0 + i] = NULL;
+    if (cpu->tb_jmp_groups & bit) {
+        cpu_tb_jmp_cache_clear_group(cpu, group);
+        cpu->tb_jmp_groups &= ~bit;
     }
 }
 

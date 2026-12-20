@@ -1,5 +1,6 @@
 /*
  * QEMU CPU model
+ * Modified by NeverD contributors, 2026-12-19: track populated jump-cache groups.
  *
  * Copyright (c) 2012 SUSE LINUX Products GmbH
  *
@@ -172,6 +173,8 @@ struct CPUWatchpoint {
 
 #define TB_JMP_CACHE_BITS 12
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+#define TB_JMP_PAGE_BITS (TB_JMP_CACHE_BITS / 2)
+#define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
 
 /* work queue */
 
@@ -282,7 +285,9 @@ struct CPUState {
     void *env_ptr; /* CPUArchState */
     IcountDecr *icount_decr_ptr;
 
-    /* Accessed in parallel; all accesses must be atomic */
+    /* A Unicorn CPU owns its jump cache. Only the execution thread
+     * populates or retires targets, including during nested emulation. */
+    uint64_t tb_jmp_groups;
     struct TranslationBlock *tb_jmp_cache[TB_JMP_CACHE_SIZE];
 
     QTAILQ_ENTRY(CPUState) node;
@@ -325,13 +330,30 @@ struct CPUState {
 #define CPU_CLASS(class) ((CPUClass *)class)
 #define CPU_GET_CLASS(obj) (((CPUState *)obj)->cc)
 
+/* Mark groups on fills only. The hot lookup remains a single indexed
+ * load and invalidating a single TB can leave a conservative group bit. */
+static inline void cpu_tb_jmp_cache_set(CPUState *cpu, unsigned hash,
+                                         struct TranslationBlock *tb)
+{
+    QEMU_BUILD_BUG_ON(TB_JMP_CACHE_SIZE / TB_JMP_PAGE_SIZE > 64);
+    cpu->tb_jmp_groups |= UINT64_C(1) << (hash >> TB_JMP_PAGE_BITS);
+    cpu->tb_jmp_cache[hash] = tb;
+}
+
+static inline void cpu_tb_jmp_cache_clear_group(CPUState *cpu, unsigned group)
+{
+    memset(&cpu->tb_jmp_cache[group * TB_JMP_PAGE_SIZE], 0,
+           TB_JMP_PAGE_SIZE * sizeof(cpu->tb_jmp_cache[0]));
+}
+
 static inline void cpu_tb_jmp_cache_clear(CPUState *cpu)
 {
-    unsigned int i;
-
-    for (i = 0; i < TB_JMP_CACHE_SIZE; i++) {
-        cpu->tb_jmp_cache[i] = NULL;
+    uint64_t groups = cpu->tb_jmp_groups;
+    while (groups) {
+        cpu_tb_jmp_cache_clear_group(cpu, ctz64(groups));
+        groups &= groups - 1;
     }
+    cpu->tb_jmp_groups = 0;
 }
 
 /**
