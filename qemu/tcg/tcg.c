@@ -769,7 +769,11 @@ void uc_del_inline_hook(uc_engine *uc, struct hook *hk)
 
 void tcg_context_init(TCGContext *s)
 {
-    memset(s, 0, sizeof(*s));
+    /* tcg_temp_alloc clears every global and temporary before its
+     * first use. Avoid touching the entire temporary array here. */
+    size_t end = offsetof(TCGContext, temps) + sizeof(s->temps);
+    memset(s, 0, offsetof(TCGContext, temps));
+    memset((char *)s + end, 0, sizeof(*s) - end);
     /* Even scalar-only engines can query or invalidate cached blocks. */
     s->tree = g_tree_new_full(tb_tc_cmp, NULL, NULL, NULL);
 }
