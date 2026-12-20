@@ -558,8 +558,23 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
     return true;
 }
 
+static inline bool scalar_flat_memory(CPUState *cpu, CPUX86State *env)
+{
+    return !(env->cr[0] & CR0_PG_MASK) &&
+           cpu->cc->tlb_fill == cpu->cc->tlb_fill_cpu;
+}
+
+static inline bool scalar_register_op(const X86ScalarInsn *op)
+{
+    return op->op == SC_MOV || op->op == SC_LEA ||
+           (op->op >= SC_ADD && op->op <= SC_ROR);
+}
+
+/* A register-only step needs just the current executable translation.
+ * The caller checks its exact fetch tag and instruction bytes. Keep data
+ * accesses and control transfers behind the full flat-memory guard. */
 static inline QEMU_ALWAYS_INLINE bool
-scalar_mode(CPUState *cpu, CPUX86State *env, bool code64)
+scalar_cpu_mode(CPUState *cpu, CPUX86State *env, bool code64)
 {
     const uint32_t forbidden = HF_INHIBIT_IRQ_MASK | HF_GUEST_MASK |
                                HF_MPX_EN_MASK | HF_MPX_IU_MASK | HF_SMM_MASK;
@@ -569,10 +584,14 @@ scalar_mode(CPUState *cpu, CPUX86State *env, bool code64)
            code64 == (cpu->uc->mode == UC_MODE_64) &&
            !(env->hflags2 & HF2_NPT_MASK) &&
            !(env->eflags & (TF_MASK | RF_MASK | VM_MASK | AC_MASK)) &&
-           !(env->cr[0] & CR0_PG_MASK) && !segment_bases &&
-           !cpu->singlestep_enabled && QTAILQ_EMPTY(&cpu->breakpoints) &&
-           QTAILQ_EMPTY(&cpu->watchpoints) &&
-           cpu->cc->tlb_fill == cpu->cc->tlb_fill_cpu;
+           !segment_bases && !cpu->singlestep_enabled &&
+           QTAILQ_EMPTY(&cpu->breakpoints) && QTAILQ_EMPTY(&cpu->watchpoints);
+}
+
+static inline QEMU_ALWAYS_INLINE bool
+scalar_mode(CPUState *cpu, CPUX86State *env, bool code64)
+{
+    return scalar_cpu_mode(cpu, env, code64) && scalar_flat_memory(cpu, env);
 }
 
 /* Read a second page only when the first page ends mid-instruction.
@@ -906,11 +925,14 @@ scalar_decode_step(CPUState *cpu, target_ulong pc, const uint8_t *code,
 {
     X86StepEntry *entry =
         &X86_CPU(cpu)->step_cache[pc & (X86_STEP_CACHE_SIZE - 1)];
-    uint64_t bytes = available >= sizeof(bytes) ? ldq_le_p(code) : 0;
-    if (likely(entry->length && available >= sizeof(bytes) &&
-               entry->bytes == bytes && entry->code64 == code64)) {
-        *size = entry->length;
-        return &entry->insn;
+    uint64_t bytes = 0;
+    if (likely(available >= sizeof(bytes))) {
+        bytes = ldq_le_p(code);
+        if (likely(entry->bytes == bytes && entry->code64 == code64 &&
+                   entry->length)) {
+            *size = entry->length;
+            return &entry->insn;
+        }
     }
     *size = x86_decode_scalar(code, available, code64, decoded);
     if (*size <= 0) {
@@ -941,13 +963,14 @@ bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
     target_ulong next;
     int size;
 
+    bool flat = scalar_flat_memory(cpu, env);
     if (cpu->stopped || cpu->halted || cpu->interrupt_request ||
         cpu->exit_request || cpu->cflags_next_tb != -1 || uc->exit_request ||
         uc->hooks_count[UC_HOOK_EDGE_GENERATED_IDX] ||
         uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] ||
         uc->hooks_count[UC_HOOK_TLB_FILL_IDX] ||
         uc->hooks_count[UC_HOOK_MEM_FETCH_IDX] ||
-        !scalar_mode(cpu, env, code64) || pc == until) {
+        !scalar_cpu_mode(cpu, env, code64) || pc == until) {
         return false;
     }
     code = scalar_cached_code(env, pc, cpu_mmu_index(env, true));
@@ -955,7 +978,8 @@ bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
         return false;
     }
     op = scalar_decode_step(cpu, pc, code, available, code64, &decoded, &size);
-    if (!op || op->op > SC_JCC) {
+    if (!op || op->op > SC_JCC ||
+        (unlikely(!flat) && !scalar_register_op(op))) {
         return false;
     }
     next = pc + size;
@@ -979,7 +1003,7 @@ bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
     uc->scalar_entry = false;
     uc->skip_sync_pc_on_exit = false;
     env->eip = pc;
-    x86_cpu_exec_enter(cpu);
+    x86_prepare_exec_flags(env);
     tb_exec_lock(uc);
     if (uc->hooks_count[UC_HOOK_BLOCK_IDX]) {
         uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, pc, size);
@@ -1178,8 +1202,7 @@ static bool scalar_prepare_short(X86ShortBlock *block, const uint8_t *code,
             }
             block->memory_index = count - 1;
             block->access |= access;
-        } else if (!(op->op == SC_MOV || op->op == SC_LEA ||
-                     (op->op >= SC_ADD && op->op <= SC_ROR))) {
+        } else if (!scalar_register_op(op)) {
             return false;
         }
         if (scalar_writes_register(op)) {
@@ -1285,9 +1308,11 @@ bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, bool step)
                   until - pc > available || (!code64 && until > UINT32_MAX))) {
         return false;
     }
+    bool flat = scalar_flat_memory(cpu, env);
     if (cpu->stopped || cpu->halted || cpu->interrupt_request ||
         cpu->exit_request || cpu->cflags_next_tb != -1 || uc->stop_request ||
-        uc->exit_request || !scalar_mode(cpu, env, code64)) {
+        uc->exit_request || !scalar_cpu_mode(cpu, env, code64) ||
+        (!step && !flat)) {
         return false;
     }
     if (pc == until) {
@@ -1310,7 +1335,7 @@ bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, bool step)
         return scalar_short(cpu, code, until - pc, code64, until, block);
     }
     insn = scalar_decode_step(cpu, pc, code, available, code64, &decoded, &size);
-    if (!insn) {
+    if (!insn || (unlikely(!flat) && !scalar_register_op(insn))) {
         return false;
     }
     next = pc + size;
@@ -1836,7 +1861,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             if (op->indexed) {
                 loop->used |= 1u << op->index;
             }
-        } else if (op->op == SC_MOV || (op->op >= SC_ADD && op->op <= SC_ROR)) {
+        } else if (scalar_register_op(op)) {
             if (op->op == SC_IMUL || (!op->immediate && op->op < SC_INC)) {
                 loop->used |= 1u << op->src;
             }

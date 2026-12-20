@@ -2553,6 +2553,14 @@ void x86_cpu_get_memory_mapping(CPUState *cpu, MemoryMappingList *list);
 hwaddr x86_cpu_get_phys_page_attrs_debug(CPUState *cpu, vaddr addr,
                                          MemTxAttrs *attrs);
 
+static inline void x86_prepare_exec_flags(CPUX86State *env)
+{
+    /* Reset and register writes initialize both DF and the lazy CCs.
+     * A context saved in a callback can have a newer direction in env->df
+     * than in the packed flags. Keep both live across re-entry. */
+    env->eflags &= ~(DF_MASK | CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+}
+
 void x86_cpu_exec_enter(CPUState *cpu);
 
 int cpu_x86_support_mca_broadcast(CPUX86State *env);

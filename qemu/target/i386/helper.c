@@ -418,13 +418,7 @@ void do_cpu_sipi(X86CPU *cpu)
 
 void x86_cpu_exec_enter(CPUState *cs)
 {
-    X86CPU *cpu = X86_CPU(cs);
-    CPUX86State *env = &cpu->env;
-
-    /* Reset and register writes initialize both DF and the lazy CCs.
-     * A context saved in a callback can have a newer direction in env->df
-     * than in the packed flags. Keep both live across re-entry. */
-    env->eflags &= ~(DF_MASK | CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+    x86_prepare_exec_flags(&X86_CPU(cs)->env);
 }
 
 uint8_t x86_ldub_phys(CPUState *cs, hwaddr addr)
