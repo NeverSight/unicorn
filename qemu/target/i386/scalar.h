@@ -47,8 +47,10 @@ typedef struct X86StepEntry {
     bool code64;
 } X86StepEntry;
 
-/* One straight-line block per CPU, outside the architectural snapshot.
+/* Direct-mapped per-CPU cache outside the architectural snapshot.
  * Revalidate the entire code range before any register update. */
+#define X86_SHORT_CACHE_BITS 3
+#define X86_SHORT_CACHE_SIZE (1u << X86_SHORT_CACHE_BITS)
 #define X86_SHORT_MAX_BYTES 64
 #define X86_SHORT_MAX_INSNS 12
 typedef struct X86ShortBlock {

@@ -1184,15 +1184,27 @@ static bool scalar_prepare_short(X86ShortBlock *block, const uint8_t *code,
     return true;
 }
 
+static inline bool scalar_bytes_equal(const uint8_t *a, const uint8_t *b,
+                                      unsigned length)
+{
+    /* Compare overlapping ends without loading beyond a page boundary. */
+    if (length >= sizeof(uint64_t) && length <= 2 * sizeof(uint64_t)) {
+        unsigned tail = length - sizeof(uint64_t);
+        return ldq_he_p(a) == ldq_he_p(b) &&
+               ldq_he_p(a + tail) == ldq_he_p(b + tail);
+    }
+    return !memcmp(a, b, length);
+}
+
 static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
                                        unsigned length, bool code64,
-                                       target_ulong until)
+                                       target_ulong until,
+                                       X86ShortBlock *block)
 {
     CPUX86State *env = cpu->env_ptr;
-    X86ShortBlock *block = &X86_CPU(cpu)->short_block;
 
     if (block->length != length || block->code64 != code64 ||
-        memcmp(block->bytes, code, length)) {
+        !scalar_bytes_equal(block->bytes, code, length)) {
         if (!scalar_prepare_short(block, code, length, code64)) {
             return false;
         }
@@ -1265,7 +1277,15 @@ bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, bool step)
         return false;
     }
     if (!step) {
-        return scalar_short(cpu, code, until - pc, code64, until);
+        /* Fold page numbers and aligned offsets into the slot. Only an
+         * exact byte match in the current code mode authorizes a hit. */
+        uint32_t addr = pc;
+        uint32_t key = addr ^ (addr >> X86_SHORT_CACHE_BITS) ^
+                       (addr >> (TARGET_PAGE_BITS / 2)) ^
+                       (addr >> TARGET_PAGE_BITS);
+        X86ShortBlock *block =
+            &X86_CPU(cpu)->short_blocks[key & (X86_SHORT_CACHE_SIZE - 1)];
+        return scalar_short(cpu, code, until - pc, code64, until, block);
     }
     insn = scalar_decode_step(cpu, pc, code, available, code64, &decoded, &size);
     if (!insn) {

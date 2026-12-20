@@ -2423,7 +2423,7 @@ struct X86CPU {
     CPUNegativeOffsetState neg;
     CPUX86State env;
     X86StepEntry step_cache[X86_STEP_CACHE_SIZE];
-    X86ShortBlock short_block;
+    X86ShortBlock short_blocks[X86_SHORT_CACHE_SIZE];
     /* Guest bounds for one guarded prefix. No host mappings are retained. */
     target_ulong loop_window_start;
     target_ulong loop_window_limit;

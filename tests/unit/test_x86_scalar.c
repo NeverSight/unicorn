@@ -676,6 +676,50 @@ static void test_resident_programs(void)
     OK(uc_close(uc));
 }
 
+/* Revisit more page-aligned sites than the small decoded cache holds.
+ * Keep a common instruction prefix and suffix and modify only the middle.
+ * End at a page boundary so no byte comparison can use the next page. */
+static void test_resident_sites(void)
+{
+    enum { Sites = 17 };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Sites * Page, UC_PROT_ALL));
+        for (unsigned n = 0; n < 9; ++n) {
+            uint8_t code[] = {
+                0xb8, 7, 0, 0, 0,           /* mov eax,7 */
+                0x83, 0xc0, 1,              /* add eax,imm8 */
+                0xff, 0xc0, 0xff, 0xc0,     /* inc eax */
+                0xff, 0xc0, 0xff, 0xc0,
+                0xff, 0xc0, 0xff, 0xc0,
+                0xff, 0xc0, 0xff, 0xc0,
+            };
+            unsigned length = 8 + 2 * n;
+            for (unsigned i = 0; i < Sites; ++i) {
+                uint64_t end = Code + (i + 1) * Page;
+                code[7] = i + 1;
+                OK(uc_mem_write(uc, end - length, code, length));
+            }
+            for (unsigned pass = 0; pass < 4; ++pass) {
+                for (unsigned i = 0; i < Sites; ++i) {
+                    uint64_t end = Code + (i + 1) * Page;
+                    uint8_t imm = i + (pass < 2 ? 1 : 41);
+                    if (pass == 2) {
+                        OK(uc_mem_write(uc, end - length + 7, &imm, 1));
+                    }
+                    OK(uc_emu_start(uc, end - length, end, 0, 0));
+                    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                               7 + imm + n);
+                    TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == end);
+                }
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_resident_ram(void)
 {
     /* inc edx / mov eax,[rdi] / add eax,edx / mov [rdi],eax. A failed
@@ -2204,6 +2248,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"stepping_permissions", test_stepping_permissions},
              {"step_code_changes", test_step_code_changes},
              {"resident_programs", test_resident_programs},
+             {"resident_sites", test_resident_sites},
              {"resident_flags", test_resident_flags},
              {"resident_ram", test_resident_ram},
              {"gpr_views", test_gpr_views},
