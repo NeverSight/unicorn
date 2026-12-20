@@ -559,6 +559,93 @@ static void test_access_state_after_flush(void)
     OK(uc_close(uc));
 }
 
+/* Host edits can span adjacent regions, including protected RAM.
+ * Require the whole range to be mapped before copying any bytes. */
+static void test_host_edit_ranges(void)
+{
+    const uint8_t store[] = {0x2e, 0x89, 0x07}; /* mov cs:[rdi],eax */
+    const uint8_t a[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const uint8_t b[] = {9, 8, 7, 6, 5, 4, 3, 2};
+    uint8_t storage[Page] = {0};
+    uint8_t copy[sizeof(a)] = {0};
+    uint64_t start = Data + Page - 4;
+    uc_engine *uc;
+    uc_context *snapshot;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_READ | UC_PROT_EXEC));
+    OK(uc_mem_write(uc, Code, store, sizeof(store)));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+    OK(uc_mem_write(uc, start, a, 4));
+    uc_assert_err(UC_ERR_WRITE_UNMAPPED, uc_mem_write(uc, start, b, sizeof(b)));
+    uc_assert_err(UC_ERR_READ_UNMAPPED,
+                  uc_mem_read(uc, start, copy, sizeof(copy)));
+    TEST_CHECK(copy[0] == 0);
+    OK(uc_mem_read(uc, start, copy, 4));
+    TEST_CHECK(!memcmp(copy, a, 4));
+
+    OK(uc_mem_map_ptr(uc, Data + Page, Page, UC_PROT_NONE, storage));
+    OK(uc_mem_write(uc, start, a, sizeof(a)));
+    TEST_CHECK(!memcmp(storage, a + 4, 4));
+    OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY));
+    OK(uc_context_alloc(uc, &snapshot));
+    OK(uc_context_save(uc, snapshot));
+    OK(uc_mem_write(uc, start, b, sizeof(b)));
+    OK(uc_mem_read(uc, start, copy, sizeof(copy)));
+    TEST_CHECK(!memcmp(copy, b, sizeof(copy)));
+    TEST_CHECK(!memcmp(storage, a + 4, 4));
+    OK(uc_context_restore(uc, snapshot));
+    OK(uc_mem_read(uc, start, copy, sizeof(copy)));
+    TEST_CHECK(!memcmp(copy, a, sizeof(copy)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &start));
+    uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(uc, Code, Code + 3, 0, 0));
+    OK(uc_context_free(snapshot));
+    OK(uc_close(uc));
+}
+
+/* Removing execute permission lets the guest write without a code
+ * trap. Restoring execute must never expose a stale translation. */
+static void test_executable_transition(void)
+{
+    const uint8_t code[] = {0x2e, 0xb8, 1, 0, 0, 0, 0xeb, 1, 0xcc};
+    const uint8_t store[] = {0x2e, 0x89, 0x07};
+    const unsigned rx = UC_PROT_READ | UC_PROT_EXEC;
+    uc_engine *uc;
+    uint64_t ptr = Code + 2;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, rx));
+    OK(uc_mem_map(uc, Data, Page, rx));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_mem_write(uc, Data, store, sizeof(store)));
+    for (uint32_t i = 1; i <= 4; ++i) {
+        uint32_t value = 0;
+        uint8_t next = i + 1;
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+        TEST_CHECK(value == i);
+        TEST_MSG("edit=%u result=%u", i, value);
+        if (i == 4) {
+            break;
+        }
+        value = next;
+        if (i == 1) {
+            OK(uc_mem_write(uc, ptr, &next, 1));
+        } else {
+            OK(uc_mem_protect(uc, Code, Page, UC_PROT_READ | UC_PROT_WRITE));
+            if (i == 2) {
+                OK(uc_mem_write(uc, ptr, &next, 1));
+            } else {
+                OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+                OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
+                OK(uc_emu_start(uc, Data, Data + sizeof(store), 0, 0));
+            }
+            OK(uc_mem_protect(uc, Code, Page, rx));
+        }
+    }
+    OK(uc_close(uc));
+}
+
 static uint64_t read_device(uc_engine *uc, uint64_t offset, unsigned size,
                             void *opaque)
 {
@@ -676,6 +763,8 @@ static void test_single_range_bounds(void)
 
 TEST_LIST = {{"single_range_bounds", test_single_range_bounds},
              {"sparse_region_growth", test_sparse_region_growth},
+             {"host_edit_ranges", test_host_edit_ranges},
+             {"executable_transition", test_executable_transition},
              {"access_state_after_flush", test_access_state_after_flush},
              {"first_translation", test_first_translation},
              {"mixed_ram_offsets", test_mixed_ram_offsets},
