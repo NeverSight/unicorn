@@ -1554,6 +1554,67 @@ static uint32_t read_word(uc_engine *uc, uint64_t addr)
     return LEINT32(value);
 }
 
+/* A forward Jcc skips a comparison and its dependent ADC or SBB. Use a
+ * different page halfway through the stream. Compare both complete and
+ * partial executions with a block observer forcing ordinary translation. */
+static void test_conditional_carry(void)
+{
+    const int check[] = {UC_X86_REG_EAX, UC_X86_REG_EDX, UC_X86_REG_EDI,
+                         UC_X86_REG_EIP, UC_X86_REG_EFLAGS};
+    uint8_t data[2 * Page];
+    uint32_t state = 0x12435768;
+    for (unsigned i = 0; i < sizeof(data); ++i) {
+        data[i] = next_value(&state) >> 24;
+    }
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        uc_engine *cpu[2];
+        uc_hook hook;
+        for (unsigned j = 0; j < 2; ++j) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32, &cpu[j]));
+            OK(uc_mem_map(cpu[j], Code, Page, UC_PROT_ALL));
+            OK(uc_mem_map(cpu[j], Data, sizeof(data), UC_PROT_READ));
+            OK(uc_mem_write(cpu[j], Data, data, sizeof(data)));
+        }
+        OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+        for (unsigned cond = 0; cond < 16; ++cond) {
+            for (unsigned sub = 0; sub < 2; ++sub) {
+                uint8_t code[] = {
+                    0x8b, 0x57, 4,                 /* mov edx,[edi+4] */
+                    0x39, 0x17, 0x70 + cond, 6,    /* cmp [edi],edx / jcc */
+                    0x39, 0x57, 8,                 /* cmp [edi+8],edx */
+                    0x83, sub ? 0xd8 : 0xd0,       /* sbb/adc eax,imm8 */
+                    cond & 1 ? 0xff : 0,
+                    0x83, 0xc7, 4, 0x39, 0xf7,     /* add edi,4 / cmp edi,esi */
+                    0x75, 0xec,                    /* jne start */
+                };
+                for (unsigned partial = 0; partial < 2; ++partial) {
+                    uint32_t ptr = Data + Page - 68, end = ptr + 4 * 173;
+                    uint32_t seed = next_value(&state);
+                    unsigned budget = partial ? 351 + cond : 0;
+                    for (unsigned j = 0; j < 2; ++j) {
+                        OK(uc_mem_write(cpu[j], Code, code, sizeof(code)));
+                        OK(uc_reg_write(cpu[j], UC_X86_REG_EDI, &ptr));
+                        OK(uc_reg_write(cpu[j], UC_X86_REG_ESI, &end));
+                        OK(uc_reg_write(cpu[j], UC_X86_REG_EAX, &seed));
+                        OK(uc_emu_start(cpu[j], Code, Code + sizeof(code),
+                                        0, budget));
+                    }
+                    for (unsigned r = 0; r < sizeof(check) / sizeof(check[0]);
+                         ++r) {
+                        TEST_CHECK(read_reg(cpu[0], check[r], false) ==
+                                   read_reg(cpu[1], check[r], false));
+                        TEST_MSG("mode=%u cond=%u sub=%u partial=%u reg=%d",
+                                 mode, cond, sub, partial, check[r]);
+                    }
+                }
+            }
+        }
+        OK(uc_close(cpu[0]));
+        OK(uc_close(cpu[1]));
+    }
+}
+
 /* Walk a byte stream and update an independent table. The largest
  * legal index lands at the last word of the resident page. Moving the
  * table by one word must return to TCG before touching the next page. */
@@ -3174,6 +3235,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"loops64", test_loops64},
              {"ascending_loops", test_ascending_loops},
              {"descending_bounds", test_descending_bounds},
+             {"conditional_carry", test_conditional_carry},
              {"byte_table", test_byte_table},
              {"strided_loops", test_strided_loops},
              {"ascending_fault", test_ascending_fault},
