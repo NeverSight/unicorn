@@ -175,7 +175,7 @@ double time_emulation(uc_engine *uc, uint64_t start, uint64_t end)
 /* Populate thousands of distinct blocks, invalidate individual entries,
  * then repeat after a complete reset. Exercise lookup in a different order
  * from insertion, including entries copied during hash table growth. */
-static void test_uc_ctl_tb_growth(void)
+static void request_many_blocks(bool small_buffer)
 {
     enum { Slots = 4096, Stride = 8 };
     uint8_t program[Slots * Stride];
@@ -193,6 +193,9 @@ static void test_uc_ctl_tb_growth(void)
         p[7] = 0xcc;
     }
     OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    if (small_buffer) {
+        OK(uc_ctl_set_tcg_buffer_size(uc, 1u << 20));
+    }
     OK(uc_mem_map(uc, base, sizeof(program), UC_PROT_ALL));
     OK(uc_mem_write(uc, base, program, sizeof(program)));
     for (unsigned pass = 0; pass < 2; ++pass) {
@@ -226,6 +229,75 @@ static void test_uc_ctl_tb_growth(void)
         if (pass == 0) {
             OK(uc_ctl_flush_tb(uc));
         }
+    }
+    OK(uc_close(uc));
+}
+
+static void test_uc_ctl_tb_growth(void)
+{
+    request_many_blocks(false);
+}
+
+static void test_uc_ctl_tb_capacity(void)
+{
+    request_many_blocks(true);
+}
+
+/* A prefetch from a hook cannot discard the block that owns the return
+ * address. It can be retried once emulation has returned to the caller. */
+enum { PrefetchBase = 0x10000, PrefetchBytes = 32768, JumpSize = 2 };
+struct PrefetchResult {
+    unsigned calls;
+    uint64_t retry;
+};
+
+static void fill_in_hook(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
+{
+    struct PrefetchResult *result = opaque;
+
+    if (++result->calls > 1) {
+        return;
+    }
+    for (unsigned i = 0; i < PrefetchBytes; i += JumpSize) {
+        uint64_t addr = PrefetchBase + i;
+        uc_err err = uc_ctl_request_cache(uc, addr, NULL);
+        if (err == UC_ERR_NOMEM) {
+            result->retry = addr;
+            return;
+        }
+        OK(err);
+    }
+}
+
+static void test_uc_ctl_tb_capacity_in_hook(void)
+{
+    const uint8_t code[] = {0x2e, 0x0f, 0xc8, 0xeb, 0}; /* bswap eax; jmp +0 */
+    uint8_t program[PrefetchBytes] = {0};
+    const uint64_t start = PrefetchBase + sizeof(program);
+    struct PrefetchResult result = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    uc_tb tb;
+    uint32_t eax = 7;
+
+    for (unsigned i = 0; i < sizeof(program); i += JumpSize) {
+        program[i] = 0xeb;
+    }
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_ctl_set_tcg_buffer_size(uc, 1u << 20));
+    OK(uc_mem_map(uc, PrefetchBase, sizeof(program) + 4096, UC_PROT_ALL));
+    OK(uc_mem_write(uc, PrefetchBase, program, sizeof(program)));
+    OK(uc_mem_write(uc, start, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, fill_in_hook, &result, start, start));
+    OK(uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == (7u << 24));
+    TEST_CHECK(result.calls == 1);
+    TEST_CHECK(result.retry > PrefetchBase && result.retry < start);
+    if (result.retry) {
+        OK(uc_ctl_request_cache(uc, result.retry, &tb));
+        TEST_CHECK(tb.pc == result.retry && tb.size == JumpSize);
     }
     OK(uc_close(uc));
 }
@@ -701,6 +773,8 @@ TEST_LIST = {
     {"test_uc_ctl_tb_cache", test_uc_ctl_tb_cache},
     {"test_uc_ctl_first_translation", test_uc_ctl_first_translation},
     {"test_uc_ctl_tb_growth", test_uc_ctl_tb_growth},
+    {"test_uc_ctl_tb_capacity", test_uc_ctl_tb_capacity},
+    {"test_uc_ctl_tb_capacity_in_hook", test_uc_ctl_tb_capacity_in_hook},
     {"test_uc_ctl_sparse_pages", test_uc_ctl_sparse_pages},
     {"test_uc_ctl_close_translated_page", test_uc_ctl_close_translated_page},
 #ifdef UNICORN_HAS_ARM
