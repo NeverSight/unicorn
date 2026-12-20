@@ -1666,7 +1666,8 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
                                            MemTxAttrs attrs,
                                            const void *ptr,
                                            hwaddr len, hwaddr addr1,
-                                           hwaddr l, MemoryRegion *mr)
+                                           hwaddr l, MemoryRegion *mr,
+                                           bool host_write)
 {
     uint8_t *ram_ptr;
     uint64_t val;
@@ -1675,7 +1676,9 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
     const uint8_t *buf = ptr;
 
     for (;;) {
-        if (!memory_access_is_direct(mr, true)) {
+        /* Host API writes may initialize read-only RAM. They must not
+         * change guest permissions, even while copying a snapshot. */
+        if (!memory_access_is_direct(mr, !host_write)) {
             release_lock |= prepare_mmio_access(mr);
             l = memory_access_size(mr, l, addr1);
             /* XXX: could force current_cpu to NULL to avoid
@@ -1711,6 +1714,26 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
     return result;
 }
 
+/* uc_mem_write has already checked the entire request. A top-level
+ * RAM interval needs no further translation. Resolve layered mappings
+ * again after COW, and keep device writes on their ordinary dispatch. */
+static bool write_mapped_memory(AddressSpace *as, MemoryRegion *mr,
+                                hwaddr addr, const uint8_t *buf, hwaddr len)
+{
+    struct uc_struct *uc = as->uc;
+    FlatView *fv = address_space_to_flatview(as);
+    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+    hwaddr offset, l = len;
+
+    if (mr->ram && mr->container == as->root && !uc->snapshot_level) {
+        offset = addr - mr->addr;
+    } else {
+        mr = flatview_translate(uc, fv, addr, &offset, &l, true, attrs);
+    }
+    return flatview_write_continue(uc, fv, addr, attrs, buf, len,
+                                   offset, l, mr, true) == MEMTX_OK;
+}
+
 /* Called from RCU critical section.  */
 static MemTxResult flatview_write(struct uc_struct *uc, FlatView *fv, hwaddr addr, MemTxAttrs attrs,
                                   const void *buf, hwaddr len)
@@ -1723,7 +1746,7 @@ static MemTxResult flatview_write(struct uc_struct *uc, FlatView *fv, hwaddr add
     l = len;
     mr = flatview_translate(uc, fv, addr, &addr1, &l, true, attrs);
     result = flatview_write_continue(uc, fv, addr, attrs, buf, len,
-                                     addr1, l, mr);
+                                     addr1, l, mr, false);
 
     return result;
 }
@@ -1904,6 +1927,7 @@ void cpu_exec_init_all(struct uc_struct *uc)
      * up front what their requirements are.
      */
     finalize_target_page_bits(uc);
+    uc->write_mem = write_mapped_memory;
     memory_map_init(uc);
     io_mem_init(uc);
 }

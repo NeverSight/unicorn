@@ -24,12 +24,6 @@ static inline bool cpu_physical_mem_read(AddressSpace *as, hwaddr addr,
     return cpu_physical_memory_rw(as, addr, (void *)buf, len, 0);
 }
 
-static inline bool cpu_physical_mem_write(AddressSpace *as, hwaddr addr,
-                                            const uint8_t *buf, hwaddr len)
-{
-    return cpu_physical_memory_rw(as, addr, (void *)buf, len, 1);
-}
-
 static bool cpu_virtual_mem_read(struct uc_struct *uc, vaddr addr, uint32_t prot, uint8_t *buf, int len)
 {
     MMUAccessType access_type;
@@ -192,7 +186,6 @@ MemoryRegion *find_memory_mapping(struct uc_struct *uc, hwaddr address)
 void softfloat_init(void);
 static inline void uc_common_init(struct uc_struct* uc)
 {
-    uc->write_mem = cpu_physical_mem_write;
     uc->read_mem = cpu_physical_mem_read;
     uc->read_mem_virtual = cpu_virtual_mem_read;
     uc->virtual_to_physical = cpu_virtual_to_physical;
@@ -204,7 +197,7 @@ static inline void uc_common_init(struct uc_struct* uc)
     uc->memory_unmap = memory_unmap;
     uc->memory_moveout = memory_moveout;
     uc->memory_movein = memory_movein;
-    uc->readonly_mem = memory_region_set_readonly;
+    uc->protect_ram = memory_region_set_permissions;
     uc->target_page = target_page_init;
     uc->softfloat_initialize = softfloat_init;
     uc->tcg_flush_tlb = tcg_flush_softmmu_tlb;

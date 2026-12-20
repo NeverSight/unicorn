@@ -1341,6 +1341,15 @@ void memory_region_set_readonly(MemoryRegion *mr, bool readonly)
     }
 }
 
+void memory_region_set_permissions(MemoryRegion *mr, uint32_t perms)
+{
+    if ((mr->perms & UC_PROT_EXEC) && !(perms & UC_PROT_EXEC)) {
+        invalidate_region_code(mr);
+    }
+    mr->perms = perms;
+    memory_region_set_readonly(mr, !(perms & UC_PROT_WRITE));
+}
+
 void *memory_region_get_ram_ptr(MemoryRegion *mr)
 {
     void *ptr;

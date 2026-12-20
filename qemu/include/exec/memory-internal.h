@@ -2,6 +2,7 @@
  * Declarations for functions which are internal to the memory subsystem.
  *
  * Copyright 2011 Red Hat, Inc. and/or its affiliates
+ * Modified by NeverD contributors, 2026-12-19: incremental dispatch.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -42,7 +43,8 @@ bool memory_region_access_valid(struct uc_struct *uc, MemoryRegion *mr, hwaddr a
                                 MemTxAttrs attrs);
 
 void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSection *section);
-#define flatview_extend_dispatch glue(flatview_extend_dispatch, UNICORN_ARCH_POSTFIX)
+#define flatview_extend_dispatch \
+    glue(flatview_extend_dispatch, UNICORN_ARCH_POSTFIX)
 bool flatview_extend_dispatch(FlatView *fv, MemoryRegionSection *section,
                               hwaddr first, hwaddr last);
 AddressSpaceDispatch *address_space_dispatch_new(struct uc_struct *uc, FlatView *fv);

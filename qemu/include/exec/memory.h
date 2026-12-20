@@ -2,6 +2,7 @@
  * Physical memory management API
  *
  * Copyright 2011 Red Hat, Inc. and/or its affiliates
+ * Modified by NeverD contributors, 2026-12-19: guest RAM permissions.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -652,6 +653,12 @@ MemoryRegion *memory_region_from_host(struct uc_struct *uc, void *ptr, ram_addr_
  * @readonly: whether rhe region is to be ROM or RAM.
  */
 void memory_region_set_readonly(MemoryRegion *mr, bool readonly);
+
+/* Change guest RAM permissions and retire code before writable data
+ * stores can bypass executable-page tracking. */
+#define memory_region_set_permissions \
+    glue(memory_region_set_permissions, UNICORN_ARCH_POSTFIX)
+void memory_region_set_permissions(MemoryRegion *mr, uint32_t perms);
 
 /**
  * memory_region_get_ram_ptr: Get a pointer into a RAM memory region.

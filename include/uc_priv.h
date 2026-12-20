@@ -75,7 +75,7 @@ typedef struct {
 
 typedef void (*reg_reset_t)(struct uc_struct *uc);
 
-typedef bool (*uc_write_mem_t)(AddressSpace *as, hwaddr addr,
+typedef bool (*uc_write_mem_t)(AddressSpace *as, MemoryRegion *mr, hwaddr addr,
                                const uint8_t *buf, hwaddr len);
 
 typedef bool (*uc_read_mem_t)(AddressSpace *as, hwaddr addr, uint8_t *buf,
@@ -118,7 +118,7 @@ typedef void (*uc_memory_filter_t)(MemoryRegion *, int32_t);
 typedef bool (*uc_flatview_copy_t)(struct uc_struct *, FlatView *, FlatView *,
                                    bool);
 
-typedef void (*uc_readonly_mem_t)(MemoryRegion *mr, bool readonly);
+typedef void (*uc_protect_ram_t)(MemoryRegion *mr, uint32_t perms);
 
 typedef int (*uc_cpus_init)(struct uc_struct *, const char *);
 
@@ -309,7 +309,7 @@ struct uc_struct {
     uc_mem_unmap_t memory_unmap;
     uc_mem_unmap_t memory_moveout;
     uc_mem_unmap_t memory_movein;
-    uc_readonly_mem_t readonly_mem;
+    uc_protect_ram_t protect_ram;
     uc_cpus_init cpus_init;
     uc_target_page_init target_page;
     uc_softfloat_initialize softfloat_initialize;

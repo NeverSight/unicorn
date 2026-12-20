@@ -799,24 +799,30 @@ static uint64_t memory_region_len(uc_engine *uc, MemoryRegion *mr,
     return (uint64_t)MIN(count, end - address);
 }
 
-// check if a memory area is mapped
-// this is complicated because an area can overlap adjacent blocks
-static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
+/* Validate every interval before copying across boundaries. Keep the
+ * first translation for the caller, including the common one-region case.
+ * Callers handle empty requests without touching guest memory. */
+static MemoryRegion *check_mem_area(uc_engine *uc, uint64_t address,
+                                    uint64_t size)
 {
-    size_t count = 0, len;
+    MemoryRegion *first = NULL;
 
-    while (count < size) {
-        MemoryRegion *mr = uc->memory_mapping(uc, address);
-        if (mr) {
-            len = memory_region_len(uc, mr, address, size - count);
-            count += len;
-            address += len;
-        } else { // this address is not mapped in yet
-            break;
-        }
+    if (size && address + size - 1 < address) {
+        return NULL;
     }
-
-    return (count == size);
+    while (size) {
+        MemoryRegion *mr = uc->memory_mapping(uc, address);
+        if (!mr) {
+            return NULL;
+        }
+        if (!first) {
+            first = mr;
+        }
+        uint64_t len = memory_region_len(uc, mr, address, size);
+        address += len;
+        size -= len;
+    }
+    return first;
 }
 
 uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
@@ -954,101 +960,65 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
 UNICORN_EXPORT
 uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
 {
-    uint64_t count = 0, len;
     uint8_t *bytes = _bytes;
+    MemoryRegion *mr;
 
     UC_INIT(uc);
-
-    if (!check_mem_area(uc, address, size)) {
-        restore_jit_state(uc);
-        return UC_ERR_READ_UNMAPPED;
-    }
-
-    // memory area can overlap adjacent memory blocks
-    while (count < size) {
-        MemoryRegion *mr = uc->memory_mapping(uc, address);
-        if (mr) {
-            len = memory_region_len(uc, mr, address, size - count);
-            if (uc->read_mem(&uc->address_space_memory, address, bytes, len) ==
-                false) {
-                break;
-            }
-            count += len;
-            address += len;
-            bytes += len;
-        } else { // this address is not mapped in yet
+    mr = check_mem_area(uc, address, size);
+    while (size && mr) {
+        uint64_t len = memory_region_len(uc, mr, address, size);
+        if (mr->ram && mr->container == uc->system_memory &&
+            !uc->snapshot_level) {
+            memcpy(bytes, mr->ram_block->host + (address - mr->addr), len);
+        } else if (!uc->read_mem(&uc->address_space_memory, address, bytes,
+                                 len)) {
             break;
         }
+        size -= len;
+        address += len;
+        bytes += len;
+        if (size) {
+            mr = uc->memory_mapping(uc, address);
+        }
     }
-
-    if (count == size) {
-        restore_jit_state(uc);
-        return UC_ERR_OK;
-    } else {
-        restore_jit_state(uc);
-        return UC_ERR_READ_UNMAPPED;
-    }
+    restore_jit_state(uc);
+    return size ? UC_ERR_READ_UNMAPPED : UC_ERR_OK;
 }
 
 UNICORN_EXPORT
 uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
                     uint64_t size)
 {
-    uint64_t count = 0, len;
     const uint8_t *bytes = _bytes;
+    MemoryRegion *mr;
 
     UC_INIT(uc);
-
-    if (!check_mem_area(uc, address, size)) {
-        restore_jit_state(uc);
-        return UC_ERR_WRITE_UNMAPPED;
-    }
-
-    // memory area can overlap adjacent memory blocks
-    while (count < size) {
-        MemoryRegion *mr = uc->memory_mapping(uc, address);
-        if (mr) {
-            uint32_t operms = mr->perms;
+    mr = check_mem_area(uc, address, size);
+    while (size && mr) {
+        uint64_t len = memory_region_len(uc, mr, address, size);
+        if (uc->snapshot_level && mr->ram &&
+            mr->priority < uc->snapshot_level) {
             uint64_t align = uc->target_page_align;
-            if (!(operms & UC_PROT_WRITE)) { // write protected
-                // but this is not the program accessing memory, so temporarily
-                // mark writable
-                uc->readonly_mem(mr, false);
+            mr = uc->memory_cow(uc, mr, address & ~align,
+                                (len + (address & align) + align) & ~align);
+            if (!mr) {
+                restore_jit_state(uc);
+                return UC_ERR_NOMEM;
             }
-
-            len = memory_region_len(uc, mr, address, size - count);
-            if (uc->snapshot_level && uc->snapshot_level > mr->priority) {
-                mr = uc->memory_cow(uc, mr, address & ~align,
-                                    (len + (address & align) + align) & ~align);
-                if (!mr) {
-                    return UC_ERR_NOMEM;
-                }
-            }
-            if (uc->write_mem(&uc->address_space_memory, address, bytes, len) ==
-                false) {
-                break;
-            }
-
-            if (!(operms & UC_PROT_WRITE)) { // write protected
-                // now write protect it again
-                uc->readonly_mem(mr, true);
-            }
-
-            count += len;
-            address += len;
-            bytes += len;
-        } else { // this address is not mapped in yet
+        }
+        if (!uc->write_mem(&uc->address_space_memory, mr, address, bytes,
+                           len)) {
             break;
         }
+        size -= len;
+        address += len;
+        bytes += len;
+        if (size) {
+            mr = uc->memory_mapping(uc, address);
+        }
     }
-
-    if (count == size) {
-        restore_jit_state(uc);
-        return UC_ERR_OK;
-    } else {
-        restore_jit_state(uc);
-        return UC_ERR_WRITE_UNMAPPED;
-    }
+    restore_jit_state(uc);
+    return size ? UC_ERR_WRITE_UNMAPPED : UC_ERR_OK;
 }
 
 #define TIMEOUT_STEP 2 // microseconds
@@ -1916,8 +1886,7 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
             if (mr->perms != perms) {
                 permissions_changed = true;
             }
-            mr->perms = perms;
-            uc->readonly_mem(mr, (perms & UC_PROT_WRITE) == 0);
+            uc->protect_ram(mr, perms);
 
         } else {
             if (!split_mmio_region(uc, mr, addr, len, false)) {
