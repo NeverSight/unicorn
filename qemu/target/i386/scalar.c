@@ -2422,7 +2422,7 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
 }
 
 /* All branches must test the same counter, and no other operation may
- * access it. If the live counter covers the whole run, only the last
+ * write it. If the live counter covers the whole run, only the last
  * JNE can fall through. Dword writes zero-extend even for a net zero
  * change, so retain both the write mask and one width per destination. */
 static bool scalar_countdown_step(X86CountdownRun *run,
@@ -2457,9 +2457,10 @@ static bool scalar_countdown_step(X86CountdownRun *run,
             break;
         case SC_ADD:
         case SC_SUB:
-            /* DEC needs the incoming carry. Only accept destructive
-             * flag operations if the final SUB replaces all flags. */
-            if (counter->op != SC_SUB || !op->immediate) {
+            /* A wide read of a dword counter could see high bits
+             * that the first decrement then clears. */
+            if (!op->immediate && (op->src != counter->dst ||
+                                  (op->wide && !counter->wide))) {
                 return false;
             }
             break;
@@ -2475,10 +2476,22 @@ static bool scalar_countdown_step(X86CountdownRun *run,
         const X86ScalarInsn *op = &ops[i];
         target_ulong change = op->op == SC_INC || op->op == SC_DEC
                                   ? 1 : op->value;
-        if (op->op == SC_DEC || op->op == SC_SUB) {
-            change = -change;
+        if (op->op == SC_ADD || op->op == SC_SUB) {
+            if (!op->immediate) {
+                /* This source has already been decremented once
+                 * per preceding latch of the same pass. */
+                run->uses_counter = true;
+                run->factor[op->dst] += op->op == SC_ADD ? 1 : -1;
+                change = -(target_ulong)run->steps;
+            }
+            run->carry = *op;
+            run->carry_step = run->steps;
+            run->after_carry = 0;
+        } else if (op->dst == run->carry.dst) {
+            run->after_carry += op->op == SC_DEC ? -change : change;
         }
-        run->delta[op->dst] += change;
+        run->delta[op->dst] += op->op == SC_DEC || op->op == SC_SUB
+                                   ? -change : change;
     }
     run->written = written;
     run->wide = wide;

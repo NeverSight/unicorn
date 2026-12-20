@@ -56,7 +56,13 @@ typedef enum X86PackedOp {
  * only on a path proved to take every branch up to the final latch. */
 typedef struct X86CountdownRun {
     X86ScalarInsn counter;
+    /* Per-pass update is delta + factor * initial counter. */
     target_ulong delta[CPU_NB_REGS];
+    int factor[CPU_NB_REGS];
+    bool uses_counter;
+    X86ScalarInsn carry;
+    unsigned carry_step;
+    target_ulong after_carry;
     target_ulong next;
     unsigned steps, insns;
     unsigned written, wide;
