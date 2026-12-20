@@ -285,7 +285,7 @@ static void unexpected_block(uc_engine *uc, uint64_t pc, uint32_t size,
 
 /* Two guest physical mappings can share the same external RAM. Prime
  * both translations, then change code through the writable mapping. */
-static void external_alias(bool late, unsigned skew)
+static void external_alias(bool late, unsigned skew, bool split)
 {
     static const uint8_t writer[] = {0x89, 0x07, 0xeb, 1, 0xcc};
     static const uint8_t target[] = {0xb8, 0, 0, 0, 0, 0xeb, 1, 0xcc};
@@ -293,11 +293,12 @@ static void external_alias(bool late, unsigned skew)
     uc_engine *uc;
     uc_hook hook;
     uint64_t pc = Data + 0x100;
+    unsigned size = split ? 2 * Page : Page;
     uint64_t ptr = Alias + 0x101 - skew;
 
     OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
     OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
-    OK(uc_mem_map_ptr(uc, Data, Page, UC_PROT_READ | UC_PROT_EXEC, storage));
+    OK(uc_mem_map_ptr(uc, Data, size, UC_PROT_READ | UC_PROT_EXEC, storage));
     OK(uc_mem_write(uc, Code, writer, sizeof(writer)));
     OK(uc_mem_write(uc, pc, target, sizeof(target)));
     /* Keep the target on the translator to detect stale code immediately. */
@@ -307,8 +308,14 @@ static void external_alias(bool late, unsigned skew)
     if (late) {
         OK(uc_emu_start(uc, pc, pc + sizeof(target), 0, 0));
     }
-    OK(uc_mem_map_ptr(uc, Alias, Page, UC_PROT_READ | UC_PROT_WRITE,
+    OK(uc_mem_map_ptr(uc, Alias, size, UC_PROT_READ | UC_PROT_WRITE,
                       storage + skew));
+    if (split) {
+        /* Retire different pieces of both mappings. The surviving bytes
+         * must still invalidate each other, including skewed overlap. */
+        OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ));
+        OK(uc_mem_unmap(uc, Alias + Page, Page));
+    }
     for (uint32_t expected = 1; expected < 5; ++expected) {
         uint32_t value = 0;
         OK(uc_reg_write(uc, UC_X86_REG_EAX, &expected));
@@ -375,10 +382,12 @@ static void external_alias_boundary(unsigned offset)
 
 static void test_external_alias(void)
 {
-    external_alias(false, 0);
-    external_alias(false, 1);
-    external_alias(true, 0);
-    external_alias(true, 1);
+    for (unsigned split = 0; split < 2; ++split) {
+        external_alias(false, 0, split);
+        external_alias(false, 1, split);
+        external_alias(true, 0, split);
+        external_alias(true, 1, split);
+    }
     external_alias_boundary(0);
     external_alias_boundary(64);
 }
