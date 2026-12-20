@@ -2421,6 +2421,114 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
     return true;
 }
 
+/* All branches must test the same counter, and no other operation may
+ * access it. If the live counter covers the whole run, only the last
+ * JNE can fall through. Dword writes zero-extend even for a net zero
+ * change, so retain both the write mask and one width per destination. */
+static bool scalar_countdown_step(X86CountdownRun *run,
+                                  const X86ScalarInsn *ops, unsigned n)
+{
+    const X86ScalarInsn *counter = &run->counter;
+    const X86ScalarInsn *latch = &ops[n - 2];
+    unsigned written = run->written, wide = run->wide;
+
+    if (ops[n - 1].op != SC_JCC ||
+        ops[n - 1].condition != X86_CONDITION_NE ||
+        latch->op != counter->op || latch->dst != counter->dst ||
+        latch->wide != counter->wide ||
+        (latch->op == SC_SUB && (!latch->immediate || latch->value != 1))) {
+        return false;
+    }
+    for (unsigned i = 0; i < n - 2; ++i) {
+        const X86ScalarInsn *op = &ops[i];
+        unsigned mask = 1u << op->dst;
+        if (op->dst == counter->dst ||
+            ((written & mask) && !!(wide & mask) != op->wide)) {
+            return false;
+        }
+        switch (op->op) {
+        case SC_INC:
+        case SC_DEC:
+            break;
+        case SC_LEA:
+            if (op->indexed || op->dst != op->src) {
+                return false;
+            }
+            break;
+        case SC_ADD:
+        case SC_SUB:
+            /* DEC needs the incoming carry. Only accept destructive
+             * flag operations if the final SUB replaces all flags. */
+            if (counter->op != SC_SUB || !op->immediate) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+        }
+        written |= mask;
+        if (op->wide) {
+            wide |= mask;
+        }
+    }
+    for (unsigned i = 0; i < n - 2; ++i) {
+        const X86ScalarInsn *op = &ops[i];
+        target_ulong change = op->op == SC_INC || op->op == SC_DEC
+                                  ? 1 : op->value;
+        if (op->op == SC_DEC || op->op == SC_SUB) {
+            change = -change;
+        }
+        run->delta[op->dst] += change;
+    }
+    run->written = written;
+    run->wide = wide;
+    ++run->steps;
+    run->insns += n;
+    return true;
+}
+
+/* Follow only strictly increasing taken targets within the current code
+ * page. Stop before any unrecognized successor. The last JNE selects a
+ * real guest PC, which can also be the start of the run. */
+static bool scalar_countdown_run(X86ScalarLoop *loop, unsigned n,
+                                 const uint8_t *code, unsigned available,
+                                 bool code64, target_ulong pc)
+{
+    X86CountdownRun *run = &loop->run;
+    X86ScalarInsn *ops = loop->ops;
+    unsigned offset = loop->extent;
+    target_ulong limit = code64 ? UINT64_MAX : UINT32_MAX;
+
+    if (pc > limit - available) {
+        return false;
+    }
+    *run = (X86CountdownRun){ .counter = ops[n - 2] };
+    while (n >= 2 && n <= TCG_MAX_INSNS - run->insns &&
+           scalar_countdown_step(run, ops, n)) {
+        target_ulong disp = ops[n - 1].value;
+        loop->extent = offset;
+        run->next = (pc + offset + disp) & limit;
+        if (disp >= available - offset) {
+            break;
+        }
+        offset += disp;
+        n = 0;
+        while (offset < available && n < X86_LOOP_MAX_INSNS) {
+            int size = decode_loop_op(code + offset, available - offset,
+                                      code64, &ops[n]);
+            if (size <= 0) {
+                n = 0;
+                break;
+            }
+            offset += size;
+            if (ops[n++].op == SC_JCC) {
+                break;
+            }
+        }
+    }
+    return run->steps > 1 || (run->steps && run->next == pc);
+}
+
 /* Recognize a complete, single-page counter loop. The canonical TB
  * remains the fallback for every rejected entry. */
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
@@ -2463,6 +2571,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     }
     loop->extent = offset;
     loop->before = 0;
+    loop->run.steps = 0;
     loop->bias = NULL;
     loop->select = 0;
     loop->joins = 0;
@@ -2473,6 +2582,21 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         }
         n = scalar_loop_call(loop, n, code, available, code64, &span);
     } else if (n >= 2) {
+        const X86ScalarInsn *last = &loop->ops[n - 1];
+        if (!(tb_cflags(tb) & CF_UC_COUNT) && !cpu->uc->active_hook_entries &&
+            last->op == SC_JCC && last->condition == X86_CONDITION_NE &&
+            (last->value < available - offset || last->value + offset == 0) &&
+            (loop->ops[n - 2].op == SC_DEC || loop->ops[n - 2].op == SC_SUB)) {
+            bool self = last->value + offset == 0;
+            if (scalar_countdown_run(loop, n, code, available, code64, tb->pc)) {
+                return true;
+            }
+            /* Following a forward branch reused the instruction buffer.
+             * A rejected self-loop is intact for the general planner. */
+            if (!self) {
+                return false;
+            }
+        }
         n = scalar_loop_tail(loop, n, code, available, code64);
     }
     if (n < 3) {

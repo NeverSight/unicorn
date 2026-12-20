@@ -51,7 +51,19 @@ typedef enum X86PackedOp {
     PACKED_PSUBSW, PACKED_PSUBUB, PACKED_PSUBUW,
 } X86PackedOp;
 
+/* Consecutive JNE latches can test the same decreasing register before
+ * reaching a common slow exit. Combine independent register advances
+ * only on a path proved to take every branch up to the final latch. */
+typedef struct X86CountdownRun {
+    X86ScalarInsn counter;
+    target_ulong delta[CPU_NB_REGS];
+    target_ulong next;
+    unsigned steps, insns;
+    unsigned written, wide;
+} X86CountdownRun;
+
 typedef struct X86ScalarLoop {
+    X86CountdownRun run;
     X86ScalarInsn ops[X86_LOOP_MAX_INSNS];
     unsigned body;
     unsigned select; /* index of a forward Jcc, or zero for a linear body */
