@@ -305,7 +305,11 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
         tlb_flush_one_mmuidx_locked(env, mmu_idx, now);
     }
 
-    cpu_tb_jmp_cache_clear(cpu);
+    /* Memory setup can flush several times before any code has been
+     * emitted. Only the TLB itself can contain entries at that point. */
+    if (cpu->uc->tcg_ctx->code_gen_prologue) {
+        cpu_tb_jmp_cache_clear(cpu);
+    }
 
     if (to_clean == ALL_MMUIDX_BITS) {
         env_tlb(env)->c.full_flush_count = env_tlb(env)->c.full_flush_count + 1;

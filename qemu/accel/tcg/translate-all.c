@@ -1487,7 +1487,9 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
         cpu_tb_jmp_cache_clear(cpu);
     }
 #else
-    cpu_tb_jmp_cache_clear(cpu);
+    if (cpu->uc->tcg_ctx->code_gen_prologue) {
+        cpu_tb_jmp_cache_clear(cpu);
+    }
 #endif
 
     qht_reset_size(cpu->uc, &cpu->uc->tcg_ctx->tb_ctx.htable,
