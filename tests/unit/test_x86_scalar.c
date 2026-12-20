@@ -1802,6 +1802,76 @@ static void test_rotated_loop(void)
     check_filter(filter, sizeof(filter), true, true);
 }
 
+/* After each pair of inputs, compare (index + bias) against one. The
+ * unsigned carry differs from comparing the index to (one - bias).
+ * A fault on the next load exposes the exact previous comparison. */
+static void test_biased_loop(void)
+{
+    enum { Trips = 103, Resident = 32 };
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uint8_t code[32];
+        unsigned n = 0;
+        if (wide) {
+            code[n++] = 0x48;
+        }
+        code[n++] = 0x8d; /* lea ebx,[edi+ebp] */
+        code[n++] = 0x1c;
+        code[n++] = 0x2f;
+        const uint8_t ops[] = {0xc3, 0xc7, 0xfb};
+        for (unsigned i = 0; i < 3; ++i) {
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x83; /* add ebx,2 / add edi,2 / cmp ebx,1 */
+            code[n++] = ops[i];
+            code[n++] = i == 2 ? 1 : 2;
+        }
+        code[n++] = 0x74;
+        code[n++] = 12;
+        unsigned header = n;
+        const uint8_t body[] = {
+            0x8b, 0x14, 0xbe, 0x39, 0xc2, /* mov edx,[esi+edi*4] / cmp edx,eax */
+            0x73, -(int)header - 7,        /* jae header */
+            0x83, 0xc1, 1, 0xeb, -(int)header - 12,
+        };
+        memcpy(code + n, body, sizeof(body));
+        n += sizeof(body);
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+        OK(uc_mem_write(uc, Code, code, n));
+        for (unsigned fault = 0; fault < 2; ++fault) {
+            uint32_t base = fault ? Data + Page - 4 - 8 * Resident : Data;
+            uint32_t index = 1, count = 0;
+            uint64_t bias = -(uint64_t)(2 * Trips);
+            uint32_t low = (uint32_t)bias;
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &base));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &index));
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &index));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+            if (wide) {
+                OK(uc_reg_write(uc, UC_X86_REG_RBP, &bias));
+            } else {
+                OK(uc_reg_write(uc, UC_X86_REG_EBP, &low));
+            }
+            uc_err err = uc_emu_start(uc, Code + header, Code + n, 0, 0);
+            TEST_CHECK(err == (fault ? UC_ERR_READ_UNMAPPED : UC_ERR_OK));
+            unsigned trips = fault ? Resident : Trips;
+            uint64_t temp = bias + 2 * trips + 1;
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                       Code + (fault ? header : n));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == trips);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EDI, false) == 2 * trips + 1);
+            TEST_CHECK(read_reg(uc, wide ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+                                wide) == (wide ? temp : (uint32_t)temp));
+            TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                       (fault ? 0x84 : 0x44));
+        }
+        OK(uc_close(uc));
+    }
+}
+
 /* Walk a byte stream and update an independent table. The largest
  * legal index lands at the last word of the resident page. Moving the
  * table by one word must return to TCG before touching the next page. */
@@ -3425,6 +3495,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"conditional_carry", test_conditional_carry},
              {"conditional_output", test_conditional_output},
              {"rotated_loop", test_rotated_loop},
+             {"biased_loop", test_biased_loop},
              {"byte_table", test_byte_table},
              {"strided_loops", test_strided_loops},
              {"ascending_fault", test_ascending_fault},
