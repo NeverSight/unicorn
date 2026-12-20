@@ -1,6 +1,6 @@
 /*
  *  i386 CPUID helper functions
- * Modified by NeverD contributors, 2026-12-19: initialize lazy flags on reset.
+ * Modified by NeverD contributors, 2026-12-19: initialize lazy flags and avoid redundant vector clears.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -4739,7 +4739,17 @@ static void x86_cpu_reset(CPUState *dev)
 
     xcc->parent_reset(s);
 
-    memset(env, 0, offsetof(CPUX86State, end_reset_fields));
+    /* cpu_x86_init zeroes the CPU before configuring the model. Nothing
+     * populates the vector and tile files until the engine is live. A
+     * subsequent architectural reset must clear all of them again. */
+    if (dev->uc->init_done) {
+        memset(env, 0, offsetof(CPUX86State, end_reset_fields));
+    } else {
+        size_t end = offsetof(CPUX86State, xtiledata) + sizeof(env->xtiledata);
+        memset(env, 0, offsetof(CPUX86State, xmm_regs));
+        memset((char *)env + end, 0,
+               offsetof(CPUX86State, end_reset_fields) - end);
+    }
 
     env->old_exception = -1;
 

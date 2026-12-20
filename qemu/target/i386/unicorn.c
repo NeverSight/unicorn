@@ -1,5 +1,5 @@
 /* Unicorn Emulator Engine */
-/* Modified by NeverD contributors, 2026-12-19: register access and PC reads. */
+/* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -90,19 +90,8 @@ static void reg_reset(struct uc_struct *uc)
     memset(env->fptags, 0, sizeof(env->fptags)); /* 0 = valid, 1 = empty */
 
     env->mxcsr = 0;
-    memset(env->xmm_regs, 0, sizeof(env->xmm_regs));
-    memset(&env->xmm_t0, 0, sizeof(env->xmm_t0));
-    memset(&env->mmx_t0, 0, sizeof(env->mmx_t0));
-
-    memset(env->ymmh_regs, 0, sizeof(env->ymmh_regs));
-
-    memset(env->opmask_regs, 0, sizeof(env->opmask_regs));
-    memset(env->zmmh_regs, 0, sizeof(env->zmmh_regs));
-    memset(env->xtilecfg, 0, sizeof(env->xtilecfg));
-    memset(env->xtiledata, 0, sizeof(env->xtiledata));
-#ifdef TARGET_X86_64
-    memset(env->apx_regs, 0, sizeof(env->apx_regs));
-#endif
+    /* This hook only adjusts the initial CPU defaults in uc_init_engine.
+     * The vector, tile and APX register files are already zero. */
     env->xstate_bv = 0;
     memset(env->dr, 0, sizeof(env->dr));
     env->dr[6] = DR6_FIXED_1;
@@ -135,7 +124,6 @@ static void reg_reset(struct uc_struct *uc)
     memset(env->msr_gp_evtsel, 0, sizeof(env->msr_gp_evtsel));
 
 #ifdef TARGET_X86_64
-    memset(env->hi16_zmm_regs, 0, sizeof(env->hi16_zmm_regs));
     env->lstar = 0;
     env->cstar = 0;
     env->fmask = 0;
