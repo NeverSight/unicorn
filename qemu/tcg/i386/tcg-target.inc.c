@@ -3785,11 +3785,10 @@ static void tcg_out_nop_fill(tcg_insn_unit *p, int count)
     memset(p, 0x90, count);
 }
 
-static void tcg_target_init(TCGContext *s)
+static void tcg_target_detect_features(void)
 {
 #ifdef CONFIG_CPUID_H
-    unsigned a, b, c, d, b7 = 0;
-    int max;
+    unsigned a, b, c, d, b7 = 0, max;
 
 #ifdef _MSC_VER
     int cpu_info[4];
@@ -3861,9 +3860,9 @@ static void tcg_target_init(TCGContext *s)
     __cpuid(cpu_info, 0x80000000);
     max = cpu_info[0];
 #else
-    max = __get_cpuid_max(0x8000000, 0);
+    max = __get_cpuid_max(0x80000000u, 0);
 #endif
-    if (max >= 1) {
+    if (max >= 0x80000001u) {
 #ifdef _MSC_VER
         __cpuid(cpu_info, 0x80000001);
         a = cpu_info[0];
@@ -3877,7 +3876,10 @@ static void tcg_target_init(TCGContext *s)
         have_lzcnt = (c & bit_LZCNT) != 0;
     }
 #endif /* CONFIG_CPUID_H */
+}
 
+static void tcg_target_init(TCGContext *s)
+{
     s->tcg_target_available_regs[TCG_TYPE_I32] = ALL_GENERAL_REGS;
     if (TCG_TARGET_REG_BITS == 64) {
         s->tcg_target_available_regs[TCG_TYPE_I64] = ALL_GENERAL_REGS;

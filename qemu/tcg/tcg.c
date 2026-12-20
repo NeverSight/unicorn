@@ -47,6 +47,17 @@
 
 #include "tcg/tcg-op.h"
 
+#ifdef TCG_TARGET_SHARED_CONSTRAINTS
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#ifdef __ATOMIC_ACQUIRE
+#define TCG_SHARED_LAZY_CONSTRAINTS
+#endif
+#endif
+#endif
+
 #if UINTPTR_MAX == UINT32_MAX
 # define ELF_CLASS  ELFCLASS32
 #else
@@ -701,7 +712,11 @@ QEMU_BUILD_BUG_ON(ARRAY_SIZE(all_helpers) != TCG_HELPER_ID_COUNT);
 static void tcg_gen_call_info(TCGContext *s, const TCGHelperInfo *info,
                               TCGTemp *ret, int nargs, TCGTemp **args);
 
+#ifdef TCG_TARGET_SHARED_CONSTRAINTS
+static TCGOpDef host_defs[] = {
+#else
 static const TCGOpDef tcg_op_defs_org[] = {
+#endif
 #define DEF(s, oargs, iargs, cargs, flags) \
          { #s, oargs, iargs, cargs, iargs + oargs + cargs, flags },
 #include "tcg/tcg-opc.h"
@@ -759,40 +774,88 @@ void tcg_context_init(TCGContext *s)
     s->tree = g_tree_new_full(tb_tc_cmp, NULL, NULL, NULL);
 }
 
+/* Count only operands with register constraints, from the same opcode
+ * list as the definitions. Constant arguments require no storage. */
+enum {
+    TCG_CONSTRAINT_COUNT = 0
+#define DEF(s, oargs, iargs, cargs, flags) + (oargs) + (iargs)
+#include "tcg/tcg-opc.h"
+#undef DEF
+};
+
+static void process_op_def(TCGOpDef *def, TCGOpcode op);
+
+static void tcg_prepare_defs(TCGOpDef *defs, TCGArgConstraint *args, int *order)
+{
+    for (unsigned op = 0; op < NB_OPS; ++op) {
+        TCGOpDef *def = &defs[op];
+        unsigned n = def->nb_iargs + def->nb_oargs;
+        def->args_ct = args;
+        def->sorted_args = order;
+        def->constraints_ready = !n || (def->flags & TCG_OPF_NOT_PRESENT);
+#if defined(TCG_TARGET_SHARED_CONSTRAINTS) && !defined(TCG_SHARED_LAZY_CONSTRAINTS)
+        if (!def->constraints_ready) {
+            process_op_def(def, op);
+        }
+#endif
+        args += n;
+        order += n;
+    }
+}
+
+#ifdef TCG_TARGET_SHARED_CONSTRAINTS
+/* Each guest target is compiled separately. Host features and operand
+ * storage are initialized once per backend. The tables contain no guest
+ * state, callbacks or generated code pointers. */
+static void tcg_init_host_defs(void)
+{
+    static TCGArgConstraint args[TCG_CONSTRAINT_COUNT];
+    static int order[TCG_CONSTRAINT_COUNT];
+
+    tcg_target_detect_features();
+    tcg_prepare_defs(host_defs, args, order);
+}
+
+#ifdef _WIN32
+static BOOL CALLBACK tcg_prepare_once(PINIT_ONCE once, PVOID arg, PVOID *ctx)
+{
+    tcg_init_host_defs();
+    return TRUE;
+}
+#endif
+
+static void tcg_init_defs(TCGContext *s)
+{
+#ifdef _WIN32
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    if (!InitOnceExecuteOnce(&once, tcg_prepare_once, NULL, NULL)) {
+        tcg_abort();
+    }
+#else
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    if (pthread_once(&once, tcg_init_host_defs)) {
+        tcg_abort();
+    }
+#endif
+    s->tcg_op_defs = host_defs;
+}
+#else
+static void tcg_init_defs(TCGContext *s)
+{
+    s->tcg_op_defs = g_malloc(sizeof(tcg_op_defs_org));
+    memcpy(s->tcg_op_defs, tcg_op_defs_org, sizeof(tcg_op_defs_org));
+    tcg_prepare_defs(s->tcg_op_defs,
+                     g_new0(TCGArgConstraint, TCG_CONSTRAINT_COUNT),
+                     g_new0(int, TCG_CONSTRAINT_COUNT));
+}
+#endif
+
 static void tcg_init_codegen(TCGContext *s)
 {
-    int op, total_args, n, i;
-    TCGOpDef *def;
-    TCGArgConstraint *args_ct;
-    int *sorted_args;
+    int n, i;
     TCGTemp *ts;
 
-    // copy original tcg_op_defs_org for private usage
-    s->tcg_op_defs = g_malloc0(sizeof(tcg_op_defs_org));
-    memcpy(s->tcg_op_defs, tcg_op_defs_org, sizeof(tcg_op_defs_org));
-
-    /* Count total number of arguments and allocate the corresponding
-       space */
-    total_args = 0;
-    for(op = 0; op < NB_OPS; op++) {
-        def = &s->tcg_op_defs[op];
-        n = def->nb_iargs + def->nb_oargs;
-        total_args += n;
-    }
-
-    args_ct = g_malloc0(sizeof(TCGArgConstraint) * total_args);
-    sorted_args = g_malloc0(sizeof(int) * total_args);
-
-    for(op = 0; op < NB_OPS; op++) {
-        def = &s->tcg_op_defs[op];
-        def->args_ct = args_ct;
-        def->sorted_args = sorted_args;
-        n = def->nb_iargs + def->nb_oargs;
-        def->constraints_ready = n == 0 || (def->flags & TCG_OPF_NOT_PRESENT);
-        sorted_args += n;
-        args_ct += n;
-    }
-
+    tcg_init_defs(s);
     tcg_target_init(s);
 
     /* Reverse the order of the saved registers, assuming they're all at
@@ -2101,18 +2164,40 @@ static void process_op_def(TCGOpDef *def, TCGOpcode op)
     /* sort the constraints (XXX: this is just an heuristic) */
     sort_constraints(def, 0, def->nb_oargs);
     sort_constraints(def, def->nb_oargs, def->nb_iargs);
+#ifdef TCG_SHARED_LAZY_CONSTRAINTS
+    __atomic_store_n(&def->constraints_ready, true, __ATOMIC_RELEASE);
+#else
     def->constraints_ready = true;
+#endif
 }
 
-/* Host constraints are private to this engine. Most translations use
- * only a fraction of the opcodes. Build the constraints once, just before
- * the first liveness or register allocation pass that can read them. */
+#ifdef TCG_SHARED_LAZY_CONSTRAINTS
+/* Serialize only first use of a new opcode. Once published, an entry and
+ * both its arrays are read-only. Hosts without acquire/release builtins
+ * or pthreads finish the shared table in the one-time initialization. */
+static QEMU_NOINLINE void tcg_init_constraint(TCGOpDef *def, TCGOpcode op)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if (!def->constraints_ready) {
+        process_op_def(def, op);
+    }
+    pthread_mutex_unlock(&lock);
+}
+#endif
+
 static inline const TCGOpDef *tcg_constrained_op(TCGContext *s, TCGOpcode op)
 {
     TCGOpDef *def = &s->tcg_op_defs[op];
+#ifdef TCG_SHARED_LAZY_CONSTRAINTS
+    if (unlikely(!__atomic_load_n(&def->constraints_ready, __ATOMIC_ACQUIRE))) {
+        tcg_init_constraint(def, op);
+    }
+#elif !defined(TCG_TARGET_SHARED_CONSTRAINTS)
     if (unlikely(!def->constraints_ready)) {
         process_op_def(def, op);
     }
+#endif
     return def;
 }
 

@@ -109,11 +109,13 @@ static void release_common(void *t)
     cpu_breakpoint_remove_all(CPU(s->uc->cpu), BP_CPU);
 
     // Clean TCG.
+#ifndef TCG_TARGET_SHARED_CONSTRAINTS
     if (s->tcg_op_defs) {
         g_free(s->tcg_op_defs->args_ct);
         g_free(s->tcg_op_defs->sorted_args);
         g_free(s->tcg_op_defs);
     }
+#endif
 
     for (po = s->pool_first; po; po = to) {
         to = po->next;
