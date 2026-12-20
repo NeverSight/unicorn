@@ -5,6 +5,7 @@
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
+#include "exec/tb-hash.h"
 #include "exec/helper-proto.h"
 #include "exec/cpu_ldst.h"
 #include "qemu/atomic.h"
@@ -662,8 +663,24 @@ bool x86_can_link_pages(CPUState *cpu)
            scalar_mode(cpu, env, (env->hflags & HF_CS64_MASK) != 0);
 }
 
-/* Predict a single JMP r32/r64 from resident code only. No fetch,
- * exception or TLB fill may be introduced by this lookahead. */
+/* A dispatcher whose page has left the TLB is often still known from its
+ * own translated block. Invalidation removes stale entries from the jump
+ * cache, and linking checks the block that is actually reached. */
+static unsigned cached_dispatcher(CPUState *cpu, target_ulong pc)
+{
+    TranslationBlock *tb =
+        atomic_read(&cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)]);
+
+    if (!tb || tb->pc != pc || tb->cs_base || tb->icount != 1 ||
+        (tb_cflags(tb) & ~CF_CLUSTER_MASK)) {
+        return 0;
+    }
+    return tb->x86_register_jump;
+}
+
+/* Predict a single JMP r32/r64 from resident code or an existing block
+ * only. No fetch, exception or TLB fill may be introduced by this
+ * lookahead. */
 unsigned x86_dispatch_hint(CPUState *cpu, target_ulong pc)
 {
     CPUX86State *env = cpu->env_ptr;
@@ -671,11 +688,14 @@ unsigned x86_dispatch_hint(CPUState *cpu, target_ulong pc)
     const uint8_t *code;
     unsigned high = 0;
 
-    if (available < 2 || !x86_can_link_pages(cpu)) {
+    if (!x86_can_link_pages(cpu)) {
         return 0;
     }
     code = scalar_cached_code(env, pc, cpu_mmu_index(env, true));
     if (!code) {
+        return cached_dispatcher(cpu, pc);
+    }
+    if (available < 2) {
         return 0;
     }
     if ((env->hflags & HF_CS64_MASK) && (code[0] & 0xf0) == 0x40) {
