@@ -88,6 +88,48 @@ static void test_counted_loop_tail(void)
     OK(uc_close(uc));
 }
 
+static void test_counted_leaf(void)
+{
+    /* call leaf / add edx,3 / dec ecx / jnz / jmp end
+     * leaf: push edx / add eax,edx / pop edx / ret */
+    const uint8_t code[] = {0xe8, 9, 0, 0, 0, 0x83, 0xc2, 3, 0xff, 0xc9,
+                            0x75, 0xf4, 0xeb, 5, 0x52, 1, 0xd0, 0x5a, 0xc3};
+    const uint8_t offsets[] = {0, 14, 15, 17, 18, 5, 8, 10};
+    const uint8_t depth[] = {0, 1, 2, 2, 1, 0, 0, 0};
+    const uint32_t top = Data + Page, rounds = 43, zero = 0;
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uc_engine *uc;
+        unsigned slot = wide ? 8 : 4;
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        /* Every position in a complete iteration, including a suspended
+         * callee with a live return address and a saved register. */
+        for (unsigned i = 0; i < sizeof(offsets); ++i) {
+            unsigned done = 16 + i;
+            unsigned sum = 3 * done * (done - 1) / 2;
+            OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &rounds));
+            OK(uc_reg_write(uc, UC_X86_REG_EDX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_emu_start(uc, Code, Code + sizeof(code), 0,
+                            done * sizeof(offsets) + i));
+            check_reg(uc, UC_X86_REG_EIP, Code + offsets[i]);
+            check_reg(uc, UC_X86_REG_ESP, top - slot * depth[i]);
+            check_reg(uc, UC_X86_REG_ECX, rounds - done - (i >= 7));
+            check_reg(uc, UC_X86_REG_EDX, 3 * (done + (i >= 6)));
+            check_reg(uc, UC_X86_REG_EAX, sum + (i >= 3 ? 3 * done : 0));
+            uint32_t saved, ret;
+            OK(uc_mem_read(uc, top - 2 * slot, &saved, sizeof(saved)));
+            OK(uc_mem_read(uc, top - slot, &ret, sizeof(ret)));
+            TEST_CHECK(LEINT32(saved) == 3 * (done - (i < 2)));
+            TEST_CHECK(LEINT32(ret) == Code + 5);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_indirect_at_limit(void)
 {
     /* inc eax / jmp rdi */
@@ -1258,6 +1300,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"page_tail_and_fault", test_page_tail_and_fault},
              {"warm_loop", test_warm_loop},
              {"counted_loop_tail", test_counted_loop_tail},
+             {"counted_leaf", test_counted_leaf},
              {"indirect_at_limit", test_indirect_at_limit},
              {"smc_retry", test_smc_retry},
              {NULL, NULL}};

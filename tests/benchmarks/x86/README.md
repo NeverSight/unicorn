@@ -54,7 +54,7 @@ the run order, and compare medians from multiple runs.
 | stream | Update a circular 16 KiB buffer with scaled indexing |
 | array-sum, array-update | Sum a circular array or add a changing value to its elements using memory-source or memory-destination arithmetic |
 | cold-alu, short-alu, step-alu | Add a memory source and update it in place with XOR, then rotate and increment. Compare first use, repeated intervals and single stepping |
-| calls | Direct call, register save and restore, arithmetic and return |
+| calls, counted-calls | Direct call, register save and restore, arithmetic and return, with an exact instruction budget for counted-calls |
 | distant-hook, local-hook | The memory loop with a read/write observer on a different page or the accessed page |
 | counted, traced | Integer loop with an exact instruction limit or one callback per instruction |
 | counted-memory, counted-array | Repeat memory and array-update with an exact instruction budget. Check the full RAM image and final registers |

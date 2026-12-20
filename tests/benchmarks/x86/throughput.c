@@ -84,6 +84,7 @@ enum workload {
     signed_count,
     counted_memory,
     counted_array,
+    counted_calls,
     workload_count
 };
 
@@ -101,7 +102,7 @@ static const char *const names[] = {
     "pointer-ring", "signed-branch", "cold-observed-alu", "short-observed-alu",
     "step-block", "step-observed", "counted-block", "counted-probes",
     "counted-observed", "short-switch", "unsigned-bound", "signed-bound",
-    "signed-count", "counted-memory", "counted-array"};
+    "signed-count", "counted-memory", "counted-array", "counted-calls"};
 
 static bool increasing(enum workload w)
 {
@@ -562,10 +563,12 @@ static void run(uc_mode mode, enum workload workload)
 {
     /* Use identical guest bytes and expected state with and without a budget. */
     const enum workload w = workload == counted_memory ? memory_loop :
-                            workload == counted_array ? array_update : workload;
+                            workload == counted_array ? array_update :
+                            workload == counted_calls ? calls : workload;
     const bool budget = w == counted || w == counted_block ||
                         w == counted_probes || w == counted_observed ||
-                        workload == counted_memory || workload == counted_array;
+                        workload == counted_memory || workload == counted_array ||
+                        workload == counted_calls;
     if (w == vector || w == string_copy || w == string_fill) {
         run_bulk(mode, w);
         return;
