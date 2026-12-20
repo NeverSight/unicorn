@@ -3127,6 +3127,73 @@ static void test_leaf_call_guards(void)
     }
 }
 
+static void set_indirect_target(uc_engine *uc, bool wide, uint64_t target)
+{
+    if (wide) {
+        OK(uc_reg_write(uc, UC_X86_REG_RBX, &target));
+    } else {
+        uint32_t low = target;
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &low));
+    }
+}
+
+/* A warm indirect exit must still use the live register, including
+ * when the low address bits match and when the first target is replaced. */
+static void test_indirect_targets(void)
+{
+    const uint8_t jump[] = {0x2e, 0xff, 0xe3}; /* jmp ebx/rbx */
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uint64_t base = Code + (m ? UINT64_C(1) << 32 : 0);
+        uint64_t targets[] = {base + 32, base + 64, base + Page + 32,
+                              m ? Code + 32 : Data + 32};
+        int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, base, 2 * Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, targets[3] - 32, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, base, jump, sizeof(jump)));
+        for (unsigned i = 0; i < 4; ++i) {
+            uint8_t code[] = {0x83, 0xc0, i + 1, 0xeb, 1, 0xcc};
+            OK(uc_mem_write(uc, targets[i], code, sizeof(code)));
+        }
+        for (unsigned i = 0; i < 32; ++i) {
+            unsigned slot = (i & 1) ? ((i >> 1) % 4) : 0;
+            uint64_t target = targets[slot];
+            uint32_t zero = 0;
+            if (i == 8) {
+                uint8_t addend = 7;
+                OK(uc_mem_write(uc, targets[0] + 2, &addend, 1));
+            }
+            if (i == 16) {
+                OK(uc_ctl_remove_cache(uc, targets[0], targets[0] + 5));
+            }
+            if (i == 24) {
+                OK(uc_ctl_flush_tb(uc));
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            set_indirect_target(uc, m, target);
+            OK(uc_emu_start(uc, base, target + 6, 0, 0));
+            TEST_CHECK(read_reg(uc, ip, m) == target + 6);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                       (i >= 8 && !slot ? 7 : slot + 1));
+        }
+
+        uint64_t target = targets[0];
+        set_indirect_target(uc, m, target);
+        OK(uc_emu_start(uc, base, target, 0, 0));
+        TEST_CHECK(read_reg(uc, ip, m) == target);
+        OK(uc_emu_start(uc, base, target + 6, 0, 1));
+        TEST_CHECK(read_reg(uc, ip, m) == target);
+        target = base + 2 * Page;
+        set_indirect_target(uc, m, target);
+        uc_assert_err(UC_ERR_FETCH_UNMAPPED,
+                      uc_emu_start(uc, base, base + Page, 0, 0));
+        TEST_CHECK(read_reg(uc, ip, m) == target);
+        OK(uc_close(uc));
+    }
+}
+
 static void test_return_targets(void)
 {
     /* Two callers share the same RET but resume at different instructions. */
@@ -3518,6 +3585,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"packed_products", test_packed_products},
              {"leaf_call_loops", test_leaf_call_loops},
              {"leaf_call_guards", test_leaf_call_guards},
+             {"indirect_targets", test_indirect_targets},
              {"return_targets", test_return_targets},
              {"loop_cmov", test_loop_cmov},
              {"conditional_loop", test_conditional_loop},
