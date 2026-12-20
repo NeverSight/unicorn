@@ -3173,6 +3173,80 @@ static void set_indirect_target(uc_engine *uc, bool wide, uint64_t target)
     }
 }
 
+/* The source keeps its mapping while the target switches between a
+ * direct mapping and a different page reached through the guest MMU. */
+static void check_indirect_mapping(uc_engine *uc, uint32_t expected)
+{
+    uint32_t zero = 0;
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+    OK(uc_emu_start(uc, Code, Data + 5, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Data + 5);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == expected);
+    TEST_MSG("expected %u", expected);
+}
+
+static void test_indirect_paging(void)
+{
+    enum {
+        Other = Data + Page,
+        Directory = Other + Page,
+        Table = Directory + Page,
+        Identity = Table + Page,
+        DirectTable = Identity + Page
+    };
+    const uint8_t source[] = {0xff, 0xc0, 0xff, 0xe3}; /* inc eax; jmp ebx */
+    uint8_t target[] = {0x83, 0xc0, 7, 0xeb, 0}; /* add eax,7; jmp +0 */
+    uint32_t cr0, paging, cr3 = Directory;
+    uint32_t pde = LEINT32(Table | 7);
+    uint32_t pte = LEINT32(Code | 7);
+    uc_engine *uc;
+    uc_context *saved;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, DirectTable + Page - Data, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, source, sizeof(source)));
+    OK(uc_mem_write(uc, Data, target, sizeof(target)));
+    target[2] = 13;
+    OK(uc_mem_write(uc, Other, target, sizeof(target)));
+    OK(uc_mem_write(uc, Directory, &pde, sizeof(pde)));
+    OK(uc_mem_write(uc, Table + (Code / Page) * 4, &pte, sizeof(pte)));
+    pte = LEINT32(Other | 7);
+    OK(uc_mem_write(uc, Table + (Data / Page) * 4, &pte, sizeof(pte)));
+    pde = LEINT32(DirectTable | 7);
+    pte = LEINT32(Code | 7);
+    OK(uc_mem_write(uc, Identity, &pde, sizeof(pde)));
+    OK(uc_mem_write(uc, DirectTable + (Code / Page) * 4, &pte, sizeof(pte)));
+    pte = LEINT32(Data | 7);
+    OK(uc_mem_write(uc, DirectTable + (Data / Page) * 4, &pte, sizeof(pte)));
+    OK(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+    OK(uc_reg_read(uc, UC_X86_REG_CR0, &cr0));
+    paging = cr0 | (1u << 31);
+    set_indirect_target(uc, false, Data);
+    OK(uc_context_alloc(uc, &saved));
+    for (unsigned i = 0; i < 4; ++i) {
+        check_indirect_mapping(uc, 8);
+        check_indirect_mapping(uc, 8);
+        if (i & 1) {
+            OK(uc_context_restore(uc, saved));
+        } else {
+            OK(uc_reg_write(uc, UC_X86_REG_CR0, &paging));
+            OK(uc_context_save(uc, saved));
+        }
+        check_indirect_mapping(uc, 14);
+        check_indirect_mapping(uc, 14);
+        /* Leave paging enabled and change only the page directory. */
+        cr3 = Identity;
+        OK(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+        check_indirect_mapping(uc, 8);
+        OK(uc_context_restore(uc, saved));
+        check_indirect_mapping(uc, 14);
+        OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+    }
+    OK(uc_context_free(saved));
+    OK(uc_close(uc));
+}
+
 /* A warm indirect exit must still use the live register, including
  * when the low address bits match and when the first target is replaced. */
 static void test_indirect_targets(void)
@@ -3982,6 +4056,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"leaf_call_loops", test_leaf_call_loops},
              {"leaf_call_guards", test_leaf_call_guards},
              {"indirect_targets", test_indirect_targets},
+             {"indirect_paging", test_indirect_paging},
              {"forward_countdown", test_forward_countdown},
              {"forward_countdown_fault", test_forward_countdown_fault},
              {"countdown_sums", test_countdown_sums},
