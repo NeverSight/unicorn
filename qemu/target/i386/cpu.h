@@ -2,7 +2,7 @@
  * i386 virtual CPU header
  *
  *  Copyright (c) 2003 Fabrice Bellard
- * Modified by NeverD contributors, 2026-12-19: cache scalar steps outside CPU snapshots.
+ * Modified by NeverD contributors, 2026-12-19: cache scalar steps and loop bounds outside CPU snapshots.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2431,6 +2431,7 @@ struct X86CPU {
     /* Guest bounds for one guarded prefix. No host mappings are retained. */
     target_ulong loop_window_start;
     target_ulong loop_window_limit;
+    uint64_t loop_trips; /* Distance in, budgeted whole iterations out. */
 
     uint64_t ucode_rev;
 

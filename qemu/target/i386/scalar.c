@@ -1401,29 +1401,29 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
         ((access & X86_LOOP_SSE2) && !loop_sse2_enabled(env))) {
         return 0;
     }
-    if (!width) {
-        /* Register loops return a nonzero trip allowance and incoming CF.
-         * A counted loop passes its counter instead of a memory address.
-         * Leave at least one instruction and the final trip to TCG. */
-        uintptr_t trips = 1;
-        if (tb_cflags(tb) & CF_UC_COUNT) {
-            uc_engine *uc = env->uc;
-            if (uc->emu_counter >= uc->emu_count || addr <= 1) {
-                return 0;
-            }
-            size_t left = uc->emu_count - uc->emu_counter;
-            trips = MIN((left - 1) / tb->icount, addr - 1);
-            trips = MIN(trips, INT32_MAX);
-            if (!trips) {
-                return 0;
-            }
+    if (tb_cflags(tb) & CF_UC_COUNT) {
+        /* The complete linear body costs exactly tb->icount. Leave one
+         * instruction and the final iteration for the ordinary TB. */
+        X86CPU *cpu = X86_CPU(env_cpu(env));
+        uc_engine *uc = env->uc;
+        if (uc->emu_counter >= uc->emu_count || cpu->loop_trips <= 1) {
+            return 0;
         }
+        size_t left = uc->emu_count - uc->emu_counter;
+        uint64_t allowed = MIN((left - 1) / tb->icount, cpu->loop_trips - 1);
+        if (!allowed) {
+            return 0;
+        }
+        cpu->loop_trips = MIN(allowed, INT32_MAX);
+    }
+    if (!width) {
+        /* Register loops return a nonzero tag and the incoming CF. */
         unsigned carry = 0;
         if (access & X86_LOOP_KEEP_CARRY) {
             carry = helper_cc_compute_c(env->cc_dst, env->cc_src,
                                         env->cc_src2, env->cc_op);
         }
-        return (trips << 1) | carry;
+        return 2 | carry;
     }
     if (offset > TARGET_PAGE_SIZE - width) {
         return 0;
@@ -1846,9 +1846,9 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             loop->carry = i;
         }
     }
-    /* Only a linear register loop has a constant cost and no fault
-     * boundary between the entry guard and the completed back edge. */
-    if ((tb_cflags(tb) & CF_UC_COUNT) && (loop->select || loop->memory)) {
+    /* Only linear iterations have a constant instruction cost. A failed
+     * RAM window check spills before any operation of the next iteration. */
+    if ((tb_cflags(tb) & CF_UC_COUNT) && loop->select) {
         return false;
     }
     /* A conditional result must not supply the carry for DEC. */
