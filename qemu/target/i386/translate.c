@@ -3011,7 +3011,7 @@ static void gen_jmp(DisasContext *s, target_ulong eip)
  * actual full-width PC on every execution, and let the ordinary direct
  * link machinery own patching and invalidation. An unlinked exit can
  * learn a new same-page target. Other targets take the normal lookup. */
-static void gen_near_indirect(DisasContext *s)
+static void gen_near_indirect(DisasContext *s, bool register_jump)
 {
     TCGContext *ctx = s->uc->tcg_ctx;
     TranslationBlock *tb = s->base.tb;
@@ -3028,6 +3028,7 @@ static void gen_near_indirect(DisasContext *s)
         gen_update_cc_op(s);
         set_cc_op(s, CC_OP_DYNAMIC);
         tb->x86_linked_pc = tb->pc;
+        tb->x86_register_jump = register_jump;
         source = tcg_const_ptr(ctx, tb);
         tcg_gen_ld_tl(ctx, s->tmp0, source,
                       offsetof(TranslationBlock, x86_linked_pc));
@@ -18382,7 +18383,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             next_eip = s->pc - s->cs_base;
             tcg_gen_movi_tl(tcg_ctx, s->T1, next_eip);
             gen_push_v(s, s->T1);
-            gen_near_indirect(s);
+            gen_near_indirect(s, false);
             break;
         case 3: /* lcall Ev */
             if (mod == 3) {
@@ -18410,7 +18411,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
             }
-            gen_near_indirect(s);
+            gen_near_indirect(s, mod == 3 && dflag != MO_16);
             break;
         case 5: /* ljmp Ev */
             if (mod == 3) {

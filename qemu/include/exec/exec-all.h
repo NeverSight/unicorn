@@ -378,6 +378,9 @@ struct TranslationBlock {
     uintptr_t jmp_list_next[2];
     uintptr_t jmp_dest[2];
     uint32_t hash;  // unicorn needs this hash to remove this TB from QHT cache
+#ifdef TARGET_I386
+    bool x86_register_jump;
+#endif
 };
 
 // extern bool parallel_cpus;

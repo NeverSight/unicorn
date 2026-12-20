@@ -2302,6 +2302,100 @@ static bool scalar_loop_stride(X86ScalarLoop *loop, bool code64)
     return true;
 }
 
+/* Direct links are installed by the regular translator only. Decode
+ * exactly its register instructions followed by JMP r32/r64. */
+bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
+                            X86RegisterLink *link)
+{
+    CPUX86State *env = cpu->env_ptr;
+    bool code64 = (tb->flags & HF_CS64_MASK) != 0;
+    unsigned offset = 0;
+    unsigned available = TARGET_PAGE_SIZE - (tb->pc & ~TARGET_PAGE_MASK);
+    const uint8_t *code;
+
+    if (tb->icount < 2 || !tb->size ||
+        tb->icount - 1 > X86_LOOP_MAX_INSNS || tb->size > available ||
+        tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - tb->size ||
+        tb->cs_base || (tb_cflags(tb) & ~CF_CLUSTER_MASK) ||
+        !x86_loop_allowed(env, tb)) {
+        return false;
+    }
+    code = scalar_cached_code(env, tb->pc, cpu_mmu_index(env, true));
+    if (!code) {
+        return false;
+    }
+    link->read = link->written = 0;
+    link->save_flags = false;
+    link->cc = CC_OP_DYNAMIC;
+    link->count = tb->icount - 1;
+    for (unsigned i = 0; i < link->count; ++i) {
+        X86ScalarInsn *op = &link->ops[i];
+        int size = decode_loop_op(code + offset, tb->size - offset, code64, op);
+        if (size <= 0) {
+            return false;
+        }
+        offset += size;
+        unsigned input;
+        switch (op->op) {
+        case SC_MOV:
+        case SC_LEA:
+            input = scalar_sources(op);
+            break;
+        case SC_BSWAP:
+            input = 1u << op->dst;
+            break;
+        case SC_INC:
+        case SC_DEC:
+            link->cc = (op->op == SC_INC ? CC_OP_INCL : CC_OP_DECL) +
+                       op->wide;
+            link->last_flags = i;
+            input = 1u << op->dst;
+            break;
+        case SC_CMOV:
+            /* The host producer must immediately precede this consumer.
+             * INC/DEC preserve guest carry, not the host's incoming CF. */
+            if (!i || link->cc == CC_OP_DYNAMIC || link->last_flags != i - 1 ||
+                !(env->features[FEAT_1_EDX] & CPUID_CMOV) ||
+                (op->condition & ~1) == X86_CONDITION_B ||
+                (op->condition | 1) == X86_CONDITION_A) {
+                return false;
+            }
+            input = (1u << op->dst) | (1u << op->src);
+            break;
+        default:
+            return false;
+        }
+        link->read |= input & ~link->written;
+        link->written |= 1u << op->dst;
+    }
+    unsigned rex = 0;
+    if (code64 && offset < tb->size && (code[offset] & 0xf0) == 0x40) {
+        rex = code[offset++];
+    }
+    if (offset + 2 != tb->size || code[offset] != 0xff ||
+        (code[offset + 1] & 0xf8) != 0xe0) {
+        return false;
+    }
+    link->target = (code[offset + 1] & 7) | ((rex & 1) << 3);
+    link->read |= (1u << link->target) & ~link->written;
+    /* Specialize for a common incoming carry representation. The
+     * emitter checks the actual tag before reusing CC_SRC. */
+    link->input_cc = link->cc;
+    if (link->cc != CC_OP_DYNAMIC) {
+        if (env->cc_op >= CC_OP_INCB && env->cc_op <= CC_OP_DECQ) {
+            link->input_cc = env->cc_op;
+        }
+        /* Later writes can replace the result without changing flags. */
+        for (unsigned i = link->last_flags + 1; i < link->count; ++i) {
+            if (link->ops[i].dst == link->ops[link->last_flags].dst) {
+                link->save_flags = true;
+                break;
+            }
+        }
+    }
+    return true;
+}
+
 /* Recognize a complete, single-page counter loop. The canonical TB
  * remains the fallback for every rejected entry. */
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,

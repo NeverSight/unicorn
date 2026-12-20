@@ -1884,6 +1884,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tb->x86_loop_size = 0;
     tb->x86_loop_icount = 0;
     tb->x86_loop_before = 0;
+    tb->x86_register_jump = false;
 #endif
     tcg_func_start(tcg_ctx);
 

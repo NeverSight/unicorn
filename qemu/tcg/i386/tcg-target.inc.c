@@ -1687,14 +1687,6 @@ static inline void tcg_out_call(TCGContext *s, tcg_insn_unit *dest)
     tcg_out_branch(s, 1, dest);
 }
 
-#if defined(TARGET_X86_64) && TCG_TARGET_REG_BITS == 64 && UINTPTR_MAX == UINT64_MAX
-#define TCG_TARGET_HAS_TB_PREFIX
-#include "x86-loop.inc.c"
-#ifdef X86_SHORT_NATIVE
-#include "x86-short.inc.c"
-#endif
-#endif
-
 static void tcg_out_jmp(TCGContext *s, tcg_insn_unit *dest)
 {
     tcg_out_branch(s, 0, dest);
@@ -1714,6 +1706,26 @@ static void tcg_out_nopn(TCGContext *s, int n)
     }
     tcg_out8(s, 0x90);
 }
+
+/* Direct jump displacements must be aligned for atomic patching. */
+static void tcg_out_direct_jump(TCGContext *s, unsigned idx)
+{
+    int gap = tcg_pcrel_diff(s, QEMU_ALIGN_PTR_UP(s->code_ptr + 1, 4));
+    if (gap != 1) {
+        tcg_out_nopn(s, gap - 1);
+    }
+    tcg_out8(s, OPC_JMP_long);
+    s->tb_jmp_insn_offset[idx] = tcg_current_code_size(s);
+    tcg_out32(s, 0);
+}
+
+#if defined(TARGET_X86_64) && TCG_TARGET_REG_BITS == 64 && UINTPTR_MAX == UINT64_MAX
+#define TCG_TARGET_HAS_TB_PREFIX
+#include "x86-loop.inc.c"
+#ifdef X86_SHORT_NATIVE
+#include "x86-short.inc.c"
+#endif
+#endif
 
 #include "../tcg-ldst.inc.c"
 
@@ -2309,18 +2321,17 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         break;
     case INDEX_op_goto_tb:
         if (s->tb_jmp_insn_offset) {
-            /* direct jump method */
-            int gap;
-            /* jump displacement must be aligned for atomic patching;
-             * see if we need to add extra nops before jump
-             */
-            gap = tcg_pcrel_diff(s, (void *)(QEMU_ALIGN_PTR_UP(s->code_ptr + 1, 4)));
-            if (gap != 1) {
-                tcg_out_nopn(s, gap - 1);
+#ifdef TCG_TARGET_HAS_TB_PREFIX
+            /* The guarded prefix and canonical path both commit EIP
+             * before chaining. Reuse the prefix jump (one opcode byte
+             * before the aligned displacement) and its reset stub. */
+            if (s->tb_jmp_reset_offset[a0] != TB_JMP_RESET_OFFSET_INVALID) {
+                tcg_out_branch(s, 0,
+                               s->code_buf + s->tb_jmp_insn_offset[a0] - 1);
+                break;
             }
-            tcg_out8(s, OPC_JMP_long); /* jmp im */
-            s->tb_jmp_insn_offset[a0] = tcg_current_code_size(s);
-            tcg_out32(s, 0);
+#endif
+            tcg_out_direct_jump(s, a0);
         } else {
             /* indirect jump method */
             tcg_out_modrm_offset(s, OPC_GRP5, EXT5_JMPN_Ev, -1,

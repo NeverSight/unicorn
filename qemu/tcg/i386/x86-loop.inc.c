@@ -318,6 +318,137 @@ static void tcg_out_loop_account(TCGContext *s, const X86ScalarInsn *latch,
                offsetof(uc_engine, emu_counter));
 }
 
+/* All guest writes wait for the target comparison. The slow path
+ * re-enters the original block with no CPU state changes. */
+static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
+{
+    static const TCGReg available[] = {
+        TCG_REG_RCX, TCG_REG_RBX, TCG_REG_RDI, TCG_REG_RSI,
+        TCG_REG_R8, TCG_REG_R9, TCG_REG_R10, TCG_REG_R11,
+        TCG_REG_R12, TCG_REG_R13, TCG_REG_R14, TCG_REG_R15,
+    };
+    const int decr = (int)offsetof(ArchCPU, neg.icount_decr.u32) -
+                     (int)offsetof(ArchCPU, env);
+    X86RegisterLink link;
+    TCGReg regs[CPU_NB_REGS];
+    unsigned assigned = 0;
+    TCGReg cc = TCG_REG_RDX;
+    TCGLabel *normal;
+    unsigned used, body;
+    bool compact;
+
+    if (!s->tb_jmp_insn_offset ||
+        !x86_plan_register_link(s->uc->cpu, tb, &link)) {
+        return false;
+    }
+    used = link.read | link.written;
+    if (ctpop32(used) > ARRAY_SIZE(available)) {
+        return false;
+    }
+    /* MOVABS is the longest accepted operation. GPR loads/stores
+     * use RBP + disp8. From the first short forward branch allow
+     * 9 bytes for the CC tag test, 3 for a saved result, 9 for the
+     * target test, 7 for CC_DST, 8 for the aligned jump, 7 for EIP,
+     * 10 for the TB pointer and 6 for the return branch. Writing a
+     * different CC tag needs a further 10 bytes. */
+    enum {
+        MaxOp = 10, MaxGpr = 4, MaxTail = 9 + 3 + 9 + 7 + 8 + 7 + 10 + 6
+    };
+    QEMU_BUILD_BUG_ON(offsetof(CPUX86State, regs[CPU_NB_REGS - 1]) > INT8_MAX);
+    QEMU_BUILD_BUG_ON(CC_OP_DECQ > INT8_MAX);
+    QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS * MaxOp +
+                      2 * ARRAY_SIZE(available) * MaxGpr + 192 > TCG_HIGHWATER);
+    body = link.count * MaxOp +
+           (ctpop32(link.read) + ctpop32(link.written)) * MaxGpr;
+    compact = body + MaxTail + (link.input_cc != link.cc ? 10 : 0) <= INT8_MAX;
+    normal = gen_new_label(s);
+    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, decr);
+    tcg_out8(s, 0);
+    tcg_out_jxx(s, JCC_JS, normal, 0);
+
+    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_RAX, TCG_AREG0,
+               offsetof(CPUX86State, uc));
+    QEMU_BUILD_BUG_ON(offsetof(uc_engine, active_hook_entries) !=
+                      offsetof(uc_engine, nested_level) + sizeof(uint32_t));
+    /* Test the live level, exit policy and hook count together. */
+    tcg_out_modrm_offset(s, OPC_ARITH_EvIb | P_REXW, ARITH_CMP, TCG_REG_RAX,
+                         offsetof(uc_engine, nested_level));
+    tcg_out8(s, 1);
+    tcg_out_jxx(s, JCC_JNE, normal, 0);
+
+    /* The selected exit was outside this block at translation.
+     * Only enter while it remains on the same side. */
+    bool after = s->uc->exits[0] >= tb->pc + tb->size;
+    uint64_t bound = after ? tb->pc + tb->size : tb->pc;
+    if ((int64_t)bound == (int32_t)bound) {
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIz | P_REXW, ARITH_CMP, TCG_REG_RAX,
+                             offsetof(uc_engine, exits));
+        tcg_out32(s, bound);
+        tcg_out_jxx(s, after ? JCC_JB : JCC_JAE, normal, compact);
+    } else {
+        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RDX, bound);
+        tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, TCG_REG_RDX, TCG_REG_RAX,
+                             offsetof(uc_engine, exits));
+        tcg_out_jxx(s, after ? JCC_JA : JCC_JBE, normal, compact);
+    }
+
+    /* INC and DEC leave the incoming carry intact. Only reuse it
+     * if the lazy input already holds carry by itself in CC_SRC. */
+    if (link.cc != CC_OP_DYNAMIC) {
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0,
+                             offsetof(CPUX86State, cc_op));
+        tcg_out8(s, link.input_cc);
+        tcg_out_jxx(s, JCC_JNE, normal, compact);
+    }
+    for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
+        if (used & (1u << r)) {
+            regs[r] = available[assigned++];
+            if (link.read & (1u << r)) {
+                tcg_out_ld(s, TCG_TYPE_I64, regs[r], TCG_AREG0,
+                           offsetof(CPUX86State, regs[r]));
+            }
+        }
+    }
+    for (unsigned i = 0; i < link.count; ++i) {
+        const X86ScalarInsn *op = &link.ops[i];
+        tcg_out_loop_op(s, op, regs, regs[op->dst], false, TCG_REG_RAX,
+                        -1, 0, op->value);
+        if (link.cc != CC_OP_DYNAMIC && i == link.last_flags) {
+            cc = regs[op->dst];
+            if (link.save_flags) {
+                tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RDX, cc);
+                cc = TCG_REG_RDX;
+            }
+        }
+    }
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, regs[link.target], -1,
+                         (intptr_t)&tb->x86_linked_pc);
+    tcg_out_jxx(s, JCC_JNE, normal, compact);
+
+    for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
+        if (link.written & (1u << r)) {
+            tcg_out_st(s, TCG_TYPE_I64, regs[r], TCG_AREG0,
+                       offsetof(CPUX86State, regs[r]));
+        }
+    }
+    if (link.cc != CC_OP_DYNAMIC) {
+        tcg_out_st(s, TCG_TYPE_I64, cc, TCG_AREG0,
+                   offsetof(CPUX86State, cc_dst));
+        if (link.input_cc != link.cc) {
+            tcg_out_sti(s, TCG_TYPE_I32, link.cc, TCG_AREG0,
+                        offsetof(CPUX86State, cc_op));
+        }
+    }
+    tcg_out_st(s, TCG_TYPE_I64, regs[link.target], TCG_AREG0,
+               offsetof(CPUX86State, eip));
+    tcg_out_direct_jump(s, 0);
+    set_jmp_reset_offset(s, 0);
+    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_RAX, (uintptr_t)tb);
+    tcg_out_branch(s, 0, s->tb_ret_addr);
+    tcg_out_label(s, normal, s->code_ptr);
+    return true;
+}
+
 static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
 {
     static const TCGReg available[] = {
@@ -335,6 +466,9 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS > 32);
     QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS * 16 + ARRAY_SIZE(available) * 16 +
                       LOOP_XMM_COUNT * 20 + 352 > TCG_HIGHWATER);
+    if (tb->x86_register_jump && tcg_out_register_link(s, tb)) {
+        return;
+    }
     if (!x86_plan_loop(s->uc->cpu, tb, &loop)) {
         return;
     }

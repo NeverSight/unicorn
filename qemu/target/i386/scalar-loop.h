@@ -80,6 +80,19 @@ typedef struct X86ScalarLoop {
     bool output_zext; /* The address uses a zero-extended dword cursor. */
 } X86ScalarLoop;
 
+typedef struct X86RegisterLink {
+    X86ScalarInsn ops[X86_LOOP_MAX_INSNS];
+    unsigned read, written;
+    unsigned count;
+    unsigned target;
+    unsigned last_flags;
+    bool save_flags;
+    CCOp input_cc, cc;
+} X86RegisterLink;
+
+bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
+                            X86RegisterLink *link);
+
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
                    X86ScalarLoop *loop);
 uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
