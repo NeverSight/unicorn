@@ -142,6 +142,61 @@ double time_emulation(uc_engine *uc, uint64_t start, uint64_t end)
 #define TCG_MAX_INSNS (512) // from tcg.h
 #define CODE_LEN TB_COUNT *TCG_MAX_INSNS
 
+/* Populate thousands of distinct blocks, invalidate individual entries,
+ * then repeat after a complete reset. Exercise lookup in a different order
+ * from insertion, including entries copied during hash table growth. */
+static void test_uc_ctl_tb_growth(void)
+{
+    enum { Slots = 4096, Stride = 8 };
+    uint8_t program[Slots * Stride];
+    uc_tb published[Slots];
+    uc_engine *uc;
+    uint64_t base = 0x10000;
+    for (unsigned i = 0; i < Slots; ++i) {
+        uint8_t *p = program + i * Stride;
+        p[0] = 0xb8; /* mov eax,i */
+        p[1] = i;
+        p[2] = i >> 8;
+        p[3] = p[4] = 0;
+        p[5] = 0xeb; /* jmp next */
+        p[6] = 1;
+        p[7] = 0xcc;
+    }
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, base, sizeof(program), UC_PROT_ALL));
+    OK(uc_mem_write(uc, base, program, sizeof(program)));
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned i = 0; i < Slots; ++i) {
+            uint64_t pc = base + i * Stride;
+            OK(uc_ctl_request_cache(uc, pc, &published[i]));
+        }
+        for (unsigned j = 0; j < Slots; ++j) {
+            unsigned i = (j * 251) % Slots;
+            uint64_t pc = base + i * Stride;
+            uc_tb tb = {0};
+            OK(uc_ctl_request_cache(uc, pc, &tb));
+            /* TCG can end the block after MOV near a page boundary. */
+            TEST_CHECK(tb.pc == pc && tb.size == published[i].size &&
+                       tb.icount == published[i].icount &&
+                       ((tb.size == 7 && tb.icount == 2) ||
+                        (tb.size == 5 && tb.icount == 1)));
+            TEST_MSG("slot=%u addr=%llx size=%u count=%u", i,
+                     (unsigned long long)tb.pc, tb.size, tb.icount);
+            if (!(j % 61)) {
+                uint8_t high = pass + 1;
+                uint32_t value = 0;
+                OK(uc_mem_write(uc, pc + 4, &high, 1));
+                OK(uc_ctl_remove_cache(uc, pc, pc + Stride));
+                OK(uc_emu_start(uc, pc, pc + Stride, 0, 0));
+                OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+                TEST_CHECK(value == (i | ((uint32_t)high << 24)));
+            }
+        }
+        OK(uc_ctl_flush_tb(uc));
+    }
+    OK(uc_close(uc));
+}
+
 static void test_uc_ctl_tb_cache(void)
 {
     uc_engine *uc;
@@ -406,6 +461,7 @@ TEST_LIST = {
     {"test_uc_ctl_time_out", test_uc_ctl_time_out},
     {"test_uc_ctl_exits", test_uc_ctl_exits},
     {"test_uc_ctl_tb_cache", test_uc_ctl_tb_cache},
+    {"test_uc_ctl_tb_growth", test_uc_ctl_tb_growth},
 #ifdef UNICORN_HAS_ARM
     {"test_uc_ctl_change_page_size", test_uc_ctl_change_page_size},
     {"test_uc_ctl_arm_cpu", test_uc_ctl_arm_cpu},
