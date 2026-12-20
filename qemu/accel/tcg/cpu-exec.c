@@ -30,6 +30,9 @@
 #include "exec/tb-lookup.h"
 #include "sysemu/cpus.h"
 #include "uc_priv.h"
+#ifdef TARGET_I386
+#include "fast-guard.h"
+#endif
 
 /* -icount align implementation. */
 
@@ -635,9 +638,9 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
     // rcu_read_lock();
 
     cc->cpu_exec_enter(cpu);
-    if (uc->refresh_fast_guard) {
-        uc->refresh_fast_guard(uc);
-    }
+#ifdef TARGET_I386
+    x86_publish_fast_guard(uc);
+#endif
 
     /* Calculate difference between guest clock and host clock.
      * This delay includes the delay of the last cycle, so

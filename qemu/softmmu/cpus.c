@@ -218,14 +218,8 @@ static inline gboolean uc_exit_invalidate_iter(gpointer key, gpointer val, gpoin
     return false;
 }
 
-static void uc_invalidate_exit_tbs(struct uc_struct *uc)
+static QEMU_NOINLINE void uc_invalidate_exit_tbs_cached(struct uc_struct *uc)
 {
-#ifdef TARGET_I386
-    if (!uc->use_exits && uc->nested_level == 1 &&
-        uc->exits[0] > uc->tcg_ctx->x86_last_code_byte) {
-        return;
-    }
-#endif
     /* A scalar-only run may never create a TB. There is then no cached
      * block crossing the exit and no reason to probe its guest page. */
     if (!tcg_nb_tbs(uc->tcg_ctx)) {
@@ -244,6 +238,18 @@ static void uc_invalidate_exit_tbs(struct uc_struct *uc)
                                     (gpointer)uc);
         }
     }
+}
+
+/* Runs on either side of each start. Keep the common no-op inline. */
+static inline void uc_invalidate_exit_tbs(struct uc_struct *uc)
+{
+#ifdef TARGET_I386
+    if (!uc->use_exits && uc->nested_level == 1 &&
+        uc->exits[0] > uc->tcg_ctx->x86_last_code_byte) {
+        return;
+    }
+#endif
+    uc_invalidate_exit_tbs_cached(uc);
 }
 
 #ifdef TARGET_I386
@@ -301,3 +307,13 @@ void vm_start(struct uc_struct* uc)
 {
     resume_all_vcpus(uc);
 }
+
+#ifdef TARGET_I386
+/* start_vm without its generic setup: the caller has set the exit and
+ * the run flags. In 32-bit and 64-bit modes the PC is EIP or RIP. */
+void x86_observed_run(uc_engine *uc, uint64_t pc)
+{
+    ((CPUX86State *)uc->cpu->env_ptr)->eip = pc;
+    resume_all_vcpus(uc);
+}
+#endif

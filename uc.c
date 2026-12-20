@@ -1120,6 +1120,30 @@ static bool cold_x86_trace(uc_engine *uc, uint64_t begin, uint64_t until)
     return true;
 }
 
+#ifdef UNICORN_HAS_X86
+/* After its cold-trace phase, a repeated observed interval needs nothing
+ * else from start_vm: cold_x86_trace would neither change state nor ask
+ * for a scalar entry, and the caller has excluded count hooks, timeouts,
+ * exit lists, snapshots and MMIO. Make the same assignments start_vm makes
+ * for this run and resume the CPU. Kept out of line: uc_emu_start is on
+ * the single-step path, which is sensitive to its size. */
+static QEMU_NOINLINE bool x86_observed_repeat(uc_engine *uc, uint64_t begin,
+                                              uint64_t until, uint64_t pc)
+{
+    if (uc->nested_level != 1 || uc->traced_begin != begin ||
+        uc->exits[0] != until || uc->traced_runs < X86_TRACE_JIT_AFTER) {
+        return false;
+    }
+    uc->skip_sync_pc_on_exit = false;
+    uc->stop_request = false;
+    uc->emu_count = 0;
+    uc->scalar_entry = false;
+    uc->exits[0] = until;
+    x86_observed_run(uc, pc);
+    return true;
+}
+#endif
+
 /* Keep VM setup, timer creation and callbacks off the resident step path. */
 static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
                                      uint64_t until, uint64_t timeout,
@@ -1341,6 +1365,8 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
             /* The callback path owns an exception target and publishes
              * the count and PC before calling any observers. */
             resident = x86_observed_step(uc, pc, until);
+        } else if (!count) {
+            resident = x86_observed_repeat(uc, begin, until, pc);
         }
     }
     if (!resident)

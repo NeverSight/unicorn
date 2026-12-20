@@ -9,6 +9,7 @@
 #include "unicorn_common.h"
 #include <unicorn/x86.h> /* needed for uc_x86_mmr */
 #include "unicorn.h"
+#include "fast-guard.h"
 
 /* FPn and STn expose the same two host-endian fields without trailing
  * structure padding, even in unaligned buffers from packed contexts. */
@@ -43,15 +44,9 @@ static void x86_set_pc(struct uc_struct *uc, uint64_t address)
  * its normal path. */
 static void x86_refresh_fast_guard(struct uc_struct *uc)
 {
-    CPUNegativeOffsetState *neg;
-
-    if (!uc->cpu) {
-        return;
+    if (uc->cpu) {
+        x86_publish_fast_guard(uc);
     }
-    neg = cpu_neg(uc->cpu);
-    neg->x86_fast_guard = uc->nested_level != 1 || uc->use_exits ||
-                          uc->active_hook_entries;
-    neg->x86_fast_exit = uc->exits[0];
 }
 
 static uint64_t x86_get_pc(struct uc_struct *uc)
