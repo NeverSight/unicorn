@@ -459,7 +459,7 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
     case UC_X86_REG_K6:
     case UC_X86_REG_K7:
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->opmask_regs[regid - UC_X86_REG_K0];
+        stq_he_p(value, env->opmask_regs[regid - UC_X86_REG_K0]);
         return ret;
     case UC_X86_REG_TILECFG:
         CHECK_REG_TYPE(uint8_t[64]);
@@ -562,7 +562,7 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
             return ret;
         case UC_X86_REG_FS_BASE:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = (uint32_t)env->segs[R_FS].base;
+            stl_he_p(value, env->segs[R_FS].base);
             return ret;
         }
         // fall-thru
@@ -644,15 +644,15 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
             update_mxcsr_from_sse_status(env);
-            *(uint32_t *)value = env->mxcsr;
+            stl_he_p(value, env->mxcsr);
             break;
         case UC_X86_REG_FS_BASE:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = (uint32_t)env->segs[R_FS].base;
+            stl_he_p(value, env->segs[R_FS].base);
             break;
         case UC_X86_REG_XCR0:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->xcr0;
+            stq_he_p(value, env->xcr0);
             break;
         }
         break;
@@ -756,19 +756,19 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
             update_mxcsr_from_sse_status(env);
-            *(uint32_t *)value = env->mxcsr;
+            stl_he_p(value, env->mxcsr);
             break;
         case UC_X86_REG_FS_BASE:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = (uint64_t)env->segs[R_FS].base;
+            stq_he_p(value, env->segs[R_FS].base);
             break;
         case UC_X86_REG_GS_BASE:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = (uint64_t)env->segs[R_GS].base;
+            stq_he_p(value, env->segs[R_GS].base);
             break;
         case UC_X86_REG_XCR0:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->xcr0;
+            stq_he_p(value, env->xcr0);
             break;
         }
         break;
@@ -957,7 +957,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
     case UC_X86_REG_K6:
     case UC_X86_REG_K7:
         CHECK_REG_TYPE(uint64_t);
-        env->opmask_regs[regid - UC_X86_REG_K0] = *(const uint64_t *)value;
+        env->opmask_regs[regid - UC_X86_REG_K0] = ldq_he_p(value);
         env->xstate_bv |= XSTATE_OPMASK_MASK;
         return ret;
     case UC_X86_REG_TILECFG:
@@ -1191,7 +1191,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
-            cpu_set_mxcsr(env, *(uint32_t *)value);
+            cpu_set_mxcsr(env, ldl_he_p(value));
             break;
             /*
         // Don't think base registers are a "thing" on x86
@@ -1206,7 +1206,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             */
         case UC_X86_REG_XCR0:
             CHECK_REG_TYPE(uint64_t);
-            env->xcr0 = *(uint64_t *)value;
+            env->xcr0 = ldq_he_p(value);
             cpu_sync_bndcs_hflags(env);
             break;
         }
@@ -1346,19 +1346,19 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
-            cpu_set_mxcsr(env, *(uint32_t *)value);
+            cpu_set_mxcsr(env, ldl_he_p(value));
             break;
         case UC_X86_REG_FS_BASE:
             CHECK_REG_TYPE(uint64_t);
-            env->segs[R_FS].base = *(uint64_t *)value;
+            env->segs[R_FS].base = ldq_he_p(value);
             return 0;
         case UC_X86_REG_GS_BASE:
             CHECK_REG_TYPE(uint64_t);
-            env->segs[R_GS].base = *(uint64_t *)value;
+            env->segs[R_GS].base = ldq_he_p(value);
             return 0;
         case UC_X86_REG_XCR0:
             CHECK_REG_TYPE(uint64_t);
-            env->xcr0 = *(uint64_t *)value;
+            env->xcr0 = ldq_he_p(value);
             cpu_sync_bndcs_hflags(env);
             break;
         }

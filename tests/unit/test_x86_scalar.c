@@ -1052,6 +1052,64 @@ static void test_vector_views(void)
     }
 }
 
+/* State adapters may store the SIMD control word, segment bases and
+ * extended-state fields next to each other without natural alignment. */
+static void test_packed_controls(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const int ids[] = {UC_X86_REG_MXCSR, UC_X86_REG_FS_BASE, UC_X86_REG_GS_BASE,
+                       UC_X86_REG_XCR0, UC_X86_REG_K0, UC_X86_REG_K7};
+    const uint32_t mxcsr = 0x3f80;
+    const uint64_t values[] = {0, UINT64_C(0x123456788765),
+                               UINT64_C(0xabcdef0123), 7,
+                               UINT64_C(0x1020304050607080), UINT64_MAX};
+    union {
+        uint64_t align;
+        uint8_t bytes[sizeof(uint64_t) + 2];
+    } buf;
+    uint8_t *value = buf.bytes + 1;
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+            int id = ids[i];
+            bool base = id == UC_X86_REG_FS_BASE || id == UC_X86_REG_GS_BASE;
+            bool narrow = id == UC_X86_REG_MXCSR;
+            const void *expected = narrow ? (const void *)&mxcsr : &values[i];
+            size_t width = narrow ? sizeof(mxcsr) : sizeof(values[i]);
+            size_t size = width - 1;
+            if (base && modes[m] != UC_MODE_64) {
+                continue;
+            }
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            uc_assert_err(UC_ERR_OVERFLOW, uc_reg_read2(uc, id, value, &size));
+            TEST_CHECK(value[0] == 0xa5 && value[width - 1] == 0xa5);
+            memcpy(value, expected, width);
+            size = sizeof(buf.bytes) - 1;
+            OK(uc_reg_write2(uc, id, value, &size));
+            TEST_CHECK(size == width);
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            size = width - 1;
+            uc_assert_err(UC_ERR_OVERFLOW, uc_reg_write2(uc, id, value, &size));
+            size = sizeof(buf.bytes) - 1;
+            OK(uc_reg_read2(uc, id, value, &size));
+            TEST_CHECK(size == width && !memcmp(value, expected, width));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[width] == 0xa5);
+        }
+        if (modes[m] != UC_MODE_64) {
+            uint32_t base;
+            size_t size = sizeof(buf.bytes) - 1;
+            OK(uc_reg_read(uc, UC_X86_REG_FS_BASE, &base));
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            OK(uc_reg_read2(uc, UC_X86_REG_FS_BASE, value, &size));
+            TEST_CHECK(size == sizeof(base) && !memcmp(value, &base, size));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[sizeof(base)] == 0xa5);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 /* The x87 API exposes an 80-bit value even when the host pads floatx80.
  * FPn is a physical register. STn is relative to TOP in the status word. */
 static void test_fp_views(void)
@@ -2380,6 +2438,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"resident_ram", test_resident_ram},
              {"gpr_views", test_gpr_views},
              {"vector_views", test_vector_views},
+             {"packed_controls", test_packed_controls},
              {"fp_views", test_fp_views},
              {"register_batches", test_register_batches},
              {"pc_widths", test_pc_widths},
