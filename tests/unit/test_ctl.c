@@ -194,7 +194,10 @@ static void test_uc_ctl_tb_growth(void)
                 TEST_CHECK(value == (i | ((uint32_t)high << 24)));
             }
         }
-        OK(uc_ctl_flush_tb(uc));
+        /* Also close with the expanded table still populated. */
+        if (pass == 0) {
+            OK(uc_ctl_flush_tb(uc));
+        }
     }
     OK(uc_close(uc));
 }
@@ -324,6 +327,31 @@ static void first_translation_hook(uc_engine *uc, uint64_t address,
                                    uint32_t size, void *user_data)
 {
     ++*(unsigned *)user_data;
+}
+
+/* Repeated stores to data on a translated page build an SMC bitmap.
+ * Keep the code, its bitmap and the hook live until the engine closes. */
+static void test_uc_ctl_close_translated_page(void)
+{
+    const uint8_t code[] = {
+        0xb9, 32, 0, 0, 0,            /* mov ecx,32 */
+        0x89, 0x0d, 0, 0x18, 0, 0,    /* mov [0x1800],ecx */
+        0xe2, 0xf8,                    /* loop back to mov */
+    };
+    uc_engine *uc;
+    uc_hook hook;
+    unsigned calls = 0;
+    uint32_t stored = 0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0x1000, 4096, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, code, sizeof(code)));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, first_translation_hook, &calls,
+                   1, 0));
+    OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code), 0, 0));
+    OK(uc_mem_read(uc, 0x1800, &stored, sizeof(stored)));
+    TEST_CHECK(calls == 65 && stored == 1);
+    OK(uc_close(uc));
 }
 
 /* Closing or flushing after scalar-only work must be safe. Both an
@@ -645,6 +673,7 @@ TEST_LIST = {
     {"test_uc_ctl_first_translation", test_uc_ctl_first_translation},
     {"test_uc_ctl_tb_growth", test_uc_ctl_tb_growth},
     {"test_uc_ctl_sparse_pages", test_uc_ctl_sparse_pages},
+    {"test_uc_ctl_close_translated_page", test_uc_ctl_close_translated_page},
 #ifdef UNICORN_HAS_ARM
     {"test_uc_ctl_change_page_size", test_uc_ctl_change_page_size},
     {"test_uc_ctl_arm_cpu", test_uc_ctl_arm_cpu},
