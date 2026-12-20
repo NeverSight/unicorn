@@ -79,6 +79,9 @@ enum workload {
     counted_probes,
     counted_observed,
     short_switch,
+    unsigned_bound,
+    signed_bound,
+    signed_count,
     workload_count
 };
 
@@ -95,7 +98,13 @@ static const char *const names[] = {
     "array-sum", "array-update", "cold-alu", "short-alu", "step-alu",
     "pointer-ring", "signed-branch", "cold-observed-alu", "short-observed-alu",
     "step-block", "step-observed", "counted-block", "counted-probes",
-    "counted-observed", "short-switch"};
+    "counted-observed", "short-switch", "unsigned-bound", "signed-bound",
+    "signed-count"};
+
+static bool increasing(enum workload w)
+{
+    return w == ascending || w == unsigned_bound || w == signed_bound;
+}
 
 static bool repeated_start(enum workload w)
 {
@@ -329,7 +338,7 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             } else if (w == byte_table) {
                 body = lookup;
                 size = sizeof(lookup);
-            } else if (w == ascending) {
+            } else if (increasing(w)) {
                 body = ascend;
                 size = sizeof(ascend);
             } else if (w == conditional) {
@@ -357,6 +366,9 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             memcpy(p->code + p->length, body, size);
             if (body == mix) {
                 p->code[p->length + 4] = imm;
+            } else if (w == signed_bound) {
+                /* CMP ECX,EBX instead of CMP EBX,ECX. */
+                p->code[p->length + size - 1] = 0xd9;
             } else if (w == cold_mixed) {
                 p->code[p->length + 2] = imm;
             }
@@ -386,7 +398,7 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             p->d = (uint32_t)(p->d + p->a);
             p->instructions += 6;
             continue;
-        } else if (w == ascending) {
+        } else if (increasing(w)) {
             p->a = (uint32_t)(p->a + i) ^ p->d;
             p->instructions += 6;
         } else if (w == array_sum) {
@@ -426,11 +438,19 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         p->d = (p->d + 3) & mask;
     }
     if (!cold && w != calls && !repeated) {
-        if (w != ascending) {
+        if (!increasing(w)) {
             p->code[p->length++] = 0xff; /* dec ecx */
             p->code[p->length++] = 0xc9;
         }
-        p->code[p->length++] = 0x75; /* jnz start */
+        /* JB for an unsigned bound, JG for reversed signed CMP or
+         * a positive countdown, JNZ for the equality-based loops. */
+        uint8_t branch = 0x75;
+        if (w == unsigned_bound) {
+            branch = 0x72;
+        } else if (w == signed_bound || w == signed_count) {
+            branch = 0x7f;
+        }
+        p->code[p->length++] = branch;
         p->code[p->length] = (uint8_t)(0 - (p->length + 1));
         p->length++;
     }
@@ -672,10 +692,10 @@ static void run(uc_mode mode, enum workload w)
                ? loops % stream_words
            : w == byte_table    ? loops % data_size
            : w == pointer_chase ? p.index
-           : w == ascending     ? loops
+           : increasing(w)      ? loops
                                 : 0);
     verify("ecx", read_reg(uc, UC_X86_REG_ECX, false),
-           cold || repeated || w == ascending ? loops : 0);
+           cold || repeated || increasing(w) ? loops : 0);
     verify("edi", read_reg(uc, UC_X86_REG_EDI, false),
            w == pointer_ring ? data_base + 4 * p.index : data_base);
     verify("sp", read_reg(uc, sp_reg, long_mode), stack_top);

@@ -43,6 +43,8 @@ the run order, and compare medians from multiple runs.
 | integer, wide-integer | Dependent add, XOR and rotate loop with 32-bit or 64-bit operands |
 | conditional | A data-dependent branch inside the loop |
 | ascending | Add and XOR using an increasing index compared with a live register bound |
+| unsigned-bound, signed-bound | Ascending loop with unsigned JB or a reversed signed comparison and JG |
+| signed-count | Integer loop terminating with DEC and JG on a positive count |
 | cold-jumps | First execution of cold-branches with a callback at each executed instruction |
 | short-observed | Repeat short-memory with the same six observers as observed-memory |
 | cold-hook, short-hook | Run cold-memory or short-memory with a page-bounded read and write observer |
