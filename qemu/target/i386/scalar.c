@@ -1051,7 +1051,8 @@ bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
     int size;
 
     bool flat = scalar_flat_memory(cpu, env);
-    if (cpu->stopped || cpu->halted || cpu->interrupt_request ||
+    bool first = cpu->stopped && cpu->created && !cpu->stop && flat;
+    if ((cpu->stopped && !first) || cpu->halted || cpu->interrupt_request ||
         cpu->exit_request || cpu->cflags_next_tb != -1 || uc->exit_request ||
         uc->hooks_count[UC_HOOK_EDGE_GENERATED_IDX] ||
         uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] ||
@@ -1061,6 +1062,12 @@ bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
         return false;
     }
     code = scalar_cached_code(env, pc, cpu_mmu_index(env, true));
+    if (unlikely(!code && first)) {
+        /* No translated block has primed the TLB. Probe only flat RAM,
+         * leaving faults, virtual translation and devices to the VM. */
+        code = tlb_vaddr_to_host(env, pc, MMU_INST_FETCH,
+                                 cpu_mmu_index(env, true));
+    }
     if (!code) {
         return false;
     }
@@ -1081,6 +1088,9 @@ bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
             scalar_may_modify_code(uc, pc, addr)) {
             return false;
         }
+    }
+    if (unlikely(first)) {
+        cpu_resume(cpu);
     }
     cpu->created = true;
     cpu->exception_index = -1;
