@@ -1135,14 +1135,15 @@ scalar_decode_step(CPUState *cpu, target_ulong pc, const uint8_t *code,
 /* Decode and validate both successors before notifying observers. A
  * bounded step is a one-instruction block. No scalar operation has a
  * dedicated x86 instruction hook (see x86_insn_hook_validate). Hooks
- * observing edges, translation or fetch still require an ordinary TB. */
-bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
+ * observing edges, translation or fetch still require an ordinary TB.
+ * Planning makes no change that the guest or an observer can see. */
+static inline QEMU_ALWAYS_INLINE bool
+observed_plan(uc_engine *uc, uint64_t pc, uint64_t until, X86ObservedStep *step)
 {
     CPUState *cpu = uc->cpu;
     CPUX86State *env = cpu->env_ptr;
     bool code64 = (env->hflags & HF_CS64_MASK) != 0;
     unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
-    X86ScalarInsn decoded;
     const X86ScalarInsn *op;
     const uint8_t *code;
     target_ulong next;
@@ -1169,7 +1170,8 @@ bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
     if (!code) {
         return false;
     }
-    op = scalar_decode_step(cpu, pc, code, available, code64, &decoded, &size);
+    op = scalar_decode_step(cpu, pc, code, available, code64, &step->decoded,
+                            &size);
     if (!op || op->op > SC_JCC ||
         (unlikely(!flat) && !scalar_register_op(op))) {
         return false;
@@ -1187,7 +1189,45 @@ bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
             return false;
         }
     }
-    if (unlikely(first)) {
+    step->op = op;
+    step->next = next;
+    step->size = size;
+    step->first = first;
+    step->code64 = code64;
+    return true;
+}
+
+/* check_run_exit after an observer, for a step that has changed no guest
+ * state and has no TB to restore: make the same updates it makes before
+ * unwinding. The caller then resumes the ordinary loop as after a jump. */
+static void observed_stop(uc_engine *uc, CPUState *cpu)
+{
+    if (uc->nested_level == 1) {
+        tb_exec_unlock(uc);
+    }
+    cpu->tcg_exit_req = 0;
+    /* A one-instruction run has no redirect refund. */
+    uc->skip_sync_pc_on_exit = false;
+    /* cpu_loop_exit */
+    if (uc->nested_level == 1) {
+        tb_exec_unlock(uc);
+    }
+    cpu->can_do_io = 1;
+}
+
+/* A memory operation can fault and needs the caller's exception target,
+ * which also receives stop requests. Any other operation returns false
+ * when an observer stops it. */
+static inline QEMU_ALWAYS_INLINE bool
+observed_take(uc_engine *uc, const X86ObservedStep *step, uint64_t pc,
+              uint64_t until, bool memory)
+{
+    CPUState *cpu = uc->cpu;
+    CPUX86State *env = cpu->env_ptr;
+    const X86ScalarInsn *op = step->op;
+    target_ulong next = step->next;
+
+    if (unlikely(step->first)) {
         cpu_resume(cpu);
     }
     cpu->created = true;
@@ -1201,25 +1241,68 @@ bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
     x86_prepare_exec_flags(env);
     tb_exec_lock(uc);
     if (uc->hooks_count[UC_HOOK_BLOCK_IDX]) {
-        uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, pc, size);
+        uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, pc, step->size);
         if (cpu_loop_exit_requested(cpu)) {
-            helper_x86_check_stop(env);
+            if (memory) {
+                helper_x86_check_stop(env);
+            }
+            observed_stop(uc, cpu);
+            return false;
         }
     }
     uc->emu_counter = 1;
     if (uc->hooks_count[UC_HOOK_CODE_IDX]) {
-        uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, size);
+        uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, step->size);
         if (cpu_loop_exit_requested(cpu)) {
-            helper_x86_check_stop(env);
+            if (memory) {
+                helper_x86_check_stop(env);
+            }
+            observed_stop(uc, cpu);
+            return false;
         }
     }
-    if (op->op >= SC_LOAD8 && op->op <= SC_ALU_STORE) {
-        scalar_observed_memory(env, op, code64);
-    } else if (!scalar_execute(env, op, code64, &next, SCALAR_STEP, NULL)) {
+    if (memory) {
+        scalar_observed_memory(env, op, step->code64);
+    } else if (!scalar_execute(env, op, step->code64, &next, SCALAR_STEP,
+                               NULL)) {
         g_assert_not_reached();
     }
     env->eip = next;
     tb_exec_unlock(uc);
+    return true;
+}
+
+/* The memory half, called under the exception target. */
+bool x86_take_observed_step(uc_engine *uc, const X86ObservedStep *step,
+                            uint64_t pc, uint64_t until)
+{
+    return observed_take(uc, step, pc, until, true);
+}
+
+/* A single observed instruction. A memory step can fault and runs under an
+ * exception target; any other step returns when an observer stops it.
+ * After either kind of exit, resume the ordinary loop with the original
+ * fault or stop request, without reissuing callbacks for the instruction.
+ * A register or branch step stays in this function. */
+bool x86_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
+{
+    CPUState *cpu = uc->cpu;
+    X86ObservedStep step;
+    bool done;
+
+    uc->stop_request = false;
+    if (!observed_plan(uc, pc, until, &step)) {
+        return false;
+    }
+    if (x86_observed_memory(&step)) {
+        done = x86_observed_memory_step(uc, &step, pc, until);
+    } else {
+        done = observed_take(uc, &step, pc, until, false);
+    }
+    if (!done) {
+        x86_observed_resume(uc);
+    }
+    cpu->created = false;
     return true;
 }
 

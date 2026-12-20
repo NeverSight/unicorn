@@ -27,5 +27,4 @@ bool x86_resident_scalar(struct uc_struct *uc, uint64_t pc, uint64_t until,
                          size_t count);
 bool x86_observed_step(struct uc_struct *uc, uint64_t pc, uint64_t until);
 void x86_observed_run(struct uc_struct *uc, uint64_t pc);
-bool x86_run_observed_step(struct uc_struct *uc, uint64_t pc, uint64_t until);
 #endif

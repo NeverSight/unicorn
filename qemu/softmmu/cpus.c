@@ -36,6 +36,7 @@
 #include "uc_priv.h"
 #ifdef TARGET_I386
 #include "target/i386/unicorn.h"
+#include "target/i386/scalar.h"
 #endif
 
 
@@ -253,25 +254,23 @@ static inline void uc_invalidate_exit_tbs(struct uc_struct *uc)
 }
 
 #ifdef TARGET_I386
-/* A single observed instruction still needs an exception target. On
- * non-local exit, resume the ordinary loop with the original fault or
- * stop request, without reissuing callbacks for the same instruction. */
-bool x86_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
+/* Keep the exception target out of the register and branch path: a
+ * function that calls sigsetjmp also pays for it around every call. */
+QEMU_NOINLINE bool x86_observed_memory_step(uc_engine *uc,
+                                            const X86ObservedStep *step,
+                                            uint64_t pc, uint64_t until)
 {
-    CPUState *cpu = uc->cpu;
-    uc->stop_request = false;
     if (!sigsetjmp(uc->jmp_bufs[0], 0)) {
-        bool done = x86_run_observed_step(uc, pc, until);
-        if (done) {
-            cpu->created = false;
-        }
-        return done;
+        return x86_take_observed_step(uc, step, pc, until);
     }
+    return false;
+}
+
+void x86_observed_resume(uc_engine *uc)
+{
     uc->size_recur_mem = 0;
     while (!tcg_cpu_exec(uc)) {
     }
-    cpu->created = false;
-    return true;
 }
 #endif
 

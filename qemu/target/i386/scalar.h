@@ -86,4 +86,28 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
 bool x86_run_scalar(CPUState *cpu);
 bool x86_can_link_pages(CPUState *cpu);
 unsigned x86_dispatch_hint(CPUState *cpu, target_ulong pc);
+
+/* One observed instruction, decoded and validated before any effect. The
+ * operation may point into the step cache or at the decoded copy. */
+typedef struct X86ObservedStep {
+    const X86ScalarInsn *op;
+    X86ScalarInsn decoded;
+    target_ulong next;
+    int size;
+    bool first, code64;
+} X86ObservedStep;
+
+static inline bool x86_observed_memory(const X86ObservedStep *step)
+{
+    return step->op->op >= SC_LOAD8 && step->op->op <= SC_ALU_STORE;
+}
+
+bool x86_take_observed_step(struct uc_struct *uc, const X86ObservedStep *step,
+                            uint64_t pc, uint64_t until);
+/* In cpus.c: the exception target for a memory step, and the ordinary loop
+ * after a step that an observer stopped or a fault interrupted. */
+bool x86_observed_memory_step(struct uc_struct *uc,
+                              const X86ObservedStep *step, uint64_t pc,
+                              uint64_t until);
+void x86_observed_resume(struct uc_struct *uc);
 #endif

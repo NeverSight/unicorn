@@ -1362,8 +1362,9 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
                 uc->exits[0] = until;
             }
         } else if (count == 1) {
-            /* The callback path owns an exception target and publishes
-             * the count and PC before calling any observers. */
+            /* The callback path publishes the count and PC before
+             * calling any observers, and gives a memory step an exception
+             * target. */
             resident = x86_observed_step(uc, pc, until);
         } else if (!count) {
             resident = x86_observed_repeat(uc, begin, until, pc);
