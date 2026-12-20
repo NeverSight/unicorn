@@ -1064,13 +1064,61 @@ void free_code_gen_buffer(struct uc_struct *uc)
     }
 }
 #else
+#ifdef __linux__
+/* Keep one released buffer for the next engine of this target, so a short
+ * engine lifetime skips mapping, unmapping and first-touch faults. At most
+ * SPARE_CODE_RESIDENT bytes of it stay populated while it is unused. */
+#define SPARE_CODE_RESIDENT (1 * MiB)
+static struct {
+    int lock;
+    void *buf;
+    size_t size;
+} spare_code;
+
+static void spare_code_lock(void)
+{
+    while (__atomic_exchange_n(&spare_code.lock, 1, __ATOMIC_ACQUIRE)) {
+    }
+}
+
+static void spare_code_unlock(void)
+{
+    __atomic_store_n(&spare_code.lock, 0, __ATOMIC_RELEASE);
+}
+#endif
+
 void free_code_gen_buffer(struct uc_struct *uc)
 {
     TCGContext *tcg_ctx = uc->tcg_ctx;
-    if (tcg_ctx->initial_buffer) {
-        if (munmap(tcg_ctx->initial_buffer, tcg_ctx->initial_buffer_size)) {
-            perror("fail code_gen_buffer");
+    void *buf = tcg_ctx->initial_buffer;
+    size_t size = tcg_ctx->initial_buffer_size;
+
+    if (!buf) {
+        return;
+    }
+#ifdef __linux__
+    if (size > SPARE_CODE_RESIDENT) {
+        /* A flush rewinds code_gen_ptr below pages it already touched. */
+        size_t used = (char *)tcg_ctx->code_gen_ptr - (char *)buf;
+        if (used > SPARE_CODE_RESIDENT || tcg_ctx->tb_ctx.tb_flush_count) {
+            madvise((char *)buf + SPARE_CODE_RESIDENT,
+                    size - SPARE_CODE_RESIDENT, MADV_DONTNEED);
         }
+        spare_code_lock();
+        void *old = spare_code.buf;
+        size_t old_size = spare_code.size;
+        spare_code.buf = buf;
+        spare_code.size = size;
+        spare_code_unlock();
+        buf = old;
+        size = old_size;
+        if (!buf) {
+            return;
+        }
+    }
+#endif
+    if (munmap(buf, size)) {
+        perror("fail code_gen_buffer");
     }
 }
 
@@ -1083,6 +1131,16 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
     void *buf;
 #ifdef USE_MAP_JIT
     flags |= MAP_JIT;
+#endif
+#ifdef __linux__
+    spare_code_lock();
+    if (spare_code.buf && spare_code.size == size) {
+        buf = spare_code.buf;
+        spare_code.buf = NULL;
+        spare_code_unlock();
+        return buf;
+    }
+    spare_code_unlock();
 #endif
     buf = mmap(NULL, size, prot, flags, -1, 0);
     if (buf == MAP_FAILED) {
