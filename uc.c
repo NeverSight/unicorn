@@ -1350,6 +1350,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     }
 
     uc->nested_level = 0;
+    /* Generated code never runs between runs; publish that as unsafe. */
+    if (uc->refresh_fast_guard) {
+        uc->refresh_fast_guard(uc);
+    }
     uc->emulation_done = true;
     if (uc->hooks_to_del.head) {
         clear_deleted_hooks(uc);

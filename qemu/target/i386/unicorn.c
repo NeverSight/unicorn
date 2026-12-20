@@ -1607,6 +1607,8 @@ static int x86_cpus_init(struct uc_struct *uc, const char *cpu_model)
     if (cpu == NULL) {
         return -1;
     }
+    /* The negative-offset state starts zeroed, which would read as safe. */
+    x86_refresh_fast_guard(uc);
 
     return 0;
 }
