@@ -1615,6 +1615,112 @@ static void test_conditional_carry(void)
     }
 }
 
+/* Compare a conditional output stream with observed execution. Exercise
+ * in-place filtering, independent page boundaries and the exact write
+ * fault, including the two different architectural index update orders. */
+static void check_filter(const uint8_t *code, unsigned size, bool wide,
+                         bool copy)
+{
+    enum { Output = Data + 2 * Page, Words = 197 };
+    const int regs32[] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX,
+                          UC_X86_REG_EDI, UC_X86_REG_EIP};
+    const int regs64[] = {UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX,
+                          UC_X86_REG_RDI, UC_X86_REG_RIP};
+    const int *regs = wide ? regs64 : regs32;
+    uint8_t data[3 * Page], result[2][sizeof(data)];
+    uint32_t state = 0x85969240;
+    uc_engine *cpu[2];
+    uc_hook observer;
+
+    for (unsigned i = 0; i < sizeof(data); ++i) {
+        data[i] = next_value(&state) >> 24;
+    }
+    for (unsigned j = 0; j < 2; ++j) {
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &cpu[j]));
+        OK(uc_mem_map(cpu[j], Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(cpu[j], Code, code, size));
+        OK(uc_mem_map(cpu[j], Data, sizeof(data), UC_PROT_ALL));
+    }
+    OK(uc_hook_add(cpu[1], &observer, UC_HOOK_BLOCK, unreachable_block, NULL,
+                   Data, Data));
+    for (unsigned pass = 0; pass < (wide && copy ? 7 : 6); ++pass) {
+        uint32_t ptr = Data + Page - 124, end = ptr + 4 * Words;
+        uint32_t threshold = pass == 4 ? 0 : 0x80000000;
+        uint32_t base = pass == 1 ? ptr : pass == 4 ? Output + Page :
+                        pass == 6 ? Output + 40 : Output - 88;
+        uint64_t count = pass == 6 ? UINT32_MAX - 9 : 0;
+        uint64_t seed = UINT64_C(0xabcdef9876543210);
+        unsigned writes[2] = {0};
+        uc_err expected = pass == 2 ? UC_ERR_WRITE_PROT : UC_ERR_OK;
+        for (unsigned j = 0; j < 2; ++j) {
+            uc_engine *uc = cpu[j];
+            uc_hook hook;
+            if (pass == 6) {
+                /* A copied dword index wraps back to the low allocation. */
+                OK(uc_mem_map(uc, Output + (UINT64_C(1) << 34), Page,
+                              UC_PROT_ALL));
+            }
+            OK(uc_mem_protect(uc, Output, Page,
+                              pass == 2 ? UC_PROT_READ : UC_PROT_ALL));
+            OK(uc_mem_write(uc, Data, data, sizeof(data)));
+            if (pass == 3) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, count_access,
+                               &writes[j], Output, Output + Page - 1));
+            }
+            OK(uc_reg_write(uc, regs[0], &seed));
+            OK(uc_reg_write(uc, regs[1], &count));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &end));
+            OK(uc_reg_write(uc, UC_X86_REG_EBX, &base));
+            OK(uc_reg_write(uc, UC_X86_REG_EBP, &threshold));
+            uc_assert_err(expected, uc_emu_start(uc, Code, Code + size, 0,
+                                                 pass == 5 ? 659 : 0));
+            OK(uc_mem_read(uc, Data, result[j], sizeof(data)));
+            if (pass == 3) {
+                OK(uc_hook_del(uc, hook));
+            }
+        }
+        TEST_CHECK(memcmp(result[0], result[1], sizeof(data)) == 0);
+        TEST_CHECK(writes[0] == writes[1] && (pass != 3 || writes[0]));
+        TEST_CHECK(read_reg(cpu[0], UC_X86_REG_EFLAGS, false) ==
+                   read_reg(cpu[1], UC_X86_REG_EFLAGS, false));
+        for (unsigned i = 0; i < sizeof(regs32) / sizeof(regs32[0]); ++i) {
+            TEST_CHECK(read_reg(cpu[0], regs[i], wide) ==
+                       read_reg(cpu[1], regs[i], wide));
+            TEST_MSG("wide=%d copy=%d pass=%u reg=%d", wide, copy, pass,
+                     regs[i]);
+        }
+        if (pass == 6) {
+            for (unsigned i = 0; i < 10; ++i) {
+                uint64_t addr = Output + (UINT64_C(1) << 34) + 4 * i;
+                TEST_CHECK(read_word(cpu[0], addr) == read_word(cpu[1], addr));
+            }
+        }
+    }
+    OK(uc_close(cpu[0]));
+    OK(uc_close(cpu[1]));
+}
+
+static void test_conditional_output(void)
+{
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uint8_t direct[] = {
+            0x8b, 0x17, 0x39, 0xea, 0x73, 6, /* mov edx,[edi] / cmp edx,ebp / jae */
+            0x89, 0x14, 0x8b,                /* mov [ebx+ecx*4],edx */
+            wide ? 0x48 : 0x83, wide ? 0xff : 0xc1, wide ? 0xc1 : 1,
+            0x83, 0xc7, 4, 0x39, 0xf7, 0x75, 0xed,
+        };
+        const uint8_t copy[] = {
+            0x8b, 0x17, 0x39, 0xea, 0x73, 7,
+            0x89, 0xc8, 0xff, 0xc1,          /* mov eax,ecx / inc ecx */
+            0x89, 0x14, 0x83,                /* mov [ebx+eax*4],edx */
+            0x83, 0xc7, 4, 0x39, 0xf7, 0x75, 0xec,
+        };
+        check_filter(direct, sizeof(direct), wide, false);
+        check_filter(copy, sizeof(copy), wide, true);
+    }
+}
+
 /* Walk a byte stream and update an independent table. The largest
  * legal index lands at the last word of the resident page. Moving the
  * table by one word must return to TCG before touching the next page. */
@@ -3236,6 +3342,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"ascending_loops", test_ascending_loops},
              {"descending_bounds", test_descending_bounds},
              {"conditional_carry", test_conditional_carry},
+             {"conditional_output", test_conditional_output},
              {"byte_table", test_byte_table},
              {"strided_loops", test_strided_loops},
              {"ascending_fault", test_ascending_fault},
