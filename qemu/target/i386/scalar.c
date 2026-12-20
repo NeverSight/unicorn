@@ -1423,6 +1423,20 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
         return 0;
     }
     uintptr_t ptr = scalar_resident_ram(env, addr, access);
+    if (ptr && (access & X86_LOOP_STACK)) {
+        /* A leaf may reuse the CALL's return word only on a private stack.
+         * Match the translation to its unaliased RAM allocation, with both
+         * permissions and all stack slots on the same resident page. */
+        uc_engine *uc = env->uc;
+        MemoryRegion *mr = uc->memory_mapping(uc, addr);
+        RAMBlock *ram = mr ? mr->ram_block : NULL;
+        if (uc->active_hook_entries ||
+            !(env->hflags & (HF_CS64_MASK | HF_SS32_MASK)) ||
+            !ram || (ram->flags & RAM_PREALLOC) || ram->host_aliases ||
+            ptr != (uintptr_t)ram->host + (addr - mr->addr)) {
+            return 0;
+        }
+    }
     if (ptr && (access & X86_LOOP_INDEXED)) {
         return scalar_loop_window(env, addr, ptr, access);
     }
@@ -1567,6 +1581,109 @@ static unsigned scalar_loop_tail(X86ScalarLoop *loop, unsigned n,
     return 0;
 }
 
+/* The matching PUSH still writes the stack. Forward its source only if
+ * the register has not been modified since that store. */
+static void scalar_forward_pop(X86ScalarInsn *ops, unsigned n, bool code64)
+{
+    X86ScalarInsn *pop = &ops[n];
+    unsigned changed = 0;
+
+    while (n) {
+        const X86ScalarInsn *prev = &ops[--n];
+        if (prev->op == SC_PUSH && prev->value == pop->value) {
+            /* A 32-bit self-copy still needs to clear high bits. Keep the
+             * ordinary stack load in that case. */
+            if ((code64 || pop->dst != prev->dst) &&
+                !(changed & (1u << prev->dst))) {
+                pop->op = SC_MOV;
+                pop->src = prev->dst;
+                pop->wide = code64;
+            }
+            return;
+        }
+        if (prev->op != SC_PUSH && scalar_writes_register(prev)) {
+            changed |= 1u << prev->dst;
+        }
+    }
+}
+
+/* Extend one direct call to a straight-line leaf on the same page. The
+ * return word is at depth one. Explicit pushes and pops may not cross it,
+ * and no other memory or SP operands are admitted by the planner. */
+static unsigned scalar_loop_call(X86ScalarLoop *loop, unsigned n,
+                                 const uint8_t *code, unsigned available,
+                                 bool code64, unsigned *span)
+{
+    unsigned slot = code64 ? 8 : 4;
+    unsigned depth = slot, frame = slot;
+    unsigned rel = ldl_le_p(code + loop->extent - 4);
+    if (rel >= available - loop->extent) {
+        return 0;
+    }
+    unsigned leaf = loop->extent + rel;
+    unsigned offset = leaf;
+    while (n < X86_LOOP_MAX_INSNS && offset < available) {
+        X86ScalarInsn *op = &loop->ops[n];
+        uint8_t byte = code[offset];
+        if (byte == 0xc3) { /* near RET */
+            if (depth != slot) {
+                return 0;
+            }
+            *span = offset + 1;
+            break;
+        }
+        if ((byte & 0xf0) == 0x50) {
+            bool pop = byte & 8;
+            if (pop && depth == slot) {
+                return 0;
+            }
+            if (!pop) {
+                depth += slot;
+                frame = MAX(frame, depth);
+            }
+            *op = (X86ScalarInsn){
+                .op = pop ? SC_POP : SC_PUSH, .dst = byte & 7, .value = depth,
+            };
+            if (pop) {
+                scalar_forward_pop(loop->ops, n, code64);
+                depth -= slot;
+            }
+            ++offset;
+        } else {
+            int size = decode_loop_op(code + offset, available - offset,
+                                      code64, op);
+            if (size <= 0) {
+                return 0;
+            }
+            offset += size;
+        }
+        ++n;
+    }
+    if (!*span) {
+        return 0;
+    }
+    loop->stack = (X86ScalarInsn){
+        .src = R_ESP, .value = -(target_ulong)frame, .wide = code64,
+    };
+    loop->access = X86_LOOP_STACK | X86_LOOP_READ | X86_LOOP_WRITE |
+                   (frame << X86_LOOP_WIDTH_SHIFT);
+    /* The continuation must close the loop before reaching the leaf. */
+    while (n < X86_LOOP_MAX_INSNS && loop->extent < leaf) {
+        X86ScalarInsn *op = &loop->ops[n];
+        int size = decode_loop_op(code + loop->extent, leaf - loop->extent,
+                                  code64, op);
+        if (size <= 0) {
+            return 0;
+        }
+        loop->extent += size;
+        ++n;
+        if (scalar_loop_backedge(op)) {
+            return n;
+        }
+    }
+    return 0;
+}
+
 /* Recognize a complete, single-page counter loop. The canonical TB
  * remains the fallback for every rejected entry. */
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
@@ -1574,12 +1691,14 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
 {
     CPUX86State *env = cpu->env_ptr;
     bool code64 = (tb->flags & HF_CS64_MASK) != 0;
-    unsigned n = tb->icount, offset = 0;
+    unsigned n = tb->icount, offset = 0, span = 0;
+    unsigned available = TARGET_PAGE_SIZE - (tb->pc & ~TARGET_PAGE_MASK);
+    bool call = false;
     const uint8_t *code;
     X86ScalarInsn *counter, *branch;
 
-    if (n < 2 || n > X86_LOOP_MAX_INSNS || !tb->size || tb->cs_base ||
-        (tb->pc & ~TARGET_PAGE_MASK) + tb->size > TARGET_PAGE_SIZE ||
+    if (!n || (n == 1 && tb->size != 5) || n > X86_LOOP_MAX_INSNS ||
+        !tb->size || tb->cs_base || tb->size > available ||
         tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - tb->size ||
         !x86_loop_allowed(env, tb)) {
         return false;
@@ -1589,6 +1708,12 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         return false;
     }
     for (unsigned i = 0; i < n; ++i) {
+        if (i + 1 == n && tb->size - offset == 5 && code[offset] == 0xe8) {
+            call = true;
+            n = i;
+            offset = tb->size;
+            break;
+        }
         int size = decode_loop_op(code + offset, tb->size - offset, code64,
                                   &loop->ops[i]);
         if (size <= 0) {
@@ -1601,13 +1726,26 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     }
     loop->extent = offset;
     loop->select = 0;
-    n = scalar_loop_tail(
-        loop, n, code, TARGET_PAGE_SIZE - (tb->pc & ~TARGET_PAGE_MASK), code64);
-    if (n < 3 || tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - loop->extent) {
+    loop->access = 0;
+    if (call) {
+        if ((tb_cflags(tb) & CF_UC_COUNT) || cpu->uc->active_hook_entries) {
+            return false;
+        }
+        n = scalar_loop_call(loop, n, code, available, code64, &span);
+    } else if (n >= 2) {
+        n = scalar_loop_tail(loop, n, code, available, code64);
+    }
+    if (n < 3) {
         return false;
     }
     branch = &loop->ops[n - 1];
     if (!scalar_loop_backedge(branch) || branch->value + loop->extent != 0) {
+        return false;
+    }
+    /* Invalidation and live stop checks include the entire callee while
+     * the public TB size and instruction count still end at the CALL. */
+    loop->extent = MAX(span, loop->extent);
+    if (tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - loop->extent) {
         return false;
     }
     loop->body = n - 2;
@@ -1659,8 +1797,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->vectors = 0;
     loop->vector_writes = 0;
     loop->carry = -1;
-    loop->memory = NULL;
-    loop->access = 0;
+    loop->memory = call ? &loop->stack : NULL;
     for (unsigned i = 0; i < loop->body; ++i) {
         X86ScalarInsn *op = &loop->ops[i];
         if (loop->select && i == loop->select) {
@@ -1672,8 +1809,15 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             loop->access |= X86_LOOP_SSE2;
             continue;
         }
+        if (op->op == SC_PUSH || op->op == SC_POP) {
+            loop->used |= 1u << op->dst;
+            if (op->op == SC_POP) {
+                loop->written |= 1u << op->dst;
+            }
+            continue;
+        }
         if (scalar_memory_access(op)) {
-            if (!scalar_loop_memory(loop, op)) {
+            if (call || !scalar_loop_memory(loop, op)) {
                 return false;
             }
         } else if (op->op == SC_LEA) {
@@ -1726,6 +1870,9 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     }
     loop->reads_counter = loop->limit || (loop->used & (1u << counter->dst));
     loop->used |= 1u << counter->dst;
+    if (call && (loop->used & (1u << R_ESP))) {
+        return false;
+    }
     if (loop->limit && !loop->limit->immediate &&
         (loop->written & (1u << loop->limit->src))) {
         return false;

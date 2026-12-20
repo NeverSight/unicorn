@@ -362,6 +362,15 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     int addr_w = tb->flags & HF_CS64_MASK ? P_REXW : 0;
     int index = -1;
     unsigned scale = 0;
+    if (loop.access & X86_LOOP_STACK) {
+        /* The guard proved that the stack is private and no operation
+         * touches the return slot. Its value is invariant across trips. */
+        unsigned frame = loop.access >> X86_LOOP_WIDTH_SHIFT;
+        tcg_out_movi(s, addr_w ? TCG_TYPE_I64 : TCG_TYPE_I32,
+                     TCG_REG_R11, tb->pc + tb->size);
+        tcg_out_modrm_offset(s, OPC_MOVL_EvGv | addr_w, TCG_REG_R11,
+                             TCG_REG_RAX, frame - (addr_w ? 8 : 4));
+    }
     if (loop.access & X86_LOOP_INDEXED) {
         index = regs[mem->indexed ? mem->index : mem->src];
         scale = mem->indexed ? mem->scale : 0;
@@ -433,6 +442,12 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         if (loop.select == i + 1) {
             tcg_out_loop_select(s, &loop, regs, available[assigned]);
             i += 2;
+        } else if (loop.ops[i].op == SC_PUSH || loop.ops[i].op == SC_POP) {
+            const X86ScalarInsn *op = &loop.ops[i];
+            int mov = op->op == SC_PUSH ? OPC_MOVL_EvGv : OPC_MOVL_GvEv;
+            unsigned frame = loop.access >> X86_LOOP_WIDTH_SHIFT;
+            tcg_out_modrm_offset(s, mov | addr_w, regs[op->dst], TCG_REG_RAX,
+                                 frame - op->value);
         } else if (loop.ops[i].op == SC_PACKED) {
             tcg_out_loop_packed(s, &loop.ops[i], vectors);
         } else {

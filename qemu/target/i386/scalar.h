@@ -12,6 +12,7 @@ typedef enum X86ScalarOp {
     SC_ADD, SC_SUB, SC_CMP, SC_TEST, SC_TEST_BYTE, SC_OR, SC_AND, SC_XOR,
     SC_IMUL, SC_INC, SC_DEC, SC_SHL, SC_SHR, SC_SAR, SC_ROL, SC_ROR,
     SC_JMP, SC_JCC, SC_PACKED,
+    SC_PUSH, SC_POP, /* Statically balanced leaf stack slots, loops only. */
 } X86ScalarOp;
 
 typedef struct X86ScalarInsn {

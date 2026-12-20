@@ -2046,6 +2046,133 @@ static void test_conditional_loop(void)
     OK(uc_close(uc));
 }
 
+static void count_stack_access(uc_engine *uc, uc_mem_type type, uint64_t addr,
+                               int size, int64_t value, void *opaque)
+{
+    unsigned *events = opaque;
+    TEST_CHECK(size == 4 || size == 8);
+    TEST_CHECK(addr >= Data && addr + size <= Data + Page);
+    ++events[type == UC_MEM_WRITE];
+}
+
+static void test_leaf_call_loops(void)
+{
+    /* add eax,ebx / call leaf / add edx,3 / dec ecx / jnz start / jmp end
+     * leaf: push edx / push ebx / add eax,edx / xor edx,edx /
+     *       pop ebx / pop edx / ret */
+    const uint8_t code[] = {
+        1, 0xd8, 0xe8, 9, 0, 0, 0, 0x83, 0xc2, 3, 0xff, 0xc9, 0x75,
+        0xf2, 0xeb, 9, 0x52, 0x53, 1, 0xd0, 0x31, 0xd2, 0x5b, 0x5a, 0xc3
+    };
+    const uint32_t top = Data + Page, rounds = 43, b = 5, d = 9, zero = 0;
+    const uint32_t sum = d * rounds + 3 * rounds * (rounds - 1) / 2;
+    const uint8_t sub = 0x29;
+
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uc_engine *uc;
+        uc_hook hook;
+        uc_tb tb;
+        unsigned events[2] = {0};
+        uint64_t pc = wide ? UINT64_C(0x12345678000) : Code;
+        uint64_t end = pc + sizeof(code);
+        unsigned slot = wide ? 8 : 4;
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, pc, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, pc, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &b));
+        for (unsigned run = 0; run < 4; ++run) {
+            if (run == 2) {
+                /* An edit outside the original CALL block must also
+                 * invalidate any translation that includes the callee. */
+                OK(uc_mem_write(uc, pc + 18, &sub, 1));
+            } else if (run == 3) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                               count_stack_access, events, Data, top - 1));
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &rounds));
+            OK(uc_reg_write(uc, UC_X86_REG_EDX, &d));
+            OK(uc_emu_start(uc, pc, end, 0, 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                       rounds * b + (run < 2 ? sum : -sum));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == b);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == d + rounds * 3);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top);
+            TEST_CHECK(read_word(uc, top - 3 * slot) == b);
+            TEST_CHECK(read_word(uc, top - 2 * slot) == d + (rounds - 1) * 3);
+            TEST_CHECK(read_word(uc, top - slot) == (uint32_t)(pc + 7));
+            if (wide) {
+                TEST_CHECK(read_word(uc, top - slot + 4) == (pc >> 32));
+            }
+            OK(uc_ctl_request_cache(uc, pc, &tb));
+            TEST_CHECK(tb.size == 7 && tb.icount == 2);
+        }
+        TEST_CHECK(events[0] == 3 * rounds && events[1] == 3 * rounds);
+        OK(uc_hook_del(uc, hook));
+        OK(uc_close(uc));
+    }
+}
+
+static void test_leaf_call_guards(void)
+{
+    /* call leaf / add edx,2 / dec ecx / jnz start / jmp end
+     * leaf: push edx / add eax,edx / pop edx / ret */
+    const uint8_t code[] = {0xe8, 9, 0, 0, 0, 0x83, 0xc2, 2, 0xff, 0xc9,
+                            0x75, 0xf4, 0xeb, 5, 0x52, 1, 0xd0, 0x5a, 0xc3};
+    const uint8_t read_sp[] = {0x89, 0xe0}; /* mov eax,esp */
+    /* push edx / pop ebx / add eax,ebx / ret */
+    const uint8_t forward[] = {0x52, 0x5b, 1, 0xd8, 0xc3};
+    const uint32_t n = 40, top = Data + Page;
+    const uint64_t end = Code + sizeof(code);
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uc_engine *uc;
+        unsigned slot = wide ? 8 : 4;
+        uint32_t edge = Data + slot;
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n * (n - 1));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_emu_start(uc, Code, Code + 15, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top - 2 * slot);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n);
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        OK(uc_emu_start(uc, Code, end, 0, 1));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 14);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top - slot);
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &edge));
+        uc_assert_err(UC_ERR_WRITE_UNMAPPED, uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 14);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == Data);
+        TEST_CHECK(read_word(uc, Data) == Code + 5);
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        OK(uc_mem_protect(uc, Data, Page, UC_PROT_WRITE));
+        uc_assert_err(UC_ERR_READ_PROT, uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 17);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top - 2 * slot);
+        OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        OK(uc_mem_write(uc, Code + 15, read_sp, sizeof(read_sp)));
+        OK(uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == top - 2 * slot);
+        OK(uc_mem_write(uc, Code + 14, forward, sizeof(forward)));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &n));
+        OK(uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == n + 2 * (n - 1));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                   top - 2 * slot + n * (2 * n - 1));
+        OK(uc_close(uc));
+    }
+}
+
 static void test_return_targets(void)
 {
     /* Two callers share the same RET but resume at different instructions. */
@@ -2423,6 +2550,8 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"multiply_flags", test_multiply_flags},
              {"packed_loops", test_packed_loops},
              {"packed_products", test_packed_products},
+             {"leaf_call_loops", test_leaf_call_loops},
+             {"leaf_call_guards", test_leaf_call_guards},
              {"return_targets", test_return_targets},
              {"conditional_loop", test_conditional_loop},
              {"condition_steps", test_condition_steps},
