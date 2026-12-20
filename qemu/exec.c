@@ -2,7 +2,7 @@
  *  Virtual page mapping
  *
  *  Copyright (c) 2003 Fabrice Bellard
- *  Modified by NeverD contributors, 2026-12-19: external RAM aliases.
+ *  Modified by NeverD contributors, 2026-12-19: external RAM aliases and small dispatches.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -66,6 +66,9 @@ struct PhysPageEntry {
 #define P_L2_LEVELS (((ADDR_SPACE_BITS - TARGET_PAGE_BITS - 1) / P_L2_BITS) + 1)
 /* Reserve paths for both ends of a section and their shared prefix. */
 #define P_SECTION_NODES (3 * P_L2_LEVELS)
+/* A code range, data range and stack, or the pieces of a split mapping,
+ * can share a bounded linear dispatch without allocating radix nodes. */
+#define P_DIRECT_SECTIONS 4
 
 typedef PhysPageEntry Node[P_L2_SIZE];
 
@@ -280,9 +283,17 @@ static MemoryRegionSection *phys_page_find(AddressSpaceDispatch *d, hwaddr addr)
 
     if (section_covers_addr(&sections[lp.ptr], addr)) {
         return &sections[lp.ptr];
-    } else {
-        return &sections[PHYS_SECTION_UNASSIGNED];
     }
+    /* In a direct dispatch the root names the first real section. Only
+     * disjoint, page-aligned ranges are appended in this form. */
+    if (!d->map.nodes_nb) {
+        for (unsigned n = lp.ptr + 1; n < d->map.sections_nb; ++n) {
+            if (section_covers_addr(&sections[n], addr)) {
+                return &sections[n];
+            }
+        }
+    }
+    return &sections[PHYS_SECTION_UNASSIGNED];
 }
 
 /* Called from RCU critical section */
@@ -998,6 +1009,19 @@ bool flatview_change_dispatch(FlatView *fv, MemoryRegionSection *section,
         }
         index = old - map->sections;
     }
+    /* Keep the original direct leaf as the first lookup. Slot zero is
+     * unassigned. A larger insertion expands all entries into the radix
+     * tree via prepare_dispatch_update, preserving their IOTLB indices. */
+    if (!map->nodes_nb && !d->phys_map.skip &&
+        (removing || map->sections_nb <= P_DIRECT_SECTIONS)) {
+        d->mru_section = NULL;
+        if (removing) {
+            map->sections[index] = map->sections[--map->sections_nb];
+        } else {
+            phys_section_add(uc, map, section);
+        }
+        return true;
+    }
     if (!prepare_dispatch_update(d)) {
         return false;
     }
@@ -1049,7 +1073,7 @@ void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSe
 
     /* A single whole-page range needs no radix tree. The leaf lookup
      * still checks section_covers_addr, including addresses on either
-     * side of the range. An insertion will expand it into a full tree. */
+     * side of the range. Further insertions may expand it into a tree. */
     if (fv->nr == 1 && int128_ge(remain.size, page_size) &&
         !((remain.offset_within_address_space | int128_getlo(remain.size)) &
           ~TARGET_PAGE_MASK)) {
