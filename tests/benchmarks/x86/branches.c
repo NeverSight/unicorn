@@ -15,10 +15,14 @@ enum {
     tail_trips = 37
 };
 
-enum workload { indirect, alternating, countdown, sum, spaced, workload_count };
+enum workload {
+    indirect, alternating, countdown, sum, spaced, dispatch, scattered,
+    workload_count
+};
 
 static const char *const names[] = {"indirect", "alternating", "countdown",
-                                    "sum", "spaced"};
+                                    "sum", "spaced", "dispatch",
+                                    "scattered"};
 static const unsigned sizes[] = {1, 8, 64, 256, 1024};
 
 static void emit_indirect(uint8_t *code, uint32_t target, bool vary, bool wide)
@@ -64,24 +68,53 @@ static void emit_conditional(uint8_t *code, uint32_t pc, uint32_t target,
     put_le(code + 11, stop - (pc + 15), 4);
 }
 
+static void emit_dispatched(uint8_t *code, uint32_t pc, uint32_t target,
+                            uint32_t addend)
+{
+    /* ADD EAX,addend / MOV EBX,next / DEC ECX / CMOVZ EBX,EDX / JMP to the
+     * shared JMP EBX at the start of the code. */
+    code[0] = 0x05;
+    put_le(code + 1, addend, 4);
+    code[5] = 0xbb;
+    put_le(code + 6, target, 4);
+    code[10] = 0xff;
+    code[11] = 0xc9;
+    code[12] = 0x0f;
+    code[13] = 0x44;
+    code[14] = 0xda;
+    code[15] = 0xe9;
+    put_le(code + 16, code_base - (pc + 20), 4);
+}
+
 static void run(enum workload kind, unsigned sites, const char *name,
                 uc_mode mode)
 {
     bool wide = mode == UC_MODE_64;
-    bool jump = kind == indirect || kind == alternating || kind == spaced;
-    unsigned stride = slot_size + (kind == spaced ? page_size : 0);
-    unsigned stop = code_base + stride * sites;
+    bool shared = kind == dispatch || kind == scattered;
+    bool jump = kind == indirect || kind == alternating || kind == spaced ||
+                shared;
+    unsigned stride =
+        slot_size + (kind == spaced || kind == scattered ? page_size : 0);
+    unsigned first = code_base + (shared ? slot_size : 0);
+    unsigned stop = first + stride * sites;
     unsigned count = (jump ? short_trips : long_trips) + tail_trips;
-    size_t size = stride * sites;
+    size_t size = stop - code_base;
     uint8_t *code = malloc(size);
     uc_engine *uc;
     if (!code) {
         exit(EXIT_FAILURE);
     }
     memset(code, 0xcc, size);
+    if (shared) {
+        code[0] = 0xff; /* JMP EBX */
+        code[1] = 0xe3;
+    }
     for (unsigned i = 0; i < sites; ++i) {
-        uint32_t next = code_base + stride * ((i + 1) % sites);
-        if (jump) {
+        uint32_t pc = first + stride * i;
+        uint32_t next = first + stride * ((i + 1) % sites);
+        if (shared) {
+            emit_dispatched(code + (pc - code_base), pc, next, i + 1);
+        } else if (jump) {
             emit_indirect(code + stride * i, next,
                           kind == alternating && (i & 1), wide);
         } else {
@@ -100,10 +133,14 @@ static void run(enum workload kind, unsigned sites, const char *name,
      * before timing. Validate the warmup independently. */
     for (unsigned i = 0; i < 2; ++i) {
         unsigned trips = i ? count : 2 * sites + tail_trips;
+        unsigned rest = trips % sites;
         uint32_t expected =
-            kind == sum ? (uint64_t)trips * (trips + 1) / 2 : trips;
+            kind == sum ? (uint64_t)trips * (trips + 1) / 2 :
+            shared ? (uint64_t)trips / sites * sites * (sites + 1) / 2 +
+                         rest * (rest + 1) / 2 :
+            trips;
         write_reg(uc, UC_X86_REG_EAX, 0, false);
-        write_reg(uc, UC_X86_REG_EBX, 0, false);
+        write_reg(uc, UC_X86_REG_EBX, shared ? first : 0, false);
         write_reg(uc, UC_X86_REG_ECX, trips, false);
         write_reg(uc, UC_X86_REG_EDX, stop, false);
         write_reg(uc, UC_X86_REG_EFLAGS, 2, false);
@@ -120,7 +157,8 @@ static void run(enum workload kind, unsigned sites, const char *name,
         verify("EDX", read_reg(uc, UC_X86_REG_EDX, false), stop);
         verify("flags", read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5, 0x44);
         if (i) {
-            unsigned insns = jump ? count * 5 : count * 3 + 1;
+            unsigned insns = shared ? count * 6 + 1 :
+                             jump ? count * 5 : count * 3 + 1;
             printf("%u,%s,%u,%" PRIu64 ",%" PRIu64 "\n", wide ? 64 : 32, name,
                    insns, wall, cpu);
         }
@@ -138,7 +176,8 @@ int main(int argc, char **argv)
     for (unsigned kind = 0; kind < workload_count; ++kind) {
         for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
             char name[48];
-            if ((kind == alternating || kind == spaced) && sizes[i] == 1) {
+            if ((kind == alternating || kind == spaced || kind == scattered) &&
+                sizes[i] == 1) {
                 continue;
             }
             snprintf(name, sizeof(name), "%s-%u", names[kind], sizes[i]);

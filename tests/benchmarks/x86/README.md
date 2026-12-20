@@ -41,10 +41,12 @@ build-perf/bench_x86_branches --list
 build-perf/bench_x86_branches indirect-256 64
 build-perf/bench_x86_branches spaced-256 64
 build-perf/bench_x86_branches sum-8
+build-perf/bench_x86_branches dispatch-256 64
 ```
 
-Each site uses a 23-byte slot. The spaced workload adds 4,096 bytes between
-slots. All unused bytes contain INT3. The sites form
+Each site uses a 23-byte slot. The spaced and scattered workloads add 4,096
+bytes between slots. The dispatch families keep one shared JMP EBX in the
+first slot and start there. All unused bytes contain INT3. The sites form
 a ring of 1, 8, 64, 256 or 1,024 targets. The warmup traverses the ring twice
 and then takes 37 more steps. The timed run adds the same 37 steps to a
 power of two, so it ends at the same site as the warmup. Each run checks PC,
@@ -57,8 +59,11 @@ four integer registers and all six arithmetic flags before reporting a row.
 | alternating | Alternate DEC ECX with DEC RCX in long mode or SUB ECX,1 in 32-bit mode. This needs at least two sites. |
 | countdown | Increment an independent register, decrement ECX and follow JNZ. |
 | sum | Add the current value of ECX to EAX before the decrement and branch. Check the sum modulo 2^32. |
+| dispatch | Add the site number plus one to EAX, select the next site with MOV and CMOVZ around DEC, then jump to the shared JMP EBX. |
+| scattered | Run the dispatch ring with at least two sites. Every site after the first is on its own guest page. |
 
 Countdown and sum run 2^24 + 37 steps. Register jumps run 2^19 + 37.
+A dispatched step executes the site and the shared jump, six instructions.
 The two conditional families execute an additional JMP on the final step.
 The instruction count describes the guest program. A translator that combines
 multiple updates can execute far fewer host operations, so keep individual
