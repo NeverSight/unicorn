@@ -1554,6 +1554,70 @@ static uint32_t read_word(uc_engine *uc, uint64_t addr)
     return LEINT32(value);
 }
 
+/* Walk a byte stream and update an independent table. The largest
+ * legal index lands at the last word of the resident page. Moving the
+ * table by one word must return to TCG before touching the next page. */
+static void test_byte_table(void)
+{
+    const uint8_t code[] = {
+        0x0f, 0xb6, 0x17,       /* movzx edx,byte [edi] */
+        0x83, 0x04, 0x93, 1,    /* add dword [ebx+edx*4],1 */
+        0xff, 0xc7,             /* inc edi */
+        0x39, 0xf7, 0x75, 0xf3, /* cmp edi,esi / jne */
+    };
+    enum { Entries = 256, Table = Data + 2 * Page - Entries * 4 };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    uint8_t input[Entries];
+    uint32_t zeros[Entries] = {0};
+
+    for (unsigned i = 0; i < Entries; ++i) {
+        input[i] = 255 - i;
+    }
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook hook;
+        unsigned writes = 0;
+        uint32_t base = Table, src = Data, end = Data + Entries;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_mem_write(uc, Data, input, sizeof(input)));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &base));
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &end));
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            if (pass == 2) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, count_access,
+                               &writes, Table, Table + sizeof(zeros) - 1));
+            } else if (pass == 3) {
+                OK(uc_hook_del(uc, hook));
+            }
+            OK(uc_mem_write(uc, base, zeros, sizeof(zeros)));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &src));
+            OK(uc_emu_start(uc, Code, Code + sizeof(code), 0,
+                            pass == 1 ? 5 * 64 + 2 : 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EDI, false) ==
+                       (pass == 1 ? Data + 64 : end));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                       Code + (pass == 1 ? 7 : sizeof(code)));
+            for (unsigned i = 0; i < Entries; ++i) {
+                TEST_CHECK(read_word(uc, Table + i * 4) ==
+                           (pass != 1 || i >= Entries - 65));
+            }
+            TEST_CHECK(writes == (pass >= 2 ? Entries : 0));
+        }
+        base += 4;
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &base));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &src));
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDI, false) == Data);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 255);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 3);
+        OK(uc_close(uc));
+    }
+}
+
 /* Change operands, code bytes and RAM mappings after repeated calls. A
  * cached decode must not retain an address or bypass a changed permission. */
 static void test_hot_short(void)
@@ -3110,6 +3174,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"loops64", test_loops64},
              {"ascending_loops", test_ascending_loops},
              {"descending_bounds", test_descending_bounds},
+             {"byte_table", test_byte_table},
              {"strided_loops", test_strided_loops},
              {"ascending_fault", test_ascending_fault},
              {"ascending_stops", test_ascending_stops},
