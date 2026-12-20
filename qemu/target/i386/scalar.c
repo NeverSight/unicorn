@@ -347,6 +347,23 @@ scalar_binary(X86ScalarOp kind, bool wide, target_ulong a, target_ulong b,
     }
 }
 
+/* Arithmetic CC operations encode their width in groups of four. As
+ * in gen_prepare_eflags_z, only the low result at that width determines
+ * ZF. Rotates and explicit flags must use their own representations. */
+static inline bool scalar_condition(CPUX86State *env, unsigned condition)
+{
+    unsigned op = (unsigned)env->cc_op - CC_OP_MULB;
+    if ((condition | 1) == X86_CONDITION_NE &&
+        op <= CC_OP_BMILGQ - CC_OP_MULB) {
+        static const uint64_t masks[] = {
+            UINT8_MAX, UINT16_MAX, UINT32_MAX, UINT64_MAX,
+        };
+        bool nonzero = (env->cc_dst & masks[op & 3]) != 0;
+        return nonzero == (condition == X86_CONDITION_NE);
+    }
+    return x86_condition_holds(condition, cpu_cc_compute_all(env, env->cc_op));
+}
+
 /* Keep the same lazy flag representation as the translator. In particular
  * INC and DEC retain carry, and ROL/ROR replace only overflow and carry. */
 static inline QEMU_ALWAYS_INLINE bool
@@ -400,8 +417,7 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
         if (cached_block) {
             return false;
         }
-        if (!x86_condition_holds(insn->condition,
-                                 cpu_cc_compute_all(env, env->cc_op))) {
+        if (!scalar_condition(env, insn->condition)) {
             return true;
         }
         /* fall through */

@@ -1774,6 +1774,57 @@ static void test_extended_index(void)
     free(storage);
 }
 
+/* Produce flags with both the translator and resident scalar operations.
+ * Compare taken and untaken branches against the full packed flag view.
+ * The high bits of a narrow arithmetic result must not affect ZF. */
+static void test_lazy_zero(void)
+{
+    static const struct {
+        unsigned length;
+        uint8_t bytes[4];
+    } producer[] = {
+        {2, {0x04, 1}},             /* add al,1 */
+        {4, {0x66, 0x83, 0xc0, 1}}, /* add ax,1 */
+        {3, {0x83, 0xc0, 1}},       /* add eax,1 */
+        {4, {0x48, 0x83, 0xc0, 1}}, /* add rax,1 */
+        {2, {0xff, 0xc8}},          /* dec eax */
+        {3, {0x48, 0xff, 0xc8}},    /* dec rax */
+        {2, {0x85, 0xc0}},          /* test eax,eax */
+        {2, {0xd1, 0xe0}},          /* shl eax,1 */
+        {2, {0xd1, 0xc8}},          /* ror eax,1 preserves ZF */
+        {2, {0x31, 0xc0}},          /* xor eax,eax */
+        {3, {0x83, 0xf8, 1}},       /* cmp eax,1 */
+    };
+    const uint64_t inputs[] = {0, 1, 0xff, 0xffff, UINT32_MAX, UINT64_MAX,
+                               UINT64_C(0x1234567800000000),
+                               UINT64_C(0x1234567800000001)};
+    const uint8_t branches[] = {0x74, 4, 0x75, 4};
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code + 32, branches, sizeof(branches)));
+    for (unsigned i = 0; i < sizeof(producer) / sizeof(producer[0]); ++i) {
+        OK(uc_mem_write(uc, Code, producer[i].bytes, producer[i].length));
+        for (unsigned n = 0; n < sizeof(inputs) / sizeof(inputs[0]); ++n) {
+            uint32_t flags = (n & 1) ? 0x43 : 2;
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &inputs[n]));
+            OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+            OK(uc_emu_start(uc, Code, 0, 0, 1));
+            flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+            for (unsigned nz = 0; nz < 2; ++nz) {
+                uint64_t pc = Code + 32 + nz * 2;
+                bool taken = ((flags & 0x40) != 0) != nz;
+                OK(uc_emu_start(uc, pc, 0, 0, 1));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) ==
+                           pc + 2 + (taken ? 4 : 0));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EFLAGS, false) == flags);
+                TEST_MSG("producer=%u input=%u nz=%u", i, n, nz);
+            }
+        }
+    }
+    OK(uc_close(uc));
+}
+
 static void test_condition_steps(void)
 {
     const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
@@ -2242,6 +2293,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"return_targets", test_return_targets},
              {"conditional_loop", test_conditional_loop},
              {"condition_steps", test_condition_steps},
+             {"lazy_zero", test_lazy_zero},
              {"extended_index", test_extended_index},
              {"preserve_arithmetic_flags", test_preserve_arithmetic_flags},
              {"rotate_through_carry", test_rotate_through_carry},
