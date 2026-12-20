@@ -3365,6 +3365,55 @@ static void test_indirect_call_operand(void)
 
 /* Pass both values of carry across two block boundaries with INC and
  * DEC. ADC must see the original carry and SBB must see ADC's carry. */
+static void test_indirect_live_source(void)
+{
+    /* Double a register, subtract an operand or clear carry with AND.
+     * DEC replaces every arithmetic flag except CF. Both results are
+     * then overwritten without changing the flags. */
+    const uint8_t binary[][3] = {
+        {0x01, 0xc0}, {0x29, 0xf0}, {0x83, 0xe0, 0x7f},
+    };
+    const uint8_t tail[] = {
+        0xff, 0xc9,                   /* dec ecx */
+        0x0f, 0x44, 0xd6,             /* cmovz edx,esi */
+        0xb8, 9, 0, 0, 0,             /* mov eax,9 */
+        0x89, 0xc1,                   /* mov ecx,eax */
+        0xff, 0xe3                    /* jmp ebx/rbx */
+    };
+    const uint8_t done[] = {0xeb, 0};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    uint32_t target = Code + 64, operand = 7;
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, target, done, sizeof(done)));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &target));
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &operand));
+        for (unsigned op = 0; op < 3; ++op) {
+            unsigned n = op == 2 ? 3 : 2;
+            OK(uc_mem_write(uc, Code, binary[op], n));
+            OK(uc_mem_write(uc, Code + n, tail, sizeof(tail)));
+            for (unsigned i = 0; i < 16; ++i) {
+                uint32_t a = (i & 1) ? UINT32_MAX : 1;
+                uint32_t c = (i & 2) ? 1 : 2, d = 0;
+                bool carry = op == 0 ? (a >> 31) : op == 1 && a < operand;
+                OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+                OK(uc_reg_write(uc, UC_X86_REG_ECX, &c));
+                OK(uc_reg_write(uc, UC_X86_REG_EDX, &d));
+                OK(uc_emu_start(uc, Code, target + sizeof(done), 0, 0));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 9);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 9);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) ==
+                           (c == 1 ? operand : 0));
+                TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                           ((c == 1 ? 0x44 : 0) | carry));
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_indirect_carry(void)
 {
     const uint8_t inc[] = {0xff, 0xc7, 0xff, 0xc9, 0xff, 0xe2};
@@ -3793,6 +3842,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"indirect_long_register_block", test_indirect_long_register_block},
              {"indirect_call_operand", test_indirect_call_operand},
              {"indirect_carry", test_indirect_carry},
+             {"indirect_live_source", test_indirect_live_source},
              {"return_targets", test_return_targets},
              {"loop_cmov", test_loop_cmov},
              {"conditional_loop", test_conditional_loop},
