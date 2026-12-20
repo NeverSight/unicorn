@@ -753,6 +753,116 @@ static void test_page_tail_and_fault(void)
     OK(uc_close(uc));
 }
 
+/* Compare the sign bit against itself or one. The subtraction must
+ * publish exactly the flags of the last comparison, in either direction. */
+static void test_rep_compare(void)
+{
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, 3 * Page, UC_PROT_READ));
+        OK(uc_mem_map(uc, Far, 3 * Page, UC_PROT_READ));
+        for (unsigned kind = 0; kind < 8; ++kind) {
+            bool reverse = kind & 1, compare = kind & 2, repz = kind & 4;
+            for (unsigned k = 0; k < 3 + m; ++k) {
+                unsigned width = 1u << k, length = 2 + (k & 1);
+                uint8_t code[] = {repz ? 0xf3 : 0xf2, k == 1 ? 0x66 : 0x48, 0};
+                code[length - 1] = (compare ? 0xa6 : 0xae) + (k != 0);
+                uint8_t a[3 * Page] = {0}, b[3 * Page] = {0};
+                uint64_t sign = UINT64_C(1) << (8 * width - 1);
+                uint32_t low = (uint32_t)sign;
+                unsigned count = 2 * Page / width + 5;
+                unsigned stops[] = {0, 1, Page / width - 3, count - 1, count};
+                unsigned offset = k & 1 ? 3 : 2 * width;
+                for (unsigned i = 0; i < count; ++i) {
+                    a[offset + i * width + width - 1] = 0x80;
+                }
+                OK(uc_mem_write(uc, Code, code, length));
+                OK(uc_ctl_flush_tb(uc));
+                OK(uc_mem_write(uc, Data, a, sizeof(a)));
+                if (m) {
+                    OK(uc_reg_write(uc, UC_X86_REG_RAX, &sign));
+                } else {
+                    OK(uc_reg_write(uc, UC_X86_REG_EAX, &low));
+                }
+                for (unsigned j = 0; j < sizeof(stops) / sizeof(stops[0]); ++j) {
+                    unsigned n = stops[j];
+                    unsigned done = n < count ? n + 1 : count;
+                    for (unsigned i = 0; i < count; ++i) {
+                        unsigned pos = offset + (reverse ? count - 1 - i : i) * width;
+                        bool equal = (i != n) == repz;
+                        memset(b + pos, 0, width);
+                        b[pos + (equal ? width - 1 : 0)] = equal ? 0x80 : 1;
+                    }
+                    uint32_t start = offset + (reverse ? (count - 1) * width : 0);
+                    uint32_t si = Data + start, di = Far + start;
+                    uint32_t flags = 3 | (reverse << 10);
+                    uint32_t delta = reverse ? 0u - done * width : done * width;
+                    uint32_t mismatch = k ? 0x814 : 0x810;
+                    bool equal = (n == count) == repz;
+                    OK(uc_mem_write(uc, Far, b, sizeof(b)));
+                    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+                    OK(uc_reg_write(uc, UC_X86_REG_ESI, &si));
+                    OK(uc_reg_write(uc, UC_X86_REG_EDI, &di));
+                    OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+                    OK(uc_emu_start(uc, Code, Code + length, 0, 0));
+                    check_reg(uc, UC_X86_REG_EIP, Code + length);
+                    check_reg(uc, UC_X86_REG_ECX, count - done);
+                    check_reg(uc, UC_X86_REG_ESI, si + (compare ? delta : 0));
+                    check_reg(uc, UC_X86_REG_EDI, di + delta);
+                    check_reg(uc, m ? UC_X86_REG_RAX : UC_X86_REG_EAX, sign);
+                    check_reg(uc, UC_X86_REG_EFLAGS,
+                              (flags & ~1u) | (equal ? 0x44 : mismatch));
+                }
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
+static void test_rep_compare_fault(void)
+{
+    /* REPE CMPSB reaches an inaccessible source, then resumes and stops
+     * on the first unequal byte. A zero count must touch neither page. */
+    const uint8_t code[] = {0xf3, 0xa6};
+    uint32_t si = Data + Page - 3, di = Far, count = 7, flags = 3;
+    uint8_t one = 1;
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+    OK(uc_reg_write(uc, UC_X86_REG_ESI, &si));
+    OK(uc_reg_write(uc, UC_X86_REG_EDI, &di));
+    OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
+    check_reg(uc, UC_X86_REG_EFLAGS, flags);
+    check_reg(uc, UC_X86_REG_EDI, di);
+    check_reg(uc, UC_X86_REG_ESI, si);
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+    OK(uc_mem_map(uc, Far, Page, UC_PROT_READ));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+    OK(uc_emu_start(uc, Code, Code + 2, 0, 2));
+    check_reg(uc, UC_X86_REG_EIP, Code);
+    check_reg(uc, UC_X86_REG_ECX, count - 2);
+    uc_assert_err(UC_ERR_READ_UNMAPPED, uc_emu_start(uc, Code, Code + 2, 0, 0));
+    check_reg(uc, UC_X86_REG_EIP, Code);
+    check_reg(uc, UC_X86_REG_EDI, di + 3);
+    check_reg(uc, UC_X86_REG_ESI, si + 3);
+    check_reg(uc, UC_X86_REG_ECX, count - 3);
+    check_reg(uc, UC_X86_REG_EFLAGS, 0x46);
+    OK(uc_mem_map(uc, Data + Page, Page, UC_PROT_READ));
+    OK(uc_mem_write(uc, di + 3, &one, 1));
+    OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
+    check_reg(uc, UC_X86_REG_EIP, Code + 2);
+    check_reg(uc, UC_X86_REG_EDI, di + 4);
+    check_reg(uc, UC_X86_REG_ESI, si + 4);
+    check_reg(uc, UC_X86_REG_ECX, count - 4);
+    check_reg(uc, UC_X86_REG_EFLAGS, 0x97);
+    OK(uc_close(uc));
+}
+
 static void test_rep_overlap(void)
 {
     /* The destination overlaps later source elements. A snapshot-style
@@ -1277,6 +1387,8 @@ static void test_exit_page_boundary(void)
 }
 
 TEST_LIST = {{"repeat", test_repeat},
+             {"rep_compare", test_rep_compare},
+             {"rep_compare_fault", test_rep_compare_fault},
              {"rep_overlap", test_rep_overlap},
              {"rep_fill_backward", test_rep_fill_backward},
              {"rep_fill_edges", test_rep_fill_edges},

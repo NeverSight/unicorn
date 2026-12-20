@@ -88,6 +88,8 @@ enum workload {
     pointer_chain,
     limit_program,
     limit_memory,
+    string_scan,
+    string_compare,
     workload_count
 };
 
@@ -106,7 +108,8 @@ static const char *const names[] = {
     "step-block", "step-observed", "counted-block", "counted-probes",
     "counted-observed", "short-switch", "unsigned-bound", "signed-bound",
     "signed-count", "counted-memory", "counted-array", "counted-calls",
-    "pointer-chain", "limit-program", "limit-memory"};
+    "pointer-chain", "limit-program", "limit-memory", "string-scan",
+    "string-compare"};
 
 static bool absolute_links(enum workload w)
 {
@@ -502,14 +505,18 @@ static void run_bulk(uc_mode mode, enum workload w)
         0xf3, 0x0f, 0x7f, 0x47, 48,   0xf3, 0x0f, 0x7f, 0x4f, 64};
     static const uint8_t copy[] = {0xf3, 0xa4}; /* rep movsb */
     static const uint8_t fill[] = {0xf3, 0xab}; /* rep stosd */
+    static const uint8_t scan[] = {0xf2, 0xae}; /* repne scasb */
+    static const uint8_t compare[] = {0xf3, 0xa6}; /* repe cmpsb */
     const bool simd = w == vector;
+    const bool search = w == string_scan || w == string_compare;
     const bool long_mode = mode == UC_MODE_64;
-    const uint8_t *code = simd ? packed : w == string_copy ? copy : fill;
+    const uint8_t *code = simd ? packed : w == string_copy ? copy :
+                          w == string_fill ? fill : w == string_scan ? scan :
+                          compare;
     const size_t length = simd ? sizeof(packed) : sizeof(copy);
     const unsigned size = simd ? page_size : bulk_size;
-    const unsigned iterations = simd               ? hot_iterations
-                                : w == string_copy ? size
-                                                   : size / 4;
+    const unsigned iterations = simd ? hot_iterations :
+                                w == string_fill ? size / 4 : size;
     const uint32_t pattern = 0x9b35a7cf;
     uint8_t *actual = calloc(2, size);
     uint8_t *expected = calloc(2, size);
@@ -537,7 +544,17 @@ static void run_bulk(uc_mode mode, enum workload w)
         for (unsigned i = 0; i < size; ++i) {
             uint8_t byte = (uint8_t)((i * 13) ^ (i >> 8));
             actual[size + i] = expected[size + i] = byte;
-            expected[i] = w == string_copy ? byte : pattern >> (8 * (i % 4));
+            if (search) {
+                /* Terminate on the final byte. Check both untouched inputs. */
+                uint8_t value = w == string_scan ? byte & 0x7f : byte;
+                if (i + 1 == size) {
+                    value = w == string_scan ? (uint8_t)pattern : 1;
+                    actual[size + i] = expected[size + i] = 0x80;
+                }
+                actual[i] = expected[i] = value;
+            } else {
+                expected[i] = w == string_copy ? byte : pattern >> (8 * (i % 4));
+            }
         }
     }
     check(uc_open(UC_ARCH_X86, mode, &uc));
@@ -565,7 +582,12 @@ static void run_bulk(uc_mode mode, enum workload w)
     verify("edi", read_reg(uc, UC_X86_REG_EDI, false),
            data_base + (simd ? 0 : size));
     verify("esi", read_reg(uc, UC_X86_REG_ESI, false),
-           data_base + size + (w == string_copy ? size : 0));
+           data_base + size + (w == string_copy || w == string_compare ? size : 0));
+    if (search) {
+        /* Scan ends on equality. CMPSB ends on 0x80 - 1. */
+        verify("flags", read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5,
+               w == string_scan ? 0x44 : 0x810);
+    }
     check(uc_mem_read(uc, data_base, actual, 2 * size));
     verify("output or source changed", memcmp(actual, expected, 2 * size) != 0,
            0);
@@ -589,7 +611,8 @@ static void run(uc_mode mode, enum workload workload)
                         w == counted_probes || w == counted_observed ||
                         workload == counted_memory || workload == counted_array ||
                         workload == counted_calls;
-    if (w == vector || w == string_copy || w == string_fill) {
+    if (w == vector || w == string_copy || w == string_fill ||
+        w == string_scan || w == string_compare) {
         run_bulk(mode, w);
         return;
     }
