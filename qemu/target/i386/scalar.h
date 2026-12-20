@@ -4,7 +4,7 @@
 
 /* Typed scalar operations shared by first-pass execution and loop planning. */
 typedef enum X86ScalarOp {
-    SC_INVALID, SC_MOV, SC_LEA,
+    SC_INVALID, SC_MOV, SC_LEA, SC_BSWAP,
     /* Memory operations are contiguous. For both binary forms dst
      * names the register operand, including a store's source. */
     SC_LOAD8, SC_LOAD16, SC_LOAD, SC_STORE, SC_ALU_LOAD, SC_ALU_STORE,

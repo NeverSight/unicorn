@@ -49,6 +49,9 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
         insn->op = SC_MOV;
         insn->dst = (op & 7) | ((rex & 1) << 3);
         bytes = insn->wide ? 8 : 4;
+    } else if ((op & ~7u) == 0x1c8) {
+        insn->op = SC_BSWAP;
+        insn->dst = (op & 7) | ((rex & 1) << 3);
     } else if (!code64 && (op & ~15u) == 0x40) {
         insn->op = op & 8 ? SC_DEC : SC_INC;
         insn->dst = op & 7;
@@ -434,6 +437,9 @@ scalar_execute(CPUX86State *env, const X86ScalarInsn *insn, bool code64,
         }
         scalar_transfer(env, insn, resident);
         return true;
+    case SC_BSWAP:
+        env->regs[insn->dst] = insn->wide ? bswap64(a) : bswap32(a);
+        return true;
     case SC_MOV:
         env->regs[insn->dst] = b & mask;
         return true;
@@ -584,7 +590,7 @@ static inline bool scalar_flat_memory(CPUState *cpu, CPUX86State *env)
 
 static inline bool scalar_register_op(const X86ScalarInsn *op)
 {
-    return op->op == SC_MOV || op->op == SC_LEA ||
+    return op->op == SC_MOV || op->op == SC_LEA || op->op == SC_BSWAP ||
            (op->op >= SC_ADD && op->op <= SC_ROR);
 }
 
