@@ -231,6 +231,70 @@ static void test_counted_blocks(void)
     }
 }
 
+struct changing_blocks {
+    uc_hook other;
+    unsigned calls;
+    unsigned events;
+    unsigned count;
+    bool stop;
+};
+
+static void later_block(uc_engine *uc, uint64_t pc, uint32_t size, void *data)
+{
+    struct changing_blocks *s = data;
+    TEST_CHECK(pc == Code && size == 2 * s->count);
+    ++s->events;
+}
+
+static void change_blocks(uc_engine *uc, uint64_t pc, uint32_t size, void *data)
+{
+    struct changing_blocks *s = data;
+    ++s->calls;
+    if (!s->other) {
+        OK(uc_hook_add(uc, &s->other, UC_HOOK_BLOCK, later_block, data,
+                       Code, Code));
+    } else if (s->stop) {
+        OK(uc_emu_stop(uc));
+    } else {
+        OK(uc_hook_del(uc, s->other));
+        s->other = 0;
+    }
+}
+
+static void test_changing_blocks(void)
+{
+    /* Counted blocks walk the live callback list. A new observer can
+     * see the current block. Stopped and deleted entries are skipped. */
+    const uint8_t code[] = {0xff, 0xc0, 0xff, 0xc3, 0xcc};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        struct changing_blocks s = {0};
+        unsigned full_blocks = 0;
+        uc_engine *uc;
+        uc_hook h;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_hook_add(uc, &h, UC_HOOK_BLOCK, change_blocks, &s, 1, 0));
+        for (unsigned i = 1; i <= 4; ++i) {
+            s.count = (i & 1) ? 2 : 1;
+            full_blocks += s.count == 2;
+            OK(uc_emu_start(uc, Code, 0, 0, s.count));
+            TEST_CHECK(s.events == i);
+            s.stop = true;
+            OK(uc_emu_start(uc, Code, 0, 0, s.count));
+            check_reg(uc, UC_X86_REG_EIP, Code);
+            TEST_CHECK(s.events == i);
+            s.stop = false;
+            OK(uc_emu_start(uc, Code, 0, 0, s.count));
+            TEST_CHECK(s.calls == 3 * i && s.events == i);
+            check_reg(uc, UC_X86_REG_EAX, 2 * i);
+            check_reg(uc, UC_X86_REG_EBX, 2 * full_blocks);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 enum probe_action {
     WritePC, WritePC2, BatchPC, BatchPC2, NestedRun, NestedCount, StopProbe
 };
@@ -1181,6 +1245,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"callback_transition", test_callback_transition},
              {"observed_step", test_observed_step},
              {"counted_blocks", test_counted_blocks},
+             {"changing_blocks", test_changing_blocks},
              {"counted_probes", test_counted_probes},
              {"special_probe", test_special_probe},
              {"opcode_stop", test_opcode_stop},

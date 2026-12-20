@@ -28,6 +28,7 @@
 
 #include "uc_priv.h"
 #include "tcg/tcg-apple-jit.h"
+#include "uc_trace.h"
 
 /* Called on every entry, including direct chains. A cached TB can exceed
  * the final allowance. Redispatch only that tail with an exact count key. */
@@ -42,7 +43,7 @@ void helper_x86_count_block(CPUX86State *env, void *opaque)
          * execution. A shorter retry must report its own byte length. */
         if (uc->hooks_count[UC_HOOK_BLOCK_IDX]) {
             env->eip = tb->pc - tb->cs_base;
-            helper_uc_tracecode(tb->size, UC_HOOK_BLOCK_IDX, uc, tb->pc);
+            uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, tb->pc, tb->size);
             if (cpu_loop_exit_requested(uc->cpu)) {
                 helper_x86_check_stop(env);
             }

@@ -9,11 +9,11 @@
 #include "exec/cpu_ldst.h"
 #include "qemu/atomic.h"
 #include "qemu/host-utils.h"
-#include "tcg/tcg-apple-jit.h"
 #include "scalar.h"
 #include "scalar-loop.h"
 #include "uc_priv.h"
 #include "unicorn.h"
+#include "uc_trace.h"
 
 /* Group 1 extensions and the corresponding primary opcodes. Carry-consuming
  * instructions, prefixes other than one REX, and all other forms use TCG. */
@@ -903,23 +903,6 @@ scalar_decode_step(CPUState *cpu, target_ulong pc, const uint8_t *code,
     return decoded;
 }
 
-/* One observer is common in stepped execution. Multiple or deferred
- * entries require the normal list walk and stop checks. */
-static inline QEMU_ALWAYS_INLINE void
-scalar_step_hook(uc_engine *uc, uc_hook_idx index, target_ulong pc, unsigned size)
-{
-    struct list_item *item = uc->hook[index].head;
-    if (!item || item->next) {
-        helper_uc_tracecode(size, index, uc, pc);
-        return;
-    }
-    struct hook *hook = item->data;
-    if (!uc->stop_request && HOOK_BOUND_CHECK(hook, pc)) {
-        JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
-            uc, pc, size, hook->user_data));
-    }
-}
-
 /* Decode and validate both successors before notifying observers. A
  * bounded step is a one-instruction block. No scalar operation has a
  * dedicated x86 instruction hook (see x86_insn_hook_validate). Hooks
@@ -977,14 +960,14 @@ bool x86_run_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
     x86_cpu_exec_enter(cpu);
     tb_exec_lock(uc);
     if (uc->hooks_count[UC_HOOK_BLOCK_IDX]) {
-        scalar_step_hook(uc, UC_HOOK_BLOCK_IDX, pc, size);
+        uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, pc, size);
         if (cpu_loop_exit_requested(cpu)) {
             helper_x86_check_stop(env);
         }
     }
     uc->emu_counter = 1;
     if (uc->hooks_count[UC_HOOK_CODE_IDX]) {
-        scalar_step_hook(uc, UC_HOOK_CODE_IDX, pc, size);
+        uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, size);
         if (cpu_loop_exit_requested(cpu)) {
             helper_x86_check_stop(env);
         }
@@ -1047,7 +1030,7 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
             }
         }
         if (uc->hooks_count[UC_HOOK_CODE_IDX]) {
-            helper_uc_tracecode(size, UC_HOOK_CODE_IDX, uc, pc);
+            uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, size);
         }
         if (cpu_loop_exit_requested(cpu)) {
             helper_x86_check_stop(env);
