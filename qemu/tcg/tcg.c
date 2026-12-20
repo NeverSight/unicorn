@@ -1976,7 +1976,7 @@ static int get_constraint_priority(const TCGOpDef *def, int k)
 {
     const TCGArgConstraint *arg_ct;
 
-    int i, n;
+    int n;
     arg_ct = &def->args_ct[k];
     if (arg_ct->ct & TCG_CT_ALIAS) {
         /* an alias is equivalent to a single register */
@@ -1984,11 +1984,8 @@ static int get_constraint_priority(const TCGOpDef *def, int k)
     } else {
         if (!(arg_ct->ct & TCG_CT_REG))
             return 0;
-        n = 0;
-        for(i = 0; i < TCG_TARGET_NB_REGS; i++) {
-            if (tcg_regset_test_reg(arg_ct->u.regs, i))
-                n++;
-        }
+        /* Ignore any high padding bits set by a complemented register set. */
+        n = ctpop64(arg_ct->u.regs & MAKE_64BIT_MASK(0, TCG_TARGET_NB_REGS));
     }
     return TCG_TARGET_NB_REGS - n + 1;
 }
