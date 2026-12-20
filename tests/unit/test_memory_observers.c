@@ -449,7 +449,52 @@ static void test_access_state_after_flush(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"access_state_after_flush", test_access_state_after_flush},
+/* A single aligned range may be dispatched directly. Check its bounds
+ * through guest fetches and loads, including an address that differs only
+ * in the high bits. Adding and removing a second range must rebuild the
+ * dispatch without carrying an old section or TLB entry into the new one. */
+static void test_single_range_bounds(void)
+{
+    const uint64_t start = UINT64_C(0x100004000);
+    const uint64_t end = start + 2 * Page;
+    const uint64_t low = start & UINT32_MAX;
+    const uint64_t outside[] = {start - 4, end, low};
+    const uint8_t load[] = {0x2e, 0x8b, 0x07}; /* mov eax,cs:[rdi] */
+    const uint8_t value[] = {0x78, 0x56, 0x34, 0x12};
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, start, end - start, UC_PROT_ALL));
+    OK(uc_mem_write(uc, start, load, sizeof(load)));
+    OK(uc_mem_write(uc, end - sizeof(value), value, sizeof(value)));
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        uint64_t ptr = end - sizeof(value);
+        uint32_t result = 0;
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+        OK(uc_emu_start(uc, start, start + sizeof(load), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &result));
+        TEST_CHECK(result == 0x12345678);
+        for (unsigned i = 0; i < sizeof(outside) / sizeof(outside[0]); ++i) {
+            ptr = outside[i];
+            OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_emu_start(uc, start, start + sizeof(load), 0, 0));
+        }
+        uc_assert_err(UC_ERR_FETCH_UNMAPPED,
+                      uc_emu_start(uc, low, low + sizeof(load), 0, 0));
+        OK(uc_mem_map(uc, low, Page, UC_PROT_READ));
+        OK(uc_mem_write(uc, low, value + pass, sizeof(value) - pass));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &low));
+        OK(uc_emu_start(uc, start, start + sizeof(load), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &result));
+        TEST_CHECK(result == (0x12345678u >> (pass * 8)));
+        OK(uc_mem_unmap(uc, low, Page));
+    }
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"single_range_bounds", test_single_range_bounds},
+             {"access_state_after_flush", test_access_state_after_flush},
              {"cached_data_hooks", test_cached_data_hooks},
              {"writable_alias", test_writable_alias},
              {"external_alias", test_external_alias},
