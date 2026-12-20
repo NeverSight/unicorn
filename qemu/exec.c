@@ -970,73 +970,39 @@ void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSe
     register_subpage(uc, fv, &remain);
 }
 
-static ram_addr_t find_ram_offset_last(struct uc_struct *uc, ram_addr_t size)
+/* TB page keys use RAM offsets, independently of guest physical
+ * addresses and host pointers. Keep the list ordered by offset so
+ * the tail really is the end of allocated RAM, even for mixed sizes.
+ * After a removal, find a fitting gap and its predecessor in one pass. */
+static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size,
+                                  RAMBlock **previous)
 {
-    ram_addr_t result = 0;
-    RAMBlock *block = uc->ram_list.last_block;
+    RAMBlock *block;
+    ram_addr_t offset = 0;
+    bool gaps = false;
 
-    result = block->offset + block->max_length;
-
-    if (result + size > RAM_ADDR_MAX) {
-        abort();
-    }
-    return result;
-}
-
-/* Allocate space within the ram_addr_t space that governs the
- * dirty bitmaps.
- * Called with the ramlist lock held.
- */
-static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size)
-{
-    RAMBlock *block, *next_block;
-    ram_addr_t offset = RAM_ADDR_MAX, mingap = RAM_ADDR_MAX;
-
-    assert(size != 0); /* it would hand out same offset multiple times */
-
-    if (QLIST_EMPTY_RCU(&uc->ram_list.blocks)) {
-        return 0;
-    }
-
+    assert(size != 0);
+    *previous = uc->ram_list.last_block;
     if (!uc->ram_list.freed) {
-        return find_ram_offset_last(uc, size);
-    }
-
-    RAMBLOCK_FOREACH(block) {
-        ram_addr_t candidate, next = RAM_ADDR_MAX;
-
-        /* Align blocks to start on a 'long' in the bitmap
-         * which makes the bitmap sync'ing take the fast path.
-         */
-        candidate = block->offset + block->max_length;
-        candidate = ROUND_UP(candidate, BITS_PER_LONG << TARGET_PAGE_BITS);
-
-        /* Search for the closest following block
-         * and find the gap.
-         */
-        RAMBLOCK_FOREACH(next_block) {
-            if (next_block->offset >= candidate) {
-                next = MIN(next, next_block->offset);
+        if (*previous) {
+            offset = (*previous)->offset + (*previous)->max_length;
+        }
+    } else {
+        *previous = NULL;
+        RAMBLOCK_FOREACH(block) {
+            assert(block->offset >= offset);
+            if (block->offset - offset >= size) {
+                return offset;
             }
+            gaps |= block->offset != offset;
+            offset = block->offset + block->max_length;
+            *previous = block;
         }
-
-        /* If it fits remember our place and remember the size
-         * of gap, but keep going so that we might find a smaller
-         * gap to fill so avoiding fragmentation.
-         */
-        if (next - candidate >= size && next - candidate < mingap) {
-            offset = candidate;
-            mingap = next - candidate;
-        }
+        uc->ram_list.last_block = *previous;
+        uc->ram_list.freed = gaps;
     }
 
-    if (offset == RAM_ADDR_MAX) {
-        fprintf(stderr, "Failed to find gap of requested size: %" PRIu64 "\n",
-                (uint64_t)size);
-        abort();
-    }
-
-    return offset;
+    return size <= RAM_ADDR_MAX - offset ? offset : RAM_ADDR_INVALID;
 }
 
 void *qemu_ram_get_host_addr(RAMBlock *rb)
@@ -1088,10 +1054,13 @@ static void update_host_aliases(struct uc_struct *uc, RAMBlock *block, bool add)
 
 static void ram_block_add(struct uc_struct *uc, RAMBlock *new_block)
 {
-    RAMBlock *block;
-    RAMBlock *last_block = NULL;
+    RAMBlock *previous;
 
-    new_block->offset = find_ram_offset(uc, new_block->max_length);
+    new_block->offset = find_ram_offset(uc, new_block->max_length, &previous);
+    if (new_block->offset == RAM_ADDR_INVALID) {
+        uc->invalid_error = UC_ERR_NOMEM;
+        return;
+    }
 
     if (!new_block->host) {
         new_block->host = phys_mem_alloc(uc, new_block->max_length,
@@ -1107,29 +1076,12 @@ static void ram_block_add(struct uc_struct *uc, RAMBlock *new_block)
         // memory_try_enable_merging(new_block->host, new_block->max_length);
     }
 
-    /* Keep the list sorted from biggest to smallest block.  Unlike QTAILQ,
-     * QLIST (which has an RCU-friendly variant) does not have insertion at
-     * tail, so save the last element in last_block.
-     */
-    if (uc->ram_list.freed || new_block->max_length > uc->target_page_size) {
-        RAMBLOCK_FOREACH(block) {
-            last_block = block;
-            if (block->max_length < new_block->max_length) {
-                break;
-            }
-        }
+    if (previous) {
+        QLIST_INSERT_AFTER_RCU(previous, new_block, next);
     } else {
-        last_block = uc->ram_list.last_block;
-        block = NULL;
-    }
-
-    if (block) {
-        QLIST_INSERT_BEFORE_RCU(block, new_block, next);
-    } else if (last_block) {
-        QLIST_INSERT_AFTER_RCU(last_block, new_block, next);
-        uc->ram_list.last_block = new_block;
-    } else { /* list is empty */
         QLIST_INSERT_HEAD_RCU(&uc->ram_list.blocks, new_block, next);
+    }
+    if (!QLIST_NEXT(new_block, next)) {
         uc->ram_list.last_block = new_block;
     }
     uc->ram_list.mru_block = NULL;

@@ -2426,8 +2426,6 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
             restore_jit_state(uc);
             return ret;
         }
-        context->ramblock_freed = uc->ram_list.freed;
-        context->last_block = uc->ram_list.last_block;
         uc->tcg_flush_tlb(uc);
     }
 
@@ -2705,8 +2703,8 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
             return ret;
         }
         uc_snapshot(uc);
-        uc->ram_list.freed = context->ramblock_freed;
-        uc->ram_list.last_block = context->last_block;
+        /* RAM allocation hints describe the live block list. Restoring
+         * them from a snapshot could reintroduce an obsolete tail. */
         uc->tcg_flush_tlb(uc);
     }
 

@@ -247,9 +247,32 @@ static void memory_region_remove_mapped_block(struct uc_struct *uc, MemoryRegion
     }
 }
 
+/* A guest physical region may be executed through an unrelated
+ * virtual address. Retire translations by their RAM identity before
+ * detaching a snapshot or reusing the offset for another allocation.
+ * The topology commit flushes all CPU TLBs, including virtual aliases. */
+static void invalidate_region_code(MemoryRegion *mr)
+{
+    struct uc_struct *uc = mr->uc;
+    RAMBlock *block = mr->ram_block;
+    MemoryRegion *child;
+
+    if (!uc->flat_views || !uc->l1_map) {
+        return;
+    }
+    if (block) {
+        mmap_lock();
+        tb_invalidate_phys_range(uc, block->offset,
+                                block->offset + block->used_length);
+        mmap_unlock();
+    }
+    QTAILQ_FOREACH(child, &mr->subregions, subregions_link) {
+        invalidate_region_code(child);
+    }
+}
+
 void memory_moveout(struct uc_struct *uc, MemoryRegion *mr)
 {
-    hwaddr addr;
     /* A bit dirty, but it works.
      * The first subregion will be the one with the smalest priority.
      * In case of CoW this will always be the region which is mapped initial and later be moved in the subregion of the container.
@@ -263,17 +286,7 @@ void memory_moveout(struct uc_struct *uc, MemoryRegion *mr)
         mr_block = mr;
     }
 
-    if (uc->cpu) {
-        // We also need to remove all tb cache
-        uc->uc_invalidate_tb(uc, mr->addr, int128_get64(mr->size));
-
-        // Make sure all pages associated with the MemoryRegion are flushed
-        // Only need to do this if we are in a running state
-        for (addr = mr->addr; (int64_t)(mr->end - addr) > 0; addr += uc->target_page_size) {
-           tlb_flush_page(uc->cpu, addr);
-        }
-    }
-
+    invalidate_region_code(mr);
     memory_region_del_subregion(uc->system_memory, mr);
     g_array_append_val(uc->unmapped_regions, mr);
     memory_region_remove_mapped_block(uc, mr_block, false);
@@ -293,18 +306,6 @@ void memory_movein(struct uc_struct *uc, MemoryRegion *mr)
 
 void memory_unmap(struct uc_struct *uc, MemoryRegion *mr)
 {
-    hwaddr addr;
-
-    if (uc->cpu) {
-        // We also need to remove all tb cache
-        uc->uc_invalidate_tb(uc, mr->addr, int128_get64(mr->size));
-
-        // Make sure all pages associated with the MemoryRegion are flushed
-        // Only need to do this if we are in a running state
-        for (addr = mr->addr; (int64_t)(mr->end - addr) > 0; addr += uc->target_page_size) {
-           tlb_flush_page(uc->cpu, addr);
-        }
-    }
     memory_region_del_subregion(uc->system_memory, mr);
     memory_region_remove_mapped_block(uc, mr, true);
 }
@@ -1096,6 +1097,7 @@ static void memory_region_destructor_none(MemoryRegion *mr)
 static void memory_region_destructor_ram(MemoryRegion *mr)
 {
     memory_region_filter_subregions(mr, 0);
+    invalidate_region_code(mr);
     qemu_ram_free(mr->uc, mr->ram_block);
 }
 
