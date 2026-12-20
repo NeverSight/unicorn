@@ -750,6 +750,52 @@ static void test_sparse_region_growth(void)
     OK(uc_close(uc));
 }
 
+/* Replace a large leaf with individual pages, then reverse the
+ * operation. The replacement section can itself be a large leaf or a
+ * device. Retiring a section must not leave stale MMIO indices. */
+static void test_region_replacement(void)
+{
+    const uint8_t load[] = {0x2e, 0x8b, 0x07};
+    const uint64_t large = 0x200000;
+    const uint64_t moved = UINT64_C(1) << 42;
+    const uint8_t one = 1;
+    uc_engine *uc;
+    unsigned reads = 0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, load, sizeof(load)));
+    OK(uc_mem_map(uc, large, large, UC_PROT_READ));
+    OK(uc_mem_map(uc, moved, large, UC_PROT_READ));
+    OK(uc_mem_write(uc, moved, &one, 1));
+    OK(uc_mmio_map(uc, Data, Page, read_device, &reads, NULL, NULL));
+    for (unsigned i = 0; i < 48; ++i) {
+        uint64_t ptr = large + (1 + i * 7) * Page;
+        uint64_t hole = ptr - Page;
+        uint8_t byte = i + 1;
+        check_load(uc, ptr, 0);
+        OK(uc_mem_unmap(uc, large, large));
+        OK(uc_mem_map(uc, ptr, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, ptr, &byte, 1));
+        check_load(uc, ptr, byte);
+        check_load(uc, moved, 1);
+        check_load(uc, Data + 4, 0xabcd);
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &hole));
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, Code, Code + 3, 0, 0));
+        OK(uc_mem_unmap(uc, ptr, Page));
+        OK(uc_mem_map(uc, large, large, UC_PROT_READ));
+    }
+    TEST_CHECK(reads == 48);
+    OK(uc_mem_unmap(uc, moved, large));
+    check_load(uc, Data + 4, 0xabcd);
+    OK(uc_mem_unmap(uc, Data, Page));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+    check_load(uc, Data + 4, 0);
+    TEST_CHECK(reads == 49);
+    OK(uc_close(uc));
+}
+
 /* A single aligned range may be dispatched directly. Check its bounds
  * through guest fetches and loads, including an address that differs only
  * in the high bits. Adding and removing a second range must rebuild the
@@ -796,6 +842,7 @@ static void test_single_range_bounds(void)
 
 TEST_LIST = {{"single_range_bounds", test_single_range_bounds},
              {"sparse_region_growth", test_sparse_region_growth},
+             {"region_replacement", test_region_replacement},
              {"host_edit_ranges", test_host_edit_ranges},
              {"snapshot_device_write", test_snapshot_device_write},
              {"executable_transition", test_executable_transition},
