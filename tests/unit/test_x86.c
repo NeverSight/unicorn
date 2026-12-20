@@ -1,4 +1,4 @@
-/* Modified by NeverD contributors, 2026-12-19: callback fixtures and MMU step coverage. */
+/* Modified by NeverD contributors, 2026-12-19: callback, MMU step and reset coverage. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -1612,6 +1612,34 @@ static void test_x86_opmask_register_roundtrip(void)
     }
 
     OK(uc_close(uc));
+}
+
+static void test_x86_extended_state_on_reopen(void)
+{
+    static const uint8_t zero[1024];
+    const uc_mode modes[] = {UC_MODE_64, UC_MODE_32, UC_MODE_64};
+    uint8_t bytes[sizeof(zero)];
+
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[i], &uc));
+        for (int reg = UC_X86_REG_TILECFG; reg <= UC_X86_REG_TMM7; ++reg) {
+            size_t size = reg == UC_X86_REG_TILECFG ? 64 : sizeof(bytes);
+            memset(bytes, 0xff, sizeof(bytes));
+            OK(uc_reg_read(uc, reg, bytes));
+            TEST_CHECK(memcmp(bytes, zero, size) == 0);
+            memset(bytes, 0x5a, size);
+            OK(uc_reg_write(uc, reg, bytes));
+        }
+        for (int reg = UC_X86_REG_K0; reg <= UC_X86_REG_K7; ++reg) {
+            uint64_t value = UINT64_MAX;
+            OK(uc_reg_read(uc, reg, &value));
+            TEST_CHECK(value == 0);
+            value = UINT64_MAX;
+            OK(uc_reg_write(uc, reg, &value));
+        }
+        OK(uc_close(uc));
+    }
 }
 
 static void test_x86_zmm_register_roundtrip_and_reset(void)
@@ -18741,6 +18769,7 @@ TEST_LIST = {
      test_x86_reserved_opmask_opcode_stays_fail_closed},
     {"test_x86_opmask_invalid_forms", test_x86_opmask_invalid_forms},
     {"test_x86_opmask_register_roundtrip", test_x86_opmask_register_roundtrip},
+    {"test_x86_extended_state_on_reopen", test_x86_extended_state_on_reopen},
     {"test_x86_zmm_register_roundtrip_and_reset",
      test_x86_zmm_register_roundtrip_and_reset},
     {"test_x86_evex_vmovdqu64_zmm31_zmm20",
