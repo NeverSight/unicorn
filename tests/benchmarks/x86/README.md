@@ -27,6 +27,9 @@ build-perf/bench_x86_state
   the x87 control, status, opcode, pointers, eight values and tag word.
 - `frame-batch` transfers the same 51 registers with one write batch and
   one read batch per step.
+- `frame-virtual` and `frame-paged` repeat that batch with the virtual TLB
+  or a four-level x86-64 page table mapping code to a different physical page.
+  No page table setup is timed.
 
 Both executables support `--list` and the comparison tool below.
 Each line is CSV without a header, ordered as

@@ -1,4 +1,4 @@
-/* Modified by NeverD contributors, 2026-12-19: callback types and fixture cleanup. */
+/* Modified by NeverD contributors, 2026-12-19: callback fixtures and MMU step coverage. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -11887,6 +11887,84 @@ static void test_x86_mmu_pt_set(uc_engine *uc, uint64_t vaddr, uint64_t paddr,
     uc_mem_write(uc, tlb_base + 0x3000 + pto, &pte, sizeof(pte));
 }
 
+struct step_mapping {
+    uint64_t pc, expected;
+    unsigned blocks;
+    bool stop;
+};
+
+static void check_step_mapping(uc_engine *uc, uint64_t pc, uint32_t size,
+                               void *opaque)
+{
+    struct step_mapping *s = opaque;
+    uint64_t value = 0;
+    TEST_CHECK(pc == s->pc && size == 4);
+    OK(uc_reg_read(uc, UC_X86_REG_RAX, &value));
+    TEST_CHECK(value == s->expected);
+    ++s->blocks;
+    if (s->stop) {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+static void test_x86_step_mapping(void)
+{
+    /* LEA has a memory-shaped operand but never reads data. Change the
+     * instruction at the same PC, first by remapping, then by rewriting. */
+    const uint8_t add3[] = {0x48, 0x8d, 0x40, 3};
+    const uint8_t add9[] = {0x48, 0x8d, 0x40, 9};
+    enum { First = 0x9000, Second = 0xa000, Tables = 0x3000, Page = 0x1000 };
+    for (unsigned paged = 0; paged < 2; ++paged) {
+        uc_engine *uc;
+        uc_hook hook;
+        struct step_mapping s = {.pc = paged ? 0x2000 : First};
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_ctl_tlb_mode(uc, paged ? UC_TLB_CPU : UC_TLB_VIRTUAL));
+        OK(uc_mem_map(uc, First, Page * 2, UC_PROT_ALL));
+        OK(uc_mem_write(uc, First, add3, sizeof(add3)));
+        OK(uc_mem_write(uc, Second, add9, sizeof(add9)));
+        if (paged) {
+            OK(uc_mem_map(uc, Tables, Page * 4, UC_PROT_ALL));
+            test_x86_mmu_prepare_tlb(uc, s.pc, Tables);
+            test_x86_mmu_pt_set(uc, s.pc, First, Tables, true);
+            OK(uc_ctl_flush_tlb(uc));
+        }
+        for (unsigned i = 0; i < 16; ++i) {
+            if (i == 4) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, check_step_mapping,
+                               &s, 1, 0));
+            }
+            if (i == 8) {
+                if (paged) {
+                    test_x86_mmu_pt_set(uc, s.pc, Second, Tables, true);
+                    OK(uc_ctl_flush_tlb(uc));
+                } else {
+                    OK(uc_mem_write(uc, First, add9, sizeof(add9)));
+                }
+            }
+            if (i == 12) {
+                OK(uc_mem_write(uc, paged ? Second : First, add3, sizeof(add3)));
+            }
+            s.stop = i == 6 || i == 10;
+            OK(uc_emu_start(uc, s.pc, 0, 0, 1));
+            uint64_t value = 0, rip = 0;
+            OK(uc_reg_read(uc, UC_X86_REG_RAX, &value));
+            OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+            if (!s.stop) {
+                s.expected += i >= 8 && i < 12 ? 9 : 3;
+            }
+            TEST_CHECK(value == s.expected);
+            TEST_CHECK(rip == s.pc + (s.stop ? 0 : sizeof(add3)));
+            TEST_CHECK(s.blocks == (i < 4 ? 0 : i - 3));
+        }
+        OK(uc_mem_protect(uc, paged ? Second : First, Page, UC_PROT_READ));
+        OK(uc_ctl_flush_tlb(uc));
+        uc_assert_err(UC_ERR_FETCH_PROT, uc_emu_start(uc, s.pc, 0, 0, 1));
+        TEST_CHECK(s.blocks == 12);
+        OK(uc_close(uc));
+    }
+}
+
 static void test_x86_mmu_callback(uc_engine *uc, void *userdata)
 {
     bool *parrent_done = userdata;
@@ -18870,6 +18948,7 @@ TEST_LIST = {
     {"test_x86_lazy_mapping", test_x86_lazy_mapping},
     {"test_x86_16_incorrect_ip", test_x86_16_incorrect_ip},
     {"test_x86_mmu", test_x86_mmu},
+    {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
     {"test_x86_vtlb", test_x86_vtlb},
     {"test_x86_segmentation", test_x86_segmentation},

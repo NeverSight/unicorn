@@ -39,7 +39,10 @@ enum {
 };
 
 static const uint8_t code[] = {0x48, 0xff, 0xc0}; /* inc rax */
-static const char *const names[] = {"gpr-step", "frame-step", "frame-batch"};
+enum workload { gpr_step, frame_step, frame_batch, frame_virtual, frame_paged };
+static const char *const names[] = {
+    "gpr-step", "frame-step", "frame-batch", "frame-virtual", "frame-paged",
+};
 
 static void check(uc_err status)
 {
@@ -69,17 +72,59 @@ static void observe(uc_engine *uc, uint64_t pc, uint32_t size, void *data)
     ++*(unsigned *)data;
 }
 
-static void run(unsigned workload)
+/* Map a low virtual code page to a distinct physical page. All page table
+ * setup is outside both the warmup and the timed register round trips. */
+static void map_paged_code(uc_engine *uc)
+{
+    enum { root = 0x200000, physical = 0x300000 };
+    uint64_t cr0, cr3 = root, cr4;
+    uc_x86_msr efer = {.rid = 0xc0000080};
+    check(uc_mem_map(uc, physical, page_size, UC_PROT_ALL));
+    check(uc_mem_write(uc, physical, code, sizeof(code)));
+    check(uc_mem_map(uc, root, 4 * page_size, UC_PROT_READ | UC_PROT_WRITE));
+    for (unsigned i = 0; i < 4; ++i) {
+        uint64_t table = root + i * page_size;
+        uint64_t entry = (i == 3 ? physical : table + page_size) | 7;
+        uint8_t bytes[8];
+        for (unsigned j = 0; j < sizeof(bytes); ++j) {
+            bytes[j] = (uint8_t)(entry >> (8 * j));
+        }
+        if (i == 3) {
+            table += (code_base / page_size) * sizeof(bytes);
+        }
+        check(uc_mem_write(uc, table, bytes, sizeof(bytes)));
+    }
+    check(uc_reg_read(uc, UC_X86_REG_CR0, &cr0));
+    check(uc_reg_read(uc, UC_X86_REG_CR4, &cr4));
+    check(uc_reg_read(uc, UC_X86_REG_MSR, &efer));
+    cr4 |= 1u << 5; /* PAE */
+    efer.value |= 1u << 8; /* LME */
+    cr0 |= 1u | (1u << 31); /* PE and PG */
+    check(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+    check(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
+    check(uc_reg_write(uc, UC_X86_REG_MSR, &efer));
+    check(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+    check(uc_ctl_flush_tlb(uc));
+}
+
+static void run(enum workload workload)
 {
     uc_engine *uc;
     uc_hook hook;
     uint64_t input[full_count][2] = {{0}}, output[full_count][2] = {{0}};
     void *src[full_count], *dst[full_count];
-    const unsigned count = workload ? full_count : integer_count;
+    const unsigned count = workload == gpr_step ? integer_count : full_count;
     unsigned calls = 0;
     check(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
-    check(uc_mem_map(uc, code_base, page_size, UC_PROT_ALL));
-    check(uc_mem_write(uc, code_base, code, sizeof(code)));
+    if (workload == frame_paged) {
+        map_paged_code(uc);
+    } else {
+        if (workload == frame_virtual) {
+            check(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+        }
+        check(uc_mem_map(uc, code_base, page_size, UC_PROT_ALL));
+        check(uc_mem_write(uc, code_base, code, sizeof(code)));
+    }
     check(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, observe, &calls, 1, 0));
     for (unsigned i = 0; i < count; ++i) {
         src[i] = input[i];
@@ -110,7 +155,7 @@ static void run(unsigned workload)
         uint64_t cpu = now(CLOCK_THREAD_CPUTIME_ID);
         uint64_t wall = now(CLOCK_MONOTONIC);
         for (unsigned n = 0; n < steps; ++n) {
-            if (workload == 2) {
+            if (workload >= frame_batch) {
                 check(uc_reg_write_batch(uc, ids, src, count));
             } else {
                 for (unsigned i = 0; i < count; ++i) {
@@ -118,7 +163,7 @@ static void run(unsigned workload)
                 }
             }
             check(uc_emu_start(uc, code_base, 0, 0, 1));
-            if (workload == 2) {
+            if (workload >= frame_batch) {
                 check(uc_reg_read_batch(uc, ids, dst, count));
             } else {
                 for (unsigned i = 0; i < count; ++i) {
