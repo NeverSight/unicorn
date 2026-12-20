@@ -42,6 +42,9 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
                                  op->value - base_disp);
         break;
     }
+    case SC_CMOV:
+        tcg_out_modrm(s, OPC_CMOVCC | w | op->condition, dst, regs[op->src]);
+        return;
     case SC_MOV:
         if (op->immediate) {
             tcg_out_movi(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, dst, op->value);

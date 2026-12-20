@@ -33,7 +33,8 @@ enum X86LoopAccess {
     X86_LOOP_SSE2 = 8,
     X86_LOOP_KEEP_CARRY = 16,
     X86_LOOP_STACK = 32,
-    X86_LOOP_WIDTH_SHIFT = 6, /* Remaining bits encode the access size. */
+    X86_LOOP_CMOV = 64,
+    X86_LOOP_WIDTH_SHIFT = 7, /* Remaining bits encode the access size. */
 };
 
 /* A closed set of non-faulting register operations. The backend selects

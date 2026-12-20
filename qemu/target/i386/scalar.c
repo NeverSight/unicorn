@@ -1603,6 +1603,8 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
     unsigned offset = addr & ~TARGET_PAGE_MASK;
 
     if (!x86_loop_allowed(env, tb) ||
+        ((access & X86_LOOP_CMOV) &&
+         !(env->features[FEAT_1_EDX] & CPUID_CMOV)) ||
         ((access & X86_LOOP_SSE2) && !loop_sse2_enabled(env))) {
         return 0;
     }
@@ -1699,8 +1701,8 @@ static bool scalar_writes_carry(const X86ScalarInsn *op)
            op->op == SC_ALU_LOAD || op->op == SC_ALU_STORE;
 }
 
-/* Legacy SSE2 with register operands writes exactly 128 bits. Memory
- * forms, VEX/EVEX and instructions with other prefixes stay with TCG. */
+/* Only register forms of CMOVcc and legacy SSE2. Memory operands,
+ * VEX/EVEX and instructions with other prefixes stay with TCG. */
 static int decode_loop_op(const uint8_t *code, unsigned available, bool code64,
                           X86ScalarInsn *insn)
 {
@@ -1723,6 +1725,20 @@ static int decode_loop_op(const uint8_t *code, unsigned available, bool code64,
     unsigned n = 1, rex = 0;
 
     if (!available || code[0] != 0x66) {
+        unsigned start = available && code64 && (code[0] & 0xf0) == 0x40;
+        if (available >= start + 3 && code[start] == 0x0f &&
+            (code[start + 1] & 0xf0) == 0x40 && code[start + 2] >= 0xc0) {
+            unsigned modrm = code[start + 2];
+            rex = start ? code[0] : 0;
+            *insn = (X86ScalarInsn){
+                .op = SC_CMOV,
+                .condition = code[start + 1] & X86_CONDITION_MASK,
+                .wide = (rex & 8) != 0,
+                .dst = ((modrm >> 3) & 7) | ((rex & 4) << 1),
+                .src = (modrm & 7) | ((rex & 1) << 3),
+            };
+            return start + 3;
+        }
         return x86_decode_scalar(code, available, code64, insn);
     }
     if (code64 && n < available && (code[n] & 0xf0) == 0x40) {
@@ -2098,6 +2114,25 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     for (unsigned i = 0; i < loop->body; ++i) {
         X86ScalarInsn *op = &loop->ops[i];
         if (loop->select && i == loop->select) {
+            continue;
+        }
+        if (op->op == SC_CMOV) {
+            /* Use the host comparison directly. A register copy between
+             * CMP and CMOV preserves flags. A constant copy can lower to
+             * XOR, so leave it to TCG. The latch CMP kills these flags. */
+            unsigned prev = i;
+            while (prev && loop->ops[prev - 1].op == SC_MOV &&
+                   !loop->ops[prev - 1].immediate) {
+                --prev;
+            }
+            if (!loop->limit || loop->select || call || !prev ||
+                loop->ops[prev - 1].op != SC_CMP ||
+                !(env->features[FEAT_1_EDX] & CPUID_CMOV)) {
+                return false;
+            }
+            loop->used |= (1u << op->dst) | (1u << op->src);
+            loop->written |= 1u << op->dst;
+            loop->access |= X86_LOOP_CMOV;
             continue;
         }
         if (op->op == SC_PACKED) {
