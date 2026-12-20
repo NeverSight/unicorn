@@ -107,6 +107,55 @@ static void test_mixed_ram_offsets(void)
     OK(uc_close(uc));
 }
 
+/* Fill multiple virtual jump-cache groups from two physical banks.
+ * Include entries populated through the explicit cache API as well as
+ * the normal miss and lookup paths. */
+static bool select_bank(uc_engine *uc, uint64_t page, uc_mem_type type,
+                        uc_tlb_entry *entry, void *opaque)
+{
+    entry->paddr = *(const uint64_t *)opaque + page;
+    entry->perms = UC_PROT_ALL;
+    return true;
+}
+
+static void test_tlb_flush_across_code_pages(void)
+{
+    enum { Pages = 64, BankSize = Pages * Page };
+    uint64_t bank = 0;
+    uc_engine *uc;
+    uc_hook hook;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, select_bank, &bank, 1, 0));
+    OK(uc_mem_map(uc, 0, 2 * BankSize, UC_PROT_ALL));
+    for (unsigned i = 0; i < 2 * Pages; ++i) {
+        uint8_t code[] = {0x2e, 0xb8, i + 1, 0, 0, 0, 0xeb, 1, 0xcc};
+        OK(uc_mem_write(uc, i * Page, code, sizeof(code)));
+    }
+
+    for (unsigned pass = 0; pass < 6; ++pass) {
+        bank = (pass & 1) * BankSize;
+        if (pass == 3) {
+            OK(uc_ctl_flush_tb(uc));
+        }
+        OK(uc_ctl_flush_tlb(uc));
+        for (unsigned i = 0; i < Pages; ++i) {
+            uint64_t pc = i * Page;
+            uint32_t result = 0;
+            if ((pass + i) % 3 == 0) {
+                uc_tb tb;
+                OK(uc_ctl_request_cache(uc, pc, &tb));
+                TEST_CHECK(tb.pc == pc);
+            }
+            OK(uc_emu_start(uc, pc, pc + 9, 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_EAX, &result));
+            TEST_CHECK(result == bank / Page + i + 1);
+        }
+    }
+    OK(uc_close(uc));
+}
+
 struct initial_translation {
     uint64_t first;
     uc_prot permission;
@@ -899,6 +948,7 @@ TEST_LIST = {{"single_range_bounds", test_single_range_bounds},
              {"access_state_after_flush", test_access_state_after_flush},
              {"first_translation", test_first_translation},
              {"mixed_ram_offsets", test_mixed_ram_offsets},
+             {"tlb_flush_across_code_pages", test_tlb_flush_across_code_pages},
              {"cached_data_hooks", test_cached_data_hooks},
              {"writable_alias", test_writable_alias},
              {"external_alias", test_external_alias},
