@@ -769,9 +769,10 @@ void uc_del_inline_hook(uc_engine *uc, struct hook *hk)
 
 void tcg_context_init(TCGContext *s)
 {
-    /* tcg_temp_alloc clears every global and temporary before its
-     * first use. Avoid touching the entire temporary array here. */
-    size_t end = offsetof(TCGContext, temps) + sizeof(s->temps);
+    /* tcg_temp_alloc clears each global and temporary. tcg_gen_code
+     * writes both search arrays for every insn_start before encode_search
+     * reads the block's rows. Leave those scratch arrays untouched. */
+    size_t end = offsetof(TCGContext, ops);
     memset(s, 0, offsetof(TCGContext, temps));
     memset((char *)s + end, 0, sizeof(*s) - end);
     /* Even scalar-only engines can query or invalidate cached blocks. */

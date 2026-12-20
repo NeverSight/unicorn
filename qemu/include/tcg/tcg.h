@@ -684,7 +684,11 @@ struct TCGContext {
     TCGv_i32 delay_slot_flag;
 
     TCGTempSet free_temps[TCG_TYPE_COUNT * 2];
+
+    /* Scratch arrays filled before use. See tcg_context_init. */
     TCGTemp temps[TCG_MAX_TEMPS]; /* globals first, temps after */
+    uint16_t gen_insn_end_off[TCG_MAX_INSNS];
+    target_ulong gen_insn_data[TCG_MAX_INSNS][TARGET_INSN_START_WORDS];
 
     QTAILQ_HEAD(, TCGOp) ops, free_ops;
     QSIMPLEQ_HEAD(, TCGLabel) labels;
@@ -692,9 +696,6 @@ struct TCGContext {
     /* Tells which temporary holds a given register.
        It does not take into account fixed registers */
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
-
-    uint16_t gen_insn_end_off[TCG_MAX_INSNS];
-    target_ulong gen_insn_data[TCG_MAX_INSNS][TARGET_INSN_START_WORDS];
 
     /* qemu/accel/tcg/translate-all.c */
     TBContext tb_ctx;
