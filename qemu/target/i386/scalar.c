@@ -104,7 +104,8 @@ static int decode_scalar(const uint8_t *code, unsigned available, bool code64,
                                    ext ? SC_SUB : SC_ADD;
             } else if (binary) {
                 insn->arithmetic = group1[op >> 3];
-                if (insn->arithmetic == SC_INVALID || insn->arithmetic == SC_CMP) {
+                if (insn->arithmetic == SC_INVALID ||
+                    (!loop && insn->arithmetic == SC_CMP)) {
                     return 0;
                 }
             } else if (op != 0x89 && op != 0x8b && op != 0x8d &&
@@ -151,6 +152,9 @@ static int decode_scalar(const uint8_t *code, unsigned available, bool code64,
             bytes = op == 0x69 ? 4 : op == 0x6b ? 1 : 0;
         } else if (op == 0x81 || op == 0x83) {
             insn->op = group1[ext];
+            if (loop && (ext == 2 || ext == 3)) {
+                insn->op = ext == 2 ? SC_ADC : SC_SBB;
+            }
             bytes = op == 0x83 ? 1 : 4;
         } else if (op == 0xc7 && !ext) {
             insn->op = SC_MOV;
@@ -307,6 +311,8 @@ static unsigned scalar_memory_access(const X86ScalarInsn *op)
     case SC_STORE:
         return X86_LOOP_WRITE;
     case SC_ALU_STORE:
+        return op->arithmetic == SC_CMP ? X86_LOOP_READ :
+                                          X86_LOOP_READ | X86_LOOP_WRITE;
     case SC_TABLE_IMM:
         return X86_LOOP_READ | X86_LOOP_WRITE;
     default:
@@ -1306,6 +1312,7 @@ static bool scalar_writes_register(const X86ScalarInsn *op)
 {
     return op->op != SC_CMP && op->op != SC_TEST && op->op != SC_TEST_BYTE &&
            op->op != SC_STORE && op->op != SC_ALU_STORE &&
+           !(op->op == SC_ALU_LOAD && op->arithmetic == SC_CMP) &&
            op->op != SC_TABLE_IMM;
 }
 
@@ -1703,19 +1710,32 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
 }
 
 /* Check a single contiguous span before each iteration. Every address
- * must use the same entry registers, scale and a nonnegative displacement
- * from the first operand. The whole span needs all requested permissions. */
+ * must use the same entry registers and scale. Anchor the span at the
+ * lowest displacement even when the first load is in the middle. */
 static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
 {
     const X86ScalarInsn *mem = loop->memory;
 
     unsigned width = scalar_memory_width(op);
-    target_ulong offset = mem ? op->value - mem->value : 0;
+    unsigned span = loop->access >> X86_LOOP_WIDTH_SHIFT;
 
     if ((loop->written & (1u << op->src)) ||
-        (mem && !scalar_same_base(mem, op)) ||
-        offset > TARGET_PAGE_SIZE - width) {
+        (mem && !scalar_same_base(mem, op))) {
         return false;
+    }
+    if (!mem || (target_long)op->value < (target_long)mem->value) {
+        target_ulong delta = mem ? mem->value - op->value : 0;
+        if (delta > TARGET_PAGE_SIZE - span) {
+            return false;
+        }
+        span = MAX(width, span + delta);
+        loop->memory = op;
+    } else {
+        target_ulong delta = op->value - mem->value;
+        if (delta > TARGET_PAGE_SIZE - width) {
+            return false;
+        }
+        span = MAX(span, width + delta);
     }
     if (op->indexed) {
         if (loop->written & (1u << op->index)) {
@@ -1724,14 +1744,8 @@ static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
         loop->used |= 1u << op->index;
         loop->access |= X86_LOOP_INDEXED;
     }
-    if (offset + width > (loop->access >> X86_LOOP_WIDTH_SHIFT)) {
-        loop->access &= (1u << X86_LOOP_WIDTH_SHIFT) - 1;
-        loop->access |= (offset + width) << X86_LOOP_WIDTH_SHIFT;
-    }
-    loop->access |= scalar_memory_access(op);
-    if (!mem) {
-        loop->memory = op;
-    }
+    loop->access &= (1u << X86_LOOP_WIDTH_SHIFT) - 1;
+    loop->access |= (span << X86_LOOP_WIDTH_SHIFT) | scalar_memory_access(op);
     return true;
 }
 
@@ -1867,45 +1881,75 @@ static bool scalar_loop_backedge(const X86ScalarInsn *op)
     }
 }
 
-/* A forward conditional branch over one register operation can use a
- * conditional move. Only inspect the already resident executable page, and
- * include every decoded byte in the TB's invalidation coverage. */
+static bool loop_comparison(const X86ScalarInsn *op)
+{
+    return op->op == SC_CMP ||
+           ((op->op == SC_ALU_LOAD || op->op == SC_ALU_STORE) &&
+            op->arithmetic == SC_CMP);
+}
+
+static bool loop_select_op(const X86ScalarInsn *op)
+{
+    return scalar_register_op(op) && op->op != SC_CMP &&
+           op->op != SC_TEST && op->op != SC_TEST_BYTE;
+}
+
+/* Extend a forward Jcc to a same-page latch. A single register update
+ * can use CMOV. For disjoint longer arms, require a local CMP at each
+ * branch and record the exact instruction at which both paths rejoin.
+ * Reject nested skips, mid-instruction targets and jumps past the latch. */
 static unsigned scalar_loop_tail(X86ScalarLoop *loop, unsigned n,
                                  const uint8_t *code, unsigned available,
                                  bool code64)
 {
-    X86ScalarInsn *branch = &loop->ops[n - 1];
-    X86ScalarOp test = loop->ops[n - 2].op;
+    unsigned pending = n - 1;
+    const X86ScalarInsn *branch = &loop->ops[pending];
+    const X86ScalarInsn *test = branch - 1;
 
     if (branch->op != SC_JCC || !branch->value ||
-        branch->value > TARGET_MAX_INSN_SIZE ||
-        (test != SC_TEST && test != SC_TEST_BYTE && test != SC_CMP)) {
+        branch->value > available - loop->extent ||
+        (!loop_comparison(test) && test->op != SC_TEST &&
+         test->op != SC_TEST_BYTE)) {
         return n;
     }
-    loop->select = n - 1;
+    unsigned target = loop->extent + branch->value;
     while (n < X86_LOOP_MAX_INSNS && loop->extent < available) {
         X86ScalarInsn *op = &loop->ops[n];
         int size = decode_loop_op(code + loop->extent,
                                   available - loop->extent, code64, op);
-        if (size <= 0) {
-            return 0;
-        }
-        if (n == loop->select + 1 &&
-            (size != branch->value ||
-             !(op->op == SC_MOV || op->op == SC_ADD || op->op == SC_SUB ||
-               op->op == SC_AND || op->op == SC_OR || op->op == SC_XOR ||
-               op->op == SC_INC || op->op == SC_DEC || op->op == SC_ROL ||
-               op->op == SC_ROR || op->op == SC_IMUL || op->op == SC_LEA ||
-               op->op == SC_SHL || op->op == SC_SHR || op->op == SC_SAR))) {
+        if (size <= 0 || op->op == SC_JMP) {
             return 0;
         }
         loop->extent += size;
         ++n;
-        if (scalar_loop_backedge(op)) {
-            return n;
-        }
-        if (op->op == SC_JCC || op->op == SC_JMP) {
-            return 0;
+        if (pending) {
+            if (op->op == SC_JCC || loop->extent > target) {
+                return 0;
+            }
+            if (loop->extent == target) {
+                if (!loop->joins && n == pending + 2 && loop_select_op(op) &&
+                    (test->op == SC_CMP || test->op == SC_TEST ||
+                     test->op == SC_TEST_BYTE)) {
+                    loop->select = pending;
+                } else if (loop_comparison(test)) {
+                    loop->joins |= 1u << n;
+                } else {
+                    return 0;
+                }
+                pending = 0;
+            }
+        } else if (op->op == SC_JCC) {
+            if (scalar_loop_backedge(op) && op->value + loop->extent == 0) {
+                return n;
+            }
+            test = op - 1;
+            if (loop->select || !loop_comparison(test) ||
+                (loop->joins & (1u << (n - 1))) ||
+                !op->value || op->value > available - loop->extent) {
+                return 0;
+            }
+            pending = n - 1;
+            target = loop->extent + op->value;
         }
     }
     return 0;
@@ -2014,8 +2058,6 @@ static unsigned scalar_loop_call(X86ScalarLoop *loop, unsigned n,
     return 0;
 }
 
-/* Recognize a complete, single-page counter loop. The canonical TB
- * remains the fallback for every rejected entry. */
 /* A JNE after CMP can count in bytes or groups of elements. Move a
  * positive power-of-two update up to the compare only when every intervening
  * operation is independent of it, except for an address we can rebase.
@@ -2035,7 +2077,8 @@ static bool scalar_loop_stride(X86ScalarLoop *loop, bool code64)
             break;
         }
     }
-    if (!at || update->wide != limit->wide) {
+    if (!at || update->wide != limit->wide ||
+        (loop->joins && at + 1 != loop->body)) {
         return false;
     }
     target_ulong stride = update->op == SC_INC ? 1 : update->value;
@@ -2081,6 +2124,8 @@ static bool scalar_loop_stride(X86ScalarLoop *loop, bool code64)
     return true;
 }
 
+/* Recognize a complete, single-page counter loop. The canonical TB
+ * remains the fallback for every rejected entry. */
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
                    X86ScalarLoop *loop)
 {
@@ -2121,6 +2166,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     }
     loop->extent = offset;
     loop->select = 0;
+    loop->joins = 0;
     loop->access = 0;
     if (call) {
         if (cpu->uc->active_hook_entries) {
@@ -2197,6 +2243,13 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     if (loop->select && loop->select + 1 >= loop->body) {
         return false;
     }
+    /* A branch must never skip the counter update or the final CMP.
+     * Variable instruction costs stay with the counted translator. */
+    if (loop->joins && (!loop->limit || loop->select || call ||
+                        (tb_cflags(tb) & CF_UC_COUNT) ||
+                        (loop->joins >> (loop->body + 1)))) {
+        return false;
+    }
 
     loop->used = 0;
     loop->written = 0;
@@ -2208,7 +2261,19 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->table_access = 0;
     for (unsigned i = 0; i < loop->body; ++i) {
         X86ScalarInsn *op = &loop->ops[i];
-        if (loop->select && i == loop->select) {
+        if ((loop->select && i == loop->select) ||
+            (loop->joins && op->op == SC_JCC)) {
+            continue;
+        }
+        if (op->op == SC_ADC || op->op == SC_SBB) {
+            /* No other incoming edge may bypass the carry definition. */
+            if (!loop->limit || loop->select || call || !i ||
+                !loop_comparison(op - 1) ||
+                (loop->joins & (1u << i))) {
+                return false;
+            }
+            loop->used |= 1u << op->dst;
+            loop->written |= 1u << op->dst;
             continue;
         }
         if (op->op == SC_CMOV) {
@@ -2220,7 +2285,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
                    !loop->ops[prev - 1].immediate) {
                 --prev;
             }
-            if (!loop->limit || loop->select || call || !prev ||
+            if (!loop->limit || loop->select || loop->joins || call || !prev ||
                 loop->ops[prev - 1].op != SC_CMP ||
                 !(env->features[FEAT_1_EDX] & CPUID_CMOV)) {
                 return false;
@@ -2247,7 +2312,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             if (call) {
                 return false;
             }
-            if (loop->limit && !loop->select && op->indexed &&
+            if (loop->limit && !loop->select && !loop->joins && op->indexed &&
                 scalar_byte_index(loop, i, op->index)) {
                 if (!scalar_loop_table(loop, i)) {
                     return false;

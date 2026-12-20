@@ -86,6 +86,11 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
             tcg_out32(s, op->value);
         }
         break;
+    case SC_ADC:
+    case SC_SBB:
+        tgen_arithi(s, w | (op->op == SC_ADC ? ARITH_ADC : ARITH_SBB),
+                    dst, op->value, 1);
+        return;
     case SC_SHL:
     case SC_SHR:
     case SC_SAR: {
@@ -486,8 +491,16 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
             scale = 0;
         }
     }
+    TCGLabel *join = NULL;
     for (unsigned i = 0; i < loop.body; ++i) {
-        if (loop.select == i + 1) {
+        if (loop.joins & (1u << i)) {
+            tcg_out_label(s, join, s->code_ptr);
+            join = NULL;
+        }
+        if (loop.ops[i].op == SC_JCC) {
+            join = gen_new_label(s);
+            tcg_out_jxx(s, loop.ops[i].condition, join, 0);
+        } else if (loop.select == i + 1) {
             tcg_out_loop_select(s, &loop, regs, available[assigned]);
             i += 2;
         } else if (loop.ops[i].op == SC_PUSH || loop.ops[i].op == SC_POP) {
@@ -508,6 +521,10 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
                             !recover && loop.carry == (int)i, TCG_REG_RAX,
                             index, scale, mem ? mem->value : 0);
         }
+    }
+    if (join) {
+        tcg_debug_assert(loop.joins & (1u << loop.body));
+        tcg_out_label(s, join, s->code_ptr);
     }
     /* Leave the last trip to the normal TB. Poll at each back edge even
      * when a timeout or uc_emu_stop arrives after the entry guard.

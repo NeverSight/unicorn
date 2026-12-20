@@ -55,6 +55,7 @@ typedef struct X86ScalarLoop {
     X86ScalarInsn ops[X86_LOOP_MAX_INSNS];
     unsigned body;
     unsigned select; /* index of a forward Jcc, or zero for a linear body */
+    unsigned joins;  /* Branch targets for disjoint conditional regions. */
     unsigned extent;
     unsigned icount;
     unsigned used;
