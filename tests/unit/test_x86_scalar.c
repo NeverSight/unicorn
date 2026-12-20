@@ -1420,6 +1420,86 @@ static void test_memory_alu(void)
     memory_alu(true, true);
 }
 
+/* Compare each possible budget tail with a translated block. The first
+ * indexed run leaves the initial page before it exhausts its allowance.
+ * Change permissions after warming both translations. */
+static void test_counted_ram(void)
+{
+    static const struct {
+        unsigned length;
+        uint8_t bytes[16];
+    } loops[] = {
+        /* add eax,[edi] / mov [edi],eax / dec ecx / jnz */
+        {8, {3, 7, 0x89, 7, 0xff, 0xc9, 0x75, 0xf8}},
+        /* xor [edi],ecx / add eax,3 / dec ecx / jnz */
+        {9, {0x31, 0x0f, 0x83, 0xc0, 3, 0xff, 0xc9, 0x75, 0xf7}},
+        /* add [edi+ecx*4-4],eax / inc eax / dec ecx / jnz */
+        {10, {1, 0x44, 0x8f, 0xfc, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xf6}},
+        /* add [edi+ebx*4],eax / add eax,3 / inc ebx / cmp ebx,ecx / jb */
+        {12, {1, 4, 0x9f, 0x83, 0xc0, 3, 0xff, 0xc3, 0x39, 0xcb, 0x72, 0xf4}},
+        /* add [edi],eax / add edi,4 / dec ecx / jnz */
+        {9, {1, 7, 0x83, 0xc7, 4, 0xff, 0xc9, 0x75, 0xf7}},
+    };
+    const size_t budgets[] = {113, 1, 4, 5, 31, 32, 33, 34, 35, 100,
+                              101, 102, 103, 104, 211, 212, 213, SIZE_MAX};
+    const int regs[] = {UC_X86_REG_EAX, UC_X86_REG_EBX, UC_X86_REG_ECX,
+                        UC_X86_REG_EDI, UC_X86_REG_EIP, UC_X86_REG_EFLAGS};
+    uint8_t initial[Page * 2], result[2][Page * 2];
+    uint32_t seed = 125;
+    for (unsigned i = 0; i < sizeof(initial); ++i) {
+        initial[i] = next_value(&seed) >> 24;
+    }
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        uc_engine *cpu[2];
+        uc_hook hook;
+        for (unsigned j = 0; j < 2; ++j) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32, &cpu[j]));
+            OK(uc_mem_map(cpu[j], Code, Page, UC_PROT_ALL));
+            OK(uc_mem_map(cpu[j], Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+        }
+        OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL,
+                       Data, Data));
+        for (unsigned k = 0; k < sizeof(loops) / sizeof(loops[0]); ++k) {
+            for (unsigned j = 0; j < 2; ++j) {
+                OK(uc_mem_write(cpu[j], Code, loops[k].bytes, loops[k].length));
+                OK(uc_mem_protect(cpu[j], Data + Page, Page,
+                                  UC_PROT_READ | UC_PROT_WRITE));
+            }
+            for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
+                uint32_t a = next_value(&seed), zero = 0, count = 53;
+                uint32_t di = Data + Page - 17 * 4;
+                bool protect = budgets[i] == SIZE_MAX;
+                for (unsigned j = 0; j < 2; ++j) {
+                    uc_engine *uc = cpu[j];
+                    OK(uc_mem_write(uc, Data, initial, sizeof(initial)));
+                    if (protect) {
+                        OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ));
+                    }
+                    OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+                    OK(uc_reg_write(uc, UC_X86_REG_EBX, &zero));
+                    OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+                    OK(uc_reg_write(uc, UC_X86_REG_EDI, &di));
+                    uc_err err = uc_emu_start(uc, Code, Code + loops[k].length,
+                                              0, budgets[i]);
+                    TEST_CHECK(err == (protect && k >= 2 ? UC_ERR_WRITE_PROT :
+                                                          UC_ERR_OK));
+                    OK(uc_mem_read(uc, Data, result[j], sizeof(initial)));
+                }
+                TEST_CHECK(!memcmp(result[0], result[1], sizeof(initial)));
+                TEST_MSG("mode=%u loop=%u run=%u", mode, k, i);
+                for (unsigned r = 0; r < sizeof(regs) / sizeof(regs[0]); ++r) {
+                    TEST_CHECK(read_reg(cpu[0], regs[r], false) ==
+                               read_reg(cpu[1], regs[r], false));
+                    TEST_MSG("mode=%u loop=%u run=%u reg=%d", mode, k, i,
+                             regs[r]);
+                }
+            }
+        }
+        OK(uc_close(cpu[0]));
+        OK(uc_close(cpu[1]));
+    }
+}
+
 static void test_memory_alu_permissions(void)
 {
     /* ADD [RDI],EAX / DEC ECX / JNZ. Revoking either access after
@@ -2590,6 +2670,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"ascending_stops", test_ascending_stops},
              {"loop_stops", test_loop_stops},
              {"memory_alu", test_memory_alu},
+             {"counted_ram", test_counted_ram},
              {"memory_alu_permissions", test_memory_alu_permissions},
              {"loop_memory_guards", test_loop_memory_guards},
              {"indexed_loop", test_indexed_loop},
