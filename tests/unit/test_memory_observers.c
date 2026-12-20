@@ -559,6 +559,77 @@ static void test_access_state_after_flush(void)
     OK(uc_close(uc));
 }
 
+static uint64_t read_device(uc_engine *uc, uint64_t offset, unsigned size,
+                            void *opaque)
+{
+    TEST_CHECK(offset == 4 && size == 4);
+    ++*(unsigned *)opaque;
+    return 0xabcd;
+}
+
+static void check_load(uc_engine *uc, uint64_t ptr, uint32_t expected)
+{
+    uint32_t result;
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    OK(uc_emu_start(uc, Code, Code + 3, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &result));
+    TEST_CHECK(result == expected);
+    TEST_MSG("address=%llx result=%x", (unsigned long long)ptr, result);
+}
+
+/* Grow the section table around a live MMIO mapping. Insert pages
+ * in the middle, then widen the shared address prefix several times.
+ * Check live lookups across insertion, deletion and permission changes. */
+static void test_sparse_region_growth(void)
+{
+    static const uint64_t banks[] = {
+        0, 1u << 23, 1u << 30, UINT64_C(1) << 39, UINT64_C(1) << 45,
+    };
+    enum { PerBank = 23, Count = PerBank * sizeof(banks) / sizeof(banks[0]) };
+    const uint8_t load[] = {0x2e, 0x8b, 0x07}; /* mov eax,cs:[rdi] */
+    uc_engine *uc;
+    uint64_t addresses[Count];
+    unsigned reads = 0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, load, sizeof(load)));
+    OK(uc_mmio_map(uc, Data, Page, read_device, &reads, NULL, NULL));
+    check_load(uc, Data + 4, 0xabcd);
+    for (unsigned i = 0; i < Count; ++i) {
+        uint8_t value = i + 1;
+        uint64_t addr = banks[i / PerBank] + Alias +
+                        (i * 7 % PerBank) * 2 * Page;
+        addresses[i] = addr;
+        OK(uc_mem_map(uc, addr, Page, UC_PROT_READ));
+        OK(uc_mem_write(uc, addr, &value, 1));
+        check_load(uc, addr, value);
+        if (i == PerBank) {
+            OK(uc_mem_unmap(uc, addresses[0], Page));
+            OK(uc_mem_map(uc, addresses[0], Page, UC_PROT_READ));
+            check_load(uc, addresses[0], 0);
+        }
+    }
+    OK(uc_mem_map(uc, 0x200000, 0x200000, UC_PROT_READ));
+    check_load(uc, 0x3ffffc, 0);
+    for (unsigned i = 0; i < Count; ++i) {
+        uint64_t gap = addresses[i] + Page;
+        check_load(uc, addresses[i], i ? i + 1 : 0);
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &gap));
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, Code, Code + 3, 0, 0));
+    }
+    check_load(uc, Data + 4, 0xabcd);
+    OK(uc_mem_protect(uc, addresses[1], Page, UC_PROT_NONE));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &addresses[1]));
+    uc_assert_err(UC_ERR_READ_PROT, uc_emu_start(uc, Code, Code + 3, 0, 0));
+    OK(uc_mem_map(uc, 0, Page, UC_PROT_READ));
+    check_load(uc, 0, 0);
+    check_load(uc, Data + 4, 0xabcd);
+    TEST_CHECK(reads == 3);
+    OK(uc_close(uc));
+}
+
 /* A single aligned range may be dispatched directly. Check its bounds
  * through guest fetches and loads, including an address that differs only
  * in the high bits. Adding and removing a second range must rebuild the
@@ -604,6 +675,7 @@ static void test_single_range_bounds(void)
 }
 
 TEST_LIST = {{"single_range_bounds", test_single_range_bounds},
+             {"sparse_region_growth", test_sparse_region_growth},
              {"access_state_after_flush", test_access_state_after_flush},
              {"first_translation", test_first_translation},
              {"mixed_ram_offsets", test_mixed_ram_offsets},
