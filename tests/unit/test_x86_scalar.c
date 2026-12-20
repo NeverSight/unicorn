@@ -3317,10 +3317,8 @@ static void test_indirect_cross_page(void)
                 OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, map_indirect_target,
                                &alt, 1, 0));
                 OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
-                OK(uc_ctl_flush_tlb(uc));
                 check_indirect_mapping(uc, 18);
                 OK(uc_ctl_tlb_mode(uc, UC_TLB_CPU));
-                OK(uc_ctl_flush_tlb(uc));
                 OK(uc_hook_del(uc, hook));
                 break;
             case 6:
