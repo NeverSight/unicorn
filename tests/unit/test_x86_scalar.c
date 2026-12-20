@@ -3397,6 +3397,214 @@ static void test_indirect_dispatch(void)
     }
 }
 
+struct dispatch_probe {
+    unsigned hits;
+    unsigned redirect_at; /* Redirect on this hit when nonzero. */
+    bool wide;
+    uint64_t redirect;
+};
+
+static void dispatch_probe_hit(uc_engine *uc, uint64_t pc, uint32_t size,
+                               void *opaque)
+{
+    struct dispatch_probe *probe = opaque;
+    if (++probe->hits == probe->redirect_at) {
+        set_indirect_target(uc, probe->wide, probe->redirect);
+    }
+}
+
+static void put_le32(uint8_t *p, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i) {
+        p[i] = value >> (8 * i);
+    }
+}
+
+/* Four sites in a ring. Each adds its index plus one, selects the next
+ * site, decrements ECX and jumps to one shared JMP r32/r64. The last
+ * decrement selects EDX instead. ESI is reserved for a replaced
+ * dispatcher. The run starts at the dispatcher, which the first-pass
+ * interpreter does not execute, so every site is a translated block. */
+enum {
+    RingSites = 4, RingStride = 32, RingFirst = Data,
+    RingHeader = Data + Page, RingLauncher = RingHeader + 16,
+    RingTail = RingHeader + 0x100, RingEnd = RingHeader + 0x200,
+    RingLaps = 37, RingTimeout = 2000000
+};
+
+static uint32_t ring_site(unsigned i)
+{
+    return RingFirst + i % RingSites * RingStride;
+}
+
+static uint32_t ring_sum(unsigned hops)
+{
+    unsigned rest = hops % RingSites;
+    return hops / RingSites * 10 + rest * (rest + 1) / 2;
+}
+
+static void ring_start(uc_engine *uc, uint64_t begin, uint32_t last,
+                       uint64_t until, size_t count)
+{
+    uint32_t zero = 0, first = RingFirst, laps = RingLaps, flags = 2;
+    uint32_t tail = RingTail;
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+    OK(uc_reg_write(uc, UC_X86_REG_EBX, &first));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &laps));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &last));
+    OK(uc_reg_write(uc, UC_X86_REG_ESI, &tail));
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+    OK(uc_emu_start(uc, begin, until, RingTimeout, count));
+}
+
+static void check_ring(uc_engine *uc, bool wide, uint64_t pc, uint32_t eax)
+{
+    int ip = wide ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+    TEST_CHECK(read_reg(uc, ip, wide) == pc);
+    TEST_MSG("pc %#llx, expected %#llx",
+             (unsigned long long)read_reg(uc, ip, wide),
+             (unsigned long long)pc);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == eax);
+    TEST_MSG("eax %llu, expected %u",
+             (unsigned long long)read_reg(uc, UC_X86_REG_EAX, false), eax);
+}
+
+/* A source block that jumps to a shared JMP r32/r64 can learn the
+ * dispatcher's destination and skip the dispatcher block. The live
+ * register, an exit at the dispatcher or at a learned destination,
+ * observers installed cold or warm, a callback redirect, an exact budget
+ * and every rewrite of the dispatcher must still see the guest program. */
+static void test_dispatch_slot_ring(void)
+{
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned cold = 0; cold <= 1; ++cold) {
+            static uint8_t code[2 * Page];
+            struct dispatch_probe probe = {0};
+            uc_engine *uc;
+            uc_hook hook;
+
+            memset(code, 0xcc, sizeof(code));
+            code[RingHeader - Data] = 0xff; /* jmp ebx/rbx */
+            code[RingHeader - Data + 1] = 0xe3;
+            code[RingLauncher - Data] = 0xff;
+            code[RingLauncher - Data + 1] = 0xe3;
+            for (unsigned i = 0; i < RingSites; ++i) {
+                uint32_t site = ring_site(i);
+                uint8_t *p = code + (site - Data);
+                p[0] = 0x05; /* add eax, i + 1 */
+                put_le32(p + 1, i + 1);
+                p[5] = 0xbb; /* mov ebx, next */
+                put_le32(p + 6, ring_site(i + 1));
+                p[10] = 0xff; /* dec ecx */
+                p[11] = 0xc9;
+                p[12] = 0x0f; /* cmovz ebx, edx */
+                p[13] = 0x44;
+                p[14] = 0xda;
+                p[15] = 0xe9; /* jmp dispatcher */
+                put_le32(p + 16, RingHeader - (site + 20));
+            }
+            uint8_t *tail = code + (RingTail - Data);
+            tail[0] = 0x05; /* add eax, 1000 */
+            put_le32(tail + 1, 1000);
+            tail[5] = 0xe9; /* jmp end */
+            put_le32(tail + 6, RingEnd - (RingTail + 10));
+
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_ALL));
+            OK(uc_mem_write(uc, Data, code, sizeof(code)));
+            probe.wide = m != 0;
+
+            if (cold) {
+                /* Observe and redirect before anything is translated. */
+                probe.redirect_at = 5;
+                probe.redirect = RingTail;
+                OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, dispatch_probe_hit,
+                               &probe, RingHeader, RingHeader));
+                ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+                check_ring(uc, m, RingEnd, ring_sum(4) + 1000);
+                TEST_CHECK(probe.hits == 5);
+                OK(uc_hook_del(uc, hook));
+                probe.redirect_at = 0;
+            }
+            for (unsigned i = 0; i < 3; ++i) {
+                ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+                check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+            }
+            /* The last dispatch follows the live register elsewhere. */
+            ring_start(uc, RingHeader, RingTail, RingEnd, 0);
+            check_ring(uc, m, RingEnd, ring_sum(RingLaps) + 1000);
+
+            /* Stop at a learned destination, then at the skipped
+             * dispatcher, which lies beyond every source block. */
+            ring_start(uc, RingHeader, RingEnd, ring_site(2), 0);
+            check_ring(uc, m, ring_site(2), ring_sum(2));
+            ring_start(uc, RingLauncher, RingEnd, RingHeader, 0);
+            check_ring(uc, m, RingHeader, ring_sum(1));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == RingLaps - 1);
+
+            /* An exact budget: the first dispatch, three sites with their
+             * dispatches and two instructions of the fourth site. */
+            ring_start(uc, RingHeader, RingEnd, RingEnd, 1 + 6 * 3 + 2);
+            check_ring(uc, m, ring_site(3) + 10, ring_sum(4));
+            ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+
+            /* A list of exits leaves the previous run's single exit in
+             * place. The skipped dispatcher must still stop the run. */
+            uint64_t stops[] = {RingHeader};
+            OK(uc_ctl_exits_enable(uc));
+            OK(uc_ctl_set_exits(uc, stops, 1));
+            ring_start(uc, RingLauncher, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingHeader, ring_sum(1));
+            OK(uc_ctl_exits_disable(uc));
+            ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+
+            /* Warm observers on the dispatcher see every dispatch. */
+            const int kinds[] = {UC_HOOK_CODE, UC_HOOK_BLOCK};
+            for (unsigned k = 0; k < 2; ++k) {
+                probe.hits = 0;
+                OK(uc_hook_add(uc, &hook, kinds[k], dispatch_probe_hit,
+                               &probe, RingHeader, RingHeader));
+                ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+                check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+                TEST_CHECK(probe.hits == RingLaps + 1);
+                TEST_MSG("hook kind %d hits %u", kinds[k], probe.hits);
+                OK(uc_hook_del(uc, hook));
+                ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+                check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+            }
+
+            /* Dispatch through another register: no source may keep the
+             * slot it learned through EBX. */
+            static const uint8_t via_esi[] = {0xff, 0xe6};
+            OK(uc_mem_write(uc, RingHeader, via_esi, sizeof(via_esi)));
+            ring_start(uc, RingLauncher, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingEnd, ring_sum(1) + 1000);
+
+            /* A two-instruction dispatcher at the same address. */
+            static const uint8_t longer[] = {0x05, 0xf4, 0x01, 0x00, 0x00,
+                                             0xff, 0xe3};
+            OK(uc_mem_write(uc, RingHeader, longer, sizeof(longer)));
+            ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingEnd,
+                       ring_sum(RingLaps) + 500 * (RingLaps + 1));
+
+            /* The original dispatcher is learned again. */
+            static const uint8_t direct[] = {0xff, 0xe3};
+            OK(uc_mem_write(uc, RingHeader, direct, sizeof(direct)));
+            for (unsigned i = 0; i < 2; ++i) {
+                ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+                check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
 /* A warm indirect exit must still use the live register, including
  * when the low address bits match and when the first target is replaced. */
 static void test_indirect_targets(void)
@@ -4209,6 +4417,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"indirect_paging", test_indirect_paging},
              {"indirect_cross_page", test_indirect_cross_page},
              {"indirect_dispatch", test_indirect_dispatch},
+             {"dispatch_slot_ring", test_dispatch_slot_ring},
              {"forward_countdown", test_forward_countdown},
              {"forward_countdown_fault", test_forward_countdown_fault},
              {"countdown_sums", test_countdown_sums},
