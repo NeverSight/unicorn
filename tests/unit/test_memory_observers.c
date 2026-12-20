@@ -54,6 +54,58 @@ static bool alias_page(uc_engine *uc, uint64_t page, uc_mem_type type,
     return true;
 }
 
+/* Reuse one virtual PC with different physical pages. The page used
+ * to key a translation must belong to one live RAM block only. */
+static bool select_code(uc_engine *uc, uint64_t page, uc_mem_type type,
+                        uc_tlb_entry *entry, void *opaque)
+{
+    if (page != Code) {
+        return false;
+    }
+    entry->paddr = *(const uint64_t *)opaque;
+    entry->perms = UC_PROT_ALL;
+    return true;
+}
+
+static void test_mixed_ram_offsets(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    uint64_t selected = Data;
+    uint8_t code[Page] = {
+        0x2e, 0xb8, 1, 0, 0, 0, /* mov eax,1 via TCG */
+        0xeb, 1, 0xcc,           /* jmp over int3 */
+    };
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, select_code, &selected, 1, 0));
+    OK(uc_mem_map(uc, 0, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Data, code, 9));
+    code[2] = 2;
+    OK(uc_mem_map_ptr(uc, Alias, Page, UC_PROT_ALL, code));
+
+    for (unsigned round = 0; round < 3; ++round) {
+        if (round) {
+            OK(uc_mem_unmap(uc, Alias, Page));
+            ++code[2];
+            OK(uc_mem_map_ptr(uc, Alias, Page, UC_PROT_ALL, code));
+        }
+        for (unsigned i = 0; i < 4; ++i) {
+            uint32_t value = 0;
+            selected = i & 1 ? Alias : Data;
+            OK(uc_ctl_flush_tlb(uc));
+            OK(uc_emu_start(uc, Code, Code + 9, 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+            TEST_CHECK(value == (i & 1 ? code[2] : 1));
+            TEST_MSG("round=%u page=%llx value=%u", round,
+                     (unsigned long long)selected, value);
+        }
+    }
+    OK(uc_close(uc));
+}
+
 struct initial_translation {
     uint64_t first;
     uc_prot permission;
@@ -554,6 +606,7 @@ static void test_single_range_bounds(void)
 TEST_LIST = {{"single_range_bounds", test_single_range_bounds},
              {"access_state_after_flush", test_access_state_after_flush},
              {"first_translation", test_first_translation},
+             {"mixed_ram_offsets", test_mixed_ram_offsets},
              {"cached_data_hooks", test_cached_data_hooks},
              {"writable_alias", test_writable_alias},
              {"external_alias", test_external_alias},
