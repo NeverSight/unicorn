@@ -3605,6 +3605,82 @@ static void test_dispatch_slot_ring(void)
     }
 }
 
+/* Sites on hundreds of pages evict the dispatcher's own TLB entry before
+ * most sources are translated. Those sources still learn the dispatcher
+ * from its block, so a rewrite must disarm them like any other source. */
+static void test_dispatch_slot_pages(void)
+{
+    enum {
+        Sites = 600, Stride = Page + 32, Base = 0x100000,
+        First = Base + 32, Launcher = Base + 16, End = First + Sites * Stride,
+        Tail = End - Page, Bytes = (End + 2 * Page - Base) & ~(Page - 1)
+    };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    uint8_t *code = malloc(Bytes);
+
+    TEST_ASSERT(code != NULL);
+    for (unsigned m = 0; m < 2; ++m) {
+        int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+        uint32_t zero = 0, flags = 2, tail = Tail, last = End;
+        uc_engine *uc;
+
+        memset(code, 0xcc, Bytes);
+        code[0] = 0xff; /* jmp ebx/rbx */
+        code[1] = 0xe3;
+        code[Launcher - Base] = 0xff;
+        code[Launcher - Base + 1] = 0xe3;
+        for (unsigned i = 0; i < Sites; ++i) {
+            uint32_t site = First + i * Stride;
+            uint8_t *p = code + (site - Base);
+            p[0] = 0x05; /* add eax, i + 1 */
+            put_le32(p + 1, i + 1);
+            p[5] = 0xbb; /* mov ebx, next */
+            put_le32(p + 6, First + (i + 1) % Sites * Stride);
+            p[10] = 0xff; /* dec ecx */
+            p[11] = 0xc9;
+            p[12] = 0x0f; /* cmovz ebx, edx */
+            p[13] = 0x44;
+            p[14] = 0xda;
+            p[15] = 0xe9; /* jmp dispatcher */
+            put_le32(p + 16, Base - (site + 20));
+        }
+        code[Tail - Base] = 0x05; /* add eax, 1000; jmp end */
+        put_le32(code + (Tail - Base) + 1, 1000);
+        code[Tail - Base + 5] = 0xe9;
+        put_le32(code + (Tail - Base) + 6, End - (Tail + 10));
+
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Base, Bytes, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Base, code, Bytes));
+        for (unsigned round = 0; round < 6; ++round) {
+            /* Rounds three and four dispatch through ESI instead. */
+            bool other = round == 3 || round == 4;
+            uint8_t jump[] = {0xff, other ? 0xe6 : 0xe3};
+            uint32_t first = First, laps = 2 * Sites + 5;
+            uint32_t rest = laps % Sites;
+            uint32_t sum = laps / Sites * (Sites * (Sites + 1) / 2) +
+                           rest * (rest + 1) / 2;
+            if (round == 3 || round == 5) {
+                OK(uc_mem_write(uc, Base, jump, sizeof(jump)));
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_EBX, &first));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &laps));
+            OK(uc_reg_write(uc, UC_X86_REG_EDX, &last));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &tail));
+            OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+            OK(uc_emu_start(uc, other ? Launcher : Base, End, RingTimeout, 0));
+            TEST_CHECK(read_reg(uc, ip, m) == End);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                       (other ? 1 + 1000 : sum));
+            TEST_MSG("mode %u round %u eax %llu", m, round,
+                     (unsigned long long)read_reg(uc, UC_X86_REG_EAX, false));
+        }
+        OK(uc_close(uc));
+    }
+    free(code);
+}
+
 /* A warm indirect exit must still use the live register, including
  * when the low address bits match and when the first target is replaced. */
 static void test_indirect_targets(void)
@@ -4418,6 +4494,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"indirect_cross_page", test_indirect_cross_page},
              {"indirect_dispatch", test_indirect_dispatch},
              {"dispatch_slot_ring", test_dispatch_slot_ring},
+             {"dispatch_slot_pages", test_dispatch_slot_pages},
              {"forward_countdown", test_forward_countdown},
              {"forward_countdown_fault", test_forward_countdown_fault},
              {"countdown_sums", test_countdown_sums},
