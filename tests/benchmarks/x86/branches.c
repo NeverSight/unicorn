@@ -9,16 +9,16 @@
 enum {
     code_base = 0x100000,
     page_size = 4096,
-    stride = 23,
+    slot_size = 23,
     short_trips = 1 << 19,
     long_trips = 1 << 24,
     tail_trips = 37
 };
 
-enum workload { indirect, alternating, countdown, sum, workload_count };
+enum workload { indirect, alternating, countdown, sum, spaced, workload_count };
 
 static const char *const names[] = {"indirect", "alternating", "countdown",
-                                    "sum"};
+                                    "sum", "spaced"};
 static const unsigned sizes[] = {1, 8, 64, 256, 1024};
 
 static void emit_indirect(uint8_t *code, uint32_t target, bool vary, bool wide)
@@ -68,7 +68,8 @@ static void run(enum workload kind, unsigned sites, const char *name,
                 uc_mode mode)
 {
     bool wide = mode == UC_MODE_64;
-    bool jump = kind == indirect || kind == alternating;
+    bool jump = kind == indirect || kind == alternating || kind == spaced;
+    unsigned stride = slot_size + (kind == spaced ? page_size : 0);
     unsigned stop = code_base + stride * sites;
     unsigned count = (jump ? short_trips : long_trips) + tail_trips;
     size_t size = stride * sites;
@@ -137,7 +138,7 @@ int main(int argc, char **argv)
     for (unsigned kind = 0; kind < workload_count; ++kind) {
         for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
             char name[48];
-            if (kind == alternating && sizes[i] == 1) {
+            if ((kind == alternating || kind == spaced) && sizes[i] == 1) {
                 continue;
             }
             snprintf(name, sizeof(name), "%s-%u", names[kind], sizes[i]);

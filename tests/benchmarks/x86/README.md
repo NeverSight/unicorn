@@ -39,10 +39,12 @@ spans multiple executable pages.
 cmake --build build-perf --target bench_x86_branches --parallel
 build-perf/bench_x86_branches --list
 build-perf/bench_x86_branches indirect-256 64
+build-perf/bench_x86_branches spaced-256 64
 build-perf/bench_x86_branches sum-8
 ```
 
-Each site occupies a 23-byte slot. Unused bytes contain INT3. The sites form
+Each site uses a 23-byte slot. The spaced workload adds 4,096 bytes between
+slots. All unused bytes contain INT3. The sites form
 a ring of 1, 8, 64, 256 or 1,024 targets. The warmup traverses the ring twice
 and then takes 37 more steps. The timed run adds the same 37 steps to a
 power of two, so it ends at the same site as the warmup. Each run checks PC,
@@ -51,6 +53,7 @@ four integer registers and all six arithmetic flags before reporting a row.
 | Workload | Guest operations per site |
 | --- | --- |
 | indirect | Select the next target with MOV and CMOVZ around INC and DEC, then jump through the register. |
+| spaced | Run the indirect ring with at least two targets. Every hop crosses a guest page and the offset changes on each page. |
 | alternating | Alternate DEC ECX with DEC RCX in long mode or SUB ECX,1 in 32-bit mode. This needs at least two sites. |
 | countdown | Increment an independent register, decrement ECX and follow JNZ. |
 | sum | Add the current value of ECX to EAX before the decrement and branch. Check the sum modulo 2^32. |
