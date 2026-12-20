@@ -54,6 +54,64 @@ static bool alias_page(uc_engine *uc, uint64_t page, uc_mem_type type,
     return true;
 }
 
+struct initial_translation {
+    uint64_t first;
+    uc_prot permission;
+    unsigned fills;
+};
+
+static bool translate_first(uc_engine *uc, uint64_t page, uc_mem_type type,
+                            uc_tlb_entry *entry, void *opaque)
+{
+    struct initial_translation *t = opaque;
+    if (page == t->first) {
+        ++t->fills;
+        entry->paddr = Data;
+        entry->perms = t->permission;
+    } else {
+        entry->paddr = Data + Page;
+        entry->perms = UC_PROT_ALL;
+    }
+    return true;
+}
+
+/* Populate one read-only, write-only or execute-only entry, then fill a
+ * second page. Cover slot zero, another slot and a direct-map collision.
+ * A retained translation must not repeat the user's fill callback. */
+static void test_first_translation(void)
+{
+    static const uc_prot perms[] = {UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC};
+    for (unsigned p = 0; p < sizeof(perms) / sizeof(perms[0]); ++p) {
+        for (unsigned test = 0; test < 3; ++test) {
+            uc_engine *uc;
+            uc_hook hook;
+            struct initial_translation t = {
+                test ? Alias : 0x100000, perms[p], 0,
+            };
+            uint64_t second = t.first + (test == 2 ? 0x100000 : Page);
+            uint64_t phys = 0;
+            OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+            OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, translate_first,
+                           &t, 1, 0));
+            OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_ALL));
+            for (unsigned pass = 1; pass <= 2; ++pass) {
+                OK(uc_vmem_translate(uc, t.first + 7, perms[p], &phys));
+                TEST_CHECK(phys == Data + 7);
+                OK(uc_vmem_translate(uc, second + 11, UC_PROT_READ, &phys));
+                TEST_CHECK(phys == Data + Page + 11);
+                OK(uc_vmem_translate(uc, t.first + 19, perms[p], &phys));
+                TEST_CHECK(phys == Data + 19);
+                TEST_CHECK(t.fills == pass);
+                TEST_MSG("permission=%d case=%u fills=%u", perms[p], test,
+                         t.fills);
+                OK(uc_ctl_flush_tlb(uc));
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
 static void run_cached_access(unsigned offset, bool alias, int hooks)
 {
     /* mov eax,[rdi] / inc eax / mov [rdi],eax / jmp over int3.
@@ -495,6 +553,7 @@ static void test_single_range_bounds(void)
 
 TEST_LIST = {{"single_range_bounds", test_single_range_bounds},
              {"access_state_after_flush", test_access_state_after_flush},
+             {"first_translation", test_first_translation},
              {"cached_data_hooks", test_cached_data_hooks},
              {"writable_alias", test_writable_alias},
              {"external_alias", test_external_alias},
