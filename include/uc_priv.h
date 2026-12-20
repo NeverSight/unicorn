@@ -383,7 +383,7 @@ struct uc_struct {
     struct list hook[UC_HOOK_MAX];
     struct list hooks_to_del;
     int hooks_count[UC_HOOK_MAX];
-    int active_hook_entries;
+    unsigned traced_runs;
 
     // hook to count number of instructions for uc_emu_start()
     uc_hook count_hook;
@@ -408,8 +408,11 @@ struct uc_struct {
     int invalid_error;     // invalid memory code: 1 = READ, 2 = WRITE, 3 = CODE
 
     uint64_t traced_begin;
-    unsigned traced_runs;
-    int use_exits;
+    /* The x86-64 emitter can test these adjacent fields in one load.
+     * A level of one with both high fields zero is a plain outer run. */
+    uint16_t nested_level;
+    uint16_t use_exits;
+    int active_hook_entries;
     uint64_t exits[UC_MAX_NESTED_LEVEL]; // When multiple exits is not enabled.
     GTree *ctl_exits; // addresses where emulation stops (@until param of
                       // uc_emu_start()) Also see UC_CTL_USE_EXITS for more
@@ -439,7 +442,6 @@ struct uc_struct {
     bool init_done;       // Whether the initialization is done.
 
     sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
-    int nested_level;                         // Current nested_level
 
     struct TranslationBlock *last_tb; // The real last tb we executed.
 

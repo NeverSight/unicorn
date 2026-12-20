@@ -2685,7 +2685,7 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
     case UC_CTL_UC_USE_EXITS: {
         if (rw == UC_CTL_IO_WRITE) {
             int use_exits = va_arg(args, int);
-            uc->use_exits = use_exits;
+            uc->use_exits = use_exits != 0;
         } else {
             err = UC_ERR_ARG;
         }

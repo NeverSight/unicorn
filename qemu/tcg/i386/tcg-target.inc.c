@@ -1654,11 +1654,13 @@ static void tcg_out_x86_exit_guard(TCGContext *s, tcg_insn_unit *dest,
         /* Multiple exits need a tree lookup. Otherwise compare against
          * exits[nested_level - 1] at run time, even on a direct chain. */
         tcg_out_jxx(s, JCC_JS, slow, 1);
-        tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, uc,
-                             offsetof(uc_engine, use_exits));
-        tcg_out8(s, 0);
-        tcg_out_jxx(s, JCC_JNE, slow, 1);
+        QEMU_BUILD_BUG_ON(UC_MAX_NESTED_LEVEL > UINT16_MAX);
+        QEMU_BUILD_BUG_ON(offsetof(uc_engine, use_exits) !=
+                          offsetof(uc_engine, nested_level) + sizeof(uint16_t));
+        /* A nonzero high half always exceeds the maximum nesting depth. */
         tcg_out_ld(s, TCG_TYPE_I32, level, uc, offsetof(uc_engine, nested_level));
+        tgen_arithi(s, ARITH_CMP, level, UC_MAX_NESTED_LEVEL, 0);
+        tcg_out_jxx(s, JCC_JA, slow, 1);
         tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv | P_REXW, pc, uc, level, 3,
                                  offsetof(uc_engine, exits) - sizeof(uint64_t));
         tcg_out_jxx(s, JCC_JNE, done, 1);
