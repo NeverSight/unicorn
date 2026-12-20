@@ -1127,22 +1127,34 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
 }
 #endif /* USE_STATIC_CODE_GEN_BUFFER, WIN32, POSIX */
 
-static inline void code_gen_alloc(struct uc_struct *uc, size_t tb_size)
+static bool code_gen_alloc(TCGContext *tcg_ctx)
 {
-    TCGContext *tcg_ctx = uc->tcg_ctx;
-    tcg_ctx->code_gen_buffer_size = size_code_gen_buffer(tb_size);
     /* Leave page size to the host. Explicitly requesting transparent
      * huge pages can stall a checked step on synchronous compaction when
      * code generation first touches a new part of the buffer. */
-    tcg_ctx->code_gen_buffer = alloc_code_gen_buffer(uc);
+    tcg_ctx->code_gen_buffer = alloc_code_gen_buffer(tcg_ctx->uc);
+    if (!tcg_ctx->code_gen_buffer) {
+        return false;
+    }
     tcg_ctx->initial_buffer = tcg_ctx->code_gen_buffer;
     tcg_ctx->initial_buffer_size = tcg_ctx->code_gen_buffer_size;
-    uc->tcg_buffer_size = tcg_ctx->initial_buffer_size;
-    if (tcg_ctx->code_gen_buffer == NULL) {
-        fprintf(stderr, "Could not allocate dynamic translator buffer\n");
-        exit(1);
-    }
+    return true;
 }
+
+#ifdef TARGET_I386
+/* Either a native prefix or a regular TB can be the first producer of
+ * host code. Failure leaves the scalar engine ready to run or retry. */
+bool x86_init_codegen(TCGContext *s)
+{
+    if (!s->code_gen_buffer && !code_gen_alloc(s)) {
+        return false;
+    }
+    tcg_prologue_init(s);
+    CPU_GET_CLASS(s->uc->cpu)->tcg_initialize(s->uc);
+    tcg_region_init(s);
+    return true;
+}
+#endif
 
 static bool tb_cmp(struct uc_struct *uc, const void *ap, const void *bp)
 {
@@ -1338,7 +1350,18 @@ void tcg_exec_init(struct uc_struct *uc, uint32_t tb_size)
     uc->tcg_ctx->uc = uc;
     page_init(uc);
     tb_htable_init(uc);
-    code_gen_alloc(uc, tb_size);
+    /* Freeze the effective size now, independently of later control
+     * writes. Only an ordinary POSIX mapping can be deferred without
+     * changing platform setup or adjusting the size during allocation. */
+    uc->tcg_ctx->code_gen_buffer_size = size_code_gen_buffer(tb_size);
+#if !defined(TARGET_I386) || defined(_WIN32) || defined(__mips__) || \
+    defined(USE_STATIC_CODE_GEN_BUFFER) || defined(USE_MAP_JIT)
+    if (!code_gen_alloc(uc->tcg_ctx)) {
+        fprintf(stderr, "Could not allocate dynamic translator buffer\n");
+        exit(1);
+    }
+#endif
+    uc->tcg_buffer_size = uc->tcg_ctx->code_gen_buffer_size;
 #ifndef TARGET_I386
     tb_exec_unlock(uc);
     tcg_prologue_init(uc->tcg_ctx);
@@ -1859,6 +1882,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         max_insns = 1;
     }
 
+#ifdef TARGET_I386
+    if (unlikely(!tcg_ctx->code_gen_prologue) && !x86_init_codegen(tcg_ctx)) {
+        return NULL;
+    }
+#endif
  buffer_overflow:
     tb = tcg_tb_alloc(tcg_ctx);
     if (unlikely(!tb)) {

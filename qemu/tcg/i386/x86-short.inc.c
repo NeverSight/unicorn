@@ -29,7 +29,9 @@ X86ShortEntry x86_compile_short(CPUState *cpu, const X86ShortBlock *block,
     if (ctpop32(plan->used) > ARRAY_SIZE(available)) {
         return NULL;
     }
-    tcg_ensure_codegen(s);
+    if (!s->code_gen_prologue && !x86_init_codegen(s)) {
+        return NULL;
+    }
     begin = (uint8_t *)s->code_gen_prologue -
             (X86_SHORT_CACHE_SIZE - slot) * X86_SHORT_SLOT_BYTES;
     saved = s->code_ptr;

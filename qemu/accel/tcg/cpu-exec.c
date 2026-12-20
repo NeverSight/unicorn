@@ -286,6 +286,13 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
         mmap_lock();
         tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask);
         mmap_unlock();
+#ifdef TARGET_I386
+        if (unlikely(!tb)) {
+            uc->invalid_error = UC_ERR_NOMEM;
+            cpu->exception_index = EXCP_HLT;
+            cpu_loop_exit(cpu);
+        }
+#endif
         /* We add the TB in the virtual pc hash table for the fast lookup */
         cpu_tb_jmp_cache_set(cpu, tb_jmp_cache_hash_func(cpu->uc, pc), tb);
 

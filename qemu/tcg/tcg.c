@@ -303,20 +303,6 @@ static void set_jmp_reset_offset(TCGContext *s, int which)
     assert(s->tb_jmp_reset_offset[which] == off);
 }
 
-/* The x86 scalar path can run without emitting host code. Either a
- * normal TB or a native short prefix may be the first user of the
- * reserved buffer. Initialize the frame, globals and region in order. */
-static inline void tcg_ensure_codegen(TCGContext *s)
-{
-#ifdef TARGET_I386
-    if (unlikely(!s->code_gen_prologue)) {
-        tcg_prologue_init(s);
-        CPU_GET_CLASS(s->uc->cpu)->tcg_initialize(s->uc);
-        tcg_region_init(s);
-    }
-#endif
-}
-
 #include "tcg-target.inc.c"
 
 /* compare a pointer @ptr and a tb_tc @s */
@@ -898,7 +884,6 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
     TranslationBlock *tb;
     void *next;
 
-    tcg_ensure_codegen(s);
  retry:
     tb = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, align);
     next = (void *)ROUND_UP((uintptr_t)(tb + 1), align);

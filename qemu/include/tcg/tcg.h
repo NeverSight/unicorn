@@ -971,6 +971,9 @@ static inline bool tcg_op_buf_full(TCGContext *tcg_ctx)
 void *tcg_malloc_internal(TCGContext *s, int size);
 void tcg_pool_reset(TCGContext *s);
 TranslationBlock *tcg_tb_alloc(TCGContext *s);
+#ifdef TARGET_I386
+bool x86_init_codegen(TCGContext *s);
+#endif
 
 void tcg_region_init(TCGContext *tcg_ctx);
 void tcg_region_reset_all(TCGContext *tcg_ctx);
