@@ -1402,6 +1402,154 @@ static void test_cached_opcode_changes(void)
     OK(uc_close(uc));
 }
 
+/* Repeating one observed interval past its cold-trace phase takes a short
+ * start. Callback actions must give the same state as on a fresh engine,
+ * where the interval is cold, and must leave later repeats intact. A hook
+ * added or deleted by a callback takes effect by the next block boundary,
+ * which a cold interval reaches after every instruction, so for those two
+ * actions only the registers and the following run are compared. */
+enum repeat_action {
+    RepeatCount, RepeatStop, RepeatRedirect, RepeatAdd, RepeatDelete
+};
+
+struct repeat_probe {
+    enum repeat_action action;
+    uint64_t at; /* Act on the instruction at this address. */
+    unsigned calls, extra;
+    uc_hook self, added;
+    bool wide;
+};
+
+struct repeat_case {
+    enum repeat_action action;
+    unsigned at, end;
+    size_t pre_count; /* A counted run just before, when nonzero. */
+};
+
+struct repeat_result {
+    uint64_t pc, eax;
+    unsigned calls, extra;
+};
+
+static void repeat_extra(uc_engine *uc, uint64_t pc, uint32_t size, void *data)
+{
+    ++((struct repeat_probe *)data)->extra;
+}
+
+static void repeat_probe(uc_engine *uc, uint64_t pc, uint32_t size, void *data)
+{
+    struct repeat_probe *p = data;
+    uint64_t target = Code + 6;
+
+    ++p->calls;
+    if (pc != p->at) {
+        return;
+    }
+    switch (p->action) {
+    case RepeatStop:
+        OK(uc_emu_stop(uc));
+        break;
+    case RepeatRedirect:
+        OK(uc_reg_write(uc, p->wide ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+                        &target));
+        break;
+    case RepeatAdd:
+        OK(uc_hook_add(uc, &p->added, UC_HOOK_CODE, repeat_extra, p, 1, 0));
+        break;
+    case RepeatDelete:
+        OK(uc_hook_del(uc, p->self));
+        break;
+    default:
+        break;
+    }
+}
+
+static struct repeat_result run_repeat(uc_mode mode, bool warm,
+                                       const struct repeat_case *c)
+{
+    /* Five INC EAX. Warm repeats always end after the fourth. */
+    const uint8_t code[] = {0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0,
+                            0xff, 0xc0, 0xff, 0xc0};
+    const bool wide = mode == UC_MODE_64;
+    const int pc = wide ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+    struct repeat_probe probe = {RepeatCount, 0, 0, 0, 0, 0, wide};
+    struct repeat_result r;
+    uint32_t zero = 0;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, mode, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_hook_add(uc, &probe.self, UC_HOOK_CODE, repeat_probe, &probe, 1, 0));
+    for (unsigned i = 0; warm && i < 100; ++i) {
+        OK(uc_emu_start(uc, Code, Code + 8, 0, 0));
+    }
+    if (c->pre_count) {
+        OK(uc_emu_start(uc, Code, Code + 8, 0, c->pre_count));
+    }
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+    probe.calls = 0;
+    probe.action = c->action;
+    probe.at = Code + c->at;
+    OK(uc_emu_start(uc, Code, Code + c->end, 0, 0));
+    r.pc = 0;
+    r.eax = 0;
+    OK(uc_reg_read(uc, pc, &r.pc));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &r.eax));
+    if (!wide) {
+        r.pc = (uint32_t)r.pc;
+    }
+    r.calls = probe.calls;
+    r.extra = probe.extra;
+
+    /* The next repeat of the interval sees the changed observers. */
+    probe.action = RepeatCount;
+    unsigned calls = probe.calls, extra = probe.extra;
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+    OK(uc_emu_start(uc, Code, Code + 8, 0, 0));
+    check_reg(uc, UC_X86_REG_EAX, 4);
+    check_reg(uc, pc, Code + 8);
+    TEST_CHECK(probe.calls == calls + (c->action == RepeatDelete ? 0 : 4));
+    TEST_CHECK(probe.extra == extra + (c->action == RepeatAdd ? 4 : 0));
+    TEST_MSG("next run: calls %u -> %u, extra %u -> %u", calls, probe.calls,
+             extra, probe.extra);
+    if (c->action == RepeatAdd) {
+        OK(uc_hook_del(uc, probe.added));
+    }
+    OK(uc_close(uc));
+    return r;
+}
+
+static void test_observed_repeats(void)
+{
+    const struct repeat_case cases[] = {
+        {RepeatCount, 0, 8, 0},    {RepeatStop, 4, 8, 0},
+        {RepeatStop, 0, 8, 0},     {RepeatRedirect, 2, 8, 0},
+        {RepeatAdd, 2, 8, 0},      {RepeatDelete, 4, 8, 0},
+        {RepeatCount, 0, 6, 0},    {RepeatCount, 0, 10, 0},
+        {RepeatCount, 0, 8, 2},    {RepeatStop, 2, 8, 3},
+    };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            struct repeat_result cold = run_repeat(modes[m], false, &cases[i]);
+            struct repeat_result warm = run_repeat(modes[m], true, &cases[i]);
+            bool changed = cases[i].action == RepeatAdd ||
+                           cases[i].action == RepeatDelete;
+            TEST_CHECK(cold.pc == warm.pc && cold.eax == warm.eax &&
+                       (changed || (cold.calls == warm.calls &&
+                                    cold.extra == warm.extra)));
+            TEST_MSG("mode %u case %u: cold pc %llx eax %llu calls %u extra "
+                     "%u, warm pc %llx eax %llu calls %u extra %u",
+                     m, i, (unsigned long long)cold.pc,
+                     (unsigned long long)cold.eax, cold.calls, cold.extra,
+                     (unsigned long long)warm.pc,
+                     (unsigned long long)warm.eax, warm.calls, warm.extra);
+        }
+    }
+}
+
 static void test_exit_page_boundary(void)
 {
     /* JMP to the next page, where the first run must not fetch anything.
@@ -1453,6 +1601,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"nested_limit", test_nested_limit},
              {"cached_trace_changes", test_cached_trace_changes},
              {"traced_slices", test_traced_slices},
+             {"observed_repeats", test_observed_repeats},
              {"cached_opcode_changes", test_cached_opcode_changes},
              {"page_tail_and_fault", test_page_tail_and_fault},
              {"warm_loop", test_warm_loop},
