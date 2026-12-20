@@ -3221,6 +3221,95 @@ static void indirect_block(uc_engine *uc, uint64_t pc, uint32_t size,
     ++*hits;
 }
 
+static void test_forward_countdown(void)
+{
+    /* The two dword updates cancel in each complete pass. The original
+     * block ends at the first JNE. Neither exit is padding. */
+    const uint8_t code[] = {
+        0xff, 0xc0, 0xff, 0xc9, 0x75, 2,    0xeb, 8,
+        0xff, 0xc8, 0xff, 0xc9, 0x75, 0xf2, 0xeb, 0
+    };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_tb tb;
+        uc_hook hook;
+        unsigned hits = 0;
+        uint64_t start = Code + (m ? UINT64_C(1) << 34 : 0);
+        uint64_t end = start + sizeof(code);
+        int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+        uint32_t flags = 3, count = 4096, a = 13;
+        uint8_t inc = 0xc0;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, start, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        if (m) {
+            uint64_t high = UINT64_C(0xabcdef0000000000) | a;
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &high));
+        } else {
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, start, end, 0, 0));
+        TEST_CHECK(read_reg(uc, m ? UC_X86_REG_RAX : UC_X86_REG_EAX, m) == a);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x45);
+        OK(uc_ctl_request_cache(uc, start, &tb));
+        TEST_CHECK(tb.size == 6 && tb.icount == 3);
+
+        /* Only the second block changes. Its new effect must be seen
+         * through the first block, including an odd final trip. */
+        OK(uc_mem_write(uc, start + 9, &inc, 1));
+        count++;
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, start, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == a + count);
+        TEST_CHECK(read_reg(uc, ip, m) == end);
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, start, start + 10, 0, 0));
+        TEST_CHECK(read_reg(uc, ip, m) == start + 10);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == count - 1);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == a + count + 2);
+        OK(uc_emu_start(uc, start, end, 0, 4));
+        TEST_CHECK(read_reg(uc, ip, m) == start + 10);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == count - 2);
+
+        count = 19;
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, start, end, 0, 0));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, indirect_block, &hits,
+                       start + 8, start + 8));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, start, end, 0, 0));
+        TEST_CHECK(hits == count / 2);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_forward_countdown_fault(void)
+{
+    const uint8_t code[] = {
+        0x83, 0xc0, 3, 0x83, 0xe9, 1, 0x75, 1, 0xcc,
+        0x83, 0xe8, 2, 0x83, 0xe9, 1, 0x75, 1, 0xcc,
+        0x8b, 0x06 /* mov eax,[rsi] */
+    };
+    uc_engine *uc;
+    uint32_t n = 7, ptr = Data;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_ESI, &ptr));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+    uc_assert_err(UC_ERR_READ_UNMAPPED,
+                  uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 18);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n - 2);
+    TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 4);
+    OK(uc_close(uc));
+}
+
 static void test_indirect_register_loop(void)
 {
     const uint8_t loop[] = {
@@ -3838,6 +3927,8 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"leaf_call_loops", test_leaf_call_loops},
              {"leaf_call_guards", test_leaf_call_guards},
              {"indirect_targets", test_indirect_targets},
+             {"forward_countdown", test_forward_countdown},
+             {"forward_countdown_fault", test_forward_countdown_fault},
              {"indirect_register_loop", test_indirect_register_loop},
              {"indirect_long_register_block", test_indirect_long_register_block},
              {"indirect_call_operand", test_indirect_call_operand},
