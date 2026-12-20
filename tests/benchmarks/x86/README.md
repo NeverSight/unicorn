@@ -59,6 +59,7 @@ the run order, and compare medians from multiple runs.
 | cold-mixed, mixed | Signed multiply, scaled LEA, logical shift and XOR in a linear program or steady-state loop |
 | byte-table | Sum indexed bytes from a 16 KiB circular buffer |
 | short-program | Start a four-instruction program 50,000 times, retaining state between starts |
+| short-switch | Cycle through four page-aligned programs with distinct immediates for 50,000 starts, carrying both results between sites |
 | short-memory | Start a four-instruction RAM update 50,000 times, retaining registers and data |
 | pointer-chase | Follow dependent 32-bit indexes through a 16 KiB permutation, updating two checksums |
 | pointer-ring | Follow absolute addresses through the same permutation, with each load providing the base of the next load |

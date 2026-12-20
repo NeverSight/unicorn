@@ -23,6 +23,7 @@ enum {
     hot_iterations = 1000000,
     step_iterations = 20000,
     short_runs = 50000,
+    switch_sites = 4,
     bulk_size = 1024 * 1024,
 };
 
@@ -77,6 +78,7 @@ enum workload {
     counted_block,
     counted_probes,
     counted_observed,
+    short_switch,
     workload_count
 };
 
@@ -93,13 +95,13 @@ static const char *const names[] = {
     "array-sum", "array-update", "cold-alu", "short-alu", "step-alu",
     "pointer-ring", "signed-branch", "cold-observed-alu", "short-observed-alu",
     "step-block", "step-observed", "counted-block", "counted-probes",
-    "counted-observed"};
+    "counted-observed", "short-switch"};
 
 static bool repeated_start(enum workload w)
 {
     return w == short_program || w == short_memory || w == short_observed ||
            w == short_hook || w == short_traced || w == slice_stop ||
-           w == short_alu || w == short_observed_alu;
+           w == short_alu || w == short_observed_alu || w == short_switch;
 }
 
 static bool combined_hooks(enum workload w)
@@ -304,8 +306,12 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         }
     }
     for (unsigned i = 0; i < loops; i++) {
-        uint8_t imm = cold ? 1 + i % 127 : 1;
-        if (cold || !i) {
+        uint8_t imm = cold ? 1 + i % 127 :
+                      w == short_switch ? 1 + i % switch_sites : 1;
+        if (cold || !i || (w == short_switch && i < switch_sites)) {
+            if (w == short_switch) {
+                p->length = i * page_size;
+            }
             const uint8_t *body = memory ? ram : mix;
             size_t size = memory ? sizeof(ram) : sizeof(mix);
             if (w == mixed || w == cold_mixed) {
@@ -631,7 +637,13 @@ static void run(uc_mode mode, enum workload w)
         events = probes = reads = writes = stop.count = 0;
         uint64_t cpu_start = now(CLOCK_THREAD_CPUTIME_ID);
         uint64_t start = now(CLOCK_MONOTONIC);
-        if (repeated) {
+        if (w == short_switch) {
+            size_t length = p.length - (switch_sites - 1) * page_size;
+            for (unsigned i = 0; i < remaining; ++i) {
+                uint64_t start_pc = code_base + (i % switch_sites) * page_size;
+                check(uc_emu_start(uc, start_pc, start_pc + length, 0, 0));
+            }
+        } else if (repeated) {
             for (unsigned i = 0; i < remaining; ++i) {
                 check(uc_emu_start(uc, code_base,
                                    w == slice_stop ? UINT64_MAX : end, 0, 0));
