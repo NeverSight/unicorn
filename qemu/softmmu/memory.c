@@ -309,19 +309,16 @@ void memory_unmap(struct uc_struct *uc, MemoryRegion *mr)
     memory_region_remove_mapped_block(uc, mr, true);
 }
 
+/* Only called at final release, after both address spaces have dropped
+ * their views. Dispatch sections still refer to regions, so destroy the
+ * remaining cached views before freeing their backing regions. There is
+ * no surviving address space to rebuild after each removal. */
 int memory_free(struct uc_struct *uc)
 {
-    MemoryRegion *subregion, *subregion_next;
-    MemoryRegion *mr = uc->system_memory;
-
-    QTAILQ_FOREACH_SAFE(subregion, &mr->subregions, subregions_link, subregion_next) {
-        subregion->enabled = false;
-        memory_region_del_subregion(uc->system_memory, subregion);
-        subregion->destructor(subregion);
-        /* destroy subregion */
-        g_free(subregion);
-    }
-
+    g_hash_table_destroy(uc->flat_views);
+    uc->flat_views = NULL;
+    uc->empty_view = NULL;
+    memory_region_filter_subregions(uc->system_memory, INT32_MIN);
     return 0;
 }
 

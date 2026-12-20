@@ -519,12 +519,8 @@ uc_err uc_close(uc_engine *uc)
     /* cpu */
     qemu_vfree(uc->cpu);
 
-    /* flatviews */
-    g_hash_table_destroy(uc->flat_views);
-
-    // During flatviews destruction, we may still access memory regions.
-    // So we free them afterwards.
-    /* memory */
+    /* The common release path already dropped the cached views and
+     * mapped subregions. Release the roots and detached regions last. */
     mr = &uc->io_mem_unassigned;
     mr->destructor(mr);
     mr = uc->system_io;
