@@ -305,6 +305,60 @@ void memory_movein(struct uc_struct *uc, MemoryRegion *mr)
     memory_region_transaction_commit(uc->system_memory, NULL);
 }
 
+/* Split only ordinary top-level RAM. Reserve every descriptor before
+ * changing the live block list, then publish the replacement leaves. */
+bool memory_split_ram(MemoryRegion *mr, struct uc_ram_slice *slices,
+                      unsigned count)
+{
+    struct uc_struct *uc = mr->uc;
+    unsigned i;
+
+    if (uc->snapshot_level || mr->container != uc->system_memory ||
+        !mr->ram || !mr->ram_block || !QTAILQ_EMPTY(&mr->subregions)) {
+        return false;
+    }
+    for (i = 0; i < count; ++i) {
+        MemoryRegion *part = g_malloc0(sizeof(*part));
+        if (!part) {
+            goto fail;
+        }
+        memory_region_init(uc, part, slices[i].size);
+        part->ram = true;
+        part->terminates = true;
+        part->readonly = mr->readonly;
+        part->perms = mr->perms;
+        part->destructor = mr->destructor;
+        part->ram_block = g_malloc0(sizeof(RAMBlock));
+        if (!part->ram_block) {
+            g_free(part);
+            goto fail;
+        }
+        slices[i].region = part;
+    }
+    if (!qemu_ram_split_block(mr, slices, count)) {
+        goto fail;
+    }
+    memory_region_del_subregion(uc->system_memory, mr);
+    for (i = 0; i < count; ++i) {
+        memory_region_add_subregion(uc->system_memory,
+                                    mr->addr + slices[i].offset,
+                                    slices[i].region);
+    }
+    /* The slices now own the backing. No retained code page or guest
+     * byte has changed identity. */
+    g_free(mr->ram_block);
+    g_free(mr);
+    return true;
+
+fail:
+    while (i) {
+        MemoryRegion *part = slices[--i].region;
+        g_free(part->ram_block);
+        g_free(part);
+    }
+    return false;
+}
+
 void memory_unmap(struct uc_struct *uc, MemoryRegion *mr)
 {
     memory_region_del_subregion(uc->system_memory, mr);

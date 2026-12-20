@@ -109,6 +109,14 @@ typedef MemoryRegion *(*uc_args_uc_ram_size_ptr_t)(struct uc_struct *,
                                                    hwaddr begin, size_t size,
                                                    uint32_t perms, void *ptr);
 
+struct uc_ram_slice {
+    ram_addr_t offset;
+    ram_addr_t size;
+    MemoryRegion *region;
+};
+
+typedef bool (*uc_split_ram_t)(MemoryRegion *mr, struct uc_ram_slice *slices,
+                               unsigned count);
 typedef void (*uc_mem_unmap_t)(struct uc_struct *, MemoryRegion *mr);
 
 typedef MemoryRegion *(*uc_memory_mapping_t)(struct uc_struct *, hwaddr addr);
@@ -306,6 +314,7 @@ struct uc_struct {
     uc_memory_mapping_t memory_mapping;
     uc_memory_filter_t memory_filter_subregions;
     uc_flatview_copy_t flatview_copy;
+    uc_split_ram_t split_ram;
     uc_mem_unmap_t memory_unmap;
     uc_mem_unmap_t memory_moveout;
     uc_mem_unmap_t memory_movein;

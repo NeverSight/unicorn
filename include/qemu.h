@@ -30,6 +30,8 @@ struct RAMBlock {
     ram_addr_t max_length;
     uint32_t flags;
     unsigned host_aliases;
+    /* Shared only by pieces of a split anonymous allocation. */
+    struct RAMBacking *backing;
     /* RCU-enabled, writes protected by the ramlist lock */
     QLIST_ENTRY(RAMBlock) next;
     size_t page_size;

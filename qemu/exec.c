@@ -1262,12 +1262,118 @@ RAMBlock *qemu_ram_alloc(struct uc_struct *uc, ram_addr_t size, MemoryRegion *mr
     return qemu_ram_alloc_from_ptr(uc, size, NULL, mr);
 }
 
+/* Partial protection and unmapping divide the descriptors, not the
+ * allocation. Keep the original size and guard page for final release. */
+struct RAMBacking {
+    uint8_t *host;
+    ram_addr_t size;
+    unsigned refs;
+};
+
+/* Drop only complete host pages inside a retired anonymous slice. Guest
+ * pages can be smaller than host pages, so never round outwards. */
+static void discard_slice(RAMBlock *block, ram_addr_t offset, ram_addr_t size)
+{
+    uintptr_t first = (uintptr_t)(block->host + offset);
+    uintptr_t limit = QEMU_ALIGN_DOWN(first + size, block->page_size);
+
+    first = QEMU_ALIGN_UP(first, block->page_size);
+    if (first < limit) {
+#ifdef _WIN32
+        VirtualFree((void *)first, limit - first, MEM_DECOMMIT);
+#else
+        qemu_madvise((void *)first, limit - first, QEMU_MADV_DONTNEED);
+#endif
+    }
+}
+
+static void retire_ram_gap(struct uc_struct *uc, RAMBlock *block,
+                           ram_addr_t offset, ram_addr_t size)
+{
+    if (uc->l1_map) {
+        ram_addr_t start = block->offset + offset;
+        mmap_lock();
+        tb_invalidate_phys_range(uc, start, start + size);
+        mmap_unlock();
+    }
+    if (!(block->flags & RAM_PREALLOC)) {
+        discard_slice(block, offset, size);
+    }
+    uc->ram_list.freed = true;
+}
+
+bool qemu_ram_split_block(MemoryRegion *mr, struct uc_ram_slice *slices,
+                          unsigned count)
+{
+    struct uc_struct *uc = mr->uc;
+    RAMBlock *source = mr->ram_block;
+    struct RAMBacking *backing = source->backing;
+    ram_addr_t end = 0;
+    unsigned i;
+
+    assert(count);
+    if (backing) {
+        backing->refs += count - 1;
+    } else if (!(source->flags & RAM_PREALLOC)) {
+        backing = g_malloc(sizeof(*backing));
+        if (!backing) {
+            return false;
+        }
+        backing->host = source->host;
+        backing->size = source->max_length;
+        backing->refs = count;
+    }
+
+    if (source->host_aliases) {
+        update_host_aliases(uc, source, false);
+    }
+    /* Preserve the offset order and RAM identity of every retained
+     * interval. Only a gap made by unmapping needs invalidation. */
+    for (i = 0; i < count; ++i) {
+        struct uc_ram_slice *slice = &slices[i];
+        RAMBlock *block = slice->region->ram_block;
+        assert(slice->offset >= end);
+        assert(slice->size <= source->max_length - slice->offset);
+        if (slice->offset > end) {
+            retire_ram_gap(uc, source, end, slice->offset - end);
+        }
+        end = slice->offset + slice->size;
+        block->mr = slice->region;
+        block->host = source->host + slice->offset;
+        block->backing = backing;
+        block->offset = source->offset + slice->offset;
+        block->used_length = block->max_length = slice->size;
+        block->flags = source->flags;
+        block->page_size = source->page_size;
+        QLIST_INSERT_BEFORE_RCU(source, block, next);
+    }
+    if (end < source->max_length) {
+        retire_ram_gap(uc, source, end, source->max_length - end);
+    }
+    QLIST_REMOVE_RCU(source, next);
+    if (uc->ram_list.last_block == source) {
+        uc->ram_list.last_block = slices[count - 1].region->ram_block;
+    }
+    uc->ram_list.mru_block = NULL;
+    if (source->host_aliases) {
+        for (i = 0; i < count; ++i) {
+            update_host_aliases(uc, slices[i].region->ram_block, true);
+        }
+    }
+    return true;
+}
+
 static void reclaim_ramblock(struct uc_struct *uc, RAMBlock *block)
 {
-    if (block->flags & RAM_PREALLOC) {
-        ;
-    } else if (false) {
-    } else {
+    struct RAMBacking *backing = block->backing;
+    if (backing) {
+        if (--backing->refs == 0) {
+            qemu_anon_ram_free(uc, backing->host, backing->size);
+            g_free(backing);
+        } else if (uc->flat_views) {
+            discard_slice(block, 0, block->used_length);
+        }
+    } else if (!(block->flags & RAM_PREALLOC)) {
         qemu_anon_ram_free(uc, block->host, block->max_length);
     }
     g_free(block);

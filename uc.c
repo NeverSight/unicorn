@@ -1418,25 +1418,34 @@ static bool memory_overlap(struct uc_struct *uc, uint64_t begin, size_t size)
     return false;
 }
 
+static bool reserve_mapped_blocks(uc_engine *uc, unsigned extra)
+{
+    uint64_t count = uc->mapped_block_count;
+    uint64_t cap = QEMU_ALIGN_UP(count, MEM_BLOCK_INCR);
+    MemoryRegion **regions;
+
+    if (count + extra <= cap) {
+        return true;
+    }
+    cap = QEMU_ALIGN_UP(count + extra, MEM_BLOCK_INCR);
+    if (cap > UINT32_MAX || cap > SIZE_MAX / sizeof(*regions)) {
+        return false;
+    }
+    regions = g_realloc(uc->mapped_blocks, cap * sizeof(*regions));
+    if (!regions) {
+        return false;
+    }
+    uc->mapped_blocks = regions;
+    return true;
+}
+
 // common setup/error checking shared between uc_mem_map and uc_mem_map_ptr
 static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
 {
-
-    MemoryRegion **regions;
     int pos;
 
-    if (block == NULL) {
+    if (!block || !reserve_mapped_blocks(uc, 1)) {
         return UC_ERR_NOMEM;
-    }
-
-    if ((uc->mapped_block_count & (MEM_BLOCK_INCR - 1)) == 0) { // time to grow
-        regions = (MemoryRegion **)g_realloc(
-            uc->mapped_blocks,
-            sizeof(MemoryRegion *) * (uc->mapped_block_count + MEM_BLOCK_INCR));
-        if (regions == NULL) {
-            return UC_ERR_NOMEM;
-        }
-        uc->mapped_blocks = regions;
     }
 
     pos = bsearch_mapped_blocks(uc, block->addr);
@@ -1480,6 +1489,11 @@ static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
     // check for only valid permissions
     if ((perms & ~UC_PROT_ALL) != 0) {
         return UC_ERR_ARG;
+    }
+
+    /* The backing allocator and slice descriptors use host sizes. */
+    if (size > SIZE_MAX) {
+        return UC_ERR_NOMEM;
     }
 
     // this area overlaps existing mapped regions?
@@ -1554,23 +1568,6 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
                                         user_data_read, user_data_write));
     restore_jit_state(uc);
     return res;
-}
-
-// Create a backup copy of the indicated MemoryRegion.
-// Generally used in prepartion for splitting a MemoryRegion.
-static uint8_t *copy_region(struct uc_struct *uc, MemoryRegion *mr)
-{
-    uint8_t *block = (uint8_t *)g_malloc0((uint64_t)int128_get64(mr->size));
-    if (block != NULL) {
-        uc_err err =
-            uc_mem_read(uc, mr->addr, block, (uint64_t)int128_get64(mr->size));
-        if (err != UC_ERR_OK) {
-            free(block);
-            block = NULL;
-        }
-    }
-
-    return block;
 }
 
 /*
@@ -1652,165 +1649,48 @@ static bool split_mmio_region(struct uc_struct *uc, MemoryRegion *mr,
     return true;
 }
 
-/*
-   Split the given MemoryRegion at the indicated address for the indicated size
-   this may result in the create of up to 3 spanning sections. If the delete
-   parameter is true, the no new section will be created to replace the indicate
-   range. This functions exists to support uc_mem_protect and uc_mem_unmap.
-
-   This is a static function and callers have already done some preliminary
-   parameter validation.
-
-   The do_delete argument indicates that we are being called to support
-   uc_mem_unmap. In this case we save some time by choosing NOT to remap
-   the areas that are intended to get unmapped
- */
-// TODO: investigate whether qemu region manipulation functions already offered
-// this capability
-static bool split_region(struct uc_struct *uc, MemoryRegion *mr,
-                         uint64_t address, uint64_t size, bool do_delete)
+/* The caller has clipped the range to one mapped region. At most a
+ * prefix, the protected middle and a suffix survive. Use relative lengths
+ * so the final guest page can end exactly at 2^64. */
+static bool split_region(uc_engine *uc, MemoryRegion *mr, uint64_t address,
+                         uint64_t size, bool do_delete)
 {
-    uint8_t *backup;
-    uint32_t perms;
-    uint64_t begin, end, chunk_end;
-    uint64_t l_size, m_size, r_size;
-    RAMBlock *block = NULL;
-    bool prealloc = false;
+    struct uc_ram_slice parts[3] = {0};
+    uint64_t total = int128_get64(mr->size);
+    uint64_t left = address - mr->addr;
+    unsigned n = 0;
+    int pos;
 
-    chunk_end = address + size;
-
-    // if this region belongs to area [address, address+size],
-    // then there is no work to do.
-    if (address <= mr->addr && chunk_end >= mr->end) {
+    if (!size || (!left && size == total)) {
         return true;
     }
-
-    if (size == 0) {
-        // trivial case
-        return true;
-    }
-
-    if (address >= mr->end || chunk_end <= mr->addr) {
-        // impossible case
+    if (left >= total || size > total - left) {
         return false;
     }
+    if (left) {
+        parts[n++].size = left;
+    }
+    if (!do_delete) {
+        parts[n].offset = left;
+        parts[n++].size = size;
+    }
+    if (size < total - left) {
+        parts[n].offset = left + size;
+        parts[n++].size = total - left - size;
+    }
 
-    // Find the correct and large enough (which contains our target mr)
-    // to create the content backup.
-    block = mr->ram_block;
-
-    if (block == NULL) {
+    pos = bsearch_mapped_blocks(uc, mr->addr);
+    if ((unsigned)pos >= uc->mapped_block_count || uc->mapped_blocks[pos] != mr ||
+        !reserve_mapped_blocks(uc, n - 1) || !uc->split_ram(mr, parts, n)) {
         return false;
     }
-
-    // RAM_PREALLOC is not defined outside exec.c and I didn't feel like
-    // moving it
-    prealloc = !!(block->flags & 1);
-
-    if (block->flags & 1) {
-        backup = block->host;
-    } else {
-        backup = copy_region(uc, mr);
-        if (backup == NULL) {
-            return false;
-        }
+    memmove(uc->mapped_blocks + pos + n, uc->mapped_blocks + pos + 1,
+            (uc->mapped_block_count - pos - 1) * sizeof(*uc->mapped_blocks));
+    for (unsigned i = 0; i < n; ++i) {
+        uc->mapped_blocks[pos + i] = parts[i].region;
     }
-
-    // save the essential information required for the split before mr gets
-    // deleted
-    perms = mr->perms;
-    begin = mr->addr;
-    end = mr->end;
-
-    // unmap this region first, then do split it later
-    if (uc_mem_unmap(uc, mr->addr, (uint64_t)int128_get64(mr->size)) !=
-        UC_ERR_OK) {
-        goto error;
-    }
-
-    /* overlapping cases
-     *               |------mr------|
-     * case 1    |---size--|
-     * case 2           |--size--|
-     * case 3                  |---size--|
-     */
-
-    // adjust some things
-    if (address < begin) {
-        address = begin;
-    }
-    if (chunk_end > end) {
-        chunk_end = end;
-    }
-
-    // compute sub region sizes
-    l_size = (uint64_t)(address - begin);
-    r_size = (uint64_t)(end - chunk_end);
-    m_size = (uint64_t)(chunk_end - address);
-
-    // If there are error in any of the below operations, things are too far
-    // gone at that point to recover. Could try to remap orignal region, but
-    // these smaller allocation just failed so no guarantee that we can recover
-    // the original allocation at this point
-    if (l_size > 0) {
-        if (!prealloc) {
-            if (uc_mem_map(uc, begin, l_size, perms) != UC_ERR_OK) {
-                goto error;
-            }
-            if (uc_mem_write(uc, begin, backup, l_size) != UC_ERR_OK) {
-                goto error;
-            }
-        } else {
-            if (uc_mem_map_ptr(uc, begin, l_size, perms, backup) != UC_ERR_OK) {
-                goto error;
-            }
-        }
-    }
-
-    if (m_size > 0 && !do_delete) {
-        if (!prealloc) {
-            if (uc_mem_map(uc, address, m_size, perms) != UC_ERR_OK) {
-                goto error;
-            }
-            if (uc_mem_write(uc, address, backup + l_size, m_size) !=
-                UC_ERR_OK) {
-                goto error;
-            }
-        } else {
-            if (uc_mem_map_ptr(uc, address, m_size, perms, backup + l_size) !=
-                UC_ERR_OK) {
-                goto error;
-            }
-        }
-    }
-
-    if (r_size > 0) {
-        if (!prealloc) {
-            if (uc_mem_map(uc, chunk_end, r_size, perms) != UC_ERR_OK) {
-                goto error;
-            }
-            if (uc_mem_write(uc, chunk_end, backup + l_size + m_size, r_size) !=
-                UC_ERR_OK) {
-                goto error;
-            }
-        } else {
-            if (uc_mem_map_ptr(uc, chunk_end, r_size, perms,
-                               backup + l_size + m_size) != UC_ERR_OK) {
-                goto error;
-            }
-        }
-    }
-
-    if (!prealloc) {
-        free(backup);
-    }
+    uc->mapped_block_count += n - 1;
     return true;
-
-error:
-    if (!prealloc) {
-        free(backup);
-    }
-    return false;
 }
 
 UNICORN_EXPORT
@@ -1909,7 +1789,7 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
     // place
     if (remove_exec) {
         pc = uc->get_pc(uc);
-        if (pc < address + size && pc >= address) {
+        if (pc - address < size) {
             uc->quit_request = true;
             uc_emu_stop(uc);
         }

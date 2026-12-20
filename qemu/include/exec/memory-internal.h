@@ -55,6 +55,10 @@ void address_space_dispatch_compact(AddressSpaceDispatch *d);
 void address_space_dispatch_free(AddressSpaceDispatch *d);
 void address_space_dispatch_clear(AddressSpaceDispatch *d);
 
+#define qemu_ram_split_block glue(qemu_ram_split_block, UNICORN_ARCH_POSTFIX)
+bool qemu_ram_split_block(MemoryRegion *mr, struct uc_ram_slice *slices,
+                          unsigned count);
+
 void mtree_print_dispatch(struct AddressSpaceDispatch *d,
                           MemoryRegion *root);
 #endif
