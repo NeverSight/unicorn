@@ -137,7 +137,7 @@ static void cpu_exec_nocache(CPUState *cpu, int max_cycles,
 
     mmap_lock();
     tb = tb_gen_code(cpu, orig_tb->pc, orig_tb->cs_base,
-                     orig_tb->flags, cflags);
+                     orig_tb->flags, cflags, false);
     tb->orig_tb = orig_tb;
     mmap_unlock();
 
@@ -284,7 +284,7 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
     }
     if (tb == NULL) {
         mmap_lock();
-        tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask);
+        tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask, false);
         mmap_unlock();
 #ifdef TARGET_I386
         if (unlikely(!tb)) {

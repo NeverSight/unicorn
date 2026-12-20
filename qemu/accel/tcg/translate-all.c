@@ -1316,7 +1316,7 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
 
         if (tb == NULL) {
             mmap_lock();
-            tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+            tb = tb_gen_code(cpu, pc, cs_base, flags, cflags, true);
             mmap_unlock();
             /* We add the TB in the virtual pc hash table for the fast lookup */
             cpu_tb_jmp_cache_set(cpu, hash, tb);
@@ -1835,7 +1835,7 @@ tb_link_page(struct uc_struct *uc, TranslationBlock *tb, tb_page_addr_t phys_pc,
 /* Called with mmap_lock held for user mode emulation.  */
 TranslationBlock *tb_gen_code(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
-                              uint32_t flags, int cflags)
+                              uint32_t flags, int cflags, bool requested)
 {
 #ifdef TARGET_ARM
     struct uc_struct *uc = cpu->uc;
@@ -1848,6 +1848,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tcg_insn_unit *gen_code_buf;
     int gen_code_size, search_size, max_insns;
     unsigned budget_cap = 0;
+    bool retried = false;
 
     assert_memory_lock();
 #ifdef HAVE_PTHREAD_JIT_PROTECT
@@ -1890,7 +1891,17 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
  buffer_overflow:
     tb = tcg_tb_alloc(tcg_ctx);
     if (unlikely(!tb)) {
-        /* flush must be done */
+        if (requested) {
+            /* A control request has no execution loop to restart. Inside
+             * a hook, a flush could also reclaim the caller's live code.
+             * Leave that request to the caller to retry after execution. */
+            if (cpu->uc->nested_level || retried) {
+                return NULL;
+            }
+            tb_flush(cpu);
+            retried = true;
+            goto buffer_overflow;
+        }
         tb_flush(cpu);
         mmap_unlock();
         /* Make the execution loop process the flush as soon as possible.  */
