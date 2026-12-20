@@ -13,11 +13,15 @@ typedef enum X86ScalarOp {
     SC_IMUL, SC_INC, SC_DEC, SC_SHL, SC_SHR, SC_SAR, SC_ROL, SC_ROR,
     SC_JMP, SC_JCC, SC_PACKED, SC_CMOV,
     SC_PUSH, SC_POP, /* Statically balanced leaf stack slots, loops only. */
+    SC_TABLE_IMM, /* Non-locking memory update with dead flags, loops only. */
 } X86ScalarOp;
 
 typedef struct X86ScalarInsn {
     uint8_t op; /* X86ScalarOp, kept compact for the step cache. */
-    uint8_t dst;
+    union {
+        uint8_t dst;
+        uint8_t imm8; /* SC_TABLE_IMM has no register destination. */
+    };
     uint8_t src;
     bool wide;
     bool immediate;

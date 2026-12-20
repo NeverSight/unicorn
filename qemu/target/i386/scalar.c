@@ -21,8 +21,8 @@ static const X86ScalarOp group1[] = {
     SC_ADD, SC_OR, SC_INVALID, SC_INVALID, SC_AND, SC_SUB, SC_XOR, SC_CMP,
 };
 
-int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
-                      X86ScalarInsn *insn)
+static int decode_scalar(const uint8_t *code, unsigned available, bool code64,
+                         X86ScalarInsn *insn, bool loop)
 {
     unsigned n = 0, rex = 0, bytes = 0;
     unsigned op, modrm, ext, rm, reg;
@@ -96,7 +96,13 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
              * SIB, absolute and PC-relative addresses remain with TCG. */
             /* Only non-locking arithmetic with no carry input writes its
              * first operand and has no other visible side effect. */
-            if (binary) {
+            bool update = loop && ((op == 0xff && ext <= 1) ||
+                                   (op == 0x83 && group1[ext] != SC_INVALID &&
+                                    group1[ext] != SC_CMP));
+            if (update) {
+                insn->arithmetic = op == 0x83 ? group1[ext] :
+                                   ext ? SC_SUB : SC_ADD;
+            } else if (binary) {
                 insn->arithmetic = group1[op >> 3];
                 if (insn->arithmetic == SC_INVALID || insn->arithmetic == SC_CMP) {
                     return 0;
@@ -125,6 +131,19 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
             insn->dst = reg;
             insn->src = rm;
             bytes = modrm >= 0x80 ? 4 : modrm >= 0x40 ? 1 : 0;
+            if (update) {
+                unsigned end = n + bytes;
+                if (!insn->indexed || end + (op == 0x83) > available) {
+                    return 0;
+                }
+                insn->op = SC_TABLE_IMM;
+                insn->imm8 = op == 0x83 ? code[end] : 1;
+                if (bytes) {
+                    insn->value = bytes == 1 ? (int8_t)code[n] :
+                                                (int32_t)ldl_le_p(code + n);
+                }
+                return end + (op == 0x83);
+            }
         } else if (op == 0x69 || op == 0x6b || op == 0x1af) {
             insn->op = SC_IMUL;
             insn->dst = reg;
@@ -181,6 +200,12 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
         }
     }
     return n + bytes;
+}
+
+int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
+                      X86ScalarInsn *insn)
+{
+    return decode_scalar(code, available, code64, insn, false);
 }
 
 /* Peek without promoting a victim. This keeps a code page and a data page
@@ -282,6 +307,7 @@ static unsigned scalar_memory_access(const X86ScalarInsn *op)
     case SC_STORE:
         return X86_LOOP_WRITE;
     case SC_ALU_STORE:
+    case SC_TABLE_IMM:
         return X86_LOOP_READ | X86_LOOP_WRITE;
     default:
         return 0;
@@ -1279,7 +1305,8 @@ static bool scalar_same_operand(const X86ScalarInsn *a, const X86ScalarInsn *b)
 static bool scalar_writes_register(const X86ScalarInsn *op)
 {
     return op->op != SC_CMP && op->op != SC_TEST && op->op != SC_TEST_BYTE &&
-           op->op != SC_STORE && op->op != SC_ALU_STORE;
+           op->op != SC_STORE && op->op != SC_ALU_STORE &&
+           op->op != SC_TABLE_IMM;
 }
 
 /* Source registers other than dst. Memory addresses are handled by
@@ -1624,7 +1651,9 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
         ((access & X86_LOOP_SSE2) && !loop_sse2_enabled(env))) {
         return 0;
     }
-    if (tb_cflags(tb) & CF_UC_COUNT) {
+    /* The primary entry owns accounting. The optional table guard only
+     * borrows a second checked page before that entry. */
+    if ((tb_cflags(tb) & CF_UC_COUNT) && !(access & X86_LOOP_TABLE)) {
         /* Charge only whole iterations. Reserve one instruction and the
          * final iteration for the ordinary TB, including partial calls. */
         uc_engine *uc = env->uc;
@@ -1706,6 +1735,53 @@ static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
     return true;
 }
 
+/* Only linear loops with a final CMP can use an auxiliary table. Find
+ * the last definition on this iteration, never infer a bound from the
+ * current value in a guest register. */
+static bool scalar_byte_index(const X86ScalarLoop *loop, unsigned i,
+                              unsigned reg)
+{
+    while (i) {
+        const X86ScalarInsn *op = &loop->ops[--i];
+        if (op->op == SC_PACKED || !scalar_writes_register(op) ||
+            op->dst != reg) {
+            continue;
+        }
+        unsigned bits = op->wide ? 64 : 32;
+        return op->op == SC_LOAD8 ||
+               (op->op == SC_SHR && (op->value & (bits - 1)) >= bits - 8) ||
+               ((op->op == SC_AND || op->op == SC_MOV) && op->immediate &&
+                op->value <= UINT8_MAX);
+    }
+    return false;
+}
+
+/* A byte-bounded index can select any entry, including the last one.
+ * Require the entire span, with all permissions, on one resident page.
+ * The primary stream and table may alias: keep guest operation order. */
+static bool scalar_loop_table(X86ScalarLoop *loop, unsigned i)
+{
+    const X86ScalarInsn *op = &loop->ops[i];
+    unsigned span = (UINT8_MAX << op->scale) + scalar_memory_width(op);
+    if (!loop->table_ops) {
+        loop->table = *op;
+        loop->table.indexed = false;
+    }
+    target_ulong off = op->value - loop->table.value;
+    if (op->src != loop->table.src || off > TARGET_PAGE_SIZE - span) {
+        return false;
+    }
+    span += off;
+    if (span > (loop->table_access >> X86_LOOP_WIDTH_SHIFT)) {
+        loop->table_access &= (1u << X86_LOOP_WIDTH_SHIFT) - 1;
+        loop->table_access |= span << X86_LOOP_WIDTH_SHIFT;
+    }
+    loop->table_access |= X86_LOOP_TABLE | scalar_memory_access(op);
+    loop->table_ops |= 1u << i;
+    loop->used |= 1u << op->index;
+    return true;
+}
+
 /* DEC preserves carry. Track its last producer, including the zero-count
  * shift or rotation exception. No other flag is live across the loop latch. */
 static bool scalar_writes_carry(const X86ScalarInsn *op)
@@ -1755,7 +1831,7 @@ static int decode_loop_op(const uint8_t *code, unsigned available, bool code64,
             };
             return start + 3;
         }
-        return x86_decode_scalar(code, available, code64, insn);
+        return decode_scalar(code, available, code64, insn, true);
     }
     if (code64 && n < available && (code[n] & 0xf0) == 0x40) {
         rex = code[n++];
@@ -1969,7 +2045,8 @@ static bool scalar_loop_stride(X86ScalarLoop *loop, bool code64)
     unsigned reg = update->dst;
     for (unsigned i = at + 1; i < loop->body; ++i) {
         X86ScalarInsn *op = &loop->ops[i];
-        if (op->dst == reg || (scalar_sources(op) & (1u << reg))) {
+        if ((op->op != SC_TABLE_IMM && op->dst == reg) ||
+            (scalar_sources(op) & (1u << reg))) {
             return false;
         }
         if (scalar_memory_access(op)) {
@@ -2127,6 +2204,8 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->vector_writes = 0;
     loop->carry = -1;
     loop->memory = call ? &loop->stack : NULL;
+    loop->table_ops = 0;
+    loop->table_access = 0;
     for (unsigned i = 0; i < loop->body; ++i) {
         X86ScalarInsn *op = &loop->ops[i];
         if (loop->select && i == loop->select) {
@@ -2165,7 +2244,19 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             continue;
         }
         if (scalar_memory_access(op)) {
-            if (call || !scalar_loop_memory(loop, op)) {
+            if (call) {
+                return false;
+            }
+            if (loop->limit && !loop->select && op->indexed &&
+                scalar_byte_index(loop, i, op->index)) {
+                if (!scalar_loop_table(loop, i)) {
+                    return false;
+                }
+                if (op->op == SC_TABLE_IMM) {
+                    continue;
+                }
+            } else if (op->op == SC_TABLE_IMM ||
+                       !scalar_loop_memory(loop, op)) {
                 return false;
             }
         } else if (!scalar_register_op(op)) {
@@ -2195,6 +2286,9 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         loop->access |= X86_LOOP_KEEP_CARRY;
     }
     loop->written |= 1u << counter->dst;
+    if (loop->table_ops && (loop->written & (1u << loop->table.src))) {
+        return false;
+    }
     if (loop->memory && (loop->written & (1u << loop->memory->src))) {
         /* A changing base without a SIB index is itself the variable
          * component. Keep the original counter if it forms the address. */

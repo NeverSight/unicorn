@@ -62,7 +62,8 @@ X86ShortEntry x86_compile_short(CPUState *cpu, const X86ShortBlock *block,
                            offsetof(CPUX86State, cc_src));
             }
         }
-        tcg_out_loop_op(s, op, regs, regs[op->dst], false, -1, 0, op->value);
+        tcg_out_loop_op(s, op, regs, regs[op->dst], false, TCG_REG_RAX,
+                        -1, 0, op->value);
         if (live) {
             tcg_out_st(s, TCG_TYPE_I64, regs[op->dst], env,
                        offsetof(CPUX86State, cc_dst));

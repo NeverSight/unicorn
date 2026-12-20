@@ -8,7 +8,8 @@
  * number is used as a host register, including for the stack and frame. */
 static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
                             const TCGReg *regs, TCGReg dst, bool carry,
-                            int index, unsigned scale, target_ulong base_disp)
+                            TCGReg base, int index, unsigned scale,
+                            target_ulong base_disp)
 {
     int w = op->wide ? P_REXW : 0;
     static const int arithmetic[] = {
@@ -22,6 +23,12 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
         tcg_out_modrm_sib_offset(s, OPC_LEA | w, dst, regs[op->src],
                                  op->indexed ? (int)regs[op->index] : -1,
                                  op->scale, (int32_t)op->value);
+        return;
+    case SC_TABLE_IMM:
+        tcg_out_modrm_sib_offset(s, OPC_ARITH_EvIb | w,
+                                 arithmetic[op->arithmetic], base, index,
+                                 scale, op->value - base_disp);
+        tcg_out8(s, op->imm8);
         return;
     case SC_LOAD8:
     case SC_LOAD16:
@@ -38,7 +45,7 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
                   op->op == SC_LOAD16 ? OPC_MOVZWL :
                   op->op == SC_LOAD ? OPC_MOVL_GvEv | w : OPC_MOVL_EvGv | w;
         }
-        tcg_out_modrm_sib_offset(s, opc, dst, TCG_REG_RAX, index, scale,
+        tcg_out_modrm_sib_offset(s, opc, dst, base, index, scale,
                                  op->value - base_disp);
         break;
     }
@@ -147,7 +154,7 @@ static void tcg_out_loop_select(TCGContext *s, const X86ScalarLoop *loop,
     int update = branch->condition ^ 1;
 
     tcg_out_mov(s, TCG_TYPE_I64, tmp, dst);
-    tcg_out_loop_op(s, op, regs, tmp, false, -1, 0, op->value);
+    tcg_out_loop_op(s, op, regs, tmp, false, TCG_REG_RAX, -1, 0, op->value);
     if (test->op == SC_CMP) {
         if (test->immediate) {
             tgen_arithi(s, ARITH_CMP | w, lhs, test->value, 0);
@@ -182,9 +189,9 @@ static void tcg_out_loop_limit(TCGContext *s, const X86ScalarInsn *limit,
 /* Form the guest address in the ABI argument registers before borrowing a
  * host pointer. The helper must decline on any non-resident or slow page. */
 static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
-                               const X86ScalarLoop *loop, TCGLabel *normal)
+                               const X86ScalarInsn *mem, unsigned access,
+                               TCGLabel *normal)
 {
-    const X86ScalarInsn *mem = loop->memory;
     TCGReg addr = tcg_target_call_iarg_regs[2];
     TCGReg flags = tcg_target_call_iarg_regs[3];
     bool code64 = tb->flags & HF_CS64_MASK;
@@ -205,7 +212,7 @@ static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
     } else {
         tcg_out_movi(s, TCG_TYPE_I32, addr, 0);
     }
-    tcg_out_movi(s, TCG_TYPE_I32, flags, loop->access);
+    tcg_out_movi(s, TCG_TYPE_I32, flags, access);
     tcg_out_call(s, (tcg_insn_unit *)x86_loop_enter);
     tcg_out_brcond64(s, TCG_COND_EQ, TCG_REG_RAX, 0, 1, normal, 0);
 }
@@ -295,8 +302,9 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
 
     /* At most one host operation per body instruction, two register transfers
      * per guest register, plus the guards, flag save and back edge. */
-    QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS * 16 + CPU_NB_REGS * 16 +
-                      LOOP_XMM_COUNT * 16 + 256 > TCG_HIGHWATER);
+    QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS > 32);
+    QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS * 16 + ARRAY_SIZE(available) * 16 +
+                      LOOP_XMM_COUNT * 20 + 352 > TCG_HIGHWATER);
     if (!x86_plan_loop(s->uc->cpu, tb, &loop)) {
         return;
     }
@@ -314,7 +322,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
             vectors[r] = TCG_REG_XMM0 + nvec++;
         }
     }
-    if (loop.select && assigned == ARRAY_SIZE(available)) {
+    if ((loop.select || loop.table_ops) && assigned == ARRAY_SIZE(available)) {
         return;
     }
     bool counted = tb_cflags(tb) & CF_UC_COUNT;
@@ -375,7 +383,14 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     if (counted) {
         tcg_out_st(s, TCG_TYPE_I64, trips, TCG_AREG0, trip_offset);
     }
-    tcg_out_loop_guard(s, tb, &loop, normal);
+    /* The last available GPR is nonvolatile on both x86-64 ABIs. Keep
+     * the second pointer there only for this guarded invocation. */
+    const TCGReg table = available[ARRAY_SIZE(available) - 1];
+    if (loop.table_ops) {
+        tcg_out_loop_guard(s, tb, &loop.table, loop.table_access, normal);
+        tcg_out_mov(s, TCG_TYPE_PTR, table, TCG_REG_RAX);
+    }
+    tcg_out_loop_guard(s, tb, loop.memory, loop.access, normal);
 
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
         if (loop.used & (1u << r)) {
@@ -483,10 +498,15 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
                                  frame - op->value);
         } else if (loop.ops[i].op == SC_PACKED) {
             tcg_out_loop_packed(s, &loop.ops[i], vectors);
+        } else if (loop.table_ops & (1u << i)) {
+            const X86ScalarInsn *op = &loop.ops[i];
+            TCGReg dst = op->op == SC_TABLE_IMM ? TCG_REG_RAX : regs[op->dst];
+            tcg_out_loop_op(s, op, regs, dst, false, table, regs[op->index],
+                            op->scale, loop.table.value);
         } else {
             tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
-                            !recover && loop.carry == (int)i, index, scale,
-                            mem ? mem->value : 0);
+                            !recover && loop.carry == (int)i, TCG_REG_RAX,
+                            index, scale, mem ? mem->value : 0);
         }
     }
     /* Leave the last trip to the normal TB. Poll at each back edge even

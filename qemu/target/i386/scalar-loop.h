@@ -34,7 +34,8 @@ enum X86LoopAccess {
     X86_LOOP_KEEP_CARRY = 16,
     X86_LOOP_STACK = 32,
     X86_LOOP_CMOV = 64,
-    X86_LOOP_WIDTH_SHIFT = 7, /* Remaining bits encode the access size. */
+    X86_LOOP_TABLE = 128,
+    X86_LOOP_WIDTH_SHIFT = 8, /* Remaining bits encode the access size. */
 };
 
 /* A closed set of non-faulting register operations. The backend selects
@@ -69,6 +70,9 @@ typedef struct X86ScalarLoop {
     const X86ScalarInsn *memory;
     X86ScalarInsn stack; /* Lowest address of the complete leaf frame. */
     unsigned access;
+    X86ScalarInsn table; /* Invariant address without the byte index. */
+    unsigned table_access;
+    unsigned table_ops; /* Body operations using the second RAM span. */
 } X86ScalarLoop;
 
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
