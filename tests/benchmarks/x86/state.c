@@ -2,13 +2,9 @@
  * Measure a complete register import, observed x86-64 step and export.
  */
 #define _POSIX_C_SOURCE 200809L
-#include <unicorn/unicorn.h>
+#include "bench.h"
 
-#include <inttypes.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 /* The first group is the integer-only frame. Each public register buffer
  * holds at most one XMM value, including padding for the x87 registers. */
@@ -43,24 +39,6 @@ enum workload { gpr_step, frame_step, frame_batch, frame_virtual, frame_paged };
 static const char *const names[] = {
     "gpr-step", "frame-step", "frame-batch", "frame-virtual", "frame-paged",
 };
-
-static void check(uc_err status)
-{
-    if (status != UC_ERR_OK) {
-        fprintf(stderr, "%s\n", uc_strerror(status));
-        exit(EXIT_FAILURE);
-    }
-}
-
-static uint64_t now(clockid_t clock)
-{
-    struct timespec t;
-    if (clock_gettime(clock, &t)) {
-        perror("clock_gettime");
-        exit(EXIT_FAILURE);
-    }
-    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
-}
 
 static void observe(uc_engine *uc, uint64_t pc, uint32_t size, void *data)
 {

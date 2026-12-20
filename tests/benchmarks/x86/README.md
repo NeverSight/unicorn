@@ -31,7 +31,37 @@ build-perf/bench_x86_state
   or a four-level x86-64 page table mapping code to a different physical page.
   No page table setup is timed.
 
-Both executables support `--list` and the comparison tool below.
+The branch benchmark varies the number of distinct guest targets. Use it
+to separate the cost of a frequently reused jump from a working set that
+spans multiple executable pages.
+
+```sh
+cmake --build build-perf --target bench_x86_branches --parallel
+build-perf/bench_x86_branches --list
+build-perf/bench_x86_branches indirect-256 64
+build-perf/bench_x86_branches sum-8
+```
+
+Each site occupies a 23-byte slot. Unused bytes contain INT3. The sites form
+a ring of 1, 8, 64, 256 or 1,024 targets. The warmup traverses the ring twice
+and then takes 37 more steps. The timed run adds the same 37 steps to a
+power of two, so it ends at the same site as the warmup. Each run checks PC,
+four integer registers and all six arithmetic flags before reporting a row.
+
+| Workload | Guest operations per site |
+| --- | --- |
+| indirect | Select the next target with MOV and CMOVZ around INC and DEC, then jump through the register. |
+| alternating | Alternate DEC ECX with DEC RCX in long mode or SUB ECX,1 in 32-bit mode. This needs at least two sites. |
+| countdown | Increment an independent register, decrement ECX and follow JNZ. |
+| sum | Add the current value of ECX to EAX before the decrement and branch. Check the sum modulo 2^32. |
+
+The countdown family runs 2^24 + 37 steps. The other families run 2^19 + 37.
+The two conditional families execute an additional JMP on the final step.
+The instruction count describes the guest program. A translator that combines
+multiple updates can execute far fewer host operations, so keep individual
+families visible when comparing results.
+
+All three executables support `--list` and the comparison tool below.
 Each line is CSV without a header, ordered as
 `mode_bits,workload,guest_instructions,wall_ns,thread_cpu_ns`.
 Divide guest instructions by nanoseconds for billions of guest instructions per
