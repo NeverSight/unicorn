@@ -530,6 +530,46 @@ static void test_snapshot_unmap(void)
     OK(uc_close(uc));
 }
 
+/* Destroy the cached views before their RAM and MMIO regions, including
+ * live copy-on-write pages, displaced mappings and caller-owned aliases. */
+static void test_close_mixed_regions(void)
+{
+    enum { Page = 4096, Blocks = 64 };
+    const uint64_t base = 0x10000;
+    uint64_t calls = 0;
+    uint8_t *data = calloc(1, Page);
+    TEST_ASSERT(data != NULL);
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        uc_engine *uc;
+        uc_context *ctx = NULL;
+        uint8_t byte = 0x41 + pass;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY | UC_CTL_CONTEXT_CPU));
+        for (unsigned i = 0; i < Blocks; ++i) {
+            OK(uc_mem_map(uc, base + i * 2 * Page, Page, UC_PROT_ALL));
+        }
+        OK(uc_mem_map_ptr(uc, 0x1000, Page, UC_PROT_ALL, data));
+        OK(uc_mem_map_ptr(uc, 0x3000, Page, UC_PROT_READ, data));
+        OK(uc_mem_write(uc, 0x1000, &byte, 1));
+        OK(uc_mmio_map(uc, 0x5000, Page, test_mem_protect_mmio_read_cb,
+                       &calls, NULL, NULL));
+        if (pass) {
+            OK(uc_context_alloc(uc, &ctx));
+            OK(uc_context_save(uc, ctx));
+            OK(uc_mem_write(uc, base, &byte, 1));
+            OK(uc_mem_unmap(uc, base + 2 * Page, Page));
+            if (pass == 2) {
+                OK(uc_context_restore(uc, ctx));
+            }
+            OK(uc_context_free(ctx));
+        }
+        OK(uc_close(uc));
+        TEST_CHECK(calls == 0);
+        TEST_CHECK(data[0] == byte);
+    }
+    free(data);
+}
+
 static void parts_increment(size_t idx, char parts[3])
 {
     if (idx && idx % 3 == 0) {
@@ -696,6 +736,7 @@ TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_snapshot_with_vtlb", test_snapshot_with_vtlb},
              {"test_context_snapshot", test_context_snapshot},
              {"test_snapshot_unmap", test_snapshot_unmap},
+             {"test_close_mixed_regions", test_close_mixed_regions},
              {"test_mem_read_and_write_large_memory_block",
               test_mem_read_and_write_large_memory_block},
              {"test_virtual_to_physical", test_virtual_to_physical},
