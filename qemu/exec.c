@@ -82,6 +82,8 @@ struct AddressSpaceDispatch {
      * The bottom level has pointers to MemoryRegionSections.
      */
     PhysPageEntry phys_map;
+    /* Keep an uncompressed root while adding disjoint sections. */
+    PhysPageEntry full_root;
     PhysPageMap map;
     struct uc_struct *uc;
 };
@@ -913,6 +915,65 @@ static void register_multipage(struct uc_struct *uc, FlatView *fv,
     phys_page_set(d, start_addr >> TARGET_PAGE_BITS, num_pages, section_index);
 }
 
+/* Extend a live dispatch of disjoint whole pages. A direct leaf or a
+ * previously compacted tree cannot be edited in place. Reconstruct its
+ * paths once, retaining the section numbers used by the IOTLB. */
+bool flatview_extend_dispatch(FlatView *fv, MemoryRegionSection *section,
+                              hwaddr first, hwaddr last)
+{
+    AddressSpaceDispatch *d = fv->dispatch;
+    struct uc_struct *uc = d->uc;
+    PhysPageMap *map = &d->map;
+    unsigned i;
+
+    if (map->sections_nb != fv->nr + 1 ||
+        map->sections_nb >= TARGET_PAGE_SIZE ||
+        map->sections_nb > UINT16_MAX) {
+        return false;
+    }
+    if (!d->full_root.skip) {
+        for (i = 1; i < map->sections_nb; ++i) {
+            MemoryRegionSection *s = &map->sections[i];
+            if (s->mr->subpage || int128_gethi(s->size) ||
+                ((s->offset_within_address_space | int128_getlo(s->size)) &
+                 ~TARGET_PAGE_MASK)) {
+                return false;
+            }
+        }
+        map->nodes_nb = 0;
+        d->phys_map = (PhysPageEntry){ .ptr = PHYS_MAP_NODE_NIL, .skip = 1 };
+        for (i = 1; i < map->sections_nb; ++i) {
+            MemoryRegionSection *s = &map->sections[i];
+            phys_page_set(d, s->offset_within_address_space >> TARGET_PAGE_BITS,
+                          int128_getlo(s->size) >> TARGET_PAGE_BITS, i);
+        }
+    } else {
+        d->phys_map = d->full_root;
+    }
+    /* Appending may relocate the section array. */
+    d->mru_section = NULL;
+    register_multipage(uc, fv, section);
+    d->full_root = d->phys_map;
+
+    /* Skip the shared prefix on lookups without compressing the nodes
+     * needed by the next insertion. phys_page_find checks the complete
+     * section bounds on every hit, including addresses outside the prefix. */
+    for (i = P_L2_LEVELS - 1; i > 0; --i) {
+        unsigned shift = TARGET_PAGE_BITS + i * P_L2_BITS;
+        PhysPageEntry child;
+        if ((first >> shift) != (last >> shift)) {
+            break;
+        }
+        child = map->nodes[d->phys_map.ptr][(first >> shift) & (P_L2_SIZE - 1)];
+        if (!child.skip || child.ptr == PHYS_MAP_NODE_NIL) {
+            break;
+        }
+        d->phys_map.ptr = child.ptr;
+        ++d->phys_map.skip;
+    }
+    return true;
+}
+
 /*
  * The range in *section* may look like this:
  *
@@ -927,7 +988,7 @@ void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSe
 
     /* A single whole-page range needs no radix tree. The leaf lookup
      * still checks section_covers_addr, including addresses on either
-     * side of the range. Every topology change builds a new dispatch. */
+     * side of the range. An insertion will expand it into a full tree. */
     if (fv->nr == 1 && int128_ge(remain.size, page_size) &&
         !((remain.offset_within_address_space | int128_getlo(remain.size)) &
           ~TARGET_PAGE_MASK)) {

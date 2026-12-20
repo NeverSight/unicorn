@@ -964,6 +964,42 @@ bool flatview_copy(struct uc_struct *uc, FlatView *dst, FlatView *src, bool upda
     return true;
 }
 
+/* A newly added top-level leaf in a hole cannot hide another mapping.
+ * Leave snapshots, overlapping layers, reentrant changes and listeners
+ * requiring per-range notifications to the topology renderer. */
+static bool flatview_insert_region(FlatView *fv, unsigned pos, MemoryRegion *mr,
+                                   AddrRange r)
+{
+    struct uc_struct *uc = mr->uc;
+    MemoryListener *listener;
+    FlatRange fr = { .mr = mr, .addr = r, .readonly = mr->readonly };
+    MemoryRegionSection section;
+    Int128 first, end;
+
+    if (uc->nested_level || uc->snapshot_level || mr->priority ||
+        !mr->enabled || !mr->terminates || mr->container != uc->system_memory ||
+        fv->root != uc->system_memory || fv->root->readonly || !fv->nr ||
+        fv->ref != 2 || int128_gethi(r.size) ||
+        ((mr->addr | int128_getlo(r.size)) & ~TARGET_PAGE_MASK) ||
+        int128_gt(addrrange_end(r), fv->root->size)) {
+        return false;
+    }
+    QTAILQ_FOREACH(listener, &uc->address_space_memory.listeners, link_as) {
+        if (listener->region_add || listener->region_nop) {
+            return false;
+        }
+    }
+    first = pos ? fv->ranges[0].addr.start : r.start;
+    end = addrrange_end(pos == fv->nr ? r : fv->ranges[fv->nr - 1].addr);
+    section = section_from_flat_range(&fr, fv);
+    if (!flatview_extend_dispatch(fv, &section, int128_get64(first),
+                                  int128_get64(int128_sub(end, int128_one())))) {
+        return false;
+    }
+    flatview_insert(fv, pos, &fr);
+    return true;
+}
+
 static bool flatview_update(FlatView *fv, MemoryRegion *mr)
 {
     struct uc_struct *uc = mr->uc;
@@ -979,27 +1015,34 @@ static bool flatview_update(FlatView *fv, MemoryRegion *mr)
     if (!mr->container || !QTAILQ_EMPTY(&mr->subregions))
         return false;
 
-    for (size_t i = 0; i < fv->nr; i++) {
-        if (!addrrange_intersects(fv->ranges[i].addr, r)) {
-            continue;
+    /* Find the first range ending after the start of this one. */
+    unsigned lo = 0, hi = fv->nr;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (int128_le(addrrange_end(fv->ranges[mid].addr), r.start)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
-        if (!addrrange_equal(fv->ranges[i].addr, r)) {
-            break;
-        }
-        fv->ranges[i].mr = mr;
-        fv->ranges[i].offset_in_region = 0;
-        fv->ranges[i].readonly = mr->readonly;
-        address_space_dispatch_clear(fv->dispatch);
-        fv->dispatch = address_space_dispatch_new(uc, fv);
-        for (size_t j = 0; j < fv->nr; j++) {
-            MemoryRegionSection mrs =
-                section_from_flat_range(&fv->ranges[j], fv);
-            flatview_add_to_dispatch(uc, fv, &mrs);
-        }
-        address_space_dispatch_compact(fv->dispatch);
-        return true;
     }
-    return false;
+    if (lo == fv->nr || !addrrange_intersects(fv->ranges[lo].addr, r)) {
+        return flatview_insert_region(fv, lo, mr, r);
+    }
+    if (!addrrange_equal(fv->ranges[lo].addr, r)) {
+        return false;
+    }
+    fv->ranges[lo].mr = mr;
+    fv->ranges[lo].offset_in_region = 0;
+    fv->ranges[lo].readonly = mr->readonly;
+    address_space_dispatch_clear(fv->dispatch);
+    fv->dispatch = address_space_dispatch_new(uc, fv);
+    for (size_t j = 0; j < fv->nr; j++) {
+        MemoryRegionSection mrs =
+            section_from_flat_range(&fv->ranges[j], fv);
+        flatview_add_to_dispatch(uc, fv, &mrs);
+    }
+    address_space_dispatch_compact(fv->dispatch);
+    return true;
 }
 
 static void flatviews_reset(struct uc_struct *uc)
