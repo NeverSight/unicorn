@@ -70,8 +70,7 @@ static void run(enum workload kind, unsigned sites, const char *name,
     bool wide = mode == UC_MODE_64;
     bool jump = kind == indirect || kind == alternating;
     unsigned stop = code_base + stride * sites;
-    unsigned count =
-        (kind == countdown ? long_trips : short_trips) + tail_trips;
+    unsigned count = (jump ? short_trips : long_trips) + tail_trips;
     size_t size = stride * sites;
     uint8_t *code = malloc(size);
     uc_engine *uc;

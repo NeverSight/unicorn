@@ -55,7 +55,7 @@ four integer registers and all six arithmetic flags before reporting a row.
 | countdown | Increment an independent register, decrement ECX and follow JNZ. |
 | sum | Add the current value of ECX to EAX before the decrement and branch. Check the sum modulo 2^32. |
 
-The countdown family runs 2^24 + 37 steps. The other families run 2^19 + 37.
+Countdown and sum run 2^24 + 37 steps. Register jumps run 2^19 + 37.
 The two conditional families execute an additional JMP on the final step.
 The instruction count describes the guest program. A translator that combines
 multiple updates can execute far fewer host operations, so keep individual
