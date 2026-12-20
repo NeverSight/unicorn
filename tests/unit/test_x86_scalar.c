@@ -766,7 +766,7 @@ static void test_loop_stops(void)
     const uint8_t code[] = {0x83, 0xc0, 1, 0xff, 0xc9, 0x75, 0xf9};
     uc_engine *uc;
     size_t timed_out = 0;
-    uint32_t a = 0, n = 128;
+    uint32_t n = 128;
     OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
     OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
     OK(uc_mem_write(uc, Code, code, sizeof(code)));
@@ -783,25 +783,41 @@ static void test_loop_stops(void)
     TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n - 2);
     TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n + 4);
 
-    for (unsigned counted = 0; counted < 2; ++counted) {
-        size_t budget = counted ? SIZE_MAX : 0;
-        n = INT32_MAX;
-        a = 0;
-        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
-        OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
-        OK(uc_emu_start(uc, Code, Code + sizeof(code), 5000, budget));
-        OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
-        TEST_CHECK(timed_out != 0);
-        uint64_t pc = read_reg(uc, UC_X86_REG_RIP, true);
-        uint32_t left = read_reg(uc, UC_X86_REG_ECX, false);
-        a = read_reg(uc, UC_X86_REG_EAX, false);
-        TEST_CHECK(pc == Code || pc == Code + 3 || pc == Code + 5);
-        TEST_CHECK(left != 0);
-        TEST_CHECK(a == n - left + (pc == Code + 3));
-        if (left != n && pc == Code) {
-            uint32_t flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
-            /* No carry from this ADD. DEC sets AF on a borrow from bit 4. */
-            TEST_CHECK((flags & 0x8d1) == ((left & 15) == 15 ? 0x10 : 0));
+    /* A folded dword countdown can finish before the timer fires.
+     * Also run a qword countdown long enough to require interruption. */
+    const uint8_t wide[] = {0x48, 0x83, 0xc0, 1, 0x48, 0xff, 0xc9, 0x75, 0xf7};
+    for (unsigned w = 0; w < 2; ++w) {
+        uint64_t initial = w ? (UINT64_C(1) << 60) - 1 : INT32_MAX;
+        uint64_t end = Code + (w ? sizeof(wide) : sizeof(code));
+        uint64_t dec = Code + (w ? 4 : 3), branch = end - 2;
+        if (w) {
+            OK(uc_mem_write(uc, Code, wide, sizeof(wide)));
+        }
+        for (unsigned counted = 0; counted < 2; ++counted) {
+            size_t budget = counted ? SIZE_MAX : 0;
+            uint64_t value = 0;
+            OK(uc_reg_write(uc, UC_X86_REG_RCX, &initial));
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &value));
+            OK(uc_emu_start(uc, Code, end, 5000, budget));
+            OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
+            uint64_t pc = read_reg(uc, UC_X86_REG_RIP, true);
+            uint64_t left = read_reg(uc, UC_X86_REG_RCX, true);
+            value = read_reg(uc, UC_X86_REG_RAX, true);
+            if (!w && pc == end) {
+                TEST_CHECK(left == 0 && value == initial);
+                TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                           0x44);
+                continue;
+            }
+            TEST_CHECK(timed_out != 0);
+            TEST_CHECK(pc == Code || pc == dec || pc == branch);
+            TEST_CHECK(left != 0 || (!w && pc == branch));
+            TEST_CHECK(value == initial - left + (pc == dec));
+            if (left != initial && pc == Code) {
+                uint32_t flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+                /* ADD cannot carry. DEC sets AF on a borrow from bit 4. */
+                TEST_CHECK((flags & 0x8d1) == ((left & 15) == 15 ? 0x10 : 0));
+            }
         }
     }
     OK(uc_close(uc));
