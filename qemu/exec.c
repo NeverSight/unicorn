@@ -1184,6 +1184,11 @@ static void ram_block_add(struct uc_struct *uc, RAMBlock *new_block)
         return;
     }
 
+#ifdef QEMU_HAVE_GUARD_POOL
+    if (!new_block->host) {
+        qemu_try_ram_page(uc, new_block);
+    }
+#endif
     if (!new_block->host) {
         new_block->host = phys_mem_alloc(uc, new_block->max_length,
                 &new_block->mr->align);
@@ -1366,6 +1371,13 @@ bool qemu_ram_split_block(MemoryRegion *mr, struct uc_ram_slice *slices,
 static void reclaim_ramblock(struct uc_struct *uc, RAMBlock *block)
 {
     struct RAMBacking *backing = block->backing;
+#ifdef QEMU_HAVE_GUARD_POOL
+    if (block->pool) {
+        qemu_free_ram_page(uc, block);
+        g_free(block);
+        return;
+    }
+#endif
     if (backing) {
         if (--backing->refs == 0) {
             qemu_anon_ram_free(uc, backing->host, backing->size);

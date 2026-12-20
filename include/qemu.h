@@ -32,6 +32,9 @@ struct RAMBlock {
     unsigned host_aliases;
     /* Shared only by pieces of a split anonymous allocation. */
     struct RAMBacking *backing;
+#ifdef __linux__
+    struct RAMPagePool *pool;
+#endif
     /* RCU-enabled, writes protected by the ramlist lock */
     QLIST_ENTRY(RAMBlock) next;
     size_t page_size;
@@ -71,6 +74,10 @@ typedef struct RAMList {
     RAMBlock *mru_block;
     RAMBlock *last_block;
     QLIST_HEAD(, RAMBlock) blocks;
+#ifdef __linux__
+    QLIST_HEAD(, RAMPagePool) available;
+    bool no_guard_pool;
+#endif
 } RAMList;
 
 #endif
