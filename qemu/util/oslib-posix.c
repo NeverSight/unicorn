@@ -247,6 +247,17 @@ static void *qemu_ram_mmap(struct uc_struct *uc,
     /* Always align to host page size */
     assert(align >= pagesize);
 
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    /* For small private mappings the reservation already has the
+     * requested alignment and anonymous backing. Enable only the RAM
+     * pages, leaving the trailing guard inaccessible. If protection
+     * changes are unavailable, use the normal replacement mapping. */
+    if (!shared && size && align == pagesize && !(size & (pagesize - 1)) &&
+        mprotect(guardptr, size, PROT_READ | PROT_WRITE) == 0) {
+        return guardptr;
+    }
+#endif
+
     flags = MAP_FIXED;
     flags |= MAP_ANONYMOUS;
     flags |= shared ? MAP_SHARED : MAP_PRIVATE;
