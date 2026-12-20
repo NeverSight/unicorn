@@ -177,11 +177,11 @@ struct hook {
     void *user_data;
 };
 
-// Add an inline hook to helper_table
+// Emit a call to this inline hook.
 typedef void (*uc_add_inline_hook_t)(struct uc_struct *uc, struct hook *hk,
                                      void **args, int args_len);
 
-// Delete a hook from helper_table
+// Release cached metadata for an inline hook.
 typedef void (*uc_del_inline_hook_t)(struct uc_struct *uc, struct hook *hk);
 
 // Return the size of a CPU context

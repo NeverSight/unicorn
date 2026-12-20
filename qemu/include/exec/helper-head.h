@@ -7,12 +7,9 @@
    (i32, i64 and ptr).  Additional aliases are provided for convenience and
    to match the types used by the C helper implementation.
 
-   The target helper.h should be included in all files that use/define
-   helper functions.  THis will ensure that function prototypes are
-   consistent.  In addition it should be included an extra two times for
-   helper.c, defining:
-    GEN_HELPER 1 to produce op generation functions (gen_helper_*)
-    GEN_HELPER 2 to do runtime registration helper functions.
+   The target helper.h and tcg-runtime.h supply the prototypes, generated
+   calls, IDs and immutable descriptors. Keep the lists in helper-id.h
+   and helper-tcg.h in sync. Modified by NeverD contributors, 2026-12-19.
  */
 
 #ifndef EXEC_HELPER_HEAD_H

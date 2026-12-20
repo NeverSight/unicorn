@@ -680,6 +680,10 @@ typedef struct TCGHelperInfo {
 static const TCGHelperInfo all_helpers[] = {
 #include "exec/helper-tcg.h"
 };
+QEMU_BUILD_BUG_ON(ARRAY_SIZE(all_helpers) != TCG_HELPER_ID_COUNT);
+
+static void tcg_gen_call_info(TCGContext *s, const TCGHelperInfo *info,
+                              TCGTemp *ret, int nargs, TCGTemp **args);
 
 static const TCGOpDef tcg_op_defs_org[] = {
 #define DEF(s, oargs, iargs, cargs, flags) \
@@ -703,8 +707,12 @@ typedef struct TCGHookInfo {
 void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void **args, int args_len)
 {
     TCGContext *ctx = uc->tcg_ctx;
-    TCGHelperInfo *info = g_hash_table_lookup(ctx->custom_helper_infos,
-                                              hk->callback);
+    TCGHelperInfo *info;
+
+    if (!ctx->custom_helper_infos) {
+        ctx->custom_helper_infos = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+    }
+    info = g_hash_table_lookup(ctx->custom_helper_infos, hk->callback);
     if (!info) {
         TCGHookInfo *hook = g_malloc(sizeof(*hook));
         info = &hook->helper;
@@ -716,17 +724,15 @@ void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void **args, int args_le
         snprintf(hook->name, sizeof(hook->name), "hookcode_%" PRIxPTR,
                  (uintptr_t)hk->callback);
         info->name = hook->name;
-        g_hash_table_insert(ctx->helper_table, hk->callback, info);
         g_hash_table_insert(ctx->custom_helper_infos, hk->callback, info);
     }
-    tcg_gen_callN(ctx, info->func, NULL, args_len, (TCGTemp **)args);
+    tcg_gen_call_info(ctx, info, NULL, args_len, (TCGTemp **)args);
 }
 
 void uc_del_inline_hook(uc_engine *uc, struct hook *hk)
 {
     TCGContext *ctx = uc->tcg_ctx;
-    if (g_hash_table_lookup(ctx->custom_helper_infos, hk->callback)) {
-        g_hash_table_remove(ctx->helper_table, hk->callback);
+    if (ctx->custom_helper_infos) {
         g_hash_table_remove(ctx->custom_helper_infos, hk->callback);
     }
 }
@@ -738,7 +744,6 @@ void tcg_context_init(TCGContext *s)
     TCGArgConstraint *args_ct;
     int *sorted_args;
     TCGTemp *ts;
-    GHashTable *helper_table;
 
     memset(s, 0, sizeof(*s));
     s->nb_globals = 0;
@@ -766,19 +771,6 @@ void tcg_context_init(TCGContext *s)
         n = def->nb_iargs + def->nb_oargs;
         sorted_args += n;
         args_ct += n;
-    }
-
-    /* Register helpers.  */
-    /* Use g_direct_hash/equal for direct pointer comparisons on func.  */
-    helper_table = g_hash_table_new(NULL, NULL);
-    s->helper_table = helper_table;
-
-    // Unicorn: Store our custom inline hooks infomation
-    s->custom_helper_infos = g_hash_table_new_full(NULL, NULL, NULL, g_free);
-
-    for (i = 0; i < ARRAY_SIZE(all_helpers); ++i) {
-        g_hash_table_insert(helper_table, (gpointer)all_helpers[i].func,
-                            (gpointer)&all_helpers[i]);
     }
 
     tcg_target_init(s);
@@ -1444,17 +1436,24 @@ bool tcg_op_supported(TCGOpcode op)
     }
 }
 
+void tcg_gen_callN(TCGContext *tcg_ctx, unsigned id, TCGTemp *ret,
+                   int nargs, TCGTemp **args)
+{
+    tcg_debug_assert(id < ARRAY_SIZE(all_helpers));
+    tcg_gen_call_info(tcg_ctx, &all_helpers[id], ret, nargs, args);
+}
+
 /* Note: we convert the 64 bit args to 32 bit and do some alignment
    and endian swap. Maybe it would be better to do the alignment
    and endian swap in tcg_reg_alloc_call(). */
-void tcg_gen_callN(TCGContext *tcg_ctx, void *func, TCGTemp *ret, int nargs, TCGTemp **args)
+static void tcg_gen_call_info(TCGContext *tcg_ctx, const TCGHelperInfo *info,
+                              TCGTemp *ret, int nargs, TCGTemp **args)
 {
     int i, real_args, nb_rets, pi;
     unsigned sizemask, flags;
-    TCGHelperInfo *info;
+    void *func = info->func;
     TCGOp *op;
 
-    info = g_hash_table_lookup(tcg_ctx->helper_table, (gpointer)func);
     flags = info->flags;
     sizemask = info->sizemask;
 
@@ -1635,14 +1634,20 @@ static void tcg_reg_alloc_start(TCGContext *s)
 /* Find helper name.  */
 static inline const char *tcg_find_helper(TCGContext *s, uintptr_t val)
 {
-    const char *ret = NULL;
-    if (s->helper_table) {
-        TCGHelperInfo *info = g_hash_table_lookup(s->helper_table, (gpointer)val);
+    /* Only diagnostic dumps need to turn a function back into a name. */
+    if (s->custom_helper_infos) {
+        TCGHelperInfo *info = g_hash_table_lookup(s->custom_helper_infos,
+                                                  (gpointer)val);
         if (info) {
-            ret = info->name;
+            return info->name;
         }
     }
-    return ret;
+    for (size_t i = 0; i < ARRAY_SIZE(all_helpers); ++i) {
+        if (all_helpers[i].func == (gpointer)val) {
+            return all_helpers[i].name;
+        }
+    }
+    return NULL;
 }
 
 static char *tcg_get_arg_str_ptr(TCGContext *s, char *buf, int buf_size,

@@ -704,7 +704,6 @@ struct TCGContext {
     /* qemu/include/exec/gen-icount.h */
     TCGOp *icount_start_insn;
     /* qemu/tcg/tcg.c */
-    GHashTable *helper_table;
     GHashTable *custom_helper_infos; // To support inline hooks.
     TCGv_ptr cpu_env;
     struct tcg_region_state region;
@@ -1178,7 +1177,8 @@ do {\
 
 bool tcg_op_supported(TCGOpcode op);
 
-void tcg_gen_callN(TCGContext *tcg_ctx, void *func, TCGTemp *ret, int nargs, TCGTemp **args);
+void tcg_gen_callN(TCGContext *tcg_ctx, unsigned id, TCGTemp *ret,
+                   int nargs, TCGTemp **args);
 
 TCGOp *tcg_emit_op(TCGContext *tcg_ctx, TCGOpcode opc);
 void tcg_op_remove(TCGContext *s, TCGOp *op);

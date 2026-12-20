@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-19: release optional hook metadata. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 #ifndef UNICORN_COMMON_H
 #define UNICORN_COMMON_H
@@ -118,8 +119,9 @@ static void release_common(void *t)
         g_free(po);
     }
     tcg_pool_reset(s);
-    g_hash_table_destroy(s->helper_table);
-    g_hash_table_destroy(s->custom_helper_infos);
+    if (s->custom_helper_infos) {
+        g_hash_table_destroy(s->custom_helper_infos);
+    }
     g_free(s->indirect_reg_alloc_order);
     /* qemu/tcg/tcg/c:4018: img = g_malloc(img_size); */
     g_free((void *)(s->one_entry->symfile_addr));
