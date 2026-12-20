@@ -1248,12 +1248,16 @@ bool x86_run_scalar(CPUState *cpu)
     return pc == until || (uc->emu_count && !left);
 }
 
+static bool scalar_same_base(const X86ScalarInsn *a, const X86ScalarInsn *b)
+{
+    return a->src == b->src && a->indexed == b->indexed &&
+           (!a->indexed || (a->index == b->index && a->scale == b->scale));
+}
+
 static bool scalar_same_operand(const X86ScalarInsn *a, const X86ScalarInsn *b)
 {
-    return a->src == b->src && a->value == b->value &&
-           scalar_memory_width(a) == scalar_memory_width(b) &&
-           a->indexed == b->indexed &&
-           (!a->indexed || (a->index == b->index && a->scale == b->scale));
+    return scalar_same_base(a, b) && a->value == b->value &&
+           scalar_memory_width(a) == scalar_memory_width(b);
 }
 
 static bool scalar_writes_register(const X86ScalarInsn *op)
@@ -1651,14 +1655,19 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
     return ptr;
 }
 
-/* A single address expression is checked before each iteration. All of
- * its operands must still have their entry values at every access. */
+/* Check a single contiguous span before each iteration. Every address
+ * must use the same entry registers, scale and a nonnegative displacement
+ * from the first operand. The whole span needs all requested permissions. */
 static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
 {
     const X86ScalarInsn *mem = loop->memory;
 
+    unsigned width = scalar_memory_width(op);
+    target_ulong offset = mem ? op->value - mem->value : 0;
+
     if ((loop->written & (1u << op->src)) ||
-        (mem && !scalar_same_operand(mem, op))) {
+        (mem && !scalar_same_base(mem, op)) ||
+        offset > TARGET_PAGE_SIZE - width) {
         return false;
     }
     if (op->indexed) {
@@ -1668,9 +1677,14 @@ static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
         loop->used |= 1u << op->index;
         loop->access |= X86_LOOP_INDEXED;
     }
-    loop->access |= scalar_memory_width(op) << X86_LOOP_WIDTH_SHIFT;
+    if (offset + width > (loop->access >> X86_LOOP_WIDTH_SHIFT)) {
+        loop->access &= (1u << X86_LOOP_WIDTH_SHIFT) - 1;
+        loop->access |= (offset + width) << X86_LOOP_WIDTH_SHIFT;
+    }
     loop->access |= scalar_memory_access(op);
-    loop->memory = op;
+    if (!mem) {
+        loop->memory = op;
+    }
     return true;
 }
 
@@ -1894,6 +1908,70 @@ static unsigned scalar_loop_call(X86ScalarLoop *loop, unsigned n,
 
 /* Recognize a complete, single-page counter loop. The canonical TB
  * remains the fallback for every rejected entry. */
+/* A JNE after CMP can count in bytes or groups of elements. Move a
+ * positive power-of-two update up to the compare only when every intervening
+ * operation is independent of it, except for an address we can rebase.
+ * The compare kills all preceding flags. Do not cross a flag consumer. */
+static bool scalar_loop_stride(X86ScalarLoop *loop, bool code64)
+{
+    X86ScalarInsn *limit = &loop->ops[loop->body];
+    unsigned at = loop->body;
+    X86ScalarInsn *update;
+
+    while (at) {
+        update = &loop->ops[--at];
+        if ((update->op == SC_INC ||
+             (update->op == SC_ADD && update->immediate)) &&
+            (update->dst == limit->dst ||
+             (!limit->immediate && update->dst == limit->src))) {
+            break;
+        }
+    }
+    if (!at || update->wide != limit->wide) {
+        return false;
+    }
+    target_ulong stride = update->op == SC_INC ? 1 : update->value;
+    if (!stride || stride > INT32_MAX || (stride & (stride - 1))) {
+        return false;
+    }
+    unsigned reg = update->dst;
+    for (unsigned i = at + 1; i < loop->body; ++i) {
+        X86ScalarInsn *op = &loop->ops[i];
+        if (op->dst == reg || (scalar_sources(op) & (1u << reg))) {
+            return false;
+        }
+        if (scalar_memory_access(op)) {
+            unsigned factor = (op->src == reg);
+            if (op->indexed && op->index == reg) {
+                factor += 1u << op->scale;
+            }
+            if (factor) {
+                /* A dword update in long mode clears the high half.
+                 * That wrap cannot be folded into a 64-bit address. */
+                target_ulong disp = op->value + stride * factor;
+                if (code64 != update->wide ||
+                    disp != (target_ulong)(int32_t)disp) {
+                    return false;
+                }
+                op->value = disp;
+            }
+        } else if (!scalar_register_op(op)) {
+            return false;
+        }
+    }
+    if (reg != limit->dst) {
+        loop->reversed = true;
+        limit->src = limit->dst;
+        limit->dst = reg;
+    }
+    X86ScalarInsn saved = *update;
+    --loop->body;
+    memmove(update, update + 1, (loop->body - at) * sizeof(*update));
+    loop->ops[loop->body] = saved;
+    loop->stride_shift = ctz32(stride);
+    return true;
+}
+
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
                    X86ScalarLoop *loop)
 {
@@ -1963,6 +2041,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->limit = NULL;
     loop->condition = branch->condition;
     loop->reversed = false;
+    loop->stride_shift = 0;
     counter = &loop->ops[loop->body];
     if (counter->op == SC_CMP && loop->body > 1) {
         /* Normalize CMP limit,counter + JA/JG to counter < limit.
@@ -1980,13 +2059,20 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
                               X86_CONDITION_B : X86_CONDITION_L;
         }
         loop->limit = counter;
-        counter = &loop->ops[--loop->body];
-        if (counter->dst != loop->limit->dst ||
-            counter->wide != loop->limit->wide ||
-            !(counter->op == SC_INC ||
-              (counter->op == SC_ADD && counter->immediate &&
-               counter->value == 1))) {
-            return false;
+        if (loop->condition == X86_CONDITION_NE && !loop->select && !call) {
+            if (!scalar_loop_stride(loop, code64)) {
+                return false;
+            }
+            counter = &loop->ops[loop->body];
+        } else {
+            counter = &loop->ops[--loop->body];
+            if (counter->dst != loop->limit->dst ||
+                counter->wide != loop->limit->wide ||
+                !(counter->op == SC_INC ||
+                  (counter->op == SC_ADD && counter->immediate &&
+                   counter->value == 1))) {
+                return false;
+            }
         }
     } else {
         bool sub = counter->op == SC_SUB && counter->immediate &&

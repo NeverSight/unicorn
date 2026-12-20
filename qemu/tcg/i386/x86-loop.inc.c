@@ -8,7 +8,7 @@
  * number is used as a host register, including for the stack and frame. */
 static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
                             const TCGReg *regs, TCGReg dst, bool carry,
-                            int index, unsigned scale)
+                            int index, unsigned scale, target_ulong base_disp)
 {
     int w = op->wide ? P_REXW : 0;
     static const int arithmetic[] = {
@@ -38,7 +38,8 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
                   op->op == SC_LOAD16 ? OPC_MOVZWL :
                   op->op == SC_LOAD ? OPC_MOVL_GvEv | w : OPC_MOVL_EvGv | w;
         }
-        tcg_out_modrm_sib_offset(s, opc, dst, TCG_REG_RAX, index, scale, 0);
+        tcg_out_modrm_sib_offset(s, opc, dst, TCG_REG_RAX, index, scale,
+                                 op->value - base_disp);
         break;
     }
     case SC_MOV:
@@ -136,7 +137,7 @@ static void tcg_out_loop_select(TCGContext *s, const X86ScalarLoop *loop,
     int update = branch->condition ^ 1;
 
     tcg_out_mov(s, TCG_TYPE_I64, tmp, dst);
-    tcg_out_loop_op(s, op, regs, tmp, false, -1, 0);
+    tcg_out_loop_op(s, op, regs, tmp, false, -1, 0, op->value);
     if (test->op == SC_CMP) {
         if (test->immediate) {
             tgen_arithi(s, ARITH_CMP | w, lhs, test->value, 0);
@@ -248,7 +249,7 @@ static void tcg_out_loop_packed(TCGContext *s, const X86ScalarInsn *op,
 /* Charge exactly the completed iterations, including on an asynchronous
  * stop. The original register is still in the CPU state until the spill. */
 static void tcg_out_loop_account(TCGContext *s, const X86ScalarInsn *latch,
-                                 TCGReg count, unsigned cost)
+                                 TCGReg count, unsigned cost, unsigned shift)
 {
     int w = latch->wide ? P_REXW : 0;
     tcg_out_ld(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, TCG_REG_RAX, TCG_AREG0,
@@ -256,6 +257,9 @@ static void tcg_out_loop_account(TCGContext *s, const X86ScalarInsn *latch,
     tgen_arithr(s, ARITH_SUB | w, TCG_REG_RAX, count);
     if (latch->op == SC_INC || latch->op == SC_ADD) {
         tcg_out_modrm(s, OPC_GRP3_Ev | w, EXT3_NEG, TCG_REG_RAX);
+    }
+    if (shift) {
+        tcg_out_shifti(s, w | SHIFT_SHR, TCG_REG_RAX, shift);
     }
     tcg_out_modrm(s, OPC_IMUL_GvEvIb | P_REXW, TCG_REG_RAX, TCG_REG_RAX);
     tcg_out8(s, cost);
@@ -327,6 +331,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     tcg_out_ld(s, width, count, TCG_AREG0,
                offsetof(CPUX86State, regs[latch->dst]));
     int advance = loop.limit ? ARITH_ADD : ARITH_SUB;
+    unsigned stride = 1u << loop.stride_shift;
     TCGReg trips = count;
     if (loop.limit) {
         trips = TCG_REG_RAX;
@@ -334,7 +339,13 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tgen_arithr(s, w | ARITH_SUB, trips, count);
         /* Only JNZ can take a modular distance across the boundary.
          * SUB also gives the signed or unsigned comparison for free. */
-        if (loop.condition == X86_CONDITION_B) {
+        if (loop.stride_shift) {
+            /* JNE cannot reach a limit off the counter's stride. */
+            tcg_out_modrm(s, OPC_GRP3_Ev | w, EXT3_TEST, trips);
+            tcg_out32(s, stride - 1);
+            tcg_out_jxx(s, JCC_JNE, normal, 0);
+            tcg_out_shifti(s, w | SHIFT_SHR, trips, loop.stride_shift);
+        } else if (loop.condition == X86_CONDITION_B) {
             tcg_out_jxx(s, JCC_JBE, normal, 0);
         } else if (loop.condition == X86_CONDITION_L) {
             tcg_out_jxx(s, JCC_JLE, normal, 0);
@@ -409,6 +420,10 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         } else {
             tcg_out_loop_limit(s, loop.limit, TCG_REG_RDX);
             tgen_arithr(s, w | ARITH_SUB, TCG_REG_RDX, count);
+            if (loop.stride_shift) {
+                tcg_out_shifti(s, w | SHIFT_SHR, TCG_REG_RDX,
+                               loop.stride_shift);
+            }
             tgen_arithi(s, w | ARITH_SUB, TCG_REG_RDX, 1, 0);
         }
     } else if (counted) {
@@ -460,14 +475,15 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
             tcg_out_loop_packed(s, &loop.ops[i], vectors);
         } else {
             tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
-                            !recover && loop.carry == (int)i, index, scale);
+                            !recover && loop.carry == (int)i, index, scale,
+                            mem ? mem->value : 0);
         }
     }
     /* Leave the last trip to the normal TB. Poll at each back edge even
      * when a timeout or uc_emu_stop arrives after the entry guard.
      * Use ADD/SUB for full host flag writes on both counters.
      * Any required guest carry is already saved or recoverable. */
-    tgen_arithi(s, w | advance, count, 1, 1);
+    tgen_arithi(s, w | advance, count, stride, 1);
     if (loop.reads_counter && !loop.limit) {
         if (counted) {
             tgen_arithr(s, w | ARITH_CMP, count, counter_bias);
@@ -496,7 +512,8 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         if (!loop.reads_counter) {
             tgen_arithr(s, w | ARITH_ADD, count, counter_bias);
         }
-        tcg_out_loop_account(s, latch, count, tb->x86_loop_icount);
+        tcg_out_loop_account(s, latch, count, tb->x86_loop_icount,
+                             loop.stride_shift);
     } else if (!loop.reads_counter) {
         tgen_arithi(s, w | ARITH_ADD, count, 1, 0);
     }
