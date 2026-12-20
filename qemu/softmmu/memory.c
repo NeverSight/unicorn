@@ -30,6 +30,12 @@
 void memory_region_transaction_begin(void);
 static void memory_region_transaction_commit(MemoryRegion *mr,
                                               MemoryRegion *removed);
+static void memory_region_commit_replacement(MemoryRegion *mr,
+                                             MemoryRegion *removed,
+                                             struct uc_ram_slice *slices,
+                                             unsigned count);
+static void memory_region_link_subregion(MemoryRegion *mr, hwaddr offset,
+                                         MemoryRegion *subregion);
 static void memory_region_destructor_container(MemoryRegion *mr);
 
 typedef struct AddrRange AddrRange;
@@ -308,7 +314,7 @@ bool memory_split_ram(MemoryRegion *mr, struct uc_ram_slice *slices,
         return false;
     }
     for (i = 0; i < count; ++i) {
-        MemoryRegion *part = g_malloc0(sizeof(*part));
+        MemoryRegion *part = g_malloc(sizeof(*part));
         if (!part) {
             goto fail;
         }
@@ -328,12 +334,14 @@ bool memory_split_ram(MemoryRegion *mr, struct uc_ram_slice *slices,
     if (!qemu_ram_split_block(mr, slices, count)) {
         goto fail;
     }
-    memory_region_del_subregion(uc->system_memory, mr);
+    memory_region_transaction_begin();
+    memory_region_remove_subregion(uc->system_memory, mr);
     for (i = 0; i < count; ++i) {
-        memory_region_add_subregion(uc->system_memory,
-                                    mr->addr + slices[i].offset,
-                                    slices[i].region);
+        memory_region_link_subregion(uc->system_memory,
+                                     mr->addr + slices[i].offset,
+                                     slices[i].region);
     }
+    memory_region_commit_replacement(uc->system_memory, mr, slices, count);
     /* The slices now own the backing. No retained code page or guest
      * byte has changed identity. */
     g_free(mr->ram_block);
@@ -1200,6 +1208,16 @@ void memory_region_transaction_begin(void)
 static void memory_region_transaction_commit(MemoryRegion *mr,
                                               MemoryRegion *removed)
 {
+    memory_region_commit_replacement(mr, removed, NULL, 0);
+}
+
+/* Publish a replacement in one listener transaction. If any range
+ * needs the full renderer it sees the complete, final region tree. */
+static void memory_region_commit_replacement(MemoryRegion *mr,
+                                             MemoryRegion *removed,
+                                             struct uc_ram_slice *slices,
+                                             unsigned count)
+{
     AddressSpace *as = memory_region_to_address_space(mr);
     FlatView *fv = NULL;
     if (as)
@@ -1208,7 +1226,11 @@ static void memory_region_transaction_commit(MemoryRegion *mr,
     if (mr->uc->memory_region_update_pending) {
         MEMORY_LISTENER_CALL_GLOBAL(mr->uc, begin, Forward);
 
-        if (!fv || !flatview_update(fv, mr, removed)) {
+        bool updated = fv && flatview_update(fv, mr, removed);
+        for (unsigned i = 0; updated && i < count; ++i) {
+            updated = flatview_update(fv, slices[i].region, NULL);
+        }
+        if (!updated) {
             flatviews_reset(mr->uc);
             QTAILQ_FOREACH(as, &mr->uc->address_spaces, address_spaces_link) {
                 address_space_set_flatview(as);
@@ -1464,12 +1486,15 @@ ram_addr_t memory_region_get_ram_addr(MemoryRegion *mr)
     return mr->ram_block ? mr->ram_block->offset : RAM_ADDR_INVALID;
 }
 
-static void memory_region_update_container_subregions(MemoryRegion *subregion)
+static void memory_region_link_subregion(MemoryRegion *mr, hwaddr offset,
+                                         MemoryRegion *subregion)
 {
-    MemoryRegion *mr = subregion->container;
     MemoryRegion *other;
 
-    memory_region_transaction_begin();
+    assert(!subregion->container);
+    subregion->container = mr;
+    subregion->addr = offset;
+    subregion->end = offset + int128_get64(subregion->size);
 
     QTAILQ_FOREACH(other, &mr->subregions, subregions_link) {
         if (subregion->priority >= other->priority) {
@@ -1481,18 +1506,15 @@ static void memory_region_update_container_subregions(MemoryRegion *subregion)
 
 done:
     mr->uc->memory_region_update_pending = true;
-    memory_region_transaction_commit(subregion, NULL);
 }
 
 static void memory_region_add_subregion_common(MemoryRegion *mr,
                                                hwaddr offset,
                                                MemoryRegion *subregion)
 {
-    assert(!subregion->container);
-    subregion->container = mr;
-    subregion->addr = offset;
-    subregion->end = offset + int128_get64(subregion->size);
-    memory_region_update_container_subregions(subregion);
+    memory_region_transaction_begin();
+    memory_region_link_subregion(mr, offset, subregion);
+    memory_region_transaction_commit(subregion, NULL);
 }
 
 void memory_region_add_subregion(MemoryRegion *mr,
@@ -1516,9 +1538,7 @@ void memory_region_del_subregion(MemoryRegion *mr,
                                  MemoryRegion *subregion)
 {
     memory_region_transaction_begin();
-    assert(subregion->container == mr);
-    subregion->container = NULL;
-    QTAILQ_REMOVE(&mr->subregions, subregion, subregions_link);
+    memory_region_remove_subregion(mr, subregion);
     mr->uc->memory_region_update_pending = true;
     memory_region_transaction_commit(mr, subregion);
 }
