@@ -574,6 +574,50 @@ static void step_code(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
     }
 }
 
+static void test_cold_observed_step(void)
+{
+    const uint8_t inc[] = {0xff, 0xc0};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            uc_engine *uc;
+            uc_hook block, insn;
+            struct step_events events = {.pc = Code,
+                                         .stop_block = pass == 0,
+                                         .stop_code = pass == 1};
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            if (pass != 3) {
+                OK(uc_mem_map(uc, Code, Page,
+                              pass == 2 ? UC_PROT_READ : UC_PROT_EXEC));
+                OK(uc_mem_write(uc, Code, inc, sizeof(inc)));
+            }
+            OK(uc_hook_add(uc, &block, UC_HOOK_BLOCK, step_block, &events,
+                           1, 0));
+            OK(uc_hook_add(uc, &insn, UC_HOOK_CODE, step_code, &events, 1, 0));
+            uc_err expected = pass == 3 ? UC_ERR_FETCH_UNMAPPED :
+                              pass == 2 ? UC_ERR_FETCH_PROT : UC_ERR_OK;
+            uc_assert_err(expected, uc_emu_start(uc, Code, 0, 0, 1));
+            TEST_CHECK(events.blocks == (pass < 2));
+            TEST_CHECK(events.instructions == (pass == 1));
+            check_reg(uc, UC_X86_REG_EIP, Code);
+            check_reg(uc, UC_X86_REG_EAX, 0);
+            if (pass == 3) {
+                OK(uc_mem_map(uc, Code, Page, UC_PROT_EXEC));
+                OK(uc_mem_write(uc, Code, inc, sizeof(inc)));
+            } else if (pass == 2) {
+                OK(uc_mem_protect(uc, Code, Page, UC_PROT_EXEC));
+            }
+            events = (struct step_events){.pc = Code};
+            OK(uc_emu_start(uc, Code, 0, 0, 1));
+            TEST_CHECK(events.blocks == 1 && events.instructions == 1);
+            check_reg(uc, UC_X86_REG_EIP, Code + sizeof(inc));
+            check_reg(uc, UC_X86_REG_EAX, 1);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 static void test_observed_step(void)
 {
     /* INC EAX / ADD EAX,[EDI] / JNZ start */
@@ -1397,6 +1441,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"exit_page_boundary", test_exit_page_boundary},
              {"repeated_exit", test_repeated_exit},
              {"callback_transition", test_callback_transition},
+             {"cold_observed_step", test_cold_observed_step},
              {"observed_step", test_observed_step},
              {"counted_blocks", test_counted_blocks},
              {"changing_blocks", test_changing_blocks},
