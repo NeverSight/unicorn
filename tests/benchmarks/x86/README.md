@@ -41,6 +41,7 @@ the run order, and compare medians from multiple runs.
 
 | Workload | Timed work |
 | --- | --- |
+| create-step, create-observed | Open, map, initialize, execute one ADD, verify and close 192 fresh engines. The observed variant registers a block callback on each engine. |
 | cold-linear, cold-branches, cold-memory | First execution of 8,192 groups of integer operations, with forward jumps over traps or with RAM accesses in the latter two cases |
 | cold-traced, cold-observed | First execution of the linear integer or RAM program with the same observers as traced or observed-memory |
 | integer, wide-integer | Dependent add, XOR and rotate loop with 32-bit or 64-bit operands |
@@ -83,7 +84,10 @@ the run order, and compare medians from multiple runs.
 | string-copy, string-fill | Copy 1 MiB with REP MOVSB or fill 1 MiB with REP STOSD |
 | string-scan, string-compare | Find the last byte with REPNE SCASB or compare two 1 MiB buffers with REPE CMPSB until the last byte differs. Verify pointers, count, flags and both inputs |
 
-Every case starts with a fresh engine. Cold cases have no warmup. The other
+The two create cases time the entire engine lifetime, including verification,
+with no warmup. Report these separately from execution throughput.
+
+All execution cases start with a fresh engine. Cold cases have no warmup. Other
 cases run a 32-iteration warmup and reset their inputs. Steady-state loops
 time one million iterations. Stepping uses 20,000 iterations. Each REP case
 counts one architectural instruction. For those cases compare bytes per second

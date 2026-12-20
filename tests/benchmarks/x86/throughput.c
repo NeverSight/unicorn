@@ -25,6 +25,7 @@ enum {
     short_runs = 50000,
     switch_sites = 4,
     bulk_size = 1024 * 1024,
+    engine_lifetimes = 192,
 };
 
 enum workload {
@@ -90,6 +91,8 @@ enum workload {
     limit_memory,
     string_scan,
     string_compare,
+    create_step,
+    create_observed,
     workload_count
 };
 
@@ -109,7 +112,7 @@ static const char *const names[] = {
     "counted-observed", "short-switch", "unsigned-bound", "signed-bound",
     "signed-count", "counted-memory", "counted-array", "counted-calls",
     "pointer-chain", "limit-program", "limit-memory", "string-scan",
-    "string-compare"};
+    "string-compare", "create-step", "create-observed"};
 
 static bool absolute_links(enum workload w)
 {
@@ -599,8 +602,52 @@ static void run_bulk(uc_mode mode, enum workload w)
     fflush(stdout);
 }
 
+/* Include the complete lifetime of short-lived engines. The checks are
+ * intentionally inside the timed loop: no engine survives an iteration. */
+static void run_lifecycle(uc_mode mode, enum workload w)
+{
+    const bool wide = mode == UC_MODE_64;
+    const bool observed = w == create_observed;
+    const int sp = wide ? UC_X86_REG_RSP : UC_X86_REG_ESP;
+    const int pc = wide ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+    const uint8_t code[] = {0x83, 0xc0, 42}; /* add eax,42 */
+    uint64_t start = now(CLOCK_MONOTONIC);
+    uint64_t cpu = now(CLOCK_THREAD_CPUTIME_ID);
+    for (unsigned i = 0; i < engine_lifetimes; ++i) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint64_t events = 0;
+        uint32_t initial = i << 8;
+        check(uc_open(UC_ARCH_X86, mode, &uc));
+        check(uc_mem_map(uc, code_base, page_size, UC_PROT_ALL));
+        check(uc_mem_write(uc, code_base, code, sizeof(code)));
+        write_reg(uc, UC_X86_REG_EAX, initial, false);
+        write_reg(uc, sp, stack_top, wide);
+        if (observed) {
+            check(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, trace, &events, 1, 0));
+        }
+        check(uc_emu_start(uc, code_base, code_base + sizeof(code), 0, 1));
+        verify("a", read_reg(uc, UC_X86_REG_EAX, false), initial + 42);
+        verify("pc", read_reg(uc, pc, wide), code_base + sizeof(code));
+        verify("sp", read_reg(uc, sp, wide), stack_top);
+        verify("events", events, observed);
+        /* No carry, signed overflow or zero. The low byte has odd parity. */
+        verify("flags", read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5, 0);
+        check(uc_close(uc));
+    }
+    cpu = now(CLOCK_THREAD_CPUTIME_ID) - cpu;
+    uint64_t wall = now(CLOCK_MONOTONIC) - start;
+    printf("%d,%s,%u,%" PRIu64 ",%" PRIu64 "\n", wide ? 64 : 32, names[w],
+           engine_lifetimes, wall, cpu);
+    fflush(stdout);
+}
+
 static void run(uc_mode mode, enum workload workload)
 {
+    if (workload == create_step || workload == create_observed) {
+        run_lifecycle(mode, workload);
+        return;
+    }
     /* Use identical guest bytes and expected state with and without a budget. */
     const enum workload w = workload == counted_memory ? memory_loop :
                             workload == counted_array ? array_update :
