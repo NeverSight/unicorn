@@ -229,6 +229,87 @@ static void test_mem_protect_map_ptr(void)
     free(data1);
 }
 
+/* Repeatedly divide an allocation, then release its first and last
+ * pieces before the remaining ranges. The guest interval may end at
+ * 2^64, and an externally supplied buffer may be unaligned. */
+static void split_ram_ranges(uint64_t base, bool external)
+{
+    enum { Page = 4096, Pages = 17, Size = Pages * Page };
+    uint8_t *raw = calloc(1, Size + 2);
+    uint8_t value;
+    uc_engine *uc;
+    uc_context *snapshot;
+    uc_mem_region *regions;
+    uint32_t count;
+
+    TEST_ASSERT(raw != NULL);
+    raw[0] = raw[Size + 1] = 0x5a;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    if (external) {
+        OK(uc_mem_map_ptr(uc, base, Size, UC_PROT_ALL, raw + 1));
+    } else {
+        OK(uc_mem_map(uc, base, Size, UC_PROT_ALL));
+    }
+    for (unsigned i = 0; i < Pages; ++i) {
+        value = i + 1;
+        OK(uc_mem_write(uc, base + i * Page, &value, 1));
+    }
+    OK(uc_mem_protect(uc, base + 5 * Page, 8 * Page, UC_PROT_READ));
+    OK(uc_mem_protect(uc, base + 6 * Page, 2 * Page, UC_PROT_NONE));
+    OK(uc_mem_unmap(uc, base + 9 * Page, 2 * Page));
+    OK(uc_mem_unmap(uc, base, Page));
+    OK(uc_mem_unmap(uc, base + 16 * Page, Page));
+    OK(uc_mem_regions(uc, &regions, &count));
+    TEST_CHECK(count == 6);
+    if (count == 6) {
+        TEST_CHECK(regions[0].begin == base + Page);
+        TEST_CHECK(regions[1].perms == UC_PROT_READ);
+        TEST_CHECK(regions[2].perms == UC_PROT_NONE);
+        TEST_CHECK(regions[3].end == base + 9 * Page - 1);
+        TEST_CHECK(regions[4].begin == base + 11 * Page);
+        TEST_CHECK(regions[5].end == base + 16 * Page - 1);
+    }
+    OK(uc_free(regions));
+    for (unsigned i = 0; i < Pages; ++i) {
+        uint64_t addr = base + i * Page;
+        if (i == 0 || i == 9 || i == 10 || i == 16) {
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_mem_read(uc, addr, &value, 1));
+        } else {
+            OK(uc_mem_read(uc, addr, &value, 1));
+            TEST_CHECK(value == i + 1);
+        }
+    }
+    OK(uc_mem_map(uc, base + 9 * Page, 2 * Page, UC_PROT_ALL));
+    OK(uc_mem_read(uc, base + 9 * Page, &value, 1));
+    TEST_CHECK(value == 0);
+    value = 0x78;
+    OK(uc_mem_write(uc, base + 6 * Page, &value, 1));
+    OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY));
+    OK(uc_context_alloc(uc, &snapshot));
+    OK(uc_context_save(uc, snapshot));
+    value = 0x99;
+    OK(uc_mem_write(uc, base + 6 * Page, &value, 1));
+    OK(uc_context_restore(uc, snapshot));
+    OK(uc_mem_read(uc, base + 6 * Page, &value, 1));
+    TEST_CHECK(value == 0x78);
+    OK(uc_context_free(snapshot));
+    OK(uc_close(uc));
+    if (external) {
+        TEST_CHECK(raw[1 + 6 * Page] == 0x78 && raw[1 + 9 * Page] == 10);
+        TEST_CHECK(raw[0] == 0x5a && raw[Size + 1] == 0x5a);
+    }
+    free(raw);
+}
+
+static void test_split_ram_ranges(void)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        split_ram_ranges(0x400000, i);
+        split_ram_ranges(UINT64_MAX - 17 * 4096 + 1, i);
+    }
+}
+
 static void test_map_at_the_end(void)
 {
     uc_engine *uc;
@@ -728,6 +809,7 @@ TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_splitting_mmio_unmap", test_splitting_mmio_unmap},
              {"test_mem_protect_map_ptr", test_mem_protect_map_ptr},
              {"test_map_at_the_end", test_map_at_the_end},
+             {"test_split_ram_ranges", test_split_ram_ranges},
              {"test_map_wrap", test_map_wrap},
              {"test_map_big_memory", test_map_big_memory},
              {"test_mem_protect_remove_exec", test_mem_protect_remove_exec},
