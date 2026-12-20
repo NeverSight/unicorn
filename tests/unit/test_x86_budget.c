@@ -1550,6 +1550,157 @@ static void test_observed_repeats(void)
     }
 }
 
+/* One-instruction runs with observers. A register or branch step returns
+ * when an observer stops or redirects it; a memory step keeps an exception
+ * target for faults and stops. The expected states match the ordinary
+ * translated path. */
+enum obs_step_action {
+    StepNone, StepStopCode, StepStopBlock, StepRedirectCode,
+    StepRedirectBlock, StepWriteEax, StepStopRead, StepMapHole
+};
+
+struct obs_step_probe {
+    enum obs_step_action action;
+    bool wide;
+    unsigned code, block, reads, unmapped;
+};
+
+enum { StepTarget = Code + 0x40, Hole = 0x6000 };
+
+static void obs_step_redirect(uc_engine *uc, struct obs_step_probe *p)
+{
+    uint64_t target = StepTarget;
+    OK(uc_reg_write(uc, p->wide ? UC_X86_REG_RIP : UC_X86_REG_EIP, &target));
+    p->action = StepNone;
+}
+
+static void obs_step_code(uc_engine *uc, uint64_t pc, uint32_t size, void *data)
+{
+    struct obs_step_probe *p = data;
+    uint32_t eax = 0x1000;
+    ++p->code;
+    if (p->action == StepStopCode) {
+        OK(uc_emu_stop(uc));
+    } else if (p->action == StepRedirectCode) {
+        obs_step_redirect(uc, p);
+    } else if (p->action == StepWriteEax) {
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+    }
+}
+
+static void obs_step_block(uc_engine *uc, uint64_t pc, uint32_t size, void *data)
+{
+    struct obs_step_probe *p = data;
+    ++p->block;
+    if (p->action == StepStopBlock) {
+        OK(uc_emu_stop(uc));
+    } else if (p->action == StepRedirectBlock) {
+        obs_step_redirect(uc, p);
+    }
+}
+
+static void obs_step_read(uc_engine *uc, uc_mem_type type, uint64_t addr, int size,
+                      int64_t value, void *data)
+{
+    struct obs_step_probe *p = data;
+    ++p->reads;
+    if (p->action == StepStopRead) {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+static bool obs_step_unmapped(uc_engine *uc, uc_mem_type type, uint64_t addr,
+                          int size, int64_t value, void *data)
+{
+    struct obs_step_probe *p = data;
+    uint32_t word = 0x55;
+    ++p->unmapped;
+    if (p->action != StepMapHole) {
+        return false;
+    }
+    OK(uc_mem_map(uc, Hole, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Hole, &word, sizeof(word)));
+    return true;
+}
+
+struct obs_step_case {
+    const char *name;
+    uint8_t code[4];
+    enum obs_step_action action;
+    bool block_hook;
+    uc_err err;
+    uint64_t pc;   /* After the first step. */
+    uint32_t eax;  /* After the first step. */
+    unsigned code_calls, block_calls, reads;
+};
+
+static void test_observed_steps(void)
+{
+    static const struct obs_step_case cases[] = {
+        /* inc eax: register path. */
+        {"stop code", {0xff, 0xc0}, StepStopCode, false, UC_ERR_OK, 0, 0, 1, 0, 0},
+        {"stop block", {0xff, 0xc0}, StepStopBlock, true, UC_ERR_OK, 0, 0, 0, 1, 0},
+        {"redirect code", {0xff, 0xc0}, StepRedirectCode, false, UC_ERR_OK, 0x40, 0, 1, 0, 0},
+        {"redirect block", {0xff, 0xc0}, StepRedirectBlock, true, UC_ERR_OK, 0x41, 0, 0, 2, 0},
+        {"write eax", {0xff, 0xc0}, StepWriteEax, false, UC_ERR_OK, 2, 0x1001, 1, 0, 0},
+        /* jmp +2: branch path. */
+        {"stop branch", {0xeb, 0x02}, StepStopCode, false, UC_ERR_OK, 0, 0, 1, 0, 0},
+        {"branch", {0xeb, 0x02}, StepNone, true, UC_ERR_OK, 4, 0, 0, 1, 0},
+        /* mov eax,[edi]: memory path. */
+        {"stop load", {0x8b, 0x07}, StepStopCode, false, UC_ERR_OK, 0, 0, 1, 0, 0},
+        {"stop in read", {0x8b, 0x07}, StepStopRead, false, UC_ERR_OK, 0, 0, 1, 0, 1},
+        {"load", {0x8b, 0x07}, StepNone, true, UC_ERR_OK, 2, 0x1234, 0, 1, 1},
+        /* mov eax,[esi] from an unmapped page. */
+        {"fault", {0x8b, 0x06}, StepNone, false, UC_ERR_READ_UNMAPPED, 0, 0, 1, 0, 0},
+        {"mapped fault", {0x8b, 0x06}, StepMapHole, false, UC_ERR_OK, 2, 0x55, 1, 0, 0},
+    };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            const struct obs_step_case *c = &cases[i];
+            struct obs_step_probe p = {c->action, modes[m] == UC_MODE_64};
+            uint8_t code[0x60];
+            uint32_t edi = Data, esi = Hole, word = 0x1234;
+            uint64_t pc = 0, eax = 0;
+            uc_engine *uc;
+            uc_hook hook;
+
+            memset(code, 0x90, sizeof(code));
+            memcpy(code, c->code, 2);
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            OK(uc_mem_write(uc, Code, code, sizeof(code)));
+            OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+            OK(uc_mem_write(uc, Data, &word, sizeof(word)));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &edi));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &esi));
+            if (c->block_hook) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, obs_step_block, &p, 1, 0));
+            } else {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, obs_step_code, &p, 1, 0));
+            }
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, obs_step_read, &p, Data,
+                           Data + Page - 1));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_UNMAPPED, obs_step_unmapped, &p,
+                           1, 0));
+            uc_assert_err(c->err, uc_emu_start(uc, Code, Code + 0x100, 0, 1));
+            OK(uc_reg_read(uc, p.wide ? UC_X86_REG_RIP : UC_X86_REG_EIP, &pc));
+            OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+            if (!p.wide) {
+                pc = (uint32_t)pc;
+            }
+            TEST_CHECK(pc == Code + c->pc && (uint32_t)eax == c->eax &&
+                       p.code == c->code_calls && p.block == c->block_calls &&
+                       p.reads == c->reads);
+            TEST_MSG("mode %u %s: pc %llx eax %x code %u block %u reads %u",
+                     m, c->name, (unsigned long long)pc, (unsigned)eax,
+                     p.code, p.block, p.reads);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 static void test_exit_page_boundary(void)
 {
     /* JMP to the next page, where the first run must not fetch anything.
@@ -1602,6 +1753,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"cached_trace_changes", test_cached_trace_changes},
              {"traced_slices", test_traced_slices},
              {"observed_repeats", test_observed_repeats},
+             {"observed_steps", test_observed_steps},
              {"cached_opcode_changes", test_cached_opcode_changes},
              {"page_tail_and_fault", test_page_tail_and_fault},
              {"warm_loop", test_warm_loop},
