@@ -549,6 +549,98 @@ static void test_descending_bounds(void)
     }
 }
 
+/* Compare pointer increments and unrolled indexes with ordinary TCG.
+ * Start just before a page boundary, with the last pair split across it.
+ * Only the second engine has a block observer. */
+static void strided_loop(bool wide, bool indexed)
+{
+    const uint8_t pointer32[] = {
+        0x03, 0x07,             /* add eax,[edi] */
+        0x83, 0xc7, 4,          /* add edi,4 */
+        0x89, 0x47, 0xfc,       /* mov [edi-4],eax */
+        0x39, 0xf9, 0x75, 0xf4, /* cmp ecx,edi / jne */
+    };
+    const uint8_t pointer64[] = {
+        0x03, 0x07, 0x48, 0x83, 0xc7, 4, 0x89, 0x47, 0xfc,
+        0x48, 0x39, 0xf9, 0x75, 0xf2,
+    };
+    const uint8_t pair[] = {
+        0x03, 0x04, 0x9f, 0x89, 0x04, 0x9f,       /* add/store [edi+ebx*4] */
+        0x03, 0x44, 0x9f, 4, 0x89, 0x44, 0x9f, 4, /* next dword */
+        0x83, 0xc3, 2, 0x39, 0xcb, 0x75, 0xeb,    /* add ebx,2 / cmp / jne */
+    };
+    const uint8_t *code = indexed ? pair : wide ? pointer64 : pointer32;
+    unsigned n = indexed ? sizeof(pair) : wide ? sizeof(pointer64)
+                                              : sizeof(pointer32);
+    const int regs[] = {
+        wide ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+        wide ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+        wide ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+        wide ? UC_X86_REG_RDI : UC_X86_REG_EDI,
+        wide ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+        UC_X86_REG_EFLAGS,
+    };
+    uc_engine *engines[2];
+    uc_hook hook;
+    const uint32_t base = Data + Page - 108;
+    uint32_t input[128], result[2][128];
+    for (unsigned r = 0; r < 2; ++r) {
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &engines[r]));
+        OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(engines[r], Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(engines[r], Code, code, n));
+    }
+    OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL,
+                   Data, Data));
+    const size_t budgets[] = {0, 1, 34, 35, 36, 64, 101, 240, SIZE_MAX, 0, 0, 0};
+    uint32_t state = 17;
+    for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
+        bool protect = i == 9;
+        uint32_t bound = indexed ? 128 : base + sizeof(input);
+        /* An unreachable bound must still stop at the exact budget. */
+        if (i == 7)
+            --bound;
+        uint32_t end = i == 10 ? Code + (indexed ? 3 : 2) : Code + n;
+        for (unsigned k = 0; k < sizeof(input) / sizeof(input[0]); ++k)
+            input[k] = next_value(&state);
+        for (unsigned r = 0; r < 2; ++r) {
+            uc_engine *uc = engines[r];
+            uint32_t init = 1, zero = 0;
+            OK(uc_mem_write(uc, base, input, sizeof(input)));
+            if (protect)
+                OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ));
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &init));
+            OK(uc_reg_write(uc, UC_X86_REG_EBX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &bound));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &base));
+            uc_err expected = protect ? UC_ERR_WRITE_PROT : UC_ERR_OK;
+            uc_assert_err(expected, uc_emu_start(uc, Code, end, 0, budgets[i]));
+            OK(uc_mem_read(uc, base, result[r], sizeof(input)));
+            if (protect)
+                OK(uc_mem_protect(uc, Data + Page, Page,
+                                  UC_PROT_READ | UC_PROT_WRITE));
+        }
+        TEST_CHECK(!memcmp(result[0], result[1], sizeof(input)));
+        for (unsigned k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {
+            bool full = wide && regs[k] != UC_X86_REG_EFLAGS;
+            TEST_CHECK(read_reg(engines[0], regs[k], full) ==
+                       read_reg(engines[1], regs[k], full));
+            TEST_MSG("wide=%d indexed=%d run=%u reg=%d", wide, indexed, i,
+                     regs[k]);
+        }
+    }
+    OK(uc_close(engines[0]));
+    OK(uc_close(engines[1]));
+}
+
+static void test_strided_loops(void)
+{
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        strided_loop(mode, false);
+        strided_loop(mode, true);
+    }
+}
+
 static void test_ascending_fault(void)
 {
     /* mov eax,[edi+ebx*4] / add edx,eax / inc ebx / cmp ebx,ecx / jnz */
@@ -2880,6 +2972,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"loops64", test_loops64},
              {"ascending_loops", test_ascending_loops},
              {"descending_bounds", test_descending_bounds},
+             {"strided_loops", test_strided_loops},
              {"ascending_fault", test_ascending_fault},
              {"ascending_stops", test_ascending_stops},
              {"loop_stops", test_loop_stops},
