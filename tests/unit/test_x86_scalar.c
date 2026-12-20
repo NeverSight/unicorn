@@ -264,9 +264,12 @@ static void differential(bool wide, bool loop, bool traced)
                 OK(uc_ctl_exits_disable(cpu[i]));
             }
             if (short_run) {
-                /* Resident decode, then byte-validated reuse. */
-                OK(uc_emu_start(cpu[i], start, start + n, 0, 0));
-                OK(uc_emu_start(cpu[i], start, start + n, 0, 0));
+                /* Compare cold, decoded and repeatedly reused prefixes. */
+                unsigned repeat = traced ? 2 : 24;
+                for (unsigned j = 0; j < repeat; ++j) {
+                    size_t budget = !traced && (j & 1) ? length : 0;
+                    OK(uc_emu_start(cpu[i], start, start + n, 0, budget));
+                }
             }
         }
         if (traced) {
@@ -1406,6 +1409,61 @@ static uint32_t read_word(uc_engine *uc, uint64_t addr)
     uint32_t value;
     OK(uc_mem_read(uc, addr, &value, sizeof(value)));
     return LEINT32(value);
+}
+
+/* Change operands, code bytes and RAM mappings after repeated calls. A
+ * cached decode must not retain an address or bypass a changed permission. */
+static void test_hot_short(void)
+{
+    /* mov eax,[edi] / add eax,edx / xor eax,imm / mov [edi],eax /
+     * add edx,edx. The last instruction reads its own destination. */
+    uint8_t code[] = {0x8b, 7, 1, 0xd0, 0x83, 0xf0, 7, 0x89, 7, 1, 0xd2};
+    uint64_t start = Code + Page - sizeof(code);
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            if (pass == 1) {
+                OK(uc_ctl_flush_tb(uc));
+                OK(uc_mem_unmap(uc, Data, Page));
+                OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+            } else if (pass == 2) {
+                code[6] = 53;
+                OK(uc_mem_write(uc, start + 6, code + 6, 1));
+            }
+            for (unsigned j = 0; j < 32; ++j) {
+                uint32_t ptr = Data + (j & 1) * Page + 3;
+                uint32_t data = 0x80000000u + j, word = LEINT32(data);
+                uint32_t d = UINT32_C(0x63275231) * (j + pass);
+                uint32_t result = (data + d) ^ code[6];
+                uint64_t end = j & 1 ? start + sizeof(code) : 0;
+                size_t limit = j & 1 ? 0 : 5;
+                OK(uc_mem_write(uc, ptr, &word, sizeof(word)));
+                OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+                OK(uc_reg_write(uc, UC_X86_REG_EDX, &d));
+                OK(uc_emu_start(uc, start, end, 0, limit));
+                TEST_CHECK(read_word(uc, ptr) == result);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == result);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == d + d);
+                TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 1) ==
+                           d >> 31);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                           start + sizeof(code));
+            }
+        }
+        OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ));
+        uint32_t d = read_reg(uc, UC_X86_REG_EDX, false);
+        uint32_t data = read_word(uc, Data + Page + 3);
+        uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(uc, start, 0, 0, 5));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == start + 7);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == ((data + d) ^ code[6]));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == d);
+        TEST_CHECK(read_word(uc, Data + Page + 3) == data);
+        OK(uc_close(uc));
+    }
 }
 
 /* The same address may be stopped by a different exit or budget on
@@ -2825,6 +2883,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"ascending_fault", test_ascending_fault},
              {"ascending_stops", test_ascending_stops},
              {"loop_stops", test_loop_stops},
+             {"hot_short", test_hot_short},
              {"short_limits", test_short_limits},
              {"dword_load", test_dword_load},
              {"memory_alu", test_memory_alu},
