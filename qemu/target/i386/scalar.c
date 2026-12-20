@@ -1177,17 +1177,19 @@ static bool scalar_writes_register(const X86ScalarInsn *op)
 
 /* Validate the exact end boundary before execution. All memory accesses
  * must use one expression with its original base and index. */
-static bool scalar_prepare_short(X86ShortBlock *block, const uint8_t *code,
-                                 unsigned length, bool code64)
+static QEMU_NOINLINE bool
+scalar_prepare_short(X86ShortBlock *block, const uint8_t *code, bool code64,
+                     unsigned capacity, uint64_t span, unsigned limit)
 {
     unsigned offset = 0, count = 0, written = 0;
 
     block->length = 0;
     block->access = 0;
     block->first_live_flags = 0;
-    while (offset < length && count < X86_SHORT_MAX_INSNS) {
+    unsigned max_count = limit ? limit : X86_SHORT_MAX_INSNS;
+    while (offset < capacity && count < max_count) {
         X86ScalarInsn *op = &block->ops[count++];
-        int size = x86_decode_scalar(code + offset, length - offset, code64, op);
+        int size = x86_decode_scalar(code + offset, capacity - offset, code64, op);
         if (size <= 0) {
             return false;
         }
@@ -1219,13 +1221,14 @@ static bool scalar_prepare_short(X86ShortBlock *block, const uint8_t *code,
         }
         offset += size;
     }
-    if (offset != length) {
+    /* A page or cache boundary alone cannot end the run. */
+    if (!count || (offset != span && count != limit)) {
         return false;
     }
-    memcpy(block->bytes, code, length);
+    memcpy(block->bytes, code, offset);
     block->code64 = code64;
     block->count = count;
-    block->length = length;
+    block->length = offset;
     return true;
 }
 
@@ -1242,18 +1245,41 @@ static inline bool scalar_bytes_equal(const uint8_t *a, const uint8_t *b,
 }
 
 static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
-                                       unsigned length, bool code64,
-                                       target_ulong until,
-                                       X86ShortBlock *block)
+                                       uint64_t pc, uint64_t until,
+                                       unsigned limit, bool code64)
 {
     CPUX86State *env = cpu->env_ptr;
+    uint64_t span = until - pc;
 
-    if (block->length != length || block->code64 != code64 ||
+    /* Fold page numbers and aligned offsets into the slot. Only an
+     * exact byte match in the current code mode authorizes a hit. */
+    uint32_t addr = pc;
+    uint32_t key = addr ^ (addr >> X86_SHORT_CACHE_BITS) ^
+                   (addr >> (TARGET_PAGE_BITS / 2)) ^
+                   (addr >> TARGET_PAGE_BITS);
+    X86ShortBlock *block =
+        &X86_CPU(cpu)->short_blocks[key & (X86_SHORT_CACHE_SIZE - 1)];
+
+    unsigned length = block->length;
+    unsigned capacity = span;
+    bool match = length == span;
+    if (limit) {
+        /* Explicit exits and instruction limits can change independently.
+         * Stop at whichever is reached first, never just at the page end. */
+        unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
+        uint64_t last = code64 ? UINT64_MAX : UINT32_MAX;
+        capacity = MIN(MIN(available, X86_SHORT_MAX_BYTES), MIN(span, last - pc));
+        match = length && length <= capacity && block->count <= limit &&
+                (match || block->count == limit);
+    }
+    if (!match || block->code64 != code64 ||
         !scalar_bytes_equal(block->bytes, code, length)) {
-        if (!scalar_prepare_short(block, code, length, code64)) {
+        if (!scalar_prepare_short(block, code, code64, capacity, span, limit)) {
             return false;
         }
+        length = block->length;
     }
+    until = pc + length;
     void *resident = NULL;
     if (block->access) {
         const X86ScalarInsn *mem = &block->ops[block->memory_index];
@@ -1286,14 +1312,18 @@ static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
         }
     }
     env->eip = until;
+    if (limit) {
+        cpu->uc->emu_counter = block->count;
+    }
     return true;
 }
 
 /* Outside cpu_exec there is no exception target. Only exact, already
  * resident TLB hits are allowed. All misses, faults and retries use the
  * normal run loop, including instruction fetches spanning two pages. */
-bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, bool step)
+bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, size_t count)
 {
+    bool step = count == 1;
     CPUState *cpu = uc->cpu;
     CPUX86State *env = cpu->env_ptr;
     bool code64 = (env->hflags & HF_CS64_MASK) != 0;
@@ -1304,15 +1334,15 @@ bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, bool step)
     target_ulong next;
     int size;
 
-    if (!step && (until <= pc || until - pc > X86_SHORT_MAX_BYTES ||
-                  until - pc > available || (!code64 && until > UINT32_MAX))) {
+    if (!count && (until <= pc || until - pc > X86_SHORT_MAX_BYTES ||
+                   until - pc > available || (!code64 && until > UINT32_MAX))) {
         return false;
     }
     bool flat = scalar_flat_memory(cpu, env);
     if (cpu->stopped || cpu->halted || cpu->interrupt_request ||
         cpu->exit_request || cpu->cflags_next_tb != -1 || uc->stop_request ||
         uc->exit_request || !scalar_cpu_mode(cpu, env, code64) ||
-        (!step && !flat)) {
+        (!step && (!flat || count > X86_SHORT_MAX_INSNS))) {
         return false;
     }
     if (pc == until) {
@@ -1324,15 +1354,7 @@ bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, bool step)
         return false;
     }
     if (!step) {
-        /* Fold page numbers and aligned offsets into the slot. Only an
-         * exact byte match in the current code mode authorizes a hit. */
-        uint32_t addr = pc;
-        uint32_t key = addr ^ (addr >> X86_SHORT_CACHE_BITS) ^
-                       (addr >> (TARGET_PAGE_BITS / 2)) ^
-                       (addr >> TARGET_PAGE_BITS);
-        X86ShortBlock *block =
-            &X86_CPU(cpu)->short_blocks[key & (X86_SHORT_CACHE_SIZE - 1)];
-        return scalar_short(cpu, code, until - pc, code64, until, block);
+        return scalar_short(cpu, code, pc, until, count, code64);
     }
     insn = scalar_decode_step(cpu, pc, code, available, code64, &decoded, &size);
     if (!insn || (unlikely(!flat) && !scalar_register_op(insn))) {

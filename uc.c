@@ -1356,12 +1356,12 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 
 #ifdef UNICORN_HAS_X86
     bool resident = false;
-    if (count <= 1 && !timeout && x86_block_budget(uc) &&
+    if (!timeout && x86_block_budget(uc) &&
         !uc->use_exits && !uc->snapshot_level && !uc->count_hook &&
         !uc->mapped_mmio_count) {
         uint64_t pc = uc->mode == UC_MODE_32 ? READ_DWORD(begin) : begin;
         if (!uc->active_hook_entries) {
-            resident = x86_resident_scalar(uc, pc, until, count == 1);
+            resident = x86_resident_scalar(uc, pc, until, count);
             if (resident) {
                 uc->emu_count = count;
                 uc->exits[0] = until;
