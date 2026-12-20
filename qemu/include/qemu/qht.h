@@ -1,4 +1,5 @@
 /*
+ * Modified by NeverD contributors, 2026-12-19: size the initial block cache on demand.
  * Copyright (C) 2016, Emilio G. Cota <cota@braap.org>
  *
  * License: GNU GPL, version 2 or later.
@@ -18,6 +19,7 @@ typedef bool (*qht_cmp_func_t)(struct uc_struct *uc, const void *a, const void *
 struct qht {
     struct qht_map *map;
     qht_cmp_func_t cmp;
+    size_t min_grow_buckets;
     unsigned int mode;
 };
 
@@ -54,11 +56,12 @@ typedef bool (*qht_iter_bool_func_t)(void *p, uint32_t h, void *up);
  * qht_init - Initialize a QHT
  * @ht: QHT to be initialized
  * @cmp: default comparison function. Cannot be NULL.
- * @n_elems: number of entries the hash table should be optimized for.
+ * @n_elems: initial capacity in entries.
+ * @min_grow: capacity in entries to provision on the first automatic growth.
  * @mode: bitmask with OR'ed QHT_MODE_*
  */
 void qht_init(struct qht *ht, qht_cmp_func_t cmp, size_t n_elems,
-              unsigned int mode);
+              size_t min_grow, unsigned int mode);
 
 /**
  * qht_destroy - destroy a previously initialized QHT

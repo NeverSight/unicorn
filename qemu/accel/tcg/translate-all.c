@@ -1150,7 +1150,8 @@ static void tb_htable_init(struct uc_struct *uc)
 {
     unsigned int mode = QHT_MODE_AUTO_RESIZE;
 
-    qht_init(&uc->tcg_ctx->tb_ctx.htable, tb_cmp, CODE_GEN_HTABLE_SIZE, mode);
+    qht_init(&uc->tcg_ctx->tb_ctx.htable, tb_cmp, CODE_GEN_HTABLE_INITIAL,
+             CODE_GEN_HTABLE_SIZE, mode);
 }
 
 
@@ -1478,7 +1479,8 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
     cpu_tb_jmp_cache_clear(cpu);
 #endif
 
-    qht_reset_size(cpu->uc, &cpu->uc->tcg_ctx->tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
+    qht_reset_size(cpu->uc, &cpu->uc->tcg_ctx->tb_ctx.htable,
+                   CODE_GEN_HTABLE_INITIAL);
     page_flush_tb(cpu->uc);
 
     tcg_region_reset_all(cpu->uc->tcg_ctx);
