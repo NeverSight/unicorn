@@ -3247,6 +3247,92 @@ static void test_indirect_paging(void)
     OK(uc_close(uc));
 }
 
+static bool map_indirect_target(uc_engine *uc, uint64_t addr, uc_mem_type type,
+                                uc_tlb_entry *entry, void *opaque)
+{
+    entry->paddr = addr == Data ? *(uint64_t *)opaque : addr;
+    entry->perms = UC_PROT_ALL;
+    return true;
+}
+
+/* Warm both sources, then retire only the destination. Keep the same
+ * until address so that exit changes cannot cover a stale page link. */
+static void test_indirect_cross_page(void)
+{
+    const uint8_t source[] = {0xff, 0xc0, 0xff, 0xe3};
+    uint8_t target[] = {0x83, 0xc0, 1, 0xeb, 0};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint64_t alt = Data + Page;
+        int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, alt, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, source, sizeof(source)));
+        OK(uc_mem_write(uc, Code + 32, source, sizeof(source)));
+        target[2] = 17;
+        OK(uc_mem_write(uc, alt, target, sizeof(target)));
+        set_indirect_target(uc, m, Data);
+
+        for (unsigned pass = 0; pass < 8; ++pass) {
+            target[2] = pass + 1;
+            OK(uc_mem_write(uc, Data, target, sizeof(target)));
+            for (unsigned i = 0; i < 6; ++i) {
+                uint32_t zero = 0;
+                OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+                OK(uc_emu_start(uc, Code + 32 * (i & 1), Data + 5, 0, 0));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == pass + 2);
+                TEST_CHECK(read_reg(uc, ip, m) == Data + 5);
+            }
+            switch (pass) {
+            case 0:
+                OK(uc_ctl_remove_cache(uc, Data, Data + Page - 1));
+                break;
+            case 1:
+                OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ));
+                uc_assert_err(UC_ERR_FETCH_PROT,
+                              uc_emu_start(uc, Code, Data + 5, 0, 0));
+                TEST_CHECK(read_reg(uc, ip, m) == Data);
+                OK(uc_mem_protect(uc, Data, Page, UC_PROT_ALL));
+                break;
+            case 2:
+                OK(uc_mem_unmap(uc, Data, Page));
+                uc_assert_err(UC_ERR_FETCH_UNMAPPED,
+                              uc_emu_start(uc, Code + 32, Data + 5, 0, 0));
+                TEST_CHECK(read_reg(uc, ip, m) == Data);
+                OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+                break;
+            case 3:
+                OK(uc_ctl_flush_tlb(uc));
+                break;
+            case 4:
+                OK(uc_ctl_flush_tb(uc));
+                break;
+            case 5:
+                OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, map_indirect_target,
+                               &alt, 1, 0));
+                OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+                OK(uc_ctl_flush_tlb(uc));
+                check_indirect_mapping(uc, 18);
+                OK(uc_ctl_tlb_mode(uc, UC_TLB_CPU));
+                OK(uc_ctl_flush_tlb(uc));
+                OK(uc_hook_del(uc, hook));
+                break;
+            case 6:
+                OK(uc_emu_start(uc, Code, Data, 0, 0));
+                TEST_CHECK(read_reg(uc, ip, m) == Data);
+                break;
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
 /* A warm indirect exit must still use the live register, including
  * when the low address bits match and when the first target is replaced. */
 static void test_indirect_targets(void)
@@ -4057,6 +4143,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"leaf_call_guards", test_leaf_call_guards},
              {"indirect_targets", test_indirect_targets},
              {"indirect_paging", test_indirect_paging},
+             {"indirect_cross_page", test_indirect_cross_page},
              {"forward_countdown", test_forward_countdown},
              {"forward_countdown_fault", test_forward_countdown_fault},
              {"countdown_sums", test_countdown_sums},
