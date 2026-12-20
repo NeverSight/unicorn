@@ -905,7 +905,6 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
     if (qemu_mprotect_rwx(buf, size)) {
         abort();
     }
-    qemu_madvise(buf, size, QEMU_MADV_HUGEPAGE);
 
     return buf;
 }
@@ -1112,9 +1111,6 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
     }
 #endif
 
-    /* Request large pages for the buffer.  */
-    qemu_madvise(buf, size, QEMU_MADV_HUGEPAGE);
-
     return buf;
 }
 #endif /* USE_STATIC_CODE_GEN_BUFFER, WIN32, POSIX */
@@ -1123,6 +1119,9 @@ static inline void code_gen_alloc(struct uc_struct *uc, size_t tb_size)
 {
     TCGContext *tcg_ctx = uc->tcg_ctx;
     tcg_ctx->code_gen_buffer_size = size_code_gen_buffer(tb_size);
+    /* Leave page size to the host. Explicitly requesting transparent
+     * huge pages can stall a checked step on synchronous compaction when
+     * code generation first touches a new part of the buffer. */
     tcg_ctx->code_gen_buffer = alloc_code_gen_buffer(uc);
     tcg_ctx->initial_buffer = tcg_ctx->code_gen_buffer;
     tcg_ctx->initial_buffer_size = tcg_ctx->code_gen_buffer_size;
