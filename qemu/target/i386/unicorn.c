@@ -898,20 +898,6 @@ uc_err x86_read_reg(struct uc_struct *uc, unsigned regid, void *value)
     return x86_read_value(uc->cpu->env_ptr, uc->mode, regid, value, NULL);
 }
 
-uc_err x86_read_batch(struct uc_struct *uc, const int *regs,
-                      void *const *vals, int count)
-{
-    CPUX86State *env = uc->cpu->env_ptr;
-    int mode = uc->mode;
-    for (int i = 0; i < count; ++i) {
-        uc_err err = x86_read_value(env, mode, regs[i], vals[i], NULL);
-        if (err) {
-            return err;
-        }
-    }
-    return UC_ERR_OK;
-}
-
 static QEMU_NOINLINE uc_err
 x86_write_special(CPUX86State *env, int mode, unsigned regid,
                   const void *value, size_t *size, int *setpc)
@@ -1482,19 +1468,84 @@ uc_err x86_write_reg(struct uc_struct *uc, unsigned regid, const void *value,
                            setpc);
 }
 
-uc_err x86_write_batch(struct uc_struct *uc, const int *regs,
-                       void *const *vals, int count, int *setpc)
+#ifdef TARGET_X86_64
+/* Fully overwritten register views common in long-mode state transfers.
+ * High vector registers also update XSTATE_BV and take the general path. */
+static inline QEMU_ALWAYS_INLINE bool
+x86_batch_field(CPUX86State *env, unsigned id, void *value, bool write)
 {
-    CPUX86State *env = uc->cpu->env_ptr;
-    int mode = uc->mode;
+    const X86GprView *view = gpr_view(UC_MODE_64, id);
+    if (view && view->bytes == sizeof(uint64_t)) {
+        if (write) {
+            env->regs[view->index] = ldq_he_p(value);
+        } else {
+            stq_he_p(value, env->regs[view->index]);
+        }
+        return true;
+    }
+    unsigned index = id - UC_X86_REG_XMM0;
+    if (index <= UC_X86_REG_XMM15 - UC_X86_REG_XMM0) {
+        if (write) {
+            write_vector(&env->xmm_regs[index], value, 2);
+        } else {
+            read_vector(&env->xmm_regs[index], value, 2);
+        }
+        return true;
+    }
+    if (id - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
+        void *fp = &env->fpregs[id - UC_X86_REG_FP0].d;
+        if (write) {
+            memcpy(fp, value, X86_FP_BYTES);
+        } else {
+            memcpy(value, fp, X86_FP_BYTES);
+        }
+        return true;
+    }
+    return false;
+}
+#endif
+
+/* Specialize long-mode batches once. Keep register accesses in order:
+ * buffers can overlap, and a later register may alias an earlier one. */
+static inline QEMU_ALWAYS_INLINE uc_err
+x86_batch(CPUX86State *env, int mode, const int *regs, void *const *vals,
+          int count, bool write, int *setpc)
+{
     for (int i = 0; i < count; ++i) {
-        uc_err err = x86_write_value(env, mode, regs[i], vals[i], NULL,
-                                     setpc);
+#ifdef TARGET_X86_64
+        if (mode == UC_MODE_64 &&
+            x86_batch_field(env, regs[i], vals[i], write)) {
+            continue;
+        }
+#endif
+        uc_err err = write ? x86_write_value(env, mode, regs[i], vals[i],
+                                             NULL, setpc)
+                           : x86_read_value(env, mode, regs[i], vals[i], NULL);
         if (err) {
             return err;
         }
     }
     return UC_ERR_OK;
+}
+
+uc_err x86_read_batch(struct uc_struct *uc, const int *regs,
+                      void *const *vals, int count)
+{
+    CPUX86State *env = uc->cpu->env_ptr;
+    if (uc->mode == UC_MODE_64) {
+        return x86_batch(env, UC_MODE_64, regs, vals, count, false, NULL);
+    }
+    return x86_batch(env, uc->mode, regs, vals, count, false, NULL);
+}
+
+uc_err x86_write_batch(struct uc_struct *uc, const int *regs,
+                       void *const *vals, int count, int *setpc)
+{
+    CPUX86State *env = uc->cpu->env_ptr;
+    if (uc->mode == UC_MODE_64) {
+        return x86_batch(env, UC_MODE_64, regs, vals, count, true, setpc);
+    }
+    return x86_batch(env, uc->mode, regs, vals, count, true, setpc);
 }
 
 static bool x86_stop_interrupt(struct uc_struct *uc, int intno)

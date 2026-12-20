@@ -1174,6 +1174,56 @@ static void test_fp_views(void)
     }
 }
 
+/* Repeated IDs and overlapping views must behave like sequential calls,
+ * including at odd addresses and across the low/high XMM boundary. */
+static void test_batch_order(void)
+{
+    const int ids[] = {
+        UC_X86_REG_EAX, UC_X86_REG_AX, UC_X86_REG_AH, UC_X86_REG_XMM7,
+        UC_X86_REG_FP3, UC_X86_REG_YMM0, UC_X86_REG_XMM0, UC_X86_REG_FP7,
+        UC_X86_REG_XMM1, UC_X86_REG_FP3, UC_X86_REG_XMM2, UC_X86_REG_FP0,
+        UC_X86_REG_RAX, UC_X86_REG_R15, UC_X86_REG_R15D, UC_X86_REG_XMM15,
+        UC_X86_REG_ZMM16, UC_X86_REG_XMM16, UC_X86_REG_YMM31, UC_X86_REG_XMM31,
+        UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+    };
+    enum { count = sizeof(ids) / sizeof(ids[0]), bytes = 66 };
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    uint8_t data[count][bytes], expected[count][bytes], actual[count][bytes];
+    void *src[count], *dst[count];
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *one, *batch;
+        unsigned n = 0;
+        while (n < count &&
+               (modes[m] == UC_MODE_64 || ids[n] != UC_X86_REG_RAX)) {
+            ++n;
+        }
+        OK(uc_open(UC_ARCH_X86, modes[m], &one));
+        OK(uc_open(UC_ARCH_X86, modes[m], &batch));
+        for (unsigned i = 0; i < n; ++i) {
+            for (unsigned j = 0; j < bytes; ++j) {
+                data[i][j] = (uint8_t)(19 * i + 37 * j);
+            }
+            src[i] = data[i] + 1;
+            dst[i] = actual[i] + 1;
+            OK(uc_reg_write(one, ids[i], src[i]));
+        }
+        OK(uc_reg_write_batch(batch, ids, src, n));
+        memset(expected, 0xa5, sizeof(expected));
+        memset(actual, 0xa5, sizeof(actual));
+        for (unsigned i = 0; i < n; ++i) {
+            OK(uc_reg_read(one, ids[i], expected[i] + 1));
+            OK(uc_reg_read(batch, ids[i], dst[i]));
+        }
+        TEST_CHECK(!memcmp(expected, actual, sizeof(actual)));
+        memset(actual, 0xa5, sizeof(actual));
+        OK(uc_reg_read_batch(one, ids, dst, n));
+        TEST_CHECK(!memcmp(expected, actual, sizeof(actual)));
+        OK(uc_close(batch));
+        OK(uc_close(one));
+    }
+}
+
 /* Checked batches stop at the first small buffer. Unchecked transfers
  * must use the same register layout, including in saved contexts. */
 static void test_register_batches(void)
@@ -2569,6 +2619,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"vector_views", test_vector_views},
              {"packed_controls", test_packed_controls},
              {"fp_views", test_fp_views},
+             {"batch_order", test_batch_order},
              {"register_batches", test_register_batches},
              {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},
