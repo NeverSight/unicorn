@@ -2838,6 +2838,13 @@ static void test_condition_steps(void)
              * either successor. Each encoding sees all five input flags. */
             uint8_t code[] = {0x70 + cc, 6, 0x0f, 0x80 + cc, 0xf8,
                               0xff, 0xff, 0xff};
+            /* Follow both edges of a second, uncounted branch. Each
+             * successor sets a marker without changing arithmetic flags. */
+            uint8_t linked[] = {0x0f, 0x80 + cc, 7, 0, 0, 0,
+                                0xb8, 1, 0, 0, 0, 0xeb, 7,
+                                0xb8, 2, 0, 0, 0, 0xeb, 0};
+            uint64_t start = Code + 64, taken_pc = start + 13;
+            OK(uc_mem_write(uc, start, linked, sizeof(linked)));
             OK(uc_mem_write(uc, Code, code, sizeof(code)));
             for (unsigned f = 0; f < 32; ++f) {
                 bool c = f & 1, p = f & 2, z = f & 4, s = f & 8, o = f & 16;
@@ -2852,6 +2859,19 @@ static void test_condition_steps(void)
                 OK(uc_emu_start(uc, Code + 2, 0, 0, 1));
                 TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
                            Code + (taken ? 0 : 8));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EFLAGS, false) == flags);
+
+                if (f == 8) {
+                    OK(uc_ctl_remove_cache(uc, taken_pc, taken_pc + 7));
+                } else if (f == 16) {
+                    uint8_t marker = 3;
+                    OK(uc_mem_write(uc, taken_pc + 1, &marker, 1));
+                } else if (f == 24) {
+                    OK(uc_ctl_flush_tb(uc));
+                }
+                OK(uc_emu_start(uc, start, start + sizeof(linked), 0, 0));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                           (taken ? (f >= 16 ? 3 : 2) : 1));
                 TEST_CHECK(read_reg(uc, UC_X86_REG_EFLAGS, false) == flags);
             }
         }
