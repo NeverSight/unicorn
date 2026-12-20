@@ -69,6 +69,7 @@ typedef struct X86ScalarLoop {
     uint8_t condition; /* Back edge with the counter on the left. */
     bool reversed;     /* The guest CMP has the limit on the left. */
     const X86ScalarInsn *limit; /* CMP after an increasing counter, if any */
+    const X86ScalarInsn *bias; /* LEA of the actual compared value. */
     const X86ScalarInsn *memory;
     X86ScalarInsn stack; /* Lowest address of the complete leaf frame. */
     unsigned access;

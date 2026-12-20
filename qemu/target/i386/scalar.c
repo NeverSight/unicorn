@@ -1963,6 +1963,44 @@ static bool loop_select_op(const X86ScalarInsn *op)
            op->op != SC_TEST && op->op != SC_TEST_BYTE;
 }
 
+/* A compiler can compare a temporary (base + next counter) against
+ * the limit. Accept LEA with a displacement or LEA followed by ADD.
+ * Keep the temporary live for guest reads and the final lazy flags.
+ * Only the trip calculation uses limit - base in place of the limit. */
+static bool scalar_loop_bias(X86ScalarLoop *loop, X86ScalarInsn *lea,
+                             X86ScalarInsn *update)
+{
+    X86ScalarInsn *cmp = update + 1;
+    if (lea->op != SC_LEA || !lea->indexed || lea->scale ||
+        lea->wide != update->wide || lea->dst == update->dst ||
+        lea->dst != cmp->dst ||
+        (update->op == SC_ADD && !update->immediate)) {
+        return false;
+    }
+    if (lea->src == update->dst) {
+        lea->src = lea->index;
+        lea->index = update->dst;
+    }
+    if (lea->index != update->dst) {
+        return false;
+    }
+    target_ulong delta = lea->value;
+    if (lea + 1 != update) {
+        const X86ScalarInsn *add = lea + 1;
+        if (add + 1 != update || add->op != SC_ADD || !add->immediate ||
+            add->dst != lea->dst || add->wide != lea->wide) {
+            return false;
+        }
+        delta += add->value;
+    }
+    if (delta != (update->op == SC_INC ? 1 : update->value)) {
+        return false;
+    }
+    cmp->dst = update->dst;
+    loop->bias = lea;
+    return true;
+}
+
 /* A rotated loop ends in Jcc header / optional operations / JMP header.
  * Both paths must name exactly the same earlier latch. Decode it backwards
  * in layout only: read forward from that address to our entry, on this
@@ -2000,26 +2038,33 @@ static unsigned scalar_loop_rotated(X86ScalarLoop *loop, unsigned n,
     }
     loop->before = before;
     loop->joins |= 1u << n;
+    unsigned header = n;
     unsigned remaining = before;
-    for (unsigned i = 0; i < 3; ++i) {
+    while (remaining && n < X86_LOOP_MAX_INSNS) {
         int size = decode_loop_op(code - remaining, remaining, code64,
-                                  &loop->ops[n + i]);
+                                  &loop->ops[n]);
         if (size <= 0) {
             return 0;
         }
         remaining -= size;
+        ++n;
     }
-    X86ScalarInsn *update = &loop->ops[n];
+    if (remaining || n < header + 3) {
+        return 0;
+    }
+    X86ScalarInsn *update = &loop->ops[n - 3];
     X86ScalarInsn *exit = update + 2;
-    if (remaining || (update->op != SC_ADD && update->op != SC_INC) ||
+    if ((update->op != SC_ADD && update->op != SC_INC) ||
         update[1].op != SC_CMP || exit->op != SC_JCC ||
-        exit->condition != X86_CONDITION_E) {
+        exit->condition != X86_CONDITION_E ||
+        (n > header + 3 &&
+         !scalar_loop_bias(loop, &loop->ops[header], update))) {
         return 0;
     }
     /* Normalize JE exit / fall-through body to JNE body. */
     exit->condition = X86_CONDITION_NE;
     exit->value = -(target_ulong)loop->extent;
-    return n + 3;
+    return n;
 }
 
 /* Extend a forward Jcc to a same-page latch. A single register update
@@ -2299,6 +2344,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     }
     loop->extent = offset;
     loop->before = 0;
+    loop->bias = NULL;
     loop->select = 0;
     loop->joins = 0;
     loop->access = 0;
@@ -2510,6 +2556,9 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->reads_counter = loop->limit || (loop->used & (1u << counter->dst));
     loop->used |= 1u << counter->dst;
     if (call && (loop->used & (1u << R_ESP))) {
+        return false;
+    }
+    if (loop->bias && (loop->written & (1u << loop->bias->src))) {
         return false;
     }
     if (loop->limit && !loop->limit->immediate &&

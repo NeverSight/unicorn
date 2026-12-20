@@ -191,6 +191,19 @@ static void tcg_out_loop_limit(TCGContext *s, const X86ScalarInsn *limit,
     }
 }
 
+static void tcg_out_loop_distance(TCGContext *s, const X86ScalarLoop *loop,
+                                  TCGReg distance, TCGReg count)
+{
+    int w = loop->limit->wide ? P_REXW : 0;
+    tcg_out_loop_limit(s, loop->limit, distance);
+    if (loop->bias) {
+        tcg_out_modrm_offset(s, OPC_ARITH_GvEv | (ARITH_SUB << 3) | w,
+                             distance, TCG_AREG0,
+                             offsetof(CPUX86State, regs[loop->bias->src]));
+    }
+    tgen_arithr(s, w | ARITH_SUB, distance, count);
+}
+
 /* Form the guest address in the ABI argument registers before borrowing a
  * host pointer. The helper must decline on any non-resident or slow page. */
 static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
@@ -372,8 +385,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     TCGReg trips = count;
     if (loop.limit) {
         trips = TCG_REG_RAX;
-        tcg_out_loop_limit(s, loop.limit, trips);
-        tgen_arithr(s, w | ARITH_SUB, trips, count);
+        tcg_out_loop_distance(s, &loop, trips, count);
         /* Only JNZ can take a modular distance across the boundary.
          * SUB also gives the signed or unsigned comparison for free. */
         if (loop.stride_shift) {
@@ -471,8 +483,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         if (counted) {
             tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_EDX, TCG_REG_ESI);
         } else {
-            tcg_out_loop_limit(s, loop.limit, TCG_REG_RDX);
-            tgen_arithr(s, w | ARITH_SUB, TCG_REG_RDX, count);
+            tcg_out_loop_distance(s, &loop, TCG_REG_RDX, count);
             if (loop.stride_shift) {
                 tcg_out_shifti(s, w | SHIFT_SHR, TCG_REG_RDX,
                                loop.stride_shift);
@@ -618,6 +629,9 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     TCGReg cc_src = loop.reversed ? count : TCG_REG_RDX;
     TCGReg cc_dst = loop.reversed ? TCG_REG_RDX : count;
     if (loop.limit) {
+        if (loop.bias) {
+            cc_dst = regs[loop.bias->dst];
+        }
         tcg_out_loop_limit(s, loop.limit, TCG_REG_RDX);
         tgen_arithr(s, w | ARITH_SUB, cc_dst, cc_src);
     }
