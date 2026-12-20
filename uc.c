@@ -1127,8 +1127,8 @@ static bool cold_x86_trace(uc_engine *uc, uint64_t begin, uint64_t until)
  * exit lists, snapshots and MMIO. Make the same assignments start_vm makes
  * for this run and resume the CPU. Kept out of line: uc_emu_start is on
  * the single-step path, which is sensitive to its size. */
-static QEMU_NOINLINE bool x86_observed_repeat(uc_engine *uc, uint64_t begin,
-                                              uint64_t until, uint64_t pc)
+static QEMU_NOINLINE QEMU_ALIGNED(64) bool
+x86_observed_repeat(uc_engine *uc, uint64_t begin, uint64_t until, uint64_t pc)
 {
     if (uc->nested_level != 1 || uc->traced_begin != begin ||
         uc->exits[0] != until || uc->traced_runs < X86_TRACE_JIT_AFTER) {
@@ -1337,9 +1337,11 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
     return err ? err : take_run_error(uc);
 }
 
+/* Aligned like the x86 step entries it calls: a step is timed per call. */
 UNICORN_EXPORT
-uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
-                    uint64_t timeout, size_t count)
+QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
+                                     uint64_t until, uint64_t timeout,
+                                     size_t count)
 {
     if (unlikely(uc->nested_level)) {
         return start_nested(uc, begin, until, timeout, count);

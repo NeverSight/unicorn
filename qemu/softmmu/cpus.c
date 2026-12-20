@@ -89,7 +89,9 @@ static void cpu_handle_guest_debug(CPUState *cpu)
     cpu->stopped = true;
 }
 
-static int tcg_cpu_exec(struct uc_struct *uc)
+/* tcg_cpu_exec, resume_all_vcpus and x86_observed_run run once per
+ * observed run; keep their layout fixed against unrelated edits. */
+static QEMU_ALIGNED(64) int tcg_cpu_exec(struct uc_struct *uc)
 {
     int r;
     bool finish = false;
@@ -274,7 +276,7 @@ void x86_observed_resume(uc_engine *uc)
 }
 #endif
 
-void resume_all_vcpus(struct uc_struct* uc)
+QEMU_ALIGNED(64) void resume_all_vcpus(struct uc_struct* uc)
 {
     CPUState *cpu = uc->cpu;
 
@@ -310,7 +312,7 @@ void vm_start(struct uc_struct* uc)
 #ifdef TARGET_I386
 /* start_vm without its generic setup: the caller has set the exit and
  * the run flags. In 32-bit and 64-bit modes the PC is EIP or RIP. */
-void x86_observed_run(uc_engine *uc, uint64_t pc)
+QEMU_ALIGNED(64) void x86_observed_run(uc_engine *uc, uint64_t pc)
 {
     ((CPUX86State *)uc->cpu->env_ptr)->eip = pc;
     resume_all_vcpus(uc);

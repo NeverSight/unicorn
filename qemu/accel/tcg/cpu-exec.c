@@ -625,7 +625,8 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
 }
 
 /* main execution loop */
-int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+/* Entered once per run outside the scalar paths. */
+QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
 {
     CPUClass *cc = CPU_GET_CLASS(cpu);
     int ret;

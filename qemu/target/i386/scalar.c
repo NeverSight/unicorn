@@ -1283,8 +1283,11 @@ bool x86_take_observed_step(uc_engine *uc, const X86ObservedStep *step,
  * exception target; any other step returns when an observer stops it.
  * After either kind of exit, resume the ordinary loop with the original
  * fault or stop request, without reissuing callbacks for the instruction.
- * A register or branch step stays in this function. */
-bool x86_observed_step(uc_engine *uc, uint64_t pc, uint64_t until)
+ * A register or branch step stays in this function. Each step entry is
+ * aligned so that edits elsewhere cannot shift it within a cache line:
+ * one 32-byte shift of x86_resident_scalar cost 4% per step. */
+QEMU_ALIGNED(64) bool x86_observed_step(uc_engine *uc, uint64_t pc,
+                                        uint64_t until)
 {
     CPUState *cpu = uc->cpu;
     X86ObservedStep step;
@@ -1671,7 +1674,8 @@ static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
 /* Outside cpu_exec there is no exception target. Only exact, already
  * resident TLB hits are allowed. All misses, faults and retries use the
  * normal run loop, including instruction fetches spanning two pages. */
-bool x86_resident_scalar(uc_engine *uc, uint64_t pc, uint64_t until, size_t count)
+QEMU_ALIGNED(64) bool x86_resident_scalar(uc_engine *uc, uint64_t pc,
+                                          uint64_t until, size_t count)
 {
     bool step = count == 1;
     CPUState *cpu = uc->cpu;
