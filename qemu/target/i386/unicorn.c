@@ -35,10 +35,12 @@ static void x86_set_pc(struct uc_struct *uc, uint64_t address)
         ((CPUX86State *)uc->cpu->env_ptr)->eip = address;
 }
 
-/* Guarded register exits test this mirror instead of the engine. It must
- * change before generated code can run under different conditions: at
- * every execution entry and when a callback changes observers, nesting or
- * the exit list. Nonzero keeps every guarded exit on its normal path. */
+/* Guarded register exits test this mirror instead of the engine. Only
+ * translated blocks read it, and they run only inside cpu_exec, which
+ * republishes it at entry. A callback that changes observers, nesting or
+ * the exit list republishes it as well. Between runs it may keep the last
+ * run's state, which nothing reads. Nonzero keeps every guarded exit on
+ * its normal path. */
 static void x86_refresh_fast_guard(struct uc_struct *uc)
 {
     CPUNegativeOffsetState *neg;
@@ -1607,7 +1609,7 @@ static int x86_cpus_init(struct uc_struct *uc, const char *cpu_model)
     if (cpu == NULL) {
         return -1;
     }
-    /* The negative-offset state starts zeroed, which would read as safe. */
+    /* Start unsafe; the first execution entry republishes the mirror. */
     x86_refresh_fast_guard(uc);
 
     return 0;
