@@ -591,7 +591,13 @@ static void test_mem_read_and_write_large_memory_block(void)
     return;
 #endif 
 
-    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    /* Keep the original AArch64 coverage in multi-target builds. This
+     * test only uses the memory API, so also run it in x86-only builds. */
+    if (uc_arch_supported(UC_ARCH_ARM64)) {
+        TEST_ASSERT(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc) == UC_ERR_OK);
+    } else {
+        TEST_ASSERT(uc_open(UC_ARCH_X86, UC_MODE_64, &uc) == UC_ERR_OK);
+    }
     OK(uc_mem_map(uc, mem_addr, mem_size, UC_PROT_ALL));
 
     pmem = malloc(mem_size);
