@@ -1,5 +1,6 @@
 /*
  * os-posix-lib.c
+ * Modified by NeverD contributors, 2026-12-19: small RAM allocation alignment.
  *
  * Copyright (c) 2003-2008 Fabrice Bellard
  * Copyright (c) 2010 Red Hat, Inc.
@@ -128,7 +129,17 @@ void *qemu_anon_ram_alloc(struct uc_struct *uc, size_t size, uint64_t *alignment
     return ptr;
 #else
     size_t align = QEMU_VMALLOC_ALIGN;
-    void *ptr = qemu_ram_mmap(uc, size, align, false);
+    void *ptr;
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    /* A sub-hugepage allocation cannot use the large mapping. Host
+     * page alignment keeps the trailing guard without reserving and
+     * unmapping a large alignment gap on both sides of the allocation. */
+    if (size < align) {
+        align = uc->qemu_real_host_page_size;
+    }
+#endif
+    ptr = qemu_ram_mmap(uc, size, align, false);
 
     if (ptr == MAP_FAILED) {
         return NULL;
