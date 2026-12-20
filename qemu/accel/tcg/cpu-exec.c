@@ -244,6 +244,11 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
         goto out_unlock_next;
     }
 
+#ifdef TARGET_I386
+    if (n == 0) {
+        tb->x86_linked_pc = tb_next->pc;
+    }
+#endif
     /* patch the native jump address */
     tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
 

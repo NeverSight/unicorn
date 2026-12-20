@@ -352,6 +352,7 @@ struct TranslationBlock {
     uint16_t x86_loop_size;
     uint8_t x86_loop_icount; /* Guest instructions per budgeted iteration. */
     uint8_t x86_loop_before; /* Same-page header immediately before pc. */
+    target_ulong x86_linked_pc; /* Full virtual PC of exit zero's target. */
 #endif
 #define TB_JMP_RESET_OFFSET_INVALID 0xffff /* indicates no jump generated */
     uintptr_t jmp_target_arg[2];  /* target address or offset */

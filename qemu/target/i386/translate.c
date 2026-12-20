@@ -2990,6 +2990,51 @@ static void gen_jmp(DisasContext *s, target_ulong eip)
     gen_jmp_tb(s, eip, 0);
 }
 
+/* A near indirect branch often keeps the same target. Compare the
+ * actual full-width PC on every execution, and let the ordinary direct
+ * link machinery own patching and invalidation. An unlinked exit can
+ * learn a new same-page target. Other targets take the normal lookup. */
+static void gen_near_indirect(DisasContext *s)
+{
+    TCGContext *ctx = s->uc->tcg_ctx;
+    TranslationBlock *tb = s->base.tb;
+
+    gen_op_jmp_v(ctx, s->T0);
+    gen_bnd_jmp(s);
+    if (s->jmp_opt && !s->cs_base && !s->uc->active_hook_entries &&
+        !(s->flags & (HF_RF_MASK | HF_MPX_EN_MASK)) &&
+        !(tb_cflags(tb) & ~CF_CLUSTER_MASK)) {
+        TCGLabel *miss = gen_new_label(ctx);
+        TCGLabel *indirect = gen_new_label(ctx);
+        TCGv_ptr source;
+
+        gen_update_cc_op(s);
+        set_cc_op(s, CC_OP_DYNAMIC);
+        tb->x86_linked_pc = tb->pc;
+        source = tcg_const_ptr(ctx, tb);
+        tcg_gen_ld_tl(ctx, s->tmp0, source,
+                      offsetof(TranslationBlock, x86_linked_pc));
+        tcg_temp_free_ptr(ctx, source);
+        tcg_gen_brcond_tl(ctx, TCG_COND_NE, s->T0, s->tmp0, miss);
+        tcg_gen_goto_tb(ctx, 0);
+        tcg_gen_exit_tb(ctx, tb, 0);
+
+        gen_set_label(ctx, miss);
+        source = tcg_const_ptr(ctx, tb);
+        tcg_gen_ld_ptr(ctx, s->ptr0, source,
+                       offsetof(TranslationBlock, jmp_dest));
+        tcg_temp_free_ptr(ctx, source);
+        tcg_gen_brcondi_ptr(ctx, TCG_COND_NE, s->ptr0, 0, indirect);
+        tcg_gen_ld_tl(ctx, s->tmp0, ctx->cpu_env, offsetof(CPUX86State, eip));
+        tcg_gen_andi_tl(ctx, s->tmp0, s->tmp0, TARGET_PAGE_MASK);
+        tcg_gen_brcondi_tl(ctx, TCG_COND_NE, s->tmp0,
+                          tb->pc & TARGET_PAGE_MASK, indirect);
+        tcg_gen_exit_tb(ctx, tb, 0);
+        gen_set_label(ctx, indirect);
+    }
+    gen_jr(s, s->T0);
+}
+
 /* A leaf often returns to the fallthrough of the block that brought us
  * here. This is a translation-time hint only. Always load the real stack
  * word, commit the stack adjustment and compare the actual return PC.
@@ -18320,9 +18365,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             next_eip = s->pc - s->cs_base;
             tcg_gen_movi_tl(tcg_ctx, s->T1, next_eip);
             gen_push_v(s, s->T1);
-            gen_op_jmp_v(tcg_ctx, s->T0);
-            gen_bnd_jmp(s);
-            gen_jr(s, s->T0);
+            gen_near_indirect(s);
             break;
         case 3: /* lcall Ev */
             if (mod == 3) {
@@ -18350,9 +18393,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
             }
-            gen_op_jmp_v(tcg_ctx, s->T0);
-            gen_bnd_jmp(s);
-            gen_jr(s, s->T0);
+            gen_near_indirect(s);
             break;
         case 5: /* ljmp Ev */
             if (mod == 3) {
