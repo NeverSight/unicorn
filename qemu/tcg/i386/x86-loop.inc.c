@@ -355,6 +355,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     /* The accounting IMUL uses a signed byte, including CALL and RET. */
     QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS + 2 > INT8_MAX);
     tb->x86_loop_size = loop.extent;
+    tb->x86_loop_before = loop.before;
     tb->x86_loop_icount = counted ? loop.icount : 0;
     const X86ScalarInsn *latch = &loop.ops[loop.body];
     TCGReg count = regs[latch->dst];

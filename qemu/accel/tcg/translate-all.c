@@ -1228,10 +1228,12 @@ static gboolean invalidate_trace_tb(gpointer key, gpointer value, gpointer data)
     }
     /* A code observer may start inside the TB. Subtract in guest width
      * so the final byte of an interval cannot overflow the comparison. */
+    target_ulong first = tb->pc - tb_code_before(tb);
     if (hook->begin > hook->end ||
         (tb->pc >= hook->begin && tb->pc <= hook->end) ||
         ((hook->type & (UC_HOOK_CODE | UC_HOOK_TCG_OPCODE)) &&
-         (target_ulong)(hook->begin - tb->pc) < tb_code_span(tb))) {
+         (tb_covers_code(tb, hook->begin) ||
+          (first >= hook->begin && first <= hook->end)))) {
         tb_phys_invalidate(change->tcg, tb, -1);
     }
     return false;
@@ -1700,6 +1702,7 @@ static void build_page_bitmap(struct uc_struct *uc, PageDesc *p)
                it is not a problem */
             tb_start = tb->pc & ~TARGET_PAGE_MASK;
             tb_end = tb_start + tb_code_span(tb);
+            tb_start -= tb_code_before(tb);
             if (tb_end > TARGET_PAGE_SIZE) {
                 tb_end = TARGET_PAGE_SIZE;
              }
@@ -1887,6 +1890,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
 #ifdef TARGET_I386
     tb->x86_loop_size = 0;
     tb->x86_loop_icount = 0;
+    tb->x86_loop_before = 0;
 #endif
     tcg_func_start(tcg_ctx);
 
@@ -2049,6 +2053,7 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
                it is not a problem */
             tb_start = tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK);
             tb_end = tb_start + tb_code_span(tb);
+            tb_start -= tb_code_before(tb);
         } else {
             tb_start = tb->page_addr[1];
             tb_end = tb_start + ((tb->pc + tb_code_span(tb)) & ~TARGET_PAGE_MASK);

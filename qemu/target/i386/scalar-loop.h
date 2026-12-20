@@ -57,6 +57,7 @@ typedef struct X86ScalarLoop {
     unsigned select; /* index of a forward Jcc, or zero for a linear body */
     unsigned joins;  /* Branch targets for disjoint conditional regions. */
     unsigned extent;
+    unsigned before; /* An earlier same-page latch, for a rotated body. */
     unsigned icount;
     unsigned used;
     unsigned written;

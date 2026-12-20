@@ -122,6 +122,7 @@ typedef enum X86Seg {
 /* Four-bit conditions used by Jcc, CMOVcc and CMPccXADD. */
 #define X86_CONDITION_MASK 0xf
 #define X86_CONDITION_B 0x2
+#define X86_CONDITION_E 0x4
 #define X86_CONDITION_NE 0x5
 #define X86_CONDITION_A 0x7
 #define X86_CONDITION_L 0xc
@@ -144,7 +145,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
         return carry;
     case 0x3:
         return !carry;
-    case 0x4:
+    case X86_CONDITION_E:
         return zero;
     case X86_CONDITION_NE:
         return !zero;

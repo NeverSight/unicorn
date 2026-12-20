@@ -1598,7 +1598,7 @@ static bool x86_loop_allowed(CPUX86State *env, const TranslationBlock *tb)
            uc->active_hook_entries == data_hooks && !uc->mapped_mmio_count &&
            !uc->snapshot_level && !uc->stop_request &&
            !cpu->interrupt_request && !cpu_loop_exit_requested(cpu) &&
-           uc->exits[0] - tb->pc >= tb_code_span(tb) &&
+           !tb_covers_code(tb, uc->exits[0]) &&
            !((env->hflags ^ tb->flags) & HF_CS64_MASK) &&
            scalar_mode(cpu, env, (tb->flags & HF_CS64_MASK) != 0);
 }
@@ -1963,6 +1963,65 @@ static bool loop_select_op(const X86ScalarInsn *op)
            op->op != SC_TEST && op->op != SC_TEST_BYTE;
 }
 
+/* A rotated loop ends in Jcc header / optional operations / JMP header.
+ * Both paths must name exactly the same earlier latch. Decode it backwards
+ * in layout only: read forward from that address to our entry, on this
+ * executable page. Its fall-through keeps iterating. The ordinary TB
+ * handles the last iteration and the actual exit target. */
+static unsigned scalar_loop_rotated(X86ScalarLoop *loop, unsigned n,
+                                    const uint8_t *code, unsigned available,
+                                    bool code64)
+{
+    const X86ScalarInsn *branch = &loop->ops[n - 1];
+    target_ulong before = -branch->value - loop->extent;
+    if (!before || before > UINT8_MAX || before > TARGET_PAGE_SIZE - available ||
+        !loop_comparison(branch - 1)) {
+        return 0;
+    }
+    unsigned arm = n;
+    for (;;) {
+        if (n + 3 > X86_LOOP_MAX_INSNS || loop->extent >= available) {
+            return 0;
+        }
+        X86ScalarInsn *op = &loop->ops[n];
+        int size = decode_loop_op(code + loop->extent,
+                                  available - loop->extent, code64, op);
+        if (size <= 0 || op->op == SC_JCC) {
+            return 0;
+        }
+        loop->extent += size;
+        if (op->op == SC_JMP) {
+            if (n == arm || op->value + loop->extent + before != 0) {
+                return 0;
+            }
+            break;
+        }
+        ++n;
+    }
+    loop->before = before;
+    loop->joins |= 1u << n;
+    unsigned remaining = before;
+    for (unsigned i = 0; i < 3; ++i) {
+        int size = decode_loop_op(code - remaining, remaining, code64,
+                                  &loop->ops[n + i]);
+        if (size <= 0) {
+            return 0;
+        }
+        remaining -= size;
+    }
+    X86ScalarInsn *update = &loop->ops[n];
+    X86ScalarInsn *exit = update + 2;
+    if (remaining || (update->op != SC_ADD && update->op != SC_INC) ||
+        update[1].op != SC_CMP || exit->op != SC_JCC ||
+        exit->condition != X86_CONDITION_E) {
+        return 0;
+    }
+    /* Normalize JE exit / fall-through body to JNE body. */
+    exit->condition = X86_CONDITION_NE;
+    exit->value = -(target_ulong)loop->extent;
+    return n + 3;
+}
+
 /* Extend a forward Jcc to a same-page latch. A single register update
  * can use CMOV. For disjoint longer arms, require a local CMP at each
  * branch and record the exact instruction at which both paths rejoin.
@@ -1976,10 +2035,13 @@ static unsigned scalar_loop_tail(X86ScalarLoop *loop, unsigned n,
     const X86ScalarInsn *test = branch - 1;
 
     if (branch->op != SC_JCC || !branch->value ||
-        branch->value > available - loop->extent ||
         (!loop_comparison(test) && test->op != SC_TEST &&
          test->op != SC_TEST_BYTE)) {
         return n;
+    }
+    if (branch->value > available - loop->extent) {
+        return branch->value + loop->extent == 0 ? n :
+               scalar_loop_rotated(loop, n, code, available, code64);
     }
     unsigned target = loop->extent + branch->value;
     while (n < X86_LOOP_MAX_INSNS && loop->extent < available) {
@@ -2013,9 +2075,11 @@ static unsigned scalar_loop_tail(X86ScalarLoop *loop, unsigned n,
             }
             test = op - 1;
             if (loop->select || !loop_comparison(test) ||
-                (loop->joins & (1u << (n - 1))) ||
-                !op->value || op->value > available - loop->extent) {
+                (loop->joins & (1u << (n - 1))) || !op->value) {
                 return 0;
+            }
+            if (op->value > available - loop->extent) {
+                return scalar_loop_rotated(loop, n, code, available, code64);
             }
             pending = n - 1;
             target = loop->extent + op->value;
@@ -2234,6 +2298,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         return false;
     }
     loop->extent = offset;
+    loop->before = 0;
     loop->select = 0;
     loop->joins = 0;
     loop->access = 0;

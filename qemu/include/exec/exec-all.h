@@ -350,7 +350,8 @@ struct TranslationBlock {
     /* Extra source coverage for a guarded loop, in the same guest page.
      * Keep size/icount unchanged for callbacks and public TB queries. */
     uint16_t x86_loop_size;
-    uint16_t x86_loop_icount; /* Guest instructions per budgeted iteration. */
+    uint8_t x86_loop_icount; /* Guest instructions per budgeted iteration. */
+    uint8_t x86_loop_before; /* Same-page header immediately before pc. */
 #endif
 #define TB_JMP_RESET_OFFSET_INVALID 0xffff /* indicates no jump generated */
     uintptr_t jmp_target_arg[2];  /* target address or offset */
@@ -386,6 +387,16 @@ static inline uint32_t tb_cflags(const TranslationBlock *tb)
     return tb->cflags;
 }
 
+static inline unsigned tb_code_before(const TranslationBlock *tb)
+{
+#ifdef TARGET_I386
+    return tb->x86_loop_before;
+#else
+    return 0;
+#endif
+}
+
+/* Bytes at and after the public entry. Any earlier bytes stay on page 0. */
 static inline unsigned tb_code_span(const TranslationBlock *tb)
 {
 #ifdef TARGET_I386
@@ -394,6 +405,12 @@ static inline unsigned tb_code_span(const TranslationBlock *tb)
     }
 #endif
     return tb->size;
+}
+
+static inline bool tb_covers_code(const TranslationBlock *tb, target_ulong pc)
+{
+    unsigned before = tb_code_before(tb);
+    return pc - (tb->pc - before) < tb_code_span(tb) + before;
 }
 
 /* current cflags for hashing/comparison */
