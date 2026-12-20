@@ -3401,7 +3401,9 @@ struct dispatch_probe {
     unsigned hits;
     unsigned redirect_at; /* Redirect on this hit when nonzero. */
     bool wide;
+    bool once;            /* Delete the hook on its first hit. */
     uint64_t redirect;
+    uc_hook handle;
 };
 
 static void dispatch_probe_hit(uc_engine *uc, uint64_t pc, uint32_t size,
@@ -3410,6 +3412,10 @@ static void dispatch_probe_hit(uc_engine *uc, uint64_t pc, uint32_t size,
     struct dispatch_probe *probe = opaque;
     if (++probe->hits == probe->redirect_at) {
         set_indirect_target(uc, probe->wide, probe->redirect);
+    }
+    if (probe->once) {
+        probe->once = false;
+        OK(uc_hook_del(uc, probe->handle));
     }
 }
 
@@ -3577,6 +3583,21 @@ static void test_dispatch_slot_ring(void)
                 ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
                 check_ring(uc, m, RingEnd, ring_sum(RingLaps));
             }
+            /* An observer that deletes itself enables guarded exits in the
+             * middle of a run. Each later run must still see its own exit
+             * at a learned destination and at the skipped dispatcher. */
+            probe.hits = 0;
+            probe.once = true;
+            OK(uc_hook_add(uc, &probe.handle, UC_HOOK_CODE,
+                           dispatch_probe_hit, &probe, RingHeader,
+                           RingHeader));
+            ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+            TEST_CHECK(probe.hits == 1);
+            ring_start(uc, RingHeader, RingEnd, ring_site(2), 0);
+            check_ring(uc, m, ring_site(2), ring_sum(2));
+            ring_start(uc, RingLauncher, RingEnd, RingHeader, 0);
+            check_ring(uc, m, RingHeader, ring_sum(1));
 
             /* Dispatch through another register: no source may keep the
              * slot it learned through EBX. */
