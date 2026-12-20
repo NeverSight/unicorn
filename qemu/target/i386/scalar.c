@@ -650,6 +650,18 @@ scalar_mode(CPUState *cpu, CPUX86State *env, bool code64)
     return scalar_cpu_mode(cpu, env, code64) && scalar_flat_memory(cpu, env);
 }
 
+/* A cross-page direct edge must never hide a page walk, a translation
+ * callback or a fetch from a device. TLB invalidation detaches the edge. */
+bool x86_can_link_pages(CPUState *cpu)
+{
+    CPUX86State *env = cpu->env_ptr;
+    uc_engine *uc = cpu->uc;
+    return !uc->active_hook_entries && !uc->mapped_mmio_count &&
+           !uc->snapshot_level && !uc->use_exits && uc->nested_level <= 1 &&
+           x86_get_a20_mask(env) == -1 &&
+           scalar_mode(cpu, env, (env->hflags & HF_CS64_MASK) != 0);
+}
+
 /* Read a second page only when the first page ends mid-instruction.
  * Failed probes and unrecognized encodings fall back at the original PC. */
 static int scalar_cross_page(CPUX86State *env, target_ulong pc,

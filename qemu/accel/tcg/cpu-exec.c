@@ -223,10 +223,23 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
     }
 }
 
-static inline void tb_add_jump(TranslationBlock *tb, int n,
+static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
                                TranslationBlock *tb_next)
 {
     uintptr_t old;
+#ifdef TARGET_I386
+    bool cross = !n && tb->x86_register_jump &&
+                 ((tb->pc ^ tb_next->pc) & TARGET_PAGE_MASK);
+
+    /* A block can outlive the address space in which it was translated.
+     * Check again at installation. tb_find already excludes a destination
+     * that spans pages or implements a short budget tail. */
+    if (cross && (tb->page_addr[1] != -1 ||
+                  (tb_cflags(tb_next) & (CF_NOCACHE | CF_UC_EXIT)) ||
+                  !x86_can_link_pages(cpu))) {
+        return;
+    }
+#endif
 
     assert(n < ARRAY_SIZE(tb->jmp_list_next));
 
@@ -247,6 +260,12 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
 #ifdef TARGET_I386
     if (n == 0) {
         tb->x86_linked_pc = tb_next->pc;
+    }
+    if (cross && !tb_next->x86_page_target) {
+        TCGContext *s = cpu->uc->tcg_ctx;
+        tb_next->x86_page_next = s->x86_page_targets;
+        tb_next->x86_page_target = true;
+        s->x86_page_targets = tb_next;
     }
 #endif
     /* patch the native jump address */
@@ -324,7 +343,7 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
     /* See if we can patch the calling TB. */
     if (last_tb) {
         tb_exec_unlock(cpu->uc);
-        tb_add_jump(last_tb, tb_exit, tb);
+        tb_add_jump(cpu, last_tb, tb_exit, tb);
         tb_exec_lock(cpu->uc);
     }
 

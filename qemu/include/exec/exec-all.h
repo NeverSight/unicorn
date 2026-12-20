@@ -379,6 +379,8 @@ struct TranslationBlock {
     uint32_t hash;  // unicorn needs this hash to remove this TB from QHT cache
 #ifdef TARGET_I386
     bool x86_register_jump;
+    bool x86_page_target;
+    TranslationBlock *x86_page_next;
 #endif
 };
 
@@ -516,6 +518,9 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length);
 
 /* exec.c */
 void tb_flush_jmp_cache(CPUState *cpu, target_ulong addr);
+#ifdef TARGET_I386
+void x86_unlink_pages(CPUState *cpu);
+#endif
 
 MemoryRegionSection *
 address_space_translate_for_iotlb(CPUState *cpu, int asidx, hwaddr addr,

@@ -3012,8 +3012,8 @@ static void gen_jmp(DisasContext *s, target_ulong eip)
 
 /* A near indirect branch often keeps the same target. Compare the
  * actual full-width PC on every execution, and let the ordinary direct
- * link machinery own patching and invalidation. An unlinked exit can
- * learn a new same-page target. Other targets take the normal lookup. */
+ * link machinery own patching and invalidation. In flat memory a register
+ * jump can also learn a target on another page. */
 static void gen_near_indirect(DisasContext *s, bool register_jump)
 {
     TCGContext *ctx = s->uc->tcg_ctx;
@@ -3046,10 +3046,13 @@ static void gen_near_indirect(DisasContext *s, bool register_jump)
                        offsetof(TranslationBlock, jmp_dest));
         tcg_temp_free_ptr(ctx, source);
         tcg_gen_brcondi_ptr(ctx, TCG_COND_NE, s->ptr0, 0, indirect);
-        tcg_gen_ld_tl(ctx, s->tmp0, ctx->cpu_env, offsetof(CPUX86State, eip));
-        tcg_gen_andi_tl(ctx, s->tmp0, s->tmp0, TARGET_PAGE_MASK);
-        tcg_gen_brcondi_tl(ctx, TCG_COND_NE, s->tmp0,
-                          tb->pc & TARGET_PAGE_MASK, indirect);
+        if (!register_jump || !x86_can_link_pages(s->uc->cpu)) {
+            tcg_gen_ld_tl(ctx, s->tmp0, ctx->cpu_env,
+                          offsetof(CPUX86State, eip));
+            tcg_gen_andi_tl(ctx, s->tmp0, s->tmp0, TARGET_PAGE_MASK);
+            tcg_gen_brcondi_tl(ctx, TCG_COND_NE, s->tmp0,
+                              tb->pc & TARGET_PAGE_MASK, indirect);
+        }
         tcg_gen_exit_tb(ctx, tb, 0);
         gen_set_label(ctx, indirect);
     }

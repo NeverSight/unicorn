@@ -84,4 +84,5 @@ typedef struct X86ShortBlock {
 int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
                       X86ScalarInsn *insn);
 bool x86_run_scalar(CPUState *cpu);
+bool x86_can_link_pages(CPUState *cpu);
 #endif

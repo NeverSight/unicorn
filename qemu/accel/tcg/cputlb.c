@@ -321,6 +321,9 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
      * emitted. Only the TLB itself can contain entries at that point. */
     if (cpu->uc->tcg_ctx->code_gen_prologue) {
         cpu_tb_jmp_cache_clear(cpu);
+#ifdef TARGET_I386
+        x86_unlink_pages(cpu);
+#endif
     }
 
     if (to_clean == ALL_MMUIDX_BITS) {

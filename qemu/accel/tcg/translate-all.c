@@ -1516,6 +1516,9 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
                    CODE_GEN_HTABLE_INITIAL);
     page_flush_tb(cpu->uc);
 
+#ifdef TARGET_I386
+    cpu->uc->tcg_ctx->x86_page_targets = NULL;
+#endif
     tcg_region_reset_all(cpu->uc->tcg_ctx);
     /* XXX: flush processor icache at this point if cache flush is
        expensive */
@@ -1620,6 +1623,31 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
     }
     dest->jmp_list_head = (uintptr_t)NULL;
 }
+
+#ifdef TARGET_I386
+/* Only destinations of cross-page patches need a visit. An individually
+ * invalidated destination has no incoming edges but its storage remains
+ * valid until do_tb_flush discards the list and resets the code region. */
+void x86_unlink_pages(CPUState *cpu)
+{
+    TCGContext *s = cpu->uc->tcg_ctx;
+    TranslationBlock *dest = s->x86_page_targets;
+    bool locked;
+
+    if (!dest) {
+        return;
+    }
+    locked = tb_exec_is_locked(cpu->uc);
+    tb_exec_unlock(cpu->uc);
+    s->x86_page_targets = NULL;
+    do {
+        tb_jmp_unlink(dest);
+        dest->x86_page_target = false;
+        dest = dest->x86_page_next;
+    } while (dest);
+    tb_exec_change(cpu->uc, locked);
+}
+#endif
 
 /*
  * In user-mode, call with mmap_lock held.
@@ -1924,6 +1952,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tb->x86_loop_icount = 0;
     tb->x86_loop_before = 0;
     tb->x86_register_jump = false;
+    tb->x86_page_target = false;
 #endif
     tcg_func_start(tcg_ctx);
 
@@ -2350,6 +2379,9 @@ void tb_flush_jmp_cache(CPUState *cpu, target_ulong addr)
     struct uc_struct *uc = cpu->uc;
 #endif
 
+#ifdef TARGET_I386
+    x86_unlink_pages(cpu);
+#endif
     /* Discard jump cache entries for any tb which might potentially
        overlap the flushed page.  */
     tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
