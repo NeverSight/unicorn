@@ -310,6 +310,44 @@ static void test_split_ram_ranges(void)
     }
 }
 
+/* Exercise several groups of isolated host pages, including both
+ * possible lifetimes of a free slot: reuse and final release. */
+static void test_reuse_private_pages(void)
+{
+    enum { Page = 4096, Count = 193 };
+    const uint64_t base = 0x100000;
+    const uint8_t zeros[Page] = {0};
+    uint8_t bytes[Page];
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        for (unsigned j = 0; j < Count; ++j) {
+            unsigned i = j * 37 % Count;
+            uint64_t addr = base + i * 2 * Page;
+            if (pass == 0 || i % 3 != 0) {
+                OK(uc_mem_map(uc, addr, Page, UC_PROT_ALL));
+                OK(uc_mem_read(uc, addr, bytes, Page));
+                TEST_CHECK(!memcmp(bytes, zeros, Page));
+                memset(bytes, i + 1, sizeof(bytes));
+                OK(uc_mem_write(uc, addr, bytes, Page));
+            }
+        }
+        for (unsigned j = 0; j < Count; ++j) {
+            unsigned i = j * 73 % Count;
+            uint64_t addr = base + i * 2 * Page;
+            OK(uc_mem_read(uc, addr, bytes, Page));
+            TEST_CHECK(bytes[0] == i + 1 && bytes[Page - 1] == i + 1);
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_mem_read(uc, addr + Page, bytes, 1));
+            if (pass != 3 && i % 3 != 0) {
+                OK(uc_mem_unmap(uc, addr, Page));
+            }
+        }
+    }
+    OK(uc_close(uc));
+}
+
 static void test_map_at_the_end(void)
 {
     uc_engine *uc;
@@ -809,6 +847,7 @@ TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_splitting_mmio_unmap", test_splitting_mmio_unmap},
              {"test_mem_protect_map_ptr", test_mem_protect_map_ptr},
              {"test_map_at_the_end", test_map_at_the_end},
+             {"test_reuse_private_pages", test_reuse_private_pages},
              {"test_split_ram_ranges", test_split_ram_ranges},
              {"test_map_wrap", test_map_wrap},
              {"test_map_big_memory", test_map_big_memory},
