@@ -726,6 +726,40 @@ static uint8_t *string_ram(CPUX86State *env, target_ulong addr, size_t bytes,
     return (uint8_t *)memory_region_get_ram_ptr(mr) + offset;
 }
 
+static target_ulong string_element(const uint8_t *p, unsigned width)
+{
+    if (width == 1) {
+        return ldub_p(p);
+    }
+    if (width == 2) {
+        return lduw_le_p(p);
+    }
+    return scalar_load_word(p, width == 8);
+}
+
+/* Return the number of completed comparisons, including the one that
+ * stops the repetition. Both intervals are validated plain RAM. */
+static unsigned string_compare_count(const uint8_t *dst, const uint8_t *src,
+                                     target_ulong value, unsigned width,
+                                     unsigned count, bool backward, bool repz)
+{
+    if (!src && !repz && !backward && width == 1) {
+        const uint8_t *end = memchr(dst, (uint8_t)value, count);
+        return end ? (unsigned)(end - dst) + 1 : count;
+    }
+    if (src && repz && !memcmp(src, dst, count * width)) {
+        return count;
+    }
+    for (unsigned i = 0; i < count - 1; ++i) {
+        unsigned offset = (backward ? count - 1 - i : i) * width;
+        target_ulong lhs = src ? string_element(src + offset, width) : value;
+        if ((lhs == string_element(dst + offset, width)) != repz) {
+            return i + 1;
+        }
+    }
+    return count;
+}
+
 /* Only the ordinary address size and flat DS/ES are admitted. Counted
  * execution retains TCG's per-iteration instruction boundaries. */
 static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
@@ -738,7 +772,8 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
     bool backward = env->df < 0;
     int mmu = cpu_mmu_index(env, false);
     unsigned n = 1, width = 4;
-    bool copy;
+    bool repz = code[0] == 0xf3;
+    bool source = false, compare = false;
 
     if (available < 2 || env->segs[R_ES].base) {
         return 0;
@@ -749,21 +784,27 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
     if (n == available || pc > mask - (n + 1)) {
         return 0;
     }
-    switch (code[n++]) {
-    case 0xa4: /* MOVSB */
-        width = 1;
-        /* fall through */
-    case 0xa5:
-        copy = true;
+    uint8_t opcode = code[n++];
+    switch (opcode & ~1u) {
+    case 0xa4: /* MOVS */
+        source = true;
         break;
-    case 0xaa: /* STOSB */
-        width = 1;
+    case 0xaa: /* STOS */
+        break;
+    case 0xa6: /* CMPS */
+        source = true;
         /* fall through */
-    case 0xab:
-        copy = false;
+    case 0xae: /* SCAS */
+        compare = true;
         break;
     default:
         return 0;
+    }
+    if (!repz && !compare) {
+        return 0;
+    }
+    if (!(opcode & 1)) {
+        width = 1;
     }
 
     target_ulong total = left;
@@ -773,11 +814,12 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
         x86_get_a20_mask(env) == -1) {
         size_t bytes = left * width;
         size_t retreat = backward ? bytes - width : 0;
-        if (copy) {
+        if (source) {
             in = string_ram(env, env->regs[R_ESI] & mask, bytes, retreat, false);
         }
-        if (!copy || in) {
-            out = string_ram(env, env->regs[R_EDI] & mask, bytes, retreat, true);
+        if (!source || in) {
+            out = string_ram(env, env->regs[R_EDI] & mask, bytes, retreat,
+                             !compare);
         }
     }
 
@@ -797,12 +839,12 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
             count = MIN(left, TARGET_PAGE_SIZE / width);
             size_t offset = (backward ? left - count : total - left) * width;
             dst = out + offset;
-            if (copy) {
+            if (source) {
                 src = in + offset;
             }
         } else {
             count = string_page_count(di, width, backward);
-            if (copy) {
+            if (source) {
                 count = MIN(count, string_page_count(si, width, backward));
             }
             count = MIN(left, count);
@@ -810,35 +852,62 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
                 return 0;
             }
             unsigned adjust = backward ? (count - 1) * width : 0;
-            if (copy) {
+            if (source) {
                 src = tlb_vaddr_to_host(env, si, MMU_DATA_LOAD, mmu);
                 if (!src) {
                     return 0;
                 }
                 src -= adjust;
             }
-            dst = tlb_vaddr_to_host(env, di, MMU_DATA_STORE, mmu);
+            MMUAccessType access = compare ? MMU_DATA_LOAD : MMU_DATA_STORE;
+            dst = tlb_vaddr_to_host(env, di, access, mmu);
             if (!dst) {
                 return 0;
             }
             dst -= adjust;
         }
-        unsigned bytes = count * width;
-        uintptr_t start = (uintptr_t)dst;
-        if (start - (uintptr_t)page < TARGET_PAGE_SIZE ||
-            (uintptr_t)page - start < bytes) {
-            return 0; /* Keep writes to the executing page on the SMC path. */
-        }
-        target_ulong delta = backward ? -(target_ulong)bytes : bytes;
-        if (copy) {
-            string_copy(dst, src, width, bytes, backward);
-            env->regs[R_ESI] = (si + delta) & mask;
+        bool stop = false;
+        if (compare) {
+            /* Never consume the incoming ZF. Commit the last subtraction
+             * before any probe of the next page or return to TCG. */
+            target_ulong bits = UINT64_MAX >> (64 - width * 8);
+            target_ulong value = env->regs[R_EAX] & bits;
+            unsigned done = string_compare_count(dst, src, value, width, count,
+                                                 backward, repz);
+            unsigned offset = (backward ? count - done : done - 1) * width;
+            target_ulong lhs = src ? string_element(src + offset, width) : value;
+            target_ulong rhs = string_element(dst + offset, width);
+            env->cc_src = rhs;
+            env->cc_dst = (lhs - rhs) & bits;
+            env->cc_op = CC_OP_SUBB + ctz32(width);
+            count = done;
+            stop = (lhs == rhs) != repz;
         } else {
-            string_fill(dst, env->regs[R_EAX], width, bytes);
+            unsigned bytes = count * width;
+            uintptr_t start = (uintptr_t)dst;
+            if (start - (uintptr_t)page < TARGET_PAGE_SIZE ||
+                (uintptr_t)page - start < bytes) {
+                return 0; /* Keep writes to the executing page on the SMC path. */
+            }
+            if (source) {
+                string_copy(dst, src, width, bytes, backward);
+            } else {
+                string_fill(dst, env->regs[R_EAX], width, bytes);
+            }
+        }
+        target_ulong delta = count * width;
+        if (backward) {
+            delta = -delta;
+        }
+        if (source) {
+            env->regs[R_ESI] = (si + delta) & mask;
         }
         env->regs[R_EDI] = (di + delta) & mask;
         left -= count;
         env->regs[R_ECX] = left;
+        if (stop) {
+            break;
+        }
     }
     return n;
 }
@@ -1145,7 +1214,7 @@ bool x86_run_scalar(CPUState *cpu)
                 break;
             }
         }
-        if (unlikely(base[offset] == 0xf3) && !left) {
+        if (unlikely((base[offset] & 0xfe) == 0xf2) && !left) {
             size = scalar_rep(cpu, base, pc, available, code64);
             if (!size) {
                 break;
