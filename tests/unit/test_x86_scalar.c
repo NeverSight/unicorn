@@ -3331,6 +3331,72 @@ static void test_indirect_cross_page(void)
     }
 }
 
+/* A register jump in a different block is a live instruction. Replacing
+ * it, changing its operand or stopping at it must break a learned path. */
+static void test_indirect_dispatch(void)
+{
+    enum { Header = Data, First = Header + Page, End = First + 64 };
+    const uint8_t first[] = {0x83, 0xc0, 7, 0xeb, 59};
+    const uint8_t second[] = {0x83, 0xc0, 13, 0xeb, 27};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned distant = 0; distant <= 1; ++distant) {
+            uc_engine *uc;
+            const uint32_t head = distant ? Header : Code + 32;
+            const uint32_t jump = LEINT32(head - (Code + 8));
+            uint8_t entry[] = {0x83, 0xc0, 3, 0xe9, 0, 0, 0, 0};
+            uint8_t header[] = {0xff, 0xe3}; /* jmp ebx/rbx */
+            uint32_t other = First + 32;
+            uint32_t zero = 0;
+            int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+
+            memcpy(entry + 4, &jump, sizeof(jump));
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            OK(uc_mem_map(uc, Header, Page * 2, UC_PROT_ALL));
+            OK(uc_mem_write(uc, Code, entry, sizeof(entry)));
+            OK(uc_mem_write(uc, First, first, sizeof(first)));
+            OK(uc_mem_write(uc, other, second, sizeof(second)));
+            OK(uc_mem_write(uc, head, header, sizeof(header)));
+            set_indirect_target(uc, m, First);
+            OK(uc_reg_write(uc, UC_X86_REG_EDX, &other));
+            OK(uc_emu_start(uc, head, End, 0, 0));
+            for (unsigned i = 0; i < 24; ++i) {
+                if (i == 5 || i == 11) {
+                    header[1] = i == 5 ? 0xe2 : 0xe3;
+                    OK(uc_mem_write(uc, head, header, sizeof(header)));
+                }
+                if (i == 16) {
+                    OK(uc_ctl_remove_cache(uc, head, head + 1));
+                }
+                bool alternate = i == 4 || i == 13 || i == 21;
+                set_indirect_target(uc, m, alternate ? other : First);
+                OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+                OK(uc_emu_start(uc, Code, End, 0, 0));
+                TEST_CHECK(read_reg(uc, ip, m) == End);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                           (alternate || header[1] == 0xe2 ? 16 : 10));
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_emu_start(uc, Code, head, 0, 0));
+            TEST_CHECK(read_reg(uc, ip, m) == head);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 3);
+            OK(uc_emu_start(uc, Code, End, 0, 2));
+            TEST_CHECK(read_reg(uc, ip, m) == head);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 6);
+            if (distant) {
+                OK(uc_mem_protect(uc, Header, Page, UC_PROT_READ));
+                uc_assert_err(UC_ERR_FETCH_PROT,
+                              uc_emu_start(uc, Code, End, 0, 0));
+                TEST_CHECK(read_reg(uc, ip, m) == head);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 9);
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
 /* A warm indirect exit must still use the live register, including
  * when the low address bits match and when the first target is replaced. */
 static void test_indirect_targets(void)
@@ -4142,6 +4208,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"indirect_targets", test_indirect_targets},
              {"indirect_paging", test_indirect_paging},
              {"indirect_cross_page", test_indirect_cross_page},
+             {"indirect_dispatch", test_indirect_dispatch},
              {"forward_countdown", test_forward_countdown},
              {"forward_countdown_fault", test_forward_countdown_fault},
              {"countdown_sums", test_countdown_sums},
