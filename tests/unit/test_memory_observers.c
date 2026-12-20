@@ -805,6 +805,46 @@ static void test_region_replacement(void)
     OK(uc_close(uc));
 }
 
+/* An empty memory space and an isolated mapping at zero can each
+ * follow a larger dispatch. Neither must retain old translations,
+ * device callbacks or a stale pointer to the previous first section. */
+static void test_empty_dispatch_reuse(void)
+{
+    const uint8_t load[] = {0x2e, 0x8b, 0x07};
+    const uint8_t bswap[] = {0x2e, 0x0f, 0xc8};
+    uc_engine *uc;
+    unsigned reads = 0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t reg = 1 + i;
+        OK(uc_mem_map(uc, 0, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0, bswap, sizeof(bswap)));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &reg));
+        OK(uc_emu_start(uc, 0, sizeof(bswap), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &reg));
+        TEST_CHECK(reg == (1 + i) << 24);
+
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, load, sizeof(load)));
+        OK(uc_mem_unmap(uc, 0, Page));
+        OK(uc_mmio_map(uc, 0, Page, read_device, &reads, NULL, NULL));
+        for (unsigned j = 0; j < i * 3; ++j) {
+            OK(uc_mem_map(uc, Data + j * Page, Page, UC_PROT_READ));
+            check_load(uc, Data + j * Page, 0);
+        }
+        check_load(uc, 4, 0xabcd);
+        if (i) {
+            OK(uc_mem_unmap(uc, Data, i * 3 * Page));
+        }
+        OK(uc_mem_unmap(uc, Code, Page));
+        OK(uc_mem_unmap(uc, 0, Page));
+        uc_assert_err(UC_ERR_FETCH_UNMAPPED, uc_emu_start(uc, 0, 3, 0, 0));
+    }
+    TEST_CHECK(reads == 4);
+    OK(uc_close(uc));
+}
+
 /* A single aligned range may be dispatched directly. Check its bounds
  * through guest fetches and loads, including an address that differs only
  * in the high bits. Adding and removing a second range must rebuild the
@@ -852,6 +892,7 @@ static void test_single_range_bounds(void)
 TEST_LIST = {{"single_range_bounds", test_single_range_bounds},
              {"sparse_region_growth", test_sparse_region_growth},
              {"region_replacement", test_region_replacement},
+             {"empty_dispatch_reuse", test_empty_dispatch_reuse},
              {"host_edit_ranges", test_host_edit_ranges},
              {"snapshot_device_write", test_snapshot_device_write},
              {"executable_transition", test_executable_transition},
