@@ -1594,6 +1594,33 @@ static int x86_cpus_init(struct uc_struct *uc, const char *cpu_model)
     return 0;
 }
 
+/* A raw register restore bypasses the CR setters. A stale code or data
+ * translation is observable even when the next PC is unchanged. Keep
+ * cached entries for restores within the same address space. */
+static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
+{
+    CPUX86State *env = uc->cpu->env_ptr;
+    const CPUX86State *saved = (const CPUX86State *)context->data;
+    bool flush;
+
+    if (context->arch != uc->arch ||
+        context->context_size != uc->cpu_context_size) {
+        return UC_ERR_ARG;
+    }
+    flush = env->cr[0] != saved->cr[0] || env->cr[3] != saved->cr[3] ||
+            env->cr[4] != saved->cr[4] || env->a20_mask != saved->a20_mask ||
+            env->efer != saved->efer || env->pkru != saved->pkru ||
+            ((env->hflags ^ saved->hflags) & (HF_SMM_MASK | HF_LMA_MASK)) ||
+            ((env->hflags2 ^ saved->hflags2) & HF2_NPT_MASK) ||
+            env->nested_cr3 != saved->nested_cr3 ||
+            env->nested_pg_mode != saved->nested_pg_mode;
+    memcpy(env, saved, context->context_size);
+    if (flush) {
+        uc->tcg_flush_tlb(uc);
+    }
+    return UC_ERR_OK;
+}
+
 DEFAULT_VISIBILITY
 void uc_init(struct uc_struct *uc)
 {
@@ -1608,6 +1635,7 @@ void uc_init(struct uc_struct *uc)
     uc->opcode_hook_invalidate = x86_opcode_hook_invalidate;
     uc->cpus_init = x86_cpus_init;
     uc->cpu_context_size = offsetof(CPUX86State, end_reset_fields);
+    uc->context_restore = x86_context_restore;
     uc_common_init(uc);
 }
 
