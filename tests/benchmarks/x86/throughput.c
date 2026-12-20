@@ -86,6 +86,8 @@ enum workload {
     counted_array,
     counted_calls,
     pointer_chain,
+    limit_program,
+    limit_memory,
     workload_count
 };
 
@@ -104,7 +106,7 @@ static const char *const names[] = {
     "step-block", "step-observed", "counted-block", "counted-probes",
     "counted-observed", "short-switch", "unsigned-bound", "signed-bound",
     "signed-count", "counted-memory", "counted-array", "counted-calls",
-    "pointer-chain"};
+    "pointer-chain", "limit-program", "limit-memory"};
 
 static bool absolute_links(enum workload w)
 {
@@ -580,7 +582,9 @@ static void run(uc_mode mode, enum workload workload)
     /* Use identical guest bytes and expected state with and without a budget. */
     const enum workload w = workload == counted_memory ? memory_loop :
                             workload == counted_array ? array_update :
-                            workload == counted_calls ? calls : workload;
+                            workload == counted_calls ? calls :
+                            workload == limit_program ? short_program :
+                            workload == limit_memory ? short_memory : workload;
     const bool budget = w == counted || w == counted_block ||
                         w == counted_probes || w == counted_observed ||
                         workload == counted_memory || workload == counted_array ||
@@ -692,6 +696,10 @@ static void run(uc_mode mode, enum workload workload)
             for (unsigned i = 0; i < remaining; ++i) {
                 uint64_t start_pc = code_base + (i % switch_sites) * page_size;
                 check(uc_emu_start(uc, start_pc, start_pc + length, 0, 0));
+            }
+        } else if (workload == limit_program || workload == limit_memory) {
+            for (unsigned i = 0; i < remaining; ++i) {
+                check(uc_emu_start(uc, code_base, 0, 0, 4));
             }
         } else if (repeated) {
             for (unsigned i = 0; i < remaining; ++i) {

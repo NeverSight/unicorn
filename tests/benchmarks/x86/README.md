@@ -49,6 +49,7 @@ the run order, and compare medians from multiple runs.
 | unsigned-bound, signed-bound | Ascending loop with unsigned JB or a reversed signed comparison and JG |
 | signed-count | Integer loop terminating with DEC and JG on a positive count |
 | cold-jumps | First execution of cold-branches with a callback at each executed instruction |
+| limit-program, limit-memory | Run short-program and short-memory with a four-instruction budget and no reachable exit address |
 | short-observed | Repeat short-memory with the same six observers as observed-memory |
 | cold-hook, short-hook | Run cold-memory or short-memory with a page-bounded read and write observer |
 | short-traced | Repeat short-program with one callback per instruction |

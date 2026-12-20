@@ -1408,6 +1408,60 @@ static uint32_t read_word(uc_engine *uc, uint64_t addr)
     return LEINT32(value);
 }
 
+/* The same address may be stopped by a different exit or budget on
+ * every run. No validation may fetch past the final mapped byte. */
+static void test_short_limits(void)
+{
+    /* mov eax,[edi] / add eax,imm / mov [edi],eax / rol eax,1 / inc ebx */
+    uint8_t code[] = {0x8b, 7, 0x83, 0xc0, 9, 0x89, 7, 0xd1, 0xc0, 0xff, 0xc3};
+    const uint8_t offsets[] = {0, 2, 5, 7, 9, 11};
+    const size_t budgets[] = {2, 2, 3, 4, 5, 5, 3, 2, 13, SIZE_MAX, 0, 4, 3};
+    uint64_t start = Code + Page - sizeof(code);
+    uint32_t ptr = Data + 7, zero = 0;
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+        for (unsigned pass = 0; pass < 8; ++pass) {
+            code[4] = 9 + pass / 2;
+            OK(uc_mem_write(uc, start, code, sizeof(code)));
+            for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
+                size_t budget = budgets[i];
+                unsigned count = budget && budget <= 5 ? (unsigned)budget : 5;
+                uint64_t end = 0;
+                if ((pass & 1) || !budget || budget > 5) {
+                    unsigned exit = 2 + i % 4;
+                    end = start + offsets[exit];
+                    if (count > exit) {
+                        count = exit;
+                    }
+                }
+                uint32_t input = UINT32_MAX - i, sum = input + code[4];
+                uint32_t result = count < 4 ? sum : (sum << 1) | (sum >> 31);
+                uint32_t carry = count < 4 ? sum < input : sum >> 31;
+                uint32_t word = LEINT32(input);
+                OK(uc_mem_write(uc, ptr, &word, sizeof(word)));
+                OK(uc_reg_write(uc, UC_X86_REG_EBX, &zero));
+                OK(uc_emu_start(uc, start, end, 0, budget));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                           start + offsets[count]);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == result);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == (count == 5));
+                TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 1) ==
+                           carry);
+                TEST_CHECK(read_word(uc, ptr) == (count >= 3 ? sum : input));
+            }
+        }
+        OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ));
+        OK(uc_emu_start(uc, start, 0, 0, 2));
+        uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(uc, start, 0, 0, 3));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == start + 5);
+        OK(uc_close(uc));
+    }
+}
+
 static void test_dword_load(void)
 {
     /* MOV EAX,[RDI] / MOV RDX,RAX. Even when bit 31 is set, the second
@@ -2771,6 +2825,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"ascending_fault", test_ascending_fault},
              {"ascending_stops", test_ascending_stops},
              {"loop_stops", test_loop_stops},
+             {"short_limits", test_short_limits},
              {"dword_load", test_dword_load},
              {"memory_alu", test_memory_alu},
              {"counted_ram", test_counted_ram},
