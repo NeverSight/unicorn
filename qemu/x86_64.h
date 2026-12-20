@@ -1893,6 +1893,4 @@
 #define restore_state_to_opc restore_state_to_opc_x86_64
 #define x86_cpu_xsave_all_areas x86_cpu_xsave_all_areas_x86_64
 #define x86_cpu_xrstor_all_areas x86_cpu_xrstor_all_areas_x86_64
-#define cpu_get_fp80 cpu_get_fp80_x86_64
-#define cpu_set_fp80 cpu_set_fp80_x86_64
 #endif

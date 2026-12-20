@@ -1,5 +1,5 @@
 #!/bin/bash
-# Modified by NeverD contributors, 2026-12-19: remove the obsolete x86 execution exit alias.
+# Modified by NeverD contributors, 2026-12-19: remove unused x86 execution and FP aliases.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -1896,8 +1896,6 @@ gen_intermediate_code \
 restore_state_to_opc \
 x86_cpu_xsave_all_areas \
 x86_cpu_xrstor_all_areas \
-cpu_get_fp80 \
-cpu_set_fp80 \
 "
 
 arm_SYMBOLS="
