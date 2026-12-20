@@ -2,6 +2,7 @@
  * Data hooks must match the current physical page even for cached code.
  */
 #include "unicorn_test.h"
+#include <string.h>
 
 enum { Code = 0x1000, Data = 0x4000, Alias = 0x8000, Page = 0x1000 };
 
@@ -603,6 +604,38 @@ static void test_host_edit_ranges(void)
     OK(uc_close(uc));
 }
 
+static void write_device(uc_engine *uc, uint64_t offset, unsigned size,
+                         uint64_t value, void *opaque)
+{
+    TEST_CHECK(offset == 0 && size == 1 && value == 0x34);
+    ++*(unsigned *)opaque;
+}
+
+static void test_snapshot_device_write(void)
+{
+    const uint8_t bytes[] = {0x12, 0x34};
+    const uint64_t start = Data + Page - 1;
+    uc_engine *uc;
+    uc_context *snapshot;
+    unsigned calls = 0;
+    uint8_t value;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+    OK(uc_mmio_map(uc, Data + Page, Page, NULL, NULL, write_device, &calls));
+    OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY));
+    OK(uc_context_alloc(uc, &snapshot));
+    OK(uc_context_save(uc, snapshot));
+    OK(uc_mem_write(uc, start, bytes, sizeof(bytes)));
+    OK(uc_mem_read(uc, start, &value, 1));
+    TEST_CHECK(value == bytes[0] && calls == 1);
+    OK(uc_context_restore(uc, snapshot));
+    OK(uc_mem_read(uc, start, &value, 1));
+    TEST_CHECK(value == 0 && calls == 1);
+    OK(uc_context_free(snapshot));
+    OK(uc_close(uc));
+}
+
 /* Removing execute permission lets the guest write without a code
  * trap. Restoring execute must never expose a stale translation. */
 static void test_executable_transition(void)
@@ -764,6 +797,7 @@ static void test_single_range_bounds(void)
 TEST_LIST = {{"single_range_bounds", test_single_range_bounds},
              {"sparse_region_growth", test_sparse_region_growth},
              {"host_edit_ranges", test_host_edit_ranges},
+             {"snapshot_device_write", test_snapshot_device_write},
              {"executable_transition", test_executable_transition},
              {"access_state_after_flush", test_access_state_after_flush},
              {"first_translation", test_first_translation},
