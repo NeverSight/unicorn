@@ -64,6 +64,8 @@ struct PhysPageEntry {
 #define P_L2_SIZE (1 << P_L2_BITS)
 
 #define P_L2_LEVELS (((ADDR_SPACE_BITS - TARGET_PAGE_BITS - 1) / P_L2_BITS) + 1)
+/* Reserve paths for both ends of a section and their shared prefix. */
+#define P_SECTION_NODES (3 * P_L2_LEVELS)
 
 typedef PhysPageEntry Node[P_L2_SIZE];
 
@@ -159,8 +161,11 @@ static void phys_page_set_level(PhysPageMap *map, PhysPageEntry *lp,
 
     while (*nb && lp < &p[P_L2_SIZE]) {
         if ((*index & (step - 1)) == 0 && *nb >= step) {
-            lp->skip = 0;
-            lp->ptr = leaf;
+            /* Clearing a large leaf must restore an empty branch. A
+             * later, smaller mapping may have to descend through it. */
+            bool empty = level && leaf == PHYS_SECTION_UNASSIGNED;
+            lp->skip = empty;
+            lp->ptr = empty ? PHYS_MAP_NODE_NIL : leaf;
             *index += step;
             *nb -= step;
         } else {
@@ -177,8 +182,7 @@ static void phys_page_set(AddressSpaceDispatch *d,
 #ifdef TARGET_ARM
     struct uc_struct *uc = d->uc;
 #endif
-    /* Wildly overreserve - it doesn't matter much. */
-    phys_map_node_reserve(d, &d->map, 3 * P_L2_LEVELS);
+    phys_map_node_reserve(d, &d->map, P_SECTION_NODES);
 
     phys_page_set_level(&d->map, &d->phys_map, &index, &nb, leaf, P_L2_LEVELS - 1);
 }
@@ -929,44 +933,87 @@ bool flatview_update_readonly(FlatView *fv, MemoryRegion *mr)
     return true;
 }
 
-/* Extend a live dispatch of disjoint whole pages. A direct leaf or a
- * previously compacted tree cannot be edited in place. Reconstruct its
- * paths once, retaining the section numbers used by the IOTLB. */
-bool flatview_extend_dispatch(FlatView *fv, MemoryRegionSection *section,
-                              hwaddr first, hwaddr last)
+static void set_section_pages(AddressSpaceDispatch *d,
+                              const MemoryRegionSection *s, uint16_t index)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = d->uc;
+#endif
+    phys_page_set(d, s->offset_within_address_space >> TARGET_PAGE_BITS,
+                  int128_getlo(s->size) >> TARGET_PAGE_BITS, index);
+}
+
+/* A direct leaf or a compacted tree cannot be edited in place. Rebuild
+ * its paths once, retaining the live section numbers. Also recycle empty
+ * paths if a stream of removals and insertions visits new addresses. */
+static bool prepare_dispatch_update(AddressSpaceDispatch *d)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = d->uc;
+#endif
+    PhysPageMap *map = &d->map;
+    unsigned i;
+
+    if (d->full_root.skip &&
+        map->nodes_nb <= P_SECTION_NODES * map->sections_nb) {
+        d->phys_map = d->full_root;
+        return true;
+    }
+    for (i = 1; i < map->sections_nb; ++i) {
+        MemoryRegionSection *s = &map->sections[i];
+        if (s->mr->subpage || int128_gethi(s->size) ||
+            ((s->offset_within_address_space | int128_getlo(s->size)) &
+             ~TARGET_PAGE_MASK)) {
+            return false;
+        }
+    }
+    map->nodes_nb = 0;
+    d->phys_map = (PhysPageEntry){ .ptr = PHYS_MAP_NODE_NIL, .skip = 1 };
+    for (i = 1; i < map->sections_nb; ++i) {
+        set_section_pages(d, &map->sections[i], i);
+    }
+    return true;
+}
+
+/* Edit a live dispatch of disjoint whole pages. The topology commit
+ * flushes IOTLB entries before the CPU can use a moved section. */
+bool flatview_change_dispatch(FlatView *fv, MemoryRegionSection *section,
+                              hwaddr first, hwaddr last, bool removing)
 {
     AddressSpaceDispatch *d = fv->dispatch;
     struct uc_struct *uc = d->uc;
     PhysPageMap *map = &d->map;
-    unsigned i;
+    unsigned i, index = 0;
 
     if (map->sections_nb != fv->nr + 1 ||
         map->sections_nb >= TARGET_PAGE_SIZE ||
         map->sections_nb > UINT16_MAX) {
         return false;
     }
-    if (!d->full_root.skip) {
-        for (i = 1; i < map->sections_nb; ++i) {
-            MemoryRegionSection *s = &map->sections[i];
-            if (s->mr->subpage || int128_gethi(s->size) ||
-                ((s->offset_within_address_space | int128_getlo(s->size)) &
-                 ~TARGET_PAGE_MASK)) {
-                return false;
-            }
+    if (removing) {
+        MemoryRegionSection *old =
+            phys_page_find(d, section->offset_within_address_space);
+        if (!MemoryRegionSection_eq(old, section)) {
+            return false;
         }
-        map->nodes_nb = 0;
-        d->phys_map = (PhysPageEntry){ .ptr = PHYS_MAP_NODE_NIL, .skip = 1 };
-        for (i = 1; i < map->sections_nb; ++i) {
-            MemoryRegionSection *s = &map->sections[i];
-            phys_page_set(d, s->offset_within_address_space >> TARGET_PAGE_BITS,
-                          int128_getlo(s->size) >> TARGET_PAGE_BITS, i);
+        index = old - map->sections;
+    }
+    if (!prepare_dispatch_update(d)) {
+        return false;
+    }
+
+    /* Appending or swapping can invalidate the MRU section. */
+    d->mru_section = NULL;
+    if (removing) {
+        set_section_pages(d, section, PHYS_SECTION_UNASSIGNED);
+        --map->sections_nb;
+        if (index != map->sections_nb) {
+            map->sections[index] = map->sections[map->sections_nb];
+            set_section_pages(d, &map->sections[index], index);
         }
     } else {
-        d->phys_map = d->full_root;
+        register_multipage(uc, fv, section);
     }
-    /* Appending may relocate the section array. */
-    d->mru_section = NULL;
-    register_multipage(uc, fv, section);
     d->full_root = d->phys_map;
 
     /* Skip the shared prefix on lookups without compressing the nodes

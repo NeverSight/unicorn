@@ -43,10 +43,10 @@ bool memory_region_access_valid(struct uc_struct *uc, MemoryRegion *mr, hwaddr a
                                 MemTxAttrs attrs);
 
 void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSection *section);
-#define flatview_extend_dispatch \
-    glue(flatview_extend_dispatch, UNICORN_ARCH_POSTFIX)
-bool flatview_extend_dispatch(FlatView *fv, MemoryRegionSection *section,
-                              hwaddr first, hwaddr last);
+#define flatview_change_dispatch \
+    glue(flatview_change_dispatch, UNICORN_ARCH_POSTFIX)
+bool flatview_change_dispatch(FlatView *fv, MemoryRegionSection *section,
+                              hwaddr first, hwaddr last, bool removing);
 #define flatview_update_readonly \
     glue(flatview_update_readonly, UNICORN_ARCH_POSTFIX)
 bool flatview_update_readonly(FlatView *fv, MemoryRegion *mr);
