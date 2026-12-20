@@ -5,6 +5,7 @@
 // We have to copy this for Android.
 #ifdef _WIN32
 
+#include <process.h>
 #include "windows.h"
 
 #define NANOSECONDS_PER_SECOND 1000000000LL
@@ -48,6 +49,7 @@ static inline int64_t get_clock_realtime(void)
 
 #else
 
+#include <pthread.h>
 #include <sys/time.h>
 #include "sys/mman.h"
 
@@ -235,6 +237,87 @@ static void test_uc_ctl_sparse_pages(void)
         }
     }
     OK(uc_close(uc));
+}
+
+/* Independent engines translate different instructions at identical
+ * addresses. Keep all test-framework calls in the joining thread. */
+enum { TranslationsPerWorker = 16 };
+struct translation_worker {
+    unsigned id;
+    unsigned completed;
+};
+
+#ifdef _WIN32
+static unsigned __stdcall translate_independently(void *opaque)
+#else
+static void *translate_independently(void *opaque)
+#endif
+{
+    struct translation_worker *w = opaque;
+    for (unsigned i = 0; i < TranslationsPerWorker; ++i) {
+        uc_engine *uc;
+        uint32_t input = w->id * 37 + i, result = 0;
+        uint8_t code[] = {
+            0x2e, 0x6b, 0xc0, (uint8_t)(w->id + 1), /* imul eax,eax,id+1 */
+            0x83, 0xf0, (uint8_t)i,         /* xor eax,i */
+            0xeb, 1, 0xcc,
+        };
+        uc_mode mode = (w->id ^ i) & 1 ? UC_MODE_32 : UC_MODE_64;
+        if (uc_open(UC_ARCH_X86, mode, &uc) != UC_ERR_OK) {
+            break;
+        }
+        bool ok = uc_mem_map(uc, code_start, 4096, UC_PROT_ALL) == UC_ERR_OK &&
+                  uc_mem_write(uc, code_start, code, sizeof(code)) == UC_ERR_OK &&
+                  uc_reg_write(uc, UC_X86_REG_EAX, &input) == UC_ERR_OK &&
+                  uc_ctl_request_cache(uc, code_start, NULL) == UC_ERR_OK &&
+                  uc_emu_start(uc, code_start, code_start + sizeof(code),
+                               0, 0) == UC_ERR_OK &&
+                  uc_reg_read(uc, UC_X86_REG_EAX, &result) == UC_ERR_OK &&
+                  result == ((input * (w->id + 1)) ^ i);
+        if (uc_close(uc) != UC_ERR_OK || !ok) {
+            break;
+        }
+        ++w->completed;
+    }
+    return 0;
+}
+
+static void test_uc_ctl_parallel_translation(void)
+{
+    enum { Workers = 8 };
+    struct translation_worker workers[Workers] = {0};
+    unsigned started = 0;
+#ifdef _WIN32
+    HANDLE threads[Workers];
+#else
+    pthread_t threads[Workers];
+#endif
+    while (started < Workers) {
+        workers[started].id = started;
+#ifdef _WIN32
+        threads[started] = (HANDLE)_beginthreadex(
+            NULL, 0, translate_independently, &workers[started], 0, NULL);
+        if (!threads[started]) {
+            break;
+        }
+#else
+        if (pthread_create(&threads[started], NULL, translate_independently,
+                           &workers[started])) {
+            break;
+        }
+#endif
+        ++started;
+    }
+    TEST_CHECK(started == Workers);
+    for (unsigned i = 0; i < started; ++i) {
+#ifdef _WIN32
+        TEST_CHECK(WaitForSingleObject(threads[i], INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(threads[i]);
+#else
+        TEST_CHECK(pthread_join(threads[i], NULL) == 0);
+#endif
+        TEST_CHECK(workers[i].completed == TranslationsPerWorker);
+    }
 }
 
 static void first_translation_hook(uc_engine *uc, uint64_t address,
@@ -552,6 +635,7 @@ static void test_noexec(void)
 }
 
 TEST_LIST = {
+    {"test_uc_ctl_parallel_translation", test_uc_ctl_parallel_translation},
     {"test_uc_ctl_mode", test_uc_ctl_mode},
     {"test_uc_ctl_page_size", test_uc_ctl_page_size},
     {"test_uc_ctl_arch", test_uc_ctl_arch},
