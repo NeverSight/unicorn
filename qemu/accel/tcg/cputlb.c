@@ -303,10 +303,12 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
     CPUArchState *env = cpu->env_ptr;
     uint16_t asked = data.host_int;
     uint16_t all_dirty, work, to_clean;
-    int64_t now = get_clock_realtime();
+    int64_t now;
 
     all_dirty = env_tlb(env)->c.dirty;
     to_clean = asked & all_dirty;
+    /* Only resizing an active TLB needs a window timestamp. */
+    now = to_clean ? get_clock_realtime() : 0;
     all_dirty &= ~to_clean;
     env_tlb(env)->c.dirty = all_dirty;
 

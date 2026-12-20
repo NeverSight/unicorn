@@ -43,7 +43,8 @@ struct AddrRange {
     Int128 size;
 };
 
-// Unicorn engine
+/* The transaction that links RAM or MMIO publishes the new dispatch
+ * to every CPU address space. Its tcg_commit listener flushes the TLB. */
 MemoryRegion *memory_map(struct uc_struct *uc, hwaddr begin, size_t size, uint32_t perms)
 {
     MemoryRegion *ram = g_new(MemoryRegion, 1);
@@ -56,10 +57,6 @@ MemoryRegion *memory_map(struct uc_struct *uc, hwaddr begin, size_t size, uint32
     }
 
     memory_region_add_subregion_overlap(uc->system_memory, begin, ram, uc->snapshot_level);
-
-    if (uc->cpu) {
-        tlb_flush(uc->cpu);
-    }
 
     return ram;
 }
@@ -77,10 +74,6 @@ MemoryRegion *memory_map_ptr(struct uc_struct *uc, hwaddr begin, size_t size, ui
     }
 
     memory_region_add_subregion(uc->system_memory, begin, ram);
-
-    if (uc->cpu) {
-        tlb_flush(uc->cpu);
-    }
 
     return ram;
 }
@@ -192,9 +185,6 @@ MemoryRegion *memory_map_io(struct uc_struct *uc, ram_addr_t begin, size_t size,
         mmio->perms |= UC_PROT_WRITE;
 
     memory_region_add_subregion(uc->system_memory, begin, mmio);
-
-    if (uc->cpu)
-        tlb_flush(uc->cpu);
 
     return mmio;
 }
