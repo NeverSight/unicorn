@@ -3194,6 +3194,76 @@ static void test_indirect_targets(void)
     }
 }
 
+static void test_indirect_call_operand(void)
+{
+    /* call [rdi] / int3. Change the pointer, then revoke access to it.
+     * A linked call still has to fetch the pointer before pushing. */
+    const uint8_t call[] = {0xff, 0x17, 0xcc};
+    uint8_t add[] = {0x83, 0xc0, 1, 0xc3};
+    uint64_t operand = Data, top = Data + 2 * Page;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, call, sizeof(call)));
+    OK(uc_mem_write(uc, Code + 32, add, sizeof(add)));
+    add[2] = 2;
+    OK(uc_mem_write(uc, Code + 64, add, sizeof(add)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &operand));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &top));
+    for (unsigned i = 0; i < 8; ++i) {
+        uint8_t target[8] = {i & 1 ? 64 : 32, Code >> 8};
+        uint8_t word[8] = {0};
+        OK(uc_mem_write(uc, operand, target, sizeof(target)));
+        OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                   i + 1 + (i + 1) / 2);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RSP, true) == top);
+        OK(uc_mem_read(uc, top - 8, word, sizeof(word)));
+        TEST_CHECK(word[0] == 2 && word[1] == Code >> 8);
+    }
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_NONE));
+    uc_assert_err(UC_ERR_READ_PROT, uc_emu_start(uc, Code, Code + 2, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RSP, true) == top);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code);
+    OK(uc_close(uc));
+}
+
+/* Pass both values of carry across two block boundaries with INC and
+ * DEC. ADC must see the original carry and SBB must see ADC's carry. */
+static void test_indirect_carry(void)
+{
+    const uint8_t inc[] = {0xff, 0xc7, 0xff, 0xc9, 0xff, 0xe2};
+    const uint8_t use[] = {0xff, 0xce, 0x11, 0xf8, 0x19, 0xf6, 0xeb, 1, 0xcc};
+    const uint32_t seeds[] = {0, 1, 0x7fffffff, 0xfffffffe, UINT32_MAX};
+    uc_engine *uc;
+    uint32_t bx = Code + 32, dx = Code + 64;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, bx, inc, sizeof(inc)));
+    OK(uc_mem_write(uc, dx, use, sizeof(use)));
+    OK(uc_reg_write(uc, UC_X86_REG_EBX, &bx));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &dx));
+    for (unsigned sub = 0; sub < 2; ++sub) {
+        uint8_t first[] = {0x83, sub ? 0xe8 : 0xc0, 1, 0xff, 0xe3};
+        OK(uc_mem_write(uc, Code, first, sizeof(first)));
+        for (unsigned i = 0; i < sizeof(seeds) / sizeof(seeds[0]); ++i) {
+            uint32_t a = seeds[i], b = i + 4;
+            uint64_t sum = sub ? a - 1u : a + 1u;
+            sum += b + 1 + (sub ? a == 0 : a == UINT32_MAX);
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &b));
+            OK(uc_emu_start(uc, Code, dx + sizeof(use), 0, 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == (uint32_t)sum);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ESI, false) ==
+                       (sum >> 32 ? UINT32_MAX : 0));
+        }
+    }
+    OK(uc_close(uc));
+}
+
 static void test_return_targets(void)
 {
     /* Two callers share the same RET but resume at different instructions. */
@@ -3586,6 +3656,8 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"leaf_call_loops", test_leaf_call_loops},
              {"leaf_call_guards", test_leaf_call_guards},
              {"indirect_targets", test_indirect_targets},
+             {"indirect_call_operand", test_indirect_call_operand},
+             {"indirect_carry", test_indirect_carry},
              {"return_targets", test_return_targets},
              {"loop_cmov", test_loop_cmov},
              {"conditional_loop", test_conditional_loop},
