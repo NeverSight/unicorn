@@ -441,8 +441,10 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         }
     }
     /* Leave the last trip to the normal TB. Poll at each back edge even
-     * when a timeout or uc_emu_stop arrives after the entry guard. */
-    tgen_arithi(s, w | advance, count, 1, 0);
+     * when a timeout or uc_emu_stop arrives after the entry guard.
+     * Use ADD/SUB for full host flag writes on both counters.
+     * Any required guest carry is already saved or recoverable. */
+    tgen_arithi(s, w | advance, count, 1, 1);
     if (loop.reads_counter && !loop.limit) {
         if (counted) {
             tgen_arithr(s, w | ARITH_CMP, count, TCG_REG_R11);
@@ -460,7 +462,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         TCGReg left = count;
         if (loop.limit) {
             left = TCG_REG_EDX;
-            tgen_arithi(s, ARITH_SUB, left, 1, 0);
+            tgen_arithi(s, ARITH_SUB, left, 1, 1);
         }
         tcg_out_modrm_offset(s, OPC_CMP_GvEv, left, TCG_AREG0, decr);
         tcg_out_jxx(s, JCC_JA, body, 0);
