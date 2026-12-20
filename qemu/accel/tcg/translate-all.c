@@ -149,8 +149,14 @@ struct page_collection {
 # define L1_MAP_ADDR_SPACE_BITS  TARGET_PHYS_ADDR_SPACE_BITS
 #endif
 
-/* Size of the L2 (and L3, etc) page tables.  */
+/* Size of the L2 (and L3, etc) page tables. Use smaller nodes for
+ * sparse x86 code, reducing both zero-fill and full-cache flush work.
+ * The radix depth is still derived from the physical address width. */
+#ifdef TARGET_I386
+#define V_L2_BITS 6
+#else
 #define V_L2_BITS 10
+#endif
 #define V_L2_SIZE (1 << V_L2_BITS)
 
 /* Make sure all possible CPU event bits fit in tb->trace_vcpu_dstate */
