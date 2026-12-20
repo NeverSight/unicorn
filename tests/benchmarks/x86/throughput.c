@@ -85,6 +85,7 @@ enum workload {
     counted_memory,
     counted_array,
     counted_calls,
+    pointer_chain,
     workload_count
 };
 
@@ -102,7 +103,13 @@ static const char *const names[] = {
     "pointer-ring", "signed-branch", "cold-observed-alu", "short-observed-alu",
     "step-block", "step-observed", "counted-block", "counted-probes",
     "counted-observed", "short-switch", "unsigned-bound", "signed-bound",
-    "signed-count", "counted-memory", "counted-array", "counted-calls"};
+    "signed-count", "counted-memory", "counted-array", "counted-calls",
+    "pointer-chain"};
+
+static bool absolute_links(enum workload w)
+{
+    return w == pointer_ring || w == pointer_chain;
+}
 
 static bool increasing(enum workload w)
 {
@@ -286,6 +293,8 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     /* mov ebx,[edi+ebx*4] / add edx,ebx / xor eax,edx / rol eax,3 */
     static const uint8_t chase[] = {0x8b, 0x1c, 0x9f, 0x01, 0xda,
                                     0x31, 0xd0, 0xc1, 0xc0, 3};
+    /* A dependent load with no flag updates before DEC. */
+    static const uint8_t chain[] = {0x8b, 0x3f};
     /* mov edi,[edi] / add edx,edi / xor eax,edx / rol eax,3 */
     static const uint8_t ring[] = {0x8b, 0x3f, 1, 0xfa, 0x31, 0xd0, 0xc1, 0xc0, 3};
     /* call sub / add edx,3 / dec ecx / jnz start / jmp end /
@@ -304,12 +313,12 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
     uint32_t words[stream_words] = {17};
     p->expected[0] = 17;
-    if (w == pointer_chase || w == array_sum || w == pointer_ring) {
+    if (w == pointer_chase || w == array_sum || absolute_links(w)) {
         /* A full-period permutation. Every load supplies the next index. */
         for (unsigned i = 0; i < stream_words; ++i) {
             words[i] = (5 * i + 137) % stream_words;
-            uint32_t next = w == pointer_ring ? data_base + 4 * words[i]
-                                               : words[i];
+            uint32_t next = absolute_links(w) ? data_base + 4 * words[i]
+                                              : words[i];
             put_le(p->expected + 4 * i, next, 4);
         }
     } else if (w == byte_table) {
@@ -329,6 +338,9 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             if (w == mixed || w == cold_mixed) {
                 body = arithmetic;
                 size = sizeof(arithmetic);
+            } else if (w == pointer_chain) {
+                body = chain;
+                size = sizeof(chain);
             } else if (w == pointer_ring) {
                 body = ring;
                 size = sizeof(ring);
@@ -386,6 +398,10 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             p->a = (uint32_t)(p->a * (cold ? imm : 5) + p->d * 2 + 11);
             p->d = (p->d >> 1) ^ p->a;
             p->instructions += cold ? 4 : 6;
+            continue;
+        } else if (w == pointer_chain) {
+            p->index = words[p->index];
+            p->instructions += 3;
             continue;
         } else if (w == pointer_chase || w == pointer_ring) {
             p->index = words[p->index];
@@ -658,8 +674,11 @@ static void run(uc_mode mode, enum workload workload)
         write_reg(uc, UC_X86_REG_ECX, remaining, false);
         write_reg(uc, sp_reg, stack_top, long_mode);
         write_reg(uc, UC_X86_REG_EDI, data_base, false);
+        if (w == pointer_chain) {
+            write_reg(uc, UC_X86_REG_EFLAGS, 3, false);
+        }
         if (w == byte_table || w == pointer_chase || w == array_sum ||
-            w == pointer_ring) {
+            absolute_links(w)) {
             memcpy(data, p.expected, sizeof(data));
         } else {
             put_le(data, w == wide_memory ? a : 17, 8);
@@ -706,13 +725,14 @@ static void run(uc_mode mode, enum workload workload)
     verify("ecx", read_reg(uc, UC_X86_REG_ECX, false),
            cold || repeated || increasing(w) ? loops : 0);
     verify("edi", read_reg(uc, UC_X86_REG_EDI, false),
-           w == pointer_ring ? data_base + 4 * p.index : data_base);
+           absolute_links(w) ? data_base + 4 * p.index : data_base);
     verify("sp", read_reg(uc, sp_reg, long_mode), stack_top);
     uint32_t flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
     if (!cold && !repeated) {
-        /* CMP ends with equality. DEC preserves the preceding carry, which
-         * is clear except for the final ROL in the dependent load loop. */
-        unsigned carry = w == pointer_chase || w == pointer_ring ? p.a & 1 : 0;
+        /* CMP ends with equality. DEC preserves the incoming carry on a
+         * pure chain and the last ROL's carry on the mixed load loops. */
+        unsigned carry = w == pointer_chain ? 1 :
+                         w == pointer_chase || w == pointer_ring ? p.a & 1 : 0;
         verify("status", flags & 0x8d5, 0x44 | carry);
     } else {
         /* Cold and short programs finish with ADD EDX,3 or XOR EDX,EAX.

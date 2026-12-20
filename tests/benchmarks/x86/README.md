@@ -65,6 +65,7 @@ the run order, and compare medians from multiple runs.
 | short-switch | Cycle through four page-aligned programs with distinct immediates for 50,000 starts, carrying both results between sites |
 | short-memory | Start a four-instruction RAM update 50,000 times, retaining registers and data |
 | pointer-chase | Follow dependent 32-bit indexes through a 16 KiB permutation, updating two checksums |
+| pointer-chain | Chase one absolute pointer per iteration and verify carry stays set across the entire loop |
 | pointer-ring | Follow absolute addresses through the same permutation, with each load providing the base of the next load |
 | signed-branch | Use a signed register comparison to decide whether to execute a dependent ADD |
 | cold-observed-alu, short-observed-alu | Run cold-alu or short-alu with six observers and check for two reads and one write per group |

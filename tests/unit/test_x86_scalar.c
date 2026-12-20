@@ -1475,9 +1475,11 @@ static void test_counted_ram(void)
         {12, {1, 4, 0x9f, 0x83, 0xc0, 3, 0xff, 0xc3, 0x39, 0xcb, 0x72, 0xf4}},
         /* add [edi],eax / add edi,4 / dec ecx / jnz */
         {9, {1, 7, 0x83, 0xc7, 4, 0xff, 0xc9, 0x75, 0xf7}},
+        /* mov [edi+ebx*4],eax / inc ebx / dec ecx / jnz. CF stays live. */
+        {9, {0x89, 4, 0x9f, 0xff, 0xc3, 0xff, 0xc9, 0x75, 0xf7}},
     };
     const size_t budgets[] = {113, 1, 4, 5, 31, 32, 33, 34, 35, 100,
-                              101, 102, 103, 104, 211, 212, 213, SIZE_MAX};
+                              101, 102, 103, 104, 211, 212, 213, 0, SIZE_MAX};
     const int regs[] = {UC_X86_REG_EAX, UC_X86_REG_EBX, UC_X86_REG_ECX,
                         UC_X86_REG_EDI, UC_X86_REG_EIP, UC_X86_REG_EFLAGS};
     uint8_t initial[Page * 2], result[2][Page * 2];
@@ -1504,6 +1506,7 @@ static void test_counted_ram(void)
             for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
                 uint32_t a = next_value(&seed), zero = 0, count = 53;
                 uint32_t di = Data + Page - 17 * 4;
+                uint32_t flags = 2 | (i & 1);
                 bool protect = budgets[i] == SIZE_MAX;
                 for (unsigned j = 0; j < 2; ++j) {
                     uc_engine *uc = cpu[j];
@@ -1515,6 +1518,7 @@ static void test_counted_ram(void)
                     OK(uc_reg_write(uc, UC_X86_REG_EBX, &zero));
                     OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
                     OK(uc_reg_write(uc, UC_X86_REG_EDI, &di));
+                    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
                     uc_err err = uc_emu_start(uc, Code, Code + loops[k].length,
                                               0, budgets[i]);
                     TEST_CHECK(err == (protect && k >= 2 ? UC_ERR_WRITE_PROT :
