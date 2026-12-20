@@ -3287,6 +3287,45 @@ static void test_forward_countdown(void)
     }
 }
 
+static void test_countdown_sums(void)
+{
+    /* Two different accumulator updates consume successive values of
+     * RCX. INC RDX after SUB preserves its borrow, but changes the result. */
+    const uint8_t code[] = {
+        0x48, 0x01, 0xc8, 0x48, 0xff, 0xc9, 0x75, 2, 0xeb, 13,
+        0x48, 0x29, 0xca, 0x48, 0xff, 0xc2, 0x48, 0xff, 0xc9,
+        0x75, 0xeb, 0xeb, 0
+    };
+    const uint64_t trips[] = {1, 2, 3, 31, 512, 513, 32769, 65536};
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    for (unsigned i = 0; i < sizeof(trips) / sizeof(trips[0]); ++i) {
+        uint64_t n = trips[i], a = UINT64_MAX - i, d = i == 1 ? 0 : i;
+        unsigned carry = 0;
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &a));
+        OK(uc_reg_write(uc, UC_X86_REG_RDX, &d));
+        OK(uc_reg_write(uc, UC_X86_REG_RCX, &n));
+        for (uint64_t j = 0; j < n; ++j) {
+            if (j & 1) {
+                carry = d < n - j;
+                d = d - (n - j) + 1;
+            } else {
+                a += n - j;
+                carry = a < n - j;
+            }
+        }
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == a);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == d);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                   (0x44 | carry));
+    }
+    OK(uc_close(uc));
+}
+
 static void test_forward_countdown_fault(void)
 {
     const uint8_t code[] = {
@@ -3929,6 +3968,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"indirect_targets", test_indirect_targets},
              {"forward_countdown", test_forward_countdown},
              {"forward_countdown_fault", test_forward_countdown_fault},
+             {"countdown_sums", test_countdown_sums},
              {"indirect_register_loop", test_indirect_register_loop},
              {"indirect_long_register_block", test_indirect_long_register_block},
              {"indirect_call_operand", test_indirect_call_operand},
