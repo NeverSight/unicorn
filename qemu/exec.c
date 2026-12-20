@@ -923,6 +923,18 @@ void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSe
     MemoryRegionSection remain = *section;
     Int128 page_size = int128_make64(TARGET_PAGE_SIZE);
 
+    /* A single whole-page range needs no radix tree. The leaf lookup
+     * still checks section_covers_addr, including addresses on either
+     * side of the range. Every topology change builds a new dispatch. */
+    if (fv->nr == 1 && int128_ge(remain.size, page_size) &&
+        !((remain.offset_within_address_space | int128_getlo(remain.size)) &
+          ~TARGET_PAGE_MASK)) {
+        AddressSpaceDispatch *d = flatview_to_dispatch(fv);
+        d->phys_map.ptr = phys_section_add(uc, &d->map, &remain);
+        d->phys_map.skip = 0;
+        return;
+    }
+
     /* register first subpage */
     if (remain.offset_within_address_space & ~TARGET_PAGE_MASK) {
         uint64_t left = TARGET_PAGE_ALIGN(remain.offset_within_address_space)
