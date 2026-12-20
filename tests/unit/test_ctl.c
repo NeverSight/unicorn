@@ -197,6 +197,46 @@ static void test_uc_ctl_tb_growth(void)
     OK(uc_close(uc));
 }
 
+/* Keep the same page offset across widely separated addresses. A
+ * cross-page immediate must be invalidated by writing just page two. */
+static void test_uc_ctl_sparse_pages(void)
+{
+    static const uint64_t boundaries[] = {
+        0x40000, 0x80000, 0x1000000, 0x40000000, UINT64_C(0x100000000),
+        UINT64_C(0x1000000000), UINT64_C(0x40000000000),
+        UINT64_C(0x400000000000),
+    };
+    enum { Count = sizeof(boundaries) / sizeof(boundaries[0]), Page = 4096 };
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    for (unsigned i = 0; i < Count; ++i) {
+        uint64_t addr = boundaries[i];
+        uint8_t code[] = {0xb8, i, 0, 0, 0, 0xeb, 1, 0xcc};
+        OK(uc_mem_map(uc, addr - Page, 2 * Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, addr - 3, code, sizeof(code)));
+        OK(uc_ctl_request_cache(uc, addr - 3, NULL));
+    }
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        for (unsigned j = 0; j < Count; ++j) {
+            unsigned i = (j * 3 + pass) % Count;
+            uint64_t addr = boundaries[i], pc = addr - 3;
+            uint32_t value;
+            if (pass == 1) {
+                uint8_t byte = i + 1;
+                OK(uc_mem_write(uc, addr, &byte, 1));
+                OK(uc_ctl_remove_cache(uc, addr, addr + 1));
+            }
+            OK(uc_emu_start(uc, pc, pc + 8, 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+            TEST_CHECK(value == (i | (pass ? (i + 1) << 16 : 0)));
+        }
+        if (pass == 1) {
+            OK(uc_ctl_flush_tb(uc));
+        }
+    }
+    OK(uc_close(uc));
+}
+
 static void first_translation_hook(uc_engine *uc, uint64_t address,
                                    uint32_t size, void *user_data)
 {
@@ -520,6 +560,7 @@ TEST_LIST = {
     {"test_uc_ctl_tb_cache", test_uc_ctl_tb_cache},
     {"test_uc_ctl_first_translation", test_uc_ctl_first_translation},
     {"test_uc_ctl_tb_growth", test_uc_ctl_tb_growth},
+    {"test_uc_ctl_sparse_pages", test_uc_ctl_sparse_pages},
 #ifdef UNICORN_HAS_ARM
     {"test_uc_ctl_change_page_size", test_uc_ctl_change_page_size},
     {"test_uc_ctl_arm_cpu", test_uc_ctl_arm_cpu},
