@@ -2426,6 +2426,92 @@ static void test_condition_steps(void)
     }
 }
 
+/* A compare may feed a conditional move across a register copy. Include
+ * immediate zero copies: their host lowering can clobber the comparison. */
+static void test_loop_cmov(void)
+{
+    uint32_t seed = 2489;
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        bool wide = mode == 2;
+        uc_engine *engines[2];
+        uc_hook hook;
+        const int regs[] = {
+            mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+            mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+            mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+            mode ? UC_X86_REG_RDX : UC_X86_REG_EDX,
+            mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+            UC_X86_REG_EFLAGS,
+        };
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32,
+                       &engines[r]));
+            OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+        for (unsigned i = 0; i < 96; ++i) {
+            unsigned n = 0;
+            uint8_t code[32];
+            if (wide)
+                code[n++] = 0x48;
+            code[n++] = 0x39; /* cmp (r/e)ax,(r/e)dx */
+            code[n++] = 0xd0;
+            if (i / 32 == 1) {
+                if (wide)
+                    code[n++] = 0x48;
+                code[n++] = 0x89; /* mov (r/e)bx,(r/e)ax */
+                code[n++] = 0xc3;
+            } else if (i / 32 == 2) {
+                code[n++] = 0xbb; /* mov ebx,0 */
+                memset(code + n, 0, 4);
+                n += 4;
+            }
+            if (wide)
+                code[n++] = 0x48;
+            code[n++] = 0x0f; /* cmovcc (r/e)bx,(r/e)dx */
+            code[n++] = 0x40 + (i & 15);
+            code[n++] = 0xda;
+            if (wide)
+                code[n++] = 0x48;
+            code[n++] = 0x01; /* add (r/e)ax,(r/e)bx */
+            code[n++] = 0xd8;
+            code[n++] = 0xff; /* inc ecx / cmp ecx,65 / jne */
+            code[n++] = 0xc1;
+            code[n++] = 0x83;
+            code[n++] = 0xf9;
+            code[n++] = 65;
+            code[n++] = 0x75;
+            code[n] = -(n + 1);
+            ++n;
+            uint64_t a = ((uint64_t)next_value(&seed) << 32) | i;
+            uint64_t b = UINT64_C(0xabcde00010000007);
+            uint64_t d = i & 16 ? a : next_value(&seed);
+            const uint64_t values[] = {a, b, 0, d};
+            for (unsigned r = 0; r < 2; ++r) {
+                uc_engine *uc = engines[r];
+                OK(uc_mem_write(uc, Code, code, n));
+                for (unsigned k = 0; k < 4; ++k) {
+                    uint32_t lo = values[k];
+                    if (mode)
+                        OK(uc_reg_write(uc, regs[k], &values[k]));
+                    else
+                        OK(uc_reg_write(uc, regs[k], &lo));
+                }
+                OK(uc_emu_start(uc, Code, Code + n, 0, (i & 16) ? 113 : 0));
+            }
+            for (unsigned k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {
+                bool full = mode && regs[k] != UC_X86_REG_EFLAGS;
+                TEST_CHECK(read_reg(engines[0], regs[k], full) ==
+                           read_reg(engines[1], regs[k], full));
+                TEST_MSG("mode=%u run=%u reg=%d", mode, i, regs[k]);
+            }
+        }
+        OK(uc_close(engines[0]));
+        OK(uc_close(engines[1]));
+    }
+}
+
 static void test_conditional_loop(void)
 {
     /* test al,0x80 / jz skip / add ebx,edx / add eax,13 / dec ecx / jnz.
@@ -2994,6 +3080,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"leaf_call_loops", test_leaf_call_loops},
              {"leaf_call_guards", test_leaf_call_guards},
              {"return_targets", test_return_targets},
+             {"loop_cmov", test_loop_cmov},
              {"conditional_loop", test_conditional_loop},
              {"condition_steps", test_condition_steps},
              {"lazy_zero", test_lazy_zero},
