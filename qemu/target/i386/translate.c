@@ -1688,6 +1688,21 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
 static void gen_inc(DisasContext *s1, MemOp ot, int d, int c)
 {
     TCGContext *tcg_ctx = s1->uc->tcg_ctx;
+    bool dynamic_reg = s1->cc_op == CC_OP_DYNAMIC && d != OR_TMP0 &&
+                       !(s1->prefix & PREFIX_LOCK);
+
+    /* INC and DEC already keep the incoming carry in CC_SRC. Test
+     * the live tag before loading the register operand, so no temporary
+     * crosses the branch. Memory forms must still fault before changing
+     * any of the lazy flags. */
+    if (dynamic_reg) {
+        TCGLabel *ready = gen_new_label(tcg_ctx);
+        tcg_gen_subi_i32(tcg_ctx, s1->tmp2_i32, tcg_ctx->cpu_cc_op, CC_OP_INCB);
+        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_LEU, s1->tmp2_i32,
+                            CC_OP_DECQ - CC_OP_INCB, ready);
+        gen_compute_eflags_c(s1, tcg_ctx->cpu_cc_src);
+        gen_set_label(tcg_ctx, ready);
+    }
 
     if (s1->prefix & PREFIX_LOCK) {
         if (d != OR_TMP0) {
@@ -1708,7 +1723,9 @@ static void gen_inc(DisasContext *s1, MemOp ot, int d, int c)
         gen_op_st_rm_T0_A0(s1, ot, d);
     }
 
-    gen_compute_eflags_c(s1, tcg_ctx->cpu_cc_src);
+    if (!dynamic_reg) {
+        gen_compute_eflags_c(s1, tcg_ctx->cpu_cc_src);
+    }
     tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s1->T0);
     set_cc_op(s1, (c > 0 ? CC_OP_INCB : CC_OP_DECB) + ot);
 }
