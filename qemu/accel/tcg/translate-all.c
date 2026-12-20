@@ -163,7 +163,6 @@ QEMU_BUILD_BUG_ON(CPU_TRACE_DSTATE_MAX_EVENTS >
  */
 #define V_L1_MIN_BITS 4
 #define V_L1_MAX_BITS (V_L2_BITS + 3)
-#define V_L1_MAX_SIZE (1 << V_L1_MAX_BITS)
 
 static void page_table_config_init(struct uc_struct *uc)
 {
@@ -415,7 +414,14 @@ static PageDesc *page_find_alloc(struct uc_struct *uc, tb_page_addr_t index, int
     void **lp;
     int i;
 
-    /* Level 1.  Always allocated.  */
+    /* A scalar-only engine has no translated pages. A probe before the
+     * first insertion should neither allocate nor walk the root. */
+    if (unlikely(!uc->l1_map)) {
+        if (!alloc) {
+            return NULL;
+        }
+        uc->l1_map = g_new0(void *, uc->v_l1_size);
+    }
     lp = uc->l1_map + ((index >> uc->v_l1_shift) & (uc->v_l1_size - 1));
 
     /* Level 2..N-1.  */
@@ -1331,7 +1337,6 @@ void tcg_exec_init(struct uc_struct *uc, uint32_t tb_size)
     tb_exec_lock(uc);
 #endif
     /* cpu_interrupt_handler is not used in uc1 */
-    uc->l1_map = g_malloc0(sizeof(void *) * V_L1_MAX_SIZE);
     /* Invalidate / Cache TBs */
     uc->uc_invalidate_tb = uc_invalidate_tb;
     uc->invalidate_trace = uc_invalidate_trace;
@@ -1436,6 +1441,10 @@ static void page_flush_tb_1(struct uc_struct *uc, int level, void **lp)
 static void page_flush_tb(struct uc_struct *uc)
 {
     int i, l1_sz = uc->v_l1_size;
+
+    if (!uc->l1_map) {
+        return;
+    }
 
     for (i = 0; i < l1_sz; i++) {
         page_flush_tb_1(uc, uc->v_l2_levels, uc->l1_map + i);
