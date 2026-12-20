@@ -197,6 +197,63 @@ static void test_uc_ctl_tb_growth(void)
     OK(uc_close(uc));
 }
 
+static void first_translation_hook(uc_engine *uc, uint64_t address,
+                                   uint32_t size, void *user_data)
+{
+    ++*(unsigned *)user_data;
+}
+
+/* Closing or flushing after scalar-only work must be safe. Both an
+ * explicit translation request and ordinary execution can be the first
+ * user of the translator, including with a hook installed after a flush. */
+static void test_uc_ctl_first_translation(void)
+{
+    const uint8_t code[] = {
+        0x83, 0xc0, 42,           /* add eax,42 */
+        0x0f, 0xc8,               /* bswap eax */
+        0xeb, 1, 0xcc             /* jmp over int3 */
+    };
+    const uint64_t start = 0x10000;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint32_t bytes, eax = 0;
+        unsigned calls = 0;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_ctl_set_tcg_buffer_size(uc, 4u << 20));
+        OK(uc_ctl_get_tcg_buffer_size(uc, &bytes));
+        TEST_CHECK(bytes == (4u << 20));
+        OK(uc_mem_map(uc, start, 4096, UC_PROT_ALL));
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        OK(uc_ctl_flush_tb(uc));
+        OK(uc_emu_start(uc, start, start + 3, 0, 1));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+        TEST_CHECK(eax == 42);
+        OK(uc_ctl_flush_tb(uc));
+        if (pass) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, first_translation_hook,
+                           &calls, 1, 0));
+            if (pass == 1) {
+                uc_tb tb;
+                OK(uc_ctl_request_cache(uc, start + 3, &tb));
+                TEST_CHECK(tb.pc == start + 3 && tb.icount == 2 &&
+                           tb.size == 4);
+            }
+            for (unsigned i = 0; i < 2; ++i) {
+                OK(uc_emu_start(uc, start + 3, start + sizeof(code), 0, 0));
+                OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+                TEST_CHECK(eax == (i ? 42u : 42u << 24));
+                TEST_CHECK(calls == 2 * (i + 1));
+                OK(uc_ctl_flush_tb(uc));
+            }
+            OK(uc_ctl_get_tcg_buffer_size(uc, &bytes));
+            TEST_CHECK(bytes == (4u << 20));
+            OK(uc_hook_del(uc, hook));
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_uc_ctl_tb_cache(void)
 {
     uc_engine *uc;
@@ -461,6 +518,7 @@ TEST_LIST = {
     {"test_uc_ctl_time_out", test_uc_ctl_time_out},
     {"test_uc_ctl_exits", test_uc_ctl_exits},
     {"test_uc_ctl_tb_cache", test_uc_ctl_tb_cache},
+    {"test_uc_ctl_first_translation", test_uc_ctl_first_translation},
     {"test_uc_ctl_tb_growth", test_uc_ctl_tb_growth},
 #ifdef UNICORN_HAS_ARM
     {"test_uc_ctl_change_page_size", test_uc_ctl_change_page_size},
