@@ -121,17 +121,18 @@ static void trace_flags(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
     trace->steps[index].flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
 }
 
+static const int regs32[] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX,
+                             UC_X86_REG_EBX, UC_X86_REG_ESP, UC_X86_REG_EBP,
+                             UC_X86_REG_ESI, UC_X86_REG_EDI};
+static const int regs64[] = {
+    UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+    UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+    UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
+    UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+
 static void differential(bool wide, bool loop, bool traced)
 {
     struct instruction_trace traces[2] = {0};
-    const int regs32[] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX,
-                          UC_X86_REG_EBX, UC_X86_REG_ESP, UC_X86_REG_EBP,
-                          UC_X86_REG_ESI, UC_X86_REG_EDI};
-    const int regs64[] = {
-        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
-        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
-        UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
-        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
     const int *regs = wide ? regs64 : regs32;
     int pc = wide ? UC_X86_REG_RIP : UC_X86_REG_EIP;
     unsigned nr = wide ? RegisterCount : RegisterCount / 2;
@@ -253,7 +254,15 @@ static void differential(bool wide, bool loop, bool traced)
             OK(uc_reg_write(cpu[i], UC_X86_REG_EFLAGS, &flags));
             OK(uc_ctl_flush_tb(cpu[i]));
             OK(uc_mem_write(cpu[i], start, code, n));
+            /* A block hook alone no longer forces a one-instruction step
+             * through TCG. An empty explicit exit list does. */
+            if (i == 1 && limit == 1) {
+                OK(uc_ctl_exits_enable(cpu[i]));
+            }
             OK(uc_emu_start(cpu[i], start, start + n, 0, limit));
+            if (i == 1 && limit == 1) {
+                OK(uc_ctl_exits_disable(cpu[i]));
+            }
             if (short_run) {
                 /* Resident decode, then byte-validated reuse. */
                 OK(uc_emu_start(cpu[i], start, start + n, 0, 0));
@@ -281,6 +290,58 @@ static void differential(bool wide, bool loop, bool traced)
     }
     OK(uc_close(cpu[0]));
     OK(uc_close(cpu[1]));
+}
+
+/* The virtual TLB supplies instruction bytes only. Reuse each site after
+ * changing its encoding, both with and without a live block observer. */
+static void test_virtual_steps(void)
+{
+    uint32_t seed = 391;
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uc_engine *cpu[2];
+        struct instruction_trace traces[2] = {0};
+        uc_hook hook;
+        for (unsigned j = 0; j < 2; ++j) {
+            OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &cpu[j]));
+            OK(uc_ctl_tlb_mode(cpu[j], UC_TLB_VIRTUAL));
+            OK(uc_mem_map(cpu[j], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_ctl_exits_enable(cpu[1]));
+        for (unsigned i = 0; i < 512; ++i) {
+            uint8_t code[16];
+            unsigned length = append_instruction(code, &seed, wide, false, true);
+            uint32_t flags = (next_value(&seed) & 0x8d5) | 2;
+            for (unsigned j = 0; j < 2; ++j) {
+                if (i == 256) {
+                    OK(uc_hook_add(cpu[j], &hook, UC_HOOK_BLOCK, trace_flags,
+                                   &traces[j], 1, 0));
+                }
+                traces[j].count = 0;
+                OK(uc_reg_write(cpu[j], UC_X86_REG_EFLAGS, &flags));
+                OK(uc_mem_write(cpu[j], Code, code, length));
+                for (unsigned n = 0; n < 3; ++n) {
+                    OK(uc_emu_start(cpu[j], Code, 0, 0, 1));
+                    TEST_CHECK(read_reg(cpu[j], UC_X86_REG_EIP, false) ==
+                               Code + length);
+                }
+            }
+            TEST_CHECK(traces[0].count == (i < 256 ? 0 : 3));
+            TEST_CHECK(traces[1].count == traces[0].count);
+            TEST_CHECK(!memcmp(traces[0].steps, traces[1].steps,
+                               traces[0].count * sizeof(traces[0].steps[0])));
+            TEST_CHECK(read_reg(cpu[0], UC_X86_REG_EFLAGS, false) ==
+                       read_reg(cpu[1], UC_X86_REG_EFLAGS, false));
+            unsigned nr = wide ? RegisterCount : RegisterCount / 2;
+            for (unsigned r = 0; r < nr; ++r) {
+                int reg = wide ? regs64[r] : regs32[r];
+                TEST_CHECK(read_reg(cpu[0], reg, wide) ==
+                           read_reg(cpu[1], reg, wide));
+                TEST_MSG("wide=%u sample=%u reg=%d", wide, i, reg);
+            }
+        }
+        OK(uc_close(cpu[0]));
+        OK(uc_close(cpu[1]));
+    }
 }
 
 static void test_traced_matrix(void)
@@ -2700,6 +2761,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"observed_fetch", test_observed_fetch},
              {"observed_forward_branches", test_observed_forward_branches},
              {"traced_matrix", test_traced_matrix},
+             {"virtual_steps", test_virtual_steps},
              {"scalar32", test_scalar32},
              {"scalar64", test_scalar64},
              {"loops32", test_loops32},
