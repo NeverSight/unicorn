@@ -248,16 +248,20 @@ static inline uint16_t mipsdsp_sat_add_u16(uint16_t a, uint16_t b,
 static inline int32_t mipsdsp_sat32_acc_q31(int32_t acc, int32_t a,
                                             CPUMIPSState *env)
 {
-    int64_t temp;
+#ifndef TARGET_MIPS64
+    /* MAQ_SA.W.PHL/PHR saturate the wrapped 64-bit sum to Q31. */
+    uint64_t acc_bits = ((uint64_t)env->active_tc.HI[acc] << 32) |
+                        (uint32_t)env->active_tc.LO[acc];
+    uint64_t sum = acc_bits + (uint64_t)(int64_t)a;
+    if (sum <= INT32_MAX || sum >= UINT64_C(0xffffffff80000000)) {
+        return (int32_t)sum;
+    }
+    set_DSPControl_overflow_flag(1, 16 + acc, env);
+    return sum >> 63 ? INT32_MIN : INT32_MAX;
+#else
+    int64_t temp = (uint64_t)env->active_tc.LO[acc];
     int32_t temp32, temp31, result;
     int64_t temp_sum;
-
-#ifndef TARGET_MIPS64
-    temp = ((uint64_t)env->active_tc.HI[acc] << 32) |
-           (uint64_t)env->active_tc.LO[acc];
-#else
-    temp = (uint64_t)env->active_tc.LO[acc];
-#endif
 
     temp_sum = (int64_t)a + temp;
 
@@ -275,6 +279,7 @@ static inline int32_t mipsdsp_sat32_acc_q31(int32_t acc, int32_t a,
     }
 
     return result;
+#endif
 }
 
 #ifdef TARGET_MIPS64
@@ -354,9 +359,9 @@ static inline int32_t mipsdsp_mul_u16_u16(int32_t a, int32_t b)
 }
 
 #ifdef TARGET_MIPS64
-static inline int32_t mipsdsp_mul_i32_i32(int32_t a, int32_t b)
+static inline int64_t mipsdsp_mul_i32_i32(int32_t a, int32_t b)
 {
-    return a * b;
+    return (int64_t)a * (int64_t)b;
 }
 #endif
 
@@ -541,24 +546,22 @@ static inline void mipsdsp_rndrashift_acc(uint64_t *p,
                                           uint32_t shift,
                                           CPUMIPSState *env)
 {
-    int64_t tempB, tempA;
+    uint64_t tempB, tempA;
 
     tempB = env->active_tc.HI[ac];
     tempA = env->active_tc.LO[ac];
     shift = shift & 0x3F;
 
+    p[2] = (int64_t)tempB >> 63;
     if (shift == 0) {
-        p[2] = tempB >> 63;
         p[1] = (tempB << 1) | (tempA >> 63);
         p[0] = tempA << 1;
+    } else if (shift == 1) {
+        p[0] = tempA;
+        p[1] = tempB;
     } else {
         p[0] = (tempB << (65 - shift)) | (tempA >> (shift - 1));
         p[1] = (int64_t)tempB >> (shift - 1);
-        if (tempB >= 0) {
-            p[2] = 0x0;
-        } else {
-            p[2] = ~0ull;
-        }
     }
 }
 #endif
@@ -2827,10 +2830,10 @@ void helper_##name(target_ulong rs, target_ulong rt, uint32_t ac,    \
 {                                                                    \
     int32_t rs1, rs0;                                                \
     int32_t rt1, rt0;                                                \
-    int64_t tempBL[2], tempAL[2];                                    \
-    int64_t acc[2];                                                  \
-    int64_t temp[2];                                                 \
-    int64_t temp_sum;                                                \
+    uint64_t tempBL[2], tempAL[2];                                   \
+    uint64_t acc[2];                                                 \
+    uint64_t temp[2];                                                \
+    uint64_t temp_sum;                                               \
                                                                      \
     temp[0] = 0x00;                                                  \
     temp[1] = 0x00;                                                  \
@@ -2842,13 +2845,13 @@ void helper_##name(target_ulong rs, target_ulong rt, uint32_t ac,    \
         tempBL[0] = (int64_t)mipsdsp_##func(rs1, rt1);               \
         tempAL[0] = (int64_t)mipsdsp_##func(rs0, rt0);               \
                                                                      \
-        if (tempBL[0] >= 0) {                                        \
+        if (!(tempBL[0] >> 63)) {                                    \
             tempBL[1] = 0x0;                                         \
         } else {                                                     \
             tempBL[1] = ~0ull;                                       \
         }                                                            \
                                                                      \
-        if (tempAL[0] >= 0) {                                        \
+        if (!(tempAL[0] >> 63)) {                                    \
             tempAL[1] = 0x0;                                         \
         } else {                                                     \
             tempAL[1] = ~0ull;                                       \
@@ -3237,8 +3240,10 @@ target_ulong helper_dextr_r_w(target_ulong ac, target_ulong shift,
 
     temp128 = temp[2] & 0x01;
 
-    if ((temp128 != 0 || temp[1] != 0) &&
-       (temp128 != 1 || temp[1] != ~0ull)) {
+    /* The rounded word's sign is bit 32 of the guard-bit representation. */
+    if ((temp128 != 0 || temp[1] != 0 || (temp[0] >> 32) != 0) &&
+        (temp128 != 1 || temp[1] != UINT64_MAX ||
+         (temp[0] >> 32) != UINT32_MAX)) {
         set_DSPControl_overflow_flag(1, 23, env);
     }
 
@@ -3264,8 +3269,9 @@ target_ulong helper_dextr_rs_w(target_ulong ac, target_ulong shift,
 
     temp128 = temp[2] & 0x01;
 
-    if ((temp128 != 0 || temp[1] != 0) &&
-       (temp128 != 1 || temp[1] != ~0ull)) {
+    if ((temp128 != 0 || temp[1] != 0 || (temp[0] >> 32) != 0) &&
+        (temp128 != 1 || temp[1] != UINT64_MAX ||
+         (temp[0] >> 32) != UINT32_MAX)) {
         if (temp128 == 0) {
             temp[0] = 0x0FFFFFFFF;
         } else {
@@ -3388,24 +3394,19 @@ target_ulong helper_extr_s_h(target_ulong ac, target_ulong shift,
 target_ulong helper_dextr_s_h(target_ulong ac, target_ulong shift,
                               CPUMIPSState *env)
 {
-    int64_t temp[2];
-    uint32_t temp127;
+    uint64_t temp[2];
 
     shift = shift & 0x1F;
 
-    mipsdsp_rashift_acc((uint64_t *)temp, ac, shift, env);
+    mipsdsp_rashift_acc(temp, ac, shift, env);
 
-    temp127 = (temp[1] >> 63) & 0x01;
-
-    if ((temp127 == 0) && (temp[1] > 0 || temp[0] > 32767)) {
-        temp[0] &= 0xFFFF0000;
-        temp[0] |= 0x00007FFF;
+    if (!(temp[1] >> 63) && (temp[1] != 0 || temp[0] > INT16_MAX)) {
+        temp[0] = INT16_MAX;
         set_DSPControl_overflow_flag(1, 23, env);
-    } else if ((temp127 == 1) &&
-            (temp[1] < 0xFFFFFFFFFFFFFFFFll
-             || temp[0] < 0xFFFFFFFFFFFF1000ll)) {
-        temp[0] &= 0xFFFF0000;
-        temp[0] |= 0x00008000;
+    } else if ((temp[1] >> 63) &&
+               (temp[1] != UINT64_MAX ||
+                temp[0] < UINT64_C(0xffffffffffff8000))) {
+        temp[0] = UINT64_C(0xffffffffffff8000);
         set_DSPControl_overflow_flag(1, 23, env);
     }
 
@@ -3466,6 +3467,21 @@ target_ulong helper_extpdp(target_ulong ac, target_ulong size,
 
 
 #if defined(TARGET_MIPS64)
+static uint64_t mipsdsp_extract_acc(uint64_t hi, uint64_t lo,
+                                  unsigned start, unsigned size)
+{
+    uint64_t value;
+
+    if (start == 0) {
+        value = lo;
+    } else if (start >= 64) {
+        value = hi >> (start - 64);
+    } else {
+        value = (hi << (64 - start)) | (lo >> start);
+    }
+    return value & (UINT64_MAX >> (63 - size));
+}
+
 target_ulong helper_dextp(target_ulong ac, target_ulong size, CPUMIPSState *env)
 {
     int start_pos;
@@ -3485,8 +3501,7 @@ target_ulong helper_dextp(target_ulong ac, target_ulong size, CPUMIPSState *env)
     sub = start_pos - (size + 1);
 
     if (sub >= -1) {
-        temp = (tempB << (64 - len)) | (tempA >> len);
-        temp = temp & ((1ULL << (size + 1)) - 1);
+        temp = mipsdsp_extract_acc(tempB, tempA, len, size);
         set_DSPControl_efi(0, env);
     } else {
         set_DSPControl_efi(1, env);
@@ -3514,8 +3529,7 @@ target_ulong helper_dextpdp(target_ulong ac, target_ulong size,
     sub = start_pos - (size + 1);
 
     if (sub >= -1) {
-        temp = (tempB << (64 - len)) | (tempA >> len);
-        temp = temp & ((1ULL << (size + 1)) - 1);
+        temp = mipsdsp_extract_acc(tempB, tempA, len, size);
         set_DSPControl_pos(sub, env);
         set_DSPControl_efi(0, env);
     } else {
@@ -3563,7 +3577,10 @@ void helper_dshilo(target_ulong shift, target_ulong ac, CPUMIPSState *env)
     tempB = env->active_tc.HI[ac];
     tempA = env->active_tc.LO[ac];
 
-    if (shift_t != 0) {
+    if (shift_t == -64) {
+        tempB = tempA;
+        tempA = 0;
+    } else if (shift_t != 0) {
         if (shift_t >= 0) {
             tempA = (tempB << (64 - shift_t)) | (tempA >> shift_t);
             tempB = tempB >> shift_t;

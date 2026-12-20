@@ -471,6 +471,9 @@ struct uc_context {
     uc_arch arch;         // the arch of this context
     int snapshot_level;   // the memory snapshot level to restore
     FlatView *fv;         // The current flatview of the memory
+    // The saved CPU state. Register readers treat this as the CPU's own state
+    // type, whose 16-byte aligned fields an x86 compiler reads with aligned
+    // vector operands, so the header must not leave it misaligned.
     QEMU_ALIGN(UC_CONTEXT_ALIGNMENT, char data[0]);
 };
 

@@ -147,24 +147,16 @@ enum {
     OPC_PCREL    = (0x3B << 26),
 };
 
-/* PC-relative address computation / loads  */
-#define MASK_OPC_PCREL_TOP2BITS(op) (MASK_OP_MAJOR(op) | (op & (3 << 19)))
-#define MASK_OPC_PCREL_TOP5BITS(op) (MASK_OP_MAJOR(op) | (op & (0x1f << 16)))
+/* Classic and microMIPS R6 share the PCREL minor opcode in bits 20..16. */
 enum {
-    /* Instructions determined by bits 19 and 20 */
-    OPC_ADDIUPC = OPC_PCREL | (0 << 19),
-    R6_OPC_LWPC = OPC_PCREL | (1 << 19),
-    OPC_LWUPC   = OPC_PCREL | (2 << 19),
-
-    /* Instructions determined by bits 16 ... 20 */
-    OPC_AUIPC   = OPC_PCREL | (0x1e << 16),
-    OPC_ALUIPC  = OPC_PCREL | (0x1f << 16),
-
-    /* Other */
-    R6_OPC_LDPC = OPC_PCREL | (6 << 18),
+    PCREL_ADDIUPC = 0x00,
+    PCREL_LWPC    = 0x08,
+    PCREL_LWUPC   = 0x10,
+    PCREL_LDPC    = 0x18,
+    PCREL_AUIPC   = 0x1e,
+    PCREL_ALUIPC  = 0x1f,
 };
 
-/* MIPS special opcodes */
 #define MASK_SPECIAL(op)            (MASK_OP_MAJOR(op) | (op & 0x3F))
 
 enum {
@@ -4471,60 +4463,32 @@ static void gen_HILO1_tx79(DisasContext *ctx, uint32_t opc, int reg)
 static void gen_HILO(DisasContext *ctx, uint32_t opc, int acc, int reg)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    if (acc != 0) {
+        check_dsp(ctx);
+    }
+
     if (reg == 0 && (opc == OPC_MFHI || opc == OPC_MFLO)) {
         /* Treat as NOP. */
         return;
     }
 
-    if (acc != 0) {
-        check_dsp(ctx);
-    }
-
     switch (opc) {
     case OPC_MFHI:
-#if defined(TARGET_MIPS64)
-        if (acc != 0) {
-            tcg_gen_ext32s_tl(tcg_ctx, tcg_ctx->cpu_gpr[reg], tcg_ctx->cpu_HI[acc]);
-        } else
-#endif
-        {
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr[reg], tcg_ctx->cpu_HI[acc]);
-        }
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr[reg], tcg_ctx->cpu_HI[acc]);
         break;
     case OPC_MFLO:
-#if defined(TARGET_MIPS64)
-        if (acc != 0) {
-            tcg_gen_ext32s_tl(tcg_ctx, tcg_ctx->cpu_gpr[reg], tcg_ctx->cpu_LO[acc]);
-        } else
-#endif
-        {
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr[reg], tcg_ctx->cpu_LO[acc]);
-        }
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr[reg], tcg_ctx->cpu_LO[acc]);
         break;
     case OPC_MTHI:
         if (reg != 0) {
-#if defined(TARGET_MIPS64)
-            if (acc != 0) {
-                tcg_gen_ext32s_tl(tcg_ctx, tcg_ctx->cpu_HI[acc], tcg_ctx->cpu_gpr[reg]);
-            } else
-#endif
-            {
-                tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_HI[acc], tcg_ctx->cpu_gpr[reg]);
-            }
+            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_HI[acc], tcg_ctx->cpu_gpr[reg]);
         } else {
             tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_HI[acc], 0);
         }
         break;
     case OPC_MTLO:
         if (reg != 0) {
-#if defined(TARGET_MIPS64)
-            if (acc != 0) {
-                tcg_gen_ext32s_tl(tcg_ctx, tcg_ctx->cpu_LO[acc], tcg_ctx->cpu_gpr[reg]);
-            } else
-#endif
-            {
-                tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_LO[acc], tcg_ctx->cpu_gpr[reg]);
-            }
+            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_LO[acc], tcg_ctx->cpu_gpr[reg]);
         } else {
             tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_LO[acc], 0);
         }
@@ -4541,68 +4505,58 @@ static inline void gen_r6_ld(TCGContext *tcg_ctx, target_long addr, int reg, int
     tcg_temp_free(tcg_ctx, t0);
 }
 
-static inline void gen_pcrel(DisasContext *ctx, int opc, target_ulong pc,
-                             int rs)
+static void gen_pcrel(DisasContext *ctx, int rt)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
-    target_long offset;
-    target_long addr;
+    target_ulong pc = ctx->base.pc_next;
+    unsigned minor = extract32(ctx->opcode, 16, 5);
+    target_long offset, addr;
 
-    switch (MASK_OPC_PCREL_TOP2BITS(opc)) {
-    case OPC_ADDIUPC:
-        if (rs != 0) {
+    switch (minor & 0x18) {
+    case PCREL_ADDIUPC:
+        if (rt) {
             offset = sextract32(ctx->opcode << 2, 0, 21);
-            addr = addr_add(ctx, pc, offset);
-            tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_gpr[rs], addr);
+            addr = addr_add(ctx, pc & ~3, offset);
+            tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_gpr[rt], addr);
         }
-        break;
-    case R6_OPC_LWPC:
+        return;
+    case PCREL_LWPC:
         offset = sextract32(ctx->opcode << 2, 0, 21);
-        addr = addr_add(ctx, pc, offset);
-        gen_r6_ld(tcg_ctx, addr, rs, ctx->mem_idx, MO_TESL);
-        break;
+        addr = addr_add(ctx, pc & ~3, offset);
+        gen_r6_ld(tcg_ctx, addr, rt, ctx->mem_idx, MO_TESL);
+        return;
 #if defined(TARGET_MIPS64)
-    case OPC_LWUPC:
+    case PCREL_LWUPC:
         check_mips_64(ctx);
         offset = sextract32(ctx->opcode << 2, 0, 21);
-        addr = addr_add(ctx, pc, offset);
-        gen_r6_ld(tcg_ctx, addr, rs, ctx->mem_idx, MO_TEUL);
-        break;
+        addr = addr_add(ctx, pc & ~3, offset);
+        gen_r6_ld(tcg_ctx, addr, rt, ctx->mem_idx, MO_TEUL);
+        return;
 #endif
-    default:
-        switch (MASK_OPC_PCREL_TOP5BITS(opc)) {
-        case OPC_AUIPC:
-            if (rs != 0) {
-                offset = sextract32(ctx->opcode, 0, 16) << 16;
-                addr = addr_add(ctx, pc, offset);
-                tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_gpr[rs], addr);
-            }
-            break;
-        case OPC_ALUIPC:
-            if (rs != 0) {
-                offset = sextract32(ctx->opcode, 0, 16) << 16;
-                addr = ~0xFFFF & addr_add(ctx, pc, offset);
-                tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_gpr[rs], addr);
-            }
-            break;
-#if defined(TARGET_MIPS64)
-        case R6_OPC_LDPC: /* bits 16 and 17 are part of immediate */
-        case R6_OPC_LDPC + (1 << 16):
-        case R6_OPC_LDPC + (2 << 16):
-        case R6_OPC_LDPC + (3 << 16):
-            check_mips_64(ctx);
-            offset = sextract32(ctx->opcode << 3, 0, 21);
-            addr = addr_add(ctx, (pc & ~0x7), offset);
-            gen_r6_ld(tcg_ctx, addr, rs, ctx->mem_idx, MO_TEQ);
-            break;
-#endif
-        default:
-            MIPS_INVAL("OPC_PCREL");
-            generate_exception_end(ctx, EXCP_RI);
-            break;
-        }
-        break;
     }
+
+    if (minor == PCREL_AUIPC || minor == PCREL_ALUIPC) {
+        if (rt) {
+            offset = (int32_t)(ctx->opcode << 16);
+            addr = addr_add(ctx, pc, offset);
+            if (minor == PCREL_ALUIPC) {
+                addr &= ~(target_ulong)0xffff;
+            }
+            tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_gpr[rt], addr);
+        }
+        return;
+    }
+#if defined(TARGET_MIPS64)
+    if ((minor & 0x1c) == PCREL_LDPC) {
+        check_mips_64(ctx);
+        offset = sextract32(ctx->opcode << 3, 0, 21);
+        addr = addr_add(ctx, pc & ~7, offset);
+        gen_r6_ld(tcg_ctx, addr, rt, ctx->mem_idx, MO_TEQ);
+        return;
+    }
+#endif
+    MIPS_INVAL("OPC_PCREL");
+    generate_exception_end(ctx, EXCP_RI);
 }
 
 static void gen_r6_muldiv(DisasContext *ctx, int opc, int rd, int rs, int rt)
@@ -11328,7 +11282,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
             if (ctx->abs2008) {
                 tcg_gen_andi_i32(tcg_ctx, fp0, fp0, 0x7fffffffUL);
             } else {
-                gen_helper_float_abs_s(tcg_ctx, fp0, fp0);
+                gen_helper_float_abs_s(tcg_ctx, fp0, tcg_ctx->cpu_env, fp0);
             }
             gen_store_fpr32(ctx, fp0, fd);
             tcg_temp_free_i32(tcg_ctx, fp0);
@@ -11351,7 +11305,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
             if (ctx->abs2008) {
                 tcg_gen_xori_i32(tcg_ctx, fp0, fp0, 1UL << 31);
             } else {
-                gen_helper_float_chs_s(tcg_ctx, fp0, fp0);
+                gen_helper_float_chs_s(tcg_ctx, fp0, tcg_ctx->cpu_env, fp0);
             }
             gen_store_fpr32(ctx, fp0, fd);
             tcg_temp_free_i32(tcg_ctx, fp0);
@@ -11866,7 +11820,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
             if (ctx->abs2008) {
                 tcg_gen_andi_i64(tcg_ctx, fp0, fp0, 0x7fffffffffffffffULL);
             } else {
-                gen_helper_float_abs_d(tcg_ctx, fp0, fp0);
+                gen_helper_float_abs_d(tcg_ctx, fp0, tcg_ctx->cpu_env, fp0);
             }
             gen_store_fpr64(ctx, fp0, fd);
             tcg_temp_free_i64(tcg_ctx, fp0);
@@ -11891,7 +11845,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
             if (ctx->abs2008) {
                 tcg_gen_xori_i64(tcg_ctx, fp0, fp0, 1ULL << 63);
             } else {
-                gen_helper_float_chs_d(tcg_ctx, fp0, fp0);
+                gen_helper_float_chs_d(tcg_ctx, fp0, tcg_ctx->cpu_env, fp0);
             }
             gen_store_fpr64(ctx, fp0, fd);
             tcg_temp_free_i64(tcg_ctx, fp0);
@@ -12423,7 +12377,11 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
             TCGv_i64 fp0 = tcg_temp_new_i64(tcg_ctx);
 
             gen_load_fpr64(ctx, fp0, fs);
-            gen_helper_float_abs_ps(tcg_ctx, fp0, fp0);
+            if (ctx->abs2008) {
+                tcg_gen_andi_i64(tcg_ctx, fp0, fp0, 0x7fffffff7fffffffULL);
+            } else {
+                gen_helper_float_abs_ps(tcg_ctx, fp0, tcg_ctx->cpu_env, fp0);
+            }
             gen_store_fpr64(ctx, fp0, fd);
             tcg_temp_free_i64(tcg_ctx, fp0);
         }
@@ -12444,7 +12402,11 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
             TCGv_i64 fp0 = tcg_temp_new_i64(tcg_ctx);
 
             gen_load_fpr64(ctx, fp0, fs);
-            gen_helper_float_chs_ps(tcg_ctx, fp0, fp0);
+            if (ctx->abs2008) {
+                tcg_gen_xori_i64(tcg_ctx, fp0, fp0, 0x8000000080000000ULL);
+            } else {
+                gen_helper_float_chs_ps(tcg_ctx, fp0, tcg_ctx->cpu_env, fp0);
+            }
             gen_store_fpr64(ctx, fp0, fd);
             tcg_temp_free_i64(tcg_ctx, fp0);
         }
@@ -14688,28 +14650,6 @@ enum {
     LW32 = 0x3f
 };
 
-/* PCREL Instructions perform PC-Relative address calculation. bits 20..16 */
-enum {
-    ADDIUPC_00 = 0x00,
-    ADDIUPC_01 = 0x01,
-    ADDIUPC_02 = 0x02,
-    ADDIUPC_03 = 0x03,
-    ADDIUPC_04 = 0x04,
-    ADDIUPC_05 = 0x05,
-    ADDIUPC_06 = 0x06,
-    ADDIUPC_07 = 0x07,
-    AUIPC = 0x1e,
-    ALUIPC = 0x1f,
-    LWPC_08 = 0x08,
-    LWPC_09 = 0x09,
-    LWPC_0A = 0x0A,
-    LWPC_0B = 0x0B,
-    LWPC_0C = 0x0C,
-    LWPC_0D = 0x0D,
-    LWPC_0E = 0x0E,
-    LWPC_0F = 0x0F,
-};
-
 /* POOL32A encoding of minor opcode field */
 
 enum {
@@ -15043,9 +14983,11 @@ enum {
     MFC1 = 0x80,
     CVT_S_PL = 0x84,
     TRUNC_L = 0x8c,
+    DMFC1 = 0x90,
     MTC1 = 0xa0,
     CVT_S_PU = 0xa4,
     TRUNC_W = 0xac,
+    DMTC1 = 0xb0,
     MFHC1 = 0xc0,
     ROUND_L = 0xcc,
     MTHC1 = 0xe0,
@@ -16038,6 +15980,16 @@ static void gen_pool32fxf(DisasContext *ctx, int rt, int rs)
     case FLOAT_1BIT_FMT(MTC1, 0):
         mips32_op = OPC_MTC1;
         goto do_cp1;
+#if defined(TARGET_MIPS64)
+    case DMFC1:
+        check_mips_64(ctx);
+        mips32_op = OPC_DMFC1;
+        goto do_cp1;
+    case DMTC1:
+        check_mips_64(ctx);
+        mips32_op = OPC_DMTC1;
+        goto do_cp1;
+#endif
     case FLOAT_1BIT_FMT(MFHC1, 0):
         mips32_op = OPC_MFHC1;
         goto do_cp1;
@@ -16264,6 +16216,268 @@ static void gen_pool32fxf(DisasContext *ctx, int rt, int rs)
     }
 }
 
+#if defined(TARGET_MIPS64)
+/* microMIPS64 Volume II-B, POOL32Sxf. The unary operations retain their
+ * register fields across revisions. R6 replaces the HI/LO arithmetic. */
+static void gen_micromips64_pool32sxf(DisasContext *ctx, int rs, int rt)
+{
+    uint32_t opc;
+
+    switch (ctx->opcode & 0xffff) {
+    case 0x5b3c:
+        gen_cl(ctx, OPC_DCLZ, rt, rs);
+        return;
+    case 0x4b3c:
+        gen_cl(ctx, OPC_DCLO, rt, rs);
+        return;
+    case 0x7b3c:
+        gen_bshfl(ctx, OPC_DSBH, rs, rt);
+        return;
+    case 0xfb3c:
+        gen_bshfl(ctx, OPC_DSHD, rs, rt);
+        return;
+    case 0x0b3c:
+        check_insn(ctx, ISA_MIPS32R6);
+        gen_bitswap(ctx, OPC_DBITSWAP, rs, rt);
+        return;
+    case 0x8b3c:
+        opc = OPC_DMULT;
+        break;
+    case 0x9b3c:
+        opc = OPC_DMULTU;
+        break;
+    case 0xab3c:
+        opc = OPC_DDIV;
+        break;
+    case 0xbb3c:
+        opc = OPC_DDIVU;
+        break;
+    default:
+        generate_exception_end(ctx, EXCP_RI);
+        return;
+    }
+    check_insn_opc_removed(ctx, ISA_MIPS32R6);
+    gen_muldiv(ctx, opc, 0, rs, rt);
+}
+
+/* These POOL32S register fields are shared by legacy and R6 scalar ops. */
+static bool gen_micromips64_scalar(DisasContext *ctx, int rs, int rt, int rd)
+{
+    uint32_t opc;
+
+    switch (ctx->opcode & 0x7ff) {
+    case 0x110:
+        gen_arith(ctx, OPC_DADD, rd, rs, rt);
+        return true;
+    case 0x150:
+        gen_arith(ctx, OPC_DADDU, rd, rs, rt);
+        return true;
+    case 0x190:
+        gen_arith(ctx, OPC_DSUB, rd, rs, rt);
+        return true;
+    case 0x1d0:
+        gen_arith(ctx, OPC_DSUBU, rd, rs, rt);
+        return true;
+    case 0x000:
+        opc = OPC_DSLL;
+        break;
+    case 0x040:
+        opc = OPC_DSRL;
+        break;
+    case 0x080:
+        opc = OPC_DSRA;
+        break;
+    case 0x0c0:
+        opc = OPC_DROTR;
+        break;
+    case 0x008:
+        opc = OPC_DSLL32;
+        break;
+    case 0x048:
+        opc = OPC_DSRL32;
+        break;
+    case 0x088:
+        /* The R6.05 instruction diagram and opcode map disagree on DSRA32. */
+        if (ctx->insn_flags & ISA_MIPS32R6) {
+            return false;
+        }
+        opc = OPC_DSRA32;
+        break;
+    case 0x0c8:
+        opc = OPC_DROTR32;
+        break;
+    case 0x010:
+        gen_shift(ctx, OPC_DSLLV, rd, rs, rt);
+        return true;
+    case 0x050:
+        gen_shift(ctx, OPC_DSRLV, rd, rs, rt);
+        return true;
+    case 0x090:
+        gen_shift(ctx, OPC_DSRAV, rd, rs, rt);
+        return true;
+    case 0x0d0:
+        gen_shift(ctx, OPC_DROTRV, rd, rs, rt);
+        return true;
+    default:
+        /* Bit fields use bits 10..6 for the position in both revisions. */
+        switch (ctx->opcode & 63) {
+        case 0x2c:
+            opc = OPC_DEXT;
+            break;
+        case 0x24:
+            opc = OPC_DEXTM;
+            break;
+        case 0x14:
+            opc = OPC_DEXTU;
+            break;
+        case 0x0c:
+            opc = OPC_DINS;
+            break;
+        case 0x04:
+            /* In R6.05 these DINSM fields are shared with the DSRA32 and
+             * DLSA instruction diagrams. Keep the ambiguous words reserved. */
+            if ((ctx->insn_flags & ISA_MIPS32R6) &&
+                ((ctx->opcode & 0x7ff) == 0x084 ||
+                 (ctx->opcode & 0x1ff) == 0x104)) {
+                return false;
+            }
+            opc = OPC_DINSM;
+            break;
+        case 0x34:
+            opc = OPC_DINSU;
+            break;
+        default:
+            return false;
+        }
+        gen_bitops(ctx, opc, rt, rs, extract32(ctx->opcode, 6, 5), rd);
+        return true;
+    }
+    gen_shift_imm(ctx, opc, rt, rs, rd);
+    return true;
+}
+
+/* Pre-R6 wide scalar instructions used by microMIPS64 function frames and
+ * integer arguments to COP1. Keep the legacy pool separate from R6 opcodes. */
+static bool decode_micromips64_legacy(DisasContext *ctx)
+{
+    uint32_t word = ctx->opcode;
+    unsigned major = word >> 26;
+    int rt = extract32(word, 21, 5), rs = extract32(word, 16, 5);
+    int rd = extract32(word, 11, 5);
+    if ((ctx->insn_flags & ISA_MIPS32R6) ||
+        !(major == POOL32S || major == DADDIU32 || major == SD32 ||
+          major == LD32)) {
+        return false;
+    }
+    check_mips_64(ctx);
+    switch (major) {
+    case DADDIU32:
+        gen_arith_imm(ctx, OPC_DADDIU, rt, rs, (int16_t)word);
+        return true;
+    case LD32:
+        gen_ld(ctx, OPC_LD, rt, rs, (int16_t)word);
+        return true;
+    case SD32:
+        gen_st(ctx, OPC_SD, rt, rs, (int16_t)word);
+        return true;
+    }
+    if ((word & 63) == 0x3c) {
+        gen_micromips64_pool32sxf(ctx, rs, rt);
+        return true;
+    }
+    if (!gen_micromips64_scalar(ctx, rs, rt, rd)) {
+        generate_exception_end(ctx, EXCP_RI);
+    }
+    return true;
+}
+
+/* microMIPS64 Volume II-B, revision 6.05. Decode physical fields here;
+ * use the existing TCG operations, without rewriting to classic opcodes. */
+static bool decode_micromips64_r6(DisasContext *ctx)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    uint32_t word = ctx->opcode;
+    unsigned major = word >> 26;
+    int rt = extract32(word, 21, 5), rs = extract32(word, 16, 5);
+    int rd = extract32(word, 11, 5);
+    int16_t imm = word;
+    if (!(ctx->insn_flags & ISA_MIPS32R6) ||
+        !(major == POOL32S || major == DADDIU32 || major == SD32 ||
+          major == LD32 || major == JALX32 ||
+          (major == POOL32I && (rt == 16 || rt == 17)))) {
+        return false;
+    }
+    check_mips_64(ctx);
+    switch (major) {
+    case DADDIU32:
+        gen_arith_imm(ctx, OPC_DADDIU, rt, rs, imm);
+        return true;
+    case LD32:
+        gen_ld(ctx, OPC_LD, rt, rs, imm);
+        return true;
+    case SD32:
+        gen_st(ctx, OPC_SD, rt, rs, imm);
+        return true;
+    case POOL32I: /* DATI / DAHI */
+        if (rs) {
+            uint64_t addend = (uint64_t)(int64_t)imm << (rt == 16 ? 48 : 32);
+            tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr[rs],
+                           tcg_ctx->cpu_gpr[rs], addend);
+        }
+        return true;
+    case JALX32: /* DAUI in Release 6 */
+        if (!rs) {
+            generate_exception_end(ctx, EXCP_RI);
+        } else if (rt) {
+            tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr[rt],
+                           tcg_ctx->cpu_gpr[rs], (int64_t)imm * 65536);
+        }
+        return true;
+    case POOL32S:
+        switch (word & 0x7ff) {
+        case 0x018:
+            gen_r6_muldiv(ctx, R6_OPC_DMUL, rd, rs, rt);
+            return true;
+        case 0x058:
+            gen_r6_muldiv(ctx, R6_OPC_DMUH, rd, rs, rt);
+            return true;
+        case 0x098:
+            gen_r6_muldiv(ctx, R6_OPC_DMULU, rd, rs, rt);
+            return true;
+        case 0x0d8:
+            gen_r6_muldiv(ctx, R6_OPC_DMUHU, rd, rs, rt);
+            return true;
+        case 0x118:
+            gen_r6_muldiv(ctx, R6_OPC_DDIV, rd, rs, rt);
+            return true;
+        case 0x158:
+            gen_r6_muldiv(ctx, R6_OPC_DMOD, rd, rs, rt);
+            return true;
+        case 0x198:
+            gen_r6_muldiv(ctx, R6_OPC_DDIVU, rd, rs, rt);
+            return true;
+        case 0x1d8:
+            gen_r6_muldiv(ctx, R6_OPC_DMODU, rd, rs, rt);
+            return true;
+        }
+        if (gen_micromips64_scalar(ctx, rs, rt, rd)) {
+            return true;
+        }
+        if ((word & 0xff) == 0x1c) {
+            gen_align(ctx, 64, rd, rs, rt, extract32(word, 8, 3));
+            return true;
+        }
+        if ((word & 63) == 0x3c) {
+            gen_micromips64_pool32sxf(ctx, rs, rt);
+            return true;
+        }
+        generate_exception_end(ctx, EXCP_RI);
+        return true;
+    }
+    g_assert_not_reached();
+}
+#endif
+
 static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
 {
     int32_t offset;
@@ -16275,6 +16489,12 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
 
     insn = cpu_lduw_code(env, ctx->base.pc_next + 2);
     ctx->opcode = (ctx->opcode << 16) | insn;
+
+#if defined(TARGET_MIPS64)
+    if (decode_micromips64_r6(ctx) || decode_micromips64_legacy(ctx)) {
+        return;
+    }
+#endif
 
     rt = (ctx->opcode >> 21) & 0x1f;
     rs = (ctx->opcode >> 16) & 0x1f;
@@ -16444,13 +16664,16 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
             gen_bitops(ctx, OPC_INS, rt, rs, rr, rd);
             return;
         case LSA:
-            check_insn(ctx, ISA_MIPS32R6);
-            gen_lsa(ctx, OPC_LSA, rd, rs, rt,
-                    extract32(ctx->opcode, 9, 2));
-            break;
         case ALIGN:
+            if (extract32(ctx->opcode, 6, 3) != 0) {
+                goto pool32a_invalid;
+            }
             check_insn(ctx, ISA_MIPS32R6);
-            gen_align(ctx, 32, rd, rs, rt, extract32(ctx->opcode, 9, 2));
+            if (minor == LSA) {
+                gen_lsa(ctx, OPC_LSA, rd, rs, rt, extract32(ctx->opcode, 9, 2));
+            } else {
+                gen_align(ctx, 32, rd, rs, rt, extract32(ctx->opcode, 9, 2));
+            }
             break;
         case EXT:
             gen_bitops(ctx, OPC_EXT, rt, rs, rr, rd);
@@ -17205,11 +17428,17 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         case LWU:
             check_insn(ctx, ISA_MIPS3);
             check_mips_64(ctx);
+            /* LWU retains its signed 12-bit displacement in Release 6. */
+            offset = sextract32(ctx->opcode, 0, 12);
             mips32_op = OPC_LWU;
             goto do_ld_lr;
         case LLD:
             check_insn(ctx, ISA_MIPS3);
             check_mips_64(ctx);
+            if ((ctx->insn_flags & ISA_MIPS32R6) && (ctx->opcode & 0xe00)) {
+                generate_exception_end(ctx, EXCP_RI);
+                break;
+            }
             mips32_op = OPC_LLD;
             goto do_ld_lr;
 #endif
@@ -17229,6 +17458,10 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
         case SCD:
             check_insn(ctx, ISA_MIPS3);
             check_mips_64(ctx);
+            if ((ctx->insn_flags & ISA_MIPS32R6) && (ctx->opcode & 0xe00)) {
+                generate_exception_end(ctx, EXCP_RI);
+                break;
+            }
             gen_st_cond(ctx, rt, rs, offset, MO_TEQ, false);
             break;
 #endif
@@ -17468,40 +17701,9 @@ static void decode_micromips32_opc(CPUMIPSState *env, DisasContext *ctx)
     do_cop1:
         gen_cop1_ldst(ctx, mips32_op, rt, rs, imm);
         break;
-    case ADDIUPC: /* PCREL: ADDIUPC, AUIPC, ALUIPC, LWPC */
+    case ADDIUPC:
         if (ctx->insn_flags & ISA_MIPS32R6) {
-            /* PCREL: ADDIUPC, AUIPC, ALUIPC, LWPC */
-            switch ((ctx->opcode >> 16) & 0x1f) {
-            case ADDIUPC_00:
-            case ADDIUPC_01:
-            case ADDIUPC_02:
-            case ADDIUPC_03:
-            case ADDIUPC_04:
-            case ADDIUPC_05:
-            case ADDIUPC_06:
-            case ADDIUPC_07:
-                gen_pcrel(ctx, OPC_ADDIUPC, ctx->base.pc_next & ~0x3, rt);
-                break;
-            case AUIPC:
-                gen_pcrel(ctx, OPC_AUIPC, ctx->base.pc_next, rt);
-                break;
-            case ALUIPC:
-                gen_pcrel(ctx, OPC_ALUIPC, ctx->base.pc_next, rt);
-                break;
-            case LWPC_08:
-            case LWPC_09:
-            case LWPC_0A:
-            case LWPC_0B:
-            case LWPC_0C:
-            case LWPC_0D:
-            case LWPC_0E:
-            case LWPC_0F:
-                gen_pcrel(ctx, R6_OPC_LWPC, ctx->base.pc_next & ~0x3, rt);
-                break;
-            default:
-                generate_exception(ctx, EXCP_RI);
-                break;
-            }
+            gen_pcrel(ctx, rt);
         } else {
             /* ADDIUPC */
             int reg = mmreg(ZIMM(ctx->opcode, 23, 3));
@@ -22672,9 +22874,11 @@ static void gen_mipsdsp_arith(DisasContext *ctx, uint32_t op1, uint32_t op2,
     TCGv v1_t;
     TCGv v2_t;
 
-    if (ret == 0) {
-        /* Treat as NOP. */
-        return;
+    /* Discard the GPR result only; helpers still update DSPControl and
+     * feature checks still apply to a zero destination. */
+    TCGv result = ret ? tcg_ctx->cpu_gpr[ret] : tcg_temp_new(tcg_ctx);
+    if (!ret) {
+        tcg_gen_movi_tl(tcg_ctx, result, 0);
     }
 
     v1_t = tcg_temp_new(tcg_ctx);
@@ -22689,40 +22893,40 @@ static void gen_mipsdsp_arith(DisasContext *ctx, uint32_t op1, uint32_t op2,
         check_dsp_r2(ctx);
         switch (op2) {
         case OPC_ADDUH_QB:
-            gen_helper_adduh_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_adduh_qb(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_ADDUH_R_QB:
-            gen_helper_adduh_r_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_adduh_r_qb(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_ADDQH_PH:
-            gen_helper_addqh_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_addqh_ph(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_ADDQH_R_PH:
-            gen_helper_addqh_r_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_addqh_r_ph(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_ADDQH_W:
-            gen_helper_addqh_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_addqh_w(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_ADDQH_R_W:
-            gen_helper_addqh_r_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_addqh_r_w(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_SUBUH_QB:
-            gen_helper_subuh_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_subuh_qb(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_SUBUH_R_QB:
-            gen_helper_subuh_r_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_subuh_r_qb(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_SUBQH_PH:
-            gen_helper_subqh_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_subqh_ph(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_SUBQH_R_PH:
-            gen_helper_subqh_r_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_subqh_r_ph(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_SUBQH_W:
-            gen_helper_subqh_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_subqh_w(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_SUBQH_R_W:
-            gen_helper_subqh_r_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_subqh_r_w(tcg_ctx, result, v1_t, v2_t);
             break;
         }
         break;
@@ -22730,58 +22934,58 @@ static void gen_mipsdsp_arith(DisasContext *ctx, uint32_t op1, uint32_t op2,
         switch (op2) {
         case OPC_ABSQ_S_QB:
             check_dsp_r2(ctx);
-            gen_helper_absq_s_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, tcg_ctx->cpu_env);
+            gen_helper_absq_s_qb(tcg_ctx, result, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ABSQ_S_PH:
             check_dsp(ctx);
-            gen_helper_absq_s_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, tcg_ctx->cpu_env);
+            gen_helper_absq_s_ph(tcg_ctx, result, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ABSQ_S_W:
             check_dsp(ctx);
-            gen_helper_absq_s_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, tcg_ctx->cpu_env);
+            gen_helper_absq_s_w(tcg_ctx, result, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_PRECEQ_W_PHL:
             check_dsp(ctx);
-            tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, 0xFFFF0000);
-            tcg_gen_ext32s_tl(tcg_ctx, tcg_ctx->cpu_gpr[ret], tcg_ctx->cpu_gpr[ret]);
+            tcg_gen_andi_tl(tcg_ctx, result, v2_t, 0xFFFF0000);
+            tcg_gen_ext32s_tl(tcg_ctx, result, result);
             break;
         case OPC_PRECEQ_W_PHR:
             check_dsp(ctx);
-            tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, 0x0000FFFF);
-            tcg_gen_shli_tl(tcg_ctx, tcg_ctx->cpu_gpr[ret], tcg_ctx->cpu_gpr[ret], 16);
-            tcg_gen_ext32s_tl(tcg_ctx, tcg_ctx->cpu_gpr[ret], tcg_ctx->cpu_gpr[ret]);
+            tcg_gen_andi_tl(tcg_ctx, result, v2_t, 0x0000FFFF);
+            tcg_gen_shli_tl(tcg_ctx, result, result, 16);
+            tcg_gen_ext32s_tl(tcg_ctx, result, result);
             break;
         case OPC_PRECEQU_PH_QBL:
             check_dsp(ctx);
-            gen_helper_precequ_ph_qbl(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_precequ_ph_qbl(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEQU_PH_QBR:
             check_dsp(ctx);
-            gen_helper_precequ_ph_qbr(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_precequ_ph_qbr(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEQU_PH_QBLA:
             check_dsp(ctx);
-            gen_helper_precequ_ph_qbla(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_precequ_ph_qbla(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEQU_PH_QBRA:
             check_dsp(ctx);
-            gen_helper_precequ_ph_qbra(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_precequ_ph_qbra(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEU_PH_QBL:
             check_dsp(ctx);
-            gen_helper_preceu_ph_qbl(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceu_ph_qbl(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEU_PH_QBR:
             check_dsp(ctx);
-            gen_helper_preceu_ph_qbr(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceu_ph_qbr(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEU_PH_QBLA:
             check_dsp(ctx);
-            gen_helper_preceu_ph_qbla(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceu_ph_qbla(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEU_PH_QBRA:
             check_dsp(ctx);
-            gen_helper_preceu_ph_qbra(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceu_ph_qbra(tcg_ctx, result, v2_t);
             break;
         }
         break;
@@ -22789,75 +22993,75 @@ static void gen_mipsdsp_arith(DisasContext *ctx, uint32_t op1, uint32_t op2,
         switch (op2) {
         case OPC_ADDQ_PH:
             check_dsp(ctx);
-            gen_helper_addq_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addq_ph(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDQ_S_PH:
             check_dsp(ctx);
-            gen_helper_addq_s_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addq_s_ph(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDQ_S_W:
             check_dsp(ctx);
-            gen_helper_addq_s_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addq_s_w(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDU_QB:
             check_dsp(ctx);
-            gen_helper_addu_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addu_qb(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDU_S_QB:
             check_dsp(ctx);
-            gen_helper_addu_s_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addu_s_qb(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDU_PH:
             check_dsp_r2(ctx);
-            gen_helper_addu_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addu_ph(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDU_S_PH:
             check_dsp_r2(ctx);
-            gen_helper_addu_s_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addu_s_ph(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBQ_PH:
             check_dsp(ctx);
-            gen_helper_subq_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subq_ph(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBQ_S_PH:
             check_dsp(ctx);
-            gen_helper_subq_s_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subq_s_ph(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBQ_S_W:
             check_dsp(ctx);
-            gen_helper_subq_s_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subq_s_w(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBU_QB:
             check_dsp(ctx);
-            gen_helper_subu_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subu_qb(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBU_S_QB:
             check_dsp(ctx);
-            gen_helper_subu_s_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subu_s_qb(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBU_PH:
             check_dsp_r2(ctx);
-            gen_helper_subu_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subu_ph(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBU_S_PH:
             check_dsp_r2(ctx);
-            gen_helper_subu_s_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subu_s_ph(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDSC:
             check_dsp(ctx);
-            gen_helper_addsc(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addsc(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDWC:
             check_dsp(ctx);
-            gen_helper_addwc(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addwc(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_MODSUB:
             check_dsp(ctx);
-            gen_helper_modsub(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_modsub(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_RADDU_W_QB:
             check_dsp(ctx);
-            gen_helper_raddu_w_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t);
+            gen_helper_raddu_w_qb(tcg_ctx, result, v1_t);
             break;
         }
         break;
@@ -22865,18 +23069,18 @@ static void gen_mipsdsp_arith(DisasContext *ctx, uint32_t op1, uint32_t op2,
         switch (op2) {
         case OPC_PRECR_QB_PH:
             check_dsp_r2(ctx);
-            gen_helper_precr_qb_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_precr_qb_ph(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_PRECRQ_QB_PH:
             check_dsp(ctx);
-            gen_helper_precrq_qb_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_precrq_qb_ph(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_PRECR_SRA_PH_W:
             check_dsp_r2(ctx);
             {
                 TCGv_i32 sa_t = tcg_const_i32(tcg_ctx, v2);
-                gen_helper_precr_sra_ph_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], sa_t, v1_t,
-                                          tcg_ctx->cpu_gpr[ret]);
+                gen_helper_precr_sra_ph_w(tcg_ctx, result, sa_t, v1_t,
+                                          result);
                 tcg_temp_free_i32(tcg_ctx, sa_t);
                 break;
             }
@@ -22884,22 +23088,22 @@ static void gen_mipsdsp_arith(DisasContext *ctx, uint32_t op1, uint32_t op2,
             check_dsp_r2(ctx);
             {
                 TCGv_i32 sa_t = tcg_const_i32(tcg_ctx, v2);
-                gen_helper_precr_sra_r_ph_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], sa_t, v1_t,
-                                            tcg_ctx->cpu_gpr[ret]);
+                gen_helper_precr_sra_r_ph_w(tcg_ctx, result, sa_t, v1_t,
+                                            result);
                 tcg_temp_free_i32(tcg_ctx, sa_t);
                 break;
             }
         case OPC_PRECRQ_PH_W:
             check_dsp(ctx);
-            gen_helper_precrq_ph_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_precrq_ph_w(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_PRECRQ_RS_PH_W:
             check_dsp(ctx);
-            gen_helper_precrq_rs_ph_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_precrq_rs_ph_w(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_PRECRQU_S_QB_PH:
             check_dsp(ctx);
-            gen_helper_precrqu_s_qb_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_precrqu_s_qb_ph(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         }
         break;
@@ -22908,71 +23112,71 @@ static void gen_mipsdsp_arith(DisasContext *ctx, uint32_t op1, uint32_t op2,
         switch (op2) {
         case OPC_PRECEQ_L_PWL:
             check_dsp(ctx);
-            tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, 0xFFFFFFFF00000000ull);
+            tcg_gen_andi_tl(tcg_ctx, result, v2_t, 0xFFFFFFFF00000000ull);
             break;
         case OPC_PRECEQ_L_PWR:
             check_dsp(ctx);
-            tcg_gen_shli_tl(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, 32);
+            tcg_gen_shli_tl(tcg_ctx, result, v2_t, 32);
             break;
         case OPC_PRECEQ_PW_QHL:
             check_dsp(ctx);
-            gen_helper_preceq_pw_qhl(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceq_pw_qhl(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEQ_PW_QHR:
             check_dsp(ctx);
-            gen_helper_preceq_pw_qhr(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceq_pw_qhr(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEQ_PW_QHLA:
             check_dsp(ctx);
-            gen_helper_preceq_pw_qhla(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceq_pw_qhla(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEQ_PW_QHRA:
             check_dsp(ctx);
-            gen_helper_preceq_pw_qhra(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceq_pw_qhra(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEQU_QH_OBL:
             check_dsp(ctx);
-            gen_helper_precequ_qh_obl(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_precequ_qh_obl(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEQU_QH_OBR:
             check_dsp(ctx);
-            gen_helper_precequ_qh_obr(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_precequ_qh_obr(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEQU_QH_OBLA:
             check_dsp(ctx);
-            gen_helper_precequ_qh_obla(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_precequ_qh_obla(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEQU_QH_OBRA:
             check_dsp(ctx);
-            gen_helper_precequ_qh_obra(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_precequ_qh_obra(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEU_QH_OBL:
             check_dsp(ctx);
-            gen_helper_preceu_qh_obl(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceu_qh_obl(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEU_QH_OBR:
             check_dsp(ctx);
-            gen_helper_preceu_qh_obr(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceu_qh_obr(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEU_QH_OBLA:
             check_dsp(ctx);
-            gen_helper_preceu_qh_obla(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceu_qh_obla(tcg_ctx, result, v2_t);
             break;
         case OPC_PRECEU_QH_OBRA:
             check_dsp(ctx);
-            gen_helper_preceu_qh_obra(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t);
+            gen_helper_preceu_qh_obra(tcg_ctx, result, v2_t);
             break;
         case OPC_ABSQ_S_OB:
             check_dsp_r2(ctx);
-            gen_helper_absq_s_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, tcg_ctx->cpu_env);
+            gen_helper_absq_s_ob(tcg_ctx, result, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ABSQ_S_PW:
             check_dsp(ctx);
-            gen_helper_absq_s_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, tcg_ctx->cpu_env);
+            gen_helper_absq_s_pw(tcg_ctx, result, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ABSQ_S_QH:
             check_dsp(ctx);
-            gen_helper_absq_s_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, tcg_ctx->cpu_env);
+            gen_helper_absq_s_qh(tcg_ctx, result, v2_t, tcg_ctx->cpu_env);
             break;
         }
         break;
@@ -22980,87 +23184,87 @@ static void gen_mipsdsp_arith(DisasContext *ctx, uint32_t op1, uint32_t op2,
         switch (op2) {
         case OPC_RADDU_L_OB:
             check_dsp(ctx);
-            gen_helper_raddu_l_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t);
+            gen_helper_raddu_l_ob(tcg_ctx, result, v1_t);
             break;
         case OPC_SUBQ_PW:
             check_dsp(ctx);
-            gen_helper_subq_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subq_pw(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBQ_S_PW:
             check_dsp(ctx);
-            gen_helper_subq_s_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subq_s_pw(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBQ_QH:
             check_dsp(ctx);
-            gen_helper_subq_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subq_qh(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBQ_S_QH:
             check_dsp(ctx);
-            gen_helper_subq_s_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subq_s_qh(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBU_OB:
             check_dsp(ctx);
-            gen_helper_subu_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subu_ob(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBU_S_OB:
             check_dsp(ctx);
-            gen_helper_subu_s_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subu_s_ob(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBU_QH:
             check_dsp_r2(ctx);
-            gen_helper_subu_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subu_qh(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBU_S_QH:
             check_dsp_r2(ctx);
-            gen_helper_subu_s_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_subu_s_qh(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_SUBUH_OB:
             check_dsp_r2(ctx);
-            gen_helper_subuh_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_subuh_ob(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_SUBUH_R_OB:
             check_dsp_r2(ctx);
-            gen_helper_subuh_r_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_subuh_r_ob(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_ADDQ_PW:
             check_dsp(ctx);
-            gen_helper_addq_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addq_pw(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDQ_S_PW:
             check_dsp(ctx);
-            gen_helper_addq_s_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addq_s_pw(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDQ_QH:
             check_dsp(ctx);
-            gen_helper_addq_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addq_qh(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDQ_S_QH:
             check_dsp(ctx);
-            gen_helper_addq_s_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addq_s_qh(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDU_OB:
             check_dsp(ctx);
-            gen_helper_addu_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addu_ob(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDU_S_OB:
             check_dsp(ctx);
-            gen_helper_addu_s_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addu_s_ob(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDU_QH:
             check_dsp_r2(ctx);
-            gen_helper_addu_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addu_qh(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDU_S_QH:
             check_dsp_r2(ctx);
-            gen_helper_addu_s_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_addu_s_qh(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_ADDUH_OB:
             check_dsp_r2(ctx);
-            gen_helper_adduh_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_adduh_ob(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_ADDUH_R_OB:
             check_dsp_r2(ctx);
-            gen_helper_adduh_r_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_adduh_r_ob(tcg_ctx, result, v1_t, v2_t);
             break;
         }
         break;
@@ -23068,7 +23272,7 @@ static void gen_mipsdsp_arith(DisasContext *ctx, uint32_t op1, uint32_t op2,
         switch (op2) {
         case OPC_PRECR_OB_QH:
             check_dsp_r2(ctx);
-            gen_helper_precr_ob_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_precr_ob_qh(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_PRECR_SRA_QH_PW:
             check_dsp_r2(ctx);
@@ -23088,23 +23292,23 @@ static void gen_mipsdsp_arith(DisasContext *ctx, uint32_t op1, uint32_t op2,
             }
         case OPC_PRECRQ_OB_QH:
             check_dsp(ctx);
-            gen_helper_precrq_ob_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_precrq_ob_qh(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_PRECRQ_PW_L:
             check_dsp(ctx);
-            gen_helper_precrq_pw_l(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_precrq_pw_l(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_PRECRQ_QH_PW:
             check_dsp(ctx);
-            gen_helper_precrq_qh_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+            gen_helper_precrq_qh_pw(tcg_ctx, result, v1_t, v2_t);
             break;
         case OPC_PRECRQ_RS_QH_PW:
             check_dsp(ctx);
-            gen_helper_precrq_rs_qh_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_precrq_rs_qh_pw(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_PRECRQU_S_OB_QH:
             check_dsp(ctx);
-            gen_helper_precrqu_s_ob_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_precrqu_s_ob_qh(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         }
         break;
@@ -23113,6 +23317,9 @@ static void gen_mipsdsp_arith(DisasContext *ctx, uint32_t op1, uint32_t op2,
 
     tcg_temp_free(tcg_ctx, v1_t);
     tcg_temp_free(tcg_ctx, v2_t);
+    if (!ret) {
+        tcg_temp_free(tcg_ctx, result);
+    }
 }
 
 static void gen_mipsdsp_shift(DisasContext *ctx, uint32_t opc,
@@ -23124,9 +23331,11 @@ static void gen_mipsdsp_shift(DisasContext *ctx, uint32_t opc,
     TCGv v1_t;
     TCGv v2_t;
 
-    if (ret == 0) {
-        /* Treat as NOP. */
-        return;
+    /* Discard the GPR result only; helpers still update DSPControl and
+     * feature checks still apply to a zero destination. */
+    TCGv result = ret ? tcg_ctx->cpu_gpr[ret] : tcg_temp_new(tcg_ctx);
+    if (!ret) {
+        tcg_gen_movi_tl(tcg_ctx, result, 0);
     }
 
     t0 = tcg_temp_new(tcg_ctx);
@@ -23144,91 +23353,91 @@ static void gen_mipsdsp_shift(DisasContext *ctx, uint32_t opc,
             switch (op2) {
             case OPC_SHLL_QB:
                 check_dsp(ctx);
-                gen_helper_shll_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v2_t, tcg_ctx->cpu_env);
+                gen_helper_shll_qb(tcg_ctx, result, t0, v2_t, tcg_ctx->cpu_env);
                 break;
             case OPC_SHLLV_QB:
                 check_dsp(ctx);
-                gen_helper_shll_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+                gen_helper_shll_qb(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
                 break;
             case OPC_SHLL_PH:
                 check_dsp(ctx);
-                gen_helper_shll_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v2_t, tcg_ctx->cpu_env);
+                gen_helper_shll_ph(tcg_ctx, result, t0, v2_t, tcg_ctx->cpu_env);
                 break;
             case OPC_SHLLV_PH:
                 check_dsp(ctx);
-                gen_helper_shll_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+                gen_helper_shll_ph(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
                 break;
             case OPC_SHLL_S_PH:
                 check_dsp(ctx);
-                gen_helper_shll_s_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v2_t, tcg_ctx->cpu_env);
+                gen_helper_shll_s_ph(tcg_ctx, result, t0, v2_t, tcg_ctx->cpu_env);
                 break;
             case OPC_SHLLV_S_PH:
                 check_dsp(ctx);
-                gen_helper_shll_s_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+                gen_helper_shll_s_ph(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
                 break;
             case OPC_SHLL_S_W:
                 check_dsp(ctx);
-                gen_helper_shll_s_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v2_t, tcg_ctx->cpu_env);
+                gen_helper_shll_s_w(tcg_ctx, result, t0, v2_t, tcg_ctx->cpu_env);
                 break;
             case OPC_SHLLV_S_W:
                 check_dsp(ctx);
-                gen_helper_shll_s_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+                gen_helper_shll_s_w(tcg_ctx, result, v1_t, v2_t, tcg_ctx->cpu_env);
                 break;
             case OPC_SHRL_QB:
                 check_dsp(ctx);
-                gen_helper_shrl_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v2_t);
+                gen_helper_shrl_qb(tcg_ctx, result, t0, v2_t);
                 break;
             case OPC_SHRLV_QB:
                 check_dsp(ctx);
-                gen_helper_shrl_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+                gen_helper_shrl_qb(tcg_ctx, result, v1_t, v2_t);
                 break;
             case OPC_SHRL_PH:
                 check_dsp_r2(ctx);
-                gen_helper_shrl_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v2_t);
+                gen_helper_shrl_ph(tcg_ctx, result, t0, v2_t);
                 break;
             case OPC_SHRLV_PH:
                 check_dsp_r2(ctx);
-                gen_helper_shrl_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+                gen_helper_shrl_ph(tcg_ctx, result, v1_t, v2_t);
                 break;
             case OPC_SHRA_QB:
                 check_dsp_r2(ctx);
-                gen_helper_shra_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v2_t);
+                gen_helper_shra_qb(tcg_ctx, result, t0, v2_t);
                 break;
             case OPC_SHRA_R_QB:
                 check_dsp_r2(ctx);
-                gen_helper_shra_r_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v2_t);
+                gen_helper_shra_r_qb(tcg_ctx, result, t0, v2_t);
                 break;
             case OPC_SHRAV_QB:
                 check_dsp_r2(ctx);
-                gen_helper_shra_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+                gen_helper_shra_qb(tcg_ctx, result, v1_t, v2_t);
                 break;
             case OPC_SHRAV_R_QB:
                 check_dsp_r2(ctx);
-                gen_helper_shra_r_qb(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+                gen_helper_shra_r_qb(tcg_ctx, result, v1_t, v2_t);
                 break;
             case OPC_SHRA_PH:
                 check_dsp(ctx);
-                gen_helper_shra_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v2_t);
+                gen_helper_shra_ph(tcg_ctx, result, t0, v2_t);
                 break;
             case OPC_SHRA_R_PH:
                 check_dsp(ctx);
-                gen_helper_shra_r_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v2_t);
+                gen_helper_shra_r_ph(tcg_ctx, result, t0, v2_t);
                 break;
             case OPC_SHRAV_PH:
                 check_dsp(ctx);
-                gen_helper_shra_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+                gen_helper_shra_ph(tcg_ctx, result, v1_t, v2_t);
                 break;
             case OPC_SHRAV_R_PH:
                 check_dsp(ctx);
-                gen_helper_shra_r_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+                gen_helper_shra_r_ph(tcg_ctx, result, v1_t, v2_t);
                 break;
             case OPC_SHRA_R_W:
                 check_dsp(ctx);
-                gen_helper_shra_r_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v2_t);
+                gen_helper_shra_r_w(tcg_ctx, result, t0, v2_t);
                 break;
             case OPC_SHRAV_R_W:
                 check_dsp(ctx);
-                gen_helper_shra_r_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t);
+                gen_helper_shra_r_w(tcg_ctx, result, v1_t, v2_t);
                 break;
             default:            /* Invalid */
                 MIPS_INVAL("MASK SHLL.QB");
@@ -23243,107 +23452,107 @@ static void gen_mipsdsp_shift(DisasContext *ctx, uint32_t opc,
         switch (op2) {
         case OPC_SHLL_PW:
             check_dsp(ctx);
-            gen_helper_shll_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0, tcg_ctx->cpu_env);
+            gen_helper_shll_pw(tcg_ctx, result, v2_t, t0, tcg_ctx->cpu_env);
             break;
         case OPC_SHLLV_PW:
             check_dsp(ctx);
-            gen_helper_shll_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t, tcg_ctx->cpu_env);
+            gen_helper_shll_pw(tcg_ctx, result, v2_t, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_SHLL_S_PW:
             check_dsp(ctx);
-            gen_helper_shll_s_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0, tcg_ctx->cpu_env);
+            gen_helper_shll_s_pw(tcg_ctx, result, v2_t, t0, tcg_ctx->cpu_env);
             break;
         case OPC_SHLLV_S_PW:
             check_dsp(ctx);
-            gen_helper_shll_s_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t, tcg_ctx->cpu_env);
+            gen_helper_shll_s_pw(tcg_ctx, result, v2_t, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_SHLL_OB:
             check_dsp(ctx);
-            gen_helper_shll_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0, tcg_ctx->cpu_env);
+            gen_helper_shll_ob(tcg_ctx, result, v2_t, t0, tcg_ctx->cpu_env);
             break;
         case OPC_SHLLV_OB:
             check_dsp(ctx);
-            gen_helper_shll_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t, tcg_ctx->cpu_env);
+            gen_helper_shll_ob(tcg_ctx, result, v2_t, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_SHLL_QH:
             check_dsp(ctx);
-            gen_helper_shll_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0, tcg_ctx->cpu_env);
+            gen_helper_shll_qh(tcg_ctx, result, v2_t, t0, tcg_ctx->cpu_env);
             break;
         case OPC_SHLLV_QH:
             check_dsp(ctx);
-            gen_helper_shll_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t, tcg_ctx->cpu_env);
+            gen_helper_shll_qh(tcg_ctx, result, v2_t, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_SHLL_S_QH:
             check_dsp(ctx);
-            gen_helper_shll_s_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0, tcg_ctx->cpu_env);
+            gen_helper_shll_s_qh(tcg_ctx, result, v2_t, t0, tcg_ctx->cpu_env);
             break;
         case OPC_SHLLV_S_QH:
             check_dsp(ctx);
-            gen_helper_shll_s_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t, tcg_ctx->cpu_env);
+            gen_helper_shll_s_qh(tcg_ctx, result, v2_t, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_SHRA_OB:
             check_dsp_r2(ctx);
-            gen_helper_shra_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0);
+            gen_helper_shra_ob(tcg_ctx, result, v2_t, t0);
             break;
         case OPC_SHRAV_OB:
             check_dsp_r2(ctx);
-            gen_helper_shra_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t);
+            gen_helper_shra_ob(tcg_ctx, result, v2_t, v1_t);
             break;
         case OPC_SHRA_R_OB:
             check_dsp_r2(ctx);
-            gen_helper_shra_r_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0);
+            gen_helper_shra_r_ob(tcg_ctx, result, v2_t, t0);
             break;
         case OPC_SHRAV_R_OB:
             check_dsp_r2(ctx);
-            gen_helper_shra_r_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t);
+            gen_helper_shra_r_ob(tcg_ctx, result, v2_t, v1_t);
             break;
         case OPC_SHRA_PW:
             check_dsp(ctx);
-            gen_helper_shra_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0);
+            gen_helper_shra_pw(tcg_ctx, result, v2_t, t0);
             break;
         case OPC_SHRAV_PW:
             check_dsp(ctx);
-            gen_helper_shra_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t);
+            gen_helper_shra_pw(tcg_ctx, result, v2_t, v1_t);
             break;
         case OPC_SHRA_R_PW:
             check_dsp(ctx);
-            gen_helper_shra_r_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0);
+            gen_helper_shra_r_pw(tcg_ctx, result, v2_t, t0);
             break;
         case OPC_SHRAV_R_PW:
             check_dsp(ctx);
-            gen_helper_shra_r_pw(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t);
+            gen_helper_shra_r_pw(tcg_ctx, result, v2_t, v1_t);
             break;
         case OPC_SHRA_QH:
             check_dsp(ctx);
-            gen_helper_shra_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0);
+            gen_helper_shra_qh(tcg_ctx, result, v2_t, t0);
             break;
         case OPC_SHRAV_QH:
             check_dsp(ctx);
-            gen_helper_shra_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t);
+            gen_helper_shra_qh(tcg_ctx, result, v2_t, v1_t);
             break;
         case OPC_SHRA_R_QH:
             check_dsp(ctx);
-            gen_helper_shra_r_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0);
+            gen_helper_shra_r_qh(tcg_ctx, result, v2_t, t0);
             break;
         case OPC_SHRAV_R_QH:
             check_dsp(ctx);
-            gen_helper_shra_r_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t);
+            gen_helper_shra_r_qh(tcg_ctx, result, v2_t, v1_t);
             break;
         case OPC_SHRL_OB:
             check_dsp(ctx);
-            gen_helper_shrl_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0);
+            gen_helper_shrl_ob(tcg_ctx, result, v2_t, t0);
             break;
         case OPC_SHRLV_OB:
             check_dsp(ctx);
-            gen_helper_shrl_ob(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t);
+            gen_helper_shrl_ob(tcg_ctx, result, v2_t, v1_t);
             break;
         case OPC_SHRL_QH:
             check_dsp_r2(ctx);
-            gen_helper_shrl_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, t0);
+            gen_helper_shrl_qh(tcg_ctx, result, v2_t, t0);
             break;
         case OPC_SHRLV_QH:
             check_dsp_r2(ctx);
-            gen_helper_shrl_qh(tcg_ctx, tcg_ctx->cpu_gpr[ret], v2_t, v1_t);
+            gen_helper_shrl_qh(tcg_ctx, result, v2_t, v1_t);
             break;
         default:            /* Invalid */
             MIPS_INVAL("MASK SHLL.OB");
@@ -23357,6 +23566,9 @@ static void gen_mipsdsp_shift(DisasContext *ctx, uint32_t opc,
     tcg_temp_free(tcg_ctx, t0);
     tcg_temp_free(tcg_ctx, v1_t);
     tcg_temp_free(tcg_ctx, v2_t);
+    if (!ret) {
+        tcg_temp_free(tcg_ctx, result);
+    }
 }
 
 static void gen_mipsdsp_multiply(DisasContext *ctx, uint32_t op1, uint32_t op2,
@@ -23367,8 +23579,13 @@ static void gen_mipsdsp_multiply(DisasContext *ctx, uint32_t op1, uint32_t op2,
     TCGv v1_t;
     TCGv v2_t;
 
-    if ((ret == 0) && (check_ret == 1)) {
-        /* Treat as NOP. */
+    /* These DSP r1 packed multiplies still write sticky OUFLAG21 and check
+     * Status.MX when their GPR result is discarded. */
+    bool packed_r1 = op1 == OPC_ADDU_QB_DSP &&
+                     (op2 == OPC_MULEU_S_PH_QBL || op2 == OPC_MULEU_S_PH_QBR ||
+                      op2 == OPC_MULQ_RS_PH || op2 == OPC_MULEQ_S_W_PHL ||
+                      op2 == OPC_MULEQ_S_W_PHR);
+    if ((ret == 0) && (check_ret == 1) && !packed_r1) {
         return;
     }
 
@@ -23613,23 +23830,23 @@ static void gen_mipsdsp_multiply(DisasContext *ctx, uint32_t op1, uint32_t op2,
         switch (op2) {
         case OPC_MULEU_S_PH_QBL:
             check_dsp(ctx);
-            gen_helper_muleu_s_ph_qbl(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_muleu_s_ph_qbl(tcg_ctx, ret ? tcg_ctx->cpu_gpr[ret] : v1_t, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_MULEU_S_PH_QBR:
             check_dsp(ctx);
-            gen_helper_muleu_s_ph_qbr(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_muleu_s_ph_qbr(tcg_ctx, ret ? tcg_ctx->cpu_gpr[ret] : v1_t, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_MULQ_RS_PH:
             check_dsp(ctx);
-            gen_helper_mulq_rs_ph(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_mulq_rs_ph(tcg_ctx, ret ? tcg_ctx->cpu_gpr[ret] : v1_t, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_MULEQ_S_W_PHL:
             check_dsp(ctx);
-            gen_helper_muleq_s_w_phl(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_muleq_s_w_phl(tcg_ctx, ret ? tcg_ctx->cpu_gpr[ret] : v1_t, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_MULEQ_S_W_PHR:
             check_dsp(ctx);
-            gen_helper_muleq_s_w_phr(tcg_ctx, tcg_ctx->cpu_gpr[ret], v1_t, v2_t, tcg_ctx->cpu_env);
+            gen_helper_muleq_s_w_phr(tcg_ctx, ret ? tcg_ctx->cpu_gpr[ret] : v1_t, v1_t, v2_t, tcg_ctx->cpu_env);
             break;
         case OPC_MULQ_S_PH:
             check_dsp_r2(ctx);
@@ -23860,26 +24077,23 @@ static void gen_mipsdsp_add_cmp_pick(DisasContext *ctx,
         case OPC_CMPGDU_EQ_QB:
             check_dsp_r2(ctx);
             gen_helper_cmpgu_eq_qb(tcg_ctx, t1, v1_t, v2_t);
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr[ret], t1);
-            tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_dspctrl, tcg_ctx->cpu_dspctrl, 0xF0FFFFFF);
-            tcg_gen_shli_tl(tcg_ctx, t1, t1, 24);
-            tcg_gen_or_tl(tcg_ctx, tcg_ctx->cpu_dspctrl, tcg_ctx->cpu_dspctrl, t1);
+            tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_dspctrl,
+                               tcg_ctx->cpu_dspctrl, t1, 24, 4);
+            gen_store_gpr(tcg_ctx, t1, ret);
             break;
         case OPC_CMPGDU_LT_QB:
             check_dsp_r2(ctx);
             gen_helper_cmpgu_lt_qb(tcg_ctx, t1, v1_t, v2_t);
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr[ret], t1);
-            tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_dspctrl, tcg_ctx->cpu_dspctrl, 0xF0FFFFFF);
-            tcg_gen_shli_tl(tcg_ctx, t1, t1, 24);
-            tcg_gen_or_tl(tcg_ctx, tcg_ctx->cpu_dspctrl, tcg_ctx->cpu_dspctrl, t1);
+            tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_dspctrl,
+                               tcg_ctx->cpu_dspctrl, t1, 24, 4);
+            gen_store_gpr(tcg_ctx, t1, ret);
             break;
         case OPC_CMPGDU_LE_QB:
             check_dsp_r2(ctx);
             gen_helper_cmpgu_le_qb(tcg_ctx, t1, v1_t, v2_t);
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr[ret], t1);
-            tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_dspctrl, tcg_ctx->cpu_dspctrl, 0xF0FFFFFF);
-            tcg_gen_shli_tl(tcg_ctx, t1, t1, 24);
-            tcg_gen_or_tl(tcg_ctx, tcg_ctx->cpu_dspctrl, tcg_ctx->cpu_dspctrl, t1);
+            tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_dspctrl,
+                               tcg_ctx->cpu_dspctrl, t1, 24, 4);
+            gen_store_gpr(tcg_ctx, t1, ret);
             break;
         case OPC_CMP_EQ_PH:
             check_dsp(ctx);
@@ -24086,7 +24300,7 @@ static void gen_mipsdsp_append(CPUMIPSState *env, DisasContext *ctx,
 }
 
 static void gen_mipsdsp_accinsn(DisasContext *ctx, uint32_t op1, uint32_t op2,
-                                int ret, int v1, int v2, int check_ret)
+                                int ret, int v1, int v2)
 
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
@@ -24095,11 +24309,6 @@ static void gen_mipsdsp_accinsn(DisasContext *ctx, uint32_t op1, uint32_t op2,
     TCGv v1_t;
     TCGv v2_t;
     int16_t imm;
-
-    if ((ret == 0) && (check_ret == 1)) {
-        /* Treat as NOP. */
-        return;
-    }
 
     t0 = tcg_temp_new(tcg_ctx);
     t1 = tcg_temp_new(tcg_ctx);
@@ -24110,62 +24319,65 @@ static void gen_mipsdsp_accinsn(DisasContext *ctx, uint32_t op1, uint32_t op2,
     gen_load_gpr(tcg_ctx, v2_t, v2);
 
     switch (op1) {
-    case OPC_EXTR_W_DSP:
+    case OPC_EXTR_W_DSP: {
+        /* v2_t is unused by the word helpers. Discard the GPR result while
+           preserving DSPControl updates and the DSP enabled check. */
+        TCGv result = ret ? tcg_ctx->cpu_gpr[ret] : v2_t;
         check_dsp(ctx);
         switch (op2) {
         case OPC_EXTR_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_extr_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_extr_w(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_EXTR_R_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_extr_r_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_extr_r_w(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_EXTR_RS_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_extr_rs_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_extr_rs_w(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_EXTR_S_H:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_extr_s_h(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_extr_s_h(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_EXTRV_S_H:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_extr_s_h(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_extr_s_h(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_EXTRV_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_extr_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_extr_w(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_EXTRV_R_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_extr_r_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_extr_r_w(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_EXTRV_RS_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_extr_rs_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_extr_rs_w(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_EXTP:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_extp(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_extp(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_EXTPV:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_extp(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_extp(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_EXTPDP:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_extpdp(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_extpdp(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_EXTPDPV:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_extpdp(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_extpdp(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_SHILO:
             imm = (ctx->opcode >> 20) & 0x3F;
@@ -24189,12 +24401,15 @@ static void gen_mipsdsp_accinsn(DisasContext *ctx, uint32_t op1, uint32_t op2,
         case OPC_RDDSP:
             imm = (ctx->opcode >> 16) & 0x03FF;
             tcg_gen_movi_tl(tcg_ctx, t0, imm);
-            gen_helper_rddsp(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, tcg_ctx->cpu_env);
+            gen_helper_rddsp(tcg_ctx, result, t0, tcg_ctx->cpu_env);
             break;
         }
         break;
+    }
 #ifdef TARGET_MIPS64
-    case OPC_DEXTR_W_DSP:
+    case OPC_DEXTR_W_DSP: {
+        /* Discard only the GPR result, never the control or feature effects. */
+        TCGv result = ret ? tcg_ctx->cpu_gpr[ret] : v2_t;
         check_dsp(ctx);
         switch (op2) {
         case OPC_DMTHLIP:
@@ -24221,87 +24436,87 @@ static void gen_mipsdsp_accinsn(DisasContext *ctx, uint32_t op1, uint32_t op2,
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
 
-            gen_helper_dextp(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_dextp(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTPV:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_dextp(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_dextp(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTPDP:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_dextpdp(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_dextpdp(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTPDPV:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_dextpdp(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_dextpdp(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTR_L:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_dextr_l(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_dextr_l(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTR_R_L:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_dextr_r_l(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_dextr_r_l(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTR_RS_L:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_dextr_rs_l(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_dextr_rs_l(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTR_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_dextr_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_dextr_w(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTR_R_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_dextr_r_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_dextr_r_w(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTR_RS_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_dextr_rs_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_dextr_rs_w(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTR_S_H:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
             tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_dextr_s_h(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_dextr_s_h(tcg_ctx, result, t0, t1, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTRV_S_H:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            tcg_gen_movi_tl(tcg_ctx, t1, v1);
-            gen_helper_dextr_s_h(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, t1, tcg_ctx->cpu_env);
+            gen_helper_dextr_s_h(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTRV_L:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_dextr_l(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_dextr_l(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTRV_R_L:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_dextr_r_l(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_dextr_r_l(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTRV_RS_L:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_dextr_rs_l(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_dextr_rs_l(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTRV_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_dextr_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_dextr_w(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTRV_R_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_dextr_r_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_dextr_r_w(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         case OPC_DEXTRV_RS_W:
             tcg_gen_movi_tl(tcg_ctx, t0, v2);
-            gen_helper_dextr_rs_w(tcg_ctx, tcg_ctx->cpu_gpr[ret], t0, v1_t, tcg_ctx->cpu_env);
+            gen_helper_dextr_rs_w(tcg_ctx, result, t0, v1_t, tcg_ctx->cpu_env);
             break;
         }
         break;
+    }
 #endif
     }
 
@@ -27528,12 +27743,15 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_CMP_LE_PH:
             gen_mipsdsp_add_cmp_pick(ctx, op1, op2, rd, rs, rt, 0);
             break;
-        case OPC_CMPGU_EQ_QB:
-        case OPC_CMPGU_LT_QB:
-        case OPC_CMPGU_LE_QB:
         case OPC_CMPGDU_EQ_QB:
         case OPC_CMPGDU_LT_QB:
         case OPC_CMPGDU_LE_QB:
+            /* CCOND is written even when the integer destination is zero. */
+            gen_mipsdsp_add_cmp_pick(ctx, op1, op2, rd, rs, rt, 0);
+            break;
+        case OPC_CMPGU_EQ_QB:
+        case OPC_CMPGU_LT_QB:
+        case OPC_CMPGU_LE_QB:
         case OPC_PICK_QB:
         case OPC_PICK_PH:
         case OPC_PACKRL_PH:
@@ -27629,16 +27847,16 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_EXTPV:
         case OPC_EXTPDP:
         case OPC_EXTPDPV:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd, 1);
+            gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd);
             break;
         case OPC_RDDSP:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt, 1);
+            gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
             break;
         case OPC_SHILO:
         case OPC_SHILOV:
         case OPC_MTHLIP:
         case OPC_WRDSP:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt, 0);
+            gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
             break;
         default:            /* Invalid */
             MIPS_INVAL("MASK EXTR.W");
@@ -27800,12 +28018,12 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_DEXTRV_W:
         case OPC_DEXTRV_R_W:
         case OPC_DEXTRV_RS_W:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd, 1);
+            gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd);
             break;
         case OPC_DMTHLIP:
         case OPC_DSHILO:
         case OPC_DSHILOV:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt, 0);
+            gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
             break;
         default:            /* Invalid */
             MIPS_INVAL("MASK EXTR.W");
@@ -30835,7 +31053,7 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
         break;
     case OPC_PCREL:
         check_insn(ctx, ISA_MIPS32R6);
-        gen_pcrel(ctx, ctx->opcode, ctx->base.pc_next, rs);
+        gen_pcrel(ctx, rs);
         break;
     default:            /* Invalid */
         MIPS_INVAL("major opcode");
