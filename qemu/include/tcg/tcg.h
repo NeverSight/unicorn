@@ -706,6 +706,9 @@ struct TCGContext {
     TCGLabel *x86_cond_exit;
     /* Targets of address-space-dependent x86 jump patches. */
     TranslationBlock *x86_page_targets;
+    /* Translated JMP rel target of the block being generated. Kept here,
+     * not in the TB, which stays within its current allocation size. */
+    uint64_t x86_dispatch_pc;
     /* qemu/include/exec/gen-icount.h */
     TCGOp *icount_start_insn;
     /* qemu/tcg/tcg.c */

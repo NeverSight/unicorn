@@ -351,7 +351,7 @@ struct TranslationBlock {
     uint16_t x86_loop_size;
     uint8_t x86_loop_icount; /* Guest instructions per budgeted iteration. */
     uint8_t x86_loop_before; /* Same-page header immediately before pc. */
-    target_ulong x86_linked_pc; /* Full virtual PC of exit zero's target. */
+    target_ulong x86_linked_pc; /* Full virtual PC of the indirect exit. */
 #endif
 #define TB_JMP_RESET_OFFSET_INVALID 0xffff /* indicates no jump generated */
     uintptr_t jmp_target_arg[2];  /* target address or offset */
@@ -378,7 +378,11 @@ struct TranslationBlock {
     uintptr_t jmp_dest[2];
     uint32_t hash;  // unicorn needs this hash to remove this TB from QHT cache
 #ifdef TARGET_I386
-    bool x86_register_jump;
+    /* Register indices plus one. Exit zero owns the direct dependency
+     * on a dispatcher. Exit one caches that dispatcher's dynamic target. */
+    uint8_t x86_register_jump;
+    uint8_t x86_dispatch_reg;
+    bool x86_dispatch_ready;
     bool x86_page_target;
     TranslationBlock *x86_page_next;
 #endif

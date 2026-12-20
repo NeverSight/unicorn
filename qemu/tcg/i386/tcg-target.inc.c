@@ -332,6 +332,7 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define P_VEXL          0x80000         /* Set VEX.L = 1 */
 
 #define OPC_ARITH_EvIz	(0x81)
+#define OPC_ARITH_EbIb	(0x80)
 #define OPC_ARITH_EvIb	(0x83)
 #define OPC_ARITH_EvGv  (0x01)          /* ... plus (ARITH_FOO << 3) */
 #define OPC_ARITH_GvEv	(0x03)		/* ... plus (ARITH_FOO << 3) */

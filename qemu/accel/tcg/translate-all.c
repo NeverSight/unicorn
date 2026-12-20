@@ -1614,6 +1614,11 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
 
     TB_FOR_EACH_JMP(dest, tb, n) {
         tb_reset_jump(tb, n);
+#ifdef TARGET_I386
+        if (!n) {
+            tb->x86_dispatch_ready = false;
+        }
+#endif
 #ifdef _MSC_VER
         atomic_and((long *)&tb->jmp_dest[n], (uintptr_t)NULL | 1);
 #else
@@ -1951,7 +1956,10 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tb->x86_loop_size = 0;
     tb->x86_loop_icount = 0;
     tb->x86_loop_before = 0;
-    tb->x86_register_jump = false;
+    tb->x86_register_jump = 0;
+    tb->x86_dispatch_reg = 0;
+    tcg_ctx->x86_dispatch_pc = 0;
+    tb->x86_dispatch_ready = false;
     tb->x86_page_target = false;
 #endif
     tcg_func_start(tcg_ctx);

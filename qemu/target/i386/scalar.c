@@ -662,6 +662,34 @@ bool x86_can_link_pages(CPUState *cpu)
            scalar_mode(cpu, env, (env->hflags & HF_CS64_MASK) != 0);
 }
 
+/* Predict a single JMP r32/r64 from resident code only. No fetch,
+ * exception or TLB fill may be introduced by this lookahead. */
+unsigned x86_dispatch_hint(CPUState *cpu, target_ulong pc)
+{
+    CPUX86State *env = cpu->env_ptr;
+    unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
+    const uint8_t *code;
+    unsigned high = 0;
+
+    if (available < 2 || !x86_can_link_pages(cpu)) {
+        return 0;
+    }
+    code = scalar_cached_code(env, pc, cpu_mmu_index(env, true));
+    if (!code) {
+        return 0;
+    }
+    if ((env->hflags & HF_CS64_MASK) && (code[0] & 0xf0) == 0x40) {
+        if (available < 3) {
+            return 0;
+        }
+        high = (*code++ & 1) << 3;
+    }
+    if (code[0] != 0xff || (code[1] & 0xf8) != 0xe0) {
+        return 0;
+    }
+    return high + (code[1] & 7) + 1;
+}
+
 /* Read a second page only when the first page ends mid-instruction.
  * Failed probes and unrecognized encodings fall back at the original PC. */
 static int scalar_cross_page(CPUX86State *env, target_ulong pc,
@@ -2314,8 +2342,8 @@ static bool scalar_loop_stride(X86ScalarLoop *loop, bool code64)
     return true;
 }
 
-/* Direct links are installed by the regular translator only. Decode
- * exactly its register instructions followed by JMP r32/r64. */
+/* Decode exactly the register operations and terminal jump selected by
+ * the regular translator. A direct jump may lead to a shared dispatcher. */
 bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
                             X86RegisterLink *link)
 {
@@ -2393,15 +2421,33 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
         link->read |= input & ~link->written;
         link->written |= 1u << op->dst;
     }
-    unsigned rex = 0;
-    if (code64 && offset < tb->size && (code[offset] & 0xf0) == 0x40) {
-        rex = code[offset++];
+    if (tb->x86_dispatch_reg) {
+        X86ScalarInsn branch;
+        unsigned left = tb->size - offset;
+        if (x86_decode_scalar(code + offset, left, code64, &branch) != left ||
+            !left || branch.op != SC_JMP) {
+            return false;
+        }
+        link->dispatch_pc = tb->pc + tb->size + branch.value;
+        if (!code64) {
+            link->dispatch_pc = (uint32_t)link->dispatch_pc;
+        }
+        /* The exit guard must name the dispatcher the translator chose. */
+        if (link->dispatch_pc != cpu->uc->tcg_ctx->x86_dispatch_pc) {
+            return false;
+        }
+        link->target = tb->x86_dispatch_reg - 1;
+    } else {
+        unsigned rex = 0;
+        if (code64 && offset < tb->size && (code[offset] & 0xf0) == 0x40) {
+            rex = code[offset++];
+        }
+        if (offset + 2 != tb->size || code[offset] != 0xff ||
+            (code[offset + 1] & 0xf8) != 0xe0) {
+            return false;
+        }
+        link->target = (code[offset + 1] & 7) | ((rex & 1) << 3);
     }
-    if (offset + 2 != tb->size || code[offset] != 0xff ||
-        (code[offset + 1] & 0xf8) != 0xe0) {
-        return false;
-    }
-    link->target = (code[offset + 1] & 7) | ((rex & 1) << 3);
     link->read |= (1u << link->target) & ~link->written;
     /* Specialize for a common incoming carry representation. The
      * emitter checks the actual tag before reusing CC_SRC. */

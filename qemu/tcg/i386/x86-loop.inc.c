@@ -338,7 +338,8 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS > 32);
     QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS * 16 + ARRAY_SIZE(available) * 16 +
                       LOOP_XMM_COUNT * 20 + 352 > TCG_HIGHWATER);
-    if (tb->x86_register_jump && tcg_out_register_link(s, tb)) {
+    if ((tb->x86_register_jump || tb->x86_dispatch_reg) &&
+        tcg_out_register_link(s, tb)) {
         return;
     }
     if (!x86_plan_loop(s->uc->cpu, tb, &loop)) {

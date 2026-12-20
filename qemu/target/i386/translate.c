@@ -2556,8 +2556,8 @@ static inline void gen_goto_tb(DisasContext *s, int tb_num, target_ulong eip)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     target_ulong pc = s->cs_base + eip;
 
-    if (use_goto_tb(s, pc))  {
-        /* jump to same page: we can use a direct jump */
+    if (use_goto_tb(s, pc) || s->base.tb->x86_dispatch_reg) {
+        /* A cross-page dispatch dependency is detached on a TLB flush. */
         tcg_gen_goto_tb(tcg_ctx, tb_num);
         gen_jmp_im(s, eip);
         tcg_gen_exit_tb(tcg_ctx, s->base.tb, tb_num);
@@ -3010,11 +3010,25 @@ static void gen_jmp(DisasContext *s, target_ulong eip)
     gen_jmp_tb(s, eip, 0);
 }
 
+static void gen_relative_jump(DisasContext *s, target_ulong eip)
+{
+#ifdef X86_SHORT_NATIVE
+    if (s->base.num_insns > 1 && s->jmp_opt && !s->cs_base &&
+        !(s->flags & (HF_RF_MASK | HF_MPX_EN_MASK)) &&
+        !(tb_cflags(s->base.tb) & ~CF_CLUSTER_MASK)) {
+        s->base.tb->x86_dispatch_reg = x86_dispatch_hint(s->uc->cpu, eip);
+        s->base.tb->x86_linked_pc = 0;
+        s->uc->tcg_ctx->x86_dispatch_pc = eip;
+    }
+#endif
+    gen_jmp(s, eip);
+}
+
 /* A near indirect branch often keeps the same target. Compare the
  * actual full-width PC on every execution, and let the ordinary direct
  * link machinery own patching and invalidation. In flat memory a register
  * jump can also learn a target on another page. */
-static void gen_near_indirect(DisasContext *s, bool register_jump)
+static void gen_near_indirect(DisasContext *s, unsigned register_jump)
 {
     TCGContext *ctx = s->uc->tcg_ctx;
     TranslationBlock *tb = s->base.tb;
@@ -18389,7 +18403,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             next_eip = s->pc - s->cs_base;
             tcg_gen_movi_tl(tcg_ctx, s->T1, next_eip);
             gen_push_v(s, s->T1);
-            gen_near_indirect(s, false);
+            gen_near_indirect(s, 0);
             break;
         case 3: /* lcall Ev */
             if (mod == 3) {
@@ -18417,7 +18431,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
             }
-            gen_near_indirect(s, mod == 3 && dflag != MO_16);
+            gen_near_indirect(s, mod == 3 && dflag != MO_16 ? rm + 1 : 0);
             break;
         case 5: /* ljmp Ev */
             if (mod == 3) {
@@ -20122,7 +20136,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tval &= 0xffffffff;
         }
         gen_bnd_jmp(s);
-        gen_jmp(s, tval);
+        gen_relative_jump(s, tval);
         break;
     case 0xea: /* ljmp im */
         {
@@ -20144,7 +20158,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         if (relativeBranchIs16Bit(s, env, dflag)) {
             tval &= 0xffff;
         }
-        gen_jmp(s, tval);
+        gen_relative_jump(s, tval);
         break;
     case 0x70: /* jcc Jb */
     case 0x71: /* jcc Jb */

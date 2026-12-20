@@ -228,7 +228,7 @@ static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
 {
     uintptr_t old;
 #ifdef TARGET_I386
-    bool cross = !n && tb->x86_register_jump &&
+    bool cross = (tb->x86_register_jump || tb->x86_dispatch_reg) &&
                  ((tb->pc ^ tb_next->pc) & TARGET_PAGE_MASK);
 
     /* A block can outlive the address space in which it was translated.
@@ -258,7 +258,14 @@ static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
     }
 
 #ifdef TARGET_I386
-    if (n == 0) {
+    if (!n && tb->x86_dispatch_reg) {
+        /* The predicted instruction is only a hint. Require the actual
+         * linked block to contain exactly that register jump. Unlinking
+         * this dependency disables exit one, even if its target survives. */
+        tb->x86_dispatch_ready = tb_next->icount == 1 &&
+            tb_next->x86_register_jump == tb->x86_dispatch_reg &&
+            !(tb_cflags(tb_next) & ~CF_CLUSTER_MASK);
+    } else if (!n || tb->x86_dispatch_reg) {
         tb->x86_linked_pc = tb_next->pc;
     }
     if (cross && !tb_next->x86_page_target) {

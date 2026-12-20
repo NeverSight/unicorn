@@ -103,6 +103,7 @@ typedef struct X86RegisterLink {
     unsigned read, written;
     unsigned count;
     unsigned target;
+    target_ulong dispatch_pc;
     unsigned last_flags;
     unsigned last_binary; /* Last full flag producer, count if absent. */
     bool save_flags;

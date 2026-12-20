@@ -39,6 +39,7 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
     TCGLabel *normal;
     unsigned used, body;
     bool compact;
+    unsigned slot = !!tb->x86_dispatch_reg;
 
     if (!s->tb_jmp_insn_offset ||
         !x86_plan_register_link(s->uc->cpu, tb, &link)) {
@@ -63,7 +64,7 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
                       2 * ARRAY_SIZE(available) * MaxGpr + 192 > TCG_HIGHWATER);
     body = link.count * MaxOp +
            (ctpop32(link.read) + ctpop32(link.written)) * MaxGpr;
-    compact = !link.write_source &&
+    compact = !slot && !link.write_source &&
               body + MaxTail + (link.input_cc != link.cc ? 10 : 0) <= INT8_MAX;
     normal = gen_new_label(s);
     tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, decr);
@@ -94,6 +95,19 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
         tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, TCG_REG_RDX, TCG_REG_RAX,
                              offsetof(uc_engine, exits));
         tcg_out_jxx(s, after ? JCC_JA : JCC_JBE, normal, compact);
+    }
+
+    if (slot) {
+        /* -2 includes one trailing immediate byte in RIP-relative
+         * addressing. The normal path executes both guest branches. */
+        tcg_out_modrm_offset(s, OPC_ARITH_EbIb, ARITH_CMP, -2,
+                             (intptr_t)&tb->x86_dispatch_ready);
+        tcg_out8(s, 0);
+        tcg_out_jxx(s, JCC_JE, normal, 0);
+        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RDX, link.dispatch_pc);
+        tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, TCG_REG_RDX, TCG_REG_RAX,
+                             offsetof(uc_engine, exits));
+        tcg_out_jxx(s, JCC_JE, normal, 0);
     }
 
     /* A full flag producer in this block kills the incoming flags. */
@@ -142,7 +156,19 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
     }
     tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, regs[link.target], -1,
                          (intptr_t)&tb->x86_linked_pc);
-    tcg_out_jxx(s, JCC_JNE, normal, compact);
+    if (slot) {
+        /* A reset slot can learn a new destination. Its unpatched
+         * stub goes to tb_find with the computed EIP already committed. */
+        TCGLabel *match = gen_new_label(s);
+        tcg_out_jxx(s, JCC_JE, match, 1);
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb | P_REXW, ARITH_CMP, -2,
+                             (intptr_t)&tb->jmp_dest[1]);
+        tcg_out8(s, 0);
+        tcg_out_jxx(s, JCC_JNE, normal, 0);
+        tcg_out_label(s, match, s->code_ptr);
+    } else {
+        tcg_out_jxx(s, JCC_JNE, normal, compact);
+    }
 
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
         if (link.written & (1u << r)) {
@@ -164,9 +190,9 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
     }
     tcg_out_st(s, TCG_TYPE_I64, regs[link.target], TCG_AREG0,
                offsetof(CPUX86State, eip));
-    tcg_out_direct_jump(s, 0);
-    set_jmp_reset_offset(s, 0);
-    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_RAX, (uintptr_t)tb);
+    tcg_out_direct_jump(s, slot);
+    set_jmp_reset_offset(s, slot);
+    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_RAX, (uintptr_t)tb | slot);
     tcg_out_branch(s, 0, s->tb_ret_addr);
     tcg_out_label(s, normal, s->code_ptr);
     return true;
