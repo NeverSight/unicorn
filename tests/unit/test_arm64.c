@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-19: match the public hook ABI. */
 #include "acutest.h"
 #include "unicorn/unicorn.h"
 #include "unicorn_test.h"
@@ -170,7 +171,8 @@ static void test_arm64_read_sctlr(void)
 }
 
 static uint32_t test_arm64_hook_insn_mrs_cb(uc_engine *uc, uc_arm64_reg reg,
-                                       const uc_arm64_cp_reg *cp_reg)
+                                            const uc_arm64_cp_reg *cp_reg,
+                                            void *user_data)
 {
     uint64_t r_x2 = 0x114514;
 
@@ -232,8 +234,8 @@ static void test_arm64_hook_insn_wfi(void)
 }
 
 static bool test_arm64_correct_address_in_small_jump_hook_callback(
-    uc_engine *uc, int type, uint64_t address, int size, int64_t value,
-    void *user_data)
+    uc_engine *uc, uc_mem_type type, uint64_t address, int size,
+    int64_t value, void *user_data)
 {
     // Check registers
     uint64_t r_x0 = 0x0;
@@ -280,8 +282,8 @@ static void test_arm64_correct_address_in_small_jump_hook(void)
 }
 
 static bool test_arm64_correct_address_in_long_jump_hook_callback(
-    uc_engine *uc, int type, uint64_t address, int size, int64_t value,
-    void *user_data)
+    uc_engine *uc, uc_mem_type type, uint64_t address, int size,
+    int64_t value, void *user_data)
 {
     // Check registers
     uint64_t r_x0 = 0x0;
@@ -630,11 +632,11 @@ static void test_arm64_mem_prot_regress(void)
     OK(uc_close(uc));
 }
 
-static bool test_arm64_mem_read_write_cb(uc_engine *uc, int type,
+static void test_arm64_mem_read_write_cb(uc_engine *uc, uc_mem_type type,
                                          uint64_t address, int size,
                                          int64_t value, void *user_data)
 {
-    uint64_t *count = (uint64_t *)user_data;
+    uint64_t *count = user_data;
     switch (type) {
     case UC_MEM_READ:
         count[0]++;
@@ -642,10 +644,12 @@ static bool test_arm64_mem_read_write_cb(uc_engine *uc, int type,
     case UC_MEM_WRITE:
         count[1]++;
         break;
+    default:
+        TEST_CHECK(false);
+        break;
     }
-
-    return 0;
 }
+
 static void test_arm64_mem_hook_read_write(void)
 {
     uc_engine *uc;

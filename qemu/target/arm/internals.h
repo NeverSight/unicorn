@@ -1,5 +1,6 @@
 /*
  * QEMU ARM CPU -- internal functions and types
+ * Modified by NeverD contributors, 2026-12-19: unsigned syndrome encoding.
  *
  * Copyright (c) 2014 Linaro Ltd
  *
@@ -359,12 +360,14 @@ static inline uint32_t syn_aa32_smc(void)
 
 static inline uint32_t syn_aa64_bkpt(uint32_t imm16)
 {
-    return (EC_AA64_BKPT << ARM_EL_EC_SHIFT) | ARM_EL_IL | (imm16 & 0xffff);
+    return ((uint32_t)EC_AA64_BKPT << ARM_EL_EC_SHIFT)
+        | ARM_EL_IL | (imm16 & 0xffff);
 }
 
 static inline uint32_t syn_aa32_bkpt(uint32_t imm16, bool is_16bit)
 {
-    return (EC_AA32_BKPT << ARM_EL_EC_SHIFT) | (imm16 & 0xffff)
+    return ((uint32_t)EC_AA32_BKPT << ARM_EL_EC_SHIFT)
+        | (imm16 & 0xffff)
         | (is_16bit ? 0 : ARM_EL_IL);
 }
 
@@ -450,7 +453,8 @@ static inline uint32_t syn_btitrap(int btype)
 
 static inline uint32_t syn_insn_abort(int same_el, int ea, int s1ptw, int fsc)
 {
-    return (EC_INSNABORT << ARM_EL_EC_SHIFT) | (same_el << ARM_EL_EC_SHIFT)
+    return ((uint32_t)EC_INSNABORT << ARM_EL_EC_SHIFT)
+        | (same_el << ARM_EL_EC_SHIFT)
         | ARM_EL_IL | (ea << 9) | (s1ptw << 7) | fsc;
 }
 
@@ -458,7 +462,8 @@ static inline uint32_t syn_data_abort_no_iss(int same_el,
                                              int ea, int cm, int s1ptw,
                                              int wnr, int fsc)
 {
-    return (EC_DATAABORT << ARM_EL_EC_SHIFT) | (same_el << ARM_EL_EC_SHIFT)
+    return ((uint32_t)EC_DATAABORT << ARM_EL_EC_SHIFT)
+           | (same_el << ARM_EL_EC_SHIFT)
            | ARM_EL_IL
            | (ea << 9) | (cm << 8) | (s1ptw << 7) | (wnr << 6) | fsc;
 }
@@ -479,19 +484,22 @@ static inline uint32_t syn_data_abort_with_iss(int same_el,
 
 static inline uint32_t syn_swstep(int same_el, int isv, int ex)
 {
-    return (EC_SOFTWARESTEP << ARM_EL_EC_SHIFT) | (same_el << ARM_EL_EC_SHIFT)
+    return ((uint32_t)EC_SOFTWARESTEP << ARM_EL_EC_SHIFT)
+        | (same_el << ARM_EL_EC_SHIFT)
         | ARM_EL_IL | (isv << 24) | (ex << 6) | 0x22;
 }
 
 static inline uint32_t syn_watchpoint(int same_el, int cm, int wnr)
 {
-    return (EC_WATCHPOINT << ARM_EL_EC_SHIFT) | (same_el << ARM_EL_EC_SHIFT)
+    return ((uint32_t)EC_WATCHPOINT << ARM_EL_EC_SHIFT)
+        | (same_el << ARM_EL_EC_SHIFT)
         | ARM_EL_IL | (cm << 8) | (wnr << 6) | 0x22;
 }
 
 static inline uint32_t syn_breakpoint(int same_el)
 {
-    return (EC_BREAKPOINT << ARM_EL_EC_SHIFT) | (same_el << ARM_EL_EC_SHIFT)
+    return ((uint32_t)EC_BREAKPOINT << ARM_EL_EC_SHIFT)
+        | (same_el << ARM_EL_EC_SHIFT)
         | ARM_EL_IL | 0x22;
 }
 
