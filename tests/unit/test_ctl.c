@@ -127,6 +127,34 @@ static void test_uc_ctl_exits(void)
     OK(uc_close(uc));
 }
 
+/* The control accepts an int. Enabling the exit set with a high bit
+ * must still override until, including on a previously linked path. */
+static void test_uc_ctl_exit_mode_change(void)
+{
+    const char code[] = {0x40, (char)0xeb, 1, (char)0xcc,
+                         0x43, (char)0xeb, 1, (char)0xcc};
+    uint64_t exits[] = {code_start + 4, code_start + sizeof(code)};
+    uc_engine *uc;
+    uint32_t value;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code));
+    for (unsigned i = 0; i < 3; ++i) {
+        OK(uc_emu_start(uc, code_start, exits[1], 0, 0));
+    }
+    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UC_USE_EXITS, 1), 1 << 16));
+    OK(uc_ctl_set_exits(uc, exits, 2));
+    OK(uc_emu_start(uc, code_start, exits[1], 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &value));
+    TEST_CHECK(value == exits[0]);
+    OK(uc_ctl_exits_disable(uc));
+    OK(uc_emu_start(uc, code_start, exits[1], 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+    TEST_CHECK(value == 5);
+    OK(uc_reg_read(uc, UC_X86_REG_EBX, &value));
+    TEST_CHECK(value == 4);
+    OK(uc_close(uc));
+}
+
 double time_emulation(uc_engine *uc, uint64_t start, uint64_t end)
 {
     int64_t t1, t2;
@@ -669,6 +697,7 @@ TEST_LIST = {
     {"test_uc_ctl_arch", test_uc_ctl_arch},
     {"test_uc_ctl_time_out", test_uc_ctl_time_out},
     {"test_uc_ctl_exits", test_uc_ctl_exits},
+    {"test_uc_ctl_exit_mode_change", test_uc_ctl_exit_mode_change},
     {"test_uc_ctl_tb_cache", test_uc_ctl_tb_cache},
     {"test_uc_ctl_first_translation", test_uc_ctl_first_translation},
     {"test_uc_ctl_tb_growth", test_uc_ctl_tb_growth},
