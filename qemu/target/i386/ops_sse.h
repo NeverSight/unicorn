@@ -1200,8 +1200,13 @@ void helper_cvtps2ph(CPUX86State *env, ZMMReg *d, ZMMReg *s, uint32_t imm)
         }
     }
     /* VCVTPS2PH always produces gradual-underflow half results; MXCSR.FTZ is
-     * explicitly ignored for this conversion. */
+     * explicitly ignored for this conversion. A denormal input reports DE
+     * unless DAZ reads it as zero. */
     set_flush_to_zero(false, &env->sse_status);
+    sse_denormal32(f0, f0, env);
+    sse_denormal32(f1, f1, env);
+    sse_denormal32(f2, f2, env);
+    sse_denormal32(f3, f3, env);
     d->ZMM_W(0) = float32_to_float16(f0, true, &env->sse_status);
     d->ZMM_W(1) = float32_to_float16(f1, true, &env->sse_status);
     d->ZMM_W(2) = float32_to_float16(f2, true, &env->sse_status);

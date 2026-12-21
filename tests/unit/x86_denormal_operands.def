@@ -87,6 +87,20 @@ UC_X86_DENORMAL_CASE(FusedPackedNaNLane, 0x1f80, 0x7fc00000, 0x00001234,
                      0x00000000, 0x00000000, 0x00001234, 0x3f800000, 0x00000000,
                      0x00000000, 0x1fa2, 0x7fc00000, 0x3f800000, 0x00000000,
                      0x00000000, 0xc4, 0xe2, 0x71, 0xb8, 0xc1)
+/* VCVTPS2PH XMM0, XMM1, 4 reports DE for a denormal input unless DAZ reads
+ * it as zero; it ignores FTZ. */
+UC_X86_DENORMAL_CASE(HalvesDenormal, 0x1f80, 0, 0, 0, 0, 0x00001234,
+                     0x3f800000, 0, 0, 0x1fb2, 0x3c000000, 0, 0, 0, 0xc4, 0xe3,
+                     0x79, 0x1d, 0xc8, 0x04)
+UC_X86_DENORMAL_CASE(HalvesDenormalAsZero, 0x1fc0, 0, 0, 0, 0, 0x00001234,
+                     0x3f800000, 0, 0, 0x1fc0, 0x3c000000, 0, 0, 0, 0xc4, 0xe3,
+                     0x79, 0x1d, 0xc8, 0x04)
+UC_X86_DENORMAL_CASE(HalvesDenormalFlushToZero, 0x9f80, 0, 0, 0, 0, 0x00001234,
+                     0x3f800000, 0, 0, 0x9fb2, 0x3c000000, 0, 0, 0, 0xc4, 0xe3,
+                     0x79, 0x1d, 0xc8, 0x04)
+UC_X86_DENORMAL_CASE(HalvesNaNBesideDenormal, 0x1f80, 0, 0, 0, 0, 0x7fa00000,
+                     0x00001234, 0, 0, 0x1fb3, 0x00007f00, 0, 0, 0, 0xc4,
+                     0xe3, 0x79, 0x1d, 0xc8, 0x04)
 #endif
 #ifdef UC_X86_DENORMAL_FUSED
 /* VFMADD231SS XMM0, XMM1, XMM2 (XMM0 = XMM1 * XMM2 + XMM0). Name, MXCSR
