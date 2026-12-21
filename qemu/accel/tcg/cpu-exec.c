@@ -487,6 +487,13 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
             if (uc->invalid_error == UC_ERR_OK) {
                 uc->invalid_error = UC_ERR_EXCEPTION;
             }
+#if defined(TARGET_X86_64)
+            /* The run reports the exception and ends, so it is no longer
+             * in flight. Otherwise the next run would escalate its first
+             * exception to a double fault, and the one after that to a
+             * triple fault, which ends a run without an error. */
+            env->old_exception = -1;
+#endif
             cpu->halted = 1;
             *ret = EXCP_HLT;
             return true;
