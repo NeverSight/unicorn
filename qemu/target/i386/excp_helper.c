@@ -36,6 +36,14 @@ void helper_raise_interrupt(CPUX86State *env, int intno, int next_eip_addend)
  * canonical; otherwise raise #GP at the branch, whose state the fault
  * restores. A run's exit address is exempt: callers often return to a
  * sentinel such as 0xdeadbeefdeadbeef to end emulation there. */
+/* A store through CS outside 64-bit mode: code segments are never
+ * writable, so the processor raises #GP(0) before the store. The fault
+ * restores the state the instruction started with. */
+void helper_code_segment_write(CPUX86State *env)
+{
+    raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+}
+
 void helper_check_branch_target(CPUX86State *env)
 {
     bool la57 = env->cr[4] & CR4_LA57_MASK;
