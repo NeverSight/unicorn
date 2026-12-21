@@ -6568,7 +6568,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         case 0x171: /* shift xmm, im */
         case 0x172:
         case 0x173:
-            if (b1 >= 2) {
+            if (b1 >= 2 || mod != 3) {
                 goto unknown_op;
             }
             val = x86_ldub_code(env, s);
@@ -6818,6 +6818,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             }
             break;
         case 0x2d6: /* movq2dq */
+            if (mod != 3) {
+                goto illegal_op;
+            }
             gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
             rm = (modrm & 7);
             gen_op_movq(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(0)),
@@ -6825,6 +6828,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             gen_op_movq_env_0(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(1)));
             break;
         case 0x3d6: /* movdq2q */
+            if (mod != 3) {
+                goto illegal_op;
+            }
             gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
             rm = (modrm & 7) | REX_B(s);
             gen_op_movq(s, offsetof(CPUX86State, fpregs[reg & 7].mmx),
@@ -7206,6 +7212,10 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             }
             if (!(s->cpuid_ext_features & sse_op_table6[b].ext_mask))
                 goto illegal_op;
+            /* VCVTPH2PS has no legacy SSE form. */
+            if (b == 0x13 && !(s->prefix & PREFIX_VEX)) {
+                goto illegal_op;
+            }
 
             if (b1) {
                 op1_offset = offsetof(CPUX86State,xmm_regs[reg]);
@@ -20884,15 +20894,17 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         if (prefixes & PREFIX_LOCK) {
             goto illegal_op;
         }
-        /* If REX_B is set, then this is xchg eax, r8d, not a nop.  */
-        if (REX_B(s)) {
-            goto do_xchg_reg_eax;
-        }
+        /* With F3 this is PAUSE whatever REX.B says; otherwise REX.B makes
+         * it xchg eax, r8d. */
         if (prefixes & PREFIX_REPZ) {
             gen_update_cc_op(s);
             gen_jmp_im(s, pc_start - s->cs_base);
             gen_helper_pause(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, s->pc - pc_start));
             s->base.is_jmp = DISAS_NORETURN;
+            break;
+        }
+        if (REX_B(s)) {
+            goto do_xchg_reg_eax;
         }
         break;
     case 0x9b: /* fwait */
@@ -21679,13 +21691,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         case 1: /* prefetchnt0 */
         case 2: /* prefetchnt0 */
         case 3: /* prefetchnt0 */
-            if (mod == 3)
-                goto illegal_op;
+            /* With a register operand these are reserved hint NOPs. */
             gen_nop_modrm(env, s, modrm);
             /* nothing more to do */
             break;
         case 4: /* prefetchrst2 */
-            if (mod == 3 || (prefixes & PREFIX_LOCK)) {
+            /* Without MOVRS the register form is a hint NOP like the
+             * others; PREFETCHRST2 itself takes only a memory operand. */
+            if ((mod == 3 &&
+                 (s->cpuid_7_1_eax_features & CPUID_7_1_EAX_MOVRS)) ||
+                (prefixes & PREFIX_LOCK)) {
                 goto illegal_op;
             }
             /* With PREFETCHRST this is PREFETCHRST2; without it the same
@@ -22000,7 +22015,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         break;
     /* MMX/3DNow!/SSE/SSE2/SSE3/SSSE3/SSE4 support */
     case 0x1c3: /* MOVNTI reg, mem */
-        if (!(s->cpuid_features & CPUID_SSE2))
+        if (!(s->cpuid_features & CPUID_SSE2) ||
+            (prefixes & (PREFIX_DATA | PREFIX_REPZ | PREFIX_REPNZ)))
             goto illegal_op;
         ot = mo_64_32(dflag);
         modrm = x86_ldub_code(env, s);
@@ -22021,7 +22037,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         switch (modrm) {
         CASE_MODRM_MEM_OP(0): /* fxsave */
             if (!(s->cpuid_features & CPUID_FXSR)
-                || (prefixes & PREFIX_LOCK)) {
+                || (prefixes & (PREFIX_LOCK | PREFIX_DATA | PREFIX_REPZ |
+                                PREFIX_REPNZ))) {
                 goto illegal_op;
             }
             if ((s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK)) {
@@ -22034,7 +22051,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
         CASE_MODRM_MEM_OP(1): /* fxrstor */
             if (!(s->cpuid_features & CPUID_FXSR)
-                || (prefixes & PREFIX_LOCK)) {
+                || (prefixes & (PREFIX_LOCK | PREFIX_DATA | PREFIX_REPZ |
+                                PREFIX_REPNZ))) {
                 goto illegal_op;
             }
             if ((s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK)) {
@@ -22046,7 +22064,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             break;
 
         CASE_MODRM_MEM_OP(2): /* ldmxcsr */
-            if ((s->flags & HF_EM_MASK) || !(s->flags & HF_OSFXSR_MASK)) {
+            if ((s->flags & HF_EM_MASK) || !(s->flags & HF_OSFXSR_MASK) ||
+                (prefixes & (PREFIX_DATA | PREFIX_REPZ | PREFIX_REPNZ))) {
                 goto illegal_op;
             }
             if (s->flags & HF_TS_MASK) {
@@ -22059,7 +22078,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             break;
 
         CASE_MODRM_MEM_OP(3): /* stmxcsr */
-            if ((s->flags & HF_EM_MASK) || !(s->flags & HF_OSFXSR_MASK)) {
+            if ((s->flags & HF_EM_MASK) || !(s->flags & HF_OSFXSR_MASK) ||
+                (prefixes & (PREFIX_DATA | PREFIX_REPZ | PREFIX_REPNZ))) {
                 goto illegal_op;
             }
             if (s->flags & HF_TS_MASK) {
@@ -22266,11 +22286,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         }
         break;
 
-    case 0x10d: /* 3DNow! prefetch(w) */
+    case 0x10d: /* 3DNow! prefetch(w); hint NOPs with a register operand */
         modrm = x86_ldub_code(env, s);
-        mod = (modrm >> 6) & 3;
-        if (mod == 3)
-            goto illegal_op;
         gen_nop_modrm(env, s, modrm);
         break;
     case 0x1aa: /* rsm */

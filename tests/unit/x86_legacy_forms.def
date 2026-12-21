@@ -1,0 +1,30 @@
+/* Original legacy-form regression data, NeverD contributors, 2026-12-21.
+ * Results recorded on an Intel Core i9-13900H with RBX at a data page. */
+#ifdef UC_X86_LEGACY_VALUE
+UC_X86_LEGACY_VALUE(Code, 0x1000)
+UC_X86_LEGACY_VALUE(Data, 0x2000)
+UC_X86_LEGACY_VALUE(PageBytes, 0x1000)
+UC_X86_LEGACY_VALUE(Timeout, 1000000)
+UC_X86_LEGACY_VALUE(Accumulator, 0x1111)
+UC_X86_LEGACY_VALUE(Extended, 0x8888)
+#endif
+#ifdef UC_X86_LEGACY_CASE
+/* Name, accepted, instruction bytes. */
+UC_X86_LEGACY_CASE(PrefetchHintRegister, true, 0x0f, 0x18, 0xc0)
+UC_X86_LEGACY_CASE(PrefetchWriteRegister, true, 0x0f, 0x0d, 0xc0)
+UC_X86_LEGACY_CASE(NonTemporalStoreOperandSize, false, 0x66, 0x0f, 0xc3, 0x03)
+UC_X86_LEGACY_CASE(NonTemporalStoreRepeat, false, 0xf3, 0x0f, 0xc3, 0x03)
+UC_X86_LEGACY_CASE(LoadControlOperandSize, false, 0x66, 0x0f, 0xae, 0x13)
+UC_X86_LEGACY_CASE(StoreControlRepeat, false, 0xf3, 0x0f, 0xae, 0x1b)
+UC_X86_LEGACY_CASE(SaveStateRepeatNotEqual, false, 0xf2, 0x0f, 0xae, 0x03)
+UC_X86_LEGACY_CASE(ShiftMemory, false, 0x0f, 0x72, 0x13, 0x03)
+UC_X86_LEGACY_CASE(QuadToMMXMemory, false, 0xf3, 0x0f, 0xd6, 0x03)
+UC_X86_LEGACY_CASE(HalvesToSinglesLegacy, false, 0x66, 0x0f, 0x38, 0x13,
+                   0xc1)
+/* With F3, REX.B does not turn PAUSE into xchg eax, r8d. */
+UC_X86_LEGACY_CASE(PauseWithRexB, true, 0xf3, 0x41, 0x90)
+#endif
+#ifdef UC_X86_LEGACY_TEST
+UC_X86_LEGACY_TEST(GenericEntry)
+UC_X86_LEGACY_TEST(ResidentEntry)
+#endif
