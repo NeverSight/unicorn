@@ -2234,6 +2234,10 @@ typedef struct CPUX86State {
     floatx80 ft0;
     bool ft0_denormal; /* FT0 was loaded from a denormal m32 or m64 */
     bool ft0_empty;    /* FT0 was copied from an empty register */
+    /* The current x87 instruction raised an unmasked exception that leaves
+     * its destination, its memory operand and the stack as they were: it
+     * neither stores nor pops. Translated code clears it first. */
+    bool fpu_cancel;
 
     float_status mmx_status; /* for 3DNow! float ops */
     float_status sse_status;

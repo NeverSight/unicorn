@@ -618,6 +618,53 @@ static inline void gen_op_st_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
     tcg_gen_qemu_st_tl(tcg_ctx, t0, a0, s->mem_index, idx | MO_LE);
 }
 
+/*
+ * Stores an x87 result to A0 unless an unmasked exception in the helper
+ * that computed it cancelled the instruction. The branch ends the basic
+ * block, so the value and address cross it in local temporaries.
+ */
+static void gen_x87_store_i32(DisasContext *s, TCGv_i32 value, MemOp mop)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGLabel *skip = gen_new_label(tcg_ctx);
+    TCGv_i32 v = tcg_temp_local_new_i32(tcg_ctx);
+    TCGv_i32 cancel = tcg_temp_new_i32(tcg_ctx);
+    TCGv a = tcg_temp_local_new(tcg_ctx);
+
+    tcg_gen_mov_i32(tcg_ctx, v, value);
+    tcg_gen_mov_tl(tcg_ctx, a, s->A0);
+    tcg_gen_ld8u_i32(tcg_ctx, cancel, tcg_ctx->cpu_env,
+                     offsetof(CPUX86State, fpu_cancel));
+    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, cancel, 0, skip);
+    gen_check_code_write(s);
+    tcg_gen_qemu_st_i32(tcg_ctx, v, a, s->mem_index, mop);
+    gen_set_label(tcg_ctx, skip);
+    tcg_temp_free_i32(tcg_ctx, cancel);
+    tcg_temp_free_i32(tcg_ctx, v);
+    tcg_temp_free(tcg_ctx, a);
+}
+
+static void gen_x87_store_i64(DisasContext *s, TCGv_i64 value, MemOp mop)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGLabel *skip = gen_new_label(tcg_ctx);
+    TCGv_i64 v = tcg_temp_local_new_i64(tcg_ctx);
+    TCGv_i32 cancel = tcg_temp_new_i32(tcg_ctx);
+    TCGv a = tcg_temp_local_new(tcg_ctx);
+
+    tcg_gen_mov_i64(tcg_ctx, v, value);
+    tcg_gen_mov_tl(tcg_ctx, a, s->A0);
+    tcg_gen_ld8u_i32(tcg_ctx, cancel, tcg_ctx->cpu_env,
+                     offsetof(CPUX86State, fpu_cancel));
+    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, cancel, 0, skip);
+    gen_check_code_write(s);
+    tcg_gen_qemu_st_i64(tcg_ctx, v, a, s->mem_index, mop);
+    gen_set_label(tcg_ctx, skip);
+    tcg_temp_free_i32(tcg_ctx, cancel);
+    tcg_temp_free_i64(tcg_ctx, v);
+    tcg_temp_free(tcg_ctx, a);
+}
+
 static inline void gen_op_st_rm_T0_A0(DisasContext *s, int idx, int d)
 {
     if (d == OR_TMP0) {
@@ -19750,6 +19797,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 gen_exception(s, EXCP07_PREX, pc_start - s->cs_base);
                 break;
             }
+            {
+                /* No exception has cancelled this instruction yet. */
+                TCGv_i32 zero = tcg_const_i32(tcg_ctx, 0);
+
+                tcg_gen_st8_i32(tcg_ctx, zero, tcg_ctx->cpu_env,
+                                offsetof(CPUX86State, fpu_cancel));
+                tcg_temp_free_i32(tcg_ctx, zero);
+            }
             modrm = x86_ldub_code(env, s);
             mod = (modrm >> 6) & 3;
             rm = modrm & 7;
@@ -19758,7 +19813,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 /* memory op */
                 AddressParts a = gen_lea_modrm_0(env, s, modrm);
                 TCGv ea = gen_lea_modrm_1(s, a);
-                TCGv last_addr = tcg_temp_new(tcg_ctx);
+                TCGv last_addr = tcg_temp_local_new(tcg_ctx);
                 bool update_fdp = true;
 
                 tcg_gen_mov_tl(tcg_ctx, last_addr, ea);
@@ -19883,22 +19938,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         switch(op >> 4) {
                         case 1:
                             gen_helper_fisttl_ST0(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env);
-                            gen_check_code_write(s);
-                            tcg_gen_qemu_st_i32(tcg_ctx, s->tmp2_i32, s->A0,
-                                                s->mem_index, MO_LEUL);
+                            gen_x87_store_i32(s, s->tmp2_i32, MO_LEUL);
                             break;
                         case 2:
                             gen_helper_fisttll_ST0(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env);
-                            gen_check_code_write(s);
-                            tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0,
-                                                s->mem_index, MO_LEQ);
+                            gen_x87_store_i64(s, s->tmp1_i64, MO_LEQ);
                             break;
                         case 3:
                         default:
                             gen_helper_fistt_ST0(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env);
-                            gen_check_code_write(s);
-                            tcg_gen_qemu_st_i32(tcg_ctx, s->tmp2_i32, s->A0,
-                                                s->mem_index, MO_LEUW);
+                            gen_x87_store_i32(s, s->tmp2_i32, MO_LEUW);
                             break;
                         }
                         gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
@@ -19907,28 +19956,20 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         switch(op >> 4) {
                         case 0:
                             gen_helper_fsts_ST0(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env);
-                            gen_check_code_write(s);
-                            tcg_gen_qemu_st_i32(tcg_ctx, s->tmp2_i32, s->A0,
-                                                s->mem_index, MO_LEUL);
+                            gen_x87_store_i32(s, s->tmp2_i32, MO_LEUL);
                             break;
                         case 1:
                             gen_helper_fistl_ST0(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env);
-                            gen_check_code_write(s);
-                            tcg_gen_qemu_st_i32(tcg_ctx, s->tmp2_i32, s->A0,
-                                                s->mem_index, MO_LEUL);
+                            gen_x87_store_i32(s, s->tmp2_i32, MO_LEUL);
                             break;
                         case 2:
                             gen_helper_fstl_ST0(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env);
-                            gen_check_code_write(s);
-                            tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0,
-                                                s->mem_index, MO_LEQ);
+                            gen_x87_store_i64(s, s->tmp1_i64, MO_LEQ);
                             break;
                         case 3:
                         default:
                             gen_helper_fist_ST0(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env);
-                            gen_check_code_write(s);
-                            tcg_gen_qemu_st_i32(tcg_ctx, s->tmp2_i32, s->A0,
-                                                s->mem_index, MO_LEUW);
+                            gen_x87_store_i32(s, s->tmp2_i32, MO_LEUW);
                             break;
                         }
                         if ((op & 7) == 3)
@@ -19996,8 +20037,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     break;
                 case 0x3f: /* fistpll */
                     gen_helper_fistll_ST0(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env);
-                    gen_check_code_write(s);
-                    tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
+                    gen_x87_store_i64(s, s->tmp1_i64, MO_LEQ);
                     gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
                     break;
                 default:
