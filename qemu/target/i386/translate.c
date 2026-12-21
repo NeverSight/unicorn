@@ -5172,10 +5172,9 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             fn(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
             return true;
         }
-        if (((sub == 0x17 && b1 == 1) || (sub == 0x0e && b1 == 0) ||
-             (sub == 0x0f && b1 == 1)) && !s->vex_w && s->vex_v == 0) {
-            if (sub == 0x17 && !x86_avx2_enabled(s))
-                return false;
+        /* VPTEST ignores VEX.W; VTESTPS and VTESTPD require W0. */
+        if ((sub == 0x17 || sub == 0x0e || sub == 0x0f) && b1 == 1 &&
+            s->vex_v == 0 && (sub == 0x17 || !s->vex_w)) {
             gen_vtest_ymm(env, s, modrm, reg,
                           sub == 0x17 ? 0 : sub == 0x0f ? 64 : 32);
             return true;
@@ -6835,7 +6834,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             /* VTESTPS/PD xmm: the bitwise flag reduction is identical to
                PTEST, with VEX.vvvv reserved and VEX.W required to be zero. */
             if ((s->prefix & PREFIX_VEX) &&
-                ((b == 0x0e && b1 == 0) || (b == 0x0f && b1 == 1))) {
+                (b == 0x0e || b == 0x0f) && b1 == 1) {
                 int op1 = offsetof(CPUX86State, xmm_regs[reg]);
                 int op2;
                 if (s->vex_w || s->vex_v != 0)

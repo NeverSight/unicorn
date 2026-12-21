@@ -1,0 +1,25 @@
+/* Original vector-test regression data, NeverD contributors, 2026-12-21.
+ * Results recorded on an Intel Core i9-13900H with ymm0 and ymm1 holding
+ * the inputs below and EFLAGS clear before each instruction. */
+#ifdef UC_X86_VTEST_VALUE
+UC_X86_VTEST_VALUE(Code, 0x1000)
+UC_X86_VTEST_VALUE(PageBytes, 0x1000)
+UC_X86_VTEST_VALUE(Timeout, 1000000)
+UC_X86_VTEST_VALUE(StatusFlags, 0x8d5)
+#endif
+#ifdef UC_X86_VTEST_INPUT
+UC_X86_VTEST_INPUT(First, 0x80000000, 0, 0, 0, 0, 0, 0x00000001, 0x80000000)
+UC_X86_VTEST_INPUT(Second, 0x80000000, 0x80000000, 0, 0, 0, 0, 0, 0x7fffffff)
+#endif
+#ifdef UC_X86_VTEST_CASE
+/* Name, accepted, status flags afterwards, instruction bytes. */
+UC_X86_VTEST_CASE(SingleSigns, true, 0x00, 0xc4, 0xe2, 0x79, 0x0e, 0xc1)
+UC_X86_VTEST_CASE(DoubleSignsWide, true, 0x40, 0xc4, 0xe2, 0x7d, 0x0f, 0xc1)
+UC_X86_VTEST_CASE(BitsWideW1, true, 0x00, 0xc4, 0xe2, 0xfd, 0x17, 0xc1)
+UC_X86_VTEST_CASE(SingleSignsUnprefixed, false, 0x00, 0xc4, 0xe2, 0x78, 0x0e,
+                  0xc1)
+#endif
+#ifdef UC_X86_VTEST_TEST
+UC_X86_VTEST_TEST(GenericEntry)
+UC_X86_VTEST_TEST(ResidentEntry)
+#endif
