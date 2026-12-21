@@ -31,6 +31,21 @@ void helper_raise_interrupt(CPUX86State *env, int intno, int next_eip_addend)
     raise_interrupt(env, intno, 1, 0, next_eip_addend);
 }
 
+/* The translator's inline check found the near branch target in EIP
+ * outside the 48-bit canonical form. Under LA57 it may still be 57-bit
+ * canonical; otherwise raise #GP at the branch, whose state the fault
+ * restores. A run's exit address is exempt: callers often return to a
+ * sentinel such as 0xdeadbeefdeadbeef to end emulation there. */
+void helper_check_branch_target(CPUX86State *env)
+{
+    bool la57 = env->cr[4] & CR4_LA57_MASK;
+    int64_t sext = la57 ? (int64_t)env->eip >> 56 : (int64_t)env->eip >> 47;
+
+    if (sext != 0 && sext != -1 && !uc_addr_is_exit(env->uc, env->eip)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+}
+
 void helper_raise_exception(CPUX86State *env, int exception_index)
 {
     raise_exception(env, exception_index);

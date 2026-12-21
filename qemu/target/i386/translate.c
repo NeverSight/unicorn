@@ -164,6 +164,7 @@ typedef struct DisasContext {
     int vex_v;  /* vex vvvv register, without 1's complement.  */
     int vex_map; /* VEX opcode map; 0 without VEX */
     TCGOp *insn_ops;      /* last op before the instruction's own */
+    bool near_branch_checked; /* target already checked as canonical */
     CCOp insn_cc_op;      /* cc_op and cc_op_dirty when it began */
     bool insn_cc_op_dirty;
     int ss32;   /* 32 bit stack segment */
@@ -3042,6 +3043,46 @@ static void gen_relative_jump(DisasContext *s, target_ulong eip)
     gen_jmp(s, eip);
 }
 
+/* A near branch to a non-canonical address raises #GP before it changes
+ * anything. Checks the target in EIP: TCG temps do not survive the
+ * check's conditional branch, so callers keep the target there. The
+ * helper repeats the check for 57-bit canonical form under LA57. */
+static void gen_check_branch_target(DisasContext *s)
+{
+#ifdef TARGET_X86_64
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGLabel *canonical;
+
+    if (!CODE64(s)) {
+        return;
+    }
+    canonical = gen_new_label(tcg_ctx);
+    tcg_gen_ld_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_env,
+                  offsetof(CPUX86State, eip));
+    tcg_gen_sari_tl(tcg_ctx, s->tmp0, s->tmp0, 47);
+    tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->tmp0, 1);
+    tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_LEU, s->tmp0, 1, canonical);
+    gen_helper_check_branch_target(tcg_ctx, tcg_ctx->cpu_env);
+    gen_set_label(tcg_ctx, canonical);
+#endif
+}
+
+/* Checks a target in T0 before a CALL or RET moves the stack, so that #GP
+ * leaves the stack as it was; T0 is reloaded after the check. */
+static void gen_check_target_in_T0(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (!CODE64(s)) {
+        return;
+    }
+    gen_op_jmp_v(tcg_ctx, s->T0);
+    gen_check_branch_target(s);
+    tcg_gen_ld_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
+                  offsetof(CPUX86State, eip));
+    s->near_branch_checked = true;
+}
+
 /* A near indirect branch often keeps the same target. Compare the
  * actual full-width PC on every execution, and let the ordinary direct
  * link machinery own patching and invalidation. In flat memory a register
@@ -3073,6 +3114,10 @@ static void gen_near_indirect(DisasContext *s, unsigned register_jump)
         tcg_gen_exit_tb(ctx, tb, 0);
 
         gen_set_label(ctx, miss);
+        /* A predicted target has run before, so it is canonical. */
+        if (!s->near_branch_checked) {
+            gen_check_branch_target(s);
+        }
         source = tcg_const_ptr(ctx, tb);
         tcg_gen_ld_ptr(ctx, s->ptr0, source,
                        offsetof(TranslationBlock, jmp_dest));
@@ -3087,6 +3132,8 @@ static void gen_near_indirect(DisasContext *s, unsigned register_jump)
         }
         tcg_gen_exit_tb(ctx, tb, 0);
         gen_set_label(ctx, indirect);
+    } else if (!s->near_branch_checked) {
+        gen_check_branch_target(s);
     }
     gen_jr(s, s->T0);
 }
@@ -17893,6 +17940,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
     /* Where the instruction's own ops begin, for gen_illegal_opcode. */
     s->insn_ops = tcg_last_op(tcg_ctx);
+    s->near_branch_checked = false;
     s->insn_cc_op = s->cc_op;
     s->insn_cc_op_dirty = s->cc_op_dirty;
     s->override = -1;
@@ -18634,6 +18682,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
             }
+            /* The SDM raises #GP for a non-canonical target before the
+             * push; some cores still write the return address. */
+            gen_check_target_in_T0(s);
             next_eip = s->pc - s->cs_base;
             tcg_gen_movi_tl(tcg_ctx, s->T1, next_eip);
             gen_push_v(s, s->T1);
@@ -20268,6 +20319,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         val = x86_lduw_code(env, s);
         dflag = near_branch_dflag(s, env, dflag);
         ot = gen_pop_T0(s);
+        gen_check_target_in_T0(s);
         gen_stack_update(s, val + (1 << ot));
         /* Note that gen_pop_T0 uses a zero-extending load.  */
         gen_near_return(s);
@@ -20275,6 +20327,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     case 0xc3: /* ret */
         dflag = near_branch_dflag(s, env, dflag);
         ot = gen_pop_T0(s);
+        gen_check_target_in_T0(s);
         gen_pop_update(s, ot);
         /* Note that gen_pop_T0 uses a zero-extending load.  */
         gen_near_return(s);

@@ -1,0 +1,44 @@
+/* Original branch-target regression data, NeverD contributors, 2026-12-21.
+ * On an Intel Core i9-13900H a near RET, JMP or CALL to a non-canonical
+ * target raises #GP with RIP at the branch and RSP as before it. Its
+ * P-cores still write a CALL's return address below RSP and its E-cores
+ * do not, so the tests leave that memory unchecked. */
+#ifdef UC_X86_NONCANONICAL_VALUE
+UC_X86_NONCANONICAL_VALUE(Code, 0x1000)
+UC_X86_NONCANONICAL_VALUE(Data, 0x2000)
+UC_X86_NONCANONICAL_VALUE(Stack, 0x8000)
+UC_X86_NONCANONICAL_VALUE(StackTop, 0x8800)
+UC_X86_NONCANONICAL_VALUE(PageBytes, 0x1000)
+UC_X86_NONCANONICAL_VALUE(Timeout, 1000000)
+UC_X86_NONCANONICAL_VALUE(GeneralProtection, 13)
+UC_X86_NONCANONICAL_VALUE(NonCanonical, 0x0000800000000000)
+UC_X86_NONCANONICAL_VALUE(LastLowerPage, 0x00007ffffffff000)
+UC_X86_NONCANONICAL_VALUE(LinkedCaseBytes, 0x10)
+#endif
+#ifdef UC_X86_NONCANONICAL_CASE
+/* Name, faulting offset, RSP change before the fault, instruction bytes.
+ * RAX, [RBX] and [RSP] hold the target; RBX points at Data. */
+UC_X86_NONCANONICAL_CASE(ReturnNear, 0, 0, 0xc3)
+UC_X86_NONCANONICAL_CASE(ReturnNearImmediate, 0, 0, 0xc2, 0x08, 0x00)
+UC_X86_NONCANONICAL_CASE(ReturnIgnoringOperandSize, 0, 0, 0x66, 0xc3)
+UC_X86_NONCANONICAL_CASE(JumpRegister, 0, 0, 0xff, 0xe0)
+UC_X86_NONCANONICAL_CASE(JumpMemory, 0, 0, 0xff, 0x23)
+UC_X86_NONCANONICAL_CASE(CallRegister, 0, 0, 0xff, 0xd0)
+UC_X86_NONCANONICAL_CASE(CallMemory, 0, 0, 0xff, 0x13)
+/* jmp rax to 0x1010, where mov rax, [rbx] and a jump return to it: the
+ * second jmp misses the target the first one linked. */
+UC_X86_NONCANONICAL_CASE(JumpAfterLinkedTarget, 0, 0, 0xff, 0xe0, 0, 0, 0, 0,
+                         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x8b, 0x03, 0xeb,
+                         0xeb)
+/* call 0x1010, where mov rax, [rbx] and mov [rsp], rax replace the return
+ * address before ret. */
+UC_X86_NONCANONICAL_CASE(ReturnAfterCall, 0x17, -8, 0xe8, 0x0b, 0, 0, 0, 0, 0,
+                         0, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x8b, 0x03, 0x48,
+                         0x89, 0x04, 0x24, 0xc3)
+#endif
+#ifdef UC_X86_NONCANONICAL_TEST
+UC_X86_NONCANONICAL_TEST(GenericEntry)
+UC_X86_NONCANONICAL_TEST(ResidentEntry)
+UC_X86_NONCANONICAL_TEST(CanonicalTargetFetches)
+UC_X86_NONCANONICAL_TEST(ExitTargetStops)
+#endif

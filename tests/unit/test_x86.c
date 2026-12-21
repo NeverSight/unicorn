@@ -11623,12 +11623,12 @@ static bool test_x86_correct_address_in_long_jump_hook_callback(
     uint64_t r_rip = 0x0;
     OK(uc_reg_read(uc, UC_X86_REG_RAX, &r_rax));
     OK(uc_reg_read(uc, UC_X86_REG_RIP, &r_rip));
-    TEST_CHECK(r_rax == 0x7FFFFFFFFFFFFF00);
-    TEST_CHECK(r_rip == 0x7FFFFFFFFFFFFF00);
+    TEST_CHECK(r_rax == 0xFFFFFFFFFFFFFF00);
+    TEST_CHECK(r_rip == 0xFFFFFFFFFFFFFF00);
 
     // Check address
     // printf("%lx\n", address);
-    TEST_CHECK(address == 0x7FFFFFFFFFFFFF00);
+    TEST_CHECK(address == 0xFFFFFFFFFFFFFF00);
 
     return false;
 }
@@ -11636,9 +11636,12 @@ static bool test_x86_correct_address_in_long_jump_hook_callback(
 static void test_x86_correct_address_in_long_jump_hook(void)
 {
     uc_engine *uc;
-    // movabs $0x7FFFFFFFFFFFFF00, %rax
+    // movabs $0xFFFFFFFFFFFFFF00, %rax
     // jmp  *%rax
-    char code[] = "\x48\xb8\x00\xff\xff\xff\xff\xff\xff\x7f\xff\xe0";
+    // The target is the highest canonical page, so the jump completes and
+    // the fetch reaches the hook with all 64 bits of the address. A
+    // non-canonical target such as 0x7FFFFFFFFFFFFF00 raises #GP at the jmp.
+    char code[] = "\x48\xb8\x00\xff\xff\xff\xff\xff\xff\xff\xff\xe0";
 
     uint64_t r_rax = 0x0;
     uint64_t r_rip = 0x0;
@@ -11656,8 +11659,8 @@ static void test_x86_correct_address_in_long_jump_hook(void)
 
     OK(uc_reg_read(uc, UC_X86_REG_RAX, &r_rax));
     OK(uc_reg_read(uc, UC_X86_REG_RIP, &r_rip));
-    TEST_CHECK(r_rax == 0x7FFFFFFFFFFFFF00);
-    TEST_CHECK(r_rip == 0x7FFFFFFFFFFFFF00);
+    TEST_CHECK(r_rax == 0xFFFFFFFFFFFFFF00);
+    TEST_CHECK(r_rip == 0xFFFFFFFFFFFFFF00);
 
     OK(uc_close(uc));
 }
