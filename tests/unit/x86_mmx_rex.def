@@ -1,0 +1,27 @@
+/* Original MMX REX regression data, NeverD contributors, 2026-12-21.
+ * Results recorded on an Intel Core i9-13900H. */
+#ifdef UC_X86_MMX_VALUE
+UC_X86_MMX_VALUE(Code, 0x1000)
+UC_X86_MMX_VALUE(PageBytes, 0x1000)
+UC_X86_MMX_VALUE(Timeout, 1000000)
+UC_X86_MMX_VALUE(Destination, 0x0004000300020001)
+UC_X86_MMX_VALUE(Source, 0x7e10003000200010)
+UC_X86_MMX_VALUE(AddedWords, 0x7e40003000070003)
+UC_X86_MMX_VALUE(AlignedBytes, 0x0200017e10003000)
+UC_X86_MMX_VALUE(QuietNaN, 0xffffffff)
+UC_X86_MMX_VALUE(One, 0x3f800000)
+UC_X86_MMX_VALUE(DefaultControl, 0x1f80)
+#endif
+#ifdef UC_X86_MMX_BYTES
+/* phaddw mm3, mm1 and palignr mm3, mm1, 3 with REX.R and REX.B set, then
+ * addps xmm0, xmm1. REX does not extend an MMX register number. */
+UC_X86_MMX_BYTES(AddWords, 0x45, 0x0f, 0x38, 0x01, 0xd9, 0x0f, 0x58, 0xc1)
+UC_X86_MMX_BYTES(AlignBytes, 0x45, 0x0f, 0x3a, 0x0f, 0xd9, 0x03, 0x0f, 0x58,
+                 0xc1)
+#endif
+#ifdef UC_X86_MMX_TEST
+UC_X86_MMX_TEST(AddWordsGeneric)
+UC_X86_MMX_TEST(AddWordsResident)
+UC_X86_MMX_TEST(AlignBytesGeneric)
+UC_X86_MMX_TEST(AlignBytesResident)
+#endif

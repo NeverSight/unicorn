@@ -3211,7 +3211,7 @@ static inline void gen_mmx_set_x87_exp(DisasContext *s, int reg)
 
     tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, UINT16_MAX);
     tcg_gen_st16_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
-                     offsetof(CPUX86State, fpregs[reg].d.high));
+                     offsetof(CPUX86State, fpregs[reg & 7].d.high));
 }
 
 /*
@@ -6046,7 +6046,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 goto illegal_op;
             }
             gen_lea_modrm(env, s, modrm);
-            gen_stq_env_A0(s, offsetof(CPUX86State, fpregs[reg].mmx));
+            gen_stq_env_A0(s, offsetof(CPUX86State, fpregs[reg & 7].mmx));
             break;
         case 0x1e7: /* movntdq */
         case 0x02b: /* movntps */
@@ -6086,13 +6086,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             if (s->dflag == MO_64) {
                 gen_ldst_modrm(env, s, modrm, MO_64, OR_TMP0, 0);
                 tcg_gen_st_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                              offsetof(CPUX86State, fpregs[reg].mmx));
+                              offsetof(CPUX86State, fpregs[reg & 7].mmx));
             } else
 #endif
             {
                 gen_ldst_modrm(env, s, modrm, MO_32, OR_TMP0, 0);
                 tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
-                                 offsetof(CPUX86State,fpregs[reg].mmx));
+                                 offsetof(CPUX86State,fpregs[reg & 7].mmx));
                 tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
                 gen_helper_movl_mm_T0_mmx(tcg_ctx, s->ptr0, s->tmp2_i32);
             }
@@ -6124,13 +6124,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         case 0x6f: /* movq mm, ea */
             if (mod != 3) {
                 gen_lea_modrm(env, s, modrm);
-                gen_ldq_env_A0(s, offsetof(CPUX86State, fpregs[reg].mmx));
+                gen_ldq_env_A0(s, offsetof(CPUX86State, fpregs[reg & 7].mmx));
             } else {
                 rm = (modrm & 7);
                 tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                               offsetof(CPUX86State,fpregs[rm].mmx));
+                               offsetof(CPUX86State,fpregs[rm & 7].mmx));
                 tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                               offsetof(CPUX86State,fpregs[reg].mmx));
+                               offsetof(CPUX86State,fpregs[reg & 7].mmx));
             }
             mmx_write_reg = reg;
             break;
@@ -6394,13 +6394,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
 #ifdef TARGET_X86_64
             if (s->dflag == MO_64) {
                 tcg_gen_ld_i64(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                               offsetof(CPUX86State,fpregs[reg].mmx));
+                               offsetof(CPUX86State,fpregs[reg & 7].mmx));
                 gen_ldst_modrm(env, s, modrm, MO_64, OR_TMP0, 1);
             } else
 #endif
             {
                 tcg_gen_ld32u_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                                 offsetof(CPUX86State,fpregs[reg].mmx.MMX_L(0)));
+                                 offsetof(CPUX86State,fpregs[reg & 7].mmx.MMX_L(0)));
                 gen_ldst_modrm(env, s, modrm, MO_32, OR_TMP0, 1);
             }
             break;
@@ -6442,11 +6442,11 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         case 0x7f: /* movq ea, mm */
             if (mod != 3) {
                 gen_lea_modrm(env, s, modrm);
-                gen_stq_env_A0(s, offsetof(CPUX86State, fpregs[reg].mmx));
+                gen_stq_env_A0(s, offsetof(CPUX86State, fpregs[reg & 7].mmx));
             } else {
                 rm = (modrm & 7);
-                gen_op_movq(s, offsetof(CPUX86State, fpregs[rm].mmx),
-                            offsetof(CPUX86State,fpregs[reg].mmx));
+                gen_op_movq(s, offsetof(CPUX86State, fpregs[rm & 7].mmx),
+                            offsetof(CPUX86State,fpregs[reg & 7].mmx));
                 mmx_write_reg = rm;
             }
             break;
@@ -6572,7 +6572,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 }
             } else {
                 rm = (modrm & 7);
-                op2_offset = offsetof(CPUX86State,fpregs[rm].mmx);
+                op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
             }
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op2_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op1_offset);
@@ -6611,7 +6611,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 gen_ldq_env_A0(s, op2_offset);
             } else {
                 rm = (modrm & 7);
-                op2_offset = offsetof(CPUX86State,fpregs[rm].mmx);
+                op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
             }
             op1_offset = offsetof(CPUX86State,xmm_regs[reg]);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
@@ -6658,7 +6658,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 rm = (modrm & 7) | REX_B(s);
                 op2_offset = offsetof(CPUX86State,xmm_regs[rm]);
             }
-            op1_offset = offsetof(CPUX86State,fpregs[reg].mmx);
+            op1_offset = offsetof(CPUX86State,fpregs[reg & 7].mmx);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset);
             switch(b) {
@@ -6733,7 +6733,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             } else {
                 val &= 3;
                 tcg_gen_st16_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                                offsetof(CPUX86State,fpregs[reg].mmx.MMX_W(val)));
+                                offsetof(CPUX86State,fpregs[reg & 7].mmx.MMX_W(val)));
                 mmx_write_reg = reg;
             }
             break;
@@ -6752,7 +6752,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 val &= 3;
                 rm = (modrm & 7);
                 tcg_gen_ld16u_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                                offsetof(CPUX86State,fpregs[rm].mmx.MMX_W(val)));
+                                offsetof(CPUX86State,fpregs[rm & 7].mmx.MMX_W(val)));
             }
             reg = ((modrm >> 3) & 7) | rex_r;
             gen_op_mov_reg_v(s, ot, reg, s->T0);
@@ -6774,13 +6774,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
             rm = (modrm & 7);
             gen_op_movq(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(0)),
-                        offsetof(CPUX86State,fpregs[rm].mmx));
+                        offsetof(CPUX86State,fpregs[rm & 7].mmx));
             gen_op_movq_env_0(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(1)));
             break;
         case 0x3d6: /* movdq2q */
             gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
             rm = (modrm & 7) | REX_B(s);
-            gen_op_movq(s, offsetof(CPUX86State, fpregs[reg].mmx),
+            gen_op_movq(s, offsetof(CPUX86State, fpregs[reg & 7].mmx),
                         offsetof(CPUX86State,xmm_regs[rm].ZMM_Q(0)));
             mmx_write_reg = reg & 7;
             break;
@@ -6798,7 +6798,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             } else {
                 rm = (modrm & 7);
                 tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
-                                 offsetof(CPUX86State, fpregs[rm].mmx));
+                                 offsetof(CPUX86State, fpregs[rm & 7].mmx));
                 gen_helper_pmovmskb_mmx(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env, s->ptr0);
             }
             reg = ((modrm >> 3) & 7) | rex_r;
@@ -7202,9 +7202,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     }
                 }
             } else {
-                op1_offset = offsetof(CPUX86State,fpregs[reg].mmx);
+                op1_offset = offsetof(CPUX86State,fpregs[reg & 7].mmx);
                 if (mod == 3) {
-                    op2_offset = offsetof(CPUX86State,fpregs[rm].mmx);
+                    op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
                 } else {
                     op2_offset = offsetof(CPUX86State,mmx_t0);
                     gen_lea_modrm(env, s, modrm);
@@ -8106,9 +8106,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     }
                 }
             } else {
-                op1_offset = offsetof(CPUX86State,fpregs[reg].mmx);
+                op1_offset = offsetof(CPUX86State,fpregs[reg & 7].mmx);
                 if (mod == 3) {
-                    op2_offset = offsetof(CPUX86State,fpregs[rm].mmx);
+                    op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
                 } else {
                     op2_offset = offsetof(CPUX86State,mmx_t0);
                     gen_lea_modrm(env, s, modrm);
@@ -8264,14 +8264,14 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 op2_offset = offsetof(CPUX86State,xmm_regs[rm]);
             }
         } else {
-            op1_offset = offsetof(CPUX86State,fpregs[reg].mmx);
+            op1_offset = offsetof(CPUX86State,fpregs[reg & 7].mmx);
             if (mod != 3) {
                 gen_lea_modrm(env, s, modrm);
                 op2_offset = offsetof(CPUX86State,mmx_t0);
                 gen_ldq_env_A0(s, op2_offset);
             } else {
             rm = (modrm & 7);
-            op2_offset = offsetof(CPUX86State,fpregs[rm].mmx);
+            op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
         }
     }
     if ((s->prefix & PREFIX_VEX) && is_xmm && sse_vex_3op_table1(b)) {
