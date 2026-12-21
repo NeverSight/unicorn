@@ -18509,7 +18509,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
                 tcg_temp_free(tcg_ctx, t2);
                 tcg_temp_free(tcg_ctx, a0);
-                tcg_gen_mov_tl(tcg_ctx, s->T0, t0);
+                /* The flags describe the stored result, not the value the
+                 * exchange read. */
+                tcg_gen_neg_tl(tcg_ctx, s->T0, t0);
                 tcg_temp_free(tcg_ctx, t0);
             } else {
                 tcg_gen_neg_tl(tcg_ctx, s->T0, s->T0);
