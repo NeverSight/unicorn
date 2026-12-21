@@ -20568,6 +20568,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         tval += s->pc - s->cs_base;
         if (relativeBranchIs16Bit(s, env, dflag)) {
             tval &= 0xffff;
+        } else if (!CODE64(s)) {
+            tval &= 0xffffffff;
         }
         gen_relative_jump(s, tval);
         break;
@@ -20613,8 +20615,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     do_jcc:
         next_eip = s->pc - s->cs_base;
         tval += next_eip;
+        /* Outside 64-bit mode EIP wraps at 32 bits, as JMP's does. */
         if (relativeBranchIs16Bit(s, env, dflag)) {
             tval &= 0xffff;
+        } else if (!CODE64(s)) {
+            tval &= 0xffffffff;
         }
         gen_bnd_jmp(s);
         gen_jcc(s, b, tval, next_eip);
@@ -21250,6 +21255,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tval += next_eip;
             if (relativeBranchIs16Bit(s, env, dflag)) {
                 tval &= 0xffff;
+            } else if (!CODE64(s)) {
+                tval &= 0xffffffff;
             }
 
             l1 = gen_new_label(tcg_ctx);
