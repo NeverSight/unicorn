@@ -840,6 +840,8 @@
 #define cpu_stw_mmuidx_ra cpu_stw_mmuidx_ra_ppc
 #define cpu_stl_mmuidx_ra cpu_stl_mmuidx_ra_ppc
 #define cpu_stq_mmuidx_ra cpu_stq_mmuidx_ra_ppc
+#define cpu_ld_flagged_mmuidx_ra cpu_ld_flagged_mmuidx_ra_ppc
+#define cpu_st_flagged_mmuidx_ra cpu_st_flagged_mmuidx_ra_ppc
 #define cpu_stb_data_ra cpu_stb_data_ra_ppc
 #define cpu_stw_data_ra cpu_stw_data_ra_ppc
 #define cpu_stl_data_ra cpu_stl_data_ra_ppc

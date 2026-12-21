@@ -375,7 +375,6 @@
 #define floatx80_sub floatx80_sub_x86_64
 #define floatx80_mul floatx80_mul_x86_64
 #define floatx80_div floatx80_div_x86_64
-#define floatx80_modrem floatx80_modrem_x86_64
 #define floatx80_rem floatx80_rem_x86_64
 #define floatx80_sqrt floatx80_sqrt_x86_64
 #define floatx80_eq floatx80_eq_x86_64
@@ -840,6 +839,10 @@
 #define cpu_stw_mmuidx_ra cpu_stw_mmuidx_ra_x86_64
 #define cpu_stl_mmuidx_ra cpu_stl_mmuidx_ra_x86_64
 #define cpu_stq_mmuidx_ra cpu_stq_mmuidx_ra_x86_64
+#define cpu_ld_flagged_mmuidx_ra cpu_ld_flagged_mmuidx_ra_x86_64
+#define cpu_st_flagged_mmuidx_ra cpu_st_flagged_mmuidx_ra_x86_64
+#define cpu_ld_flagged_mmuidx_ra cpu_ld_flagged_mmuidx_ra_x86_64
+#define cpu_st_flagged_mmuidx_ra cpu_st_flagged_mmuidx_ra_x86_64
 #define cpu_stb_data_ra cpu_stb_data_ra_x86_64
 #define cpu_stw_data_ra cpu_stw_data_ra_x86_64
 #define cpu_stl_data_ra cpu_stl_data_ra_x86_64

@@ -171,6 +171,8 @@ typedef struct DisasContext {
     TCGOp *insn_ops;      /* last op before the instruction's own */
     bool near_branch_checked; /* target already checked as canonical */
     bool a0_code; /* A0 came through CS outside 64-bit mode */
+    TCGOp *insn_start_op; /* the instruction's restore data */
+    CCOp insn_start_cc_op; /* the CC operation that data restores */
     CCOp insn_cc_op;      /* cc_op and cc_op_dirty when it began */
     bool insn_cc_op_dirty;
     int ss32;   /* 32 bit stack segment */
@@ -2437,6 +2439,34 @@ typedef struct AddressParts {
     target_long disp;
 } AddressParts;
 
+/*
+ * Whether a memory operand with this default segment is addressed through
+ * SS. In 64-bit mode the processor ignores CS, DS, ES and SS overrides, so
+ * only FS and GS replace the default; elsewhere any override does.
+ */
+static bool x86_stack_operand(DisasContext *s, int def_seg)
+{
+    if (CODE64(s)) {
+        return def_seg == R_SS && s->override < R_FS;
+    }
+    return s->override >= 0 ? s->override == R_SS : def_seg == R_SS;
+}
+
+/*
+ * Record in the instruction's restore data that its memory operand goes
+ * through SS, so a 64-bit address outside the canonical form raises #SS
+ * rather than #GP. The record covers every access to the operand, including
+ * those helpers make; implicit stack accesses say so themselves.
+ */
+static void gen_note_operand_segment(DisasContext *s, int def_seg)
+{
+    QEMU_BUILD_BUG_ON(CC_OP_NB > X86_INSN_CC_OP_MASK + 1);
+    if (CODE64(s) && s->insn_start_op && x86_stack_operand(s, def_seg)) {
+        tcg_set_insn_start_param(s->insn_start_op, 1,
+                                 s->insn_start_cc_op | X86_INSN_STACK_OPERAND);
+    }
+}
+
 static AddressParts gen_lea_modrm_0_scaled(CPUX86State *env,
                                            DisasContext *s, int modrm,
                                            int disp8_scale)
@@ -2558,6 +2588,7 @@ static AddressParts gen_lea_modrm_0_scaled(CPUX86State *env,
     }
 
  done:
+    gen_note_operand_segment(s, def_seg);
     return (AddressParts){ def_seg, base, index, scale, disp };
 }
 
@@ -2875,7 +2906,7 @@ static void gen_push_v(DisasContext *s, TCGv val)
         gen_lea_v_seg(s, a_ot, s->A0, R_SS, -1);
     }
 
-    gen_op_st_v(s, d_ot, val, s->A0);
+    gen_op_st_v(s, d_ot | MO_STACK, val, s->A0);
     gen_op_mov_reg_v(s, a_ot, R_ESP, new_esp);
 }
 
@@ -2887,7 +2918,7 @@ static MemOp gen_pop_T0(DisasContext *s)
     MemOp d_ot = mo_pushpop(s, s->dflag);
 
     gen_lea_v_seg(s, mo_stacksize(s), tcg_ctx->cpu_regs[R_ESP], R_SS, -1);
-    gen_op_ld_v(s, d_ot, s->T0, s->A0);
+    gen_op_ld_v(s, d_ot | MO_STACK, s->T0, s->A0);
 
     return d_ot;
 }
@@ -2915,7 +2946,7 @@ static void gen_pusha(DisasContext *s)
     for (i = 0; i < 8; i++) {
         tcg_gen_addi_tl(tcg_ctx, s->A0, tcg_ctx->cpu_regs[R_ESP], (i - 8) * size);
         gen_lea_v_seg(s, s_ot, s->A0, R_SS, -1);
-        gen_op_st_v(s, d_ot, tcg_ctx->cpu_regs[7 - i], s->A0);
+        gen_op_st_v(s, d_ot | MO_STACK, tcg_ctx->cpu_regs[7 - i], s->A0);
     }
 
     gen_stack_update(s, -8 * size);
@@ -2936,7 +2967,7 @@ static void gen_popa(DisasContext *s)
         }
         tcg_gen_addi_tl(tcg_ctx, s->A0, tcg_ctx->cpu_regs[R_ESP], i * size);
         gen_lea_v_seg(s, s_ot, s->A0, R_SS, -1);
-        gen_op_ld_v(s, d_ot, s->T0, s->A0);
+        gen_op_ld_v(s, d_ot | MO_STACK, s->T0, s->A0);
         gen_op_mov_reg_v(s, d_ot, 7 - i, s->T0);
     }
 
@@ -2953,7 +2984,7 @@ static void gen_enter(DisasContext *s, int esp_addend, int level)
     /* Push BP; compute FrameTemp into T1.  */
     tcg_gen_subi_tl(tcg_ctx, s->T1, tcg_ctx->cpu_regs[R_ESP], size);
     gen_lea_v_seg(s, a_ot, s->T1, R_SS, -1);
-    gen_op_st_v(s, d_ot, tcg_ctx->cpu_regs[R_EBP], s->A0);
+    gen_op_st_v(s, d_ot | MO_STACK, tcg_ctx->cpu_regs[R_EBP], s->A0);
 
     level &= 31;
     if (level != 0) {
@@ -2963,17 +2994,17 @@ static void gen_enter(DisasContext *s, int esp_addend, int level)
         for (i = 1; i < level; ++i) {
             tcg_gen_subi_tl(tcg_ctx, s->A0, tcg_ctx->cpu_regs[R_EBP], size * i);
             gen_lea_v_seg(s, a_ot, s->A0, R_SS, -1);
-            gen_op_ld_v(s, d_ot, s->tmp0, s->A0);
+            gen_op_ld_v(s, d_ot | MO_STACK, s->tmp0, s->A0);
 
             tcg_gen_subi_tl(tcg_ctx, s->A0, s->T1, size * i);
             gen_lea_v_seg(s, a_ot, s->A0, R_SS, -1);
-            gen_op_st_v(s, d_ot, s->tmp0, s->A0);
+            gen_op_st_v(s, d_ot | MO_STACK, s->tmp0, s->A0);
         }
 
         /* Push the current FrameTemp as the last level.  */
         tcg_gen_subi_tl(tcg_ctx, s->A0, s->T1, size * level);
         gen_lea_v_seg(s, a_ot, s->A0, R_SS, -1);
-        gen_op_st_v(s, d_ot, s->T1, s->A0);
+        gen_op_st_v(s, d_ot | MO_STACK, s->T1, s->A0);
     }
 
     /* Validate the final stack location without writing it. Keep both
@@ -3001,7 +3032,7 @@ static void gen_leave(DisasContext *s)
     MemOp a_ot = mo_stacksize(s);
 
     gen_lea_v_seg(s, a_ot, tcg_ctx->cpu_regs[R_EBP], R_SS, -1);
-    gen_op_ld_v(s, d_ot, s->T0, s->A0);
+    gen_op_ld_v(s, d_ot | MO_STACK, s->T0, s->A0);
 
     tcg_gen_addi_tl(tcg_ctx, s->T1, tcg_ctx->cpu_regs[R_EBP], 1ULL << d_ot);
 
@@ -4100,6 +4131,7 @@ static bool gen_vsib_gather(CPUX86State *env, DisasContext *s, int b, int modrm,
     }
     if (have_base && (base_reg == R_EBP || base_reg == R_ESP))
         def_seg = R_SS;
+    gen_note_operand_segment(s, def_seg);
 
     int dst_off = offsetof(CPUX86State, xmm_regs[reg]);
     int idx_off = offsetof(CPUX86State, xmm_regs[vindex]);
@@ -6030,9 +6062,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             }
             reg = ((modrm >> 3) & 7) | rex_r;
             address = gen_lea_modrm_0(env, s, modrm);
-            stack_segment =
-                s->override == R_SS ||
-                (s->override < 0 && address.def_seg == R_SS);
+            stack_segment = x86_stack_operand(s, address.def_seg);
             ea = gen_lea_modrm_1(s, address);
             gen_lea_v_seg(s, s->aflag, ea, address.def_seg, s->override);
             gen_helper_apx_evex_memory_check(
@@ -6069,9 +6099,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         }
         reg = ((modrm >> 3) & 7) | rex_r;
         address = gen_lea_modrm_0(env, s, modrm);
-        stack_segment =
-            s->override == R_SS ||
-            (s->override < 0 && address.def_seg == R_SS);
+        stack_segment = x86_stack_operand(s, address.def_seg);
         destination = tcg_temp_new(tcg_ctx);
         source = tcg_temp_new(tcg_ctx);
         tcg_gen_mov_tl(tcg_ctx, source, gen_lea_modrm_1(s, address));
@@ -6122,9 +6150,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         }
         reg = ((modrm >> 3) & 7) | rex_r;
         address = gen_lea_modrm_0(env, s, modrm);
-        stack_segment =
-            s->override == R_SS ||
-            (s->override < 0 && address.def_seg == R_SS);
+        stack_segment = x86_stack_operand(s, address.def_seg);
         ea = gen_lea_modrm_1(s, address);
         gen_lea_v_seg(s, s->aflag, ea, address.def_seg, s->override);
         if (s->cpl != 0) {
@@ -9405,7 +9431,7 @@ static uint32_t amx_memory_desc(DisasContext *s, AddressParts address,
         desc |= AMX_MEM_ADD_SEG |
                 ((uint32_t)segment << AMX_MEM_SEG_SHIFT);
     }
-    if (segment == R_SS) {
+    if (x86_stack_operand(s, default_segment)) {
         desc |= AMX_MEM_SS;
     }
     return desc;
@@ -14283,9 +14309,7 @@ static bool gen_apx_evex_setcc(CPUX86State *env, DisasContext *s,
                          (!(p1 & 0x04) ? 0x20 : 0);
         AddressParts address =
             decode_rex2_memory_address(env, s, modrm, rex2);
-        const bool stack_segment =
-            s->override == R_SS ||
-            (s->override < 0 && address.def_seg == R_SS);
+        const bool stack_segment = x86_stack_operand(s, address.def_seg);
 
         gen_rex2_memory_address(s, address);
         gen_helper_apx_memory_check(
@@ -14387,9 +14411,7 @@ static bool gen_apx_evex_cmovcc(CPUX86State *env, DisasContext *s,
                          (!(p1 & 0x04) ? 0x20 : 0);
         AddressParts address =
             decode_rex2_memory_address(env, s, modrm, rex2);
-        const bool stack_segment =
-            s->override == R_SS ||
-            (s->override < 0 && address.def_seg == R_SS);
+        const bool stack_segment = x86_stack_operand(s, address.def_seg);
         TCGv_i64 reg_value = tcg_temp_local_new_i64(tcg_ctx);
         TCGv_i64 address_value = tcg_temp_local_new_i64(tcg_ctx);
 
@@ -14556,6 +14578,7 @@ static AddressParts decode_rex2_memory_address(CPUX86State *env,
     if (base == R_ESP || base == R_EBP) {
         def_seg = R_SS;
     }
+    gen_note_operand_segment(s, def_seg);
     return (AddressParts){def_seg, base, index, scale, disp};
 }
 
@@ -15365,9 +15388,7 @@ static APXEVEXDecodeResult gen_apx_evex_kmov(
                          (!(p1 & 0x04) ? 0x20 : 0);
         AddressParts address =
             decode_rex2_memory_address(env, s, modrm, rex2);
-        const bool stack_segment =
-            s->override == R_SS ||
-            (s->override < 0 && address.def_seg == R_SS);
+        const bool stack_segment = x86_stack_operand(s, address.def_seg);
         TCGv_i64 value = tcg_temp_new_i64(tcg_ctx);
 
         gen_rex2_memory_address(s, address);
@@ -15460,9 +15481,7 @@ static bool gen_evex_memory_address_details(
                      (!(p1 & 0x04) ? 0x20 : 0);
     AddressParts address = decode_rex2_memory_address_scaled(
         env, s, modrm, rex2, disp8_scale);
-    const bool stack_segment =
-        s->override == R_SS ||
-        (s->override < 0 && address.def_seg == R_SS);
+    const bool stack_segment = x86_stack_operand(s, address.def_seg);
 
     if (uses_egpr) {
         *uses_egpr = address.base >= 16 || address.index >= 16;
@@ -17133,8 +17152,7 @@ static bool gen_apx_evex_scalar_other(CPUX86State *env, DisasContext *s,
                 AddressParts address =
                     decode_rex2_memory_address(env, s, modrm, rex2);
                 const bool stack_segment =
-                    s->override == R_SS ||
-                    (s->override < 0 && address.def_seg == R_SS);
+                    x86_stack_operand(s, address.def_seg);
 
                 gen_rex2_memory_address(s, address);
                 gen_rex2_memory_range_check(s, stack_segment, width);
@@ -17742,9 +17760,7 @@ static bool gen_rex2_register(CPUX86State *env, DisasContext *s, int rex_byte)
         if (mod != 3) {
             AddressParts address =
                 decode_rex2_memory_address(env, s, modrm, rex2);
-            const bool stack_segment =
-                s->override == R_SS ||
-                (s->override < 0 && address.def_seg == R_SS);
+            const bool stack_segment = x86_stack_operand(s, address.def_seg);
 
             gen_rex2_memory_address(s, address);
             gen_rex2_memory_range_check(s, stack_segment, width);
@@ -17847,9 +17863,7 @@ static bool gen_rex2_register(CPUX86State *env, DisasContext *s, int rex_byte)
 
     if (mod != 3) {
         AddressParts address = decode_rex2_memory_address(env, s, modrm, rex2);
-        const bool stack_segment =
-            s->override == R_SS ||
-            (s->override < 0 && address.def_seg == R_SS);
+        const bool stack_segment = x86_stack_operand(s, address.def_seg);
 
         gen_rex2_memory_address(s, address);
         gen_rex2_memory_range_check(s, stack_segment, width);
@@ -20541,13 +20555,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         } else {
             gen_stack_A0(s);
             /* pop offset */
-            gen_op_ld_v(s, dflag, s->T0, s->A0);
+            gen_op_ld_v(s, dflag | MO_STACK, s->T0, s->A0);
             /* NOTE: keeping EIP updated is not a problem in case of
                exception */
             gen_op_jmp_v(tcg_ctx, s->T0);
             /* pop selector */
             gen_add_A0_im(s, 1 << dflag);
-            gen_op_ld_v(s, dflag, s->T0, s->A0);
+            gen_op_ld_v(s, dflag | MO_STACK, s->T0, s->A0);
             gen_op_movl_seg_T0_vm(s, R_CS);
             /* add stack offset */
             gen_stack_update(s, val + (2 << dflag));
@@ -22905,6 +22919,8 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
             ? CC_OP_DYNAMIC
             : dc->cc_op;
     tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, restore_cc_op);
+    dc->insn_start_op = tcg_last_op(tcg_ctx);
+    dc->insn_start_cc_op = restore_cc_op;
 }
 
 static bool i386_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
@@ -23016,7 +23032,7 @@ void gen_intermediate_code(CPUState *cpu, TranslationBlock *tb, int max_insns)
 void restore_state_to_opc(CPUX86State *env, TranslationBlock *tb,
                           const target_ulong *data)
 {
-    int cc_op = data[1];
+    int cc_op = data[1] & X86_INSN_CC_OP_MASK;
     env->eip = data[0] - tb->cs_base;
     if (cc_op != CC_OP_DYNAMIC) {
         env->cc_op = cc_op;
