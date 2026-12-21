@@ -1468,31 +1468,80 @@ static inline void gen_repz_ ## op(DisasContext *s, MemOp ot,              \
     gen_jmp(s, cur_eip);                                                      \
 }
 
-#define GEN_REPZ2(op)                                                         \
-static inline void gen_repz_ ## op(DisasContext *s, MemOp ot,              \
-                                   target_ulong cur_eip,                      \
-                                   target_ulong next_eip,                     \
-                                   int nz)                                    \
-{                                                                             \
-    TCGLabel *l2;                                                             \
-    gen_update_cc_op(s);                                                      \
-    l2 = gen_jz_ecx_string(s, next_eip);                                      \
-    gen_ ## op(s, ot);                                                        \
-    gen_op_add_reg_im(s, s->aflag, R_ECX, -1);                                \
-    gen_update_cc_op(s);                                                      \
-    gen_jcc1(s, (JCC_Z << 1) | (nz ^ 1), l2);                                 \
-    if (s->repz_opt)                                                          \
-        gen_op_jz_ecx(s, s->aflag, l2);                                       \
-    gen_jmp(s, cur_eip);                                                      \
-}
-
 GEN_REPZ(movs)
 GEN_REPZ(stos)
 GEN_REPZ(lods)
 GEN_REPZ(ins)
 GEN_REPZ(outs)
-GEN_REPZ2(scas)
-GEN_REPZ2(cmps)
+
+/*
+ * REPE and REPNE CMPS and SCAS. The processor commits the flags only when
+ * the instruction ends, on the comparison that ends it or when the count
+ * reaches zero: at every interruption between iterations the flags are
+ * still those the instruction started with. Each iteration therefore
+ * compares into temporaries and writes the lazy flags only on the paths
+ * that end the instruction.
+ */
+static void gen_repz_compare(DisasContext *s, MemOp ot, target_ulong cur_eip,
+                             target_ulong next_eip, int nz, bool cmps)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv a = tcg_temp_local_new(tcg_ctx), b = tcg_temp_local_new(tcg_ctx);
+    TCGLabel *done, *ended;
+
+    gen_update_cc_op(s);
+    /* done leaves for the next instruction */
+    done = gen_jz_ecx_string(s, next_eip);
+    ended = gen_new_label(tcg_ctx);
+    /* a - b: [ESI] or the accumulator, less [EDI] */
+    gen_string_movl_A0_EDI(s);
+    gen_op_ld_v(s, ot, b, s->A0);
+    if (cmps) {
+        gen_string_movl_A0_ESI(s);
+        gen_op_ld_v(s, ot, a, s->A0);
+    } else {
+        /* the accumulator register holds more than the compared part */
+        gen_op_mov_v_reg(s, ot, a, R_EAX);
+        gen_ext_tl(tcg_ctx, a, a, ot, false);
+    }
+    gen_op_movl_T0_Dshift(s, ot);
+    if (cmps) {
+        gen_op_add_reg_T0(s, s->aflag, R_ESI);
+    }
+    gen_op_add_reg_T0(s, s->aflag, R_EDI);
+    gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
+    /* REPNE ends on equal operands, REPE on different ones, and either
+     * when the count runs out. */
+    tcg_gen_brcond_tl(tcg_ctx, nz ? TCG_COND_EQ : TCG_COND_NE, a, b, ended);
+    gen_op_jz_ecx(s, s->aflag, ended);
+    gen_jmp(s, cur_eip);
+
+    /* The comparison that ended the instruction sets the flags. */
+    gen_set_label(tcg_ctx, ended);
+    tcg_gen_mov_tl(tcg_ctx, s->cc_srcT, a);
+    tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src, b);
+    tcg_gen_sub_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, a, b);
+    tcg_gen_movi_i32(tcg_ctx, tcg_ctx->cpu_cc_op, CC_OP_SUBB + ot);
+    s->cc_op = CC_OP_SUBB + ot;
+    s->cc_op_dirty = false;
+    tcg_gen_br(tcg_ctx, done);
+    tcg_temp_free(tcg_ctx, a);
+    tcg_temp_free(tcg_ctx, b);
+}
+
+static inline void gen_repz_scas(DisasContext *s, MemOp ot,
+                                 target_ulong cur_eip, target_ulong next_eip,
+                                 int nz)
+{
+    gen_repz_compare(s, ot, cur_eip, next_eip, nz, false);
+}
+
+static inline void gen_repz_cmps(DisasContext *s, MemOp ot,
+                                 target_ulong cur_eip, target_ulong next_eip,
+                                 int nz)
+{
+    gen_repz_compare(s, ot, cur_eip, next_eip, nz, true);
+}
 
 static void gen_helper_fp_arith_ST0_FT0(TCGContext *tcg_ctx, int op)
 {
