@@ -6658,7 +6658,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 rm = (modrm & 7) | REX_B(s);
                 op2_offset = offsetof(CPUX86State,xmm_regs[rm]);
             }
-            op1_offset = offsetof(CPUX86State,fpregs[reg & 7].mmx);
+            op1_offset = offsetof(CPUX86State,fpregs[reg].mmx);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset);
             switch(b) {
@@ -6780,7 +6780,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         case 0x3d6: /* movdq2q */
             gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
             rm = (modrm & 7) | REX_B(s);
-            gen_op_movq(s, offsetof(CPUX86State, fpregs[reg & 7].mmx),
+            gen_op_movq(s, offsetof(CPUX86State, fpregs[reg].mmx),
                         offsetof(CPUX86State,xmm_regs[rm].ZMM_Q(0)));
             mmx_write_reg = reg & 7;
             break;
@@ -17623,6 +17623,60 @@ static void gen_trace_exit(TCGContext *ctx)
 
 /* convert one instruction. s->base.is_jmp is set if the translation must
    be stopped. Return the next pc value */
+/* Whether LOCK may prefix the instruction whose opcode byte B was just
+ * read. Only the read-modify-write instructions the architecture lists take
+ * LOCK, and only with a memory destination; anything else raises #UD. The
+ * opcode and ModRM bytes after B are peeked, not consumed. */
+static bool lock_prefix_allowed(CPUX86State *env, DisasContext *s, int b)
+{
+    TCGContext *tcg_ctx = env->uc->tcg_ctx;
+    target_ulong pc = s->pc;
+    int modrm, reg;
+
+    /* Leave an overlong instruction to the decoder's length fault. */
+    if (s->pc + 2 - s->pc_start > X86_MAX_INSN_LENGTH) {
+        return true;
+    }
+    if (b == 0x0f) {
+        b = 0x100 | translator_ldub(tcg_ctx, env, pc++);
+    }
+    switch (b) {
+    case 0x00: case 0x01: case 0x08: case 0x09: case 0x10: case 0x11:
+    case 0x18: case 0x19: case 0x20: case 0x21: case 0x28: case 0x29:
+    case 0x30: case 0x31: case 0x80: case 0x81: case 0x82: case 0x83:
+    case 0x86: case 0x87: case 0xf6: case 0xf7: case 0xfe: case 0xff:
+    case 0x1ab: case 0x1b0: case 0x1b1: case 0x1b3: case 0x1ba:
+    case 0x1bb: case 0x1c0: case 0x1c1: case 0x1c7:
+        break;
+    case 0x120: case 0x122:
+        /* AMD's alternative encoding of CR8 accesses. */
+        if (!(s->cpuid_ext3_features & CPUID_EXT3_CR8LEG)) {
+            return false;
+        }
+        return ((translator_ldub(tcg_ctx, env, pc) >> 3) & 7) == 0;
+    default:
+        return false;
+    }
+    modrm = translator_ldub(tcg_ctx, env, pc);
+    if ((modrm >> 6) == 3) {
+        return false;
+    }
+    reg = (modrm >> 3) & 7;
+    switch (b) {
+    case 0x80: case 0x81: case 0x82: case 0x83:
+        return reg != 7;
+    case 0xf6: case 0xf7:
+        return reg == 2 || reg == 3;
+    case 0xfe: case 0xff:
+        return reg < 2;
+    case 0x1ba:
+        return reg >= 5;
+    case 0x1c7:
+        return reg == 1;
+    }
+    return true;
+}
+
 static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -17928,6 +17982,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             !vex_opcode_uses_vector_decoder(b)) {
             goto illegal_op;
         }
+    }
+
+    /* REX2 and EVEX decode their own LOCK rules. */
+    if ((prefixes & PREFIX_LOCK) &&
+        !(CODE64(s) && (b == 0x62 || b == 0xd5)) &&
+        !lock_prefix_allowed(env, s, b)) {
+        goto illegal_op;
     }
 
     /* now check op code */

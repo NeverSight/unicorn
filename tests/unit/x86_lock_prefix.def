@@ -1,0 +1,37 @@
+/* Original LOCK-prefix regression data, NeverD contributors, 2026-12-21.
+ * Results recorded on an Intel Core i9-13900H with RBX at the data qword,
+ * EAX = 1 and EDI = 3. */
+#ifdef UC_X86_LOCK_VALUE
+UC_X86_LOCK_VALUE(Code, 0x1000)
+UC_X86_LOCK_VALUE(Data, 0x2000)
+UC_X86_LOCK_VALUE(PageBytes, 0x1000)
+UC_X86_LOCK_VALUE(Timeout, 1000000)
+UC_X86_LOCK_VALUE(Seed, 0xf0)
+UC_X86_LOCK_VALUE(Accumulator, 1)
+UC_X86_LOCK_VALUE(BitIndex, 3)
+#endif
+#ifdef UC_X86_LOCK_CASE
+/* Name, accepted, data qword afterwards, instruction bytes. */
+UC_X86_LOCK_CASE(AddMemory, true, 0xf1, 0xf0, 0x01, 0x03)
+UC_X86_LOCK_CASE(ComplementMemory, true, 0xf8, 0xf0, 0x0f, 0xbb, 0x3b)
+UC_X86_LOCK_CASE(SetImmediate, true, 0xf0, 0xf0, 0x0f, 0xba, 0x2b, 0x05)
+UC_X86_LOCK_CASE(IncrementMemory, true, 0xf1, 0xf0, 0xff, 0x03)
+UC_X86_LOCK_CASE(ExchangeAddMemory, true, 0xf1, 0xf0, 0x0f, 0xc1, 0x03)
+UC_X86_LOCK_CASE(ComplementRegister, false, 0xf0, 0xf0, 0x66, 0x0f, 0xbb,
+                 0xfb)
+UC_X86_LOCK_CASE(SetRegisterImmediate, false, 0xf0, 0xf0, 0x0f, 0xba, 0xe8,
+                 0x05)
+UC_X86_LOCK_CASE(TestMemory, false, 0xf0, 0xf0, 0x0f, 0xa3, 0x3b)
+UC_X86_LOCK_CASE(ExchangeAccumulator, false, 0xf0, 0xf0, 0x97)
+UC_X86_LOCK_CASE(AddRegister, false, 0xf0, 0xf0, 0x01, 0xd8)
+UC_X86_LOCK_CASE(CompareMemory, false, 0xf0, 0xf0, 0x39, 0x03)
+UC_X86_LOCK_CASE(PopRegister, false, 0xf0, 0xf0, 0x41, 0x59)
+UC_X86_LOCK_CASE(MoveMemory, false, 0xf0, 0xf0, 0x89, 0x03)
+UC_X86_LOCK_CASE(NotRegister, false, 0xf0, 0xf0, 0xf7, 0xd0)
+UC_X86_LOCK_CASE(AndTestMemory, false, 0xf0, 0xf0, 0x85, 0x03)
+#endif
+#ifdef UC_X86_LOCK_TEST
+UC_X86_LOCK_TEST(GenericEntry)
+UC_X86_LOCK_TEST(ResidentEntry)
+UC_X86_LOCK_TEST(ObservedEntry)
+#endif
