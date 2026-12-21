@@ -21,6 +21,7 @@
 #define X87_TRANSCENDENTAL_H
 
 #include "fpu/softfloat-macros.h"
+#include "qemu/host-utils.h"
 
 typedef struct X87Wide {
     uint64_t hi, lo; /* significand; bit 63 of hi is set unless zero */
@@ -45,78 +46,113 @@ static const X87Wide x87w_atan_eighths[8] = {
     X87W(0xb8053e2bc2319e73ULL, 0xcb2da55210a4443dULL, -1),
     X87W(0xc90fdaa22168c234ULL, 0xc4c6628b80dc1cd1ULL, -1),
 };
-/* 1 / n! for n = 0 to 33. */
-static const X87Wide x87w_inv_fact[34] = {
-    X87W(0x8000000000000000ULL, 0x0000000000000000ULL, 0),
-    X87W(0x8000000000000000ULL, 0x0000000000000000ULL, 0),
-    X87W(0x8000000000000000ULL, 0x0000000000000000ULL, -1),
-    X87W(0xaaaaaaaaaaaaaaaaULL, 0xaaaaaaaaaaaaaaabULL, -3),
-    X87W(0xaaaaaaaaaaaaaaaaULL, 0xaaaaaaaaaaaaaaabULL, -5),
-    X87W(0x8888888888888888ULL, 0x8888888888888889ULL, -7),
-    X87W(0xb60b60b60b60b60bULL, 0x60b60b60b60b60b6ULL, -10),
-    X87W(0xd00d00d00d00d00dULL, 0x00d00d00d00d00d0ULL, -13),
-    X87W(0xd00d00d00d00d00dULL, 0x00d00d00d00d00d0ULL, -16),
-    X87W(0xb8ef1d2ab6399c7dULL, 0x560e4472800b8ef2ULL, -19),
-    X87W(0x93f27dbbc4fae397ULL, 0x780b69f5333c725bULL, -22),
-    X87W(0xd7322b3faa271c7fULL, 0x3a3f25c1bee38f10ULL, -26),
-    X87W(0x8f76c77fc6c4bdaaULL, 0x26d4c3d67f425f60ULL, -29),
-    X87W(0xb092309d43684be5ULL, 0x1c198e91d7b4269eULL, -33),
-    X87W(0xc9cba54603e4e905ULL, 0xd6f8a2efd1f27546ULL, -37),
-    X87W(0xd73f9f399dc0f88eULL, 0xc32b58774657f48fULL, -41),
-    X87W(0xd73f9f399dc0f88eULL, 0xc32b58774657f48fULL, -45),
-    X87W(0xca963b81856a5359ULL, 0x3028cbbb8d7ff53cULL, -49),
-    X87W(0xb413c31dcbecbbddULL, 0x8024435161554bc3ULL, -53),
-    X87W(0x97a4da340a0ab926ULL, 0x50f61dbdcb3a5abfULL, -57),
-    X87W(0xf2a15d201011283dULL, 0x4e5695fc785d5dffULL, -62),
-    X87W(0xb8dc77b6e7ab8c5fULL, 0x78a37e77372290c2ULL, -66),
-    X87W(0x8671cb6dbfc294a2ULL, 0x86485bf99c763abcULL, -70),
-    X87W(0xbb0da098b1c0cecbULL, 0xdc3826ebfb13cc27ULL, -75),
-    X87W(0xf96780cb97abbe65ULL, 0x25a033e54ec51034ULL, -80),
-    X87W(0x9f9e66e8b2fd46a7ULL, 0x22520cbbb7885c4aULL, -84),
-    X87W(0xc4742fe35272cd1cULL, 0x790285d3580a4a34ULL, -89),
-    X87W(0xe8d58e16e6751905ULL, 0x4d0c78aea13b9a50ULL, -94),
-    X87W(0x850c5131a842e9b9ULL, 0xe2e28e1aa546a152ULL, -98),
-    X87W(0x92cfcc5a1ac56bd5ULL, 0xf1873bb378948eb3ULL, -103),
-    X87W(0x9c9962823eb07306ULL, 0x56f6a614c4e2ba59ULL, -108),
-    X87W(0xa1a6973c1fade217ULL, 0x0f7237d35fe1c89eULL, -113),
-    X87W(0xa1a6973c1fade217ULL, 0x0f7237d35fe1c89eULL, -118),
-    X87W(0x9cc092a6e86a8da9ULL, 0xc166ffd4ba113ea8ULL, -123),
+/* A fraction in [0, 2) with 127 bits after the point. */
+typedef struct X87Fix {
+    uint64_t hi, lo;
+} X87Fix;
+
+/* 1 / n! for n = 0 to 33, as fractions with 127 bits after the point. */
+static const X87Fix x87f_inv_fact[34] = {
+    {0x8000000000000000ULL, 0x0000000000000000ULL},
+    {0x8000000000000000ULL, 0x0000000000000000ULL},
+    {0x4000000000000000ULL, 0x0000000000000000ULL},
+    {0x1555555555555555ULL, 0x5555555555555555ULL},
+    {0x0555555555555555ULL, 0x5555555555555555ULL},
+    {0x0111111111111111ULL, 0x1111111111111111ULL},
+    {0x002d82d82d82d82dULL, 0x82d82d82d82d82d8ULL},
+    {0x0006806806806806ULL, 0x8068068068068068ULL},
+    {0x0000d00d00d00d00ULL, 0xd00d00d00d00d00dULL},
+    {0x0000171de3a556c7ULL, 0x338faac1c88e5001ULL},
+    {0x0000024fc9f6ef13ULL, 0xeb8e5de02da7d4cdULL},
+    {0x00000035cc8acfeaULL, 0x89c71fce8fc97070ULL},
+    {0x000000047bb63bfeULL, 0x3625ed5136a61eb4ULL},
+    {0x000000005849184eULL, 0xa1b425f28e0cc749ULL},
+    {0x00000000064e5d2aULL, 0x301f27482eb7c517ULL},
+    {0x00000000006b9fcfULL, 0x9ccee07c476195acULL},
+    {0x000000000006b9fcULL, 0xf9ccee07c476195bULL},
+    {0x000000000000654bULL, 0x1dc0c2b529ac9814ULL},
+    {0x00000000000005a0ULL, 0x9e18ee5f65deec01ULL},
+    {0x000000000000004bULL, 0xd26d1a05055c9328ULL},
+    {0x0000000000000003ULL, 0xca8574804044a0f5ULL},
+    {0x0000000000000000ULL, 0x2e371dedb9eae318ULL},
+    {0x0000000000000000ULL, 0x0219c72db6ff0a53ULL},
+    {0x0000000000000000ULL, 0x001761b41316381aULL},
+    {0x0000000000000000ULL, 0x0000f96780cb97acULL},
+    {0x0000000000000000ULL, 0x000009f9e66e8b30ULL},
+    {0x0000000000000000ULL, 0x000000623a17f1a9ULL},
+    {0x0000000000000000ULL, 0x00000003a356385cULL},
+    {0x0000000000000000ULL, 0x000000002143144cULL},
+    {0x0000000000000000ULL, 0x0000000001259f99ULL},
+    {0x0000000000000000ULL, 0x000000000009c996ULL},
+    {0x0000000000000000ULL, 0x00000000000050d3ULL},
+    {0x0000000000000000ULL, 0x0000000000000287ULL},
+    {0x0000000000000000ULL, 0x0000000000000014ULL},
 };
-/* 1 / (2k + 1) for k = 0 to 26. */
-static const X87Wide x87w_inv_odd[27] = {
-    X87W(0x8000000000000000ULL, 0x0000000000000000ULL, 0),
-    X87W(0xaaaaaaaaaaaaaaaaULL, 0xaaaaaaaaaaaaaaabULL, -2),
-    X87W(0xccccccccccccccccULL, 0xcccccccccccccccdULL, -3),
-    X87W(0x9249249249249249ULL, 0x2492492492492492ULL, -3),
-    X87W(0xe38e38e38e38e38eULL, 0x38e38e38e38e38e4ULL, -4),
-    X87W(0xba2e8ba2e8ba2e8bULL, 0xa2e8ba2e8ba2e8baULL, -4),
-    X87W(0x9d89d89d89d89d89ULL, 0xd89d89d89d89d89eULL, -4),
-    X87W(0x8888888888888888ULL, 0x8888888888888889ULL, -4),
-    X87W(0xf0f0f0f0f0f0f0f0ULL, 0xf0f0f0f0f0f0f0f1ULL, -5),
-    X87W(0xd79435e50d79435eULL, 0x50d79435e50d7943ULL, -5),
-    X87W(0xc30c30c30c30c30cULL, 0x30c30c30c30c30c3ULL, -5),
-    X87W(0xb21642c8590b2164ULL, 0x2c8590b21642c859ULL, -5),
-    X87W(0xa3d70a3d70a3d70aULL, 0x3d70a3d70a3d70a4ULL, -5),
-    X87W(0x97b425ed097b425eULL, 0xd097b425ed097b42ULL, -5),
-    X87W(0x8d3dcb08d3dcb08dULL, 0x3dcb08d3dcb08d3eULL, -5),
-    X87W(0x8421084210842108ULL, 0x4210842108421084ULL, -5),
-    X87W(0xf83e0f83e0f83e0fULL, 0x83e0f83e0f83e0f8ULL, -6),
-    X87W(0xea0ea0ea0ea0ea0eULL, 0xa0ea0ea0ea0ea0eaULL, -6),
-    X87W(0xdd67c8a60dd67c8aULL, 0x60dd67c8a60dd67dULL, -6),
-    X87W(0xd20d20d20d20d20dULL, 0x20d20d20d20d20d2ULL, -6),
-    X87W(0xc7ce0c7ce0c7ce0cULL, 0x7ce0c7ce0c7ce0c8ULL, -6),
-    X87W(0xbe82fa0be82fa0beULL, 0x82fa0be82fa0be83ULL, -6),
-    X87W(0xb60b60b60b60b60bULL, 0x60b60b60b60b60b6ULL, -6),
-    X87W(0xae4c415c9882b931ULL, 0x0572620ae4c415caULL, -6),
-    X87W(0xa72f05397829cbc1ULL, 0x4e5e0a72f0539783ULL, -6),
-    X87W(0xa0a0a0a0a0a0a0a0ULL, 0xa0a0a0a0a0a0a0a1ULL, -6),
-    X87W(0x9a90e7d95bc609a9ULL, 0x0e7d95bc609a90e8ULL, -6),
+/* 1 / (2k + 1) for k = 0 to 26, likewise. */
+static const X87Fix x87f_inv_odd[27] = {
+    {0x8000000000000000ULL, 0x0000000000000000ULL},
+    {0x2aaaaaaaaaaaaaaaULL, 0xaaaaaaaaaaaaaaabULL},
+    {0x1999999999999999ULL, 0x999999999999999aULL},
+    {0x1249249249249249ULL, 0x2492492492492492ULL},
+    {0x0e38e38e38e38e38ULL, 0xe38e38e38e38e38eULL},
+    {0x0ba2e8ba2e8ba2e8ULL, 0xba2e8ba2e8ba2e8cULL},
+    {0x09d89d89d89d89d8ULL, 0x9d89d89d89d89d8aULL},
+    {0x0888888888888888ULL, 0x8888888888888889ULL},
+    {0x0787878787878787ULL, 0x8787878787878788ULL},
+    {0x06bca1af286bca1aULL, 0xf286bca1af286bcaULL},
+    {0x0618618618618618ULL, 0x6186186186186186ULL},
+    {0x0590b21642c8590bULL, 0x21642c8590b21643ULL},
+    {0x051eb851eb851eb8ULL, 0x51eb851eb851eb85ULL},
+    {0x04bda12f684bda12ULL, 0xf684bda12f684bdaULL},
+    {0x0469ee58469ee584ULL, 0x69ee58469ee5846aULL},
+    {0x0421084210842108ULL, 0x4210842108421084ULL},
+    {0x03e0f83e0f83e0f8ULL, 0x3e0f83e0f83e0f84ULL},
+    {0x03a83a83a83a83a8ULL, 0x3a83a83a83a83a84ULL},
+    {0x03759f22983759f2ULL, 0x2983759f2298375aULL},
+    {0x0348348348348348ULL, 0x3483483483483483ULL},
+    {0x031f3831f3831f38ULL, 0x31f3831f3831f383ULL},
+    {0x02fa0be82fa0be82ULL, 0xfa0be82fa0be82faULL},
+    {0x02d82d82d82d82d8ULL, 0x2d82d82d82d82d83ULL},
+    {0x02b9310572620ae4ULL, 0xc415c9882b931057ULL},
+    {0x029cbc14e5e0a72fULL, 0x05397829cbc14e5eULL},
+    {0x0282828282828282ULL, 0x8282828282828283ULL},
+    {0x026a439f656f1826ULL, 0xa439f656f1826a44ULL},
 };
 
 /* The processor's pi / 2 is 0xC90FDAA22168C234C * 2^-67: pi rounded to 66
  * significant bits, halved. */
 #define X87_HALF_P66_HI 0xcULL
 #define X87_HALF_P66_LO 0x90fdaa22168c234cULL
+
+/* The 256-bit product of two 128-bit values, from four native 64-bit
+ * products where the host has them. */
+static inline void x87w_mul256(uint64_t ah, uint64_t al, uint64_t bh,
+                               uint64_t bl, uint64_t *p3, uint64_t *p2,
+                               uint64_t *p1, uint64_t *p0)
+{
+    uint64_t hh0, hh1, hl0, hl1, lh0, lh1, ll0, ll1, t, c;
+
+    mulu64(&hh0, &hh1, ah, bh);
+    mulu64(&hl0, &hl1, ah, bl);
+    mulu64(&lh0, &lh1, al, bh);
+    mulu64(&ll0, &ll1, al, bl);
+    *p0 = ll0;
+    /* p1 = ll1 + hl0 + lh0, carrying into p2 */
+    t = ll1 + hl0;
+    c = t < hl0;
+    t += lh0;
+    c += t < lh0;
+    *p1 = t;
+    /* p2 = hh0 + hl1 + lh1 + c, carrying into p3 */
+    t = hh0 + hl1;
+    hh1 += t < hl1;
+    t += lh1;
+    hh1 += t < lh1;
+    t += c;
+    hh1 += t < c;
+    *p2 = t;
+    *p3 = hh1;
+}
 
 static inline bool x87w_is_zero(X87Wide a)
 {
@@ -180,7 +216,7 @@ static X87Wide x87w_mul(X87Wide a, X87Wide b)
         r.exp = 0;
         return r;
     }
-    mul128To256(a.hi, a.lo, b.hi, b.lo, &p3, &p2, &p1, &p0);
+    x87w_mul256(a.hi, a.lo, b.hi, b.lo, &p3, &p2, &p1, &p0);
     r.exp = a.exp + b.exp + 1;
     if (!(p3 >> 63)) {
         p3 = (p3 << 1) | (p2 >> 63);
@@ -240,8 +276,10 @@ static X87Wide x87w_div(X87Wide a, X87Wide b)
 {
     X87Wide r, e;
     X87Wide one = { 1ULL << 63, 0, 0, false };
+    uint64_t rem;
 
-    r.hi = estimateDiv128To64(1ULL << 62, 0, b.hi);
+    /* floor(2^126 / b.hi), which lies in (2^62, 2^63] */
+    r.hi = udiv_qrnnd(&rem, 1ULL << 62, 0, b.hi);
     r.lo = 0;
     r.exp = -b.exp;
     r.neg = b.neg;
@@ -290,39 +328,90 @@ static X87Wide x87w_div_exact(X87Wide a, X87Wide b)
     return q;
 }
 
-/* Horner evaluation of sum c[i] * z^i over i < n, with c[i] negated when
- * alternate is set and i is odd. */
-static X87Wide x87w_series(const X87Wide *c, int n, int step, X87Wide z,
+/* A quotient that rounds as the exact one does: the Newton quotient, which
+ * is good to about 2^-120, unless it lies within 2^-111 of a rounding
+ * boundary of the 64-bit significand, where the restoring division
+ * decides. */
+static X87Wide x87w_div_rounded(X87Wide a, X87Wide b)
+{
+    const uint64_t margin = 1ULL << 16, half = 1ULL << 63;
+    X87Wide q = x87w_div(a, b);
+
+    if (q.lo < margin || q.lo > UINT64_MAX - margin ||
+        (q.lo > half - margin && q.lo < half + margin)) {
+        return x87w_div_exact(a, b);
+    }
+    return q;
+}
+
+/* (a * b) >> 127 for fractions with 127 bits after the point, with the
+ * bits shifted out jammed into the last. */
+static inline X87Fix x87f_mul(X87Fix a, X87Fix b)
+{
+    uint64_t hh0, hh1, hl0, hl1, lh0, lh1, p1, p2, c;
+    X87Fix r;
+
+    /* The product of the low halves reaches only the jammed bit, which it
+     * sets exactly when both are nonzero. */
+    mulu64(&hh0, &hh1, a.hi, b.hi);
+    mulu64(&hl0, &hl1, a.hi, b.lo);
+    mulu64(&lh0, &lh1, a.lo, b.hi);
+    p1 = hl0 + lh0;
+    c = p1 < lh0;
+    p2 = hh0 + hl1;
+    hh1 += p2 < hl1;
+    p2 += lh1;
+    hh1 += p2 < lh1;
+    p2 += c;
+    hh1 += p2 < c;
+    r.hi = (hh1 << 1) | (p2 >> 63);
+    r.lo = (p2 << 1) | (p1 >> 63) | ((p1 << 1) != 0) | (a.lo && b.lo);
+    return r;
+}
+
+/* Horner evaluation of the sum of c[i * step] * z^i over i < n in fixed
+ * point, with the terms of odd i subtracted when alternate is set. z must
+ * lie in [0, 1), and the series must decrease, so the partial sums stay
+ * in [0, 2). Bits lost along the way are jammed into the last one. */
+static X87Wide x87w_series(const X87Fix *c, int n, int step, X87Wide z,
                            bool alternate)
 {
-    X87Wide s = c[(n - 1) * step];
+    X87Fix zf = { 0, 0 }, s = c[(n - 1) * step];
+    X87Wide r;
 
-    if (alternate && ((n - 1) & 1)) {
-        s = x87w_neg(s);
+    if (!x87w_is_zero(z)) {
+        /* z = (hi:lo) * 2^(exp - 127) with exp <= -1 */
+        shift128RightJamming(z.hi, z.lo, -z.exp, &zf.hi, &zf.lo);
     }
     for (int i = n - 2; i >= 0; i--) {
-        X87Wide ci = c[i * step];
+        X87Fix t = x87f_mul(s, zf), ci = c[i * step];
 
-        if (alternate && (i & 1)) {
-            ci = x87w_neg(ci);
+        if (alternate) {
+            sub128(ci.hi, ci.lo, t.hi, t.lo, &s.hi, &s.lo);
+        } else {
+            add128(ci.hi, ci.lo, t.hi, t.lo, &s.hi, &s.lo);
         }
-        s = x87w_add(x87w_mul(s, z), ci);
     }
-    return s;
+    r.hi = s.hi;
+    r.lo = s.lo;
+    r.exp = 0;
+    r.neg = false;
+    return x87w_normalize(r);
 }
 
 /* 2^x - 1 for |x| <= 1, as y * sum y^n / (n + 1)! with y = x ln 2. */
 static X87Wide x87w_f2xm1(X87Wide x)
 {
-    X87Wide y = x87w_mul(x, x87w_ln2);
+    X87Wide y = x87w_mul(x, x87w_ln2), ay = y;
 
-    return x87w_mul(y, x87w_series(x87w_inv_fact + 1, 32, 1, y, false));
+    ay.neg = false;
+    return x87w_mul(y, x87w_series(x87f_inv_fact + 1, 27, 1, ay, y.neg));
 }
 
 /* 2 atanh(t) / ln 2 = log2((1 + t) / (1 - t)) for |t| <= 0.172. */
 static X87Wide x87w_log2_atanh(X87Wide t)
 {
-    X87Wide s = x87w_series(x87w_inv_odd, 26, 1, x87w_mul(t, t), false);
+    X87Wide s = x87w_series(x87f_inv_odd, 21, 1, x87w_mul(t, t), false);
     X87Wide r = x87w_mul(x87w_mul(t, s), x87w_inv_ln2);
 
     r.exp++;
@@ -384,7 +473,7 @@ static X87Wide x87w_atan(X87Wide t)
         u = x87w_div(x87w_sub(t, c), x87w_add(one, x87w_mul(t, c)));
     }
     return x87w_add(base,
-                    x87w_mul(u, x87w_series(x87w_inv_odd, 17, 1,
+                    x87w_mul(u, x87w_series(x87f_inv_odd, 14, 1,
                                             x87w_mul(u, u), true)));
 }
 
@@ -433,12 +522,15 @@ static X87Wide x87w_atan2(X87Wide y, X87Wide x, X87Wide pi)
 }
 
 /* sin(r) and cos(r) for |r| <= pi / 4. */
-static void x87w_sincos_reduced(X87Wide r, X87Wide *s, X87Wide *c)
+static X87Wide x87w_sin_reduced(X87Wide r)
 {
-    X87Wide z = x87w_mul(r, r);
+    return x87w_mul(r, x87w_series(x87f_inv_fact + 1, 15, 2,
+                                   x87w_mul(r, r), true));
+}
 
-    *s = x87w_mul(r, x87w_series(x87w_inv_fact + 1, 17, 2, z, true));
-    *c = x87w_series(x87w_inv_fact, 17, 2, z, true);
+static X87Wide x87w_cos_reduced(X87Wide r)
+{
+    return x87w_series(x87f_inv_fact, 15, 2, x87w_mul(r, r), true);
 }
 
 /*

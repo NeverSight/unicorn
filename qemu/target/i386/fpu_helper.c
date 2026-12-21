@@ -1519,32 +1519,34 @@ static int x87t_trig_operand(CPUX86State *env, floatx80 a, floatx80 *nan)
     return X87T_COMPUTE;
 }
 
-/* sin and cos of x through the processor's reduction. */
-static void x87t_sincos(floatx80 a, X87Wide *s, X87Wide *c)
+/* sin or cos of x through the processor's reduction: the sine or cosine of
+ * the reduced argument, chosen and signed by the quadrant. */
+static X87Wide x87t_trig(floatx80 a, bool cosine)
 {
-    X87Wide x = x87w_from_floatx80(a), r, rs, rc;
+    X87Wide x = x87w_from_floatx80(a), r, v;
     bool neg = x.neg;
     int q;
 
     x.neg = false;
     q = x87w_reduce(x, &r);
-    x87w_sincos_reduced(r, &rs, &rc);
-    switch (q) {
-    case 0: *s = rs; *c = rc; break;
-    case 1: *s = rc; *c = x87w_neg(rs); break;
-    case 2: *s = x87w_neg(rs); *c = x87w_neg(rc); break;
-    default: *s = x87w_neg(rc); *c = rs; break;
+    if (cosine) {
+        q++;
+        neg = false;
+    }
+    v = (q & 1) ? x87w_cos_reduced(r) : x87w_sin_reduced(r);
+    if (q & 2) {
+        v = x87w_neg(v);
     }
     if (neg) {
-        *s = x87w_neg(*s);
+        v = x87w_neg(v);
     }
+    return v;
 }
 
 void helper_fsin(CPUX86State *env)
 {
     floatx80 a = ST0, nan;
     bool up = false;
-    X87Wide s, c;
 
     if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
         return;
@@ -1559,8 +1561,7 @@ void helper_fsin(CPUX86State *env)
         up = false;
         break;
     case X87T_COMPUTE:
-        x87t_sincos(a, &s, &c);
-        ST0 = x87t_round(env, s, &up);
+        ST0 = x87t_round(env, x87t_trig(a, false), &up);
         break;
     }
     x87_end(env, x87_denormal(a) && !floatx80_is_any_nan(a), up);
@@ -1570,7 +1571,6 @@ void helper_fcos(CPUX86State *env)
 {
     floatx80 a = ST0, nan;
     bool up = false;
-    X87Wide s, c;
 
     if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
         return;
@@ -1588,8 +1588,7 @@ void helper_fcos(CPUX86State *env)
         float_raise(float_flag_inexact, &env->fp_status);
         break;
     case X87T_COMPUTE:
-        x87t_sincos(a, &s, &c);
-        ST0 = x87t_round(env, c, &up);
+        ST0 = x87t_round(env, x87t_trig(a, true), &up);
         break;
     }
     x87_end(env, x87_denormal(a) && !floatx80_is_any_nan(a), up);
@@ -1601,7 +1600,6 @@ void helper_fsincos(CPUX86State *env)
 {
     floatx80 a = ST0, nan, sn = a, cs = a;
     bool up = false, sup;
-    X87Wide s, c;
 
     if (!x87_replace_and_push_ok(env)) {
         return;
@@ -1622,9 +1620,8 @@ void helper_fsincos(CPUX86State *env)
         cs = floatx80_one;
         break;
     default:
-        x87t_sincos(a, &s, &c);
-        sn = x87t_round(env, s, &sup);
-        cs = x87t_round(env, c, &up);
+        sn = x87t_round(env, x87t_trig(a, false), &sup);
+        cs = x87t_round(env, x87t_trig(a, true), &up);
         break;
     }
     ST0 = sn;
@@ -1637,7 +1634,6 @@ void helper_fptan(CPUX86State *env)
 {
     floatx80 a = ST0, nan, t = a, one = floatx80_one;
     bool up = false;
-    X87Wide s, c;
 
     if (!x87_replace_and_push_ok(env)) {
         return;
@@ -1658,10 +1654,10 @@ void helper_fptan(CPUX86State *env)
         break;
     default:
         /* The quotient of the sine and cosine truncated to 67 bits */
-        x87t_sincos(a, &s, &c);
         t = x87t_round(env,
-                       x87w_div_exact(x87t_trunc(s, X87T_LOG_BITS),
-                                      x87t_trunc(c, X87T_LOG_BITS)),
+                       x87w_div_rounded(
+                           x87t_trunc(x87t_trig(a, false), X87T_LOG_BITS),
+                           x87t_trunc(x87t_trig(a, true), X87T_LOG_BITS)),
                        &up);
         break;
     }
