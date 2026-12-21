@@ -1,0 +1,62 @@
+/* Original 32-bit VEX regression data, NeverD contributors, 2026-12-21.
+ * Results recorded from a 32-bit process on both core types of an Intel
+ * Core i9-13900H. XMMi starts as four floats (i + 1) * 2^j, with lanes 0
+ * and 2 of XMM3 negative; EAX = 0x89abcdef, ECX = 0x0ff00ff0 and EBX points
+ * at four floats 5, 6, 7, 8. Each case lists whether it raises #UD, XMM0
+ * and EAX afterwards, and its bytes. */
+#ifdef UC_X86_VEX32_VALUE
+UC_X86_VEX32_VALUE(Code, 0x1000)
+UC_X86_VEX32_VALUE(Data, 0x2000)
+UC_X86_VEX32_VALUE(PageBytes, 0x1000)
+UC_X86_VEX32_VALUE(EaxIn, 0x89abcdef)
+UC_X86_VEX32_VALUE(EcxIn, 0x0ff00ff0)
+#endif
+#ifdef UC_X86_VEX32_CASE
+/* vaddps xmm0, xmm(8), xmm1: VEX.vvvv bit 3 ignored */
+UC_X86_VEX32_CASE(VvvvTopBitSource, false,
+                  0x40400000, 0x40c00000, 0x41400000, 0x41c00000, 0x89abcdef,
+                  0xc4, 0xe1, 0x38, 0x58, 0xc1)
+/* vaddps xmm0, xmm(15), xmm1 reads XMM7 */
+UC_X86_VEX32_CASE(VvvvAllOnesSource, false,
+                  0x41200000, 0x41a00000, 0x42200000, 0x42a00000, 0x89abcdef,
+                  0xc4, 0xe1, 0x00, 0x58, 0xc1)
+/* vaddps xmm0, xmm0, xmm(9) reads XMM1: VEX.B ignored */
+UC_X86_VEX32_CASE(BaseExtensionRegister, false,
+                  0x40400000, 0x40c00000, 0x41400000, 0x41c00000, 0x89abcdef,
+                  0xc4, 0xc1, 0x78, 0x58, 0xc1)
+/* vaddps xmm0, xmm0, [ebx] with VEX.B set */
+UC_X86_VEX32_CASE(BaseExtensionMemory, false,
+                  0x40c00000, 0x41000000, 0x41300000, 0x41800000, 0x89abcdef,
+                  0xc4, 0xc1, 0x78, 0x58, 0x03)
+/* vcvttss2si with vvvv 1000b: an unused field must be 1111b */
+UC_X86_VEX32_CASE(UnusedVvvvTopBit, true,
+                  0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+                  0xc4, 0xe1, 0x3a, 0x2c, 0xc1)
+/* vblendvps with is4 register 11 selects XMM3 */
+UC_X86_VEX32_CASE(BlendRegisterTopBit, false,
+                  0x40400000, 0x40800000, 0x41400000, 0x41800000, 0x89abcdef,
+                  0xc4, 0xe3, 0x71, 0x4a, 0xc2, 0xb0)
+/* VEX.W1 66 0F 7E is VMOVD outside 64-bit mode */
+UC_X86_VEX32_CASE(MoveDwordToGprW1, false,
+                  0x3f800000, 0x40000000, 0x40800000, 0x41000000, 0x40000000,
+                  0xc4, 0xe1, 0xf9, 0x7e, 0xc8)
+/* VEX.W1 66 0F 6E is VMOVD outside 64-bit mode */
+UC_X86_VEX32_CASE(MoveDwordFromGprW1, false,
+                  0x89abcdef, 0x00000000, 0x00000000, 0x00000000, 0x89abcdef,
+                  0xc4, 0xe1, 0xf9, 0x6e, 0xc0)
+/* andn eax, (vvvv 8 = eax), ecx */
+UC_X86_VEX32_CASE(AndNotVvvvTopBit, false,
+                  0x3f800000, 0x40000000, 0x40800000, 0x41000000, 0x06500210,
+                  0xc4, 0xe2, 0x38, 0xf2, 0xc1)
+/* VEX.W1 vpextrq is vpextrd outside 64-bit mode */
+UC_X86_VEX32_CASE(ExtractDwordW1, false,
+                  0x3f800000, 0x40000000, 0x40800000, 0x41000000, 0x40800000,
+                  0xc4, 0xe3, 0xf9, 0x16, 0xc8, 0x01)
+/* VEX.W1 vpinsrq is vpinsrd outside 64-bit mode */
+UC_X86_VEX32_CASE(InsertDwordW1, false,
+                  0x40000000, 0x89abcdef, 0x41000000, 0x41800000, 0x89abcdef,
+                  0xc4, 0xe3, 0xf1, 0x22, 0xc0, 0x01)
+#endif
+#ifdef UC_X86_VEX32_TEST
+UC_X86_VEX32_TEST(CompatibilityModeVex)
+#endif
