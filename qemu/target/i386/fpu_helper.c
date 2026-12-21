@@ -2601,6 +2601,8 @@ void helper_movq(CPUX86State *env, void *d, void *s)
     *(uint64_t *)d = *(uint64_t *)s;
 }
 
+#include "reciprocal-estimates.h"
+
 #define SHIFT 0
 #include "ops_sse.h"
 

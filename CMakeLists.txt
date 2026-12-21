@@ -1248,6 +1248,7 @@ if(UNICORN_HAS_X86)
         test_x86_initial_fpu_state
         test_x86_x87_exception_flags
         test_x86_x87_state
+        test_x86_reciprocal_estimates
         test_x86_decode_boundaries
         test_x86_enter
         test_x86_enter_faults
