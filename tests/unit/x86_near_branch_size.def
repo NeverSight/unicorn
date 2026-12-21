@@ -1,0 +1,24 @@
+/* Original near-branch operand-size regression data, NeverD contributors,
+ * 2026-12-21. Results recorded on an Intel Core i9-13900H with RSP at a
+ * stack slot holding Target and RAX = Target. */
+#ifdef UC_X86_BRANCH_VALUE
+UC_X86_BRANCH_VALUE(Code, 0x10000)
+UC_X86_BRANCH_VALUE(Target, 0x10100)
+UC_X86_BRANCH_VALUE(Stack, 0x48000)
+UC_X86_BRANCH_VALUE(StackBase, 0x40000)
+UC_X86_BRANCH_VALUE(StackBytes, 0x10000)
+UC_X86_BRANCH_VALUE(PageBytes, 0x1000)
+UC_X86_BRANCH_VALUE(Timeout, 1000000)
+#endif
+#ifdef UC_X86_BRANCH_CASE
+/* Name, RSP at the target, instruction bytes. */
+UC_X86_BRANCH_CASE(CallRelative, 0x47ff8, 0x66, 0xe8, 0xfa, 0x00, 0x00, 0x00)
+UC_X86_BRANCH_CASE(Return, 0x48008, 0x66, 0xc3)
+UC_X86_BRANCH_CASE(ReturnRelease, 0x48010, 0x66, 0xc2, 0x08, 0x00)
+UC_X86_BRANCH_CASE(CallRegister, 0x47ff8, 0x66, 0xff, 0xd0)
+UC_X86_BRANCH_CASE(JumpRegister, 0x48000, 0x66, 0xff, 0xe0)
+#endif
+#ifdef UC_X86_BRANCH_TEST
+UC_X86_BRANCH_TEST(GenericEntry)
+UC_X86_BRANCH_TEST(ResidentEntry)
+#endif

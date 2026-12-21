@@ -1240,6 +1240,7 @@ if(UNICORN_HAS_X86)
         test_x86_invalid_no_effect
         test_x86_legacy_forms
         test_x86_fpu_control_load
+        test_x86_near_branch_size
         test_x86_decode_boundaries
         test_x86_enter
         test_x86_enter_faults

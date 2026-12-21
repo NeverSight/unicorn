@@ -17652,6 +17652,19 @@ static bool relativeBranchIs16Bit(DisasContext *s, CPUX86State *env,
   return dflag == MO_16 && (!CODE64(s) || !IS_INTEL_CPU(env));
 }
 
+/* Near CALL, RET and indirect JMP in long mode: Intel ignores 66H as for
+ * the relative branches, so the target, return address and stack slot
+ * keep 64 bits. Returns the operand size to use and makes the stack
+ * helpers use it too. */
+static MemOp near_branch_dflag(DisasContext *s, CPUX86State *env, MemOp dflag)
+{
+    if (CODE64(s) && IS_INTEL_CPU(env)) {
+        s->dflag = MO_64;
+        return MO_64;
+    }
+    return dflag;
+}
+
 /* A code callback sees the current EIP and lazy flags before the
  * instruction starts. Unlike a fault inside a memory operation, a stop
  * here needs no recovery from a host PC. Return to dispatch with the
@@ -18605,6 +18618,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_inc(s, ot, opreg, -1);
             break;
         case 2: /* call Ev */
+            dflag = near_branch_dflag(s, env, dflag);
             /* XXX: optimize if memory (no 'and' is necessary) */
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
@@ -18637,6 +18651,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_jr(s, s->tmp4);
             break;
         case 4: /* jmp Ev */
+            dflag = near_branch_dflag(s, env, dflag);
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
             }
@@ -20240,12 +20255,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         /* control */
     case 0xc2: /* ret im */
         val = x86_lduw_code(env, s);
+        dflag = near_branch_dflag(s, env, dflag);
         ot = gen_pop_T0(s);
         gen_stack_update(s, val + (1 << ot));
         /* Note that gen_pop_T0 uses a zero-extending load.  */
         gen_near_return(s);
         break;
     case 0xc3: /* ret */
+        dflag = near_branch_dflag(s, env, dflag);
         ot = gen_pop_T0(s);
         gen_pop_update(s, ot);
         /* Note that gen_pop_T0 uses a zero-extending load.  */
@@ -20300,6 +20317,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         break;
     case 0xe8: /* call im */
         {
+            dflag = near_branch_dflag(s, env, dflag);
             if (dflag != MO_16) {
                 tval = (int32_t)insn_get(env, s, MO_32);
             } else {
