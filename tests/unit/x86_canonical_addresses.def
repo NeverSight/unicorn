@@ -1,0 +1,23 @@
+/* Original canonical-address regression data, NeverD contributors,
+ * 2026-12-21. On an Intel Core i9-13900H a data access to a non-canonical
+ * address raises #GP with RIP at the instruction. */
+#ifdef UC_X86_CANONICAL_VALUE
+UC_X86_CANONICAL_VALUE(Code, 0x1000)
+UC_X86_CANONICAL_VALUE(PageBytes, 0x1000)
+UC_X86_CANONICAL_VALUE(Timeout, 1000000)
+UC_X86_CANONICAL_VALUE(GeneralProtection, 13)
+UC_X86_CANONICAL_VALUE(SentinelExit, 0xdeadbeefdeadbeef)
+#endif
+#ifdef UC_X86_CANONICAL_CASE
+/* Name, address in RBX, instruction bytes. */
+UC_X86_CANONICAL_CASE(LoadAboveLowerHalf, 0x0000800000000000, 0x48, 0x8b,
+                      0x03)
+UC_X86_CANONICAL_CASE(StoreBelowUpperHalf, 0xffff7ffffffff000, 0x48, 0x89,
+                      0x03)
+UC_X86_CANONICAL_CASE(LoadHighBit, 0x8000000000000000, 0x48, 0x8b, 0x03)
+#endif
+#ifdef UC_X86_CANONICAL_TEST
+UC_X86_CANONICAL_TEST(GenericEntry)
+UC_X86_CANONICAL_TEST(ResidentEntry)
+UC_X86_CANONICAL_TEST(ExitAddressFetch)
+#endif

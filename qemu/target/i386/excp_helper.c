@@ -391,6 +391,19 @@ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
         if (!(env->hflags & HF_LMA_MASK)) {
             /* Without long mode we can only address 32bits in real mode */
             pte = (uint32_t)pte;
+        } else {
+            /* Unicorn runs long mode on flat physical memory, but an
+             * address outside the canonical form faults there too. A
+             * fetch at the run's exit address stops the run instead. */
+            bool la57 = env->cr[4] & CR4_LA57_MASK;
+            int64_t sext = la57 ? (int64_t)addr >> 56 : (int64_t)addr >> 47;
+
+            if (sext != 0 && sext != -1 &&
+                !(is_write1 == 2 && uc_addr_is_exit(env->uc, addr))) {
+                env->error_code = 0;
+                cs->exception_index = EXCP0D_GPF;
+                return 1;
+            }
         }
 #endif
         prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
