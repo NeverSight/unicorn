@@ -5801,12 +5801,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     MemOp ot;
 
     b &= 0xff;
-    if (s->prefix & PREFIX_DATA)
-        b1 = 1;
-    else if (s->prefix & PREFIX_REPZ)
+    /* F3 or F2 selects the operation even when 66 is also present. */
+    if (s->prefix & PREFIX_REPZ)
         b1 = 2;
     else if (s->prefix & PREFIX_REPNZ)
         b1 = 3;
+    else if (s->prefix & PREFIX_DATA)
+        b1 = 1;
     else
         b1 = 0;
 #ifdef TARGET_X86_64
@@ -7246,7 +7247,6 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             switch (b) {
             case 0x3f0: /* crc32 Gd,Eb */
             case 0x3f1: /* crc32 Gd,Ey */
-            do_crc32:
                 if (!(s->cpuid_ext_features & CPUID_EXT_SSE42)) {
                     goto illegal_op;
                 }
@@ -7265,15 +7265,8 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 gen_op_mov_reg_v(s, ot, reg, s->T0);
                 break;
 
-            case 0x1f0: /* crc32 or movbe */
-            case 0x1f1:
-                /* For these insns, the f3 prefix is supposed to have priority
-                   over the 66 prefix, but that's not what we implement above
-                   setting b1.  */
-                if (s->prefix & PREFIX_REPNZ) {
-                    goto do_crc32;
-                }
-                /* FALLTHRU */
+            case 0x1f0: /* movbe Gw,Mw */
+            case 0x1f1: /* movbe Mw,Gw */
             case 0x0f0: /* movbe Gy,My */
             case 0x0f1: /* movbe My,Gy */
                 if (!(s->cpuid_ext_features & CPUID_EXT_MOVBE)) {
@@ -17761,12 +17754,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     b = x86_ldub_code(env, s);
     /* Collect prefixes.  */
     switch (b) {
+    /* Of F2 and F3, the one nearer the opcode takes effect. */
     case 0xf3:
         prefixes |= PREFIX_REPZ;
+        prefixes &= ~PREFIX_REPNZ;
         prefix_count++;
         goto next_byte;
     case 0xf2:
         prefixes |= PREFIX_REPNZ;
+        prefixes &= ~PREFIX_REPZ;
         prefix_count++;
         goto next_byte;
     case 0xf0:
