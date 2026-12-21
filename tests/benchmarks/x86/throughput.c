@@ -91,6 +91,7 @@ enum workload {
     create_observed,
     x87_arith,
     sse_arith,
+    x87_transcendental,
     workload_count
 };
 
@@ -111,7 +112,7 @@ static const char *const names[] = {
     "signed-count", "counted-memory", "counted-array", "counted-calls",
     "pointer-chain", "limit-program", "limit-memory", "string-scan",
     "string-compare", "create-step", "create-observed", "x87-arith",
-    "sse-arith"};
+    "sse-arith", "x87-transcendental"};
 
 static bool absolute_links(enum workload w)
 {
@@ -570,11 +571,29 @@ static void run_float(uc_mode mode, enum workload w)
         0xc0, 0xf2, 0x0f, 0x58, 0xc1, 0xf2, 0x0f, 0x59, 0xc2, 0xf2, 0x0f,
         0x5c, 0xc1, 0xf2, 0x0f, 0x58, 0xc1, 0xf2, 0x0f, 0x51, 0xd9, 0xff,
         0xc9, 0x75, 0xe8, 0xf2, 0x0f, 0x11, 0x47, 0x08};
+    /* fld qword [edi]; then per iteration fsin, fcos, fptan, f2xm1,
+     * fyl2x and fpatan of a copy of x, each result discarded; dec ecx; jnz;
+     * fstp qword [edi+8] */
+    static const uint8_t trans[] = {
+        0xdd, 0x07, 0xd9, 0xc0, 0xd9, 0xfe, 0xdd, 0xd8, 0xd9, 0xc0, 0xd9,
+        0xff, 0xdd, 0xd8, 0xd9, 0xc0, 0xd9, 0xf2, 0xdd, 0xd8, 0xdd, 0xd8,
+        0xd9, 0xc0, 0xd9, 0xf0, 0xdd, 0xd8, 0xd9, 0xe8, 0xd9, 0xc1, 0xd9,
+        0xf1, 0xdd, 0xd8, 0xd9, 0xe8, 0xd9, 0xc1, 0xd9, 0xf3, 0xdd, 0xd8,
+        0xff, 0xc9, 0x75, 0xd2, 0xdd, 0x5f, 0x08};
+    const bool transcendental = w == x87_transcendental;
     const bool use_x87 = w == x87_arith;
     const bool long_mode = mode == UC_MODE_64;
-    const uint8_t *code = use_x87 ? x87 : sse;
-    const size_t length = use_x87 ? sizeof(x87) : sizeof(sse);
-    const uint64_t one = UINT64_C(0x3ff0000000000000);
+    const uint8_t *code = transcendental ? trans : use_x87 ? x87 : sse;
+    const size_t length = transcendental ? sizeof(trans)
+                          : use_x87      ? sizeof(x87)
+                                         : sizeof(sse);
+    /* Six transcendental instructions take as long as hundreds of simple
+     * ones: run fewer iterations. */
+    const unsigned iterations =
+        transcendental ? hot_iterations / 64 : hot_iterations;
+    /* x = 0.75 for the transcendental loop, 1.0 otherwise */
+    const uint64_t one = transcendental ? UINT64_C(0x3fe8000000000000)
+                                        : UINT64_C(0x3ff0000000000000);
     uint64_t wall = 0, cpu = 0;
     uint8_t data[16] = {0};
     uc_engine *uc;
@@ -587,7 +606,7 @@ static void run_float(uc_mode mode, enum workload w)
         put_le(data + 8, 0, 8);
         check(uc_mem_write(uc, data_base, data, sizeof(data)));
         write_reg(uc, UC_X86_REG_EDI, data_base, false);
-        write_reg(uc, UC_X86_REG_ECX, pass ? hot_iterations : warm_iterations,
+        write_reg(uc, UC_X86_REG_ECX, pass ? iterations : warm_iterations,
                   false);
         uint64_t cpu_start = now(CLOCK_THREAD_CPUTIME_ID);
         uint64_t start = now(CLOCK_MONOTONIC);
@@ -604,14 +623,19 @@ static void run_float(uc_mode mode, enum workload w)
     for (unsigned i = 0; i < 8; ++i) {
         result |= (uint64_t)data[8 + i] << (8 * i);
     }
-    /* x87 stores the count as an integer; SSE as a double, exact here. */
+    /* x87 stores the count as an integer; SSE as a double, exact here. The
+     * transcendental loop leaves x unchanged. */
     double count = (double)hot_iterations;
     uint64_t count_bits;
     memcpy(&count_bits, &count, sizeof(count_bits));
-    verify("result", result, use_x87 ? hot_iterations : count_bits);
+    verify("result", result,
+           transcendental ? one : use_x87 ? hot_iterations : count_bits);
     check(uc_close(uc));
     printf("%d,%s,%u,%" PRIu64 ",%" PRIu64 "\n", long_mode ? 64 : 32,
-           names[w], 7 * hot_iterations + (use_x87 ? 6 : 4), wall, cpu);
+           names[w],
+           transcendental ? 23 * iterations + 2
+                          : 7 * hot_iterations + (use_x87 ? 6 : 4),
+           wall, cpu);
     fflush(stdout);
 }
 
@@ -676,7 +700,7 @@ static void run(uc_mode mode, enum workload workload)
         run_bulk(mode, w);
         return;
     }
-    if (w == x87_arith || w == sse_arith) {
+    if (w == x87_arith || w == sse_arith || w == x87_transcendental) {
         run_float(mode, w);
         return;
     }
