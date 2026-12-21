@@ -32,8 +32,6 @@
 #define FPU_RC_UP           0x800
 #define FPU_RC_CHOP         0xc00
 
-#define MAXTAN 9223372036854775808.0
-
 /* the following deal with x86 long double-precision numbers */
 #define MAXEXPD 0x7fff
 #define EXPBIAS 16383
@@ -51,6 +49,7 @@
 #define FPUS_SF (1 << 6)
 #define FPUS_SE (1 << 7)
 #define FPUS_C1 (1 << 9)
+#define FPUS_C2 (1 << 10)
 #define FPUS_B  (1 << 15)
 
 #define FPUC_EM 0x3f
@@ -111,28 +110,6 @@ static inline void helper_fstt(CPUX86State *env, floatx80 f, target_ulong ptr,
 }
 
 /* x87 FPU helpers */
-
-static inline double floatx80_to_double(CPUX86State *env, floatx80 a)
-{
-    union {
-        float64 f64;
-        double d;
-    } u;
-
-    u.f64 = floatx80_to_float64(a, &env->fp_status);
-    return u.d;
-}
-
-static inline floatx80 double_to_floatx80(CPUX86State *env, double a)
-{
-    union {
-        float64 f64;
-        double d;
-    } u;
-
-    u.d = a;
-    return float64_to_floatx80(u.f64, &env->fp_status);
-}
 
 static void fpu_set_exception(CPUX86State *env, int mask)
 {
@@ -1141,66 +1118,556 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
     x87_end(env, false, rounded_up);
 }
 
+
+
+
+
+/*
+ * The transcendental instructions. Each computes its result to about 120
+ * bits (x87-transcendental.h) and rounds it once. The processor reports PE
+ * for every result it computes, even an exact one, and the cases below
+ * follow what it does with special and out-of-range operands, which the
+ * SDM partly leaves undefined.
+ */
+#include "x87-transcendental.h"
+
+/* The biased exponent below which FSIN, FCOS and FSINCOS return the
+ * operand (or 1) unchanged, with C1 clear. */
+#define X87T_TRIG_TINY_EXP (0x3fff - 68)
+
+/*
+ * How the processor's internal values differ from the exact ones, fitted
+ * on 12,000 results from both core types of an Intel Core i9-13900H, with
+ * the fits agreeing across both halves of the sample:
+ *
+ * - FYL2X multiplies y by log2(x) truncated to 67 significant bits, then
+ *   rounds once. This reproduces the result and C1 of 99.6% of the
+ *   results, against 86% for correct rounding. FYL2XP1 does the same with
+ *   log2(1 + x) outside the range the SDM defines, and within it takes x
+ *   times log2(1 + x) / x, each truncated to 67 bits (86%, against 74%).
+ * - F2XM1's internal value lies 0.09 units in the last place below the
+ *   exact one on average; rounding from there reproduces 92% of its
+ *   results, against 81% for correct rounding.
+ * - FYL2XP1 of a denormal x is y times x * log2(e) truncated to 67 bits,
+ *   with log2(e) rounded to 67 bits.
+ * - FPATAN takes the arctangent of the smaller operand over the larger,
+ *   truncated to 67 bits, and offsets it by multiples of pi / 2 from pi
+ *   rounded to 66 bits, as the argument reduction of FSIN, FCOS, FSINCOS
+ *   and FPTAN does (99%, against 95%). The arctangent of a ratio below
+ *   2^-40 is the ratio.
+ * - FPTAN divides the sine by the cosine, each truncated to 67 bits, and
+ *   rounds the quotient (96%, against 89%).
+ * - FSIN, FCOS and FSINCOS round correctly on 97% to 98% of results, and
+ *   no simple model does better.
+ */
+/* The processor's intermediate results carry 67 significant bits. */
+#define X87T_LOG_BITS 67
+#define X87T_BIAS_F2XM1 0x170a3d70a3d70a3eULL /* 0.09 */
+
+/* Truncates an unrounded value to its leading bits (64 to 128). */
+static X87Wide x87t_trunc(X87Wide r, int bits)
+{
+    r.lo &= ~((1ULL << (128 - bits)) - 1);
+    return r;
+}
+
+/* Moves an unrounded magnitude down by bias / 2^64 units in the last place
+ * of the 64-bit significand. */
+static X87Wide x87t_bias(X87Wide r, uint64_t bias)
+{
+    if (x87w_is_zero(r) || !bias) {
+        return r;
+    }
+    if (r.lo < bias) {
+        r.hi--;
+    }
+    r.lo -= bias;
+    return x87w_normalize(r);
+}
+
+/* Rounds a computed result by FCW.RC with PE always reported, and UE for a
+ * tiny result. Returns whether rounding increased the magnitude, and in
+ * *exact whether the result needed no rounding. */
+static floatx80 x87t_round_exact(CPUX86State *env, X87Wide r,
+                                 bool *rounded_up, bool *exact)
+{
+    uint8_t flags = get_float_exception_flags(&env->fp_status);
+    floatx80 f;
+
+    *exact = true;
+    if (x87w_is_zero(r)) {
+        f = make_floatx80(r.neg ? 0x8000 : 0, 0);
+        *rounded_up = false;
+    } else {
+        set_float_exception_flags(0, &env->fp_status);
+        env->fp_status.floatx80_rounded_up = 0;
+        f = roundAndPackFloatx80(80, r.neg, r.exp + 0x3fff, r.hi, r.lo,
+                                 &env->fp_status);
+        *rounded_up = env->fp_status.floatx80_rounded_up;
+        *exact = !(get_float_exception_flags(&env->fp_status) &
+                   float_flag_inexact);
+        set_float_exception_flags(
+            flags | get_float_exception_flags(&env->fp_status),
+            &env->fp_status);
+    }
+    float_raise(float_flag_inexact, &env->fp_status);
+    if (!(f.high & 0x7fff) && f.low) {
+        float_raise(float_flag_underflow, &env->fp_status);
+    }
+    return f;
+}
+
+static floatx80 x87t_round(CPUX86State *env, X87Wide r, bool *rounded_up)
+{
+    bool exact;
+
+    return x87t_round_exact(env, r, rounded_up, &exact);
+}
+
+static inline floatx80 x87t_signed(floatx80 f, bool neg)
+{
+    return make_floatx80((f.high & 0x7fff) | (neg ? 0x8000 : 0), f.low);
+}
+
+static inline bool x87t_is_one(floatx80 a)
+{
+    return a.high == 0x3fff && a.low == (1ULL << 63);
+}
+
+/* A unary operation's NaN: quieted, with IE for a signaling NaN. */
+static floatx80 x87t_nan(CPUX86State *env, floatx80 a)
+{
+    if (floatx80_is_signaling_nan(a, &env->fp_status)) {
+        float_raise(float_flag_invalid, &env->fp_status);
+        return floatx80_silence_nan(a, &env->fp_status);
+    }
+    return a;
+}
+
+static floatx80 x87t_invalid(CPUX86State *env)
+{
+    float_raise(float_flag_invalid, &env->fp_status);
+    return floatx80_default_nan(&env->fp_status);
+}
+
+/* Whether a significand is an exact power of two once normalized. */
+static inline bool x87t_power_of_two(X87Wide a)
+{
+    return a.hi == (1ULL << 63) && !a.lo;
+}
+
+/* y * log2(x) for finite nonzero y and finite positive x other than 1,
+ * with log2(x) truncated as the processor does. When x is a power of two
+ * the logarithm is exact; if the product needs no rounding the processor
+ * still reports PE, with C1 set for x below 1. */
+static floatx80 x87t_ylog2(CPUX86State *env, X87Wide y, X87Wide x,
+                           bool *rounded_up)
+{
+    X87Wide l = x87w_log2(x);
+    bool exact;
+    floatx80 r;
+
+    if (!x87t_power_of_two(x)) {
+        l = x87t_trunc(l, X87T_LOG_BITS);
+    }
+    r = x87t_round_exact(env, x87w_mul(y, l), rounded_up, &exact);
+    if (x87t_power_of_two(x) && exact) {
+        *rounded_up = x.exp < 0;
+    }
+    return r;
+}
+
 void helper_f2xm1(CPUX86State *env)
 {
-    double val = floatx80_to_double(env, ST0);
+    floatx80 a = ST0;
+    bool up = false;
 
     if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
         return;
     }
-    val = pow(2.0, val) - 1.0;
-    ST0 = double_to_floatx80(env, val);
+    x87_begin(env);
+    if (floatx80_invalid_encoding(a)) {
+        ST0 = x87t_invalid(env);
+    } else if (floatx80_is_any_nan(a)) {
+        ST0 = x87t_nan(env, a);
+    } else if (floatx80_is_infinity(a)) {
+        /* 2^+inf - 1 = +inf and 2^-inf - 1 = -1, both exact */
+        ST0 = floatx80_is_neg(a) ? floatx80_chs(floatx80_one) : a;
+    } else if (!floatx80_is_zero(a)) {
+        int e = a.high & 0x7fff;
+
+        if (e > 0x3fff || (e == 0x3fff && a.low != (1ULL << 63))) {
+            /* Outside [-1, 1] the processor returns the operand. */
+            float_raise(float_flag_inexact, &env->fp_status);
+        } else if (e == 0x3fff) {
+            ST0 = floatx80_is_neg(a) ? floatx80_chs(floatx80_half)
+                                     : floatx80_one;
+            float_raise(float_flag_inexact, &env->fp_status);
+        } else {
+            ST0 = x87t_round(env,
+                             x87t_bias(x87w_f2xm1(x87w_from_floatx80(a)),
+                                       X87T_BIAS_F2XM1),
+                             &up);
+        }
+    }
+    x87_end(env, x87_denormal(a) && !floatx80_is_any_nan(a), up);
+}
+
+/* FYL2X and FYL2XP1 report DE for a denormal operand of either. */
+static inline bool x87t_denormal2(floatx80 a, floatx80 b)
+{
+    return (x87_denormal(a) || x87_denormal(b)) && !floatx80_is_any_nan(a) &&
+           !floatx80_is_any_nan(b);
 }
 
 void helper_fyl2x(CPUX86State *env)
 {
-    double fptemp = floatx80_to_double(env, ST0);
+    floatx80 x = ST0, y = ST1, r;
+    bool up = false;
 
     if (!x87_replace_st1_and_pop_ok(env)) {
         return;
     }
-    if (fptemp > 0.0) {
-        fptemp = log(fptemp) / log(2.0); /* log2(ST) */
-        fptemp *= floatx80_to_double(env, ST1);
-        ST1 = double_to_floatx80(env, fptemp);
-        fpop(env);
+    x87_begin(env);
+    if (floatx80_invalid_encoding(x) || floatx80_invalid_encoding(y)) {
+        r = x87t_invalid(env);
+    } else if (floatx80_is_any_nan(x) || floatx80_is_any_nan(y)) {
+        r = floatx80_add(x, y, &env->fp_status);
+    } else if (floatx80_is_neg(x) && !floatx80_is_zero(x)) {
+        r = x87t_invalid(env);
+    } else if (floatx80_is_zero(x)) {
+        if (floatx80_is_zero(y)) {
+            r = x87t_invalid(env);
+        } else {
+            if (!floatx80_is_infinity(y)) {
+                float_raise(float_flag_divbyzero, &env->fp_status);
+            }
+            r = x87t_signed(floatx80_infinity, !floatx80_is_neg(y));
+        }
+    } else if (floatx80_is_infinity(x)) {
+        r = floatx80_is_zero(y)
+                ? x87t_invalid(env)
+                : x87t_signed(floatx80_infinity, floatx80_is_neg(y));
+    } else if (x87t_is_one(x)) {
+        r = floatx80_is_infinity(y)
+                ? x87t_invalid(env)
+                : x87t_signed(floatx80_zero, floatx80_is_neg(y));
+    } else if (floatx80_is_infinity(y) || floatx80_is_zero(y)) {
+        /* log2(x) is negative for x below 1 */
+        r = x87t_signed(floatx80_is_zero(y) ? floatx80_zero : floatx80_infinity,
+                        floatx80_is_neg(y) != ((x.high & 0x7fff) < 0x3fff));
     } else {
-        env->fpus &= ~0x4700;
-        env->fpus |= 0x400;
+        r = x87t_ylog2(env, x87w_from_floatx80(y), x87w_from_floatx80(x),
+                       &up);
     }
+    ST1 = r;
+    fpop(env);
+    x87_end(env, x87t_denormal2(x, y), up);
 }
 
-void helper_fptan(CPUX86State *env)
+void helper_fyl2xp1(CPUX86State *env)
 {
-    double fptemp = floatx80_to_double(env, ST0);
+    floatx80 x = ST0, y = ST1, r;
+    bool up = false;
+    bool neg = floatx80_is_neg(x) != floatx80_is_neg(y);
 
-    if (!x87_replace_and_push_ok(env)) {
+    if (!x87_replace_st1_and_pop_ok(env)) {
         return;
     }
-    if ((fptemp > MAXTAN) || (fptemp < -MAXTAN)) {
-        env->fpus |= 0x400;
+    x87_begin(env);
+    if (floatx80_invalid_encoding(x) || floatx80_invalid_encoding(y)) {
+        r = x87t_invalid(env);
+    } else if (floatx80_is_any_nan(x) || floatx80_is_any_nan(y)) {
+        r = floatx80_add(x, y, &env->fp_status);
+    } else if (floatx80_is_infinity(x)) {
+        r = floatx80_is_neg(x) || floatx80_is_zero(y)
+                ? x87t_invalid(env)
+                : x87t_signed(floatx80_infinity, floatx80_is_neg(y));
+    } else if (floatx80_is_zero(x)) {
+        r = floatx80_is_infinity(y) ? x87t_invalid(env)
+                                    : x87t_signed(floatx80_zero, neg);
+    } else if (floatx80_is_infinity(y) || floatx80_is_zero(y)) {
+        r = x87t_signed(floatx80_is_zero(y) ? floatx80_zero : floatx80_infinity,
+                        neg);
+    } else if (floatx80_is_neg(x) && (x.high & 0x7fff) >= 0x3fff) {
+        /* For x <= -1 the processor returns x. */
+        r = x;
+        float_raise(float_flag_inexact, &env->fp_status);
     } else {
-        floatx80 one = { 0x8000000000000000LL, 0x3fff };
-        fptemp = tan(fptemp);
-        ST0 = double_to_floatx80(env, fptemp);
-        fpush(env);
-        ST0 = one;
-        env->fpus &= ~0x400; /* C2 <-- 0 */
-        /* the above code is for |arg| < 2**52 only */
+        X87Wide wx = x87w_from_floatx80(x), wy = x87w_from_floatx80(y);
+        /* 1 - sqrt(2) / 2 * 2^64 */
+        const uint64_t limit = 0x95f619980c4336f7ULL;
+        int e = x.high & 0x7fff;
+
+        if (e == 0) {
+            /* log2(e) rounded to 67 bits */
+            X87Wide log2e = { 0xb8aa3b295c17f0bbULL, 0xc000000000000000ULL, 0,
+                              false };
+
+            r = x87t_round(env,
+                           x87w_mul(wy, x87t_trunc(x87w_mul(wx, log2e),
+                                                   X87T_LOG_BITS)),
+                           &up);
+        } else if (e < 0x3ffd || (e == 0x3ffd && x.low < limit)) {
+            /* x * (log2(1 + x) / x), each factor truncated */
+            X87Wide ratio = x87t_trunc(x87w_div(x87w_log2p1(wx), wx),
+                                       X87T_LOG_BITS);
+
+            r = x87t_round(env,
+                           x87w_mul(wy, x87t_trunc(x87w_mul(wx, ratio),
+                                                   X87T_LOG_BITS)),
+                           &up);
+        } else {
+            X87Wide one = { 1ULL << 63, 0, 0, false };
+
+            r = x87t_ylog2(env, wy, x87w_add(one, wx), &up);
+        }
     }
+    ST1 = r;
+    fpop(env);
+    x87_end(env, x87t_denormal2(x, y), up);
+}
+
+/* The processor's pi: 0xC90FDAA22168C234C * 2^-66. */
+static const X87Wide x87t_p66 = { 0xc90fdaa22168c234ULL,
+                                  0xc000000000000000ULL, 1, false };
+
+/* A multiple k / 4 of the processor's pi, rounded, with the given sign. */
+static floatx80 x87t_pi_quarters(CPUX86State *env, int k, bool neg,
+                                 bool *rounded_up)
+{
+    X87Wide r = x87t_p66;
+
+    if (k == 1) {
+        r.exp -= 2;
+    } else if (k == 2) {
+        r.exp -= 1;
+    } else if (k == 3) {
+        X87Wide q = x87t_p66;
+
+        q.exp -= 2;
+        r = x87w_sub(r, q);
+    }
+    r.neg = neg;
+    return x87t_round(env, r, rounded_up);
 }
 
 void helper_fpatan(CPUX86State *env)
 {
-    double fptemp, fpsrcop;
+    floatx80 x = ST0, y = ST1, r;
+    bool up = false, ny = floatx80_is_neg(y), nx = floatx80_is_neg(x);
 
     if (!x87_replace_st1_and_pop_ok(env)) {
         return;
     }
-    fpsrcop = floatx80_to_double(env, ST1);
-    fptemp = floatx80_to_double(env, ST0);
-    ST1 = double_to_floatx80(env, atan2(fpsrcop, fptemp));
+    x87_begin(env);
+    if (floatx80_invalid_encoding(x) || floatx80_invalid_encoding(y)) {
+        r = x87t_invalid(env);
+    } else if (floatx80_is_any_nan(x) || floatx80_is_any_nan(y)) {
+        r = floatx80_add(x, y, &env->fp_status);
+    } else if (floatx80_is_zero(y)) {
+        r = nx ? x87t_pi_quarters(env, 4, ny, &up) : y;
+    } else if (floatx80_is_zero(x)) {
+        r = x87t_pi_quarters(env, 2, ny, &up);
+    } else if (floatx80_is_infinity(y)) {
+        r = x87t_pi_quarters(env,
+                             floatx80_is_infinity(x) ? (nx ? 3 : 1) : 2,
+                             ny, &up);
+    } else if (floatx80_is_infinity(x)) {
+        r = nx ? x87t_pi_quarters(env, 4, ny, &up)
+               : x87t_signed(floatx80_zero, ny);
+    } else {
+        r = x87t_round(env,
+                       x87w_atan2(x87w_from_floatx80(y), x87w_from_floatx80(x),
+                                  x87t_p66),
+                       &up);
+    }
+    ST1 = r;
     fpop(env);
+    x87_end(env, x87t_denormal2(x, y), up);
+}
+
+/* The common operand cases of FSIN, FCOS, FSINCOS and FPTAN. Returns
+ * X87T_COMPUTE when the caller must compute from x, or another outcome:
+ * a NaN result in *nan, an invalid operand, an out-of-range operand left
+ * in place with C2 set, or zero. */
+enum { X87T_COMPUTE, X87T_NAN, X87T_RANGE, X87T_ZERO, X87T_TINY };
+
+static int x87t_trig_operand(CPUX86State *env, floatx80 a, floatx80 *nan)
+{
+    int e = a.high & 0x7fff;
+
+    env->fpus &= ~FPUS_C2;
+    if (floatx80_invalid_encoding(a) || floatx80_is_infinity(a)) {
+        *nan = x87t_invalid(env);
+        return X87T_NAN;
+    }
+    if (floatx80_is_any_nan(a)) {
+        *nan = x87t_nan(env, a);
+        return X87T_NAN;
+    }
+    if (e >= 0x3fff + 63) {
+        env->fpus |= FPUS_C2;
+        return X87T_RANGE;
+    }
+    if (floatx80_is_zero(a)) {
+        return X87T_ZERO;
+    }
+    if (e < X87T_TRIG_TINY_EXP) {
+        return X87T_TINY;
+    }
+    return X87T_COMPUTE;
+}
+
+/* sin and cos of x through the processor's reduction. */
+static void x87t_sincos(floatx80 a, X87Wide *s, X87Wide *c)
+{
+    X87Wide x = x87w_from_floatx80(a), r, rs, rc;
+    bool neg = x.neg;
+    int q;
+
+    x.neg = false;
+    q = x87w_reduce(x, &r);
+    x87w_sincos_reduced(r, &rs, &rc);
+    switch (q) {
+    case 0: *s = rs; *c = rc; break;
+    case 1: *s = rc; *c = x87w_neg(rs); break;
+    case 2: *s = x87w_neg(rs); *c = x87w_neg(rc); break;
+    default: *s = x87w_neg(rc); *c = rs; break;
+    }
+    if (neg) {
+        *s = x87w_neg(*s);
+    }
+}
+
+void helper_fsin(CPUX86State *env)
+{
+    floatx80 a = ST0, nan;
+    bool up = false;
+    X87Wide s, c;
+
+    if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        return;
+    }
+    x87_begin(env);
+    switch (x87t_trig_operand(env, a, &nan)) {
+    case X87T_NAN:
+        ST0 = nan;
+        break;
+    case X87T_TINY:
+        ST0 = x87t_round(env, x87w_from_floatx80(a), &up);
+        up = false;
+        break;
+    case X87T_COMPUTE:
+        x87t_sincos(a, &s, &c);
+        ST0 = x87t_round(env, s, &up);
+        break;
+    }
+    x87_end(env, x87_denormal(a) && !floatx80_is_any_nan(a), up);
+}
+
+void helper_fcos(CPUX86State *env)
+{
+    floatx80 a = ST0, nan;
+    bool up = false;
+    X87Wide s, c;
+
+    if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        return;
+    }
+    x87_begin(env);
+    switch (x87t_trig_operand(env, a, &nan)) {
+    case X87T_NAN:
+        ST0 = nan;
+        break;
+    case X87T_ZERO:
+        ST0 = floatx80_one;
+        break;
+    case X87T_TINY:
+        ST0 = floatx80_one;
+        float_raise(float_flag_inexact, &env->fp_status);
+        break;
+    case X87T_COMPUTE:
+        x87t_sincos(a, &s, &c);
+        ST0 = x87t_round(env, c, &up);
+        break;
+    }
+    x87_end(env, x87_denormal(a) && !floatx80_is_any_nan(a), up);
+}
+
+/* FSINCOS leaves the cosine in ST0 and the sine in ST1; C1 reports the
+ * cosine's rounding. */
+void helper_fsincos(CPUX86State *env)
+{
+    floatx80 a = ST0, nan, sn = a, cs = a;
+    bool up = false, sup;
+    X87Wide s, c;
+
+    if (!x87_replace_and_push_ok(env)) {
+        return;
+    }
+    x87_begin(env);
+    switch (x87t_trig_operand(env, a, &nan)) {
+    case X87T_RANGE:
+        x87_end(env, false, false);
+        return;
+    case X87T_NAN:
+        sn = cs = nan;
+        break;
+    case X87T_ZERO:
+        cs = floatx80_one;
+        break;
+    case X87T_TINY:
+        sn = x87t_round(env, x87w_from_floatx80(a), &sup);
+        cs = floatx80_one;
+        break;
+    default:
+        x87t_sincos(a, &s, &c);
+        sn = x87t_round(env, s, &sup);
+        cs = x87t_round(env, c, &up);
+        break;
+    }
+    ST0 = sn;
+    x87_push(env, cs);
+    x87_end(env, x87_denormal(a) && !floatx80_is_any_nan(a), up);
+}
+
+/* FPTAN leaves 1 in ST0 and the tangent in ST1. */
+void helper_fptan(CPUX86State *env)
+{
+    floatx80 a = ST0, nan, t = a, one = floatx80_one;
+    bool up = false;
+    X87Wide s, c;
+
+    if (!x87_replace_and_push_ok(env)) {
+        return;
+    }
+    x87_begin(env);
+    switch (x87t_trig_operand(env, a, &nan)) {
+    case X87T_RANGE:
+        x87_end(env, false, false);
+        return;
+    case X87T_NAN:
+        t = one = nan;
+        break;
+    case X87T_ZERO:
+        break;
+    case X87T_TINY:
+        t = x87t_round(env, x87w_from_floatx80(a), &up);
+        up = false;
+        break;
+    default:
+        /* The quotient of the sine and cosine truncated to 67 bits */
+        x87t_sincos(a, &s, &c);
+        t = x87t_round(env,
+                       x87w_div_exact(x87t_trunc(s, X87T_LOG_BITS),
+                                      x87t_trunc(c, X87T_LOG_BITS)),
+                       &up);
+        break;
+    }
+    ST0 = t;
+    x87_push(env, one);
+    x87_end(env, x87_denormal(a) && !floatx80_is_any_nan(a), up);
 }
 
 void helper_fxtract(CPUX86State *env)
@@ -1337,23 +1804,6 @@ void helper_fprem(CPUX86State *env)
     helper_fprem_common(env, true);
 }
 
-void helper_fyl2xp1(CPUX86State *env)
-{
-    double fptemp = floatx80_to_double(env, ST0);
-
-    if (!x87_replace_st1_and_pop_ok(env)) {
-        return;
-    }
-    if ((fptemp + 1.0) > 0.0) {
-        fptemp = log(fptemp + 1.0) / log(2.0); /* log2(ST + 1.0) */
-        fptemp *= floatx80_to_double(env, ST1);
-        ST1 = double_to_floatx80(env, fptemp);
-        fpop(env);
-    } else {
-        env->fpus &= ~0x4700;
-        env->fpus |= 0x400;
-    }
-}
 
 void helper_fsqrt(CPUX86State *env)
 {
@@ -1368,23 +1818,6 @@ void helper_fsqrt(CPUX86State *env)
             env->fp_status.floatx80_rounded_up);
 }
 
-void helper_fsincos(CPUX86State *env)
-{
-    double fptemp = floatx80_to_double(env, ST0);
-
-    if (!x87_replace_and_push_ok(env)) {
-        return;
-    }
-    if ((fptemp > MAXTAN) || (fptemp < -MAXTAN)) {
-        env->fpus |= 0x400;
-    } else {
-        ST0 = double_to_floatx80(env, sin(fptemp));
-        fpush(env);
-        ST0 = double_to_floatx80(env, cos(fptemp));
-        env->fpus &= ~0x400;  /* C2 <-- 0 */
-        /* the above code is for |arg| < 2**63 only */
-    }
-}
 
 void helper_frndint(CPUX86State *env)
 {
@@ -1442,37 +1875,7 @@ void helper_fscale(CPUX86State *env)
     x87_end(env, x87_denormal_operands(a, b), rounded_up);
 }
 
-void helper_fsin(CPUX86State *env)
-{
-    double fptemp = floatx80_to_double(env, ST0);
 
-    if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
-        return;
-    }
-    if ((fptemp > MAXTAN) || (fptemp < -MAXTAN)) {
-        env->fpus |= 0x400;
-    } else {
-        ST0 = double_to_floatx80(env, sin(fptemp));
-        env->fpus &= ~0x400;  /* C2 <-- 0 */
-        /* the above code is for |arg| < 2**53 only */
-    }
-}
-
-void helper_fcos(CPUX86State *env)
-{
-    double fptemp = floatx80_to_double(env, ST0);
-
-    if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
-        return;
-    }
-    if ((fptemp > MAXTAN) || (fptemp < -MAXTAN)) {
-        env->fpus |= 0x400;
-    } else {
-        ST0 = double_to_floatx80(env, cos(fptemp));
-        env->fpus &= ~0x400;  /* C2 <-- 0 */
-        /* the above code is for |arg| < 2**63 only */
-    }
-}
 
 void helper_fxam_ST0(CPUX86State *env)
 {
