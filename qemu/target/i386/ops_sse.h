@@ -2616,27 +2616,16 @@ void glue(helper_mpsadbw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 #define FCMPGTQ(d, s) ((int64_t)d > (int64_t)s ? -1 : 0)
 SSE_HELPER_Q(helper_pcmpgtq, FCMPGTQ)
 
+/* An explicit length is the magnitude of EAX or EDX, or of RAX or RDX
+ * under REX.W or VEX.W, capped at the element count. */
 static inline int pcmp_elen(CPUX86State *env, int reg, uint32_t ctrl)
 {
-    int val;
+    int64_t value = ctrl >> 8 ? (int64_t)env->regs[reg]
+                              : (int32_t)env->regs[reg];
+    uint64_t magnitude = value < 0 ? -(uint64_t)value : (uint64_t)value;
+    uint64_t limit = (ctrl & 1) ? 8 : 16;
 
-    /* Presence of REX.W is indicated by a bit higher than 7 set */
-    if (ctrl >> 8) {
-        val = abs1((int64_t)env->regs[reg]);
-    } else {
-        val = abs1((int32_t)env->regs[reg]);
-    }
-
-    if (ctrl & 1) {
-        if (val > 8) {
-            return 8;
-        }
-    } else {
-        if (val > 16) {
-            return 16;
-        }
-    }
-    return val;
+    return magnitude > limit ? limit : magnitude;
 }
 
 static inline int pcmp_ilen(Reg *r, uint8_t ctrl)
