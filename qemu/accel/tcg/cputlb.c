@@ -2948,6 +2948,16 @@ cpu_store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
 
     oi = make_memop_idx(op, mmu_idx);
     store_helper(env, addr, val, oi, retaddr, op);
+#ifdef TARGET_I386
+    /* A failed load leaves the helper at once, but a failed store returns
+     * to the translated code's stop check, which a C helper does not have:
+     * it would go on with its other stores and the instruction would end
+     * as if it had completed. Leave now; the store has already restored
+     * the faulting instruction's state. */
+    if (unlikely(env->uc->invalid_error != UC_ERR_OK)) {
+        cpu_loop_exit(env_cpu(env));
+    }
+#endif
 }
 
 void cpu_stb_mmuidx_ra(CPUArchState *env, target_ulong addr, uint32_t val,
