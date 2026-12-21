@@ -1226,6 +1226,7 @@ if(UNICORN_HAS_X86)
         test_x86_exception_ack
         test_x86_lock_prefix
         test_x86_mmx_rex
+        test_x86_horizontal_alias
         test_x86_decode_boundaries
         test_x86_enter
         test_x86_enter_faults
