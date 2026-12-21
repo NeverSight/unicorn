@@ -310,6 +310,13 @@ UC_X86_X87_STATE_CASE(RemainderSmallPrecision, 0x007f, 0x403e,
                       "3ffe:c4ec4ec4ec4ec4f0", "4002:d000000000000001", "-",
                       "-", "-", "-", "-", "-", "00 00 00 00 00 00 00 00 00 00",
                       0xd9, 0xf8)
+/* CVTPI2PS switches the x87 unit to MMX only for an MMX register source. */
+UC_X86_X87_STATE_CASE(ConvertIntegersFromMemory, 0x037f, 0x3fff,
+                      0x8000000000000000, 0x4000, 0x8000000000000000,
+                      "01 00 00 00 02 00 00 00 00 00", 0x3000, 0x0fff,
+                      "3fff:8000000000000000", "4000:8000000000000000", "-",
+                      "-", "-", "-", "-", "-", "01 00 00 00 02 00 00 00 00 00",
+                      0x0f, 0x2a, 0x43, 0x30)
 #endif
 #ifdef UC_X86_X87_STATE_TEST
 UC_X86_X87_STATE_TEST(GenericEntry)

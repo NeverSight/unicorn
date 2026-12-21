@@ -6695,12 +6695,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             break;
         case 0x02a: /* cvtpi2ps */
         case 0x12a: /* cvtpi2pd */
-            gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
+            /* Only an MMX register source switches the x87 unit to MMX. */
             if (mod != 3) {
                 gen_lea_modrm(env, s, modrm);
                 op2_offset = offsetof(CPUX86State,mmx_t0);
                 gen_ldq_env_A0(s, op2_offset);
             } else {
+                gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
                 rm = (modrm & 7);
                 op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
             }
