@@ -5786,6 +5786,25 @@ static bool gen_x86_fma(CPUX86State *env, DisasContext *s, int b, int modrm,
     return true;
 }
 
+/* Whether the opcode B with mandatory prefix B1 is a scalar operation,
+ * which ignores VEX.L. For 0F 3A, SUB is the opcode after it. */
+static bool vex_scalar_form(int b, int b1, int sub)
+{
+    switch (b) {
+    case 0x3a: /* vroundss, vroundsd */
+        return b1 == 1 && (sub == 0x0a || sub == 0x0b);
+    case 0x10: case 0x11: case 0x2a: case 0x2c: case 0x2d: case 0x51:
+    case 0x58: case 0x59: case 0x5a: case 0x5c: case 0x5d: case 0x5e:
+    case 0x5f: case 0xc2:
+        return b1 >= 2;
+    case 0x52: case 0x53:
+        return b1 == 2;
+    case 0x2e: case 0x2f:
+        return b1 <= 1;
+    }
+    return false;
+}
+
 static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     target_ulong pc_start, int rex_r)
 {
@@ -6031,6 +6050,12 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     if (is_xmm)
         reg |= rex_r;
     mod = (modrm >> 6) & 3;
+    /* Scalar VEX operations ignore VEX.L: they work on the low element and
+     * zero bits 255:128 of the destination like any 128-bit VEX form. */
+    if ((s->prefix & PREFIX_VEX) && s->vex_l &&
+        vex_scalar_form(b, b1, modrm)) {
+        s->vex_l = 0;
+    }
     /* VEX.L=1 (256-bit, YMM): handled lane-wise by gen_sse_256; anything it
      * does not recognize falls through to #UD. */
     if (s->vex_l != 0) {
