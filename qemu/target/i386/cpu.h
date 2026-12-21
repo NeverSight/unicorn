@@ -2227,6 +2227,7 @@ typedef struct CPUX86State {
     /* emulator internal variables */
     float_status fp_status;
     floatx80 ft0;
+    bool ft0_denormal; /* FT0 was loaded from a denormal m32 or m64 */
 
     float_status mmx_status; /* for 3DNow! float ops */
     float_status sse_status;
