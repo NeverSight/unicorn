@@ -2969,6 +2969,7 @@ static uint64_t evex_scalef_lane(uint64_t src1, uint64_t src2,
      * disabling SoftFloat input flushing prevents a spurious source-two DE. */
     set_flush_inputs_to_zero(false, &base_status);
     set_flush_to_zero((mxcsr & (1U << 15)) != 0, &base_status);
+    set_flush_after_rounding(true, &base_status);
     if (fraction_bits == 52) {
         src1 = float64_val(
             float64_scalbn(make_float64(src1), scale, &base_status));
@@ -3457,15 +3458,11 @@ static int evex_fma_lane_flags(unsigned int variant, int element)
 static uint32_t evex_fma32(float_status *status, uint32_t a, uint32_t b,
                            uint32_t c, int flags)
 {
-    const flag ftz = get_flush_to_zero(status);
     const int old_flags = get_float_exception_flags(status);
     int new_flags;
     uint32_t result;
 
     set_float_exception_flags(0, status);
-    if (ftz) {
-        set_flush_to_zero(false, status);
-    }
     result = float32_muladd(a, b, c, flags, status);
     new_flags = get_float_exception_flags(status);
     if (!get_flush_inputs_to_zero(status) &&
@@ -3477,14 +3474,6 @@ static uint32_t evex_fma32(float_status *status, uint32_t a, uint32_t b,
           (c & UINT32_C(0x007fffff)) != 0))) {
         new_flags |= float_flag_input_denormal;
     }
-    if (ftz && (result & UINT32_C(0x7f800000)) == 0 &&
-        (result & UINT32_C(0x007fffff)) != 0) {
-        result &= UINT32_C(0x80000000);
-        new_flags |= float_flag_output_denormal;
-    }
-    if (ftz) {
-        set_flush_to_zero(true, status);
-    }
     set_float_exception_flags(old_flags | new_flags, status);
     return result;
 }
@@ -3492,15 +3481,11 @@ static uint32_t evex_fma32(float_status *status, uint32_t a, uint32_t b,
 static uint64_t evex_fma64(float_status *status, uint64_t a, uint64_t b,
                            uint64_t c, int flags)
 {
-    const flag ftz = get_flush_to_zero(status);
     const int old_flags = get_float_exception_flags(status);
     int new_flags;
     uint64_t result;
 
     set_float_exception_flags(0, status);
-    if (ftz) {
-        set_flush_to_zero(false, status);
-    }
     result = float64_muladd(a, b, c, flags, status);
     new_flags = get_float_exception_flags(status);
     if (!get_flush_inputs_to_zero(status) &&
@@ -3511,14 +3496,6 @@ static uint64_t evex_fma64(float_status *status, uint64_t a, uint64_t b,
          ((c & UINT64_C(0x7ff0000000000000)) == 0 &&
           (c & UINT64_C(0x000fffffffffffff)) != 0))) {
         new_flags |= float_flag_input_denormal;
-    }
-    if (ftz && (result & UINT64_C(0x7ff0000000000000)) == 0 &&
-        (result & UINT64_C(0x000fffffffffffff)) != 0) {
-        result &= UINT64_C(0x8000000000000000);
-        new_flags |= float_flag_output_denormal;
-    }
-    if (ftz) {
-        set_flush_to_zero(true, status);
     }
     set_float_exception_flags(old_flags | new_flags, status);
     return result;

@@ -2571,6 +2571,7 @@ void update_mxcsr_status(CPUX86State *env)
 
     /* set flush to zero */
     set_flush_to_zero((mxcsr & SSE_FZ) ? 1 : 0, &env->sse_status);
+    set_flush_after_rounding(true, &env->sse_status);
 }
 
 void update_mxcsr_from_sse_status(CPUX86State *env)

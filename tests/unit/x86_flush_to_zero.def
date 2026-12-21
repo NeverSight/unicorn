@@ -1,0 +1,60 @@
+/* Original flush-to-zero regression data, NeverD contributors, 2026-12-21.
+ * Results recorded on both core types of an Intel Core i9-13900H. With
+ * MXCSR.FTZ the processor flushes a result only when it is tiny after
+ * rounding to the destination precision with an unbounded exponent. Each
+ * case lists MXCSR before, the low lane of XMM0, XMM1 and XMM2, the low lane
+ * of XMM0 and MXCSR after, and the instruction bytes. */
+#ifdef UC_X86_FTZ_VALUE
+UC_X86_FTZ_VALUE(Code, 0x1000)
+UC_X86_FTZ_VALUE(PageBytes, 0x1000)
+#endif
+#ifdef UC_X86_FTZ_CASE
+/* mulsd: the product rounds to the smallest normal, so it is not tiny */
+UC_X86_FTZ_CASE(MultiplyRoundsToSmallestNormal, 0x9f80,
+                0x200dd0e500000000, 0x1ff12c07a2857d00, 0x0,
+                0x10000000000000, 0x9fa0,
+                0xf2, 0x0f, 0x59, 0xc1)
+/* mulsd rounding up to the smallest normal */
+UC_X86_FTZ_CASE(MultiplyRoundsUpToSmallestNormal, 0xdf80,
+                0x2003fc9d00000000, 0x1ff99df01834e628, 0x0,
+                0x10000000000000, 0xdfa0,
+                0xf2, 0x0f, 0x59, 0xc1)
+/* mulss rounding up to the smallest normal */
+UC_X86_FTZ_CASE(MultiplySingleRoundsToSmallestNormal, 0xdf80,
+                0x2038aaa8, 0x1fb171af, 0x0,
+                0x800000, 0xdfa0,
+                0xf3, 0x0f, 0x59, 0xc1)
+/* mulss rounding down to minus the smallest normal */
+UC_X86_FTZ_CASE(MultiplySingleRoundsDownToSmallestNormal, 0xbf80,
+                0xa03a95b0, 0x1faf9eb5, 0x0,
+                0x80800000, 0xbfa0,
+                0xf3, 0x0f, 0x59, 0xc1)
+/* vfmadd231sd: tiny at full precision though the subnormal rounds up */
+UC_X86_FTZ_CASE(FusedTinyAfterRounding, 0x9f80,
+                0x1, 0x2006e59b00000000, 0x1ff65c71a71f4f2f,
+                0x0, 0x9fb2,
+                0xc4, 0xe2, 0xf1, 0xb9, 0xc2)
+/* vfmadd231ss: tiny after rounding, flushed */
+UC_X86_FTZ_CASE(FusedSingleTinyAfterRounding, 0xdf80,
+                0x80000008, 0x20341420, 0x1fb5f713,
+                0x0, 0xdfb2,
+                0xc4, 0xe2, 0x71, 0xb9, 0xc2)
+/* vfmsub231sd: tiny after rounding, flushed */
+UC_X86_FTZ_CASE(FusedSubtractTinyAfterRounding, 0xdf80,
+                0x1, 0x20038e9d00000000, 0x1ffa2e059d205a2b,
+                0x0, 0xdfb2,
+                0xc4, 0xe2, 0xf1, 0xbb, 0xc2)
+/* vfnmadd231sd rounding down: flushed to minus zero */
+UC_X86_FTZ_CASE(FusedNegatedTinyRoundingDown, 0xbf80,
+                0x4, 0x200a931300000000, 0x1ff3443ed7255e4a,
+                0x8000000000000000, 0xbfb2,
+                0xc4, 0xe2, 0xf1, 0xbd, 0xc2)
+/* vfnmadd231sd with DAZ: flushed, no DE */
+UC_X86_FTZ_CASE(FusedTinyWithDenormalsAreZero, 0xdfc0,
+                0x3, 0xa00037f100000000, 0x1fff919fe8d6f9de,
+                0x0, 0xdff0,
+                0xc4, 0xe2, 0xf1, 0xbd, 0xc2)
+#endif
+#ifdef UC_X86_FTZ_TEST
+UC_X86_FTZ_TEST(FlushAfterRounding)
+#endif

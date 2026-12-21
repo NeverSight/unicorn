@@ -183,6 +183,12 @@ typedef struct float_status {
     signed char floatx80_rounding_precision;
     /* should denormalised results go to zero and set the inexact flag? */
     flag flush_to_zero;
+    /* With flush_to_zero, flush only results that are tiny after rounding
+     * to the destination precision with an unbounded exponent, as x86
+     * MXCSR.FTZ does, so a result that rounds up to the smallest normal is
+     * kept. Without it, a result below the smallest normal before rounding
+     * is flushed. */
+    flag flush_after_rounding;
     /* should denormalised inputs go to zero and set the input_denormal flag? */
     flag flush_inputs_to_zero;
     flag default_nan_mode;
