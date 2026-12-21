@@ -16124,8 +16124,10 @@ static void test_x86_sse_avx_nan_first_source(void)
          UC_X86_REG_XMM1, hadd_first, all_ones, hadd_first[0], false},
         {"ADDSUBPS", addsubps, sizeof(addsubps), UC_X86_REG_XMM0,
          UC_X86_REG_XMM1, first_qnan, second_qnan, first_qnan[0], false},
+        /* DPPS element 0 adds product 1 to product 0, so the second NaN
+         * wins; recorded on an Intel Core i9-13900H. */
         {"DPPS", dpps, sizeof(dpps), UC_X86_REG_XMM0, UC_X86_REG_XMM1,
-         dpps_first, all_ones, dpps_first[0], false},
+         dpps_first, all_ones, dpps_first[1], false},
         {"MINSS control", minss, sizeof(minss), UC_X86_REG_XMM0,
          UC_X86_REG_XMM1, first_qnan, second_qnan, second_qnan[0], false},
         {"ADDSS signaling", addss, sizeof(addss), UC_X86_REG_XMM0,

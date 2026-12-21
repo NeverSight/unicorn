@@ -2557,7 +2557,7 @@ void glue(helper_dpps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
     float32 product[4] = {
         float32_zero, float32_zero, float32_zero, float32_zero,
     };
-    float32 pair01, pair23, iresult;
+    float32 pair[4];
     int i;
 
     /* Only the selected products read their inputs. A denormal product
@@ -2567,19 +2567,25 @@ void glue(helper_dpps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
             product[i] = FPU_MUL(32, d->ZMM_S(i), s->ZMM_S(i));
         }
     }
-    pair01 = FPU_ADD(32, product[0], product[1]);
-    pair23 = FPU_ADD(32, product[2], product[3]);
-    iresult = FPU_ADD(32, pair01, pair23);
-    d->ZMM_S(0) = (mask & (1 << 0)) ? iresult : float32_zero;
-    d->ZMM_S(1) = (mask & (1 << 1)) ? iresult : float32_zero;
-    d->ZMM_S(2) = (mask & (1 << 2)) ? iresult : float32_zero;
-    d->ZMM_S(3) = (mask & (1 << 3)) ? iresult : float32_zero;
+    /* Each element sums the products in its own order, which decides
+     * the NaN that wins when several products are NaNs. The order is that
+     * of the P-cores; the E-cores of the processor these results come
+     * from pair elements 0 with 1 and 2 with 3 instead. */
+    pair[0] = FPU_ADD(32, product[1], product[0]);
+    pair[1] = FPU_ADD(32, product[0], product[1]);
+    pair[2] = FPU_ADD(32, product[3], product[2]);
+    pair[3] = FPU_ADD(32, product[2], product[3]);
+    for (i = 0; i < 4; i++) {
+        float32 sum = FPU_ADD(32, pair[i], pair[i ^ 2]);
+
+        d->ZMM_S(i) = (mask & (1 << i)) ? sum : float32_zero;
+    }
 }
 
 void glue(helper_dppd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
 {
     float64 product[2] = { float64_zero, float64_zero };
-    float64 iresult;
+    float64 sum0, sum1;
     int i;
 
     for (i = 0; i < 2; i++) {
@@ -2587,9 +2593,11 @@ void glue(helper_dppd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
             product[i] = FPU_MUL(64, d->ZMM_D(i), s->ZMM_D(i));
         }
     }
-    iresult = FPU_ADD(64, product[0], product[1]);
-    d->ZMM_D(0) = (mask & (1 << 0)) ? iresult : float64_zero;
-    d->ZMM_D(1) = (mask & (1 << 1)) ? iresult : float64_zero;
+    /* Each element adds its own product first. */
+    sum0 = FPU_ADD(64, product[0], product[1]);
+    sum1 = FPU_ADD(64, product[1], product[0]);
+    d->ZMM_D(0) = (mask & (1 << 0)) ? sum0 : float64_zero;
+    d->ZMM_D(1) = (mask & (1 << 1)) ? sum1 : float64_zero;
 }
 
 void glue(helper_mpsadbw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
