@@ -6693,15 +6693,23 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         case 0x12c: /* cvttpd2pi */
         case 0x02d: /* cvtps2pi */
         case 0x12d: /* cvtpd2pi */
-            gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
             if (mod != 3) {
                 gen_lea_modrm(env, s, modrm);
                 op2_offset = offsetof(CPUX86State,xmm_t0);
-                gen_ldo_env_A0_legacy_sse(s, op2_offset);
+                if (b1) {
+                    gen_ldo_env_A0_legacy_sse(s, op2_offset);
+                } else {
+                    /* The single-precision forms read an m64, which need
+                     * not be aligned. */
+                    gen_ldq_env_A0(s, op2_offset + offsetof(ZMMReg, ZMM_Q(0)));
+                }
             } else {
                 rm = (modrm & 7) | REX_B(s);
                 op2_offset = offsetof(CPUX86State,xmm_regs[rm]);
             }
+            /* Enter MMX state only once the source has been read: a fault
+             * on it leaves the x87 state as it was. */
+            gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
             op1_offset = offsetof(CPUX86State,fpregs[reg & 7].mmx);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset);
@@ -8152,6 +8160,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     } else if (b == 0x0b) { /* roundsd: scalar m64 source */
                         gen_ldq_env_A0(
                             s, offsetof(CPUX86State, xmm_t0.ZMM_D(0)));
+                    } else if ((b & 0xfc) == 0x60) {
+                        /* PCMPxSTRx operands need not be aligned. */
+                        gen_ldo_env_A0(s, op2_offset);
                     } else {
                         gen_ldo_env_A0_legacy_sse(s, op2_offset);
                     }

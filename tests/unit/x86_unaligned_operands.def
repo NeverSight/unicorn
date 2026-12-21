@@ -1,0 +1,21 @@
+/* Original unaligned-operand regression data, NeverD contributors,
+ * 2026-12-21. Results recorded on an Intel Core i9-13900H. */
+#ifdef UC_X86_UNALIGNED_VALUE
+UC_X86_UNALIGNED_VALUE(Code, 0x1000)
+UC_X86_UNALIGNED_VALUE(Data, 0x2000)
+UC_X86_UNALIGNED_VALUE(PageBytes, 0x1000)
+UC_X86_UNALIGNED_VALUE(Timeout, 1000000)
+/* 1.5 and -2.75 as singles in the last 8 bytes of the data page. */
+UC_X86_UNALIGNED_VALUE(Singles, 0xc03000003fc00000)
+UC_X86_UNALIGNED_VALUE(Truncated, 0xfffffffe00000001)
+UC_X86_UNALIGNED_VALUE(MatchIndex, 1)
+#endif
+#ifdef UC_X86_UNALIGNED_BYTES
+/* cvttps2pi mm0, [rbx] and pcmpistri xmm0, [rbx], 0x0c. */
+UC_X86_UNALIGNED_BYTES(TruncateSingles, 0x0f, 0x2c, 0x03)
+UC_X86_UNALIGNED_BYTES(CompareStrings, 0x66, 0x0f, 0x3a, 0x63, 0x03, 0x0c)
+#endif
+#ifdef UC_X86_UNALIGNED_TEST
+UC_X86_UNALIGNED_TEST(GenericEntry)
+UC_X86_UNALIGNED_TEST(ResidentEntry)
+#endif
