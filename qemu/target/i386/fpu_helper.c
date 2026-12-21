@@ -1205,11 +1205,17 @@ void helper_fxtract(CPUX86State *env)
     x87_end(env, old_flags, denormal, false);
 }
 
+/*
+ * FPREM and FPREM1. The remainder is exact whatever FCW.PC selects. When
+ * the exponents differ by 64 or more, one step reduces the difference D by
+ * a multiple of 32: it divides by ST1 scaled by 2^(D - N) with
+ * N = 32 + D % 32, truncating the quotient, and sets C2 to ask for another.
+ */
 static void helper_fprem_common(CPUX86State *env, bool mod)
 {
     uint64_t quotient;
     CPU_LDoubleU temp0, temp1;
-    int exp0, exp1, expdiff;
+    int exp0, exp1, expdiff, saved_precision;
     uint8_t old_flags;
     bool denormal;
 
@@ -1220,6 +1226,8 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
     }
     old_flags = x87_begin(env);
     denormal = x87_denormal_operands(ST0, ST1);
+    saved_precision = get_floatx80_rounding_precision(&env->fp_status);
+    set_floatx80_rounding_precision(80, &env->fp_status);
 
     temp0.d = ST0;
     temp1.d = ST1;
@@ -1231,6 +1239,7 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
         floatx80_invalid_encoding(ST0) ||
         floatx80_invalid_encoding(ST1)) {
         ST0 = floatx80_modrem(ST0, ST1, mod, &quotient, &env->fp_status);
+        set_floatx80_rounding_precision(saved_precision, &env->fp_status);
         x87_end(env, old_flags, denormal, false);
         env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
         return;
@@ -1246,6 +1255,7 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
 
     if (expdiff < 64) {
         ST0 = floatx80_modrem(ST0, ST1, mod, &quotient, &env->fp_status);
+        set_floatx80_rounding_precision(saved_precision, &env->fp_status);
         x87_end(env, old_flags, denormal, false);
         env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
         /* (C0,C3,C1) <-- (q2,q1,q0) */
@@ -1253,16 +1263,13 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
         env->fpus |= (quotient & 0x2) << (14 - 1);
         env->fpus |= (quotient & 0x1) << (9 - 0);
     } else {
-        /*
-         * Process 63 quotient bits per partial reduction.  x87 permits an
-         * implementation-selected N in [32, 63]; use a deterministic value.
-         */
-        const int n = 63;
+        const int n = 32 + (expdiff & 31);
 
         temp1.d = floatx80_scalbn(temp1.d, expdiff - n,
                                   &env->fp_status);
         ST0 = floatx80_modrem(ST0, temp1.d, true, &quotient,
                              &env->fp_status);
+        set_floatx80_rounding_precision(saved_precision, &env->fp_status);
         x87_end(env, old_flags, denormal, false);
         env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
         env->fpus |= 0x400; /* C2 <-- 1 */

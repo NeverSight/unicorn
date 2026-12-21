@@ -272,6 +272,44 @@ UC_X86_X87_STATE_CASE(EnvironmentWide, 0x037f, 0x3fff, 0x8000000000000000,
                       "3fff:8000000000000000", "4000:8000000000000000", "-",
                       "-", "-", "-", "-", "-", "7f 03 ff ff 00 30 ff ff ff 0f",
                       0x48, 0xd9, 0x73, 0x30, 0xd9, 0x63, 0x30)
+/* FPREM and FPREM1 keep the remainder exact under any FCW.PC and reduce
+ * a larger exponent difference D by 32 + D % 32 per step. */
+UC_X86_X87_STATE_CASE(RemainderPartialSmallPrecision, 0x047f, 0x4034,
+                      0xa21d5957848a1dcc, 0xbfc8, 0xf04f6d87ae1ea49e,
+                      "00 00 00 00 00 00 00 00 00 00", 0x3400, 0x0fff,
+                      "4007:eed95ca407d9ae58", "bfc8:f04f6d87ae1ea49e", "-",
+                      "-", "-", "-", "-", "-", "00 00 00 00 00 00 00 00 00 00",
+                      0xd9, 0xf5)
+UC_X86_X87_STATE_CASE(RemainderPartialLarge, 0x037f, 0x3fda, 0xee0ee82c5eccb6c4,
+                      0xae41, 0xc78a287dd324b7d9,
+                      "00 00 00 00 00 00 00 00 00 00", 0x3400, 0x0fff,
+                      "3fa0:b1f2b0deb1fdd1de", "ae41:c78a287dd324b7d9", "-",
+                      "-", "-", "-", "-", "-", "00 00 00 00 00 00 00 00 00 00",
+                      0xd9, 0xf8)
+UC_X86_X87_STATE_CASE(RemainderPartialDenormal, 0x037f, 0x056d,
+                      0x8e1957bb1c3b5f50, 0x8000, 0x07698a0859bff4be,
+                      "00 00 00 00 00 00 00 00 00 00", 0x3402, 0x8fff,
+                      "053b:a009ed3d08e8ba80", "8000:07698a0859bff4be", "-",
+                      "-", "-", "-", "-", "-", "00 00 00 00 00 00 00 00 00 00",
+                      0xd9, 0xf8)
+UC_X86_X87_STATE_CASE(RemainderPartialNearest, 0x0c7f, 0x5a5e,
+                      0xc6e27acdbb7d50c7, 0x453a, 0xf74ef584b6307e37,
+                      "00 00 00 00 00 00 00 00 00 00", 0x3400, 0x0fff,
+                      "5a39:c02f3dab345f7826", "453a:f74ef584b6307e37", "-",
+                      "-", "-", "-", "-", "-", "00 00 00 00 00 00 00 00 00 00",
+                      0xd9, 0xf5)
+UC_X86_X87_STATE_CASE(RemainderComplete, 0x037f, 0x4005, 0xc800000000000000,
+                      0x4000, 0xe000000000000000,
+                      "00 00 00 00 00 00 00 00 00 00", 0x3100, 0x0fff,
+                      "4000:8000000000000000", "4000:e000000000000000", "-",
+                      "-", "-", "-", "-", "-", "00 00 00 00 00 00 00 00 00 00",
+                      0xd9, 0xf8)
+UC_X86_X87_STATE_CASE(RemainderSmallPrecision, 0x007f, 0x403e,
+                      0xffffffffffffffff, 0x4002, 0xd000000000000001,
+                      "00 00 00 00 00 00 00 00 00 00", 0x3200, 0x0fff,
+                      "3ffe:c4ec4ec4ec4ec4f0", "4002:d000000000000001", "-",
+                      "-", "-", "-", "-", "-", "00 00 00 00 00 00 00 00 00 00",
+                      0xd9, 0xf8)
 #endif
 #ifdef UC_X86_X87_STATE_TEST
 UC_X86_X87_STATE_TEST(GenericEntry)
