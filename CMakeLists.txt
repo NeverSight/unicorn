@@ -1245,6 +1245,7 @@ if(UNICORN_HAS_X86)
         test_x86_canonical_addresses
         test_x86_noncanonical_branch
         test_x86_denormal_operands
+        test_x86_initial_fpu_state
         test_x86_decode_boundaries
         test_x86_enter
         test_x86_enter_faults
