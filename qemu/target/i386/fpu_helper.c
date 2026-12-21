@@ -1483,14 +1483,16 @@ static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
     }
 
     if (data32) {
-        /* 32 bit */
-        cpu_stl_data_ra(env, ptr, env->fpuc, retaddr);
-        cpu_stl_data_ra(env, ptr + 4, fpus, retaddr);
-        cpu_stl_data_ra(env, ptr + 8, fptag, retaddr);
+        /* 32 bit; the reserved upper halves of the control, status, tag
+         * and data selector words are stored as ones. */
+        cpu_stl_data_ra(env, ptr, 0xffff0000 | env->fpuc, retaddr);
+        cpu_stl_data_ra(env, ptr + 4, 0xffff0000 | fpus, retaddr);
+        cpu_stl_data_ra(env, ptr + 8, 0xffff0000 | fptag, retaddr);
         cpu_stl_data_ra(env, ptr + 12, env->fpip, retaddr); /* fpip */
         cpu_stl_data_ra(env, ptr + 16, env->fpcs, retaddr); /* fpcs */
         cpu_stl_data_ra(env, ptr + 20, env->fpdp, retaddr); /* fpoo */
-        cpu_stl_data_ra(env, ptr + 24, env->fpds, retaddr); /* fpos */
+        cpu_stl_data_ra(env, ptr + 24, 0xffff0000 | env->fpds,
+                        retaddr); /* fpos */
     } else {
         /* 16 bit */
         cpu_stw_data_ra(env, ptr, env->fpuc, retaddr);
