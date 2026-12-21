@@ -1,0 +1,23 @@
+/* Original x87 control-load regression data, NeverD contributors,
+ * 2026-12-21. Results recorded on an Intel Core i9-13900H. */
+#ifdef UC_X86_FPU_VALUE
+UC_X86_FPU_VALUE(Code, 0x1000)
+UC_X86_FPU_VALUE(Data, 0x2000)
+UC_X86_FPU_VALUE(PageBytes, 0x1000)
+UC_X86_FPU_VALUE(Timeout, 1000000)
+#endif
+#ifdef UC_X86_FPU_CONTROL
+/* Control word stored in memory, control word after FLDCW [rbx]. */
+UC_X86_FPU_CONTROL(ReservedHighBits, 0x42b7, 0x0277)
+UC_X86_FPU_CONTROL(InfinityControlKept, 0x90d3, 0x1053)
+#endif
+#ifdef UC_X86_FPU_ENVIRONMENT
+/* Control and status words in a 32-bit FLDENV image, status afterwards:
+ * the error summary and busy bits follow the unmasked exceptions. */
+UC_X86_FPU_ENVIRONMENT(MaskedSummaryCleared, 0x037f, 0x8881, 0x0801)
+UC_X86_FPU_ENVIRONMENT(UnmaskedSummarySet, 0x037e, 0x0001, 0x8081)
+#endif
+#ifdef UC_X86_FPU_TEST
+UC_X86_FPU_TEST(GenericEntry)
+UC_X86_FPU_TEST(ResidentEntry)
+#endif
