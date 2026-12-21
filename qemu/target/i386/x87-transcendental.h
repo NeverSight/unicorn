@@ -805,12 +805,6 @@ static X87Wide x87w_expm1(X87Wide y)
     return x87w_add(r, x87w_mul(x87w_from_fix(x87f_exp_table[k + 22].exp), t));
 }
 
-/* 2^x - 1 for |x| <= 1. */
-static X87Wide x87w_f2xm1(X87Wide x)
-{
-    return x87w_expm1(x87w_mul(x, x87w_ln2));
-}
-
 /* log2(1 + f) for |f| <= 2^-7: f is exact, so a tiny f keeps its
  * relative precision; the series needs it only as a fraction. */
 static X87Wide x87w_log2_small(X87Wide f)

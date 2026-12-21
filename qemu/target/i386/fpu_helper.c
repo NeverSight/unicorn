@@ -1145,9 +1145,10 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
  *   results, against 86% for correct rounding. FYL2XP1 does the same with
  *   log2(1 + x) outside the range the SDM defines, and within it takes x
  *   times log2(1 + x) / x, each truncated to 67 bits (86%, against 74%).
- * - F2XM1's internal value lies 0.09 units in the last place below the
- *   exact one on average; rounding from there reproduces 92% of its
- *   results, against 81% for correct rounding.
+ * - F2XM1 below 1/4 in magnitude takes e^y - 1 with y = x * ln 2, ln 2
+ *   and the product each truncated to 67 bits, which reproduces all of
+ *   its results below 1/8 and 93% up to 1/4. From 1/4 it rounds
+ *   correctly on 95%. Together: 99%, against 81% for correct rounding.
  * - FYL2XP1 of a denormal x is y times x * log2(e) truncated to 67 bits,
  *   with log2(e) rounded to 67 bits.
  * - FPATAN takes the arctangent of the smaller operand over the larger,
@@ -1162,27 +1163,15 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
  */
 /* The processor's intermediate results carry 67 significant bits. */
 #define X87T_LOG_BITS 67
-#define X87T_BIAS_F2XM1 0x170a3d70a3d70a3eULL /* 0.09 */
+/* ln 2 truncated to 67 bits */
+static const X87Wide x87t_ln2_67 = { 0xb17217f7d1cf79abULL,
+                                     0xc000000000000000ULL, -1, false };
 
 /* Truncates an unrounded value to its leading bits (64 to 128). */
 static X87Wide x87t_trunc(X87Wide r, int bits)
 {
     r.lo &= ~((1ULL << (128 - bits)) - 1);
     return r;
-}
-
-/* Moves an unrounded magnitude down by bias / 2^64 units in the last place
- * of the 64-bit significand. */
-static X87Wide x87t_bias(X87Wide r, uint64_t bias)
-{
-    if (x87w_is_zero(r) || !bias) {
-        return r;
-    }
-    if (r.lo < bias) {
-        r.hi--;
-    }
-    r.lo -= bias;
-    return x87w_normalize(r);
 }
 
 /* Rounds a computed result by FCW.RC with PE always reported, and UE for a
@@ -1304,10 +1293,15 @@ void helper_f2xm1(CPUX86State *env)
                                      : floatx80_one;
             float_raise(float_flag_inexact, &env->fp_status);
         } else {
-            ST0 = x87t_round(env,
-                             x87t_bias(x87w_f2xm1(x87w_from_floatx80(a)),
-                                       X87T_BIAS_F2XM1),
-                             &up);
+            X87Wide x = x87w_from_floatx80(a), y;
+
+            if (e < 0x3ffd) {
+                /* below 1/4 in magnitude */
+                y = x87t_trunc(x87w_mul(x, x87t_ln2_67), X87T_LOG_BITS);
+            } else {
+                y = x87w_mul(x, x87w_ln2);
+            }
+            ST0 = x87t_round(env, x87w_expm1(y), &up);
         }
     }
     x87_end(env, x87_denormal(a) && !floatx80_is_any_nan(a), up);
