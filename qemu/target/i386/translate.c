@@ -19803,9 +19803,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
                 switch(op) {
                 case 0x08: /* fld sti */
-                    gen_helper_fpush(tcg_ctx, tcg_ctx->cpu_env);
-                    gen_helper_fmov_ST0_STN(tcg_ctx, tcg_ctx->cpu_env,
-                                            tcg_const_i32(tcg_ctx, (opreg + 1) & 7));
+                    gen_helper_fld_ST0_STN(tcg_ctx, tcg_ctx->cpu_env,
+                                           tcg_const_i32(tcg_ctx, opreg));
                     break;
                 case 0x09: /* fxchg sti */
                 case 0x29: /* fxchg4 sti, undocumented op */
@@ -19846,31 +19845,24 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     {
                         switch(rm) {
                         case 0:
-                            gen_helper_fpush(tcg_ctx, tcg_ctx->cpu_env);
                             gen_helper_fld1_ST0(tcg_ctx, tcg_ctx->cpu_env);
                             break;
                         case 1:
-                            gen_helper_fpush(tcg_ctx, tcg_ctx->cpu_env);
                             gen_helper_fldl2t_ST0(tcg_ctx, tcg_ctx->cpu_env);
                             break;
                         case 2:
-                            gen_helper_fpush(tcg_ctx, tcg_ctx->cpu_env);
                             gen_helper_fldl2e_ST0(tcg_ctx, tcg_ctx->cpu_env);
                             break;
                         case 3:
-                            gen_helper_fpush(tcg_ctx, tcg_ctx->cpu_env);
                             gen_helper_fldpi_ST0(tcg_ctx, tcg_ctx->cpu_env);
                             break;
                         case 4:
-                            gen_helper_fpush(tcg_ctx, tcg_ctx->cpu_env);
                             gen_helper_fldlg2_ST0(tcg_ctx, tcg_ctx->cpu_env);
                             break;
                         case 5:
-                            gen_helper_fpush(tcg_ctx, tcg_ctx->cpu_env);
                             gen_helper_fldln2_ST0(tcg_ctx, tcg_ctx->cpu_env);
                             break;
                         case 6:
-                            gen_helper_fpush(tcg_ctx, tcg_ctx->cpu_env);
                             gen_helper_fldz_ST0(tcg_ctx, tcg_ctx->cpu_env);
                             break;
                         default:
@@ -20109,7 +20101,6 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 case 0x1b:
                     {
                         int op1;
-                        TCGLabel *l1;
                         static const uint8_t fcmov_cc[8] = {
                             (JCC_B << 1),
                             (JCC_Z << 1),
@@ -20120,11 +20111,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         if (!(s->cpuid_features & CPUID_CMOV)) {
                             goto illegal_op;
                         }
-                        op1 = fcmov_cc[op & 3] | (((op >> 3) & 1) ^ 1);
-                        l1 = gen_new_label(tcg_ctx);
-                        gen_jcc1_noeob(s, op1, l1);
-                        gen_helper_fmov_ST0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
-                        gen_set_label(tcg_ctx, l1);
+                        /* The helper checks both registers for a stack
+                         * fault whether or not the condition holds. */
+                        op1 = fcmov_cc[op & 3] | ((op >> 3) & 1);
+                        gen_setcc1(s, op1, s->T0);
+                        tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
+                        gen_helper_fcmov_ST0_STN(tcg_ctx, tcg_ctx->cpu_env,
+                                                 tcg_const_i32(tcg_ctx, opreg),
+                                                 s->tmp2_i32);
                     }
                     break;
                 default:
