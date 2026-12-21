@@ -2419,10 +2419,28 @@ void glue(helper_phminposuw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
     d->Q(1) = 0;
 }
 
+#ifndef SSE_ROUND_SUPPRESS_INEXACT
+#define SSE_ROUND_SUPPRESS_INEXACT
+/* Bit 3 of a ROUND* immediate suppresses the precision exception the
+ * instruction would raise. An inexact flag set before it stays set. */
+static inline void sse_round_suppress_inexact(CPUX86State *env, uint32_t mode,
+                                              int prior_flags)
+{
+    if (mode & (1 << 3)) {
+        int flags = get_float_exception_flags(&env->sse_status);
+
+        set_float_exception_flags((flags & ~float_flag_inexact) |
+                                      (prior_flags & float_flag_inexact),
+                                  &env->sse_status);
+    }
+}
+#endif
+
 void glue(helper_roundps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
                                   uint32_t mode)
 {
     signed char prev_rounding_mode;
+    int prior_flags = get_float_exception_flags(&env->sse_status);
 
     prev_rounding_mode = env->sse_status.float_rounding_mode;
     if (!(mode & (1 << 2))) {
@@ -2447,13 +2465,7 @@ void glue(helper_roundps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
     d->ZMM_S(2) = float32_round_to_int(s->ZMM_S(2), &env->sse_status);
     d->ZMM_S(3) = float32_round_to_int(s->ZMM_S(3), &env->sse_status);
 
-#if 0 /* TODO */
-    if (mode & (1 << 3)) {
-        set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
-                                  ~float_flag_inexact,
-                                  &env->sse_status);
-    }
-#endif
+    sse_round_suppress_inexact(env, mode, prior_flags);
     env->sse_status.float_rounding_mode = prev_rounding_mode;
 }
 
@@ -2461,6 +2473,7 @@ void glue(helper_roundpd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
                                   uint32_t mode)
 {
     signed char prev_rounding_mode;
+    int prior_flags = get_float_exception_flags(&env->sse_status);
 
     prev_rounding_mode = env->sse_status.float_rounding_mode;
     if (!(mode & (1 << 2))) {
@@ -2483,13 +2496,7 @@ void glue(helper_roundpd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
     d->ZMM_D(0) = float64_round_to_int(s->ZMM_D(0), &env->sse_status);
     d->ZMM_D(1) = float64_round_to_int(s->ZMM_D(1), &env->sse_status);
 
-#if 0 /* TODO */
-    if (mode & (1 << 3)) {
-        set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
-                                  ~float_flag_inexact,
-                                  &env->sse_status);
-    }
-#endif
+    sse_round_suppress_inexact(env, mode, prior_flags);
     env->sse_status.float_rounding_mode = prev_rounding_mode;
 }
 
@@ -2497,6 +2504,7 @@ void glue(helper_roundss, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
                                   uint32_t mode)
 {
     signed char prev_rounding_mode;
+    int prior_flags = get_float_exception_flags(&env->sse_status);
 
     prev_rounding_mode = env->sse_status.float_rounding_mode;
     if (!(mode & (1 << 2))) {
@@ -2518,13 +2526,7 @@ void glue(helper_roundss, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 
     d->ZMM_S(0) = float32_round_to_int(s->ZMM_S(0), &env->sse_status);
 
-#if 0 /* TODO */
-    if (mode & (1 << 3)) {
-        set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
-                                  ~float_flag_inexact,
-                                  &env->sse_status);
-    }
-#endif
+    sse_round_suppress_inexact(env, mode, prior_flags);
     env->sse_status.float_rounding_mode = prev_rounding_mode;
 }
 
@@ -2532,6 +2534,7 @@ void glue(helper_roundsd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
                                   uint32_t mode)
 {
     signed char prev_rounding_mode;
+    int prior_flags = get_float_exception_flags(&env->sse_status);
 
     prev_rounding_mode = env->sse_status.float_rounding_mode;
     if (!(mode & (1 << 2))) {
@@ -2553,13 +2556,7 @@ void glue(helper_roundsd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 
     d->ZMM_D(0) = float64_round_to_int(s->ZMM_D(0), &env->sse_status);
 
-#if 0 /* TODO */
-    if (mode & (1 << 3)) {
-        set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
-                                  ~float_flag_inexact,
-                                  &env->sse_status);
-    }
-#endif
+    sse_round_suppress_inexact(env, mode, prior_flags);
     env->sse_status.float_rounding_mode = prev_rounding_mode;
 }
 
