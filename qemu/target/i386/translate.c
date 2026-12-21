@@ -1450,14 +1450,42 @@ static inline void gen_outs(DisasContext *s, MemOp ot)
     }
 }
 
+/*
+ * In 64-bit mode a REP string instruction with 32-bit addresses
+ * zero-extends RCX as it starts, before it checks the count or touches
+ * memory, so even with ECX zero or a fault on the first element. REP MOVS
+ * and REP STOS, the fast string forms, also zero-extend the pointers they
+ * use; the others leave them until they update them. INS and OUTS, which
+ * cannot be recorded from user mode, follow the other forms.
+ */
+static void gen_rep_a32_start(DisasContext *s, bool rsi, bool rdi)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (!CODE64(s) || s->aflag != MO_32) {
+        return;
+    }
+    tcg_gen_ext32u_tl(tcg_ctx, tcg_ctx->cpu_regs[R_ECX],
+                      tcg_ctx->cpu_regs[R_ECX]);
+    if (rsi) {
+        tcg_gen_ext32u_tl(tcg_ctx, tcg_ctx->cpu_regs[R_ESI],
+                          tcg_ctx->cpu_regs[R_ESI]);
+    }
+    if (rdi) {
+        tcg_gen_ext32u_tl(tcg_ctx, tcg_ctx->cpu_regs[R_EDI],
+                          tcg_ctx->cpu_regs[R_EDI]);
+    }
+}
+
 /* same method as Valgrind : we generate jumps to current or next
    instruction */
-#define GEN_REPZ(op)                                                          \
+#define GEN_REPZ(op, rsi, rdi)                                                \
 static inline void gen_repz_ ## op(DisasContext *s, MemOp ot,              \
                                  target_ulong cur_eip, target_ulong next_eip) \
 {                                                                             \
     TCGLabel *l2;                                                             \
     gen_update_cc_op(s);                                                      \
+    gen_rep_a32_start(s, rsi, rdi);                                           \
     l2 = gen_jz_ecx_string(s, next_eip);                                      \
     gen_ ## op(s, ot);                                                        \
     gen_op_add_reg_im(s, s->aflag, R_ECX, -1);                                \
@@ -1468,11 +1496,11 @@ static inline void gen_repz_ ## op(DisasContext *s, MemOp ot,              \
     gen_jmp(s, cur_eip);                                                      \
 }
 
-GEN_REPZ(movs)
-GEN_REPZ(stos)
-GEN_REPZ(lods)
-GEN_REPZ(ins)
-GEN_REPZ(outs)
+GEN_REPZ(movs, true, true)
+GEN_REPZ(stos, false, true)
+GEN_REPZ(lods, false, false)
+GEN_REPZ(ins, false, false)
+GEN_REPZ(outs, false, false)
 
 /*
  * REPE and REPNE CMPS and SCAS. The processor commits the flags only when
@@ -1490,6 +1518,7 @@ static void gen_repz_compare(DisasContext *s, MemOp ot, target_ulong cur_eip,
     TCGLabel *done, *ended;
 
     gen_update_cc_op(s);
+    gen_rep_a32_start(s, false, false);
     /* done leaves for the next instruction */
     done = gen_jz_ecx_string(s, next_eip);
     ended = gen_new_label(tcg_ctx);

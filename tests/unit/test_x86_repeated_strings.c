@@ -1,11 +1,11 @@
 /* Original repeated string regression, NeverD contributors, 2026-12-21.
  * Licensed under the same terms as the Unicorn unit tests. The behaviour
  * was recorded on both core types of an Intel Core i9-13900H by single
- * stepping the instructions with TF. */
+ * stepping the instructions with TF and by faulting them. */
 #include "unicorn_test.h"
 #include <string.h>
 
-static const uint64_t Code = 0x1000, Data = 0x10000;
+static const uint64_t Code = 0x1000, Data = 0x10000, Missing = 0x40000;
 
 static uc_engine *open_with(const uint8_t *Bytes, size_t Size)
 {
@@ -113,5 +113,98 @@ static void CompareFlagsBetweenIterations(void)
     TEST_CASE(NULL);
 }
 
+/* With 32-bit addresses in 64-bit mode a REP string instruction
+ * zero-extends RCX as it starts, even with ECX zero or a fault on the first
+ * element; REP MOVS and REP STOS also zero-extend the pointers they use.
+ * REP LODS is left out: the efficiency cores keep RCX for it. */
+static void AddressSize32Registers(void)
+{
+    static const struct {
+        const char *Name;
+        uint8_t Bytes[4];
+        size_t Size;
+        uint32_t Ecx;
+        uint64_t Esi, Edi;
+        bool Faults;
+        bool ClearsRsi, ClearsRdi;
+    } Cases[] = {
+        {"MoveNone",
+         {0x67, 0xf3, 0xa4},
+         3,
+         0,
+         Data,
+         Data + 0x100,
+         false,
+         true,
+         true},
+        {"MoveFault",
+         {0x67, 0xf3, 0xa4},
+         3,
+         2,
+         Missing,
+         Data,
+         true,
+         true,
+         true},
+        {"StoreNone", {0x67, 0xf3, 0xaa}, 3, 0, Data, Data, false, false, true},
+        {"StoreFault",
+         {0x67, 0xf3, 0xaa},
+         3,
+         2,
+         Data,
+         Missing,
+         true,
+         false,
+         true},
+        {"ScanNone", {0x67, 0xf2, 0xae}, 3, 0, Data, Data, false, false, false},
+        {"ScanFault",
+         {0x67, 0xf2, 0xae},
+         3,
+         2,
+         Data,
+         Missing,
+         true,
+         false,
+         false},
+        {"CompareFault",
+         {0x67, 0xf3, 0xa6},
+         3,
+         2,
+         Missing,
+         Data,
+         true,
+         false,
+         false},
+    };
+
+    for (size_t I = 0; I < sizeof(Cases) / sizeof(Cases[0]); ++I) {
+        uint64_t Rcx = 0xaaaaaaaa00000000ULL | Cases[I].Ecx;
+        uint64_t Rsi = 0xbbbbbbbb00000000ULL | Cases[I].Esi;
+        uint64_t Rdi = 0xcccccccc00000000ULL | Cases[I].Edi;
+        uc_engine *UC;
+        uc_err Err;
+
+        TEST_CASE(Cases[I].Name);
+        UC = open_with(Cases[I].Bytes, Cases[I].Size);
+        OK(uc_reg_write(UC, UC_X86_REG_RCX, &Rcx));
+        OK(uc_reg_write(UC, UC_X86_REG_RSI, &Rsi));
+        OK(uc_reg_write(UC, UC_X86_REG_RDI, &Rdi));
+        Err = uc_emu_start(UC, Code, Code + Cases[I].Size, 0, 0);
+        TEST_CHECK((Err != UC_ERR_OK) == Cases[I].Faults);
+        TEST_MSG("%s", uc_strerror(Err));
+        OK(uc_reg_read(UC, UC_X86_REG_RCX, &Rcx));
+        OK(uc_reg_read(UC, UC_X86_REG_RSI, &Rsi));
+        OK(uc_reg_read(UC, UC_X86_REG_RDI, &Rdi));
+        TEST_CHECK(Rcx >> 32 == 0);
+        TEST_CHECK((Rsi >> 32 == 0) == Cases[I].ClearsRsi);
+        TEST_CHECK((Rdi >> 32 == 0) == Cases[I].ClearsRdi);
+        TEST_MSG("rcx %016llx rsi %016llx rdi %016llx", (unsigned long long)Rcx,
+                 (unsigned long long)Rsi, (unsigned long long)Rdi);
+        OK(uc_close(UC));
+    }
+    TEST_CASE(NULL);
+}
+
 TEST_LIST = {{"CompareFlagsBetweenIterations", CompareFlagsBetweenIterations},
+             {"AddressSize32Registers", AddressSize32Registers},
              {NULL, NULL}};
