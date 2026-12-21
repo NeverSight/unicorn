@@ -163,6 +163,9 @@ typedef struct DisasContext {
     int vex_w;  /* VEX.W encoding bit (independent of operand size) */
     int vex_v;  /* vex vvvv register, without 1's complement.  */
     int vex_map; /* VEX opcode map; 0 without VEX */
+    TCGOp *insn_ops;      /* last op before the instruction's own */
+    CCOp insn_cc_op;      /* cc_op and cc_op_dirty when it began */
+    bool insn_cc_op_dirty;
     int ss32;   /* 32 bit stack segment */
     CCOp cc_op;  /* current CC operation */
     bool cc_op_dirty;
@@ -1537,8 +1540,22 @@ static void gen_exception(DisasContext *s, int trapno, target_ulong cur_eip)
 
 /* Generate #UD for the current instruction.  The assumption here is that
    the instruction is known, but it isn't allowed in the current cpu mode.  */
+/* An invalid instruction changes nothing, but the decoder emits some of
+ * an instruction's effects, such as entering MMX state, before it finds
+ * the encoding invalid. Drop them, and the flags bookkeeping they changed,
+ * before raising #UD. */
 static void gen_illegal_opcode(DisasContext *s)
 {
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGOp *op;
+
+    if (s->insn_ops) {
+        while ((op = tcg_last_op(tcg_ctx)) != s->insn_ops) {
+            tcg_op_remove(tcg_ctx, op);
+        }
+        s->cc_op = s->insn_cc_op;
+        s->cc_op_dirty = s->insn_cc_op_dirty;
+    }
     gen_exception(s, EXCP06_ILLOP, s->pc_start - s->cs_base);
 }
 
@@ -17840,6 +17857,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         set_cc_op(s, CC_OP_DYNAMIC);
     }
 
+    /* Where the instruction's own ops begin, for gen_illegal_opcode. */
+    s->insn_ops = tcg_last_op(tcg_ctx);
+    s->insn_cc_op = s->cc_op;
+    s->insn_cc_op_dirty = s->cc_op_dirty;
     s->override = -1;
 
 #ifdef TARGET_X86_64
@@ -22483,6 +22504,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->iopl = (flags >> IOPL_SHIFT) & 3;
     dc->tf = (flags >> TF_SHIFT) & 1;
     dc->cc_op = CC_OP_DYNAMIC;
+    dc->insn_ops = NULL;
     dc->cc_op_dirty = false;
     dc->cs_base = cs_base;
     dc->popl_esp_hack = 0;

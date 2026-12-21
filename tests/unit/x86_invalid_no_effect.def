@@ -1,0 +1,19 @@
+/* Original invalid-instruction regression data, NeverD contributors,
+ * 2026-12-21. On an Intel Core i9-13900H each instruction below raises
+ * #UD and leaves the x87 tag word and stack top as they were. */
+#ifdef UC_X86_INVALID_VALUE
+UC_X86_INVALID_VALUE(Code, 0x1000)
+UC_X86_INVALID_VALUE(PageBytes, 0x1000)
+UC_X86_INVALID_VALUE(Timeout, 1000000)
+UC_X86_INVALID_VALUE(AllEmpty, 0xffff)
+UC_X86_INVALID_VALUE(TopSeven, 0x3800)
+#endif
+#ifdef UC_X86_INVALID_CASE
+/* pfadd mm0, mm1 (3DNow!), and psrlw mm0, 1 with ModRM.reg 1. */
+UC_X86_INVALID_CASE(ThreeDNow, 0x0f, 0x0f, 0xc1, 0x9e)
+UC_X86_INVALID_CASE(ShiftGroupOne, 0x0f, 0x71, 0xc8, 0x01)
+#endif
+#ifdef UC_X86_INVALID_TEST
+UC_X86_INVALID_TEST(GenericEntry)
+UC_X86_INVALID_TEST(ResidentEntry)
+#endif
