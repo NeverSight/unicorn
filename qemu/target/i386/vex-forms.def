@@ -354,10 +354,10 @@ X86_VEX_FORMS(3, 0xf0, 3, 0x00cc)
 #ifdef X86_VEX_NO_FORMS
 /* Opcodes with no VEX form on any processor that the legacy SSE and MMX
  * tables would otherwise run under VEX: the MMX conversions, SSE4a EXTRQ
- * and INSERTQ, MOVDQ2Q and MOVQ2DQ, the SSE4.1 variable blends, an
- * unprefixed 0F 38 0E, MOVBE and CRC32 at 0F 38 F0 and F1, and the
- * prefixed forms of 0F 38 F3 and 0F 38 F6 other than MULX. The processor
- * rejects each in every form. */
+ * and INSERTQ, the prefixed 0F AE group, MOVDQ2Q and MOVQ2DQ, the SSE4.1
+ * variable blends, an unprefixed 0F 38 0E, MOVBE and CRC32 at 0F 38 F0
+ * and F1, and the prefixed forms of 0F 38 F3 and 0F 38 F6 other than
+ * MULX. The processor rejects each in every form. */
 X86_VEX_NO_FORMS(1, 0x2a, 0)
 X86_VEX_NO_FORMS(1, 0x2a, 1)
 X86_VEX_NO_FORMS(1, 0x2b, 2)
@@ -370,6 +370,9 @@ X86_VEX_NO_FORMS(1, 0x78, 1)
 X86_VEX_NO_FORMS(1, 0x78, 3)
 X86_VEX_NO_FORMS(1, 0x79, 1)
 X86_VEX_NO_FORMS(1, 0x79, 3)
+X86_VEX_NO_FORMS(1, 0xae, 1)
+X86_VEX_NO_FORMS(1, 0xae, 2)
+X86_VEX_NO_FORMS(1, 0xae, 3)
 X86_VEX_NO_FORMS(1, 0xd6, 2)
 X86_VEX_NO_FORMS(1, 0xd6, 3)
 X86_VEX_NO_FORMS(2, 0x0e, 0)

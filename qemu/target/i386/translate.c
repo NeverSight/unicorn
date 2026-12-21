@@ -9011,7 +9011,7 @@ static bool vex_opcode_uses_vector_decoder(int b)
            (b >= 0x138 && b <= 0x13a) ||
            (b >= 0x150 && b <= 0x179) ||
            (b >= 0x17c && b <= 0x17f) || b == 0x1c2 || b == 0x1c4 ||
-           b == 0x1c5 || b == 0x1c6 ||
+           b == 0x1c5 || b == 0x1c6 || b == 0x1ae ||
            (b >= 0x1d0 && b <= 0x1fe);
 }
 
@@ -21936,6 +21936,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         break;
     case 0x1ae:
         modrm = x86_ldub_code(env, s);
+        /* VEX encodes only VLDMXCSR and VSTMXCSR here; vex-forms.def
+         * limits the forms to those two. */
+        if ((prefixes & PREFIX_VEX) && !x86_avx_enabled(s)) {
+            goto illegal_op;
+        }
         switch (modrm) {
         CASE_MODRM_MEM_OP(0): /* fxsave */
             if (!(s->cpuid_features & CPUID_FXSR)

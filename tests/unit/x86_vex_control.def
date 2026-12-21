@@ -1,0 +1,21 @@
+/* Original VEX MXCSR regression data, NeverD contributors, 2026-12-21.
+ * Results recorded on an Intel Core i9-13900H. */
+#ifdef UC_X86_CONTROL_VALUE
+UC_X86_CONTROL_VALUE(Code, 0x1000)
+UC_X86_CONTROL_VALUE(Data, 0x2000)
+UC_X86_CONTROL_VALUE(PageBytes, 0x1000)
+UC_X86_CONTROL_VALUE(Timeout, 1000000)
+UC_X86_CONTROL_VALUE(Loaded, 0x7f80)
+UC_X86_CONTROL_VALUE(StoreOffset, 0x10)
+#endif
+#ifdef UC_X86_CONTROL_BYTES
+/* vldmxcsr [rbx]; vstmxcsr [rbx + 0x10]. */
+UC_X86_CONTROL_BYTES(LoadStore, 0xc5, 0xf8, 0xae, 0x13, 0xc5, 0xf8, 0xae,
+                     0x5b, 0x10)
+/* VEX.F3.0F AE /0 has no instruction; legacy F3 0F AE /0 is RDFSBASE. */
+UC_X86_CONTROL_BYTES(PrefixedGroup, 0xc5, 0xfa, 0xae, 0xc0)
+#endif
+#ifdef UC_X86_CONTROL_TEST
+UC_X86_CONTROL_TEST(GenericEntry)
+UC_X86_CONTROL_TEST(ResidentEntry)
+#endif
