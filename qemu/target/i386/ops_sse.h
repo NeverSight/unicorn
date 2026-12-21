@@ -981,6 +981,8 @@ static inline float32 x86_fma32(CPUX86State *env, float32 a, float32 b,
     result = float32_muladd(a, b, c, flags, status);
     new_flags = get_float_exception_flags(status);
     if (!get_flush_inputs_to_zero(status) &&
+        !(new_flags & float_flag_invalid) && !float32_is_any_nan(a) &&
+        !float32_is_any_nan(b) && !float32_is_any_nan(c) &&
         (((a & 0x7f800000U) == 0 && (a & 0x007fffffU) != 0) ||
          ((b & 0x7f800000U) == 0 && (b & 0x007fffffU) != 0) ||
          ((c & 0x7f800000U) == 0 && (c & 0x007fffffU) != 0))) {
@@ -1013,6 +1015,8 @@ static inline float64 x86_fma64(CPUX86State *env, float64 a, float64 b,
     result = float64_muladd(a, b, c, flags, status);
     new_flags = get_float_exception_flags(status);
     if (!get_flush_inputs_to_zero(status) &&
+        !(new_flags & float_flag_invalid) && !float64_is_any_nan(a) &&
+        !float64_is_any_nan(b) && !float64_is_any_nan(c) &&
         (((a & UINT64_C(0x7ff0000000000000)) == 0 &&
           (a & UINT64_C(0x000fffffffffffff)) != 0) ||
          ((b & UINT64_C(0x7ff0000000000000)) == 0 &&
@@ -1469,10 +1473,10 @@ void helper_haddps(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     ZMMReg r;
 
-    r.ZMM_S(0) = float32_add(d->ZMM_S(0), d->ZMM_S(1), &env->sse_status);
-    r.ZMM_S(1) = float32_add(d->ZMM_S(2), d->ZMM_S(3), &env->sse_status);
-    r.ZMM_S(2) = float32_add(s->ZMM_S(0), s->ZMM_S(1), &env->sse_status);
-    r.ZMM_S(3) = float32_add(s->ZMM_S(2), s->ZMM_S(3), &env->sse_status);
+    r.ZMM_S(0) = FPU_ADD(32, d->ZMM_S(0), d->ZMM_S(1));
+    r.ZMM_S(1) = FPU_ADD(32, d->ZMM_S(2), d->ZMM_S(3));
+    r.ZMM_S(2) = FPU_ADD(32, s->ZMM_S(0), s->ZMM_S(1));
+    r.ZMM_S(3) = FPU_ADD(32, s->ZMM_S(2), s->ZMM_S(3));
     /* Store only the computed 128 bits; the VEX.256 decoder runs this helper
      * once per 128-bit lane, so a full `*d = r` would clobber the adjacent lane
      * with the local's uninitialised upper bytes (see pshufd note). */
@@ -1484,8 +1488,8 @@ void helper_haddpd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     ZMMReg r;
 
-    r.ZMM_D(0) = float64_add(d->ZMM_D(0), d->ZMM_D(1), &env->sse_status);
-    r.ZMM_D(1) = float64_add(s->ZMM_D(0), s->ZMM_D(1), &env->sse_status);
+    r.ZMM_D(0) = FPU_ADD(64, d->ZMM_D(0), d->ZMM_D(1));
+    r.ZMM_D(1) = FPU_ADD(64, s->ZMM_D(0), s->ZMM_D(1));
     d->ZMM_Q(0) = r.ZMM_Q(0);
     d->ZMM_Q(1) = r.ZMM_Q(1);
 }
@@ -1494,10 +1498,10 @@ void helper_hsubps(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     ZMMReg r;
 
-    r.ZMM_S(0) = float32_sub(d->ZMM_S(0), d->ZMM_S(1), &env->sse_status);
-    r.ZMM_S(1) = float32_sub(d->ZMM_S(2), d->ZMM_S(3), &env->sse_status);
-    r.ZMM_S(2) = float32_sub(s->ZMM_S(0), s->ZMM_S(1), &env->sse_status);
-    r.ZMM_S(3) = float32_sub(s->ZMM_S(2), s->ZMM_S(3), &env->sse_status);
+    r.ZMM_S(0) = FPU_SUB(32, d->ZMM_S(0), d->ZMM_S(1));
+    r.ZMM_S(1) = FPU_SUB(32, d->ZMM_S(2), d->ZMM_S(3));
+    r.ZMM_S(2) = FPU_SUB(32, s->ZMM_S(0), s->ZMM_S(1));
+    r.ZMM_S(3) = FPU_SUB(32, s->ZMM_S(2), s->ZMM_S(3));
     d->ZMM_Q(0) = r.ZMM_Q(0);
     d->ZMM_Q(1) = r.ZMM_Q(1);
 }
@@ -1506,24 +1510,24 @@ void helper_hsubpd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     ZMMReg r;
 
-    r.ZMM_D(0) = float64_sub(d->ZMM_D(0), d->ZMM_D(1), &env->sse_status);
-    r.ZMM_D(1) = float64_sub(s->ZMM_D(0), s->ZMM_D(1), &env->sse_status);
+    r.ZMM_D(0) = FPU_SUB(64, d->ZMM_D(0), d->ZMM_D(1));
+    r.ZMM_D(1) = FPU_SUB(64, s->ZMM_D(0), s->ZMM_D(1));
     d->ZMM_Q(0) = r.ZMM_Q(0);
     d->ZMM_Q(1) = r.ZMM_Q(1);
 }
 
 void helper_addsubps(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    d->ZMM_S(0) = float32_sub(d->ZMM_S(0), s->ZMM_S(0), &env->sse_status);
-    d->ZMM_S(1) = float32_add(d->ZMM_S(1), s->ZMM_S(1), &env->sse_status);
-    d->ZMM_S(2) = float32_sub(d->ZMM_S(2), s->ZMM_S(2), &env->sse_status);
-    d->ZMM_S(3) = float32_add(d->ZMM_S(3), s->ZMM_S(3), &env->sse_status);
+    d->ZMM_S(0) = FPU_SUB(32, d->ZMM_S(0), s->ZMM_S(0));
+    d->ZMM_S(1) = FPU_ADD(32, d->ZMM_S(1), s->ZMM_S(1));
+    d->ZMM_S(2) = FPU_SUB(32, d->ZMM_S(2), s->ZMM_S(2));
+    d->ZMM_S(3) = FPU_ADD(32, d->ZMM_S(3), s->ZMM_S(3));
 }
 
 void helper_addsubpd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    d->ZMM_D(0) = float64_sub(d->ZMM_D(0), s->ZMM_D(0), &env->sse_status);
-    d->ZMM_D(1) = float64_add(d->ZMM_D(1), s->ZMM_D(1), &env->sse_status);
+    d->ZMM_D(0) = FPU_SUB(64, d->ZMM_D(0), s->ZMM_D(0));
+    d->ZMM_D(1) = FPU_ADD(64, d->ZMM_D(1), s->ZMM_D(1));
 }
 
 /* XXX: unordered */
@@ -2573,15 +2577,16 @@ void glue(helper_dpps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
     float32 pair01, pair23, iresult;
     int i;
 
+    /* Only the selected products read their inputs. A denormal product
+     * is a denormal input to the additions that follow. */
     for (i = 0; i < 4; i++) {
         if (mask & (1 << (i + 4))) {
-            product[i] = float32_mul(d->ZMM_S(i), s->ZMM_S(i),
-                                     &env->sse_status);
+            product[i] = FPU_MUL(32, d->ZMM_S(i), s->ZMM_S(i));
         }
     }
-    pair01 = float32_add(product[0], product[1], &env->sse_status);
-    pair23 = float32_add(product[2], product[3], &env->sse_status);
-    iresult = float32_add(pair01, pair23, &env->sse_status);
+    pair01 = FPU_ADD(32, product[0], product[1]);
+    pair23 = FPU_ADD(32, product[2], product[3]);
+    iresult = FPU_ADD(32, pair01, pair23);
     d->ZMM_S(0) = (mask & (1 << 0)) ? iresult : float32_zero;
     d->ZMM_S(1) = (mask & (1 << 1)) ? iresult : float32_zero;
     d->ZMM_S(2) = (mask & (1 << 2)) ? iresult : float32_zero;
@@ -2596,11 +2601,10 @@ void glue(helper_dppd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
 
     for (i = 0; i < 2; i++) {
         if (mask & (1 << (i + 4))) {
-            product[i] = float64_mul(d->ZMM_D(i), s->ZMM_D(i),
-                                     &env->sse_status);
+            product[i] = FPU_MUL(64, d->ZMM_D(i), s->ZMM_D(i));
         }
     }
-    iresult = float64_add(product[0], product[1], &env->sse_status);
+    iresult = FPU_ADD(64, product[0], product[1]);
     d->ZMM_D(0) = (mask & (1 << 0)) ? iresult : float64_zero;
     d->ZMM_D(1) = (mask & (1 << 1)) ? iresult : float64_zero;
 }
