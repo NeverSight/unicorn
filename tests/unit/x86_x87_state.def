@@ -243,6 +243,13 @@ UC_X86_X87_STATE_CASE(StoreDoubleSignalingNaN, 0x037f, 0x7fff,
                       "7fff:8c45000000000123", "4000:8000000000000000", "-",
                       "-", "-", "-", "-", "-", "00 00 00 00 a0 88 f9 7f 00 00",
                       0xdd, 0x53, 0x30)
+/* FLDCW sets ES and B when it unmasks a flag already set. */
+UC_X86_X87_STATE_CASE(UnmaskPendingInvalid, 0x037f, 0x7fff, 0xa000000000000000,
+                      0x4000, 0x8000000000000000,
+                      "00 00 00 00 00 00 00 00 7e 03", 0xf581, 0x2fff,
+                      "7fff:a000000000000000", "4000:8000000000000000", "-",
+                      "-", "-", "-", "-", "-", "00 00 00 00 00 00 00 00 7e 03",
+                      0xd9, 0xe4, 0xd9, 0x6b, 0x38)
 #endif
 #ifdef UC_X86_X87_STATE_TEST
 UC_X86_X87_STATE_TEST(GenericEntry)

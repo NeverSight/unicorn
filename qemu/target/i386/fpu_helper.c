@@ -962,9 +962,15 @@ static uint16_t loaded_fpuc(uint16_t fpuc)
     return (fpuc & 0x1f3f) | 0x40;
 }
 
+/* Unmasking a flag already set in FSW sets ES and B; masking every set
+ * flag clears them. */
 void helper_fldcw(CPUX86State *env, uint32_t val)
 {
     cpu_set_fpuc(env, loaded_fpuc(val));
+    env->fpus &= ~(FPUS_SE | FPUS_B);
+    if (env->fpus & ~env->fpuc & 0x3f) {
+        env->fpus |= FPUS_SE | FPUS_B;
+    }
 }
 
 void helper_fclex(CPUX86State *env)
