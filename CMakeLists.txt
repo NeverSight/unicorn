@@ -1231,6 +1231,7 @@ if(UNICORN_HAS_X86)
         test_x86_vector_test
         test_x86_vex_forms
         test_x86_vex_scalar
+        test_x86_compare_predicates
         test_x86_decode_boundaries
         test_x86_enter
         test_x86_enter_faults

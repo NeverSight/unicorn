@@ -3531,17 +3531,6 @@ static const SSEFunc_l_ep sse_op_table3bq[] = {
 };
 #endif
 
-static const SSEFunc_0_epp sse_op_table4[8][4] = {
-    SSE_FOP(cmpeq),
-    SSE_FOP(cmplt),
-    SSE_FOP(cmple),
-    SSE_FOP(cmpunord),
-    SSE_FOP(cmpneq),
-    SSE_FOP(cmpnlt),
-    SSE_FOP(cmpnle),
-    SSE_FOP(cmpord),
-};
-
 static const SSEFunc_0_epp sse_op_table5[256] = {
     [0x0c] = gen_helper_pi2fw,
     [0x0d] = gen_helper_pi2fd,
@@ -4178,6 +4167,31 @@ static void gen_vtest_ymm(CPUX86State *env, DisasContext *s, int modrm,
     tcg_gen_and_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src,
                    s->tmp0);
     set_cc_op(s, CC_OP_EFLAGS);
+}
+
+/* Emits CMPPS (B1 0), CMPPD (1), CMPSS (2) or CMPSD (3) of the operands
+ * at D and S with PREDICATE. */
+static void gen_sse_compare(DisasContext *s, int b1, TCGv_ptr d, TCGv_ptr src,
+                            int predicate)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i32 p = tcg_const_i32(tcg_ctx, predicate);
+
+    switch (b1) {
+    case 0:
+        gen_helper_cmpps_predicate(tcg_ctx, tcg_ctx->cpu_env, d, src, p);
+        break;
+    case 1:
+        gen_helper_cmppd_predicate(tcg_ctx, tcg_ctx->cpu_env, d, src, p);
+        break;
+    case 2:
+        gen_helper_cmpss_predicate(tcg_ctx, tcg_ctx->cpu_env, d, src, p);
+        break;
+    default:
+        gen_helper_cmpsd_predicate(tcg_ctx, tcg_ctx->cpu_env, d, src, p);
+        break;
+    }
+    tcg_temp_free_i32(tcg_ctx, p);
 }
 
 /* FMA3 decoder (defined after gen_sse_256); the 256-bit path reuses it. */
@@ -5448,17 +5462,8 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
     }
 
     if (b == 0xc2) {
-        /* vcmpps / vcmppd: 3-operand, imm predicate, per element.  Predicates
-         * 0-7 are the SSE-compatible set and use the helper table directly.
-         * AVX adds predicates 8-31; imm[4] is only the signaling bit (it does
-         * not change the boolean result) so the result class is imm[3:0].
-         * Classes 8-0xF have no helper, so synthesise each from one basic fact
-         * OR'd with cmpunord, optionally bit-inverted:
-         *   8 EQ_UQ  = eq | unord     c NEQ_OQ = ~(eq | unord)
-         *   9 NGE_US = lt | unord     d GE_OS  = ~(lt | unord)
-         *   a NGT_US = le | unord     e GT_OS  = ~(le | unord)
-         *   b FALSE  = 0              f TRUE   = ~0
-         * (NEQ_OQ is the one LLVM emits for an ordered fcmp one.) */
+        /* vcmpps / vcmppd: 3-operand, any of the 32 predicates, applied to
+         * each 128-bit lane. */
         if (mod == 3) {
             op2_offset = offsetof(CPUX86State, xmm_regs[rm]);
         } else {
@@ -5467,67 +5472,17 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             gen_lea_modrm(env, s, modrm);
             gen_ldy_env_A0(s, op2_offset);
         }
-        val = x86_ldub_code(env, s);
-        {
-            int lc = val & 0x0f;          /* result class (imm[4] = signaling) */
-            if (lc < 8) {
-                fn = sse_op_table4[lc][b1];
-                gen_sse_vex_merge_src1_ymm(s, reg, &op2_offset);
-                gen_sse_epp_ymm(s, fn, op1_offset, op2_offset);
-                return true;
-            }
-            /* Extended predicate.  Snapshot src1 into the unused upper half of
-             * the 512-bit xmm_t0 scratch and src2 into the dst, so any dst/src
-             * register aliasing is safe and dst is written only at the end. */
-            {
-                int s1_off = offsetof(CPUX86State, xmm_regs[s->vex_v]);
-                int t0lo = offsetof(CPUX86State, xmm_t0);
-                int t0hi = t0lo + 4 * 8; /* Q4..Q7: a second 256-bit scratch */
-                int base = (lc >= 0xc) ? lc - 4 : lc; /* 8,9,a,b; >=c inverts */
-                int i;
-                if (base == 0x0b) { /* FALSE (TRUE after the ~ below) */
-                    TCGv_i64 z = tcg_const_i64(tcg_ctx, 0);
-                    for (i = 0; i < 4; i++)
-                        tcg_gen_st_i64(tcg_ctx, z, tcg_ctx->cpu_env,
-                                       op1_offset + offsetof(ZMMReg, ZMM_Q(i)));
-                    tcg_temp_free_i64(tcg_ctx, z);
-                } else {
-                    int fi = (base == 0x08) ? 0 : (base == 0x09) ? 1 : 2;
-                    TCGv_i64 a = tcg_temp_new_i64(tcg_ctx);
-                    TCGv_i64 u = tcg_temp_new_i64(tcg_ctx);
-                    gen_op_movy(s, t0hi, s1_off); /* t0hi = src1 */
-                    if (op2_offset != op1_offset)
-                        gen_op_movy(s, op1_offset, op2_offset); /* dst = src2 */
-                    gen_op_movy(s, t0lo, t0hi);                 /* t0lo = src1 */
-                    /* t0lo = fact(src1, src2); t0hi = unord(src1, src2). */
-                    gen_sse_epp_ymm(s, sse_op_table4[fi][b1], t0lo, op1_offset);
-                    gen_sse_epp_ymm(s, sse_op_table4[3][b1], t0hi, op1_offset);
-                    for (i = 0; i < 4; i++) {
-                        tcg_gen_ld_i64(tcg_ctx, a, tcg_ctx->cpu_env,
-                                       t0lo + offsetof(ZMMReg, ZMM_Q(i)));
-                        tcg_gen_ld_i64(tcg_ctx, u, tcg_ctx->cpu_env,
-                                       t0hi + offsetof(ZMMReg, ZMM_Q(i)));
-                        tcg_gen_or_i64(tcg_ctx, a, a, u);
-                        tcg_gen_st_i64(tcg_ctx, a, tcg_ctx->cpu_env,
-                                       op1_offset + offsetof(ZMMReg, ZMM_Q(i)));
-                    }
-                    tcg_temp_free_i64(tcg_ctx, a);
-                    tcg_temp_free_i64(tcg_ctx, u);
-                }
-                if (lc >= 0x0c) { /* invert: c/d/e/f */
-                    TCGv_i64 a = tcg_temp_new_i64(tcg_ctx);
-                    for (i = 0; i < 4; i++) {
-                        tcg_gen_ld_i64(tcg_ctx, a, tcg_ctx->cpu_env,
-                                       op1_offset + offsetof(ZMMReg, ZMM_Q(i)));
-                        tcg_gen_not_i64(tcg_ctx, a, a);
-                        tcg_gen_st_i64(tcg_ctx, a, tcg_ctx->cpu_env,
-                                       op1_offset + offsetof(ZMMReg, ZMM_Q(i)));
-                    }
-                    tcg_temp_free_i64(tcg_ctx, a);
-                }
-            }
-            return true;
+        val = x86_ldub_code(env, s) & 0x1f;
+        gen_sse_vex_merge_src1_ymm(s, reg, &op2_offset);
+        for (int lane = 0; lane < 2; lane++) {
+            int off = lane * YMM_HI_LANE_OFF;
+            tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
+                             op1_offset + off);
+            tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env,
+                             op2_offset + off);
+            gen_sse_compare(s, b1, s->ptr0, s->ptr1, val);
         }
+        return true;
     }
 
     if (b == 0x71 || b == 0x72 || b == 0x73) {
@@ -8319,15 +8274,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             sse_fn_ppi(tcg_ctx, s->ptr0, s->ptr1, tcg_const_i32(tcg_ctx, val));
             break;
         case 0xc2:
-            /* compare insns */
-            val = x86_ldub_code(env, s);
-            if (val >= 8)
-                goto unknown_op;
-            sse_fn_epp = sse_op_table4[val][b1];
-
+            /* compare insns: the processor ignores the predicate bits
+             * above the three legacy or five VEX ones. */
+            val = x86_ldub_code(env, s) &
+                  ((s->prefix & PREFIX_VEX) ? 0x1f : 0x07);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset);
-            sse_fn_epp(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
+            gen_sse_compare(s, b1, s->ptr0, s->ptr1, val);
             break;
         case 0xf7:
             /* maskmov : we must prepare A0 */

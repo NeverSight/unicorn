@@ -1562,29 +1562,83 @@ void helper_addsubpd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 
 #define FPU_CMPEQ(size, a, b)                                           \
     (float ## size ## _eq_quiet(a, b, &env->sse_status) ? -1 : 0)
-#define FPU_CMPLT(size, a, b)                                           \
-    (float ## size ## _lt(a, b, &env->sse_status) ? -1 : 0)
-#define FPU_CMPLE(size, a, b)                                           \
-    (float ## size ## _le(a, b, &env->sse_status) ? -1 : 0)
-#define FPU_CMPUNORD(size, a, b)                                        \
-    (float ## size ## _unordered_quiet(a, b, &env->sse_status) ? -1 : 0)
-#define FPU_CMPNEQ(size, a, b)                                          \
-    (float ## size ## _eq_quiet(a, b, &env->sse_status) ? 0 : -1)
-#define FPU_CMPNLT(size, a, b)                                          \
-    (float ## size ## _lt(a, b, &env->sse_status) ? 0 : -1)
-#define FPU_CMPNLE(size, a, b)                                          \
-    (float ## size ## _le(a, b, &env->sse_status) ? 0 : -1)
-#define FPU_CMPORD(size, a, b)                                          \
-    (float ## size ## _unordered_quiet(a, b, &env->sse_status) ? 0 : -1)
 
 SSE_HELPER_CMP(cmpeq, FPU_CMPEQ)
-SSE_HELPER_CMP(cmplt, FPU_CMPLT)
-SSE_HELPER_CMP(cmple, FPU_CMPLE)
-SSE_HELPER_CMP(cmpunord, FPU_CMPUNORD)
-SSE_HELPER_CMP(cmpneq, FPU_CMPNEQ)
-SSE_HELPER_CMP(cmpnlt, FPU_CMPNLT)
-SSE_HELPER_CMP(cmpnle, FPU_CMPNLE)
-SSE_HELPER_CMP(cmpord, FPU_CMPORD)
+
+/* CMPPS, CMPPD, CMPSS and CMPSD with any of the 32 AVX predicates; legacy
+ * encodings pass their three-bit predicate. The low four bits choose which
+ * relations make the result true, as one bit each for less, equal, greater
+ * and unordered. Bit 4 swaps whether a quiet NaN signals invalid. */
+static bool sse_compare_true(int r, uint32_t predicate)
+{
+    static const uint8_t truth[16] = {
+        0x2, 0x1, 0x3, 0x8, 0xd, 0xe, 0xc, 0x7,
+        0xa, 0x9, 0xb, 0x0, 0x5, 0x6, 0x4, 0xf,
+    };
+    int bit = r == float_relation_less    ? 0
+              : r == float_relation_equal ? 1
+              : r == float_relation_greater ? 2
+                                            : 3;
+
+    return truth[predicate & 15] >> bit & 1;
+}
+
+static bool sse_compare_signals(uint32_t predicate)
+{
+    return ((0x6666 >> (predicate & 15)) ^ (predicate >> 4)) & 1;
+}
+
+static uint32_t sse_compare32(CPUX86State *env, float32 a, float32 b,
+                              uint32_t predicate)
+{
+    int r;
+
+    sse_denormal32(a, b, env);
+    r = sse_compare_signals(predicate)
+            ? float32_compare(a, b, &env->sse_status)
+            : float32_compare_quiet(a, b, &env->sse_status);
+    return sse_compare_true(r, predicate) ? UINT32_MAX : 0;
+}
+
+static uint64_t sse_compare64(CPUX86State *env, float64 a, float64 b,
+                              uint32_t predicate)
+{
+    int r;
+
+    sse_denormal64(a, b, env);
+    r = sse_compare_signals(predicate)
+            ? float64_compare(a, b, &env->sse_status)
+            : float64_compare_quiet(a, b, &env->sse_status);
+    return sse_compare_true(r, predicate) ? UINT64_MAX : 0;
+}
+
+void helper_cmpps_predicate(CPUX86State *env, Reg *d, Reg *s,
+                            uint32_t predicate)
+{
+    for (int i = 0; i < 4; i++) {
+        d->ZMM_L(i) = sse_compare32(env, d->ZMM_S(i), s->ZMM_S(i), predicate);
+    }
+}
+
+void helper_cmpss_predicate(CPUX86State *env, Reg *d, Reg *s,
+                            uint32_t predicate)
+{
+    d->ZMM_L(0) = sse_compare32(env, d->ZMM_S(0), s->ZMM_S(0), predicate);
+}
+
+void helper_cmppd_predicate(CPUX86State *env, Reg *d, Reg *s,
+                            uint32_t predicate)
+{
+    for (int i = 0; i < 2; i++) {
+        d->ZMM_Q(i) = sse_compare64(env, d->ZMM_D(i), s->ZMM_D(i), predicate);
+    }
+}
+
+void helper_cmpsd_predicate(CPUX86State *env, Reg *d, Reg *s,
+                            uint32_t predicate)
+{
+    d->ZMM_Q(0) = sse_compare64(env, d->ZMM_D(0), s->ZMM_D(0), predicate);
+}
 
 static const int comis_eflags[4] = {CC_C, CC_Z, 0, CC_Z | CC_P | CC_C};
 
