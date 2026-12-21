@@ -5436,7 +5436,9 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
     }
 
     if (b == 0xc6) {
-        /* vshufps / vshufpd: 3-operand, imm applied per 128 lane. */
+        /* vshufps / vshufpd: 3-operand, per 128-bit lane. VSHUFPS applies
+         * the whole immediate to each lane; VSHUFPD gives each lane its
+         * own two selector bits. */
         SSEFunc_0_ppi ppi;
         int lane;
         if (sse_op_table1[b][b1] == SSE_SPECIAL || !sse_op_table1[b][b1])
@@ -5456,7 +5458,8 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             int off = lane * YMM_HI_LANE_OFF;
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset + off);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset + off);
-            ppi(tcg_ctx, s->ptr0, s->ptr1, tcg_const_i32(tcg_ctx, val));
+            ppi(tcg_ctx, s->ptr0, s->ptr1,
+                tcg_const_i32(tcg_ctx, b1 == 1 ? val >> (2 * lane) : val));
         }
         return true;
     }

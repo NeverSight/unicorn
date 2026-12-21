@@ -29,7 +29,8 @@ static const MoveCase Cases[] = {
 
 /* A 128-bit VEX instruction zeroes bits 255:128 of its destination. The
  * register forms of VMOVSS and VMOVSD stores, and VCVTSI2SS and VCVTSI2SD,
- * take the rest of the low 128 bits from VEX.vvvv. */
+ * take the rest of the low 128 bits from VEX.vvvv. The 256-bit VSHUFPD
+ * selects each lane's elements with that lane's immediate bits. */
 static void run_cases(uint64_t Limit) {
   for (size_t I = 0; I < sizeof(Cases) / sizeof(Cases[0]); ++I) {
     const MoveCase *Case = &Cases[I];

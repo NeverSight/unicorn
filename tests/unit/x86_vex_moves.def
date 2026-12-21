@@ -33,6 +33,10 @@ UC_X86_MOVES_CASE(ConvertToDouble, 0xc01c000000000000, 0xbbbbbbbbcccccccc, 0,
                   0, 0xc4, 0xe1, 0xf3, 0x2a, 0xc0)
 UC_X86_MOVES_CASE(StoreQuadRegister, 0x3f80000040000000, 0, 0, 0, 0xc5, 0xf9,
                   0xd6, 0xd0)
+/* vshufpd ymm0, ymm1, ymm2, 6: each 128-bit lane has two selector bits. */
+UC_X86_MOVES_CASE(ShuffleDoublesWide, 0x99999999aaaaaaaa, 0x4040000040800000,
+                  0xffffffff01010101, 0x0202020203030303, 0xc5, 0xf5, 0xc6,
+                  0xc2, 0x06)
 #endif
 #ifdef UC_X86_MOVES_TEST
 UC_X86_MOVES_TEST(GenericEntry)
