@@ -218,6 +218,31 @@ UC_X86_X87_STATE_CASE(ConstantsChop, 0x0f7f, 0x3fff, 0x8000000000000000, 0x4000,
                       "-", "-", "00 00 00 00 00 00 00 00 00 00", 0xdd, 0xc0,
                       0xdd, 0xc1, 0xd9, 0xe9, 0xd9, 0xea, 0xd9, 0xeb, 0xd9,
                       0xec, 0xd9, 0xed)
+/* Loads and stores convert a signaling NaN to the quiet NaN of its payload. */
+UC_X86_X87_STATE_CASE(LoadSingleSignalingNaN, 0x037f, 0x3fff,
+                      0x8000000000000000, 0x4000, 0x8000000000000000,
+                      "78 2e 82 7f 00 00 00 00 00 00", 0x2801, 0x0bff,
+                      "7fff:c22e780000000000", "3fff:8000000000000000",
+                      "4000:8000000000000000", "-", "-", "-", "-", "-",
+                      "78 2e 82 7f 00 00 00 00 00 00", 0xd9, 0x43, 0x30)
+UC_X86_X87_STATE_CASE(LoadDoubleSignalingNaN, 0x037f, 0x3fff,
+                      0x8000000000000000, 0x4000, 0x8000000000000000,
+                      "23 01 00 00 00 00 f4 7f 00 00", 0x2801, 0x0bff,
+                      "7fff:e000000000091800", "3fff:8000000000000000",
+                      "4000:8000000000000000", "-", "-", "-", "-", "-",
+                      "23 01 00 00 00 00 f4 7f 00 00", 0xdd, 0x43, 0x30)
+UC_X86_X87_STATE_CASE(StoreSingleSignalingNaN, 0x037f, 0x7fff,
+                      0x8c45000000000000, 0x4000, 0x8000000000000000,
+                      "00 00 00 00 00 00 00 00 00 00", 0x3001, 0x2fff,
+                      "7fff:8c45000000000000", "4000:8000000000000000", "-",
+                      "-", "-", "-", "-", "-", "00 45 cc 7f 00 00 00 00 00 00",
+                      0xd9, 0x53, 0x30)
+UC_X86_X87_STATE_CASE(StoreDoubleSignalingNaN, 0x037f, 0x7fff,
+                      0x8c45000000000123, 0x4000, 0x8000000000000000,
+                      "00 00 00 00 00 00 00 00 00 00", 0x3001, 0x2fff,
+                      "7fff:8c45000000000123", "4000:8000000000000000", "-",
+                      "-", "-", "-", "-", "-", "00 00 00 00 a0 88 f9 7f 00 00",
+                      0xdd, 0x53, 0x30)
 #endif
 #ifdef UC_X86_X87_STATE_TEST
 UC_X86_X87_STATE_TEST(GenericEntry)
