@@ -1,0 +1,31 @@
+/* Original VEX-form regression data, NeverD contributors, 2026-12-21.
+ * Results recorded on an Intel Core i9-13900H with RBX at a data qword
+ * holding a valid MXCSR value. */
+#ifdef UC_X86_VEX_VALUE
+UC_X86_VEX_VALUE(Code, 0x1000)
+UC_X86_VEX_VALUE(Data, 0x2000)
+UC_X86_VEX_VALUE(PageBytes, 0x1000)
+UC_X86_VEX_VALUE(Timeout, 1000000)
+UC_X86_VEX_VALUE(Control, 0x1f80)
+#endif
+#ifdef UC_X86_VEX_CASE
+/* Name, accepted, instruction bytes. */
+UC_X86_VEX_CASE(CompareUsesVvvv, false, 0xc5, 0xf0, 0x2f, 0xc1)
+UC_X86_VEX_CASE(Compare, true, 0xc5, 0xf8, 0x2f, 0xc1)
+UC_X86_VEX_CASE(StoreScalarUsesVvvv, false, 0xc5, 0xf2, 0x11, 0x03)
+UC_X86_VEX_CASE(StoreScalar, true, 0xc5, 0xfa, 0x11, 0x03)
+UC_X86_VEX_CASE(LowPairRegister, false, 0xc5, 0xf9, 0x12, 0xc1)
+UC_X86_VEX_CASE(MapOneEscape, false, 0xc5, 0xf8, 0x38, 0x00, 0xc1)
+UC_X86_VEX_CASE(ExtendUsesVvvv, false, 0xc4, 0xe2, 0x71, 0x20, 0xc1)
+UC_X86_VEX_CASE(Extend, true, 0xc4, 0xe2, 0x79, 0x20, 0xc1)
+UC_X86_VEX_CASE(LoadControlWide, false, 0xc5, 0xfc, 0xae, 0x13)
+UC_X86_VEX_CASE(ShiftGroupThree, false, 0xc5, 0xf9, 0x71, 0xd8, 0x01)
+UC_X86_VEX_CASE(ShiftGroupTwo, true, 0xc5, 0xf1, 0x71, 0xd2, 0x03)
+UC_X86_VEX_CASE(MMXConversion, false, 0xc5, 0xf8, 0x2a, 0xc1)
+UC_X86_VEX_CASE(VariableBlend, false, 0xc4, 0xe2, 0x79, 0x10, 0xc1)
+UC_X86_VEX_CASE(MoveWide, true, 0xc5, 0xfc, 0x10, 0xc1)
+#endif
+#ifdef UC_X86_VEX_TEST
+UC_X86_VEX_TEST(GenericEntry)
+UC_X86_VEX_TEST(ResidentEntry)
+#endif

@@ -1229,6 +1229,7 @@ if(UNICORN_HAS_X86)
         test_x86_horizontal_alias
         test_x86_prefix_priority
         test_x86_vector_test
+        test_x86_vex_forms
         test_x86_decode_boundaries
         test_x86_enter
         test_x86_enter_faults

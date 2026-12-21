@@ -162,6 +162,7 @@ typedef struct DisasContext {
     int vex_l;  /* vex vector length */
     int vex_w;  /* VEX.W encoding bit (independent of operand size) */
     int vex_v;  /* vex vvvv register, without 1's complement.  */
+    int vex_map; /* VEX opcode map; 0 without VEX */
     int ss32;   /* 32 bit stack segment */
     CCOp cc_op;  /* current CC operation */
     bool cc_op_dirty;
@@ -17615,6 +17616,86 @@ static void gen_trace_exit(TCGContext *ctx)
 
 /* convert one instruction. s->base.is_jmp is set if the translation must
    be stopped. Return the next pc value */
+/* The VEX forms the processor accepts; see vex-forms.def. Masks are
+ * indexed by map - 1, mandatory prefix and opcode. */
+static const uint16_t vex_forms[3][4][256] = {
+#define X86_VEX_FORMS(map, op, pp, mask) [(map) - 1][pp][op] = (mask),
+#include "vex-forms.def"
+#undef X86_VEX_FORMS
+};
+
+static const struct {
+    uint8_t map, op, pp;
+} vex_no_forms[] = {
+#define X86_VEX_NO_FORMS(map, op, pp) {map, op, pp},
+#include "vex-forms.def"
+#undef X86_VEX_NO_FORMS
+};
+
+static const struct {
+    uint8_t map, op, pp;
+    uint16_t mask[8];
+} vex_group_forms[] = {
+#define X86_VEX_GROUP_FORMS(map, op, pp, ...) {map, op, pp, {__VA_ARGS__}},
+#include "vex-forms.def"
+#undef X86_VEX_GROUP_FORMS
+};
+
+/* Whether the VEX-encoded instruction whose opcode byte B was just read is
+ * a form the processor accepts: VEX.L, VEX.W, an unused VEX.vvvv and the
+ * kind of ModRM operand must match one. Opcodes with no known form are
+ * left to the decoder unless they have no VEX form at all. The opcode and
+ * ModRM bytes are peeked. */
+static bool vex_form_allowed(CPUX86State *env, DisasContext *s, int b)
+{
+    TCGContext *tcg_ctx = env->uc->tcg_ctx;
+    target_ulong pc = s->pc;
+    int map = s->vex_map, op, pp, modrm, form;
+    uint16_t mask;
+
+    if (map < 1 || map > 3) {
+        return true;
+    }
+    /* Leave an overlong instruction to the decoder's length fault. */
+    if (s->pc + 2 - s->pc_start > X86_MAX_INSN_LENGTH) {
+        return true;
+    }
+    if (map == 1) {
+        op = b & 0xff;
+        /* 0F 38 and 0F 3A escapes exist only outside VEX. */
+        if (op == 0x38 || op == 0x3a) {
+            return false;
+        }
+    } else {
+        op = translator_ldub(tcg_ctx, env, pc++);
+    }
+    pp = s->prefix & PREFIX_DATA    ? 1
+         : s->prefix & PREFIX_REPZ  ? 2
+         : s->prefix & PREFIX_REPNZ ? 3
+                                    : 0;
+    modrm = translator_ldub(tcg_ctx, env, pc);
+    form = s->vex_l << 3 | s->vex_w << 2 |
+           ((CODE64(s) ? s->vex_v : s->vex_v & 7) == 0) << 1 |
+           ((modrm >> 6) != 3);
+    for (size_t i = 0; i < ARRAY_SIZE(vex_group_forms); i++) {
+        if (vex_group_forms[i].map == map && vex_group_forms[i].op == op &&
+            vex_group_forms[i].pp == pp) {
+            return vex_group_forms[i].mask[(modrm >> 3) & 7] >> form & 1;
+        }
+    }
+    mask = vex_forms[map - 1][pp][op];
+    if (mask) {
+        return mask >> form & 1;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(vex_no_forms); i++) {
+        if (vex_no_forms[i].map == map && vex_no_forms[i].op == op &&
+            vex_no_forms[i].pp == pp) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Whether LOCK may prefix the instruction whose opcode byte B was just
  * read. Only the read-modify-write instructions the architecture lists take
  * LOCK, and only with a memory destination; anything else raises #UD. The
@@ -17736,6 +17817,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     s->vex_l = 0;
     s->vex_w = 0;
     s->vex_v = 0;
+    s->vex_map = 0;
     if (sigsetjmp(s->jmpbuf, 0) != 0) {
         gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
         return s->pc;
@@ -17865,6 +17947,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 /* 2-byte VEX prefix: RVVVVlpp, implied 0f leading opcode byte */
                 vex3 = vex2;
                 b = x86_ldub_code(env, s) | 0x100;
+                s->vex_map = 1;
             } else {
                 /* 3-byte VEX prefix: RXBmmmmm wVVVVlpp */
 #ifdef TARGET_X86_64
@@ -17873,6 +17956,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 #endif
                 vex3 = x86_ldub_code(env, s);
                 rex_w = (vex3 >> 7) & 1;
+                s->vex_map = vex2 & 0x1f;
                 switch (vex2 & 0x1f) {
                 case 0x01: /* Implied 0f leading opcode bytes.  */
                     b = x86_ldub_code(env, s) | 0x100;
@@ -17977,6 +18061,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             !vex_opcode_uses_vector_decoder(b)) {
             goto illegal_op;
         }
+    }
+
+    if ((prefixes & PREFIX_VEX) && !vex_form_allowed(env, s, b)) {
+        goto illegal_op;
     }
 
     /* REX2 and EVEX decode their own LOCK rules. */
