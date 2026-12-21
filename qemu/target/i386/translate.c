@@ -7832,6 +7832,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     tcg_gen_st_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
                                    doff + offsetof(ZMMReg, ZMM_L(i)));
                 }
+                gen_clear_ymmh(s, reg);
                 break;
             }
 
@@ -7911,6 +7912,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     tcg_temp_free_i32(tcg_ctx, bv);
                     tcg_temp_free_i32(tcg_ctx, z);
                 }
+                gen_clear_ymmh(s, reg);
                 break;
             }
 
@@ -8162,6 +8164,11 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             if ((s->prefix & PREFIX_VEX) && b1 &&
                 (b < 0x60 || b > 0x63)) {
                 gen_clear_ymmh(s, reg);
+            }
+            /* VPCMPESTRM and VPCMPISTRM write XMM0; the index forms write
+             * only ECX. */
+            if ((s->prefix & PREFIX_VEX) && (b == 0x60 || b == 0x62)) {
+                gen_clear_ymmh(s, 0);
             }
             break;
 
