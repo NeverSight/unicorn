@@ -769,6 +769,55 @@ void helper_fdivr_ST0_FT0(CPUX86State *env)
 
 /* fp operations between STN and ST0 */
 
+/* ST0 op ST(i) in one helper, without copying ST(i) to FT0 first. */
+static inline void x87_arith_st0(CPUX86State *env,
+                                 floatx80 (*op)(floatx80, floatx80,
+                                                float_status *),
+                                 int st_index, bool reverse)
+{
+    unsigned top = env->fpstt, other = (top + st_index) & 7;
+    floatx80 a, b;
+
+    if (unlikely(env->fptags[top] || env->fptags[other])) {
+        x87_operands_ok(env, true, 0);
+        return;
+    }
+    a = env->fpregs[top].d;
+    b = env->fpregs[other].d;
+    env->fpregs[top].d = reverse ? x87_arith(env, op, b, a, false)
+                                 : x87_arith(env, op, a, b, false);
+}
+
+void helper_fadd_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_add, st_index, false);
+}
+
+void helper_fmul_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_mul, st_index, false);
+}
+
+void helper_fsub_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_sub, st_index, false);
+}
+
+void helper_fsubr_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_sub, st_index, true);
+}
+
+void helper_fdiv_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_div, st_index, false);
+}
+
+void helper_fdivr_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_div, st_index, true);
+}
+
 void helper_fadd_STN_ST0(CPUX86State *env, int st_index)
 {
     if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),

@@ -1503,6 +1503,32 @@ static void gen_helper_fp_arith_ST0_FT0(TCGContext *tcg_ctx, int op)
     }
 }
 
+/* ST0 op ST(i) for the arithmetic forms; compares use FT0. */
+static void gen_helper_fp_arith_ST0_STN(TCGContext *tcg_ctx, int op, int opreg)
+{
+    TCGv_i32 tmp = tcg_const_i32(tcg_ctx, opreg);
+    switch (op) {
+    case 0:
+        gen_helper_fadd_ST0_STN(tcg_ctx, tcg_ctx->cpu_env, tmp);
+        break;
+    case 1:
+        gen_helper_fmul_ST0_STN(tcg_ctx, tcg_ctx->cpu_env, tmp);
+        break;
+    case 4:
+        gen_helper_fsub_ST0_STN(tcg_ctx, tcg_ctx->cpu_env, tmp);
+        break;
+    case 5:
+        gen_helper_fsubr_ST0_STN(tcg_ctx, tcg_ctx->cpu_env, tmp);
+        break;
+    case 6:
+        gen_helper_fdiv_ST0_STN(tcg_ctx, tcg_ctx->cpu_env, tmp);
+        break;
+    case 7:
+        gen_helper_fdivr_ST0_STN(tcg_ctx, tcg_ctx->cpu_env, tmp);
+        break;
+    }
+}
+
 /* NOTE the exception in "r" op ordering */
 static void gen_helper_fp_arith_STN_ST0(TCGContext *tcg_ctx, int op, int opreg)
 {
@@ -19965,8 +19991,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                             if (op >= 0x30)
                                 gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
                         } else {
-                            gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
-                            gen_helper_fp_arith_ST0_FT0(tcg_ctx, op1);
+                            gen_helper_fp_arith_ST0_STN(tcg_ctx, op1, opreg);
                         }
                     }
                     break;
