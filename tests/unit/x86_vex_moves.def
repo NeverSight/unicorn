@@ -1,0 +1,40 @@
+/* Original VEX move regression data, NeverD contributors, 2026-12-21.
+ * Results recorded on an Intel Core i9-13900H with ymm0, ymm1, ymm2 and
+ * RAX holding the inputs below before each instruction. */
+#ifdef UC_X86_MOVES_VALUE
+UC_X86_MOVES_VALUE(Code, 0x1000)
+UC_X86_MOVES_VALUE(PageBytes, 0x1000)
+UC_X86_MOVES_VALUE(Timeout, 1000000)
+UC_X86_MOVES_VALUE(Integer, 0xfffffffffffffff9)
+#endif
+#ifdef UC_X86_MOVES_INPUT
+UC_X86_MOVES_INPUT(0, 0x1111111122222222, 0x3333333344444444,
+                   0x5555555566666666, 0x7777777788888888)
+UC_X86_MOVES_INPUT(1, 0x99999999aaaaaaaa, 0xbbbbbbbbcccccccc,
+                   0xddddddddeeeeeeee, 0xffffffff01010101)
+UC_X86_MOVES_INPUT(2, 0x3f80000040000000, 0x4040000040800000,
+                   0x0202020203030303, 0x0404040405050505)
+#endif
+#ifdef UC_X86_MOVES_CASE
+/* Name, ymm0 afterwards, instruction bytes. */
+UC_X86_MOVES_CASE(StoreSingleRegister, 0x9999999940000000, 0xbbbbbbbbcccccccc,
+                  0, 0, 0xc5, 0xf2, 0x11, 0xd0)
+UC_X86_MOVES_CASE(StoreDoubleRegister, 0x3f80000040000000, 0xbbbbbbbbcccccccc,
+                  0, 0, 0xc5, 0xf3, 0x11, 0xd0)
+UC_X86_MOVES_CASE(DuplicateEvenSingles, 0x4000000040000000,
+                  0x4080000040800000, 0, 0, 0xc5, 0xfa, 0x12, 0xc2)
+UC_X86_MOVES_CASE(DuplicateDouble, 0x3f80000040000000, 0x3f80000040000000, 0,
+                  0, 0xc5, 0xfb, 0x12, 0xc2)
+UC_X86_MOVES_CASE(DuplicateOddSingles, 0x3f8000003f800000,
+                  0x4040000040400000, 0, 0, 0xc5, 0xfa, 0x16, 0xc2)
+UC_X86_MOVES_CASE(ConvertToSingle, 0x99999999c0e00000, 0xbbbbbbbbcccccccc, 0,
+                  0, 0xc5, 0xf2, 0x2a, 0xc0)
+UC_X86_MOVES_CASE(ConvertToDouble, 0xc01c000000000000, 0xbbbbbbbbcccccccc, 0,
+                  0, 0xc4, 0xe1, 0xf3, 0x2a, 0xc0)
+UC_X86_MOVES_CASE(StoreQuadRegister, 0x3f80000040000000, 0, 0, 0, 0xc5, 0xf9,
+                  0xd6, 0xd0)
+#endif
+#ifdef UC_X86_MOVES_TEST
+UC_X86_MOVES_TEST(GenericEntry)
+UC_X86_MOVES_TEST(ResidentEntry)
+#endif

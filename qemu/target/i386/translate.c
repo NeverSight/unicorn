@@ -6282,6 +6282,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                         offsetof(CPUX86State,xmm_regs[reg].ZMM_L(0)));
             gen_op_movl(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_L(3)),
                         offsetof(CPUX86State,xmm_regs[reg].ZMM_L(2)));
+            if (s->prefix & PREFIX_VEX) {
+                gen_clear_ymmh(s, reg);
+            }
             break;
         case 0x312: /* movddup */
             if ((s->prefix & PREFIX_VEX) && s->vex_v != 0)
@@ -6297,6 +6300,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             }
             gen_op_movq(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(1)),
                         offsetof(CPUX86State,xmm_regs[reg].ZMM_Q(0)));
+            if (s->prefix & PREFIX_VEX) {
+                gen_clear_ymmh(s, reg);
+            }
             break;
         case 0x016: /* movhps */
         case 0x116: /* movhpd */
@@ -6349,6 +6355,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                         offsetof(CPUX86State,xmm_regs[reg].ZMM_L(1)));
             gen_op_movl(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_L(2)),
                         offsetof(CPUX86State,xmm_regs[reg].ZMM_L(3)));
+            if (s->prefix & PREFIX_VEX) {
+                gen_clear_ymmh(s, reg);
+            }
             break;
         case 0x178:
         case 0x378:
@@ -6470,6 +6479,19 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 tcg_gen_ld32u_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
                                  offsetof(CPUX86State, xmm_regs[reg].ZMM_L(0)));
                 gen_op_st_v(s, MO_32, s->T0, s->A0);
+            } else if (s->prefix & PREFIX_VEX) {
+                /* dst[31:0] = src[31:0], dst[127:32] = VEX.vvvv[127:32],
+                 * dst[255:128] = 0. Read src first: dst may be VEX.vvvv. */
+                TCGv_i32 low = tcg_temp_new_i32(tcg_ctx);
+                rm = (modrm & 7) | REX_B(s);
+                tcg_gen_ld_i32(tcg_ctx, low, tcg_ctx->cpu_env,
+                               offsetof(CPUX86State, xmm_regs[reg].ZMM_L(0)));
+                gen_op_movo(s, offsetof(CPUX86State, xmm_regs[rm]),
+                            offsetof(CPUX86State, xmm_regs[s->vex_v]));
+                tcg_gen_st_i32(tcg_ctx, low, tcg_ctx->cpu_env,
+                               offsetof(CPUX86State, xmm_regs[rm].ZMM_L(0)));
+                tcg_temp_free_i32(tcg_ctx, low);
+                gen_clear_ymmh(s, rm);
             } else {
                 rm = (modrm & 7) | REX_B(s);
                 gen_op_movl(s, offsetof(CPUX86State, xmm_regs[rm].ZMM_L(0)),
@@ -6481,6 +6503,19 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 gen_lea_modrm(env, s, modrm);
                 gen_stq_env_A0(s, offsetof(CPUX86State,
                                            xmm_regs[reg].ZMM_Q(0)));
+            } else if (s->prefix & PREFIX_VEX) {
+                /* dst[63:0] = src[63:0], dst[127:64] = VEX.vvvv[127:64],
+                 * dst[255:128] = 0. Read src first: dst may be VEX.vvvv. */
+                TCGv_i64 low = tcg_temp_new_i64(tcg_ctx);
+                rm = (modrm & 7) | REX_B(s);
+                tcg_gen_ld_i64(tcg_ctx, low, tcg_ctx->cpu_env,
+                               offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(0)));
+                gen_op_movo(s, offsetof(CPUX86State, xmm_regs[rm]),
+                            offsetof(CPUX86State, xmm_regs[s->vex_v]));
+                tcg_gen_st_i64(tcg_ctx, low, tcg_ctx->cpu_env,
+                               offsetof(CPUX86State, xmm_regs[rm].ZMM_Q(0)));
+                tcg_temp_free_i64(tcg_ctx, low);
+                gen_clear_ymmh(s, rm);
             } else {
                 rm = (modrm & 7) | REX_B(s);
                 gen_op_movq(s, offsetof(CPUX86State, xmm_regs[rm].ZMM_Q(0)),
@@ -6612,6 +6647,11 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             ot = mo_64_32(s->dflag);
             gen_ldst_modrm(env, s, modrm, ot, OR_TMP0, 0);
             op1_offset = offsetof(CPUX86State,xmm_regs[reg]);
+            if (s->prefix & PREFIX_VEX) {
+                /* The rest of the low 128 bits comes from VEX.vvvv. */
+                gen_op_movo(s, op1_offset,
+                            offsetof(CPUX86State, xmm_regs[s->vex_v]));
+            }
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
             if (ot == MO_32) {
                 SSEFunc_0_epi sse_fn_epi = sse_op_table3ai[(b >> 8) & 1];
@@ -6624,6 +6664,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
 #else
                 goto illegal_op;
 #endif
+            }
+            if (s->prefix & PREFIX_VEX) {
+                gen_clear_ymmh(s, reg);
             }
             break;
         case 0x02c: /* cvttps2pi */
@@ -6749,6 +6792,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                             offsetof(CPUX86State,xmm_regs[reg].ZMM_Q(0)));
                 gen_op_movq_env_0(s,
                                   offsetof(CPUX86State, xmm_regs[rm].ZMM_Q(1)));
+                if (s->prefix & PREFIX_VEX) {
+                    gen_clear_ymmh(s, rm);
+                }
             }
             break;
         case 0x2d6: /* movq2dq */
