@@ -1,5 +1,6 @@
 /*
  *  i386 CPUID helper functions
+ * Modified by NeverD contributors, 2026-12-19: initialize lazy flags and avoid redundant vector clears.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -4738,7 +4739,17 @@ static void x86_cpu_reset(CPUState *dev)
 
     xcc->parent_reset(s);
 
-    memset(env, 0, offsetof(CPUX86State, end_reset_fields));
+    /* cpu_x86_init zeroes the CPU before configuring the model. Nothing
+     * populates the vector and tile files until the engine is live. A
+     * subsequent architectural reset must clear all of them again. */
+    if (dev->uc->init_done) {
+        memset(env, 0, offsetof(CPUX86State, end_reset_fields));
+    } else {
+        size_t end = offsetof(CPUX86State, xtiledata) + sizeof(env->xtiledata);
+        memset(env, 0, offsetof(CPUX86State, xmm_regs));
+        memset((char *)env + end, 0,
+               offsetof(CPUX86State, end_reset_fields) - end);
+    }
 
     env->old_exception = -1;
 
@@ -4780,7 +4791,7 @@ static void x86_cpu_reset(CPUState *dev)
     env->eip = 0xfff0;
     env->regs[R_EDX] = env->cpuid_version;
 
-    env->eflags = 0x2;
+    cpu_load_eflags(env, 0x2, -1);
 
     /* FPU init */
     for (i = 0; i < 8; i++) {
@@ -5345,7 +5356,8 @@ static void x86_cpu_common_class_init(struct uc_struct *uc, CPUClass *oc, void *
     cc->get_phys_page_attrs_debug = x86_cpu_get_phys_page_attrs_debug;
     cc->debug_excp_handler = breakpoint_handler;
     cc->cpu_exec_enter = x86_cpu_exec_enter;
-    cc->cpu_exec_exit = x86_cpu_exec_exit;
+    /* EFLAGS reads and context accessors already use the lazy CCs and
+     * direction flag. Leave them live across execution boundaries. */
     cc->tcg_initialize = tcg_x86_init;
     cc->tlb_fill_cpu = x86_cpu_tlb_fill;
 }

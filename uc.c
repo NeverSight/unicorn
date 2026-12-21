@@ -1,5 +1,6 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
+/* Modified by NeverD contributors, 2026-12-19: x86 execution and observers. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -30,6 +31,7 @@
 #include "qemu/include/tcg/tcg-apple-jit.h"
 #include "qemu/include/qemu/queue.h"
 #include "qemu-common.h"
+#include "uc_trace.h"
 
 static void clear_deleted_hooks(uc_engine *uc);
 static uc_err uc_snapshot(uc_engine *uc);
@@ -91,14 +93,6 @@ static void *hook_append(struct list *l, struct hook *h)
     return item;
 }
 
-static void hook_invalidate_region(void *key, void *data, void *opaq)
-{
-    uc_engine *uc = (uc_engine *)opaq;
-    HookedRegion *region = (HookedRegion *)key;
-
-    uc->uc_invalidate_tb(uc, region->start, region->length);
-}
-
 static void hook_delete(void *data)
 {
     struct hook *h = (struct hook *)data;
@@ -106,7 +100,6 @@ static void hook_delete(void *data)
     h->refs--;
 
     if (h->refs == 0) {
-        g_hash_table_destroy(h->hooked_regions);
         free(h);
     }
 }
@@ -510,10 +503,8 @@ uc_err uc_close(uc_engine *uc)
         return UC_ERR_OK;
     }
 
-    // Flush all translation buffers or we leak memory allocated by MMU
-    uc->tb_flush(uc);
-
-    // Cleanup internally.
+    /* Release owns the live TB tables, code pages and SMC bitmaps.
+     * Flushing here would reset and resize them just before freeing. */
     if (uc->release) {
         uc->release(uc->tcg_ctx);
     }
@@ -526,12 +517,8 @@ uc_err uc_close(uc_engine *uc)
     /* cpu */
     qemu_vfree(uc->cpu);
 
-    /* flatviews */
-    g_hash_table_destroy(uc->flat_views);
-
-    // During flatviews destruction, we may still access memory regions.
-    // So we free them afterwards.
-    /* memory */
+    /* The common release path already dropped the cached views and
+     * mapped subregions. Release the roots and detached regions last. */
     mr = &uc->io_mem_unassigned;
     mr->destructor(mr);
     mr = uc->system_io;
@@ -584,6 +571,13 @@ UNICORN_EXPORT
 uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
 {
     UC_INIT(uc);
+#ifdef UNICORN_HAS_X86
+    if (uc->arch == UC_ARCH_X86) {
+        uc_err err = x86_read_batch(uc, regs, vals, count);
+        restore_jit_state(uc);
+        return err;
+    }
+#endif
     reg_read_t reg_read = uc->reg_read;
     void *env = uc->cpu->env_ptr;
     int mode = uc->mode;
@@ -604,15 +598,37 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
     return UC_ERR_OK;
 }
 
+/* A callback can write a new PC while a memory operation is in flight.
+ * Preserve that PC when x86 restores the instruction's budget on exit.
+ * Other targets retain the original scalar write API's behavior. */
+static inline void request_pc_change(uc_engine *uc, bool preserve_pc)
+{
+    uc->quit_request = true;
+    if (preserve_pc || uc->arch == UC_ARCH_X86) {
+        uc->skip_sync_pc_on_exit = true;
+    }
+    break_translation_loop(uc);
+}
+
 UNICORN_EXPORT
 uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
                           int count)
 {
     UC_INIT(uc);
+    int setpc = 0;
+#ifdef UNICORN_HAS_X86
+    if (uc->arch == UC_ARCH_X86) {
+        uc_err err = x86_write_batch(uc, regs, vals, count, &setpc);
+        if (!err && setpc) {
+            request_pc_change(uc, false);
+        }
+        restore_jit_state(uc);
+        return err;
+    }
+#endif
     reg_write_t reg_write = uc->reg_write;
     void *env = uc->cpu->env_ptr;
     int mode = uc->mode;
-    int setpc = 0;
     int i;
 
     for (i = 0; i < count; i++) {
@@ -626,9 +642,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
         }
     }
     if (setpc) {
-        // force to quit execution and flush TB
-        uc->quit_request = true;
-        break_translation_loop(uc);
+        request_pc_change(uc, false);
     }
 
     restore_jit_state(uc);
@@ -680,23 +694,44 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
         }
     }
     if (setpc) {
-        // force to quit execution and flush TB
-        uc->quit_request = true;
-        break_translation_loop(uc);
+        request_pc_change(uc, false);
     }
 
     restore_jit_state(uc);
     return UC_ERR_OK;
 }
 
+/* Keep the addressable size argument off the stack of the direct
+ * x86 register paths. Other architectures retain the sized dispatch. */
+static QEMU_NOINLINE uc_err
+generic_read_reg(uc_engine *uc, int regid, void *value)
+{
+    size_t size = SIZE_MAX;
+    return uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, &size);
+}
+
 UNICORN_EXPORT
 uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
 {
     UC_INIT(uc);
-    size_t size = (size_t)-1;
-    uc_err err = uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, &size);
+    uc_err err;
+#ifdef UNICORN_HAS_X86
+    if (uc->arch == UC_ARCH_X86) {
+        err = x86_read_reg(uc, regid, value);
+    } else
+#endif
+    {
+        err = generic_read_reg(uc, regid, value);
+    }
     restore_jit_state(uc);
     return err;
+}
+
+static QEMU_NOINLINE uc_err
+generic_write_reg(uc_engine *uc, int regid, const void *value, int *setpc)
+{
+    size_t size = SIZE_MAX;
+    return uc->reg_write(uc->cpu->env_ptr, uc->mode, regid, value, &size, setpc);
 }
 
 UNICORN_EXPORT
@@ -704,18 +739,21 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
 {
     UC_INIT(uc);
     int setpc = 0;
-    size_t size = (size_t)-1;
-    uc_err err =
-        uc->reg_write(uc->cpu->env_ptr, uc->mode, regid, value, &size, &setpc);
+    uc_err err;
+#ifdef UNICORN_HAS_X86
+    if (uc->arch == UC_ARCH_X86) {
+        err = x86_write_reg(uc, regid, value, &setpc);
+    } else
+#endif
+    {
+        err = generic_write_reg(uc, regid, value, &setpc);
+    }
     if (err) {
         restore_jit_state(uc);
         return err;
     }
     if (setpc) {
-        // force to quit execution and flush TB
-        uc->quit_request = true;
-        uc->skip_sync_pc_on_exit = true;
-        break_translation_loop(uc);
+        request_pc_change(uc, true);
     }
 
     restore_jit_state(uc);
@@ -743,9 +781,7 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
         return err;
     }
     if (setpc) {
-        // force to quit execution and flush TB
-        uc->quit_request = true;
-        break_translation_loop(uc);
+        request_pc_change(uc, false);
     }
 
     restore_jit_state(uc);
@@ -763,24 +799,30 @@ static uint64_t memory_region_len(uc_engine *uc, MemoryRegion *mr,
     return (uint64_t)MIN(count, end - address);
 }
 
-// check if a memory area is mapped
-// this is complicated because an area can overlap adjacent blocks
-static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
+/* Validate every interval before copying across boundaries. Keep the
+ * first translation for the caller, including the common one-region case.
+ * Callers handle empty requests without touching guest memory. */
+static MemoryRegion *check_mem_area(uc_engine *uc, uint64_t address,
+                                    uint64_t size)
 {
-    size_t count = 0, len;
+    MemoryRegion *first = NULL;
 
-    while (count < size) {
-        MemoryRegion *mr = uc->memory_mapping(uc, address);
-        if (mr) {
-            len = memory_region_len(uc, mr, address, size - count);
-            count += len;
-            address += len;
-        } else { // this address is not mapped in yet
-            break;
-        }
+    if (size && address + size - 1 < address) {
+        return NULL;
     }
-
-    return (count == size);
+    while (size) {
+        MemoryRegion *mr = uc->memory_mapping(uc, address);
+        if (!mr) {
+            return NULL;
+        }
+        if (!first) {
+            first = mr;
+        }
+        uint64_t len = memory_region_len(uc, mr, address, size);
+        address += len;
+        size -= len;
+    }
+    return first;
 }
 
 uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
@@ -918,101 +960,65 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
 UNICORN_EXPORT
 uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
 {
-    uint64_t count = 0, len;
     uint8_t *bytes = _bytes;
+    MemoryRegion *mr;
 
     UC_INIT(uc);
-
-    if (!check_mem_area(uc, address, size)) {
-        restore_jit_state(uc);
-        return UC_ERR_READ_UNMAPPED;
-    }
-
-    // memory area can overlap adjacent memory blocks
-    while (count < size) {
-        MemoryRegion *mr = uc->memory_mapping(uc, address);
-        if (mr) {
-            len = memory_region_len(uc, mr, address, size - count);
-            if (uc->read_mem(&uc->address_space_memory, address, bytes, len) ==
-                false) {
-                break;
-            }
-            count += len;
-            address += len;
-            bytes += len;
-        } else { // this address is not mapped in yet
+    mr = check_mem_area(uc, address, size);
+    while (size && mr) {
+        uint64_t len = memory_region_len(uc, mr, address, size);
+        if (mr->ram && mr->container == uc->system_memory &&
+            !uc->snapshot_level) {
+            memcpy(bytes, mr->ram_block->host + (address - mr->addr), len);
+        } else if (!uc->read_mem(&uc->address_space_memory, address, bytes,
+                                 len)) {
             break;
         }
+        size -= len;
+        address += len;
+        bytes += len;
+        if (size) {
+            mr = uc->memory_mapping(uc, address);
+        }
     }
-
-    if (count == size) {
-        restore_jit_state(uc);
-        return UC_ERR_OK;
-    } else {
-        restore_jit_state(uc);
-        return UC_ERR_READ_UNMAPPED;
-    }
+    restore_jit_state(uc);
+    return size ? UC_ERR_READ_UNMAPPED : UC_ERR_OK;
 }
 
 UNICORN_EXPORT
 uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
                     uint64_t size)
 {
-    uint64_t count = 0, len;
     const uint8_t *bytes = _bytes;
+    MemoryRegion *mr;
 
     UC_INIT(uc);
-
-    if (!check_mem_area(uc, address, size)) {
-        restore_jit_state(uc);
-        return UC_ERR_WRITE_UNMAPPED;
-    }
-
-    // memory area can overlap adjacent memory blocks
-    while (count < size) {
-        MemoryRegion *mr = uc->memory_mapping(uc, address);
-        if (mr) {
-            uint32_t operms = mr->perms;
+    mr = check_mem_area(uc, address, size);
+    while (size && mr) {
+        uint64_t len = memory_region_len(uc, mr, address, size);
+        if (uc->snapshot_level && mr->ram &&
+            mr->priority < uc->snapshot_level) {
             uint64_t align = uc->target_page_align;
-            if (!(operms & UC_PROT_WRITE)) { // write protected
-                // but this is not the program accessing memory, so temporarily
-                // mark writable
-                uc->readonly_mem(mr, false);
+            mr = uc->memory_cow(uc, mr, address & ~align,
+                                (len + (address & align) + align) & ~align);
+            if (!mr) {
+                restore_jit_state(uc);
+                return UC_ERR_NOMEM;
             }
-
-            len = memory_region_len(uc, mr, address, size - count);
-            if (uc->snapshot_level && uc->snapshot_level > mr->priority) {
-                mr = uc->memory_cow(uc, mr, address & ~align,
-                                    (len + (address & align) + align) & ~align);
-                if (!mr) {
-                    return UC_ERR_NOMEM;
-                }
-            }
-            if (uc->write_mem(&uc->address_space_memory, address, bytes, len) ==
-                false) {
-                break;
-            }
-
-            if (!(operms & UC_PROT_WRITE)) { // write protected
-                // now write protect it again
-                uc->readonly_mem(mr, true);
-            }
-
-            count += len;
-            address += len;
-            bytes += len;
-        } else { // this address is not mapped in yet
+        }
+        if (!uc->write_mem(&uc->address_space_memory, mr, address, bytes,
+                           len)) {
             break;
         }
+        size -= len;
+        address += len;
+        bytes += len;
+        if (size) {
+            mr = uc->memory_mapping(uc, address);
+        }
     }
-
-    if (count == size) {
-        restore_jit_state(uc);
-        return UC_ERR_OK;
-    } else {
-        restore_jit_state(uc);
-        return UC_ERR_WRITE_UNMAPPED;
-    }
+    restore_jit_state(uc);
+    return size ? UC_ERR_WRITE_UNMAPPED : UC_ERR_OK;
 }
 
 #define TIMEOUT_STEP 2 // microseconds
@@ -1059,7 +1065,22 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
     }
 }
 
-static void clear_deleted_hooks(uc_engine *uc)
+static bool x86_block_budget(const uc_engine *uc)
+{
+    return uc->arch == UC_ARCH_X86 &&
+           (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64);
+}
+
+static void adjust_hook_entries(uc_engine *uc, int index, int delta)
+{
+    uc->hooks_count[index] += delta;
+    uc->active_hook_entries += delta;
+    if (uc->refresh_fast_guard) {
+        uc->refresh_fast_guard(uc);
+    }
+}
+
+static QEMU_NOINLINE void clear_deleted_hooks(uc_engine *uc)
 {
     struct list_item *cur;
     struct hook *hook;
@@ -1078,33 +1099,56 @@ static void clear_deleted_hooks(uc_engine *uc)
     list_clear(&uc->hooks_to_del);
 }
 
-UNICORN_EXPORT
-uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
-                    uint64_t timeout, size_t count)
+/* Give one-off traces a cheap first pass and amortize translation only
+ * after repeated calls to the same interval. This is a scheduling hint,
+ * never a cache key. Each translated entry still goes through tb_find. */
+#define X86_TRACE_JIT_AFTER 64
+static bool cold_x86_trace(uc_engine *uc, uint64_t begin, uint64_t until)
 {
-    uc_err err;
-
-    // reset the counter
-    uc->emu_counter = 0;
-    uc->invalid_error = UC_ERR_OK;
-    uc->emulation_done = false;
-    uc->size_recur_mem = 0;
-    uc->timed_out = false;
-    uc->first_tb = true;
-
-    // Avoid nested uc_emu_start saves wrong jit states.
-    if (uc->nested_level == 0) {
-        UC_INIT(uc);
+    if (uc->arch != UC_ARCH_X86 || !uc->active_hook_entries ||
+        !uc_x86_trace_eligible(uc)) {
+        return false;
     }
-
-    // Advance the nested levels. We must decrease the level count by one when
-    // we return from uc_emu_start.
-    if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
-        // We can't support so many nested levels.
-        return UC_ERR_RESOURCE;
+    if (uc->traced_begin != begin || uc->exits[0] != until) {
+        uc->traced_begin = begin;
+        uc->traced_runs = 0;
     }
-    uc->nested_level++;
+    if (uc->traced_runs >= X86_TRACE_JIT_AFTER) {
+        return false;
+    }
+    uc->traced_runs++;
+    return true;
+}
 
+#ifdef UNICORN_HAS_X86
+/* After its cold-trace phase, a repeated observed interval needs nothing
+ * else from start_vm: cold_x86_trace would neither change state nor ask
+ * for a scalar entry, and the caller has excluded count hooks, timeouts,
+ * exit lists, snapshots and MMIO. Make the same assignments start_vm makes
+ * for this run and resume the CPU. Kept out of line: uc_emu_start is on
+ * the single-step path, which is sensitive to its size. */
+static QEMU_NOINLINE QEMU_ALIGNED(64) bool
+x86_observed_repeat(uc_engine *uc, uint64_t begin, uint64_t until, uint64_t pc)
+{
+    if (uc->nested_level != 1 || uc->traced_begin != begin ||
+        uc->exits[0] != until || uc->traced_runs < X86_TRACE_JIT_AFTER) {
+        return false;
+    }
+    uc->skip_sync_pc_on_exit = false;
+    uc->stop_request = false;
+    uc->emu_count = 0;
+    uc->scalar_entry = false;
+    uc->exits[0] = until;
+    x86_observed_run(uc, pc);
+    return true;
+}
+#endif
+
+/* Keep VM setup, timer creation and callbacks off the resident step path. */
+static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
+                                     uint64_t until, uint64_t timeout,
+                                     size_t count)
+{
     uint32_t begin_pc32 = READ_DWORD(begin);
     switch (uc->arch) {
     default:
@@ -1116,6 +1160,13 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 #endif
 #ifdef UNICORN_HAS_X86
     case UC_ARCH_X86:
+        /* At top level there is no running TB to interrupt. Nested starts
+         * still need the PC-write side effects for the suspended caller. */
+        if (uc->nested_level == 1 &&
+            (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64)) {
+            uc->set_pc(uc, uc->mode == UC_MODE_32 ? begin_pc32 : begin);
+            break;
+        }
         switch (uc->mode) {
         default:
             break;
@@ -1204,8 +1255,15 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         // In this case, we have to drop all translated blocks.
         uc->tb_flush(uc);
     }
-    // set up count hook to count instructions.
-    if (count > 0 && uc->count_hook == 0) {
+    const bool block_budget = x86_block_budget(uc);
+    const bool unobserved = block_budget && uc->nested_level == 1 &&
+                            !uc->active_hook_entries && !uc->mapped_mmio_count;
+    uc->scalar_entry = (unobserved || cold_x86_trace(uc, begin, until)) &&
+                       !uc->use_exits &&
+                       !uc->snapshot_level && !uc->mapped_mmio_count;
+    /* A counted x86 TB checks its own allowance, including on direct
+     * and nested entries. No synthetic instruction observer is needed. */
+    if (count > 0 && uc->count_hook == 0 && !block_budget) {
         uc_err err;
         // callback to count instructions must be run before everything else,
         // so instead of appending, we must insert the hook at the begin
@@ -1216,7 +1274,6 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
         // restore to append mode for uc_hook_add()
         uc->hook_insert = 0;
         if (err != UC_ERR_OK) {
-            uc->nested_level--;
             return err;
         }
     }
@@ -1232,31 +1289,105 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
     }
 
     uc->vm_start(uc);
+    return UC_ERR_OK;
+}
 
-    uc->nested_level--;
+static inline void reset_run(uc_engine *uc)
+{
+    uc->emu_counter = 0;
+    uc->invalid_error = UC_ERR_OK;
+    uc->emulation_done = false;
+    uc->size_recur_mem = 0;
+    uc->timed_out = false;
+}
 
-    // emulation is done if and only if we exit the outer uc_emu_start
-    // or we may lost uc_emu_stop
-    if (uc->nested_level == 0) {
-        uc->emulation_done = true;
+static inline uc_err take_run_error(uc_engine *uc)
+{
+    uc_err err = uc->invalid_error;
+    uc->invalid_error = UC_ERR_OK;
+    return err;
+}
 
-        // remove hooks to delete
-        // make sure we delete all hooks at the first level.
-        clear_deleted_hooks(uc);
-
-        restore_jit_state(uc);
+/* Only a callback can suspend another run. Keep the outer x86
+ * instruction budget live across both normal and failed nested starts. */
+static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
+                                        uint64_t until, uint64_t timeout,
+                                        size_t count)
+{
+    if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
+        return UC_ERR_RESOURCE;
     }
-
-    if (timeout) {
-        // wait for the timer to finish
+    size_t saved_count = uc->emu_count;
+    size_t saved_counter = uc->emu_counter;
+    reset_run(uc);
+    ++uc->nested_level;
+    uc_err err = start_vm(uc, begin, until, timeout, count);
+    --uc->nested_level;
+    /* The outer run resumes inside a callback with its own exit. */
+    if (uc->refresh_fast_guard) {
+        uc->refresh_fast_guard(uc);
+    }
+    if (timeout && err == UC_ERR_OK) {
         qemu_thread_join(&uc->timer);
     }
+    if (uc->arch == UC_ARCH_X86) {
+        uc->emu_count = saved_count;
+        uc->emu_counter = saved_counter;
+    }
+    return err ? err : take_run_error(uc);
+}
 
-    // We may be in a nested uc_emu_start and thus clear invalid_error
-    // once we are done.
-    err = uc->invalid_error;
-    uc->invalid_error = 0;
-    return err;
+/* Aligned like the x86 step entries it calls: a step is timed per call. */
+UNICORN_EXPORT
+QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
+                                     uint64_t until, uint64_t timeout,
+                                     size_t count)
+{
+    if (unlikely(uc->nested_level)) {
+        return start_nested(uc, begin, until, timeout, count);
+    }
+    reset_run(uc);
+    UC_INIT(uc);
+    uc->nested_level = 1;
+    uc_err err = UC_ERR_OK;
+
+#ifdef UNICORN_HAS_X86
+    bool resident = false;
+    if (!timeout && x86_block_budget(uc) &&
+        !uc->use_exits && !uc->snapshot_level && !uc->count_hook &&
+        !uc->mapped_mmio_count) {
+        uint64_t pc = uc->mode == UC_MODE_32 ? READ_DWORD(begin) : begin;
+        if (!uc->active_hook_entries) {
+            resident = x86_resident_scalar(uc, pc, until, count);
+            if (resident) {
+                uc->emu_count = count;
+                uc->exits[0] = until;
+            }
+        } else if (count == 1) {
+            /* The callback path publishes the count and PC before
+             * calling any observers, and gives a memory step an exception
+             * target. */
+            resident = x86_observed_step(uc, pc, until);
+        } else if (!count) {
+            resident = x86_observed_repeat(uc, begin, until, pc);
+        }
+    }
+    if (!resident)
+#endif
+    {
+        err = start_vm(uc, begin, until, timeout, count);
+    }
+
+    uc->nested_level = 0;
+    uc->emulation_done = true;
+    if (uc->hooks_to_del.head) {
+        clear_deleted_hooks(uc);
+    }
+    restore_jit_state(uc);
+    if (timeout && err == UC_ERR_OK) {
+        qemu_thread_join(&uc->timer);
+    }
+    return err ? err : take_run_error(uc);
 }
 
 UNICORN_EXPORT
@@ -1323,25 +1454,34 @@ static bool memory_overlap(struct uc_struct *uc, uint64_t begin, size_t size)
     return false;
 }
 
+static bool reserve_mapped_blocks(uc_engine *uc, unsigned extra)
+{
+    uint64_t count = uc->mapped_block_count;
+    uint64_t cap = QEMU_ALIGN_UP(count, MEM_BLOCK_INCR);
+    MemoryRegion **regions;
+
+    if (count + extra <= cap) {
+        return true;
+    }
+    cap = QEMU_ALIGN_UP(count + extra, MEM_BLOCK_INCR);
+    if (cap > UINT32_MAX || cap > SIZE_MAX / sizeof(*regions)) {
+        return false;
+    }
+    regions = g_realloc(uc->mapped_blocks, cap * sizeof(*regions));
+    if (!regions) {
+        return false;
+    }
+    uc->mapped_blocks = regions;
+    return true;
+}
+
 // common setup/error checking shared between uc_mem_map and uc_mem_map_ptr
 static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
 {
-
-    MemoryRegion **regions;
     int pos;
 
-    if (block == NULL) {
+    if (!block || !reserve_mapped_blocks(uc, 1)) {
         return UC_ERR_NOMEM;
-    }
-
-    if ((uc->mapped_block_count & (MEM_BLOCK_INCR - 1)) == 0) { // time to grow
-        regions = (MemoryRegion **)g_realloc(
-            uc->mapped_blocks,
-            sizeof(MemoryRegion *) * (uc->mapped_block_count + MEM_BLOCK_INCR));
-        if (regions == NULL) {
-            return UC_ERR_NOMEM;
-        }
-        uc->mapped_blocks = regions;
     }
 
     pos = bsearch_mapped_blocks(uc, block->addr);
@@ -1352,6 +1492,9 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
 
     uc->mapped_blocks[pos] = block;
     uc->mapped_block_count++;
+    if (!block->ram) {
+        uc->mapped_mmio_count++;
+    }
 
     return UC_ERR_OK;
 }
@@ -1382,6 +1525,11 @@ static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
     // check for only valid permissions
     if ((perms & ~UC_PROT_ALL) != 0) {
         return UC_ERR_ARG;
+    }
+
+    /* The backing allocator and slice descriptors use host sizes. */
+    if (size > SIZE_MAX) {
+        return UC_ERR_NOMEM;
     }
 
     // this area overlaps existing mapped regions?
@@ -1456,23 +1604,6 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
                                         user_data_read, user_data_write));
     restore_jit_state(uc);
     return res;
-}
-
-// Create a backup copy of the indicated MemoryRegion.
-// Generally used in prepartion for splitting a MemoryRegion.
-static uint8_t *copy_region(struct uc_struct *uc, MemoryRegion *mr)
-{
-    uint8_t *block = (uint8_t *)g_malloc0((uint64_t)int128_get64(mr->size));
-    if (block != NULL) {
-        uc_err err =
-            uc_mem_read(uc, mr->addr, block, (uint64_t)int128_get64(mr->size));
-        if (err != UC_ERR_OK) {
-            free(block);
-            block = NULL;
-        }
-    }
-
-    return block;
 }
 
 /*
@@ -1554,165 +1685,48 @@ static bool split_mmio_region(struct uc_struct *uc, MemoryRegion *mr,
     return true;
 }
 
-/*
-   Split the given MemoryRegion at the indicated address for the indicated size
-   this may result in the create of up to 3 spanning sections. If the delete
-   parameter is true, the no new section will be created to replace the indicate
-   range. This functions exists to support uc_mem_protect and uc_mem_unmap.
-
-   This is a static function and callers have already done some preliminary
-   parameter validation.
-
-   The do_delete argument indicates that we are being called to support
-   uc_mem_unmap. In this case we save some time by choosing NOT to remap
-   the areas that are intended to get unmapped
- */
-// TODO: investigate whether qemu region manipulation functions already offered
-// this capability
-static bool split_region(struct uc_struct *uc, MemoryRegion *mr,
-                         uint64_t address, uint64_t size, bool do_delete)
+/* The caller has clipped the range to one mapped region. At most a
+ * prefix, the protected middle and a suffix survive. Use relative lengths
+ * so the final guest page can end exactly at 2^64. */
+static bool split_region(uc_engine *uc, MemoryRegion *mr, uint64_t address,
+                         uint64_t size, bool do_delete)
 {
-    uint8_t *backup;
-    uint32_t perms;
-    uint64_t begin, end, chunk_end;
-    uint64_t l_size, m_size, r_size;
-    RAMBlock *block = NULL;
-    bool prealloc = false;
+    struct uc_ram_slice parts[3] = {0};
+    uint64_t total = int128_get64(mr->size);
+    uint64_t left = address - mr->addr;
+    unsigned n = 0;
+    int pos;
 
-    chunk_end = address + size;
-
-    // if this region belongs to area [address, address+size],
-    // then there is no work to do.
-    if (address <= mr->addr && chunk_end >= mr->end) {
+    if (!size || (!left && size == total)) {
         return true;
     }
-
-    if (size == 0) {
-        // trivial case
-        return true;
-    }
-
-    if (address >= mr->end || chunk_end <= mr->addr) {
-        // impossible case
+    if (left >= total || size > total - left) {
         return false;
     }
+    if (left) {
+        parts[n++].size = left;
+    }
+    if (!do_delete) {
+        parts[n].offset = left;
+        parts[n++].size = size;
+    }
+    if (size < total - left) {
+        parts[n].offset = left + size;
+        parts[n++].size = total - left - size;
+    }
 
-    // Find the correct and large enough (which contains our target mr)
-    // to create the content backup.
-    block = mr->ram_block;
-
-    if (block == NULL) {
+    pos = bsearch_mapped_blocks(uc, mr->addr);
+    if ((unsigned)pos >= uc->mapped_block_count || uc->mapped_blocks[pos] != mr ||
+        !reserve_mapped_blocks(uc, n - 1) || !uc->split_ram(mr, parts, n)) {
         return false;
     }
-
-    // RAM_PREALLOC is not defined outside exec.c and I didn't feel like
-    // moving it
-    prealloc = !!(block->flags & 1);
-
-    if (block->flags & 1) {
-        backup = block->host;
-    } else {
-        backup = copy_region(uc, mr);
-        if (backup == NULL) {
-            return false;
-        }
+    memmove(uc->mapped_blocks + pos + n, uc->mapped_blocks + pos + 1,
+            (uc->mapped_block_count - pos - 1) * sizeof(*uc->mapped_blocks));
+    for (unsigned i = 0; i < n; ++i) {
+        uc->mapped_blocks[pos + i] = parts[i].region;
     }
-
-    // save the essential information required for the split before mr gets
-    // deleted
-    perms = mr->perms;
-    begin = mr->addr;
-    end = mr->end;
-
-    // unmap this region first, then do split it later
-    if (uc_mem_unmap(uc, mr->addr, (uint64_t)int128_get64(mr->size)) !=
-        UC_ERR_OK) {
-        goto error;
-    }
-
-    /* overlapping cases
-     *               |------mr------|
-     * case 1    |---size--|
-     * case 2           |--size--|
-     * case 3                  |---size--|
-     */
-
-    // adjust some things
-    if (address < begin) {
-        address = begin;
-    }
-    if (chunk_end > end) {
-        chunk_end = end;
-    }
-
-    // compute sub region sizes
-    l_size = (uint64_t)(address - begin);
-    r_size = (uint64_t)(end - chunk_end);
-    m_size = (uint64_t)(chunk_end - address);
-
-    // If there are error in any of the below operations, things are too far
-    // gone at that point to recover. Could try to remap orignal region, but
-    // these smaller allocation just failed so no guarantee that we can recover
-    // the original allocation at this point
-    if (l_size > 0) {
-        if (!prealloc) {
-            if (uc_mem_map(uc, begin, l_size, perms) != UC_ERR_OK) {
-                goto error;
-            }
-            if (uc_mem_write(uc, begin, backup, l_size) != UC_ERR_OK) {
-                goto error;
-            }
-        } else {
-            if (uc_mem_map_ptr(uc, begin, l_size, perms, backup) != UC_ERR_OK) {
-                goto error;
-            }
-        }
-    }
-
-    if (m_size > 0 && !do_delete) {
-        if (!prealloc) {
-            if (uc_mem_map(uc, address, m_size, perms) != UC_ERR_OK) {
-                goto error;
-            }
-            if (uc_mem_write(uc, address, backup + l_size, m_size) !=
-                UC_ERR_OK) {
-                goto error;
-            }
-        } else {
-            if (uc_mem_map_ptr(uc, address, m_size, perms, backup + l_size) !=
-                UC_ERR_OK) {
-                goto error;
-            }
-        }
-    }
-
-    if (r_size > 0) {
-        if (!prealloc) {
-            if (uc_mem_map(uc, chunk_end, r_size, perms) != UC_ERR_OK) {
-                goto error;
-            }
-            if (uc_mem_write(uc, chunk_end, backup + l_size + m_size, r_size) !=
-                UC_ERR_OK) {
-                goto error;
-            }
-        } else {
-            if (uc_mem_map_ptr(uc, chunk_end, r_size, perms,
-                               backup + l_size + m_size) != UC_ERR_OK) {
-                goto error;
-            }
-        }
-    }
-
-    if (!prealloc) {
-        free(backup);
-    }
+    uc->mapped_block_count += n - 1;
     return true;
-
-error:
-    if (!prealloc) {
-        free(backup);
-    }
-    return false;
 }
 
 UNICORN_EXPORT
@@ -1788,8 +1802,7 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
             if (mr->perms != perms) {
                 permissions_changed = true;
             }
-            mr->perms = perms;
-            uc->readonly_mem(mr, (perms & UC_PROT_WRITE) == 0);
+            uc->protect_ram(mr, perms);
 
         } else {
             if (!split_mmio_region(uc, mr, addr, len, false)) {
@@ -1812,7 +1825,7 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
     // place
     if (remove_exec) {
         pc = uc->get_pc(uc);
-        if (pc < address + size && pc >= address) {
+        if (pc - address < size) {
             uc->quit_request = true;
             uc_emu_stop(uc);
         }
@@ -1924,6 +1937,14 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
     return UC_ERR_OK;
 }
 
+static void refresh_memory_hooks(uc_engine *uc, int type)
+{
+    if (type & (UC_HOOK_MEM_READ | UC_HOOK_MEM_READ_AFTER |
+                UC_HOOK_MEM_WRITE | UC_HOOK_MEM_WRITE_AFTER)) {
+        uc->refresh_tlb_hooks(uc);
+    }
+}
+
 UNICORN_EXPORT
 uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
                    void *user_data, uint64_t begin, uint64_t end, ...)
@@ -1946,8 +1967,6 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     hook->user_data = user_data;
     hook->refs = 0;
     hook->to_delete = false;
-    hook->hooked_regions = g_hash_table_new_full(
-        hooked_regions_hash, hooked_regions_equal, g_free, NULL);
     *hh = (uc_hook)hook;
 
     // UC_HOOK_INSN has an extra argument for instruction ID
@@ -1980,7 +1999,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
             }
         }
 
-        uc->hooks_count[UC_HOOK_INSN_IDX]++;
+        adjust_hook_entries(uc, UC_HOOK_INSN_IDX, 1);
         restore_jit_state(uc);
         return UC_ERR_OK;
     }
@@ -2015,7 +2034,10 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
             }
         }
 
-        uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX]++;
+        adjust_hook_entries(uc, UC_HOOK_TCG_OPCODE_IDX, 1);
+        /* An opcode call site embeds the hook pointer in generated code. */
+        uc->invalidate_trace(uc, hook);
+        restore_jit_state(uc);
         return UC_ERR_OK;
     }
 
@@ -2036,7 +2058,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
                         return UC_ERR_NOMEM;
                     }
                 }
-                uc->hooks_count[i]++;
+                adjust_hook_entries(uc, i, 1);
             }
         }
         i++;
@@ -2046,6 +2068,13 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     // TODO: return an error?
     if (hook->refs == 0) {
         free(hook);
+    } else {
+        refresh_memory_hooks(uc, type);
+        /* The internal x86 instruction counter has a dedicated TB key. */
+        if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK)) &&
+            !(uc->hook_insert && uc->arch == UC_ARCH_X86)) {
+            uc->invalidate_trace(uc, hook);
+        }
     }
 
     restore_jit_state(uc);
@@ -2056,6 +2085,7 @@ UNICORN_EXPORT
 uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
 {
     int i;
+    int removed = 0;
     struct hook *hook = (struct hook *)hh;
 
     UC_INIT(uc);
@@ -2067,15 +2097,24 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
     // and store the type mask in the hook pointer.
     for (i = 0; i < UC_HOOK_MAX; i++) {
         if (list_exists(&uc->hook[i], (void *)hook)) {
-            g_hash_table_foreach(hook->hooked_regions, hook_invalidate_region,
-                                 uc);
-            g_hash_table_remove_all(hook->hooked_regions);
+            /* Deletion of one handle may span several lists. A second
+             * request before deferred cleanup must not decrement twice. */
+            if (!removed && hook->to_delete) {
+                break;
+            }
+            if (!removed && hh != uc->count_hook &&
+                (hook->type &
+                 (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_TCG_OPCODE))) {
+                uc->invalidate_trace(uc, hook);
+            }
             hook->to_delete = true;
-            uc->hooks_count[i]--;
+            removed = hook->type;
+            adjust_hook_entries(uc, i, -1);
             hook_append(&uc->hooks_to_del, hook);
         }
     }
 
+    refresh_memory_hooks(uc, removed);
     restore_jit_state(uc);
     return UC_ERR_OK;
 }
@@ -2084,15 +2123,13 @@ UNICORN_EXPORT
 uc_err uc_hook_set_user_data(uc_engine *uc, uc_hook hh, void *user_data)
 {
     struct hook *hook = (struct hook *)hh;
-    if (hook->type == UC_HOOK_BLOCK || hook->type == UC_HOOK_CODE) {
+    if (hook->type & (UC_HOOK_BLOCK | UC_HOOK_CODE)) {
         if (uc->nested_level) {
             return UC_ERR_ARG;
         }
-        if (hook->end < hook->begin) {
-            uc->tb_flush(uc);
-        } else {
-            uc->uc_invalidate_tb(uc, hook->begin, hook->end - hook->begin);
-        }
+        UC_INIT(uc);
+        uc->invalidate_trace(uc, hook);
+        restore_jit_state(uc);
     }
     hook->user_data = user_data;
     return UC_ERR_OK;
@@ -2138,68 +2175,7 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
                          int64_t address)
 {
     struct uc_struct *uc = handle;
-    struct list_item *cur;
-    struct hook *hook;
-    int hook_flags =
-        index &
-        UC_HOOK_FLAG_MASK; // The index here may contain additional flags. See
-                           // the comments of uc_hook_idx for details.
-    // bool not_allow_stop = (size & UC_HOOK_FLAG_NO_STOP) || (hook_flags &
-    // UC_HOOK_FLAG_NO_STOP);
-    bool not_allow_stop = hook_flags & UC_HOOK_FLAG_NO_STOP;
-
-    index = index & UC_HOOK_IDX_MASK;
-    // // Like hook index, only low 6 bits of size is used for representing
-    // sizes. size = size & UC_HOOK_IDX_MASK;
-
-    // This has been done in tcg code.
-    // sync PC in CPUArchState with address
-    // if (uc->set_pc) {
-    //     uc->set_pc(uc, address);
-    // }
-
-    // the last callback may already asked to stop emulation
-    if (uc->stop_request && !not_allow_stop) {
-        return;
-    } else if (not_allow_stop && uc->stop_request) {
-        revert_uc_emu_stop(uc);
-    }
-
-    for (cur = uc->hook[index].head;
-         cur != NULL && (hook = (struct hook *)cur->data); cur = cur->next) {
-        if (hook->to_delete) {
-            continue;
-        }
-
-        // on invalid block/instruction, call instruction counter (if enable),
-        // then quit
-        if (size == 0) {
-            if (index == UC_HOOK_CODE_IDX && uc->count_hook) {
-                // this is the instruction counter (first hook in the list)
-                JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
-                    uc, address, size, hook->user_data));
-            }
-
-            return;
-        }
-
-        if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
-            JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
-                uc, address, size, hook->user_data));
-        }
-
-        // the last callback may already asked to stop emulation
-        // Unicorn:
-        //   In an ARM IT block, we behave like the emulation continues
-        //   normally. No check_exit_request is generated and the hooks are
-        //   triggered normally. In other words, the whole IT block is treated
-        //   as a single instruction.
-        if (not_allow_stop && uc->stop_request) {
-            revert_uc_emu_stop(uc);
-        } else if (!not_allow_stop && uc->stop_request) {
-            break;
-        }
-    }
+    uc_dispatch_trace(uc, index, address, size);
 }
 
 UNICORN_EXPORT
@@ -2276,8 +2252,9 @@ uc_err uc_context_alloc(uc_engine *uc, uc_context **context)
 
     UC_INIT(uc);
 
-    *_context = g_malloc(size);
+    *_context = qemu_try_memalign(UC_CONTEXT_ALIGNMENT, size);
     if (*_context) {
+        memset(*_context, 0, sizeof(uc_context));
         (*_context)->context_size = size - sizeof(uc_context);
         (*_context)->arch = uc->arch;
         (*_context)->mode = uc->mode;
@@ -2334,8 +2311,6 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
             restore_jit_state(uc);
             return ret;
         }
-        context->ramblock_freed = uc->ram_list.freed;
-        context->last_block = uc->ram_list.last_block;
         uc->tcg_flush_tlb(uc);
     }
 
@@ -2613,8 +2588,8 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
             return ret;
         }
         uc_snapshot(uc);
-        uc->ram_list.freed = context->ramblock_freed;
-        uc->ram_list.last_block = context->last_block;
+        /* RAM allocation hints describe the live block list. Restoring
+         * them from a snapshot could reintroduce an obsolete tail. */
         uc->tcg_flush_tlb(uc);
     }
 
@@ -2639,7 +2614,8 @@ uc_err uc_context_free(uc_context *context)
         free(context->fv->ranges);
         g_free(context->fv);
     }
-    return uc_free(context);
+    qemu_vfree(context);
+    return UC_ERR_OK;
 }
 
 typedef struct _uc_ctl_exit_request {
@@ -2745,7 +2721,10 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
     case UC_CTL_UC_USE_EXITS: {
         if (rw == UC_CTL_IO_WRITE) {
             int use_exits = va_arg(args, int);
-            uc->use_exits = use_exits;
+            uc->use_exits = use_exits != 0;
+            if (uc->refresh_fast_guard) {
+                uc->refresh_fast_guard(uc);
+            }
         } else {
             err = UC_ERR_ARG;
         }

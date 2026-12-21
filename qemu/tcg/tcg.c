@@ -2,6 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: cache recovery data and emit TB prefixes.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -45,6 +46,17 @@
 #include "exec/exec-all.h"
 
 #include "tcg/tcg-op.h"
+
+#ifdef TCG_TARGET_SHARED_CONSTRAINTS
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#ifdef __ATOMIC_ACQUIRE
+#define TCG_SHARED_LAZY_CONSTRAINTS
+#endif
+#endif
+#endif
 
 #if UINTPTR_MAX == UINT32_MAX
 # define ELF_CLASS  ELFCLASS32
@@ -304,10 +316,11 @@ static int ptr_cmp_tb_tc(const void *ptr, const struct tb_tc *s)
     return 0;
 }
 
-static gint tb_tc_cmp(gconstpointer ap, gconstpointer bp)
+static gint tb_tc_cmp(gconstpointer ap, gconstpointer bp, gpointer data)
 {
     const struct tb_tc *a = ap;
     const struct tb_tc *b = bp;
+    (void)data;
 
     /*
      * When both sizes are set, we know this isn't a lookup.
@@ -337,6 +350,21 @@ static gint tb_tc_cmp(gconstpointer ap, gconstpointer bp)
 
 void tcg_tb_insert(TCGContext *tcg_ctx, TranslationBlock *tb)
 {
+#ifdef TARGET_I386
+    /* The last instruction byte can lie past tb->size for an inline loop.
+     * A synthetic halt also depends on the exit immediately after the
+     * covered bytes. Keep the bound conservative across deletions and wrap. */
+    unsigned span = tb_code_span(tb);
+    uint64_t last = tb->pc + span;
+    if (last < tb->pc) {
+        last = UINT64_MAX;
+    } else if (span && !(tb_cflags(tb) & CF_UC_EXIT)) {
+        --last;
+    }
+    if (last > tcg_ctx->x86_last_code_byte) {
+        tcg_ctx->x86_last_code_byte = last;
+    }
+#endif
     g_tree_insert(tcg_ctx->tree, &tb->tc, tb);
 }
 
@@ -450,6 +478,13 @@ static inline bool tcg_region_initial_alloc__locked(TCGContext *s)
 /* Call from a safe-work context */
 void tcg_region_reset_all(TCGContext *tcg_ctx)
 {
+    /* Return addresses and TB storage can both be reused after a flush. */
+    tcg_ctx->uc->last_tb = NULL;
+    tcg_ctx->x86_last_code_byte = 0;
+    memset(tcg_ctx->restore_cache, 0, sizeof(tcg_ctx->restore_cache));
+    if (!tcg_ctx->code_gen_prologue) {
+        return;
+    }
     tcg_ctx->region.current = 0;
     tcg_ctx->region.agg_size_full = 0;
 
@@ -537,7 +572,6 @@ void tcg_region_init(TCGContext *tcg_ctx)
         (void)qemu_mprotect_none(end, page_size);
     }
 
-    tcg_ctx->tree = g_tree_new(tb_tc_cmp);
     // Unicorn: Though this code is taken from CONFIG_USER_ONLY, it is crucial or
     //          tcg_ctx->region.current is 0 and we will miss a tb_flush when the
     //          buffer gets full.
@@ -659,118 +693,161 @@ typedef struct TCGHelperInfo {
 static const TCGHelperInfo all_helpers[] = {
 #include "exec/helper-tcg.h"
 };
+QEMU_BUILD_BUG_ON(ARRAY_SIZE(all_helpers) != TCG_HELPER_ID_COUNT);
 
+static void tcg_gen_call_info(TCGContext *s, const TCGHelperInfo *info,
+                              TCGTemp *ret, int nargs, TCGTemp **args);
+
+#ifdef TCG_TARGET_SHARED_CONSTRAINTS
+static TCGOpDef host_defs[] = {
+#else
 static const TCGOpDef tcg_op_defs_org[] = {
+#endif
 #define DEF(s, oargs, iargs, cargs, flags) \
          { #s, oargs, iargs, cargs, iargs + oargs + cargs, flags },
 #include "tcg/tcg-opc.h"
 #undef DEF
 };
 
-static void process_op_defs(TCGContext *s);
 static TCGTemp *tcg_global_reg_new_internal(TCGContext *s, TCGType type,
                                             TCGReg reg, const char *name);
 
-void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void** args, int args_len)
+typedef struct TCGHookInfo {
+    TCGHelperInfo helper;
+    char name[sizeof("hookcode_") + 2 * sizeof(uintptr_t)];
+} TCGHookInfo;
+
+/* CODE and BLOCK use the same uc_cb_hookcode_t ABI, including a single
+ * handle registered for both. Only callback metadata is shared: address,
+ * instruction size and user data are operands of each generated call. */
+void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void **args, int args_len)
 {
-    TCGHelperInfo* info = g_malloc(sizeof(TCGHelperInfo));
-    char *name = g_malloc(64);
-    unsigned sizemask = 0xFFFFFFFF;
-    TCGContext *tcg_ctx = uc->tcg_ctx;
-    GHashTable *helper_table = uc->tcg_ctx->helper_table;
+    TCGContext *ctx = uc->tcg_ctx;
+    TCGHelperInfo *info;
 
-    info->func = hk->callback;
-    info->name = name;
-    info->flags = 0; // From helper-head.h
-
-    // Only UC_HOOK_BLOCK and UC_HOOK_CODE is generated into tcg code and can be inlined.
-    switch (hk->type) {
-    case UC_HOOK_BLOCK:
-    case UC_HOOK_CODE:
-        // (*uc_cb_hookcode_t)(uc_engine *uc, uint64_t address, uint32_t size, void *user_data);
-        sizemask = dh_sizemask(void, 0) | dh_sizemask(ptr, 1) | dh_sizemask(i64, 2) | dh_sizemask(i32, 3) | dh_sizemask(ptr, 4);
-        snprintf(name, 63, "hookcode_%d_%" PRIxPTR , hk->type, (uintptr_t)hk->callback);
-        break;
-
-    default:
-        break;
+    if (!ctx->custom_helper_infos) {
+        ctx->custom_helper_infos = g_hash_table_new_full(NULL, NULL, NULL, g_free);
     }
-
-    name[63] = 0;
-    info->name = name;
-    info->sizemask = sizemask;
-
-    g_hash_table_insert(helper_table, (gpointer)info->func, (gpointer)info);
-    g_hash_table_insert(uc->tcg_ctx->custom_helper_infos, (gpointer)info->func, (gpointer)info);
-
-    tcg_gen_callN(tcg_ctx, info->func, NULL, args_len, (TCGTemp**)args);
-}
-
-static void uc_free_inline_hook_info(void *p)
-{
-    TCGHelperInfo *info = (TCGHelperInfo *)p;
-
-    g_free((void*)(info->name));
-    g_free(info);
+    info = g_hash_table_lookup(ctx->custom_helper_infos, hk->callback);
+    if (!info) {
+        TCGHookInfo *hook = g_malloc(sizeof(*hook));
+        info = &hook->helper;
+        info->func = hk->callback;
+        info->flags = 0;
+        info->sizemask = dh_sizemask(void, 0) | dh_sizemask(ptr, 1) |
+                         dh_sizemask(i64, 2) | dh_sizemask(i32, 3) |
+                         dh_sizemask(ptr, 4);
+        snprintf(hook->name, sizeof(hook->name), "hookcode_%" PRIxPTR,
+                 (uintptr_t)hk->callback);
+        info->name = hook->name;
+        g_hash_table_insert(ctx->custom_helper_infos, hk->callback, info);
+    }
+    tcg_gen_call_info(ctx, info, NULL, args_len, (TCGTemp **)args);
 }
 
 void uc_del_inline_hook(uc_engine *uc, struct hook *hk)
 {
-    g_hash_table_remove(uc->tcg_ctx->custom_helper_infos, hk->callback);
+    TCGContext *ctx = uc->tcg_ctx;
+    if (ctx->custom_helper_infos) {
+        g_hash_table_remove(ctx->custom_helper_infos, hk->callback);
+    }
 }
 
 void tcg_context_init(TCGContext *s)
 {
-    int op, total_args, n, i;
-    TCGOpDef *def;
-    TCGArgConstraint *args_ct;
-    int *sorted_args;
-    TCGTemp *ts;
-    GHashTable *helper_table;
+    /* tcg_temp_alloc clears each global and temporary. tcg_gen_code
+     * writes both search arrays for every insn_start before encode_search
+     * reads the block's rows. Leave those scratch arrays untouched. */
+    size_t end = offsetof(TCGContext, ops);
+    memset(s, 0, offsetof(TCGContext, temps));
+    memset((char *)s + end, 0, sizeof(*s) - end);
+    /* Even scalar-only engines can query or invalidate cached blocks. */
+    s->tree = g_tree_new_full(tb_tc_cmp, NULL, NULL, NULL);
+}
 
-    memset(s, 0, sizeof(*s));
-    s->nb_globals = 0;
+/* Count only operands with register constraints, from the same opcode
+ * list as the definitions. Constant arguments require no storage. */
+enum {
+    TCG_CONSTRAINT_COUNT = 0
+#define DEF(s, oargs, iargs, cargs, flags) + (oargs) + (iargs)
+#include "tcg/tcg-opc.h"
+#undef DEF
+};
 
-    // copy original tcg_op_defs_org for private usage
-    s->tcg_op_defs = g_malloc0(sizeof(tcg_op_defs_org));
+static void process_op_def(TCGOpDef *def, TCGOpcode op);
+
+static void tcg_prepare_defs(TCGOpDef *defs, TCGArgConstraint *args, int *order)
+{
+    for (unsigned op = 0; op < NB_OPS; ++op) {
+        TCGOpDef *def = &defs[op];
+        unsigned n = def->nb_iargs + def->nb_oargs;
+        def->args_ct = args;
+        def->sorted_args = order;
+        def->constraints_ready = !n || (def->flags & TCG_OPF_NOT_PRESENT);
+#if defined(TCG_TARGET_SHARED_CONSTRAINTS) && !defined(TCG_SHARED_LAZY_CONSTRAINTS)
+        if (!def->constraints_ready) {
+            process_op_def(def, op);
+        }
+#endif
+        args += n;
+        order += n;
+    }
+}
+
+#ifdef TCG_TARGET_SHARED_CONSTRAINTS
+/* Each guest target is compiled separately. Host features and operand
+ * storage are initialized once per backend. The tables contain no guest
+ * state, callbacks or generated code pointers. */
+static void tcg_init_host_defs(void)
+{
+    static TCGArgConstraint args[TCG_CONSTRAINT_COUNT];
+    static int order[TCG_CONSTRAINT_COUNT];
+
+    tcg_target_detect_features();
+    tcg_prepare_defs(host_defs, args, order);
+}
+
+#ifdef _WIN32
+static BOOL CALLBACK tcg_prepare_once(PINIT_ONCE once, PVOID arg, PVOID *ctx)
+{
+    tcg_init_host_defs();
+    return TRUE;
+}
+#endif
+
+static void tcg_init_defs(TCGContext *s)
+{
+#ifdef _WIN32
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    if (!InitOnceExecuteOnce(&once, tcg_prepare_once, NULL, NULL)) {
+        tcg_abort();
+    }
+#else
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    if (pthread_once(&once, tcg_init_host_defs)) {
+        tcg_abort();
+    }
+#endif
+    s->tcg_op_defs = host_defs;
+}
+#else
+static void tcg_init_defs(TCGContext *s)
+{
+    s->tcg_op_defs = g_malloc(sizeof(tcg_op_defs_org));
     memcpy(s->tcg_op_defs, tcg_op_defs_org, sizeof(tcg_op_defs_org));
+    tcg_prepare_defs(s->tcg_op_defs,
+                     g_new0(TCGArgConstraint, TCG_CONSTRAINT_COUNT),
+                     g_new0(int, TCG_CONSTRAINT_COUNT));
+}
+#endif
 
-    /* Count total number of arguments and allocate the corresponding
-       space */
-    total_args = 0;
-    for(op = 0; op < NB_OPS; op++) {
-        def = &s->tcg_op_defs[op];
-        n = def->nb_iargs + def->nb_oargs;
-        total_args += n;
-    }
+static void tcg_init_codegen(TCGContext *s)
+{
+    int n, i;
+    TCGTemp *ts;
 
-    args_ct = g_malloc0(sizeof(TCGArgConstraint) * total_args);
-    sorted_args = g_malloc0(sizeof(int) * total_args);
-
-    for(op = 0; op < NB_OPS; op++) {
-        def = &s->tcg_op_defs[op];
-        def->args_ct = args_ct;
-        def->sorted_args = sorted_args;
-        n = def->nb_iargs + def->nb_oargs;
-        sorted_args += n;
-        args_ct += n;
-    }
-
-    /* Register helpers.  */
-    /* Use g_direct_hash/equal for direct pointer comparisons on func.  */
-    helper_table = g_hash_table_new(NULL, NULL);
-    s->helper_table = helper_table;
-
-    // Unicorn: Store our custom inline hooks infomation
-    s->custom_helper_infos = g_hash_table_new_full(NULL, NULL, NULL, uc_free_inline_hook_info);
-
-    for (i = 0; i < ARRAY_SIZE(all_helpers); ++i) {
-        g_hash_table_insert(helper_table, (gpointer)all_helpers[i].func,
-                            (gpointer)&all_helpers[i]);
-    }
-
+    tcg_init_defs(s);
     tcg_target_init(s);
-    process_op_defs(s);
 
     /* Reverse the order of the saved registers, assuming they're all at
        the start of tcg_target_reg_alloc_order.  */
@@ -828,6 +905,7 @@ void tcg_prologue_init(TCGContext *s)
     size_t prologue_size, total_size;
     void *buf0, *buf1;
 
+    tcg_init_codegen(s);
     /* Put the prologue at the beginning of code_gen_buffer.  */
     buf0 = s->code_gen_buffer;
     total_size = s->code_gen_buffer_size;
@@ -885,6 +963,9 @@ void tcg_func_start(TCGContext *s)
 
     s->nb_ops = 0;
     s->nb_labels = 0;
+#ifdef TARGET_I386
+    s->x86_cond_exit = NULL;
+#endif
     s->current_frame_offset = s->frame_start;
 
 #ifdef CONFIG_DEBUG_TCG
@@ -1432,17 +1513,24 @@ bool tcg_op_supported(TCGOpcode op)
     }
 }
 
+void tcg_gen_callN(TCGContext *tcg_ctx, unsigned id, TCGTemp *ret,
+                   int nargs, TCGTemp **args)
+{
+    tcg_debug_assert(id < ARRAY_SIZE(all_helpers));
+    tcg_gen_call_info(tcg_ctx, &all_helpers[id], ret, nargs, args);
+}
+
 /* Note: we convert the 64 bit args to 32 bit and do some alignment
    and endian swap. Maybe it would be better to do the alignment
    and endian swap in tcg_reg_alloc_call(). */
-void tcg_gen_callN(TCGContext *tcg_ctx, void *func, TCGTemp *ret, int nargs, TCGTemp **args)
+static void tcg_gen_call_info(TCGContext *tcg_ctx, const TCGHelperInfo *info,
+                              TCGTemp *ret, int nargs, TCGTemp **args)
 {
     int i, real_args, nb_rets, pi;
     unsigned sizemask, flags;
-    TCGHelperInfo *info;
+    void *func = info->func;
     TCGOp *op;
 
-    info = g_hash_table_lookup(tcg_ctx->helper_table, (gpointer)func);
     flags = info->flags;
     sizemask = info->sizemask;
 
@@ -1623,14 +1711,20 @@ static void tcg_reg_alloc_start(TCGContext *s)
 /* Find helper name.  */
 static inline const char *tcg_find_helper(TCGContext *s, uintptr_t val)
 {
-    const char *ret = NULL;
-    if (s->helper_table) {
-        TCGHelperInfo *info = g_hash_table_lookup(s->helper_table, (gpointer)val);
+    /* Only diagnostic dumps need to turn a function back into a name. */
+    if (s->custom_helper_infos) {
+        TCGHelperInfo *info = g_hash_table_lookup(s->custom_helper_infos,
+                                                  (gpointer)val);
         if (info) {
-            ret = info->name;
+            return info->name;
         }
     }
-    return ret;
+    for (size_t i = 0; i < ARRAY_SIZE(all_helpers); ++i) {
+        if (all_helpers[i].func == (gpointer)val) {
+            return all_helpers[i].name;
+        }
+    }
+    return NULL;
 }
 
 static char *tcg_get_arg_str_ptr(TCGContext *s, char *buf, int buf_size,
@@ -1959,7 +2053,7 @@ static int get_constraint_priority(const TCGOpDef *def, int k)
 {
     const TCGArgConstraint *arg_ct;
 
-    int i, n;
+    int n;
     arg_ct = &def->args_ct[k];
     if (arg_ct->ct & TCG_CT_ALIAS) {
         /* an alias is equivalent to a single register */
@@ -1967,11 +2061,8 @@ static int get_constraint_priority(const TCGOpDef *def, int k)
     } else {
         if (!(arg_ct->ct & TCG_CT_REG))
             return 0;
-        n = 0;
-        for(i = 0; i < TCG_TARGET_NB_REGS; i++) {
-            if (tcg_regset_test_reg(arg_ct->u.regs, i))
-                n++;
-        }
+        /* Ignore any high padding bits set by a complemented register set. */
+        n = ctpop64(arg_ct->u.regs & MAKE_64BIT_MASK(0, TCG_TARGET_NB_REGS));
     }
     return TCG_TARGET_NB_REGS - n + 1;
 }
@@ -1998,88 +2089,109 @@ static void sort_constraints(TCGOpDef *def, int start, int n)
     }
 }
 
-static void process_op_defs(TCGContext *s)
+static void process_op_def(TCGOpDef *def, TCGOpcode op)
 {
-    TCGOpcode op;
+    const TCGTargetOpDef *tdefs;
+    TCGType type;
+    int i, nb_args = def->nb_iargs + def->nb_oargs;
 
-    for (op = 0; op < NB_OPS; op++) {
-        TCGOpDef *def = &s->tcg_op_defs[op];
-        const TCGTargetOpDef *tdefs;
-        TCGType type;
-        int i, nb_args;
+    tdefs = tcg_target_op_def(op);
+    /* Missing TCGTargetOpDef entry. */
+    tcg_debug_assert(tdefs != NULL);
 
-        if (def->flags & TCG_OPF_NOT_PRESENT) {
-            continue;
-        }
+    type = (def->flags & TCG_OPF_64BIT ? TCG_TYPE_I64 : TCG_TYPE_I32);
+    for (i = 0; i < nb_args; i++) {
+        const char *ct_str = tdefs->args_ct_str[i];
+        /* Incomplete TCGTargetOpDef entry. */
+        tcg_debug_assert(ct_str != NULL);
 
-        nb_args = def->nb_iargs + def->nb_oargs;
-        if (nb_args == 0) {
-            continue;
-        }
-
-        tdefs = tcg_target_op_def(op);
-        /* Missing TCGTargetOpDef entry. */
-        tcg_debug_assert(tdefs != NULL);
-
-        type = (def->flags & TCG_OPF_64BIT ? TCG_TYPE_I64 : TCG_TYPE_I32);
-        for (i = 0; i < nb_args; i++) {
-            const char *ct_str = tdefs->args_ct_str[i];
-            /* Incomplete TCGTargetOpDef entry. */
-            tcg_debug_assert(ct_str != NULL);
-
-            def->args_ct[i].u.regs = 0;
-            def->args_ct[i].ct = 0;
-            while (*ct_str != '\0') {
-                switch(*ct_str) {
-                case '0':
-                case '1':
-                case '2':
-                case '3':
-                case '4':
-                case '5':
-                case '6':
-                case '7':
-                case '8':
-                case '9':
-                    {
-                        int oarg = *ct_str - '0';
-                        tcg_debug_assert(ct_str == tdefs->args_ct_str[i]);
-                        tcg_debug_assert(oarg < def->nb_oargs);
-                        tcg_debug_assert(def->args_ct[oarg].ct & TCG_CT_REG);
-                        /* TCG_CT_ALIAS is for the output arguments.
-                           The input is tagged with TCG_CT_IALIAS. */
-                        def->args_ct[i] = def->args_ct[oarg];
-                        def->args_ct[oarg].ct |= TCG_CT_ALIAS;
-                        def->args_ct[oarg].alias_index = i;
-                        def->args_ct[i].ct |= TCG_CT_IALIAS;
-                        def->args_ct[i].alias_index = oarg;
-                    }
-                    ct_str++;
-                    break;
-                case '&':
-                    def->args_ct[i].ct |= TCG_CT_NEWREG;
-                    ct_str++;
-                    break;
-                case 'i':
-                    def->args_ct[i].ct |= TCG_CT_CONST;
-                    ct_str++;
-                    break;
-                default:
-                    ct_str = target_parse_constraint(&def->args_ct[i],
-                                                     ct_str, type);
-                    /* Typo in TCGTargetOpDef constraint. */
-                    tcg_debug_assert(ct_str != NULL);
+        def->args_ct[i].u.regs = 0;
+        def->args_ct[i].ct = 0;
+        while (*ct_str != '\0') {
+            switch(*ct_str) {
+            case '0':
+            case '1':
+            case '2':
+            case '3':
+            case '4':
+            case '5':
+            case '6':
+            case '7':
+            case '8':
+            case '9':
+                {
+                    int oarg = *ct_str - '0';
+                    tcg_debug_assert(ct_str == tdefs->args_ct_str[i]);
+                    tcg_debug_assert(oarg < def->nb_oargs);
+                    tcg_debug_assert(def->args_ct[oarg].ct & TCG_CT_REG);
+                    /* TCG_CT_ALIAS is for the output arguments.
+                       The input is tagged with TCG_CT_IALIAS. */
+                    def->args_ct[i] = def->args_ct[oarg];
+                    def->args_ct[oarg].ct |= TCG_CT_ALIAS;
+                    def->args_ct[oarg].alias_index = i;
+                    def->args_ct[i].ct |= TCG_CT_IALIAS;
+                    def->args_ct[i].alias_index = oarg;
                 }
+                ct_str++;
+                break;
+            case '&':
+                def->args_ct[i].ct |= TCG_CT_NEWREG;
+                ct_str++;
+                break;
+            case 'i':
+                def->args_ct[i].ct |= TCG_CT_CONST;
+                ct_str++;
+                break;
+            default:
+                ct_str = target_parse_constraint(&def->args_ct[i],
+                                                 ct_str, type);
+                /* Typo in TCGTargetOpDef constraint. */
+                tcg_debug_assert(ct_str != NULL);
             }
         }
-
-        /* TCGTargetOpDef entry with too much information? */
-        tcg_debug_assert(i == TCG_MAX_OP_ARGS || tdefs->args_ct_str[i] == NULL);
-
-        /* sort the constraints (XXX: this is just an heuristic) */
-        sort_constraints(def, 0, def->nb_oargs);
-        sort_constraints(def, def->nb_oargs, def->nb_iargs);
     }
+
+    /* TCGTargetOpDef entry with too much information? */
+    tcg_debug_assert(i == TCG_MAX_OP_ARGS || tdefs->args_ct_str[i] == NULL);
+
+    /* sort the constraints (XXX: this is just an heuristic) */
+    sort_constraints(def, 0, def->nb_oargs);
+    sort_constraints(def, def->nb_oargs, def->nb_iargs);
+#ifdef TCG_SHARED_LAZY_CONSTRAINTS
+    __atomic_store_n(&def->constraints_ready, true, __ATOMIC_RELEASE);
+#else
+    def->constraints_ready = true;
+#endif
+}
+
+#ifdef TCG_SHARED_LAZY_CONSTRAINTS
+/* Serialize only first use of a new opcode. Once published, an entry and
+ * both its arrays are read-only. Hosts without acquire/release builtins
+ * or pthreads finish the shared table in the one-time initialization. */
+static QEMU_NOINLINE void tcg_init_constraint(TCGOpDef *def, TCGOpcode op)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if (!def->constraints_ready) {
+        process_op_def(def, op);
+    }
+    pthread_mutex_unlock(&lock);
+}
+#endif
+
+static inline const TCGOpDef *tcg_constrained_op(TCGContext *s, TCGOpcode op)
+{
+    TCGOpDef *def = &s->tcg_op_defs[op];
+#ifdef TCG_SHARED_LAZY_CONSTRAINTS
+    if (unlikely(!__atomic_load_n(&def->constraints_ready, __ATOMIC_ACQUIRE))) {
+        tcg_init_constraint(def, op);
+    }
+#elif !defined(TCG_TARGET_SHARED_CONSTRAINTS)
+    if (unlikely(!def->constraints_ready)) {
+        process_op_def(def, op);
+    }
+#endif
+    return def;
 }
 
 void tcg_op_remove(TCGContext *s, TCGOp *op)
@@ -2352,7 +2464,7 @@ static void liveness_pass_1(TCGContext *s)
         TCGLifeData arg_life = 0;
         TCGTemp *ts;
         TCGOpcode opc = op->opc;
-        const TCGOpDef *def = &s->tcg_op_defs[opc];
+        const TCGOpDef *def = tcg_constrained_op(s, opc);
 
         switch (opc) {
         case INDEX_op_call:
@@ -3283,8 +3395,9 @@ static void tcg_reg_alloc_dup(TCGContext *s, const TCGOp *op)
         return;
     }
 
-    dup_out_regs = s->tcg_op_defs[INDEX_op_dup_vec].args_ct[0].u.regs;
-    dup_in_regs = s->tcg_op_defs[INDEX_op_dup_vec].args_ct[1].u.regs;
+    const TCGOpDef *def = tcg_constrained_op(s, INDEX_op_dup_vec);
+    dup_out_regs = def->args_ct[0].u.regs;
+    dup_in_regs = def->args_ct[1].u.regs;
 
     /* Allocate the output register now.  */
     if (ots->val_type != TEMP_VAL_REG) {
@@ -3365,7 +3478,7 @@ static void tcg_reg_alloc_dup(TCGContext *s, const TCGOp *op)
 static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 {
     const TCGLifeData arg_life = op->life;
-    const TCGOpDef * const def = &s->tcg_op_defs[op->opc];
+    const TCGOpDef * const def = tcg_constrained_op(s, op->opc);
     TCGRegSet i_allocated_regs;
     TCGRegSet o_allocated_regs;
     int i, k, nb_iargs, nb_oargs;
@@ -3763,6 +3876,14 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
 #ifndef NDEBUG
     if (is_log_level_active(CPU_LOG_TB_IN_ASM)) {
         tcg_dump_ops(s, false, "TCG before codegen:");
+    }
+#endif
+#ifdef TCG_TARGET_HAS_TB_PREFIX
+    /* No register-allocated values are live yet. The prefix must fall
+     * through to the canonical block at a guest instruction boundary. */
+    tcg_out_tb_prefix(s, tb);
+    if (unlikely((void *)s->code_ptr > s->code_gen_highwater)) {
+        return -1;
     }
 #endif
     num_insns = -1;

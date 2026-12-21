@@ -1,5 +1,6 @@
 /*
  * os-posix-lib.c
+ * Modified by NeverD contributors, 2026-12-19: small RAM allocation alignment.
  *
  * Copyright (c) 2003-2008 Fabrice Bellard
  * Copyright (c) 2010 Red Hat, Inc.
@@ -28,6 +29,7 @@
 
 #include <uc_priv.h>
 #include "qemu/osdep.h"
+#include "qemu/host-utils.h"
 
 #ifdef CONFIG_LINUX
 #include <malloc.h>
@@ -113,6 +115,96 @@ static int get_allocation_granularity(void)
 }
 #endif
 
+#ifdef QEMU_HAVE_GUARD_POOL
+/* Use one private mapping for a group of small independent allocations.
+ * Each slot still has an inaccessible trailing page. The list contains
+ * only groups with free slots and is private to this Unicorn engine. */
+struct RAMPagePool {
+    QLIST_ENTRY(RAMPagePool) next;
+    uint8_t *base;
+    uint64_t used;
+    unsigned prepared;
+};
+
+static size_t page_pool_bytes(size_t page_size)
+{
+    return 2 * page_size * sizeof(uint64_t) * CHAR_BIT;
+}
+
+void qemu_try_ram_page(struct uc_struct *uc, RAMBlock *block)
+{
+    struct RAMPagePool *pool = QLIST_FIRST(&uc->ram_list.available);
+    size_t size = block->page_size;
+    unsigned index;
+    uint8_t *ptr;
+
+    if (uc->ram_list.no_guard_pool || block->max_length != size ||
+        uc->target_page_size != size) {
+        return;
+    }
+    if (!pool) {
+        pool = g_malloc0(sizeof(*pool));
+        if (!pool) {
+            return;
+        }
+        pool->base = mmap(NULL, page_pool_bytes(size), PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (pool->base == MAP_FAILED) {
+            g_free(pool);
+            return;
+        }
+        QLIST_INSERT_HEAD(&uc->ram_list.available, pool, next);
+    }
+
+    index = ctz64(~pool->used);
+    ptr = pool->base + index * (2 * size);
+    if (index == pool->prepared) {
+        if (madvise(ptr + size, size, MADV_GUARD_INSTALL) != 0) {
+            /* A kernel older than the build headers may lack lightweight
+             * guards. Fall back to the ordinary protected mapping. */
+            if (!pool->used) {
+                QLIST_REMOVE(pool, next);
+                munmap(pool->base, page_pool_bytes(size));
+                g_free(pool);
+            }
+            uc->ram_list.no_guard_pool = true;
+            return;
+        }
+        ++pool->prepared;
+    }
+    pool->used |= UINT64_C(1) << index;
+    if (pool->used == UINT64_MAX) {
+        QLIST_REMOVE(pool, next);
+    }
+    block->pool = pool;
+    block->host = ptr;
+    block->mr->align = size;
+}
+
+void qemu_free_ram_page(struct uc_struct *uc, RAMBlock *block)
+{
+    struct RAMPagePool *pool = block->pool;
+    size_t size = block->page_size;
+    unsigned index = (block->host - pool->base) / (2 * size);
+
+    if (pool->used == UINT64_MAX) {
+        QLIST_INSERT_HEAD(&uc->ram_list.available, pool, next);
+    }
+    pool->used &= ~(UINT64_C(1) << index);
+    if (!pool->used) {
+        QLIST_REMOVE(pool, next);
+        munmap(pool->base, page_pool_bytes(size));
+        g_free(pool);
+    } else if (uc->flat_views) {
+        /* A reused slot must read as zero. At final release there will
+         * be no reuse, so reclaim each complete mapping in one call. */
+        if (madvise(block->host, size, MADV_DONTNEED) != 0) {
+            memset(block->host, 0, size);
+        }
+    }
+}
+#endif
+
 /* alloc shared memory pages */
 void *qemu_anon_ram_alloc(struct uc_struct *uc, size_t size, uint64_t *alignment)
 {
@@ -128,7 +220,17 @@ void *qemu_anon_ram_alloc(struct uc_struct *uc, size_t size, uint64_t *alignment
     return ptr;
 #else
     size_t align = QEMU_VMALLOC_ALIGN;
-    void *ptr = qemu_ram_mmap(uc, size, align, false);
+    void *ptr;
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    /* A sub-hugepage allocation cannot use the large mapping. Host
+     * page alignment keeps the trailing guard without reserving and
+     * unmapping a large alignment gap on both sides of the allocation. */
+    if (size < align) {
+        align = uc->qemu_real_host_page_size;
+    }
+#endif
+    ptr = qemu_ram_mmap(uc, size, align, false);
 
     if (ptr == MAP_FAILED) {
         return NULL;
@@ -235,6 +337,17 @@ static void *qemu_ram_mmap(struct uc_struct *uc,
     assert(is_power_of_2(align));
     /* Always align to host page size */
     assert(align >= pagesize);
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    /* For small private mappings the reservation already has the
+     * requested alignment and anonymous backing. Enable only the RAM
+     * pages, leaving the trailing guard inaccessible. If protection
+     * changes are unavailable, use the normal replacement mapping. */
+    if (!shared && size && align == pagesize && !(size & (pagesize - 1)) &&
+        mprotect(guardptr, size, PROT_READ | PROT_WRITE) == 0) {
+        return guardptr;
+    }
+#endif
 
     flags = MAP_FIXED;
     flags |= MAP_ANONYMOUS;

@@ -2,6 +2,7 @@
  * Physical memory management
  *
  * Copyright 2011 Red Hat, Inc. and/or its affiliates
+ * Modified by NeverD contributors, 2026-12-19: track MMIO and release flat views.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -27,7 +28,14 @@
 //#define DEBUG_UNASSIGNED
 
 void memory_region_transaction_begin(void);
-static void memory_region_transaction_commit(MemoryRegion *mr);
+static void memory_region_transaction_commit(MemoryRegion *mr,
+                                              MemoryRegion *removed);
+static void memory_region_commit_replacement(MemoryRegion *mr,
+                                             MemoryRegion *removed,
+                                             struct uc_ram_slice *slices,
+                                             unsigned count);
+static void memory_region_link_subregion(MemoryRegion *mr, hwaddr offset,
+                                         MemoryRegion *subregion);
 static void memory_region_destructor_container(MemoryRegion *mr);
 
 typedef struct AddrRange AddrRange;
@@ -41,7 +49,8 @@ struct AddrRange {
     Int128 size;
 };
 
-// Unicorn engine
+/* The transaction that links RAM or MMIO publishes the new dispatch
+ * to every CPU address space. Its tcg_commit listener flushes the TLB. */
 MemoryRegion *memory_map(struct uc_struct *uc, hwaddr begin, size_t size, uint32_t perms)
 {
     MemoryRegion *ram = g_new(MemoryRegion, 1);
@@ -54,10 +63,6 @@ MemoryRegion *memory_map(struct uc_struct *uc, hwaddr begin, size_t size, uint32
     }
 
     memory_region_add_subregion_overlap(uc->system_memory, begin, ram, uc->snapshot_level);
-
-    if (uc->cpu) {
-        tlb_flush(uc->cpu);
-    }
 
     return ram;
 }
@@ -75,10 +80,6 @@ MemoryRegion *memory_map_ptr(struct uc_struct *uc, hwaddr begin, size_t size, ui
     }
 
     memory_region_add_subregion(uc->system_memory, begin, ram);
-
-    if (uc->cpu) {
-        tlb_flush(uc->cpu);
-    }
 
     return ram;
 }
@@ -191,9 +192,6 @@ MemoryRegion *memory_map_io(struct uc_struct *uc, ram_addr_t begin, size_t size,
 
     memory_region_add_subregion(uc->system_memory, begin, mmio);
 
-    if (uc->cpu)
-        tlb_flush(uc->cpu);
-
     return mmio;
 }
 
@@ -232,6 +230,9 @@ static void memory_region_remove_mapped_block(struct uc_struct *uc, MemoryRegion
     for (i = 0; i < uc->mapped_block_count; i++) {
         if (uc->mapped_blocks[i] == mr) {
             uc->mapped_block_count--;
+            if (!mr->ram) {
+                uc->mapped_mmio_count--;
+            }
             //shift remainder of array down over deleted pointer
             memmove(&uc->mapped_blocks[i], &uc->mapped_blocks[i + 1], sizeof(MemoryRegion*) * (uc->mapped_block_count - i));
             if (free) {
@@ -243,9 +244,32 @@ static void memory_region_remove_mapped_block(struct uc_struct *uc, MemoryRegion
     }
 }
 
+/* A guest physical region may be executed through an unrelated
+ * virtual address. Retire translations by their RAM identity before
+ * detaching a snapshot or reusing the offset for another allocation.
+ * The topology commit flushes all CPU TLBs, including virtual aliases. */
+static void invalidate_region_code(MemoryRegion *mr)
+{
+    struct uc_struct *uc = mr->uc;
+    RAMBlock *block = mr->ram_block;
+    MemoryRegion *child;
+
+    if (!uc->flat_views || !uc->l1_map) {
+        return;
+    }
+    if (block) {
+        mmap_lock();
+        tb_invalidate_phys_range(uc, block->offset,
+                                block->offset + block->used_length);
+        mmap_unlock();
+    }
+    QTAILQ_FOREACH(child, &mr->subregions, subregions_link) {
+        invalidate_region_code(child);
+    }
+}
+
 void memory_moveout(struct uc_struct *uc, MemoryRegion *mr)
 {
-    hwaddr addr;
     /* A bit dirty, but it works.
      * The first subregion will be the one with the smalest priority.
      * In case of CoW this will always be the region which is mapped initial and later be moved in the subregion of the container.
@@ -259,22 +283,12 @@ void memory_moveout(struct uc_struct *uc, MemoryRegion *mr)
         mr_block = mr;
     }
 
-    if (uc->cpu) {
-        // We also need to remove all tb cache
-        uc->uc_invalidate_tb(uc, mr->addr, int128_get64(mr->size));
-
-        // Make sure all pages associated with the MemoryRegion are flushed
-        // Only need to do this if we are in a running state
-        for (addr = mr->addr; (int64_t)(mr->end - addr) > 0; addr += uc->target_page_size) {
-           tlb_flush_page(uc->cpu, addr);
-        }
-    }
-
+    invalidate_region_code(mr);
     memory_region_del_subregion(uc->system_memory, mr);
     g_array_append_val(uc->unmapped_regions, mr);
     memory_region_remove_mapped_block(uc, mr_block, false);
     uc->memory_region_update_pending = true;
-    memory_region_transaction_commit(uc->system_memory);
+    memory_region_transaction_commit(uc->system_memory, NULL);
     /* dirty hack to save the snapshot level */
     mr->container = (void *)(intptr_t)uc->snapshot_level;
 }
@@ -284,40 +298,81 @@ void memory_movein(struct uc_struct *uc, MemoryRegion *mr)
     memory_region_transaction_begin();
     memory_region_add_subregion_overlap(uc->system_memory, mr->addr, mr, mr->priority);
     uc->memory_region_update_pending = true;
-    memory_region_transaction_commit(uc->system_memory);
+    memory_region_transaction_commit(uc->system_memory, NULL);
+}
+
+/* Split only ordinary top-level RAM. Reserve every descriptor before
+ * changing the live block list, then publish the replacement leaves. */
+bool memory_split_ram(MemoryRegion *mr, struct uc_ram_slice *slices,
+                      unsigned count)
+{
+    struct uc_struct *uc = mr->uc;
+    unsigned i;
+
+    if (uc->snapshot_level || mr->container != uc->system_memory ||
+        !mr->ram || !mr->ram_block || !QTAILQ_EMPTY(&mr->subregions)) {
+        return false;
+    }
+    for (i = 0; i < count; ++i) {
+        MemoryRegion *part = g_malloc(sizeof(*part));
+        if (!part) {
+            goto fail;
+        }
+        memory_region_init(uc, part, slices[i].size);
+        part->ram = true;
+        part->terminates = true;
+        part->readonly = mr->readonly;
+        part->perms = mr->perms;
+        part->destructor = mr->destructor;
+        part->ram_block = g_malloc0(sizeof(RAMBlock));
+        if (!part->ram_block) {
+            g_free(part);
+            goto fail;
+        }
+        slices[i].region = part;
+    }
+    if (!qemu_ram_split_block(mr, slices, count)) {
+        goto fail;
+    }
+    memory_region_transaction_begin();
+    memory_region_remove_subregion(uc->system_memory, mr);
+    for (i = 0; i < count; ++i) {
+        memory_region_link_subregion(uc->system_memory,
+                                     mr->addr + slices[i].offset,
+                                     slices[i].region);
+    }
+    memory_region_commit_replacement(uc->system_memory, mr, slices, count);
+    /* The slices now own the backing. No retained code page or guest
+     * byte has changed identity. */
+    g_free(mr->ram_block);
+    g_free(mr);
+    return true;
+
+fail:
+    while (i) {
+        MemoryRegion *part = slices[--i].region;
+        g_free(part->ram_block);
+        g_free(part);
+    }
+    return false;
 }
 
 void memory_unmap(struct uc_struct *uc, MemoryRegion *mr)
 {
-    hwaddr addr;
-
-    if (uc->cpu) {
-        // We also need to remove all tb cache
-        uc->uc_invalidate_tb(uc, mr->addr, int128_get64(mr->size));
-
-        // Make sure all pages associated with the MemoryRegion are flushed
-        // Only need to do this if we are in a running state
-        for (addr = mr->addr; (int64_t)(mr->end - addr) > 0; addr += uc->target_page_size) {
-           tlb_flush_page(uc->cpu, addr);
-        }
-    }
     memory_region_del_subregion(uc->system_memory, mr);
     memory_region_remove_mapped_block(uc, mr, true);
 }
 
+/* Only called at final release, after both address spaces have dropped
+ * their views. Dispatch sections still refer to regions, so destroy the
+ * remaining cached views before freeing their backing regions. There is
+ * no surviving address space to rebuild after each removal. */
 int memory_free(struct uc_struct *uc)
 {
-    MemoryRegion *subregion, *subregion_next;
-    MemoryRegion *mr = uc->system_memory;
-
-    QTAILQ_FOREACH_SAFE(subregion, &mr->subregions, subregions_link, subregion_next) {
-        subregion->enabled = false;
-        memory_region_del_subregion(uc->system_memory, subregion);
-        subregion->destructor(subregion);
-        /* destroy subregion */
-        g_free(subregion);
-    }
-
+    g_hash_table_destroy(uc->flat_views);
+    uc->flat_views = NULL;
+    uc->empty_view = NULL;
+    memory_region_filter_subregions(uc->system_memory, INT32_MIN);
     return 0;
 }
 
@@ -780,6 +835,12 @@ static void render_memory_region(FlatView *view,
 
 static MemoryRegion *memory_region_get_flatview_root(MemoryRegion *mr)
 {
+    /* Keep system memory private even when empty or when its only
+     * mapping starts at zero. Its dispatch can then survive both the
+     * first insertion and the last removal, independently of I/O. */
+    if (mr->enabled && mr == mr->uc->system_memory) {
+        return mr;
+    }
     while (mr->enabled) {
         if (!mr->terminates) {
             unsigned int found = 0;
@@ -907,6 +968,11 @@ static void address_space_update_topology_pass(AddressSpace *as,
     }
 }
 
+static void flatview_destroy_notify(gpointer value)
+{
+    flatview_unref(value);
+}
+
 static void flatviews_init(struct uc_struct *uc)
 {
     if (uc->flat_views) {
@@ -914,7 +980,7 @@ static void flatviews_init(struct uc_struct *uc)
     }
 
     uc->flat_views = g_hash_table_new_full(NULL, NULL, NULL,
-                                       (GDestroyNotify) flatview_unref);
+                                           flatview_destroy_notify);
 
     if (!uc->empty_view) {
         uc->empty_view = generate_memory_topology(uc, NULL);
@@ -957,9 +1023,70 @@ bool flatview_copy(struct uc_struct *uc, FlatView *dst, FlatView *src, bool upda
     return true;
 }
 
-static bool flatview_update(FlatView *fv, MemoryRegion *mr)
+/* Only disjoint top-level leaves can be edited independently. Leave
+ * snapshots, overlapping layers, reentrant changes and listeners requiring
+ * per-range notifications to the topology renderer. */
+static bool flatview_change_region(FlatView *fv, unsigned pos, MemoryRegion *mr,
+                                   AddrRange r, bool removing)
 {
     struct uc_struct *uc = mr->uc;
+    MemoryListener *listener;
+    FlatRange fr = { .mr = mr, .addr = r, .readonly = mr->readonly };
+    MemoryRegionSection section;
+    Int128 first, end;
+
+    if (uc->nested_level || uc->snapshot_level || mr->priority ||
+        !mr->enabled || !mr->terminates ||
+        (!removing && mr->container != uc->system_memory) ||
+        fv->root != uc->system_memory || fv->root->readonly ||
+        fv->ref != 2 || int128_gethi(r.size) ||
+        ((mr->addr | int128_getlo(r.size)) & ~TARGET_PAGE_MASK) ||
+        int128_gt(addrrange_end(r), fv->root->size)) {
+        return false;
+    }
+    QTAILQ_FOREACH(listener, &uc->address_space_memory.listeners, link_as) {
+        if (listener->region_add || listener->region_del ||
+            listener->region_nop) {
+            return false;
+        }
+    }
+    if (removing) {
+        if (fv->nr != uc->mapped_block_count || fv->ranges[pos].mr != mr) {
+            return false;
+        }
+        /* A final removal needs no prefix. Supply the old bounds in
+         * that case, so there is no access past the only range. */
+        unsigned last = fv->nr - 1;
+        first = fv->ranges[pos == 0 && last ? 1 : 0].addr.start;
+        if (last && pos == last) {
+            --last;
+        }
+        end = addrrange_end(fv->ranges[last].addr);
+    } else {
+        first = pos ? fv->ranges[0].addr.start : r.start;
+        end = addrrange_end(pos == fv->nr ? r : fv->ranges[fv->nr - 1].addr);
+    }
+    section = section_from_flat_range(&fr, fv);
+    if (!flatview_change_dispatch(fv, &section, int128_get64(first),
+                                  int128_get64(int128_sub(end, int128_one())),
+                                  removing)) {
+        return false;
+    }
+    if (removing) {
+        --fv->nr;
+        memmove(&fv->ranges[pos], &fv->ranges[pos + 1],
+                (fv->nr - pos) * sizeof(*fv->ranges));
+    } else {
+        flatview_insert(fv, pos, &fr);
+    }
+    return true;
+}
+
+static bool flatview_update(FlatView *fv, MemoryRegion *parent,
+                            MemoryRegion *removed)
+{
+    struct uc_struct *uc = parent->uc;
+    MemoryRegion *mr = removed ? removed : parent;
     MemoryRegion *c = mr;
     AddrRange r;
     hwaddr addr = 0;
@@ -969,30 +1096,47 @@ static bool flatview_update(FlatView *fv, MemoryRegion *mr)
     } while ((c = c->container));
     r.start = int128_make64(addr);
 
-    if (!mr->container || !QTAILQ_EMPTY(&mr->subregions))
+    if ((removed ? parent != uc->system_memory : !mr->container) ||
+        !QTAILQ_EMPTY(&mr->subregions)) {
         return false;
+    }
 
-    for (size_t i = 0; i < fv->nr; i++) {
-        if (!addrrange_intersects(fv->ranges[i].addr, r)) {
-            continue;
+    /* Find the first range ending after the start of this one. */
+    unsigned lo = 0, hi = fv->nr;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (int128_le(addrrange_end(fv->ranges[mid].addr), r.start)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
-        if (!addrrange_equal(fv->ranges[i].addr, r)) {
-            break;
-        }
-        fv->ranges[i].mr = mr;
-        fv->ranges[i].offset_in_region = 0;
-        fv->ranges[i].readonly = mr->readonly;
-        address_space_dispatch_clear(fv->dispatch);
-        fv->dispatch = address_space_dispatch_new(uc, fv);
-        for (size_t j = 0; j < fv->nr; j++) {
-            MemoryRegionSection mrs =
-                section_from_flat_range(&fv->ranges[j], fv);
-            flatview_add_to_dispatch(uc, fv, &mrs);
-        }
-        address_space_dispatch_compact(fv->dispatch);
+    }
+    if (lo == fv->nr || !addrrange_intersects(fv->ranges[lo].addr, r)) {
+        return !removed && flatview_change_region(fv, lo, mr, r, false);
+    }
+    if (!addrrange_equal(fv->ranges[lo].addr, r)) {
+        return false;
+    }
+    if (removed) {
+        return flatview_change_region(fv, lo, mr, r, true);
+    }
+    if (fv->ranges[lo].mr == mr && mr->container == uc->system_memory &&
+        !mr->container->readonly && flatview_update_readonly(fv, mr)) {
+        fv->ranges[lo].readonly = mr->readonly;
         return true;
     }
-    return false;
+    fv->ranges[lo].mr = mr;
+    fv->ranges[lo].offset_in_region = 0;
+    fv->ranges[lo].readonly = mr->readonly;
+    address_space_dispatch_clear(fv->dispatch);
+    fv->dispatch = address_space_dispatch_new(uc, fv);
+    for (size_t j = 0; j < fv->nr; j++) {
+        MemoryRegionSection mrs =
+            section_from_flat_range(&fv->ranges[j], fv);
+        flatview_add_to_dispatch(uc, fv, &mrs);
+    }
+    address_space_dispatch_compact(fv->dispatch);
+    return true;
 }
 
 static void flatviews_reset(struct uc_struct *uc)
@@ -1061,7 +1205,18 @@ void memory_region_transaction_begin(void)
 {
 }
 
-static void memory_region_transaction_commit(MemoryRegion *mr)
+static void memory_region_transaction_commit(MemoryRegion *mr,
+                                              MemoryRegion *removed)
+{
+    memory_region_commit_replacement(mr, removed, NULL, 0);
+}
+
+/* Publish a replacement in one listener transaction. If any range
+ * needs the full renderer it sees the complete, final region tree. */
+static void memory_region_commit_replacement(MemoryRegion *mr,
+                                             MemoryRegion *removed,
+                                             struct uc_ram_slice *slices,
+                                             unsigned count)
 {
     AddressSpace *as = memory_region_to_address_space(mr);
     FlatView *fv = NULL;
@@ -1071,7 +1226,11 @@ static void memory_region_transaction_commit(MemoryRegion *mr)
     if (mr->uc->memory_region_update_pending) {
         MEMORY_LISTENER_CALL_GLOBAL(mr->uc, begin, Forward);
 
-        if (!fv || !flatview_update(fv, mr)) {
+        bool updated = fv && flatview_update(fv, mr, removed);
+        for (unsigned i = 0; updated && i < count; ++i) {
+            updated = flatview_update(fv, slices[i].region, NULL);
+        }
+        if (!updated) {
             flatviews_reset(mr->uc);
             QTAILQ_FOREACH(as, &mr->uc->address_spaces, address_spaces_link) {
                 address_space_set_flatview(as);
@@ -1090,6 +1249,7 @@ static void memory_region_destructor_none(MemoryRegion *mr)
 static void memory_region_destructor_ram(MemoryRegion *mr)
 {
     memory_region_filter_subregions(mr, 0);
+    invalidate_region_code(mr);
     qemu_ram_free(mr->uc, mr->ram_block);
 }
 
@@ -1286,8 +1446,17 @@ void memory_region_set_readonly(MemoryRegion *mr, bool readonly)
         memory_region_transaction_begin();
         mr->readonly = readonly;
         mr->uc->memory_region_update_pending |= mr->enabled;
-        memory_region_transaction_commit(mr);
+        memory_region_transaction_commit(mr, NULL);
     }
+}
+
+void memory_region_set_permissions(MemoryRegion *mr, uint32_t perms)
+{
+    if ((mr->perms & UC_PROT_EXEC) && !(perms & UC_PROT_EXEC)) {
+        invalidate_region_code(mr);
+    }
+    mr->perms = perms;
+    memory_region_set_readonly(mr, !(perms & UC_PROT_WRITE));
 }
 
 void *memory_region_get_ram_ptr(MemoryRegion *mr)
@@ -1317,12 +1486,15 @@ ram_addr_t memory_region_get_ram_addr(MemoryRegion *mr)
     return mr->ram_block ? mr->ram_block->offset : RAM_ADDR_INVALID;
 }
 
-static void memory_region_update_container_subregions(MemoryRegion *subregion)
+static void memory_region_link_subregion(MemoryRegion *mr, hwaddr offset,
+                                         MemoryRegion *subregion)
 {
-    MemoryRegion *mr = subregion->container;
     MemoryRegion *other;
 
-    memory_region_transaction_begin();
+    assert(!subregion->container);
+    subregion->container = mr;
+    subregion->addr = offset;
+    subregion->end = offset + int128_get64(subregion->size);
 
     QTAILQ_FOREACH(other, &mr->subregions, subregions_link) {
         if (subregion->priority >= other->priority) {
@@ -1334,18 +1506,15 @@ static void memory_region_update_container_subregions(MemoryRegion *subregion)
 
 done:
     mr->uc->memory_region_update_pending = true;
-    memory_region_transaction_commit(subregion);
 }
 
 static void memory_region_add_subregion_common(MemoryRegion *mr,
                                                hwaddr offset,
                                                MemoryRegion *subregion)
 {
-    assert(!subregion->container);
-    subregion->container = mr;
-    subregion->addr = offset;
-    subregion->end = offset + int128_get64(subregion->size);
-    memory_region_update_container_subregions(subregion);
+    memory_region_transaction_begin();
+    memory_region_link_subregion(mr, offset, subregion);
+    memory_region_transaction_commit(subregion, NULL);
 }
 
 void memory_region_add_subregion(MemoryRegion *mr,
@@ -1369,11 +1538,9 @@ void memory_region_del_subregion(MemoryRegion *mr,
                                  MemoryRegion *subregion)
 {
     memory_region_transaction_begin();
-    assert(subregion->container == mr);
-    subregion->container = NULL;
-    QTAILQ_REMOVE(&mr->subregions, subregion, subregions_link);
+    memory_region_remove_subregion(mr, subregion);
     mr->uc->memory_region_update_pending = true;
-    memory_region_transaction_commit(mr);
+    memory_region_transaction_commit(mr, subregion);
 }
 
 static int cmp_flatrange_addr(const void *addr_, const void *fr_)
@@ -1543,7 +1710,7 @@ void address_space_destroy(AddressSpace *as)
     /* Flush out anything from MemoryListeners listening in on this */
     memory_region_transaction_begin();
     as->root = NULL;
-    memory_region_transaction_commit(root);
+    memory_region_transaction_commit(root, NULL);
     QTAILQ_REMOVE(&as->uc->address_spaces, as, address_spaces_link);
 
     /* At this point, as->dispatch and as->current_map are dummy

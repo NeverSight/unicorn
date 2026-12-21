@@ -1,5 +1,6 @@
 /*
  *  x86 memory access helpers
+ * Modified by NeverD contributors, 2026-12-19: share x86 condition evaluation.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -5075,52 +5076,6 @@ static uint32_t apx_cmpcc_sub_flags(uint64_t old_value,
     return flags;
 }
 
-static bool apx_cmpcc_condition_holds(uint32_t condition, uint32_t flags)
-{
-    const bool overflow = (flags & CC_O) != 0;
-    const bool carry = (flags & CC_C) != 0;
-    const bool zero = (flags & CC_Z) != 0;
-    const bool sign = (flags & CC_S) != 0;
-    const bool parity = (flags & CC_P) != 0;
-
-    switch (condition & APX_CMPCC_CONDITION_MASK) {
-    case 0x0:
-        return overflow;
-    case 0x1:
-        return !overflow;
-    case 0x2:
-        return carry;
-    case 0x3:
-        return !carry;
-    case 0x4:
-        return zero;
-    case 0x5:
-        return !zero;
-    case 0x6:
-        return carry || zero;
-    case 0x7:
-        return !carry && !zero;
-    case 0x8:
-        return sign;
-    case 0x9:
-        return !sign;
-    case 0xa:
-        return parity;
-    case 0xb:
-        return !parity;
-    case 0xc:
-        return sign != overflow;
-    case 0xd:
-        return sign == overflow;
-    case 0xe:
-        return zero || sign != overflow;
-    case 0xf:
-        return !zero && sign == overflow;
-    default:
-        g_assert_not_reached();
-    }
-}
-
 void helper_apx_cmpccxadd(CPUX86State *env, target_ulong address,
                           uint32_t desc)
 {
@@ -5155,7 +5110,7 @@ void helper_apx_cmpccxadd(CPUX86State *env, target_ulong address,
             cpu_loop_exit(env_cpu(env));
         }
         flags = apx_cmpcc_sub_flags(old_value, compare_value, qword);
-        candidate = apx_cmpcc_condition_holds(condition, flags)
+        candidate = x86_condition_holds(condition, flags)
                         ? old_value + add_value
                         : old_value;
         if (qword) {
@@ -5177,7 +5132,7 @@ void helper_apx_cmpccxadd(CPUX86State *env, target_ulong address,
             flags = apx_cmpcc_sub_flags(expected, compare_value, true);
             old_value = helper_atomic_cmpxchgq_le_mmu(
                 env, address, expected,
-                apx_cmpcc_condition_holds(condition, flags)
+                x86_condition_holds(condition, flags)
                     ? candidate
                     : expected,
                 oi, ra);
@@ -5201,7 +5156,7 @@ void helper_apx_cmpccxadd(CPUX86State *env, target_ulong address,
             flags = apx_cmpcc_sub_flags(expected, compare_value, false);
             old32 = helper_atomic_cmpxchgl_le_mmu(
                 env, address, expected,
-                apx_cmpcc_condition_holds(condition, flags)
+                x86_condition_holds(condition, flags)
                     ? candidate
                     : expected,
                 oi, ra);

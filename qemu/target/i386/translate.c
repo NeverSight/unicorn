@@ -2,6 +2,7 @@
  *  i386 translation
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: counted execution and exit dependencies.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -163,7 +164,6 @@ typedef struct DisasContext {
     int vex_v;  /* vex vvvv register, without 1's complement.  */
     int ss32;   /* 32 bit stack segment */
     CCOp cc_op;  /* current CC operation */
-    CCOp last_cc_op;  /* Unicorn: last CC operation. Save this to see if cc_op has changed */
     bool cc_op_dirty;
 #ifdef TARGET_X86_64
     bool x86_64_hregs;
@@ -865,52 +865,6 @@ static void gen_op_update_neg_cc(DisasContext *s)
     tcg_gen_movi_tl(tcg_ctx, s->cc_srcT, 0);
 }
 
-/* compute all eflags to cc_src */
-static void gen_compute_eflags(DisasContext *s)
-{
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv zero, dst, src1, src2;
-    int live, dead;
-
-    if (s->cc_op == CC_OP_EFLAGS) {
-        return;
-    }
-    if (s->cc_op == CC_OP_CLR) {
-        tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_cc_src, CC_Z | CC_P);
-        set_cc_op(s, CC_OP_EFLAGS);
-        return;
-    }
-
-    zero = NULL;
-    dst = tcg_ctx->cpu_cc_dst;
-    src1 = tcg_ctx->cpu_cc_src;
-    src2 = tcg_ctx->cpu_cc_src2;
-
-    /* Take care to not read values that are not live.  */
-    live = cc_op_live[s->cc_op] & ~USES_CC_SRCT;
-    dead = live ^ (USES_CC_DST | USES_CC_SRC | USES_CC_SRC2);
-    if (dead) {
-        zero = tcg_const_tl(tcg_ctx, 0);
-        if (dead & USES_CC_DST) {
-            dst = zero;
-        }
-        if (dead & USES_CC_SRC) {
-            src1 = zero;
-        }
-        if (dead & USES_CC_SRC2) {
-            src2 = zero;
-        }
-    }
-
-    gen_helper_cc_compute_all(tcg_ctx, tcg_ctx->cpu_cc_src, dst, src1, src2, tcg_ctx->cpu_cc_op);
-    set_cc_op(s, CC_OP_EFLAGS);
-    gen_update_cc_op(s);
-
-    if (dead) {
-        tcg_temp_free(tcg_ctx, zero);
-    }
-}
-
 /* Compute all EFLAGS into REG without changing the lazy-flag state.  This is
    used for conditional evaluation, which may be followed by a faulting store
    and therefore must not commit the current instruction's flag state. */
@@ -961,6 +915,17 @@ static void gen_mov_eflags(DisasContext *s, TCGv reg)
     }
     if (zero != NULL) {
         tcg_temp_free(tcg_ctx, zero);
+    }
+}
+
+/* Use the translator's current CC operation, which may not yet have
+ * reached env->cc_op. A rotate must preserve all unrelated status bits. */
+static void gen_compute_eflags(DisasContext *s)
+{
+    if (s->cc_op != CC_OP_EFLAGS) {
+        gen_mov_eflags(s, s->uc->tcg_ctx->cpu_cc_src);
+        set_cc_op(s, CC_OP_EFLAGS);
+        gen_update_cc_op(s);
     }
 }
 
@@ -1387,6 +1352,17 @@ static inline void gen_cmps(DisasContext *s, MemOp ot)
     gen_op_add_reg_T0(s, s->aflag, R_EDI);
 }
 
+/* Instruction hooks are looked up at execution time, even when the
+ * block predates registration. They can replace flags or request a stop. */
+static void gen_insn_hook_exit(DisasContext *s)
+{
+    TCGContext *ctx = s->uc->tcg_ctx;
+    TCGv next = tcg_const_tl(ctx, s->pc - s->cs_base);
+    gen_helper_x86_check_insn(ctx, ctx->cpu_env, next);
+    tcg_temp_free(ctx, next);
+    set_cc_op(s, CC_OP_DYNAMIC);
+}
+
 static void gen_bpt_io(DisasContext *s, TCGv_i32 t_port, int ot)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -1712,6 +1688,21 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
 static void gen_inc(DisasContext *s1, MemOp ot, int d, int c)
 {
     TCGContext *tcg_ctx = s1->uc->tcg_ctx;
+    bool dynamic_reg = s1->cc_op == CC_OP_DYNAMIC && d != OR_TMP0 &&
+                       !(s1->prefix & PREFIX_LOCK);
+
+    /* INC and DEC already keep the incoming carry in CC_SRC. Test
+     * the live tag before loading the register operand, so no temporary
+     * crosses the branch. Memory forms must still fault before changing
+     * any of the lazy flags. */
+    if (dynamic_reg) {
+        TCGLabel *ready = gen_new_label(tcg_ctx);
+        tcg_gen_subi_i32(tcg_ctx, s1->tmp2_i32, tcg_ctx->cpu_cc_op, CC_OP_INCB);
+        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_LEU, s1->tmp2_i32,
+                            CC_OP_DECQ - CC_OP_INCB, ready);
+        gen_compute_eflags_c(s1, tcg_ctx->cpu_cc_src);
+        gen_set_label(tcg_ctx, ready);
+    }
 
     if (s1->prefix & PREFIX_LOCK) {
         if (d != OR_TMP0) {
@@ -1732,7 +1723,9 @@ static void gen_inc(DisasContext *s1, MemOp ot, int d, int c)
         gen_op_st_rm_T0_A0(s1, ot, d);
     }
 
-    gen_compute_eflags_c(s1, tcg_ctx->cpu_cc_src);
+    if (!dynamic_reg) {
+        gen_compute_eflags_c(s1, tcg_ctx->cpu_cc_src);
+    }
     tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s1->T0);
     set_cc_op(s1, (c > 0 ? CC_OP_INCB : CC_OP_DECB) + ot);
 }
@@ -2031,15 +2024,19 @@ static void gen_rotc_rm_T1(DisasContext *s, MemOp ot, int op1,
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
-    gen_compute_eflags(s);
-    // assert(s->cc_op == CC_OP_EFLAGS);
-
-    /* load */
-    if (op1 == OR_TMP0)
+    /* The helpers use CC_SRC as an input and output. Keep the original
+     * lazy operands visible until a faulting memory write has committed. */
+    bool save_src = op1 == OR_TMP0 && (cc_op_live[s->cc_op] & USES_CC_SRC);
+    if (op1 == OR_TMP0) {
         gen_op_ld_v(s, ot, s->T0, s->A0);
-    else
+        if (save_src) {
+            tcg_gen_mov_tl(tcg_ctx, s->tmp4, tcg_ctx->cpu_cc_src);
+        }
+    } else {
         gen_op_mov_v_reg(s, ot, s->T0, op1);
-    
+    }
+    gen_mov_eflags(s, tcg_ctx->cpu_cc_src);
+
     if (is_right) {
         switch (ot) {
         case MO_8:
@@ -2079,8 +2076,15 @@ static void gen_rotc_rm_T1(DisasContext *s, MemOp ot, int op1,
             tcg_abort();
         }
     }
-    /* store */
+    if (save_src) {
+        tcg_gen_mov_tl(tcg_ctx, s->T1, tcg_ctx->cpu_cc_src);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src, s->tmp4);
+    }
     gen_op_st_rm_T0_A0(s, ot, op1);
+    if (save_src) {
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src, s->T1);
+    }
+    set_cc_op(s, CC_OP_EFLAGS);
 }
 
 /* XXX: add faster immediate case */
@@ -2552,8 +2556,8 @@ static inline void gen_goto_tb(DisasContext *s, int tb_num, target_ulong eip)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     target_ulong pc = s->cs_base + eip;
 
-    if (use_goto_tb(s, pc))  {
-        /* jump to same page: we can use a direct jump */
+    if (use_goto_tb(s, pc) || s->base.tb->x86_dispatch_reg) {
+        /* A cross-page dispatch dependency is detached on a TLB flush. */
         tcg_gen_goto_tb(tcg_ctx, tb_num);
         gen_jmp_im(s, eip);
         tcg_gen_exit_tb(tcg_ctx, s->base.tb, tb_num);
@@ -2573,6 +2577,9 @@ static inline void gen_jcc(DisasContext *s, int b,
 
     if (s->jmp_opt) {
         l1 = gen_new_label(tcg_ctx);
+        if (use_goto_tb(s, s->cs_base + val)) {
+            tcg_ctx->x86_cond_exit = l1;
+        }
         gen_jcc1(s, b, l1);
 
         gen_goto_tb(s, 0, next_eip);
@@ -3001,6 +3008,99 @@ static void gen_jmp_tb(DisasContext *s, target_ulong eip, int tb_num)
 static void gen_jmp(DisasContext *s, target_ulong eip)
 {
     gen_jmp_tb(s, eip, 0);
+}
+
+static void gen_relative_jump(DisasContext *s, target_ulong eip)
+{
+#ifdef X86_SHORT_NATIVE
+    if (s->base.num_insns > 1 && s->jmp_opt && !s->cs_base &&
+        !(s->flags & (HF_RF_MASK | HF_MPX_EN_MASK)) &&
+        !(tb_cflags(s->base.tb) & ~CF_CLUSTER_MASK)) {
+        s->base.tb->x86_dispatch_reg = x86_dispatch_hint(s->uc->cpu, eip);
+        s->base.tb->x86_linked_pc = 0;
+        s->uc->tcg_ctx->x86_dispatch_pc = eip;
+    }
+#endif
+    gen_jmp(s, eip);
+}
+
+/* A near indirect branch often keeps the same target. Compare the
+ * actual full-width PC on every execution, and let the ordinary direct
+ * link machinery own patching and invalidation. In flat memory a register
+ * jump can also learn a target on another page. */
+static void gen_near_indirect(DisasContext *s, unsigned register_jump)
+{
+    TCGContext *ctx = s->uc->tcg_ctx;
+    TranslationBlock *tb = s->base.tb;
+
+    gen_op_jmp_v(ctx, s->T0);
+    gen_bnd_jmp(s);
+    if (s->jmp_opt && !s->cs_base && !s->uc->active_hook_entries &&
+        !(s->flags & (HF_RF_MASK | HF_MPX_EN_MASK)) &&
+        !(tb_cflags(tb) & ~CF_CLUSTER_MASK)) {
+        TCGLabel *miss = gen_new_label(ctx);
+        TCGLabel *indirect = gen_new_label(ctx);
+        TCGv_ptr source;
+
+        gen_update_cc_op(s);
+        set_cc_op(s, CC_OP_DYNAMIC);
+        tb->x86_linked_pc = tb->pc;
+        tb->x86_register_jump = register_jump;
+        source = tcg_const_ptr(ctx, tb);
+        tcg_gen_ld_tl(ctx, s->tmp0, source,
+                      offsetof(TranslationBlock, x86_linked_pc));
+        tcg_temp_free_ptr(ctx, source);
+        tcg_gen_brcond_tl(ctx, TCG_COND_NE, s->T0, s->tmp0, miss);
+        tcg_gen_goto_tb(ctx, 0);
+        tcg_gen_exit_tb(ctx, tb, 0);
+
+        gen_set_label(ctx, miss);
+        source = tcg_const_ptr(ctx, tb);
+        tcg_gen_ld_ptr(ctx, s->ptr0, source,
+                       offsetof(TranslationBlock, jmp_dest));
+        tcg_temp_free_ptr(ctx, source);
+        tcg_gen_brcondi_ptr(ctx, TCG_COND_NE, s->ptr0, 0, indirect);
+        if (!register_jump || !x86_can_link_pages(s->uc->cpu)) {
+            tcg_gen_ld_tl(ctx, s->tmp0, ctx->cpu_env,
+                          offsetof(CPUX86State, eip));
+            tcg_gen_andi_tl(ctx, s->tmp0, s->tmp0, TARGET_PAGE_MASK);
+            tcg_gen_brcondi_tl(ctx, TCG_COND_NE, s->tmp0,
+                              tb->pc & TARGET_PAGE_MASK, indirect);
+        }
+        tcg_gen_exit_tb(ctx, tb, 0);
+        gen_set_label(ctx, indirect);
+    }
+    gen_jr(s, s->T0);
+}
+
+/* A leaf often returns to the fallthrough of the block that brought us
+ * here. This is a translation-time hint only. Always load the real stack
+ * word, commit the stack adjustment and compare the actual return PC.
+ * A hit uses TCG's normal same-page chaining and invalidation machinery. */
+static void gen_near_return(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const TranslationBlock *caller = s->uc->last_tb;
+
+    gen_op_jmp_v(tcg_ctx, s->T0);
+    gen_bnd_jmp(s);
+    if (caller && s->jmp_opt && !s->cs_base && !s->uc->active_hook_entries &&
+        !(s->flags & (HF_RF_MASK | HF_MPX_EN_MASK)) &&
+        !(tb_cflags(s->base.tb) & ~CF_CLUSTER_MASK) &&
+        !(tb_cflags(caller) & (CF_INVALID | CF_NOCACHE))) {
+        target_ulong hint = caller->pc + caller->size;
+        if (use_goto_tb(s, hint)) {
+            TCGLabel *indirect = gen_new_label(tcg_ctx);
+
+            gen_update_cc_op(s);
+            set_cc_op(s, CC_OP_DYNAMIC);
+            tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_NE, s->T0, hint, indirect);
+            tcg_gen_goto_tb(tcg_ctx, 0);
+            tcg_gen_exit_tb(tcg_ctx, s->base.tb, 0);
+            gen_set_label(tcg_ctx, indirect);
+        }
+    }
+    gen_jr(s, s->T0);
 }
 
 static inline void gen_ldq_env_A0(DisasContext *s, int offset)
@@ -8243,14 +8343,6 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     }
     if (mmx_write_reg >= 0)
         gen_mmx_set_x87_exp(s, mmx_write_reg);
-}
-
-// Unicorn: sync EFLAGS on demand
-static void sync_eflags(DisasContext *s, TCGContext *tcg_ctx)
-{
-    gen_update_cc_op(s);
-    gen_helper_read_eflags(tcg_ctx, s->T0, tcg_ctx->cpu_env);
-    tcg_gen_st_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, eflags));
 }
 
 typedef enum VEXOpmaskDecodeResult {
@@ -17506,6 +17598,29 @@ static bool relativeBranchIs16Bit(DisasContext *s, CPUX86State *env,
   return dflag == MO_16 && (!CODE64(s) || !IS_INTEL_CPU(env));
 }
 
+/* A code callback sees the current EIP and lazy flags before the
+ * instruction starts. Unlike a fault inside a memory operation, a stop
+ * here needs no recovery from a host PC. Return to dispatch with the
+ * live register state, including any PC written by the callback. */
+static void gen_trace_exit(TCGContext *ctx)
+{
+    const int decr = (int)offsetof(X86CPU, neg.icount_decr.u32) -
+                     (int)offsetof(X86CPU, env);
+    TCGLabel *resume = gen_new_label(ctx);
+    TCGv_i32 request = tcg_temp_new_i32(ctx);
+
+    tcg_gen_ld_i32(ctx, request, ctx->cpu_env, decr);
+    tcg_gen_brcondi_i32(ctx, TCG_COND_GE, request, 0, resume);
+    tcg_temp_free_i32(ctx, request);
+    TCGv_ptr engine = tcg_const_ptr(ctx, ctx->uc);
+    TCGv_i32 zero = tcg_const_i32(ctx, 0);
+    tcg_gen_st8_i32(ctx, zero, engine, offsetof(uc_engine, skip_sync_pc_on_exit));
+    tcg_temp_free_i32(ctx, zero);
+    tcg_temp_free_ptr(ctx, engine);
+    tcg_gen_exit_tb(ctx, NULL, 0);
+    gen_set_label(ctx, resume);
+}
+
 /* convert one instruction. s->base.is_jmp is set if the translation must
    be stopped. Return the next pc value */
 static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
@@ -17529,6 +17644,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(env->uc, s->pc)) {
+        s->base.tb->cflags |= CF_UC_EXIT;
         // imitate the HLT instruction
         gen_update_cc_op(s);
         gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
@@ -17541,12 +17657,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     // Unicorn: callback might need to access to EFLAGS,
     // or want to stop emulation immediately
     if (HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_CODE, pc_start)) {
-        if (s->last_cc_op != s->cc_op || s->cc_op_dirty) {
-            sync_eflags(s, tcg_ctx);
-            s->last_cc_op = s->cc_op;
-        }
-
-        // Sync PC in advance
+        /* Publish the lazy operation for register reads and snapshots.
+         * A hook that never reads flags need not compute or pack them. */
+        gen_update_cc_op(s);
         gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
 
         // save the last operand
@@ -17554,10 +17667,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         insn_hook = true;
         gen_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, env->uc, pc_start);
 
-        check_exit_request(tcg_ctx);
+        if (tb_cflags(s->base.tb) & CF_UC_COUNT) {
+            /* A redirected probe must also refund its unused TB tail. */
+            gen_helper_x86_check_stop(tcg_ctx, tcg_ctx->cpu_env);
+        } else {
+            gen_trace_exit(tcg_ctx);
+        }
 
-        // Unicorn: Previous hook might change eflags to any state, let's sync it
-        gen_compute_eflags(s);
+        /* A callback may replace both the flags and their lazy operation.
+         * Subsequent users must consult the live tag until the next writer. */
+        set_cc_op(s, CC_OP_DYNAMIC);
     }
 
     s->override = -1;
@@ -18284,9 +18403,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             next_eip = s->pc - s->cs_base;
             tcg_gen_movi_tl(tcg_ctx, s->T1, next_eip);
             gen_push_v(s, s->T1);
-            gen_op_jmp_v(tcg_ctx, s->T0);
-            gen_bnd_jmp(s);
-            gen_jr(s, s->T0);
+            gen_near_indirect(s, 0);
             break;
         case 3: /* lcall Ev */
             if (mod == 3) {
@@ -18314,9 +18431,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
             }
-            gen_op_jmp_v(tcg_ctx, s->T0);
-            gen_bnd_jmp(s);
-            gen_jr(s, s->T0);
+            gen_near_indirect(s, mod == 3 && dflag != MO_16 ? rm + 1 : 0);
             break;
         case 5: /* ljmp Ev */
             if (mod == 3) {
@@ -19840,9 +19955,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_io_start(tcg_ctx);
         }
         tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, val);
+        gen_update_cc_op(s);
         gen_helper_in_func(tcg_ctx, ot, s->T1, s->tmp2_i32);
         gen_op_mov_reg_v(s, ot, R_EAX, s->T1);
         gen_bpt_io(s, s->tmp2_i32, ot);
+        gen_insn_hook_exit(s);
         if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
             gen_jmp(s, s->pc - s->cs_base);
         }
@@ -19861,8 +19978,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         }
         tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, val);
         tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp3_i32, s->T1);
+        gen_update_cc_op(s);
         gen_helper_out_func(tcg_ctx, ot, s->tmp2_i32, s->tmp3_i32);
         gen_bpt_io(s, s->tmp2_i32, ot);
+        gen_insn_hook_exit(s);
         if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
             gen_jmp(s, s->pc - s->cs_base);
         }
@@ -19877,9 +19996,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_io_start(tcg_ctx);
         }
         tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
+        gen_update_cc_op(s);
         gen_helper_in_func(tcg_ctx, ot, s->T1, s->tmp2_i32);
         gen_op_mov_reg_v(s, ot, R_EAX, s->T1);
         gen_bpt_io(s, s->tmp2_i32, ot);
+        gen_insn_hook_exit(s);
         if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
             gen_jmp(s, s->pc - s->cs_base);
         }
@@ -19897,8 +20018,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         }
         tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
         tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp3_i32, s->T1);
+        gen_update_cc_op(s);
         gen_helper_out_func(tcg_ctx, ot, s->tmp2_i32, s->tmp3_i32);
         gen_bpt_io(s, s->tmp2_i32, ot);
+        gen_insn_hook_exit(s);
         if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
             gen_jmp(s, s->pc - s->cs_base);
         }
@@ -19911,17 +20034,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         ot = gen_pop_T0(s);
         gen_stack_update(s, val + (1 << ot));
         /* Note that gen_pop_T0 uses a zero-extending load.  */
-        gen_op_jmp_v(tcg_ctx, s->T0);
-        gen_bnd_jmp(s);
-        gen_jr(s, s->T0);
+        gen_near_return(s);
         break;
     case 0xc3: /* ret */
         ot = gen_pop_T0(s);
         gen_pop_update(s, ot);
         /* Note that gen_pop_T0 uses a zero-extending load.  */
-        gen_op_jmp_v(tcg_ctx, s->T0);
-        gen_bnd_jmp(s);
-        gen_jr(s, s->T0);
+        gen_near_return(s);
         break;
     case 0xca: /* lret im */
         val = x86_lduw_code(env, s);
@@ -20017,7 +20136,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tval &= 0xffffffff;
         }
         gen_bnd_jmp(s);
-        gen_jmp(s, tval);
+        gen_relative_jump(s, tval);
         break;
     case 0xea: /* ljmp im */
         {
@@ -20039,7 +20158,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         if (relativeBranchIs16Bit(s, env, dflag)) {
             tval &= 0xffff;
         }
-        gen_jmp(s, tval);
+        gen_relative_jump(s, tval);
         break;
     case 0x70: /* jcc Jb */
     case 0x71: /* jcc Jb */
@@ -20769,6 +20888,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_io_start(tcg_ctx);
         }
         gen_helper_rdtsc(tcg_ctx, tcg_ctx->cpu_env);
+        gen_insn_hook_exit(s);
         if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
             gen_jmp(s, s->pc - s->cs_base);
         }
@@ -20834,6 +20954,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         gen_update_cc_op(s);
         gen_jmp_im(s, pc_start - s->cs_base);
         gen_helper_cpuid(tcg_ctx, tcg_ctx->cpu_env);
+        gen_insn_hook_exit(s);
         break;
     case 0xf4: /* hlt */
         if (s->cpl != 0) {
@@ -21230,6 +21351,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 gen_io_start(tcg_ctx);
             }
             gen_helper_rdtscp(tcg_ctx, tcg_ctx->cpu_env);
+            gen_insn_hook_exit(s);
             if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
                 gen_jmp(s, s->pc - s->cs_base);
             }
@@ -22236,6 +22358,12 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
 
 static void i386_tr_tb_start(DisasContextBase *db, CPUState *cpu)
 {
+    if (tb_cflags(db->tb) & CF_UC_COUNT) {
+        TCGContext *tcg_ctx = cpu->uc->tcg_ctx;
+        TCGv_ptr tb = tcg_const_ptr(tcg_ctx, db->tb);
+        gen_helper_x86_count_block(tcg_ctx, tcg_ctx->cpu_env, tb);
+        tcg_temp_free_ptr(tcg_ctx, tb);
+    }
 }
 
 static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
@@ -22285,12 +22413,28 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     pc_next = disas_insn(dc, cpu);
 
+    /* An opcode observer can stop in the middle of the generated
+     * arithmetic. Finish that guest instruction, including flag
+     * writeback, before checking whether to start its successor. */
+    if (dc->base.is_jmp == DISAS_NEXT &&
+        dc->uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] &&
+        HOOK_EXISTS_BOUNDED(dc->uc, UC_HOOK_TCG_OPCODE, dc->base.pc_next)) {
+        gen_update_cc_op(dc);
+        gen_insn_hook_exit(dc);
+    }
+
     if (dc->tf || (dc->base.tb->flags & HF_INHIBIT_IRQ_MASK)) {
         /* if single step mode, we generate only one instruction and
            generate an exception */
         /* if irq were inhibited with HF_INHIBIT_IRQ_MASK, we clear
            the flag and abort the translation to give the irqs a
            chance to happen */
+        dc->base.is_jmp = DISAS_TOO_MANY;
+    } else if (dc->base.is_jmp == DISAS_NEXT && !dc->cs_base &&
+               (CODE64(dc) || pc_next <= UINT32_MAX) &&
+               uc_addr_is_exit(dc->uc, pc_next) && uc_x86_trace_eligible(dc->uc)) {
+        /* End at an instruction boundary without baking a halt into a
+         * reusable block. Dispatch tests the live exit before fetching. */
         dc->base.is_jmp = DISAS_TOO_MANY;
     } else if (dc->base.is_jmp == DISAS_NEXT
                && ((pc_next & TARGET_PAGE_MASK)
@@ -22348,7 +22492,7 @@ void gen_intermediate_code(CPUState *cpu, TranslationBlock *tb, int max_insns)
 }
 
 void restore_state_to_opc(CPUX86State *env, TranslationBlock *tb,
-                          target_ulong *data)
+                          const target_ulong *data)
 {
     int cc_op = data[1];
     env->eip = data[0] - tb->cs_base;

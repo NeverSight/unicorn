@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-19: callback flag and PC regressions. */
 /* Independently authored regressions for lazy flags at observed accesses. */
 #include "unicorn_test.h"
 
@@ -151,8 +152,193 @@ static void hook_replaced_flags(void)
         run_matrix(fault, true);
 }
 
+static void save_flags(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
+{
+    uc_context *saved = opaque;
+    uint32_t flags = 0;
+    (void)size;
+    TEST_CHECK(pc == Code + 3);
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
+    TEST_CHECK((flags & 0xcd5) == 0x455);
+    OK(uc_context_save(uc, saved));
+}
+
+static void save_on_write(uc_engine *uc, uc_mem_type type, uint64_t address,
+                          int size, int64_t value, void *opaque)
+{
+    uint32_t pc = 0;
+    TEST_CHECK(type == UC_MEM_WRITE && address == Data && size == 1);
+    TEST_CHECK(value == 0);
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &pc));
+    save_flags(uc, pc, size, opaque);
+}
+
+static void flags_api_widths(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const int regs[] = {UC_X86_REG_FLAGS, UC_X86_REG_EFLAGS, UC_X86_REG_RFLAGS};
+    uint16_t word = 0x457;
+    uint32_t dword = 0x40047;
+    uint64_t qword = UINT64_C(0x200457);
+    const void *values[] = {&word, &dword, &qword};
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        for (unsigned r = 0; r < (m == 2 ? 3 : 2); ++r) {
+            uint8_t buf[sizeof(uint64_t) + 2];
+            size_t width = 2u << r;
+            size_t size = width - 1;
+            memset(buf, 0x5a, sizeof(buf));
+            uc_assert_err(UC_ERR_OVERFLOW,
+                          uc_reg_write2(uc, regs[r], values[r], &size));
+            uc_assert_err(UC_ERR_OVERFLOW,
+                          uc_reg_read2(uc, regs[r], buf + 1, &size));
+            TEST_CHECK(buf[1] == 0x5a);
+            size = sizeof(uint64_t);
+            OK(uc_reg_write2(uc, regs[r], values[r], &size));
+            TEST_CHECK(size == width);
+            size = sizeof(uint64_t);
+            OK(uc_reg_read2(uc, regs[r], buf + 1, &size));
+            TEST_CHECK(size == width);
+            TEST_CHECK(buf[0] == 0x5a && buf[width + 1] == 0x5a);
+            TEST_CHECK(memcmp(buf + 1, values[r], width) == 0);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+static void flags_between_runs(void)
+{
+    /* STD / ADD AL,1 / PUSHF / POP BX or EBX or RBX / ADC DX or EDX,0 /
+     * LODSB. Save before reading any flags, overwrite them, then verify
+     * both the register API and the instructions consuming lazy flags. */
+    const uint8_t code[] = {0xfd, 0x04, 1, 0x9c, 0x5b, 0x83, 0xd2, 0, 0xac};
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < sizeof(modes) / sizeof(modes[0]); ++m) {
+        uc_engine *uc;
+        uc_context *ctx;
+        uint32_t a = 0xff, si = Data + 4, sp = Data + Page, flags = 2, dx = 0;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_context_alloc(uc, &ctx));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &dx));
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &si));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &sp));
+        OK(uc_emu_start(uc, Code, Code + 3, 0, 0));
+        OK(uc_context_save(uc, ctx));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_context_reg_read(ctx, UC_X86_REG_EFLAGS, &flags));
+        TEST_CHECK((flags & 0xcd5) == 0x455);
+        OK(uc_context_restore(uc, ctx));
+        OK(uc_emu_start(uc, Code + 3, Code + sizeof(code), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EBX, &flags));
+        OK(uc_reg_read(uc, UC_X86_REG_EDX, &dx));
+        OK(uc_reg_read(uc, UC_X86_REG_ESI, &si));
+        TEST_CHECK((flags & 0xcd5) == 0x455);
+        TEST_CHECK(dx == 1);
+        TEST_CHECK(si == Data + 3);
+        OK(uc_context_free(ctx));
+        OK(uc_close(uc));
+    }
+}
+
+static void hook_saved_flags(void)
+{
+    /* STD / ADD AL,1 / MOV [EDI],AL / CLD / LODSB. Save at the store,
+     * restore after CLD and consume the saved direction in LODSB. */
+    const uint8_t bytes[] = {0xfd, 0x04, 1, 0x88, 7, 0xfc, 0xac};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned on_write = 0; on_write < 2; ++on_write) {
+            uc_engine *uc;
+            uc_context *saved;
+            uc_hook hook;
+            uint32_t a = 0xff, di = Data, si = Data + 4, flags = 0;
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            OK(uc_context_alloc(uc, &saved));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+            OK(uc_mem_write(uc, Code, bytes, sizeof(bytes)));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &di));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &si));
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+            if (on_write) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, save_on_write,
+                               saved, 1, 0));
+            } else {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, save_flags, saved,
+                               Code + 3, Code + 3));
+            }
+            OK(uc_emu_start(uc, Code, Code + 6, 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
+            TEST_CHECK((flags & 0xcd5) == 0x55);
+            OK(uc_context_reg_read(saved, UC_X86_REG_EFLAGS, &flags));
+            TEST_CHECK((flags & 0xcd5) == 0x455);
+            OK(uc_context_restore(uc, saved));
+            OK(uc_emu_start(uc, Code + 6, Code + sizeof(bytes), 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_ESI, &si));
+            TEST_CHECK(si == Data + 3);
+            TEST_MSG("mode=%d write=%u si=0x%x", modes[m], on_write, si);
+            OK(uc_context_free(saved));
+            OK(uc_close(uc));
+        }
+    }
+}
+
+static void replace_and_stop(uc_engine *uc, uint64_t pc, uint32_t size,
+                             void *opaque)
+{
+    uint32_t flags = 0xc47; /* OF, DF, ZF, PF, CF */
+    TEST_CHECK(pc == Code + 3 && size == 3);
+    ++*(unsigned *)opaque;
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+    OK(uc_emu_stop(uc));
+}
+
+static void hook_stopped_flags(void)
+{
+    /* An observer replaces the lazy ADD flags before the second ADD.
+     * Returning through a cached TB must preserve that replacement. */
+    const uint8_t bytes[] = {0x83, 0xc0, 1, 0x83, 0xc3, 1, 0xf4};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook hook;
+        unsigned seen = 0;
+        int pc = modes[m] == UC_MODE_32 ? UC_X86_REG_EIP : UC_X86_REG_RIP;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, bytes, sizeof(bytes)));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, replace_and_stop, &seen,
+                       Code + 3, Code + 3));
+        for (unsigned i = 0; i < 128; ++i) {
+            uint32_t flags, a, b;
+            uint64_t stopped = 0;
+            OK(uc_emu_start(uc, Code, UINT64_MAX, 0, 0));
+            OK(uc_reg_read(uc, pc, &stopped));
+            OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
+            OK(uc_reg_read(uc, UC_X86_REG_EAX, &a));
+            OK(uc_reg_read(uc, UC_X86_REG_EBX, &b));
+            TEST_CHECK(stopped == Code + 3 && seen == i + 1);
+            TEST_CHECK(a == i + 1 && b == 0);
+            TEST_CHECK((flags & 0xcd5) == 0xc45);
+            TEST_MSG("mode=%d run=%u flags=0x%x", modes[m], i, flags);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"observed_memory", observed_memory},
+             {"hook_stopped_flags", hook_stopped_flags},
              {"unmapped_memory", unmapped_memory},
              {"protected_memory", protected_memory},
              {"hook_replaced_flags", hook_replaced_flags},
+             {"hook_saved_flags", hook_saved_flags},
+             {"flags_between_runs", flags_between_runs},
+             {"flags_api_widths", flags_api_widths},
              {NULL, NULL}};

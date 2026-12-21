@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2017, Emilio G. Cota <cota@braap.org>
+ * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
  *
  * License: GNU GPL, version 2 or later.
  *   See the COPYING file in the top-level directory.
@@ -15,6 +16,16 @@
 
 #include "exec/exec-all.h"
 #include "exec/tb-hash.h"
+
+/* Never share translations between uncounted runs, block accounting
+ * and instruction callbacks. This also applies to indirect successors. */
+static inline uint32_t uc_count_cflags(const struct uc_struct *uc)
+{
+    if (uc->arch != UC_ARCH_X86 || !uc->emu_count) {
+        return 0;
+    }
+    return uc->count_hook ? CF_UC_COUNT_HOOK : CF_UC_COUNT;
+}
 
 /* Might cause an exception, so have a longjmp destination ready */
 static inline TranslationBlock *
@@ -44,7 +55,7 @@ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
     if (tb == NULL) {
         return NULL;
     }
-    cpu->tb_jmp_cache[hash] = tb;
+    cpu_tb_jmp_cache_set(cpu, hash, tb);
     return tb;
 }
 

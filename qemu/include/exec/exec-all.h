@@ -2,6 +2,7 @@
  * internal execution defines for qemu
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: identify counted and exit-dependent TBs.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -38,7 +39,7 @@ typedef ram_addr_t tb_page_addr_t;
 
 void gen_intermediate_code(CPUState *cpu, TranslationBlock *tb, int max_insns);
 void restore_state_to_opc(CPUArchState *env, TranslationBlock *tb,
-                          target_ulong *data);
+                          const target_ulong *data);
 
 /**
  * cpu_restore_state:
@@ -59,8 +60,7 @@ void QEMU_NORETURN cpu_loop_exit_noexc(CPUState *cpu);
 void QEMU_NORETURN cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
 TranslationBlock *tb_gen_code(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
-                              uint32_t flags,
-                              int cflags);
+                              uint32_t flags, int cflags, bool requested);
 
 void QEMU_NORETURN cpu_loop_exit(CPUState *cpu);
 void QEMU_NORETURN cpu_loop_exit_restore(CPUState *cpu, uintptr_t pc);
@@ -313,11 +313,16 @@ struct TranslationBlock {
 #define CF_USE_ICOUNT  0x00020000
 #define CF_INVALID     0x00040000 /* TB is stale. Set with @jmp_lock held */
 #define CF_PARALLEL    0x00080000 /* Generate code for a parallel context */
+#define CF_UC_COUNT    0x00100000 /* Charge the x86 instruction budget at entry */
+#define CF_UC_COUNT_HOOK 0x00200000 /* Charge via an instruction callback */
+/* Translation property only, not part of the cache key. */
+#define CF_UC_EXIT     0x00400000 /* Contains a synthetic x86 exit */
 #define CF_CLUSTER_MASK 0xff000000 /* Top 8 bits are cluster ID */
 #define CF_CLUSTER_SHIFT 24
 /* cflags' mask for hashing/comparison */
 #define CF_HASH_MASK   \
-    (CF_COUNT_MASK | CF_LAST_IO | CF_USE_ICOUNT | CF_PARALLEL | CF_CLUSTER_MASK)
+    (CF_COUNT_MASK | CF_LAST_IO | CF_USE_ICOUNT | CF_PARALLEL | \
+     CF_UC_COUNT | CF_UC_COUNT_HOOK | CF_CLUSTER_MASK)
 
     /* Per-vCPU dynamic tracing state used to generate this TB */
     uint32_t trace_vcpu_dstate;
@@ -340,6 +345,14 @@ struct TranslationBlock {
      * two of such jumps are supported.
      */
     uint16_t jmp_reset_offset[2]; /* offset of original jump target */
+#ifdef TARGET_I386
+    /* Extra source coverage for a guarded loop, in the same guest page.
+     * Keep size/icount unchanged for callbacks and public TB queries. */
+    uint16_t x86_loop_size;
+    uint8_t x86_loop_icount; /* Guest instructions per budgeted iteration. */
+    uint8_t x86_loop_before; /* Same-page header immediately before pc. */
+    target_ulong x86_linked_pc; /* Full virtual PC of the indirect exit. */
+#endif
 #define TB_JMP_RESET_OFFSET_INVALID 0xffff /* indicates no jump generated */
     uintptr_t jmp_target_arg[2];  /* target address or offset */
 
@@ -364,6 +377,15 @@ struct TranslationBlock {
     uintptr_t jmp_list_next[2];
     uintptr_t jmp_dest[2];
     uint32_t hash;  // unicorn needs this hash to remove this TB from QHT cache
+#ifdef TARGET_I386
+    /* Register indices plus one. Exit zero owns the direct dependency
+     * on a dispatcher. Exit one caches that dispatcher's dynamic target. */
+    uint8_t x86_register_jump;
+    uint8_t x86_dispatch_reg;
+    bool x86_dispatch_ready;
+    bool x86_page_target;
+    TranslationBlock *x86_page_next;
+#endif
 };
 
 // extern bool parallel_cpus;
@@ -372,6 +394,32 @@ struct TranslationBlock {
 static inline uint32_t tb_cflags(const TranslationBlock *tb)
 {
     return tb->cflags;
+}
+
+static inline unsigned tb_code_before(const TranslationBlock *tb)
+{
+#ifdef TARGET_I386
+    return tb->x86_loop_before;
+#else
+    return 0;
+#endif
+}
+
+/* Bytes at and after the public entry. Any earlier bytes stay on page 0. */
+static inline unsigned tb_code_span(const TranslationBlock *tb)
+{
+#ifdef TARGET_I386
+    if (tb->x86_loop_size) {
+        return tb->x86_loop_size;
+    }
+#endif
+    return tb->size;
+}
+
+static inline bool tb_covers_code(const TranslationBlock *tb, target_ulong pc)
+{
+    unsigned before = tb_code_before(tb);
+    return pc - (tb->pc - before) < tb_code_span(tb) + before;
 }
 
 /* current cflags for hashing/comparison */
@@ -388,8 +436,15 @@ TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
                                    target_ulong cs_base, uint32_t flags,
                                    uint32_t cf_mask);
 void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr);
+/* No JIT write-protection transition is needed on other hosts. Keep
+ * that case visible at call sites, including non-LTO library builds. */
+#ifdef HAVE_PTHREAD_JIT_PROTECT
 void tb_exec_lock(struct uc_struct*);
 void tb_exec_unlock(struct uc_struct*);
+#else
+static inline void tb_exec_lock(struct uc_struct *uc) { (void)uc; }
+static inline void tb_exec_unlock(struct uc_struct *uc) { (void)uc; }
+#endif
 
 /* GETPC is the true target of the return instruction that we'll execute.  */
 #ifdef _MSC_VER
@@ -463,12 +518,13 @@ tb_page_addr_t get_page_addr_code(CPUArchState *env, target_ulong addr);
 tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
                                         void **hostp);
 
-void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length);
-void tlb_reset_dirty_by_vaddr(CPUState *cpu, target_ulong start1, target_ulong length);
-void tlb_set_dirty(CPUState *cpu, target_ulong vaddr);
+void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length);
 
 /* exec.c */
 void tb_flush_jmp_cache(CPUState *cpu, target_ulong addr);
+#ifdef TARGET_I386
+void x86_unlink_pages(CPUState *cpu);
+#endif
 
 MemoryRegionSection *
 address_space_translate_for_iotlb(CPUState *cpu, int asidx, hwaddr addr,
@@ -476,30 +532,5 @@ address_space_translate_for_iotlb(CPUState *cpu, int asidx, hwaddr addr,
                                   MemTxAttrs attrs, int *prot);
 hwaddr memory_region_section_get_iotlb(CPUState *cpu,
                                        MemoryRegionSection *section);
-
-static inline bool uc_mem_hook_installed(struct uc_struct *uc, hwaddr paddr)
-{
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_FETCH_UNMAPPED, paddr))
-        return true;
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ_UNMAPPED, paddr))
-        return true;
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ, paddr))
-        return true;
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ_PROT, paddr))
-        return true;
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_FETCH_PROT, paddr))
-        return true;
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ_AFTER, paddr))
-        return true;
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE, paddr))
-        return true;
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE_AFTER, paddr))
-        return true;
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE_UNMAPPED, paddr))
-        return true;
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE_PROT, paddr))
-        return true;
-    return false;
-}
 
 #endif

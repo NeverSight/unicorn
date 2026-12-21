@@ -20,6 +20,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -31641,7 +31642,7 @@ void cpu_state_reset(CPUMIPSState *env)
 }
 
 void restore_state_to_opc(CPUMIPSState *env, TranslationBlock *tb,
-                          target_ulong *data)
+                          const target_ulong *data)
 {
     env->active_tc.PC = data[0];
     env->hflags &= ~MIPS_HFLAG_BMASK;

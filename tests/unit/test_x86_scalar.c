@@ -1,0 +1,4550 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Exercise the same scalar programs with and without instrumentation.
+ */
+#include "unicorn_test.h"
+
+enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
+
+static uint64_t read_reg(uc_engine *uc, int reg, bool wide)
+{
+    if (wide) {
+        uint64_t value = 0;
+        OK(uc_reg_read(uc, reg, &value));
+        return value;
+    }
+    uint32_t value = 0;
+    OK(uc_reg_read(uc, reg, &value));
+    return value;
+}
+
+static void unreachable_block(uc_engine *uc, uint64_t pc, uint32_t size,
+                              void *opaque)
+{
+    TEST_CHECK(false);
+}
+
+static uint32_t next_value(uint32_t *state)
+{
+    *state = *state * 1664525u + 1013904223u;
+    return *state;
+}
+
+static size_t append_instruction(uint8_t *out, uint32_t *state, bool wide,
+                                 bool keep_counter, bool extended)
+{
+    static const uint8_t binary[] = {0x01, 0x03, 0x09, 0x0b, 0x21,
+                                     0x23, 0x29, 0x2b, 0x31, 0x33,
+                                     0x39, 0x3b, 0x85, 0x89, 0x8b};
+    static const uint8_t groups[] = {0, 1, 4, 5, 6, 7};
+    uint32_t bits = next_value(state) >> 8;
+    if (keep_counter && (bits & 7) == 1) {
+        bits ^= 1; /* ECX is reserved for the loop latch. */
+    }
+    unsigned reg = bits & 7;
+    size_t n = 0;
+    if (wide && (bits & 0x40))
+        out[n++] = 0x40 | ((bits >> 8) & 15);
+    switch ((bits >> 12) % (extended ? 11 : 6)) {
+    case 0:
+    case 1:
+        if (keep_counter && ((bits >> 3) & 7) == 1) {
+            bits ^= 8;
+        }
+        out[n++] = binary[(bits >> 16) % sizeof(binary)];
+        out[n++] = 0xc0 | (bits & 63);
+        break;
+    case 2:
+        out[n++] = 0x83;
+        out[n++] = 0xc0 | (groups[(bits >> 16) % sizeof(groups)] << 3) | reg;
+        out[n++] = bits >> 16;
+        break;
+    case 3:
+        out[n++] = 0xc1;
+        out[n++] = 0xc0 | (bits & 15);
+        out[n++] = bits >> 16;
+        break;
+    case 4:
+        out[n++] = 0xff;
+        out[n++] = 0xc0 | (bits & 15);
+        break;
+    case 6:
+    case 7:
+        /* Non-destructive signed multiply. Exercise both immediate sizes. */
+        out[n++] = bits & 8 ? 0x69 : 0x6b;
+        out[n++] = 0xc0 | (reg << 3) | ((bits >> 4) & 7);
+        for (unsigned i = 0; i < (bits & 8 ? 4 : 1); ++i)
+            out[n++] = next_value(state) >> 24;
+        break;
+    case 8:
+        out[n++] = 0x0f;
+        out[n++] = 0xaf;
+        out[n++] = 0xc0 | (reg << 3) | ((bits >> 4) & 7);
+        break;
+    case 9:
+        out[n++] = 0x8d; /* lea reg,[base+index*scale+disp8] */
+        out[n++] = 0x44 | (reg << 3);
+        out[n++] = bits >> 5;
+        out[n++] = bits >> 16;
+        break;
+    case 10: {
+        static const uint8_t shifts[] = {4, 5, 7};
+        out[n++] = bits & 8 ? 0xd1 : 0xc1;
+        out[n++] = 0xc0 | (shifts[(bits >> 5) % 3] << 3) | reg;
+        if (!(bits & 8))
+            out[n++] = bits >> 16;
+        break;
+    }
+    default:
+        out[n++] = 0x81;
+        out[n++] = 0xc0 | (groups[(bits >> 16) % sizeof(groups)] << 3) | reg;
+        for (unsigned i = 0; i < 4; i++)
+            out[n++] = next_value(state) >> 24;
+        break;
+    }
+    return n;
+}
+
+struct instruction_trace {
+    struct {
+        uint32_t pc, size, flags;
+    } steps[64];
+    unsigned count;
+};
+
+static void trace_flags(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
+{
+    struct instruction_trace *trace = opaque;
+    unsigned index = trace->count++;
+    TEST_ASSERT(index < sizeof(trace->steps) / sizeof(trace->steps[0]));
+    trace->steps[index].pc = pc;
+    trace->steps[index].size = size;
+    trace->steps[index].flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+}
+
+static const int regs32[] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX,
+                             UC_X86_REG_EBX, UC_X86_REG_ESP, UC_X86_REG_EBP,
+                             UC_X86_REG_ESI, UC_X86_REG_EDI};
+static const int regs64[] = {
+    UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+    UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+    UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
+    UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+
+static void differential(bool wide, bool loop, bool traced)
+{
+    struct instruction_trace traces[2] = {0};
+    const int *regs = wide ? regs64 : regs32;
+    int pc = wide ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+    unsigned nr = wide ? RegisterCount : RegisterCount / 2;
+    uint32_t seed = 314159;
+    uc_engine *cpu[2];
+    uc_hook hook;
+    for (unsigned i = 0; i < 2; i++) {
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &cpu[i]));
+        OK(uc_mem_map(cpu[i], Code, 2 * Page, UC_PROT_ALL));
+    }
+    if (traced) {
+        for (unsigned i = 0; i < 2; ++i) {
+            OK(uc_hook_add(cpu[i], &hook, UC_HOOK_CODE, trace_flags,
+                           &traces[i], 1, 0));
+        }
+    }
+    /* An out-of-range observer keeps the second engine on the translator. */
+    OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
+                   Data));
+    unsigned samples = loop ? 768 : 512;
+    for (unsigned sample = 0; sample < samples; ++sample) {
+        bool extended = sample >= 256;
+        uint8_t code[512];
+        bool short_run = !loop && sample % 4 == 3;
+        uint64_t start = loop || short_run ? Code :
+                         Code + Page - 1 - (sample % 32);
+        size_t n = 0;
+        unsigned length = 1 + sample % (loop || short_run ? 12 : 53);
+        if (loop && (sample & 4)) {
+            /* Select one register operation from varying flags. Exercise
+             * near and short branches with the same fallthrough length. */
+            switch ((sample >> 3) & 3) {
+            case 0:
+                code[n++] = 0xf6;
+                code[n++] = 0xc3; /* test bl,imm8 */
+                code[n++] = next_value(&seed) >> 24;
+                break;
+            case 1:
+                code[n++] = 0x39;
+                code[n++] = 0xc2; /* cmp edx,eax */
+                break;
+            case 2:
+                code[n++] = 0x85;
+                code[n++] = 0xda; /* test edx,ebx */
+                break;
+            default:
+                code[n++] = 0x83;
+                code[n++] = 0xf8;
+                code[n++] = 1; /* cmp eax,1 */
+                break;
+            }
+            bool near_branch = sample & 32;
+            if (near_branch) {
+                code[n++] = 0x0f;
+            }
+            /* Keep the original JE/JNE set, then exercise every condition
+             * with all four preceding flag producers and both encodings. */
+            unsigned cc = sample < 256 ? 4 + (sample & 1) :
+                                          ((sample >> 4) & 12) | (sample & 3);
+            code[n++] = (near_branch ? 0x80 : 0x70) + cc;
+            size_t displacement = n;
+            memset(code + n, 0, 4);
+            n += near_branch ? 4 : 1;
+            size_t skipped =
+                append_instruction(code + n, &seed, wide, true, extended);
+            code[displacement] = (uint8_t)skipped;
+            n += skipped;
+        }
+        if (loop) {
+            /* add eax,-1 provides a carry input even in a loop of INCs. */
+            code[n++] = 0x83;
+            code[n++] = 0xc0;
+            code[n++] = 0xff;
+        }
+        for (unsigned i = 0; i < length; ++i)
+            n += append_instruction(code + n, &seed, wide, loop, extended);
+        if (loop) {
+            if (wide && (sample & 1))
+                code[n++] = 0x48;
+            if (sample & 2) {
+                code[n++] = 0x83; /* sub (e|r)cx,1 */
+                code[n++] = 0xe9;
+                code[n++] = 1;
+            } else {
+                code[n++] = 0xff; /* dec (e|r)cx */
+                code[n++] = 0xc9;
+            }
+            code[n++] = 0x75;
+            code[n] = (uint8_t)(0 - (n + 1));
+            ++n;
+        }
+        for (unsigned r = 0; r < nr; ++r) {
+            uint64_t high = next_value(&seed);
+            uint32_t low = next_value(&seed);
+            uint64_t full = (high << 32) | low;
+            if (loop && r == 1) {
+                low = 32 + sample;
+                full = (sample & 1) ? low : (high << 32) | low;
+            }
+            for (unsigned i = 0; i < 2; i++) {
+                if (wide) {
+                    OK(uc_reg_write(cpu[i], regs[r], &full));
+                } else {
+                    OK(uc_reg_write(cpu[i], regs[r], &low));
+                }
+            }
+        }
+        uint32_t flags = (next_value(&seed) & 0x8d5) | 2;
+        size_t limit = loop || short_run || traced ? 0
+                       : sample % 3 == 0 ? 1
+                       : sample % 3 == 1 ? length / 2
+                                         : 0;
+        if (loop && sample >= 512) {
+            /* Exercise prefixes, exact back edges and partial final trips. */
+            limit = 1 + (next_value(&seed) >> 8) % ((length + 3) * 640);
+        }
+        for (unsigned i = 0; i < 2; i++) {
+            traces[i].count = 0;
+            OK(uc_reg_write(cpu[i], UC_X86_REG_EFLAGS, &flags));
+            OK(uc_ctl_flush_tb(cpu[i]));
+            OK(uc_mem_write(cpu[i], start, code, n));
+            /* A block hook alone no longer forces a one-instruction step
+             * through TCG. An empty explicit exit list does. */
+            if (i == 1 && limit == 1) {
+                OK(uc_ctl_exits_enable(cpu[i]));
+            }
+            OK(uc_emu_start(cpu[i], start, start + n, 0, limit));
+            if (i == 1 && limit == 1) {
+                OK(uc_ctl_exits_disable(cpu[i]));
+            }
+            if (short_run) {
+                /* Compare cold, decoded and repeatedly reused prefixes. */
+                unsigned repeat = traced ? 2 : 24;
+                for (unsigned j = 0; j < repeat; ++j) {
+                    size_t budget = !traced && (j & 1) ? length : 0;
+                    OK(uc_emu_start(cpu[i], start, start + n, 0, budget));
+                }
+            }
+        }
+        if (traced) {
+            TEST_CHECK(traces[0].count == length * (short_run ? 3 : 1));
+            TEST_CHECK(traces[0].count == traces[1].count);
+            for (unsigned i = 0; i < traces[0].count; ++i) {
+                TEST_CHECK(!memcmp(&traces[0].steps[i], &traces[1].steps[i],
+                                   sizeof(traces[0].steps[i])));
+                TEST_MSG("sample %u, insn %u, flags %x/%x", sample, i,
+                         traces[0].steps[i].flags, traces[1].steps[i].flags);
+            }
+        }
+        for (unsigned r = 0; r < nr + 2; ++r) {
+            int reg = r < nr ? regs[r] : r == nr ? pc : UC_X86_REG_EFLAGS;
+            uint64_t a = read_reg(cpu[0], reg, wide && r <= nr);
+            uint64_t b = read_reg(cpu[1], reg, wide && r <= nr);
+            TEST_CHECK(a == b);
+            TEST_MSG("sample %u, reg %d, got %llx and %llx", sample, reg,
+                     (unsigned long long)a, (unsigned long long)b);
+        }
+    }
+    OK(uc_close(cpu[0]));
+    OK(uc_close(cpu[1]));
+}
+
+/* The virtual TLB supplies instruction bytes only. Reuse each site after
+ * changing its encoding, both with and without a live block observer. */
+static void test_virtual_steps(void)
+{
+    uint32_t seed = 391;
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uc_engine *cpu[2];
+        struct instruction_trace traces[2] = {0};
+        uc_hook hook;
+        for (unsigned j = 0; j < 2; ++j) {
+            OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &cpu[j]));
+            OK(uc_ctl_tlb_mode(cpu[j], UC_TLB_VIRTUAL));
+            OK(uc_mem_map(cpu[j], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_ctl_exits_enable(cpu[1]));
+        for (unsigned i = 0; i < 512; ++i) {
+            uint8_t code[16];
+            unsigned length = append_instruction(code, &seed, wide, false, true);
+            uint32_t flags = (next_value(&seed) & 0x8d5) | 2;
+            for (unsigned j = 0; j < 2; ++j) {
+                if (i == 256) {
+                    OK(uc_hook_add(cpu[j], &hook, UC_HOOK_BLOCK, trace_flags,
+                                   &traces[j], 1, 0));
+                }
+                traces[j].count = 0;
+                OK(uc_reg_write(cpu[j], UC_X86_REG_EFLAGS, &flags));
+                OK(uc_mem_write(cpu[j], Code, code, length));
+                for (unsigned n = 0; n < 3; ++n) {
+                    OK(uc_emu_start(cpu[j], Code, 0, 0, 1));
+                    TEST_CHECK(read_reg(cpu[j], UC_X86_REG_EIP, false) ==
+                               Code + length);
+                }
+            }
+            TEST_CHECK(traces[0].count == (i < 256 ? 0 : 3));
+            TEST_CHECK(traces[1].count == traces[0].count);
+            TEST_CHECK(!memcmp(traces[0].steps, traces[1].steps,
+                               traces[0].count * sizeof(traces[0].steps[0])));
+            TEST_CHECK(read_reg(cpu[0], UC_X86_REG_EFLAGS, false) ==
+                       read_reg(cpu[1], UC_X86_REG_EFLAGS, false));
+            unsigned nr = wide ? RegisterCount : RegisterCount / 2;
+            for (unsigned r = 0; r < nr; ++r) {
+                int reg = wide ? regs64[r] : regs32[r];
+                TEST_CHECK(read_reg(cpu[0], reg, wide) ==
+                           read_reg(cpu[1], reg, wide));
+                TEST_MSG("wide=%u sample=%u reg=%d", wide, i, reg);
+            }
+        }
+        OK(uc_close(cpu[0]));
+        OK(uc_close(cpu[1]));
+    }
+}
+
+static void test_traced_matrix(void)
+{
+    differential(false, false, true);
+    differential(true, false, true);
+}
+
+/* Cover every embedded GPR number with and without REX.W. A 32-bit
+ * BSWAP in long mode clears the upper half, including for R8D..R15D.
+ * The second instruction makes the same code eligible for a short prefix. */
+static void test_bswap(void)
+{
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        bool long_mode = mode != 0, wide = mode == 2;
+        unsigned nr = long_mode ? RegisterCount : RegisterCount / 2;
+        const int *regs = long_mode ? regs64 : regs32;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, long_mode ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        for (unsigned r = 0; r < nr; ++r) {
+            uint8_t code[8];
+            unsigned n = 0;
+            if (wide || r >= 8) {
+                code[n++] = 0x40 | (wide ? 8 : 0) | (r >> 3);
+            }
+            code[n++] = 0x0f;
+            code[n++] = 0xc8 + (r & 7);
+            unsigned one = n;
+            if (long_mode) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x89;
+            code[n++] = 0xc0; /* mov (r/e)ax,(r/e)ax */
+            OK(uc_mem_write(uc, Code, code, n));
+            for (unsigned run = 0; run < 21; ++run) {
+                uint64_t v = UINT64_C(0x0123456789abcdef);
+                uint32_t low = v, flags = 0x8d7;
+                uint64_t expected = wide ? UINT64_C(0xefcdab8967452301)
+                                         : UINT64_C(0xefcdab89);
+                if (long_mode) {
+                    OK(uc_reg_write(uc, regs[r], &v));
+                } else {
+                    OK(uc_reg_write(uc, regs[r], &low));
+                }
+                OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+                OK(uc_emu_start(uc, Code, Code + n, 0, run == 0));
+                TEST_CHECK(read_reg(uc, regs[r], long_mode) == expected);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                           Code + (run ? n : one));
+                TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5)
+                           == 0x8d5);
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
+static void test_scalar32(void)
+{
+    differential(false, false, false);
+}
+
+static void test_scalar64(void)
+{
+    differential(true, false, false);
+}
+
+static void test_loops32(void)
+{
+    differential(false, true, false);
+}
+
+static void test_loops64(void)
+{
+    differential(true, true, false);
+}
+
+/* The first engine can optimize the loop. An out-of-range block observer
+ * keeps the second one on TCG, including for instruction budgets. */
+static void ascending_loop(bool long_mode, bool wide, bool immediate,
+                           bool moving_limit, uint8_t branch)
+{
+    uint8_t code[32];
+    unsigned n = 0;
+    uc_engine *engines[2];
+    uc_hook hook;
+    const int regs[] = {
+        long_mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+        long_mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+        long_mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+        long_mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+        UC_X86_REG_EFLAGS,
+    };
+    /* Read RBX before the first 32-bit increment clears its high half. */
+    if (long_mode)
+        code[n++] = 0x48;
+    code[n++] = 0x01; /* add (r/e)ax, (r/e)bx */
+    code[n++] = 0xd8;
+    if (moving_limit) {
+        code[n++] = 0xff; /* dec ecx: no invariant upper bound */
+        code[n++] = 0xc9;
+    }
+    if (wide)
+        code[n++] = 0x48;
+    if (immediate) {
+        code[n++] = 0x83; /* add (r/e)bx,1 */
+        code[n++] = 0xc3;
+        code[n++] = 1;
+    } else {
+        code[n++] = 0xff; /* inc (r/e)bx */
+        code[n++] = 0xc3;
+    }
+    if (wide)
+        code[n++] = 0x48;
+    if (immediate) {
+        code[n++] = 0x83; /* cmp (r/e)bx,-1 */
+        code[n++] = 0xfb;
+        code[n++] = 0xff;
+    } else {
+        /* JA/JG encode the same bound with reversed CMP operands. */
+        code[n++] = 0x39;
+        code[n++] = branch == 0x77 || branch == 0x7f ? 0xd9 : 0xcb;
+    }
+    code[n++] = branch;
+    code[n] = (uint8_t)(0 - (n + 1));
+    ++n;
+
+    for (unsigned r = 0; r < 2; ++r) {
+        OK(uc_open(UC_ARCH_X86, long_mode ? UC_MODE_64 : UC_MODE_32,
+                   &engines[r]));
+        OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(engines[r], Code, code, n));
+    }
+    OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL,
+                   Data, Data));
+
+    const unsigned budgets[] = {0, 1, 7, 32, 33, 34, 35, 36, 63, 128, 0};
+    for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
+        uint64_t limit = immediate ? UINT64_MAX : 40 + i * 2;
+        if (!immediate && (branch == 0x72 || branch == 0x77) && i != 7) {
+            limit += 200;
+        }
+        if (!immediate && (branch == 0x7c || branch == 0x7f) && i == 7) {
+            /* A small modular distance, but a positive starting count
+             * already exceeds the negative signed limit. */
+            limit = (wide ? UINT64_C(1) << 63 : UINT64_C(1) << 31) + 32;
+        }
+        uint64_t start = moving_limit ? 0 : limit - (i == 10 ? 3 : 96);
+        if (branch != 0x75 && i == 6 && !moving_limit) {
+            start = limit;
+        }
+        if (!wide) {
+            start = (uint32_t)start | UINT64_C(0x1234567800000000);
+            limit = (uint32_t)limit | UINT64_C(0x7654321000000000);
+        }
+        const uint64_t values[] = {17, start, limit};
+        for (unsigned r = 0; r < 2; ++r) {
+            uc_engine *uc = engines[r];
+            for (unsigned j = 0; j < 3; ++j) {
+                uint32_t lo = values[j];
+                if (long_mode)
+                    OK(uc_reg_write(uc, regs[j], &values[j]));
+                else
+                    OK(uc_reg_write(uc, regs[j], &lo));
+            }
+            OK(uc_emu_start(uc, Code, Code + n, 0, budgets[i]));
+        }
+        for (unsigned j = 0; j < sizeof(regs) / sizeof(regs[0]); ++j) {
+            bool full = long_mode && regs[j] != UC_X86_REG_EFLAGS;
+            uint64_t a = read_reg(engines[0], regs[j], full);
+            uint64_t b = read_reg(engines[1], regs[j], full);
+            TEST_CHECK(a == b);
+            TEST_MSG("wide=%d imm=%d moving=%d run=%u reg=%d", wide, immediate,
+                     moving_limit, i, regs[j]);
+        }
+    }
+    OK(uc_close(engines[0]));
+    OK(uc_close(engines[1]));
+}
+
+static void test_ascending_loops(void)
+{
+    /* JNZ, JB, JL, JA, JG. Compare a warm accelerated loop with the
+     * instrumented translator, including stops between INC, CMP and Jcc. */
+    const uint8_t branches[] = {0x75, 0x72, 0x7c, 0x77, 0x7f};
+    for (unsigned i = 0; i < sizeof(branches); ++i) {
+        uint8_t jcc = branches[i];
+        for (unsigned m = 0; m < 2; ++m) {
+            ascending_loop(m, false, false, false, jcc);
+            ascending_loop(m, false, false, true, jcc);
+            if (jcc != 0x77 && jcc != 0x7f) {
+                ascending_loop(m, false, true, false, jcc);
+            }
+        }
+        ascending_loop(true, true, false, false, jcc);
+        if (jcc != 0x77 && jcc != 0x7f) {
+            ascending_loop(true, true, true, false, jcc);
+        }
+    }
+}
+
+static void test_descending_bounds(void)
+{
+    /* ADD EAX,1 followed by DEC ECX or SUB ECX,1 and JG or JA.
+     * DEC preserves ADD's carry. With JA the first trip can be the last
+     * even for a large positive count. */
+    const uint8_t programs[][8] = {
+        {0x83, 0xc0, 1, 0xff, 0xc9, 0x7f, 0xf9},
+        {0x83, 0xc0, 1, 0x83, 0xe9, 1, 0x7f, 0xf8},
+        {0x83, 0xc0, 1, 0x83, 0xe9, 1, 0x77, 0xf8},
+        {0x83, 0xc0, 1, 0xff, 0xc9, 0x77, 0xf9},
+    };
+    const uint32_t inputs[] = {80, 0, 1, 7, 8, 9, 163, UINT32_MAX,
+                               UINT32_C(0x80000000), 97};
+    const int ids[] = {UC_X86_REG_EIP, UC_X86_REG_EAX, UC_X86_REG_ECX,
+                       UC_X86_REG_EFLAGS};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *cpu[2];
+        uc_hook hook;
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, modes[m], &cpu[r]));
+            OK(uc_mem_map(cpu[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL,
+                       Data, Data));
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned length = j == 0 || j == 3 ? 7 : 8;
+            for (unsigned r = 0; r < 2; ++r) {
+                OK(uc_mem_write(cpu[r], Code, programs[j], length));
+            }
+            for (unsigned i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+                uint32_t a = i ? 17 : UINT32_MAX;
+                bool wraps = inputs[i] > INT32_MAX || (!inputs[i] && j == 3);
+                size_t budget = wraps ? 63 : i == 6 ? 68 : 0;
+                for (unsigned r = 0; r < 2; ++r) {
+                    OK(uc_reg_write(cpu[r], UC_X86_REG_EAX, &a));
+                    OK(uc_reg_write(cpu[r], UC_X86_REG_ECX, &inputs[i]));
+                    OK(uc_emu_start(cpu[r], Code, Code + length, 0, budget));
+                }
+                for (unsigned k = 0; k < sizeof(ids) / sizeof(ids[0]); ++k) {
+                    TEST_CHECK(read_reg(cpu[0], ids[k], false) ==
+                               read_reg(cpu[1], ids[k], false));
+                    TEST_MSG("mode=%u program=%u input=%u reg=%d", m, j, i,
+                             ids[k]);
+                }
+            }
+        }
+        OK(uc_close(cpu[0]));
+        OK(uc_close(cpu[1]));
+    }
+}
+
+/* Compare pointer increments and unrolled indexes with ordinary TCG.
+ * Start just before a page boundary, with the last pair split across it.
+ * Only the second engine has a block observer. */
+static void strided_loop(bool wide, bool indexed)
+{
+    const uint8_t pointer32[] = {
+        0x03, 0x07,             /* add eax,[edi] */
+        0x83, 0xc7, 4,          /* add edi,4 */
+        0x89, 0x47, 0xfc,       /* mov [edi-4],eax */
+        0x39, 0xf9, 0x75, 0xf4, /* cmp ecx,edi / jne */
+    };
+    const uint8_t pointer64[] = {
+        0x03, 0x07, 0x48, 0x83, 0xc7, 4, 0x89, 0x47, 0xfc,
+        0x48, 0x39, 0xf9, 0x75, 0xf2,
+    };
+    const uint8_t pair[] = {
+        0x03, 0x04, 0x9f, 0x89, 0x04, 0x9f,       /* add/store [edi+ebx*4] */
+        0x03, 0x44, 0x9f, 4, 0x89, 0x44, 0x9f, 4, /* next dword */
+        0x83, 0xc3, 2, 0x39, 0xcb, 0x75, 0xeb,    /* add ebx,2 / cmp / jne */
+    };
+    const uint8_t *code = indexed ? pair : wide ? pointer64 : pointer32;
+    unsigned n = indexed ? sizeof(pair) : wide ? sizeof(pointer64)
+                                              : sizeof(pointer32);
+    const int regs[] = {
+        wide ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+        wide ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+        wide ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+        wide ? UC_X86_REG_RDI : UC_X86_REG_EDI,
+        wide ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+        UC_X86_REG_EFLAGS,
+    };
+    uc_engine *engines[2];
+    uc_hook hook;
+    const uint32_t base = Data + Page - 108;
+    uint32_t input[128], result[2][128];
+    for (unsigned r = 0; r < 2; ++r) {
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &engines[r]));
+        OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(engines[r], Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(engines[r], Code, code, n));
+    }
+    OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL,
+                   Data, Data));
+    const size_t budgets[] = {0, 1, 34, 35, 36, 64, 101, 240, SIZE_MAX, 0, 0, 0};
+    uint32_t state = 17;
+    for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
+        bool protect = i == 9;
+        uint32_t bound = indexed ? 128 : base + sizeof(input);
+        /* An unreachable bound must still stop at the exact budget. */
+        if (i == 7)
+            --bound;
+        uint32_t end = i == 10 ? Code + (indexed ? 3 : 2) : Code + n;
+        for (unsigned k = 0; k < sizeof(input) / sizeof(input[0]); ++k)
+            input[k] = next_value(&state);
+        for (unsigned r = 0; r < 2; ++r) {
+            uc_engine *uc = engines[r];
+            uint32_t init = 1, zero = 0;
+            OK(uc_mem_write(uc, base, input, sizeof(input)));
+            if (protect)
+                OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ));
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &init));
+            OK(uc_reg_write(uc, UC_X86_REG_EBX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &bound));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &base));
+            uc_err expected = protect ? UC_ERR_WRITE_PROT : UC_ERR_OK;
+            uc_assert_err(expected, uc_emu_start(uc, Code, end, 0, budgets[i]));
+            OK(uc_mem_read(uc, base, result[r], sizeof(input)));
+            if (protect)
+                OK(uc_mem_protect(uc, Data + Page, Page,
+                                  UC_PROT_READ | UC_PROT_WRITE));
+        }
+        TEST_CHECK(!memcmp(result[0], result[1], sizeof(input)));
+        for (unsigned k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {
+            bool full = wide && regs[k] != UC_X86_REG_EFLAGS;
+            TEST_CHECK(read_reg(engines[0], regs[k], full) ==
+                       read_reg(engines[1], regs[k], full));
+            TEST_MSG("wide=%d indexed=%d run=%u reg=%d", wide, indexed, i,
+                     regs[k]);
+        }
+    }
+    OK(uc_close(engines[0]));
+    OK(uc_close(engines[1]));
+}
+
+static void test_strided_loops(void)
+{
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        strided_loop(mode, false);
+        strided_loop(mode, true);
+    }
+}
+
+static void test_ascending_fault(void)
+{
+    /* mov eax,[edi+ebx*4] / add edx,eax / inc ebx / cmp ebx,ecx / jnz */
+    const uint8_t code[] = {0x8b, 4,    0x9f, 1,    0xc2, 0xff,
+                            0xc3, 0x39, 0xcb, 0x75, 0xf5};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    uint32_t base = Data, limit = Page / 4 + 1;
+    uint32_t last = LEINT32(17), next = LEINT32(23);
+
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_mem_write(uc, Data + Page - 4, &last, sizeof(last)));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &base));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &limit));
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == limit - 1);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 17);
+        /* CMP produced -1 including the borrow from bit 4. */
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x95);
+        OK(uc_mem_map(uc, Data + Page, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Data + Page, &next, sizeof(next)));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == limit);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 40);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x44);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_ascending_stops(void)
+{
+    /* add eax,1 / inc ebx / cmp ebx,ecx / jnz */
+    const uint8_t code[] = {0x83, 0xc0, 1,    0xff, 0xc3,
+                            0x39, 0xcb, 0x75, 0xf7};
+    uc_engine *uc;
+    uint32_t limit = INT32_MAX, zero = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &limit));
+    for (unsigned counted = 0; counted < 2; ++counted) {
+        size_t timed_out = 0;
+        size_t budget = counted ? SIZE_MAX : 0;
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &zero));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 5000, budget));
+        OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
+        uint64_t pc = read_reg(uc, UC_X86_REG_RIP, true);
+        uint32_t index = read_reg(uc, UC_X86_REG_EBX, false);
+        TEST_CHECK(timed_out && index < limit);
+        TEST_CHECK(pc == Code || pc == Code + 3 || pc == Code + 5 ||
+                   pc == Code + 7);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                   index + (pc == Code + 3));
+        if (index && (pc == Code || pc == Code + 7)) {
+            uint32_t flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+            TEST_CHECK((flags & 0x8d1) == ((index & 15) < 15 ? 0x91 : 0x81));
+        }
+    }
+    OK(uc_close(uc));
+}
+
+static void test_loop_stops(void)
+{
+    /* add eax,1 / dec ecx / jnz start */
+    const uint8_t code[] = {0x83, 0xc0, 1, 0xff, 0xc9, 0x75, 0xf9};
+    uc_engine *uc;
+    size_t timed_out = 0;
+    uint32_t n = 128;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n);
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+    OK(uc_emu_start(uc, Code, Code + 3, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 3);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n + 1);
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 7));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 3);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n - 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n + 4);
+
+    /* A folded dword countdown can finish before the timer fires.
+     * Also run a qword countdown long enough to require interruption. */
+    const uint8_t wide[] = {0x48, 0x83, 0xc0, 1, 0x48, 0xff, 0xc9, 0x75, 0xf7};
+    for (unsigned w = 0; w < 2; ++w) {
+        uint64_t initial = w ? (UINT64_C(1) << 60) - 1 : INT32_MAX;
+        uint64_t end = Code + (w ? sizeof(wide) : sizeof(code));
+        uint64_t dec = Code + (w ? 4 : 3), branch = end - 2;
+        if (w) {
+            OK(uc_mem_write(uc, Code, wide, sizeof(wide)));
+        }
+        for (unsigned counted = 0; counted < 2; ++counted) {
+            size_t budget = counted ? SIZE_MAX : 0;
+            uint64_t value = 0;
+            OK(uc_reg_write(uc, UC_X86_REG_RCX, &initial));
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &value));
+            OK(uc_emu_start(uc, Code, end, 5000, budget));
+            OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
+            uint64_t pc = read_reg(uc, UC_X86_REG_RIP, true);
+            uint64_t left = read_reg(uc, UC_X86_REG_RCX, true);
+            value = read_reg(uc, UC_X86_REG_RAX, true);
+            if (!w && pc == end) {
+                TEST_CHECK(left == 0 && value == initial);
+                TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                           0x44);
+                continue;
+            }
+            TEST_CHECK(timed_out != 0);
+            TEST_CHECK(pc == Code || pc == dec || pc == branch);
+            TEST_CHECK(left != 0 || (!w && pc == branch));
+            TEST_CHECK(value == initial - left + (pc == dec));
+            if (left != initial && pc == Code) {
+                uint32_t flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+                /* ADD cannot carry. DEC sets AF on a borrow from bit 4. */
+                TEST_CHECK((flags & 0x8d1) == ((left & 15) == 15 ? 0x10 : 0));
+            }
+        }
+    }
+    OK(uc_close(uc));
+}
+
+static void test_preserve_arithmetic_flags(void)
+{
+    /* The ADD yields zero with AF, ZF, PF and CF set. ROL only replaces
+     * CF and OF, both clear for a zero input. */
+    const uint8_t code[] = {0xb8, 0xff, 0xff, 0xff, 0xff, 0x83,
+                            0xc0, 1,    0xc1, 0xc0, 1};
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    for (unsigned i = 0; i < 2; ++i) {
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, i ? 3 : 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == 0);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x54);
+    }
+    OK(uc_close(uc));
+}
+
+static void test_rotate_through_carry(void)
+{
+    /* mov eax,-1 / add eax,1 / rcl byte [rdi],1 */
+    const uint8_t code[] = {0xb8, 0xff, 0xff, 0xff, 0xff,
+                            0x83, 0xc0, 1,    0xd0, 0x17};
+    uc_engine *uc;
+    uint64_t ptr = Data;
+    uint8_t byte = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    uc_assert_err(UC_ERR_WRITE_PROT,
+                  uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 8);
+    TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x55);
+    OK(uc_mem_read(uc, Data, &byte, sizeof(byte)));
+    TEST_CHECK(byte == 0);
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x54);
+    OK(uc_mem_read(uc, Data, &byte, sizeof(byte)));
+    TEST_CHECK(byte == 1);
+    OK(uc_close(uc));
+}
+
+static void test_stepping_permissions(void)
+{
+    /* mov eax,[rdi] / inc eax / mov [rdi],eax / jmp start */
+    const uint8_t code[] = {0x8b, 0x07, 0xff, 0xc0, 0x89, 0x07, 0xeb, 0xf8};
+    uc_engine *uc;
+    uint64_t ptr = Data;
+    uint32_t word = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    for (unsigned i = 0; i < 64; ++i) {
+        uint64_t start = Code + 2 * (i % 4);
+        OK(uc_emu_start(uc, start, 0, 0, 1));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) ==
+                   Code + 2 * ((i + 1) % 4));
+    }
+    OK(uc_mem_read(uc, Data, &word, sizeof(word)));
+    TEST_CHECK(LEINT32(word) == 16);
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ));
+    OK(uc_emu_start(uc, Code + 2, Code + 2, 0, 1));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 16);
+    OK(uc_emu_start(uc, Code + 2, 0, 0, 1));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 17);
+    uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(uc, Code + 4, 0, 0, 1));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 4);
+    OK(uc_mem_read(uc, Data, &word, sizeof(word)));
+    TEST_CHECK(LEINT32(word) == 16);
+    OK(uc_mem_protect(uc, Code, Page, UC_PROT_READ));
+    uc_assert_err(UC_ERR_FETCH_PROT, uc_emu_start(uc, Code + 2, 0, 0, 1));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 17);
+    OK(uc_close(uc));
+}
+
+static void test_step_code_changes(void)
+{
+    uc_engine *uc;
+    uint8_t mov[] = {0xb8, 0, 0, 0, 0};
+    uint8_t movabs[] = {0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0};
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    for (unsigned i = 1; i <= 8; ++i) {
+        mov[1] = i;
+        movabs[9] = i;
+        OK(uc_mem_write(uc, Code, mov, sizeof(mov)));
+        OK(uc_mem_write(uc, Code + 16, movabs, sizeof(movabs)));
+        OK(uc_ctl_remove_cache(uc, Code, Code + Page));
+        for (unsigned j = 0; j < 2; ++j) {
+            OK(uc_emu_start(uc, Code, 0, 0, 1));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == i);
+            OK(uc_emu_start(uc, Code + 16, 0, 0, 1));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) ==
+                       ((uint64_t)i << 56));
+        }
+    }
+    OK(uc_close(uc));
+}
+
+static void test_resident_programs(void)
+{
+    /* Retain flags across API calls, change the last byte and alternate the
+     * end address. A rejected prefix must not execute twice on fallback. */
+    uint8_t code[] = {0x83, 0xc0, 0x01, 0xc1, 0xc0, 0x03, 0xff, 0xc2,
+                      0x48, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t fault[] = {0xff, 0xc2, 0x8b, 0x07};
+    uint64_t start = Code + Page - sizeof(code);
+    uc_engine *uc;
+    uint32_t a = UINT32_MAX, d = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+    for (unsigned i = 1; i <= 4; ++i) {
+        code[sizeof(code) - 1] = i;
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        for (unsigned j = 0; j < 32; ++j) {
+            uint64_t end = start + (j % 7 ? sizeof(code) : 8);
+            OK(uc_emu_start(uc, start, end, 0, 0));
+            a++;
+            bool carry = (a >> 29) & 1;
+            a = (a << 3) | (a >> 29);
+            ++d;
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == a);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == d);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == end);
+            TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 1) == carry);
+            if (j % 7) {
+                TEST_CHECK(read_reg(uc, UC_X86_REG_RBX, true) ==
+                           ((uint64_t)i << 56));
+            }
+        }
+    }
+    OK(uc_mem_protect(uc, Code, Page, UC_PROT_READ));
+    uc_assert_err(UC_ERR_FETCH_PROT,
+                  uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == d);
+    OK(uc_mem_protect(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, start, fault, sizeof(fault)));
+    uc_assert_err(UC_ERR_READ_UNMAPPED,
+                  uc_emu_start(uc, start, start + sizeof(fault), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == start + 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == d + 1);
+    OK(uc_close(uc));
+}
+
+/* Revisit more page-aligned sites than the small decoded cache holds.
+ * Keep a common instruction prefix and suffix and modify only the middle.
+ * End at a page boundary so no byte comparison can use the next page. */
+static void test_resident_sites(void)
+{
+    enum { Sites = 17 };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Sites * Page, UC_PROT_ALL));
+        for (unsigned n = 0; n < 9; ++n) {
+            uint8_t code[] = {
+                0xb8, 7, 0, 0, 0,           /* mov eax,7 */
+                0x83, 0xc0, 1,              /* add eax,imm8 */
+                0xff, 0xc0, 0xff, 0xc0,     /* inc eax */
+                0xff, 0xc0, 0xff, 0xc0,
+                0xff, 0xc0, 0xff, 0xc0,
+                0xff, 0xc0, 0xff, 0xc0,
+            };
+            unsigned length = 8 + 2 * n;
+            for (unsigned i = 0; i < Sites; ++i) {
+                uint64_t end = Code + (i + 1) * Page;
+                code[7] = i + 1;
+                OK(uc_mem_write(uc, end - length, code, length));
+            }
+            for (unsigned pass = 0; pass < 4; ++pass) {
+                for (unsigned i = 0; i < Sites; ++i) {
+                    uint64_t end = Code + (i + 1) * Page;
+                    uint8_t imm = i + (pass < 2 ? 1 : 41);
+                    if (pass == 2) {
+                        OK(uc_mem_write(uc, end - length + 7, &imm, 1));
+                    }
+                    OK(uc_emu_start(uc, end - length, end, 0, 0));
+                    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                               7 + imm + n);
+                    TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == end);
+                }
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
+static void test_resident_ram(void)
+{
+    /* inc edx / mov eax,[rdi] / add eax,edx / mov [rdi],eax. A failed
+     * store must leave the preceding effects visible exactly once. */
+    const uint8_t code[] = {0xff, 0xc2, 0x8b, 7, 1, 0xd0, 0x89, 7};
+    /* mov [rdi],eax / mov ebx,imm32. The store updates the immediate. */
+    const uint8_t patch[] = {0x89, 7, 0xbb, 0, 0, 0, 0};
+    /* mov edi,[rdi] / mov eax,[rdi]. The second address depends on the load. */
+    const uint8_t chain[] = {0x8b, 0x3f, 0x8b, 7};
+    uint64_t ptr = Data + 17;
+    uint32_t sum = 0, input = 0;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    for (unsigned i = 1; i <= 40; ++i) {
+        if (i == 21) {
+            ptr = Data + Page - 1;
+            sum = 0;
+            OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+        }
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        sum += i;
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == sum);
+        OK(uc_mem_read(uc, ptr, &input, sizeof(input)));
+        TEST_CHECK(LEINT32(input) == sum);
+    }
+    ptr = Data + 17;
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ));
+    uc_assert_err(UC_ERR_WRITE_PROT,
+                  uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 6);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 41);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 210 + 41);
+    OK(uc_mem_read(uc, ptr, &input, sizeof(input)));
+    TEST_CHECK(LEINT32(input) == 210);
+
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, patch, sizeof(patch)));
+    ptr = Code + 3;
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    for (unsigned i = 0; i < 8; ++i) {
+        input = i + 0x11223300;
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &input));
+        OK(uc_emu_start(uc, Code, Code + sizeof(patch), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == input);
+    }
+
+    OK(uc_mem_write(uc, Code, chain, sizeof(chain)));
+    ptr = Data + 24;
+    input = LEINT32(Data + 17);
+    OK(uc_mem_write(uc, ptr, &input, sizeof(input)));
+    for (unsigned i = 0; i < 8; ++i) {
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+        OK(uc_emu_start(uc, Code, Code + sizeof(chain), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 210);
+    }
+    OK(uc_close(uc));
+}
+
+static void test_resident_flags(void)
+{
+    /* ADD defines CF, INC and a zero rotation retain it. ADC consumes it
+     * in the translator. Save and restore the intermediate lazy flags. */
+    static const uint8_t code[] = {0x83, 0xc0, 1, 0xff, 0xc3, 0xc1,
+                                   0xc2, 0, 0x83, 0xd0, 0};
+    uint32_t input = UINT32_MAX, flags = 0x402;
+    uc_engine *uc;
+    uc_context *saved;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_context_alloc(uc, &saved));
+    for (unsigned i = 0; i < 4; ++i) {
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &input));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_emu_start(uc, Code, Code + 3, 0, i & 1));
+        OK(uc_context_save(uc, saved));
+        uint32_t snapshot = 0;
+        OK(uc_context_reg_read(saved, UC_X86_REG_EFLAGS, &snapshot));
+        TEST_CHECK(snapshot == 0x457);
+        OK(uc_emu_start(uc, Code + 3, Code + 8, 0, 0));
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x401) == 0x401);
+        OK(uc_emu_start(uc, Code + 8, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+        OK(uc_context_restore(uc, saved));
+        OK(uc_emu_start(uc, Code + 8, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+        OK(uc_context_restore(uc, saved));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_emu_start(uc, Code + 8, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 0);
+    }
+    OK(uc_context_free(saved));
+    OK(uc_close(uc));
+}
+
+/* Index these IDs by the actual MOV opcode encoding, independent of
+ * the engine's register table. The first eight are also 16/32-bit GPRs. */
+static void test_gpr_views(void)
+{
+    static const int qwords[] = {
+        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+        UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
+        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+    static const int dwords[] = {
+        UC_X86_REG_EAX,  UC_X86_REG_ECX,  UC_X86_REG_EDX,  UC_X86_REG_EBX,
+        UC_X86_REG_ESP,  UC_X86_REG_EBP,  UC_X86_REG_ESI,  UC_X86_REG_EDI,
+        UC_X86_REG_R8D,  UC_X86_REG_R9D,  UC_X86_REG_R10D, UC_X86_REG_R11D,
+        UC_X86_REG_R12D, UC_X86_REG_R13D, UC_X86_REG_R14D, UC_X86_REG_R15D};
+    static const int words[] = {
+        UC_X86_REG_AX,   UC_X86_REG_CX,   UC_X86_REG_DX,   UC_X86_REG_BX,
+        UC_X86_REG_SP,   UC_X86_REG_BP,   UC_X86_REG_SI,   UC_X86_REG_DI,
+        UC_X86_REG_R8W,  UC_X86_REG_R9W,  UC_X86_REG_R10W, UC_X86_REG_R11W,
+        UC_X86_REG_R12W, UC_X86_REG_R13W, UC_X86_REG_R14W, UC_X86_REG_R15W};
+    static const int low[] = {
+        UC_X86_REG_AL,   UC_X86_REG_CL,   UC_X86_REG_DL,   UC_X86_REG_BL,
+        UC_X86_REG_SPL,  UC_X86_REG_BPL,  UC_X86_REG_SIL,  UC_X86_REG_DIL,
+        UC_X86_REG_R8B,  UC_X86_REG_R9B,  UC_X86_REG_R10B, UC_X86_REG_R11B,
+        UC_X86_REG_R12B, UC_X86_REG_R13B, UC_X86_REG_R14B, UC_X86_REG_R15B};
+    static const int high[] = {UC_X86_REG_AH, UC_X86_REG_CH, UC_X86_REG_DH,
+                               UC_X86_REG_BH};
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        uint8_t code[RegisterCount * 10];
+        uint64_t expected[RegisterCount];
+        bool full = modes[m] == UC_MODE_64;
+        unsigned count = full ? RegisterCount : 8;
+        const int *ids = full ? qwords : dwords;
+        unsigned n = 0;
+        for (unsigned r = 0; r < count; ++r) {
+            expected[r] = UINT64_C(0x12345678ace05b10) + r * 0x01010101;
+            if (!full)
+                expected[r] = (uint32_t)expected[r];
+            if (full)
+                code[n++] = 0x48 | (r >> 3);
+            if (modes[m] == UC_MODE_16)
+                code[n++] = 0x66;
+            code[n++] = 0xb8 + (r & 7);
+            for (unsigned i = 0; i < (full ? 8 : 4); ++i) {
+                code[n++] = (uint8_t)(expected[r] >> (8 * i));
+            }
+        }
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, n));
+        OK(uc_emu_start(uc, Code, Code + n, 0, 0));
+        for (unsigned r = 0; r < count; ++r) {
+            uint64_t value = expected[r], canary = UINT64_MAX;
+            uint8_t byte;
+            uint16_t word;
+            uint32_t dword;
+            size_t size = (full ? 8 : 4) - 1;
+            uc_assert_err(UC_ERR_OVERFLOW,
+                          uc_reg_read2(uc, ids[r], &canary, &size));
+            TEST_CHECK(canary == UINT64_MAX);
+            uc_assert_err(UC_ERR_OVERFLOW,
+                          uc_reg_write2(uc, ids[r], &canary, &size));
+            TEST_CHECK(read_reg(uc, ids[r], full) == value);
+            size = sizeof(canary);
+            OK(uc_reg_read2(uc, dwords[r], &dword, &size));
+            TEST_CHECK(size == 4 && dword == (uint32_t)value);
+            OK(uc_reg_read(uc, words[r], &word));
+            TEST_CHECK(word == (uint16_t)value);
+            if (r < 4 || full) {
+                OK(uc_reg_read(uc, low[r], &byte));
+                TEST_CHECK(byte == (uint8_t)value);
+            }
+            if (r < 4) {
+                OK(uc_reg_read(uc, high[r], &byte));
+                TEST_CHECK(byte == (uint8_t)(value >> 8));
+            }
+            /* The register API preserves the other bits of an alias,
+             * including the high half on a 32-bit write in long mode. */
+            dword = 0xf036cede;
+            OK(uc_reg_write(uc, dwords[r], &dword));
+            value = (value & ~UINT64_C(0xffffffff)) | dword;
+            TEST_CHECK(read_reg(uc, ids[r], full) == value);
+            word = 0x2671;
+            OK(uc_reg_write(uc, words[r], &word));
+            value = (value & ~UINT64_C(0xffff)) | word;
+            if (r < 4 || full) {
+                byte = 0xff;
+                OK(uc_reg_write(uc, low[r], &byte));
+                value |= 0xff;
+            }
+            if (r < 4) {
+                byte = 0;
+                OK(uc_reg_write(uc, high[r], &byte));
+                value &= ~UINT64_C(0xff00);
+            }
+            TEST_CHECK(read_reg(uc, ids[r], full) == value);
+            TEST_MSG("mode=%d reg=%d", modes[m], ids[r]);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* A register buffer can be part of a packed context. Exercise every
+ * overlapping vector view at an odd address, including size failures. */
+static void test_vector_views(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const int base[] = {UC_X86_REG_XMM0, UC_X86_REG_YMM0, UC_X86_REG_ZMM0};
+    union {
+        uint64_t align;
+        uint8_t bytes[66];
+    } src, dst;
+    uint8_t expected[32][64];
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        unsigned count = modes[m] == UC_MODE_64 ? 32 : 8;
+        unsigned views = modes[m] == UC_MODE_64 ? 3 : 2;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        for (unsigned width = views; width > 0; --width) {
+            unsigned bytes = 8u << width;
+            for (unsigned i = 0; i < count; ++i) {
+                int reg = base[width - 1] + i;
+                size_t size = sizeof(src.bytes) - 1;
+                for (unsigned b = 0; b < bytes; ++b) {
+                    src.bytes[1 + b] = (uint8_t)(b * 31 + i + 47 * width);
+                }
+                memcpy(expected[i], src.bytes + 1, bytes);
+                OK(uc_reg_write2(uc, reg, src.bytes + 1, &size));
+                TEST_CHECK(size == bytes);
+                memset(src.bytes, 0, sizeof(src.bytes));
+                size = bytes - 1;
+                uc_assert_err(UC_ERR_OVERFLOW,
+                              uc_reg_write2(uc, reg, src.bytes + 1, &size));
+            }
+            for (unsigned i = 0; i < count; ++i) {
+                for (unsigned v = width; v <= views; ++v) {
+                    int reg = base[v - 1] + i;
+                    size_t size = (8u << v) - 1;
+                    memset(dst.bytes, 0xa5, sizeof(dst.bytes));
+                    uc_assert_err(UC_ERR_OVERFLOW,
+                                  uc_reg_read2(uc, reg, dst.bytes + 1, &size));
+                    TEST_CHECK(dst.bytes[1] == 0xa5);
+                    size = sizeof(dst.bytes) - 1;
+                    OK(uc_reg_read2(uc, reg, dst.bytes + 1, &size));
+                    TEST_CHECK(size == (8u << v));
+                    TEST_CHECK(dst.bytes[0] == 0xa5 &&
+                               dst.bytes[1 + (8u << v)] == 0xa5);
+                    TEST_CHECK(!memcmp(dst.bytes + 1, expected[i], 8u << v));
+                }
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* State adapters may store the SIMD control word, segment bases and
+ * extended-state fields next to each other without natural alignment. */
+static void test_packed_controls(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const int ids[] = {UC_X86_REG_MXCSR, UC_X86_REG_FS_BASE, UC_X86_REG_GS_BASE,
+                       UC_X86_REG_XCR0, UC_X86_REG_K0, UC_X86_REG_K7};
+    const uint32_t mxcsr = 0x3f80;
+    const uint64_t values[] = {0, UINT64_C(0x123456788765),
+                               UINT64_C(0xabcdef0123), 7,
+                               UINT64_C(0x1020304050607080), UINT64_MAX};
+    union {
+        uint64_t align;
+        uint8_t bytes[sizeof(uint64_t) + 2];
+    } buf;
+    uint8_t *value = buf.bytes + 1;
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+            int id = ids[i];
+            bool base = id == UC_X86_REG_FS_BASE || id == UC_X86_REG_GS_BASE;
+            bool narrow = id == UC_X86_REG_MXCSR;
+            const void *expected = narrow ? (const void *)&mxcsr : &values[i];
+            size_t width = narrow ? sizeof(mxcsr) : sizeof(values[i]);
+            size_t size = width - 1;
+            if (base && modes[m] != UC_MODE_64) {
+                continue;
+            }
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            uc_assert_err(UC_ERR_OVERFLOW, uc_reg_read2(uc, id, value, &size));
+            TEST_CHECK(value[0] == 0xa5 && value[width - 1] == 0xa5);
+            memcpy(value, expected, width);
+            size = sizeof(buf.bytes) - 1;
+            OK(uc_reg_write2(uc, id, value, &size));
+            TEST_CHECK(size == width);
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            size = width - 1;
+            uc_assert_err(UC_ERR_OVERFLOW, uc_reg_write2(uc, id, value, &size));
+            size = sizeof(buf.bytes) - 1;
+            OK(uc_reg_read2(uc, id, value, &size));
+            TEST_CHECK(size == width && !memcmp(value, expected, width));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[width] == 0xa5);
+        }
+        if (modes[m] != UC_MODE_64) {
+            uint32_t base;
+            size_t size = sizeof(buf.bytes) - 1;
+            OK(uc_reg_read(uc, UC_X86_REG_FS_BASE, &base));
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            OK(uc_reg_read2(uc, UC_X86_REG_FS_BASE, value, &size));
+            TEST_CHECK(size == sizeof(base) && !memcmp(value, &base, size));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[sizeof(base)] == 0xa5);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* The x87 API exposes an 80-bit value even when the host pads floatx80.
+ * FPn is a physical register. STn is relative to TOP in the status word. */
+static void test_fp_views(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const uint64_t mantissa[] = {UINT64_C(0x8000000000000001), 0, 1, 3,
+                                 UINT64_C(0xd23456789abcdef0), 0, 5, 7};
+    const uint16_t exponent[] = {0x3fff, 0, 0, 3, 0xbfff, 0x8000, 6, 7};
+    const int controls[] = {UC_X86_REG_FPSW, UC_X86_REG_FPCW, UC_X86_REG_FPTAG,
+                            UC_X86_REG_FIP, UC_X86_REG_FDP, UC_X86_REG_FOP,
+                            UC_X86_REG_FCS, UC_X86_REG_FDS};
+    const uint16_t words[] = {5 << 11, 0x037f, 0xe4e4, 0, 0, 0x345, 7, 8};
+    const uint64_t pointer = UINT64_C(0xffeeddccbbaa9988);
+    enum { width = sizeof(uint64_t) + sizeof(uint16_t) };
+    uint8_t expected[8][width];
+    union {
+        uint64_t align;
+        uint8_t bytes[width + 2];
+    } buf;
+    uint8_t *value = buf.bytes + 1;
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        for (unsigned i = 0; i < 8; ++i) {
+            int id = UC_X86_REG_FP0 + i;
+            size_t size = width + 1;
+            memcpy(expected[i], &mantissa[i], sizeof(uint64_t));
+            memcpy(expected[i] + sizeof(uint64_t), &exponent[i], sizeof(uint16_t));
+            memcpy(value, expected[i], width);
+            OK(uc_reg_write2(uc, id, value, &size));
+            TEST_CHECK(size == width);
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            size = width - 1;
+            uc_assert_err(UC_ERR_OVERFLOW, uc_reg_write2(uc, id, value, &size));
+            uc_assert_err(UC_ERR_OVERFLOW, uc_reg_read2(uc, id, value, &size));
+            TEST_CHECK(value[0] == 0xa5 && value[width - 1] == 0xa5);
+        }
+        for (unsigned i = 0; i < sizeof(controls) / sizeof(controls[0]); ++i) {
+            int id = controls[i];
+            bool wide = id == UC_X86_REG_FIP || id == UC_X86_REG_FDP;
+            size_t bytes = wide ? sizeof(pointer) : sizeof(words[i]);
+            const void *src = wide ? (const void *)&pointer : &words[i];
+            memcpy(value, src, bytes);
+            OK(uc_reg_write(uc, id, value));
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            OK(uc_reg_read(uc, id, value));
+            TEST_CHECK(!memcmp(value, src, bytes));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[bytes] == 0xa5);
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            size_t size = width + 1;
+            memset(buf.bytes, 0xa5, sizeof(buf.bytes));
+            OK(uc_reg_read2(uc, UC_X86_REG_FP0 + i, value, &size));
+            TEST_CHECK(size == width && !memcmp(value, expected[i], width));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[width] == 0xa5);
+            OK(uc_reg_read(uc, UC_X86_REG_ST0 + i, value));
+            TEST_CHECK(!memcmp(value, expected[(5 + i) % 8], width));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[width] == 0xa5);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* Repeated IDs and overlapping views must behave like sequential calls,
+ * including at odd addresses and across the low/high XMM boundary. */
+static void test_batch_order(void)
+{
+    const int ids[] = {
+        UC_X86_REG_EAX, UC_X86_REG_AX, UC_X86_REG_AH, UC_X86_REG_XMM7,
+        UC_X86_REG_FP3, UC_X86_REG_YMM0, UC_X86_REG_XMM0, UC_X86_REG_FP7,
+        UC_X86_REG_XMM1, UC_X86_REG_FP3, UC_X86_REG_XMM2, UC_X86_REG_FP0,
+        UC_X86_REG_RAX, UC_X86_REG_R15, UC_X86_REG_R15D, UC_X86_REG_XMM15,
+        UC_X86_REG_ZMM16, UC_X86_REG_XMM16, UC_X86_REG_YMM31, UC_X86_REG_XMM31,
+        UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+    };
+    enum { count = sizeof(ids) / sizeof(ids[0]), bytes = 66 };
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    uint8_t data[count][bytes], expected[count][bytes], actual[count][bytes];
+    void *src[count], *dst[count];
+
+    for (unsigned m = 0; m < 3; ++m) {
+        uc_engine *one, *batch;
+        unsigned n = 0;
+        while (n < count &&
+               (modes[m] == UC_MODE_64 || ids[n] != UC_X86_REG_RAX)) {
+            ++n;
+        }
+        OK(uc_open(UC_ARCH_X86, modes[m], &one));
+        OK(uc_open(UC_ARCH_X86, modes[m], &batch));
+        for (unsigned i = 0; i < n; ++i) {
+            for (unsigned j = 0; j < bytes; ++j) {
+                data[i][j] = (uint8_t)(19 * i + 37 * j);
+            }
+            src[i] = data[i] + 1;
+            dst[i] = actual[i] + 1;
+            OK(uc_reg_write(one, ids[i], src[i]));
+        }
+        OK(uc_reg_write_batch(batch, ids, src, n));
+        memset(expected, 0xa5, sizeof(expected));
+        memset(actual, 0xa5, sizeof(actual));
+        for (unsigned i = 0; i < n; ++i) {
+            OK(uc_reg_read(one, ids[i], expected[i] + 1));
+            OK(uc_reg_read(batch, ids[i], dst[i]));
+        }
+        TEST_CHECK(!memcmp(expected, actual, sizeof(actual)));
+        memset(actual, 0xa5, sizeof(actual));
+        OK(uc_reg_read_batch(one, ids, dst, n));
+        TEST_CHECK(!memcmp(expected, actual, sizeof(actual)));
+        OK(uc_close(batch));
+        OK(uc_close(one));
+    }
+}
+
+/* Checked batches stop at the first small buffer. Unchecked transfers
+ * must use the same register layout, including in saved contexts. */
+static void test_register_batches(void)
+{
+    const int ids[] = {UC_X86_REG_EAX, UC_X86_REG_XMM0, UC_X86_REG_ECX};
+    uint64_t lanes[] = {UINT64_C(0x8123456789abcdef), 47};
+    uint64_t vector[2] = {0};
+    uint32_t a = 1, c = 2, read_a = 0, read_c = 0;
+    void *src[] = {&a, lanes, &c};
+    const void *checked[] = {&a, lanes, &c};
+    void *dst[] = {&read_a, vector, &read_c};
+    uc_engine *uc;
+    uc_context *ctx;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    for (unsigned saved = 0; saved < 2; ++saved) {
+        size_t sizes[] = {8, 15, 8};
+        /* An absent size in a checked API must not select an unchecked
+         * register transfer, including through a saved context. */
+        uint32_t guard = 0xcccccccc;
+        uc_assert_err(UC_ERR_ARG,
+                      saved ? uc_context_reg_read2(ctx, ids[0], &guard, NULL) :
+                              uc_reg_read2(uc, ids[0], &guard, NULL));
+        TEST_CHECK(guard == 0xcccccccc);
+        uc_assert_err(UC_ERR_ARG,
+                      saved ? uc_context_reg_write2(ctx, ids[2], &guard, NULL) :
+                              uc_reg_write2(uc, ids[2], &guard, NULL));
+        uc_assert_err(UC_ERR_OVERFLOW,
+                      saved ? uc_context_reg_write_batch2(ctx, ids, checked,
+                                                          sizes, 3) :
+                              uc_reg_write_batch2(uc, ids, checked, sizes, 3));
+        TEST_CHECK(sizes[0] == sizeof(a) && sizes[1] == 15 && sizes[2] == 8);
+        read_a = read_c = 0;
+        memset(vector, 0, sizeof(vector));
+        OK(saved ? uc_context_reg_read_batch(ctx, ids, dst, 3) :
+                   uc_reg_read_batch(uc, ids, dst, 3));
+        TEST_CHECK(read_a == a && read_c == 0 && !vector[0] && !vector[1]);
+        OK(saved ? uc_context_reg_write_batch(ctx, ids, src, 3) :
+                   uc_reg_write_batch(uc, ids, src, 3));
+        read_a = 0;
+        uc_assert_err(UC_ERR_OVERFLOW,
+                      saved ? uc_context_reg_read_batch2(ctx, ids, dst, sizes, 3) :
+                              uc_reg_read_batch2(uc, ids, dst, sizes, 3));
+        TEST_CHECK(read_a == a && read_c == 0 && !vector[0] && !vector[1]);
+        sizes[1] = sizeof(vector);
+        OK(saved ? uc_context_reg_read_batch2(ctx, ids, dst, sizes, 3) :
+                   uc_reg_read_batch2(uc, ids, dst, sizes, 3));
+        TEST_CHECK(read_a == a && read_c == c &&
+                   !memcmp(lanes, vector, sizeof(lanes)));
+        TEST_CHECK(sizes[1] == sizeof(vector) && sizes[2] == sizeof(c));
+    }
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+}
+
+static void test_pc_widths(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const int regs[] = {UC_X86_REG_IP, UC_X86_REG_EIP, UC_X86_REG_RIP};
+    for (unsigned i = 0; i < 3; ++i) {
+        uc_engine *uc;
+        uint64_t initial = UINT64_C(0x1122334455667788);
+        OK(uc_open(UC_ARCH_X86, modes[i], &uc));
+        if (i == 2) {
+            OK(uc_reg_write(uc, UC_X86_REG_RIP, &initial));
+        } else {
+            uint32_t low = (uint32_t)initial;
+            OK(uc_reg_write(uc, UC_X86_REG_EIP, &low));
+        }
+        for (unsigned j = 0; j < (i == 2 ? 3 : 2); ++j) {
+            uint64_t value = UINT64_MAX;
+            size_t bytes = (2u << j) - 1;
+            uc_assert_err(UC_ERR_OVERFLOW,
+                          uc_reg_read2(uc, regs[j], &value, &bytes));
+            TEST_CHECK(value == UINT64_MAX);
+            bytes = sizeof(value);
+            OK(uc_reg_read2(uc, regs[j], &value, &bytes));
+            TEST_CHECK(bytes == (2u << j));
+            if (j == 0) {
+                uint16_t ip;
+                memcpy(&ip, &value, sizeof(ip));
+                TEST_CHECK(ip == (uint16_t)initial);
+            } else if (j == 1) {
+                uint32_t eip;
+                memcpy(&eip, &value, sizeof(eip));
+                TEST_CHECK(eip == (uint32_t)initial);
+            } else {
+                TEST_CHECK(value == initial);
+            }
+            /* Both PC directions must also work on packed buffers. */
+            uint64_t packed[2] = {0};
+            uint8_t *data = (uint8_t *)packed + 1;
+            memset(data, 0x69, bytes);
+            OK(uc_reg_write2(uc, regs[j], data, &bytes));
+            memset(data, 0, bytes);
+            OK(uc_reg_read2(uc, regs[j], data, &bytes));
+            TEST_CHECK(data[0] == 0x69 && data[bytes - 1] == 0x69);
+            if (i == 2) {
+                OK(uc_reg_write(uc, UC_X86_REG_RIP, &initial));
+            } else {
+                uint32_t eip = (uint32_t)initial;
+                OK(uc_reg_write(uc, UC_X86_REG_EIP, &eip));
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
+static void count_access(uc_engine *uc, uc_mem_type type, uint64_t addr,
+                         int size, int64_t value, void *opaque)
+{
+    TEST_CHECK(size == 4);
+    ++*(unsigned *)opaque;
+}
+
+static uint32_t read_word(uc_engine *uc, uint64_t addr)
+{
+    uint32_t value;
+    OK(uc_mem_read(uc, addr, &value, sizeof(value)));
+    return LEINT32(value);
+}
+
+/* A forward Jcc skips a comparison and its dependent ADC or SBB. Use a
+ * different page halfway through the stream. Compare both complete and
+ * partial executions with a block observer forcing ordinary translation. */
+static void test_conditional_carry(void)
+{
+    const int check[] = {UC_X86_REG_EAX, UC_X86_REG_EDX, UC_X86_REG_EDI,
+                         UC_X86_REG_EIP, UC_X86_REG_EFLAGS};
+    uint8_t data[2 * Page];
+    uint32_t state = 0x12435768;
+    for (unsigned i = 0; i < sizeof(data); ++i) {
+        data[i] = next_value(&state) >> 24;
+    }
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        uc_engine *cpu[2];
+        uc_hook hook;
+        for (unsigned j = 0; j < 2; ++j) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32, &cpu[j]));
+            OK(uc_mem_map(cpu[j], Code, Page, UC_PROT_ALL));
+            OK(uc_mem_map(cpu[j], Data, sizeof(data), UC_PROT_READ));
+            OK(uc_mem_write(cpu[j], Data, data, sizeof(data)));
+        }
+        OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+        for (unsigned cond = 0; cond < 16; ++cond) {
+            for (unsigned sub = 0; sub < 2; ++sub) {
+                uint8_t code[] = {
+                    0x8b, 0x57, 4,                 /* mov edx,[edi+4] */
+                    0x39, 0x17, 0x70 + cond, 6,    /* cmp [edi],edx / jcc */
+                    0x39, 0x57, 8,                 /* cmp [edi+8],edx */
+                    0x83, sub ? 0xd8 : 0xd0,       /* sbb/adc eax,imm8 */
+                    cond & 1 ? 0xff : 0,
+                    0x83, 0xc7, 4, 0x39, 0xf7,     /* add edi,4 / cmp edi,esi */
+                    0x75, 0xec,                    /* jne start */
+                };
+                for (unsigned partial = 0; partial < 2; ++partial) {
+                    uint32_t ptr = Data + Page - 68, end = ptr + 4 * 173;
+                    uint32_t seed = next_value(&state);
+                    unsigned budget = partial ? 351 + cond : 0;
+                    for (unsigned j = 0; j < 2; ++j) {
+                        OK(uc_mem_write(cpu[j], Code, code, sizeof(code)));
+                        OK(uc_reg_write(cpu[j], UC_X86_REG_EDI, &ptr));
+                        OK(uc_reg_write(cpu[j], UC_X86_REG_ESI, &end));
+                        OK(uc_reg_write(cpu[j], UC_X86_REG_EAX, &seed));
+                        OK(uc_emu_start(cpu[j], Code, Code + sizeof(code),
+                                        0, budget));
+                    }
+                    for (unsigned r = 0; r < sizeof(check) / sizeof(check[0]);
+                         ++r) {
+                        TEST_CHECK(read_reg(cpu[0], check[r], false) ==
+                                   read_reg(cpu[1], check[r], false));
+                        TEST_MSG("mode=%u cond=%u sub=%u partial=%u reg=%d",
+                                 mode, cond, sub, partial, check[r]);
+                    }
+                }
+            }
+        }
+        OK(uc_close(cpu[0]));
+        OK(uc_close(cpu[1]));
+    }
+}
+
+/* Compare a conditional output stream with observed execution. Exercise
+ * in-place filtering, independent page boundaries and the exact write
+ * fault, including the two different architectural index update orders. */
+static void check_filter(const uint8_t *code, unsigned size, bool wide,
+                         bool copy)
+{
+    enum { Output = Data + 2 * Page, Words = 197 };
+    const int regs32[] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX,
+                          UC_X86_REG_EDI, UC_X86_REG_EIP};
+    const int regs64[] = {UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX,
+                          UC_X86_REG_RDI, UC_X86_REG_RIP};
+    const int *regs = wide ? regs64 : regs32;
+    uint8_t data[3 * Page], result[2][sizeof(data)];
+    uint32_t state = 0x85969240;
+    uc_engine *cpu[2];
+    uc_hook observer;
+
+    for (unsigned i = 0; i < sizeof(data); ++i) {
+        data[i] = next_value(&state) >> 24;
+    }
+    for (unsigned j = 0; j < 2; ++j) {
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &cpu[j]));
+        OK(uc_mem_map(cpu[j], Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(cpu[j], Code, code, size));
+        OK(uc_mem_map(cpu[j], Data, sizeof(data), UC_PROT_ALL));
+    }
+    OK(uc_hook_add(cpu[1], &observer, UC_HOOK_BLOCK, unreachable_block, NULL,
+                   Data, Data));
+    for (unsigned pass = 0; pass < (wide && copy ? 7 : 6); ++pass) {
+        uint32_t ptr = Data + Page - 124, end = ptr + 4 * Words;
+        uint32_t threshold = pass == 4 ? 0 : 0x80000000;
+        uint32_t base = pass == 1 ? ptr : pass == 4 ? Output + Page :
+                        pass == 6 ? Output + 40 : Output - 88;
+        uint64_t count = pass == 6 ? UINT32_MAX - 9 : 0;
+        uint64_t seed = UINT64_C(0xabcdef9876543210);
+        unsigned writes[2] = {0};
+        uc_err expected = pass == 2 ? UC_ERR_WRITE_PROT : UC_ERR_OK;
+        for (unsigned j = 0; j < 2; ++j) {
+            uc_engine *uc = cpu[j];
+            uc_hook hook;
+            if (pass == 6) {
+                /* A copied dword index wraps back to the low allocation. */
+                OK(uc_mem_map(uc, Output + (UINT64_C(1) << 34), Page,
+                              UC_PROT_ALL));
+            }
+            OK(uc_mem_protect(uc, Output, Page,
+                              pass == 2 ? UC_PROT_READ : UC_PROT_ALL));
+            OK(uc_mem_write(uc, Data, data, sizeof(data)));
+            if (pass == 3) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, count_access,
+                               &writes[j], Output, Output + Page - 1));
+            }
+            OK(uc_reg_write(uc, regs[0], &seed));
+            OK(uc_reg_write(uc, regs[1], &count));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &end));
+            OK(uc_reg_write(uc, UC_X86_REG_EBX, &base));
+            OK(uc_reg_write(uc, UC_X86_REG_EBP, &threshold));
+            uc_assert_err(expected, uc_emu_start(uc, Code, Code + size, 0,
+                                                 pass == 5 ? 659 : 0));
+            OK(uc_mem_read(uc, Data, result[j], sizeof(data)));
+            if (pass == 3) {
+                OK(uc_hook_del(uc, hook));
+            }
+        }
+        TEST_CHECK(memcmp(result[0], result[1], sizeof(data)) == 0);
+        TEST_CHECK(writes[0] == writes[1] && (pass != 3 || writes[0]));
+        TEST_CHECK(read_reg(cpu[0], UC_X86_REG_EFLAGS, false) ==
+                   read_reg(cpu[1], UC_X86_REG_EFLAGS, false));
+        for (unsigned i = 0; i < sizeof(regs32) / sizeof(regs32[0]); ++i) {
+            TEST_CHECK(read_reg(cpu[0], regs[i], wide) ==
+                       read_reg(cpu[1], regs[i], wide));
+            TEST_MSG("wide=%d copy=%d pass=%u reg=%d", wide, copy, pass,
+                     regs[i]);
+        }
+        if (pass == 6) {
+            for (unsigned i = 0; i < 10; ++i) {
+                uint64_t addr = Output + (UINT64_C(1) << 34) + 4 * i;
+                TEST_CHECK(read_word(cpu[0], addr) == read_word(cpu[1], addr));
+            }
+        }
+    }
+    OK(uc_close(cpu[0]));
+    OK(uc_close(cpu[1]));
+}
+
+static void test_conditional_output(void)
+{
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uint8_t direct[] = {
+            0x8b, 0x17, 0x39, 0xea, 0x73, 6, /* mov edx,[edi] / cmp edx,ebp / jae */
+            0x89, 0x14, 0x8b,                /* mov [ebx+ecx*4],edx */
+            wide ? 0x48 : 0x83, wide ? 0xff : 0xc1, wide ? 0xc1 : 1,
+            0x83, 0xc7, 4, 0x39, 0xf7, 0x75, 0xed,
+        };
+        const uint8_t copy[] = {
+            0x8b, 0x17, 0x39, 0xea, 0x73, 7,
+            0x89, 0xc8, 0xff, 0xc1,          /* mov eax,ecx / inc ecx */
+            0x89, 0x14, 0x83,                /* mov [ebx+eax*4],edx */
+            0x83, 0xc7, 4, 0x39, 0xf7, 0x75, 0xec,
+        };
+        check_filter(direct, sizeof(direct), wide, false);
+        check_filter(copy, sizeof(copy), wide, true);
+    }
+}
+
+static void count_header(uc_engine *uc, uint64_t pc, uint32_t size,
+                         void *opaque)
+{
+    ++*(unsigned *)opaque;
+}
+
+/* Both paths jump to a comparison before the loop's public entry TB.
+ * Changing just that earlier header must retire the fast path. */
+static void test_rotated_loop(void)
+{
+    uint8_t code[] = {
+        0x83, 0xc7, 2, 0x39, 0xfe, 0x74, 20,  /* add edi,2 / cmp esi,edi / je */
+        0x39, 0xd8, 0x73, 4,                  /* cmp eax,ebx / jae */
+        0xff, 0xc1, 0xff, 0xc3,               /* inc ecx / inc ebx */
+        0x83, 0xc0, 1, 0x39, 0xe8, 0x73, 0xea, /* add eax,1 / cmp eax,ebp / jae */
+        0x83, 0xc2, 1, 0xeb, 0xe5,            /* add edx,1 / jmp header */
+    };
+    enum { Header = 7, Limit = 240 };
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        for (unsigned split = 0; split < 2; ++split) {
+            uint64_t pc = split ? Code + Page - Header : Code;
+            uc_engine *uc;
+            uc_hook hook;
+            unsigned visits = 0;
+            OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+            OK(uc_mem_map(uc, Code, 2 * Page, UC_PROT_ALL));
+            code[2] = 2;
+            OK(uc_mem_write(uc, pc, code, sizeof(code)));
+            for (unsigned pass = 0; pass < 7; ++pass) {
+                uint32_t zero = 0, one = 1, threshold = 31, limit = Limit;
+                uint64_t until = pc + sizeof(code);
+                if (pass == 1) {
+                    code[2] = 4;
+                    OK(uc_mem_write(uc, pc + 2, code + 2, 1));
+                    OK(uc_ctl_remove_cache(uc, pc + 2, pc + 3));
+                } else if (pass == 2) {
+                    until = pc;
+                } else if (pass == 4) {
+                    until = pc + 3;
+                } else if (pass == 5) {
+                    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, count_header,
+                                   &visits, pc, pc));
+                } else if (pass == 6) {
+                    OK(uc_hook_del(uc, hook));
+                }
+                OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+                OK(uc_reg_write(uc, UC_X86_REG_EBX, &one));
+                OK(uc_reg_write(uc, UC_X86_REG_ECX, &zero));
+                OK(uc_reg_write(uc, UC_X86_REG_EDX, &zero));
+                OK(uc_reg_write(uc, UC_X86_REG_EDI, &zero));
+                OK(uc_reg_write(uc, UC_X86_REG_ESI, &limit));
+                OK(uc_reg_write(uc, UC_X86_REG_EBP, &threshold));
+                OK(uc_emu_start(uc, pc + Header, until, 0, 0));
+                unsigned n = pass == 2 || pass == 4 ? 1 : Limit / code[2];
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == n + 1);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) ==
+                           (n < threshold ? n : threshold - 1));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EDI, false) ==
+                           (pass == 2 ? 0 : n * code[2]));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == until);
+                TEST_CHECK(visits == (pass >= 5 ? Limit / 4 : 0));
+                uc_tb tb;
+                OK(uc_ctl_request_cache(uc, pc + Header, &tb));
+                TEST_CHECK(tb.size == 4 && tb.icount == 2);
+            }
+            OK(uc_close(uc));
+        }
+    }
+    const uint8_t filter[] = {
+        0x83, 0xc7, 4, 0x39, 0xfe, 0x74, 0x1d,
+        0x8b, 0x17, 0x39, 0xea, 0x73, 7,
+        0x89, 0xc8, 0xff, 0xc1, 0x89, 0x14, 0x83,
+        0x8b, 0x57, 1, 0x39, 0xea, 0x73, 0xe5,
+        0x89, 0xc8, 0xff, 0xc1, 0x89, 0x14, 0x83, 0xeb, 0xdc,
+    };
+    check_filter(filter, sizeof(filter), false, true);
+    check_filter(filter, sizeof(filter), true, true);
+}
+
+/* After each pair of inputs, compare (index + bias) against one. The
+ * unsigned carry differs from comparing the index to (one - bias).
+ * A fault on the next load exposes the exact previous comparison. */
+static void test_biased_loop(void)
+{
+    enum { Trips = 103, Resident = 32 };
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uint8_t code[32];
+        unsigned n = 0;
+        if (wide) {
+            code[n++] = 0x48;
+        }
+        code[n++] = 0x8d; /* lea ebx,[edi+ebp] */
+        code[n++] = 0x1c;
+        code[n++] = 0x2f;
+        const uint8_t ops[] = {0xc3, 0xc7, 0xfb};
+        for (unsigned i = 0; i < 3; ++i) {
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x83; /* add ebx,2 / add edi,2 / cmp ebx,1 */
+            code[n++] = ops[i];
+            code[n++] = i == 2 ? 1 : 2;
+        }
+        code[n++] = 0x74;
+        code[n++] = 12;
+        unsigned header = n;
+        const uint8_t body[] = {
+            0x8b, 0x14, 0xbe, 0x39, 0xc2, /* mov edx,[esi+edi*4] / cmp edx,eax */
+            0x73, -(int)header - 7,        /* jae header */
+            0x83, 0xc1, 1, 0xeb, -(int)header - 12,
+        };
+        memcpy(code + n, body, sizeof(body));
+        n += sizeof(body);
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+        OK(uc_mem_write(uc, Code, code, n));
+        for (unsigned fault = 0; fault < 2; ++fault) {
+            uint32_t base = fault ? Data + Page - 4 - 8 * Resident : Data;
+            uint32_t index = 1, count = 0;
+            uint64_t bias = -(uint64_t)(2 * Trips);
+            uint32_t low = (uint32_t)bias;
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &base));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &index));
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &index));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+            if (wide) {
+                OK(uc_reg_write(uc, UC_X86_REG_RBP, &bias));
+            } else {
+                OK(uc_reg_write(uc, UC_X86_REG_EBP, &low));
+            }
+            uc_err err = uc_emu_start(uc, Code + header, Code + n, 0, 0);
+            TEST_CHECK(err == (fault ? UC_ERR_READ_UNMAPPED : UC_ERR_OK));
+            unsigned trips = fault ? Resident : Trips;
+            uint64_t temp = bias + 2 * trips + 1;
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                       Code + (fault ? header : n));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == trips);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EDI, false) == 2 * trips + 1);
+            TEST_CHECK(read_reg(uc, wide ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+                                wide) == (wide ? temp : (uint32_t)temp));
+            TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                       (fault ? 0x84 : 0x44));
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* Walk a byte stream and update an independent table. The largest
+ * legal index lands at the last word of the resident page. Moving the
+ * table by one word must return to TCG before touching the next page. */
+static void test_byte_table(void)
+{
+    const uint8_t code[] = {
+        0x0f, 0xb6, 0x17,       /* movzx edx,byte [edi] */
+        0x83, 0x04, 0x93, 1,    /* add dword [ebx+edx*4],1 */
+        0xff, 0xc7,             /* inc edi */
+        0x39, 0xf7, 0x75, 0xf3, /* cmp edi,esi / jne */
+    };
+    enum { Entries = 256, Table = Data + 2 * Page - Entries * 4 };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    uint8_t input[Entries];
+    uint32_t zeros[Entries] = {0};
+
+    for (unsigned i = 0; i < Entries; ++i) {
+        input[i] = 255 - i;
+    }
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook hook;
+        unsigned writes = 0;
+        uint32_t base = Table, src = Data, end = Data + Entries;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_mem_write(uc, Data, input, sizeof(input)));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &base));
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &end));
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            if (pass == 2) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, count_access,
+                               &writes, Table, Table + sizeof(zeros) - 1));
+            } else if (pass == 3) {
+                OK(uc_hook_del(uc, hook));
+            }
+            OK(uc_mem_write(uc, base, zeros, sizeof(zeros)));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &src));
+            OK(uc_emu_start(uc, Code, Code + sizeof(code), 0,
+                            pass == 1 ? 5 * 64 + 2 : 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EDI, false) ==
+                       (pass == 1 ? Data + 64 : end));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                       Code + (pass == 1 ? 7 : sizeof(code)));
+            for (unsigned i = 0; i < Entries; ++i) {
+                TEST_CHECK(read_word(uc, Table + i * 4) ==
+                           (pass != 1 || i >= Entries - 65));
+            }
+            TEST_CHECK(writes == (pass >= 2 ? Entries : 0));
+        }
+        base += 4;
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &base));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &src));
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDI, false) == Data);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 255);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 3);
+        OK(uc_close(uc));
+    }
+}
+
+/* Change operands, code bytes and RAM mappings after repeated calls. A
+ * cached decode must not retain an address or bypass a changed permission. */
+static void test_hot_short(void)
+{
+    /* mov eax,[edi] / add eax,edx / xor eax,imm / mov [edi],eax /
+     * add edx,edx. The last instruction reads its own destination. */
+    uint8_t code[] = {0x8b, 7, 1, 0xd0, 0x83, 0xf0, 7, 0x89, 7, 1, 0xd2};
+    uint64_t start = Code + Page - sizeof(code);
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            if (pass == 1) {
+                OK(uc_ctl_flush_tb(uc));
+                OK(uc_mem_unmap(uc, Data, Page));
+                OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+            } else if (pass == 2) {
+                code[6] = 53;
+                OK(uc_mem_write(uc, start + 6, code + 6, 1));
+            }
+            for (unsigned j = 0; j < 32; ++j) {
+                uint32_t ptr = Data + (j & 1) * Page + 3;
+                uint32_t data = 0x80000000u + j, word = LEINT32(data);
+                uint32_t d = UINT32_C(0x63275231) * (j + pass);
+                uint32_t result = (data + d) ^ code[6];
+                uint64_t end = j & 1 ? start + sizeof(code) : 0;
+                size_t limit = j & 1 ? 0 : 5;
+                OK(uc_mem_write(uc, ptr, &word, sizeof(word)));
+                OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+                OK(uc_reg_write(uc, UC_X86_REG_EDX, &d));
+                OK(uc_emu_start(uc, start, end, 0, limit));
+                TEST_CHECK(read_word(uc, ptr) == result);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == result);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == d + d);
+                TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 1) ==
+                           d >> 31);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                           start + sizeof(code));
+            }
+        }
+        OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ));
+        uint32_t d = read_reg(uc, UC_X86_REG_EDX, false);
+        uint32_t data = read_word(uc, Data + Page + 3);
+        uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(uc, start, 0, 0, 5));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == start + 7);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == ((data + d) ^ code[6]));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == d);
+        TEST_CHECK(read_word(uc, Data + Page + 3) == data);
+        OK(uc_close(uc));
+    }
+}
+
+/* The same address may be stopped by a different exit or budget on
+ * every run. No validation may fetch past the final mapped byte. */
+static void test_short_limits(void)
+{
+    /* mov eax,[edi] / add eax,imm / mov [edi],eax / rol eax,1 / inc ebx */
+    uint8_t code[] = {0x8b, 7, 0x83, 0xc0, 9, 0x89, 7, 0xd1, 0xc0, 0xff, 0xc3};
+    const uint8_t offsets[] = {0, 2, 5, 7, 9, 11};
+    const size_t budgets[] = {2, 2, 3, 4, 5, 5, 3, 2, 13, SIZE_MAX, 0, 4, 3};
+    uint64_t start = Code + Page - sizeof(code);
+    uint32_t ptr = Data + 7, zero = 0;
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+        for (unsigned pass = 0; pass < 8; ++pass) {
+            code[4] = 9 + pass / 2;
+            OK(uc_mem_write(uc, start, code, sizeof(code)));
+            for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
+                size_t budget = budgets[i];
+                unsigned count = budget && budget <= 5 ? (unsigned)budget : 5;
+                uint64_t end = 0;
+                if ((pass & 1) || !budget || budget > 5) {
+                    unsigned exit = 2 + i % 4;
+                    end = start + offsets[exit];
+                    if (count > exit) {
+                        count = exit;
+                    }
+                }
+                uint32_t input = UINT32_MAX - i, sum = input + code[4];
+                uint32_t result = count < 4 ? sum : (sum << 1) | (sum >> 31);
+                uint32_t carry = count < 4 ? sum < input : sum >> 31;
+                uint32_t word = LEINT32(input);
+                OK(uc_mem_write(uc, ptr, &word, sizeof(word)));
+                OK(uc_reg_write(uc, UC_X86_REG_EBX, &zero));
+                OK(uc_emu_start(uc, start, end, 0, budget));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                           start + offsets[count]);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == result);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == (count == 5));
+                TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 1) ==
+                           carry);
+                TEST_CHECK(read_word(uc, ptr) == (count >= 3 ? sum : input));
+            }
+        }
+        OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ));
+        OK(uc_emu_start(uc, start, 0, 0, 2));
+        uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(uc, start, 0, 0, 3));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == start + 5);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_dword_load(void)
+{
+    /* MOV EAX,[RDI] / MOV RDX,RAX. Even when bit 31 is set, the second
+     * instruction must see a zero-extended value on all execution paths. */
+    const uint8_t code[] = {0x8b, 7, 0x48, 0x89, 0xc2};
+    const size_t budgets[] = {0, 0, 1, 2, 0};
+    uint32_t input = LEINT32(0x80001234u);
+    uint64_t addr = Data + 17, initial = UINT64_MAX;
+    uc_engine *uc;
+    uc_hook hook;
+    unsigned reads = 0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_mem_write(uc, addr, &input, sizeof(input)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &addr));
+    for (unsigned traced = 0; traced < 2; ++traced) {
+        if (traced) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, count_access, &reads,
+                           addr, addr));
+        }
+        for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &initial));
+            OK(uc_reg_write(uc, UC_X86_REG_RDX, &initial));
+            OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, budgets[i]));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == 0x80001234u);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) ==
+                       (budgets[i] == 1 ? initial : 0x80001234u));
+            TEST_CHECK(reads == (traced ? i + 1 : 0));
+        }
+    }
+    OK(uc_close(uc));
+}
+
+static void memory_alu(bool long_mode, bool wide)
+{
+    /* Exercise both operand orders of ADD, OR, AND, SUB and XOR. Keep
+     * carry live across INC and DEC and vary the untouched high bits. */
+    const uint8_t binary[] = {1, 3, 9, 11, 0x21, 0x23, 0x29, 0x2b, 0x31, 0x33};
+    const int regs[] = {long_mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+                        long_mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+                        UC_X86_REG_EBX, UC_X86_REG_ECX, UC_X86_REG_EFLAGS};
+    uc_engine *engines[2];
+    uc_hook hook;
+    uint32_t seed = 91;
+    uint8_t input[Page], results[2][Page];
+
+    for (unsigned j = 0; j < 2; ++j) {
+        OK(uc_open(UC_ARCH_X86, long_mode ? UC_MODE_64 : UC_MODE_32,
+                   &engines[j]));
+        OK(uc_mem_map(engines[j], Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(engines[j], Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    }
+    OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL,
+                   Data, Data));
+    for (unsigned k = 0; k < sizeof(binary); ++k) {
+        /* op [edi + ebx * width - 8],eax / inc ebx / dec ecx / jnz */
+        uint8_t body[] = {0x48, binary[k], 0x44, wide ? 0xdf : 0x9f, 0xf8,
+                          0xff, 0xc3,      0xff, 0xc9, 0x75, wide ? 0xf5 : 0xf6};
+        unsigned skip = !wide, size = sizeof(body) - skip;
+        for (unsigned j = 0; j < 2; ++j) {
+            OK(uc_mem_write(engines[j], Code, body + skip, size));
+        }
+        for (unsigned run = 0; run < 5; ++run) {
+            uint64_t a = ((uint64_t)next_value(&seed) << 32);
+            a |= next_value(&seed);
+            uint32_t low = a, di = Data + 11, count = 73, index = 0;
+            for (unsigned i = 0; i < Page; ++i) {
+                input[i] = next_value(&seed) >> 24;
+            }
+            for (unsigned j = 0; j < 2; ++j) {
+                uc_engine *uc = engines[j];
+                OK(uc_mem_write(uc, Data, input, Page));
+                if (long_mode)
+                    OK(uc_reg_write(uc, regs[0], &a));
+                else
+                    OK(uc_reg_write(uc, regs[0], &low));
+                OK(uc_reg_write(uc, UC_X86_REG_EDI, &di));
+                OK(uc_reg_write(uc, UC_X86_REG_EBX, &index));
+                OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+                /* Hot loop, exact steps and a short interval ending before INC. */
+                uint64_t stop = Code + size - (run == 4 ? 6 : 0);
+                size_t budget = run == 2 ? 1 : run == 3 ? 35 : 0;
+                OK(uc_emu_start(uc, Code, stop, 0, budget));
+                OK(uc_mem_read(uc, Data, results[j], Page));
+            }
+            TEST_CHECK(memcmp(results[0], results[1], Page) == 0);
+            for (unsigned r = 0; r < sizeof(regs) / sizeof(regs[0]); ++r) {
+                bool full = long_mode && r < 2;
+                TEST_CHECK(read_reg(engines[0], regs[r], full) ==
+                           read_reg(engines[1], regs[r], full));
+                TEST_MSG("64=%d wide=%d op=%x run=%u reg=%d", long_mode, wide,
+                         binary[k], run, regs[r]);
+            }
+        }
+    }
+    OK(uc_close(engines[0]));
+    OK(uc_close(engines[1]));
+}
+
+static void test_memory_alu(void)
+{
+    memory_alu(false, false);
+    memory_alu(true, false);
+    memory_alu(true, true);
+}
+
+/* Compare each possible budget tail with a translated block. The first
+ * indexed run leaves the initial page before it exhausts its allowance.
+ * Change permissions after warming both translations. */
+static void test_counted_ram(void)
+{
+    static const struct {
+        unsigned length;
+        uint8_t bytes[16];
+    } loops[] = {
+        /* add eax,[edi] / mov [edi],eax / dec ecx / jnz */
+        {8, {3, 7, 0x89, 7, 0xff, 0xc9, 0x75, 0xf8}},
+        /* xor [edi],ecx / add eax,3 / dec ecx / jnz */
+        {9, {0x31, 0x0f, 0x83, 0xc0, 3, 0xff, 0xc9, 0x75, 0xf7}},
+        /* add [edi+ecx*4-4],eax / inc eax / dec ecx / jnz */
+        {10, {1, 0x44, 0x8f, 0xfc, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xf6}},
+        /* add [edi+ebx*4],eax / add eax,3 / inc ebx / cmp ebx,ecx / jb */
+        {12, {1, 4, 0x9f, 0x83, 0xc0, 3, 0xff, 0xc3, 0x39, 0xcb, 0x72, 0xf4}},
+        /* add [edi],eax / add edi,4 / dec ecx / jnz */
+        {9, {1, 7, 0x83, 0xc7, 4, 0xff, 0xc9, 0x75, 0xf7}},
+        /* mov [edi+ebx*4],eax / inc ebx / dec ecx / jnz. CF stays live. */
+        {9, {0x89, 4, 0x9f, 0xff, 0xc3, 0xff, 0xc9, 0x75, 0xf7}},
+    };
+    const size_t budgets[] = {113, 1, 4, 5, 31, 32, 33, 34, 35, 100,
+                              101, 102, 103, 104, 211, 212, 213, 0, SIZE_MAX};
+    const int regs[] = {UC_X86_REG_EAX, UC_X86_REG_EBX, UC_X86_REG_ECX,
+                        UC_X86_REG_EDI, UC_X86_REG_EIP, UC_X86_REG_EFLAGS};
+    uint8_t initial[Page * 2], result[2][Page * 2];
+    uint32_t seed = 125;
+    for (unsigned i = 0; i < sizeof(initial); ++i) {
+        initial[i] = next_value(&seed) >> 24;
+    }
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        uc_engine *cpu[2];
+        uc_hook hook;
+        for (unsigned j = 0; j < 2; ++j) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32, &cpu[j]));
+            OK(uc_mem_map(cpu[j], Code, Page, UC_PROT_ALL));
+            OK(uc_mem_map(cpu[j], Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+        }
+        OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL,
+                       Data, Data));
+        for (unsigned k = 0; k < sizeof(loops) / sizeof(loops[0]); ++k) {
+            for (unsigned j = 0; j < 2; ++j) {
+                OK(uc_mem_write(cpu[j], Code, loops[k].bytes, loops[k].length));
+                OK(uc_mem_protect(cpu[j], Data + Page, Page,
+                                  UC_PROT_READ | UC_PROT_WRITE));
+            }
+            for (unsigned i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i) {
+                uint32_t a = next_value(&seed), zero = 0, count = 53;
+                uint32_t di = Data + Page - 17 * 4;
+                uint32_t flags = 2 | (i & 1);
+                bool protect = budgets[i] == SIZE_MAX;
+                for (unsigned j = 0; j < 2; ++j) {
+                    uc_engine *uc = cpu[j];
+                    OK(uc_mem_write(uc, Data, initial, sizeof(initial)));
+                    if (protect) {
+                        OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ));
+                    }
+                    OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+                    OK(uc_reg_write(uc, UC_X86_REG_EBX, &zero));
+                    OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+                    OK(uc_reg_write(uc, UC_X86_REG_EDI, &di));
+                    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+                    uc_err err = uc_emu_start(uc, Code, Code + loops[k].length,
+                                              0, budgets[i]);
+                    TEST_CHECK(err == (protect && k >= 2 ? UC_ERR_WRITE_PROT :
+                                                          UC_ERR_OK));
+                    OK(uc_mem_read(uc, Data, result[j], sizeof(initial)));
+                }
+                TEST_CHECK(!memcmp(result[0], result[1], sizeof(initial)));
+                TEST_MSG("mode=%u loop=%u run=%u", mode, k, i);
+                for (unsigned r = 0; r < sizeof(regs) / sizeof(regs[0]); ++r) {
+                    TEST_CHECK(read_reg(cpu[0], regs[r], false) ==
+                               read_reg(cpu[1], regs[r], false));
+                    TEST_MSG("mode=%u loop=%u run=%u reg=%d", mode, k, i,
+                             regs[r]);
+                }
+            }
+        }
+        OK(uc_close(cpu[0]));
+        OK(uc_close(cpu[1]));
+    }
+}
+
+static void test_memory_alu_permissions(void)
+{
+    /* ADD [RDI],EAX / DEC ECX / JNZ. Revoking either access after
+     * translation must stop before the first modification. */
+    const uint8_t code[] = {1, 7, 0xff, 0xc9, 0x75, 0xfa};
+    const int perms[] = {UC_PROT_READ, UC_PROT_WRITE};
+    const uc_err errors[] = {UC_ERR_WRITE_PROT, UC_ERR_READ_PROT};
+    uint32_t di = Data, a = 1, count = 87;
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+    OK(uc_reg_write(uc, UC_X86_REG_EDI, &di));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    for (unsigned i = 0; i < 2; ++i) {
+        OK(uc_mem_protect(uc, Data, Page, perms[i]));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        uc_assert_err(errors[i],
+                      uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == count);
+        TEST_CHECK(read_word(uc, Data) == count);
+    }
+
+    /* Adding either observer to a warm RMW must force both the short
+     * interval and the loop through the observable memory path. */
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
+    for (unsigned i = 0; i < 2; ++i) {
+        uc_hook hook;
+        unsigned observed = 0;
+        int kind = i ? UC_HOOK_MEM_WRITE : UC_HOOK_MEM_READ;
+        OK(uc_hook_add(uc, &hook, kind, count_access, &observed, Data, Data));
+        OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
+        TEST_CHECK(observed == 1);
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(observed == count + 1);
+        TEST_CHECK(read_word(uc, Data) == count + 1 + (i + 1) * (count + 1));
+        OK(uc_hook_del(uc, hook));
+    }
+    OK(uc_close(uc));
+}
+
+static void test_loop_memory_guards(void)
+{
+    /* mov eax,[rdi+4] / add eax,1 / mov [rdi+4],eax / dec ecx / jnz */
+    const uint8_t code[] = {0x8b, 0x47, 4,    0x83, 0xc0, 1,   0x89,
+                            0x47, 4,    0xff, 0xc9, 0x75, 0xf3};
+    uc_engine *uc;
+    uc_hook local, distant;
+    uc_context *ctx;
+    uint64_t base = Data;
+    uint32_t trips = 113;
+    unsigned nearby = 0, remote = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &base));
+    OK(uc_hook_add(uc, &distant, UC_HOOK_MEM_READ, count_access, &remote,
+                   Data + Page, Data + 2 * Page - 1));
+    for (unsigned i = 0; i < 3; ++i) {
+        if (i == 1) {
+            OK(uc_hook_add(uc, &local,
+                           UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE_AFTER,
+                           count_access, &nearby, Data + 4, Data + 4));
+        } else if (i == 2) {
+            OK(uc_hook_del(uc, local));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_word(uc, Data + 4) == trips * (i + 1));
+        TEST_CHECK(nearby == (i ? 2 * trips : 0));
+        TEST_CHECK(remote == 0);
+    }
+    base += Page;
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &base));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(remote == trips);
+    TEST_CHECK(read_word(uc, base + 4) == trips);
+    OK(uc_hook_del(uc, distant));
+    OK(uc_mem_protect(uc, base, Page, UC_PROT_READ));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    uc_assert_err(UC_ERR_WRITE_PROT,
+                  uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 6);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == trips + 1);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == trips);
+    TEST_CHECK(read_word(uc, base + 4) == trips);
+    OK(uc_mem_protect(uc, base, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY | UC_CTL_CONTEXT_CPU));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_word(uc, base + 4) == 2 * trips);
+    OK(uc_context_restore(uc, ctx));
+    TEST_CHECK(read_word(uc, base + 4) == trips);
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+}
+
+static void indexed_loop(bool wide)
+{
+    /* mov eax,[ebp+esi*4-8] / add eax,1 / mov [ebp+esi*4-8],eax /
+     * inc esi / dec ecx / jnz. Change pages with an unaligned base. */
+    const uint8_t code[] = {0x8b, 0x44, 0xb5, 0xf8, 0x83, 0xc0,
+                            1,    0x89, 0x44, 0xb5, 0xf8, 0xff,
+                            0xc6, 0xff, 0xc9, 0x75, 0xef};
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t base = Data + 8 + 4 * 37;
+    uint32_t trips = 2 * Page / 4;
+    unsigned observed = 0;
+    OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_EBP, &base));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, count_access, &observed,
+                   Data + Page, Data + Page));
+    uc_assert_err(UC_ERR_READ_UNMAPPED,
+                  uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 37);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ESI, false) == trips - 37);
+    TEST_CHECK(observed == 1);
+    TEST_CHECK(read_word(uc, Data + 4 * 36) == 0);
+    TEST_CHECK(read_word(uc, Data + 4 * 37) == 1);
+    TEST_CHECK(read_word(uc, Data + Page - 4) == 1);
+    TEST_CHECK(read_word(uc, Data + Page) == 1);
+    TEST_CHECK(read_word(uc, Data + 2 * Page - 4) == 1);
+    OK(uc_mem_map(uc, Data + 2 * Page, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ESI, false) == trips);
+    TEST_CHECK(read_word(uc, Data + 2 * Page + 4 * 36) == 1);
+    TEST_CHECK(read_word(uc, Data + 2 * Page + 4 * 37) == 0);
+    OK(uc_close(uc));
+}
+
+static void test_scaled_address_wrap(void)
+{
+    /* MOV EAX,[EDI+ESI*4+8] / ADD EDX,EAX / DEC ECX / JNZ.
+     * The top two index bits vanish in the guest address width. */
+    const uint8_t code[] = {0x8b, 0x44, 0xb7, 8, 1, 0xc2, 0xff, 0xc9, 0x75, 0xf6};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uint64_t index = (UINT64_C(1) << (m ? 62 : 30)) + (Data - 16) / 4;
+        uint32_t low = index, base = 8, word = LEINT32(17), count = 201;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_mem_write(uc, Data, &word, sizeof(word)));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &base));
+        if (m) {
+            OK(uc_reg_write(uc, UC_X86_REG_RSI, &index));
+        } else {
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &low));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 17 * count);
+        TEST_CHECK(read_reg(uc, m ? UC_X86_REG_RSI : UC_X86_REG_ESI, m) ==
+                   index);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_dependent_loads(void)
+{
+    /* mov ebx,[rdi+rbx*4] / add edx,ebx / dec ecx / jnz. The next
+     * load alternates between pages above and below the current one. */
+    const uint8_t code[] = {0x8b, 0x1c, 0x9f, 0x01, 0xda, 0xff, 0xc9, 0x75, 0xf7};
+    const unsigned next[] = {2, 3, 1, 0};
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t base = Data, trips = 400, zero = 0;
+    uint8_t replacement[Page] = {0};
+    unsigned observed = 0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 4 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_EDI, &base));
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t index = LEINT32(next[i] * (Page / 4));
+        OK(uc_mem_write(uc, Data + i * Page, &index, sizeof(index)));
+    }
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        if (pass) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, count_access,
+                           &observed, Data + Page, Data + Page));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &zero));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == 0);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) ==
+                   (trips / 4) * 6 * (Page / 4));
+    }
+    TEST_CHECK(observed == trips / 4);
+    OK(uc_hook_del(uc, hook));
+    OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_WRITE));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &zero));
+    uc_assert_err(UC_ERR_READ_PROT,
+                  uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == trips - 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == Page / 4);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 3 * (Page / 4));
+    OK(uc_mem_unmap(uc, Data + Page, Page));
+    OK(uc_mem_map_ptr(uc, Data + Page, Page, UC_PROT_READ, replacement));
+    trips = 301;
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == 0);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == 101 * 3 * (Page / 4));
+    OK(uc_close(uc));
+}
+
+static void moving_base(bool wide)
+{
+    /* ADD [EDI-4],EAX / ADD EDI,4 / DEC ECX / JNZ */
+    const uint8_t advance[] = {1, 0x47, 0xfc, 0x83, 0xc7, 4,
+                               0xff, 0xc9, 0x75, 0xf6};
+    /* A change between equal address expressions must not be hoisted.
+     * MOV EAX,[EDI] / ADD EDI,4 / MOV [EDI],EAX / XOR EDX,EAX / DEC / JNZ */
+    const uint8_t propagate[] = {0x8b, 7, 0x83, 0xc7, 4, 0x89, 7,
+                                 0x31, 0xc2, 0xff, 0xc9, 0x75, 0xf3};
+    /* The counter can itself be the address. Read bytes in reverse. */
+    const uint8_t reverse[] = {0x0f, 0xb6, 0x81, 0xff, 0x3f, 0, 0,
+                               1, 0xc2, 0xff, 0xc9, 0x75, 0xf3};
+    uc_engine *uc;
+    enum { first = 71, second = 26, length = first + second };
+    uint32_t start = Data + Page - 4 * first, ptr = start + 4;
+    uint32_t trips = length, value = 0x12345678, sum = 0;
+    uint8_t bytes[length];
+
+    OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ));
+    OK(uc_mem_write(uc, Code, advance, sizeof(advance)));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
+    OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    uc_assert_err(UC_ERR_WRITE_PROT, uc_emu_start(uc, Code, Code + sizeof(advance),
+                                                 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == second);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDI, false) == Data + Page + 4);
+    TEST_CHECK(read_word(uc, Data + Page - 4) == value);
+    TEST_CHECK(read_word(uc, Data + Page) == 0);
+    OK(uc_mem_protect(uc, Data + Page, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_emu_start(uc, Code, Code + sizeof(advance), 0, 0));
+    for (unsigned i = 0; i < length; i++) {
+        TEST_CHECK(read_word(uc, start + 4 * i) == value);
+    }
+    TEST_CHECK(read_word(uc, start + 4 * length) == 0);
+
+    ptr = Data;
+    uint32_t seed = LEINT32(value);
+    OK(uc_mem_write(uc, Data, &seed, sizeof(seed)));
+    OK(uc_mem_write(uc, Code, propagate, sizeof(propagate)));
+    OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    OK(uc_emu_start(uc, Code, Code + sizeof(propagate), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == value);
+    for (unsigned i = 0; i <= length; i++) {
+        TEST_CHECK(read_word(uc, Data + 4 * i) == value);
+    }
+
+    for (unsigned i = 0; i < length; ++i) {
+        bytes[i] = i + 1;
+    }
+    OK(uc_mem_write(uc, Data, bytes, length));
+    OK(uc_mem_write(uc, Code, reverse, sizeof(reverse)));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &sum));
+    OK(uc_emu_start(uc, Code, Code + sizeof(reverse), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) ==
+               length * (length + 1) / 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+    OK(uc_close(uc));
+}
+
+static void test_moving_base(void)
+{
+    moving_base(false);
+    moving_base(true);
+}
+
+static void test_indexed_loop(void)
+{
+    indexed_loop(false);
+    indexed_loop(true);
+}
+
+static void packed_loops(bool wide)
+{
+    /* Legacy SSE2 only updates the low half of each YMM register. Compare
+     * packed saturation, comparisons and wrapping operations to TCG. */
+    static const uint8_t ops[] = {
+        0xfc, 0xfd, 0xfe, 0xd4, 0xf8, 0xf9, 0xfa, 0xfb, 0xdb,
+        0xdf, 0xeb, 0xef, 0xd5, 0x74, 0x75, 0x76, 0x64, 0x65,
+        0x66, 0xec, 0xed, 0xdc, 0xdd, 0xe8, 0xe9, 0xd8, 0xd9,
+    };
+    uc_engine *cpu[2];
+    uc_hook hook;
+    uint32_t seed = 12345;
+    unsigned regs = wide ? 16 : 8;
+
+    for (unsigned i = 0; i < 2; ++i) {
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &cpu[i]));
+        OK(uc_mem_map(cpu[i], Code, Page, UC_PROT_ALL));
+    }
+    OK(uc_hook_add(cpu[1], &hook, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
+                   Data));
+    for (unsigned sample = 0; sample < 4 * sizeof(ops); ++sample) {
+        uint8_t code[64];
+        unsigned n = 0;
+        uint32_t count = 35 + sample;
+        uint32_t flags = 2 | (sample & 1);
+        uint32_t initial[16][8];
+
+        for (unsigned r = 0; r < regs; ++r)
+            for (unsigned j = 0; j < 8; ++j)
+                initial[r][j] = next_value(&seed);
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned dst = (sample + j) % regs;
+            unsigned src = (dst + 1) % regs;
+            code[n++] = 0x66;
+            if (wide && ((dst | src) & 8))
+                code[n++] = 0x40 | ((dst & 8) >> 1) | (src >> 3);
+            code[n++] = 0x0f;
+            code[n++] = ops[(sample + j) % sizeof(ops)];
+            code[n++] = 0xc0 | ((dst & 7) << 3) | (src & 7);
+        }
+        if (sample & 2) {
+            code[n++] = 0x83; /* sub ecx,1 */
+            code[n++] = 0xe9;
+            code[n++] = 1;
+        } else {
+            code[n++] = 0xff; /* dec ecx */
+            code[n++] = 0xc9;
+        }
+        code[n++] = 0x75;
+        code[n] = (uint8_t)(0 - (n + 1));
+        ++n;
+        for (unsigned i = 0; i < 2; ++i) {
+            OK(uc_ctl_flush_tb(cpu[i]));
+            OK(uc_mem_write(cpu[i], Code, code, n));
+            for (unsigned r = 0; r < regs; ++r)
+                OK(uc_reg_write(cpu[i], UC_X86_REG_YMM0 + r, initial[r]));
+            OK(uc_reg_write(cpu[i], UC_X86_REG_ECX, &count));
+            OK(uc_reg_write(cpu[i], UC_X86_REG_EFLAGS, &flags));
+            OK(uc_emu_start(cpu[i], Code, Code + n, 0, 0));
+            TEST_CHECK(read_reg(cpu[i], UC_X86_REG_ECX, false) == 0);
+            TEST_CHECK(read_reg(cpu[i], UC_X86_REG_EIP, false) == Code + n);
+            TEST_CHECK((read_reg(cpu[i], UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                       (0x44 | ((sample & 2) ? 0 : flags & 1)));
+        }
+        for (unsigned r = 0; r < regs; ++r) {
+            uint32_t actual[2][8];
+            for (unsigned i = 0; i < 2; ++i)
+                OK(uc_reg_read(cpu[i], UC_X86_REG_YMM0 + r, actual[i]));
+            TEST_CHECK(!memcmp(actual[0], actual[1], sizeof(actual[0])));
+            TEST_MSG("sample %u, ymm%u", sample, r);
+            TEST_CHECK(!memcmp(&actual[0][4], &initial[r][4], 16));
+        }
+    }
+    OK(uc_close(cpu[0]));
+    OK(uc_close(cpu[1]));
+}
+
+static void test_packed_products(void)
+{
+    /* PMULLW, PMULHUW and PMULLD with inputs whose products exceed INT_MAX. */
+    uint8_t code[] = {0x66, 0x0f, 0xd5, 0xc1, 0x66, 0x0f, 0xe4, 0xd1,
+                      0x66, 0x0f, 0x38, 0x40, 0xd9};
+    uint64_t a[2] = {UINT64_MAX, UINT64_MAX};
+    uint64_t b[2] = {UINT64_C(0x8000800080008000), UINT64_C(0x8000800080008000)};
+    uint64_t d[2] = {UINT64_C(0x7000000370000003), UINT64_C(0x7000000370000003)};
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_X86_HASWELL));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM0, a));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM1, b));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM2, a));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM3, d));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_XMM0, a));
+    OK(uc_reg_read(uc, UC_X86_REG_XMM2, b));
+    OK(uc_reg_read(uc, UC_X86_REG_XMM3, d));
+    uint64_t low = UINT32_C(0x70000003) * UINT32_C(0x80008000);
+    for (unsigned i = 0; i < 2; ++i) {
+        TEST_CHECK(a[i] == UINT64_C(0x8000800080008000));
+        TEST_CHECK(b[i] == UINT64_C(0x7fff7fff7fff7fff));
+        TEST_CHECK(d[i] == (low | (low << 32)));
+    }
+    OK(uc_close(uc));
+}
+
+static void test_packed_loops(void)
+{
+    packed_loops(false);
+    packed_loops(true);
+}
+
+static void test_multiply_flags(void)
+{
+    /* Only the second product feeds the final DEC's carry. */
+    uint8_t code[] = {0x6b, 0xc2, 3, 0x6b, 0xd0, 3, 0xff, 0xc9, 0x75, 0xf6};
+    static const uint8_t factors[] = {2, 3, 5, 9, 0xff, 0x80};
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    for (unsigned i = 0; i < sizeof(factors); ++i) {
+        int32_t factor = (int8_t)factors[i];
+        uint32_t trips = 37;
+        uint64_t initial = UINT64_C(0x1188447770000003);
+        uint32_t a = 0, d = (uint32_t)initial;
+        bool carry = false;
+
+        code[2] = code[5] = factors[i];
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_ctl_remove_cache(uc, Code, Code + sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_RDX, &initial));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &trips));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        for (unsigned j = 0; j < trips; ++j) {
+            a = d * (uint32_t)factor;
+            int64_t product = (int64_t)(int32_t)a * factor;
+            d = (uint32_t)product;
+            carry = product != (int32_t)d;
+        }
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == a);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == d);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 1) == carry);
+    }
+    OK(uc_close(uc));
+}
+
+static void test_narrow_loads(void)
+{
+    /* movzx (r|e)ax,byte/word [edi+ebx] / add edx,eax / inc ebx /
+     * dec ecx / jnz. End at the first inaccessible element. */
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        uc_engine *uc;
+        bool wide = mode & 2;
+        unsigned width = 1 + (mode & 1);
+        uint8_t code[] = {0x48, 0x0f, 0xb6 + (mode & 1), 0x04, 0x1f,
+                          0x01, 0xc2, 0xff, 0xc3, 0xff, 0xc9, 0x75, 0};
+        unsigned skip = !wide;
+        uint8_t bytes[Page];
+        uint32_t base = Data, count = Page + 1, sum = 0;
+        uint64_t initial = UINT64_MAX;
+
+        code[sizeof(code) - 1] = (uint8_t)(skip - sizeof(code));
+        memset(bytes, 0xa5, sizeof(bytes));
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ));
+        OK(uc_mem_write(uc, Code, code + skip, sizeof(code) - skip));
+        OK(uc_mem_write(uc, Data, bytes, sizeof(bytes)));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &base));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        if (wide)
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &initial));
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, Code, Code + sizeof(code) - skip, 0, 0));
+        uint32_t done = Page + 1 - width;
+        uint32_t item = width == 1 ? 0xa5 : 0xa5a5;
+        sum = done * item;
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == width);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == done);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == sum);
+        TEST_CHECK(read_reg(uc, wide ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+                            wide) == item);
+        OK(uc_mem_map(uc, Data + Page, Page, UC_PROT_READ));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code) - skip, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) ==
+                   sum + (width == 2 ? 0xa5 : 0));
+        OK(uc_close(uc));
+    }
+}
+
+static void test_extended_index(void)
+{
+    /* mov r8,[r13+r12*8-8] / add r8,1 / mov [r13+r12*8-8],r8 /
+     * inc r12 / dec r9 / jnz. REX.X turns the no-index SIB into R12. */
+    const uint8_t code[] = {0x4f, 0x8b, 0x44, 0xe5, 0xf8, 0x49, 0x83, 0xc0,
+                            1,    0x4f, 0x89, 0x44, 0xe5, 0xf8, 0x49, 0xff,
+                            0xc4, 0x49, 0xff, 0xc9, 0x75, 0xea};
+    uint8_t *storage = calloc(1, 2 * Page + 7);
+    uint64_t trips = Page / 8 + 13;
+    uint64_t base = Data + 8;
+    uc_engine *uc;
+    TEST_ASSERT(storage != NULL);
+    for (unsigned i = 0; i < 2 * Page; i += 8) {
+        storage[7 + i + 6] = 5;
+    }
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map_ptr(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE,
+                      storage + 7));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_R13, &base));
+    OK(uc_reg_write(uc, UC_X86_REG_R9, &trips));
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_R8, true) == UINT64_C(0x5000000000001));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_R12, true) == trips);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_R9, true) == 0);
+    for (unsigned i = 0; i < 2 * Page; ++i) {
+        uint8_t expected = i % 8 == 6 ? 5 : (i % 8 == 0 && i / 8 < trips);
+        TEST_CHECK(storage[7 + i] == expected);
+    }
+    OK(uc_close(uc));
+    free(storage);
+}
+
+/* Produce flags with both the translator and resident scalar operations.
+ * Compare taken and untaken branches against the full packed flag view.
+ * The high bits of a narrow arithmetic result must not affect ZF. */
+static void test_lazy_zero(void)
+{
+    static const struct {
+        unsigned length;
+        uint8_t bytes[4];
+    } producer[] = {
+        {2, {0x04, 1}},             /* add al,1 */
+        {4, {0x66, 0x83, 0xc0, 1}}, /* add ax,1 */
+        {3, {0x83, 0xc0, 1}},       /* add eax,1 */
+        {4, {0x48, 0x83, 0xc0, 1}}, /* add rax,1 */
+        {2, {0xff, 0xc8}},          /* dec eax */
+        {3, {0x48, 0xff, 0xc8}},    /* dec rax */
+        {2, {0x85, 0xc0}},          /* test eax,eax */
+        {2, {0xd1, 0xe0}},          /* shl eax,1 */
+        {2, {0xd1, 0xc8}},          /* ror eax,1 preserves ZF */
+        {2, {0x31, 0xc0}},          /* xor eax,eax */
+        {3, {0x83, 0xf8, 1}},       /* cmp eax,1 */
+    };
+    const uint64_t inputs[] = {0, 1, 0xff, 0xffff, UINT32_MAX, UINT64_MAX,
+                               UINT64_C(0x1234567800000000),
+                               UINT64_C(0x1234567800000001)};
+    const uint8_t branches[] = {0x74, 4, 0x75, 4};
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code + 32, branches, sizeof(branches)));
+    for (unsigned i = 0; i < sizeof(producer) / sizeof(producer[0]); ++i) {
+        OK(uc_mem_write(uc, Code, producer[i].bytes, producer[i].length));
+        for (unsigned n = 0; n < sizeof(inputs) / sizeof(inputs[0]); ++n) {
+            uint32_t flags = (n & 1) ? 0x43 : 2;
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &inputs[n]));
+            OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+            OK(uc_emu_start(uc, Code, 0, 0, 1));
+            flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+            for (unsigned nz = 0; nz < 2; ++nz) {
+                uint64_t pc = Code + 32 + nz * 2;
+                bool taken = ((flags & 0x40) != 0) != nz;
+                OK(uc_emu_start(uc, pc, 0, 0, 1));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) ==
+                           pc + 2 + (taken ? 4 : 0));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EFLAGS, false) == flags);
+                TEST_MSG("producer=%u input=%u nz=%u", i, n, nz);
+            }
+        }
+    }
+    OK(uc_close(uc));
+}
+
+static void test_condition_steps(void)
+{
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        for (unsigned cc = 0; cc < 16; ++cc) {
+            /* Forward short and backwards near Jcc, without executing
+             * either successor. Each encoding sees all five input flags. */
+            uint8_t code[] = {0x70 + cc, 6, 0x0f, 0x80 + cc, 0xf8,
+                              0xff, 0xff, 0xff};
+            /* Follow both edges of a second, uncounted branch. Each
+             * successor sets a marker without changing arithmetic flags. */
+            uint8_t linked[] = {0x0f, 0x80 + cc, 7, 0, 0, 0,
+                                0xb8, 1, 0, 0, 0, 0xeb, 7,
+                                0xb8, 2, 0, 0, 0, 0xeb, 0};
+            uint64_t start = Code + 64, taken_pc = start + 13;
+            OK(uc_mem_write(uc, start, linked, sizeof(linked)));
+            OK(uc_mem_write(uc, Code, code, sizeof(code)));
+            for (unsigned f = 0; f < 32; ++f) {
+                bool c = f & 1, p = f & 2, z = f & 4, s = f & 8, o = f & 16;
+                bool positive[] = {o, c, z, c || z, s, p, s != o, z || s != o};
+                bool taken = positive[cc / 2] != (cc & 1);
+                uint32_t flags = 2 | c | (p << 2) | (z << 6) | (s << 7) |
+                                 (o << 11);
+                OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+                OK(uc_emu_start(uc, Code, 0, 0, 1));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                           Code + (taken ? 8 : 2));
+                OK(uc_emu_start(uc, Code + 2, 0, 0, 1));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) ==
+                           Code + (taken ? 0 : 8));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EFLAGS, false) == flags);
+
+                if (f == 8) {
+                    OK(uc_ctl_remove_cache(uc, taken_pc, taken_pc + 7));
+                } else if (f == 16) {
+                    uint8_t marker = 3;
+                    OK(uc_mem_write(uc, taken_pc + 1, &marker, 1));
+                } else if (f == 24) {
+                    OK(uc_ctl_flush_tb(uc));
+                }
+                OK(uc_emu_start(uc, start, start + sizeof(linked), 0, 0));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                           (taken ? (f >= 16 ? 3 : 2) : 1));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EFLAGS, false) == flags);
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* A compare may feed a conditional move across a register copy. Include
+ * immediate zero copies: their host lowering can clobber the comparison. */
+static void test_loop_cmov(void)
+{
+    uint32_t seed = 2489;
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        bool wide = mode == 2;
+        uc_engine *engines[2];
+        uc_hook hook;
+        const int regs[] = {
+            mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+            mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+            mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+            mode ? UC_X86_REG_RDX : UC_X86_REG_EDX,
+            mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+            UC_X86_REG_EFLAGS,
+        };
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32,
+                       &engines[r]));
+            OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+        for (unsigned i = 0; i < 96; ++i) {
+            unsigned n = 0;
+            uint8_t code[32];
+            if (wide)
+                code[n++] = 0x48;
+            code[n++] = 0x39; /* cmp (r/e)ax,(r/e)dx */
+            code[n++] = 0xd0;
+            if (i / 32 == 1) {
+                if (wide)
+                    code[n++] = 0x48;
+                code[n++] = 0x89; /* mov (r/e)bx,(r/e)ax */
+                code[n++] = 0xc3;
+            } else if (i / 32 == 2) {
+                code[n++] = 0xbb; /* mov ebx,0 */
+                memset(code + n, 0, 4);
+                n += 4;
+            }
+            if (wide)
+                code[n++] = 0x48;
+            code[n++] = 0x0f; /* cmovcc (r/e)bx,(r/e)dx */
+            code[n++] = 0x40 + (i & 15);
+            code[n++] = 0xda;
+            if (wide)
+                code[n++] = 0x48;
+            code[n++] = 0x01; /* add (r/e)ax,(r/e)bx */
+            code[n++] = 0xd8;
+            code[n++] = 0xff; /* inc ecx / cmp ecx,65 / jne */
+            code[n++] = 0xc1;
+            code[n++] = 0x83;
+            code[n++] = 0xf9;
+            code[n++] = 65;
+            code[n++] = 0x75;
+            code[n] = -(n + 1);
+            ++n;
+            uint64_t a = ((uint64_t)next_value(&seed) << 32) | i;
+            uint64_t b = UINT64_C(0xabcde00010000007);
+            uint64_t d = i & 16 ? a : next_value(&seed);
+            const uint64_t values[] = {a, b, 0, d};
+            for (unsigned r = 0; r < 2; ++r) {
+                uc_engine *uc = engines[r];
+                OK(uc_mem_write(uc, Code, code, n));
+                for (unsigned k = 0; k < 4; ++k) {
+                    uint32_t lo = values[k];
+                    if (mode)
+                        OK(uc_reg_write(uc, regs[k], &values[k]));
+                    else
+                        OK(uc_reg_write(uc, regs[k], &lo));
+                }
+                OK(uc_emu_start(uc, Code, Code + n, 0, (i & 16) ? 113 : 0));
+            }
+            for (unsigned k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {
+                bool full = mode && regs[k] != UC_X86_REG_EFLAGS;
+                TEST_CHECK(read_reg(engines[0], regs[k], full) ==
+                           read_reg(engines[1], regs[k], full));
+                TEST_MSG("mode=%u run=%u reg=%d", mode, i, regs[k]);
+            }
+        }
+        OK(uc_close(engines[0]));
+        OK(uc_close(engines[1]));
+    }
+}
+
+static void test_conditional_loop(void)
+{
+    /* test al,0x80 / jz skip / add ebx,edx / add eax,13 / dec ecx / jnz.
+     * Keep the high half of RBX when every 32-bit write is skipped. */
+    uint8_t code[] = {0xa8, 0x80, 0x74, 2,    0x01, 0xd3, 0x83,
+                      0xc0, 13,   0xff, 0xc9, 0x75, 0xf3};
+    uint64_t initial = UINT64_C(0xffffffffff000010);
+    uint32_t d = 7;
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &d));
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t a = 0, n = i == 0 ? 10 : 191;
+        uint64_t b = initial;
+        if (i == 2) {
+            /* Change only the second basic block. */
+            code[4] = 0x29; /* sub ebx,edx */
+            OK(uc_mem_write(uc, Code + 4, code + 4, 1));
+            OK(uc_ctl_remove_cache(uc, Code + 4, Code + 5));
+        }
+        if (i == 3) {
+            code[2] = 0x75; /* jnz skip */
+            OK(uc_mem_write(uc, Code + 2, code + 2, 1));
+            OK(uc_ctl_remove_cache(uc, Code + 2, Code + 3));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_reg_write(uc, UC_X86_REG_RBX, &initial));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        for (unsigned j = 0; j < n; ++j) {
+            if (((a & 0x80) != 0) == (i != 3)) {
+                b = (uint32_t)(i >= 2 ? b - d : b + d);
+            }
+            a += 13;
+        }
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RBX, true) == b);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == a);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+    }
+    /* The public cache query must still expose just the first block. */
+    uc_tb tb;
+    OK(uc_ctl_request_cache(uc, Code, &tb));
+    TEST_CHECK(tb.size == 4 && tb.icount == 2);
+    uint32_t a = 128, n = 30;
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+    OK(uc_emu_start(uc, Code, Code + 6, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 6);
+    TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8c5) == 0x80);
+    OK(uc_close(uc));
+}
+
+static void count_stack_access(uc_engine *uc, uc_mem_type type, uint64_t addr,
+                               int size, int64_t value, void *opaque)
+{
+    unsigned *events = opaque;
+    TEST_CHECK(size == 4 || size == 8);
+    TEST_CHECK(addr >= Data && addr + size <= Data + Page);
+    ++events[type == UC_MEM_WRITE];
+}
+
+static void test_leaf_call_loops(void)
+{
+    /* add eax,ebx / call leaf / add edx,3 / dec ecx / jnz start / jmp end
+     * leaf: push edx / push ebx / add eax,edx / xor edx,edx /
+     *       pop ebx / pop edx / ret */
+    const uint8_t code[] = {
+        1, 0xd8, 0xe8, 9, 0, 0, 0, 0x83, 0xc2, 3, 0xff, 0xc9, 0x75,
+        0xf2, 0xeb, 9, 0x52, 0x53, 1, 0xd0, 0x31, 0xd2, 0x5b, 0x5a, 0xc3
+    };
+    const uint32_t top = Data + Page, rounds = 43, b = 5, d = 9, zero = 0;
+    const uint32_t sum = d * rounds + 3 * rounds * (rounds - 1) / 2;
+    const uint8_t sub = 0x29;
+
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uc_engine *uc;
+        uc_hook hook;
+        uc_tb tb;
+        unsigned events[2] = {0};
+        uint64_t pc = wide ? UINT64_C(0x12345678000) : Code;
+        uint64_t end = pc + sizeof(code);
+        unsigned slot = wide ? 8 : 4;
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, pc, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, pc, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &b));
+        for (unsigned run = 0; run < 4; ++run) {
+            if (run == 2) {
+                /* An edit outside the original CALL block must also
+                 * invalidate any translation that includes the callee. */
+                OK(uc_mem_write(uc, pc + 18, &sub, 1));
+            } else if (run == 3) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                               count_stack_access, events, Data, top - 1));
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &rounds));
+            OK(uc_reg_write(uc, UC_X86_REG_EDX, &d));
+            OK(uc_emu_start(uc, pc, end, 0, 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                       rounds * b + (run < 2 ? sum : -sum));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == b);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) == d + rounds * 3);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top);
+            TEST_CHECK(read_word(uc, top - 3 * slot) == b);
+            TEST_CHECK(read_word(uc, top - 2 * slot) == d + (rounds - 1) * 3);
+            TEST_CHECK(read_word(uc, top - slot) == (uint32_t)(pc + 7));
+            if (wide) {
+                TEST_CHECK(read_word(uc, top - slot + 4) == (pc >> 32));
+            }
+            OK(uc_ctl_request_cache(uc, pc, &tb));
+            TEST_CHECK(tb.size == 7 && tb.icount == 2);
+        }
+        TEST_CHECK(events[0] == 3 * rounds && events[1] == 3 * rounds);
+        OK(uc_hook_del(uc, hook));
+        OK(uc_close(uc));
+    }
+}
+
+static void test_leaf_call_guards(void)
+{
+    /* call leaf / add edx,2 / dec ecx / jnz start / jmp end
+     * leaf: push edx / add eax,edx / pop edx / ret */
+    const uint8_t code[] = {0xe8, 9, 0, 0, 0, 0x83, 0xc2, 2, 0xff, 0xc9,
+                            0x75, 0xf4, 0xeb, 5, 0x52, 1, 0xd0, 0x5a, 0xc3};
+    const uint8_t read_sp[] = {0x89, 0xe0}; /* mov eax,esp */
+    /* push edx / pop ebx / add eax,ebx / ret */
+    const uint8_t forward[] = {0x52, 0x5b, 1, 0xd8, 0xc3};
+    const uint32_t n = 40, top = Data + Page;
+    const uint64_t end = Code + sizeof(code);
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        uc_engine *uc;
+        unsigned slot = wide ? 8 : 4;
+        uint32_t edge = Data + slot;
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n * (n - 1));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_emu_start(uc, Code, Code + 15, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top - 2 * slot);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n);
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        OK(uc_emu_start(uc, Code, end, 0, 1));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 14);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top - slot);
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &edge));
+        uc_assert_err(UC_ERR_WRITE_UNMAPPED, uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 14);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == Data);
+        TEST_CHECK(read_word(uc, Data) == Code + 5);
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        OK(uc_mem_protect(uc, Data, Page, UC_PROT_WRITE));
+        uc_assert_err(UC_ERR_READ_PROT, uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 17);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top - 2 * slot);
+        OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        OK(uc_mem_write(uc, Code + 15, read_sp, sizeof(read_sp)));
+        OK(uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == top - 2 * slot);
+        OK(uc_mem_write(uc, Code + 14, forward, sizeof(forward)));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &n));
+        OK(uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == n + 2 * (n - 1));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                   top - 2 * slot + n * (2 * n - 1));
+        OK(uc_close(uc));
+    }
+}
+
+static void set_indirect_target(uc_engine *uc, bool wide, uint64_t target)
+{
+    if (wide) {
+        OK(uc_reg_write(uc, UC_X86_REG_RBX, &target));
+    } else {
+        uint32_t low = target;
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &low));
+    }
+}
+
+/* The source keeps its mapping while the target switches between a
+ * direct mapping and a different page reached through the guest MMU. */
+static void check_indirect_mapping(uc_engine *uc, uint32_t expected)
+{
+    uint32_t zero = 0;
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+    OK(uc_emu_start(uc, Code, Data + 5, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Data + 5);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == expected);
+    TEST_MSG("expected %u", expected);
+}
+
+static void test_indirect_paging(void)
+{
+    enum {
+        Other = Data + Page,
+        Directory = Other + Page,
+        Table = Directory + Page,
+        Identity = Table + Page,
+        DirectTable = Identity + Page
+    };
+    const uint8_t source[] = {0xff, 0xc0, 0xff, 0xe3}; /* inc eax; jmp ebx */
+    uint8_t target[] = {0x83, 0xc0, 7, 0xeb, 0}; /* add eax,7; jmp +0 */
+    uint32_t cr0, paging, cr3 = Directory;
+    uint32_t pde = LEINT32(Table | 7);
+    uint32_t pte = LEINT32(Code | 7);
+    uc_engine *uc;
+    uc_context *saved;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, DirectTable + Page - Data, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, source, sizeof(source)));
+    OK(uc_mem_write(uc, Data, target, sizeof(target)));
+    target[2] = 13;
+    OK(uc_mem_write(uc, Other, target, sizeof(target)));
+    OK(uc_mem_write(uc, Directory, &pde, sizeof(pde)));
+    OK(uc_mem_write(uc, Table + (Code / Page) * 4, &pte, sizeof(pte)));
+    pte = LEINT32(Other | 7);
+    OK(uc_mem_write(uc, Table + (Data / Page) * 4, &pte, sizeof(pte)));
+    pde = LEINT32(DirectTable | 7);
+    pte = LEINT32(Code | 7);
+    OK(uc_mem_write(uc, Identity, &pde, sizeof(pde)));
+    OK(uc_mem_write(uc, DirectTable + (Code / Page) * 4, &pte, sizeof(pte)));
+    pte = LEINT32(Data | 7);
+    OK(uc_mem_write(uc, DirectTable + (Data / Page) * 4, &pte, sizeof(pte)));
+    OK(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+    OK(uc_reg_read(uc, UC_X86_REG_CR0, &cr0));
+    paging = cr0 | (1u << 31);
+    set_indirect_target(uc, false, Data);
+    OK(uc_context_alloc(uc, &saved));
+    for (unsigned i = 0; i < 4; ++i) {
+        check_indirect_mapping(uc, 8);
+        check_indirect_mapping(uc, 8);
+        if (i & 1) {
+            OK(uc_context_restore(uc, saved));
+        } else {
+            OK(uc_reg_write(uc, UC_X86_REG_CR0, &paging));
+            OK(uc_context_save(uc, saved));
+        }
+        check_indirect_mapping(uc, 14);
+        check_indirect_mapping(uc, 14);
+        /* Leave paging enabled and change only the page directory. */
+        cr3 = Identity;
+        OK(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+        check_indirect_mapping(uc, 8);
+        OK(uc_context_restore(uc, saved));
+        check_indirect_mapping(uc, 14);
+        OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+    }
+    OK(uc_context_free(saved));
+    OK(uc_close(uc));
+}
+
+static bool map_indirect_target(uc_engine *uc, uint64_t addr, uc_mem_type type,
+                                uc_tlb_entry *entry, void *opaque)
+{
+    entry->paddr = addr == Data ? *(uint64_t *)opaque : addr;
+    entry->perms = UC_PROT_ALL;
+    return true;
+}
+
+/* Warm both sources, then retire only the destination. Keep the same
+ * until address so that exit changes cannot cover a stale page link. */
+static void test_indirect_cross_page(void)
+{
+    const uint8_t source[] = {0xff, 0xc0, 0xff, 0xe3};
+    uint8_t target[] = {0x83, 0xc0, 1, 0xeb, 0};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint64_t alt = Data + Page;
+        int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, alt, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, source, sizeof(source)));
+        OK(uc_mem_write(uc, Code + 32, source, sizeof(source)));
+        target[2] = 17;
+        OK(uc_mem_write(uc, alt, target, sizeof(target)));
+        set_indirect_target(uc, m, Data);
+
+        for (unsigned pass = 0; pass < 8; ++pass) {
+            target[2] = pass + 1;
+            OK(uc_mem_write(uc, Data, target, sizeof(target)));
+            for (unsigned i = 0; i < 6; ++i) {
+                uint32_t zero = 0;
+                OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+                OK(uc_emu_start(uc, Code + 32 * (i & 1), Data + 5, 0, 0));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == pass + 2);
+                TEST_CHECK(read_reg(uc, ip, m) == Data + 5);
+            }
+            switch (pass) {
+            case 0:
+                OK(uc_ctl_remove_cache(uc, Data, Data + Page - 1));
+                break;
+            case 1:
+                OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ));
+                uc_assert_err(UC_ERR_FETCH_PROT,
+                              uc_emu_start(uc, Code, Data + 5, 0, 0));
+                TEST_CHECK(read_reg(uc, ip, m) == Data);
+                OK(uc_mem_protect(uc, Data, Page, UC_PROT_ALL));
+                break;
+            case 2:
+                OK(uc_mem_unmap(uc, Data, Page));
+                uc_assert_err(UC_ERR_FETCH_UNMAPPED,
+                              uc_emu_start(uc, Code + 32, Data + 5, 0, 0));
+                TEST_CHECK(read_reg(uc, ip, m) == Data);
+                OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+                break;
+            case 3:
+                OK(uc_ctl_flush_tlb(uc));
+                break;
+            case 4:
+                OK(uc_ctl_flush_tb(uc));
+                break;
+            case 5:
+                OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, map_indirect_target,
+                               &alt, 1, 0));
+                OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+                check_indirect_mapping(uc, 18);
+                OK(uc_ctl_tlb_mode(uc, UC_TLB_CPU));
+                OK(uc_hook_del(uc, hook));
+                break;
+            case 6:
+                OK(uc_emu_start(uc, Code, Data, 0, 0));
+                TEST_CHECK(read_reg(uc, ip, m) == Data);
+                break;
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* A register jump in a different block is a live instruction. Replacing
+ * it, changing its operand or stopping at it must break a learned path. */
+static void test_indirect_dispatch(void)
+{
+    enum { Header = Data, First = Header + Page, End = First + 64 };
+    const uint8_t first[] = {0x83, 0xc0, 7, 0xeb, 59};
+    const uint8_t second[] = {0x83, 0xc0, 13, 0xeb, 27};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned distant = 0; distant <= 1; ++distant) {
+            uc_engine *uc;
+            const uint32_t head = distant ? Header : Code + 32;
+            const uint32_t jump = LEINT32(head - (Code + 8));
+            uint8_t entry[] = {0x83, 0xc0, 3, 0xe9, 0, 0, 0, 0};
+            uint8_t header[] = {0xff, 0xe3}; /* jmp ebx/rbx */
+            uint32_t other = First + 32;
+            uint32_t zero = 0;
+            int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+
+            memcpy(entry + 4, &jump, sizeof(jump));
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            OK(uc_mem_map(uc, Header, Page * 2, UC_PROT_ALL));
+            OK(uc_mem_write(uc, Code, entry, sizeof(entry)));
+            OK(uc_mem_write(uc, First, first, sizeof(first)));
+            OK(uc_mem_write(uc, other, second, sizeof(second)));
+            OK(uc_mem_write(uc, head, header, sizeof(header)));
+            set_indirect_target(uc, m, First);
+            OK(uc_reg_write(uc, UC_X86_REG_EDX, &other));
+            OK(uc_emu_start(uc, head, End, 0, 0));
+            for (unsigned i = 0; i < 24; ++i) {
+                if (i == 5 || i == 11) {
+                    header[1] = i == 5 ? 0xe2 : 0xe3;
+                    OK(uc_mem_write(uc, head, header, sizeof(header)));
+                }
+                if (i == 16) {
+                    OK(uc_ctl_remove_cache(uc, head, head + 1));
+                }
+                bool alternate = i == 4 || i == 13 || i == 21;
+                set_indirect_target(uc, m, alternate ? other : First);
+                OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+                OK(uc_emu_start(uc, Code, End, 0, 0));
+                TEST_CHECK(read_reg(uc, ip, m) == End);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                           (alternate || header[1] == 0xe2 ? 16 : 10));
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_emu_start(uc, Code, head, 0, 0));
+            TEST_CHECK(read_reg(uc, ip, m) == head);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 3);
+            OK(uc_emu_start(uc, Code, End, 0, 2));
+            TEST_CHECK(read_reg(uc, ip, m) == head);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 6);
+            if (distant) {
+                OK(uc_mem_protect(uc, Header, Page, UC_PROT_READ));
+                uc_assert_err(UC_ERR_FETCH_PROT,
+                              uc_emu_start(uc, Code, End, 0, 0));
+                TEST_CHECK(read_reg(uc, ip, m) == head);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 9);
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
+struct dispatch_probe {
+    unsigned hits;
+    unsigned redirect_at; /* Redirect on this hit when nonzero. */
+    bool wide;
+    bool once;            /* Delete the hook on its first hit. */
+    uint64_t redirect;
+    uc_hook handle;
+};
+
+static void dispatch_probe_hit(uc_engine *uc, uint64_t pc, uint32_t size,
+                               void *opaque)
+{
+    struct dispatch_probe *probe = opaque;
+    if (++probe->hits == probe->redirect_at) {
+        set_indirect_target(uc, probe->wide, probe->redirect);
+    }
+    if (probe->once) {
+        probe->once = false;
+        OK(uc_hook_del(uc, probe->handle));
+    }
+}
+
+static void put_le32(uint8_t *p, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i) {
+        p[i] = value >> (8 * i);
+    }
+}
+
+/* Four sites in a ring. Each adds its index plus one, selects the next
+ * site, decrements ECX and jumps to one shared JMP r32/r64. The last
+ * decrement selects EDX instead. ESI is reserved for a replaced
+ * dispatcher. The run starts at the dispatcher, which the first-pass
+ * interpreter does not execute, so every site is a translated block. */
+enum {
+    RingSites = 4, RingStride = 32, RingFirst = Data,
+    RingHeader = Data + Page, RingLauncher = RingHeader + 16,
+    RingTail = RingHeader + 0x100, RingEnd = RingHeader + 0x200,
+    RingLaps = 37, RingTimeout = 2000000
+};
+
+static uint32_t ring_site(unsigned i)
+{
+    return RingFirst + i % RingSites * RingStride;
+}
+
+static uint32_t ring_sum(unsigned hops)
+{
+    unsigned rest = hops % RingSites;
+    return hops / RingSites * 10 + rest * (rest + 1) / 2;
+}
+
+static void ring_start(uc_engine *uc, uint64_t begin, uint32_t last,
+                       uint64_t until, size_t count)
+{
+    uint32_t zero = 0, first = RingFirst, laps = RingLaps, flags = 2;
+    uint32_t tail = RingTail;
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+    OK(uc_reg_write(uc, UC_X86_REG_EBX, &first));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &laps));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &last));
+    OK(uc_reg_write(uc, UC_X86_REG_ESI, &tail));
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+    OK(uc_emu_start(uc, begin, until, RingTimeout, count));
+}
+
+static void check_ring(uc_engine *uc, bool wide, uint64_t pc, uint32_t eax)
+{
+    int ip = wide ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+    TEST_CHECK(read_reg(uc, ip, wide) == pc);
+    TEST_MSG("pc %#llx, expected %#llx",
+             (unsigned long long)read_reg(uc, ip, wide),
+             (unsigned long long)pc);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == eax);
+    TEST_MSG("eax %llu, expected %u",
+             (unsigned long long)read_reg(uc, UC_X86_REG_EAX, false), eax);
+}
+
+/* A source block that jumps to a shared JMP r32/r64 can learn the
+ * dispatcher's destination and skip the dispatcher block. The live
+ * register, an exit at the dispatcher or at a learned destination,
+ * observers installed cold or warm, a callback redirect, an exact budget
+ * and every rewrite of the dispatcher must still see the guest program. */
+static void test_dispatch_slot_ring(void)
+{
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned cold = 0; cold <= 1; ++cold) {
+            static uint8_t code[2 * Page];
+            struct dispatch_probe probe = {0};
+            uc_engine *uc;
+            uc_hook hook;
+
+            memset(code, 0xcc, sizeof(code));
+            code[RingHeader - Data] = 0xff; /* jmp ebx/rbx */
+            code[RingHeader - Data + 1] = 0xe3;
+            code[RingLauncher - Data] = 0xff;
+            code[RingLauncher - Data + 1] = 0xe3;
+            for (unsigned i = 0; i < RingSites; ++i) {
+                uint32_t site = ring_site(i);
+                uint8_t *p = code + (site - Data);
+                p[0] = 0x05; /* add eax, i + 1 */
+                put_le32(p + 1, i + 1);
+                p[5] = 0xbb; /* mov ebx, next */
+                put_le32(p + 6, ring_site(i + 1));
+                p[10] = 0xff; /* dec ecx */
+                p[11] = 0xc9;
+                p[12] = 0x0f; /* cmovz ebx, edx */
+                p[13] = 0x44;
+                p[14] = 0xda;
+                p[15] = 0xe9; /* jmp dispatcher */
+                put_le32(p + 16, RingHeader - (site + 20));
+            }
+            uint8_t *tail = code + (RingTail - Data);
+            tail[0] = 0x05; /* add eax, 1000 */
+            put_le32(tail + 1, 1000);
+            tail[5] = 0xe9; /* jmp end */
+            put_le32(tail + 6, RingEnd - (RingTail + 10));
+
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_ALL));
+            OK(uc_mem_write(uc, Data, code, sizeof(code)));
+            probe.wide = m != 0;
+
+            if (cold) {
+                /* Observe and redirect before anything is translated. */
+                probe.redirect_at = 5;
+                probe.redirect = RingTail;
+                OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, dispatch_probe_hit,
+                               &probe, RingHeader, RingHeader));
+                ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+                check_ring(uc, m, RingEnd, ring_sum(4) + 1000);
+                TEST_CHECK(probe.hits == 5);
+                OK(uc_hook_del(uc, hook));
+                probe.redirect_at = 0;
+            }
+            for (unsigned i = 0; i < 3; ++i) {
+                ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+                check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+            }
+            /* The last dispatch follows the live register elsewhere. */
+            ring_start(uc, RingHeader, RingTail, RingEnd, 0);
+            check_ring(uc, m, RingEnd, ring_sum(RingLaps) + 1000);
+
+            /* Stop at a learned destination, then at the skipped
+             * dispatcher, which lies beyond every source block. */
+            ring_start(uc, RingHeader, RingEnd, ring_site(2), 0);
+            check_ring(uc, m, ring_site(2), ring_sum(2));
+            ring_start(uc, RingLauncher, RingEnd, RingHeader, 0);
+            check_ring(uc, m, RingHeader, ring_sum(1));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == RingLaps - 1);
+
+            /* An exact budget: the first dispatch, three sites with their
+             * dispatches and two instructions of the fourth site. */
+            ring_start(uc, RingHeader, RingEnd, RingEnd, 1 + 6 * 3 + 2);
+            check_ring(uc, m, ring_site(3) + 10, ring_sum(4));
+            ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+
+            /* A list of exits leaves the previous run's single exit in
+             * place. The skipped dispatcher must still stop the run. */
+            uint64_t stops[] = {RingHeader};
+            OK(uc_ctl_exits_enable(uc));
+            OK(uc_ctl_set_exits(uc, stops, 1));
+            ring_start(uc, RingLauncher, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingHeader, ring_sum(1));
+            OK(uc_ctl_exits_disable(uc));
+            ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+
+            /* Warm observers on the dispatcher see every dispatch. */
+            const int kinds[] = {UC_HOOK_CODE, UC_HOOK_BLOCK};
+            for (unsigned k = 0; k < 2; ++k) {
+                probe.hits = 0;
+                OK(uc_hook_add(uc, &hook, kinds[k], dispatch_probe_hit,
+                               &probe, RingHeader, RingHeader));
+                ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+                check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+                TEST_CHECK(probe.hits == RingLaps + 1);
+                TEST_MSG("hook kind %d hits %u", kinds[k], probe.hits);
+                OK(uc_hook_del(uc, hook));
+                ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+                check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+            }
+            /* An observer that deletes itself enables guarded exits in the
+             * middle of a run. Each later run must still see its own exit
+             * at a learned destination and at the skipped dispatcher. */
+            probe.hits = 0;
+            probe.once = true;
+            OK(uc_hook_add(uc, &probe.handle, UC_HOOK_CODE,
+                           dispatch_probe_hit, &probe, RingHeader,
+                           RingHeader));
+            ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+            TEST_CHECK(probe.hits == 1);
+            ring_start(uc, RingHeader, RingEnd, ring_site(2), 0);
+            check_ring(uc, m, ring_site(2), ring_sum(2));
+            ring_start(uc, RingLauncher, RingEnd, RingHeader, 0);
+            check_ring(uc, m, RingHeader, ring_sum(1));
+
+            /* Dispatch through another register: no source may keep the
+             * slot it learned through EBX. */
+            static const uint8_t via_esi[] = {0xff, 0xe6};
+            OK(uc_mem_write(uc, RingHeader, via_esi, sizeof(via_esi)));
+            ring_start(uc, RingLauncher, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingEnd, ring_sum(1) + 1000);
+
+            /* A two-instruction dispatcher at the same address. */
+            static const uint8_t longer[] = {0x05, 0xf4, 0x01, 0x00, 0x00,
+                                             0xff, 0xe3};
+            OK(uc_mem_write(uc, RingHeader, longer, sizeof(longer)));
+            ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+            check_ring(uc, m, RingEnd,
+                       ring_sum(RingLaps) + 500 * (RingLaps + 1));
+
+            /* The original dispatcher is learned again. */
+            static const uint8_t direct[] = {0xff, 0xe3};
+            OK(uc_mem_write(uc, RingHeader, direct, sizeof(direct)));
+            for (unsigned i = 0; i < 2; ++i) {
+                ring_start(uc, RingHeader, RingEnd, RingEnd, 0);
+                check_ring(uc, m, RingEnd, ring_sum(RingLaps));
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* Sites on hundreds of pages evict the dispatcher's own TLB entry before
+ * most sources are translated. Those sources still learn the dispatcher
+ * from its block, so a rewrite must disarm them like any other source. */
+static void test_dispatch_slot_pages(void)
+{
+    enum {
+        Sites = 600, Stride = Page + 32, Base = 0x100000,
+        First = Base + 32, Launcher = Base + 16, End = First + Sites * Stride,
+        Tail = End - Page, Bytes = (End + 2 * Page - Base) & ~(Page - 1)
+    };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    uint8_t *code = malloc(Bytes);
+
+    TEST_ASSERT(code != NULL);
+    for (unsigned m = 0; m < 2; ++m) {
+        int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+        uint32_t zero = 0, flags = 2, tail = Tail, last = End;
+        uc_engine *uc;
+
+        memset(code, 0xcc, Bytes);
+        code[0] = 0xff; /* jmp ebx/rbx */
+        code[1] = 0xe3;
+        code[Launcher - Base] = 0xff;
+        code[Launcher - Base + 1] = 0xe3;
+        for (unsigned i = 0; i < Sites; ++i) {
+            uint32_t site = First + i * Stride;
+            uint8_t *p = code + (site - Base);
+            p[0] = 0x05; /* add eax, i + 1 */
+            put_le32(p + 1, i + 1);
+            p[5] = 0xbb; /* mov ebx, next */
+            put_le32(p + 6, First + (i + 1) % Sites * Stride);
+            p[10] = 0xff; /* dec ecx */
+            p[11] = 0xc9;
+            p[12] = 0x0f; /* cmovz ebx, edx */
+            p[13] = 0x44;
+            p[14] = 0xda;
+            p[15] = 0xe9; /* jmp dispatcher */
+            put_le32(p + 16, Base - (site + 20));
+        }
+        code[Tail - Base] = 0x05; /* add eax, 1000; jmp end */
+        put_le32(code + (Tail - Base) + 1, 1000);
+        code[Tail - Base + 5] = 0xe9;
+        put_le32(code + (Tail - Base) + 6, End - (Tail + 10));
+
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Base, Bytes, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Base, code, Bytes));
+        for (unsigned round = 0; round < 6; ++round) {
+            /* Rounds three and four dispatch through ESI instead. */
+            bool other = round == 3 || round == 4;
+            uint8_t jump[] = {0xff, other ? 0xe6 : 0xe3};
+            uint32_t first = First, laps = 2 * Sites + 5;
+            uint32_t rest = laps % Sites;
+            uint32_t sum = laps / Sites * (Sites * (Sites + 1) / 2) +
+                           rest * (rest + 1) / 2;
+            if (round == 3 || round == 5) {
+                OK(uc_mem_write(uc, Base, jump, sizeof(jump)));
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_EBX, &first));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &laps));
+            OK(uc_reg_write(uc, UC_X86_REG_EDX, &last));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &tail));
+            OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+            OK(uc_emu_start(uc, other ? Launcher : Base, End, RingTimeout, 0));
+            TEST_CHECK(read_reg(uc, ip, m) == End);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                       (other ? 1 + 1000 : sum));
+            TEST_MSG("mode %u round %u eax %llu", m, round,
+                     (unsigned long long)read_reg(uc, UC_X86_REG_EAX, false));
+        }
+        OK(uc_close(uc));
+    }
+    free(code);
+}
+
+/* A warm indirect exit must still use the live register, including
+ * when the low address bits match and when the first target is replaced. */
+static void test_indirect_targets(void)
+{
+    const uint8_t jump[] = {0x2e, 0xff, 0xe3}; /* jmp ebx/rbx */
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uint64_t base = Code + (m ? UINT64_C(1) << 32 : 0);
+        uint64_t targets[] = {base + 32, base + 64, base + Page + 32,
+                              m ? Code + 32 : Data + 32};
+        int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, base, 2 * Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, targets[3] - 32, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, base, jump, sizeof(jump)));
+        for (unsigned i = 0; i < 4; ++i) {
+            uint8_t code[] = {0x83, 0xc0, i + 1, 0xeb, 1, 0xcc};
+            OK(uc_mem_write(uc, targets[i], code, sizeof(code)));
+        }
+        for (unsigned i = 0; i < 32; ++i) {
+            unsigned slot = (i & 1) ? ((i >> 1) % 4) : 0;
+            uint64_t target = targets[slot];
+            uint32_t zero = 0;
+            if (i == 8) {
+                uint8_t addend = 7;
+                OK(uc_mem_write(uc, targets[0] + 2, &addend, 1));
+            }
+            if (i == 16) {
+                OK(uc_ctl_remove_cache(uc, targets[0], targets[0] + 5));
+            }
+            if (i == 24) {
+                OK(uc_ctl_flush_tb(uc));
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            set_indirect_target(uc, m, target);
+            OK(uc_emu_start(uc, base, target + 6, 0, 0));
+            TEST_CHECK(read_reg(uc, ip, m) == target + 6);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                       (i >= 8 && !slot ? 7 : slot + 1));
+        }
+
+        uint64_t target = targets[0];
+        set_indirect_target(uc, m, target);
+        OK(uc_emu_start(uc, base, target, 0, 0));
+        TEST_CHECK(read_reg(uc, ip, m) == target);
+        OK(uc_emu_start(uc, base, target + 6, 0, 1));
+        TEST_CHECK(read_reg(uc, ip, m) == target);
+        target = base + 2 * Page;
+        set_indirect_target(uc, m, target);
+        uc_assert_err(UC_ERR_FETCH_UNMAPPED,
+                      uc_emu_start(uc, base, base + Page, 0, 0));
+        TEST_CHECK(read_reg(uc, ip, m) == target);
+        OK(uc_close(uc));
+    }
+}
+
+static void indirect_block(uc_engine *uc, uint64_t pc, uint32_t size,
+                           void *opaque)
+{
+    unsigned *hits = opaque;
+    ++*hits;
+}
+
+static void test_forward_countdown(void)
+{
+    /* The two dword updates cancel in each complete pass. The original
+     * block ends at the first JNE. Neither exit is padding. */
+    const uint8_t code[] = {
+        0xff, 0xc0, 0xff, 0xc9, 0x75, 2,    0xeb, 8,
+        0xff, 0xc8, 0xff, 0xc9, 0x75, 0xf2, 0xeb, 0
+    };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_tb tb;
+        uc_hook hook;
+        unsigned hits = 0;
+        uint64_t start = Code + (m ? UINT64_C(1) << 34 : 0);
+        uint64_t end = start + sizeof(code);
+        int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+        uint32_t flags = 3, count = 4096, a = 13;
+        uint8_t inc = 0xc0;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, start, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        if (m) {
+            uint64_t high = UINT64_C(0xabcdef0000000000) | a;
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &high));
+        } else {
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, start, end, 0, 0));
+        TEST_CHECK(read_reg(uc, m ? UC_X86_REG_RAX : UC_X86_REG_EAX, m) == a);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 0x45);
+        OK(uc_ctl_request_cache(uc, start, &tb));
+        TEST_CHECK(tb.size == 6 && tb.icount == 3);
+
+        /* Only the second block changes. Its new effect must be seen
+         * through the first block, including an odd final trip. */
+        OK(uc_mem_write(uc, start + 9, &inc, 1));
+        count++;
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, start, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == a + count);
+        TEST_CHECK(read_reg(uc, ip, m) == end);
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, start, start + 10, 0, 0));
+        TEST_CHECK(read_reg(uc, ip, m) == start + 10);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == count - 1);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == a + count + 2);
+        OK(uc_emu_start(uc, start, end, 0, 4));
+        TEST_CHECK(read_reg(uc, ip, m) == start + 10);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == count - 2);
+
+        count = 19;
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, start, end, 0, 0));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, indirect_block, &hits,
+                       start + 8, start + 8));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+        OK(uc_emu_start(uc, start, end, 0, 0));
+        TEST_CHECK(hits == count / 2);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_countdown_sums(void)
+{
+    /* Two different accumulator updates consume successive values of
+     * RCX. INC RDX after SUB preserves its borrow, but changes the result. */
+    const uint8_t code[] = {
+        0x48, 0x01, 0xc8, 0x48, 0xff, 0xc9, 0x75, 2, 0xeb, 13,
+        0x48, 0x29, 0xca, 0x48, 0xff, 0xc2, 0x48, 0xff, 0xc9,
+        0x75, 0xeb, 0xeb, 0
+    };
+    const uint64_t trips[] = {1, 2, 3, 31, 512, 513, 32769, 65536};
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    for (unsigned i = 0; i < sizeof(trips) / sizeof(trips[0]); ++i) {
+        uint64_t n = trips[i], a = UINT64_MAX - i, d = i == 1 ? 0 : i;
+        unsigned carry = 0;
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &a));
+        OK(uc_reg_write(uc, UC_X86_REG_RDX, &d));
+        OK(uc_reg_write(uc, UC_X86_REG_RCX, &n));
+        for (uint64_t j = 0; j < n; ++j) {
+            if (j & 1) {
+                carry = d < n - j;
+                d = d - (n - j) + 1;
+            } else {
+                a += n - j;
+                carry = a < n - j;
+            }
+        }
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RAX, true) == a);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == d);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                   (0x44 | carry));
+    }
+    OK(uc_close(uc));
+}
+
+static void test_forward_countdown_fault(void)
+{
+    const uint8_t code[] = {
+        0x83, 0xc0, 3, 0x83, 0xe9, 1, 0x75, 1, 0xcc,
+        0x83, 0xe8, 2, 0x83, 0xe9, 1, 0x75, 1, 0xcc,
+        0x8b, 0x06 /* mov eax,[rsi] */
+    };
+    uc_engine *uc;
+    uint32_t n = 7, ptr = Data;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_ESI, &ptr));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+    uc_assert_err(UC_ERR_READ_UNMAPPED,
+                  uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 18);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n - 2);
+    TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) == 4);
+    OK(uc_close(uc));
+}
+
+static void test_indirect_register_loop(void)
+{
+    const uint8_t loop[] = {
+        0xbb, Code & 0xff, Code >> 8, 0, 0, /* mov ebx, Code */
+        0xff, 0xc0,                         /* inc eax */
+        0xff, 0xc9,                         /* dec ecx */
+        0x0f, 0x44, 0xda,                   /* cmovz ebx, edx */
+        0xff, 0xe3                          /* jmp ebx/rbx */
+    };
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_hook hook;
+        unsigned hits = 0;
+        int ip = m ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+        uint32_t end = Code + sizeof(loop), flags = 3, zero = 0, n = 33;
+        uint32_t bad = Data;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, loop, sizeof(loop)));
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &end));
+        for (unsigned i = 0; i < 2; ++i) {
+            OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+            OK(uc_emu_start(uc, Code, end, 0, 0));
+            TEST_CHECK(read_reg(uc, ip, m) == end);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == n);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == end);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+            TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                       0x45);
+        }
+
+        /* The exit changes on the last iteration. The body must commit
+         * once even if fetching the new target fails. */
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &bad));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        uc_assert_err(UC_ERR_FETCH_UNMAPPED,
+                      uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(read_reg(uc, ip, m) == bad);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 2 * n);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &end));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_emu_start(uc, Code, end, 0, 7));
+        TEST_CHECK(read_reg(uc, ip, m) == Code + 7);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 2 * n + 2);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n - 1);
+        OK(uc_emu_start(uc, Code, Code + 9, 0, 0));
+        TEST_CHECK(read_reg(uc, ip, m) == Code + 9);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == n - 2);
+
+        OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, indirect_block, &hits, 1, 0));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &n));
+        OK(uc_emu_start(uc, Code, end, 0, 0));
+        TEST_CHECK(hits == n);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 3 * n + 3);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_indirect_long_register_block(void)
+{
+    /* DEC R8, jump over padding, then enough MOVABS instructions to
+     * require long conditional branches in a guarded translation. */
+    uint8_t code[320] = {0x49, 0xff, 0xc8, 0xeb, 3};
+    const uint8_t tail[] = {
+        0x49, 0xff, 0xcd,                           /* dec r13 */
+        0x49, 0xbd, 4, 3, 2, 1, 4, 3, 2, 1,         /* movabs r13, ... */
+        0x4f, 0x8d, 0x4c, 0x7d, 5,                  /* lea r9,[r13+2*r15+5] */
+        0x41, 0xff, 0xe4                            /* jmp r12 */
+    };
+    const uint64_t value = UINT64_C(0x0102030401020304);
+    size_t n = 8;
+    uint64_t target = Code + sizeof(code) - 2;
+    uint32_t flags = 3;
+    uc_engine *uc;
+    for (unsigned i = 0; i < 21; ++i) {
+        code[n++] = 0x49;
+        code[n++] = 0xbf; /* movabs r15, ... */
+        code[n++] = i;
+        n += 6;
+        code[n++] = 1;
+    }
+    memcpy(code + n, tail, sizeof(tail));
+    code[sizeof(code) - 2] = 0xeb;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_R12, &target));
+    for (unsigned i = 0; i < 8; ++i) {
+        uint64_t count = 1 + (i & 1);
+        OK(uc_reg_write(uc, UC_X86_REG_R13, &count));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_emu_start(uc, Code, target + 2, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_R13, true) == value);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_R9, true) ==
+                   value + UINT64_C(0x020000000000002d));
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                   (count == 1 ? 0x45 : 1));
+    }
+    OK(uc_close(uc));
+}
+
+static void test_indirect_call_operand(void)
+{
+    /* call [rdi] / int3. Change the pointer, then revoke access to it.
+     * A linked call still has to fetch the pointer before pushing. */
+    const uint8_t call[] = {0xff, 0x17, 0xcc};
+    uint8_t add[] = {0x83, 0xc0, 1, 0xc3};
+    uint64_t operand = Data, top = Data + 2 * Page;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, call, sizeof(call)));
+    OK(uc_mem_write(uc, Code + 32, add, sizeof(add)));
+    add[2] = 2;
+    OK(uc_mem_write(uc, Code + 64, add, sizeof(add)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &operand));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &top));
+    for (unsigned i = 0; i < 8; ++i) {
+        uint8_t target[8] = {i & 1 ? 64 : 32, Code >> 8};
+        uint8_t word[8] = {0};
+        OK(uc_mem_write(uc, operand, target, sizeof(target)));
+        OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) ==
+                   i + 1 + (i + 1) / 2);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RSP, true) == top);
+        OK(uc_mem_read(uc, top - 8, word, sizeof(word)));
+        TEST_CHECK(word[0] == 2 && word[1] == Code >> 8);
+    }
+    OK(uc_mem_protect(uc, Data, Page, UC_PROT_NONE));
+    uc_assert_err(UC_ERR_READ_PROT, uc_emu_start(uc, Code, Code + 2, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RSP, true) == top);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code);
+    OK(uc_close(uc));
+}
+
+/* Pass both values of carry across two block boundaries with INC and
+ * DEC. ADC must see the original carry and SBB must see ADC's carry. */
+static void test_indirect_live_source(void)
+{
+    /* Double a register, subtract an operand or clear carry with AND.
+     * DEC replaces every arithmetic flag except CF. Both results are
+     * then overwritten without changing the flags. */
+    const uint8_t binary[][3] = {
+        {0x01, 0xc0}, {0x29, 0xf0}, {0x83, 0xe0, 0x7f},
+    };
+    const uint8_t tail[] = {
+        0xff, 0xc9,                   /* dec ecx */
+        0x0f, 0x44, 0xd6,             /* cmovz edx,esi */
+        0xb8, 9, 0, 0, 0,             /* mov eax,9 */
+        0x89, 0xc1,                   /* mov ecx,eax */
+        0xff, 0xe3                    /* jmp ebx/rbx */
+    };
+    const uint8_t done[] = {0xeb, 0};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    uint32_t target = Code + 64, operand = 7;
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, target, done, sizeof(done)));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &target));
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &operand));
+        for (unsigned op = 0; op < 3; ++op) {
+            unsigned n = op == 2 ? 3 : 2;
+            OK(uc_mem_write(uc, Code, binary[op], n));
+            OK(uc_mem_write(uc, Code + n, tail, sizeof(tail)));
+            for (unsigned i = 0; i < 16; ++i) {
+                uint32_t a = (i & 1) ? UINT32_MAX : 1;
+                uint32_t c = (i & 2) ? 1 : 2, d = 0;
+                bool carry = op == 0 ? (a >> 31) : op == 1 && a < operand;
+                OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+                OK(uc_reg_write(uc, UC_X86_REG_ECX, &c));
+                OK(uc_reg_write(uc, UC_X86_REG_EDX, &d));
+                OK(uc_emu_start(uc, Code, target + sizeof(done), 0, 0));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 9);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 9);
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EDX, false) ==
+                           (c == 1 ? operand : 0));
+                TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 0x8d5) ==
+                           ((c == 1 ? 0x44 : 0) | carry));
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
+static void test_indirect_carry(void)
+{
+    const uint8_t inc[] = {0xff, 0xc7, 0xff, 0xc9, 0xff, 0xe2};
+    const uint8_t use[] = {0xff, 0xce, 0x11, 0xf8, 0x19, 0xf6, 0xeb, 1, 0xcc};
+    const uint32_t seeds[] = {0, 1, 0x7fffffff, 0xfffffffe, UINT32_MAX};
+    uc_engine *uc;
+    uint32_t bx = Code + 32, dx = Code + 64;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, bx, inc, sizeof(inc)));
+    OK(uc_mem_write(uc, dx, use, sizeof(use)));
+    OK(uc_reg_write(uc, UC_X86_REG_EBX, &bx));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &dx));
+    for (unsigned sub = 0; sub < 2; ++sub) {
+        uint8_t first[] = {0x83, sub ? 0xe8 : 0xc0, 1, 0xff, 0xe3};
+        OK(uc_mem_write(uc, Code, first, sizeof(first)));
+        for (unsigned i = 0; i < sizeof(seeds) / sizeof(seeds[0]); ++i) {
+            uint32_t a = seeds[i], b = i + 4;
+            uint64_t sum = sub ? a - 1u : a + 1u;
+            sum += b + 1 + (sub ? a == 0 : a == UINT32_MAX);
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &a));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &b));
+            OK(uc_emu_start(uc, Code, dx + sizeof(use), 0, 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == (uint32_t)sum);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ESI, false) ==
+                       (sum >> 32 ? UINT32_MAX : 0));
+        }
+    }
+    OK(uc_close(uc));
+}
+
+static void test_return_targets(void)
+{
+    /* Two callers share the same RET but resume at different instructions. */
+    const uint8_t code[] = {0xe8, 11,   0,    0,    0,   0xe8, 6,
+                            0,    0,    0,    0xeb, 7,   0xcc, 0xcc,
+                            0xcc, 0xcc, 0xff, 0xc0, 0xc3};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uint32_t top = Data + Page;
+        uint64_t end = Code + sizeof(code);
+        OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &top));
+        for (unsigned i = 0; i < 3; ++i) {
+            OK(uc_emu_start(uc, Code, end, 0, 0));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 2 * (i + 1));
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == end);
+        }
+        OK(uc_emu_start(uc, Code, Code + 5, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 7);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 5);
+        OK(uc_emu_start(uc, Code, end, 0, 3));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 8);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 5);
+        /* Replace the return word, then check an inaccessible stack.
+         * Neither may reuse a cached caller without reading the stack. */
+        uint32_t sp = top - (m ? 8 : 4);
+        uint8_t target[8] = {0, 0x70};
+        OK(uc_mem_write(uc, sp, target, m ? 8 : 4));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &sp));
+        uc_assert_err(UC_ERR_FETCH_UNMAPPED,
+                      uc_emu_start(uc, Code + 16, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == 0x7000);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top);
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, Code + 16, end, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EIP, false) == Code + 18);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_ESP, false) == top);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_fallback(void)
+{
+    /* mov eax,-1 / add eax,1 / adc ebx,0 / mov [rdi],ebx /
+     * mov ecx,[rdi] / ud2. ADC consumes carry on entry to the translator. */
+    const uint8_t code[] = {0xb8, 0xff, 0xff, 0xff, 0xff, 0x83, 0xc0, 1,   0x83,
+                            0xd3, 0,    0x89, 0x1f, 0x8b, 0x0f, 0x0f, 0x0b};
+    uc_engine *uc;
+    uint64_t ptr = Data;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+    OK(uc_emu_start(uc, Code, 0, 0, 5));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 1);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 15);
+    uc_assert_err(UC_ERR_INSN_INVALID, uc_emu_start(uc, Code, 0, 0, 6));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 15);
+    OK(uc_close(uc));
+}
+
+static void test_fetch_boundaries(void)
+{
+    const uint8_t code[] = {0xff, 0xc0, 0x48, 0xb9, 1, 2, 3, 4, 5, 6, 7, 8};
+    uint64_t start = Code + Page - 5;
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_EXEC));
+    OK(uc_mem_map(uc, Code + Page, Page, UC_PROT_READ));
+    OK(uc_mem_write(uc, start, code, sizeof(code)));
+    OK(uc_emu_start(uc, start, 0, 0, 1));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == start + 2);
+    uc_assert_err(UC_ERR_FETCH_PROT, uc_emu_start(uc, start, 0, 0, 2));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 2);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == start + 2);
+    OK(uc_mem_protect(uc, Code + Page, Page, UC_PROT_EXEC));
+    OK(uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) ==
+               UINT64_C(0x0807060504030201));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 3);
+    OK(uc_close(uc));
+}
+
+/* Compare the full callback sequence with an engine forced through TCG.
+ * Include callbacks that edit registers, redirect PC or stop an access. */
+enum trace_action {
+    TraceRun, TraceMutate, TraceRedirect, TraceStop, TraceStopLoad,
+    TraceStopStore, TraceFaultLoad, TraceFaultStore, TraceSplit,
+    TraceChangeLoadReg, TraceChangeStoreReg, TraceStopRmw, TraceCount
+};
+
+struct trace_event {
+    uint32_t pc, address, size, kind, value, a, d, flags;
+};
+
+struct trace_log {
+    enum trace_action action;
+    unsigned count;
+    struct trace_event events[24];
+    uint32_t word;
+};
+
+static void record_event(uc_engine *uc, struct trace_log *log, uint64_t addr,
+                         unsigned size, unsigned kind, uint32_t value)
+{
+    TEST_ASSERT(log->count < sizeof(log->events) / sizeof(log->events[0]));
+    struct trace_event *e = &log->events[log->count++];
+    e->pc = read_reg(uc, UC_X86_REG_EIP, false);
+    e->address = addr;
+    e->size = size;
+    e->kind = kind;
+    e->value = value;
+    e->a = read_reg(uc, UC_X86_REG_EAX, false);
+    e->d = read_reg(uc, UC_X86_REG_EDX, false);
+    e->flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+}
+
+static void record_insn(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
+{
+    struct trace_log *log = opaque;
+    record_event(uc, log, pc, size, 0, 0);
+    if (pc == Code + 5) {
+        if (log->action == TraceMutate) {
+            uint32_t value = 0x7fffffff;
+            OK(uc_reg_write(uc, UC_X86_REG_EDX, &value));
+        } else if (log->action == TraceRedirect) {
+            uint32_t next = Code + 9;
+            OK(uc_reg_write(uc, UC_X86_REG_EIP, &next));
+        } else if (log->action == TraceStop) {
+            OK(uc_emu_stop(uc));
+        }
+    }
+}
+
+static void record_access(uc_engine *uc, uc_mem_type type, uint64_t addr,
+                          int size, int64_t value, void *opaque)
+{
+    struct trace_log *log = opaque;
+    record_event(uc, log, addr, size, type, value);
+    uint32_t pc = log->events[log->count - 1].pc;
+    if ((type == UC_MEM_READ && log->action == TraceStopLoad) ||
+        (type == UC_MEM_WRITE && log->action == TraceStopStore) ||
+        (type == UC_MEM_READ && pc == Code + 7 &&
+         log->action == TraceStopRmw)) {
+        OK(uc_emu_stop(uc));
+    }
+    if (type == UC_MEM_READ &&
+        ((pc == Code + 3 && log->action == TraceChangeLoadReg) ||
+         (pc == Code + 7 && log->action == TraceChangeStoreReg))) {
+        uint32_t value = 0x7654abcd;
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &value));
+        if (pc == Code + 7) {
+            uint32_t moved = Data + 32;
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &moved));
+        }
+    }
+}
+
+static void run_observed(uc_mode mode, struct trace_log *log, bool force_tcg,
+                         unsigned arithmetic, size_t count)
+{
+    bool step = count == 1;
+    /* ADD EDX,1 / MOV EAX,[EDI] / ADD EAX,EDX / MOV [EDI],EAX /
+     * ROL EAX,1 / ADC EDX,0. ADC forces a transition back to TCG. */
+    uint8_t bytes[] = {0x83, 0xc2, 1, 0x8b, 7, 1, 0xd0, 0x89,
+                       7, 0xd1, 0xc0, 0x83, 0xd2, 0};
+    if (arithmetic) {
+        /* Preserve the offsets, replacing MOV with the register and
+         * memory destination forms of the same binary operation. */
+        bytes[3] = arithmetic | 2;
+        bytes[7] = arithmetic;
+    }
+    uint32_t ptr = log->action == TraceSplit ? Data + Page - 1 : Data;
+    uint32_t d = UINT32_MAX, word = LEINT32(0x80000015);
+    uc_err expected = log->action == TraceFaultLoad ? UC_ERR_READ_PROT :
+                      log->action == TraceFaultStore ? UC_ERR_WRITE_PROT :
+                                                       UC_ERR_OK;
+    uc_engine *uc;
+    uc_hook h;
+    OK(uc_open(UC_ARCH_X86, mode, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Code, bytes, sizeof(bytes)));
+    OK(uc_mem_write(uc, ptr, &word, sizeof(word)));
+    if (expected != UC_ERR_OK) {
+        OK(uc_mem_protect(uc, Data, Page, log->action == TraceFaultLoad ?
+                          UC_PROT_WRITE : UC_PROT_READ));
+    }
+    OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &d));
+    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, record_insn, log, 1, 0));
+    OK(uc_hook_add(uc, &h, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE |
+                   UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE_AFTER,
+                   record_access, log, 1, 0));
+    if (force_tcg) {
+        if (step) {
+            /* An empty explicit exit list forces the normal one-instruction
+             * translator path without adding observable events. */
+            OK(uc_ctl_exits_enable(uc));
+        } else {
+            OK(uc_hook_add(uc, &h, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
+                           Data));
+        }
+    }
+    if (step) {
+        uint64_t pc = Code;
+        uc_err err = UC_ERR_OK;
+        while (pc < Code + sizeof(bytes)) {
+            err = uc_emu_start(uc, pc, 0, 0, 1);
+            uint64_t next = read_reg(uc, UC_X86_REG_EIP, false);
+            if (err || next == pc) {
+                break;
+            }
+            TEST_ASSERT(next > pc);
+            pc = next;
+        }
+        uc_assert_err(expected, err);
+    } else {
+        uc_assert_err(expected,
+                      uc_emu_start(uc, Code, Code + sizeof(bytes), 0, count));
+    }
+    record_event(uc, log, 0, 0, 0, 0);
+    OK(uc_mem_read(uc, ptr, &log->word, sizeof(log->word)));
+    OK(uc_close(uc));
+}
+
+static void test_observed_fetch(void)
+{
+    /* The second instruction needs bytes from both pages. */
+    const uint8_t code[] = {0xff, 0xc0, 0x48, 0xb9, 1, 2, 3, 4, 5, 6, 7, 8};
+    uint64_t start = Code + Page - 5;
+    struct trace_log log = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_EXEC));
+    OK(uc_mem_map(uc, Code + Page, Page, UC_PROT_READ));
+    OK(uc_mem_write(uc, start, code, sizeof(code)));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, record_insn, &log, 1, 0));
+    uc_assert_err(UC_ERR_FETCH_PROT,
+                  uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+    TEST_CHECK(log.count == 1 && log.events[0].pc == start);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 0);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == start + 2);
+    OK(uc_mem_protect(uc, Code + Page, Page, UC_PROT_EXEC));
+    OK(uc_emu_start(uc, start + 2, start + sizeof(code), 0, 0));
+    TEST_CHECK(log.count == 2 && log.events[1].pc == start + 2);
+    TEST_CHECK(log.events[1].size == 10);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) ==
+               UINT64_C(0x0807060504030201));
+    OK(uc_close(uc));
+}
+
+static void test_observed_forward_branches(void)
+{
+    /* XOR EAX,EAX / JNZ / JZ over UD2 / INC EAX / near JZ /
+     * JMP over UD2 / INC EBX. The near JZ crosses the page boundary. */
+    const uint8_t code[] = {0x31, 0xc0, 0x75, 4, 0x74, 2, 0x0f, 0x0b,
+                            0xff, 0xc0, 0x0f, 0x84, 2, 0, 0, 0, 0xeb, 2,
+                            0x0f, 0x0b, 0xff, 0xc3};
+    const uint8_t offsets[] = {0, 2, 4, 8, 10, 16, 20};
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    uint64_t start = Code + Page - 12;
+    for (unsigned i = 0; i < 2; ++i) {
+        struct trace_log log = {0};
+        uc_engine *uc;
+        uc_hook hook;
+        OK(uc_open(UC_ARCH_X86, modes[i], &uc));
+        OK(uc_mem_map(uc, Code, 2 * Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, record_insn, &log, 1, 0));
+        OK(uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+        TEST_CHECK(log.count == sizeof(offsets));
+        for (unsigned j = 0; j < sizeof(offsets); ++j) {
+            TEST_CHECK(log.events[j].address == start + offsets[j]);
+            TEST_CHECK(log.events[j].pc == start + offsets[j]);
+            TEST_CHECK(log.events[j].size == (j == 4 ? 6 : 2));
+        }
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 1);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == 1);
+        OK(uc_close(uc));
+    }
+}
+
+static void compare_observed_prefix(unsigned arithmetic, size_t count)
+{
+    const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned a = 0; a < TraceCount; ++a) {
+            struct trace_log log[2] = {{0}};
+            log[0].action = log[1].action = a;
+            run_observed(modes[m], &log[0], false, arithmetic, count);
+            run_observed(modes[m], &log[1], true, arithmetic,
+                         count == 1 ? 1 : 0);
+            TEST_CHECK(log[0].count == log[1].count);
+            TEST_MSG("mode=%d op=%x action=%u", modes[m], arithmetic, a);
+            TEST_CHECK(log[0].word == log[1].word);
+            for (unsigned i = 0; i < log[0].count; ++i) {
+                struct trace_event *x = &log[0].events[i];
+                struct trace_event *y = &log[1].events[i];
+                TEST_CHECK(!memcmp(x, y, sizeof(*x)));
+                TEST_MSG("mode=%d op=%x action=%u event=%u pc=%x/%x "
+                         "flags=%x/%x eax=%x/%x value=%x/%x",
+                         modes[m], arithmetic, a, i, x->pc, y->pc,
+                         x->flags, y->flags, x->a, y->a, x->value, y->value);
+            }
+        }
+    }
+}
+
+static void test_observed_prefix(void)
+{
+    compare_observed_prefix(0, 0);
+}
+
+static void test_observed_arithmetic(void)
+{
+    const unsigned binary[] = {1, 9, 0x21, 0x29, 0x31};
+    for (unsigned i = 0; i < sizeof(binary) / sizeof(binary[0]); ++i) {
+        compare_observed_prefix(binary[i], 0);
+    }
+}
+
+static void test_observed_steps(void)
+{
+    const unsigned binary[] = {0, 1, 9, 0x21, 0x29, 0x31};
+    for (unsigned i = 0; i < sizeof(binary) / sizeof(binary[0]); ++i) {
+        compare_observed_prefix(binary[i], 1);
+    }
+}
+
+static void test_observed_budget(void)
+{
+    /* Compare the exact six-instruction budget against the ordinary
+     * exit address, including all fault and stop points in the trace. */
+    const unsigned binary[] = {0, 1, 9, 0x21, 0x29, 0x31};
+    for (unsigned i = 0; i < sizeof(binary) / sizeof(binary[0]); ++i) {
+        compare_observed_prefix(binary[i], 6);
+    }
+}
+
+TEST_LIST = {{"observed_prefix", test_observed_prefix},
+             {"observed_budget", test_observed_budget},
+             {"observed_steps", test_observed_steps},
+             {"observed_arithmetic", test_observed_arithmetic},
+             {"observed_fetch", test_observed_fetch},
+             {"observed_forward_branches", test_observed_forward_branches},
+             {"traced_matrix", test_traced_matrix},
+             {"virtual_steps", test_virtual_steps},
+             {"bswap", test_bswap},
+             {"scalar32", test_scalar32},
+             {"scalar64", test_scalar64},
+             {"loops32", test_loops32},
+             {"loops64", test_loops64},
+             {"ascending_loops", test_ascending_loops},
+             {"descending_bounds", test_descending_bounds},
+             {"conditional_carry", test_conditional_carry},
+             {"conditional_output", test_conditional_output},
+             {"rotated_loop", test_rotated_loop},
+             {"biased_loop", test_biased_loop},
+             {"byte_table", test_byte_table},
+             {"strided_loops", test_strided_loops},
+             {"ascending_fault", test_ascending_fault},
+             {"ascending_stops", test_ascending_stops},
+             {"loop_stops", test_loop_stops},
+             {"hot_short", test_hot_short},
+             {"short_limits", test_short_limits},
+             {"dword_load", test_dword_load},
+             {"memory_alu", test_memory_alu},
+             {"counted_ram", test_counted_ram},
+             {"memory_alu_permissions", test_memory_alu_permissions},
+             {"loop_memory_guards", test_loop_memory_guards},
+             {"indexed_loop", test_indexed_loop},
+             {"moving_base", test_moving_base},
+             {"dependent_loads", test_dependent_loads},
+             {"scaled_address_wrap", test_scaled_address_wrap},
+             {"narrow_loads", test_narrow_loads},
+             {"multiply_flags", test_multiply_flags},
+             {"packed_loops", test_packed_loops},
+             {"packed_products", test_packed_products},
+             {"leaf_call_loops", test_leaf_call_loops},
+             {"leaf_call_guards", test_leaf_call_guards},
+             {"indirect_targets", test_indirect_targets},
+             {"indirect_paging", test_indirect_paging},
+             {"indirect_cross_page", test_indirect_cross_page},
+             {"indirect_dispatch", test_indirect_dispatch},
+             {"dispatch_slot_ring", test_dispatch_slot_ring},
+             {"dispatch_slot_pages", test_dispatch_slot_pages},
+             {"forward_countdown", test_forward_countdown},
+             {"forward_countdown_fault", test_forward_countdown_fault},
+             {"countdown_sums", test_countdown_sums},
+             {"indirect_register_loop", test_indirect_register_loop},
+             {"indirect_long_register_block", test_indirect_long_register_block},
+             {"indirect_call_operand", test_indirect_call_operand},
+             {"indirect_carry", test_indirect_carry},
+             {"indirect_live_source", test_indirect_live_source},
+             {"return_targets", test_return_targets},
+             {"loop_cmov", test_loop_cmov},
+             {"conditional_loop", test_conditional_loop},
+             {"condition_steps", test_condition_steps},
+             {"lazy_zero", test_lazy_zero},
+             {"extended_index", test_extended_index},
+             {"preserve_arithmetic_flags", test_preserve_arithmetic_flags},
+             {"rotate_through_carry", test_rotate_through_carry},
+             {"stepping_permissions", test_stepping_permissions},
+             {"step_code_changes", test_step_code_changes},
+             {"resident_programs", test_resident_programs},
+             {"resident_sites", test_resident_sites},
+             {"resident_flags", test_resident_flags},
+             {"resident_ram", test_resident_ram},
+             {"gpr_views", test_gpr_views},
+             {"vector_views", test_vector_views},
+             {"packed_controls", test_packed_controls},
+             {"fp_views", test_fp_views},
+             {"batch_order", test_batch_order},
+             {"register_batches", test_register_batches},
+             {"pc_widths", test_pc_widths},
+             {"fallback", test_fallback},
+             {"fetch_boundaries", test_fetch_boundaries},
+             {NULL, NULL}};

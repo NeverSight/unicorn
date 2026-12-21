@@ -1,5 +1,6 @@
 /*
  * Generic intermediate code generation.
+ * Modified by NeverD contributors, 2026-12-19: trace invalidation at mutation.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -73,7 +74,10 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
      * Only hook this block if it is not broken from previous translation due to
      * full translation cache
      */
-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc)) {
+    /* The x86 budget helper must reject an oversized block before a
+     * callback can see it. It delivers the accepted block itself. */
+    if (!(tb_cflags(tb) & CF_UC_COUNT) &&
+        HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc)) {
         ops->pc_sync(db, cpu);
         prev_op = tcg_last_op(tcg_ctx);
         block_hook = true;
@@ -147,8 +151,6 @@ _end_loop:
     /* The disas_log hook may use these values rather than recompute.  */
     db->tb->size = db->pc_next - db->pc_first;
     db->tb->icount = db->num_insns;
-
-    hooked_regions_check(uc, db->tb->pc, db->tb->size);
 
     if (block_hook) {
         TCGOp *tcg_op;

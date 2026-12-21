@@ -25,6 +25,8 @@
 #ifndef I386_TCG_TARGET_H
 #define I386_TCG_TARGET_H
 
+/* Only host capabilities, never an engine's state, select constraints. */
+#define TCG_TARGET_SHARED_CONSTRAINTS
 #define TCG_TARGET_INSN_UNIT_SIZE  1
 #define TCG_TARGET_TLB_DISPLACEMENT_BITS 31
 

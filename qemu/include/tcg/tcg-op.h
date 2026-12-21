@@ -2,6 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: bounded opcode observers.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -71,8 +72,15 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
     tcg_temp_free_i32(tcg_ctx, tsize);
 }
 
-static inline void gen_uc_traceopcode(TCGContext *tcg_ctx, void* hook, TCGv_i64 arg1, TCGv_i64 arg2, uint32_t size, void *uc, uint64_t pc)
+static inline void gen_uc_traceopcode(TCGContext *tcg_ctx, struct hook *hook,
+                                      TCGv_i64 arg1, TCGv_i64 arg2,
+                                      uint32_t size, void *uc, uint64_t pc)
 {
+    /* The outer range test can match a different observer. Do not retain
+     * a hook pointer in any block outside its invalidation range. */
+    if (!HOOK_BOUND_CHECK(hook, pc)) {
+        return;
+    }
     TCGv_ptr thook = tcg_const_ptr(tcg_ctx, hook);
     TCGv_ptr tuc = tcg_const_ptr(tcg_ctx, uc);
     TCGv_i64 tpc = tcg_const_i64(tcg_ctx, pc);

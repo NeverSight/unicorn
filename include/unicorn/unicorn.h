@@ -1,5 +1,6 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015-2017 */
+/* Modified by NeverD contributors, 2026-12-19: unsigned control fields. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -536,7 +537,7 @@ typedef enum uc_query_type {
 #define UC_CTL_IO_READ_WRITE (UC_CTL_IO_WRITE | UC_CTL_IO_READ)
 
 #define UC_CTL(type, nr, rw)                                                   \
-    (uc_control_type)((type) | ((nr) << 26) | ((rw) << 30))
+    (uc_control_type)((type) | ((uint32_t)(nr) << 26) | ((uint32_t)(rw) << 30))
 #define UC_CTL_NONE(type, nr) UC_CTL(type, nr, UC_CTL_IO_NONE)
 #define UC_CTL_READ(type, nr) UC_CTL(type, nr, UC_CTL_IO_READ)
 #define UC_CTL_WRITE(type, nr) UC_CTL(type, nr, UC_CTL_IO_WRITE)

@@ -2,6 +2,7 @@
  *  Translated block handling
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-19: cached callback state.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -20,13 +21,44 @@
 #define TRANSLATE_ALL_H
 
 #include "exec/exec-all.h"
+#include "tcg/tcg.h"
 
+/* Keep two adjacent entries per set. A load and a store in a tight loop
+ * can have identical hashes after a small change to generated code. */
+static inline TCGRestoreEntry *restore_set(TCGContext *s, uintptr_t pc)
+{
+    QEMU_BUILD_BUG_ON(TCG_RESTORE_CACHE_SIZE < 2 ||
+                      (TCG_RESTORE_CACHE_SIZE & (TCG_RESTORE_CACHE_SIZE - 1)));
+    return &s->restore_cache[((pc >> 2) ^ (pc >> 8)) &
+                             (TCG_RESTORE_CACHE_SIZE - 2)];
+}
+
+/* Only memory and instruction observers can reuse a decoded boundary.
+ * Faults and restarts always need the exact instruction index. */
+static inline bool restore_cached_opc(TCGContext *s, CPUArchState *env,
+                                      uintptr_t pc)
+{
+    const TCGRestoreEntry *entry = restore_set(s, pc);
+    if (entry->host_pc != pc) {
+        ++entry;
+    }
+    if (entry->host_pc != pc || !entry->tb ||
+        (tb_cflags(entry->tb) & CF_INVALID)) {
+        return false;
+    }
+    restore_state_to_opc(env, entry->tb, entry->data);
+    return true;
+}
 
 /* translate-all.c */
+#ifdef TARGET_I386
+void x86_refund_redirect(CPUState *cpu, uintptr_t host_pc);
+#endif
 struct page_collection *page_collection_lock(struct uc_struct *uc, tb_page_addr_t start,
                                              tb_page_addr_t end);
 void page_collection_unlock(struct page_collection *set);
-void tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
+/* False only if the page has no translated code to protect. */
+bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
                                   tb_page_addr_t start, int len,
                                   uintptr_t retaddr);
 void tb_invalidate_phys_page_range(struct uc_struct *uc, tb_page_addr_t start, tb_page_addr_t end);

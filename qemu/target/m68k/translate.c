@@ -17,6 +17,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -6452,7 +6453,7 @@ static double floatx80_to_double(CPUM68KState *env, uint16_t high, uint64_t low)
 #endif
 
 void restore_state_to_opc(CPUM68KState *env, TranslationBlock *tb,
-                          target_ulong *data)
+                          const target_ulong *data)
 {
     int cc_op = data[1];
     env->pc = data[0];

@@ -229,6 +229,125 @@ static void test_mem_protect_map_ptr(void)
     free(data1);
 }
 
+/* Repeatedly divide an allocation, then release its first and last
+ * pieces before the remaining ranges. The guest interval may end at
+ * 2^64, and an externally supplied buffer may be unaligned. */
+static void split_ram_ranges(uint64_t base, bool external)
+{
+    enum { Page = 4096, Pages = 17, Size = Pages * Page };
+    uint8_t *raw = calloc(1, Size + 2);
+    uint8_t value;
+    uc_engine *uc;
+    uc_context *snapshot;
+    uc_mem_region *regions;
+    uint32_t count;
+
+    TEST_ASSERT(raw != NULL);
+    raw[0] = raw[Size + 1] = 0x5a;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    if (external) {
+        OK(uc_mem_map_ptr(uc, base, Size, UC_PROT_ALL, raw + 1));
+    } else {
+        OK(uc_mem_map(uc, base, Size, UC_PROT_ALL));
+    }
+    for (unsigned i = 0; i < Pages; ++i) {
+        value = i + 1;
+        OK(uc_mem_write(uc, base + i * Page, &value, 1));
+    }
+    OK(uc_mem_protect(uc, base + 5 * Page, 8 * Page, UC_PROT_READ));
+    OK(uc_mem_protect(uc, base + 6 * Page, 2 * Page, UC_PROT_NONE));
+    OK(uc_mem_unmap(uc, base + 9 * Page, 2 * Page));
+    OK(uc_mem_unmap(uc, base, Page));
+    OK(uc_mem_unmap(uc, base + 16 * Page, Page));
+    OK(uc_mem_regions(uc, &regions, &count));
+    TEST_CHECK(count == 6);
+    if (count == 6) {
+        TEST_CHECK(regions[0].begin == base + Page);
+        TEST_CHECK(regions[1].perms == UC_PROT_READ);
+        TEST_CHECK(regions[2].perms == UC_PROT_NONE);
+        TEST_CHECK(regions[3].end == base + 9 * Page - 1);
+        TEST_CHECK(regions[4].begin == base + 11 * Page);
+        TEST_CHECK(regions[5].end == base + 16 * Page - 1);
+    }
+    OK(uc_free(regions));
+    for (unsigned i = 0; i < Pages; ++i) {
+        uint64_t addr = base + i * Page;
+        if (i == 0 || i == 9 || i == 10 || i == 16) {
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_mem_read(uc, addr, &value, 1));
+        } else {
+            OK(uc_mem_read(uc, addr, &value, 1));
+            TEST_CHECK(value == i + 1);
+        }
+    }
+    OK(uc_mem_map(uc, base + 9 * Page, 2 * Page, UC_PROT_ALL));
+    OK(uc_mem_read(uc, base + 9 * Page, &value, 1));
+    TEST_CHECK(value == 0);
+    value = 0x78;
+    OK(uc_mem_write(uc, base + 6 * Page, &value, 1));
+    OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY));
+    OK(uc_context_alloc(uc, &snapshot));
+    OK(uc_context_save(uc, snapshot));
+    value = 0x99;
+    OK(uc_mem_write(uc, base + 6 * Page, &value, 1));
+    OK(uc_context_restore(uc, snapshot));
+    OK(uc_mem_read(uc, base + 6 * Page, &value, 1));
+    TEST_CHECK(value == 0x78);
+    OK(uc_context_free(snapshot));
+    OK(uc_close(uc));
+    if (external) {
+        TEST_CHECK(raw[1 + 6 * Page] == 0x78 && raw[1 + 9 * Page] == 10);
+        TEST_CHECK(raw[0] == 0x5a && raw[Size + 1] == 0x5a);
+    }
+    free(raw);
+}
+
+static void test_split_ram_ranges(void)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        split_ram_ranges(0x400000, i);
+        split_ram_ranges(UINT64_MAX - 17 * 4096 + 1, i);
+    }
+}
+
+/* Exercise several groups of isolated host pages, including both
+ * possible lifetimes of a free slot: reuse and final release. */
+static void test_reuse_private_pages(void)
+{
+    enum { Page = 4096, Count = 193 };
+    const uint64_t base = 0x100000;
+    const uint8_t zeros[Page] = {0};
+    uint8_t bytes[Page];
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        for (unsigned j = 0; j < Count; ++j) {
+            unsigned i = j * 37 % Count;
+            uint64_t addr = base + i * 2 * Page;
+            if (pass == 0 || i % 3 != 0) {
+                OK(uc_mem_map(uc, addr, Page, UC_PROT_ALL));
+                OK(uc_mem_read(uc, addr, bytes, Page));
+                TEST_CHECK(!memcmp(bytes, zeros, Page));
+                memset(bytes, i + 1, sizeof(bytes));
+                OK(uc_mem_write(uc, addr, bytes, Page));
+            }
+        }
+        for (unsigned j = 0; j < Count; ++j) {
+            unsigned i = j * 73 % Count;
+            uint64_t addr = base + i * 2 * Page;
+            OK(uc_mem_read(uc, addr, bytes, Page));
+            TEST_CHECK(bytes[0] == i + 1 && bytes[Page - 1] == i + 1);
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_mem_read(uc, addr + Page, bytes, 1));
+            if (pass != 3 && i % 3 != 0) {
+                OK(uc_mem_unmap(uc, addr, Page));
+            }
+        }
+    }
+    OK(uc_close(uc));
+}
+
 static void test_map_at_the_end(void)
 {
     uc_engine *uc;
@@ -530,6 +649,46 @@ static void test_snapshot_unmap(void)
     OK(uc_close(uc));
 }
 
+/* Destroy the cached views before their RAM and MMIO regions, including
+ * live copy-on-write pages, displaced mappings and caller-owned aliases. */
+static void test_close_mixed_regions(void)
+{
+    enum { Page = 4096, Blocks = 64 };
+    const uint64_t base = 0x10000;
+    uint64_t calls = 0;
+    uint8_t *data = calloc(1, Page);
+    TEST_ASSERT(data != NULL);
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        uc_engine *uc;
+        uc_context *ctx = NULL;
+        uint8_t byte = 0x41 + pass;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY | UC_CTL_CONTEXT_CPU));
+        for (unsigned i = 0; i < Blocks; ++i) {
+            OK(uc_mem_map(uc, base + i * 2 * Page, Page, UC_PROT_ALL));
+        }
+        OK(uc_mem_map_ptr(uc, 0x1000, Page, UC_PROT_ALL, data));
+        OK(uc_mem_map_ptr(uc, 0x3000, Page, UC_PROT_READ, data));
+        OK(uc_mem_write(uc, 0x1000, &byte, 1));
+        OK(uc_mmio_map(uc, 0x5000, Page, test_mem_protect_mmio_read_cb,
+                       &calls, NULL, NULL));
+        if (pass) {
+            OK(uc_context_alloc(uc, &ctx));
+            OK(uc_context_save(uc, ctx));
+            OK(uc_mem_write(uc, base, &byte, 1));
+            OK(uc_mem_unmap(uc, base + 2 * Page, Page));
+            if (pass == 2) {
+                OK(uc_context_restore(uc, ctx));
+            }
+            OK(uc_context_free(ctx));
+        }
+        OK(uc_close(uc));
+        TEST_CHECK(calls == 0);
+        TEST_CHECK(data[0] == byte);
+    }
+    free(data);
+}
+
 static void parts_increment(size_t idx, char parts[3])
 {
     if (idx && idx % 3 == 0) {
@@ -591,7 +750,13 @@ static void test_mem_read_and_write_large_memory_block(void)
     return;
 #endif 
 
-    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    /* Keep the original AArch64 coverage in multi-target builds. This
+     * test only uses the memory API, so also run it in x86-only builds. */
+    if (uc_arch_supported(UC_ARCH_ARM64)) {
+        TEST_ASSERT(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc) == UC_ERR_OK);
+    } else {
+        TEST_ASSERT(uc_open(UC_ARCH_X86, UC_MODE_64, &uc) == UC_ERR_OK);
+    }
     OK(uc_mem_map(uc, mem_addr, mem_size, UC_PROT_ALL));
 
     pmem = malloc(mem_size);
@@ -682,6 +847,8 @@ TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_splitting_mmio_unmap", test_splitting_mmio_unmap},
              {"test_mem_protect_map_ptr", test_mem_protect_map_ptr},
              {"test_map_at_the_end", test_map_at_the_end},
+             {"test_reuse_private_pages", test_reuse_private_pages},
+             {"test_split_ram_ranges", test_split_ram_ranges},
              {"test_map_wrap", test_map_wrap},
              {"test_map_big_memory", test_map_big_memory},
              {"test_mem_protect_remove_exec", test_mem_protect_remove_exec},
@@ -690,6 +857,7 @@ TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_snapshot_with_vtlb", test_snapshot_with_vtlb},
              {"test_context_snapshot", test_context_snapshot},
              {"test_snapshot_unmap", test_snapshot_unmap},
+             {"test_close_mixed_regions", test_close_mixed_regions},
              {"test_mem_read_and_write_large_memory_block",
               test_mem_read_and_write_large_memory_block},
              {"test_virtual_to_physical", test_virtual_to_physical},

@@ -2,6 +2,7 @@
  * i386 virtual CPU header
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: cache scalar steps and loop bounds outside CPU snapshots.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -23,6 +24,7 @@
 #include "sysemu/tcg.h"
 #include "cpu-qom.h"
 #include "exec/cpu-defs.h"
+#include "scalar.h"
 
 /* The x86 has a strong memory model with some store-after-load re-ordering */
 #define TCG_GUEST_DEFAULT_MO      (TCG_MO_ALL & ~TCG_MO_ST_LD)
@@ -116,6 +118,61 @@ typedef enum X86Seg {
 #define CC_Z    0x0040
 #define CC_S    0x0080
 #define CC_O    0x0800
+
+/* Four-bit conditions used by Jcc, CMOVcc and CMPccXADD. */
+#define X86_CONDITION_MASK 0xf
+#define X86_CONDITION_B 0x2
+#define X86_CONDITION_E 0x4
+#define X86_CONDITION_NE 0x5
+#define X86_CONDITION_A 0x7
+#define X86_CONDITION_L 0xc
+#define X86_CONDITION_G 0xf
+
+static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
+{
+    const bool overflow = (flags & CC_O) != 0;
+    const bool carry = (flags & CC_C) != 0;
+    const bool zero = (flags & CC_Z) != 0;
+    const bool sign = (flags & CC_S) != 0;
+    const bool parity = (flags & CC_P) != 0;
+
+    switch (condition & X86_CONDITION_MASK) {
+    case 0x0:
+        return overflow;
+    case 0x1:
+        return !overflow;
+    case X86_CONDITION_B:
+        return carry;
+    case 0x3:
+        return !carry;
+    case X86_CONDITION_E:
+        return zero;
+    case X86_CONDITION_NE:
+        return !zero;
+    case 0x6:
+        return carry || zero;
+    case X86_CONDITION_A:
+        return !carry && !zero;
+    case 0x8:
+        return sign;
+    case 0x9:
+        return !sign;
+    case 0xa:
+        return parity;
+    case 0xb:
+        return !parity;
+    case X86_CONDITION_L:
+        return sign != overflow;
+    case 0xd:
+        return sign == overflow;
+    case 0xe:
+        return zero || sign != overflow;
+    case X86_CONDITION_G:
+        return !zero && sign == overflow;
+    default:
+        g_assert_not_reached();
+    }
+}
 
 #define TF_SHIFT   8
 #define IOPL_SHIFT 12
@@ -1915,7 +1972,7 @@ typedef enum APXScalarOp {
 
 /* Internal descriptor for APX CMPccXADD. */
 #define APX_CMPCC_CONDITION_SHIFT 0
-#define APX_CMPCC_CONDITION_MASK 0xf
+#define APX_CMPCC_CONDITION_MASK X86_CONDITION_MASK
 #define APX_CMPCC_COMPARE_SHIFT 4
 #define APX_CMPCC_ADD_SHIFT 9
 #define APX_CMPCC_REG_MASK 0x1f
@@ -2370,6 +2427,13 @@ struct X86CPU {
 
     CPUNegativeOffsetState neg;
     CPUX86State env;
+    X86StepEntry step_cache[X86_STEP_CACHE_SIZE];
+    X86ShortBlock short_blocks[X86_SHORT_CACHE_SIZE];
+    /* Guest bounds for one guarded prefix. No host mappings are retained. */
+    target_ulong loop_window_start;
+    target_ulong loop_window_limit;
+    uint64_t loop_trips; /* Distance in, budgeted whole iterations out. */
+    uint32_t loop_carry; /* Incoming CF when no body operation defines it. */
 
     uint64_t ucode_rev;
 
@@ -2490,8 +2554,15 @@ void x86_cpu_get_memory_mapping(CPUState *cpu, MemoryMappingList *list);
 hwaddr x86_cpu_get_phys_page_attrs_debug(CPUState *cpu, vaddr addr,
                                          MemTxAttrs *attrs);
 
+static inline void x86_prepare_exec_flags(CPUX86State *env)
+{
+    /* Reset and register writes initialize both DF and the lazy CCs.
+     * A context saved in a callback can have a newer direction in env->df
+     * than in the packed flags. Keep both live across re-entry. */
+    env->eflags &= ~(DF_MASK | CC_O | CC_S | CC_Z | CC_A | CC_P | CC_C);
+}
+
 void x86_cpu_exec_enter(CPUState *cpu);
-void x86_cpu_exec_exit(CPUState *cpu);
 
 int cpu_x86_support_mca_broadcast(CPUX86State *env);
 

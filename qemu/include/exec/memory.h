@@ -2,6 +2,7 @@
  * Physical memory management API
  *
  * Copyright 2011 Red Hat, Inc. and/or its affiliates
+ * Modified by NeverD contributors, 2026-12-19: guest RAM permissions.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -653,6 +654,12 @@ MemoryRegion *memory_region_from_host(struct uc_struct *uc, void *ptr, ram_addr_
  */
 void memory_region_set_readonly(MemoryRegion *mr, bool readonly);
 
+/* Change guest RAM permissions and retire code before writable data
+ * stores can bypass executable-page tracking. */
+#define memory_region_set_permissions \
+    glue(memory_region_set_permissions, UNICORN_ARCH_POSTFIX)
+void memory_region_set_permissions(MemoryRegion *mr, uint32_t perms);
+
 /**
  * memory_region_get_ram_ptr: Get a pointer into a RAM memory region.
  *
@@ -1216,6 +1223,10 @@ MemoryRegion *memory_map_ptr(struct uc_struct *uc, hwaddr begin, size_t size, ui
  MemoryRegion *memory_map_io(struct uc_struct *uc, ram_addr_t begin, size_t size, uc_cb_mmio_read_t read_cb,
                              uc_cb_mmio_write_t write_cb, void *user_data_read, void *user_data_write);
 MemoryRegion *memory_cow(struct uc_struct *uc, MemoryRegion *parrent, hwaddr begin, size_t size);
+struct uc_ram_slice;
+#define memory_split_ram glue(memory_split_ram, UNICORN_ARCH_POSTFIX)
+bool memory_split_ram(MemoryRegion *mr, struct uc_ram_slice *slices,
+                      unsigned count);
 void memory_unmap(struct uc_struct *uc, MemoryRegion *mr);
 void memory_moveout(struct uc_struct *uc, MemoryRegion *mr);
 void memory_movein(struct uc_struct *uc, MemoryRegion *mr);

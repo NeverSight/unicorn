@@ -93,7 +93,11 @@ static void cpu_common_reset(CPUState *dev)
     cpu->crash_occurred = false;
     cpu->cflags_next_tb = -1;
 
-    cpu_tb_jmp_cache_clear(cpu);
+    /* cpu_x86_init zeroes the whole CPU before its initial reset.
+     * A later reset can have live jump targets and must clear them. */
+    if (cpu->uc->init_done || cpu->uc->arch != UC_ARCH_X86) {
+        cpu_tb_jmp_cache_clear(cpu);
+    }
 
     cpu->uc->tcg_flush_tlb(cpu->uc);
 }

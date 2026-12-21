@@ -2,6 +2,7 @@
  *  emulator main execution loop
  *
  *  Copyright (c) 2003-2005 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-19: counts and generated code entry.
  *  Modified by NeverD contributors, 2026-10-04: count-one execution boundaries.
  *
  * This library is free software; you can redistribute it and/or
@@ -29,6 +30,9 @@
 #include "exec/tb-lookup.h"
 #include "sysemu/cpus.h"
 #include "uc_priv.h"
+#ifdef TARGET_I386
+#include "fast-guard.h"
+#endif
 
 /* -icount align implementation. */
 
@@ -47,6 +51,17 @@ typedef struct SyncClocks {
 #define MAX_DELAY_PRINT_RATE 2000000000LL
 #define MAX_NB_PRINTS 100
 
+/* The JIT entry is generated at the beginning of a code mapping. Clang's
+ * function-type sanitizer expects a compiler-supplied type word immediately
+ * before each callee. Only the generated entry lacks this metadata. */
+#if defined(__clang__) && !defined(HAVE_TCG_QEMU_TB_EXEC)
+__attribute__((no_sanitize("function")))
+#endif
+static inline uintptr_t enter_generated_code(CPUArchState *env, uint8_t *code)
+{
+    return tcg_qemu_tb_exec(env, code);
+}
+
 /* Execute a TB, and fix up the CPU state afterwards if necessary */
 static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
 {
@@ -58,7 +73,7 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
 
     UC_TRACE_START(UC_TRACE_TB_EXEC);
     tb_exec_lock(cpu->uc);
-    ret = tcg_qemu_tb_exec(env, tb_ptr);
+    ret = enter_generated_code(env, tb_ptr);
     if (cpu->uc->nested_level == 1) {
         // Only unlock (allow writing to JIT area) if we are the outmost uc_emu_start
         tb_exec_unlock(cpu->uc);
@@ -125,7 +140,7 @@ static void cpu_exec_nocache(CPUState *cpu, int max_cycles,
 
     mmap_lock();
     tb = tb_gen_code(cpu, orig_tb->pc, orig_tb->cs_base,
-                     orig_tb->flags, cflags);
+                     orig_tb->flags, cflags, false);
     tb->orig_tb = orig_tb;
     mmap_unlock();
 
@@ -211,10 +226,23 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
     }
 }
 
-static inline void tb_add_jump(TranslationBlock *tb, int n,
+static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
                                TranslationBlock *tb_next)
 {
     uintptr_t old;
+#ifdef TARGET_I386
+    bool cross = (tb->x86_register_jump || tb->x86_dispatch_reg) &&
+                 ((tb->pc ^ tb_next->pc) & TARGET_PAGE_MASK);
+
+    /* A block can outlive the address space in which it was translated.
+     * Check again at installation. tb_find already excludes a destination
+     * that spans pages or implements a short budget tail. */
+    if (cross && (tb->page_addr[1] != -1 ||
+                  (tb_cflags(tb_next) & (CF_NOCACHE | CF_UC_EXIT)) ||
+                  !x86_can_link_pages(cpu))) {
+        return;
+    }
+#endif
 
     assert(n < ARRAY_SIZE(tb->jmp_list_next));
 
@@ -232,6 +260,24 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
         goto out_unlock_next;
     }
 
+#ifdef TARGET_I386
+    if (!n && tb->x86_dispatch_reg) {
+        /* The predicted instruction is only a hint. Require the actual
+         * linked block to contain exactly that register jump. Unlinking
+         * this dependency disables exit one, even if its target survives. */
+        tb->x86_dispatch_ready = tb_next->icount == 1 &&
+            tb_next->x86_register_jump == tb->x86_dispatch_reg &&
+            !(tb_cflags(tb_next) & ~CF_CLUSTER_MASK);
+    } else if (!n || tb->x86_dispatch_reg) {
+        tb->x86_linked_pc = tb_next->pc;
+    }
+    if (cross && !tb_next->x86_page_target) {
+        TCGContext *s = cpu->uc->tcg_ctx;
+        tb_next->x86_page_next = s->x86_page_targets;
+        tb_next->x86_page_target = true;
+        s->x86_page_targets = tb_next;
+    }
+#endif
     /* patch the native jump address */
     tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
 
@@ -258,12 +304,26 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
     struct hook *hook;
 
     tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, cf_mask);
+    if (!tb && (cf_mask & CF_UC_COUNT) && !(cf_mask & CF_COUNT_MASK)) {
+        size_t left = uc->emu_count - uc->emu_counter;
+        if (left < TCG_MAX_INSNS) {
+            tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags,
+                                      cf_mask | (uint32_t)left);
+        }
+    }
     if (tb == NULL) {
         mmap_lock();
-        tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask);
+        tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask, false);
         mmap_unlock();
+#ifdef TARGET_I386
+        if (unlikely(!tb)) {
+            uc->invalid_error = UC_ERR_NOMEM;
+            cpu->exception_index = EXCP_HLT;
+            cpu_loop_exit(cpu);
+        }
+#endif
         /* We add the TB in the virtual pc hash table for the fast lookup */
-        cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)] = tb;
+        cpu_tb_jmp_cache_set(cpu, tb_jmp_cache_hash_func(cpu->uc, pc), tb);
 
         if (uc->last_tb) {
             UC_TB_COPY(&cur_tb, tb);
@@ -284,13 +344,16 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
      * system emulation. So it's not safe to make a direct jump to a TB
      * spanning two pages because the mapping for the second page can change.
      */
-    if (tb->page_addr[1] != -1) {
+    /* Never chain to a budget tail. A future run could enter it with
+     * enough allowance for the entire block. */
+    if (tb->page_addr[1] != -1 ||
+        ((cf_mask & CF_UC_COUNT) && (tb_cflags(tb) & CF_COUNT_MASK))) {
         last_tb = NULL;
     }
     /* See if we can patch the calling TB. */
     if (last_tb) {
         tb_exec_unlock(cpu->uc);
-        tb_add_jump(last_tb, tb_exit, tb);
+        tb_add_jump(cpu, last_tb, tb_exit, tb);
         tb_exec_lock(cpu->uc);
     }
 
@@ -340,7 +403,16 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
     struct uc_struct *uc = cpu->uc;
     struct hook *hook;
 
-    // printf(">> exception index = %u\n", cpu->exception_index); qq
+    /* Avoid invoking the architecture's invalid-instruction classifier
+     * at normal entry or when the requested exit has been reached. */
+    if (likely(cpu->exception_index < 0)) {
+        return false;
+    }
+    if (cpu->exception_index == EXCP_HLT) {
+        cpu->exception_index = -1;
+        *ret = EXCP_HLT;
+        return true;
+    }
 
     if (cpu->uc->stop_interrupt && cpu->uc->stop_interrupt(cpu->uc, cpu->exception_index)) {
         // Unicorn: call registered invalid instruction callbacks
@@ -360,13 +432,9 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
             // we want to stop emulation
             *ret = EXCP_HLT;
             return true;
-        } else {
-            // Continue execution because user hints us it has been handled
-            cpu->exception_index = -1;
         }
-    }
-
-    if (cpu->exception_index < 0) {
+        // Continue execution because user hints us it has been handled
+        cpu->exception_index = -1;
         return false;
     }
 
@@ -557,7 +625,8 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
 }
 
 /* main execution loop */
-int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+/* Entered once per run outside the scalar paths. */
+QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
 {
     CPUClass *cc = CPU_GET_CLASS(cpu);
     int ret;
@@ -570,6 +639,9 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
     // rcu_read_lock();
 
     cc->cpu_exec_enter(cpu);
+#ifdef TARGET_I386
+    x86_publish_fast_guard(uc);
+#endif
 
     /* Calculate difference between guest clock and host clock.
      * This delay includes the delay of the last cycle, so
@@ -610,6 +682,18 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
             uint32_t cflags = cpu->cflags_next_tb;
             TranslationBlock *tb;
 
+#ifdef TARGET_I386
+            if (uc->scalar_entry) {
+                uc->scalar_entry = false;
+                if (cflags == -1 && x86_run_scalar(cpu)) {
+                    cpu->exception_index = EXCP_HLT;
+                    break;
+                }
+                if (unlikely(cpu->exit_request)) {
+                    continue;
+                }
+            }
+#endif
             /* When requested, use an exact setting for cflags for the next
                execution.  This is used for icount, precise smc, and stop-
                after-access watchpoints.  Since this request should never
@@ -626,14 +710,35 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
              * precise-SMC restart that counts the same store twice before
              * it commits. Guest exceptions are handled by the outer loop
              * before this completed-step boundary is considered. */
-            if (uc_use_bounded_step(uc)) {
-                if (uc->emu_counter >= uc->emu_count) {
-                    uc_emu_stop(uc);
-                    continue;
+            uint32_t count_flags = uc_count_cflags(uc);
+            bool step = uc_use_bounded_step(uc);
+            if ((count_flags == CF_UC_COUNT || step) &&
+                uc->emu_counter >= uc->emu_count) {
+                if (count_flags == CF_UC_COUNT) {
+                    cpu->exception_index = EXCP_HLT;
+                    break;
                 }
+                uc_emu_stop(uc);
+                continue;
+            }
+            cflags |= count_flags;
+            if (step) {
                 cflags = (cflags & ~CF_COUNT_MASK) | 1;
             }
 
+#ifdef TARGET_I386
+            /* Test the live exit before fetching a successor, including
+             * a traced block that ended without an embedded halt. */
+            if (!uc->use_exits) {
+                CPUX86State *env = cpu->env_ptr;
+                target_ulong pc = env->segs[R_CS].base + env->eip;
+                if (unlikely(uc_addr_is_exit(uc, pc)) &&
+                    (!uc->active_hook_entries || uc_x86_trace_eligible(uc))) {
+                    cpu->exception_index = EXCP_HLT;
+                    break;
+                }
+            }
+#endif
             tb = tb_find(cpu, last_tb, tb_exit, cflags);
             if (unlikely(cpu->exit_request)) {
                 continue;

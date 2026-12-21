@@ -5,6 +5,7 @@
 // We have to copy this for Android.
 #ifdef _WIN32
 
+#include <process.h>
 #include "windows.h"
 
 #define NANOSECONDS_PER_SECOND 1000000000LL
@@ -48,6 +49,7 @@ static inline int64_t get_clock_realtime(void)
 
 #else
 
+#include <pthread.h>
 #include <sys/time.h>
 #include "sys/mman.h"
 
@@ -125,6 +127,34 @@ static void test_uc_ctl_exits(void)
     OK(uc_close(uc));
 }
 
+/* The control accepts an int. Enabling the exit set with a high bit
+ * must still override until, including on a previously linked path. */
+static void test_uc_ctl_exit_mode_change(void)
+{
+    const char code[] = {0x40, (char)0xeb, 1, (char)0xcc,
+                         0x43, (char)0xeb, 1, (char)0xcc};
+    uint64_t exits[] = {code_start + 4, code_start + sizeof(code)};
+    uc_engine *uc;
+    uint32_t value;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code));
+    for (unsigned i = 0; i < 3; ++i) {
+        OK(uc_emu_start(uc, code_start, exits[1], 0, 0));
+    }
+    OK(uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UC_USE_EXITS, 1), 1 << 16));
+    OK(uc_ctl_set_exits(uc, exits, 2));
+    OK(uc_emu_start(uc, code_start, exits[1], 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &value));
+    TEST_CHECK(value == exits[0]);
+    OK(uc_ctl_exits_disable(uc));
+    OK(uc_emu_start(uc, code_start, exits[1], 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+    TEST_CHECK(value == 5);
+    OK(uc_reg_read(uc, UC_X86_REG_EBX, &value));
+    TEST_CHECK(value == 4);
+    OK(uc_close(uc));
+}
+
 double time_emulation(uc_engine *uc, uint64_t start, uint64_t end)
 {
     int64_t t1, t2;
@@ -141,6 +171,339 @@ double time_emulation(uc_engine *uc, uint64_t start, uint64_t end)
 #define TB_COUNT (8)
 #define TCG_MAX_INSNS (512) // from tcg.h
 #define CODE_LEN TB_COUNT *TCG_MAX_INSNS
+
+/* Populate thousands of distinct blocks, invalidate individual entries,
+ * then repeat after a complete reset. Exercise lookup in a different order
+ * from insertion, including entries copied during hash table growth. */
+static void request_many_blocks(bool small_buffer)
+{
+    enum { Slots = 4096, Stride = 8 };
+    uint8_t program[Slots * Stride];
+    uc_tb published[Slots];
+    uc_engine *uc;
+    uint64_t base = 0x10000;
+    for (unsigned i = 0; i < Slots; ++i) {
+        uint8_t *p = program + i * Stride;
+        p[0] = 0xb8; /* mov eax,i */
+        p[1] = i;
+        p[2] = i >> 8;
+        p[3] = p[4] = 0;
+        p[5] = 0xeb; /* jmp next */
+        p[6] = 1;
+        p[7] = 0xcc;
+    }
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    if (small_buffer) {
+        OK(uc_ctl_set_tcg_buffer_size(uc, 1u << 20));
+    }
+    OK(uc_mem_map(uc, base, sizeof(program), UC_PROT_ALL));
+    OK(uc_mem_write(uc, base, program, sizeof(program)));
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned i = 0; i < Slots; ++i) {
+            uint64_t pc = base + i * Stride;
+            OK(uc_ctl_request_cache(uc, pc, &published[i]));
+        }
+        for (unsigned j = 0; j < Slots; ++j) {
+            unsigned i = (j * 251) % Slots;
+            uint64_t pc = base + i * Stride;
+            uc_tb tb = {0};
+            OK(uc_ctl_request_cache(uc, pc, &tb));
+            /* TCG can end the block after MOV near a page boundary. */
+            TEST_CHECK(tb.pc == pc && tb.size == published[i].size &&
+                       tb.icount == published[i].icount &&
+                       ((tb.size == 7 && tb.icount == 2) ||
+                        (tb.size == 5 && tb.icount == 1)));
+            TEST_MSG("slot=%u addr=%llx size=%u count=%u", i,
+                     (unsigned long long)tb.pc, tb.size, tb.icount);
+            if (!(j % 61)) {
+                uint8_t high = pass + 1;
+                uint32_t value = 0;
+                OK(uc_mem_write(uc, pc + 4, &high, 1));
+                OK(uc_ctl_remove_cache(uc, pc, pc + Stride));
+                OK(uc_emu_start(uc, pc, pc + Stride, 0, 0));
+                OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+                TEST_CHECK(value == (i | ((uint32_t)high << 24)));
+            }
+        }
+        /* Also close with the expanded table still populated. */
+        if (pass == 0) {
+            OK(uc_ctl_flush_tb(uc));
+        }
+    }
+    OK(uc_close(uc));
+}
+
+static void test_uc_ctl_tb_growth(void)
+{
+    request_many_blocks(false);
+}
+
+static void test_uc_ctl_tb_capacity(void)
+{
+    request_many_blocks(true);
+}
+
+/* A prefetch from a hook cannot discard the block that owns the return
+ * address. It can be retried once emulation has returned to the caller. */
+enum { PrefetchBase = 0x10000, PrefetchBytes = 32768, JumpSize = 2 };
+struct PrefetchResult {
+    unsigned calls;
+    uint64_t retry;
+};
+
+static void fill_in_hook(uc_engine *uc, uint64_t pc, uint32_t size, void *opaque)
+{
+    struct PrefetchResult *result = opaque;
+
+    if (++result->calls > 1) {
+        return;
+    }
+    for (unsigned i = 0; i < PrefetchBytes; i += JumpSize) {
+        uint64_t addr = PrefetchBase + i;
+        uc_err err = uc_ctl_request_cache(uc, addr, NULL);
+        if (err == UC_ERR_NOMEM) {
+            result->retry = addr;
+            return;
+        }
+        OK(err);
+    }
+}
+
+static void test_uc_ctl_tb_capacity_in_hook(void)
+{
+    const uint8_t code[] = {0x2e, 0x0f, 0xc8, 0xeb, 0}; /* bswap eax; jmp +0 */
+    uint8_t program[PrefetchBytes] = {0};
+    const uint64_t start = PrefetchBase + sizeof(program);
+    struct PrefetchResult result = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    uc_tb tb;
+    uint32_t eax = 7;
+
+    for (unsigned i = 0; i < sizeof(program); i += JumpSize) {
+        program[i] = 0xeb;
+    }
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_ctl_set_tcg_buffer_size(uc, 1u << 20));
+    OK(uc_mem_map(uc, PrefetchBase, sizeof(program) + 4096, UC_PROT_ALL));
+    OK(uc_mem_write(uc, PrefetchBase, program, sizeof(program)));
+    OK(uc_mem_write(uc, start, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, fill_in_hook, &result, start, start));
+    OK(uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == (7u << 24));
+    TEST_CHECK(result.calls == 1);
+    TEST_CHECK(result.retry > PrefetchBase && result.retry < start);
+    if (result.retry) {
+        OK(uc_ctl_request_cache(uc, result.retry, &tb));
+        TEST_CHECK(tb.pc == result.retry && tb.size == JumpSize);
+    }
+    OK(uc_close(uc));
+}
+
+/* Keep the same page offset across widely separated addresses. A
+ * cross-page immediate must be invalidated by writing just page two. */
+static void test_uc_ctl_sparse_pages(void)
+{
+    static const uint64_t boundaries[] = {
+        0x40000, 0x80000, 0x1000000, 0x40000000, UINT64_C(0x100000000),
+        UINT64_C(0x1000000000), UINT64_C(0x40000000000),
+        UINT64_C(0x400000000000),
+    };
+    enum { Count = sizeof(boundaries) / sizeof(boundaries[0]), Page = 4096 };
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    for (unsigned i = 0; i < Count; ++i) {
+        uint64_t addr = boundaries[i];
+        uint8_t code[] = {0xb8, i, 0, 0, 0, 0xeb, 1, 0xcc};
+        OK(uc_mem_map(uc, addr - Page, 2 * Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, addr - 3, code, sizeof(code)));
+        OK(uc_ctl_request_cache(uc, addr - 3, NULL));
+    }
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        for (unsigned j = 0; j < Count; ++j) {
+            unsigned i = (j * 3 + pass) % Count;
+            uint64_t addr = boundaries[i], pc = addr - 3;
+            uint32_t value;
+            if (pass == 1) {
+                uint8_t byte = i + 1;
+                OK(uc_mem_write(uc, addr, &byte, 1));
+                OK(uc_ctl_remove_cache(uc, addr, addr + 1));
+            }
+            OK(uc_emu_start(uc, pc, pc + 8, 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_EAX, &value));
+            TEST_CHECK(value == (i | (pass ? (i + 1) << 16 : 0)));
+        }
+        if (pass == 1) {
+            OK(uc_ctl_flush_tb(uc));
+        }
+    }
+    OK(uc_close(uc));
+}
+
+/* Independent engines translate different instructions at identical
+ * addresses. Keep all test-framework calls in the joining thread. */
+enum { TranslationsPerWorker = 16 };
+struct translation_worker {
+    unsigned id;
+    unsigned completed;
+};
+
+#ifdef _WIN32
+static unsigned __stdcall translate_independently(void *opaque)
+#else
+static void *translate_independently(void *opaque)
+#endif
+{
+    struct translation_worker *w = opaque;
+    for (unsigned i = 0; i < TranslationsPerWorker; ++i) {
+        uc_engine *uc;
+        uint32_t input = w->id * 37 + i, result = 0;
+        uint8_t code[] = {
+            0x2e, 0x6b, 0xc0, (uint8_t)(w->id + 1), /* imul eax,eax,id+1 */
+            0x83, 0xf0, (uint8_t)i,         /* xor eax,i */
+            0xeb, 1, 0xcc,
+        };
+        uc_mode mode = (w->id ^ i) & 1 ? UC_MODE_32 : UC_MODE_64;
+        if (uc_open(UC_ARCH_X86, mode, &uc) != UC_ERR_OK) {
+            break;
+        }
+        bool ok = uc_mem_map(uc, code_start, 4096, UC_PROT_ALL) == UC_ERR_OK &&
+                  uc_mem_write(uc, code_start, code, sizeof(code)) == UC_ERR_OK &&
+                  uc_reg_write(uc, UC_X86_REG_EAX, &input) == UC_ERR_OK &&
+                  uc_ctl_request_cache(uc, code_start, NULL) == UC_ERR_OK &&
+                  uc_emu_start(uc, code_start, code_start + sizeof(code),
+                               0, 0) == UC_ERR_OK &&
+                  uc_reg_read(uc, UC_X86_REG_EAX, &result) == UC_ERR_OK &&
+                  result == ((input * (w->id + 1)) ^ i);
+        if (uc_close(uc) != UC_ERR_OK || !ok) {
+            break;
+        }
+        ++w->completed;
+    }
+    return 0;
+}
+
+static void test_uc_ctl_parallel_translation(void)
+{
+    enum { Workers = 8 };
+    struct translation_worker workers[Workers] = {0};
+    unsigned started = 0;
+#ifdef _WIN32
+    HANDLE threads[Workers];
+#else
+    pthread_t threads[Workers];
+#endif
+    while (started < Workers) {
+        workers[started].id = started;
+#ifdef _WIN32
+        threads[started] = (HANDLE)_beginthreadex(
+            NULL, 0, translate_independently, &workers[started], 0, NULL);
+        if (!threads[started]) {
+            break;
+        }
+#else
+        if (pthread_create(&threads[started], NULL, translate_independently,
+                           &workers[started])) {
+            break;
+        }
+#endif
+        ++started;
+    }
+    TEST_CHECK(started == Workers);
+    for (unsigned i = 0; i < started; ++i) {
+#ifdef _WIN32
+        TEST_CHECK(WaitForSingleObject(threads[i], INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(threads[i]);
+#else
+        TEST_CHECK(pthread_join(threads[i], NULL) == 0);
+#endif
+        TEST_CHECK(workers[i].completed == TranslationsPerWorker);
+    }
+}
+
+static void first_translation_hook(uc_engine *uc, uint64_t address,
+                                   uint32_t size, void *user_data)
+{
+    ++*(unsigned *)user_data;
+}
+
+/* Repeated stores to data on a translated page build an SMC bitmap.
+ * Keep the code, its bitmap and the hook live until the engine closes. */
+static void test_uc_ctl_close_translated_page(void)
+{
+    const uint8_t code[] = {
+        0xb9, 32, 0, 0, 0,            /* mov ecx,32 */
+        0x89, 0x0d, 0, 0x18, 0, 0,    /* mov [0x1800],ecx */
+        0xe2, 0xf8,                    /* loop back to mov */
+    };
+    uc_engine *uc;
+    uc_hook hook;
+    unsigned calls = 0;
+    uint32_t stored = 0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0x1000, 4096, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, code, sizeof(code)));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, first_translation_hook, &calls,
+                   1, 0));
+    OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code), 0, 0));
+    OK(uc_mem_read(uc, 0x1800, &stored, sizeof(stored)));
+    TEST_CHECK(calls == 65 && stored == 1);
+    OK(uc_close(uc));
+}
+
+/* Closing or flushing after scalar-only work must be safe. Both an
+ * explicit translation request and ordinary execution can be the first
+ * user of the translator, including with a hook installed after a flush. */
+static void test_uc_ctl_first_translation(void)
+{
+    const uint8_t code[] = {
+        0x83, 0xc0, 42,           /* add eax,42 */
+        0x2e, 0x0f, 0xc8,         /* prefixed bswap eax via TCG */
+        0xeb, 1, 0xcc             /* jmp over int3 */
+    };
+    const uint64_t start = 0x10000;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint32_t bytes, eax = 0;
+        unsigned calls = 0;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_ctl_set_tcg_buffer_size(uc, 4u << 20));
+        OK(uc_ctl_get_tcg_buffer_size(uc, &bytes));
+        TEST_CHECK(bytes == (4u << 20));
+        OK(uc_mem_map(uc, start, 4096, UC_PROT_ALL));
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        OK(uc_ctl_flush_tb(uc));
+        OK(uc_emu_start(uc, start, start + 3, 0, 1));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+        TEST_CHECK(eax == 42);
+        OK(uc_ctl_flush_tb(uc));
+        if (pass) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, first_translation_hook,
+                           &calls, 1, 0));
+            if (pass == 1) {
+                uc_tb tb;
+                OK(uc_ctl_request_cache(uc, start + 3, &tb));
+                TEST_CHECK(tb.pc == start + 3 && tb.icount == 2 &&
+                           tb.size == 5);
+            }
+            for (unsigned i = 0; i < 2; ++i) {
+                OK(uc_emu_start(uc, start + 3, start + sizeof(code), 0, 0));
+                OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+                TEST_CHECK(eax == (i ? 42u : 42u << 24));
+                TEST_CHECK(calls == 2 * (i + 1));
+                OK(uc_ctl_flush_tb(uc));
+            }
+            OK(uc_ctl_get_tcg_buffer_size(uc, &bytes));
+            TEST_CHECK(bytes == (4u << 20));
+            OK(uc_hook_del(uc, hook));
+        }
+        OK(uc_close(uc));
+    }
+}
 
 static void test_uc_ctl_tb_cache(void)
 {
@@ -259,7 +622,8 @@ static void test_uc_ctl_arm_cpu(void)
 }
 #endif
 
-static void test_uc_hook_cached_cb(uc_engine *uc, uint64_t addr, size_t size,
+/* Modified by NeverD contributors, 2026-12-19: match uc_cb_hookcode_t. */
+static void test_uc_hook_cached_cb(uc_engine *uc, uint64_t addr, uint32_t size,
                                    void *user_data)
 {
     uint64_t *p = (uint64_t *)user_data;
@@ -277,7 +641,7 @@ static void test_uc_hook_cached_uaf(void)
 
     uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
 
-    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)test_uc_hook_cached_cb,
+    OK(uc_hook_add(uc, &h, UC_HOOK_CODE, test_uc_hook_cached_cb,
                    (void *)&count, 1, 0));
 
     OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
@@ -399,12 +763,20 @@ static void test_noexec(void)
 }
 
 TEST_LIST = {
+    {"test_uc_ctl_parallel_translation", test_uc_ctl_parallel_translation},
     {"test_uc_ctl_mode", test_uc_ctl_mode},
     {"test_uc_ctl_page_size", test_uc_ctl_page_size},
     {"test_uc_ctl_arch", test_uc_ctl_arch},
     {"test_uc_ctl_time_out", test_uc_ctl_time_out},
     {"test_uc_ctl_exits", test_uc_ctl_exits},
+    {"test_uc_ctl_exit_mode_change", test_uc_ctl_exit_mode_change},
     {"test_uc_ctl_tb_cache", test_uc_ctl_tb_cache},
+    {"test_uc_ctl_first_translation", test_uc_ctl_first_translation},
+    {"test_uc_ctl_tb_growth", test_uc_ctl_tb_growth},
+    {"test_uc_ctl_tb_capacity", test_uc_ctl_tb_capacity},
+    {"test_uc_ctl_tb_capacity_in_hook", test_uc_ctl_tb_capacity_in_hook},
+    {"test_uc_ctl_sparse_pages", test_uc_ctl_sparse_pages},
+    {"test_uc_ctl_close_translated_page", test_uc_ctl_close_translated_page},
 #ifdef UNICORN_HAS_ARM
     {"test_uc_ctl_change_page_size", test_uc_ctl_change_page_size},
     {"test_uc_ctl_arm_cpu", test_uc_ctl_arm_cpu},

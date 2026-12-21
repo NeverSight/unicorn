@@ -1777,7 +1777,6 @@
 #define do_cpu_init do_cpu_init_x86_64
 #define do_cpu_sipi do_cpu_sipi_x86_64
 #define x86_cpu_exec_enter x86_cpu_exec_enter_x86_64
-#define x86_cpu_exec_exit x86_cpu_exec_exit_x86_64
 #define x86_ldub_phys x86_ldub_phys_x86_64
 #define x86_lduw_phys x86_lduw_phys_x86_64
 #define x86_ldl_phys x86_ldl_phys_x86_64
@@ -1894,6 +1893,4 @@
 #define restore_state_to_opc restore_state_to_opc_x86_64
 #define x86_cpu_xsave_all_areas x86_cpu_xsave_all_areas_x86_64
 #define x86_cpu_xrstor_all_areas x86_cpu_xrstor_all_areas_x86_64
-#define cpu_get_fp80 cpu_get_fp80_x86_64
-#define cpu_set_fp80 cpu_set_fp80_x86_64
 #endif

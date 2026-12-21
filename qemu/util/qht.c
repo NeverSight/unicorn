@@ -1,4 +1,5 @@
 /*
+ * Modified by NeverD contributors, 2026-12-19: size the initial block cache on demand.
  * qht.c - QEMU Hash Table, designed to scale for read-mostly workloads.
  *
  * Copyright (C) 2016, Emilio G. Cota <cota@braap.org>
@@ -154,11 +155,6 @@ static inline size_t qht_elems_to_buckets(size_t n_elems)
     return pow2ceil(n_elems / QHT_BUCKET_ENTRIES);
 }
 
-static inline void qht_head_init(struct qht_bucket *b)
-{
-    memset(b, 0, sizeof(*b));
-}
-
 static inline
 struct qht_bucket *qht_map_to_bucket(const struct qht_map *map, uint32_t hash)
 {
@@ -220,8 +216,10 @@ static void qht_map_destroy(struct qht_map *map)
 {
     size_t i;
 
-    for (i = 0; i < map->n_buckets; i++) {
-        qht_chain_destroy(&map->buckets[i]);
+    if (map->n_added_buckets) {
+        for (i = 0; i < map->n_buckets; i++) {
+            qht_chain_destroy(&map->buckets[i]);
+        }
     }
     qemu_vfree(map->buckets);
     g_free(map);
@@ -230,7 +228,7 @@ static void qht_map_destroy(struct qht_map *map)
 static struct qht_map *qht_map_create(size_t n_buckets)
 {
     struct qht_map *map;
-    size_t i;
+    size_t bytes = sizeof(*map->buckets) * n_buckets;
 
     map = g_malloc(sizeof(*map));
     map->n_buckets = n_buckets;
@@ -244,16 +242,13 @@ static struct qht_map *qht_map_create(size_t n_buckets)
         map->n_added_buckets_threshold = 1;
     }
 
-    map->buckets = qemu_memalign(QHT_BUCKET_ALIGN,
-                                 sizeof(*map->buckets) * n_buckets);
-    for (i = 0; i < n_buckets; i++) {
-        qht_head_init(&map->buckets[i]);
-    }
+    map->buckets = qemu_memalign(QHT_BUCKET_ALIGN, bytes);
+    memset(map->buckets, 0, bytes);
     return map;
 }
 
 void qht_init(struct qht *ht, qht_cmp_func_t cmp, size_t n_elems,
-              unsigned int mode)
+              size_t min_grow, unsigned int mode)
 {
     struct qht_map *map;
     size_t n_buckets = qht_elems_to_buckets(n_elems);
@@ -261,6 +256,7 @@ void qht_init(struct qht *ht, qht_cmp_func_t cmp, size_t n_elems,
     g_assert(cmp);
     ht->cmp = cmp;
     ht->mode = mode;
+    ht->min_grow_buckets = qht_elems_to_buckets(min_grow);
     map = qht_map_create(n_buckets);
     ht->map = map;
 }
@@ -436,9 +432,8 @@ static __attribute__((noinline)) void qht_grow_maybe(struct uc_struct *uc, struc
     map = ht->map;
     /* another thread might have just performed the resize we were after */
     if (qht_map_needs_resize(map)) {
-        struct qht_map *new = qht_map_create(map->n_buckets * 2);
-
-        qht_do_resize(uc, ht, new);
+        size_t count = MAX(map->n_buckets * 2, ht->min_grow_buckets);
+        qht_do_resize(uc, ht, qht_map_create(count));
     }
 }
 
@@ -669,18 +664,20 @@ static void qht_do_resize_reset(struct uc_struct *uc, struct qht *ht, struct qht
 
     old = ht->map;
 
-    if (reset) {
-        qht_map_reset__all_locked(old);
-    }
-
     if (new == NULL) {
+        g_assert(reset);
+        qht_map_reset__all_locked(old);
         return;
     }
 
     g_assert(new->n_buckets != old->n_buckets);
-    data.ht = ht;
-    data.new = new;
-    qht_map_iter__all_locked(uc, old, &iter, &data);
+    /* A fresh empty map already satisfies a reset. Only a resize that
+     * preserves entries needs to walk and copy the old buckets. */
+    if (!reset) {
+        data.ht = ht;
+        data.new = new;
+        qht_map_iter__all_locked(uc, old, &iter, &data);
+    }
 
     ht->map = new;
     qht_map_destroy(old);

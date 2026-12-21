@@ -1,4 +1,5 @@
 /*
+ * Modified by NeverD contributors, 2026-12-19: size the initial block cache on demand.
  * Internal structs that QEMU exports to TCG
  *
  *  Copyright (c) 2003 Fabrice Bellard
@@ -23,6 +24,9 @@
 #include "qemu/thread.h"
 #include "qemu/qht.h"
 
+/* A short run starts with 4 KiB of buckets on a 64-bit host. On
+ * collision pressure, grow directly to the normal translation cache. */
+#define CODE_GEN_HTABLE_INITIAL  (1 << 8)
 #define CODE_GEN_HTABLE_BITS     15
 #define CODE_GEN_HTABLE_SIZE     (1 << CODE_GEN_HTABLE_BITS)
 

@@ -2,6 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: guard exit checks.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -2859,6 +2860,9 @@ void check_exit_request(TCGContext *tcg_ctx)
         return;
     }
 
+#ifdef TARGET_I386
+    gen_helper_x86_check_stop(tcg_ctx, tcg_ctx->cpu_env);
+#else
     TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
     TCGv pc = tcg_const_tl(tcg_ctx, 0);
     TCGv_i32 check_exit_address = tcg_const_i32(tcg_ctx, 0);
@@ -2874,6 +2878,7 @@ void check_exit_request(TCGContext *tcg_ctx)
     tcg_temp_free_i32(tcg_ctx, check_exit_address);
     tcg_temp_free(tcg_ctx, pc);
     tcg_temp_free_ptr(tcg_ctx, puc);
+#endif
 }
 
 static void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)

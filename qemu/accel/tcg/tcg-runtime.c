@@ -2,6 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
  * Modified by NeverD contributors, 2026-10-04: bounded successor lookup.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -30,6 +31,9 @@
 #include "exec/exec-all.h"
 #include "exec/tb-lookup.h"
 #include "tcg/tcg.h"
+#ifdef TARGET_I386
+#include "translate-all.h"
+#endif
 
 #include <uc_priv.h>
 
@@ -157,11 +161,14 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     /* An indirect exit can walk the successor's page tables before returning
      * to cpu_exec. Retire a completed single step before this speculative
      * translation can raise a guest instruction abort. */
-    if (uc_use_bounded_step(uc) && uc->emu_counter >= uc->emu_count) {
+    uint32_t count_flags = uc_count_cflags(uc);
+    if ((count_flags == CF_UC_COUNT || uc_use_bounded_step(uc)) &&
+        uc->emu_counter >= uc->emu_count) {
         return uc->tcg_ctx->code_gen_epilogue;
     }
 
-    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, curr_cflags());
+    uint32_t cflags = curr_cflags() | count_flags;
+    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, cflags);
     if (tb == NULL) {
         return uc->tcg_ctx->code_gen_epilogue;
     }
@@ -173,11 +180,10 @@ void HELPER(exit_atomic)(CPUArchState *env)
     cpu_loop_exit_atomic(env_cpu(env), GETPC());
 }
 
-void HELPER(check_exit_request)(void *p, target_ulong pc,
-                                uint32_t check_exit_address,
-                                uint32_t in_delay_slot) {
-    uc_engine *uc = p;
-
+static inline void check_run_exit(uc_engine *uc, target_ulong pc,
+                                  bool check_exit_address, bool in_delay_slot,
+                                  uintptr_t retaddr)
+{
     /*
      * Exit addresses are run-specific while translated blocks are cached.
      * Check at execution time so a block chained during an earlier run cannot
@@ -191,20 +197,58 @@ void HELPER(check_exit_request)(void *p, target_ulong pc,
     }
 
     if (cpu_loop_exit_requested(uc->cpu) && !in_delay_slot) {
-        // There are stil something we have to before exiting to be compatible with previous behaviors
-
-        // from cpu_tb_exec
         if (uc->nested_level == 1) {
-            // Only unlock (allow writing to JIT area) if we are the outmost uc_emu_start
+            /* Only the outermost run owns the executable buffer. */
             tb_exec_unlock(uc);
         }
         uc->cpu->tcg_exit_req = 0;
 
         if (uc->skip_sync_pc_on_exit) {
+#ifdef TARGET_I386
+            if (uc->emu_count > 1 && !uc->count_hook) {
+                x86_refund_redirect(uc->cpu, retaddr);
+            }
+#endif
             uc->skip_sync_pc_on_exit = false;
             cpu_loop_exit(uc->cpu);
         } else {
-            cpu_loop_exit_restore(uc->cpu, GETPC());
+            cpu_loop_exit_restore(uc->cpu, retaddr);
         }
     }
 }
+
+void HELPER(check_exit_request)(void *p, target_ulong pc,
+                                uint32_t check_exit_address,
+                                uint32_t in_delay_slot)
+{
+    check_run_exit(p, pc, check_exit_address, in_delay_slot, GETPC());
+}
+
+#ifdef TARGET_I386
+/* Split the two common checks so the backend can guard the calls without
+ * decoding argument values or changing the register allocator's barriers. */
+void HELPER(x86_check_entry)(void *p, target_ulong pc)
+{
+    check_run_exit(p, pc, true, false, GETPC());
+}
+
+void HELPER(x86_check_stop)(CPUArchState *env)
+{
+    check_run_exit(env->uc, 0, false, false, GETPC());
+}
+
+/* These hooks supply a completed instruction, not a before-instruction
+ * event. Stop at its successor unless the observer wrote a different PC.
+ * The completed instruction keeps its charge in either case. */
+void HELPER(x86_check_insn)(CPUArchState *env, target_ulong next)
+{
+    uc_engine *uc = env->uc;
+    if (cpu_loop_exit_requested(uc->cpu)) {
+        if (!uc->skip_sync_pc_on_exit) {
+            env->eip = next;
+            uc->skip_sync_pc_on_exit = true;
+        }
+        check_run_exit(uc, 0, false, false, GETPC());
+    }
+}
+#endif

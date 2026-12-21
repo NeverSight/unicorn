@@ -1,5 +1,6 @@
 /*
  * OS includes and handling of OS dependencies
+ * Modified by NeverD contributors, 2026-12-19: guarded RAM page allocation.
  *
  * This header exists to pull in some common system headers that
  * most code in QEMU will want, and to fix up some possible issues with
@@ -328,6 +329,13 @@ void *qemu_memalign(size_t alignment, size_t size);
 void *qemu_anon_ram_alloc(struct uc_struct *uc, size_t size, uint64_t *align);
 void qemu_vfree(void *ptr);
 void qemu_anon_ram_free(struct uc_struct *uc, void *ptr, size_t size);
+
+#if defined(__linux__) && defined(CONFIG_MADVISE) && defined(MADV_GUARD_INSTALL)
+#define QEMU_HAVE_GUARD_POOL
+struct RAMBlock;
+void qemu_try_ram_page(struct uc_struct *uc, struct RAMBlock *block);
+void qemu_free_ram_page(struct uc_struct *uc, struct RAMBlock *block);
+#endif
 
 #define QEMU_MADV_INVALID -1
 

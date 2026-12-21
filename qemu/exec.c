@@ -2,6 +2,7 @@
  *  Virtual page mapping
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-19: external RAM aliases and small dispatches.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -63,6 +64,11 @@ struct PhysPageEntry {
 #define P_L2_SIZE (1 << P_L2_BITS)
 
 #define P_L2_LEVELS (((ADDR_SPACE_BITS - TARGET_PAGE_BITS - 1) / P_L2_BITS) + 1)
+/* Reserve paths for both ends of a section and their shared prefix. */
+#define P_SECTION_NODES (3 * P_L2_LEVELS)
+/* A code range, data range and stack, or the pieces of a split mapping,
+ * can share a bounded linear dispatch without allocating radix nodes. */
+#define P_DIRECT_SECTIONS 4
 
 typedef PhysPageEntry Node[P_L2_SIZE];
 
@@ -81,6 +87,8 @@ struct AddressSpaceDispatch {
      * The bottom level has pointers to MemoryRegionSections.
      */
     PhysPageEntry phys_map;
+    /* Keep an uncompressed root while adding disjoint sections. */
+    PhysPageEntry full_root;
     PhysPageMap map;
     struct uc_struct *uc;
 };
@@ -156,8 +164,11 @@ static void phys_page_set_level(PhysPageMap *map, PhysPageEntry *lp,
 
     while (*nb && lp < &p[P_L2_SIZE]) {
         if ((*index & (step - 1)) == 0 && *nb >= step) {
-            lp->skip = 0;
-            lp->ptr = leaf;
+            /* Clearing a large leaf must restore an empty branch. A
+             * later, smaller mapping may have to descend through it. */
+            bool empty = level && leaf == PHYS_SECTION_UNASSIGNED;
+            lp->skip = empty;
+            lp->ptr = empty ? PHYS_MAP_NODE_NIL : leaf;
             *index += step;
             *nb -= step;
         } else {
@@ -174,8 +185,7 @@ static void phys_page_set(AddressSpaceDispatch *d,
 #ifdef TARGET_ARM
     struct uc_struct *uc = d->uc;
 #endif
-    /* Wildly overreserve - it doesn't matter much. */
-    phys_map_node_reserve(d, &d->map, 3 * P_L2_LEVELS);
+    phys_map_node_reserve(d, &d->map, P_SECTION_NODES);
 
     phys_page_set_level(&d->map, &d->phys_map, &index, &nb, leaf, P_L2_LEVELS - 1);
 }
@@ -273,9 +283,17 @@ static MemoryRegionSection *phys_page_find(AddressSpaceDispatch *d, hwaddr addr)
 
     if (section_covers_addr(&sections[lp.ptr], addr)) {
         return &sections[lp.ptr];
-    } else {
-        return &sections[PHYS_SECTION_UNASSIGNED];
     }
+    /* In a direct dispatch the root names the first real section. Only
+     * disjoint, page-aligned ranges are appended in this form. */
+    if (!d->map.nodes_nb) {
+        for (unsigned n = lp.ptr + 1; n < d->map.sections_nb; ++n) {
+            if (section_covers_addr(&sections[n], addr)) {
+                return &sections[n];
+            }
+        }
+    }
+    return &sections[PHYS_SECTION_UNASSIGNED];
 }
 
 /* Called from RCU critical section */
@@ -606,7 +624,9 @@ void cpu_exec_realizefn(CPUState *cpu)
 {
     CPUClass *cc = CPU_GET_CLASS(cpu);
 
-    cc->tcg_initialize(cpu->uc);
+    if (cpu->uc->tcg_ctx->code_gen_prologue) {
+        cc->tcg_initialize(cpu->uc);
+    }
     tlb_init(cpu);
 }
 
@@ -910,6 +930,145 @@ static void register_multipage(struct uc_struct *uc, FlatView *fv,
     phys_page_set(d, start_addr >> TARGET_PAGE_BITS, num_pages, section_index);
 }
 
+/* Permission changes leave the interval and its IOTLB index intact.
+ * A split section or an inherited attribute needs a full update. */
+bool flatview_update_readonly(FlatView *fv, MemoryRegion *mr)
+{
+    MemoryRegionSection *s = phys_page_find(fv->dispatch, mr->addr);
+    if (s->mr != mr || s->offset_within_region ||
+        s->offset_within_address_space != mr->addr ||
+        !int128_eq(s->size, mr->size)) {
+        return false;
+    }
+    s->readonly = mr->readonly;
+    return true;
+}
+
+static void set_section_pages(AddressSpaceDispatch *d,
+                              const MemoryRegionSection *s, uint16_t index)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = d->uc;
+#endif
+    phys_page_set(d, s->offset_within_address_space >> TARGET_PAGE_BITS,
+                  int128_getlo(s->size) >> TARGET_PAGE_BITS, index);
+}
+
+/* A direct leaf or a compacted tree cannot be edited in place. Rebuild
+ * its paths once, retaining the live section numbers. Also recycle empty
+ * paths if a stream of removals and insertions visits new addresses. */
+static bool prepare_dispatch_update(AddressSpaceDispatch *d)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = d->uc;
+#endif
+    PhysPageMap *map = &d->map;
+    unsigned i;
+
+    if (d->full_root.skip &&
+        map->nodes_nb <= P_SECTION_NODES * map->sections_nb) {
+        d->phys_map = d->full_root;
+        return true;
+    }
+    for (i = 1; i < map->sections_nb; ++i) {
+        MemoryRegionSection *s = &map->sections[i];
+        if (s->mr->subpage || int128_gethi(s->size) ||
+            ((s->offset_within_address_space | int128_getlo(s->size)) &
+             ~TARGET_PAGE_MASK)) {
+            return false;
+        }
+    }
+    map->nodes_nb = 0;
+    d->phys_map = (PhysPageEntry){ .ptr = PHYS_MAP_NODE_NIL, .skip = 1 };
+    for (i = 1; i < map->sections_nb; ++i) {
+        set_section_pages(d, &map->sections[i], i);
+    }
+    return true;
+}
+
+/* Edit a live dispatch of disjoint whole pages. The topology commit
+ * flushes IOTLB entries before the CPU can use a moved section. */
+bool flatview_change_dispatch(FlatView *fv, MemoryRegionSection *section,
+                              hwaddr first, hwaddr last, bool removing)
+{
+    AddressSpaceDispatch *d = fv->dispatch;
+    struct uc_struct *uc = d->uc;
+    PhysPageMap *map = &d->map;
+    unsigned i, index = 0;
+
+    if (map->sections_nb != fv->nr + 1 ||
+        map->sections_nb >= TARGET_PAGE_SIZE ||
+        map->sections_nb > UINT16_MAX) {
+        return false;
+    }
+    if (removing) {
+        MemoryRegionSection *old =
+            phys_page_find(d, section->offset_within_address_space);
+        if (!MemoryRegionSection_eq(old, section)) {
+            return false;
+        }
+        index = old - map->sections;
+    }
+    /* Keep the original direct leaf as the first lookup. Slot zero is
+     * unassigned. A larger insertion expands all entries into the radix
+     * tree via prepare_dispatch_update, preserving their IOTLB indices. */
+    if (removing && fv->nr == 1) {
+        d->mru_section = NULL;
+        --map->sections_nb;
+        map->nodes_nb = 0;
+        d->full_root = (PhysPageEntry){ 0 };
+        d->phys_map = (PhysPageEntry){ .ptr = PHYS_MAP_NODE_NIL, .skip = 1 };
+        return true;
+    }
+    if (!map->nodes_nb && (removing || map->sections_nb <= P_DIRECT_SECTIONS)) {
+        d->mru_section = NULL;
+        if (removing) {
+            map->sections[index] = map->sections[--map->sections_nb];
+        } else {
+            unsigned slot = phys_section_add(uc, map, section);
+            if (!fv->nr) {
+                d->phys_map = (PhysPageEntry){ .ptr = slot };
+            }
+        }
+        return true;
+    }
+    if (!prepare_dispatch_update(d)) {
+        return false;
+    }
+
+    /* Appending or swapping can invalidate the MRU section. */
+    d->mru_section = NULL;
+    if (removing) {
+        set_section_pages(d, section, PHYS_SECTION_UNASSIGNED);
+        --map->sections_nb;
+        if (index != map->sections_nb) {
+            map->sections[index] = map->sections[map->sections_nb];
+            set_section_pages(d, &map->sections[index], index);
+        }
+    } else {
+        register_multipage(uc, fv, section);
+    }
+    d->full_root = d->phys_map;
+
+    /* Skip the shared prefix on lookups without compressing the nodes
+     * needed by the next insertion. phys_page_find checks the complete
+     * section bounds on every hit, including addresses outside the prefix. */
+    for (i = P_L2_LEVELS - 1; i > 0; --i) {
+        unsigned shift = TARGET_PAGE_BITS + i * P_L2_BITS;
+        PhysPageEntry child;
+        if ((first >> shift) != (last >> shift)) {
+            break;
+        }
+        child = map->nodes[d->phys_map.ptr][(first >> shift) & (P_L2_SIZE - 1)];
+        if (!child.skip || child.ptr == PHYS_MAP_NODE_NIL) {
+            break;
+        }
+        d->phys_map.ptr = child.ptr;
+        ++d->phys_map.skip;
+    }
+    return true;
+}
+
 /*
  * The range in *section* may look like this:
  *
@@ -921,6 +1080,18 @@ void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSe
 {
     MemoryRegionSection remain = *section;
     Int128 page_size = int128_make64(TARGET_PAGE_SIZE);
+
+    /* A single whole-page range needs no radix tree. The leaf lookup
+     * still checks section_covers_addr, including addresses on either
+     * side of the range. Further insertions may expand it into a tree. */
+    if (fv->nr == 1 && int128_ge(remain.size, page_size) &&
+        !((remain.offset_within_address_space | int128_getlo(remain.size)) &
+          ~TARGET_PAGE_MASK)) {
+        AddressSpaceDispatch *d = flatview_to_dispatch(fv);
+        d->phys_map.ptr = phys_section_add(uc, &d->map, &remain);
+        d->phys_map.skip = 0;
+        return;
+    }
 
     /* register first subpage */
     if (remain.offset_within_address_space & ~TARGET_PAGE_MASK) {
@@ -955,73 +1126,39 @@ void flatview_add_to_dispatch(struct uc_struct *uc, FlatView *fv, MemoryRegionSe
     register_subpage(uc, fv, &remain);
 }
 
-static ram_addr_t find_ram_offset_last(struct uc_struct *uc, ram_addr_t size)
+/* TB page keys use RAM offsets, independently of guest physical
+ * addresses and host pointers. Keep the list ordered by offset so
+ * the tail really is the end of allocated RAM, even for mixed sizes.
+ * After a removal, find a fitting gap and its predecessor in one pass. */
+static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size,
+                                  RAMBlock **previous)
 {
-    ram_addr_t result = 0;
-    RAMBlock *block = uc->ram_list.last_block;
+    RAMBlock *block;
+    ram_addr_t offset = 0;
+    bool gaps = false;
 
-    result = block->offset + block->max_length;
-
-    if (result + size > RAM_ADDR_MAX) {
-        abort();
-    }
-    return result;
-}
-
-/* Allocate space within the ram_addr_t space that governs the
- * dirty bitmaps.
- * Called with the ramlist lock held.
- */
-static ram_addr_t find_ram_offset(struct uc_struct *uc, ram_addr_t size)
-{
-    RAMBlock *block, *next_block;
-    ram_addr_t offset = RAM_ADDR_MAX, mingap = RAM_ADDR_MAX;
-
-    assert(size != 0); /* it would hand out same offset multiple times */
-
-    if (QLIST_EMPTY_RCU(&uc->ram_list.blocks)) {
-        return 0;
-    }
-
+    assert(size != 0);
+    *previous = uc->ram_list.last_block;
     if (!uc->ram_list.freed) {
-        return find_ram_offset_last(uc, size);
-    }
-
-    RAMBLOCK_FOREACH(block) {
-        ram_addr_t candidate, next = RAM_ADDR_MAX;
-
-        /* Align blocks to start on a 'long' in the bitmap
-         * which makes the bitmap sync'ing take the fast path.
-         */
-        candidate = block->offset + block->max_length;
-        candidate = ROUND_UP(candidate, BITS_PER_LONG << TARGET_PAGE_BITS);
-
-        /* Search for the closest following block
-         * and find the gap.
-         */
-        RAMBLOCK_FOREACH(next_block) {
-            if (next_block->offset >= candidate) {
-                next = MIN(next, next_block->offset);
+        if (*previous) {
+            offset = (*previous)->offset + (*previous)->max_length;
+        }
+    } else {
+        *previous = NULL;
+        RAMBLOCK_FOREACH(block) {
+            assert(block->offset >= offset);
+            if (block->offset - offset >= size) {
+                return offset;
             }
+            gaps |= block->offset != offset;
+            offset = block->offset + block->max_length;
+            *previous = block;
         }
-
-        /* If it fits remember our place and remember the size
-         * of gap, but keep going so that we might find a smaller
-         * gap to fill so avoiding fragmentation.
-         */
-        if (next - candidate >= size && next - candidate < mingap) {
-            offset = candidate;
-            mingap = next - candidate;
-        }
+        uc->ram_list.last_block = *previous;
+        uc->ram_list.freed = gaps;
     }
 
-    if (offset == RAM_ADDR_MAX) {
-        fprintf(stderr, "Failed to find gap of requested size: %" PRIu64 "\n",
-                (uint64_t)size);
-        abort();
-    }
-
-    return offset;
+    return size <= RAM_ADDR_MAX - offset ? offset : RAM_ADDR_INVALID;
 }
 
 void *qemu_ram_get_host_addr(RAMBlock *rb)
@@ -1049,13 +1186,43 @@ size_t qemu_ram_pagesize(RAMBlock *rb)
     return rb->page_size;
 }
 
+/* External mappings can share any subrange, including at different
+ * offsets within their guest pages. Keep ordinary RAM off this path. */
+static void update_host_aliases(struct uc_struct *uc, RAMBlock *block, bool add)
+{
+    RAMBlock *other;
+    uintptr_t start = (uintptr_t)block->host;
+
+    RAMBLOCK_FOREACH(other) {
+        if (other == block || !(other->flags & RAM_PREALLOC) ||
+            !ramblock_host_overlap(other, start, block->used_length, NULL)) {
+            continue;
+        }
+        if (add) {
+            ++other->host_aliases;
+            ++block->host_aliases;
+        } else {
+            assert(other->host_aliases);
+            --other->host_aliases;
+        }
+    }
+}
+
 static void ram_block_add(struct uc_struct *uc, RAMBlock *new_block)
 {
-    RAMBlock *block;
-    RAMBlock *last_block = NULL;
+    RAMBlock *previous;
 
-    new_block->offset = find_ram_offset(uc, new_block->max_length);
+    new_block->offset = find_ram_offset(uc, new_block->max_length, &previous);
+    if (new_block->offset == RAM_ADDR_INVALID) {
+        uc->invalid_error = UC_ERR_NOMEM;
+        return;
+    }
 
+#ifdef QEMU_HAVE_GUARD_POOL
+    if (!new_block->host) {
+        qemu_try_ram_page(uc, new_block);
+    }
+#endif
     if (!new_block->host) {
         new_block->host = phys_mem_alloc(uc, new_block->max_length,
                 &new_block->mr->align);
@@ -1070,29 +1237,12 @@ static void ram_block_add(struct uc_struct *uc, RAMBlock *new_block)
         // memory_try_enable_merging(new_block->host, new_block->max_length);
     }
 
-    /* Keep the list sorted from biggest to smallest block.  Unlike QTAILQ,
-     * QLIST (which has an RCU-friendly variant) does not have insertion at
-     * tail, so save the last element in last_block.
-     */
-    if (uc->ram_list.freed || new_block->max_length > uc->target_page_size) {
-        RAMBLOCK_FOREACH(block) {
-            last_block = block;
-            if (block->max_length < new_block->max_length) {
-                break;
-            }
-        }
+    if (previous) {
+        QLIST_INSERT_AFTER_RCU(previous, new_block, next);
     } else {
-        last_block = uc->ram_list.last_block;
-        block = NULL;
-    }
-
-    if (block) {
-        QLIST_INSERT_BEFORE_RCU(block, new_block, next);
-    } else if (last_block) {
-        QLIST_INSERT_AFTER_RCU(last_block, new_block, next);
-        uc->ram_list.last_block = new_block;
-    } else { /* list is empty */
         QLIST_INSERT_HEAD_RCU(&uc->ram_list.blocks, new_block, next);
+    }
+    if (!QLIST_NEXT(new_block, next)) {
         uc->ram_list.last_block = new_block;
     }
     uc->ram_list.mru_block = NULL;
@@ -1140,6 +1290,9 @@ RAMBlock *qemu_ram_alloc_from_ptr(struct uc_struct *uc, ram_addr_t size, void *h
         return NULL;
     }
 
+    if (host) {
+        update_host_aliases(uc, new_block, true);
+    }
     return new_block;
 }
 
@@ -1148,12 +1301,125 @@ RAMBlock *qemu_ram_alloc(struct uc_struct *uc, ram_addr_t size, MemoryRegion *mr
     return qemu_ram_alloc_from_ptr(uc, size, NULL, mr);
 }
 
+/* Partial protection and unmapping divide the descriptors, not the
+ * allocation. Keep the original size and guard page for final release. */
+struct RAMBacking {
+    uint8_t *host;
+    ram_addr_t size;
+    unsigned refs;
+};
+
+/* Drop only complete host pages inside a retired anonymous slice. Guest
+ * pages can be smaller than host pages, so never round outwards. */
+static void discard_slice(RAMBlock *block, ram_addr_t offset, ram_addr_t size)
+{
+    uintptr_t first = (uintptr_t)(block->host + offset);
+    uintptr_t limit = QEMU_ALIGN_DOWN(first + size, block->page_size);
+
+    first = QEMU_ALIGN_UP(first, block->page_size);
+    if (first < limit) {
+#ifdef _WIN32
+        VirtualFree((void *)first, limit - first, MEM_DECOMMIT);
+#else
+        qemu_madvise((void *)first, limit - first, QEMU_MADV_DONTNEED);
+#endif
+    }
+}
+
+static void retire_ram_gap(struct uc_struct *uc, RAMBlock *block,
+                           ram_addr_t offset, ram_addr_t size)
+{
+    if (uc->l1_map) {
+        ram_addr_t start = block->offset + offset;
+        mmap_lock();
+        tb_invalidate_phys_range(uc, start, start + size);
+        mmap_unlock();
+    }
+    if (!(block->flags & RAM_PREALLOC)) {
+        discard_slice(block, offset, size);
+    }
+    uc->ram_list.freed = true;
+}
+
+bool qemu_ram_split_block(MemoryRegion *mr, struct uc_ram_slice *slices,
+                          unsigned count)
+{
+    struct uc_struct *uc = mr->uc;
+    RAMBlock *source = mr->ram_block;
+    struct RAMBacking *backing = source->backing;
+    ram_addr_t end = 0;
+    unsigned i;
+
+    assert(count);
+    if (backing) {
+        backing->refs += count - 1;
+    } else if (!(source->flags & RAM_PREALLOC)) {
+        backing = g_malloc(sizeof(*backing));
+        if (!backing) {
+            return false;
+        }
+        backing->host = source->host;
+        backing->size = source->max_length;
+        backing->refs = count;
+    }
+
+    if (source->host_aliases) {
+        update_host_aliases(uc, source, false);
+    }
+    /* Preserve the offset order and RAM identity of every retained
+     * interval. Only a gap made by unmapping needs invalidation. */
+    for (i = 0; i < count; ++i) {
+        struct uc_ram_slice *slice = &slices[i];
+        RAMBlock *block = slice->region->ram_block;
+        assert(slice->offset >= end);
+        assert(slice->size <= source->max_length - slice->offset);
+        if (slice->offset > end) {
+            retire_ram_gap(uc, source, end, slice->offset - end);
+        }
+        end = slice->offset + slice->size;
+        block->mr = slice->region;
+        block->host = source->host + slice->offset;
+        block->backing = backing;
+        block->offset = source->offset + slice->offset;
+        block->used_length = block->max_length = slice->size;
+        block->flags = source->flags;
+        block->page_size = source->page_size;
+        QLIST_INSERT_BEFORE_RCU(source, block, next);
+    }
+    if (end < source->max_length) {
+        retire_ram_gap(uc, source, end, source->max_length - end);
+    }
+    QLIST_REMOVE_RCU(source, next);
+    if (uc->ram_list.last_block == source) {
+        uc->ram_list.last_block = slices[count - 1].region->ram_block;
+    }
+    uc->ram_list.mru_block = NULL;
+    if (source->host_aliases) {
+        for (i = 0; i < count; ++i) {
+            update_host_aliases(uc, slices[i].region->ram_block, true);
+        }
+    }
+    return true;
+}
+
 static void reclaim_ramblock(struct uc_struct *uc, RAMBlock *block)
 {
-    if (block->flags & RAM_PREALLOC) {
-        ;
-    } else if (false) {
-    } else {
+    struct RAMBacking *backing = block->backing;
+#ifdef QEMU_HAVE_GUARD_POOL
+    if (block->pool) {
+        qemu_free_ram_page(uc, block);
+        g_free(block);
+        return;
+    }
+#endif
+    if (backing) {
+        if (--backing->refs == 0) {
+            qemu_anon_ram_free(uc, backing->host, backing->size);
+            g_free(backing);
+        } else if (uc->flat_views) {
+            discard_slice(block, 0, block->used_length);
+        }
+    } else if (!(block->flags & RAM_PREALLOC)) {
         qemu_anon_ram_free(uc, block->host, block->max_length);
     }
     g_free(block);
@@ -1169,6 +1435,9 @@ void qemu_ram_free(struct uc_struct *uc, RAMBlock *block)
     //    ram_block_notify_remove(block->host, block->max_length);
     //}
 
+    if (block->host_aliases) {
+        update_host_aliases(uc, block, false);
+    }
     QLIST_REMOVE_RCU(block, next);
     uc->ram_list.mru_block = NULL;
     uc->ram_list.freed = true;
@@ -1569,12 +1838,49 @@ static bool prepare_mmio_access(MemoryRegion *mr)
     return true;
 }
 
+#ifdef TARGET_I386
+/* A host edit between runs can affect reusable translations, even through
+ * a non-executable alias. Use RAM offsets, never a guest virtual lookup.
+ * Writes from a live callback still use the explicit PC restart contract. */
+static void invalidate_host_write(struct uc_struct *uc, MemoryRegion *mr,
+                                  uintptr_t host, ram_addr_t size)
+{
+    RAMBlock *block = mr->ram_block;
+    RAMBlock *other;
+    if (!uc->init_done || uc->nested_level ||
+        (!(mr->perms & UC_PROT_EXEC) && !block->host_aliases) ||
+        !tcg_nb_tbs(uc->tcg_ctx)) {
+        return;
+    }
+    mmap_lock();
+    if (mr->perms & UC_PROT_EXEC) {
+        ram_addr_t first = block->offset + (host - (uintptr_t)block->host);
+        tb_invalidate_phys_range(uc, first, first + size);
+    }
+    if (block->host_aliases) {
+        RAMBLOCK_FOREACH(other) {
+            ram_addr_t start;
+            if (other == block || !(other->flags & RAM_PREALLOC) ||
+                !(other->mr->perms & UC_PROT_EXEC)) {
+                continue;
+            }
+            ram_addr_t len = ramblock_host_overlap(other, host, size, &start);
+            if (len) {
+                tb_invalidate_phys_range(uc, start, start + len);
+            }
+        }
+    }
+    mmap_unlock();
+}
+#endif
+
 /* Called within RCU critical section.  */
 static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, hwaddr addr,
                                            MemTxAttrs attrs,
                                            const void *ptr,
                                            hwaddr len, hwaddr addr1,
-                                           hwaddr l, MemoryRegion *mr)
+                                           hwaddr l, MemoryRegion *mr,
+                                           bool host_write)
 {
     uint8_t *ram_ptr;
     uint64_t val;
@@ -1583,7 +1889,9 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
     const uint8_t *buf = ptr;
 
     for (;;) {
-        if (!memory_access_is_direct(mr, true)) {
+        /* Host API writes may initialize read-only RAM. They must not
+         * change guest permissions, even while copying a snapshot. */
+        if (!memory_access_is_direct(mr, !host_write)) {
             release_lock |= prepare_mmio_access(mr);
             l = memory_access_size(mr, l, addr1);
             /* XXX: could force current_cpu to NULL to avoid
@@ -1595,6 +1903,9 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
             /* RAM case */
             ram_ptr = qemu_ram_ptr_length(fv->root->uc, mr->ram_block, addr1, &l, false);
             memcpy(ram_ptr, buf, l);
+#ifdef TARGET_I386
+            invalidate_host_write(uc, mr, (uintptr_t)ram_ptr, l);
+#endif
         }
 
         if (release_lock) {
@@ -1616,6 +1927,26 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
     return result;
 }
 
+/* uc_mem_write has already checked the entire request. A top-level
+ * RAM interval needs no further translation. Resolve layered mappings
+ * again after COW, and keep device writes on their ordinary dispatch. */
+static bool write_mapped_memory(AddressSpace *as, MemoryRegion *mr,
+                                hwaddr addr, const uint8_t *buf, hwaddr len)
+{
+    struct uc_struct *uc = as->uc;
+    FlatView *fv = address_space_to_flatview(as);
+    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+    hwaddr offset, l = len;
+
+    if (mr->ram && mr->container == as->root && !uc->snapshot_level) {
+        offset = addr - mr->addr;
+    } else {
+        mr = flatview_translate(uc, fv, addr, &offset, &l, true, attrs);
+    }
+    return flatview_write_continue(uc, fv, addr, attrs, buf, len,
+                                   offset, l, mr, true) == MEMTX_OK;
+}
+
 /* Called from RCU critical section.  */
 static MemTxResult flatview_write(struct uc_struct *uc, FlatView *fv, hwaddr addr, MemTxAttrs attrs,
                                   const void *buf, hwaddr len)
@@ -1628,7 +1959,7 @@ static MemTxResult flatview_write(struct uc_struct *uc, FlatView *fv, hwaddr add
     l = len;
     mr = flatview_translate(uc, fv, addr, &addr1, &l, true, attrs);
     result = flatview_write_continue(uc, fv, addr, attrs, buf, len,
-                                     addr1, l, mr);
+                                     addr1, l, mr, false);
 
     return result;
 }
@@ -1809,6 +2140,7 @@ void cpu_exec_init_all(struct uc_struct *uc)
      * up front what their requirements are.
      */
     finalize_target_page_bits(uc);
+    uc->write_mem = write_mapped_memory;
     memory_map_init(uc);
     io_mem_init(uc);
 }

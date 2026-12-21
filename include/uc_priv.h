@@ -2,6 +2,8 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
+/* Modified by NeverD contributors, 2026-12-19: execution state and contexts. */
+
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
 
@@ -9,7 +11,6 @@
 #include <stdio.h>
 
 #include "qemu.h"
-#include "qemu/xxhash.h"
 #include "unicorn/unicorn.h"
 #include "list.h"
 
@@ -74,7 +75,7 @@ typedef struct {
 
 typedef void (*reg_reset_t)(struct uc_struct *uc);
 
-typedef bool (*uc_write_mem_t)(AddressSpace *as, hwaddr addr,
+typedef bool (*uc_write_mem_t)(AddressSpace *as, MemoryRegion *mr, hwaddr addr,
                                const uint8_t *buf, hwaddr len);
 
 typedef bool (*uc_read_mem_t)(AddressSpace *as, hwaddr addr, uint8_t *buf,
@@ -108,6 +109,14 @@ typedef MemoryRegion *(*uc_args_uc_ram_size_ptr_t)(struct uc_struct *,
                                                    hwaddr begin, size_t size,
                                                    uint32_t perms, void *ptr);
 
+struct uc_ram_slice {
+    ram_addr_t offset;
+    ram_addr_t size;
+    MemoryRegion *region;
+};
+
+typedef bool (*uc_split_ram_t)(MemoryRegion *mr, struct uc_ram_slice *slices,
+                               unsigned count);
 typedef void (*uc_mem_unmap_t)(struct uc_struct *, MemoryRegion *mr);
 
 typedef MemoryRegion *(*uc_memory_mapping_t)(struct uc_struct *, hwaddr addr);
@@ -117,7 +126,7 @@ typedef void (*uc_memory_filter_t)(MemoryRegion *, int32_t);
 typedef bool (*uc_flatview_copy_t)(struct uc_struct *, FlatView *, FlatView *,
                                    bool);
 
-typedef void (*uc_readonly_mem_t)(MemoryRegion *mr, bool readonly);
+typedef void (*uc_protect_ram_t)(MemoryRegion *mr, uint32_t perms);
 
 typedef int (*uc_cpus_init)(struct uc_struct *, const char *);
 
@@ -174,14 +183,13 @@ struct hook {
                          // address (depends on hook type)
     void *callback;      // a uc_cb_* type
     void *user_data;
-    GHashTable *hooked_regions; // The regions this hook instrumented on
 };
 
-// Add an inline hook to helper_table
+// Emit a call to this inline hook.
 typedef void (*uc_add_inline_hook_t)(struct uc_struct *uc, struct hook *hk,
                                      void **args, int args_len);
 
-// Delete a hook from helper_table
+// Release cached metadata for an inline hook.
 typedef void (*uc_del_inline_hook_t)(struct uc_struct *uc, struct hook *hk);
 
 // Return the size of a CPU context
@@ -306,15 +314,21 @@ struct uc_struct {
     uc_memory_mapping_t memory_mapping;
     uc_memory_filter_t memory_filter_subregions;
     uc_flatview_copy_t flatview_copy;
+    uc_split_ram_t split_ram;
     uc_mem_unmap_t memory_unmap;
     uc_mem_unmap_t memory_moveout;
     uc_mem_unmap_t memory_movein;
-    uc_readonly_mem_t readonly_mem;
+    uc_protect_ram_t protect_ram;
     uc_cpus_init cpus_init;
     uc_target_page_init target_page;
     uc_softfloat_initialize softfloat_initialize;
     uc_tcg_flush_tlb tcg_flush_tlb;
+    uc_args_uc_t refresh_tlb_hooks;
+    // Republish run state that generated code tests without the engine.
+    uc_args_uc_t refresh_fast_guard;
     uc_invalidate_tb_t uc_invalidate_tb;
+    void (*invalidate_trace)(struct uc_struct *uc, const struct hook *hook);
+    void (*invalidate_exit)(struct uc_struct *uc, uint64_t exit_pc);
     uc_gen_tb_t uc_gen_tb;
     uc_tb_flush_t tb_flush;
     uc_add_inline_hook_t add_inline_hook;
@@ -371,6 +385,7 @@ struct uc_struct {
     struct list hook[UC_HOOK_MAX];
     struct list hooks_to_del;
     int hooks_count[UC_HOOK_MAX];
+    unsigned traced_runs;
 
     // hook to count number of instructions for uc_emu_start()
     uc_hook count_hook;
@@ -394,7 +409,12 @@ struct uc_struct {
     uint64_t invalid_addr; // invalid address to be accessed
     int invalid_error;     // invalid memory code: 1 = READ, 2 = WRITE, 3 = CODE
 
-    int use_exits;
+    uint64_t traced_begin;
+    /* The x86-64 emitter can test these adjacent fields in one load.
+     * A level of one with both high fields zero is a plain outer run. */
+    uint16_t nested_level;
+    uint16_t use_exits;
+    int active_hook_entries;
     uint64_t exits[UC_MAX_NESTED_LEVEL]; // When multiple exits is not enabled.
     GTree *ctl_exits; // addresses where emulation stops (@until param of
                       // uc_emu_start()) Also see UC_CTL_USE_EXITS for more
@@ -403,6 +423,7 @@ struct uc_struct {
     int thumb; // thumb mode for ARM
     MemoryRegion **mapped_blocks;
     uint32_t mapped_block_count;
+    uint32_t mapped_mmio_count;
     uint32_t mapped_block_cache_index;
     void *qemu_thread_data; // to support cross compile to Windows
                             // (qemu-thread-win32.c)
@@ -417,14 +438,12 @@ struct uc_struct {
     uint64_t next_pc; // save next PC for some special cases
     bool hook_insert; // insert new hook at begin of the hook list (append by
                       // default)
-    bool first_tb; // is this the first Translation-Block ever generated since
-                   // uc_emu_start()?
+    bool scalar_entry; // One prefix attempt per eligible top-level x86 run.
     bool no_exit_request; // Disable check_exit_request temporarily. A
                           // workaround to treat the IT block as a whole block.
     bool init_done;       // Whether the initialization is done.
 
     sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
-    int nested_level;                         // Current nested_level
 
     struct TranslationBlock *last_tb; // The real last tb we executed.
 
@@ -443,19 +462,21 @@ struct uc_struct {
     bool skip_sync_pc_on_exit;
 };
 
+/* Context register access casts the payload to its target CPU state.
+ * Match the alignment of SIMD and floating-point register storage. */
+#define UC_CONTEXT_ALIGNMENT 16
+
 // Metadata stub for the variable-size cpu context used with uc_context_*()
 struct uc_context {
     size_t context_size;  // size of the real internal context structure
     uc_mode mode;         // the mode of this context
     uc_arch arch;         // the arch of this context
     int snapshot_level;   // the memory snapshot level to restore
-    bool ramblock_freed;  // wheter there was a some ramblock freed
-    RAMBlock *last_block; // The last element of the ramblock list
     FlatView *fv;         // The current flatview of the memory
     // The saved CPU state. Register readers treat this as the CPU's own state
     // type, whose 16-byte aligned fields an x86 compiler reads with aligned
     // vector operands, so the header must not leave it misaligned.
-    QEMU_ALIGN(16, char data[0]);
+    QEMU_ALIGN(UC_CONTEXT_ALIGNMENT, char data[0]);
 };
 
 // We have to support 32bit system so we can't hold uint64_t on void*
@@ -483,6 +504,23 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
     }
 }
 
+/* Both unobserved and instrumented x86 intervals may end at dispatch.
+ * Do not embed a halt for a particular run's exit in a reusable block.
+ * Observers of translation, block boundaries or fetches need the full
+ * translation path, including when they are added by a callback. */
+static inline bool uc_x86_trace_eligible(const uc_engine *uc)
+{
+    return uc->nested_level == 1 &&
+           (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64) &&
+           !uc->emu_count && !uc->count_hook && !uc->use_exits &&
+           !uc->hooks_count[UC_HOOK_BLOCK_IDX] &&
+           !uc->hooks_count[UC_HOOK_INSN_IDX] &&
+           !uc->hooks_count[UC_HOOK_EDGE_GENERATED_IDX] &&
+           !uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] &&
+           !uc->hooks_count[UC_HOOK_TLB_FILL_IDX] &&
+           !uc->hooks_count[UC_HOOK_MEM_FETCH_IDX];
+}
+
 // This function has to exist since we would like to accept uint32_t or
 // it's complex to achieve so.
 static inline int uc_addr_is_exit(uc_engine *uc, uint64_t addr)
@@ -490,64 +528,9 @@ static inline int uc_addr_is_exit(uc_engine *uc, uint64_t addr)
     if (uc->use_exits) {
         return g_tree_lookup(uc->ctl_exits, (gpointer)(&addr)) == (gpointer)1;
     } else {
-        return uc->exits[uc->nested_level - 1] == addr;
+        /* Cache requests made outside a run have no active exit. */
+        return uc->nested_level && uc->exits[uc->nested_level - 1] == addr;
     }
-}
-
-typedef struct HookedRegion {
-    uint64_t start;
-    uint64_t length;
-} HookedRegion;
-
-// hooked_regions related functions
-static inline guint hooked_regions_hash(const void *p)
-{
-    HookedRegion *region = (HookedRegion *)p;
-
-    return qemu_xxhash4(region->start, region->length);
-}
-
-static inline gboolean hooked_regions_equal(const void *lhs, const void *rhs)
-{
-    HookedRegion *l = (HookedRegion *)lhs;
-    HookedRegion *r = (HookedRegion *)rhs;
-
-    return l->start == r->start && l->length == r->length;
-}
-
-static inline void hooked_regions_add(struct hook *h, uint64_t start,
-                                      uint64_t length)
-{
-    HookedRegion tmp;
-    tmp.start = start;
-    tmp.length = length;
-
-    if (!g_hash_table_lookup(h->hooked_regions, (void *)&tmp)) {
-        HookedRegion *r = malloc(sizeof(HookedRegion));
-        r->start = start;
-        r->length = length;
-        g_hash_table_insert(h->hooked_regions, (void *)r, (void *)1);
-    }
-}
-
-static inline void hooked_regions_check_single(struct list_item *cur,
-                                               uint64_t start, uint64_t length)
-{
-    while (cur != NULL) {
-        if (HOOK_BOUND_CHECK((struct hook *)cur->data, start)) {
-            hooked_regions_add((struct hook *)cur->data, start, length);
-        }
-        cur = cur->next;
-    }
-}
-
-static inline void hooked_regions_check(uc_engine *uc, uint64_t start,
-                                        uint64_t length)
-{
-    // Only UC_HOOK_BLOCK and UC_HOOK_CODE might be wrongle cached!
-    hooked_regions_check_single(uc->hook[UC_HOOK_CODE_IDX].head, start, length);
-    hooked_regions_check_single(uc->hook[UC_HOOK_BLOCK_IDX].head, start,
-                                length);
 }
 
 /*

@@ -1,4 +1,5 @@
 # CMake setup for Unicorn 2.
+# Modified by NeverD contributors, 2026-12-19: x86 scalar execution, unit tests and throughput benchmark.
 # By Huitao Chen & Nguyen Anh Quynh, 2019-2020
 
 cmake_minimum_required(VERSION 3.5...3.20)
@@ -484,10 +485,10 @@ add_library(x86_64-softmmu STATIC
     qemu/target/i386/approx_28.c
     qemu/target/i386/helper.c
     qemu/target/i386/int_helper.c
-    qemu/target/i386/machine.c
     qemu/target/i386/mem_helper.c
     qemu/target/i386/misc_helper.c
     qemu/target/i386/mpx_helper.c
+    qemu/target/i386/scalar.c
     qemu/target/i386/seg_helper.c
     qemu/target/i386/smm_helper.c
     qemu/target/i386/svm_helper.c
@@ -1228,7 +1229,10 @@ if(UNICORN_HAS_X86)
         test_x86_enter_faults
         test_x86_status_flags
         test_x86_hook_flags
+        test_x86_budget
+        test_x86_scalar
         test_write_after
+        test_memory_observers
         test_x86_loop_targets
         test_x86_branch_targets
         test_ctl_cache_arguments)
@@ -1452,6 +1456,17 @@ endif()
 
 if(UNICORN_BUILD_TESTS)
     enable_testing()
+    if(UNICORN_HAS_X86 AND UNIX)
+        add_executable(bench_x86_throughput EXCLUDE_FROM_ALL
+            tests/benchmarks/x86/throughput.c)
+        target_link_libraries(bench_x86_throughput PRIVATE ${SAMPLES_LIB})
+        add_executable(bench_x86_state EXCLUDE_FROM_ALL
+            tests/benchmarks/x86/state.c)
+        target_link_libraries(bench_x86_state PRIVATE ${SAMPLES_LIB})
+        add_executable(bench_x86_branches EXCLUDE_FROM_ALL
+            tests/benchmarks/x86/branches.c)
+        target_link_libraries(bench_x86_branches PRIVATE ${SAMPLES_LIB})
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
        (UNICORN_HAS_X86 OR UNICORN_HAS_ARM OR UNICORN_HAS_AARCH64))
         add_executable(test_pre_entry_deadline
@@ -1459,11 +1474,23 @@ if(UNICORN_BUILD_TESTS)
         target_compile_options(test_pre_entry_deadline PRIVATE
             ${UNICORN_COMPILE_OPTIONS})
         if(TARGET unicorn_static)
-            target_link_libraries(test_pre_entry_deadline PRIVATE
-                unicorn_static pthread)
+            set(WRAP_TEST_LIB unicorn_static)
         else()
-            target_link_libraries(test_pre_entry_deadline PRIVATE
-                unicorn pthread)
+            set(WRAP_TEST_LIB unicorn)
+        endif()
+        target_link_libraries(test_pre_entry_deadline PRIVATE
+            ${WRAP_TEST_LIB} pthread)
+        if(UNICORN_HAS_X86 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+           NOT CMAKE_SYSTEM_PROCESSOR MATCHES "mips")
+            add_executable(test_x86_code_buffer
+                tests/unit/test_x86_code_buffer.c)
+            target_compile_options(test_x86_code_buffer PRIVATE
+                ${UNICORN_COMPILE_OPTIONS})
+            target_link_libraries(test_x86_code_buffer PRIVATE
+                ${WRAP_TEST_LIB} pthread)
+            set_property(TARGET test_x86_code_buffer APPEND_STRING PROPERTY
+                LINK_FLAGS " -Wl,--wrap=mmap,--wrap=mmap64")
+            add_test(test_x86_code_buffer test_x86_code_buffer)
         endif()
         set_property(TARGET test_pre_entry_deadline APPEND_STRING PROPERTY
             LINK_FLAGS " -Wl,--wrap=pthread_create")

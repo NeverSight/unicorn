@@ -2,6 +2,8 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: guard exits and lower scalar
+ * loops and short runs.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -330,7 +332,9 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define P_VEXL          0x80000         /* Set VEX.L = 1 */
 
 #define OPC_ARITH_EvIz	(0x81)
+#define OPC_ARITH_EbIb	(0x80)
 #define OPC_ARITH_EvIb	(0x83)
+#define OPC_ARITH_EvGv  (0x01)          /* ... plus (ARITH_FOO << 3) */
 #define OPC_ARITH_GvEv	(0x03)		/* ... plus (ARITH_FOO << 3) */
 #define OPC_ANDN        (0xf2 | P_EXT38)
 #define OPC_ADD_GvEv	(OPC_ARITH_GvEv | (ARITH_ADD << 3))
@@ -466,6 +470,7 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define OPC_SHIFT_cl	(0xd3)
 #define OPC_SARX        (0xf7 | P_EXT38 | P_SIMDF3)
 #define OPC_SHUFPS      (0xc6 | P_EXT)
+#define OPC_RORX        (0xf0 | P_EXT3A | P_SIMDF2)
 #define OPC_SHLX        (0xf7 | P_EXT38 | P_DATA16)
 #define OPC_SHRX        (0xf7 | P_EXT38 | P_SIMDF2)
 #define OPC_SHRD_Ib     (0xac | P_EXT)
@@ -492,6 +497,7 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define OPC_VZEROUPPER  (0x77 | P_EXT)
 #define OPC_XCHG_ax_r32	(0x90)
 
+#define OPC_GRP3_Eb	(0xf6 | P_REXB_RM)
 #define OPC_GRP3_Ev	(0xf7)
 #define OPC_GRP5	(0xff)
 #define OPC_GRP14       (0x73 | P_EXT | P_DATA16)
@@ -515,6 +521,7 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define SHIFT_SAR 7
 
 /* Group 3 opcode extensions for 0xf6, 0xf7.  To be used with OPC_GRP3.  */
+#define EXT3_TEST  0
 #define EXT3_NOT   2
 #define EXT3_NEG   3
 #define EXT3_MUL   4
@@ -1310,6 +1317,31 @@ static void tcg_out_addi(TCGContext *s, int reg, tcg_target_long val)
     }
 }
 
+static void tcg_out_nopn(TCGContext *s, int n)
+{
+    int i;
+    /* Emit 1 or 2 operand size prefixes for the standard one byte nop,
+     * "xchg %eax,%eax", forming "xchg %ax,%ax". All cores accept the
+     * duplicate prefix, and all of the interesting recent cores can
+     * decode and discard the duplicates in a single cycle.
+     */
+    tcg_debug_assert(n >= 1);
+    for (i = 1; i < n; ++i) {
+        tcg_out8(s, 0x66);
+    }
+    tcg_out8(s, 0x90);
+}
+
+/* A patchable direct branch has an aligned rel32 displacement. */
+static void tcg_out_align_jump(TCGContext *s, unsigned prefix)
+{
+    tcg_insn_unit *disp = s->code_ptr + prefix;
+    int gap = tcg_ptr_byte_diff(QEMU_ALIGN_PTR_UP(disp, 4), disp);
+    if (gap) {
+        tcg_out_nopn(s, gap);
+    }
+}
+
 /* Use SMALL != 0 to force a short forward branch.  */
 static void tcg_out_jxx(TCGContext *s, int opc, TCGLabel *l, int _small)
 {
@@ -1346,6 +1378,11 @@ static void tcg_out_jxx(TCGContext *s, int opc, TCGLabel *l, int _small)
         tcg_out_reloc(s, s->code_ptr, R_386_PC8, l, -1);
         s->code_ptr += 1;
     } else {
+#ifdef TARGET_I386
+        if (l == s->x86_cond_exit) {
+            tcg_out_align_jump(s, opc == -1 ? 1 : 2);
+        }
+#endif
         if (opc == -1) {
             tcg_out8(s, OPC_JMP_long);
         } else {
@@ -1626,8 +1663,58 @@ static void tcg_out_branch(TCGContext *s, int call, tcg_insn_unit *dest)
     }
 }
 
+#if defined(TARGET_I386) && TCG_TARGET_REG_BITS == 64
+/* Preserve the full TCG call boundary, including callback register writes.
+ * Only skip the call itself when neither stop condition can be true. */
+static void tcg_out_x86_exit_guard(TCGContext *s, tcg_insn_unit *dest,
+                                   bool entry)
+{
+    const int decr = (int)offsetof(ArchCPU, neg.icount_decr.u32) -
+                     (int)offsetof(ArchCPU, env);
+    TCGLabel *done = gen_new_label(s);
+
+    /* Match cpu_loop_exit_requested, including asynchronous cancellation. */
+    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, decr);
+    tcg_out8(s, 0);
+    if (entry) {
+        TCGLabel *slow = gen_new_label(s);
+        TCGReg uc = tcg_target_call_iarg_regs[0];
+        TCGReg pc = tcg_target_call_iarg_regs[1];
+        TCGReg level = tcg_target_call_iarg_regs[2];
+
+        /* Multiple exits need a tree lookup. Otherwise compare against
+         * exits[nested_level - 1] at run time, even on a direct chain. */
+        tcg_out_jxx(s, JCC_JS, slow, 1);
+        QEMU_BUILD_BUG_ON(UC_MAX_NESTED_LEVEL > UINT16_MAX);
+        QEMU_BUILD_BUG_ON(offsetof(uc_engine, use_exits) !=
+                          offsetof(uc_engine, nested_level) + sizeof(uint16_t));
+        /* A nonzero high half always exceeds the maximum nesting depth. */
+        tcg_out_ld(s, TCG_TYPE_I32, level, uc, offsetof(uc_engine, nested_level));
+        tgen_arithi(s, ARITH_CMP, level, UC_MAX_NESTED_LEVEL, 0);
+        tcg_out_jxx(s, JCC_JA, slow, 1);
+        tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv | P_REXW, pc, uc, level, 3,
+                                 offsetof(uc_engine, exits) - sizeof(uint64_t));
+        tcg_out_jxx(s, JCC_JNE, done, 1);
+        tcg_out_label(s, slow, s->code_ptr);
+    } else {
+        tcg_out_jxx(s, JCC_JNS, done, 1);
+    }
+    tcg_out_branch(s, 1, dest);
+    tcg_out_label(s, done, s->code_ptr);
+}
+#endif
+
 static inline void tcg_out_call(TCGContext *s, tcg_insn_unit *dest)
 {
+#if defined(TARGET_I386) && TCG_TARGET_REG_BITS == 64
+    if (dest == (tcg_insn_unit *)helper_x86_check_stop ||
+        dest == (tcg_insn_unit *)helper_x86_check_insn ||
+        dest == (tcg_insn_unit *)helper_x86_check_entry) {
+        tcg_out_x86_exit_guard(s, dest,
+                               dest == (tcg_insn_unit *)helper_x86_check_entry);
+        return;
+    }
+#endif
     tcg_out_branch(s, 1, dest);
 }
 
@@ -1636,20 +1723,35 @@ static void tcg_out_jmp(TCGContext *s, tcg_insn_unit *dest)
     tcg_out_branch(s, 0, dest);
 }
 
-static void tcg_out_nopn(TCGContext *s, int n)
+static void tcg_out_direct_jump(TCGContext *s, unsigned idx)
 {
-    int i;
-    /* Emit 1 or 2 operand size prefixes for the standard one byte nop,
-     * "xchg %eax,%eax", forming "xchg %ax,%ax". All cores accept the
-     * duplicate prefix, and all of the interesting recent cores can
-     * decode and discard the duplicates in a single cycle.
-     */
-    tcg_debug_assert(n >= 1);
-    for (i = 1; i < n; ++i) {
-        tcg_out8(s, 0x66);
+#ifdef TARGET_I386
+    /* When the sole incoming branch still points exactly at goto_tb,
+     * its own displacement can be the patch site. The following EIP
+     * store and exit_tb remain the ordinary unlinked continuation. */
+    TCGLabel *l = s->x86_cond_exit;
+    if (idx == 1 && l && l->has_value && l->u.value_ptr == s->code_ptr) {
+        TCGRelocation *r = QSIMPLEQ_FIRST(&l->relocs);
+        if (r && !QSIMPLEQ_NEXT(r, next) && r->type == R_386_PC32 &&
+            r->addend == -4 && !((uintptr_t)r->ptr & 3)) {
+            s->tb_jmp_insn_offset[idx] = tcg_ptr_byte_diff(r->ptr, s->code_buf);
+            return;
+        }
     }
-    tcg_out8(s, 0x90);
+#endif
+    tcg_out_align_jump(s, 1);
+    tcg_out8(s, OPC_JMP_long);
+    s->tb_jmp_insn_offset[idx] = tcg_current_code_size(s);
+    tcg_out32(s, 0);
 }
+
+#if defined(TARGET_X86_64) && TCG_TARGET_REG_BITS == 64 && UINTPTR_MAX == UINT64_MAX
+#define TCG_TARGET_HAS_TB_PREFIX
+#include "x86-loop.inc.c"
+#ifdef X86_SHORT_NATIVE
+#include "x86-short.inc.c"
+#endif
+#endif
 
 #include "../tcg-ldst.inc.c"
 
@@ -1762,12 +1864,7 @@ static inline void tcg_out_tlb_load(TCGContext *s, TCGReg addrlo, TCGReg addrhi,
        path function argument setup.  */
     tcg_out_mov(s, ttype, r1, addrlo);
 
-    // Unicorn: fast path if hookmem is not enable
-    if (!tcg_uc_has_hookmem(s))
-        tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
-    else
-        /* slow_path, so data access will go via load_helper() */
-        tcg_out_opc(s, OPC_JMP_long, 0, 0, 0);
+    tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
 
     label_ptr[0] = s->code_ptr;
     s->code_ptr += 4;
@@ -1964,9 +2061,11 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
         }
     }
 
-    /* "Tail call" to the helper, with the return address back inline.  */
-    tcg_out_push(s, retaddr);
-    tcg_out_jmp(s, qemu_st_helpers[opc & (MO_BSWAP | MO_SIZE)]);
+    /* Match the load path. The helper still receives the guest recovery
+     * address in its last argument. A real call keeps the host return
+     * predictor balanced when the store or a callback returns. */
+    tcg_out_call(s, qemu_st_helpers[opc & (MO_BSWAP | MO_SIZE)]);
+    tcg_out_jmp(s, l->raddr);
     return true;
 }
 
@@ -2248,18 +2347,17 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         break;
     case INDEX_op_goto_tb:
         if (s->tb_jmp_insn_offset) {
-            /* direct jump method */
-            int gap;
-            /* jump displacement must be aligned for atomic patching;
-             * see if we need to add extra nops before jump
-             */
-            gap = tcg_pcrel_diff(s, (void *)(QEMU_ALIGN_PTR_UP(s->code_ptr + 1, 4)));
-            if (gap != 1) {
-                tcg_out_nopn(s, gap - 1);
+#ifdef TCG_TARGET_HAS_TB_PREFIX
+            /* The guarded prefix and canonical path both commit EIP
+             * before chaining. Reuse the prefix jump (one opcode byte
+             * before the aligned displacement) and its reset stub. */
+            if (a0 == 0 && s->tb_jmp_reset_offset[0] != TB_JMP_RESET_OFFSET_INVALID) {
+                tcg_out_branch(s, 0,
+                               s->code_buf + s->tb_jmp_insn_offset[a0] - 1);
+                break;
             }
-            tcg_out8(s, OPC_JMP_long); /* jmp im */
-            s->tb_jmp_insn_offset[a0] = tcg_current_code_size(s);
-            tcg_out32(s, 0);
+#endif
+            tcg_out_direct_jump(s, a0);
         } else {
             /* indirect jump method */
             tcg_out_modrm_offset(s, OPC_GRP5, EXT5_JMPN_Ev, -1,
@@ -3668,6 +3766,11 @@ static void tcg_target_qemu_prologue(TCGContext *s)
 {
     int i, stack_addend;
 
+#if defined(TCG_TARGET_HAS_TB_PREFIX) && defined(X86_SHORT_NATIVE)
+    /* Private short-code slots live outside the resettable TB regions. */
+    s->code_ptr += X86_SHORT_CACHE_SIZE * X86_SHORT_SLOT_BYTES;
+    s->code_gen_prologue = s->code_ptr;
+#endif
     /* TB prologue */
 
     /* Reserve some stack space, also for TCG temps.  */
@@ -3721,11 +3824,10 @@ static void tcg_out_nop_fill(tcg_insn_unit *p, int count)
     memset(p, 0x90, count);
 }
 
-static void tcg_target_init(TCGContext *s)
+static void tcg_target_detect_features(void)
 {
 #ifdef CONFIG_CPUID_H
-    unsigned a, b, c, d, b7 = 0;
-    int max;
+    unsigned a, b, c, d, b7 = 0, max;
 
 #ifdef _MSC_VER
     int cpu_info[4];
@@ -3797,9 +3899,9 @@ static void tcg_target_init(TCGContext *s)
     __cpuid(cpu_info, 0x80000000);
     max = cpu_info[0];
 #else
-    max = __get_cpuid_max(0x8000000, 0);
+    max = __get_cpuid_max(0x80000000u, 0);
 #endif
-    if (max >= 1) {
+    if (max >= 0x80000001u) {
 #ifdef _MSC_VER
         __cpuid(cpu_info, 0x80000001);
         a = cpu_info[0];
@@ -3813,7 +3915,10 @@ static void tcg_target_init(TCGContext *s)
         have_lzcnt = (c & bit_LZCNT) != 0;
     }
 #endif /* CONFIG_CPUID_H */
+}
 
+static void tcg_target_init(TCGContext *s)
+{
     s->tcg_target_available_regs[TCG_TYPE_I32] = ALL_GENERAL_REGS;
     if (TCG_TARGET_REG_BITS == 64) {
         s->tcg_target_available_regs[TCG_TYPE_I64] = ALL_GENERAL_REGS;

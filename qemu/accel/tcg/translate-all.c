@@ -2,6 +2,7 @@
  *  Host code generation
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-19: RAM protection and exit invalidation.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -148,8 +149,14 @@ struct page_collection {
 # define L1_MAP_ADDR_SPACE_BITS  TARGET_PHYS_ADDR_SPACE_BITS
 #endif
 
-/* Size of the L2 (and L3, etc) page tables.  */
+/* Size of the L2 (and L3, etc) page tables. Use smaller nodes for
+ * sparse x86 code, reducing both zero-fill and full-cache flush work.
+ * The radix depth is still derived from the physical address width. */
+#ifdef TARGET_I386
+#define V_L2_BITS 6
+#else
 #define V_L2_BITS 10
+#endif
 #define V_L2_SIZE (1 << V_L2_BITS)
 
 /* Make sure all possible CPU event bits fit in tb->trace_vcpu_dstate */
@@ -162,7 +169,6 @@ QEMU_BUILD_BUG_ON(CPU_TRACE_DSTATE_MAX_EVENTS >
  */
 #define V_L1_MIN_BITS 4
 #define V_L1_MAX_BITS (V_L2_BITS + 3)
-#define V_L1_MAX_SIZE (1 << V_L1_MAX_BITS)
 
 static void page_table_config_init(struct uc_struct *uc)
 {
@@ -274,16 +280,12 @@ static int encode_search(struct uc_struct *uc, TranslationBlock *tb, uint8_t *bl
     return p - block;
 }
 
-/* The cpu state corresponding to 'searched_pc' is restored.
- * When reset_icount is true, current TB will be interrupted and
- * icount should be recalculated.
- */
-static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
-                                     uintptr_t searched_pc, bool reset_icount)
+/* Return the guest instruction containing this generated return
+ * address. A redirect only needs its index, not a state restore. */
+static int tb_search_insn(const TranslationBlock *tb, uintptr_t searched_pc,
+                          target_ulong *data)
 {
-    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
     uintptr_t host_pc = (uintptr_t)tb->tc.ptr;
-    CPUArchState *env = cpu->env_ptr;
     uint8_t *p = (uint8_t *)tb->tc.ptr + tb->tc.size;
     int i, j, num_insns = tb->icount;
 
@@ -301,16 +303,63 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
         }
         host_pc += decode_sleb128(&p);
         if (host_pc > searched_pc) {
-            goto found;
+            return i;
         }
     }
     return -1;
+}
 
- found:
+#ifdef TARGET_I386
+void x86_refund_redirect(CPUState *cpu, uintptr_t host_pc)
+{
+    TranslationBlock *tb = tcg_tb_lookup(cpu->uc->tcg_ctx, host_pc);
+    if (tb && (tb_cflags(tb) & CF_UC_COUNT)) {
+        target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
+        int i = tb_search_insn(tb, host_pc, data);
+        if (i >= 0) {
+            /* A probe that changes PC consumes its own instruction,
+             * unlike a precise retry of a self-modifying store. */
+            cpu->uc->emu_counter -= tb->icount - i - 1;
+        }
+    }
+}
+#endif
+
+/* The cpu state corresponding to 'searched_pc' is restored.
+ * When reset_icount is true, current TB will be interrupted and
+ * icount should be recalculated.
+ */
+static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
+                                     uintptr_t searched_pc, bool reset_icount)
+{
+    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
+    CPUArchState *env = cpu->env_ptr;
+    int i = tb_search_insn(tb, searched_pc, data);
+    int num_insns = tb->icount;
+    if (i < 0) {
+        return -1;
+    }
     if (reset_icount && (tb_cflags(tb) & CF_USE_ICOUNT)) {
         /* Reset the cycle counter to the start of the block
            and shift if to the number of actually executed instructions */
         cpu_neg(cpu)->icount_decr.u16.low += num_insns - i;
+    }
+    if (reset_icount && (tb_cflags(tb) & CF_UC_COUNT)) {
+        /* A precise SMC retry resumes at instruction i. Refund both the
+         * uncommitted instruction and its unexecuted successors. */
+        cpu->uc->emu_counter -= num_insns - i;
+    }
+    if (!reset_icount && !(tb_cflags(tb) & (CF_NOCACHE | CF_INVALID))) {
+        uintptr_t retaddr = searched_pc;
+        TCGRestoreEntry *entry = restore_set(cpu->uc->tcg_ctx, retaddr);
+        /* Move entries only on a miss. Both ways retain the full host PC
+         * and use the same TB validity check and flush lifetime. */
+        if (entry->host_pc != retaddr) {
+            entry[1] = entry[0];
+        }
+        entry->host_pc = retaddr;
+        entry->tb = tb;
+        memcpy(entry->data, data, sizeof(data));
     }
     restore_state_to_opc(env, tb, data);
 
@@ -341,6 +390,9 @@ bool cpu_restore_state(CPUState *cpu, uintptr_t host_pc, bool will_exit)
     check_offset = host_pc - (uintptr_t) uc->tcg_ctx->code_gen_buffer;
 
     if (check_offset < uc->tcg_ctx->code_gen_buffer_size) {
+        if (!will_exit && restore_cached_opc(tcg_ctx, cpu->env_ptr, host_pc)) {
+            return true;
+        }
         tb = tcg_tb_lookup(tcg_ctx, host_pc);
         if (tb) {
             cpu_restore_state_from_tb(cpu, tb, host_pc, will_exit);
@@ -368,7 +420,14 @@ static PageDesc *page_find_alloc(struct uc_struct *uc, tb_page_addr_t index, int
     void **lp;
     int i;
 
-    /* Level 1.  Always allocated.  */
+    /* A scalar-only engine has no translated pages. A probe before the
+     * first insertion should neither allocate nor walk the root. */
+    if (unlikely(!uc->l1_map)) {
+        if (!alloc) {
+            return NULL;
+        }
+        uc->l1_map = g_new0(void *, uc->v_l1_size);
+    }
     lp = uc->l1_map + ((index >> uc->v_l1_shift) & (uc->v_l1_size - 1));
 
     /* Level 2..N-1.  */
@@ -858,7 +917,6 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
     if (qemu_mprotect_rwx(buf, size)) {
         abort();
     }
-    qemu_madvise(buf, size, QEMU_MADV_HUGEPAGE);
 
     return buf;
 }
@@ -1006,13 +1064,61 @@ void free_code_gen_buffer(struct uc_struct *uc)
     }
 }
 #else
+#ifdef __linux__
+/* Keep one released buffer for the next engine of this target, so a short
+ * engine lifetime skips mapping, unmapping and first-touch faults. At most
+ * SPARE_CODE_RESIDENT bytes of it stay populated while it is unused. */
+#define SPARE_CODE_RESIDENT (1 * MiB)
+static struct {
+    int lock;
+    void *buf;
+    size_t size;
+} spare_code;
+
+static void spare_code_lock(void)
+{
+    while (__atomic_exchange_n(&spare_code.lock, 1, __ATOMIC_ACQUIRE)) {
+    }
+}
+
+static void spare_code_unlock(void)
+{
+    __atomic_store_n(&spare_code.lock, 0, __ATOMIC_RELEASE);
+}
+#endif
+
 void free_code_gen_buffer(struct uc_struct *uc)
 {
     TCGContext *tcg_ctx = uc->tcg_ctx;
-    if (tcg_ctx->initial_buffer) {
-        if (munmap(tcg_ctx->initial_buffer, tcg_ctx->initial_buffer_size)) {
-            perror("fail code_gen_buffer");
+    void *buf = tcg_ctx->initial_buffer;
+    size_t size = tcg_ctx->initial_buffer_size;
+
+    if (!buf) {
+        return;
+    }
+#ifdef __linux__
+    if (size > SPARE_CODE_RESIDENT) {
+        /* A flush rewinds code_gen_ptr below pages it already touched. */
+        size_t used = (char *)tcg_ctx->code_gen_ptr - (char *)buf;
+        if (used > SPARE_CODE_RESIDENT || tcg_ctx->tb_ctx.tb_flush_count) {
+            madvise((char *)buf + SPARE_CODE_RESIDENT,
+                    size - SPARE_CODE_RESIDENT, MADV_DONTNEED);
         }
+        spare_code_lock();
+        void *old = spare_code.buf;
+        size_t old_size = spare_code.size;
+        spare_code.buf = buf;
+        spare_code.size = size;
+        spare_code_unlock();
+        buf = old;
+        size = old_size;
+        if (!buf) {
+            return;
+        }
+    }
+#endif
+    if (munmap(buf, size)) {
+        perror("fail code_gen_buffer");
     }
 }
 
@@ -1025,6 +1131,16 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
     void *buf;
 #ifdef USE_MAP_JIT
     flags |= MAP_JIT;
+#endif
+#ifdef __linux__
+    spare_code_lock();
+    if (spare_code.buf && spare_code.size == size) {
+        buf = spare_code.buf;
+        spare_code.buf = NULL;
+        spare_code_unlock();
+        return buf;
+    }
+    spare_code_unlock();
 #endif
     buf = mmap(NULL, size, prot, flags, -1, 0);
     if (buf == MAP_FAILED) {
@@ -1065,26 +1181,38 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
     }
 #endif
 
-    /* Request large pages for the buffer.  */
-    qemu_madvise(buf, size, QEMU_MADV_HUGEPAGE);
-
     return buf;
 }
 #endif /* USE_STATIC_CODE_GEN_BUFFER, WIN32, POSIX */
 
-static inline void code_gen_alloc(struct uc_struct *uc, size_t tb_size)
+static bool code_gen_alloc(TCGContext *tcg_ctx)
 {
-    TCGContext *tcg_ctx = uc->tcg_ctx;
-    tcg_ctx->code_gen_buffer_size = size_code_gen_buffer(tb_size);
-    tcg_ctx->code_gen_buffer = alloc_code_gen_buffer(uc);
+    /* Leave page size to the host. Explicitly requesting transparent
+     * huge pages can stall a checked step on synchronous compaction when
+     * code generation first touches a new part of the buffer. */
+    tcg_ctx->code_gen_buffer = alloc_code_gen_buffer(tcg_ctx->uc);
+    if (!tcg_ctx->code_gen_buffer) {
+        return false;
+    }
     tcg_ctx->initial_buffer = tcg_ctx->code_gen_buffer;
     tcg_ctx->initial_buffer_size = tcg_ctx->code_gen_buffer_size;
-    uc->tcg_buffer_size = tcg_ctx->initial_buffer_size;
-    if (tcg_ctx->code_gen_buffer == NULL) {
-        fprintf(stderr, "Could not allocate dynamic translator buffer\n");
-        exit(1);
-    }
+    return true;
 }
+
+#ifdef TARGET_I386
+/* Either a native prefix or a regular TB can be the first producer of
+ * host code. Failure leaves the scalar engine ready to run or retry. */
+bool x86_init_codegen(TCGContext *s)
+{
+    if (!s->code_gen_buffer && !code_gen_alloc(s)) {
+        return false;
+    }
+    tcg_prologue_init(s);
+    CPU_GET_CLASS(s->uc->cpu)->tcg_initialize(s->uc);
+    tcg_region_init(s);
+    return true;
+}
+#endif
 
 static bool tb_cmp(struct uc_struct *uc, const void *ap, const void *bp)
 {
@@ -1104,7 +1232,8 @@ static void tb_htable_init(struct uc_struct *uc)
 {
     unsigned int mode = QHT_MODE_AUTO_RESIZE;
 
-    qht_init(&uc->tcg_ctx->tb_ctx.htable, tb_cmp, CODE_GEN_HTABLE_SIZE, mode);
+    qht_init(&uc->tcg_ctx->tb_ctx.htable, tb_cmp, CODE_GEN_HTABLE_INITIAL,
+             CODE_GEN_HTABLE_SIZE, mode);
 }
 
 
@@ -1114,7 +1243,11 @@ static void uc_tb_flush(struct uc_struct *uc) {
     tb_exec_lock(uc);
 }
 
-static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t len) 
+static void invalidate_phys_range(struct uc_struct *uc, ram_addr_t start,
+                                  ram_addr_t end, uint64_t exit_pc);
+
+static void invalidate_virtual_range(struct uc_struct *uc, uint64_t start_addr,
+                                     size_t len, uint64_t exit_pc)
 {
     tb_page_addr_t start, end;
 
@@ -1144,7 +1277,64 @@ static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t l
         return;
     }
 
-    tb_invalidate_phys_range(uc, start, end);
+    invalidate_phys_range(uc, start, end, exit_pc);
+}
+
+static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start, size_t len)
+{
+    invalidate_virtual_range(uc, start, len, 0);
+}
+
+struct trace_change {
+    TCGContext *tcg;
+    const struct hook *hook;
+};
+
+/* Invalidation unlinks chains and removes the TB from the page and jump
+ * tables. The host-PC tree itself stays intact until a flush. */
+static gboolean invalidate_trace_tb(gpointer key, gpointer value, gpointer data)
+{
+    struct trace_change *change = data;
+    const struct hook *hook = change->hook;
+    TranslationBlock *tb = value;
+    (void)key;
+
+    if (tb_cflags(tb) & (CF_INVALID | CF_NOCACHE)) {
+        return false;
+    }
+    /* A code observer may start inside the TB. Subtract in guest width
+     * so the final byte of an interval cannot overflow the comparison. */
+    target_ulong first = tb->pc - tb_code_before(tb);
+    if (hook->begin > hook->end ||
+        (tb->pc >= hook->begin && tb->pc <= hook->end) ||
+        ((hook->type & (UC_HOOK_CODE | UC_HOOK_TCG_OPCODE)) &&
+         (tb_covers_code(tb, hook->begin) ||
+          (first >= hook->begin && first <= hook->end)))) {
+        tb_phys_invalidate(change->tcg, tb, -1);
+    }
+    return false;
+}
+
+/* Check cached guest intervals only when trace hooks change. No guest
+ * address translation, page fault or per-hook region allocation is needed. */
+static void uc_invalidate_trace(struct uc_struct *uc, const struct hook *hook)
+{
+    struct trace_change change = { uc->tcg_ctx, hook };
+    if (!tcg_nb_tbs(change.tcg)) {
+        return;
+    }
+    if (!uc->nested_level && hook->begin > hook->end) {
+        uc_tb_flush(uc);
+        return;
+    }
+    mmap_lock();
+    tcg_tb_foreach(change.tcg, invalidate_trace_tb, &change);
+    mmap_unlock();
+}
+
+static void uc_invalidate_exit(struct uc_struct *uc, uint64_t exit_pc)
+{
+    invalidate_virtual_range(uc, exit_pc - 1, 1, exit_pc);
 }
 
 static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb) 
@@ -1180,14 +1370,14 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
                    (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cflags))) {
 
         tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
-        cpu->tb_jmp_cache[hash] = tb;
+        cpu_tb_jmp_cache_set(cpu, hash, tb);
 
         if (tb == NULL) {
             mmap_lock();
-            tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+            tb = tb_gen_code(cpu, pc, cs_base, flags, cflags, true);
             mmap_unlock();
             /* We add the TB in the virtual pc hash table for the fast lookup */
-            cpu->tb_jmp_cache[hash] = tb;
+            cpu_tb_jmp_cache_set(cpu, hash, tb);
         }
     }
 
@@ -1218,14 +1408,28 @@ void tcg_exec_init(struct uc_struct *uc, uint32_t tb_size)
     uc->tcg_ctx->uc = uc;
     page_init(uc);
     tb_htable_init(uc);
-    code_gen_alloc(uc, tb_size);
+    /* Freeze the effective size now, independently of later control
+     * writes. Only an ordinary POSIX mapping can be deferred without
+     * changing platform setup or adjusting the size during allocation. */
+    uc->tcg_ctx->code_gen_buffer_size = size_code_gen_buffer(tb_size);
+#if !defined(TARGET_I386) || defined(_WIN32) || defined(__mips__) || \
+    defined(USE_STATIC_CODE_GEN_BUFFER) || defined(USE_MAP_JIT)
+    if (!code_gen_alloc(uc->tcg_ctx)) {
+        fprintf(stderr, "Could not allocate dynamic translator buffer\n");
+        exit(1);
+    }
+#endif
+    uc->tcg_buffer_size = uc->tcg_ctx->code_gen_buffer_size;
+#ifndef TARGET_I386
     tb_exec_unlock(uc);
     tcg_prologue_init(uc->tcg_ctx);
     tb_exec_lock(uc);
+#endif
     /* cpu_interrupt_handler is not used in uc1 */
-    uc->l1_map = g_malloc0(sizeof(void *) * V_L1_MAX_SIZE);
     /* Invalidate / Cache TBs */
     uc->uc_invalidate_tb = uc_invalidate_tb;
+    uc->invalidate_trace = uc_invalidate_trace;
+    uc->invalidate_exit = uc_invalidate_exit;
     uc->uc_gen_tb = uc_gen_tb;
     uc->tb_flush = uc_tb_flush;
 
@@ -1239,60 +1443,49 @@ static inline void invalidate_page_bitmap(PageDesc *p)
 {
     assert_page_locked(p);
 
-    g_free(p->code_bitmap);
-    p->code_bitmap = NULL;
+    if (p->code_bitmap) {
+        g_free(p->code_bitmap);
+        p->code_bitmap = NULL;
+    }
     p->code_write_count = 0;
 }
 
-static void tb_clean_internal(void **p, int x)
+/* At final release there are no more lookups. Only the SMC bitmaps
+ * have separate ownership within a leaf. Free them as we walk the
+ * radix tree, without first clearing every descriptor for reuse. */
+static void tb_free_pages(void *node, int level)
 {
     int i;
-    void **q;
 
-    if (x <= 1) {
-        for (i = 0; i < V_L2_SIZE; i++) {
-            q = p[i];
-            if (q) {
-                g_free(q);
+    if (level == 0) {
+        PageDesc *pages = node;
+        for (i = 0; i < V_L2_SIZE; ++i) {
+            if (pages[i].code_bitmap) {
+                g_free(pages[i].code_bitmap);
             }
         }
-        g_free(p);
     } else {
-        for (i = 0; i < V_L2_SIZE; i++) {
-            q = p[i];
-            if (q) {
-                tb_clean_internal(q, x - 1);
+        void **children = node;
+        for (i = 0; i < V_L2_SIZE; ++i) {
+            if (children[i]) {
+                tb_free_pages(children[i], level - 1);
             }
         }
-        g_free(p);
     }
+    g_free(node);
 }
 
 void tb_cleanup(struct uc_struct *uc)
 {
-    int i, x;
-    void **p;
+    int i;
 
-    if (uc) {
-        if (uc->l1_map) {
-            x = uc->v_l2_levels;
-            if (x <= 0) {
-                for (i = 0; i < uc->v_l1_size; i++) {
-                    p = uc->l1_map[i];
-                    if (p) {
-                        g_free(p);
-                        uc->l1_map[i] = NULL;
-                    }
-                }
-            } else {
-                for (i = 0; i < uc->v_l1_size; i++) {
-                    p = uc->l1_map[i];
-                    if (p) {
-                        tb_clean_internal(p, x);
-                        uc->l1_map[i] = NULL;
-                    }
-                }
-            }
+    if (!uc->l1_map) {
+        return;
+    }
+    for (i = 0; i < uc->v_l1_size; ++i) {
+        if (uc->l1_map[i]) {
+            tb_free_pages(uc->l1_map[i], uc->v_l2_levels);
+            uc->l1_map[i] = NULL;
         }
     }
 }
@@ -1326,6 +1519,10 @@ static void page_flush_tb_1(struct uc_struct *uc, int level, void **lp)
 static void page_flush_tb(struct uc_struct *uc)
 {
     int i, l1_sz = uc->v_l1_size;
+
+    if (!uc->l1_map) {
+        return;
+    }
 
     for (i = 0; i < l1_sz; i++) {
         page_flush_tb_1(uc, uc->v_l2_levels, uc->l1_map + i);
@@ -1368,12 +1565,18 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
         cpu_tb_jmp_cache_clear(cpu);
     }
 #else
-    cpu_tb_jmp_cache_clear(cpu);
+    if (cpu->uc->tcg_ctx->code_gen_prologue) {
+        cpu_tb_jmp_cache_clear(cpu);
+    }
 #endif
 
-    qht_reset_size(cpu->uc, &cpu->uc->tcg_ctx->tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
+    qht_reset_size(cpu->uc, &cpu->uc->tcg_ctx->tb_ctx.htable,
+                   CODE_GEN_HTABLE_INITIAL);
     page_flush_tb(cpu->uc);
 
+#ifdef TARGET_I386
+    cpu->uc->tcg_ctx->x86_page_targets = NULL;
+#endif
     tcg_region_reset_all(cpu->uc->tcg_ctx);
     /* XXX: flush processor icache at this point if cache flush is
        expensive */
@@ -1469,6 +1672,11 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
 
     TB_FOR_EACH_JMP(dest, tb, n) {
         tb_reset_jump(tb, n);
+#ifdef TARGET_I386
+        if (!n) {
+            tb->x86_dispatch_ready = false;
+        }
+#endif
 #ifdef _MSC_VER
         atomic_and((long *)&tb->jmp_dest[n], (uintptr_t)NULL | 1);
 #else
@@ -1478,6 +1686,31 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
     }
     dest->jmp_list_head = (uintptr_t)NULL;
 }
+
+#ifdef TARGET_I386
+/* Only destinations of cross-page patches need a visit. An individually
+ * invalidated destination has no incoming edges but its storage remains
+ * valid until do_tb_flush discards the list and resets the code region. */
+void x86_unlink_pages(CPUState *cpu)
+{
+    TCGContext *s = cpu->uc->tcg_ctx;
+    TranslationBlock *dest = s->x86_page_targets;
+    bool locked;
+
+    if (!dest) {
+        return;
+    }
+    locked = tb_exec_is_locked(cpu->uc);
+    tb_exec_unlock(cpu->uc);
+    s->x86_page_targets = NULL;
+    do {
+        tb_jmp_unlink(dest);
+        dest->x86_page_target = false;
+        dest = dest->x86_page_next;
+    } while (dest);
+    tb_exec_change(cpu->uc, locked);
+}
+#endif
 
 /*
  * In user-mode, call with mmap_lock held.
@@ -1575,13 +1808,14 @@ static void build_page_bitmap(struct uc_struct *uc, PageDesc *p)
             /* NOTE: tb_end may be after the end of the page, but
                it is not a problem */
             tb_start = tb->pc & ~TARGET_PAGE_MASK;
-            tb_end = tb_start + tb->size;
+            tb_end = tb_start + tb_code_span(tb);
+            tb_start -= tb_code_before(tb);
             if (tb_end > TARGET_PAGE_SIZE) {
                 tb_end = TARGET_PAGE_SIZE;
              }
         } else {
             tb_start = 0;
-            tb_end = ((tb->pc + tb->size) & ~TARGET_PAGE_MASK);
+            tb_end = ((tb->pc + tb_code_span(tb)) & ~TARGET_PAGE_MASK);
         }
         qemu_bitmap_set(p->code_bitmap, tb_start, tb_end - tb_start);
     }
@@ -1692,7 +1926,7 @@ tb_link_page(struct uc_struct *uc, TranslationBlock *tb, tb_page_addr_t phys_pc,
 /* Called with mmap_lock held for user mode emulation.  */
 TranslationBlock *tb_gen_code(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
-                              uint32_t flags, int cflags)
+                              uint32_t flags, int cflags, bool requested)
 {
 #ifdef TARGET_ARM
     struct uc_struct *uc = cpu->uc;
@@ -1704,6 +1938,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     target_ulong virt_page2;
     tcg_insn_unit *gen_code_buf;
     int gen_code_size, search_size, max_insns;
+    unsigned budget_cap = 0;
+    bool retried = false;
 
     assert_memory_lock();
 #ifdef HAVE_PTHREAD_JIT_PROTECT
@@ -1726,14 +1962,37 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     if (max_insns > TCG_MAX_INSNS) {
         max_insns = TCG_MAX_INSNS;
     }
+    if (cflags & CF_UC_COUNT) {
+        /* Do not fetch beyond a short run just to determine the TB size. */
+        size_t left = cpu->uc->emu_count - cpu->uc->emu_counter;
+        if (left < max_insns) {
+            max_insns = left;
+            budget_cap = left;
+        }
+    }
     if (cpu->singlestep_enabled) {
         max_insns = 1;
     }
 
+#ifdef TARGET_I386
+    if (unlikely(!tcg_ctx->code_gen_prologue) && !x86_init_codegen(tcg_ctx)) {
+        return NULL;
+    }
+#endif
  buffer_overflow:
     tb = tcg_tb_alloc(tcg_ctx);
     if (unlikely(!tb)) {
-        /* flush must be done */
+        if (requested) {
+            /* A control request has no execution loop to restart. Inside
+             * a hook, a flush could also reclaim the caller's live code.
+             * Leave that request to the caller to retry after execution. */
+            if (cpu->uc->nested_level || retried) {
+                return NULL;
+            }
+            tb_flush(cpu);
+            retried = true;
+            goto buffer_overflow;
+        }
         tb_flush(cpu);
         mmap_unlock();
         /* Make the execution loop process the flush as soon as possible.  */
@@ -1751,12 +2010,26 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tb->trace_vcpu_dstate = *cpu->trace_dstate;
     tcg_ctx->tb_cflags = cflags;
  tb_overflow:
-
+#ifdef TARGET_I386
+    tb->x86_loop_size = 0;
+    tb->x86_loop_icount = 0;
+    tb->x86_loop_before = 0;
+    tb->x86_register_jump = 0;
+    tb->x86_dispatch_reg = 0;
+    tcg_ctx->x86_dispatch_pc = 0;
+    tb->x86_dispatch_ready = false;
+    tb->x86_page_target = false;
+#endif
     tcg_func_start(tcg_ctx);
 
     tcg_ctx->cpu = env_cpu(env);
     UC_TRACE_START(UC_TRACE_TB_TRANS);
     gen_intermediate_code(cpu, tb, max_insns);
+    /* Key a translation that reached the budget cap by its exact
+     * length. It must not split a later run's block or its callback. */
+    if (budget_cap && tb->icount == budget_cap) {
+        tb->cflags = (tb->cflags & ~CF_COUNT_MASK) | budget_cap;
+    }
     UC_TRACE_END(UC_TRACE_TB_TRANS, "[uc] translate tb 0x%" PRIx64 ": ", tb->pc);
     tcg_ctx->cpu = NULL;
 
@@ -1832,16 +2105,10 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     }
 
     /* check next page if needed */
-    virt_page2 = (pc + tb->size - 1) & TARGET_PAGE_MASK;
+    virt_page2 = (pc + tb_code_span(tb) - 1) & TARGET_PAGE_MASK;
     phys_page2 = -1;
     if ((pc & TARGET_PAGE_MASK) != virt_page2) {
         phys_page2 = get_page_addr_code(env, virt_page2);
-    }
-
-    /* Undoes tlb_set_dirty in notdirty_write. */
-    if (!uc_mem_hook_installed(cpu->uc, tb->pc)) {
-        tlb_reset_dirty_by_vaddr(cpu, pc & TARGET_PAGE_MASK,
-                                (pc & ~TARGET_PAGE_MASK) + tb->size);
     }
 
     /*
@@ -1870,7 +2137,7 @@ static void
 tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collection *pages,
                                       PageDesc *p, tb_page_addr_t start,
                                       tb_page_addr_t end,
-                                      uintptr_t retaddr)
+                                      uintptr_t retaddr, uint64_t exit_pc)
 {
     TranslationBlock *tb;
     tb_page_addr_t tb_start, tb_end;
@@ -1899,15 +2166,25 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
        the code */
     PAGE_FOR_EACH_TB(p, tb, n) {
         assert_page_locked(p);
+#ifdef TARGET_I386
+        /* Invalidation at exit_pc - 1 is conservative. A terminating branch
+         * ending exactly there has no embedded halt and remains valid. Never
+         * apply this exception to code writes or explicit cache removal. */
+        if (exit_pc && tb->size && tb->pc + tb_code_span(tb) == exit_pc &&
+            !(tb_cflags(tb) & CF_UC_EXIT)) {
+            continue;
+        }
+#endif
         /* NOTE: this is subtle as a TB may span two physical pages */
         if (n == 0) {
             /* NOTE: tb_end may be after the end of the page, but
                it is not a problem */
             tb_start = tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK);
-            tb_end = tb_start + tb->size;
+            tb_end = tb_start + tb_code_span(tb);
+            tb_start -= tb_code_before(tb);
         } else {
             tb_start = tb->page_addr[1];
-            tb_end = tb_start + ((tb->pc + tb->size) & ~TARGET_PAGE_MASK);
+            tb_end = tb_start + ((tb->pc + tb_code_span(tb)) & ~TARGET_PAGE_MASK);
         }
         // Unicorn: We may indeed generate a TB without any instruction which breaks qemu assumption.
         if ( (!(tb_end <= start || tb_start >= end)) || (tb_start == tb_end) ) {
@@ -1974,7 +2251,7 @@ void tb_invalidate_phys_page_range(struct uc_struct *uc, tb_page_addr_t start, t
         return;
     }
     pages = page_collection_lock(uc, start, end);
-    tb_invalidate_phys_page_range__locked(uc, pages, p, start, end, 0);
+    tb_invalidate_phys_page_range__locked(uc, pages, p, start, end, 0, 0);
     page_collection_unlock(pages);
 }
 
@@ -1987,7 +2264,8 @@ void tb_invalidate_phys_page_range(struct uc_struct *uc, tb_page_addr_t start, t
  *
  * Called with mmap_lock held for user-mode emulation.
  */
-void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t end)
+static void invalidate_phys_range(struct uc_struct *uc, ram_addr_t start,
+                                  ram_addr_t end, uint64_t exit_pc)
 {
     struct page_collection *pages;
     tb_page_addr_t next;
@@ -2005,9 +2283,15 @@ void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t
         if (pd == NULL) {
             continue;
         }
-        tb_invalidate_phys_page_range__locked(uc, pages, pd, start, bound, 0);
+        tb_invalidate_phys_page_range__locked(uc, pages, pd, start, bound, 0,
+                                              exit_pc);
     }
     page_collection_unlock(pages);
+}
+
+void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t end)
+{
+    invalidate_phys_range(uc, start, end, 0);
 }
 
 /* len must be <= 8 and start must be a multiple of len.
@@ -2016,7 +2300,7 @@ void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t
  *
  * Call with all @pages in the range [@start, @start + len[ locked.
  */
-void tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
+bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
                                   tb_page_addr_t start, int len,
                                   uintptr_t retaddr)
 {
@@ -2025,8 +2309,8 @@ void tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *
     assert_memory_lock();
 
     p = page_find(uc, start >> TARGET_PAGE_BITS);
-    if (!p) {
-        return;
+    if (!p || !p->first_tb) {
+        return false;
     }
 
     assert_page_locked(p);
@@ -2035,19 +2319,18 @@ void tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *
         build_page_bitmap(uc, p);
     }
     if (p->code_bitmap) {
-        unsigned int nr;
-        unsigned long b;
-
-        nr = start & ~TARGET_PAGE_MASK;
-        b = p->code_bitmap[BIT_WORD(nr)] >> (nr & (BITS_PER_LONG - 1));
-        if (b & ((1 << len) - 1)) {
+        unsigned nr = start & ~TARGET_PAGE_MASK;
+        /* Aliased host buffers need not have the same alignment. Check
+         * all affected bytes even when they span two bitmap words. */
+        if (find_next_bit(p->code_bitmap, nr + len, nr) < nr + len) {
             goto do_invalidate;
         }
     } else {
     do_invalidate:
         tb_invalidate_phys_page_range__locked(uc, pages, p, start, start + len,
-                                              retaddr);
+                                              retaddr, 0);
     }
+    return true;
 }
 
 /* user-mode: call with mmap_lock held */
@@ -2146,10 +2429,13 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
 
 static void tb_jmp_cache_clear_page(CPUState *cpu, target_ulong page_addr)
 {
-    unsigned int i, i0 = tb_jmp_cache_hash_page(cpu->uc, page_addr);
+    unsigned base = tb_jmp_cache_hash_page(cpu->uc, page_addr);
+    unsigned group = base >> TB_JMP_PAGE_BITS;
+    uint64_t bit = UINT64_C(1) << group;
 
-    for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
-        cpu->tb_jmp_cache[i0 + i] = NULL;
+    if (cpu->tb_jmp_groups & bit) {
+        cpu_tb_jmp_cache_clear_group(cpu, group);
+        cpu->tb_jmp_groups &= ~bit;
     }
 }
 
@@ -2159,6 +2445,9 @@ void tb_flush_jmp_cache(CPUState *cpu, target_ulong addr)
     struct uc_struct *uc = cpu->uc;
 #endif
 
+#ifdef TARGET_I386
+    x86_unlink_pages(cpu);
+#endif
     /* Discard jump cache entries for any tb which might potentially
        overlap the flushed page.  */
     tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
@@ -2196,6 +2485,7 @@ static bool tb_exec_is_locked(struct uc_struct *uc)
 static void tb_exec_change(struct uc_struct *uc, bool locked) {}
 #endif
 
+#ifdef HAVE_PTHREAD_JIT_PROTECT
 void tb_exec_lock(struct uc_struct *uc)
 {
     /* assumes sys_icache_invalidate already called */
@@ -2206,3 +2496,4 @@ void tb_exec_unlock(struct uc_struct *uc)
 {
     tb_exec_change(uc, false);
 }
+#endif

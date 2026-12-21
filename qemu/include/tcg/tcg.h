@@ -2,6 +2,7 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: cache recovery data and check pool bounds.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -612,6 +613,15 @@ struct tcg_region_state {
     size_t agg_size_full; /* aggregate size of full regions */
 };
 
+/* Cache only decoded instruction boundaries. The guest's registers, flags
+ * and memory always come from the live CPU at the time of the callback. */
+#define TCG_RESTORE_CACHE_SIZE 64
+typedef struct TCGRestoreEntry {
+    uintptr_t host_pc;
+    TranslationBlock *tb;
+    target_ulong data[TARGET_INSN_START_WORDS];
+} TCGRestoreEntry;
+
 struct TCGContext {
     uint8_t *pool_cur, *pool_end;
     TCGPool *pool_first, *pool_current, *pool_first_large;
@@ -674,7 +684,11 @@ struct TCGContext {
     TCGv_i32 delay_slot_flag;
 
     TCGTempSet free_temps[TCG_TYPE_COUNT * 2];
+
+    /* Scratch arrays filled before use. See tcg_context_init. */
     TCGTemp temps[TCG_MAX_TEMPS]; /* globals first, temps after */
+    uint16_t gen_insn_end_off[TCG_MAX_INSNS];
+    target_ulong gen_insn_data[TCG_MAX_INSNS][TARGET_INSN_START_WORDS];
 
     QTAILQ_HEAD(, TCGOp) ops, free_ops;
     QSIMPLEQ_HEAD(, TCGLabel) labels;
@@ -683,15 +697,21 @@ struct TCGContext {
        It does not take into account fixed registers */
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
 
-    uint16_t gen_insn_end_off[TCG_MAX_INSNS];
-    target_ulong gen_insn_data[TCG_MAX_INSNS][TARGET_INSN_START_WORDS];
-
     /* qemu/accel/tcg/translate-all.c */
     TBContext tb_ctx;
+    TCGRestoreEntry restore_cache[TCG_RESTORE_CACHE_SIZE];
+    /* Upper bound on x86 exits that can intersect a cached block. */
+    uint64_t x86_last_code_byte;
+    /* Same-page taken edge of the current x86 conditional branch. */
+    TCGLabel *x86_cond_exit;
+    /* Targets of address-space-dependent x86 jump patches. */
+    TranslationBlock *x86_page_targets;
+    /* Translated JMP rel target of the block being generated. Kept here,
+     * not in the TB, which stays within its current allocation size. */
+    uint64_t x86_dispatch_pc;
     /* qemu/include/exec/gen-icount.h */
     TCGOp *icount_start_insn;
     /* qemu/tcg/tcg.c */
-    GHashTable *helper_table;
     GHashTable *custom_helper_infos; // To support inline hooks.
     TCGv_ptr cpu_env;
     struct tcg_region_state region;
@@ -956,6 +976,9 @@ static inline bool tcg_op_buf_full(TCGContext *tcg_ctx)
 void *tcg_malloc_internal(TCGContext *s, int size);
 void tcg_pool_reset(TCGContext *s);
 TranslationBlock *tcg_tb_alloc(TCGContext *s);
+#ifdef TARGET_I386
+bool x86_init_codegen(TCGContext *s);
+#endif
 
 void tcg_region_init(TCGContext *tcg_ctx);
 void tcg_region_reset_all(TCGContext *tcg_ctx);
@@ -978,19 +1001,19 @@ size_t tcg_nb_tbs(TCGContext *tcg_ctx);
 static inline void *tcg_malloc(TCGContext *tcg_ctx, int size)
 {
     TCGContext *s = tcg_ctx;
-    uint8_t *ptr, *ptr_end;
+    uint8_t *ptr;
 
     /* ??? This is a weak placeholder for minimum malloc alignment.  */
     size = QEMU_ALIGN_UP(size, 8);
 
     ptr = s->pool_cur;
-    ptr_end = ptr + size;
-    if (unlikely(ptr_end > s->pool_end)) {
+    /* The pool starts empty. Do not form a pointer outside an allocation
+     * just to test whether the next allocation fits. */
+    if (unlikely(!ptr || size > s->pool_end - ptr)) {
         return tcg_malloc_internal(tcg_ctx, size);
-    } else {
-        s->pool_cur = ptr_end;
-        return ptr;
     }
+    s->pool_cur = ptr + size;
+    return ptr;
 }
 
 void tcg_context_init(TCGContext *s);
@@ -1141,6 +1164,7 @@ typedef struct TCGOpDef {
     const char *name;
     uint8_t nb_oargs, nb_iargs, nb_cargs, nb_args;
     uint8_t flags;
+    bool constraints_ready;
     TCGArgConstraint *args_ct;
     int *sorted_args;
 #if defined(CONFIG_DEBUG_TCG)
@@ -1165,7 +1189,8 @@ do {\
 
 bool tcg_op_supported(TCGOpcode op);
 
-void tcg_gen_callN(TCGContext *tcg_ctx, void *func, TCGTemp *ret, int nargs, TCGTemp **args);
+void tcg_gen_callN(TCGContext *tcg_ctx, unsigned id, TCGTemp *ret,
+                   int nargs, TCGTemp **args);
 
 TCGOp *tcg_emit_op(TCGContext *tcg_ctx, TCGOpcode opc);
 void tcg_op_remove(TCGContext *s, TCGOp *op);
@@ -1587,13 +1612,5 @@ struct jit_code_entry {
 
 void uc_del_inline_hook(uc_engine *uc, struct hook *hk);
 void uc_add_inline_hook(uc_engine *uc, struct hook *hk, void** args, int args_len);
-
-static inline bool tcg_uc_has_hookmem(TCGContext *s)
-{
-    return HOOK_EXISTS(s->uc, UC_HOOK_MEM_READ) ||
-        HOOK_EXISTS(s->uc, UC_HOOK_MEM_READ_AFTER) ||
-        HOOK_EXISTS(s->uc, UC_HOOK_MEM_WRITE) ||
-        HOOK_EXISTS(s->uc, UC_HOOK_MEM_WRITE_AFTER);
-}
 
 #endif /* TCG_H */

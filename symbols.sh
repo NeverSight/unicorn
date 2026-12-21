@@ -1,4 +1,5 @@
 #!/bin/bash
+# Modified by NeverD contributors, 2026-12-19: remove unused x86 execution and FP aliases.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -1779,7 +1780,6 @@ cpu_x86_get_descr_debug \
 do_cpu_init \
 do_cpu_sipi \
 x86_cpu_exec_enter \
-x86_cpu_exec_exit \
 x86_ldub_phys \
 x86_lduw_phys \
 x86_ldl_phys \
@@ -1896,8 +1896,6 @@ gen_intermediate_code \
 restore_state_to_opc \
 x86_cpu_xsave_all_areas \
 x86_cpu_xrstor_all_areas \
-cpu_get_fp80 \
-cpu_set_fp80 \
 "
 
 arm_SYMBOLS="

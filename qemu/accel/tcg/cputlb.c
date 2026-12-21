@@ -2,6 +2,7 @@
  *  Common CPU TLB handling
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-19: RAM and observer page tags.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -25,6 +26,7 @@
 #include "exec/cputlb.h"
 #include "exec/memory-internal.h"
 #include "exec/ram_addr.h"
+#include "exec/ramlist.h"
 #include "tcg/tcg.h"
 #include "exec/helper-proto.h"
 #include "qemu/atomic.h"
@@ -221,7 +223,10 @@ static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx,
     CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
     CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
 
-    tlb_mmu_resize_locked(env->uc, desc, fast, now);
+    /* A one-entry initial table has no useful occupancy history yet. */
+    if (fast->mask) {
+        tlb_mmu_resize_locked(env->uc, desc, fast, now);
+    }
     tlb_mmu_flush_locked(desc, fast);
 }
 
@@ -231,7 +236,14 @@ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
 
     tlb_window_reset(desc, now, 0);
     desc->n_used_entries = 0;
+#ifdef TARGET_I386
+    /* Reserve normal capacity, but initialize only slot zero until
+     * another translation needs this MMU mode. Both generated and
+     * interpreted lookups use the mask to determine the visible slots. */
+    fast->mask = 0;
+#else
     fast->mask = (n_entries - 1) << CPU_TLB_ENTRY_BITS;
+#endif
     fast->table = g_new(CPUTLBEntry, n_entries);
     desc->iotlb = g_new(CPUIOTLBEntry, n_entries);
     tlb_mmu_flush_locked(desc, fast);
@@ -247,12 +259,15 @@ static inline void tlb_n_used_entries_dec(CPUArchState *env, uintptr_t mmu_idx)
     env_tlb(env)->d[mmu_idx].n_used_entries--;
 }
 
+static void refresh_tlb_hooks(struct uc_struct *uc);
+
 void tlb_init(CPUState *cpu)
 {
     CPUArchState *env = cpu->env_ptr;
     int64_t now = get_clock_realtime();
     int i;
 
+    cpu->uc->refresh_tlb_hooks = refresh_tlb_hooks;
     /* All tlbs are initialized flushed. */
     env_tlb(env)->c.dirty = 0;
 
@@ -288,10 +303,12 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
     CPUArchState *env = cpu->env_ptr;
     uint16_t asked = data.host_int;
     uint16_t all_dirty, work, to_clean;
-    int64_t now = get_clock_realtime();
+    int64_t now;
 
     all_dirty = env_tlb(env)->c.dirty;
     to_clean = asked & all_dirty;
+    /* Only resizing an active TLB needs a window timestamp. */
+    now = to_clean ? get_clock_realtime() : 0;
     all_dirty &= ~to_clean;
     env_tlb(env)->c.dirty = all_dirty;
 
@@ -300,7 +317,14 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
         tlb_flush_one_mmuidx_locked(env, mmu_idx, now);
     }
 
-    cpu_tb_jmp_cache_clear(cpu);
+    /* Memory setup can flush several times before any code has been
+     * emitted. Only the TLB itself can contain entries at that point. */
+    if (cpu->uc->tcg_ctx->code_gen_prologue) {
+        cpu_tb_jmp_cache_clear(cpu);
+#ifdef TARGET_I386
+        x86_unlink_pages(cpu);
+#endif
+    }
 
     if (to_clean == ALL_MMUIDX_BITS) {
         env_tlb(env)->c.full_flush_count = env_tlb(env)->c.full_flush_count + 1;
@@ -367,6 +391,79 @@ static inline bool tlb_hit_page_anyprot(struct uc_struct *uc, CPUTLBEntry *tlb_e
 static inline bool tlb_entry_is_empty(const CPUTLBEntry *te)
 {
     return te->addr_read == -1 && te->addr_write == -1 && te->addr_code == -1;
+}
+
+/* Hooks are inclusive physical-address ranges. The fast path compares a
+ * virtual page tag, so classify its backing page here, not at translation
+ * time. The helper still checks the exact starting byte of each access. */
+static bool hook_on_page(const struct list *hooks, hwaddr first, hwaddr last)
+{
+    const struct list_item *item;
+
+    for (item = hooks->head; item; item = item->next) {
+        const struct hook *hook = item->data;
+        if (!hook->to_delete &&
+            (hook->begin > hook->end ||
+             (hook->begin <= last && hook->end >= first))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void set_hook_tags(struct uc_struct *uc, CPUTLBEntry *entry)
+{
+    hwaddr first = entry->paddr;
+    hwaddr last = first | (TARGET_PAGE_SIZE - 1);
+
+    if (entry->hook_slow & PAGE_READ) {
+        entry->addr_read &= ~TLB_FORCE_SLOW;
+    }
+    if (entry->hook_slow & PAGE_WRITE) {
+        entry->addr_write &= ~TLB_FORCE_SLOW;
+    }
+    entry->hook_slow = 0;
+
+    if (!(entry->addr_read & (TLB_FORCE_SLOW | TLB_MMIO)) &&
+        (hook_on_page(&uc->hook[UC_HOOK_MEM_READ_IDX], first, last) ||
+         hook_on_page(&uc->hook[UC_HOOK_MEM_READ_AFTER_IDX], first, last))) {
+        entry->addr_read |= TLB_FORCE_SLOW;
+        entry->hook_slow |= PAGE_READ;
+    }
+    if (!(entry->addr_write & (TLB_FORCE_SLOW | TLB_MMIO)) &&
+        (hook_on_page(&uc->hook[UC_HOOK_MEM_WRITE_IDX], first, last) ||
+         hook_on_page(&uc->hook[UC_HOOK_MEM_WRITE_AFTER_IDX], first, last))) {
+        entry->addr_write |= TLB_FORCE_SLOW;
+        entry->hook_slow |= PAGE_WRITE;
+    }
+}
+
+/* Keep virtual translations (and user TLB-fill callbacks) intact when
+ * changing observers, including entries currently in the victim cache. */
+static void refresh_tlb_hooks(struct uc_struct *uc)
+{
+    CPUArchState *env = uc->cpu->env_ptr;
+    CPUTLB *tlb = env_tlb(env);
+    unsigned mask;
+
+    for (mask = tlb->c.dirty; mask; mask &= mask - 1) {
+        int idx = ctz32(mask);
+        CPUTLBDescFast *fast = &tlb->f[idx];
+        size_t n = tlb_n_entries(fast);
+        size_t i;
+
+        for (i = 0; i < n; ++i) {
+            if (!tlb_entry_is_empty(&fast->table[i])) {
+                set_hook_tags(uc, &fast->table[i]);
+            }
+        }
+        for (i = 0; i < CPU_VTLB_SIZE; ++i) {
+            CPUTLBEntry *entry = &tlb->d[idx].vtable[i];
+            if (!tlb_entry_is_empty(entry)) {
+                set_hook_tags(uc, entry);
+            }
+        }
+    }
 }
 
 /* Called with tlb_c.lock held */
@@ -610,12 +707,14 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, target_ulong addr)
     tlb_flush_page_by_mmuidx_all_cpus_synced(src, addr, ALL_MMUIDX_BITS);
 }
 
-/* update the TLBs so that writes to code in the virtual page 'addr'
-   can be detected */
+/* Detect writes to newly translated RAM via any virtual mapping. */
 void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
 {
-    cpu_physical_memory_test_and_clear_dirty(ram_addr, TARGET_PAGE_SIZE,
-                                             DIRTY_MEMORY_CODE);
+    /* A writable alias can have a different virtual page, MMU index or
+     * execute permission. Re-arm all translations of the backing page
+     * once, when the first TB is linked, including observer-tagged ones. */
+    uintptr_t host = (uintptr_t)qemu_map_ram_ptr(uc, NULL, ram_addr);
+    tlb_reset_dirty(uc->cpu, host, TARGET_PAGE_SIZE);
 }
 
 /* update the TLB so that writes in physical page 'phys_addr' are no longer
@@ -636,49 +735,20 @@ void tlb_unprotect_code(struct uc_struct *uc, ram_addr_t ram_addr)
  * most usual is detecting writes to code regions which may invalidate
  * generated code.
  *
- * Other vCPUs might be reading their TLBs during guest execution, so we update
- * te->addr_write with atomic_set. We don't need to worry about this for
- * oversized guests as MTTCG is disabled for them.
- *
  * Called with tlb_c.lock held.
  */
 static void tlb_reset_dirty_range_locked(struct uc_struct *uc, CPUTLBEntry *tlb_entry,
                                          uintptr_t start, uintptr_t length)
 {
-    uintptr_t addr = tlb_entry->addr_write;
+    target_ulong addr = tlb_entry->addr_write;
 
-    if ((addr & (TLB_INVALID_MASK | TLB_MMIO |
-                 TLB_FORCE_SLOW | TLB_NOTDIRTY)) == 0) {
-        addr &= TARGET_PAGE_MASK;
-        addr += tlb_entry->addend;
-        if ((addr - start) < length) {
-#if TCG_OVERSIZED_GUEST
+    if (!(addr & (TLB_INVALID_MASK | TLB_MMIO | TLB_NOTDIRTY))) {
+        uintptr_t host = (uintptr_t)(addr & TARGET_PAGE_MASK) + tlb_entry->addend;
+        if (host - start < length || start - host < TARGET_PAGE_SIZE) {
             tlb_entry->addr_write |= TLB_NOTDIRTY;
-#else
-            tlb_entry->addr_write = tlb_entry->addr_write | TLB_NOTDIRTY;
-#endif
         }
     }
 }
-
-static void tlb_reset_dirty_range_by_vaddr_locked(struct uc_struct *uc, CPUTLBEntry *tlb_entry,
-                                                  target_ulong start, target_ulong length)
-{
-    uintptr_t addr = tlb_entry->addr_write;
-
-    if ((addr & (TLB_INVALID_MASK | TLB_MMIO |
-                 TLB_FORCE_SLOW | TLB_NOTDIRTY)) == 0) {
-        addr &= TARGET_PAGE_MASK;
-        if ((addr - start) < length) {
-#if TCG_OVERSIZED_GUEST
-            tlb_entry->addr_write |= TLB_NOTDIRTY;
-#else
-            tlb_entry->addr_write = tlb_entry->addr_write | TLB_NOTDIRTY;
-#endif
-        }
-    }
-}
-
 
 /*
  * Called with tlb_c.lock held.
@@ -689,89 +759,26 @@ static inline void copy_tlb_helper_locked(CPUTLBEntry *d, const CPUTLBEntry *s)
     *d = *s;
 }
 
-/* This is a cross vCPU call (i.e. another vCPU resetting the flags of
- * the target vCPU).
- * We must take tlb_c.lock to avoid racing with another vCPU update. The only
- * thing actually updated is the target TLB entry ->addr_write flags.
- */
-void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
+/* Mark writes to the host range without evicting guest translations. */
+void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
 {
     struct uc_struct *uc = cpu->uc;
-    CPUArchState *env;
-
-    int mmu_idx;
-
-    env = cpu->env_ptr;
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        unsigned int i;
-        unsigned int n = tlb_n_entries(&env_tlb(env)->f[mmu_idx]);
-
-        for (i = 0; i < n; i++) {
-            tlb_reset_dirty_range_locked(uc, &env_tlb(env)->f[mmu_idx].table[i],
-                                         start1, length);
-        }
-
-        for (i = 0; i < CPU_VTLB_SIZE; i++) {
-            tlb_reset_dirty_range_locked(uc, &env_tlb(env)->d[mmu_idx].vtable[i],
-                                         start1, length);
-        }
-    }
-}
-
-void tlb_reset_dirty_by_vaddr(CPUState *cpu, target_ulong start1, target_ulong length)
-{
-    struct uc_struct *uc = cpu->uc;
-    CPUArchState *env;
-
-    int mmu_idx;
-
-    env = cpu->env_ptr;
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        unsigned int i;
-        unsigned int n = tlb_n_entries(&env_tlb(env)->f[mmu_idx]);
-
-        for (i = 0; i < n; i++) {
-            tlb_reset_dirty_range_by_vaddr_locked(uc, &env_tlb(env)->f[mmu_idx].table[i],
-                                                  start1, length);
-        }
-
-        for (i = 0; i < CPU_VTLB_SIZE; i++) {
-            tlb_reset_dirty_range_by_vaddr_locked(uc, &env_tlb(env)->d[mmu_idx].vtable[i],
-                                                  start1, length);
-        }
-    }
-}
-
-/* Called with tlb_c.lock held */
-static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
-                                         target_ulong vaddr)
-{
-    if (tlb_entry->addr_write == (vaddr | TLB_NOTDIRTY)) {
-        tlb_entry->addr_write = vaddr;
-    }
-}
-
-/* update the TLB corresponding to virtual page vaddr
-   so that it is no longer dirty */
-void tlb_set_dirty(CPUState *cpu, target_ulong vaddr)
-{
-#ifdef TARGET_ARM
-    struct uc_struct *uc = cpu->uc;
-#endif
     CPUArchState *env = cpu->env_ptr;
-    int mmu_idx;
+    CPUTLB *tlb = env_tlb(env);
+    unsigned mask;
 
-    // assert_cpu_is_self(cpu);
+    for (mask = tlb->c.dirty; mask; mask &= mask - 1) {
+        int idx = ctz32(mask);
+        CPUTLBDescFast *fast = &tlb->f[idx];
+        size_t n = tlb_n_entries(fast);
+        size_t i;
 
-    vaddr &= TARGET_PAGE_MASK;
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        tlb_set_dirty1_locked(tlb_entry(env, mmu_idx, vaddr), vaddr);
-    }
-
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        int k;
-        for (k = 0; k < CPU_VTLB_SIZE; k++) {
-            tlb_set_dirty1_locked(&env_tlb(env)->d[mmu_idx].vtable[k], vaddr);
+        for (i = 0; i < n; ++i) {
+            tlb_reset_dirty_range_locked(uc, &fast->table[i], start, length);
+        }
+        for (i = 0; i < CPU_VTLB_SIZE; ++i) {
+            tlb_reset_dirty_range_locked(uc, &tlb->d[idx].vtable[i],
+                                         start, length);
         }
     }
 }
@@ -799,6 +806,34 @@ static void tlb_add_large_page(CPUArchState *env, int mmu_idx,
     env_tlb(env)->d[mmu_idx].large_page_addr = lp_addr & lp_mask;
     env_tlb(env)->d[mmu_idx].large_page_mask = lp_mask;
 }
+
+#ifdef TARGET_I386
+/* The first mapping may already be executable, observed or a virtual
+ * alias. Move its exact tags and I/O metadata to the normal direct-map
+ * slot without a new translation or a second user fill callback. */
+static void tlb_expand_initial(CPUArchState *env, int mmu_idx)
+{
+    CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
+    CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
+    CPUTLBEntry *first = fast->table;
+    size_t capacity = 1 << CPU_TLB_DYN_DEFAULT_BITS;
+
+    if (tlb_entry_is_empty(first)) {
+        return;
+    }
+    target_ulong tag = first->addr_read != -1 ? first->addr_read :
+                       first->addr_write != -1 ? first->addr_write :
+                                                 first->addr_code;
+    memset(first + 1, -1, (capacity - 1) * sizeof(*first));
+    fast->mask = (capacity - 1) << CPU_TLB_ENTRY_BITS;
+    unsigned slot = tlb_index(env, mmu_idx, tag);
+    if (slot) {
+        copy_tlb_helper_locked(&first[slot], first);
+        desc->iotlb[slot] = desc->iotlb[0];
+        memset(first, -1, sizeof(*first));
+    }
+}
+#endif
 
 /* Add a new TLB entry. At most one entry for a given virtual address
  * is permitted. Only a single TARGET_PAGE_SIZE region is mapped, the
@@ -868,14 +903,15 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     write_address = address;
     if (is_ram) {
         iotlb = memory_region_get_ram_addr(section->mr) + xlat;
-        /*
-         * Computing is_clean is expensive; avoid all that unless
-         * the page is actually writable.
-         */
+        /* Only potentially executable or copy-on-write RAM needs a
+         * first-write trap. Observer tags are applied separately. */
         if (prot & PAGE_WRITE) {
             if (section->readonly) {
                 write_address |= TLB_FORCE_SLOW;
-            } else if (cpu_physical_memory_is_clean(iotlb)) {
+            } else if (((section->mr->perms & UC_PROT_EXEC) ||
+                        section->mr->ram_block->host_aliases ||
+                        section->mr->priority < cpu->uc->snapshot_level) &&
+                       cpu_physical_memory_is_clean(iotlb)) {
                 write_address |= TLB_NOTDIRTY;
             }
         }
@@ -906,6 +942,11 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     wp_flags = cpu_watchpoint_address_matches(cpu, vaddr_page,
                                               TARGET_PAGE_SIZE);
 
+#ifdef TARGET_I386
+    if (unlikely(!tlb->f[mmu_idx].mask)) {
+        tlb_expand_initial(env, mmu_idx);
+    }
+#endif
     index = tlb_index(env, mmu_idx, vaddr_page);
     te = tlb_entry(env, mmu_idx, vaddr_page);
 
@@ -959,6 +1000,11 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
 
     if (prot & PAGE_EXEC) {
         tn.addr_code = address;
+        /* A non-faulting instruction probe may only expose executable RAM.
+         * The normal fetch helper still reports the precise access error. */
+        if (is_ram && !(section->mr->perms & UC_PROT_EXEC)) {
+            tn.addr_code |= TLB_FORCE_SLOW;
+        }
     } else {
         tn.addr_code = -1;
     }
@@ -974,6 +1020,8 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
         }
     }
 
+    tn.hook_slow = 0;
+    set_hook_tags(cpu->uc, &tn);
     copy_tlb_helper_locked(te, &tn);
     tlb_n_used_entries_inc(env, mmu_idx);
 }
@@ -987,18 +1035,6 @@ void tlb_set_page(CPUState *cpu, target_ulong vaddr,
 {
     tlb_set_page_with_attrs(cpu, vaddr, paddr, MEMTXATTRS_UNSPECIFIED,
                             prot, mmu_idx, size);
-}
-
-static inline ram_addr_t qemu_ram_addr_from_host_nofail(struct uc_struct *uc, void *ptr)
-{
-    ram_addr_t ram_addr;
-
-    ram_addr = qemu_ram_addr_from_host(uc, ptr);
-    if (ram_addr == RAM_ADDR_INVALID) {
-        // error_report("Bad ram pointer %p", ptr);
-        abort();
-    }
-    return ram_addr;
 }
 
 /*
@@ -1111,15 +1147,12 @@ static bool victim_tlb_hit(CPUArchState *env, size_t mmu_idx, size_t index,
     // assert_cpu_is_self(env_cpu(env));
     for (vidx = 0; vidx < CPU_VTLB_SIZE; ++vidx) {
         CPUTLBEntry *vtlb = &env_tlb(env)->d[mmu_idx].vtable[vidx];
-        target_ulong cmp;
+        target_ulong cmp = tlb_read_ofs(vtlb, elt_ofs);
 
-#if TCG_OVERSIZED_GUEST
-        cmp = *(target_ulong *)((uintptr_t)vtlb + elt_ofs);
-#else
-        cmp = *(target_ulong *)((uintptr_t)vtlb + elt_ofs);
-#endif
-
-        if (cmp == page) {
+        /* The helper handles any slow tags after the swap. Match the
+         * page just as in the primary TLB so observers do not trigger
+         * additional user translation callbacks. */
+        if (tlb_hit_page(env->uc, cmp, page)) {
             /* Found entry in victim tlb, swap tlb and iotlb.  */
             CPUTLBEntry tmptlb, *tlb = &env_tlb(env)->f[mmu_idx].table[index];
 
@@ -1189,12 +1222,48 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
     if (hostp) {
         *hostp = p;
     }
-    return qemu_ram_addr_from_host_nofail(env->uc, p);
+    /* The IOTLB identifies this mapping even when two physical pages
+     * share a host pointer. Reverse lookup by pointer is ambiguous. */
+    return env_tlb(env)->d[mmu_idx].iotlb[index].addr + addr;
 }
 
 tb_page_addr_t get_page_addr_code(CPUArchState *env, target_ulong addr)
 {
     return get_page_addr_code_hostp(env, addr, NULL);
+}
+
+static bool invalidate_ram_write(struct uc_struct *uc, ram_addr_t addr,
+                                 unsigned size, uintptr_t retaddr)
+{
+    struct page_collection *pages = page_collection_lock(uc, addr, addr + size);
+    bool has_code = tb_invalidate_phys_page_fast(uc, pages, addr, size, retaddr);
+    page_collection_unlock(pages);
+    return has_code;
+}
+
+/* Only aliased external RAM needs this walk. A naturally aligned store can
+ * straddle two executable pages in another mapping of the same bytes. */
+static void invalidate_host_aliases(struct uc_struct *uc, RAMBlock *source,
+                                    uintptr_t host, unsigned size,
+                                    uintptr_t retaddr)
+{
+    RAMBlock *other;
+
+    RAMBLOCK_FOREACH(other) {
+        ram_addr_t addr;
+        if (other == source || !(other->flags & RAM_PREALLOC) ||
+            !(other->mr->perms & UC_PROT_EXEC)) {
+            continue;
+        }
+        unsigned left = ramblock_host_overlap(other, host, size, &addr);
+        while (left) {
+            unsigned remaining = TARGET_PAGE_SIZE - (addr & ~TARGET_PAGE_MASK);
+            unsigned chunk = MIN(left, remaining);
+            invalidate_ram_write(uc, addr, chunk, retaddr);
+            addr += chunk;
+            left -= chunk;
+        }
+    }
 }
 
 static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
@@ -1205,24 +1274,26 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     struct uc_struct *uc = cpu->uc;
 #endif
     ram_addr_t ram_addr = mem_vaddr + iotlbentry->addr;
-    MemoryRegion *mr = cpu->uc->memory_mapping(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK));
+    hwaddr paddr = tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK);
+    MemoryRegion *mr = cpu->uc->memory_mapping(cpu->uc, paddr);
 
-    if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
-        struct page_collection *pages
-            = page_collection_lock(cpu->uc, ram_addr, ram_addr + size);
-        tb_invalidate_phys_page_fast(cpu->uc, pages, ram_addr, size, retaddr);
-        page_collection_unlock(pages);
+    bool has_code = mr && (mr->perms & UC_PROT_EXEC) &&
+                    invalidate_ram_write(cpu->uc, ram_addr, size, retaddr);
+    if (mr && mr->ram_block && mr->ram_block->host_aliases) {
+        invalidate_host_aliases(cpu->uc, mr->ram_block,
+                                (uintptr_t)mem_vaddr + tlbe->addend,
+                                size, retaddr);
+        /* Other bytes on this page can alias a different code page. */
+        return;
+    }
+    if (has_code) {
+        return;
     }
 
-    /* For exec pages, this is cleared in tb_gen_code. */
-    // If we:
-    // - have memory hooks installed
-    // - or doing snapshot
-    // , then never clean the tlb
-    if (!(!mr || (tlbe->addr_write != -1 && mr->priority < cpu->uc->snapshot_level)) &&
-            !(tlbe->addr_code != -1) &&
-            !uc_mem_hook_installed(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK))) {
-        tlb_set_dirty(cpu, mem_vaddr);
+    /* Only this translation was checked. Other MMU modes can map this
+     * virtual address to unrelated RAM. Preserve independent slow tags. */
+    if (mr && mr->priority >= cpu->uc->snapshot_level) {
+        tlbe->addr_write &= ~TLB_NOTDIRTY;
     }
 }
 
@@ -1518,10 +1589,108 @@ load_memop(const void *haddr, MemOp op)
     }
 }
 
-static inline uint64_t
-load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
-            uintptr_t retaddr, MemOp op, bool code_read,
-            FullLoadHelper *full_load)
+/* Synchronize guest state once per access, even when both before and
+ * after observers are installed. Hook removal is deferred during a run. */
+static inline QEMU_ALWAYS_INLINE bool
+notify_memory(uc_engine *uc, uc_hook_idx index, uc_mem_type type, hwaddr addr,
+              int size, int64_t value, uintptr_t retaddr, bool *synced)
+{
+    struct list_item *item;
+    bool called = false;
+
+    for (item = uc->hook[index].head; item; item = item->next) {
+        struct hook *hook = item->data;
+        if (!HOOK_BOUND_CHECK(hook, addr)) {
+            continue;
+        }
+        if (!*synced && !uc->skip_sync_pc_on_exit && retaddr) {
+            if (!restore_cached_opc(uc->tcg_ctx, uc->cpu->env_ptr, retaddr)) {
+                cpu_restore_state(uc->cpu, retaddr, false);
+            }
+            *synced = true;
+        }
+        called = true;
+        JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(
+            uc, type, addr, size, value, hook->user_data));
+        if (uc->stop_request) {
+            break;
+        }
+    }
+    return called;
+}
+
+/* A hook-only tag is a checked RAM translation. Keep permissions,
+ * watchpoints, code traps, split accesses and devices on the slow path. */
+static inline bool observed_ram(uc_engine *uc, const CPUTLBEntry *entry,
+                                target_ulong addr, size_t size, int access)
+{
+    target_ulong tag = access == PAGE_READ ? entry->addr_read : entry->addr_write;
+    (void)uc; /* Targets with variable page sizes read the mask from uc. */
+    return (entry->hook_slow & access) &&
+           tag == ((addr & TARGET_PAGE_MASK) | TLB_FORCE_SLOW) &&
+           (addr & ~TARGET_PAGE_MASK) <= TARGET_PAGE_SIZE - size;
+}
+
+typedef struct MemoryNotification {
+    bool called;
+    bool synced;
+} MemoryNotification;
+
+static inline void store_memop(void *haddr, uint64_t val, MemOp op);
+
+/* Keep resident data accesses out of the fault, split and device handlers.
+ * If the callback changed the mapping, retry there with the notification
+ * state intact. No TLB entry or host pointer survives a callback. */
+static inline QEMU_ALWAYS_INLINE bool
+access_observed_ram(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+                    uintptr_t retaddr, MemOp op, bool write, uint64_t *val,
+                    MemoryNotification *state)
+{
+    uc_engine *uc = env->uc;
+    unsigned mmu = get_mmuidx(oi);
+    CPUTLBEntry *entry = tlb_entry(env, mmu, addr);
+    unsigned size = memop_size(op);
+    int access = write ? PAGE_WRITE : PAGE_READ;
+    unsigned align = get_alignment_bits(get_memop(oi));
+    hwaddr paddr;
+    void *host;
+
+    if (uc->size_recur_mem || (write && uc->snapshot_level) ||
+        (addr & ((1u << align) - 1)) ||
+        !observed_ram(uc, entry, addr, size, access)) {
+        return false;
+    }
+
+    paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+    state->called = notify_memory(
+        uc, write ? UC_HOOK_MEM_WRITE_IDX : UC_HOOK_MEM_READ_IDX,
+        write ? UC_MEM_WRITE : UC_MEM_READ, paddr, size, *val, retaddr,
+        &state->synced);
+    if (state->called) {
+        entry = tlb_entry(env, mmu, addr);
+        if ((write && uc->snapshot_level) ||
+            !observed_ram(uc, entry, addr, size, access)) {
+            return false;
+        }
+        paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+    }
+    host = (void *)((uintptr_t)addr + entry->addend);
+    if (write) {
+        store_memop(host, *val, op);
+    } else {
+        *val = load_memop(host, op);
+    }
+    notify_memory(
+        uc, write ? UC_HOOK_MEM_WRITE_AFTER_IDX : UC_HOOK_MEM_READ_AFTER_IDX,
+        write ? UC_MEM_WRITE_AFTER : UC_MEM_READ_AFTER, paddr, size, *val,
+        retaddr, &state->synced);
+    return true;
+}
+
+static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
+                                 TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
+                                 bool code_read, FullLoadHelper *full_load,
+                                 MemoryNotification state)
 {
     uintptr_t mmu_idx = get_mmuidx(oi);
     uintptr_t index = tlb_index(env, mmu_idx, addr);
@@ -1542,7 +1711,9 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     HOOK_FOREACH_VAR_DECLARE;
     struct uc_struct *uc = env->uc;
     MemoryRegion *mr;
-    bool synced = false;
+    bool synced = state.synced;
+    bool read_hook_called = state.called;
+    bool hooked_ram;
 
     /* Handle CPU specific unaligned behaviour */
     if (addr & ((1 << a_bits) - 1)) {
@@ -1550,6 +1721,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                              mmu_idx, retaddr);
     }
 
+ retry_read:
     /* If the TLB entry is for a different page, reload and try again.  */
     if (!tlb_hit(env->uc, tlb_addr, addr)) {
         if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
@@ -1564,10 +1736,11 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     }
 
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
-    mr = uc->memory_mapping(uc, paddr);
+    hooked_ram = !code_read && observed_ram(uc, entry, addr, size, PAGE_READ);
+    mr = hooked_ram ? NULL : uc->memory_mapping(uc, paddr);
 
     // memory might be still unmapped while reading or fetching
-    if (mr == NULL) {
+    if (!hooked_ram && mr == NULL) {
         handled = false;
         // if there is already an unhandled eror, skip callbacks.
         if (uc->invalid_error == UC_ERR_OK) {
@@ -1659,38 +1832,26 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
         }
     }
 
-    // now it is read on mapped memory
-    // patch issue #1041 multiple UC_HOOK_MEM callbacks for unaligned access
-    if (!code_read && !uc->size_recur_mem) {
-        // this is date reading
-        HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ) {
-            if (hook->to_delete)
-                continue;
-            if (!HOOK_BOUND_CHECK(hook, paddr))
-                continue;
-            if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-                synced = true;
-            }
-            JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(env->uc, UC_MEM_READ, paddr, size, 0, hook->user_data));
-            // the last callback may already asked to stop emulation
-            if (uc->stop_request)
-                break;
-        }
-
-        /* Unicorn: Previous callbacks may invalidate TLB, reload everything.
-                    This may have impact on performance but generally fine.
-                    A better approach is not always invalidating tlb but this
-                    might cause more chaos regarding re-entry (nested uc_emu_start).
-        */
-        if (tlb_entry_is_empty(entry)) {
-            tlb_fill(env_cpu(env), addr, size,
-                        access_type, mmu_idx, retaddr);
-            index = tlb_index(env, mmu_idx, addr);
+    /* Report a split read only once. A callback may replace the TLB or
+     * change permissions. Recheck the live tag before using the addend. */
+    if (!code_read && !uc->size_recur_mem && !read_hook_called) {
+        read_hook_called = notify_memory(uc, UC_HOOK_MEM_READ_IDX, UC_MEM_READ,
+                                         paddr, size, 0, retaddr, &synced);
+        if (read_hook_called) {
             entry = tlb_entry(env, mmu_idx, addr);
-            tlb_addr = code_read ? entry->addr_code : entry->addr_read;
-            tlb_addr &= ~TLB_INVALID_MASK;
+            if (!observed_ram(uc, entry, addr, size, PAGE_READ)) {
+                index = tlb_index(env, mmu_idx, addr);
+                tlb_addr = entry->addr_read;
+                goto retry_read;
+            }
+            paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+            hooked_ram = true;
         }
+    }
+    if (hooked_ram) {
+        haddr = (void *)((uintptr_t)addr + entry->addend);
+        res = load_memop(haddr, op);
+        goto _out;
     }
 
     if (!code_read) {
@@ -1783,6 +1944,9 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     }
 
     /* Handle anything that isn't just a straight memory access.  */
+    if (entry->hook_slow & PAGE_READ) {
+        tlb_addr &= ~TLB_FORCE_SLOW;
+    }
     if (unlikely(tlb_addr & ~TARGET_PAGE_MASK)) {
         CPUIOTLBEntry *iotlbentry;
         bool need_swap;
@@ -1858,27 +2022,26 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     res = load_memop(haddr, op);
 
 _out:
-    // Unicorn: callback on successful data read
-    if (!code_read) {
-        if (!uc->size_recur_mem) { // disabling read callback if in recursive call
-            HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ_AFTER) {
-                if (hook->to_delete)
-                    continue;
-                if (!HOOK_BOUND_CHECK(hook, paddr))
-                    continue;
-                if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                    cpu_restore_state(uc->cpu, retaddr, false);
-                    synced = true;
-                }
-                JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(env->uc, UC_MEM_READ_AFTER, paddr, size, res, hook->user_data));
-                // the last callback may already asked to stop emulation
-                if (uc->stop_request)
-                    break;
-            }
-        }
+    if (!code_read && !uc->size_recur_mem) {
+        notify_memory(uc, UC_HOOK_MEM_READ_AFTER_IDX, UC_MEM_READ_AFTER,
+                      paddr, size, res, retaddr, &synced);
     }
-
     return res;
+}
+
+static inline uint64_t
+load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+            uintptr_t retaddr, MemOp op, bool code_read,
+            FullLoadHelper *full_load)
+{
+    MemoryNotification state = {0};
+    uint64_t val = 0;
+    if (!code_read &&
+        access_observed_ram(env, addr, oi, retaddr, op, false, &val, &state)) {
+        return val;
+    }
+    return load_helper_slow(env, addr, oi, retaddr, op, code_read, full_load,
+                            state);
 }
 
 /*
@@ -2378,9 +2541,9 @@ bool x86_probe_write(CPUArchState *env, target_ulong addr, size_t size,
 }
 #endif
 
-static inline void store_helper(CPUArchState *env, target_ulong addr,
-                                uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr,
-                                MemOp op)
+static void store_helper_slow(CPUArchState *env, target_ulong addr,
+                              uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr,
+                              MemOp op, MemoryNotification state)
 {
     struct uc_struct *uc = env->uc;
     HOOK_FOREACH_VAR_DECLARE;
@@ -2396,8 +2559,8 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
     struct hook *hook;
     bool handled;
     MemoryRegion *mr;
-    bool synced = false;
-    bool write_hook_called = false;
+    bool synced = state.synced;
+    bool write_hook_called = state.called;
 
     /* Handle CPU specific unaligned behaviour */
     if (addr & ((1 << a_bits) - 1)) {
@@ -2417,29 +2580,11 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
         tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
     }
 
-    // Load the latest memory mapping.
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
-    mr = uc->memory_mapping(uc, paddr);
-
-    if (!uc->size_recur_mem) { // disabling write callback if in recursive call
-        // Unicorn: callback on memory write
-        HOOK_FOREACH(uc, hook, UC_HOOK_MEM_WRITE)
-        {
-            if (hook->to_delete)
-                continue;
-            if (!HOOK_BOUND_CHECK(hook, paddr))
-                continue;
-            if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-                synced = true;
-            }
-            write_hook_called = true;
-            JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(
-                uc, UC_MEM_WRITE, paddr, size, val, hook->user_data));
-            // the last callback may already asked to stop emulation
-            if (uc->stop_request)
-                break;
-        }
+    if (!uc->size_recur_mem && !write_hook_called) {
+        write_hook_called = notify_memory(uc, UC_HOOK_MEM_WRITE_IDX,
+                                          UC_MEM_WRITE, paddr, size, val,
+                                          retaddr, &synced);
     }
 
     /* A write hook may change mappings, flush the TLB, or run nested
@@ -2459,8 +2604,14 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
             tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
         }
         paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
-        mr = uc->memory_mapping(uc, paddr);
     }
+    if (!uc->snapshot_level &&
+        observed_ram(uc, entry, addr, size, PAGE_WRITE)) {
+        haddr = (void *)((uintptr_t)addr + entry->addend);
+        store_memop(haddr, val, op);
+        goto store_done;
+    }
+    mr = uc->memory_mapping(uc, paddr);
 
     // Unicorn: callback on invalid memory
     if (mr == NULL) {
@@ -2594,6 +2745,11 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
         tlb_addr = tlb_addr_write(entry);
     }
 
+    /* A data observer alone does not require splitting unaligned RAM
+     * stores. Permission and dirty-page checks still apply. */
+    if (entry->hook_slow & PAGE_WRITE) {
+        tlb_addr &= ~TLB_FORCE_SLOW;
+    }
     /* Handle anything that isn't just a straight memory access.  */
     if (unlikely(tlb_addr & ~TARGET_PAGE_MASK)) {
         CPUIOTLBEntry *iotlbentry;
@@ -2665,16 +2821,19 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
          * is already guaranteed to be filled, and that the second page
          * cannot evict the first.
          */
-        page2 = (addr + size) & TARGET_PAGE_MASK;
-        size2 = (addr + size) & ~TARGET_PAGE_MASK;
-        if (memop_big_endian(op)) {
-            val2 = val;
-        } else {
-            val2 = val >> ((size - size2) * 8);
-        }
-        if (!store_validate_page(env, page2, size2, val2, mmu_idx, retaddr,
-                                 &synced, true, &index2, &entry2, &tlb_addr2)) {
-            return;
+        page2 = (addr + size - 1) & TARGET_PAGE_MASK;
+        size2 = 0;
+        tlb_addr2 = 0;
+        /* A first-write trap can also split a store within one page.
+         * In that case there is no second span or second value to shift. */
+        if (page2 != (addr & TARGET_PAGE_MASK)) {
+            size2 = (addr + size) & ~TARGET_PAGE_MASK;
+            val2 = memop_big_endian(op) ? val : val >> ((size - size2) * 8);
+            if (!store_validate_page(env, page2, size2, val2, mmu_idx, retaddr,
+                                     &synced, true, &index2, &entry2,
+                                     &tlb_addr2)) {
+                return;
+            }
         }
 
         /*
@@ -2718,20 +2877,20 @@ static inline void store_helper(CPUArchState *env, target_ulong addr,
     store_memop(haddr, val, op);
 
 store_done:
-    // Recursive byte stores are reported once, after the whole access.
+    /* Report recursive byte stores once, after the whole access. */
     if (!uc->size_recur_mem) {
-        HOOK_FOREACH(uc, hook, UC_HOOK_MEM_WRITE_AFTER) {
-            if (hook->to_delete || !HOOK_BOUND_CHECK(hook, paddr))
-                continue;
-            if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-                synced = true;
-            }
-            JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(
-                uc, UC_MEM_WRITE_AFTER, paddr, size, val, hook->user_data));
-            if (uc->stop_request)
-                break;
-        }
+        notify_memory(uc, UC_HOOK_MEM_WRITE_AFTER_IDX, UC_MEM_WRITE_AFTER,
+                      paddr, size, val, retaddr, &synced);
+    }
+}
+
+static inline void store_helper(CPUArchState *env, target_ulong addr,
+                                uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr,
+                                MemOp op)
+{
+    MemoryNotification state = {0};
+    if (!access_observed_ram(env, addr, oi, retaddr, op, true, &val, &state)) {
+        store_helper_slow(env, addr, val, oi, retaddr, op, state);
     }
 }
 

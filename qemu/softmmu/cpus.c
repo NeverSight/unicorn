@@ -2,6 +2,7 @@
  * QEMU System Emulator
  *
  * Copyright (c) 2003-2008 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-19: invalidate exit-dependent TBs.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -33,6 +34,10 @@
 #include "accel/tcg/translate-all.h"
 
 #include "uc_priv.h"
+#ifdef TARGET_I386
+#include "target/i386/unicorn.h"
+#include "target/i386/scalar.h"
+#endif
 
 
 int64_t cpu_icount_to_ns(int64_t icount)
@@ -84,7 +89,9 @@ static void cpu_handle_guest_debug(CPUState *cpu)
     cpu->stopped = true;
 }
 
-static int tcg_cpu_exec(struct uc_struct *uc)
+/* tcg_cpu_exec, resume_all_vcpus and x86_observed_run run once per
+ * observed run; keep their layout fixed against unrelated edits. */
+static QEMU_ALIGNED(64) int tcg_cpu_exec(struct uc_struct *uc)
 {
     int r;
     bool finish = false;
@@ -165,7 +172,9 @@ static void qemu_tcg_init_vcpu(CPUState *cpu)
      * (2) qemu_tcg_mttcg_enabled() works now (TCG init code runs before the
      *     -accel flag is processed, so the check doesn't work then).
      */
-    tcg_region_init(cpu->uc->tcg_ctx);
+    if (cpu->uc->tcg_ctx->code_gen_prologue) {
+        tcg_region_init(cpu->uc->tcg_ctx);
+    }
 
     cpu->created = true;
 }
@@ -206,14 +215,19 @@ static inline gboolean uc_exit_invalidate_iter(gpointer key, gpointer val, gpoin
         // While tb_invalidate_phys_range invalides [start, end)
         //
         // This function is designed to used with g_tree_foreach
-        uc->uc_invalidate_tb(uc, exit - 1, 1);
+        uc->invalidate_exit(uc, exit);
     }
 
     return false;
 }
 
-static void uc_invalidate_exit_tbs(struct uc_struct *uc)
+static QEMU_NOINLINE void uc_invalidate_exit_tbs_cached(struct uc_struct *uc)
 {
+    /* A scalar-only run may never create a TB. There is then no cached
+     * block crossing the exit and no reason to probe its guest page. */
+    if (!tcg_nb_tbs(uc->tcg_ctx)) {
+        return;
+    }
     if (uc->use_exits) {
         g_tree_foreach(uc->ctl_exits, uc_exit_invalidate_iter, (void *)uc);
     } else {
@@ -229,7 +243,40 @@ static void uc_invalidate_exit_tbs(struct uc_struct *uc)
     }
 }
 
-void resume_all_vcpus(struct uc_struct* uc)
+/* Runs on either side of each start. Keep the common no-op inline. */
+static inline void uc_invalidate_exit_tbs(struct uc_struct *uc)
+{
+#ifdef TARGET_I386
+    if (!uc->use_exits && uc->nested_level == 1 &&
+        uc->exits[0] > uc->tcg_ctx->x86_last_code_byte) {
+        return;
+    }
+#endif
+    uc_invalidate_exit_tbs_cached(uc);
+}
+
+#ifdef TARGET_I386
+/* Keep the exception target out of the register and branch path: a
+ * function that calls sigsetjmp also pays for it around every call. */
+QEMU_NOINLINE bool x86_observed_memory_step(uc_engine *uc,
+                                            const X86ObservedStep *step,
+                                            uint64_t pc, uint64_t until)
+{
+    if (!sigsetjmp(uc->jmp_bufs[0], 0)) {
+        return x86_take_observed_step(uc, step, pc, until);
+    }
+    return false;
+}
+
+void x86_observed_resume(uc_engine *uc)
+{
+    uc->size_recur_mem = 0;
+    while (!tcg_cpu_exec(uc)) {
+    }
+}
+#endif
+
+QEMU_ALIGNED(64) void resume_all_vcpus(struct uc_struct* uc)
 {
     CPUState *cpu = uc->cpu;
 
@@ -261,3 +308,13 @@ void vm_start(struct uc_struct* uc)
 {
     resume_all_vcpus(uc);
 }
+
+#ifdef TARGET_I386
+/* start_vm without its generic setup: the caller has set the exit and
+ * the run flags. In 32-bit and 64-bit modes the PC is EIP or RIP. */
+QEMU_ALIGNED(64) void x86_observed_run(uc_engine *uc, uint64_t pc)
+{
+    ((CPUX86State *)uc->cpu->env_ptr)->eip = pc;
+    resume_all_vcpus(uc);
+}
+#endif

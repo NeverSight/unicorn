@@ -17,6 +17,7 @@
    You should have received a copy of the GNU Lesser General Public
    License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
 
 #include "qemu/osdep.h"
 
@@ -6159,7 +6160,7 @@ void sparc_tcg_init(struct uc_struct *uc)
 }
 
 void restore_state_to_opc(CPUSPARCState *env, TranslationBlock *tb,
-                          target_ulong *data)
+                          const target_ulong *data)
 {
     target_ulong pc = data[0];
     target_ulong npc = data[1];

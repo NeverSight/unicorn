@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-19: match the public hook ABI. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -210,7 +211,7 @@ static void test_arm_m_thumb_mrs(void)
     char code[] =
         "\xef\xf3\x14\x80\xef\xf3\x00\x81"; // mrs r0, control; mrs r1, apsr
     uint32_t r_control = 0b10;
-    uint32_t r_apsr = (0b10101 << 27);
+    uint32_t r_apsr = (0b10101u << 27);
     uint32_t r_r0, r_r1;
 
     uc_common_setup(&uc, UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, code,
@@ -224,7 +225,7 @@ static void test_arm_m_thumb_mrs(void)
     OK(uc_reg_read(uc, UC_ARM_REG_R1, &r_r1));
 
     TEST_CHECK(r_r0 == 0b10);
-    TEST_CHECK(r_r1 == (0b10101 << 27));
+    TEST_CHECK(r_r1 == (0b10101u << 27));
 
     OK(uc_close(uc));
 }
@@ -267,8 +268,8 @@ static void test_arm_m_control(void)
 //   EXC_RETURN. We can't help user handle EXC_RETURN since unicorn is designed
 //   not to handle any CPU exception.
 //
-static void test_arm_m_exc_return_hook_interrupt(uc_engine *uc, int intno,
-                                                 void *data)
+static void test_arm_m_exc_return_hook_interrupt(uc_engine *uc,
+                                                 uint32_t intno, void *data)
 {
     int r_pc;
 
@@ -820,11 +821,11 @@ static void test_armeb_be32_thumb2(void)
     OK(uc_close(uc));
 }
 
-static bool test_arm_mem_read_write_cb(uc_engine *uc, int type,
+static void test_arm_mem_read_write_cb(uc_engine *uc, uc_mem_type type,
                                        uint64_t address, int size,
                                        int64_t value, void *user_data)
 {
-    uint64_t *count = (uint64_t *)user_data;
+    uint64_t *count = user_data;
     switch (type) {
     case UC_MEM_READ:
         count[0]++;
@@ -832,10 +833,12 @@ static bool test_arm_mem_read_write_cb(uc_engine *uc, int type,
     case UC_MEM_WRITE:
         count[1]++;
         break;
+    default:
+        TEST_CHECK(false);
+        break;
     }
-
-    return 0;
 }
+
 static void test_arm_mem_hook_read_write(void)
 {
     uc_engine *uc;
@@ -875,9 +878,9 @@ typedef struct {
 } _last_cmp_info;
 
 static void _uc_hook_sub_cmp(uc_engine *uc, uint64_t address, uint64_t arg1,
-                             uint64_t arg2, uint32_t size,
-                             _last_cmp_info *user_data)
+                             uint64_t arg2, uint32_t size, void *data)
 {
+    _last_cmp_info *user_data = data;
     user_data->pc = address;
     user_data->size = size;
     user_data->v0 = arg1;
@@ -969,7 +972,7 @@ static bool test_arm_v7_lpae_hook_tlb(uc_engine *uc, uint64_t addr,
 
 static void test_arm_v7_lpae_hook_read(uc_engine *uc, uc_mem_type type,
                                        uint64_t address, int size,
-                                       uint64_t value, void *user_data)
+                                       int64_t value, void *user_data)
 {
     TEST_CHECK(address == 0x100001000);
 }
@@ -1000,7 +1003,8 @@ static void test_arm_v7_lpae(void)
     OK(uc_close(uc));
 }
 
-static void test_arm_svc_interrupt(uc_engine *uc, int intno, void *user_data)
+static void test_arm_svc_interrupt(uc_engine *uc, uint32_t intno,
+                                   void *user_data)
 {
     uint32_t esr;
     OK(uc_reg_read(uc, UC_ARM_REG_ESR, &esr));

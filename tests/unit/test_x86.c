@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-19: callback, MMU step and reset coverage. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -127,8 +128,8 @@ typedef struct _INSN_IN_RESULT {
     int size;
 } INSN_IN_RESULT;
 
-static void test_x86_in_callback(uc_engine *uc, uint32_t port, int size,
-                                 void *user_data)
+static uint32_t test_x86_in_callback(uc_engine *uc, uint32_t port, int size,
+                                     void *user_data)
 {
     INSN_IN_RESULT *result = (INSN_IN_RESULT *)user_data;
     uint32_t eip;
@@ -138,6 +139,7 @@ static void test_x86_in_callback(uc_engine *uc, uint32_t port, int size,
 
     OK(uc_reg_read(uc, UC_X86_REG_EIP, (void*)&eip));
     TEST_CHECK(eip == code_start);
+    return 0x12345678;
 }
 
 static void test_x86_in(void)
@@ -154,6 +156,9 @@ static void test_x86_in(void)
     OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
     TEST_CHECK(result.port == 0x10);
     TEST_CHECK(result.size == 4);
+    uint32_t eax;
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == 0x12345678);
 
     OK(uc_hook_del(uc, hook));
     OK(uc_close(uc));
@@ -207,9 +212,9 @@ typedef struct _MEM_HOOK_RESULTS {
     MEM_HOOK_RESULT results[16];
 } MEM_HOOK_RESULTS;
 
-static bool test_x86_mem_hook_all_callback(uc_engine *uc, uc_mem_type type,
+static void test_x86_mem_hook_all_callback(uc_engine *uc, uc_mem_type type,
                                            uint64_t address, int size,
-                                           uint64_t value, void *user_data)
+                                           int64_t value, void *user_data)
 {
     MEM_HOOK_RESULTS *r = (MEM_HOOK_RESULTS *)user_data;
     uint64_t count = r->count;
@@ -223,18 +228,21 @@ static bool test_x86_mem_hook_all_callback(uc_engine *uc, uc_mem_type type,
     r->results[count].size = size;
     r->results[count].value = value;
     r->count++;
+}
 
-    if (type == UC_MEM_READ_UNMAPPED) {
-        uc_mem_map(uc, address, 0x1000, UC_PROT_ALL);
-    }
-
-    return true;
+static bool test_x86_mem_hook_all_fault(uc_engine *uc, uc_mem_type type,
+                                        uint64_t address, int size,
+                                        int64_t value, void *user_data)
+{
+    test_x86_mem_hook_all_callback(uc, type, address, size, value, user_data);
+    return type == UC_MEM_READ_UNMAPPED &&
+           uc_mem_map(uc, address, 0x1000, UC_PROT_ALL) == UC_ERR_OK;
 }
 
 static void test_x86_mem_hook_all(void)
 {
     uc_engine *uc;
-    uc_hook hook;
+    uc_hook hook, fault;
     // mov eax, 0xdeadbeef;
     // mov [0x8000], eax;
     // mov eax, [0x10000];
@@ -247,8 +255,10 @@ static void test_x86_mem_hook_all(void)
 
     uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
     OK(uc_mem_map(uc, 0x8000, 0x1000, UC_PROT_ALL));
-    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_VALID | UC_HOOK_MEM_INVALID,
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_VALID,
                    test_x86_mem_hook_all_callback, &r, 1, 0));
+    OK(uc_hook_add(uc, &fault, UC_HOOK_MEM_INVALID,
+                   test_x86_mem_hook_all_fault, &r, 1, 0));
 
     OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
     TEST_CHECK(r.count == 3);
@@ -260,6 +270,7 @@ static void test_x86_mem_hook_all(void)
     }
 
     OK(uc_hook_del(uc, hook));
+    OK(uc_hook_del(uc, fault));
     OK(uc_close(uc));
 }
 
@@ -1601,6 +1612,34 @@ static void test_x86_opmask_register_roundtrip(void)
     }
 
     OK(uc_close(uc));
+}
+
+static void test_x86_extended_state_on_reopen(void)
+{
+    static const uint8_t zero[1024];
+    const uc_mode modes[] = {UC_MODE_64, UC_MODE_32, UC_MODE_64};
+    uint8_t bytes[sizeof(zero)];
+
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        uc_engine *uc;
+        OK(uc_open(UC_ARCH_X86, modes[i], &uc));
+        for (int reg = UC_X86_REG_TILECFG; reg <= UC_X86_REG_TMM7; ++reg) {
+            size_t size = reg == UC_X86_REG_TILECFG ? 64 : sizeof(bytes);
+            memset(bytes, 0xff, sizeof(bytes));
+            OK(uc_reg_read(uc, reg, bytes));
+            TEST_CHECK(memcmp(bytes, zero, size) == 0);
+            memset(bytes, 0x5a, size);
+            OK(uc_reg_write(uc, reg, bytes));
+        }
+        for (int reg = UC_X86_REG_K0; reg <= UC_X86_REG_K7; ++reg) {
+            uint64_t value = UINT64_MAX;
+            OK(uc_reg_read(uc, reg, &value));
+            TEST_CHECK(value == 0);
+            value = UINT64_MAX;
+            OK(uc_reg_write(uc, reg, &value));
+        }
+        OK(uc_close(uc));
+    }
 }
 
 static void test_x86_zmm_register_roundtrip_and_reset(void)
@@ -6834,7 +6873,7 @@ typedef struct TestX86ApxWriteRepair {
 static bool test_x86_apx_repair_cross_page_write(uc_engine *uc,
                                                  uc_mem_type type,
                                                  uint64_t address, int size,
-                                                 uint64_t value,
+                                                 int64_t value,
                                                  void *user_data)
 {
     TestX86ApxWriteRepair *repair = user_data;
@@ -10406,7 +10445,7 @@ static void test_x86_mmio(void)
 
 static bool test_x86_missing_code_callback(uc_engine *uc, uc_mem_type type,
                                            uint64_t address, int size,
-                                           uint64_t value, void *user_data)
+                                           int64_t value, void *user_data)
 {
     char code[] = "\x41\x4a"; // inc ecx; dec edx;
     uint64_t algined_address = address & 0xFFFFFFFFFFFFF000ULL;
@@ -10494,7 +10533,7 @@ static void test_x86_smc_add(void)
 
 static void test_x86_smc_mem_hook_callback(uc_engine *uc, uc_mem_type t,
                                            uint64_t addr, int size,
-                                           uint64_t value, void *user_data)
+                                           int64_t value, void *user_data)
 {
     uint64_t write_addresses[] = {0x1030, 0x1010, 0x1010, 0x1018,
                                   0x1018, 0x1029, 0x1029};
@@ -11153,7 +11192,7 @@ static void test_x86_hook_tcg_op(void)
     OK(uc_close(uc));
 }
 
-static bool test_x86_cmpxchg_mem_hook(uc_engine *uc, uc_mem_type type,
+static void test_x86_cmpxchg_mem_hook(uc_engine *uc, uc_mem_type type,
                                       uint64_t address, int size, int64_t val,
                                       void *data)
 {
@@ -11162,8 +11201,6 @@ static bool test_x86_cmpxchg_mem_hook(uc_engine *uc, uc_mem_type type,
     } else {
         *((int *)data) |= 2;
     }
-
-    return true;
 }
 
 static void test_x86_cmpxchg(void)
@@ -11390,7 +11427,7 @@ static void test_x86_pdep32_zero_extend(void)
 }
 
 static void test_x86_nested_emu_start_cb(uc_engine *uc, uint64_t addr,
-                                         size_t size, void *data)
+                                         uint32_t size, void *data)
 {
     OK(uc_emu_start(uc, code_start + 1, code_start + 2, 0, 0));
 }
@@ -11423,7 +11460,7 @@ static void test_x86_nested_emu_start(void)
 }
 
 static void test_x86_nested_emu_stop_cb(uc_engine *uc, uint64_t addr,
-                                        size_t size, void *data)
+                                        uint32_t size, void *data)
 {
     OK(uc_emu_start(uc, code_start + 1, code_start + 2, 0, 0));
     // ecx shouldn't be changed!
@@ -11502,7 +11539,7 @@ static void test_x86_eflags_reserved_bit(void)
 }
 
 static void test_x86_nested_uc_emu_start_exits_cb(uc_engine *uc, uint64_t addr,
-                                                  size_t size, void *data)
+                                                  uint32_t size, void *data)
 {
     OK(uc_emu_start(uc, code_start + 5, code_start + 6, 0, 0));
 }
@@ -11531,7 +11568,7 @@ static void test_x86_nested_uc_emu_start_exits(void)
 }
 
 static bool test_x86_correct_address_in_small_jump_hook_callback(
-    uc_engine *uc, int type, uint64_t address, int size, int64_t value,
+    uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value,
     void *user_data)
 {
     // Check registers
@@ -11578,7 +11615,7 @@ static void test_x86_correct_address_in_small_jump_hook(void)
 }
 
 static bool test_x86_correct_address_in_long_jump_hook_callback(
-    uc_engine *uc, int type, uint64_t address, int size, int64_t value,
+    uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value,
     void *user_data)
 {
     // Check registers
@@ -11878,6 +11915,84 @@ static void test_x86_mmu_pt_set(uc_engine *uc, uint64_t vaddr, uint64_t paddr,
     uc_mem_write(uc, tlb_base + 0x3000 + pto, &pte, sizeof(pte));
 }
 
+struct step_mapping {
+    uint64_t pc, expected;
+    unsigned blocks;
+    bool stop;
+};
+
+static void check_step_mapping(uc_engine *uc, uint64_t pc, uint32_t size,
+                               void *opaque)
+{
+    struct step_mapping *s = opaque;
+    uint64_t value = 0;
+    TEST_CHECK(pc == s->pc && size == 4);
+    OK(uc_reg_read(uc, UC_X86_REG_RAX, &value));
+    TEST_CHECK(value == s->expected);
+    ++s->blocks;
+    if (s->stop) {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+static void test_x86_step_mapping(void)
+{
+    /* LEA has a memory-shaped operand but never reads data. Change the
+     * instruction at the same PC, first by remapping, then by rewriting. */
+    const uint8_t add3[] = {0x48, 0x8d, 0x40, 3};
+    const uint8_t add9[] = {0x48, 0x8d, 0x40, 9};
+    enum { First = 0x9000, Second = 0xa000, Tables = 0x3000, Page = 0x1000 };
+    for (unsigned paged = 0; paged < 2; ++paged) {
+        uc_engine *uc;
+        uc_hook hook;
+        struct step_mapping s = {.pc = paged ? 0x2000 : First};
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_ctl_tlb_mode(uc, paged ? UC_TLB_CPU : UC_TLB_VIRTUAL));
+        OK(uc_mem_map(uc, First, Page * 2, UC_PROT_ALL));
+        OK(uc_mem_write(uc, First, add3, sizeof(add3)));
+        OK(uc_mem_write(uc, Second, add9, sizeof(add9)));
+        if (paged) {
+            OK(uc_mem_map(uc, Tables, Page * 4, UC_PROT_ALL));
+            test_x86_mmu_prepare_tlb(uc, s.pc, Tables);
+            test_x86_mmu_pt_set(uc, s.pc, First, Tables, true);
+            OK(uc_ctl_flush_tlb(uc));
+        }
+        for (unsigned i = 0; i < 16; ++i) {
+            if (i == 4) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, check_step_mapping,
+                               &s, 1, 0));
+            }
+            if (i == 8) {
+                if (paged) {
+                    test_x86_mmu_pt_set(uc, s.pc, Second, Tables, true);
+                    OK(uc_ctl_flush_tlb(uc));
+                } else {
+                    OK(uc_mem_write(uc, First, add9, sizeof(add9)));
+                }
+            }
+            if (i == 12) {
+                OK(uc_mem_write(uc, paged ? Second : First, add3, sizeof(add3)));
+            }
+            s.stop = i == 6 || i == 10;
+            OK(uc_emu_start(uc, s.pc, 0, 0, 1));
+            uint64_t value = 0, rip = 0;
+            OK(uc_reg_read(uc, UC_X86_REG_RAX, &value));
+            OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+            if (!s.stop) {
+                s.expected += i >= 8 && i < 12 ? 9 : 3;
+            }
+            TEST_CHECK(value == s.expected);
+            TEST_CHECK(rip == s.pc + (s.stop ? 0 : sizeof(add3)));
+            TEST_CHECK(s.blocks == (i < 4 ? 0 : i - 3));
+        }
+        OK(uc_mem_protect(uc, paged ? Second : First, Page, UC_PROT_READ));
+        OK(uc_ctl_flush_tlb(uc));
+        uc_assert_err(UC_ERR_FETCH_PROT, uc_emu_start(uc, s.pc, 0, 0, 1));
+        TEST_CHECK(s.blocks == 12);
+        OK(uc_close(uc));
+    }
+}
+
 static void test_x86_mmu_callback(uc_engine *uc, void *userdata)
 {
     bool *parrent_done = userdata;
@@ -12049,6 +12164,8 @@ static void test_x86_read_virtual(void)
         uc_vmem_read(uc, 0x1000, UC_PROT_WRITE, &tmp, sizeof(tmp)));
     TEST_CHECK(parrent == 60);
     TEST_CHECK(child == 42);
+    OK(uc_context_free(context));
+    OK(uc_close(uc));
 }
 
 static bool test_x86_vtlb_callback(uc_engine *uc, uint64_t addr,
@@ -12131,11 +12248,10 @@ static void test_x86_0xff_lcall(void)
     OK(uc_close(uc));
 }
 
-static bool test_x86_64_not_overwriting_tmp0_for_pc_update_cb(
-    uc_engine *uc, uc_mem_type type, uint64_t address, int size, uint64_t value,
+static void test_x86_64_not_overwriting_tmp0_for_pc_update_cb(
+    uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value,
     void *user_data)
 {
-    return true;
 }
 
 // https://github.com/unicorn-engine/unicorn/issues/1717
@@ -12424,13 +12540,12 @@ static void test_rex_x64(void)
     }
 }
 
-static bool test_x86_ro_segfault_cb(uc_engine *uc, uc_mem_type type,
-                                    uint64_t address, int size, uint64_t value,
+static void test_x86_ro_segfault_cb(uc_engine *uc, uc_mem_type type,
+                                    uint64_t address, int size, int64_t value,
                                     void *user_data)
 {
     const char code[] = "\xA1\x00\x10\x00\x00\xA1\x00\x10\x00\x00";
     OK(uc_mem_write(uc, address, code, sizeof(code) - 1));
-    return true;
 }
 
 static void test_x86_ro_segfault(void)
@@ -12456,7 +12571,7 @@ static void test_x86_ro_segfault(void)
     OK(uc_close(uc));
 }
 
-static bool test_x86_hook_insn_rdtsc_cb(uc_engine *uc, void *user_data)
+static int test_x86_hook_insn_rdtsc_cb(uc_engine *uc, void *user_data)
 {
     uint64_t h = 0x00000000FEDCBA98;
     OK(uc_reg_write(uc, UC_X86_REG_RDX, &h));
@@ -12493,7 +12608,7 @@ static void test_x86_hook_insn_rdtsc(void)
     OK(uc_close(uc));
 }
 
-static bool test_x86_hook_insn_rdtscp_cb(uc_engine *uc, void *user_data)
+static int test_x86_hook_insn_rdtscp_cb(uc_engine *uc, void *user_data)
 {
     uint64_t h = 0x0000000001234567;
     OK(uc_reg_write(uc, UC_X86_REG_RDX, &h));
@@ -12542,7 +12657,7 @@ static void test_x86_hook_insn_rdtscp(void)
     OK(uc_close(uc));
 }
 
-static void test_x86_dr7()
+static void test_x86_dr7(void)
 {
     uc_engine *uc;
     char code[] =
@@ -12565,7 +12680,7 @@ static void test_x86_hook_block_cb(uc_engine *uc, uint64_t address,
     *((uint64_t *)user_data) += 1;
 }
 
-static void test_x86_hook_block()
+static void test_x86_hook_block(void)
 {
     uc_engine *uc;
     char code[] = "\xeb\x02\x90\x90\x90\x90\x90\x90"; // jmp 4; nop; nop; nop;
@@ -12583,7 +12698,7 @@ static void test_x86_hook_block()
     OK(uc_close(uc));
 }
 
-static bool test_x86_mem_hooks_pc_guarante_mem(uc_engine *uc, uc_mem_type type,
+static void test_x86_mem_hooks_pc_guarante_mem(uc_engine *uc, uc_mem_type type,
                                                uint64_t addr, int size,
                                                int64_t val, void *data)
 {
@@ -12592,7 +12707,6 @@ static bool test_x86_mem_hooks_pc_guarante_mem(uc_engine *uc, uc_mem_type type,
         OK(uc_reg_read(uc, UC_X86_REG_EIP, (void*)&eip));
         TEST_CHECK(eip == code_start + 1);
     }
-    return true;
 }
 
 static void test_x86_mem_hooks_pc_guarantee(void)
@@ -18655,6 +18769,7 @@ TEST_LIST = {
      test_x86_reserved_opmask_opcode_stays_fail_closed},
     {"test_x86_opmask_invalid_forms", test_x86_opmask_invalid_forms},
     {"test_x86_opmask_register_roundtrip", test_x86_opmask_register_roundtrip},
+    {"test_x86_extended_state_on_reopen", test_x86_extended_state_on_reopen},
     {"test_x86_zmm_register_roundtrip_and_reset",
      test_x86_zmm_register_roundtrip_and_reset},
     {"test_x86_evex_vmovdqu64_zmm31_zmm20",
@@ -18862,6 +18977,7 @@ TEST_LIST = {
     {"test_x86_lazy_mapping", test_x86_lazy_mapping},
     {"test_x86_16_incorrect_ip", test_x86_16_incorrect_ip},
     {"test_x86_mmu", test_x86_mmu},
+    {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
     {"test_x86_vtlb", test_x86_vtlb},
     {"test_x86_segmentation", test_x86_segmentation},
