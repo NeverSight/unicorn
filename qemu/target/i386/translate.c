@@ -6117,7 +6117,8 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             break;
         case 0x22b: /* movntss */
         case 0x32b: /* movntsd */
-            if (mod == 3)
+            /* AMD SSE4a; Intel processors raise #UD. */
+            if (mod == 3 || !(s->cpuid_ext3_features & CPUID_EXT3_SSE4A))
                 goto illegal_op;
             gen_lea_modrm(env, s, modrm);
             if (b1 & 1) {
@@ -6314,7 +6315,10 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     gen_clear_ymmh(s, reg);
                 }
             } else {
-                /* movhlps / vmovhlps */
+                /* movhlps / vmovhlps; MOVLPD has no register form. */
+                if (b == 0x112) {
+                    goto illegal_op;
+                }
                 rm = (modrm & 7) | REX_B(s);
                 gen_op_movq(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(0)),
                             offsetof(CPUX86State,xmm_regs[rm].ZMM_Q(1)));
@@ -6386,6 +6390,10 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     gen_clear_ymmh(s, reg);
                 }
             } else {
+                /* MOVHPD has no register form. */
+                if (b == 0x116) {
+                    goto illegal_op;
+                }
                 /* movlhps / vmovlhps */
                 rm = (modrm & 7) | REX_B(s);
                 gen_op_movq(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(1)),
@@ -8074,7 +8082,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     break;
                 case 0x1d: /* vcvtps2ph: 4 floats (reg) -> 4 halves (rm) */
                     {
-                        if (s->vex_w || s->vex_v != 0) {
+                        /* VCVTPS2PH has no legacy SSE form. */
+                        if (!(s->prefix & PREFIX_VEX) || s->vex_w ||
+                            s->vex_v != 0) {
                             goto illegal_op;
                         }
                         TCGv_i32 f16imm = tcg_const_i32(tcg_ctx, val);
@@ -22226,8 +22236,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 goto illegal_op;
             }
             if (prefixes & PREFIX_DATA) {
-                /* clflushopt */
-                if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_CLFLUSHOPT)) {
+                /* clflushopt; F2 and F3 take priority over 66 */
+                if ((s->prefix & (PREFIX_REPZ | PREFIX_REPNZ)) ||
+                    !(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_CLFLUSHOPT)) {
                     goto illegal_op;
                 }
             } else {

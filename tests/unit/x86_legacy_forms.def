@@ -21,6 +21,20 @@ UC_X86_LEGACY_CASE(ShiftMemory, false, 0x0f, 0x72, 0x13, 0x03)
 UC_X86_LEGACY_CASE(QuadToMMXMemory, false, 0xf3, 0x0f, 0xd6, 0x03)
 UC_X86_LEGACY_CASE(HalvesToSinglesLegacy, false, 0x66, 0x0f, 0x38, 0x13,
                    0xc1)
+/* MOVLPD and MOVHPD have no register form; MOVHLPS and MOVLHPS do. */
+UC_X86_LEGACY_CASE(LowDoubleRegister, false, 0x66, 0x0f, 0x12, 0xca)
+UC_X86_LEGACY_CASE(HighDoubleRegister, false, 0x66, 0x0f, 0x16, 0xca)
+UC_X86_LEGACY_CASE(HighSinglesToLow, true, 0x0f, 0x12, 0xca)
+UC_X86_LEGACY_CASE(LowSinglesToHigh, true, 0x0f, 0x16, 0xca)
+UC_X86_LEGACY_CASE(LowDoubleMemory, true, 0x66, 0x0f, 0x12, 0x03)
+/* MOVNTSS and MOVNTSD are AMD SSE4a. */
+UC_X86_LEGACY_CASE(NonTemporalScalarSingle, false, 0xf3, 0x0f, 0x2b, 0x03)
+UC_X86_LEGACY_CASE(NonTemporalScalarDouble, false, 0xf2, 0x0f, 0x2b, 0x03)
+/* F2 takes priority over 66, and F2 0F AE /7 is not defined. */
+UC_X86_LEGACY_CASE(FlushRepeatNotEqual, false, 0x66, 0xf2, 0x0f, 0xae, 0x3b)
+/* VCVTPS2PH has no legacy SSE form. */
+UC_X86_LEGACY_CASE(SinglesToHalvesLegacy, false, 0x66, 0x0f, 0x3a, 0x1d, 0xc1,
+                   0x00)
 /* With F3, REX.B does not turn PAUSE into xchg eax, r8d. */
 UC_X86_LEGACY_CASE(PauseWithRexB, true, 0xf3, 0x41, 0x90)
 #endif
