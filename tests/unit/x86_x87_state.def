@@ -184,6 +184,40 @@ UC_X86_X87_STATE_CASE(UnmaskedPushOverflow, 0x037e, 0x3fff, 0x8000000000000000,
                       "00 00 00 00 00 00 00 00 00 00", 0xd9, 0xe8, 0xd9, 0xe8,
                       0xd9, 0xe8, 0xd9, 0xe8, 0xd9, 0xe8, 0xd9, 0xe8, 0xd9,
                       0xe8)
+/* FLDL2T, FLDL2E, FLDPI, FLDLG2 and FLDLN2 round by FCW.RC. */
+UC_X86_X87_STATE_CASE(ConstantsNearest, 0x037f, 0x3fff, 0x8000000000000000,
+                      0x4000, 0x8000000000000000,
+                      "00 00 00 00 00 00 00 00 00 00", 0x0800, 0xf003,
+                      "3ffe:b17217f7d1cf79ac", "3ffd:9a209a84fbcff799",
+                      "4000:c90fdaa22168c235", "3fff:b8aa3b295c17f0bc",
+                      "4000:d49a784bcd1b8afe", "-", "-", "-",
+                      "00 00 00 00 00 00 00 00 00 00", 0xdd, 0xc0, 0xdd, 0xc1,
+                      0xd9, 0xe9, 0xd9, 0xea, 0xd9, 0xeb, 0xd9, 0xec, 0xd9,
+                      0xed)
+UC_X86_X87_STATE_CASE(ConstantsDown, 0x077f, 0x3fff, 0x8000000000000000, 0x4000,
+                      0x8000000000000000, "00 00 00 00 00 00 00 00 00 00",
+                      0x0800, 0xf003, "3ffe:b17217f7d1cf79ab",
+                      "3ffd:9a209a84fbcff798", "4000:c90fdaa22168c234",
+                      "3fff:b8aa3b295c17f0bb", "4000:d49a784bcd1b8afe", "-",
+                      "-", "-", "00 00 00 00 00 00 00 00 00 00", 0xdd, 0xc0,
+                      0xdd, 0xc1, 0xd9, 0xe9, 0xd9, 0xea, 0xd9, 0xeb, 0xd9,
+                      0xec, 0xd9, 0xed)
+UC_X86_X87_STATE_CASE(ConstantsUp, 0x0b7f, 0x3fff, 0x8000000000000000, 0x4000,
+                      0x8000000000000000, "00 00 00 00 00 00 00 00 00 00",
+                      0x0800, 0xf003, "3ffe:b17217f7d1cf79ac",
+                      "3ffd:9a209a84fbcff799", "4000:c90fdaa22168c235",
+                      "3fff:b8aa3b295c17f0bc", "4000:d49a784bcd1b8aff", "-",
+                      "-", "-", "00 00 00 00 00 00 00 00 00 00", 0xdd, 0xc0,
+                      0xdd, 0xc1, 0xd9, 0xe9, 0xd9, 0xea, 0xd9, 0xeb, 0xd9,
+                      0xec, 0xd9, 0xed)
+UC_X86_X87_STATE_CASE(ConstantsChop, 0x0f7f, 0x3fff, 0x8000000000000000, 0x4000,
+                      0x8000000000000000, "00 00 00 00 00 00 00 00 00 00",
+                      0x0800, 0xf003, "3ffe:b17217f7d1cf79ab",
+                      "3ffd:9a209a84fbcff798", "4000:c90fdaa22168c234",
+                      "3fff:b8aa3b295c17f0bb", "4000:d49a784bcd1b8afe", "-",
+                      "-", "-", "00 00 00 00 00 00 00 00 00 00", 0xdd, 0xc0,
+                      0xdd, 0xc1, 0xd9, 0xe9, 0xd9, 0xea, 0xd9, 0xeb, 0xd9,
+                      0xec, 0xd9, 0xed)
 #endif
 #ifdef UC_X86_X87_STATE_TEST
 UC_X86_X87_STATE_TEST(GenericEntry)

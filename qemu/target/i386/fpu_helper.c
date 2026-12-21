@@ -834,49 +834,70 @@ void helper_fabs_ST0(CPUX86State *env)
     }
 }
 
-/* The constants push themselves, so that a stack overflow leaves the QNaN
- * indefinite in their place. */
-static void x87_push_constant(CPUX86State *env, floatx80 value)
+/*
+ * The constants push themselves. FLDL2T, FLDL2E, FLDPI, FLDLG2 and FLDLN2
+ * round an internal value by FCW.RC without reporting PE or C1.
+ */
+static void x87_push_constant(CPUX86State *env, floatx80 nearest,
+                              floatx80 down, floatx80 up)
 {
     if (x87_push_ok(env)) {
-        x87_push(env, value);
+        int rc = env->fpuc & FPU_RC_MASK;
+
+        x87_push(env, rc == FPU_RC_UP                          ? up
+                      : rc == FPU_RC_DOWN || rc == FPU_RC_CHOP ? down
+                                                               : nearest);
         env->fpus &= ~FPUS_C1;
     }
 }
 
 void helper_fld1_ST0(CPUX86State *env)
 {
-    x87_push_constant(env, make_floatx80(0x3fff, 0x8000000000000000ULL));
+    floatx80 one = make_floatx80(0x3fff, 0x8000000000000000ULL);
+
+    x87_push_constant(env, one, one, one);
 }
 
 void helper_fldl2t_ST0(CPUX86State *env)
 {
-    x87_push_constant(env, make_floatx80(0x4000, 0xd49a784bcd1b8afeULL));
+    x87_push_constant(env, make_floatx80(0x4000, 0xd49a784bcd1b8afeULL),
+                      make_floatx80(0x4000, 0xd49a784bcd1b8afeULL),
+                      make_floatx80(0x4000, 0xd49a784bcd1b8affULL));
 }
 
 void helper_fldl2e_ST0(CPUX86State *env)
 {
-    x87_push_constant(env, make_floatx80(0x3fff, 0xb8aa3b295c17f0bcULL));
+    x87_push_constant(env, make_floatx80(0x3fff, 0xb8aa3b295c17f0bcULL),
+                      make_floatx80(0x3fff, 0xb8aa3b295c17f0bbULL),
+                      make_floatx80(0x3fff, 0xb8aa3b295c17f0bcULL));
 }
 
 void helper_fldpi_ST0(CPUX86State *env)
 {
-    x87_push_constant(env, make_floatx80(0x4000, 0xc90fdaa22168c235ULL));
+    x87_push_constant(env, make_floatx80(0x4000, 0xc90fdaa22168c235ULL),
+                      make_floatx80(0x4000, 0xc90fdaa22168c234ULL),
+                      make_floatx80(0x4000, 0xc90fdaa22168c235ULL));
 }
 
 void helper_fldlg2_ST0(CPUX86State *env)
 {
-    x87_push_constant(env, make_floatx80(0x3ffd, 0x9a209a84fbcff799ULL));
+    x87_push_constant(env, make_floatx80(0x3ffd, 0x9a209a84fbcff799ULL),
+                      make_floatx80(0x3ffd, 0x9a209a84fbcff798ULL),
+                      make_floatx80(0x3ffd, 0x9a209a84fbcff799ULL));
 }
 
 void helper_fldln2_ST0(CPUX86State *env)
 {
-    x87_push_constant(env, make_floatx80(0x3ffe, 0xb17217f7d1cf79acULL));
+    x87_push_constant(env, make_floatx80(0x3ffe, 0xb17217f7d1cf79acULL),
+                      make_floatx80(0x3ffe, 0xb17217f7d1cf79abULL),
+                      make_floatx80(0x3ffe, 0xb17217f7d1cf79acULL));
 }
 
 void helper_fldz_ST0(CPUX86State *env)
 {
-    x87_push_constant(env, make_floatx80(0x0000, 0x0000000000000000ULL));
+    floatx80 zero = make_floatx80(0x0000, 0x0000000000000000ULL);
+
+    x87_push_constant(env, zero, zero, zero);
 }
 
 void helper_fldz_FT0(CPUX86State *env)
