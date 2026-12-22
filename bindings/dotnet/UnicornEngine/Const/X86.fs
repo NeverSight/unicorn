@@ -48,7 +48,8 @@ module X86 =
     let UC_CPU_X86_DHYANA = 36
     let UC_CPU_X86_EPYC_ROME = 37
     let UC_CPU_X86_APX = 38
-    let UC_CPU_X86_ENDING = 39
+    let UC_CPU_X86_RAPTORLAKE = 39
+    let UC_CPU_X86_ENDING = 40
 
     // X86 registers
 

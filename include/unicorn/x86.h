@@ -54,6 +54,7 @@ typedef enum uc_cpu_x86 {
     UC_CPU_X86_DHYANA,
     UC_CPU_X86_EPYC_ROME,
     UC_CPU_X86_APX,
+    UC_CPU_X86_RAPTORLAKE,
 
     UC_CPU_X86_ENDING
 } uc_cpu_x86;
