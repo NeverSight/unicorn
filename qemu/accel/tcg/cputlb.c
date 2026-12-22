@@ -37,6 +37,7 @@
 #include "trace/mem.h"
 
 #include <uc_priv.h>
+#include "exec/uc_live_state.h"
 
 #include <glib_compat.h>
 
@@ -1592,16 +1593,16 @@ load_memop(const void *haddr, MemOp op)
     }
 }
 
-/* Guest state is restored for the memory hooks once per access. On ARM
- * that also restores the IT state from the start of the instruction,
- * which the generated code has advanced past. An access that continues
- * after its hooks gives the code its own IT state back, and later hooks
- * of the same access see the instruction's again. */
+/* Guest state is restored for the memory hooks once per access. That
+ * also rewrites the live state uc_live_state.h describes, such as ARM's
+ * IT state. An access that continues after its hooks gives the code its
+ * own live state back, and later hooks of the same access see the
+ * instruction's again. */
 typedef struct HookSync {
     bool done;
-#ifdef TARGET_ARM
-    uint32_t code_condexec;
-    uint32_t insn_condexec;
+#ifdef UC_HAS_LIVE_STATE
+    UCLiveState code;
+    UCLiveState insn;
 #endif
 } HookSync;
 
@@ -1610,17 +1611,17 @@ hook_sync(uc_engine *uc, CPUArchState *env, uintptr_t retaddr, HookSync *sync,
           bool cached)
 {
     if (!sync->done && !uc->skip_sync_pc_on_exit && retaddr) {
-#ifdef TARGET_ARM
-        sync->code_condexec = env->condexec_bits;
+#ifdef UC_HAS_LIVE_STATE
+        uc_live_state_save(env, &sync->code);
 #endif
         if (!cached || !restore_cached_opc(uc->tcg_ctx, env, retaddr)) {
             cpu_restore_state(uc->cpu, retaddr, false);
         }
         sync->done = true;
-#ifdef TARGET_ARM
-        sync->insn_condexec = env->condexec_bits;
+#ifdef UC_HAS_LIVE_STATE
+        uc_live_state_save(env, &sync->insn);
     } else if (sync->done) {
-        env->condexec_bits = sync->insn_condexec;
+        uc_live_state_load(env, &sync->insn);
 #endif
     }
 }
@@ -1629,9 +1630,9 @@ hook_sync(uc_engine *uc, CPUArchState *env, uintptr_t retaddr, HookSync *sync,
 static inline QEMU_ALWAYS_INLINE void
 hook_resume(uc_engine *uc, CPUArchState *env, const HookSync *sync)
 {
-#ifdef TARGET_ARM
+#ifdef UC_HAS_LIVE_STATE
     if (sync->done && !uc->stop_request) {
-        env->condexec_bits = sync->code_condexec;
+        uc_live_state_load(env, &sync->code);
     }
 #endif
 }
