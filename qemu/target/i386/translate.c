@@ -22744,7 +22744,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_CLWB)) {
                     goto illegal_op;
                 }
-                gen_nop_modrm(env, s, modrm);
+                gen_lea_modrm(env, s, modrm);
+                gen_helper_cache_line_check(tcg_ctx, tcg_ctx->cpu_env, s->A0);
             } else {
                 /* xsaveopt */
                 if ((s->cpuid_ext_features & CPUID_EXT_XSAVE) == 0
@@ -22777,7 +22778,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     goto illegal_op;
                 }
             }
-            gen_nop_modrm(env, s, modrm);
+            gen_lea_modrm(env, s, modrm);
+            gen_helper_cache_line_check(tcg_ctx, tcg_ctx->cpu_env, s->A0);
             break;
 
         case 0xc0: /* rdfsbase (f3 0f ae /0) */

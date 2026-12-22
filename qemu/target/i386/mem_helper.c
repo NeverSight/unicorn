@@ -4941,6 +4941,18 @@ void helper_apx_movdir64b(CPUX86State *env, target_ulong source_address,
  * before any is written, so that a fault leaves memory as it was, as on
  * the processor.
  */
+/* CLFLUSH, CLFLUSHOPT and CLWB are subject to the permission checks and
+ * faults of a byte load, as the SDM says and the processor does, but they
+ * read nothing, so the memory hooks see no access. */
+void helper_cache_line_check(CPUX86State *env, target_ulong address)
+{
+    const uintptr_t ra = GETPC();
+
+    if (!x86_probe_read(env, address, 1, ra)) {
+        cpu_loop_exit_restore(env_cpu(env), ra);
+    }
+}
+
 void helper_vmaskmov_store(CPUX86State *env, target_ulong address,
                            uint32_t desc, target_ulong fault_eip)
 {
