@@ -2323,24 +2323,31 @@ static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
     }
 }
 
+typedef bool X86AreaProbe(CPUArchState *env, abi_ptr ptr, size_t size,
+                          uintptr_t retaddr);
+
 /*
- * FNSTENV, FNSAVE and FXSAVE write nothing when any byte of their area
- * faults. The processor reports the first byte when that one does, and
- * the last otherwise.
+ * The x87, FXSAVE and XSAVE state saves and restores write or load nothing
+ * when any byte of their area faults: they check it all first. When both
+ * ends would fault, FNSTENV, FNSAVE, FLDENV and FRSTOR report the first
+ * byte and FXSAVE and FXRSTOR the last, as the processor does.
  */
-static void x87_check_save_area(CPUX86State *env, target_ulong ptr,
-                                size_t size, uintptr_t ra)
+static void check_state_area(CPUX86State *env, target_ulong ptr, size_t size,
+                             bool write, bool last_first, uintptr_t ra)
 {
-    if (!x86_probe_write(env, ptr, 1, ra) ||
-        !x86_probe_write(env, ptr + size - 1, 1, ra) ||
-        !x86_probe_write(env, ptr, size, ra)) {
+    X86AreaProbe *probe = write ? x86_probe_write : x86_probe_read;
+    target_ulong last = ptr + size - 1;
+
+    if (!probe(env, last_first ? last : ptr, 1, ra) ||
+        !probe(env, last_first ? ptr : last, 1, ra) ||
+        !probe(env, ptr, size, ra)) {
         cpu_loop_exit_restore(env_cpu(env), ra);
     }
 }
 
 void helper_fstenv(CPUX86State *env, target_ulong ptr, int data32)
 {
-    x87_check_save_area(env, ptr, 14 << data32, GETPC());
+    check_state_area(env, ptr, 14 << data32, true, false, GETPC());
     do_fstenv(env, ptr, data32, GETPC());
 }
 
@@ -2408,6 +2415,7 @@ static void do_fldenv(CPUX86State *env, target_ulong ptr, int data32,
 
 void helper_fldenv(CPUX86State *env, target_ulong ptr, int data32)
 {
+    check_state_area(env, ptr, 14 << data32, false, false, GETPC());
     do_fldenv(env, ptr, data32, GETPC());
 }
 
@@ -2416,7 +2424,7 @@ void helper_fsave(CPUX86State *env, target_ulong ptr, int data32)
     floatx80 tmp;
     int i;
 
-    x87_check_save_area(env, ptr, (14 << data32) + 80, GETPC());
+    check_state_area(env, ptr, (14 << data32) + 80, true, false, GETPC());
     do_fstenv(env, ptr, data32, GETPC());
 
     ptr += (14 << data32);
@@ -2436,6 +2444,7 @@ void helper_frstor(CPUX86State *env, target_ulong ptr, int data32)
     int i;
 
     /* Everything is read before anything is loaded. */
+    check_state_area(env, ptr, (14 << data32) + 80, false, false, GETPC());
     read_x87_environment(env, ptr, data32, &image, GETPC());
     for (i = 0; i < 8; i++) {
         regs[i] = helper_fldt(env, ptr + (14 << data32) + 10 * i, GETPC());
@@ -2641,7 +2650,7 @@ void helper_fxsave(CPUX86State *env, target_ulong ptr)
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
     /* All 512 bytes, though the last 48 are not written. */
-    x87_check_save_area(env, ptr, 512, ra);
+    check_state_area(env, ptr, 512, true, true, ra);
 
     do_xsave_fpu(env, ptr, ra);
 
@@ -2653,6 +2662,48 @@ void helper_fxsave(CPUX86State *env, target_ulong ptr)
             || !(env->hflags & HF_LMA_MASK)) {
             do_xsave_sse(env, ptr, ra);
         }
+    }
+}
+
+/*
+ * XSAVE, XSAVEOPT and XRSTOR write or load nothing when any byte they would
+ * write or read faults. The processor checks the last byte of the area the
+ * requested features RFBM span first, and then, in address order, the parts
+ * it writes or reads: the x87 state, MXCSR, which goes with SSE or AVX, the
+ * XMM registers, the XSTATE_BV field a save updates, and the components
+ * after the header, those in PARTS.
+ */
+static void check_xsave_area(CPUX86State *env, target_ulong ptr,
+                             uint64_t rfbm, uint64_t parts, bool write,
+                             uintptr_t ra)
+{
+    X86AreaProbe *probe = write ? x86_probe_write : x86_probe_read;
+    const size_t end = MAX(xsave_area_size(rfbm), XO(avx_state));
+    uint32_t offset, size;
+    bool ok;
+    int i;
+
+    ok = probe(env, ptr + end - 1, 1, ra);
+    if (ok && (parts & XSTATE_FP_MASK)) {
+        ok = probe(env, ptr, XO(legacy.xmm_regs), ra);
+    }
+    if (ok && (rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK))) {
+        ok = probe(env, ptr + XO(legacy.mxcsr), write ? 8 : 4, ra);
+    }
+    if (ok && (parts & XSTATE_SSE_MASK)) {
+        ok = probe(env, ptr + XO(legacy.xmm_regs),
+                   sizeof(((X86LegacyXSaveArea *)0)->xmm_regs), ra);
+    }
+    if (ok && write) {
+        ok = probe(env, ptr + XO(header.xstate_bv), 8, ra);
+    }
+    for (i = XSTATE_YMM_BIT; ok && i < 64; i++) {
+        if (((parts >> i) & 1) && x86_xsave_component_area(i, &offset, &size)) {
+            ok = probe(env, ptr + offset, size, ra);
+        }
+    }
+    if (!ok) {
+        cpu_loop_exit_restore(env_cpu(env), ra);
     }
 }
 
@@ -2694,12 +2745,14 @@ static void do_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
     /* Never save anything not enabled by XCR0.  */
     rfbm &= env->xcr0;
     opt &= rfbm;
+    check_xsave_area(env, ptr, rfbm, rfbm, true, ra);
 
     if (opt & XSTATE_FP_MASK) {
         do_xsave_fpu(env, ptr, ra);
     }
-    if (rfbm & XSTATE_SSE_MASK) {
-        /* Note that saving MXCSR is not suppressed by XSAVEOPT.  */
+    if (rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK)) {
+        /* MXCSR goes with SSE or AVX state, and saving it is not
+           suppressed by XSAVEOPT.  */
         do_xsave_mxcsr(env, ptr, ra);
     }
     if (opt & XSTATE_SSE_MASK) {
@@ -3059,10 +3112,8 @@ void helper_fxrstor(CPUX86State *env, target_ulong ptr)
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
     /* A fault on any of the 512 bytes, the 48 unread ones at the end
-     * included, comes before the MXCSR check and leaves the state alone;
-     * the processor reports the first byte, then the last. */
-    (void)cpu_ldub_data_ra(env, ptr, ra);
-    (void)cpu_ldub_data_ra(env, ptr + 511, ra);
+     * included, comes before the MXCSR check and leaves the state alone. */
+    check_state_area(env, ptr, 512, false, true, ra);
 
     restore_mxcsr = env->cr[4] & CR4_OSFXSR_MASK;
     if (restore_mxcsr) {
@@ -3088,7 +3139,6 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     uintptr_t ra = GETPC();
     uint64_t xstate_bv, xcomp_bv, reserve0;
     uint32_t mxcsr = 0;
-    size_t offset;
 
     rfbm &= env->xcr0;
 
@@ -3102,9 +3152,12 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
 
+    /* The processor reads XCOMP_BV first.  */
+    xcomp_bv = cpu_ldq_data_ra(env, ptr + XO(header.xcomp_bv), ra);
     xstate_bv = cpu_ldq_data_ra(env, ptr + XO(header.xstate_bv), ra);
+    reserve0 = cpu_ldq_data_ra(env, ptr + XO(header.reserve0), ra);
 
-    if ((int64_t)xstate_bv < 0) {
+    if ((int64_t)xcomp_bv < 0) {
         /* FIXME: Compact form.  */
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
@@ -3116,25 +3169,17 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
 
-    /* The XCOMP_BV field must be zero.  Note that, as of the April 2016
-       revision, the description of the XSAVE Header (Vol 1, Sec 13.4.2)
-       describes only XCOMP_BV, but the description of the standard form
-       of XRSTOR (Vol 1, Sec 13.8.1) checks bytes 23:8 for zero, which
-       includes the next 64-bit field.  */
-    xcomp_bv = cpu_ldq_data_ra(env, ptr + XO(header.xcomp_bv), ra);
-    reserve0 = cpu_ldq_data_ra(env, ptr + XO(header.reserve0), ra);
+    /* Bytes 23:8 of the header, XCOMP_BV and the field after it, must be
+       zero, as Vol 1, Sec 13.8.1 says; the processor ignores the rest of
+       the header in the standard form.  */
     if (xcomp_bv || reserve0) {
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
-    for (offset = 0; offset < sizeof(((X86XSaveHeader *)0)->reserved);
-         offset += sizeof(uint64_t)) {
-        if (cpu_ldq_data_ra(env, ptr + XO(header.reserved) + offset, ra)) {
-            raise_exception_ra(env, EXCP0D_GPF, ra);
-        }
-    }
 
-    if (rfbm & XSTATE_SSE_MASK) {
-        /* Validate MXCSR before restoring any requested state component. */
+    /* A fault comes before a bad MXCSR, and both before any state is
+       restored.  */
+    check_xsave_area(env, ptr, rfbm, rfbm & xstate_bv, false, ra);
+    if (rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK)) {
         mxcsr = load_xrstor_mxcsr(env, ptr, ra);
     }
 
@@ -3146,10 +3191,12 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
             memset(env->fpregs, 0, sizeof(env->fpregs));
         }
     }
-    if (rfbm & XSTATE_SSE_MASK) {
+    if (rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK)) {
         /* Note that the standard form of XRSTOR loads MXCSR from memory
-           whether or not the XSTATE_BV bit is set.  */
+           whether or not the XSTATE_BV bit is set, with SSE or AVX.  */
         cpu_set_mxcsr(env, mxcsr);
+    }
+    if (rfbm & XSTATE_SSE_MASK) {
         if (xstate_bv & XSTATE_SSE_MASK) {
             do_xrstor_sse(env, ptr, ra);
         } else {

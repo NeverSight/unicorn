@@ -16817,12 +16817,13 @@ static void test_x86_amx_guest_cpuid_xstate_and_xsave(void)
         xinuse = test_x86_amx_read_xinuse(uc, xgetbv_pc);
         TEST_CHECK((xinuse & tile_xstate) == TEST_X86_XSTATE_XTILE_DATA);
 
-        /* Reserved standard-header bytes must fault before either requested
-         * tile component is modified. */
+        /* A set byte in bytes 23:8 of the standard header must fault before
+         * either requested tile component is modified; the processor ignores
+         * bytes 63:24. */
         memset(&save_area[0x200], 0, 64);
         xstate_bv = tile_xstate;
         memcpy(&save_area[0x200], &xstate_bv, sizeof(xstate_bv));
-        save_area[0x200 + 24] = 1;
+        save_area[0x200 + 16] = 1;
         OK(uc_mem_write(uc, save_address + 0x200, &save_area[0x200], 64));
         eax = (uint32_t)tile_xstate;
         OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));

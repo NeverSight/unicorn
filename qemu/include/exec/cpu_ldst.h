@@ -89,6 +89,8 @@ void cpu_stq_data_ra(CPUArchState *env, abi_ptr ptr,
 #ifdef TARGET_X86_64
 bool x86_probe_write(CPUArchState *env, abi_ptr ptr, size_t size,
                      uintptr_t retaddr);
+bool x86_probe_read(CPUArchState *env, abi_ptr ptr, size_t size,
+                    uintptr_t retaddr);
 bool x86_evex_store_preflight(CPUArchState *env, abi_ptr ptr, size_t size,
                               uint64_t val, uintptr_t retaddr);
 #endif

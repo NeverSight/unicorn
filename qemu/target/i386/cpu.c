@@ -1380,7 +1380,7 @@ static const ExtSaveArea x86_ext_save_areas[] = {
             .size = sizeof(XSaveAPX) },
 };
 
-static uint32_t xsave_area_size(uint64_t mask)
+uint32_t xsave_area_size(uint64_t mask)
 {
     int i;
     uint64_t ret = 0;
@@ -1392,6 +1392,17 @@ static uint32_t xsave_area_size(uint64_t mask)
         }
     }
     return ret;
+}
+
+bool x86_xsave_component_area(int i, uint32_t *offset, uint32_t *size)
+{
+    if (i <= XSTATE_SSE_BIT || i >= ARRAY_SIZE(x86_ext_save_areas) ||
+        !x86_ext_save_areas[i].size) {
+        return false;
+    }
+    *offset = x86_ext_save_areas[i].offset;
+    *size = x86_ext_save_areas[i].size;
+    return true;
 }
 
 static inline bool accel_uses_host_cpuid(void)

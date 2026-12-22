@@ -2947,6 +2947,11 @@ void update_mxcsr_from_sse_status(CPUX86State *env);
 void x86_raise_simd_exceptions(CPUX86State *env, uint32_t raised,
                                uintptr_t ra);
 void x86_update_x87_exceptions(CPUX86State *env);
+/* The standard-format size of the XSAVE area the features in MASK span. */
+uint32_t xsave_area_size(uint64_t mask);
+/* Where state component I lies in the standard format, for the components
+ * after the header; false for x87, SSE and those the engine does not save. */
+bool x86_xsave_component_area(int i, uint32_t *offset, uint32_t *size);
 
 static inline void cpu_set_mxcsr(CPUX86State *env, uint32_t mxcsr)
 {

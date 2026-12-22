@@ -1,14 +1,16 @@
-/* Original x87 save and PUSHA fault regression, NeverD contributors,
- * 2026-12-21. Licensed under the same terms as the Unicorn unit tests. */
+/* Original x87, FXSAVE and XSAVE state area and PUSHA fault regression,
+ * NeverD contributors, 2026-12-21. Licensed under the same terms as the
+ * Unicorn unit tests. */
 #include "unicorn_test.h"
 #include <string.h>
 
-/* As both core types of an Intel Core i9-13900H show, FNSTENV, FNSAVE and
- * FXSAVE write nothing when any byte of their area faults, FXSAVE's
- * unwritten last 48 bytes included, and FLDENV, FRSTOR and FXRSTOR load
- * nothing; FXRSTOR's #PF comes before its check of MXCSR. PUSHA pushes EAX
- * first, at the highest address, and keeps the pushes made before a
- * fault. */
+/* As both core types of an Intel Core i9-13900H show, FNSTENV, FNSAVE,
+ * FXSAVE and XSAVE write nothing when any byte of their area faults,
+ * FXSAVE's unwritten last 48 bytes included, and FLDENV, FRSTOR, FXRSTOR
+ * and XRSTOR load nothing; the #PF comes before a bad MXCSR. XSAVE and
+ * XRSTOR handle MXCSR with SSE or AVX state, and XRSTOR ignores bytes 63:24
+ * of the standard header. PUSHA pushes EAX first, at the highest address,
+ * and keeps the pushes made before a fault. */
 static const uint64_t Code = 0x1000, Data = 0x10000;
 
 static uc_err run(uc_mode Mode, const uint8_t *Bytes, size_t Size,
@@ -181,8 +183,226 @@ static void EnvironmentPointersRoundTrip(void)
     OK(uc_close(UC));
 }
 
+static bool record_fault(uc_engine *UC, uc_mem_type Type, uint64_t Address,
+                         int Size, int64_t Value, void *Data_)
+{
+    *(uint64_t *)Data_ = Address;
+    return false;
+}
+
+typedef struct {
+    uc_engine *UC;
+    uint64_t Fault;
+} Machine;
+
+/* 64-bit code at Code, one read-write page at Data, nothing around it. */
+static void open_machine(Machine *M, const uint8_t *Bytes, size_t Size)
+{
+    uc_hook Hook;
+    uint8_t Zero[0x1000] = {0};
+
+    M->Fault = 0;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &M->UC));
+    OK(uc_mem_map(M->UC, Code, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(M->UC, Data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(M->UC, Code, Bytes, Size));
+    OK(uc_mem_write(M->UC, Data, Zero, sizeof(Zero)));
+    OK(uc_hook_add(M->UC, &Hook,
+                   UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED,
+                   record_fault, &M->Fault, 1, 0));
+}
+
+static uc_err run_machine(Machine *M, const uint8_t *Bytes, size_t Size,
+                          uint64_t Rbx, uint64_t Rfbm)
+{
+    uint64_t Rax = Rfbm & 0xffffffff, Rdx = Rfbm >> 32;
+
+    OK(uc_reg_write(M->UC, UC_X86_REG_RBX, &Rbx));
+    OK(uc_reg_write(M->UC, UC_X86_REG_RAX, &Rax));
+    OK(uc_reg_write(M->UC, UC_X86_REG_RDX, &Rdx));
+    return uc_emu_start(M->UC, Code, Code + Size, 0, 0);
+}
+
+static const uint8_t Xsave[] = {0x0f, 0xae, 0x23};  /* xsave [rbx] */
+static const uint8_t Xrstor[] = {0x0f, 0xae, 0x2b}; /* xrstor [rbx] */
+
+/* The area the requested features span is checked from its last byte. */
+static void XsaveWritesNothing(void)
+{
+    static const struct {
+        uint64_t Rfbm, Back, Last;
+    } Cases[] = {{7, 640, 831}, {7, 576, 831}, {4, 768, 831}, {1, 512, 575},
+                 {0, 512, 575}};
+
+    for (size_t I = 0; I < sizeof(Cases) / sizeof(Cases[0]); I++) {
+        Machine M;
+        uint8_t Page[0x1000], Zero[0x1000] = {0};
+        uint64_t Area = Data + 0x1000 - Cases[I].Back;
+
+        open_machine(&M, Xsave, sizeof(Xsave));
+        uc_assert_err(UC_ERR_WRITE_UNMAPPED,
+                      run_machine(&M, Xsave, sizeof(Xsave), Area,
+                                  Cases[I].Rfbm));
+        OK(uc_mem_read(M.UC, Data, Page, sizeof(Page)));
+        TEST_CHECK(memcmp(Page, Zero, sizeof(Page)) == 0);
+        TEST_CHECK(M.Fault == Area + Cases[I].Last);
+        TEST_MSG("rfbm %u: fault at +%d", (unsigned)Cases[I].Rfbm,
+                 (int)(M.Fault - Area));
+        OK(uc_close(M.UC));
+    }
+}
+
+/* XSAVE stores MXCSR and its mask for AVX state alone. */
+static void XsaveAvxStoresMxcsr(void)
+{
+    Machine M;
+    uint32_t Words[2], Mxcsr = 0x9fc0;
+
+    open_machine(&M, Xsave, sizeof(Xsave));
+    OK(uc_reg_write(M.UC, UC_X86_REG_MXCSR, &Mxcsr));
+    OK(run_machine(&M, Xsave, sizeof(Xsave), Data, 4));
+    OK(uc_mem_read(M.UC, Data + 24, Words, sizeof(Words)));
+    TEST_CHECK(Words[0] == Mxcsr && Words[1] == 0xffff);
+    TEST_MSG("mxcsr %x mask %x", Words[0], Words[1]);
+    OK(uc_close(M.UC));
+}
+
+/* Write a standard header and MXCSR into an area at Data + 0x1000 - Back. */
+static uint64_t put_xrstor_area(Machine *M, uint64_t Back, uint64_t XstateBv,
+                                uint32_t Mxcsr, int ExtraByte)
+{
+    uint64_t Area = Data + 0x1000 - Back;
+    uint8_t Header[64] = {0};
+
+    memcpy(Header, &XstateBv, sizeof(XstateBv));
+    if (ExtraByte >= 0) {
+        Header[ExtraByte] = 1;
+    }
+    OK(uc_mem_write(M->UC, Area + 512, Header, sizeof(Header)));
+    OK(uc_mem_write(M->UC, Area + 24, &Mxcsr, sizeof(Mxcsr)));
+    return Area;
+}
+
+static void XrstorLoadsNothing(void)
+{
+    Machine M;
+    uint16_t Control = 0x027f, After = 0;
+    uint32_t Mxcsr = 0x1f80, MxcsrAfter = 0;
+    uint64_t Area;
+
+    /* The AVX part lies on the unmapped page: the #PF comes before the bad
+     * MXCSR, and nothing is loaded. */
+    open_machine(&M, Xrstor, sizeof(Xrstor));
+    OK(uc_reg_write(M.UC, UC_X86_REG_FPCW, &Control));
+    OK(uc_reg_write(M.UC, UC_X86_REG_MXCSR, &Mxcsr));
+    Area = put_xrstor_area(&M, 576, 7, 0xffffffff, -1);
+    uc_assert_err(UC_ERR_READ_UNMAPPED,
+                  run_machine(&M, Xrstor, sizeof(Xrstor), Area, 7));
+    TEST_CHECK(M.Fault == Area + 831);
+    OK(uc_reg_read(M.UC, UC_X86_REG_FPCW, &After));
+    OK(uc_reg_read(M.UC, UC_X86_REG_MXCSR, &MxcsrAfter));
+    TEST_CHECK(After == Control && MxcsrAfter == Mxcsr);
+    TEST_MSG("fault +%d fcw %x mxcsr %x", (int)(M.Fault - Area), After,
+             MxcsrAfter);
+    OK(uc_close(M.UC));
+
+    /* A whole unmapped area faults on XCOMP_BV, which is read first. */
+    open_machine(&M, Xrstor, sizeof(Xrstor));
+    uc_assert_err(UC_ERR_READ_UNMAPPED,
+                  run_machine(&M, Xrstor, sizeof(Xrstor), Data + 0x1000, 7));
+    TEST_CHECK(M.Fault == Data + 0x1000 + 520);
+    OK(uc_close(M.UC));
+}
+
+static void XrstorMxcsrAndHeader(void)
+{
+    Machine M;
+    uint32_t Mxcsr = 0;
+    uint64_t Area;
+
+    /* AVX state alone loads MXCSR... */
+    open_machine(&M, Xrstor, sizeof(Xrstor));
+    Area = put_xrstor_area(&M, 0x1000, 4, 0x9fc0, -1);
+    OK(run_machine(&M, Xrstor, sizeof(Xrstor), Area, 4));
+    OK(uc_reg_read(M.UC, UC_X86_REG_MXCSR, &Mxcsr));
+    TEST_CHECK(Mxcsr == 0x9fc0);
+    TEST_MSG("mxcsr %x", Mxcsr);
+    OK(uc_close(M.UC));
+
+    /* ...and checks it. */
+    open_machine(&M, Xrstor, sizeof(Xrstor));
+    Area = put_xrstor_area(&M, 0x1000, 0, 0x10000, -1);
+    uc_assert_err(UC_ERR_EXCEPTION,
+                  run_machine(&M, Xrstor, sizeof(Xrstor), Area, 4));
+    OK(uc_close(M.UC));
+
+    /* Bytes 23:8 of the header must be zero; bytes 63:24 are ignored. */
+    open_machine(&M, Xrstor, sizeof(Xrstor));
+    Area = put_xrstor_area(&M, 0x1000, 1, 0x1f80, 16);
+    uc_assert_err(UC_ERR_EXCEPTION,
+                  run_machine(&M, Xrstor, sizeof(Xrstor), Area, 1));
+    OK(uc_close(M.UC));
+    for (int Byte = 24; Byte < 64; Byte += 13) {
+        open_machine(&M, Xrstor, sizeof(Xrstor));
+        Area = put_xrstor_area(&M, 0x1000, 1, 0x1f80, Byte);
+        OK(run_machine(&M, Xrstor, sizeof(Xrstor), Area, 1));
+        OK(uc_close(M.UC));
+    }
+}
+
+/* Which byte each save or restore reports when its area faults. */
+static void FaultAddresses(void)
+{
+    static const struct {
+        const char *Name;
+        uint8_t Bytes[3];
+        size_t Size;
+        int64_t Area; /* relative to the end of the page */
+        int Reported;
+        uc_err Error;
+    } Cases[] = {
+        {"fxsave, all unmapped", {0x0f, 0xae, 0x03}, 3, 0, 511,
+         UC_ERR_WRITE_UNMAPPED},
+        {"fxsave, low page unmapped", {0x0f, 0xae, 0x03}, 3, -0x1010, 0,
+         UC_ERR_WRITE_UNMAPPED},
+        {"fxrstor, all unmapped", {0x0f, 0xae, 0x0b}, 3, 0, 511,
+         UC_ERR_READ_UNMAPPED},
+        {"fnstenv, all unmapped", {0xd9, 0x33}, 2, 4, 0,
+         UC_ERR_WRITE_UNMAPPED},
+        {"fnsave, high page unmapped", {0xdd, 0x33}, 2, -7, 107,
+         UC_ERR_WRITE_UNMAPPED},
+        {"fldenv, high page unmapped", {0xd9, 0x23}, 2, -20, 27,
+         UC_ERR_READ_UNMAPPED},
+        {"frstor, all unmapped", {0xdd, 0x23}, 2, 4, 0,
+         UC_ERR_READ_UNMAPPED},
+        {"xsave, low page unmapped", {0x0f, 0xae, 0x23}, 3, -0x1040, 0,
+         UC_ERR_WRITE_UNMAPPED},
+        {"xsave, all unmapped", {0x0f, 0xae, 0x23}, 3, 0, 831,
+         UC_ERR_WRITE_UNMAPPED},
+    };
+
+    for (size_t I = 0; I < sizeof(Cases) / sizeof(Cases[0]); I++) {
+        Machine M;
+        uint64_t Area = Data + 0x1000 + Cases[I].Area;
+
+        TEST_CASE(Cases[I].Name);
+        open_machine(&M, Cases[I].Bytes, Cases[I].Size);
+        uc_assert_err(Cases[I].Error, run_machine(&M, Cases[I].Bytes,
+                                                  Cases[I].Size, Area, 7));
+        TEST_CHECK(M.Fault == Area + Cases[I].Reported);
+        TEST_MSG("reported +%d", (int)(M.Fault - Area));
+        OK(uc_close(M.UC));
+    }
+    TEST_CASE(NULL);
+}
+
 TEST_LIST = {{"SaveAreasWriteNothing", SaveAreasWriteNothing},
              {"PushaOrder", PushaOrder},
              {"RestoresLoadNothing", RestoresLoadNothing},
              {"EnvironmentPointersRoundTrip", EnvironmentPointersRoundTrip},
+             {"XsaveWritesNothing", XsaveWritesNothing},
+             {"XsaveAvxStoresMxcsr", XsaveAvxStoresMxcsr},
+             {"XrstorLoadsNothing", XrstorLoadsNothing},
+             {"XrstorMxcsrAndHeader", XrstorMxcsrAndHeader},
+             {"FaultAddresses", FaultAddresses},
              {NULL, NULL}};
