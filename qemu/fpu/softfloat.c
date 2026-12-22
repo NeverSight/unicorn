@@ -781,7 +781,9 @@ static FloatParts round_canonical(FloatParts p, float_status *s,
                     goto do_inf;
                 }
             }
-        } else if (s->flush_to_zero) {
+        } else if (s->flush_to_zero &&
+                   !(s->flush_after_rounding && exp == 0 &&
+                     ((frac + inc) & DECOMPOSED_OVERFLOW_BIT))) {
             flags |= float_flag_output_denormal;
             p.cls = float_class_zero;
             goto do_zero;

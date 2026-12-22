@@ -961,23 +961,19 @@ static inline int fma_packed_variant_flags(int variant, int element)
     return fma_variant_flags(variant);
 }
 
-/* x86 applies MXCSR.FTZ after rounding and only when the rounded operation
- * produces a subnormal.  Computing with softfloat FTZ disabled distinguishes
- * a rounded subnormal (flush it and report underflow/precision) from a tiny
- * intermediate that rounds back to normal (do not flush it). */
+/* A fused multiply-add reports a denormal operand only when no operand is a
+ * NaN and the operation is valid. MXCSR.FTZ is applied by softfloat to
+ * results that are tiny after rounding. */
 static inline float32 x86_fma32(CPUX86State *env, float32 a, float32 b,
                                 float32 c, int flags)
 {
     float_status *status = &env->sse_status;
-    flag ftz = get_flush_to_zero(status);
     int old_flags;
     int new_flags;
     float32 result;
 
     old_flags = get_float_exception_flags(status);
     set_float_exception_flags(0, status);
-    if (ftz)
-        set_flush_to_zero(false, status);
     result = float32_muladd(a, b, c, flags, status);
     new_flags = get_float_exception_flags(status);
     if (!get_flush_inputs_to_zero(status) &&
@@ -988,13 +984,6 @@ static inline float32 x86_fma32(CPUX86State *env, float32 a, float32 b,
          ((c & 0x7f800000U) == 0 && (c & 0x007fffffU) != 0))) {
         new_flags |= float_flag_input_denormal;
     }
-    if (ftz && (result & 0x7f800000U) == 0 &&
-        (result & 0x007fffffU) != 0) {
-        result &= 0x80000000U;
-        new_flags |= float_flag_output_denormal;
-    }
-    if (ftz)
-        set_flush_to_zero(true, status);
     set_float_exception_flags(old_flags | new_flags, status);
     return result;
 }
@@ -1003,15 +992,12 @@ static inline float64 x86_fma64(CPUX86State *env, float64 a, float64 b,
                                 float64 c, int flags)
 {
     float_status *status = &env->sse_status;
-    flag ftz = get_flush_to_zero(status);
     int old_flags;
     int new_flags;
     float64 result;
 
     old_flags = get_float_exception_flags(status);
     set_float_exception_flags(0, status);
-    if (ftz)
-        set_flush_to_zero(false, status);
     result = float64_muladd(a, b, c, flags, status);
     new_flags = get_float_exception_flags(status);
     if (!get_flush_inputs_to_zero(status) &&
@@ -1025,13 +1011,6 @@ static inline float64 x86_fma64(CPUX86State *env, float64 a, float64 b,
           (c & UINT64_C(0x000fffffffffffff)) != 0))) {
         new_flags |= float_flag_input_denormal;
     }
-    if (ftz && (result & UINT64_C(0x7ff0000000000000)) == 0 &&
-        (result & UINT64_C(0x000fffffffffffff)) != 0) {
-        result &= UINT64_C(0x8000000000000000);
-        new_flags |= float_flag_output_denormal;
-    }
-    if (ftz)
-        set_flush_to_zero(true, status);
     set_float_exception_flags(old_flags | new_flags, status);
     return result;
 }
@@ -1082,32 +1061,11 @@ void helper_cvtps2pd(CPUX86State *env, Reg *d, Reg *s)
     d->ZMM_D(1) = float32_to_float64(s1, &env->sse_status);
 }
 
-/* x86 FTZ tests tininess after precision rounding with an unbounded exponent.
- * SoftFloat's direct FTZ branch flushes before this rounding. A gradual
- * conversion instead exposes per-lane underflow and exact denormal results;
- * their union is the x86 flush condition. Isolate new flags so a previous lane
- * or instruction cannot flush a normal result. */
+/* Narrow a double to single, reporting a denormal operand first. */
 static float32 sse_narrow64(float64 value, CPUX86State *env)
 {
-    float_status status;
-    float32 result;
-    int flags;
-
     sse_denormal64(value, value, env);
-    if (!get_flush_to_zero(&env->sse_status)) {
-        return float64_to_float32(value, &env->sse_status);
-    }
-    status = env->sse_status;
-    set_flush_to_zero(false, &status);
-    set_float_exception_flags(0, &status);
-    result = float64_to_float32(value, &status);
-    flags = get_float_exception_flags(&status);
-    if ((flags & float_flag_underflow) || float32_is_denormal(result)) {
-        result = float32_set_sign(float32_zero, float64_is_neg(value));
-        flags |= float_flag_output_denormal;
-    }
-    float_raise(flags, &env->sse_status);
-    return result;
+    return float64_to_float32(value, &env->sse_status);
 }
 
 void helper_cvtpd2ps(CPUX86State *env, Reg *d, Reg *s)

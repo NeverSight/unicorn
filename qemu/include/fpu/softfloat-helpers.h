@@ -79,6 +79,11 @@ static inline void set_flush_to_zero(flag val, float_status *status)
     status->flush_to_zero = val;
 }
 
+static inline void set_flush_after_rounding(flag val, float_status *status)
+{
+    status->flush_after_rounding = val;
+}
+
 static inline void set_flush_inputs_to_zero(flag val, float_status *status)
 {
     status->flush_inputs_to_zero = val;

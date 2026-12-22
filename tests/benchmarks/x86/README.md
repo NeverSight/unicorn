@@ -120,6 +120,7 @@ the run order, and compare medians from multiple runs.
 | observed-memory | RAM loop with global instruction, read, write, invalid access, interrupt and invalid instruction hooks. Check each event count independently and reject any exception |
 | vector | Packed SSE2 integer additions and XORs with independent checks for every lane |
 | x87-arith, sse-arith | Scalar floating-point loops of add, multiply, subtract, add and an absolute value or square root, through x87 or SSE2. Exact by construction: the result must equal the iteration count |
+| x87-transcendental | FSIN, FCOS, FPTAN, F2XM1, FYL2X and FPATAN of 0.75 in a loop, with a 64th of the usual iterations. The operand must come back unchanged |
 | string-copy, string-fill | Copy 1 MiB with REP MOVSB or fill 1 MiB with REP STOSD |
 | string-scan, string-compare | Find the last byte with REPNE SCASB or compare two 1 MiB buffers with REPE CMPSB until the last byte differs. Verify pointers, count, flags and both inputs |
 

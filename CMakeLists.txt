@@ -1251,6 +1251,10 @@ if(UNICORN_HAS_X86)
         test_x86_reciprocal_estimates
         test_x86_string_lengths
         test_x86_dot_product_nans
+        test_x86_locked_negate
+        test_x86_vex_compat
+        test_x86_flush_to_zero
+        test_x86_x87_transcendental
         test_x86_decode_boundaries
         test_x86_enter
         test_x86_enter_faults
