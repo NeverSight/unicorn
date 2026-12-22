@@ -6373,9 +6373,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         }
         reg = ((modrm >> 3) & 7) | rex_r;
         if (!line) {
+            /* MOVDIRI stores 32 bits, or 64 with REX.W: it has no 16-bit
+             * form, so 16-bit code stores 32 bits too. */
+            const MemOp ot = mo_64_32(s->dflag);
+
             gen_lea_modrm(env, s, modrm);
-            gen_op_mov_v_reg(s, s->dflag, s->T0, reg);
-            gen_op_st_v(s, s->dflag, s->T0, s->A0);
+            gen_op_mov_v_reg(s, ot, s->T0, reg);
+            gen_op_st_v(s, ot, s->T0, s->A0);
             return;
         }
         /* The destination is ES:reg at the address size, which no segment
