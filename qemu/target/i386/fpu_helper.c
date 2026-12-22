@@ -50,6 +50,7 @@
 #define FPUS_PE (1 << 5)
 #define FPUS_SF (1 << 6)
 #define FPUS_SE (1 << 7)
+#define FPUS_C1 (1 << 9)
 #define FPUS_B  (1 << 15)
 
 #define FPUC_EM 0x3f
@@ -141,12 +142,195 @@ static void fpu_set_exception(CPUX86State *env, int mask)
     }
 }
 
-static inline floatx80 helper_fdiv(CPUX86State *env, floatx80 a, floatx80 b)
+/*
+ * x87 status of one operation. SoftFloat's flags become IE, ZE, OE, UE and
+ * PE. DE reports a denormal or pseudo-denormal operand unless a NaN
+ * operand, an invalid operation or a division by zero takes priority.
+ * C1 reports a result rounded up in magnitude and is clear otherwise.
+ */
+static inline bool x87_denormal(floatx80 a)
 {
-    if (floatx80_is_zero(b)) {
-        fpu_set_exception(env, FPUS_ZE);
+    return (a.high & 0x7fff) == 0 && a.low != 0;
+}
+
+static inline bool x87_denormal_operands(floatx80 a, floatx80 b)
+{
+    return (x87_denormal(a) || x87_denormal(b)) && !floatx80_is_any_nan(a) &&
+           !floatx80_is_any_nan(b);
+}
+
+/* SoftFloat's x87 flags hold only the current operation's: nothing else
+ * reads them, so they are cleared rather than saved and merged. */
+static inline void x87_begin(CPUX86State *env)
+{
+    set_float_exception_flags(0, &env->fp_status);
+    env->fp_status.floatx80_rounded_up = 0;
+}
+
+static void x87_end(CPUX86State *env, bool denormal, bool rounded_up)
+{
+    uint8_t flags = get_float_exception_flags(&env->fp_status);
+    int fsw = 0;
+
+    if (likely(!flags && !denormal)) {
+        /* Exact: nothing to report, and no rounding up. */
+        env->fpus &= ~FPUS_C1;
+        return;
     }
-    return floatx80_div(a, b, &env->fp_status);
+
+    if (flags & float_flag_invalid) {
+        fsw |= FPUS_IE;
+    } else if (flags & float_flag_divbyzero) {
+        fsw |= FPUS_ZE;
+    } else if (denormal) {
+        fsw |= FPUS_DE;
+    }
+    if (flags & float_flag_overflow) {
+        fsw |= FPUS_OE;
+    }
+    if (flags & float_flag_underflow) {
+        fsw |= FPUS_UE;
+    }
+    if (flags & float_flag_inexact) {
+        fsw |= FPUS_PE;
+    }
+    env->fpus = (env->fpus & ~FPUS_C1) | (rounded_up ? FPUS_C1 : 0);
+    if (fsw) {
+        fpu_set_exception(env, fsw);
+    }
+}
+
+/* Arithmetic on two operands; b may be FT0 loaded from memory. The common
+ * case, an exact result from operands with nonzero exponents, needs no
+ * status beyond clearing C1. */
+static inline floatx80 x87_arith(CPUX86State *env,
+                                 floatx80 (*op)(floatx80, floatx80,
+                                                float_status *),
+                                 floatx80 a, floatx80 b, bool b_denormal)
+{
+    floatx80 r;
+
+    x87_begin(env);
+    r = op(a, b, &env->fp_status);
+    if (likely(!get_float_exception_flags(&env->fp_status) &&
+               (a.high & 0x7fff) && (b.high & 0x7fff) && !b_denormal)) {
+        env->fpus &= ~FPUS_C1;
+        return r;
+    }
+    x87_end(env,
+            x87_denormal_operands(a, b) ||
+                (b_denormal && !floatx80_is_any_nan(a)),
+            env->fp_status.floatx80_rounded_up);
+    return r;
+}
+
+#define FPUC_IM 0x01
+
+static inline bool x87_empty(CPUX86State *env, int st_index)
+{
+    return env->fptags[(env->fpstt + st_index) & 7] != 0;
+}
+
+/*
+ * Reading an empty register (underflow) or pushing onto a register in use
+ * (overflow) raises IE and SF, with C1 set for an overflow. With IE
+ * masked the operation stores the QNaN indefinite as its result; with IE
+ * unmasked it changes no register. Returns whether IE is masked.
+ */
+static bool x87_stack_fault(CPUX86State *env, bool overflow)
+{
+    env->fpus = (env->fpus & ~FPUS_C1) | (overflow ? FPUS_C1 : 0);
+    fpu_set_exception(env, FPUS_IE | FPUS_SF);
+    return env->fpuc & FPUC_IM;
+}
+
+static inline floatx80 x87_indefinite(CPUX86State *env)
+{
+    return floatx80_default_nan(&env->fp_status);
+}
+
+/* Writing a register makes it valid. */
+static inline void x87_set(CPUX86State *env, int st_index, floatx80 value)
+{
+    int phys = (env->fpstt + st_index) & 7;
+
+    env->fpregs[phys].d = value;
+    env->fptags[phys] = 0;
+}
+
+static inline void x87_push(CPUX86State *env, floatx80 value)
+{
+    env->fpstt = (env->fpstt - 1) & 7;
+    x87_set(env, 0, value);
+}
+
+/* Checks the register a push writes. Returns true when the push goes
+ * ahead with the caller's value; on an overflow it pushes the QNaN
+ * indefinite itself if IE is masked and returns false. */
+static bool x87_push_ok(CPUX86State *env)
+{
+    if (env->fptags[(env->fpstt - 1) & 7]) {
+        return true;
+    }
+    if (x87_stack_fault(env, true)) {
+        x87_push(env, x87_indefinite(env));
+    }
+    return false;
+}
+
+/* Checks the operands of an operation whose result replaces ST(dst).
+ * Returns true when they are present; on an underflow it stores the QNaN
+ * indefinite in ST(dst) itself if IE is masked and returns false. */
+static bool x87_operands_ok(CPUX86State *env, bool empty, int dst)
+{
+    if (!empty) {
+        return true;
+    }
+    if (x87_stack_fault(env, false)) {
+        x87_set(env, dst, x87_indefinite(env));
+    }
+    return false;
+}
+
+/* FXTRACT, FPTAN and FSINCOS replace ST0 and push a second result. A
+ * fault leaves the QNaN indefinite in both when IE is masked. */
+static bool x87_replace_and_push_ok(CPUX86State *env)
+{
+    bool overflow = !env->fptags[(env->fpstt - 1) & 7];
+
+    if (!overflow && !x87_empty(env, 0)) {
+        return true;
+    }
+    if (x87_stack_fault(env, overflow)) {
+        x87_set(env, 0, x87_indefinite(env));
+        x87_push(env, x87_indefinite(env));
+    }
+    return false;
+}
+
+/* FYL2X, FYL2XP1 and FPATAN replace ST1 and pop. */
+static bool x87_replace_st1_and_pop_ok(CPUX86State *env)
+{
+    if (!x87_empty(env, 0) && !x87_empty(env, 1)) {
+        return true;
+    }
+    if (x87_stack_fault(env, false)) {
+        x87_set(env, 1, x87_indefinite(env));
+        fpop(env);
+    }
+    return false;
+}
+
+/* Rounding up in magnitude for a conversion from a, judged by its exact
+ * result value r. */
+static bool x87_rounded_up(CPUX86State *env, floatx80 a, floatx80 r)
+{
+    if (!(get_float_exception_flags(&env->fp_status) & float_flag_inexact) ||
+        floatx80_is_any_nan(a) || floatx80_is_any_nan(r)) {
+        return false;
+    }
+    return floatx80_lt_quiet(floatx80_abs(a), floatx80_abs(r),
+                             &env->fp_status);
 }
 
 static void fpu_raise_exception(CPUX86State *env, uintptr_t retaddr)
@@ -163,8 +347,14 @@ void helper_flds_FT0(CPUX86State *env, uint32_t val)
         uint32_t i;
     } u;
 
+    x87_begin(env);
+
     u.i = val;
     FT0 = float32_to_floatx80(u.f, &env->fp_status);
+    /* The operation decides DE, which a NaN in ST0 supersedes. */
+    env->ft0_denormal = float32_is_denormal(u.f);
+    env->ft0_empty = false;
+    x87_end(env, false, false);
 }
 
 void helper_fldl_FT0(CPUX86State *env, uint64_t val)
@@ -174,63 +364,68 @@ void helper_fldl_FT0(CPUX86State *env, uint64_t val)
         uint64_t i;
     } u;
 
+    x87_begin(env);
+
     u.i = val;
     FT0 = float64_to_floatx80(u.f, &env->fp_status);
+    env->ft0_denormal = float64_is_denormal(u.f);
+    env->ft0_empty = false;
+    x87_end(env, false, false);
 }
 
 void helper_fildl_FT0(CPUX86State *env, int32_t val)
 {
     FT0 = int32_to_floatx80(val, &env->fp_status);
+    env->ft0_denormal = false;
+    env->ft0_empty = false;
 }
 
 void helper_flds_ST0(CPUX86State *env, uint32_t val)
 {
-    int new_fpstt;
     union {
         float32 f;
         uint32_t i;
     } u;
 
-    new_fpstt = (env->fpstt - 1) & 7;
+    if (!x87_push_ok(env)) {
+        return;
+    }
+    x87_begin(env);
     u.i = val;
-    env->fpregs[new_fpstt].d = float32_to_floatx80(u.f, &env->fp_status);
-    env->fpstt = new_fpstt;
-    env->fptags[new_fpstt] = 0; /* validate stack entry */
+    x87_push(env, float32_to_floatx80(u.f, &env->fp_status));
+    x87_end(env, float32_is_denormal(u.f), false);
 }
 
 void helper_fldl_ST0(CPUX86State *env, uint64_t val)
 {
-    int new_fpstt;
     union {
         float64 f;
         uint64_t i;
     } u;
 
-    new_fpstt = (env->fpstt - 1) & 7;
+    if (!x87_push_ok(env)) {
+        return;
+    }
+    x87_begin(env);
     u.i = val;
-    env->fpregs[new_fpstt].d = float64_to_floatx80(u.f, &env->fp_status);
-    env->fpstt = new_fpstt;
-    env->fptags[new_fpstt] = 0; /* validate stack entry */
+    x87_push(env, float64_to_floatx80(u.f, &env->fp_status));
+    x87_end(env, float64_is_denormal(u.f), false);
 }
 
 void helper_fildl_ST0(CPUX86State *env, int32_t val)
 {
-    int new_fpstt;
-
-    new_fpstt = (env->fpstt - 1) & 7;
-    env->fpregs[new_fpstt].d = int32_to_floatx80(val, &env->fp_status);
-    env->fpstt = new_fpstt;
-    env->fptags[new_fpstt] = 0; /* validate stack entry */
+    if (x87_push_ok(env)) {
+        x87_push(env, int32_to_floatx80(val, &env->fp_status));
+        env->fpus &= ~FPUS_C1;
+    }
 }
 
 void helper_fildll_ST0(CPUX86State *env, int64_t val)
 {
-    int new_fpstt;
-
-    new_fpstt = (env->fpstt - 1) & 7;
-    env->fpregs[new_fpstt].d = int64_to_floatx80(val, &env->fp_status);
-    env->fpstt = new_fpstt;
-    env->fptags[new_fpstt] = 0; /* validate stack entry */
+    if (x87_push_ok(env)) {
+        x87_push(env, int64_to_floatx80(val, &env->fp_status));
+        env->fpus &= ~FPUS_C1;
+    }
 }
 
 uint32_t helper_fsts_ST0(CPUX86State *env)
@@ -240,7 +435,16 @@ uint32_t helper_fsts_ST0(CPUX86State *env)
         uint32_t i;
     } u;
 
+
+    if (x87_empty(env, 0)) {
+        x87_stack_fault(env, false);
+        return float32_default_nan(&env->fp_status);
+    }
+    x87_begin(env);
     u.f = floatx80_to_float32(ST0, &env->fp_status);
+    x87_end(env, false,
+            x87_rounded_up(env, ST0,
+                           float32_to_floatx80(u.f, &env->fp_status)));
     return u.i;
 }
 
@@ -251,94 +455,111 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
         uint64_t i;
     } u;
 
+
+    if (x87_empty(env, 0)) {
+        x87_stack_fault(env, false);
+        return float64_default_nan(&env->fp_status);
+    }
+    x87_begin(env);
     u.f = floatx80_to_float64(ST0, &env->fp_status);
+    x87_end(env, false,
+            x87_rounded_up(env, ST0,
+                           float64_to_floatx80(u.f, &env->fp_status)));
     return u.i;
+}
+
+/*
+ * FIST and FISTTP. A result outside the destination raises IE alone and
+ * stores the integer indefinite; otherwise PE reports an inexact result
+ * and C1 a result rounded up in magnitude.
+ */
+static int64_t x87_to_int(CPUX86State *env, int bits, bool truncate)
+{
+    int64_t min = -(INT64_C(1) << (bits - 1)), max = -(min + 1);
+    int64_t val;
+    bool rounded_up = false;
+
+    if (x87_empty(env, 0)) {
+        /* The integer indefinite. */
+        x87_stack_fault(env, false);
+        return min;
+    }
+    x87_begin(env);
+
+    if (bits == 64) {
+        val = truncate ? floatx80_to_int64_round_to_zero(ST0, &env->fp_status)
+                       : floatx80_to_int64(ST0, &env->fp_status);
+    } else {
+        val = truncate ? floatx80_to_int32_round_to_zero(ST0, &env->fp_status)
+                       : floatx80_to_int32(ST0, &env->fp_status);
+    }
+    if ((get_float_exception_flags(&env->fp_status) & float_flag_invalid) ||
+        val < min || val > max) {
+        set_float_exception_flags(float_flag_invalid, &env->fp_status);
+        val = min;
+    } else if (!truncate) {
+        rounded_up =
+            x87_rounded_up(env, ST0, int64_to_floatx80(val, &env->fp_status));
+    }
+    x87_end(env, false, rounded_up);
+    return val;
 }
 
 int32_t helper_fist_ST0(CPUX86State *env)
 {
-    int32_t val;
-
-    val = floatx80_to_int32(ST0, &env->fp_status);
-    if (val != (int16_t)val) {
-        val = -32768;
-    }
-    return val;
+    return x87_to_int(env, 16, false);
 }
 
 int32_t helper_fistl_ST0(CPUX86State *env)
 {
-    int32_t val;
-    signed char old_exp_flags;
-
-    old_exp_flags = get_float_exception_flags(&env->fp_status);
-    set_float_exception_flags(0, &env->fp_status);
-
-    val = floatx80_to_int32(ST0, &env->fp_status);
-    if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
-        val = 0x80000000;
-    }
-    set_float_exception_flags(get_float_exception_flags(&env->fp_status)
-                                | old_exp_flags, &env->fp_status);
-    return val;
+    return x87_to_int(env, 32, false);
 }
 
 int64_t helper_fistll_ST0(CPUX86State *env)
 {
-    int64_t val;
-    signed char old_exp_flags;
-
-    old_exp_flags = get_float_exception_flags(&env->fp_status);
-    set_float_exception_flags(0, &env->fp_status);
-
-    val = floatx80_to_int64(ST0, &env->fp_status);
-    if (get_float_exception_flags(&env->fp_status) & float_flag_invalid) {
-        val = 0x8000000000000000ULL;
-    }
-    set_float_exception_flags(get_float_exception_flags(&env->fp_status)
-                                | old_exp_flags, &env->fp_status);
-    return val;
+    return x87_to_int(env, 64, false);
 }
 
 int32_t helper_fistt_ST0(CPUX86State *env)
 {
-    int32_t val;
-
-    val = floatx80_to_int32_round_to_zero(ST0, &env->fp_status);
-    if (val != (int16_t)val) {
-        val = -32768;
-    }
-    return val;
+    return x87_to_int(env, 16, true);
 }
 
 int32_t helper_fisttl_ST0(CPUX86State *env)
 {
-    return floatx80_to_int32_round_to_zero(ST0, &env->fp_status);
+    return x87_to_int(env, 32, true);
 }
 
 int64_t helper_fisttll_ST0(CPUX86State *env)
 {
-    return floatx80_to_int64_round_to_zero(ST0, &env->fp_status);
+    return x87_to_int(env, 64, true);
 }
 
 void helper_fldt_ST0(CPUX86State *env, target_ulong ptr)
 {
-    int new_fpstt;
+    floatx80 value = helper_fldt(env, ptr, GETPC());
 
-    new_fpstt = (env->fpstt - 1) & 7;
-    env->fpregs[new_fpstt].d = helper_fldt(env, ptr, GETPC());
-    env->fpstt = new_fpstt;
-    env->fptags[new_fpstt] = 0; /* validate stack entry */
+    if (x87_push_ok(env)) {
+        x87_push(env, value);
+        env->fpus &= ~FPUS_C1;
+    }
 }
 
 void helper_fstt_ST0(CPUX86State *env, target_ulong ptr)
 {
+    if (x87_empty(env, 0)) {
+        x87_stack_fault(env, false);
+        helper_fstt(env, x87_indefinite(env), ptr, GETPC());
+        return;
+    }
     helper_fstt(env, ST0, ptr, GETPC());
+    env->fpus &= ~FPUS_C1;
 }
 
 void helper_fpush(CPUX86State *env)
 {
     fpush(env);
+    env->fpus &= ~FPUS_C1;
 }
 
 void helper_fpop(CPUX86State *env)
@@ -373,6 +594,8 @@ void helper_fmov_ST0_FT0(CPUX86State *env)
 void helper_fmov_FT0_STN(CPUX86State *env, int st_index)
 {
     FT0 = ST(st_index);
+    env->ft0_denormal = false;
+    env->ft0_empty = x87_empty(env, st_index);
 }
 
 void helper_fmov_ST0_STN(CPUX86State *env, int st_index)
@@ -382,13 +605,61 @@ void helper_fmov_ST0_STN(CPUX86State *env, int st_index)
 
 void helper_fmov_STN_ST0(CPUX86State *env, int st_index)
 {
-    ST(st_index) = ST0;
+    if (x87_operands_ok(env, x87_empty(env, 0), st_index)) {
+        x87_set(env, st_index, ST0);
+        env->fpus &= ~FPUS_C1;
+    }
+}
+
+/* FLD ST(i): the source is read before the push. */
+void helper_fld_ST0_STN(CPUX86State *env, int st_index)
+{
+    floatx80 value = ST(st_index);
+    bool empty = x87_empty(env, st_index);
+
+    if (!x87_push_ok(env)) {
+        return;
+    }
+    if (empty) {
+        if (x87_stack_fault(env, false)) {
+            x87_push(env, x87_indefinite(env));
+        }
+        return;
+    }
+    x87_push(env, value);
+    env->fpus &= ~FPUS_C1;
+}
+
+/* FCMOVcc checks both registers whether or not the condition holds. */
+void helper_fcmov_ST0_STN(CPUX86State *env, int st_index, uint32_t cond)
+{
+    if (x87_operands_ok(env, x87_empty(env, 0) || x87_empty(env, st_index),
+                        0)) {
+        if (cond) {
+            ST0 = ST(st_index);
+        }
+        env->fpus &= ~FPUS_C1;
+    }
 }
 
 void helper_fxchg_ST0_STN(CPUX86State *env, int st_index)
 {
     floatx80 tmp;
 
+    if (x87_empty(env, 0) || x87_empty(env, st_index)) {
+        /* Masked, an empty register takes the QNaN indefinite first. */
+        if (!x87_stack_fault(env, false)) {
+            return;
+        }
+        if (x87_empty(env, 0)) {
+            x87_set(env, 0, x87_indefinite(env));
+        }
+        if (x87_empty(env, st_index)) {
+            x87_set(env, st_index, x87_indefinite(env));
+        }
+    } else {
+        env->fpus &= ~FPUS_C1;
+    }
     tmp = ST(st_index);
     ST(st_index) = ST0;
     ST0 = tmp;
@@ -398,19 +669,37 @@ void helper_fxchg_ST0_STN(CPUX86State *env, int st_index)
 
 static const int fcom_ccval[4] = {0x0100, 0x4000, 0x0000, 0x4500};
 
-void helper_fcom_ST0_FT0(CPUX86State *env)
+static int x87_compare(CPUX86State *env, bool quiet)
 {
     int ret;
 
-    ret = floatx80_compare(ST0, FT0, &env->fp_status);
+    if (x87_empty(env, 0) || env->ft0_empty) {
+        /* A stack fault compares as unordered. */
+        x87_stack_fault(env, false);
+        return float_relation_unordered;
+    }
+    x87_begin(env);
+    ret = quiet ? floatx80_compare_quiet(ST0, FT0, &env->fp_status)
+                : floatx80_compare(ST0, FT0, &env->fp_status);
+
+    x87_end(env,
+            x87_denormal_operands(ST0, FT0) ||
+                (env->ft0_denormal && !floatx80_is_any_nan(ST0)),
+            false);
+    return ret;
+}
+
+void helper_fcom_ST0_FT0(CPUX86State *env)
+{
+    int ret = x87_compare(env, false);
+
     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
 }
 
 void helper_fucom_ST0_FT0(CPUX86State *env)
 {
-    int ret;
+    int ret = x87_compare(env, true);
 
-    ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
 }
 
@@ -418,148 +707,251 @@ static const int fcomi_ccval[4] = {CC_C, CC_Z, 0, CC_Z | CC_P | CC_C};
 
 void helper_fcomi_ST0_FT0(CPUX86State *env)
 {
-    int ret;
+    int ret = x87_compare(env, false);
 
-    ret = floatx80_compare(ST0, FT0, &env->fp_status);
     /* OF, SF, and AF are unconditionally cleared to zero. */
     CC_SRC = fcomi_ccval[ret + 1];
 }
 
 void helper_fucomi_ST0_FT0(CPUX86State *env)
 {
-    int ret;
+    int ret = x87_compare(env, true);
 
-    ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
     /* OF, SF, and AF are unconditionally cleared to zero. */
     CC_SRC = fcomi_ccval[ret + 1];
 }
 
+/* FT0 may hold a memory operand whose denormal form the load normalized,
+ * or a copy of a register that was empty. */
+static void x87_arith_ft0(CPUX86State *env,
+                          floatx80 (*op)(floatx80, floatx80, float_status *),
+                          bool reverse)
+{
+    floatx80 r;
+
+    if (!x87_operands_ok(env, x87_empty(env, 0) || env->ft0_empty, 0)) {
+        return;
+    }
+    x87_begin(env);
+    r = reverse ? op(FT0, ST0, &env->fp_status)
+                : op(ST0, FT0, &env->fp_status);
+    x87_end(env,
+            x87_denormal_operands(ST0, FT0) ||
+                (env->ft0_denormal && !floatx80_is_any_nan(ST0)),
+            env->fp_status.floatx80_rounded_up);
+    ST0 = r;
+}
+
 void helper_fadd_ST0_FT0(CPUX86State *env)
 {
-    ST0 = floatx80_add(ST0, FT0, &env->fp_status);
+    x87_arith_ft0(env, floatx80_add, false);
 }
 
 void helper_fmul_ST0_FT0(CPUX86State *env)
 {
-    ST0 = floatx80_mul(ST0, FT0, &env->fp_status);
+    x87_arith_ft0(env, floatx80_mul, false);
 }
 
 void helper_fsub_ST0_FT0(CPUX86State *env)
 {
-    ST0 = floatx80_sub(ST0, FT0, &env->fp_status);
+    x87_arith_ft0(env, floatx80_sub, false);
 }
 
 void helper_fsubr_ST0_FT0(CPUX86State *env)
 {
-    ST0 = floatx80_sub(FT0, ST0, &env->fp_status);
+    x87_arith_ft0(env, floatx80_sub, true);
 }
 
 void helper_fdiv_ST0_FT0(CPUX86State *env)
 {
-    ST0 = helper_fdiv(env, ST0, FT0);
+    x87_arith_ft0(env, floatx80_div, false);
 }
 
 void helper_fdivr_ST0_FT0(CPUX86State *env)
 {
-    ST0 = helper_fdiv(env, FT0, ST0);
+    x87_arith_ft0(env, floatx80_div, true);
 }
 
 /* fp operations between STN and ST0 */
 
+/* ST0 op ST(i) in one helper, without copying ST(i) to FT0 first. */
+static inline void x87_arith_st0(CPUX86State *env,
+                                 floatx80 (*op)(floatx80, floatx80,
+                                                float_status *),
+                                 int st_index, bool reverse)
+{
+    unsigned top = env->fpstt, other = (top + st_index) & 7;
+    floatx80 a, b;
+
+    if (unlikely(env->fptags[top] || env->fptags[other])) {
+        x87_operands_ok(env, true, 0);
+        return;
+    }
+    a = env->fpregs[top].d;
+    b = env->fpregs[other].d;
+    env->fpregs[top].d = reverse ? x87_arith(env, op, b, a, false)
+                                 : x87_arith(env, op, a, b, false);
+}
+
+void helper_fadd_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_add, st_index, false);
+}
+
+void helper_fmul_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_mul, st_index, false);
+}
+
+void helper_fsub_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_sub, st_index, false);
+}
+
+void helper_fsubr_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_sub, st_index, true);
+}
+
+void helper_fdiv_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_div, st_index, false);
+}
+
+void helper_fdivr_ST0_STN(CPUX86State *env, int st_index)
+{
+    x87_arith_st0(env, floatx80_div, st_index, true);
+}
+
 void helper_fadd_STN_ST0(CPUX86State *env, int st_index)
 {
-    ST(st_index) = floatx80_add(ST(st_index), ST0, &env->fp_status);
+    if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
+                        st_index)) {
+        ST(st_index) = x87_arith(env, floatx80_add, ST(st_index), ST0, false);
+    }
 }
 
 void helper_fmul_STN_ST0(CPUX86State *env, int st_index)
 {
-    ST(st_index) = floatx80_mul(ST(st_index), ST0, &env->fp_status);
+    if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
+                        st_index)) {
+        ST(st_index) = x87_arith(env, floatx80_mul, ST(st_index), ST0, false);
+    }
 }
 
 void helper_fsub_STN_ST0(CPUX86State *env, int st_index)
 {
-    ST(st_index) = floatx80_sub(ST(st_index), ST0, &env->fp_status);
+    if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
+                        st_index)) {
+        ST(st_index) = x87_arith(env, floatx80_sub, ST(st_index), ST0, false);
+    }
 }
 
 void helper_fsubr_STN_ST0(CPUX86State *env, int st_index)
 {
-    ST(st_index) = floatx80_sub(ST0, ST(st_index), &env->fp_status);
+    if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
+                        st_index)) {
+        ST(st_index) = x87_arith(env, floatx80_sub, ST0, ST(st_index), false);
+    }
 }
 
 void helper_fdiv_STN_ST0(CPUX86State *env, int st_index)
 {
-    floatx80 *p;
-
-    p = &ST(st_index);
-    *p = helper_fdiv(env, *p, ST0);
+    if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
+                        st_index)) {
+        ST(st_index) = x87_arith(env, floatx80_div, ST(st_index), ST0, false);
+    }
 }
 
 void helper_fdivr_STN_ST0(CPUX86State *env, int st_index)
 {
-    floatx80 *p;
-
-    p = &ST(st_index);
-    *p = helper_fdiv(env, ST0, *p);
+    if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
+                        st_index)) {
+        ST(st_index) = x87_arith(env, floatx80_div, ST0, ST(st_index), false);
+    }
 }
 
 /* misc FPU operations */
 void helper_fchs_ST0(CPUX86State *env)
 {
-    ST0 = floatx80_chs(ST0);
+    if (x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        ST0 = floatx80_chs(ST0);
+        env->fpus &= ~FPUS_C1;
+    }
 }
 
 void helper_fabs_ST0(CPUX86State *env)
 {
-    ST0 = floatx80_abs(ST0);
+    if (x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        ST0 = floatx80_abs(ST0);
+        env->fpus &= ~FPUS_C1;
+    }
+}
+
+/*
+ * The constants push themselves. FLDL2T, FLDL2E, FLDPI, FLDLG2 and FLDLN2
+ * round an internal value by FCW.RC without reporting PE or C1.
+ */
+static void x87_push_constant(CPUX86State *env, floatx80 nearest,
+                              floatx80 down, floatx80 up)
+{
+    if (x87_push_ok(env)) {
+        int rc = env->fpuc & FPU_RC_MASK;
+
+        x87_push(env, rc == FPU_RC_UP                          ? up
+                      : rc == FPU_RC_DOWN || rc == FPU_RC_CHOP ? down
+                                                               : nearest);
+        env->fpus &= ~FPUS_C1;
+    }
 }
 
 void helper_fld1_ST0(CPUX86State *env)
 {
-    //ST0 = floatx80_one;
-    floatx80 one = { 0x8000000000000000LL, 0x3fff };
-    ST0 = one;
+    floatx80 one = make_floatx80(0x3fff, 0x8000000000000000ULL);
+
+    x87_push_constant(env, one, one, one);
 }
 
 void helper_fldl2t_ST0(CPUX86State *env)
 {
-    //ST0 = floatx80_l2t;
-    floatx80 l2t = { 0xd49a784bcd1b8afeLL, 0x4000 };
-    ST0 = l2t;
+    x87_push_constant(env, make_floatx80(0x4000, 0xd49a784bcd1b8afeULL),
+                      make_floatx80(0x4000, 0xd49a784bcd1b8afeULL),
+                      make_floatx80(0x4000, 0xd49a784bcd1b8affULL));
 }
 
 void helper_fldl2e_ST0(CPUX86State *env)
 {
-    //ST0 = floatx80_l2e;
-    floatx80 l2e = { 0xb8aa3b295c17f0bcLL, 0x3fff };
-    ST0 = l2e;
+    x87_push_constant(env, make_floatx80(0x3fff, 0xb8aa3b295c17f0bcULL),
+                      make_floatx80(0x3fff, 0xb8aa3b295c17f0bbULL),
+                      make_floatx80(0x3fff, 0xb8aa3b295c17f0bcULL));
 }
 
 void helper_fldpi_ST0(CPUX86State *env)
 {
-    //ST0 = floatx80_pi;
-    floatx80 pi = { 0xc90fdaa22168c235LL, 0x4000 };
-    ST0 = pi;
+    x87_push_constant(env, make_floatx80(0x4000, 0xc90fdaa22168c235ULL),
+                      make_floatx80(0x4000, 0xc90fdaa22168c234ULL),
+                      make_floatx80(0x4000, 0xc90fdaa22168c235ULL));
 }
 
 void helper_fldlg2_ST0(CPUX86State *env)
 {
-    //ST0 = floatx80_lg2;
-    floatx80 lg2 = { 0x9a209a84fbcff799LL, 0x3ffd };
-    ST0 = lg2;
+    x87_push_constant(env, make_floatx80(0x3ffd, 0x9a209a84fbcff799ULL),
+                      make_floatx80(0x3ffd, 0x9a209a84fbcff798ULL),
+                      make_floatx80(0x3ffd, 0x9a209a84fbcff799ULL));
 }
 
 void helper_fldln2_ST0(CPUX86State *env)
 {
-    //ST0 = floatx80_ln2;
-    floatx80 ln2 = { 0xb17217f7d1cf79acLL, 0x3ffe };
-    ST0 = ln2;
+    x87_push_constant(env, make_floatx80(0x3ffe, 0xb17217f7d1cf79acULL),
+                      make_floatx80(0x3ffe, 0xb17217f7d1cf79abULL),
+                      make_floatx80(0x3ffe, 0xb17217f7d1cf79acULL));
 }
 
 void helper_fldz_ST0(CPUX86State *env)
 {
-    //ST0 = floatx80_zero;
-    floatx80 zero = { 0x0000000000000000LL, 0x0000 };
-    ST0 = zero;
+    floatx80 zero = make_floatx80(0x0000, 0x0000000000000000ULL);
+
+    x87_push_constant(env, zero, zero, zero);
 }
 
 void helper_fldz_FT0(CPUX86State *env)
@@ -567,6 +959,8 @@ void helper_fldz_FT0(CPUX86State *env)
     //FT0 = floatx80_zero;
     floatx80 zero = { 0x0000000000000000LL, 0x0000 };
     FT0 = zero;
+    env->ft0_denormal = false;
+    env->ft0_empty = false;
 }
 
 uint32_t helper_fnstsw(CPUX86State *env)
@@ -622,9 +1016,15 @@ static uint16_t loaded_fpuc(uint16_t fpuc)
     return (fpuc & 0x1f3f) | 0x40;
 }
 
+/* Unmasking a flag already set in FSW sets ES and B; masking every set
+ * flag clears them. */
 void helper_fldcw(CPUX86State *env, uint32_t val)
 {
     cpu_set_fpuc(env, loaded_fpuc(val));
+    env->fpus &= ~(FPUS_SE | FPUS_B);
+    if (env->fpus & ~env->fpuc & 0x3f) {
+        env->fpus |= FPUS_SE | FPUS_B;
+    }
 }
 
 void helper_fclex(CPUX86State *env)
@@ -681,26 +1081,50 @@ void helper_fbld_ST0(CPUX86State *env, target_ulong ptr)
     if (cpu_ldub_data_ra(env, ptr + 9, GETPC()) & 0x80) {
         tmp = floatx80_chs(tmp);
     }
-    fpush(env);
-    ST0 = tmp;
+    if (x87_push_ok(env)) {
+        x87_push(env, tmp);
+        env->fpus &= ~FPUS_C1;
+    }
 }
 
+/*
+ * FBSTP. A value whose rounded magnitude exceeds 18 digits raises IE and,
+ * masked, stores the packed BCD indefinite, which has the bytes of the
+ * floating-point QNaN indefinite.
+ */
 void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
 {
     int v;
     target_ulong mem_ref, mem_end;
     int64_t val;
+    bool rounded_up, negative;
 
+    if (x87_empty(env, 0)) {
+        if (x87_stack_fault(env, false)) {
+            helper_fstt(env, x87_indefinite(env), ptr, GETPC());
+        }
+        return;
+    }
+    x87_begin(env);
     val = floatx80_to_int64(ST0, &env->fp_status);
+    if ((get_float_exception_flags(&env->fp_status) & float_flag_invalid) ||
+        val > INT64_C(999999999999999999) ||
+        val < -INT64_C(999999999999999999)) {
+        set_float_exception_flags(float_flag_invalid, &env->fp_status);
+        x87_end(env, false, false);
+        if (env->fpuc & FPUC_IM) {
+            helper_fstt(env, x87_indefinite(env), ptr, GETPC());
+        }
+        return;
+    }
+    rounded_up =
+        x87_rounded_up(env, ST0, int64_to_floatx80(val, &env->fp_status));
+    negative = floatx80_is_neg(ST0);
     mem_ref = ptr;
     mem_end = mem_ref + 9;
+    cpu_stb_data_ra(env, mem_end, negative ? 0x80 : 0x00, GETPC());
     if (val < 0) {
-        cpu_stb_data_ra(env, mem_end, 0x80, GETPC());
-        if (val != 0x8000000000000000LL) {
-            val = -val;
-        }
-    } else {
-        cpu_stb_data_ra(env, mem_end, 0x00, GETPC());
+        val = -val;
     }
     while (mem_ref < mem_end) {
         if (val == 0) {
@@ -714,12 +1138,16 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
     while (mem_ref < mem_end) {
         cpu_stb_data_ra(env, mem_ref++, 0, GETPC());
     }
+    x87_end(env, false, rounded_up);
 }
 
 void helper_f2xm1(CPUX86State *env)
 {
     double val = floatx80_to_double(env, ST0);
 
+    if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        return;
+    }
     val = pow(2.0, val) - 1.0;
     ST0 = double_to_floatx80(env, val);
 }
@@ -728,6 +1156,9 @@ void helper_fyl2x(CPUX86State *env)
 {
     double fptemp = floatx80_to_double(env, ST0);
 
+    if (!x87_replace_st1_and_pop_ok(env)) {
+        return;
+    }
     if (fptemp > 0.0) {
         fptemp = log(fptemp) / log(2.0); /* log2(ST) */
         fptemp *= floatx80_to_double(env, ST1);
@@ -743,6 +1174,9 @@ void helper_fptan(CPUX86State *env)
 {
     double fptemp = floatx80_to_double(env, ST0);
 
+    if (!x87_replace_and_push_ok(env)) {
+        return;
+    }
     if ((fptemp > MAXTAN) || (fptemp < -MAXTAN)) {
         env->fpus |= 0x400;
     } else {
@@ -760,6 +1194,9 @@ void helper_fpatan(CPUX86State *env)
 {
     double fptemp, fpsrcop;
 
+    if (!x87_replace_st1_and_pop_ok(env)) {
+        return;
+    }
     fpsrcop = floatx80_to_double(env, ST1);
     fptemp = floatx80_to_double(env, ST0);
     ST1 = double_to_floatx80(env, atan2(fpsrcop, fptemp));
@@ -769,7 +1206,12 @@ void helper_fpatan(CPUX86State *env)
 void helper_fxtract(CPUX86State *env)
 {
     CPU_LDoubleU temp;
+    bool denormal = false;
 
+    if (!x87_replace_and_push_ok(env)) {
+        return;
+    }
+    x87_begin(env);
     temp.d = ST0;
 
     if (floatx80_is_zero(ST0)) {
@@ -780,35 +1222,77 @@ void helper_fxtract(CPUX86State *env)
                            &env->fp_status);
         fpush(env);
         ST0 = temp.d;
+    } else if (floatx80_invalid_encoding(ST0)) {
+        float_raise(float_flag_invalid, &env->fp_status);
+        ST0 = floatx80_default_nan(&env->fp_status);
+        fpush(env);
+        ST0 = ST1;
+    } else if (floatx80_is_any_nan(ST0)) {
+        ST0 = floatx80_add(ST0, ST0, &env->fp_status);
+        fpush(env);
+        ST0 = ST1;
+    } else if (floatx80_is_infinity(ST0)) {
+        fpush(env);
+        ST0 = ST1;
+        ST1 = floatx80_infinity;
     } else {
         int expdif;
 
-        expdif = EXPD(temp) - EXPBIAS;
+        if (EXPD(temp) == 0) {
+            /* A denormal's significand is normalized and DE reported. */
+            int shift = clz64(temp.l.lower);
+
+            temp.l.lower <<= shift;
+            expdif = 1 - EXPBIAS - shift;
+            denormal = true;
+        } else {
+            expdif = EXPD(temp) - EXPBIAS;
+        }
         /* DP exponent bias */
         ST0 = int32_to_floatx80(expdif, &env->fp_status);
         fpush(env);
         BIASEXPONENT(temp);
         ST0 = temp.d;
     }
+    x87_end(env, denormal, false);
 }
 
+/*
+ * FPREM and FPREM1. The remainder is exact whatever FCW.PC selects. When
+ * the exponents differ by 64 or more, one step reduces the difference D by
+ * a multiple of 32: it divides by ST1 scaled by 2^(D - N) with
+ * N = 32 + D % 32, truncating the quotient, and sets C2 to ask for another.
+ */
 static void helper_fprem_common(CPUX86State *env, bool mod)
 {
     uint64_t quotient;
     CPU_LDoubleU temp0, temp1;
-    int exp0, exp1, expdiff;
+    int exp0, exp1, expdiff, saved_precision;
+    bool denormal;
+
+    if (x87_empty(env, 0) || x87_empty(env, 1)) {
+        env->fpus &= ~0x4500;
+        x87_operands_ok(env, true, 0);
+        return;
+    }
+    x87_begin(env);
+    denormal = x87_denormal_operands(ST0, ST1);
+    saved_precision = get_floatx80_rounding_precision(&env->fp_status);
+    set_floatx80_rounding_precision(80, &env->fp_status);
 
     temp0.d = ST0;
     temp1.d = ST1;
     exp0 = EXPD(temp0);
     exp1 = EXPD(temp1);
 
-    env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
     if (floatx80_is_zero(ST0) || floatx80_is_zero(ST1) ||
         exp0 == MAXEXPD || exp1 == MAXEXPD ||
         floatx80_invalid_encoding(ST0) ||
         floatx80_invalid_encoding(ST1)) {
         ST0 = floatx80_modrem(ST0, ST1, mod, &quotient, &env->fp_status);
+        set_floatx80_rounding_precision(saved_precision, &env->fp_status);
+        x87_end(env, denormal, false);
+        env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
         return;
     }
 
@@ -822,21 +1306,23 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
 
     if (expdiff < 64) {
         ST0 = floatx80_modrem(ST0, ST1, mod, &quotient, &env->fp_status);
+        set_floatx80_rounding_precision(saved_precision, &env->fp_status);
+        x87_end(env, denormal, false);
+        env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
         /* (C0,C3,C1) <-- (q2,q1,q0) */
         env->fpus |= (quotient & 0x4) << (8 - 2);
         env->fpus |= (quotient & 0x2) << (14 - 1);
         env->fpus |= (quotient & 0x1) << (9 - 0);
     } else {
-        /*
-         * Process 63 quotient bits per partial reduction.  x87 permits an
-         * implementation-selected N in [32, 63]; use a deterministic value.
-         */
-        const int n = 63;
+        const int n = 32 + (expdiff & 31);
 
         temp1.d = floatx80_scalbn(temp1.d, expdiff - n,
                                   &env->fp_status);
         ST0 = floatx80_modrem(ST0, temp1.d, true, &quotient,
                              &env->fp_status);
+        set_floatx80_rounding_precision(saved_precision, &env->fp_status);
+        x87_end(env, denormal, false);
+        env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
         env->fpus |= 0x400; /* C2 <-- 1 */
     }
 }
@@ -855,6 +1341,9 @@ void helper_fyl2xp1(CPUX86State *env)
 {
     double fptemp = floatx80_to_double(env, ST0);
 
+    if (!x87_replace_st1_and_pop_ok(env)) {
+        return;
+    }
     if ((fptemp + 1.0) > 0.0) {
         fptemp = log(fptemp + 1.0) / log(2.0); /* log2(ST + 1.0) */
         fptemp *= floatx80_to_double(env, ST1);
@@ -868,17 +1357,24 @@ void helper_fyl2xp1(CPUX86State *env)
 
 void helper_fsqrt(CPUX86State *env)
 {
-    if (floatx80_is_neg(ST0)) {
-        env->fpus &= ~0x4700;  /* (C3,C2,C1,C0) <-- 0000 */
-        env->fpus |= 0x400;
+    floatx80 a = ST0;
+
+    if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        return;
     }
-    ST0 = floatx80_sqrt(ST0, &env->fp_status);
+    x87_begin(env);
+    ST0 = floatx80_sqrt(a, &env->fp_status);
+    x87_end(env, x87_denormal_operands(a, a),
+            env->fp_status.floatx80_rounded_up);
 }
 
 void helper_fsincos(CPUX86State *env)
 {
     double fptemp = floatx80_to_double(env, ST0);
 
+    if (!x87_replace_and_push_ok(env)) {
+        return;
+    }
     if ((fptemp > MAXTAN) || (fptemp < -MAXTAN)) {
         env->fpus |= 0x400;
     } else {
@@ -892,27 +1388,67 @@ void helper_fsincos(CPUX86State *env)
 
 void helper_frndint(CPUX86State *env)
 {
-    ST0 = floatx80_round_to_int(ST0, &env->fp_status);
+    floatx80 a = ST0;
+
+    if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        return;
+    }
+    x87_begin(env);
+    ST0 = floatx80_round_to_int(a, &env->fp_status);
+    x87_end(env, x87_denormal_operands(a, a),
+            x87_rounded_up(env, a, ST0));
 }
 
 void helper_fscale(CPUX86State *env)
 {
-    if (floatx80_is_any_nan(ST1)) {
-        ST0 = ST1;
+    floatx80 a = ST0, b = ST1;
+    bool rounded_up = false;
+
+    if (!x87_operands_ok(env, x87_empty(env, 0) || x87_empty(env, 1), 0)) {
+        return;
+    }
+    x87_begin(env);
+    if (floatx80_invalid_encoding(a) || floatx80_invalid_encoding(b)) {
+        float_raise(float_flag_invalid, &env->fp_status);
+        ST0 = floatx80_default_nan(&env->fp_status);
+    } else if (floatx80_is_any_nan(a) || floatx80_is_any_nan(b)) {
+        ST0 = floatx80_add(a, b, &env->fp_status);
+    } else if (floatx80_is_infinity(b)) {
+        bool shrink = floatx80_is_neg(b);
+
+        if (shrink ? floatx80_is_infinity(a) : floatx80_is_zero(a)) {
+            float_raise(float_flag_invalid, &env->fp_status);
+            ST0 = floatx80_default_nan(&env->fp_status);
+        } else if (floatx80_is_zero(a) || floatx80_is_infinity(a)) {
+            ST0 = a;
+        } else {
+            floatx80 r = shrink ? floatx80_zero : floatx80_infinity;
+
+            ST0 = floatx80_is_neg(a) ? floatx80_chs(r) : r;
+        }
     } else {
-        int n = floatx80_to_int32_round_to_zero(ST1, &env->fp_status);
+        /* The scale is ST1 truncated; its conversion raises nothing. */
+        uint8_t flags = get_float_exception_flags(&env->fp_status);
+        int n = floatx80_to_int32_round_to_zero(b, &env->fp_status);
         int saved_precision =
             get_floatx80_rounding_precision(&env->fp_status);
+
+        set_float_exception_flags(flags, &env->fp_status);
         set_floatx80_rounding_precision(80, &env->fp_status);
-        ST0 = floatx80_scalbn(ST0, n, &env->fp_status);
+        ST0 = floatx80_scalbn(a, n, &env->fp_status);
         set_floatx80_rounding_precision(saved_precision, &env->fp_status);
+        rounded_up = env->fp_status.floatx80_rounded_up;
     }
+    x87_end(env, x87_denormal_operands(a, b), rounded_up);
 }
 
 void helper_fsin(CPUX86State *env)
 {
     double fptemp = floatx80_to_double(env, ST0);
 
+    if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        return;
+    }
     if ((fptemp > MAXTAN) || (fptemp < -MAXTAN)) {
         env->fpus |= 0x400;
     } else {
@@ -926,6 +1462,9 @@ void helper_fcos(CPUX86State *env)
 {
     double fptemp = floatx80_to_double(env, ST0);
 
+    if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        return;
+    }
     if ((fptemp > MAXTAN) || (fptemp < -MAXTAN)) {
         env->fpus |= 0x400;
     } else {
@@ -999,14 +1538,16 @@ static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
     }
 
     if (data32) {
-        /* 32 bit */
-        cpu_stl_data_ra(env, ptr, env->fpuc, retaddr);
-        cpu_stl_data_ra(env, ptr + 4, fpus, retaddr);
-        cpu_stl_data_ra(env, ptr + 8, fptag, retaddr);
+        /* 32 bit; the reserved upper halves of the control, status, tag
+         * and data selector words are stored as ones. */
+        cpu_stl_data_ra(env, ptr, 0xffff0000 | env->fpuc, retaddr);
+        cpu_stl_data_ra(env, ptr + 4, 0xffff0000 | fpus, retaddr);
+        cpu_stl_data_ra(env, ptr + 8, 0xffff0000 | fptag, retaddr);
         cpu_stl_data_ra(env, ptr + 12, env->fpip, retaddr); /* fpip */
         cpu_stl_data_ra(env, ptr + 16, env->fpcs, retaddr); /* fpcs */
         cpu_stl_data_ra(env, ptr + 20, env->fpdp, retaddr); /* fpoo */
-        cpu_stl_data_ra(env, ptr + 24, env->fpds, retaddr); /* fpos */
+        cpu_stl_data_ra(env, ptr + 24, 0xffff0000 | env->fpds,
+                        retaddr); /* fpos */
     } else {
         /* 16 bit */
         cpu_stw_data_ra(env, ptr, env->fpuc, retaddr);
@@ -2107,6 +2648,8 @@ void helper_movq(CPUX86State *env, void *d, void *s)
 {
     *(uint64_t *)d = *(uint64_t *)s;
 }
+
+#include "reciprocal-estimates.h"
 
 #define SHIFT 0
 #include "ops_sse.h"

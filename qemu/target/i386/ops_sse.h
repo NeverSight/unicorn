@@ -1200,8 +1200,13 @@ void helper_cvtps2ph(CPUX86State *env, ZMMReg *d, ZMMReg *s, uint32_t imm)
         }
     }
     /* VCVTPS2PH always produces gradual-underflow half results; MXCSR.FTZ is
-     * explicitly ignored for this conversion. */
+     * explicitly ignored for this conversion. A denormal input reports DE
+     * unless DAZ reads it as zero. */
     set_flush_to_zero(false, &env->sse_status);
+    sse_denormal32(f0, f0, env);
+    sse_denormal32(f1, f1, env);
+    sse_denormal32(f2, f2, env);
+    sse_denormal32(f3, f3, env);
     d->ZMM_W(0) = float32_to_float16(f0, true, &env->sse_status);
     d->ZMM_W(1) = float32_to_float16(f1, true, &env->sse_status);
     d->ZMM_W(2) = float32_to_float16(f2, true, &env->sse_status);
@@ -1377,52 +1382,30 @@ int64_t helper_cvttsd2sq(CPUX86State *env, ZMMReg *s)
 }
 #endif
 
+/* RCP and RSQRT return the processor's table estimates; see
+ * reciprocal-estimates.h. */
 void helper_rsqrtps(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
-
-    d->ZMM_S(0) = float32_div(float32_one,
-                              float32_sqrt(s->ZMM_S(0), &env->sse_status),
-                              &env->sse_status);
-    d->ZMM_S(1) = float32_div(float32_one,
-                              float32_sqrt(s->ZMM_S(1), &env->sse_status),
-                              &env->sse_status);
-    d->ZMM_S(2) = float32_div(float32_one,
-                              float32_sqrt(s->ZMM_S(2), &env->sse_status),
-                              &env->sse_status);
-    d->ZMM_S(3) = float32_div(float32_one,
-                              float32_sqrt(s->ZMM_S(3), &env->sse_status),
-                              &env->sse_status);
-    set_float_exception_flags(old_flags, &env->sse_status);
+    for (int i = 0; i < 4; i++) {
+        d->ZMM_L(i) = x86_rsqrt_estimate(s->ZMM_L(i));
+    }
 }
 
 void helper_rsqrtss(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
-
-    d->ZMM_S(0) = float32_div(float32_one,
-                              float32_sqrt(s->ZMM_S(0), &env->sse_status),
-                              &env->sse_status);
-    set_float_exception_flags(old_flags, &env->sse_status);
+    d->ZMM_L(0) = x86_rsqrt_estimate(s->ZMM_L(0));
 }
 
 void helper_rcpps(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
-
-    d->ZMM_S(0) = float32_div(float32_one, s->ZMM_S(0), &env->sse_status);
-    d->ZMM_S(1) = float32_div(float32_one, s->ZMM_S(1), &env->sse_status);
-    d->ZMM_S(2) = float32_div(float32_one, s->ZMM_S(2), &env->sse_status);
-    d->ZMM_S(3) = float32_div(float32_one, s->ZMM_S(3), &env->sse_status);
-    set_float_exception_flags(old_flags, &env->sse_status);
+    for (int i = 0; i < 4; i++) {
+        d->ZMM_L(i) = x86_rcp_estimate(s->ZMM_L(i));
+    }
 }
 
 void helper_rcpss(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
-
-    d->ZMM_S(0) = float32_div(float32_one, s->ZMM_S(0), &env->sse_status);
-    set_float_exception_flags(old_flags, &env->sse_status);
+    d->ZMM_L(0) = x86_rcp_estimate(s->ZMM_L(0));
 }
 
 static inline uint64_t helper_extrq(uint64_t src, int shift, int len)
@@ -2574,7 +2557,7 @@ void glue(helper_dpps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
     float32 product[4] = {
         float32_zero, float32_zero, float32_zero, float32_zero,
     };
-    float32 pair01, pair23, iresult;
+    float32 pair[4];
     int i;
 
     /* Only the selected products read their inputs. A denormal product
@@ -2584,19 +2567,25 @@ void glue(helper_dpps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
             product[i] = FPU_MUL(32, d->ZMM_S(i), s->ZMM_S(i));
         }
     }
-    pair01 = FPU_ADD(32, product[0], product[1]);
-    pair23 = FPU_ADD(32, product[2], product[3]);
-    iresult = FPU_ADD(32, pair01, pair23);
-    d->ZMM_S(0) = (mask & (1 << 0)) ? iresult : float32_zero;
-    d->ZMM_S(1) = (mask & (1 << 1)) ? iresult : float32_zero;
-    d->ZMM_S(2) = (mask & (1 << 2)) ? iresult : float32_zero;
-    d->ZMM_S(3) = (mask & (1 << 3)) ? iresult : float32_zero;
+    /* Each element sums the products in its own order, which decides
+     * the NaN that wins when several products are NaNs. The order is that
+     * of the P-cores; the E-cores of the processor these results come
+     * from pair elements 0 with 1 and 2 with 3 instead. */
+    pair[0] = FPU_ADD(32, product[1], product[0]);
+    pair[1] = FPU_ADD(32, product[0], product[1]);
+    pair[2] = FPU_ADD(32, product[3], product[2]);
+    pair[3] = FPU_ADD(32, product[2], product[3]);
+    for (i = 0; i < 4; i++) {
+        float32 sum = FPU_ADD(32, pair[i], pair[i ^ 2]);
+
+        d->ZMM_S(i) = (mask & (1 << i)) ? sum : float32_zero;
+    }
 }
 
 void glue(helper_dppd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
 {
     float64 product[2] = { float64_zero, float64_zero };
-    float64 iresult;
+    float64 sum0, sum1;
     int i;
 
     for (i = 0; i < 2; i++) {
@@ -2604,9 +2593,11 @@ void glue(helper_dppd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
             product[i] = FPU_MUL(64, d->ZMM_D(i), s->ZMM_D(i));
         }
     }
-    iresult = FPU_ADD(64, product[0], product[1]);
-    d->ZMM_D(0) = (mask & (1 << 0)) ? iresult : float64_zero;
-    d->ZMM_D(1) = (mask & (1 << 1)) ? iresult : float64_zero;
+    /* Each element adds its own product first. */
+    sum0 = FPU_ADD(64, product[0], product[1]);
+    sum1 = FPU_ADD(64, product[1], product[0]);
+    d->ZMM_D(0) = (mask & (1 << 0)) ? sum0 : float64_zero;
+    d->ZMM_D(1) = (mask & (1 << 1)) ? sum1 : float64_zero;
 }
 
 void glue(helper_mpsadbw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
@@ -2638,27 +2629,16 @@ void glue(helper_mpsadbw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 #define FCMPGTQ(d, s) ((int64_t)d > (int64_t)s ? -1 : 0)
 SSE_HELPER_Q(helper_pcmpgtq, FCMPGTQ)
 
+/* An explicit length is the magnitude of EAX or EDX, or of RAX or RDX
+ * under REX.W or VEX.W, capped at the element count. */
 static inline int pcmp_elen(CPUX86State *env, int reg, uint32_t ctrl)
 {
-    int val;
+    int64_t value = ctrl >> 8 ? (int64_t)env->regs[reg]
+                              : (int32_t)env->regs[reg];
+    uint64_t magnitude = value < 0 ? -(uint64_t)value : (uint64_t)value;
+    uint64_t limit = (ctrl & 1) ? 8 : 16;
 
-    /* Presence of REX.W is indicated by a bit higher than 7 set */
-    if (ctrl >> 8) {
-        val = abs1((int64_t)env->regs[reg]);
-    } else {
-        val = abs1((int32_t)env->regs[reg]);
-    }
-
-    if (ctrl & 1) {
-        if (val > 8) {
-            return 8;
-        }
-    } else {
-        if (val > 16) {
-            return 16;
-        }
-    }
-    return val;
+    return magnitude > limit ? limit : magnitude;
 }
 
 static inline int pcmp_ilen(Reg *r, uint8_t ctrl)

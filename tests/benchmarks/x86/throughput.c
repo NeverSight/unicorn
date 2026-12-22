@@ -89,6 +89,8 @@ enum workload {
     string_compare,
     create_step,
     create_observed,
+    x87_arith,
+    sse_arith,
     workload_count
 };
 
@@ -108,7 +110,8 @@ static const char *const names[] = {
     "counted-observed", "short-switch", "unsigned-bound", "signed-bound",
     "signed-count", "counted-memory", "counted-array", "counted-calls",
     "pointer-chain", "limit-program", "limit-memory", "string-scan",
-    "string-compare", "create-step", "create-observed"};
+    "string-compare", "create-step", "create-observed", "x87-arith",
+    "sse-arith"};
 
 static bool absolute_links(enum workload w)
 {
@@ -546,6 +549,72 @@ static void run_bulk(uc_mode mode, enum workload w)
     fflush(stdout);
 }
 
+/* Scalar floating-point arithmetic through x87 or SSE helpers. Each
+ * iteration adds one, multiplies by one, subtracts one, adds one and takes
+ * an absolute value or square root, so the result is exactly the iteration
+ * count whatever the host's floating point. */
+static void run_float(uc_mode mode, enum workload w)
+{
+    /* fld qword [edi]; fld qword [edi]; fldz; fadd st0,st1; fmul st0,st2;
+     * fsub st0,st1; fadd st0,st1; fabs; dec ecx; jnz; fistp qword [edi+8];
+     * fstp st0; fstp st0 */
+    static const uint8_t x87[] = {0xdd, 0x07, 0xdd, 0x07, 0xd9, 0xee, 0xd8,
+                                  0xc1, 0xd8, 0xca, 0xd8, 0xe1, 0xd8, 0xc1,
+                                  0xd9, 0xe1, 0xff, 0xc9, 0x75, 0xf2, 0xdf,
+                                  0x7f, 0x08, 0xdd, 0xd8, 0xdd, 0xd8};
+    /* movsd xmm1,[edi]; movsd xmm2,[edi]; xorpd xmm0,xmm0; addsd xmm0,xmm1;
+     * mulsd xmm0,xmm2; subsd xmm0,xmm1; addsd xmm0,xmm1; sqrtsd xmm3,xmm1;
+     * dec ecx; jnz; movsd [edi+8],xmm0 */
+    static const uint8_t sse[] = {
+        0xf2, 0x0f, 0x10, 0x0f, 0xf2, 0x0f, 0x10, 0x17, 0x66, 0x0f, 0x57,
+        0xc0, 0xf2, 0x0f, 0x58, 0xc1, 0xf2, 0x0f, 0x59, 0xc2, 0xf2, 0x0f,
+        0x5c, 0xc1, 0xf2, 0x0f, 0x58, 0xc1, 0xf2, 0x0f, 0x51, 0xd9, 0xff,
+        0xc9, 0x75, 0xe8, 0xf2, 0x0f, 0x11, 0x47, 0x08};
+    const bool use_x87 = w == x87_arith;
+    const bool long_mode = mode == UC_MODE_64;
+    const uint8_t *code = use_x87 ? x87 : sse;
+    const size_t length = use_x87 ? sizeof(x87) : sizeof(sse);
+    const uint64_t one = UINT64_C(0x3ff0000000000000);
+    uint64_t wall = 0, cpu = 0;
+    uint8_t data[16] = {0};
+    uc_engine *uc;
+    check(uc_open(UC_ARCH_X86, mode, &uc));
+    check(uc_mem_map(uc, code_base, page_size, UC_PROT_ALL));
+    check(uc_mem_write(uc, code_base, code, length));
+    check(uc_mem_map(uc, data_base, page_size, UC_PROT_READ | UC_PROT_WRITE));
+    for (unsigned pass = 0; pass <= 1; ++pass) {
+        put_le(data, one, 8);
+        put_le(data + 8, 0, 8);
+        check(uc_mem_write(uc, data_base, data, sizeof(data)));
+        write_reg(uc, UC_X86_REG_EDI, data_base, false);
+        write_reg(uc, UC_X86_REG_ECX, pass ? hot_iterations : warm_iterations,
+                  false);
+        uint64_t cpu_start = now(CLOCK_THREAD_CPUTIME_ID);
+        uint64_t start = now(CLOCK_MONOTONIC);
+        check(uc_emu_start(uc, code_base, code_base + length, 0, 0));
+        wall = now(CLOCK_MONOTONIC) - start;
+        cpu = now(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
+    }
+    verify("pc",
+           read_reg(uc, long_mode ? UC_X86_REG_RIP : UC_X86_REG_EIP, long_mode),
+           code_base + length);
+    verify("ecx", read_reg(uc, UC_X86_REG_ECX, false), 0);
+    check(uc_mem_read(uc, data_base, data, sizeof(data)));
+    uint64_t result = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        result |= (uint64_t)data[8 + i] << (8 * i);
+    }
+    /* x87 stores the count as an integer; SSE as a double, exact here. */
+    double count = (double)hot_iterations;
+    uint64_t count_bits;
+    memcpy(&count_bits, &count, sizeof(count_bits));
+    verify("result", result, use_x87 ? hot_iterations : count_bits);
+    check(uc_close(uc));
+    printf("%d,%s,%u,%" PRIu64 ",%" PRIu64 "\n", long_mode ? 64 : 32,
+           names[w], 7 * hot_iterations + (use_x87 ? 6 : 4), wall, cpu);
+    fflush(stdout);
+}
+
 /* Include the complete lifetime of short-lived engines. The checks are
  * intentionally inside the timed loop: no engine survives an iteration. */
 static void run_lifecycle(uc_mode mode, enum workload w)
@@ -605,6 +674,10 @@ static void run(uc_mode mode, enum workload workload)
     if (w == vector || w == string_copy || w == string_fill ||
         w == string_scan || w == string_compare) {
         run_bulk(mode, w);
+        return;
+    }
+    if (w == x87_arith || w == sse_arith) {
+        run_float(mode, w);
         return;
     }
     const bool cold = w == cold_linear || w == cold_branches ||

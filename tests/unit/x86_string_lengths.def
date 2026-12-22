@@ -1,0 +1,36 @@
+/* Original explicit-length string compare regression data, NeverD
+ * contributors, 2026-12-21. Results recorded on both core types of an
+ * Intel Core i9-13900H. XMM0 holds bytes 0x41 + i % 5 and XMM1 bytes
+ * 0x41 + i % 3; under REX.W or VEX.W the lengths come from all of RAX
+ * and RDX, and a magnitude beyond the element count counts as the count. */
+#ifdef UC_X86_STRING_LENGTH_VALUE
+UC_X86_STRING_LENGTH_VALUE(Code, 0x1000)
+UC_X86_STRING_LENGTH_VALUE(PageBytes, 0x1000)
+UC_X86_STRING_LENGTH_VALUE(Timeout, 1000000)
+UC_X86_STRING_LENGTH_VALUE(FlagMask, 0x8d5)
+#endif
+#ifdef UC_X86_STRING_LENGTH_CASE
+/* Name, RAX, RDX, mask form, flags, ECX (index forms) or XMM0 high and low
+ * quadwords (mask forms), instruction bytes. */
+UC_X86_STRING_LENGTH_CASE(IndexWideLengths, 0x671fe11f8397a85c,
+                          0xffffffff80000000, false, 0x801, 0, 0, 0, 0x66,
+                          0x48, 0x0f, 0x3a, 0x61, 0xc1, 0x00)
+UC_X86_STRING_LENGTH_CASE(MaskWideLengths, 0x671fe11f8397a85c,
+                          0xffffffff80000000, true, 0x801, 0,
+                          0xffffffffffffffff, 0xffffffffffffffff, 0x66, 0x48,
+                          0x0f, 0x3a, 0x60, 0xc1, 0x40)
+UC_X86_STRING_LENGTH_CASE(VexMaskWideLengths, 0x671fe11f8397a85c,
+                          0xffffffff80000000, true, 0x001, 0,
+                          0xffffffffffffffff, 0xffffffffffff0000, 0xc4, 0xe3,
+                          0xf9, 0x60, 0xc1, 0x79)
+UC_X86_STRING_LENGTH_CASE(IndexNarrowLengths, 0x671fe11f8397a85c,
+                          0xffffffff80000000, false, 0x801, 0, 0, 0, 0x66,
+                          0x0f, 0x3a, 0x61, 0xc1, 0x00)
+UC_X86_STRING_LENGTH_CASE(IndexWideNegativeLengths, 0xfffffffffffffffd,
+                          0x8000000000000000, false, 0x881, 0, 0, 0, 0x66,
+                          0x48, 0x0f, 0x3a, 0x61, 0xc1, 0x01)
+#endif
+#ifdef UC_X86_STRING_LENGTH_TEST
+UC_X86_STRING_LENGTH_TEST(GenericEntry)
+UC_X86_STRING_LENGTH_TEST(ResidentEntry)
+#endif

@@ -10190,10 +10190,12 @@ static void test_x86_fprem_large_exponent_partial(void)
             OK(uc_emu_start(uc, code_start, code_start + 2, 0, 0));
             x87_read_st0(uc, top, &fpsw, &significand, &sign_exponent);
 
+            /* D = 16448 is a multiple of 32, so one step reduces it by
+             * 32 + 0. Recorded on an Intel Core i9-13900H. */
             TEST_CHECK(((fpsw >> 11) & 7) == top);
             TEST_CHECK((fpsw & X87_CC_MASK) == X87_C2);
-            TEST_CHECK(sign_exponent == 0x7f82);
-            TEST_CHECK(significand == UINT64_C(0xc000000000000000));
+            TEST_CHECK(sign_exponent == 0x7fdd);
+            TEST_CHECK(significand == UINT64_C(0xfffffffc00000006));
             OK(uc_close(uc));
         }
     }
@@ -10227,8 +10229,10 @@ static void test_x86_fprem_d64_loop_converges(void)
     OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
     x87_read_st0(uc, 0, &fpsw, &significand, &sign_exponent);
 
+    /* Recorded on an Intel Core i9-13900H: the second step completes with
+     * quotient bit q2 in C0. */
     TEST_CHECK(count == 2);
-    TEST_CHECK((fpsw & X87_CC_MASK) == 0);
+    TEST_CHECK((fpsw & X87_CC_MASK) == X87_C0);
     TEST_CHECK(sign_exponent == 0x7f82);
     TEST_CHECK(significand == UINT64_C(0xc000000000000000));
     OK(uc_close(uc));
@@ -10242,8 +10246,11 @@ static void test_x86_fprem_d200_converges(void)
         uint16_t condition_codes;
         int exponent_gap;
     } expected[] = {
+        /* Each partial step reduces the exponent difference D by
+         * 32 + D % 32. Recorded on an Intel Core i9-13900H. */
+        {UINT64_C(0xfffffc0000000006), 0x4fd7, X87_C2, 159},
         {UINT64_C(0xc000000000000000), 0x4f84, X87_C2, 76},
-        {UINT64_C(0x800000000000001e), 0x4f44, X87_C2, 12},
+        {UINT64_C(0xffff700000000006), 0x4f57, X87_C2, 31},
         {UINT64_C(0xd800000000000000), 0x4f09, 0, -47},
     };
     uc_engine *uc;
@@ -10270,7 +10277,7 @@ static void test_x86_fprem_d200_converges(void)
         TEST_CHECK(expected[i].exponent_gap < previous_gap);
         previous_gap = expected[i].exponent_gap;
     }
-    TEST_CHECK((expected[2].condition_codes & X87_C2) == 0);
+    TEST_CHECK((expected[3].condition_codes & X87_C2) == 0);
     OK(uc_close(uc));
 }
 
@@ -10288,7 +10295,7 @@ static void test_x86_fprem_terminal_thresholds(void)
          X87_C0 | X87_C1 | X87_C3},
         {63, UINT64_C(0xc000000000000000), 0x3ec3,
          X87_C0 | X87_C3},
-        {64, UINT64_C(0xc000000000000000), 0x3ec4, X87_C2},
+        {64, UINT64_C(0xfffffffc00000006), 0x3f1f, X87_C2},
     };
     const char code[] = "\xd9\xf8";
     unsigned i;
@@ -16117,8 +16124,10 @@ static void test_x86_sse_avx_nan_first_source(void)
          UC_X86_REG_XMM1, hadd_first, all_ones, hadd_first[0], false},
         {"ADDSUBPS", addsubps, sizeof(addsubps), UC_X86_REG_XMM0,
          UC_X86_REG_XMM1, first_qnan, second_qnan, first_qnan[0], false},
+        /* DPPS element 0 adds product 1 to product 0, so the second NaN
+         * wins; recorded on an Intel Core i9-13900H. */
         {"DPPS", dpps, sizeof(dpps), UC_X86_REG_XMM0, UC_X86_REG_XMM1,
-         dpps_first, all_ones, dpps_first[0], false},
+         dpps_first, all_ones, dpps_first[1], false},
         {"MINSS control", minss, sizeof(minss), UC_X86_REG_XMM0,
          UC_X86_REG_XMM1, first_qnan, second_qnan, second_qnan[0], false},
         {"ADDSS signaling", addss, sizeof(addss), UC_X86_REG_XMM0,

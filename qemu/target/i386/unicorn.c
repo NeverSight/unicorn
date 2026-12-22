@@ -98,12 +98,20 @@ static void reg_reset(struct uc_struct *uc)
     cpu_load_eflags(env, 0, -1);
     env->cc_op = CC_OP_EFLAGS;
 
+    /* A process starts in the state FNINIT and the ABIs give it: every
+     * x87 exception masked, 64-bit precision, all registers empty, and
+     * MXCSR 0x1F80. A zero control word would unmask every exception
+     * and select 24-bit precision, and zero tags would mark all eight
+     * registers in use, so the first push would overflow the stack. The
+     * setters keep SoftFloat's rounding state in step. */
     env->fpstt = 0; /* top of stack index */
     env->fpus = 0;
-    env->fpuc = 0;
-    memset(env->fptags, 0, sizeof(env->fptags)); /* 0 = valid, 1 = empty */
+    for (int i = 0; i < 8; i++) {
+        env->fptags[i] = 1; /* 0 = valid, 1 = empty */
+    }
+    cpu_set_fpuc(env, 0x37f);
 
-    env->mxcsr = 0;
+    cpu_set_mxcsr(env, 0x1f80);
     /* This hook only adjusts the initial CPU defaults in uc_init_engine.
      * The vector, tile and APX register files are already zero. */
     env->xstate_bv = 0;

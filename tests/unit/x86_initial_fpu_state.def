@@ -1,0 +1,18 @@
+/* Original initial floating-point state regression data, NeverD
+ * contributors, 2026-12-21. A new engine holds the state FNINIT and the
+ * process ABIs give a program: the values below are what FNINIT and
+ * LDMXCSR of the default leave on an Intel Core i9-13900H. */
+#ifdef UC_X86_INITIAL_FPU_VALUE
+UC_X86_INITIAL_FPU_VALUE(Code, 0x1000)
+UC_X86_INITIAL_FPU_VALUE(Data, 0x2000)
+UC_X86_INITIAL_FPU_VALUE(PageBytes, 0x1000)
+UC_X86_INITIAL_FPU_VALUE(Control, 0x037f)
+UC_X86_INITIAL_FPU_VALUE(Status, 0x0000)
+UC_X86_INITIAL_FPU_VALUE(EmptyTags, 0xffff)
+UC_X86_INITIAL_FPU_VALUE(DefaultMxcsr, 0x1f80)
+UC_X86_INITIAL_FPU_VALUE(Sum, 2)
+#endif
+#ifdef UC_X86_INITIAL_FPU_TEST
+UC_X86_INITIAL_FPU_TEST(RegistersAfterOpen)
+UC_X86_INITIAL_FPU_TEST(StackUsableWithoutInit)
+#endif

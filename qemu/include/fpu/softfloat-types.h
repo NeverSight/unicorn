@@ -189,6 +189,9 @@ typedef struct float_status {
     /* not always used -- see snan_bit_is_one() in softfloat-specialize.h */
     flag snan_bit_is_one;
     signed char float_2nan_prop_rule;
+    /* Set by each floatx80 rounding when it increased the magnitude of the
+     * result, including an overflow to infinity; x87 reports it in C1. */
+    flag floatx80_rounded_up;
 } float_status;
 
 #endif /* SOFTFLOAT_TYPES_H */

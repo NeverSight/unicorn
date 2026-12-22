@@ -1,0 +1,33 @@
+/* Original dot-product NaN regression data, NeverD contributors,
+ * 2026-12-21. Results recorded on an Intel Core i9-13900H. Each product
+ * is a NaN with its own payload, and the payload a result element keeps
+ * shows the order in which that element adds the products. DPPS follows
+ * the P-cores, whose element i adds (p[i^1] + p[i]) + (p[i^3] + p[i^2]);
+ * the E-cores pair elements 0 with 1 and 2 with 3 instead. DPPD element i
+ * adds its own product first on both core types. */
+#ifdef UC_X86_DOT_NAN_VALUE
+UC_X86_DOT_NAN_VALUE(Code, 0x1000)
+UC_X86_DOT_NAN_VALUE(PageBytes, 0x1000)
+UC_X86_DOT_NAN_VALUE(Timeout, 1000000)
+#endif
+#ifdef UC_X86_DOT_NAN_CASE
+/* Name, double precision, immediate, result dwords 0 to 3. XMM0 holds
+ * quiet NaNs with payloads 1 to 4 (DPPS) or 1 and 2 (DPPD); XMM1 holds
+ * ones. */
+UC_X86_DOT_NAN_CASE(SinglesAllProducts, false, 0xff, 0x7fc00002, 0x7fc00001,
+                    0x7fc00004, 0x7fc00003)
+UC_X86_DOT_NAN_CASE(SinglesLowProducts, false, 0x3f, 0x7fc00002, 0x7fc00001,
+                    0x7fc00002, 0x7fc00001)
+UC_X86_DOT_NAN_CASE(SinglesEvenProducts, false, 0x5f, 0x7fc00001, 0x7fc00001,
+                    0x7fc00003, 0x7fc00003)
+UC_X86_DOT_NAN_CASE(SinglesMaskedResult, false, 0x3b, 0x7fc00002, 0x7fc00001,
+                    0x00000000, 0x7fc00001)
+UC_X86_DOT_NAN_CASE(DoublesBothProducts, true, 0x33, 0x00000001, 0x7ff80000,
+                    0x00000002, 0x7ff80000)
+UC_X86_DOT_NAN_CASE(DoublesLowProduct, true, 0x13, 0x00000001, 0x7ff80000,
+                    0x00000001, 0x7ff80000)
+#endif
+#ifdef UC_X86_DOT_NAN_TEST
+UC_X86_DOT_NAN_TEST(GenericEntry)
+UC_X86_DOT_NAN_TEST(ResidentEntry)
+#endif
