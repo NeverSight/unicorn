@@ -162,6 +162,36 @@ static void test_block_icount_added_after_translation(void)
     OK(uc_close(uc));
 }
 
+/* Counted runs pick the helper that reports instruction counts when they
+ * translate a block. Adding the hook after a counted run translated the
+ * blocks must still report them, and deleting it must stop the reports. */
+static void test_block_icount_counted_hook_changes(void)
+{
+    const uint64_t address[] = {CODE, SECOND};
+    const uint32_t size[] = {4, 2};
+    blocks seen = {0};
+    uc_engine *uc = open_code();
+    uc_hook hook;
+    uint32_t zero = 0;
+
+    OK(uc_emu_start(uc, CODE, END, 0, 6));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+    OK(uc_reg_write(uc, UC_X86_REG_EBX, &zero));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK_ICOUNT, on_block, &seen, 1, 0));
+    OK(uc_emu_start(uc, CODE, END, 0, 6));
+    check_blocks(&seen, 2, address, size);
+    check_registers(uc, 3, 2);
+
+    OK(uc_hook_del(uc, hook));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &zero));
+    OK(uc_reg_write(uc, UC_X86_REG_EBX, &zero));
+    OK(uc_emu_start(uc, CODE, END, 0, 6));
+    TEST_CHECK(seen.count == 2);
+    TEST_MSG("%d blocks after the hook was deleted", seen.count);
+    check_registers(uc, 3, 2);
+    OK(uc_close(uc));
+}
+
 /* A callback that stops the run stops it before its block, counted or
  * not. */
 static void test_block_icount_stop(void)
@@ -220,6 +250,8 @@ TEST_LIST = {
     {"test_block_icount_single_steps", test_block_icount_single_steps},
     {"test_block_icount_added_after_translation",
      test_block_icount_added_after_translation},
+    {"test_block_icount_counted_hook_changes",
+     test_block_icount_counted_hook_changes},
     {"test_block_icount_stop", test_block_icount_stop},
     {"test_block_icount_beside_block_hook",
      test_block_icount_beside_block_hook},

@@ -23567,7 +23567,11 @@ static void i386_tr_tb_start(DisasContextBase *db, CPUState *cpu)
     if (tb_cflags(db->tb) & CF_UC_COUNT) {
         TCGContext *tcg_ctx = cpu->uc->tcg_ctx;
         TCGv_ptr tb = tcg_const_ptr(tcg_ctx, db->tb);
-        gen_helper_x86_count_block(tcg_ctx, tcg_ctx->cpu_env, tb);
+        if (unlikely(cpu->uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT))) {
+            gen_helper_x86_count_block_icount(tcg_ctx, tcg_ctx->cpu_env, tb);
+        } else {
+            gen_helper_x86_count_block(tcg_ctx, tcg_ctx->cpu_env, tb);
+        }
         tcg_temp_free_ptr(tcg_ctx, tb);
     }
 }

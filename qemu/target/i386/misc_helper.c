@@ -31,8 +31,7 @@
 #include "tcg/tcg-apple-jit.h"
 #include "uc_trace.h"
 
-/* Out of line so that block hooks keep their code: few runs count
- * instructions per block. The count leaves out a halt at the run's end. */
+/* The count leaves out a halt at the run's end. */
 static QEMU_NOINLINE void x86_count_block_icount(CPUX86State *env,
                                                  const TranslationBlock *tb)
 {
@@ -47,8 +46,13 @@ static QEMU_NOINLINE void x86_count_block_icount(CPUX86State *env,
 }
 
 /* Called on every entry, including direct chains. A cached TB can exceed
- * the final allowance. Redispatch only that tail with an exact count key. */
-void helper_x86_count_block(CPUX86State *env, void *opaque)
+ * the final allowance. Redispatch only that tail with an exact count key.
+ * Blocks translated while a UC_HOOK_BLOCK_ICOUNT hook is installed call
+ * the variant that also reports instruction counts; adding or deleting
+ * such a hook retranslates the blocks it covers. */
+static inline QEMU_ALWAYS_INLINE void x86_count_block(CPUX86State *env,
+                                                      void *opaque,
+                                                      bool icount)
 {
     const TranslationBlock *tb = opaque;
     uc_engine *uc = env->uc;
@@ -64,7 +68,7 @@ void helper_x86_count_block(CPUX86State *env, void *opaque)
                 helper_x86_check_stop(env);
             }
         }
-        if (unlikely(uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT))) {
+        if (icount && (uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT))) {
             x86_count_block_icount(env, tb);
         }
         uc->emu_counter += tb->icount;
@@ -78,6 +82,16 @@ void helper_x86_count_block(CPUX86State *env, void *opaque)
     }
     uc->cpu->cflags_next_tb = curr_cflags() | (uint32_t)left;
     cpu_loop_exit_noexc(uc->cpu);
+}
+
+void helper_x86_count_block(CPUX86State *env, void *opaque)
+{
+    x86_count_block(env, opaque, false);
+}
+
+void helper_x86_count_block_icount(CPUX86State *env, void *opaque)
+{
+    x86_count_block(env, opaque, true);
 }
 
 void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)

@@ -1,6 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-19: x86 budget and exit checks. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
+DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
 DEF_HELPER_2(x86_check_entry, void, ptr, tl)
 DEF_HELPER_1(x86_check_stop, void, env)
 DEF_HELPER_2(x86_check_insn, void, env, tl)
