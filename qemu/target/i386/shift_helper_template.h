@@ -55,6 +55,8 @@ target_ulong glue(helper_rcl, SUFFIX)(CPUX86State *env, target_ulong t0,
     count = rclb_table[count];
 #endif
     if (count) {
+        target_ulong cf, of;
+
         eflags = (int)env->cc_src;
         t0 &= DATA_MASK;
         src = t0;
@@ -63,9 +65,13 @@ target_ulong glue(helper_rcl, SUFFIX)(CPUX86State *env, target_ulong t0,
             res |= t0 >> (DATA_BITS + 1 - count);
         }
         t0 = res;
-        env->cc_src = (eflags & ~(CC_C | CC_O)) |
-            (lshift(src ^ t0, 11 - (DATA_BITS - 1)) & CC_O) |
-            ((src >> (DATA_BITS - count)) & CC_C);
+        /* OF is the result's sign XOR the new CF, the SDM's rule for one
+         * bit. For more bits, which the SDM leaves undefined, the E-cores
+         * of an Intel Core i9-13900H apply the same rule, as they and this
+         * engine do for ROL; its P-cores differ. */
+        cf = (src >> (DATA_BITS - count)) & CC_C;
+        of = (((target_ulong)res & DATA_MASK) >> (DATA_BITS - 1)) ^ cf;
+        env->cc_src = (eflags & ~(CC_C | CC_O)) | (of ? CC_O : 0) | cf;
     }
     return t0;
 }
@@ -84,6 +90,8 @@ target_ulong glue(helper_rcr, SUFFIX)(CPUX86State *env, target_ulong t0,
     count = rclb_table[count];
 #endif
     if (count) {
+        target_ulong result, of;
+
         eflags = (int)env->cc_src;
         t0 &= DATA_MASK;
         src = t0;
@@ -93,8 +101,13 @@ target_ulong glue(helper_rcr, SUFFIX)(CPUX86State *env, target_ulong t0,
             res |= t0 << (DATA_BITS + 1 - count);
         }
         t0 = res;
-        env->cc_src = (eflags & ~(CC_C | CC_O)) |
-            (lshift(src ^ t0, 11 - (DATA_BITS - 1)) & CC_O) |
+        /* OF is the XOR of the result's two top bits, the SDM's rule for
+         * one bit. For more bits, which the SDM leaves undefined, the
+         * E-cores of an Intel Core i9-13900H apply the same rule, as they
+         * and this engine do for ROR; its P-cores differ. */
+        result = (target_ulong)res & DATA_MASK;
+        of = ((result >> (DATA_BITS - 1)) ^ (result >> (DATA_BITS - 2))) & 1;
+        env->cc_src = (eflags & ~(CC_C | CC_O)) | (of ? CC_O : 0) |
             ((src >> (count - 1)) & CC_C);
     }
     return t0;

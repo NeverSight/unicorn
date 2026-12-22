@@ -2497,6 +2497,15 @@ static void gen_shiftd_rm_T1(DisasContext *s, MemOp ot, int op1,
         tcg_gen_movi_tl(tcg_ctx, s->tmp4, 0);
         tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, s->T1, count, s->tmp4,
                            s->tmp4, s->T1);
+        if (is_right) {
+            /* OF compares the result's sign with that of the value one
+             * step before, whose top bits came from the source: T1 one
+             * bit further left. The E-cores of an Intel Core i9-13900H
+             * compute it so, as this engine does for SHRD of 16 and 32
+             * bits; its P-cores differ. */
+            tcg_gen_shli_tl(tcg_ctx, s->tmp4, s->T1, 1);
+            tcg_gen_or_tl(tcg_ctx, s->tmp0, s->tmp0, s->tmp4);
+        }
         tcg_gen_or_tl(tcg_ctx, s->T0, s->T0, s->T1);
         break;
     }
@@ -21710,8 +21719,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
             /* For bsr/bsf, only the Z bit is defined and it is related
                to the input and not the result. Both core types of an
-               Intel Core i9-13900H also set PF from the low byte the
-               destination ends up with and clear CF, OF, AF and SF. */
+               Intel Core i9-13900H also set PF from the index's low byte,
+               or set it for a zero source whatever the destination keeps,
+               and clear CF, OF, AF and SF. */
             tcg_gen_setcondi_tl(tcg_ctx, TCG_COND_EQ, tcg_ctx->cpu_cc_src,
                                 s->T0, 0);
             tcg_gen_shli_tl(tcg_ctx, tcg_ctx->cpu_cc_src,
@@ -21736,7 +21746,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ,
                                tcg_ctx->cpu_regs[reg], source, zero,
                                tcg_ctx->cpu_regs[reg], new_dest);
-            tcg_gen_andi_tl(tcg_ctx, parity, tcg_ctx->cpu_regs[reg], 0xff);
+            tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, parity, source, zero,
+                               zero, s->T0);
+            tcg_gen_andi_tl(tcg_ctx, parity, parity, 0xff);
             tcg_gen_ctpop_tl(tcg_ctx, parity, parity);
             tcg_gen_andi_tl(tcg_ctx, parity, parity, 1);
             tcg_gen_xori_tl(tcg_ctx, parity, parity, 1);
