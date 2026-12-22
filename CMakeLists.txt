@@ -1312,6 +1312,7 @@ if(UNICORN_HAS_X86)
         test_x86_block_icount
         test_strerror
         test_x86_live_code_write
+        test_context_parts
         test_x86_loop_targets
         test_x86_branch_targets
         test_ctl_cache_arguments)

@@ -2632,6 +2632,8 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
     UC_INIT(uc);
     uc_err ret = UC_ERR_OK;
 
+    /* A failed save leaves only the parts it completed. */
+    context->content = 0;
     if (uc->context_content & UC_CTL_CONTEXT_MEMORY) {
         if (!context->fv) {
             context->fv = g_malloc0(sizeof(*context->fv));
@@ -2650,6 +2652,7 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
             return ret;
         }
         uc->tcg_flush_tlb(uc);
+        context->content |= UC_CTL_CONTEXT_MEMORY;
     }
 
     context->snapshot_level = uc->snapshot_level;
@@ -2657,12 +2660,11 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
     if (uc->context_content & UC_CTL_CONTEXT_CPU) {
         if (!uc->context_save) {
             memcpy(context->data, uc->cpu->env_ptr, context->context_size);
-            restore_jit_state(uc);
-            return UC_ERR_OK;
         } else {
             ret = uc->context_save(uc, context);
-            restore_jit_state(uc);
-            return ret;
+        }
+        if (ret == UC_ERR_OK) {
+            context->content |= UC_CTL_CONTEXT_CPU;
         }
     }
     restore_jit_state(uc);
@@ -2914,6 +2916,13 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
     UC_INIT(uc);
     uc_err ret;
 
+    /* Restore only parts the context holds: a context saved without its
+     * memory has no memory map to restore. */
+    if (uc->context_content &
+        (UC_CTL_CONTEXT_CPU | UC_CTL_CONTEXT_MEMORY) & ~context->content) {
+        restore_jit_state(uc);
+        return UC_ERR_ARG;
+    }
     if (uc->context_content & UC_CTL_CONTEXT_MEMORY) {
         uc->snapshot_level = context->snapshot_level;
         if (!uc->flatview_copy(uc, uc->address_space_memory.current_map,
