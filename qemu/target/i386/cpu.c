@@ -650,6 +650,7 @@ static CPUCacheInfo legacy_l3_cache = {
 #define TCG_ENQCMD_FEATURES 0
 #endif
 #define TCG_7_0_EBX_FEATURES (CPUID_7_0_EBX_SMEP | CPUID_7_0_EBX_SMAP | \
+          CPUID_7_0_EBX_FDP_EXCPTN_ONLY | CPUID_7_0_EBX_ZERO_FCS_FDS | \
           CPUID_7_0_EBX_BMI1 | CPUID_7_0_EBX_BMI2 | CPUID_7_0_EBX_AVX2 | \
           CPUID_7_0_EBX_ADX | TCG_INVPCID_FEATURES | \
           CPUID_7_0_EBX_AVX512F | \
@@ -860,9 +861,9 @@ static FeatureWordInfo feature_word_info[FEATURE_WORDS] = {
         .type = CPUID_FEATURE_WORD,
         .feat_names = {
             "fsgsbase", "tsc-adjust", NULL, "bmi1",
-            "hle", "avx2", NULL, "smep",
+            "hle", "avx2", "fdp-excptn-only", "smep",
             "bmi2", "erms", "invpcid", "rtm",
-            NULL, NULL, "mpx", NULL,
+            NULL, "zero-fcs-fds", "mpx", NULL,
             "avx512f", "avx512dq", "rdseed", "adx",
             "smap", "avx512ifma", "pcommit", "clflushopt",
             "clwb", "intel-pt", "avx512pf", "avx512er",
@@ -4020,7 +4021,8 @@ static X86CPUDefinition builtin_x86_defs[] = {
             CPUID_7_0_EBX_ERMS | CPUID_7_0_EBX_INVPCID |
             CPUID_7_0_EBX_RDSEED | CPUID_7_0_EBX_ADX | CPUID_7_0_EBX_SMAP |
             CPUID_7_0_EBX_CLFLUSHOPT | CPUID_7_0_EBX_CLWB |
-            CPUID_7_0_EBX_SHA_NI,
+            CPUID_7_0_EBX_SHA_NI | CPUID_7_0_EBX_FDP_EXCPTN_ONLY |
+            CPUID_7_0_EBX_ZERO_FCS_FDS,
         .features[FEAT_7_0_ECX] =
             CPUID_7_0_ECX_UMIP | CPUID_7_0_ECX_PKU | CPUID_7_0_ECX_WAITPKG |
             CPUID_7_0_ECX_GFNI | CPUID_7_0_ECX_VAES |

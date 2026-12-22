@@ -713,6 +713,38 @@ static void gen_x87_store_i64(DisasContext *s, TCGv_i64 value, MemOp mop)
     tcg_temp_free(tcg_ctx, a);
 }
 
+/* Branches to DONE unless the current x87 instruction raised an unmasked
+ * exception: a waiting instruction finds ES clear, or raises #MF first. */
+static void gen_x87_branch_unless_raised(DisasContext *s, TCGLabel *done)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i32 status = tcg_temp_new_i32(tcg_ctx);
+
+    tcg_gen_ld16u_i32(tcg_ctx, status, tcg_ctx->cpu_env,
+                      offsetof(CPUX86State, fpus));
+    tcg_gen_andi_i32(tcg_ctx, status, status, FPUS_SE);
+    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, status, 0, done);
+    tcg_temp_free_i32(tcg_ctx, status);
+}
+
+/* The x87 data pointer and its selector, which processors that deprecate
+ * FCS and FDS save as zero. */
+static void gen_x87_store_fdp(DisasContext *s, TCGv addr, int seg)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_ZERO_FCS_FDS) {
+        tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, 0);
+    } else {
+        tcg_gen_ld_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
+                       offsetof(CPUX86State, segs[seg].selector));
+    }
+    tcg_gen_st16_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
+                     offsetof(CPUX86State, fpds));
+    tcg_gen_st_tl(tcg_ctx, addr, tcg_ctx->cpu_env,
+                  offsetof(CPUX86State, fpdp));
+}
+
 /* Pops the x87 stack, unless an unmasked exception cancelled the
  * instruction; with every exception masked none can. */
 static void gen_x87_pop(DisasContext *s)
@@ -20412,6 +20444,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 case 0x0e: /* fnstenv mem */
                     gen_check_code_write(s);
                     gen_helper_fstenv(tcg_ctx, tcg_ctx->cpu_env, s->A0, tcg_const_i32(tcg_ctx, dflag != MO_16));
+                    gen_x87_exc_resync(s);
                     update_fip = update_fdp = false;
                     break;
                 case 0x0f: /* fnstcw mem */
@@ -20470,13 +20503,18 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 if (update_fdp) {
                     int last_seg = s->override >= 0 ? s->override : a.def_seg;
 
-                    tcg_gen_ld_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
-                                    offsetof(CPUX86State,
-                                            segs[last_seg].selector));
-                    tcg_gen_st16_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
-                                        offsetof(CPUX86State, fpds));
-                    tcg_gen_st_tl(tcg_ctx, last_addr, tcg_ctx->cpu_env,
-                                    offsetof(CPUX86State, fpdp));
+                    if (!(s->cpuid_7_0_ebx_features &
+                          CPUID_7_0_EBX_FDP_EXCPTN_ONLY)) {
+                        gen_x87_store_fdp(s, last_addr, last_seg);
+                    } else if (s->flags & HF_X87_EXC_MASK) {
+                        /* Only an unmasked exception records the operand
+                         * on processors with FDP_EXCPTN_ONLY. */
+                        TCGLabel *done = gen_new_label(tcg_ctx);
+
+                        gen_x87_branch_unless_raised(s, done);
+                        gen_x87_store_fdp(s, last_addr, last_seg);
+                        gen_set_label(tcg_ctx, done);
+                    }
                 }
                 tcg_temp_free(tcg_ctx, last_addr);
             } else {
@@ -20496,9 +20534,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 case 0x0a: /* grp d9/2 */
                     switch(rm) {
                     case 0: /* fnop */
-                        /* check exceptions (FreeBSD FPU probe) */
+                        /* check exceptions (FreeBSD FPU probe); FNOP is
+                         * not a control instruction and records FIP */
                         gen_helper_fwait(tcg_ctx, tcg_ctx->cpu_env);
-                        update_fip = false;
                         break;
                     default:
                         goto unknown_op;
@@ -20666,9 +20704,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     break;
                 case 0x1c:
                     switch(rm) {
+                    /* FENI, FDISI and FSETPM are no-ops now, and like the
+                     * control instructions they leave FIP alone. */
                     case 0: /* feni (287 only, just do nop here) */
+                        update_fip = false;
                         break;
                     case 1: /* fdisi (287 only, just do nop here) */
+                        update_fip = false;
                         break;
                     case 2: /* fclex */
                         gen_helper_fclex(tcg_ctx, tcg_ctx->cpu_env);
@@ -20679,6 +20721,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         update_fip = false;
                         break;
                     case 4: /* fsetpm (287 only, just do nop here) */
+                        update_fip = false;
                         break;
                     default:
                         goto unknown_op;
@@ -20744,10 +20787,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     break;
                 case 0x3c: /* df/4 */
                     switch(rm) {
-                    case 0:
+                    case 0: /* fnstsw ax, a control instruction */
                         gen_helper_fnstsw(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env);
                         tcg_gen_extu_i32_tl(tcg_ctx, s->T0, s->tmp2_i32);
                         gen_op_mov_reg_v(s, MO_16, R_EAX, s->T0);
+                        update_fip = false;
                         break;
                     default:
                         goto unknown_op;
@@ -20810,12 +20854,29 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
 
             if (update_fip) {
-                tcg_gen_ld_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
-                                offsetof(CPUX86State, segs[R_CS].selector));
+                if (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_ZERO_FCS_FDS) {
+                    tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, 0);
+                } else {
+                    tcg_gen_ld_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
+                                   offsetof(CPUX86State,
+                                            segs[R_CS].selector));
+                }
                 tcg_gen_st16_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
                                     offsetof(CPUX86State, fpcs));
                 tcg_gen_st_tl(tcg_ctx, tcg_const_tl(tcg_ctx, pc_start - s->cs_base),
                                 tcg_ctx->cpu_env, offsetof(CPUX86State, fpip));
+                if (s->flags & HF_X87_EXC_MASK) {
+                    /* The last opcode is recorded only by an instruction
+                     * that raises an unmasked exception. */
+                    TCGLabel *done = gen_new_label(tcg_ctx);
+
+                    gen_x87_branch_unless_raised(s, done);
+                    tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32,
+                                     ((b & 7) << 8) | modrm);
+                    tcg_gen_st16_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
+                                     offsetof(CPUX86State, fpop));
+                    gen_set_label(tcg_ctx, done);
+                }
             }
         }
         break;

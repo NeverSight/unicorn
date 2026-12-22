@@ -1323,6 +1323,7 @@ static void do_fninit(CPUX86State *env)
     env->fpds = 0;
     env->fpip = 0;
     env->fpdp = 0;
+    env->fpop = 0;
     cpu_set_fpuc(env, 0x37f);
     env->fptags[0] = 1;
     env->fptags[1] = 1;
@@ -2295,6 +2296,19 @@ void helper_fxam_ST0(CPUX86State *env)
     }
 }
 
+/* FCS and FDS, which processors that deprecate them save as zero. */
+static uint16_t x87_code_selector(CPUX86State *env)
+{
+    return env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_ZERO_FCS_FDS
+               ? 0 : env->fpcs;
+}
+
+static uint16_t x87_data_selector(CPUX86State *env)
+{
+    return env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_ZERO_FCS_FDS
+               ? 0 : env->fpds;
+}
+
 static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
                       uintptr_t retaddr)
 {
@@ -2325,14 +2339,17 @@ static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
 
     if (data32) {
         /* 32 bit; the reserved upper halves of the control, status, tag
-         * and data selector words are stored as ones. */
+         * and data selector words are stored as ones, and the last opcode
+         * shares the code selector's doubleword. */
         cpu_stl_data_ra(env, ptr, 0xffff0000 | env->fpuc, retaddr);
         cpu_stl_data_ra(env, ptr + 4, 0xffff0000 | fpus, retaddr);
         cpu_stl_data_ra(env, ptr + 8, 0xffff0000 | fptag, retaddr);
         cpu_stl_data_ra(env, ptr + 12, env->fpip, retaddr); /* fpip */
-        cpu_stl_data_ra(env, ptr + 16, env->fpcs, retaddr); /* fpcs */
+        cpu_stl_data_ra(env, ptr + 16,
+                        x87_code_selector(env) | (env->fpop & 0x7ff) << 16,
+                        retaddr); /* fpcs and fop */
         cpu_stl_data_ra(env, ptr + 20, env->fpdp, retaddr); /* fpoo */
-        cpu_stl_data_ra(env, ptr + 24, 0xffff0000 | env->fpds,
+        cpu_stl_data_ra(env, ptr + 24, 0xffff0000 | x87_data_selector(env),
                         retaddr); /* fpos */
     } else {
         /* 16 bit */
@@ -2340,9 +2357,9 @@ static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
         cpu_stw_data_ra(env, ptr + 2, fpus, retaddr);
         cpu_stw_data_ra(env, ptr + 4, fptag, retaddr);
         cpu_stw_data_ra(env, ptr + 6, env->fpip, retaddr);
-        cpu_stw_data_ra(env, ptr + 8, env->fpcs, retaddr);
+        cpu_stw_data_ra(env, ptr + 8, x87_code_selector(env), retaddr);
         cpu_stw_data_ra(env, ptr + 10, env->fpdp, retaddr);
-        cpu_stw_data_ra(env, ptr + 12, env->fpds, retaddr);
+        cpu_stw_data_ra(env, ptr + 12, x87_data_selector(env), retaddr);
     }
 }
 
@@ -2378,6 +2395,8 @@ void helper_fstenv(CPUX86State *env, target_ulong ptr, int data32)
     check_state_area(env, ptr, 14 << data32, 2 << data32, true, false,
                      GETPC());
     do_fstenv(env, ptr, data32, GETPC());
+    /* Then it masks every exception, which clears ES and B. */
+    cpu_set_fpuc(env, env->fpuc | 0x3f);
 }
 
 /* Loads a status word: the error summary and busy bits are not stored
@@ -2415,7 +2434,7 @@ static void read_x87_environment(CPUX86State *env, target_ulong ptr,
     }
 }
 
-static void load_x87_environment(CPUX86State *env,
+static void load_x87_environment(CPUX86State *env, int data32,
                                  const X87Environment *image)
 {
     int i, fptag = image->field[2];
@@ -2426,9 +2445,13 @@ static void load_x87_environment(CPUX86State *env,
         env->fptags[i] = ((fptag & 3) == 3);
         fptag >>= 2;
     }
-    /* The pointers FNSTENV stored come back too. */
+    /* The pointers and the last opcode FNSTENV stored come back too; the
+     * 16-bit format has no opcode. */
     env->fpip = image->field[3];
     env->fpcs = image->field[4] & 0xffff;
+    if (data32) {
+        env->fpop = (image->field[4] >> 16) & 0x7ff;
+    }
     env->fpdp = image->field[5];
     env->fpds = image->field[6] & 0xffff;
 }
@@ -2439,7 +2462,7 @@ static void do_fldenv(CPUX86State *env, target_ulong ptr, int data32,
     X87Environment image;
 
     read_x87_environment(env, ptr, data32, &image, retaddr);
-    load_x87_environment(env, &image);
+    load_x87_environment(env, data32, &image);
 }
 
 void helper_fldenv(CPUX86State *env, target_ulong ptr, int data32)
@@ -2481,7 +2504,7 @@ void helper_frstor(CPUX86State *env, target_ulong ptr, int data32)
     for (i = 0; i < 8; i++) {
         regs[i] = helper_fldt(env, ptr + (14 << data32) + 10 * i, GETPC());
     }
-    load_x87_environment(env, &image);
+    load_x87_environment(env, data32, &image);
     for (i = 0; i < 8; i++) {
         ST(i) = regs[i];
     }
@@ -2505,11 +2528,9 @@ static void do_xsave_fpu(CPUX86State *env, target_ulong ptr, uintptr_t ra)
     cpu_stw_data_ra(env, ptr + XO(legacy.ftw), fptag ^ 0xff, ra);
     cpu_stw_data_ra(env, ptr + XO(legacy.fpop), env->fpop, ra);
 
-    /* In 32-bit mode this is eip, sel, dp, sel.
-       In 64-bit mode this is rip, rdp.
-       But in either case we don't write actual data, just zeros.  */
+    /* The last instruction and data pointers, in their 64-bit form. */
     cpu_stq_data_ra(env, ptr + XO(legacy.fpip), env->fpip, ra); /* eip+sel; rip */
-    cpu_stq_data_ra(env, ptr + XO(legacy.fpdp), 0, ra); /* edp+sel; rdp */
+    cpu_stq_data_ra(env, ptr + XO(legacy.fpdp), env->fpdp, ra); /* edp+sel; rdp */
 
     addr = ptr + XO(legacy.fpregs);
     for (i = 0; i < 8; i++) {
@@ -2846,6 +2867,11 @@ static void do_xrstor_fpu(CPUX86State *env, target_ulong ptr, uintptr_t ra)
     fpuc = cpu_lduw_data_ra(env, ptr + XO(legacy.fcw), ra);
     fpus = cpu_lduw_data_ra(env, ptr + XO(legacy.fsw), ra);
     fptag = cpu_lduw_data_ra(env, ptr + XO(legacy.ftw), ra);
+    /* The last opcode and the instruction and data pointers come back,
+     * as FXSAVE and XSAVE stored them. */
+    env->fpop = cpu_lduw_data_ra(env, ptr + XO(legacy.fpop), ra) & 0x7ff;
+    env->fpip = cpu_ldq_data_ra(env, ptr + XO(legacy.fpip), ra);
+    env->fpdp = cpu_ldq_data_ra(env, ptr + XO(legacy.fpdp), ra);
     cpu_set_fpuc(env, loaded_fpuc(fpuc));
     cpu_set_fpus(env, fpus);
     fptag ^= 0xff;

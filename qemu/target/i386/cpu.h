@@ -778,6 +778,8 @@ typedef uint64_t FeatureWordArray[FEATURE_WORDS];
 /* Intel Advanced Vector Extensions 2 */
 #define CPUID_7_0_EBX_AVX2              (1U << 5)
 /* Supervisor-mode Execution Prevention */
+/* The x87 data pointer changes only on an unmasked x87 exception */
+#define CPUID_7_0_EBX_FDP_EXCPTN_ONLY   (1U << 6)
 #define CPUID_7_0_EBX_SMEP              (1U << 7)
 /* 2nd Group of Advanced Bit Manipulation Extensions */
 #define CPUID_7_0_EBX_BMI2              (1U << 8)
@@ -788,6 +790,8 @@ typedef uint64_t FeatureWordArray[FEATURE_WORDS];
 /* Restricted Transactional Memory */
 #define CPUID_7_0_EBX_RTM               (1U << 11)
 /* Memory Protection Extension */
+/* FCS and FDS are deprecated: the processor saves them as zero */
+#define CPUID_7_0_EBX_ZERO_FCS_FDS      (1U << 13)
 #define CPUID_7_0_EBX_MPX               (1U << 14)
 /* AVX-512 Foundation */
 #define CPUID_7_0_EBX_AVX512F           (1U << 16)

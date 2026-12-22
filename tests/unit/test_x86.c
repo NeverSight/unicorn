@@ -10075,8 +10075,9 @@ static void test_x86_x87_fnstenv_callback(uc_engine *uc, uint64_t address,
 
         OK(uc_reg_read(uc, UC_X86_REG_EAX, &r_eax));
         OK(uc_mem_read(uc, r_eax, fnstenv, sizeof(fnstenv)));
-        // Don't update FCS:FIP for fnop.
-        TEST_CHECK(fnstenv[3] == 0);
+        // FNOP is not a control instruction: like the processor, it
+        // records FIP.
+        TEST_CHECK(LEINT32(fnstenv[3]) == code_start);
     }
 }
 
