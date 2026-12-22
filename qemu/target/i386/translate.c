@@ -6140,6 +6140,41 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             return;
         }
     }
+    /* Legacy MOVDIRI, NP 0F 38 F9, and MOVDIR64B, 66 0F 38 F8, which take
+     * a memory operand. */
+    if (b == 0x38 && (b1 == 0 || b1 == 1) && !(s->prefix & PREFIX_VEX) &&
+        translator_ldub(env->uc->tcg_ctx, env, s->pc) == (b1 ? 0xf8 : 0xf9)) {
+        const bool line = b1 == 1;
+        TCGv destination;
+
+        (void)x86_ldub_code(env, s);
+        if ((s->prefix & PREFIX_LOCK) ||
+            !(s->cpuid_7_0_ecx_features &
+              (line ? CPUID_7_0_ECX_MOVDIR64B : CPUID_7_0_ECX_MOVDIRI))) {
+            goto illegal_op;
+        }
+        modrm = x86_ldub_code(env, s);
+        if ((modrm & 0xc0) == 0xc0) {
+            goto illegal_op;
+        }
+        reg = ((modrm >> 3) & 7) | rex_r;
+        if (!line) {
+            gen_lea_modrm(env, s, modrm);
+            gen_op_mov_v_reg(s, s->dflag, s->T0, reg);
+            gen_op_st_v(s, s->dflag, s->T0, s->A0);
+            return;
+        }
+        /* The destination is ES:reg at the address size, which no segment
+         * prefix overrides. */
+        destination = tcg_temp_new(tcg_ctx);
+        gen_lea_v_seg(s, s->aflag, tcg_ctx->cpu_regs[reg], R_ES, -1);
+        tcg_gen_mov_tl(tcg_ctx, destination, s->A0);
+        gen_lea_modrm(env, s, modrm);
+        gen_helper_movdir64b(tcg_ctx, tcg_ctx->cpu_env, s->A0, destination,
+                             tcg_const_tl(tcg_ctx, pc_start - s->cs_base));
+        tcg_temp_free(tcg_ctx, destination);
+        return;
+    }
     if (b == 0x38 && (b1 == 2 || b1 == 3) &&
         !(s->prefix & PREFIX_VEX) &&
         translator_ldub(env->uc->tcg_ctx, env, s->pc) == 0xf8) {

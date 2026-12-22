@@ -4878,18 +4878,13 @@ void helper_apx_enqueue(CPUX86State *env, target_ulong source_address,
     CC_OP = CC_OP_EFLAGS;
 }
 
-void helper_apx_movdir64b(CPUX86State *env, target_ulong source_address,
-                          uint32_t desc, target_ulong fault_eip)
+/* MOVDIR64B from the 64 bytes at SOURCE_ADDRESS to the linear address
+ * DESTINATION. */
+static void x86_movdir64b(CPUX86State *env, target_ulong source_address,
+                          uint64_t destination, target_ulong fault_eip,
+                          uintptr_t ra)
 {
-    const unsigned int destination_reg =
-        (desc >> APX_MOVDIR64B_DST_SHIFT) & APX_MOVDIR64B_REG_MASK;
-    const uintptr_t ra = GETPC();
-    uint64_t destination = apx_pair_get_gpr(env, destination_reg);
     uint64_t source[8];
-
-    if (desc & APX_MOVDIR64B_ADDRESS32) {
-        destination = (uint32_t)destination;
-    }
 
     /* The complete ordinary-memory source read precedes every destination
      * check.  This also snapshots overlapping source and destination ranges. */
@@ -4923,6 +4918,27 @@ void helper_apx_movdir64b(CPUX86State *env, target_ulong source_address,
             cpu_loop_exit(env_cpu(env));
         }
     }
+}
+
+void helper_apx_movdir64b(CPUX86State *env, target_ulong source_address,
+                          uint32_t desc, target_ulong fault_eip)
+{
+    const unsigned int destination_reg =
+        (desc >> APX_MOVDIR64B_DST_SHIFT) & APX_MOVDIR64B_REG_MASK;
+    uint64_t destination = apx_pair_get_gpr(env, destination_reg);
+
+    if (desc & APX_MOVDIR64B_ADDRESS32) {
+        destination = (uint32_t)destination;
+    }
+    x86_movdir64b(env, source_address, destination, fault_eip, GETPC());
+}
+
+/* The legacy form, whose destination the translator has formed from ES
+ * and the register. */
+void helper_movdir64b(CPUX86State *env, target_ulong source_address,
+                      target_ulong destination, target_ulong fault_eip)
+{
+    x86_movdir64b(env, source_address, destination, fault_eip, GETPC());
 }
 
 static uint32_t apx_cmpcc_sub_flags(uint64_t old_value,
