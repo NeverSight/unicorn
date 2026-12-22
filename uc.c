@@ -2256,12 +2256,31 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         return UC_ERR_HOOK;
     }
 
-    /* Blocks reach their observers through the translator, the x86 budget
-     * helper and scalar steps. Until each of them reports an instruction
-     * count, refuse UC_HOOK_BLOCK_ICOUNT instead of delivering sizes. */
-    if (type & UC_HOOK_BLOCK_ICOUNT) {
+    /* A block is reported to UC_HOOK_BLOCK, with its size, or to
+     * UC_HOOK_BLOCK_ICOUNT, with its instruction count. One handle cannot
+     * take both kinds, and their ranges cannot overlap. */
+    int block_type = type & (UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT);
+    if (block_type == (UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT)) {
         restore_jit_state(uc);
         return UC_ERR_HOOK;
+    }
+    if (block_type != 0) {
+        int opposite_idx = block_type == UC_HOOK_BLOCK
+                               ? UC_HOOK_BLOCK_ICOUNT_IDX
+                               : UC_HOOK_BLOCK_IDX;
+        for (struct list_item *c = uc->hook[opposite_idx].head; c;
+             c = c->next) {
+            struct hook *other = c->data;
+            if (other->to_delete) {
+                continue;
+            }
+            bool overlaps = begin > end || other->begin > other->end ||
+                            (begin <= other->end && other->begin <= end);
+            if (overlaps) {
+                restore_jit_state(uc);
+                return UC_ERR_HOOK_EXIST;
+            }
+        }
     }
 
     struct hook *hook = calloc(1, sizeof(struct hook));
@@ -2381,7 +2400,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     } else {
         refresh_memory_hooks(uc, type);
         /* The internal x86 instruction counter has a dedicated TB key. */
-        if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK)) &&
+        if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT)) &&
             !(uc->hook_insert && uc->arch == UC_ARCH_X86)) {
             uc->invalidate_trace(uc, hook);
         }
@@ -2414,7 +2433,8 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
             }
             if (!removed && hh != uc->count_hook &&
                 (hook->type &
-                 (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_TCG_OPCODE))) {
+                 (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT |
+                  UC_HOOK_TCG_OPCODE))) {
                 uc->invalidate_trace(uc, hook);
             }
             hook->to_delete = true;
@@ -2433,7 +2453,7 @@ UNICORN_EXPORT
 uc_err uc_hook_set_user_data(uc_engine *uc, uc_hook hh, void *user_data)
 {
     struct hook *hook = (struct hook *)hh;
-    if (hook->type & (UC_HOOK_BLOCK | UC_HOOK_CODE)) {
+    if (hook->type & (UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT | UC_HOOK_CODE)) {
         if (uc->nested_level) {
             return UC_ERR_ARG;
         }

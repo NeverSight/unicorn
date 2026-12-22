@@ -1309,6 +1309,7 @@ if(UNICORN_HAS_X86)
         test_write_after
         test_memory_observers
         test_prot_callbacks
+        test_x86_block_icount
         test_x86_loop_targets
         test_x86_branch_targets
         test_ctl_cache_arguments)

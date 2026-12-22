@@ -31,6 +31,21 @@
 #include "tcg/tcg-apple-jit.h"
 #include "uc_trace.h"
 
+/* Out of line so that block hooks keep their code: few runs count
+ * instructions per block. The count leaves out a halt at the run's end. */
+static QEMU_NOINLINE void x86_count_block_icount(CPUX86State *env,
+                                                 const TranslationBlock *tb)
+{
+    uc_engine *uc = env->uc;
+
+    env->eip = tb->pc - tb->cs_base;
+    uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, tb->pc,
+                      tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0));
+    if (cpu_loop_exit_requested(uc->cpu)) {
+        helper_x86_check_stop(env);
+    }
+}
+
 /* Called on every entry, including direct chains. A cached TB can exceed
  * the final allowance. Redispatch only that tail with an exact count key. */
 void helper_x86_count_block(CPUX86State *env, void *opaque)
@@ -48,6 +63,9 @@ void helper_x86_count_block(CPUX86State *env, void *opaque)
             if (cpu_loop_exit_requested(uc->cpu)) {
                 helper_x86_check_stop(env);
             }
+        }
+        if (unlikely(uc->hooks_count[UC_HOOK_BLOCK_ICOUNT_IDX])) {
+            x86_count_block_icount(env, tb);
         }
         uc->emu_counter += tb->icount;
         return;

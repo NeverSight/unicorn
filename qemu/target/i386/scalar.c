@@ -1222,6 +1222,22 @@ static void observed_stop(uc_engine *uc, CPUState *cpu)
     cpu->can_do_io = 1;
 }
 
+/* A step is a block of one instruction. Out of line so that block hooks
+ * keep their code. Returns false if an observer stopped the run. */
+static QEMU_NOINLINE bool observed_step_icount(uc_engine *uc, CPUState *cpu,
+                                               uint64_t pc, bool memory)
+{
+    uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, pc, 1);
+    if (cpu_loop_exit_requested(cpu)) {
+        if (memory) {
+            helper_x86_check_stop(cpu->env_ptr);
+        }
+        observed_stop(uc, cpu);
+        return false;
+    }
+    return true;
+}
+
 /* A memory operation can fault and needs the caller's exception target,
  * which also receives stop requests. Any other operation returns false
  * when an observer stops it. */
@@ -1256,6 +1272,10 @@ observed_take(uc_engine *uc, const X86ObservedStep *step, uint64_t pc,
             observed_stop(uc, cpu);
             return false;
         }
+    }
+    if (unlikely(uc->hooks_count[UC_HOOK_BLOCK_ICOUNT_IDX]) &&
+        !observed_step_icount(uc, cpu, pc, memory)) {
+        return false;
     }
     uc->emu_counter = 1;
     if (uc->hooks_count[UC_HOOK_CODE_IDX]) {

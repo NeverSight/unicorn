@@ -538,6 +538,7 @@ static inline bool uc_x86_trace_eligible(const uc_engine *uc)
            (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64) &&
            !uc->emu_count && !uc->count_hook && !uc->use_exits &&
            !uc->hooks_count[UC_HOOK_BLOCK_IDX] &&
+           !uc->hooks_count[UC_HOOK_BLOCK_ICOUNT_IDX] &&
            !uc->hooks_count[UC_HOOK_INSN_IDX] &&
            !uc->hooks_count[UC_HOOK_EDGE_GENERATED_IDX] &&
            !uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] &&
