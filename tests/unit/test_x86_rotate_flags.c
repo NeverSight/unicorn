@@ -64,6 +64,54 @@ static void test_x86_rotate_through_carry_flags(void)
     }
 }
 
+/* SHRD of 64 bits by more than one bit, E-core results: OF compares the
+ * result's sign with that of the value one step before, whose top bits
+ * came from the source, as the engine does for 16 and 32 bits. */
+typedef struct {
+    uint8_t code[5];
+    uint8_t length;
+    uint64_t rax, rdx, count, flags, expect_rax, expect_flags;
+} double_shift_case;
+
+static const double_shift_case double_shifts[] = {
+    /* shrd rax, rdx, cl */
+    {{0x48, 0x0f, 0xad, 0xd0}, 4, 0xdab2a6bc352c3271, 0x08dd707c0134fced, 2,
+     0x800, 0x76aca9af0d4b0c9c, 0x804},
+    {{0x48, 0x0f, 0xad, 0xd0}, 4, 0xba2852886471348a, 0x59129788a2aefe4b, 2,
+     0x085, 0xee8a14a2191c4d22, 0x085},
+    /* shrd rax, rdx, 2 */
+    {{0x48, 0x0f, 0xac, 0xd0, 0x02}, 5, 0x5383d0e01e7e4c36, 0xffe2ab2185116f99,
+     0, 0x054, 0x54e0f438079f930d, 0x801},
+};
+
+static void test_x86_double_shift_flags(void)
+{
+    for (size_t i = 0; i < sizeof(double_shifts) / sizeof(double_shifts[0]);
+         i++) {
+        const double_shift_case *c = &double_shifts[i];
+        uc_engine *uc = NULL;
+        uint64_t rax = c->rax, rdx = c->rdx, rcx = c->count;
+        uint64_t flags = 0x202 | c->flags;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, c->code, c->length));
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+        OK(uc_reg_write(uc, UC_X86_REG_RDX, &rdx));
+        OK(uc_reg_write(uc, UC_X86_REG_RCX, &rcx));
+        OK(uc_reg_write(uc, UC_X86_REG_RFLAGS, &flags));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + c->length, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_RAX, &rax));
+        OK(uc_reg_read(uc, UC_X86_REG_RFLAGS, &flags));
+        OK(uc_close(uc));
+        TEST_CHECK(rax == c->expect_rax);
+        TEST_CHECK((flags & 0x8d5) == c->expect_flags);
+        TEST_MSG("case %u: rax %016llx flags %03llx", (unsigned)i,
+                 (unsigned long long)rax, (unsigned long long)(flags & 0x8d5));
+    }
+}
+
 TEST_LIST = {{"test_x86_rotate_through_carry_flags",
               test_x86_rotate_through_carry_flags},
+             {"test_x86_double_shift_flags", test_x86_double_shift_flags},
              {NULL, NULL}};

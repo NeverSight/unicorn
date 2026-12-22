@@ -2497,6 +2497,15 @@ static void gen_shiftd_rm_T1(DisasContext *s, MemOp ot, int op1,
         tcg_gen_movi_tl(tcg_ctx, s->tmp4, 0);
         tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, s->T1, count, s->tmp4,
                            s->tmp4, s->T1);
+        if (is_right) {
+            /* OF compares the result's sign with that of the value one
+             * step before, whose top bits came from the source: T1 one
+             * bit further left. The E-cores of an Intel Core i9-13900H
+             * compute it so, as this engine does for SHRD of 16 and 32
+             * bits; its P-cores differ. */
+            tcg_gen_shli_tl(tcg_ctx, s->tmp4, s->T1, 1);
+            tcg_gen_or_tl(tcg_ctx, s->tmp0, s->tmp0, s->tmp4);
+        }
         tcg_gen_or_tl(tcg_ctx, s->T0, s->T0, s->T1);
         break;
     }
