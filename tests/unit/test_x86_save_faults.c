@@ -467,6 +467,67 @@ static void OtherFaultAddresses(void)
     OK(uc_close(M.UC));
 }
 
+static bool map_on_fault(uc_engine *UC, uc_mem_type Type, uint64_t Address,
+                         int Size, int64_t Value, void *Data_)
+{
+    int *Calls = Data_;
+
+    ++*Calls;
+    return uc_mem_map(UC, Address & ~UINT64_C(0xfff), 0x1000,
+                      UC_PROT_READ | UC_PROT_WRITE) == UC_ERR_OK;
+}
+
+/* A hook that maps the missing page lets the whole area be saved or
+ * restored, and runs once. */
+static void LazyMapping(void)
+{
+    static const struct {
+        const char *Name;
+        uint8_t Bytes[3];
+        uint64_t Back;
+        int Type;
+    } Cases[] = {
+        {"fxsave", {0x0f, 0xae, 0x03}, 32, UC_HOOK_MEM_WRITE_UNMAPPED},
+        {"xsave", {0x0f, 0xae, 0x23}, 64, UC_HOOK_MEM_WRITE_UNMAPPED},
+        {"fxrstor", {0x0f, 0xae, 0x0b}, 32, UC_HOOK_MEM_READ_UNMAPPED},
+        {"fnstenv", {0xd9, 0x33, 0x90}, 12, UC_HOOK_MEM_WRITE_UNMAPPED},
+    };
+
+    for (size_t I = 0; I < sizeof(Cases) / sizeof(Cases[0]); I++) {
+        uc_engine *UC = NULL;
+        uc_hook Hook;
+        int Calls = 0;
+        uint64_t Rbx = Data + 0x1000 - Cases[I].Back, Rax = 7, Rdx = 0;
+        uint32_t Mxcsr = 0x1f80, Word = 0;
+        uint8_t Image[512];
+
+        TEST_CASE(Cases[I].Name);
+        memset(Image, 0, sizeof(Image));
+        memcpy(Image + 24, &Mxcsr, sizeof(Mxcsr));
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
+        OK(uc_mem_map(UC, Code, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(UC, Data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(UC, Code, Cases[I].Bytes, sizeof(Cases[I].Bytes)));
+        OK(uc_mem_write(UC, Rbx, Image, Cases[I].Back));
+        OK(uc_reg_write(UC, UC_X86_REG_RBX, &Rbx));
+        OK(uc_reg_write(UC, UC_X86_REG_RAX, &Rax));
+        OK(uc_reg_write(UC, UC_X86_REG_RDX, &Rdx));
+        OK(uc_hook_add(UC, &Hook, Cases[I].Type, map_on_fault, &Calls, 1, 0));
+        OK(uc_emu_start(UC, Code, Code + sizeof(Cases[I].Bytes), 0, 0));
+        TEST_CHECK(Calls == 1);
+        TEST_MSG("hook calls %d", Calls);
+        if (Cases[I].Type == UC_HOOK_MEM_WRITE_UNMAPPED &&
+            Cases[I].Bytes[0] == 0x0f) {
+            /* FXSAVE and XSAVE wrote MXCSR, which lies before the page end,
+             * and the x87 registers that run past it. */
+            OK(uc_mem_read(UC, Rbx + 24, &Word, sizeof(Word)));
+            TEST_CHECK(Word == Mxcsr);
+        }
+        OK(uc_close(UC));
+    }
+    TEST_CASE(NULL);
+}
+
 TEST_LIST = {{"SaveAreasWriteNothing", SaveAreasWriteNothing},
              {"PushaOrder", PushaOrder},
              {"RestoresLoadNothing", RestoresLoadNothing},
@@ -477,4 +538,5 @@ TEST_LIST = {{"SaveAreasWriteNothing", SaveAreasWriteNothing},
              {"XrstorMxcsrAndHeader", XrstorMxcsrAndHeader},
              {"FaultAddresses", FaultAddresses},
              {"OtherFaultAddresses", OtherFaultAddresses},
+             {"LazyMapping", LazyMapping},
              {NULL, NULL}};
