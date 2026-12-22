@@ -85,6 +85,22 @@ typedef enum MemOp {
      */
     MO_STACK = 1 << 7,
 
+    /*
+     * MO_SPAN_* marks the first part of a wider operand that the target
+     * loads or stores in parts: the operand covers 1 << memop_span_bits()
+     * bytes from this part's address. The inline fast path of a backend
+     * that knows the marks checks that the whole operand stays on one page;
+     * the x86 slow path checks each page the operand reaches before this
+     * part is accessed, so a fault leaves memory unchanged and reports
+     * nothing to the memory hooks. A backend that ignores the marks makes
+     * the same accesses whenever every page is accessible.
+     */
+    MO_SPAN_SHIFT = 8,
+    MO_SPAN_MASK = 3 << MO_SPAN_SHIFT,
+    MO_SPAN_2 = 1 << MO_SPAN_SHIFT,
+    MO_SPAN_4 = 2 << MO_SPAN_SHIFT,
+    MO_SPAN_8 = 3 << MO_SPAN_SHIFT,
+
     /* Combinations of the above, for ease of use.  */
     MO_UB    = MO_8,
     MO_UW    = MO_16,
@@ -121,6 +137,13 @@ typedef enum MemOp {
 static inline unsigned memop_size(MemOp op)
 {
     return 1 << (op & MO_SIZE);
+}
+
+/* log2 of the bytes the operand of a memory operation covers: its size, or
+ * more for the first part of a wider operand (MO_SPAN_*). */
+static inline unsigned memop_span_bits(MemOp op)
+{
+    return (op & MO_SIZE) + ((op & MO_SPAN_MASK) >> MO_SPAN_SHIFT);
 }
 
 /* Size in bytes to MemOp.  */

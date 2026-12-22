@@ -3529,7 +3529,11 @@ static void gen_ld_parts_env_A0(DisasContext *s, int offset, int parts)
     for (q = 1; q < parts; q++) {
         value[q] = tcg_temp_new_i64(tcg_ctx);
     }
-    tcg_gen_qemu_ld_i64(tcg_ctx, value[0], s->A0, mem_index, MO_LEQ);
+    /* The first part carries the operand's width (MO_SPAN_*), so that a
+     * fault on the next page comes before any part is read: no read is
+     * reported to the hooks, or made of a device, for a load that faults. */
+    tcg_gen_qemu_ld_i64(tcg_ctx, value[0], s->A0, mem_index,
+                        MO_LEQ | (parts == 4 ? MO_SPAN_4 : MO_SPAN_2));
     for (q = 1; q < parts; q++) {
         tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, q * 8);
         tcg_gen_qemu_ld_i64(tcg_ctx, value[q], s->tmp0, mem_index, MO_LEQ);
@@ -3576,18 +3580,31 @@ static inline void gen_ldo_env_A0_legacy_sse(DisasContext *s, int offset)
     }
 }
 
-static inline void gen_sto_env_A0(DisasContext *s, int offset)
+/*
+ * Store an unaligned 16- or 32-byte operand in 8-byte parts. The first part
+ * carries the operand's width (MO_SPAN_*), so that a fault on the next page
+ * comes before any part is written, as the processor writes nothing of a
+ * store that faults.
+ */
+static inline void gen_sto_env_A0_span(DisasContext *s, int offset,
+                                       MemOp span)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_index = s->mem_index;
 
     tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(0)));
     gen_check_code_write(s);
-    tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, mem_index, MO_LEQ);
+    tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, mem_index,
+                        MO_LEQ | span);
     tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, 8);
     tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(1)));
     gen_check_code_write(s);
     tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
+}
+
+static inline void gen_sto_env_A0(DisasContext *s, int offset)
+{
+    gen_sto_env_A0_span(s, offset, MO_SPAN_2);
 }
 
 static inline void gen_sto_env_A0_aligned(DisasContext *s, int offset)
@@ -3671,7 +3688,7 @@ static inline void gen_sty_env_A0(DisasContext *s, int offset)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_index = s->mem_index;
 
-    gen_sto_env_A0(s, offset);
+    gen_sto_env_A0_span(s, offset, MO_SPAN_4);
     tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(2)));
     tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, 16);
     gen_check_code_write(s);
@@ -5056,7 +5073,8 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             } else {
                 gen_simd_exc_check(s);
                 gen_check_code_write(s);
-                tcg_gen_qemu_st_i64(tcg_ctx, lo, s->A0, s->mem_index, MO_LEQ);
+                tcg_gen_qemu_st_i64(tcg_ctx, lo, s->A0, s->mem_index,
+                                    MO_LEQ | MO_SPAN_2);
                 tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 8);
                 gen_check_code_write(s);
                 tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, s->mem_index,
@@ -22711,7 +22729,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     if (CODE64(s)) {
                         gen_check_code_write(s);
                         tcg_gen_qemu_st_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg], s->A0,
-                                            s->mem_index, MO_LEQ);
+                                            s->mem_index, MO_LEQ | MO_SPAN_2);
                         tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 8);
                         gen_check_code_write(s);
                         tcg_gen_qemu_st_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg], s->A0,
@@ -22719,7 +22737,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     } else {
                         gen_check_code_write(s);
                         tcg_gen_qemu_st_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg], s->A0,
-                                            s->mem_index, MO_LEUL);
+                                            s->mem_index, MO_LEUL | MO_SPAN_2);
                         tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 4);
                         gen_check_code_write(s);
                         tcg_gen_qemu_st_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg], s->A0,
