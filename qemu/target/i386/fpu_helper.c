@@ -1339,8 +1339,8 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
  *   and the product each truncated to 67 bits, which reproduces all of
  *   its results below 1/8 and 93% up to 1/4. From 1/4 it rounds
  *   correctly on 95%. Together: 99%, against 81% for correct rounding.
- * - FYL2XP1 of a denormal x is y times x * log2(e) truncated to 67 bits,
- *   with log2(e) rounded to 67 bits.
+ * - FYL2XP1 of x below 2^-65 in magnitude, denormal or not, is y times
+ *   x * log2(e) truncated to 67 bits, with log2(e) rounded to 67 bits.
  * - FPATAN takes the arctangent of the smaller operand over the larger,
  *   truncated to 67 bits, and offsets it by multiples of pi / 2 from pi
  *   rounded to 66 bits, as the argument reduction of FSIN, FCOS, FSINCOS
@@ -1600,8 +1600,8 @@ X87_UNDOABLE_HELPER(fyl2xp1)
         const uint64_t limit = 0x95f619980c4336f7ULL;
         int e = x.high & 0x7fff;
 
-        if (e == 0) {
-            /* log2(e) rounded to 67 bits */
+        if (e < 0x3fff - 65) {
+            /* below 2^-65, and denormal: log2(e) rounded to 67 bits */
             X87Wide log2e = { 0xb8aa3b295c17f0bbULL, 0xc000000000000000ULL, 0,
                               false };
 
