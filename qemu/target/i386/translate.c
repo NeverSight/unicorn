@@ -18389,6 +18389,139 @@ static bool lock_prefix_allowed(CPUX86State *env, DisasContext *s, int b)
     return true;
 }
 
+/*
+ * The vector registers a VEX-encoded instruction writes, for the rule that
+ * it clears bits MAXVL-1:256 of them when AVX-512 is enabled, as it clears
+ * bits 255:128 in its 128-bit form. DEST gets up to two registers, -1 for
+ * none, or 16 for all of XMM0-15. The bytes have been read already.
+ */
+static void vex_vector_destinations(CPUX86State *env, DisasContext *s,
+                                    target_ulong pc_start, int dest[2])
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    target_ulong pc = pc_start;
+    int b0, b1, b2, map, pp, opcode, modrm, mod, reg, rm, vvvv;
+
+    dest[0] = dest[1] = -1;
+    for (;;) {
+        b0 = translator_ldub(tcg_ctx, env, pc++);
+        if (b0 == 0x2e || b0 == 0x36 || b0 == 0x3e || b0 == 0x26 ||
+            b0 == 0x64 || b0 == 0x65 || b0 == 0x67) {
+            continue;
+        }
+        break;
+    }
+    if (b0 != 0xc4 && b0 != 0xc5) {
+        return;
+    }
+    b1 = translator_ldub(tcg_ctx, env, pc++);
+    if (b0 == 0xc5) {
+        /* RvvvvLpp: R as in the three-byte form, map 1. */
+        map = 1;
+        b2 = b1;
+        b1 = (b1 & 0x80) | 0x60 | 1;
+    } else {
+        map = b1 & 0x1f;
+        b2 = translator_ldub(tcg_ctx, env, pc++);
+    }
+    pp = b2 & 3;
+    vvvv = (~b2 >> 3) & 0xf;
+    opcode = translator_ldub(tcg_ctx, env, pc++);
+    if (map == 1 && opcode == 0x77) {
+        dest[0] = 16; /* VZEROUPPER, VZEROALL */
+        return;
+    }
+    modrm = translator_ldub(tcg_ctx, env, pc);
+    mod = (modrm >> 6) & 3;
+    reg = ((modrm >> 3) & 7) | ((~b1 >> 4) & 8);
+    rm = (modrm & 7) | (CODE64(s) ? (~b1 >> 2) & 8 : 0);
+    dest[0] = reg;
+    switch (map) {
+    case 1:
+        switch (opcode) {
+        case 0x11: case 0x29: case 0x7f: case 0xd6:
+            /* Stores: to a register only in their register form. */
+            dest[0] = mod == 3 ? rm : -1;
+            break;
+        case 0x13: case 0x17: case 0x2b: case 0xe7:
+        case 0x2c: case 0x2d: case 0x2e: case 0x2f: case 0x50:
+        case 0xae: case 0xc5: case 0xd7: case 0xf7:
+            /* Memory, flags or a general register. */
+            dest[0] = -1;
+            break;
+        case 0x41: case 0x42: case 0x44: case 0x45: case 0x46: case 0x47:
+        case 0x4a: case 0x4b: case 0x90: case 0x91: case 0x92: case 0x93:
+        case 0x98: case 0x99:
+            /* The AVX-512 mask instructions write mask registers, a
+             * general register, memory or flags. */
+            dest[0] = -1;
+            break;
+        case 0x7e:
+            /* 66: VMOVD/VMOVQ to r/m; F3: VMOVQ to a register. */
+            if (pp != 2) {
+                dest[0] = -1;
+            }
+            break;
+        case 0x71: case 0x72: case 0x73:
+            dest[0] = vvvv; /* shifts by an immediate */
+            break;
+        }
+        break;
+    case 2:
+        switch (opcode) {
+        case 0x0e: case 0x0f: case 0x17: case 0x2e: case 0x2f: case 0x8e:
+        case 0xf0: case 0xf1: case 0xf2: case 0xf3: case 0xf5: case 0xf6:
+        case 0xf7:
+            /* Tests, masked stores, and the general-register forms. */
+            dest[0] = -1;
+            break;
+        case 0x49: case 0x4a: case 0x4b: case 0x5c: case 0x5d: case 0x5e:
+        case 0x5f: case 0x6b: case 0x6c: case 0x6d: case 0x6e: case 0x6f:
+        case 0xe0: case 0xe1: case 0xe2: case 0xe3: case 0xe4: case 0xe5:
+        case 0xe6: case 0xe7: case 0xe8: case 0xe9: case 0xea: case 0xeb:
+        case 0xec: case 0xed: case 0xee: case 0xef:
+            /* AMX writes tiles and its configuration; CMPccXADD memory
+             * and a general register. */
+            dest[0] = -1;
+            break;
+        case 0x90: case 0x91: case 0x92: case 0x93:
+            dest[1] = vvvv; /* gathers clear their mask too */
+            break;
+        }
+        break;
+    case 3:
+        switch (opcode) {
+        case 0x14: case 0x15: case 0x16: case 0x17: case 0x61: case 0x63:
+        case 0xf0:
+        case 0x30: case 0x31: case 0x32: case 0x33: /* mask shifts */
+            dest[0] = -1;
+            break;
+        case 0x19: case 0x1d: case 0x39:
+            dest[0] = mod == 3 ? rm : -1;
+            break;
+        case 0x60: case 0x62:
+            dest[0] = 0; /* VPCMPESTRM and VPCMPISTRM write XMM0 */
+            break;
+        }
+        break;
+    default:
+        dest[0] = -1;
+        break;
+    }
+}
+
+static void gen_clear_zmm_hi256(DisasContext *s, int reg)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    int off = offsetof(CPUX86State, xmm_regs[reg]);
+
+    tcg_gen_movi_i64(tcg_ctx, s->tmp1_i64, 0);
+    for (int q = 4; q < 8; q++) {
+        tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
+                       off + offsetof(ZMMReg, ZMM_Q(q)));
+    }
+}
+
 static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -23080,6 +23213,21 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tcg_op = QTAILQ_FIRST(&tcg_ctx->ops);
         }
         tcg_op->args[1] = s->pc - pc_start;
+    }
+
+    if ((s->prefix & PREFIX_VEX) && x86_avx512_enabled(s)) {
+        int dest[2];
+
+        vex_vector_destinations(env, s, pc_start, dest);
+        for (int i = 0; i < 2; i++) {
+            if (dest[i] == 16) {
+                for (int r = 0; r < 16; r++) {
+                    gen_clear_zmm_hi256(s, r);
+                }
+            } else if (dest[i] >= 0) {
+                gen_clear_zmm_hi256(s, dest[i]);
+            }
+        }
     }
 
     return s->pc;
