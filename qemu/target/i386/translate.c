@@ -600,6 +600,19 @@ static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
     tcg_gen_qemu_ld_tl(tcg_ctx, t0, a0, s->mem_index, idx | MO_LE);
 }
 
+/* Before an SSE or AVX instruction stores its result to memory: while
+ * MXCSR unmasks an exception, one the instruction raised stops it first.
+ * When the store would also fault, the P-cores of the processor these
+ * results come from raise #XM, as here, and its E-cores #PF. */
+static void gen_simd_exc_check(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (s->flags & HF_SIMD_EXC_MASK) {
+        gen_helper_simd_exc_end(tcg_ctx, tcg_ctx->cpu_env);
+    }
+}
+
 /* Raises #GP(0) when the instruction is about to store through an address
  * gen_lea_v_seg formed with a CS override outside 64-bit mode. Each store,
  * atomic access and storing helper checks before it writes. */
@@ -4847,6 +4860,7 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                                    offsetof(ZMMReg, ZMM_Q(1)));
                 gen_clear_ymmh(s, rm);
             } else {
+                gen_simd_exc_check(s);
                 gen_check_code_write(s);
                 tcg_gen_qemu_st_i64(tcg_ctx, lo, s->A0, s->mem_index, MO_LEQ);
                 tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 8);
@@ -8340,6 +8354,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                                                     xmm_regs[rm].ZMM_Q(1)));
                             gen_clear_ymmh(s, rm);
                         } else {
+                            gen_simd_exc_check(s);
                             gen_check_code_write(s);
                             tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0,
                                                 s->mem_index, MO_LEQ);
@@ -8700,6 +8715,38 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     }
     if (mmx_write_reg >= 0)
         gen_mmx_set_x87_exp(s, mmx_write_reg);
+}
+
+/*
+ * While MXCSR unmasks an exception, an SSE or AVX instruction that raises
+ * it must change nothing. The helpers around it save the registers its
+ * ModRM byte names, which hold its destination, and undo the instruction
+ * if needed; otherwise it runs as it is.
+ */
+static void gen_sse_checked(CPUX86State *env, DisasContext *s, int b,
+                            target_ulong pc_start, int rex_r)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i32 reg, rm;
+    int modrm;
+
+    /* EMMS, VZEROUPPER and VZEROALL raise no SIMD exception and have no
+     * ModRM byte to read. */
+    if (!(s->flags & HF_SIMD_EXC_MASK) || b == 0x177) {
+        gen_sse(env, s, b, pc_start, rex_r);
+        return;
+    }
+    /* Three-byte opcodes, and VEX maps 2 and 3, put their last opcode
+     * byte before ModRM. */
+    modrm = translator_ldub(tcg_ctx, env,
+                            s->pc + ((b & 0xff) == 0x38 || (b & 0xff) == 0x3a));
+    reg = tcg_const_i32(tcg_ctx, ((modrm >> 3) & 7) | rex_r);
+    rm = tcg_const_i32(tcg_ctx, (modrm & 7) | REX_B(s));
+    gen_helper_simd_exc_begin(tcg_ctx, tcg_ctx->cpu_env, reg, rm);
+    tcg_temp_free_i32(tcg_ctx, reg);
+    tcg_temp_free_i32(tcg_ctx, rm);
+    gen_sse(env, s, b, pc_start, rex_r);
+    gen_helper_simd_exc_end(tcg_ctx, tcg_ctx->cpu_env);
 }
 
 typedef enum VEXOpmaskDecodeResult {
@@ -22412,6 +22459,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
             gen_lea_modrm(env, s, modrm);
             gen_helper_fxrstor(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+            /* MXCSR's exception masks change how SSE translates: look the
+             * next block up again. */
+            gen_jmp_im(s, s->pc - s->cs_base);
+            gen_jr(s, s->tmp0);
             break;
 
         CASE_MODRM_MEM_OP(2): /* ldmxcsr */
@@ -22426,6 +22477,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_lea_modrm(env, s, modrm);
             tcg_gen_qemu_ld_i32(tcg_ctx, s->tmp2_i32, s->A0, s->mem_index, MO_LEUL);
             gen_helper_ldmxcsr(tcg_ctx, tcg_ctx->cpu_env, s->tmp2_i32);
+            /* MXCSR's exception masks change how SSE translates: look the
+             * next block up again. */
+            gen_jmp_im(s, s->pc - s->cs_base);
+            gen_jr(s, s->tmp0);
             break;
 
         CASE_MODRM_MEM_OP(3): /* stmxcsr */
@@ -22729,16 +22784,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     case 0x1c5:
     case 0x1c6:
     // case 0x1d0 ... 0x1fe:
-        gen_sse(env, s, b, pc_start, rex_r);
+        gen_sse_checked(env, s, b, pc_start, rex_r);
         break;
     default:
         if (b >= 0x150 && b <= 0x179) {
-            gen_sse(env, s, b, pc_start, rex_r);
+            gen_sse_checked(env, s, b, pc_start, rex_r);
             break;
         }
 
         if (b >= 0x1d0 && b <= 0x1fe) {
-            gen_sse(env, s, b, pc_start, rex_r);
+            gen_sse_checked(env, s, b, pc_start, rex_r);
             break;
         }
 

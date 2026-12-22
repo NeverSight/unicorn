@@ -3175,6 +3175,8 @@ void helper_xsetbv(CPUX86State *env, uint32_t ecx, uint64_t mask)
 /* XXX: optimize by storing fptt and fptags in the static cpu state */
 
 #define SSE_DAZ             0x0040
+#define SSE_OM              0x0400
+#define SSE_UM              0x0800
 #define SSE_RC_MASK         0x6000
 #define SSE_RC_NEAR         0x0000
 #define SSE_RC_DOWN         0x2000
@@ -3220,24 +3222,114 @@ void update_mxcsr_status(CPUX86State *env)
     /* set flush to zero */
     set_flush_to_zero((mxcsr & SSE_FZ) ? 1 : 0, &env->sse_status);
     set_flush_after_rounding(true, &env->sse_status);
+    set_x86_unmasked(((mxcsr & SSE_OM) ? 0 : float_flag_overflow) |
+                         ((mxcsr & SSE_UM) ? 0 : float_flag_underflow),
+                     &env->sse_status);
+
+    /* With an exception unmasked, translated SSE and AVX instructions check
+     * for it. */
+    if (((mxcsr >> 7) & 0x3f) != 0x3f) {
+        env->hflags |= HF_SIMD_EXC_MASK;
+    } else {
+        env->hflags &= ~HF_SIMD_EXC_MASK;
+    }
+}
+
+/* The MXCSR flags SoftFloat's SSE flags stand for. */
+static uint32_t sse_mxcsr_flags(CPUX86State *env, int flags)
+{
+    return ((flags & float_flag_invalid) ? FPUS_IE : 0) |
+           ((flags & float_flag_input_denormal) && !(env->mxcsr & SSE_DAZ)
+                ? FPUS_DE
+                : 0) |
+           ((flags & float_flag_divbyzero) ? FPUS_ZE : 0) |
+           ((flags & float_flag_overflow) ? FPUS_OE : 0) |
+           ((flags & float_flag_underflow) ? FPUS_UE : 0) |
+           ((flags & float_flag_inexact) ? FPUS_PE : 0) |
+           ((flags & float_flag_output_denormal) ? (FPUS_UE | FPUS_PE) : 0);
+}
+
+/* Whether the current instruction raised an exception that MXCSR leaves
+ * unmasked; SoftFloat's flags hold only its own while one is unmasked. */
+static inline bool sse_unmasked_raised(CPUX86State *env)
+{
+    return (env->hflags & HF_SIMD_EXC_MASK) &&
+           (sse_mxcsr_flags(env, get_float_exception_flags(&env->sse_status)) &
+            ~(env->mxcsr >> 7) & 0x3f);
 }
 
 void update_mxcsr_from_sse_status(CPUX86State *env)
 {
-    int flags = get_float_exception_flags(&env->sse_status);
+    env->mxcsr |=
+        sse_mxcsr_flags(env, get_float_exception_flags(&env->sse_status));
+}
 
-    env->mxcsr |= ((flags & float_flag_invalid) ? FPUS_IE : 0) |
-                  ((flags & float_flag_input_denormal) &&
-                           !(env->mxcsr & SSE_DAZ)
-                       ? FPUS_DE
-                       : 0) |
-                  ((flags & float_flag_divbyzero) ? FPUS_ZE : 0) |
-                  ((flags & float_flag_overflow) ? FPUS_OE : 0) |
-                  ((flags & float_flag_underflow) ? FPUS_UE : 0) |
-                  ((flags & float_flag_inexact) ? FPUS_PE : 0) |
-                  ((flags & float_flag_output_denormal)
-                       ? (FPUS_UE | FPUS_PE)
-                       : 0);
+/*
+ * Records in MXCSR the exceptions, given as MXCSR flags, that an SSE, AVX
+ * or AVX-512 instruction raised, keeping the flags SoftFloat holds, and
+ * delivers one MXCSR leaves unmasked; the instruction has then written
+ * nothing. An unmasked IE, DE or ZE stops it before it computes, so it
+ * reports those of the three that any element raised. Otherwise every
+ * element is computed and all their flags are reported.
+ */
+void x86_raise_simd_exceptions(CPUX86State *env, uint32_t raised,
+                               uintptr_t ra)
+{
+    const uint32_t unmasked = raised & ~(env->mxcsr >> 7) & 0x3f;
+    const uint32_t before = FPUS_IE | FPUS_DE | FPUS_ZE;
+
+    if (unmasked & before) {
+        raised &= before;
+    }
+    update_mxcsr_from_sse_status(env);
+    cpu_set_mxcsr(env, env->mxcsr | raised);
+    if (unmasked) {
+        if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
+            raise_exception_ra(env, EXCP06_ILLOP, ra);
+        }
+        raise_exception_ra(env, EXCP13_XM, ra);
+    }
+}
+
+/*
+ * Around an SSE or AVX instruction while MXCSR unmasks an exception. When
+ * the instruction raises an exception that is unmasked, the processor
+ * writes no destination and sets only the flags described below before
+ * #XM. The begin helper saves what the instruction may write and moves
+ * SoftFloat's flags into MXCSR, so that they then hold only this
+ * instruction's own and none is lost if it faults.
+ */
+void helper_simd_exc_begin(CPUX86State *env, uint32_t reg, uint32_t rm)
+{
+    env->simd_undo.index[0] = reg;
+    env->simd_undo.index[1] = rm;
+    env->simd_undo.xmm[0] = env->xmm_regs[reg];
+    env->simd_undo.xmm[1] = env->xmm_regs[rm];
+    env->simd_undo.mmx = env->fpregs[reg & 7];
+    memcpy(env->simd_undo.regs, env->regs, sizeof(env->simd_undo.regs));
+    env->simd_undo.cc_src = env->cc_src;
+    update_mxcsr_from_sse_status(env);
+    set_float_exception_flags(0, &env->sse_status);
+}
+
+/* After the instruction computes, and before it stores to memory. The
+ * processor makes the x87-to-MMX transition of an MMX operand even when
+ * it raises #XM, so the x87 tags stay as they are. */
+void helper_simd_exc_end(CPUX86State *env)
+{
+    const int flags = get_float_exception_flags(&env->sse_status);
+    const uint32_t raised = sse_mxcsr_flags(env, flags);
+
+    if (likely(!(raised & ~(env->mxcsr >> 7) & 0x3f))) {
+        return;
+    }
+    env->xmm_regs[env->simd_undo.index[1]] = env->simd_undo.xmm[1];
+    env->xmm_regs[env->simd_undo.index[0]] = env->simd_undo.xmm[0];
+    env->fpregs[env->simd_undo.index[0] & 7] = env->simd_undo.mmx;
+    memcpy(env->regs, env->simd_undo.regs, sizeof(env->simd_undo.regs));
+    env->cc_src = env->simd_undo.cc_src;
+    set_float_exception_flags(0, &env->sse_status);
+    x86_raise_simd_exceptions(env, raised, GETPC());
 }
 
 void helper_update_mxcsr(CPUX86State *env)

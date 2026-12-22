@@ -772,7 +772,10 @@ static FloatParts round_canonical(FloatParts p, float_status *s,
                     frac = -1;
                 }
             } else if (unlikely(exp >= exp_max)) {
-                flags |= float_flag_overflow | float_flag_inexact;
+                flags |= float_flag_overflow;
+                if (!(s->x86_unmasked & float_flag_overflow)) {
+                    flags |= float_flag_inexact;
+                }
                 if (overflow_norm) {
                     exp = exp_max - 1;
                     frac = -1;
@@ -782,6 +785,7 @@ static FloatParts round_canonical(FloatParts p, float_status *s,
                 }
             }
         } else if (s->flush_to_zero &&
+                   !(s->x86_unmasked & float_flag_underflow) &&
                    !(s->flush_after_rounding && exp == 0 &&
                      ((frac + inc) & DECOMPOSED_OVERFLOW_BIT))) {
             flags |= float_flag_output_denormal;
@@ -792,6 +796,7 @@ static FloatParts round_canonical(FloatParts p, float_status *s,
                             == float_tininess_before_rounding)
                         || (exp < 0)
                         || !((frac + inc) & DECOMPOSED_OVERFLOW_BIT);
+            bool exact = !(frac & round_mask);
 
             shift64RightJamming(frac, 1 - exp, &frac);
             if (frac & round_mask) {
@@ -814,6 +819,10 @@ static FloatParts round_canonical(FloatParts p, float_status *s,
 
             if (is_tiny && (flags & float_flag_inexact)) {
                 flags |= float_flag_underflow;
+            }
+            if (is_tiny && (s->x86_unmasked & float_flag_underflow)) {
+                flags = (flags & ~float_flag_inexact) | float_flag_underflow |
+                        (exact ? 0 : float_flag_inexact);
             }
             if (exp == 0 && frac == 0) {
                 p.cls = float_class_zero;

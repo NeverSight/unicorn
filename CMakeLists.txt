@@ -1260,6 +1260,7 @@ if(UNICORN_HAS_X86)
         test_x86_repeated_strings
         test_x86_stack_fault
         test_x86_x87_unmasked
+        test_x86_simd_exceptions
         test_x86_decode_boundaries
         test_x86_enter
         test_x86_enter_faults

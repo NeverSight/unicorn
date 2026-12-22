@@ -189,6 +189,14 @@ typedef struct float_status {
      * kept. Without it, a result below the smallest normal before rounding
      * is flushed. */
     flag flush_after_rounding;
+    /* Exceptions x86 has unmasked, among float_flag_overflow and
+     * float_flag_underflow; then the processor delivers no result and
+     * reports the flags of an unbounded exponent. An overflow reports
+     * inexact only for the rounding of its significand. Every tiny result
+     * reports underflow, exact or not, with inexact for rounding to the
+     * format's precision rather than to a subnormal, and none is flushed
+     * to zero. */
+    uint8_t x86_unmasked;
     /* should denormalised inputs go to zero and set the input_denormal flag? */
     flag flush_inputs_to_zero;
     flag default_nan_mode;

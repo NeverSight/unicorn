@@ -2525,6 +2525,11 @@ void glue(helper_dpps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
             product[i] = FPU_MUL(32, d->ZMM_S(i), s->ZMM_S(i));
         }
     }
+    /* An exception a product raised that MXCSR leaves unmasked stops the
+     * instruction before the additions. */
+    if (sse_unmasked_raised(env)) {
+        return;
+    }
     /* Each element sums the products in its own order, which decides
      * the NaN that wins when several products are NaNs. The order is that
      * of the P-cores; the E-cores of the processor these results come
@@ -2550,6 +2555,9 @@ void glue(helper_dppd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
         if (mask & (1 << (i + 4))) {
             product[i] = FPU_MUL(64, d->ZMM_D(i), s->ZMM_D(i));
         }
+    }
+    if (sse_unmasked_raised(env)) {
+        return;
     }
     /* Each element adds its own product first. */
     sum0 = FPU_ADD(64, product[0], product[1]);

@@ -196,8 +196,10 @@ static void reg_reset(struct uc_struct *uc)
     case UC_MODE_64: {
         uint32_t cr4 = 0;
 
+        /* As an operating system that enables SSE does, deliver unmasked
+         * SIMD exceptions as #XM rather than #UD. */
         if (env->features[FEAT_1_ECX] & CPUID_EXT_XSAVE) {
-            cr4 |= CR4_OSFXSR_MASK | CR4_OSXSAVE_MASK;
+            cr4 |= CR4_OSFXSR_MASK | CR4_OSXMMEXCPT_MASK | CR4_OSXSAVE_MASK;
         }
         if (env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_FSGSBASE) {
             cr4 |= CR4_FSGSBASE_MASK;
