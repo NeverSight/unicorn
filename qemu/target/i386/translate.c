@@ -21815,7 +21815,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 #endif
         val = x86_ldub_code(env, s);
         gen_helper_aad(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, val));
-        set_cc_op(s, CC_OP_LOGICB);
+        set_cc_op(s, CC_OP_ADDB);
         break;
         /************************/
         /* misc */
