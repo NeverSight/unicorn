@@ -10108,6 +10108,32 @@ static void test_x86_x87_fnstenv(void)
     OK(uc_close(uc));
 }
 
+// The processor keeps bits 0-5 and 8-12 of a control word: reserved bit 6
+// reads as 1 and bits 7 and 13-15 as 0, however the word is set.
+static void test_x86_fpcw_reserved_bits(void)
+{
+    uc_engine *uc;
+    char code[] = "\xd9\x38"; // fnstcw [eax]
+    uint32_t base = code_start + 3 * code_len;
+    uint16_t fpcw = 0;
+    uint8_t stored[2];
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
+    OK(uc_mem_map(uc, base, code_len, UC_PROT_ALL));
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &base));
+    OK(uc_reg_write(uc, UC_X86_REG_FPCW, &fpcw));
+    OK(uc_reg_read(uc, UC_X86_REG_FPCW, &fpcw));
+    TEST_CHECK(fpcw == 0x0040);
+    fpcw = 0xffff;
+    OK(uc_reg_write(uc, UC_X86_REG_FPCW, &fpcw));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_mem_read(uc, base, stored, sizeof(stored)));
+    TEST_CHECK(stored[0] == 0x7f && stored[1] == 0x1f);
+    TEST_MSG("stored %02x%02x", stored[1], stored[0]);
+
+    OK(uc_close(uc));
+}
+
 typedef union X87Reg_t {
     uint64_t alignment;
     uint8_t bytes[10];
@@ -18937,6 +18963,7 @@ TEST_LIST = {
     {"test_x86_invalid_mem_read_stop_in_cb",
      test_x86_invalid_mem_read_stop_in_cb},
     {"test_x86_x87_fnstenv", test_x86_x87_fnstenv},
+    {"test_x86_fpcw_reserved_bits", test_x86_fpcw_reserved_bits},
     {"test_x86_fprem_large_exponent_partial",
      test_x86_fprem_large_exponent_partial},
     {"test_x86_fprem_d64_loop_converges", test_x86_fprem_d64_loop_converges},

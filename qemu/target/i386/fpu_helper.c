@@ -1285,18 +1285,11 @@ void update_fp_status(CPUX86State *env)
     set_floatx80_rounding_precision(rnd_type, &env->fp_status);
 }
 
-/* A control word loaded by the guest keeps bits 0-5 and 8-12; reserved
- * bit 6 reads as 1 and bits 7 and 13-15 as 0. */
-static uint16_t loaded_fpuc(uint16_t fpuc)
-{
-    return (fpuc & 0x1f3f) | 0x40;
-}
-
 /* Unmasking a flag already set in FSW sets ES and B; masking every set
  * flag clears them. */
 void helper_fldcw(CPUX86State *env, uint32_t val)
 {
-    cpu_set_fpuc(env, loaded_fpuc(val));
+    cpu_set_fpuc(env, val);
     env->fpus &= ~(FPUS_SE | FPUS_B);
     if (env->fpus & ~env->fpuc & 0x3f) {
         env->fpus |= FPUS_SE | FPUS_B;
@@ -2463,7 +2456,7 @@ static void load_x87_environment(CPUX86State *env, int data32,
 {
     int i, fptag = image->field[2];
 
-    cpu_set_fpuc(env, loaded_fpuc(image->field[0] & 0xffff));
+    cpu_set_fpuc(env, image->field[0] & 0xffff);
     cpu_set_fpus(env, image->field[1] & 0xffff);
     for (i = 0; i < 8; i++) {
         env->fptags[i] = ((fptag & 3) == 3);
@@ -2896,7 +2889,7 @@ static void do_xrstor_fpu(CPUX86State *env, target_ulong ptr, uintptr_t ra)
     env->fpop = cpu_lduw_data_ra(env, ptr + XO(legacy.fpop), ra) & 0x7ff;
     env->fpip = cpu_ldq_data_ra(env, ptr + XO(legacy.fpip), ra);
     env->fpdp = cpu_ldq_data_ra(env, ptr + XO(legacy.fpdp), ra);
-    cpu_set_fpuc(env, loaded_fpuc(fpuc));
+    cpu_set_fpuc(env, fpuc);
     cpu_set_fpus(env, fpus);
     fptag ^= 0xff;
     for (i = 0; i < 8; i++) {

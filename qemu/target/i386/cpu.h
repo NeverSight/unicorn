@@ -2965,8 +2965,12 @@ static inline void cpu_set_mxcsr(CPUX86State *env, uint32_t mxcsr)
     update_mxcsr_status(env);
 }
 
+/* The processor keeps bits 0-5 and 8-12 of a control word it loads:
+ * reserved bit 6 reads as 1 and bits 7 and 13-15 as 0. Every way to set
+ * the control word comes here, a register write through the API too. */
 static inline void cpu_set_fpuc(CPUX86State *env, uint16_t fpuc)
 {
+     fpuc = (fpuc & 0x1f3f) | 0x40;
      env->fpuc = fpuc;
      /* Only with an exception unmasked can one cancel an instruction:
       * translated code checks for that under HF_X87_EXC alone. */
