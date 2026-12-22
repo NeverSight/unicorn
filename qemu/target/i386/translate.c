@@ -600,6 +600,23 @@ static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
     tcg_gen_qemu_ld_tl(tcg_ctx, t0, a0, s->mem_index, idx | MO_LE);
 }
 
+/* Before a waiting x87 instruction, while the control word unmasks an
+ * exception: a pending one raises #MF here. */
+static void gen_x87_pending_check(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGLabel *clear = gen_new_label(tcg_ctx);
+    TCGv_i32 status = tcg_temp_new_i32(tcg_ctx);
+
+    tcg_gen_ld16u_i32(tcg_ctx, status, tcg_ctx->cpu_env,
+                      offsetof(CPUX86State, fpus));
+    tcg_gen_andi_i32(tcg_ctx, status, status, FPUS_SE);
+    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, status, 0, clear);
+    gen_helper_x87_pending(tcg_ctx, tcg_ctx->cpu_env);
+    gen_set_label(tcg_ctx, clear);
+    tcg_temp_free_i32(tcg_ctx, status);
+}
+
 /* Before an SSE or AVX instruction stores its result to memory: while
  * MXCSR unmasks an exception, one the instruction raised stops it first.
  * When the store would also fault, the P-cores of the processor these
@@ -19947,6 +19964,21 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 break;
             }
             if (s->flags & HF_X87_EXC_MASK) {
+                /* Every x87 instruction but FNSTENV, FNSTCW, FNSAVE, FNSTSW,
+                 * FNCLEX, FNINIT and the legacy no-ops waits for a pending
+                 * exception. */
+                const int next = translator_ldub(tcg_ctx, env, s->pc);
+                const int form = ((b & 7) << 3) | ((next >> 3) & 7);
+                const bool no_wait =
+                    next < 0xc0
+                        ? (form == 0x0e || form == 0x0f || form == 0x2e ||
+                           form == 0x2f)
+                        : ((b == 0xdb && next >= 0xe0 && next <= 0xe4) ||
+                           (b == 0xdf && next == 0xe0));
+
+                if (!no_wait) {
+                    gen_x87_pending_check(s);
+                }
                 /* No exception has cancelled this instruction yet. */
                 TCGv_i32 zero = tcg_const_i32(tcg_ctx, 0);
 

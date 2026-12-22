@@ -205,7 +205,9 @@ static void reg_reset(struct uc_struct *uc)
             cr4 |= CR4_FSGSBASE_MASK;
         }
 
-        cpu_x86_update_cr0(env, CR0_PE_MASK); // protected mode
+        /* Protected mode, with x87 errors reported as #MF as an operating
+         * system sets it. */
+        cpu_x86_update_cr0(env, CR0_PE_MASK | CR0_NE_MASK);
         cpu_x86_update_cr4(env, cr4);
         break;
     }
@@ -937,6 +939,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         uint16_t fpus = lduw_he_p(value);
         env->fpus = fpus & ~0x3800;
         env->fpstt = (fpus >> 11) & 0x7;
+        x86_update_x87_exceptions(env);
         return ret;
     }
     case UC_X86_REG_FPCW:

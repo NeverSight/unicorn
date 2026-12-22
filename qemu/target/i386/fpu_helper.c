@@ -41,18 +41,6 @@
 #define MANTD(fp)       (fp.l.lower)
 #define BIASEXPONENT(fp) fp.l.upper = (fp.l.upper & ~(0x7fff)) | EXPBIAS
 
-#define FPUS_IE (1 << 0)
-#define FPUS_DE (1 << 1)
-#define FPUS_ZE (1 << 2)
-#define FPUS_OE (1 << 3)
-#define FPUS_UE (1 << 4)
-#define FPUS_PE (1 << 5)
-#define FPUS_SF (1 << 6)
-#define FPUS_SE (1 << 7)
-#define FPUS_C1 (1 << 9)
-#define FPUS_C2 (1 << 10)
-#define FPUS_B  (1 << 15)
-
 #define FPUC_EM 0x3f
 #define FPUC_IM 0x01
 #define FPUC_DM 0x02
@@ -477,6 +465,30 @@ static bool x87_rounded_up(CPUX86State *env, floatx80 a, floatx80 r)
     }
     return floatx80_lt_quiet(floatx80_abs(a), floatx80_abs(r),
                              &env->fp_status);
+}
+
+/*
+ * ES and B report an exception flag that the control word leaves unmasked;
+ * loading either word recomputes them. While the control word unmasks an
+ * exception and CR0.NE is set, translated x87 and MMX instructions check
+ * for a pending exception, which the next waiting one raises as #MF.
+ */
+void x86_update_x87_exceptions(CPUX86State *env)
+{
+    if (env->fpus & ~env->fpuc & 0x3f) {
+        env->fpus |= FPUS_SE | FPUS_B;
+    } else {
+        env->fpus &= ~(FPUS_SE | FPUS_B);
+    }
+}
+
+void helper_x87_pending(CPUX86State *env)
+{
+    /* Without CR0.NE the processor signals the error externally instead,
+     * which nothing here receives. */
+    if (env->cr[0] & CR0_NE_MASK) {
+        raise_exception_ra(env, EXCP10_COPR, GETPC());
+    }
 }
 
 static void fpu_raise_exception(CPUX86State *env, uintptr_t retaddr)
@@ -3465,8 +3477,13 @@ void helper_vtest(CPUX86State *env, void *dptr, void *sptr,
     CC_SRC = (zf ? 0 : CC_Z) | (cf ? 0 : CC_C);
 }
 
+/* An instruction that uses MMX registers, and EMMS, first raise a pending
+ * x87 exception as #MF. */
 void helper_enter_mmx(CPUX86State *env)
 {
+    if (unlikely(env->fpus & FPUS_SE) && (env->cr[0] & CR0_NE_MASK)) {
+        raise_exception_ra(env, EXCP10_COPR, GETPC());
+    }
     env->fpstt = 0;
     *(uint32_t *)(env->fptags) = 0;
     *(uint32_t *)(env->fptags + 4) = 0;
@@ -3474,6 +3491,9 @@ void helper_enter_mmx(CPUX86State *env)
 
 void helper_emms(CPUX86State *env)
 {
+    if (unlikely(env->fpus & FPUS_SE) && (env->cr[0] & CR0_NE_MASK)) {
+        raise_exception_ra(env, EXCP10_COPR, GETPC());
+    }
     /* set to empty state */
     *(uint32_t *)(env->fptags) = 0x01010101;
     *(uint32_t *)(env->fptags + 4) = 0x01010101;
