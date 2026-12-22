@@ -123,7 +123,7 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     }
     /* uc_hook_add keeps the two kinds apart, but a deleted block hook can
      * remain in its list until the run ends. */
-    if (unlikely(uc->hooks_count[UC_HOOK_BLOCK_ICOUNT_IDX]) &&
+    if (unlikely(uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT)) &&
         !(tb_cflags(tb) & CF_UC_COUNT)) {
         icount_hook =
             gen_block_icount(ops, db, cpu, block_hook, &prev_icount_op);

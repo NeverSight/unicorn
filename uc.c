@@ -1360,7 +1360,13 @@ static bool x86_block_budget(const uc_engine *uc)
 
 static void adjust_hook_entries(uc_engine *uc, int index, int delta)
 {
+    QEMU_BUILD_BUG_ON(UC_HOOK_MAX > 32);
     uc->hooks_count[index] += delta;
+    if (uc->hooks_count[index]) {
+        uc->hook_mask |= 1u << index;
+    } else {
+        uc->hook_mask &= ~(1u << index);
+    }
     uc->active_hook_entries += delta;
     if (uc->refresh_fast_guard) {
         uc->refresh_fast_guard(uc);

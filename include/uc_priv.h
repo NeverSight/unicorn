@@ -403,6 +403,9 @@ struct uc_struct {
     bool emulation_done; // emulation is done by uc_emu_start()
     bool timed_out;      // emulation timed out, that can retrieve via
                          // uc_query(UC_QUERY_TIMEOUT)
+    /* Bit i is set while hooks_count[i] is nonzero, so that the run paths
+     * test several hook types at once. In padding: nothing else moves. */
+    uint32_t hook_mask;
     void *run_timer;     // serves every timed run (uc.c)
     uint64_t timeout;    // timeout for uc_emu_start()
 
@@ -536,18 +539,18 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
  * Do not embed a halt for a particular run's exit in a reusable block.
  * Observers of translation, block boundaries or fetches need the full
  * translation path, including when they are added by a callback. */
+#define UC_HOOK_BIT(idx) (1u << UC_HOOK_##idx##_IDX)
+#define UC_X86_TRACE_BLOCKERS                                                  \
+    (UC_HOOK_BIT(BLOCK) | UC_HOOK_BIT(BLOCK_ICOUNT) | UC_HOOK_BIT(INSN) |       \
+     UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |                   \
+     UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))
+
 static inline bool uc_x86_trace_eligible(const uc_engine *uc)
 {
     return uc->nested_level == 1 &&
            (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64) &&
            !uc->emu_count && !uc->count_hook && !uc->use_exits &&
-           !uc->hooks_count[UC_HOOK_BLOCK_IDX] &&
-           !uc->hooks_count[UC_HOOK_BLOCK_ICOUNT_IDX] &&
-           !uc->hooks_count[UC_HOOK_INSN_IDX] &&
-           !uc->hooks_count[UC_HOOK_EDGE_GENERATED_IDX] &&
-           !uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] &&
-           !uc->hooks_count[UC_HOOK_TLB_FILL_IDX] &&
-           !uc->hooks_count[UC_HOOK_MEM_FETCH_IDX];
+           !(uc->hook_mask & UC_X86_TRACE_BLOCKERS);
 }
 
 // This function has to exist since we would like to accept uint32_t or

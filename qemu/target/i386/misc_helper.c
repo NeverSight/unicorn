@@ -57,14 +57,14 @@ void helper_x86_count_block(CPUX86State *env, void *opaque)
     if (likely(left >= tb->icount)) {
         /* Do not charge the block if its observer stops or redirects
          * execution. A shorter retry must report its own byte length. */
-        if (uc->hooks_count[UC_HOOK_BLOCK_IDX]) {
+        if (uc->hook_mask & UC_HOOK_BIT(BLOCK)) {
             env->eip = tb->pc - tb->cs_base;
             uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, tb->pc, tb->size);
             if (cpu_loop_exit_requested(uc->cpu)) {
                 helper_x86_check_stop(env);
             }
         }
-        if (unlikely(uc->hooks_count[UC_HOOK_BLOCK_ICOUNT_IDX])) {
+        if (unlikely(uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT))) {
             x86_count_block_icount(env, tb);
         }
         uc->emu_counter += tb->icount;
