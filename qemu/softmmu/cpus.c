@@ -244,12 +244,30 @@ static QEMU_NOINLINE void uc_invalidate_exit_tbs_cached(struct uc_struct *uc)
 }
 
 /* Runs on either side of each start. Keep the common no-op inline. */
-static inline void uc_invalidate_exit_tbs(struct uc_struct *uc)
+static inline void uc_invalidate_exit_tbs(struct uc_struct *uc, bool after)
 {
 #ifdef TARGET_I386
-    if (!uc->use_exits && uc->nested_level == 1 &&
-        uc->exits[0] > uc->tcg_ctx->x86_last_code_byte) {
-        return;
+    const bool top = !uc->use_exits && uc->nested_level == 1;
+
+    /* A top-level run keeps the blocks it translated for its exit; one
+     * with the same exit uses them, any other drops them first. */
+    if (uc->exit_kept && !after) {
+        if (top && uc->exits[0] == uc->kept_exit) {
+            return;
+        }
+        uc_drop_kept_exit(uc);
+    }
+    if (top) {
+        /* No block reaches an exit past every translated byte: there is
+         * then nothing to keep or to invalidate. */
+        if (uc->exits[0] > uc->tcg_ctx->x86_last_code_byte) {
+            return;
+        }
+        if (after) {
+            uc->kept_exit = uc->exits[0];
+            uc->exit_kept = true;
+            return;
+        }
     }
 #endif
     uc_invalidate_exit_tbs_cached(uc);
@@ -270,6 +288,11 @@ QEMU_NOINLINE bool x86_observed_memory_step(uc_engine *uc,
 
 void x86_observed_resume(uc_engine *uc)
 {
+    /* This run reaches translated code without resume_all_vcpus, so it
+     * drops the blocks kept for another exit first, as that would. */
+    if (uc->exit_kept && (uc->use_exits || uc->exits[0] != uc->kept_exit)) {
+        uc_drop_kept_exit(uc);
+    }
     uc->size_recur_mem = 0;
     while (!tcg_cpu_exec(uc)) {
     }
@@ -282,7 +305,7 @@ QEMU_ALIGNED(64) void resume_all_vcpus(struct uc_struct* uc)
 
     /* Exit addresses are not part of a TB's cache key. Invalidate a TB that
      * may have crossed a newly selected exit before looking it up. */
-    uc_invalidate_exit_tbs(uc);
+    uc_invalidate_exit_tbs(uc, false);
 
     cpu->halted = 0;
     cpu->exit_request = 0;
@@ -299,7 +322,7 @@ QEMU_ALIGNED(64) void resume_all_vcpus(struct uc_struct* uc)
     // clear the cache of the exits address, since the generated code
     // at that address is to exit emulation, but not for the instruction there.
     // if we dont do this, next time we cannot emulate at that address
-    uc_invalidate_exit_tbs(uc);
+    uc_invalidate_exit_tbs(uc, true);
 
     cpu->created = false;
 }

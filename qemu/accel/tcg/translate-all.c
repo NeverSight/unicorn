@@ -1358,6 +1358,10 @@ static void uc_invalidate_exit(struct uc_struct *uc, uint64_t exit_pc)
 static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb) 
 {
     TranslationBlock *tb;
+
+    /* Outside a run no address is an exit: neither return a block that
+     * stops at the last run's exit nor keep one that runs through it. */
+    uc_drop_kept_exit(uc);
     target_ulong cs_base, pc;
     CPUState *cpu = uc->cpu;
     CPUArchState *env = (CPUArchState *)cpu->env_ptr;
