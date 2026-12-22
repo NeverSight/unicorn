@@ -2091,12 +2091,26 @@ X87_UNDOABLE_HELPER(fxtract)
  * a multiple of 32: it divides by ST1 scaled by 2^(D - N) with
  * N = 32 + D % 32, truncating the quotient, and sets C2 to ask for another.
  */
+/* An unmasked IE or DE stops FPREM and FPREM1 before their result: ST0
+ * keeps its value, and C2 and C1 are cleared while C3 and C0 are kept, as
+ * for a stack fault. */
+static bool fprem_cancelled(CPUX86State *env, floatx80 old)
+{
+    if (!env->fpu_cancel) {
+        return false;
+    }
+    ST0 = old;
+    env->fpus &= ~(FPUS_C2 | FPUS_C1);
+    return true;
+}
+
 static void helper_fprem_common(CPUX86State *env, bool mod)
 {
     uint64_t quotient;
     CPU_LDoubleU temp0, temp1;
     int exp0, exp1, expdiff, saved_precision;
     bool denormal;
+    floatx80 old;
 
     /* A stack fault clears C2 and C1 and keeps C3 and C0. */
     if (x87_empty(env, 0) || x87_empty(env, 1)) {
@@ -2105,6 +2119,7 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
         return;
     }
     x87_begin(env);
+    old = ST0;
     denormal = x87_denormal_operands(ST0, ST1);
     saved_precision = get_floatx80_rounding_precision(&env->fp_status);
     set_floatx80_rounding_precision(80, &env->fp_status);
@@ -2121,6 +2136,9 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
         ST0 = floatx80_modrem(ST0, ST1, mod, &quotient, &env->fp_status);
         set_floatx80_rounding_precision(saved_precision, &env->fp_status);
         x87_end(env, denormal, false);
+        if (fprem_cancelled(env, old)) {
+            return;
+        }
         /* A NaN result keeps C3 and C0; an exact one has quotient 0. */
         env->fpus &= floatx80_is_any_nan(ST0) ? ~(FPUS_C2 | FPUS_C1) : ~0x4700;
         return;
@@ -2139,6 +2157,9 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
             env, floatx80_modrem(ST0, ST1, mod, &quotient, &env->fp_status));
         set_floatx80_rounding_precision(saved_precision, &env->fp_status);
         x87_end(env, denormal, false);
+        if (fprem_cancelled(env, old)) {
+            return;
+        }
         env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
         /* (C0,C3,C1) <-- (q2,q1,q0) */
         env->fpus |= (quotient & 0x4) << (8 - 2);
@@ -2153,6 +2174,9 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
                              &env->fp_status);
         set_floatx80_rounding_precision(saved_precision, &env->fp_status);
         x87_end(env, denormal, false);
+        if (fprem_cancelled(env, old)) {
+            return;
+        }
         env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
         env->fpus |= 0x400; /* C2 <-- 1 */
     }
