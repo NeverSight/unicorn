@@ -118,17 +118,32 @@ static int get_allocation_granularity(void)
 #ifdef QEMU_HAVE_GUARD_POOL
 /* Use one private mapping for a group of small independent allocations.
  * Each slot still has an inaccessible trailing page. The list contains
- * only groups with free slots and is private to this Unicorn engine. */
+ * only groups with free slots and is private to this Unicorn engine.
+ * Slots are handed out lowest first, so the first `prepared` slots have
+ * their guard and have been used. */
 struct RAMPagePool {
     QLIST_ENTRY(RAMPagePool) next;
     uint8_t *base;
     uint64_t used;
+    size_t page_size;
     unsigned prepared;
 };
+
+/* A pool whose engine released every slot, kept for the next engine with
+ * its guards installed and its pages present: creating and closing an
+ * engine then maps, guards and unmaps nothing. Engines on any thread
+ * exchange it atomically. */
+static struct RAMPagePool *spare_pool;
 
 static size_t page_pool_bytes(size_t page_size)
 {
     return 2 * page_size * sizeof(uint64_t) * CHAR_BIT;
+}
+
+static void unmap_page_pool(struct RAMPagePool *pool)
+{
+    munmap(pool->base, page_pool_bytes(pool->page_size));
+    g_free(pool);
 }
 
 void qemu_try_ram_page(struct uc_struct *uc, RAMBlock *block)
@@ -143,6 +158,13 @@ void qemu_try_ram_page(struct uc_struct *uc, RAMBlock *block)
         return;
     }
     if (!pool) {
+        pool = __atomic_exchange_n(&spare_pool, NULL, __ATOMIC_ACQ_REL);
+        if (pool && pool->page_size != size) {
+            unmap_page_pool(pool);
+            pool = NULL;
+        }
+    }
+    if (!pool) {
         pool = g_malloc0(sizeof(*pool));
         if (!pool) {
             return;
@@ -153,12 +175,18 @@ void qemu_try_ram_page(struct uc_struct *uc, RAMBlock *block)
             g_free(pool);
             return;
         }
+        pool->page_size = size;
+    }
+    if (!pool->used) {
         QLIST_INSERT_HEAD(&uc->ram_list.available, pool, next);
     }
 
     index = ctz64(~pool->used);
     ptr = pool->base + index * (2 * size);
-    if (index == pool->prepared) {
+    if (index < pool->prepared) {
+        /* A slot used before must read as zero again. */
+        memset(ptr, 0, size);
+    } else {
         if (madvise(ptr + size, size, MADV_GUARD_INSTALL) != 0) {
             /* A kernel older than the build headers may lack lightweight
              * guards. Fall back to the ordinary protected mapping. */
@@ -191,15 +219,12 @@ void qemu_free_ram_page(struct uc_struct *uc, RAMBlock *block)
         QLIST_INSERT_HEAD(&uc->ram_list.available, pool, next);
     }
     pool->used &= ~(UINT64_C(1) << index);
+    /* The slot is zeroed when it is handed out again. */
     if (!pool->used) {
         QLIST_REMOVE(pool, next);
-        munmap(pool->base, page_pool_bytes(size));
-        g_free(pool);
-    } else if (uc->flat_views) {
-        /* A reused slot must read as zero. At final release there will
-         * be no reuse, so reclaim each complete mapping in one call. */
-        if (madvise(block->host, size, MADV_DONTNEED) != 0) {
-            memset(block->host, 0, size);
+        pool = __atomic_exchange_n(&spare_pool, pool, __ATOMIC_ACQ_REL);
+        if (pool) {
+            unmap_page_pool(pool);
         }
     }
 }

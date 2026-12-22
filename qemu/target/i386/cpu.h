@@ -778,6 +778,8 @@ typedef uint64_t FeatureWordArray[FEATURE_WORDS];
 /* Intel Advanced Vector Extensions 2 */
 #define CPUID_7_0_EBX_AVX2              (1U << 5)
 /* Supervisor-mode Execution Prevention */
+/* The x87 data pointer changes only on an unmasked x87 exception */
+#define CPUID_7_0_EBX_FDP_EXCPTN_ONLY   (1U << 6)
 #define CPUID_7_0_EBX_SMEP              (1U << 7)
 /* 2nd Group of Advanced Bit Manipulation Extensions */
 #define CPUID_7_0_EBX_BMI2              (1U << 8)
@@ -788,6 +790,8 @@ typedef uint64_t FeatureWordArray[FEATURE_WORDS];
 /* Restricted Transactional Memory */
 #define CPUID_7_0_EBX_RTM               (1U << 11)
 /* Memory Protection Extension */
+/* FCS and FDS are deprecated: the processor saves them as zero */
+#define CPUID_7_0_EBX_ZERO_FCS_FDS      (1U << 13)
 #define CPUID_7_0_EBX_MPX               (1U << 14)
 /* AVX-512 Foundation */
 #define CPUID_7_0_EBX_AVX512F           (1U << 16)
@@ -883,6 +887,8 @@ typedef uint64_t FeatureWordArray[FEATURE_WORDS];
 /* Restricted Transactional Memory Atomic Operations */
 #define CPUID_7_1_EAX_RAO_INT           (1U << 3)
 /* AVX512 BFloat16 Instruction */
+/* AVX-VNNI: the VEX forms of VPDPBUSD, VPDPBUSDS, VPDPWSSD and VPDPWSSDS */
+#define CPUID_7_1_EAX_AVX_VNNI          (1U << 4)
 #define CPUID_7_1_EAX_AVX512_BF16       (1U << 5)
 /* Compare and Add if Condition is Met */
 #define CPUID_7_1_EAX_CMPCCXADD         (1U << 7)
@@ -2959,8 +2965,12 @@ static inline void cpu_set_mxcsr(CPUX86State *env, uint32_t mxcsr)
     update_mxcsr_status(env);
 }
 
+/* The processor keeps bits 0-5 and 8-12 of a control word it loads:
+ * reserved bit 6 reads as 1 and bits 7 and 13-15 as 0. Every way to set
+ * the control word comes here, a register write through the API too. */
 static inline void cpu_set_fpuc(CPUX86State *env, uint16_t fpuc)
 {
+     fpuc = (fpuc & 0x1f3f) | 0x40;
      env->fpuc = fpuc;
      /* Only with an exception unmasked can one cancel an instruction:
       * translated code checks for that under HF_X87_EXC alone. */

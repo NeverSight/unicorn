@@ -460,7 +460,24 @@ struct uc_struct {
     bool thread_executable_entry;
     bool current_executable;
     bool skip_sync_pc_on_exit;
+    /* The exit of the last top-level run, whose blocks stay cached: a
+     * block translated for that exit ends at it or never reaches it, so
+     * the next run with the same exit can use them all. */
+    bool exit_kept;
+    uint64_t kept_exit;
 };
+
+/* Drops the blocks kept for the last run's exit: before a run with another
+ * exit, a nested run, or a translation outside any run. */
+static inline void uc_drop_kept_exit(struct uc_struct *uc)
+{
+    if (uc->exit_kept) {
+        uc->exit_kept = false;
+        if (uc->kept_exit) {
+            uc->invalidate_exit(uc, uc->kept_exit);
+        }
+    }
+}
 
 /* Context register access casts the payload to its target CPU state.
  * Match the alignment of SIMD and floating-point register storage. */

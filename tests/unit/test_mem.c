@@ -348,6 +348,39 @@ static void test_reuse_private_pages(void)
     OK(uc_close(uc));
 }
 
+/* An engine can take over the page pool another engine emptied: its pages
+ * read as zero there too, and again after it unmaps and maps them. */
+static void test_reuse_pages_across_engines(void)
+{
+    enum { Page = 4096, Count = 70 };
+    const uint64_t base = 0x100000;
+    const uint8_t zeros[Page] = {0};
+    uint8_t bytes[Page];
+
+    for (unsigned engine = 0; engine < 4; ++engine) {
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        for (unsigned round = 0; round < 2; ++round) {
+            for (unsigned i = 0; i < Count; ++i) {
+                uint64_t addr = base + i * 2 * Page;
+                OK(uc_mem_map(uc, addr, Page, UC_PROT_ALL));
+                OK(uc_mem_read(uc, addr, bytes, Page));
+                TEST_CHECK(!memcmp(bytes, zeros, Page));
+                TEST_MSG("engine %u, round %u, page %u", engine, round, i);
+                memset(bytes, engine * 16 + round * 8 + i + 1, Page);
+                OK(uc_mem_write(uc, addr, bytes, Page));
+            }
+            if (round == 0) {
+                for (unsigned i = 0; i < Count; ++i) {
+                    OK(uc_mem_unmap(uc, base + i * 2 * Page, Page));
+                }
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_map_at_the_end(void)
 {
     uc_engine *uc;
@@ -837,6 +870,7 @@ static void test_virtual_write(void)
 }
 
 TEST_LIST = {{"test_map_correct", test_map_correct},
+             {"test_reuse_pages_across_engines", test_reuse_pages_across_engines},
              {"test_map_wrapping", test_map_wrapping},
              {"test_mem_protect", test_mem_protect},
              {"test_memory_protection_without_hooks",

@@ -2032,6 +2032,70 @@ _out:
     return res;
 }
 
+static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
+                          uint64_t val, uintptr_t mmu_idx, uintptr_t retaddr,
+                          bool *synced, MMUAccessType access,
+                          bool prepare_write, uintptr_t *index_out,
+                          CPUTLBEntry **entry_out, target_ulong *tlb_addr_out);
+
+#ifdef TARGET_X86_64
+/* An x86 access that reaches another page, by itself or as the first part
+ * of a wider operand (MO_SPAN_*), checks its first page and then the next
+ * before anything is read, written or reported to the memory hooks: an
+ * access that faults on either page leaves memory and devices as they
+ * were, as the processor makes such an access in one piece. */
+static inline bool x86_access_reaches_page(target_ulong addr, TCGMemOpIdx oi,
+                                           MemOp op)
+{
+    const MemOp mop = get_memop(oi);
+    unsigned bits;
+
+    /* No operand is wider than 64 bytes. */
+    if (likely((addr & ~TARGET_PAGE_MASK) <= TARGET_PAGE_SIZE - 64)) {
+        return false;
+    }
+    /* An access that breaks its alignment faults for that first, in the
+     * slow path, before any page is looked at. */
+    if (addr & ((1u << get_alignment_bits(mop)) - 1)) {
+        return false;
+    }
+    /* The smaller accesses that complete a split access carry its
+     * operation; their access was checked whole. */
+    bits = (mop & MO_SIZE) == (op & MO_SIZE) ? memop_span_bits(mop) : 0;
+    return bits != 0 &&
+           (addr & ~TARGET_PAGE_MASK) + (1u << bits) - 1 >= TARGET_PAGE_SIZE;
+}
+
+static bool QEMU_NOINLINE x86_access_pages_ok(CPUArchState *env,
+                                              target_ulong addr, uint64_t val,
+                                              TCGMemOpIdx oi, uintptr_t retaddr,
+                                              MemOp op, MMUAccessType access)
+{
+    const MemOp mop = get_memop(oi);
+    const uintptr_t mmu_idx = get_mmuidx(oi);
+    const size_t size = memop_size(op);
+    const target_ulong last =
+        addr + (((target_ulong)1 << memop_span_bits(mop)) - 1);
+    const target_ulong page2 = last & TARGET_PAGE_MASK;
+    const size_t size1 = MIN(size, (size_t)(page2 - addr));
+    uintptr_t index;
+    CPUTLBEntry *entry;
+    target_ulong tlb_addr;
+    bool synced = false;
+
+    env_cpu(env)->tlb_fill_memop = mop;
+    /* The first check covers the whole operand, so that an operand that
+     * leaves the canonical form faults for that before either page is
+     * looked at, as on the processor. */
+    return validate_page(env, addr, last - addr + 1, val, mmu_idx, retaddr,
+                         &synced, access, false, &index, &entry, &tlb_addr) &&
+           validate_page(env, page2, last - page2 + 1,
+                         size1 < size ? val >> (size1 * 8) : 0, mmu_idx,
+                         retaddr, &synced, access, false, &index, &entry,
+                         &tlb_addr);
+}
+#endif
+
 static inline uint64_t
 load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
             uintptr_t retaddr, MemOp op, bool code_read,
@@ -2039,6 +2103,17 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
 {
     MemoryNotification state = {0};
     uint64_t val = 0;
+#ifdef TARGET_X86_64
+    if (!code_read && unlikely(x86_access_reaches_page(addr, oi, op)) &&
+        !x86_access_pages_ok(env, addr, 0, oi, retaddr, op, MMU_DATA_LOAD)) {
+        /* Leave before the destination is written, as for any read that
+         * faults in load_helper_slow. */
+        if (env->uc->nested_level > 0 && !env->uc->cpu->stopped) {
+            cpu_loop_exit_restore(env->uc->cpu, retaddr);
+        }
+        return 0;
+    }
+#endif
     if (!code_read &&
         access_observed_ram(env, addr, oi, retaddr, op, false, &val, &state)) {
         return val;
@@ -2947,11 +3022,19 @@ store_done:
     }
 }
 
+
 static inline void store_helper(CPUArchState *env, target_ulong addr,
                                 uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr,
                                 MemOp op)
 {
     MemoryNotification state = {0};
+#ifdef TARGET_X86_64
+    if (unlikely(x86_access_reaches_page(addr, oi, op)) &&
+        !x86_access_pages_ok(env, addr, val, oi, retaddr, op,
+                             MMU_DATA_STORE)) {
+        return;
+    }
+#endif
     if (!access_observed_ram(env, addr, oi, retaddr, op, true, &val, &state)) {
         store_helper_slow(env, addr, val, oi, retaddr, op, state);
     }

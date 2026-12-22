@@ -311,11 +311,18 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
     struct uc_struct *uc;
 
     if (arch < UC_ARCH_MAX) {
-        uc = calloc(1, sizeof(*uc));
+        const size_t jumps = offsetof(struct uc_struct, jmp_bufs);
+        const size_t after = jumps + sizeof(uc->jmp_bufs);
+
+        /* Clear all but the jump buffers, five sixths of the structure,
+         * which sigsetjmp fills before any jump to them. */
+        uc = malloc(sizeof(*uc));
         if (!uc) {
             // memory insufficient
             return UC_ERR_NOMEM;
         }
+        memset(uc, 0, jumps);
+        memset((char *)uc + after, 0, sizeof(*uc) - after);
 
         /* qemu/exec.c: phys_map_node_reserve() */
         uc->alloc_hint = 16;

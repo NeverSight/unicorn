@@ -1089,6 +1089,7 @@ void free_code_gen_buffer(struct uc_struct *uc)
 #define SPARE_CODE_RESIDENT (1 * MiB)
 static struct {
     int lock;
+    bool guarded;
     void *buf;
     size_t size;
 } spare_code;
@@ -1127,6 +1128,7 @@ void free_code_gen_buffer(struct uc_struct *uc)
         size_t old_size = spare_code.size;
         spare_code.buf = buf;
         spare_code.size = size;
+        spare_code.guarded = tcg_ctx->code_gen_guarded;
         spare_code_unlock();
         buf = old;
         size = old_size;
@@ -1154,12 +1156,14 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
     spare_code_lock();
     if (spare_code.buf && spare_code.size == size) {
         buf = spare_code.buf;
+        tcg_ctx->code_gen_guarded = spare_code.guarded;
         spare_code.buf = NULL;
         spare_code_unlock();
         return buf;
     }
     spare_code_unlock();
 #endif
+    tcg_ctx->code_gen_guarded = false;
     buf = mmap(NULL, size, prot, flags, -1, 0);
     if (buf == MAP_FAILED) {
         return NULL;
@@ -1358,6 +1362,10 @@ static void uc_invalidate_exit(struct uc_struct *uc, uint64_t exit_pc)
 static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb) 
 {
     TranslationBlock *tb;
+
+    /* Outside a run no address is an exit: neither return a block that
+     * stops at the last run's exit nor keep one that runs through it. */
+    uc_drop_kept_exit(uc);
     target_ulong cs_base, pc;
     CPUState *cpu = uc->cpu;
     CPUArchState *env = (CPUArchState *)cpu->env_ptr;

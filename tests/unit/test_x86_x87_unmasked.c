@@ -196,6 +196,43 @@ static void UnmaskInsideBlock(void)
     OK(uc_close(UC));
 }
 
+/* FPREM and FPREM1 stop before their result when DE is unmasked and an
+ * operand is denormal: ST0 keeps its value, C2 and C1 are cleared, and C3
+ * and C0 are kept, as both core types show. */
+static void PartialRemainderCancelled(void)
+{
+    static const uint8_t Fprem[] = {0xd9, 0xf8}, Fprem1[] = {0xd9, 0xf5};
+    const uint8_t *Codes[] = {Fprem, Fprem1};
+
+    for (int I = 0; I < 2; I++) {
+        uc_engine *UC = NULL;
+        uint16_t Control = 0x037d, Status = 0x4100 | 0x0600, Tags = 0xfff0;
+        uint16_t StatusAfter = 0;
+        uint64_t Significand;
+        uint16_t Exponent;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
+        OK(uc_mem_map(UC, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(UC, 0x1000, Codes[I], 2));
+        OK(uc_reg_write(UC, UC_X86_REG_FPCW, &Control));
+        OK(uc_reg_write(UC, UC_X86_REG_FPSW, &Status));
+        OK(uc_reg_write(UC, UC_X86_REG_FPTAG, &Tags));
+        put_register(UC, 0, 0x4004, UINT64_C(0xc000000000000000)); /* 48 */
+        put_register(UC, 1, 0x0000, UINT64_C(0x0000123456789abc));
+        OK(uc_emu_start(UC, 0x1000, 0x1002, 0, 0));
+        get_register(UC, 0, &Exponent, &Significand);
+        OK(uc_reg_read(UC, UC_X86_REG_FPSW, &StatusAfter));
+        TEST_CHECK(Exponent == 0x4004 &&
+                   Significand == UINT64_C(0xc000000000000000));
+        TEST_CHECK((StatusAfter & 0x4700) == 0x4100);
+        TEST_CHECK((StatusAfter & 0x3f) == 0x02);
+        TEST_MSG("st0 %04x %016llx fsw %04x", Exponent,
+                 (unsigned long long)Significand, StatusAfter);
+        OK(uc_close(UC));
+    }
+}
+
 TEST_LIST = {{"UnmaskedExceptions", UnmaskedExceptions},
              {"UnmaskInsideBlock", UnmaskInsideBlock},
+             {"PartialRemainderCancelled", PartialRemainderCancelled},
              {NULL, NULL}};

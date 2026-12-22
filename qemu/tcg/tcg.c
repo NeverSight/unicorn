@@ -563,14 +563,16 @@ void tcg_region_init(TCGContext *tcg_ctx)
     /* account for that last guard page */
     tcg_ctx->region.end = (void *)((char *)tcg_ctx->region.end - page_size);
 
-    /* set guard pages */
-    for (i = 0; i < tcg_ctx->region.n; i++) {
+    /* set guard pages, unless a spare buffer of this size kept them: the
+     * single region puts them in the same place */
+    for (i = 0; i < tcg_ctx->region.n && !tcg_ctx->code_gen_guarded; i++) {
         void *start, *end;
 
         tcg_region_bounds(tcg_ctx, i, &start, &end);
 
         (void)qemu_mprotect_none(end, page_size);
     }
+    tcg_ctx->code_gen_guarded = tcg_ctx->region.n == 1;
 
     // Unicorn: Though this code is taken from CONFIG_USER_ONLY, it is crucial or
     //          tcg_ctx->region.current is 0 and we will miss a tb_flush when the

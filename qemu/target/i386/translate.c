@@ -713,6 +713,38 @@ static void gen_x87_store_i64(DisasContext *s, TCGv_i64 value, MemOp mop)
     tcg_temp_free(tcg_ctx, a);
 }
 
+/* Branches to DONE unless the current x87 instruction raised an unmasked
+ * exception: a waiting instruction finds ES clear, or raises #MF first. */
+static void gen_x87_branch_unless_raised(DisasContext *s, TCGLabel *done)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i32 status = tcg_temp_new_i32(tcg_ctx);
+
+    tcg_gen_ld16u_i32(tcg_ctx, status, tcg_ctx->cpu_env,
+                      offsetof(CPUX86State, fpus));
+    tcg_gen_andi_i32(tcg_ctx, status, status, FPUS_SE);
+    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, status, 0, done);
+    tcg_temp_free_i32(tcg_ctx, status);
+}
+
+/* The x87 data pointer and its selector, which processors that deprecate
+ * FCS and FDS save as zero. */
+static void gen_x87_store_fdp(DisasContext *s, TCGv addr, int seg)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_ZERO_FCS_FDS) {
+        tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, 0);
+    } else {
+        tcg_gen_ld_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
+                       offsetof(CPUX86State, segs[seg].selector));
+    }
+    tcg_gen_st16_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
+                     offsetof(CPUX86State, fpds));
+    tcg_gen_st_tl(tcg_ctx, addr, tcg_ctx->cpu_env,
+                  offsetof(CPUX86State, fpdp));
+}
+
 /* Pops the x87 stack, unless an unmasked exception cancelled the
  * instruction; with every exception masked none can. */
 static void gen_x87_pop(DisasContext *s)
@@ -3497,7 +3529,11 @@ static void gen_ld_parts_env_A0(DisasContext *s, int offset, int parts)
     for (q = 1; q < parts; q++) {
         value[q] = tcg_temp_new_i64(tcg_ctx);
     }
-    tcg_gen_qemu_ld_i64(tcg_ctx, value[0], s->A0, mem_index, MO_LEQ);
+    /* The first part carries the operand's width (MO_SPAN_*), so that a
+     * fault on the next page comes before any part is read: no read is
+     * reported to the hooks, or made of a device, for a load that faults. */
+    tcg_gen_qemu_ld_i64(tcg_ctx, value[0], s->A0, mem_index,
+                        MO_LEQ | (parts == 4 ? MO_SPAN_4 : MO_SPAN_2));
     for (q = 1; q < parts; q++) {
         tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, q * 8);
         tcg_gen_qemu_ld_i64(tcg_ctx, value[q], s->tmp0, mem_index, MO_LEQ);
@@ -3544,18 +3580,31 @@ static inline void gen_ldo_env_A0_legacy_sse(DisasContext *s, int offset)
     }
 }
 
-static inline void gen_sto_env_A0(DisasContext *s, int offset)
+/*
+ * Store an unaligned 16- or 32-byte operand in 8-byte parts. The first part
+ * carries the operand's width (MO_SPAN_*), so that a fault on the next page
+ * comes before any part is written, as the processor writes nothing of a
+ * store that faults.
+ */
+static inline void gen_sto_env_A0_span(DisasContext *s, int offset,
+                                       MemOp span)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_index = s->mem_index;
 
     tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(0)));
     gen_check_code_write(s);
-    tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, mem_index, MO_LEQ);
+    tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, mem_index,
+                        MO_LEQ | span);
     tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, 8);
     tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(1)));
     gen_check_code_write(s);
     tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
+}
+
+static inline void gen_sto_env_A0(DisasContext *s, int offset)
+{
+    gen_sto_env_A0_span(s, offset, MO_SPAN_2);
 }
 
 static inline void gen_sto_env_A0_aligned(DisasContext *s, int offset)
@@ -3639,7 +3688,7 @@ static inline void gen_sty_env_A0(DisasContext *s, int offset)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_index = s->mem_index;
 
-    gen_sto_env_A0(s, offset);
+    gen_sto_env_A0_span(s, offset, MO_SPAN_4);
     tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(2)));
     tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, 16);
     gen_check_code_write(s);
@@ -4415,6 +4464,52 @@ static bool gen_vsib_gather(CPUX86State *env, DisasContext *s, int b, int modrm,
     return true;
 }
 
+/*
+ * AVX-VNNI: VPDPBUSD, VPDPBUSDS, VPDPWSSD and VPDPWSSDS in their VEX forms,
+ * 66 0F38 50-53 with W0, 128 or 256 bits. Each dword of the destination
+ * accumulates the dot product of the matching dwords of the two sources,
+ * as the EVEX forms do, without a mask.
+ */
+static bool gen_vex_vnni(CPUX86State *env, DisasContext *s, int sub,
+                         int modrm, int reg)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    int mod = (modrm >> 6) & 3;
+    int rm = (modrm & 7) | REX_B(s);
+    int src2_offset;
+    TCGv_ptr src2;
+
+    if (sub < 0x50 || sub > 0x53 || s->vex_w ||
+        !(s->cpuid_7_1_eax_features & CPUID_7_1_EAX_AVX_VNNI)) {
+        return false;
+    }
+    if (mod == 3) {
+        src2_offset = offsetof(CPUX86State, xmm_regs[rm]);
+    } else {
+        src2_offset = offsetof(CPUX86State, xmm_t0);
+        gen_lea_modrm(env, s, modrm);
+        if (s->vex_l) {
+            gen_ldy_env_A0(s, src2_offset);
+        } else {
+            gen_ldo_env_A0(s, src2_offset);
+        }
+    }
+    src2 = tcg_temp_new_ptr(tcg_ctx);
+    tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
+                     offsetof(CPUX86State, xmm_regs[reg]));
+    tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env,
+                     offsetof(CPUX86State, xmm_regs[VEX_V(s)]));
+    tcg_gen_addi_ptr(tcg_ctx, src2, tcg_ctx->cpu_env, src2_offset);
+    gen_helper_vex_vnni(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1, src2,
+                        tcg_const_i32(tcg_ctx, (sub - 0x50) |
+                                                   (s->vex_l ? 0x10 : 0)));
+    tcg_temp_free_ptr(tcg_ctx, src2);
+    if (!s->vex_l) {
+        gen_clear_ymmh(s, reg);
+    }
+    return true;
+}
+
 /* VEX masked contiguous load/store, shared by the 128- and 256-bit forms. */
 static bool gen_vmaskmov(CPUX86State *env, DisasContext *s, int sub,
                          int modrm, int reg)
@@ -4978,7 +5073,8 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             } else {
                 gen_simd_exc_check(s);
                 gen_check_code_write(s);
-                tcg_gen_qemu_st_i64(tcg_ctx, lo, s->A0, s->mem_index, MO_LEQ);
+                tcg_gen_qemu_st_i64(tcg_ctx, lo, s->A0, s->mem_index,
+                                    MO_LEQ | MO_SPAN_2);
                 tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 8);
                 gen_check_code_write(s);
                 tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, s->mem_index,
@@ -5366,6 +5462,8 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
         if (sub >= 0x90 && sub <= 0x93)
             return gen_vsib_gather(env, s, sub, modrm, reg);
         if (gen_vmaskmov(env, s, sub, modrm, reg))
+            return true;
+        if (b1 == 1 && gen_vex_vnni(env, s, sub, modrm, reg))
             return true;
         /* AVX2 per-element variable shift (0f38 45/46/47): dst[i] = src1[i]
          * SHIFT src2[i].  No 128-bit helper exists, so shift each lane inline.
@@ -7488,6 +7586,14 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             /* AVX2 VSIB gather (0f38 90-93), VEX.128 form. */
             if ((s->prefix & PREFIX_VEX) && b1 == 1 && b >= 0x90 && b <= 0x93) {
                 if (gen_vsib_gather(env, s, b, modrm, reg))
+                    break;
+                goto illegal_op;
+            }
+
+            /* VEX.128 AVX-VNNI shares the 256-bit path. */
+            if ((s->prefix & PREFIX_VEX) && b1 == 1 && b >= 0x50 &&
+                b <= 0x53) {
+                if (gen_vex_vnni(env, s, b, modrm, reg))
                     break;
                 goto illegal_op;
             }
@@ -18333,6 +18439,139 @@ static bool lock_prefix_allowed(CPUX86State *env, DisasContext *s, int b)
     return true;
 }
 
+/*
+ * The vector registers a VEX-encoded instruction writes, for the rule that
+ * it clears bits MAXVL-1:256 of them when AVX-512 is enabled, as it clears
+ * bits 255:128 in its 128-bit form. DEST gets up to two registers, -1 for
+ * none, or 16 for all of XMM0-15. The bytes have been read already.
+ */
+static void vex_vector_destinations(CPUX86State *env, DisasContext *s,
+                                    target_ulong pc_start, int dest[2])
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    target_ulong pc = pc_start;
+    int b0, b1, b2, map, pp, opcode, modrm, mod, reg, rm, vvvv;
+
+    dest[0] = dest[1] = -1;
+    for (;;) {
+        b0 = translator_ldub(tcg_ctx, env, pc++);
+        if (b0 == 0x2e || b0 == 0x36 || b0 == 0x3e || b0 == 0x26 ||
+            b0 == 0x64 || b0 == 0x65 || b0 == 0x67) {
+            continue;
+        }
+        break;
+    }
+    if (b0 != 0xc4 && b0 != 0xc5) {
+        return;
+    }
+    b1 = translator_ldub(tcg_ctx, env, pc++);
+    if (b0 == 0xc5) {
+        /* RvvvvLpp: R as in the three-byte form, map 1. */
+        map = 1;
+        b2 = b1;
+        b1 = (b1 & 0x80) | 0x60 | 1;
+    } else {
+        map = b1 & 0x1f;
+        b2 = translator_ldub(tcg_ctx, env, pc++);
+    }
+    pp = b2 & 3;
+    vvvv = (~b2 >> 3) & 0xf;
+    opcode = translator_ldub(tcg_ctx, env, pc++);
+    if (map == 1 && opcode == 0x77) {
+        dest[0] = 16; /* VZEROUPPER, VZEROALL */
+        return;
+    }
+    modrm = translator_ldub(tcg_ctx, env, pc);
+    mod = (modrm >> 6) & 3;
+    reg = ((modrm >> 3) & 7) | ((~b1 >> 4) & 8);
+    rm = (modrm & 7) | (CODE64(s) ? (~b1 >> 2) & 8 : 0);
+    dest[0] = reg;
+    switch (map) {
+    case 1:
+        switch (opcode) {
+        case 0x11: case 0x29: case 0x7f: case 0xd6:
+            /* Stores: to a register only in their register form. */
+            dest[0] = mod == 3 ? rm : -1;
+            break;
+        case 0x13: case 0x17: case 0x2b: case 0xe7:
+        case 0x2c: case 0x2d: case 0x2e: case 0x2f: case 0x50:
+        case 0xae: case 0xc5: case 0xd7: case 0xf7:
+            /* Memory, flags or a general register. */
+            dest[0] = -1;
+            break;
+        case 0x41: case 0x42: case 0x44: case 0x45: case 0x46: case 0x47:
+        case 0x4a: case 0x4b: case 0x90: case 0x91: case 0x92: case 0x93:
+        case 0x98: case 0x99:
+            /* The AVX-512 mask instructions write mask registers, a
+             * general register, memory or flags. */
+            dest[0] = -1;
+            break;
+        case 0x7e:
+            /* 66: VMOVD/VMOVQ to r/m; F3: VMOVQ to a register. */
+            if (pp != 2) {
+                dest[0] = -1;
+            }
+            break;
+        case 0x71: case 0x72: case 0x73:
+            dest[0] = vvvv; /* shifts by an immediate */
+            break;
+        }
+        break;
+    case 2:
+        switch (opcode) {
+        case 0x0e: case 0x0f: case 0x17: case 0x2e: case 0x2f: case 0x8e:
+        case 0xf0: case 0xf1: case 0xf2: case 0xf3: case 0xf5: case 0xf6:
+        case 0xf7:
+            /* Tests, masked stores, and the general-register forms. */
+            dest[0] = -1;
+            break;
+        case 0x49: case 0x4a: case 0x4b: case 0x5c: case 0x5d: case 0x5e:
+        case 0x5f: case 0x6b: case 0x6c: case 0x6d: case 0x6e: case 0x6f:
+        case 0xe0: case 0xe1: case 0xe2: case 0xe3: case 0xe4: case 0xe5:
+        case 0xe6: case 0xe7: case 0xe8: case 0xe9: case 0xea: case 0xeb:
+        case 0xec: case 0xed: case 0xee: case 0xef:
+            /* AMX writes tiles and its configuration; CMPccXADD memory
+             * and a general register. */
+            dest[0] = -1;
+            break;
+        case 0x90: case 0x91: case 0x92: case 0x93:
+            dest[1] = vvvv; /* gathers clear their mask too */
+            break;
+        }
+        break;
+    case 3:
+        switch (opcode) {
+        case 0x14: case 0x15: case 0x16: case 0x17: case 0x61: case 0x63:
+        case 0xf0:
+        case 0x30: case 0x31: case 0x32: case 0x33: /* mask shifts */
+            dest[0] = -1;
+            break;
+        case 0x19: case 0x1d: case 0x39:
+            dest[0] = mod == 3 ? rm : -1;
+            break;
+        case 0x60: case 0x62:
+            dest[0] = 0; /* VPCMPESTRM and VPCMPISTRM write XMM0 */
+            break;
+        }
+        break;
+    default:
+        dest[0] = -1;
+        break;
+    }
+}
+
+static void gen_clear_zmm_hi256(DisasContext *s, int reg)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    int off = offsetof(CPUX86State, xmm_regs[reg]);
+
+    tcg_gen_movi_i64(tcg_ctx, s->tmp1_i64, 0);
+    for (int q = 4; q < 8; q++) {
+        tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
+                       off + offsetof(ZMMReg, ZMM_Q(q)));
+    }
+}
+
 static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -20223,6 +20462,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 case 0x0e: /* fnstenv mem */
                     gen_check_code_write(s);
                     gen_helper_fstenv(tcg_ctx, tcg_ctx->cpu_env, s->A0, tcg_const_i32(tcg_ctx, dflag != MO_16));
+                    gen_x87_exc_resync(s);
                     update_fip = update_fdp = false;
                     break;
                 case 0x0f: /* fnstcw mem */
@@ -20281,13 +20521,18 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 if (update_fdp) {
                     int last_seg = s->override >= 0 ? s->override : a.def_seg;
 
-                    tcg_gen_ld_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
-                                    offsetof(CPUX86State,
-                                            segs[last_seg].selector));
-                    tcg_gen_st16_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
-                                        offsetof(CPUX86State, fpds));
-                    tcg_gen_st_tl(tcg_ctx, last_addr, tcg_ctx->cpu_env,
-                                    offsetof(CPUX86State, fpdp));
+                    if (!(s->cpuid_7_0_ebx_features &
+                          CPUID_7_0_EBX_FDP_EXCPTN_ONLY)) {
+                        gen_x87_store_fdp(s, last_addr, last_seg);
+                    } else if (s->flags & HF_X87_EXC_MASK) {
+                        /* Only an unmasked exception records the operand
+                         * on processors with FDP_EXCPTN_ONLY. */
+                        TCGLabel *done = gen_new_label(tcg_ctx);
+
+                        gen_x87_branch_unless_raised(s, done);
+                        gen_x87_store_fdp(s, last_addr, last_seg);
+                        gen_set_label(tcg_ctx, done);
+                    }
                 }
                 tcg_temp_free(tcg_ctx, last_addr);
             } else {
@@ -20307,9 +20552,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 case 0x0a: /* grp d9/2 */
                     switch(rm) {
                     case 0: /* fnop */
-                        /* check exceptions (FreeBSD FPU probe) */
+                        /* check exceptions (FreeBSD FPU probe); FNOP is
+                         * not a control instruction and records FIP */
                         gen_helper_fwait(tcg_ctx, tcg_ctx->cpu_env);
-                        update_fip = false;
                         break;
                     default:
                         goto unknown_op;
@@ -20477,9 +20722,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     break;
                 case 0x1c:
                     switch(rm) {
+                    /* FENI, FDISI and FSETPM are no-ops now, and like the
+                     * control instructions they leave FIP alone. */
                     case 0: /* feni (287 only, just do nop here) */
+                        update_fip = false;
                         break;
                     case 1: /* fdisi (287 only, just do nop here) */
+                        update_fip = false;
                         break;
                     case 2: /* fclex */
                         gen_helper_fclex(tcg_ctx, tcg_ctx->cpu_env);
@@ -20490,6 +20739,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         update_fip = false;
                         break;
                     case 4: /* fsetpm (287 only, just do nop here) */
+                        update_fip = false;
                         break;
                     default:
                         goto unknown_op;
@@ -20555,10 +20805,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     break;
                 case 0x3c: /* df/4 */
                     switch(rm) {
-                    case 0:
+                    case 0: /* fnstsw ax, a control instruction */
                         gen_helper_fnstsw(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env);
                         tcg_gen_extu_i32_tl(tcg_ctx, s->T0, s->tmp2_i32);
                         gen_op_mov_reg_v(s, MO_16, R_EAX, s->T0);
+                        update_fip = false;
                         break;
                     default:
                         goto unknown_op;
@@ -20621,12 +20872,29 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
 
             if (update_fip) {
-                tcg_gen_ld_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
-                                offsetof(CPUX86State, segs[R_CS].selector));
+                if (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_ZERO_FCS_FDS) {
+                    tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, 0);
+                } else {
+                    tcg_gen_ld_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
+                                   offsetof(CPUX86State,
+                                            segs[R_CS].selector));
+                }
                 tcg_gen_st16_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
                                     offsetof(CPUX86State, fpcs));
                 tcg_gen_st_tl(tcg_ctx, tcg_const_tl(tcg_ctx, pc_start - s->cs_base),
                                 tcg_ctx->cpu_env, offsetof(CPUX86State, fpip));
+                if (s->flags & HF_X87_EXC_MASK) {
+                    /* The last opcode is recorded only by an instruction
+                     * that raises an unmasked exception. */
+                    TCGLabel *done = gen_new_label(tcg_ctx);
+
+                    gen_x87_branch_unless_raised(s, done);
+                    tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32,
+                                     ((b & 7) << 8) | modrm);
+                    tcg_gen_st16_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
+                                     offsetof(CPUX86State, fpop));
+                    gen_set_label(tcg_ctx, done);
+                }
             }
         }
         break;
@@ -22461,7 +22729,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     if (CODE64(s)) {
                         gen_check_code_write(s);
                         tcg_gen_qemu_st_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg], s->A0,
-                                            s->mem_index, MO_LEQ);
+                                            s->mem_index, MO_LEQ | MO_SPAN_2);
                         tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 8);
                         gen_check_code_write(s);
                         tcg_gen_qemu_st_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg], s->A0,
@@ -22469,7 +22737,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     } else {
                         gen_check_code_write(s);
                         tcg_gen_qemu_st_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg], s->A0,
-                                            s->mem_index, MO_LEUL);
+                                            s->mem_index, MO_LEUL | MO_SPAN_2);
                         tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 4);
                         gen_check_code_write(s);
                         tcg_gen_qemu_st_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg], s->A0,
@@ -23024,6 +23292,21 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tcg_op = QTAILQ_FIRST(&tcg_ctx->ops);
         }
         tcg_op->args[1] = s->pc - pc_start;
+    }
+
+    if ((s->prefix & PREFIX_VEX) && x86_avx512_enabled(s)) {
+        int dest[2];
+
+        vex_vector_destinations(env, s, pc_start, dest);
+        for (int i = 0; i < 2; i++) {
+            if (dest[i] == 16) {
+                for (int r = 0; r < 16; r++) {
+                    gen_clear_zmm_hi256(s, r);
+                }
+            } else if (dest[i] >= 0) {
+                gen_clear_zmm_hi256(s, dest[i]);
+            }
+        }
     }
 
     return s->pc;
