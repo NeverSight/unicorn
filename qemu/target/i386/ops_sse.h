@@ -981,6 +981,8 @@ static inline float32 x86_fma32(CPUX86State *env, float32 a, float32 b,
     result = float32_muladd(a, b, c, flags, status);
     new_flags = get_float_exception_flags(status);
     if (!get_flush_inputs_to_zero(status) &&
+        !(new_flags & float_flag_invalid) && !float32_is_any_nan(a) &&
+        !float32_is_any_nan(b) && !float32_is_any_nan(c) &&
         (((a & 0x7f800000U) == 0 && (a & 0x007fffffU) != 0) ||
          ((b & 0x7f800000U) == 0 && (b & 0x007fffffU) != 0) ||
          ((c & 0x7f800000U) == 0 && (c & 0x007fffffU) != 0))) {
@@ -1013,6 +1015,8 @@ static inline float64 x86_fma64(CPUX86State *env, float64 a, float64 b,
     result = float64_muladd(a, b, c, flags, status);
     new_flags = get_float_exception_flags(status);
     if (!get_flush_inputs_to_zero(status) &&
+        !(new_flags & float_flag_invalid) && !float64_is_any_nan(a) &&
+        !float64_is_any_nan(b) && !float64_is_any_nan(c) &&
         (((a & UINT64_C(0x7ff0000000000000)) == 0 &&
           (a & UINT64_C(0x000fffffffffffff)) != 0) ||
          ((b & UINT64_C(0x7ff0000000000000)) == 0 &&
@@ -1469,10 +1473,10 @@ void helper_haddps(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     ZMMReg r;
 
-    r.ZMM_S(0) = float32_add(d->ZMM_S(0), d->ZMM_S(1), &env->sse_status);
-    r.ZMM_S(1) = float32_add(d->ZMM_S(2), d->ZMM_S(3), &env->sse_status);
-    r.ZMM_S(2) = float32_add(s->ZMM_S(0), s->ZMM_S(1), &env->sse_status);
-    r.ZMM_S(3) = float32_add(s->ZMM_S(2), s->ZMM_S(3), &env->sse_status);
+    r.ZMM_S(0) = FPU_ADD(32, d->ZMM_S(0), d->ZMM_S(1));
+    r.ZMM_S(1) = FPU_ADD(32, d->ZMM_S(2), d->ZMM_S(3));
+    r.ZMM_S(2) = FPU_ADD(32, s->ZMM_S(0), s->ZMM_S(1));
+    r.ZMM_S(3) = FPU_ADD(32, s->ZMM_S(2), s->ZMM_S(3));
     /* Store only the computed 128 bits; the VEX.256 decoder runs this helper
      * once per 128-bit lane, so a full `*d = r` would clobber the adjacent lane
      * with the local's uninitialised upper bytes (see pshufd note). */
@@ -1484,8 +1488,8 @@ void helper_haddpd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     ZMMReg r;
 
-    r.ZMM_D(0) = float64_add(d->ZMM_D(0), d->ZMM_D(1), &env->sse_status);
-    r.ZMM_D(1) = float64_add(s->ZMM_D(0), s->ZMM_D(1), &env->sse_status);
+    r.ZMM_D(0) = FPU_ADD(64, d->ZMM_D(0), d->ZMM_D(1));
+    r.ZMM_D(1) = FPU_ADD(64, s->ZMM_D(0), s->ZMM_D(1));
     d->ZMM_Q(0) = r.ZMM_Q(0);
     d->ZMM_Q(1) = r.ZMM_Q(1);
 }
@@ -1494,10 +1498,10 @@ void helper_hsubps(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     ZMMReg r;
 
-    r.ZMM_S(0) = float32_sub(d->ZMM_S(0), d->ZMM_S(1), &env->sse_status);
-    r.ZMM_S(1) = float32_sub(d->ZMM_S(2), d->ZMM_S(3), &env->sse_status);
-    r.ZMM_S(2) = float32_sub(s->ZMM_S(0), s->ZMM_S(1), &env->sse_status);
-    r.ZMM_S(3) = float32_sub(s->ZMM_S(2), s->ZMM_S(3), &env->sse_status);
+    r.ZMM_S(0) = FPU_SUB(32, d->ZMM_S(0), d->ZMM_S(1));
+    r.ZMM_S(1) = FPU_SUB(32, d->ZMM_S(2), d->ZMM_S(3));
+    r.ZMM_S(2) = FPU_SUB(32, s->ZMM_S(0), s->ZMM_S(1));
+    r.ZMM_S(3) = FPU_SUB(32, s->ZMM_S(2), s->ZMM_S(3));
     d->ZMM_Q(0) = r.ZMM_Q(0);
     d->ZMM_Q(1) = r.ZMM_Q(1);
 }
@@ -1506,24 +1510,24 @@ void helper_hsubpd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     ZMMReg r;
 
-    r.ZMM_D(0) = float64_sub(d->ZMM_D(0), d->ZMM_D(1), &env->sse_status);
-    r.ZMM_D(1) = float64_sub(s->ZMM_D(0), s->ZMM_D(1), &env->sse_status);
+    r.ZMM_D(0) = FPU_SUB(64, d->ZMM_D(0), d->ZMM_D(1));
+    r.ZMM_D(1) = FPU_SUB(64, s->ZMM_D(0), s->ZMM_D(1));
     d->ZMM_Q(0) = r.ZMM_Q(0);
     d->ZMM_Q(1) = r.ZMM_Q(1);
 }
 
 void helper_addsubps(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    d->ZMM_S(0) = float32_sub(d->ZMM_S(0), s->ZMM_S(0), &env->sse_status);
-    d->ZMM_S(1) = float32_add(d->ZMM_S(1), s->ZMM_S(1), &env->sse_status);
-    d->ZMM_S(2) = float32_sub(d->ZMM_S(2), s->ZMM_S(2), &env->sse_status);
-    d->ZMM_S(3) = float32_add(d->ZMM_S(3), s->ZMM_S(3), &env->sse_status);
+    d->ZMM_S(0) = FPU_SUB(32, d->ZMM_S(0), s->ZMM_S(0));
+    d->ZMM_S(1) = FPU_ADD(32, d->ZMM_S(1), s->ZMM_S(1));
+    d->ZMM_S(2) = FPU_SUB(32, d->ZMM_S(2), s->ZMM_S(2));
+    d->ZMM_S(3) = FPU_ADD(32, d->ZMM_S(3), s->ZMM_S(3));
 }
 
 void helper_addsubpd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    d->ZMM_D(0) = float64_sub(d->ZMM_D(0), s->ZMM_D(0), &env->sse_status);
-    d->ZMM_D(1) = float64_add(d->ZMM_D(1), s->ZMM_D(1), &env->sse_status);
+    d->ZMM_D(0) = FPU_SUB(64, d->ZMM_D(0), s->ZMM_D(0));
+    d->ZMM_D(1) = FPU_ADD(64, d->ZMM_D(1), s->ZMM_D(1));
 }
 
 /* XXX: unordered */
@@ -1562,29 +1566,83 @@ void helper_addsubpd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 
 #define FPU_CMPEQ(size, a, b)                                           \
     (float ## size ## _eq_quiet(a, b, &env->sse_status) ? -1 : 0)
-#define FPU_CMPLT(size, a, b)                                           \
-    (float ## size ## _lt(a, b, &env->sse_status) ? -1 : 0)
-#define FPU_CMPLE(size, a, b)                                           \
-    (float ## size ## _le(a, b, &env->sse_status) ? -1 : 0)
-#define FPU_CMPUNORD(size, a, b)                                        \
-    (float ## size ## _unordered_quiet(a, b, &env->sse_status) ? -1 : 0)
-#define FPU_CMPNEQ(size, a, b)                                          \
-    (float ## size ## _eq_quiet(a, b, &env->sse_status) ? 0 : -1)
-#define FPU_CMPNLT(size, a, b)                                          \
-    (float ## size ## _lt(a, b, &env->sse_status) ? 0 : -1)
-#define FPU_CMPNLE(size, a, b)                                          \
-    (float ## size ## _le(a, b, &env->sse_status) ? 0 : -1)
-#define FPU_CMPORD(size, a, b)                                          \
-    (float ## size ## _unordered_quiet(a, b, &env->sse_status) ? 0 : -1)
 
 SSE_HELPER_CMP(cmpeq, FPU_CMPEQ)
-SSE_HELPER_CMP(cmplt, FPU_CMPLT)
-SSE_HELPER_CMP(cmple, FPU_CMPLE)
-SSE_HELPER_CMP(cmpunord, FPU_CMPUNORD)
-SSE_HELPER_CMP(cmpneq, FPU_CMPNEQ)
-SSE_HELPER_CMP(cmpnlt, FPU_CMPNLT)
-SSE_HELPER_CMP(cmpnle, FPU_CMPNLE)
-SSE_HELPER_CMP(cmpord, FPU_CMPORD)
+
+/* CMPPS, CMPPD, CMPSS and CMPSD with any of the 32 AVX predicates; legacy
+ * encodings pass their three-bit predicate. The low four bits choose which
+ * relations make the result true, as one bit each for less, equal, greater
+ * and unordered. Bit 4 swaps whether a quiet NaN signals invalid. */
+static bool sse_compare_true(int r, uint32_t predicate)
+{
+    static const uint8_t truth[16] = {
+        0x2, 0x1, 0x3, 0x8, 0xd, 0xe, 0xc, 0x7,
+        0xa, 0x9, 0xb, 0x0, 0x5, 0x6, 0x4, 0xf,
+    };
+    int bit = r == float_relation_less    ? 0
+              : r == float_relation_equal ? 1
+              : r == float_relation_greater ? 2
+                                            : 3;
+
+    return truth[predicate & 15] >> bit & 1;
+}
+
+static bool sse_compare_signals(uint32_t predicate)
+{
+    return ((0x6666 >> (predicate & 15)) ^ (predicate >> 4)) & 1;
+}
+
+static uint32_t sse_compare32(CPUX86State *env, float32 a, float32 b,
+                              uint32_t predicate)
+{
+    int r;
+
+    sse_denormal32(a, b, env);
+    r = sse_compare_signals(predicate)
+            ? float32_compare(a, b, &env->sse_status)
+            : float32_compare_quiet(a, b, &env->sse_status);
+    return sse_compare_true(r, predicate) ? UINT32_MAX : 0;
+}
+
+static uint64_t sse_compare64(CPUX86State *env, float64 a, float64 b,
+                              uint32_t predicate)
+{
+    int r;
+
+    sse_denormal64(a, b, env);
+    r = sse_compare_signals(predicate)
+            ? float64_compare(a, b, &env->sse_status)
+            : float64_compare_quiet(a, b, &env->sse_status);
+    return sse_compare_true(r, predicate) ? UINT64_MAX : 0;
+}
+
+void helper_cmpps_predicate(CPUX86State *env, Reg *d, Reg *s,
+                            uint32_t predicate)
+{
+    for (int i = 0; i < 4; i++) {
+        d->ZMM_L(i) = sse_compare32(env, d->ZMM_S(i), s->ZMM_S(i), predicate);
+    }
+}
+
+void helper_cmpss_predicate(CPUX86State *env, Reg *d, Reg *s,
+                            uint32_t predicate)
+{
+    d->ZMM_L(0) = sse_compare32(env, d->ZMM_S(0), s->ZMM_S(0), predicate);
+}
+
+void helper_cmppd_predicate(CPUX86State *env, Reg *d, Reg *s,
+                            uint32_t predicate)
+{
+    for (int i = 0; i < 2; i++) {
+        d->ZMM_Q(i) = sse_compare64(env, d->ZMM_D(i), s->ZMM_D(i), predicate);
+    }
+}
+
+void helper_cmpsd_predicate(CPUX86State *env, Reg *d, Reg *s,
+                            uint32_t predicate)
+{
+    d->ZMM_Q(0) = sse_compare64(env, d->ZMM_D(0), s->ZMM_D(0), predicate);
+}
 
 static const int comis_eflags[4] = {CC_C, CC_Z, 0, CC_Z | CC_P | CC_C};
 
@@ -2013,36 +2071,51 @@ void glue(helper_pshufb, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
     XMM_ONLY(d->Q(1) = r.Q(1));
 }
 
+/* The horizontal operations write lanes their later lanes still read when
+ * the source is the destination, as in PHADDD XMM0, XMM0. Compute into a
+ * local and store only the computed width, as PSHUFB does. */
 void glue(helper_phaddw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
-    d->W(0) = (int16_t)d->W(0) + (int16_t)d->W(1);
-    d->W(1) = (int16_t)d->W(2) + (int16_t)d->W(3);
-    XMM_ONLY(d->W(2) = (int16_t)d->W(4) + (int16_t)d->W(5));
-    XMM_ONLY(d->W(3) = (int16_t)d->W(6) + (int16_t)d->W(7));
-    d->W((2 << SHIFT) + 0) = (int16_t)s->W(0) + (int16_t)s->W(1);
-    d->W((2 << SHIFT) + 1) = (int16_t)s->W(2) + (int16_t)s->W(3);
-    XMM_ONLY(d->W(6) = (int16_t)s->W(4) + (int16_t)s->W(5));
-    XMM_ONLY(d->W(7) = (int16_t)s->W(6) + (int16_t)s->W(7));
+    Reg r;
+
+    r.W(0) = (int16_t)d->W(0) + (int16_t)d->W(1);
+    r.W(1) = (int16_t)d->W(2) + (int16_t)d->W(3);
+    XMM_ONLY(r.W(2) = (int16_t)d->W(4) + (int16_t)d->W(5));
+    XMM_ONLY(r.W(3) = (int16_t)d->W(6) + (int16_t)d->W(7));
+    r.W((2 << SHIFT) + 0) = (int16_t)s->W(0) + (int16_t)s->W(1);
+    r.W((2 << SHIFT) + 1) = (int16_t)s->W(2) + (int16_t)s->W(3);
+    XMM_ONLY(r.W(6) = (int16_t)s->W(4) + (int16_t)s->W(5));
+    XMM_ONLY(r.W(7) = (int16_t)s->W(6) + (int16_t)s->W(7));
+    d->Q(0) = r.Q(0);
+    XMM_ONLY(d->Q(1) = r.Q(1));
 }
 
 void glue(helper_phaddd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
-    d->L(0) = (int32_t)d->L(0) + (int32_t)d->L(1);
-    XMM_ONLY(d->L(1) = (int32_t)d->L(2) + (int32_t)d->L(3));
-    d->L((1 << SHIFT) + 0) = (int32_t)s->L(0) + (int32_t)s->L(1);
-    XMM_ONLY(d->L(3) = (int32_t)s->L(2) + (int32_t)s->L(3));
+    Reg r;
+
+    r.L(0) = (int32_t)d->L(0) + (int32_t)d->L(1);
+    XMM_ONLY(r.L(1) = (int32_t)d->L(2) + (int32_t)d->L(3));
+    r.L((1 << SHIFT) + 0) = (int32_t)s->L(0) + (int32_t)s->L(1);
+    XMM_ONLY(r.L(3) = (int32_t)s->L(2) + (int32_t)s->L(3));
+    d->Q(0) = r.Q(0);
+    XMM_ONLY(d->Q(1) = r.Q(1));
 }
 
 void glue(helper_phaddsw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
-    d->W(0) = satsw((int16_t)d->W(0) + (int16_t)d->W(1));
-    d->W(1) = satsw((int16_t)d->W(2) + (int16_t)d->W(3));
-    XMM_ONLY(d->W(2) = satsw((int16_t)d->W(4) + (int16_t)d->W(5)));
-    XMM_ONLY(d->W(3) = satsw((int16_t)d->W(6) + (int16_t)d->W(7)));
-    d->W((2 << SHIFT) + 0) = satsw((int16_t)s->W(0) + (int16_t)s->W(1));
-    d->W((2 << SHIFT) + 1) = satsw((int16_t)s->W(2) + (int16_t)s->W(3));
-    XMM_ONLY(d->W(6) = satsw((int16_t)s->W(4) + (int16_t)s->W(5)));
-    XMM_ONLY(d->W(7) = satsw((int16_t)s->W(6) + (int16_t)s->W(7)));
+    Reg r;
+
+    r.W(0) = satsw((int16_t)d->W(0) + (int16_t)d->W(1));
+    r.W(1) = satsw((int16_t)d->W(2) + (int16_t)d->W(3));
+    XMM_ONLY(r.W(2) = satsw((int16_t)d->W(4) + (int16_t)d->W(5)));
+    XMM_ONLY(r.W(3) = satsw((int16_t)d->W(6) + (int16_t)d->W(7)));
+    r.W((2 << SHIFT) + 0) = satsw((int16_t)s->W(0) + (int16_t)s->W(1));
+    r.W((2 << SHIFT) + 1) = satsw((int16_t)s->W(2) + (int16_t)s->W(3));
+    XMM_ONLY(r.W(6) = satsw((int16_t)s->W(4) + (int16_t)s->W(5)));
+    XMM_ONLY(r.W(7) = satsw((int16_t)s->W(6) + (int16_t)s->W(7)));
+    d->Q(0) = r.Q(0);
+    XMM_ONLY(d->Q(1) = r.Q(1));
 }
 
 void glue(helper_pmaddubsw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
@@ -2069,34 +2142,46 @@ void glue(helper_pmaddubsw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 
 void glue(helper_phsubw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
-    d->W(0) = (int16_t)d->W(0) - (int16_t)d->W(1);
-    d->W(1) = (int16_t)d->W(2) - (int16_t)d->W(3);
-    XMM_ONLY(d->W(2) = (int16_t)d->W(4) - (int16_t)d->W(5));
-    XMM_ONLY(d->W(3) = (int16_t)d->W(6) - (int16_t)d->W(7));
-    d->W((2 << SHIFT) + 0) = (int16_t)s->W(0) - (int16_t)s->W(1);
-    d->W((2 << SHIFT) + 1) = (int16_t)s->W(2) - (int16_t)s->W(3);
-    XMM_ONLY(d->W(6) = (int16_t)s->W(4) - (int16_t)s->W(5));
-    XMM_ONLY(d->W(7) = (int16_t)s->W(6) - (int16_t)s->W(7));
+    Reg r;
+
+    r.W(0) = (int16_t)d->W(0) - (int16_t)d->W(1);
+    r.W(1) = (int16_t)d->W(2) - (int16_t)d->W(3);
+    XMM_ONLY(r.W(2) = (int16_t)d->W(4) - (int16_t)d->W(5));
+    XMM_ONLY(r.W(3) = (int16_t)d->W(6) - (int16_t)d->W(7));
+    r.W((2 << SHIFT) + 0) = (int16_t)s->W(0) - (int16_t)s->W(1);
+    r.W((2 << SHIFT) + 1) = (int16_t)s->W(2) - (int16_t)s->W(3);
+    XMM_ONLY(r.W(6) = (int16_t)s->W(4) - (int16_t)s->W(5));
+    XMM_ONLY(r.W(7) = (int16_t)s->W(6) - (int16_t)s->W(7));
+    d->Q(0) = r.Q(0);
+    XMM_ONLY(d->Q(1) = r.Q(1));
 }
 
 void glue(helper_phsubd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
-    d->L(0) = (int32_t)d->L(0) - (int32_t)d->L(1);
-    XMM_ONLY(d->L(1) = (int32_t)d->L(2) - (int32_t)d->L(3));
-    d->L((1 << SHIFT) + 0) = (int32_t)s->L(0) - (int32_t)s->L(1);
-    XMM_ONLY(d->L(3) = (int32_t)s->L(2) - (int32_t)s->L(3));
+    Reg r;
+
+    r.L(0) = (int32_t)d->L(0) - (int32_t)d->L(1);
+    XMM_ONLY(r.L(1) = (int32_t)d->L(2) - (int32_t)d->L(3));
+    r.L((1 << SHIFT) + 0) = (int32_t)s->L(0) - (int32_t)s->L(1);
+    XMM_ONLY(r.L(3) = (int32_t)s->L(2) - (int32_t)s->L(3));
+    d->Q(0) = r.Q(0);
+    XMM_ONLY(d->Q(1) = r.Q(1));
 }
 
 void glue(helper_phsubsw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
-    d->W(0) = satsw((int16_t)d->W(0) - (int16_t)d->W(1));
-    d->W(1) = satsw((int16_t)d->W(2) - (int16_t)d->W(3));
-    XMM_ONLY(d->W(2) = satsw((int16_t)d->W(4) - (int16_t)d->W(5)));
-    XMM_ONLY(d->W(3) = satsw((int16_t)d->W(6) - (int16_t)d->W(7)));
-    d->W((2 << SHIFT) + 0) = satsw((int16_t)s->W(0) - (int16_t)s->W(1));
-    d->W((2 << SHIFT) + 1) = satsw((int16_t)s->W(2) - (int16_t)s->W(3));
-    XMM_ONLY(d->W(6) = satsw((int16_t)s->W(4) - (int16_t)s->W(5)));
-    XMM_ONLY(d->W(7) = satsw((int16_t)s->W(6) - (int16_t)s->W(7)));
+    Reg r;
+
+    r.W(0) = satsw((int16_t)d->W(0) - (int16_t)d->W(1));
+    r.W(1) = satsw((int16_t)d->W(2) - (int16_t)d->W(3));
+    XMM_ONLY(r.W(2) = satsw((int16_t)d->W(4) - (int16_t)d->W(5)));
+    XMM_ONLY(r.W(3) = satsw((int16_t)d->W(6) - (int16_t)d->W(7)));
+    r.W((2 << SHIFT) + 0) = satsw((int16_t)s->W(0) - (int16_t)s->W(1));
+    r.W((2 << SHIFT) + 1) = satsw((int16_t)s->W(2) - (int16_t)s->W(3));
+    XMM_ONLY(r.W(6) = satsw((int16_t)s->W(4) - (int16_t)s->W(5)));
+    XMM_ONLY(r.W(7) = satsw((int16_t)s->W(6) - (int16_t)s->W(7)));
+    d->Q(0) = r.Q(0);
+    XMM_ONLY(d->Q(1) = r.Q(1));
 }
 
 #define FABSB(_, x) (x > INT8_MAX  ? -(int8_t)x : x)
@@ -2338,10 +2423,28 @@ void glue(helper_phminposuw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
     d->Q(1) = 0;
 }
 
+#ifndef SSE_ROUND_SUPPRESS_INEXACT
+#define SSE_ROUND_SUPPRESS_INEXACT
+/* Bit 3 of a ROUND* immediate suppresses the precision exception the
+ * instruction would raise. An inexact flag set before it stays set. */
+static inline void sse_round_suppress_inexact(CPUX86State *env, uint32_t mode,
+                                              int prior_flags)
+{
+    if (mode & (1 << 3)) {
+        int flags = get_float_exception_flags(&env->sse_status);
+
+        set_float_exception_flags((flags & ~float_flag_inexact) |
+                                      (prior_flags & float_flag_inexact),
+                                  &env->sse_status);
+    }
+}
+#endif
+
 void glue(helper_roundps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
                                   uint32_t mode)
 {
     signed char prev_rounding_mode;
+    int prior_flags = get_float_exception_flags(&env->sse_status);
 
     prev_rounding_mode = env->sse_status.float_rounding_mode;
     if (!(mode & (1 << 2))) {
@@ -2366,13 +2469,7 @@ void glue(helper_roundps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
     d->ZMM_S(2) = float32_round_to_int(s->ZMM_S(2), &env->sse_status);
     d->ZMM_S(3) = float32_round_to_int(s->ZMM_S(3), &env->sse_status);
 
-#if 0 /* TODO */
-    if (mode & (1 << 3)) {
-        set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
-                                  ~float_flag_inexact,
-                                  &env->sse_status);
-    }
-#endif
+    sse_round_suppress_inexact(env, mode, prior_flags);
     env->sse_status.float_rounding_mode = prev_rounding_mode;
 }
 
@@ -2380,6 +2477,7 @@ void glue(helper_roundpd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
                                   uint32_t mode)
 {
     signed char prev_rounding_mode;
+    int prior_flags = get_float_exception_flags(&env->sse_status);
 
     prev_rounding_mode = env->sse_status.float_rounding_mode;
     if (!(mode & (1 << 2))) {
@@ -2402,13 +2500,7 @@ void glue(helper_roundpd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
     d->ZMM_D(0) = float64_round_to_int(s->ZMM_D(0), &env->sse_status);
     d->ZMM_D(1) = float64_round_to_int(s->ZMM_D(1), &env->sse_status);
 
-#if 0 /* TODO */
-    if (mode & (1 << 3)) {
-        set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
-                                  ~float_flag_inexact,
-                                  &env->sse_status);
-    }
-#endif
+    sse_round_suppress_inexact(env, mode, prior_flags);
     env->sse_status.float_rounding_mode = prev_rounding_mode;
 }
 
@@ -2416,6 +2508,7 @@ void glue(helper_roundss, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
                                   uint32_t mode)
 {
     signed char prev_rounding_mode;
+    int prior_flags = get_float_exception_flags(&env->sse_status);
 
     prev_rounding_mode = env->sse_status.float_rounding_mode;
     if (!(mode & (1 << 2))) {
@@ -2437,13 +2530,7 @@ void glue(helper_roundss, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 
     d->ZMM_S(0) = float32_round_to_int(s->ZMM_S(0), &env->sse_status);
 
-#if 0 /* TODO */
-    if (mode & (1 << 3)) {
-        set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
-                                  ~float_flag_inexact,
-                                  &env->sse_status);
-    }
-#endif
+    sse_round_suppress_inexact(env, mode, prior_flags);
     env->sse_status.float_rounding_mode = prev_rounding_mode;
 }
 
@@ -2451,6 +2538,7 @@ void glue(helper_roundsd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
                                   uint32_t mode)
 {
     signed char prev_rounding_mode;
+    int prior_flags = get_float_exception_flags(&env->sse_status);
 
     prev_rounding_mode = env->sse_status.float_rounding_mode;
     if (!(mode & (1 << 2))) {
@@ -2472,13 +2560,7 @@ void glue(helper_roundsd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 
     d->ZMM_D(0) = float64_round_to_int(s->ZMM_D(0), &env->sse_status);
 
-#if 0 /* TODO */
-    if (mode & (1 << 3)) {
-        set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
-                                  ~float_flag_inexact,
-                                  &env->sse_status);
-    }
-#endif
+    sse_round_suppress_inexact(env, mode, prior_flags);
     env->sse_status.float_rounding_mode = prev_rounding_mode;
 }
 
@@ -2495,15 +2577,16 @@ void glue(helper_dpps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
     float32 pair01, pair23, iresult;
     int i;
 
+    /* Only the selected products read their inputs. A denormal product
+     * is a denormal input to the additions that follow. */
     for (i = 0; i < 4; i++) {
         if (mask & (1 << (i + 4))) {
-            product[i] = float32_mul(d->ZMM_S(i), s->ZMM_S(i),
-                                     &env->sse_status);
+            product[i] = FPU_MUL(32, d->ZMM_S(i), s->ZMM_S(i));
         }
     }
-    pair01 = float32_add(product[0], product[1], &env->sse_status);
-    pair23 = float32_add(product[2], product[3], &env->sse_status);
-    iresult = float32_add(pair01, pair23, &env->sse_status);
+    pair01 = FPU_ADD(32, product[0], product[1]);
+    pair23 = FPU_ADD(32, product[2], product[3]);
+    iresult = FPU_ADD(32, pair01, pair23);
     d->ZMM_S(0) = (mask & (1 << 0)) ? iresult : float32_zero;
     d->ZMM_S(1) = (mask & (1 << 1)) ? iresult : float32_zero;
     d->ZMM_S(2) = (mask & (1 << 2)) ? iresult : float32_zero;
@@ -2518,11 +2601,10 @@ void glue(helper_dppd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
 
     for (i = 0; i < 2; i++) {
         if (mask & (1 << (i + 4))) {
-            product[i] = float64_mul(d->ZMM_D(i), s->ZMM_D(i),
-                                     &env->sse_status);
+            product[i] = FPU_MUL(64, d->ZMM_D(i), s->ZMM_D(i));
         }
     }
-    iresult = float64_add(product[0], product[1], &env->sse_status);
+    iresult = FPU_ADD(64, product[0], product[1]);
     d->ZMM_D(0) = (mask & (1 << 0)) ? iresult : float64_zero;
     d->ZMM_D(1) = (mask & (1 << 1)) ? iresult : float64_zero;
 }

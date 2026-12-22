@@ -1,0 +1,25 @@
+/* Original helper-store fault regression data, NeverD contributors,
+ * 2026-12-21. On an Intel Core i9-13900H each store below faults with RIP
+ * at the instruction and the next instruction does not run. */
+#ifdef UC_X86_FAULT_VALUE
+UC_X86_FAULT_VALUE(Code, 0x1000)
+UC_X86_FAULT_VALUE(PageBytes, 0x1000)
+UC_X86_FAULT_VALUE(Timeout, 1000000)
+UC_X86_FAULT_VALUE(Unmapped, 0x40000)
+UC_X86_FAULT_VALUE(Marker, 0x5a5a)
+#endif
+#ifdef UC_X86_FAULT_CASE
+/* Name, instruction bytes; each is followed by mov eax, 1. Stores go to
+ * [rdi] for MASKMOV and to [rbx] otherwise. */
+UC_X86_FAULT_CASE(MaskedQuad, 0x0f, 0xf7, 0xc1)
+UC_X86_FAULT_CASE(MaskedOcta, 0x66, 0x0f, 0xf7, 0xc1)
+UC_X86_FAULT_CASE(MaskedOctaVEX, 0xc5, 0xf9, 0xf7, 0xc1)
+UC_X86_FAULT_CASE(SaveExtendedState, 0x0f, 0xae, 0x03)
+UC_X86_FAULT_CASE(SaveFloatState, 0xdd, 0x33)
+UC_X86_FAULT_CASE(StoreFloatEnvironment, 0xd9, 0x33)
+UC_X86_FAULT_CASE(StoreExtendedReal, 0xdb, 0x3b)
+#endif
+#ifdef UC_X86_FAULT_TEST
+UC_X86_FAULT_TEST(GenericEntry)
+UC_X86_FAULT_TEST(ResidentEntry)
+#endif

@@ -54,6 +54,53 @@ static void repeated_delivery(bool Restore) {
   OK(uc_close(UC));
 }
 
+static void record_vector(uc_engine *UC, uint32_t Vector, void *Data) {
+  *(uint32_t *)Data = Vector;
+  OK(uc_emu_stop(UC));
+}
+
+static void set_divide(uc_engine *UC, uint64_t CX) {
+  uint64_t AX = Dividend, DX = 0;
+  OK(uc_reg_write(UC, UC_X86_REG_RAX, &AX));
+  OK(uc_reg_write(UC, UC_X86_REG_RDX, &DX));
+  OK(uc_reg_write(UC, UC_X86_REG_RCX, &CX));
+}
+
+/* A run that ends on an exception nobody handles reports it, and the
+ * exception is then no longer in flight. Later runs report their own
+ * exceptions instead of escalating them to a double fault and then to a
+ * triple fault, which ends a run silently. A timeout selects the generic
+ * entry; without one the resident entry runs. */
+static void uncaught_delivery(uint64_t Limit) {
+  uc_engine *UC = NULL;
+  uc_hook Hook;
+  uint32_t Seen = UINT32_MAX;
+  OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
+  OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
+  OK(uc_mem_write(UC, Code, Divide, sizeof(Divide)));
+  OK(uc_mem_write(UC, Code + InvalidOffset, Invalid, sizeof(Invalid)));
+  for (unsigned I = 0; I < Iterations; ++I) {
+    uint64_t PC = 0;
+    set_divide(UC, 0);
+    uc_assert_err(UC_ERR_EXCEPTION,
+                  uc_emu_start(UC, Code, Code + sizeof(Divide), Limit, 0));
+    OK(uc_reg_read(UC, UC_X86_REG_RIP, &PC));
+    TEST_CHECK(PC == Code);
+  }
+  uc_assert_err(UC_ERR_INSN_INVALID,
+                uc_emu_start(UC, Code + InvalidOffset,
+                             Code + InvalidOffset + sizeof(Invalid), Limit,
+                             0));
+  OK(uc_hook_add(UC, &Hook, UC_HOOK_INTR, record_vector, &Seen, 1, 0));
+  set_divide(UC, 0);
+  OK(uc_emu_start(UC, Code, Code + sizeof(Divide), Limit, 0));
+  TEST_CHECK(Seen == DivideVector);
+  OK(uc_close(UC));
+}
+
+static void UncaughtDelivery(void) { uncaught_delivery(Timeout); }
+static void UncaughtResidentDelivery(void) { uncaught_delivery(0); }
+
 static void RepeatedDelivery(void) { repeated_delivery(false); }
 static void ContextAfterDelivery(void) { repeated_delivery(true); }
 

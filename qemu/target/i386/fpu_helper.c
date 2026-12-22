@@ -615,9 +615,16 @@ void update_fp_status(CPUX86State *env)
     set_floatx80_rounding_precision(rnd_type, &env->fp_status);
 }
 
+/* A control word loaded by the guest keeps bits 0-5 and 8-12; reserved
+ * bit 6 reads as 1 and bits 7 and 13-15 as 0. */
+static uint16_t loaded_fpuc(uint16_t fpuc)
+{
+    return (fpuc & 0x1f3f) | 0x40;
+}
+
 void helper_fldcw(CPUX86State *env, uint32_t val)
 {
-    cpu_set_fpuc(env, val);
+    cpu_set_fpuc(env, loaded_fpuc(val));
 }
 
 void helper_fclex(CPUX86State *env)
@@ -1017,11 +1024,15 @@ void helper_fstenv(CPUX86State *env, target_ulong ptr, int data32)
     do_fstenv(env, ptr, data32, GETPC());
 }
 
+/* Loads a status word: the error summary and busy bits are not stored
+ * but follow from the exception flags the control word leaves unmasked. */
 static void cpu_set_fpus(CPUX86State *env, uint16_t fpus)
 {
     env->fpstt = (fpus >> 11) & 7;
-    env->fpus = fpus & ~0x3800 & ~FPUS_B;
-    env->fpus |= env->fpus & FPUS_SE ? FPUS_B : 0;
+    env->fpus = fpus & ~0x3800 & ~FPUS_B & ~FPUS_SE;
+    if (fpus & ~env->fpuc & 0x3f) {
+        env->fpus |= FPUS_SE | FPUS_B;
+    }
     if (!(env->fpus & FPUS_SE)) {
         /*
          * Here the processor deasserts FERR#; in response, the chipset deasserts
@@ -1037,11 +1048,11 @@ static void do_fldenv(CPUX86State *env, target_ulong ptr, int data32,
     int i, fpus, fptag;
 
     if (data32) {
-        cpu_set_fpuc(env, cpu_lduw_data_ra(env, ptr, retaddr));
+        cpu_set_fpuc(env, loaded_fpuc(cpu_lduw_data_ra(env, ptr, retaddr)));
         fpus = cpu_lduw_data_ra(env, ptr + 4, retaddr);
         fptag = cpu_lduw_data_ra(env, ptr + 8, retaddr);
     } else {
-        cpu_set_fpuc(env, cpu_lduw_data_ra(env, ptr, retaddr));
+        cpu_set_fpuc(env, loaded_fpuc(cpu_lduw_data_ra(env, ptr, retaddr)));
         fpus = cpu_lduw_data_ra(env, ptr + 2, retaddr);
         fptag = cpu_lduw_data_ra(env, ptr + 4, retaddr);
     }
@@ -1402,7 +1413,7 @@ static void do_xrstor_fpu(CPUX86State *env, target_ulong ptr, uintptr_t ra)
     fpuc = cpu_lduw_data_ra(env, ptr + XO(legacy.fcw), ra);
     fpus = cpu_lduw_data_ra(env, ptr + XO(legacy.fsw), ra);
     fptag = cpu_lduw_data_ra(env, ptr + XO(legacy.ftw), ra);
-    cpu_set_fpuc(env, fpuc);
+    cpu_set_fpuc(env, loaded_fpuc(fpuc));
     cpu_set_fpus(env, fpus);
     fptag ^= 0xff;
     for (i = 0; i < 8; i++) {

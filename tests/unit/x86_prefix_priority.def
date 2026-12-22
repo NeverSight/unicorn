@@ -1,0 +1,38 @@
+/* Original prefix-priority regression data, NeverD contributors, 2026-12-21.
+ * Results recorded on an Intel Core i9-13900H. */
+#ifdef UC_X86_PREFIX_VALUE
+UC_X86_PREFIX_VALUE(Code, 0x1000)
+UC_X86_PREFIX_VALUE(Data, 0x2000)
+UC_X86_PREFIX_VALUE(PageBytes, 0x1000)
+UC_X86_PREFIX_VALUE(Timeout, 1000000)
+UC_X86_PREFIX_VALUE(DestinationLow, 0x1111111122222222)
+UC_X86_PREFIX_VALUE(DestinationHigh, 0x3333333344444444)
+UC_X86_PREFIX_VALUE(SourceLow, 0x3f80000040000000)
+UC_X86_PREFIX_VALUE(SourceHigh, 0x5555555566666666)
+UC_X86_PREFIX_VALUE(Checksum, 0x12345678)
+UC_X86_PREFIX_VALUE(Word, 0xbeef)
+UC_X86_PREFIX_VALUE(WordChecksum, 0xd78220dc)
+UC_X86_PREFIX_VALUE(CompareCount, 3)
+#endif
+#ifdef UC_X86_PREFIX_VECTOR
+/* Name, xmm0 afterwards (low, high), bytes; xmm1 is the source. */
+UC_X86_PREFIX_VECTOR(SingleOverOperandSize, 0x1111111140000000,
+                     0x3333333344444444, 0x66, 0xf3, 0x0f, 0x10, 0xc1)
+UC_X86_PREFIX_VECTOR(LastRepeatPrefix, 0x3f80000040000000, 0x3333333344444444,
+                     0xf3, 0xf2, 0x0f, 0x10, 0xc1)
+UC_X86_PREFIX_VECTOR(AddSingleOverOperandSize, 0x1111111140000000,
+                     0x3333333344444444, 0x66, 0xf3, 0x0f, 0x58, 0xc1)
+#endif
+#ifdef UC_X86_PREFIX_BYTES
+/* movhpd [rbx], xmm0 with F2 nearer the opcode is undefined. */
+UC_X86_PREFIX_BYTES(UndefinedStore, 0x66, 0xf2, 0x0f, 0x17, 0x03)
+/* crc32 eax, cx: F2 selects CRC32, 66 selects the word operand. */
+UC_X86_PREFIX_BYTES(WordCrc, 0x66, 0xf2, 0x0f, 0x38, 0xf1, 0xc1)
+/* cmpsb; the last of F2 and F3 picks REPNE or REPE. */
+UC_X86_PREFIX_BYTES(RepeatWhileUnequal, 0xf3, 0xf2, 0xa6)
+UC_X86_PREFIX_BYTES(RepeatWhileEqual, 0xf2, 0xf3, 0xa6)
+#endif
+#ifdef UC_X86_PREFIX_TEST
+UC_X86_PREFIX_TEST(GenericEntry)
+UC_X86_PREFIX_TEST(ResidentEntry)
+#endif

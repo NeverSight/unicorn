@@ -162,6 +162,11 @@ typedef struct DisasContext {
     int vex_l;  /* vex vector length */
     int vex_w;  /* VEX.W encoding bit (independent of operand size) */
     int vex_v;  /* vex vvvv register, without 1's complement.  */
+    int vex_map; /* VEX opcode map; 0 without VEX */
+    TCGOp *insn_ops;      /* last op before the instruction's own */
+    bool near_branch_checked; /* target already checked as canonical */
+    CCOp insn_cc_op;      /* cc_op and cc_op_dirty when it began */
+    bool insn_cc_op_dirty;
     int ss32;   /* 32 bit stack segment */
     CCOp cc_op;  /* current CC operation */
     bool cc_op_dirty;
@@ -1536,8 +1541,22 @@ static void gen_exception(DisasContext *s, int trapno, target_ulong cur_eip)
 
 /* Generate #UD for the current instruction.  The assumption here is that
    the instruction is known, but it isn't allowed in the current cpu mode.  */
+/* An invalid instruction changes nothing, but the decoder emits some of
+ * an instruction's effects, such as entering MMX state, before it finds
+ * the encoding invalid. Drop them, and the flags bookkeeping they changed,
+ * before raising #UD. */
 static void gen_illegal_opcode(DisasContext *s)
 {
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGOp *op;
+
+    if (s->insn_ops) {
+        while ((op = tcg_last_op(tcg_ctx)) != s->insn_ops) {
+            tcg_op_remove(tcg_ctx, op);
+        }
+        s->cc_op = s->insn_cc_op;
+        s->cc_op_dirty = s->insn_cc_op_dirty;
+    }
     gen_exception(s, EXCP06_ILLOP, s->pc_start - s->cs_base);
 }
 
@@ -3024,6 +3043,46 @@ static void gen_relative_jump(DisasContext *s, target_ulong eip)
     gen_jmp(s, eip);
 }
 
+/* A near branch to a non-canonical address raises #GP before it changes
+ * anything. Checks the target in EIP: TCG temps do not survive the
+ * check's conditional branch, so callers keep the target there. The
+ * helper repeats the check for 57-bit canonical form under LA57. */
+static void gen_check_branch_target(DisasContext *s)
+{
+#ifdef TARGET_X86_64
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGLabel *canonical;
+
+    if (!CODE64(s)) {
+        return;
+    }
+    canonical = gen_new_label(tcg_ctx);
+    tcg_gen_ld_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_env,
+                  offsetof(CPUX86State, eip));
+    tcg_gen_sari_tl(tcg_ctx, s->tmp0, s->tmp0, 47);
+    tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->tmp0, 1);
+    tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_LEU, s->tmp0, 1, canonical);
+    gen_helper_check_branch_target(tcg_ctx, tcg_ctx->cpu_env);
+    gen_set_label(tcg_ctx, canonical);
+#endif
+}
+
+/* Checks a target in T0 before a CALL or RET moves the stack, so that #GP
+ * leaves the stack as it was; T0 is reloaded after the check. */
+static void gen_check_target_in_T0(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (!CODE64(s)) {
+        return;
+    }
+    gen_op_jmp_v(tcg_ctx, s->T0);
+    gen_check_branch_target(s);
+    tcg_gen_ld_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
+                  offsetof(CPUX86State, eip));
+    s->near_branch_checked = true;
+}
+
 /* A near indirect branch often keeps the same target. Compare the
  * actual full-width PC on every execution, and let the ordinary direct
  * link machinery own patching and invalidation. In flat memory a register
@@ -3055,6 +3114,10 @@ static void gen_near_indirect(DisasContext *s, unsigned register_jump)
         tcg_gen_exit_tb(ctx, tb, 0);
 
         gen_set_label(ctx, miss);
+        /* A predicted target has run before, so it is canonical. */
+        if (!s->near_branch_checked) {
+            gen_check_branch_target(s);
+        }
         source = tcg_const_ptr(ctx, tb);
         tcg_gen_ld_ptr(ctx, s->ptr0, source,
                        offsetof(TranslationBlock, jmp_dest));
@@ -3069,6 +3132,8 @@ static void gen_near_indirect(DisasContext *s, unsigned register_jump)
         }
         tcg_gen_exit_tb(ctx, tb, 0);
         gen_set_label(ctx, indirect);
+    } else if (!s->near_branch_checked) {
+        gen_check_branch_target(s);
     }
     gen_jr(s, s->T0);
 }
@@ -3211,7 +3276,7 @@ static inline void gen_mmx_set_x87_exp(DisasContext *s, int reg)
 
     tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, UINT16_MAX);
     tcg_gen_st16_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
-                     offsetof(CPUX86State, fpregs[reg].d.high));
+                     offsetof(CPUX86State, fpregs[reg & 7].d.high));
 }
 
 /*
@@ -3529,17 +3594,6 @@ static const SSEFunc_l_ep sse_op_table3bq[] = {
     gen_helper_cvtsd2sq
 };
 #endif
-
-static const SSEFunc_0_epp sse_op_table4[8][4] = {
-    SSE_FOP(cmpeq),
-    SSE_FOP(cmplt),
-    SSE_FOP(cmple),
-    SSE_FOP(cmpunord),
-    SSE_FOP(cmpneq),
-    SSE_FOP(cmpnlt),
-    SSE_FOP(cmpnle),
-    SSE_FOP(cmpord),
-};
 
 static const SSEFunc_0_epp sse_op_table5[256] = {
     [0x0c] = gen_helper_pi2fw,
@@ -4177,6 +4231,31 @@ static void gen_vtest_ymm(CPUX86State *env, DisasContext *s, int modrm,
     tcg_gen_and_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src,
                    s->tmp0);
     set_cc_op(s, CC_OP_EFLAGS);
+}
+
+/* Emits CMPPS (B1 0), CMPPD (1), CMPSS (2) or CMPSD (3) of the operands
+ * at D and S with PREDICATE. */
+static void gen_sse_compare(DisasContext *s, int b1, TCGv_ptr d, TCGv_ptr src,
+                            int predicate)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i32 p = tcg_const_i32(tcg_ctx, predicate);
+
+    switch (b1) {
+    case 0:
+        gen_helper_cmpps_predicate(tcg_ctx, tcg_ctx->cpu_env, d, src, p);
+        break;
+    case 1:
+        gen_helper_cmppd_predicate(tcg_ctx, tcg_ctx->cpu_env, d, src, p);
+        break;
+    case 2:
+        gen_helper_cmpss_predicate(tcg_ctx, tcg_ctx->cpu_env, d, src, p);
+        break;
+    default:
+        gen_helper_cmpsd_predicate(tcg_ctx, tcg_ctx->cpu_env, d, src, p);
+        break;
+    }
+    tcg_temp_free_i32(tcg_ctx, p);
 }
 
 /* FMA3 decoder (defined after gen_sse_256); the 256-bit path reuses it. */
@@ -5172,10 +5251,9 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             fn(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
             return true;
         }
-        if (((sub == 0x17 && b1 == 1) || (sub == 0x0e && b1 == 0) ||
-             (sub == 0x0f && b1 == 1)) && !s->vex_w && s->vex_v == 0) {
-            if (sub == 0x17 && !x86_avx2_enabled(s))
-                return false;
+        /* VPTEST ignores VEX.W; VTESTPS and VTESTPD require W0. */
+        if ((sub == 0x17 || sub == 0x0e || sub == 0x0f) && b1 == 1 &&
+            s->vex_v == 0 && (sub == 0x17 || !s->vex_w)) {
             gen_vtest_ymm(env, s, modrm, reg,
                           sub == 0x17 ? 0 : sub == 0x0f ? 64 : 32);
             return true;
@@ -5422,7 +5500,9 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
     }
 
     if (b == 0xc6) {
-        /* vshufps / vshufpd: 3-operand, imm applied per 128 lane. */
+        /* vshufps / vshufpd: 3-operand, per 128-bit lane. VSHUFPS applies
+         * the whole immediate to each lane; VSHUFPD gives each lane its
+         * own two selector bits. */
         SSEFunc_0_ppi ppi;
         int lane;
         if (sse_op_table1[b][b1] == SSE_SPECIAL || !sse_op_table1[b][b1])
@@ -5442,23 +5522,15 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             int off = lane * YMM_HI_LANE_OFF;
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset + off);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset + off);
-            ppi(tcg_ctx, s->ptr0, s->ptr1, tcg_const_i32(tcg_ctx, val));
+            ppi(tcg_ctx, s->ptr0, s->ptr1,
+                tcg_const_i32(tcg_ctx, b1 == 1 ? val >> (2 * lane) : val));
         }
         return true;
     }
 
     if (b == 0xc2) {
-        /* vcmpps / vcmppd: 3-operand, imm predicate, per element.  Predicates
-         * 0-7 are the SSE-compatible set and use the helper table directly.
-         * AVX adds predicates 8-31; imm[4] is only the signaling bit (it does
-         * not change the boolean result) so the result class is imm[3:0].
-         * Classes 8-0xF have no helper, so synthesise each from one basic fact
-         * OR'd with cmpunord, optionally bit-inverted:
-         *   8 EQ_UQ  = eq | unord     c NEQ_OQ = ~(eq | unord)
-         *   9 NGE_US = lt | unord     d GE_OS  = ~(lt | unord)
-         *   a NGT_US = le | unord     e GT_OS  = ~(le | unord)
-         *   b FALSE  = 0              f TRUE   = ~0
-         * (NEQ_OQ is the one LLVM emits for an ordered fcmp one.) */
+        /* vcmpps / vcmppd: 3-operand, any of the 32 predicates, applied to
+         * each 128-bit lane. */
         if (mod == 3) {
             op2_offset = offsetof(CPUX86State, xmm_regs[rm]);
         } else {
@@ -5467,67 +5539,17 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             gen_lea_modrm(env, s, modrm);
             gen_ldy_env_A0(s, op2_offset);
         }
-        val = x86_ldub_code(env, s);
-        {
-            int lc = val & 0x0f;          /* result class (imm[4] = signaling) */
-            if (lc < 8) {
-                fn = sse_op_table4[lc][b1];
-                gen_sse_vex_merge_src1_ymm(s, reg, &op2_offset);
-                gen_sse_epp_ymm(s, fn, op1_offset, op2_offset);
-                return true;
-            }
-            /* Extended predicate.  Snapshot src1 into the unused upper half of
-             * the 512-bit xmm_t0 scratch and src2 into the dst, so any dst/src
-             * register aliasing is safe and dst is written only at the end. */
-            {
-                int s1_off = offsetof(CPUX86State, xmm_regs[s->vex_v]);
-                int t0lo = offsetof(CPUX86State, xmm_t0);
-                int t0hi = t0lo + 4 * 8; /* Q4..Q7: a second 256-bit scratch */
-                int base = (lc >= 0xc) ? lc - 4 : lc; /* 8,9,a,b; >=c inverts */
-                int i;
-                if (base == 0x0b) { /* FALSE (TRUE after the ~ below) */
-                    TCGv_i64 z = tcg_const_i64(tcg_ctx, 0);
-                    for (i = 0; i < 4; i++)
-                        tcg_gen_st_i64(tcg_ctx, z, tcg_ctx->cpu_env,
-                                       op1_offset + offsetof(ZMMReg, ZMM_Q(i)));
-                    tcg_temp_free_i64(tcg_ctx, z);
-                } else {
-                    int fi = (base == 0x08) ? 0 : (base == 0x09) ? 1 : 2;
-                    TCGv_i64 a = tcg_temp_new_i64(tcg_ctx);
-                    TCGv_i64 u = tcg_temp_new_i64(tcg_ctx);
-                    gen_op_movy(s, t0hi, s1_off); /* t0hi = src1 */
-                    if (op2_offset != op1_offset)
-                        gen_op_movy(s, op1_offset, op2_offset); /* dst = src2 */
-                    gen_op_movy(s, t0lo, t0hi);                 /* t0lo = src1 */
-                    /* t0lo = fact(src1, src2); t0hi = unord(src1, src2). */
-                    gen_sse_epp_ymm(s, sse_op_table4[fi][b1], t0lo, op1_offset);
-                    gen_sse_epp_ymm(s, sse_op_table4[3][b1], t0hi, op1_offset);
-                    for (i = 0; i < 4; i++) {
-                        tcg_gen_ld_i64(tcg_ctx, a, tcg_ctx->cpu_env,
-                                       t0lo + offsetof(ZMMReg, ZMM_Q(i)));
-                        tcg_gen_ld_i64(tcg_ctx, u, tcg_ctx->cpu_env,
-                                       t0hi + offsetof(ZMMReg, ZMM_Q(i)));
-                        tcg_gen_or_i64(tcg_ctx, a, a, u);
-                        tcg_gen_st_i64(tcg_ctx, a, tcg_ctx->cpu_env,
-                                       op1_offset + offsetof(ZMMReg, ZMM_Q(i)));
-                    }
-                    tcg_temp_free_i64(tcg_ctx, a);
-                    tcg_temp_free_i64(tcg_ctx, u);
-                }
-                if (lc >= 0x0c) { /* invert: c/d/e/f */
-                    TCGv_i64 a = tcg_temp_new_i64(tcg_ctx);
-                    for (i = 0; i < 4; i++) {
-                        tcg_gen_ld_i64(tcg_ctx, a, tcg_ctx->cpu_env,
-                                       op1_offset + offsetof(ZMMReg, ZMM_Q(i)));
-                        tcg_gen_not_i64(tcg_ctx, a, a);
-                        tcg_gen_st_i64(tcg_ctx, a, tcg_ctx->cpu_env,
-                                       op1_offset + offsetof(ZMMReg, ZMM_Q(i)));
-                    }
-                    tcg_temp_free_i64(tcg_ctx, a);
-                }
-            }
-            return true;
+        val = x86_ldub_code(env, s) & 0x1f;
+        gen_sse_vex_merge_src1_ymm(s, reg, &op2_offset);
+        for (int lane = 0; lane < 2; lane++) {
+            int off = lane * YMM_HI_LANE_OFF;
+            tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
+                             op1_offset + off);
+            tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env,
+                             op2_offset + off);
+            gen_sse_compare(s, b1, s->ptr0, s->ptr1, val);
         }
+        return true;
     }
 
     if (b == 0x71 || b == 0x72 || b == 0x73) {
@@ -5786,6 +5808,25 @@ static bool gen_x86_fma(CPUX86State *env, DisasContext *s, int b, int modrm,
     return true;
 }
 
+/* Whether the opcode B with mandatory prefix B1 is a scalar operation,
+ * which ignores VEX.L. For 0F 3A, SUB is the opcode after it. */
+static bool vex_scalar_form(int b, int b1, int sub)
+{
+    switch (b) {
+    case 0x3a: /* vroundss, vroundsd */
+        return b1 == 1 && (sub == 0x0a || sub == 0x0b);
+    case 0x10: case 0x11: case 0x2a: case 0x2c: case 0x2d: case 0x51:
+    case 0x58: case 0x59: case 0x5a: case 0x5c: case 0x5d: case 0x5e:
+    case 0x5f: case 0xc2:
+        return b1 >= 2;
+    case 0x52: case 0x53:
+        return b1 == 2;
+    case 0x2e: case 0x2f:
+        return b1 <= 1;
+    }
+    return false;
+}
+
 static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     target_ulong pc_start, int rex_r)
 {
@@ -5801,12 +5842,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     MemOp ot;
 
     b &= 0xff;
-    if (s->prefix & PREFIX_DATA)
-        b1 = 1;
-    else if (s->prefix & PREFIX_REPZ)
+    /* F3 or F2 selects the operation even when 66 is also present. */
+    if (s->prefix & PREFIX_REPZ)
         b1 = 2;
     else if (s->prefix & PREFIX_REPNZ)
         b1 = 3;
+    else if (s->prefix & PREFIX_DATA)
+        b1 = 1;
     else
         b1 = 0;
 #ifdef TARGET_X86_64
@@ -6030,6 +6072,12 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     if (is_xmm)
         reg |= rex_r;
     mod = (modrm >> 6) & 3;
+    /* Scalar VEX operations ignore VEX.L: they work on the low element and
+     * zero bits 255:128 of the destination like any 128-bit VEX form. */
+    if ((s->prefix & PREFIX_VEX) && s->vex_l &&
+        vex_scalar_form(b, b1, modrm)) {
+        s->vex_l = 0;
+    }
     /* VEX.L=1 (256-bit, YMM): handled lane-wise by gen_sse_256; anything it
      * does not recognize falls through to #UD. */
     if (s->vex_l != 0) {
@@ -6046,7 +6094,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 goto illegal_op;
             }
             gen_lea_modrm(env, s, modrm);
-            gen_stq_env_A0(s, offsetof(CPUX86State, fpregs[reg].mmx));
+            gen_stq_env_A0(s, offsetof(CPUX86State, fpregs[reg & 7].mmx));
             break;
         case 0x1e7: /* movntdq */
         case 0x02b: /* movntps */
@@ -6086,13 +6134,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             if (s->dflag == MO_64) {
                 gen_ldst_modrm(env, s, modrm, MO_64, OR_TMP0, 0);
                 tcg_gen_st_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                              offsetof(CPUX86State, fpregs[reg].mmx));
+                              offsetof(CPUX86State, fpregs[reg & 7].mmx));
             } else
 #endif
             {
                 gen_ldst_modrm(env, s, modrm, MO_32, OR_TMP0, 0);
                 tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
-                                 offsetof(CPUX86State,fpregs[reg].mmx));
+                                 offsetof(CPUX86State,fpregs[reg & 7].mmx));
                 tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
                 gen_helper_movl_mm_T0_mmx(tcg_ctx, s->ptr0, s->tmp2_i32);
             }
@@ -6124,13 +6172,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         case 0x6f: /* movq mm, ea */
             if (mod != 3) {
                 gen_lea_modrm(env, s, modrm);
-                gen_ldq_env_A0(s, offsetof(CPUX86State, fpregs[reg].mmx));
+                gen_ldq_env_A0(s, offsetof(CPUX86State, fpregs[reg & 7].mmx));
             } else {
                 rm = (modrm & 7);
                 tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                               offsetof(CPUX86State,fpregs[rm].mmx));
+                               offsetof(CPUX86State,fpregs[rm & 7].mmx));
                 tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                               offsetof(CPUX86State,fpregs[reg].mmx));
+                               offsetof(CPUX86State,fpregs[reg & 7].mmx));
             }
             mmx_write_reg = reg;
             break;
@@ -6301,6 +6349,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                         offsetof(CPUX86State,xmm_regs[reg].ZMM_L(0)));
             gen_op_movl(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_L(3)),
                         offsetof(CPUX86State,xmm_regs[reg].ZMM_L(2)));
+            if (s->prefix & PREFIX_VEX) {
+                gen_clear_ymmh(s, reg);
+            }
             break;
         case 0x312: /* movddup */
             if ((s->prefix & PREFIX_VEX) && s->vex_v != 0)
@@ -6316,6 +6367,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             }
             gen_op_movq(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(1)),
                         offsetof(CPUX86State,xmm_regs[reg].ZMM_Q(0)));
+            if (s->prefix & PREFIX_VEX) {
+                gen_clear_ymmh(s, reg);
+            }
             break;
         case 0x016: /* movhps */
         case 0x116: /* movhpd */
@@ -6368,6 +6422,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                         offsetof(CPUX86State,xmm_regs[reg].ZMM_L(1)));
             gen_op_movl(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_L(2)),
                         offsetof(CPUX86State,xmm_regs[reg].ZMM_L(3)));
+            if (s->prefix & PREFIX_VEX) {
+                gen_clear_ymmh(s, reg);
+            }
             break;
         case 0x178:
         case 0x378:
@@ -6394,13 +6451,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
 #ifdef TARGET_X86_64
             if (s->dflag == MO_64) {
                 tcg_gen_ld_i64(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                               offsetof(CPUX86State,fpregs[reg].mmx));
+                               offsetof(CPUX86State,fpregs[reg & 7].mmx));
                 gen_ldst_modrm(env, s, modrm, MO_64, OR_TMP0, 1);
             } else
 #endif
             {
                 tcg_gen_ld32u_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                                 offsetof(CPUX86State,fpregs[reg].mmx.MMX_L(0)));
+                                 offsetof(CPUX86State,fpregs[reg & 7].mmx.MMX_L(0)));
                 gen_ldst_modrm(env, s, modrm, MO_32, OR_TMP0, 1);
             }
             break;
@@ -6442,11 +6499,11 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         case 0x7f: /* movq ea, mm */
             if (mod != 3) {
                 gen_lea_modrm(env, s, modrm);
-                gen_stq_env_A0(s, offsetof(CPUX86State, fpregs[reg].mmx));
+                gen_stq_env_A0(s, offsetof(CPUX86State, fpregs[reg & 7].mmx));
             } else {
                 rm = (modrm & 7);
-                gen_op_movq(s, offsetof(CPUX86State, fpregs[rm].mmx),
-                            offsetof(CPUX86State,fpregs[reg].mmx));
+                gen_op_movq(s, offsetof(CPUX86State, fpregs[rm & 7].mmx),
+                            offsetof(CPUX86State,fpregs[reg & 7].mmx));
                 mmx_write_reg = rm;
             }
             break;
@@ -6489,6 +6546,19 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 tcg_gen_ld32u_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
                                  offsetof(CPUX86State, xmm_regs[reg].ZMM_L(0)));
                 gen_op_st_v(s, MO_32, s->T0, s->A0);
+            } else if (s->prefix & PREFIX_VEX) {
+                /* dst[31:0] = src[31:0], dst[127:32] = VEX.vvvv[127:32],
+                 * dst[255:128] = 0. Read src first: dst may be VEX.vvvv. */
+                TCGv_i32 low = tcg_temp_new_i32(tcg_ctx);
+                rm = (modrm & 7) | REX_B(s);
+                tcg_gen_ld_i32(tcg_ctx, low, tcg_ctx->cpu_env,
+                               offsetof(CPUX86State, xmm_regs[reg].ZMM_L(0)));
+                gen_op_movo(s, offsetof(CPUX86State, xmm_regs[rm]),
+                            offsetof(CPUX86State, xmm_regs[s->vex_v]));
+                tcg_gen_st_i32(tcg_ctx, low, tcg_ctx->cpu_env,
+                               offsetof(CPUX86State, xmm_regs[rm].ZMM_L(0)));
+                tcg_temp_free_i32(tcg_ctx, low);
+                gen_clear_ymmh(s, rm);
             } else {
                 rm = (modrm & 7) | REX_B(s);
                 gen_op_movl(s, offsetof(CPUX86State, xmm_regs[rm].ZMM_L(0)),
@@ -6500,6 +6570,19 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 gen_lea_modrm(env, s, modrm);
                 gen_stq_env_A0(s, offsetof(CPUX86State,
                                            xmm_regs[reg].ZMM_Q(0)));
+            } else if (s->prefix & PREFIX_VEX) {
+                /* dst[63:0] = src[63:0], dst[127:64] = VEX.vvvv[127:64],
+                 * dst[255:128] = 0. Read src first: dst may be VEX.vvvv. */
+                TCGv_i64 low = tcg_temp_new_i64(tcg_ctx);
+                rm = (modrm & 7) | REX_B(s);
+                tcg_gen_ld_i64(tcg_ctx, low, tcg_ctx->cpu_env,
+                               offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(0)));
+                gen_op_movo(s, offsetof(CPUX86State, xmm_regs[rm]),
+                            offsetof(CPUX86State, xmm_regs[s->vex_v]));
+                tcg_gen_st_i64(tcg_ctx, low, tcg_ctx->cpu_env,
+                               offsetof(CPUX86State, xmm_regs[rm].ZMM_Q(0)));
+                tcg_temp_free_i64(tcg_ctx, low);
+                gen_clear_ymmh(s, rm);
             } else {
                 rm = (modrm & 7) | REX_B(s);
                 gen_op_movq(s, offsetof(CPUX86State, xmm_regs[rm].ZMM_Q(0)),
@@ -6532,7 +6615,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         case 0x171: /* shift xmm, im */
         case 0x172:
         case 0x173:
-            if (b1 >= 2) {
+            if (b1 >= 2 || mod != 3) {
                 goto unknown_op;
             }
             val = x86_ldub_code(env, s);
@@ -6572,7 +6655,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 }
             } else {
                 rm = (modrm & 7);
-                op2_offset = offsetof(CPUX86State,fpregs[rm].mmx);
+                op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
             }
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op2_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op1_offset);
@@ -6611,7 +6694,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 gen_ldq_env_A0(s, op2_offset);
             } else {
                 rm = (modrm & 7);
-                op2_offset = offsetof(CPUX86State,fpregs[rm].mmx);
+                op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
             }
             op1_offset = offsetof(CPUX86State,xmm_regs[reg]);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
@@ -6631,6 +6714,11 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             ot = mo_64_32(s->dflag);
             gen_ldst_modrm(env, s, modrm, ot, OR_TMP0, 0);
             op1_offset = offsetof(CPUX86State,xmm_regs[reg]);
+            if (s->prefix & PREFIX_VEX) {
+                /* The rest of the low 128 bits comes from VEX.vvvv. */
+                gen_op_movo(s, op1_offset,
+                            offsetof(CPUX86State, xmm_regs[s->vex_v]));
+            }
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
             if (ot == MO_32) {
                 SSEFunc_0_epi sse_fn_epi = sse_op_table3ai[(b >> 8) & 1];
@@ -6644,20 +6732,31 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 goto illegal_op;
 #endif
             }
+            if (s->prefix & PREFIX_VEX) {
+                gen_clear_ymmh(s, reg);
+            }
             break;
         case 0x02c: /* cvttps2pi */
         case 0x12c: /* cvttpd2pi */
         case 0x02d: /* cvtps2pi */
         case 0x12d: /* cvtpd2pi */
-            gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
             if (mod != 3) {
                 gen_lea_modrm(env, s, modrm);
                 op2_offset = offsetof(CPUX86State,xmm_t0);
-                gen_ldo_env_A0_legacy_sse(s, op2_offset);
+                if (b1) {
+                    gen_ldo_env_A0_legacy_sse(s, op2_offset);
+                } else {
+                    /* The single-precision forms read an m64, which need
+                     * not be aligned. */
+                    gen_ldq_env_A0(s, op2_offset + offsetof(ZMMReg, ZMM_Q(0)));
+                }
             } else {
                 rm = (modrm & 7) | REX_B(s);
                 op2_offset = offsetof(CPUX86State,xmm_regs[rm]);
             }
+            /* Enter MMX state only once the source has been read: a fault
+             * on it leaves the x87 state as it was. */
+            gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
             op1_offset = offsetof(CPUX86State,fpregs[reg & 7].mmx);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset);
@@ -6733,7 +6832,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             } else {
                 val &= 3;
                 tcg_gen_st16_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                                offsetof(CPUX86State,fpregs[reg].mmx.MMX_W(val)));
+                                offsetof(CPUX86State,fpregs[reg & 7].mmx.MMX_W(val)));
                 mmx_write_reg = reg;
             }
             break;
@@ -6752,7 +6851,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 val &= 3;
                 rm = (modrm & 7);
                 tcg_gen_ld16u_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                                offsetof(CPUX86State,fpregs[rm].mmx.MMX_W(val)));
+                                offsetof(CPUX86State,fpregs[rm & 7].mmx.MMX_W(val)));
             }
             reg = ((modrm >> 3) & 7) | rex_r;
             gen_op_mov_reg_v(s, ot, reg, s->T0);
@@ -6768,16 +6867,25 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                             offsetof(CPUX86State,xmm_regs[reg].ZMM_Q(0)));
                 gen_op_movq_env_0(s,
                                   offsetof(CPUX86State, xmm_regs[rm].ZMM_Q(1)));
+                if (s->prefix & PREFIX_VEX) {
+                    gen_clear_ymmh(s, rm);
+                }
             }
             break;
         case 0x2d6: /* movq2dq */
+            if (mod != 3) {
+                goto illegal_op;
+            }
             gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
             rm = (modrm & 7);
             gen_op_movq(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(0)),
-                        offsetof(CPUX86State,fpregs[rm].mmx));
+                        offsetof(CPUX86State,fpregs[rm & 7].mmx));
             gen_op_movq_env_0(s, offsetof(CPUX86State, xmm_regs[reg].ZMM_Q(1)));
             break;
         case 0x3d6: /* movdq2q */
+            if (mod != 3) {
+                goto illegal_op;
+            }
             gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
             rm = (modrm & 7) | REX_B(s);
             gen_op_movq(s, offsetof(CPUX86State, fpregs[reg & 7].mmx),
@@ -6798,7 +6906,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             } else {
                 rm = (modrm & 7);
                 tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
-                                 offsetof(CPUX86State, fpregs[rm].mmx));
+                                 offsetof(CPUX86State, fpregs[rm & 7].mmx));
                 gen_helper_pmovmskb_mmx(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env, s->ptr0);
             }
             reg = ((modrm >> 3) & 7) | rex_r;
@@ -6834,7 +6942,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             /* VTESTPS/PD xmm: the bitwise flag reduction is identical to
                PTEST, with VEX.vvvv reserved and VEX.W required to be zero. */
             if ((s->prefix & PREFIX_VEX) &&
-                ((b == 0x0e && b1 == 0) || (b == 0x0f && b1 == 1))) {
+                (b == 0x0e || b == 0x0f) && b1 == 1) {
                 int op1 = offsetof(CPUX86State, xmm_regs[reg]);
                 int op2;
                 if (s->vex_w || s->vex_v != 0)
@@ -7159,6 +7267,10 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             }
             if (!(s->cpuid_ext_features & sse_op_table6[b].ext_mask))
                 goto illegal_op;
+            /* VCVTPH2PS has no legacy SSE form. */
+            if (b == 0x13 && !(s->prefix & PREFIX_VEX)) {
+                goto illegal_op;
+            }
 
             if (b1) {
                 op1_offset = offsetof(CPUX86State,xmm_regs[reg]);
@@ -7202,9 +7314,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     }
                 }
             } else {
-                op1_offset = offsetof(CPUX86State,fpregs[reg].mmx);
+                op1_offset = offsetof(CPUX86State,fpregs[reg & 7].mmx);
                 if (mod == 3) {
-                    op2_offset = offsetof(CPUX86State,fpregs[rm].mmx);
+                    op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
                 } else {
                     op2_offset = offsetof(CPUX86State,mmx_t0);
                     gen_lea_modrm(env, s, modrm);
@@ -7246,7 +7358,6 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             switch (b) {
             case 0x3f0: /* crc32 Gd,Eb */
             case 0x3f1: /* crc32 Gd,Ey */
-            do_crc32:
                 if (!(s->cpuid_ext_features & CPUID_EXT_SSE42)) {
                     goto illegal_op;
                 }
@@ -7265,15 +7376,8 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 gen_op_mov_reg_v(s, ot, reg, s->T0);
                 break;
 
-            case 0x1f0: /* crc32 or movbe */
-            case 0x1f1:
-                /* For these insns, the f3 prefix is supposed to have priority
-                   over the 66 prefix, but that's not what we implement above
-                   setting b1.  */
-                if (s->prefix & PREFIX_REPNZ) {
-                    goto do_crc32;
-                }
-                /* FALLTHRU */
+            case 0x1f0: /* movbe Gw,Mw */
+            case 0x1f1: /* movbe Mw,Gw */
             case 0x0f0: /* movbe Gy,My */
             case 0x0f1: /* movbe My,Gy */
                 if (!(s->cpuid_ext_features & CPUID_EXT_MOVBE)) {
@@ -7810,6 +7914,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     tcg_gen_st_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
                                    doff + offsetof(ZMMReg, ZMM_L(i)));
                 }
+                gen_clear_ymmh(s, reg);
                 break;
             }
 
@@ -7889,6 +7994,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     tcg_temp_free_i32(tcg_ctx, bv);
                     tcg_temp_free_i32(tcg_ctx, z);
                 }
+                gen_clear_ymmh(s, reg);
                 break;
             }
 
@@ -8101,14 +8207,17 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     } else if (b == 0x0b) { /* roundsd: scalar m64 source */
                         gen_ldq_env_A0(
                             s, offsetof(CPUX86State, xmm_t0.ZMM_D(0)));
+                    } else if ((b & 0xfc) == 0x60) {
+                        /* PCMPxSTRx operands need not be aligned. */
+                        gen_ldo_env_A0(s, op2_offset);
                     } else {
                         gen_ldo_env_A0_legacy_sse(s, op2_offset);
                     }
                 }
             } else {
-                op1_offset = offsetof(CPUX86State,fpregs[reg].mmx);
+                op1_offset = offsetof(CPUX86State,fpregs[reg & 7].mmx);
                 if (mod == 3) {
-                    op2_offset = offsetof(CPUX86State,fpregs[rm].mmx);
+                    op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
                 } else {
                     op2_offset = offsetof(CPUX86State,mmx_t0);
                     gen_lea_modrm(env, s, modrm);
@@ -8140,6 +8249,11 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             if ((s->prefix & PREFIX_VEX) && b1 &&
                 (b < 0x60 || b > 0x63)) {
                 gen_clear_ymmh(s, reg);
+            }
+            /* VPCMPESTRM and VPCMPISTRM write XMM0; the index forms write
+             * only ECX. */
+            if ((s->prefix & PREFIX_VEX) && (b == 0x60 || b == 0x62)) {
+                gen_clear_ymmh(s, 0);
             }
             break;
 
@@ -8264,14 +8378,14 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 op2_offset = offsetof(CPUX86State,xmm_regs[rm]);
             }
         } else {
-            op1_offset = offsetof(CPUX86State,fpregs[reg].mmx);
+            op1_offset = offsetof(CPUX86State,fpregs[reg & 7].mmx);
             if (mod != 3) {
                 gen_lea_modrm(env, s, modrm);
                 op2_offset = offsetof(CPUX86State,mmx_t0);
                 gen_ldq_env_A0(s, op2_offset);
             } else {
             rm = (modrm & 7);
-            op2_offset = offsetof(CPUX86State,fpregs[rm].mmx);
+            op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
         }
     }
     if ((s->prefix & PREFIX_VEX) && is_xmm && sse_vex_3op_table1(b)) {
@@ -8301,15 +8415,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             sse_fn_ppi(tcg_ctx, s->ptr0, s->ptr1, tcg_const_i32(tcg_ctx, val));
             break;
         case 0xc2:
-            /* compare insns */
-            val = x86_ldub_code(env, s);
-            if (val >= 8)
-                goto unknown_op;
-            sse_fn_epp = sse_op_table4[val][b1];
-
+            /* compare insns: the processor ignores the predicate bits
+             * above the three legacy or five VEX ones. */
+            val = x86_ldub_code(env, s) &
+                  ((s->prefix & PREFIX_VEX) ? 0x1f : 0x07);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset);
-            sse_fn_epp(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
+            gen_sse_compare(s, b1, s->ptr0, s->ptr1, val);
             break;
         case 0xf7:
             /* maskmov : we must prepare A0 */
@@ -9040,7 +9152,7 @@ static bool vex_opcode_uses_vector_decoder(int b)
            (b >= 0x138 && b <= 0x13a) ||
            (b >= 0x150 && b <= 0x179) ||
            (b >= 0x17c && b <= 0x17f) || b == 0x1c2 || b == 0x1c4 ||
-           b == 0x1c5 || b == 0x1c6 ||
+           b == 0x1c5 || b == 0x1c6 || b == 0x1ae ||
            (b >= 0x1d0 && b <= 0x1fe);
 }
 
@@ -17598,6 +17710,19 @@ static bool relativeBranchIs16Bit(DisasContext *s, CPUX86State *env,
   return dflag == MO_16 && (!CODE64(s) || !IS_INTEL_CPU(env));
 }
 
+/* Near CALL, RET and indirect JMP in long mode: Intel ignores 66H as for
+ * the relative branches, so the target, return address and stack slot
+ * keep 64 bits. Returns the operand size to use and makes the stack
+ * helpers use it too. */
+static MemOp near_branch_dflag(DisasContext *s, CPUX86State *env, MemOp dflag)
+{
+    if (CODE64(s) && IS_INTEL_CPU(env)) {
+        s->dflag = MO_64;
+        return MO_64;
+    }
+    return dflag;
+}
+
 /* A code callback sees the current EIP and lazy flags before the
  * instruction starts. Unlike a fault inside a memory operation, a stop
  * here needs no recovery from a host PC. Return to dispatch with the
@@ -17623,6 +17748,140 @@ static void gen_trace_exit(TCGContext *ctx)
 
 /* convert one instruction. s->base.is_jmp is set if the translation must
    be stopped. Return the next pc value */
+/* The VEX forms the processor accepts; see vex-forms.def. Masks are
+ * indexed by map - 1, mandatory prefix and opcode. */
+static const uint16_t vex_forms[3][4][256] = {
+#define X86_VEX_FORMS(map, op, pp, mask) [(map) - 1][pp][op] = (mask),
+#include "vex-forms.def"
+#undef X86_VEX_FORMS
+};
+
+static const struct {
+    uint8_t map, op, pp;
+} vex_no_forms[] = {
+#define X86_VEX_NO_FORMS(map, op, pp) {map, op, pp},
+#include "vex-forms.def"
+#undef X86_VEX_NO_FORMS
+};
+
+static const struct {
+    uint8_t map, op, pp;
+    uint16_t mask[8];
+} vex_group_forms[] = {
+#define X86_VEX_GROUP_FORMS(map, op, pp, ...) {map, op, pp, {__VA_ARGS__}},
+#include "vex-forms.def"
+#undef X86_VEX_GROUP_FORMS
+};
+
+/* Whether the VEX-encoded instruction whose opcode byte B was just read is
+ * a form the processor accepts: VEX.L, VEX.W, an unused VEX.vvvv and the
+ * kind of ModRM operand must match one. Opcodes with no known form are
+ * left to the decoder unless they have no VEX form at all. The opcode and
+ * ModRM bytes are peeked. */
+static bool vex_form_allowed(CPUX86State *env, DisasContext *s, int b)
+{
+    TCGContext *tcg_ctx = env->uc->tcg_ctx;
+    target_ulong pc = s->pc;
+    int map = s->vex_map, op, pp, modrm, form;
+    uint16_t mask;
+
+    if (map < 1 || map > 3) {
+        return true;
+    }
+    /* Leave an overlong instruction to the decoder's length fault. */
+    if (s->pc + 2 - s->pc_start > X86_MAX_INSN_LENGTH) {
+        return true;
+    }
+    if (map == 1) {
+        op = b & 0xff;
+        /* 0F 38 and 0F 3A escapes exist only outside VEX. */
+        if (op == 0x38 || op == 0x3a) {
+            return false;
+        }
+    } else {
+        op = translator_ldub(tcg_ctx, env, pc++);
+    }
+    pp = s->prefix & PREFIX_DATA    ? 1
+         : s->prefix & PREFIX_REPZ  ? 2
+         : s->prefix & PREFIX_REPNZ ? 3
+                                    : 0;
+    modrm = translator_ldub(tcg_ctx, env, pc);
+    form = s->vex_l << 3 | s->vex_w << 2 |
+           ((CODE64(s) ? s->vex_v : s->vex_v & 7) == 0) << 1 |
+           ((modrm >> 6) != 3);
+    for (size_t i = 0; i < ARRAY_SIZE(vex_group_forms); i++) {
+        if (vex_group_forms[i].map == map && vex_group_forms[i].op == op &&
+            vex_group_forms[i].pp == pp) {
+            return vex_group_forms[i].mask[(modrm >> 3) & 7] >> form & 1;
+        }
+    }
+    mask = vex_forms[map - 1][pp][op];
+    if (mask) {
+        return mask >> form & 1;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(vex_no_forms); i++) {
+        if (vex_no_forms[i].map == map && vex_no_forms[i].op == op &&
+            vex_no_forms[i].pp == pp) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Whether LOCK may prefix the instruction whose opcode byte B was just
+ * read. Only the read-modify-write instructions the architecture lists take
+ * LOCK, and only with a memory destination; anything else raises #UD. The
+ * opcode and ModRM bytes after B are peeked, not consumed. */
+static bool lock_prefix_allowed(CPUX86State *env, DisasContext *s, int b)
+{
+    TCGContext *tcg_ctx = env->uc->tcg_ctx;
+    target_ulong pc = s->pc;
+    int modrm, reg;
+
+    /* Leave an overlong instruction to the decoder's length fault. */
+    if (s->pc + 2 - s->pc_start > X86_MAX_INSN_LENGTH) {
+        return true;
+    }
+    if (b == 0x0f) {
+        b = 0x100 | translator_ldub(tcg_ctx, env, pc++);
+    }
+    switch (b) {
+    case 0x00: case 0x01: case 0x08: case 0x09: case 0x10: case 0x11:
+    case 0x18: case 0x19: case 0x20: case 0x21: case 0x28: case 0x29:
+    case 0x30: case 0x31: case 0x80: case 0x81: case 0x82: case 0x83:
+    case 0x86: case 0x87: case 0xf6: case 0xf7: case 0xfe: case 0xff:
+    case 0x1ab: case 0x1b0: case 0x1b1: case 0x1b3: case 0x1ba:
+    case 0x1bb: case 0x1c0: case 0x1c1: case 0x1c7:
+        break;
+    case 0x120: case 0x122:
+        /* AMD's alternative encoding of CR8 accesses. */
+        if (!(s->cpuid_ext3_features & CPUID_EXT3_CR8LEG)) {
+            return false;
+        }
+        return ((translator_ldub(tcg_ctx, env, pc) >> 3) & 7) == 0;
+    default:
+        return false;
+    }
+    modrm = translator_ldub(tcg_ctx, env, pc);
+    if ((modrm >> 6) == 3) {
+        return false;
+    }
+    reg = (modrm >> 3) & 7;
+    switch (b) {
+    case 0x80: case 0x81: case 0x82: case 0x83:
+        return reg != 7;
+    case 0xf6: case 0xf7:
+        return reg == 2 || reg == 3;
+    case 0xfe: case 0xff:
+        return reg < 2;
+    case 0x1ba:
+        return reg >= 5;
+    case 0x1c7:
+        return reg == 1;
+    }
+    return true;
+}
+
 static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -17679,6 +17938,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         set_cc_op(s, CC_OP_DYNAMIC);
     }
 
+    /* Where the instruction's own ops begin, for gen_illegal_opcode. */
+    s->insn_ops = tcg_last_op(tcg_ctx);
+    s->near_branch_checked = false;
+    s->insn_cc_op = s->cc_op;
+    s->insn_cc_op_dirty = s->cc_op_dirty;
     s->override = -1;
 
 #ifdef TARGET_X86_64
@@ -17690,6 +17954,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     s->vex_l = 0;
     s->vex_w = 0;
     s->vex_v = 0;
+    s->vex_map = 0;
     if (sigsetjmp(s->jmpbuf, 0) != 0) {
         gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
         return s->pc;
@@ -17707,12 +17972,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     b = x86_ldub_code(env, s);
     /* Collect prefixes.  */
     switch (b) {
+    /* Of F2 and F3, the one nearer the opcode takes effect. */
     case 0xf3:
         prefixes |= PREFIX_REPZ;
+        prefixes &= ~PREFIX_REPNZ;
         prefix_count++;
         goto next_byte;
     case 0xf2:
         prefixes |= PREFIX_REPNZ;
+        prefixes &= ~PREFIX_REPZ;
         prefix_count++;
         goto next_byte;
     case 0xf0:
@@ -17816,6 +18084,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 /* 2-byte VEX prefix: RVVVVlpp, implied 0f leading opcode byte */
                 vex3 = vex2;
                 b = x86_ldub_code(env, s) | 0x100;
+                s->vex_map = 1;
             } else {
                 /* 3-byte VEX prefix: RXBmmmmm wVVVVlpp */
 #ifdef TARGET_X86_64
@@ -17824,6 +18093,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 #endif
                 vex3 = x86_ldub_code(env, s);
                 rex_w = (vex3 >> 7) & 1;
+                s->vex_map = vex2 & 0x1f;
                 switch (vex2 & 0x1f) {
                 case 0x01: /* Implied 0f leading opcode bytes.  */
                     b = x86_ldub_code(env, s) | 0x100;
@@ -17928,6 +18198,17 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             !vex_opcode_uses_vector_decoder(b)) {
             goto illegal_op;
         }
+    }
+
+    if ((prefixes & PREFIX_VEX) && !vex_form_allowed(env, s, b)) {
+        goto illegal_op;
+    }
+
+    /* REX2 and EVEX decode their own LOCK rules. */
+    if ((prefixes & PREFIX_LOCK) &&
+        !(CODE64(s) && (b == 0x62 || b == 0xd5)) &&
+        !lock_prefix_allowed(env, s, b)) {
+        goto illegal_op;
     }
 
     /* now check op code */
@@ -18396,10 +18677,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_inc(s, ot, opreg, -1);
             break;
         case 2: /* call Ev */
+            dflag = near_branch_dflag(s, env, dflag);
             /* XXX: optimize if memory (no 'and' is necessary) */
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
             }
+            /* The SDM raises #GP for a non-canonical target before the
+             * push; some cores still write the return address. */
+            gen_check_target_in_T0(s);
             next_eip = s->pc - s->cs_base;
             tcg_gen_movi_tl(tcg_ctx, s->T1, next_eip);
             gen_push_v(s, s->T1);
@@ -18428,6 +18713,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_jr(s, s->tmp4);
             break;
         case 4: /* jmp Ev */
+            dflag = near_branch_dflag(s, env, dflag);
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
             }
@@ -20031,13 +20317,17 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         /* control */
     case 0xc2: /* ret im */
         val = x86_lduw_code(env, s);
+        dflag = near_branch_dflag(s, env, dflag);
         ot = gen_pop_T0(s);
+        gen_check_target_in_T0(s);
         gen_stack_update(s, val + (1 << ot));
         /* Note that gen_pop_T0 uses a zero-extending load.  */
         gen_near_return(s);
         break;
     case 0xc3: /* ret */
+        dflag = near_branch_dflag(s, env, dflag);
         ot = gen_pop_T0(s);
+        gen_check_target_in_T0(s);
         gen_pop_update(s, ot);
         /* Note that gen_pop_T0 uses a zero-extending load.  */
         gen_near_return(s);
@@ -20091,6 +20381,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         break;
     case 0xe8: /* call im */
         {
+            dflag = near_branch_dflag(s, env, dflag);
             if (dflag != MO_16) {
                 tval = (int32_t)insn_get(env, s, MO_32);
             } else {
@@ -20685,15 +20976,17 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         if (prefixes & PREFIX_LOCK) {
             goto illegal_op;
         }
-        /* If REX_B is set, then this is xchg eax, r8d, not a nop.  */
-        if (REX_B(s)) {
-            goto do_xchg_reg_eax;
-        }
+        /* With F3 this is PAUSE whatever REX.B says; otherwise REX.B makes
+         * it xchg eax, r8d. */
         if (prefixes & PREFIX_REPZ) {
             gen_update_cc_op(s);
             gen_jmp_im(s, pc_start - s->cs_base);
             gen_helper_pause(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, s->pc - pc_start));
             s->base.is_jmp = DISAS_NORETURN;
+            break;
+        }
+        if (REX_B(s)) {
+            goto do_xchg_reg_eax;
         }
         break;
     case 0x9b: /* fwait */
@@ -21480,13 +21773,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         case 1: /* prefetchnt0 */
         case 2: /* prefetchnt0 */
         case 3: /* prefetchnt0 */
-            if (mod == 3)
-                goto illegal_op;
+            /* With a register operand these are reserved hint NOPs. */
             gen_nop_modrm(env, s, modrm);
             /* nothing more to do */
             break;
         case 4: /* prefetchrst2 */
-            if (mod == 3 || (prefixes & PREFIX_LOCK)) {
+            /* Without MOVRS the register form is a hint NOP like the
+             * others; PREFETCHRST2 itself takes only a memory operand. */
+            if ((mod == 3 &&
+                 (s->cpuid_7_1_eax_features & CPUID_7_1_EAX_MOVRS)) ||
+                (prefixes & PREFIX_LOCK)) {
                 goto illegal_op;
             }
             /* With PREFETCHRST this is PREFETCHRST2; without it the same
@@ -21801,7 +22097,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         break;
     /* MMX/3DNow!/SSE/SSE2/SSE3/SSSE3/SSE4 support */
     case 0x1c3: /* MOVNTI reg, mem */
-        if (!(s->cpuid_features & CPUID_SSE2))
+        if (!(s->cpuid_features & CPUID_SSE2) ||
+            (prefixes & (PREFIX_DATA | PREFIX_REPZ | PREFIX_REPNZ)))
             goto illegal_op;
         ot = mo_64_32(dflag);
         modrm = x86_ldub_code(env, s);
@@ -21814,10 +22111,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         break;
     case 0x1ae:
         modrm = x86_ldub_code(env, s);
+        /* VEX encodes only VLDMXCSR and VSTMXCSR here; vex-forms.def
+         * limits the forms to those two. */
+        if ((prefixes & PREFIX_VEX) && !x86_avx_enabled(s)) {
+            goto illegal_op;
+        }
         switch (modrm) {
         CASE_MODRM_MEM_OP(0): /* fxsave */
             if (!(s->cpuid_features & CPUID_FXSR)
-                || (prefixes & PREFIX_LOCK)) {
+                || (prefixes & (PREFIX_LOCK | PREFIX_DATA | PREFIX_REPZ |
+                                PREFIX_REPNZ))) {
                 goto illegal_op;
             }
             if ((s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK)) {
@@ -21830,7 +22133,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
         CASE_MODRM_MEM_OP(1): /* fxrstor */
             if (!(s->cpuid_features & CPUID_FXSR)
-                || (prefixes & PREFIX_LOCK)) {
+                || (prefixes & (PREFIX_LOCK | PREFIX_DATA | PREFIX_REPZ |
+                                PREFIX_REPNZ))) {
                 goto illegal_op;
             }
             if ((s->flags & HF_EM_MASK) || (s->flags & HF_TS_MASK)) {
@@ -21842,7 +22146,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             break;
 
         CASE_MODRM_MEM_OP(2): /* ldmxcsr */
-            if ((s->flags & HF_EM_MASK) || !(s->flags & HF_OSFXSR_MASK)) {
+            if ((s->flags & HF_EM_MASK) || !(s->flags & HF_OSFXSR_MASK) ||
+                (prefixes & (PREFIX_DATA | PREFIX_REPZ | PREFIX_REPNZ))) {
                 goto illegal_op;
             }
             if (s->flags & HF_TS_MASK) {
@@ -21855,7 +22160,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             break;
 
         CASE_MODRM_MEM_OP(3): /* stmxcsr */
-            if ((s->flags & HF_EM_MASK) || !(s->flags & HF_OSFXSR_MASK)) {
+            if ((s->flags & HF_EM_MASK) || !(s->flags & HF_OSFXSR_MASK) ||
+                (prefixes & (PREFIX_DATA | PREFIX_REPZ | PREFIX_REPNZ))) {
                 goto illegal_op;
             }
             if (s->flags & HF_TS_MASK) {
@@ -22062,11 +22368,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         }
         break;
 
-    case 0x10d: /* 3DNow! prefetch(w) */
+    case 0x10d: /* 3DNow! prefetch(w); hint NOPs with a register operand */
         modrm = x86_ldub_code(env, s);
-        mod = (modrm >> 6) & 3;
-        if (mod == 3)
-            goto illegal_op;
         gen_nop_modrm(env, s, modrm);
         break;
     case 0x1aa: /* rsm */
@@ -22300,6 +22603,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->iopl = (flags >> IOPL_SHIFT) & 3;
     dc->tf = (flags >> TF_SHIFT) & 1;
     dc->cc_op = CC_OP_DYNAMIC;
+    dc->insn_ops = NULL;
     dc->cc_op_dirty = false;
     dc->cs_base = cs_base;
     dc->popl_esp_hack = 0;

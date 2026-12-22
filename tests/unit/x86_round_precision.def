@@ -1,0 +1,22 @@
+/* Original rounding-precision regression data, NeverD contributors,
+ * 2026-12-21. Results recorded on an Intel Core i9-13900H rounding 1.5 in
+ * xmm1 with ROUNDSD xmm0, xmm1. */
+#ifdef UC_X86_ROUND_VALUE
+UC_X86_ROUND_VALUE(Code, 0x1000)
+UC_X86_ROUND_VALUE(PageBytes, 0x1000)
+UC_X86_ROUND_VALUE(Timeout, 1000000)
+UC_X86_ROUND_VALUE(OneAndHalf, 0x3ff8000000000000)
+#endif
+#ifdef UC_X86_ROUND_CASE
+/* Name, MXCSR before, MXCSR after, instruction bytes. */
+UC_X86_ROUND_CASE(Suppressed, 0x1f80, 0x1f80, 0x66, 0x0f, 0x3a, 0x0b, 0xc1,
+                  0x0c)
+UC_X86_ROUND_CASE(Signalled, 0x1f80, 0x1fa0, 0x66, 0x0f, 0x3a, 0x0b, 0xc1,
+                  0x04)
+UC_X86_ROUND_CASE(EarlierFlagKept, 0x1fa0, 0x1fa0, 0x66, 0x0f, 0x3a, 0x0b,
+                  0xc1, 0x0c)
+#endif
+#ifdef UC_X86_ROUND_TEST
+UC_X86_ROUND_TEST(GenericEntry)
+UC_X86_ROUND_TEST(ResidentEntry)
+#endif

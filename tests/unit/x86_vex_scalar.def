@@ -1,0 +1,41 @@
+/* Original scalar VEX regression data, NeverD contributors, 2026-12-21.
+ * Results recorded on an Intel Core i9-13900H. Every instruction sets
+ * VEX.L, which scalar operations ignore. */
+#ifdef UC_X86_SCALAR_VALUE
+UC_X86_SCALAR_VALUE(Code, 0x1000)
+UC_X86_SCALAR_VALUE(Data, 0x2000)
+UC_X86_SCALAR_VALUE(PageBytes, 0x1000)
+UC_X86_SCALAR_VALUE(Timeout, 1000000)
+UC_X86_SCALAR_VALUE(Memory, 0x3fc00000c0000000)
+UC_X86_SCALAR_VALUE(CarryOnly, 0x1)
+UC_X86_SCALAR_VALUE(Truncated, 5)
+#endif
+#ifdef UC_X86_SCALAR_INPUT
+/* ymm0, ymm1 and ymm2 before each instruction, low qword first. */
+UC_X86_SCALAR_INPUT(0, 0x40400000bf800000, 0x1111111122222222,
+                    0x3333333344444444, 0x5555555566666666)
+UC_X86_SCALAR_INPUT(1, 0x4000000040a00000, 0x7777777788888888,
+                    0x99999999aaaaaaaa, 0xbbbbbbbbcccccccc)
+UC_X86_SCALAR_INPUT(2, 0x4010000000000000, 0x3ff8000000000000,
+                    0xddddddddeeeeeeee, 0xffffffff01010101)
+#endif
+#ifdef UC_X86_SCALAR_YMM
+/* Name, ymm0 afterwards, instruction bytes. */
+UC_X86_SCALAR_YMM(AddSingle, 0x4000000040a00000, 0x7777777788888888, 0, 0,
+                  0xc5, 0xf6, 0x58, 0xc2)
+UC_X86_SCALAR_YMM(SquareRootDouble, 0x4000000000000000, 0x7777777788888888,
+                  0, 0, 0xc5, 0xf7, 0x51, 0xc2)
+UC_X86_SCALAR_YMM(LoadSingle, 0x00000000c0000000, 0, 0, 0, 0xc5, 0xfe, 0x10,
+                  0x03)
+UC_X86_SCALAR_YMM(RoundDouble, 0x4010000000000000, 0x7777777788888888, 0, 0,
+                  0xc4, 0xe3, 0x75, 0x0b, 0xc2, 0x04)
+#endif
+#ifdef UC_X86_SCALAR_BYTES
+/* vcomiss xmm0, xmm1 and vcvttss2si eax, xmm1. */
+UC_X86_SCALAR_BYTES(CompareSingle, 0xc5, 0xfc, 0x2f, 0xc1)
+UC_X86_SCALAR_BYTES(TruncateSingle, 0xc5, 0xfe, 0x2c, 0xc1)
+#endif
+#ifdef UC_X86_SCALAR_TEST
+UC_X86_SCALAR_TEST(GenericEntry)
+UC_X86_SCALAR_TEST(ResidentEntry)
+#endif

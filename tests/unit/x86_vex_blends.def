@@ -1,0 +1,33 @@
+/* Original VEX blend regression data, NeverD contributors, 2026-12-21.
+ * Results recorded on an Intel Core i9-13900H with ymm0 to ymm3 holding
+ * the inputs below before each instruction. */
+#ifdef UC_X86_BLEND_VALUE
+UC_X86_BLEND_VALUE(Code, 0x1000)
+UC_X86_BLEND_VALUE(PageBytes, 0x1000)
+UC_X86_BLEND_VALUE(Timeout, 1000000)
+#endif
+#ifdef UC_X86_BLEND_INPUT
+UC_X86_BLEND_INPUT(0, 0x1111111122222222, 0x3333333344444444,
+                   0x5555555566666666, 0x7777777788888888)
+UC_X86_BLEND_INPUT(1, 0x99999999aaaaaaaa, 0xbbbbbbbbcccccccc,
+                   0xddddddddeeeeeeee, 0xffffffff01010101)
+UC_X86_BLEND_INPUT(2, 0x3f80000040000000, 0x4040000040800000,
+                   0x0202020203030303, 0x0404040405050505)
+UC_X86_BLEND_INPUT(3, 0x8000000000000000, 0x0000000080000000,
+                   0x8080808080808080, 0x0000000000000000)
+#endif
+#ifdef UC_X86_BLEND_CASE
+/* Name, ymm0 afterwards, instruction bytes. */
+UC_X86_BLEND_CASE(BlendDwords, 0x3f800000aaaaaaaa, 0x40400000cccccccc, 0, 0,
+                  0xc4, 0xe3, 0x71, 0x02, 0xc2, 0x0a)
+UC_X86_BLEND_CASE(BlendSinglesBySign, 0x3f800000aaaaaaaa, 0xbbbbbbbb40800000,
+                  0, 0, 0xc4, 0xe3, 0x71, 0x4a, 0xc2, 0x30)
+UC_X86_BLEND_CASE(BlendBytesBySign, 0x3f999999aaaaaaaa, 0xbbbbbbbb40cccccc, 0,
+                  0, 0xc4, 0xe3, 0x71, 0x4c, 0xc2, 0x30)
+UC_X86_BLEND_CASE(CompareStringsMask, 0, 0, 0, 0, 0xc4, 0xe3, 0x79, 0x62,
+                  0xca, 0x08)
+#endif
+#ifdef UC_X86_BLEND_TEST
+UC_X86_BLEND_TEST(GenericEntry)
+UC_X86_BLEND_TEST(ResidentEntry)
+#endif

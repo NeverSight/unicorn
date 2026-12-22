@@ -1224,6 +1224,27 @@ if(UNICORN_HAS_X86)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_x86 test_x86_apx_state test_x86_approx14 test_x86_approx14_memory test_x86_approx28 test_x86_approx28_memory test_x86_vrange_vscalef test_x86_getexp_getmant)
     list(APPEND UNICORN_TEST_FILE
         test_x86_exception_ack
+        test_x86_lock_prefix
+        test_x86_mmx_rex
+        test_x86_horizontal_alias
+        test_x86_prefix_priority
+        test_x86_vector_test
+        test_x86_vex_forms
+        test_x86_vex_scalar
+        test_x86_compare_predicates
+        test_x86_vex_control
+        test_x86_vex_moves
+        test_x86_helper_store_faults
+        test_x86_round_precision
+        test_x86_vex_blends
+        test_x86_invalid_no_effect
+        test_x86_legacy_forms
+        test_x86_fpu_control_load
+        test_x86_near_branch_size
+        test_x86_unaligned_operands
+        test_x86_canonical_addresses
+        test_x86_noncanonical_branch
+        test_x86_denormal_operands
         test_x86_decode_boundaries
         test_x86_enter
         test_x86_enter_faults

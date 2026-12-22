@@ -1,0 +1,39 @@
+/* Original horizontal-operation regression data, NeverD contributors,
+ * 2026-12-21. Results recorded on an Intel Core i9-13900H. */
+#ifdef UC_X86_HORIZONTAL_VALUE
+UC_X86_HORIZONTAL_VALUE(Code, 0x1000)
+UC_X86_HORIZONTAL_VALUE(PageBytes, 0x1000)
+UC_X86_HORIZONTAL_VALUE(Timeout, 1000000)
+#endif
+#ifdef UC_X86_HORIZONTAL_XMM
+/* Name, register, input low and high qwords, result low and high qwords,
+ * instruction bytes; the source is the destination. */
+UC_X86_HORIZONTAL_XMM(AddDwords, UC_X86_REG_XMM1, 0x0000000200000001,
+                      0x0000000400000003, 0x0000000700000003,
+                      0x0000000700000003, 0x66, 0x0f, 0x38, 0x02, 0xc9)
+UC_X86_HORIZONTAL_XMM(AddWords, UC_X86_REG_XMM5, 0x0004000300020001,
+                      0x0008000700060005, 0x000f000b00070003,
+                      0x000f000b00070003, 0x66, 0x0f, 0x38, 0x01, 0xed)
+UC_X86_HORIZONTAL_XMM(AddSaturatedWords, UC_X86_REG_XMM2, 0x0002000170007000,
+                      0xffff80000003fffb, 0x8000fffe00037fff,
+                      0x8000fffe00037fff, 0x66, 0x0f, 0x38, 0x03, 0xd2)
+UC_X86_HORIZONTAL_XMM(SubtractDwords, UC_X86_REG_XMM3, 0x0000000900000005,
+                      0x0000000100000064, 0x00000063fffffffc,
+                      0x00000063fffffffc, 0x66, 0x0f, 0x38, 0x06, 0xdb)
+UC_X86_HORIZONTAL_XMM(SubtractSaturatedWords, UC_X86_REG_XMM4,
+                      0xffff7fff00018000, 0x0005000300000000,
+                      0xfffe00007fff8000, 0xfffe00007fff8000, 0x66, 0x0f,
+                      0x38, 0x07, 0xe4)
+UC_X86_HORIZONTAL_XMM(SubtractWords, UC_X86_REG_XMM6, 0x0001000400030001,
+                      0x80000002fff00010, 0x800200200003fffe,
+                      0x800200200003fffe, 0x66, 0x0f, 0x38, 0x05, 0xf6)
+#endif
+#ifdef UC_X86_HORIZONTAL_MMX
+/* phsubw mm0, mm0. */
+UC_X86_HORIZONTAL_MMX(SubtractMMXWords, 0, 0x001400070003000a,
+                      0xfff30007fff30007, 0x0f, 0x38, 0x05, 0xc0)
+#endif
+#ifdef UC_X86_HORIZONTAL_TEST
+UC_X86_HORIZONTAL_TEST(GenericEntry)
+UC_X86_HORIZONTAL_TEST(ResidentEntry)
+#endif

@@ -1,0 +1,39 @@
+/* Original compare-predicate regression data, NeverD contributors,
+ * 2026-12-21. Results recorded on an Intel Core i9-13900H with MXCSR 1F80h
+ * and ymm0 and ymm1 holding the inputs below before each instruction. */
+#ifdef UC_X86_COMPARE_VALUE
+UC_X86_COMPARE_VALUE(Code, 0x1000)
+UC_X86_COMPARE_VALUE(PageBytes, 0x1000)
+UC_X86_COMPARE_VALUE(Timeout, 1000000)
+UC_X86_COMPARE_VALUE(Control, 0x1f80)
+#endif
+#ifdef UC_X86_COMPARE_INPUT
+/* 1.0, quiet NaN, 2.0, -0.0, 5.0, 4.0, -infinity, a denormal. */
+UC_X86_COMPARE_INPUT(First, 0x3f800000, 0x7fc00000, 0x40000000, 0x80000000,
+                     0x40a00000, 0x40800000, 0xff800000, 0x00000001)
+/* 1.0, 1.0, 3.0, +0.0, 4.0, 5.0, -infinity, +0.0. */
+UC_X86_COMPARE_INPUT(Second, 0x3f800000, 0x3f800000, 0x40400000, 0x00000000,
+                     0x40800000, 0x40a00000, 0xff800000, 0x00000000)
+#endif
+#ifdef UC_X86_COMPARE_CASE
+/* Name, ymm0 dwords afterwards, MXCSR afterwards, instruction bytes. */
+UC_X86_COMPARE_CASE(LegacyIgnoresHighBits, 0xffffffff, 0, 0, 0xffffffff,
+                    0x40a00000, 0x40800000, 0xff800000, 0x00000001, 0x1f80,
+                    0x0f, 0xc2, 0xc1, 0x08)
+UC_X86_COMPARE_CASE(NotEqualOrdered, 0, 0, 0xffffffff, 0, 0, 0, 0, 0, 0x1f80,
+                    0xc5, 0xf8, 0xc2, 0xc1, 0x0c)
+UC_X86_COMPARE_CASE(GreaterQuiet, 0, 0, 0, 0, 0, 0, 0, 0, 0x1f80, 0xc5, 0xf8,
+                    0xc2, 0xc1, 0x1e)
+UC_X86_COMPARE_CASE(GreaterSignaling, 0, 0, 0, 0, 0, 0, 0, 0, 0x1f81, 0xc5,
+                    0xf8, 0xc2, 0xc1, 0x0e)
+UC_X86_COMPARE_CASE(GreaterOrEqualWide, 0xffffffff, 0, 0, 0xffffffff,
+                    0xffffffff, 0, 0xffffffff, 0xffffffff, 0x1f82, 0xc5, 0xfc,
+                    0xc2, 0xc1, 0x1d)
+UC_X86_COMPARE_CASE(EqualUnorderedScalar, 0xffffffff, 0x7fc00000, 0x40000000,
+                    0x80000000, 0, 0, 0, 0, 0x1f80, 0xc5, 0xfa, 0xc2, 0xc1,
+                    0x08)
+#endif
+#ifdef UC_X86_COMPARE_TEST
+UC_X86_COMPARE_TEST(GenericEntry)
+UC_X86_COMPARE_TEST(ResidentEntry)
+#endif
