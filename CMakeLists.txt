@@ -1273,6 +1273,7 @@ if(UNICORN_HAS_X86)
         test_x86_vector_load_faults
         test_x86_vector_store_faults
         test_x86_exit_reuse
+        test_x86_run_timer
         test_x86_cache_line_faults
         test_x86_avx_vnni
         test_x86_raptor_lake
@@ -1547,7 +1548,7 @@ if(UNICORN_BUILD_TESTS)
             add_test(test_x86_code_buffer test_x86_code_buffer)
         endif()
         set_property(TARGET test_pre_entry_deadline APPEND_STRING PROPERTY
-            LINK_FLAGS " -Wl,--wrap=pthread_create")
+            LINK_FLAGS " -Wl,--wrap=pthread_cond_signal")
         add_test(test_pre_entry_deadline test_pre_entry_deadline)
         set_tests_properties(test_pre_entry_deadline PROPERTIES TIMEOUT 15)
     endif()

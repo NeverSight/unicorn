@@ -1,6 +1,7 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
-/* Modified by NeverD contributors, 2026-12-19: x86 execution and observers. */
+/* Modified by NeverD contributors, 2026-12-22: x86 execution, observers and
+ * run timers. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -14,6 +15,9 @@
 
 #include <time.h> // nanosleep
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #include "uc_priv.h"
 
@@ -499,12 +503,15 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
     }
 }
 
+static void close_emu_timer(uc_engine *uc);
+
 UNICORN_EXPORT
 uc_err uc_close(uc_engine *uc)
 {
     int i;
     MemoryRegion *mr;
 
+    close_emu_timer(uc);
     if (!uc->init_done) {
         free(uc);
         return UC_ERR_OK;
@@ -1028,35 +1035,309 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
     return size ? UC_ERR_WRITE_UNMAPPED : UC_ERR_OK;
 }
 
-#define TIMEOUT_STEP 2 // microseconds
-static void *_timeout_fn(void *arg)
+/*
+ * One thread per engine serves every timed run: it sleeps until the
+ * deadline of the run in progress and then stops that run. A run with a
+ * timeout thus neither creates nor joins a thread. A run clears its
+ * deadline under the lock before it returns, and the thread stops a run
+ * only under that lock, so it never stops a later run. A nested run gives
+ * the outer run its deadline back.
+ */
+struct uc_run_timer {
+#ifdef _WIN32
+    SRWLOCK lock;
+    CONDITION_VARIABLE wake;
+#else
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+#endif
+    QemuThread thread;
+    uc_engine *uc;
+    int64_t deadline;      /* run_timer_clock() when the run times out, or 0 */
+    int64_t waiting_until; /* when the thread wakes by itself, or 0 */
+    unsigned forks;        /* run_timer_forks when the thread started */
+    bool quit;
+};
+
+#ifdef _WIN32
+/* Windows has no fork(). */
+static const unsigned run_timer_forks = 0;
+
+static void run_timer_init(struct uc_run_timer *t)
 {
-    struct uc_struct *uc = arg;
-    int64_t current_time = get_clock();
+    InitializeSRWLock(&t->lock);
+    InitializeConditionVariable(&t->wake);
+}
 
-    do {
-        usleep(TIMEOUT_STEP);
-        // perhaps emulation is even done before timeout?
-        if (uc->emulation_done) {
-            break;
-        }
-    } while ((uint64_t)(get_clock() - current_time) < uc->timeout);
+static void run_timer_destroy(struct uc_run_timer *t)
+{
+}
 
-    // timeout before emulation is done?
-    if (!uc->emulation_done) {
-        uc->timed_out = true;
-        // force emulation to stop
-        uc_emu_stop(uc);
+static inline void run_timer_lock(struct uc_run_timer *t)
+{
+    AcquireSRWLockExclusive(&t->lock);
+}
+
+static inline void run_timer_unlock(struct uc_run_timer *t)
+{
+    ReleaseSRWLockExclusive(&t->lock);
+}
+
+static inline void run_timer_signal(struct uc_run_timer *t)
+{
+    WakeConditionVariable(&t->wake);
+}
+
+static void run_timer_wait(struct uc_run_timer *t)
+{
+    SleepConditionVariableSRW(&t->wake, &t->lock, INFINITE, 0);
+}
+
+/* The performance counter: monotonic, in nanoseconds. */
+static int64_t run_timer_clock(void)
+{
+    return get_clock();
+}
+
+/* Waits for a signal or for NS nanoseconds, rounded up to the whole
+ * milliseconds that Windows waits in. */
+static void run_timer_wait_for(struct uc_run_timer *t, int64_t ns)
+{
+    SleepConditionVariableSRW(&t->wake, &t->lock,
+                              (DWORD)((ns + SCALE_MS - 1) / SCALE_MS), 0);
+}
+#else
+/* A forked child has no timer thread, and a lock that some thread of its
+ * parent held stays locked in it. Count the children so that one starts
+ * its own timer and never takes an inherited lock. */
+static unsigned run_timer_forks;
+static pthread_once_t run_timer_once = PTHREAD_ONCE_INIT;
+
+static void run_timer_forked(void)
+{
+    run_timer_forks++;
+}
+
+static void run_timer_watch_forks(void)
+{
+    pthread_atfork(NULL, NULL, run_timer_forked);
+}
+
+static void run_timer_init(struct uc_run_timer *t)
+{
+#ifndef __APPLE__
+    pthread_condattr_t attr;
+#endif
+
+    pthread_once(&run_timer_once, run_timer_watch_forks);
+    pthread_mutex_init(&t->lock, NULL);
+#ifdef __APPLE__
+    pthread_cond_init(&t->wake, NULL);
+#else
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&t->wake, &attr);
+    pthread_condattr_destroy(&attr);
+#endif
+}
+
+static void run_timer_destroy(struct uc_run_timer *t)
+{
+    pthread_cond_destroy(&t->wake);
+    pthread_mutex_destroy(&t->lock);
+}
+
+static inline void run_timer_lock(struct uc_run_timer *t)
+{
+    pthread_mutex_lock(&t->lock);
+}
+
+static inline void run_timer_unlock(struct uc_run_timer *t)
+{
+    pthread_mutex_unlock(&t->lock);
+}
+
+static inline void run_timer_signal(struct uc_run_timer *t)
+{
+    pthread_cond_signal(&t->wake);
+}
+
+static void run_timer_wait(struct uc_run_timer *t)
+{
+    pthread_cond_wait(&t->wake, &t->lock);
+}
+
+static int64_t run_timer_clock(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * NANOSECONDS_PER_SECOND + ts.tv_nsec;
+}
+
+/* Waits for a signal or for NS nanoseconds, which end at waiting_until. */
+static void run_timer_wait_for(struct uc_run_timer *t, int64_t ns)
+{
+    struct timespec ts;
+
+#ifdef __APPLE__
+    ts.tv_sec = ns / NANOSECONDS_PER_SECOND;
+    ts.tv_nsec = ns % NANOSECONDS_PER_SECOND;
+    pthread_cond_timedwait_relative_np(&t->wake, &t->lock, &ts);
+#else
+    ts.tv_sec = t->waiting_until / NANOSECONDS_PER_SECOND;
+    ts.tv_nsec = t->waiting_until % NANOSECONDS_PER_SECOND;
+    pthread_cond_timedwait(&t->wake, &t->lock, &ts);
+#endif
+}
+#endif
+
+/* The engine's timer if this process runs its thread. */
+static struct uc_run_timer *live_run_timer(uc_engine *uc)
+{
+    struct uc_run_timer *t = uc->run_timer;
+
+    return t && t->forks == run_timer_forks ? t : NULL;
+}
+
+/* Waits for a signal or until the deadline, a second at most, so that a
+ * 32-bit time_t never overflows. */
+static void run_timer_sleep(struct uc_run_timer *t, int64_t now)
+{
+    int64_t ns = t->deadline - now;
+
+    if (ns > NANOSECONDS_PER_SECOND) {
+        ns = NANOSECONDS_PER_SECOND;
     }
+    t->waiting_until = now + ns;
+    run_timer_wait_for(t, ns);
+}
 
+static void *run_timer_fn(void *arg)
+{
+    struct uc_run_timer *t = arg;
+    uc_engine *uc = t->uc;
+
+    run_timer_lock(t);
+    while (!t->quit) {
+        int64_t now;
+
+        if (!t->deadline) {
+            t->waiting_until = 0;
+            run_timer_wait(t);
+            continue;
+        }
+        now = run_timer_clock();
+        if (now < t->deadline) {
+            run_timer_sleep(t, now);
+            continue;
+        }
+        t->deadline = 0;
+        if (!uc->emulation_done) {
+            uc->timed_out = true;
+            uc_emu_stop(uc);
+        }
+    }
+    run_timer_unlock(t);
     return NULL;
 }
 
-static void enable_emu_timer(uc_engine *uc, uint64_t timeout)
+static struct uc_run_timer *start_run_timer(uc_engine *uc)
+{
+    struct uc_run_timer *t = g_new0(struct uc_run_timer, 1);
+
+    run_timer_init(t);
+    /* A timer inherited through fork has no thread; its lock may be held. */
+    g_free(uc->run_timer);
+    t->uc = uc;
+    t->forks = run_timer_forks;
+    uc->run_timer = t;
+    qemu_thread_create(uc, &t->thread, "timeout", run_timer_fn, t,
+                       QEMU_THREAD_JOINABLE);
+    return t;
+}
+
+/* Sets the deadline, waking the thread only when it would wake later by
+ * itself, so that back-to-back runs wake it about once per timeout. */
+static void arm_emu_timer(uc_engine *uc, int64_t deadline)
+{
+    struct uc_run_timer *t = live_run_timer(uc);
+    bool wake;
+
+    if (unlikely(!t)) {
+        t = start_run_timer(uc);
+    }
+    run_timer_lock(t);
+    t->deadline = deadline;
+    wake = !t->waiting_until || deadline < t->waiting_until;
+    run_timer_unlock(t);
+    if (wake) {
+        run_timer_signal(t);
+    }
+}
+
+/* Out of line like disable_emu_timer, so start_vm keeps a call. */
+static QEMU_NOINLINE void enable_emu_timer(uc_engine *uc, uint64_t timeout)
+{
+    const int64_t now = run_timer_clock();
+
+    uc->timeout = timeout;
+    arm_emu_timer(uc, timeout < (uint64_t)(INT64_MAX - now)
+                          ? now + (int64_t)timeout
+                          : INT64_MAX);
+}
+
+/* Out of line: uc_emu_start keeps this cold path to a call. */
+static QEMU_NOINLINE void disable_emu_timer(uc_engine *uc)
+{
+    struct uc_run_timer *t = live_run_timer(uc);
+
+    if (t) {
+        run_timer_lock(t);
+        t->deadline = 0;
+        run_timer_unlock(t);
+    }
+}
+
+static int64_t save_emu_timer(uc_engine *uc)
+{
+    struct uc_run_timer *t = live_run_timer(uc);
+    int64_t deadline = 0;
+
+    if (t) {
+        run_timer_lock(t);
+        deadline = t->deadline;
+        run_timer_unlock(t);
+    }
+    return deadline;
+}
+
+/* After a nested timed run, the outer run gets its deadline back. */
+static void restore_emu_timer(uc_engine *uc, int64_t deadline,
+                              uint64_t timeout)
 {
     uc->timeout = timeout;
-    qemu_thread_create(uc, &uc->timer, "timeout", _timeout_fn, uc,
-                       QEMU_THREAD_JOINABLE);
+    if (deadline) {
+        arm_emu_timer(uc, deadline);
+    } else {
+        disable_emu_timer(uc);
+    }
+}
+
+static void close_emu_timer(uc_engine *uc)
+{
+    struct uc_run_timer *t = live_run_timer(uc);
+
+    if (t) {
+        run_timer_lock(t);
+        t->quit = true;
+        run_timer_unlock(t);
+        run_timer_signal(t);
+        qemu_thread_join(&t->thread);
+        run_timer_destroy(t);
+    }
+    g_free(uc->run_timer);
+    uc->run_timer = NULL;
 }
 
 static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
@@ -1292,7 +1573,9 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
     }
 
     if (timeout) {
-        enable_emu_timer(uc, timeout * 1000); // microseconds -> nanoseconds
+        // microseconds -> nanoseconds; a larger timeout never expires
+        enable_emu_timer(uc, timeout <= UINT64_MAX / 1000 ? timeout * 1000
+                                                         : UINT64_MAX);
     }
 
     uc->vm_start(uc);
@@ -1326,6 +1609,8 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
     }
     size_t saved_count = uc->emu_count;
     size_t saved_counter = uc->emu_counter;
+    const uint64_t outer_timeout = uc->timeout;
+    const int64_t outer_deadline = timeout ? save_emu_timer(uc) : 0;
     reset_run(uc);
     ++uc->nested_level;
     uc_err err = start_vm(uc, begin, until, timeout, count);
@@ -1335,7 +1620,7 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
         uc->refresh_fast_guard(uc);
     }
     if (timeout && err == UC_ERR_OK) {
-        qemu_thread_join(&uc->timer);
+        restore_emu_timer(uc, outer_deadline, outer_timeout);
     }
     if (uc->arch == UC_ARCH_X86) {
         uc->emu_count = saved_count;
@@ -1392,7 +1677,7 @@ QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
     }
     restore_jit_state(uc);
     if (timeout && err == UC_ERR_OK) {
-        qemu_thread_join(&uc->timer);
+        disable_emu_timer(uc);
     }
     return err ? err : take_run_error(uc);
 }

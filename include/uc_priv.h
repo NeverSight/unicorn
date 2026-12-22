@@ -403,7 +403,7 @@ struct uc_struct {
     bool emulation_done; // emulation is done by uc_emu_start()
     bool timed_out;      // emulation timed out, that can retrieve via
                          // uc_query(UC_QUERY_TIMEOUT)
-    QemuThread timer;    // timer for emulation timeout
+    void *run_timer;     // serves every timed run (uc.c)
     uint64_t timeout;    // timeout for uc_emu_start()
 
     uint64_t invalid_addr; // invalid address to be accessed

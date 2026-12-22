@@ -3,55 +3,33 @@
 #include "unicorn_test.h"
 
 #include <errno.h>
+#include <time.h>
 #include <pthread.h>
 
 #define UC_DEADLINE_VALUE(Name, Value) static const uint64_t Name = Value;
 #include "pre_entry_deadline.def"
 #undef UC_DEADLINE_VALUE
 
-static pthread_mutex_t Lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t Ready = PTHREAD_COND_INITIALIZER;
-static bool Done, Delay;
-struct ThreadCall {
-  void *(*Routine)(void *);
-  void *Argument;
-};
-extern int __real_pthread_create(pthread_t *, const pthread_attr_t *,
-                                 void *(*)(void *), void *);
+static bool Delay;
+static uc_engine *Engine;
+extern int __real_pthread_cond_signal(pthread_cond_t *);
 
-static void *complete_before_entry(void *Opaque) {
-  struct ThreadCall *Call = Opaque;
-  void *Result = Call->Routine(Call->Argument);
-  free(Call);
-  pthread_mutex_lock(&Lock);
-  Done = true;
-  pthread_cond_signal(&Ready);
-  pthread_mutex_unlock(&Lock);
-  return Result;
-}
-
-int __wrap_pthread_create(pthread_t *Thread, const pthread_attr_t *Attributes,
-                          void *(*Routine)(void *), void *Argument) {
-  if (!Delay)
-    return __real_pthread_create(Thread, Attributes, Routine, Argument);
-  struct ThreadCall *Call = malloc(sizeof(*Call));
-  if (!Call)
-    return ENOMEM;
-  *Call = (struct ThreadCall){Routine, Argument};
-  pthread_mutex_lock(&Lock);
-  Done = false;
-  int Status =
-      __real_pthread_create(Thread, Attributes, complete_before_entry, Call);
-  if (Status) {
-    free(Call);
-    pthread_mutex_unlock(&Lock);
-    return Status;
+/* The engine wakes its timer thread with this signal when a timed run
+ * starts. Hold the run until the timer has fired, so that its deadline
+ * passes before vm_start can reset the native exit state. No engine-private
+ * state is read or changed by this scheduling control. */
+int __wrap_pthread_cond_signal(pthread_cond_t *Cond) {
+  int Status = __real_pthread_cond_signal(Cond);
+  if (Delay) {
+    struct timespec Pause = {0, 100000};
+    for (unsigned I = 0; I < 100000; ++I) {
+      size_t TimedOut = 0;
+      if (uc_query(Engine, UC_QUERY_TIMEOUT, &TimedOut) == UC_ERR_OK &&
+          TimedOut)
+        break;
+      nanosleep(&Pause, NULL);
+    }
   }
-  // The real timer must finish before vm_start can reset native exit state.
-  // No engine-private state is read or changed by this scheduling control.
-  while (!Done)
-    pthread_cond_wait(&Ready, &Lock);
-  pthread_mutex_unlock(&Lock);
   return Status;
 }
 
@@ -64,6 +42,7 @@ static void deadline_before_entry(uc_arch Arch, uc_mode Mode, int Register,
   OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
   OK(uc_mem_write(UC, Code, Bytes, Size));
   OK(uc_reg_write(UC, Register, &Counter));
+  Engine = UC;
   Delay = true;
   OK(uc_emu_start(UC, Code, UINT64_MAX, ShortTimeout, 0));
   Delay = false;
