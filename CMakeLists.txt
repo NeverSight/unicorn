@@ -1275,6 +1275,7 @@ if(UNICORN_HAS_X86)
         test_x86_exit_reuse
         test_x86_run_timer
         test_x86_real_mode_limits
+        test_x86_rotate_flags
         test_x86_cache_line_faults
         test_x86_avx_vnni
         test_x86_raptor_lake
