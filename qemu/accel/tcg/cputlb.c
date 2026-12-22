@@ -2,7 +2,8 @@
  *  Common CPU TLB handling
  *
  *  Copyright (c) 2003 Fabrice Bellard
- *  Modified by NeverD contributors, 2026-12-19: RAM and observer page tags.
+ *  Modified by NeverD contributors, 2026-12-22: RAM and observer page tags
+ *  and protection callbacks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1689,6 +1690,20 @@ access_observed_ram(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     return true;
 }
 
+/* A protection callback may change permissions, which flushes the TLB,
+ * or replace the mapping. Refresh this access's entry and report whether
+ * its live tag still covers the address. */
+static inline bool live_tag_hit(CPUArchState *env, uintptr_t mmu_idx,
+                                target_ulong addr, bool code_read,
+                                uintptr_t *index, CPUTLBEntry **entry,
+                                target_ulong *tlb_addr)
+{
+    *index = tlb_index(env, mmu_idx, addr);
+    *entry = tlb_entry(env, mmu_idx, addr);
+    *tlb_addr = code_read ? (*entry)->addr_code : (*entry)->addr_read;
+    return tlb_hit(env->uc, *tlb_addr, addr);
+}
+
 static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
                                  TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
                                  bool code_read, FullLoadHelper *full_load,
@@ -1716,6 +1731,9 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
     bool synced = state.synced;
     bool read_hook_called = state.called;
     bool hooked_ram;
+    /* A protection callback that handled this access is not called again
+     * when the access is retried with a refreshed entry. */
+    bool prot_handled = false;
 
     env_cpu(env)->tlb_fill_memop = get_memop(oi);
     /* Handle CPU specific unaligned behaviour */
@@ -1859,7 +1877,8 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
 
     if (!code_read) {
         // callback on non-readable memory
-        if (mr != NULL && !(mr->perms & UC_PROT_READ)) {  //non-readable
+        if (!prot_handled && mr != NULL &&
+            !(mr->perms & UC_PROT_READ)) {  //non-readable
             handled = false;
             HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ_PROT) {
                 if (hook->to_delete)
@@ -1882,17 +1901,10 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
 
             if (handled) {
                 uc->invalid_error = UC_ERR_OK;
-                /* If the TLB entry is for a different page, reload and try again.  */
-                if (!tlb_hit(env->uc, tlb_addr, addr)) {
-                    if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-                                        addr & TARGET_PAGE_MASK)) {
-                        tlb_fill(env_cpu(env), addr, size,
-                                 access_type, mmu_idx, retaddr);
-                        index = tlb_index(env, mmu_idx, addr);
-                        entry = tlb_entry(env, mmu_idx, addr);
-                    }
-                    tlb_addr = code_read ? entry->addr_code : entry->addr_read;
-                    tlb_addr &= ~TLB_INVALID_MASK;
+                prot_handled = true;
+                if (!live_tag_hit(env, mmu_idx, addr, code_read, &index,
+                                  &entry, &tlb_addr)) {
+                    goto retry_read;
                 }
             } else {
                 uc->invalid_addr = paddr;
@@ -1909,7 +1921,8 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
     } else {
         // code fetching
         // Unicorn: callback on fetch from NX
-        if (mr != NULL && !(mr->perms & UC_PROT_EXEC)) {  // non-executable
+        if (!prot_handled && mr != NULL &&
+            !(mr->perms & UC_PROT_EXEC)) {  // non-executable
             handled = false;
             HOOK_FOREACH(uc, hook, UC_HOOK_MEM_FETCH_PROT) {
                 if (hook->to_delete)
@@ -1932,6 +1945,11 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
 
             if (handled) {
                 uc->invalid_error = UC_ERR_OK;
+                prot_handled = true;
+                if (!live_tag_hit(env, mmu_idx, addr, code_read, &index,
+                                  &entry, &tlb_addr)) {
+                    goto retry_read;
+                }
             } else {
                 uc->invalid_addr = paddr;
                 uc->invalid_error = UC_ERR_FETCH_PROT;
