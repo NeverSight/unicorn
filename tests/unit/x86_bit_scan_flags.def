@@ -10,12 +10,18 @@ UC_X86_BIT_FLAGS_CASE(Bsf16ParityOfIndex, 0x5555aaaa5555aaaaULL, 0x0000000000008
                       0x5555aaaa5555000fULL, 0x004, 0x66, 0x0f, 0xbc, 0xc1)
 UC_X86_BIT_FLAGS_CASE(Bsf32ZeroKeepsDestination, 0x5555aaaa5555aaaaULL, 0x0000000000000000ULL, 0xff00ff00ff00ff00ULL, 0x202,
                       0x5555aaaa5555aaaaULL, 0x044, 0x0f, 0xbc, 0xc1)
-UC_X86_BIT_FLAGS_CASE(Bsf16ZeroParityOfDestination, 0x5555aaaa5555aaaaULL, 0x0000000000000000ULL, 0xff00ff00ff00ff00ULL, 0xad7,
+UC_X86_BIT_FLAGS_CASE(Bsf16ZeroSetsParity, 0x5555aaaa5555aaaaULL, 0x0000000000000000ULL, 0xff00ff00ff00ff00ULL, 0xad7,
                       0x5555aaaa5555aaaaULL, 0x044, 0x66, 0x0f, 0xbc, 0xc1)
 UC_X86_BIT_FLAGS_CASE(Bsr64ParityOfIndex, 0x5555aaaa5555aaaaULL, 0xffffffffffffffffULL, 0xff00ff00ff00ff00ULL, 0x202,
                       0x000000000000003fULL, 0x004, 0x48, 0x0f, 0xbd, 0xc1)
 UC_X86_BIT_FLAGS_CASE(Bsr32ParityOfIndex, 0x5555aaaa5555aaaaULL, 0x0000000000000080ULL, 0xff00ff00ff00ff00ULL, 0xad7,
                       0x0000000000000007ULL, 0x000, 0x0f, 0xbd, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bsf32ZeroOddDestination, 0x0123456789abcd4fULL, 0x0000000000000000ULL, 0xff00ff00ff00ff00ULL, 0xad7,
+                      0x0123456789abcd4fULL, 0x044, 0x0f, 0xbc, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bsr64ZeroOddDestination, 0x0123456789abcd4fULL, 0x0000000000000000ULL, 0xff00ff00ff00ff00ULL, 0x202,
+                      0x0123456789abcd4fULL, 0x044, 0x48, 0x0f, 0xbd, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bsf16ZeroOddDestination, 0x0123456789abcd07ULL, 0x00000000ffff0000ULL, 0xff00ff00ff00ff00ULL, 0xad7,
+                      0x0123456789abcd07ULL, 0x044, 0x66, 0x0f, 0xbc, 0xc1)
 UC_X86_BIT_FLAGS_CASE(Bsr64ZeroKeepsDestination, 0x5555aaaa5555aaaaULL, 0x0000000000000000ULL, 0xff00ff00ff00ff00ULL, 0xad7,
                       0x5555aaaa5555aaaaULL, 0x044, 0x48, 0x0f, 0xbd, 0xc1)
 UC_X86_BIT_FLAGS_CASE(Andn32ZeroClearsParity, 0x5555aaaa5555aaaaULL, 0x0000000000008000ULL, 0xff00ff00ff00ff00ULL, 0xad7,
