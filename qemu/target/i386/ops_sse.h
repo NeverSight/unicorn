@@ -482,9 +482,18 @@ void glue(helper_psadbw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 void glue(helper_maskmov, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
                                   target_ulong a0)
 {
+    const int size = 8 << SHIFT;
+    const uintptr_t ra = GETPC();
     int i;
 
-    for (i = 0; i < (8 << SHIFT); i++) {
+    /* The processor checks the whole operand, whatever the mask selects,
+     * and writes nothing when any of it faults. The P-cores check the
+     * upper eight bytes of a 16-byte operand first. */
+    if ((size > 8 && !x86_probe_write(env, a0 + 8, size - 8, ra)) ||
+        !x86_probe_write(env, a0, 8, ra)) {
+        cpu_loop_exit_restore(env_cpu(env), ra);
+    }
+    for (i = 0; i < size; i++) {
         if (s->B(i) & 0x80) {
             cpu_stb_data_ra(env, a0 + i, d->B(i), GETPC());
         }
