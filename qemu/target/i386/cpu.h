@@ -883,6 +883,8 @@ typedef uint64_t FeatureWordArray[FEATURE_WORDS];
 /* Restricted Transactional Memory Atomic Operations */
 #define CPUID_7_1_EAX_RAO_INT           (1U << 3)
 /* AVX512 BFloat16 Instruction */
+/* AVX-VNNI: the VEX forms of VPDPBUSD, VPDPBUSDS, VPDPWSSD and VPDPWSSDS */
+#define CPUID_7_1_EAX_AVX_VNNI          (1U << 4)
 #define CPUID_7_1_EAX_AVX512_BF16       (1U << 5)
 /* Compare and Add if Condition is Met */
 #define CPUID_7_1_EAX_CMPCCXADD         (1U << 7)

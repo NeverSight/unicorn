@@ -675,8 +675,8 @@ static CPUCacheInfo legacy_l3_cache = {
      CPUID_7_0_EDX_AMX_BF16 | CPUID_7_0_EDX_AMX_TILE | \
      CPUID_7_0_EDX_AMX_INT8)
 #define TCG_7_1_EAX_FEATURES \
-    (CPUID_7_1_EAX_RAO_INT | CPUID_7_1_EAX_CMPCCXADD | \
-     CPUID_7_1_EAX_AMX_FP16 | CPUID_7_1_EAX_MOVRS)
+    (CPUID_7_1_EAX_RAO_INT | CPUID_7_1_EAX_AVX_VNNI | \
+     CPUID_7_1_EAX_CMPCCXADD | CPUID_7_1_EAX_AMX_FP16 | CPUID_7_1_EAX_MOVRS)
 #define TCG_7_1_ECX_FEATURES CPUID_7_1_ECX_MSR_IMM
 #define TCG_7_1_EDX_FEATURES \
     (CPUID_7_1_EDX_AMX_COMPLEX | CPUID_7_1_EDX_APX_F)
@@ -917,7 +917,7 @@ static FeatureWordInfo feature_word_info[FEATURE_WORDS] = {
         .type = CPUID_FEATURE_WORD,
         .feat_names = {
             NULL, NULL, NULL, "rao-int",
-            NULL, "avx512-bf16", NULL, "cmpccxadd",
+            "avx-vnni", "avx512-bf16", NULL, "cmpccxadd",
             NULL, NULL, NULL, NULL,
             NULL, NULL, NULL, NULL,
             NULL, NULL, NULL, NULL,
@@ -3965,8 +3965,9 @@ static X86CPUDefinition builtin_x86_defs[] = {
             CPUID_7_0_EDX_AMX_BF16 | CPUID_7_0_EDX_AMX_TILE |
             CPUID_7_0_EDX_AMX_INT8,
         .features[FEAT_7_1_EAX] =
-            CPUID_7_1_EAX_RAO_INT | CPUID_7_1_EAX_CMPCCXADD |
-            CPUID_7_1_EAX_AMX_FP16 | CPUID_7_1_EAX_MOVRS,
+            CPUID_7_1_EAX_RAO_INT | CPUID_7_1_EAX_AVX_VNNI |
+            CPUID_7_1_EAX_CMPCCXADD | CPUID_7_1_EAX_AMX_FP16 |
+            CPUID_7_1_EAX_MOVRS,
         .features[FEAT_7_1_ECX] = CPUID_7_1_ECX_MSR_IMM,
         .features[FEAT_7_1_EDX] =
             CPUID_7_1_EDX_AMX_COMPLEX | CPUID_7_1_EDX_APX_F,

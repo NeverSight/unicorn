@@ -290,6 +290,30 @@ static uint64_t evex_packed_dot_value(EVEXPackedIntOp operation,
     return (uint32_t)sum;
 }
 
+/* The VEX forms of the dot products: DESC's low two bits pick VPDPBUSD,
+ * VPDPBUSDS, VPDPWSSD or VPDPWSSDS, and bit 4 asks for 256 bits. */
+void helper_vex_vnni(CPUX86State *env, void *dst, void *src1, void *src2,
+                     uint32_t desc)
+{
+    ZMMReg *d = dst;
+    const ZMMReg *v = src1, *s = src2;
+    static const EVEXPackedIntOp operations[4] = {
+        EVEX_PINT_DOT_BYTE, EVEX_PINT_DOT_BYTE_SATURATE, EVEX_PINT_DOT_WORD,
+        EVEX_PINT_DOT_WORD_SATURATE,
+    };
+    const EVEXPackedIntOp operation = operations[desc & 3];
+    const int count = desc & 0x10 ? 8 : 4;
+    uint32_t result[8];
+
+    for (int i = 0; i < count; i++) {
+        result[i] = evex_packed_dot_value(operation, d->ZMM_L(i),
+                                          v->ZMM_L(i), s->ZMM_L(i));
+    }
+    for (int i = 0; i < count; i++) {
+        d->ZMM_L(i) = result[i];
+    }
+}
+
 static uint64_t evex_packed_madd52_value(EVEXPackedIntOp operation,
                                          uint64_t accumulator, uint64_t left,
                                          uint64_t right)

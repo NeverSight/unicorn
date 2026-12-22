@@ -4415,6 +4415,52 @@ static bool gen_vsib_gather(CPUX86State *env, DisasContext *s, int b, int modrm,
     return true;
 }
 
+/*
+ * AVX-VNNI: VPDPBUSD, VPDPBUSDS, VPDPWSSD and VPDPWSSDS in their VEX forms,
+ * 66 0F38 50-53 with W0, 128 or 256 bits. Each dword of the destination
+ * accumulates the dot product of the matching dwords of the two sources,
+ * as the EVEX forms do, without a mask.
+ */
+static bool gen_vex_vnni(CPUX86State *env, DisasContext *s, int sub,
+                         int modrm, int reg)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    int mod = (modrm >> 6) & 3;
+    int rm = (modrm & 7) | REX_B(s);
+    int src2_offset;
+    TCGv_ptr src2;
+
+    if (sub < 0x50 || sub > 0x53 || s->vex_w ||
+        !(s->cpuid_7_1_eax_features & CPUID_7_1_EAX_AVX_VNNI)) {
+        return false;
+    }
+    if (mod == 3) {
+        src2_offset = offsetof(CPUX86State, xmm_regs[rm]);
+    } else {
+        src2_offset = offsetof(CPUX86State, xmm_t0);
+        gen_lea_modrm(env, s, modrm);
+        if (s->vex_l) {
+            gen_ldy_env_A0(s, src2_offset);
+        } else {
+            gen_ldo_env_A0(s, src2_offset);
+        }
+    }
+    src2 = tcg_temp_new_ptr(tcg_ctx);
+    tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
+                     offsetof(CPUX86State, xmm_regs[reg]));
+    tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env,
+                     offsetof(CPUX86State, xmm_regs[VEX_V(s)]));
+    tcg_gen_addi_ptr(tcg_ctx, src2, tcg_ctx->cpu_env, src2_offset);
+    gen_helper_vex_vnni(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1, src2,
+                        tcg_const_i32(tcg_ctx, (sub - 0x50) |
+                                                   (s->vex_l ? 0x10 : 0)));
+    tcg_temp_free_ptr(tcg_ctx, src2);
+    if (!s->vex_l) {
+        gen_clear_ymmh(s, reg);
+    }
+    return true;
+}
+
 /* VEX masked contiguous load/store, shared by the 128- and 256-bit forms. */
 static bool gen_vmaskmov(CPUX86State *env, DisasContext *s, int sub,
                          int modrm, int reg)
@@ -5366,6 +5412,8 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
         if (sub >= 0x90 && sub <= 0x93)
             return gen_vsib_gather(env, s, sub, modrm, reg);
         if (gen_vmaskmov(env, s, sub, modrm, reg))
+            return true;
+        if (b1 == 1 && gen_vex_vnni(env, s, sub, modrm, reg))
             return true;
         /* AVX2 per-element variable shift (0f38 45/46/47): dst[i] = src1[i]
          * SHIFT src2[i].  No 128-bit helper exists, so shift each lane inline.
@@ -7488,6 +7536,14 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             /* AVX2 VSIB gather (0f38 90-93), VEX.128 form. */
             if ((s->prefix & PREFIX_VEX) && b1 == 1 && b >= 0x90 && b <= 0x93) {
                 if (gen_vsib_gather(env, s, b, modrm, reg))
+                    break;
+                goto illegal_op;
+            }
+
+            /* VEX.128 AVX-VNNI shares the 256-bit path. */
+            if ((s->prefix & PREFIX_VEX) && b1 == 1 && b >= 0x50 &&
+                b <= 0x53) {
+                if (gen_vex_vnni(env, s, b, modrm, reg))
                     break;
                 goto illegal_op;
             }

@@ -1272,6 +1272,7 @@ if(UNICORN_HAS_X86)
         test_x86_save_faults
         test_x86_vector_load_faults
         test_x86_cache_line_faults
+        test_x86_avx_vnni
         test_x86_decode_boundaries
         test_x86_enter
         test_x86_enter_faults
