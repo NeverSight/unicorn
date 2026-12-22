@@ -232,6 +232,7 @@ static void gen_eob(DisasContext *s);
 static void gen_jr(DisasContext *s, TCGv dest);
 static void gen_jmp(DisasContext *s, target_ulong eip);
 static void gen_jmp_tb(DisasContext *s, target_ulong eip, int tb_num);
+static void gen_check_branch_limit_im(DisasContext *s, target_ulong eip);
 static void gen_op(DisasContext *s, int op, MemOp ot, int d);
 
 /* i386 arith/logic operations */
@@ -800,6 +801,18 @@ static inline void gen_jmp_im(DisasContext *s, target_ulong pc)
 /* Compute SEG:REG into A0.  SEG is selected from the override segment
    (OVR_SEG) and the default segment (DEF_SEG).  OVR_SEG may be -1 to
    indicate no override.  */
+/*
+ * Real-mode and virtual-8086 code checks offsets against segment limits
+ * where one can pass 64 KiB: near branches to 32-bit targets and accesses
+ * through 32-bit addresses. A 16-bit offset stays within the limit of
+ * 0xffff these modes give every segment, though an operand that starts at
+ * one may still cross it unchecked.
+ */
+static inline bool real_limits(DisasContext *s)
+{
+    return !s->code32 && (!s->pe || s->vm86);
+}
+
 static void gen_lea_v_seg(DisasContext *s, MemOp aflag, TCGv a0,
                           int def_seg, int ovr_seg)
 {
@@ -847,6 +860,15 @@ static void gen_lea_v_seg(DisasContext *s, MemOp aflag, TCGv a0,
     if (ovr_seg >= 0) {
         TCGv seg = tcg_ctx->cpu_seg_base[ovr_seg];
 
+        if (aflag == MO_32 && real_limits(s)) {
+            TCGv_i32 segment = tcg_const_i32(tcg_ctx, ovr_seg);
+
+            tcg_gen_ext32u_tl(tcg_ctx, s->A0, a0);
+            gen_helper_check_data_limit(tcg_ctx, tcg_ctx->cpu_env, s->A0,
+                                        segment);
+            tcg_temp_free_i32(tcg_ctx, segment);
+            a0 = s->A0;
+        }
         if (aflag == MO_64) {
             tcg_gen_add_tl(tcg_ctx, s->A0, a0, seg);
         } else if (CODE64(s)) {
@@ -2930,6 +2952,7 @@ static inline void gen_jcc(DisasContext *s, int b,
         gen_goto_tb(s, 0, next_eip);
 
         gen_set_label(tcg_ctx, l1);
+        gen_check_branch_limit_im(s, val);
         gen_goto_tb(s, 1, val);
     } else {
         l1 = gen_new_label(tcg_ctx);
@@ -2941,6 +2964,7 @@ static inline void gen_jcc(DisasContext *s, int b,
 
         gen_set_label(tcg_ctx, l1);
         gen_jmp_im(s, val);
+        gen_check_branch_limit_im(s, val);
         gen_set_label(tcg_ctx, l2);
         gen_eob(s);
     }
@@ -3393,6 +3417,29 @@ static void gen_check_branch_target(DisasContext *s)
     gen_helper_check_branch_target(tcg_ctx, tcg_ctx->cpu_env);
     gen_set_label(tcg_ctx, canonical);
 #endif
+}
+
+/* Before a near branch of real-mode or virtual-8086 code to a known
+ * offset: one past 64 KiB is checked against the CS limit. */
+static void gen_check_branch_limit_im(DisasContext *s, target_ulong eip)
+{
+    if (real_limits(s) && eip > 0xffff) {
+        gen_jmp_im(s, eip);
+        gen_helper_check_branch_limit(s->uc->tcg_ctx,
+                                      s->uc->tcg_ctx->cpu_env);
+    }
+}
+
+/* The same for a target in T0, which a 32-bit operand size lets pass
+ * 64 KiB, before a CALL or RET moves the stack. */
+static void gen_check_branch_limit_in_T0(DisasContext *s, MemOp dflag)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (real_limits(s) && dflag != MO_16) {
+        gen_op_jmp_v(tcg_ctx, s->T0);
+        gen_helper_check_branch_limit(tcg_ctx, tcg_ctx->cpu_env);
+    }
 }
 
 /* Checks a target in T0 before a CALL or RET moves the stack, so that #GP
@@ -6373,9 +6420,13 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         }
         reg = ((modrm >> 3) & 7) | rex_r;
         if (!line) {
+            /* MOVDIRI stores 32 bits, or 64 with REX.W: it has no 16-bit
+             * form, so 16-bit code stores 32 bits too. */
+            const MemOp ot = mo_64_32(s->dflag);
+
             gen_lea_modrm(env, s, modrm);
-            gen_op_mov_v_reg(s, s->dflag, s->T0, reg);
-            gen_op_st_v(s, s->dflag, s->T0, s->A0);
+            gen_op_mov_v_reg(s, ot, s->T0, reg);
+            gen_op_st_v(s, ot, s->T0, s->A0);
             return;
         }
         /* The destination is ES:reg at the address size, which no segment
@@ -19381,6 +19432,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             /* The SDM raises #GP for a non-canonical target before the
              * push; some cores still write the return address. */
             gen_check_target_in_T0(s);
+            gen_check_branch_limit_in_T0(s, dflag);
             next_eip = s->pc - s->cs_base;
             tcg_gen_movi_tl(tcg_ctx, s->T1, next_eip);
             gen_push_v(s, s->T1);
@@ -19413,6 +19465,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
             }
+            gen_check_branch_limit_in_T0(s, dflag);
             gen_near_indirect(s, mod == 3 && dflag != MO_16 ? rm + 1 : 0);
             break;
         case 5: /* ljmp Ev */
@@ -21076,6 +21129,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         dflag = near_branch_dflag(s, env, dflag);
         ot = gen_pop_T0(s);
         gen_check_target_in_T0(s);
+        gen_check_branch_limit_in_T0(s, dflag);
         gen_stack_update(s, val + (1 << ot));
         /* Note that gen_pop_T0 uses a zero-extending load.  */
         gen_near_return(s);
@@ -21084,6 +21138,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         dflag = near_branch_dflag(s, env, dflag);
         ot = gen_pop_T0(s);
         gen_check_target_in_T0(s);
+        gen_check_branch_limit_in_T0(s, dflag);
         gen_pop_update(s, ot);
         /* Note that gen_pop_T0 uses a zero-extending load.  */
         gen_near_return(s);
@@ -21150,6 +21205,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             } else if (!CODE64(s)) {
                 tval &= 0xffffffff;
             }
+            gen_check_branch_limit_im(s, tval);
             tcg_gen_movi_tl(tcg_ctx, s->T0, next_eip);
             gen_push_v(s, s->T0);
             gen_bnd_jmp(s);
@@ -21182,6 +21238,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         } else if (!CODE64(s)) {
             tval &= 0xffffffff;
         }
+        gen_check_branch_limit_im(s, tval);
         gen_bnd_jmp(s);
         gen_relative_jump(s, tval);
         break;
@@ -21207,6 +21264,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         } else if (!CODE64(s)) {
             tval &= 0xffffffff;
         }
+        gen_check_branch_limit_im(s, tval);
         gen_relative_jump(s, tval);
         break;
     case 0x70: /* jcc Jb */

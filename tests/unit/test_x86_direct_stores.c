@@ -111,6 +111,34 @@ static void Movdir64bChecksDestination(void)
     TEST_CHECK(Seen.Count == 0 && memcmp(Before, After, sizeof(After)) == 0);
 }
 
+/* 16-bit code: MOVDIRI has no 16-bit form and stores ECX whole, as both
+ * core types do in a 16-bit code segment. */
+static void RealModeMovdiri(void)
+{
+    /* movdiri [bx], ecx */
+    static const uint8_t Movdiri[] = {0x0f, 0x38, 0xf9, 0x0f};
+    uint8_t Before[0x2000], After[0x2000];
+    uc_engine *UC = NULL;
+    const uint16_t Ds = Data >> 4, Bx = 0x100;
+    const uint32_t Ecx = 0x11223344;
+
+    fill(Before);
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, &UC));
+    OK(uc_ctl_set_cpu_model(UC, UC_CPU_X86_APX));
+    OK(uc_mem_map(UC, Code, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(UC, Data, 0x2000, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(UC, Code, Movdiri, sizeof(Movdiri)));
+    OK(uc_mem_write(UC, Data, Before, sizeof(Before)));
+    OK(uc_reg_write(UC, UC_X86_REG_DS, &Ds));
+    OK(uc_reg_write(UC, UC_X86_REG_BX, &Bx));
+    OK(uc_reg_write(UC, UC_X86_REG_ECX, &Ecx));
+    OK(uc_emu_start(UC, Code, Code + sizeof(Movdiri), 0, 0));
+    OK(uc_mem_read(UC, Data, After, sizeof(After)));
+    OK(uc_close(UC));
+    memcpy(Before + Bx, &Ecx, 4);
+    TEST_CHECK(memcmp(Before, After, sizeof(After)) == 0);
+}
+
 static void InvalidForms(void)
 {
     static const uint8_t Forms[][6] = {
@@ -137,6 +165,7 @@ static void InvalidForms(void)
 }
 
 TEST_LIST = {{"DirectStores", DirectStores},
+             {"RealModeMovdiri", RealModeMovdiri},
              {"Movdir64bChecksDestination", Movdir64bChecksDestination},
              {"InvalidForms", InvalidForms},
              {NULL, NULL}};
