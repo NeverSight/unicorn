@@ -182,6 +182,8 @@ const char *uc_strerror(uc_err code)
         return "Write to unaligned memory (UC_ERR_WRITE_UNALIGNED)";
     case UC_ERR_FETCH_UNALIGNED:
         return "Fetch from unaligned memory (UC_ERR_FETCH_UNALIGNED)";
+    case UC_ERR_HOOK_EXIST:
+        return "A hook for this event already exists (UC_ERR_HOOK_EXIST)";
     case UC_ERR_RESOURCE:
         return "Insufficient resource (UC_ERR_RESOURCE)";
     case UC_ERR_EXCEPTION:
