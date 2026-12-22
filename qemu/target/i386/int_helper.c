@@ -170,15 +170,21 @@ void helper_aam(CPUX86State *env, int base)
     CC_DST = al;
 }
 
+/* AAD adds AH times the base to AL. Both core types of an Intel Core
+ * i9-13900H set every flag from that byte addition, including CF, AF and
+ * OF, which the SDM leaves undefined: CC_OP_ADDB with the addend in
+ * CC_SRC. */
 void helper_aad(CPUX86State *env, int base)
 {
-    int al, ah;
+    int al, ah, addend;
 
     al = env->regs[R_EAX] & 0xff;
     ah = (env->regs[R_EAX] >> 8) & 0xff;
-    al = ((ah * base) + al) & 0xff;
+    addend = (ah * base) & 0xff;
+    al = (addend + al) & 0xff;
     env->regs[R_EAX] = (env->regs[R_EAX] & ~0xffff) | al;
     CC_DST = al;
+    CC_SRC = addend;
 }
 
 void helper_aaa(CPUX86State *env)
@@ -201,6 +207,10 @@ void helper_aaa(CPUX86State *env)
         eflags &= ~(CC_C | CC_A);
         al &= 0x0f;
     }
+    /* SF, ZF, PF and OF, which the SDM leaves undefined, follow the final
+     * AL on both core types of an Intel Core i9-13900H. */
+    eflags = (eflags & ~(CC_S | CC_Z | CC_P | CC_O)) |
+             (al == 0 ? CC_Z : 0) | parity_table[al];
     env->regs[R_EAX] = (env->regs[R_EAX] & ~0xffff) | al | (ah << 8);
     CC_SRC = eflags;
 }
@@ -225,6 +235,9 @@ void helper_aas(CPUX86State *env)
         eflags &= ~(CC_C | CC_A);
         al &= 0x0f;
     }
+    /* As for AAA: SF and OF clear, ZF and PF from the final AL. */
+    eflags = (eflags & ~(CC_S | CC_Z | CC_P | CC_O)) |
+             (al == 0 ? CC_Z : 0) | parity_table[al];
     env->regs[R_EAX] = (env->regs[R_EAX] & ~0xffff) | al | (ah << 8);
     CC_SRC = eflags;
 }
