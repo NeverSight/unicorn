@@ -420,9 +420,11 @@ static bool x87_operands_ok(CPUX86State *env, bool empty, int dst)
  * fault leaves the QNaN indefinite in both when IE is masked. */
 static bool x87_replace_and_push_ok(CPUX86State *env)
 {
-    bool overflow = !env->fptags[(env->fpstt - 1) & 7];
+    const bool empty = x87_empty(env, 0);
+    /* An empty ST0 is an underflow even when the push would overflow. */
+    const bool overflow = !empty && !env->fptags[(env->fpstt - 1) & 7];
 
-    if (!overflow && !x87_empty(env, 0)) {
+    if (!overflow && !empty) {
         return true;
     }
     if (x87_stack_fault(env, overflow)) {
@@ -729,16 +731,18 @@ void helper_fpop(CPUX86State *env)
     }
 }
 
+/* Where the SDM leaves condition codes undefined, the processor keeps
+ * them: FDECSTP, FINCSTP, FFREE and FFREEP clear C1 alone. */
 void helper_fdecstp(CPUX86State *env)
 {
     env->fpstt = (env->fpstt - 1) & 7;
-    env->fpus &= ~0x4700;
+    env->fpus &= ~FPUS_C1;
 }
 
 void helper_fincstp(CPUX86State *env)
 {
     env->fpstt = (env->fpstt + 1) & 7;
-    env->fpus &= ~0x4700;
+    env->fpus &= ~FPUS_C1;
 }
 
 /* FPU move */
@@ -746,6 +750,7 @@ void helper_fincstp(CPUX86State *env)
 void helper_ffree_STN(CPUX86State *env, int st_index)
 {
     env->fptags[(env->fpstt + st_index) & 7] = 1;
+    env->fpus &= ~FPUS_C1;
 }
 
 void helper_fmov_ST0_FT0(CPUX86State *env)
@@ -765,6 +770,17 @@ void helper_fmov_ST0_STN(CPUX86State *env, int st_index)
     ST0 = ST(st_index);
 }
 
+/* D9 D8+i stores ST0 in ST(i) and pops like FSTP, but an empty ST0 is no
+ * stack fault: nothing is stored and the pop alone happens. */
+void helper_fstpnce_STN(CPUX86State *env, int st_index)
+{
+    if (!x87_empty(env, 0)) {
+        x87_set(env, st_index, ST0);
+    }
+    env->fpus &= ~FPUS_C1;
+    fpop(env);
+}
+
 void helper_fmov_STN_ST0(CPUX86State *env, int st_index)
 {
     if (x87_operands_ok(env, x87_empty(env, 0), st_index)) {
@@ -773,19 +789,19 @@ void helper_fmov_STN_ST0(CPUX86State *env, int st_index)
     }
 }
 
-/* FLD ST(i): the source is read before the push. */
+/* FLD ST(i): the source is read before the push. An empty source is a
+ * stack underflow, with C1 clear, even when the push would overflow. */
 void helper_fld_ST0_STN(CPUX86State *env, int st_index)
 {
     floatx80 value = ST(st_index);
-    bool empty = x87_empty(env, st_index);
 
-    if (!x87_push_ok(env)) {
-        return;
-    }
-    if (empty) {
+    if (x87_empty(env, st_index)) {
         if (x87_stack_fault(env, false)) {
             x87_push(env, x87_indefinite(env));
         }
+        return;
+    }
+    if (!x87_push_ok(env)) {
         return;
     }
     x87_push(env, value);
@@ -797,10 +813,10 @@ void helper_fcmov_ST0_STN(CPUX86State *env, int st_index, uint32_t cond)
 {
     if (x87_operands_ok(env, x87_empty(env, 0) || x87_empty(env, st_index),
                         0)) {
+        /* C1 stays as it was. */
         if (cond) {
             ST0 = ST(st_index);
         }
-        env->fpus &= ~FPUS_C1;
     }
 }
 
@@ -867,9 +883,22 @@ void helper_fucom_ST0_FT0(CPUX86State *env)
 
 static const int fcomi_ccval[4] = {CC_C, CC_Z, 0, CC_Z | CC_P | CC_C};
 
+/* FCOMI and FUCOMI clear C1 only when the stack faults. */
+static int x87_compare_keep_c1(CPUX86State *env, bool quiet)
+{
+    const uint16_t c1 = env->fpus & FPUS_C1;
+    const bool fault = x87_empty(env, 0) || env->ft0_empty;
+    int ret = x87_compare(env, quiet);
+
+    if (!fault) {
+        env->fpus = (env->fpus & ~FPUS_C1) | c1;
+    }
+    return ret;
+}
+
 void helper_fcomi_ST0_FT0(CPUX86State *env)
 {
-    int ret = x87_compare(env, false);
+    int ret = x87_compare_keep_c1(env, false);
 
     /* OF, SF, and AF are unconditionally cleared to zero. */
     CC_SRC = fcomi_ccval[ret + 1];
@@ -877,7 +906,7 @@ void helper_fcomi_ST0_FT0(CPUX86State *env)
 
 void helper_fucomi_ST0_FT0(CPUX86State *env)
 {
-    int ret = x87_compare(env, true);
+    int ret = x87_compare_keep_c1(env, true);
 
     /* OF, SF, and AF are unconditionally cleared to zero. */
     CC_SRC = fcomi_ccval[ret + 1];
@@ -1774,6 +1803,7 @@ X87_UNDOABLE_HELPER(fsin)
     bool up = false;
 
     if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        env->fpus &= ~FPUS_C2;
         return;
     }
     x87_begin(env);
@@ -1798,6 +1828,7 @@ X87_UNDOABLE_HELPER(fcos)
     bool up = false;
 
     if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        env->fpus &= ~FPUS_C2;
         return;
     }
     x87_begin(env);
@@ -1826,7 +1857,9 @@ X87_UNDOABLE_HELPER(fsincos)
     floatx80 a = ST0, nan, sn = a, cs = a;
     bool up = false, sup;
 
+    /* A stack fault reports the operand in range: C2 clear. */
     if (!x87_replace_and_push_ok(env)) {
+        env->fpus &= ~FPUS_C2;
         return;
     }
     x87_begin(env);
@@ -1865,6 +1898,7 @@ X87_UNDOABLE_HELPER(fptan)
     bool up = false;
 
     if (!x87_replace_and_push_ok(env)) {
+        env->fpus &= ~FPUS_C2;
         return;
     }
     x87_begin(env);
@@ -1965,8 +1999,9 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
     int exp0, exp1, expdiff, saved_precision;
     bool denormal;
 
+    /* A stack fault clears C2 and C1 and keeps C3 and C0. */
     if (x87_empty(env, 0) || x87_empty(env, 1)) {
-        env->fpus &= ~0x4500;
+        env->fpus &= ~FPUS_C2;
         x87_operands_ok(env, true, 0);
         return;
     }
@@ -1987,7 +2022,8 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
         ST0 = floatx80_modrem(ST0, ST1, mod, &quotient, &env->fp_status);
         set_floatx80_rounding_precision(saved_precision, &env->fp_status);
         x87_end(env, denormal, false);
-        env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
+        /* A NaN result keeps C3 and C0; an exact one has quotient 0. */
+        env->fpus &= floatx80_is_any_nan(ST0) ? ~(FPUS_C2 | FPUS_C1) : ~0x4700;
         return;
     }
 
@@ -2139,8 +2175,12 @@ void helper_fxam_ST0(CPUX86State *env)
         return;
     }
 
+    /* With a nonzero exponent and the integer bit clear, the encoding is
+     * unsupported: C3, C2 and C0 clear. A pseudo-denormal is a denormal. */
     expdif = EXPD(temp);
-    if (expdif == MAXEXPD) {
+    if (expdif != 0 && !(MANTD(temp) >> 63)) {
+        return;
+    } else if (expdif == MAXEXPD) {
         if (MANTD(temp) == 0x8000000000000000ULL) {
             env->fpus |= 0x500; /* Infinity */
         } else {

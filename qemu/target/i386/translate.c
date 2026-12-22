@@ -20369,8 +20369,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 case 0x2a: /* fst sti */
                     gen_helper_fmov_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
                     break;
+                case 0x0b: /* fstpnce sti, undocumented op */
+                    gen_helper_fstpnce_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
+                    break;
                 case 0x2b: /* fstp sti */
-                case 0x0b: /* fstp1 sti, undocumented op */
                 case 0x3a: /* fstp8 sti, undocumented op */
                 case 0x3b: /* fstp9 sti, undocumented op */
                     gen_helper_fmov_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));

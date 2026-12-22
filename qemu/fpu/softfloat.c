@@ -5854,8 +5854,8 @@ floatx80 floatx80_round_to_int(floatx80 a, float_status *status)
         return a;
     }
     if ( aExp < 0x3FFF ) {
-        if (    ( aExp == 0 )
-             && ( (uint64_t) ( extractFloatx80Frac( a )<<1 ) == 0 ) ) {
+        /* A pseudo-denormal is not zero. */
+        if ((aExp == 0) && (extractFloatx80Frac(a) == 0)) {
             return a;
         }
         status->float_exception_flags |= float_flag_inexact;
@@ -5934,6 +5934,13 @@ floatx80 floatx80_round_to_int(floatx80 a, float_status *status)
 | Floating-Point Arithmetic.
 *----------------------------------------------------------------------------*/
 
+/* A pseudo-denormal, whose exponent is zero and integer bit set, has the
+ * value it would have with exponent 1. */
+static inline int32_t floatx80_value_exp(int32_t exp, uint64_t sig)
+{
+    return exp == 0 && (sig >> 63) ? 1 : exp;
+}
+
 static floatx80 addFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
                                 float_status *status)
 {
@@ -5942,9 +5949,9 @@ static floatx80 addFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
     int32_t expDiff;
 
     aSig = extractFloatx80Frac( a );
-    aExp = extractFloatx80Exp( a );
+    aExp = floatx80_value_exp(extractFloatx80Exp(a), aSig);
     bSig = extractFloatx80Frac( b );
-    bExp = extractFloatx80Exp( b );
+    bExp = floatx80_value_exp(extractFloatx80Exp(b), bSig);
     expDiff = aExp - bExp;
     if ( 0 < expDiff ) {
         if ( aExp == 0x7FFF ) {
@@ -6016,9 +6023,9 @@ static floatx80 subFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
     int32_t expDiff;
 
     aSig = extractFloatx80Frac( a );
-    aExp = extractFloatx80Exp( a );
+    aExp = floatx80_value_exp(extractFloatx80Exp(a), aSig);
     bSig = extractFloatx80Frac( b );
-    bExp = extractFloatx80Exp( b );
+    bExp = floatx80_value_exp(extractFloatx80Exp(b), bSig);
     expDiff = aExp - bExp;
     if ( 0 < expDiff ) goto aExpBigger;
     if ( expDiff < 0 ) goto bExpBigger;
@@ -8105,6 +8112,13 @@ static inline int floatx80_compare_internal(floatx80 a, floatx80 b,
             return 1 - (2 * aSign);
         }
     } else {
+        /* Compare pseudo-denormals by value. */
+        if ((a.high & 0x7fff) == 0 && (a.low >> 63)) {
+            ++a.high;
+        }
+        if ((b.high & 0x7fff) == 0 && (b.low >> 63)) {
+            ++b.high;
+        }
         if (a.low == b.low && a.high == b.high) {
             return float_relation_equal;
         } else {
