@@ -4220,6 +4220,24 @@ static bool x86_avx2_0f38_ymm_opcode(int b)
  * its mask element immediately so a later fault leaves restartable partial
  * progress in the architectural destination and mask registers.
  */
+/* Zeroes the gather destination above its first BYTES bytes, as the first
+ * gathered element does. */
+static void gen_vsib_zero_above(DisasContext *s, int dst_off, int bytes)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i64 zero;
+
+    if (bytes >= 32) {
+        return;
+    }
+    zero = tcg_const_i64(tcg_ctx, 0);
+    for (int q = bytes / 8; q < 4; q++) {
+        tcg_gen_st_i64(tcg_ctx, zero, tcg_ctx->cpu_env,
+                       dst_off + offsetof(ZMMReg, ZMM_Q(q)));
+    }
+    tcg_temp_free_i64(tcg_ctx, zero);
+}
+
 static bool gen_vsib_gather(CPUX86State *env, DisasContext *s, int b, int modrm,
                             int reg)
 {
@@ -4331,6 +4349,7 @@ static bool gen_vsib_gather(CPUX86State *env, DisasContext *s, int b, int modrm,
                                 MO_LEUL);
             tcg_gen_st_i32(tcg_ctx, loaded, tcg_ctx->cpu_env,
                            dst_off + offsetof(ZMMReg, ZMM_L(i)));
+            gen_vsib_zero_above(s, dst_off, n * val_sz);
             gen_set_label(tcg_ctx, done);
             tcg_gen_movi_i32(tcg_ctx, msk, 0);
             tcg_gen_st_i32(tcg_ctx, msk, tcg_ctx->cpu_env,
@@ -4351,6 +4370,7 @@ static bool gen_vsib_gather(CPUX86State *env, DisasContext *s, int b, int modrm,
                                 MO_LEQ);
             tcg_gen_st_i64(tcg_ctx, loaded, tcg_ctx->cpu_env,
                            dst_off + offsetof(ZMMReg, ZMM_Q(i)));
+            gen_vsib_zero_above(s, dst_off, n * val_sz);
             gen_set_label(tcg_ctx, done);
             tcg_gen_movi_i64(tcg_ctx, msk, 0);
             tcg_gen_st_i64(tcg_ctx, msk, tcg_ctx->cpu_env,
@@ -4366,7 +4386,8 @@ static bool gen_vsib_gather(CPUX86State *env, DisasContext *s, int b, int modrm,
 
     /* Zero the destination above the gathered elements: the unused low-lane
      * qwords of a narrowing (QD) gather and the YMM high lane for any sub-256
-     * result. */
+     * result. The first gathered element does so too, as a later fault
+     * shows; a fault on the first leaves the destination as it was. */
     tcg_gen_movi_i64(tcg_ctx, s->tmp1_i64, 0);
     for (int q = (n * val_sz) / 8; q < 4; q++)
         tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
