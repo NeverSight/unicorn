@@ -2553,7 +2553,9 @@ static bool x86_access_preflight(CPUArchState *env, target_ulong addr,
         const size_t page_left =
             TARGET_PAGE_SIZE - (part_addr & ~TARGET_PAGE_MASK);
         const size_t part_size = MIN(size - consumed, page_left);
-        const uint64_t part_val = val >> (consumed * 8);
+        /* Only the first eight bytes carry a value for the hooks. */
+        const uint64_t part_val =
+            consumed < sizeof(val) ? val >> (consumed * 8) : 0;
         uintptr_t index;
         CPUTLBEntry *entry;
         target_ulong tlb_addr;
