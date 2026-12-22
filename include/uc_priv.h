@@ -377,16 +377,15 @@ struct uc_struct {
     /* memory.c */
     QTAILQ_HEAD(memory_listeners, MemoryListener) memory_listeners;
     QTAILQ_HEAD(, AddressSpace) address_spaces;
-    GHashTable *flat_views;
-    bool memory_region_update_pending;
-
-    uc_set_tlb_t set_tlb;
+    /* The hook lists and the run-time fields after them keep their
+     * offsets when a hook type is added: cold fields that came before the
+     * lists moved to the end of the structure, hooks_to_del took their
+     * place, and traced_runs fills padding at the end. */
+    struct list hooks_to_del;
 
     // linked lists containing hooks per type
     struct list hook[UC_HOOK_MAX];
-    struct list hooks_to_del;
     int hooks_count[UC_HOOK_MAX];
-    unsigned traced_runs;
 
     // hook to count number of instructions for uc_emu_start()
     uc_hook count_hook;
@@ -471,7 +470,12 @@ struct uc_struct {
      * block translated for that exit ends at it or never reaches it, so
      * the next run with the same exit can use them all. */
     bool exit_kept;
+    unsigned traced_runs;
     uint64_t kept_exit;
+
+    GHashTable *flat_views;
+    bool memory_region_update_pending;
+    uc_set_tlb_t set_tlb;
 };
 
 /* Drops the blocks kept for the last run's exit: before a run with another
