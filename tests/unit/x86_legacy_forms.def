@@ -30,6 +30,13 @@ UC_X86_LEGACY_CASE(LowDoubleMemory, true, 0x66, 0x0f, 0x12, 0x03)
 /* MOVNTSS and MOVNTSD are AMD SSE4a. */
 UC_X86_LEGACY_CASE(NonTemporalScalarSingle, false, 0xf3, 0x0f, 0x2b, 0x03)
 UC_X86_LEGACY_CASE(NonTemporalScalarDouble, false, 0xf2, 0x0f, 0x2b, 0x03)
+/* So are EXTRQ and INSERTQ. */
+UC_X86_LEGACY_CASE(ExtractFieldImmediate, false, 0x66, 0x0f, 0x78, 0xc1, 0x04,
+                   0x08)
+UC_X86_LEGACY_CASE(InsertFieldImmediate, false, 0xf2, 0x0f, 0x78, 0xca, 0x04,
+                   0x08)
+UC_X86_LEGACY_CASE(ExtractFieldRegister, false, 0x66, 0x0f, 0x79, 0xca)
+UC_X86_LEGACY_CASE(InsertFieldRegister, false, 0xf2, 0x0f, 0x79, 0xca)
 /* F2 takes priority over 66, and F2 0F AE /7 is not defined. */
 UC_X86_LEGACY_CASE(FlushRepeatNotEqual, false, 0x66, 0xf2, 0x0f, 0xae, 0x3b)
 /* VCVTPS2PH has no legacy SSE form. */

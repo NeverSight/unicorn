@@ -6237,7 +6237,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     }
 #endif
     sse_fn_epp = sse_op_table1[b][b1];
-    if (!sse_fn_epp) {
+    /* EXTRQ and INSERTQ are AMD SSE4a; Intel processors raise #UD. */
+    if (!sse_fn_epp || ((b == 0x78 || b == 0x79) &&
+                        !(s->cpuid_ext3_features & CPUID_EXT3_SSE4A))) {
         goto unknown_op;
     }
     if ((b <= 0x5f && b >= 0x10) || b == 0xc6 || b == 0xc2) {
