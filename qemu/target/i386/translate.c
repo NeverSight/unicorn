@@ -600,6 +600,23 @@ static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
     tcg_gen_qemu_ld_tl(tcg_ctx, t0, a0, s->mem_index, idx | MO_LE);
 }
 
+/* Before a waiting x87 instruction, while the control word unmasks an
+ * exception: a pending one raises #MF here. */
+static void gen_x87_pending_check(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGLabel *clear = gen_new_label(tcg_ctx);
+    TCGv_i32 status = tcg_temp_new_i32(tcg_ctx);
+
+    tcg_gen_ld16u_i32(tcg_ctx, status, tcg_ctx->cpu_env,
+                      offsetof(CPUX86State, fpus));
+    tcg_gen_andi_i32(tcg_ctx, status, status, FPUS_SE);
+    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, status, 0, clear);
+    gen_helper_x87_pending(tcg_ctx, tcg_ctx->cpu_env);
+    gen_set_label(tcg_ctx, clear);
+    tcg_temp_free_i32(tcg_ctx, status);
+}
+
 /* Before an SSE or AVX instruction stores its result to memory: while
  * MXCSR unmasks an exception, one the instruction raised stops it first.
  * When the store would also fault, the P-cores of the processor these
@@ -3056,7 +3073,9 @@ static void gen_pusha(DisasContext *s)
     int size = 1 << d_ot;
     int i;
 
-    for (i = 0; i < 8; i++) {
+    /* EAX first, at the highest address: a fault partway keeps the pushes
+     * before it, as on the processor. */
+    for (i = 7; i >= 0; i--) {
         tcg_gen_addi_tl(tcg_ctx, s->A0, tcg_ctx->cpu_regs[R_ESP], (i - 8) * size);
         gen_lea_v_seg(s, s_ot, s->A0, R_SS, -1);
         gen_op_st_v(s, d_ot | MO_STACK, tcg_ctx->cpu_regs[7 - i], s->A0);
@@ -3074,14 +3093,14 @@ static void gen_popa(DisasContext *s)
     int i;
 
     for (i = 0; i < 8; i++) {
-        /* ESP is not reloaded */
-        if (7 - i == R_ESP) {
-            continue;
-        }
         tcg_gen_addi_tl(tcg_ctx, s->A0, tcg_ctx->cpu_regs[R_ESP], i * size);
         gen_lea_v_seg(s, s_ot, s->A0, R_SS, -1);
         gen_op_ld_v(s, d_ot | MO_STACK, s->T0, s->A0);
-        gen_op_mov_reg_v(s, d_ot, 7 - i, s->T0);
+        /* ESP's slot is read, as the processor's fault address shows, but
+         * ESP is not reloaded. */
+        if (7 - i != R_ESP) {
+            gen_op_mov_reg_v(s, d_ot, 7 - i, s->T0);
+        }
     }
 
     gen_stack_update(s, 8 * size);
@@ -3462,16 +3481,39 @@ static inline void gen_stq_env_A0(DisasContext *s, int offset)
     tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
 }
 
-static inline void gen_ldo_env_A0(DisasContext *s, int offset)
+/*
+ * Read every 8-byte part of an unaligned 16- or 32-byte operand before
+ * writing any of the register: when a later part faults on the next page,
+ * the register keeps its value, as on the processor.
+ */
+static void gen_ld_parts_env_A0(DisasContext *s, int offset, int parts)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_index = s->mem_index;
+    TCGv_i64 value[4];
+    int q;
 
-    tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->A0, mem_index, MO_LEQ);
-    tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(0)));
-    tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, 8);
-    tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
-    tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(1)));
+    value[0] = s->tmp1_i64;
+    for (q = 1; q < parts; q++) {
+        value[q] = tcg_temp_new_i64(tcg_ctx);
+    }
+    tcg_gen_qemu_ld_i64(tcg_ctx, value[0], s->A0, mem_index, MO_LEQ);
+    for (q = 1; q < parts; q++) {
+        tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, q * 8);
+        tcg_gen_qemu_ld_i64(tcg_ctx, value[q], s->tmp0, mem_index, MO_LEQ);
+    }
+    for (q = 0; q < parts; q++) {
+        tcg_gen_st_i64(tcg_ctx, value[q], tcg_ctx->cpu_env,
+                       offset + offsetof(ZMMReg, ZMM_Q(q)));
+    }
+    for (q = 1; q < parts; q++) {
+        tcg_temp_free_i64(tcg_ctx, value[q]);
+    }
+}
+
+static inline void gen_ldo_env_A0(DisasContext *s, int offset)
+{
+    gen_ld_parts_env_A0(s, offset, 2);
 }
 
 static inline void gen_ldo_env_A0_aligned(DisasContext *s, int offset)
@@ -3571,16 +3613,7 @@ static inline void gen_mmx_set_x87_exp(DisasContext *s, int reg)
 
 static inline void gen_ldy_env_A0(DisasContext *s, int offset)
 {
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    int mem_index = s->mem_index;
-
-    gen_ldo_env_A0(s, offset);
-    tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, 16);
-    tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
-    tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(2)));
-    tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, 24);
-    tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
-    tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(3)));
+    gen_ld_parts_env_A0(s, offset, 4);
 }
 
 static inline void gen_ldy_env_A0_aligned(DisasContext *s, int offset)
@@ -4203,6 +4236,24 @@ static bool x86_avx2_0f38_ymm_opcode(int b)
  * its mask element immediately so a later fault leaves restartable partial
  * progress in the architectural destination and mask registers.
  */
+/* Zeroes the gather destination above its first BYTES bytes, as the first
+ * gathered element does. */
+static void gen_vsib_zero_above(DisasContext *s, int dst_off, int bytes)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i64 zero;
+
+    if (bytes >= 32) {
+        return;
+    }
+    zero = tcg_const_i64(tcg_ctx, 0);
+    for (int q = bytes / 8; q < 4; q++) {
+        tcg_gen_st_i64(tcg_ctx, zero, tcg_ctx->cpu_env,
+                       dst_off + offsetof(ZMMReg, ZMM_Q(q)));
+    }
+    tcg_temp_free_i64(tcg_ctx, zero);
+}
+
 static bool gen_vsib_gather(CPUX86State *env, DisasContext *s, int b, int modrm,
                             int reg)
 {
@@ -4314,6 +4365,7 @@ static bool gen_vsib_gather(CPUX86State *env, DisasContext *s, int b, int modrm,
                                 MO_LEUL);
             tcg_gen_st_i32(tcg_ctx, loaded, tcg_ctx->cpu_env,
                            dst_off + offsetof(ZMMReg, ZMM_L(i)));
+            gen_vsib_zero_above(s, dst_off, n * val_sz);
             gen_set_label(tcg_ctx, done);
             tcg_gen_movi_i32(tcg_ctx, msk, 0);
             tcg_gen_st_i32(tcg_ctx, msk, tcg_ctx->cpu_env,
@@ -4334,6 +4386,7 @@ static bool gen_vsib_gather(CPUX86State *env, DisasContext *s, int b, int modrm,
                                 MO_LEQ);
             tcg_gen_st_i64(tcg_ctx, loaded, tcg_ctx->cpu_env,
                            dst_off + offsetof(ZMMReg, ZMM_Q(i)));
+            gen_vsib_zero_above(s, dst_off, n * val_sz);
             gen_set_label(tcg_ctx, done);
             tcg_gen_movi_i64(tcg_ctx, msk, 0);
             tcg_gen_st_i64(tcg_ctx, msk, tcg_ctx->cpu_env,
@@ -4349,7 +4402,8 @@ static bool gen_vsib_gather(CPUX86State *env, DisasContext *s, int b, int modrm,
 
     /* Zero the destination above the gathered elements: the unused low-lane
      * qwords of a narrowing (QD) gather and the YMM high lane for any sub-256
-     * result. */
+     * result. The first gathered element does so too, as a later fault
+     * shows; a fault on the first leaves the destination as it was. */
     tcg_gen_movi_i64(tcg_ctx, s->tmp1_i64, 0);
     for (int q = (n * val_sz) / 8; q < 4; q++)
         tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
@@ -4400,6 +4454,15 @@ static bool gen_vmaskmov(CPUX86State *env, DisasContext *s, int sub,
     n = vl / esz;
 
     gen_lea_modrm(env, s, modrm);
+    if (is_store) {
+        gen_check_code_write(s);
+        gen_helper_vmaskmov_store(
+            tcg_ctx, tcg_ctx->cpu_env, s->A0,
+            tcg_const_i32(tcg_ctx, reg | (VEX_V(s) << 4) | (esz << 8) |
+                                       (n << 12)),
+            tcg_const_tl(tcg_ctx, s->pc_start - s->cs_base));
+        return true;
+    }
     base_addr = tcg_temp_local_new(tcg_ctx);
     tcg_gen_mov_tl(tcg_ctx, base_addr, s->A0);
     for (int i = 0; i < n; i++) {
@@ -19947,6 +20010,21 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 break;
             }
             if (s->flags & HF_X87_EXC_MASK) {
+                /* Every x87 instruction but FNSTENV, FNSTCW, FNSAVE, FNSTSW,
+                 * FNCLEX, FNINIT and the legacy no-ops waits for a pending
+                 * exception. */
+                const int next = translator_ldub(tcg_ctx, env, s->pc);
+                const int form = ((b & 7) << 3) | ((next >> 3) & 7);
+                const bool no_wait =
+                    next < 0xc0
+                        ? (form == 0x0e || form == 0x0f || form == 0x2e ||
+                           form == 0x2f)
+                        : ((b == 0xdb && next >= 0xe0 && next <= 0xe4) ||
+                           (b == 0xdf && next == 0xe0));
+
+                if (!no_wait) {
+                    gen_x87_pending_check(s);
+                }
                 /* No exception has cancelled this instruction yet. */
                 TCGv_i32 zero = tcg_const_i32(tcg_ctx, 0);
 
@@ -22269,19 +22347,23 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     }
                 } else {
                     gen_lea_modrm(env, s, modrm);
+                    /* Both bounds are read before either is written, so a
+                     * fault on the upper one leaves the register alone. */
                     if (CODE64(s)) {
-                        tcg_gen_qemu_ld_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg], s->A0,
+                        tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->A0,
                                             s->mem_index, MO_LEQ);
                         tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 8);
                         tcg_gen_qemu_ld_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg], s->A0,
                                             s->mem_index, MO_LEQ);
                     } else {
-                        tcg_gen_qemu_ld_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg], s->A0,
+                        tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->A0,
                                             s->mem_index, MO_LEUL);
                         tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 4);
                         tcg_gen_qemu_ld_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg], s->A0,
                                             s->mem_index, MO_LEUL);
                     }
+                    tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg],
+                                    s->tmp1_i64);
                     /* bnd registers are now in-use */
                     gen_set_hflag(s, HF_MPX_IU_MASK);
                 }
@@ -22662,7 +22744,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_CLWB)) {
                     goto illegal_op;
                 }
-                gen_nop_modrm(env, s, modrm);
+                gen_lea_modrm(env, s, modrm);
+                gen_helper_cache_line_check(tcg_ctx, tcg_ctx->cpu_env, s->A0);
             } else {
                 /* xsaveopt */
                 if ((s->cpuid_ext_features & CPUID_EXT_XSAVE) == 0
@@ -22695,7 +22778,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     goto illegal_op;
                 }
             }
-            gen_nop_modrm(env, s, modrm);
+            gen_lea_modrm(env, s, modrm);
+            gen_helper_cache_line_check(tcg_ctx, tcg_ctx->cpu_env, s->A0);
             break;
 
         case 0xc0: /* rdfsbase (f3 0f ae /0) */

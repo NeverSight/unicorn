@@ -4933,6 +4933,80 @@ void helper_apx_movdir64b(CPUX86State *env, target_ulong source_address,
     x86_movdir64b(env, source_address, destination, fault_eip, GETPC());
 }
 
+/*
+ * The stores of VMASKMOVPS, VMASKMOVPD, VPMASKMOVD and VPMASKMOVQ. DESC
+ * holds the source register in bits 0-3, the mask register in bits 4-7,
+ * the element size in bytes in bits 8-11 and the element count in bits
+ * 12-15. Every element whose mask element has its sign bit set is checked
+ * before any is written, so that a fault leaves memory as it was, as on
+ * the processor.
+ */
+/* CLFLUSH, CLFLUSHOPT and CLWB are subject to the permission checks and
+ * faults of a byte load, as the SDM says and the processor does, but they
+ * read nothing, so the memory hooks see no access. */
+void helper_cache_line_check(CPUX86State *env, target_ulong address)
+{
+    const uintptr_t ra = GETPC();
+
+    if (!x86_probe_read(env, address, 1, ra)) {
+        cpu_loop_exit_restore(env_cpu(env), ra);
+    }
+}
+
+void helper_vmaskmov_store(CPUX86State *env, target_ulong address,
+                           uint32_t desc, target_ulong fault_eip)
+{
+    const ZMMReg *source = &env->xmm_regs[desc & 0xf];
+    const ZMMReg *mask = &env->xmm_regs[(desc >> 4) & 0xf];
+    const unsigned int size = (desc >> 8) & 0xf;
+    const unsigned int count = (desc >> 12) & 0xf;
+    const uintptr_t ra = GETPC();
+    int first = -1, last = -1;
+
+    /* The processor checks the first byte of the first active element,
+     * then the last byte of the last one, and reports the first of those
+     * that faults. */
+    for (unsigned int i = 0; i < count; i++) {
+        if (size == 8 ? (int64_t)mask->ZMM_Q(i) < 0
+                      : (int32_t)mask->ZMM_L(i) < 0) {
+            if (first < 0) {
+                first = i;
+            }
+            last = i;
+        }
+    }
+    if (first >= 0 &&
+        (!x86_probe_write(env, address + first * size, 1, ra) ||
+         !x86_probe_write(env, address + last * size + size - 1, 1, ra))) {
+        env->eip = fault_eip;
+        cpu_loop_exit(env_cpu(env));
+    }
+    for (unsigned int pass = 0; pass < 2; pass++) {
+        for (unsigned int i = 0; i < count; i++) {
+            const bool active = size == 8 ? (int64_t)mask->ZMM_Q(i) < 0
+                                          : (int32_t)mask->ZMM_L(i) < 0;
+            const uint64_t value =
+                size == 8 ? source->ZMM_Q(i) : source->ZMM_L(i);
+            const target_ulong element = address + i * size;
+
+            if (!active) {
+                continue;
+            }
+            if (pass == 0) {
+                if (!x86_evex_store_preflight(env, element, size, value,
+                                              ra)) {
+                    env->eip = fault_eip;
+                    cpu_loop_exit(env_cpu(env));
+                }
+            } else if (size == 8) {
+                cpu_stq_data_ra(env, element, value, ra);
+            } else {
+                cpu_stl_data_ra(env, element, (uint32_t)value, ra);
+            }
+        }
+    }
+}
+
 /* The legacy form, whose destination the translator has formed from ES
  * and the register. */
 void helper_movdir64b(CPUX86State *env, target_ulong source_address,

@@ -195,6 +195,19 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
    avoid using the IOPL_MASK, TF_MASK, VM_MASK and AC_MASK bit
    positions to ease oring with eflags. */
 /* current cpl */
+/* x87 status word bits */
+#define FPUS_IE (1 << 0)
+#define FPUS_DE (1 << 1)
+#define FPUS_ZE (1 << 2)
+#define FPUS_OE (1 << 3)
+#define FPUS_UE (1 << 4)
+#define FPUS_PE (1 << 5)
+#define FPUS_SF (1 << 6)
+#define FPUS_SE (1 << 7)
+#define FPUS_C1 (1 << 9)
+#define FPUS_C2 (1 << 10)
+#define FPUS_B  (1 << 15)
+
 #define HF_CPL_SHIFT         0
 #define HF_X87_EXC_SHIFT     2 /* FCW unmasks an x87 exception */
 /* true if hardware interrupts must be disabled for next instruction */
@@ -2933,6 +2946,12 @@ void update_mxcsr_status(CPUX86State *env);
 void update_mxcsr_from_sse_status(CPUX86State *env);
 void x86_raise_simd_exceptions(CPUX86State *env, uint32_t raised,
                                uintptr_t ra);
+void x86_update_x87_exceptions(CPUX86State *env);
+/* The standard-format size of the XSAVE area the features in MASK span. */
+uint32_t xsave_area_size(uint64_t mask);
+/* Where state component I lies in the standard format, for the components
+ * after the header; false for x87, SSE and those the engine does not save. */
+bool x86_xsave_component_area(int i, uint32_t *offset, uint32_t *size);
 
 static inline void cpu_set_mxcsr(CPUX86State *env, uint32_t mxcsr)
 {
@@ -2952,6 +2971,7 @@ static inline void cpu_set_fpuc(CPUX86State *env, uint16_t fpuc)
          env->fpu_cancel = false;
      }
      update_fp_status(env);
+     x86_update_x87_exceptions(env);
 }
 
 /* mem_helper.c */

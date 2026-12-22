@@ -1261,9 +1261,17 @@ if(UNICORN_HAS_X86)
         test_x86_stack_fault
         test_x86_x87_unmasked
         test_x86_x87_condition_codes
+        test_x86_x87_pending
+        test_x86_x87_nan_operands
         test_x86_simd_exceptions
         test_x86_direct_stores
         test_x86_bit_scan_flags
+        test_x86_vaes
+        test_x86_gather_faults
+        test_x86_masked_store_faults
+        test_x86_save_faults
+        test_x86_vector_load_faults
+        test_x86_cache_line_faults
         test_x86_decode_boundaries
         test_x86_enter
         test_x86_enter_faults
