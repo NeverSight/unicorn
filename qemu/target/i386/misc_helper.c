@@ -2,7 +2,8 @@
  *  x86 misc helpers
  *
  *  Copyright (c) 2003 Fabrice Bellard
- * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
+ * Modified by NeverD contributors, 2026-12-22: counted x86 execution and
+ * MSR instruction hooks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -265,7 +266,7 @@ void helper_rdtsc(CPUX86State *env)
             continue;
         if (!HOOK_BOUND_CHECK(hook, env->eip))
             continue;
-        
+
         // Multiple rdtsc callbacks returning different values is undefined.
         // true -> skip the rdtsc instruction
         if (hook->insn == UC_X86_INS_RDTSC) {
@@ -309,7 +310,7 @@ void helper_rdtscp(CPUX86State *env)
             continue;
         if (!HOOK_BOUND_CHECK(hook, env->eip))
             continue;
-        
+
         // Multiple rdtscp callbacks returning different values is undefined.
         // true -> skip the rdtscp instruction
         if (hook->insn == UC_X86_INS_RDTSCP) {
@@ -348,11 +349,42 @@ void helper_rdpmc(CPUX86State *env)
     raise_exception_ra(env, EXCP0D_GPF, GETPC());
 }
 
+/* RDMSR and WRMSR name the MSR in ECX and move its value through EDX:EAX,
+ * which a UC_HOOK_INSN callback can read and replace. A callback that
+ * returns nonzero completes the instruction itself. The APX forms with an
+ * immediate index leave no register naming the MSR, so they run no hooks. */
+static bool x86_msr_hooked(CPUX86State *env, uint32_t insn, uintptr_t retaddr)
+{
+    uc_engine *uc = env->uc;
+    struct hook *hook;
+    int skip = 0;
+    bool synced = false;
+    HOOK_FOREACH_VAR_DECLARE;
+
+    HOOK_FOREACH(uc, hook, UC_HOOK_INSN)
+    {
+        if (hook->to_delete)
+            continue;
+        if (!HOOK_BOUND_CHECK(hook, env->eip))
+            continue;
+        if (hook->insn == insn) {
+            if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
+                cpu_restore_state(uc->cpu, retaddr, false);
+                synced = true;
+            }
+            JIT_CALLBACK_GUARD_VAR(
+                skip, ((uc_cb_insn_cpuid_t)hook->callback)(uc, hook->user_data));
+        }
+        if (uc->stop_request)
+            break;
+    }
+    return skip != 0;
+}
+
+/* The callers check the SVM intercept first. */
 static void x86_msr_write(CPUX86State *env, uint32_t index, uint64_t val,
                           uintptr_t retaddr)
 {
-    cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 1, retaddr);
-
     switch (index) {
     case MSR_IA32_SYSENTER_CS:
         env->sysenter_cs = val & 0xffff;
@@ -507,19 +539,23 @@ static void x86_msr_write(CPUX86State *env, uint32_t index, uint64_t val,
 
 void helper_wrmsr(CPUX86State *env)
 {
-    const uint64_t val = ((uint32_t)env->regs[R_EAX]) |
-                         ((uint64_t)(uint32_t)env->regs[R_EDX] << 32);
+    uint64_t val;
 
+    cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 1, GETPC());
+    if (x86_msr_hooked(env, UC_X86_INS_WRMSR, GETPC())) {
+        return;
+    }
+    val = ((uint32_t)env->regs[R_EAX]) |
+          ((uint64_t)(uint32_t)env->regs[R_EDX] << 32);
     x86_msr_write(env, (uint32_t)env->regs[R_ECX], val, GETPC());
 }
 
+/* The callers check the SVM intercept first. */
 static uint64_t x86_msr_read(CPUX86State *env, uint32_t index,
                              uintptr_t retaddr)
 {
     X86CPU *x86_cpu = env_archcpu(env);
     uint64_t val;
-
-    cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, retaddr);
 
     switch (index) {
     case MSR_IA32_SYSENTER_CS:
@@ -670,9 +706,13 @@ static uint64_t x86_msr_read(CPUX86State *env, uint32_t index,
 
 void helper_rdmsr(CPUX86State *env)
 {
-    const uint64_t val =
-        x86_msr_read(env, (uint32_t)env->regs[R_ECX], GETPC());
+    uint64_t val;
 
+    cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, GETPC());
+    if (x86_msr_hooked(env, UC_X86_INS_RDMSR, GETPC())) {
+        return;
+    }
+    val = x86_msr_read(env, (uint32_t)env->regs[R_ECX], GETPC());
     env->regs[R_EAX] = (uint32_t)(val);
     env->regs[R_EDX] = (uint32_t)(val >> 32);
 }
@@ -680,11 +720,13 @@ void helper_rdmsr(CPUX86State *env)
 #ifdef TARGET_X86_64
 uint64_t helper_apx_rdmsr_imm(CPUX86State *env, uint32_t index)
 {
+    cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, GETPC());
     return x86_msr_read(env, index, GETPC());
 }
 
 void helper_apx_wrmsr_imm(CPUX86State *env, uint32_t index, uint64_t value)
 {
+    cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 1, GETPC());
     x86_msr_write(env, index, value, GETPC());
 }
 #endif

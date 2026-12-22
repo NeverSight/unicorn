@@ -76,6 +76,9 @@ public interface UnicornConst {
     public static final int UC_ERR_RESOURCE = 20;
     public static final int UC_ERR_EXCEPTION = 21;
     public static final int UC_ERR_OVERFLOW = 22;
+    public static final int UC_ERR_MMU_READ = 23;
+    public static final int UC_ERR_MMU_WRITE = 24;
+    public static final int UC_ERR_MMU_FETCH = 25;
 
     public static final int UC_PROT_NONE = 0;
     public static final int UC_PROT_READ = 1;
@@ -115,7 +118,8 @@ public interface UnicornConst {
     public static final int UC_HOOK_EDGE_GENERATED = 32768;
     public static final int UC_HOOK_TCG_OPCODE = 65536;
     public static final int UC_HOOK_TLB_FILL = 131072;
-    public static final int UC_HOOK_MEM_WRITE_AFTER = 262144;
+    public static final int UC_HOOK_BLOCK_ICOUNT = 262144;
+    public static final int UC_HOOK_MEM_WRITE_AFTER = 524288;
     public static final int UC_HOOK_MEM_UNMAPPED = 112;
     public static final int UC_HOOK_MEM_PROT = 896;
     public static final int UC_HOOK_MEM_READ_INVALID = 144;
@@ -154,6 +158,8 @@ public interface UnicornConst {
     public static final int UC_CTL_PAUTH_SIGN = 15;
     public static final int UC_CTL_PAUTH_STRIP = 16;
     public static final int UC_CTL_PAUTH_AUTH = 17;
+    public static final int UC_CTL_INVALID_ADDR = 18;
+    public static final int UC_CTL_UC_PREALLOC = 19;
     public static final int UC_CTL_CONTEXT_CPU = 1;
     public static final int UC_CTL_CONTEXT_MEMORY = 2;
 
