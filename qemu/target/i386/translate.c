@@ -7696,8 +7696,11 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                 gen_ldst_modrm(env, s, modrm, ot, OR_TMP0, 0);
                 tcg_gen_andc_tl(tcg_ctx, s->T0, s->T0, tcg_ctx->cpu_regs[VEX_V(s)]);
                 gen_op_mov_reg_v(s, ot, reg, s->T0);
+                /* ZF and SF from the result; PF and AF, which the SDM
+                 * leaves undefined, clear like CF and OF. */
                 gen_op_update1_cc(s);
-                set_cc_op(s, CC_OP_LOGICB + ot);
+                tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_cc_src, 1);
+                set_cc_op(s, CC_OP_BMILGB + ot);
                 break;
 
             case 0x0f7: /* bextr Gy, Ey, By */
@@ -7711,6 +7714,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     TCGv bound, zero;
 
                     gen_ldst_modrm(env, s, modrm, ot, OR_TMP0, 0);
+                    /* A 32-bit source register's upper half must not shift
+                     * into the field. */
+                    gen_extu(tcg_ctx, ot, s->T0);
                     /* Extract START, and shift the operand.
                        Shifts larger than operand size get zeros.  */
                     tcg_gen_ext8u_tl(tcg_ctx, s->A0, tcg_ctx->cpu_regs[VEX_V(s)]);
@@ -7746,8 +7752,14 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
                     tcg_gen_and_tl(tcg_ctx, s->T0, s->T0, s->T1);
 
                     gen_op_mov_reg_v(s, ot, reg, s->T0);
-                    gen_op_update1_cc(s);
-                    set_cc_op(s, CC_OP_LOGICB + ot);
+                    /* ZF from the result; AF, SF and PF, which the SDM
+                     * leaves undefined, clear like CF and OF. */
+                    tcg_gen_setcondi_tl(tcg_ctx, TCG_COND_EQ,
+                                        tcg_ctx->cpu_cc_src,
+                                        tcg_ctx->cpu_regs[reg], 0);
+                    tcg_gen_shli_tl(tcg_ctx, tcg_ctx->cpu_cc_src,
+                                    tcg_ctx->cpu_cc_src, ctz32(CC_Z));
+                    set_cc_op(s, CC_OP_EFLAGS);
                 }
                 break;
 
@@ -21230,11 +21242,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             TCGv source = tcg_temp_new(tcg_ctx);
             TCGv new_dest = tcg_temp_new(tcg_ctx);
             TCGv zero = tcg_const_tl(tcg_ctx, 0);
+            TCGv parity = tcg_temp_new(tcg_ctx);
 
             /* For bsr/bsf, only the Z bit is defined and it is related
-               to the input and not the result.  */
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s->T0);
-            set_cc_op(s, CC_OP_LOGICB + ot);
+               to the input and not the result. Both core types of an
+               Intel Core i9-13900H also set PF from the low byte the
+               destination ends up with and clear CF, OF, AF and SF. */
+            tcg_gen_setcondi_tl(tcg_ctx, TCG_COND_EQ, tcg_ctx->cpu_cc_src,
+                                s->T0, 0);
+            tcg_gen_shli_tl(tcg_ctx, tcg_ctx->cpu_cc_src,
+                            tcg_ctx->cpu_cc_src, ctz32(CC_Z));
 
             /* ??? The manual says that the output is undefined when the
                input is zero, but real hardware leaves it unchanged, and
@@ -21255,6 +21272,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ,
                                tcg_ctx->cpu_regs[reg], source, zero,
                                tcg_ctx->cpu_regs[reg], new_dest);
+            tcg_gen_andi_tl(tcg_ctx, parity, tcg_ctx->cpu_regs[reg], 0xff);
+            tcg_gen_ctpop_tl(tcg_ctx, parity, parity);
+            tcg_gen_andi_tl(tcg_ctx, parity, parity, 1);
+            tcg_gen_xori_tl(tcg_ctx, parity, parity, 1);
+            tcg_gen_shli_tl(tcg_ctx, parity, parity, ctz32(CC_P));
+            tcg_gen_or_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src,
+                          parity);
+            set_cc_op(s, CC_OP_EFLAGS);
+            tcg_temp_free(tcg_ctx, parity);
             tcg_temp_free(tcg_ctx, zero);
             tcg_temp_free(tcg_ctx, new_dest);
             tcg_temp_free(tcg_ctx, source);

@@ -1,0 +1,36 @@
+/* Flags of BSF, BSR, ANDN and BEXTR where the SDM leaves some undefined,
+ * recorded on both core types of an Intel Core i9-13900H, which agree.
+ * Each case gives RAX, RCX, RDX and RFLAGS before, RAX and the
+ * arithmetic flags after, and the code bytes. */
+UC_X86_BIT_FLAGS_CASE(Bsf32ParityOfIndex, 0x5555aaaa5555aaaaULL, 0x0000000000000006ULL, 0xff00ff00ff00ff00ULL, 0xad7,
+                      0x0000000000000001ULL, 0x000, 0x0f, 0xbc, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bsf64IndexZero, 0x5555aaaa5555aaaaULL, 0x0000000000000001ULL, 0xff00ff00ff00ff00ULL, 0xad7,
+                      0x0000000000000000ULL, 0x004, 0x48, 0x0f, 0xbc, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bsf16ParityOfIndex, 0x5555aaaa5555aaaaULL, 0x0000000000008000ULL, 0xff00ff00ff00ff00ULL, 0x202,
+                      0x5555aaaa5555000fULL, 0x004, 0x66, 0x0f, 0xbc, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bsf32ZeroKeepsDestination, 0x5555aaaa5555aaaaULL, 0x0000000000000000ULL, 0xff00ff00ff00ff00ULL, 0x202,
+                      0x5555aaaa5555aaaaULL, 0x044, 0x0f, 0xbc, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bsf16ZeroParityOfDestination, 0x5555aaaa5555aaaaULL, 0x0000000000000000ULL, 0xff00ff00ff00ff00ULL, 0xad7,
+                      0x5555aaaa5555aaaaULL, 0x044, 0x66, 0x0f, 0xbc, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bsr64ParityOfIndex, 0x5555aaaa5555aaaaULL, 0xffffffffffffffffULL, 0xff00ff00ff00ff00ULL, 0x202,
+                      0x000000000000003fULL, 0x004, 0x48, 0x0f, 0xbd, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bsr32ParityOfIndex, 0x5555aaaa5555aaaaULL, 0x0000000000000080ULL, 0xff00ff00ff00ff00ULL, 0xad7,
+                      0x0000000000000007ULL, 0x000, 0x0f, 0xbd, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bsr64ZeroKeepsDestination, 0x5555aaaa5555aaaaULL, 0x0000000000000000ULL, 0xff00ff00ff00ff00ULL, 0xad7,
+                      0x5555aaaa5555aaaaULL, 0x044, 0x48, 0x0f, 0xbd, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Andn32ZeroClearsParity, 0x5555aaaa5555aaaaULL, 0x0000000000008000ULL, 0xff00ff00ff00ff00ULL, 0xad7,
+                      0x0000000000000000ULL, 0x040, 0xc4, 0xe2, 0x68, 0xf2, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Andn64EvenParity, 0x5555aaaa5555aaaaULL, 0x0000000000000003ULL, 0xff00ff00ff00ff00ULL, 0x202,
+                      0x0000000000000003ULL, 0x000, 0xc4, 0xe2, 0xe8, 0xf2, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Andn64Negative, 0x5555aaaa5555aaaaULL, 0xffffffffffffffffULL, 0xff00ff00ff00ff00ULL, 0x202,
+                      0x00ff00ff00ff00ffULL, 0x000, 0xc4, 0xe2, 0xe8, 0xf2, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bextr64NegativeClearsSign, 0x5555aaaa5555aaaaULL, 0xffffffffffffffffULL, 0x0000000000004000ULL, 0xad7,
+                      0xffffffffffffffffULL, 0x000, 0xc4, 0xe2, 0xe8, 0xf7, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bextr32NegativeClearsSign, 0x5555aaaa5555aaaaULL, 0x0000000080000000ULL, 0x0000000000002000ULL, 0x202,
+                      0x0000000080000000ULL, 0x000, 0xc4, 0xe2, 0x68, 0xf7, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bextr64Zero, 0x5555aaaa5555aaaaULL, 0x8000000000000000ULL, 0x0000000000000000ULL, 0x202,
+                      0x0000000000000000ULL, 0x040, 0xc4, 0xe2, 0xe8, 0xf7, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bextr32IgnoresUpperHalf, 0x5555aaaa5555aaaaULL, 0xffffffffffffffffULL, 0x0000000000004001ULL, 0x202,
+                      0x000000007fffffffULL, 0x000, 0xc4, 0xe2, 0x68, 0xf7, 0xc1)
+UC_X86_BIT_FLAGS_CASE(Bextr32ShortField, 0x5555aaaa5555aaaaULL, 0x000000007fffffffULL, 0x0000000000000800ULL, 0xad7,
+                      0x00000000000000ffULL, 0x000, 0xc4, 0xe2, 0x68, 0xf7, 0xc1)
