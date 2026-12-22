@@ -510,8 +510,10 @@ void helper_flds_FT0(CPUX86State *env, uint32_t val)
     u.i = val;
     FT0 = float32_to_floatx80(u.f, &env->fp_status);
     /* An SNaN operand stays signaling, so that the operation returns a
-     * QNaN in ST0 rather than the larger quieted payload. */
-    if (float32_is_signaling_nan(u.f, &env->fp_status)) {
+     * QNaN in ST0 rather than the larger quieted payload. Only an operand
+     * with every exponent bit set can be one. */
+    if (unlikely((val & 0x7f800000) == 0x7f800000) &&
+        float32_is_signaling_nan(u.f, &env->fp_status)) {
         FT0.low &= ~(UINT64_C(1) << 62);
     }
     /* The operation decides DE, which a NaN in ST0 supersedes. */
@@ -531,7 +533,9 @@ void helper_fldl_FT0(CPUX86State *env, uint64_t val)
 
     u.i = val;
     FT0 = float64_to_floatx80(u.f, &env->fp_status);
-    if (float64_is_signaling_nan(u.f, &env->fp_status)) {
+    if (unlikely((val & UINT64_C(0x7ff0000000000000)) ==
+                 UINT64_C(0x7ff0000000000000)) &&
+        float64_is_signaling_nan(u.f, &env->fp_status)) {
         FT0.low &= ~(UINT64_C(1) << 62);
     }
     env->ft0_denormal = float64_is_denormal(u.f);
