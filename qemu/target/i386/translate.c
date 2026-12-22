@@ -3073,7 +3073,9 @@ static void gen_pusha(DisasContext *s)
     int size = 1 << d_ot;
     int i;
 
-    for (i = 0; i < 8; i++) {
+    /* EAX first, at the highest address: a fault partway keeps the pushes
+     * before it, as on the processor. */
+    for (i = 7; i >= 0; i--) {
         tcg_gen_addi_tl(tcg_ctx, s->A0, tcg_ctx->cpu_regs[R_ESP], (i - 8) * size);
         gen_lea_v_seg(s, s_ot, s->A0, R_SS, -1);
         gen_op_st_v(s, d_ot | MO_STACK, tcg_ctx->cpu_regs[7 - i], s->A0);

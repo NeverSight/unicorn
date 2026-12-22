@@ -2323,8 +2323,23 @@ static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
     }
 }
 
+/*
+ * FNSTENV, FNSAVE and FXSAVE write nothing when any byte of their area
+ * faults. The processor reports the last byte when that one does, and the
+ * first otherwise.
+ */
+static void x87_check_save_area(CPUX86State *env, target_ulong ptr,
+                                size_t size, uintptr_t ra)
+{
+    if (!x86_probe_write(env, ptr + size - 1, 1, ra) ||
+        !x86_probe_write(env, ptr, size, ra)) {
+        cpu_loop_exit_restore(env_cpu(env), ra);
+    }
+}
+
 void helper_fstenv(CPUX86State *env, target_ulong ptr, int data32)
 {
+    x87_check_save_area(env, ptr, 14 << data32, GETPC());
     do_fstenv(env, ptr, data32, GETPC());
 }
 
@@ -2377,6 +2392,7 @@ void helper_fsave(CPUX86State *env, target_ulong ptr, int data32)
     floatx80 tmp;
     int i;
 
+    x87_check_save_area(env, ptr, (14 << data32) + 80, GETPC());
     do_fstenv(env, ptr, data32, GETPC());
 
     ptr += (14 << data32);
@@ -2598,6 +2614,8 @@ void helper_fxsave(CPUX86State *env, target_ulong ptr)
     if (ptr & 0xf) {
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
+    /* All 512 bytes, though the last 48 are not written. */
+    x87_check_save_area(env, ptr, 512, ra);
 
     do_xsave_fpu(env, ptr, ra);
 
