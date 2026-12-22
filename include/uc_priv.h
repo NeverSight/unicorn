@@ -227,6 +227,7 @@ typedef enum uc_hook_idx {
     UC_HOOK_EDGE_GENERATED_IDX,
     UC_HOOK_TCG_OPCODE_IDX,
     UC_HOOK_TLB_FILL_IDX,
+    UC_HOOK_BLOCK_ICOUNT_IDX,
     UC_HOOK_MEM_WRITE_AFTER_IDX,
 
     UC_HOOK_MAX,
@@ -376,16 +377,15 @@ struct uc_struct {
     /* memory.c */
     QTAILQ_HEAD(memory_listeners, MemoryListener) memory_listeners;
     QTAILQ_HEAD(, AddressSpace) address_spaces;
-    GHashTable *flat_views;
-    bool memory_region_update_pending;
-
-    uc_set_tlb_t set_tlb;
+    /* The hook lists and the run-time fields after them keep their
+     * offsets when a hook type is added: cold fields that came before the
+     * lists moved to the end of the structure, hooks_to_del took their
+     * place, and traced_runs fills padding at the end. */
+    struct list hooks_to_del;
 
     // linked lists containing hooks per type
     struct list hook[UC_HOOK_MAX];
-    struct list hooks_to_del;
     int hooks_count[UC_HOOK_MAX];
-    unsigned traced_runs;
 
     // hook to count number of instructions for uc_emu_start()
     uc_hook count_hook;
@@ -403,6 +403,9 @@ struct uc_struct {
     bool emulation_done; // emulation is done by uc_emu_start()
     bool timed_out;      // emulation timed out, that can retrieve via
                          // uc_query(UC_QUERY_TIMEOUT)
+    /* Bit i is set while hooks_count[i] is nonzero, so that the run paths
+     * test several hook types at once. In padding: nothing else moves. */
+    uint32_t hook_mask;
     void *run_timer;     // serves every timed run (uc.c)
     uint64_t timeout;    // timeout for uc_emu_start()
 
@@ -450,7 +453,13 @@ struct uc_struct {
     FlatView *empty_view; // Static function variable moved from flatviews_init
 
     uint32_t tcg_buffer_size; // The buffer size we are going to use
-#ifdef WIN32
+#if defined(WIN32) && defined(WIN32_ENABLE_VEH)
+    bool prealloc; // Commit the whole code gen buffer upfront instead of
+                   // relying on lazy commit via the vectored exception handler.
+                   // Avoids installing the process-global VEH, which is required
+                   // for safe concurrent use of multiple uc instances. Only
+                   // meaningful when the VEH path is compiled in; without it the
+                   // buffer is always committed upfront.
     PVOID seh_handle;
     void *seh_closure;
 #endif
@@ -464,7 +473,12 @@ struct uc_struct {
      * block translated for that exit ends at it or never reaches it, so
      * the next run with the same exit can use them all. */
     bool exit_kept;
+    unsigned traced_runs;
     uint64_t kept_exit;
+
+    GHashTable *flat_views;
+    bool memory_region_update_pending;
+    uc_set_tlb_t set_tlb;
 };
 
 /* Drops the blocks kept for the last run's exit: before a run with another
@@ -525,17 +539,18 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
  * Do not embed a halt for a particular run's exit in a reusable block.
  * Observers of translation, block boundaries or fetches need the full
  * translation path, including when they are added by a callback. */
+#define UC_HOOK_BIT(idx) (1u << UC_HOOK_##idx##_IDX)
+#define UC_X86_TRACE_BLOCKERS                                                  \
+    (UC_HOOK_BIT(BLOCK) | UC_HOOK_BIT(BLOCK_ICOUNT) | UC_HOOK_BIT(INSN) |       \
+     UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |                   \
+     UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))
+
 static inline bool uc_x86_trace_eligible(const uc_engine *uc)
 {
     return uc->nested_level == 1 &&
            (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64) &&
            !uc->emu_count && !uc->count_hook && !uc->use_exits &&
-           !uc->hooks_count[UC_HOOK_BLOCK_IDX] &&
-           !uc->hooks_count[UC_HOOK_INSN_IDX] &&
-           !uc->hooks_count[UC_HOOK_EDGE_GENERATED_IDX] &&
-           !uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] &&
-           !uc->hooks_count[UC_HOOK_TLB_FILL_IDX] &&
-           !uc->hooks_count[UC_HOOK_MEM_FETCH_IDX];
+           !(uc->hook_mask & UC_X86_TRACE_BLOCKERS);
 }
 
 // This function has to exist since we would like to accept uint32_t or

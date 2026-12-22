@@ -33,6 +33,42 @@ void translator_loop_temp_check(DisasContextBase *db)
 #endif
 }
 
+/* Report the block to UC_HOOK_BLOCK_ICOUNT. Out of line so that the
+ * translation loop keeps its code: few runs count instructions per block.
+ * Returns false if no such hook covers the block, else stores the op after
+ * which the call's instruction count is patched. */
+static QEMU_NOINLINE bool gen_block_icount(const TranslatorOps *ops,
+                                           DisasContextBase *db,
+                                           CPUState *cpu, bool synced,
+                                           TCGOp **prev_op)
+{
+    struct uc_struct *uc = (struct uc_struct *)cpu->uc;
+    TCGContext *tcg_ctx = uc->tcg_ctx;
+
+    if (!HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK_ICOUNT, db->tb->pc)) {
+        return false;
+    }
+    if (!synced) {
+        ops->pc_sync(db, cpu);
+    }
+    *prev_op = tcg_last_op(tcg_ctx);
+    gen_uc_tracecode(tcg_ctx, 0xf8f8f8f9, UC_HOOK_BLOCK_ICOUNT_IDX, uc,
+                     db->pc_first);
+    return true;
+}
+
+/* Patch the call gen_block_icount made with the block's instruction count.
+ * A block that reaches the run's end counts the halt there, which no guest
+ * instruction runs. */
+static QEMU_NOINLINE void patch_block_icount(TCGContext *tcg_ctx,
+                                             TCGOp *prev_op,
+                                             const TranslationBlock *tb)
+{
+    TCGOp *tcg_op = prev_op ? QTAILQ_NEXT(prev_op, link)
+                            : QTAILQ_FIRST(&tcg_ctx->ops);
+    tcg_op->args[1] = tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0);
+}
+
 void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
                      CPUState *cpu, TranslationBlock *tb, int max_insns)
 {
@@ -40,7 +76,9 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     struct uc_struct *uc = (struct uc_struct *)cpu->uc;
     TCGContext *tcg_ctx = uc->tcg_ctx;
     TCGOp *prev_op = NULL;
+    TCGOp *prev_icount_op = NULL;
     bool block_hook = false;
+    bool icount_hook = false;
 
     /* Initialize DisasContext */
     db->tb = tb;
@@ -82,6 +120,13 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
         prev_op = tcg_last_op(tcg_ctx);
         block_hook = true;
         gen_uc_tracecode(tcg_ctx, 0xf8f8f8f8, UC_HOOK_BLOCK_IDX, uc, db->pc_first);
+    }
+    /* uc_hook_add keeps the two kinds apart, but a deleted block hook can
+     * remain in its list until the run ends. */
+    if (unlikely(uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT)) &&
+        !(tb_cflags(tb) & CF_UC_COUNT)) {
+        icount_hook =
+            gen_block_icount(ops, db, cpu, block_hook, &prev_icount_op);
     }
 
     // tcg_dump_ops(tcg_ctx, false, "translator loop");
@@ -169,5 +214,8 @@ _end_loop:
         }
 
         tcg_op->args[1] = db->tb->size;
+    }
+    if (unlikely(icount_hook)) {
+        patch_block_icount(tcg_ctx, prev_icount_op, db->tb);
     }
 }

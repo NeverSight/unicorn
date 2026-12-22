@@ -1160,10 +1160,9 @@ observed_plan(uc_engine *uc, uint64_t pc, uint64_t until, X86ObservedStep *step)
     bool first = cpu->stopped && cpu->created && !cpu->stop && flat;
     if ((cpu->stopped && !first) || cpu->halted || cpu->interrupt_request ||
         cpu->exit_request || cpu->cflags_next_tb != -1 || uc->exit_request ||
-        uc->hooks_count[UC_HOOK_EDGE_GENERATED_IDX] ||
-        uc->hooks_count[UC_HOOK_TCG_OPCODE_IDX] ||
-        uc->hooks_count[UC_HOOK_TLB_FILL_IDX] ||
-        uc->hooks_count[UC_HOOK_MEM_FETCH_IDX] ||
+        (uc->hook_mask &
+         (UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |
+          UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))) ||
         !scalar_cpu_mode(cpu, env, code64) || pc == until) {
         return false;
     }
@@ -1222,6 +1221,22 @@ static void observed_stop(uc_engine *uc, CPUState *cpu)
     cpu->can_do_io = 1;
 }
 
+/* A step is a block of one instruction. Out of line so that block hooks
+ * keep their code. Returns false if an observer stopped the run. */
+static QEMU_NOINLINE bool observed_step_icount(uc_engine *uc, CPUState *cpu,
+                                               uint64_t pc, bool memory)
+{
+    uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, pc, 1);
+    if (cpu_loop_exit_requested(cpu)) {
+        if (memory) {
+            helper_x86_check_stop(cpu->env_ptr);
+        }
+        observed_stop(uc, cpu);
+        return false;
+    }
+    return true;
+}
+
 /* A memory operation can fault and needs the caller's exception target,
  * which also receives stop requests. Any other operation returns false
  * when an observer stops it. */
@@ -1247,7 +1262,7 @@ observed_take(uc_engine *uc, const X86ObservedStep *step, uint64_t pc,
     env->eip = pc;
     x86_prepare_exec_flags(env);
     tb_exec_lock(uc);
-    if (uc->hooks_count[UC_HOOK_BLOCK_IDX]) {
+    if (uc->hook_mask & UC_HOOK_BIT(BLOCK)) {
         uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, pc, step->size);
         if (cpu_loop_exit_requested(cpu)) {
             if (memory) {
@@ -1257,8 +1272,12 @@ observed_take(uc_engine *uc, const X86ObservedStep *step, uint64_t pc,
             return false;
         }
     }
+    if (unlikely(uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT)) &&
+        !observed_step_icount(uc, cpu, pc, memory)) {
+        return false;
+    }
     uc->emu_counter = 1;
-    if (uc->hooks_count[UC_HOOK_CODE_IDX]) {
+    if (uc->hook_mask & UC_HOOK_BIT(CODE)) {
         uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, step->size);
         if (cpu_loop_exit_requested(cpu)) {
             if (memory) {
@@ -1363,7 +1382,7 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
                 break;
             }
         }
-        if (uc->hooks_count[UC_HOOK_CODE_IDX]) {
+        if (uc->hook_mask & UC_HOOK_BIT(CODE)) {
             uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, size);
         }
         if (cpu_loop_exit_requested(cpu)) {

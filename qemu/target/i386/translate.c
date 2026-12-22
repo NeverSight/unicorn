@@ -19783,13 +19783,25 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 goto illegal_op;
             }
         do_random:
+            gen_update_cc_op(s);
+            gen_jmp_im(s, pc_start - s->cs_base);
             if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
                 gen_io_start(tcg_ctx);
             }
-            gen_helper_rdrand(tcg_ctx, s->T0, tcg_ctx->cpu_env);
+            {
+                /* Unicorn: let the helper run the hooks of the right insn */
+                TCGv_i32 rdseed =
+                    tcg_const_i32(tcg_ctx, ((modrm >> 3) & 7) == 7);
+                gen_helper_rdrand(tcg_ctx, s->T0, tcg_ctx->cpu_env, rdseed);
+                tcg_temp_free_i32(tcg_ctx, rdseed);
+            }
             rm = (modrm & 7) | REX_B(s);
             gen_op_mov_reg_v(s, dflag, rm, s->T0);
+            /* A hook may stop at the next instruction, which needs the
+             * result and the flags already written. */
             set_cc_op(s, CC_OP_EFLAGS);
+            gen_update_cc_op(s);
+            gen_insn_hook_exit(s);
             if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
                 gen_jmp(s, s->pc - s->cs_base);
             }
@@ -22022,6 +22034,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             } else {
                 gen_helper_wrmsr(tcg_ctx, tcg_ctx->cpu_env);
             }
+            gen_insn_hook_exit(s);
         }
         break;
     case 0x131: /* rdtsc */
@@ -23554,7 +23567,11 @@ static void i386_tr_tb_start(DisasContextBase *db, CPUState *cpu)
     if (tb_cflags(db->tb) & CF_UC_COUNT) {
         TCGContext *tcg_ctx = cpu->uc->tcg_ctx;
         TCGv_ptr tb = tcg_const_ptr(tcg_ctx, db->tb);
-        gen_helper_x86_count_block(tcg_ctx, tcg_ctx->cpu_env, tb);
+        if (unlikely(cpu->uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT))) {
+            gen_helper_x86_count_block_icount(tcg_ctx, tcg_ctx->cpu_env, tb);
+        } else {
+            gen_helper_x86_count_block(tcg_ctx, tcg_ctx->cpu_env, tb);
+        }
         tcg_temp_free_ptr(tcg_ctx, tb);
     }
 }

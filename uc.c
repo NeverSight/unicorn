@@ -612,15 +612,14 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
     return UC_ERR_OK;
 }
 
-/* A callback can write a new PC while a memory operation is in flight.
- * Preserve that PC when x86 restores the instruction's budget on exit.
- * Other targets retain the original scalar write API's behavior. */
-static inline void request_pc_change(uc_engine *uc, bool preserve_pc)
+/* A callback can write a new PC while an instruction is in flight, as a
+ * memory operation. Keep that PC when the run exits instead of the one
+ * restored from the generated code, on every target and through every
+ * register write API. */
+static inline void request_pc_change(uc_engine *uc)
 {
     uc->quit_request = true;
-    if (preserve_pc || uc->arch == UC_ARCH_X86) {
-        uc->skip_sync_pc_on_exit = true;
-    }
+    uc->skip_sync_pc_on_exit = true;
     break_translation_loop(uc);
 }
 
@@ -634,7 +633,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
     if (uc->arch == UC_ARCH_X86) {
         uc_err err = x86_write_batch(uc, regs, vals, count, &setpc);
         if (!err && setpc) {
-            request_pc_change(uc, false);
+            request_pc_change(uc);
         }
         restore_jit_state(uc);
         return err;
@@ -656,7 +655,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
         }
     }
     if (setpc) {
-        request_pc_change(uc, false);
+        request_pc_change(uc);
     }
 
     restore_jit_state(uc);
@@ -708,7 +707,7 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
         }
     }
     if (setpc) {
-        request_pc_change(uc, false);
+        request_pc_change(uc);
     }
 
     restore_jit_state(uc);
@@ -767,7 +766,7 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
         return err;
     }
     if (setpc) {
-        request_pc_change(uc, true);
+        request_pc_change(uc);
     }
 
     restore_jit_state(uc);
@@ -795,7 +794,7 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
         return err;
     }
     if (setpc) {
-        request_pc_change(uc, false);
+        request_pc_change(uc);
     }
 
     restore_jit_state(uc);
@@ -1361,7 +1360,13 @@ static bool x86_block_budget(const uc_engine *uc)
 
 static void adjust_hook_entries(uc_engine *uc, int index, int delta)
 {
+    QEMU_BUILD_BUG_ON(UC_HOOK_MAX > 32);
     uc->hooks_count[index] += delta;
+    if (uc->hooks_count[index]) {
+        uc->hook_mask |= 1u << index;
+    } else {
+        uc->hook_mask &= ~(1u << index);
+    }
     uc->active_hook_entries += delta;
     if (uc->refresh_fast_guard) {
         uc->refresh_fast_guard(uc);
@@ -1513,6 +1518,11 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
 #endif
 #ifdef UNICORN_HAS_RISCV
     case UC_ARCH_RISCV:
+        /* RISC-V instructions are at least two-byte aligned. The PC write
+         * below would refuse an odd address and leave the old PC. */
+        if (begin & 1) {
+            return UC_ERR_ARG;
+        }
         if (uc->mode & UC_MODE_RISCV64) {
             uc_reg_write(uc, UC_RISCV_REG_PC, &begin);
         } else {
@@ -2243,8 +2253,41 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
 {
     int ret = UC_ERR_OK;
     int i = 0;
+    const unsigned int valid_hook_types = (1U << UC_HOOK_MAX) - 1;
 
     UC_INIT(uc);
+
+    if (type <= 0 || ((unsigned int)type & ~valid_hook_types) != 0) {
+        restore_jit_state(uc);
+        return UC_ERR_HOOK;
+    }
+
+    /* A block is reported to UC_HOOK_BLOCK, with its size, or to
+     * UC_HOOK_BLOCK_ICOUNT, with its instruction count. One handle cannot
+     * take both kinds, and their ranges cannot overlap. */
+    int block_type = type & (UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT);
+    if (block_type == (UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT)) {
+        restore_jit_state(uc);
+        return UC_ERR_HOOK;
+    }
+    if (block_type != 0) {
+        int opposite_idx = block_type == UC_HOOK_BLOCK
+                               ? UC_HOOK_BLOCK_ICOUNT_IDX
+                               : UC_HOOK_BLOCK_IDX;
+        for (struct list_item *c = uc->hook[opposite_idx].head; c;
+             c = c->next) {
+            struct hook *other = c->data;
+            if (other->to_delete) {
+                continue;
+            }
+            bool overlaps = begin > end || other->begin > other->end ||
+                            (begin <= other->end && other->begin <= end);
+            if (overlaps) {
+                restore_jit_state(uc);
+                return UC_ERR_HOOK_EXIST;
+            }
+        }
+    }
 
     struct hook *hook = calloc(1, sizeof(struct hook));
     if (hook == NULL) {
@@ -2363,7 +2406,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     } else {
         refresh_memory_hooks(uc, type);
         /* The internal x86 instruction counter has a dedicated TB key. */
-        if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK)) &&
+        if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT)) &&
             !(uc->hook_insert && uc->arch == UC_ARCH_X86)) {
             uc->invalidate_trace(uc, hook);
         }
@@ -2396,7 +2439,8 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
             }
             if (!removed && hh != uc->count_hook &&
                 (hook->type &
-                 (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_TCG_OPCODE))) {
+                 (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT |
+                  UC_HOOK_TCG_OPCODE))) {
                 uc->invalidate_trace(uc, hook);
             }
             hook->to_delete = true;
@@ -2415,7 +2459,7 @@ UNICORN_EXPORT
 uc_err uc_hook_set_user_data(uc_engine *uc, uc_hook hh, void *user_data)
 {
     struct hook *hook = (struct hook *)hh;
-    if (hook->type & (UC_HOOK_BLOCK | UC_HOOK_CODE)) {
+    if (hook->type & (UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT | UC_HOOK_CODE)) {
         if (uc->nested_level) {
             return UC_ERR_ARG;
         }
@@ -2991,7 +3035,7 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
                 break;
             }
 
-            if ((page_size & (page_size - 1))) {
+            if (page_size == 0 || (page_size & (page_size - 1))) {
                 err = UC_ERR_ARG;
                 break;
             }
@@ -3013,6 +3057,10 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
     case UC_CTL_UC_USE_EXITS: {
         if (rw == UC_CTL_IO_WRITE) {
             int use_exits = va_arg(args, int);
+            /* Re-enabling starts from an empty exit list. */
+            if (!use_exits && uc->ctl_exits != NULL) {
+                g_tree_remove_all(uc->ctl_exits);
+            }
             uc->use_exits = use_exits != 0;
             if (uc->refresh_fast_guard) {
                 uc->refresh_fast_guard(uc);
@@ -3358,6 +3406,37 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
             err = UC_ERR_ARG;
         }
         break;
+
+    case UC_CTL_UC_PREALLOC: {
+        if (rw == UC_CTL_IO_WRITE) {
+#if defined(WIN32) && defined(WIN32_ENABLE_VEH)
+            int prealloc = va_arg(args, int);
+
+            // Must be decided before the code gen buffer is allocated.
+            if (uc->init_done) {
+                err = UC_ERR_ARG;
+            } else {
+                uc->prealloc = (bool)prealloc;
+            }
+#elif defined(WIN32)
+            // The VEH lazy-commit path is compiled out, so preallocation is
+            // mandatory on Windows. Refuse to disable it; enabling it is
+            // already the effective behavior.
+            int prealloc = va_arg(args, int);
+
+            if (uc->init_done || !prealloc) {
+                err = UC_ERR_ARG;
+            }
+#else
+            // Not applicable on Linux/macOS: the code gen buffer is always
+            // committed and there is no VEH to opt out of.
+            err = UC_ERR_ARG;
+#endif
+        } else {
+            err = UC_ERR_ARG;
+        }
+        break;
+    }
 
     default:
         err = UC_ERR_ARG;

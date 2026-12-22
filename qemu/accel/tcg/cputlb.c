@@ -2,8 +2,8 @@
  *  Common CPU TLB handling
  *
  *  Copyright (c) 2003 Fabrice Bellard
- *  Modified by NeverD contributors, 2026-12-22: RAM and observer page tags
- *  and protection callbacks.
+ *  Modified by NeverD contributors, 2026-12-22: RAM and observer page tags,
+ *  protection callbacks and the IT state around memory hooks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1592,11 +1592,55 @@ load_memop(const void *haddr, MemOp op)
     }
 }
 
+/* Guest state is restored for the memory hooks once per access. On ARM
+ * that also restores the IT state from the start of the instruction,
+ * which the generated code has advanced past. An access that continues
+ * after its hooks gives the code its own IT state back, and later hooks
+ * of the same access see the instruction's again. */
+typedef struct HookSync {
+    bool done;
+#ifdef TARGET_ARM
+    uint32_t code_condexec;
+    uint32_t insn_condexec;
+#endif
+} HookSync;
+
+static inline QEMU_ALWAYS_INLINE void
+hook_sync(uc_engine *uc, CPUArchState *env, uintptr_t retaddr, HookSync *sync,
+          bool cached)
+{
+    if (!sync->done && !uc->skip_sync_pc_on_exit && retaddr) {
+#ifdef TARGET_ARM
+        sync->code_condexec = env->condexec_bits;
+#endif
+        if (!cached || !restore_cached_opc(uc->tcg_ctx, env, retaddr)) {
+            cpu_restore_state(uc->cpu, retaddr, false);
+        }
+        sync->done = true;
+#ifdef TARGET_ARM
+        sync->insn_condexec = env->condexec_bits;
+    } else if (sync->done) {
+        env->condexec_bits = sync->insn_condexec;
+#endif
+    }
+}
+
+/* Call when the access continues after its hooks. */
+static inline QEMU_ALWAYS_INLINE void
+hook_resume(uc_engine *uc, CPUArchState *env, const HookSync *sync)
+{
+#ifdef TARGET_ARM
+    if (sync->done && !uc->stop_request) {
+        env->condexec_bits = sync->code_condexec;
+    }
+#endif
+}
+
 /* Synchronize guest state once per access, even when both before and
  * after observers are installed. Hook removal is deferred during a run. */
 static inline QEMU_ALWAYS_INLINE bool
 notify_memory(uc_engine *uc, uc_hook_idx index, uc_mem_type type, hwaddr addr,
-              int size, int64_t value, uintptr_t retaddr, bool *synced)
+              int size, int64_t value, uintptr_t retaddr, HookSync *sync)
 {
     struct list_item *item;
     bool called = false;
@@ -1606,18 +1650,16 @@ notify_memory(uc_engine *uc, uc_hook_idx index, uc_mem_type type, hwaddr addr,
         if (!HOOK_BOUND_CHECK(hook, addr)) {
             continue;
         }
-        if (!*synced && !uc->skip_sync_pc_on_exit && retaddr) {
-            if (!restore_cached_opc(uc->tcg_ctx, uc->cpu->env_ptr, retaddr)) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-            }
-            *synced = true;
-        }
+        hook_sync(uc, uc->cpu->env_ptr, retaddr, sync, true);
         called = true;
         JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(
             uc, type, addr, size, value, hook->user_data));
         if (uc->stop_request) {
             break;
         }
+    }
+    if (called) {
+        hook_resume(uc, uc->cpu->env_ptr, sync);
     }
     return called;
 }
@@ -1636,7 +1678,7 @@ static inline bool observed_ram(uc_engine *uc, const CPUTLBEntry *entry,
 
 typedef struct MemoryNotification {
     bool called;
-    bool synced;
+    HookSync sync;
 } MemoryNotification;
 
 static inline void store_memop(void *haddr, uint64_t val, MemOp op);
@@ -1668,7 +1710,7 @@ access_observed_ram(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     state->called = notify_memory(
         uc, write ? UC_HOOK_MEM_WRITE_IDX : UC_HOOK_MEM_READ_IDX,
         write ? UC_MEM_WRITE : UC_MEM_READ, paddr, size, *val, retaddr,
-        &state->synced);
+        &state->sync);
     if (state->called) {
         entry = tlb_entry(env, mmu, addr);
         if ((write && uc->snapshot_level) ||
@@ -1686,7 +1728,7 @@ access_observed_ram(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     notify_memory(
         uc, write ? UC_HOOK_MEM_WRITE_AFTER_IDX : UC_HOOK_MEM_READ_AFTER_IDX,
         write ? UC_MEM_WRITE_AFTER : UC_MEM_READ_AFTER, paddr, size, *val,
-        retaddr, &state->synced);
+        retaddr, &state->sync);
     return true;
 }
 
@@ -1728,7 +1770,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
     HOOK_FOREACH_VAR_DECLARE;
     struct uc_struct *uc = env->uc;
     MemoryRegion *mr;
-    bool synced = state.synced;
+    HookSync sync = state.sync;
     bool read_hook_called = state.called;
     bool hooked_ram;
     /* A protection callback that handled this access is not called again
@@ -1773,10 +1815,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
                         continue;
                     if (!HOOK_BOUND_CHECK(hook, paddr))
                         continue;
-                    if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                        cpu_restore_state(uc->cpu, retaddr, false);
-                        synced = true;
-                    }
+                    hook_sync(uc, env, retaddr, &sync, false);
                     JIT_CALLBACK_GUARD_VAR(handled,
                                            ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_FETCH_UNMAPPED, paddr, size, 0, hook->user_data));
                     if (handled)
@@ -1794,10 +1833,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
                         continue;
                     if (!HOOK_BOUND_CHECK(hook, paddr))
                         continue;
-                    if (!synced &&!uc->skip_sync_pc_on_exit && retaddr) {
-                        cpu_restore_state(uc->cpu, retaddr, false);
-                        synced = true;
-                    }
+                    hook_sync(uc, env, retaddr, &sync, false);
                     JIT_CALLBACK_GUARD_VAR(handled, 
                                            ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_READ_UNMAPPED, paddr, size, 0, hook->user_data));
                     if (handled)
@@ -1814,6 +1850,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
 
         if (handled) {
             uc->invalid_error = UC_ERR_OK;
+            hook_resume(uc, env, &sync);
             /* If the TLB entry is for a different page, reload and try again.  */
             if (!tlb_hit(env->uc, tlb_addr, addr)) {
                 if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
@@ -1857,7 +1894,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
      * change permissions. Recheck the live tag before using the addend. */
     if (!code_read && !uc->size_recur_mem && !read_hook_called) {
         read_hook_called = notify_memory(uc, UC_HOOK_MEM_READ_IDX, UC_MEM_READ,
-                                         paddr, size, 0, retaddr, &synced);
+                                         paddr, size, 0, retaddr, &sync);
         if (read_hook_called) {
             entry = tlb_entry(env, mmu_idx, addr);
             if (!observed_ram(uc, entry, addr, size, PAGE_READ)) {
@@ -1885,10 +1922,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
                     continue;
                 if (!HOOK_BOUND_CHECK(hook, paddr))
                     continue;
-                if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                    cpu_restore_state(uc->cpu, retaddr, false);
-                    synced = true;
-                }
+                hook_sync(uc, env, retaddr, &sync, false);
                 JIT_CALLBACK_GUARD_VAR(handled, 
                                        ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_READ_PROT, paddr, size, 0, hook->user_data));
                 if (handled)
@@ -1902,6 +1936,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
             if (handled) {
                 uc->invalid_error = UC_ERR_OK;
                 prot_handled = true;
+                hook_resume(uc, env, &sync);
                 if (!live_tag_hit(env, mmu_idx, addr, code_read, &index,
                                   &entry, &tlb_addr)) {
                     goto retry_read;
@@ -1929,10 +1964,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
                     continue;
                 if (!HOOK_BOUND_CHECK(hook, paddr))
                     continue;
-                if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                    cpu_restore_state(uc->cpu, retaddr, false);
-                    synced = true;
-                }
+                hook_sync(uc, env, retaddr, &sync, false);
                 JIT_CALLBACK_GUARD_VAR(handled,
                                        ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_FETCH_PROT, paddr, size, 0, hook->user_data));
                 if (handled)
@@ -1946,6 +1978,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
             if (handled) {
                 uc->invalid_error = UC_ERR_OK;
                 prot_handled = true;
+                hook_resume(uc, env, &sync);
                 if (!live_tag_hit(env, mmu_idx, addr, code_read, &index,
                                   &entry, &tlb_addr)) {
                     goto retry_read;
@@ -2045,14 +2078,14 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
 _out:
     if (!code_read && !uc->size_recur_mem) {
         notify_memory(uc, UC_HOOK_MEM_READ_AFTER_IDX, UC_MEM_READ_AFTER,
-                      paddr, size, res, retaddr, &synced);
+                      paddr, size, res, retaddr, &sync);
     }
     return res;
 }
 
 static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
                           uint64_t val, uintptr_t mmu_idx, uintptr_t retaddr,
-                          bool *synced, MMUAccessType access,
+                          HookSync *sync, MMUAccessType access,
                           bool prepare_write, uintptr_t *index_out,
                           CPUTLBEntry **entry_out, target_ulong *tlb_addr_out);
 
@@ -2099,17 +2132,17 @@ static bool QEMU_NOINLINE x86_access_pages_ok(CPUArchState *env,
     uintptr_t index;
     CPUTLBEntry *entry;
     target_ulong tlb_addr;
-    bool synced = false;
+    HookSync sync = {0};
 
     env_cpu(env)->tlb_fill_memop = mop;
     /* The first check covers the whole operand, so that an operand that
      * leaves the canonical form faults for that before either page is
      * looked at, as on the processor. */
     return validate_page(env, addr, last - addr + 1, val, mmu_idx, retaddr,
-                         &synced, access, false, &index, &entry, &tlb_addr) &&
+                         &sync, access, false, &index, &entry, &tlb_addr) &&
            validate_page(env, page2, last - page2 + 1,
                          size1 < size ? val >> (size1 * 8) : 0, mmu_idx,
-                         retaddr, &synced, access, false, &index, &entry,
+                         retaddr, &sync, access, false, &index, &entry,
                          &tlb_addr);
 }
 #endif
@@ -2464,7 +2497,7 @@ store_memop(void *haddr, uint64_t val, MemOp op)
  */
 static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
                           uint64_t val, uintptr_t mmu_idx, uintptr_t retaddr,
-                          bool *synced, MMUAccessType access,
+                          HookSync *sync, MMUAccessType access,
                           bool prepare_write, uintptr_t *index_out,
                           CPUTLBEntry **entry_out, target_ulong *tlb_addr_out)
 {
@@ -2512,10 +2545,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
             if (hook->to_delete || !HOOK_BOUND_CHECK(hook, paddr)) {
                 continue;
             }
-            if (!*synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-                *synced = true;
-            }
+            hook_sync(uc, env, retaddr, sync, false);
             JIT_CALLBACK_GUARD_VAR(handled,
                                    ((uc_cb_eventmem_t)hook->callback)(
                                        uc, unmapped_type, paddr, size, val,
@@ -2533,6 +2563,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
         }
 
         uc->invalid_error = UC_ERR_OK;
+        hook_resume(uc, env, sync);
         index = tlb_index(env, mmu_idx, addr);
         entry = tlb_entry(env, mmu_idx, addr);
         tlb_addr = tlb_read_ofs(entry, tlb_off);
@@ -2563,10 +2594,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
             if (hook->to_delete || !HOOK_BOUND_CHECK(hook, paddr)) {
                 continue;
             }
-            if (!*synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-                *synced = true;
-            }
+            hook_sync(uc, env, retaddr, sync, false);
             JIT_CALLBACK_GUARD_VAR(handled, ((uc_cb_eventmem_t)hook->callback)(
                                                 uc, prot_type, paddr, size,
                                                 val, hook->user_data));
@@ -2604,6 +2632,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
             return false;
         }
         uc->invalid_error = UC_ERR_OK;
+        hook_resume(uc, env, sync);
     }
 
     if (prepare_write && uc->snapshot_level && mr->ram &&
@@ -2637,7 +2666,7 @@ static bool x86_access_preflight(CPUArchState *env, target_ulong addr,
 {
     struct uc_struct *uc = env->uc;
     const uintptr_t mmu_idx = cpu_mmu_index(env, false);
-    bool synced = false;
+    HookSync sync = {0};
     size_t consumed = 0;
 
     env_cpu(env)->tlb_fill_memop = 0;
@@ -2654,9 +2683,9 @@ static bool x86_access_preflight(CPUArchState *env, target_ulong addr,
         target_ulong tlb_addr;
 
         if (!validate_page(env, part_addr, part_size, part_val, mmu_idx,
-                           retaddr, &synced, access, prepare_write, &index,
+                           retaddr, &sync, access, prepare_write, &index,
                            &entry, &tlb_addr)) {
-            if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
+            if (!sync.done && !uc->skip_sync_pc_on_exit && retaddr) {
                 cpu_restore_state(uc->cpu, retaddr, false);
             }
             return false;
@@ -2714,7 +2743,7 @@ static void store_helper_slow(CPUArchState *env, target_ulong addr,
     struct hook *hook;
     bool handled;
     MemoryRegion *mr;
-    bool synced = state.synced;
+    HookSync sync = state.sync;
     bool write_hook_called = state.called;
 
     env_cpu(env)->tlb_fill_memop = get_memop(oi);
@@ -2740,7 +2769,7 @@ static void store_helper_slow(CPUArchState *env, target_ulong addr,
     if (!uc->size_recur_mem && !write_hook_called) {
         write_hook_called = notify_memory(uc, UC_HOOK_MEM_WRITE_IDX,
                                           UC_MEM_WRITE, paddr, size, val,
-                                          retaddr, &synced);
+                                          retaddr, &sync);
     }
 
     /* A write hook may change mappings, flush the TLB, or run nested
@@ -2778,10 +2807,7 @@ static void store_helper_slow(CPUArchState *env, target_ulong addr,
                 continue;
             if (!HOOK_BOUND_CHECK(hook, paddr))
                 continue;
-            if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-                synced = true;
-            }
+            hook_sync(uc, env, retaddr, &sync, false);
             JIT_CALLBACK_GUARD_VAR(handled,
                                    ((uc_cb_eventmem_t)hook->callback)(
                                        uc, UC_MEM_WRITE_UNMAPPED, paddr, size,
@@ -2804,6 +2830,7 @@ static void store_helper_slow(CPUArchState *env, target_ulong addr,
             return;
         } else {
             uc->invalid_error = UC_ERR_OK;
+            hook_resume(uc, env, &sync);
             /* If the TLB entry is for a different page, reload and try again.
              */
             if (!tlb_hit(env->uc, tlb_addr, addr)) {
@@ -2836,10 +2863,7 @@ static void store_helper_slow(CPUArchState *env, target_ulong addr,
                 continue;
             if (!HOOK_BOUND_CHECK(hook, paddr))
                 continue;
-            if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-                synced = true;
-            }
+            hook_sync(uc, env, retaddr, &sync, false);
             JIT_CALLBACK_GUARD_VAR(handled, ((uc_cb_eventmem_t)hook->callback)(
                                                 uc, UC_MEM_WRITE_PROT, paddr,
                                                 size, val, hook->user_data));
@@ -2876,6 +2900,7 @@ static void store_helper_slow(CPUArchState *env, target_ulong addr,
                 return;
             }
             uc->invalid_error = UC_ERR_OK;
+            hook_resume(uc, env, &sync);
         } else {
             uc->invalid_addr = paddr;
             uc->invalid_error = UC_ERR_WRITE_PROT;
@@ -2986,7 +3011,7 @@ static void store_helper_slow(CPUArchState *env, target_ulong addr,
             size2 = (addr + size) & ~TARGET_PAGE_MASK;
             val2 = memop_big_endian(op) ? val : val >> ((size - size2) * 8);
             if (!validate_page(env, page2, size2, val2, mmu_idx, retaddr,
-                               &synced, MMU_DATA_STORE, true, &index2, &entry2,
+                               &sync, MMU_DATA_STORE, true, &index2, &entry2,
                                &tlb_addr2)) {
                 return;
             }
@@ -3036,7 +3061,7 @@ store_done:
     /* Report recursive byte stores once, after the whole access. */
     if (!uc->size_recur_mem) {
         notify_memory(uc, UC_HOOK_MEM_WRITE_AFTER_IDX, UC_MEM_WRITE_AFTER,
-                      paddr, size, val, retaddr, &synced);
+                      paddr, size, val, retaddr, &sync);
     }
 }
 

@@ -1,6 +1,7 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015-2017 */
-/* Modified by NeverD contributors, 2026-12-19: unsigned control fields. */
+/* Modified by NeverD contributors, 2026-12-22: unsigned control fields and
+ * the write-after hook. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -410,12 +411,14 @@ typedef enum uc_hook_type {
     // Register tlb fill request hook on the virtuall addresses.
     // The callback will be triggert if the tlb cache don't contain an address.
     UC_HOOK_TLB_FILL = 1 << 17,
+    // Hook basic blocks but get the number of instructions as size
+    UC_HOOK_BLOCK_ICOUNT = 1 << 18,
     // Observe completed RAM stores, including writes of the existing value.
     // Unlike UC_HOOK_MEM_WRITE, this is not called for a faulting access or
     // an internal self-modifying-code retry before the store commits. It does
     // not observe MMIO or host uc_mem_write calls. The containing instruction
     // may still be in progress; stopping cannot undo the observed write.
-    UC_HOOK_MEM_WRITE_AFTER = 1 << 18,
+    UC_HOOK_MEM_WRITE_AFTER = 1 << 19,
 } uc_hook_type;
 
 // Hook type for all events of unmapped memory access
@@ -659,6 +662,15 @@ typedef enum uc_control_type {
     // read the invalid_addr after an error
     // Read: @args = (uint64_t*)
     UC_CTL_INVALID_ADDR,
+    // Commit the whole code generation buffer upfront instead of relying on
+    // lazy commit. On Windows this avoids installing a process-global vectored
+    // exception handler, which is required for safe concurrent use of multiple
+    // uc instances. Must be set before the first emulation starts. Only
+    // supported on Windows builds with the VEH enabled; returns UC_ERR_ARG on
+    // Linux/macOS (where the buffer is always committed) and when the VEH is
+    // compiled out (where preallocation cannot be disabled).
+    // Write: @args = (int)
+    UC_CTL_UC_PREALLOC,
 } uc_control_type;
 
 /*
@@ -752,6 +764,8 @@ See sample_ctl.c for a detailed example.
     uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_PAUTH_AUTH, 4), (uint64_t)(ptr), (int)(key), (uint64_t)(diversifier), (uint64_t *)(valid))
 #define uc_ctl_get_invalid_addr(uc, addr)                                    \
     uc_ctl(uc, UC_CTL_READ(UC_CTL_INVALID_ADDR, 1), (addr))
+#define uc_ctl_prealloc(uc, prealloc)                                          \
+    uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UC_PREALLOC, 1), (prealloc))
 
 // Opaque storage for CPU context, used with uc_context_*()
 struct uc_context;
