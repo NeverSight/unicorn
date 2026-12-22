@@ -2325,13 +2325,14 @@ static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
 
 /*
  * FNSTENV, FNSAVE and FXSAVE write nothing when any byte of their area
- * faults. The processor reports the last byte when that one does, and the
- * first otherwise.
+ * faults. The processor reports the first byte when that one does, and
+ * the last otherwise.
  */
 static void x87_check_save_area(CPUX86State *env, target_ulong ptr,
                                 size_t size, uintptr_t ra)
 {
-    if (!x86_probe_write(env, ptr + size - 1, 1, ra) ||
+    if (!x86_probe_write(env, ptr, 1, ra) ||
+        !x86_probe_write(env, ptr + size - 1, 1, ra) ||
         !x86_probe_write(env, ptr, size, ra)) {
         cpu_loop_exit_restore(env_cpu(env), ra);
     }
@@ -2361,25 +2362,48 @@ static void cpu_set_fpus(CPUX86State *env, uint16_t fpus)
     }
 }
 
-static void do_fldenv(CPUX86State *env, target_ulong ptr, int data32,
-                      uintptr_t retaddr)
-{
-    int i, fpus, fptag;
+/* The 14- or 28-byte environment image FNSTENV stores, read whole before
+ * any of it is loaded, so that a fault on a later field leaves the x87
+ * state as it was, as on the processor. */
+typedef struct X87Environment {
+    uint32_t field[7];
+} X87Environment;
 
-    if (data32) {
-        cpu_set_fpuc(env, loaded_fpuc(cpu_lduw_data_ra(env, ptr, retaddr)));
-        fpus = cpu_lduw_data_ra(env, ptr + 4, retaddr);
-        fptag = cpu_lduw_data_ra(env, ptr + 8, retaddr);
-    } else {
-        cpu_set_fpuc(env, loaded_fpuc(cpu_lduw_data_ra(env, ptr, retaddr)));
-        fpus = cpu_lduw_data_ra(env, ptr + 2, retaddr);
-        fptag = cpu_lduw_data_ra(env, ptr + 4, retaddr);
+static void read_x87_environment(CPUX86State *env, target_ulong ptr,
+                                 int data32, X87Environment *image,
+                                 uintptr_t retaddr)
+{
+    for (int i = 0; i < 7; i++) {
+        image->field[i] = data32 ? cpu_ldl_data_ra(env, ptr + 4 * i, retaddr)
+                                 : cpu_lduw_data_ra(env, ptr + 2 * i, retaddr);
     }
-    cpu_set_fpus(env, fpus);
+}
+
+static void load_x87_environment(CPUX86State *env,
+                                 const X87Environment *image)
+{
+    int i, fptag = image->field[2];
+
+    cpu_set_fpuc(env, loaded_fpuc(image->field[0] & 0xffff));
+    cpu_set_fpus(env, image->field[1] & 0xffff);
     for (i = 0; i < 8; i++) {
         env->fptags[i] = ((fptag & 3) == 3);
         fptag >>= 2;
     }
+    /* The pointers FNSTENV stored come back too. */
+    env->fpip = image->field[3];
+    env->fpcs = image->field[4] & 0xffff;
+    env->fpdp = image->field[5];
+    env->fpds = image->field[6] & 0xffff;
+}
+
+static void do_fldenv(CPUX86State *env, target_ulong ptr, int data32,
+                      uintptr_t retaddr)
+{
+    X87Environment image;
+
+    read_x87_environment(env, ptr, data32, &image, retaddr);
+    load_x87_environment(env, &image);
 }
 
 void helper_fldenv(CPUX86State *env, target_ulong ptr, int data32)
@@ -2407,16 +2431,18 @@ void helper_fsave(CPUX86State *env, target_ulong ptr, int data32)
 
 void helper_frstor(CPUX86State *env, target_ulong ptr, int data32)
 {
-    floatx80 tmp;
+    X87Environment image;
+    floatx80 regs[8];
     int i;
 
-    do_fldenv(env, ptr, data32, GETPC());
-    ptr += (14 << data32);
-
+    /* Everything is read before anything is loaded. */
+    read_x87_environment(env, ptr, data32, &image, GETPC());
     for (i = 0; i < 8; i++) {
-        tmp = helper_fldt(env, ptr, GETPC());
-        ST(i) = tmp;
-        ptr += 10;
+        regs[i] = helper_fldt(env, ptr + (14 << data32) + 10 * i, GETPC());
+    }
+    load_x87_environment(env, &image);
+    for (i = 0; i < 8; i++) {
+        ST(i) = regs[i];
     }
 }
 
@@ -3032,6 +3058,11 @@ void helper_fxrstor(CPUX86State *env, target_ulong ptr)
     if (ptr & 0xf) {
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
+    /* A fault on any of the 512 bytes, the 48 unread ones at the end
+     * included, comes before the MXCSR check and leaves the state alone;
+     * the processor reports the first byte, then the last. */
+    (void)cpu_ldub_data_ra(env, ptr, ra);
+    (void)cpu_ldub_data_ra(env, ptr + 511, ra);
 
     restore_mxcsr = env->cr[4] & CR4_OSFXSR_MASK;
     if (restore_mxcsr) {
