@@ -2077,7 +2077,7 @@ static uint64_t evex_range_lane(uint64_t src1, uint64_t src2, int fraction_bits,
 }
 
 static void evex_range_apply(CPUX86State *env, uint32_t desc,
-                             const ZMMReg *second_source)
+                             const ZMMReg *second_source, uintptr_t ra)
 {
     const int dst = (desc >> EVEX_RANGE_DST_SHIFT) & EVEX_RANGE_REG_MASK;
     const int src1 = (desc >> EVEX_RANGE_SRC1_SHIFT) & EVEX_RANGE_REG_MASK;
@@ -2125,16 +2125,7 @@ static void evex_range_apply(CPUX86State *env, uint32_t desc,
     }
 
     if (!(desc & EVEX_RANGE_SAE) && exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
-        }
+        x86_raise_simd_exceptions(env, exception_flags, ra);
     }
     evex_commit_zmm(env, dst, &result);
 }
@@ -2144,7 +2135,7 @@ void helper_evex_range_reg(CPUX86State *env, uint32_t desc)
     const int src2 = (desc >> EVEX_RANGE_SRC2_SHIFT) & EVEX_RANGE_REG_MASK;
     const ZMMReg second_source = env->xmm_regs[src2];
 
-    evex_range_apply(env, desc, &second_source);
+    evex_range_apply(env, desc, &second_source, GETPC());
 }
 
 void helper_evex_range_load(CPUX86State *env, target_ulong address,
@@ -2182,7 +2173,7 @@ void helper_evex_range_load(CPUX86State *env, target_ulong address,
             }
         }
     }
-    evex_range_apply(env, desc, &memory_source);
+    evex_range_apply(env, desc, &memory_source, GETPC());
 }
 
 static unsigned int evex_fp_transform_token(uint64_t value,
@@ -2406,7 +2397,7 @@ static uint64_t evex_fp_transform_round(uint64_t source, int fraction_bits,
 
 static void evex_fp_transform_apply(CPUX86State *env, uint32_t desc,
                                     const ZMMReg *second_source,
-                                    uint32_t immediate)
+                                    uint32_t immediate, uintptr_t ra)
 {
     const int dst = (desc >> EVEX_FP_TRANSFORM_DST_SHIFT) &
                     EVEX_FP_TRANSFORM_REG_MASK;
@@ -2485,17 +2476,13 @@ static void evex_fp_transform_apply(CPUX86State *env, uint32_t desc,
         exception_flags = 0;
     }
     if (exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
         /* VFIXUP's imm8 reporting is sticky-only; it does not trap on the
          * corresponding MXCSR mask bits. */
-        if (kind != EVEX_FP_TRANSFORM_FIXUP && unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
+        if (kind == EVEX_FP_TRANSFORM_FIXUP) {
+            update_mxcsr_from_sse_status(env);
+            cpu_set_mxcsr(env, env->mxcsr | exception_flags);
+        } else {
+            x86_raise_simd_exceptions(env, exception_flags, ra);
         }
     }
     evex_commit_zmm(env, dst, &result);
@@ -2508,7 +2495,7 @@ void helper_evex_fp_transform_reg(CPUX86State *env, uint32_t desc,
                      EVEX_FP_TRANSFORM_REG_MASK;
     const ZMMReg second_source = env->xmm_regs[src2];
 
-    evex_fp_transform_apply(env, desc, &second_source, immediate);
+    evex_fp_transform_apply(env, desc, &second_source, immediate, GETPC());
 }
 
 void helper_evex_fp_transform_load(CPUX86State *env, target_ulong address,
@@ -2544,7 +2531,7 @@ void helper_evex_fp_transform_load(CPUX86State *env, target_ulong address,
             }
         }
     }
-    evex_fp_transform_apply(env, desc, &memory_source, immediate);
+    evex_fp_transform_apply(env, desc, &memory_source, immediate, GETPC());
 }
 
 static uint64_t evex_small_signed_to_float(int value, int fraction_bits,
@@ -2704,7 +2691,7 @@ static uint64_t evex_getmant_lane(uint64_t input, int fraction_bits,
 }
 
 static void evex_get_fp_apply(CPUX86State *env, uint32_t desc,
-                              const ZMMReg *source)
+                              const ZMMReg *source, uintptr_t ra)
 {
     const int dst =
         (desc >> EVEX_GET_FP_DST_SHIFT) & EVEX_GET_FP_REG_MASK;
@@ -2760,16 +2747,7 @@ static void evex_get_fp_apply(CPUX86State *env, uint32_t desc,
     }
 
     if (!(desc & EVEX_GET_FP_SAE) && exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
-        }
+        x86_raise_simd_exceptions(env, exception_flags, ra);
     }
     evex_commit_zmm(env, dst, &result);
 }
@@ -2780,7 +2758,7 @@ void helper_evex_get_fp_reg(CPUX86State *env, uint32_t desc)
         (desc >> EVEX_GET_FP_SRC2_SHIFT) & EVEX_GET_FP_REG_MASK;
     const ZMMReg source = env->xmm_regs[src2];
 
-    evex_get_fp_apply(env, desc, &source);
+    evex_get_fp_apply(env, desc, &source, GETPC());
 }
 
 void helper_evex_get_fp_load(CPUX86State *env, target_ulong address,
@@ -2822,7 +2800,7 @@ void helper_evex_get_fp_load(CPUX86State *env, target_ulong address,
             }
         }
     }
-    evex_get_fp_apply(env, desc, &memory_source);
+    evex_get_fp_apply(env, desc, &memory_source, GETPC());
 }
 
 static bool evex_float_is_subnormal(uint64_t value, uint64_t exponent_mask,
@@ -2983,7 +2961,7 @@ static uint64_t evex_scalef_lane(uint64_t src1, uint64_t src2,
 }
 
 static void evex_scalef_apply(CPUX86State *env, uint32_t desc,
-                              const ZMMReg *second_source)
+                              const ZMMReg *second_source, uintptr_t ra)
 {
     const int dst = (desc >> EVEX_SCALEF_DST_SHIFT) & EVEX_SCALEF_REG_MASK;
     const int src1 = (desc >> EVEX_SCALEF_SRC1_SHIFT) & EVEX_SCALEF_REG_MASK;
@@ -3036,16 +3014,7 @@ static void evex_scalef_apply(CPUX86State *env, uint32_t desc,
     }
 
     if (!(desc & EVEX_SCALEF_SAE) && exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
-        }
+        x86_raise_simd_exceptions(env, exception_flags, ra);
     }
     evex_commit_zmm(env, dst, &result);
 }
@@ -3055,7 +3024,7 @@ void helper_evex_scalef_reg(CPUX86State *env, uint32_t desc)
     const int src2 = (desc >> EVEX_SCALEF_SRC2_SHIFT) & EVEX_SCALEF_REG_MASK;
     const ZMMReg second_source = env->xmm_regs[src2];
 
-    evex_scalef_apply(env, desc, &second_source);
+    evex_scalef_apply(env, desc, &second_source, GETPC());
 }
 
 void helper_evex_scalef_load(CPUX86State *env, target_ulong address,
@@ -3096,11 +3065,11 @@ void helper_evex_scalef_load(CPUX86State *env, target_ulong address,
             }
         }
     }
-    evex_scalef_apply(env, desc, &memory_source);
+    evex_scalef_apply(env, desc, &memory_source, GETPC());
 }
 
 static void evex_approx28_apply(CPUX86State *env, uint32_t desc,
-                                const ZMMReg *second_source)
+                                const ZMMReg *second_source, uintptr_t ra)
 {
     const int dst =
         (desc >> EVEX_APPROX28_DST_SHIFT) & EVEX_APPROX28_REG_MASK;
@@ -3161,16 +3130,7 @@ static void evex_approx28_apply(CPUX86State *env, uint32_t desc,
     }
 
     if (!(desc & EVEX_APPROX28_SAE) && exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
-        }
+        x86_raise_simd_exceptions(env, exception_flags, ra);
     }
     evex_commit_zmm(env, dst, &result);
 }
@@ -3181,7 +3141,7 @@ void helper_evex_approx28_reg(CPUX86State *env, uint32_t desc)
         (desc >> EVEX_APPROX28_SRC2_SHIFT) & EVEX_APPROX28_REG_MASK;
     const ZMMReg second_source = env->xmm_regs[src2];
 
-    evex_approx28_apply(env, desc, &second_source);
+    evex_approx28_apply(env, desc, &second_source, GETPC());
 }
 
 void helper_evex_approx28_load(CPUX86State *env, target_ulong address,
@@ -3222,7 +3182,7 @@ void helper_evex_approx28_load(CPUX86State *env, target_ulong address,
             }
         }
     }
-    evex_approx28_apply(env, desc, &memory_source);
+    evex_approx28_apply(env, desc, &memory_source, GETPC());
 }
 
 static uint64_t evex_vmovdqu_load_element(CPUX86State *env,
@@ -3321,7 +3281,7 @@ static uint64_t evex_fp_arith_lane(EVEXFPArithOp operation, uint64_t left,
 }
 
 static void evex_fp_arith_apply(CPUX86State *env, uint32_t desc,
-                                const ZMMReg *second_source)
+                                const ZMMReg *second_source, uintptr_t ra)
 {
     const int dst =
         (desc >> EVEX_FP_ARITH_DST_SHIFT) & EVEX_FP_ARITH_REG_MASK;
@@ -3379,16 +3339,7 @@ static void evex_fp_arith_apply(CPUX86State *env, uint32_t desc,
     exception_flags = evex_fp_arith_softfloat_flags(
         get_float_exception_flags(&status));
     if (!sae && exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
-        }
+        x86_raise_simd_exceptions(env, exception_flags, ra);
     }
     evex_commit_zmm(env, dst, &result);
 }
@@ -3399,7 +3350,7 @@ void helper_evex_fp_arith_reg(CPUX86State *env, uint32_t desc)
         (desc >> EVEX_FP_ARITH_SRC2_SHIFT) & EVEX_FP_ARITH_REG_MASK;
     const ZMMReg second_source = env->xmm_regs[src2];
 
-    evex_fp_arith_apply(env, desc, &second_source);
+    evex_fp_arith_apply(env, desc, &second_source, GETPC());
 }
 
 void helper_evex_fp_arith_load(CPUX86State *env, target_ulong address,
@@ -3440,7 +3391,7 @@ void helper_evex_fp_arith_load(CPUX86State *env, target_ulong address,
             }
         }
     }
-    evex_fp_arith_apply(env, desc, &memory_source);
+    evex_fp_arith_apply(env, desc, &memory_source, GETPC());
 }
 
 static int evex_fma_lane_flags(unsigned int variant, int element)
@@ -3502,7 +3453,7 @@ static uint64_t evex_fma64(float_status *status, uint64_t a, uint64_t b,
 }
 
 static void evex_fma_apply(CPUX86State *env, uint32_t desc,
-                           const ZMMReg *third_source)
+                           const ZMMReg *third_source, uintptr_t ra)
 {
     const int dst = (desc >> EVEX_FMA_DST_SHIFT) & EVEX_FMA_REG_MASK;
     const int src1 = (desc >> EVEX_FMA_SRC1_SHIFT) & EVEX_FMA_REG_MASK;
@@ -3582,16 +3533,7 @@ static void evex_fma_apply(CPUX86State *env, uint32_t desc,
     exception_flags = evex_fp_arith_softfloat_flags(
         get_float_exception_flags(&status));
     if (!sae && exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
-        }
+        x86_raise_simd_exceptions(env, exception_flags, ra);
     }
     evex_commit_zmm(env, dst, &result);
 }
@@ -3601,7 +3543,7 @@ void helper_evex_fma_reg(CPUX86State *env, uint32_t desc)
     const int src2 = (desc >> EVEX_FMA_SRC2_SHIFT) & EVEX_FMA_REG_MASK;
     const ZMMReg third_source = env->xmm_regs[src2];
 
-    evex_fma_apply(env, desc, &third_source);
+    evex_fma_apply(env, desc, &third_source, GETPC());
 }
 
 void helper_evex_fma_load(CPUX86State *env, target_ulong address,
@@ -3640,26 +3582,17 @@ void helper_evex_fma_load(CPUX86State *env, target_ulong address,
             }
         }
     }
-    evex_fma_apply(env, desc, &memory_source);
+    evex_fma_apply(env, desc, &memory_source, GETPC());
 }
 
 static void evex_four_raise_unmasked(CPUX86State *env,
-                                     float_status *status)
+                                     float_status *status, uintptr_t ra)
 {
     const uint32_t exception_flags = evex_fp_arith_softfloat_flags(
         get_float_exception_flags(status));
 
     if (exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
-        }
+        x86_raise_simd_exceptions(env, exception_flags, ra);
     }
 }
 
@@ -3700,7 +3633,7 @@ void helper_evex_four_fma_load(CPUX86State *env, target_ulong address,
                     &status, multiplier, memory[source], accumulator, flags);
                 /* These instructions define exception priority at each
                  * sequential FMA boundary, not after a vector aggregate. */
-                evex_four_raise_unmasked(env, &status);
+                evex_four_raise_unmasked(env, &status, GETPC());
             } else if (desc & EVEX_FOUR_ZERO) {
                 result.ZMM_L(element) = 0;
             }
@@ -3711,7 +3644,7 @@ void helper_evex_four_fma_load(CPUX86State *env, target_ulong address,
             result.ZMM_B(byte) = 0;
         }
     }
-    evex_four_raise_unmasked(env, &status);
+    evex_four_raise_unmasked(env, &status, GETPC());
     evex_commit_zmm(env, dst, &result);
 }
 
@@ -3887,7 +3820,7 @@ void helper_evex_fpclass_load(CPUX86State *env, target_ulong address,
 }
 
 static void evex_comi_apply(CPUX86State *env, uint32_t desc,
-                            uint64_t right)
+                            uint64_t right, uintptr_t ra)
 {
     static const uint32_t flags[4] = {
         CC_C, CC_Z, 0, CC_Z | CC_P | CC_C
@@ -3916,18 +3849,9 @@ static void evex_comi_apply(CPUX86State *env, uint32_t desc,
     exception_flags = evex_fp_arith_softfloat_flags(
         get_float_exception_flags(&status));
     if (!(desc & EVEX_COMI_SAE) && exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
         /* Architectural flags remain unchanged when a SIMD exception is
          * delivered. */
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
-        }
+        x86_raise_simd_exceptions(env, exception_flags, ra);
     }
     env->cc_src = flags[relation + 1];
 }
@@ -3940,8 +3864,8 @@ void helper_evex_comi_reg(CPUX86State *env, uint32_t desc)
 
     evex_comi_apply(
         env, desc,
-        evex_integer_get_element(&env->xmm_regs[right_reg], 0,
-                                 element_bytes));
+        evex_integer_get_element(&env->xmm_regs[right_reg], 0, element_bytes),
+        GETPC());
 }
 
 void helper_evex_comi_load(CPUX86State *env, target_ulong address,
@@ -3951,7 +3875,8 @@ void helper_evex_comi_load(CPUX86State *env, target_ulong address,
 
     evex_comi_apply(
         env, desc,
-        evex_vmovdqu_load_element(env, address, element_bytes, GETPC()));
+        evex_vmovdqu_load_element(env, address, element_bytes, GETPC()),
+        GETPC());
 }
 
 static bool evex_fcmp_predicate_is_signaling(uint32_t predicate)
@@ -4043,7 +3968,8 @@ static int evex_fcmp_lane(uint64_t left, uint64_t right, int element_bytes,
 }
 
 static void evex_fcmp_apply(CPUX86State *env, uint32_t desc,
-                            uint32_t immediate, const ZMMReg *right_source)
+                            uint32_t immediate, const ZMMReg *right_source,
+                            uintptr_t ra)
 {
     const int dst = (desc >> EVEX_FCMP_DST_SHIFT) & 7;
     const int src1 =
@@ -4087,18 +4013,9 @@ static void evex_fcmp_apply(CPUX86State *env, uint32_t desc,
     exception_flags = evex_fp_arith_softfloat_flags(
         get_float_exception_flags(&status));
     if (!(desc & EVEX_FCMP_SAE) && exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
         /* The destination mask is not modified when a SIMD exception is
          * delivered. */
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
-        }
+        x86_raise_simd_exceptions(env, exception_flags, ra);
     }
     evex_commit_opmask(env, dst, result);
 }
@@ -4109,7 +4026,7 @@ void helper_evex_fcmp_reg(CPUX86State *env, uint32_t desc,
     const int src2 =
         (desc >> EVEX_FCMP_SRC2_SHIFT) & EVEX_FCMP_REG_MASK;
 
-    evex_fcmp_apply(env, desc, immediate, &env->xmm_regs[src2]);
+    evex_fcmp_apply(env, desc, immediate, &env->xmm_regs[src2], GETPC());
 }
 
 static void evex_fcmp_check_address(CPUX86State *env,
@@ -4177,7 +4094,7 @@ void helper_evex_fcmp_load(CPUX86State *env, target_ulong address,
             }
         }
     }
-    evex_fcmp_apply(env, desc, immediate, &right_source);
+    evex_fcmp_apply(env, desc, immediate, &right_source, GETPC());
 }
 
 static int evex_convert_element_bytes(EVEXConvertType type)
@@ -4346,7 +4263,7 @@ static uint64_t evex_convert_lane(uint64_t input, EVEXConvertType src_type,
 }
 
 static void evex_convert_apply(CPUX86State *env, uint32_t desc,
-                               const ZMMReg *source)
+                               const ZMMReg *source, uintptr_t ra)
 {
     const int dst = (desc >> EVEX_CVT_DST_SHIFT) & EVEX_CVT_REG_MASK;
     const int vector_bytes = 16 << ((desc >> EVEX_CVT_VL_SHIFT) & 3);
@@ -4391,16 +4308,7 @@ static void evex_convert_apply(CPUX86State *env, uint32_t desc,
     exception_flags = evex_fp_arith_softfloat_flags(
         get_float_exception_flags(&status));
     if (!sae && exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
-        }
+        x86_raise_simd_exceptions(env, exception_flags, ra);
     }
     evex_commit_zmm(env, dst, &result);
 }
@@ -4410,7 +4318,7 @@ void helper_evex_convert_reg(CPUX86State *env, uint32_t desc)
     const int src = (desc >> EVEX_CVT_SRC_SHIFT) & EVEX_CVT_REG_MASK;
     const ZMMReg source = env->xmm_regs[src];
 
-    evex_convert_apply(env, desc, &source);
+    evex_convert_apply(env, desc, &source, GETPC());
 }
 
 void helper_evex_convert_load(CPUX86State *env, target_ulong address,
@@ -4452,7 +4360,7 @@ void helper_evex_convert_load(CPUX86State *env, target_ulong address,
             }
         }
     }
-    evex_convert_apply(env, desc, &memory_source);
+    evex_convert_apply(env, desc, &memory_source, GETPC());
 }
 
 void helper_evex_convert_store(CPUX86State *env, target_ulong address,
@@ -4551,7 +4459,7 @@ static void evex_scalar_convert_set_gpr(CPUX86State *env, int reg,
 #endif
 
 static void evex_scalar_convert_apply(CPUX86State *env, uint32_t desc,
-                                      uint64_t input, bool active)
+                                      uint64_t input, bool active, uintptr_t ra)
 {
     const int dst = (desc >> EVEX_SCVT_DST_SHIFT) & EVEX_SCVT_REG_MASK;
     const int src1 = (desc >> EVEX_SCVT_SRC1_SHIFT) & EVEX_SCVT_REG_MASK;
@@ -4596,16 +4504,7 @@ static void evex_scalar_convert_apply(CPUX86State *env, uint32_t desc,
     exception_flags = evex_fp_arith_softfloat_flags(
         get_float_exception_flags(&status));
     if (!sae && exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
-        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
-        }
+        x86_raise_simd_exceptions(env, exception_flags, ra);
     }
 
     if (gpr_destination) {
@@ -4638,7 +4537,7 @@ void helper_evex_scalar_convert_reg(CPUX86State *env, uint32_t desc)
         input = evex_integer_get_element(&env->xmm_regs[src2], 0,
                                          evex_convert_element_bytes(src_type));
     }
-    evex_scalar_convert_apply(env, desc, input, active);
+    evex_scalar_convert_apply(env, desc, input, active, GETPC());
 }
 
 void helper_evex_scalar_convert_load(CPUX86State *env, target_ulong address,
@@ -4654,7 +4553,7 @@ void helper_evex_scalar_convert_load(CPUX86State *env, target_ulong address,
         input = evex_vmovdqu_load_element(
             env, address, evex_convert_element_bytes(src_type), GETPC());
     }
-    evex_scalar_convert_apply(env, desc, input, active);
+    evex_scalar_convert_apply(env, desc, input, active, GETPC());
 }
 
 static void evex_vmovdqu_store_element(CPUX86State *env,
@@ -4979,18 +4878,13 @@ void helper_apx_enqueue(CPUX86State *env, target_ulong source_address,
     CC_OP = CC_OP_EFLAGS;
 }
 
-void helper_apx_movdir64b(CPUX86State *env, target_ulong source_address,
-                          uint32_t desc, target_ulong fault_eip)
+/* MOVDIR64B from the 64 bytes at SOURCE_ADDRESS to the linear address
+ * DESTINATION. */
+static void x86_movdir64b(CPUX86State *env, target_ulong source_address,
+                          uint64_t destination, target_ulong fault_eip,
+                          uintptr_t ra)
 {
-    const unsigned int destination_reg =
-        (desc >> APX_MOVDIR64B_DST_SHIFT) & APX_MOVDIR64B_REG_MASK;
-    const uintptr_t ra = GETPC();
-    uint64_t destination = apx_pair_get_gpr(env, destination_reg);
     uint64_t source[8];
-
-    if (desc & APX_MOVDIR64B_ADDRESS32) {
-        destination = (uint32_t)destination;
-    }
 
     /* The complete ordinary-memory source read precedes every destination
      * check.  This also snapshots overlapping source and destination ranges. */
@@ -5024,6 +4918,27 @@ void helper_apx_movdir64b(CPUX86State *env, target_ulong source_address,
             cpu_loop_exit(env_cpu(env));
         }
     }
+}
+
+void helper_apx_movdir64b(CPUX86State *env, target_ulong source_address,
+                          uint32_t desc, target_ulong fault_eip)
+{
+    const unsigned int destination_reg =
+        (desc >> APX_MOVDIR64B_DST_SHIFT) & APX_MOVDIR64B_REG_MASK;
+    uint64_t destination = apx_pair_get_gpr(env, destination_reg);
+
+    if (desc & APX_MOVDIR64B_ADDRESS32) {
+        destination = (uint32_t)destination;
+    }
+    x86_movdir64b(env, source_address, destination, fault_eip, GETPC());
+}
+
+/* The legacy form, whose destination the translator has formed from ES
+ * and the register. */
+void helper_movdir64b(CPUX86State *env, target_ulong source_address,
+                      target_ulong destination, target_ulong fault_eip)
+{
+    x86_movdir64b(env, source_address, destination, fault_eip, GETPC());
 }
 
 static uint32_t apx_cmpcc_sub_flags(uint64_t old_value,

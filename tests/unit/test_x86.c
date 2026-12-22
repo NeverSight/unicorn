@@ -10395,7 +10395,10 @@ static void test_x86_fprem_special_operands(void)
                         0, 0));
         x87_read_st0(uc, 0, &fpsw, &significand, &sign_exponent);
 
-        TEST_CHECK((fpsw & X87_CC_MASK) == 0);
+        /* Both core types of an Intel Core i9-13900H keep C3 and C0 for a
+         * NaN result and clear C2 and C1; an exact result has quotient 0. */
+        TEST_CHECK((fpsw & X87_CC_MASK) ==
+                   (expect_nan[i] ? (X87_CC_MASK & (X87_C3 | X87_C0)) : 0));
         if (expect_nan[i]) {
             TEST_CHECK((sign_exponent & 0x7fff) == 0x7fff);
             TEST_CHECK((significand << 1) != 0);

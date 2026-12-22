@@ -535,9 +535,12 @@ static void test_x86_evex_vrange_vscalef_exceptions(void)
     run_unmasked_exception(&operations[2], UINT32_C(0x7f812345),
                            UINT32_C(0x3f800000), 12, UINT32_C(0x1f00),
                            UINT32_C(0x1f01));
+    /* With OE unmasked, PE reports only the rounding of the significand at
+     * an unbounded exponent, as measured for SSE: the largest finite
+     * value times 2 is exact. */
     run_unmasked_exception(&operations[6], UINT32_C(0x7f7fffff),
                            UINT32_C(0x3f800000), 0, UINT32_C(0x1b80),
-                           UINT32_C(0x1ba8));
+                           UINT32_C(0x1b88));
 
     /* EVEX.b on a memory source is broadcast, not SAE. */
     for (size_t op_index = 0; op_index < 2; ++op_index) {

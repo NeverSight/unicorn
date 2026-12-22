@@ -196,6 +196,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
    positions to ease oring with eflags. */
 /* current cpl */
 #define HF_CPL_SHIFT         0
+#define HF_X87_EXC_SHIFT     2 /* FCW unmasks an x87 exception */
 /* true if hardware interrupts must be disabled for next instruction */
 #define HF_INHIBIT_IRQ_SHIFT 3
 /* 16 or 32 segments */
@@ -227,8 +228,10 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define HF_APX_EN_SHIFT     28 /* APX_F, CR4.OSXSAVE and XCR0[19] */
 #define HF_AVX512_EN_SHIFT  29 /* AVX-512F, CR4.OSXSAVE and full XCR0 state */
 #define HF_AMX_EN_SHIFT     30 /* AMX-TILE, CR4.OSXSAVE and XCR0[18:17] */
+#define HF_SIMD_EXC_SHIFT   31 /* MXCSR unmasks a SIMD exception */
 
 #define HF_CPL_MASK          (3 << HF_CPL_SHIFT)
+#define HF_X87_EXC_MASK      (1 << HF_X87_EXC_SHIFT)
 #define HF_INHIBIT_IRQ_MASK  (1 << HF_INHIBIT_IRQ_SHIFT)
 #define HF_CS32_MASK         (1 << HF_CS32_SHIFT)
 #define HF_SS32_MASK         (1 << HF_SS32_SHIFT)
@@ -256,6 +259,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define HF_APX_EN_MASK       (1 << HF_APX_EN_SHIFT)
 #define HF_AVX512_EN_MASK    (1 << HF_AVX512_EN_SHIFT)
 #define HF_AMX_EN_MASK       (1U << HF_AMX_EN_SHIFT)
+#define HF_SIMD_EXC_MASK     (1U << HF_SIMD_EXC_SHIFT)
 
 /* hflags2 */
 
@@ -2234,6 +2238,10 @@ typedef struct CPUX86State {
     floatx80 ft0;
     bool ft0_denormal; /* FT0 was loaded from a denormal m32 or m64 */
     bool ft0_empty;    /* FT0 was copied from an empty register */
+    /* The current x87 instruction raised an unmasked exception that leaves
+     * its destination, its memory operand and the stack as they were: it
+     * neither stores nor pops. Translated code clears it first. */
+    bool fpu_cancel;
 
     float_status mmx_status; /* for 3DNow! float ops */
     float_status sse_status;
@@ -2416,6 +2424,18 @@ typedef struct CPUX86State {
 
     // Unicorn engine
     struct uc_struct *uc;
+
+    /* While MXCSR unmasks an exception, what an SSE or AVX instruction may
+     * write, saved before it and restored if it raises an unmasked
+     * exception: the XMM registers its ModRM byte names, the MMX register
+     * its reg field names, the general registers and CC_SRC. */
+    struct {
+        ZMMReg xmm[2];
+        FPReg mmx;
+        target_ulong regs[CPU_NB_REGS];
+        target_ulong cc_src;
+        uint8_t index[2];
+    } simd_undo;
 } CPUX86State;
 
 /**
@@ -2911,6 +2931,8 @@ static inline bool cpu_vmx_maybe_enabled(CPUX86State *env)
 void update_fp_status(CPUX86State *env);
 void update_mxcsr_status(CPUX86State *env);
 void update_mxcsr_from_sse_status(CPUX86State *env);
+void x86_raise_simd_exceptions(CPUX86State *env, uint32_t raised,
+                               uintptr_t ra);
 
 static inline void cpu_set_mxcsr(CPUX86State *env, uint32_t mxcsr)
 {
@@ -2921,6 +2943,14 @@ static inline void cpu_set_mxcsr(CPUX86State *env, uint32_t mxcsr)
 static inline void cpu_set_fpuc(CPUX86State *env, uint16_t fpuc)
 {
      env->fpuc = fpuc;
+     /* Only with an exception unmasked can one cancel an instruction:
+      * translated code checks for that under HF_X87_EXC alone. */
+     if ((fpuc & 0x3f) != 0x3f) {
+         env->hflags |= HF_X87_EXC_MASK;
+     } else {
+         env->hflags &= ~HF_X87_EXC_MASK;
+         env->fpu_cancel = false;
+     }
      update_fp_status(env);
 }
 

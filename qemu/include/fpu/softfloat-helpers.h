@@ -84,6 +84,11 @@ static inline void set_flush_after_rounding(flag val, float_status *status)
     status->flush_after_rounding = val;
 }
 
+static inline void set_x86_unmasked(uint8_t flags, float_status *status)
+{
+    status->x86_unmasked = flags;
+}
+
 static inline void set_flush_inputs_to_zero(flag val, float_status *status)
 {
     status->flush_inputs_to_zero = val;

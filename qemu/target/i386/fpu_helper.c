@@ -25,6 +25,7 @@
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
 #include "fpu/softfloat.h"
+#include "x87-transcendental.h"
 
 #define FPU_RC_MASK         0xc00
 #define FPU_RC_NEAR         0x000
@@ -53,6 +54,11 @@
 #define FPUS_B  (1 << 15)
 
 #define FPUC_EM 0x3f
+#define FPUC_IM 0x01
+#define FPUC_DM 0x02
+#define FPUC_ZM 0x04
+#define FPUC_OM 0x08
+#define FPUC_UM 0x10
 
 #define floatx80_lg2 make_floatx80(0x3ffd, 0x9a209a84fbcff799LL)
 #define floatx80_l2e make_floatx80(0x3fff, 0xb8aa3b295c17f0bcLL)
@@ -144,7 +150,16 @@ static inline void x87_begin(CPUX86State *env)
     env->fp_status.floatx80_rounded_up = 0;
 }
 
-static void x87_end(CPUX86State *env, bool denormal, bool rounded_up)
+/*
+ * Reports the operation's exceptions and returns them. When one of those in
+ * cancel is raised and unmasked, the processor stops before delivering a
+ * result: it reports only those exceptions, leaves C1 clear, and the
+ * instruction neither writes its destination nor stores nor pops. IE, DE
+ * and ZE cancel an operation; a load converts its operand regardless of
+ * DE.
+ */
+static int x87_end_cancel(CPUX86State *env, bool denormal, bool rounded_up,
+                          int cancel)
 {
     uint8_t flags = get_float_exception_flags(&env->fp_status);
     int fsw = 0;
@@ -152,7 +167,7 @@ static void x87_end(CPUX86State *env, bool denormal, bool rounded_up)
     if (likely(!flags && !denormal)) {
         /* Exact: nothing to report, and no rounding up. */
         env->fpus &= ~FPUS_C1;
-        return;
+        return 0;
     }
 
     if (flags & float_flag_invalid) {
@@ -171,37 +186,178 @@ static void x87_end(CPUX86State *env, bool denormal, bool rounded_up)
     if (flags & float_flag_inexact) {
         fsw |= FPUS_PE;
     }
+    if (fsw & cancel & ~env->fpuc) {
+        fsw &= cancel;
+        rounded_up = false;
+        env->fpu_cancel = true;
+    }
     env->fpus = (env->fpus & ~FPUS_C1) | (rounded_up ? FPUS_C1 : 0);
     if (fsw) {
         fpu_set_exception(env, fsw);
     }
+    return fsw;
+}
+
+static int x87_end(CPUX86State *env, bool denormal, bool rounded_up)
+{
+    return x87_end_cancel(env, denormal, rounded_up,
+                          FPUS_IE | FPUS_DE | FPUS_ZE);
+}
+
+/*
+ * With OE or UE unmasked, a register result that overflows or is tiny is
+ * delivered with its exponent moved into range by 3 * 2^13, down for an
+ * overflow and up for an underflow, then rounded by FCW.PC and FCW.RC. r is
+ * the bounded result of op; when it calls for that, the result is
+ * recomputed from the exact value, and SoftFloat's flags become those of
+ * the new rounding: OE or UE, with PE when it was inexact.
+ */
+static floatx80 x87_rebias(CPUX86State *env,
+                           floatx80 (*op)(floatx80, floatx80, float_status *),
+                           floatx80 a, floatx80 b, floatx80 r)
+{
+    uint8_t flags = get_float_exception_flags(&env->fp_status);
+    X87Wide wa, wb, w;
+    bool overflow;
+
+    if (flags & float_flag_invalid) {
+        return r;
+    }
+    if (!(env->fpuc & FPUC_OM) && (flags & float_flag_overflow)) {
+        overflow = true;
+    } else if (!(env->fpuc & FPUC_UM) &&
+               ((flags & float_flag_underflow) ||
+                (!(r.high & 0x7fff) && r.low))) {
+        overflow = false;
+    } else {
+        return r;
+    }
+    wa = x87w_from_floatx80(a);
+    wb = x87w_from_floatx80(b);
+    if (op == floatx80_add) {
+        w = x87w_add(wa, wb);
+    } else if (op == floatx80_sub) {
+        w = x87w_sub(wa, wb);
+    } else if (op == floatx80_mul) {
+        w = x87w_mul(wa, wb);
+    } else {
+        w = x87w_div_exact(wa, wb);
+    }
+    w.exp += overflow ? -0x6000 : 0x6000;
+    set_float_exception_flags(0, &env->fp_status);
+    env->fp_status.floatx80_rounded_up = 0;
+    r = roundAndPackFloatx80(env->fp_status.floatx80_rounding_precision,
+                             w.neg, w.exp + 0x3fff, w.hi, w.lo,
+                             &env->fp_status);
+    flags = get_float_exception_flags(&env->fp_status) & float_flag_inexact;
+    set_float_exception_flags(
+        flags | (overflow ? float_flag_overflow : float_flag_underflow),
+        &env->fp_status);
+    return r;
 }
 
 /* Arithmetic on two operands; b may be FT0 loaded from memory. The common
  * case, an exact result from operands with nonzero exponents, needs no
  * status beyond clearing C1. */
-static inline floatx80 x87_arith(CPUX86State *env,
-                                 floatx80 (*op)(floatx80, floatx80,
-                                                float_status *),
-                                 floatx80 a, floatx80 b, bool b_denormal)
+/* With UE unmasked, an exact result that is tiny moves into range too. */
+static floatx80 x87_rebias_tiny(CPUX86State *env, floatx80 r)
+{
+    X87Wide w;
+
+    if ((env->fpuc & FPUC_UM) || (r.high & 0x7fff) || !r.low) {
+        return r;
+    }
+    w = x87w_from_floatx80(r);
+    r = roundAndPackFloatx80(80, w.neg, w.exp + 0x6000 + 0x3fff, w.hi, w.lo,
+                             &env->fp_status);
+    float_raise(float_flag_underflow, &env->fp_status);
+    return r;
+}
+
+/*
+ * Instructions with several results, or that pop by themselves, restore
+ * the register stack when an operation cancels them. Saving it is needed
+ * only while IE, DE or ZE is unmasked.
+ */
+typedef struct X87Undo {
+    bool armed;
+    unsigned int top;
+    uint8_t tags[8];
+    FPReg regs[8];
+} X87Undo;
+
+static inline void x87_undo_arm(CPUX86State *env, X87Undo *u)
+{
+    u->armed = (~env->fpuc & (FPUC_IM | FPUC_DM | FPUC_ZM)) != 0;
+    if (unlikely(u->armed)) {
+        u->top = env->fpstt;
+        memcpy(u->tags, env->fptags, sizeof(u->tags));
+        memcpy(u->regs, env->fpregs, sizeof(u->regs));
+    }
+}
+
+static inline void x87_undo_settle(CPUX86State *env, const X87Undo *u)
+{
+    if (unlikely(u->armed && env->fpu_cancel)) {
+        env->fpstt = u->top;
+        memcpy(env->fptags, u->tags, sizeof(u->tags));
+        memcpy(env->fpregs, u->regs, sizeof(u->regs));
+    }
+}
+
+/* Defines helper_NAME around x87_NAME, the body that follows. */
+#define X87_UNDOABLE_HELPER(name)                                            \
+    static void x87_##name(CPUX86State *env);                                \
+    void helper_##name(CPUX86State *env)                                     \
+    {                                                                        \
+        X87Undo undo;                                                        \
+                                                                             \
+        x87_undo_arm(env, &undo);                                            \
+        x87_##name(env);                                                     \
+        x87_undo_settle(env, &undo);                                         \
+    }                                                                        \
+    static void x87_##name(CPUX86State *env)
+
+/* The rare part of x87_arith: exceptions, denormal operands and results
+ * moved into range. It stays out of line so that every arithmetic helper's
+ * common path stays small. */
+static QEMU_NOINLINE void x87_arith_slow(CPUX86State *env,
+                                         floatx80 (*op)(floatx80, floatx80,
+                                                        float_status *),
+                                         floatx80 a, floatx80 b,
+                                         bool b_denormal, floatx80 r,
+                                         floatx80 *dst)
+{
+    r = x87_rebias(env, op, a, b, r);
+    x87_end(env,
+            x87_denormal_operands(a, b) ||
+                (b_denormal && !floatx80_is_any_nan(a)),
+            env->fp_status.floatx80_rounded_up);
+    if (!env->fpu_cancel) {
+        *dst = r;
+    }
+}
+
+static inline void x87_arith(CPUX86State *env,
+                             floatx80 (*op)(floatx80, floatx80,
+                                            float_status *),
+                             floatx80 a, floatx80 b, bool b_denormal,
+                             floatx80 *dst)
 {
     floatx80 r;
 
     x87_begin(env);
     r = op(a, b, &env->fp_status);
+    /* An exact denormal result still matters to an unmasked UE. */
     if (likely(!get_float_exception_flags(&env->fp_status) &&
-               (a.high & 0x7fff) && (b.high & 0x7fff) && !b_denormal)) {
+               (a.high & 0x7fff) && (b.high & 0x7fff) && !b_denormal &&
+               ((r.high & 0x7fff) || !r.low))) {
         env->fpus &= ~FPUS_C1;
-        return r;
+        *dst = r;
+        return;
     }
-    x87_end(env,
-            x87_denormal_operands(a, b) ||
-                (b_denormal && !floatx80_is_any_nan(a)),
-            env->fp_status.floatx80_rounded_up);
-    return r;
+    x87_arith_slow(env, op, a, b, b_denormal, r, dst);
 }
-
-#define FPUC_IM 0x01
 
 static inline bool x87_empty(CPUX86State *env, int st_index)
 {
@@ -218,7 +374,11 @@ static bool x87_stack_fault(CPUX86State *env, bool overflow)
 {
     env->fpus = (env->fpus & ~FPUS_C1) | (overflow ? FPUS_C1 : 0);
     fpu_set_exception(env, FPUS_IE | FPUS_SF);
-    return env->fpuc & FPUC_IM;
+    if (!(env->fpuc & FPUC_IM)) {
+        env->fpu_cancel = true;
+        return false;
+    }
+    return true;
 }
 
 static inline floatx80 x87_indefinite(CPUX86State *env)
@@ -255,27 +415,36 @@ static bool x87_push_ok(CPUX86State *env)
     return false;
 }
 
-/* Checks the operands of an operation whose result replaces ST(dst).
- * Returns true when they are present; on an underflow it stores the QNaN
- * indefinite in ST(dst) itself if IE is masked and returns false. */
-static bool x87_operands_ok(CPUX86State *env, bool empty, int dst)
+/* The stack fault of x87_operands_ok, out of line so that a small helper's
+ * common path falls straight through. */
+static QEMU_NOINLINE bool x87_operands_fault(CPUX86State *env, int dst)
 {
-    if (!empty) {
-        return true;
-    }
     if (x87_stack_fault(env, false)) {
         x87_set(env, dst, x87_indefinite(env));
     }
     return false;
 }
 
+/* Checks the operands of an operation whose result replaces ST(dst).
+ * Returns true when they are present; on an underflow it stores the QNaN
+ * indefinite in ST(dst) itself if IE is masked and returns false. */
+static inline bool x87_operands_ok(CPUX86State *env, bool empty, int dst)
+{
+    if (likely(!empty)) {
+        return true;
+    }
+    return x87_operands_fault(env, dst);
+}
+
 /* FXTRACT, FPTAN and FSINCOS replace ST0 and push a second result. A
  * fault leaves the QNaN indefinite in both when IE is masked. */
 static bool x87_replace_and_push_ok(CPUX86State *env)
 {
-    bool overflow = !env->fptags[(env->fpstt - 1) & 7];
+    const bool empty = x87_empty(env, 0);
+    /* An empty ST0 is an underflow even when the push would overflow. */
+    const bool overflow = !empty && !env->fptags[(env->fpstt - 1) & 7];
 
-    if (!overflow && !x87_empty(env, 0)) {
+    if (!overflow && !empty) {
         return true;
     }
     if (x87_stack_fault(env, overflow)) {
@@ -364,13 +533,20 @@ void helper_flds_ST0(CPUX86State *env, uint32_t val)
         uint32_t i;
     } u;
 
+    floatx80 v;
+
     if (!x87_push_ok(env)) {
         return;
     }
     x87_begin(env);
     u.i = val;
-    x87_push(env, float32_to_floatx80(u.f, &env->fp_status));
-    x87_end(env, float32_is_denormal(u.f), false);
+    v = float32_to_floatx80(u.f, &env->fp_status);
+    /* A signaling NaN raises IE, and an unmasked IE cancels the load; DE
+     * does not. */
+    x87_end_cancel(env, float32_is_denormal(u.f), false, FPUS_IE);
+    if (!env->fpu_cancel) {
+        x87_push(env, v);
+    }
 }
 
 void helper_fldl_ST0(CPUX86State *env, uint64_t val)
@@ -380,13 +556,20 @@ void helper_fldl_ST0(CPUX86State *env, uint64_t val)
         uint64_t i;
     } u;
 
+    floatx80 v;
+
     if (!x87_push_ok(env)) {
         return;
     }
     x87_begin(env);
     u.i = val;
-    x87_push(env, float64_to_floatx80(u.f, &env->fp_status));
-    x87_end(env, float64_is_denormal(u.f), false);
+    v = float64_to_floatx80(u.f, &env->fp_status);
+    /* A signaling NaN raises IE, and an unmasked IE cancels the load; DE
+     * does not. */
+    x87_end_cancel(env, float64_is_denormal(u.f), false, FPUS_IE);
+    if (!env->fpu_cancel) {
+        x87_push(env, v);
+    }
 }
 
 void helper_fildl_ST0(CPUX86State *env, int32_t val)
@@ -405,6 +588,40 @@ void helper_fildll_ST0(CPUX86State *env, int64_t val)
     }
 }
 
+/*
+ * The status of FST to m32 or m64. With OE or UE unmasked, a result that
+ * overflows or is tiny there is not stored, nor is the stack popped, and
+ * only that exception is reported.
+ */
+static void x87_store_end(CPUX86State *env, bool tiny, bool rounded_up)
+{
+    uint8_t flags = get_float_exception_flags(&env->fp_status);
+
+    if (!(flags & float_flag_invalid)) {
+        if (!(env->fpuc & FPUC_OM) && (flags & float_flag_overflow)) {
+            set_float_exception_flags(float_flag_overflow, &env->fp_status);
+        } else if (!(env->fpuc & FPUC_UM) &&
+                   ((flags & float_flag_underflow) || tiny)) {
+            set_float_exception_flags(float_flag_underflow, &env->fp_status);
+        }
+    }
+    x87_end_cancel(env, false, rounded_up,
+                   FPUS_IE | FPUS_DE | FPUS_ZE | FPUS_OE | FPUS_UE);
+}
+
+/* An exact store to m32 or m64 reports nothing and clears C1, unless its
+ * denormal result meets an unmasked UE. Only the rest needs to know
+ * whether the result was rounded up. */
+static inline bool x87_store_exact(CPUX86State *env, bool tiny)
+{
+    if (likely(!get_float_exception_flags(&env->fp_status) &&
+               (!tiny || (env->fpuc & FPUC_UM)))) {
+        env->fpus &= ~FPUS_C1;
+        return true;
+    }
+    return false;
+}
+
 uint32_t helper_fsts_ST0(CPUX86State *env)
 {
     union {
@@ -419,9 +636,12 @@ uint32_t helper_fsts_ST0(CPUX86State *env)
     }
     x87_begin(env);
     u.f = floatx80_to_float32(ST0, &env->fp_status);
-    x87_end(env, false,
-            x87_rounded_up(env, ST0,
-                           float32_to_floatx80(u.f, &env->fp_status)));
+    if (!x87_store_exact(env, float32_is_denormal(u.f))) {
+        x87_store_end(env, float32_is_denormal(u.f),
+                      x87_rounded_up(env, ST0,
+                                     float32_to_floatx80(u.f,
+                                                         &env->fp_status)));
+    }
     return u.i;
 }
 
@@ -439,9 +659,12 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
     }
     x87_begin(env);
     u.f = floatx80_to_float64(ST0, &env->fp_status);
-    x87_end(env, false,
-            x87_rounded_up(env, ST0,
-                           float64_to_floatx80(u.f, &env->fp_status)));
+    if (!x87_store_exact(env, float64_is_denormal(u.f))) {
+        x87_store_end(env, float64_is_denormal(u.f),
+                      x87_rounded_up(env, ST0,
+                                     float64_to_floatx80(u.f,
+                                                         &env->fp_status)));
+    }
     return u.i;
 }
 
@@ -525,8 +748,9 @@ void helper_fldt_ST0(CPUX86State *env, target_ulong ptr)
 void helper_fstt_ST0(CPUX86State *env, target_ulong ptr)
 {
     if (x87_empty(env, 0)) {
-        x87_stack_fault(env, false);
-        helper_fstt(env, x87_indefinite(env), ptr, GETPC());
+        if (x87_stack_fault(env, false)) {
+            helper_fstt(env, x87_indefinite(env), ptr, GETPC());
+        }
         return;
     }
     helper_fstt(env, ST0, ptr, GETPC());
@@ -544,16 +768,26 @@ void helper_fpop(CPUX86State *env)
     fpop(env);
 }
 
+/* Translated code pops through this while an exception is unmasked. */
+void helper_fpop_unless_cancelled(CPUX86State *env)
+{
+    if (!env->fpu_cancel) {
+        fpop(env);
+    }
+}
+
+/* Where the SDM leaves condition codes undefined, the processor keeps
+ * them: FDECSTP, FINCSTP, FFREE and FFREEP clear C1 alone. */
 void helper_fdecstp(CPUX86State *env)
 {
     env->fpstt = (env->fpstt - 1) & 7;
-    env->fpus &= ~0x4700;
+    env->fpus &= ~FPUS_C1;
 }
 
 void helper_fincstp(CPUX86State *env)
 {
     env->fpstt = (env->fpstt + 1) & 7;
-    env->fpus &= ~0x4700;
+    env->fpus &= ~FPUS_C1;
 }
 
 /* FPU move */
@@ -561,6 +795,7 @@ void helper_fincstp(CPUX86State *env)
 void helper_ffree_STN(CPUX86State *env, int st_index)
 {
     env->fptags[(env->fpstt + st_index) & 7] = 1;
+    env->fpus &= ~FPUS_C1;
 }
 
 void helper_fmov_ST0_FT0(CPUX86State *env)
@@ -580,6 +815,17 @@ void helper_fmov_ST0_STN(CPUX86State *env, int st_index)
     ST0 = ST(st_index);
 }
 
+/* D9 D8+i stores ST0 in ST(i) and pops like FSTP, but an empty ST0 is no
+ * stack fault: nothing is stored and the pop alone happens. */
+void helper_fstpnce_STN(CPUX86State *env, int st_index)
+{
+    if (!x87_empty(env, 0)) {
+        x87_set(env, st_index, ST0);
+    }
+    env->fpus &= ~FPUS_C1;
+    fpop(env);
+}
+
 void helper_fmov_STN_ST0(CPUX86State *env, int st_index)
 {
     if (x87_operands_ok(env, x87_empty(env, 0), st_index)) {
@@ -588,19 +834,19 @@ void helper_fmov_STN_ST0(CPUX86State *env, int st_index)
     }
 }
 
-/* FLD ST(i): the source is read before the push. */
+/* FLD ST(i): the source is read before the push. An empty source is a
+ * stack underflow, with C1 clear, even when the push would overflow. */
 void helper_fld_ST0_STN(CPUX86State *env, int st_index)
 {
     floatx80 value = ST(st_index);
-    bool empty = x87_empty(env, st_index);
 
-    if (!x87_push_ok(env)) {
-        return;
-    }
-    if (empty) {
+    if (x87_empty(env, st_index)) {
         if (x87_stack_fault(env, false)) {
             x87_push(env, x87_indefinite(env));
         }
+        return;
+    }
+    if (!x87_push_ok(env)) {
         return;
     }
     x87_push(env, value);
@@ -612,10 +858,10 @@ void helper_fcmov_ST0_STN(CPUX86State *env, int st_index, uint32_t cond)
 {
     if (x87_operands_ok(env, x87_empty(env, 0) || x87_empty(env, st_index),
                         0)) {
+        /* C1 stays as it was. */
         if (cond) {
             ST0 = ST(st_index);
         }
-        env->fpus &= ~FPUS_C1;
     }
 }
 
@@ -682,9 +928,22 @@ void helper_fucom_ST0_FT0(CPUX86State *env)
 
 static const int fcomi_ccval[4] = {CC_C, CC_Z, 0, CC_Z | CC_P | CC_C};
 
+/* FCOMI and FUCOMI clear C1 only when the stack faults. */
+static int x87_compare_keep_c1(CPUX86State *env, bool quiet)
+{
+    const uint16_t c1 = env->fpus & FPUS_C1;
+    const bool fault = x87_empty(env, 0) || env->ft0_empty;
+    int ret = x87_compare(env, quiet);
+
+    if (!fault) {
+        env->fpus = (env->fpus & ~FPUS_C1) | c1;
+    }
+    return ret;
+}
+
 void helper_fcomi_ST0_FT0(CPUX86State *env)
 {
-    int ret = x87_compare(env, false);
+    int ret = x87_compare_keep_c1(env, false);
 
     /* OF, SF, and AF are unconditionally cleared to zero. */
     CC_SRC = fcomi_ccval[ret + 1];
@@ -692,7 +951,7 @@ void helper_fcomi_ST0_FT0(CPUX86State *env)
 
 void helper_fucomi_ST0_FT0(CPUX86State *env)
 {
-    int ret = x87_compare(env, true);
+    int ret = x87_compare_keep_c1(env, true);
 
     /* OF, SF, and AF are unconditionally cleared to zero. */
     CC_SRC = fcomi_ccval[ret + 1];
@@ -704,19 +963,35 @@ static void x87_arith_ft0(CPUX86State *env,
                           floatx80 (*op)(floatx80, floatx80, float_status *),
                           bool reverse)
 {
-    floatx80 r;
+    floatx80 a, b, r;
 
-    if (!x87_operands_ok(env, x87_empty(env, 0) || env->ft0_empty, 0)) {
+    /* An unmasked exception in loading the memory operand cancelled the
+     * instruction. */
+    if (env->fpu_cancel ||
+        !x87_operands_ok(env, x87_empty(env, 0) || env->ft0_empty, 0)) {
         return;
     }
     x87_begin(env);
-    r = reverse ? op(FT0, ST0, &env->fp_status)
-                : op(ST0, FT0, &env->fp_status);
+    a = reverse ? FT0 : ST0;
+    b = reverse ? ST0 : FT0;
+    r = op(a, b, &env->fp_status);
+    /* The common case, as in x87_arith: exact, from normal operands, and
+     * not tiny. */
+    if (likely(!get_float_exception_flags(&env->fp_status) &&
+               (a.high & 0x7fff) && (b.high & 0x7fff) &&
+               !env->ft0_denormal && ((r.high & 0x7fff) || !r.low))) {
+        env->fpus &= ~FPUS_C1;
+        ST0 = r;
+        return;
+    }
+    r = x87_rebias(env, op, a, b, r);
     x87_end(env,
             x87_denormal_operands(ST0, FT0) ||
                 (env->ft0_denormal && !floatx80_is_any_nan(ST0)),
             env->fp_status.floatx80_rounded_up);
-    ST0 = r;
+    if (!env->fpu_cancel) {
+        ST0 = r;
+    }
 }
 
 void helper_fadd_ST0_FT0(CPUX86State *env)
@@ -766,8 +1041,8 @@ static inline void x87_arith_st0(CPUX86State *env,
     }
     a = env->fpregs[top].d;
     b = env->fpregs[other].d;
-    env->fpregs[top].d = reverse ? x87_arith(env, op, b, a, false)
-                                 : x87_arith(env, op, a, b, false);
+    x87_arith(env, op, reverse ? b : a, reverse ? a : b, false,
+              &env->fpregs[top].d);
 }
 
 void helper_fadd_ST0_STN(CPUX86State *env, int st_index)
@@ -804,7 +1079,7 @@ void helper_fadd_STN_ST0(CPUX86State *env, int st_index)
 {
     if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
                         st_index)) {
-        ST(st_index) = x87_arith(env, floatx80_add, ST(st_index), ST0, false);
+        x87_arith(env, floatx80_add, ST(st_index), ST0, false, &ST(st_index));
     }
 }
 
@@ -812,7 +1087,7 @@ void helper_fmul_STN_ST0(CPUX86State *env, int st_index)
 {
     if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
                         st_index)) {
-        ST(st_index) = x87_arith(env, floatx80_mul, ST(st_index), ST0, false);
+        x87_arith(env, floatx80_mul, ST(st_index), ST0, false, &ST(st_index));
     }
 }
 
@@ -820,7 +1095,7 @@ void helper_fsub_STN_ST0(CPUX86State *env, int st_index)
 {
     if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
                         st_index)) {
-        ST(st_index) = x87_arith(env, floatx80_sub, ST(st_index), ST0, false);
+        x87_arith(env, floatx80_sub, ST(st_index), ST0, false, &ST(st_index));
     }
 }
 
@@ -828,7 +1103,7 @@ void helper_fsubr_STN_ST0(CPUX86State *env, int st_index)
 {
     if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
                         st_index)) {
-        ST(st_index) = x87_arith(env, floatx80_sub, ST0, ST(st_index), false);
+        x87_arith(env, floatx80_sub, ST0, ST(st_index), false, &ST(st_index));
     }
 }
 
@@ -836,7 +1111,7 @@ void helper_fdiv_STN_ST0(CPUX86State *env, int st_index)
 {
     if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
                         st_index)) {
-        ST(st_index) = x87_arith(env, floatx80_div, ST(st_index), ST0, false);
+        x87_arith(env, floatx80_div, ST(st_index), ST0, false, &ST(st_index));
     }
 }
 
@@ -844,7 +1119,7 @@ void helper_fdivr_STN_ST0(CPUX86State *env, int st_index)
 {
     if (x87_operands_ok(env, x87_empty(env, st_index) || x87_empty(env, 0),
                         st_index)) {
-        ST(st_index) = x87_arith(env, floatx80_div, ST0, ST(st_index), false);
+        x87_arith(env, floatx80_div, ST0, ST(st_index), false, &ST(st_index));
     }
 }
 
@@ -1129,7 +1404,6 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
  * follow what it does with special and out-of-range operands, which the
  * SDM partly leaves undefined.
  */
-#include "x87-transcendental.h"
 
 /* The biased exponent below which FSIN, FCOS and FSINCOS return the
  * operand (or 1) unchanged, with C1 clear. */
@@ -1149,8 +1423,8 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
  *   and the product each truncated to 67 bits, which reproduces all of
  *   its results below 1/8 and 93% up to 1/4. From 1/4 it rounds
  *   correctly on 95%. Together: 99%, against 81% for correct rounding.
- * - FYL2XP1 of a denormal x is y times x * log2(e) truncated to 67 bits,
- *   with log2(e) rounded to 67 bits.
+ * - FYL2XP1 of x below 2^-65 in magnitude, denormal or not, is y times
+ *   x * log2(e) truncated to 67 bits, with log2(e) rounded to 67 bits.
  * - FPATAN takes the arctangent of the smaller operand over the larger,
  *   truncated to 67 bits, and offsets it by multiples of pi / 2 from pi
  *   rounded to 66 bits, as the argument reduction of FSIN, FCOS, FSINCOS
@@ -1188,10 +1462,27 @@ static floatx80 x87t_round_exact(CPUX86State *env, X87Wide r,
         f = make_floatx80(r.neg ? 0x8000 : 0, 0);
         *rounded_up = false;
     } else {
+        int rebias = 0;
+
         set_float_exception_flags(0, &env->fp_status);
         env->fp_status.floatx80_rounded_up = 0;
         f = roundAndPackFloatx80(80, r.neg, r.exp + 0x3fff, r.hi, r.lo,
                                  &env->fp_status);
+        /* With OE or UE unmasked, a result that overflows or is tiny moves
+         * into range by 3 * 2^13. */
+        if (!(env->fpuc & FPUC_OM) && (f.high & 0x7fff) == 0x7fff) {
+            rebias = -0x6000;
+            flags |= float_flag_overflow;
+        } else if (!(env->fpuc & FPUC_UM) && !(f.high & 0x7fff)) {
+            rebias = 0x6000;
+            flags |= float_flag_underflow;
+        }
+        if (rebias) {
+            set_float_exception_flags(0, &env->fp_status);
+            env->fp_status.floatx80_rounded_up = 0;
+            f = roundAndPackFloatx80(80, r.neg, r.exp + rebias + 0x3fff, r.hi,
+                                     r.lo, &env->fp_status);
+        }
         *rounded_up = env->fp_status.floatx80_rounded_up;
         *exact = !(get_float_exception_flags(&env->fp_status) &
                    float_flag_inexact);
@@ -1266,7 +1557,7 @@ static floatx80 x87t_ylog2(CPUX86State *env, X87Wide y, X87Wide x,
     return r;
 }
 
-void helper_f2xm1(CPUX86State *env)
+X87_UNDOABLE_HELPER(f2xm1)
 {
     floatx80 a = ST0;
     bool up = false;
@@ -1314,7 +1605,7 @@ static inline bool x87t_denormal2(floatx80 a, floatx80 b)
            !floatx80_is_any_nan(b);
 }
 
-void helper_fyl2x(CPUX86State *env)
+X87_UNDOABLE_HELPER(fyl2x)
 {
     floatx80 x = ST0, y = ST1, r;
     bool up = false;
@@ -1359,7 +1650,7 @@ void helper_fyl2x(CPUX86State *env)
     x87_end(env, x87t_denormal2(x, y), up);
 }
 
-void helper_fyl2xp1(CPUX86State *env)
+X87_UNDOABLE_HELPER(fyl2xp1)
 {
     floatx80 x = ST0, y = ST1, r;
     bool up = false;
@@ -1393,8 +1684,8 @@ void helper_fyl2xp1(CPUX86State *env)
         const uint64_t limit = 0x95f619980c4336f7ULL;
         int e = x.high & 0x7fff;
 
-        if (e == 0) {
-            /* log2(e) rounded to 67 bits */
+        if (e < 0x3fff - 65) {
+            /* below 2^-65, and denormal: log2(e) rounded to 67 bits */
             X87Wide log2e = { 0xb8aa3b295c17f0bbULL, 0xc000000000000000ULL, 0,
                               false };
 
@@ -1446,7 +1737,7 @@ static floatx80 x87t_pi_quarters(CPUX86State *env, int k, bool neg,
     return x87t_round(env, r, rounded_up);
 }
 
-void helper_fpatan(CPUX86State *env)
+X87_UNDOABLE_HELPER(fpatan)
 {
     floatx80 x = ST0, y = ST1, r;
     bool up = false, ny = floatx80_is_neg(y), nx = floatx80_is_neg(x);
@@ -1561,12 +1852,13 @@ static void x87t_sincos(floatx80 a, X87Wide *sn, X87Wide *cs)
     }
 }
 
-void helper_fsin(CPUX86State *env)
+X87_UNDOABLE_HELPER(fsin)
 {
     floatx80 a = ST0, nan;
     bool up = false;
 
     if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        env->fpus &= ~FPUS_C2;
         return;
     }
     x87_begin(env);
@@ -1585,12 +1877,13 @@ void helper_fsin(CPUX86State *env)
     x87_end(env, x87_denormal(a) && !floatx80_is_any_nan(a), up);
 }
 
-void helper_fcos(CPUX86State *env)
+X87_UNDOABLE_HELPER(fcos)
 {
     floatx80 a = ST0, nan;
     bool up = false;
 
     if (!x87_operands_ok(env, x87_empty(env, 0), 0)) {
+        env->fpus &= ~FPUS_C2;
         return;
     }
     x87_begin(env);
@@ -1614,12 +1907,14 @@ void helper_fcos(CPUX86State *env)
 
 /* FSINCOS leaves the cosine in ST0 and the sine in ST1; C1 reports the
  * cosine's rounding. */
-void helper_fsincos(CPUX86State *env)
+X87_UNDOABLE_HELPER(fsincos)
 {
     floatx80 a = ST0, nan, sn = a, cs = a;
     bool up = false, sup;
 
+    /* A stack fault reports the operand in range: C2 clear. */
     if (!x87_replace_and_push_ok(env)) {
+        env->fpus &= ~FPUS_C2;
         return;
     }
     x87_begin(env);
@@ -1652,12 +1947,13 @@ void helper_fsincos(CPUX86State *env)
 }
 
 /* FPTAN leaves 1 in ST0 and the tangent in ST1. */
-void helper_fptan(CPUX86State *env)
+X87_UNDOABLE_HELPER(fptan)
 {
     floatx80 a = ST0, nan, t = a, one = floatx80_one;
     bool up = false;
 
     if (!x87_replace_and_push_ok(env)) {
+        env->fpus &= ~FPUS_C2;
         return;
     }
     x87_begin(env);
@@ -1691,7 +1987,7 @@ void helper_fptan(CPUX86State *env)
     x87_end(env, x87_denormal(a) && !floatx80_is_any_nan(a), up);
 }
 
-void helper_fxtract(CPUX86State *env)
+X87_UNDOABLE_HELPER(fxtract)
 {
     CPU_LDoubleU temp;
     bool denormal = false;
@@ -1758,8 +2054,9 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
     int exp0, exp1, expdiff, saved_precision;
     bool denormal;
 
+    /* A stack fault clears C2 and C1 and keeps C3 and C0. */
     if (x87_empty(env, 0) || x87_empty(env, 1)) {
-        env->fpus &= ~0x4500;
+        env->fpus &= ~FPUS_C2;
         x87_operands_ok(env, true, 0);
         return;
     }
@@ -1780,7 +2077,8 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
         ST0 = floatx80_modrem(ST0, ST1, mod, &quotient, &env->fp_status);
         set_floatx80_rounding_precision(saved_precision, &env->fp_status);
         x87_end(env, denormal, false);
-        env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
+        /* A NaN result keeps C3 and C0; an exact one has quotient 0. */
+        env->fpus &= floatx80_is_any_nan(ST0) ? ~(FPUS_C2 | FPUS_C1) : ~0x4700;
         return;
     }
 
@@ -1793,7 +2091,8 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
     expdiff = exp0 - exp1;
 
     if (expdiff < 64) {
-        ST0 = floatx80_modrem(ST0, ST1, mod, &quotient, &env->fp_status);
+        ST0 = x87_rebias_tiny(
+            env, floatx80_modrem(ST0, ST1, mod, &quotient, &env->fp_status));
         set_floatx80_rounding_precision(saved_precision, &env->fp_status);
         x87_end(env, denormal, false);
         env->fpus &= ~0x4700; /* (C3,C2,C1,C0) <-- 0000 */
@@ -1815,18 +2114,18 @@ static void helper_fprem_common(CPUX86State *env, bool mod)
     }
 }
 
-void helper_fprem1(CPUX86State *env)
+X87_UNDOABLE_HELPER(fprem1)
 {
     helper_fprem_common(env, false);
 }
 
-void helper_fprem(CPUX86State *env)
+X87_UNDOABLE_HELPER(fprem)
 {
     helper_fprem_common(env, true);
 }
 
 
-void helper_fsqrt(CPUX86State *env)
+X87_UNDOABLE_HELPER(fsqrt)
 {
     floatx80 a = ST0;
 
@@ -1840,7 +2139,7 @@ void helper_fsqrt(CPUX86State *env)
 }
 
 
-void helper_frndint(CPUX86State *env)
+X87_UNDOABLE_HELPER(frndint)
 {
     floatx80 a = ST0;
 
@@ -1853,7 +2152,7 @@ void helper_frndint(CPUX86State *env)
             x87_rounded_up(env, a, ST0));
 }
 
-void helper_fscale(CPUX86State *env)
+X87_UNDOABLE_HELPER(fscale)
 {
     floatx80 a = ST0, b = ST1;
     bool rounded_up = false;
@@ -1887,9 +2186,25 @@ void helper_fscale(CPUX86State *env)
         int saved_precision =
             get_floatx80_rounding_precision(&env->fp_status);
 
+        floatx80 r;
+
         set_float_exception_flags(flags, &env->fp_status);
         set_floatx80_rounding_precision(80, &env->fp_status);
-        ST0 = floatx80_scalbn(a, n, &env->fp_status);
+        r = floatx80_scalbn(a, n, &env->fp_status);
+        flags = get_float_exception_flags(&env->fp_status);
+        /* With OE or UE unmasked, the result moves into range by 3 * 2^13 */
+        if (!(env->fpuc & FPUC_OM) && (flags & float_flag_overflow)) {
+            set_float_exception_flags(0, &env->fp_status);
+            r = floatx80_scalbn(a, n - 0x6000, &env->fp_status);
+            float_raise(float_flag_overflow, &env->fp_status);
+        } else if (!(env->fpuc & FPUC_UM) &&
+                   ((flags & float_flag_underflow) ||
+                    (!(r.high & 0x7fff) && r.low))) {
+            set_float_exception_flags(0, &env->fp_status);
+            r = floatx80_scalbn(a, n + 0x6000, &env->fp_status);
+            float_raise(float_flag_underflow, &env->fp_status);
+        }
+        ST0 = r;
         set_floatx80_rounding_precision(saved_precision, &env->fp_status);
         rounded_up = env->fp_status.floatx80_rounded_up;
     }
@@ -1915,8 +2230,12 @@ void helper_fxam_ST0(CPUX86State *env)
         return;
     }
 
+    /* With a nonzero exponent and the integer bit clear, the encoding is
+     * unsupported: C3, C2 and C0 clear. A pseudo-denormal is a denormal. */
     expdif = EXPD(temp);
-    if (expdif == MAXEXPD) {
+    if (expdif != 0 && !(MANTD(temp) >> 63)) {
+        return;
+    } else if (expdif == MAXEXPD) {
         if (MANTD(temp) == 0x8000000000000000ULL) {
             env->fpus |= 0x500; /* Infinity */
         } else {
@@ -2951,6 +3270,8 @@ void helper_xsetbv(CPUX86State *env, uint32_t ecx, uint64_t mask)
 /* XXX: optimize by storing fptt and fptags in the static cpu state */
 
 #define SSE_DAZ             0x0040
+#define SSE_OM              0x0400
+#define SSE_UM              0x0800
 #define SSE_RC_MASK         0x6000
 #define SSE_RC_NEAR         0x0000
 #define SSE_RC_DOWN         0x2000
@@ -2996,24 +3317,114 @@ void update_mxcsr_status(CPUX86State *env)
     /* set flush to zero */
     set_flush_to_zero((mxcsr & SSE_FZ) ? 1 : 0, &env->sse_status);
     set_flush_after_rounding(true, &env->sse_status);
+    set_x86_unmasked(((mxcsr & SSE_OM) ? 0 : float_flag_overflow) |
+                         ((mxcsr & SSE_UM) ? 0 : float_flag_underflow),
+                     &env->sse_status);
+
+    /* With an exception unmasked, translated SSE and AVX instructions check
+     * for it. */
+    if (((mxcsr >> 7) & 0x3f) != 0x3f) {
+        env->hflags |= HF_SIMD_EXC_MASK;
+    } else {
+        env->hflags &= ~HF_SIMD_EXC_MASK;
+    }
+}
+
+/* The MXCSR flags SoftFloat's SSE flags stand for. */
+static uint32_t sse_mxcsr_flags(CPUX86State *env, int flags)
+{
+    return ((flags & float_flag_invalid) ? FPUS_IE : 0) |
+           ((flags & float_flag_input_denormal) && !(env->mxcsr & SSE_DAZ)
+                ? FPUS_DE
+                : 0) |
+           ((flags & float_flag_divbyzero) ? FPUS_ZE : 0) |
+           ((flags & float_flag_overflow) ? FPUS_OE : 0) |
+           ((flags & float_flag_underflow) ? FPUS_UE : 0) |
+           ((flags & float_flag_inexact) ? FPUS_PE : 0) |
+           ((flags & float_flag_output_denormal) ? (FPUS_UE | FPUS_PE) : 0);
+}
+
+/* Whether the current instruction raised an exception that MXCSR leaves
+ * unmasked; SoftFloat's flags hold only its own while one is unmasked. */
+static inline bool sse_unmasked_raised(CPUX86State *env)
+{
+    return (env->hflags & HF_SIMD_EXC_MASK) &&
+           (sse_mxcsr_flags(env, get_float_exception_flags(&env->sse_status)) &
+            ~(env->mxcsr >> 7) & 0x3f);
 }
 
 void update_mxcsr_from_sse_status(CPUX86State *env)
 {
-    int flags = get_float_exception_flags(&env->sse_status);
+    env->mxcsr |=
+        sse_mxcsr_flags(env, get_float_exception_flags(&env->sse_status));
+}
 
-    env->mxcsr |= ((flags & float_flag_invalid) ? FPUS_IE : 0) |
-                  ((flags & float_flag_input_denormal) &&
-                           !(env->mxcsr & SSE_DAZ)
-                       ? FPUS_DE
-                       : 0) |
-                  ((flags & float_flag_divbyzero) ? FPUS_ZE : 0) |
-                  ((flags & float_flag_overflow) ? FPUS_OE : 0) |
-                  ((flags & float_flag_underflow) ? FPUS_UE : 0) |
-                  ((flags & float_flag_inexact) ? FPUS_PE : 0) |
-                  ((flags & float_flag_output_denormal)
-                       ? (FPUS_UE | FPUS_PE)
-                       : 0);
+/*
+ * Records in MXCSR the exceptions, given as MXCSR flags, that an SSE, AVX
+ * or AVX-512 instruction raised, keeping the flags SoftFloat holds, and
+ * delivers one MXCSR leaves unmasked; the instruction has then written
+ * nothing. An unmasked IE, DE or ZE stops it before it computes, so it
+ * reports those of the three that any element raised. Otherwise every
+ * element is computed and all their flags are reported.
+ */
+void x86_raise_simd_exceptions(CPUX86State *env, uint32_t raised,
+                               uintptr_t ra)
+{
+    const uint32_t unmasked = raised & ~(env->mxcsr >> 7) & 0x3f;
+    const uint32_t before = FPUS_IE | FPUS_DE | FPUS_ZE;
+
+    if (unmasked & before) {
+        raised &= before;
+    }
+    update_mxcsr_from_sse_status(env);
+    cpu_set_mxcsr(env, env->mxcsr | raised);
+    if (unmasked) {
+        if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
+            raise_exception_ra(env, EXCP06_ILLOP, ra);
+        }
+        raise_exception_ra(env, EXCP13_XM, ra);
+    }
+}
+
+/*
+ * Around an SSE or AVX instruction while MXCSR unmasks an exception. When
+ * the instruction raises an exception that is unmasked, the processor
+ * writes no destination and sets only the flags described below before
+ * #XM. The begin helper saves what the instruction may write and moves
+ * SoftFloat's flags into MXCSR, so that they then hold only this
+ * instruction's own and none is lost if it faults.
+ */
+void helper_simd_exc_begin(CPUX86State *env, uint32_t reg, uint32_t rm)
+{
+    env->simd_undo.index[0] = reg;
+    env->simd_undo.index[1] = rm;
+    env->simd_undo.xmm[0] = env->xmm_regs[reg];
+    env->simd_undo.xmm[1] = env->xmm_regs[rm];
+    env->simd_undo.mmx = env->fpregs[reg & 7];
+    memcpy(env->simd_undo.regs, env->regs, sizeof(env->simd_undo.regs));
+    env->simd_undo.cc_src = env->cc_src;
+    update_mxcsr_from_sse_status(env);
+    set_float_exception_flags(0, &env->sse_status);
+}
+
+/* After the instruction computes, and before it stores to memory. The
+ * processor makes the x87-to-MMX transition of an MMX operand even when
+ * it raises #XM, so the x87 tags stay as they are. */
+void helper_simd_exc_end(CPUX86State *env)
+{
+    const int flags = get_float_exception_flags(&env->sse_status);
+    const uint32_t raised = sse_mxcsr_flags(env, flags);
+
+    if (likely(!(raised & ~(env->mxcsr >> 7) & 0x3f))) {
+        return;
+    }
+    env->xmm_regs[env->simd_undo.index[1]] = env->simd_undo.xmm[1];
+    env->xmm_regs[env->simd_undo.index[0]] = env->simd_undo.xmm[0];
+    env->fpregs[env->simd_undo.index[0] & 7] = env->simd_undo.mmx;
+    memcpy(env->regs, env->simd_undo.regs, sizeof(env->simd_undo.regs));
+    env->cc_src = env->simd_undo.cc_src;
+    set_float_exception_flags(0, &env->sse_status);
+    x86_raise_simd_exceptions(env, raised, GETPC());
 }
 
 void helper_update_mxcsr(CPUX86State *env)
