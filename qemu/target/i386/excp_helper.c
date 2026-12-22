@@ -54,6 +54,28 @@ void helper_check_branch_target(CPUX86State *env)
     }
 }
 
+/* A near branch in real-mode or virtual-8086 code to an offset beyond the
+ * CS limit raises #GP(0) before it changes anything. The offset is in EIP;
+ * a branch to an exit address stops the run instead. */
+void helper_check_branch_limit(CPUX86State *env)
+{
+    if (env->eip > env->segs[R_CS].limit &&
+        !uc_addr_is_exit(env->uc, env->segs[R_CS].base + env->eip)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+}
+
+/* An access in real-mode or virtual-8086 code through an offset beyond its
+ * segment's limit raises #SS(0) through SS and #GP(0) otherwise. */
+void helper_check_data_limit(CPUX86State *env, target_ulong offset,
+                             uint32_t seg)
+{
+    if (offset > env->segs[seg].limit) {
+        raise_exception_err_ra(env, seg == R_SS ? EXCP0C_STACK : EXCP0D_GPF,
+                               0, GETPC());
+    }
+}
+
 void helper_raise_exception(CPUX86State *env, int exception_index)
 {
     raise_exception(env, exception_index);
