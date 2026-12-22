@@ -1014,14 +1014,22 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
  * before/after hooks, remapping, split accesses and protection faults.
  * The current instruction PC is already live, so there is no generated
  * return address from which to reconstruct it. */
+/* Every scalar memory operand has a base register and no segment prefix:
+ * a base of RSP or RBP addresses it through SS, so outside the canonical
+ * form it raises #SS rather than #GP. */
+static inline MemOp scalar_segment_flags(const X86ScalarInsn *op)
+{
+    return op->src == R_ESP || op->src == R_EBP ? MO_STACK : 0;
+}
+
 static inline target_ulong scalar_observed_load(CPUX86State *env,
                                                  target_ulong addr,
-                                                 unsigned width)
+                                                 unsigned width, MemOp flags)
 {
-    target_ulong value = width == 1 ? cpu_ldub_data_ra(env, addr, 0) :
-                         width == 2 ? cpu_lduw_data_ra(env, addr, 0) :
-                         width == 4 ? cpu_ldl_data_ra(env, addr, 0) :
-                                      cpu_ldq_data_ra(env, addr, 0);
+    const MemOp op = width == 1 ? MO_UB : width == 2 ? MO_TEUW :
+                     width == 4 ? MO_TEUL : MO_TEQ;
+    target_ulong value = cpu_ld_flagged_mmuidx_ra(
+        env, addr, op, flags, cpu_mmu_index(env, false), 0);
     if (cpu_loop_exit_requested(env_cpu(env))) {
         helper_x86_check_stop(env);
     }
@@ -1029,13 +1037,11 @@ static inline target_ulong scalar_observed_load(CPUX86State *env,
 }
 
 static inline void scalar_observed_store(CPUX86State *env, target_ulong addr,
-                                         target_ulong value, bool wide)
+                                         target_ulong value, bool wide,
+                                         MemOp flags)
 {
-    if (wide) {
-        cpu_stq_data_ra(env, addr, value, 0);
-    } else {
-        cpu_stl_data_ra(env, addr, value, 0);
-    }
+    cpu_st_flagged_mmuidx_ra(env, addr, value, wide ? MO_TEQ : MO_TEUL, flags,
+                             cpu_mmu_index(env, false), 0);
     if (cpu_loop_exit_requested(env_cpu(env))) {
         helper_x86_check_stop(env);
     }
@@ -1046,8 +1052,9 @@ static void scalar_observed_memory(CPUX86State *env, const X86ScalarInsn *op,
 {
     target_ulong addr = scalar_address(env, op, code64);
     unsigned width = scalar_memory_width(op);
+    const MemOp flags = scalar_segment_flags(op);
     if (op->op == SC_STORE) {
-        scalar_observed_store(env, addr, env->regs[op->dst], op->wide);
+        scalar_observed_store(env, addr, env->regs[op->dst], op->wide, flags);
     } else if (op->op == SC_ALU_LOAD || op->op == SC_ALU_STORE) {
         /* TCG captures the source of an RMW before the read. A register
          * destination, however, is read after the load hooks. Keep the
@@ -1056,9 +1063,9 @@ static void scalar_observed_memory(CPUX86State *env, const X86ScalarInsn *op,
         CCOp cc;
         if (op->op == SC_ALU_STORE) {
             rhs = env->regs[op->dst];
-            lhs = scalar_observed_load(env, addr, width);
+            lhs = scalar_observed_load(env, addr, width, flags);
         } else {
-            rhs = scalar_observed_load(env, addr, width);
+            rhs = scalar_observed_load(env, addr, width, flags);
             lhs = env->regs[op->dst];
         }
         target_ulong result = scalar_binary(op->arithmetic, op->wide,
@@ -1067,7 +1074,7 @@ static void scalar_observed_memory(CPUX86State *env, const X86ScalarInsn *op,
             result = (uint32_t)result;
         }
         if (op->op == SC_ALU_STORE) {
-            scalar_observed_store(env, addr, result, op->wide);
+            scalar_observed_store(env, addr, result, op->wide, flags);
         } else {
             env->regs[op->dst] = result;
         }
@@ -1075,7 +1082,7 @@ static void scalar_observed_memory(CPUX86State *env, const X86ScalarInsn *op,
         env->cc_dst = result;
         env->cc_op = cc;
     } else {
-        env->regs[op->dst] = scalar_observed_load(env, addr, width);
+        env->regs[op->dst] = scalar_observed_load(env, addr, width, flags);
     }
 }
 

@@ -1318,6 +1318,11 @@ typedef struct {
 #define MAX_GP_COUNTERS    (MSR_IA32_PERF_STATUS - MSR_P6_EVNTSEL0)
 
 #define TARGET_INSN_START_EXTRA_WORDS 1
+/* The extra restore word holds the CC operation to restore, within
+ * X86_INSN_CC_OP_MASK, and X86_INSN_STACK_OPERAND when the instruction's
+ * memory operand is addressed through SS. */
+#define X86_INSN_CC_OP_MASK 0x7f
+#define X86_INSN_STACK_OPERAND 0x80
 
 #define NB_OPMASK_REGS 8
 
@@ -2694,6 +2699,9 @@ bool x86_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                       MMUAccessType access_type, int mmu_idx,
                       bool probe, uintptr_t retaddr);
 void x86_cpu_set_a20(X86CPU *cpu, int a20_state);
+
+/* translate-all.c */
+bool x86_insn_stack_operand(CPUState *cpu, uintptr_t host_pc);
 
 static inline int x86_asidx_from_attrs(CPUState *cs, MemTxAttrs attrs)
 {

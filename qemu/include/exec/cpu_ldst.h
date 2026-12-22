@@ -143,6 +143,14 @@ void cpu_stl_mmuidx_ra(CPUArchState *env, abi_ptr addr, uint32_t val,
 void cpu_stq_mmuidx_ra(CPUArchState *env, abi_ptr addr, uint64_t val,
                        int mmu_idx, uintptr_t retaddr);
 
+/* Accesses whose memory operation carries flags beyond size and byte
+ * order, such as MO_STACK. */
+uint64_t cpu_ld_flagged_mmuidx_ra(CPUArchState *env, abi_ptr addr, MemOp op,
+                                  MemOp flags, int mmu_idx, uintptr_t ra);
+void cpu_st_flagged_mmuidx_ra(CPUArchState *env, abi_ptr addr, uint64_t val,
+                              MemOp op, MemOp flags, int mmu_idx,
+                              uintptr_t ra);
+
 
 uint32_t cpu_ldub_code(CPUArchState *env, abi_ptr addr);
 uint32_t cpu_lduw_code(CPUArchState *env, abi_ptr addr);

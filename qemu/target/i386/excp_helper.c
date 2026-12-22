@@ -36,6 +36,14 @@ void helper_raise_interrupt(CPUX86State *env, int intno, int next_eip_addend)
  * canonical; otherwise raise #GP at the branch, whose state the fault
  * restores. A run's exit address is exempt: callers often return to a
  * sentinel such as 0xdeadbeefdeadbeef to end emulation there. */
+/* A store through CS outside 64-bit mode: code segments are never
+ * writable, so the processor raises #GP(0) before the store. The fault
+ * restores the state the instruction started with. */
+void helper_code_segment_write(CPUX86State *env)
+{
+    raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+}
+
 void helper_check_branch_target(CPUX86State *env)
 {
     bool la57 = env->cr[4] & CR4_LA57_MASK;
@@ -372,6 +380,40 @@ static hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
     cpu_vmexit(env, SVM_EXIT_NPF, exit_info_1, env->retaddr);
 }
 
+/* Whether any byte of a size-byte access at addr lies outside the canonical
+ * form. The processor checks the whole access before paging, so the fill of
+ * a crossing access's first page reports the fault its last byte raises. */
+static bool x86_noncanonical_access(CPUX86State *env, vaddr addr, int size)
+{
+    const int shift = env->cr[4] & CR4_LA57_MASK ? 56 : 47;
+    const int64_t first = (int64_t)addr >> shift;
+    const int64_t last = (int64_t)(addr + (size > 1 ? size - 1 : 0)) >> shift;
+
+    return (first != 0 && first != -1) || (last != 0 && last != -1);
+}
+
+/*
+ * A data address outside the canonical form raises #SS(0) when the access
+ * goes through SS and #GP(0) otherwise; a fetch always raises #GP(0). Stack
+ * accesses, and the scalar path's accesses through RSP or RBP, carry MO_STACK
+ * in their memory operation. A translated instruction whose memory operand is
+ * addressed through SS records that in its restore data, which also covers
+ * the accesses helpers make on the operand.
+ */
+static int x86_canonical_exception(CPUState *cs, int is_write1)
+{
+    CPUX86State *env = cs->env_ptr;
+
+    if (is_write1 == MMU_INST_FETCH) {
+        return EXCP0D_GPF;
+    }
+    if ((cs->tlb_fill_memop & MO_STACK) ||
+        (env->retaddr && x86_insn_stack_operand(cs, env->retaddr))) {
+        return EXCP0C_STACK;
+    }
+    return EXCP0D_GPF;
+}
+
 /* return value:
  * -1 = cannot handle fault
  * 0  = nothing more to do
@@ -410,13 +452,10 @@ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
             /* Unicorn runs long mode on flat physical memory, but an
              * address outside the canonical form faults there too. A
              * fetch at the run's exit address stops the run instead. */
-            bool la57 = env->cr[4] & CR4_LA57_MASK;
-            int64_t sext = la57 ? (int64_t)addr >> 56 : (int64_t)addr >> 47;
-
-            if (sext != 0 && sext != -1 &&
+            if (x86_noncanonical_access(env, addr, size) &&
                 !(is_write1 == 2 && uc_addr_is_exit(env->uc, addr))) {
                 env->error_code = 0;
-                cs->exception_index = EXCP0D_GPF;
+                cs->exception_index = x86_canonical_exception(cs, is_write1);
                 return 1;
             }
         }
@@ -439,13 +478,11 @@ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
             bool la57 = env->cr[4] & CR4_LA57_MASK;
             uint64_t pml5e_addr, pml5e;
             uint64_t pml4e_addr, pml4e;
-            int32_t sext;
 
             /* test virtual address sign extension */
-            sext = la57 ? (int64_t)addr >> 56 : (int64_t)addr >> 47;
-            if (sext != 0 && sext != -1) {
+            if (x86_noncanonical_access(env, addr, size)) {
                 env->error_code = 0;
-                cs->exception_index = EXCP0D_GPF;
+                cs->exception_index = x86_canonical_exception(cs, is_write1);
                 return 1;
             }
 

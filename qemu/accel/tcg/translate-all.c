@@ -310,6 +310,24 @@ static int tb_search_insn(const TranslationBlock *tb, uintptr_t searched_pc,
 }
 
 #ifdef TARGET_I386
+/* Whether the instruction at host_pc addresses its memory operand through
+ * SS, as its restore data records. Restores no state. */
+bool x86_insn_stack_operand(CPUState *cpu, uintptr_t host_pc)
+{
+    TranslationBlock *tb = tcg_tb_lookup(cpu->uc->tcg_ctx, host_pc);
+    target_ulong data[TARGET_INSN_START_WORDS];
+
+    if (!tb) {
+        return false;
+    }
+    data[0] = tb->pc;
+    for (int i = 1; i < TARGET_INSN_START_WORDS; i++) {
+        data[i] = 0;
+    }
+    return tb_search_insn(tb, host_pc, data) >= 0 &&
+           (data[1] & X86_INSN_STACK_OPERAND);
+}
+
 void x86_refund_redirect(CPUState *cpu, uintptr_t host_pc)
 {
     TranslationBlock *tb = tcg_tb_lookup(cpu->uc->tcg_ctx, host_pc);

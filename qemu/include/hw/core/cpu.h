@@ -304,6 +304,10 @@ struct CPUState {
      * we store some rarely used information in the CPU context.
      */
     uintptr_t mem_io_pc;
+    /* The memory operation whose TLB fill is in progress: the load and store
+     * slow paths set it from their operation index, and paths that fill
+     * without one clear it. */
+    uint32_t tlb_fill_memop;
 
     /* Used for events with 'vcpu' and *without* the 'disabled' properties */
     DECLARE_BITMAP(trace_dstate_delayed, CPU_TRACE_DSTATE_MAX_EVENTS);

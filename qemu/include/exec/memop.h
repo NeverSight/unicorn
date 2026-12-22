@@ -77,6 +77,14 @@ typedef enum MemOp {
     MO_ALIGN_32 = 5 << MO_ASHIFT,
     MO_ALIGN_64 = 6 << MO_ASHIFT,
 
+    /*
+     * MO_STACK marks an access through the stack segment. The inline fast
+     * path ignores it; the slow path hands it to the target's TLB fill,
+     * where x86 raises #SS instead of #GP for such an address outside the
+     * canonical form.
+     */
+    MO_STACK = 1 << 7,
+
     /* Combinations of the above, for ease of use.  */
     MO_UB    = MO_8,
     MO_UW    = MO_16,

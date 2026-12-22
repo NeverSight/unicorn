@@ -590,27 +590,45 @@ static int exception_has_error_code(int intno)
 #define SEG_ADDL(ssp, sp, sp_mask) ((uint32_t)((ssp) + (sp & (sp_mask))))
 
 /* XXX: add a is_user flag to have proper security support */
+/* Stack accesses mark themselves with MO_STACK: a stack address outside
+ * the canonical form raises #SS(0), not #GP(0). */
+static inline void stack_store(CPUX86State *env, target_ulong addr,
+                               uint64_t val, MemOp op, uintptr_t ra)
+{
+    cpu_st_flagged_mmuidx_ra(env, addr, val, op, MO_STACK,
+                             cpu_mmu_index_kernel(env), ra);
+}
+
+static inline uint64_t stack_load(CPUX86State *env, target_ulong addr,
+                                  MemOp op, uintptr_t ra)
+{
+    return cpu_ld_flagged_mmuidx_ra(env, addr, op, MO_STACK,
+                                    cpu_mmu_index_kernel(env), ra);
+}
+
 #define PUSHW_RA(ssp, sp, sp_mask, val, ra)                      \
     {                                                            \
         sp -= 2;                                                 \
-        cpu_stw_kernel_ra(env, (ssp) + (sp & (sp_mask)), (val), ra); \
+        stack_store(env, (ssp) + (sp & (sp_mask)), (val), MO_TEUW, ra); \
     }
 
 #define PUSHL_RA(ssp, sp, sp_mask, val, ra)                             \
     {                                                                   \
         sp -= 4;                                                        \
-        cpu_stl_kernel_ra(env, SEG_ADDL(ssp, sp, sp_mask), (uint32_t)(val), ra); \
+        stack_store(env, SEG_ADDL(ssp, sp, sp_mask), (uint32_t)(val),   \
+                    MO_TEUL, ra);                                       \
     }
 
 #define POPW_RA(ssp, sp, sp_mask, val, ra)                       \
     {                                                            \
-        val = cpu_lduw_kernel_ra(env, (ssp) + (sp & (sp_mask)), ra); \
+        val = stack_load(env, (ssp) + (sp & (sp_mask)), MO_TEUW, ra); \
         sp += 2;                                                 \
     }
 
 #define POPL_RA(ssp, sp, sp_mask, val, ra)                              \
     {                                                                   \
-        val = (uint32_t)cpu_ldl_kernel_ra(env, SEG_ADDL(ssp, sp, sp_mask), ra); \
+        val = (uint32_t)stack_load(env, SEG_ADDL(ssp, sp, sp_mask),     \
+                                   MO_TEUL, ra);                        \
         sp += 4;                                                        \
     }
 
@@ -813,16 +831,16 @@ static void do_interrupt_protected(CPUX86State *env, int intno, int is_int,
 
 #ifdef TARGET_X86_64
 
-#define PUSHQ_RA(sp, val, ra)                   \
-    {                                           \
-        sp -= 8;                                \
-        cpu_stq_kernel_ra(env, sp, (val), ra);  \
+#define PUSHQ_RA(sp, val, ra)                       \
+    {                                               \
+        sp -= 8;                                    \
+        stack_store(env, sp, (val), MO_TEQ, ra);    \
     }
 
-#define POPQ_RA(sp, val, ra)                    \
-    {                                           \
-        val = cpu_ldq_kernel_ra(env, sp, ra);   \
-        sp += 8;                                \
+#define POPQ_RA(sp, val, ra)                        \
+    {                                               \
+        val = stack_load(env, sp, MO_TEQ, ra);      \
+        sp += 8;                                    \
     }
 
 #define PUSHQ(sp, val) PUSHQ_RA(sp, val, 0)

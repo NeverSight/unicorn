@@ -1322,6 +1322,7 @@ void *probe_access(CPUArchState *env, target_ulong addr, int size,
     g_assert(-(addr | TARGET_PAGE_MASK) >= size);
 #endif
 
+    env_cpu(env)->tlb_fill_memop = 0;
     switch (access_type) {
     case MMU_DATA_LOAD:
         elt_ofs = offsetof(CPUTLBEntry, addr_read);
@@ -1493,6 +1494,7 @@ static void *atomic_mmu_lookup(CPUArchState *env, target_ulong addr,
     int s_bits = mop & MO_SIZE;
     void *hostaddr;
 
+    env_cpu(env)->tlb_fill_memop = mop;
     /* Adjust the given return address.  */
     retaddr -= GETPC_ADJ;
 
@@ -1715,6 +1717,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
     bool read_hook_called = state.called;
     bool hooked_ram;
 
+    env_cpu(env)->tlb_fill_memop = get_memop(oi);
     /* Handle CPU specific unaligned behaviour */
     if (addr & ((1 << a_bits) - 1)) {
         cpu_unaligned_access(env_cpu(env), addr, access_type,
@@ -2231,6 +2234,31 @@ uint64_t cpu_ldq_mmuidx_ra(CPUArchState *env, abi_ptr addr,
                            ? helper_le_ldq_mmu : helper_be_ldq_mmu);
 }
 
+/* A zero-extending load of size op, MO_UB, MO_TEUW, MO_TEUL or MO_TEQ,
+ * whose memory operation also carries flags such as MO_STACK, which only
+ * the slow path reads. */
+uint64_t cpu_ld_flagged_mmuidx_ra(CPUArchState *env, abi_ptr addr, MemOp op,
+                                  MemOp flags, int mmu_idx, uintptr_t ra)
+{
+    const TCGMemOpIdx oi = make_memop_idx(op | flags, mmu_idx);
+
+    switch (op) {
+    case MO_UB:
+        return full_ldub_mmu(env, addr, oi, ra);
+    case MO_TEUW:
+        return MO_TE == MO_LE ? full_le_lduw_mmu(env, addr, oi, ra)
+                              : full_be_lduw_mmu(env, addr, oi, ra);
+    case MO_TEUL:
+        return MO_TE == MO_LE ? full_le_ldul_mmu(env, addr, oi, ra)
+                              : full_be_ldul_mmu(env, addr, oi, ra);
+    case MO_TEQ:
+        return MO_TE == MO_LE ? helper_le_ldq_mmu(env, addr, oi, ra)
+                              : helper_be_ldq_mmu(env, addr, oi, ra);
+    default:
+        g_assert_not_reached();
+    }
+}
+
 uint32_t cpu_ldub_data_ra(CPUArchState *env, target_ulong ptr,
                           uintptr_t retaddr)
 {
@@ -2498,6 +2526,7 @@ static bool x86_store_preflight(CPUArchState *env, target_ulong addr,
     bool synced = false;
     size_t consumed = 0;
 
+    env_cpu(env)->tlb_fill_memop = 0;
     while (consumed < size) {
         const target_ulong part_addr = addr + consumed;
         const size_t page_left =
@@ -2562,6 +2591,7 @@ static void store_helper_slow(CPUArchState *env, target_ulong addr,
     bool synced = state.synced;
     bool write_hook_called = state.called;
 
+    env_cpu(env)->tlb_fill_memop = get_memop(oi);
     /* Handle CPU specific unaligned behaviour */
     if (addr & ((1 << a_bits) - 1)) {
         cpu_unaligned_access(env_cpu(env), addr, MMU_DATA_STORE, mmu_idx,
@@ -2942,11 +2972,11 @@ void helper_be_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
 
 static inline void
 cpu_store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
-                 int mmu_idx, uintptr_t retaddr, MemOp op) // qq
+                 int mmu_idx, uintptr_t retaddr, MemOp op, MemOp flags)
 {
     TCGMemOpIdx oi;
 
-    oi = make_memop_idx(op, mmu_idx);
+    oi = make_memop_idx(op | flags, mmu_idx);
     store_helper(env, addr, val, oi, retaddr, op);
 #ifdef TARGET_I386
     /* A failed load leaves the helper at once, but a failed store returns
@@ -2963,25 +2993,34 @@ cpu_store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
 void cpu_stb_mmuidx_ra(CPUArchState *env, target_ulong addr, uint32_t val,
                        int mmu_idx, uintptr_t retaddr)
 {
-    cpu_store_helper(env, addr, val, mmu_idx, retaddr, MO_UB);
+    cpu_store_helper(env, addr, val, mmu_idx, retaddr, MO_UB, 0);
 }
 
 void cpu_stw_mmuidx_ra(CPUArchState *env, target_ulong addr, uint32_t val,
                        int mmu_idx, uintptr_t retaddr)
 {
-    cpu_store_helper(env, addr, val, mmu_idx, retaddr, MO_TEUW);
+    cpu_store_helper(env, addr, val, mmu_idx, retaddr, MO_TEUW, 0);
 }
 
 void cpu_stl_mmuidx_ra(CPUArchState *env, target_ulong addr, uint32_t val,
                        int mmu_idx, uintptr_t retaddr)
 {
-    cpu_store_helper(env, addr, val, mmu_idx, retaddr, MO_TEUL);
+    cpu_store_helper(env, addr, val, mmu_idx, retaddr, MO_TEUL, 0);
 }
 
 void cpu_stq_mmuidx_ra(CPUArchState *env, target_ulong addr, uint64_t val,
                        int mmu_idx, uintptr_t retaddr)
 {
-    cpu_store_helper(env, addr, val, mmu_idx, retaddr, MO_TEQ);
+    cpu_store_helper(env, addr, val, mmu_idx, retaddr, MO_TEQ, 0);
+}
+
+/* A store of size and byte order op whose memory operation also carries
+ * flags such as MO_STACK, which only the slow path reads. */
+void cpu_st_flagged_mmuidx_ra(CPUArchState *env, target_ulong addr,
+                              uint64_t val, MemOp op, MemOp flags,
+                              int mmu_idx, uintptr_t retaddr)
+{
+    cpu_store_helper(env, addr, val, mmu_idx, retaddr, op, flags);
 }
 
 void cpu_stb_data_ra(CPUArchState *env, target_ulong ptr,
