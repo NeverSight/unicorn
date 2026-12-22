@@ -1344,6 +1344,11 @@ void helper_fbld_ST0(CPUX86State *env, target_ulong ptr)
     unsigned int v;
     int i;
 
+    /* The digits are read from the top, but a fault is on the first byte
+     * that is not there, as on the processor. */
+    if (!x86_probe_read(env, ptr, 10, GETPC())) {
+        cpu_loop_exit_restore(env_cpu(env), GETPC());
+    }
     val = 0;
     for (i = 8; i >= 0; i--) {
         v = cpu_ldub_data_ra(env, ptr + i, GETPC());
@@ -1364,6 +1369,17 @@ void helper_fbld_ST0(CPUX86State *env, target_ulong ptr)
  * masked, stores the packed BCD indefinite, which has the bytes of the
  * floating-point QNaN indefinite.
  */
+/* FBSTP writes nothing when its operand faults. As the E-cores do, it
+ * checks the sign and top digits at ptr + 8 first; the P-cores write the
+ * low eight bytes first. */
+static void fbst_check(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+{
+    if (!x86_probe_write(env, ptr + 8, 2, ra) ||
+        !x86_probe_write(env, ptr, 8, ra)) {
+        cpu_loop_exit_restore(env_cpu(env), ra);
+    }
+}
+
 void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
 {
     int v;
@@ -1373,6 +1389,7 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
 
     if (x87_empty(env, 0)) {
         if (x87_stack_fault(env, false)) {
+            fbst_check(env, ptr, GETPC());
             helper_fstt(env, x87_indefinite(env), ptr, GETPC());
         }
         return;
@@ -1385,6 +1402,7 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
         set_float_exception_flags(float_flag_invalid, &env->fp_status);
         x87_end(env, false, false);
         if (env->fpuc & FPUC_IM) {
+            fbst_check(env, ptr, GETPC());
             helper_fstt(env, x87_indefinite(env), ptr, GETPC());
         }
         return;
@@ -1392,6 +1410,7 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
     rounded_up =
         x87_rounded_up(env, ST0, int64_to_floatx80(val, &env->fp_status));
     negative = floatx80_is_neg(ST0);
+    fbst_check(env, ptr, GETPC());
     mem_ref = ptr;
     mem_end = mem_ref + 9;
     cpu_stb_data_ra(env, mem_end, negative ? 0x80 : 0x00, GETPC());
@@ -2333,21 +2352,27 @@ typedef bool X86AreaProbe(CPUArchState *env, abi_ptr ptr, size_t size,
  * byte and FXSAVE and FXRSTOR the last, as the processor does.
  */
 static void check_state_area(CPUX86State *env, target_ulong ptr, size_t size,
-                             bool write, bool last_first, uintptr_t ra)
+                             size_t first_size, bool write, bool last_first,
+                             uintptr_t ra)
 {
     X86AreaProbe *probe = write ? x86_probe_write : x86_probe_read;
     target_ulong last = ptr + size - 1;
 
-    if (!probe(env, last_first ? last : ptr, 1, ra) ||
-        !probe(env, last_first ? ptr : last, 1, ra) ||
-        !probe(env, ptr, size, ra)) {
+    if (last_first ? !probe(env, last, 1, ra) ||
+                         !probe(env, ptr, first_size, ra)
+                   : !probe(env, ptr, first_size, ra) ||
+                         !probe(env, last, 1, ra)) {
+        cpu_loop_exit_restore(env_cpu(env), ra);
+    }
+    if (!probe(env, ptr, size, ra)) {
         cpu_loop_exit_restore(env_cpu(env), ra);
     }
 }
 
 void helper_fstenv(CPUX86State *env, target_ulong ptr, int data32)
 {
-    check_state_area(env, ptr, 14 << data32, true, false, GETPC());
+    check_state_area(env, ptr, 14 << data32, 2 << data32, true, false,
+                     GETPC());
     do_fstenv(env, ptr, data32, GETPC());
 }
 
@@ -2415,7 +2440,8 @@ static void do_fldenv(CPUX86State *env, target_ulong ptr, int data32,
 
 void helper_fldenv(CPUX86State *env, target_ulong ptr, int data32)
 {
-    check_state_area(env, ptr, 14 << data32, false, false, GETPC());
+    check_state_area(env, ptr, 14 << data32, 2 << data32, false, false,
+                     GETPC());
     do_fldenv(env, ptr, data32, GETPC());
 }
 
@@ -2424,7 +2450,8 @@ void helper_fsave(CPUX86State *env, target_ulong ptr, int data32)
     floatx80 tmp;
     int i;
 
-    check_state_area(env, ptr, (14 << data32) + 80, true, false, GETPC());
+    check_state_area(env, ptr, (14 << data32) + 80, 2 << data32, true, false,
+                     GETPC());
     do_fstenv(env, ptr, data32, GETPC());
 
     ptr += (14 << data32);
@@ -2444,7 +2471,8 @@ void helper_frstor(CPUX86State *env, target_ulong ptr, int data32)
     int i;
 
     /* Everything is read before anything is loaded. */
-    check_state_area(env, ptr, (14 << data32) + 80, false, false, GETPC());
+    check_state_area(env, ptr, (14 << data32) + 80, 2 << data32, false,
+                     false, GETPC());
     read_x87_environment(env, ptr, data32, &image, GETPC());
     for (i = 0; i < 8; i++) {
         regs[i] = helper_fldt(env, ptr + (14 << data32) + 10 * i, GETPC());
@@ -2650,7 +2678,7 @@ void helper_fxsave(CPUX86State *env, target_ulong ptr)
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
     /* All 512 bytes, though the last 48 are not written. */
-    check_state_area(env, ptr, 512, true, true, ra);
+    check_state_area(env, ptr, 512, 1, true, true, ra);
 
     do_xsave_fpu(env, ptr, ra);
 
@@ -3113,7 +3141,7 @@ void helper_fxrstor(CPUX86State *env, target_ulong ptr)
     }
     /* A fault on any of the 512 bytes, the 48 unread ones at the end
      * included, comes before the MXCSR check and leaves the state alone. */
-    check_state_area(env, ptr, 512, false, true, ra);
+    check_state_area(env, ptr, 512, 1, false, true, ra);
 
     restore_mxcsr = env->cr[4] & CR4_OSFXSR_MASK;
     if (restore_mxcsr) {

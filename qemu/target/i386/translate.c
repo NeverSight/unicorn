@@ -3093,14 +3093,14 @@ static void gen_popa(DisasContext *s)
     int i;
 
     for (i = 0; i < 8; i++) {
-        /* ESP is not reloaded */
-        if (7 - i == R_ESP) {
-            continue;
-        }
         tcg_gen_addi_tl(tcg_ctx, s->A0, tcg_ctx->cpu_regs[R_ESP], i * size);
         gen_lea_v_seg(s, s_ot, s->A0, R_SS, -1);
         gen_op_ld_v(s, d_ot | MO_STACK, s->T0, s->A0);
-        gen_op_mov_reg_v(s, d_ot, 7 - i, s->T0);
+        /* ESP's slot is read, as the processor's fault address shows, but
+         * ESP is not reloaded. */
+        if (7 - i != R_ESP) {
+            gen_op_mov_reg_v(s, d_ot, 7 - i, s->T0);
+        }
     }
 
     gen_stack_update(s, 8 * size);

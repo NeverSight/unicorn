@@ -371,6 +371,22 @@ static void FaultAddresses(void)
          UC_ERR_WRITE_UNMAPPED},
         {"fnsave, high page unmapped", {0xdd, 0x33}, 2, -7, 107,
          UC_ERR_WRITE_UNMAPPED},
+        /* The first field is checked first: a doubleword in the 32-bit
+         * format, a word in the 16-bit one. */
+        {"fnstenv, first field split", {0xd9, 0x33}, 2, -3, 3,
+         UC_ERR_WRITE_UNMAPPED},
+        {"fnstenv, first field mapped", {0xd9, 0x33}, 2, -4, 27,
+         UC_ERR_WRITE_UNMAPPED},
+        {"o16 fnsave, first field split", {0x66, 0xdd, 0x33}, 3, -1, 1,
+         UC_ERR_WRITE_UNMAPPED},
+        {"o16 frstor, first field mapped", {0x66, 0xdd, 0x23}, 3, -2, 93,
+         UC_ERR_READ_UNMAPPED},
+        /* FBLD faults on the first byte that is missing; FBSTP checks its
+         * top two bytes first, as the E-cores do. */
+        {"fbld, high page unmapped", {0xdf, 0x23}, 2, -2, 2,
+         UC_ERR_READ_UNMAPPED},
+        {"fbstp, high page unmapped", {0xdf, 0x33}, 2, -2, 8,
+         UC_ERR_WRITE_UNMAPPED},
         {"fldenv, high page unmapped", {0xd9, 0x23}, 2, -20, 27,
          UC_ERR_READ_UNMAPPED},
         {"frstor, all unmapped", {0xdd, 0x23}, 2, 4, 0,
@@ -396,6 +412,61 @@ static void FaultAddresses(void)
     TEST_CASE(NULL);
 }
 
+/* POPA reads the slot of the ESP it discards; a VEX masked store checks
+ * the first byte of its first active element and then the last byte of its
+ * last one. */
+static void OtherFaultAddresses(void)
+{
+    static const uint8_t Popa[] = {0x61};
+    /* vmaskmovps [rbx], ymm2, ymm1 */
+    static const uint8_t MaskedStore[] = {0xc4, 0xe2, 0x6d, 0x2e, 0x0b};
+    uint8_t Mask[32] = {0};
+    uint32_t Esp = Data + 0x1000 - 12;
+    uint64_t Area;
+    uc_engine *UC = NULL;
+    Machine M;
+    uint64_t Fault = 0;
+    uc_hook Hook;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &UC));
+    OK(uc_mem_map(UC, Code, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(UC, Data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(UC, Code, Popa, sizeof(Popa)));
+    OK(uc_reg_write(UC, UC_X86_REG_ESP, &Esp));
+    OK(uc_hook_add(UC, &Hook, UC_HOOK_MEM_READ_UNMAPPED, record_fault, &Fault,
+                   1, 0));
+    uc_assert_err(UC_ERR_READ_UNMAPPED,
+                  uc_emu_start(UC, Code, Code + sizeof(Popa), 0, 0));
+    TEST_CHECK(Fault == Data + 0x1000);
+    TEST_MSG("popa fault at %llx", (unsigned long long)Fault);
+    OK(uc_close(UC));
+
+    /* Active elements 0, 3 and 6 of a store at the page end minus 16: the
+     * last byte of element 6 is reported, 11 bytes into the next page. */
+    open_machine(&M, MaskedStore, sizeof(MaskedStore));
+    Mask[3] = Mask[15] = Mask[27] = 0x80;
+    OK(uc_reg_write(M.UC, UC_X86_REG_YMM2, Mask));
+    Area = Data + 0x1000 - 16;
+    uc_assert_err(UC_ERR_WRITE_UNMAPPED,
+                  run_machine(&M, MaskedStore, sizeof(MaskedStore), Area, 0));
+    TEST_CHECK(M.Fault == Data + 0x1000 + 11);
+    TEST_MSG("masked store fault at +%d", (int)(M.Fault - Area));
+    OK(uc_close(M.UC));
+
+    /* With every active element on the missing page, the first one's first
+     * byte is reported. */
+    open_machine(&M, MaskedStore, sizeof(MaskedStore));
+    memset(Mask, 0, sizeof(Mask));
+    Mask[11] = Mask[23] = 0x80;
+    OK(uc_reg_write(M.UC, UC_X86_REG_YMM2, Mask));
+    Area = Data + 0x1000 - 4;
+    uc_assert_err(UC_ERR_WRITE_UNMAPPED,
+                  run_machine(&M, MaskedStore, sizeof(MaskedStore), Area, 0));
+    TEST_CHECK(M.Fault == Data + 0x1000 + 4);
+    TEST_MSG("masked store fault at +%d", (int)(M.Fault - Area));
+    OK(uc_close(M.UC));
+}
+
 TEST_LIST = {{"SaveAreasWriteNothing", SaveAreasWriteNothing},
              {"PushaOrder", PushaOrder},
              {"RestoresLoadNothing", RestoresLoadNothing},
@@ -405,4 +476,5 @@ TEST_LIST = {{"SaveAreasWriteNothing", SaveAreasWriteNothing},
              {"XrstorLoadsNothing", XrstorLoadsNothing},
              {"XrstorMxcsrAndHeader", XrstorMxcsrAndHeader},
              {"FaultAddresses", FaultAddresses},
+             {"OtherFaultAddresses", OtherFaultAddresses},
              {NULL, NULL}};

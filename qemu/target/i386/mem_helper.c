@@ -4949,7 +4949,26 @@ void helper_vmaskmov_store(CPUX86State *env, target_ulong address,
     const unsigned int size = (desc >> 8) & 0xf;
     const unsigned int count = (desc >> 12) & 0xf;
     const uintptr_t ra = GETPC();
+    int first = -1, last = -1;
 
+    /* The processor checks the first byte of the first active element,
+     * then the last byte of the last one, and reports the first of those
+     * that faults. */
+    for (unsigned int i = 0; i < count; i++) {
+        if (size == 8 ? (int64_t)mask->ZMM_Q(i) < 0
+                      : (int32_t)mask->ZMM_L(i) < 0) {
+            if (first < 0) {
+                first = i;
+            }
+            last = i;
+        }
+    }
+    if (first >= 0 &&
+        (!x86_probe_write(env, address + first * size, 1, ra) ||
+         !x86_probe_write(env, address + last * size + size - 1, 1, ra))) {
+        env->eip = fault_eip;
+        cpu_loop_exit(env_cpu(env));
+    }
     for (unsigned int pass = 0; pass < 2; pass++) {
         for (unsigned int i = 0; i < count; i++) {
             const bool active = size == 8 ? (int64_t)mask->ZMM_Q(i) < 0
