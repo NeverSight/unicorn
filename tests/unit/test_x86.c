@@ -9113,7 +9113,7 @@ static void test_x86_evex_feature_and_xstate_gates(void)
             const char *name;
         } cases[] = {
             {{0x62, 0xf2, 0x6d, 0x48, 0xdc, 0xcb}, 6,
-             {UC_ERR_INSN_INVALID, UC_ERR_INSN_INVALID}, "VAES"},
+             {UC_ERR_OK, UC_ERR_INSN_INVALID}, "VAES"},
             {{0x62, 0xf2, 0x6d, 0x48, 0xcf, 0xcb}, 6,
              {UC_ERR_OK, UC_ERR_INSN_INVALID}, "GFNI"},
             {{0x62, 0xf3, 0x6d, 0x48, 0x44, 0xcb, 0x00}, 7,

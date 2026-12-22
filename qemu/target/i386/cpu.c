@@ -662,13 +662,14 @@ static CPUCacheInfo legacy_l3_cache = {
            * emulated.  CPUID_7_0_EBX_HLE and CPUID_7_0_EBX_RTM are also
            * unavailable. */
 #define TCG_7_0_ECX_FEATURES (CPUID_7_0_ECX_PKU | CPUID_7_0_ECX_GFNI | \
+          CPUID_7_0_ECX_VAES | \
           CPUID_7_0_ECX_VPCLMULQDQ | CPUID_7_0_ECX_RDPID | \
           CPUID_7_0_ECX_MOVDIRI | CPUID_7_0_ECX_MOVDIR64B | \
           TCG_ENQCMD_FEATURES | \
           /* CPUID_7_0_ECX_OSPKE is dynamic */ \
           CPUID_7_0_ECX_LA57)
-          /* VBMI, VBMI2, VAES, VNNI, BITALG and VPOPCNTDQ stay hidden until
-           * every form is emulated. */
+          /* VBMI, VBMI2, VNNI, BITALG and VPOPCNTDQ stay hidden until every
+           * form is emulated. */
 #define TCG_7_0_EDX_FEATURES \
     (CPUID_7_0_EDX_AVX512_4VNNIW | CPUID_7_0_EDX_AVX512_4FMAPS | \
      CPUID_7_0_EDX_AMX_BF16 | CPUID_7_0_EDX_AMX_TILE | \
