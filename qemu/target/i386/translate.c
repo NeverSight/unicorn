@@ -3481,16 +3481,39 @@ static inline void gen_stq_env_A0(DisasContext *s, int offset)
     tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
 }
 
-static inline void gen_ldo_env_A0(DisasContext *s, int offset)
+/*
+ * Read every 8-byte part of an unaligned 16- or 32-byte operand before
+ * writing any of the register: when a later part faults on the next page,
+ * the register keeps its value, as on the processor.
+ */
+static void gen_ld_parts_env_A0(DisasContext *s, int offset, int parts)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_index = s->mem_index;
+    TCGv_i64 value[4];
+    int q;
 
-    tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->A0, mem_index, MO_LEQ);
-    tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(0)));
-    tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, 8);
-    tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
-    tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(1)));
+    value[0] = s->tmp1_i64;
+    for (q = 1; q < parts; q++) {
+        value[q] = tcg_temp_new_i64(tcg_ctx);
+    }
+    tcg_gen_qemu_ld_i64(tcg_ctx, value[0], s->A0, mem_index, MO_LEQ);
+    for (q = 1; q < parts; q++) {
+        tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, q * 8);
+        tcg_gen_qemu_ld_i64(tcg_ctx, value[q], s->tmp0, mem_index, MO_LEQ);
+    }
+    for (q = 0; q < parts; q++) {
+        tcg_gen_st_i64(tcg_ctx, value[q], tcg_ctx->cpu_env,
+                       offset + offsetof(ZMMReg, ZMM_Q(q)));
+    }
+    for (q = 1; q < parts; q++) {
+        tcg_temp_free_i64(tcg_ctx, value[q]);
+    }
+}
+
+static inline void gen_ldo_env_A0(DisasContext *s, int offset)
+{
+    gen_ld_parts_env_A0(s, offset, 2);
 }
 
 static inline void gen_ldo_env_A0_aligned(DisasContext *s, int offset)
@@ -3590,16 +3613,7 @@ static inline void gen_mmx_set_x87_exp(DisasContext *s, int reg)
 
 static inline void gen_ldy_env_A0(DisasContext *s, int offset)
 {
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    int mem_index = s->mem_index;
-
-    gen_ldo_env_A0(s, offset);
-    tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, 16);
-    tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
-    tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(2)));
-    tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->A0, 24);
-    tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->tmp0, mem_index, MO_LEQ);
-    tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(3)));
+    gen_ld_parts_env_A0(s, offset, 4);
 }
 
 static inline void gen_ldy_env_A0_aligned(DisasContext *s, int offset)
@@ -22333,19 +22347,23 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     }
                 } else {
                     gen_lea_modrm(env, s, modrm);
+                    /* Both bounds are read before either is written, so a
+                     * fault on the upper one leaves the register alone. */
                     if (CODE64(s)) {
-                        tcg_gen_qemu_ld_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg], s->A0,
+                        tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->A0,
                                             s->mem_index, MO_LEQ);
                         tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 8);
                         tcg_gen_qemu_ld_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg], s->A0,
                                             s->mem_index, MO_LEQ);
                     } else {
-                        tcg_gen_qemu_ld_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg], s->A0,
+                        tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->A0,
                                             s->mem_index, MO_LEUL);
                         tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 4);
                         tcg_gen_qemu_ld_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg], s->A0,
                                             s->mem_index, MO_LEUL);
                     }
+                    tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg],
+                                    s->tmp1_i64);
                     /* bnd registers are now in-use */
                     gen_set_hflag(s, HF_MPX_IU_MASK);
                 }
