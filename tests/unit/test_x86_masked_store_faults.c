@@ -1,0 +1,80 @@
+/* Original masked store fault regression, NeverD contributors, 2026-12-21.
+ * Licensed under the same terms as the Unicorn unit tests. */
+#include "unicorn_test.h"
+#include <string.h>
+
+/* VMASKMOVPS and VPMASKMOVD stores check every active element before they
+ * write any: as both core types of an Intel Core i9-13900H show, a fault
+ * on a later element leaves memory as it was. Elements whose mask sign bit
+ * is clear are never accessed, so they cannot fault. */
+static const uint64_t Code = 0x1000, Data = 0x10000;
+
+static uc_err store(const uint8_t *Bytes, size_t Size, uint64_t Rbx,
+                    const uint32_t Mask[8], uint8_t Page[0x1000])
+{
+    uint32_t Source[8];
+    uc_engine *UC = NULL;
+    uc_err Err;
+
+    for (int I = 0; I < 8; I++) {
+        Source[I] = 0x11223300u + (uint32_t)I;
+    }
+    memset(Page, 0xa5, 0x1000);
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
+    OK(uc_mem_map(UC, Code, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(UC, Data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(UC, Code, Bytes, Size));
+    OK(uc_mem_write(UC, Data, Page, 0x1000));
+    OK(uc_reg_write(UC, UC_X86_REG_RBX, &Rbx));
+    OK(uc_reg_write(UC, UC_X86_REG_YMM0, Source));
+    OK(uc_reg_write(UC, UC_X86_REG_YMM2, Mask));
+    Err = uc_emu_start(UC, Code, Code + Size, 0, 0);
+    OK(uc_mem_read(UC, Data, Page, 0x1000));
+    OK(uc_close(UC));
+    return Err;
+}
+
+static void FaultWritesNothing(void)
+{
+    /* vmaskmovps [rbx], ymm2, ymm0 with elements 0-3 mapped, 4-7 not */
+    static const uint8_t Bytes[] = {0xc4, 0xe2, 0x6d, 0x2e, 0x03};
+    static const uint32_t Mask[8] = {0x80000000, 0, 0xffffffff, 0x80000000,
+                                     0, 0x80000000, 0, 0};
+    uint8_t Page[0x1000], Fill[0x1000];
+
+    memset(Fill, 0xa5, sizeof(Fill));
+    uc_assert_err(UC_ERR_WRITE_UNMAPPED,
+                  store(Bytes, sizeof(Bytes), Data + 0x1000 - 16, Mask, Page));
+    TEST_CHECK(memcmp(Page, Fill, sizeof(Page)) == 0);
+}
+
+static void MaskedOffElementsDoNotFault(void)
+{
+    static const uint8_t Bytes[] = {0xc4, 0xe2, 0x6d, 0x2e, 0x03};
+    static const uint32_t Mask[8] = {0x80000000, 0, 0xffffffff, 0x80000000};
+    uint8_t Page[0x1000];
+    uint32_t Stored[4];
+
+    OK(store(Bytes, sizeof(Bytes), Data + 0x1000 - 16, Mask, Page));
+    memcpy(Stored, Page + 0x1000 - 16, sizeof(Stored));
+    TEST_CHECK(Stored[0] == 0x11223300 && Stored[1] == 0xa5a5a5a5 &&
+               Stored[2] == 0x11223302 && Stored[3] == 0x11223303);
+}
+
+static void IntegerFormFaultWritesNothing(void)
+{
+    /* vpmaskmovd [rbx], xmm2, xmm0 with elements 0-1 mapped, 2-3 not */
+    static const uint8_t Bytes[] = {0xc4, 0xe2, 0x69, 0x8e, 0x03};
+    static const uint32_t Mask[8] = {0xffffffff, 0xffffffff, 0, 0x80000000};
+    uint8_t Page[0x1000], Fill[0x1000];
+
+    memset(Fill, 0xa5, sizeof(Fill));
+    uc_assert_err(UC_ERR_WRITE_UNMAPPED,
+                  store(Bytes, sizeof(Bytes), Data + 0x1000 - 8, Mask, Page));
+    TEST_CHECK(memcmp(Page, Fill, sizeof(Page)) == 0);
+}
+
+TEST_LIST = {{"FaultWritesNothing", FaultWritesNothing},
+             {"MaskedOffElementsDoNotFault", MaskedOffElementsDoNotFault},
+             {"IntegerFormFaultWritesNothing", IntegerFormFaultWritesNothing},
+             {NULL, NULL}};

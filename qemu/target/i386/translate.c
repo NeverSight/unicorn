@@ -4438,6 +4438,15 @@ static bool gen_vmaskmov(CPUX86State *env, DisasContext *s, int sub,
     n = vl / esz;
 
     gen_lea_modrm(env, s, modrm);
+    if (is_store) {
+        gen_check_code_write(s);
+        gen_helper_vmaskmov_store(
+            tcg_ctx, tcg_ctx->cpu_env, s->A0,
+            tcg_const_i32(tcg_ctx, reg | (VEX_V(s) << 4) | (esz << 8) |
+                                       (n << 12)),
+            tcg_const_tl(tcg_ctx, s->pc_start - s->cs_base));
+        return true;
+    }
     base_addr = tcg_temp_local_new(tcg_ctx);
     tcg_gen_mov_tl(tcg_ctx, base_addr, s->A0);
     for (int i = 0; i < n; i++) {
