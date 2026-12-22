@@ -318,6 +318,26 @@ static inline void x87_undo_settle(CPUX86State *env, const X87Undo *u)
     }                                                                        \
     static void x87_##name(CPUX86State *env)
 
+/* The rare part of x87_arith: exceptions, denormal operands and results
+ * moved into range. It stays out of line so that every arithmetic helper's
+ * common path stays small. */
+static QEMU_NOINLINE void x87_arith_slow(CPUX86State *env,
+                                         floatx80 (*op)(floatx80, floatx80,
+                                                        float_status *),
+                                         floatx80 a, floatx80 b,
+                                         bool b_denormal, floatx80 r,
+                                         floatx80 *dst)
+{
+    r = x87_rebias(env, op, a, b, r);
+    x87_end(env,
+            x87_denormal_operands(a, b) ||
+                (b_denormal && !floatx80_is_any_nan(a)),
+            env->fp_status.floatx80_rounded_up);
+    if (!env->fpu_cancel) {
+        *dst = r;
+    }
+}
+
 static inline void x87_arith(CPUX86State *env,
                              floatx80 (*op)(floatx80, floatx80,
                                             float_status *),
@@ -336,14 +356,7 @@ static inline void x87_arith(CPUX86State *env,
         *dst = r;
         return;
     }
-    r = x87_rebias(env, op, a, b, r);
-    x87_end(env,
-            x87_denormal_operands(a, b) ||
-                (b_denormal && !floatx80_is_any_nan(a)),
-            env->fp_status.floatx80_rounded_up);
-    if (!env->fpu_cancel) {
-        *dst = r;
-    }
+    x87_arith_slow(env, op, a, b, b_denormal, r, dst);
 }
 
 static inline bool x87_empty(CPUX86State *env, int st_index)
@@ -402,18 +415,25 @@ static bool x87_push_ok(CPUX86State *env)
     return false;
 }
 
-/* Checks the operands of an operation whose result replaces ST(dst).
- * Returns true when they are present; on an underflow it stores the QNaN
- * indefinite in ST(dst) itself if IE is masked and returns false. */
-static bool x87_operands_ok(CPUX86State *env, bool empty, int dst)
+/* The stack fault of x87_operands_ok, out of line so that a small helper's
+ * common path falls straight through. */
+static QEMU_NOINLINE bool x87_operands_fault(CPUX86State *env, int dst)
 {
-    if (!empty) {
-        return true;
-    }
     if (x87_stack_fault(env, false)) {
         x87_set(env, dst, x87_indefinite(env));
     }
     return false;
+}
+
+/* Checks the operands of an operation whose result replaces ST(dst).
+ * Returns true when they are present; on an underflow it stores the QNaN
+ * indefinite in ST(dst) itself if IE is masked and returns false. */
+static inline bool x87_operands_ok(CPUX86State *env, bool empty, int dst)
+{
+    if (likely(!empty)) {
+        return true;
+    }
+    return x87_operands_fault(env, dst);
 }
 
 /* FXTRACT, FPTAN and FSINCOS replace ST0 and push a second result. A
@@ -589,6 +609,19 @@ static void x87_store_end(CPUX86State *env, bool tiny, bool rounded_up)
                    FPUS_IE | FPUS_DE | FPUS_ZE | FPUS_OE | FPUS_UE);
 }
 
+/* An exact store to m32 or m64 reports nothing and clears C1, unless its
+ * denormal result meets an unmasked UE. Only the rest needs to know
+ * whether the result was rounded up. */
+static inline bool x87_store_exact(CPUX86State *env, bool tiny)
+{
+    if (likely(!get_float_exception_flags(&env->fp_status) &&
+               (!tiny || (env->fpuc & FPUC_UM)))) {
+        env->fpus &= ~FPUS_C1;
+        return true;
+    }
+    return false;
+}
+
 uint32_t helper_fsts_ST0(CPUX86State *env)
 {
     union {
@@ -603,9 +636,12 @@ uint32_t helper_fsts_ST0(CPUX86State *env)
     }
     x87_begin(env);
     u.f = floatx80_to_float32(ST0, &env->fp_status);
-    x87_store_end(env, float32_is_denormal(u.f),
-                  x87_rounded_up(env, ST0,
-                                 float32_to_floatx80(u.f, &env->fp_status)));
+    if (!x87_store_exact(env, float32_is_denormal(u.f))) {
+        x87_store_end(env, float32_is_denormal(u.f),
+                      x87_rounded_up(env, ST0,
+                                     float32_to_floatx80(u.f,
+                                                         &env->fp_status)));
+    }
     return u.i;
 }
 
@@ -623,9 +659,12 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
     }
     x87_begin(env);
     u.f = floatx80_to_float64(ST0, &env->fp_status);
-    x87_store_end(env, float64_is_denormal(u.f),
-                  x87_rounded_up(env, ST0,
-                                 float64_to_floatx80(u.f, &env->fp_status)));
+    if (!x87_store_exact(env, float64_is_denormal(u.f))) {
+        x87_store_end(env, float64_is_denormal(u.f),
+                      x87_rounded_up(env, ST0,
+                                     float64_to_floatx80(u.f,
+                                                         &env->fp_status)));
+    }
     return u.i;
 }
 
@@ -725,6 +764,12 @@ void helper_fpush(CPUX86State *env)
 }
 
 void helper_fpop(CPUX86State *env)
+{
+    fpop(env);
+}
+
+/* Translated code pops through this while an exception is unmasked. */
+void helper_fpop_unless_cancelled(CPUX86State *env)
 {
     if (!env->fpu_cancel) {
         fpop(env);
@@ -929,7 +974,17 @@ static void x87_arith_ft0(CPUX86State *env,
     x87_begin(env);
     a = reverse ? FT0 : ST0;
     b = reverse ? ST0 : FT0;
-    r = x87_rebias(env, op, a, b, op(a, b, &env->fp_status));
+    r = op(a, b, &env->fp_status);
+    /* The common case, as in x87_arith: exact, from normal operands, and
+     * not tiny. */
+    if (likely(!get_float_exception_flags(&env->fp_status) &&
+               (a.high & 0x7fff) && (b.high & 0x7fff) &&
+               !env->ft0_denormal && ((r.high & 0x7fff) || !r.low))) {
+        env->fpus &= ~FPUS_C1;
+        ST0 = r;
+        return;
+    }
+    r = x87_rebias(env, op, a, b, r);
     x87_end(env,
             x87_denormal_operands(ST0, FT0) ||
                 (env->ft0_denormal && !floatx80_is_any_nan(ST0)),

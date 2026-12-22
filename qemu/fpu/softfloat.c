@@ -697,6 +697,64 @@ static FloatParts sf_canonicalize(FloatParts part, const FloatFmt *parm,
     return part;
 }
 
+/* The subnormal result of round_canonical: its fraction, exponent and the
+ * flags raised so far. */
+typedef struct {
+    uint64_t frac;
+    int32_t exp;
+    int32_t flags;
+} RoundedTiny;
+
+/* round_canonical's subnormal results, out of line: they are rare, and
+ * x86's rules for them would otherwise reshape the common path. */
+static QEMU_NOINLINE RoundedTiny round_canonical_tiny(float_status *s,
+                                                      const FloatFmt *parm,
+                                                      uint64_t frac, int exp,
+                                                      uint64_t inc, int flags)
+{
+    const uint64_t frac_lsb = parm->frac_lsb;
+    const uint64_t frac_lsbm1 = parm->frac_lsbm1;
+    const uint64_t round_mask = parm->round_mask;
+    const uint64_t roundeven_mask = parm->roundeven_mask;
+    bool is_tiny = (s->float_detect_tininess
+                    == float_tininess_before_rounding)
+                || (exp < 0)
+                || !((frac + inc) & DECOMPOSED_OVERFLOW_BIT);
+    bool exact = !(frac & round_mask);
+    RoundedTiny r;
+
+    shift64RightJamming(frac, 1 - exp, &frac);
+    if (frac & round_mask) {
+        /* Need to recompute round-to-even.  */
+        switch (s->float_rounding_mode) {
+        case float_round_nearest_even:
+            inc = ((frac & roundeven_mask) != frac_lsbm1
+                   ? frac_lsbm1 : 0);
+            break;
+        case float_round_to_odd:
+            inc = frac & frac_lsb ? 0 : round_mask;
+            break;
+        }
+        flags |= float_flag_inexact;
+        frac += inc;
+    }
+
+    exp = (frac & DECOMPOSED_IMPLICIT_BIT ? 1 : 0);
+    frac >>= parm->frac_shift;
+
+    if (is_tiny && (flags & float_flag_inexact)) {
+        flags |= float_flag_underflow;
+    }
+    if (is_tiny && (s->x86_unmasked & float_flag_underflow)) {
+        flags = (flags & ~float_flag_inexact) | float_flag_underflow |
+                (exact ? 0 : float_flag_inexact);
+    }
+    r.frac = frac;
+    r.exp = exp;
+    r.flags = flags;
+    return r;
+}
+
 /* Round and uncanonicalize a floating-point number by parts. There
  * are FRAC_SHIFT bits that may require rounding at the bottom of the
  * fraction; these bits will be removed. The exponent will be biased
@@ -792,38 +850,12 @@ static FloatParts round_canonical(FloatParts p, float_status *s,
             p.cls = float_class_zero;
             goto do_zero;
         } else {
-            bool is_tiny = (s->float_detect_tininess
-                            == float_tininess_before_rounding)
-                        || (exp < 0)
-                        || !((frac + inc) & DECOMPOSED_OVERFLOW_BIT);
-            bool exact = !(frac & round_mask);
+            RoundedTiny t = round_canonical_tiny(s, parm, frac, exp, inc,
+                                                 flags);
 
-            shift64RightJamming(frac, 1 - exp, &frac);
-            if (frac & round_mask) {
-                /* Need to recompute round-to-even.  */
-                switch (s->float_rounding_mode) {
-                case float_round_nearest_even:
-                    inc = ((frac & roundeven_mask) != frac_lsbm1
-                           ? frac_lsbm1 : 0);
-                    break;
-                case float_round_to_odd:
-                    inc = frac & frac_lsb ? 0 : round_mask;
-                    break;
-                }
-                flags |= float_flag_inexact;
-                frac += inc;
-            }
-
-            exp = (frac & DECOMPOSED_IMPLICIT_BIT ? 1 : 0);
-            frac >>= frac_shift;
-
-            if (is_tiny && (flags & float_flag_inexact)) {
-                flags |= float_flag_underflow;
-            }
-            if (is_tiny && (s->x86_unmasked & float_flag_underflow)) {
-                flags = (flags & ~float_flag_inexact) | float_flag_underflow |
-                        (exact ? 0 : float_flag_inexact);
-            }
+            frac = t.frac;
+            exp = t.exp;
+            flags = t.flags;
             if (exp == 0 && frac == 0) {
                 p.cls = float_class_zero;
             }
@@ -5935,10 +5967,15 @@ floatx80 floatx80_round_to_int(floatx80 a, float_status *status)
 *----------------------------------------------------------------------------*/
 
 /* A pseudo-denormal, whose exponent is zero and integer bit set, has the
- * value it would have with exponent 1. */
-static inline int32_t floatx80_value_exp(int32_t exp, uint64_t sig)
+ * value it would have with exponent 1. Only zero exponents need the check,
+ * which stays off the common path. */
+static inline void floatx80_value_exps(int32_t *aExp, uint64_t aSig,
+                                       int32_t *bExp, uint64_t bSig)
 {
-    return exp == 0 && (sig >> 63) ? 1 : exp;
+    if (unlikely(*aExp == 0 || *bExp == 0)) {
+        *aExp += *aExp == 0 && (aSig >> 63);
+        *bExp += *bExp == 0 && (bSig >> 63);
+    }
 }
 
 static floatx80 addFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
@@ -5949,9 +5986,10 @@ static floatx80 addFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
     int32_t expDiff;
 
     aSig = extractFloatx80Frac( a );
-    aExp = floatx80_value_exp(extractFloatx80Exp(a), aSig);
+    aExp = extractFloatx80Exp( a );
     bSig = extractFloatx80Frac( b );
-    bExp = floatx80_value_exp(extractFloatx80Exp(b), bSig);
+    bExp = extractFloatx80Exp( b );
+    floatx80_value_exps(&aExp, aSig, &bExp, bSig);
     expDiff = aExp - bExp;
     if ( 0 < expDiff ) {
         if ( aExp == 0x7FFF ) {
@@ -6023,9 +6061,10 @@ static floatx80 subFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
     int32_t expDiff;
 
     aSig = extractFloatx80Frac( a );
-    aExp = floatx80_value_exp(extractFloatx80Exp(a), aSig);
+    aExp = extractFloatx80Exp( a );
     bSig = extractFloatx80Frac( b );
-    bExp = floatx80_value_exp(extractFloatx80Exp(b), bSig);
+    bExp = extractFloatx80Exp( b );
+    floatx80_value_exps(&aExp, aSig, &bExp, bSig);
     expDiff = aExp - bExp;
     if ( 0 < expDiff ) goto aExpBigger;
     if ( expDiff < 0 ) goto bExpBigger;

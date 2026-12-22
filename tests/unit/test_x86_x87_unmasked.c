@@ -130,4 +130,61 @@ static void UnmaskedExceptions(void)
     TEST_CASE(NULL);
 }
 
-TEST_LIST = {{"UnmaskedExceptions", UnmaskedExceptions}, {NULL, NULL}};
+/* FCW decides how the engine translates x87 code: an FLDCW that unmasks an
+ * exception inside a block must take effect for the rest of it. A load the
+ * unmasked IE cancels leaves the next instruction to run in full. */
+static void UnmaskInsideBlock(void)
+{
+    /* fld qword [rbx+16]; fldcw [rbx]; fld qword [rbx+8]; fadd qword
+     * [rbx+16]; fldcw [rbx+24]; fld qword [rbx+8] */
+    static const uint8_t Code[] = {0xdd, 0x43, 0x10, 0xd9, 0x2b, 0xdd,
+                                   0x43, 0x08, 0xdc, 0x43, 0x10, 0xd9,
+                                   0x6b, 0x18, 0xdd, 0x43, 0x08};
+    const uint64_t CodeBase = 0x1000, Data = 0x10000;
+    uint8_t Image[32] = {0};
+    const uint16_t UnmaskIE = 0x037e, MaskAll = 0x037f;
+    const uint64_t SignalingNaN = UINT64_C(0x7ff4000000000000);
+    const uint64_t One = UINT64_C(0x3ff0000000000000);
+    uint64_t Rbx = Data, Significand;
+    uint16_t Exponent, Status, Tags;
+    uint8_t Top[10];
+    uc_engine *UC = NULL;
+
+    memcpy(Image, &UnmaskIE, sizeof(UnmaskIE));
+    memcpy(Image + 8, &SignalingNaN, sizeof(SignalingNaN));
+    memcpy(Image + 16, &One, sizeof(One));
+    memcpy(Image + 24, &MaskAll, sizeof(MaskAll));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
+    OK(uc_mem_map(UC, CodeBase, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(UC, Data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(UC, CodeBase, Code, sizeof(Code)));
+    OK(uc_mem_write(UC, Data, Image, sizeof(Image)));
+    OK(uc_reg_write(UC, UC_X86_REG_RBX, &Rbx));
+
+    /* Up to the FADD: the SNaN load is cancelled and 1 + 1 is computed. */
+    OK(uc_emu_start(UC, CodeBase, CodeBase + 11, 0, 0));
+    OK(uc_reg_read(UC, UC_X86_REG_ST0, Top));
+    memcpy(&Significand, Top, 8);
+    memcpy(&Exponent, Top + 8, 2);
+    OK(uc_reg_read(UC, UC_X86_REG_FPSW, &Status));
+    TEST_CHECK(Exponent == 0x4000 && Significand == UINT64_C(1) << 63);
+    TEST_CHECK((Status & 0x3800) == 0x3800 && (Status & 0x01));
+    TEST_MSG("st0 %04x %016llx fsw %04x", Exponent,
+             (unsigned long long)Significand, Status);
+
+    /* Masked again inside a block, the same load pushes the QNaN. */
+    OK(uc_emu_start(UC, CodeBase + 11, CodeBase + sizeof(Code), 0, 0));
+    OK(uc_reg_read(UC, UC_X86_REG_ST0, Top));
+    memcpy(&Significand, Top, 8);
+    memcpy(&Exponent, Top + 8, 2);
+    OK(uc_reg_read(UC, UC_X86_REG_FPTAG, &Tags));
+    TEST_CHECK(Exponent == 0x7fff &&
+               Significand == UINT64_C(0xe000000000000000));
+    TEST_MSG("st0 %04x %016llx tags %04x", Exponent,
+             (unsigned long long)Significand, Tags);
+    OK(uc_close(UC));
+}
+
+TEST_LIST = {{"UnmaskedExceptions", UnmaskedExceptions},
+             {"UnmaskInsideBlock", UnmaskInsideBlock},
+             {NULL, NULL}};

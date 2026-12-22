@@ -196,6 +196,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
    positions to ease oring with eflags. */
 /* current cpl */
 #define HF_CPL_SHIFT         0
+#define HF_X87_EXC_SHIFT     2 /* FCW unmasks an x87 exception */
 /* true if hardware interrupts must be disabled for next instruction */
 #define HF_INHIBIT_IRQ_SHIFT 3
 /* 16 or 32 segments */
@@ -230,6 +231,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define HF_SIMD_EXC_SHIFT   31 /* MXCSR unmasks a SIMD exception */
 
 #define HF_CPL_MASK          (3 << HF_CPL_SHIFT)
+#define HF_X87_EXC_MASK      (1 << HF_X87_EXC_SHIFT)
 #define HF_INHIBIT_IRQ_MASK  (1 << HF_INHIBIT_IRQ_SHIFT)
 #define HF_CS32_MASK         (1 << HF_CS32_SHIFT)
 #define HF_SS32_MASK         (1 << HF_SS32_SHIFT)
@@ -2941,6 +2943,14 @@ static inline void cpu_set_mxcsr(CPUX86State *env, uint32_t mxcsr)
 static inline void cpu_set_fpuc(CPUX86State *env, uint16_t fpuc)
 {
      env->fpuc = fpuc;
+     /* Only with an exception unmasked can one cancel an instruction:
+      * translated code checks for that under HF_X87_EXC alone. */
+     if ((fpuc & 0x3f) != 0x3f) {
+         env->hflags |= HF_X87_EXC_MASK;
+     } else {
+         env->hflags &= ~HF_X87_EXC_MASK;
+         env->fpu_cancel = false;
+     }
      update_fp_status(env);
 }
 
