@@ -661,6 +661,9 @@ struct TCGContext {
     void *code_gen_buffer;
     void *initial_buffer;
     size_t initial_buffer_size;
+    /* The buffer already has the guard page tcg_region_init sets: it was
+     * a spare buffer of the same size, guarded by its last engine. */
+    bool code_gen_guarded;
     size_t code_gen_buffer_size;
     void *code_gen_ptr;
     void *data_gen_ptr;
