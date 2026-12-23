@@ -9,7 +9,7 @@
  *  Modified by NeverD contributors, 2026-12-22: microMIPS encodings,
  *  callback state, the PC where a run stops and long blocks.
  *  Modified by NeverD contributors, 2026-12-23: reserved LSA and DLSA
- *  encodings before R6.
+ *  encodings before R6, and SRAV's sign extension.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -4378,6 +4378,8 @@ static void gen_shift(DisasContext *ctx, uint32_t opc,
         tcg_gen_ext32s_tl(tcg_ctx, tcg_ctx->cpu_gpr[rd], t0);
         break;
     case OPC_SRAV:
+        /* Like every 32-bit operation, the result is sign-extended. */
+        tcg_gen_ext32s_tl(tcg_ctx, t1, t1);
         tcg_gen_andi_tl(tcg_ctx, t0, t0, 0x1f);
         tcg_gen_sar_tl(tcg_ctx, tcg_ctx->cpu_gpr[rd], t1, t0);
         break;
