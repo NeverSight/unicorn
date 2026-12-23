@@ -3,6 +3,9 @@
  *
  * Copyright IBM Corp. 2016, 2018
  *
+ * Modified by NeverD contributors, 2026-12-23: the qemu and max models have
+ * the miscellaneous-instruction-extensions facilities 2 and 3.
+ *
  * Author(s): Michael Mueller <mimu@linux.vnet.ibm.com>
  *            David Hildenbrand <dahi@linux.vnet.ibm.com>
  *
@@ -707,6 +710,8 @@ static uint16_t qemu_LATEST[] = {
     S390_FEAT_ACCESS_EXCEPTION_FS_INDICATION,
     S390_FEAT_SIDE_EFFECT_ACCESS_ESOP2,
     S390_FEAT_ESOP,
+    S390_FEAT_MISC_INSTRUCTION_EXT,
+    S390_FEAT_MISC_INSTRUCTION_EXT3,
 };
 
 /* add all new definitions before this point */

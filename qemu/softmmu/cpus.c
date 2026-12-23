@@ -3,6 +3,8 @@
  *
  * Copyright (c) 2003-2008 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: invalidate exit-dependent TBs.
+ * Modified by NeverD contributors, 2026-12-23: keep a run's exit blocks on
+ * every target.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -246,11 +248,12 @@ static QEMU_NOINLINE void uc_invalidate_exit_tbs_cached(struct uc_struct *uc)
 /* Runs on either side of each start. Keep the common no-op inline. */
 static inline void uc_invalidate_exit_tbs(struct uc_struct *uc, bool after)
 {
-#ifdef TARGET_I386
     const bool top = !uc->use_exits && uc->nested_level == 1;
 
     /* A top-level run keeps the blocks it translated for its exit; one
-     * with the same exit uses them, any other drops them first. */
+     * with the same exit uses them, any other drops them first. Every
+     * target ends a block at an exit with a halt of that exit, so a block
+     * translated for it ends there or never reaches it. */
     if (uc->exit_kept && !after) {
         if (top && uc->exits[0] == uc->kept_exit) {
             return;
@@ -258,18 +261,19 @@ static inline void uc_invalidate_exit_tbs(struct uc_struct *uc, bool after)
         uc_drop_kept_exit(uc);
     }
     if (top) {
+#ifdef TARGET_I386
         /* No block reaches an exit past every translated byte: there is
          * then nothing to keep or to invalidate. */
         if (uc->exits[0] > uc->tcg_ctx->x86_last_code_byte) {
             return;
         }
+#endif
         if (after) {
             uc->kept_exit = uc->exits[0];
             uc->exit_kept = true;
             return;
         }
     }
-#endif
     uc_invalidate_exit_tbs_cached(uc);
 }
 

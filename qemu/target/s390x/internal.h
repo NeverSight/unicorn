@@ -2,7 +2,8 @@
  * s390x internal definitions and helpers
  *
  * Copyright (c) 2009 Ulrich Hecht
- * Modified by NeverD contributors, 2026-12-23: s390_set_fpc.
+ * Modified by NeverD contributors, 2026-12-23: s390_set_fpc; the condition
+ * codes of the multiplies that check overflow.
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
@@ -201,6 +202,8 @@ enum cc_op {
     CC_OP_FLOGR,                /* find leftmost one */
     CC_OP_LCBB,                 /* load count to block boundary */
     CC_OP_VC,                   /* vector compare result */
+    CC_OP_MULS_32,              /* signed multiply, 32 bit (overflow) */
+    CC_OP_MULS_64,              /* signed multiply, 64 bit (overflow) */
     CC_OP_MAX
 };
 

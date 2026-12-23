@@ -2,7 +2,7 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-23: the DSP accumulators and
-   DSPControl fields. */
+   DSPControl fields; the MSA vector registers and MSACSR. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -131,6 +131,12 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     if (regid >= UC_MIPS_REG_0 && regid <= UC_MIPS_REG_31) {
         CHECK_REG_TYPE(mipsreg_t);
         *(mipsreg_t *)value = env->active_tc.gpr[regid - UC_MIPS_REG_0];
+    } else if (regid >= UC_MIPS_REG_W0 && regid <= UC_MIPS_REG_W31) {
+        /* The low half is the FPR of the same number. */
+        const wr_t *w = &env->active_fpu.fpr[regid - UC_MIPS_REG_W0].wr;
+        CHECK_REG_TYPE(uint64_t[2]);
+        ((uint64_t *)value)[0] = w->d[0];
+        ((uint64_t *)value)[1] = w->d[1];
     } else {
         switch (regid) {
         default:
@@ -231,6 +237,10 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             CHECK_REG_TYPE(uint32_t);
             *(uint32_t *)value = env->active_fpu.fcr31;
             break;
+        case UC_MIPS_REG_MSACSR:
+            CHECK_REG_TYPE(uint32_t);
+            *(uint32_t *)value = env->active_tc.msacsr & MSACSR_MASK;
+            break;
         }
     }
 
@@ -248,6 +258,11 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     if (regid >= UC_MIPS_REG_0 && regid <= UC_MIPS_REG_31) {
         CHECK_REG_TYPE(mipsreg_t);
         env->active_tc.gpr[regid - UC_MIPS_REG_0] = *(mipsreg_t *)value;
+    } else if (regid >= UC_MIPS_REG_W0 && regid <= UC_MIPS_REG_W31) {
+        wr_t *w = &env->active_fpu.fpr[regid - UC_MIPS_REG_W0].wr;
+        CHECK_REG_TYPE(uint64_t[2]);
+        w->d[0] = ((const uint64_t *)value)[0];
+        w->d[1] = ((const uint64_t *)value)[1];
     } else {
         switch (regid) {
         default:
@@ -367,6 +382,21 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             } else {
                 restore_fp_status(env);
                 set_float_exception_flags(0, &env->active_fpu.fp_status);
+            }
+            break;
+        }
+        case UC_MIPS_REG_MSACSR: {
+            CHECK_REG_TYPE(uint32_t);
+            uint32_t msacsr = *(uint32_t *)value & MSACSR_MASK;
+            /* A cause that is enabled, or unimplemented operation, would
+             * raise an MSA floating-point exception, as for FCSR. */
+            if ((GET_FP_ENABLE(msacsr) | FP_UNIMPLEMENTED) &
+                GET_FP_CAUSE(msacsr)) {
+                ret = UC_ERR_EXCEPTION;
+            } else {
+                env->active_tc.msacsr = msacsr;
+                restore_msa_fp_status(env);
+                set_float_exception_flags(0, &env->active_tc.msa_fp_status);
             }
             break;
         }

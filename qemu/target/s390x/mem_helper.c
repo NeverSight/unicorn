@@ -4,7 +4,7 @@
  *  Copyright (c) 2009 Ulrich Hecht
  *  Copyright (c) 2009 Alexander Graf
  *  Modified by NeverD contributors, 2026-12-23: the access COMPARE LOGICAL
- *  CHARACTERS UNDER MASK makes for a zero mask.
+ *  CHARACTERS UNDER MASK makes for a zero mask; MOVE RIGHT TO LEFT.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -483,6 +483,28 @@ void HELPER(mvcin)(CPUS390XState *env, uint32_t l, uint64_t dest, uint64_t src)
         const uint8_t x = access_get_byte(env, &srca, l - i - 1, ra);
 
         access_set_byte(env, &desta, i, x, ra);
+    }
+}
+
+/* move right to left, from upstream QEMU */
+void HELPER(mvcrl)(CPUS390XState *env, uint64_t l, uint64_t dest, uint64_t src)
+{
+    const int mmu_idx = cpu_mmu_index(env, false);
+    const uintptr_t ra = GETPC();
+    S390Access srca, desta;
+    int32_t i;
+
+    /* MVCRL always copies one more byte than specified - maximum is 256 */
+    l &= 0xff;
+    l++;
+
+    srca = access_prepare(env, src, l, MMU_DATA_LOAD, mmu_idx, ra);
+    desta = access_prepare(env, dest, l, MMU_DATA_STORE, mmu_idx, ra);
+
+    for (i = l - 1; i >= 0; i--) {
+        uint8_t byte = access_get_byte(env, &srca, i, ra);
+
+        access_set_byte(env, &desta, i, byte, ra);
     }
 }
 
