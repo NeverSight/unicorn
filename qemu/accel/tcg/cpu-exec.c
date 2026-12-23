@@ -2,7 +2,8 @@
  *  emulator main execution loop
  *
  *  Copyright (c) 2003-2005 Fabrice Bellard
- *  Modified by NeverD contributors, 2026-12-19: counts and generated code entry.
+ *  Modified by NeverD contributors, 2026-12-22: counts, generated code entry
+ *  and m68k RTE.
  *  Modified by NeverD contributors, 2026-10-04: count-one execution boundaries.
  *
  * This library is free software; you can redistribute it and/or
@@ -413,6 +414,16 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
         *ret = EXCP_HLT;
         return true;
     }
+#if defined(TARGET_M68K)
+    /* QEMU finishes RTE in its exception code, which pops the exception
+     * frame. It is an instruction, not an exception for the hooks: they
+     * saw it again on every attempt, and the run never got past it. */
+    if (cpu->exception_index == EXCP_RTE) {
+        CPU_GET_CLASS(cpu)->do_interrupt(cpu);
+        cpu->exception_index = -1;
+        return false;
+    }
+#endif
 
     if (cpu->uc->stop_interrupt && cpu->uc->stop_interrupt(cpu->uc, cpu->exception_index)) {
         // Unicorn: call registered invalid instruction callbacks
