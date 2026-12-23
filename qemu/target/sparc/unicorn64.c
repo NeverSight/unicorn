@@ -1,6 +1,8 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
+/* Modified by NeverD contributors, 2026-12-22: condition codes at engine
+ * creation. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -81,6 +83,10 @@ static void reg_reset(struct uc_struct *uc)
     env->pc = 0;
     env->npc = 0;
     env->regwptr = env->regbase;
+    /* The CPU is never reset, which leaves cc_op at CC_OP_DYNAMIC: the
+     * first instruction to read the carry would call a missing routine.
+     * Start with the condition codes in the PSR, as a reset does. */
+    env->cc_op = CC_OP_FLAGS;
 }
 
 DEFAULT_VISIBILITY

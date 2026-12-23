@@ -1,6 +1,8 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
+/* Modified by NeverD contributors, 2026-12-22: PSTATE writes and
+ * coprocessor registers the register API cannot access. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -11,6 +13,7 @@
 #include "unicorn_common.h"
 #include "uc_priv.h"
 #include "unicorn.h"
+#include "unicorn_cp_reg.h"
 
 ARMCPU *cpu_aarch64_init(struct uc_struct *uc);
 
@@ -116,6 +119,21 @@ static uc_err read_cp_reg(CPUARMState *env, uc_arm64_cp_reg *cp)
         return UC_ERR_ARG;
     }
 
+    /* The translator computes these two from the processor state. */
+    switch (uc_arm_cp_reg_special(ri)) {
+    case ARM_CP_NZCV:
+        cp->val = pstate_read(env) & PSTATE_NZCV;
+        return UC_ERR_OK;
+    case ARM_CP_CURRENTEL:
+        cp->val = arm_current_el(env) << 2;
+        return UC_ERR_OK;
+    default:
+        break;
+    }
+    if (!uc_arm_cp_reg_readable(ri)) {
+        return UC_ERR_ARG;
+    }
+
     cp->val = read_raw_cp_reg(env, ri);
 
     return UC_ERR_OK;
@@ -137,6 +155,18 @@ static uc_err write_cp_reg(CPUARMState *env, uc_arm64_cp_reg *cp)
                                          cp->crm, cp->op0, cp->op1, cp->op2));
 
     if (!ri) {
+        return UC_ERR_ARG;
+    }
+
+    if (uc_arm_cp_reg_special(ri) == ARM_CP_NZCV) {
+        cpsr_write(env, cp->val, CPSR_NZCV, CPSRWriteRaw);
+        return UC_ERR_OK;
+    }
+    /* Writing a constant its own value changes nothing; another fails. */
+    if (ri->type & ARM_CP_CONST) {
+        return cp->val == ri->resetvalue ? UC_ERR_OK : UC_ERR_ARG;
+    }
+    if (!uc_arm_cp_reg_writable(ri)) {
         return UC_ERR_ARG;
     }
 
@@ -400,6 +430,8 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         case UC_ARM64_REG_PSTATE:
             CHECK_REG_TYPE(uint32_t);
             pstate_write(env, *(uint32_t *)value);
+            /* The exception level and stack selection are cached. */
+            arm_rebuild_hflags(env);
             break;
         case UC_ARM64_REG_TTBR0_EL1:
             CHECK_REG_TYPE(uint64_t);

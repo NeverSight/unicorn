@@ -17,7 +17,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
+/* Modified by NeverD contributors, 2026-12-22: read-only restore data and
+   the condition code around code hooks. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -6687,13 +6688,22 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
     /* Search for the insn in the table.  */
     insn = extract_insn(env, s);
 
+    /* Unicorn: a code hook reads and writes the condition code in env.
+     * Store the translator's state before the hook and take it from env
+     * after, also when the instruction faults and its recorded state is
+     * restored. */
+    bool hooked = HOOK_EXISTS_BOUNDED(s->uc, UC_HOOK_CODE, s->base.pc_next);
+    if (hooked) {
+        update_cc_op(s);
+        s->cc_op = CC_OP_DYNAMIC;
+    }
+
     /* Emit insn_start now that we know the ILEN.  */
     tcg_gen_insn_start(tcg_ctx, s->base.pc_next, s->cc_op, s->ilen);
 
     // Unicorn: trace this instruction on request
-    if (HOOK_EXISTS_BOUNDED(s->uc, UC_HOOK_CODE, s->base.pc_next)) {
+    if (hooked) {
         update_psw_addr(s);
-        update_cc_op(s);
         gen_uc_tracecode(tcg_ctx, s->ilen, UC_HOOK_CODE_IDX, s->uc, s->base.pc_next);
         // the callback might want to stop emulation immediately
         check_exit_request(tcg_ctx);
