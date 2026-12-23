@@ -21,7 +21,7 @@
    condition codes around code hooks, reserved FPU predicates and FPU
    operands too wide for a data register.
    Modified by NeverD contributors, 2026-12-23: the MOVE from SR
-   privilege. */
+   privilege; TRAPcc, TPF, TRAPV and RTR. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -3052,6 +3052,82 @@ DISAS_INSN(rtd)
     tmp = gen_load(s, OS_LONG, QREG_SP, 0, IS_USER(s));
     tcg_gen_addi_i32(tcg_ctx, QREG_SP, QREG_SP, offset + 4);
     gen_jmp(s, tmp);
+}
+
+/* TRAPcc and TRAPV raise the trap exception when c holds, reporting the
+ * PC of the next instruction. */
+static void do_trapcc(DisasContext *s, DisasCompare *c)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (c->tcond != TCG_COND_NEVER) {
+        TCGLabel *over = NULL;
+
+        update_cc_op(s);
+        if (c->tcond != TCG_COND_ALWAYS) {
+            /* Jump over if !c. */
+            over = gen_new_label(tcg_ctx);
+            tcg_gen_brcond_i32(tcg_ctx, tcg_invert_cond(c->tcond), c->v1,
+                               c->v2, over);
+        }
+        tcg_gen_movi_i32(tcg_ctx, QREG_PC, s->pc);
+        gen_raise_exception(tcg_ctx, EXCP_TRAPCC);
+        if (over != NULL) {
+            gen_set_label(tcg_ctx, over);
+        } else {
+            s->base.is_jmp = DISAS_NORETURN;
+        }
+    }
+    free_cond(tcg_ctx, c);
+}
+
+DISAS_INSN(trapcc)
+{
+    DisasCompare c;
+
+    /* Consume and discard the immediate operand. */
+    switch (extract32(insn, 0, 3)) {
+    case 2: /* trapcc.w */
+        (void)read_im16(env, s);
+        break;
+    case 3: /* trapcc.l */
+        (void)read_im32(env, s);
+        break;
+    case 4: /* trapcc (no operand) */
+        break;
+    default:
+        /* trapcc registered with only valid opmodes */
+        g_assert_not_reached();
+    }
+
+    gen_cc_cond(&c, s, extract32(insn, 8, 4));
+    do_trapcc(s, &c);
+}
+
+DISAS_INSN(trapv)
+{
+    DisasCompare c;
+
+    gen_cc_cond(&c, s, 9); /* V set */
+    do_trapcc(s, &c);
+}
+
+/* RTR: the condition codes, then the PC, from the stack */
+DISAS_INSN(rtr)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv pc, ccr, sp;
+
+    sp = tcg_temp_new(tcg_ctx);
+    ccr = gen_load(s, OS_WORD, QREG_SP, 0, IS_USER(s));
+    tcg_gen_addi_i32(tcg_ctx, sp, QREG_SP, 2);
+    pc = gen_load(s, OS_LONG, sp, 0, IS_USER(s));
+    tcg_gen_addi_i32(tcg_ctx, QREG_SP, sp, 4);
+    gen_set_sr(s, ccr, true);
+    gen_jmp(s, pc);
+    tcg_temp_free(tcg_ctx, sp);
+    tcg_temp_free(tcg_ctx, ccr);
+    tcg_temp_free(tcg_ctx, pc);
 }
 
 DISAS_INSN(rts)
@@ -6175,6 +6251,8 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(nop,       4e71, ffff);
     INSN(rtd,       4e74, ffff, RTD);
     BASE(rts,       4e75, ffff);
+    INSN(trapv,     4e76, ffff, M68000);
+    INSN(rtr,       4e77, ffff, M68000);
     BASE(jump,      4e80, ffc0);
     BASE(jump,      4ec0, ffc0);
     INSN(addsubq,   5000, f080, M68000);
@@ -6182,6 +6260,11 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(scc,       50c0, f0f8, CF_ISA_A); /* Scc.B Dx   */
     INSN(scc,       50c0, f0c0, M68000);   /* Scc.B <EA> */
     INSN(dbcc,      50c8, f0f8, M68000);
+    /* after Scc, whose immediate and PC-relative forms these take */
+    INSN(trapcc,    50fa, f0fe, TRAPCC);   /* opmode 010, 011 */
+    INSN(trapcc,    50fc, f0ff, TRAPCC);   /* opmode 100 */
+    INSN(trapcc,    51fa, fffe, CF_ISA_A); /* TPF (trapf) opmode 010, 011 */
+    INSN(trapcc,    51fc, ffff, CF_ISA_A); /* TPF (trapf) opmode 100 */
     INSN(tpf,       51f8, fff8, CF_ISA_A);
 
     /* Branch instructions.  */

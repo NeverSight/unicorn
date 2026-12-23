@@ -19,7 +19,7 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-23: the MOVE from SR privilege
-   feature. */
+   and TRAPcc features. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -495,6 +495,7 @@ enum m68k_features {
     M68K_FEATURE_CHK2,
     M68K_FEATURE_MOVEP,
     M68K_FEATURE_MOVEFROMSR_PRIV, /* MOVE from SR is privileged (68010+, ColdFire). */
+    M68K_FEATURE_TRAPCC, /* TRAPcc (68020+). */
 };
 
 static inline int m68k_feature(CPUM68KState *env, int feature)
