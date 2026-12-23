@@ -1,6 +1,8 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
+/* Modified by NeverD contributors, 2026-12-23: XER through its split
+   flags. */
 
 #include "qemu/osdep.h"
 #include "hw/ppc/ppc.h"
@@ -194,8 +196,9 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             *(ppcreg_t *)value = env->msr;
             break;
         case UC_PPC_REG_XER:
+            /* SO, OV and CA (and OV32 and CA32) live apart from env->xer. */
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->xer;
+            *(uint32_t *)value = cpu_read_xer(env);
             break;
         case UC_PPC_REG_FPSCR:
             CHECK_REG_TYPE(uint32_t);
@@ -257,7 +260,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_PPC_REG_XER:
             CHECK_REG_TYPE(uint32_t);
-            env->xer = *(uint32_t *)value;
+            cpu_write_xer(env, *(uint32_t *)value);
             break;
         case UC_PPC_REG_FPSCR:
             CHECK_REG_TYPE(uint32_t);
