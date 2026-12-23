@@ -375,6 +375,10 @@ static inline void gen_mfcr(DisasContext *ctx, TCGv ret, int32_t offset)
     /* since we're caching PSW make this a special case */
     if (offset == 0xfe04) {
         gen_helper_psw_read(tcg_ctx, ret, tcg_ctx->cpu_env);
+    /* ICR lives in a TCG global, which ENABLE, DISABLE and RESTORE change:
+     * a load from the CPU state read a stale copy within their block. */
+    } else if (offset == 0xfe2c) {
+        tcg_gen_mov_tl(tcg_ctx, ret, tcg_ctx->cpu_ICR);
     } else {
         switch (offset) {
 #include "csfr.def"
@@ -407,6 +411,10 @@ static inline void gen_mtcr(DisasContext *ctx, TCGv r1,
         /* since we're caching PSW make this a special case */
         if (offset == 0xfe04) {
             gen_helper_psw_write(tcg_ctx, tcg_ctx->cpu_env, r1);
+        /* A store to the CPU state was overwritten by the stale TCG
+         * global of ICR. */
+        } else if (offset == 0xfe2c) {
+            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_ICR, r1);
         } else {
             switch (offset) {
 #include "csfr.def"

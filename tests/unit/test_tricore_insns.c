@@ -313,7 +313,24 @@ static void test_tricore_enable_disable(void)
     }
 }
 
+/* In one block: disable; mfcr d15, icr; or d15, #0xff; mtcr icr, d15;
+ * enable. The priority written by mtcr stays, and enable sets IE. */
+static void test_tricore_mtcr_icr_in_block(void)
+{
+    static const uint8_t insns[] = {0x0d, 0x00, 0x40, 0x03, 0x4d, 0xc0,
+                                    0xe2, 0xff, 0x96, 0xff, 0xcd, 0xcf,
+                                    0xe2, 0x0f, 0x0d, 0x00, 0x00, 0x03};
+    RegValue regs[] = {{UC_TRICORE_REG_ICR, 0}};
+    uc_engine *uc = prepare(insns, sizeof(insns), regs, 1);
+
+    OK(uc_emu_start(uc, PC0, PC0 + sizeof(insns), 0, 0));
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_ICR) == (1u << 15 | 0xff));
+    TEST_MSG("icr 0x%08x", reg(uc, UC_TRICORE_REG_ICR));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
+             {"test_tricore_mtcr_icr_in_block", test_tricore_mtcr_icr_in_block},
              {"test_tricore_call_pcxi_layout", test_tricore_call_pcxi_layout},
              {"test_tricore_enable_disable", test_tricore_enable_disable},
              {"test_tricore_psw_register_carry", test_tricore_psw_register_carry},
