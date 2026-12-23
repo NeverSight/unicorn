@@ -17,7 +17,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
+/* Modified by NeverD contributors, 2026-12-22: read-only restore data and
+   condition codes around code hooks. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -6296,6 +6297,15 @@ static void m68k_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+
+    /* Unicorn: a code hook reads and writes the condition codes in env.
+     * Store the translator's state before the hook and take it from env
+     * after, also when the instruction faults and its recorded state is
+     * restored. */
+    if (HOOK_EXISTS_BOUNDED(dc->uc, UC_HOOK_CODE, dc->base.pc_next)) {
+        update_cc_op(dc);
+        dc->cc_op = CC_OP_DYNAMIC;
+    }
     tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, dc->cc_op);
 }
 
