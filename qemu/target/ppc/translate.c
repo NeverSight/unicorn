@@ -20,7 +20,8 @@
 /* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
 /* Modified by NeverD contributors, 2026-12-23: bit 31 of the AltiVec
    extended opcodes is decoded; reserved fields are ignored where the
-   7450 manual leaves them boundedly undefined and upstream ignores them. */
+   7450 manual leaves them boundedly undefined and upstream ignores them;
+   the store conditionals require their record bit. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -3566,9 +3567,17 @@ static void gen_conditional_store(DisasContext *ctx, MemOp memop)
     tcg_gen_movi_tl(tcg_ctx, cpu_reserve, -1);
 }
 
+/*
+ * The store conditional instructions always record: bit 31 is part of
+ * the extended opcode, and an encoding with it clear names no instruction.
+ */
 #define STCX(name, memop)                  \
 static void gen_##name(DisasContext *ctx)  \
 {                                          \
+    if (unlikely(!Rc(ctx->opcode))) {      \
+        gen_invalid(ctx);                  \
+        return;                            \
+    }                                      \
     gen_conditional_store(ctx, memop);     \
 }
 
@@ -3648,6 +3657,10 @@ static void gen_stqcx_(DisasContext *ctx)
     int rs = rS(ctx->opcode);
     TCGv EA, hi, lo;
 
+    if (unlikely(!Rc(ctx->opcode))) {
+        gen_invalid(ctx);
+        return;
+    }
     if (unlikely(rs & 1)) {
         gen_inval_exception(ctx, POWERPC_EXCP_INVAL_INVAL);
         return;

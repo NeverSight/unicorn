@@ -7,7 +7,8 @@
  * them as if the fields were zero. The translator raised an illegal
  * instruction for many of them. Extended-opcode bits are not reserved
  * fields: mcrf with a nonzero extended opcode is illegal, as is dcbf with
- * an L value no form defines. Separately, fctiw saturated an out-of-range
+ * an L value no form defines, and a store conditional with its record
+ * bit clear. Separately, fctiw saturated an out-of-range
  * operand to 0x80000000, the NaN result, and left FI stale when exact. */
 
 static const uint64_t code_start = 0x10000;
@@ -74,6 +75,8 @@ static const Form forms[] = {
     {"dcbf with L=2", 0x7c0428ac | (2 << 21), 1},
     {"mcrf with extended opcode 32", 0x4c800000 | (1 << 6), 1},
     {"lhbrx with bit 31", 0x7c642e2c | 1, 1},
+    {"stwcx.", 0x7c64292d, 0},
+    {"stwcx with bit 31 clear", 0x7c64292d & ~1u, 1},
 };
 
 static void test_ppc_invalid_forms(void)
