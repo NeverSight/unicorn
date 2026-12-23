@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-22: alignment faults the TLB
+   cannot detect. */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "cpu.h"
@@ -223,6 +225,18 @@ void HELPER(setend)(CPUARMState *env)
 {
     env->uncached_cpsr ^= CPSR_E;
     arm_rebuild_hflags(env);
+}
+
+/* An alignment fault the TLB cannot detect: 32-byte alignment, as NEON
+ * structure accesses can ask for, would need a mask reaching its flag
+ * bits. */
+void HELPER(align_fault)(CPUARMState *env, uint32_t addr, uint32_t is_store,
+                         uint32_t mmu_idx)
+{
+    arm_cpu_do_unaligned_access(env_cpu(env), addr,
+                                is_store ? MMU_DATA_STORE : MMU_DATA_LOAD,
+                                mmu_idx, GETPC());
+    g_assert_not_reached();
 }
 
 /* Function checks whether WFx (WFI/WFE) instructions are set up to be trapped.

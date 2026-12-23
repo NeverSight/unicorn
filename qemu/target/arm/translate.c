@@ -19,7 +19,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data and
-   alignment of multiple and doubleword accesses. */
+   alignment of multiple and doubleword accesses and of NEON structures. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -3324,6 +3324,19 @@ static struct {
 
 /* Translate a NEON load/store element instruction.  Return nonzero if the
    instruction is invalid.  */
+/* The alignment a NEON load or store asks for, as 2**i bytes. A larger
+ * mask than 128-bit would reach the TLB flag bits: 256-bit requests are
+ * checked apart, before the first access. */
+static MemOp neon_align_op(unsigned i)
+{
+    static const MemOp mop_align[] = {
+        0, MO_ALIGN_2, MO_ALIGN_4, MO_ALIGN_8, MO_ALIGN_16, MO_ALIGN_16,
+    };
+
+    g_assert(i < ARRAY_SIZE(mop_align));
+    return mop_align[i];
+}
+
 static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -3344,6 +3357,7 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
     TCGv_i32 tmp;
     TCGv_i32 tmp2;
     TCGv_i64 tmp64;
+    MemOp align;
 
     /* FIXME: this access check should not take precedence over UNDEF
      * for invalid encodings; we will generate incorrect syndrome information
@@ -3394,11 +3408,34 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
         if (size == 0) {
             endian = MO_LE;
         }
+        /* The align field asks for 64, 128 or 256 bits of the first
+         * access. */
+        align = neon_align_op(((insn >> 4) & 3) ? ((insn >> 4) & 3) + 2 : 0);
         /* Consecutive little-endian elements from a single register
          * can be promoted to a larger little-endian operation.
          */
         if (interleave == 1 && endian == MO_LE) {
             size = 3;
+        }
+        if (((insn >> 4) & 3) == 3) {
+            /* 256-bit alignment is checked here: the TLB checks up to 128.
+             * A temporary does not survive the branch, so the fault path
+             * reads the base again. */
+            TCGLabel *aligned = gen_new_label(tcg_ctx);
+            TCGv_i32 low = tcg_temp_new_i32(tcg_ctx);
+            TCGv_i32 is_store, idx;
+
+            load_reg_var(s, low, rn);
+            tcg_gen_andi_i32(tcg_ctx, low, low, 31);
+            tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, low, 0, aligned);
+            load_reg_var(s, low, rn);
+            is_store = tcg_const_i32(tcg_ctx, !load);
+            idx = tcg_const_i32(tcg_ctx, mmu_idx);
+            gen_helper_align_fault(tcg_ctx, tcg_ctx->cpu_env, low, is_store, idx);
+            tcg_temp_free_i32(tcg_ctx, is_store);
+            tcg_temp_free_i32(tcg_ctx, idx);
+            tcg_temp_free_i32(tcg_ctx, low);
+            gen_set_label(tcg_ctx, aligned);
         }
         tmp64 = tcg_temp_new_i64(tcg_ctx);
         addr = tcg_temp_new_i32(tcg_ctx);
@@ -3411,12 +3448,16 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
                     int tt = rd + reg + spacing * xs;
 
                     if (load) {
-                        gen_aa32_ld_i64(s, tmp64, addr, mmu_idx, endian | size);
+                        gen_aa32_ld_i64(s, tmp64, addr, mmu_idx,
+                                        endian | size | align);
                         neon_store_element64(tcg_ctx, tt, n, size, tmp64);
                     } else {
                         neon_load_element64(tcg_ctx, tmp64, tt, n, size);
-                        gen_aa32_st_i64(s, tmp64, addr, mmu_idx, endian | size);
+                        gen_aa32_st_i64(s, tmp64, addr, mmu_idx,
+                                        endian | size | align);
                     }
+                    /* Later accesses follow from the first. */
+                    align = 0;
                     tcg_gen_add_i32(tcg_ctx, addr, addr, tmp2);
                 }
             }
@@ -3436,12 +3477,30 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
             size = (insn >> 6) & 3;
             nregs = ((insn >> 8) & 3) + 1;
 
+            align = 0;
             if (size == 3) {
                 if (nregs != 4 || a == 0) {
                     return 1;
                 }
                 /* For VLD4 size==3 a == 1 means 32 bits at 16 byte alignment */
                 size = 2;
+                align = MO_ALIGN_16;
+            } else if (a) {
+                /* a asks for the element size, twice it for VLD2, and
+                 * four times it for VLD4 (8 bytes for 32-bit elements). */
+                switch (nregs) {
+                case 1:
+                    align = MO_ALIGN;
+                    break;
+                case 2:
+                    align = neon_align_op(size + 1);
+                    break;
+                case 4:
+                    align = neon_align_op(size == 2 ? 3 : size + 2);
+                    break;
+                default:
+                    break;
+                }
             }
             if (nregs == 1 && a == 1 && size == 0) {
                 return 1;
@@ -3461,7 +3520,8 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
             tmp = tcg_temp_new_i32(tcg_ctx);
             for (reg = 0; reg < nregs; reg++) {
                 gen_aa32_ld_i32(s, tmp, addr, get_mem_index(s),
-                                s->be_data | size);
+                                s->be_data | size | align);
+                align = 0;
                 if ((rd & 1) && vec_size == 16) {
                     /* We cannot write 16 bytes at once because the
                      * destination is unaligned.
@@ -3527,6 +3587,26 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
             default:
                 abort();
             }
+            /* index_align asks for the element size for VLD1, twice it for
+             * VLD2, and for VLD4 four times it, or for 32-bit elements 8
+             * or 16 bytes; VLD3 asks for none. */
+            align = 0;
+            if (size == 2 ? (idx & 3) : (idx & 1)) {
+                switch (nregs) {
+                case 1:
+                    align = MO_ALIGN;
+                    break;
+                case 2:
+                    align = neon_align_op(size + 1);
+                    break;
+                case 4:
+                    align = neon_align_op(size == 2 ? size + (idx & 3)
+                                                    : size + 2);
+                    break;
+                default:
+                    break;
+                }
+            }
             if ((rd + stride * (nregs - 1)) > 31) {
                 /* Attempts to write off the end of the register file
                  * are UNPREDICTABLE; we choose to UNDEF because otherwise
@@ -3540,13 +3620,14 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
             for (reg = 0; reg < nregs; reg++) {
                 if (load) {
                     gen_aa32_ld_i32(s, tmp, addr, get_mem_index(s),
-                                    s->be_data | size);
+                                    s->be_data | size | align);
                     neon_store_element(tcg_ctx, rd, reg_idx, size, tmp);
                 } else { /* Store */
                     neon_load_element(tcg_ctx, tmp, rd, reg_idx, size);
                     gen_aa32_st_i32(s, tmp, addr, get_mem_index(s),
-                                    s->be_data | size);
+                                    s->be_data | size | align);
                 }
+                align = 0;
                 rd += stride;
                 tcg_gen_addi_i32(tcg_ctx, addr, addr, 1 << size);
             }
