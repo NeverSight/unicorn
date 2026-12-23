@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-22: counter-enable checks. */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -459,18 +460,19 @@ static int ctr(CPURISCVState *env, int csrno)
     }
 
     /*
-     * The counters are always enabled at run time on newer priv specs, as the
-     * CSR has changed from controlling that the counters can be read to
-     * controlling that the counters increment.
+     * mcounteren and scounteren decide whether a lower privilege level may
+     * read each counter, in every privileged spec version; mcountinhibit,
+     * not these, stops counters from incrementing. Below M-mode a read
+     * needs the mcounteren bit, and in U-mode also the scounteren bit when
+     * S-mode exists, as in later QEMU. A debugger reads any counter.
      */
-    if (env->priv_ver > PRIV_VERSION_1_09_1) {
+    if (env->debugger) {
         return 0;
     }
-
     if (env->priv < PRV_M) {
         ctr_en &= env->mcounteren;
     }
-    if (env->priv < PRV_S) {
+    if (env->priv < PRV_S && riscv_has_ext(env, RVS)) {
         ctr_en &= env->scounteren;
     }
     if (!(ctr_en & (1u << (csrno & 31)))) {

@@ -58,6 +58,54 @@ static void test_riscv_csr_api_in_user_mode(void)
     OK(uc_close(uc));
 }
 
+/* csrr a1, cycle; addi a2, x0, 1 */
+static const uint32_t read_cycle[] = {0xc00025f3, 0x00100613};
+/* csrr a1, hpmcounter3; addi a2, x0, 1 */
+static const uint32_t read_hpm3[] = {0xc03025f3, 0x00100613};
+
+static uc_err run_user_read(const uint32_t *user, uint64_t mcounteren,
+                            uint64_t scounteren, uint64_t *a2)
+{
+    uc_engine *uc = enter_user(user, 2 * sizeof(uint32_t), mcounteren,
+                               scounteren);
+    uc_err err = uc_emu_start(uc, ucode, ucode + 2 * sizeof(uint32_t), 0, 0);
+
+    *a2 = reg_read64(uc, UC_RISCV_REG_A2);
+    OK(uc_close(uc));
+    return err;
+}
+
+/* In U-mode a counter read needs its bit in mcounteren and, as S-mode is
+ * present, in scounteren; without them it is an illegal instruction. It
+ * used to retire on every privileged spec after 1.9.1. */
+static void test_riscv_user_counter_enable(void)
+{
+    uint64_t a2;
+
+    uc_assert_err(UC_ERR_EXCEPTION, run_user_read(read_cycle, 0, 0, &a2));
+    TEST_CHECK(a2 == 0);
+    uc_assert_err(UC_ERR_EXCEPTION, run_user_read(read_cycle, 1, 0, &a2));
+    TEST_CHECK(a2 == 0);
+    OK(run_user_read(read_cycle, 1, 1, &a2));
+    TEST_CHECK(a2 == 1);
+    uc_assert_err(UC_ERR_EXCEPTION, run_user_read(read_hpm3, 1, 1, &a2));
+    OK(run_user_read(read_hpm3, 8, 8, &a2));
+    TEST_CHECK(a2 == 1);
+}
+
+/* The register API reads counters whatever the enables say. */
+static void test_riscv_counter_api_read(void)
+{
+    static const uint32_t nops[] = {0x00000013, 0x00000013};
+    uc_engine *uc = enter_user(nops, sizeof(nops), 0, 0);
+    uint64_t cycle = 0;
+
+    OK(uc_reg_read(uc, UC_RISCV_REG_CYCLE, &cycle));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_riscv_csr_api_in_user_mode",
               test_riscv_csr_api_in_user_mode},
+             {"test_riscv_user_counter_enable", test_riscv_user_counter_enable},
+             {"test_riscv_counter_api_read", test_riscv_counter_api_read},
              {NULL, NULL}};
