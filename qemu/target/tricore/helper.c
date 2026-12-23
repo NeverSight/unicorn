@@ -19,6 +19,7 @@
    Modified for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
    Copyright 2022 Aptiv 
 */
+/* Modified by NeverD contributors, 2026-12-22: the FPU rounding mode. */
 
 #include "qemu/osdep.h"
 
@@ -129,7 +130,15 @@ void tricore_cpu_list(void)
 
 void fpu_set_state(CPUTriCoreState *env)
 {
-    set_float_rounding_mode(env->PSW & MASK_PSW_FPU_RM, &env->fp_status);
+    /* PSW.RM rounds to nearest, toward +inf, toward -inf or toward zero.
+     * The field went to softfloat in place, as a value no mode has. */
+    static const int rounding[] = {
+        float_round_nearest_even, float_round_up, float_round_down,
+        float_round_to_zero,
+    };
+
+    set_float_rounding_mode(rounding[extract32(env->PSW, 24, 2)],
+                            &env->fp_status);
     set_flush_inputs_to_zero(1, &env->fp_status);
     set_flush_to_zero(1, &env->fp_status);
     set_default_nan_mode(1, &env->fp_status);

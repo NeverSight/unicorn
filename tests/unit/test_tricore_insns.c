@@ -152,7 +152,34 @@ static void test_tricore_indirect_call_a11(void)
     OK(uc_close(uc));
 }
 
+/* mtcr psw, d5 sets PSW.RM; add.f d4, d3, d2 then rounds with it. */
+static uint32_t add_f(uint32_t rm, uint32_t a, uint32_t b)
+{
+    uint32_t insns[] = {0xcdu | 5u << 8 | 0xfe04u << 12,
+                        0x6bu | 2u << 8 | 1u << 16 | 2u << 20 | 3u << 24 |
+                            4u << 28};
+    RegValue regs[] = {{UC_TRICORE_REG_D2, a},
+                       {UC_TRICORE_REG_D3, b},
+                       {UC_TRICORE_REG_D5, PSW0 | rm << 24}};
+    uc_engine *uc = run(insns, sizeof(insns), regs, 3, 2);
+    uint32_t d4 = reg(uc, UC_TRICORE_REG_D4);
+
+    OK(uc_close(uc));
+    return d4;
+}
+
+/* 1.0 plus or minus 2^-30: only the directed modes round away. */
+static void test_tricore_rounding_mode(void)
+{
+    TEST_CHECK(add_f(0, 0x3f800000, 0x30800000) == 0x3f800000);
+    TEST_CHECK(add_f(1, 0x3f800000, 0x30800000) == 0x3f800001);
+    TEST_CHECK(add_f(2, 0xbf800000, 0xb0800000) == 0xbf800001);
+    TEST_CHECK(add_f(2, 0x3f800000, 0x30800000) == 0x3f800000);
+    TEST_CHECK(add_f(3, 0x3f800000, 0x30800000) == 0x3f800000);
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
+             {"test_tricore_rounding_mode", test_tricore_rounding_mode},
              {"test_tricore_indirect_call_a11", test_tricore_indirect_call_a11},
              {"test_tricore_insert_imask", test_tricore_insert_imask},
              {"test_tricore_dextr", test_tricore_dextr},
