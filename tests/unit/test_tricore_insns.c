@@ -241,7 +241,81 @@ static void test_tricore_psw_register_carry(void)
     OK(uc_close(uc));
 }
 
+/* The link word of a context save area, in FCX format. */
+static uint32_t csa_link(uint32_t addr)
+{
+    return ((addr >> 28) & 0xf) << 16 | ((addr & 0x0fffffff) >> 6);
+}
+
+/* call: PCXI takes ICR.CCPN, ICR.IE and UL = 1 in the positions of the
+ * model's ISA, and the address of the context save area. */
+static uint32_t call_pcxi(int model, uint32_t icr)
+{
+    uint32_t call = 0x6du | 0x10u << 16;
+    uint32_t csa = (uint32_t)data + 0x20000, psw = PSW0;
+    uint32_t fcx = csa_link(csa), lcx = fcx + 7;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_TRICORE, UC_MODE_LITTLE_ENDIAN, &uc));
+    OK(uc_ctl_set_cpu_model(uc, model));
+    OK(uc_mem_map(uc, code, 0x10000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, data, 0x40000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, PC0, &call, sizeof(call)));
+    for (int i = 0; i < 8; i++) {
+        uint32_t next = csa_link(csa + 64 * (i + 1));
+        OK(uc_mem_write(uc, csa + 64 * i, &next, sizeof(next)));
+    }
+    OK(uc_reg_write(uc, UC_TRICORE_REG_PSW, &psw));
+    OK(uc_reg_write(uc, UC_TRICORE_REG_FCX, &fcx));
+    OK(uc_reg_write(uc, UC_TRICORE_REG_LCX, &lcx));
+    OK(uc_reg_write(uc, UC_TRICORE_REG_ICR, &icr));
+    OK(uc_emu_start(uc, PC0, code + 0xfffe, 0, 1));
+    uint32_t pcxi = reg(uc, UC_TRICORE_REG_PCXI);
+    OK(uc_close(uc));
+    return pcxi ^ fcx;
+}
+
+static void test_tricore_call_pcxi_layout(void)
+{
+    /* TriCore 1.6: PCPN 29:22, PIE 21, UL 20; ICR.IE is bit 15. */
+    TEST_CHECK(call_pcxi(UC_CPU_TRICORE_TC27X, 1u << 15 | 5) ==
+               (5u << 22 | 1u << 21 | 1u << 20));
+    /* TriCore 1.3: PCPN 31:24, PIE 23, UL 22; ICR.IE is bit 8. */
+    TEST_CHECK(call_pcxi(UC_CPU_TRICORE_TC1797, 1u << 8 | 5) ==
+               (5u << 24 | 1u << 23 | 1u << 22));
+}
+
+/* enable and disable set and clear the ICR.IE bit of the model's ISA. */
+static void test_tricore_enable_disable(void)
+{
+    const struct {
+        int model;
+        uint32_t ie;
+    } models[] = {{UC_CPU_TRICORE_TC27X, 1u << 15}, {UC_CPU_TRICORE_TC1797, 1u << 8}};
+    uint32_t enable = 0x0300000d, disable = 0x0340000d;
+
+    for (int i = 0; i < 2; i++) {
+        uc_engine *uc;
+        uint32_t icr = 0, psw = PSW0;
+
+        OK(uc_open(UC_ARCH_TRICORE, UC_MODE_LITTLE_ENDIAN, &uc));
+        OK(uc_ctl_set_cpu_model(uc, models[i].model));
+        OK(uc_mem_map(uc, code, 0x10000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, PC0, &enable, sizeof(enable)));
+        OK(uc_mem_write(uc, PC0 + 4, &disable, sizeof(disable)));
+        OK(uc_reg_write(uc, UC_TRICORE_REG_PSW, &psw));
+        OK(uc_reg_write(uc, UC_TRICORE_REG_ICR, &icr));
+        OK(uc_emu_start(uc, PC0, code + 0xfffe, 0, 1));
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_ICR) == models[i].ie);
+        OK(uc_emu_start(uc, PC0 + 4, code + 0xfffe, 0, 1));
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_ICR) == 0);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
+             {"test_tricore_call_pcxi_layout", test_tricore_call_pcxi_layout},
+             {"test_tricore_enable_disable", test_tricore_enable_disable},
              {"test_tricore_psw_register_carry", test_tricore_psw_register_carry},
              {"test_tricore_mfcr_psw_keeps_rm", test_tricore_mfcr_psw_keeps_rm},
              {"test_tricore_cpu_model", test_tricore_cpu_model},

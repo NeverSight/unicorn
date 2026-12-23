@@ -8777,12 +8777,17 @@ static void decode_sys_interrupts(DisasContext *ctx)
         /* raise EXCP_DEBUG */
         break;
     case OPC2_32_SYS_DISABLE:
-        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR, ~MASK_ICR_IE_1_3);
+        /* ICR.IE moved from bit 8 to bit 15 in TriCore 1.6. */
+        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR,
+                        has_feature(ctx, TRICORE_FEATURE_161) ? ~MASK_ICR_IE_1_6
+                                                              : ~MASK_ICR_IE_1_3);
         break;
     case OPC2_32_SYS_DSYNC:
         break;
     case OPC2_32_SYS_ENABLE:
-        tcg_gen_ori_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR, MASK_ICR_IE_1_3);
+        tcg_gen_ori_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR,
+                       has_feature(ctx, TRICORE_FEATURE_161) ? MASK_ICR_IE_1_6
+                                                             : MASK_ICR_IE_1_3);
         break;
     case OPC2_32_SYS_ISYNC:
         break;
@@ -8826,7 +8831,8 @@ static void decode_sys_interrupts(DisasContext *ctx)
         if (has_feature(ctx, TRICORE_FEATURE_16)) {
             if ((ctx->hflags & TRICORE_HFLAG_KUU) == TRICORE_HFLAG_SM ||
                 (ctx->hflags & TRICORE_HFLAG_KUU) == TRICORE_HFLAG_UM1) {
-                tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR, tcg_ctx->cpu_gpr_d[r1], 8, 1);
+                tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR, tcg_ctx->cpu_gpr_d[r1],
+                                   has_feature(ctx, TRICORE_FEATURE_161) ? 15 : 8, 1);
             } /* else raise privilege trap */
         } else {
             generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
