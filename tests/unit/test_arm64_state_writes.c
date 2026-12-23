@@ -64,7 +64,78 @@ static void test_arm64_pstate_write_to_el0(void)
     OK(uc_close(uc));
 }
 
+/* Coprocessor registers through the register API. The translator computes
+ * CurrentEL and NZCV: a raw access read or wrote offset 0 of the CPU state
+ * instead. Operations such as DC ZVA, and other registers with no storage,
+ * are refused, as is a new value for a constant. A refused access only
+ * warns unless UC_IGNORE_REG_BREAK is set. */
+static void strict_register_errors(void)
+{
+#ifdef _WIN32
+    _putenv_s("UC_IGNORE_REG_BREAK", "1");
+#else
+    setenv("UC_IGNORE_REG_BREAK", "1", 1);
+#endif
+}
+
+static void test_arm64_cp_reg_computed(void)
+{
+    uc_engine *uc = open_arm64();
+    uc_arm64_cp_reg currentel = {.crn = 4, .crm = 2, .op0 = 3, .op1 = 0,
+                                 .op2 = 2};
+    uc_arm64_cp_reg nzcv = {.crn = 4, .crm = 2, .op0 = 3, .op1 = 3, .op2 = 0};
+    uint32_t flags = 0x60000000, pstate = PSTATE_DAIF | PSTATE_EL2H;
+
+    strict_register_errors();
+    OK(uc_reg_read(uc, UC_ARM64_REG_CP_REG, &currentel));
+    TEST_CHECK(currentel.val == 1 << 2);
+    OK(uc_reg_write(uc, UC_ARM64_REG_PSTATE, &pstate));
+    OK(uc_reg_read(uc, UC_ARM64_REG_CP_REG, &currentel));
+    TEST_CHECK(currentel.val == 2 << 2);
+    uc_assert_err(UC_ERR_ARG,
+                  uc_reg_write(uc, UC_ARM64_REG_CP_REG, &currentel));
+
+    OK(uc_reg_write(uc, UC_ARM64_REG_NZCV, &flags));
+    OK(uc_reg_read(uc, UC_ARM64_REG_CP_REG, &nzcv));
+    TEST_CHECK(nzcv.val == 0x60000000);
+    nzcv.val = 0x90000000;
+    OK(uc_reg_write(uc, UC_ARM64_REG_CP_REG, &nzcv));
+    OK(uc_reg_read(uc, UC_ARM64_REG_NZCV, &flags));
+    TEST_CHECK(flags == 0x90000000);
+    OK(uc_close(uc));
+}
+
+static void test_arm64_cp_reg_refused(void)
+{
+    uc_engine *uc = open_arm64();
+    uc_arm64_cp_reg dc_zva = {.crn = 7, .crm = 4, .op0 = 1, .op1 = 3, .op2 = 1};
+    uc_arm64_cp_reg isar1 = {.crn = 0, .crm = 6, .op0 = 3, .op1 = 0, .op2 = 1};
+    uc_arm64_cp_reg tpidr = {.crn = 13, .crm = 0, .op0 = 3, .op1 = 3,
+                             .op2 = 2, .val = 0x1234};
+    uint64_t constant;
+
+    strict_register_errors();
+    uc_assert_err(UC_ERR_ARG, uc_reg_read(uc, UC_ARM64_REG_CP_REG, &dc_zva));
+    uc_assert_err(UC_ERR_ARG, uc_reg_write(uc, UC_ARM64_REG_CP_REG, &dc_zva));
+
+    OK(uc_reg_read(uc, UC_ARM64_REG_CP_REG, &isar1));
+    constant = isar1.val;
+    OK(uc_reg_write(uc, UC_ARM64_REG_CP_REG, &isar1));
+    isar1.val = constant ^ 1;
+    uc_assert_err(UC_ERR_ARG, uc_reg_write(uc, UC_ARM64_REG_CP_REG, &isar1));
+    OK(uc_reg_read(uc, UC_ARM64_REG_CP_REG, &isar1));
+    TEST_CHECK(isar1.val == constant);
+
+    OK(uc_reg_write(uc, UC_ARM64_REG_CP_REG, &tpidr));
+    tpidr.val = 0;
+    OK(uc_reg_read(uc, UC_ARM64_REG_CP_REG, &tpidr));
+    TEST_CHECK(tpidr.val == 0x1234);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm64_pstate_write_sets_el",
               test_arm64_pstate_write_sets_el},
              {"test_arm64_pstate_write_to_el0", test_arm64_pstate_write_to_el0},
+             {"test_arm64_cp_reg_computed", test_arm64_cp_reg_computed},
+             {"test_arm64_cp_reg_refused", test_arm64_cp_reg_refused},
              {NULL, NULL}};

@@ -1,6 +1,8 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
+/* Modified by NeverD contributors, 2026-12-22: coprocessor registers the
+ * register API cannot access. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -11,6 +13,7 @@
 #include "uc_priv.h"
 #include "unicorn_common.h"
 #include "unicorn.h"
+#include "unicorn_cp_reg.h"
 #include "stdio.h"
 #include "inttypes.h"
 
@@ -174,7 +177,7 @@ static uc_err read_cp_reg(CPUARMState *env, uc_arm_cp_reg *cp)
         cpu->cp_regs, ENCODE_CP_REG(cp->cp, cp->is64, ns, cp->crn, cp->crm,
                                     cp->opc1, cp->opc2));
 
-    if (!ri) {
+    if (!ri || !uc_arm_cp_reg_readable(ri)) {
         return UC_ERR_ARG;
     }
 
@@ -209,6 +212,16 @@ static uc_err write_cp_reg(CPUARMState *env, uc_arm_cp_reg *cp)
 
     if (!cp->is64) {
         cp->val = cp->val & 0xFFFFFFFF;
+    }
+
+    /* Writing a constant its own value changes nothing; another fails. */
+    if (ri->type & ARM_CP_CONST) {
+        uint64_t constant = cp->is64 ? ri->resetvalue
+                                     : ri->resetvalue & 0xFFFFFFFF;
+        return cp->val == constant ? UC_ERR_OK : UC_ERR_ARG;
+    }
+    if (!uc_arm_cp_reg_writable(ri)) {
+        return UC_ERR_ARG;
     }
 
     if (ri->raw_writefn) {
