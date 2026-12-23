@@ -4,6 +4,8 @@
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-22: external RAM aliases, small
  *  dispatches and host writes during runs.
+ *  Modified by NeverD contributors, 2026-12-23: host writes invalidate
+ *  translated code on every target.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1839,7 +1841,6 @@ static bool prepare_mmio_access(MemoryRegion *mr)
     return true;
 }
 
-#ifdef TARGET_I386
 /* A host edit can affect reusable translations, even through a
  * non-executable alias. Use RAM offsets, never a guest virtual lookup.
  * An edit from a callback during a run takes effect at the next block
@@ -1874,7 +1875,6 @@ static void invalidate_host_write(struct uc_struct *uc, MemoryRegion *mr,
     }
     mmap_unlock();
 }
-#endif
 
 /* Called within RCU critical section.  */
 static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, hwaddr addr,
@@ -1905,9 +1905,7 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
             /* RAM case */
             ram_ptr = qemu_ram_ptr_length(fv->root->uc, mr->ram_block, addr1, &l, false);
             memcpy(ram_ptr, buf, l);
-#ifdef TARGET_I386
             invalidate_host_write(uc, mr, (uintptr_t)ram_ptr, l);
-#endif
         }
 
         if (release_lock) {
