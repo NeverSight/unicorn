@@ -48,5 +48,15 @@ static void test_arm_neon_vqdmull_u(void)
     TEST_CHECK(undefined(0xf3a2c9a4));  /* VQDMLAL with U set, as before */
 }
 
+/* VMUL (floating-point) has no encoding with size bit 1 set, unlike VMLA
+ * and VMLS, whose op it is; it ran as VMUL. */
+static void test_arm_neon_vmul_float_op(void)
+{
+    TEST_CHECK(!undefined(0xf3470d9e)); /* vmul.f32 d16, d23, d14 */
+    TEST_CHECK(undefined(0xf3670d9e));  /* the same with size bit 1 set */
+    TEST_CHECK(!undefined(0xf2670d9e)); /* vmls.f32 d16, d23, d14 */
+}
+
 TEST_LIST = {{"test_arm_neon_vqdmull_u", test_arm_neon_vqdmull_u},
+             {"test_arm_neon_vmul_float_op", test_arm_neon_vmul_float_op},
              {NULL, NULL}};
