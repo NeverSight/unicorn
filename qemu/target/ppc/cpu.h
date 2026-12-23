@@ -2,6 +2,8 @@
  *  PowerPC emulation cpu definitions for qemu.
  *
  *  Copyright (c) 2003-2007 Jocelyn Mayer
+ *  Modified by NeverD contributors, 2026-12-23: the ISA 2.06 BCD assist
+ *  instruction flag.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
