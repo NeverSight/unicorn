@@ -15,6 +15,9 @@
  *
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+ *
+ * Modified by NeverD contributors, 2026-12-23: divde and divdeu set OV
+ * exactly when the quotient does not fit; OV32 follows OV.
  */
 
 #include "qemu/osdep.h"
@@ -30,12 +33,13 @@
 /*****************************************************************************/
 /* Fixed point operations helpers */
 
+/* ISA 3.0 sets OV32 with OV; earlier processors do not read OV32. */
 static inline void helper_update_ov_legacy(CPUPPCState *env, int ov)
 {
     if (unlikely(ov)) {
-        env->so = env->ov = 1;
+        env->so = env->ov = env->ov32 = 1;
     } else {
-        env->ov = 0;
+        env->ov = env->ov32 = 0;
     }
 }
 
@@ -101,15 +105,36 @@ target_ulong helper_divwe(CPUPPCState *env, target_ulong ra, target_ulong rb,
 
 #if defined(TARGET_PPC64)
 
+/*
+ * The quotient of HI * 2^64 by D, for HI < D: it fits in 64 bits. A
+ * shift-and-subtract loop, portable to hosts without 128-bit integers.
+ */
+static uint64_t div_hi64(uint64_t hi, uint64_t d)
+{
+    uint64_t q = 0;
+    int i;
+
+    for (i = 0; i < 64; i++) {
+        uint64_t carry = hi >> 63;
+
+        hi <<= 1;
+        q <<= 1;
+        if (carry || hi >= d) {
+            hi -= d;
+            q |= 1;
+        }
+    }
+    return q;
+}
+
 uint64_t helper_divdeu(CPUPPCState *env, uint64_t ra, uint64_t rb, uint32_t oe)
 {
     uint64_t rt = 0;
-    int overflow = 0;
+    /* The quotient of RA * 2^64 by RB fits in 64 bits when RA < RB. */
+    int overflow = rb == 0 || ra >= rb;
 
-    overflow = divu128(&rt, &ra, rb);
-
-    if (unlikely(overflow)) {
-        rt = 0; /* Undefined */
+    if (!overflow) {
+        rt = div_hi64(ra, rb);
     }
 
     if (oe) {
@@ -124,10 +149,23 @@ uint64_t helper_divde(CPUPPCState *env, uint64_t rau, uint64_t rbu, uint32_t oe)
     int64_t rt = 0;
     int64_t ra = (int64_t)rau;
     int64_t rb = (int64_t)rbu;
-    int overflow = divs128(&rt, &ra, rb);
+    bool neg = (ra < 0) != (rb < 0);
+    uint64_t ma = ra < 0 ? -(uint64_t)ra : (uint64_t)ra;
+    uint64_t mb = rb < 0 ? -(uint64_t)rb : (uint64_t)rb;
+    int overflow = rb == 0 || ma >= mb;
 
-    if (unlikely(overflow)) {
-        rt = 0; /* Undefined */
+    /*
+     * The quotient of RA * 2^64 by RB must be representable in 64 signed
+     * bits: at most 2^63 - 1, or 2^63 when negative.
+     */
+    if (!overflow) {
+        uint64_t mq = div_hi64(ma, mb);
+
+        if (mq > (uint64_t)INT64_MAX + neg) {
+            overflow = 1;
+        } else {
+            rt = neg ? -(int64_t)(mq - 1) - 1 : (int64_t)mq;
+        }
     }
 
     if (oe) {

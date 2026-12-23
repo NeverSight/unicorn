@@ -187,6 +187,34 @@ static void test_p9_mffsl_ni(void)
     OK(uc_close(uc));
 }
 
+/* divde 3, 4, 5 of 1 by 5 is 2^64 / 5; divdeo of 3 by 5 overflows and
+ * sets OV and OV32. */
+static void test_p9_divde(void)
+{
+    uc_engine *uc = p9_open(0x7c642b52);
+    uint64_t r4 = 1, r5 = 5, r3 = 0;
+    uint32_t xer = 0;
+
+    OK(uc_reg_write(uc, UC_PPC_REG_4, &r4));
+    OK(uc_reg_write(uc, UC_PPC_REG_5, &r5));
+    p9_run(uc);
+    OK(uc_reg_read(uc, UC_PPC_REG_3, &r3));
+    TEST_CHECK(r3 == 0x3333333333333333ULL);
+    TEST_MSG("divde: r3 %016" PRIx64, r3);
+    OK(uc_close(uc));
+
+    uc = p9_open(0x7c642f52);
+    r4 = 3;
+    OK(uc_reg_write(uc, UC_PPC_REG_XER, &xer));
+    OK(uc_reg_write(uc, UC_PPC_REG_4, &r4));
+    OK(uc_reg_write(uc, UC_PPC_REG_5, &r5));
+    p9_run(uc);
+    OK(uc_reg_read(uc, UC_PPC_REG_XER, &xer));
+    TEST_CHECK((xer & 0xc0080000) == 0xc0080000);
+    TEST_MSG("divdeo: xer 0x%08x", xer);
+    OK(uc_close(uc));
+}
+
 typedef struct {
     const char *name;
     uint32_t insn;
@@ -242,6 +270,7 @@ TEST_LIST = {
     {"test_p9_xsmaxcdp_registers", test_p9_xsmaxcdp_registers},
     {"test_p9_xscmpudp_unordered", test_p9_xscmpudp_unordered},
     {"test_p9_mffsl_ni", test_p9_mffsl_ni},
+    {"test_p9_divde", test_p9_divde},
     {"test_p9_decode", test_p9_decode},
     {"test_p9_addex_no_record", test_p9_addex_no_record},
     {NULL, NULL}};
