@@ -19,7 +19,8 @@
 
 /* Modified by NeverD contributors, 2026-12-23: SPARC64 ASIs this processor
    does not define trap instead of reading 0 or dropping the store, and
-   no-fault loads with the D-MMU disabled read memory without translation. */
+   no-fault loads with the D-MMU disabled read memory without translation;
+   a load through a twin ASI that reaches the helper traps. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -1291,6 +1292,9 @@ uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
     case ASI_REAL_IO_L: /* Bypass, non-cacheable LE */
     case ASI_N:  /* Nucleus */
     case ASI_NL: /* Nucleus Little Endian (LE) */
+        /* These are always handled inline.  */
+        g_assert_not_reached();
+
     case ASI_NUCLEUS_QUAD_LDD:   /* Nucleus quad LDD 128 bit atomic */
     case ASI_NUCLEUS_QUAD_LDD_L: /* Nucleus quad LDD 128 bit atomic LE */
     case ASI_TWINX_AIUP:   /* As if user primary, twinx */
@@ -1306,8 +1310,10 @@ uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
     case ASI_TWINX_PL: /* Primary, twinx, LE */
     case ASI_TWINX_S:  /* Secondary, twinx */
     case ASI_TWINX_SL: /* Secondary, twinx, LE */
-        /* These are always handled inline.  */
-        g_assert_not_reached();
+        /* The twin ASIs serve ldda and stda, which the translator handles
+           inline; any other load through them, once aligned, is a data
+           access trap. */
+        cpu_raise_exception_ra(env, TT_DATA_ACCESS, GETPC());
 
     case ASI_UPA_CONFIG: /* UPA config */
         /* XXX */

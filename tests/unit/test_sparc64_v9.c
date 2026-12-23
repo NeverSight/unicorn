@@ -119,6 +119,36 @@ static void test_sparc64_asi_accesses(void)
     OK(uc_close(uc));
 }
 
+/* A floating-point load through a twin ASI, which only ldda and stda
+ * use, checks its alignment and then raises the data access trap. */
+static void test_sparc64_fp_twin_asi_loads(void)
+{
+    static const struct {
+        uint8_t insn[4];
+        uint64_t offset;
+        uint32_t trap;
+    } cases[] = {
+        {{0xc1, 0x9a, 0x1c, 0x40}, 4, 0x34}, /* ldda [%o0] 0xe2, %f0 */
+        {{0xc1, 0x9a, 0x1c, 0x40}, 0, 0x32},
+        {{0xc3, 0x82, 0x1c, 0x40}, 2, 0x34}, /* lda [%o0] 0xe2, %f1 */
+        {{0xc3, 0x82, 0x1c, 0x40}, 0, 0x32},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc = open_sparc64(cases[i].insn, 4);
+        uc_hook hook;
+        uint32_t trap = 0;
+        uint64_t o0 = data_start + cases[i].offset;
+
+        OK(uc_reg_write(uc, UC_SPARC_REG_O0, &o0));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, hook_trap, &trap, 1, 0));
+        OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+        TEST_CHECK(trap == cases[i].trap);
+        TEST_MSG("case %u: trap %x", (unsigned)i, trap);
+        OK(uc_close(uc));
+    }
+}
+
 /* FPSUB16 computed rs2 - rs1, and the partitioned compares were
  * unsigned. */
 static void test_sparc64_vis_partitioned(void)
@@ -245,6 +275,7 @@ static void test_sparc64_sll_all_bits(void)
 
 TEST_LIST = {{"test_sparc64_reserved_fields", test_sparc64_reserved_fields},
              {"test_sparc64_asi_accesses", test_sparc64_asi_accesses},
+             {"test_sparc64_fp_twin_asi_loads", test_sparc64_fp_twin_asi_loads},
              {"test_sparc64_vis_partitioned", test_sparc64_vis_partitioned},
              {"test_sparc64_vis_edge", test_sparc64_vis_edge},
              {"test_sparc64_vis_array", test_sparc64_vis_array},

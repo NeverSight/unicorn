@@ -25,7 +25,8 @@
    15 writes other than SIR are illegal; EDGE leaves its sources alone and
    applies the right edge only within one 8-byte block; the VIS 8x16
    multiplies, FPMERGE and FEXPAND read single-precision sources where VIS
-   defines them. */
+   defines them; floating-point loads through twin ASIs check alignment
+   before their data access trap. */
 
 #include "qemu/osdep.h"
 
@@ -2620,12 +2621,6 @@ static void gen_ldf_asi(DisasContext *dc, TCGv addr,
         }
         break;
 
-    case GET_ASI_DTWINX:
-        /* The twin ASIs belong to ldda and stda, and the integer helper
-           does not take them: reject them as stfa does.  */
-        gen_exception(dc, TT_ILL_INSN);
-        break;
-
     case GET_ASI_SHORT:
         /* Valid for lddfa only.  */
         if (size == 8) {
@@ -2645,7 +2640,9 @@ static void gen_ldf_asi(DisasContext *dc, TCGv addr,
             /* According to the table in the UA2011 manual, the only
                other asis that are valid for ldfa/lddfa/ldqfa are
                the NO_FAULT asis.  We still need a helper for these,
-               but we can just use the integer asi helper for them.  */
+               but we can just use the integer asi helper for them.
+               It checks the alignment of the others, the twin ASIs
+               among them, before it raises their data access trap.  */
             switch (size) {
             case 4:
                 d64 = tcg_temp_new_i64(tcg_ctx);
