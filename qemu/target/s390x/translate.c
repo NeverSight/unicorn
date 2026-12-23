@@ -3,6 +3,8 @@
  *
  *  Copyright (c) 2009 Ulrich Hecht
  *  Copyright (c) 2010 Alexander Graf
+ *  Modified by NeverD contributors, 2026-12-23: the access register LOAD
+ *  ADDRESS EXTENDED sets.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3432,6 +3434,7 @@ static DisasJumpType op_mov2e(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int b2 = get_field(s, b2);
+    int r1 = get_field(s, r1);
     TCGv ar1 = tcg_temp_new_i64(tcg_ctx);
 
     o->out = o->in2;
@@ -3439,26 +3442,31 @@ static DisasJumpType op_mov2e(DisasContext *s, DisasOps *o)
     o->in2 = NULL;
     o->g_in2 = false;
 
+    /*
+     * Access register R1 gets the ALET of the current address space: 0 in
+     * the primary space, 1 in the secondary space, 2 in the home space, and
+     * in access-register mode that of access register B2 (0 for B2 = 0).
+     */
     switch (s->base.tb->flags & FLAG_MASK_ASC) {
     case PSW_ASC_PRIMARY >> FLAG_MASK_PSW_SHIFT:
         tcg_gen_movi_i64(tcg_ctx, ar1, 0);
         break;
     case PSW_ASC_ACCREG >> FLAG_MASK_PSW_SHIFT:
-        tcg_gen_movi_i64(tcg_ctx, ar1, 1);
-        break;
-    case PSW_ASC_SECONDARY >> FLAG_MASK_PSW_SHIFT:
         if (b2) {
             tcg_gen_ld32u_i64(tcg_ctx, ar1, tcg_ctx->cpu_env, offsetof(CPUS390XState, aregs[b2]));
         } else {
             tcg_gen_movi_i64(tcg_ctx, ar1, 0);
         }
         break;
+    case PSW_ASC_SECONDARY >> FLAG_MASK_PSW_SHIFT:
+        tcg_gen_movi_i64(tcg_ctx, ar1, 1);
+        break;
     case PSW_ASC_HOME >> FLAG_MASK_PSW_SHIFT:
         tcg_gen_movi_i64(tcg_ctx, ar1, 2);
         break;
     }
 
-    tcg_gen_st32_i64(tcg_ctx, ar1, tcg_ctx->cpu_env, offsetof(CPUS390XState, aregs[1]));
+    tcg_gen_st32_i64(tcg_ctx, ar1, tcg_ctx->cpu_env, offsetof(CPUS390XState, aregs[r1]));
     tcg_temp_free_i64(tcg_ctx, ar1);
 
     return DISAS_NEXT;
