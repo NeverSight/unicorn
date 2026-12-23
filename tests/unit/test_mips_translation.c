@@ -4,7 +4,8 @@
 
 /* Each translated instruction used to keep a temporary to the end of its
  * block, so a block of about 390 instructions ran out of them and
- * corrupted the translation. */
+ * corrupted the translation. A code fetch that faulted during a
+ * translation left state behind that crashed the next one. */
 
 static const uint64_t code_start = 0x10000;
 
@@ -72,6 +73,31 @@ static void test_mips64_long_block(void)
     check_long_block(UC_MODE_MIPS64 | UC_MODE_BIG_ENDIAN, true);
 }
 
+/* The jump goes to address 0, which is not mapped: its translation starts
+ * and faults fetching the first instruction. Later translations work. */
+static void test_mips_translation_after_fetch_fault(void)
+{
+    /* move $t9, $gp; move $t7, $ra; jalr $t9; addiu $t8, $zero, 0x10 */
+    static const char code[] = "\x25\xc8\x80\x03\x25\x78\xe0\x03"
+                               "\x09\xf8\x20\x03\x10\x00\x18\x24";
+    uc_engine *uc;
+    uint32_t t8 = 0;
+
+    OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_LITTLE_ENDIAN, &uc));
+    OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+    uc_assert_err(UC_ERR_FETCH_UNMAPPED,
+                  uc_emu_start(uc, 0x1000, (uint64_t)-1, 0, 5));
+    uc_assert_err(UC_ERR_FETCH_UNMAPPED,
+                  uc_emu_start(uc, 0x1004, (uint64_t)-1, 0, 5));
+    OK(uc_emu_start(uc, 0x100c, 0x1010, 0, 0));
+    OK(uc_reg_read(uc, UC_MIPS_REG_T8, &t8));
+    TEST_CHECK(t8 == 0x10);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_mips32_long_block", test_mips32_long_block},
              {"test_mips64_long_block", test_mips64_long_block},
+             {"test_mips_translation_after_fetch_fault",
+              test_mips_translation_after_fetch_fault},
              {NULL, NULL}};

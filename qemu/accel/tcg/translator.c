@@ -1,6 +1,7 @@
 /*
  * Generic intermediate code generation.
- * Modified by NeverD contributors, 2026-12-19: trace invalidation at mutation.
+ * Modified by NeverD contributors, 2026-12-22: trace invalidation at mutation,
+ * block instruction counts and the state a faulting translation leaves.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -91,6 +92,11 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
 
     ops->init_disas_context(db, cpu);
     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
+
+    /* A fault while fetching code ends a translation before its target
+     * frees the delay slot flag. Its temporaries are gone: do not read it
+     * at the start of this block. */
+    tcg_ctx->delay_slot_flag = NULL;
 
     /* Reset the temp count so that we can identify leaks */
     tcg_clear_temp_count();
