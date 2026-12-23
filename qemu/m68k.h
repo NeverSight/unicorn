@@ -1433,6 +1433,7 @@
 #define helper_bfffo_mem helper_bfffo_mem_m68k
 #define helper_chk helper_chk_m68k
 #define helper_chk2 helper_chk2_m68k
+#define helper_cmp2 helper_cmp2_m68k
 #define floatx80_mod floatx80_mod_m68k
 #define floatx80_getman floatx80_getman_m68k
 #define floatx80_getexp floatx80_getexp_m68k

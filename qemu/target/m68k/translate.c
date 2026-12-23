@@ -21,7 +21,8 @@
    condition codes around code hooks, reserved FPU predicates and FPU
    operands too wide for a data register.
    Modified by NeverD contributors, 2026-12-23: the MOVE from SR
-   privilege; TRAPcc, TPF, TRAPV and RTR. */
+   privilege; TRAPcc, TPF, TRAPV and RTR; CMP2, the PC after a CHK2 trap,
+   and CMP2 and CHK2 operands that are not control addresses. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -4681,12 +4682,13 @@ DISAS_INSN(chk2)
     }
 
     ext = read_im16(env, s);
-    if ((ext & 0x0800) == 0) {
-        gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
+
+    /* Control addressing modes only */
+    addr1 = gen_lea(env, s, insn, OS_UNSIZED);
+    if (IS_NULL_QREG(addr1)) {
+        gen_addr_fault(s);
         return;
     }
-
-    addr1 = gen_lea(env, s, insn, OS_UNSIZED);
     addr2 = tcg_temp_new(tcg_ctx);
     tcg_gen_addi_i32(tcg_ctx, addr2, addr1, opsize_bytes(opsize));
 
@@ -4703,7 +4705,14 @@ DISAS_INSN(chk2)
     }
 
     gen_flush_flags(s);
-    gen_helper_chk2(tcg_ctx, tcg_ctx->cpu_env, reg, bound1, bound2);
+    if ((ext & 0x0800) == 0) {
+        gen_helper_cmp2(tcg_ctx, tcg_ctx->cpu_env, reg, bound1, bound2);
+    } else {
+        TCGv_i32 ilen = tcg_const_i32(tcg_ctx, s->pc - s->base.pc_next);
+
+        gen_helper_chk2(tcg_ctx, tcg_ctx->cpu_env, reg, bound1, bound2, ilen);
+        tcg_temp_free_i32(tcg_ctx, ilen);
+    }
     tcg_temp_free(tcg_ctx, reg);
     tcg_temp_free(tcg_ctx, bound1);
     tcg_temp_free(tcg_ctx, bound2);

@@ -5835,6 +5835,7 @@ helper_bfffo_reg \
 helper_bfffo_mem \
 helper_chk \
 helper_chk2 \
+helper_cmp2 \
 floatx80_mod \
 floatx80_getman \
 floatx80_getexp \

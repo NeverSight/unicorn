@@ -139,7 +139,69 @@ static void test_m68k_rtr(void)
     OK(uc_close(uc));
 }
 
+/* CMP2 was an illegal instruction: it sets Z and C as CHK2 does, without
+ * the exception. A CHK2 trap reported the PC four bytes on whatever the
+ * instruction's length; an operand that is not a control address used a
+ * null address. */
+static void test_m68k_cmp2_chk2(void)
+{
+    static const uint8_t bounds[2] = {0x10, 0x20};
+    static const struct {
+        uint16_t words[3];
+        size_t n;
+        uint32_t d1;
+        int intno;
+        uint32_t ccr;
+    } cases[] = {
+        {{0x00d0, 0x1000}, 2, 0x15, -1, 0x00},          /* cmp2.b (%a0), %d1 */
+        {{0x00d0, 0x1000}, 2, 0x20, -1, 0x04},
+        {{0x00d0, 0x1000}, 2, 0x30, -1, 0x01},
+        {{0x00d0, 0x1800}, 2, 0x30, 6, 0x01},           /* chk2.b (%a0), %d1 */
+        {{0x00e8, 0x1800, 0x0010}, 3, 0x05, 6, 0x01},   /* chk2.b (16,%a0), %d1 */
+        {{0x00c0, 0x1800}, 2, 0x05, 3, 0x00},           /* chk2.b %d0, %d1 */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint8_t code[8];
+        uint32_t sr = 0, sp = (uint32_t)stack_top, a0 = 0x20100, ccr = 0;
+
+        for (size_t k = 0; k < cases[i].n; k++) {
+            code[2 * k] = cases[i].words[k] >> 8;
+            code[2 * k + 1] = cases[i].words[k] & 0xff;
+        }
+        OK(uc_open(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, &uc));
+        OK(uc_ctl_set_cpu_model(uc, UC_CPU_M68K_M68040));
+        OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x20000, 0x2000, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, code_start, code, 2 * cases[i].n));
+        OK(uc_mem_write(uc, a0, bounds, sizeof(bounds)));
+        OK(uc_mem_write(uc, a0 + 16, bounds, sizeof(bounds)));
+        OK(uc_reg_write(uc, UC_M68K_REG_SR, &sr));
+        OK(uc_reg_write(uc, UC_M68K_REG_A7, &sp));
+        OK(uc_reg_write(uc, UC_M68K_REG_A0, &a0));
+        OK(uc_reg_write(uc, UC_M68K_REG_D1, &cases[i].d1));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
+        last_intno = -1;
+        OK(uc_emu_start(uc, code_start, code_start + 2 * cases[i].n, 0, 0));
+        TEST_CHECK(last_intno == cases[i].intno);
+        TEST_MSG("case %u: intno %d", (unsigned)i, last_intno);
+        if (last_intno == 6) {
+            TEST_CHECK(trap_pc == code_start + 2 * cases[i].n);
+            TEST_MSG("case %u: trap pc %x", (unsigned)i, trap_pc);
+        }
+        if (last_intno != 3) {
+            OK(uc_reg_read(uc, UC_M68K_REG_SR, &ccr));
+            TEST_CHECK((ccr & 0x1f) == cases[i].ccr);
+            TEST_MSG("case %u: ccr %x", (unsigned)i, ccr & 0x1f);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_m68k_move_from_sr_privilege", test_m68k_move_from_sr_privilege},
+             {"test_m68k_cmp2_chk2", test_m68k_cmp2_chk2},
              {"test_m68k_trapcc", test_m68k_trapcc},
              {"test_m68k_rtr", test_m68k_rtr},
              {NULL, NULL}};
