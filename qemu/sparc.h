@@ -193,6 +193,7 @@
 #define float64r32_div float64r32_div_sparc
 #define float64r32_muladd float64r32_muladd_sparc
 #define float64r32_sqrt float64r32_sqrt_sparc
+#define cpu_interrupt_handler cpu_interrupt_handler_sparc
 #define float16_div float16_div_sparc
 #define float32_div float32_div_sparc
 #define float64_div float64_div_sparc

@@ -193,6 +193,7 @@
 #define float64r32_div float64r32_div_mips
 #define float64r32_muladd float64r32_muladd_mips
 #define float64r32_sqrt float64r32_sqrt_mips
+#define cpu_interrupt_handler cpu_interrupt_handler_mips
 #define float16_div float16_div_mips
 #define float32_div float32_div_mips
 #define float64_div float64_div_mips
