@@ -350,6 +350,86 @@ static void test_p9_hash_nop(void)
     OK(uc_close(uc));
 }
 
+/* vrlwmi 3, 4, 5: a word's mask end is five bits; 0x3f is 31. */
+static void test_p9_vrlwmi_word_fields(void)
+{
+    uc_engine *uc = p9_open(0x10642885);
+    uint64_t hi, lo;
+
+    set_vs(uc, 36, 0x1234567812345678ULL, 0x1234567812345678ULL);
+    set_vs(uc, 37, 0x00003f0400003f04ULL, 0x00003f0400003f04ULL);
+    set_vs(uc, 35, 0, 0);
+    p9_run(uc);
+    get_vs(uc, 35, &hi, &lo);
+    TEST_CHECK(hi == 0x2345678123456781ULL && lo == 0x2345678123456781ULL);
+    TEST_MSG("v3 %016" PRIx64 " %016" PRIx64, hi, lo);
+    OK(uc_close(uc));
+}
+
+/* dtstsfi 1, 33, 2: UIM is six bits, so 33 against the two digits of 12
+ * is greater, not 1 against them. */
+static void test_p9_dtstsfi_uim(void)
+{
+    uc_engine *uc = p9_open(0xeca11546);
+    uint64_t f2 = 0x2238000000000012ULL;
+    uint32_t cr = 0;
+
+    OK(uc_reg_write(uc, UC_PPC_REG_CR, &cr));
+    OK(uc_reg_write(uc, UC_PPC_REG_FPR2, &f2));
+    p9_run(uc);
+    OK(uc_reg_read(uc, UC_PPC_REG_CR, &cr));
+    TEST_CHECK(((cr >> 24) & 0xf) == 0x4);
+    TEST_MSG("cr 0x%08x", cr);
+    OK(uc_close(uc));
+}
+
+/* denbcd 0, 3, 4 of an invalid digit gives the default NaN. */
+static void test_p9_denbcd_invalid(void)
+{
+    uc_engine *uc = p9_open(0xec602684);
+    uint64_t f4 = 0xf, f3 = 0;
+    uint32_t fpscr = 0;
+
+    OK(uc_reg_write(uc, UC_PPC_REG_FPSCR, &fpscr));
+    OK(uc_reg_write(uc, UC_PPC_REG_FPR4, &f4));
+    p9_run(uc);
+    OK(uc_reg_read(uc, UC_PPC_REG_FPR3, &f3));
+    TEST_CHECK(f3 == 0x7c00000000000000ULL);
+    TEST_MSG("f3 %016" PRIx64, f3);
+    OK(uc_close(uc));
+}
+
+/* vinsertd 3, 4, 9: an index past the last doubleword inserts nothing. */
+static void test_p9_vinsertd_out_of_range(void)
+{
+    uc_engine *uc = p9_open(0x106923cd);
+    uint64_t hi, lo;
+
+    set_vs(uc, 35, 0x1111, 0x2222);
+    set_vs(uc, 36, 0x3333, 0x4444);
+    p9_run(uc);
+    get_vs(uc, 35, &hi, &lo);
+    TEST_CHECK(hook_count == 0 && hi == 0x1111 && lo == 0x2222);
+    TEST_MSG("v3 %016" PRIx64 " %016" PRIx64, hi, lo);
+    OK(uc_close(uc));
+}
+
+/* vnmsubfp 3, 4, 5, 6 in non-Java mode treats a denormal VRB as zero:
+ * -(0 * 1 - 0) is -0. */
+static void test_p9_vnmsubfp_nj(void)
+{
+    uc_engine *uc = p9_open(0x1064316f);
+    uint64_t hi, lo;
+
+    set_vs(uc, 36, 0, 0);
+    set_vs(uc, 37, 0x3f8000003f800000ULL, 0x3f8000003f800000ULL);
+    set_vs(uc, 38, 0x000fffff000fffffULL, 0x000fffff000fffffULL);
+    p9_run(uc);
+    get_vs(uc, 35, &hi, &lo);
+    TEST_CHECK(hi == 0x8000000080000000ULL && lo == 0x8000000080000000ULL);
+    TEST_MSG("v3 %016" PRIx64 " %016" PRIx64, hi, lo);
+    OK(uc_close(uc));
+}
 
 TEST_LIST = {
     {"test_p9_scalar_results_clear_dw1", test_p9_scalar_results_clear_dw1},
@@ -367,4 +447,9 @@ TEST_LIST = {
     {"test_p9_bcd_assist", test_p9_bcd_assist},
     {"test_p9_lxvwsx", test_p9_lxvwsx},
     {"test_p9_hash_nop", test_p9_hash_nop},
+    {"test_p9_vrlwmi_word_fields", test_p9_vrlwmi_word_fields},
+    {"test_p9_dtstsfi_uim", test_p9_dtstsfi_uim},
+    {"test_p9_denbcd_invalid", test_p9_denbcd_invalid},
+    {"test_p9_vinsertd_out_of_range", test_p9_vinsertd_out_of_range},
+    {"test_p9_vnmsubfp_nj", test_p9_vnmsubfp_nj},
     {NULL, NULL}};

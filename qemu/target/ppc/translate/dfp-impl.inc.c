@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-23: the UIM of dtstsfi and
+   dtstsfiq is six bits. */
 /*** Decimal Floating Point ***/
 
 static inline TCGv_ptr gen_fprp_ptr(TCGContext *tcg_ctx, int reg)
@@ -58,7 +60,8 @@ static void gen_##name(DisasContext *ctx)         \
         return;                                   \
     }                                             \
     gen_update_nip(ctx, ctx->base.pc_next - 4);            \
-    uim = tcg_const_i32(tcg_ctx, UIMM5(ctx->opcode));      \
+    /* UIM is six bits, 10-15 */                  \
+    uim = tcg_const_i32(tcg_ctx, (ctx->opcode >> 16) & 0x3F); \
     rb = gen_fprp_ptr(tcg_ctx, rB(ctx->opcode));           \
     gen_helper_##name(tcg_ctx, cpu_crf[crfD(ctx->opcode)], \
                       tcg_ctx->cpu_env, uim, rb);          \

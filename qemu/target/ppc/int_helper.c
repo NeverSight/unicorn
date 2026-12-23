@@ -17,7 +17,9 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  *
  * Modified by NeverD contributors, 2026-12-23: divde and divdeu set OV
- * exactly when the quotient does not fit; OV32 follows OV.
+ * exactly when the quotient does not fit; OV32 follows OV; VSCR[NJ] also
+ * flushes denormal operands; vmsumudm; the word rotate-and-mask forms take
+ * five-bit fields.
  */
 
 #include "qemu/osdep.h"
@@ -496,7 +498,9 @@ void helper_mtvscr(CPUPPCState *env, uint32_t vscr)
     /* Which bit we set is completely arbitrary, but clear the rest.  */
     env->vscr_sat.u64[0] = vscr & (1u << VSCR_SAT);
     env->vscr_sat.u64[1] = 0;
+    /* Non-Java mode treats denormal operands as zero and flushes results. */
     set_flush_to_zero((vscr >> VSCR_NJ) & 1, &env->vec_status);
+    set_flush_inputs_to_zero((vscr >> VSCR_NJ) & 1, &env->vec_status);
 }
 
 uint32_t helper_mfvscr(CPUPPCState *env)
@@ -1430,9 +1434,10 @@ void helper_##name(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b)          \
         uint##size##_t src3 = r->element[i];                          \
         uint##size##_t begin, end, shift, mask, rot_val;              \
                                                                       \
-        shift = extract##size(src2, 0, 6);                            \
-        end   = extract##size(src2, 8, 6);                            \
-        begin = extract##size(src2, 16, 6);                           \
+        /* five-bit fields in a word element, six in a doubleword */  \
+        shift = extract##size(src2, 0, (size) == 32 ? 5 : 6);         \
+        end   = extract##size(src2, 8, (size) == 32 ? 5 : 6);         \
+        begin = extract##size(src2, 16, (size) == 32 ? 5 : 6);        \
         rot_val = rol##size(src1, shift);                             \
         mask = mask_u##size(begin, end);                              \
         if (insert) {                                                 \

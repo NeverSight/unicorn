@@ -160,6 +160,23 @@ static void test_ppc_fctiw_saturates(void)
     TEST_MSG("3.0: f1 0x%016" PRIx64 " fpscr 0x%08x", f1, fpscr);
 }
 
+/* Before ISA 3.0 the mffsl encoding is mffs with reserved bits set: on
+ * the 7457 it copies all of FPSCR, XX included. */
+static void test_ppc_mffsl_is_mffs_before_isa300(void)
+{
+    uc_engine *uc = open_ppc(0xfc98048e);
+    uint32_t fpscr = 0x02000000;
+    uint64_t f4 = 0x1111;
+
+    OK(uc_reg_write(uc, UC_PPC_REG_FPSCR, &fpscr));
+    OK(uc_reg_write(uc, UC_PPC_REG_FPR4, &f4));
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_PPC_REG_FPR4, &f4));
+    TEST_CHECK(hook_count == 0 && (f4 & 0x02000000) != 0);
+    TEST_MSG("f4 %016" PRIx64, f4);
+    OK(uc_close(uc));
+}
+
 /* hashst is not a no-op on the 7457, which has no reserved no-op class. */
 static void test_ppc_hash_illegal_on_7457(void)
 {
@@ -167,6 +184,8 @@ static void test_ppc_hash_illegal_on_7457(void)
 }
 
 TEST_LIST = {{"test_ppc_invalid_forms", test_ppc_invalid_forms},
+             {"test_ppc_mffsl_is_mffs_before_isa300",
+              test_ppc_mffsl_is_mffs_before_isa300},
              {"test_ppc_hash_illegal_on_7457", test_ppc_hash_illegal_on_7457},
              {"test_ppc_lwzx_bit31_loads", test_ppc_lwzx_bit31_loads},
              {"test_ppc_mulhwu_oe_multiplies", test_ppc_mulhwu_oe_multiplies},

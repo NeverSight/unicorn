@@ -5,7 +5,7 @@
  *
  * Modified by NeverD contributors, 2026-12-23: vmulouw and the 2.07 vector
  * subtracts are gated by their ISA level; the instructions with an odd
- * extended opcode require bit 31.
+ * extended opcode require bit 31; an out-of-range insert index is a no-op.
  */
 
 /***                      Altivec vector extension                         ***/
@@ -1264,6 +1264,36 @@ static void glue(gen_, name)(DisasContext *ctx)                         \
         tcg_temp_free_ptr(tcg_ctx, rd);                                 \
     }
 
+/* As upstream does, an insert whose index is out of range is a no-op. */
+#define GEN_VXFORM_UIMM_INSERT(name, opc2, opc3, insert_max)              \
+static void glue(gen_, name)(DisasContext *ctx)                         \
+    {                                                                   \
+        TCGContext *tcg_ctx = ctx->uc->tcg_ctx;                         \
+        TCGv_ptr rb, rd;                                                \
+        uint8_t uimm = UIMM4(ctx->opcode);                              \
+        TCGv_i32 t0;                                                    \
+        if (unlikely(!Rc(ctx->opcode))) {                               \
+            gen_invalid(ctx);                                           \
+            return;                                                     \
+        }                                                               \
+        if (unlikely(!ctx->altivec_enabled)) {                          \
+            gen_exception(ctx, POWERPC_EXCP_VPU);                       \
+            return;                                                     \
+        }                                                               \
+        if (uimm > insert_max) {                                        \
+            /* an index past the last element inserts nothing */        \
+            return;                                                     \
+        }                                                               \
+        t0 = tcg_temp_new_i32(tcg_ctx);                                 \
+        tcg_gen_movi_i32(tcg_ctx, t0, uimm);                            \
+        rb = gen_avr_ptr(tcg_ctx, rB(ctx->opcode));                     \
+        rd = gen_avr_ptr(tcg_ctx, rD(ctx->opcode));                     \
+        gen_helper_##name(tcg_ctx, rd, rb, t0);                         \
+        tcg_temp_free_i32(tcg_ctx, t0);                                 \
+        tcg_temp_free_ptr(tcg_ctx, rb);                                 \
+        tcg_temp_free_ptr(tcg_ctx, rd);                                 \
+    }
+
 GEN_VXFORM_VSPLT(vspltb, MO_8, 6, 8);
 GEN_VXFORM_VSPLT(vsplth, MO_16, 6, 9);
 GEN_VXFORM_VSPLT(vspltw, MO_32, 6, 10);
@@ -1271,10 +1301,10 @@ GEN_VXFORM_UIMM_SPLAT(vextractub, 6, 8, 15);
 GEN_VXFORM_UIMM_SPLAT(vextractuh, 6, 9, 14);
 GEN_VXFORM_UIMM_SPLAT(vextractuw, 6, 10, 12);
 GEN_VXFORM_UIMM_SPLAT(vextractd, 6, 11, 8);
-GEN_VXFORM_UIMM_SPLAT(vinsertb, 6, 12, 15);
-GEN_VXFORM_UIMM_SPLAT(vinserth, 6, 13, 14);
-GEN_VXFORM_UIMM_SPLAT(vinsertw, 6, 14, 12);
-GEN_VXFORM_UIMM_SPLAT(vinsertd, 6, 15, 8);
+GEN_VXFORM_UIMM_INSERT(vinsertb, 6, 12, 15);
+GEN_VXFORM_UIMM_INSERT(vinserth, 6, 13, 14);
+GEN_VXFORM_UIMM_INSERT(vinsertw, 6, 14, 12);
+GEN_VXFORM_UIMM_INSERT(vinsertd, 6, 15, 8);
 GEN_VXFORM_UIMM_ENV(vcfux, 5, 12);
 GEN_VXFORM_UIMM_ENV(vcfsx, 5, 13);
 GEN_VXFORM_UIMM_ENV(vctuxs, 5, 14);
