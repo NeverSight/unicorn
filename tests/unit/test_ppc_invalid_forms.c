@@ -160,7 +160,14 @@ static void test_ppc_fctiw_saturates(void)
     TEST_MSG("3.0: f1 0x%016" PRIx64 " fpscr 0x%08x", f1, fpscr);
 }
 
+/* hashst is not a no-op on the 7457, which has no reserved no-op class. */
+static void test_ppc_hash_illegal_on_7457(void)
+{
+    TEST_CHECK(raises(0x7fe12da5) == 1);
+}
+
 TEST_LIST = {{"test_ppc_invalid_forms", test_ppc_invalid_forms},
+             {"test_ppc_hash_illegal_on_7457", test_ppc_hash_illegal_on_7457},
              {"test_ppc_lwzx_bit31_loads", test_ppc_lwzx_bit31_loads},
              {"test_ppc_mulhwu_oe_multiplies", test_ppc_mulhwu_oe_multiplies},
              {"test_ppc_fctiw_saturates", test_ppc_fctiw_saturates},

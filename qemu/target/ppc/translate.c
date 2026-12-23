@@ -23,7 +23,8 @@
    7450 manual leaves them boundedly undefined and upstream ignores them;
    the store conditionals require their record bit; an FPR write clears
    doubleword 1 of its VSR; DS-form extended opcode 3, maddld's even
-   neighbour and the record form of addex are not decoded. */
+   neighbour and the record form of addex are not decoded; vmsumudm, the
+   BCD assists and the reserved no-op hash forms are. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -978,6 +979,54 @@ GEN_INT_ARITH_ADD(addeo, 0x14, cpu_ca, 1, 1, 1)
 /* addme  addme.  addmeo  addmeo.  */
 GEN_INT_ARITH_ADD_CONST(addme, 0x07, -1LL, cpu_ca, 1, 1, 0)
 GEN_INT_ARITH_ADD_CONST(addmeo, 0x17, -1LL, cpu_ca, 1, 1, 1)
+/* addg6s: six in each BCD digit position that produced no carry */
+static void gen_addg6s(DisasContext *ctx)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    const target_ulong carry_bits = (target_ulong)-1 / 0xf;
+    TCGv in1 = cpu_gpr[rA(ctx->opcode)];
+    TCGv in2 = cpu_gpr[rB(ctx->opcode)];
+    TCGv zero = tcg_const_tl(tcg_ctx, 0);
+    TCGv bits = tcg_const_tl(tcg_ctx, carry_bits);
+    TCGv tmp = tcg_temp_new(tcg_ctx);
+    TCGv carryl = tcg_temp_new(tcg_ctx);
+    TCGv carryh = tcg_temp_new(tcg_ctx);
+
+    /* Addition with carry, and without: they differ by the carries in. */
+    tcg_gen_add2_tl(tcg_ctx, carryl, carryh, in1, zero, in2, zero);
+    tcg_gen_xor_tl(tcg_ctx, tmp, in1, in2);
+    tcg_gen_xor_tl(tcg_ctx, carryl, carryl, tmp);
+    /* The carry out of a nibble is the carry into the next one. */
+    tcg_gen_extract2_tl(tcg_ctx, carryl, carryl, carryh, 4);
+    tcg_gen_andc_tl(tcg_ctx, carryl, bits, carryl);
+    tcg_gen_muli_tl(tcg_ctx, cpu_gpr[rD(ctx->opcode)], carryl, 6);
+    tcg_temp_free(tcg_ctx, zero);
+    tcg_temp_free(tcg_ctx, bits);
+    tcg_temp_free(tcg_ctx, tmp);
+    tcg_temp_free(tcg_ctx, carryl);
+    tcg_temp_free(tcg_ctx, carryh);
+}
+
+static void gen_cdtbcd(DisasContext *ctx)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    gen_helper_cdtbcd(tcg_ctx, cpu_gpr[rA(ctx->opcode)], cpu_gpr[rS(ctx->opcode)]);
+}
+
+static void gen_cbcdtd(DisasContext *ctx)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    gen_helper_cbcdtd(tcg_ctx, cpu_gpr[rA(ctx->opcode)], cpu_gpr[rS(ctx->opcode)]);
+}
+
+/*
+ * hashst, hashchk, hashstp and hashchkp come from the reserved no-op
+ * class before PowerISA 3.1, and execute as no-ops there.
+ */
+static void gen_hash_nop(DisasContext *ctx)
+{
+}
+
 /* addex: no record form, bit 31 is reserved */
 static void gen_addex(DisasContext *ctx)
 {
@@ -7259,7 +7308,8 @@ GEN_HANDLER(lvsl, 0x1f, 0x06, 0x00, 0x00000000, PPC_ALTIVEC),
 GEN_HANDLER(lvsr, 0x1f, 0x06, 0x01, 0x00000000, PPC_ALTIVEC),
 GEN_HANDLER(mfvscr, 0x04, 0x2, 0x18, 0x001ff801, PPC_ALTIVEC),
 GEN_HANDLER(mtvscr, 0x04, 0x2, 0x19, 0x03ff0001, PPC_ALTIVEC),
-GEN_HANDLER(vmladduhm, 0x04, 0x11, 0xFF, 0x00000001, PPC_ALTIVEC),
+/* xo 34 vmladduhm, xo 35 vmsumudm (ISA 3.0) */
+GEN_HANDLER(vmladduhm, 0x04, 0x11, 0xFF, 0x00000000, PPC_ALTIVEC),
 #if defined(TARGET_PPC64)
 GEN_HANDLER_E(maddhd_maddhdu, 0x04, 0x18, 0xFF, 0x00000000, PPC_NONE,
               PPC2_ISA300),
@@ -7286,6 +7336,19 @@ GEN_INT_ARITH_ADD(addeo, 0x14, 1, 1, 1)
 GEN_INT_ARITH_ADD_CONST(addme, 0x07, -1LL, 1, 1, 0)
 GEN_INT_ARITH_ADD_CONST(addmeo, 0x17, -1LL, 1, 1, 1)
 GEN_HANDLER_E(addex, 0x1F, 0x0A, 0x05, 0x00000000, PPC_NONE, PPC2_ISA300),
+GEN_HANDLER_E(addg6s, 0x1F, 0x0A, 0x02, 0x00000000, PPC_NONE, PPC2_BCDA_ISA206),
+GEN_HANDLER2_E(addg6s, "addg6s", 0x1F, 0x0A, 0x12, 0x00000000, PPC_NONE,
+               PPC2_BCDA_ISA206),
+GEN_HANDLER_E(cdtbcd, 0x1F, 0x1A, 0x08, 0x00000000, PPC_NONE, PPC2_BCDA_ISA206),
+GEN_HANDLER_E(cbcdtd, 0x1F, 0x1A, 0x09, 0x00000000, PPC_NONE, PPC2_BCDA_ISA206),
+GEN_HANDLER2_E(hash_nop, "hashstp", 0x1F, 0x12, 0x14, 0x00000000, PPC_NONE,
+               PPC2_ISA207S),
+GEN_HANDLER2_E(hash_nop, "hashchkp", 0x1F, 0x12, 0x15, 0x00000000, PPC_NONE,
+               PPC2_ISA207S),
+GEN_HANDLER2_E(hash_nop, "hashst", 0x1F, 0x12, 0x16, 0x00000000, PPC_NONE,
+               PPC2_ISA207S),
+GEN_HANDLER2_E(hash_nop, "hashchk", 0x1F, 0x12, 0x17, 0x00000000, PPC_NONE,
+               PPC2_ISA207S),
 GEN_INT_ARITH_ADD_CONST(addze, 0x06, 0, 1, 1, 0)
 GEN_INT_ARITH_ADD_CONST(addzeo, 0x16, 0, 1, 1, 1)
 

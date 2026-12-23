@@ -262,6 +262,95 @@ static void test_p9_addex_no_record(void)
     OK(uc_close(uc));
 }
 
+/* vmsumudm 3, 4, 5, 6: 2^63 * 4 + 3 * 7 + 1, as a 128-bit sum. */
+static void test_p9_vmsumudm(void)
+{
+    uc_engine *uc = p9_open(0x106429a3);
+    uint64_t hi, lo;
+
+    set_vs(uc, 36, 0x8000000000000000ULL, 3);
+    set_vs(uc, 37, 4, 7);
+    set_vs(uc, 38, 0, 1);
+    p9_run(uc);
+    get_vs(uc, 35, &hi, &lo);
+    TEST_CHECK(hook_count == 0 && hi == 2 && lo == 22);
+    TEST_MSG("v3 %016" PRIx64 " %016" PRIx64, hi, lo);
+    OK(uc_close(uc));
+}
+
+/* addg6s 3, 4, 5 of 9 and 9: the low nibble carries, the others give 6. */
+static void test_p9_addg6s(void)
+{
+    uc_engine *uc = p9_open(0x7c642894);
+    uint64_t r4 = 9, r5 = 9, r3 = 0;
+
+    OK(uc_reg_write(uc, UC_PPC_REG_4, &r4));
+    OK(uc_reg_write(uc, UC_PPC_REG_5, &r5));
+    p9_run(uc);
+    OK(uc_reg_read(uc, UC_PPC_REG_3, &r3));
+    TEST_CHECK(hook_count == 0 && r3 == 0x6666666666666660ULL);
+    TEST_MSG("r3 %016" PRIx64, r3);
+    OK(uc_close(uc));
+}
+
+/* cbcdtd 3, 4 then cdtbcd 5, 3 bring six BCD digits per word back. */
+static void test_p9_bcd_assist(void)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    uint8_t code[8] = {0x7c, 0x83, 0x02, 0x74, 0x7c, 0x65, 0x02, 0x34};
+    uint64_t r4 = 0x0098765400123456ULL, r3 = 0, r5 = 0, msr = 0;
+
+    OK(uc_open(UC_ARCH_PPC, UC_MODE_PPC64 | UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_PPC64_POWER9_V2_0));
+    OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, code_start, code, 8));
+    OK(uc_reg_read(uc, UC_PPC_REG_MSR, &msr));
+    msr |= 1ULL << 63;
+    OK(uc_reg_write(uc, UC_PPC_REG_MSR, &msr));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
+    hook_count = 0;
+    OK(uc_reg_write(uc, UC_PPC_REG_4, &r4));
+    OK(uc_emu_start(uc, code_start, code_start + 8, 0, 0));
+    OK(uc_reg_read(uc, UC_PPC_REG_3, &r3));
+    OK(uc_reg_read(uc, UC_PPC_REG_5, &r5));
+    TEST_CHECK(hook_count == 0 && r5 == r4 && r3 != r4);
+    TEST_MSG("dpd %016" PRIx64 " bcd %016" PRIx64, r3, r5);
+    OK(uc_close(uc));
+}
+
+/* lxvwsx 34, 0, 5 splats the word to all four words of VS34. */
+static void test_p9_lxvwsx(void)
+{
+    uc_engine *uc = p9_open(0x7c402ad9);
+    uint64_t r5 = data_start, hi, lo;
+
+    OK(uc_mem_write(uc, data_start, "\xde\xad\xbe\xef", 4));
+    OK(uc_reg_write(uc, UC_PPC_REG_5, &r5));
+    p9_run(uc);
+    get_vs(uc, 34, &hi, &lo);
+    TEST_CHECK(hook_count == 0 && hi == 0xdeadbeefdeadbeefULL &&
+               lo == 0xdeadbeefdeadbeefULL);
+    TEST_MSG("vs34 %016" PRIx64 " %016" PRIx64, hi, lo);
+    OK(uc_close(uc));
+}
+
+/* hashst 5, -8(1) is a reserved no-op before ISA 3.1. */
+static void test_p9_hash_nop(void)
+{
+    uc_engine *uc = p9_open(0x7fe12da5);
+    uint64_t r1 = data_start + 0x100;
+    uint8_t mem[8];
+
+    OK(uc_mem_write(uc, data_start + 0xf8, "\x11\x11\x11\x11\x11\x11\x11\x11", 8));
+    OK(uc_reg_write(uc, UC_PPC_REG_1, &r1));
+    p9_run(uc);
+    OK(uc_mem_read(uc, data_start + 0xf8, mem, 8));
+    TEST_CHECK(hook_count == 0 && mem[0] == 0x11 && mem[7] == 0x11);
+    OK(uc_close(uc));
+}
+
+
 TEST_LIST = {
     {"test_p9_scalar_results_clear_dw1", test_p9_scalar_results_clear_dw1},
     {"test_p9_vector_leaves_fi", test_p9_vector_leaves_fi},
@@ -273,4 +362,9 @@ TEST_LIST = {
     {"test_p9_divde", test_p9_divde},
     {"test_p9_decode", test_p9_decode},
     {"test_p9_addex_no_record", test_p9_addex_no_record},
+    {"test_p9_vmsumudm", test_p9_vmsumudm},
+    {"test_p9_addg6s", test_p9_addg6s},
+    {"test_p9_bcd_assist", test_p9_bcd_assist},
+    {"test_p9_lxvwsx", test_p9_lxvwsx},
+    {"test_p9_hash_nop", test_p9_hash_nop},
     {NULL, NULL}};

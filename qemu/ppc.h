@@ -1423,6 +1423,7 @@
 #define helper_vctzlsbb helper_vctzlsbb_ppc
 #define helper_vmhaddshs helper_vmhaddshs_ppc
 #define helper_vmhraddshs helper_vmhraddshs_ppc
+#define helper_vmsumudm helper_vmsumudm_ppc
 #define helper_vmladduhm helper_vmladduhm_ppc
 #define helper_vmhraddshs helper_vmhraddshs_ppc
 #define helper_vmladduhm helper_vmladduhm_ppc
@@ -2128,6 +2129,8 @@
 #define decimal64ToNumber decimal64ToNumber_ppc
 #define decimal64ToString decimal64ToString_ppc
 #define helper_dadd helper_dadd_ppc
+#define helper_cdtbcd helper_cdtbcd_ppc
+#define helper_cbcdtd helper_cbcdtd_ppc
 #define helper_daddq helper_daddq_ppc
 #define helper_dcffix helper_dcffix_ppc
 #define helper_dcffixq helper_dcffixq_ppc

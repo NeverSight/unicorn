@@ -1350,7 +1350,16 @@ static void gen_vmladduhm(DisasContext *ctx)
     rb = gen_avr_ptr(tcg_ctx, rB(ctx->opcode));
     rc = gen_avr_ptr(tcg_ctx, rC(ctx->opcode));
     rd = gen_avr_ptr(tcg_ctx, rD(ctx->opcode));
-    gen_helper_vmladduhm(tcg_ctx, rd, ra, rb, rc);
+    if (Rc(ctx->opcode)) {
+        /* VA-form extended opcode 35: vmsumudm, ISA 3.0 */
+        if (!(ctx->insns_flags2 & PPC2_ISA300)) {
+            gen_invalid(ctx);
+        } else {
+            gen_helper_vmsumudm(tcg_ctx, rd, ra, rb, rc);
+        }
+    } else {
+        gen_helper_vmladduhm(tcg_ctx, rd, ra, rb, rc);
+    }
     tcg_temp_free_ptr(tcg_ctx, ra);
     tcg_temp_free_ptr(tcg_ctx, rb);
     tcg_temp_free_ptr(tcg_ctx, rc);

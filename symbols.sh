@@ -5963,6 +5963,7 @@ helper_vclzlsbb \
 helper_vctzlsbb \
 helper_vmhaddshs \
 helper_vmhraddshs \
+helper_vmsumudm \
 helper_vmladduhm \
 helper_vmhraddshs \
 helper_vmladduhm \
@@ -6668,6 +6669,8 @@ decimal64ToEngString \
 decimal64ToNumber \
 decimal64ToString \
 helper_dadd \
+helper_cdtbcd \
+helper_cbcdtd \
 helper_daddq \
 helper_dcffix \
 helper_dcffixq \

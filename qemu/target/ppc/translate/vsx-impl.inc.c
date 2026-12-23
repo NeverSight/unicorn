@@ -1,7 +1,7 @@
 /***                           VSX extension                               ***/
 /* Modified by NeverD contributors, 2026-12-23: scalar results clear
    doubleword 1 of their VSR; xs{max,min}{c,j}dp take XX3 register numbers;
-   vector compares leave FI alone. */
+   vector compares leave FI alone; lxvwsx. */
 
 static inline void get_cpu_vsrh(TCGContext *tcg_ctx, TCGv_i64 dst, int n)
 {
@@ -102,6 +102,34 @@ static void gen_lxvdsx(DisasContext *ctx)
     tcg_temp_free(tcg_ctx, EA);
     tcg_temp_free_i64(tcg_ctx, t0);
     tcg_temp_free_i64(tcg_ctx, t1);
+}
+
+/* lxvwsx: load a word and splat it to all four words (ISA 3.0) */
+static void gen_lxvwsx(DisasContext *ctx)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv EA;
+    TCGv_i64 t0;
+
+    if (xT(ctx->opcode) < 32) {
+        if (unlikely(!ctx->vsx_enabled)) {
+            gen_exception(ctx, POWERPC_EXCP_VSXU);
+            return;
+        }
+    } else if (unlikely(!ctx->altivec_enabled)) {
+        gen_exception(ctx, POWERPC_EXCP_VPU);
+        return;
+    }
+    t0 = tcg_temp_new_i64(tcg_ctx);
+    gen_set_access_type(ctx, ACCESS_INT);
+    EA = tcg_temp_new(tcg_ctx);
+    gen_addr_reg_index(ctx, EA);
+    gen_qemu_ld32u_i64(ctx, t0, EA);
+    tcg_gen_deposit_i64(tcg_ctx, t0, t0, t0, 32, 32);
+    set_cpu_vsrh(tcg_ctx, xT(ctx->opcode), t0);
+    set_cpu_vsrl(tcg_ctx, xT(ctx->opcode), t0);
+    tcg_temp_free(tcg_ctx, EA);
+    tcg_temp_free_i64(tcg_ctx, t0);
 }
 
 static void gen_lxvw4x(DisasContext *ctx)
