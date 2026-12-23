@@ -68,6 +68,8 @@ static const Form forms[] = {
     {"lwzx with bit 31", 0x7c64282e | 1, 0},
     {"addze with a nonzero RB", 0x7c640194 | (5 << 11), 0},
     {"tw with bit 31", 0x7c032008 | 1, 0},
+    {"mulhwu with the OE bit", 0x7c642816 | 0x400, 0},
+    {"mulhw with the OE bit", 0x7c642896 | 0x400, 0},
     {"dcbfl (L=1)", 0x7c0428ac | (1 << 21), 0},
     {"dcbf with L=2", 0x7c0428ac | (2 << 21), 1},
     {"mcrf with extended opcode 32", 0x4c800000 | (1 << 6), 1},
@@ -83,6 +85,21 @@ static void test_ppc_invalid_forms(void)
         TEST_MSG("%s (0x%08x): %d interrupts", forms[i].name, forms[i].insn,
                  n);
     }
+}
+
+/* mulhwu 3, 4, 5 with the reserved OE bit multiplies as mulhwu. */
+static void test_ppc_mulhwu_oe_multiplies(void)
+{
+    uc_engine *uc = open_ppc(0x7c642816 | 0x400);
+    uint32_t r4 = 0x80000000, r5 = 6, r3 = 0;
+
+    OK(uc_reg_write(uc, UC_PPC_REG_4, &r4));
+    OK(uc_reg_write(uc, UC_PPC_REG_5, &r5));
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_PPC_REG_3, &r3));
+    TEST_CHECK(hook_count == 0 && r3 == 3);
+    TEST_MSG("r3 0x%08x", r3);
+    OK(uc_close(uc));
 }
 
 /* lwzx 3, 4, 5 with bit 31 loads as lwzx. */
@@ -142,5 +159,6 @@ static void test_ppc_fctiw_saturates(void)
 
 TEST_LIST = {{"test_ppc_invalid_forms", test_ppc_invalid_forms},
              {"test_ppc_lwzx_bit31_loads", test_ppc_lwzx_bit31_loads},
+             {"test_ppc_mulhwu_oe_multiplies", test_ppc_mulhwu_oe_multiplies},
              {"test_ppc_fctiw_saturates", test_ppc_fctiw_saturates},
              {NULL, NULL}};
