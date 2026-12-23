@@ -68,5 +68,37 @@ static void test_riscv_fminmax_signaling(void)
     }
 }
 
+/* The SiFive models implement privileged 1.10, and with it F 2.0, whose
+ * minNum gives the canonical NaN for a signaling NaN. Every model ran as
+ * 1.11: the default privileged specification replaced the model's. The
+ * 1.10 models also lack CSR 0x321, which 1.11 here keeps as mscounteren. */
+static void test_riscv_sifive_priv_1_10(void)
+{
+    static const uint32_t csrr_0x321 = 0x32102573; /* csrr a0, 0x321 */
+    uint64_t result = 0, fflags = 0;
+
+    run(UC_CPU_RISCV64_SIFIVE_U54, 0x28888853, snan_s, three_s, &result,
+        &fflags);
+    TEST_CHECK(result == qnan_s && fflags == NV);
+    TEST_MSG("u54: %llx flags %llx", (unsigned long long)result,
+             (unsigned long long)fflags);
+
+    for (int i = 0; i < 2; i++) {
+        uc_engine *uc;
+        uc_err err;
+
+        OK(uc_open(UC_ARCH_RISCV, UC_MODE_RISCV64, &uc));
+        OK(uc_ctl_set_cpu_model(uc, i ? UC_CPU_RISCV64_SIFIVE_U54
+                                      : UC_CPU_RISCV64_ANY));
+        OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, code_start, &csrr_0x321, sizeof(csrr_0x321)));
+        err = uc_emu_start(uc, code_start, code_start + 4, 0, 0);
+        TEST_CHECK(err == (i ? UC_ERR_EXCEPTION : UC_ERR_OK));
+        TEST_MSG("model %d: %s", i, uc_strerror(err));
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_riscv_fminmax_signaling", test_riscv_fminmax_signaling},
+             {"test_riscv_sifive_priv_1_10", test_riscv_sifive_priv_1_10},
              {NULL, NULL}};
