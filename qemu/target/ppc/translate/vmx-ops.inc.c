@@ -1,16 +1,17 @@
 /*
  * Modified by NeverD contributors, 2026-12-23: bit 31 of the VX-form
  * extended opcode is decoded; vmulouw and the 2.07 vector subtracts are
- * gated by their ISA level.
+ * gated by their ISA level; the reserved bit 31 of the X-form loads and
+ * stores is ignored.
  */
 #define GEN_VR_LDX(name, opc2, opc3)                                          \
-GEN_HANDLER(name, 0x1F, opc2, opc3, 0x00000001, PPC_ALTIVEC)
+GEN_HANDLER(name, 0x1F, opc2, opc3, 0x00000000, PPC_ALTIVEC)
 #define GEN_VR_STX(name, opc2, opc3)                                          \
-GEN_HANDLER(st##name, 0x1F, opc2, opc3, 0x00000001, PPC_ALTIVEC)
+GEN_HANDLER(st##name, 0x1F, opc2, opc3, 0x00000000, PPC_ALTIVEC)
 #define GEN_VR_LVE(name, opc2, opc3)                                    \
-    GEN_HANDLER(lve##name, 0x1F, opc2, opc3, 0x00000001, PPC_ALTIVEC)
+    GEN_HANDLER(lve##name, 0x1F, opc2, opc3, 0x00000000, PPC_ALTIVEC)
 #define GEN_VR_STVE(name, opc2, opc3)                                   \
-    GEN_HANDLER(stve##name, 0x1F, opc2, opc3, 0x00000001, PPC_ALTIVEC)
+    GEN_HANDLER(stve##name, 0x1F, opc2, opc3, 0x00000000, PPC_ALTIVEC)
 GEN_VR_LDX(lvx, 0x07, 0x03),
 GEN_VR_LDX(lvxl, 0x07, 0x0B),
 GEN_VR_LVE(bx, 0x07, 0x00),

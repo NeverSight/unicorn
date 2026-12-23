@@ -1,0 +1,102 @@
+/* Original PPC invalid-form regression, NeverD contributors, 2026-12-23.
+ * Licensed under the same terms as the Unicorn unit tests. */
+#include "unicorn_test.h"
+
+/* The 7450 manual leaves instructions with nonzero reserved fields
+ * boundedly undefined rather than illegal, and upstream QEMU executes
+ * them as if the fields were zero. The translator raised an illegal
+ * instruction for many of them. Extended-opcode bits are not reserved
+ * fields: mcrf with a nonzero extended opcode is illegal, as is dcbf with
+ * an L value no form defines. */
+
+static const uint64_t code_start = 0x10000;
+static const uint64_t data_start = 0x20000;
+
+static int hook_count;
+
+static void on_interrupt(uc_engine *uc, uint32_t intno, void *user_data)
+{
+    hook_count++;
+    OK(uc_emu_stop(uc));
+}
+
+static uc_engine *open_ppc(uint32_t insn)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    uint8_t code[4] = {insn >> 24, insn >> 16, insn >> 8, insn};
+    uint32_t msr, r;
+
+    OK(uc_open(UC_ARCH_PPC, UC_MODE_PPC32 | UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, data_start, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, code_start, code, 4));
+    OK(uc_mem_write(uc, data_start + 0x10, "\x12\x34\x56\x78", 4));
+    OK(uc_reg_read(uc, UC_PPC_REG_MSR, &msr));
+    msr |= 1u << 13; /* FP */
+    OK(uc_reg_write(uc, UC_PPC_REG_MSR, &msr));
+    r = (uint32_t)data_start;
+    OK(uc_reg_write(uc, UC_PPC_REG_4, &r));
+    r = 0x10;
+    OK(uc_reg_write(uc, UC_PPC_REG_5, &r));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
+    hook_count = 0;
+    return uc;
+}
+
+static int raises(uint32_t insn)
+{
+    uc_engine *uc = open_ppc(insn);
+    int n;
+
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+    n = hook_count;
+    OK(uc_close(uc));
+    return n;
+}
+
+typedef struct {
+    const char *name;
+    uint32_t insn;
+    int raises;
+} Form;
+
+static const Form forms[] = {
+    {"cmpwi with reserved bit 9", 0x2c030005 | 0x00400000, 0},
+    {"fadd with a nonzero FRC", 0xfc22182a | (4 << 6), 0},
+    {"lwzx with bit 31", 0x7c64282e | 1, 0},
+    {"addze with a nonzero RB", 0x7c640194 | (5 << 11), 0},
+    {"tw with bit 31", 0x7c032008 | 1, 0},
+    {"dcbfl (L=1)", 0x7c0428ac | (1 << 21), 0},
+    {"dcbf with L=2", 0x7c0428ac | (2 << 21), 1},
+    {"mcrf with extended opcode 32", 0x4c800000 | (1 << 6), 1},
+    {"lhbrx with bit 31", 0x7c642e2c | 1, 1},
+};
+
+static void test_ppc_invalid_forms(void)
+{
+    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+        int n = raises(forms[i].insn);
+
+        TEST_CHECK(n == forms[i].raises);
+        TEST_MSG("%s (0x%08x): %d interrupts", forms[i].name, forms[i].insn,
+                 n);
+    }
+}
+
+/* lwzx 3, 4, 5 with bit 31 loads as lwzx. */
+static void test_ppc_lwzx_bit31_loads(void)
+{
+    uc_engine *uc = open_ppc(0x7c64282e | 1);
+    uint32_t r3 = 0;
+
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_PPC_REG_3, &r3));
+    TEST_CHECK(hook_count == 0 && r3 == 0x12345678);
+    TEST_MSG("r3 0x%08x", r3);
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"test_ppc_invalid_forms", test_ppc_invalid_forms},
+             {"test_ppc_lwzx_bit31_loads", test_ppc_lwzx_bit31_loads},
+             {NULL, NULL}};
