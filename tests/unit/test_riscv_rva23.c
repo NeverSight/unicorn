@@ -1,5 +1,5 @@
-/* Original RISC-V Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa and Zfhmin
- * test, NeverD contributors, 2026-12-23.
+/* Original RISC-V Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa, Zfhmin
+ * and Zawrs test, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
@@ -241,6 +241,45 @@ static void test_riscv_zfa_zfhmin(void)
     }
 }
 
+/* WRS.NTO and WRS.STO return at once in machine mode and clear the
+ * reservation, so a following store-conditional fails. */
+static void test_riscv_zawrs(void)
+{
+    static const uint32_t with_wrs[] = {
+        0x1005b52f, /* lr.d a0, (a1) */
+        0x00d00073, /* wrs.nto */
+        0x01d00073, /* wrs.sto */
+        0x18d5b62f, /* sc.d a2, a3, (a1) */
+    };
+    static const uint32_t without_wrs[] = {
+        0x1005b52f, /* lr.d a0, (a1) */
+        0x00000013, /* nop */
+        0x00000013, /* nop */
+        0x18d5b62f, /* sc.d a2, a3, (a1) */
+    };
+
+    for (int wrs = 0; wrs < 2; wrs++) {
+        uc_engine *uc = open_rv(UC_MODE_RISCV64, UC_CPU_RISCV64_ANY,
+                                wrs ? with_wrs : without_wrs,
+                                sizeof(with_wrs));
+        const uint64_t initial = 0x1122334455667788ULL;
+        uint64_t memory = 0;
+
+        OK(uc_mem_write(uc, data_start, &initial, sizeof(initial)));
+        set(uc, UC_RISCV_REG_A1, data_start);
+        set(uc, UC_RISCV_REG_A3, 0x99);
+        OK(uc_emu_start(uc, code_start, code_start + sizeof(with_wrs), 0, 0));
+        OK(uc_mem_read(uc, data_start, &memory, sizeof(memory)));
+        TEST_CHECK(reg(uc, UC_RISCV_REG_A0) == initial);
+        TEST_CHECK(reg(uc, UC_RISCV_REG_A2) == (wrs ? 1 : 0));
+        TEST_CHECK(memory == (wrs ? initial : 0x99));
+        TEST_MSG("wrs %d: sc %llu memory %llx", wrs,
+                 (unsigned long long)reg(uc, UC_RISCV_REG_A2),
+                 (unsigned long long)memory);
+        OK(uc_close(uc));
+    }
+}
+
 /* The encodings around them stay reserved, and models without the
  * extensions still reject them. */
 static void test_riscv_rva23_reserved(void)
@@ -258,6 +297,7 @@ static void test_riscv_rva23_reserved(void)
         0x00016081, /* c.mop.1 */
         0x0045200f, /* cbo.zero (a0) */
         0x00019de1, /* c.zext.b a1 */
+        0x00d00073, /* wrs.nto */
     };
 
     for (size_t i = 0; i < sizeof(reserved16) / sizeof(reserved16[0]); i++) {
@@ -284,5 +324,6 @@ TEST_LIST = {{"test_riscv_zicond_zimop", test_riscv_zicond_zimop},
              {"test_riscv_cbo", test_riscv_cbo},
              {"test_riscv_zcb", test_riscv_zcb},
              {"test_riscv_zfa_zfhmin", test_riscv_zfa_zfhmin},
+             {"test_riscv_zawrs", test_riscv_zawrs},
              {"test_riscv_rva23_reserved", test_riscv_rva23_reserved},
              {NULL, NULL}};

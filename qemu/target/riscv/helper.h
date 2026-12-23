@@ -1,5 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-23: carry-less multiplication;
-   the Zfa and Zfhmin helpers. */
+   the Zfa, Zfhmin and Zawrs helpers. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 DEF_HELPER_1(uc_riscv_exit, void, env)
@@ -57,6 +57,8 @@ DEF_HELPER_FLAGS_3(fdiv_d, TCG_CALL_NO_RWG, i64, env, i64, i64)
 DEF_HELPER_FLAGS_3(fmin_d, TCG_CALL_NO_RWG, i64, env, i64, i64)
 DEF_HELPER_FLAGS_3(fmax_d, TCG_CALL_NO_RWG, i64, env, i64, i64)
 DEF_HELPER_FLAGS_2(fcvt_s_d, TCG_CALL_NO_RWG, i64, env, i64)
+/* Zawrs */
+DEF_HELPER_1(wrs_nto, void, env)
 /* Zfa and Zfhmin */
 DEF_HELPER_FLAGS_3(fminm_s, TCG_CALL_NO_RWG, i64, env, i64, i64)
 DEF_HELPER_FLAGS_3(fmaxm_s, TCG_CALL_NO_RWG, i64, env, i64, i64)

@@ -4410,6 +4410,7 @@ helper_fcvt_s_h \
 helper_fcvt_h_s \
 helper_fcvt_d_h \
 helper_fcvt_h_d \
+helper_wrs_nto \
 helper_csrrw \
 helper_csrrs \
 helper_csrrc \

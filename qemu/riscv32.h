@@ -1390,6 +1390,7 @@
 #define helper_fcvt_h_s helper_fcvt_h_s_riscv32
 #define helper_fcvt_d_h helper_fcvt_d_h_riscv32
 #define helper_fcvt_h_d helper_fcvt_h_d_riscv32
+#define helper_wrs_nto helper_wrs_nto_riscv32
 #define helper_csrrw helper_csrrw_riscv32
 #define helper_csrrs helper_csrrs_riscv32
 #define helper_csrrc helper_csrrc_riscv32

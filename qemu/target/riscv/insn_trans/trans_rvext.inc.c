@@ -1,9 +1,9 @@
 /*
- * RISC-V translation routines for the Zicond, Zimop, Zcmop, Zicbom, Zicboz,
- * Zcb, Zfa and Zfhmin extensions, from upstream QEMU's
- * trans_rvzicond.c.inc, trans_rvzimop.c.inc, trans_rvzcmop.c.inc,
- * trans_rvzicbo.c.inc, trans_rvzce.c.inc, trans_rvzfa.c.inc and
- * trans_rvzfh.c.inc.
+ * RISC-V translation routines for the Zawrs, Zicond, Zimop, Zcmop, Zicbom,
+ * Zicboz, Zcb, Zfa and Zfhmin extensions, from upstream QEMU's
+ * trans_rvzawrs.c.inc, trans_rvzicond.c.inc, trans_rvzimop.c.inc,
+ * trans_rvzcmop.c.inc, trans_rvzicbo.c.inc, trans_rvzce.c.inc,
+ * trans_rvzfa.c.inc and trans_rvzfh.c.inc.
  *
  * Adapted by NeverD contributors, 2026-12-23: this port's TCG interfaces;
  * CBO.ZERO stores through the ordinary memory path, so that memory hooks
@@ -33,6 +33,33 @@
         return false;                    \
     }                                    \
 } while (0)
+
+/* Zawrs: the stall may end at any time, so WRS.STO and WRS.NTO, after the
+   checks WRS.NTO makes, clear the reservation and end the block. */
+static bool gen_wrs(DisasContext *ctx, bool nto)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+
+    REQUIRE_EXT_FLAG(ctx, ext_zawrs);
+    if (nto) {
+        gen_helper_wrs_nto(tcg_ctx, tcg_ctx->cpu_env);
+    }
+    tcg_gen_movi_tl(tcg_ctx, tcg_ctx->load_res, -1);
+    tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_pc, ctx->pc_succ_insn);
+    exit_tb(ctx);
+    ctx->base.is_jmp = DISAS_NORETURN;
+    return true;
+}
+
+static bool trans_wrs_nto(DisasContext *ctx, arg_wrs_nto *a)
+{
+    return gen_wrs(ctx, true);
+}
+
+static bool trans_wrs_sto(DisasContext *ctx, arg_wrs_sto *a)
+{
+    return gen_wrs(ctx, false);
+}
 
 /* Zicond: rd is rs1, or zero when rs2 is zero (EQZ) or nonzero (NEZ). */
 static bool gen_czero(DisasContext *ctx, arg_r *a, TCGCond cond)

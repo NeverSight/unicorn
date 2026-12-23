@@ -18,8 +18,8 @@
  */
 /* Modified by NeverD contributors, 2026-12-19: read-only restore data.
    Modified by NeverD contributors, 2026-12-23: the any model has the Zba,
-   Zbb, Zbc, Zbs, Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa and
-   Zfhmin extensions; models keep the privileged version they define. */
+   Zbb, Zbc, Zbs, Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa, Zfhmin
+   and Zawrs extensions; models keep the privileged version they define. */
 
 #include "qemu/osdep.h"
 #include "qemu/ctype.h"
@@ -77,8 +77,8 @@ static void riscv_any_cpu_init(CPUState *obj)
     CPURISCVState *env = &cpu->env;
     set_misa(env, RVXLEN | RVI | RVM | RVA | RVF | RVD | RVC | RVU);
     /* The generic model has the ratified bit manipulation extensions, and
-       the scalar Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa and Zfhmin
-       of RVA23. */
+       the scalar Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa, Zfhmin and
+       Zawrs of RVA23. */
     cpu->cfg.ext_zba = true;
     cpu->cfg.ext_zbb = true;
     cpu->cfg.ext_zbc = true;
@@ -91,6 +91,7 @@ static void riscv_any_cpu_init(CPUState *obj)
     cpu->cfg.ext_zcb = true;
     cpu->cfg.ext_zfa = true;
     cpu->cfg.ext_zfhmin = true;
+    cpu->cfg.ext_zawrs = true;
     set_priv_version(env, PRIV_VERSION_1_11_0);
     set_resetvec(env, DEFAULT_RSTVEC);
 }

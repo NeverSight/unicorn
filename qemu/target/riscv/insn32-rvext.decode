@@ -1,6 +1,6 @@
 #
-# RISC-V Zicond, Zimop, Zicbom, Zicboz, Zfa and Zfhmin instructions common
-# to RV32 and RV64, from upstream QEMU's target/riscv/insn32.decode.
+# RISC-V Zawrs, Zicond, Zimop, Zicbom, Zicboz, Zfa and Zfhmin instructions
+# common to RV32 and RV64, from upstream QEMU's target/riscv/insn32.decode.
 #
 # Adapted by NeverD contributors, 2026-12-23: these subsets alone, in a
 # decoder of their own beside the existing ones, without the Zicfiss
@@ -23,6 +23,7 @@
 # Argument sets; &r is the main decoder's and &r2 the bit manipulation one's
 &r         rd rs1 rs2  !extern
 &r2        rd rs1      !extern
+&empty                 !extern
 &cbo       rs1
 &i         imm rs1 rd  !extern
 &s         imm rs1 rs2 !extern
@@ -35,6 +36,10 @@
 @i         ............    ..... ... ..... ....... &i      imm=%imm_i %rs1 %rd
 @s         .......   ..... ..... ... ..... ....... &s      imm=%imm_s %rs2 %rs1
 @r2_rm     .......   ..... ..... ... ..... ....... &frm2   %rs1 %rm %rd
+
+# Zawrs
+wrs_nto    000000001101 00000 000 00000 1110011
+wrs_sto    000000011101 00000 000 00000 1110011
 
 # Zicond
 czero_eqz  0000111 ..... ..... 101 ..... 0110011 @r

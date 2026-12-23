@@ -17,7 +17,7 @@
  */
 /* Modified by NeverD contributors, 2026-12-23: reserved compressed encodings;
    the Zba, Zbb, Zbc and Zbs extensions; the Zicond, Zimop, Zcmop, Zicbom,
-   Zicboz, Zcb, Zfa and Zfhmin extensions. */
+   Zicboz, Zcb, Zfa, Zfhmin and Zawrs extensions. */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -71,6 +71,7 @@ typedef struct DisasContext {
     bool ext_zcb;
     bool ext_zfa;
     bool ext_zfhmin;
+    bool ext_zawrs;
 
     // Unicorn
     struct uc_struct *uc;
@@ -866,6 +867,7 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->ext_zcb = cpu->cfg.ext_zcb;
     ctx->ext_zfa = cpu->cfg.ext_zfa;
     ctx->ext_zfhmin = cpu->cfg.ext_zfhmin;
+    ctx->ext_zawrs = cpu->cfg.ext_zawrs;
 }
 
 static void riscv_tr_tb_start(DisasContextBase *db, CPUState *cpu)

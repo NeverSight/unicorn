@@ -17,7 +17,7 @@
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-23: carry-less multiplication,
-   from upstream QEMU. */
+   from upstream QEMU; the Zawrs WRS.NTO check. */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -170,6 +170,18 @@ target_ulong helper_mret(CPURISCVState *env, target_ulong cpu_pc_deb)
     }
 
     return retpc;
+}
+
+/* WRS.NTO, whose time limit here is zero, raises an illegal instruction
+   exception below machine mode when mstatus.TW or, virtualized,
+   hstatus.VTW asks for one; otherwise it returns at once. */
+void helper_wrs_nto(CPURISCVState *env)
+{
+    if (env->priv != PRV_M &&
+        (get_field(env->mstatus, MSTATUS_TW) ||
+         (riscv_cpu_virt_enabled(env) && get_field(env->hstatus, HSTATUS_VTW)))) {
+        riscv_raise_exception(env, RISCV_EXCP_ILLEGAL_INST, GETPC());
+    }
 }
 
 void helper_wfi(CPURISCVState *env)

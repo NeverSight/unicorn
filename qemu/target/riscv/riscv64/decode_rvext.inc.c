@@ -10,6 +10,10 @@ typedef struct {
     int rm;
 } arg_frm2;
 
+typedef arg_empty arg_wrs_nto;
+static bool trans_wrs_nto(DisasContext *ctx, arg_wrs_nto *a);
+typedef arg_empty arg_wrs_sto;
+static bool trans_wrs_sto(DisasContext *ctx, arg_wrs_sto *a);
 typedef arg_r arg_czero_eqz;
 static bool trans_czero_eqz(DisasContext *ctx, arg_czero_eqz *a);
 typedef arg_r arg_czero_nez;
@@ -83,6 +87,10 @@ static void decode_rvext_extract_cbo(DisasContext *ctx, arg_cbo *a, uint32_t ins
     a->rs1 = extract32(insn, 15, 5);
 }
 
+static void decode_rvext_extract_decode_rvext_Fmt_6(DisasContext *ctx, arg_empty *a, uint32_t insn)
+{
+}
+
 static void decode_rvext_extract_i(DisasContext *ctx, arg_i *a, uint32_t insn)
 {
     a->rd = extract32(insn, 7, 5);
@@ -121,6 +129,7 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
 {
     union {
         arg_cbo f_cbo;
+        arg_empty f_empty;
         arg_frm2 f_frm2;
         arg_i f_i;
         arg_r f_r;
@@ -135,7 +144,7 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
         switch ((insn >> 12) & 0x7) {
         case 0x1:
             /* ........ ........ .001.... .0000111 */
-            /* insn32-rvext.decode:73 */
+            /* insn32-rvext.decode:78 */
             if (trans_flh(ctx, &u.f_i)) return true;
             break;
         }
@@ -146,22 +155,22 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
         switch (insn & 0xfff07f80u) {
         case 0x00002000:
             /* 00000000 0000.... .0100000 00001111 */
-            /* insn32-rvext.decode:48 */
+            /* insn32-rvext.decode:53 */
             if (trans_cbo_inval(ctx, &u.f_cbo)) return true;
             break;
         case 0x00102000:
             /* 00000000 0001.... .0100000 00001111 */
-            /* insn32-rvext.decode:49 */
+            /* insn32-rvext.decode:54 */
             if (trans_cbo_clean(ctx, &u.f_cbo)) return true;
             break;
         case 0x00202000:
             /* 00000000 0010.... .0100000 00001111 */
-            /* insn32-rvext.decode:50 */
+            /* insn32-rvext.decode:55 */
             if (trans_cbo_flush(ctx, &u.f_cbo)) return true;
             break;
         case 0x00402000:
             /* 00000000 0100.... .0100000 00001111 */
-            /* insn32-rvext.decode:51 */
+            /* insn32-rvext.decode:56 */
             if (trans_cbo_zero(ctx, &u.f_cbo)) return true;
             break;
         }
@@ -172,7 +181,7 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
         switch ((insn >> 12) & 0x7) {
         case 0x1:
             /* ........ ........ .001.... .0100111 */
-            /* insn32-rvext.decode:74 */
+            /* insn32-rvext.decode:79 */
             if (trans_fsh(ctx, &u.f_s)) return true;
             break;
         }
@@ -183,12 +192,12 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
         switch (insn & 0xfe007000u) {
         case 0x0e005000:
             /* 0000111. ........ .101.... .0110011 */
-            /* insn32-rvext.decode:40 */
+            /* insn32-rvext.decode:45 */
             if (trans_czero_eqz(ctx, &u.f_r)) return true;
             break;
         case 0x0e007000:
             /* 0000111. ........ .111.... .0110011 */
-            /* insn32-rvext.decode:41 */
+            /* insn32-rvext.decode:46 */
             if (trans_czero_nez(ctx, &u.f_r)) return true;
             break;
         }
@@ -202,12 +211,12 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch ((insn >> 12) & 0x7) {
             case 0x2:
                 /* 0010100. ........ .010.... .1010011 */
-                /* insn32-rvext.decode:56 */
+                /* insn32-rvext.decode:61 */
                 if (trans_fminm_s(ctx, &u.f_r)) return true;
                 break;
             case 0x3:
                 /* 0010100. ........ .011.... .1010011 */
-                /* insn32-rvext.decode:57 */
+                /* insn32-rvext.decode:62 */
                 if (trans_fmaxm_s(ctx, &u.f_r)) return true;
                 break;
             }
@@ -218,12 +227,12 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch ((insn >> 12) & 0x7) {
             case 0x2:
                 /* 0010101. ........ .010.... .1010011 */
-                /* insn32-rvext.decode:58 */
+                /* insn32-rvext.decode:63 */
                 if (trans_fminm_d(ctx, &u.f_r)) return true;
                 break;
             case 0x3:
                 /* 0010101. ........ .011.... .1010011 */
-                /* insn32-rvext.decode:59 */
+                /* insn32-rvext.decode:64 */
                 if (trans_fmaxm_d(ctx, &u.f_r)) return true;
                 break;
             }
@@ -234,17 +243,17 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch ((insn >> 20) & 0x1f) {
             case 0x2:
                 /* 01000000 0010.... ........ .1010011 */
-                /* insn32-rvext.decode:76 */
+                /* insn32-rvext.decode:81 */
                 if (trans_fcvt_s_h(ctx, &u.f_frm2)) return true;
                 break;
             case 0x4:
                 /* 01000000 0100.... ........ .1010011 */
-                /* insn32-rvext.decode:60 */
+                /* insn32-rvext.decode:65 */
                 if (trans_fround_s(ctx, &u.f_frm2)) return true;
                 break;
             case 0x5:
                 /* 01000000 0101.... ........ .1010011 */
-                /* insn32-rvext.decode:61 */
+                /* insn32-rvext.decode:66 */
                 if (trans_froundnx_s(ctx, &u.f_frm2)) return true;
                 break;
             }
@@ -255,17 +264,17 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch ((insn >> 20) & 0x1f) {
             case 0x2:
                 /* 01000010 0010.... ........ .1010011 */
-                /* insn32-rvext.decode:78 */
+                /* insn32-rvext.decode:83 */
                 if (trans_fcvt_d_h(ctx, &u.f_frm2)) return true;
                 break;
             case 0x4:
                 /* 01000010 0100.... ........ .1010011 */
-                /* insn32-rvext.decode:62 */
+                /* insn32-rvext.decode:67 */
                 if (trans_fround_d(ctx, &u.f_frm2)) return true;
                 break;
             case 0x5:
                 /* 01000010 0101.... ........ .1010011 */
-                /* insn32-rvext.decode:63 */
+                /* insn32-rvext.decode:68 */
                 if (trans_froundnx_d(ctx, &u.f_frm2)) return true;
                 break;
             }
@@ -276,12 +285,12 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch ((insn >> 20) & 0x1f) {
             case 0x0:
                 /* 01000100 0000.... ........ .1010011 */
-                /* insn32-rvext.decode:75 */
+                /* insn32-rvext.decode:80 */
                 if (trans_fcvt_h_s(ctx, &u.f_frm2)) return true;
                 break;
             case 0x1:
                 /* 01000100 0001.... ........ .1010011 */
-                /* insn32-rvext.decode:77 */
+                /* insn32-rvext.decode:82 */
                 if (trans_fcvt_h_d(ctx, &u.f_frm2)) return true;
                 break;
             }
@@ -292,12 +301,12 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch ((insn >> 12) & 0x7) {
             case 0x4:
                 /* 1010000. ........ .100.... .1010011 */
-                /* insn32-rvext.decode:67 */
+                /* insn32-rvext.decode:72 */
                 if (trans_fleq_s(ctx, &u.f_r)) return true;
                 break;
             case 0x5:
                 /* 1010000. ........ .101.... .1010011 */
-                /* insn32-rvext.decode:68 */
+                /* insn32-rvext.decode:73 */
                 if (trans_fltq_s(ctx, &u.f_r)) return true;
                 break;
             }
@@ -308,12 +317,12 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch ((insn >> 12) & 0x7) {
             case 0x4:
                 /* 1010001. ........ .100.... .1010011 */
-                /* insn32-rvext.decode:69 */
+                /* insn32-rvext.decode:74 */
                 if (trans_fleq_d(ctx, &u.f_r)) return true;
                 break;
             case 0x5:
                 /* 1010001. ........ .101.... .1010011 */
-                /* insn32-rvext.decode:70 */
+                /* insn32-rvext.decode:75 */
                 if (trans_fltq_d(ctx, &u.f_r)) return true;
                 break;
             }
@@ -324,7 +333,7 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch ((insn >> 12) & 0x7) {
             case 0x0:
                 /* 1011001. ........ .000.... .1010011 */
-                /* insn32-rvext.decode:66 */
+                /* insn32-rvext.decode:71 */
                 if (trans_fmvp_d_x(ctx, &u.f_r)) return true;
                 break;
             }
@@ -335,7 +344,7 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch (insn & 0x01f07000) {
             case 0x00801000:
                 /* 11000010 1000.... .001.... .1010011 */
-                /* insn32-rvext.decode:64 */
+                /* insn32-rvext.decode:69 */
                 if (trans_fcvtmod_w_d(ctx, &u.f_r2)) return true;
                 break;
             }
@@ -346,7 +355,7 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch (insn & 0x01f07000) {
             case 0x00100000:
                 /* 11100010 0001.... .000.... .1010011 */
-                /* insn32-rvext.decode:65 */
+                /* insn32-rvext.decode:70 */
                 if (trans_fmvh_x_d(ctx, &u.f_r2)) return true;
                 break;
             }
@@ -357,7 +366,7 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch (insn & 0x01f07000) {
             case 0x00000000:
                 /* 11100100 0000.... .000.... .1010011 */
-                /* insn32-rvext.decode:79 */
+                /* insn32-rvext.decode:84 */
                 if (trans_fmv_x_h(ctx, &u.f_r2)) return true;
                 break;
             }
@@ -368,7 +377,7 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch (insn & 0x01f07000) {
             case 0x00100000:
                 /* 11110000 0001.... .000.... .1010011 */
-                /* insn32-rvext.decode:54 */
+                /* insn32-rvext.decode:59 */
                 if (trans_fli_s(ctx, &u.f_r2)) return true;
                 break;
             }
@@ -379,7 +388,7 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch (insn & 0x01f07000) {
             case 0x00100000:
                 /* 11110010 0001.... .000.... .1010011 */
-                /* insn32-rvext.decode:55 */
+                /* insn32-rvext.decode:60 */
                 if (trans_fli_d(ctx, &u.f_r2)) return true;
                 break;
             }
@@ -390,7 +399,7 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
             switch (insn & 0x01f07000) {
             case 0x00000000:
                 /* 11110100 0000.... .000.... .1010011 */
-                /* insn32-rvext.decode:80 */
+                /* insn32-rvext.decode:85 */
                 if (trans_fmv_h_x(ctx, &u.f_r2)) return true;
                 break;
             }
@@ -400,20 +409,36 @@ static bool decode_rvext(DisasContext *ctx, uint32_t insn)
     case 0x00000073:
         /* ........ ........ ........ .1110011 */
         switch (insn & 0xb2007000u) {
+        case 0x00000000:
+            /* 0.00..0. ........ .000.... .1110011 */
+            decode_rvext_extract_decode_rvext_Fmt_6(ctx, &u.f_empty, insn);
+            switch (insn & 0x4dff8f80) {
+            case 0x00d00000:
+                /* 00000000 11010000 00000000 01110011 */
+                /* insn32-rvext.decode:41 */
+                if (trans_wrs_nto(ctx, &u.f_empty)) return true;
+                break;
+            case 0x01d00000:
+                /* 00000001 11010000 00000000 01110011 */
+                /* insn32-rvext.decode:42 */
+                if (trans_wrs_sto(ctx, &u.f_empty)) return true;
+                break;
+            }
+            break;
         case 0x80004000u:
             /* 1.00..0. ........ .100.... .1110011 */
             decode_rvext_extract_r2(ctx, &u.f_r2, insn);
             switch ((insn >> 22) & 0x7) {
             case 0x7:
                 /* 1.00..01 11...... .100.... .1110011 */
-                /* insn32-rvext.decode:44 */
+                /* insn32-rvext.decode:49 */
                 if (trans_mop_r_n(ctx, &u.f_r2)) return true;
                 break;
             }
             break;
         case 0x82004000u:
             /* 1.00..1. ........ .100.... .1110011 */
-            /* insn32-rvext.decode:45 */
+            /* insn32-rvext.decode:50 */
             decode_rvext_extract_r(ctx, &u.f_r, insn);
             if (trans_mop_rr_n(ctx, &u.f_r)) return true;
             break;
