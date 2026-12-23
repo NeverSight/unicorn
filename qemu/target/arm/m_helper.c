@@ -5,6 +5,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+/* Modified by NeverD contributors, 2026-12-22: exception return without an
+ * NVIC. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -1247,9 +1249,13 @@ static bool v7m_push_stack(ARMCPU *cpu)
     return !stacked_ok;
 }
 
-static void do_v7m_exception_exit(ARMCPU *cpu)
+/*
+ * Unicorn: returns whether the exception return completed. Where QEMU
+ * would take a fault instead, it returns false and the run reports the
+ * return as an exception, with the fault status set.
+ */
+static bool do_v7m_exception_exit(ARMCPU *cpu)
 {
-    return; // FIXME
     CPUARMState *env = &cpu->env;
     uint32_t excret;
     uint32_t xpsr, xpsr_mask;
@@ -1275,7 +1281,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
      * doesn't matter.
      */
     if (!arm_v7m_is_handler_mode(env)) {
-        return;
+        return false;
     }
 
     /*
@@ -1367,6 +1373,9 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
 #endif
 
     return_to_handler = !(excret & R_V7M_EXCRET_MODE_MASK);
+    /* Unicorn has no NVIC to track nested activations: a return to Thread
+     * mode is taken as a return to the base level, as its EXC_RETURN says. */
+    rettobase = !return_to_handler;
     return_to_sp_process = excret & R_V7M_EXCRET_SPSEL_MASK;
     return_to_secure = arm_feature(env, ARM_FEATURE_M_SECURITY) &&
         (excret & R_V7M_EXCRET_S_MASK);
@@ -1430,7 +1439,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
             qemu_log_mask(CPU_LOG_INT, "...taking SecureFault on existing "
                           "stackframe: error during lazy state deactivation\n");
             v7m_exception_taken(cpu, excret, true, false);
-            return;
+            return false;
         } else {
             /* Clear s0..s15 and FPSCR */
             int i;
@@ -1448,7 +1457,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
         qemu_log_mask(CPU_LOG_INT, "...taking SecureFault on existing "
                       "stackframe: failed EXC_RETURN.ES validity check\n");
         v7m_exception_taken(cpu, excret, true, false);
-        return;
+        return false;
     }
 
     if (ufault) {
@@ -1461,7 +1470,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
         qemu_log_mask(CPU_LOG_INT, "...taking UsageFault on existing "
                       "stackframe: failed exception return integrity check\n");
         v7m_exception_taken(cpu, excret, true, false);
-        return;
+        return false;
     }
 
     /*
@@ -1529,7 +1538,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
                               "stackframe: failed exception return integrity "
                               "signature check\n");
                 v7m_exception_taken(cpu, excret, true, false);
-                return;
+                return false;
             }
 
             pop_ok = pop_ok &&
@@ -1563,7 +1572,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
              */
             qemu_log_mask(CPU_LOG_INT, "...derived exception on unstacking\n");
             v7m_exception_taken(cpu, excret, true, false);
-            return;
+            return false;
         }
 
         /*
@@ -1605,7 +1614,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
                               "stackframe: failed exception return integrity "
                               "check\n");
                 v7m_exception_taken(cpu, excret, true, false);
-                return;
+                return false;
             }
         }
 
@@ -1620,7 +1629,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
                               "Secure LSPACT set but exception return is "
                               "not to secure state\n");
                 v7m_exception_taken(cpu, excret, true, false);
-                return;
+                return false;
             }
 
             restore_s16_s31 = return_to_secure &&
@@ -1648,7 +1657,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
                                   "stackframe: CPACR.CP10 prevents unstacking "
                                   "FP regs\n");
                     v7m_exception_taken(cpu, excret, true, false);
-                    return;
+                    return false;
                 } else if (!nsacr_pass) {
                     armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_USAGE, true);
                     env->v7m.cfsr[M_REG_S] |= R_V7M_CFSR_INVPC_MASK;
@@ -1657,7 +1666,7 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
                                   "stackframe: NSACR.CP10 prevents unstacking "
                                   "FP regs\n");
                     v7m_exception_taken(cpu, excret, true, false);
-                    return;
+                    return false;
                 }
 
                 for (i = 0; i < (restore_s16_s31 ? 32 : 16); i += 2) {
@@ -1751,17 +1760,20 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
         assert(!arm_feature(env, ARM_FEATURE_V8));
         armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_USAGE, false);
         env->v7m.cfsr[env->v7m.secure] |= R_V7M_CFSR_INVPC_MASK;
-        ignore_stackfaults = v7m_push_stack(cpu);
+        /* Unicorn: report the fault without pushing a new frame, which
+         * a hook taking the fault would push. */
+        ignore_stackfaults = false;
         qemu_log_mask(CPU_LOG_INT, "...taking UsageFault on new stackframe: "
                       "failed exception return integrity check\n");
         v7m_exception_taken(cpu, excret, false, ignore_stackfaults);
-        return;
+        return false;
     }
 
     /* Otherwise, we have a successful exception exit. */
     arm_clear_exclusive(env);
     arm_rebuild_hflags(env);
     qemu_log_mask(CPU_LOG_INT, "...successful exception return\n");
+    return true;
 }
 
 static bool do_v7m_function_return(ARMCPU *cpu)
@@ -2129,18 +2141,22 @@ void arm_v7m_cpu_do_interrupt(CPUState *cs)
     case EXCP_IRQ:
         break;
     case EXCP_EXCEPTION_EXIT:
+        /*
+         * Unicorn: a completed return clears the exception; one that
+         * would fault leaves it for the run to report, and takes no
+         * exception here.
+         */
         if (env->regs[15] < EXC_RETURN_MIN_MAGIC) {
             /* Must be v8M security extension function return */
             assert(env->regs[15] >= FNC_RETURN_MIN_MAGIC);
             assert(arm_feature(env, ARM_FEATURE_M_SECURITY));
             if (do_v7m_function_return(cpu)) {
-                return;
+                cs->exception_index = -1;
             }
-        } else {
-            do_v7m_exception_exit(cpu);
-            return;
+        } else if (do_v7m_exception_exit(cpu)) {
+            cs->exception_index = -1;
         }
-        break;
+        return;
     case EXCP_LAZYFP:
         /*
          * We already pended the specific exception in the NVIC in the

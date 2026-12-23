@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-22: BE32 data endianness. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -3108,6 +3109,13 @@ uint64_t arm_sctlr(CPUARMState *env, int el);
 static inline bool arm_cpu_data_is_big_endian_a32(CPUARMState *env,
                                                   bool sctlr_b)
 {
+    /* Unicorn models BE32 as qemu-user does: data is big-endian whenever
+     * SCTLR.B is set, as code is. A CPSR write that clears E, a bit
+     * ARMv5 does not have, made data little-endian under big-endian code.
+     */
+    if (sctlr_b) {
+        return true;
+    }
     /* In 32bit endianness is determined by looking at CPSR's E bit */
     return env->uncached_cpsr & CPSR_E;
 }

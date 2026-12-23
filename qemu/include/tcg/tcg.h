@@ -2,7 +2,8 @@
  * Tiny Code Generator for QEMU
  *
  * Copyright (c) 2008 Fabrice Bellard
- * Modified by NeverD contributors, 2026-12-19: cache recovery data and check pool bounds.
+ * Modified by NeverD contributors, 2026-12-22: cache recovery data, check pool
+ * bounds and blocks a code fetch abandons.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -841,6 +842,11 @@ struct TCGContext {
 
     // loongarch 
     bool use_lsx_instructions;
+
+    /* Unicorn: the block whose guest code is being translated. A fault
+     * fetching that code leaves translation by longjmp: the block is not
+     * linked anywhere, and the next translation gives its space back. */
+    struct TranslationBlock *uc_pending_tb;
 };
 
 static inline size_t temp_idx(TCGContext *tcg_ctx, TCGTemp *ts)

@@ -3,7 +3,7 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-22: RAM protection, exit
- *  invalidation and code from devices.
+ *  invalidation, code from devices and blocks a code fetch abandons.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1630,6 +1630,8 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
     cpu->uc->tcg_ctx->x86_page_targets = NULL;
 #endif
     tcg_region_reset_all(cpu->uc->tcg_ctx);
+    /* No block survives to be given back. */
+    cpu->uc->tcg_ctx->uc_pending_tb = NULL;
     /* XXX: flush processor icache at this point if cache flush is
        expensive */
     cpu->uc->tcg_ctx->tb_ctx.tb_flush_count = cpu->uc->tcg_ctx->tb_ctx.tb_flush_count + 1;
@@ -2032,6 +2034,13 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     }
 #endif
  buffer_overflow:
+    /* A fault fetching guest code left the last translation, whose block
+     * is still the last allocation: give its space back. Doing it here
+     * keeps the execution loop as it was. */
+    if (unlikely(tcg_ctx->uc_pending_tb)) {
+        tcg_ctx->code_gen_ptr = tcg_ctx->uc_pending_tb;
+        tcg_ctx->uc_pending_tb = NULL;
+    }
     tb = tcg_tb_alloc(tcg_ctx);
     if (unlikely(!tb)) {
         if (requested) {
@@ -2076,7 +2085,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
 
     tcg_ctx->cpu = env_cpu(env);
     UC_TRACE_START(UC_TRACE_TB_TRANS);
+    tcg_ctx->uc_pending_tb = tb;
     gen_intermediate_code(cpu, tb, max_insns);
+    tcg_ctx->uc_pending_tb = NULL;
     /* Key a translation that reached the budget cap by its exact
      * length. It must not split a later run's block or its callback. */
     if (budget_cap && tb->icount == budget_cap) {

@@ -17,6 +17,7 @@
  * License along with this library; if not, see
  * <http://www.gnu.org/licenses/lgpl-2.1.html>
  */
+/* Modified by NeverD contributors, 2026-12-22: the model each CPU id builds. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -247,13 +248,16 @@ struct M68kCPUInfo {
     void (*initfn)(CPUState *obj);
 };
 
+/* In the order of uc_cpu_m68k, which indexes it. The 680x0 models were one
+ * place off: UC_CPU_M68K_M68000 built a 68020, and UC_CPU_M68K_M68060 a
+ * ColdFire 5206. */
 static struct M68kCPUInfo m68k_cpus_type_infos[] = {
+    { "m5206", m5206_cpu_initfn },
     { "m68000", m68000_cpu_initfn },
     { "m68020", m68020_cpu_initfn },
     { "m68030", m68030_cpu_initfn },
     { "m68040", m68040_cpu_initfn },
     { "m68060", m68060_cpu_initfn },
-    { "m5206", m5206_cpu_initfn },
     { "m5208", m5208_cpu_initfn },
     { "cfv4e", cfv4e_cpu_initfn },
     { "any", any_cpu_initfn },

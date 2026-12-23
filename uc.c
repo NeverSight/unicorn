@@ -1,7 +1,7 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
-/* Modified by NeverD contributors, 2026-12-22: x86 execution, observers and
- * run timers. */
+/* Modified by NeverD contributors, 2026-12-22: x86 execution, observers,
+ * run timers, contexts and TriCore models. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -3222,6 +3222,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
                 }
             } else if (uc->arch == UC_ARCH_M68K) {
                 if (model >= UC_CPU_M68K_ENDING) {
+                    err = UC_ERR_ARG;
+                    break;
+                }
+            } else if (uc->arch == UC_ARCH_TRICORE) {
+                if (model >= UC_CPU_TRICORE_ENDING) {
                     err = UC_ERR_ARG;
                     break;
                 }
