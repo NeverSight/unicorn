@@ -17,8 +17,8 @@
    You should have received a copy of the GNU Lesser General Public
    License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-22: read-only restore data and
-   the PC where a run stops. */
+/* Modified by NeverD contributors, 2026-12-22: read-only restore data,
+   the PC where a run stops and code hooks. */
 
 #include "qemu/osdep.h"
 
@@ -5962,13 +5962,16 @@ static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     // Unicorn: trace this instruction on request
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, dc->pc)) {
 
-        // Sync PC in advance
-        tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_pc, dc->pc);
-        tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_npc, dc->npc);
+        /* Sync the PC and nPC in advance. In a delay slot the nPC may be
+         * known only at run time, or depend on the branch condition:
+         * storing the translator's marker for it lost the jump. */
+        save_state(dc);
 
         gen_uc_tracecode(tcg_ctx, 4, UC_HOOK_CODE_IDX, uc, dc->pc);
         // the callback might want to stop emulation immediately
         check_exit_request(tcg_ctx);
+        /* The hook may have written the PSR. */
+        dc->cc_op = CC_OP_DYNAMIC;
     }
 
     insn = translator_ldl(tcg_ctx, env, dc->pc);
