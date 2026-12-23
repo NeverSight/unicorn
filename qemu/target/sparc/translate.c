@@ -22,7 +22,10 @@
    twin ASIs outside ldda and stda.
    Modified by NeverD contributors, 2026-12-23: SPARC64 encodings with V9
    reserved fields set, LDQF and STQF without quad support, and register
-   15 writes other than SIR are illegal. */
+   15 writes other than SIR are illegal; EDGE leaves its sources alone and
+   applies the right edge only within one 8-byte block; the VIS 8x16
+   multiplies, FPMERGE and FEXPAND read single-precision sources where VIS
+   defines them. */
 
 #include "qemu/osdep.h"
 
@@ -1838,6 +1841,44 @@ static inline void gen_ne_fop_DDD(DisasContext *dc, int rd, int rs1, int rs2,
     gen_store_fpr_D(dc, rd, dst);
 }
 
+#ifdef TARGET_SPARC64
+/* VIS operations with single-precision sources and a double result. */
+static void gen_vis_fop_DFF(DisasContext *dc, int rd, int rs1, int rs2,
+                           void (*gen)(TCGContext *, TCGv_i64, TCGv_i32, TCGv_i32))
+{
+    TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+    TCGv_i32 src1 = gen_load_fpr_F(dc, rs1);
+    TCGv_i32 src2 = gen_load_fpr_F(dc, rs2);
+    TCGv_i64 dst = gen_dest_fpr_D(dc, rd);
+
+    gen(tcg_ctx, dst, src1, src2);
+    gen_store_fpr_D(dc, rd, dst);
+}
+
+static void gen_vis_fop_DFD(DisasContext *dc, int rd, int rs1, int rs2,
+                           void (*gen)(TCGContext *, TCGv_i64, TCGv_i32, TCGv_i64))
+{
+    TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+    TCGv_i32 src1 = gen_load_fpr_F(dc, rs1);
+    TCGv_i64 src2 = gen_load_fpr_D(dc, rs2);
+    TCGv_i64 dst = gen_dest_fpr_D(dc, rd);
+
+    gen(tcg_ctx, dst, src1, src2);
+    gen_store_fpr_D(dc, rd, dst);
+}
+
+static void gen_vis_fop_DF(DisasContext *dc, int rd, int rs,
+                          void (*gen)(TCGContext *, TCGv_i64, TCGv_i32))
+{
+    TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+    TCGv_i32 src = gen_load_fpr_F(dc, rs);
+    TCGv_i64 dst = gen_dest_fpr_D(dc, rd);
+
+    gen(tcg_ctx, dst, src);
+    gen_store_fpr_D(dc, rd, dst);
+}
+#endif
+
 static inline void gen_gsr_fop_DDD(DisasContext *dc, int rd, int rs1, int rs2,
                            void (*gen)(TCGContext *, TCGv_i64, TCGv_i64, TCGv_i64, TCGv_i64))
 {
@@ -3069,10 +3110,11 @@ static inline void gen_load_trap_state_at_tl(TCGContext *tcg_ctx, TCGv_ptr r_tsp
 static void gen_edge(DisasContext *dc, TCGv dst, TCGv s1, TCGv s2,
                      int width, bool cc, bool left)
 {
+    /* left selects the little-endian (L) forms. */
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
-    TCGv lo1, lo2, t1, t2;
-    uint64_t amask, tabl, tabr;
-    int shift, imask, omask;
+    TCGv l, r, t, m, zero;
+    uint64_t amask;
+    int pos, len, mask;
 
     if (cc) {
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src, s1);
@@ -3082,92 +3124,60 @@ static void gen_edge(DisasContext *dc, TCGv dst, TCGv s1, TCGv s2,
         dc->cc_op = CC_OP_SUB;
     }
 
-    /* Theory of operation: there are two tables, left and right (not to
-       be confused with the left and right versions of the opcode).  These
-       are indexed by the low 3 bits of the inputs.  To make things "easy",
-       these tables are loaded into two constants, TABL and TABR below.
-       The operation index = (input & imask) << shift calculates the index
-       into the constant, while val = (table >> index) & omask calculates
-       the value we're looking for.  */
     switch (width) {
     case 8:
-        imask = 0x7;
-        shift = 3;
-        omask = 0xff;
-        if (left) {
-            tabl = 0x80c0e0f0f8fcfeffULL;
-            tabr = 0xff7f3f1f0f070301ULL;
-        } else {
-            tabl = 0x0103070f1f3f7fffULL;
-            tabr = 0xfffefcf8f0e0c080ULL;
-        }
+        pos = 0, len = 3, mask = 0xff;
         break;
     case 16:
-        imask = 0x6;
-        shift = 1;
-        omask = 0xf;
-        if (left) {
-            tabl = 0x8cef;
-            tabr = 0xf731;
-        } else {
-            tabl = 0x137f;
-            tabr = 0xfec8;
-        }
+        pos = 1, len = 2, mask = 0xf;
         break;
     case 32:
-        imask = 0x4;
-        shift = 0;
-        omask = 0x3;
-        if (left) {
-            tabl = (2 << 2) | 3;
-            tabr = (3 << 2) | 1;
-        } else {
-            tabl = (1 << 2) | 3;
-            tabr = (3 << 2) | 2;
-        }
+        pos = 2, len = 1, mask = 0x3;
         break;
     default:
         abort();
     }
 
-    lo1 = tcg_temp_new(tcg_ctx);
-    lo2 = tcg_temp_new(tcg_ctx);
-    tcg_gen_andi_tl(tcg_ctx, lo1, s1, imask);
-    tcg_gen_andi_tl(tcg_ctx, lo2, s2, imask);
-    tcg_gen_shli_tl(tcg_ctx, lo1, lo1, shift);
-    tcg_gen_shli_tl(tcg_ctx, lo2, lo2, shift);
+    /*
+     * The left edge selects the elements of the 8-byte block from the one
+     * s1 addresses onward, and the right edge those up to the one s2
+     * addresses. In the big-endian forms the element at the lowest address
+     * is the most significant mask bit; in the little-endian forms it is
+     * bit 0. The sources are only read: they are guest registers.
+     */
+    l = tcg_temp_new(tcg_ctx);
+    r = tcg_temp_new(tcg_ctx);
+    t = tcg_temp_new(tcg_ctx);
+    m = tcg_const_tl(tcg_ctx, mask);
+    zero = tcg_const_tl(tcg_ctx, 0);
+    tcg_gen_extract_tl(tcg_ctx, l, s1, pos, len);
+    tcg_gen_extract_tl(tcg_ctx, r, s2, pos, len);
+    tcg_gen_xori_tl(tcg_ctx, r, r, (1 << len) - 1);
+    if (left) {
+        tcg_gen_shl_tl(tcg_ctx, l, m, l);
+        tcg_gen_andi_tl(tcg_ctx, l, l, mask);
+        tcg_gen_shr_tl(tcg_ctx, r, m, r);
+    } else {
+        tcg_gen_shr_tl(tcg_ctx, l, m, l);
+        tcg_gen_shl_tl(tcg_ctx, r, m, r);
+        tcg_gen_andi_tl(tcg_ctx, r, r, mask);
+    }
 
-    t1 = tcg_const_tl(tcg_ctx, tabl);
-    t2 = tcg_const_tl(tcg_ctx, tabr);
-    tcg_gen_shr_tl(tcg_ctx, lo1, t1, lo1);
-    tcg_gen_shr_tl(tcg_ctx, lo2, t2, lo2);
-    tcg_gen_andi_tl(tcg_ctx, dst, lo1, omask);
-    tcg_gen_andi_tl(tcg_ctx, lo2, lo2, omask);
-
+    /* Within one 8-byte block both edges apply; otherwise the left one. */
     amask = -8;
     if (AM_CHECK(dc)) {
         amask &= 0xffffffffULL;
     }
-    tcg_gen_andi_tl(tcg_ctx, s1, s1, amask);
-    tcg_gen_andi_tl(tcg_ctx, s2, s2, amask);
+    tcg_gen_xor_tl(tcg_ctx, t, s1, s2);
+    tcg_gen_andi_tl(tcg_ctx, t, t, amask);
+    tcg_gen_and_tl(tcg_ctx, r, r, l);
+    tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, dst, t, zero, r, l);
 
-    /* We want to compute
-        dst = (s1 == s2 ? lo1 : lo1 & lo2).
-       We've already done dst = lo1, so this reduces to
-        dst &= (s1 == s2 ? -1 : lo2)
-       Which we perform by
-        lo2 |= -(s1 == s2)
-        dst &= lo2
-    */
-    tcg_gen_setcond_tl(tcg_ctx, TCG_COND_EQ, t1, s1, s2);
-    tcg_gen_neg_tl(tcg_ctx, t1, t1);
-    tcg_gen_or_tl(tcg_ctx, lo2, lo2, t1);
-    tcg_gen_and_tl(tcg_ctx, dst, dst, lo2);
-
-    tcg_temp_free(tcg_ctx, lo1);
-    tcg_temp_free(tcg_ctx, lo2);
-    tcg_temp_free(tcg_ctx, t1);
-    tcg_temp_free(tcg_ctx, t2);
+    tcg_temp_free(tcg_ctx, l);
+    tcg_temp_free(tcg_ctx, r);
+    tcg_temp_free(tcg_ctx, t);
+    tcg_temp_free(tcg_ctx, m);
+    tcg_temp_free(tcg_ctx, zero);
 }
 
 static void gen_alignaddr(TCGContext *tcg_ctx, TCGv dst, TCGv s1, TCGv s2, bool left)
@@ -5223,15 +5233,15 @@ static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
                     break;
                 case 0x031: /* VIS I fmul8x16 */
                     CHECK_FPU_FEATURE(dc, VIS1);
-                    gen_ne_fop_DDD(dc, rd, rs1, rs2, gen_helper_fmul8x16);
+                    gen_vis_fop_DFD(dc, rd, rs1, rs2, gen_helper_fmul8x16);
                     break;
                 case 0x033: /* VIS I fmul8x16au */
                     CHECK_FPU_FEATURE(dc, VIS1);
-                    gen_ne_fop_DDD(dc, rd, rs1, rs2, gen_helper_fmul8x16au);
+                    gen_vis_fop_DFF(dc, rd, rs1, rs2, gen_helper_fmul8x16au);
                     break;
                 case 0x035: /* VIS I fmul8x16al */
                     CHECK_FPU_FEATURE(dc, VIS1);
-                    gen_ne_fop_DDD(dc, rd, rs1, rs2, gen_helper_fmul8x16al);
+                    gen_vis_fop_DFF(dc, rd, rs1, rs2, gen_helper_fmul8x16al);
                     break;
                 case 0x036: /* VIS I fmul8sux16 */
                     CHECK_FPU_FEATURE(dc, VIS1);
@@ -5243,11 +5253,11 @@ static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
                     break;
                 case 0x038: /* VIS I fmuld8sux16 */
                     CHECK_FPU_FEATURE(dc, VIS1);
-                    gen_ne_fop_DDD(dc, rd, rs1, rs2, gen_helper_fmuld8sux16);
+                    gen_vis_fop_DFF(dc, rd, rs1, rs2, gen_helper_fmuld8sux16);
                     break;
                 case 0x039: /* VIS I fmuld8ulx16 */
                     CHECK_FPU_FEATURE(dc, VIS1);
-                    gen_ne_fop_DDD(dc, rd, rs1, rs2, gen_helper_fmuld8ulx16);
+                    gen_vis_fop_DFF(dc, rd, rs1, rs2, gen_helper_fmuld8ulx16);
                     break;
                 case 0x03a: /* VIS I fpack32 */
                     CHECK_FPU_FEATURE(dc, VIS1);
@@ -5277,7 +5287,7 @@ static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
                     break;
                 case 0x04b: /* VIS I fpmerge */
                     CHECK_FPU_FEATURE(dc, VIS1);
-                    gen_ne_fop_DDD(dc, rd, rs1, rs2, gen_helper_fpmerge);
+                    gen_vis_fop_DFF(dc, rd, rs1, rs2, gen_helper_fpmerge);
                     break;
                 case 0x04c: /* VIS II bshuffle */
                     CHECK_FPU_FEATURE(dc, VIS2);
@@ -5285,7 +5295,7 @@ static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
                     break;
                 case 0x04d: /* VIS I fexpand */
                     CHECK_FPU_FEATURE(dc, VIS1);
-                    gen_ne_fop_DDD(dc, rd, rs1, rs2, gen_helper_fexpand);
+                    gen_vis_fop_DF(dc, rd, rs2, gen_helper_fexpand);
                     break;
                 case 0x050: /* VIS I fpadd16 */
                     CHECK_FPU_FEATURE(dc, VIS1);

@@ -17,29 +17,41 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+/* Modified by NeverD contributors, 2026-12-23: the partitioned add and
+   subtract helpers compute rs1 op rs2, so FPSUB is rs1 - rs2; the
+   partitioned compares are signed; ARRAY8 takes the size from R[rs2] bits
+   2:0 and extracts the upper X field in bit order; the 8x16 multiplies,
+   FPMERGE and FEXPAND follow the VIS definitions, with single-precision
+   sources where VIS defines them. */
+
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
 
-/* This function uses non-native bit order */
-#define GET_FIELD(X, FROM, TO)                                  \
-    ((X) >> (63 - (TO)) & ((1ULL << ((TO) - (FROM) + 1)) - 1))
-
-/* This function uses the order in the manuals, i.e. bit 0 is 2^0 */
-#define GET_FIELD_SP(X, FROM, TO)               \
-    GET_FIELD(X, 63 - (TO), 63 - (FROM))
-
 target_ulong helper_array8(target_ulong pixel_addr, target_ulong cubesize)
 {
-    return (GET_FIELD_SP(pixel_addr, 60, 63) << (17 + 2 * cubesize)) |
-        (GET_FIELD_SP(pixel_addr, 39, 39 + cubesize - 1) << (17 + cubesize)) |
-        (GET_FIELD_SP(pixel_addr, 17 + cubesize - 1, 17) << 17) |
-        (GET_FIELD_SP(pixel_addr, 56, 59) << 13) |
-        (GET_FIELD_SP(pixel_addr, 35, 38) << 9) |
-        (GET_FIELD_SP(pixel_addr, 13, 16) << 5) |
-        (((pixel_addr >> 55) & 1) << 4) |
-        (GET_FIELD_SP(pixel_addr, 33, 34) << 2) |
-        GET_FIELD_SP(pixel_addr, 11, 12);
+    /*
+     * The blocked byte offset of the fixed-point coordinates in pixel_addr,
+     * whose integer parts are X in bits 21:11, Y in bits 43:33 and Z in
+     * bits 63:55. The low 3 bits of R[rs2] give log2 of the X and Y sizes;
+     * values above 5 are architecturally undefined and implementations
+     * treat 6 and 7 as 5, ignoring the rest of R[rs2].
+     */
+    const unsigned int n = MIN(cubesize & 7, 5);
+    const uint64_t x = (pixel_addr >> 11) & 0x7ff;
+    const uint64_t y = (pixel_addr >> 33) & 0x7ff;
+    const uint64_t z = pixel_addr >> 55;
+    const uint64_t upper = (1ULL << n) - 1;
+
+    return ((z >> 5) << (17 + 2 * n)) |
+        (((y >> 6) & upper) << (17 + n)) |
+        (((x >> 6) & upper) << 17) |
+        (((z >> 1) & 15) << 13) |
+        (((y >> 2) & 15) << 9) |
+        (((x >> 2) & 15) << 5) |
+        ((z & 1) << 4) |
+        ((y & 3) << 2) |
+        (x & 3);
 }
 
 #ifdef HOST_WORDS_BIGENDIAN
@@ -74,205 +86,128 @@ typedef union {
     float32 f;
 } VIS32;
 
-uint64_t helper_fpmerge(uint64_t src1, uint64_t src2)
+uint64_t helper_fpmerge(uint32_t src1, uint32_t src2)
 {
-    VIS64 s, d;
+    /* Interleave the bytes of rs1 and rs2, rs1 first, from the most
+       significant end. */
+    uint64_t r = 0;
 
-    s.ll = src1;
-    d.ll = src2;
-
-    /* Reverse calculation order to handle overlap */
-    d.VIS_B64(7) = s.VIS_B64(3);
-    d.VIS_B64(6) = d.VIS_B64(3);
-    d.VIS_B64(5) = s.VIS_B64(2);
-    d.VIS_B64(4) = d.VIS_B64(2);
-    d.VIS_B64(3) = s.VIS_B64(1);
-    d.VIS_B64(2) = d.VIS_B64(1);
-    d.VIS_B64(1) = s.VIS_B64(0);
-    /* d.VIS_B64(0) = d.VIS_B64(0); */
-
-    return d.ll;
+    for (int i = 3; i >= 0; i--) {
+        r = (r << 16) | (((src1 >> (8 * i)) & 0xff) << 8) |
+            ((src2 >> (8 * i)) & 0xff);
+    }
+    return r;
 }
 
-uint64_t helper_fmul8x16(uint64_t src1, uint64_t src2)
+/* A byte times a signed 16-bit value, rounded to the upper 16 bits of
+   the 24-bit product. */
+static inline uint16_t vis_mul8x16(int x, int y)
 {
-    VIS64 s, d;
-    uint32_t tmp;
-
-    s.ll = src1;
-    d.ll = src2;
-
-#define PMUL(r)                                                 \
-    tmp = (int32_t)d.VIS_SW64(r) * (int32_t)s.VIS_B64(r);       \
-    if ((tmp & 0xff) > 0x7f) {                                  \
-        tmp += 0x100;                                           \
-    }                                                           \
-    d.VIS_W64(r) = tmp >> 8;
-
-    PMUL(0);
-    PMUL(1);
-    PMUL(2);
-    PMUL(3);
-#undef PMUL
-
-    return d.ll;
+    return (x * y + 0x80) >> 8;
 }
 
-uint64_t helper_fmul8x16al(uint64_t src1, uint64_t src2)
+static uint64_t vis_mul8x16_each(uint32_t src1, int y)
 {
-    VIS64 s, d;
-    uint32_t tmp;
+    uint64_t r = 0;
 
-    s.ll = src1;
-    d.ll = src2;
-
-#define PMUL(r)                                                 \
-    tmp = (int32_t)d.VIS_SW64(1) * (int32_t)s.VIS_B64(r);       \
-    if ((tmp & 0xff) > 0x7f) {                                  \
-        tmp += 0x100;                                           \
-    }                                                           \
-    d.VIS_W64(r) = tmp >> 8;
-
-    PMUL(0);
-    PMUL(1);
-    PMUL(2);
-    PMUL(3);
-#undef PMUL
-
-    return d.ll;
+    for (int i = 0; i < 4; i++) {
+        r |= (uint64_t)vis_mul8x16((src1 >> (8 * i)) & 0xff, y) << (16 * i);
+    }
+    return r;
 }
 
-uint64_t helper_fmul8x16au(uint64_t src1, uint64_t src2)
+uint64_t helper_fmul8x16(uint32_t src1, uint64_t src2)
 {
-    VIS64 s, d;
-    uint32_t tmp;
+    /* Each unsigned byte of rs1 times the signed 16-bit lane of rs2 in
+       the same position. */
+    uint64_t r = 0;
 
-    s.ll = src1;
-    d.ll = src2;
+    for (int i = 0; i < 4; i++) {
+        r |= (uint64_t)vis_mul8x16((src1 >> (8 * i)) & 0xff,
+                                   (int16_t)(src2 >> (16 * i))) << (16 * i);
+    }
+    return r;
+}
 
-#define PMUL(r)                                                 \
-    tmp = (int32_t)d.VIS_SW64(0) * (int32_t)s.VIS_B64(r);       \
-    if ((tmp & 0xff) > 0x7f) {                                  \
-        tmp += 0x100;                                           \
-    }                                                           \
-    d.VIS_W64(r) = tmp >> 8;
+uint64_t helper_fmul8x16au(uint32_t src1, uint32_t src2)
+{
+    /* Every byte of rs1 times the upper 16 bits of rs2. */
+    return vis_mul8x16_each(src1, (int16_t)(src2 >> 16));
+}
 
-    PMUL(0);
-    PMUL(1);
-    PMUL(2);
-    PMUL(3);
-#undef PMUL
-
-    return d.ll;
+uint64_t helper_fmul8x16al(uint32_t src1, uint32_t src2)
+{
+    /* Every byte of rs1 times the lower 16 bits of rs2. */
+    return vis_mul8x16_each(src1, (int16_t)src2);
 }
 
 uint64_t helper_fmul8sux16(uint64_t src1, uint64_t src2)
 {
-    VIS64 s, d;
-    uint32_t tmp;
+    /* The signed upper byte of each 16-bit lane of rs1 times that lane
+       of rs2. */
+    uint64_t r = 0;
 
-    s.ll = src1;
-    d.ll = src2;
-
-#define PMUL(r)                                                         \
-    tmp = (int32_t)d.VIS_SW64(r) * ((int32_t)s.VIS_SW64(r) >> 8);       \
-    if ((tmp & 0xff) > 0x7f) {                                          \
-        tmp += 0x100;                                                   \
-    }                                                                   \
-    d.VIS_W64(r) = tmp >> 8;
-
-    PMUL(0);
-    PMUL(1);
-    PMUL(2);
-    PMUL(3);
-#undef PMUL
-
-    return d.ll;
+    for (int i = 0; i < 4; i++) {
+        r |= (uint64_t)vis_mul8x16((int8_t)(src1 >> (16 * i + 8)),
+                                   (int16_t)(src2 >> (16 * i))) << (16 * i);
+    }
+    return r;
 }
 
 uint64_t helper_fmul8ulx16(uint64_t src1, uint64_t src2)
 {
-    VIS64 s, d;
-    uint32_t tmp;
+    /* The unsigned lower byte of each 16-bit lane of rs1 times that lane
+       of rs2, rounded to the upper 16 bits of the 32-bit product. */
+    uint64_t r = 0;
 
-    s.ll = src1;
-    d.ll = src2;
+    for (int i = 0; i < 4; i++) {
+        int x = (src1 >> (16 * i)) & 0xff;
+        int y = (int16_t)(src2 >> (16 * i));
 
-#define PMUL(r)                                                         \
-    tmp = (int32_t)d.VIS_SW64(r) * ((uint32_t)s.VIS_B64(r * 2));        \
-    if ((tmp & 0xff) > 0x7f) {                                          \
-        tmp += 0x100;                                                   \
-    }                                                                   \
-    d.VIS_W64(r) = tmp >> 8;
-
-    PMUL(0);
-    PMUL(1);
-    PMUL(2);
-    PMUL(3);
-#undef PMUL
-
-    return d.ll;
+        r |= (uint64_t)(uint16_t)((x * y + 0x8000) >> 16) << (16 * i);
+    }
+    return r;
 }
 
-uint64_t helper_fmuld8sux16(uint64_t src1, uint64_t src2)
+uint64_t helper_fmuld8sux16(uint32_t src1, uint32_t src2)
 {
-    VIS64 s, d;
-    uint32_t tmp;
+    /* Two 32-bit products: the signed upper byte of each 16-bit lane of
+       rs1, times 256, times that lane of rs2. */
+    uint64_t r = 0;
 
-    s.ll = src1;
-    d.ll = src2;
+    for (int i = 0; i < 2; i++) {
+        int32_t x = (int8_t)(src1 >> (16 * i + 8)) * 256;
+        int32_t y = (int16_t)(src2 >> (16 * i));
 
-#define PMUL(r)                                                         \
-    tmp = (int32_t)d.VIS_SW64(r) * ((int32_t)s.VIS_SW64(r) >> 8);       \
-    if ((tmp & 0xff) > 0x7f) {                                          \
-        tmp += 0x100;                                                   \
-    }                                                                   \
-    d.VIS_L64(r) = tmp;
-
-    /* Reverse calculation order to handle overlap */
-    PMUL(1);
-    PMUL(0);
-#undef PMUL
-
-    return d.ll;
+        r |= (uint64_t)(uint32_t)(x * y) << (32 * i);
+    }
+    return r;
 }
 
-uint64_t helper_fmuld8ulx16(uint64_t src1, uint64_t src2)
+uint64_t helper_fmuld8ulx16(uint32_t src1, uint32_t src2)
 {
-    VIS64 s, d;
-    uint32_t tmp;
+    /* Two 32-bit products: the unsigned lower byte of each 16-bit lane of
+       rs1 times that lane of rs2. */
+    uint64_t r = 0;
 
-    s.ll = src1;
-    d.ll = src2;
+    for (int i = 0; i < 2; i++) {
+        int32_t x = (src1 >> (16 * i)) & 0xff;
+        int32_t y = (int16_t)(src2 >> (16 * i));
 
-#define PMUL(r)                                                         \
-    tmp = (int32_t)d.VIS_SW64(r) * ((uint32_t)s.VIS_B64(r * 2));        \
-    if ((tmp & 0xff) > 0x7f) {                                          \
-        tmp += 0x100;                                                   \
-    }                                                                   \
-    d.VIS_L64(r) = tmp;
-
-    /* Reverse calculation order to handle overlap */
-    PMUL(1);
-    PMUL(0);
-#undef PMUL
-
-    return d.ll;
+        r |= (uint64_t)(uint32_t)(x * y) << (32 * i);
+    }
+    return r;
 }
 
-uint64_t helper_fexpand(uint64_t src1, uint64_t src2)
+uint64_t helper_fexpand(uint32_t src2)
 {
-    VIS32 s;
-    VIS64 d;
+    /* Each byte of rs2 becomes a 16-bit lane, shifted left by 4. */
+    uint64_t r = 0;
 
-    s.l = (uint32_t)src1;
-    d.ll = src2;
-    d.VIS_W64(0) = s.VIS_B32(0) << 4;
-    d.VIS_W64(1) = s.VIS_B32(1) << 4;
-    d.VIS_W64(2) = s.VIS_B32(2) << 4;
-    d.VIS_W64(3) = s.VIS_B32(3) << 4;
-
-    return d.ll;
+    for (int i = 0; i < 4; i++) {
+        r |= (uint64_t)(((src2 >> (8 * i)) & 0xff) << 4) << (16 * i);
+    }
+    return r;
 }
 
 #define VIS_HELPER(name, F)                             \
@@ -283,10 +218,10 @@ uint64_t helper_fexpand(uint64_t src1, uint64_t src2)
         s.ll = src1;                                    \
         d.ll = src2;                                    \
                                                         \
-        d.VIS_W64(0) = F(d.VIS_W64(0), s.VIS_W64(0));   \
-        d.VIS_W64(1) = F(d.VIS_W64(1), s.VIS_W64(1));   \
-        d.VIS_W64(2) = F(d.VIS_W64(2), s.VIS_W64(2));   \
-        d.VIS_W64(3) = F(d.VIS_W64(3), s.VIS_W64(3));   \
+        d.VIS_W64(0) = F(s.VIS_W64(0), d.VIS_W64(0));   \
+        d.VIS_W64(1) = F(s.VIS_W64(1), d.VIS_W64(1));   \
+        d.VIS_W64(2) = F(s.VIS_W64(2), d.VIS_W64(2));   \
+        d.VIS_W64(3) = F(s.VIS_W64(3), d.VIS_W64(3));   \
                                                         \
         return d.ll;                                    \
     }                                                   \
@@ -298,8 +233,8 @@ uint64_t helper_fexpand(uint64_t src1, uint64_t src2)
         s.l = src1;                                     \
         d.l = src2;                                     \
                                                         \
-        d.VIS_W32(0) = F(d.VIS_W32(0), s.VIS_W32(0));   \
-        d.VIS_W32(1) = F(d.VIS_W32(1), s.VIS_W32(1));   \
+        d.VIS_W32(0) = F(s.VIS_W32(0), d.VIS_W32(0));   \
+        d.VIS_W32(1) = F(s.VIS_W32(1), d.VIS_W32(1));   \
                                                         \
         return d.l;                                     \
     }                                                   \
@@ -311,8 +246,8 @@ uint64_t helper_fexpand(uint64_t src1, uint64_t src2)
         s.ll = src1;                                    \
         d.ll = src2;                                    \
                                                         \
-        d.VIS_L64(0) = F(d.VIS_L64(0), s.VIS_L64(0));   \
-        d.VIS_L64(1) = F(d.VIS_L64(1), s.VIS_L64(1));   \
+        d.VIS_L64(0) = F(s.VIS_L64(0), d.VIS_L64(0));   \
+        d.VIS_L64(1) = F(s.VIS_L64(1), d.VIS_L64(1));   \
                                                         \
         return d.ll;                                    \
     }                                                   \
@@ -324,7 +259,7 @@ uint64_t helper_fexpand(uint64_t src1, uint64_t src2)
         s.l = src1;                                     \
         d.l = src2;                                     \
                                                         \
-        d.l = F(d.l, s.l);                              \
+        d.l = F(s.l, d.l);                              \
                                                         \
         return d.l;                                     \
     }
@@ -342,10 +277,10 @@ VIS_HELPER(helper_fpsub, FSUB)
         s.ll = src1;                                              \
         d.ll = src2;                                              \
                                                                   \
-        d.VIS_W64(0) = F(s.VIS_W64(0), d.VIS_W64(0)) ? 1 : 0;     \
-        d.VIS_W64(0) |= F(s.VIS_W64(1), d.VIS_W64(1)) ? 2 : 0;    \
-        d.VIS_W64(0) |= F(s.VIS_W64(2), d.VIS_W64(2)) ? 4 : 0;    \
-        d.VIS_W64(0) |= F(s.VIS_W64(3), d.VIS_W64(3)) ? 8 : 0;    \
+        d.VIS_W64(0) = F((int16_t)s.VIS_W64(0), (int16_t)d.VIS_W64(0)) ? 1 : 0;     \
+        d.VIS_W64(0) |= F((int16_t)s.VIS_W64(1), (int16_t)d.VIS_W64(1)) ? 2 : 0;    \
+        d.VIS_W64(0) |= F((int16_t)s.VIS_W64(2), (int16_t)d.VIS_W64(2)) ? 4 : 0;    \
+        d.VIS_W64(0) |= F((int16_t)s.VIS_W64(3), (int16_t)d.VIS_W64(3)) ? 8 : 0;    \
         d.VIS_W64(1) = d.VIS_W64(2) = d.VIS_W64(3) = 0;           \
                                                                   \
         return d.ll;                                              \
@@ -358,8 +293,8 @@ VIS_HELPER(helper_fpsub, FSUB)
         s.ll = src1;                                              \
         d.ll = src2;                                              \
                                                                   \
-        d.VIS_L64(0) = F(s.VIS_L64(0), d.VIS_L64(0)) ? 1 : 0;     \
-        d.VIS_L64(0) |= F(s.VIS_L64(1), d.VIS_L64(1)) ? 2 : 0;    \
+        d.VIS_L64(0) = F((int32_t)s.VIS_L64(0), (int32_t)d.VIS_L64(0)) ? 1 : 0;     \
+        d.VIS_L64(0) |= F((int32_t)s.VIS_L64(1), (int32_t)d.VIS_L64(1)) ? 2 : 0;    \
         d.VIS_L64(1) = 0;                                         \
                                                                   \
         return d.ll;                                              \
