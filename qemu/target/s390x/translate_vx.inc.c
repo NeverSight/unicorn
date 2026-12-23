@@ -3,6 +3,9 @@
  *
  * Copyright (C) 2019 Red Hat Inc
  *
+ * Modified by NeverD contributors, 2026-12-23: the VSLDB shift range;
+ * VCKSM; the VERLL and VERLLV rotate counts; the VISTR element size.
+ *
  * Authors:
  *   David Hildenbrand <david@redhat.com>
  *
@@ -1407,16 +1410,23 @@ static DisasJumpType op_vcksm(DisasContext *s, DisasOps *o)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv_i32 tmp = tcg_temp_new_i32(tcg_ctx);
     TCGv_i32 sum = tcg_temp_new_i32(tcg_ctx);
+    TCGv_i32 lo = tcg_temp_new_i32(tcg_ctx);
     int i;
 
+    /*
+     * The high word of (sum:sum) + (tmp:tmp) is sum + tmp with the carry
+     * added back in. The low word goes to its own temporary: with it in
+     * tmp, the add2 that also reads tmp twice computed 2 * sum + tmp.
+     */
     read_vec_element_i32(tcg_ctx, sum, get_field(s, v3), 1, ES_32);
     for (i = 0; i < 4; i++) {
         read_vec_element_i32(tcg_ctx, tmp, get_field(s, v2), i, ES_32);
-        tcg_gen_add2_i32(tcg_ctx, tmp, sum, sum, sum, tmp, tmp);
+        tcg_gen_add2_i32(tcg_ctx, lo, sum, sum, sum, tmp, tmp);
     }
     zero_vec(tcg_ctx, get_field(s, v1));
     write_vec_element_i32(tcg_ctx, sum, get_field(s, v1), 1, ES_32);
 
+    tcg_temp_free_i32(tcg_ctx, lo);
     tcg_temp_free_i32(tcg_ctx, tmp);
     tcg_temp_free_i32(tcg_ctx, sum);
     return DISAS_NEXT;
@@ -2119,12 +2129,19 @@ static DisasJumpType op_vsl(DisasContext *s, DisasOps *o)
 static DisasJumpType op_vsldb(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    const uint8_t i4 = get_field(s, i4) & 0xf;
+    const uint8_t i4 = get_field(s, i4);
     const int left_shift = (i4 & 7) * 8;
     const int right_shift = 64 - left_shift;
-    TCGv_i64 t0 = tcg_temp_new_i64(tcg_ctx);
-    TCGv_i64 t1 = tcg_temp_new_i64(tcg_ctx);
-    TCGv_i64 t2 = tcg_temp_new_i64(tcg_ctx);
+    TCGv_i64 t0, t1, t2;
+
+    /* the shift is a byte count of 0-15 */
+    if (i4 & 0xf0) {
+        gen_program_exception(s, PGM_SPECIFICATION);
+        return DISAS_NORETURN;
+    }
+    t0 = tcg_temp_new_i64(tcg_ctx);
+    t1 = tcg_temp_new_i64(tcg_ctx);
+    t2 = tcg_temp_new_i64(tcg_ctx);
 
     if ((i4 & 8) == 0) {
         read_vec_element_i64(tcg_ctx, t0, get_field(s, v2), 0, ES_64);
@@ -2509,7 +2526,8 @@ static DisasJumpType op_vfene(DisasContext *s, DisasOps *o)
 static DisasJumpType op_vistr(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    const uint8_t es = get_field(s, m4);
+    /* VRR-a: the element size is in M3 */
+    const uint8_t es = get_field(s, m3);
     const uint8_t m5 = get_field(s, m5);
     static gen_helper_gvec_2 * const g[3] = {
         gen_helper_gvec_vistr8,

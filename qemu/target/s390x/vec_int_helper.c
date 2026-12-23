@@ -3,6 +3,9 @@
  *
  * Copyright (C) 2019 Red Hat Inc
  *
+ * Modified by NeverD contributors, 2026-12-23: the rotate counts of the
+ * byte and halfword element rotates.
+ *
  * Authors:
  *   David Hildenbrand <david@redhat.com>
  *
@@ -525,7 +528,7 @@ void HELPER(gvec_verllv##BITS)(void *v1, const void *v2, const void *v3,       \
         const uint##BITS##_t a = s390_vec_read_element##BITS(v2, i);           \
         const uint##BITS##_t b = s390_vec_read_element##BITS(v3, i);           \
                                                                                \
-        s390_vec_write_element##BITS(v1, i, rol##BITS(a, b));                  \
+        s390_vec_write_element##BITS(v1, i, rol##BITS(a, b & (BITS - 1)));     \
     }                                                                          \
 }
 DEF_VERLLV(8)
@@ -540,7 +543,7 @@ void HELPER(gvec_verll##BITS)(void *v1, const void *v2, uint64_t count,        \
     for (i = 0; i < (128 / BITS); i++) {                                       \
         const uint##BITS##_t a = s390_vec_read_element##BITS(v2, i);           \
                                                                                \
-        s390_vec_write_element##BITS(v1, i, rol##BITS(a, count));              \
+        s390_vec_write_element##BITS(v1, i, rol##BITS(a, count & (BITS - 1))); \
     }                                                                          \
 }
 DEF_VERLL(8)
