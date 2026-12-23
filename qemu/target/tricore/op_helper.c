@@ -15,7 +15,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-22: the TriCore 1.6 PCXI and ICR
-   layout and the BISR priority. */
+   layout, the BISR priority and the circular index update. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "qemu/host-utils.h"
@@ -188,17 +188,22 @@ uint32_t helper_br_update(uint32_t reg)
     return reg - index + new_index;
 }
 
+/* The circular addressing index algorithm of the architecture manual: the
+ * length is added or subtracted once, and only the low 16 bits of the new
+ * index are kept. The access itself trapped if the index was not below
+ * the length, so a zero length never reaches this point. */
 uint32_t helper_circ_update(uint32_t reg, uint32_t off)
 {
-    uint32_t index = reg & 0xffff;
-    uint32_t length = reg >> 16;
-    int32_t new_index = index + off;
+    int32_t index = reg & 0xffff;
+    int32_t length = reg >> 16;
+    int32_t new_index = index + (int32_t)off;
+
     if (new_index < 0) {
         new_index += length;
-    } else {
-        new_index %= length;
+    } else if (new_index >= length) {
+        new_index -= length;
     }
-    return reg - index + new_index;
+    return (reg & 0xffff0000) | (new_index & 0xffff);
 }
 
 static uint32_t ssov32(CPUTriCoreState *env, int64_t arg)

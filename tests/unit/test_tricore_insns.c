@@ -329,6 +329,203 @@ static void test_tricore_mtcr_icr_in_block(void)
     OK(uc_close(uc));
 }
 
+/* A BO-format instruction: circular addressing of P[b], off10 bytes. */
+static uint32_t bo(uint32_t op1, uint32_t op2, int a, int b, int32_t off10)
+{
+    uint32_t off = (uint32_t)off10 & 0x3ff;
+
+    return op1 | a << 8 | b << 12 | (off & 0x3f) << 16 | op2 << 22 |
+           (off >> 6) << 28;
+}
+
+#define BO_LD 0x29u
+#define BO_ST 0xa9u
+#define LD_H_CIRC 0x12u
+#define LD_W_CIRC 0x14u
+#define LD_D_CIRC 0x15u
+#define ST_W_CIRC 0x14u
+#define ST_D_CIRC 0x15u
+#define CACHEA_I_CIRC 0x1eu
+
+/* The circular buffer: halfword k holds 0x1000 + k, and the bytes after it
+ * hold 0xeeee, which no access may read. */
+#define CIRC_BUF ((uint32_t)data + 0x100)
+
+static void fill_circ(uc_engine *uc, uint32_t length)
+{
+    uint16_t halves[64];
+
+    for (uint32_t k = 0; k < 64; k++) {
+        halves[k] = k < length / 2 ? 0x1000 + k : 0xeeee;
+    }
+    OK(uc_mem_write(uc, CIRC_BUF, halves, sizeof(halves)));
+}
+
+static uint16_t half_at(uc_engine *uc, uint32_t offset)
+{
+    uint16_t value = 0;
+
+    OK(uc_mem_read(uc, CIRC_BUF + offset, &value, sizeof(value)));
+    return value;
+}
+
+/* Runs one circular access of P[2] with the given length and index. */
+static uc_engine *run_circ(uint32_t insn, uint32_t length, uint32_t index,
+                           uint32_t d0, uint32_t d1)
+{
+    RegValue regs[] = {{UC_TRICORE_REG_A2, CIRC_BUF},
+                       {UC_TRICORE_REG_A3, length << 16 | index},
+                       {UC_TRICORE_REG_D0, d0},
+                       {UC_TRICORE_REG_D1, d1}};
+    uc_engine *uc = prepare(&insn, sizeof(insn), regs, 4);
+
+    fill_circ(uc, length);
+    OK(uc_emu_start(uc, PC0, PC0 + sizeof(insn), 0, 0));
+    return uc;
+}
+
+/* The index algorithm and the examples of the manual's "Circular
+ * Addressing": 25 halfwords, so the length is 50 bytes. The length is
+ * added or subtracted once, not taken as a modulus. */
+static void test_tricore_circular_index(void)
+{
+    static const struct {
+        uint32_t length, index;
+        int32_t off;
+        uint32_t next;
+    } cases[] = {{50, 48, 2, 0}, {50, 48, 4, 2}, {50, 4, -8, 46},
+                 {50, 0, 0, 0},  {8, 0, 20, 12}, {8, 6, -2, 4}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t insn = bo(BO_LD, LD_H_CIRC, 4, 2, cases[i].off);
+        uc_engine *uc = run_circ(insn, cases[i].length, cases[i].index, 0, 0);
+
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_A3) ==
+                   (cases[i].length << 16 | cases[i].next));
+        TEST_MSG("case %zu: a3 0x%08x", i, reg(uc, UC_TRICORE_REG_A3));
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) ==
+                   0x1000 + cases[i].index / 2);
+        OK(uc_close(uc));
+    }
+}
+
+/* An access that runs off the end of the buffer continues at its start, a
+ * halfword at a time: a word loaded at the last halfword holds the last
+ * element in its low half and the first in its high half. */
+static void test_tricore_circular_end_case(void)
+{
+    uc_engine *uc;
+
+    uc = run_circ(bo(BO_LD, LD_W_CIRC, 4, 2, 0), 8, 6, 0, 0);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == 0x10001003);
+    TEST_MSG("ld.w d4 0x%08x", reg(uc, UC_TRICORE_REG_D4));
+    OK(uc_close(uc));
+
+    uc = run_circ(bo(BO_LD, LD_D_CIRC, 4, 2, 0), 16, 10, 0, 0);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == 0x10061005);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D5) == 0x10001007);
+    TEST_MSG("ld.d e4 0x%08x%08x", reg(uc, UC_TRICORE_REG_D5),
+             reg(uc, UC_TRICORE_REG_D4));
+    OK(uc_close(uc));
+
+    uc = run_circ(bo(BO_LD, LD_D_CIRC, 4, 2, 0), 8, 4, 0, 0);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == 0x10031002);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D5) == 0x10011000);
+    OK(uc_close(uc));
+
+    uc = run_circ(bo(BO_ST, ST_W_CIRC, 0, 2, 0), 8, 6, 0xaaaa5555, 0);
+    TEST_CHECK(half_at(uc, 6) == 0x5555 && half_at(uc, 0) == 0xaaaa);
+    TEST_CHECK(half_at(uc, 8) == 0xeeee && half_at(uc, 2) == 0x1001);
+    OK(uc_close(uc));
+
+    uc = run_circ(bo(BO_ST, ST_D_CIRC, 0, 2, 0), 8, 6, 0x22221111,
+                  0x44443333);
+    TEST_CHECK(half_at(uc, 6) == 0x1111 && half_at(uc, 0) == 0x2222);
+    TEST_CHECK(half_at(uc, 2) == 0x3333 && half_at(uc, 4) == 0x4444);
+    TEST_CHECK(half_at(uc, 8) == 0xeeee);
+    OK(uc_close(uc));
+}
+
+static void count_read(uc_engine *uc, uc_mem_type type, uint64_t address,
+                       int size, int64_t value, void *user_data)
+{
+    int *sizes = user_data;
+
+    sizes[sizes[0] + 1 < 8 ? ++sizes[0] : 0] = size;
+}
+
+/* A word inside the buffer is still read with one access. */
+static void test_tricore_circular_single_access(void)
+{
+    uint32_t insn = bo(BO_LD, LD_W_CIRC, 4, 2, 4);
+    RegValue regs[] = {{UC_TRICORE_REG_A2, CIRC_BUF},
+                       {UC_TRICORE_REG_A3, 8u << 16 | 2}};
+    uc_engine *uc = prepare(&insn, sizeof(insn), regs, 2);
+    int sizes[8] = {0};
+    uc_hook hook;
+
+    fill_circ(uc, 8);
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, count_read, sizes, CIRC_BUF,
+                   CIRC_BUF + 0xff));
+    OK(uc_emu_start(uc, PC0, PC0 + sizeof(insn), 0, 0));
+    TEST_CHECK(sizes[0] == 1 && sizes[1] == 4);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == 0x10021001);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_A3) == (8u << 16 | 6));
+    OK(uc_close(uc));
+}
+
+/* A circular buffer must start on a 64-bit boundary, hold a whole number
+ * of accesses and have its index inside it: otherwise the access takes an
+ * ALN trap (class 2, TIN 4) and changes no register. A zero length used to
+ * divide by zero in the host. */
+static void test_tricore_circular_aln_trap(void)
+{
+    static const struct {
+        uint32_t insn, base, length, index;
+    } cases[] = {
+        {0, 0, 0, 0}, /* cachea.i */
+        {1, 0, 0, 0}, /* st.d */
+        {2, 0, 6, 0}, /* ld.w: 6 is not a multiple of 4 */
+        {2, 4, 8, 0}, /* ld.w: the buffer starts off a 64-bit boundary */
+        {2, 0, 8, 8}, /* ld.w: the index is not below the length */
+        {3, 0, 12, 0}, /* ld.d: 12 is not a multiple of 8 */
+    };
+    const uint32_t insns[] = {bo(BO_ST, CACHEA_I_CIRC, 0, 2, 4),
+                              bo(BO_ST, ST_D_CIRC, 0, 2, 4),
+                              bo(BO_LD, LD_W_CIRC, 4, 2, 4),
+                              bo(BO_LD, LD_D_CIRC, 4, 2, 4)};
+    const uint32_t btv = (uint32_t)code + 0x2000;
+    uint32_t csa = (uint32_t)data + 0x20000;
+    uint32_t fcx = csa_link(csa), lcx = fcx + 7;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        RegValue regs[] = {
+            {UC_TRICORE_REG_A2, CIRC_BUF + cases[i].base},
+            {UC_TRICORE_REG_A3, cases[i].length << 16 | cases[i].index},
+            {UC_TRICORE_REG_D4, 0x5a5a5a5a},
+            {UC_TRICORE_REG_BTV, btv},
+            {UC_TRICORE_REG_FCX, fcx},
+            {UC_TRICORE_REG_LCX, lcx}};
+        uc_engine *uc = prepare(&insns[cases[i].insn], 4, regs, 6);
+
+        for (int k = 0; k < 8; k++) {
+            uint32_t next = csa_link(csa + 64 * (k + 1));
+            OK(uc_mem_write(uc, csa + 64 * k, &next, sizeof(next)));
+        }
+        fill_circ(uc, 64);
+        OK(uc_emu_start(uc, PC0, btv + (2 << 5), 0, 0));
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == btv + (2 << 5));
+        TEST_MSG("case %zu: pc 0x%08x", i, reg(uc, UC_TRICORE_REG_PC));
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_D15) == 4);
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_A11) == PC0);
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_A3) ==
+                   (cases[i].length << 16 | cases[i].index));
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == 0x5a5a5a5a);
+        TEST_CHECK(half_at(uc, 0) == 0x1000);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_mtcr_icr_in_block", test_tricore_mtcr_icr_in_block},
              {"test_tricore_call_pcxi_layout", test_tricore_call_pcxi_layout},
@@ -340,4 +537,9 @@ TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_indirect_call_a11", test_tricore_indirect_call_a11},
              {"test_tricore_insert_imask", test_tricore_insert_imask},
              {"test_tricore_dextr", test_tricore_dextr},
+             {"test_tricore_circular_index", test_tricore_circular_index},
+             {"test_tricore_circular_end_case", test_tricore_circular_end_case},
+             {"test_tricore_circular_single_access",
+              test_tricore_circular_single_access},
+             {"test_tricore_circular_aln_trap", test_tricore_circular_aln_trap},
              {NULL, NULL}};
