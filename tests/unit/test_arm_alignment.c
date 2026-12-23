@@ -162,10 +162,70 @@ static void test_arm_alignment_allowed(void)
     TEST_CHECK(r4 == 0xa7a6a5a4);
 }
 
+static void ignore_write(uc_engine *uc, uc_mem_type type, uint64_t address,
+                         int size, int64_t value, void *user_data)
+{
+}
+
+/* Doubleword VFP stores need only word alignment too. Stores that took
+ * the slow path, as the first store to a page or any store under a write
+ * hook does, used to repeat the word check for each byte they were split
+ * into, and faulted. */
+static void test_arm_doubleword_store_word_aligned(void)
+{
+    static const struct {
+        const char *name;
+        const char *code;
+        int base_reg;
+        uint32_t offset;
+    } stores[] = {
+        {"vstr d0, [r0]", "\x00\x0b\x80\xed", UC_ARM_REG_R0, 4},
+        {"vstmia r0, {d0-d1}", "\x04\x0b\x80\xec", UC_ARM_REG_R0, 4},
+        {"vpush {d0, d1}", "\x04\x0b\x2d\xed", UC_ARM_REG_SP, 0x114},
+    };
+    static const uint64_t d[2] = {0x0706050403020100ULL,
+                                  0x0f0e0d0c0b0a0908ULL};
+
+    for (size_t i = 0; i < sizeof(stores) / sizeof(stores[0]); i++) {
+        for (int hooked = 0; hooked < 2; hooked++) {
+            uint32_t cpacr = 0xf << 20, fpexc = 0x40000000;
+            uint32_t base = (uint32_t)ram + stores[i].offset;
+            uint32_t at = stores[i].base_reg == UC_ARM_REG_SP ? base - 16 : base;
+            uint64_t got[2] = {0, 0};
+            uc_engine *uc;
+            uc_hook hook;
+
+            OK(uc_open(UC_ARCH_ARM, UC_MODE_ARM, &uc));
+            OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_A15));
+            OK(uc_reg_write(uc, UC_ARM_REG_C1_C0_2, &cpacr));
+            OK(uc_reg_write(uc, UC_ARM_REG_FPEXC, &fpexc));
+            OK(uc_mem_map(uc, rom, 0x1000, UC_PROT_READ | UC_PROT_EXEC));
+            OK(uc_mem_map(uc, ram, 0x1000, UC_PROT_ALL));
+            OK(uc_mem_write(uc, rom, stores[i].code, 4));
+            OK(uc_reg_write(uc, UC_ARM_REG_D0, &d[0]));
+            OK(uc_reg_write(uc, UC_ARM_REG_D1, &d[1]));
+            OK(uc_reg_write(uc, stores[i].base_reg, &base));
+            if (hooked) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, ignore_write,
+                               NULL, 1, 0));
+            }
+            TEST_CHECK(uc_emu_start(uc, rom, rom + 4, 0, 0) == UC_ERR_OK);
+            TEST_MSG("%s, hooked %d", stores[i].name, hooked);
+            /* vstr stores d0; the others store d0 and d1 */
+            OK(uc_mem_read(uc, at, got, i == 0 ? 8 : 16));
+            TEST_CHECK(got[0] == d[0]);
+            TEST_CHECK(i == 0 || got[1] == d[1]);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_arm_m3_multiple_and_doubleword",
               test_arm_m3_multiple_and_doubleword},
              {"test_arm_a32_multiple_and_doubleword",
               test_arm_a32_multiple_and_doubleword},
              {"test_arm_vfp_load_store", test_arm_vfp_load_store},
              {"test_arm_alignment_allowed", test_arm_alignment_allowed},
+             {"test_arm_doubleword_store_word_aligned",
+              test_arm_doubleword_store_word_aligned},
              {NULL, NULL}};
