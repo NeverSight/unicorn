@@ -1,6 +1,11 @@
+/* Modified by NeverD contributors, 2026-12-23: carry-less multiplication. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 DEF_HELPER_1(uc_riscv_exit, void, env)
+
+/* Zbc: carry-less multiplication */
+DEF_HELPER_FLAGS_2(clmul, TCG_CALL_NO_RWG_SE, tl, tl, tl)
+DEF_HELPER_FLAGS_2(clmulr, TCG_CALL_NO_RWG_SE, tl, tl, tl)
 
 /* Exceptions */
 DEF_HELPER_2(raise_exception, noreturn, env, i32)

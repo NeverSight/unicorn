@@ -15,7 +15,8 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-23: reserved compressed encodings. */
+/* Modified by NeverD contributors, 2026-12-23: reserved compressed encodings;
+   the Zba, Zbb, Zbc and Zbs extensions. */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -57,6 +58,10 @@ typedef struct DisasContext {
        to reset this known value.  */
     int frm;
     bool ext_ifencei;
+    bool ext_zba;
+    bool ext_zbb;
+    bool ext_zbc;
+    bool ext_zbs;
 
     // Unicorn
     struct uc_struct *uc;
@@ -746,6 +751,14 @@ static bool gen_shift(DisasContext *ctx, arg_r *a,
 #include "insn_trans/trans_rvd.inc.c"
 #include "insn_trans/trans_privileged.inc.c"
 
+/* The bit manipulation extensions have a decoder of their own. */
+#ifdef TARGET_RISCV32
+#include "riscv32/decode_rvb.inc.c"
+#else
+#include "riscv64/decode_rvb.inc.c"
+#endif
+#include "insn_trans/trans_rvb.inc.c"
+
 /* Include the auto-generated decoder for 16 bit insn */
 #ifdef TARGET_RISCV32
 #include "riscv32/decode_insn16.inc.c"
@@ -779,7 +792,7 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx, uint16_t opcode)
         opcode32 = deposit32(opcode32, 16, 16,
                              translator_lduw(tcg_ctx, env, ctx->base.pc_next + 2));
         ctx->pc_succ_insn = ctx->base.pc_next + 4;
-        if (!decode_insn32(ctx, opcode32)) {
+        if (!decode_insn32(ctx, opcode32) && !decode_rvb(ctx, opcode32)) {
             gen_exception_illegal(ctx);
         }
     }
@@ -818,6 +831,10 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->misa = env->misa;
     ctx->frm = -1;  /* unknown rounding mode */
     ctx->ext_ifencei = cpu->cfg.ext_ifencei;
+    ctx->ext_zba = cpu->cfg.ext_zba;
+    ctx->ext_zbb = cpu->cfg.ext_zbb;
+    ctx->ext_zbc = cpu->cfg.ext_zbc;
+    ctx->ext_zbs = cpu->cfg.ext_zbs;
 }
 
 static void riscv_tr_tb_start(DisasContextBase *db, CPUState *cpu)

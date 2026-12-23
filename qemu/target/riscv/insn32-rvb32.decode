@@ -1,0 +1,13 @@
+#
+# RISC-V Zbb encodings that only RV32 has, from upstream QEMU's
+# target/riscv/insn32.decode.
+#
+# Adapted by NeverD contributors, 2026-12-23.
+#
+# This program is free software; you can redistribute it and/or modify it
+# under the terms and conditions of the GNU General Public License,
+# version 2 or later, as published by the Free Software Foundation.
+#
+
+rev8_32    011010 011000 ..... 101 ..... 0010011 @r2
+zext_h_32  0000100 00000 ..... 100 ..... 0110011 @r2
