@@ -19,7 +19,8 @@
    Modified for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
    Copyright 2022 Aptiv 
 */
-/* Modified by NeverD contributors, 2026-12-22: the FPU rounding mode. */
+/* Modified by NeverD contributors, 2026-12-22: the FPU rounding mode and
+   PSW reads. */
 
 #include "qemu/osdep.h"
 
@@ -146,8 +147,9 @@ void fpu_set_state(CPUTriCoreState *env)
 
 uint32_t psw_read(CPUTriCoreState *env)
 {
-    /* clear all USB bits */
-    env->PSW &= 0x6ffffff;
+    /* clear all USB bits, bits 31 to 27; the mask also cleared bit 24,
+     * the low bit of PSW.RM */
+    env->PSW &= 0x7ffffff;
     /* now set them from the cache */
     env->PSW |= ((env->PSW_USB_C != 0) << 31);
     env->PSW |= ((env->PSW_USB_V   & (1 << 31))  >> 1);

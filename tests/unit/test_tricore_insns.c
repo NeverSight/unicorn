@@ -203,7 +203,24 @@ static void test_tricore_cpu_model(void)
     OK(uc_close(uc));
 }
 
+/* mtcr psw, d5; mfcr d6, psw: the read keeps every PSW.RM bit. */
+static void test_tricore_mfcr_psw_keeps_rm(void)
+{
+    uint32_t insns[] = {0xcdu | 5u << 8 | 0xfe04u << 12,
+                        0x4du | 0xfe04u << 12 | 6u << 28};
+
+    for (uint32_t rm = 0; rm < 4; rm++) {
+        RegValue regs[] = {{UC_TRICORE_REG_D5, PSW0 | rm << 24}};
+        uc_engine *uc = run(insns, sizeof(insns), regs, 1, 2);
+
+        TEST_CHECK((reg(uc, UC_TRICORE_REG_D6) >> 24 & 3) == rm);
+        TEST_MSG("rm %u, psw 0x%08x", rm, reg(uc, UC_TRICORE_REG_D6));
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
+             {"test_tricore_mfcr_psw_keeps_rm", test_tricore_mfcr_psw_keeps_rm},
              {"test_tricore_cpu_model", test_tricore_cpu_model},
              {"test_tricore_rounding_mode", test_tricore_rounding_mode},
              {"test_tricore_indirect_call_a11", test_tricore_indirect_call_a11},
