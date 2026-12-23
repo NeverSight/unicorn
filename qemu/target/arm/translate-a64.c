@@ -16,8 +16,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-22: the LDRAA and LDRAB modifier
- * and unallocated FP16 encodings. */
+/* Modified by NeverD contributors, 2026-12-22: the LDRAA and LDRAB modifier,
+ * unallocated FP16 encodings and skipped system register accesses. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -1785,6 +1785,18 @@ static void may_gen_set_label(DisasContext *s, TCGLabel *label) {
     }
 }
 
+/* Unicorn: a hook that skips an instruction which raises an exception when
+ * translated continues at the next instruction. The skip label follows
+ * the exception and needs its own exit: without one, the block restarted
+ * at the instruction and called the hook again, forever. */
+static void may_gen_skip_exception(DisasContext *s, TCGLabel *label)
+{
+    if (label) {
+        gen_set_label(s->uc->tcg_ctx, label);
+        gen_goto_tb(s, 0, s->base.pc_next);
+    }
+}
+
 /* MRS - move from system register
  * MSR (register) - move to system register
  * SYS
@@ -1858,14 +1870,14 @@ static void handle_sys(DisasContext *s, uint32_t insn, bool isread,
                       "system register op0:%d op1:%d crn:%d crm:%d op2:%d\n",
                       isread ? "read" : "write", op0, op1, crn, crm, op2);
         unallocated_encoding(s);
-        may_gen_set_label(s, label);
+        may_gen_skip_exception(s, label);
         return;
     }
 
     /* Check access permissions */
     if (!cp_access_ok(s->current_el, ri, isread)) {
         unallocated_encoding(s);
-        may_gen_set_label(s, label);
+        may_gen_skip_exception(s, label);
         return;
     }
 
@@ -1926,10 +1938,10 @@ static void handle_sys(DisasContext *s, uint32_t insn, bool isread,
         break;
     }
     if ((ri->type & ARM_CP_FPU) && !fp_access_check(s)) {
-        may_gen_set_label(s, label);
+        may_gen_skip_exception(s, label);
         return;
     } else if ((ri->type & ARM_CP_SVE) && !sve_access_check(s)) {
-        may_gen_set_label(s, label);
+        may_gen_skip_exception(s, label);
         return;
     }
 
