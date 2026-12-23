@@ -1,5 +1,5 @@
 # CMake setup for Unicorn 2.
-# Modified by NeverD contributors, 2026-12-19: x86 scalar execution, unit tests and throughput benchmark.
+# Modified by NeverD contributors, 2026-12-22: x86 scalar execution, unit tests, throughput benchmark and libm for every target.
 # By Huitao Chen & Nguyen Anh Quynh, 2019-2020
 
 cmake_minimum_required(VERSION 3.5...3.20)
@@ -1215,6 +1215,12 @@ set_target_properties(unicorn-common
 
 if(NOT MSVC AND NOT ANDROID_ABI)
     target_link_libraries(unicorn-common PRIVATE pthread)
+endif()
+if(NOT MSVC)
+    # Softfloat in every target library calls fma, fmaf and sqrtf. A static
+    # link lists this library after all of them. Before, only x86 brought
+    # libm in.
+    target_link_libraries(unicorn-common PRIVATE m)
 endif()
 
 add_library(unicorn ${UNICORN_SRCS})
