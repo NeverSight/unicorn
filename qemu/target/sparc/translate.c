@@ -18,7 +18,8 @@
    License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data,
-   the PC where a run stops and code hooks. */
+   the PC where a run stops, code hooks, reserved register conditions and
+   twin ASIs outside ldda and stda. */
 
 #include "qemu/osdep.h"
 
@@ -1415,6 +1416,13 @@ static const int gen_tcg_cond_reg[8] = {
     TCG_COND_LT,
 };
 
+/* rcond 000 and 100 are reserved: BPr, MOVr and FMOVr naming one are
+ * illegal instructions, as in later QEMU. They have no entry above. */
+static bool rcond_valid(int cond)
+{
+    return (cond & 3) != 0;
+}
+
 static void gen_compare_reg(TCGContext *tcg_ctx, DisasCompare *cmp, int cond, TCGv r_src)
 {
     cmp->cond = tcg_invert_cond(gen_tcg_cond_reg[cond]);
@@ -2466,6 +2474,12 @@ static void gen_ldstub_asi(DisasContext *dc, TCGv dst, TCGv addr, int insn)
     case GET_ASI_DIRECT:
         gen_ldstub(dc, dst, addr, da.mem_idx);
         break;
+    case GET_ASI_DTWINX:
+        /* The twin ASIs belong to ldda and stda, and the helper below
+           does not take them. ??? Should be DAE_invalid_asi, as for
+           swapa and casa.  */
+        gen_exception(dc, TT_DATA_ACCESS);
+        break;
     default:
         /* ??? In theory, this should be raise DAE_invalid_asi.
            But the SS-20 roms do ldstuba [%l0] #ASI_M_CTL, %o1.  */
@@ -2560,6 +2574,12 @@ static void gen_ldf_asi(DisasContext *dc, TCGv addr,
         } else {
             gen_exception(dc, TT_ILL_INSN);
         }
+        break;
+
+    case GET_ASI_DTWINX:
+        /* The twin ASIs belong to ldda and stda, and the integer helper
+           does not take them: reject them as stfa does.  */
+        gen_exception(dc, TT_ILL_INSN);
         break;
 
     case GET_ASI_SHORT:
@@ -3232,6 +3252,11 @@ static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
                 }
             case 0x3:           /* V9 BPr */
                 {
+                    /* Bit 28 is zero in BPr. */
+                    if ((insn & (1 << 28)) ||
+                        !rcond_valid(GET_FIELD_SP(insn, 25, 27))) {
+                        goto illegal_insn;
+                    }
                     target = GET_FIELD_SP(insn, 0, 13) |
                         (GET_FIELD_SP(insn, 20, 21) << 14);
                     target = sign_extend(target, 16);
@@ -3925,6 +3950,9 @@ static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
                 do {                                               \
                     DisasCompare cmp;                              \
                     cond = GET_FIELD_SP(insn, 10, 12);             \
+                    if (!rcond_valid(cond)) {                      \
+                        goto illegal_insn;                         \
+                    }                                              \
                     cpu_src1 = get_src1(dc, insn);                 \
                     gen_compare_reg(tcg_ctx, &cmp, cond, cpu_src1);         \
                     gen_fmov##sz(dc, &cmp, rd, rs2);               \
@@ -4847,6 +4875,9 @@ static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
                             DisasCompare cmp;
                             TCGv dst;
 
+                            if (!rcond_valid(cond)) {
+                                goto illegal_insn;
+                            }
                             gen_compare_reg(tcg_ctx, &cmp, cond, cpu_src1);
 
                             /* The get_src2 above loaded the normal 13-bit

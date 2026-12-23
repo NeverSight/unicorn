@@ -3,7 +3,8 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-22: RAM and observer page tags,
- *  protection callbacks and the IT state around memory hooks.
+ *  protection callbacks, the IT state around memory hooks and the alignment
+ *  of split stores.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3040,6 +3041,11 @@ static void store_helper_slow(CPUArchState *env, target_ulong addr,
          */
         old_size = uc->size_recur_mem;
         uc->size_recur_mem = size;
+        /* The alignment the operation asks for was checked above, for the
+         * whole access: the byte stores must not check it again at their
+         * own addresses, or a store aligned as asked but not to its size
+         * (an ARM VSTR of a doubleword at a word boundary) would fault. */
+        oi = make_memop_idx(get_memop(oi) & ~MO_AMASK, mmu_idx);
         for (i = 0; i < size; ++i) {
             uint8_t val8;
             if (memop_big_endian(op)) {

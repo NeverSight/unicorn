@@ -17,8 +17,9 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-22: read-only restore data and
-   condition codes around code hooks. */
+/* Modified by NeverD contributors, 2026-12-22: read-only restore data,
+   condition codes around code hooks, reserved FPU predicates and FPU
+   operands too wide for a data register. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -1150,6 +1151,12 @@ static int gen_ea_mode_fp(CPUM68KState *env, DisasContext *s, int mode,
 
     switch (mode) {
     case 0: /* Data register direct.  */
+        /* Only byte, word, long and single operands fit a data register:
+         * double, extended and packed ones make the address invalid. */
+        if (opsize != OS_BYTE && opsize != OS_WORD && opsize != OS_LONG &&
+            opsize != OS_SINGLE) {
+            return -1;
+        }
         reg = tcg_ctx->cpu_dregs[reg0];
         if (what == EA_STORE) {
             switch (opsize) {
@@ -5438,6 +5445,13 @@ undef:
     disas_undef_fpu(env, s, insn);
 }
 
+/* Predicates 32 to 63 are reserved: an instruction naming one takes the
+ * F-line exception instead of testing an undefined condition. */
+static bool fpu_predicate_valid(int cond)
+{
+    return cond < 32;
+}
+
 static void gen_fcc_cond(DisasCompare *c, DisasContext *s, int cond)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -5597,6 +5611,10 @@ DISAS_INSN(fbcc)
     uint32_t base;
     TCGLabel *l1;
 
+    if (!fpu_predicate_valid(insn & 0x3f)) {
+        disas_undef_fpu(env, s, insn);
+        return;
+    }
     base = s->pc;
     offset = (int16_t)read_im16(env, s);
     if (insn & (1 << 6)) {
@@ -5621,6 +5639,10 @@ DISAS_INSN(fscc)
 
     ext = read_im16(env, s);
     cond = ext & 0x3f;
+    if (!fpu_predicate_valid(cond)) {
+        disas_undef_fpu(env, s, insn);
+        return;
+    }
     gen_fcc_cond(&c, s, cond);
 
     tmp = tcg_temp_new(tcg_ctx);

@@ -15,6 +15,7 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-23: reserved compressed encodings. */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -543,9 +544,15 @@ static void decode_RV32_64C0(DisasContext *ctx, uint16_t opcode)
                      GET_C_LW_IMM(opcode));
 #endif
         break;
+    default:
+        /* Reserved: funct3 100 has no instruction in RV32C or RV64C. */
+        gen_exception_illegal(ctx);
+        break;
     }
 }
 
+/* The encodings the decodetree decoder does not take. Those it has no
+ * instruction for are illegal; translating nothing ran them as no-ops. */
 static void decode_RV32_64C(DisasContext *ctx, uint16_t opcode)
 {
     uint8_t op = extract16(opcode, 0, 2);
@@ -553,6 +560,9 @@ static void decode_RV32_64C(DisasContext *ctx, uint16_t opcode)
     switch (op) {
     case 0:
         decode_RV32_64C0(ctx, opcode);
+        break;
+    default:
+        gen_exception_illegal(ctx);
         break;
     }
 }
@@ -581,8 +591,9 @@ static int ex_rvc_register(DisasContext *ctx, int reg)
 
 static int ex_rvc_shifti(DisasContext *ctx, int imm)
 {
-    /* For RV128 a shamt of 0 means a shift by 64. */
-    return imm ? imm : 64;
+    /* A shamt of 0 means a shift by 64 only for RV128, which this port
+     * does not have. For RV32C and RV64C it is a HINT, a shift by 0. */
+    return imm;
 }
 
 /* Include the auto-generated decoder for 32 bit insn */

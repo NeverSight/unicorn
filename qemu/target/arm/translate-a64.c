@@ -17,7 +17,8 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-22: the LDRAA and LDRAB modifier,
- * unallocated FP16 encodings and skipped system register accesses. */
+ * unallocated FP16 encodings, skipped system register accesses and aligned
+ * load-acquire and store-release. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -856,14 +857,17 @@ static void gen_adc_CC(TCGContext *tcg_ctx, int sf, TCGv_i64 dest, TCGv_i64 t0, 
  * Store from GPR register to memory.
  */
 static void do_gpr_st_memidx(DisasContext *s, TCGv_i64 source,
-                             TCGv_i64 tcg_addr, int size, int memidx,
+                             TCGv_i64 tcg_addr, MemOp memop, int memidx,
                              bool iss_valid,
                              unsigned int iss_srt,
                              bool iss_sf, bool iss_ar)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    int size = memop & MO_SIZE;
+
     g_assert(size <= 3);
-    tcg_gen_qemu_st_i64(tcg_ctx, source, tcg_addr, memidx, s->be_data + size);
+    tcg_gen_qemu_st_i64(tcg_ctx, source, tcg_addr, memidx,
+                        s->be_data | memop);
 
     if (iss_valid) {
         uint32_t syn;
@@ -880,12 +884,12 @@ static void do_gpr_st_memidx(DisasContext *s, TCGv_i64 source,
 }
 
 static void do_gpr_st(DisasContext *s, TCGv_i64 source,
-                      TCGv_i64 tcg_addr, int size,
+                      TCGv_i64 tcg_addr, MemOp memop,
                       bool iss_valid,
                       unsigned int iss_srt,
                       bool iss_sf, bool iss_ar)
 {
-    do_gpr_st_memidx(s, source, tcg_addr, size, get_mem_index(s),
+    do_gpr_st_memidx(s, source, tcg_addr, memop, get_mem_index(s),
                      iss_valid, iss_srt, iss_sf, iss_ar);
 }
 
@@ -894,14 +898,15 @@ static void do_gpr_st(DisasContext *s, TCGv_i64 source,
  */
 static void do_gpr_ld_memidx(DisasContext *s,
                              TCGv_i64 dest, TCGv_i64 tcg_addr,
-                             int size, bool is_signed,
+                             MemOp memop, bool is_signed,
                              bool extend, int memidx,
                              bool iss_valid, unsigned int iss_srt,
                              bool iss_sf, bool iss_ar)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    MemOp memop = s->be_data + size;
+    int size = memop & MO_SIZE;
 
+    memop |= s->be_data;
     g_assert(size <= 3);
 
     if (is_signed) {
@@ -931,11 +936,11 @@ static void do_gpr_ld_memidx(DisasContext *s,
 
 static void do_gpr_ld(DisasContext *s,
                       TCGv_i64 dest, TCGv_i64 tcg_addr,
-                      int size, bool is_signed, bool extend,
+                      MemOp memop, bool is_signed, bool extend,
                       bool iss_valid, unsigned int iss_srt,
                       bool iss_sf, bool iss_ar)
 {
-    do_gpr_ld_memidx(s, dest, tcg_addr, size, is_signed, extend,
+    do_gpr_ld_memidx(s, dest, tcg_addr, memop, is_signed, extend,
                      get_mem_index(s),
                      iss_valid, iss_srt, iss_sf, iss_ar);
 }
@@ -2688,7 +2693,8 @@ static void disas_ldst_excl(DisasContext *s, uint32_t insn)
         }
         tcg_gen_mb(tcg_ctx, TCG_MO_ALL | TCG_BAR_STRL);
         clean_addr = clean_data_tbi(s, cpu_reg_sp(s, rn));
-        do_gpr_st(s, cpu_reg(s, rt), clean_addr, size, true, rt,
+        /* Store-release requires an aligned address: no FEAT_LSE2. */
+        do_gpr_st(s, cpu_reg(s, rt), clean_addr, size | MO_ALIGN, true, rt,
                   disas_ldst_compute_iss_sf(size, false, 0), is_lasr);
         return;
 
@@ -2704,8 +2710,10 @@ static void disas_ldst_excl(DisasContext *s, uint32_t insn)
             gen_check_sp_alignment(s);
         }
         clean_addr = clean_data_tbi(s, cpu_reg_sp(s, rn));
-        do_gpr_ld(s, cpu_reg(s, rt), clean_addr, size, false, false, true, rt,
-                  disas_ldst_compute_iss_sf(size, false, 0), is_lasr);
+        /* Load-acquire requires an aligned address: no FEAT_LSE2. */
+        do_gpr_ld(s, cpu_reg(s, rt), clean_addr, size | MO_ALIGN, false, false,
+                  true, rt, disas_ldst_compute_iss_sf(size, false, 0),
+                  is_lasr);
         tcg_gen_mb(tcg_ctx, TCG_MO_ALL | TCG_BAR_LDAQ);
         return;
 
@@ -3364,8 +3372,9 @@ static void disas_ldst_atomic(DisasContext *s, uint32_t insn,
          * full load-acquire (we only need "load-acquire processor consistent"),
          * but we choose to implement them as full LDAQ.
          */
-        do_gpr_ld(s, cpu_reg(s, rt), clean_addr, size, false, false,
-                  true, rt, disas_ldst_compute_iss_sf(size, false, 0), true);
+        do_gpr_ld(s, cpu_reg(s, rt), clean_addr, size | MO_ALIGN, false,
+                  false, true, rt, disas_ldst_compute_iss_sf(size, false, 0),
+                  true);
         tcg_gen_mb(tcg_ctx, TCG_MO_ALL | TCG_BAR_LDAQ);
         return;
     }
@@ -3516,14 +3525,15 @@ static void disas_ldst_ldapr_stlr(DisasContext *s, uint32_t insn)
     if (is_store) {
         /* Store-Release semantics */
         tcg_gen_mb(tcg_ctx, TCG_MO_ALL | TCG_BAR_STRL);
-        do_gpr_st(s, cpu_reg(s, rt), clean_addr, size, true, rt, iss_sf, true);
+        do_gpr_st(s, cpu_reg(s, rt), clean_addr, size | MO_ALIGN, true, rt,
+                  iss_sf, true);
     } else {
         /*
          * Load-AcquirePC semantics; we implement as the slightly more
          * restrictive Load-Acquire.
          */
-        do_gpr_ld(s, cpu_reg(s, rt), clean_addr, size, is_signed, extend,
-                  true, rt, iss_sf, true);
+        do_gpr_ld(s, cpu_reg(s, rt), clean_addr, size | MO_ALIGN, is_signed,
+                  extend, true, rt, iss_sf, true);
         tcg_gen_mb(tcg_ctx, TCG_MO_ALL | TCG_BAR_LDAQ);
     }
 }
@@ -12952,6 +12962,7 @@ static void disas_simd_two_reg_misc_fp16(DisasContext *s, uint32_t insn)
     bool is_q;
     bool is_scalar;
     bool only_in_vector = false;
+    bool only_in_scalar = false;
 
     int pass;
     TCGv_i32 tcg_rmode = NULL;
@@ -13007,7 +13018,9 @@ static void disas_simd_two_reg_misc_fp16(DisasContext *s, uint32_t insn)
         handle_2misc_fcmp_zero(s, fpop, is_scalar, 0, is_q, MO_16, rn, rd);
         return;
     case 0x3d: /* FRECPE */
+        break;
     case 0x3f: /* FRECPX */
+        only_in_scalar = true;
         break;
     case 0x18: /* FRINTN */
         need_rmode = true;
@@ -13081,14 +13094,17 @@ static void disas_simd_two_reg_misc_fp16(DisasContext *s, uint32_t insn)
         break;
     case 0x2f: /* FABS */
     case 0x6f: /* FNEG */
+        only_in_vector = true;
         need_fpst = false;
         break;
     case 0x7d: /* FRSQRTE */
+        break;
     case 0x7f: /* FSQRT (vector) */
+        only_in_vector = true;
         break;
     default:
-        fprintf(stderr, "%s: insn %#04x fpop %#2x\n", __func__, insn, fpop);
-        g_assert_not_reached();
+        unallocated_encoding(s);
+        return;
     }
 
 
@@ -13098,11 +13114,15 @@ static void disas_simd_two_reg_misc_fp16(DisasContext *s, uint32_t insn)
             unallocated_encoding(s);
             return;
         }
-        /* FRINTxx is only in the vector form */
+        /* FRINTxx, FABS, FNEG and FSQRT are only in the vector form */
         if (only_in_vector) {
             unallocated_encoding(s);
             return;
         }
+    } else if (only_in_scalar) {
+        /* FRECPX is only in the scalar form */
+        unallocated_encoding(s);
+        return;
     }
 
     if (!fp_access_check(s)) {
