@@ -2,6 +2,9 @@
  * translate/vmx-impl.c
  *
  * Altivec/VMX translation
+ *
+ * Modified by NeverD contributors, 2026-12-23: vmulouw and the 2.07 vector
+ * subtracts are gated by their ISA level.
  */
 
 /***                      Altivec vector extension                         ***/
@@ -823,7 +826,7 @@ GEN_VXFORM(vmuloub, 4, 0);
 GEN_VXFORM(vmulouh, 4, 1);
 GEN_VXFORM(vmulouw, 4, 2);
 GEN_VXFORM(vmuluwm, 4, 2);
-GEN_VXFORM_DUAL(vmulouw, PPC_ALTIVEC, PPC_NONE,
+GEN_VXFORM_DUAL(vmulouw, PPC_NONE, PPC2_ALTIVEC_207,
                 vmuluwm, PPC_NONE, PPC2_ALTIVEC_207)
 GEN_VXFORM(vmulosb, 4, 4);
 GEN_VXFORM(vmulosh, 4, 5);
@@ -1522,15 +1525,15 @@ GEN_VXFORM_DUAL(vsubuhs, PPC_ALTIVEC, PPC_NONE, \
                 bcdsub, PPC_NONE, PPC2_ALTIVEC_207)
 GEN_VXFORM_DUAL(vaddshs, PPC_ALTIVEC, PPC_NONE, \
                 bcdcpsgn, PPC_NONE, PPC2_ISA300)
-GEN_VXFORM_DUAL(vsubudm, PPC2_ALTIVEC_207, PPC_NONE, \
+GEN_VXFORM_DUAL(vsubudm, PPC_NONE, PPC2_ALTIVEC_207, \
                 bcds, PPC_NONE, PPC2_ISA300)
 GEN_VXFORM_DUAL(vsubuwm, PPC_ALTIVEC, PPC_NONE, \
                 bcdus, PPC_NONE, PPC2_ISA300)
 GEN_VXFORM_DUAL(vsubsbs, PPC_ALTIVEC, PPC_NONE, \
                 bcdtrunc, PPC_NONE, PPC2_ISA300)
-GEN_VXFORM_DUAL(vsubuqm, PPC2_ALTIVEC_207, PPC_NONE, \
+GEN_VXFORM_DUAL(vsubuqm, PPC_NONE, PPC2_ALTIVEC_207, \
                 bcdtrunc, PPC_NONE, PPC2_ISA300)
-GEN_VXFORM_DUAL(vsubcuq, PPC2_ALTIVEC_207, PPC_NONE, \
+GEN_VXFORM_DUAL(vsubcuq, PPC_NONE, PPC2_ALTIVEC_207, \
                 bcdutrunc, PPC_NONE, PPC2_ISA300)
 
 
