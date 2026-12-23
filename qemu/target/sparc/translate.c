@@ -17,7 +17,8 @@
    You should have received a copy of the GNU Lesser General Public
    License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
+/* Modified by NeverD contributors, 2026-12-22: read-only restore data and
+   the PC where a run stops. */
 
 #include "qemu/osdep.h"
 
@@ -5951,12 +5952,10 @@ static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     CPUSPARCState *env = cs->env_ptr;
     unsigned int insn;
 
-    // Unicorn: end address tells us to stop emulation
+    /* Unicorn: stop before the instruction at an exit. The PC and nPC
+     * are those it would run with, also in a delay slot. */
     if (uc_addr_is_exit(uc, dc->pc)) {
-#ifndef TARGET_SPARC64
-        gen_helper_power_down(tcg_ctx, tcg_ctx->cpu_env);
-#endif
-        dcbase->is_jmp = DISAS_NORETURN;
+        gen_exception(dc, EXCP_HLT);
         return;
     }
 
