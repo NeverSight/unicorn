@@ -1,7 +1,8 @@
 /*
  * QEMU float support
  * Modified by NeverD contributors, 2026-12-23: negate fused multiply-add
- * results after rounding; round double operands once to single precision.
+ * results after rounding; round double operands once to single precision,
+ * for PowerPC only.
  *
  * The code in this source file is derived from release 2a of the SoftFloat
  * IEC/IEEE Floating-point Arithmetic Package. Those parts of the code (and
@@ -939,6 +940,11 @@ static float64 float64_round_pack_canonical(FloatParts p, float_status *s)
 }
 
 /*
+ * The float64r32 routines are PowerPC's single-precision arithmetic: other
+ * targets do not build them.
+ */
+#if defined(TARGET_PPC)
+/*
  * Repack a result already rounded to single precision and exponent range
  * (round_canonical with float32_params) in double format. A single
  * denormal is a double normal.
@@ -985,6 +991,7 @@ static float64 float64r32_round_pack_canonical(FloatParts p, float_status *s)
 {
     return float64r32_pack_rounded(round_canonical(p, s, &float32_params));
 }
+#endif
 
 static FloatParts return_nan(FloatParts a, float_status *s)
 {
@@ -3362,6 +3369,7 @@ float32 QEMU_FLATTEN float32_sqrt(float32 xa, float_status *s)
     return soft_f32_sqrt(ua.s, s);
 }
 
+#if defined(TARGET_PPC)
 /*
  * Double-format operands, with the result rounded once to single
  * precision and exponent range and returned in double format, as the
@@ -3423,6 +3431,7 @@ float64 float64r32_sqrt(float64 a, float_status *status)
                                                       &float64_params),
                                            status);
 }
+#endif
 
 float64 QEMU_FLATTEN float64_sqrt(float64 xa, float_status *s)
 {
