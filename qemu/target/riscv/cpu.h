@@ -17,7 +17,8 @@
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-23: the Zba, Zbb, Zbc, Zbs,
-   Zicond, Zimop, Zcmop, Zicbom, Zicboz and Zcb configuration. */
+   Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa and Zfhmin
+   configuration. */
 
 #ifndef RISCV_CPU_H
 #define RISCV_CPU_H
@@ -260,6 +261,8 @@ typedef struct RISCVCPU {
         bool ext_zicbom;
         bool ext_zicboz;
         bool ext_zcb;
+        bool ext_zfa;
+        bool ext_zfhmin;
 
         char *priv_spec;
         char *user_spec;

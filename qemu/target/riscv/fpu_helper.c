@@ -18,7 +18,7 @@
 
 /* Modified by NeverD contributors, 2026-12-23: FMIN and FMAX follow IEEE
    754-2019 minimumNumber and maximumNumber from version 2.2 of the F
-   extension. */
+   extension; the Zfa and Zfhmin helpers. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -41,6 +41,23 @@ static float32 check_nanbox_s(uint64_t f)
     }
 
     return 0x7fc00000u;
+}
+
+#define RISCV_NANBOX16_MASK UINT64_C(0xffffffffffff0000)
+
+static uint64_t nanbox_h(float16 f)
+{
+    return (uint64_t)f | RISCV_NANBOX16_MASK;
+}
+
+/* A half-precision value that is not NaN-boxed reads as the canonical NaN. */
+static float16 check_nanbox_h(uint64_t f)
+{
+    if ((f & RISCV_NANBOX16_MASK) == RISCV_NANBOX16_MASK) {
+        return (uint16_t)f;
+    }
+
+    return 0x7e00u;
 }
 
 target_ulong riscv_cpu_get_fflags(CPURISCVState *env)
@@ -484,4 +501,160 @@ target_ulong helper_fclass_d(uint64_t frs1)
     } else {
         return sign ? 1 << 1 : 1 << 6;
     }
+}
+
+/* Zfa: IEEE 754-2019 minimum and maximum, which give the canonical NaN for
+   a NaN operand and order -0 below +0. */
+uint64_t helper_fminm_s(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
+{
+    return nanbox_s(float32_min(check_nanbox_s(frs1), check_nanbox_s(frs2),
+                                &env->fp_status));
+}
+
+uint64_t helper_fmaxm_s(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
+{
+    return nanbox_s(float32_max(check_nanbox_s(frs1), check_nanbox_s(frs2),
+                                &env->fp_status));
+}
+
+uint64_t helper_fminm_d(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
+{
+    return float64_min(frs1, frs2, &env->fp_status);
+}
+
+uint64_t helper_fmaxm_d(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
+{
+    return float64_max(frs1, frs2, &env->fp_status);
+}
+
+/* FROUND rounds to an integer in the same format without raising inexact;
+   FROUNDNX raises it. */
+uint64_t helper_fround_s(CPURISCVState *env, uint64_t frs1)
+{
+    float_status *fs = &env->fp_status;
+    const int inexact = get_float_exception_flags(fs) & float_flag_inexact;
+    float32 r = float32_round_to_int(check_nanbox_s(frs1), fs);
+
+    set_float_exception_flags((get_float_exception_flags(fs) &
+                               ~float_flag_inexact) | inexact, fs);
+    return nanbox_s(r);
+}
+
+uint64_t helper_froundnx_s(CPURISCVState *env, uint64_t frs1)
+{
+    return nanbox_s(float32_round_to_int(check_nanbox_s(frs1),
+                                         &env->fp_status));
+}
+
+uint64_t helper_fround_d(CPURISCVState *env, uint64_t frs1)
+{
+    float_status *fs = &env->fp_status;
+    const int inexact = get_float_exception_flags(fs) & float_flag_inexact;
+    float64 r = float64_round_to_int(frs1, fs);
+
+    set_float_exception_flags((get_float_exception_flags(fs) &
+                               ~float_flag_inexact) | inexact, fs);
+    return r;
+}
+
+uint64_t helper_froundnx_d(CPURISCVState *env, uint64_t frs1)
+{
+    return float64_round_to_int(frs1, &env->fp_status);
+}
+
+/*
+ * FCVTMOD.W.D: the double rounded toward zero, modulo 2^32, sign-extended.
+ * A NaN or an infinity gives 0. Those and integers outside the 32-bit
+ * range raise invalid alone; otherwise a dropped fraction raises inexact.
+ */
+uint64_t helper_fcvtmod_w_d(CPURISCVState *env, uint64_t value)
+{
+    const bool sign = value >> 63;
+    const int exp = (value >> 52) & 0x7ff;
+    const uint64_t frac = value & ((UINT64_C(1) << 52) - 1);
+    const uint64_t m = frac | (UINT64_C(1) << 52);
+    bool overflow;
+    uint64_t r;
+    int e;
+
+    if (exp == 0x7ff) {
+        float_raise(float_flag_invalid, &env->fp_status);
+        return 0;
+    }
+    if (exp == 0 && frac == 0) {
+        return 0;
+    }
+    e = exp - 1023;
+    if (e < 0) {
+        float_raise(float_flag_inexact, &env->fp_status);
+        return 0;
+    }
+    if (e <= 52) {
+        const int sh = 52 - e;
+
+        r = m >> sh;
+        /* only -2^31 is in range with this exponent */
+        overflow = e > 31 || (e == 31 && !(sign && r == (UINT64_C(1) << 31)));
+        if (!overflow && (m & ((UINT64_C(1) << sh) - 1))) {
+            float_raise(float_flag_inexact, &env->fp_status);
+        }
+    } else {
+        const int sh = e - 52;
+
+        r = sh < 64 ? m << sh : 0;
+        overflow = true;
+    }
+    if (overflow) {
+        float_raise(float_flag_invalid, &env->fp_status);
+    }
+    if (sign) {
+        r = -r;
+    }
+    return (uint64_t)(int64_t)(int32_t)(uint32_t)r;
+}
+
+/* FLEQ and FLTQ compare quietly: only a signaling NaN raises invalid. */
+target_ulong helper_fleq_s(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
+{
+    return float32_le_quiet(check_nanbox_s(frs1), check_nanbox_s(frs2),
+                            &env->fp_status);
+}
+
+target_ulong helper_fltq_s(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
+{
+    return float32_lt_quiet(check_nanbox_s(frs1), check_nanbox_s(frs2),
+                            &env->fp_status);
+}
+
+target_ulong helper_fleq_d(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
+{
+    return float64_le_quiet(frs1, frs2, &env->fp_status);
+}
+
+target_ulong helper_fltq_d(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
+{
+    return float64_lt_quiet(frs1, frs2, &env->fp_status);
+}
+
+/* Zfhmin conversions */
+uint64_t helper_fcvt_s_h(CPURISCVState *env, uint64_t rs1)
+{
+    return nanbox_s(float16_to_float32(check_nanbox_h(rs1), true,
+                                       &env->fp_status));
+}
+
+uint64_t helper_fcvt_h_s(CPURISCVState *env, uint64_t rs1)
+{
+    return nanbox_h(float32_to_float16(check_nanbox_s(rs1), true,
+                                       &env->fp_status));
+}
+
+uint64_t helper_fcvt_d_h(CPURISCVState *env, uint64_t rs1)
+{
+    return float16_to_float64(check_nanbox_h(rs1), true, &env->fp_status);
+}
+
+uint64_t helper_fcvt_h_d(CPURISCVState *env, uint64_t rs1)
+{
+    return nanbox_h(float64_to_float16(rs1, true, &env->fp_status));
 }

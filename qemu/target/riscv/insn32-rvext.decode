@@ -1,10 +1,11 @@
 #
-# RISC-V Zicond, Zimop, Zicbom and Zicboz instructions common to RV32 and
-# RV64, from upstream QEMU's target/riscv/insn32.decode.
+# RISC-V Zicond, Zimop, Zicbom, Zicboz, Zfa and Zfhmin instructions common
+# to RV32 and RV64, from upstream QEMU's target/riscv/insn32.decode.
 #
 # Adapted by NeverD contributors, 2026-12-23: these subsets alone, in a
 # decoder of their own beside the existing ones, without the Zicfiss
-# instructions carved out of the may-be-operations.
+# instructions carved out of the may-be-operations, and without the
+# half-precision Zfa instructions, which need Zfh.
 #
 # This program is free software; you can redistribute it and/or modify it
 # under the terms and conditions of the GNU General Public License,
@@ -15,16 +16,25 @@
 %rs2       20:5
 %rs1       15:5
 %rd        7:5
+%rm        12:3
+%imm_i     20:s12
+%imm_s     25:s7 7:5
 
 # Argument sets; &r is the main decoder's and &r2 the bit manipulation one's
 &r         rd rs1 rs2  !extern
 &r2        rd rs1      !extern
 &cbo       rs1
+&i         imm rs1 rd  !extern
+&s         imm rs1 rs2 !extern
+&frm2      rd rs1 rm
 
 # Formats
 @r         .......   ..... ..... ... ..... ....... &r      %rs2 %rs1 %rd
 @r2        .......   ..... ..... ... ..... ....... &r2     %rs1 %rd
 @cbo       .......   ..... ..... ... ..... ....... &cbo    %rs1
+@i         ............    ..... ... ..... ....... &i      imm=%imm_i %rs1 %rd
+@s         .......   ..... ..... ... ..... ....... &s      imm=%imm_s %rs2 %rs1
+@r2_rm     .......   ..... ..... ... ..... ....... &frm2   %rs1 %rm %rd
 
 # Zicond
 czero_eqz  0000111 ..... ..... 101 ..... 0110011 @r
@@ -39,3 +49,32 @@ cbo_inval  0000000 00000 ..... 010 00000 0001111 @cbo
 cbo_clean  0000000 00001 ..... 010 00000 0001111 @cbo
 cbo_flush  0000000 00010 ..... 010 00000 0001111 @cbo
 cbo_zero   0000000 00100 ..... 010 00000 0001111 @cbo
+
+# Zfa, single and double precision
+fli_s       1111000 00001 ..... 000 ..... 1010011 @r2
+fli_d       1111001 00001 ..... 000 ..... 1010011 @r2
+fminm_s     0010100 ..... ..... 010 ..... 1010011 @r
+fmaxm_s     0010100 ..... ..... 011 ..... 1010011 @r
+fminm_d     0010101 ..... ..... 010 ..... 1010011 @r
+fmaxm_d     0010101 ..... ..... 011 ..... 1010011 @r
+fround_s    0100000 00100 ..... ... ..... 1010011 @r2_rm
+froundnx_s  0100000 00101 ..... ... ..... 1010011 @r2_rm
+fround_d    0100001 00100 ..... ... ..... 1010011 @r2_rm
+froundnx_d  0100001 00101 ..... ... ..... 1010011 @r2_rm
+fcvtmod_w_d 1100001 01000 ..... 001 ..... 1010011 @r2
+fmvh_x_d    1110001 00001 ..... 000 ..... 1010011 @r2
+fmvp_d_x    1011001 ..... ..... 000 ..... 1010011 @r
+fleq_s      1010000 ..... ..... 100 ..... 1010011 @r
+fltq_s      1010000 ..... ..... 101 ..... 1010011 @r
+fleq_d      1010001 ..... ..... 100 ..... 1010011 @r
+fltq_d      1010001 ..... ..... 101 ..... 1010011 @r
+
+# Zfhmin
+flh         ............ ..... 001 ..... 0000111 @i
+fsh         ....... ..... ..... 001 ..... 0100111 @s
+fcvt_h_s    0100010 00000 ..... ... ..... 1010011 @r2_rm
+fcvt_s_h    0100000 00010 ..... ... ..... 1010011 @r2_rm
+fcvt_h_d    0100010 00001 ..... ... ..... 1010011 @r2_rm
+fcvt_d_h    0100001 00010 ..... ... ..... 1010011 @r2_rm
+fmv_x_h     1110010 00000 ..... 000 ..... 1010011 @r2
+fmv_h_x     1111010 00000 ..... 000 ..... 1010011 @r2

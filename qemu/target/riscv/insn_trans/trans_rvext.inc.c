@@ -1,14 +1,16 @@
 /*
- * RISC-V translation routines for the Zicond, Zimop, Zcmop, Zicbom, Zicboz
- * and Zcb extensions, from upstream QEMU's trans_rvzicond.c.inc,
- * trans_rvzimop.c.inc, trans_rvzcmop.c.inc, trans_rvzicbo.c.inc and
- * trans_rvzce.c.inc.
+ * RISC-V translation routines for the Zicond, Zimop, Zcmop, Zicbom, Zicboz,
+ * Zcb, Zfa and Zfhmin extensions, from upstream QEMU's
+ * trans_rvzicond.c.inc, trans_rvzimop.c.inc, trans_rvzcmop.c.inc,
+ * trans_rvzicbo.c.inc, trans_rvzce.c.inc, trans_rvzfa.c.inc and
+ * trans_rvzfh.c.inc.
  *
  * Adapted by NeverD contributors, 2026-12-23: this port's TCG interfaces;
  * CBO.ZERO stores through the ordinary memory path, so that memory hooks
  * and unmapped memory behave as for any store, and the cache-block
  * management instructions check no access, as cache maintenance by address
- * does on this port's other targets.
+ * does on this port's other targets; the half-precision Zfa instructions,
+ * which need Zfh, are left out.
  *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms and conditions of the GNU General Public License,
@@ -234,4 +236,351 @@ static bool trans_c_sh(DisasContext *ctx, arg_c_sh *a)
 {
     REQUIRE_EXT_FLAG(ctx, ext_zcb);
     return gen_store(ctx, a, MO_TEUW);
+}
+
+/* Zfa, single and double precision */
+static const uint32_t fli_s_table[32] = {
+    0xbf800000, /* -1.0 */
+    0x00800000, /* minimum positive normal */
+    0x37800000, 0x38000000, 0x3b800000, 0x3c000000, /* 2^-16, -15, -8, -7 */
+    0x3d800000, 0x3e000000, /* 2^-4, 2^-3 */
+    0x3e800000, 0x3ea00000, 0x3ec00000, 0x3ee00000, /* 0.25 to 0.4375 */
+    0x3f000000, 0x3f200000, 0x3f400000, 0x3f600000, /* 0.5 to 0.875 */
+    0x3f800000, 0x3fa00000, 0x3fc00000, 0x3fe00000, /* 1.0 to 1.75 */
+    0x40000000, 0x40200000, 0x40400000, 0x40800000, /* 2, 2.5, 3, 4 */
+    0x41000000, 0x41800000, 0x43000000, 0x43800000, /* 8, 16, 2^7, 2^8 */
+    0x47000000, 0x47800000, /* 2^15, 2^16 */
+    0x7f800000, /* +infinity */
+    0x7fc00000, /* canonical NaN */
+};
+
+static const uint64_t fli_d_table[32] = {
+    0xbff0000000000000ULL, 0x0010000000000000ULL,
+    0x3ef0000000000000ULL, 0x3f00000000000000ULL,
+    0x3f70000000000000ULL, 0x3f80000000000000ULL,
+    0x3fb0000000000000ULL, 0x3fc0000000000000ULL,
+    0x3fd0000000000000ULL, 0x3fd4000000000000ULL,
+    0x3fd8000000000000ULL, 0x3fdc000000000000ULL,
+    0x3fe0000000000000ULL, 0x3fe4000000000000ULL,
+    0x3fe8000000000000ULL, 0x3fec000000000000ULL,
+    0x3ff0000000000000ULL, 0x3ff4000000000000ULL,
+    0x3ff8000000000000ULL, 0x3ffc000000000000ULL,
+    0x4000000000000000ULL, 0x4004000000000000ULL,
+    0x4008000000000000ULL, 0x4010000000000000ULL,
+    0x4020000000000000ULL, 0x4030000000000000ULL,
+    0x4060000000000000ULL, 0x4070000000000000ULL,
+    0x40e0000000000000ULL, 0x40f0000000000000ULL,
+    0x7ff0000000000000ULL, 0x7ff8000000000000ULL,
+};
+
+static bool trans_fli_s(DisasContext *ctx, arg_fli_s *a)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, RVF);
+    REQUIRE_EXT_FLAG(ctx, ext_zfa);
+    tcg_gen_movi_i64(tcg_ctx, tcg_ctx->cpu_fpr[a->rd],
+                     RISCV_NANBOX32_MASK | fli_s_table[a->rs1]);
+    mark_fs_dirty(ctx);
+    return true;
+}
+
+static bool trans_fli_d(DisasContext *ctx, arg_fli_d *a)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, RVD);
+    REQUIRE_EXT_FLAG(ctx, ext_zfa);
+    tcg_gen_movi_i64(tcg_ctx, tcg_ctx->cpu_fpr[a->rd], fli_d_table[a->rs1]);
+    mark_fs_dirty(ctx);
+    return true;
+}
+
+typedef void gen_fp2_helper(TCGContext *, TCGv_i64, TCGv_ptr, TCGv_i64,
+                            TCGv_i64);
+typedef void gen_fp1_helper(TCGContext *, TCGv_i64, TCGv_ptr, TCGv_i64);
+typedef void gen_fpcmp_helper(TCGContext *, TCGv, TCGv_ptr, TCGv_i64,
+                              TCGv_i64);
+
+/* rd = op(rs1, rs2) in floating-point registers */
+static bool gen_zfa_fp2(DisasContext *ctx, arg_r *a, int ext,
+                        gen_fp2_helper *gen)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, ext);
+    REQUIRE_EXT_FLAG(ctx, ext_zfa);
+    gen(tcg_ctx, tcg_ctx->cpu_fpr[a->rd], tcg_ctx->cpu_env,
+        tcg_ctx->cpu_fpr[a->rs1], tcg_ctx->cpu_fpr[a->rs2]);
+    mark_fs_dirty(ctx);
+    return true;
+}
+
+static bool trans_fminm_s(DisasContext *ctx, arg_fminm_s *a)
+{
+    return gen_zfa_fp2(ctx, a, RVF, gen_helper_fminm_s);
+}
+
+static bool trans_fmaxm_s(DisasContext *ctx, arg_fmaxm_s *a)
+{
+    return gen_zfa_fp2(ctx, a, RVF, gen_helper_fmaxm_s);
+}
+
+static bool trans_fminm_d(DisasContext *ctx, arg_fminm_d *a)
+{
+    return gen_zfa_fp2(ctx, a, RVD, gen_helper_fminm_d);
+}
+
+static bool trans_fmaxm_d(DisasContext *ctx, arg_fmaxm_d *a)
+{
+    return gen_zfa_fp2(ctx, a, RVD, gen_helper_fmaxm_d);
+}
+
+/* rd = op(rs1) with the rounding mode the instruction names */
+static bool gen_fp1_rm(DisasContext *ctx, arg_frm2 *a, gen_fp1_helper *gen)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+
+    gen_set_rm(ctx, a->rm);
+    gen(tcg_ctx, tcg_ctx->cpu_fpr[a->rd], tcg_ctx->cpu_env,
+        tcg_ctx->cpu_fpr[a->rs1]);
+    mark_fs_dirty(ctx);
+    return true;
+}
+
+static bool trans_fround_s(DisasContext *ctx, arg_fround_s *a)
+{
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, RVF);
+    REQUIRE_EXT_FLAG(ctx, ext_zfa);
+    return gen_fp1_rm(ctx, a, gen_helper_fround_s);
+}
+
+static bool trans_froundnx_s(DisasContext *ctx, arg_froundnx_s *a)
+{
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, RVF);
+    REQUIRE_EXT_FLAG(ctx, ext_zfa);
+    return gen_fp1_rm(ctx, a, gen_helper_froundnx_s);
+}
+
+static bool trans_fround_d(DisasContext *ctx, arg_fround_d *a)
+{
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, RVD);
+    REQUIRE_EXT_FLAG(ctx, ext_zfa);
+    return gen_fp1_rm(ctx, a, gen_helper_fround_d);
+}
+
+static bool trans_froundnx_d(DisasContext *ctx, arg_froundnx_d *a)
+{
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, RVD);
+    REQUIRE_EXT_FLAG(ctx, ext_zfa);
+    return gen_fp1_rm(ctx, a, gen_helper_froundnx_d);
+}
+
+static bool trans_fcvtmod_w_d(DisasContext *ctx, arg_fcvtmod_w_d *a)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv_i64 t1;
+    TCGv t0;
+
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, RVD);
+    REQUIRE_EXT_FLAG(ctx, ext_zfa);
+    t0 = tcg_temp_new(tcg_ctx);
+    t1 = tcg_temp_new_i64(tcg_ctx);
+    gen_helper_fcvtmod_w_d(tcg_ctx, t1, tcg_ctx->cpu_env,
+                           tcg_ctx->cpu_fpr[a->rs1]);
+    tcg_gen_trunc_i64_tl(tcg_ctx, t0, t1);
+    gen_set_gpr(tcg_ctx, a->rd, t0);
+    tcg_temp_free(tcg_ctx, t0);
+    tcg_temp_free_i64(tcg_ctx, t1);
+    return true;
+}
+
+/* The upper half of a double, and a double from two registers, on RV32 */
+static bool trans_fmvh_x_d(DisasContext *ctx, arg_fmvh_x_d *a)
+{
+#ifdef TARGET_RISCV32
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv t0;
+
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, RVD);
+    REQUIRE_EXT_FLAG(ctx, ext_zfa);
+    t0 = tcg_temp_new(tcg_ctx);
+    tcg_gen_extrh_i64_i32(tcg_ctx, t0, tcg_ctx->cpu_fpr[a->rs1]);
+    gen_set_gpr(tcg_ctx, a->rd, t0);
+    tcg_temp_free(tcg_ctx, t0);
+    return true;
+#else
+    return false;
+#endif
+}
+
+static bool trans_fmvp_d_x(DisasContext *ctx, arg_fmvp_d_x *a)
+{
+#ifdef TARGET_RISCV32
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv lo, hi;
+
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, RVD);
+    REQUIRE_EXT_FLAG(ctx, ext_zfa);
+    lo = tcg_temp_new(tcg_ctx);
+    hi = tcg_temp_new(tcg_ctx);
+    gen_get_gpr(tcg_ctx, lo, a->rs1);
+    gen_get_gpr(tcg_ctx, hi, a->rs2);
+    tcg_gen_concat_i32_i64(tcg_ctx, tcg_ctx->cpu_fpr[a->rd], lo, hi);
+    tcg_temp_free(tcg_ctx, lo);
+    tcg_temp_free(tcg_ctx, hi);
+    mark_fs_dirty(ctx);
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* rd = comparison(rs1, rs2) of floating-point registers */
+static bool gen_zfa_cmp(DisasContext *ctx, arg_r *a, int ext,
+                        gen_fpcmp_helper *gen)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv t0;
+
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, ext);
+    REQUIRE_EXT_FLAG(ctx, ext_zfa);
+    t0 = tcg_temp_new(tcg_ctx);
+    gen(tcg_ctx, t0, tcg_ctx->cpu_env, tcg_ctx->cpu_fpr[a->rs1],
+        tcg_ctx->cpu_fpr[a->rs2]);
+    gen_set_gpr(tcg_ctx, a->rd, t0);
+    tcg_temp_free(tcg_ctx, t0);
+    return true;
+}
+
+static bool trans_fleq_s(DisasContext *ctx, arg_fleq_s *a)
+{
+    return gen_zfa_cmp(ctx, a, RVF, gen_helper_fleq_s);
+}
+
+static bool trans_fltq_s(DisasContext *ctx, arg_fltq_s *a)
+{
+    return gen_zfa_cmp(ctx, a, RVF, gen_helper_fltq_s);
+}
+
+static bool trans_fleq_d(DisasContext *ctx, arg_fleq_d *a)
+{
+    return gen_zfa_cmp(ctx, a, RVD, gen_helper_fleq_d);
+}
+
+static bool trans_fltq_d(DisasContext *ctx, arg_fltq_d *a)
+{
+    return gen_zfa_cmp(ctx, a, RVD, gen_helper_fltq_d);
+}
+
+/* Zfhmin: half-precision loads, stores, moves and conversions, which
+   NaN-box the half-precision value in the 64-bit register. */
+#define RISCV_NANBOX16_MASK UINT64_C(0xffffffffffff0000)
+
+static bool trans_flh(DisasContext *ctx, arg_flh *a)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv t0;
+
+    REQUIRE_FPU;
+    REQUIRE_EXT_FLAG(ctx, ext_zfhmin);
+    t0 = tcg_temp_new(tcg_ctx);
+    gen_get_gpr(tcg_ctx, t0, a->rs1);
+    tcg_gen_addi_tl(tcg_ctx, t0, t0, a->imm);
+    tcg_gen_qemu_ld_i64(tcg_ctx, tcg_ctx->cpu_fpr[a->rd], t0, ctx->mem_idx,
+                        MO_TEUW);
+    tcg_gen_ori_i64(tcg_ctx, tcg_ctx->cpu_fpr[a->rd],
+                    tcg_ctx->cpu_fpr[a->rd], RISCV_NANBOX16_MASK);
+    tcg_temp_free(tcg_ctx, t0);
+    mark_fs_dirty(ctx);
+    return true;
+}
+
+static bool trans_fsh(DisasContext *ctx, arg_fsh *a)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv t0;
+
+    REQUIRE_FPU;
+    REQUIRE_EXT_FLAG(ctx, ext_zfhmin);
+    t0 = tcg_temp_new(tcg_ctx);
+    gen_get_gpr(tcg_ctx, t0, a->rs1);
+    tcg_gen_addi_tl(tcg_ctx, t0, t0, a->imm);
+    tcg_gen_qemu_st_i64(tcg_ctx, tcg_ctx->cpu_fpr[a->rs2], t0, ctx->mem_idx,
+                        MO_TEUW);
+    tcg_temp_free(tcg_ctx, t0);
+    return true;
+}
+
+static bool trans_fmv_x_h(DisasContext *ctx, arg_fmv_x_h *a)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv t0;
+
+    REQUIRE_FPU;
+    REQUIRE_EXT_FLAG(ctx, ext_zfhmin);
+    t0 = tcg_temp_new(tcg_ctx);
+    tcg_gen_trunc_i64_tl(tcg_ctx, t0, tcg_ctx->cpu_fpr[a->rs1]);
+    tcg_gen_ext16s_tl(tcg_ctx, t0, t0);
+    gen_set_gpr(tcg_ctx, a->rd, t0);
+    tcg_temp_free(tcg_ctx, t0);
+    return true;
+}
+
+static bool trans_fmv_h_x(DisasContext *ctx, arg_fmv_h_x *a)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv t0;
+
+    REQUIRE_FPU;
+    REQUIRE_EXT_FLAG(ctx, ext_zfhmin);
+    t0 = tcg_temp_new(tcg_ctx);
+    gen_get_gpr(tcg_ctx, t0, a->rs1);
+    tcg_gen_extu_tl_i64(tcg_ctx, tcg_ctx->cpu_fpr[a->rd], t0);
+    tcg_gen_ori_i64(tcg_ctx, tcg_ctx->cpu_fpr[a->rd],
+                    tcg_ctx->cpu_fpr[a->rd], RISCV_NANBOX16_MASK);
+    tcg_temp_free(tcg_ctx, t0);
+    mark_fs_dirty(ctx);
+    return true;
+}
+
+static bool trans_fcvt_s_h(DisasContext *ctx, arg_fcvt_s_h *a)
+{
+    REQUIRE_FPU;
+    REQUIRE_EXT_FLAG(ctx, ext_zfhmin);
+    return gen_fp1_rm(ctx, a, gen_helper_fcvt_s_h);
+}
+
+static bool trans_fcvt_h_s(DisasContext *ctx, arg_fcvt_h_s *a)
+{
+    REQUIRE_FPU;
+    REQUIRE_EXT_FLAG(ctx, ext_zfhmin);
+    return gen_fp1_rm(ctx, a, gen_helper_fcvt_h_s);
+}
+
+static bool trans_fcvt_d_h(DisasContext *ctx, arg_fcvt_d_h *a)
+{
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, RVD);
+    REQUIRE_EXT_FLAG(ctx, ext_zfhmin);
+    return gen_fp1_rm(ctx, a, gen_helper_fcvt_d_h);
+}
+
+static bool trans_fcvt_h_d(DisasContext *ctx, arg_fcvt_h_d *a)
+{
+    REQUIRE_FPU;
+    REQUIRE_EXT(ctx, RVD);
+    REQUIRE_EXT_FLAG(ctx, ext_zfhmin);
+    return gen_fp1_rm(ctx, a, gen_helper_fcvt_h_d);
 }

@@ -1,5 +1,5 @@
-/* Original RISC-V Zicond, Zimop, Zcmop, Zicbom, Zicboz and Zcb test,
- * NeverD contributors, 2026-12-23.
+/* Original RISC-V Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa and Zfhmin
+ * test, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
@@ -181,6 +181,66 @@ static void test_riscv_zcb(void)
     OK(uc_close(uc));
 }
 
+/* Zfa and Zfhmin, and FMIN with a signaling NaN, which returns the number
+ * from version 2.2 of the F extension on. One instruction per run, from the
+ * same state; fflags holds what that instruction raised. */
+static void test_riscv_zfa_zfhmin(void)
+{
+    enum { NV = 0x10, NX = 0x01 };
+    static const struct {
+        uint32_t insn;
+        int reg;
+        uint64_t value;
+        uint64_t fflags;
+    } cases[] = {
+        {0xf0180553, UC_RISCV_REG_F10, 0xffffffff3f800000ULL, 0},  /* fli.s fa0, 1.0 */
+        {0xf21f05d3, UC_RISCV_REG_F11, 0x7ff0000000000000ULL, 0},  /* fli.d fa1, inf */
+        {0x28e6a653, UC_RISCV_REG_F12, 0xffffffff7fc00000ULL, 0},  /* fminm.s fa2, qNaN, 2 */
+        {0x28e687d3, UC_RISCV_REG_F15, 0xffffffff40000000ULL, 0},  /* fmin.s fa5, qNaN, 2 */
+        {0x28888853, UC_RISCV_REG_F16, 0xffffffff40400000ULL, NV}, /* fmin.s fa6, sNaN, 3 */
+        {0x424904d3, UC_RISCV_REG_F9, 0x4000000000000000ULL, 0},   /* fround.d fs1, 2.5 */
+        {0x425909d3, UC_RISCV_REG_F19, 0x4000000000000000ULL, NX}, /* froundnx.d fs3, 2.5 */
+        {0xc28a1553, UC_RISCV_REG_A0, 5, NV},                      /* fcvtmod.w.d, 2^32 + 5.5 */
+        {0xc28a95d3, UC_RISCV_REG_A1, (uint64_t)-3, NX},           /* fcvtmod.w.d, -3.75 */
+        {0xa0e6c653, UC_RISCV_REG_A2, 0, 0},                       /* fleq.s qNaN, 2 */
+        {0xa0e686d3, UC_RISCV_REG_A3, 0, NV},                      /* fle.s qNaN, 2 */
+        {0x440bfb53, UC_RISCV_REG_F22, 0xffffffffffff3e00ULL, 0},  /* fcvt.h.s fs6, 1.5 */
+        {0x402b0c53, UC_RISCV_REG_F24, 0xffffffff3fc00000ULL, 0},  /* fcvt.s.h fs8, fs6 */
+        {0xe40b0753, UC_RISCV_REG_A4, 0x3e00, 0},                  /* fmv.x.h a4, fs6 */
+        {0x00079c87, UC_RISCV_REG_F25, 0xffffffffffffbc00ULL, 0},  /* flh fs9, 0(a5) */
+    };
+    static const uint8_t half_minus_one[2] = {0x00, 0xbc};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc = open_rv(UC_MODE_RISCV64, UC_CPU_RISCV64_ANY,
+                                &cases[i].insn, 4);
+        uint64_t mstatus = 0;
+
+        /* the FPU on: mstatus.FS = Initial */
+        OK(uc_reg_read(uc, UC_RISCV_REG_MSTATUS, &mstatus));
+        set(uc, UC_RISCV_REG_MSTATUS, mstatus | (1ULL << 13));
+        set(uc, UC_RISCV_REG_FCSR, 0);
+        set(uc, UC_RISCV_REG_F13, 0xffffffff7fc00000ULL); /* quiet NaN */
+        set(uc, UC_RISCV_REG_F14, 0xffffffff40000000ULL); /* 2.0f */
+        set(uc, UC_RISCV_REG_F17, 0xffffffff7f800001ULL); /* signaling NaN */
+        set(uc, UC_RISCV_REG_F8, 0xffffffff40400000ULL);  /* 3.0f */
+        set(uc, UC_RISCV_REG_F18, 0x4004000000000000ULL); /* 2.5 */
+        set(uc, UC_RISCV_REG_F20, 0x41f0000000580000ULL); /* 2^32 + 5.5 */
+        set(uc, UC_RISCV_REG_F21, 0xc00e000000000000ULL); /* -3.75 */
+        set(uc, UC_RISCV_REG_F23, 0xffffffff3fc00000ULL); /* 1.5f */
+        set(uc, UC_RISCV_REG_F22, 0xffffffffffff3e00ULL); /* 1.5 in half */
+        set(uc, UC_RISCV_REG_A5, data_start);
+        OK(uc_mem_write(uc, data_start, half_minus_one, 2));
+        OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+        TEST_CHECK(reg(uc, cases[i].reg) == cases[i].value);
+        TEST_CHECK(reg(uc, UC_RISCV_REG_FFLAGS) == cases[i].fflags);
+        TEST_MSG("case %u: %llx flags %llx", (unsigned)i,
+                 (unsigned long long)reg(uc, cases[i].reg),
+                 (unsigned long long)reg(uc, UC_RISCV_REG_FFLAGS));
+        OK(uc_close(uc));
+    }
+}
+
 /* The encodings around them stay reserved, and models without the
  * extensions still reject them. */
 static void test_riscv_rva23_reserved(void)
@@ -223,5 +283,6 @@ static void test_riscv_rva23_reserved(void)
 TEST_LIST = {{"test_riscv_zicond_zimop", test_riscv_zicond_zimop},
              {"test_riscv_cbo", test_riscv_cbo},
              {"test_riscv_zcb", test_riscv_zcb},
+             {"test_riscv_zfa_zfhmin", test_riscv_zfa_zfhmin},
              {"test_riscv_rva23_reserved", test_riscv_rva23_reserved},
              {NULL, NULL}};
