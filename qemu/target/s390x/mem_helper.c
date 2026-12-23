@@ -3,6 +3,8 @@
  *
  *  Copyright (c) 2009 Ulrich Hecht
  *  Copyright (c) 2009 Alexander Graf
+ *  Modified by NeverD contributors, 2026-12-23: the access COMPARE LOGICAL
+ *  CHARACTERS UNDER MASK makes for a zero mask.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -603,6 +605,11 @@ uint32_t HELPER(clm)(CPUS390XState *env, uint32_t r1, uint32_t mask,
 
     HELPER_LOG("%s: r1 0x%x mask 0x%x addr 0x%" PRIx64 "\n", __func__, r1,
                mask, addr);
+
+    if (!mask) {
+        /* Access exceptions are recognized for the first byte. */
+        cpu_ldub_data_ra(env, addr, ra);
+    }
 
     while (mask) {
         if (mask & 8) {

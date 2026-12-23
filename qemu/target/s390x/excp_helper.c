@@ -3,6 +3,9 @@
  *
  *  Copyright (c) 2009 Ulrich Hecht
  *  Copyright (c) 2011 Alexander Graf
+ *  Modified by NeverD contributors, 2026-12-23: unmapped addresses reach
+ *  the memory layer instead of raising an addressing exception; MONITOR
+ *  CALL.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -87,6 +90,40 @@ void HELPER(data_exception)(CPUS390XState *env, uint32_t dxc)
     tcg_s390_data_exception(env, dxc, GETPC());
 }
 
+/*
+ * MONITOR CALL: a monitor event when CR8 enables the class. The monitor
+ * code and the class number go to the lowcore with the interruption.
+ */
+static void QEMU_NORETURN monitor_event(CPUS390XState *env,
+                                        uint64_t monitor_code,
+                                        uint8_t monitor_class, uintptr_t ra)
+{
+    CPUState *cs = env_cpu(env);
+
+#ifdef UNICORN_ARCH_POSTFIX
+    glue(stq_phys, UNICORN_ARCH_POSTFIX)(cs->uc, cs->as,
+             env->psa + offsetof(LowCore, monitor_code), monitor_code);
+    glue(stw_phys, UNICORN_ARCH_POSTFIX)(cs->uc, cs->as,
+             env->psa + offsetof(LowCore, mon_class_num), monitor_class);
+#else
+    stq_phys(cs->uc, cs->as, env->psa + offsetof(LowCore, monitor_code),
+             monitor_code);
+    stw_phys(cs->uc, cs->as, env->psa + offsetof(LowCore, mon_class_num),
+             monitor_class);
+#endif
+    tcg_s390_program_interrupt(env, PGM_MONITOR, ra);
+}
+
+void HELPER(monitor_call)(CPUS390XState *env, uint64_t monitor_code,
+                          uint32_t monitor_class)
+{
+    g_assert(monitor_class <= 0xf);
+
+    if (env->cregs[8] & (0x8000 >> monitor_class)) {
+        monitor_event(env, monitor_code, monitor_class, GETPC());
+    }
+}
+
 static inline uint64_t cpu_mmu_idx_to_asc(int mmu_idx)
 {
     switch (mmu_idx) {
@@ -133,17 +170,11 @@ bool s390_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         g_assert_not_reached();
     }
 
-    /* check out of RAM access */
-    if (!excp &&
-        !address_space_access_valid(env_cpu(env)->as, raddr,
-                                    TARGET_PAGE_SIZE, access_type,
-                                    MEMTXATTRS_UNSPECIFIED)) {
-        //qemu_log_mask(CPU_LOG_MMU,
-        //              "%s: raddr %" PRIx64 " > ram_size %" PRIx64 "\n",
-        //              __func__, (uint64_t)raddr, (uint64_t)ram_size);
-        excp = PGM_ADDRESSING;
-        tec = 0; /* unused */
-    }
+    /*
+     * An address outside the mapped memory is left to the memory layer,
+     * which reports it as unmapped (the hooks and UC_ERR_*_UNMAPPED), as on
+     * every other architecture, rather than as an addressing exception.
+     */
 
     if (!excp) {
         //qemu_log_mask(CPU_LOG_MMU,

@@ -3,6 +3,8 @@
  *
  * Copyright (C) 2019 Red Hat Inc
  *
+ * Modified by NeverD contributors, 2026-12-23: VECTOR STORE WITH LENGTH.
+ *
  * Authors:
  *   David Hildenbrand <david@redhat.com>
  *
@@ -170,23 +172,22 @@ void HELPER(gvec_vperm)(void *v1, const void *v2, const void *v3,
 void HELPER(vstl)(CPUS390XState *env, const void *v1, uint64_t addr,
                   uint64_t bytes)
 {
-    /* Probe write access before actually modifying memory */
-    probe_write_access(env, addr, bytes, GETPC());
+    /* Probe write access to the bytes stored, at most 16, first */
+    probe_write_access(env, addr, MIN(bytes, 16), GETPC());
 
     if (likely(bytes >= 16)) {
         cpu_stq_data_ra(env, addr, s390_vec_read_element64(v1, 0), GETPC());
         addr = wrap_address(env, addr + 8);
         cpu_stq_data_ra(env, addr, s390_vec_read_element64(v1, 1), GETPC());
     } else {
-        S390Vector tmp = { 0 };
         int i;
 
+        /* a store: the source register is left as it is */
         for (i = 0; i < bytes; i++) {
             uint8_t byte = s390_vec_read_element8(v1, i);
 
             cpu_stb_data_ra(env, addr, byte, GETPC());
             addr = wrap_address(env, addr + 1);
         }
-        *(S390Vector *)v1 = tmp;
     }
 }
