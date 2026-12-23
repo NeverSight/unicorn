@@ -127,7 +127,33 @@ static void test_tricore_insert_imask(void)
     OK(uc_close(uc));
 }
 
+/* jli a11 and fcalli a11 jump to the old a11, then a11 holds the return
+ * address. */
+static void test_tricore_indirect_call_a11(void)
+{
+    uint32_t jli = 0x2du | 11u << 8 | 0x02u << 20;
+    uint32_t fcalli = 0x2du | 11u << 8 | 0x01u << 20;
+    RegValue regs[] = {{UC_TRICORE_REG_A11, (uint32_t)code + 0x2000},
+                       {UC_TRICORE_REG_A10, (uint32_t)data + 0x1000}};
+    uint32_t saved = 0;
+    uc_engine *uc;
+
+    uc = run(&jli, sizeof(jli), regs, 2, 1);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == code + 0x2000);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_A11) == PC0 + 4);
+    OK(uc_close(uc));
+
+    uc = run(&fcalli, sizeof(fcalli), regs, 2, 1);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == code + 0x2000);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_A11) == PC0 + 4);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_A10) == data + 0x1000 - 4);
+    OK(uc_mem_read(uc, data + 0x1000 - 4, &saved, sizeof(saved)));
+    TEST_CHECK(saved == code + 0x2000);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
+             {"test_tricore_indirect_call_a11", test_tricore_indirect_call_a11},
              {"test_tricore_insert_imask", test_tricore_insert_imask},
              {"test_tricore_dextr", test_tricore_dextr},
              {NULL, NULL}};

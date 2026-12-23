@@ -6894,28 +6894,35 @@ static void decode_rr_idirect(DisasContext *ctx)
     uint32_t op2;
     int r1;
 
+    TCGv target;
+
     op2 = MASK_OP_RR_OP2(ctx->opcode);
     r1 = MASK_OP_RR_S1(ctx->opcode);
 
+    /* Read the target before the return address replaces A11: with A11
+     * as the target register, the jump went to the next instruction. */
+    target = tcg_temp_new(tcg_ctx);
+    tcg_gen_andi_tl(tcg_ctx, target, tcg_ctx->cpu_gpr_a[r1], ~0x1);
     switch (op2) {
     case OPC2_32_RR_JI:
-        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_PC, tcg_ctx->cpu_gpr_a[r1], ~0x1);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_PC, target);
         break;
     case OPC2_32_RR_JLI:
         tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[11], ctx->pc_succ_insn);
-        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_PC, tcg_ctx->cpu_gpr_a[r1], ~0x1);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_PC, target);
         break;
     case OPC2_32_RR_CALLI:
         gen_helper_1arg(tcg_ctx, call, ctx->pc_succ_insn);
-        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_PC, tcg_ctx->cpu_gpr_a[r1], ~0x1);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_PC, target);
         break;
     case OPC2_32_RR_FCALLI:
         gen_fcall_save_ctx(ctx);
-        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_PC, tcg_ctx->cpu_gpr_a[r1], ~0x1);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_PC, target);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
     }
+    tcg_temp_free(tcg_ctx, target);
     tcg_gen_exit_tb(tcg_ctx, NULL, 0);
     ctx->base.is_jmp = DISAS_NORETURN;
 }
