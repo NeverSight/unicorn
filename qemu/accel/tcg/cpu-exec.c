@@ -2,8 +2,8 @@
  *  emulator main execution loop
  *
  *  Copyright (c) 2003-2005 Fabrice Bellard
- *  Modified by NeverD contributors, 2026-12-22: counts, generated code entry
- *  and m68k RTE.
+ *  Modified by NeverD contributors, 2026-12-22: counts, generated code entry,
+ *  m68k RTE and M-profile exception return.
  *  Modified by NeverD contributors, 2026-10-04: count-one execution boundaries.
  *
  * This library is free software; you can redistribute it and/or
@@ -422,6 +422,17 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
         CPU_GET_CLASS(cpu)->do_interrupt(cpu);
         cpu->exception_index = -1;
         return false;
+    }
+#endif
+#if defined(TARGET_ARM)
+    /* So does M-profile exception return, a BX to an EXC_RETURN value: the
+     * CPU's code pops the exception frame. A return that fails its checks
+     * keeps the exception, with the fault status set, for the hooks. */
+    if (cpu->exception_index == EXCP_EXCEPTION_EXIT) {
+        CPU_GET_CLASS(cpu)->do_interrupt(cpu);
+        if (cpu->exception_index == -1) {
+            return false;
+        }
     }
 #endif
 
