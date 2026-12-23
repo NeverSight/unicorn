@@ -219,7 +219,30 @@ static void test_tricore_mfcr_psw_keeps_rm(void)
     }
 }
 
+/* addc d4, d2, d3 with the carry written through the PSW register, then
+ * the carry it produces read back through it. */
+static void test_tricore_psw_register_carry(void)
+{
+    uint32_t addc = 0x0bu | 2u << 8 | 3u << 12 | 0x05u << 20 | 4u << 28;
+    RegValue regs[] = {{UC_TRICORE_REG_D2, 1}, {UC_TRICORE_REG_D3, 1}};
+    uc_engine *uc = prepare(&addc, sizeof(addc), regs, 2);
+    uint32_t psw = PSW0 | 1u << 31, ones = 0xffffffff, zero = 0;
+
+    OK(uc_reg_write(uc, UC_TRICORE_REG_PSW, &psw));
+    OK(uc_emu_start(uc, PC0, code + 0xfffe, 0, 1));
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == 3);
+    TEST_CHECK((reg(uc, UC_TRICORE_REG_PSW) >> 31) == 0);
+
+    OK(uc_reg_write(uc, UC_TRICORE_REG_D2, &ones));
+    OK(uc_reg_write(uc, UC_TRICORE_REG_PSW, &zero));
+    OK(uc_emu_start(uc, PC0, code + 0xfffe, 0, 1));
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == 0);
+    TEST_CHECK((reg(uc, UC_TRICORE_REG_PSW) >> 31) == 1);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
+             {"test_tricore_psw_register_carry", test_tricore_psw_register_carry},
              {"test_tricore_mfcr_psw_keeps_rm", test_tricore_mfcr_psw_keeps_rm},
              {"test_tricore_cpu_model", test_tricore_cpu_model},
              {"test_tricore_rounding_mode", test_tricore_rounding_mode},

@@ -5,6 +5,7 @@
    Created for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
    Copyright 2022 Aptiv
 */
+/* Modified by NeverD contributors, 2026-12-22: PSW access. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -77,7 +78,8 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             break;
         case UC_TRICORE_REG_PSW:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->PSW;
+            /* With the status flags, which translated code keeps apart. */
+            *(uint32_t *)value = psw_read(env);
             break;
         case UC_TRICORE_REG_PSW_USB_C:
             CHECK_REG_TYPE(uint32_t);
@@ -181,7 +183,8 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_TRICORE_REG_PSW:
             CHECK_REG_TYPE(uint32_t);
-            env->PSW = *(uint32_t *)value;
+            /* Also the status flags and the FPU rounding mode. */
+            psw_write(env, *(uint32_t *)value);
             break;
         case UC_TRICORE_REG_PSW_USB_C:
             CHECK_REG_TYPE(uint32_t);
