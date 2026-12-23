@@ -18,7 +18,8 @@
    License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data,
-   the PC where a run stops, code hooks and reserved register conditions. */
+   the PC where a run stops, code hooks, reserved register conditions and
+   twin ASIs outside ldda and stda. */
 
 #include "qemu/osdep.h"
 
@@ -2473,6 +2474,12 @@ static void gen_ldstub_asi(DisasContext *dc, TCGv dst, TCGv addr, int insn)
     case GET_ASI_DIRECT:
         gen_ldstub(dc, dst, addr, da.mem_idx);
         break;
+    case GET_ASI_DTWINX:
+        /* The twin ASIs belong to ldda and stda, and the helper below
+           does not take them. ??? Should be DAE_invalid_asi, as for
+           swapa and casa.  */
+        gen_exception(dc, TT_DATA_ACCESS);
+        break;
     default:
         /* ??? In theory, this should be raise DAE_invalid_asi.
            But the SS-20 roms do ldstuba [%l0] #ASI_M_CTL, %o1.  */
@@ -2567,6 +2574,12 @@ static void gen_ldf_asi(DisasContext *dc, TCGv addr,
         } else {
             gen_exception(dc, TT_ILL_INSN);
         }
+        break;
+
+    case GET_ASI_DTWINX:
+        /* The twin ASIs belong to ldda and stda, and the integer helper
+           does not take them: reject them as stfa does.  */
+        gen_exception(dc, TT_ILL_INSN);
         break;
 
     case GET_ASI_SHORT:
