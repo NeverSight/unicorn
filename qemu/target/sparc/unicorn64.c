@@ -2,7 +2,8 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-22: condition codes at engine
- * creation. */
+ * creation.
+ * Modified by NeverD contributors, 2026-12-23: the context size. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -179,5 +180,7 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = sparc_get_pc;
     uc->stop_interrupt = sparc_stop_interrupt;
     uc->cpus_init = sparc_cpus_init;
+    /* All the architectural state precedes irq_manager, as on SPARC32. */
+    uc->cpu_context_size = offsetof(CPUSPARCState, irq_manager);
     uc_common_init(uc);
 }
