@@ -1,0 +1,41 @@
+#
+# RISC-V Zicond, Zimop, Zicbom and Zicboz instructions common to RV32 and
+# RV64, from upstream QEMU's target/riscv/insn32.decode.
+#
+# Adapted by NeverD contributors, 2026-12-23: these subsets alone, in a
+# decoder of their own beside the existing ones, without the Zicfiss
+# instructions carved out of the may-be-operations.
+#
+# This program is free software; you can redistribute it and/or modify it
+# under the terms and conditions of the GNU General Public License,
+# version 2 or later, as published by the Free Software Foundation.
+#
+
+# Fields
+%rs2       20:5
+%rs1       15:5
+%rd        7:5
+
+# Argument sets; &r is the main decoder's and &r2 the bit manipulation one's
+&r         rd rs1 rs2  !extern
+&r2        rd rs1      !extern
+&cbo       rs1
+
+# Formats
+@r         .......   ..... ..... ... ..... ....... &r      %rs2 %rs1 %rd
+@r2        .......   ..... ..... ... ..... ....... &r2     %rs1 %rd
+@cbo       .......   ..... ..... ... ..... ....... &cbo    %rs1
+
+# Zicond
+czero_eqz  0000111 ..... ..... 101 ..... 0110011 @r
+czero_nez  0000111 ..... ..... 111 ..... 0110011 @r
+
+# Zimop: the may-be-operations write 0 to rd
+mop_r_n    1 - 00 -- 0111 -- ..... 100 ..... 1110011 @r2
+mop_rr_n   1 - 00 -- 1 ..... ..... 100 ..... 1110011 @r
+
+# Zicbom and Zicboz
+cbo_inval  0000000 00000 ..... 010 00000 0001111 @cbo
+cbo_clean  0000000 00001 ..... 010 00000 0001111 @cbo
+cbo_flush  0000000 00010 ..... 010 00000 0001111 @cbo
+cbo_zero   0000000 00100 ..... 010 00000 0001111 @cbo
