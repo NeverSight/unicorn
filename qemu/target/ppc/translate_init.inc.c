@@ -18,6 +18,8 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-22: e200 special registers. */
+/* Modified by NeverD contributors, 2026-12-23: the 7450 family lacks fsqrt,
+   fsqrts and tlbia. */
 
 #include "sysemu/cpus.h"
 #include "sysemu/tcg.h"
@@ -6620,15 +6622,20 @@ POWERPC_FAMILY(7440)(CPUClass *oc, void *data)
 //    dc->desc = "PowerPC 7440 (aka G4)";
     pcc->init_proc = init_proc_7440;
     pcc->check_pow = check_pow_hid0_74xx;
+    /*
+     * The 7450 family does not implement the optional fsqrt, fsqrts
+     * and tlbia (MPC7450 RISC Microprocessor Family User's Manual,
+     * section 2.3.1.2 and appendix A).
+     */
     pcc->insns_flags = PPC_INSNS_BASE | PPC_STRING | PPC_MFTB |
                        PPC_FLOAT | PPC_FLOAT_FSEL | PPC_FLOAT_FRES |
-                       PPC_FLOAT_FSQRT | PPC_FLOAT_FRSQRTE |
+                       PPC_FLOAT_FRSQRTE |
                        PPC_FLOAT_STFIWX |
                        PPC_CACHE | PPC_CACHE_ICBI |
                        PPC_CACHE_DCBA | PPC_CACHE_DCBZ |
                        PPC_MEM_SYNC | PPC_MEM_EIEIO |
                        PPC_MEM_TLBIE | PPC_MEM_TLBSYNC |
-                       PPC_MEM_TLBIA | PPC_74xx_TLB |
+                       PPC_74xx_TLB |
                        PPC_SEGMENT | PPC_EXTERN |
                        PPC_ALTIVEC;
     pcc->msr_mask = (1ull << MSR_VR) |
@@ -6752,15 +6759,20 @@ POWERPC_FAMILY(7450)(CPUClass *oc, void *data)
 //    dc->desc = "PowerPC 7450 (aka G4)";
     pcc->init_proc = init_proc_7450;
     pcc->check_pow = check_pow_hid0_74xx;
+    /*
+     * The 7450 family does not implement the optional fsqrt, fsqrts
+     * and tlbia (MPC7450 RISC Microprocessor Family User's Manual,
+     * section 2.3.1.2 and appendix A).
+     */
     pcc->insns_flags = PPC_INSNS_BASE | PPC_STRING | PPC_MFTB |
                        PPC_FLOAT | PPC_FLOAT_FSEL | PPC_FLOAT_FRES |
-                       PPC_FLOAT_FSQRT | PPC_FLOAT_FRSQRTE |
+                       PPC_FLOAT_FRSQRTE |
                        PPC_FLOAT_STFIWX |
                        PPC_CACHE | PPC_CACHE_ICBI |
                        PPC_CACHE_DCBA | PPC_CACHE_DCBZ |
                        PPC_MEM_SYNC | PPC_MEM_EIEIO |
                        PPC_MEM_TLBIE | PPC_MEM_TLBSYNC |
-                       PPC_MEM_TLBIA | PPC_74xx_TLB |
+                       PPC_74xx_TLB |
                        PPC_SEGMENT | PPC_EXTERN |
                        PPC_ALTIVEC;
     pcc->msr_mask = (1ull << MSR_VR) |
@@ -6887,15 +6899,20 @@ POWERPC_FAMILY(7445)(CPUClass *oc, void *data)
 //    dc->desc = "PowerPC 7445 (aka G4)";
     pcc->init_proc = init_proc_7445;
     pcc->check_pow = check_pow_hid0_74xx;
+    /*
+     * The 7450 family does not implement the optional fsqrt, fsqrts
+     * and tlbia (MPC7450 RISC Microprocessor Family User's Manual,
+     * section 2.3.1.2 and appendix A).
+     */
     pcc->insns_flags = PPC_INSNS_BASE | PPC_STRING | PPC_MFTB |
                        PPC_FLOAT | PPC_FLOAT_FSEL | PPC_FLOAT_FRES |
-                       PPC_FLOAT_FSQRT | PPC_FLOAT_FRSQRTE |
+                       PPC_FLOAT_FRSQRTE |
                        PPC_FLOAT_STFIWX |
                        PPC_CACHE | PPC_CACHE_ICBI |
                        PPC_CACHE_DCBA | PPC_CACHE_DCBZ |
                        PPC_MEM_SYNC | PPC_MEM_EIEIO |
                        PPC_MEM_TLBIE | PPC_MEM_TLBSYNC |
-                       PPC_MEM_TLBIA | PPC_74xx_TLB |
+                       PPC_74xx_TLB |
                        PPC_SEGMENT | PPC_EXTERN |
                        PPC_ALTIVEC;
     pcc->msr_mask = (1ull << MSR_VR) |
@@ -7024,15 +7041,20 @@ POWERPC_FAMILY(7455)(CPUClass *oc, void *data)
 //    dc->desc = "PowerPC 7455 (aka G4)";
     pcc->init_proc = init_proc_7455;
     pcc->check_pow = check_pow_hid0_74xx;
+    /*
+     * The 7450 family does not implement the optional fsqrt, fsqrts
+     * and tlbia (MPC7450 RISC Microprocessor Family User's Manual,
+     * section 2.3.1.2 and appendix A).
+     */
     pcc->insns_flags = PPC_INSNS_BASE | PPC_STRING | PPC_MFTB |
                        PPC_FLOAT | PPC_FLOAT_FSEL | PPC_FLOAT_FRES |
-                       PPC_FLOAT_FSQRT | PPC_FLOAT_FRSQRTE |
+                       PPC_FLOAT_FRSQRTE |
                        PPC_FLOAT_STFIWX |
                        PPC_CACHE | PPC_CACHE_ICBI |
                        PPC_CACHE_DCBA | PPC_CACHE_DCBZ |
                        PPC_MEM_SYNC | PPC_MEM_EIEIO |
                        PPC_MEM_TLBIE | PPC_MEM_TLBSYNC |
-                       PPC_MEM_TLBIA | PPC_74xx_TLB |
+                       PPC_74xx_TLB |
                        PPC_SEGMENT | PPC_EXTERN |
                        PPC_ALTIVEC;
     pcc->msr_mask = (1ull << MSR_VR) |
@@ -7186,15 +7208,20 @@ POWERPC_FAMILY(7457)(CPUClass *oc, void *data)
 //    dc->desc = "PowerPC 7457 (aka G4)";
     pcc->init_proc = init_proc_7457;
     pcc->check_pow = check_pow_hid0_74xx;
+    /*
+     * The 7450 family does not implement the optional fsqrt, fsqrts
+     * and tlbia (MPC7450 RISC Microprocessor Family User's Manual,
+     * section 2.3.1.2 and appendix A).
+     */
     pcc->insns_flags = PPC_INSNS_BASE | PPC_STRING | PPC_MFTB |
                        PPC_FLOAT | PPC_FLOAT_FSEL | PPC_FLOAT_FRES |
-                       PPC_FLOAT_FSQRT | PPC_FLOAT_FRSQRTE |
+                       PPC_FLOAT_FRSQRTE |
                        PPC_FLOAT_STFIWX |
                        PPC_CACHE | PPC_CACHE_ICBI |
                        PPC_CACHE_DCBA | PPC_CACHE_DCBZ |
                        PPC_MEM_SYNC | PPC_MEM_EIEIO |
                        PPC_MEM_TLBIE | PPC_MEM_TLBSYNC |
-                       PPC_MEM_TLBIA | PPC_74xx_TLB |
+                       PPC_74xx_TLB |
                        PPC_SEGMENT | PPC_EXTERN |
                        PPC_ALTIVEC;
     pcc->msr_mask = (1ull << MSR_VR) |
