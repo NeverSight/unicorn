@@ -1391,7 +1391,7 @@ if (UNICORN_HAS_TRICORE)
     set(UNICORN_LINK_LIBRARIES ${UNICORN_LINK_LIBRARIES} tricore-softmmu)
     set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_tricore)
     target_link_libraries(tricore-softmmu unicorn-common)
-    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_tricore)
+    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_tricore test_tricore_insns)
 endif()
 
 # Extra tests
