@@ -7,7 +7,7 @@
  *  Copyright (c) 2009 CodeSourcery (MIPS16 and microMIPS support)
  *  Copyright (c) 2012 Jia Liu & Dongxue Zhang (MIPS ASE DSP support)
  *  Modified by NeverD contributors, 2026-12-22: microMIPS encodings,
- *  callback state and the PC where a run stops.
+ *  callback state, the PC where a run stops and long blocks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -31157,7 +31157,6 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     int insn_bytes;
     int is_slot;
     bool hook_insn = false;
-    TCGv_i32 dyn_is_slot = NULL;
 
     is_slot = ctx->hflags & MIPS_HFLAG_BMASK;
 
@@ -31182,9 +31181,11 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         return;
     }
 
-    dyn_is_slot = tcg_const_i32(tcg_ctx, 0);
+    /* Patched below once decoding tells whether this instruction is in a
+     * delay slot. A temporary here would last to the end of the block, and
+     * a long block would run out of them. */
+    tcg_gen_movi_i32(tcg_ctx, tcg_ctx->delay_slot_flag, 0);
     slot_op = tcg_last_op(tcg_ctx);
-    tcg_gen_mov_i32(tcg_ctx, tcg_ctx->delay_slot_flag, dyn_is_slot);
 
     // Unicorn: trace this instruction on request
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, ctx->base.pc_next)) {
