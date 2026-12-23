@@ -3,6 +3,8 @@
  *
  *  Copyright (c) 2009 Ulrich Hecht
  *  Copyright (c) 2011 Alexander Graf
+ *  Modified by NeverD contributors, 2026-12-23: unmapped addresses reach
+ *  the memory layer instead of raising an addressing exception.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -133,17 +135,11 @@ bool s390_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         g_assert_not_reached();
     }
 
-    /* check out of RAM access */
-    if (!excp &&
-        !address_space_access_valid(env_cpu(env)->as, raddr,
-                                    TARGET_PAGE_SIZE, access_type,
-                                    MEMTXATTRS_UNSPECIFIED)) {
-        //qemu_log_mask(CPU_LOG_MMU,
-        //              "%s: raddr %" PRIx64 " > ram_size %" PRIx64 "\n",
-        //              __func__, (uint64_t)raddr, (uint64_t)ram_size);
-        excp = PGM_ADDRESSING;
-        tec = 0; /* unused */
-    }
+    /*
+     * An address outside the mapped memory is left to the memory layer,
+     * which reports it as unmapped (the hooks and UC_ERR_*_UNMAPPED), as on
+     * every other architecture, rather than as an addressing exception.
+     */
 
     if (!excp) {
         //qemu_log_mask(CPU_LOG_MMU,
