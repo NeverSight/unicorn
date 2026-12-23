@@ -405,6 +405,76 @@ public interface PpcConst {
     public static final int UC_PPC_REG_MSR = 77;
     public static final int UC_PPC_REG_FPSCR = 78;
     public static final int UC_PPC_REG_CR = 79;
-    public static final int UC_PPC_REG_ENDING = 80;
+
+    // AltiVec vector registers, least significant doubleword first
+    public static final int UC_PPC_REG_V0 = 80;
+    public static final int UC_PPC_REG_V1 = 81;
+    public static final int UC_PPC_REG_V2 = 82;
+    public static final int UC_PPC_REG_V3 = 83;
+    public static final int UC_PPC_REG_V4 = 84;
+    public static final int UC_PPC_REG_V5 = 85;
+    public static final int UC_PPC_REG_V6 = 86;
+    public static final int UC_PPC_REG_V7 = 87;
+    public static final int UC_PPC_REG_V8 = 88;
+    public static final int UC_PPC_REG_V9 = 89;
+    public static final int UC_PPC_REG_V10 = 90;
+    public static final int UC_PPC_REG_V11 = 91;
+    public static final int UC_PPC_REG_V12 = 92;
+    public static final int UC_PPC_REG_V13 = 93;
+    public static final int UC_PPC_REG_V14 = 94;
+    public static final int UC_PPC_REG_V15 = 95;
+    public static final int UC_PPC_REG_V16 = 96;
+    public static final int UC_PPC_REG_V17 = 97;
+    public static final int UC_PPC_REG_V18 = 98;
+    public static final int UC_PPC_REG_V19 = 99;
+    public static final int UC_PPC_REG_V20 = 100;
+    public static final int UC_PPC_REG_V21 = 101;
+    public static final int UC_PPC_REG_V22 = 102;
+    public static final int UC_PPC_REG_V23 = 103;
+    public static final int UC_PPC_REG_V24 = 104;
+    public static final int UC_PPC_REG_V25 = 105;
+    public static final int UC_PPC_REG_V26 = 106;
+    public static final int UC_PPC_REG_V27 = 107;
+    public static final int UC_PPC_REG_V28 = 108;
+    public static final int UC_PPC_REG_V29 = 109;
+    public static final int UC_PPC_REG_V30 = 110;
+    public static final int UC_PPC_REG_V31 = 111;
+    public static final int UC_PPC_REG_VSCR = 112;
+    public static final int UC_PPC_REG_VRSAVE = 113;
+
+    // VSX registers VS0-VS31, in the same order; VS32-VS63 are V0-V31
+    public static final int UC_PPC_REG_VS0 = 114;
+    public static final int UC_PPC_REG_VS1 = 115;
+    public static final int UC_PPC_REG_VS2 = 116;
+    public static final int UC_PPC_REG_VS3 = 117;
+    public static final int UC_PPC_REG_VS4 = 118;
+    public static final int UC_PPC_REG_VS5 = 119;
+    public static final int UC_PPC_REG_VS6 = 120;
+    public static final int UC_PPC_REG_VS7 = 121;
+    public static final int UC_PPC_REG_VS8 = 122;
+    public static final int UC_PPC_REG_VS9 = 123;
+    public static final int UC_PPC_REG_VS10 = 124;
+    public static final int UC_PPC_REG_VS11 = 125;
+    public static final int UC_PPC_REG_VS12 = 126;
+    public static final int UC_PPC_REG_VS13 = 127;
+    public static final int UC_PPC_REG_VS14 = 128;
+    public static final int UC_PPC_REG_VS15 = 129;
+    public static final int UC_PPC_REG_VS16 = 130;
+    public static final int UC_PPC_REG_VS17 = 131;
+    public static final int UC_PPC_REG_VS18 = 132;
+    public static final int UC_PPC_REG_VS19 = 133;
+    public static final int UC_PPC_REG_VS20 = 134;
+    public static final int UC_PPC_REG_VS21 = 135;
+    public static final int UC_PPC_REG_VS22 = 136;
+    public static final int UC_PPC_REG_VS23 = 137;
+    public static final int UC_PPC_REG_VS24 = 138;
+    public static final int UC_PPC_REG_VS25 = 139;
+    public static final int UC_PPC_REG_VS26 = 140;
+    public static final int UC_PPC_REG_VS27 = 141;
+    public static final int UC_PPC_REG_VS28 = 142;
+    public static final int UC_PPC_REG_VS29 = 143;
+    public static final int UC_PPC_REG_VS30 = 144;
+    public static final int UC_PPC_REG_VS31 = 145;
+    public static final int UC_PPC_REG_ENDING = 146;
 
 }

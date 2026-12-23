@@ -2,6 +2,10 @@
  * translate/vmx-impl.c
  *
  * Altivec/VMX translation
+ *
+ * Modified by NeverD contributors, 2026-12-23: vmulouw and the 2.07 vector
+ * subtracts are gated by their ISA level; the instructions with an odd
+ * extended opcode require bit 31; an out-of-range insert index is a no-op.
  */
 
 /***                      Altivec vector extension                         ***/
@@ -823,7 +827,7 @@ GEN_VXFORM(vmuloub, 4, 0);
 GEN_VXFORM(vmulouh, 4, 1);
 GEN_VXFORM(vmulouw, 4, 2);
 GEN_VXFORM(vmuluwm, 4, 2);
-GEN_VXFORM_DUAL(vmulouw, PPC_ALTIVEC, PPC_NONE,
+GEN_VXFORM_DUAL(vmulouw, PPC_NONE, PPC2_ALTIVEC_207,
                 vmuluwm, PPC_NONE, PPC2_ALTIVEC_207)
 GEN_VXFORM(vmulosb, 4, 4);
 GEN_VXFORM(vmulosh, 4, 5);
@@ -994,6 +998,33 @@ static void glue(gen_, name)(DisasContext *ctx)                         \
     GEN_VXRFORM1(name, name, #name, opc2, opc3)                      \
     GEN_VXRFORM1(name##_dot, name##_, #name ".", opc2, (opc3 | (0x1 << 4)))
 
+/* A VC-form compare whose extended opcode is odd: bit 31 must be set. */
+#define GEN_VXRFORM1_ODD(opname, name, str, opc2, opc3)                 \
+static void glue(gen_, name)(DisasContext *ctx)                         \
+    {                                                                   \
+        TCGContext *tcg_ctx = ctx->uc->tcg_ctx;                         \
+        TCGv_ptr ra, rb, rd;                                            \
+        if (unlikely(!Rc(ctx->opcode))) {                               \
+            gen_invalid(ctx);                                           \
+            return;                                                     \
+        }                                                               \
+        if (unlikely(!ctx->altivec_enabled)) {                          \
+            gen_exception(ctx, POWERPC_EXCP_VPU);                       \
+            return;                                                     \
+        }                                                               \
+        ra = gen_avr_ptr(tcg_ctx, rA(ctx->opcode));                     \
+        rb = gen_avr_ptr(tcg_ctx, rB(ctx->opcode));                     \
+        rd = gen_avr_ptr(tcg_ctx, rD(ctx->opcode));                     \
+        gen_helper_##opname(tcg_ctx, tcg_ctx->cpu_env, rd, ra, rb);     \
+        tcg_temp_free_ptr(tcg_ctx, ra);                                 \
+        tcg_temp_free_ptr(tcg_ctx, rb);                                 \
+        tcg_temp_free_ptr(tcg_ctx, rd);                                 \
+    }
+
+#define GEN_VXRFORM_ODD(name, opc2, opc3)                            \
+    GEN_VXRFORM1_ODD(name, name, #name, opc2, opc3)                  \
+    GEN_VXRFORM1_ODD(name##_dot, name##_, #name ".", opc2, (opc3 | (0x1 << 4)))
+
 /*
  * Support for Altivec instructions that use bit 31 (Rc) as an opcode
  * bit but also use bit 21 as an actual Rc bit.  In general, thse pairs
@@ -1026,9 +1057,9 @@ GEN_VXRFORM(vcmpequb, 3, 0)
 GEN_VXRFORM(vcmpequh, 3, 1)
 GEN_VXRFORM(vcmpequw, 3, 2)
 GEN_VXRFORM(vcmpequd, 3, 3)
-GEN_VXRFORM(vcmpnezb, 3, 4)
-GEN_VXRFORM(vcmpnezh, 3, 5)
-GEN_VXRFORM(vcmpnezw, 3, 6)
+GEN_VXRFORM_ODD(vcmpnezb, 3, 4)
+GEN_VXRFORM_ODD(vcmpnezh, 3, 5)
+GEN_VXRFORM_ODD(vcmpnezw, 3, 6)
 GEN_VXRFORM(vcmpgtsb, 3, 12)
 GEN_VXRFORM(vcmpgtsh, 3, 13)
 GEN_VXRFORM(vcmpgtsw, 3, 14)
@@ -1204,6 +1235,7 @@ static void glue(gen_, name)(DisasContext *ctx)                         \
         tcg_temp_free_ptr(tcg_ctx, rd);                                 \
     }
 
+/* The extract and insert forms all have an odd extended opcode. */
 #define GEN_VXFORM_UIMM_SPLAT(name, opc2, opc3, splat_max)              \
 static void glue(gen_, name)(DisasContext *ctx)                         \
     {                                                                   \
@@ -1211,12 +1243,46 @@ static void glue(gen_, name)(DisasContext *ctx)                         \
         TCGv_ptr rb, rd;                                                \
         uint8_t uimm = UIMM4(ctx->opcode);                              \
         TCGv_i32 t0;                                                    \
+        if (unlikely(!Rc(ctx->opcode))) {                               \
+            gen_invalid(ctx);                                           \
+            return;                                                     \
+        }                                                               \
         if (unlikely(!ctx->altivec_enabled)) {                          \
             gen_exception(ctx, POWERPC_EXCP_VPU);                       \
             return;                                                     \
         }                                                               \
         if (uimm > splat_max) {                                         \
             uimm = 0;                                                   \
+        }                                                               \
+        t0 = tcg_temp_new_i32(tcg_ctx);                                 \
+        tcg_gen_movi_i32(tcg_ctx, t0, uimm);                            \
+        rb = gen_avr_ptr(tcg_ctx, rB(ctx->opcode));                     \
+        rd = gen_avr_ptr(tcg_ctx, rD(ctx->opcode));                     \
+        gen_helper_##name(tcg_ctx, rd, rb, t0);                         \
+        tcg_temp_free_i32(tcg_ctx, t0);                                 \
+        tcg_temp_free_ptr(tcg_ctx, rb);                                 \
+        tcg_temp_free_ptr(tcg_ctx, rd);                                 \
+    }
+
+/* As upstream does, an insert whose index is out of range is a no-op. */
+#define GEN_VXFORM_UIMM_INSERT(name, opc2, opc3, insert_max)              \
+static void glue(gen_, name)(DisasContext *ctx)                         \
+    {                                                                   \
+        TCGContext *tcg_ctx = ctx->uc->tcg_ctx;                         \
+        TCGv_ptr rb, rd;                                                \
+        uint8_t uimm = UIMM4(ctx->opcode);                              \
+        TCGv_i32 t0;                                                    \
+        if (unlikely(!Rc(ctx->opcode))) {                               \
+            gen_invalid(ctx);                                           \
+            return;                                                     \
+        }                                                               \
+        if (unlikely(!ctx->altivec_enabled)) {                          \
+            gen_exception(ctx, POWERPC_EXCP_VPU);                       \
+            return;                                                     \
+        }                                                               \
+        if (uimm > insert_max) {                                        \
+            /* an index past the last element inserts nothing */        \
+            return;                                                     \
         }                                                               \
         t0 = tcg_temp_new_i32(tcg_ctx);                                 \
         tcg_gen_movi_i32(tcg_ctx, t0, uimm);                            \
@@ -1235,10 +1301,10 @@ GEN_VXFORM_UIMM_SPLAT(vextractub, 6, 8, 15);
 GEN_VXFORM_UIMM_SPLAT(vextractuh, 6, 9, 14);
 GEN_VXFORM_UIMM_SPLAT(vextractuw, 6, 10, 12);
 GEN_VXFORM_UIMM_SPLAT(vextractd, 6, 11, 8);
-GEN_VXFORM_UIMM_SPLAT(vinsertb, 6, 12, 15);
-GEN_VXFORM_UIMM_SPLAT(vinserth, 6, 13, 14);
-GEN_VXFORM_UIMM_SPLAT(vinsertw, 6, 14, 12);
-GEN_VXFORM_UIMM_SPLAT(vinsertd, 6, 15, 8);
+GEN_VXFORM_UIMM_INSERT(vinsertb, 6, 12, 15);
+GEN_VXFORM_UIMM_INSERT(vinserth, 6, 13, 14);
+GEN_VXFORM_UIMM_INSERT(vinsertw, 6, 14, 12);
+GEN_VXFORM_UIMM_INSERT(vinsertd, 6, 15, 8);
 GEN_VXFORM_UIMM_ENV(vcfux, 5, 12);
 GEN_VXFORM_UIMM_ENV(vcfsx, 5, 13);
 GEN_VXFORM_UIMM_ENV(vctuxs, 5, 14);
@@ -1314,7 +1380,16 @@ static void gen_vmladduhm(DisasContext *ctx)
     rb = gen_avr_ptr(tcg_ctx, rB(ctx->opcode));
     rc = gen_avr_ptr(tcg_ctx, rC(ctx->opcode));
     rd = gen_avr_ptr(tcg_ctx, rD(ctx->opcode));
-    gen_helper_vmladduhm(tcg_ctx, rd, ra, rb, rc);
+    if (Rc(ctx->opcode)) {
+        /* VA-form extended opcode 35: vmsumudm, ISA 3.0 */
+        if (!(ctx->insns_flags2 & PPC2_ISA300)) {
+            gen_invalid(ctx);
+        } else {
+            gen_helper_vmsumudm(tcg_ctx, rd, ra, rb, rc);
+        }
+    } else {
+        gen_helper_vmladduhm(tcg_ctx, rd, ra, rb, rc);
+    }
     tcg_temp_free_ptr(tcg_ctx, ra);
     tcg_temp_free_ptr(tcg_ctx, rb);
     tcg_temp_free_ptr(tcg_ctx, rc);
@@ -1325,6 +1400,11 @@ static void gen_vpermr(DisasContext *ctx)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
     TCGv_ptr ra, rb, rc, rd;
+    if (unlikely(!Rc(ctx->opcode))) {
+        /* VA-form extended opcode 59; 58 names nothing */
+        gen_invalid(ctx);
+        return;
+    }
     if (unlikely(!ctx->altivec_enabled)) {
         gen_exception(ctx, POWERPC_EXCP_VPU);
         return;
@@ -1390,6 +1470,11 @@ static void gen_##op(DisasContext *ctx)             \
     TCGv_ptr ra, rb, rd;                            \
     TCGv_i32 ps;                                    \
                                                     \
+    if (unlikely(!Rc(ctx->opcode))) {               \
+        /* a BCD instruction always records */      \
+        gen_invalid(ctx);                           \
+        return;                                     \
+    }                                               \
     if (unlikely(!ctx->altivec_enabled)) {          \
         gen_exception(ctx, POWERPC_EXCP_VPU);       \
         return;                                     \
@@ -1416,6 +1501,11 @@ static void gen_##op(DisasContext *ctx)             \
     TCGv_ptr rd, rb;                                \
     TCGv_i32 ps;                                    \
                                                     \
+    if (unlikely(!Rc(ctx->opcode))) {               \
+        /* a BCD instruction always records */      \
+        gen_invalid(ctx);                           \
+        return;                                     \
+    }                                               \
     if (unlikely(!ctx->altivec_enabled)) {          \
         gen_exception(ctx, POWERPC_EXCP_VPU);       \
         return;                                     \
@@ -1522,15 +1612,15 @@ GEN_VXFORM_DUAL(vsubuhs, PPC_ALTIVEC, PPC_NONE, \
                 bcdsub, PPC_NONE, PPC2_ALTIVEC_207)
 GEN_VXFORM_DUAL(vaddshs, PPC_ALTIVEC, PPC_NONE, \
                 bcdcpsgn, PPC_NONE, PPC2_ISA300)
-GEN_VXFORM_DUAL(vsubudm, PPC2_ALTIVEC_207, PPC_NONE, \
+GEN_VXFORM_DUAL(vsubudm, PPC_NONE, PPC2_ALTIVEC_207, \
                 bcds, PPC_NONE, PPC2_ISA300)
 GEN_VXFORM_DUAL(vsubuwm, PPC_ALTIVEC, PPC_NONE, \
                 bcdus, PPC_NONE, PPC2_ISA300)
 GEN_VXFORM_DUAL(vsubsbs, PPC_ALTIVEC, PPC_NONE, \
                 bcdtrunc, PPC_NONE, PPC2_ISA300)
-GEN_VXFORM_DUAL(vsubuqm, PPC2_ALTIVEC_207, PPC_NONE, \
+GEN_VXFORM_DUAL(vsubuqm, PPC_NONE, PPC2_ALTIVEC_207, \
                 bcdtrunc, PPC_NONE, PPC2_ISA300)
-GEN_VXFORM_DUAL(vsubcuq, PPC2_ALTIVEC_207, PPC_NONE, \
+GEN_VXFORM_DUAL(vsubcuq, PPC_NONE, PPC2_ALTIVEC_207, \
                 bcdutrunc, PPC_NONE, PPC2_ISA300)
 
 

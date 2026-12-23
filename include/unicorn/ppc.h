@@ -1,5 +1,6 @@
 /* Unicorn Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015-2017 */
+/* Modified by NeverD contributors, 2026-12-23: AltiVec and VSX registers. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -423,6 +424,85 @@ typedef enum uc_ppc_reg {
     UC_PPC_REG_MSR,
     UC_PPC_REG_FPSCR,
     UC_PPC_REG_CR,
+
+    /*
+     * AltiVec vector registers. A value is two uint64_t, the least
+     * significant doubleword first, as for uc_x86_xmm and uc_arm64_neon128:
+     * element 15 of a byte vector is the low byte of the first doubleword.
+     */
+    //> AltiVec vector registers, least significant doubleword first
+    UC_PPC_REG_V0,
+    UC_PPC_REG_V1,
+    UC_PPC_REG_V2,
+    UC_PPC_REG_V3,
+    UC_PPC_REG_V4,
+    UC_PPC_REG_V5,
+    UC_PPC_REG_V6,
+    UC_PPC_REG_V7,
+    UC_PPC_REG_V8,
+    UC_PPC_REG_V9,
+    UC_PPC_REG_V10,
+    UC_PPC_REG_V11,
+    UC_PPC_REG_V12,
+    UC_PPC_REG_V13,
+    UC_PPC_REG_V14,
+    UC_PPC_REG_V15,
+    UC_PPC_REG_V16,
+    UC_PPC_REG_V17,
+    UC_PPC_REG_V18,
+    UC_PPC_REG_V19,
+    UC_PPC_REG_V20,
+    UC_PPC_REG_V21,
+    UC_PPC_REG_V22,
+    UC_PPC_REG_V23,
+    UC_PPC_REG_V24,
+    UC_PPC_REG_V25,
+    UC_PPC_REG_V26,
+    UC_PPC_REG_V27,
+    UC_PPC_REG_V28,
+    UC_PPC_REG_V29,
+    UC_PPC_REG_V30,
+    UC_PPC_REG_V31,
+    UC_PPC_REG_VSCR,
+    UC_PPC_REG_VRSAVE,
+
+    /*
+     * VSX registers VS0-VS31, 128 bits in the same order. Their most
+     * significant doubleword is FPR0-FPR31; VS32-VS63 are V0-V31.
+     */
+    //> VSX registers VS0-VS31, in the same order; VS32-VS63 are V0-V31
+    UC_PPC_REG_VS0,
+    UC_PPC_REG_VS1,
+    UC_PPC_REG_VS2,
+    UC_PPC_REG_VS3,
+    UC_PPC_REG_VS4,
+    UC_PPC_REG_VS5,
+    UC_PPC_REG_VS6,
+    UC_PPC_REG_VS7,
+    UC_PPC_REG_VS8,
+    UC_PPC_REG_VS9,
+    UC_PPC_REG_VS10,
+    UC_PPC_REG_VS11,
+    UC_PPC_REG_VS12,
+    UC_PPC_REG_VS13,
+    UC_PPC_REG_VS14,
+    UC_PPC_REG_VS15,
+    UC_PPC_REG_VS16,
+    UC_PPC_REG_VS17,
+    UC_PPC_REG_VS18,
+    UC_PPC_REG_VS19,
+    UC_PPC_REG_VS20,
+    UC_PPC_REG_VS21,
+    UC_PPC_REG_VS22,
+    UC_PPC_REG_VS23,
+    UC_PPC_REG_VS24,
+    UC_PPC_REG_VS25,
+    UC_PPC_REG_VS26,
+    UC_PPC_REG_VS27,
+    UC_PPC_REG_VS28,
+    UC_PPC_REG_VS29,
+    UC_PPC_REG_VS30,
+    UC_PPC_REG_VS31,
 
     UC_PPC_REG_ENDING, // <-- mark the end of the list or registers
 } uc_ppc_reg;

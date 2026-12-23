@@ -1,3 +1,8 @@
+/*
+ * Modified by NeverD contributors, 2026-12-23: a mask holds only the low
+ * bits of the register pairs that must be even; reserved fields are
+ * ignored, as upstream does, and dquaq and drrndq check FRTp's low bit.
+ */
 #define _GEN_DFP_LONG(name, op1, op2, mask) \
 GEN_HANDLER_E(name, 0x3B, op1, op2, mask, PPC_NONE, PPC2_DFP)
 
@@ -40,46 +45,46 @@ _GEN_DFP_QUAD(name, op1, op2, 0x00210800)
 _GEN_DFP_QUAD(name, op1, op2, 0x00200800)
 
 #define GEN_DFP_T_B_Rc(name, op1, op2) \
-_GEN_DFP_LONG(name, op1, op2, 0x001F0000)
+_GEN_DFP_LONG(name, op1, op2, 0x00000000)
 
 #define GEN_DFP_Tp_Bp_Rc(name, op1, op2) \
-_GEN_DFP_QUAD(name, op1, op2, 0x003F0800)
+_GEN_DFP_QUAD(name, op1, op2, 0x00200800)
 
 #define GEN_DFP_Tp_B_Rc(name, op1, op2) \
-_GEN_DFP_QUAD(name, op1, op2, 0x003F0000)
+_GEN_DFP_QUAD(name, op1, op2, 0x00200000)
 
 #define GEN_DFP_T_Bp_Rc(name, op1, op2) \
-_GEN_DFP_QUAD(name, op1, op2, 0x001F0800)
+_GEN_DFP_QUAD(name, op1, op2, 0x00000800)
 
 #define GEN_DFP_BF_A_B(name, op1, op2) \
-_GEN_DFP_LONG(name, op1, op2, 0x00000001)
+_GEN_DFP_LONG(name, op1, op2, 0x00000000)
 
 #define GEN_DFP_BF_A_B_300(name, op1, op2)          \
-_GEN_DFP_LONG_300(name, op1, op2, 0x00400001)
+_GEN_DFP_LONG_300(name, op1, op2, 0x00000000)
 
 #define GEN_DFP_BF_Ap_Bp(name, op1, op2) \
-_GEN_DFP_QUAD(name, op1, op2, 0x00610801)
+_GEN_DFP_QUAD(name, op1, op2, 0x00010800)
 
 #define GEN_DFP_BF_A_Bp(name, op1, op2) \
-_GEN_DFP_QUAD(name, op1, op2, 0x00600801)
+_GEN_DFP_QUAD(name, op1, op2, 0x00000800)
 
 #define GEN_DFP_BF_A_Bp_300(name, op1, op2)     \
-_GEN_DFP_QUAD_300(name, op1, op2, 0x00400001)
+_GEN_DFP_QUAD_300(name, op1, op2, 0x00000800)
 
 #define GEN_DFP_BF_A_DCM(name, op1, op2) \
-_GEN_DFP_LONGx2(name, op1, op2, 0x00600001)
+_GEN_DFP_LONGx2(name, op1, op2, 0x00000000)
 
 #define GEN_DFP_BF_Ap_DCM(name, op1, op2) \
-_GEN_DFP_QUADx2(name, op1, op2, 0x00610001)
+_GEN_DFP_QUADx2(name, op1, op2, 0x00010000)
 
 #define GEN_DFP_T_A_B_RMC_Rc(name, op1, op2) \
 _GEN_DFP_LONGx4(name, op1, op2, 0x00000000)
 
 #define GEN_DFP_Tp_Ap_Bp_RMC_Rc(name, op1, op2) \
-_GEN_DFP_QUADx4(name, op1, op2, 0x02010800)
+_GEN_DFP_QUADx4(name, op1, op2, 0x00210800)
 
 #define GEN_DFP_Tp_A_Bp_RMC_Rc(name, op1, op2) \
-_GEN_DFP_QUADx4(name, op1, op2, 0x02000800)
+_GEN_DFP_QUADx4(name, op1, op2, 0x00200800)
 
 #define GEN_DFP_TE_T_B_RMC_Rc(name, op1, op2) \
 _GEN_DFP_LONGx4(name, op1, op2, 0x00000000)
@@ -88,22 +93,22 @@ _GEN_DFP_LONGx4(name, op1, op2, 0x00000000)
 _GEN_DFP_QUADx4(name, op1, op2, 0x00200800)
 
 #define GEN_DFP_R_T_B_RMC_Rc(name, op1, op2) \
-_GEN_DFP_LONGx4(name, op1, op2, 0x001E0000)
+_GEN_DFP_LONGx4(name, op1, op2, 0x00000000)
 
 #define GEN_DFP_R_Tp_Bp_RMC_Rc(name, op1, op2) \
-_GEN_DFP_QUADx4(name, op1, op2, 0x003E0800)
+_GEN_DFP_QUADx4(name, op1, op2, 0x00200800)
 
 #define GEN_DFP_SP_T_B_Rc(name, op1, op2) \
-_GEN_DFP_LONG(name, op1, op2, 0x00070000)
+_GEN_DFP_LONG(name, op1, op2, 0x00000000)
 
 #define GEN_DFP_SP_Tp_Bp_Rc(name, op1, op2) \
-_GEN_DFP_QUAD(name, op1, op2, 0x00270800)
+_GEN_DFP_QUAD(name, op1, op2, 0x00200800)
 
 #define GEN_DFP_S_T_B_Rc(name, op1, op2) \
-_GEN_DFP_LONG(name, op1, op2, 0x000F0000)
+_GEN_DFP_LONG(name, op1, op2, 0x00000000)
 
 #define GEN_DFP_S_Tp_Bp_Rc(name, op1, op2) \
-_GEN_DFP_QUAD(name, op1, op2, 0x002F0800)
+_GEN_DFP_QUAD(name, op1, op2, 0x00200800)
 
 #define GEN_DFP_T_A_SH_Rc(name, op1, op2) \
 _GEN_DFP_LONGx2(name, op1, op2, 0x00000000)

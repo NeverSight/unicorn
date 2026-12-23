@@ -1,6 +1,8 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
+/* Modified by NeverD contributors, 2026-12-23: XER through its split
+   flags; AltiVec and VSX registers. */
 
 #include "qemu/osdep.h"
 #include "hw/ppc/ppc.h"
@@ -10,6 +12,7 @@
 #include "uc_priv.h"
 #include "unicorn.h"
 #include "helper_regs.h"
+#include "exec/helper-proto.h"
 #include "cpu.h"
 
 #ifdef TARGET_PPC64
@@ -162,6 +165,23 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     } else if (regid >= UC_PPC_REG_CR0 && regid <= UC_PPC_REG_CR7) {
         CHECK_REG_TYPE(uint32_t);
         *(uint32_t *)value = env->crf[regid - UC_PPC_REG_CR0];
+    } else if (regid >= UC_PPC_REG_V0 && regid <= UC_PPC_REG_V31) {
+        /* The least significant doubleword first. */
+        ppc_avr_t *v = cpu_avr_ptr(env, regid - UC_PPC_REG_V0);
+        CHECK_REG_TYPE(uint64_t[2]);
+        ((uint64_t *)value)[0] = v->VsrD(1);
+        ((uint64_t *)value)[1] = v->VsrD(0);
+    } else if (regid >= UC_PPC_REG_VS0 && regid <= UC_PPC_REG_VS31) {
+        ppc_vsr_t *v = &env->vsr[regid - UC_PPC_REG_VS0];
+        CHECK_REG_TYPE(uint64_t[2]);
+        ((uint64_t *)value)[0] = v->VsrD(1);
+        ((uint64_t *)value)[1] = v->VsrD(0);
+    } else if (regid == UC_PPC_REG_VSCR) {
+        CHECK_REG_TYPE(uint32_t);
+        *(uint32_t *)value = helper_mfvscr(env);
+    } else if (regid == UC_PPC_REG_VRSAVE) {
+        CHECK_REG_TYPE(uint32_t);
+        *(uint32_t *)value = (uint32_t)env->spr[SPR_VRSAVE];
     } else {
         switch (regid) {
         default:
@@ -194,8 +214,9 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             *(ppcreg_t *)value = env->msr;
             break;
         case UC_PPC_REG_XER:
+            /* SO, OV and CA (and OV32 and CA32) live apart from env->xer. */
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->xer;
+            *(uint32_t *)value = cpu_read_xer(env);
             break;
         case UC_PPC_REG_FPSCR:
             CHECK_REG_TYPE(uint32_t);
@@ -224,6 +245,23 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     } else if (regid >= UC_PPC_REG_CR0 && regid <= UC_PPC_REG_CR7) {
         CHECK_REG_TYPE(uint32_t);
         env->crf[regid - UC_PPC_REG_CR0] = (*(uint32_t *)value) & 0b1111;
+    } else if (regid >= UC_PPC_REG_V0 && regid <= UC_PPC_REG_V31) {
+        ppc_avr_t *v = cpu_avr_ptr(env, regid - UC_PPC_REG_V0);
+        CHECK_REG_TYPE(uint64_t[2]);
+        v->VsrD(1) = ((const uint64_t *)value)[0];
+        v->VsrD(0) = ((const uint64_t *)value)[1];
+    } else if (regid >= UC_PPC_REG_VS0 && regid <= UC_PPC_REG_VS31) {
+        ppc_vsr_t *v = &env->vsr[regid - UC_PPC_REG_VS0];
+        CHECK_REG_TYPE(uint64_t[2]);
+        v->VsrD(1) = ((const uint64_t *)value)[0];
+        v->VsrD(0) = ((const uint64_t *)value)[1];
+    } else if (regid == UC_PPC_REG_VSCR) {
+        /* Keeps SAT apart and the NJ bit in the vector float status. */
+        CHECK_REG_TYPE(uint32_t);
+        helper_mtvscr(env, *(const uint32_t *)value);
+    } else if (regid == UC_PPC_REG_VRSAVE) {
+        CHECK_REG_TYPE(uint32_t);
+        env->spr[SPR_VRSAVE] = *(const uint32_t *)value;
     } else {
         switch (regid) {
         default:
@@ -257,7 +295,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_PPC_REG_XER:
             CHECK_REG_TYPE(uint32_t);
-            env->xer = *(uint32_t *)value;
+            cpu_write_xer(env, *(uint32_t *)value);
             break;
         case UC_PPC_REG_FPSCR:
             CHECK_REG_TYPE(uint32_t);

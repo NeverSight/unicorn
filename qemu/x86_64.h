@@ -187,6 +187,13 @@
 #define float16_muladd float16_muladd_x86_64
 #define float32_muladd float32_muladd_x86_64
 #define float64_muladd float64_muladd_x86_64
+#define float64r32_add float64r32_add_x86_64
+#define float64r32_sub float64r32_sub_x86_64
+#define float64r32_mul float64r32_mul_x86_64
+#define float64r32_div float64r32_div_x86_64
+#define float64r32_muladd float64r32_muladd_x86_64
+#define float64r32_sqrt float64r32_sqrt_x86_64
+#define cpu_interrupt_handler cpu_interrupt_handler_x86_64
 #define float16_div float16_div_x86_64
 #define float32_div float32_div_x86_64
 #define float64_div float64_div_x86_64
@@ -375,6 +382,7 @@
 #define floatx80_sub floatx80_sub_x86_64
 #define floatx80_mul floatx80_mul_x86_64
 #define floatx80_div floatx80_div_x86_64
+#define floatx80_modrem floatx80_modrem_x86_64
 #define floatx80_rem floatx80_rem_x86_64
 #define floatx80_sqrt floatx80_sqrt_x86_64
 #define floatx80_eq floatx80_eq_x86_64
@@ -839,8 +847,6 @@
 #define cpu_stw_mmuidx_ra cpu_stw_mmuidx_ra_x86_64
 #define cpu_stl_mmuidx_ra cpu_stl_mmuidx_ra_x86_64
 #define cpu_stq_mmuidx_ra cpu_stq_mmuidx_ra_x86_64
-#define cpu_ld_flagged_mmuidx_ra cpu_ld_flagged_mmuidx_ra_x86_64
-#define cpu_st_flagged_mmuidx_ra cpu_st_flagged_mmuidx_ra_x86_64
 #define cpu_ld_flagged_mmuidx_ra cpu_ld_flagged_mmuidx_ra_x86_64
 #define cpu_st_flagged_mmuidx_ra cpu_st_flagged_mmuidx_ra_x86_64
 #define cpu_stb_data_ra cpu_stb_data_ra_x86_64
@@ -1896,4 +1902,6 @@
 #define restore_state_to_opc restore_state_to_opc_x86_64
 #define x86_cpu_xsave_all_areas x86_cpu_xsave_all_areas_x86_64
 #define x86_cpu_xrstor_all_areas x86_cpu_xrstor_all_areas_x86_64
+#define cpu_ld_flagged_mmuidx_ra cpu_ld_flagged_mmuidx_ra_x86_64
+#define cpu_st_flagged_mmuidx_ra cpu_st_flagged_mmuidx_ra_x86_64
 #endif

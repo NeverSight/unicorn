@@ -15,6 +15,10 @@
  *
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+ * Modified by NeverD contributors, 2026-12-23: a result clears doubleword 1
+ * of each VSR holding it; cdtbcd and cbcdtd; denbcd of an invalid operand
+ * gives the default NaN.
+ *
  */
 
 #include "qemu/osdep.h"
@@ -40,15 +44,19 @@ static void get_dfp128(ppc_vsr_t *dst, ppc_fprp_t *dfp)
     dst->VsrD(1) = dfp[1].VsrD(0);
 }
 
+/* A result clears doubleword 1 of each VSR holding it, as an FPR write does. */
 static void set_dfp64(ppc_fprp_t *dfp, ppc_vsr_t *src)
 {
     dfp->VsrD(0) = src->VsrD(1);
+    dfp->VsrD(1) = 0;
 }
 
 static void set_dfp128(ppc_fprp_t *dfp, ppc_vsr_t *src)
 {
     dfp[0].VsrD(0) = src->VsrD(0);
+    dfp[0].VsrD(1) = 0;
     dfp[1].VsrD(0) = src->VsrD(1);
+    dfp[1].VsrD(1) = 0;
 }
 
 struct PPC_DFP {
@@ -1080,6 +1088,27 @@ static inline uint8_t dfp_get_bcd_digit_128(ppc_vsr_t *t, unsigned n)
     return t->VsrD((n & 0x10) ? 0 : 1) >> ((n << 2) & 63) & 15;
 }
 
+/*
+ * An invalid BCD operand sets VXCVI and, with VE clear, gives the
+ * default quiet NaN, as upstream QEMU does.
+ */
+static inline void dfp_invalid_op_vxcvi_64(struct PPC_DFP *dfp)
+{
+    dfp_set_FPSCR_flag(dfp, FP_VX | FP_VXCVI, FPSCR_VE);
+    if ((dfp->env->fpscr & FP_VE) == 0) {
+        dfp->vt.VsrD(1) = 0x7c00000000000000ULL; /* QNaN */
+    }
+}
+
+static inline void dfp_invalid_op_vxcvi_128(struct PPC_DFP *dfp)
+{
+    dfp_set_FPSCR_flag(dfp, FP_VX | FP_VXCVI, FPSCR_VE);
+    if ((dfp->env->fpscr & FP_VE) == 0) {
+        dfp->vt.VsrD(0) = 0x7c00000000000000ULL; /* QNaN */
+        dfp->vt.VsrD(1) = 0;
+    }
+}
+
 #define DFP_HELPER_ENBCD(op, size)                                           \
 void helper_##op(CPUPPCState *env, ppc_fprp_t *t, ppc_fprp_t *b,             \
                  uint32_t s)                                                 \
@@ -1106,7 +1135,8 @@ void helper_##op(CPUPPCState *env, ppc_fprp_t *t, ppc_fprp_t *b,             \
             sgn = 0;                                                         \
             break;                                                           \
         default:                                                             \
-            dfp_set_FPSCR_flag(&dfp, FP_VX | FP_VXCVI, FPSCR_VE);            \
+            dfp_invalid_op_vxcvi_##size(&dfp);                               \
+            set_dfp##size(t, &dfp.vt);                                       \
             return;                                                          \
         }                                                                    \
         }                                                                    \
@@ -1116,7 +1146,8 @@ void helper_##op(CPUPPCState *env, ppc_fprp_t *t, ppc_fprp_t *b,             \
         digits[(size) / 4 - n] = dfp_get_bcd_digit_##size(&dfp.vb,           \
                                                           offset++);         \
         if (digits[(size) / 4 - n] > 10) {                                   \
-            dfp_set_FPSCR_flag(&dfp, FP_VX | FP_VXCVI, FPSCR_VE);            \
+            dfp_invalid_op_vxcvi_##size(&dfp);                               \
+            set_dfp##size(t, &dfp.vt);                                       \
             return;                                                          \
         } else {                                                             \
             nonzero |= (digits[(size) / 4 - n] > 0);                         \
@@ -1329,3 +1360,72 @@ DFP_HELPER_SHIFT(dscli, 64, 1)
 DFP_HELPER_SHIFT(dscliq, 128, 1)
 DFP_HELPER_SHIFT(dscri, 64, 0)
 DFP_HELPER_SHIFT(dscriq, 128, 0)
+
+/*
+ * cdtbcd and cbcdtd, the ISA 2.06 BCD assists: each word converts between
+ * two declets of densely packed decimal and six BCD digits. Ported from
+ * upstream QEMU.
+ */
+target_ulong helper_cdtbcd(target_ulong s)
+{
+    uint64_t res = 0;
+    uint32_t dec32, declets;
+    uint8_t bcd[6];
+    int i, w, sh;
+    decNumber a;
+
+    for (w = 1; w >= 0; w--) {
+        res <<= 32;
+        declets = extract64(s, 32 * w, 20);
+        if (declets) {
+            /* decimal32 with zero exponent and word "w" declets */
+            dec32 = (0x225ULL << 20) | declets;
+            decimal32ToNumber((decimal32 *)&dec32, &a);
+            decNumberGetBCD(&a, bcd);
+            for (i = 0; i < a.digits; i++) {
+                sh = 4 * (a.digits - 1 - i);
+                res |= (uint64_t)bcd[i] << sh;
+            }
+        }
+    }
+
+    return res;
+}
+
+target_ulong helper_cbcdtd(target_ulong s)
+{
+    uint64_t res = 0;
+    uint32_t dec32;
+    uint8_t bcd[6];
+    int w, i, offs;
+    decNumber a;
+    decContext context;
+
+    decContextDefault(&context, DEC_INIT_DECIMAL32);
+
+    for (w = 1; w >= 0; w--) {
+        res <<= 32;
+        decNumberZero(&a);
+        /* Extract each BCD field of word "w" */
+        for (i = 5; i >= 0; i--) {
+            offs = 4 * (5 - i) + 32 * w;
+            bcd[i] = extract64(s, offs, 4);
+            if (bcd[i] > 9) {
+                /*
+                 * A field above 9 gives an undefined result; an and with 9
+                 * matches the hardware, as upstream QEMU found.
+                 */
+                bcd[i] &= 9;
+            }
+        }
+
+        /* Create a decNumber with the BCD values and convert to decimal32 */
+        decNumberSetBCD(&a, bcd, 6);
+        decimal32FromNumber((decimal32 *)&dec32, &a, &context);
+
+        /* Extract the two declets from the decimal32 value */
+        res |= dec32 & 0xfffff;
+    }
+
+    return res;
+}

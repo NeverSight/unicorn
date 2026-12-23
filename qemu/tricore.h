@@ -187,6 +187,13 @@
 #define float16_muladd float16_muladd_tricore
 #define float32_muladd float32_muladd_tricore
 #define float64_muladd float64_muladd_tricore
+#define float64r32_add float64r32_add_tricore
+#define float64r32_sub float64r32_sub_tricore
+#define float64r32_mul float64r32_mul_tricore
+#define float64r32_div float64r32_div_tricore
+#define float64r32_muladd float64r32_muladd_tricore
+#define float64r32_sqrt float64r32_sqrt_tricore
+#define cpu_interrupt_handler cpu_interrupt_handler_tricore
 #define float16_div float16_div_tricore
 #define float32_div float32_div_tricore
 #define float64_div float64_div_tricore

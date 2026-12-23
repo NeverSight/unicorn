@@ -15,6 +15,11 @@
  *
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+ *
+ * Modified by NeverD contributors, 2026-12-23: divde and divdeu set OV
+ * exactly when the quotient does not fit; OV32 follows OV; VSCR[NJ] also
+ * flushes denormal operands; vmsumudm; the word rotate-and-mask forms take
+ * five-bit fields.
  */
 
 #include "qemu/osdep.h"
@@ -30,12 +35,13 @@
 /*****************************************************************************/
 /* Fixed point operations helpers */
 
+/* ISA 3.0 sets OV32 with OV; earlier processors do not read OV32. */
 static inline void helper_update_ov_legacy(CPUPPCState *env, int ov)
 {
     if (unlikely(ov)) {
-        env->so = env->ov = 1;
+        env->so = env->ov = env->ov32 = 1;
     } else {
-        env->ov = 0;
+        env->ov = env->ov32 = 0;
     }
 }
 
@@ -101,15 +107,36 @@ target_ulong helper_divwe(CPUPPCState *env, target_ulong ra, target_ulong rb,
 
 #if defined(TARGET_PPC64)
 
+/*
+ * The quotient of HI * 2^64 by D, for HI < D: it fits in 64 bits. A
+ * shift-and-subtract loop, portable to hosts without 128-bit integers.
+ */
+static uint64_t div_hi64(uint64_t hi, uint64_t d)
+{
+    uint64_t q = 0;
+    int i;
+
+    for (i = 0; i < 64; i++) {
+        uint64_t carry = hi >> 63;
+
+        hi <<= 1;
+        q <<= 1;
+        if (carry || hi >= d) {
+            hi -= d;
+            q |= 1;
+        }
+    }
+    return q;
+}
+
 uint64_t helper_divdeu(CPUPPCState *env, uint64_t ra, uint64_t rb, uint32_t oe)
 {
     uint64_t rt = 0;
-    int overflow = 0;
+    /* The quotient of RA * 2^64 by RB fits in 64 bits when RA < RB. */
+    int overflow = rb == 0 || ra >= rb;
 
-    overflow = divu128(&rt, &ra, rb);
-
-    if (unlikely(overflow)) {
-        rt = 0; /* Undefined */
+    if (!overflow) {
+        rt = div_hi64(ra, rb);
     }
 
     if (oe) {
@@ -124,10 +151,23 @@ uint64_t helper_divde(CPUPPCState *env, uint64_t rau, uint64_t rbu, uint32_t oe)
     int64_t rt = 0;
     int64_t ra = (int64_t)rau;
     int64_t rb = (int64_t)rbu;
-    int overflow = divs128(&rt, &ra, rb);
+    bool neg = (ra < 0) != (rb < 0);
+    uint64_t ma = ra < 0 ? -(uint64_t)ra : (uint64_t)ra;
+    uint64_t mb = rb < 0 ? -(uint64_t)rb : (uint64_t)rb;
+    int overflow = rb == 0 || ma >= mb;
 
-    if (unlikely(overflow)) {
-        rt = 0; /* Undefined */
+    /*
+     * The quotient of RA * 2^64 by RB must be representable in 64 signed
+     * bits: at most 2^63 - 1, or 2^63 when negative.
+     */
+    if (!overflow) {
+        uint64_t mq = div_hi64(ma, mb);
+
+        if (mq > (uint64_t)INT64_MAX + neg) {
+            overflow = 1;
+        } else {
+            rt = neg ? -(int64_t)(mq - 1) - 1 : (int64_t)mq;
+        }
     }
 
     if (oe) {
@@ -458,7 +498,9 @@ void helper_mtvscr(CPUPPCState *env, uint32_t vscr)
     /* Which bit we set is completely arbitrary, but clear the rest.  */
     env->vscr_sat.u64[0] = vscr & (1u << VSCR_SAT);
     env->vscr_sat.u64[1] = 0;
+    /* Non-Java mode treats denormal operands as zero and flushes results. */
     set_flush_to_zero((vscr >> VSCR_NJ) & 1, &env->vec_status);
+    set_flush_inputs_to_zero((vscr >> VSCR_NJ) & 1, &env->vec_status);
 }
 
 uint32_t helper_mfvscr(CPUPPCState *env)
@@ -916,6 +958,20 @@ void helper_vmhraddshs(CPUPPCState *env, ppc_avr_t *r, ppc_avr_t *a,
     if (sat) {
         set_vscr_sat(env);
     }
+}
+
+/* vmsumudm: the two doubleword products and VRC, as one 128-bit sum. */
+void helper_vmsumudm(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b, ppc_avr_t *c)
+{
+    Int128 sum = int128_make128(c->VsrD(1), c->VsrD(0));
+    uint64_t lo, hi;
+
+    mulu64(&lo, &hi, a->VsrD(0), b->VsrD(0));
+    sum = int128_add(sum, int128_make128(lo, hi));
+    mulu64(&lo, &hi, a->VsrD(1), b->VsrD(1));
+    sum = int128_add(sum, int128_make128(lo, hi));
+    r->VsrD(0) = int128_gethi(sum);
+    r->VsrD(1) = int128_getlo(sum);
 }
 
 void helper_vmladduhm(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b, ppc_avr_t *c)
@@ -1378,9 +1434,10 @@ void helper_##name(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b)          \
         uint##size##_t src3 = r->element[i];                          \
         uint##size##_t begin, end, shift, mask, rot_val;              \
                                                                       \
-        shift = extract##size(src2, 0, 6);                            \
-        end   = extract##size(src2, 8, 6);                            \
-        begin = extract##size(src2, 16, 6);                           \
+        /* five-bit fields in a word element, six in a doubleword */  \
+        shift = extract##size(src2, 0, (size) == 32 ? 5 : 6);         \
+        end   = extract##size(src2, 8, (size) == 32 ? 5 : 6);         \
+        begin = extract##size(src2, 16, (size) == 32 ? 5 : 6);        \
         rot_val = rol##size(src1, shift);                             \
         mask = mask_u##size(begin, end);                              \
         if (insert) {                                                 \

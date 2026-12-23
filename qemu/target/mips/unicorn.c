@@ -1,6 +1,8 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
+/* Modified by NeverD contributors, 2026-12-23: the DSP accumulators and
+   DSPControl fields. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -66,6 +68,59 @@ static void reg_reset(struct uc_struct *uc)
     env->active_tc.PC = 0;
 }
 
+/* The DSPControl fields the register API names, as the DSP helpers lay
+ * them out: their position and width. */
+static bool dsp_control_field(unsigned int regid, unsigned *shift,
+                              unsigned *width)
+{
+    switch (regid) {
+    case UC_MIPS_REG_DSPPOS:
+        *shift = 0;
+#ifdef TARGET_MIPS64
+        *width = 7;
+#else
+        *width = 6;
+#endif
+        return true;
+    case UC_MIPS_REG_DSPSCOUNT:
+        *shift = 7;
+        *width = 6;
+        return true;
+    case UC_MIPS_REG_DSPCARRY:
+        *shift = 13;
+        *width = 1;
+        return true;
+    case UC_MIPS_REG_DSPEFI:
+        *shift = 14;
+        *width = 1;
+        return true;
+    case UC_MIPS_REG_DSPOUTFLAG:
+        *shift = 16;
+        *width = 8;
+        return true;
+    case UC_MIPS_REG_DSPOUTFLAG16_19:
+        *shift = 16;
+        *width = 4;
+        return true;
+    case UC_MIPS_REG_DSPOUTFLAG20:
+    case UC_MIPS_REG_DSPOUTFLAG21:
+    case UC_MIPS_REG_DSPOUTFLAG22:
+    case UC_MIPS_REG_DSPOUTFLAG23:
+        *shift = 20 + (regid - UC_MIPS_REG_DSPOUTFLAG20);
+        *width = 1;
+        return true;
+    case UC_MIPS_REG_DSPCCOND:
+        *shift = 24;
+#ifdef TARGET_MIPS64
+        *width = 8;
+#else
+        *width = 4;
+#endif
+        return true;
+    }
+    return false;
+}
+
 DEFAULT_VISIBILITY
 uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
                 size_t *size)
@@ -88,6 +143,35 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             CHECK_REG_TYPE(mipsreg_t);
             *(mipsreg_t *)value = env->active_tc.LO[0];
             break;
+        case UC_MIPS_REG_AC0:
+        case UC_MIPS_REG_AC1:
+        case UC_MIPS_REG_AC2:
+        case UC_MIPS_REG_AC3: {
+            /* A DSP accumulator: its LO, then its HI. */
+            int n = regid - UC_MIPS_REG_AC0;
+            CHECK_REG_TYPE(mipsreg_t[2]);
+            ((mipsreg_t *)value)[0] = env->active_tc.LO[n];
+            ((mipsreg_t *)value)[1] = env->active_tc.HI[n];
+            break;
+        }
+        case UC_MIPS_REG_DSPCCOND:
+        case UC_MIPS_REG_DSPCARRY:
+        case UC_MIPS_REG_DSPEFI:
+        case UC_MIPS_REG_DSPOUTFLAG:
+        case UC_MIPS_REG_DSPOUTFLAG16_19:
+        case UC_MIPS_REG_DSPOUTFLAG20:
+        case UC_MIPS_REG_DSPOUTFLAG21:
+        case UC_MIPS_REG_DSPOUTFLAG22:
+        case UC_MIPS_REG_DSPOUTFLAG23:
+        case UC_MIPS_REG_DSPPOS:
+        case UC_MIPS_REG_DSPSCOUNT: {
+            unsigned shift, width;
+            dsp_control_field(regid, &shift, &width);
+            CHECK_REG_TYPE(uint32_t);
+            *(uint32_t *)value =
+                (env->active_tc.DSPControl >> shift) & ((1u << width) - 1);
+            break;
+        }
         case UC_MIPS_REG_PC:
             CHECK_REG_TYPE(mipsreg_t);
             *(mipsreg_t *)value = env->active_tc.PC;
@@ -176,6 +260,38 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             CHECK_REG_TYPE(mipsreg_t);
             env->active_tc.LO[0] = *(mipsreg_t *)value;
             break;
+        case UC_MIPS_REG_AC0:
+        case UC_MIPS_REG_AC1:
+        case UC_MIPS_REG_AC2:
+        case UC_MIPS_REG_AC3: {
+            int n = regid - UC_MIPS_REG_AC0;
+            CHECK_REG_TYPE(mipsreg_t[2]);
+            env->active_tc.LO[n] = ((const mipsreg_t *)value)[0];
+            env->active_tc.HI[n] = ((const mipsreg_t *)value)[1];
+            break;
+        }
+        case UC_MIPS_REG_DSPCCOND:
+        case UC_MIPS_REG_DSPCARRY:
+        case UC_MIPS_REG_DSPEFI:
+        case UC_MIPS_REG_DSPOUTFLAG:
+        case UC_MIPS_REG_DSPOUTFLAG16_19:
+        case UC_MIPS_REG_DSPOUTFLAG20:
+        case UC_MIPS_REG_DSPOUTFLAG21:
+        case UC_MIPS_REG_DSPOUTFLAG22:
+        case UC_MIPS_REG_DSPOUTFLAG23:
+        case UC_MIPS_REG_DSPPOS:
+        case UC_MIPS_REG_DSPSCOUNT: {
+            unsigned shift, width;
+            target_ulong mask;
+            dsp_control_field(regid, &shift, &width);
+            CHECK_REG_TYPE(uint32_t);
+            /* Bits beyond the field are dropped, as WRDSP drops them. */
+            mask = (target_ulong)((1u << width) - 1) << shift;
+            env->active_tc.DSPControl =
+                (env->active_tc.DSPControl & ~mask) |
+                (((target_ulong)*(const uint32_t *)value << shift) & mask);
+            break;
+        }
         case UC_MIPS_REG_PC:
             CHECK_REG_TYPE(mipsreg_t);
             env->active_tc.PC = *(mipsreg_t *)value & ~1ULL;

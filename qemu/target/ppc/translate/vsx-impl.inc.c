@@ -1,4 +1,7 @@
 /***                           VSX extension                               ***/
+/* Modified by NeverD contributors, 2026-12-23: scalar results clear
+   doubleword 1 of their VSR; xs{max,min}{c,j}dp take XX3 register numbers;
+   vector compares leave FI alone; lxvwsx. */
 
 static inline void get_cpu_vsrh(TCGContext *tcg_ctx, TCGv_i64 dst, int n)
 {
@@ -99,6 +102,34 @@ static void gen_lxvdsx(DisasContext *ctx)
     tcg_temp_free(tcg_ctx, EA);
     tcg_temp_free_i64(tcg_ctx, t0);
     tcg_temp_free_i64(tcg_ctx, t1);
+}
+
+/* lxvwsx: load a word and splat it to all four words (ISA 3.0) */
+static void gen_lxvwsx(DisasContext *ctx)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv EA;
+    TCGv_i64 t0;
+
+    if (xT(ctx->opcode) < 32) {
+        if (unlikely(!ctx->vsx_enabled)) {
+            gen_exception(ctx, POWERPC_EXCP_VSXU);
+            return;
+        }
+    } else if (unlikely(!ctx->altivec_enabled)) {
+        gen_exception(ctx, POWERPC_EXCP_VPU);
+        return;
+    }
+    t0 = tcg_temp_new_i64(tcg_ctx);
+    gen_set_access_type(ctx, ACCESS_INT);
+    EA = tcg_temp_new(tcg_ctx);
+    gen_addr_reg_index(ctx, EA);
+    gen_qemu_ld32u_i64(ctx, t0, EA);
+    tcg_gen_deposit_i64(tcg_ctx, t0, t0, t0, 32, 32);
+    set_cpu_vsrh(tcg_ctx, xT(ctx->opcode), t0);
+    set_cpu_vsrl(tcg_ctx, xT(ctx->opcode), t0);
+    tcg_temp_free(tcg_ctx, EA);
+    tcg_temp_free_i64(tcg_ctx, t0);
 }
 
 static void gen_lxvw4x(DisasContext *ctx)
@@ -403,7 +434,8 @@ static void gen_##name(DisasContext *ctx)                         \
     gen_addr_imm_index(ctx, EA, 0x03);                            \
     gen_qemu_##operation(ctx, xth, EA);                           \
     set_cpu_vsrh(tcg_ctx, rD(ctx->opcode) + 32, xth);                      \
-    /* NOTE: cpu_vsrl is undefined */                             \
+    tcg_gen_movi_i64(tcg_ctx, xth, 0);                            \
+    set_cpu_vsrl(tcg_ctx, rD(ctx->opcode) + 32, xth);             \
     tcg_temp_free(tcg_ctx, EA);                                            \
     tcg_temp_free_i64(tcg_ctx, xth);                                       \
 }
@@ -870,6 +902,11 @@ static void glue(gen_, name)(DisasContext *ctx)                   \
             }                                                     \
         }                                                         \
         set_cpu_vsrh(tcg_ctx, xT(ctx->opcode), xb);                        \
+        {                                                         \
+            TCGv_i64 zero = tcg_const_i64(tcg_ctx, 0);            \
+            set_cpu_vsrl(tcg_ctx, xT(ctx->opcode), zero);         \
+            tcg_temp_free_i64(tcg_ctx, zero);                     \
+        }                                                         \
         tcg_temp_free_i64(tcg_ctx, xb);                                    \
         tcg_temp_free_i64(tcg_ctx, sgm);                                   \
     }
@@ -1015,7 +1052,7 @@ static void gen_##name(DisasContext *ctx)                                     \
         gen_helper_##name(tcg_ctx, ignored, tcg_ctx->cpu_env, xt, xa, xb);                      \
         tcg_temp_free_i32(tcg_ctx, ignored);                                           \
     }                                                                         \
-    gen_helper_float_check_status(tcg_ctx, tcg_ctx->cpu_env);                                   \
+    gen_helper_float_check_status_nofi(tcg_ctx, tcg_ctx->cpu_env);                              \
     tcg_temp_free_ptr(tcg_ctx, xt);                                                    \
     tcg_temp_free_ptr(tcg_ctx, xa);                                                    \
     tcg_temp_free_ptr(tcg_ctx, xb);                                                    \
@@ -1206,6 +1243,8 @@ static void gen_##name(DisasContext *ctx)                     \
     get_cpu_vsrh(tcg_ctx, t0, xB(ctx->opcode));                        \
     gen_helper_##name(tcg_ctx, t1, tcg_ctx->cpu_env, t0);                       \
     set_cpu_vsrh(tcg_ctx, xT(ctx->opcode), t1);                        \
+    tcg_gen_movi_i64(tcg_ctx, t0, 0);                                  \
+    set_cpu_vsrl(tcg_ctx, xT(ctx->opcode), t0);                        \
     tcg_temp_free_i64(tcg_ctx, t0);                                    \
     tcg_temp_free_i64(tcg_ctx, t1);                                    \
 }
@@ -1225,7 +1264,6 @@ GEN_VSX_HELPER_X1(xstsqrtdp, 0x14, 0x06, 0, PPC2_VSX)
 GEN_VSX_HELPER_X3(xscmpeqdp, 0x0C, 0x00, 0, PPC2_ISA300)
 GEN_VSX_HELPER_X3(xscmpgtdp, 0x0C, 0x01, 0, PPC2_ISA300)
 GEN_VSX_HELPER_X3(xscmpgedp, 0x0C, 0x02, 0, PPC2_ISA300)
-GEN_VSX_HELPER_X3(xscmpnedp, 0x0C, 0x03, 0, PPC2_ISA300)
 GEN_VSX_HELPER_X2_AB(xscmpexpdp, 0x0C, 0x07, 0, PPC2_ISA300)
 GEN_VSX_HELPER_R2_AB(xscmpexpqp, 0x04, 0x05, 0, PPC2_ISA300)
 GEN_VSX_HELPER_X2_AB(xscmpodp, 0x0C, 0x05, 0, PPC2_VSX)
@@ -1234,10 +1272,10 @@ GEN_VSX_HELPER_R2_AB(xscmpoqp, 0x04, 0x04, 0, PPC2_VSX)
 GEN_VSX_HELPER_R2_AB(xscmpuqp, 0x04, 0x14, 0, PPC2_VSX)
 GEN_VSX_HELPER_X3(xsmaxdp, 0x00, 0x14, 0, PPC2_VSX)
 GEN_VSX_HELPER_X3(xsmindp, 0x00, 0x15, 0, PPC2_VSX)
-GEN_VSX_HELPER_R3(xsmaxcdp, 0x00, 0x10, 0, PPC2_ISA300)
-GEN_VSX_HELPER_R3(xsmincdp, 0x00, 0x11, 0, PPC2_ISA300)
-GEN_VSX_HELPER_R3(xsmaxjdp, 0x00, 0x12, 0, PPC2_ISA300)
-GEN_VSX_HELPER_R3(xsminjdp, 0x00, 0x12, 0, PPC2_ISA300)
+GEN_VSX_HELPER_X3(xsmaxcdp, 0x00, 0x10, 0, PPC2_ISA300)
+GEN_VSX_HELPER_X3(xsmincdp, 0x00, 0x11, 0, PPC2_ISA300)
+GEN_VSX_HELPER_X3(xsmaxjdp, 0x00, 0x12, 0, PPC2_ISA300)
+GEN_VSX_HELPER_X3(xsminjdp, 0x00, 0x12, 0, PPC2_ISA300)
 GEN_VSX_HELPER_X2(xscvdphp, 0x16, 0x15, 0x11, PPC2_ISA300)
 GEN_VSX_HELPER_X2(xscvdpsp, 0x12, 0x10, 0, PPC2_VSX)
 GEN_VSX_HELPER_R2(xscvdpqp, 0x04, 0x1A, 0x16, PPC2_ISA300)
@@ -1792,6 +1830,8 @@ static void gen_xsiexpdp(DisasContext *ctx)
     tcg_gen_shli_i64(tcg_ctx, t0, t0, 52);
     tcg_gen_or_i64(tcg_ctx, xth, xth, t0);
     set_cpu_vsrh(tcg_ctx, xT(ctx->opcode), xth);
+    tcg_gen_movi_i64(tcg_ctx, xth, 0);
+    set_cpu_vsrl(tcg_ctx, xT(ctx->opcode), xth);
     /* dword[1] is undefined */
     tcg_temp_free_i64(tcg_ctx, t0);
     tcg_temp_free_i64(tcg_ctx, xth);

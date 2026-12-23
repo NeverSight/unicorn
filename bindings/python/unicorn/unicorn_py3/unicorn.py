@@ -1,6 +1,8 @@
 """New and improved Unicorn Python bindings by elicn
 based on Nguyen Anh Quynnh's work
 """
+# Modified by NeverD contributors, 2026-12-23: a PowerPC subclass for the
+# vector registers.
 
 from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable, Dict, Generic, Iterable, Iterator, Optional, Sequence, Tuple, Type, TypeVar, Union
@@ -668,7 +670,7 @@ class Uc(RegStateManager):
             uc.UC_ARCH_ARM64   : __uc_subclass('arm64', 'UcAArch64'),
             uc.UC_ARCH_MIPS    : __uc_generic,
             uc.UC_ARCH_X86     : __uc_subclass('intel', 'UcIntel'),
-            uc.UC_ARCH_PPC     : __uc_generic,
+            uc.UC_ARCH_PPC     : __uc_subclass('ppc', 'UcPPC'),
             uc.UC_ARCH_SPARC   : __uc_generic,
             uc.UC_ARCH_M68K    : __uc_generic,
             uc.UC_ARCH_RISCV   : __uc_generic,
