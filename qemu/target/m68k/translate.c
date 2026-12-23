@@ -22,7 +22,8 @@
    operands too wide for a data register.
    Modified by NeverD contributors, 2026-12-23: the MOVE from SR
    privilege; TRAPcc, TPF, TRAPV and RTR; CMP2, the PC after a CHK2 trap,
-   and CMP2 and CHK2 operands that are not control addresses. */
+   and CMP2 and CHK2 operands that are not control addresses; stores to
+   PC-relative and immediate operands, and TAS of an address register. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -949,10 +950,20 @@ static TCGv gen_ea_mode(CPUM68KState *env, DisasContext *s, int mode, int reg0,
         switch (reg0) {
         case 0: /* Absolute short.  */
         case 1: /* Absolute long.  */
+            goto do_indirect;
         case 2: /* pc displacement  */
         case 3: /* pc index+displacement.  */
+            /* Not alterable: no store, nor a load that keeps its address
+               for a store (addrp), before anything is read. */
+            if (what == EA_STORE || addrp) {
+                return tcg_ctx->NULL_QREG;
+            }
             goto do_indirect;
         case 4: /* Immediate.  */
+            /* Nor is an immediate. */
+            if (what == EA_STORE || addrp) {
+                return tcg_ctx->NULL_QREG;
+            }
             /* Sign extend values for consistency.  */
             switch (opsize) {
             case OS_BYTE:
@@ -1229,8 +1240,12 @@ static int gen_ea_mode_fp(CPUM68KState *env, DisasContext *s, int mode,
         switch (reg0) {
         case 0: /* Absolute short.  */
         case 1: /* Absolute long.  */
+            goto do_indirect;
         case 2: /* pc displacement  */
         case 3: /* pc index+displacement.  */
+            if (what == EA_STORE) {
+                return -1; /* not alterable */
+            }
             goto do_indirect;
         case 4: /* Immediate.  */
             if (what == EA_STORE) {
@@ -2907,6 +2922,11 @@ DISAS_INSN(tas)
     TCGv src1;
     TCGv addr;
 
+    /* Data alterable operands only: not an address register */
+    if (extract32(insn, 3, 3) == 1) {
+        gen_addr_fault(s);
+        return;
+    }
     dest = tcg_temp_new(tcg_ctx);
     SRC_EA(env, src1, OS_BYTE, 1, &addr);
     gen_logic_cc(s, src1, OS_BYTE);

@@ -200,7 +200,80 @@ static void test_m68k_cmp2_chk2(void)
     }
 }
 
+static int code_reads;
+
+static void on_code_read(uc_engine *uc, uc_mem_type type, uint64_t address,
+                         int size, int64_t value, void *user_data)
+{
+    code_reads++;
+}
+
+/* PC-relative and immediate operands are not alterable, nor is an address
+ * register for TAS. Stores through them ran, writing the code; an immediate
+ * destination was skipped as if stored; TAS An set bit 7 of An. They now
+ * raise the address error before any operand is read. */
+static void test_m68k_unalterable_operands(void)
+{
+    static const struct {
+        int model;
+        uint16_t words[3];
+        size_t n;
+    } cases[] = {
+        {UC_CPU_M68K_M68040, {0x25c0, 0x0010}, 2},          /* move.l %d0, (16,%pc) */
+        {UC_CPU_M68K_M68040, {0x27c0, 0x0810}, 2},          /* move.l %d0, (16,%pc,%d0.l) */
+        {UC_CPU_M68K_M68040, {0xd1ba, 0x0010}, 2},          /* add.l %d0, (16,%pc) */
+        {UC_CPU_M68K_M68040, {0x4aba, 0x0010}, 2},          /* tst.l (16,%pc) is valid */
+        {UC_CPU_M68K_M68040, {0x46ba, 0x0010}, 2},          /* not.l (16,%pc) */
+        {UC_CPU_M68K_M68040, {0x4ac8}, 1},                  /* tas %a0 */
+        {UC_CPU_M68K_M68040, {0x4afa, 0x0010}, 2},          /* tas (16,%pc) */
+        {UC_CPU_M68K_M68000, {0x57fc, 0x1234}, 2},          /* seq #imm */
+        {UC_CPU_M68K_M68040, {0xf23a, 0x6000, 0x0010}, 3},  /* fmove.l %fp0, (16,%pc) */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uc_hook intr, reads;
+        uint8_t code[8], after[8];
+        uint32_t sr = 0, sp = (uint32_t)stack_top, a0 = 0x1234, pc = 0;
+        bool valid = cases[i].words[0] == 0x4aba;
+
+        for (size_t k = 0; k < cases[i].n; k++) {
+            code[2 * k] = cases[i].words[k] >> 8;
+            code[2 * k + 1] = cases[i].words[k] & 0xff;
+        }
+        OK(uc_open(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, &uc));
+        OK(uc_ctl_set_cpu_model(uc, cases[i].model));
+        OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x20000, 0x2000, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, code_start, code, 2 * cases[i].n));
+        OK(uc_reg_write(uc, UC_M68K_REG_SR, &sr));
+        OK(uc_reg_write(uc, UC_M68K_REG_A7, &sp));
+        OK(uc_reg_write(uc, UC_M68K_REG_A0, &a0));
+        OK(uc_hook_add(uc, &intr, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
+        OK(uc_hook_add(uc, &reads, UC_HOOK_MEM_READ, on_code_read, NULL,
+                       code_start, code_start + 0xfff));
+        last_intno = -1;
+        code_reads = 0;
+        OK(uc_emu_start(uc, code_start, code_start + 2 * cases[i].n, 0, 0));
+        OK(uc_mem_read(uc, code_start, after, 2 * cases[i].n));
+        OK(uc_reg_read(uc, UC_M68K_REG_PC, &pc));
+        OK(uc_reg_read(uc, UC_M68K_REG_A0, &a0));
+        if (valid) {
+            TEST_CHECK(last_intno == -1 && code_reads == 1);
+        } else {
+            TEST_CHECK(last_intno == 3);
+            TEST_MSG("case %u: intno %d", (unsigned)i, last_intno);
+            TEST_CHECK(pc == code_start && code_reads == 0 && a0 == 0x1234);
+            TEST_MSG("case %u: pc %x, %d reads, a0 %x", (unsigned)i, pc,
+                     code_reads, a0);
+            TEST_CHECK(memcmp(code, after, 2 * cases[i].n) == 0);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_m68k_move_from_sr_privilege", test_m68k_move_from_sr_privilege},
+             {"test_m68k_unalterable_operands", test_m68k_unalterable_operands},
              {"test_m68k_cmp2_chk2", test_m68k_cmp2_chk2},
              {"test_m68k_trapcc", test_m68k_trapcc},
              {"test_m68k_rtr", test_m68k_rtr},
