@@ -16,6 +16,10 @@
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+/* Modified by NeverD contributors, 2026-12-23: FMIN and FMAX follow IEEE
+   754-2019 minimumNumber and maximumNumber from version 2.2 of the F
+   extension. */
+
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "qemu/host-utils.h"
@@ -201,20 +205,58 @@ uint64_t helper_fdiv_s(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
     return nanbox_s(float32_div(frs1, frs2, &env->fp_status));
 }
 
+/*
+ * From version 2.2 of the F extension, which this port ties to privileged
+ * version 1.11 as upstream QEMU does, FMIN and FMAX are IEEE 754-2019
+ * minimumNumber and maximumNumber: they return the number when the other
+ * operand is any NaN, a signaling one included, which raises invalid.
+ * IEEE 754-2008 minNum and maxNum, before that, give NaN for a signaling
+ * NaN. With a signaling operand quieted, minNum and maxNum select alike.
+ */
+static float32 fminmax_s(CPURISCVState *env, float32 a, float32 b, bool max)
+{
+    float_status *s = &env->fp_status;
+
+    if (env->priv_ver >= PRIV_VERSION_1_11_0 &&
+        (float32_is_signaling_nan(a, s) || float32_is_signaling_nan(b, s))) {
+        float_raise(float_flag_invalid, s);
+        if (float32_is_signaling_nan(a, s)) {
+            a = float32_silence_nan(a, s);
+        }
+        if (float32_is_signaling_nan(b, s)) {
+            b = float32_silence_nan(b, s);
+        }
+    }
+    return max ? float32_maxnum(a, b, s) : float32_minnum(a, b, s);
+}
+
+static float64 fminmax_d(CPURISCVState *env, float64 a, float64 b, bool max)
+{
+    float_status *s = &env->fp_status;
+
+    if (env->priv_ver >= PRIV_VERSION_1_11_0 &&
+        (float64_is_signaling_nan(a, s) || float64_is_signaling_nan(b, s))) {
+        float_raise(float_flag_invalid, s);
+        if (float64_is_signaling_nan(a, s)) {
+            a = float64_silence_nan(a, s);
+        }
+        if (float64_is_signaling_nan(b, s)) {
+            b = float64_silence_nan(b, s);
+        }
+    }
+    return max ? float64_maxnum(a, b, s) : float64_minnum(a, b, s);
+}
+
 uint64_t helper_fmin_s(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
 {
-    frs1 = check_nanbox_s(frs1);
-    frs2 = check_nanbox_s(frs2);
-
-    return nanbox_s(float32_minnum(frs1, frs2, &env->fp_status));
+    return nanbox_s(fminmax_s(env, check_nanbox_s(frs1), check_nanbox_s(frs2),
+                              false));
 }
 
 uint64_t helper_fmax_s(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
 {
-    frs1 = check_nanbox_s(frs1);
-    frs2 = check_nanbox_s(frs2);
-
-    return nanbox_s(float32_maxnum(frs1, frs2, &env->fp_status));
+    return nanbox_s(fminmax_s(env, check_nanbox_s(frs1), check_nanbox_s(frs2),
+                              true));
 }
 
 uint64_t helper_fsqrt_s(CPURISCVState *env, uint64_t frs1)
@@ -341,12 +383,12 @@ uint64_t helper_fdiv_d(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
 
 uint64_t helper_fmin_d(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
 {
-    return float64_minnum(frs1, frs2, &env->fp_status);
+    return fminmax_d(env, frs1, frs2, false);
 }
 
 uint64_t helper_fmax_d(CPURISCVState *env, uint64_t frs1, uint64_t frs2)
 {
-    return float64_maxnum(frs1, frs2, &env->fp_status);
+    return fminmax_d(env, frs1, frs2, true);
 }
 
 uint64_t helper_fcvt_s_d(CPURISCVState *env, uint64_t rs1)
