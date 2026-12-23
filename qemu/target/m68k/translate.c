@@ -19,7 +19,9 @@
  */
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data,
    condition codes around code hooks, reserved FPU predicates and FPU
-   operands too wide for a data register. */
+   operands too wide for a data register.
+   Modified by NeverD contributors, 2026-12-23: the MOVE from SR
+   privilege. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -1872,7 +1874,7 @@ DISAS_INSN(abcd_reg)
 DISAS_INSN(abcd_mem)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src, dest, addr;
+    TCGv src, dest, addr = tcg_ctx->NULL_QREG; /* set by the load below */
 
     gen_flush_flags(s); /* !Z is sticky */
 
@@ -1911,7 +1913,7 @@ DISAS_INSN(sbcd_reg)
 DISAS_INSN(sbcd_mem)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src, dest, addr;
+    TCGv src, dest, addr = tcg_ctx->NULL_QREG; /* set by the load below */
 
     gen_flush_flags(s); /* !Z is sticky */
 
@@ -4728,7 +4730,9 @@ DISAS_INSN(move_from_sr)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv sr;
 
-    if (IS_USER(s) && !m68k_feature(env, M68K_FEATURE_M68000)) {
+    /* Unprivileged on the 68000 alone; M68K_FEATURE_M68000 here names the
+       whole 680x0 family. */
+    if (IS_USER(s) && m68k_feature(env, M68K_FEATURE_MOVEFROMSR_PRIV)) {
         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
         return;
     }

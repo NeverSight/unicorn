@@ -17,7 +17,9 @@
  * License along with this library; if not, see
  * <http://www.gnu.org/licenses/lgpl-2.1.html>
  */
-/* Modified by NeverD contributors, 2026-12-22: the model each CPU id builds. */
+/* Modified by NeverD contributors, 2026-12-22: the model each CPU id builds.
+   Modified by NeverD contributors, 2026-12-23: MOVE from SR is privileged
+   on every model but the 68000. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -72,6 +74,7 @@ static void m5206_cpu_initfn(CPUState *obj)
     CPUM68KState *env = &cpu->env;
 
     m68k_set_feature(env, M68K_FEATURE_CF_ISA_A);
+    m68k_set_feature(env, M68K_FEATURE_MOVEFROMSR_PRIV);
 }
 
 static void m68000_cpu_initfn(CPUState *obj)
@@ -104,6 +107,7 @@ static void m680x0_cpu_common(CPUM68KState *env)
     m68k_set_feature(env, M68K_FEATURE_RTD);
     m68k_set_feature(env, M68K_FEATURE_CHK2);
     m68k_set_feature(env, M68K_FEATURE_MOVEP);
+    m68k_set_feature(env, M68K_FEATURE_MOVEFROMSR_PRIV);
 }
 
 static void m68020_cpu_initfn(CPUState *obj)
@@ -153,6 +157,7 @@ static void m68060_cpu_initfn(CPUState *obj)
     m68k_set_feature(env, M68K_FEATURE_RTD);
     m68k_set_feature(env, M68K_FEATURE_CHK2);
     m68k_set_feature(env, M68K_FEATURE_M68060);
+    m68k_set_feature(env, M68K_FEATURE_MOVEFROMSR_PRIV);
 }
 
 static void m5208_cpu_initfn(CPUState *obj)
@@ -165,6 +170,7 @@ static void m5208_cpu_initfn(CPUState *obj)
     m68k_set_feature(env, M68K_FEATURE_BRAL);
     m68k_set_feature(env, M68K_FEATURE_CF_EMAC);
     m68k_set_feature(env, M68K_FEATURE_USP);
+    m68k_set_feature(env, M68K_FEATURE_MOVEFROMSR_PRIV);
 }
 
 static void cfv4e_cpu_initfn(CPUState *obj)
@@ -178,6 +184,7 @@ static void cfv4e_cpu_initfn(CPUState *obj)
     m68k_set_feature(env, M68K_FEATURE_CF_FPU);
     m68k_set_feature(env, M68K_FEATURE_CF_EMAC);
     m68k_set_feature(env, M68K_FEATURE_USP);
+    m68k_set_feature(env, M68K_FEATURE_MOVEFROMSR_PRIV);
 }
 
 static void any_cpu_initfn(CPUState *obj)
@@ -199,6 +206,7 @@ static void any_cpu_initfn(CPUState *obj)
     m68k_set_feature(env, M68K_FEATURE_USP);
     m68k_set_feature(env, M68K_FEATURE_EXT_FULL);
     m68k_set_feature(env, M68K_FEATURE_WORD_INDEX);
+    m68k_set_feature(env, M68K_FEATURE_MOVEFROMSR_PRIV);
 }
 
 static void m68k_cpu_realizefn(CPUState *dev)

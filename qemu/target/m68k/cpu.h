@@ -18,6 +18,9 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+/* Modified by NeverD contributors, 2026-12-23: the MOVE from SR privilege
+   feature. */
+
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
 
@@ -491,6 +494,7 @@ enum m68k_features {
     M68K_FEATURE_RTD,
     M68K_FEATURE_CHK2,
     M68K_FEATURE_MOVEP,
+    M68K_FEATURE_MOVEFROMSR_PRIV, /* MOVE from SR is privileged (68010+, ColdFire). */
 };
 
 static inline int m68k_feature(CPUM68KState *env, int feature)
