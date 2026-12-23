@@ -142,7 +142,7 @@ static void test_m68k_rtr(void)
 /* CMP2 was an illegal instruction: it sets Z and C as CHK2 does, without
  * the exception. A CHK2 trap reported the PC four bytes on whatever the
  * instruction's length; an operand that is not a control address used a
- * null address. */
+ * null address, and is now an illegal instruction. */
 static void test_m68k_cmp2_chk2(void)
 {
     static const uint8_t bounds[2] = {0x10, 0x20};
@@ -158,7 +158,7 @@ static void test_m68k_cmp2_chk2(void)
         {{0x00d0, 0x1000}, 2, 0x30, -1, 0x01},
         {{0x00d0, 0x1800}, 2, 0x30, 6, 0x01},           /* chk2.b (%a0), %d1 */
         {{0x00e8, 0x1800, 0x0010}, 3, 0x05, 6, 0x01},   /* chk2.b (16,%a0), %d1 */
-        {{0x00c0, 0x1800}, 2, 0x05, 3, 0x00},           /* chk2.b %d0, %d1 */
+        {{0x00c0, 0x1800}, 2, 0x05, 4, 0x00},           /* chk2.b %d0, %d1 */
         {{0x00d2, 0x9000}, 2, 0x15, -1, 0x00},          /* cmp2.b (%a2), %a1 */
         {{0x00d2, 0x9800}, 2, 0x15, -1, 0x00},          /* chk2.b (%a2), %a1 */
     };
@@ -203,7 +203,7 @@ static void test_m68k_cmp2_chk2(void)
             TEST_CHECK(trap_pc == code_start + 2 * cases[i].n);
             TEST_MSG("case %u: trap pc %x", (unsigned)i, trap_pc);
         }
-        if (last_intno != 3) {
+        if (last_intno != 4) {
             OK(uc_reg_read(uc, UC_M68K_REG_SR, &ccr));
             TEST_CHECK((ccr & 0x1f) == cases[i].ccr);
             TEST_MSG("case %u: ccr %x", (unsigned)i, ccr & 0x1f);
@@ -222,8 +222,9 @@ static void on_code_read(uc_engine *uc, uc_mem_type type, uint64_t address,
 
 /* PC-relative and immediate operands are not alterable, nor is an address
  * register for TAS. Stores through them ran, writing the code; an immediate
- * destination was skipped as if stored; TAS An set bit 7 of An. They now
- * raise the address error before any operand is read. */
+ * destination was skipped as if stored; TAS An set bit 7 of An. They are
+ * illegal instructions, line F for the FPU, raised before any operand is
+ * read. */
 static void test_m68k_unalterable_operands(void)
 {
     static const struct {
@@ -273,7 +274,7 @@ static void test_m68k_unalterable_operands(void)
         if (valid) {
             TEST_CHECK(last_intno == -1 && code_reads == 1);
         } else {
-            TEST_CHECK(last_intno == 3);
+            TEST_CHECK(last_intno == (cases[i].words[0] >= 0xf000 ? 11 : 4));
             TEST_MSG("case %u: intno %d", (unsigned)i, last_intno);
             TEST_CHECK(pc == code_start && code_reads == 0 && a0 == 0x1234);
             TEST_MSG("case %u: pc %x, %d reads, a0 %x", (unsigned)i, pc,

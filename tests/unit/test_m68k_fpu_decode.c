@@ -1,5 +1,7 @@
 /* Original m68k FPU decode regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
+/* Modified by NeverD contributors, 2026-12-23: invalid operands take the
+ * line F exception. */
 #include "unicorn_test.h"
 
 /* FPU instructions the translator could not express made it read
@@ -72,7 +74,8 @@ static void test_m68k_fscc_predicates(void)
 }
 
 /* fmove of a double, extended or packed operand from or to a data
- * register: an invalid address, so an address error (3). */
+ * register: an operand the instruction does not take, so the line F
+ * exception (11). */
 static void test_m68k_fmove_wide_data_register(void)
 {
     static const char *const wide[] = {
@@ -86,7 +89,7 @@ static void test_m68k_fmove_wide_data_register(void)
     uint32_t d0 = 0, pc = 0;
 
     for (size_t i = 0; i < sizeof(wide) / sizeof(wide[0]); i++) {
-        TEST_CHECK(run_one(UC_CPU_M68K_M68040, wide[i], 4, &d0, &pc) == 3);
+        TEST_CHECK(run_one(UC_CPU_M68K_M68040, wide[i], 4, &d0, &pc) == 11);
         TEST_MSG("encoding %zu", i);
     }
     /* fmove.l d0,fp0 still works */

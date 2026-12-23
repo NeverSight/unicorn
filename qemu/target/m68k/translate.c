@@ -24,7 +24,8 @@
    privilege; TRAPcc, TPF, TRAPV and RTR; CMP2, the PC after a CHK2 trap,
    and CMP2 and CHK2 operands that are not control addresses, and their
    base register; stores to PC-relative and immediate operands, and TAS of
-   an address register; BKPT. */
+   an address register; BKPT; the exception for operands an instruction
+   does not take. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -125,6 +126,7 @@ typedef struct DisasContext {
 #define MAX_TO_RELEASE 8
     int release_count;
     TCGv release[MAX_TO_RELEASE];
+    uint16_t insn; /* first word of the instruction being translated */
 
     // Unicorn
     struct uc_struct *uc;
@@ -328,9 +330,16 @@ static void gen_exception(DisasContext *s, uint32_t dest, int nr)
     s->base.is_jmp = DISAS_NORETURN;
 }
 
-static inline void gen_addr_fault(DisasContext *s)
+/*
+ * An operand the instruction does not take, such as an address register
+ * where data is required: the word is not an instruction, so the processor
+ * takes the illegal instruction exception, or for an F-line (FPU)
+ * instruction the line F exception. Upstream QEMU raises an address error.
+ */
+static inline void gen_invalid_operand(DisasContext *s)
 {
-    gen_exception(s, s->base.pc_next, EXCP_ADDRESS);
+    gen_exception(s, s->base.pc_next,
+                  (s->insn & 0xf000) == 0xf000 ? EXCP_LINEF : EXCP_ILLEGAL);
 }
 
 /*
@@ -1540,7 +1549,7 @@ static void gen_exit_tb(DisasContext *s)
         result = gen_ea(env, s, insn, opsize, tcg_ctx->NULL_QREG, addrp,         \
                         op_sign ? EA_LOADS : EA_LOADU, IS_USER(s));     \
         if (IS_NULL_QREG(result)) {                                     \
-            gen_addr_fault(s);                                          \
+            gen_invalid_operand(s);                                          \
             return;                                                     \
         }                                                               \
     } while (0)
@@ -1549,7 +1558,7 @@ static void gen_exit_tb(DisasContext *s)
         TCGv ea_result = gen_ea(env, s, insn, opsize, val, addrp,       \
                                 EA_STORE, IS_USER(s));                  \
         if (IS_NULL_QREG(ea_result)) {                                  \
-            gen_addr_fault(s);                                          \
+            gen_invalid_operand(s);                                          \
             return;                                                     \
         }                                                               \
     } while (0)
@@ -2118,8 +2127,8 @@ DISAS_INSN(movem)
     switch (mode) {
     case 0: /* data register direct */
     case 1: /* addr register direct */
-    do_addr_fault:
-        gen_addr_fault(s);
+    invalid_operand:
+        gen_invalid_operand(s);
         return;
 
     case 2: /* indirect */
@@ -2128,14 +2137,14 @@ DISAS_INSN(movem)
     case 3: /* indirect post-increment */
         if (!is_load) {
             /* post-increment is not allowed */
-            goto do_addr_fault;
+            goto invalid_operand;
         }
         break;
 
     case 4: /* indirect pre-decrement */
         if (is_load) {
             /* pre-decrement is not allowed */
-            goto do_addr_fault;
+            goto invalid_operand;
         }
         /*
          * We want a bare copy of the address reg, without any pre-decrement
@@ -2146,7 +2155,7 @@ DISAS_INSN(movem)
     default:
         tmp = gen_lea_mode(env, s, mode, reg0, opsize);
         if (IS_NULL_QREG(tmp)) {
-            goto do_addr_fault;
+            goto invalid_operand;
         }
         break;
     }
@@ -2528,7 +2537,7 @@ DISAS_INSN(cas)
 
     addr = gen_lea(env, s, insn, opsize);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -2767,7 +2776,7 @@ DISAS_INSN(lea)
     reg = AREG(insn, 9);
     tmp = gen_lea(env, s, insn, OS_LONG);
     if (IS_NULL_QREG(tmp)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
     tcg_gen_mov_i32(tcg_ctx, reg, tmp);
@@ -2869,7 +2878,7 @@ DISAS_INSN(pea)
 
     tmp = gen_lea(env, s, insn, OS_LONG);
     if (IS_NULL_QREG(tmp)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
     gen_push(s, tmp);
@@ -2928,7 +2937,7 @@ DISAS_INSN(tas)
 
     /* Data alterable operands only: not an address register */
     if (extract32(insn, 3, 3) == 1) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
     dest = tcg_temp_new(tcg_ctx);
@@ -3176,7 +3185,7 @@ DISAS_INSN(jump)
      */
     tmp = gen_lea(env, s, insn, OS_LONG);
     if (IS_NULL_QREG(tmp)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
     if ((insn & 0x40) == 0) {
@@ -4345,7 +4354,7 @@ DISAS_INSN(bfext_mem)
 
     addr = gen_lea(env, s, insn, OS_UNSIZED);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -4482,7 +4491,7 @@ DISAS_INSN(bfop_mem)
 
     addr = gen_lea(env, s, insn, OS_UNSIZED);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -4621,7 +4630,7 @@ DISAS_INSN(bfins_mem)
 
     addr = gen_lea(env, s, insn, OS_UNSIZED);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -4710,7 +4719,7 @@ DISAS_INSN(chk2)
     /* Control addressing modes only */
     addr1 = gen_lea(env, s, insn, OS_UNSIZED);
     if (IS_NULL_QREG(addr1)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
     addr2 = tcg_temp_new(tcg_ctx);
@@ -4879,7 +4888,7 @@ DISAS_INSN(moves)
 
     addr = gen_lea(env, s, insn, opsize);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -5205,7 +5214,7 @@ static void gen_op_fmove_fcr(CPUM68KState *env, DisasContext *s,
 
     tmp = gen_lea(env, s, insn, OS_LONG);
     if (IS_NULL_QREG(tmp)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -5268,7 +5277,7 @@ static void gen_op_fmovem(CPUM68KState *env, DisasContext *s,
 
     addr = gen_lea(env, s, insn, opsize);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -5348,7 +5357,7 @@ DISAS_INSN(fpu)
         opsize = ext_opsize(ext, 10);
         if (gen_ea_fp(env, s, insn, opsize, cpu_src,
                       EA_STORE, IS_USER(s)) == -1) {
-            gen_addr_fault(s);
+            gen_invalid_operand(s);
         }
         gen_helper_ftst(tcg_ctx, tcg_ctx->cpu_env, cpu_src);
         tcg_temp_free_ptr(tcg_ctx, cpu_src);
@@ -5371,7 +5380,7 @@ DISAS_INSN(fpu)
         cpu_src = gen_fp_result_ptr(tcg_ctx);
         if (gen_ea_fp(env, s, insn, opsize, cpu_src,
                       EA_LOADS, IS_USER(s)) == -1) {
-            gen_addr_fault(s);
+            gen_invalid_operand(s);
             return;
         }
     } else {
@@ -6494,6 +6503,7 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     }
 
     insn = read_im16(env, dc);
+    dc->insn = insn;
 
     ((disas_proc)env->opcode_table[insn])(env, dc, insn);
     do_writebacks(dc);
