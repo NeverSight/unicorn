@@ -6,6 +6,9 @@
  * Authors:
  *   David Hildenbrand <david@redhat.com>
  *
+ * Modified by NeverD contributors, 2026-12-23: VCGD and VCLGD results for a
+ * NaN, and inexact for a source out of range.
+ *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
  */
@@ -324,9 +327,30 @@ void HELPER(gvec_vcdlg64s)(void *v1, const void *v2, CPUS390XState *env,
     vop64_2(v1, v2, env, true, XxC, erm, vcdlg64, GETPC());
 }
 
+/*
+ * A conversion to fixed point gives the most negative value, or 0 for a
+ * logical one, for a NaN; one out of range is inexact as well as invalid,
+ * as the BFP conversions are.
+ */
+static uint64_t vcvt_to_fixed64(uint64_t a, float_status *s, bool logical)
+{
+    const int old_flags = get_float_exception_flags(s);
+    uint64_t r;
+
+    set_float_exception_flags(0, s);
+    r = logical ? float64_to_uint64(a, s) : float64_to_int64(a, s);
+    if (float64_is_any_nan(make_float64(a))) {
+        r = logical ? 0 : INT64_MIN;
+    } else if (get_float_exception_flags(s) & float_flag_invalid) {
+        float_raise(float_flag_inexact, s);
+    }
+    set_float_exception_flags(old_flags | get_float_exception_flags(s), s);
+    return r;
+}
+
 static uint64_t vcgd64(uint64_t a, float_status *s)
 {
-    return float64_to_int64(a, s);
+    return vcvt_to_fixed64(a, s, false);
 }
 
 void HELPER(gvec_vcgd64)(void *v1, const void *v2, CPUS390XState *env,
@@ -349,7 +373,7 @@ void HELPER(gvec_vcgd64s)(void *v1, const void *v2, CPUS390XState *env,
 
 static uint64_t vclgd64(uint64_t a, float_status *s)
 {
-    return float64_to_uint64(a, s);
+    return vcvt_to_fixed64(a, s, true);
 }
 
 void HELPER(gvec_vclgd64)(void *v1, const void *v2, CPUS390XState *env,
