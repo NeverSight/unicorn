@@ -7,7 +7,10 @@
  *  ADDRESS EXTENDED sets; CONVERT TO BINARY and MONITOR CALL; the LZRF
  *  opcode; CHRL and CGHRL operands; relative-long alignment; INSERT
  *  CHARACTERS UNDER MASK; the first operands of MDEB and MXDB; the SQXBR
- *  result pair; the LOCFHR source word; the LCBB result word.
+ *  result pair; the LOCFHR source word; the LCBB result word; CVDG; the
+ *  CKSM register pair; the LDER format; RISBHG, RISBLG and the test-only
+ *  forms of RNSBG, ROSBG and RXSBG; the R0 operand address of CKSM, CSP
+ *  and CSPG.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2396,6 +2399,14 @@ static DisasJumpType op_cvbg(DisasContext *s, DisasOps *o)
     return DISAS_NEXT;
 }
 
+static DisasJumpType op_cvdg(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    gen_helper_cvdg(tcg_ctx, tcg_ctx->cpu_env, o->in1, o->in2);
+    return DISAS_NEXT;
+}
+
 static DisasJumpType op_cvd(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -4026,23 +4037,24 @@ static DisasJumpType op_risbg(DisasContext *s, DisasOps *o)
         pmask = 0xffffffff00000000ull;
         break;
     case 0x51: /* risblg */
-        i3 &= 31;
-        i4 &= 31;
+        /* bit numbers of the low word */
+        i3 = (i3 & 31) + 32;
+        i4 = (i4 & 31) + 32;
         pmask = 0x00000000ffffffffull;
         break;
     default:
-        // g_assert_not_reached();
-        break;
+        g_assert_not_reached();
     }
 
-    /* MASK is the set of bits to be inserted from R2.
-       Take care for I3/I4 wraparound.  */
-    mask = pmask >> i3;
+    /* MASK is the set of bits to be inserted from R2. */
     if (i3 <= i4) {
-        mask ^= pmask >> i4 >> 1;
+        /* [0...i3---i4...63] */
+        mask = (-1ull >> i3) & (-1ull << (63 - i4));
     } else {
-        mask |= ~(pmask >> i4 >> 1);
+        /* [0---i4...i3---63] */
+        mask = (-1ull >> i3) | (-1ull << (63 - i4));
     }
+    /* For RISBLG and RISBHG, the wrapping stays within the word. */
     mask &= pmask;
 
     /* IMASK is the set of bits to be kept from R1.  In the case of the high/low
@@ -4055,9 +4067,6 @@ static DisasJumpType op_risbg(DisasContext *s, DisasOps *o)
     len = i4 - i3 + 1;
     pos = 63 - i4;
     rot = i5 & 63;
-    if (s->fields.op2 == 0x5d) {
-        pos += 32;
-    }
 
     /* In some cases we can implement this with extract.  */
     if (imask == 0 && pos == 0 && len > 0 && len <= rot) {
@@ -4102,9 +4111,13 @@ static DisasJumpType op_rosbg(DisasContext *s, DisasOps *o)
     int i5 = get_field(s, i5);
     uint64_t mask;
 
-    /* If this is a test-only form, arrange to discard the result.  */
+    /* If this is a test-only form, arrange to discard the result: operate
+       on a copy of R1.  */
     if (i3 & 0x80) {
-        o->out = tcg_temp_new_i64(tcg_ctx);
+        TCGv_i64 copy = tcg_temp_new_i64(tcg_ctx);
+
+        tcg_gen_mov_i64(tcg_ctx, copy, o->out);
+        o->out = copy;
         o->g_out = false;
     }
 
@@ -6286,9 +6299,20 @@ static void in2_x2l(DisasContext *s, DisasOps *o)
 
 static void in2_ra2(DisasContext *s, DisasOps *o)
 {
-    o->in2 = get_address(s, 0, get_field(s, r2), 0);
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    int r2 = get_field(s, r2);
+
+    /* The address is in R2, R0 included: it is not a base register. */
+    o->in2 = tcg_temp_new_i64(tcg_ctx);
+    gen_addi_and_wrap_i64(s, o->in2, tcg_ctx->regs[r2], 0);
 }
 #define SPEC_in2_ra2 0
+
+static void in2_ra2_E(DisasContext *s, DisasOps *o)
+{
+    in2_ra2(s, o);
+}
+#define SPEC_in2_ra2_E SPEC_r2_even
 
 static void in2_a2(DisasContext *s, DisasOps *o)
 {

@@ -3,7 +3,8 @@
  *
  *  Copyright (c) 2009 Ulrich Hecht
  *  Copyright (c) 2009 Alexander Graf
- *  Modified by NeverD contributors, 2026-12-23: CONVERT TO BINARY.
+ *  Modified by NeverD contributors, 2026-12-23: CONVERT TO BINARY and
+ *  CONVERT TO DECIMAL (64).
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -24,6 +25,7 @@
 #include "internal.h"
 #include "tcg_s390x.h"
 #include "exec/exec-all.h"
+#include "exec/cpu_ldst.h"
 #include "qemu/host-utils.h"
 #include "exec/helper-proto.h"
 
@@ -191,6 +193,34 @@ uint64_t HELPER(cvbg)(CPUS390XState *env, uint64_t hi, uint64_t lo)
     }
 
     return bin;
+}
+
+/* CVDG: the 64-bit signed binary number as 31 packed decimal digits */
+void HELPER(cvdg)(CPUS390XState *env, int64_t reg, uint64_t addr)
+{
+    uint64_t lo = 0x0c, hi = 0;
+    uint64_t bin = reg;
+    int shift;
+
+    if (reg < 0) {
+        bin = -(uint64_t)reg;
+        lo = 0x0d;
+    }
+    for (shift = 4; shift < 128 && bin; shift += 4) {
+        uint64_t digit = bin % 10;
+
+        bin /= 10;
+        if (shift < 64) {
+            lo |= digit << shift;
+        } else {
+            hi |= digit << (shift - 64);
+        }
+    }
+
+    /* both doublewords, or neither */
+    probe_write_access(env, addr, 16, GETPC());
+    cpu_stq_data_ra(env, addr, hi, GETPC());
+    cpu_stq_data_ra(env, wrap_address(env, addr + 8), lo, GETPC());
 }
 
 uint64_t HELPER(cvd)(int32_t reg)
