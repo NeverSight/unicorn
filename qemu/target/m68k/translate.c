@@ -27,7 +27,7 @@
    an address register; BKPT; the exception for operands an instruction
    does not take; the operands each 680x0 instruction takes; the 68010 and
    68020 instructions the 68000 lacks; CHK2 and CMP2 of words and long
-   words; PACK and UNPK. */
+   words; PACK and UNPK; FDBcc and FTRAPcc. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -5827,6 +5827,77 @@ DISAS_INSN(fbcc)
     gen_jmp_tb(s, 1, base + offset);
 }
 
+/* FDBcc: unless the FPU condition holds, decrement the low word of Dn and
+ * branch while it is not -1. The displacement counts from its own word. */
+DISAS_INSN(fdbcc)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    DisasCompare c;
+    TCGLabel *done;
+    TCGv reg = DREG(insn, 0);
+    TCGv tmp;
+    uint16_t ext;
+    int16_t offset;
+    uint32_t base;
+    int cond;
+
+    ext = read_im16(env, s);
+    cond = ext & 0x3f;
+    base = s->pc;
+    offset = (int16_t)read_im16(env, s);
+    if (!fpu_predicate_valid(cond)) {
+        disas_undef_fpu(env, s, insn);
+        return;
+    }
+    done = gen_new_label(tcg_ctx);
+    update_cc_op(s);
+    gen_fcc_cond(&c, s, cond);
+    tcg_gen_brcond_i32(tcg_ctx, c.tcond, c.v1, c.v2, done);
+    free_cond(tcg_ctx, &c);
+
+    tmp = tcg_temp_new(tcg_ctx);
+    tcg_gen_ext16s_i32(tcg_ctx, tmp, reg);
+    tcg_gen_addi_i32(tcg_ctx, tmp, tmp, -1);
+    gen_partset_reg(tcg_ctx, OS_WORD, reg, tmp);
+    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, tmp, -1, done);
+    tcg_temp_free(tcg_ctx, tmp);
+    gen_jmp_tb(s, 1, base + offset);
+    gen_set_label(tcg_ctx, done);
+    gen_jmp_tb(s, 0, s->pc);
+}
+
+/* FTRAPcc: the trap exception when the FPU condition holds, with no
+ * operand, a word or a long word of operand data, which it skips. */
+DISAS_INSN(ftrapcc)
+{
+    DisasCompare c;
+    uint16_t ext;
+    int cond;
+
+    ext = read_im16(env, s);
+    cond = ext & 0x3f;
+
+    switch (extract32(insn, 0, 3)) {
+    case 2: /* ftrapcc.w */
+        (void)read_im16(env, s);
+        break;
+    case 3: /* ftrapcc.l */
+        (void)read_im32(env, s);
+        break;
+    case 4: /* ftrapcc (no operand) */
+        break;
+    default:
+        /* ftrapcc registered with only valid opmodes */
+        g_assert_not_reached();
+    }
+    if (!fpu_predicate_valid(cond)) {
+        disas_undef_fpu(env, s, insn);
+        return;
+    }
+    gen_fcc_cond(&c, s, cond);
+    do_trapcc(s, &c);
+}
+
 DISAS_INSN(fscc)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -6672,6 +6743,9 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(fbcc,      f280, ffc0, CF_FPU);
     INSN(fpu,       f200, ffc0, FPU);
     INSN(fscc,      f240, ffc0, FPU);
+    INSN(fdbcc,     f248, fff8, FPU);
+    INSN(ftrapcc,   f27a, fffe, FPU);       /* opmode 010, 011 */
+    INSN(ftrapcc,   f27c, ffff, FPU);       /* opmode 100 */
     INSN(fbcc,      f280, ff80, FPU);
     INSN(frestore,  f340, ffc0, CF_FPU);
     INSN(fsave,     f300, ffc0, CF_FPU);
