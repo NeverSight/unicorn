@@ -93,7 +93,30 @@ static void test_mips64r6_dlsa(void)
     TEST_MSG("hooks %d v0 0x%llx", hook_count, (unsigned long long)v0);
 }
 
+/* Bits 8-10 of LSA and DLSA are zero; with any of them set the encoding
+ * is reserved, as upstream QEMU and LLVM decode it. */
+static void test_mips_lsa_reserved_bits(void)
+{
+    struct {
+        uc_mode mode;
+        int model;
+        uint32_t insn;
+    } cases[] = {
+        {UC_MODE_MIPS32, UC_CPU_MIPS32_P5600, 0x00851145},  /* lsa */
+        {UC_MODE_MIPS64, UC_CPU_MIPS64_I6400, 0x00851145},  /* lsa */
+        {UC_MODE_MIPS64, UC_CPU_MIPS64_I6400, 0x00851455},  /* dlsa */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint64_t v0 = run_one(cases[i].mode, cases[i].model, cases[i].insn);
+        TEST_CHECK(hook_count == 1 && hook_intno == EXCP_RI && v0 == 0x5555);
+        TEST_MSG("%08x: hooks %d intno %u v0 0x%llx", cases[i].insn,
+                 hook_count, hook_intno, (unsigned long long)v0);
+    }
+}
+
 TEST_LIST = {{"test_mips32_pmon_slot_reserved", test_mips32_pmon_slot_reserved},
+             {"test_mips_lsa_reserved_bits", test_mips_lsa_reserved_bits},
              {"test_mips32_lsa_with_msa", test_mips32_lsa_with_msa},
              {"test_mips64_dlsa_reserved_before_r6",
               test_mips64_dlsa_reserved_before_r6},

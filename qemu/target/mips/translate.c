@@ -9,7 +9,7 @@
  *  Modified by NeverD contributors, 2026-12-22: microMIPS encodings,
  *  callback state, the PC where a run stops and long blocks.
  *  Modified by NeverD contributors, 2026-12-23: reserved LSA and DLSA
- *  encodings before R6, SRAV's sign extension and GINVT of $zero.
+ *  encodings, SRAV's sign extension and GINVT of $zero.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -24547,6 +24547,11 @@ static void decode_opc_special_r6(CPUMIPSState *env, DisasContext *ctx)
     op1 = MASK_SPECIAL(ctx->opcode);
     switch (op1) {
     case OPC_LSA:
+        if (extract32(ctx->opcode, 8, 3)) {
+            /* Bits 8-10 are zero in LSA. */
+            generate_exception_end(ctx, EXCP_RI);
+            break;
+        }
         gen_lsa(ctx, op1, rd, rs, rt, extract32(ctx->opcode, 6, 2));
         break;
     case OPC_MULT:
@@ -24601,6 +24606,11 @@ static void decode_opc_special_r6(CPUMIPSState *env, DisasContext *ctx)
 #if defined(TARGET_MIPS64)
     case OPC_DLSA:
         check_mips_64(ctx);
+        if (extract32(ctx->opcode, 8, 3)) {
+            /* Bits 8-10 are zero in DLSA. */
+            generate_exception_end(ctx, EXCP_RI);
+            break;
+        }
         gen_lsa(ctx, op1, rd, rs, rt, extract32(ctx->opcode, 6, 2));
         break;
     case R6_OPC_DCLO:
