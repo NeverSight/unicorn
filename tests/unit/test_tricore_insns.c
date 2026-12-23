@@ -1,4 +1,5 @@
-/* Original TriCore instruction regression, NeverD contributors, 2026-12-22.
+/* Original TriCore instruction and state regression, NeverD contributors,
+ * 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. Expected values
  * follow the TriCore TC1.6P/E instruction set manual. */
 #include "unicorn_test.h"
@@ -178,7 +179,32 @@ static void test_tricore_rounding_mode(void)
     TEST_CHECK(add_f(3, 0x3f800000, 0x30800000) == 0x3f800000);
 }
 
+/* uc_ctl selects each TriCore model and refuses an unknown one. */
+static void test_tricore_cpu_model(void)
+{
+    for (int model = 0; model < UC_CPU_TRICORE_ENDING; model++) {
+        uc_engine *uc;
+        uint32_t insn = 0x2du | 11u << 8 | 0x03u << 20; /* ji a11 */
+        uint32_t a11 = (uint32_t)code + 0x2000;
+
+        OK(uc_open(UC_ARCH_TRICORE, UC_MODE_LITTLE_ENDIAN, &uc));
+        OK(uc_ctl_set_cpu_model(uc, model));
+        OK(uc_mem_map(uc, code, 0x10000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, PC0, &insn, sizeof(insn)));
+        OK(uc_reg_write(uc, UC_TRICORE_REG_A11, &a11));
+        OK(uc_emu_start(uc, PC0, code + 0xfffe, 0, 1));
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == a11);
+        OK(uc_close(uc));
+    }
+    uc_engine *uc;
+    OK(uc_open(UC_ARCH_TRICORE, UC_MODE_LITTLE_ENDIAN, &uc));
+    uc_assert_err(UC_ERR_ARG,
+                  uc_ctl_set_cpu_model(uc, UC_CPU_TRICORE_ENDING));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
+             {"test_tricore_cpu_model", test_tricore_cpu_model},
              {"test_tricore_rounding_mode", test_tricore_rounding_mode},
              {"test_tricore_indirect_call_a11", test_tricore_indirect_call_a11},
              {"test_tricore_insert_imask", test_tricore_insert_imask},
