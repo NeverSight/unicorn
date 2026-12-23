@@ -4,7 +4,10 @@
  *  Copyright (c) 2009 Ulrich Hecht
  *  Copyright (c) 2010 Alexander Graf
  *  Modified by NeverD contributors, 2026-12-23: the access register LOAD
- *  ADDRESS EXTENDED sets.
+ *  ADDRESS EXTENDED sets; CONVERT TO BINARY and MONITOR CALL; the LZRF
+ *  opcode; CHRL and CGHRL operands; relative-long alignment; INSERT
+ *  CHARACTERS UNDER MASK; the first operands of MDEB and MXDB; the SQXBR
+ *  result pair; the LOCFHR source word; the LCBB result word.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2364,6 +2367,35 @@ static DisasJumpType op_csp(DisasContext *s, DisasOps *o)
     return DISAS_NEXT;
 }
 
+static DisasJumpType op_cvb(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i64 t = tcg_temp_new_i64(tcg_ctx);
+    TCGv_i32 r1 = tcg_const_i32(tcg_ctx, get_field(s, r1));
+
+    tcg_gen_qemu_ld64(tcg_ctx, t, o->addr1, get_mem_index(s));
+    gen_helper_cvb(tcg_ctx, tcg_ctx->cpu_env, r1, t);
+    tcg_temp_free_i32(tcg_ctx, r1);
+    tcg_temp_free_i64(tcg_ctx, t);
+    return DISAS_NEXT;
+}
+
+static DisasJumpType op_cvbg(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i64 hi = tcg_temp_new_i64(tcg_ctx);
+    TCGv_i64 lo = tcg_temp_new_i64(tcg_ctx);
+
+    /* the 16-byte operand: the leading digits first */
+    tcg_gen_qemu_ld64(tcg_ctx, hi, o->addr1, get_mem_index(s));
+    tcg_gen_addi_i64(tcg_ctx, lo, o->addr1, 8);
+    tcg_gen_qemu_ld64(tcg_ctx, lo, lo, get_mem_index(s));
+    gen_helper_cvbg(tcg_ctx, o->out, tcg_ctx->cpu_env, hi, lo);
+    tcg_temp_free_i64(tcg_ctx, hi);
+    tcg_temp_free_i64(tcg_ctx, lo);
+    return DISAS_NEXT;
+}
+
 static DisasJumpType op_cvd(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -3418,6 +3450,24 @@ static DisasJumpType op_lcbb(DisasContext *s, DisasOps *o)
     tcg_gen_movi_i64(tcg_ctx, o->out, 16);
     tcg_gen_umin_i64(tcg_ctx, o->out, o->out, o->addr1);
     gen_op_update1_cc_i64(s, CC_OP_LCBB, o->out);
+    return DISAS_NEXT;
+}
+
+static DisasJumpType op_mc(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const uint8_t monitor_class = get_field(s, i2);
+    TCGv_i32 t;
+
+    if (monitor_class & 0xf0) {
+        gen_program_exception(s, PGM_SPECIFICATION);
+        return DISAS_NORETURN;
+    }
+
+    /* A monitor event when CR8 enables the class, otherwise nothing. */
+    t = tcg_const_i32(tcg_ctx, monitor_class);
+    gen_helper_monitor_call(tcg_ctx, tcg_ctx->cpu_env, o->addr1, t);
+    tcg_temp_free_i32(tcg_ctx, t);
     return DISAS_NEXT;
 }
 
