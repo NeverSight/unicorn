@@ -27,7 +27,7 @@
    an address register; BKPT; the exception for operands an instruction
    does not take; the operands each 680x0 instruction takes; the 68010 and
    68020 instructions the 68000 lacks; CHK2 and CMP2 of words and long
-   words. */
+   words; PACK and UNPK. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -3088,6 +3088,80 @@ DISAS_INSN(rtd)
     tmp = gen_load(s, OS_LONG, QREG_SP, 0, IS_USER(s));
     tcg_gen_addi_i32(tcg_ctx, QREG_SP, QREG_SP, offset + 4);
     gen_jmp(s, tmp);
+}
+
+/*
+ * PACK and UNPK convert between two unpacked BCD digits, in bits 11-8 and
+ * 3-0 of a word, and a packed byte, adding the adjustment word that follows
+ * the opcode to the unpacked form. The condition codes do not change. In
+ * memory the unpacked digits are a big endian word: through -(An) its low
+ * byte, at the higher address, comes first.
+ */
+DISAS_INSN(pack)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    uint16_t adj = read_im16(env, s);
+    TCGv src = tcg_temp_new(tcg_ctx);
+    TCGv hi = tcg_temp_new(tcg_ctx);
+
+    if (insn & 8) {
+        TCGv lo_byte = gen_ea_mode(env, s, 4, REG(insn, 0), OS_BYTE,
+                                   tcg_ctx->NULL_QREG, NULL, EA_LOADU,
+                                   IS_USER(s));
+        TCGv hi_byte = gen_ea_mode(env, s, 4, REG(insn, 0), OS_BYTE,
+                                   tcg_ctx->NULL_QREG, NULL, EA_LOADU,
+                                   IS_USER(s));
+
+        tcg_gen_deposit_i32(tcg_ctx, src, lo_byte, hi_byte, 8, 8);
+    } else {
+        tcg_gen_mov_i32(tcg_ctx, src, DREG(insn, 0));
+    }
+    tcg_gen_addi_i32(tcg_ctx, src, src, adj);
+    tcg_gen_shri_i32(tcg_ctx, hi, src, 4);
+    tcg_gen_andi_i32(tcg_ctx, hi, hi, 0xf0);
+    tcg_gen_andi_i32(tcg_ctx, src, src, 0x0f);
+    tcg_gen_or_i32(tcg_ctx, src, src, hi);
+    if (insn & 8) {
+        gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, src, NULL, EA_STORE,
+                    IS_USER(s));
+    } else {
+        tcg_gen_deposit_i32(tcg_ctx, DREG(insn, 9), DREG(insn, 9), src, 0, 8);
+    }
+    tcg_temp_free(tcg_ctx, hi);
+    tcg_temp_free(tcg_ctx, src);
+}
+
+DISAS_INSN(unpk)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    uint16_t adj = read_im16(env, s);
+    TCGv src;
+    TCGv word = tcg_temp_new(tcg_ctx);
+    TCGv hi = tcg_temp_new(tcg_ctx);
+
+    if (insn & 8) {
+        src = gen_ea_mode(env, s, 4, REG(insn, 0), OS_BYTE,
+                          tcg_ctx->NULL_QREG, NULL, EA_LOADU, IS_USER(s));
+    } else {
+        src = DREG(insn, 0);
+    }
+    tcg_gen_shli_i32(tcg_ctx, hi, src, 4);
+    tcg_gen_andi_i32(tcg_ctx, hi, hi, 0x0f00);
+    tcg_gen_andi_i32(tcg_ctx, word, src, 0x0f);
+    tcg_gen_or_i32(tcg_ctx, word, word, hi);
+    tcg_gen_addi_i32(tcg_ctx, word, word, adj);
+    if (insn & 8) {
+        gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, word, NULL, EA_STORE,
+                    IS_USER(s));
+        tcg_gen_shri_i32(tcg_ctx, hi, word, 8);
+        gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, hi, NULL, EA_STORE,
+                    IS_USER(s));
+    } else {
+        tcg_gen_deposit_i32(tcg_ctx, DREG(insn, 9), DREG(insn, 9), word, 0,
+                            16);
+    }
+    tcg_temp_free(tcg_ctx, hi);
+    tcg_temp_free(tcg_ctx, word);
 }
 
 /* TRAPcc and TRAPV raise the trap exception when c holds, reporting the
@@ -6515,6 +6589,8 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(divw,      80c0, f0c0);
     INSN(sbcd_reg,  8100, f1f8, M68000);
     INSN(sbcd_mem,  8108, f1f8, M68000);
+    INSN(pack,      8140, f1f0, M68020_ISA);
+    INSN(unpk,      8180, f1f0, M68020_ISA);
     BASE(addsub,    9000, f000);
     INSN(undef,     90c0, f0c0, CF_ISA_A);
     INSN(subx_reg,  9180, f1f8, CF_ISA_A);

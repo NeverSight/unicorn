@@ -154,6 +154,90 @@ static void test_m68k_model_instructions(void)
     }
 }
 
+/* PACK and UNPK ran as OR. */
+static void test_m68k_pack_unpk(void)
+{
+    uc_engine *uc;
+    uint32_t d[2], a[2], ccr = 0;
+    uint8_t mem[2];
+    static const uint8_t digits[2] = {0x31, 0x32}; /* "12" */
+    static const uint16_t pack_reg[] = {0x8340, 0xcfd0};   /* pack %d0, %d1, #-0x3030 */
+    static const uint16_t unpk_reg[] = {0x8380, 0x3030};   /* unpk %d0, %d1, #0x3030 */
+    static const uint16_t pack_mem[] = {0x8348, 0xcfd0};   /* pack -(%a0), -(%a1), #-0x3030 */
+    static const uint16_t unpk_mem[] = {0x8388, 0x3030};   /* unpk -(%a0), -(%a1), #0x3030 */
+
+    d[0] = 0x3132;
+    d[1] = 0xaabbccdd;
+    TEST_CHECK(run_one(UC_CPU_M68K_M68040, pack_reg, 2, d, NULL, &uc) == -1);
+    TEST_CHECK(d[1] == 0xaabbcc12);
+    TEST_MSG("pack: d1 %x", d[1]);
+    OK(uc_reg_read(uc, UC_M68K_REG_SR, &ccr));
+    TEST_CHECK((ccr & 0x1f) == 0);
+    OK(uc_close(uc));
+
+    d[0] = 0x12;
+    d[1] = 0xaabbccdd;
+    TEST_CHECK(run_one(UC_CPU_M68K_M68040, unpk_reg, 2, d, NULL, NULL) == -1);
+    TEST_CHECK(d[1] == 0xaabb3132);
+    TEST_MSG("unpk: d1 %x", d[1]);
+
+    /* "12" at data_addr; A0 just past it */
+    a[0] = data_addr + 2;
+    a[1] = data_addr + 0x10;
+    {
+        uc_engine *u2;
+        uc_hook hook;
+        uint8_t code[4] = {pack_mem[0] >> 8, pack_mem[0] & 0xff,
+                           pack_mem[1] >> 8, pack_mem[1] & 0xff};
+        uint32_t sr = 0, sp = 0x21000;
+
+        OK(uc_open(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, &u2));
+        OK(uc_ctl_set_cpu_model(u2, UC_CPU_M68K_M68040));
+        OK(uc_mem_map(u2, code_start, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(u2, 0x20000, 0x2000, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(u2, code_start, code, sizeof(code)));
+        OK(uc_mem_write(u2, data_addr, digits, sizeof(digits)));
+        OK(uc_reg_write(u2, UC_M68K_REG_SR, &sr));
+        OK(uc_reg_write(u2, UC_M68K_REG_A7, &sp));
+        OK(uc_reg_write(u2, UC_M68K_REG_A0, &a[0]));
+        OK(uc_reg_write(u2, UC_M68K_REG_A1, &a[1]));
+        OK(uc_hook_add(u2, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
+        last_intno = -1;
+        OK(uc_emu_start(u2, code_start, code_start + 4, 0, 1));
+        TEST_CHECK(last_intno == -1);
+        OK(uc_reg_read(u2, UC_M68K_REG_A0, &a[0]));
+        OK(uc_reg_read(u2, UC_M68K_REG_A1, &a[1]));
+        OK(uc_mem_read(u2, data_addr + 0xf, mem, 1));
+        TEST_CHECK(a[0] == data_addr && a[1] == data_addr + 0xf);
+        TEST_CHECK(mem[0] == 0x12);
+        TEST_MSG("pack -(a0),-(a1): a0 %x a1 %x byte %02x", a[0], a[1], mem[0]);
+
+        /* unpk the byte back: A0 just past it, A1 past a free word */
+        code[0] = unpk_mem[0] >> 8;
+        code[1] = unpk_mem[0] & 0xff;
+        code[2] = unpk_mem[1] >> 8;
+        code[3] = unpk_mem[1] & 0xff;
+        OK(uc_mem_write(u2, code_start, code, sizeof(code)));
+        a[0] = data_addr + 0x10;
+        a[1] = data_addr + 0x22;
+        OK(uc_reg_write(u2, UC_M68K_REG_SR, &sr));
+        OK(uc_reg_write(u2, UC_M68K_REG_A0, &a[0]));
+        OK(uc_reg_write(u2, UC_M68K_REG_A1, &a[1]));
+        last_intno = -1;
+        OK(uc_emu_start(u2, code_start, code_start + 4, 0, 1));
+        TEST_CHECK(last_intno == -1);
+        OK(uc_reg_read(u2, UC_M68K_REG_A0, &a[0]));
+        OK(uc_reg_read(u2, UC_M68K_REG_A1, &a[1]));
+        OK(uc_mem_read(u2, data_addr + 0x20, mem, 2));
+        TEST_CHECK(a[0] == data_addr + 0xf && a[1] == data_addr + 0x20);
+        TEST_CHECK(mem[0] == 0x31 && mem[1] == 0x32);
+        TEST_MSG("unpk -(a0),-(a1): a0 %x a1 %x bytes %02x %02x", a[0], a[1],
+                 mem[0], mem[1]);
+        OK(uc_close(u2));
+    }
+}
+
 TEST_LIST = {{"test_m68k_operand_classes", test_m68k_operand_classes},
              {"test_m68k_model_instructions", test_m68k_model_instructions},
+             {"test_m68k_pack_unpk", test_m68k_pack_unpk},
              {NULL, NULL}};
