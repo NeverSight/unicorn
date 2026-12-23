@@ -4,7 +4,8 @@
  *  Copyright (c) 2003-2007 Jocelyn Mayer
  *
  *  Modified by NeverD contributors, 2026-12-23: single-precision helpers
- *  that round once; the reciprocal estimate of a zero is an infinity.
+ *  that round once; the reciprocal estimate of a zero is an infinity;
+ *  float-to-integer conversions saturate and always update FI.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -830,19 +831,23 @@ static void float_invalid_cvt(CPUPPCState *env, bool set_fprc,
     }
 }
 
+/*
+ * An out-of-range operand converts to the saturated integer; only a NaN
+ * gives NANVAL. FI is updated even when the conversion is exact.
+ */
 #define FPU_FCTI(op, cvt, nanval)                                      \
 uint64_t helper_##op(CPUPPCState *env, float64 arg)                    \
 {                                                                      \
     uint64_t ret = float64_to_##cvt(arg, &env->fp_status);             \
     int status = get_float_exception_flags(&env->fp_status);           \
                                                                        \
-    if (unlikely(status)) {                                            \
-        if (status & float_flag_invalid) {                             \
-            float_invalid_cvt(env, 1, GETPC(), float64_classify(arg)); \
+    if (unlikely(status & float_flag_invalid)) {                       \
+        float_invalid_cvt(env, 1, GETPC(), float64_classify(arg));     \
+        if (float64_is_any_nan(arg)) {                                 \
             ret = nanval;                                              \
         }                                                              \
-        do_float_check_status(env, GETPC());                           \
     }                                                                  \
+    do_float_check_status(env, GETPC());                               \
     return ret;                                                        \
 }
 

@@ -7,7 +7,8 @@
  * them as if the fields were zero. The translator raised an illegal
  * instruction for many of them. Extended-opcode bits are not reserved
  * fields: mcrf with a nonzero extended opcode is illegal, as is dcbf with
- * an L value no form defines. */
+ * an L value no form defines. Separately, fctiw saturated an out-of-range
+ * operand to 0x80000000, the NaN result, and left FI stale when exact. */
 
 static const uint64_t code_start = 0x10000;
 static const uint64_t data_start = 0x20000;
@@ -97,6 +98,49 @@ static void test_ppc_lwzx_bit31_loads(void)
     OK(uc_close(uc));
 }
 
+static uint64_t fctiw(uint64_t f2, uint32_t fpscr_in, uint32_t *fpscr_out)
+{
+    uc_engine *uc = open_ppc(0xfc20101c); /* fctiw 1, 2 */
+    uint64_t f1 = 0;
+
+    OK(uc_reg_write(uc, UC_PPC_REG_FPSCR, &fpscr_in));
+    OK(uc_reg_write(uc, UC_PPC_REG_FPR2, &f2));
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_PPC_REG_FPR1, &f1));
+    OK(uc_reg_read(uc, UC_PPC_REG_FPSCR, fpscr_out));
+    OK(uc_close(uc));
+    return f1;
+}
+
+static void test_ppc_fctiw_saturates(void)
+{
+    uint32_t fpscr = 0;
+    uint64_t f1;
+
+    /* 1e10 saturates to 0x7fffffff, with VXCVI */
+    f1 = fctiw(0x4202a05f20000000ULL, 0, &fpscr);
+    TEST_CHECK((uint32_t)f1 == 0x7fffffff);
+    TEST_CHECK((fpscr & 0x100) != 0);
+    TEST_MSG("1e10: f1 0x%016" PRIx64 " fpscr 0x%08x", f1, fpscr);
+
+    /* -1e10 saturates to 0x80000000 */
+    f1 = fctiw(0xc202a05f20000000ULL, 0, &fpscr);
+    TEST_CHECK((uint32_t)f1 == 0x80000000);
+    TEST_MSG("-1e10: f1 0x%016" PRIx64, f1);
+
+    /* a NaN converts to 0x80000000 */
+    f1 = fctiw(0x7ff8000000000000ULL, 0, &fpscr);
+    TEST_CHECK((uint32_t)f1 == 0x80000000);
+    TEST_MSG("NaN: f1 0x%016" PRIx64, f1);
+
+    /* 3.0 converts exactly, and FI is cleared */
+    f1 = fctiw(0x4008000000000000ULL, 0x00020000, &fpscr);
+    TEST_CHECK((uint32_t)f1 == 3);
+    TEST_CHECK((fpscr & 0x00020000) == 0);
+    TEST_MSG("3.0: f1 0x%016" PRIx64 " fpscr 0x%08x", f1, fpscr);
+}
+
 TEST_LIST = {{"test_ppc_invalid_forms", test_ppc_invalid_forms},
              {"test_ppc_lwzx_bit31_loads", test_ppc_lwzx_bit31_loads},
+             {"test_ppc_fctiw_saturates", test_ppc_fctiw_saturates},
              {NULL, NULL}};
