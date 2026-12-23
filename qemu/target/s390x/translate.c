@@ -2724,6 +2724,13 @@ static DisasJumpType op_icm(DisasContext *s, DisasOps *o)
         ccm = ((1ull << len) - 1) << pos;
         break;
 
+    case 0:
+        /* Access exceptions are recognized for the first byte. */
+        tcg_gen_qemu_ld8u(tcg_ctx, tmp, o->in2, get_mem_index(s));
+        tcg_temp_free_i64(tcg_ctx, tmp);
+        gen_op_movi_cc(s, 0);
+        return DISAS_NEXT;
+
     default:
         /* This is going to be a sequence of loads and inserts.  */
         pos = base + 32 - 8;
@@ -2733,7 +2740,7 @@ static DisasJumpType op_icm(DisasContext *s, DisasOps *o)
                 tcg_gen_qemu_ld8u(tcg_ctx, tmp, o->in2, get_mem_index(s));
                 tcg_gen_addi_i64(tcg_ctx, o->in2, o->in2, 1);
                 tcg_gen_deposit_i64(tcg_ctx, o->out, o->out, tmp, pos, 8);
-                ccm |= 0xff << pos;
+                ccm |= 0xffull << pos;
             }
             m3 = (m3 << 1) & 0xf;
             pos -= 8;
@@ -3058,6 +3065,34 @@ static DisasJumpType op_ld64(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     tcg_gen_qemu_ld64(tcg_ctx, o->out, o->in2, get_mem_index(s));
+    return DISAS_NEXT;
+}
+
+/*
+ * The relative-long loads and stores of words and doublewords require an
+ * operand aligned to its size: a specification exception otherwise.
+ */
+static DisasJumpType op_ld32s_al(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    tcg_gen_qemu_ld_i64(tcg_ctx, o->out, o->in2, get_mem_index(s),
+                        MO_TESL | MO_ALIGN);
+    return DISAS_NEXT;
+}
+
+static DisasJumpType op_ld32u_al(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    tcg_gen_qemu_ld_i64(tcg_ctx, o->out, o->in2, get_mem_index(s),
+                        MO_TEUL | MO_ALIGN);
+    return DISAS_NEXT;
+}
+
+static DisasJumpType op_ld64_al(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    tcg_gen_qemu_ld_i64(tcg_ctx, o->out, o->in2, get_mem_index(s),
+                        MO_TEQ | MO_ALIGN);
     return DISAS_NEXT;
 }
 
@@ -4832,6 +4867,22 @@ static DisasJumpType op_st64(DisasContext *s, DisasOps *o)
     return DISAS_NEXT;
 }
 
+static DisasJumpType op_st32_al(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    tcg_gen_qemu_st_i64(tcg_ctx, o->in1, o->in2, get_mem_index(s),
+                        MO_TEUL | MO_ALIGN);
+    return DISAS_NEXT;
+}
+
+static DisasJumpType op_st64_al(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    tcg_gen_qemu_st_i64(tcg_ctx, o->in1, o->in2, get_mem_index(s),
+                        MO_TEQ | MO_ALIGN);
+    return DISAS_NEXT;
+}
+
 static DisasJumpType op_stam(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -6340,11 +6391,20 @@ static void in2_mri2_16u(DisasContext *s, DisasOps *o)
 }
 #define SPEC_in2_mri2_16u 0
 
+static void in2_mri2_16s(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    in2_ri2(s, o);
+    tcg_gen_qemu_ld16s(tcg_ctx, o->in2, o->in2, get_mem_index(s));
+}
+#define SPEC_in2_mri2_16s 0
+
 static void in2_mri2_32s(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     in2_ri2(s, o);
-    tcg_gen_qemu_ld32s(tcg_ctx, o->in2, o->in2, get_mem_index(s));
+    tcg_gen_qemu_ld_i64(tcg_ctx, o->in2, o->in2, get_mem_index(s),
+                        MO_TESL | MO_ALIGN);
 }
 #define SPEC_in2_mri2_32s 0
 
@@ -6352,7 +6412,8 @@ static void in2_mri2_32u(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     in2_ri2(s, o);
-    tcg_gen_qemu_ld32u(tcg_ctx, o->in2, o->in2, get_mem_index(s));
+    tcg_gen_qemu_ld_i64(tcg_ctx, o->in2, o->in2, get_mem_index(s),
+                        MO_TEUL | MO_ALIGN);
 }
 #define SPEC_in2_mri2_32u 0
 
@@ -6360,7 +6421,8 @@ static void in2_mri2_64(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     in2_ri2(s, o);
-    tcg_gen_qemu_ld64(tcg_ctx, o->in2, o->in2, get_mem_index(s));
+    tcg_gen_qemu_ld_i64(tcg_ctx, o->in2, o->in2, get_mem_index(s),
+                        MO_TEQ | MO_ALIGN);
 }
 #define SPEC_in2_mri2_64 0
 
