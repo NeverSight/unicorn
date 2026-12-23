@@ -24,7 +24,7 @@
    privilege; TRAPcc, TPF, TRAPV and RTR; CMP2, the PC after a CHK2 trap,
    and CMP2 and CHK2 operands that are not control addresses, and their
    base register; stores to PC-relative and immediate operands, and TAS of
-   an address register. */
+   an address register; BKPT. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -2854,9 +2854,12 @@ DISAS_INSN(swap)
     gen_logic_cc(s, reg, OS_LONG);
 }
 
+/* With no debugger to acknowledge the breakpoint cycle the processor takes
+ * the illegal instruction exception. EXCP_DEBUG left the run loop and came
+ * back to this instruction, forever. */
 DISAS_INSN(bkpt)
 {
-    gen_exception(s, s->base.pc_next, EXCP_DEBUG);
+    gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
 }
 
 DISAS_INSN(pea)

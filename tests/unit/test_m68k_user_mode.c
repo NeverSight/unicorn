@@ -284,7 +284,38 @@ static void test_m68k_unalterable_operands(void)
     }
 }
 
+/* BKPT raised a debug exit that the run loop answered by running BKPT
+ * again: uc_emu_start never returned. With no debugger it takes the
+ * illegal instruction exception. The timeout bounds the old behavior. */
+static void test_m68k_bkpt(void)
+{
+    static const uint16_t bkpt[] = {0x4848, 0x484f}; /* bkpt #0, bkpt #7 */
+
+    for (size_t i = 0; i < 2; i++) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint8_t code[2] = {bkpt[i] >> 8, bkpt[i] & 0xff};
+        uint32_t sr = 0, sp = (uint32_t)stack_top, pc = 0;
+
+        OK(uc_open(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, &uc));
+        OK(uc_ctl_set_cpu_model(uc, UC_CPU_M68K_M68040));
+        OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x20000, 0x2000, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, code_start, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_M68K_REG_SR, &sr));
+        OK(uc_reg_write(uc, UC_M68K_REG_A7, &sp));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
+        last_intno = -1;
+        OK(uc_emu_start(uc, code_start, code_start + 2, 2 * 1000 * 1000, 0));
+        OK(uc_reg_read(uc, UC_M68K_REG_PC, &pc));
+        TEST_CHECK(last_intno == 4 && pc == code_start);
+        TEST_MSG("bkpt %04x: intno %d, pc %x", bkpt[i], last_intno, pc);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_m68k_move_from_sr_privilege", test_m68k_move_from_sr_privilege},
+             {"test_m68k_bkpt", test_m68k_bkpt},
              {"test_m68k_unalterable_operands", test_m68k_unalterable_operands},
              {"test_m68k_cmp2_chk2", test_m68k_cmp2_chk2},
              {"test_m68k_trapcc", test_m68k_trapcc},
