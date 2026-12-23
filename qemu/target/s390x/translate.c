@@ -10,7 +10,7 @@
  *  result pair; the LOCFHR source word; the LCBB result word; CVDG; the
  *  CKSM register pair; the LDER format; RISBHG, RISBLG and the test-only
  *  forms of RNSBG, ROSBG and RXSBG; the R0 operand address of CKSM, CSP
- *  and CSPG.
+ *  and CSPG; the CLFIT and CLGIT immediates.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

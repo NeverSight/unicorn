@@ -4,7 +4,8 @@
  * Copyright (C) 2019 Red Hat Inc
  *
  * Modified by NeverD contributors, 2026-12-23: the VSLDB shift range;
- * VCKSM; the VERLL and VERLLV rotate counts; the VISTR element size.
+ * VCKSM; the VERLL and VERLLV rotate counts; the VISTR element size; the
+ * VREP element index.
  *
  * Authors:
  *   David Hildenbrand <david@redhat.com>
@@ -60,7 +61,7 @@
 #define FPF_LONG        3
 #define FPF_EXT         4
 
-static inline bool valid_vec_element(uint8_t enr, MemOp es)
+static inline bool valid_vec_element(uint16_t enr, MemOp es)
 {
     return !(enr & ~(NUM_VEC_ELEMENTS(es) - 1));
 }
@@ -895,7 +896,8 @@ static DisasJumpType op_vpdi(DisasContext *s, DisasOps *o)
 static DisasJumpType op_vrep(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    const uint8_t enr = get_field(s, i2);
+    /* I2 is 16 bits wide: an index past the last element is an error */
+    const uint16_t enr = get_field(s, i2);
     const uint8_t es = get_field(s, m4);
 
     if (es > ES_64 || !valid_vec_element(enr, es)) {
