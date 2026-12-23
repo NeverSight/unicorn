@@ -10,7 +10,8 @@
  *  result pair; the LOCFHR source word; the LCBB result word; CVDG; the
  *  CKSM register pair; the LDER format; RISBHG, RISBLG and the test-only
  *  forms of RNSBG, ROSBG and RXSBG; the R0 operand address of CKSM, CSP
- *  and CSPG; the CLFIT and CLGIT immediates.
+ *  and CSPG; the CLFIT and CLGIT immediates; the miscellaneous-instruction-
+ *  extensions facilities 2 and 3, from upstream QEMU.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -660,6 +661,7 @@ static void gen_op_calc_cc(DisasContext *s)
     case CC_OP_NZ_F64:
     case CC_OP_FLOGR:
     case CC_OP_LCBB:
+    case CC_OP_MULS_32:
         /* 1 argument */
         gen_helper_calc_cc(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, local_cc_op, dummy, tcg_ctx->cc_dst, dummy);
         break;
@@ -673,6 +675,7 @@ static void gen_op_calc_cc(DisasContext *s)
     case CC_OP_SLA:
     case CC_OP_NZ_F128:
     case CC_OP_VC:
+    case CC_OP_MULS_64:
         /* 2 arguments */
         gen_helper_calc_cc(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, local_cc_op, tcg_ctx->cc_src, tcg_ctx->cc_dst, dummy);
         break;
@@ -1523,6 +1526,13 @@ static DisasJumpType op_and(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     tcg_gen_and_i64(tcg_ctx, o->out, o->in1, o->in2);
+    return DISAS_NEXT;
+}
+
+static DisasJumpType op_andc(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    tcg_gen_andc_i64(tcg_ctx, o->out, o->in1, o->in2);
     return DISAS_NEXT;
 }
 
@@ -3172,7 +3182,13 @@ static DisasJumpType op_loc(DisasContext *s, DisasOps *o)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     DisasCompare c;
 
-    disas_jcc(s, &c, get_field(s, m3));
+    if (have_field(s, m3)) {
+        /* LOAD * ON CONDITION */
+        disas_jcc(s, &c, get_field(s, m3));
+    } else {
+        /* SELECT */
+        disas_jcc(s, &c, get_field(s, m4));
+    }
 
     if (c.is_64) {
         tcg_gen_movcond_i64(tcg_ctx, c.cond, o->out, c.u.s64.a, c.u.s64.b,
@@ -3598,6 +3614,14 @@ static DisasJumpType op_mvcin(DisasContext *s, DisasOps *o)
     return DISAS_NEXT;
 }
 
+static DisasJumpType op_mvcrl(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    gen_helper_mvcrl(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[0], o->addr1,
+                     o->in2);
+    return DISAS_NEXT;
+}
+
 static DisasJumpType op_mvcl(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -3750,6 +3774,13 @@ static DisasJumpType op_mul128(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     tcg_gen_mulu2_i64(tcg_ctx, o->out2, o->out, o->in1, o->in2);
+    return DISAS_NEXT;
+}
+
+static DisasJumpType op_muls128(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    tcg_gen_muls2_i64(tcg_ctx, o->out2, o->out, o->in1, o->in2);
     return DISAS_NEXT;
 }
 
@@ -3917,6 +3948,34 @@ static DisasJumpType op_or(DisasContext *s, DisasOps *o)
     return DISAS_NEXT;
 }
 
+static DisasJumpType op_orc(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    tcg_gen_orc_i64(tcg_ctx, o->out, o->in1, o->in2);
+    return DISAS_NEXT;
+}
+
+static DisasJumpType op_nand(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    tcg_gen_nand_i64(tcg_ctx, o->out, o->in1, o->in2);
+    return DISAS_NEXT;
+}
+
+static DisasJumpType op_nor(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    tcg_gen_nor_i64(tcg_ctx, o->out, o->in1, o->in2);
+    return DISAS_NEXT;
+}
+
+static DisasJumpType op_nxor(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    tcg_gen_eqv_i64(tcg_ctx, o->out, o->in1, o->in2);
+    return DISAS_NEXT;
+}
+
 static DisasJumpType op_ori(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -4002,7 +4061,14 @@ static DisasJumpType op_pku(DisasContext *s, DisasOps *o)
 static DisasJumpType op_popcnt(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    gen_helper_popcnt(tcg_ctx, o->out, o->in2);
+    const uint8_t m3 = get_field(s, m3);
+
+    if ((m3 & 8) && s390_has_feat(s->uc, S390_FEAT_MISC_INSTRUCTION_EXT3)) {
+        /* the population count of the whole register */
+        tcg_gen_ctpop_i64(tcg_ctx, o->out, o->in2);
+    } else {
+        gen_helper_popcnt(tcg_ctx, o->out, o->in2);
+    }
     return DISAS_NEXT;
 }
 
@@ -5619,6 +5685,17 @@ static void cout_nz64(DisasContext *s, DisasOps *o)
     gen_op_update1_cc_i64(s, CC_OP_NZ, o->out);
 }
 
+static void cout_muls32(DisasContext *s, DisasOps *o)
+{
+    gen_op_update1_cc_i64(s, CC_OP_MULS_32, o->out);
+}
+
+static void cout_muls64(DisasContext *s, DisasOps *o)
+{
+    /* out contains "high" part, out2 contains "low" part of 128 bit result */
+    gen_op_update2_cc_i64(s, CC_OP_MULS_64, o->out, o->out2);
+}
+
 static void cout_s32(DisasContext *s, DisasOps *o)
 {
     gen_op_update1_cc_i64(s, CC_OP_LTGT0_32, o->out);
@@ -5759,6 +5836,13 @@ static void wout_r1_32h(DisasContext *s, DisasOps *o)
     store_reg32h_i64(tcg_ctx, get_field(s, r1), o->out);
 }
 #define SPEC_wout_r1_32h 0
+
+static void wout_out2_r1(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    store_reg(tcg_ctx, get_field(s, r1), o->out2);
+}
+#define SPEC_wout_out2_r1 0
 
 static void wout_r1_P32(DisasContext *s, DisasOps *o)
 {
@@ -5998,6 +6082,14 @@ static void in1_r2_sr32(DisasContext *s, DisasOps *o)
     tcg_gen_shri_i64(tcg_ctx, o->in1, tcg_ctx->regs[get_field(s, r2)], 32);
 }
 #define SPEC_in1_r2_sr32 0
+
+static void in1_r3_sr32(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    o->in1 = tcg_temp_new_i64(tcg_ctx);
+    tcg_gen_shri_i64(tcg_ctx, o->in1, tcg_ctx->regs[get_field(s, r3)], 32);
+}
+#define SPEC_in1_r3_sr32 0
 
 static void in1_r3(DisasContext *s, DisasOps *o)
 {
@@ -6399,6 +6491,16 @@ static void in2_m2_64(DisasContext *s, DisasOps *o)
 }
 #define SPEC_in2_m2_64 0
 
+/* A branch address in memory, wrapped to the addressing mode */
+static void in2_m2_64w(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    in2_a2(s, o);
+    tcg_gen_qemu_ld64(tcg_ctx, o->in2, o->in2, get_mem_index(s));
+    gen_addi_and_wrap_i64(s, o->in2, o->in2, 0);
+}
+#define SPEC_in2_m2_64w 0
+
 static void in2_m2_64a(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -6569,6 +6671,8 @@ enum DisasInsnEnum {
 #define FAC_HW          S390_FEAT_STFLE_45 /* high-word */
 #define FAC_IEEEE_SIM   S390_FEAT_FLOATING_POINT_SUPPPORT_ENH /* IEEE-exception-simulation */
 #define FAC_MIE         S390_FEAT_STFLE_49 /* misc-instruction-extensions */
+#define FAC_MIE2        S390_FEAT_MISC_INSTRUCTION_EXT /* facility 2 */
+#define FAC_MIE3        S390_FEAT_MISC_INSTRUCTION_EXT3 /* facility 3 */
 #define FAC_LAT         S390_FEAT_STFLE_49 /* load-and-trap */
 #define FAC_LOC         S390_FEAT_STFLE_45 /* load/store on condition 1 */
 #define FAC_LOC2        S390_FEAT_STFLE_53 /* load/store on condition 2 */

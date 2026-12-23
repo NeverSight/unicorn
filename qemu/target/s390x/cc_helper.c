@@ -3,6 +3,8 @@
  *
  *  Copyright (c) 2009 Ulrich Hecht
  *  Copyright (c) 2009 Alexander Graf
+ *  Modified by NeverD contributors, 2026-12-23: the condition codes of the
+ *  multiplies that check overflow, from upstream QEMU.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -371,6 +373,34 @@ static uint32_t cc_calc_flogr(uint64_t dst)
     return dst ? 2 : 0;
 }
 
+/* MSC and MSRKC: the full 64-bit product of two 32-bit factors */
+static uint32_t cc_calc_muls_32(int64_t res)
+{
+    const int64_t tmp = res >> 31;
+
+    if (!res) {
+        return 0;
+    } else if (tmp && tmp != -1) {
+        return 3;
+    } else if (res < 0) {
+        return 1;
+    }
+    return 2;
+}
+
+/* MSGC and MSGRKC: the 128-bit product, high half in res_high */
+static uint64_t cc_calc_muls_64(int64_t res_high, uint64_t res_low)
+{
+    if (!res_high && !res_low) {
+        return 0;
+    } else if (res_high + (res_low >> 63) != 0) {
+        return 3;
+    } else if (res_high < 0) {
+        return 1;
+    }
+    return 2;
+}
+
 static uint32_t cc_calc_lcbb(uint64_t dst)
 {
     return dst == 16 ? 0 : 3;
@@ -500,6 +530,12 @@ static uint32_t do_calc_cc(CPUS390XState *env, uint32_t cc_op,
         break;
     case CC_OP_VC:
         r = cc_calc_vc(src, dst);
+        break;
+    case CC_OP_MULS_32:
+        r = cc_calc_muls_32(dst);
+        break;
+    case CC_OP_MULS_64:
+        r = cc_calc_muls_64(src, dst);
         break;
 
     case CC_OP_NZ_F32:
