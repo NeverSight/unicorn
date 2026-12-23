@@ -3,6 +3,9 @@
  *
  *  Copyright (c) 2003-2007 Jocelyn Mayer
  *
+ *  Modified by NeverD contributors, 2026-12-23: single-precision helpers
+ *  that round once; the reciprocal estimate of a zero is an infinity.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -684,10 +687,40 @@ float64 helper_fadd(CPUPPCState *env, float64 arg1, float64 arg2)
     return ret;
 }
 
+/* fadds - fadds. */
+float64 helper_fadds(CPUPPCState *env, float64 arg1, float64 arg2)
+{
+    float64 ret = float64r32_add(arg1, arg2, &env->fp_status);
+    int status = get_float_exception_flags(&env->fp_status);
+
+    if (unlikely(status & float_flag_invalid)) {
+        float_invalid_op_addsub(env, 1, GETPC(),
+                                float64_classify(arg1) |
+                                float64_classify(arg2));
+    }
+
+    return ret;
+}
+
 /* fsub - fsub. */
 float64 helper_fsub(CPUPPCState *env, float64 arg1, float64 arg2)
 {
     float64 ret = float64_sub(arg1, arg2, &env->fp_status);
+    int status = get_float_exception_flags(&env->fp_status);
+
+    if (unlikely(status & float_flag_invalid)) {
+        float_invalid_op_addsub(env, 1, GETPC(),
+                                float64_classify(arg1) |
+                                float64_classify(arg2));
+    }
+
+    return ret;
+}
+
+/* fsubs - fsubs. */
+float64 helper_fsubs(CPUPPCState *env, float64 arg1, float64 arg2)
+{
+    float64 ret = float64r32_sub(arg1, arg2, &env->fp_status);
     int status = get_float_exception_flags(&env->fp_status);
 
     if (unlikely(status & float_flag_invalid)) {
@@ -725,6 +758,21 @@ float64 helper_fmul(CPUPPCState *env, float64 arg1, float64 arg2)
     return ret;
 }
 
+/* fmuls - fmuls. */
+float64 helper_fmuls(CPUPPCState *env, float64 arg1, float64 arg2)
+{
+    float64 ret = float64r32_mul(arg1, arg2, &env->fp_status);
+    int status = get_float_exception_flags(&env->fp_status);
+
+    if (unlikely(status & float_flag_invalid)) {
+        float_invalid_op_mul(env, 1, GETPC(),
+                             float64_classify(arg1) |
+                             float64_classify(arg2));
+    }
+
+    return ret;
+}
+
 static void float_invalid_op_div(CPUPPCState *env, bool set_fprc,
                                  uintptr_t retaddr, int classes)
 {
@@ -740,24 +788,37 @@ static void float_invalid_op_div(CPUPPCState *env, bool set_fprc,
     }
 }
 
-/* fdiv - fdiv. */
-float64 helper_fdiv(CPUPPCState *env, float64 arg1, float64 arg2)
+static float64 do_fdiv(CPUPPCState *env, float64 arg1, float64 arg2,
+                       bool single, uintptr_t retaddr)
 {
-    float64 ret = float64_div(arg1, arg2, &env->fp_status);
+    float64 ret = single ? float64r32_div(arg1, arg2, &env->fp_status)
+                         : float64_div(arg1, arg2, &env->fp_status);
     int status = get_float_exception_flags(&env->fp_status);
 
     if (unlikely(status)) {
         if (status & float_flag_invalid) {
-            float_invalid_op_div(env, 1, GETPC(),
+            float_invalid_op_div(env, 1, retaddr,
                                  float64_classify(arg1) |
                                  float64_classify(arg2));
         }
         if (status & float_flag_divbyzero) {
-            float_zero_divide_excp(env, GETPC());
+            float_zero_divide_excp(env, retaddr);
         }
     }
 
     return ret;
+}
+
+/* fdiv - fdiv. */
+float64 helper_fdiv(CPUPPCState *env, float64 arg1, float64 arg2)
+{
+    return do_fdiv(env, arg1, arg2, false, GETPC());
+}
+
+/* fdivs - fdivs. */
+float64 helper_fdivs(CPUPPCState *env, float64 arg1, float64 arg2)
+{
+    return do_fdiv(env, arg1, arg2, true, GETPC());
 }
 
 static void float_invalid_cvt(CPUPPCState *env, bool set_fprc,
@@ -895,22 +956,40 @@ static void NAME(CPUPPCState *env, TP arg1, TP arg2, TP arg3,           \
 FPU_MADDSUB_UPDATE(float32_maddsub_update_excp, float32)
 FPU_MADDSUB_UPDATE(float64_maddsub_update_excp, float64)
 
+/*
+ * The single-precision forms round the exact result once, to single
+ * precision, rather than to double and then to single.
+ */
+static uint64_t do_fmadd(CPUPPCState *env, uint64_t arg1, uint64_t arg2,
+                         uint64_t arg3, int madd_flags, bool single,
+                         uintptr_t retaddr)
+{
+    uint32_t flags;
+    float64 ret = single
+        ? float64r32_muladd(arg1, arg2, arg3, madd_flags, &env->fp_status)
+        : float64_muladd(arg1, arg2, arg3, madd_flags, &env->fp_status);
+
+    flags = get_float_exception_flags(&env->fp_status);
+    if (flags) {
+        if (flags & float_flag_invalid) {
+            float64_maddsub_update_excp(env, arg1, arg2, arg3,
+                                        madd_flags, retaddr);
+        }
+        do_float_check_status(env, retaddr);
+    }
+    return ret;
+}
+
 #define FPU_FMADD(op, madd_flags)                                       \
 uint64_t helper_##op(CPUPPCState *env, uint64_t arg1,                   \
                      uint64_t arg2, uint64_t arg3)                      \
 {                                                                       \
-    uint32_t flags;                                                     \
-    float64 ret = float64_muladd(arg1, arg2, arg3, madd_flags,          \
-                                 &env->fp_status);                      \
-    flags = get_float_exception_flags(&env->fp_status);                 \
-    if (flags) {                                                        \
-        if (flags & float_flag_invalid) {                               \
-            float64_maddsub_update_excp(env, arg1, arg2, arg3,          \
-                                        madd_flags, GETPC());           \
-        }                                                               \
-        do_float_check_status(env, GETPC());                            \
-    }                                                                   \
-    return ret;                                                         \
+    return do_fmadd(env, arg1, arg2, arg3, madd_flags, false, GETPC()); \
+}                                                                       \
+uint64_t helper_##op##s(CPUPPCState *env, uint64_t arg1,                \
+                        uint64_t arg2, uint64_t arg3)                   \
+{                                                                       \
+    return do_fmadd(env, arg1, arg2, arg3, madd_flags, true, GETPC());  \
 }
 
 #define MADD_FLGS 0
@@ -940,21 +1019,60 @@ uint64_t helper_frsp(CPUPPCState *env, uint64_t arg)
     return farg.ll;
 }
 
-/* fsqrt - fsqrt. */
-float64 helper_fsqrt(CPUPPCState *env, float64 arg)
+static float64 do_fsqrt(CPUPPCState *env, float64 arg, bool single,
+                        uintptr_t retaddr)
 {
-    float64 ret = float64_sqrt(arg, &env->fp_status);
+    float64 ret = single ? float64r32_sqrt(arg, &env->fp_status)
+                         : float64_sqrt(arg, &env->fp_status);
     int status = get_float_exception_flags(&env->fp_status);
 
     if (unlikely(status & float_flag_invalid)) {
         if (unlikely(float64_is_any_nan(arg))) {
             if (unlikely(float64_is_signaling_nan(arg, &env->fp_status))) {
                 /* sNaN square root */
-                float_invalid_op_vxsnan(env, GETPC());
+                float_invalid_op_vxsnan(env, retaddr);
             }
         } else {
             /* Square root of a negative nonzero number */
-            float_invalid_op_vxsqrt(env, 1, GETPC());
+            float_invalid_op_vxsqrt(env, 1, retaddr);
+        }
+    }
+
+    return ret;
+}
+
+/* fsqrt - fsqrt. */
+float64 helper_fsqrt(CPUPPCState *env, float64 arg)
+{
+    return do_fsqrt(env, arg, false, GETPC());
+}
+
+/* fsqrts - fsqrts. */
+float64 helper_fsqrts(CPUPPCState *env, float64 arg)
+{
+    return do_fsqrt(env, arg, true, GETPC());
+}
+
+/*
+ * "Estimate" the reciprocal with actual division. The reciprocal of a
+ * zero is an infinity of its sign, with ZX.
+ */
+static float64 do_fre(CPUPPCState *env, float64 arg, bool single,
+                      uintptr_t retaddr)
+{
+    float64 ret = single ? float64r32_div(float64_one, arg, &env->fp_status)
+                         : float64_div(float64_one, arg, &env->fp_status);
+    int status = get_float_exception_flags(&env->fp_status);
+
+    if (unlikely(status)) {
+        if (status & float_flag_invalid) {
+            if (float64_is_signaling_nan(arg, &env->fp_status)) {
+                /* sNaN reciprocal */
+                float_invalid_op_vxsnan(env, retaddr);
+            }
+        }
+        if (status & float_flag_divbyzero) {
+            float_zero_divide_excp(env, retaddr);
         }
     }
 
@@ -964,71 +1082,53 @@ float64 helper_fsqrt(CPUPPCState *env, float64 arg)
 /* fre - fre. */
 float64 helper_fre(CPUPPCState *env, float64 arg)
 {
-    /* "Estimate" the reciprocal with actual division.  */
-    float64 ret = float64_div(float64_one, arg, &env->fp_status);
-    int status = get_float_exception_flags(&env->fp_status);
-
-    if (unlikely(status)) {
-        if (status & float_flag_invalid) {
-            if (float64_is_signaling_nan(arg, &env->fp_status)) {
-                /* sNaN reciprocal */
-                float_invalid_op_vxsnan(env, GETPC());
-            }
-        }
-        if (status & float_flag_divbyzero) {
-            float_zero_divide_excp(env, GETPC());
-            /* For FPSCR.ZE == 0, the result is 1/2.  */
-            ret = float64_set_sign(float64_half, float64_is_neg(arg));
-        }
-    }
-
-    return ret;
+    return do_fre(env, arg, false, GETPC());
 }
 
 /* fres - fres. */
 uint64_t helper_fres(CPUPPCState *env, uint64_t arg)
 {
-    CPU_DoubleU farg;
-    float32 f32;
-
-    farg.ll = arg;
-
-    if (unlikely(float64_is_signaling_nan(farg.d, &env->fp_status))) {
-        /* sNaN reciprocal */
-        float_invalid_op_vxsnan(env, GETPC());
-    }
-    farg.d = float64_div(float64_one, farg.d, &env->fp_status);
-    f32 = float64_to_float32(farg.d, &env->fp_status);
-    farg.d = float32_to_float64(f32, &env->fp_status);
-
-    return farg.ll;
+    return do_fre(env, arg, true, GETPC());
 }
 
-/* frsqrte  - frsqrte. */
-float64 helper_frsqrte(CPUPPCState *env, float64 arg)
+static float64 do_frsqrte(CPUPPCState *env, float64 arg, bool single,
+                          uintptr_t retaddr)
 {
     /* "Estimate" the reciprocal with actual division.  */
     float64 rets = float64_sqrt(arg, &env->fp_status);
-    float64 retd = float64_div(float64_one, rets, &env->fp_status);
+    float64 retd = single ? float64r32_div(float64_one, rets, &env->fp_status)
+                          : float64_div(float64_one, rets, &env->fp_status);
     int status = get_float_exception_flags(&env->fp_status);
 
     if (unlikely(status)) {
         if (status & float_flag_invalid) {
             if (float64_is_signaling_nan(arg, &env->fp_status)) {
                 /* sNaN reciprocal */
-                float_invalid_op_vxsnan(env, GETPC());
+                float_invalid_op_vxsnan(env, retaddr);
             } else {
                 /* Square root of a negative nonzero number */
-                float_invalid_op_vxsqrt(env, 1, GETPC());
+                float_invalid_op_vxsqrt(env, 1, retaddr);
             }
         }
         if (status & float_flag_divbyzero) {
             /* Reciprocal of (square root of) zero.  */
-            float_zero_divide_excp(env, GETPC());
+            float_zero_divide_excp(env, retaddr);
         }
     }
 
     return retd;
+}
+
+/* frsqrte - frsqrte. */
+float64 helper_frsqrte(CPUPPCState *env, float64 arg)
+{
+    return do_frsqrte(env, arg, false, GETPC());
+}
+
+/* frsqrtes - frsqrtes. */
+float64 helper_frsqrtes(CPUPPCState *env, float64 arg)
+{
+    return do_frsqrte(env, arg, true, GETPC());
 }
 
 /* fsel - fsel. */

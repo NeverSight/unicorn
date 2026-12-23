@@ -1,5 +1,7 @@
 /*
  * QEMU float support
+ * Modified by NeverD contributors, 2026-12-23: negate fused multiply-add
+ * results after rounding; round double operands once to single precision.
  *
  * The code in this source file is derived from release 2a of the SoftFloat
  * IEC/IEEE Floating-point Arithmetic Package. Those parts of the code (and
@@ -936,6 +938,54 @@ static float64 float64_round_pack_canonical(FloatParts p, float_status *s)
     return float64_pack_raw(round_canonical(p, s, &float64_params));
 }
 
+/*
+ * Repack a result already rounded to single precision and exponent range
+ * (round_canonical with float32_params) in double format. A single
+ * denormal is a double normal.
+ */
+static float64 float64r32_pack_rounded(FloatParts p)
+{
+    const uint64_t frac32_mask = (1ULL << float32_params.frac_size) - 1;
+    const int frac_gap = float64_params.frac_size - float32_params.frac_size;
+
+    switch (p.cls) {
+    case float_class_normal:
+        if (unlikely(p.exp == 0)) {
+            int msb = 63 - clz64(p.frac);
+
+            p.exp = msb + 1 - float32_params.exp_bias -
+                    float32_params.frac_size + float64_params.exp_bias;
+            p.frac = (p.frac << (float64_params.frac_size - msb)) &
+                     ((1ULL << float64_params.frac_size) - 1);
+        } else {
+            p.frac = (p.frac & frac32_mask) << frac_gap;
+            p.exp += float64_params.exp_bias - float32_params.exp_bias;
+        }
+        break;
+    case float_class_qnan:
+    case float_class_snan:
+        p.frac = (p.frac & frac32_mask) << frac_gap;
+        p.exp = float64_params.exp_max;
+        break;
+    case float_class_inf:
+        p.frac = 0;
+        p.exp = float64_params.exp_max;
+        break;
+    case float_class_zero:
+        p.frac = 0;
+        p.exp = 0;
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    return float64_pack_raw(p);
+}
+
+static float64 float64r32_round_pack_canonical(FloatParts p, float_status *s)
+{
+    return float64r32_pack_rounded(round_canonical(p, s, &float32_params));
+}
+
 static FloatParts return_nan(FloatParts a, float_status *s)
 {
     switch (a.cls) {
@@ -1387,13 +1437,25 @@ float64_mul(float64 a, float64 b, float_status *s)
  * NaNs.)
  */
 
+/*
+ * float_muladd_negate_result negates the rounded result, so that the
+ * rounding direction sees the sign before the negation, as PowerPC's
+ * FNMADD and FNMSUB require. A NaN keeps its sign.
+ */
+static FloatParts muladd_negate_rounded(FloatParts p, int flags)
+{
+    if ((flags & float_muladd_negate_result) && !is_nan(p.cls)) {
+        p.sign ^= 1;
+    }
+    return p;
+}
+
 static FloatParts muladd_floats(FloatParts a, FloatParts b, FloatParts c,
                                 int flags, float_status *s)
 {
     bool inf_zero = ((1 << a.cls) | (1 << b.cls)) ==
                     ((1 << float_class_inf) | (1 << float_class_zero));
     bool p_sign;
-    bool sign_flip = flags & float_muladd_negate_result;
     FloatClass p_class;
     uint64_t hi, lo;
     int p_exp;
@@ -1436,14 +1498,14 @@ static FloatParts muladd_floats(FloatParts a, FloatParts b, FloatParts c,
             return parts_default_nan(s);
         } else {
             a.cls = float_class_inf;
-            a.sign = c.sign ^ sign_flip;
+            a.sign = c.sign;
             return a;
         }
     }
 
     if (p_class == float_class_inf) {
         a.cls = float_class_inf;
-        a.sign = p_sign ^ sign_flip;
+        a.sign = p_sign;
         return a;
     }
 
@@ -1456,7 +1518,6 @@ static FloatParts muladd_floats(FloatParts a, FloatParts b, FloatParts c,
         } else if (flags & float_muladd_halve_result) {
             c.exp -= 1;
         }
-        c.sign ^= sign_flip;
         return c;
     }
 
@@ -1538,7 +1599,6 @@ static FloatParts muladd_floats(FloatParts a, FloatParts b, FloatParts c,
             if (hi == 0 && lo == 0) {
                 a.cls = float_class_zero;
                 a.sign = s->float_rounding_mode == float_round_down;
-                a.sign ^= sign_flip;
                 return a;
             } else {
                 int shift;
@@ -1571,7 +1631,7 @@ static FloatParts muladd_floats(FloatParts a, FloatParts b, FloatParts c,
 
     /* finally prepare our result */
     a.cls = float_class_normal;
-    a.sign = p_sign ^ sign_flip;
+    a.sign = p_sign;
     a.exp = p_exp;
     a.frac = lo;
 
@@ -1586,7 +1646,8 @@ float16 QEMU_FLATTEN float16_muladd(float16 a, float16 b, float16 c,
     FloatParts pc = float16_unpack_canonical(c, status);
     FloatParts pr = muladd_floats(pa, pb, pc, flags, status);
 
-    return float16_round_pack_canonical(pr, status);
+    return float16_pack_raw(muladd_negate_rounded(
+        round_canonical(pr, status, &float16_params), flags));
 }
 
 static float32 QEMU_SOFTFLOAT_ATTR
@@ -1598,7 +1659,8 @@ soft_f32_muladd(float32 a, float32 b, float32 c, int flags,
     FloatParts pc = float32_unpack_canonical(c, status);
     FloatParts pr = muladd_floats(pa, pb, pc, flags, status);
 
-    return float32_round_pack_canonical(pr, status);
+    return float32_pack_raw(muladd_negate_rounded(
+        round_canonical(pr, status, &float32_params), flags));
 }
 
 static float64 QEMU_SOFTFLOAT_ATTR
@@ -1610,7 +1672,8 @@ soft_f64_muladd(float64 a, float64 b, float64 c, int flags,
     FloatParts pc = float64_unpack_canonical(c, status);
     FloatParts pr = muladd_floats(pa, pb, pc, flags, status);
 
-    return float64_round_pack_canonical(pr, status);
+    return float64_pack_raw(muladd_negate_rounded(
+        round_canonical(pr, status, &float64_params), flags));
 }
 
 static bool force_soft_fma;
@@ -3297,6 +3360,68 @@ float32 QEMU_FLATTEN float32_sqrt(float32 xa, float_status *s)
 
  soft:
     return soft_f32_sqrt(ua.s, s);
+}
+
+/*
+ * Double-format operands, with the result rounded once to single
+ * precision and exponent range and returned in double format, as the
+ * PowerPC single-precision arithmetic instructions compute it.
+ */
+float64 float64r32_add(float64 a, float64 b, float_status *status)
+{
+    FloatParts pa = float64_unpack_canonical(a, status);
+    FloatParts pb = float64_unpack_canonical(b, status);
+
+    return float64r32_round_pack_canonical(addsub_floats(pa, pb, false,
+                                                         status), status);
+}
+
+float64 float64r32_sub(float64 a, float64 b, float_status *status)
+{
+    FloatParts pa = float64_unpack_canonical(a, status);
+    FloatParts pb = float64_unpack_canonical(b, status);
+
+    return float64r32_round_pack_canonical(addsub_floats(pa, pb, true,
+                                                         status), status);
+}
+
+float64 float64r32_mul(float64 a, float64 b, float_status *status)
+{
+    FloatParts pa = float64_unpack_canonical(a, status);
+    FloatParts pb = float64_unpack_canonical(b, status);
+
+    return float64r32_round_pack_canonical(mul_floats(pa, pb, status),
+                                           status);
+}
+
+float64 float64r32_div(float64 a, float64 b, float_status *status)
+{
+    FloatParts pa = float64_unpack_canonical(a, status);
+    FloatParts pb = float64_unpack_canonical(b, status);
+
+    return float64r32_round_pack_canonical(div_floats(pa, pb, status),
+                                           status);
+}
+
+float64 float64r32_muladd(float64 a, float64 b, float64 c, int flags,
+                          float_status *status)
+{
+    FloatParts pa = float64_unpack_canonical(a, status);
+    FloatParts pb = float64_unpack_canonical(b, status);
+    FloatParts pc = float64_unpack_canonical(c, status);
+    FloatParts pr = muladd_floats(pa, pb, pc, flags, status);
+
+    return float64r32_pack_rounded(muladd_negate_rounded(
+        round_canonical(pr, status, &float32_params), flags));
+}
+
+float64 float64r32_sqrt(float64 a, float_status *status)
+{
+    FloatParts pa = float64_unpack_canonical(a, status);
+
+    return float64r32_round_pack_canonical(sqrt_float(pa, status,
+                                                      &float64_params),
+                                           status);
 }
 
 float64 QEMU_FLATTEN float64_sqrt(float64 xa, float_status *s)

@@ -2,6 +2,9 @@
  * translate-fp.c
  *
  * Standard FPU translation
+ *
+ * Modified by NeverD contributors, 2026-12-23: single-precision arithmetic
+ * rounds once, to single precision.
  */
 
 static inline void gen_reset_fpstatus(TCGContext *tcg_ctx)
@@ -33,7 +36,7 @@ static void gen_set_cr1_from_fpscr(DisasContext *ctx)
 #endif
 
 /***                       Floating-Point arithmetic                       ***/
-#define _GEN_FLOAT_ACB(name, op, op1, op2, isfloat, set_fprf, type)           \
+#define _GEN_FLOAT_ACB(name, op, op1, op2, set_fprf, type)                    \
 static void gen_f##name(DisasContext *ctx)                                    \
 {                                                                             \
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;                                   \
@@ -54,9 +57,6 @@ static void gen_f##name(DisasContext *ctx)                                    \
     get_fpr(tcg_ctx, t1, rC(ctx->opcode));                                             \
     get_fpr(tcg_ctx, t2, rB(ctx->opcode));                                             \
     gen_helper_f##op(tcg_ctx, t3, tcg_ctx->cpu_env, t0, t1, t2);                                \
-    if (isfloat) {                                                            \
-        gen_helper_frsp(tcg_ctx, t3, tcg_ctx->cpu_env, t3);                                     \
-    }                                                                         \
     set_fpr(tcg_ctx, rD(ctx->opcode), t3);                                             \
     if (set_fprf) {                                                           \
         gen_compute_fprf_float64(tcg_ctx, t3);                                         \
@@ -71,10 +71,10 @@ static void gen_f##name(DisasContext *ctx)                                    \
 }
 
 #define GEN_FLOAT_ACB(name, op2, set_fprf, type)                              \
-_GEN_FLOAT_ACB(name, name, 0x3F, op2, 0, set_fprf, type);                     \
-_GEN_FLOAT_ACB(name##s, name, 0x3B, op2, 1, set_fprf, type);
+_GEN_FLOAT_ACB(name, name, 0x3F, op2, set_fprf, type);                        \
+_GEN_FLOAT_ACB(name##s, name##s, 0x3B, op2, set_fprf, type);
 
-#define _GEN_FLOAT_AB(name, op, op1, op2, inval, isfloat, set_fprf, type)     \
+#define _GEN_FLOAT_AB(name, op, op1, op2, inval, set_fprf, type)              \
 static void gen_f##name(DisasContext *ctx)                                    \
 {                                                                             \
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;                                   \
@@ -92,9 +92,6 @@ static void gen_f##name(DisasContext *ctx)                                    \
     get_fpr(tcg_ctx, t0, rA(ctx->opcode));                                             \
     get_fpr(tcg_ctx, t1, rB(ctx->opcode));                                             \
     gen_helper_f##op(tcg_ctx, t2, tcg_ctx->cpu_env, t0, t1);                                    \
-    if (isfloat) {                                                            \
-        gen_helper_frsp(tcg_ctx, t2, tcg_ctx->cpu_env, t2);                                     \
-    }                                                                         \
     set_fpr(tcg_ctx, rD(ctx->opcode), t2);                                             \
     if (set_fprf) {                                                           \
         gen_compute_fprf_float64(tcg_ctx, t2);                                         \
@@ -107,10 +104,10 @@ static void gen_f##name(DisasContext *ctx)                                    \
     tcg_temp_free_i64(tcg_ctx, t2);                                                    \
 }
 #define GEN_FLOAT_AB(name, op2, inval, set_fprf, type)                        \
-_GEN_FLOAT_AB(name, name, 0x3F, op2, inval, 0, set_fprf, type);               \
-_GEN_FLOAT_AB(name##s, name, 0x3B, op2, inval, 1, set_fprf, type);
+_GEN_FLOAT_AB(name, name, 0x3F, op2, inval, set_fprf, type);                  \
+_GEN_FLOAT_AB(name##s, name##s, 0x3B, op2, inval, set_fprf, type);
 
-#define _GEN_FLOAT_AC(name, op, op1, op2, inval, isfloat, set_fprf, type)     \
+#define _GEN_FLOAT_AC(name, op, op1, op2, inval, set_fprf, type)              \
 static void gen_f##name(DisasContext *ctx)                                    \
 {                                                                             \
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;                                   \
@@ -128,9 +125,6 @@ static void gen_f##name(DisasContext *ctx)                                    \
     get_fpr(tcg_ctx, t0, rA(ctx->opcode));                                             \
     get_fpr(tcg_ctx, t1, rC(ctx->opcode));                                             \
     gen_helper_f##op(tcg_ctx, t2, tcg_ctx->cpu_env, t0, t1);                                    \
-    if (isfloat) {                                                            \
-        gen_helper_frsp(tcg_ctx, t2, tcg_ctx->cpu_env, t2);                                     \
-    }                                                                         \
     set_fpr(tcg_ctx, rD(ctx->opcode), t2);                                             \
     if (set_fprf) {                                                           \
         gen_compute_fprf_float64(tcg_ctx, t2);                                         \
@@ -143,8 +137,8 @@ static void gen_f##name(DisasContext *ctx)                                    \
     tcg_temp_free_i64(tcg_ctx, t2);                                                    \
 }
 #define GEN_FLOAT_AC(name, op2, inval, set_fprf, type)                        \
-_GEN_FLOAT_AC(name, name, 0x3F, op2, inval, 0, set_fprf, type);               \
-_GEN_FLOAT_AC(name##s, name, 0x3B, op2, inval, 1, set_fprf, type);
+_GEN_FLOAT_AC(name, name, 0x3F, op2, inval, set_fprf, type);                  \
+_GEN_FLOAT_AC(name##s, name##s, 0x3B, op2, inval, set_fprf, type);
 
 #define GEN_FLOAT_B(name, op2, op3, set_fprf, type)                           \
 static void gen_f##name(DisasContext *ctx)                                    \
@@ -228,8 +222,7 @@ static void gen_frsqrtes(DisasContext *ctx)
     t1 = tcg_temp_new_i64(tcg_ctx);
     gen_reset_fpstatus(tcg_ctx);
     get_fpr(tcg_ctx, t0, rB(ctx->opcode));
-    gen_helper_frsqrte(tcg_ctx, t1, tcg_ctx->cpu_env, t0);
-    gen_helper_frsp(tcg_ctx, t1, tcg_ctx->cpu_env, t1);
+    gen_helper_frsqrtes(tcg_ctx, t1, tcg_ctx->cpu_env, t0);
     set_fpr(tcg_ctx, rD(ctx->opcode), t1);
     gen_compute_fprf_float64(tcg_ctx, t1);
     if (unlikely(Rc(ctx->opcode) != 0)) {
@@ -240,7 +233,7 @@ static void gen_frsqrtes(DisasContext *ctx)
 }
 
 /* fsel */
-_GEN_FLOAT_ACB(sel, sel, 0x3F, 0x17, 0, 0, PPC_FLOAT_FSEL);
+_GEN_FLOAT_ACB(sel, sel, 0x3F, 0x17, 0, PPC_FLOAT_FSEL);
 /* fsub - fsubs */
 GEN_FLOAT_AB(sub, 0x14, 0x000007C0, 1, PPC_FLOAT);
 /* Optional: */
@@ -282,8 +275,7 @@ static void gen_fsqrts(DisasContext *ctx)
     t1 = tcg_temp_new_i64(tcg_ctx);
     gen_reset_fpstatus(tcg_ctx);
     get_fpr(tcg_ctx, t0, rB(ctx->opcode));
-    gen_helper_fsqrt(tcg_ctx, t1, tcg_ctx->cpu_env, t0);
-    gen_helper_frsp(tcg_ctx, t1, tcg_ctx->cpu_env, t1);
+    gen_helper_fsqrts(tcg_ctx, t1, tcg_ctx->cpu_env, t0);
     set_fpr(tcg_ctx, rD(ctx->opcode), t1);
     gen_compute_fprf_float64(tcg_ctx, t1);
     if (unlikely(Rc(ctx->opcode) != 0)) {
