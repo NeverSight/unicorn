@@ -2393,7 +2393,6 @@
 #define helper_rdhwr_ccres helper_rdhwr_ccres_mips
 #define helper_rdhwr_performance helper_rdhwr_performance_mips
 #define helper_rdhwr_xnp helper_rdhwr_xnp_mips
-#define helper_pmon helper_pmon_mips
 #define helper_wait helper_wait_mips
 #define mips_cpu_do_unaligned_access mips_cpu_do_unaligned_access_mips
 #define mips_cpu_do_transaction_failed mips_cpu_do_transaction_failed_mips

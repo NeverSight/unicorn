@@ -8,6 +8,8 @@
  *  Copyright (c) 2012 Jia Liu & Dongxue Zhang (MIPS ASE DSP support)
  *  Modified by NeverD contributors, 2026-12-22: microMIPS encodings,
  *  callback state, the PC where a run stops and long blocks.
+ *  Modified by NeverD contributors, 2026-12-23: reserved LSA and DLSA
+ *  encodings before R6.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -24866,13 +24868,14 @@ static void decode_opc_special(CPUMIPSState *env, DisasContext *ctx)
             (env->CP0_Config3 & (1 << CP0C3_MSAP))) {
             decode_opc_special_r6(env, ctx);
         } else {
-            /* Pmon entry point, also R4010 selsl */
-#ifdef MIPS_STRICT_STANDARD
+            /*
+             * Reserved before R6 without MSA. QEMU used it as a PMON
+             * monitor entry point, which printed a guest byte on the host's
+             * stdout or set v0, and the R4010 as selsl; no model here has
+             * either.
+             */
             MIPS_INVAL("PMON / selsl");
             generate_exception_end(ctx, EXCP_RI);
-#else
-            gen_helper_0e0i(pmon, sa);
-#endif
         }
         break;
     case OPC_SYSCALL:
@@ -24968,6 +24971,9 @@ static void decode_opc_special(CPUMIPSState *env, DisasContext *ctx)
         if ((ctx->insn_flags & ISA_MIPS32R6) ||
             (env->CP0_Config3 & (1 << CP0C3_MSAP))) {
             decode_opc_special_r6(env, ctx);
+        } else {
+            MIPS_INVAL("dlsa");
+            generate_exception_end(ctx, EXCP_RI);
         }
         break;
 #endif
