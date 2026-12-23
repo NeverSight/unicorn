@@ -25,7 +25,9 @@
    and CMP2 and CHK2 operands that are not control addresses, and their
    base register; stores to PC-relative and immediate operands, and TAS of
    an address register; BKPT; the exception for operands an instruction
-   does not take. */
+   does not take; the operands each 680x0 instruction takes; the 68010 and
+   68020 instructions the 68000 lacks; CHK2 and CMP2 of words and long
+   words. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -6181,6 +6183,192 @@ register_opcode (CPUM68KState *env, disas_proc proc, uint16_t opcode, uint16_t m
  * Register m68k opcode handlers.  Order is important.
  * Later insn override earlier ones.
  */
+/*
+ * Effective address modes, one bit each: the seven register modes, then the
+ * five forms of mode 7, by its register field 0 to 4. Fields 5 to 7 of mode
+ * 7 name no operand.
+ */
+enum {
+    EAM_DN = 1 << 0,    /* Dn */
+    EAM_AN = 1 << 1,    /* An */
+    EAM_AI = 1 << 2,    /* (An) */
+    EAM_PI = 1 << 3,    /* (An)+ */
+    EAM_PD = 1 << 4,    /* -(An) */
+    EAM_DI = 1 << 5,    /* (d16,An) */
+    EAM_IX = 1 << 6,    /* (d8,An,Xn) and the 68020 forms */
+    EAM_AW = 1 << 7,    /* (xxx).W */
+    EAM_AL = 1 << 8,    /* (xxx).L */
+    EAM_PCDI = 1 << 9,  /* (d16,PC) */
+    EAM_PCIX = 1 << 10, /* (d8,PC,Xn) and the 68020 forms */
+    EAM_IMM = 1 << 11,  /* #imm */
+};
+
+/* The operand classes of the M68000 family programmer's reference manual */
+#define EAM_ALL  0x0fff
+#define EAM_DATA (EAM_ALL & ~EAM_AN)
+#define EAM_CTRL (EAM_AI | EAM_DI | EAM_IX | EAM_AW | EAM_AL | EAM_PCDI | \
+                  EAM_PCIX)
+#define EAM_ALT  (EAM_ALL & ~(EAM_PCDI | EAM_PCIX | EAM_IMM))
+#define EAM_DALT (EAM_ALT & ~EAM_AN)
+#define EAM_MALT (EAM_DALT & ~EAM_DN)
+#define EAM_CALT (EAM_CTRL & EAM_ALT)
+
+enum {
+    EAR_SIZED = 1,       /* bits 7-6 give the size, and 11 is none */
+    EAR_BYTE_NOT_AN = 2, /* no address register for a byte operand */
+    EAR_CCR_SR = 4,      /* #imm names CCR for a byte and SR for a word */
+    EAR_MOVE = 8,        /* MOVE: the destination is in bits 11-6 */
+};
+
+typedef struct EARule {
+    disas_proc handler;
+    uint16_t opcode;
+    uint16_t mask;
+    uint16_t modes;    /* on the 68000 */
+    uint16_t modes020; /* on the 68020 and later */
+    uint8_t flags;
+} EARule;
+
+static unsigned ea_mode_bit(unsigned mode, unsigned reg)
+{
+    if (mode < 7) {
+        return 1u << mode;
+    }
+    return reg <= 4 ? 1u << (7 + reg) : 0;
+}
+
+static bool ea_rule_allows(const EARule *r, unsigned modes, uint16_t op)
+{
+    unsigned size = (op >> 6) & 3;
+    unsigned bit = ea_mode_bit((op >> 3) & 7, op & 7);
+
+    if (r->flags & EAR_MOVE) {
+        /* sizes 1, 3 and 2: byte, word and long; MOVEA has no byte form */
+        bool byte = ((op >> 12) & 3) == 1;
+        unsigned dest = ea_mode_bit((op >> 6) & 7, (op >> 9) & 7);
+
+        return (bit & (byte ? EAM_DATA : EAM_ALL)) &&
+               (dest & (byte ? EAM_DALT : EAM_ALT));
+    }
+    if ((r->flags & EAR_SIZED) && size == 3) {
+        return false;
+    }
+    if ((r->flags & EAR_BYTE_NOT_AN) && size == 0) {
+        modes &= ~EAM_AN;
+    }
+    if ((r->flags & EAR_CCR_SR) && size != 2 && bit == EAM_IMM) {
+        return true;
+    }
+    return (modes & bit) != 0;
+}
+
+/*
+ * Registration gives an instruction every value of its effective address
+ * field, but each 680x0 instruction takes only the operands its entry in the
+ * programmer's reference manual lists, and with any other the word is an
+ * illegal instruction. A rule covers the opcodes in its range that still
+ * dispatch to its handler, so encodings that other instructions took, such
+ * as SBCD in the register forms of OR, keep theirs. The FPU instructions,
+ * whose valid operands depend on their extension word, check their own.
+ */
+static void restrict_m68k_operands(CPUM68KState *env)
+{
+    static const EARule rules[] = {
+        /* ORI, ANDI, SUBI, ADDI, EORI, CMPI */
+        {disas_arith_im, 0x0000, 0xff00, EAM_DALT, EAM_DALT,
+         EAR_SIZED | EAR_CCR_SR},
+        {disas_arith_im, 0x0200, 0xff00, EAM_DALT, EAM_DALT,
+         EAR_SIZED | EAR_CCR_SR},
+        {disas_arith_im, 0x0400, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_arith_im, 0x0600, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_arith_im, 0x0a00, 0xff00, EAM_DALT, EAM_DALT,
+         EAR_SIZED | EAR_CCR_SR},
+        {disas_arith_im, 0x0c00, 0xff00, EAM_DALT,
+         EAM_DALT | EAM_PCDI | EAM_PCIX, EAR_SIZED},
+        /* BTST, BCHG, BCLR, BSET with the bit number in Dn, then in #imm */
+        {disas_bitop_reg, 0x0100, 0xf1c0, EAM_DATA, EAM_DATA, 0},
+        {disas_bitop_reg, 0x0140, 0xf1c0, EAM_DALT, EAM_DALT, 0},
+        {disas_bitop_reg, 0x0180, 0xf1c0, EAM_DALT, EAM_DALT, 0},
+        {disas_bitop_reg, 0x01c0, 0xf1c0, EAM_DALT, EAM_DALT, 0},
+        {disas_bitop_im, 0x0800, 0xffc0, EAM_DATA & ~EAM_IMM,
+         EAM_DATA & ~EAM_IMM, 0},
+        {disas_bitop_im, 0x0840, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_bitop_im, 0x0880, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_bitop_im, 0x08c0, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_chk2, 0x00c0, 0xf9c0, EAM_CTRL, EAM_CTRL, 0},
+        {disas_cas, 0x08c0, 0xf9c0, EAM_MALT, EAM_MALT, 0},
+        {disas_moves, 0x0e00, 0xff00, EAM_MALT, EAM_MALT, EAR_SIZED},
+        {disas_move, 0x0000, 0xc000, 0, 0, EAR_MOVE},
+        /* NEGX, CLR, NEG, NOT, then the MOVEs of SR and CCR */
+        {disas_negx, 0x4000, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_clr, 0x4200, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_neg, 0x4400, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_not, 0x4600, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_move_from_sr, 0x40c0, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_move_from_ccr, 0x42c0, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_move_to_ccr, 0x44c0, 0xffc0, EAM_DATA, EAM_DATA, 0},
+        {disas_move_to_sr, 0x46c0, 0xffc0, EAM_DATA, EAM_DATA, 0},
+        {disas_chk, 0x4000, 0xf000, EAM_DATA, EAM_DATA, 0},
+        {disas_lea, 0x41c0, 0xf1c0, EAM_CTRL, EAM_CTRL, 0},
+        {disas_nbcd, 0x4800, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_pea, 0x4840, 0xffc0, EAM_CTRL, EAM_CTRL, 0},
+        /* MOVEM to memory, then from memory */
+        {disas_movem, 0x4880, 0xff80, EAM_CALT | EAM_PD, EAM_CALT | EAM_PD, 0},
+        {disas_movem, 0x4c80, 0xff80, EAM_CTRL | EAM_PI, EAM_CTRL | EAM_PI, 0},
+        {disas_tst, 0x4a00, 0xff00, EAM_DALT, EAM_ALL,
+         EAR_SIZED | EAR_BYTE_NOT_AN},
+        {disas_tas, 0x4ac0, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_mull, 0x4c00, 0xffc0, EAM_DATA, EAM_DATA, 0},
+        {disas_divl, 0x4c40, 0xffc0, EAM_DATA, EAM_DATA, 0},
+        {disas_jump, 0x4e80, 0xff80, EAM_CTRL, EAM_CTRL, 0},
+        {disas_addsubq, 0x5000, 0xf000, EAM_ALT, EAM_ALT,
+         EAR_SIZED | EAR_BYTE_NOT_AN},
+        {disas_scc, 0x50c0, 0xf0c0, EAM_DALT, EAM_DALT, 0},
+        /* OR, SUB and ADD, CMP, EOR, AND: <ea>,Dn then Dn,<ea> */
+        {disas_or, 0x8000, 0xf100, EAM_DATA, EAM_DATA, EAR_SIZED},
+        {disas_or, 0x8100, 0xf100, EAM_MALT, EAM_MALT, EAR_SIZED},
+        {disas_divw, 0x80c0, 0xf0c0, EAM_DATA, EAM_DATA, 0},
+        {disas_addsub, 0x9000, 0xb100, EAM_ALL, EAM_ALL,
+         EAR_SIZED | EAR_BYTE_NOT_AN},
+        {disas_addsub, 0x9100, 0xb100, EAM_MALT, EAM_MALT, EAR_SIZED},
+        {disas_cmp, 0xb000, 0xf100, EAM_ALL, EAM_ALL,
+         EAR_SIZED | EAR_BYTE_NOT_AN},
+        {disas_eor, 0xb100, 0xf100, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_and, 0xc000, 0xf100, EAM_DATA, EAM_DATA, EAR_SIZED},
+        {disas_and, 0xc100, 0xf100, EAM_MALT, EAM_MALT, EAR_SIZED},
+        {disas_mulw, 0xc0c0, 0xf0c0, EAM_DATA, EAM_DATA, 0},
+        /* shifts and rotates of memory, then the bit field instructions */
+        {disas_shift_mem, 0xe0c0, 0xf0c0, EAM_MALT, EAM_MALT, 0},
+        {disas_rotate_mem, 0xe0c0, 0xf0c0, EAM_MALT, EAM_MALT, 0},
+        {disas_bfop_mem, 0xe8c0, 0xffc0, EAM_CTRL, EAM_CTRL, 0},
+        {disas_bfext_mem, 0xe8c0, 0xf8c0, EAM_CTRL, EAM_CTRL, 0},
+        {disas_bfop_mem, 0xeac0, 0xffc0, EAM_CALT, EAM_CALT, 0},
+        {disas_bfop_mem, 0xecc0, 0xffc0, EAM_CALT, EAM_CALT, 0},
+        {disas_bfop_mem, 0xedc0, 0xffc0, EAM_CTRL, EAM_CTRL, 0},
+        {disas_bfop_mem, 0xeec0, 0xffc0, EAM_CALT, EAM_CALT, 0},
+        {disas_bfins_mem, 0xefc0, 0xffc0, EAM_CALT, EAM_CALT, 0},
+    };
+    bool m68020 = m68k_feature(env, M68K_FEATURE_M68020_ISA);
+
+    for (size_t i = 0; i < ARRAY_SIZE(rules); i++) {
+        const EARule *r = &rules[i];
+        unsigned modes = m68020 ? r->modes020 : r->modes;
+        unsigned free_bits = ~r->mask & 0xffff;
+        unsigned sub = 0;
+
+        /* every opcode in the range: the subsets of its free bits */
+        do {
+            uint16_t op = r->opcode | sub;
+
+            if (env->opcode_table[op] == (void *)r->handler &&
+                !ea_rule_allows(r, modes, op)) {
+                env->opcode_table[op] = (void *)disas_undef;
+            }
+            sub = (sub - free_bits) & free_bits;
+        } while (sub != 0);
+    }
+}
+
 void register_m68k_insns (CPUM68KState *env)
 {
     /*
@@ -6204,7 +6392,7 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(undef,     0000, 0000);
     INSN(arith_im,  0080, fff8, CF_ISA_A);
     INSN(arith_im,  0000, ff00, M68000);
-    INSN(chk2,      00c0, f9c0, CHK2);
+    INSN(chk2,      00c0, ffc0, CHK2);
     INSN(bitrev,    00c0, fff8, CF_ISA_APLUSC);
     BASE(bitop_reg, 0100, f1c0);
     BASE(bitop_reg, 0140, f1c0);
@@ -6215,12 +6403,14 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(arith_im,  0200, ff00, M68000);
     INSN(undef,     02c0, ffc0, M68000);
     INSN(byterev,   02c0, fff8, CF_ISA_APLUSC);
+    INSN(chk2,      02c0, ffc0, CHK2);
     INSN(arith_im,  0480, fff8, CF_ISA_A);
     INSN(arith_im,  0400, ff00, M68000);
     INSN(undef,     04c0, ffc0, M68000);
     INSN(arith_im,  0600, ff00, M68000);
     INSN(undef,     06c0, ffc0, M68000);
     INSN(ff1,       04c0, fff8, CF_ISA_APLUSC);
+    INSN(chk2,      04c0, ffc0, CHK2);
     INSN(arith_im,  0680, fff8, CF_ISA_A);
     INSN(arith_im,  0c00, ff38, CF_ISA_A);
     INSN(arith_im,  0c00, ff00, M68000);
@@ -6230,7 +6420,7 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(bitop_im,  08c0, ffc0);
     INSN(arith_im,  0a80, fff8, CF_ISA_A);
     INSN(arith_im,  0a00, ff00, M68000);
-    INSN(moves,     0e00, ff00, M68000);
+    INSN(moves,     0e00, ff00, M68010_ISA);
     INSN(cas,       0ac0, ffc0, CAS);
     INSN(cas,       0cc0, ffc0, CAS);
     INSN(cas,       0ec0, ffc0, CAS);
@@ -6250,7 +6440,7 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(clr,       4200, ff00);
     BASE(undef,     42c0, ffc0);
     INSN(move_from_ccr, 42c0, fff8, CF_ISA_A);
-    INSN(move_from_ccr, 42c0, ffc0, M68000);
+    INSN(move_from_ccr, 42c0, ffc0, M68010_ISA);
     INSN(neg,       4480, fff8, CF_ISA_A);
     INSN(neg,       4400, ff00, M68000);
     INSN(undef,     44c0, ffc0, M68000);
@@ -6259,7 +6449,7 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(not,       4600, ff00, M68000);
     BASE(move_to_sr, 46c0, ffc0);
     INSN(nbcd,      4800, ffc0, M68000);
-    INSN(linkl,     4808, fff8, M68000);
+    INSN(linkl,     4808, fff8, M68020_ISA);
     BASE(pea,       4840, ffc0);
     BASE(swap,      4840, fff8);
     INSN(bkpt,      4848, fff8, BKPT);
@@ -6268,7 +6458,8 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(movem,     4880, fb80, M68000);
     BASE(ext,       4880, fff8);
     BASE(ext,       48c0, fff8);
-    BASE(ext,       49c0, fff8);
+    INSN(ext,       49c0, fff8, CF_ISA_A);   /* extb.l */
+    INSN(ext,       49c0, fff8, M68020_ISA);
     BASE(tst,       4a00, ff00);
     INSN(tas,       4ac0, ffc0, CF_ISA_B);
     INSN(tas,       4ac0, ffc0, M68000);
@@ -6289,7 +6480,7 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(stop,      4e72, ffff);
     BASE(rte,       4e73, ffff);
     INSN(cf_movec,  4e7b, ffff, CF_ISA_A);
-    INSN(m68k_movec, 4e7a, fffe, M68000);
+    INSN(m68k_movec, 4e7a, fffe, M68010_ISA);
     BASE(nop,       4e71, ffff);
     INSN(rtd,       4e74, ffff, RTD);
     BASE(rts,       4e75, ffff);
@@ -6421,6 +6612,10 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(move16_mem, f600, ffe0, M68040);
     INSN(move16_reg, f620, fff8, M68040);
 #undef INSN
+
+    if (m68k_feature(env, M68K_FEATURE_M68000)) {
+        restrict_m68k_operands(env);
+    }
 }
 
 static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)

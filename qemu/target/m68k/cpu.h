@@ -18,8 +18,8 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Modified by NeverD contributors, 2026-12-23: the MOVE from SR privilege
-   and TRAPcc features. */
+/* Modified by NeverD contributors, 2026-12-23: the MOVE from SR privilege,
+   TRAPcc and 68010 and 68020 instruction set features. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -496,6 +496,12 @@ enum m68k_features {
     M68K_FEATURE_MOVEP,
     M68K_FEATURE_MOVEFROMSR_PRIV, /* MOVE from SR is privileged (68010+, ColdFire). */
     M68K_FEATURE_TRAPCC, /* TRAPcc (68020+). */
+    /* MOVEC, MOVES and MOVE from CCR, which came with MOVE from SR turning
+       privileged (68010+). */
+    M68K_FEATURE_M68010_ISA,
+    /* EXTB.L, LINK.L, PACK and UNPK, and TST and CMPI of more operand kinds
+       (68020+). */
+    M68K_FEATURE_M68020_ISA,
 };
 
 static inline int m68k_feature(CPUM68KState *env, int feature)
