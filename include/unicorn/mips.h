@@ -1,5 +1,7 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015-2017 */
+/* Modified by NeverD contributors, 2026-12-23: the MSACSR register and the
+ * MSA vector register layout. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -229,6 +231,10 @@ typedef enum uc_mips_reg {
     // https://s3-eu-west-1.amazonaws.com/downloads-mips/documents/MD00083-2B-MIPS64INT-AFP-06.01.pdf
     UC_MIPS_REG_FIR,
     UC_MIPS_REG_FCSR,
+
+    // MSA control and status register; W0-W31 are the MSA vector registers,
+    // read and written as two 64-bit halves, element 0 first.
+    UC_MIPS_REG_MSACSR,
 
     UC_MIPS_REG_ENDING, // <-- mark the end of the list or registers
 
