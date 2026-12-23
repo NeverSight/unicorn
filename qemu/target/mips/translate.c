@@ -8,6 +8,8 @@
  *  Copyright (c) 2012 Jia Liu & Dongxue Zhang (MIPS ASE DSP support)
  *  Modified by NeverD contributors, 2026-12-22: microMIPS encodings,
  *  callback state, the PC where a run stops and long blocks.
+ *  Modified by NeverD contributors, 2026-12-23: reserved LSA and DLSA
+ *  encodings, SRAV's sign extension and GINVT of $zero.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -4376,6 +4378,8 @@ static void gen_shift(DisasContext *ctx, uint32_t opc,
         tcg_gen_ext32s_tl(tcg_ctx, tcg_ctx->cpu_gpr[rd], t0);
         break;
     case OPC_SRAV:
+        /* Like every 32-bit operation, the result is sign-extended. */
+        tcg_gen_ext32s_tl(tcg_ctx, t1, t1);
         tcg_gen_andi_tl(tcg_ctx, t0, t0, 0x1f);
         tcg_gen_sar_tl(tcg_ctx, tcg_ctx->cpu_gpr[rd], t1, t0);
         break;
@@ -24543,6 +24547,11 @@ static void decode_opc_special_r6(CPUMIPSState *env, DisasContext *ctx)
     op1 = MASK_SPECIAL(ctx->opcode);
     switch (op1) {
     case OPC_LSA:
+        if (extract32(ctx->opcode, 8, 3)) {
+            /* Bits 8-10 are zero in LSA. */
+            generate_exception_end(ctx, EXCP_RI);
+            break;
+        }
         gen_lsa(ctx, op1, rd, rs, rt, extract32(ctx->opcode, 6, 2));
         break;
     case OPC_MULT:
@@ -24597,6 +24606,11 @@ static void decode_opc_special_r6(CPUMIPSState *env, DisasContext *ctx)
 #if defined(TARGET_MIPS64)
     case OPC_DLSA:
         check_mips_64(ctx);
+        if (extract32(ctx->opcode, 8, 3)) {
+            /* Bits 8-10 are zero in DLSA. */
+            generate_exception_end(ctx, EXCP_RI);
+            break;
+        }
         gen_lsa(ctx, op1, rd, rs, rt, extract32(ctx->opcode, 6, 2));
         break;
     case R6_OPC_DCLO:
@@ -24866,13 +24880,14 @@ static void decode_opc_special(CPUMIPSState *env, DisasContext *ctx)
             (env->CP0_Config3 & (1 << CP0C3_MSAP))) {
             decode_opc_special_r6(env, ctx);
         } else {
-            /* Pmon entry point, also R4010 selsl */
-#ifdef MIPS_STRICT_STANDARD
+            /*
+             * Reserved before R6 without MSA. QEMU used it as a PMON
+             * monitor entry point, which printed a guest byte on the host's
+             * stdout or set v0, and the R4010 as selsl; no model here has
+             * either.
+             */
             MIPS_INVAL("PMON / selsl");
             generate_exception_end(ctx, EXCP_RI);
-#else
-            gen_helper_0e0i(pmon, sa);
-#endif
         }
         break;
     case OPC_SYSCALL:
@@ -24968,6 +24983,9 @@ static void decode_opc_special(CPUMIPSState *env, DisasContext *ctx)
         if ((ctx->insn_flags & ISA_MIPS32R6) ||
             (env->CP0_Config3 & (1 << CP0C3_MSAP))) {
             decode_opc_special_r6(env, ctx);
+        } else {
+            MIPS_INVAL("dlsa");
+            generate_exception_end(ctx, EXCP_RI);
         }
         break;
 #endif
@@ -27526,6 +27544,7 @@ static void decode_opc_special3_r6(CPUMIPSState *env, DisasContext *ctx)
     case OPC_GINV:
         if (unlikely(ctx->gi <= 1)) {
             generate_exception_end(ctx, EXCP_RI);
+            break;
         }
         check_cp0_enabled(ctx);
         switch ((ctx->opcode >> 6) & 3) {
@@ -27533,7 +27552,14 @@ static void decode_opc_special3_r6(CPUMIPSState *env, DisasContext *ctx)
             /* Treat as NOP. */
             break;
         case 2:    /* GINVT */
-            gen_helper_0e1i(ginvt, tcg_ctx->cpu_gpr[rs], extract32(ctx->opcode, 8, 2));
+            {
+                /* rs may be $zero, which has no TCG global. */
+                TCGv t0 = tcg_temp_new(tcg_ctx);
+
+                gen_load_gpr(tcg_ctx, t0, rs);
+                gen_helper_0e1i(ginvt, t0, extract32(ctx->opcode, 8, 2));
+                tcg_temp_free(tcg_ctx, t0);
+            }
             break;
         default:
             generate_exception_end(ctx, EXCP_RI);
