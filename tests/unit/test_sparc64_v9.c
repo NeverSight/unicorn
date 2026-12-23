@@ -54,6 +54,53 @@ static void test_sparc64_reserved_fields(void)
     TEST_CHECK(run_one(fone_rs1) == UC_ERR_INSN_INVALID);
 }
 
+static void hook_trap(uc_engine *uc, uint32_t intno, void *user_data)
+{
+    *(uint32_t *)user_data = intno;
+    uc_emu_stop(uc);
+}
+
+/* An ASI the processor does not define read as 0 with the D-MMU off; a
+ * no-fault load with the D-MMU off raised a D-MMU miss even for mapped
+ * memory. */
+static void test_sparc64_asi_accesses(void)
+{
+    static const uint8_t lda_93[4] = {0xd2, 0x82, 0x12, 0x60}; /* lda [%o0] 0x93, %o1 */
+    static const uint8_t ldxa_pnf[4] = {0xd2, 0xda, 0x10, 0x40}; /* ldxa [%o0] #ASI_PNF, %o1 */
+    static const uint8_t value[8] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t trap = 0;
+    uint64_t o0 = data_start, o1 = 0x5555;
+
+    uc = open_sparc64(lda_93, 4);
+    OK(uc_mem_write(uc, data_start, value, sizeof(value)));
+    OK(uc_reg_write(uc, UC_SPARC_REG_O0, &o0));
+    OK(uc_reg_write(uc, UC_SPARC_REG_O1, &o1));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, hook_trap, &trap, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+    TEST_CHECK(trap == 0x32);
+    TEST_MSG("trap %x", trap);
+    OK(uc_reg_read(uc, UC_SPARC_REG_O1, &o1));
+    TEST_CHECK(o1 == 0x5555);
+    OK(uc_close(uc));
+
+    uc = open_sparc64(ldxa_pnf, 4);
+    OK(uc_mem_write(uc, data_start, value, sizeof(value)));
+    OK(uc_reg_write(uc, UC_SPARC_REG_O0, &o0));
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_SPARC_REG_O1, &o1));
+    TEST_CHECK(o1 == 0x0123456789abcdefULL);
+    OK(uc_close(uc));
+
+    /* unmapped memory is reported as for any other load */
+    uc = open_sparc64(ldxa_pnf, 4);
+    o0 = 0x40000;
+    OK(uc_reg_write(uc, UC_SPARC_REG_O0, &o0));
+    TEST_CHECK(uc_emu_start(uc, code_start, code_start + 4, 0, 0) == UC_ERR_READ_UNMAPPED);
+    OK(uc_close(uc));
+}
+
 /* SLL shifts all 64 bits of rs1 (SPARC V9 A.48); only SRL and SRA take
  * the low 32 bits. */
 static void test_sparc64_sll_all_bits(void)
@@ -70,5 +117,6 @@ static void test_sparc64_sll_all_bits(void)
 }
 
 TEST_LIST = {{"test_sparc64_reserved_fields", test_sparc64_reserved_fields},
+             {"test_sparc64_asi_accesses", test_sparc64_asi_accesses},
              {"test_sparc64_sll_all_bits", test_sparc64_sll_all_bits},
              {NULL, NULL}};

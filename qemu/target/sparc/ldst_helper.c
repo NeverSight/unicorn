@@ -17,6 +17,10 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+/* Modified by NeverD contributors, 2026-12-23: SPARC64 ASIs this processor
+   does not define trap instead of reading 0 or dropping the store, and
+   no-fault loads with the D-MMU disabled read memory without translation. */
+
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "tcg/tcg.h"
@@ -1226,10 +1230,14 @@ uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
                        ? (asi & 1 ? MMU_KERNEL_SECONDARY_IDX : MMU_KERNEL_IDX)
                        : (asi & 1 ? MMU_USER_SECONDARY_IDX : MMU_USER_IDX));
 
+            if (cpu_mmu_index(env, false) == MMU_PHYS_IDX) {
+                /* The D-MMU is disabled: there is no translation to miss,
+                   and the load reads memory as any other load does. */
+                idx = MMU_PHYS_IDX;
 #ifdef _MSC_VER
-            if (cpu_get_phys_page_nofault(env, addr, idx) == 0xffffffffffffffffULL) {
+            } else if (cpu_get_phys_page_nofault(env, addr, idx) == 0xffffffffffffffffULL) {
 #else
-            if (cpu_get_phys_page_nofault(env, addr, idx) == -1ULL) {
+            } else if (cpu_get_phys_page_nofault(env, addr, idx) == -1ULL) {
 #endif
 #ifdef DEBUG_ASI
                 dump_asi("read ", last_addr, asi, size, ret);
@@ -1482,9 +1490,10 @@ uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
     case ASI_DMMU_DEMAP:          /* D-MMU demap, WO */
     case ASI_INTR_W:              /* Interrupt vector, WO */
     default:
-        sparc_raise_mmu_fault(cs, addr, false, false, 1, size, GETPC());
-        ret = 0;
-        break;
+        /* An ASI this processor does not define for a load. As for an
+           invalid ASI elsewhere, this is a data access trap whether or not
+           the D-MMU is enabled; it never reads as 0. */
+        cpu_raise_exception_ra(env, TT_DATA_ACCESS, GETPC());
     }
 
     /* Convert to signed number */
@@ -1842,8 +1851,9 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, target_ulong val,
     case ASI_PNFL: /* Primary no-fault LE, RO */
     case ASI_SNFL: /* Secondary no-fault LE, RO */
     default:
-        sparc_raise_mmu_fault(cs, addr, true, false, 1, size, GETPC());
-        return;
+        /* A read-only or undefined ASI: a data access trap whether or not
+           the D-MMU is enabled, never a dropped store. */
+        cpu_raise_exception_ra(env, TT_DATA_ACCESS, GETPC());
     }
 }
 #endif /* TARGET_SPARC64 */
