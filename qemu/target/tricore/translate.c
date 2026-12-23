@@ -6143,21 +6143,24 @@ static void decode_rcrw_insert(DisasContext *ctx)
     temp = tcg_temp_new(tcg_ctx);
     temp2 = tcg_temp_new(tcg_ctx);
 
+    /* The position comes from the S3 field and the result goes to the
+     * register in the D field; the two were swapped. */
     switch (op2) {
     case OPC2_32_RCRW_IMASK:
-        tcg_gen_andi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_d[r4], 0x1f);
+        CHECK_REG_PAIR(r4);
+        tcg_gen_andi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_d[r3], 0x1f);
         tcg_gen_movi_tl(tcg_ctx, temp2, (1 << width) - 1);
-        tcg_gen_shl_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r3 + 1], temp2, temp);
+        tcg_gen_shl_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r4 + 1], temp2, temp);
         tcg_gen_movi_tl(tcg_ctx, temp2, const4);
-        tcg_gen_shl_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], temp2, temp);
+        tcg_gen_shl_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r4], temp2, temp);
         break;
     case OPC2_32_RCRW_INSERT:
         temp3 = tcg_temp_new(tcg_ctx);
 
         tcg_gen_movi_tl(tcg_ctx, temp, width);
         tcg_gen_movi_tl(tcg_ctx, temp2, const4);
-        tcg_gen_andi_tl(tcg_ctx, temp3, tcg_ctx->cpu_gpr_d[r4], 0x1f);
-        gen_insert(ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_gpr_d[r1], temp2, temp, temp3);
+        tcg_gen_andi_tl(tcg_ctx, temp3, tcg_ctx->cpu_gpr_d[r3], 0x1f);
+        gen_insert(ctx, tcg_ctx->cpu_gpr_d[r4], tcg_ctx->cpu_gpr_d[r1], temp2, temp, temp3);
 
         tcg_temp_free(tcg_ctx, temp3);
         break;
@@ -9044,12 +9047,14 @@ static void decode_32Bit_opc(DisasContext *ctx)
         temp2 = tcg_temp_new(tcg_ctx); /* width*/
         temp3 = tcg_temp_new(tcg_ctx); /* pos */
 
-        CHECK_REG_PAIR(r3);
+        /* Width and position come from E[d] in the S3 field, and the
+         * result goes to D[c] in the D field; the two were swapped. */
+        CHECK_REG_PAIR(r2);
 
-        tcg_gen_andi_tl(tcg_ctx, temp2, tcg_ctx->cpu_gpr_d[r3+1], 0x1f);
-        tcg_gen_andi_tl(tcg_ctx, temp3, tcg_ctx->cpu_gpr_d[r3], 0x1f);
+        tcg_gen_andi_tl(tcg_ctx, temp2, tcg_ctx->cpu_gpr_d[r2+1], 0x1f);
+        tcg_gen_andi_tl(tcg_ctx, temp3, tcg_ctx->cpu_gpr_d[r2], 0x1f);
 
-        gen_insert(ctx, tcg_ctx->cpu_gpr_d[r2], tcg_ctx->cpu_gpr_d[r1], temp, temp2, temp3);
+        gen_insert(ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_gpr_d[r1], temp, temp2, temp3);
 
         tcg_temp_free(tcg_ctx, temp);
         tcg_temp_free(tcg_ctx, temp2);

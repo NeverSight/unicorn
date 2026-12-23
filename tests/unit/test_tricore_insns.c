@@ -96,6 +96,38 @@ static void test_tricore_dextr(void)
     TEST_CHECK(dextr(true, 8) == 0x3456789a);
 }
 
+/* insert d4, d2, #7, d6, #4 and insert d4, d2, #7, e6: the field of
+ * width 4 at the position in d6 is replaced by 7. imask e2, #7, d6, #4
+ * builds the value and the mask at that position. */
+static void test_tricore_insert_imask(void)
+{
+    uint32_t insert_rcrw = 0xd7u | 2u << 8 | 7u << 12 | 4u << 16 | 6u << 24 |
+                           4u << 28;
+    uint32_t insert_rcrr = 0x97u | 2u << 8 | 7u << 12 | 6u << 24 | 4u << 28;
+    uint32_t imask = 0xd7u | 7u << 12 | 4u << 16 | 1u << 21 | 6u << 24 |
+                     2u << 28;
+    RegValue regs[] = {{UC_TRICORE_REG_D2, 0xffff0000},
+                       {UC_TRICORE_REG_D6, 8},
+                       {UC_TRICORE_REG_D7, 4},
+                       {UC_TRICORE_REG_D4, 0}};
+    uc_engine *uc;
+
+    uc = run(&insert_rcrw, sizeof(insert_rcrw), regs, 4, 1);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == 0xffff0700);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D6) == 8);
+    OK(uc_close(uc));
+
+    uc = run(&insert_rcrr, sizeof(insert_rcrr), regs, 4, 1);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == 0xffff0700);
+    OK(uc_close(uc));
+
+    uc = run(&imask, sizeof(imask), regs + 1, 1, 1);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D2) == 0x700);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D3) == 0xf00);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
+             {"test_tricore_insert_imask", test_tricore_insert_imask},
              {"test_tricore_dextr", test_tricore_dextr},
              {NULL, NULL}};
