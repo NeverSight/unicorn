@@ -3,9 +3,11 @@
  * Unicorn unit tests. */
 #include "unicorn_test.h"
 
-/* Code written through uc_mem_write over translated code runs as written,
- * with the same exit or away from any exit, on targets whose instructions
- * add one to a register in four bytes. */
+/* A top-level run keeps the blocks translated for its exit, so that the
+ * next run with the same exit need not translate them again. Every run
+ * must still stop exactly at its own exit and run through any other.
+ * test_x86_exit_reuse covers x86; these are the scenarios on targets whose
+ * instructions add one to a register in four bytes. */
 static const uint64_t Code = 0x1000, Other = 0x3000;
 
 struct target {
@@ -66,6 +68,54 @@ static void run(const struct target *t, uc_engine *uc, uint64_t begin,
              (unsigned long long)pc);
 }
 
+static void exits_move(bool insn_hook)
+{
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        const struct target *t = &targets[i];
+        unsigned calls = 0;
+        uc_engine *uc = open_engine(t, insn_hook, &calls);
+
+        run(t, uc, Code, Code + 8, 2);
+        run(t, uc, Code, Code + 8, 4);
+        /* Through the last exit, and to an exit inside the old blocks. */
+        run(t, uc, Code, Code + 16, 8);
+        run(t, uc, Code, Code + 12, 11);
+        run(t, uc, Code, Code + 12, 14);
+        /* From the last exit, then back to an earlier one. */
+        run(t, uc, Code + 12, Code + 16, 15);
+        run(t, uc, Code, Code + 8, 17);
+        /* A run that starts at its exit runs nothing. */
+        run(t, uc, Code + 8, Code + 8, 17);
+        run(t, uc, Code, Code + 8, 19);
+        OK(uc_close(uc));
+    }
+}
+
+static void exits_move_with_block_hook(void) { exits_move(false); }
+
+static void exits_move_with_insn_hook(void) { exits_move(true); }
+
+/* A cache request at the last exit gets the instructions there, not the
+ * halt of the last run; a run with that exit afterwards still stops. */
+static void cache_request_at_exit(void)
+{
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        const struct target *t = &targets[i];
+        unsigned calls = 0;
+        uc_engine *uc = open_engine(t, false, &calls);
+        uc_tb tb;
+
+        run(t, uc, Code, Code + 8, 2);
+        OK(uc_ctl_request_cache(uc, Code + 8, &tb));
+        TEST_CHECK(tb.pc == Code + 8 && tb.icount >= 2);
+        TEST_MSG("%s block at %llx: %u instructions", t->name,
+                 (unsigned long long)tb.pc, tb.icount);
+        run(t, uc, Code, Code + 8, 4);
+        run(t, uc, Code, Code + 16, 8);
+        OK(uc_close(uc));
+    }
+}
+
 /* New code at the same addresses runs, with the same exit. */
 static void code_changes_between_runs(void)
 {
@@ -122,7 +172,72 @@ static void write_invalidates_branch_block(void)
     }
 }
 
-TEST_LIST = {{"code_changes_between_runs", code_changes_between_runs},
+/* A nested run with its own exit, from a hook of the outer run. */
+static void on_nested(uc_engine *uc, uint64_t address, uint32_t size,
+                      void *user_data)
+{
+    unsigned *calls = user_data;
+
+    if (address == Code + 4 && !(*calls)++) {
+        OK(uc_emu_start(uc, Other, Other + 8, 0, 0));
+    }
+}
+
+static void nested_run_with_other_exit(void)
+{
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        const struct target *t = &targets[i];
+        unsigned blocks = 0, calls = 0;
+        uc_engine *uc = open_engine(t, false, &blocks);
+        uc_hook hook;
+
+        run(t, uc, Code, Code + 8, 2);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_nested, &calls, Code + 4,
+                       Code + 4));
+        /* Two adds of the outer run and two of the nested one. */
+        run(t, uc, Code, Code + 8, 6);
+        run(t, uc, Code, Code + 8, 8);
+        run(t, uc, Other, Other + 12, 11);
+        run(t, uc, Code, Code + 16, 15);
+        OK(uc_close(uc));
+    }
+}
+
+/* MIPS stops at a branch whose delay slot is the exit, with the branch
+ * and its slot left to run together. */
+static void mips_exit_in_delay_slot(void)
+{
+    static const uint32_t code[] = {
+        0x24420001, /* addiu $2, $2, 1 */
+        0x10000002, /* b Other + 16 */
+        0x24420001, /* addiu $2, $2, 1 (delay slot) */
+        0x24420001, /* addiu $2, $2, 1 (skipped) */
+        0x24420001, /* addiu $2, $2, 1 (target) */
+    };
+    const struct target *t = &targets[2];
+    unsigned calls = 0;
+    uc_engine *uc = open_engine(t, false, &calls);
+    uint64_t pc = 0, v2 = 0;
+
+    OK(uc_mem_write(uc, Other, code, sizeof(code)));
+    for (int round = 0; round < 2; round++) {
+        OK(uc_emu_start(uc, Other, Other + 8, 0, 0));
+        OK(uc_reg_read(uc, UC_MIPS_REG_PC, &pc));
+        OK(uc_reg_read(uc, UC_MIPS_REG_2, &v2));
+        TEST_CHECK(pc == Other + 4 && v2 == 1u + 4 * round);
+        TEST_MSG("round %d: pc %llx, $2 %llu", round,
+                 (unsigned long long)pc, (unsigned long long)v2);
+        run(t, uc, Other, Other + 20, 4 + 4 * round);
+    }
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"exits_move_with_block_hook", exits_move_with_block_hook},
+             {"exits_move_with_insn_hook", exits_move_with_insn_hook},
+             {"cache_request_at_exit", cache_request_at_exit},
+             {"code_changes_between_runs", code_changes_between_runs},
              {"write_invalidates_branch_block",
               write_invalidates_branch_block},
+             {"nested_run_with_other_exit", nested_run_with_other_exit},
+             {"mips_exit_in_delay_slot", mips_exit_in_delay_slot},
              {NULL, NULL}};
