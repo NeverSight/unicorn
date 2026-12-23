@@ -19,7 +19,10 @@
  */
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data,
    the PC where a run stops, code hooks, reserved register conditions and
-   twin ASIs outside ldda and stda. */
+   twin ASIs outside ldda and stda.
+   Modified by NeverD contributors, 2026-12-23: SPARC64 encodings with V9
+   reserved fields set, LDQF and STQF without quad support, and register
+   15 writes other than SIR are illegal. */
 
 #include "qemu/osdep.h"
 
@@ -3215,6 +3218,122 @@ static void gen_faligndata(TCGContext *tcg_ctx, TCGv dst, TCGv gsr, TCGv s1, TCG
         goto nfpu_insn;
 
 /* before an instruction, dc->pc must be static */
+#ifdef TARGET_SPARC64
+/*
+ * SPARC V9 reserves fields that V8 ignores, and some V8 opcodes have no
+ * V9 form. Such an encoding is an illegal instruction, as upstream QEMU
+ * decodes it; this runs before anything for the instruction is emitted.
+ */
+static bool sparc64_encoding_ok(DisasContext *dc, unsigned int insn)
+{
+    const unsigned int op = insn >> 30;
+    const unsigned int rd = (insn >> 25) & 0x1f;
+    const unsigned int op3 = (insn >> 19) & 0x3f;
+    const unsigned int rs1 = (insn >> 14) & 0x1f;
+    const unsigned int rs2 = insn & 0x1f;
+    const unsigned int opf = (insn >> 5) & 0x1ff;
+    const bool imm = insn & (1 << 13);
+    /* bits 12:5, unused with a register second operand */
+    const bool reserved_12_5 = !imm && (insn & 0x1fe0);
+
+    if (op == 2) {
+        switch (op3) {
+        case 0x19:                       /* MULX has no cc form */
+        case 0x1d:                       /* nor UDIVX */
+            return false;
+        case 0x00 ... 0x18:
+        case 0x1a ... 0x1c:
+        case 0x1e ... 0x24:              /* to MULScc and the tagged ops */
+        case 0x2d:                       /* SDIVX */
+        case 0x32:                       /* WRPR */
+        case 0x38 ... 0x39:              /* JMPL, RETURN */
+        case 0x3c ... 0x3d:              /* SAVE, RESTORE */
+            return !reserved_12_5;
+        case 0x25 ... 0x27:              /* SLL, SRL, SRA */
+            if (imm && (insn & (1 << 12))) {
+                return !(insn & 0xfc0);  /* x: a 6-bit count, bits 11:6 */
+            }
+            return !(insn & 0xfe0);      /* bits 11:5 */
+        case 0x28:                       /* RDasr */
+            if (rs1 == 15 && rd == 0 && imm) {
+                return !(insn & 0x1f80);     /* MEMBAR: bits 12:7 */
+            }
+            return !(insn & 0x3fff);         /* bits 13:0 */
+        case 0x2c:                       /* MOVcc: bits 10:5 */
+            return imm || !(insn & 0x7e0);
+        case 0x2e:                       /* POPC: rs1 is 0 */
+            return rs1 == 0 && !reserved_12_5;
+        case 0x2f:                       /* MOVR: bits 9:5 */
+            return imm || !(insn & 0x3e0);
+        case 0x3b:                       /* FLUSH: rd is 0 */
+            return rd == 0 && !reserved_12_5;
+        case 0x30:                       /* WRasr */
+            if (rd == 15) {
+                return rs1 == 0 && imm;      /* SIR is the only form */
+            }
+            return !reserved_12_5;
+        case 0x34:                       /* FPop1 */
+            /* FMOV, FNEG, FABS, FSQRT and the conversions: rs1 is 0 */
+            return !(opf < 0x40 || opf >= 0x80) || rs1 == 0;
+        case 0x35:                       /* FPop2 */
+            if (opf >= 0x51 && opf <= 0x57) {
+                return !(rd & 0x1c);         /* FCMP, FCMPE: rd is 000 cc */
+            }
+            if ((opf & 0x3f) >= 0x01 && (opf & 0x3f) <= 0x03) {
+                return !(insn & (1 << 18));  /* FMOVcc: bit 18 */
+            }
+            if ((opf & 0x11f) >= 0x05 && (opf & 0x11f) <= 0x07) {
+                /* FMOVR: register conditions 0 and 4 are reserved */
+                return ((opf >> 5) & 3) != 0;
+            }
+            return true;
+        case 0x36:                       /* VIS */
+            switch (opf) {
+            case 0x060: case 0x061:          /* FZERO */
+            case 0x07e: case 0x07f:          /* FONE */
+                return rs1 == 0 && rs2 == 0;
+            case 0x06a: case 0x06b:          /* FNOT1 */
+            case 0x074: case 0x075:          /* FSRC1 */
+                return rs2 == 0;
+            case 0x066: case 0x067:          /* FNOT2 */
+            case 0x078: case 0x079:          /* FSRC2 */
+            case 0x03b: case 0x03d:          /* FPACK16, FPACKFIX */
+            case 0x04d:                      /* FEXPAND */
+                return rs1 == 0;
+            }
+            return true;
+        }
+        return true;
+    }
+    if (op == 3) {
+        switch (op3) {
+        case 0x3c:                       /* CASA, CASXA: %asi form */
+        case 0x3e:
+            return !imm || !(insn & 0x1fe0);
+        case 0x21:                       /* LDFSR, LDXFSR */
+        case 0x25:                       /* STFSR, STXFSR */
+            if (rd > 1) {
+                return false;
+            }
+            break;
+        case 0x22:                       /* LDQF, STQF, LDQFA, STQFA */
+        case 0x26:
+        case 0x32:
+        case 0x36:
+            if (!(dc->def->features & CPU_FEATURE_FLOAT128)) {
+                return false;
+            }
+            break;
+        }
+        /* without an ASI: bits 12:5 are unused */
+        if (!(op3 & 0x10) && reserved_12_5) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
 {
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
@@ -3226,6 +3345,12 @@ static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
 
     opc = GET_FIELD(insn, 0, 1);
     rd = GET_FIELD(insn, 2, 6);
+
+#ifdef TARGET_SPARC64
+    if (!sparc64_encoding_ok(dc, insn)) {
+        goto illegal_insn;
+    }
+#endif
 
     switch (opc) {
     case 0:                     /* branches/sethi */
