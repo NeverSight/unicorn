@@ -503,6 +503,7 @@ struct uc_context {
     uc_mode mode;         // the mode of this context
     uc_arch arch;         // the arch of this context
     int snapshot_level;   // the memory snapshot level to restore
+    int content;          // the UC_CTL_CONTEXT_* parts saved in this context
     FlatView *fv;         // The current flatview of the memory
     // The saved CPU state. Register readers treat this as the CPU's own state
     // type, whose 16-byte aligned fields an x86 compiler reads with aligned

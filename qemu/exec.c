@@ -2,7 +2,8 @@
  *  Virtual page mapping
  *
  *  Copyright (c) 2003 Fabrice Bellard
- *  Modified by NeverD contributors, 2026-12-19: external RAM aliases and small dispatches.
+ *  Modified by NeverD contributors, 2026-12-22: external RAM aliases, small
+ *  dispatches and host writes during runs.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1839,15 +1840,16 @@ static bool prepare_mmio_access(MemoryRegion *mr)
 }
 
 #ifdef TARGET_I386
-/* A host edit between runs can affect reusable translations, even through
- * a non-executable alias. Use RAM offsets, never a guest virtual lookup.
- * Writes from a live callback still use the explicit PC restart contract. */
+/* A host edit can affect reusable translations, even through a
+ * non-executable alias. Use RAM offsets, never a guest virtual lookup.
+ * An edit from a callback during a run takes effect at the next block
+ * that starts; the block in progress keeps its translation. */
 static void invalidate_host_write(struct uc_struct *uc, MemoryRegion *mr,
                                   uintptr_t host, ram_addr_t size)
 {
     RAMBlock *block = mr->ram_block;
     RAMBlock *other;
-    if (!uc->init_done || uc->nested_level ||
+    if (!uc->init_done ||
         (!(mr->perms & UC_PROT_EXEC) && !block->host_aliases) ||
         !tcg_nb_tbs(uc->tcg_ctx)) {
         return;

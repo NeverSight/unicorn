@@ -1,8 +1,11 @@
+/* Modified by NeverD contributors, 2026-12-22: live state around TLB fill
+ * callbacks. */
 #include <stdint.h>
 #include "qemu/osdep.h"
 #include "qemu-common.h"
 #include "exec/exec-all.h"
 #include "uc_priv.h"
+#include "exec/uc_live_state.h"
 
 #include <stdio.h>
 
@@ -63,6 +66,8 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
     bool handled = false;
     bool ret = false;
     struct uc_struct *uc = cs->uc;
+    CPUArchState *env = cs->env_ptr;
+    UCLiveState live;
     uc_tlb_entry e;
     struct hook *hook;
     HOOK_FOREACH_VAR_DECLARE;
@@ -78,6 +83,7 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
          * continues in the same translation block with its live CPU state.
          */
         if (!handled) {
+            uc_live_state_save(env, &live);
             cpu_restore_state(cs, retaddr, false);
             handled = true;
         }
@@ -126,6 +132,11 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
 
     if (ret) {
         tlb_set_page(cs, address & TARGET_PAGE_MASK, e.paddr & TARGET_PAGE_MASK, perms_to_prot(e.perms), mmu_idx, TARGET_PAGE_SIZE);
+        /* The access continues in its block, which keeps its live state
+         * (see uc_live_state.h) until it ends. */
+        if (handled && !uc->stop_request) {
+            uc_live_state_load(env, &live);
+        }
         return true;
     }
 

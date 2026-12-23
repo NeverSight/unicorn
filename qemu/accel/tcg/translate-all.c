@@ -2,7 +2,8 @@
  *  Host code generation
  *
  *  Copyright (c) 2003 Fabrice Bellard
- *  Modified by NeverD contributors, 2026-12-19: RAM protection and exit invalidation.
+ *  Modified by NeverD contributors, 2026-12-22: RAM protection, exit
+ *  invalidation and code from devices.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2176,6 +2177,12 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         return existing_tb;
     }
     tcg_tb_insert(tcg_ctx, tb);
+    if (phys_pc == -1) {
+        /* Code from a device is fetched again each time it runs. The
+         * entry that asked for this block runs it once; marked invalid,
+         * no lookup finds it again and no block chains to it. */
+        tb->cflags |= CF_INVALID;
+    }
     return tb;
 }
 

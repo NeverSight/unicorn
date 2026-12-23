@@ -1310,6 +1310,10 @@ if(UNICORN_HAS_X86)
         test_memory_observers
         test_prot_callbacks
         test_x86_block_icount
+        test_strerror
+        test_x86_live_code_write
+        test_context_parts
+        test_x86_mmio_code
         test_x86_loop_targets
         test_x86_branch_targets
         test_ctl_cache_arguments)
@@ -1343,7 +1347,7 @@ if(UNICORN_HAS_MIPS)
     target_link_libraries(mipsel-softmmu PRIVATE unicorn-common)
     target_link_libraries(mips64-softmmu PRIVATE unicorn-common)
     target_link_libraries(mips64el-softmmu PRIVATE unicorn-common)
-    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_mips test_mips_msa_integer test_mips_dsp_zero test_mips64_dsp_extract test_mips_scalar_fp)
+    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_mips test_mips_msa_integer test_mips_dsp_zero test_mips64_dsp_extract test_mips_scalar_fp test_mips_stop_pc test_mips_hook_state)
 endif()
 if(UNICORN_HAS_SPARC)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_SPARC)

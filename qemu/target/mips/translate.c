@@ -6,6 +6,8 @@
  *  Copyright (c) 2006 Thiemo Seufer (MIPS32R2 support)
  *  Copyright (c) 2009 CodeSourcery (MIPS16 and microMIPS support)
  *  Copyright (c) 2012 Jia Liu & Dongxue Zhang (MIPS ASE DSP support)
+ *  Modified by NeverD contributors, 2026-12-22: microMIPS encodings,
+ *  callback state and the PC where a run stops.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -31161,6 +31163,19 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(uc, ctx->base.pc_next)) {
+        /* Stop at the instruction that does not run or, in a delay slot,
+         * at its branch, as an exception there does: the two run again
+         * together, with no branch pending. */
+        target_ulong pc = ctx->base.pc_next;
+        uint32_t flags = ctx->hflags;
+        if (is_slot) {
+            pc -= (ctx->hflags & MIPS_HFLAG_B16) ? 2 : 4;
+            flags &= ~MIPS_HFLAG_BMASK;
+        }
+        gen_save_pc(tcg_ctx, pc);
+        if (flags != ctx->saved_hflags) {
+            tcg_gen_movi_i32(tcg_ctx, tcg_ctx->hflags, flags);
+        }
         // raise a special interrupt to quit
         gen_helper_wait(tcg_ctx, tcg_ctx->cpu_env);
         ctx->base.is_jmp = DISAS_NORETURN;
