@@ -1,0 +1,198 @@
+/* Original POWER9 regression, NeverD contributors, 2026-12-23.
+ * Licensed under the same terms as the Unicorn unit tests. */
+#include "unicorn_test.h"
+
+/* Results and FPSCR status a differential run against upstream QEMU found
+ * wrong on POWER9. Vector values are two uint64_t, the least
+ * significant doubleword first. */
+
+static const uint64_t code_start = 0x10000;
+static const uint64_t data_start = 0x20000;
+
+static int hook_count;
+
+static void on_interrupt(uc_engine *uc, uint32_t intno, void *user_data)
+{
+    hook_count++;
+    OK(uc_emu_stop(uc));
+}
+
+static uc_engine *p9_open(uint32_t insn)
+{
+    uc_engine *uc;
+    uc_hook hook;
+    uint8_t code[4] = {insn >> 24, insn >> 16, insn >> 8, insn};
+    uint64_t msr = 0;
+
+    OK(uc_open(UC_ARCH_PPC, UC_MODE_PPC64 | UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_PPC64_POWER9_V2_0));
+    OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, data_start, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, code_start, code, 4));
+    OK(uc_reg_read(uc, UC_PPC_REG_MSR, &msr));
+    msr |= (1ULL << 63) | (1u << 25) | (1u << 23) | (1u << 13);
+    OK(uc_reg_write(uc, UC_PPC_REG_MSR, &msr));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
+    hook_count = 0;
+    return uc;
+}
+
+static void p9_run(uc_engine *uc)
+{
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+}
+
+static void set_vs(uc_engine *uc, int n, uint64_t hi, uint64_t lo)
+{
+    uint64_t v[2] = {lo, hi};
+    OK(uc_reg_write(uc, n < 32 ? UC_PPC_REG_VS0 + n : UC_PPC_REG_V0 + n - 32,
+                    v));
+}
+
+static void get_vs(uc_engine *uc, int n, uint64_t *hi, uint64_t *lo)
+{
+    uint64_t v[2];
+    OK(uc_reg_read(uc, n < 32 ? UC_PPC_REG_VS0 + n : UC_PPC_REG_V0 + n - 32,
+                   v));
+    *lo = v[0];
+    *hi = v[1];
+}
+
+/* lfd 4, 0(5) and xsadddp 4, 5, 6 clear doubleword 1 of VS4. */
+static void test_p9_scalar_results_clear_dw1(void)
+{
+    uc_engine *uc = p9_open(0xc8850000);
+    uint64_t r5 = data_start, hi, lo;
+
+    OK(uc_mem_write(uc, data_start, "\x3f\xf0\x00\x00\x00\x00\x00\x00", 8));
+    OK(uc_reg_write(uc, UC_PPC_REG_5, &r5));
+    set_vs(uc, 4, 0x1111, 0x2222);
+    p9_run(uc);
+    get_vs(uc, 4, &hi, &lo);
+    TEST_CHECK(hi == 0x3ff0000000000000ULL && lo == 0);
+    TEST_MSG("lfd: vs4 %016" PRIx64 " %016" PRIx64, hi, lo);
+    OK(uc_close(uc));
+
+    uc = p9_open(0xf0853100);
+    set_vs(uc, 4, 0x1111, 0x2222);
+    set_vs(uc, 5, 0x3ff0000000000000ULL, 0x5555);
+    set_vs(uc, 6, 0x4000000000000000ULL, 0x6666);
+    p9_run(uc);
+    get_vs(uc, 4, &hi, &lo);
+    TEST_CHECK(hi == 0x4008000000000000ULL && lo == 0);
+    TEST_MSG("xsadddp: vs4 %016" PRIx64 " %016" PRIx64, hi, lo);
+    OK(uc_close(uc));
+}
+
+/* xvaddsp 4, 5, 6 with an inexact sum sets XX but leaves FI alone. */
+static void test_p9_vector_leaves_fi(void)
+{
+    uc_engine *uc = p9_open(0xf0853200);
+    uint32_t fpscr = 0;
+
+    OK(uc_reg_write(uc, UC_PPC_REG_FPSCR, &fpscr));
+    set_vs(uc, 5, 0x3f8000003f800000ULL, 0x3f8000003f800000ULL);
+    set_vs(uc, 6, 0x3080000030800000ULL, 0x3080000030800000ULL);
+    p9_run(uc);
+    OK(uc_reg_read(uc, UC_PPC_REG_FPSCR, &fpscr));
+    TEST_CHECK((fpscr & 0x02000000) != 0 && (fpscr & 0x00020000) == 0);
+    TEST_MSG("fpscr 0x%08x", fpscr);
+    OK(uc_close(uc));
+}
+
+/* xvcvdpsp 4, 5 writes each single to both words of its doubleword. */
+static void test_p9_xvcvdpsp_pairs(void)
+{
+    uc_engine *uc = p9_open(0xf0802e24);
+    uint64_t hi, lo;
+
+    set_vs(uc, 5, 0x3ff0000000000000ULL, 0x4000000000000000ULL);
+    p9_run(uc);
+    get_vs(uc, 4, &hi, &lo);
+    TEST_CHECK(hi == 0x3f8000003f800000ULL && lo == 0x4000000040000000ULL);
+    TEST_MSG("vs4 %016" PRIx64 " %016" PRIx64, hi, lo);
+    OK(uc_close(uc));
+}
+
+/* xscvdpsxds 4, 5 saturates 1e30; only a NaN gives 0x8000000000000000. */
+static void test_p9_xscvdpsxds_saturates(void)
+{
+    static const uint64_t in[2] = {0x46293e5939a08ceaULL,
+                                   0x7ff8000000000000ULL};
+    static const uint64_t out[2] = {0x7fffffffffffffffULL,
+                                    0x8000000000000000ULL};
+
+    for (int i = 0; i < 2; i++) {
+        uc_engine *uc = p9_open(0xf0802d60);
+        uint64_t hi, lo;
+
+        set_vs(uc, 5, in[i], 0);
+        p9_run(uc);
+        get_vs(uc, 4, &hi, &lo);
+        TEST_CHECK(hi == out[i]);
+        TEST_MSG("in %016" PRIx64 ": %016" PRIx64, in[i], hi);
+        OK(uc_close(uc));
+    }
+}
+
+/* xsmaxcdp 33, 34, 35 names VSX registers 33-35 (V1-V3). */
+static void test_p9_xsmaxcdp_registers(void)
+{
+    uc_engine *uc = p9_open(0xf0221c07);
+    uint64_t hi, lo, f1;
+
+    set_vs(uc, 1, 0x1234, 0x5678);
+    set_vs(uc, 34, 0x3ff0000000000000ULL, 0);
+    set_vs(uc, 35, 0x4000000000000000ULL, 0);
+    p9_run(uc);
+    get_vs(uc, 33, &hi, &lo);
+    OK(uc_reg_read(uc, UC_PPC_REG_FPR1, &f1));
+    TEST_CHECK(hi == 0x4000000000000000ULL && lo == 0);
+    TEST_CHECK(f1 == 0x1234);
+    TEST_MSG("vs33 %016" PRIx64 " %016" PRIx64 ", f1 %016" PRIx64, hi, lo,
+             f1);
+    OK(uc_close(uc));
+}
+
+/* xscmpudp 1, 5, 6 with a NaN is unordered alone, in CR1 and FPCC. */
+static void test_p9_xscmpudp_unordered(void)
+{
+    uc_engine *uc = p9_open(0xf0853118);
+    uint32_t cr = 0, fpscr = 0;
+
+    OK(uc_reg_write(uc, UC_PPC_REG_CR, &cr));
+    set_vs(uc, 5, 0x7ff8000000000000ULL, 0);
+    set_vs(uc, 6, 0x3ff0000000000000ULL, 0);
+    p9_run(uc);
+    OK(uc_reg_read(uc, UC_PPC_REG_CR, &cr));
+    OK(uc_reg_read(uc, UC_PPC_REG_FPSCR, &fpscr));
+    TEST_CHECK(((cr >> 24) & 0xf) == 0x1);
+    TEST_CHECK((fpscr & 0xf000) == 0x1000);
+    TEST_MSG("cr 0x%08x fpscr 0x%08x", cr, fpscr);
+    OK(uc_close(uc));
+}
+
+/* mffsl 4 returns NI with RN. */
+static void test_p9_mffsl_ni(void)
+{
+    uc_engine *uc = p9_open(0xfc98048e);
+    uint32_t fpscr = 0x5;
+    uint64_t f4 = 0;
+
+    OK(uc_reg_write(uc, UC_PPC_REG_FPSCR, &fpscr));
+    p9_run(uc);
+    OK(uc_reg_read(uc, UC_PPC_REG_FPR4, &f4));
+    TEST_CHECK((f4 & 0xff) == 0x5);
+    TEST_MSG("f4 %016" PRIx64, f4);
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {
+    {"test_p9_scalar_results_clear_dw1", test_p9_scalar_results_clear_dw1},
+    {"test_p9_vector_leaves_fi", test_p9_vector_leaves_fi},
+    {"test_p9_xvcvdpsp_pairs", test_p9_xvcvdpsp_pairs},
+    {"test_p9_xscvdpsxds_saturates", test_p9_xscvdpsxds_saturates},
+    {"test_p9_xsmaxcdp_registers", test_p9_xsmaxcdp_registers},
+    {"test_p9_xscmpudp_unordered", test_p9_xscmpudp_unordered},
+    {"test_p9_mffsl_ni", test_p9_mffsl_ni},
+    {NULL, NULL}};

@@ -4,7 +4,8 @@
  * Standard FPU translation
  *
  * Modified by NeverD contributors, 2026-12-23: single-precision arithmetic
- * rounds once, to single precision.
+ * rounds once, to single precision; mffsl and the mffsc* forms return NI,
+ * and before ISA 3.0 their encodings are mffs.
  */
 
 static inline void gen_reset_fpstatus(TCGContext *tcg_ctx)
@@ -639,6 +640,8 @@ static void gen_mffsl(DisasContext *ctx)
     TCGv_i64 t0;
 
     if (unlikely(!(ctx->insns_flags2 & PPC2_ISA300))) {
+        /* Before ISA 3.0 bits 11-15 of mffs are reserved: this is mffs. */
+        gen_mffs(ctx);
         return;
     }
 
@@ -650,7 +653,7 @@ static void gen_mffsl(DisasContext *ctx)
     gen_reset_fpstatus(tcg_ctx);
     tcg_gen_extu_tl_i64(tcg_ctx, t0, cpu_fpscr);
     /* Mask everything except mode, status, and enables.  */
-    tcg_gen_andi_i64(tcg_ctx, t0, t0, FP_DRN | FP_STATUS | FP_ENABLES | FP_RN);
+    tcg_gen_andi_i64(tcg_ctx, t0, t0, FP_DRN | FP_STATUS | FP_ENABLES | FP_NI | FP_RN);
     set_fpr(tcg_ctx, rD(ctx->opcode), t0);
     tcg_temp_free_i64(tcg_ctx, t0);
 }
@@ -663,6 +666,8 @@ static void gen_mffsce(DisasContext *ctx)
     TCGv_i32 mask;
 
     if (unlikely(!(ctx->insns_flags2 & PPC2_ISA300))) {
+        /* Before ISA 3.0 bits 11-15 of mffs are reserved: this is mffs. */
+        gen_mffs(ctx);
         return;
     }
 
@@ -694,7 +699,7 @@ static void gen_helper_mffscrn(DisasContext *ctx, TCGv_i64 t1)
 
     gen_reset_fpstatus(tcg_ctx);
     tcg_gen_extu_tl_i64(tcg_ctx, t0, cpu_fpscr);
-    tcg_gen_andi_i64(tcg_ctx, t0, t0, FP_DRN | FP_ENABLES | FP_RN);
+    tcg_gen_andi_i64(tcg_ctx, t0, t0, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
     set_fpr(tcg_ctx, rD(ctx->opcode), t0);
 
     /* Mask FPSCR value to clear RN.  */
@@ -716,6 +721,8 @@ static void gen_mffscrn(DisasContext *ctx)
     TCGv_i64 t1;
 
     if (unlikely(!(ctx->insns_flags2 & PPC2_ISA300))) {
+        /* Before ISA 3.0 bits 11-15 of mffs are reserved: this is mffs. */
+        gen_mffs(ctx);
         return;
     }
 
@@ -741,6 +748,8 @@ static void gen_mffscrni(DisasContext *ctx)
     TCGv_i64 t1;
 
     if (unlikely(!(ctx->insns_flags2 & PPC2_ISA300))) {
+        /* Before ISA 3.0 bits 11-15 of mffs are reserved: this is mffs. */
+        gen_mffs(ctx);
         return;
     }
 

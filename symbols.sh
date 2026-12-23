@@ -6292,6 +6292,7 @@ helper_fpscr_clrbit \
 helper_fpscr_setbit \
 helper_store_fpscr \
 helper_float_check_status \
+helper_float_check_status_nofi \
 helper_reset_fpstatus \
 helper_fsub \
 helper_fsubs \

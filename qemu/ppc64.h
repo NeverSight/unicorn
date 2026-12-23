@@ -1752,6 +1752,7 @@
 #define helper_fpscr_setbit helper_fpscr_setbit_ppc64
 #define helper_store_fpscr helper_store_fpscr_ppc64
 #define helper_float_check_status helper_float_check_status_ppc64
+#define helper_float_check_status_nofi helper_float_check_status_nofi_ppc64
 #define helper_reset_fpstatus helper_reset_fpstatus_ppc64
 #define helper_fsub helper_fsub_ppc64
 #define helper_fsubs helper_fsubs_ppc64

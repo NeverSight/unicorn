@@ -15,6 +15,9 @@
  *
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+ * Modified by NeverD contributors, 2026-12-23: a result clears doubleword 1
+ * of each VSR holding it.
+ *
  */
 
 #include "qemu/osdep.h"
@@ -40,15 +43,19 @@ static void get_dfp128(ppc_vsr_t *dst, ppc_fprp_t *dfp)
     dst->VsrD(1) = dfp[1].VsrD(0);
 }
 
+/* A result clears doubleword 1 of each VSR holding it, as an FPR write does. */
 static void set_dfp64(ppc_fprp_t *dfp, ppc_vsr_t *src)
 {
     dfp->VsrD(0) = src->VsrD(1);
+    dfp->VsrD(1) = 0;
 }
 
 static void set_dfp128(ppc_fprp_t *dfp, ppc_vsr_t *src)
 {
     dfp[0].VsrD(0) = src->VsrD(0);
+    dfp[0].VsrD(1) = 0;
     dfp[1].VsrD(0) = src->VsrD(1);
+    dfp[1].VsrD(1) = 0;
 }
 
 struct PPC_DFP {

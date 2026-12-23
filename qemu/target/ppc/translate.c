@@ -6840,7 +6840,15 @@ static inline void get_fpr(TCGContext *tcg_ctx, TCGv_i64 dst, int regno)
 
 static inline void set_fpr(TCGContext *tcg_ctx, int regno, TCGv_i64 src)
 {
+    TCGv_i64 zero = tcg_const_i64(tcg_ctx, 0);
+
     tcg_gen_st_i64(tcg_ctx, src, tcg_ctx->cpu_env, fpr_offset(regno));
+    /*
+     * Doubleword 1 of the VSR that holds the FPR was undefined before
+     * PowerISA 3.1, which defines it as 0; the hardware sets it to 0.
+     */
+    tcg_gen_st_i64(tcg_ctx, zero, tcg_ctx->cpu_env, vsr64_offset(regno, false));
+    tcg_temp_free_i64(tcg_ctx, zero);
 }
 
 static inline void get_avr64(TCGContext *tcg_ctx, TCGv_i64 dst, int regno, bool high)
