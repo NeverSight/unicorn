@@ -3,7 +3,9 @@
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-22: condition codes at engine
  * creation.
- * Modified by NeverD contributors, 2026-12-23: the context size. */
+ * Modified by NeverD contributors, 2026-12-23: the context size; Y, the
+ * floating-point registers, FSR, NPC, PSTATE, FPRS, ASI, GSR and the
+ * condition codes. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -90,6 +92,13 @@ static void reg_reset(struct uc_struct *uc)
     env->cc_op = CC_OP_FLAGS;
 }
 
+/* fcc0 is FSR bits 10-11; SPARC V9's fcc1 to fcc3 are bits 32-37. */
+static int sparc64_fcc_shift(unsigned int regid)
+{
+    const int n = regid - UC_SPARC_REG_FCC0;
+    return n ? 30 + 2 * n : 10;
+}
+
 DEFAULT_VISIBILITY
 uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
                        size_t *size)
@@ -109,6 +118,18 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     } else if (regid >= UC_SPARC_REG_I0 && regid <= UC_SPARC_REG_I7) {
         CHECK_REG_TYPE(uint64_t);
         *(uint64_t *)value = env->regwptr[16 + regid - UC_SPARC_REG_I0];
+    } else if (regid >= UC_SPARC_REG_F0 && regid <= UC_SPARC_REG_F31) {
+        /* A single: the even one is the upper half of a double. */
+        const int n = regid - UC_SPARC_REG_F0;
+        CHECK_REG_TYPE(uint32_t);
+        *(uint32_t *)value =
+            (n & 1) ? env->fpr[n / 2].l.lower : env->fpr[n / 2].l.upper;
+    } else if (regid >= UC_SPARC_REG_F32 && regid <= UC_SPARC_REG_F62) {
+        CHECK_REG_TYPE(uint64_t);
+        *(uint64_t *)value = env->fpr[16 + regid - UC_SPARC_REG_F32].ll;
+    } else if (regid >= UC_SPARC_REG_FCC0 && regid <= UC_SPARC_REG_FCC3) {
+        CHECK_REG_TYPE(uint32_t);
+        *(uint32_t *)value = (env->fsr >> sparc64_fcc_shift(regid)) & 3;
     } else {
         switch(regid) {
         default:
@@ -116,6 +137,42 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         case UC_SPARC_REG_PC:
             CHECK_REG_TYPE(uint64_t);
             *(uint64_t *)value = env->pc;
+            break;
+        case UC_SPARC_REG_NPC:
+            CHECK_REG_TYPE(uint64_t);
+            *(uint64_t *)value = env->npc;
+            break;
+        case UC_SPARC_REG_Y:
+            CHECK_REG_TYPE(uint64_t);
+            *(uint64_t *)value = env->y;
+            break;
+        case UC_SPARC_REG_FSR:
+            CHECK_REG_TYPE(uint64_t);
+            *(uint64_t *)value = env->fsr;
+            break;
+        case UC_SPARC_REG_ICC:
+            CHECK_REG_TYPE(uint32_t);
+            *(uint32_t *)value = cpu_get_ccr(env) & 0xf;
+            break;
+        case UC_SPARC_REG_XCC:
+            CHECK_REG_TYPE(uint32_t);
+            *(uint32_t *)value = (cpu_get_ccr(env) >> 4) & 0xf;
+            break;
+        case UC_SPARC_REG_PSTATE:
+            CHECK_REG_TYPE(uint64_t);
+            *(uint64_t *)value = env->pstate;
+            break;
+        case UC_SPARC_REG_FPRS:
+            CHECK_REG_TYPE(uint64_t);
+            *(uint64_t *)value = env->fprs;
+            break;
+        case UC_SPARC_REG_ASI:
+            CHECK_REG_TYPE(uint64_t);
+            *(uint64_t *)value = env->asi;
+            break;
+        case UC_SPARC_REG_GSR:
+            CHECK_REG_TYPE(uint64_t);
+            *(uint64_t *)value = env->gsr;
             break;
         }
     }
@@ -142,6 +199,22 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     } else if (regid >= UC_SPARC_REG_I0 && regid <= UC_SPARC_REG_I7) {
         CHECK_REG_TYPE(uint64_t);
         env->regwptr[16 + regid - UC_SPARC_REG_I0] = *(uint64_t *)value;
+    } else if (regid >= UC_SPARC_REG_F0 && regid <= UC_SPARC_REG_F31) {
+        const int n = regid - UC_SPARC_REG_F0;
+        CHECK_REG_TYPE(uint32_t);
+        if (n & 1) {
+            env->fpr[n / 2].l.lower = *(uint32_t *)value;
+        } else {
+            env->fpr[n / 2].l.upper = *(uint32_t *)value;
+        }
+    } else if (regid >= UC_SPARC_REG_F32 && regid <= UC_SPARC_REG_F62) {
+        CHECK_REG_TYPE(uint64_t);
+        env->fpr[16 + regid - UC_SPARC_REG_F32].ll = *(uint64_t *)value;
+    } else if (regid >= UC_SPARC_REG_FCC0 && regid <= UC_SPARC_REG_FCC3) {
+        const int shift = sparc64_fcc_shift(regid);
+        CHECK_REG_TYPE(uint32_t);
+        env->fsr = (env->fsr & ~(3ULL << shift)) |
+                   ((uint64_t)(*(uint32_t *)value & 3) << shift);
     } else {
         switch(regid) {
         default:
@@ -151,6 +224,50 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             env->pc = *(uint64_t *)value;
             env->npc = *(uint64_t *)value + 4;
             *setpc = 1;
+            break;
+        case UC_SPARC_REG_NPC:
+            CHECK_REG_TYPE(uint64_t);
+            env->npc = *(uint64_t *)value;
+            *setpc = 1;
+            break;
+        case UC_SPARC_REG_Y:
+            /* Y is 32 bits wide on SPARC V9, as WRY writes it */
+            CHECK_REG_TYPE(uint64_t);
+            env->y = (uint32_t)*(uint64_t *)value;
+            break;
+        case UC_SPARC_REG_FSR:
+            CHECK_REG_TYPE(uint64_t);
+            cpu_put_fsr(env, *(uint64_t *)value);
+            break;
+        case UC_SPARC_REG_ICC:
+            CHECK_REG_TYPE(uint32_t);
+            cpu_put_ccr(env, (cpu_get_ccr(env) & 0xf0) |
+                             (*(uint32_t *)value & 0xf));
+            break;
+        case UC_SPARC_REG_XCC:
+            CHECK_REG_TYPE(uint32_t);
+            cpu_put_ccr(env, (cpu_get_ccr(env) & 0x0f) |
+                             ((*(uint32_t *)value & 0xf) << 4));
+            break;
+        case UC_SPARC_REG_PSTATE:
+            /* As WRPR does: the global register set follows AG, IG, MG */
+            CHECK_REG_TYPE(uint64_t);
+            cpu_change_pstate(env, *(uint64_t *)value & 0xf3f);
+            *setpc = 1;
+            break;
+        case UC_SPARC_REG_FPRS:
+            CHECK_REG_TYPE(uint64_t);
+            env->fprs = *(uint64_t *)value & 7;
+            *setpc = 1;
+            break;
+        case UC_SPARC_REG_ASI:
+            CHECK_REG_TYPE(uint64_t);
+            env->asi = *(uint64_t *)value & 0xff;
+            *setpc = 1;
+            break;
+        case UC_SPARC_REG_GSR:
+            CHECK_REG_TYPE(uint64_t);
+            env->gsr = *(uint64_t *)value;
             break;
         }
     }

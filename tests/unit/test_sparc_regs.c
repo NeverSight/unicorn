@@ -1,0 +1,103 @@
+/* Original SPARC register access test, NeverD contributors, 2026-12-23.
+ * Licensed under the same terms as the Unicorn unit tests. */
+#include "unicorn_test.h"
+
+static const uint64_t code_start = 0x10000;
+
+/* Y, the floating-point registers, FSR, NPC, FCC and the condition codes
+ * were in the register list but neither read nor written. */
+static void test_sparc64_regs(void)
+{
+    static const uint8_t code[] = {
+        0x85, 0xa0, 0x08, 0x21, /* fadds %f0, %f1, %f2 */
+        0x8b, 0xa0, 0xc8, 0x43, /* faddd %f34, %f34, %f36 */
+        0x91, 0x40, 0x00, 0x00, /* rd %y, %o0 */
+        0x93, 0x40, 0x80, 0x00, /* rd %ccr, %o1 */
+    };
+    uc_engine *uc;
+    uint32_t one = 0x3f800000, tiny = 0x30800000, f2 = 0, icc = 4, xcc = 8;
+    uint32_t fcc2 = 2, got32 = 0;
+    uint64_t two = 0x4000000000000000ULL, f36 = 0, y = 0x12345678, o = 0;
+    uint64_t fsr = 0x80000000; /* round toward +infinity */
+    uint64_t pstate = 0, fprs = 4;
+
+    OK(uc_open(UC_ARCH_SPARC, UC_MODE_SPARC64 | UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_mem_map(uc, code_start, 0x2000, UC_PROT_ALL)); /* 8 KB pages */
+    OK(uc_mem_write(uc, code_start, code, sizeof(code)));
+    /* The FPU on: PSTATE.PEF and FPRS.FEF */
+    OK(uc_reg_read(uc, UC_SPARC_REG_PSTATE, &pstate));
+    pstate |= 0x10;
+    OK(uc_reg_write(uc, UC_SPARC_REG_PSTATE, &pstate));
+    OK(uc_reg_write(uc, UC_SPARC_REG_FPRS, &fprs));
+    OK(uc_reg_write(uc, UC_SPARC_REG_F0, &one));
+    OK(uc_reg_write(uc, UC_SPARC_REG_F1, &tiny));
+    OK(uc_reg_write(uc, UC_SPARC_REG_F34, &two));
+    OK(uc_reg_write(uc, UC_SPARC_REG_FSR, &fsr));
+    OK(uc_reg_write(uc, UC_SPARC_REG_Y, &y));
+    OK(uc_reg_write(uc, UC_SPARC_REG_ICC, &icc));
+    OK(uc_reg_write(uc, UC_SPARC_REG_XCC, &xcc));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
+
+    OK(uc_reg_read(uc, UC_SPARC_REG_F2, &f2));
+    TEST_CHECK(f2 == 0x3f800001);
+    OK(uc_reg_read(uc, UC_SPARC_REG_F36, &f36));
+    TEST_CHECK(f36 == 0x4010000000000000ULL);
+    OK(uc_reg_read(uc, UC_SPARC_REG_O0, &o));
+    TEST_CHECK(o == 0x12345678);
+    OK(uc_reg_read(uc, UC_SPARC_REG_O1, &o));
+    TEST_CHECK(o == 0x84);
+    /* inexact accrued; the exact FADDD after it left no current one */
+    OK(uc_reg_read(uc, UC_SPARC_REG_FSR, &fsr));
+    TEST_CHECK((fsr & 0xc0000021ULL) == 0x80000020ULL);
+    TEST_MSG("fsr %llx", (unsigned long long)fsr);
+    OK(uc_reg_write(uc, UC_SPARC_REG_FCC2, &fcc2));
+    OK(uc_reg_read(uc, UC_SPARC_REG_FSR, &fsr));
+    TEST_CHECK(((fsr >> 34) & 3) == 2);
+    OK(uc_reg_read(uc, UC_SPARC_REG_FCC2, &got32));
+    TEST_CHECK(got32 == 2);
+    OK(uc_reg_read(uc, UC_SPARC_REG_NPC, &o));
+    TEST_CHECK(o == code_start + sizeof(code) + 4);
+    OK(uc_close(uc));
+}
+
+static void test_sparc32_regs(void)
+{
+    static const uint8_t code[] = {
+        0x85, 0xa0, 0x08, 0x21, /* fadds %f0, %f1, %f2 */
+        0x91, 0x40, 0x00, 0x00, /* rd %y, %o0 */
+        0x93, 0x48, 0x00, 0x00, /* rd %psr, %o1 */
+    };
+    uc_engine *uc;
+    uint32_t one = 0x3f800000, tiny = 0x30800000, f2 = 0, icc = 0xa;
+    uint32_t psr = 0, y = 0x87654321, o = 0, fsr = 0x40000000; /* to zero */
+
+    OK(uc_open(UC_ARCH_SPARC, UC_MODE_SPARC32 | UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, code_start, code, sizeof(code)));
+    OK(uc_reg_read(uc, UC_SPARC_REG_PSR, &psr));
+    psr |= (1u << 12) | (1u << 7); /* EF: the FPU on; S: supervisor */
+    OK(uc_reg_write(uc, UC_SPARC_REG_PSR, &psr));
+    OK(uc_reg_write(uc, UC_SPARC_REG_F0, &one));
+    OK(uc_reg_write(uc, UC_SPARC_REG_F1, &tiny));
+    OK(uc_reg_write(uc, UC_SPARC_REG_FSR, &fsr));
+    OK(uc_reg_write(uc, UC_SPARC_REG_Y, &y));
+    OK(uc_reg_write(uc, UC_SPARC_REG_ICC, &icc));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
+
+    OK(uc_reg_read(uc, UC_SPARC_REG_F2, &f2));
+    TEST_CHECK(f2 == 0x3f800000); /* rounded toward zero */
+    OK(uc_reg_read(uc, UC_SPARC_REG_O0, &o));
+    TEST_CHECK(o == 0x87654321);
+    OK(uc_reg_read(uc, UC_SPARC_REG_O1, &o));
+    TEST_CHECK(((o >> 20) & 0xf) == 0xa);
+    OK(uc_reg_read(uc, UC_SPARC_REG_ICC, &o));
+    TEST_CHECK(o == 0xa);
+    OK(uc_reg_read(uc, UC_SPARC_REG_FSR, &fsr));
+    TEST_CHECK((fsr & 0xc0000021u) == 0x40000021u);
+    TEST_MSG("fsr %x", fsr);
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"test_sparc64_regs", test_sparc64_regs},
+             {"test_sparc32_regs", test_sparc32_regs},
+             {NULL, NULL}};

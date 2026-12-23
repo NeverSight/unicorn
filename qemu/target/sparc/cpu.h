@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-23: cpu_put_fsr. */
 #ifndef SPARC_CPU_H
 #define SPARC_CPU_H
 
@@ -609,6 +610,7 @@ void sparc_tcg_init(struct uc_struct *uc);
 /* win_helper.c */
 target_ulong cpu_get_psr(CPUSPARCState *env1);
 void cpu_put_psr(CPUSPARCState *env1, target_ulong val);
+void cpu_put_fsr(CPUSPARCState *env, target_ulong fsr);
 void cpu_put_psr_raw(CPUSPARCState *env1, target_ulong val);
 #ifdef TARGET_SPARC64
 target_ulong cpu_get_ccr(CPUSPARCState *env1);
