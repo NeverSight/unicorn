@@ -1,6 +1,7 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
+/* Modified by NeverD contributors, 2026-12-23: the FPU registers. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -63,6 +64,12 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     } else if (regid >= UC_M68K_REG_D0 && regid <= UC_M68K_REG_D7) {
         CHECK_REG_TYPE(uint32_t);
         *(uint32_t *)value = env->dregs[regid - UC_M68K_REG_D0];
+    } else if (regid >= UC_M68K_REG_FP0 && regid <= UC_M68K_REG_FP7) {
+        /* floatx80: the mantissa, then the sign and exponent */
+        CHECK_REG_TYPE(char[10]);
+        memcpy(value, &env->fregs[regid - UC_M68K_REG_FP0].l.lower, 8);
+        memcpy((char *)value + 8, &env->fregs[regid - UC_M68K_REG_FP0].l.upper,
+               2);
     } else {
         switch (regid) {
         default:
@@ -131,6 +138,18 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             CHECK_REG_TYPE(uint32_t);
             *(uint32_t *)value = env->mmu.ttr[M68K_DTTR1];
             break;
+        case UC_M68K_REG_FPCR:
+            CHECK_REG_TYPE(uint32_t);
+            *(uint32_t *)value = env->fpcr;
+            break;
+        case UC_M68K_REG_FPSR:
+            CHECK_REG_TYPE(uint32_t);
+            *(uint32_t *)value = env->fpsr;
+            break;
+        case UC_M68K_REG_FPIAR:
+            CHECK_REG_TYPE(uint32_t);
+            *(uint32_t *)value = env->fpiar;
+            break;
         }
     }
 
@@ -151,6 +170,11 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     } else if (regid >= UC_M68K_REG_D0 && regid <= UC_M68K_REG_D7) {
         CHECK_REG_TYPE(uint32_t);
         env->dregs[regid - UC_M68K_REG_D0] = *(uint32_t *)value;
+    } else if (regid >= UC_M68K_REG_FP0 && regid <= UC_M68K_REG_FP7) {
+        CHECK_REG_TYPE(char[10]);
+        memcpy(&env->fregs[regid - UC_M68K_REG_FP0].l.lower, value, 8);
+        memcpy(&env->fregs[regid - UC_M68K_REG_FP0].l.upper,
+               (const char *)value + 8, 2);
     } else {
         switch (regid) {
         default:
@@ -230,6 +254,19 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         case UC_M68K_REG_CR_DTT1:
             CHECK_REG_TYPE(uint32_t);
             env->mmu.ttr[M68K_DTTR1] = *(uint32_t *)value;
+            break;
+        case UC_M68K_REG_FPCR:
+            /* as FMOVE to FPCR: the rounding mode and precision too */
+            CHECK_REG_TYPE(uint32_t);
+            cpu_m68k_set_fpcr(env, *(uint32_t *)value);
+            break;
+        case UC_M68K_REG_FPSR:
+            CHECK_REG_TYPE(uint32_t);
+            env->fpsr = *(uint32_t *)value;
+            break;
+        case UC_M68K_REG_FPIAR:
+            CHECK_REG_TYPE(uint32_t);
+            env->fpiar = *(uint32_t *)value;
             break;
         }
     }

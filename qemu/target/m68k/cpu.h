@@ -19,7 +19,7 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-23: the MOVE from SR privilege,
-   TRAPcc and 68010 and 68020 instruction set features. */
+   TRAPcc and 68010 and 68020 instruction set features; FPIAR. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -106,6 +106,7 @@ typedef struct CPUM68KState {
     FPReg fp_result;
     uint32_t fpcr;
     uint32_t fpsr;
+    uint32_t fpiar;
     float_status fp_status;
 
     uint64_t mactmp;

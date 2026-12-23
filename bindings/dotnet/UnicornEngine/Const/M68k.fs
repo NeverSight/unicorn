@@ -56,5 +56,16 @@ module M68k =
     let UC_M68K_REG_CR_ITT1 = 31
     let UC_M68K_REG_CR_DTT0 = 32
     let UC_M68K_REG_CR_DTT1 = 33
-    let UC_M68K_REG_ENDING = 34
+    let UC_M68K_REG_FP0 = 34
+    let UC_M68K_REG_FP1 = 35
+    let UC_M68K_REG_FP2 = 36
+    let UC_M68K_REG_FP3 = 37
+    let UC_M68K_REG_FP4 = 38
+    let UC_M68K_REG_FP5 = 39
+    let UC_M68K_REG_FP6 = 40
+    let UC_M68K_REG_FP7 = 41
+    let UC_M68K_REG_FPCR = 42
+    let UC_M68K_REG_FPSR = 43
+    let UC_M68K_REG_FPIAR = 44
+    let UC_M68K_REG_ENDING = 45
 
