@@ -8644,10 +8644,17 @@ static void decode_rrrr_extract_insert(DisasContext *ctx)
         if (r1 == r2) {
             tcg_gen_rotl_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r4], tcg_ctx->cpu_gpr_d[r1], tmp_pos);
         } else {
+            TCGv msw = tcg_temp_new(tcg_ctx);
+            TCGv zero = tcg_const_tl(tcg_ctx, 0);
             tcg_gen_shl_tl(tcg_ctx, tmp_width, tcg_ctx->cpu_gpr_d[r1], tmp_pos);
-            tcg_gen_subfi_tl(tcg_ctx, tmp_pos, 32, tmp_pos);
-            tcg_gen_shr_tl(tcg_ctx, tmp_pos, tcg_ctx->cpu_gpr_d[r2], tmp_pos);
-            tcg_gen_or_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r4], tmp_width, tmp_pos);
+            tcg_gen_subfi_tl(tcg_ctx, msw, 32, tmp_pos);
+            tcg_gen_shr_tl(tcg_ctx, msw, tcg_ctx->cpu_gpr_d[r2], msw);
+            /* With pos 0 that shift is by 32, which TCG leaves undefined:
+             * the result is D[a] then. */
+            tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, msw, tmp_pos, zero, zero, msw);
+            tcg_gen_or_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r4], tmp_width, msw);
+            tcg_temp_free(tcg_ctx, zero);
+            tcg_temp_free(tcg_ctx, msw);
         }
         break;
     case OPC2_32_RRRR_EXTR:
@@ -9111,15 +9118,10 @@ static void decode_32Bit_opc(DisasContext *ctx)
         r2 = MASK_OP_RRPW_S2(ctx->opcode);
         r3 = MASK_OP_RRPW_D(ctx->opcode);
         const16 = MASK_OP_RRPW_POS(ctx->opcode);
-        if (r1 == r2) {
-            tcg_gen_rotli_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_gpr_d[r1], const16);
-        } else {
-            temp = tcg_temp_new(tcg_ctx);
-            tcg_gen_shli_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_d[r1], const16);
-            tcg_gen_shri_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_gpr_d[r2], 32 - const16);
-            tcg_gen_or_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_gpr_d[r3], temp);
-            tcg_temp_free(tcg_ctx, temp);
-        }
+        /* The upper word of D[a]:D[b] shifted left by pos. A shift of D[b]
+         * right by 32, undefined in TCG, made pos 0 mix in D[b]. */
+        tcg_gen_extract2_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_gpr_d[r2],
+                            tcg_ctx->cpu_gpr_d[r1], 32 - const16);
         break;
 /* RRR Format */
     case OPCM_32_RRR_COND_SELECT:

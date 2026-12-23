@@ -39,6 +39,16 @@ static uc_engine *prepare(const void *insns, size_t len, const RegValue *regs,
     return uc;
 }
 
+/* Runs count instructions from PC0. */
+static uc_engine *run(const void *insns, size_t len, const RegValue *regs,
+                      size_t nregs, size_t count)
+{
+    uc_engine *uc = prepare(insns, len, regs, nregs);
+
+    OK(uc_emu_start(uc, PC0, code + 0xfffe, 0, count));
+    return uc;
+}
+
 static uint32_t reg(uc_engine *uc, int id)
 {
     uint32_t value = 0;
@@ -61,5 +71,31 @@ static void test_tricore_ld_h_short_offset(void)
     OK(uc_close(uc));
 }
 
+/* dextr d4, d2, d3, pos takes the upper word of d2:d3 shifted left by pos.
+ * With pos 0 that is d2. */
+static uint32_t dextr(bool reg_pos, uint32_t pos)
+{
+    uint32_t insn = reg_pos ? 0x17u | 2u << 8 | 3u << 12 | 4u << 21 | 5u << 24 |
+                                  4u << 28
+                            : 0x77u | 2u << 8 | 3u << 12 | pos << 23 | 4u << 28;
+    RegValue regs[] = {{UC_TRICORE_REG_D2, 0x12345678},
+                       {UC_TRICORE_REG_D3, 0x9abcdef0},
+                       {UC_TRICORE_REG_D5, pos}};
+    uc_engine *uc = run(&insn, sizeof(insn), regs, 3, 1);
+    uint32_t d4 = reg(uc, UC_TRICORE_REG_D4);
+
+    OK(uc_close(uc));
+    return d4;
+}
+
+static void test_tricore_dextr(void)
+{
+    TEST_CHECK(dextr(false, 0) == 0x12345678);
+    TEST_CHECK(dextr(true, 0) == 0x12345678);
+    TEST_CHECK(dextr(false, 8) == 0x3456789a);
+    TEST_CHECK(dextr(true, 8) == 0x3456789a);
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
+             {"test_tricore_dextr", test_tricore_dextr},
              {NULL, NULL}};
