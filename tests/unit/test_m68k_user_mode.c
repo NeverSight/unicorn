@@ -159,6 +159,8 @@ static void test_m68k_cmp2_chk2(void)
         {{0x00d0, 0x1800}, 2, 0x30, 6, 0x01},           /* chk2.b (%a0), %d1 */
         {{0x00e8, 0x1800, 0x0010}, 3, 0x05, 6, 0x01},   /* chk2.b (16,%a0), %d1 */
         {{0x00c0, 0x1800}, 2, 0x05, 3, 0x00},           /* chk2.b %d0, %d1 */
+        {{0x00d2, 0x9000}, 2, 0x15, -1, 0x00},          /* cmp2.b (%a2), %a1 */
+        {{0x00d2, 0x9800}, 2, 0x15, -1, 0x00},          /* chk2.b (%a2), %a1 */
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -166,6 +168,7 @@ static void test_m68k_cmp2_chk2(void)
         uc_hook hook;
         uint8_t code[8];
         uint32_t sr = 0, sp = (uint32_t)stack_top, a0 = 0x20100, ccr = 0;
+        uint32_t a1 = 0x15, a2 = 0x20100, regs[3];
 
         for (size_t k = 0; k < cases[i].n; k++) {
             code[2 * k] = cases[i].words[k] >> 8;
@@ -182,9 +185,18 @@ static void test_m68k_cmp2_chk2(void)
         OK(uc_reg_write(uc, UC_M68K_REG_A7, &sp));
         OK(uc_reg_write(uc, UC_M68K_REG_A0, &a0));
         OK(uc_reg_write(uc, UC_M68K_REG_D1, &cases[i].d1));
+        OK(uc_reg_write(uc, UC_M68K_REG_A1, &a1));
+        OK(uc_reg_write(uc, UC_M68K_REG_A2, &a2));
         OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
         last_intno = -1;
         OK(uc_emu_start(uc, code_start, code_start + 2 * cases[i].n, 0, 0));
+        /* the base and compared registers are only read */
+        OK(uc_reg_read(uc, UC_M68K_REG_A0, &regs[0]));
+        OK(uc_reg_read(uc, UC_M68K_REG_A1, &regs[1]));
+        OK(uc_reg_read(uc, UC_M68K_REG_A2, &regs[2]));
+        TEST_CHECK(regs[0] == a0 && regs[1] == a1 && regs[2] == a2);
+        TEST_MSG("case %u: a0 %x a1 %x a2 %x", (unsigned)i, regs[0], regs[1],
+                 regs[2]);
         TEST_CHECK(last_intno == cases[i].intno);
         TEST_MSG("case %u: intno %d", (unsigned)i, last_intno);
         if (last_intno == 6) {

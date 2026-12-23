@@ -22,8 +22,9 @@
    operands too wide for a data register.
    Modified by NeverD contributors, 2026-12-23: the MOVE from SR
    privilege; TRAPcc, TPF, TRAPV and RTR; CMP2, the PC after a CHK2 trap,
-   and CMP2 and CHK2 operands that are not control addresses; stores to
-   PC-relative and immediate operands, and TAS of an address register. */
+   and CMP2 and CHK2 operands that are not control addresses, and their
+   base register; stores to PC-relative and immediate operands, and TAS of
+   an address register. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -4712,8 +4713,8 @@ DISAS_INSN(chk2)
     addr2 = tcg_temp_new(tcg_ctx);
     tcg_gen_addi_i32(tcg_ctx, addr2, addr1, opsize_bytes(opsize));
 
+    /* addr1 may be the address register itself: not freed here */
     bound1 = gen_load(s, opsize, addr1, 1, IS_USER(s));
-    tcg_temp_free(tcg_ctx, addr1);
     bound2 = gen_load(s, opsize, addr2, 1, IS_USER(s));
     tcg_temp_free(tcg_ctx, addr2);
 
