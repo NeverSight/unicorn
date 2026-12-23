@@ -2,8 +2,8 @@
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
-/* Results and FPSCR status a differential run against upstream QEMU found
- * wrong on POWER9. Vector values are two uint64_t, the least
+/* Results, FPSCR status and decoding a differential run against upstream
+ * QEMU found wrong on POWER9. Vector values are two uint64_t, the least
  * significant doubleword first. */
 
 static const uint64_t code_start = 0x10000;
@@ -187,6 +187,53 @@ static void test_p9_mffsl_ni(void)
     OK(uc_close(uc));
 }
 
+typedef struct {
+    const char *name;
+    uint32_t insn;
+    int raises;
+} Form;
+
+static const Form forms[] = {
+    {"ld", 0xe8650000, 0},
+    {"ld with DS extended opcode 3", 0xe8650003, 1},
+    {"maddld", 0x106429b3, 0},
+    {"maddld with bit 31 clear", 0x106429b2, 1},
+    {"xvabsdp", 0xf0802f64, 0},
+    {"xvabsdp with a nonzero field 11-15", 0xf0832f64, 1},
+    {"isel with bit 31", 0x7c64289e | 1, 0},
+    {"dquaq with FRTp 16", 0xfe12a006, 0},
+    {"dquaq with an odd FRTp", 0xfe32a006, 1},
+};
+
+static void test_p9_decode(void)
+{
+    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+        uc_engine *uc = p9_open(forms[i].insn);
+        uint64_t r5 = data_start;
+
+        OK(uc_reg_write(uc, UC_PPC_REG_5, &r5));
+        p9_run(uc);
+        TEST_CHECK(hook_count == forms[i].raises);
+        TEST_MSG("%s (0x%08x): %d interrupts", forms[i].name, forms[i].insn,
+                 hook_count);
+        OK(uc_close(uc));
+    }
+}
+
+/* addex 3, 4, 5, 0 has no record form: bit 31 leaves CR0 alone. */
+static void test_p9_addex_no_record(void)
+{
+    uc_engine *uc = p9_open(0x7c642954 | 1);
+    uint32_t cr = 0x12345678;
+
+    OK(uc_reg_write(uc, UC_PPC_REG_CR, &cr));
+    p9_run(uc);
+    OK(uc_reg_read(uc, UC_PPC_REG_CR, &cr));
+    TEST_CHECK(hook_count == 0 && cr == 0x12345678);
+    TEST_MSG("cr 0x%08x", cr);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_p9_scalar_results_clear_dw1", test_p9_scalar_results_clear_dw1},
     {"test_p9_vector_leaves_fi", test_p9_vector_leaves_fi},
@@ -195,4 +242,6 @@ TEST_LIST = {
     {"test_p9_xsmaxcdp_registers", test_p9_xsmaxcdp_registers},
     {"test_p9_xscmpudp_unordered", test_p9_xscmpudp_unordered},
     {"test_p9_mffsl_ni", test_p9_mffsl_ni},
+    {"test_p9_decode", test_p9_decode},
+    {"test_p9_addex_no_record", test_p9_addex_no_record},
     {NULL, NULL}};
