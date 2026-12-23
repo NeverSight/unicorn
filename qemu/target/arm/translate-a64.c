@@ -18,7 +18,9 @@
  */
 /* Modified by NeverD contributors, 2026-12-22: the LDRAA and LDRAB modifier,
  * unallocated FP16 encodings, skipped system register accesses and aligned
- * load-acquire and store-release. */
+ * load-acquire and store-release.
+ * Modified by NeverD contributors, 2026-12-23: the should-be-one fields of
+ * LDAR, STLR, SMULH and UMULH. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -2687,6 +2689,10 @@ static void disas_ldst_excl(DisasContext *s, uint32_t insn)
         /* StoreLORelease is the same as Store-Release for QEMU.  */
         /* fall through */
     case 0x9: /* STLR */
+        if (rs != 31 || rt2 != 31) {
+            /* Rs and Rt2 should be ones: decoded as upstream does */
+            break;
+        }
         /* Generate ISS for non-exclusive accesses including LASR.  */
         if (rn == 31) {
             gen_check_sp_alignment(s);
@@ -2705,6 +2711,10 @@ static void disas_ldst_excl(DisasContext *s, uint32_t insn)
         /* LoadLOAcquire is the same as Load-Acquire for QEMU.  */
         /* fall through */
     case 0xd: /* LDAR */
+        if (rs != 31 || rt2 != 31) {
+            /* Rs and Rt2 should be ones: decoded as upstream does */
+            break;
+        }
         /* Generate ISS for non-exclusive accesses including LASR.  */
         if (rn == 31) {
             gen_check_sp_alignment(s);
@@ -4727,6 +4737,12 @@ static void disas_data_proc_3src(DisasContext *s, uint32_t insn)
     case 0x4c: /* UMULH */
         break;
     default:
+        unallocated_encoding(s);
+        return;
+    }
+
+    if (is_high && ra != 31) {
+        /* Ra should be ones: decoded as upstream does */
         unallocated_encoding(s);
         return;
     }
