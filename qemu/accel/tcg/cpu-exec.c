@@ -4,6 +4,8 @@
  *  Copyright (c) 2003-2005 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-22: counts, generated code entry,
  *  m68k RTE and M-profile exception return.
+ *  Modified by NeverD contributors, 2026-12-23: the PC after exceptions that
+ *  are not system calls.
  *  Modified by NeverD contributors, 2026-10-04: count-one execution boundaries.
  *
  * This library is free software; you can redistribute it and/or
@@ -476,22 +478,37 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
             env->eip = env->exception_next_eip;
         }
 #endif
+        /* A system call continues after its instruction, so the hook can
+         * emulate it and resume. Any other exception keeps the PC of the
+         * instruction that raised it, as QEMU restored it: these targets
+         * advanced the PC for every exception, and MIPS set it to the
+         * successor of the last system call, or to 0. */
 #if defined(TARGET_MIPS) || defined(TARGET_MIPS64)
         // Unicorn: Imported from https://github.com/unicorn-engine/unicorn/pull/1098
         CPUMIPSState *env = &(MIPS_CPU(cpu)->env);
-        env->active_tc.PC = uc->next_pc;
+        if (cpu->exception_index == EXCP_SYSCALL) {
+            env->active_tc.PC = uc->next_pc;
+        }
 #endif
 #if defined(TARGET_RISCV)
         CPURISCVState *env = &(RISCV_CPU(uc->cpu)->env);
-        env->pc += 4;
+        if (cpu->exception_index >= RISCV_EXCP_U_ECALL &&
+            cpu->exception_index <= RISCV_EXCP_M_ECALL) {
+            env->pc += 4;
+        }
 #endif
 #if defined(TARGET_SPARC)
         CPUSPARCState *env = &(SPARC_CPU(uc->cpu)->env);
-        env->pc = env->npc;
+        /* Software traps (Ticc) are the system calls. */
+        if (cpu->exception_index >= TT_TRAP) {
+            env->pc = env->npc;
+        }
 #endif
 #if defined(TARGET_PPC)
         CPUPPCState *env = &(POWERPC_CPU(uc->cpu)->env);
-        env->nip += 4;
+        if (cpu->exception_index == POWERPC_EXCP_SYSCALL) {
+            env->nip += 4;
+        }
 #endif
         // Unicorn: call registered interrupt callbacks
         catched = false;
