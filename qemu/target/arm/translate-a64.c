@@ -20,7 +20,8 @@
  * unallocated FP16 encodings, skipped system register accesses and aligned
  * load-acquire and store-release.
  * Modified by NeverD contributors, 2026-12-23: the should-be-one fields of
- * LDAR, STLR, SMULH and UMULH. */
+ * LDAR, STLR, SMULH and UMULH; unallocated half-precision FMOV (vector,
+ * immediate) and across-lanes encodings. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -7554,7 +7555,9 @@ static void disas_simd_across_lanes(DisasContext *s, uint32_t insn)
          */
         is_min = extract32(size, 1, 1);
         is_fp = true;
-        if (!is_u && dc_isar_feature(aa64_fp16, s)) {
+        if (!is_u && dc_isar_feature(aa64_fp16, s) &&
+            !extract32(size, 0, 1)) {
+            /* half-precision: size bit 0 is 0 */
             size = 1;
         } else if (!is_u || !is_q || extract32(size, 0, 1)) {
             unallocated_encoding(s);
@@ -7962,8 +7965,9 @@ static void disas_simd_mod_imm(DisasContext *s, uint32_t insn)
     uint64_t imm = 0;
 
     if (o2 != 0 || ((cmode == 0xf) && is_neg && !is_q)) {
-        /* Check for FMOV (vector, immediate) - half-precision */
-        if (!(dc_isar_feature(aa64_fp16, s) && o2 && cmode == 0xf)) {
+        /* Check for FMOV (vector, immediate) - half-precision: op is 0 */
+        if (!(dc_isar_feature(aa64_fp16, s) && o2 && cmode == 0xf &&
+              !is_neg)) {
             unallocated_encoding(s);
             return;
         }
