@@ -1,6 +1,9 @@
 /*
  * QEMU float support
  *
+ * Modified by NeverD contributors, 2026-12-23: s390x NaN propagation;
+ * signaling NaNs converted to float128 are quieted.
+ *
  * The code in this source file is derived from release 2a of the SoftFloat
  * IEC/IEEE Floating-point Arithmetic Package. Those parts of the code (and
  * some later contributions) are provided under that license, as detailed below.
@@ -384,7 +387,9 @@ static int pickNaN(FloatClass a_cls, FloatClass b_cls,
     (void)status;
 #endif
 
-#if defined(TARGET_ARM) || defined(TARGET_MIPS) || defined(TARGET_HPPA)
+#if defined(TARGET_ARM) || defined(TARGET_MIPS) || defined(TARGET_HPPA) || \
+    defined(TARGET_S390X)
+    /* z/Architecture follows the same rules as ARM. */
     /* ARM mandated NaN propagation rules (see FPProcessNaNs()), take
      * the first of:
      *  1. A if it is signaling
@@ -549,6 +554,29 @@ static int pickNaNMulAdd(FloatClass a_cls, FloatClass b_cls, FloatClass c_cls,
         } else {
             return 1;
         }
+    }
+#elif defined(TARGET_S390X)
+    /*
+     * z/Architecture: an infinity times zero gives the default NaN, even
+     * with a NaN addend; otherwise the first signaling NaN of a, b and c,
+     * and failing that the first quiet one.
+     */
+    if (infzero) {
+        float_raise(float_flag_invalid, status);
+        return 3;
+    }
+    if (is_snan(a_cls)) {
+        return 0;
+    } else if (is_snan(b_cls)) {
+        return 1;
+    } else if (is_snan(c_cls)) {
+        return 2;
+    } else if (is_qnan(a_cls)) {
+        return 0;
+    } else if (is_qnan(b_cls)) {
+        return 1;
+    } else {
+        return 2;
     }
 #elif defined(TARGET_PPC)
     /* For PPC, the (inf,zero,qnan) case sets InvalidOp, but we prefer
@@ -1034,6 +1062,10 @@ static float128 commonNaNToFloat128(commonNaNT a, float_status *status)
 
     shift128Right(a.high, a.low, 16, &z.high, &z.low);
     z.high |= (((uint64_t)a.sign) << 63) | UINT64_C(0x7FFF000000000000);
+    /* A signaling NaN converts to a quiet one. */
+    if (float128_is_signaling_nan(z, status)) {
+        z = float128_silence_nan(z, status);
+    }
     return z;
 }
 

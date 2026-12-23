@@ -2,6 +2,7 @@
  * s390x internal definitions and helpers
  *
  * Copyright (c) 2009 Ulrich Hecht
+ * Modified by NeverD contributors, 2026-12-23: s390_set_fpc.
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
@@ -257,6 +258,7 @@ void s390x_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
 
 /* fpu_helper.c */
 uint32_t set_cc_nz_f32(float32 v);
+bool s390_set_fpc(CPUS390XState *env, uint32_t fpc);
 uint32_t set_cc_nz_f64(float64 v);
 uint32_t set_cc_nz_f128(float128 v);
 #define S390_IEEE_MASK_INVALID   0x80
