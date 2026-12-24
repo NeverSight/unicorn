@@ -1,4 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-19: match the public hook ABI. */
+/* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 #include "acutest.h"
 #include "unicorn/unicorn.h"
 #include "unicorn_test.h"
@@ -1151,7 +1152,38 @@ static void test_arm64_context_cp_reg(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"test_arm64_until", test_arm64_until},
+/* A context holds the CPU state alone. FPCR and FPSR writes, whose helper
+ * reads the CPU's ID registers, read past it and are refused; the hflags a
+ * PSTATE write changes are rebuilt when the context is restored. */
+static void test_arm64_context_regs(void)
+{
+    static const char code[] = "\xe0\x17\x9f\x9a"; /* cset x0, eq */
+    uc_engine *uc;
+    uc_context *ctx;
+    uint32_t fpcr = 0x00c00000, fpsr = 0x1f, pstate = 0;
+    uint64_t x0 = 0;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_A72);
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    uc_assert_err(UC_ERR_ARG,
+                  uc_context_reg_write(ctx, UC_ARM64_REG_FPCR, &fpcr));
+    uc_assert_err(UC_ERR_ARG,
+                  uc_context_reg_write(ctx, UC_ARM64_REG_FPSR, &fpsr));
+    OK(uc_context_reg_read(ctx, UC_ARM64_REG_PSTATE, &pstate));
+    pstate |= 1u << 30; /* Z */
+    OK(uc_context_reg_write(ctx, UC_ARM64_REG_PSTATE, &pstate));
+    OK(uc_context_restore(uc, ctx));
+    OK(uc_context_free(ctx));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X0, &x0));
+    TEST_CHECK(x0 == 1);
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"test_arm64_context_regs", test_arm64_context_regs},
+             {"test_arm64_until", test_arm64_until},
 #define UC_ARM64_ATOMIC_TEST(Name) {#Name, Name},
 #include "arm64_atomic_cases.inc"
 #undef UC_ARM64_ATOMIC_TEST

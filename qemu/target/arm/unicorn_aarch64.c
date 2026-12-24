@@ -2,7 +2,9 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-22: PSTATE writes and
- * coprocessor registers the register API cannot access. */
+ * coprocessor registers the register API cannot access.
+ * Modified by NeverD contributors, 2026-12-23: register access in a context
+ * keeps to its state. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -185,12 +187,34 @@ static uc_err write_cp_reg(CPUARMState *env, uc_arm64_cp_reg *cp)
     return UC_ERR_OK;
 }
 
+/* A context holds the CPU state alone, without the CPU's ID registers and
+ * coprocessor table. In it, the FPCR and FPSR writes, whose helper reads the
+ * ID registers, and the coprocessor registers, which reads look up too, are
+ * refused. The hflags a PSTATE write changes are rebuilt when the context is
+ * restored. */
+static bool arm64_context_refuses(unsigned int regid, bool write)
+{
+    switch (regid) {
+    case UC_ARM64_REG_CP_REG:
+        return true;
+    case UC_ARM64_REG_FPCR:
+    case UC_ARM64_REG_FPSR:
+        return write;
+    default:
+        return false;
+    }
+}
+
 DEFAULT_VISIBILITY
 uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
                 size_t *size)
 {
     CPUARMState *env = _env;
     uc_err ret = UC_ERR_ARG;
+
+    if ((mode & UC_MODE_CONTEXT_REGS) && arm64_context_refuses(regid, false)) {
+        return UC_ERR_ARG;
+    }
 
     if (regid >= UC_ARM64_REG_V0 && regid <= UC_ARM64_REG_V31) {
         regid += UC_ARM64_REG_Q0 - UC_ARM64_REG_V0;
@@ -335,6 +359,11 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
 {
     CPUARMState *env = _env;
     uc_err ret = UC_ERR_ARG;
+    bool in_context = mode & UC_MODE_CONTEXT_REGS;
+
+    if (in_context && arm64_context_refuses(regid, true)) {
+        return UC_ERR_ARG;
+    }
 
     if (regid >= UC_ARM64_REG_V0 && regid <= UC_ARM64_REG_V31) {
         regid += UC_ARM64_REG_Q0 - UC_ARM64_REG_V0;
@@ -431,7 +460,9 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             CHECK_REG_TYPE(uint32_t);
             pstate_write(env, *(uint32_t *)value);
             /* The exception level and stack selection are cached. */
-            arm_rebuild_hflags(env);
+            if (!in_context) {
+                arm_rebuild_hflags(env);
+            }
             break;
         case UC_ARM64_REG_TTBR0_EL1:
             CHECK_REG_TYPE(uint64_t);
@@ -578,6 +609,8 @@ static uc_err arm64_context_restore(struct uc_struct *uc, uc_context *context)
     // than the ones currently inserted, so rebuild them like QEMU does after
     // loading a VM state.
     hw_breakpoint_update_all(ARM_CPU(uc->cpu));
+    /* for context register writes, which leave the hflags */
+    arm_rebuild_hflags(uc->cpu->env_ptr);
     return UC_ERR_OK;
 }
 
