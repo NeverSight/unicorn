@@ -9,6 +9,7 @@
  * A far return outside protected mode pops CS where the stack pointer
  * wraps; the second part of a far pointer, a pair of bounds or a
  * descriptor table operand wraps with the effective address.
+ * SGDT and SIDT store the whole base on Intel models.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -22279,7 +22280,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_lea_second(s, second, second_seg);
             tcg_temp_free(tcg_ctx, second);
             tcg_gen_ld_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, gdt.base));
-            if (dflag == MO_16) {
+            /* Intel processors store the whole 32-bit base whatever the
+             * operand size; only LGDT and LIDT take 24 bits of it. */
+            if (dflag == MO_16 && !IS_INTEL_CPU(env)) {
                 tcg_gen_andi_tl(tcg_ctx, s->T0, s->T0, 0xffffff);
             }
             gen_op_st_v(s, CODE64(s) + MO_32, s->T0, s->A0);
@@ -22336,7 +22339,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_lea_second(s, second, second_seg);
             tcg_temp_free(tcg_ctx, second);
             tcg_gen_ld_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, idt.base));
-            if (dflag == MO_16) {
+            if (dflag == MO_16 && !IS_INTEL_CPU(env)) {
                 tcg_gen_andi_tl(tcg_ctx, s->T0, s->T0, 0xffffff);
             }
             gen_op_st_v(s, CODE64(s) + MO_32, s->T0, s->A0);

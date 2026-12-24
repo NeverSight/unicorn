@@ -4,8 +4,8 @@
    access in a context; the XSAVE components in use in a context. */
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
    code, memory or block callback, and after a run started from one;
-   segment selector pushes; real-mode MOVBE, far returns and
-   two-part operands. */
+   segment selector pushes; real-mode MOVBE, far returns, two-part operands
+   and SGDT. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12560,6 +12560,44 @@ static void test_x86_real_mode_operand_parts_wrap(void)
     }
 }
 
+/* SGDT and SIDT store the whole 32-bit base on Intel processors, with a
+ * 16-bit operand size too; only LGDT and LIDT then take 24 bits of it. */
+static void test_x86_sgdt_stores_whole_base(void)
+{
+    static const char code[] = "\x0f\x01\x07\x0f\x01\x4f\x08"; /* sgdt [bx]; sidt [bx+8] */
+    static const struct {
+        int model;
+        uint8_t top;
+    } cases[] = {{-1, 0x12}, {UC_CPU_X86_EPYC, 0}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uc_x86_mmr gdtr = {0, 0x12345678, 0x1234, 0};
+        uc_x86_mmr idtr = {0, 0x12abcdef, 0x5678, 0};
+        uint32_t ebx = 0x3000;
+        uint8_t stored[16] = {0};
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        if (cases[i].model >= 0) {
+            OK(uc_ctl_set_cpu_model(uc, cases[i].model));
+        }
+        OK(uc_mem_map(uc, 0, 0x20000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+        OK(uc_reg_write(uc, UC_X86_REG_IDTR, &idtr));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+        OK(uc_mem_read(uc, 0x3000, stored, sizeof(stored)));
+        TEST_CHECK(!memcmp(stored, "\x34\x12\x78\x56\x34", 5) &&
+                   stored[5] == cases[i].top &&
+                   !memcmp(stored + 8, "\x78\x56\xef\xcd\xab", 5) &&
+                   stored[13] == cases[i].top);
+        TEST_MSG("case %zu: gdt top %02x idt top %02x", i, stored[5],
+                 stored[13]);
+        OK(uc_close(uc));
+    }
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20190,6 +20228,7 @@ TEST_LIST = {
      test_x86_real_mode_far_return_wraps},
     {"test_x86_real_mode_operand_parts_wrap",
      test_x86_real_mode_operand_parts_wrap},
+    {"test_x86_sgdt_stores_whole_base", test_x86_sgdt_stores_whole_base},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
