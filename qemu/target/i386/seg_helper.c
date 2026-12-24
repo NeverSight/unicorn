@@ -9,7 +9,8 @@
  *  against the limit, fault on a missing stack segment and keep the
  *  caller's level in conforming code; a task register without a TSS is a
  *  fault, not an abort.
- *  Long mode: far transfers keep their frame at RSP in 64-bit code.
+ *  Long mode: far transfers keep their frame at RSP in 64-bit code and give
+ *  32-bit code a 32-bit stack pointer.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1649,12 +1650,25 @@ static void mark_segment_accessed(CPUX86State *env, int selector, uint32_t *e2,
     }
 }
 
+/* A far transfer out of 64-bit code into 32-bit code leaves a 32-bit stack
+ * pointer: the upper half of RSP is clear afterwards, whether or not the
+ * transfer used the stack. was_64 is the code the transfer started in. */
+static void leave_64bit_stack(CPUX86State *env, bool was_64)
+{
+#ifdef TARGET_X86_64
+    if (was_64 && !(env->hflags & HF_CS64_MASK)) {
+        env->regs[R_ESP] = (uint32_t)env->regs[R_ESP];
+    }
+#endif
+}
+
 /* protected mode jump */
 void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                            target_ulong next_eip)
 {
     int gate_cs, type;
     uint32_t e1, e2, cpl, dpl, rpl, limit;
+    bool was_64 = (env->hflags & HF_CS64_MASK) != 0;
 
     if ((new_cs & 0xfffc) == 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
@@ -1695,6 +1709,7 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         cpu_x86_load_seg_cache(env, R_CS, (new_cs & 0xfffc) | cpl,
                        get_seg_base(e1, e2), limit, e2);
         env->eip = new_eip;
+        leave_64bit_stack(env, was_64);
     } else {
         /* jump to call or task gate */
         dpl = (e2 >> DESC_DPL_SHIFT) & 3;
@@ -1827,6 +1842,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
     uint32_t ss = 0, ss_e1 = 0, ss_e2 = 0, type, ss_dpl;
     uint32_t val, limit, old_sp_mask;
     target_ulong ssp, old_ssp, offset, sp, sp_mask;
+    bool was_64 = (env->hflags & HF_CS64_MASK) != 0;
 
     LOG_PCALL("lcall %04x:" TARGET_FMT_lx " s=%d\n", new_cs, new_eip, shift);
     LOG_PCALL_STATE(env_cpu(env));
@@ -1877,6 +1893,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                                    get_seg_base(e1, e2),
                                    get_seg_limit(e1, e2), e2);
             env->eip = new_eip;
+            leave_64bit_stack(env, was_64);
         } else
 #endif
         {
@@ -1908,6 +1925,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             cpu_x86_load_seg_cache(env, R_CS, (new_cs & 0xfffc) | cpl,
                                    get_seg_base(e1, e2), limit, e2);
             env->eip = new_eip;
+            leave_64bit_stack(env, was_64);
         }
     } else {
         /* check gate type */
@@ -2080,6 +2098,12 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             /* to same privilege */
             sp = env->regs[R_ESP];
             sp_mask = get_sp_mask(env->segs[R_SS].flags);
+#ifdef TARGET_X86_64
+            /* A 64-bit gate pushes at RSP and leaves the whole of it. */
+            if (shift == 2) {
+                sp_mask = -1;
+            }
+#endif
             ssp = env->segs[R_SS].base;
             /* push_size = (4 << shift); */
             new_stack = 0;
@@ -2209,6 +2233,7 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
     int cpl, dpl, rpl, eflags_mask, iopl;
     target_ulong ssp, sp, new_eip, new_esp, sp_mask;
     bool eip_outside, null_ss = false;
+    bool was_64 = (env->hflags & HF_CS64_MASK) != 0;
 
 #ifdef TARGET_X86_64
     /* 64-bit code reads its frame at RSP with every operand size: the
@@ -2399,6 +2424,7 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
         sp += addend;
     }
     SET_ESP(sp, sp_mask);
+    leave_64bit_stack(env, was_64);
     env->eip = new_eip;
     if (is_iret) {
         /* NOTE: 'cpl' is the _old_ CPL */

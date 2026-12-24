@@ -13163,6 +13163,20 @@ static void test_x86_long_open(uc_engine **uc, const char *code, size_t size)
     OK(uc_reg_write(*uc, UC_X86_REG_MSR, &star));
 }
 
+/* A 64-bit call gate at a GDT selector of test_x86_long_open. */
+static void test_x86_long_gate(uc_engine *uc, int selector, int target,
+                               uint64_t offset, int dpl)
+{
+    uint8_t gate[16] = {(uint8_t)offset,         (uint8_t)(offset >> 8),
+                        (uint8_t)target,         (uint8_t)(target >> 8),
+                        0,                       (uint8_t)(0x8c | (dpl << 5)),
+                        (uint8_t)(offset >> 16), (uint8_t)(offset >> 24),
+                        (uint8_t)(offset >> 32), (uint8_t)(offset >> 40),
+                        (uint8_t)(offset >> 48), (uint8_t)(offset >> 56)};
+
+    OK(uc_mem_write(uc, 0x1000 + selector, gate, sizeof(gate)));
+}
+
 /* Runs a long-mode case to its stop address and gives the vector of the
  * exception it raised, or -1. */
 static int test_x86_long_run(uc_engine *uc, uint64_t until)
@@ -13229,6 +13243,51 @@ static void test_x86_64_far_frame_at_rsp(void)
     TEST_MSG("call: rip %llx rsp %llx frame %08x %08x",
              (unsigned long long)rip, (unsigned long long)rsp, frame[0],
              frame[1]);
+    OK(uc_close(uc));
+}
+
+/* A far transfer out of 64-bit code into 32-bit code leaves a 32-bit stack
+ * pointer, and a call through a 64-bit gate at the caller's level keeps
+ * the whole of RSP. With the stack above 4 GiB, the first kept the upper
+ * half and the second lost it. */
+static void test_x86_64_far_transfer_stack_pointer(void)
+{
+    /* mov ax, 0x10; mov ss, ax; then
+     * mov dword [0x300060], 0x300040; mov word [0x300064], 0x30;
+     * jmp far [0x300060] */
+    static const char jump[] =
+        "\x66\xb8\x10\x00\x8e\xd0"
+        "\xc7\x04\x25\x60\x00\x30\x00\x40\x00\x30\x00\x66\xc7\x04\x25\x64\x00"
+        "\x30\x00\x30\x00\xff\x2c\x25\x60\x00\x30\x00";
+    /* mov ax, 0x10; mov ss, ax; then
+     * mov word [0x300064], 0x88; call far [0x300060], a gate to
+     * 0x08:0x300040 */
+    static const char gate[] =
+        "\x66\xb8\x10\x00\x8e\xd0"
+        "\x66\xc7\x04\x25\x64\x00\x30\x00\x88\x00\xff\x1c\x25\x60\x00\x30\x00";
+    uc_engine *uc;
+    uint64_t rsp = 0x100200800ull;
+    uint16_t cs = 0;
+
+    test_x86_long_open(&uc, jump, sizeof(jump) - 1);
+    OK(uc_mem_map(uc, 0x100200000ull, 0x1000, UC_PROT_ALL));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+    TEST_CHECK(test_x86_long_run(uc, 0x300040) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(cs == 0x30 && rsp == 0x200800);
+    TEST_MSG("jump: cs %04x rsp %llx", cs, (unsigned long long)rsp);
+    OK(uc_close(uc));
+
+    rsp = 0x100200800ull;
+    test_x86_long_open(&uc, gate, sizeof(gate) - 1);
+    test_x86_long_gate(uc, 0x88, 0x08, 0x300040, 0);
+    OK(uc_mem_map(uc, 0x100200000ull, 0x1000, UC_PROT_ALL));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+    TEST_CHECK(test_x86_long_run(uc, 0x300040) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    TEST_CHECK(rsp == 0x100200800ull - 16);
+    TEST_MSG("gate: rsp %llx", (unsigned long long)rsp);
     OK(uc_close(uc));
 }
 
@@ -20880,6 +20939,8 @@ TEST_LIST = {
     {"test_x86_ltr_busy_type", test_x86_ltr_busy_type},
     {"test_x86_real_mode_cr0_et", test_x86_real_mode_cr0_et},
     {"test_x86_64_far_frame_at_rsp", test_x86_64_far_frame_at_rsp},
+    {"test_x86_64_far_transfer_stack_pointer",
+     test_x86_64_far_transfer_stack_pointer},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
