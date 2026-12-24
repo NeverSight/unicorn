@@ -6836,10 +6836,9 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
     integer_ext = (b == 0x38 || b == 0x3a) &&
                   (translator_ldub(tcg_ctx, env, s->pc) & 0xf0) == 0xf0;
     /* simple MMX/SSE operation */
-    if ((s->flags & HF_TS_MASK) && !integer_ext) {
-        gen_exception(s, EXCP07_PREX, pc_start - s->cs_base);
-        return;
-    }
+    /* What makes the instruction undefined as things stand comes before
+     * CR0.TS: emulation asked for by CR0.EM, AVX or SSE not enabled, and
+     * 3DNow! on a processor without it are #UD with TS set too. */
     if ((s->flags & HF_EM_MASK) && !integer_ext) {
     illegal_op:
         gen_illegal_opcode(s);
@@ -6855,11 +6854,16 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
         && ((b != 0x38 && b != 0x3a) || (s->prefix & PREFIX_DATA))) {
         goto unknown_op;
     }
+    if ((b == 0x0e || b == 0x0f) &&
+        !(s->cpuid_ext2_features & CPUID_EXT2_3DNOW)) {
+        /* If we were fully decoding this we might use illegal_op.  */
+        goto unknown_op;
+    }
+    if ((s->flags & HF_TS_MASK) && !integer_ext) {
+        gen_exception(s, EXCP07_PREX, pc_start - s->cs_base);
+        return;
+    }
     if (b == 0x0e) {
-        if (!(s->cpuid_ext2_features & CPUID_EXT2_3DNOW)) {
-            /* If we were fully decoding this we might use illegal_op.  */
-            goto unknown_op;
-        }
         /* femms */
         gen_helper_emms(tcg_ctx, tcg_ctx->cpu_env);
         return;

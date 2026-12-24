@@ -14804,6 +14804,60 @@ static void test_x86_jump_cache_first_use(void)
     }
 }
 
+/* What makes an MMX or SSE instruction undefined comes before CR0.TS: with
+ * CR0.EM set, with SSE not enabled in CR4, and for 3DNow!, which this
+ * processor does not have, the instruction is #UD when TS is set too. The
+ * engine raised #NM for TS first. */
+static void test_x86_undefined_before_task_switched(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        uint32_t cr0;
+        uint32_t cr4;
+        int vector; /* 6 is reported as an invalid instruction */
+    } cases[] = {
+        /* movups xmm0, xmm1 */
+        {"\x0f\x10\xc1", 3, 0x1b, 0x600, 7},  /* TS */
+        {"\x0f\x10\xc1", 3, 0x17, 0x600, 6},  /* EM */
+        {"\x0f\x10\xc1", 3, 0x1f, 0x600, 6},  /* EM and TS */
+        {"\x0f\x10\xc1", 3, 0x1b, 0, 6},      /* TS, SSE not enabled */
+        /* movq mm0, mm1 */
+        {"\x0f\x6f\xc1", 3, 0x1b, 0x600, 7},
+        {"\x0f\x6f\xc1", 3, 0x1f, 0x600, 6},
+        /* emms */
+        {"\x0f\x77", 2, 0x1f, 0x600, 6},
+        /* femms */
+        {"\x0f\x0e", 2, 0x1b, 0x600, 6},
+        /* fld1: x87 instructions are #NM either way */
+        {"\xd9\xe8", 2, 0x1f, 0x600, 7},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint64_t cr0 = cases[i].cr0, cr4 = cases[i].cr4;
+        uc_engine *uc;
+        uc_hook hook;
+        uc_err err;
+        int vector = -1;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, cases[i].code, cases[i].size));
+        OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+        OK(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                       1, 0));
+        err = uc_emu_start(uc, 0x1000, 0x1000 + cases[i].size, 0, 0);
+        if (cases[i].vector == 6) {
+            TEST_CHECK(err == UC_ERR_INSN_INVALID && vector == -1);
+        } else {
+            TEST_CHECK(err == UC_ERR_OK && vector == cases[i].vector);
+        }
+        TEST_MSG("case %d: error %d, vector %d", (int)i, err, vector);
+        OK(uc_close(uc));
+    }
+}
+
 /* A context leaves the AMX tiles out while they are in their initial
  * state. What a register read gives, and what a restore leaves in the
  * engine, is the same as when every byte was copied. */
@@ -22909,6 +22963,8 @@ TEST_LIST = {
     {"test_x86_x87_stack_fault_before_operand",
      test_x86_x87_stack_fault_before_operand},
     {"test_x86_jump_cache_first_use", test_x86_jump_cache_first_use},
+    {"test_x86_undefined_before_task_switched",
+     test_x86_undefined_before_task_switched},
     {"test_x86_context_tiles", test_x86_context_tiles},
     {"test_x86_segment_vector_operands", test_x86_segment_vector_operands},
     {"test_x86_fxsave_image_cells", test_x86_fxsave_image_cells},
