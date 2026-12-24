@@ -4,8 +4,8 @@
    access in a context; the XSAVE components in use in a context. */
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
    code, memory or block callback, and after a run started from one;
-   segment selector pushes; real-mode MOVBE, far returns, two-part operands
-   and SGDT. */
+   segment selector pushes; real-mode MOVBE, far returns, two-part operands,
+   SGDT and x87 images. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12598,6 +12598,62 @@ static void test_x86_sgdt_stores_whole_base(void)
     }
 }
 
+/* The x87 images in real mode, byte for byte as a Raptor Lake processor
+ * stores them. FNSTENV has a real-mode layout: the instruction and operand
+ * pointers are linear addresses, their upper bits at bit 12 of the next
+ * word or doubleword, with the last opcode beside the first and ones in the
+ * reserved words of the 32-bit form. The pointers are linear in FXSAVE's
+ * image too. FLDENV takes the pointers back. */
+static void test_x86_real_mode_x87_images(void)
+{
+    /* at 1000:0100, with DS = 0x2000 and BX = 0x4000:
+     *   mov word [bx], 0x037b; fldcw [bx]         unmask the zero divide
+     *   mov word [0x3000], 0; mov word [0x3002], 0
+     *   fld1; fdiv dword [0x3000]                 at 1000:0114
+     *   fnstenv [bx+0x10]; o32 fnstenv [bx+0x20]; fxsave [bx+0x40]
+     *   fld1; fldenv [bx+0x10]; fnstenv [bx+0x60] */
+    static const char code[] =
+        "\xc7\x07\x7b\x03\xd9\x2f\xc7\x06\x00\x30\x00\x00\xc7\x06\x02\x30"
+        "\x00\x00\xd9\xe8\xd8\x36\x00\x30\xd9\x77\x10\x66\xd9\x77\x20\x0f"
+        "\xae\x47\x40\xd9\xe8\xd9\x67\x10\xd9\x77\x60";
+    static const uint8_t env16[14] = {0x7b, 0x03, 0x84, 0xb8, 0xff, 0x3f, 0x14,
+                                      0x01, 0x36, 0x10, 0x00, 0x30, 0x00, 0x20};
+    static const uint8_t env32[28] = {
+        0x7f, 0x03, 0xff, 0xff, 0x04, 0x38, 0xff, 0xff, 0xff, 0x3f,
+        0xff, 0xff, 0x14, 0x01, 0xff, 0xff, 0x36, 0x10, 0x00, 0x00,
+        0x00, 0x30, 0xff, 0xff, 0x00, 0x20, 0x00, 0x00};
+    static const uint8_t fxsave[32] = {
+        0x7f, 0x03, 0x04, 0x38, 0x80, 0x00, 0x36, 0x00, 0x14, 0x01, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x80, 0x1f, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00};
+    uc_engine *uc;
+    uint16_t cs = 0x1000, ds = 0x2000;
+    uint32_t ebx = 0x4000;
+    uint8_t out[0x80], xmm_before[16], xmm_after[16];
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_X86_RAPTORLAKE));
+    OK(uc_mem_map(uc, 0, 0x40000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x10100, code, sizeof(code) - 1));
+    memset(out, 0xaa, sizeof(out));
+    OK(uc_mem_write(uc, 0x24000, out, sizeof(out)));
+    OK(uc_mem_read(uc, 0x24040 + 160, xmm_before, sizeof(xmm_before)));
+    OK(uc_reg_write(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_write(uc, UC_X86_REG_DS, &ds));
+    OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+    OK(uc_emu_start(uc, 0x10100, 0x10100 + sizeof(code) - 1, 0, 0));
+    OK(uc_mem_read(uc, 0x24000, out, sizeof(out)));
+    OK(uc_mem_read(uc, 0x24040 + 160, xmm_after, sizeof(xmm_after)));
+    TEST_CHECK(!memcmp(out + 0x10, env16, sizeof(env16)));
+    TEST_CHECK(!memcmp(out + 0x20, env32, sizeof(env32)));
+    TEST_CHECK(!memcmp(out + 0x40, fxsave, 14));
+    TEST_CHECK(!memcmp(out + 0x40 + 16, fxsave + 16, 8));
+    /* the image FLDENV loaded, stored again */
+    TEST_CHECK(!memcmp(out + 0x60, env16, sizeof(env16)));
+    TEST_CHECK(!memcmp(xmm_before, xmm_after, sizeof(xmm_before)));
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20229,6 +20285,7 @@ TEST_LIST = {
     {"test_x86_real_mode_operand_parts_wrap",
      test_x86_real_mode_operand_parts_wrap},
     {"test_x86_sgdt_stores_whole_base", test_x86_sgdt_stores_whole_base},
+    {"test_x86_real_mode_x87_images", test_x86_real_mode_x87_images},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

@@ -9,7 +9,8 @@
  * A far return outside protected mode pops CS where the stack pointer
  * wraps; the second part of a far pointer, a pair of bounds or a
  * descriptor table operand wraps with the effective address.
- * SGDT and SIDT store the whole base on Intel models.
+ * SGDT and SIDT store the whole base on Intel models. The x87 pointers are
+ * linear addresses on models that deprecate FCS and FDS.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -20428,8 +20429,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                                      : tcg_temp_new(tcg_ctx);
                 bool update_fdp = true;
 
+                /* The operand pointer is an offset in its segment, cut to
+                 * the address size, beside the selector. Processors that
+                 * deprecate FDS keep the linear address instead. */
                 tcg_gen_mov_tl(tcg_ctx, last_addr, ea);
                 gen_lea_v_seg(s, s->aflag, ea, a.def_seg, s->override);
+                if (s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_ZERO_FCS_FDS) {
+                    tcg_gen_mov_tl(tcg_ctx, last_addr, s->A0);
+                } else {
+                    gen_extu(tcg_ctx, s->aflag, last_addr);
+                }
                 switch(op) {
                 case 0x00: /* fxxxs */
                 case 0x01: /* fxxxs */
@@ -21023,8 +21032,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 }
                 tcg_gen_st16_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
                                     offsetof(CPUX86State, fpcs));
-                tcg_gen_st_tl(tcg_ctx, tcg_const_tl(tcg_ctx, pc_start - s->cs_base),
-                                tcg_ctx->cpu_env, offsetof(CPUX86State, fpip));
+                /* As the operand pointer: the linear address where FCS is
+                 * deprecated, else the offset in CS. */
+                tcg_gen_st_tl(tcg_ctx,
+                              tcg_const_tl(tcg_ctx,
+                                           s->cpuid_7_0_ebx_features &
+                                                   CPUID_7_0_EBX_ZERO_FCS_FDS
+                                               ? pc_start
+                                               : pc_start - s->cs_base),
+                              tcg_ctx->cpu_env, offsetof(CPUX86State, fpip));
                 if (s->flags & HF_X87_EXC_MASK) {
                     /* The last opcode is recorded only by an instruction
                      * that raises an unmasked exception. */
