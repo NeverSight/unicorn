@@ -29,7 +29,7 @@
    68020 instructions the 68000 lacks; CHK2 and CMP2 of words and long
    words; PACK and UNPK; FDBcc and FTRAPcc; FPIAR keeps what FMOVE writes;
    the memory order of FMOVEM's control registers; FPSR with the accrued
-   exceptions. */
+   exceptions; FETOXM1. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -5511,6 +5511,9 @@ DISAS_INSN(fpu)
         break;
     case 0x45: /* fdsqrt */
         gen_helper_fdsqrt(tcg_ctx, tcg_ctx->cpu_env, cpu_dest, cpu_src);
+        break;
+    case 0x08: /* fetoxm1 */
+        gen_helper_fetoxm1(tcg_ctx, tcg_ctx->cpu_env, cpu_dest, cpu_src);
         break;
     case 0x06: /* flognp1 */
         gen_helper_flognp1(tcg_ctx, tcg_ctx->cpu_env, cpu_dest, cpu_src);

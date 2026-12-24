@@ -351,7 +351,40 @@ static void test_m68k_fpsr_accrued(void)
     OK(uc_close(uc));
 }
 
+/* FETOXM1 was an illegal instruction, and the quotient byte of FMOD came
+ * from the remainder instead of the quotient. */
+static void test_m68k_fetoxm1_fmod(void)
+{
+    static const uint16_t fmod_d1[] = {0xf200, 0x0421,  /* fmod.x %fp1, %fp0 */
+                                       0xf201, 0xa800}; /* fmove.l %fpsr, %d1 */
+    const uint64_t one = 0x8000000000000000ull;
+    uint32_t d1 = 0;
+    uc_engine *uc;
+    fp80 r;
+
+    /* fetoxm1.x %fp0: e - 1 = 0x3fff:dbf0a8b1... */
+    r = fp_op(0x0008, one, 0x3fff, 0, 0, 0);
+    TEST_CHECK(r.exponent == 0x3fff && (r.mantissa >> 32) == 0xdbf0a8b1u);
+    TEST_MSG("fetoxm1(1): %04x:%016llx", r.exponent,
+             (unsigned long long)r.mantissa);
+    /* 7 mod 2 and -7 mod 2: quotient 3, with the sign of the quotient */
+    for (int neg = 0; neg < 2; neg++) {
+        uc = open_with(fmod_d1, 4);
+        put_fp(uc, UC_M68K_REG_FP0, 0xe000000000000000ull,
+               (uint16_t)(0x4001 | (neg << 15)));
+        put_fp(uc, UC_M68K_REG_FP1, one, 0x4000);
+        OK(uc_emu_start(uc, code_start, code_start + 8, 0, 0));
+        OK(uc_reg_read(uc, UC_M68K_REG_D1, &d1));
+        TEST_CHECK(((d1 >> 16) & 0xff) == (neg ? 0x83u : 0x03u));
+        TEST_MSG("fmod: fpsr %08x", d1);
+        r = get_fp(uc, UC_M68K_REG_FP0);
+        TEST_CHECK(r.exponent == (neg ? 0xbfff : 0x3fff) && r.mantissa == one);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_m68k_fp_data_registers", test_m68k_fp_data_registers},
+             {"test_m68k_fetoxm1_fmod", test_m68k_fetoxm1_fmod},
              {"test_m68k_fpsr_accrued", test_m68k_fpsr_accrued},
              {"test_m68k_fmovem_control_order", test_m68k_fmovem_control_order},
              {"test_m68k_fp_encodings", test_m68k_fp_encodings},

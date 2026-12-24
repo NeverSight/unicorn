@@ -19,7 +19,8 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-23: unnormal operands are
-   normalized before arithmetic; FPSR with the accrued exceptions. */
+   normalized before arithmetic; FPSR with the accrued exceptions; the
+   quotient byte of FMOD and FREM; FETOXM1. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -620,37 +621,45 @@ uint32_t HELPER(fmovemd_ld_postinc)(CPUM68KState *env, uint32_t addr,
     return fmovem_postinc(env, addr, mask, cpu_ld_float64_ra);
 }
 
-static void make_quotient(CPUM68KState *env, floatx80 val)
+/* The quotient byte of FPSR: the quotient's sign, then its low 7 bits */
+static void make_quotient(CPUM68KState *env, int sign, uint32_t quotient)
 {
-    int32_t quotient;
-    int sign;
-
-    if (floatx80_is_any_nan(val)) {
-        return;
-    }
-
-    quotient = floatx80_to_int32(val, &env->fp_status);
-    sign = quotient < 0;
-    if (sign) {
-        quotient = -quotient;
-    }
-
     quotient = (sign << 7) | (quotient & 0x7f);
     env->fpsr = (env->fpsr & ~FPSR_QT_MASK) | (quotient << FPSR_QT_SHIFT);
 }
 
 void HELPER(fmod)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
-    res->d = floatx80_mod(fp_in(val1), fp_in(val0), &env->fp_status);
+    floatx80 a = fp_in(val1), b = fp_in(val0);
+    uint64_t quotient;
+    int sign = extractFloatx80Sign(a) ^ extractFloatx80Sign(b);
 
-    make_quotient(env, res->d);
+    res->d = floatx80_modrem(a, b, true, &quotient, &env->fp_status);
+    if (floatx80_is_any_nan(res->d)) {
+        return;
+    }
+    make_quotient(env, sign, quotient);
 }
 
 void HELPER(frem)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
-    res->d = floatx80_rem(fp_in(val1), fp_in(val0), &env->fp_status);
+    floatx80 a = fp_in(val1), b = fp_in(val0);
+    floatx80 fp_rem = floatx80_rem(a, b, &env->fp_status);
 
-    make_quotient(env, res->d);
+    if (!floatx80_is_any_nan(fp_rem)) {
+        /* the quotient rounded to nearest, as upstream QEMU computes it */
+        float_status fp_status = env->fp_status;
+        floatx80 fp_quot;
+        uint32_t quotient;
+        int sign;
+
+        set_float_rounding_mode(float_round_nearest_even, &fp_status);
+        fp_quot = floatx80_div(a, b, &fp_status);
+        sign = extractFloatx80Sign(fp_quot);
+        quotient = floatx80_to_int32(floatx80_abs(fp_quot), &env->fp_status);
+        make_quotient(env, sign, quotient);
+    }
+    res->d = fp_rem;
 }
 
 void HELPER(fgetexp)(CPUM68KState *env, FPReg *res, FPReg *val)
@@ -686,6 +695,11 @@ void HELPER(flog10)(CPUM68KState *env, FPReg *res, FPReg *val)
 void HELPER(flog2)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     res->d = floatx80_log2(fp_in(val), &env->fp_status);
+}
+
+void HELPER(fetoxm1)(CPUM68KState *env, FPReg *res, FPReg *val)
+{
+    res->d = floatx80_etoxm1(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fetox)(CPUM68KState *env, FPReg *res, FPReg *val)
