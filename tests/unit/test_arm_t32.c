@@ -60,5 +60,51 @@ static void test_arm_t32_store_pc_base(void)
     TEST_CHECK(!undefined(t32_load, 4, true));
 }
 
+/* Runs one Thumb instruction in M-class mode on the given model, or the
+ * default when model is -1; returns whether it was undefined. */
+static bool m_undefined(int model, const uint8_t *code)
+{
+    uc_engine *uc;
+    uint32_t r = 0x20100;
+    uc_err err;
+
+    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc));
+    if (model >= 0) {
+        OK(uc_ctl_set_cpu_model(uc, model));
+    }
+    OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, 0x20000, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, code_start, code, 4));
+    for (int i = 0; i < 13; i++) {
+        OK(uc_reg_write(uc, UC_ARM_REG_R0 + i, &r));
+    }
+    err = uc_emu_start(uc, code_start | 1, code_start + 4, 0, 1);
+    TEST_CHECK(err == UC_ERR_OK || err == UC_ERR_INSN_INVALID);
+    OK(uc_close(uc));
+    return err == UC_ERR_INSN_INVALID;
+}
+
+/* In M-class mode the engine built a Cortex-M33 whatever model was set:
+ * a Cortex-M0 ran Thumb-2 and a Cortex-M3 the DSP instructions. */
+static void test_arm_cortex_m_models(void)
+{
+    static const uint8_t add_w[4] = {0x00, 0xeb, 0x01, 0x00};  /* add.w r0, r0, r1 */
+    static const uint8_t sadd16[4] = {0x90, 0xfa, 0x01, 0xf0}; /* sadd16 r0, r0, r1 */
+    static const uint8_t dmb[4] = {0xbf, 0xf3, 0x5f, 0x8f};    /* dmb sy */
+
+    /* ARMv6-M: no Thumb-2 beyond BL, MSR, MRS and the barriers */
+    TEST_CHECK(m_undefined(UC_CPU_ARM_CORTEX_M0, add_w));
+    TEST_CHECK(!m_undefined(UC_CPU_ARM_CORTEX_M0, dmb));
+    /* ARMv7-M without the DSP extension, which the Cortex-M4 has */
+    TEST_CHECK(!m_undefined(UC_CPU_ARM_CORTEX_M3, add_w));
+    TEST_CHECK(m_undefined(UC_CPU_ARM_CORTEX_M3, sadd16));
+    TEST_CHECK(!m_undefined(UC_CPU_ARM_CORTEX_M4, sadd16));
+    /* the default, and a model of another profile as before, give the
+       Cortex-M33 */
+    TEST_CHECK(!m_undefined(-1, sadd16));
+    TEST_CHECK(!m_undefined(UC_CPU_ARM_CORTEX_A15, sadd16));
+}
+
 TEST_LIST = {{"test_arm_t32_store_pc_base", test_arm_t32_store_pc_base},
+             {"test_arm_cortex_m_models", test_arm_cortex_m_models},
              {NULL, NULL}};
