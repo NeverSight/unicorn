@@ -1,5 +1,6 @@
 /* Unicorn Emulator Engine */
 /* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
+/* Modified by NeverD contributors, 2026-12-23: the 16-bit PC from the CS base. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -29,11 +30,15 @@ extern void helper_rdmsr(CPUX86State *env);
 
 static void x86_set_pc(struct uc_struct *uc, uint64_t address)
 {
+    CPUX86State *env = uc->cpu->env_ptr;
+
     if (uc->mode == UC_MODE_16) {
-        int16_t cs = (uint16_t)X86_CPU(uc->cpu)->env.segs[R_CS].selector;
-        ((CPUX86State *)uc->cpu->env_ptr)->eip = address - cs * 16;
+        /* Less the CS base, which a CS selector from 0x8000 up had made
+         * negative, as a signed 16-bit value, and which is not the
+         * selector times 16 in a protected-mode or cached 16-bit segment. */
+        env->eip = address - env->segs[R_CS].base;
     } else
-        ((CPUX86State *)uc->cpu->env_ptr)->eip = address;
+        env->eip = address;
 }
 
 /* Guarded register exits test this mirror instead of the engine. Only
@@ -52,7 +57,7 @@ static void x86_refresh_fast_guard(struct uc_struct *uc)
 static uint64_t x86_get_pc(struct uc_struct *uc)
 {
     if (uc->mode == UC_MODE_16) {
-        return X86_CPU(uc->cpu)->env.segs[R_CS].selector * 16 +
+        return X86_CPU(uc->cpu)->env.segs[R_CS].base +
                ((CPUX86State *)uc->cpu->env_ptr)->eip;
     } else {
         return ((CPUX86State *)uc->cpu->env_ptr)->eip;
