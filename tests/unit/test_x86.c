@@ -13504,6 +13504,27 @@ static void test_x86_64_sysret_flags(void)
     OK(uc_close(uc));
 }
 
+/* On Intel models SYSRET is an invalid opcode outside 64-bit code, at
+ * every privilege level. It ran in 32-bit code under long mode. */
+static void test_x86_64_sysret_outside_64bit_code(void)
+{
+    /* push 0x30; lea rax, [rip + 3]; push rax; retfq; then in 32-bit code:
+     * mov ecx, 0x300040; sysret */
+    static const char code[] =
+        "\x6a\x30\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcb"
+        "\xb9\x40\x00\x30\x00\x0f\x07";
+    uc_engine *uc;
+    uint16_t cs = 0;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    uc_assert_err(UC_ERR_INSN_INVALID,
+                  uc_emu_start(uc, 0x300000, 0x300040, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(cs == 0x30);
+    TEST_MSG("cs %04x", cs);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21165,6 +21186,8 @@ TEST_LIST = {
     {"test_x86_iret_restores_vif_vip", test_x86_iret_restores_vif_vip},
     {"test_x86_64_iretd_ignores_vm", test_x86_64_iretd_ignores_vm},
     {"test_x86_64_sysret_flags", test_x86_64_sysret_flags},
+    {"test_x86_64_sysret_outside_64bit_code",
+     test_x86_64_sysret_outside_64bit_code},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

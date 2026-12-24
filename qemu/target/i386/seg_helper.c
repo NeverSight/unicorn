@@ -1063,6 +1063,11 @@ void helper_sysret(CPUX86State *env, int dflag)
     if (!(env->efer & MSR_EFER_SCE)) {
         raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
     }
+    /* Intel processors have SYSRET in 64-bit code only: elsewhere it is
+     * an invalid opcode, at every privilege level. */
+    if (IS_INTEL_CPU(env) && !(env->hflags & HF_CS64_MASK)) {
+        raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
+    }
     cpl = env->hflags & HF_CPL_MASK;
     if (!(env->cr[0] & CR0_PE_MASK) || cpl != 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
