@@ -1,6 +1,7 @@
 /*
  *  i386 CPUID helper functions
  * Modified by NeverD contributors, 2026-12-19: initialize lazy flags and avoid redundant vector clears.
+ * Modified by NeverD contributors, 2026-12-24: segments with bounds of their own are not flat.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -5451,8 +5452,7 @@ void x86_update_hflags(CPUX86State *env)
             !(hflags & HF_CS32_MASK)) {
             hflags |= HF_ADDSEG_MASK;
         } else {
-            hflags |= ((env->segs[R_DS].base | env->segs[R_ES].base |
-                        env->segs[R_SS].base) != 0) << HF_ADDSEG_SHIFT;
+            hflags |= x86_segments_not_flat(env) << HF_ADDSEG_SHIFT;
         }
     }
     env->hflags = hflags;

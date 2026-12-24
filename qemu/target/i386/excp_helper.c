@@ -3,7 +3,8 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: a near CALL to a
- *  non-canonical target tries its stack slot first.
+ *  non-canonical target tries its stack slot first. An access its segment
+ *  does not allow faults from the address translated code marked.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -492,6 +493,19 @@ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
            addr, is_write1, is_user, env->eip);
 #endif
     is_write = is_write1 & 1;
+
+    /* Outside 64-bit code translated code has marked the address of an
+     * access that its segment does not allow: beyond the limit, a write
+     * through a segment that is not writable, or a register that holds no
+     * segment. The mark, bit 62 without bit 63, is in no canonical address,
+     * so the tables of a 64-bit system that 32-bit code makes the processor
+     * read are not taken for it. The fault is #SS(0) through SS and #GP(0)
+     * otherwise. */
+    if (unlikely((addr >> 62) == 1) && !(env->hflags & HF_CS64_MASK)) {
+        env->error_code = 0;
+        cs->exception_index = x86_canonical_exception(cs, is_write1);
+        return 1;
+    }
 
     a20_mask = x86_get_a20_mask(env);
     if (!(env->cr[0] & CR0_PG_MASK)) {

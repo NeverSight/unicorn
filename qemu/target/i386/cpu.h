@@ -6,7 +6,7 @@
  * Modified by NeverD contributors, 2026-12-23: the XSAVE components in use are
  * part of the saved CPU state; a segment cache load for a context's state.
  * Modified by NeverD contributors, 2026-12-24: one test for the canonical form
- * of a system address.
+ * of a system address; the offsets each segment register allows an access.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1239,6 +1239,53 @@ typedef struct SegmentCache {
     uint32_t flags;
 } SegmentCache;
 
+/*
+ * The offsets a segment lets an access use, worked out when the register is
+ * loaded so that translated code checks an access with one comparison: n
+ * bytes at offset o are allowed when (o - lo) + (n - 1) <= span, in 64-bit
+ * arithmetic, with o - lo taken modulo X86_SEG_OFFSET_MASK + 1: an offset
+ * below lo then lies above every span and stays there when the size is
+ * added. A segment that allows nothing has a lo no 32-bit offset reaches
+ * and a span of 0. The structure keeps -lo, which translated code adds: a
+ * subtraction there would show up in the hooks on guest subtractions.
+ *
+ * A register has three of these. Protected mode goes by the descriptor: a
+ * read needs a data segment or a readable code segment, a write a writable
+ * data segment, an expand-down segment allows the offsets above its limit,
+ * and a register that holds no segment allows nothing. Real mode and
+ * virtual-8086 mode go by the limit alone.
+ */
+typedef struct X86SegBounds {
+    uint64_t bias; /* -lo */
+    uint64_t span;
+    /* For an access of 1, 2, 4 or 8 bytes: how many offsets from lo on it
+     * may start at, which is all translated code has to compare with. */
+    uint64_t starts[4];
+} X86SegBounds;
+
+#define X86_SEG_OFFSET_MASK ((1ULL << 34) - 1)
+
+/* Whether the bounds allow size bytes at a 32-bit offset. */
+static inline bool x86_seg_bounds_allow(const X86SegBounds *bounds,
+                                        uint32_t offset, unsigned size)
+{
+    return ((offset + bounds->bias) & X86_SEG_OFFSET_MASK) + (size - 1) <=
+           bounds->span;
+}
+
+enum {
+    X86_SEG_READ,
+    X86_SEG_WRITE,
+    X86_SEG_REAL,
+    X86_SEG_BOUNDS
+};
+
+/* Outside 64-bit code translated code sets this bit in the 32-bit linear
+ * address of an access its segment does not allow. With bit 63 clear the
+ * result is no canonical address, and the fault that follows from it is
+ * #SS(0) or #GP(0). */
+#define X86_SEG_FAULT_ADDR (1ULL << 62)
+
 #define MMREG_UNION(n, bits)        \
     union n {                       \
         uint8_t  _b_##n[(bits)/8];  \
@@ -2227,6 +2274,8 @@ typedef struct CPUX86State {
 
     /* segments */
     SegmentCache segs[6]; /* selector values */
+    /* What each segment register lets an access use: see X86SegBounds. */
+    X86SegBounds seg_bounds[6][X86_SEG_BOUNDS];
     SegmentCache ldt;
     SegmentCache tr;
     SegmentCache gdt; /* only base and limit are used */
@@ -2627,6 +2676,82 @@ void cpu_sync_bndcs_hflags(CPUX86State *env);
 
 /* this function must always be used to load data in the segment
    cache: it synchronizes the hflags with the segment cache values */
+static inline void x86_seg_bounds_set(X86SegBounds *bounds, bool allowed,
+                                      uint64_t lo, uint64_t hi)
+{
+    int i;
+
+    if (allowed && lo <= hi) {
+        bounds->bias = 0 - lo;
+        bounds->span = hi - lo;
+        for (i = 0; i < 4; i++) {
+            const uint64_t size = 1ULL << i;
+
+            bounds->starts[i] = bounds->span >= size - 1
+                              ? bounds->span - (size - 1) + 1 : 0;
+        }
+    } else {
+        bounds->bias = 0 - (1ULL << 33);
+        bounds->span = 0;
+        for (i = 0; i < 4; i++) {
+            bounds->starts[i] = 0;
+        }
+    }
+}
+
+/* Works out the bounds of a segment register from its cache. */
+static inline void x86_seg_bounds_update(CPUX86State *env, int seg_reg)
+{
+    const SegmentCache *sc = &env->segs[seg_reg];
+    X86SegBounds *bounds = env->seg_bounds[seg_reg];
+    const uint32_t flags = sc->flags;
+    uint64_t lo = 0, hi = sc->limit;
+    bool read, write;
+
+    x86_seg_bounds_set(&bounds[X86_SEG_REAL], true, 0, sc->limit);
+    if (!(flags & DESC_P_MASK)) {
+        /* nothing loaded, or emptied by a return to an outer level */
+        read = write = false;
+    } else if (flags & DESC_CS_MASK) {
+        read = (flags & DESC_R_MASK) != 0;
+        write = false;
+    } else {
+        read = true;
+        write = (flags & DESC_W_MASK) != 0;
+        if (flags & DESC_E_MASK) {
+            lo = (uint64_t)sc->limit + 1;
+            hi = (flags & DESC_B_MASK) ? 0xffffffffu : 0xffffu;
+        }
+    }
+    x86_seg_bounds_set(&bounds[X86_SEG_READ], read, lo, hi);
+    x86_seg_bounds_set(&bounds[X86_SEG_WRITE], write, lo, hi);
+}
+
+/* Whether protected-mode code must treat DS, ES or SS as more than nothing:
+ * a base to add, or bounds an access could leave. With all three flat the
+ * translator adds no base and checks nothing for them. */
+static inline bool x86_segments_not_flat(CPUX86State *env)
+{
+    static const int segs[3] = {R_DS, R_ES, R_SS};
+    int i;
+
+    if ((env->segs[R_DS].base | env->segs[R_ES].base |
+         env->segs[R_SS].base) != 0) {
+        return true;
+    }
+    for (i = 0; i < 3; i++) {
+        const X86SegBounds *bounds = env->seg_bounds[segs[i]];
+
+        if (bounds[X86_SEG_READ].bias != 0 ||
+            bounds[X86_SEG_READ].span != 0xffffffffu ||
+            bounds[X86_SEG_WRITE].bias != 0 ||
+            bounds[X86_SEG_WRITE].span != 0xffffffffu) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* SYNC_BNDCS false leaves the MPX flags, which read the CPU model, to the
  * caller: a context's copy of the state has no model. */
 static inline void x86_load_seg_cache_state(CPUX86State *env, int seg_reg,
@@ -2644,6 +2769,7 @@ static inline void x86_load_seg_cache_state(CPUX86State *env, int seg_reg,
     sc->base = base;
     sc->limit = limit;
     sc->flags = flags;
+    x86_seg_bounds_update(env, seg_reg);
 
     /* update the hidden flags */
     {
@@ -2688,10 +2814,7 @@ static inline void x86_load_seg_cache_state(CPUX86State *env, int seg_reg,
                translate-i386.c. */
             new_hflags |= HF_ADDSEG_MASK;
         } else {
-            new_hflags |= ((env->segs[R_DS].base |
-                            env->segs[R_ES].base |
-                            env->segs[R_SS].base) != 0) <<
-                HF_ADDSEG_SHIFT;
+            new_hflags |= x86_segments_not_flat(env) << HF_ADDSEG_SHIFT;
         }
         env->hflags = (env->hflags &
                        ~(HF_SS32_MASK | HF_ADDSEG_MASK)) | new_hflags;

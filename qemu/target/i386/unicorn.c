@@ -9,6 +9,7 @@
 /* Modified by NeverD contributors, 2026-12-24: a 32-bit or 64-bit engine starts with flat segments. */
 /* Modified by NeverD contributors, 2026-12-24: a segment register write reports a guest fault. */
 /* Modified by NeverD contributors, 2026-12-24: a context restore keeps the breakpoints of the debug registers in step. */
+/* Modified by NeverD contributors, 2026-12-24: a new 32-bit engine needs no segment base added. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -121,6 +122,9 @@ static void flat_segments(CPUX86State *env, uint32_t code)
     }
     env->segs[R_CS].flags = DESC_G_MASK | code | DESC_P_MASK | DESC_S_MASK |
                             DESC_CS_MASK | DESC_R_MASK | DESC_A_MASK;
+    for (seg = 0; seg < 6; seg++) {
+        x86_seg_bounds_update(env, seg);
+    }
 }
 
 static void reg_reset(struct uc_struct *uc)
@@ -220,6 +224,10 @@ static void reg_reset(struct uc_struct *uc)
     case UC_MODE_32:
         env->hflags |= HF_CS32_MASK | HF_SS32_MASK | HF_OSFXSR_MASK;
         flat_segments(env, DESC_B_MASK);
+        /* Flat segments need no base added and no bounds checked: the
+         * flag that asks for both was left over from the reset to real
+         * mode. A load of DS, ES or SS works it out again. */
+        env->hflags &= ~HF_ADDSEG_MASK;
         break;
     case UC_MODE_64:
         env->hflags |= HF_CS32_MASK | HF_SS32_MASK | HF_CS64_MASK |

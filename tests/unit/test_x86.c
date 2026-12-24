@@ -14258,6 +14258,194 @@ static void test_x86_debug_registers_and_context(void)
     OK(uc_close(uc));
 }
 
+static void test_x86_segment_refused_hook(uc_engine *uc, uc_mem_type type,
+                                          uint64_t address, int size,
+                                          int64_t value, void *data)
+{
+    int *seen = data;
+
+    if (address >= 0xff0 && address < 0x1010) {
+        *seen += 1;
+    }
+}
+
+static bool test_x86_segment_invalid_hook(uc_engine *uc, uc_mem_type type,
+                                          uint64_t address, int size,
+                                          int64_t value, void *data)
+{
+    int *seen = data;
+
+    *seen += 1;
+    return false;
+}
+
+/* The fault of an access its segment refuses comes before the access: no
+ * memory hook sees it, as a read or as an access to memory that is not
+ * there. */
+static void test_x86_segment_fault_before_hooks(void)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0, 0, 0, 0,    0,    0,
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 08: code */
+        0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0, /* 10: data */
+        0xff, 0x0f, 0, 0, 0, 0x93, 0x40, 0, /* 18: data, limit 0xfff */
+    };
+    /* mov ax, 0x18; mov es, ax; mov eax, es:[0xffd]; mov es:[0xffe], eax */
+    static const char code[] = "\x66\xb8\x18\x00\x8e\xc0\x26\xa1\xfd\x0f\x00"
+                               "\x00\x26\xa3\xfe\x0f\x00\x00";
+    uc_x86_mmr gdtr = {0, 0x8000, sizeof(gdt) - 1, 0};
+    int vector = -1, accesses = 0, invalid = 0;
+    uc_hook hooks[3];
+    uint32_t eip = 0;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0, 0x10000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x8000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(uc, 0x3000, code, sizeof(code) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_hook_add(uc, &hooks[0], UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                   1, 0));
+    OK(uc_hook_add(uc, &hooks[1], UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                   test_x86_segment_refused_hook, &accesses, 1, 0));
+    OK(uc_hook_add(uc, &hooks[2], UC_HOOK_MEM_INVALID,
+                   test_x86_segment_invalid_hook, &invalid, 1, 0));
+    /* the load, then the store on its own */
+    OK(uc_emu_start(uc, 0x3000, 0x3000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+    TEST_CHECK(vector == 13 && eip == 0x3006 && accesses == 0 && invalid == 0);
+    TEST_MSG("load: vector %d eip %x accesses %d invalid %d", vector, eip,
+             accesses, invalid);
+    vector = -1;
+    OK(uc_emu_start(uc, 0x300c, 0x3000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+    TEST_CHECK(vector == 13 && eip == 0x300c && accesses == 0 && invalid == 0);
+    TEST_MSG("store: vector %d eip %x accesses %d invalid %d", vector, eip,
+             accesses, invalid);
+    OK(uc_close(uc));
+}
+
+/* Runs 32-bit code at 0x3000 over the descriptor table of
+ * test_x86_segment_checks and gives the vector of the exception it raised,
+ * or -1, with the engine left open. */
+static int test_x86_segment_start(uc_engine **engine, const char *code,
+                                  size_t size)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0, 0, 0, 0,    0,    0,
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 08: code */
+        0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0, /* 10: data */
+        0xff, 0x0f, 0, 0, 0, 0x93, 0x40, 0, /* 18: data, limit 0xfff */
+        0xff, 0xff, 0, 0, 0, 0x91, 0xcf, 0, /* 20: data, read only */
+        0xff, 0x0f, 0, 0, 0, 0x97, 0x40, 0, /* 28: expand-down from 0xfff */
+    };
+    uc_x86_mmr gdtr = {0, 0x8000, sizeof(gdt) - 1, 0};
+    uint32_t esp = 0x7000;
+    uc_engine *uc;
+    uc_hook hook;
+    int vector = -1;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0, 0x10000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x8000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(uc, 0x3000, code, size));
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_reg_write(uc, UC_X86_REG_ESP, &esp));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x3000, 0x3000 + size, 0, 0));
+    *engine = uc;
+    return vector;
+}
+
+/* The same, with where it stopped. */
+static int test_x86_segment_run(const char *code, size_t size, uint32_t *eip)
+{
+    uc_engine *uc;
+    int vector = test_x86_segment_start(&uc, code, size);
+
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, eip));
+    OK(uc_close(uc));
+    return vector;
+}
+
+/* An access has to lie within its segment and suit its type: #GP(0), or
+ * #SS(0) through SS, otherwise. The engine checked none of it. */
+static void test_x86_segment_checks(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        int vector;
+        uint32_t fault; /* the instruction that faults, when one does */
+    } cases[] = {
+        /* mov ax, 0x18; mov es, ax; mov eax, es:[0xffc]: the last four
+         * bytes within the limit */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\xa1\xfc\x0f\x00\x00", 12, -1, 0},
+        /* es:[0xffd]: one byte past it */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\xa1\xfd\x0f\x00\x00", 12, 13, 0x3006},
+        /* a byte at es:[0xfff], then one at es:[0x1000] */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\xa0\xff\x0f\x00\x00\x26\xa0\x00\x10"
+         "\x00\x00", 18, 13, 0x300c},
+        /* mov ax, 0x20; mov es, ax; mov eax, es:[0x4000]; mov es:[0x4000],
+         * eax: read only */
+        {"\x66\xb8\x20\x00\x8e\xc0\x26\xa1\x00\x40\x00\x00\x26\xa3\x00\x40"
+         "\x00\x00", 18, 13, 0x300c},
+        /* xor eax, eax; mov fs, ax; mov eax, fs:[0x4000]: no segment */
+        {"\x31\xc0\x8e\xe0\x64\xa1\x00\x40\x00\x00", 10, 13, 0x3004},
+        /* mov ax, 0x28; mov es, ax; mov eax, es:[0x1000]; mov eax,
+         * es:[0xfff]: expand-down, the offsets above the limit */
+        {"\x66\xb8\x28\x00\x8e\xc0\x26\xa1\x00\x10\x00\x00\x26\xa1\xff\x0f"
+         "\x00\x00", 18, 13, 0x300c},
+        /* mov ax, 0x18; mov ss, ax; mov esp, 0x1002; push eax: #SS */
+        {"\x66\xb8\x18\x00\x8e\xd0\xbc\x02\x10\x00\x00\x50", 12, 12, 0x300b},
+        /* lock add es:[0xffd], eax: an atomic access, checked the same */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\xf0\x01\x05\xfd\x0f\x00\x00", 14, 13,
+         0x3006},
+        /* lea eax, es:[0xffffffff]: no access, no fault */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\x8d\x05\xff\xff\xff\xff", 13, -1, 0},
+        /* mov ax, 0x20; mov es, ax; lock neg dword es:[0x4000]: the
+         * exchange of a locked NEG writes, and the segment is read only */
+        {"\x66\xb8\x20\x00\x8e\xc0\x26\xf0\xf7\x1d\x00\x40\x00\x00", 14, 13,
+         0x3006},
+        /* mov dword [0x5000], 0x35f; fldcw [0x5000]; fldpi; mov ax, 0x18;
+         * mov es, ax; fstp dword es:[0xffd]: an x87 store while the control
+         * word unmasks an exception */
+        {"\xc7\x05\x00\x50\x00\x00\x5f\x03\x00\x00\xd9\x2d\x00\x50\x00\x00"
+         "\xd9\xeb\x66\xb8\x18\x00\x8e\xc0\x26\xd9\x1d\xfd\x0f\x00\x00", 31, 13,
+         0x3018},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t eip = 0;
+        int vector = test_x86_segment_run(cases[i].code, cases[i].size, &eip);
+
+        TEST_CHECK(vector == cases[i].vector &&
+                   (vector == -1 || eip == cases[i].fault));
+        TEST_MSG("case %d: vector %d eip %x", (int)i, vector, eip);
+    }
+    {
+        /* real mode: mov bx, 0xffff; mov al, [bx]; mov ax, [bx]: the word
+         * runs over the limit of 64 KiB */
+        static const char code[] = "\xbb\xff\xff\x8a\x07\x8b\x07";
+        uc_engine *uc;
+        uc_hook hook;
+        uint16_t ip = 0;
+        int vector = -1;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, 0, 0x20000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                       1, 0));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_IP, &ip));
+        TEST_CHECK(vector == 13 && ip == 0x1005);
+        TEST_MSG("real mode: vector %d ip %x", vector, ip);
+        OK(uc_close(uc));
+    }
+}
+
 typedef struct {
     int calls;
     uc_err err;
@@ -22125,6 +22313,9 @@ TEST_LIST = {
      test_x86_64_call_target_and_stack_faults},
     {"test_x86_debug_registers_and_context",
      test_x86_debug_registers_and_context},
+    {"test_x86_segment_fault_before_hooks",
+     test_x86_segment_fault_before_hooks},
+    {"test_x86_segment_checks", test_x86_segment_checks},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},
