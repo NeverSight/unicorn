@@ -14615,6 +14615,68 @@ static void test_x86_bound_reads_in_order(void)
     OK(uc_close(uc));
 }
 
+/* An x87 store reports its exceptions once its memory is written: one that
+ * faults leaves the status word as it was. The engine set the flags of the
+ * conversion, or of the empty register, before the store. */
+static void test_x86_x87_store_fault_keeps_status(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        uint16_t bx;
+        uint16_t status;
+    } cases[] = {
+        /* fninit; fldpi; fstp dword [bx]: inexact */
+        {"\xdb\xe3\xd9\xeb\xd9\x1f", 6, 0xffff, 0x3800},
+        /* ... fstp qword [bx] */
+        {"\xdb\xe3\xd9\xeb\xdd\x1f", 6, 0xffff, 0x3800},
+        /* ... fistp word [bx] */
+        {"\xdb\xe3\xd9\xeb\xdf\x1f", 6, 0xffff, 0x3800},
+        /* ... fisttp dword [bx] */
+        {"\xdb\xe3\xd9\xeb\xdb\x0f", 6, 0xffff, 0x3800},
+        /* fninit; fstp dword [bx]: an empty register */
+        {"\xdb\xe3\xd9\x1f", 4, 0xffff, 0},
+        /* fninit; fstp tword [bx] */
+        {"\xdb\xe3\xdb\x3f", 4, 0xfff9, 0},
+        /* fninit; fbstp [bx] */
+        {"\xdb\xe3\xdf\x37", 4, 0xfff9, 0},
+    };
+    /* fninit; fldpi; fstp qword [rax] */
+    static const char code64[] = "\xdb\xe3\xd9\xeb\xdd\x18";
+    uint64_t rax = 0x200000, rip = 0;
+    uint16_t status = 0xffff;
+    uc_engine *uc;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int vector =
+            test_x86_real_run(&uc, cases[i].code, cases[i].size, cases[i].bx, 0);
+
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        TEST_CHECK(vector == 13 && status == cases[i].status);
+        TEST_MSG("case %d: vector %d status %04x", (int)i, vector, status);
+        OK(uc_close(uc));
+    }
+
+    /* the same when the memory is not there: the run ends at the store,
+     * and the store reports once it has gone through */
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, code64, sizeof(code64) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+    uc_assert_err(UC_ERR_WRITE_UNMAPPED,
+                  uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code64) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(status == 0x3800 && rip == 0x1004);
+    TEST_MSG("unmapped: status %04x rip %" PRIx64, status, rip);
+    OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
+    OK(uc_emu_start(uc, rip, 0x1000 + sizeof(code64) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+    TEST_CHECK((status & 0x3820) == 0x0020);
+    TEST_MSG("mapped: status %04x", status);
+    OK(uc_close(uc));
+}
+
 /* A far call, far return or IRET uses the stack through SS as a push or a
  * pop does: a slot that does not lie within the segment is #SS(0). */
 static void test_x86_far_transfer_stack_limit(void)
@@ -22527,6 +22589,8 @@ TEST_LIST = {
     {"test_x86_x87_image_past_limit", test_x86_x87_image_past_limit},
     {"test_x86_fbstp_operand_parts", test_x86_fbstp_operand_parts},
     {"test_x86_bound_reads_in_order", test_x86_bound_reads_in_order},
+    {"test_x86_x87_store_fault_keeps_status",
+     test_x86_x87_store_fault_keeps_status},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},

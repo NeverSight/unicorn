@@ -790,6 +790,23 @@ static inline void gen_op_st_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
 }
 
 /*
+ * After the store of an x87 result: the status word its helper left for
+ * it. A store reports its exceptions once its memory is written, so one
+ * that faults leaves the status word as it was.
+ */
+static void gen_x87_store_status(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i32 status = tcg_temp_new_i32(tcg_ctx);
+
+    tcg_gen_ld16u_i32(tcg_ctx, status, tcg_ctx->cpu_env,
+                      offsetof(CPUX86State, fpus_store));
+    tcg_gen_st16_i32(tcg_ctx, status, tcg_ctx->cpu_env,
+                     offsetof(CPUX86State, fpus));
+    tcg_temp_free_i32(tcg_ctx, status);
+}
+
+/*
  * Stores an x87 result to A0 unless an unmasked exception in the helper
  * that computed it cancelled the instruction. The branch ends the basic
  * block, so the value and address cross it in local temporaries; the
@@ -807,6 +824,7 @@ static void gen_x87_store_i32(DisasContext *s, TCGv_i32 value, MemOp mop)
         /* With every exception masked nothing cancels the store. */
         gen_check_code_write(s);
         tcg_gen_qemu_st_i32(tcg_ctx, value, SEG_A0_ST(s, mop), s->mem_index, mop);
+        gen_x87_store_status(s);
         return;
     }
     checked = SEG_A0_ST(s, mop);
@@ -822,6 +840,7 @@ static void gen_x87_store_i32(DisasContext *s, TCGv_i32 value, MemOp mop)
     gen_check_code_write(s);
     tcg_gen_qemu_st_i32(tcg_ctx, v, a, s->mem_index, mop);
     gen_set_label(tcg_ctx, skip);
+    gen_x87_store_status(s);
     tcg_temp_free_i32(tcg_ctx, cancel);
     tcg_temp_free_i32(tcg_ctx, v);
     tcg_temp_free(tcg_ctx, a);
@@ -838,6 +857,7 @@ static void gen_x87_store_i64(DisasContext *s, TCGv_i64 value, MemOp mop)
     if (!(s->flags & HF_X87_EXC_MASK)) {
         gen_check_code_write(s);
         tcg_gen_qemu_st_i64(tcg_ctx, value, SEG_A0_ST(s, mop), s->mem_index, mop);
+        gen_x87_store_status(s);
         return;
     }
     checked = SEG_A0_ST(s, mop);
@@ -853,6 +873,7 @@ static void gen_x87_store_i64(DisasContext *s, TCGv_i64 value, MemOp mop)
     gen_check_code_write(s);
     tcg_gen_qemu_st_i64(tcg_ctx, v, a, s->mem_index, mop);
     gen_set_label(tcg_ctx, skip);
+    gen_x87_store_status(s);
     tcg_temp_free_i32(tcg_ctx, cancel);
     tcg_temp_free_i64(tcg_ctx, v);
     tcg_temp_free(tcg_ctx, a);

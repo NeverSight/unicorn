@@ -2315,6 +2315,9 @@ typedef struct CPUX86State {
      * its destination, its memory operand and the stack as they were: it
      * neither stores nor pops. Translated code clears it first. */
     bool fpu_cancel;
+    /* The status word an x87 store leaves once its memory is written:
+     * from the helper that converts, for translated code after the store. */
+    uint16_t fpus_store;
 
     float_status mmx_status; /* for 3DNow! float ops */
     float_status sse_status;

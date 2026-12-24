@@ -649,8 +649,22 @@ static inline bool x87_store_exact(CPUX86State *env, bool tiny)
     return false;
 }
 
+/*
+ * A store reports its exceptions once its memory is written: one that
+ * faults leaves the status word as it was. The helpers that convert for a
+ * store in translated code keep the status word as it was on entry and
+ * leave the new one in fpus_store, which translated code installs after
+ * the store.
+ */
+static inline void x87_store_defer(CPUX86State *env, uint16_t before)
+{
+    env->fpus_store = env->fpus;
+    env->fpus = before;
+}
+
 uint32_t helper_fsts_ST0(CPUX86State *env)
 {
+    const uint16_t before = env->fpus;
     union {
         float32 f;
         uint32_t i;
@@ -659,6 +673,7 @@ uint32_t helper_fsts_ST0(CPUX86State *env)
 
     if (x87_empty(env, 0)) {
         x87_stack_fault(env, false);
+        x87_store_defer(env, before);
         return float32_default_nan(&env->fp_status);
     }
     x87_begin(env);
@@ -669,11 +684,13 @@ uint32_t helper_fsts_ST0(CPUX86State *env)
                                      float32_to_floatx80(u.f,
                                                          &env->fp_status)));
     }
+    x87_store_defer(env, before);
     return u.i;
 }
 
 uint64_t helper_fstl_ST0(CPUX86State *env)
 {
+    const uint16_t before = env->fpus;
     union {
         float64 f;
         uint64_t i;
@@ -682,6 +699,7 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
 
     if (x87_empty(env, 0)) {
         x87_stack_fault(env, false);
+        x87_store_defer(env, before);
         return float64_default_nan(&env->fp_status);
     }
     x87_begin(env);
@@ -692,6 +710,7 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
                                      float64_to_floatx80(u.f,
                                                          &env->fp_status)));
     }
+    x87_store_defer(env, before);
     return u.i;
 }
 
@@ -702,6 +721,7 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
  */
 static int64_t x87_to_int(CPUX86State *env, int bits, bool truncate)
 {
+    const uint16_t before = env->fpus;
     int64_t min = -(INT64_C(1) << (bits - 1)), max = -(min + 1);
     int64_t val;
     bool rounded_up = false;
@@ -709,6 +729,7 @@ static int64_t x87_to_int(CPUX86State *env, int bits, bool truncate)
     if (x87_empty(env, 0)) {
         /* The integer indefinite. */
         x87_stack_fault(env, false);
+        x87_store_defer(env, before);
         return min;
     }
     x87_begin(env);
@@ -729,6 +750,7 @@ static int64_t x87_to_int(CPUX86State *env, int bits, bool truncate)
             x87_rounded_up(env, ST0, int64_to_floatx80(val, &env->fp_status));
     }
     x87_end(env, false, rounded_up);
+    x87_store_defer(env, before);
     return val;
 }
 
@@ -775,9 +797,11 @@ void helper_fldt_ST0(CPUX86State *env, target_ulong ptr)
 void helper_fstt_ST0(CPUX86State *env, target_ulong ptr)
 {
     if (x87_empty(env, 0)) {
-        if (x87_stack_fault(env, false)) {
+        /* the store first: when it faults the status word stays as it was */
+        if (env->fpuc & FPUC_IM) {
             helper_fstt(env, x87_indefinite(env), ptr, GETPC());
         }
+        x87_stack_fault(env, false);
         return;
     }
     helper_fstt(env, ST0, ptr, GETPC());
@@ -1421,11 +1445,13 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
 
     env->x87_image_seg = 0;
     if (x87_empty(env, 0)) {
-        if (x87_stack_fault(env, false)) {
+        /* the store first: when it faults the status word stays as it was */
+        if (env->fpuc & FPUC_IM) {
             fbst_segment_check(env, operand, ea, false, GETPC());
             fbst_check(env, ptr, GETPC());
             helper_fstt(env, x87_indefinite(env), ptr, GETPC());
         }
+        x87_stack_fault(env, false);
         return;
     }
     x87_begin(env);
@@ -1433,13 +1459,13 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
     if ((get_float_exception_flags(&env->fp_status) & float_flag_invalid) ||
         val > INT64_C(999999999999999999) ||
         val < -INT64_C(999999999999999999)) {
-        set_float_exception_flags(float_flag_invalid, &env->fp_status);
-        x87_end(env, false, false);
         if (env->fpuc & FPUC_IM) {
             fbst_segment_check(env, operand, ea, false, GETPC());
             fbst_check(env, ptr, GETPC());
             helper_fstt(env, x87_indefinite(env), ptr, GETPC());
         }
+        set_float_exception_flags(float_flag_invalid, &env->fp_status);
+        x87_end(env, false, false);
         return;
     }
     rounded_up =
