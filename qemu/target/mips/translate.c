@@ -10,6 +10,8 @@
  *  callback state, the PC where a run stops and long blocks.
  *  Modified by NeverD contributors, 2026-12-23: reserved LSA and DLSA
  *  encodings, SRAV's sign extension and GINVT of $zero.
+ *  Modified by NeverD contributors, 2026-12-24: code callbacks in a delay slot
+ *  see the pending branch.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -31218,6 +31220,9 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 
         // Sync PC in advance
         gen_save_pc(tcg_ctx, ctx->base.pc_next);
+        /* and the branch this instruction is the delay slot of, which the
+         * block keeps to itself until the branch */
+        save_cpu_state(ctx, 0);
 
         // save the last operand
         prev_op = tcg_last_op(tcg_ctx);

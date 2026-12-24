@@ -22,7 +22,9 @@
    alignment of multiple and doubleword accesses and of NEON structures.
    Modified by NeverD contributors, 2026-12-23: VQDMULL with U set and
    VMUL (floating-point) with size bit 1 set; Thumb stores with Rn = PC;
-   CBZ, CBNZ and IT need Thumb-2. */
+   CBZ, CBNZ and IT need Thumb-2.
+   Modified by NeverD contributors, 2026-12-24: code callbacks in an IT block
+   see the IT state, and a new PC they give takes effect at once. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -11662,6 +11664,23 @@ static bool thumb_insn_is_unconditional(DisasContext *s, uint32_t insn)
     return false;
 }
 
+/* After a callback that waits for the end of an IT block to stop: leave
+ * only for a new PC the callback gave. */
+static void gen_exit_for_new_pc(TCGContext *tcg_ctx)
+{
+    TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
+    TCGv pc = tcg_const_tl(tcg_ctx, 0);
+    TCGv_i32 check_exit_address = tcg_const_i32(tcg_ctx, 0);
+    TCGv_i32 deferred = tcg_const_i32(tcg_ctx, 1);
+
+    gen_helper_check_exit_request(tcg_ctx, puc, pc, check_exit_address,
+                                  deferred);
+    tcg_temp_free_i32(tcg_ctx, deferred);
+    tcg_temp_free_i32(tcg_ctx, check_exit_address);
+    tcg_temp_free(tcg_ctx, pc);
+    tcg_temp_free_ptr(tcg_ctx, puc);
+}
+
 static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -11721,12 +11740,20 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         gen_set_pc_im(dc, dc->base.pc_next - insn_size);
 
         if (uc->no_exit_request) {
+            /* The callback sees the IT state, which the block keeps to
+             * itself until it ends. A stop waits for the IT block's end,
+             * but a new PC the callback gives takes effect at once. */
+            TCGv_i32 zero;
+            gen_set_condexec(dc);
             gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX | UC_HOOK_FLAG_NO_STOP, uc, dc->base.pc_next - insn_size);
+            gen_exit_for_new_pc(tcg_ctx);
+            zero = tcg_const_i32(tcg_ctx, 0);
+            store_cpu_field(tcg_ctx, zero, condexec_bits);
         } else {
             gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX, uc, dc->base.pc_next - insn_size);
+            // the callback might want to stop emulation immediately
+            check_exit_request(tcg_ctx);
         }
-        // the callback might want to stop emulation immediately
-        check_exit_request(tcg_ctx);
     }
 
     tcg_ctx->pc_start = dc->base.pc_next - insn_size;

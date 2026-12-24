@@ -4,6 +4,7 @@
 /* Modified by NeverD contributors, 2026-12-23: XER through its split
    flags; AltiVec and VSX registers; contexts without the SPR callbacks; no
    FPSCR writes to a context. */
+/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 
 #include "qemu/osdep.h"
 #include "hw/ppc/ppc.h"
@@ -371,6 +372,7 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = ppc_get_pc;
     uc->cpus_init = ppc_cpus_init;
     uc->cpu_context_size = offsetof(CPUPPCState, uc);
+    UC_GPR_STATE(uc, CPUPPCState, gpr, gpr);
     uc->context_save = ppc_context_save;
     uc->context_restore = ppc_context_restore;
     uc_common_init(uc);

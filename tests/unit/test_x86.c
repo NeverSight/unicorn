@@ -2,6 +2,8 @@
 /* Modified by NeverD contributors, 2026-12-23: 16-bit exits with a high CS;
    MSR register access for unknown MSRs; flag register writes; register
    access in a context; the XSAVE components in use in a context. */
+/* Modified by NeverD contributors, 2026-12-24: a context restored from a
+   code, memory or block callback, and after a run started from one. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12131,6 +12133,262 @@ static void test_x86_context_xinuse(void)
     OK(uc_close(uc));
 }
 
+static uc_context *test_x86_context_restore_in_hook_ctx;
+static int test_x86_context_restore_in_hook_calls;
+
+static void test_x86_context_restore_in_hook_cb(uc_engine *uc, uint64_t address,
+                                               uint32_t size, void *user_data)
+{
+    if (test_x86_context_restore_in_hook_calls++ == 2) {
+        OK(uc_context_restore(uc, test_x86_context_restore_in_hook_ctx));
+    }
+}
+
+/* A context restored from a callback had its registers, but the block in
+ * flight went on from the instruction after the callback instead of from
+ * the restored PC. */
+static void test_x86_context_restore_in_hook(void)
+{
+    /* inc rax; inc rax; inc rbx; inc rbx; inc rbx */
+    static const char code[] = "\x48\xff\xc0\x48\xff\xc0\x48\xff\xc3"
+                               "\x48\xff\xc3\x48\xff\xc3";
+    uc_engine *uc;
+    uc_hook hook;
+    uint64_t rax = 0, rbx = 0, rip = code_start;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_64, code, sizeof(code) - 1);
+    OK(uc_reg_write(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_context_alloc(uc, &test_x86_context_restore_in_hook_ctx));
+    OK(uc_context_save(uc, test_x86_context_restore_in_hook_ctx));
+    test_x86_context_restore_in_hook_calls = 0;
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_x86_context_restore_in_hook_cb,
+                   NULL, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_RAX, &rax));
+    OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
+    TEST_CHECK(rax == 2 && rbx == 3 &&
+               test_x86_context_restore_in_hook_calls == 8);
+    TEST_MSG("rax %llu rbx %llu calls %d", (unsigned long long)rax,
+             (unsigned long long)rbx, test_x86_context_restore_in_hook_calls);
+    OK(uc_context_free(test_x86_context_restore_in_hook_ctx));
+    OK(uc_close(uc));
+}
+
+typedef struct TestX86RestoreData {
+    uc_context *saved;
+    uc_context *ahead;
+    int code_calls;
+    int mem_calls;
+    bool restored;
+} TestX86RestoreData;
+
+static void test_x86_restore_save_cb(uc_engine *uc, uint64_t address,
+                                     uint32_t size, void *user_data)
+{
+    TestX86RestoreData *data = user_data;
+
+    data->code_calls++;
+    if (address == code_start && !data->restored) {
+        OK(uc_context_save(uc, data->saved));
+    }
+}
+
+static void test_x86_restore_mem_cb(uc_engine *uc, uc_mem_type type,
+                                    uint64_t address, int size, int64_t value,
+                                    void *user_data)
+{
+    TestX86RestoreData *data = user_data;
+
+    data->mem_calls++;
+    if (!data->restored) {
+        data->restored = true;
+        OK(uc_context_restore(uc, data->saved));
+    }
+}
+
+static void test_x86_restore_block_cb(uc_engine *uc, uint64_t address,
+                                      uint32_t size, void *user_data)
+{
+    TestX86RestoreData *data = user_data;
+
+    if (address == code_start && !data->restored) {
+        data->restored = true;
+        OK(uc_context_restore(uc, data->ahead));
+    }
+}
+
+/* Memory and block callbacks that restore a context go on from its PC: a
+ * memory callback's instruction starts again there, and a block callback's
+ * block does not run. */
+static void test_x86_context_restore_in_callbacks(void)
+{
+    /* inc eax; inc ebx; mov ecx, [0x2000]; inc edx; nop */
+    static const char code[] = "\xff\xc0\xff\xc3\x8b\x0c\x25\x00\x20\x00\x00"
+                               "\xff\xc2\x90";
+    const uint64_t end = code_start + sizeof(code) - 1;
+    int pass;
+
+    for (pass = 0; pass < 2; pass++) {
+        TestX86RestoreData data = {0};
+        uc_engine *uc;
+        uc_hook hook;
+        uint64_t rax, rbx, rcx, rdx, rip = end - 1, ahead_rdx = 100;
+        uint32_t value = 0x55;
+
+        uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_64, code, sizeof(code) - 1);
+        OK(uc_mem_write(uc, 0x2000, &value, sizeof(value)));
+        OK(uc_context_alloc(uc, &data.saved));
+        OK(uc_context_alloc(uc, &data.ahead));
+        /* At the nop with edx = 100 */
+        OK(uc_reg_write(uc, UC_X86_REG_RIP, &rip));
+        OK(uc_reg_write(uc, UC_X86_REG_RDX, &ahead_rdx));
+        OK(uc_context_save(uc, data.ahead));
+        ahead_rdx = 0;
+        OK(uc_reg_write(uc, UC_X86_REG_RDX, &ahead_rdx));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_x86_restore_save_cb,
+                       &data, 1, 0));
+        if (pass == 0) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, test_x86_restore_mem_cb,
+                           &data, 1, 0));
+        } else {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, test_x86_restore_block_cb,
+                           &data, 1, 0));
+        }
+        OK(uc_emu_start(uc, code_start, end, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_RAX, &rax));
+        OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
+        OK(uc_reg_read(uc, UC_X86_REG_RCX, &rcx));
+        OK(uc_reg_read(uc, UC_X86_REG_RDX, &rdx));
+        if (pass == 0) {
+            /* Three instructions, then all five from the start again */
+            TEST_CHECK(data.code_calls == 8 && data.mem_calls == 2);
+            TEST_CHECK(rax == 1 && rbx == 1 && rcx == 0x55 && rdx == 1);
+        } else {
+            /* Only the nop */
+            TEST_CHECK(data.code_calls == 1);
+            TEST_CHECK(rax == 0 && rbx == 0 && rcx == 0 && rdx == 100);
+        }
+        TEST_MSG("pass %d: code %d mem %d rax %llu rbx %llu rcx %llx rdx %llu",
+                 pass, data.code_calls, data.mem_calls,
+                 (unsigned long long)rax, (unsigned long long)rbx,
+                 (unsigned long long)rcx, (unsigned long long)rdx);
+        OK(uc_context_free(data.saved));
+        OK(uc_context_free(data.ahead));
+        OK(uc_close(uc));
+    }
+}
+
+typedef struct TestX86LoadTargetData {
+    uc_context *context;
+    int reads;
+    bool saved;
+} TestX86LoadTargetData;
+
+static void test_x86_load_target_code_cb(uc_engine *uc, uint64_t address,
+                                         uint32_t size, void *user_data)
+{
+    TestX86LoadTargetData *data = user_data;
+
+    if (address == code_start && !data->saved) {
+        data->saved = true;
+        OK(uc_context_save(uc, data->context));
+    }
+}
+
+static void test_x86_load_target_mem_cb(uc_engine *uc, uc_mem_type type,
+                                        uint64_t address, int size,
+                                        int64_t value, void *user_data)
+{
+    TestX86LoadTargetData *data = user_data;
+
+    if (data->reads++ == 0) {
+        OK(uc_context_restore(uc, data->context));
+    }
+}
+
+/* A load whose memory callback restores a context ends there: it does not
+ * go on to write its destination over the restored register. */
+static void test_x86_context_restore_load_target(void)
+{
+    /* mov ebx, ecx; mov ecx, [0x2000]; nop */
+    static const char code[] = "\x89\xcb\x8b\x0c\x25\x00\x20\x00\x00\x90";
+    TestX86LoadTargetData data = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    uint64_t rbx = 0, rcx = 7;
+    uint32_t value = 0x55;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_64, code, sizeof(code) - 1);
+    OK(uc_mem_write(uc, 0x2000, &value, sizeof(value)));
+    OK(uc_reg_write(uc, UC_X86_REG_RCX, &rcx));
+    OK(uc_context_alloc(uc, &data.context));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_x86_load_target_code_cb,
+                   &data, 1, 0));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, test_x86_load_target_mem_cb,
+                   &data, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
+    OK(uc_reg_read(uc, UC_X86_REG_RCX, &rcx));
+    /* The first mov ran again with the restored ecx */
+    TEST_CHECK(data.reads == 2 && rbx == 7 && rcx == 0x55);
+    TEST_MSG("reads %d rbx %llx rcx %llx", data.reads,
+             (unsigned long long)rbx, (unsigned long long)rcx);
+    OK(uc_context_free(data.context));
+    OK(uc_close(uc));
+}
+
+typedef struct TestX86AfterRunData {
+    uc_context *context;
+    int calls[3];
+} TestX86AfterRunData;
+
+static void test_x86_restore_after_run_cb(uc_engine *uc, uint64_t address,
+                                          uint32_t size, void *user_data)
+{
+    TestX86AfterRunData *data = user_data;
+    const int index = (int)(address - code_start);
+
+    if (index < 0 || index > 2 || data->calls[index]++) {
+        return;
+    }
+    if (index == 0) {
+        /* A run that ends at once at the next instruction, whose state
+         * a callback there restores. */
+        OK(uc_emu_start(uc, code_start + 1, code_start + 1, 0, 0));
+        OK(uc_context_save(uc, data->context));
+    } else if (index == 1) {
+        OK(uc_context_restore(uc, data->context));
+    }
+}
+
+/* A run started from a callback moves the PC; once the outer run has gone
+ * on, a later callback that restores its own address lets its block go on
+ * too. */
+static void test_x86_context_restore_after_run(void)
+{
+    /* inc eax; inc ebx; inc ecx */
+    static const char code[] = "\x40\x43\x41";
+    TestX86AfterRunData data = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t eax, ebx, ecx;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
+    OK(uc_context_alloc(uc, &data.context));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_x86_restore_after_run_cb,
+                   &data, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_reg_read(uc, UC_X86_REG_EBX, &ebx));
+    OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
+    /* The restored context undoes inc eax, and inc ebx runs once */
+    TEST_CHECK(data.calls[1] == 1 && eax == 0 && ebx == 1 && ecx == 1);
+    TEST_MSG("calls %d %d %d eax %u ebx %u ecx %u", data.calls[0],
+             data.calls[1], data.calls[2], eax, ebx, ecx);
+    OK(uc_context_free(data.context));
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -19748,6 +20006,12 @@ TEST_LIST = {
     {"test_x86_flags_writes", test_x86_flags_writes},
     {"test_x86_context_regs", test_x86_context_regs},
     {"test_x86_context_xinuse", test_x86_context_xinuse},
+    {"test_x86_context_restore_in_hook", test_x86_context_restore_in_hook},
+    {"test_x86_context_restore_in_callbacks",
+     test_x86_context_restore_in_callbacks},
+    {"test_x86_context_restore_after_run", test_x86_context_restore_after_run},
+    {"test_x86_context_restore_load_target",
+     test_x86_context_restore_load_target},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

@@ -5,6 +5,7 @@
  * level.
  * Modified by NeverD contributors, 2026-12-23: CSR access in a context keeps
  * to the context's state; the floating-point status is saved with it. */
+/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 
 #include "uc_priv.h"
 #include "sysemu/cpus.h"
@@ -390,5 +391,6 @@ void uc_init(struct uc_struct *uc)
     uc->insn_hook_validate = riscv_insn_hook_validate;
     uc->cpus_init = riscv_cpus_init;
     uc->cpu_context_size = offsetof(CPURISCVState, rdtime_fn);
+    UC_GPR_STATE(uc, CPURISCVState, gpr, gpr);
     uc_common_init(uc);
 }

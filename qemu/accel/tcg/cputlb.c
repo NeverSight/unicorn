@@ -7,6 +7,8 @@
  *  of split stores.
  *  Modified by NeverD contributors, 2026-12-23: the alignment of split
  *  stores on aligned-only targets.
+ *  Modified by NeverD contributors, 2026-12-24: a hook that gives the run a
+ *  new PC ends the access.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1629,10 +1631,36 @@ hook_sync(uc_engine *uc, CPUArchState *env, uintptr_t retaddr, HookSync *sync,
     }
 }
 
-/* Call when the access continues after its hooks. */
-static inline QEMU_ALWAYS_INLINE void
-hook_resume(uc_engine *uc, CPUArchState *env, const HookSync *sync)
+/* A hook gave the run a new PC: leave the block now, as the generated
+ * code's exit check would, before the access or the block writes anything
+ * over the state the hook set. */
+static QEMU_NORETURN QEMU_NOINLINE void leave_for_new_pc(uc_engine *uc,
+                                                         uintptr_t retaddr)
 {
+    if (uc->nested_level == 1) {
+        /* Only the outermost run owns the executable buffer. */
+        tb_exec_unlock(uc);
+    }
+    uc->cpu->tcg_exit_req = 0;
+#ifdef TARGET_I386
+    if (uc->emu_count > 1 && !uc->count_hook) {
+        x86_refund_redirect(uc->cpu, retaddr);
+    }
+#endif
+    uc->skip_sync_pc_on_exit = false;
+    cpu_loop_exit(uc->cpu);
+}
+
+/* Call when the access continues after its hooks. It does not when a hook
+ * gives the run a new PC. */
+static inline QEMU_ALWAYS_INLINE void
+hook_resume(uc_engine *uc, CPUArchState *env, const HookSync *sync,
+            uintptr_t retaddr)
+{
+    if (unlikely(uc->skip_sync_pc_on_exit) &&
+        cpu_loop_exit_requested(uc->cpu)) {
+        leave_for_new_pc(uc, retaddr);
+    }
 #ifdef UC_HAS_LIVE_STATE
     if (sync->done && !uc->stop_request) {
         uc_live_state_load(env, &sync->code);
@@ -1663,7 +1691,7 @@ notify_memory(uc_engine *uc, uc_hook_idx index, uc_mem_type type, hwaddr addr,
         }
     }
     if (called) {
-        hook_resume(uc, uc->cpu->env_ptr, sync);
+        hook_resume(uc, uc->cpu->env_ptr, sync, retaddr);
     }
     return called;
 }
@@ -1854,7 +1882,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
 
         if (handled) {
             uc->invalid_error = UC_ERR_OK;
-            hook_resume(uc, env, &sync);
+            hook_resume(uc, env, &sync, retaddr);
             /* If the TLB entry is for a different page, reload and try again.  */
             if (!tlb_hit(env->uc, tlb_addr, addr)) {
                 if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
@@ -1940,7 +1968,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
             if (handled) {
                 uc->invalid_error = UC_ERR_OK;
                 prot_handled = true;
-                hook_resume(uc, env, &sync);
+                hook_resume(uc, env, &sync, retaddr);
                 if (!live_tag_hit(env, mmu_idx, addr, code_read, &index,
                                   &entry, &tlb_addr)) {
                     goto retry_read;
@@ -1982,7 +2010,7 @@ static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
             if (handled) {
                 uc->invalid_error = UC_ERR_OK;
                 prot_handled = true;
-                hook_resume(uc, env, &sync);
+                hook_resume(uc, env, &sync, retaddr);
                 if (!live_tag_hit(env, mmu_idx, addr, code_read, &index,
                                   &entry, &tlb_addr)) {
                     goto retry_read;
@@ -2567,7 +2595,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
         }
 
         uc->invalid_error = UC_ERR_OK;
-        hook_resume(uc, env, sync);
+        hook_resume(uc, env, sync, retaddr);
         index = tlb_index(env, mmu_idx, addr);
         entry = tlb_entry(env, mmu_idx, addr);
         tlb_addr = tlb_read_ofs(entry, tlb_off);
@@ -2636,7 +2664,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
             return false;
         }
         uc->invalid_error = UC_ERR_OK;
-        hook_resume(uc, env, sync);
+        hook_resume(uc, env, sync, retaddr);
     }
 
     if (prepare_write && uc->snapshot_level && mr->ram &&
@@ -2834,7 +2862,7 @@ static void store_helper_slow(CPUArchState *env, target_ulong addr,
             return;
         } else {
             uc->invalid_error = UC_ERR_OK;
-            hook_resume(uc, env, &sync);
+            hook_resume(uc, env, &sync, retaddr);
             /* If the TLB entry is for a different page, reload and try again.
              */
             if (!tlb_hit(env->uc, tlb_addr, addr)) {
@@ -2904,7 +2932,7 @@ static void store_helper_slow(CPUArchState *env, target_ulong addr,
                 return;
             }
             uc->invalid_error = UC_ERR_OK;
-            hook_resume(uc, env, &sync);
+            hook_resume(uc, env, &sync, retaddr);
         } else {
             uc->invalid_addr = paddr;
             uc->invalid_error = UC_ERR_WRITE_PROT;

@@ -4,6 +4,8 @@
 
 /* Modified by NeverD contributors, 2026-12-19: execution state and contexts. */
 /* Modified by NeverD contributors, 2026-12-23: the flag for register access in a context. */
+/* Modified by NeverD contributors, 2026-12-24: the general registers and the run a callback started;
+   the exit lookup out of line. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -68,6 +70,22 @@ typedef uc_err (*query_t)(struct uc_struct *uc, uc_query_type type,
  * is then a context's copy of the CPU state, with no CPU around it, which a
  * register access must keep to. No public mode uses the bit. */
 #define UC_MODE_CONTEXT_REGS (1 << 29)
+
+/* The largest general register file of a CPU state, thirty-two 64-bit
+ * registers. */
+#define UC_GPR_STATE_MAX 256
+
+/* For a target's uc_init: its general registers, FIRST through LAST in the
+ * CPU state TYPE. */
+#define UC_GPR_STATE(uc, type, first, last)                                    \
+    do {                                                                       \
+        QEMU_BUILD_BUG_ON(offsetof(type, last) + sizeof(((type *)0)->last) -   \
+                              offsetof(type, first) >                          \
+                          UC_GPR_STATE_MAX);                                   \
+        (uc)->cpu_gpr_offset = offsetof(type, first);                          \
+        (uc)->cpu_gpr_size = offsetof(type, last) +                            \
+                             sizeof(((type *)0)->last) - offsetof(type, first); \
+    } while (0)
 
 typedef uc_err (*reg_read_t)(void *env, int mode, unsigned int regid,
                              void *value, size_t *size);
@@ -485,6 +503,19 @@ struct uc_struct {
     GHashTable *flat_views;
     bool memory_region_update_pending;
     uc_set_tlb_t set_tlb;
+
+    /* The general registers in the CPU state, which only executed code and
+     * register writes change. */
+    uint16_t cpu_gpr_offset;
+    uint16_t cpu_gpr_size;
+    /* A run sets the PC to the address of each callback it calls, and a run
+     * started from a callback moves it. While the outer run has not gone on:
+     * the address that callback runs for, the PC the run ended at and the
+     * general registers it left. */
+    bool nested_trace;
+    uint64_t nested_trace_pc;
+    uint64_t nested_exit_pc;
+    uint8_t nested_gprs[UC_GPR_STATE_MAX];
 };
 
 /* Drops the blocks kept for the last run's exit: before a run with another
@@ -562,10 +593,17 @@ static inline bool uc_x86_trace_eligible(const uc_engine *uc)
 
 // This function has to exist since we would like to accept uint32_t or
 // it's complex to achieve so.
+/* Out of line: the address of its local would make each caller check its
+ * stack on every call, and the exit checks run at every block start. */
+static inline QEMU_NOINLINE int uc_exits_contain(uc_engine *uc, uint64_t addr)
+{
+    return g_tree_lookup(uc->ctl_exits, (gpointer)(&addr)) == (gpointer)1;
+}
+
 static inline int uc_addr_is_exit(uc_engine *uc, uint64_t addr)
 {
     if (uc->use_exits) {
-        return g_tree_lookup(uc->ctl_exits, (gpointer)(&addr)) == (gpointer)1;
+        return uc_exits_contain(uc, addr);
     } else {
         /* Cache requests made outside a run have no active exit. */
         return uc->nested_level && uc->exits[uc->nested_level - 1] == addr;

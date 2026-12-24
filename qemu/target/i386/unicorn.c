@@ -4,6 +4,7 @@
    MSR accesses that fault are an invalid argument; flag writes keep only the
    flags a processor has, and FLAGS writes the low half of EFLAGS; register
    writes to a context keep to its state. */
+/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -1764,6 +1765,7 @@ void uc_init(struct uc_struct *uc)
     uc->opcode_hook_invalidate = x86_opcode_hook_invalidate;
     uc->cpus_init = x86_cpus_init;
     uc->cpu_context_size = offsetof(CPUX86State, end_reset_fields);
+    UC_GPR_STATE(uc, CPUX86State, regs, regs);
     uc->context_restore = x86_context_restore;
     uc_common_init(uc);
 }

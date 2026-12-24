@@ -6,6 +6,7 @@
    Copyright 2022 Aptiv
 */
 /* Modified by NeverD contributors, 2026-12-22: PSW access. */
+/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -291,5 +292,6 @@ void uc_init(struct uc_struct *uc)
     uc->cpus_init = tricore_cpus_init;
     uc->release = tricore_release;
     uc->cpu_context_size = offsetof(CPUTriCoreState, end_reset_fields);
+    UC_GPR_STATE(uc, CPUTriCoreState, gpr_a, gpr_d);
     uc_common_init(uc);
 }

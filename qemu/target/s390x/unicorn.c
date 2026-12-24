@@ -2,6 +2,7 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015-2021 */
 /* Modified by NeverD contributors, 2026-12-23: FPC writes install the
  * rounding mode; no FPC writes to a context. */
+/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -173,5 +174,6 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = s390_get_pc;
     uc->cpus_init = s390_cpus_init;
     uc->cpu_context_size = offsetof(CPUS390XState, end_reset_fields);
+    UC_GPR_STATE(uc, CPUS390XState, regs, regs);
     uc_common_init(uc);
 }

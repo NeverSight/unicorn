@@ -20,6 +20,8 @@
  *
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+ *  Modified by NeverD contributors, 2026-12-24: exception callbacks end the
+ *  record of a run they started.
  */
 
 #include "qemu/osdep.h"
@@ -451,6 +453,8 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
                 break;
             }
         }
+        /* A run it started no longer moves a callback's address. */
+        uc->nested_trace = false;
         if (!catched) {
             uc->invalid_error = UC_ERR_INSN_INVALID;
             // we want to stop emulation
@@ -520,6 +524,7 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
             JIT_CALLBACK_GUARD(((uc_cb_hookintr_t)hook->callback)(uc, cpu->exception_index, hook->user_data));
             catched = true;
         }
+        uc->nested_trace = false;
         // Unicorn: If un-catched interrupt, stop executions.
         if (!catched) {
             // printf("AAAAAAAAAAAA\n"); qq
