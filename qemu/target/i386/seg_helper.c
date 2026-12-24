@@ -4,7 +4,7 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: the limit bits in LAR; no null
- *  selector for LTR.
+ *  selector for LTR; far transfers mark code segments accessed.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1600,6 +1600,21 @@ void helper_load_seg(CPUX86State *env, int seg_reg, int selector)
     }
 }
 
+/* A far transfer marks the code segment it enters accessed in its
+ * descriptor table, as the load of any other segment register does. A
+ * processor does so once the descriptor passes, before it checks the new
+ * instruction pointer against the limit. */
+static void mark_segment_accessed(CPUX86State *env, int selector, uint32_t *e2,
+                                  uintptr_t retaddr)
+{
+    if (!(*e2 & DESC_A_MASK)) {
+        const SegmentCache *dt = (selector & 0x4) ? &env->ldt : &env->gdt;
+
+        *e2 |= DESC_A_MASK;
+        cpu_stl_kernel_ra(env, dt->base + (selector & ~7) + 4, *e2, retaddr);
+    }
+}
+
 /* protected mode jump */
 void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                            target_ulong next_eip)
@@ -1637,6 +1652,7 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         if (!(e2 & DESC_P_MASK)) {
             raise_exception_err_ra(env, EXCP0B_NOSEG, new_cs & 0xfffc, GETPC());
         }
+        mark_segment_accessed(env, new_cs, &e2, GETPC());
         limit = get_seg_limit(e1, e2);
         if (new_eip > limit &&
             (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
@@ -1725,6 +1741,7 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             if (!(e2 & DESC_P_MASK)) {
                 raise_exception_err_ra(env, EXCP0D_GPF, gate_cs & 0xfffc, GETPC());
             }
+            mark_segment_accessed(env, gate_cs, &e2, GETPC());
             limit = get_seg_limit(e1, e2);
             if (new_eip > limit &&
                 (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
@@ -1810,6 +1827,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         if (!(e2 & DESC_P_MASK)) {
             raise_exception_err_ra(env, EXCP0B_NOSEG, new_cs & 0xfffc, GETPC());
         }
+        mark_segment_accessed(env, new_cs, &e2, GETPC());
 
 #ifdef TARGET_X86_64
         /* XXX: check 16/32 bit cases in long mode */
@@ -1936,6 +1954,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         if (!(e2 & DESC_P_MASK)) {
             raise_exception_err_ra(env, EXCP0B_NOSEG, selector & 0xfffc, GETPC());
         }
+        mark_segment_accessed(env, selector, &e2, GETPC());
 
         if (!(e2 & DESC_C_MASK) && dpl < cpl) {
             /* to inner privilege */
@@ -2212,6 +2231,7 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
     if (!(e2 & DESC_P_MASK)) {
         raise_exception_err_ra(env, EXCP0B_NOSEG, new_cs & 0xfffc, retaddr);
     }
+    mark_segment_accessed(env, new_cs, &e2, retaddr);
 
     sp += addend;
     if (rpl == cpl && (!(env->hflags & HF_CS64_MASK) ||

@@ -5,7 +5,7 @@
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
    code, memory or block callback, and after a run started from one;
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
-   SGDT and x87 images; LAR, SMSW and LTR in protected mode. */
+   SGDT and x87 images; LAR, SMSW, LTR and far transfers in protected mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12656,21 +12656,35 @@ static void test_x86_real_mode_x87_images(void)
     OK(uc_close(uc));
 }
 
-/* A 32-bit engine at CPL 0 with a GDT at 0x1000: flat code at 0x08 and data
- * at 0x10, both accessed, flat code not yet accessed at 0x18, and code with
- * a 64 KiB limit at 0x20. The code runs at 0x300000 on a stack below
- * 0x200000. */
+/* A 32-bit engine at CPL 0 with a GDT at 0x1000:
+ *   08 flat code, accessed          10 flat data, accessed
+ *   18 flat code                    20 code with a 64 KiB limit
+ *   28 flat code for ring 3         30 flat data for ring 3
+ *   38 ring 3 data, not present     40 conforming flat code
+ *   48 an available TSS at 0x1800   50 flat data, the TSS's ring 0 stack
+ *   58 ring 3 code with a 64 KiB limit
+ * and room for gates from 60 on. The code runs at 0x300000 on a stack
+ * below 0x1ff000; the TSS gives ring 0 the stack below 0x1ffc00. */
 static void test_x86_protected_open(uc_engine **uc, int model, const char *code,
                                     size_t size)
 {
     static const uint8_t gdt[] = {
-        0,    0,    0, 0, 0, 0,    0,    0,
-        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 08 */
-        0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0, /* 10 */
-        0xff, 0xff, 0, 0, 0, 0x9a, 0xcf, 0, /* 18 */
-        0xff, 0xff, 0, 0, 0, 0x9a, 0x40, 0, /* 20 */
+        0,    0,    0,    0,    0, 0,    0,    0,
+        0xff, 0xff, 0,    0,    0, 0x9b, 0xcf, 0, /* 08 */
+        0xff, 0xff, 0,    0,    0, 0x93, 0xcf, 0, /* 10 */
+        0xff, 0xff, 0,    0,    0, 0x9a, 0xcf, 0, /* 18 */
+        0xff, 0xff, 0,    0,    0, 0x9a, 0x40, 0, /* 20 */
+        0xff, 0xff, 0,    0,    0, 0xfa, 0xcf, 0, /* 28 */
+        0xff, 0xff, 0,    0,    0, 0xf2, 0xcf, 0, /* 30 */
+        0xff, 0xff, 0,    0,    0, 0x72, 0xcf, 0, /* 38 */
+        0xff, 0xff, 0,    0,    0, 0x9e, 0xcf, 0, /* 40 */
+        0x67, 0,    0,    0x18, 0, 0x89, 0,    0, /* 48 */
+        0xff, 0xff, 0,    0,    0, 0x92, 0xcf, 0, /* 50 */
+        0xff, 0xff, 0,    0,    0, 0xfa, 0x40, 0, /* 58 */
     };
-    uc_x86_mmr gdtr = {0, 0x1000, sizeof(gdt) - 1, 0};
+    /* esp0 and ss0 */
+    static const uint8_t tss_stack0[] = {0x00, 0xfc, 0x1f, 0x00, 0x50, 0x00};
+    uc_x86_mmr gdtr = {0, 0x1000, 0x7f, 0};
     uint16_t cs = 0x08, ds = 0x10;
     uint32_t esp = 0x1ff000;
 
@@ -12682,6 +12696,7 @@ static void test_x86_protected_open(uc_engine **uc, int model, const char *code,
     OK(uc_mem_map(*uc, 0x1fe000, 0x2000, UC_PROT_ALL));
     OK(uc_mem_map(*uc, 0x300000, 0x1000, UC_PROT_ALL));
     OK(uc_mem_write(*uc, 0x1000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(*uc, 0x1804, tss_stack0, sizeof(tss_stack0)));
     OK(uc_mem_write(*uc, 0x300000, code, size));
     OK(uc_reg_write(*uc, UC_X86_REG_GDTR, &gdtr));
     OK(uc_reg_write(*uc, UC_X86_REG_CS, &cs));
@@ -12689,6 +12704,18 @@ static void test_x86_protected_open(uc_engine **uc, int model, const char *code,
     OK(uc_reg_write(*uc, UC_X86_REG_DS, &ds));
     OK(uc_reg_write(*uc, UC_X86_REG_ES, &ds));
     OK(uc_reg_write(*uc, UC_X86_REG_ESP, &esp));
+}
+
+/* A 32-bit call gate at a GDT selector of test_x86_protected_open. */
+static void test_x86_protected_gate(uc_engine *uc, int selector, int target,
+                                    uint32_t offset, int dpl)
+{
+    uint8_t gate[8] = {(uint8_t)offset,         (uint8_t)(offset >> 8),
+                       (uint8_t)target,         (uint8_t)(target >> 8),
+                       0,                       (uint8_t)(0x8c | (dpl << 5)),
+                       (uint8_t)(offset >> 16), (uint8_t)(offset >> 24)};
+
+    OK(uc_mem_write(uc, 0x1000 + selector, gate, sizeof(gate)));
 }
 
 /* LAR leaves bits 19:16 of its result undefined. Intel processors give the
@@ -12755,6 +12782,38 @@ static void test_x86_ltr_null_selector(void)
         test_x86_protected_open(&uc, -1, codes[i], 7);
         uc_assert_err(UC_ERR_EXCEPTION,
                       uc_emu_start(uc, 0x300000, 0x300007, 0, 0));
+        OK(uc_close(uc));
+    }
+}
+
+/* A far jump, call or return marks the code segment it enters accessed in
+ * the GDT, as a load of any other segment register does: with the selector
+ * in the instruction, or through a call gate at 0x60. */
+static void test_x86_far_transfer_marks_code_accessed(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+    } cases[] = {
+        {"\xea\x07\x00\x30\x00\x18\x00\x90", 8},     /* jmp far 0x18:next */
+        {"\x9a\x07\x00\x30\x00\x18\x00\x90", 8},     /* call far */
+        {"\x6a\x18\x68\x08\x00\x30\x00\xcb\x90", 9}, /* push 0x18; push next; retf */
+        {"\xea\x00\x00\x00\x00\x60\x00\x90", 8},     /* jmp far 0x60:0 */
+        {"\x9a\x00\x00\x00\x00\x60\x00\x90", 8},     /* call far 0x60:0 */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uint8_t access = 0;
+        uint16_t cs = 0;
+
+        test_x86_protected_open(&uc, -1, cases[i].code, cases[i].size);
+        test_x86_protected_gate(uc, 0x60, 0x18, 0x300007, 0);
+        OK(uc_emu_start(uc, 0x300000, 0x300000 + cases[i].size, 0, 0));
+        OK(uc_mem_read(uc, 0x1000 + 0x18 + 5, &access, 1));
+        OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+        TEST_CHECK(cs == 0x18 && access == 0x9b);
+        TEST_MSG("case %zu: cs %04x access %02x", i, cs, access);
         OK(uc_close(uc));
     }
 }
@@ -20394,6 +20453,8 @@ TEST_LIST = {
     {"test_x86_lar_limit_bits", test_x86_lar_limit_bits},
     {"test_x86_smsw_register", test_x86_smsw_register},
     {"test_x86_ltr_null_selector", test_x86_ltr_null_selector},
+    {"test_x86_far_transfer_marks_code_accessed",
+     test_x86_far_transfer_marks_code_accessed},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
