@@ -5,6 +5,7 @@
    flags a processor has, and FLAGS writes the low half of EFLAGS; register
    writes to a context keep to its state. */
 /* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
+/* Modified by NeverD contributors, 2026-12-24: CR8 is the task priority MOV CR8 keeps. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -698,9 +699,13 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_CR2:
         case UC_X86_REG_CR3:
         case UC_X86_REG_CR4:
-        case UC_X86_REG_CR8:
             CHECK_REG_TYPE(int64_t);
             *(int64_t *)value = env->cr[regid - UC_X86_REG_CR0];
+            break;
+        case UC_X86_REG_CR8:
+            /* The task priority, where MOV to and from CR8 keeps it. */
+            CHECK_REG_TYPE(int64_t);
+            *(int64_t *)value = env->v_tpr;
             break;
         case UC_X86_REG_DR0:
         case UC_X86_REG_DR1:
@@ -1262,7 +1267,9 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_CR1:
         case UC_X86_REG_CR2:
             CHECK_REG_TYPE(uint64_t);
-            goto write_cr64;
+        write_cr64:
+            env->cr[regid - UC_X86_REG_CR0] = *(uint64_t *)value;
+            break;
         case UC_X86_REG_CR3:
             CHECK_REG_TYPE(uint64_t);
             cpu_x86_update_cr3(env, (*(uint64_t *)value) & 0xFFFFFFFF);
@@ -1272,9 +1279,13 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             cpu_x86_update_cr4(env, (*(uint64_t *)value) & 0xFFFFFFFF);
             goto write_cr64;
         case UC_X86_REG_CR8:
+            /* The task priority, where MOV to and from CR8 keeps it: four
+             * bits, as for the instruction. */
             CHECK_REG_TYPE(uint64_t);
-        write_cr64:
-            env->cr[regid - UC_X86_REG_CR0] = *(uint64_t *)value;
+            if (*(uint64_t *)value & ~(uint64_t)0x0f) {
+                return UC_ERR_ARG;
+            }
+            env->v_tpr = *(uint64_t *)value;
             break;
         case UC_X86_REG_DR0:
         case UC_X86_REG_DR1:

@@ -7,7 +7,8 @@
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
    levels and the task register in protected mode; CR0.ET in real mode; far
-   transfers, returns, SYSRET, SYSEXIT and segment bases in long mode. */
+   transfers, returns, SYSRET, SYSEXIT, segment bases and CR8 in long mode.
+   */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13608,6 +13609,44 @@ static void test_x86_64_segment_base_canonical(void)
     OK(uc_close(uc));
 }
 
+/* CR8 holds a four-bit task priority: a read gives what was written, and
+ * a write of any other bit is #GP. A read gave 0, and every write
+ * passed. The register API reads and writes the same value under the same
+ * rule; it kept one of its own. */
+static void test_x86_64_cr8(void)
+{
+    /* mov eax, 5; mov cr8, rax; mov rbx, cr8; mov eax, 0x15; mov cr8, rax */
+    static const char code[] =
+        "\xb8\x05\x00\x00\x00\x44\x0f\x22\xc0\x44\x0f\x20\xc3\xb8\x15\x00\x00"
+        "\x00\x44\x0f\x22\xc0";
+    static const char read[] = "\x44\x0f\x20\xc3"; /* mov rbx, cr8 */
+    uc_engine *uc;
+    uint64_t rbx = 0, rip = 0, cr8 = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    vector = test_x86_long_run(uc, 0x300000 + sizeof(code) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_CR8, &cr8));
+    TEST_CHECK(vector == 13 && rbx == 5 && rip == 0x300012 && cr8 == 5);
+    TEST_MSG("vector %d rbx %llx rip %llx cr8 %llx", vector,
+             (unsigned long long)rbx, (unsigned long long)rip,
+             (unsigned long long)cr8);
+    OK(uc_close(uc));
+
+    test_x86_long_open(&uc, read, sizeof(read) - 1);
+    cr8 = 0x10;
+    uc_assert_err(UC_ERR_ARG, uc_reg_write(uc, UC_X86_REG_CR8, &cr8));
+    cr8 = 9;
+    OK(uc_reg_write(uc, UC_X86_REG_CR8, &cr8));
+    TEST_CHECK(test_x86_long_run(uc, 0x300000 + sizeof(read) - 1) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
+    TEST_CHECK(rbx == 9);
+    TEST_MSG("api: rbx %llx", (unsigned long long)rbx);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21274,6 +21313,7 @@ TEST_LIST = {
     {"test_x86_64_sysexit", test_x86_64_sysexit},
     {"test_x86_64_segment_base_canonical",
      test_x86_64_segment_base_canonical},
+    {"test_x86_64_cr8", test_x86_64_cr8},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
