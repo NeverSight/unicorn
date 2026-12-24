@@ -27,7 +27,8 @@
    an address register; BKPT; the exception for operands an instruction
    does not take; the operands each 680x0 instruction takes; the 68010 and
    68020 instructions the 68000 lacks; CHK2 and CMP2 of words and long
-   words; PACK and UNPK; FDBcc and FTRAPcc; FPIAR keeps what FMOVE writes. */
+   words; PACK and UNPK; FDBcc and FTRAPcc; FPIAR keeps what FMOVE writes;
+   the memory order of FMOVEM's control registers. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -5289,6 +5290,13 @@ static void gen_op_fmove_fcr(CPUM68KState *env, DisasContext *s,
         break;
     }
 
+    /* to memory, no (An)+ and nothing PC-relative; from memory, no -(An) */
+    if (is_write ? mode == 3 || (mode == 7 && (REG(insn, 0) == 2 ||
+                                               REG(insn, 0) == 3))
+                 : mode == 4) {
+        gen_invalid_operand(s);
+        return;
+    }
     tmp = gen_lea(env, s, insn, OS_LONG);
     if (IS_NULL_QREG(tmp)) {
         gen_invalid_operand(s);
@@ -5307,25 +5315,34 @@ static void gen_op_fmove_fcr(CPUM68KState *env, DisasContext *s,
      *
      */
 
+    /*
+     * The listed registers are in memory in the order FPCR, FPSR, FPIAR
+     * from the lowest address, as the programmer's reference manual gives
+     * them; -(An) stores them from the last, at the highest address.
+     */
     if (is_write && mode == 4) {
-        for (i = 2; i >= 0; i--, mask >>= 1) {
-            if (mask & 1) {
-                gen_qemu_store_fcr(s, addr, 1 << i);
-                if (mask != 1) {
+        for (i = 0; i < 3; i++) {
+            int reg = 1 << i; /* FPIAR, then FPSR, then FPCR */
+
+            if (mask & reg) {
+                gen_qemu_store_fcr(s, addr, reg);
+                if (mask & ~((reg << 1) - 1)) {
                     tcg_gen_subi_i32(tcg_ctx, addr, addr, opsize_bytes(OS_LONG));
                 }
             }
-       }
-       tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), addr);
+        }
+        tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), addr);
     } else {
-        for (i = 0; i < 3; i++, mask >>= 1) {
-            if (mask & 1) {
+        for (i = 2; i >= 0; i--) {
+            int reg = 1 << i; /* FPCR, then FPSR, then FPIAR */
+
+            if (mask & reg) {
                 if (is_write) {
-                    gen_qemu_store_fcr(s, addr, 1 << i);
+                    gen_qemu_store_fcr(s, addr, reg);
                 } else {
-                    gen_qemu_load_fcr(s, addr, 1 << i);
+                    gen_qemu_load_fcr(s, addr, reg);
                 }
-                if (mask != 1 || mode == 3) {
+                if ((mask & (reg - 1)) || mode == 3) {
                     tcg_gen_addi_i32(tcg_ctx, addr, addr, opsize_bytes(OS_LONG));
                 }
             }

@@ -30,6 +30,12 @@ static fp80 get_fp(uc_engine *uc, int reg)
     return v;
 }
 
+static void record_intno(uc_engine *uc, uint32_t intno, void *user_data)
+{
+    *(int *)user_data = (int)intno;
+    OK(uc_emu_stop(uc));
+}
+
 static uc_engine *open_with(const uint16_t *words, size_t n)
 {
     uc_engine *uc;
@@ -222,7 +228,88 @@ static void test_m68k_fp_encodings(void)
     TEST_MSG("fsincos: %04x:%016llx", r.exponent, (unsigned long long)r.mantissa);
 }
 
+/* Runs one FMOVEM of control registers with A0 at data + 0x10 and returns
+ * the interrupt raised, or -1; mem gets the 16 bytes from data. */
+static int fmovem_ctl(uint16_t op, uint16_t ext, const uint32_t *in,
+                      uint32_t *regs, uint32_t *a0, uint32_t *mem)
+{
+    static const uint64_t data = 0x20000;
+    uint16_t words[2] = {op, ext};
+    uc_engine *uc = open_with(words, 2);
+    uc_hook hook;
+    uint32_t sr = 0, addr = (uint32_t)data + 0x10;
+    uint8_t buf[0x20];
+    int intno = -1;
+
+    OK(uc_mem_map(uc, data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+    for (int i = 0; i < 8; i++) {
+        uint32_t v = in[i];
+        uint8_t be[4] = {v >> 24, v >> 16, v >> 8, v};
+        memcpy(buf + 4 * i, be, 4);
+    }
+    OK(uc_mem_write(uc, data, buf, sizeof(buf)));
+    OK(uc_reg_write(uc, UC_M68K_REG_SR, &sr));
+    OK(uc_reg_write(uc, UC_M68K_REG_A0, &addr));
+    OK(uc_reg_write(uc, UC_M68K_REG_FPCR, &regs[0]));
+    OK(uc_reg_write(uc, UC_M68K_REG_FPSR, &regs[1]));
+    OK(uc_reg_write(uc, UC_M68K_REG_FPIAR, &regs[2]));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, record_intno, &intno, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 1));
+    OK(uc_reg_read(uc, UC_M68K_REG_FPCR, &regs[0]));
+    OK(uc_reg_read(uc, UC_M68K_REG_FPSR, &regs[1]));
+    OK(uc_reg_read(uc, UC_M68K_REG_FPIAR, &regs[2]));
+    OK(uc_reg_read(uc, UC_M68K_REG_A0, a0));
+    OK(uc_mem_read(uc, data, buf, sizeof(buf)));
+    for (int i = 0; i < 8; i++) {
+        mem[i] = (uint32_t)buf[4 * i] << 24 | buf[4 * i + 1] << 16 |
+                 buf[4 * i + 2] << 8 | buf[4 * i + 3];
+    }
+    OK(uc_close(uc));
+    return intno;
+}
+
+/* FMOVEM of FPCR, FPSR and FPIAR put them in memory in the reverse of the
+ * order the manual gives, FPCR at the lowest address, and with -(An) a
+ * single FPCR or FPIAR stored the other one. */
+static void test_m68k_fmovem_control_order(void)
+{
+    const uint32_t in[8] = {0x10, 0x0f000008, 0x1234, 0x30, 0x20, 0x0a000000,
+                            0x5678, 0x04000000};
+    uint32_t regs[3], mem[8], a0;
+
+    /* fmovem.l (%a0), %fpcr/%fpsr: A0 is at in[4] */
+    regs[0] = regs[1] = regs[2] = 0;
+    TEST_CHECK(fmovem_ctl(0xf210, 0x9800, in, regs, &a0, mem) == -1);
+    TEST_CHECK(regs[0] == 0x20 && regs[1] == 0x0a000000);
+    TEST_MSG("fpcr %x fpsr %x", regs[0], regs[1]);
+    /* fmovem.l %fpcr/%fpsr/%fpiar, (%a0) */
+    regs[0] = 0x10, regs[1] = 0x02000000, regs[2] = 0xabcd;
+    TEST_CHECK(fmovem_ctl(0xf210, 0xbc00, in, regs, &a0, mem) == -1);
+    TEST_CHECK(mem[4] == 0x10 && mem[5] == 0x02000000 && mem[6] == 0xabcd);
+    TEST_MSG("%x %x %x", mem[4], mem[5], mem[6]);
+    /* fmovem.l %fpcr/%fpsr/%fpiar, -(%a0) */
+    TEST_CHECK(fmovem_ctl(0xf220, 0xbc00, in, regs, &a0, mem) == -1);
+    TEST_CHECK(mem[1] == 0x10 && mem[2] == 0x02000000 && mem[3] == 0xabcd);
+    TEST_CHECK(a0 == 0x20004);
+    TEST_MSG("%x %x %x a0 %x", mem[1], mem[2], mem[3], a0);
+    /* fmovem.l %fpiar, -(%a0) and fmovem.l %fpcr, -(%a0) */
+    TEST_CHECK(fmovem_ctl(0xf220, 0xa400, in, regs, &a0, mem) == -1);
+    TEST_CHECK(mem[3] == 0xabcd && a0 == 0x2000c);
+    TEST_CHECK(fmovem_ctl(0xf220, 0xb000, in, regs, &a0, mem) == -1);
+    TEST_CHECK(mem[3] == 0x10 && a0 == 0x2000c);
+    /* fmovem.l (%a0)+, %fpcr/%fpiar */
+    regs[0] = regs[1] = regs[2] = 0;
+    TEST_CHECK(fmovem_ctl(0xf218, 0x9400, in, regs, &a0, mem) == -1);
+    TEST_CHECK(regs[0] == 0x20 && regs[2] == 0x0a000000 && a0 == 0x20018);
+    TEST_MSG("fpcr %x fpiar %x a0 %x", regs[0], regs[2], a0);
+    /* invalid: a store through (%a0)+ or PC-relative, a load from -(%a0) */
+    TEST_CHECK(fmovem_ctl(0xf218, 0xb000, in, regs, &a0, mem) == 11);
+    TEST_CHECK(fmovem_ctl(0xf23a, 0xb000, in, regs, &a0, mem) == 11);
+    TEST_CHECK(fmovem_ctl(0xf220, 0x9000, in, regs, &a0, mem) == 11);
+}
+
 TEST_LIST = {{"test_m68k_fp_data_registers", test_m68k_fp_data_registers},
+             {"test_m68k_fmovem_control_order", test_m68k_fmovem_control_order},
              {"test_m68k_fp_encodings", test_m68k_fp_encodings},
              {"test_m68k_fpcr", test_m68k_fpcr},
              {"test_m68k_fpsr", test_m68k_fpsr},
