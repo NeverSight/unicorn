@@ -4,6 +4,8 @@
  *  Copyright (c) 2003 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-22: counted x86 execution and
  * MSR instruction hooks.
+ * Modified by NeverD contributors, 2026-12-23: MSR accesses for the register
+ * API, which report a fault instead of raising it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -413,9 +415,9 @@ static bool x86_msr_hooked(CPUX86State *env, uint32_t insn, uintptr_t retaddr)
     return skip != 0;
 }
 
-/* The callers check the SVM intercept first. */
-static void x86_msr_write(CPUX86State *env, uint32_t index, uint64_t val,
-                          uintptr_t retaddr)
+/* The callers check the SVM intercept first. False for a write that
+ * faults, which changes nothing. */
+static bool x86_msr_write_ok(CPUX86State *env, uint32_t index, uint64_t val)
 {
     switch (index) {
     case MSR_IA32_SYSENTER_CS:
@@ -544,7 +546,7 @@ static void x86_msr_write(CPUX86State *env, uint32_t index, uint64_t val,
     case MSR_IA32_PASID:
         if (!(env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_ENQCMD) ||
             (val & ~UINT64_C(0x800fffff))) {
-            raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+            return false;
         }
         env->msr_ia32_pasid = val;
         break;
@@ -565,6 +567,15 @@ static void x86_msr_write(CPUX86State *env, uint32_t index, uint64_t val,
             }
             break;
         }
+        return false;
+    }
+    return true;
+}
+
+static void x86_msr_write(CPUX86State *env, uint32_t index, uint64_t val,
+                          uintptr_t retaddr)
+{
+    if (!x86_msr_write_ok(env, index, val)) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
     }
 }
@@ -582,9 +593,9 @@ void helper_wrmsr(CPUX86State *env)
     x86_msr_write(env, (uint32_t)env->regs[R_ECX], val, GETPC());
 }
 
-/* The callers check the SVM intercept first. */
-static uint64_t x86_msr_read(CPUX86State *env, uint32_t index,
-                             uintptr_t retaddr)
+/* The callers check the SVM intercept first. False for a read that
+ * faults. */
+static bool x86_msr_read_ok(CPUX86State *env, uint32_t index, uint64_t *out)
 {
     X86CPU *x86_cpu = env_archcpu(env);
     uint64_t val;
@@ -713,7 +724,7 @@ static uint64_t x86_msr_read(CPUX86State *env, uint32_t index,
         break;
     case MSR_IA32_PASID:
         if (!(env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_ENQCMD)) {
-            raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+            return false;
         }
         val = env->msr_ia32_pasid;
         break;
@@ -731,9 +742,34 @@ static uint64_t x86_msr_read(CPUX86State *env, uint32_t index,
             val = env->mce_banks[offset];
             break;
         }
+        return false;
+    }
+    *out = val;
+    return true;
+}
+
+static uint64_t x86_msr_read(CPUX86State *env, uint32_t index,
+                             uintptr_t retaddr)
+{
+    uint64_t val;
+
+    if (!x86_msr_read_ok(env, index, &val)) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
     }
     return val;
+}
+
+/* The register API runs outside an instruction, where nothing can be raised
+ * and no instruction hook runs: an MSR that RDMSR or WRMSR faults on is an
+ * error there. */
+bool x86_api_msr_read(CPUX86State *env, uint32_t index, uint64_t *val)
+{
+    return x86_msr_read_ok(env, index, val);
+}
+
+bool x86_api_msr_write(CPUX86State *env, uint32_t index, uint64_t val)
+{
+    return x86_msr_write_ok(env, index, val);
 }
 
 void helper_rdmsr(CPUX86State *env)

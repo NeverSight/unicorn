@@ -1,5 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-19: callback, MMU step and reset coverage. */
-/* Modified by NeverD contributors, 2026-12-23: 16-bit exits with a high CS. */
+/* Modified by NeverD contributors, 2026-12-23: 16-bit exits with a high CS;
+   MSR register access for unknown MSRs. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -11946,6 +11947,63 @@ static void test_x86_16_exit_high_cs(void)
     }
 }
 
+static int test_x86_msr_api_hook_calls;
+
+static int test_x86_msr_api_hook(uc_engine *uc, void *user_data)
+{
+    test_x86_msr_api_hook_calls++;
+    return 0;
+}
+
+static void test_x86_msr_api_interrupt(uc_engine *uc, uint32_t intno,
+                                       void *user_data)
+{
+    *(uint32_t *)user_data = intno;
+    OK(uc_emu_stop(uc));
+}
+
+/* RDMSR and WRMSR raise #GP for an MSR they do not know. The register API
+ * called them outside a run, where the raise jumped through no saved
+ * context and crashed; it also ran their instruction hooks. */
+static void test_x86_msr_api_unknown(void)
+{
+    static const uint8_t code[] = {0x0f, 0x32}; /* rdmsr */
+    uc_engine *uc;
+    uc_hook rd, wr, intr;
+    uc_x86_msr unknown = {.rid = 0x12345678, .value = 1};
+    uc_x86_msr fs = {.rid = 0xc0000100, .value = 0x7fff12345000};
+    uint64_t rcx = unknown.rid, rax = 0;
+    uint32_t intno = 0;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_64, (const char *)code,
+                    sizeof(code));
+    OK(uc_hook_add(uc, &rd, UC_HOOK_INSN, test_x86_msr_api_hook, NULL, 1, 0,
+                   UC_X86_INS_RDMSR));
+    OK(uc_hook_add(uc, &wr, UC_HOOK_INSN, test_x86_msr_api_hook, NULL, 1, 0,
+                   UC_X86_INS_WRMSR));
+    test_x86_msr_api_hook_calls = 0;
+    uc_assert_err(UC_ERR_ARG, uc_reg_write(uc, UC_X86_REG_MSR, &unknown));
+    uc_assert_err(UC_ERR_ARG, uc_reg_read(uc, UC_X86_REG_MSR, &unknown));
+    OK(uc_reg_write(uc, UC_X86_REG_MSR, &fs));
+    fs.value = 0;
+    OK(uc_reg_read(uc, UC_X86_REG_MSR, &fs));
+    TEST_CHECK(fs.value == 0x7fff12345000);
+    TEST_CHECK(test_x86_msr_api_hook_calls == 0);
+    TEST_MSG("hook calls %d", test_x86_msr_api_hook_calls);
+    OK(uc_hook_del(uc, rd));
+    OK(uc_hook_del(uc, wr));
+
+    /* the instruction still faults */
+    OK(uc_hook_add(uc, &intr, UC_HOOK_INTR, test_x86_msr_api_interrupt,
+                   &intno, 1, 0));
+    OK(uc_reg_write(uc, UC_X86_REG_RCX, &rcx));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
+    TEST_CHECK(intno == 13);
+    TEST_MSG("interrupt %u", intno);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -19559,6 +19617,7 @@ TEST_LIST = {
     {"test_x86_lazy_mapping", test_x86_lazy_mapping},
     {"test_x86_16_incorrect_ip", test_x86_16_incorrect_ip},
     {"test_x86_16_exit_high_cs", test_x86_16_exit_high_cs},
+    {"test_x86_msr_api_unknown", test_x86_msr_api_unknown},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

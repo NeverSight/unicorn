@@ -1,6 +1,7 @@
 /* Unicorn Emulator Engine */
 /* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
-/* Modified by NeverD contributors, 2026-12-23: the 16-bit PC from the CS base. */
+/* Modified by NeverD contributors, 2026-12-23: the 16-bit PC from the CS base;
+   MSR accesses that fault are an invalid argument. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -25,8 +26,8 @@ static void load_seg_16_helper(CPUX86State *env, int seg, uint32_t selector)
                            X86_NON_CS_FLAGS);
 }
 
-extern void helper_wrmsr(CPUX86State *env);
-extern void helper_rdmsr(CPUX86State *env);
+extern bool x86_api_msr_read(CPUX86State *env, uint32_t index, uint64_t *val);
+extern bool x86_api_msr_write(CPUX86State *env, uint32_t index, uint64_t val);
 
 static void x86_set_pc(struct uc_struct *uc, uint64_t address)
 {
@@ -221,45 +222,24 @@ static void reg_reset(struct uc_struct *uc)
     }
 }
 
-static int x86_msr_read(CPUX86State *env, uc_x86_msr *msr)
+/* RDMSR and WRMSR raise #GP for an MSR they do not know, which outside a run
+ * jumped through no saved context and crashed: the register API reports such
+ * an MSR as an invalid argument, not as a deprecated register, and runs no
+ * instruction hook. False for such an MSR. */
+static bool x86_msr_read(CPUX86State *env, uc_x86_msr *msr)
 {
-    uint64_t ecx = env->regs[R_ECX];
-    uint64_t eax = env->regs[R_EAX];
-    uint64_t edx = env->regs[R_EDX];
+    uint64_t value;
 
-    env->regs[R_ECX] = msr->rid;
-    helper_rdmsr(env);
-
-    msr->value = ((uint32_t)env->regs[R_EAX]) |
-                 ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
-
-    env->regs[R_EAX] = eax;
-    env->regs[R_ECX] = ecx;
-    env->regs[R_EDX] = edx;
-
-    /* The implementation doesn't throw exception or return an error if there is
-     * one, so we will return 0.  */
-    return 0;
+    if (!x86_api_msr_read(env, msr->rid, &value)) {
+        return false;
+    }
+    msr->value = value;
+    return true;
 }
 
-static int x86_msr_write(CPUX86State *env, uc_x86_msr *msr)
+static bool x86_msr_write(CPUX86State *env, uc_x86_msr *msr)
 {
-    uint64_t ecx = env->regs[R_ECX];
-    uint64_t eax = env->regs[R_EAX];
-    uint64_t edx = env->regs[R_EDX];
-
-    env->regs[R_ECX] = msr->rid;
-    env->regs[R_EAX] = (unsigned int)msr->value;
-    env->regs[R_EDX] = (unsigned int)(msr->value >> 32);
-    helper_wrmsr(env);
-
-    env->regs[R_ECX] = ecx;
-    env->regs[R_EAX] = eax;
-    env->regs[R_EDX] = edx;
-
-    /* The implementation doesn't throw exception or return an error if there is
-     * one, so we will return 0.  */
-    return 0;
+    return x86_api_msr_write(env, msr->rid, msr->value);
 }
 
 static bool x86_tilecfg_is_init_state(const uint8_t tilecfg[64])
@@ -658,7 +638,9 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            x86_msr_read(env, (uc_x86_msr *)value);
+            if (!x86_msr_read(env, (uc_x86_msr *)value)) {
+                return UC_ERR_ARG;
+            }
             break;
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
@@ -770,7 +752,9 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            x86_msr_read(env, (uc_x86_msr *)value);
+            if (!x86_msr_read(env, (uc_x86_msr *)value)) {
+                return UC_ERR_ARG;
+            }
             break;
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
@@ -1201,7 +1185,9 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            x86_msr_write(env, (uc_x86_msr *)value);
+            if (!x86_msr_write(env, (uc_x86_msr *)value)) {
+                return UC_ERR_ARG;
+            }
             break;
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
@@ -1356,7 +1342,9 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            x86_msr_write(env, (uc_x86_msr *)value);
+            if (!x86_msr_write(env, (uc_x86_msr *)value)) {
+                return UC_ERR_ARG;
+            }
             break;
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
