@@ -13383,6 +13383,33 @@ static void test_x86_64_iret_null_stack_selector(void)
     }
 }
 
+/* A return to an outer level makes a data segment register null when the
+ * new level may not use the segment, and the register keeps its base:
+ * 64-bit code goes on addressing through FS and GS with it. The base was
+ * cleared. */
+static void test_x86_64_return_keeps_segment_base(void)
+{
+    /* mov ax, 0x10; mov fs, ax; mov rax, 0x12345000; wrfsbase rax;
+     * push 0x23; push rsp; pushfq; push 0x2b; lea rax, [rip + 3]; push rax;
+     * iretq; nop */
+    static const char code[] =
+        "\x66\xb8\x10\x00\x8e\xe0\x48\xb8\x00\x50\x34\x12\x00\x00\x00\x00\xf3"
+        "\x48\x0f\xae\xd0\x6a\x23\x54\x9c\x6a\x2b\x48\x8d\x05\x03\x00\x00\x00"
+        "\x50\x48\xcf\x90";
+    uc_engine *uc;
+    uint64_t base = 0;
+    uint16_t fs = 0xffff, cs = 0;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    TEST_CHECK(test_x86_long_run(uc, 0x300000 + sizeof(code) - 2) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_FS, &fs));
+    OK(uc_reg_read(uc, UC_X86_REG_FS_BASE, &base));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(cs == 0x2b && fs == 0 && base == 0x12345000);
+    TEST_MSG("cs %04x fs %04x base %llx", cs, fs, (unsigned long long)base);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21037,6 +21064,8 @@ TEST_LIST = {
     {"test_x86_64_code_with_l_and_d", test_x86_64_code_with_l_and_d},
     {"test_x86_64_iret_null_stack_selector",
      test_x86_64_iret_null_stack_selector},
+    {"test_x86_64_return_keeps_segment_base",
+     test_x86_64_return_keeps_segment_base},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

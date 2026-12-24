@@ -12,7 +12,7 @@
  *  Long mode: far transfers keep their frame at RSP in 64-bit code, give
  *  32-bit code a 32-bit stack pointer, take canonical or 32-bit targets and
  *  refuse a code segment with L and D; returns take a null stack selector for
- *  64-bit code alone.
+ *  64-bit code alone and keep the base of a segment they make null.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2261,7 +2261,12 @@ static inline void validate_seg(CPUX86State *env, int seg_reg, int cpl)
     if (!(e2 & DESC_CS_MASK) || !(e2 & DESC_C_MASK)) {
         /* data or non conforming code segment */
         if (dpl < cpl) {
-            cpu_x86_load_seg_cache(env, seg_reg, 0, 0, 0, 0);
+            /* The selector goes and the segment is unusable; the base
+             * stays, and 64-bit code still addresses through FS and GS
+             * with it. */
+            cpu_x86_load_seg_cache(env, seg_reg, 0, env->segs[seg_reg].base,
+                                   env->segs[seg_reg].limit,
+                                   env->segs[seg_reg].flags & ~DESC_P_MASK);
         }
     }
 }
