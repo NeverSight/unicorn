@@ -6,6 +6,8 @@
  * Modified by NeverD contributors, 2026-12-24: segment pushes with a 32-bit
  * operand size write two bytes on Intel models; the integer extensions at
  * 0F 38 and 0F 3A F0-FF run whatever CR0.TS, CR0.EM and CR4.OSFXSR say.
+ * A far return outside protected mode pops CS where the stack pointer
+ * wraps.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -21209,15 +21211,20 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_helper_lret_protected(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, dflag - 1),
                                       tcg_const_i32(tcg_ctx, val));
         } else {
+            TCGv offset = tcg_temp_new(tcg_ctx);
+
             gen_stack_A0(s);
             /* pop offset */
+            gen_op_ld_v(s, dflag | MO_STACK, offset, s->A0);
+            /* pop selector: a stack access of its own, which wraps with
+             * the stack pointer where the offset ends the segment */
+            tcg_gen_addi_tl(tcg_ctx, s->A0, tcg_ctx->cpu_regs[R_ESP],
+                            1 << dflag);
+            gen_lea_v_seg(s, mo_stacksize(s), s->A0, R_SS, -1);
             gen_op_ld_v(s, dflag | MO_STACK, s->T0, s->A0);
-            /* NOTE: keeping EIP updated is not a problem in case of
-               exception */
-            gen_op_jmp_v(tcg_ctx, s->T0);
-            /* pop selector */
-            gen_add_A0_im(s, 1 << dflag);
-            gen_op_ld_v(s, dflag | MO_STACK, s->T0, s->A0);
+            /* Both are read: a fault on either leaves EIP and CS alone. */
+            gen_op_jmp_v(tcg_ctx, offset);
+            tcg_temp_free(tcg_ctx, offset);
             gen_op_movl_seg_T0_vm(s, R_CS);
             /* add stack offset */
             gen_stack_update(s, val + (2 << dflag));

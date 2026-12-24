@@ -4,7 +4,7 @@
    access in a context; the XSAVE components in use in a context. */
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
    code, memory or block callback, and after a run started from one;
-   segment selector pushes; real-mode MOVBE. */
+   segment selector pushes; real-mode MOVBE and far returns. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12494,6 +12494,28 @@ static void test_x86_integer_extensions_need_no_sse(void)
     }
 }
 
+/* A far return pops its offset and its selector as two stack accesses:
+ * with the offset in the stack segment's last word, the selector comes
+ * from the segment's first word, not from past its end. */
+static void test_x86_real_mode_far_return_wraps(void)
+{
+    /* push 0x0080; push 0x0807; retf; nop: 0080:0807 is the nop */
+    static const char code[] = "\x68\x80\x00\x68\x07\x08\xcb\x90";
+    uc_engine *uc;
+    uint32_t esp = 2;
+    uint16_t cs = 0, past = 0x9999;
+
+    test_x86_real_mode_open(&uc, code, sizeof(code) - 1);
+    OK(uc_mem_write(uc, 0x10000, &past, sizeof(past)));
+    OK(uc_reg_write(uc, UC_X86_REG_ESP, &esp));
+    OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_ESP, &esp));
+    TEST_CHECK(cs == 0x80 && (esp & 0xffff) == 2);
+    TEST_MSG("cs %04x sp %04x", cs, esp & 0xffff);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20120,6 +20142,8 @@ TEST_LIST = {
     {"test_x86_push_segment_selector", test_x86_push_segment_selector},
     {"test_x86_integer_extensions_need_no_sse",
      test_x86_integer_extensions_need_no_sse},
+    {"test_x86_real_mode_far_return_wraps",
+     test_x86_real_mode_far_return_wraps},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
