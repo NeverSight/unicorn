@@ -2,6 +2,8 @@
  *  x86 exception helpers
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-24: a near CALL to a
+ *  non-canonical target tries its stack slot first.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -51,6 +53,34 @@ void helper_check_branch_target(CPUX86State *env)
 
     if (sext != 0 && sext != -1 && !uc_addr_is_exit(env->uc, env->eip)) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+}
+
+/* The same check for a near CALL in 64-bit code, target in EIP. A processor
+ * finds out first whether it can push the return address: a stack pointer
+ * outside the canonical form raises #SS(0), and a slot that cannot be
+ * written a page fault, before the #GP(0) of the target. Nothing is
+ * written. */
+void helper_check_call_target(CPUX86State *env)
+{
+    bool la57 = env->cr[4] & CR4_LA57_MASK;
+    int64_t sext = la57 ? (int64_t)env->eip >> 56 : (int64_t)env->eip >> 47;
+
+    if (sext != 0 && sext != -1 && !uc_addr_is_exit(env->uc, env->eip)) {
+        const uintptr_t ra = GETPC();
+        const int mmu_idx = cpu_mmu_index(env, false);
+        target_ulong slot = env->regs[R_ESP] - 8;
+        target_ulong first = MIN((target_ulong)8, -(slot | TARGET_PAGE_MASK));
+
+        if (!x86_canonical_value(env, slot) ||
+            !x86_canonical_value(env, slot + 7)) {
+            raise_exception_err_ra(env, EXCP0C_STACK, 0, ra);
+        }
+        probe_write(env, slot, first, mmu_idx, ra);
+        if (first < 8) {
+            probe_write(env, slot + first, 8 - first, mmu_idx, ra);
+        }
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, ra);
     }
 }
 

@@ -14103,6 +14103,47 @@ static void test_x86_64_iret_stack_reads_new_ac(void)
     }
 }
 
+/* A near CALL to an address outside the canonical form raises #GP and
+ * writes nothing. A processor finds out first whether it could push: a
+ * stack slot that cannot be written raises its page fault, and a stack
+ * pointer outside the canonical form #SS, before that #GP. The engine
+ * raised #GP for all of them. */
+static void test_x86_64_call_target_and_stack_faults(void)
+{
+    static const struct {
+        const char *code; /* mov rsp, imm64; mov rbx, 0x800000000000; call rbx */
+        int vector;
+    } cases[3] = {
+        /* the stack in a page that can be written */
+        {"\x48\xbc\x00\x08\x20\x00\x00\x00\x00\x00"
+         "\x48\xbb\x00\x00\x00\x00\x00\x80\x00\x00\xff\xd3", 13},
+        /* in a page that is not there */
+        {"\x48\xbc\x00\x11\x20\x00\x00\x00\x00\x00"
+         "\x48\xbb\x00\x00\x00\x00\x00\x80\x00\x00\xff\xd3", 14},
+        /* at an address outside the canonical form */
+        {"\x48\xbc\x00\x10\x00\x00\x00\x80\x00\x00"
+         "\x48\xbb\x00\x00\x00\x00\x00\x80\x00\x00\xff\xd3", 12},
+    };
+
+    for (int i = 0; i < 3; i++) {
+        uint64_t rip = 0, slot = 0x1122334455667788ull;
+        uc_engine *uc;
+        int vector;
+
+        test_x86_long_open(&uc, cases[i].code, 22);
+        OK(uc_mem_write(uc, 0x2007f8, &slot, 8));
+        test_x86_long_paging(uc, 0x63, 0);
+        vector = test_x86_long_run(uc, 0x300040);
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        OK(uc_mem_read(uc, 0x2007f8, &slot, 8));
+        TEST_CHECK(vector == cases[i].vector && rip == 0x300014 &&
+                   slot == 0x1122334455667788ull);
+        TEST_MSG("case %d: vector %d rip %llx slot %llx", i, vector,
+                 (unsigned long long)rip, (unsigned long long)slot);
+        OK(uc_close(uc));
+    }
+}
+
 typedef struct {
     int calls;
     uc_err err;
@@ -21966,6 +22007,8 @@ TEST_LIST = {
     {"test_x86_64_far_return_frame_order", test_x86_64_far_return_frame_order},
     {"test_x86_64_iret_stack_reads_new_ac",
      test_x86_64_iret_stack_reads_new_ac},
+    {"test_x86_64_call_target_and_stack_faults",
+     test_x86_64_call_target_and_stack_faults},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},

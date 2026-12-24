@@ -1,6 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-19: x86 budget and exit checks. */
 /* Modified by NeverD contributors, 2026-12-24: BOUND takes the address of each bound. */
 /* Modified by NeverD contributors, 2026-12-24: a check for the base WRFSBASE and WRGSBASE write. */
+/* Modified by NeverD contributors, 2026-12-24: the check of a near CALL's target. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
@@ -104,6 +105,7 @@ DEF_HELPER_1(reset_rf, void, env)
 DEF_HELPER_3(raise_interrupt, void, env, int, int)
 DEF_HELPER_2(raise_exception, void, env, int)
 DEF_HELPER_1(check_branch_target, void, env)
+DEF_HELPER_1(check_call_target, void, env)
 DEF_HELPER_1(check_branch_limit, void, env)
 DEF_HELPER_3(check_data_limit, void, env, tl, i32)
 DEF_HELPER_1(code_segment_write, noreturn, env)
