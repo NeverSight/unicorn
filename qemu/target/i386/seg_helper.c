@@ -9,8 +9,8 @@
  *  against the limit, fault on a missing stack segment and keep the
  *  caller's level in conforming code; a task register without a TSS is a
  *  fault, not an abort.
- *  Long mode: far transfers keep their frame at RSP in 64-bit code and give
- *  32-bit code a 32-bit stack pointer.
+ *  Long mode: far transfers keep their frame at RSP in 64-bit code, give
+ *  32-bit code a 32-bit stack pointer and take canonical or 32-bit targets.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1650,6 +1650,22 @@ static void mark_segment_accessed(CPUX86State *env, int selector, uint32_t *e2,
     }
 }
 
+/* The target of a far transfer in long mode: an offset into 64-bit code
+ * has to be canonical, and one into any other code is 32 bits of it.
+ * False for an offset that is refused. */
+static bool long_mode_target(CPUX86State *env, uint32_t e2, target_ulong *eip)
+{
+#ifdef TARGET_X86_64
+    if (env->hflags & HF_LMA_MASK) {
+        if (e2 & DESC_L_MASK) {
+            return x86_canonical_value(env, *eip);
+        }
+        *eip = (uint32_t)*eip;
+    }
+#endif
+    return true;
+}
+
 /* A far transfer out of 64-bit code into 32-bit code leaves a 32-bit stack
  * pointer: the upper half of RSP is clear afterwards, whether or not the
  * transfer used the stack. was_64 is the code the transfer started in. */
@@ -1702,8 +1718,9 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         }
         mark_segment_accessed(env, new_cs, &e2, GETPC());
         limit = get_seg_limit(e1, e2);
-        if (new_eip > limit &&
-            (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
+        if (!long_mode_target(env, e2, &new_eip) ||
+            (new_eip > limit &&
+             (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK)))) {
             raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
         }
         cpu_x86_load_seg_cache(env, R_CS, (new_cs & 0xfffc) | cpl,
@@ -1792,8 +1809,9 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             }
             mark_segment_accessed(env, gate_cs, &e2, GETPC());
             limit = get_seg_limit(e1, e2);
-            if (new_eip > limit &&
-                (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
+            if (!long_mode_target(env, e2, &new_eip) ||
+                (new_eip > limit &&
+                 (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK)))) {
                 raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
             }
             cpu_x86_load_seg_cache(env, R_CS, (gate_cs & 0xfffc) | cpl,
@@ -1887,6 +1905,10 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             rsp = env->regs[R_ESP];
             PUSHQ_RA(rsp, env->segs[R_CS].selector, GETPC());
             PUSHQ_RA(rsp, next_eip, GETPC());
+            if (!long_mode_target(env, e2, &new_eip) ||
+                (!(e2 & DESC_L_MASK) && new_eip > get_seg_limit(e1, e2))) {
+                raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+            }
             /* from this point, not restartable */
             env->regs[R_ESP] = rsp;
             cpu_x86_load_seg_cache(env, R_CS, (new_cs & 0xfffc) | cpl,
@@ -1916,8 +1938,9 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
 
             /* 64-bit code has no limit, as for the jump. */
             limit = get_seg_limit(e1, e2);
-            if (new_eip > limit &&
-                (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
+            if (!long_mode_target(env, e2, &new_eip) ||
+                (new_eip > limit &&
+                 (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK)))) {
                 raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
             }
             /* from this point, not restartable */
@@ -2126,8 +2149,9 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         /* The gate's offset has to lie in the segment it leads to. A
          * processor has written the return address when it finds out, as
          * for a call without a gate. */
-        if (offset > get_seg_limit(e1, e2) &&
-            (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
+        if (!long_mode_target(env, e2, &offset) ||
+            (offset > get_seg_limit(e1, e2) &&
+             (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK)))) {
             raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
         }
 
@@ -2314,8 +2338,9 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
     /* The return address has to lie in the segment it returns to. A
      * processor checks that last: after the stack segment of a return to
      * an outer level, which it has marked accessed by then. */
-    eip_outside = new_eip > get_seg_limit(e1, e2) &&
-                  (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK));
+    eip_outside = !long_mode_target(env, e2, &new_eip) ||
+                  (new_eip > get_seg_limit(e1, e2) &&
+                   (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK)));
 
     sp += addend;
     if (rpl == cpl && (!(env->hflags & HF_CS64_MASK) ||

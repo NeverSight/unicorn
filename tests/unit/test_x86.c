@@ -13291,6 +13291,45 @@ static void test_x86_64_far_transfer_stack_pointer(void)
     OK(uc_close(uc));
 }
 
+/* A far transfer in long mode refuses a target outside the canonical form
+ * when it leads into 64-bit code, at the transfer, and takes 32 bits of
+ * the offset when it leads into 32-bit code. Both went to the whole
+ * offset and faulted there, or not at all. */
+static void test_x86_64_far_transfer_target(void)
+{
+    /* push 0x10; push rsp; pushfq; push 0x08; mov rax, target; push rax;
+     * iretq */
+    static const char iret[] =
+        "\x6a\x10\x54\x9c\x6a\x08\x48\xb8\x30\x00\x30\x00\x00\x80\x00\x00\x50"
+        "\x48\xcf";
+    /* mov rax, 0x100300040; mov [0x300060], rax; mov word [0x300068], 0x30;
+     * jmp far [0x300060], m16:64 */
+    static const char jump[] =
+        "\x48\xb8\x40\x00\x30\x00\x01\x00\x00\x00\x48\x89\x04\x25\x60\x00\x30"
+        "\x00\x66\xc7\x04\x25\x68\x00\x30\x00\x30\x00\x48\xff\x2c\x25\x60\x00"
+        "\x30\x00";
+    uc_engine *uc;
+    uint64_t rip = 0;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, iret, sizeof(iret) - 1);
+    vector = test_x86_long_run(uc, 0x300030);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(vector == 13 && rip == 0x300011);
+    TEST_MSG("iret: vector %d rip %llx", vector, (unsigned long long)rip);
+    OK(uc_close(uc));
+
+    test_x86_long_open(&uc, jump, sizeof(jump) - 1);
+    vector = test_x86_long_run(uc, 0x300040);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x30 && rip == 0x300040);
+    TEST_MSG("jump: vector %d cs %04x rip %llx", vector, cs,
+             (unsigned long long)rip);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20941,6 +20980,7 @@ TEST_LIST = {
     {"test_x86_64_far_frame_at_rsp", test_x86_64_far_frame_at_rsp},
     {"test_x86_64_far_transfer_stack_pointer",
      test_x86_64_far_transfer_stack_pointer},
+    {"test_x86_64_far_transfer_target", test_x86_64_far_transfer_target},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

@@ -5,6 +5,8 @@
  * Modified by NeverD contributors, 2026-12-19: cache scalar steps and loop bounds outside CPU snapshots.
  * Modified by NeverD contributors, 2026-12-23: the XSAVE components in use are
  * part of the saved CPU state; a segment cache load for a context's state.
+ * Modified by NeverD contributors, 2026-12-24: one test for the canonical form
+ * of a system address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2821,6 +2823,17 @@ static inline int cpu_mmu_index(CPUX86State *env, bool ifetch)
     return (env->hflags & HF_CPL_MASK) == 3 ? MMU_USER_IDX :
         (!(env->hflags & HF_SMAP_MASK) || (env->eflags & AC_MASK))
         ? MMU_KNOSMAP_IDX : MMU_KSMAP_IDX;
+}
+
+/* Whether a value is an address in canonical form for the paging in use:
+ * what a segment base, a system table base or a far branch target has to
+ * be in long mode. */
+static inline bool x86_canonical_value(CPUX86State *env, uint64_t value)
+{
+    int shift = (env->cr[4] & CR4_LA57_MASK) ? 56 : 47;
+    int64_t sext = (int64_t)value >> shift;
+
+    return sext == 0 || sext == -1;
 }
 
 static inline int cpu_mmu_index_kernel(CPUX86State *env)
