@@ -13956,6 +13956,118 @@ static void test_x86_sti_then_ss_load_single_step(void)
     OK(uc_close(uc));
 }
 
+typedef struct {
+    int calls;
+    uc_err err;
+} test_x86_segment_write_result;
+
+static void test_x86_segment_write_hook(uc_engine *uc, uint64_t address,
+                                        uint32_t size, void *data)
+{
+    test_x86_segment_write_result *result = data;
+    uint16_t selector = 0x10;
+
+    if (result->calls++ == 0) {
+        result->err = uc_reg_write(uc, UC_X86_REG_DS, &selector);
+    }
+}
+
+/* A segment register write reads its descriptor through the guest's page
+ * tables and marks it accessed. A page fault there had no run to unwind to:
+ * the write jumped through a buffer that was not set, or, in a hook, through
+ * the buffer of the run around it. The write now reports the fault, and
+ * leaves the fault address register and the guest alone. */
+static void test_x86_segment_write_guest_fault(void)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0, 0, 0, 0,    0,    0,
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 08: code */
+        0xff, 0xff, 0, 0, 0, 0x92, 0xcf, 0, /* 10: data, not accessed yet */
+    };
+    /* 4 MiB pages: the first 4 MiB as they are, the same again read-only at
+     * 0x400000, and nothing at 0x800000 */
+    static const uint32_t directory[3] = {0x00000083, 0x00000081, 0};
+    static const char code[] = "\x40\x40"; /* inc eax; inc eax */
+    test_x86_segment_write_result result = {0, UC_ERR_OK};
+    uc_x86_mmr gdtr = {0, 0x800000, sizeof(gdt) - 1, 0};
+    uint32_t cr0 = 0x80010011, cr3 = 0x2000, cr4 = 0x10, cr2 = 0x12345678;
+    uint32_t eax = 0;
+    uint16_t selector = 0x10;
+    uint8_t type = 0;
+    uc_engine *uc;
+    uc_hook hook;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0, 0x400000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(uc, 0x2000, directory, sizeof(directory)));
+    OK(uc_mem_write(uc, 0x3000, code, sizeof(code) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+    OK(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
+    OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+    OK(uc_reg_write(uc, UC_X86_REG_CR2, &cr2));
+
+    /* the table in a page that is not present */
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    uc_assert_err(UC_ERR_EXCEPTION,
+                  uc_reg_write(uc, UC_X86_REG_DS, &selector));
+    /* the table readable, the accessed bit not writable */
+    gdtr.base = 0x401000;
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    uc_assert_err(UC_ERR_EXCEPTION,
+                  uc_reg_write(uc, UC_X86_REG_DS, &selector));
+    OK(uc_mem_read(uc, 0x1015, &type, 1));
+    cr2 = 0;
+    OK(uc_reg_read(uc, UC_X86_REG_CR2, &cr2));
+    TEST_CHECK(type == 0x92 && cr2 == 0x12345678);
+    TEST_MSG("type %02x cr2 %08x", type, cr2);
+
+    /* the same write in a hook: the run around it goes on */
+    gdtr.base = 0x800000;
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_x86_segment_write_hook,
+                   &result, 1, 0));
+    OK(uc_emu_start(uc, 0x3000, 0x3002, 0, 0));
+    OK(uc_hook_del(uc, hook));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_reg_read(uc, UC_X86_REG_CR2, &cr2));
+    TEST_CHECK(result.calls == 2 && result.err == UC_ERR_EXCEPTION &&
+               eax == 2 && cr2 == 0x12345678);
+    TEST_MSG("calls %d err %d eax %u cr2 %08x", result.calls, result.err, eax,
+             cr2);
+
+    /* and a table that can be read and written */
+    gdtr.base = 0x1000;
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_reg_write(uc, UC_X86_REG_DS, &selector));
+    OK(uc_mem_read(uc, 0x1015, &type, 1));
+    TEST_CHECK(type == 0x93);
+    TEST_MSG("type %02x", type);
+    OK(uc_close(uc));
+
+    /* Without paging, a table at an address nothing is mapped at: the
+     * write fails, and the engine's note of the unmapped read does not
+     * stop the run around the hook. */
+    result.calls = 0;
+    result.err = UC_ERR_OK;
+    eax = 0;
+    gdtr.base = 0x900000;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0, 0x400000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x3000, code, sizeof(code) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    uc_assert_err(UC_ERR_EXCEPTION,
+                  uc_reg_write(uc, UC_X86_REG_DS, &selector));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_x86_segment_write_hook,
+                   &result, 1, 0));
+    OK(uc_emu_start(uc, 0x3000, 0x3002, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(result.calls == 2 && result.err == UC_ERR_EXCEPTION &&
+               eax == 2);
+    TEST_MSG("calls %d err %d eax %u", result.calls, result.err, eax);
+    OK(uc_close(uc));
+}
+
 /* A 32-bit or 64-bit engine starts with flat segments. It started with
  * empty ones, and the load of any one segment register works the stack's
  * width out from them all: after a write of FS, DS or CS alone in a
@@ -21701,6 +21813,7 @@ TEST_LIST = {
     {"test_x86_64_sysret_stack_pointer", test_x86_64_sysret_stack_pointer},
     {"test_x86_segment_load_keeps_stack_width",
      test_x86_segment_load_keeps_stack_width},
+    {"test_x86_segment_write_guest_fault", test_x86_segment_write_guest_fault},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},

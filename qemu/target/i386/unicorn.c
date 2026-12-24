@@ -7,6 +7,7 @@
 /* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 /* Modified by NeverD contributors, 2026-12-24: CR8 is the task priority MOV CR8 keeps. */
 /* Modified by NeverD contributors, 2026-12-24: a 32-bit or 64-bit engine starts with flat segments. */
+/* Modified by NeverD contributors, 2026-12-24: a segment register write reports a guest fault. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -957,6 +958,82 @@ uc_err x86_read_reg(struct uc_struct *uc, unsigned regid, void *value)
     return x86_read_value(uc->cpu->env_ptr, uc->mode, regid, value, NULL);
 }
 
+/* A segment register write in protected mode reads the descriptor from
+ * guest memory and marks it accessed there. Either can fault through the
+ * guest's page tables, and a guest fault unwinds to the run that raised it.
+ * Outside a run there is none to unwind to, and inside a hook the run on the
+ * stack is not this write's to unwind. The load therefore gets a jump buffer
+ * of its own; a fault is reported by the write and leaves no exception, and
+ * no fault address, in the guest. Nor does it leave the engine's note of an
+ * access to unmapped memory, which would stop the run around a hook that
+ * made the write. QEMU_NOINLINE keeps the cost of sigsetjmp out of the
+ * callers. */
+static QEMU_NOINLINE uc_err x86_load_seg_guarded(CPUX86State *env, int seg,
+                                                 uint16_t selector)
+{
+    struct uc_struct *uc = env->uc;
+    CPUState *cs = env_cpu(env);
+    const target_ulong cr2 = env->cr[2];
+    const target_ulong next_eip = env->exception_next_eip;
+    const int32_t exception_index = cs->exception_index;
+    const int error_code = env->error_code;
+    const int is_int = env->exception_is_int;
+    const int old_exception = env->old_exception;
+    const int can_do_io = cs->can_do_io;
+    const uint64_t invalid_addr = uc->invalid_addr;
+    const int invalid_error = uc->invalid_error;
+    const bool exit_request = cs->exit_request;
+    const sig_atomic_t tcg_exit_req = cs->tcg_exit_req;
+    const uint16_t icount_high = cs->icount_decr_ptr->u16.high;
+    volatile uc_err ret;
+
+    if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
+        return UC_ERR_RESOURCE;
+    }
+    uc->nested_level++;
+    if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) == 0) {
+        ret = uc_check_cpu_x86_load_seg(env, seg, selector);
+        if (ret == UC_ERR_OK) {
+            cpu_x86_load_seg(env, seg, selector);
+        }
+    } else {
+        ret = UC_ERR_EXCEPTION;
+        env->cr[2] = cr2;
+        env->exception_next_eip = next_eip;
+        cs->exception_index = exception_index;
+        env->error_code = error_code;
+        env->exception_is_int = is_int;
+        env->old_exception = old_exception;
+        cs->can_do_io = can_do_io;
+        uc->invalid_addr = invalid_addr;
+        uc->invalid_error = invalid_error;
+        cs->exit_request = exit_request;
+        cs->tcg_exit_req = tcg_exit_req;
+        cs->icount_decr_ptr->u16.high = icount_high;
+    }
+    uc->nested_level--;
+    return ret;
+}
+
+/* The load of a segment register for the register API. Real mode and
+ * virtual-8086 mode read no descriptor, and neither does a null selector:
+ * those go without the guard. */
+static inline uc_err x86_load_seg_from_api(CPUX86State *env, int seg,
+                                           uint16_t selector)
+{
+    uc_err ret;
+
+    if ((env->cr[0] & CR0_PE_MASK) && !(env->eflags & VM_MASK) &&
+        (selector & 0xfffc)) {
+        return x86_load_seg_guarded(env, seg, selector);
+    }
+    ret = uc_check_cpu_x86_load_seg(env, seg, selector);
+    if (ret == UC_ERR_OK) {
+        cpu_x86_load_seg(env, seg, selector);
+    }
+    return ret;
+}
+
 static QEMU_NOINLINE uc_err
 x86_write_special(CPUX86State *env, int mode, unsigned regid,
                   const void *value, size_t *size, int *setpc)
@@ -1161,51 +1238,45 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_CS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_CS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_CS, *(uint16_t *)value);
             break;
         case UC_X86_REG_DS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_DS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_DS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_DS, *(uint16_t *)value);
             break;
         case UC_X86_REG_SS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_SS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_SS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_SS, *(uint16_t *)value);
             break;
         case UC_X86_REG_ES:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_ES, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_ES, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_ES, *(uint16_t *)value);
             break;
         case UC_X86_REG_FS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_FS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_FS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_FS, *(uint16_t *)value);
             break;
         case UC_X86_REG_GS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_GS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_GS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_GS, *(uint16_t *)value);
             break;
         case UC_X86_REG_IDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
@@ -1356,19 +1427,17 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_FS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_FS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_FS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_FS, *(uint16_t *)value);
             break;
         case UC_X86_REG_GS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_GS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_GS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_GS, *(uint16_t *)value);
             break;
         case UC_X86_REG_IDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
