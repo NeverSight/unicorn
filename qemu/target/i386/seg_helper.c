@@ -3,6 +3,7 @@
  *  TSS, interrupts, system calls, jumps and call/task gates, descriptors
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-24: the limit bits in LAR.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2549,7 +2550,9 @@ target_ulong helper_lar(CPUX86State *env, target_ulong selector1)
         }
     }
     CC_SRC = eflags | CC_Z;
-    return e2 & 0x00f0ff00;
+    /* Bits 19:16 are undefined: Intel processors give the descriptor's own,
+     * the top of the limit. */
+    return e2 & (IS_INTEL_CPU(env) ? 0x00ffff00 : 0x00f0ff00);
 }
 
 void helper_verr(CPUX86State *env, target_ulong selector1)

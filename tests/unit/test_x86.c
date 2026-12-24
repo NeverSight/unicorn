@@ -5,7 +5,7 @@
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
    code, memory or block callback, and after a run started from one;
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
-   SGDT and x87 images. */
+   SGDT and x87 images; LAR in protected mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12656,6 +12656,65 @@ static void test_x86_real_mode_x87_images(void)
     OK(uc_close(uc));
 }
 
+/* A 32-bit engine at CPL 0 with a GDT at 0x1000: flat code at 0x08 and data
+ * at 0x10, both accessed, flat code not yet accessed at 0x18, and code with
+ * a 64 KiB limit at 0x20. The code runs at 0x300000 on a stack below
+ * 0x200000. */
+static void test_x86_protected_open(uc_engine **uc, int model, const char *code,
+                                    size_t size)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0, 0, 0, 0,    0,    0,
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 08 */
+        0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0, /* 10 */
+        0xff, 0xff, 0, 0, 0, 0x9a, 0xcf, 0, /* 18 */
+        0xff, 0xff, 0, 0, 0, 0x9a, 0x40, 0, /* 20 */
+    };
+    uc_x86_mmr gdtr = {0, 0x1000, sizeof(gdt) - 1, 0};
+    uint16_t cs = 0x08, ds = 0x10;
+    uint32_t esp = 0x1ff000;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, uc));
+    if (model >= 0) {
+        OK(uc_ctl_set_cpu_model(*uc, model));
+    }
+    OK(uc_mem_map(*uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(*uc, 0x1fe000, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_map(*uc, 0x300000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(*uc, 0x1000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(*uc, 0x300000, code, size));
+    OK(uc_reg_write(*uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_reg_write(*uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_write(*uc, UC_X86_REG_SS, &ds));
+    OK(uc_reg_write(*uc, UC_X86_REG_DS, &ds));
+    OK(uc_reg_write(*uc, UC_X86_REG_ES, &ds));
+    OK(uc_reg_write(*uc, UC_X86_REG_ESP, &esp));
+}
+
+/* LAR leaves bits 19:16 of its result undefined. Intel processors give the
+ * descriptor's own bits there, the top of the segment limit; they were
+ * zero. */
+static void test_x86_lar_limit_bits(void)
+{
+    static const char code[] = "\x66\xb8\x08\x00\x0f\x02\xc8"; /* mov ax, 8; lar ecx, eax */
+    static const struct {
+        int model;
+        uint32_t rights;
+    } cases[] = {{-1, 0x00cf9b00}, {UC_CPU_X86_EPYC, 0x00c09b00}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uint32_t ecx = 0;
+
+        test_x86_protected_open(&uc, cases[i].model, code, sizeof(code) - 1);
+        OK(uc_emu_start(uc, 0x300000, 0x300000 + sizeof(code) - 1, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
+        TEST_CHECK(ecx == cases[i].rights);
+        TEST_MSG("case %zu: ecx %08x", i, ecx);
+        OK(uc_close(uc));
+    }
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20288,6 +20347,7 @@ TEST_LIST = {
      test_x86_real_mode_operand_parts_wrap},
     {"test_x86_sgdt_stores_whole_base", test_x86_sgdt_stores_whole_base},
     {"test_x86_real_mode_x87_images", test_x86_real_mode_x87_images},
+    {"test_x86_lar_limit_bits", test_x86_lar_limit_bits},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
