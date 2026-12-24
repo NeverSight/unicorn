@@ -7,8 +7,8 @@
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
    levels and the task register in protected mode; CR0.ET in real mode; far
-   transfers, returns, SYSRET, SYSEXIT, segment bases, CR8 and PUSHF in long
-   mode. */
+   transfers, returns, SYSRET, SYSEXIT, segment bases, CR8, PUSHF and system
+   descriptors in long mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13665,6 +13665,38 @@ static void test_x86_pushf_clears_rf(void)
     OK(uc_close(uc));
 }
 
+/* In long mode LAR and LSL know no 16-bit TSS, and LAR no 16-bit call gate
+ * or task gate; in 64-bit code a system descriptor is 16 bytes, and one
+ * with a type in its upper half is not valid. Both were accepted. */
+static void test_x86_64_lar_lsl_system_descriptors(void)
+{
+    static const struct {
+        uint8_t selector;
+        uint8_t opcode; /* 02 lar, 03 lsl */
+        bool valid;
+    } cases[] = {
+        {0x48, 0x02, true}, {0x48, 0x03, true},  /* a 64-bit TSS */
+        {0x78, 0x02, false}, {0x78, 0x03, false}, /* a 16-bit TSS */
+        {0x68, 0x02, false}, {0x68, 0x03, false}, /* a type above */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        /* mov ax, selector; lar/lsl ecx, eax */
+        char code[] = "\x66\xb8\x00\x00\x0f\x00\xc8";
+        uc_engine *uc;
+        uint64_t rflags = 0;
+
+        code[2] = (char)cases[i].selector;
+        code[5] = (char)cases[i].opcode;
+        test_x86_long_open(&uc, code, sizeof(code) - 1);
+        TEST_CHECK(test_x86_long_run(uc, 0x300007) == -1);
+        OK(uc_reg_read(uc, UC_X86_REG_RFLAGS, &rflags));
+        TEST_CHECK(!!(rflags & 0x40) == cases[i].valid);
+        TEST_MSG("case %zu: rflags %llx", i, (unsigned long long)rflags);
+        OK(uc_close(uc));
+    }
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21333,6 +21365,8 @@ TEST_LIST = {
      test_x86_64_segment_base_canonical},
     {"test_x86_64_cr8", test_x86_64_cr8},
     {"test_x86_pushf_clears_rf", test_x86_pushf_clears_rf},
+    {"test_x86_64_lar_lsl_system_descriptors",
+     test_x86_64_lar_lsl_system_descriptors},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

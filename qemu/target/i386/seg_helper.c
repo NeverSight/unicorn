@@ -14,7 +14,7 @@
  *  refuse a code segment with L and D; returns take a null stack selector for
  *  64-bit code alone, keep the base of a segment they make null, leave the
  *  data segments alone at their own level, restore VIF and VIP at CPL 0 and
- *  ignore VM; SYSRET and SYSEXIT follow the processor there.
+ *  ignore VM; SYSRET, SYSEXIT, LAR and LSL follow the processor there.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2655,6 +2655,27 @@ void helper_sysexit(CPUX86State *env, int dflag)
     env->eip = env->regs[R_EDX];
 }
 
+/* A system descriptor takes 16 bytes in 64-bit code, and the type field of
+ * its upper half has to be zero for LAR and LSL to accept it. Compatibility
+ * mode looks at the lower half alone, except for a call gate, which is the
+ * 64-bit one there too. True where the upper half does not count. */
+static bool long_mode_system_descriptor(CPUX86State *env, uint32_t selector,
+                                        int type, uintptr_t retaddr)
+{
+#ifdef TARGET_X86_64
+    if ((env->hflags & HF_CS64_MASK) ||
+        ((env->hflags & HF_LMA_MASK) && type == 12)) {
+        uint32_t e3, e4;
+
+        if (load_segment_ra(env, &e3, &e4, selector + 8, retaddr) != 0) {
+            return false;
+        }
+        return ((e4 >> DESC_TYPE_SHIFT) & 0x1f) == 0;
+    }
+#endif
+    return true;
+}
+
 target_ulong helper_lsl(CPUX86State *env, target_ulong selector1)
 {
     unsigned int limit;
@@ -2684,12 +2705,20 @@ target_ulong helper_lsl(CPUX86State *env, target_ulong selector1)
         type = (e2 >> DESC_TYPE_SHIFT) & 0xf;
         switch (type) {
         case 1:
-        case 2:
         case 3:
+            /* a 16-bit TSS: not in long mode */
+            if (env->hflags & HF_LMA_MASK) {
+                goto fail;
+            }
+            break;
+        case 2:
         case 9:
         case 11:
             break;
         default:
+            goto fail;
+        }
+        if (!long_mode_system_descriptor(env, selector, type, GETPC())) {
             goto fail;
         }
         if (dpl < cpl || dpl < rpl) {
@@ -2731,15 +2760,24 @@ target_ulong helper_lar(CPUX86State *env, target_ulong selector1)
         type = (e2 >> DESC_TYPE_SHIFT) & 0xf;
         switch (type) {
         case 1:
-        case 2:
         case 3:
         case 4:
         case 5:
+            /* a 16-bit TSS, a 16-bit call gate, a task gate: not in long
+             * mode */
+            if (env->hflags & HF_LMA_MASK) {
+                goto fail;
+            }
+            break;
+        case 2:
         case 9:
         case 11:
         case 12:
             break;
         default:
+            goto fail;
+        }
+        if (!long_mode_system_descriptor(env, selector, type, GETPC())) {
             goto fail;
         }
         if (dpl < cpl || dpl < rpl) {
