@@ -14804,6 +14804,58 @@ static void test_x86_jump_cache_first_use(void)
     }
 }
 
+/* A context leaves the AMX tiles out while they are in their initial
+ * state. What a register read gives, and what a restore leaves in the
+ * engine, is the same as when every byte was copied. */
+static void test_x86_context_tiles(void)
+{
+    uint8_t tile[1024], read[1024];
+    uc_context *empty, *full;
+    uc_engine *uc;
+
+    memset(tile, 0x5a, sizeof(tile));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_context_alloc(uc, &empty));
+    OK(uc_context_alloc(uc, &full));
+    /* a context with tiles, then the same context saved again without */
+    OK(uc_reg_write(uc, UC_X86_REG_TMM2, tile));
+    OK(uc_context_save(uc, full));
+    OK(uc_context_save(uc, empty));
+    OK(uc_context_reg_read(full, UC_X86_REG_TMM2, read));
+    TEST_CHECK(memcmp(read, tile, sizeof(tile)) == 0);
+    /* an engine without tiles: a context saved from it holds none, whatever
+     * its memory held before */
+    OK(uc_close(uc));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_context_save(uc, empty));
+    OK(uc_context_reg_read(empty, UC_X86_REG_TMM2, read));
+    TEST_CHECK(read[0] == 0 && read[1023] == 0);
+    TEST_MSG("a context without tiles reads %02x", read[0]);
+    /* tiles in the engine, none in the context: the restore clears them */
+    OK(uc_reg_write(uc, UC_X86_REG_TMM5, tile));
+    OK(uc_context_restore(uc, empty));
+    OK(uc_reg_read(uc, UC_X86_REG_TMM5, read));
+    TEST_CHECK(read[0] == 0 && read[1023] == 0);
+    TEST_MSG("after a restore without tiles: %02x", read[0]);
+    /* a tile written into a context without tiles: the others stay empty */
+    OK(uc_context_reg_write(empty, UC_X86_REG_TMM3, tile));
+    OK(uc_context_restore(uc, empty));
+    OK(uc_reg_read(uc, UC_X86_REG_TMM3, read));
+    TEST_CHECK(memcmp(read, tile, sizeof(tile)) == 0);
+    OK(uc_reg_read(uc, UC_X86_REG_TMM2, read));
+    TEST_CHECK(read[0] == 0 && read[1023] == 0);
+    TEST_MSG("the tile next to the one written: %02x", read[0]);
+    /* and a context with tiles brings them back */
+    OK(uc_context_restore(uc, full));
+    OK(uc_reg_read(uc, UC_X86_REG_TMM2, read));
+    TEST_CHECK(memcmp(read, tile, sizeof(tile)) == 0);
+    OK(uc_reg_read(uc, UC_X86_REG_TMM3, read));
+    TEST_CHECK(read[0] == 0);
+    OK(uc_context_free(empty));
+    OK(uc_context_free(full));
+    OK(uc_close(uc));
+}
+
 /* A vector operand has to lie within its segment as a whole: sixteen bytes
  * of which the last lies past the limit are #GP(0), for a load and for a
  * store, which then stores nothing. The engine checked no vector operand. */
@@ -22857,6 +22909,7 @@ TEST_LIST = {
     {"test_x86_x87_stack_fault_before_operand",
      test_x86_x87_stack_fault_before_operand},
     {"test_x86_jump_cache_first_use", test_x86_jump_cache_first_use},
+    {"test_x86_context_tiles", test_x86_context_tiles},
     {"test_x86_segment_vector_operands", test_x86_segment_vector_operands},
     {"test_x86_fxsave_image_cells", test_x86_fxsave_image_cells},
     {"test_x86_mmx_fault_keeps_x87_state", test_x86_mmx_fault_keeps_x87_state},
