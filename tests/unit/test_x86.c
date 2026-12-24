@@ -13071,6 +13071,27 @@ static void test_x86_far_call_to_64bit_code(void)
     OK(uc_close(uc));
 }
 
+/* LTR leaves the busy type in the task register, as it does in the TSS
+ * descriptor. The register kept the available type. */
+static void test_x86_ltr_busy_type(void)
+{
+    static const char code[] = "\x66\xb8\x48\x00\x0f\x00\xd8"; /* mov ax, 0x48; ltr ax */
+    uc_engine *uc;
+    uc_x86_mmr tr;
+    uint8_t access = 0;
+
+    memset(&tr, 0, sizeof(tr));
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    OK(uc_emu_start(uc, 0x300000, 0x300000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_TR, &tr));
+    OK(uc_mem_read(uc, 0x1000 + 0x48 + 5, &access, 1));
+    TEST_CHECK(tr.selector == 0x48 && tr.base == 0x1800 &&
+               ((tr.flags >> 8) & 0xf) == 0xb && access == 0x8b);
+    TEST_MSG("selector %04x base %llx flags %x access %02x", tr.selector,
+             (unsigned long long)tr.base, tr.flags, access);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20716,6 +20737,7 @@ TEST_LIST = {
     {"test_x86_call_gate_to_conforming_code",
      test_x86_call_gate_to_conforming_code},
     {"test_x86_far_call_to_64bit_code", test_x86_far_call_to_64bit_code},
+    {"test_x86_ltr_busy_type", test_x86_ltr_busy_type},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

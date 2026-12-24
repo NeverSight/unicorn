@@ -4,10 +4,11 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: the limit bits in LAR; no null
- *  selector for LTR; far transfers mark the segments they load accessed,
- *  check the new instruction pointer against the limit, fault on a missing
- *  stack segment and keep the caller's level in conforming code; a task
- *  register without a TSS is a fault, not an abort.
+ *  selector for LTR, and the busy type in the task register; far transfers
+ *  mark the segments they load accessed, check the new instruction pointer
+ *  against the limit, fault on a missing stack segment and keep the
+ *  caller's level in conforming code; a task register without a TSS is a
+ *  fault, not an abort.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -456,7 +457,7 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
     env->tr.selector = tss_selector;
     env->tr.base = tss_base;
     env->tr.limit = tss_limit;
-    env->tr.flags = e2 & ~DESC_TSS_BUSY_MASK;
+    env->tr.flags = e2 | DESC_TSS_BUSY_MASK;
 
     if ((type & 8) && (env->cr[0] & CR0_PG_MASK)) {
         cpu_x86_update_cr3(env, new_cr3);
@@ -1443,6 +1444,9 @@ void helper_ltr(CPUX86State *env, int selector)
         }
         e2 |= DESC_TSS_BUSY_MASK;
         cpu_stl_kernel_ra(env, ptr + 4, e2, GETPC());
+        /* The task register holds the busy type too, as the descriptor
+         * now does. */
+        env->tr.flags |= DESC_TSS_BUSY_MASK;
     }
     env->tr.selector = selector;
 }
