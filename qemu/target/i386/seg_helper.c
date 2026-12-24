@@ -18,7 +18,8 @@
  *  there.
  *  Modified by NeverD contributors, 2026-12-24: a 32-bit SYSRET leaves a
  *  32-bit stack pointer. A return to an outer level clears a null selector
- *  in FS and GS as well.
+ *  in FS and GS as well. A far transfer that stays in ring 3 uses its stack
+ *  as user code.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -617,21 +618,37 @@ static int exception_has_error_code(int intno)
  * can be used to trim the value to 32-bit whenever needed */
 #define SEG_ADDL(ssp, sp, sp_mask) ((uint32_t)((ssp) + (sp & (sp_mask))))
 
-/* XXX: add a is_user flag to have proper security support */
 /* Stack accesses mark themselves with MO_STACK: a stack address outside
- * the canonical form raises #SS(0), not #GP(0). */
+ * the canonical form raises #SS(0), not #GP(0).
+ *
+ * They are made at a privilege level, which each function that uses the
+ * macros below names in a variable stack_idx. A far call, far return or
+ * IRET that stays at its level uses its own stack as any instruction of
+ * that level does: in ring 3 as user code, which may not touch supervisor
+ * pages or write read-only ones. The stack of an inner level, which a call
+ * gate or an interrupt switches to, is the supervisor's. */
 static inline void stack_store(CPUX86State *env, target_ulong addr,
-                               uint64_t val, MemOp op, uintptr_t ra)
+                               uint64_t val, MemOp op, int idx, uintptr_t ra)
 {
-    cpu_st_flagged_mmuidx_ra(env, addr, val, op, MO_STACK,
-                             cpu_mmu_index_kernel(env), ra);
+    cpu_st_flagged_mmuidx_ra(env, addr, val, op, MO_STACK, idx, ra);
 }
 
 static inline uint64_t stack_load(CPUX86State *env, target_ulong addr,
-                                  MemOp op, uintptr_t ra)
+                                  MemOp op, int idx, uintptr_t ra)
 {
-    return cpu_ld_flagged_mmuidx_ra(env, addr, op, MO_STACK,
-                                    cpu_mmu_index_kernel(env), ra);
+    return cpu_ld_flagged_mmuidx_ra(env, addr, op, MO_STACK, idx, ra);
+}
+
+/* the level the instruction runs at */
+static inline int stack_index_current(CPUX86State *env)
+{
+    return cpu_mmu_index(env, false);
+}
+
+/* an inner level's stack, before the level has changed */
+static inline int stack_index_inner(CPUX86State *env)
+{
+    return cpu_mmu_index_kernel(env);
 }
 
 /* A stack slot in 64-bit code is at RSP, whatever the operand size and
@@ -647,7 +664,7 @@ static inline uint64_t stack_load(CPUX86State *env, target_ulong addr,
     {                                                            \
         sp -= 2;                                                 \
         stack_store(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) : \
-                    (ssp) + (sp & (sp_mask)), (val), MO_TEUW, ra); \
+                    (ssp) + (sp & (sp_mask)), (val), MO_TEUW, stack_idx, ra); \
     }
 
 #define PUSHL_RA(ssp, sp, sp_mask, val, ra)                             \
@@ -655,13 +672,13 @@ static inline uint64_t stack_load(CPUX86State *env, target_ulong addr,
         sp -= 4;                                                        \
         stack_store(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) :     \
                     SEG_ADDL(ssp, sp, sp_mask), (uint32_t)(val),        \
-                    MO_TEUL, ra);                                       \
+                    MO_TEUL, stack_idx, ra);                            \
     }
 
 #define POPW_RA(ssp, sp, sp_mask, val, ra)                       \
     {                                                            \
         val = stack_load(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) : \
-                         (ssp) + (sp & (sp_mask)), MO_TEUW, ra); \
+                         (ssp) + (sp & (sp_mask)), MO_TEUW, stack_idx, ra); \
         sp += 2;                                                 \
     }
 
@@ -670,7 +687,7 @@ static inline uint64_t stack_load(CPUX86State *env, target_ulong addr,
         val = (uint32_t)stack_load(env, STACK_WIDE(sp_mask) ?           \
                                    (target_ulong)(sp) :                 \
                                    SEG_ADDL(ssp, sp, sp_mask),          \
-                                   MO_TEUL, ra);                        \
+                                   MO_TEUL, stack_idx, ra);             \
         sp += 4;                                                        \
     }
 
@@ -684,6 +701,7 @@ static void do_interrupt_protected(CPUX86State *env, int intno, int is_int,
                                    int error_code, unsigned int next_eip,
                                    int is_hw)
 {
+    const int stack_idx = stack_index_inner(env);
     SegmentCache *dt;
     target_ulong ptr, ssp;
     int type, dpl, selector, ss_dpl, cpl;
@@ -876,12 +894,12 @@ static void do_interrupt_protected(CPUX86State *env, int intno, int is_int,
 #define PUSHQ_RA(sp, val, ra)                       \
     {                                               \
         sp -= 8;                                    \
-        stack_store(env, sp, (val), MO_TEQ, ra);    \
+        stack_store(env, sp, (val), MO_TEQ, stack_idx, ra); \
     }
 
 #define POPQ_RA(sp, val, ra)                        \
     {                                               \
-        val = stack_load(env, sp, MO_TEQ, ra);      \
+        val = stack_load(env, sp, MO_TEQ, stack_idx, ra); \
         sp += 8;                                    \
     }
 
@@ -911,6 +929,7 @@ static inline target_ulong get_rsp_from_tss(CPUX86State *env, int level)
 static void do_interrupt64(CPUX86State *env, int intno, int is_int,
                            int error_code, target_ulong next_eip, int is_hw)
 {
+    const int stack_idx = stack_index_inner(env);
     SegmentCache *dt;
     target_ulong ptr;
     int type, dpl, selector, cpl, ist;
@@ -1138,6 +1157,7 @@ void helper_sysret(CPUX86State *env, int dflag)
 static void do_interrupt_real(CPUX86State *env, int intno, int is_int,
                               int error_code, unsigned int next_eip)
 {
+    const int stack_idx = stack_index_inner(env);
     SegmentCache *dt;
     target_ulong ptr, ssp;
     int selector;
@@ -1879,6 +1899,7 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
 void helper_lcall_real(CPUX86State *env, int new_cs, target_ulong new_eip1,
                        int shift, int next_eip)
 {
+    const int stack_idx = stack_index_current(env);
     int new_eip;
     uint32_t esp, esp_mask;
     target_ulong ssp;
@@ -1905,6 +1926,7 @@ void helper_lcall_real(CPUX86State *env, int new_cs, target_ulong new_eip1,
 void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                             int shift, target_ulong next_eip)
 {
+    int stack_idx = stack_index_current(env);
     int new_stack, i;
     uint32_t e1, e2, cpl, dpl, rpl, selector, param_count;
     uint32_t ss = 0, ss_e1 = 0, ss_e2 = 0, type, ss_dpl;
@@ -2140,6 +2162,8 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
 
             /* push_size = ((param_count * 2) + 8) << shift; */
 
+            /* from here on the pushes go to the inner level's stack */
+            stack_idx = stack_index_inner(env);
             old_sp_mask = get_sp_mask(env->segs[R_SS].flags);
             old_ssp = env->segs[R_SS].base;
 #ifdef TARGET_X86_64
@@ -2239,6 +2263,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
 /* real and vm86 mode iret */
 void helper_iret_real(CPUX86State *env, int shift)
 {
+    const int stack_idx = stack_index_current(env);
     uint32_t sp, new_cs, new_eip, new_eflags, sp_mask;
     target_ulong ssp;
     int eflags_mask;
@@ -2304,6 +2329,7 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
                                         int is_iret, int addend,
                                         uintptr_t retaddr)
 {
+    const int stack_idx = stack_index_current(env);
     uint32_t new_cs, new_eflags, new_ss;
     uint32_t new_es, new_ds, new_fs, new_gs;
     uint32_t e1, e2, ss_e1, ss_e2;

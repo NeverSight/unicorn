@@ -13956,6 +13956,80 @@ static void test_x86_sti_then_ss_load_single_step(void)
     OK(uc_close(uc));
 }
 
+/* Page tables for the engine of test_x86_long_open: the descriptor table
+ * for the supervisor, the code page at 0x300000 for everyone, the stack
+ * page at 0x200000 with the flags given, and nothing at 0x201000. */
+static void test_x86_long_paging(uc_engine *uc, uint64_t stack_flags,
+                                 uint64_t cr4_extra)
+{
+    static const uint64_t upper = 0x27; /* present, writable, user, accessed */
+    uint64_t entry;
+    uint64_t cr0 = 0x80010033, cr3 = 0x10000, cr4 = 0x20 | cr4_extra;
+
+    OK(uc_mem_map(uc, 0x10000, 0x5000, UC_PROT_ALL));
+    entry = 0x11000 | upper;
+    OK(uc_mem_write(uc, 0x10000, &entry, 8));
+    entry = 0x12000 | upper;
+    OK(uc_mem_write(uc, 0x11000, &entry, 8));
+    entry = 0x13000 | upper;
+    OK(uc_mem_write(uc, 0x12000, &entry, 8));
+    entry = 0x14000 | upper;
+    OK(uc_mem_write(uc, 0x12008, &entry, 8));
+    entry = 0x1000 | 0x63;
+    OK(uc_mem_write(uc, 0x13000 + 8 * 1, &entry, 8));
+    entry = 0x2000 | 0x63;
+    OK(uc_mem_write(uc, 0x13000 + 8 * 2, &entry, 8));
+    entry = 0x200000 | stack_flags;
+    OK(uc_mem_write(uc, 0x14000, &entry, 8));
+    entry = 0x300000 | 0x67;
+    OK(uc_mem_write(uc, 0x14000 + 8 * 0x100, &entry, 8));
+    OK(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+    OK(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
+    OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+}
+
+/* A far return, an IRET or a far call that stays in ring 3 uses its stack
+ * as the user code it is. The engine made these accesses as the supervisor:
+ * ring 3 read a frame out of a supervisor page and pushed one into it. */
+static void test_x86_64_ring3_far_transfer_stack(void)
+{
+    /* push 0x23; push 0x200900; pushfq; push 0x2b; push 0x300020; iretq;
+     * then, in ring 3 at 0x300020, the instruction under test */
+    static const char enter[] =
+        "\x6a\x23\x68\x00\x09\x20\x00\x9c\x6a\x2b\x68\x20\x00\x30\x00\x48\xcf";
+    static const struct {
+        const char *code;
+        size_t size;
+    } cases[3] = {
+        {"\x48\xcb", 2}, /* retfq */
+        {"\x48\xcf", 2}, /* iretq */
+        /* mov rbx, 0x300060; call far [rbx] */
+        {"\x48\xbb\x60\x00\x30\x00\x00\x00\x00\x00\x48\xff\x1b", 13},
+    };
+    static const uint64_t frame[5] = {0x300040, 0x2b, 0x2, 0x200a00, 0x23};
+    static const uint8_t pointer[10] = {0x40, 0, 0x30, 0, 0, 0, 0, 0, 0x2b, 0};
+
+    for (int i = 0; i < 3; i++) {
+        uint64_t rip = 0, rsp = 0;
+        uc_engine *uc;
+        int vector;
+
+        test_x86_long_open(&uc, enter, sizeof(enter) - 1);
+        OK(uc_mem_write(uc, 0x300020, cases[i].code, cases[i].size));
+        OK(uc_mem_write(uc, 0x300060, pointer, sizeof(pointer)));
+        OK(uc_mem_write(uc, 0x200900, frame, sizeof(frame)));
+        test_x86_long_paging(uc, 0x63, 0); /* the stack page: supervisor */
+        vector = test_x86_long_run(uc, 0x300040);
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+        TEST_CHECK(vector == 14 && rsp == 0x200900 &&
+                   rip == (i == 2 ? 0x30002a : 0x300020));
+        TEST_MSG("case %d: vector %d rip %llx rsp %llx", i, vector,
+                 (unsigned long long)rip, (unsigned long long)rsp);
+        OK(uc_close(uc));
+    }
+}
+
 typedef struct {
     int calls;
     uc_err err;
@@ -21814,6 +21888,8 @@ TEST_LIST = {
     {"test_x86_segment_load_keeps_stack_width",
      test_x86_segment_load_keeps_stack_width},
     {"test_x86_segment_write_guest_fault", test_x86_segment_write_guest_fault},
+    {"test_x86_64_ring3_far_transfer_stack",
+     test_x86_64_ring3_far_transfer_stack},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},
