@@ -14804,6 +14804,55 @@ static void test_x86_jump_cache_first_use(void)
     }
 }
 
+/* A vector operand has to lie within its segment as a whole: sixteen bytes
+ * of which the last lies past the limit are #GP(0), for a load and for a
+ * store, which then stores nothing. The engine checked no vector operand. */
+static void test_x86_segment_vector_operands(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        int vector;
+        uint32_t fault;
+    } cases[] = {
+        /* mov ax, 0x18; mov es, ax; movups xmm0, es:[0xff0]: the last
+         * sixteen bytes within the limit of 0xfff */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\x0f\x10\x05\xf0\x0f\x00\x00", 14, -1, 0},
+        /* ... es:[0xff1]: one byte past it */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\x0f\x10\x05\xf1\x0f\x00\x00", 14, 13,
+         0x3006},
+        /* movaps xmm0, es:[0xff0], then paddb xmm0, es:[0x1000] */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\x0f\x28\x05\xf0\x0f\x00\x00\x26\x66\x0f"
+         "\xfc\x05\x00\x10\x00\x00", 23, 13, 0x300e},
+        /* mov ax, 0x20; mov es, ax; movups es:[0x4000], xmm0: read only */
+        {"\x66\xb8\x20\x00\x8e\xc0\x26\x0f\x11\x05\x00\x40\x00\x00", 14, 13,
+         0x3006},
+        /* xor eax, eax; mov fs, ax; movdqu xmm1, fs:[0x4000]: no segment */
+        {"\x31\xc0\x8e\xe0\x64\xf3\x0f\x6f\x0d\x00\x40\x00\x00", 13, 13, 0x3004},
+    };
+    /* mov ax, 0x18; mov es, ax; pcmpeqb xmm0, xmm0; movups es:[0xff8],
+     * xmm0: a store across the limit */
+    static const char store[] =
+        "\x66\xb8\x18\x00\x8e\xc0\x66\x0f\x74\xc0\x26\x0f\x11\x05\xf8\x0f\x00"
+        "\x00";
+    uint8_t stored[8];
+    uint32_t eip = 0;
+    uc_engine *uc;
+    int vector;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        vector = test_x86_segment_run(cases[i].code, cases[i].size, &eip);
+        TEST_CHECK(vector == cases[i].vector &&
+                   (vector == -1 || eip == cases[i].fault));
+        TEST_MSG("case %d: vector %d eip %x", (int)i, vector, eip);
+    }
+    vector = test_x86_segment_start(&uc, store, sizeof(store) - 1);
+    OK(uc_mem_read(uc, 0xff8, stored, sizeof(stored)));
+    TEST_CHECK(vector == 13 && stored[0] == 0 && stored[7] == 0);
+    TEST_MSG("store: vector %d, %02x %02x", vector, stored[0], stored[7]);
+    OK(uc_close(uc));
+}
+
 /* A far call, far return or IRET uses the stack through SS as a push or a
  * pop does: a slot that does not lie within the segment is #SS(0). */
 static void test_x86_far_transfer_stack_limit(void)
@@ -22722,6 +22771,7 @@ TEST_LIST = {
     {"test_x86_x87_stack_fault_before_operand",
      test_x86_x87_stack_fault_before_operand},
     {"test_x86_jump_cache_first_use", test_x86_jump_cache_first_use},
+    {"test_x86_segment_vector_operands", test_x86_segment_vector_operands},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},

@@ -3845,6 +3845,8 @@ static void gen_ld_parts_env_A0(DisasContext *s, int offset, int parts)
     TCGv_i64 value[4];
     int q;
 
+    /* the whole operand has to lie within its segment */
+    gen_seg_check_A0(s, parts * 8, false);
     value[0] = s->tmp1_i64;
     for (q = 1; q < parts; q++) {
         value[q] = tcg_temp_new_i64(tcg_ctx);
@@ -3877,6 +3879,7 @@ static inline void gen_ldo_env_A0_aligned(DisasContext *s, int offset)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_index = s->mem_index;
 
+    gen_seg_check_A0(s, 16, false);
     /* The first access performs the architectural 16-byte alignment check. */
     tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->A0, mem_index,
                         MO_LEQ | MO_ALIGN_16);
@@ -3912,6 +3915,7 @@ static inline void gen_sto_env_A0_span(DisasContext *s, int offset,
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_index = s->mem_index;
 
+    gen_seg_check_A0(s, span == MO_SPAN_4 ? 32 : 16, true);
     tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, offset + offsetof(ZMMReg, ZMM_Q(0)));
     gen_check_code_write(s);
     tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, mem_index,
@@ -3932,6 +3936,7 @@ static inline void gen_sto_env_A0_aligned(DisasContext *s, int offset)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_index = s->mem_index;
 
+    gen_seg_check_A0(s, 16, true);
     /* Check alignment before the first architecturally visible store. */
     tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
                    offset + offsetof(ZMMReg, ZMM_Q(0)));
@@ -3990,6 +3995,7 @@ static inline void gen_ldy_env_A0_aligned(DisasContext *s, int offset)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_index = s->mem_index;
 
+    gen_seg_check_A0(s, 32, false);
     tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, s->A0, mem_index,
                         MO_LEQ | MO_ALIGN_32);
     tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
@@ -4024,6 +4030,7 @@ static inline void gen_sty_env_A0_aligned(DisasContext *s, int offset)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_index = s->mem_index;
 
+    gen_seg_check_A0(s, 32, true);
     tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
                    offset + offsetof(ZMMReg, ZMM_Q(0)));
     gen_check_code_write(s);
@@ -5392,11 +5399,12 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_clear_ymmh(s, rm);
             } else {
                 gen_simd_exc_check(s);
+                gen_seg_check_A0(s, 16, true);
                 gen_check_code_write(s);
-                tcg_gen_qemu_st_i64(tcg_ctx, lo, SEG_A0_ST(s, MO_LEQ | MO_SPAN_2), s->mem_index, MO_LEQ | MO_SPAN_2);
+                tcg_gen_qemu_st_i64(tcg_ctx, lo, s->A0, s->mem_index, MO_LEQ | MO_SPAN_2);
                 tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 8);
                 gen_check_code_write(s);
-                tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, SEG_A0_ST(s, MO_LEQ), s->mem_index, MO_LEQ);
+                tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
             }
             tcg_temp_free_i64(tcg_ctx, lo);
             return true;
@@ -23414,6 +23422,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 }
             }
             gen_lea_modrm(env, s, modrm);
+            gen_seg_check_A0(s, 1, false);
             gen_helper_cache_line_check(tcg_ctx, tcg_ctx->cpu_env, s->A0);
             break;
 
