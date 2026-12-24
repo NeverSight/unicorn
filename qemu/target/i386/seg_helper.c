@@ -5,8 +5,8 @@
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: the limit bits in LAR; no null
  *  selector for LTR; far transfers mark the segments they load accessed and
- *  fault on a missing stack segment; a task register without a TSS is a
- *  fault, not an abort.
+ *  fault on a missing stack segment, and far returns check the limit; a task
+ *  register without a TSS is a fault, not an abort.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2172,6 +2172,7 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
     uint32_t e1, e2, ss_e1, ss_e2;
     int cpl, dpl, rpl, eflags_mask, iopl;
     target_ulong ssp, sp, new_eip, new_esp, sp_mask;
+    bool eip_outside, null_ss = false;
 
 #ifdef TARGET_X86_64
     if (shift == 2) {
@@ -2247,11 +2248,19 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
         raise_exception_err_ra(env, EXCP0B_NOSEG, new_cs & 0xfffc, retaddr);
     }
     mark_segment_accessed(env, new_cs, &e2, retaddr);
+    /* The return address has to lie in the segment it returns to. A
+     * processor checks that last: after the stack segment of a return to
+     * an outer level, which it has marked accessed by then. */
+    eip_outside = new_eip > get_seg_limit(e1, e2) &&
+                  (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK));
 
     sp += addend;
     if (rpl == cpl && (!(env->hflags & HF_CS64_MASK) ||
                        ((env->hflags & HF_CS64_MASK) && !is_iret))) {
         /* return to same privilege level */
+        if (eip_outside) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+        }
         cpu_x86_load_seg_cache(env, R_CS, new_cs,
                        get_seg_base(e1, e2),
                        get_seg_limit(e1, e2),
@@ -2284,11 +2293,7 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
             /* NULL ss is allowed in long mode if cpl != 3 */
             /* XXX: test CS64? */
             if ((env->hflags & HF_LMA_MASK) && rpl != 3) {
-                cpu_x86_load_seg_cache(env, R_SS, new_ss,
-                                       0, 0xffffffff,
-                                       DESC_G_MASK | DESC_B_MASK | DESC_P_MASK |
-                                       DESC_S_MASK | (rpl << DESC_DPL_SHIFT) |
-                                       DESC_W_MASK | DESC_A_MASK);
+                null_ss = true;
                 ss_e2 = DESC_B_MASK; /* XXX: should not be needed? */
             } else
 #endif
@@ -2316,6 +2321,17 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
                 raise_exception_err_ra(env, EXCP0C_STACK, new_ss & 0xfffc, retaddr);
             }
             mark_segment_accessed(env, new_ss, &ss_e2, retaddr);
+        }
+        if (eip_outside) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+        }
+        if (null_ss) {
+            cpu_x86_load_seg_cache(env, R_SS, new_ss,
+                                   0, 0xffffffff,
+                                   DESC_G_MASK | DESC_B_MASK | DESC_P_MASK |
+                                   DESC_S_MASK | (rpl << DESC_DPL_SHIFT) |
+                                   DESC_W_MASK | DESC_A_MASK);
+        } else {
             cpu_x86_load_seg_cache(env, R_SS, new_ss,
                                    get_seg_base(ss_e1, ss_e2),
                                    get_seg_limit(ss_e1, ss_e2),

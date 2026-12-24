@@ -12839,6 +12839,49 @@ static void test_x86_far_transfer_marks_code_accessed(void)
     }
 }
 
+/* A far return raises #GP(0) when the address it returns to lies beyond
+ * the limit of the code segment it returns to. It went there. A return to
+ * an outer level checks that last: the stack segment is marked accessed by
+ * then, and a stack segment that is not present is the fault instead. */
+static void test_x86_far_return_checks_limit(void)
+{
+    static const struct {
+        const char *code; /* push ss; push esp; */
+        size_t size;      /* push cs; push 0x300010; retf */
+        int vector;
+        uint8_t stack_access;
+    } cases[] = {
+        /* to ring 0 code with a 64 KiB limit */
+        {"\x6a\x20\x68\x10\x00\x30\x00\xcb", 8, 13, 0xf2},
+        /* to ring 3 code with a 64 KiB limit, on the ring 3 stack */
+        {"\x6a\x33\x68\x00\xe8\x1f\x00\x6a\x5b\x68\x10\x00\x30\x00\xcb", 15,
+         13, 0xf3},
+        /* the same, the stack segment not present */
+        {"\x6a\x3b\x68\x00\xe8\x1f\x00\x6a\x5b\x68\x10\x00\x30\x00\xcb", 15,
+         12, 0xf2},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint8_t access = 0;
+        uint16_t cs = 0;
+        int vector = -1;
+
+        test_x86_protected_open(&uc, -1, cases[i].code, cases[i].size);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                       1, 0));
+        OK(uc_emu_start(uc, 0x300000, 0x300010, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+        OK(uc_mem_read(uc, 0x1000 + 0x30 + 5, &access, 1));
+        TEST_CHECK(vector == cases[i].vector && cs == 0x08 &&
+                   access == cases[i].stack_access);
+        TEST_MSG("case %zu: vector %d cs %04x stack access %02x", i, vector, cs,
+                 access);
+        OK(uc_close(uc));
+    }
+}
+
 /* An inner call through a call gate takes its stack from the TSS the task
  * register caches. The cached type is the busy one on a processor, and in
  * a new engine: only the available one was accepted, and the call aborted
@@ -20566,6 +20609,7 @@ TEST_LIST = {
     {"test_x86_ltr_null_selector", test_x86_ltr_null_selector},
     {"test_x86_far_transfer_marks_code_accessed",
      test_x86_far_transfer_marks_code_accessed},
+    {"test_x86_far_return_checks_limit", test_x86_far_return_checks_limit},
     {"test_x86_inner_call_task_register", test_x86_inner_call_task_register},
     {"test_x86_far_transfer_stack_segment",
      test_x86_far_transfer_stack_segment},
