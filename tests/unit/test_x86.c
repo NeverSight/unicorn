@@ -14594,6 +14594,27 @@ static void test_x86_fbstp_operand_parts(void)
     OK(uc_close(uc));
 }
 
+/* BOUND compares with the lower bound before it reads the upper one: an
+ * index below the lower bound is #BR even when the upper bound could not
+ * be read. Both bounds are checked against the segment where they lie. */
+static void test_x86_bound_reads_in_order(void)
+{
+    /* mov word [bx], 10; bound si, [bx] */
+    static const char code[] = "\xc7\x07\x0a\x00\x62\x37";
+    uc_engine *uc;
+    int vector;
+
+    /* the upper bound lies across the end of the segment */
+    vector = test_x86_real_run(&uc, code, sizeof(code) - 1, 0xfffd, 5);
+    TEST_CHECK(vector == 5);
+    TEST_MSG("index below the lower bound: vector %d", vector);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, code, sizeof(code) - 1, 0xfffd, 20);
+    TEST_CHECK(vector == 13);
+    TEST_MSG("index above it: vector %d", vector);
+    OK(uc_close(uc));
+}
+
 /* A far call, far return or IRET uses the stack through SS as a push or a
  * pop does: a slot that does not lie within the segment is #SS(0). */
 static void test_x86_far_transfer_stack_limit(void)
@@ -22505,6 +22526,7 @@ TEST_LIST = {
     {"test_x86_x87_image_parts", test_x86_x87_image_parts},
     {"test_x86_x87_image_past_limit", test_x86_x87_image_past_limit},
     {"test_x86_fbstp_operand_parts", test_x86_fbstp_operand_parts},
+    {"test_x86_bound_reads_in_order", test_x86_bound_reads_in_order},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},

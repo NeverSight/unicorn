@@ -22177,9 +22177,12 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         second = tcg_temp_new(tcg_ctx);
         second_seg = gen_lea_modrm_two(env, s, modrm, second, 1 << ot);
         tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
-        /* the lower bound's address in T1, the upper bound's in A0 */
+        /* the lower bound's address in T1, the upper bound's in A0; each
+         * bound is checked against the segment where it lies */
+        gen_seg_check_A0(s, 1 << ot, false);
         tcg_gen_mov_tl(tcg_ctx, s->T1, s->A0);
         gen_lea_second(s, second, second_seg);
+        gen_seg_check_A0(s, 1 << ot, false);
         tcg_temp_free(tcg_ctx, second);
         if (ot == MO_16) {
             gen_helper_boundw(tcg_ctx, tcg_ctx->cpu_env, s->T1, s->A0,

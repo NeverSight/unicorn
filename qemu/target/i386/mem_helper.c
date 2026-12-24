@@ -2,7 +2,7 @@
  *  x86 memory access helpers
  * Modified by NeverD contributors, 2026-12-19: share x86 condition evaluation.
  * Modified by NeverD contributors, 2026-12-24: BOUND takes the address of each
- * bound.
+ * bound, and compares with the lower one before it reads the upper one.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -6145,33 +6145,35 @@ void helper_cmpxchg16b(CPUX86State *env, target_ulong a0)
 }
 #endif
 
+static void QEMU_NORETURN bound_range_exceeded(CPUX86State *env, uintptr_t ra)
+{
+    if (env->hflags & HF_MPX_EN_MASK) {
+        env->bndcs_regs.sts = 0;
+    }
+    raise_exception_ra(env, EXCP05_BOUND, ra);
+}
+
 /* The upper bound has its own address, a1: after the lower bound, where the
- * effective address wraps. */
+ * effective address wraps. A processor compares with the lower bound before
+ * it reads the upper one: an index below the lower bound is #BR whatever
+ * reading the upper bound would have raised. */
 void helper_boundw(CPUX86State *env, target_ulong a0, target_ulong a1, int v)
 {
-    int low, high;
-
-    low = cpu_ldsw_data_ra(env, a0, GETPC());
-    high = cpu_ldsw_data_ra(env, a1, GETPC());
     v = (int16_t)v;
-    if (v < low || v > high) {
-        if (env->hflags & HF_MPX_EN_MASK) {
-            env->bndcs_regs.sts = 0;
-        }
-        raise_exception_ra(env, EXCP05_BOUND, GETPC());
+    if (v < cpu_ldsw_data_ra(env, a0, GETPC())) {
+        bound_range_exceeded(env, GETPC());
+    }
+    if (v > cpu_ldsw_data_ra(env, a1, GETPC())) {
+        bound_range_exceeded(env, GETPC());
     }
 }
 
 void helper_boundl(CPUX86State *env, target_ulong a0, target_ulong a1, int v)
 {
-    int low, high;
-
-    low = cpu_ldl_data_ra(env, a0, GETPC());
-    high = cpu_ldl_data_ra(env, a1, GETPC());
-    if (v < low || v > high) {
-        if (env->hflags & HF_MPX_EN_MASK) {
-            env->bndcs_regs.sts = 0;
-        }
-        raise_exception_ra(env, EXCP05_BOUND, GETPC());
+    if (v < (int)cpu_ldl_data_ra(env, a0, GETPC())) {
+        bound_range_exceeded(env, GETPC());
+    }
+    if (v > (int)cpu_ldl_data_ra(env, a1, GETPC())) {
+        bound_range_exceeded(env, GETPC());
     }
 }
