@@ -13001,6 +13001,54 @@ static void test_x86_call_gate_checks_limit(void)
     OK(uc_close(uc));
 }
 
+/* 64-bit code has no segment limit. A far call from compatibility mode into
+ * a 64-bit segment compared the target with the descriptor's limit all the
+ * same, and faulted where the limit is 0; the far jump did not. */
+static void test_x86_far_call_to_64bit_code(void)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0, 0, 0, 0,    0,    0,
+        0,    0,    0, 0, 0, 0x9b, 0x20, 0, /* 08: 64-bit code, limit 0 */
+        0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0, /* 10: data */
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 18: 32-bit code */
+    };
+    /* 64-bit: mov ax, 0x10; mov ss, ax; push 0x18; push 0x300010; retfq
+     * at 0x300010, 32-bit: call far 0x08:0x300020
+     * at 0x300020, 64-bit: nop */
+    static const char enter[] =
+        "\x66\xb8\x10\x00\x8e\xd0\x6a\x18\x68\x10\x00\x30\x00\x48\xcb";
+    static const char call[] = "\x9a\x20\x00\x30\x00\x08\x00";
+    static const char nop[] = "\x90";
+    uc_x86_mmr gdtr = {0, 0x1000, sizeof(gdt) - 1, 0};
+    uc_engine *uc;
+    uint64_t rsp = 0x200800, rip = 0;
+    uint32_t pushed[2] = {0};
+    uint16_t cs = 0x08;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, 0x300000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(uc, 0x300000, enter, sizeof(enter) - 1));
+    OK(uc_mem_write(uc, 0x300010, call, sizeof(call) - 1));
+    OK(uc_mem_write(uc, 0x300020, nop, sizeof(nop) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_reg_write(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_emu_start(uc, 0x300000, 0x300021, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_mem_read(uc, 0x200800 - 8, pushed, sizeof(pushed)));
+    TEST_CHECK(cs == 0x08 && rip == 0x300021 && rsp == 0x200800 - 8 &&
+               LEINT32(pushed[0]) == 0x300017 && LEINT32(pushed[1]) == 0x18);
+    TEST_MSG("cs %04x rip %llx rsp %llx pushed %08x %08x", cs,
+             (unsigned long long)rip, (unsigned long long)rsp, pushed[0],
+             pushed[1]);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20643,6 +20691,7 @@ TEST_LIST = {
     {"test_x86_far_transfer_stack_segment",
      test_x86_far_transfer_stack_segment},
     {"test_x86_call_gate_checks_limit", test_x86_call_gate_checks_limit},
+    {"test_x86_far_call_to_64bit_code", test_x86_far_call_to_64bit_code},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

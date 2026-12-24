@@ -1873,9 +1873,11 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                 PUSHW_RA(ssp, sp, sp_mask, next_eip, GETPC());
             }
 
+            /* 64-bit code has no limit, as for the jump. */
             limit = get_seg_limit(e1, e2);
-            if (new_eip > limit) {
-                raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
+            if (new_eip > limit &&
+                (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
+                raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
             }
             /* from this point, not restartable */
             SET_ESP(sp, sp_mask);
