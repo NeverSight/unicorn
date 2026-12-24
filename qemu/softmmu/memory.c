@@ -3,6 +3,9 @@
  *
  * Copyright 2011 Red Hat, Inc. and/or its affiliates
  * Modified by NeverD contributors, 2026-12-19: track MMIO and release flat views.
+ * Modified by NeverD contributors, 2026-12-23: regions mapped from a pointer
+ * or for MMIO since a snapshot are removed by its restore; an unmap during a
+ * snapshot takes the region it mapped, not its copy, out of the mapped blocks.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -79,7 +82,9 @@ MemoryRegion *memory_map_ptr(struct uc_struct *uc, hwaddr begin, size_t size, ui
         return NULL;
     }
 
-    memory_region_add_subregion(uc->system_memory, begin, ram);
+    /* as memory_map: a restore removes a region mapped since its snapshot */
+    memory_region_add_subregion_overlap(uc->system_memory, begin, ram,
+                                        uc->snapshot_level);
 
     return ram;
 }
@@ -190,7 +195,8 @@ MemoryRegion *memory_map_io(struct uc_struct *uc, ram_addr_t begin, size_t size,
     if (write_cb)
         mmio->perms |= UC_PROT_WRITE;
 
-    memory_region_add_subregion(uc->system_memory, begin, mmio);
+    memory_region_add_subregion_overlap(uc->system_memory, begin, mmio,
+                                        uc->snapshot_level);
 
     return mmio;
 }
@@ -271,13 +277,13 @@ static void invalidate_region_code(MemoryRegion *mr)
 void memory_moveout(struct uc_struct *uc, MemoryRegion *mr)
 {
     /* A bit dirty, but it works.
-     * The first subregion will be the one with the smalest priority.
-     * In case of CoW this will always be the region which is mapped initial and later be moved in the subregion of the container.
-     * The initial subregion is the one stored in mapped_blocks
-     * Because CoW is done after the snapshot level is increased there is only on subregion with 
+     * In case of CoW the region mapped first was moved into a container,
+     * which holds it and its copies. It is the one stored in mapped_blocks,
+     * and the one with the smallest priority: the last subregion, as they
+     * are sorted from the highest priority. The first is a copy.
      */
     memory_region_transaction_begin();
-    MemoryRegion *mr_block = QTAILQ_FIRST(&mr->subregions);
+    MemoryRegion *mr_block = QTAILQ_LAST(&mr->subregions);
 
     if (!mr_block) {
         mr_block = mr;

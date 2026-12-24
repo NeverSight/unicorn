@@ -3,7 +3,10 @@
 /* Modified by NeverD contributors, 2026-12-22: x86 execution, observers,
  * run timers, contexts and TriCore models.
  * Modified by NeverD contributors, 2026-12-23: register access in a context
- * says so to the targets. */
+ * says so to the targets; snapshots: the mapped blocks sorted by where they
+ * are mapped, a restore that frees the copies before it unmaps and maps the
+ * region mapped first back, and regions mapped since a snapshot unmapped for
+ * good. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -1714,6 +1717,25 @@ uc_err uc_emu_stop(uc_engine *uc)
 //
 // if there is overlap, between regions, ending address will be higher than the
 // starting address of the mapping at returned index
+/* A block that a snapshot made copy-on-write lies in a container at its
+ * address, and its own addr and end are then offsets in that container. The
+ * mapped blocks stay sorted by where they are mapped. */
+static uint64_t mapped_block_begin(const MemoryRegion *mr)
+{
+    const MemoryRegion *container = mr->container;
+
+    if (container && container != mr->uc->system_memory) {
+        return container->addr + mr->addr;
+    }
+    return mr->addr;
+}
+
+/* one past the last address */
+static uint64_t mapped_block_end(const MemoryRegion *mr)
+{
+    return mapped_block_begin(mr) + (mr->end - mr->addr);
+}
+
 static int bsearch_mapped_blocks(const uc_engine *uc, uint64_t address)
 {
     int left, right, mid;
@@ -1727,9 +1749,9 @@ static int bsearch_mapped_blocks(const uc_engine *uc, uint64_t address)
 
         mapping = uc->mapped_blocks[mid];
 
-        if (mapping->end - 1 < address) {
+        if (mapped_block_end(mapping) - 1 < address) {
             left = mid + 1;
-        } else if (mapping->addr > address) {
+        } else if (mapped_block_begin(mapping) > address) {
             right = mid;
         } else {
             return mid;
@@ -1752,7 +1774,7 @@ static bool memory_overlap(struct uc_struct *uc, uint64_t begin, size_t size)
         return false;
 
     // end address overlaps this region?
-    if (end >= uc->mapped_blocks[i]->addr)
+    if (end >= mapped_block_begin(uc->mapped_blocks[i]))
         return true;
 
     // not found
@@ -1790,7 +1812,7 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
         return UC_ERR_NOMEM;
     }
 
-    pos = bsearch_mapped_blocks(uc, block->addr);
+    pos = bsearch_mapped_blocks(uc, mapped_block_begin(block));
 
     // shift the array right to give space for the new pointer
     memmove(&uc->mapped_blocks[pos + 1], &uc->mapped_blocks[pos],
@@ -2021,7 +2043,7 @@ static bool split_region(uc_engine *uc, MemoryRegion *mr, uint64_t address,
         parts[n++].size = total - left - size;
     }
 
-    pos = bsearch_mapped_blocks(uc, mr->addr);
+    pos = bsearch_mapped_blocks(uc, mapped_block_begin(mr));
     if ((unsigned)pos >= uc->mapped_block_count || uc->mapped_blocks[pos] != mr ||
         !reserve_mapped_blocks(uc, n - 1) || !uc->split_ram(mr, parts, n)) {
         return false;
@@ -2160,6 +2182,17 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
 
     if (mr->addr != address || int128_get64(mr->size) != size) {
         return UC_ERR_ARG;
+    }
+
+    /* A region mapped since the snapshot is one a restore removes. Moved out
+     * as an older one is, a restore brought it back, over whatever had
+     * taken its place: it goes now. */
+    if (mr->priority >= uc->snapshot_level) {
+        if (ret) {
+            *ret = NULL;
+        }
+        uc->memory_unmap(uc, mr);
+        return UC_ERR_OK;
     }
 
     if (ret) {
@@ -2538,8 +2571,8 @@ uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count)
     }
 
     for (i = 0; i < *count; i++) {
-        r[i].begin = uc->mapped_blocks[i]->addr;
-        r[i].end = uc->mapped_blocks[i]->end - 1;
+        r[i].begin = mapped_block_begin(uc->mapped_blocks[i]);
+        r[i].end = mapped_block_end(uc->mapped_blocks[i]) - 1;
         r[i].perms = uc->mapped_blocks[i]->perms;
     }
 
@@ -3484,10 +3517,16 @@ static uc_err uc_restore_latest_snapshot(struct uc_struct *uc)
     MemoryRegion *subregion, *subregion_next, *mr, *initial_mr;
     int level;
 
+    /* Free the copies made since the snapshot first. An unmap below rebuilds
+     * the memory map, which must not take in a copy freed after it: the map
+     * would keep a pointer to it. */
+    QTAILQ_FOREACH(subregion, &uc->system_memory->subregions, subregions_link)
+    {
+        uc->memory_filter_subregions(subregion, uc->snapshot_level);
+    }
     QTAILQ_FOREACH_SAFE(subregion, &uc->system_memory->subregions,
                         subregions_link, subregion_next)
     {
-        uc->memory_filter_subregions(subregion, uc->snapshot_level);
         if (subregion->priority >= uc->snapshot_level ||
             (!subregion->terminates && QTAILQ_EMPTY(&subregion->subregions))) {
             uc->memory_unmap(uc, subregion);
@@ -3496,8 +3535,9 @@ static uc_err uc_restore_latest_snapshot(struct uc_struct *uc)
 
     for (size_t i = uc->unmapped_regions->len; i-- > 0;) {
         mr = g_array_index(uc->unmapped_regions, MemoryRegion *, i);
-        // same dirty hack as in memory_moveout see qemu/softmmu/memory.c
-        initial_mr = QTAILQ_FIRST(&mr->subregions);
+        // same dirty hack as in memory_moveout see qemu/softmmu/memory.c:
+        // the region mapped first has the smallest priority, and is last
+        initial_mr = QTAILQ_LAST(&mr->subregions);
         if (!initial_mr) {
             initial_mr = mr;
         }
@@ -3511,11 +3551,19 @@ static uc_err uc_restore_latest_snapshot(struct uc_struct *uc)
         if (memory_overlap(uc, mr->addr, int128_get64(mr->size))) {
             return UC_ERR_MAP;
         }
-        uc->memory_movein(uc, mr);
+        /* Free the copies while the region is out of the memory map, which
+         * moving it in rebuilds: a map with a copy in it would keep a
+         * pointer to it. */
         uc->memory_filter_subregions(mr, uc->snapshot_level);
         if (initial_mr != mr && QTAILQ_EMPTY(&mr->subregions)) {
-            uc->memory_unmap(uc, subregion);
+            /* everything in the container was newer than the snapshot, and
+             * is freed: the container goes, with no block to map */
+            mr->destructor(mr);
+            g_free(mr);
+            g_array_remove_range(uc->unmapped_regions, i, 1);
+            continue;
         }
+        uc->memory_movein(uc, mr);
         mem_map(uc, initial_mr);
         g_array_remove_range(uc->unmapped_regions, i, 1);
     }
