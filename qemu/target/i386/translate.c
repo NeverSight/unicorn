@@ -22850,8 +22850,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (mod != 3) {
                 gen_lea_modrm(env, s, modrm);
                 gen_op_ld_v(s, ot, t0, s->A0);
+                /* The operand is written only when its RPL is raised, and
+                 * only then does its segment have to allow the write: the
+                 * address for that is formed here, in front of the label. */
                 a0 = tcg_temp_local_new(tcg_ctx);
-                tcg_gen_mov_tl(tcg_ctx, a0, s->A0);
+                tcg_gen_mov_tl(tcg_ctx, a0, SEG_A0_ST(s, ot));
             } else {
                 gen_op_mov_v_reg(s, ot, t0, rm);
                 a0 = NULL;
@@ -22865,9 +22868,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tcg_gen_andi_tl(tcg_ctx, t0, t0, ~3);
             tcg_gen_or_tl(tcg_ctx, t0, t0, t1);
             tcg_gen_movi_tl(tcg_ctx, t2, CC_Z);
+            if (mod != 3) {
+                gen_check_code_write(s);
+                tcg_gen_qemu_st_tl(tcg_ctx, t0, a0, s->mem_index,
+                                   ot | MO_LE);
+            }
             gen_set_label(tcg_ctx, label1);
             if (mod != 3) {
-                gen_op_st_v(s, ot, t0, a0);
                 tcg_temp_free(tcg_ctx, a0);
            } else {
                 gen_op_mov_reg_v(s, ot, rm, t0);

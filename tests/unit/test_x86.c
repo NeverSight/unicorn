@@ -14677,6 +14677,53 @@ static void test_x86_x87_store_fault_keeps_status(void)
     OK(uc_close(uc));
 }
 
+static void test_x86_count_writes(uc_engine *uc, uc_mem_type type,
+                                  uint64_t address, int size, int64_t value,
+                                  void *user_data)
+{
+    ++*(int *)user_data;
+}
+
+/* ARPL writes its operand only when it raises the RPL, and only then does
+ * the operand have to allow the write. The engine wrote it back every
+ * time. */
+static void test_x86_arpl_writes_when_raised(void)
+{
+    /* xor ebx, ebx; arpl [0x4000], bx; mov ebx, 3; arpl [0x4000], bx */
+    static const char code[] = "\x31\xdb\x63\x1d\x00\x40\x00\x00\xbb\x03\x00"
+                               "\x00\x00\x63\x1d\x00\x40\x00\x00";
+    /* mov ax, 0x20; mov es, ax; xor ebx, ebx; arpl es:[0x4000], bx;
+     * mov ebx, 3; arpl es:[0x4000], bx: a read-only segment */
+    static const char read_only[] =
+        "\x66\xb8\x20\x00\x8e\xc0\x31\xdb\x26\x63\x1d\x00\x40\x00\x00\xbb\x03"
+        "\x00\x00\x00\x26\x63\x1d\x00\x40\x00\x00";
+    uint32_t eip = 0, eflags = 0;
+    uint16_t word = 0;
+    uc_engine *uc;
+    uc_hook hook;
+    int writes = 0, vector;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0, 0x10000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x3000, code, sizeof(code) - 1));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, test_x86_count_writes,
+                   &writes, 1, 0));
+    OK(uc_emu_start(uc, 0x3000, 0x3008, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+    TEST_CHECK(writes == 0 && !(eflags & 0x40));
+    TEST_MSG("not raised: %d writes, eflags %x", writes, eflags);
+    OK(uc_emu_start(uc, 0x3008, 0x3000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+    OK(uc_mem_read(uc, 0x4000, &word, sizeof(word)));
+    TEST_CHECK(writes == 1 && (eflags & 0x40) && word == 3);
+    TEST_MSG("raised: %d writes, eflags %x, %x", writes, eflags, word);
+    OK(uc_close(uc));
+
+    vector = test_x86_segment_run(read_only, sizeof(read_only) - 1, &eip);
+    TEST_CHECK(vector == 13 && eip == 0x3014);
+    TEST_MSG("read only: vector %d eip %x", vector, eip);
+}
+
 /* A far call, far return or IRET uses the stack through SS as a push or a
  * pop does: a slot that does not lie within the segment is #SS(0). */
 static void test_x86_far_transfer_stack_limit(void)
@@ -22591,6 +22638,7 @@ TEST_LIST = {
     {"test_x86_bound_reads_in_order", test_x86_bound_reads_in_order},
     {"test_x86_x87_store_fault_keeps_status",
      test_x86_x87_store_fault_keeps_status},
+    {"test_x86_arpl_writes_when_raised", test_x86_arpl_writes_when_raised},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},
