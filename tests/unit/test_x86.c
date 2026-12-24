@@ -5,7 +5,8 @@
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
    code, memory or block callback, and after a run started from one;
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
-   SGDT and x87 images; LAR, SMSW, LTR and far transfers in protected mode. */
+   SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
+   levels and the task register in protected mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12718,6 +12719,26 @@ static void test_x86_protected_gate(uc_engine *uc, int selector, int target,
     OK(uc_mem_write(uc, 0x1000 + selector, gate, sizeof(gate)));
 }
 
+/* The task register as a snapshot of a machine has it: the TSS of
+ * test_x86_protected_open, with the busy type. */
+static void test_x86_protected_task(uc_engine *uc)
+{
+    uc_x86_mmr tr = {0x48, 0x1800, 0x67, 0x8b00};
+
+    OK(uc_reg_write(uc, UC_X86_REG_TR, &tr));
+}
+
+static void test_x86_vector_hook(uc_engine *uc, uint32_t intno, void *user_data)
+{
+    *(int *)user_data = (int)intno;
+    OK(uc_emu_stop(uc));
+}
+
+/* 15 bytes at 0x300000: push 0x33; push 0x1fe800; push 0x2b; push 0x30000f;
+ * retf. Ring 3 goes on at 0x30000f, with its stack below 0x1fe800. */
+#define X86_ENTER_RING3                                                        \
+    "\x6a\x33\x68\x00\xe8\x1f\x00\x6a\x2b\x68\x0f\x00\x30\x00\xcb"
+
 /* LAR leaves bits 19:16 of its result undefined. Intel processors give the
  * descriptor's own bits there, the top of the segment limit; they were
  * zero. */
@@ -12816,6 +12837,49 @@ static void test_x86_far_transfer_marks_code_accessed(void)
         TEST_MSG("case %zu: cs %04x access %02x", i, cs, access);
         OK(uc_close(uc));
     }
+}
+
+/* An inner call through a call gate takes its stack from the TSS the task
+ * register caches. The cached type is the busy one on a processor, and in
+ * a new engine: only the available one was accepted, and the call aborted
+ * the host process. A task register that holds no TSS is #TS. */
+static void test_x86_inner_call_task_register(void)
+{
+    /* in ring 3: call far 0x63:0, a gate to 0x18:0x300016; nop */
+    static const char code[] =
+        X86_ENTER_RING3 "\x9a\x00\x00\x00\x00\x63\x00\x90";
+    uc_x86_mmr none = {0x48, 0x1800, 0x67, 0};
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t esp = 0, frame[4] = {0};
+    uint16_t cs = 0, ss = 0;
+    int vector = -1;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    test_x86_protected_gate(uc, 0x60, 0x18, 0x300016, 3);
+    test_x86_protected_task(uc);
+    OK(uc_emu_start(uc, 0x300000, 0x300017, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_SS, &ss));
+    OK(uc_reg_read(uc, UC_X86_REG_ESP, &esp));
+    OK(uc_mem_read(uc, 0x1ffc00 - 16, frame, sizeof(frame)));
+    TEST_CHECK(cs == 0x18 && ss == 0x50 && esp == 0x1ffc00 - 16 &&
+               LEINT32(frame[0]) == 0x300016 && LEINT32(frame[1]) == 0x2b &&
+               LEINT32(frame[2]) == 0x1fe800 && LEINT32(frame[3]) == 0x33);
+    TEST_MSG("cs %04x ss %04x esp %08x frame %08x %08x %08x %08x", cs, ss, esp,
+             frame[0], frame[1], frame[2], frame[3]);
+    OK(uc_close(uc));
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    test_x86_protected_gate(uc, 0x60, 0x18, 0x300016, 3);
+    OK(uc_reg_write(uc, UC_X86_REG_TR, &none));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x300000, 0x300017, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == 10 && cs == 0x2b);
+    TEST_MSG("vector %d cs %04x", vector, cs);
+    OK(uc_close(uc));
 }
 
 // Porting to BE: Only uc_mem_read/write needs endian fixing
@@ -20455,6 +20519,7 @@ TEST_LIST = {
     {"test_x86_ltr_null_selector", test_x86_ltr_null_selector},
     {"test_x86_far_transfer_marks_code_accessed",
      test_x86_far_transfer_marks_code_accessed},
+    {"test_x86_inner_call_task_register", test_x86_inner_call_task_register},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

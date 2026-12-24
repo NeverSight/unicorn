@@ -4,7 +4,8 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: the limit bits in LAR; no null
- *  selector for LTR; far transfers mark code segments accessed.
+ *  selector for LTR; far transfers mark code segments accessed; a task
+ *  register without a TSS is a fault, not an abort.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -137,12 +138,26 @@ static inline void load_seg_vm(CPUX86State *env, int seg, int selector)
                            DESC_A_MASK | (3 << DESC_DPL_SHIFT));
 }
 
+/* The task register's cached type is a busy TSS on a processor: LTR and a
+ * task switch leave it so, the reset state has it and so does a snapshot
+ * of a machine. QEMU's own LTR kept the available type there, and only
+ * that was accepted. Either says how wide the TSS is. */
+static bool cached_tss_shift(CPUX86State *env, int *shift)
+{
+    int type = (env->tr.flags >> DESC_TYPE_SHIFT) & 0xf;
+
+    if (!(env->tr.flags & DESC_P_MASK) || (type & 5) != 1) {
+        return false;
+    }
+    *shift = type >> 3;
+    return true;
+}
+
 static inline void get_ss_esp_from_tss(CPUX86State *env, uint32_t *ss_ptr,
                                        uint32_t *esp_ptr, int dpl,
                                        uintptr_t retaddr)
 {
-    X86CPU *cpu = env_archcpu(env);
-    int type, index, shift;
+    int index, shift;
 
 #if 0
     {
@@ -158,14 +173,12 @@ static inline void get_ss_esp_from_tss(CPUX86State *env, uint32_t *ss_ptr,
     }
 #endif
 
-    if (!(env->tr.flags & DESC_P_MASK)) {
-        cpu_abort(CPU(cpu), "invalid tss");
+    if (!cached_tss_shift(env, &shift)) {
+        /* No TSS to take the stack from. No processor gets there, but a
+         * caller can write such a task register: the task faults, the
+         * host does not abort. */
+        raise_exception_err_ra(env, EXCP0A_TSS, env->tr.selector & 0xfffc, retaddr);
     }
-    type = (env->tr.flags >> DESC_TYPE_SHIFT) & 0xf;
-    if ((type & 7) != 1) {
-        cpu_abort(CPU(cpu), "invalid tss type");
-    }
-    shift = type >> 3;
     index = (dpl * 4 + 2) << shift;
     if (index + (4 << shift) - 1 > env->tr.limit) {
         raise_exception_err_ra(env, EXCP0A_TSS, env->tr.selector & 0xfffc, retaddr);
@@ -850,7 +863,6 @@ static void do_interrupt_protected(CPUX86State *env, int intno, int is_int,
 
 static inline target_ulong get_rsp_from_tss(CPUX86State *env, int level)
 {
-    X86CPU *cpu = env_archcpu(env);
     int index;
 
 #if 0
@@ -859,7 +871,7 @@ static inline target_ulong get_rsp_from_tss(CPUX86State *env, int level)
 #endif
 
     if (!(env->tr.flags & DESC_P_MASK)) {
-        cpu_abort(CPU(cpu), "invalid tss");
+        raise_exception_err(env, EXCP0A_TSS, env->tr.selector & 0xfffc);
     }
     index = 8 * level + 4;
     if ((index + 7) > env->tr.limit) {
