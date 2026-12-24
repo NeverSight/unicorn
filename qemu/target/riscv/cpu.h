@@ -18,7 +18,7 @@
  */
 /* Modified by NeverD contributors, 2026-12-23: the Zba, Zbb, Zbc, Zbs,
    Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa, Zfhmin and Zawrs
-   configuration. */
+   configuration; the floating-point status is part of the saved state. */
 
 #ifndef RISCV_CPU_H
 #define RISCV_CPU_H
@@ -193,13 +193,14 @@ struct CPURISCVState {
     /* physical memory protection */
     pmp_table_t pmp_state;
 
-    /* machine specific rdtime callback */
-    uint64_t (*rdtime_fn)(void);
-
     /* True if in debugger mode.  */
     bool debugger;
 
+    /* The floating-point flags and modes, which contexts save */
     float_status fp_status;
+
+    /* machine specific rdtime callback */
+    uint64_t (*rdtime_fn)(void);
 
     /* Fields from here on are preserved across CPU reset. */
     QEMUTimer *timer; /* Internal timer */

@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -991,7 +992,40 @@ static void test_riscv_priv(void)
     TEST_ASSERT(reg_value == 0);
 }
 
-TEST_LIST = {
+/* The floating-point status lay past the saved CPU state, so a restored
+ * context kept the engine's FP flags, and a CSR access in a context wrote
+ * past it. In a context, only the floating-point CSRs are accessible. */
+static void test_riscv_context_fp_status(void)
+{
+    uc_engine *uc;
+    uc_context *ctx;
+    uint64_t fflags = 0x15, zero = 0, frm = 3, val = 0;
+
+    OK(uc_open(UC_ARCH_RISCV, UC_MODE_RISCV64, &uc));
+    OK(uc_reg_write(uc, UC_RISCV_REG_FFLAGS, &fflags));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    OK(uc_reg_write(uc, UC_RISCV_REG_FFLAGS, &zero));
+    OK(uc_context_reg_read(ctx, UC_RISCV_REG_FFLAGS, &val));
+    TEST_CHECK(val == 0x15);
+    OK(uc_context_reg_write(ctx, UC_RISCV_REG_FRM, &frm));
+    OK(uc_context_reg_read(ctx, UC_RISCV_REG_FCSR, &val));
+    TEST_CHECK(val == (0x15 | 3 << 5));
+    TEST_MSG("fcsr %llx", (unsigned long long)val);
+    uc_assert_err(UC_ERR_ARG,
+                  uc_context_reg_read(ctx, UC_RISCV_REG_MSTATUS, &val));
+    OK(uc_context_restore(uc, ctx));
+    OK(uc_context_free(ctx));
+    OK(uc_reg_read(uc, UC_RISCV_REG_FFLAGS, &val));
+    TEST_CHECK(val == 0x15);
+    TEST_MSG("restored fflags %llx", (unsigned long long)val);
+    OK(uc_reg_read(uc, UC_RISCV_REG_FRM, &val));
+    TEST_CHECK(val == 3);
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"test_riscv_context_fp_status", test_riscv_context_fp_status},
+             
     {"test_riscv32_nop", test_riscv32_nop},
     {"test_riscv64_nop", test_riscv64_nop},
     {"test_riscv64_fsgnj_d_cpu_feature", test_riscv64_fsgnj_d_cpu_feature},

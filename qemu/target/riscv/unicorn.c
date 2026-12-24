@@ -2,7 +2,9 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-22: CSR access at any privilege
- * level. */
+ * level.
+ * Modified by NeverD contributors, 2026-12-23: CSR access in a context keeps
+ * to the context's state; the floating-point status is saved with it. */
 
 #include "uc_priv.h"
 #include "sysemu/cpus.h"
@@ -138,12 +140,60 @@ static uc_err reg_write_priv(CPURISCVState *env, target_ulong value)
     return UC_ERR_OK;
 }
 
+/* A CSR access, as a debugger makes it. A context holds the CPU state alone,
+ * without the configuration riscv_csrrw reads: there, only the floating-point
+ * CSRs, whose accessors keep to the state, are accessible, with the effects
+ * of their accessors. */
+static int csr_access(CPURISCVState *env, bool in_context, int csrno,
+                      target_ulong *old_value, target_ulong new_value,
+                      target_ulong write_mask)
+{
+    target_ulong val;
+
+    if (!in_context) {
+        return riscv_csrrw_debug(env, csrno, old_value, new_value, write_mask);
+    }
+    switch (csrno) {
+    case CSR_FFLAGS:
+        val = riscv_cpu_get_fflags(env);
+        break;
+    case CSR_FRM:
+        val = env->frm;
+        break;
+    case CSR_FCSR:
+        val = (riscv_cpu_get_fflags(env) << FSR_AEXC_SHIFT) |
+              (env->frm << FSR_RD_SHIFT);
+        break;
+    default:
+        return -1;
+    }
+    if (write_mask) {
+        new_value = (val & ~write_mask) | (new_value & write_mask);
+        env->mstatus |= MSTATUS_FS;
+        switch (csrno) {
+        case CSR_FFLAGS:
+            riscv_cpu_set_fflags(env, new_value & (FSR_AEXC >> FSR_AEXC_SHIFT));
+            break;
+        case CSR_FRM:
+            env->frm = new_value & (FSR_RD >> FSR_RD_SHIFT);
+            break;
+        default:
+            env->frm = (new_value & FSR_RD) >> FSR_RD_SHIFT;
+            riscv_cpu_set_fflags(env, (new_value & FSR_AEXC) >> FSR_AEXC_SHIFT);
+            break;
+        }
+    }
+    *old_value = val;
+    return 0;
+}
+
 DEFAULT_VISIBILITY
 uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
                 size_t *size)
 {
     CPURISCVState *env = _env;
     uc_err ret = UC_ERR_ARG;
+    bool in_context = mode & UC_MODE_CONTEXT_REGS;
 
     if (regid >= UC_RISCV_REG_X0 && regid <= UC_RISCV_REG_X31) {
 #ifdef TARGET_RISCV64
@@ -168,7 +218,10 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
 #endif
         /* The API accesses CSRs as a debugger does, at any privilege
          * level. A failed access left val unset and reported success. */
-        if (riscv_csrrw_debug(env, csrno, &val, -1, 0) < 0) {
+        if (csr_access(env, in_context, csrno, &val, -1, 0) < 0) {
+            if (in_context) {
+                return UC_ERR_ARG; /* not a deprecated register */
+            }
             ret = UC_ERR_ARG;
         } else {
 #ifdef TARGET_RISCV64
@@ -217,6 +270,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
 {
     CPURISCVState *env = _env;
     uc_err ret = UC_ERR_ARG;
+    bool in_context = mode & UC_MODE_CONTEXT_REGS;
 
     if (regid >= UC_RISCV_REG_X0 && regid <= UC_RISCV_REG_X31) {
 #ifdef TARGET_RISCV64
@@ -236,12 +290,20 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         int csrno = csrno_map[regid - UC_RISCV_REG_USTATUS];
 #ifdef TARGET_RISCV64
         CHECK_REG_TYPE(uint64_t);
-        if (riscv_csrrw_debug(env, csrno, &val, *(uint64_t *)value, -1) < 0) {
+        if (csr_access(env, in_context, csrno, &val, *(uint64_t *)value,
+                       -1) < 0) {
+            if (in_context) {
+                return UC_ERR_ARG; /* not a deprecated register */
+            }
             ret = UC_ERR_ARG;
         }
 #else
         CHECK_REG_TYPE(uint32_t);
-        if (riscv_csrrw_debug(env, csrno, &val, *(uint32_t *)value, -1) < 0) {
+        if (csr_access(env, in_context, csrno, &val, *(uint32_t *)value,
+                       -1) < 0) {
+            if (in_context) {
+                return UC_ERR_ARG; /* not a deprecated register */
+            }
             ret = UC_ERR_ARG;
         }
 #endif
