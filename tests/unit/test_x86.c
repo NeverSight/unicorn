@@ -7,7 +7,7 @@
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
    levels and the task register in protected mode; CR0.ET in real mode; far
-   transfers in long mode. */
+   transfers and returns in long mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13354,6 +13354,35 @@ static void test_x86_64_code_with_l_and_d(void)
     OK(uc_close(uc));
 }
 
+/* A return may load a null stack selector only into 64-bit code below ring
+ * 3, and the selector carries that ring as its RPL. IRETQ took a null
+ * selector with any RPL, and for 32-bit code too. */
+static void test_x86_64_iret_null_stack_selector(void)
+{
+    static const struct {
+        const char *code; /* push ss; push rsp; pushfq; push cs; */
+        int vector;       /* lea rax, [rip + 3]; push rax; iretq; nop */
+    } cases[] = {
+        {"\x6a\x00\x54\x9c\x6a\x08\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcf\x90",
+         -1},
+        {"\x6a\x02\x54\x9c\x6a\x08\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcf\x90",
+         13},
+        {"\x6a\x00\x54\x9c\x6a\x30\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcf\x90",
+         13},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        int vector;
+
+        test_x86_long_open(&uc, cases[i].code, 17);
+        vector = test_x86_long_run(uc, 0x300010);
+        TEST_CHECK(vector == cases[i].vector);
+        TEST_MSG("case %zu: vector %d", i, vector);
+        OK(uc_close(uc));
+    }
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21006,6 +21035,8 @@ TEST_LIST = {
      test_x86_64_far_transfer_stack_pointer},
     {"test_x86_64_far_transfer_target", test_x86_64_far_transfer_target},
     {"test_x86_64_code_with_l_and_d", test_x86_64_code_with_l_and_d},
+    {"test_x86_64_iret_null_stack_selector",
+     test_x86_64_iret_null_stack_selector},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

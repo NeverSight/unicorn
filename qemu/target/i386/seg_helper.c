@@ -11,7 +11,8 @@
  *  fault, not an abort.
  *  Long mode: far transfers keep their frame at RSP in 64-bit code, give
  *  32-bit code a 32-bit stack pointer, take canonical or 32-bit targets and
- *  refuse a code segment with L and D.
+ *  refuse a code segment with L and D; returns take a null stack selector for
+ *  64-bit code alone.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2400,9 +2401,10 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
                   new_ss, new_esp);
         if ((new_ss & 0xfffc) == 0) {
 #ifdef TARGET_X86_64
-            /* NULL ss is allowed in long mode if cpl != 3 */
-            /* XXX: test CS64? */
-            if ((env->hflags & HF_LMA_MASK) && rpl != 3) {
+            /* A null stack selector is for a return to 64-bit code below
+             * ring 3, and carries that ring as its RPL. */
+            if ((env->hflags & HF_LMA_MASK) && (e2 & DESC_L_MASK) &&
+                rpl != 3 && (new_ss & 3) == rpl) {
                 null_ss = true;
                 ss_e2 = DESC_B_MASK; /* XXX: should not be needed? */
             } else
