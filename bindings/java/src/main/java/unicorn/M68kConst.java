@@ -53,6 +53,17 @@ public interface M68kConst {
     public static final int UC_M68K_REG_CR_ITT1 = 31;
     public static final int UC_M68K_REG_CR_DTT0 = 32;
     public static final int UC_M68K_REG_CR_DTT1 = 33;
-    public static final int UC_M68K_REG_ENDING = 34;
+    public static final int UC_M68K_REG_FP0 = 34;
+    public static final int UC_M68K_REG_FP1 = 35;
+    public static final int UC_M68K_REG_FP2 = 36;
+    public static final int UC_M68K_REG_FP3 = 37;
+    public static final int UC_M68K_REG_FP4 = 38;
+    public static final int UC_M68K_REG_FP5 = 39;
+    public static final int UC_M68K_REG_FP6 = 40;
+    public static final int UC_M68K_REG_FP7 = 41;
+    public static final int UC_M68K_REG_FPCR = 42;
+    public static final int UC_M68K_REG_FPSR = 43;
+    public static final int UC_M68K_REG_FPIAR = 44;
+    public static final int UC_M68K_REG_ENDING = 45;
 
 }

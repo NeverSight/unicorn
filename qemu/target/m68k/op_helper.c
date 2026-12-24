@@ -16,6 +16,9 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+
+/* Modified by NeverD contributors, 2026-12-23: CMP2, and the PC after a CHK2
+   trap. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -967,7 +970,8 @@ void HELPER(chk)(CPUM68KState *env, int32_t val, int32_t ub)
     }
 }
 
-void HELPER(chk2)(CPUM68KState *env, int32_t val, int32_t lb, int32_t ub)
+void HELPER(chk2)(CPUM68KState *env, int32_t val, int32_t lb, int32_t ub,
+                  int ilen)
 {
     /*
      * From the specs:
@@ -991,10 +995,18 @@ void HELPER(chk2)(CPUM68KState *env, int32_t val, int32_t lb, int32_t ub)
 
         /* flags have been modified by gen_flush_flags() */
         env->cc_op = CC_OP_FLAGS;
-        /* Adjust PC to end of the insn.  */
-        env->pc += 4;
+        /* Adjust PC to end of the insn, which the extension word and the
+           operand's own extension words make 4 to 10 bytes long.  */
+        env->pc += ilen;
 
         cs->exception_index = EXCP_CHK;
         cpu_loop_exit(cs);
     }
+}
+
+void HELPER(cmp2)(CPUM68KState *env, int32_t val, int32_t lb, int32_t ub)
+{
+    /* The flags of CHK2 (above), without the exception */
+    env->cc_z = val != lb && val != ub;
+    env->cc_c = lb <= ub ? val < lb || val > ub : val > ub && val < lb;
 }

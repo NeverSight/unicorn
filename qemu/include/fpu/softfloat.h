@@ -2,7 +2,7 @@
  * QEMU float support
  * Modified by NeverD contributors, 2026-12-19: use an unsigned sign mask.
  * Modified by NeverD contributors, 2026-12-23: declare the float64r32
- * routines.
+ * routines; m68k takes every floatx80 encoding.
  *
  * The code in this source file is derived from release 2a of the SoftFloat
  * IEC/IEEE Floating-point Arithmetic Package. Those parts of the code (and
@@ -699,7 +699,18 @@ static inline int floatx80_is_any_nan(floatx80 a)
 *----------------------------------------------------------------------------*/
 static inline bool floatx80_invalid_encoding(floatx80 a)
 {
+#if defined(TARGET_M68K)
+    /*
+     * The m68k FPU takes every encoding: its integer bit may be clear in
+     * zeros, denormals, unnormals, infinities and NaNs, and for an infinity
+     * or a NaN it is either. Its own infinity has the bit clear. See the
+     * M68000 family programmer's reference manual, 1.6 Floating-Point Data
+     * Types. The m68k helpers normalize unnormals before arithmetic.
+     */
+    return false;
+#else
     return (a.low & (1ULL << 63)) == 0 && (a.high & 0x7FFF) != 0;
+#endif
 }
 
 #define floatx80_zero make_floatx80(0x0000, 0x0000000000000000LL)

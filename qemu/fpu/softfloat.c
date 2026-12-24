@@ -2,7 +2,8 @@
  * QEMU float support
  * Modified by NeverD contributors, 2026-12-23: negate fused multiply-add
  * results after rounding; round double operands once to single precision,
- * for PowerPC only.
+ * for PowerPC only; the m68k scale of the extended exponent field 0; the
+ * quotient of floatx80_modrem for exponent differences of 64 and more.
  *
  * The code in this source file is derived from release 2a of the SoftFloat
  * IEC/IEEE Floating-point Arithmetic Package. Those parts of the code (and
@@ -4061,6 +4062,18 @@ static float64
 | `zSigPtr', respectively.
 *----------------------------------------------------------------------------*/
 
+/*
+ * The exponent an extended exponent field of 0 stands for. The m68k format
+ * gives it the scale of a field of 0, 2^-16383, like the other fields, and
+ * its integer bit counts: a denormal is 0.f and a pseudo-denormal 1.f times
+ * that. Intel's gives it the scale of a field of 1, 2^-16382.
+ */
+#if defined(TARGET_M68K)
+#define FLOATX80_EXP0 0
+#else
+#define FLOATX80_EXP0 1
+#endif
+
 void normalizeFloatx80Subnormal(uint64_t aSig, int32_t *zExpPtr,
                                 uint64_t *zSigPtr)
 {
@@ -4068,7 +4081,7 @@ void normalizeFloatx80Subnormal(uint64_t aSig, int32_t *zExpPtr,
 
     shiftCount = clz64(aSig);
     *zSigPtr = aSig<<shiftCount;
-    *zExpPtr = 1 - shiftCount;
+    *zExpPtr = FLOATX80_EXP0 - shiftCount;
 }
 
 /*----------------------------------------------------------------------------
@@ -4152,7 +4165,7 @@ floatx80 roundAndPackFloatx80(int8_t roundingPrecision, flag zSign,
                     == float_tininess_before_rounding)
                 || ( zExp < 0 )
                 || ( zSig0 <= zSig0 + roundIncrement );
-            shift64RightJamming( zSig0, 1 - zExp, &zSig0 );
+            shift64RightJamming( zSig0, FLOATX80_EXP0 - zExp, &zSig0 );
             zExp = 0;
             roundBits = zSig0 & roundMask;
             if (isTiny && roundBits) {
@@ -4165,7 +4178,7 @@ floatx80 roundAndPackFloatx80(int8_t roundingPrecision, flag zSign,
                 uint64_t truncated = zSig0 & ~roundMask;
 
                 zSig0 += roundIncrement;
-                if ( (int64_t) zSig0 < 0 ) zExp = 1;
+                if ( (int64_t) zSig0 < 0 ) zExp = FLOATX80_EXP0;
                 roundIncrement = roundMask + 1;
                 if ( roundNearestEven && ( roundBits<<1 == roundIncrement ) ) {
                     roundMask |= roundIncrement;
@@ -4245,7 +4258,7 @@ floatx80 roundAndPackFloatx80(int8_t roundingPrecision, flag zSign,
                 || ( zExp < 0 )
                 || ! increment
                 || ( zSig0 < UINT64_C(0xFFFFFFFFFFFFFFFF) );
-            shift64ExtraRightJamming( zSig0, zSig1, 1 - zExp, &zSig0, &zSig1 );
+            shift64ExtraRightJamming( zSig0, zSig1, FLOATX80_EXP0 - zExp, &zSig0, &zSig1 );
             zExp = 0;
             if (isTiny && zSig1) {
                 float_raise(float_flag_underflow, status);
@@ -4276,7 +4289,7 @@ floatx80 roundAndPackFloatx80(int8_t roundingPrecision, flag zSign,
                 ++zSig0;
                 zSig0 &=
                     ~ ( ( (uint64_t) ( zSig1<<1 ) == 0 ) & roundNearestEven );
-                if ( (int64_t) zSig0 < 0 ) zExp = 1;
+                if ( (int64_t) zSig0 < 0 ) zExp = FLOATX80_EXP0;
                 status->floatx80_rounded_up = zSig0 != truncated;
             }
             return packFloatx80( zSign, zExp, zSig0 );
@@ -6106,7 +6119,8 @@ floatx80 floatx80_round_to_int(floatx80 a, float_status *status)
 static inline void floatx80_value_exps(int32_t *aExp, uint64_t aSig,
                                        int32_t *bExp, uint64_t bSig)
 {
-    if (unlikely(*aExp == 0 || *bExp == 0)) {
+    /* on m68k the field 0 keeps its own scale */
+    if (FLOATX80_EXP0 && unlikely(*aExp == 0 || *bExp == 0)) {
         *aExp += *aExp == 0 && (aSig >> 63);
         *bExp += *bExp == 0 && (bSig >> 63);
     }
@@ -6132,7 +6146,7 @@ static floatx80 addFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
             }
             return a;
         }
-        if ( bExp == 0 ) --expDiff;
+        if ( bExp == 0 ) expDiff -= FLOATX80_EXP0;
         shift64ExtraRightJamming( bSig, 0, expDiff, &bSig, &zSig1 );
         zExp = aExp;
     }
@@ -6145,7 +6159,7 @@ static floatx80 addFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
                                 floatx80_infinity_high,
                                 floatx80_infinity_low);
         }
-        if ( aExp == 0 ) ++expDiff;
+        if ( aExp == 0 ) expDiff += FLOATX80_EXP0;
         shift64ExtraRightJamming( aSig, 0, - expDiff, &aSig, &zSig1 );
         zExp = bExp;
     }
@@ -6159,6 +6173,13 @@ static floatx80 addFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
         zSig1 = 0;
         zSig0 = aSig + bSig;
         if ( aExp == 0 ) {
+#if defined(TARGET_M68K)
+            /* two pseudo-denormals carry into the field 1 */
+            if (zSig0 < aSig) {
+                zExp = 0;
+                goto shiftRight1;
+            }
+#endif
             if (zSig0 == 0) {
                 return packFloatx80(zSign, 0, 0);
             }
@@ -6210,8 +6231,8 @@ static floatx80 subFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
         return floatx80_default_nan(status);
     }
     if ( aExp == 0 ) {
-        aExp = 1;
-        bExp = 1;
+        aExp = FLOATX80_EXP0;
+        bExp = FLOATX80_EXP0;
     }
     zSig1 = 0;
     if ( bSig < aSig ) goto aBigger;
@@ -6225,7 +6246,7 @@ static floatx80 subFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
         return packFloatx80(zSign ^ 1, floatx80_infinity_high,
                             floatx80_infinity_low);
     }
-    if ( aExp == 0 ) ++expDiff;
+    if ( aExp == 0 ) expDiff += FLOATX80_EXP0;
     shift128RightJamming( aSig, 0, - expDiff, &aSig, &zSig1 );
  bBigger:
     sub128( bSig, 0, aSig, zSig1, &zSig0, &zSig1 );
@@ -6239,7 +6260,7 @@ static floatx80 subFloatx80Sigs(floatx80 a, floatx80 b, flag zSign,
         }
         return a;
     }
-    if ( bExp == 0 ) --expDiff;
+    if ( bExp == 0 ) expDiff -= FLOATX80_EXP0;
     shift128RightJamming( bSig, 0, expDiff, &bSig, &zSig1 );
  aBigger:
     sub128( aSig, 0, bSig, zSig1, &zSig0, &zSig1 );
@@ -6460,6 +6481,8 @@ floatx80 floatx80_div(floatx80 a, floatx80 b, float_status *status)
 floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod, uint64_t *quotient,
                          float_status *status)
 {
+    bool looped;
+    int shift;
     flag aSign, zSign;
     int32_t aExp, bExp, expDiff, aExpOrig;
     uint64_t aSig0, aSig1, bSig;
@@ -6522,6 +6545,13 @@ floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod, uint64_t *quotient,
     *quotient = q = ( bSig <= aSig0 );
     if ( q ) aSig0 -= bSig;
     expDiff -= 64;
+    /*
+     * The first digit below takes 64 bits of quotient, as the remainder
+     * starts 64 bits up, and pushes the one bit above out of the 64; each
+     * later one takes 62, and so does the remainder's shift, which leaves
+     * the last digit 2 bits short of the final one's weight.
+     */
+    looped = false;
     while ( 0 < expDiff ) {
         q = estimateDiv128To64( aSig0, aSig1, bSig );
         q = ( 2 < q ) ? q - 2 : 0;
@@ -6529,8 +6559,8 @@ floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod, uint64_t *quotient,
         sub128( aSig0, aSig1, term0, term1, &aSig0, &aSig1 );
         shortShift128Left( aSig0, aSig1, 62, &aSig0, &aSig1 );
         expDiff -= 62;
-        *quotient <<= 62;
-        *quotient += q;
+        *quotient = looped ? (*quotient << 62) + q : q;
+        looped = true;
     }
     expDiff += 64;
     if ( 0 < expDiff ) {
@@ -6544,8 +6574,9 @@ floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod, uint64_t *quotient,
             ++q;
             sub128( aSig0, aSig1, term0, term1, &aSig0, &aSig1 );
         }
-        if (expDiff < 64) {
-            *quotient <<= expDiff;
+        shift = looped ? expDiff - 2 : expDiff;
+        if (shift < 64) {
+            *quotient <<= shift;
         } else {
             *quotient = 0;
         }
@@ -8285,11 +8316,12 @@ static inline int floatx80_compare_internal(floatx80 a, floatx80 b,
             return 1 - (2 * aSign);
         }
     } else {
-        /* Compare pseudo-denormals by value. */
-        if ((a.high & 0x7fff) == 0 && (a.low >> 63)) {
+        /* Compare pseudo-denormals by value; on m68k the fields compare
+           as the values do. */
+        if (FLOATX80_EXP0 && (a.high & 0x7fff) == 0 && (a.low >> 63)) {
             ++a.high;
         }
-        if ((b.high & 0x7fff) == 0 && (b.low >> 63)) {
+        if (FLOATX80_EXP0 && (b.high & 0x7fff) == 0 && (b.low >> 63)) {
             ++b.high;
         }
         if (a.low == b.low && a.high == b.high) {

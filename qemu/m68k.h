@@ -1313,6 +1313,11 @@
 #define helper_redf64 helper_redf64_m68k
 #define helper_firound helper_firound_m68k
 #define cpu_m68k_set_fpcr cpu_m68k_set_fpcr_m68k
+#define cpu_m68k_get_fpsr cpu_m68k_get_fpsr_m68k
+#define cpu_m68k_set_fpsr cpu_m68k_set_fpsr_m68k
+#define helper_get_fpsr helper_get_fpsr_m68k
+#define helper_fetoxm1 helper_fetoxm1_m68k
+#define helper_set_fpsr helper_set_fpsr_m68k
 #define helper_fitrunc helper_fitrunc_m68k
 #define helper_set_fpcr helper_set_fpcr_m68k
 #define helper_fsround helper_fsround_m68k
@@ -1433,6 +1438,7 @@
 #define helper_bfffo_mem helper_bfffo_mem_m68k
 #define helper_chk helper_chk_m68k
 #define helper_chk2 helper_chk2_m68k
+#define helper_cmp2 helper_cmp2_m68k
 #define floatx80_mod floatx80_mod_m68k
 #define floatx80_getman floatx80_getman_m68k
 #define floatx80_getexp floatx80_getexp_m68k

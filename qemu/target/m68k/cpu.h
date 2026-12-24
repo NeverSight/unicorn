@@ -18,6 +18,10 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+/* Modified by NeverD contributors, 2026-12-23: the MOVE from SR privilege,
+   TRAPcc and 68010 and 68020 instruction set features; FPIAR; FPSR with
+   the accrued exceptions. */
+
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
 
@@ -103,6 +107,7 @@ typedef struct CPUM68KState {
     FPReg fp_result;
     uint32_t fpcr;
     uint32_t fpsr;
+    uint32_t fpiar;
     float_status fp_status;
 
     uint64_t mactmp;
@@ -189,6 +194,8 @@ void cpu_m68k_set_ccr(CPUM68KState *env, uint32_t);
 uint32_t cpu_m68k_get_sr(CPUM68KState *env);
 void cpu_m68k_set_sr(CPUM68KState *env, uint32_t);
 void cpu_m68k_set_fpcr(CPUM68KState *env, uint32_t val);
+uint32_t cpu_m68k_get_fpsr(CPUM68KState *env);
+void cpu_m68k_set_fpsr(CPUM68KState *env, uint32_t val);
 
 
 /*
@@ -491,6 +498,14 @@ enum m68k_features {
     M68K_FEATURE_RTD,
     M68K_FEATURE_CHK2,
     M68K_FEATURE_MOVEP,
+    M68K_FEATURE_MOVEFROMSR_PRIV, /* MOVE from SR is privileged (68010+, ColdFire). */
+    M68K_FEATURE_TRAPCC, /* TRAPcc (68020+). */
+    /* MOVEC, MOVES and MOVE from CCR, which came with MOVE from SR turning
+       privileged (68010+). */
+    M68K_FEATURE_M68010_ISA,
+    /* EXTB.L, LINK.L, PACK and UNPK, and TST and CMPI of more operand kinds
+       (68020+). */
+    M68K_FEATURE_M68020_ISA,
 };
 
 static inline int m68k_feature(CPUM68KState *env, int feature)

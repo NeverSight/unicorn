@@ -3,6 +3,7 @@
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
+/* Modified by NeverD contributors, 2026-12-23: the FPU registers. */
 
 #ifndef UNICORN_M68K_H
 #define UNICORN_M68K_H
@@ -70,6 +71,21 @@ typedef enum uc_m68k_reg {
     UC_M68K_REG_CR_ITT1,
     UC_M68K_REG_CR_DTT0,
     UC_M68K_REG_CR_DTT1,
+
+    // FPU data registers, 80-bit extended precision values of 10 bytes: the
+    // 64-bit mantissa, then the 16-bit sign and exponent, as UC_X86_REG_FP0
+    UC_M68K_REG_FP0,
+    UC_M68K_REG_FP1,
+    UC_M68K_REG_FP2,
+    UC_M68K_REG_FP3,
+    UC_M68K_REG_FP4,
+    UC_M68K_REG_FP5,
+    UC_M68K_REG_FP6,
+    UC_M68K_REG_FP7,
+    // FPU control, status and instruction address registers, 32 bits
+    UC_M68K_REG_FPCR,
+    UC_M68K_REG_FPSR,
+    UC_M68K_REG_FPIAR,
 
     UC_M68K_REG_ENDING, // <-- mark the end of the list of registers
 } uc_m68k_reg;

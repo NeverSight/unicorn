@@ -19,7 +19,17 @@
  */
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data,
    condition codes around code hooks, reserved FPU predicates and FPU
-   operands too wide for a data register. */
+   operands too wide for a data register.
+   Modified by NeverD contributors, 2026-12-23: the MOVE from SR
+   privilege; TRAPcc, TPF, TRAPV and RTR; CMP2, the PC after a CHK2 trap,
+   and CMP2 and CHK2 operands that are not control addresses, and their
+   base register; stores to PC-relative and immediate operands, and TAS of
+   an address register; BKPT; the exception for operands an instruction
+   does not take; the operands each 680x0 instruction takes; the 68010 and
+   68020 instructions the 68000 lacks; CHK2 and CMP2 of words and long
+   words; PACK and UNPK; FDBcc and FTRAPcc; FPIAR keeps what FMOVE writes;
+   the memory order of FMOVEM's control registers; FPSR with the accrued
+   exceptions; FETOXM1. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -120,6 +130,7 @@ typedef struct DisasContext {
 #define MAX_TO_RELEASE 8
     int release_count;
     TCGv release[MAX_TO_RELEASE];
+    uint16_t insn; /* first word of the instruction being translated */
 
     // Unicorn
     struct uc_struct *uc;
@@ -323,9 +334,16 @@ static void gen_exception(DisasContext *s, uint32_t dest, int nr)
     s->base.is_jmp = DISAS_NORETURN;
 }
 
-static inline void gen_addr_fault(DisasContext *s)
+/*
+ * An operand the instruction does not take, such as an address register
+ * where data is required: the word is not an instruction, so the processor
+ * takes the illegal instruction exception, or for an F-line (FPU)
+ * instruction the line F exception. Upstream QEMU raises an address error.
+ */
+static inline void gen_invalid_operand(DisasContext *s)
 {
-    gen_exception(s, s->base.pc_next, EXCP_ADDRESS);
+    gen_exception(s, s->base.pc_next,
+                  (s->insn & 0xf000) == 0xf000 ? EXCP_LINEF : EXCP_ILLEGAL);
 }
 
 /*
@@ -946,10 +964,20 @@ static TCGv gen_ea_mode(CPUM68KState *env, DisasContext *s, int mode, int reg0,
         switch (reg0) {
         case 0: /* Absolute short.  */
         case 1: /* Absolute long.  */
+            goto do_indirect;
         case 2: /* pc displacement  */
         case 3: /* pc index+displacement.  */
+            /* Not alterable: no store, nor a load that keeps its address
+               for a store (addrp), before anything is read. */
+            if (what == EA_STORE || addrp) {
+                return tcg_ctx->NULL_QREG;
+            }
             goto do_indirect;
         case 4: /* Immediate.  */
+            /* Nor is an immediate. */
+            if (what == EA_STORE || addrp) {
+                return tcg_ctx->NULL_QREG;
+            }
             /* Sign extend values for consistency.  */
             switch (opsize) {
             case OS_BYTE:
@@ -1226,8 +1254,12 @@ static int gen_ea_mode_fp(CPUM68KState *env, DisasContext *s, int mode,
         switch (reg0) {
         case 0: /* Absolute short.  */
         case 1: /* Absolute long.  */
+            goto do_indirect;
         case 2: /* pc displacement  */
         case 3: /* pc index+displacement.  */
+            if (what == EA_STORE) {
+                return -1; /* not alterable */
+            }
             goto do_indirect;
         case 4: /* Immediate.  */
             if (what == EA_STORE) {
@@ -1521,7 +1553,7 @@ static void gen_exit_tb(DisasContext *s)
         result = gen_ea(env, s, insn, opsize, tcg_ctx->NULL_QREG, addrp,         \
                         op_sign ? EA_LOADS : EA_LOADU, IS_USER(s));     \
         if (IS_NULL_QREG(result)) {                                     \
-            gen_addr_fault(s);                                          \
+            gen_invalid_operand(s);                                          \
             return;                                                     \
         }                                                               \
     } while (0)
@@ -1530,7 +1562,7 @@ static void gen_exit_tb(DisasContext *s)
         TCGv ea_result = gen_ea(env, s, insn, opsize, val, addrp,       \
                                 EA_STORE, IS_USER(s));                  \
         if (IS_NULL_QREG(ea_result)) {                                  \
-            gen_addr_fault(s);                                          \
+            gen_invalid_operand(s);                                          \
             return;                                                     \
         }                                                               \
     } while (0)
@@ -1872,7 +1904,7 @@ DISAS_INSN(abcd_reg)
 DISAS_INSN(abcd_mem)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src, dest, addr;
+    TCGv src, dest, addr = tcg_ctx->NULL_QREG; /* set by the load below */
 
     gen_flush_flags(s); /* !Z is sticky */
 
@@ -1911,7 +1943,7 @@ DISAS_INSN(sbcd_reg)
 DISAS_INSN(sbcd_mem)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src, dest, addr;
+    TCGv src, dest, addr = tcg_ctx->NULL_QREG; /* set by the load below */
 
     gen_flush_flags(s); /* !Z is sticky */
 
@@ -2099,8 +2131,8 @@ DISAS_INSN(movem)
     switch (mode) {
     case 0: /* data register direct */
     case 1: /* addr register direct */
-    do_addr_fault:
-        gen_addr_fault(s);
+    invalid_operand:
+        gen_invalid_operand(s);
         return;
 
     case 2: /* indirect */
@@ -2109,14 +2141,14 @@ DISAS_INSN(movem)
     case 3: /* indirect post-increment */
         if (!is_load) {
             /* post-increment is not allowed */
-            goto do_addr_fault;
+            goto invalid_operand;
         }
         break;
 
     case 4: /* indirect pre-decrement */
         if (is_load) {
             /* pre-decrement is not allowed */
-            goto do_addr_fault;
+            goto invalid_operand;
         }
         /*
          * We want a bare copy of the address reg, without any pre-decrement
@@ -2127,7 +2159,7 @@ DISAS_INSN(movem)
     default:
         tmp = gen_lea_mode(env, s, mode, reg0, opsize);
         if (IS_NULL_QREG(tmp)) {
-            goto do_addr_fault;
+            goto invalid_operand;
         }
         break;
     }
@@ -2509,7 +2541,7 @@ DISAS_INSN(cas)
 
     addr = gen_lea(env, s, insn, opsize);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -2748,7 +2780,7 @@ DISAS_INSN(lea)
     reg = AREG(insn, 9);
     tmp = gen_lea(env, s, insn, OS_LONG);
     if (IS_NULL_QREG(tmp)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
     tcg_gen_mov_i32(tcg_ctx, reg, tmp);
@@ -2835,9 +2867,12 @@ DISAS_INSN(swap)
     gen_logic_cc(s, reg, OS_LONG);
 }
 
+/* With no debugger to acknowledge the breakpoint cycle the processor takes
+ * the illegal instruction exception. EXCP_DEBUG left the run loop and came
+ * back to this instruction, forever. */
 DISAS_INSN(bkpt)
 {
-    gen_exception(s, s->base.pc_next, EXCP_DEBUG);
+    gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
 }
 
 DISAS_INSN(pea)
@@ -2847,7 +2882,7 @@ DISAS_INSN(pea)
 
     tmp = gen_lea(env, s, insn, OS_LONG);
     if (IS_NULL_QREG(tmp)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
     gen_push(s, tmp);
@@ -2904,6 +2939,11 @@ DISAS_INSN(tas)
     TCGv src1;
     TCGv addr;
 
+    /* Data alterable operands only: not an address register */
+    if (extract32(insn, 3, 3) == 1) {
+        gen_invalid_operand(s);
+        return;
+    }
     dest = tcg_temp_new(tcg_ctx);
     SRC_EA(env, src1, OS_BYTE, 1, &addr);
     gen_logic_cc(s, src1, OS_BYTE);
@@ -3052,6 +3092,156 @@ DISAS_INSN(rtd)
     gen_jmp(s, tmp);
 }
 
+/*
+ * PACK and UNPK convert between two unpacked BCD digits, in bits 11-8 and
+ * 3-0 of a word, and a packed byte, adding the adjustment word that follows
+ * the opcode to the unpacked form. The condition codes do not change. In
+ * memory the unpacked digits are a big endian word: through -(An) its low
+ * byte, at the higher address, comes first.
+ */
+DISAS_INSN(pack)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    uint16_t adj = read_im16(env, s);
+    TCGv src = tcg_temp_new(tcg_ctx);
+    TCGv hi = tcg_temp_new(tcg_ctx);
+
+    if (insn & 8) {
+        TCGv lo_byte = gen_ea_mode(env, s, 4, REG(insn, 0), OS_BYTE,
+                                   tcg_ctx->NULL_QREG, NULL, EA_LOADU,
+                                   IS_USER(s));
+        TCGv hi_byte = gen_ea_mode(env, s, 4, REG(insn, 0), OS_BYTE,
+                                   tcg_ctx->NULL_QREG, NULL, EA_LOADU,
+                                   IS_USER(s));
+
+        tcg_gen_deposit_i32(tcg_ctx, src, lo_byte, hi_byte, 8, 8);
+    } else {
+        tcg_gen_mov_i32(tcg_ctx, src, DREG(insn, 0));
+    }
+    tcg_gen_addi_i32(tcg_ctx, src, src, adj);
+    tcg_gen_shri_i32(tcg_ctx, hi, src, 4);
+    tcg_gen_andi_i32(tcg_ctx, hi, hi, 0xf0);
+    tcg_gen_andi_i32(tcg_ctx, src, src, 0x0f);
+    tcg_gen_or_i32(tcg_ctx, src, src, hi);
+    if (insn & 8) {
+        gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, src, NULL, EA_STORE,
+                    IS_USER(s));
+    } else {
+        tcg_gen_deposit_i32(tcg_ctx, DREG(insn, 9), DREG(insn, 9), src, 0, 8);
+    }
+    tcg_temp_free(tcg_ctx, hi);
+    tcg_temp_free(tcg_ctx, src);
+}
+
+DISAS_INSN(unpk)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    uint16_t adj = read_im16(env, s);
+    TCGv src;
+    TCGv word = tcg_temp_new(tcg_ctx);
+    TCGv hi = tcg_temp_new(tcg_ctx);
+
+    if (insn & 8) {
+        src = gen_ea_mode(env, s, 4, REG(insn, 0), OS_BYTE,
+                          tcg_ctx->NULL_QREG, NULL, EA_LOADU, IS_USER(s));
+    } else {
+        src = DREG(insn, 0);
+    }
+    tcg_gen_shli_i32(tcg_ctx, hi, src, 4);
+    tcg_gen_andi_i32(tcg_ctx, hi, hi, 0x0f00);
+    tcg_gen_andi_i32(tcg_ctx, word, src, 0x0f);
+    tcg_gen_or_i32(tcg_ctx, word, word, hi);
+    tcg_gen_addi_i32(tcg_ctx, word, word, adj);
+    if (insn & 8) {
+        gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, word, NULL, EA_STORE,
+                    IS_USER(s));
+        tcg_gen_shri_i32(tcg_ctx, hi, word, 8);
+        gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, hi, NULL, EA_STORE,
+                    IS_USER(s));
+    } else {
+        tcg_gen_deposit_i32(tcg_ctx, DREG(insn, 9), DREG(insn, 9), word, 0,
+                            16);
+    }
+    tcg_temp_free(tcg_ctx, hi);
+    tcg_temp_free(tcg_ctx, word);
+}
+
+/* TRAPcc and TRAPV raise the trap exception when c holds, reporting the
+ * PC of the next instruction. */
+static void do_trapcc(DisasContext *s, DisasCompare *c)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (c->tcond != TCG_COND_NEVER) {
+        TCGLabel *over = NULL;
+
+        update_cc_op(s);
+        if (c->tcond != TCG_COND_ALWAYS) {
+            /* Jump over if !c. */
+            over = gen_new_label(tcg_ctx);
+            tcg_gen_brcond_i32(tcg_ctx, tcg_invert_cond(c->tcond), c->v1,
+                               c->v2, over);
+        }
+        tcg_gen_movi_i32(tcg_ctx, QREG_PC, s->pc);
+        gen_raise_exception(tcg_ctx, EXCP_TRAPCC);
+        if (over != NULL) {
+            gen_set_label(tcg_ctx, over);
+        } else {
+            s->base.is_jmp = DISAS_NORETURN;
+        }
+    }
+    free_cond(tcg_ctx, c);
+}
+
+DISAS_INSN(trapcc)
+{
+    DisasCompare c;
+
+    /* Consume and discard the immediate operand. */
+    switch (extract32(insn, 0, 3)) {
+    case 2: /* trapcc.w */
+        (void)read_im16(env, s);
+        break;
+    case 3: /* trapcc.l */
+        (void)read_im32(env, s);
+        break;
+    case 4: /* trapcc (no operand) */
+        break;
+    default:
+        /* trapcc registered with only valid opmodes */
+        g_assert_not_reached();
+    }
+
+    gen_cc_cond(&c, s, extract32(insn, 8, 4));
+    do_trapcc(s, &c);
+}
+
+DISAS_INSN(trapv)
+{
+    DisasCompare c;
+
+    gen_cc_cond(&c, s, 9); /* V set */
+    do_trapcc(s, &c);
+}
+
+/* RTR: the condition codes, then the PC, from the stack */
+DISAS_INSN(rtr)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv pc, ccr, sp;
+
+    sp = tcg_temp_new(tcg_ctx);
+    ccr = gen_load(s, OS_WORD, QREG_SP, 0, IS_USER(s));
+    tcg_gen_addi_i32(tcg_ctx, sp, QREG_SP, 2);
+    pc = gen_load(s, OS_LONG, sp, 0, IS_USER(s));
+    tcg_gen_addi_i32(tcg_ctx, QREG_SP, sp, 4);
+    gen_set_sr(s, ccr, true);
+    gen_jmp(s, pc);
+    tcg_temp_free(tcg_ctx, sp);
+    tcg_temp_free(tcg_ctx, ccr);
+    tcg_temp_free(tcg_ctx, pc);
+}
+
 DISAS_INSN(rts)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -3073,7 +3263,7 @@ DISAS_INSN(jump)
      */
     tmp = gen_lea(env, s, insn, OS_LONG);
     if (IS_NULL_QREG(tmp)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
     if ((insn & 0x40) == 0) {
@@ -4242,7 +4432,7 @@ DISAS_INSN(bfext_mem)
 
     addr = gen_lea(env, s, insn, OS_UNSIZED);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -4379,7 +4569,7 @@ DISAS_INSN(bfop_mem)
 
     addr = gen_lea(env, s, insn, OS_UNSIZED);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -4518,7 +4708,7 @@ DISAS_INSN(bfins_mem)
 
     addr = gen_lea(env, s, insn, OS_UNSIZED);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -4603,17 +4793,18 @@ DISAS_INSN(chk2)
     }
 
     ext = read_im16(env, s);
-    if ((ext & 0x0800) == 0) {
-        gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
+
+    /* Control addressing modes only */
+    addr1 = gen_lea(env, s, insn, OS_UNSIZED);
+    if (IS_NULL_QREG(addr1)) {
+        gen_invalid_operand(s);
         return;
     }
-
-    addr1 = gen_lea(env, s, insn, OS_UNSIZED);
     addr2 = tcg_temp_new(tcg_ctx);
     tcg_gen_addi_i32(tcg_ctx, addr2, addr1, opsize_bytes(opsize));
 
+    /* addr1 may be the address register itself: not freed here */
     bound1 = gen_load(s, opsize, addr1, 1, IS_USER(s));
-    tcg_temp_free(tcg_ctx, addr1);
     bound2 = gen_load(s, opsize, addr2, 1, IS_USER(s));
     tcg_temp_free(tcg_ctx, addr2);
 
@@ -4625,7 +4816,14 @@ DISAS_INSN(chk2)
     }
 
     gen_flush_flags(s);
-    gen_helper_chk2(tcg_ctx, tcg_ctx->cpu_env, reg, bound1, bound2);
+    if ((ext & 0x0800) == 0) {
+        gen_helper_cmp2(tcg_ctx, tcg_ctx->cpu_env, reg, bound1, bound2);
+    } else {
+        TCGv_i32 ilen = tcg_const_i32(tcg_ctx, s->pc - s->base.pc_next);
+
+        gen_helper_chk2(tcg_ctx, tcg_ctx->cpu_env, reg, bound1, bound2, ilen);
+        tcg_temp_free_i32(tcg_ctx, ilen);
+    }
     tcg_temp_free(tcg_ctx, reg);
     tcg_temp_free(tcg_ctx, bound1);
     tcg_temp_free(tcg_ctx, bound2);
@@ -4728,7 +4926,9 @@ DISAS_INSN(move_from_sr)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv sr;
 
-    if (IS_USER(s) && !m68k_feature(env, M68K_FEATURE_M68000)) {
+    /* Unprivileged on the 68000 alone; M68K_FEATURE_M68000 here names the
+       whole 680x0 family. */
+    if (IS_USER(s) && m68k_feature(env, M68K_FEATURE_MOVEFROMSR_PRIV)) {
         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
         return;
     }
@@ -4766,7 +4966,7 @@ DISAS_INSN(moves)
 
     addr = gen_lea(env, s, insn, opsize);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -5002,10 +5202,10 @@ static void gen_load_fcr(DisasContext *s, TCGv res, int reg)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     switch (reg) {
     case M68K_FPIAR:
-        tcg_gen_movi_i32(tcg_ctx, res, 0);
+        tcg_gen_ld_i32(tcg_ctx, res, tcg_ctx->cpu_env, offsetof(CPUM68KState, fpiar));
         break;
     case M68K_FPSR:
-        tcg_gen_ld_i32(tcg_ctx, res, tcg_ctx->cpu_env, offsetof(CPUM68KState, fpsr));
+        gen_helper_get_fpsr(tcg_ctx, res, tcg_ctx->cpu_env);
         break;
     case M68K_FPCR:
         tcg_gen_ld_i32(tcg_ctx, res, tcg_ctx->cpu_env, offsetof(CPUM68KState, fpcr));
@@ -5018,9 +5218,10 @@ static void gen_store_fcr(DisasContext *s, TCGv val, int reg)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     switch (reg) {
     case M68K_FPIAR:
+        tcg_gen_st_i32(tcg_ctx, val, tcg_ctx->cpu_env, offsetof(CPUM68KState, fpiar));
         break;
     case M68K_FPSR:
-        tcg_gen_st_i32(tcg_ctx, val, tcg_ctx->cpu_env, offsetof(CPUM68KState, fpsr));
+        gen_helper_set_fpsr(tcg_ctx, tcg_ctx->cpu_env, val);
         break;
     case M68K_FPCR:
         gen_helper_set_fpcr(tcg_ctx, tcg_ctx->cpu_env, val);
@@ -5090,9 +5291,16 @@ static void gen_op_fmove_fcr(CPUM68KState *env, DisasContext *s,
         break;
     }
 
+    /* to memory, no (An)+ and nothing PC-relative; from memory, no -(An) */
+    if (is_write ? mode == 3 || (mode == 7 && (REG(insn, 0) == 2 ||
+                                               REG(insn, 0) == 3))
+                 : mode == 4) {
+        gen_invalid_operand(s);
+        return;
+    }
     tmp = gen_lea(env, s, insn, OS_LONG);
     if (IS_NULL_QREG(tmp)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -5108,25 +5316,34 @@ static void gen_op_fmove_fcr(CPUM68KState *env, DisasContext *s,
      *
      */
 
+    /*
+     * The listed registers are in memory in the order FPCR, FPSR, FPIAR
+     * from the lowest address, as the programmer's reference manual gives
+     * them; -(An) stores them from the last, at the highest address.
+     */
     if (is_write && mode == 4) {
-        for (i = 2; i >= 0; i--, mask >>= 1) {
-            if (mask & 1) {
-                gen_qemu_store_fcr(s, addr, 1 << i);
-                if (mask != 1) {
+        for (i = 0; i < 3; i++) {
+            int reg = 1 << i; /* FPIAR, then FPSR, then FPCR */
+
+            if (mask & reg) {
+                gen_qemu_store_fcr(s, addr, reg);
+                if (mask & ~((reg << 1) - 1)) {
                     tcg_gen_subi_i32(tcg_ctx, addr, addr, opsize_bytes(OS_LONG));
                 }
             }
-       }
-       tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), addr);
+        }
+        tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), addr);
     } else {
-        for (i = 0; i < 3; i++, mask >>= 1) {
-            if (mask & 1) {
+        for (i = 2; i >= 0; i--) {
+            int reg = 1 << i; /* FPCR, then FPSR, then FPIAR */
+
+            if (mask & reg) {
                 if (is_write) {
-                    gen_qemu_store_fcr(s, addr, 1 << i);
+                    gen_qemu_store_fcr(s, addr, reg);
                 } else {
-                    gen_qemu_load_fcr(s, addr, 1 << i);
+                    gen_qemu_load_fcr(s, addr, reg);
                 }
-                if (mask != 1 || mode == 3) {
+                if ((mask & (reg - 1)) || mode == 3) {
                     tcg_gen_addi_i32(tcg_ctx, addr, addr, opsize_bytes(OS_LONG));
                 }
             }
@@ -5155,7 +5372,7 @@ static void gen_op_fmovem(CPUM68KState *env, DisasContext *s,
 
     addr = gen_lea(env, s, insn, opsize);
     if (IS_NULL_QREG(addr)) {
-        gen_addr_fault(s);
+        gen_invalid_operand(s);
         return;
     }
 
@@ -5235,7 +5452,7 @@ DISAS_INSN(fpu)
         opsize = ext_opsize(ext, 10);
         if (gen_ea_fp(env, s, insn, opsize, cpu_src,
                       EA_STORE, IS_USER(s)) == -1) {
-            gen_addr_fault(s);
+            gen_invalid_operand(s);
         }
         gen_helper_ftst(tcg_ctx, tcg_ctx->cpu_env, cpu_src);
         tcg_temp_free_ptr(tcg_ctx, cpu_src);
@@ -5258,7 +5475,7 @@ DISAS_INSN(fpu)
         cpu_src = gen_fp_result_ptr(tcg_ctx);
         if (gen_ea_fp(env, s, insn, opsize, cpu_src,
                       EA_LOADS, IS_USER(s)) == -1) {
-            gen_addr_fault(s);
+            gen_invalid_operand(s);
             return;
         }
     } else {
@@ -5294,6 +5511,9 @@ DISAS_INSN(fpu)
         break;
     case 0x45: /* fdsqrt */
         gen_helper_fdsqrt(tcg_ctx, tcg_ctx->cpu_env, cpu_dest, cpu_src);
+        break;
+    case 0x08: /* fetoxm1 */
+        gen_helper_fetoxm1(tcg_ctx, tcg_ctx->cpu_env, cpu_dest, cpu_src);
         break;
     case 0x06: /* flognp1 */
         gen_helper_flognp1(tcg_ctx, tcg_ctx->cpu_env, cpu_dest, cpu_src);
@@ -5627,6 +5847,77 @@ DISAS_INSN(fbcc)
     gen_jmp_tb(s, 0, s->pc);
     gen_set_label(tcg_ctx, l1);
     gen_jmp_tb(s, 1, base + offset);
+}
+
+/* FDBcc: unless the FPU condition holds, decrement the low word of Dn and
+ * branch while it is not -1. The displacement counts from its own word. */
+DISAS_INSN(fdbcc)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    DisasCompare c;
+    TCGLabel *done;
+    TCGv reg = DREG(insn, 0);
+    TCGv tmp;
+    uint16_t ext;
+    int16_t offset;
+    uint32_t base;
+    int cond;
+
+    ext = read_im16(env, s);
+    cond = ext & 0x3f;
+    base = s->pc;
+    offset = (int16_t)read_im16(env, s);
+    if (!fpu_predicate_valid(cond)) {
+        disas_undef_fpu(env, s, insn);
+        return;
+    }
+    done = gen_new_label(tcg_ctx);
+    update_cc_op(s);
+    gen_fcc_cond(&c, s, cond);
+    tcg_gen_brcond_i32(tcg_ctx, c.tcond, c.v1, c.v2, done);
+    free_cond(tcg_ctx, &c);
+
+    tmp = tcg_temp_new(tcg_ctx);
+    tcg_gen_ext16s_i32(tcg_ctx, tmp, reg);
+    tcg_gen_addi_i32(tcg_ctx, tmp, tmp, -1);
+    gen_partset_reg(tcg_ctx, OS_WORD, reg, tmp);
+    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, tmp, -1, done);
+    tcg_temp_free(tcg_ctx, tmp);
+    gen_jmp_tb(s, 1, base + offset);
+    gen_set_label(tcg_ctx, done);
+    gen_jmp_tb(s, 0, s->pc);
+}
+
+/* FTRAPcc: the trap exception when the FPU condition holds, with no
+ * operand, a word or a long word of operand data, which it skips. */
+DISAS_INSN(ftrapcc)
+{
+    DisasCompare c;
+    uint16_t ext;
+    int cond;
+
+    ext = read_im16(env, s);
+    cond = ext & 0x3f;
+
+    switch (extract32(insn, 0, 3)) {
+    case 2: /* ftrapcc.w */
+        (void)read_im16(env, s);
+        break;
+    case 3: /* ftrapcc.l */
+        (void)read_im32(env, s);
+        break;
+    case 4: /* ftrapcc (no operand) */
+        break;
+    default:
+        /* ftrapcc registered with only valid opmodes */
+        g_assert_not_reached();
+    }
+    if (!fpu_predicate_valid(cond)) {
+        disas_undef_fpu(env, s, insn);
+        return;
+    }
+    gen_fcc_cond(&c, s, cond);
+    do_trapcc(s, &c);
 }
 
 DISAS_INSN(fscc)
@@ -6059,6 +6350,192 @@ register_opcode (CPUM68KState *env, disas_proc proc, uint16_t opcode, uint16_t m
  * Register m68k opcode handlers.  Order is important.
  * Later insn override earlier ones.
  */
+/*
+ * Effective address modes, one bit each: the seven register modes, then the
+ * five forms of mode 7, by its register field 0 to 4. Fields 5 to 7 of mode
+ * 7 name no operand.
+ */
+enum {
+    EAM_DN = 1 << 0,    /* Dn */
+    EAM_AN = 1 << 1,    /* An */
+    EAM_AI = 1 << 2,    /* (An) */
+    EAM_PI = 1 << 3,    /* (An)+ */
+    EAM_PD = 1 << 4,    /* -(An) */
+    EAM_DI = 1 << 5,    /* (d16,An) */
+    EAM_IX = 1 << 6,    /* (d8,An,Xn) and the 68020 forms */
+    EAM_AW = 1 << 7,    /* (xxx).W */
+    EAM_AL = 1 << 8,    /* (xxx).L */
+    EAM_PCDI = 1 << 9,  /* (d16,PC) */
+    EAM_PCIX = 1 << 10, /* (d8,PC,Xn) and the 68020 forms */
+    EAM_IMM = 1 << 11,  /* #imm */
+};
+
+/* The operand classes of the M68000 family programmer's reference manual */
+#define EAM_ALL  0x0fff
+#define EAM_DATA (EAM_ALL & ~EAM_AN)
+#define EAM_CTRL (EAM_AI | EAM_DI | EAM_IX | EAM_AW | EAM_AL | EAM_PCDI | \
+                  EAM_PCIX)
+#define EAM_ALT  (EAM_ALL & ~(EAM_PCDI | EAM_PCIX | EAM_IMM))
+#define EAM_DALT (EAM_ALT & ~EAM_AN)
+#define EAM_MALT (EAM_DALT & ~EAM_DN)
+#define EAM_CALT (EAM_CTRL & EAM_ALT)
+
+enum {
+    EAR_SIZED = 1,       /* bits 7-6 give the size, and 11 is none */
+    EAR_BYTE_NOT_AN = 2, /* no address register for a byte operand */
+    EAR_CCR_SR = 4,      /* #imm names CCR for a byte and SR for a word */
+    EAR_MOVE = 8,        /* MOVE: the destination is in bits 11-6 */
+};
+
+typedef struct EARule {
+    disas_proc handler;
+    uint16_t opcode;
+    uint16_t mask;
+    uint16_t modes;    /* on the 68000 */
+    uint16_t modes020; /* on the 68020 and later */
+    uint8_t flags;
+} EARule;
+
+static unsigned ea_mode_bit(unsigned mode, unsigned reg)
+{
+    if (mode < 7) {
+        return 1u << mode;
+    }
+    return reg <= 4 ? 1u << (7 + reg) : 0;
+}
+
+static bool ea_rule_allows(const EARule *r, unsigned modes, uint16_t op)
+{
+    unsigned size = (op >> 6) & 3;
+    unsigned bit = ea_mode_bit((op >> 3) & 7, op & 7);
+
+    if (r->flags & EAR_MOVE) {
+        /* sizes 1, 3 and 2: byte, word and long; MOVEA has no byte form */
+        bool byte = ((op >> 12) & 3) == 1;
+        unsigned dest = ea_mode_bit((op >> 6) & 7, (op >> 9) & 7);
+
+        return (bit & (byte ? EAM_DATA : EAM_ALL)) &&
+               (dest & (byte ? EAM_DALT : EAM_ALT));
+    }
+    if ((r->flags & EAR_SIZED) && size == 3) {
+        return false;
+    }
+    if ((r->flags & EAR_BYTE_NOT_AN) && size == 0) {
+        modes &= ~EAM_AN;
+    }
+    if ((r->flags & EAR_CCR_SR) && size != 2 && bit == EAM_IMM) {
+        return true;
+    }
+    return (modes & bit) != 0;
+}
+
+/*
+ * Registration gives an instruction every value of its effective address
+ * field, but each 680x0 instruction takes only the operands its entry in the
+ * programmer's reference manual lists, and with any other the word is an
+ * illegal instruction. A rule covers the opcodes in its range that still
+ * dispatch to its handler, so encodings that other instructions took, such
+ * as SBCD in the register forms of OR, keep theirs. The FPU instructions,
+ * whose valid operands depend on their extension word, check their own.
+ */
+static void restrict_m68k_operands(CPUM68KState *env)
+{
+    static const EARule rules[] = {
+        /* ORI, ANDI, SUBI, ADDI, EORI, CMPI */
+        {disas_arith_im, 0x0000, 0xff00, EAM_DALT, EAM_DALT,
+         EAR_SIZED | EAR_CCR_SR},
+        {disas_arith_im, 0x0200, 0xff00, EAM_DALT, EAM_DALT,
+         EAR_SIZED | EAR_CCR_SR},
+        {disas_arith_im, 0x0400, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_arith_im, 0x0600, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_arith_im, 0x0a00, 0xff00, EAM_DALT, EAM_DALT,
+         EAR_SIZED | EAR_CCR_SR},
+        {disas_arith_im, 0x0c00, 0xff00, EAM_DALT,
+         EAM_DALT | EAM_PCDI | EAM_PCIX, EAR_SIZED},
+        /* BTST, BCHG, BCLR, BSET with the bit number in Dn, then in #imm */
+        {disas_bitop_reg, 0x0100, 0xf1c0, EAM_DATA, EAM_DATA, 0},
+        {disas_bitop_reg, 0x0140, 0xf1c0, EAM_DALT, EAM_DALT, 0},
+        {disas_bitop_reg, 0x0180, 0xf1c0, EAM_DALT, EAM_DALT, 0},
+        {disas_bitop_reg, 0x01c0, 0xf1c0, EAM_DALT, EAM_DALT, 0},
+        {disas_bitop_im, 0x0800, 0xffc0, EAM_DATA & ~EAM_IMM,
+         EAM_DATA & ~EAM_IMM, 0},
+        {disas_bitop_im, 0x0840, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_bitop_im, 0x0880, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_bitop_im, 0x08c0, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_chk2, 0x00c0, 0xf9c0, EAM_CTRL, EAM_CTRL, 0},
+        {disas_cas, 0x08c0, 0xf9c0, EAM_MALT, EAM_MALT, 0},
+        {disas_moves, 0x0e00, 0xff00, EAM_MALT, EAM_MALT, EAR_SIZED},
+        {disas_move, 0x0000, 0xc000, 0, 0, EAR_MOVE},
+        /* NEGX, CLR, NEG, NOT, then the MOVEs of SR and CCR */
+        {disas_negx, 0x4000, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_clr, 0x4200, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_neg, 0x4400, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_not, 0x4600, 0xff00, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_move_from_sr, 0x40c0, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_move_from_ccr, 0x42c0, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_move_to_ccr, 0x44c0, 0xffc0, EAM_DATA, EAM_DATA, 0},
+        {disas_move_to_sr, 0x46c0, 0xffc0, EAM_DATA, EAM_DATA, 0},
+        {disas_chk, 0x4000, 0xf000, EAM_DATA, EAM_DATA, 0},
+        {disas_lea, 0x41c0, 0xf1c0, EAM_CTRL, EAM_CTRL, 0},
+        {disas_nbcd, 0x4800, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_pea, 0x4840, 0xffc0, EAM_CTRL, EAM_CTRL, 0},
+        /* MOVEM to memory, then from memory */
+        {disas_movem, 0x4880, 0xff80, EAM_CALT | EAM_PD, EAM_CALT | EAM_PD, 0},
+        {disas_movem, 0x4c80, 0xff80, EAM_CTRL | EAM_PI, EAM_CTRL | EAM_PI, 0},
+        {disas_tst, 0x4a00, 0xff00, EAM_DALT, EAM_ALL,
+         EAR_SIZED | EAR_BYTE_NOT_AN},
+        {disas_tas, 0x4ac0, 0xffc0, EAM_DALT, EAM_DALT, 0},
+        {disas_mull, 0x4c00, 0xffc0, EAM_DATA, EAM_DATA, 0},
+        {disas_divl, 0x4c40, 0xffc0, EAM_DATA, EAM_DATA, 0},
+        {disas_jump, 0x4e80, 0xff80, EAM_CTRL, EAM_CTRL, 0},
+        {disas_addsubq, 0x5000, 0xf000, EAM_ALT, EAM_ALT,
+         EAR_SIZED | EAR_BYTE_NOT_AN},
+        {disas_scc, 0x50c0, 0xf0c0, EAM_DALT, EAM_DALT, 0},
+        /* OR, SUB and ADD, CMP, EOR, AND: <ea>,Dn then Dn,<ea> */
+        {disas_or, 0x8000, 0xf100, EAM_DATA, EAM_DATA, EAR_SIZED},
+        {disas_or, 0x8100, 0xf100, EAM_MALT, EAM_MALT, EAR_SIZED},
+        {disas_divw, 0x80c0, 0xf0c0, EAM_DATA, EAM_DATA, 0},
+        {disas_addsub, 0x9000, 0xb100, EAM_ALL, EAM_ALL,
+         EAR_SIZED | EAR_BYTE_NOT_AN},
+        {disas_addsub, 0x9100, 0xb100, EAM_MALT, EAM_MALT, EAR_SIZED},
+        {disas_cmp, 0xb000, 0xf100, EAM_ALL, EAM_ALL,
+         EAR_SIZED | EAR_BYTE_NOT_AN},
+        {disas_eor, 0xb100, 0xf100, EAM_DALT, EAM_DALT, EAR_SIZED},
+        {disas_and, 0xc000, 0xf100, EAM_DATA, EAM_DATA, EAR_SIZED},
+        {disas_and, 0xc100, 0xf100, EAM_MALT, EAM_MALT, EAR_SIZED},
+        {disas_mulw, 0xc0c0, 0xf0c0, EAM_DATA, EAM_DATA, 0},
+        /* shifts and rotates of memory, then the bit field instructions */
+        {disas_shift_mem, 0xe0c0, 0xf0c0, EAM_MALT, EAM_MALT, 0},
+        {disas_rotate_mem, 0xe0c0, 0xf0c0, EAM_MALT, EAM_MALT, 0},
+        {disas_bfop_mem, 0xe8c0, 0xffc0, EAM_CTRL, EAM_CTRL, 0},
+        {disas_bfext_mem, 0xe8c0, 0xf8c0, EAM_CTRL, EAM_CTRL, 0},
+        {disas_bfop_mem, 0xeac0, 0xffc0, EAM_CALT, EAM_CALT, 0},
+        {disas_bfop_mem, 0xecc0, 0xffc0, EAM_CALT, EAM_CALT, 0},
+        {disas_bfop_mem, 0xedc0, 0xffc0, EAM_CTRL, EAM_CTRL, 0},
+        {disas_bfop_mem, 0xeec0, 0xffc0, EAM_CALT, EAM_CALT, 0},
+        {disas_bfins_mem, 0xefc0, 0xffc0, EAM_CALT, EAM_CALT, 0},
+    };
+    bool m68020 = m68k_feature(env, M68K_FEATURE_M68020_ISA);
+
+    for (size_t i = 0; i < ARRAY_SIZE(rules); i++) {
+        const EARule *r = &rules[i];
+        unsigned modes = m68020 ? r->modes020 : r->modes;
+        unsigned free_bits = ~r->mask & 0xffff;
+        unsigned sub = 0;
+
+        /* every opcode in the range: the subsets of its free bits */
+        do {
+            uint16_t op = r->opcode | sub;
+
+            if (env->opcode_table[op] == (void *)r->handler &&
+                !ea_rule_allows(r, modes, op)) {
+                env->opcode_table[op] = (void *)disas_undef;
+            }
+            sub = (sub - free_bits) & free_bits;
+        } while (sub != 0);
+    }
+}
+
 void register_m68k_insns (CPUM68KState *env)
 {
     /*
@@ -6082,7 +6559,7 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(undef,     0000, 0000);
     INSN(arith_im,  0080, fff8, CF_ISA_A);
     INSN(arith_im,  0000, ff00, M68000);
-    INSN(chk2,      00c0, f9c0, CHK2);
+    INSN(chk2,      00c0, ffc0, CHK2);
     INSN(bitrev,    00c0, fff8, CF_ISA_APLUSC);
     BASE(bitop_reg, 0100, f1c0);
     BASE(bitop_reg, 0140, f1c0);
@@ -6093,12 +6570,14 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(arith_im,  0200, ff00, M68000);
     INSN(undef,     02c0, ffc0, M68000);
     INSN(byterev,   02c0, fff8, CF_ISA_APLUSC);
+    INSN(chk2,      02c0, ffc0, CHK2);
     INSN(arith_im,  0480, fff8, CF_ISA_A);
     INSN(arith_im,  0400, ff00, M68000);
     INSN(undef,     04c0, ffc0, M68000);
     INSN(arith_im,  0600, ff00, M68000);
     INSN(undef,     06c0, ffc0, M68000);
     INSN(ff1,       04c0, fff8, CF_ISA_APLUSC);
+    INSN(chk2,      04c0, ffc0, CHK2);
     INSN(arith_im,  0680, fff8, CF_ISA_A);
     INSN(arith_im,  0c00, ff38, CF_ISA_A);
     INSN(arith_im,  0c00, ff00, M68000);
@@ -6108,7 +6587,7 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(bitop_im,  08c0, ffc0);
     INSN(arith_im,  0a80, fff8, CF_ISA_A);
     INSN(arith_im,  0a00, ff00, M68000);
-    INSN(moves,     0e00, ff00, M68000);
+    INSN(moves,     0e00, ff00, M68010_ISA);
     INSN(cas,       0ac0, ffc0, CAS);
     INSN(cas,       0cc0, ffc0, CAS);
     INSN(cas,       0ec0, ffc0, CAS);
@@ -6128,7 +6607,7 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(clr,       4200, ff00);
     BASE(undef,     42c0, ffc0);
     INSN(move_from_ccr, 42c0, fff8, CF_ISA_A);
-    INSN(move_from_ccr, 42c0, ffc0, M68000);
+    INSN(move_from_ccr, 42c0, ffc0, M68010_ISA);
     INSN(neg,       4480, fff8, CF_ISA_A);
     INSN(neg,       4400, ff00, M68000);
     INSN(undef,     44c0, ffc0, M68000);
@@ -6137,7 +6616,7 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(not,       4600, ff00, M68000);
     BASE(move_to_sr, 46c0, ffc0);
     INSN(nbcd,      4800, ffc0, M68000);
-    INSN(linkl,     4808, fff8, M68000);
+    INSN(linkl,     4808, fff8, M68020_ISA);
     BASE(pea,       4840, ffc0);
     BASE(swap,      4840, fff8);
     INSN(bkpt,      4848, fff8, BKPT);
@@ -6146,7 +6625,8 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(movem,     4880, fb80, M68000);
     BASE(ext,       4880, fff8);
     BASE(ext,       48c0, fff8);
-    BASE(ext,       49c0, fff8);
+    INSN(ext,       49c0, fff8, CF_ISA_A);   /* extb.l */
+    INSN(ext,       49c0, fff8, M68020_ISA);
     BASE(tst,       4a00, ff00);
     INSN(tas,       4ac0, ffc0, CF_ISA_B);
     INSN(tas,       4ac0, ffc0, M68000);
@@ -6167,10 +6647,12 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(stop,      4e72, ffff);
     BASE(rte,       4e73, ffff);
     INSN(cf_movec,  4e7b, ffff, CF_ISA_A);
-    INSN(m68k_movec, 4e7a, fffe, M68000);
+    INSN(m68k_movec, 4e7a, fffe, M68010_ISA);
     BASE(nop,       4e71, ffff);
     INSN(rtd,       4e74, ffff, RTD);
     BASE(rts,       4e75, ffff);
+    INSN(trapv,     4e76, ffff, M68000);
+    INSN(rtr,       4e77, ffff, M68000);
     BASE(jump,      4e80, ffc0);
     BASE(jump,      4ec0, ffc0);
     INSN(addsubq,   5000, f080, M68000);
@@ -6178,6 +6660,11 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(scc,       50c0, f0f8, CF_ISA_A); /* Scc.B Dx   */
     INSN(scc,       50c0, f0c0, M68000);   /* Scc.B <EA> */
     INSN(dbcc,      50c8, f0f8, M68000);
+    /* after Scc, whose immediate and PC-relative forms these take */
+    INSN(trapcc,    50fa, f0fe, TRAPCC);   /* opmode 010, 011 */
+    INSN(trapcc,    50fc, f0ff, TRAPCC);   /* opmode 100 */
+    INSN(trapcc,    51fa, fffe, CF_ISA_A); /* TPF (trapf) opmode 010, 011 */
+    INSN(trapcc,    51fc, ffff, CF_ISA_A); /* TPF (trapf) opmode 100 */
     INSN(tpf,       51f8, fff8, CF_ISA_A);
 
     /* Branch instructions.  */
@@ -6195,6 +6682,8 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(divw,      80c0, f0c0);
     INSN(sbcd_reg,  8100, f1f8, M68000);
     INSN(sbcd_mem,  8108, f1f8, M68000);
+    INSN(pack,      8140, f1f0, M68020_ISA);
+    INSN(unpk,      8180, f1f0, M68020_ISA);
     BASE(addsub,    9000, f000);
     INSN(undef,     90c0, f0c0, CF_ISA_A);
     INSN(subx_reg,  9180, f1f8, CF_ISA_A);
@@ -6276,6 +6765,9 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(fbcc,      f280, ffc0, CF_FPU);
     INSN(fpu,       f200, ffc0, FPU);
     INSN(fscc,      f240, ffc0, FPU);
+    INSN(fdbcc,     f248, fff8, FPU);
+    INSN(ftrapcc,   f27a, fffe, FPU);       /* opmode 010, 011 */
+    INSN(ftrapcc,   f27c, ffff, FPU);       /* opmode 100 */
     INSN(fbcc,      f280, ff80, FPU);
     INSN(frestore,  f340, ffc0, CF_FPU);
     INSN(fsave,     f300, ffc0, CF_FPU);
@@ -6292,6 +6784,10 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(move16_mem, f600, ffe0, M68040);
     INSN(move16_reg, f620, fff8, M68040);
 #undef INSN
+
+    if (m68k_feature(env, M68K_FEATURE_M68000)) {
+        restrict_m68k_operands(env);
+    }
 }
 
 static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
@@ -6374,6 +6870,7 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     }
 
     insn = read_im16(env, dc);
+    dc->insn = insn;
 
     ((disas_proc)env->opcode_table[insn])(env, dc, insn);
     do_writebacks(dc);

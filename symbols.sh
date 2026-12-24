@@ -5715,6 +5715,11 @@ helper_extf64 \
 helper_redf64 \
 helper_firound \
 cpu_m68k_set_fpcr \
+cpu_m68k_get_fpsr \
+cpu_m68k_set_fpsr \
+helper_get_fpsr \
+helper_fetoxm1 \
+helper_set_fpsr \
 helper_fitrunc \
 helper_set_fpcr \
 helper_fsround \
@@ -5835,6 +5840,7 @@ helper_bfffo_reg \
 helper_bfffo_mem \
 helper_chk \
 helper_chk2 \
+helper_cmp2 \
 floatx80_mod \
 floatx80_getman \
 floatx80_getexp \
