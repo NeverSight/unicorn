@@ -137,7 +137,13 @@ module Sparc =
     let UC_SPARC_REG_XCC = 87
     let UC_SPARC_REG_PC = 88
     let UC_SPARC_REG_PSR = 89
-    let UC_SPARC_REG_ENDING = 90
+    let UC_SPARC_REG_FSR = 90
+    let UC_SPARC_REG_NPC = 91
+    let UC_SPARC_REG_PSTATE = 92
+    let UC_SPARC_REG_FPRS = 93
+    let UC_SPARC_REG_ASI = 94
+    let UC_SPARC_REG_GSR = 95
+    let UC_SPARC_REG_ENDING = 96
     let UC_SPARC_REG_O6 = 84
     let UC_SPARC_REG_I6 = 67
 

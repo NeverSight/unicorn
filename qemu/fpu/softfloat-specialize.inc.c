@@ -2,7 +2,8 @@
  * QEMU float support
  *
  * Modified by NeverD contributors, 2026-12-23: s390x NaN propagation;
- * signaling NaNs converted to float128 are quieted.
+ * signaling NaNs converted to float128 are quieted; the RISC-V invalid
+ * operation of an infinity times zero with a quiet NaN addend.
  *
  * The code in this source file is derived from release 2a of the SoftFloat
  * IEC/IEEE Floating-point Arithmetic Package. Those parts of the code (and
@@ -578,6 +579,16 @@ static int pickNaNMulAdd(FloatClass a_cls, FloatClass b_cls, FloatClass c_cls,
     } else {
         return 2;
     }
+#elif defined(TARGET_RISCV)
+    /*
+     * RISC-V: an infinity times zero is an invalid operation even with a
+     * quiet NaN addend. The result is the default NaN, as RISC-V always
+     * uses default_nan_mode.
+     */
+    if (infzero) {
+        float_raise(float_flag_invalid, status);
+    }
+    return 3;
 #elif defined(TARGET_PPC)
     /* For PPC, the (inf,zero,qnan) case sets InvalidOp, but we prefer
      * to return an input NaN if we have one (ie c) rather than generating

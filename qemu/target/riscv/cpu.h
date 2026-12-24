@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-23: the Zba, Zbb, Zbc and Zbs
+   configuration. */
 
 #ifndef RISCV_CPU_H
 #define RISCV_CPU_H
@@ -248,6 +250,10 @@ typedef struct RISCVCPU {
         bool ext_counters;
         bool ext_ifencei;
         bool ext_icsr;
+        bool ext_zba;
+        bool ext_zbb;
+        bool ext_zbc;
+        bool ext_zbs;
 
         char *priv_spec;
         char *user_spec;

@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-23: cpu_put_fsr. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -380,6 +381,17 @@ static void set_fsr(CPUSPARCState *env, target_ulong fsr)
         break;
     }
     set_float_rounding_mode(rnd_mode, &env->fp_status);
+}
+
+/* A write of the FSR as LDFSR or LDXFSR makes it, for the register API. */
+void cpu_put_fsr(CPUSPARCState *env, target_ulong fsr)
+{
+#ifdef TARGET_SPARC64
+    env->fsr = (fsr & FSR_LDXFSR_MASK) | (env->fsr & FSR_LDXFSR_OLDMASK);
+#else
+    env->fsr = (fsr & FSR_LDFSR_MASK) | (env->fsr & FSR_LDFSR_OLDMASK);
+#endif
+    set_fsr(env, env->fsr);
 }
 
 target_ulong helper_ldfsr(CPUSPARCState *env, target_ulong old_fsr,

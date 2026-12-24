@@ -1,0 +1,65 @@
+#
+# RISC-V Zba, Zbb, Zbc and Zbs instructions common to RV32 and RV64,
+# from upstream QEMU's target/riscv/insn32.decode.
+#
+# Adapted by NeverD contributors, 2026-12-23: the Zba, Zbb, Zbc and Zbs
+# subsets alone, in a decoder of their own beside the existing one.
+#
+# This program is free software; you can redistribute it and/or modify it
+# under the terms and conditions of the GNU General Public License,
+# version 2 or later, as published by the Free Software Foundation.
+#
+
+# Fields
+%rs2       20:5
+%rs1       15:5
+%rd        7:5
+%sh6       20:6
+
+# Argument sets; &r and &shift are those of the main decoder
+&r         rd rs1 rs2  !extern
+&shift     shamt rs1 rd  !extern
+&r2        rd rs1
+
+# Formats
+@r         .......   ..... ..... ... ..... ....... &r      %rs2 %rs1 %rd
+@r2        .......   ..... ..... ... ..... ....... &r2     %rs1 %rd
+@sh6       ......   ...... ..... ... ..... ....... &shift  shamt=%sh6 %rs1 %rd
+
+# Zba
+sh1add     0010000 .......... 010 ..... 0110011 @r
+sh2add     0010000 .......... 100 ..... 0110011 @r
+sh3add     0010000 .......... 110 ..... 0110011 @r
+
+# Zbb
+andn       0100000 .......... 111 ..... 0110011 @r
+orn        0100000 .......... 110 ..... 0110011 @r
+xnor       0100000 .......... 100 ..... 0110011 @r
+rol        0110000 .......... 001 ..... 0110011 @r
+ror        0110000 .......... 101 ..... 0110011 @r
+rori       011000 ...... ..... 101 ..... 0010011 @sh6
+clz        011000 000000 ..... 001 ..... 0010011 @r2
+ctz        011000 000001 ..... 001 ..... 0010011 @r2
+cpop       011000 000010 ..... 001 ..... 0010011 @r2
+sext_b     011000 000100 ..... 001 ..... 0010011 @r2
+sext_h     011000 000101 ..... 001 ..... 0010011 @r2
+max        0000101 .......... 110 ..... 0110011 @r
+maxu       0000101 .......... 111 ..... 0110011 @r
+min        0000101 .......... 100 ..... 0110011 @r
+minu       0000101 .......... 101 ..... 0110011 @r
+orc_b      001010 000111 ..... 101 ..... 0010011 @r2
+
+# Zbc
+clmul      0000101 .......... 001 ..... 0110011 @r
+clmulh     0000101 .......... 011 ..... 0110011 @r
+clmulr     0000101 .......... 010 ..... 0110011 @r
+
+# Zbs
+bclr       0100100 .......... 001 ..... 0110011 @r
+bclri      010010 ...... ..... 001 ..... 0010011 @sh6
+bext       0100100 .......... 101 ..... 0110011 @r
+bexti      010010 ...... ..... 101 ..... 0010011 @sh6
+binv       0110100 .......... 001 ..... 0110011 @r
+binvi      011010 ...... ..... 001 ..... 0010011 @sh6
+bset       0010100 .......... 001 ..... 0110011 @r
+bseti      001010 ...... ..... 001 ..... 0010011 @sh6

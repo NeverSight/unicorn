@@ -1371,6 +1371,8 @@
 #define riscv_raise_exception riscv_raise_exception_riscv64
 #define helper_raise_exception helper_raise_exception_riscv64
 #define helper_uc_riscv_exit helper_uc_riscv_exit_riscv64
+#define helper_clmul helper_clmul_riscv64
+#define helper_clmulr helper_clmulr_riscv64
 #define helper_csrrw helper_csrrw_riscv64
 #define helper_csrrs helper_csrrs_riscv64
 #define helper_csrrc helper_csrrc_riscv64

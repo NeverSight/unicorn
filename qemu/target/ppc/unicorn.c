@@ -2,7 +2,7 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-23: XER through its split
-   flags; AltiVec and VSX registers. */
+   flags; AltiVec and VSX registers; contexts without the SPR callbacks. */
 
 #include "qemu/osdep.h"
 #include "hw/ppc/ppc.h"
@@ -320,6 +320,40 @@ static int ppc_cpus_init(struct uc_struct *uc, const char *cpu_model)
     return 0;
 }
 
+/*
+ * A context leaves out spr_cb, the model's SPR access callbacks, names and
+ * reset values: the CPU's creation sets them once, and they are most of the
+ * CPU state. The context keeps its layout, so registers read from it as
+ * before.
+ */
+#define PPC_CONTEXT_SKIP offsetof(CPUPPCState, spr_cb)
+#define PPC_CONTEXT_RESUME \
+    (PPC_CONTEXT_SKIP + sizeof(((CPUPPCState *)0)->spr_cb))
+
+static uc_err ppc_context_save(struct uc_struct *uc, uc_context *context)
+{
+    const char *env = uc->cpu->env_ptr;
+
+    memcpy(context->data, env, PPC_CONTEXT_SKIP);
+    memcpy(context->data + PPC_CONTEXT_RESUME, env + PPC_CONTEXT_RESUME,
+           context->context_size - PPC_CONTEXT_RESUME);
+    return UC_ERR_OK;
+}
+
+static uc_err ppc_context_restore(struct uc_struct *uc, uc_context *context)
+{
+    char *env = uc->cpu->env_ptr;
+
+    if (context->arch != uc->arch ||
+        context->context_size != uc->cpu_context_size) {
+        return UC_ERR_ARG;
+    }
+    memcpy(env, context->data, PPC_CONTEXT_SKIP);
+    memcpy(env + PPC_CONTEXT_RESUME, context->data + PPC_CONTEXT_RESUME,
+           context->context_size - PPC_CONTEXT_RESUME);
+    return UC_ERR_OK;
+}
+
 DEFAULT_VISIBILITY
 void uc_init(struct uc_struct *uc)
 {
@@ -331,5 +365,7 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = ppc_get_pc;
     uc->cpus_init = ppc_cpus_init;
     uc->cpu_context_size = offsetof(CPUPPCState, uc);
+    uc->context_save = ppc_context_save;
+    uc->context_restore = ppc_context_restore;
     uc_common_init(uc);
 }

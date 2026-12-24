@@ -134,7 +134,13 @@ public interface SparcConst {
     public static final int UC_SPARC_REG_XCC = 87;
     public static final int UC_SPARC_REG_PC = 88;
     public static final int UC_SPARC_REG_PSR = 89;
-    public static final int UC_SPARC_REG_ENDING = 90;
+    public static final int UC_SPARC_REG_FSR = 90;
+    public static final int UC_SPARC_REG_NPC = 91;
+    public static final int UC_SPARC_REG_PSTATE = 92;
+    public static final int UC_SPARC_REG_FPRS = 93;
+    public static final int UC_SPARC_REG_ASI = 94;
+    public static final int UC_SPARC_REG_GSR = 95;
+    public static final int UC_SPARC_REG_ENDING = 96;
     public static final int UC_SPARC_REG_O6 = 84;
     public static final int UC_SPARC_REG_I6 = 67;
 

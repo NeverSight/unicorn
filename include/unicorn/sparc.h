@@ -1,5 +1,7 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2014-2017 */
+/* Modified by NeverD contributors, 2026-12-23: the FSR, NPC, PSTATE, FPRS,
+   ASI and GSR registers. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -158,6 +160,17 @@ typedef enum uc_sparc_reg {
     // pseudo register
     UC_SPARC_REG_PC, // program counter register
     UC_SPARC_REG_PSR,
+
+    // The FPU state register (64 bits on SPARC64) and the next PC. Y, the
+    // floating-point registers and the condition codes use the ids above.
+    UC_SPARC_REG_FSR,
+    UC_SPARC_REG_NPC,
+    // SPARC64: the processor state (PEF enables the FPU, with FPRS.FEF),
+    // the floating-point registers state, the default ASI and VIS's GSR.
+    UC_SPARC_REG_PSTATE,
+    UC_SPARC_REG_FPRS,
+    UC_SPARC_REG_ASI,
+    UC_SPARC_REG_GSR,
 
     UC_SPARC_REG_ENDING, // <-- mark the end of the list of registers
 

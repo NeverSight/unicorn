@@ -1,7 +1,8 @@
 #!/bin/bash
 # Modified by NeverD contributors, 2026-12-19: remove unused x86 execution and FP aliases.
 # Modified by NeverD contributors, 2026-12-23: rename every symbol two targets
-# define, and the aliases added by hand.
+# define, and the aliases added by hand; the RISC-V carry-less multiply helpers;
+# the SPARC cpu_put_fsr.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -4390,6 +4391,8 @@ helper_fclass_d \
 riscv_raise_exception \
 helper_raise_exception \
 helper_uc_riscv_exit \
+helper_clmul \
+helper_clmulr \
 helper_csrrw \
 helper_csrrs \
 helper_csrrc \
@@ -5654,6 +5657,7 @@ cpu_set_cwp \
 cpu_get_psr \
 cpu_put_psr_raw \
 cpu_put_psr \
+cpu_put_fsr \
 cpu_cwp_inc \
 cpu_cwp_dec \
 helper_rett \

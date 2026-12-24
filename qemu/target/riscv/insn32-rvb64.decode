@@ -1,0 +1,30 @@
+#
+# RISC-V Zba and Zbb instructions that only RV64 has, from upstream QEMU's
+# target/riscv/insn32.decode.
+#
+# Adapted by NeverD contributors, 2026-12-23.
+#
+# This program is free software; you can redistribute it and/or modify it
+# under the terms and conditions of the GNU General Public License,
+# version 2 or later, as published by the Free Software Foundation.
+#
+
+%sh5       20:5
+@sh5       .......   ..... ..... ... ..... ....... &shift  shamt=%sh5 %rs1 %rd
+
+# Zba
+add_uw     0000100 .......... 000 ..... 0111011 @r
+sh1add_uw  0010000 .......... 010 ..... 0111011 @r
+sh2add_uw  0010000 .......... 100 ..... 0111011 @r
+sh3add_uw  0010000 .......... 110 ..... 0111011 @r
+slli_uw    000010 ...... ..... 001 ..... 0011011 @sh6
+
+# Zbb
+rev8_64    011010 111000 ..... 101 ..... 0010011 @r2
+rolw       0110000 .......... 001 ..... 0111011 @r
+rorw       0110000 .......... 101 ..... 0111011 @r
+roriw      0110000 .......... 101 ..... 0011011 @sh5
+zext_h_64  0000100 00000 ..... 100 ..... 0111011 @r2
+clzw       0110000 00000 ..... 001 ..... 0011011 @r2
+ctzw       0110000 00001 ..... 001 ..... 0011011 @r2
+cpopw      0110000 00010 ..... 001 ..... 0011011 @r2

@@ -16,7 +16,9 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
+/* Modified by NeverD contributors, 2026-12-19: read-only restore data.
+   Modified by NeverD contributors, 2026-12-23: the any model has the Zba,
+   Zbb, Zbc and Zbs extensions. */
 
 #include "qemu/osdep.h"
 #include "qemu/ctype.h"
@@ -70,8 +72,14 @@ static void set_resetvec(CPURISCVState *env, int resetvec)
 
 static void riscv_any_cpu_init(CPUState *obj)
 {
-    CPURISCVState *env = &RISCV_CPU(obj)->env;
+    RISCVCPU *cpu = RISCV_CPU(obj);
+    CPURISCVState *env = &cpu->env;
     set_misa(env, RVXLEN | RVI | RVM | RVA | RVF | RVD | RVC | RVU);
+    /* The generic model has the ratified bit manipulation extensions. */
+    cpu->cfg.ext_zba = true;
+    cpu->cfg.ext_zbb = true;
+    cpu->cfg.ext_zbc = true;
+    cpu->cfg.ext_zbs = true;
     set_priv_version(env, PRIV_VERSION_1_11_0);
     set_resetvec(env, DEFAULT_RSTVEC);
 }
