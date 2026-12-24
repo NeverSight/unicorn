@@ -21,7 +21,7 @@
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data and
    alignment of multiple and doubleword accesses and of NEON structures.
    Modified by NeverD contributors, 2026-12-23: VQDMULL with U set and
-   VMUL (floating-point) with size bit 1 set. */
+   VMUL (floating-point) with size bit 1 set; Thumb stores with Rn = PC. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -9096,6 +9096,14 @@ static bool op_store_rr(DisasContext *s, arg_ldst_rr *a,
     ISSInfo issinfo = make_issinfo(s, a->rt, a->p, a->w) | ISSIsWrite;
     TCGv_i32 addr, tmp;
 
+    /*
+     * In Thumb encodings of stores Rn=1111 is UNDEF; for Arm it
+     * is either UNPREDICTABLE or has defined behaviour
+     */
+    if (s->thumb && a->rn == 15) {
+        return false;
+    }
+
     addr = op_addr_rr_pre(s, a);
 
     tmp = load_reg(s, a->rt);
@@ -9245,6 +9253,14 @@ static bool op_store_ri(DisasContext *s, arg_ldst_ri *a,
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     ISSInfo issinfo = make_issinfo(s, a->rt, a->p, a->w) | ISSIsWrite;
     TCGv_i32 addr, tmp;
+
+    /*
+     * In Thumb encodings of stores Rn=1111 is UNDEF; for Arm it
+     * is either UNPREDICTABLE or has defined behaviour
+     */
+    if (s->thumb && a->rn == 15) {
+        return false;
+    }
 
     addr = op_addr_ri_pre(s, a);
 
