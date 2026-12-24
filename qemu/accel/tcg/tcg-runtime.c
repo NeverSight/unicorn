@@ -4,7 +4,7 @@
  * Copyright (c) 2008 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
  * Modified by NeverD contributors, 2026-12-24: a callback's new PC in a delay
- * slot or an IT block.
+ * slot or an IT block; the exits out of line.
  * Modified by NeverD contributors, 2026-10-04: bounded successor lookup.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -182,15 +182,12 @@ void HELPER(exit_atomic)(CPUArchState *env)
     cpu_loop_exit_atomic(env_cpu(env), GETPC());
 }
 
-static inline void check_run_exit(uc_engine *uc, target_ulong pc,
-                                  bool check_exit_address, bool in_delay_slot,
-                                  uintptr_t retaddr)
+/* The exits, out of line: the checks run at every block start and after
+ * every callback, and keep no stack frame this way. */
+static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
+                                    bool check_exit_address, bool in_delay_slot,
+                                    uintptr_t retaddr)
 {
-    /*
-     * Exit addresses are run-specific while translated blocks are cached.
-     * Check at execution time so a block chained during an earlier run cannot
-     * bypass a newly selected exit address.
-     */
     if (check_exit_address && uc_addr_is_exit(uc, pc) && !in_delay_slot) {
         uc->set_pc(uc, pc);
         uc->cpu->halted = 1;
@@ -219,6 +216,26 @@ static inline void check_run_exit(uc_engine *uc, target_ulong pc,
         } else {
             cpu_loop_exit_restore(uc->cpu, retaddr);
         }
+    }
+}
+
+static inline void check_run_exit(uc_engine *uc, target_ulong pc,
+                                  bool check_exit_address, bool in_delay_slot,
+                                  uintptr_t retaddr)
+{
+    /*
+     * Exit addresses are run-specific while translated blocks are cached.
+     * Check at execution time so a block chained during an earlier run cannot
+     * bypass a newly selected exit address. A run with several exits looks
+     * them up out of line.
+     */
+    const bool maybe_exit =
+        unlikely(check_exit_address) &&
+        (uc->use_exits ||
+         (uc->nested_level && uc->exits[uc->nested_level - 1] == pc));
+
+    if (unlikely(maybe_exit || cpu_loop_exit_requested(uc->cpu))) {
+        leave_run(uc, pc, check_exit_address, in_delay_slot, retaddr);
     }
 }
 

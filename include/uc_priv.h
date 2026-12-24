@@ -4,7 +4,8 @@
 
 /* Modified by NeverD contributors, 2026-12-19: execution state and contexts. */
 /* Modified by NeverD contributors, 2026-12-23: the flag for register access in a context. */
-/* Modified by NeverD contributors, 2026-12-24: the general registers and the run a callback started. */
+/* Modified by NeverD contributors, 2026-12-24: the general registers and the run a callback started;
+   the exit lookup out of line. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -592,10 +593,17 @@ static inline bool uc_x86_trace_eligible(const uc_engine *uc)
 
 // This function has to exist since we would like to accept uint32_t or
 // it's complex to achieve so.
+/* Out of line: the address of its local would make each caller check its
+ * stack on every call, and the exit checks run at every block start. */
+static inline QEMU_NOINLINE int uc_exits_contain(uc_engine *uc, uint64_t addr)
+{
+    return g_tree_lookup(uc->ctl_exits, (gpointer)(&addr)) == (gpointer)1;
+}
+
 static inline int uc_addr_is_exit(uc_engine *uc, uint64_t addr)
 {
     if (uc->use_exits) {
-        return g_tree_lookup(uc->ctl_exits, (gpointer)(&addr)) == (gpointer)1;
+        return uc_exits_contain(uc, addr);
     } else {
         /* Cache requests made outside a run have no active exit. */
         return uc->nested_level && uc->exits[uc->nested_level - 1] == addr;
