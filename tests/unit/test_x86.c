@@ -4,7 +4,8 @@
    access in a context; the XSAVE components in use in a context. */
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
    code, memory or block callback, and after a run started from one;
-   segment selector pushes; real-mode MOVBE and far returns. */
+   segment selector pushes; real-mode MOVBE, far returns and
+   two-part operands. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12516,6 +12517,49 @@ static void test_x86_real_mode_far_return_wraps(void)
     OK(uc_close(uc));
 }
 
+/* The second part of a far pointer or of a pair of bounds is at the
+ * effective address plus the first part's size, which wraps at the address
+ * size: after offset 0xFFFE comes offset 0, not the byte past the segment. */
+static void test_x86_real_mode_operand_parts_wrap(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+    } cases[] = {
+        {"\xc5\x0f", 2},     /* lds cx, [bx] */
+        {"\x62\x07", 2},     /* bound ax, [bx] */
+        {"\xff\x2f\x90", 3}, /* jmp far [bx], to the nop */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uint32_t ebx = 0xfffe, eax = 15, ecx = 0;
+        /* first part, the second where it wraps to, and past the segment */
+        uint16_t first = i == 1 ? 10 : (i == 2 ? 0x0802 : 0x1234);
+        uint16_t second = i == 1 ? 20 : (i == 2 ? 0x0080 : 0x0777);
+        uint16_t past = i == 1 ? 5 : 0x9999;
+        uint16_t ds = 0, cs = 0;
+
+        test_x86_real_mode_open(&uc, cases[i].code, cases[i].size);
+        OK(uc_mem_write(uc, 0xfffe, &first, sizeof(first)));
+        OK(uc_mem_write(uc, 0x0000, &second, sizeof(second)));
+        OK(uc_mem_write(uc, 0x10000, &past, sizeof(past)));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + cases[i].size, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
+        OK(uc_reg_read(uc, UC_X86_REG_DS, &ds));
+        OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+        if (i == 0) {
+            TEST_CHECK((ecx & 0xffff) == 0x1234 && ds == 0x0777);
+        } else if (i == 2) {
+            TEST_CHECK(cs == 0x80);
+        }
+        TEST_MSG("case %zu: cx %04x ds %04x cs %04x", i, ecx & 0xffff, ds, cs);
+        OK(uc_close(uc));
+    }
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20144,6 +20188,8 @@ TEST_LIST = {
      test_x86_integer_extensions_need_no_sse},
     {"test_x86_real_mode_far_return_wraps",
      test_x86_real_mode_far_return_wraps},
+    {"test_x86_real_mode_operand_parts_wrap",
+     test_x86_real_mode_operand_parts_wrap},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

@@ -7,7 +7,8 @@
  * operand size write two bytes on Intel models; the integer extensions at
  * 0F 38 and 0F 3A F0-FF run whatever CR0.TS, CR0.EM and CR4.OSFXSR say.
  * A far return outside protected mode pops CS where the stack pointer
- * wraps.
+ * wraps; the second part of a far pointer, a pair of bounds or a
+ * descriptor table operand wraps with the effective address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -555,16 +556,6 @@ void gen_op_mov_v_reg(DisasContext *s, MemOp ot, TCGv t0, int reg)
         tcg_gen_extract_tl(tcg_ctx, t0, tcg_ctx->cpu_regs[reg - 4], 8, 8);
     } else {
         tcg_gen_mov_tl(tcg_ctx, t0, tcg_ctx->cpu_regs[reg]);
-    }
-}
-
-static void gen_add_A0_im(DisasContext *s, int val)
-{
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-
-    tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, val);
-    if (!CODE64(s)) {
-        tcg_gen_ext32u_tl(tcg_ctx, s->A0, s->A0);
     }
 }
 
@@ -2832,6 +2823,30 @@ static void gen_lea_modrm(CPUX86State *env, DisasContext *s, int modrm)
     AddressParts a = gen_lea_modrm_0(env, s, modrm);
     TCGv ea = gen_lea_modrm_1(s, a);
     gen_lea_v_seg(s, s->aflag, ea, a.def_seg, s->override);
+}
+
+/* A memory operand in two parts, as a far pointer, a pair of bounds or a
+ * descriptor table register is. Sets A0 for the first part and returns the
+ * default segment. The second part is at the effective address plus
+ * OFFSET, which wraps at the address size before the segment base is
+ * added: with 16-bit addressing, the part after offset 0xFFFE is at offset
+ * 0. SECOND keeps that effective address for gen_lea_second. */
+static int gen_lea_modrm_two(CPUX86State *env, DisasContext *s, int modrm,
+                             TCGv second, int offset)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    AddressParts a = gen_lea_modrm_0(env, s, modrm);
+    TCGv ea = gen_lea_modrm_1(s, a);
+
+    tcg_gen_addi_tl(tcg_ctx, second, ea, offset);
+    gen_lea_v_seg(s, s->aflag, ea, a.def_seg, s->override);
+    return a.def_seg;
+}
+
+/* A0 for the second part of gen_lea_modrm_two's operand. */
+static void gen_lea_second(DisasContext *s, TCGv second, int def_seg)
+{
+    gen_lea_v_seg(s, s->aflag, second, def_seg, s->override);
 }
 
 static void gen_nop_modrm(CPUX86State *env, DisasContext *s, int modrm)
@@ -18683,6 +18698,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     target_ulong pc_start = s->base.pc_next;
     TCGOp *tcg_op, *prev_op = NULL;
     bool insn_hook = false;
+    /* the second part of a two-part memory operand */
+    TCGv second = NULL;
+    int second_seg = -1;
 
     s->pc_start = tcg_ctx->pc_start = s->pc = pc_start;
     s->prefix = 0;
@@ -19448,7 +19466,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
         }
         if (mod != 3) {
-            gen_lea_modrm(env, s, modrm);
+            if (op == 3 || op == 5) {
+                /* a far pointer: the selector follows the offset */
+                second = tcg_temp_new(tcg_ctx);
+                second_seg = gen_lea_modrm_two(env, s, modrm, second,
+                                               1 << ot);
+            } else {
+                gen_lea_modrm(env, s, modrm);
+            }
             if (op >= 2 && op != 3 && op != 5)
                 gen_op_ld_v(s, ot, s->T0, s->A0);
         } else {
@@ -19490,7 +19515,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 goto illegal_op;
             }
             gen_op_ld_v(s, ot, s->T1, s->A0);
-            gen_add_A0_im(s, 1 << ot);
+            gen_lea_second(s, second, second_seg);
+            tcg_temp_free(tcg_ctx, second);
             gen_op_ld_v(s, MO_16, s->T0, s->A0);
         do_lcall:
             if (s->pe && !s->vm86) {
@@ -19520,7 +19546,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 goto illegal_op;
             }
             gen_op_ld_v(s, ot, s->T1, s->A0);
-            gen_add_A0_im(s, 1 << ot);
+            gen_lea_second(s, second, second_seg);
+            tcg_temp_free(tcg_ctx, second);
             gen_op_ld_v(s, MO_16, s->T0, s->A0);
         do_ljmp:
             if (s->pe && !s->vm86) {
@@ -20241,9 +20268,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         mod = (modrm >> 6) & 3;
         if (mod == 3)
             goto illegal_op;
-        gen_lea_modrm(env, s, modrm);
+        second = tcg_temp_new(tcg_ctx);
+        second_seg = gen_lea_modrm_two(env, s, modrm, second, 1 << ot);
         gen_op_ld_v(s, ot, s->T1, s->A0);
-        gen_add_A0_im(s, 1 << ot);
+        gen_lea_second(s, second, second_seg);
+        tcg_temp_free(tcg_ctx, second);
         /* load the segment first to handle exceptions properly */
         gen_op_ld_v(s, MO_16, s->T0, s->A0);
         gen_movl_seg_T0(s, op);
@@ -21976,12 +22005,19 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         if (mod == 3)
             goto illegal_op;
         gen_op_mov_v_reg(s, ot, s->T0, reg);
-        gen_lea_modrm(env, s, modrm);
+        second = tcg_temp_new(tcg_ctx);
+        second_seg = gen_lea_modrm_two(env, s, modrm, second, 1 << ot);
         tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
+        /* the lower bound's address in T1, the upper bound's in A0 */
+        tcg_gen_mov_tl(tcg_ctx, s->T1, s->A0);
+        gen_lea_second(s, second, second_seg);
+        tcg_temp_free(tcg_ctx, second);
         if (ot == MO_16) {
-            gen_helper_boundw(tcg_ctx, tcg_ctx->cpu_env, s->A0, s->tmp2_i32);
+            gen_helper_boundw(tcg_ctx, tcg_ctx->cpu_env, s->T1, s->A0,
+                              s->tmp2_i32);
         } else {
-            gen_helper_boundl(tcg_ctx, tcg_ctx->cpu_env, s->A0, s->tmp2_i32);
+            gen_helper_boundl(tcg_ctx, tcg_ctx->cpu_env, s->T1, s->A0,
+                              s->tmp2_i32);
         }
         break;
     case 0x1c8: /* bswap reg */
@@ -22235,11 +22271,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         switch (modrm) {
         CASE_MODRM_MEM_OP(0): /* sgdt */
             gen_svm_check_intercept(s, pc_start, SVM_EXIT_GDTR_READ);
-            gen_lea_modrm(env, s, modrm);
+            second = tcg_temp_new(tcg_ctx);
+            second_seg = gen_lea_modrm_two(env, s, modrm, second, 2);
             tcg_gen_ld32u_tl(tcg_ctx, s->T0,
                              tcg_ctx->cpu_env, offsetof(CPUX86State, gdt.limit));
             gen_op_st_v(s, MO_16, s->T0, s->A0);
-            gen_add_A0_im(s, 2);
+            gen_lea_second(s, second, second_seg);
+            tcg_temp_free(tcg_ctx, second);
             tcg_gen_ld_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, gdt.base));
             if (dflag == MO_16) {
                 tcg_gen_andi_tl(tcg_ctx, s->T0, s->T0, 0xffffff);
@@ -22291,10 +22329,12 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
         CASE_MODRM_MEM_OP(1): /* sidt */
             gen_svm_check_intercept(s, pc_start, SVM_EXIT_IDTR_READ);
-            gen_lea_modrm(env, s, modrm);
+            second = tcg_temp_new(tcg_ctx);
+            second_seg = gen_lea_modrm_two(env, s, modrm, second, 2);
             tcg_gen_ld32u_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, idt.limit));
             gen_op_st_v(s, MO_16, s->T0, s->A0);
-            gen_add_A0_im(s, 2);
+            gen_lea_second(s, second, second_seg);
+            tcg_temp_free(tcg_ctx, second);
             tcg_gen_ld_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, idt.base));
             if (dflag == MO_16) {
                 tcg_gen_andi_tl(tcg_ctx, s->T0, s->T0, 0xffffff);
@@ -22442,9 +22482,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 break;
             }
             gen_svm_check_intercept(s, pc_start, SVM_EXIT_GDTR_WRITE);
-            gen_lea_modrm(env, s, modrm);
+            second = tcg_temp_new(tcg_ctx);
+            second_seg = gen_lea_modrm_two(env, s, modrm, second, 2);
             gen_op_ld_v(s, MO_16, s->T1, s->A0);
-            gen_add_A0_im(s, 2);
+            gen_lea_second(s, second, second_seg);
+            tcg_temp_free(tcg_ctx, second);
             gen_op_ld_v(s, CODE64(s) + MO_32, s->T0, s->A0);
             if (dflag == MO_16) {
                 tcg_gen_andi_tl(tcg_ctx, s->T0, s->T0, 0xffffff);
@@ -22459,9 +22501,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 break;
             }
             gen_svm_check_intercept(s, pc_start, SVM_EXIT_IDTR_WRITE);
-            gen_lea_modrm(env, s, modrm);
+            second = tcg_temp_new(tcg_ctx);
+            second_seg = gen_lea_modrm_two(env, s, modrm, second, 2);
             gen_op_ld_v(s, MO_16, s->T1, s->A0);
-            gen_add_A0_im(s, 2);
+            gen_lea_second(s, second, second_seg);
+            tcg_temp_free(tcg_ctx, second);
             gen_op_ld_v(s, CODE64(s) + MO_32, s->T0, s->A0);
             if (dflag == MO_16) {
                 tcg_gen_andi_tl(tcg_ctx, s->T0, s->T0, 0xffffff);

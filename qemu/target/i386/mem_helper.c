@@ -1,6 +1,8 @@
 /*
  *  x86 memory access helpers
  * Modified by NeverD contributors, 2026-12-19: share x86 condition evaluation.
+ * Modified by NeverD contributors, 2026-12-24: BOUND takes the address of each
+ * bound.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -6143,12 +6145,14 @@ void helper_cmpxchg16b(CPUX86State *env, target_ulong a0)
 }
 #endif
 
-void helper_boundw(CPUX86State *env, target_ulong a0, int v)
+/* The upper bound has its own address, a1: after the lower bound, where the
+ * effective address wraps. */
+void helper_boundw(CPUX86State *env, target_ulong a0, target_ulong a1, int v)
 {
     int low, high;
 
     low = cpu_ldsw_data_ra(env, a0, GETPC());
-    high = cpu_ldsw_data_ra(env, a0 + 2, GETPC());
+    high = cpu_ldsw_data_ra(env, a1, GETPC());
     v = (int16_t)v;
     if (v < low || v > high) {
         if (env->hflags & HF_MPX_EN_MASK) {
@@ -6158,12 +6162,12 @@ void helper_boundw(CPUX86State *env, target_ulong a0, int v)
     }
 }
 
-void helper_boundl(CPUX86State *env, target_ulong a0, int v)
+void helper_boundl(CPUX86State *env, target_ulong a0, target_ulong a1, int v)
 {
     int low, high;
 
     low = cpu_ldl_data_ra(env, a0, GETPC());
-    high = cpu_ldl_data_ra(env, a0 + 4, GETPC());
+    high = cpu_ldl_data_ra(env, a1, GETPC());
     if (v < low || v > high) {
         if (env->hflags & HF_MPX_EN_MASK) {
             env->bndcs_regs.sts = 0;
