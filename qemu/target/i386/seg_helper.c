@@ -10,7 +10,8 @@
  *  caller's level in conforming code; a task register without a TSS is a
  *  fault, not an abort.
  *  Long mode: far transfers keep their frame at RSP in 64-bit code, give
- *  32-bit code a 32-bit stack pointer and take canonical or 32-bit targets.
+ *  32-bit code a 32-bit stack pointer, take canonical or 32-bit targets and
+ *  refuse a code segment with L and D.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1650,6 +1651,18 @@ static void mark_segment_accessed(CPUX86State *env, int selector, uint32_t *e2,
     }
 }
 
+/* A code segment descriptor with both L and D set selects no mode: a far
+ * transfer in long mode refuses it, before it marks anything. */
+static bool long_mode_bad_code(CPUX86State *env, uint32_t e2)
+{
+#ifdef TARGET_X86_64
+    return (env->hflags & HF_LMA_MASK) && (e2 & DESC_L_MASK) &&
+           (e2 & DESC_B_MASK);
+#else
+    return false;
+#endif
+}
+
 /* The target of a far transfer in long mode: an offset into 64-bit code
  * has to be canonical, and one into any other code is 32 bits of it.
  * False for an offset that is refused. */
@@ -1712,6 +1725,9 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             if (dpl != cpl) {
                 raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
             }
+        }
+        if (long_mode_bad_code(env, e2)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
         }
         if (!(e2 & DESC_P_MASK)) {
             raise_exception_err_ra(env, EXCP0B_NOSEG, new_cs & 0xfffc, GETPC());
@@ -1891,6 +1907,9 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             if (dpl != cpl) {
                 raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
             }
+        }
+        if (long_mode_bad_code(env, e2)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
         }
         if (!(e2 & DESC_P_MASK)) {
             raise_exception_err_ra(env, EXCP0B_NOSEG, new_cs & 0xfffc, GETPC());
@@ -2314,6 +2333,9 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
     }
     if (!(e2 & DESC_S_MASK) ||
         !(e2 & DESC_CS_MASK)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, retaddr);
+    }
+    if (long_mode_bad_code(env, e2)) {
         raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, retaddr);
     }
     cpl = env->hflags & HF_CPL_MASK;

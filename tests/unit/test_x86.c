@@ -13330,6 +13330,30 @@ static void test_x86_64_far_transfer_target(void)
     OK(uc_close(uc));
 }
 
+/* A code segment descriptor with both L and D set selects no mode. A far
+ * transfer in long mode refuses it with #GP and leaves it unmarked; it was
+ * taken as 64-bit code. */
+static void test_x86_64_code_with_l_and_d(void)
+{
+    /* mov dword [0x300060], 0x300040; mov word [0x300064], 0x38;
+     * jmp far [0x300060] */
+    static const char code[] =
+        "\xc7\x04\x25\x60\x00\x30\x00\x40\x00\x30\x00\x66\xc7\x04\x25\x64\x00"
+        "\x30\x00\x38\x00\xff\x2c\x25\x60\x00\x30\x00";
+    uc_engine *uc;
+    uint8_t access = 0;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    vector = test_x86_long_run(uc, 0x300040);
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_mem_read(uc, 0x1000 + 0x38 + 5, &access, 1));
+    TEST_CHECK(vector == 13 && cs == 0x08 && access == 0x9a);
+    TEST_MSG("vector %d cs %04x access %02x", vector, cs, access);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20981,6 +21005,7 @@ TEST_LIST = {
     {"test_x86_64_far_transfer_stack_pointer",
      test_x86_64_far_transfer_stack_pointer},
     {"test_x86_64_far_transfer_target", test_x86_64_far_transfer_target},
+    {"test_x86_64_code_with_l_and_d", test_x86_64_code_with_l_and_d},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
