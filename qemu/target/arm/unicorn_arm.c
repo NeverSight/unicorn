@@ -2,7 +2,8 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-22: coprocessor registers the
- * register API cannot access. */
+ * register API cannot access.
+ * Modified by NeverD contributors, 2026-12-23: YIELD does not stop a run. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -608,9 +609,10 @@ static bool arm_stop_interrupt(struct uc_struct *uc, int intno)
 {
     switch (intno) {
     default:
+        /* EXCP_YIELD among them: YIELD leaves the CPU loop, which resumes
+           after it, as on AArch64 */
         return false;
     case EXCP_UDEF:
-    case EXCP_YIELD:
         return true;
     case EXCP_INVSTATE:
         uc->invalid_error = UC_ERR_EXCEPTION;

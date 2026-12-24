@@ -105,6 +105,51 @@ static void test_arm_cortex_m_models(void)
     TEST_CHECK(!m_undefined(UC_CPU_ARM_CORTEX_A15, sadd16));
 }
 
+/* YIELD and WFE, hints that spin loops use, stopped every AArch32 run
+ * with UC_ERR_INSN_INVALID. */
+static void test_arm_yield(void)
+{
+    static const uint8_t arm[8] = {0x01, 0xf0, 0x20, 0xe3,  /* yield */
+                                   0x01, 0x00, 0x80, 0xe2}; /* add r0, r0, #1 */
+    static const uint8_t arm_wfe[8] = {0x02, 0xf0, 0x20, 0xe3,  /* wfe */
+                                       0x01, 0x00, 0x80, 0xe2};
+    static const uint8_t thumb[4] = {0x10, 0xbf,            /* yield */
+                                     0x01, 0x30};           /* adds r0, #1 */
+    static const uint8_t thumb_wfe[4] = {0x20, 0xbf, 0x01, 0x30};
+    static const struct {
+        int mode, model;
+        const uint8_t *code;
+        size_t len;
+    } cases[] = {
+        {UC_MODE_ARM, UC_CPU_ARM_CORTEX_A15, arm, sizeof(arm)},
+        {UC_MODE_ARM, UC_CPU_ARM_CORTEX_A15, arm_wfe, sizeof(arm_wfe)},
+        {UC_MODE_THUMB, UC_CPU_ARM_CORTEX_A15, thumb, sizeof(thumb)},
+        {UC_MODE_THUMB, UC_CPU_ARM_CORTEX_A15, thumb_wfe, sizeof(thumb_wfe)},
+        {UC_MODE_THUMB | UC_MODE_MCLASS, UC_CPU_ARM_CORTEX_M33, thumb,
+         sizeof(thumb)},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uint32_t r0 = 0, pc = 0;
+        bool thumb_mode = cases[i].mode & UC_MODE_THUMB;
+
+        OK(uc_open(UC_ARCH_ARM, cases[i].mode, &uc));
+        OK(uc_ctl_set_cpu_model(uc, cases[i].model));
+        OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, code_start, cases[i].code, cases[i].len));
+        OK(uc_reg_write(uc, UC_ARM_REG_R0, &r0));
+        OK(uc_emu_start(uc, code_start | thumb_mode, code_start + cases[i].len,
+                        0, 0));
+        OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0));
+        OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
+        TEST_CHECK(r0 == 1 && pc == code_start + cases[i].len);
+        TEST_MSG("case %u: r0 %u pc %x", (unsigned)i, r0, pc);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_arm_t32_store_pc_base", test_arm_t32_store_pc_base},
+             {"test_arm_yield", test_arm_yield},
              {"test_arm_cortex_m_models", test_arm_cortex_m_models},
              {NULL, NULL}};
