@@ -8,7 +8,7 @@
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
    levels and the task register in protected mode; CR0.ET in real mode; far
    transfers, returns, SYSRET, SYSEXIT, segment bases, CR8, PUSHF and system
-   descriptors in long mode. */
+   descriptors in long mode; the lookup of an exit address between runs. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13742,6 +13742,52 @@ static void test_x86_64_ltr_lldt(void)
     OK(uc_close(uc));
 }
 
+/* Between runs the engine drops the block in front of each exit address,
+ * and looks that address up to find it. The lookup is not the guest's: it
+ * walked the guest's page tables all the same, left the address in CR2
+ * when the page was not present, which replaced the address of a page
+ * fault the run had just reported, and set the accessed bit of a page the
+ * guest never touched. */
+static void test_x86_64_exit_invalidation_is_quiet(void)
+{
+    /* 2 MiB pages: 0 to 4 MiB present and accessed, 4 to 6 MiB present and
+     * not yet accessed, nothing above */
+    static const uint64_t pml4 = 0x11000 | 0x23, pdpt = 0x12000 | 0x23;
+    static const uint64_t pd[3] = {0x000000 | 0xe3, 0x200000 | 0xe3,
+                                   0x400000 | 0x83};
+    /* mov rax, [0x780008] */
+    static const char code[] = "\x48\x8b\x04\x25\x08\x00\x78\x00";
+    uint64_t exits[2] = {0x400800, 0x700000};
+    uint64_t cr0 = 0x80000031, cr3 = 0x10000, cr4 = 0x20, cr2 = 0, entry = 0;
+    uint64_t rsp = 0x200800;
+    uc_engine *uc;
+    uc_hook hook;
+    int vector = -1;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0, 0x800000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x10000, &pml4, sizeof(pml4)));
+    OK(uc_mem_write(uc, 0x11000, &pdpt, sizeof(pdpt)));
+    OK(uc_mem_write(uc, 0x12000, pd, sizeof(pd)));
+    OK(uc_mem_write(uc, 0x300000, code, sizeof(code) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
+    OK(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+    OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_ctl_exits_enable(uc));
+    OK(uc_ctl_set_exits(uc, exits, 2));
+    OK(uc_emu_start(uc, 0x300000, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CR2, &cr2));
+    OK(uc_mem_read(uc, 0x12010, &entry, sizeof(entry)));
+    TEST_CHECK(vector == 14 && cr2 == 0x780008 &&
+               LEINT64(entry) == (0x400000 | 0x83));
+    TEST_MSG("vector %d cr2 %llx entry %llx", vector, (unsigned long long)cr2,
+             (unsigned long long)entry);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21413,6 +21459,8 @@ TEST_LIST = {
     {"test_x86_64_lar_lsl_system_descriptors",
      test_x86_64_lar_lsl_system_descriptors},
     {"test_x86_64_ltr_lldt", test_x86_64_ltr_lldt},
+    {"test_x86_64_exit_invalidation_is_quiet",
+     test_x86_64_exit_invalidation_is_quiet},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

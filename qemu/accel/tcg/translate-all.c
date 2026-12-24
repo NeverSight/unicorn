@@ -4,6 +4,8 @@
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-22: RAM protection, exit
  *  invalidation, code from devices and blocks a code fetch abandons.
+ *  Modified by NeverD contributors, 2026-12-24: the lookup for an
+ *  invalidation between runs leaves nothing in the guest.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1284,6 +1286,47 @@ static void uc_tb_flush(struct uc_struct *uc) {
 static void invalidate_phys_range(struct uc_struct *uc, ram_addr_t start,
                                   ram_addr_t end, uint64_t exit_pc);
 
+/* The RAM address of the code at a virtual address, for an invalidation
+ * between runs. The guest must not see that lookup: a walk of its page
+ * tables would leave the fault address and the fault's state behind when
+ * the page is not there for the CPU's current mode, and an accessed bit
+ * when it is. So a TLB entry answers if there is one, and otherwise the
+ * CPU's translation for debuggers, which changes nothing and fills
+ * nothing. False where there is no RAM, or no translation. */
+static bool quiet_code_addr(struct uc_struct *uc, target_ulong addr,
+                            tb_page_addr_t *ram_addr)
+{
+    CPUState *cpu = uc->cpu;
+    CPUArchState *env = cpu->env_ptr;
+    uintptr_t mmu_idx = cpu_mmu_index(env, true);
+    uintptr_t index = tlb_index(env, mmu_idx, addr);
+    CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
+    MemTxAttrs attrs;
+    MemoryRegion *mr;
+    hwaddr phys, xlat, len = 1;
+
+    if (tlb_hit(uc, entry->addr_code, addr)) {
+        if (entry->addr_code & TLB_MMIO) {
+            return false;
+        }
+        *ram_addr = env_tlb(env)->d[mmu_idx].iotlb[index].addr + addr;
+        return true;
+    }
+    phys = cpu_get_phys_page_attrs_debug(cpu, addr & TARGET_PAGE_MASK, &attrs);
+    if (phys == -1) {
+        return false;
+    }
+    phys += addr & ~TARGET_PAGE_MASK;
+    mr = address_space_translate(
+        cpu_get_address_space(cpu, cpu_asidx_from_attrs(cpu, attrs)), phys,
+        &xlat, &len, false, attrs);
+    if (!memory_region_is_ram(mr)) {
+        return false;
+    }
+    *ram_addr = memory_region_get_ram_addr(mr) + xlat;
+    return true;
+}
+
 static void invalidate_virtual_range(struct uc_struct *uc, uint64_t start_addr,
                                      size_t len, uint64_t exit_pc)
 {
@@ -1291,30 +1334,41 @@ static void invalidate_virtual_range(struct uc_struct *uc, uint64_t start_addr,
     uint64_t invalid_addr = uc->invalid_addr;
     int invalid_error = uc->invalid_error;
 
-    uc->nested_level++;
-    if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) != 0) {
-        // We a get cpu fault in get_page_addr_code, ignore it.
-        uc->invalid_addr = invalid_addr;
-        uc->invalid_error = invalid_error;
+    if (uc->cpu->cc->tlb_fill == uc->cpu->cc->tlb_fill_cpu &&
+        (uc->cpu->cc->get_phys_page_attrs_debug ||
+         uc->cpu->cc->get_phys_page_debug)) {
+        /* The CPU's own translation, where it has one for debuggers. */
+        if (!quiet_code_addr(uc, start_addr, &start)) {
+            return;
+        }
+        start &= (target_ulong)(-1);
+    } else {
+        /* The caller's own TLB decides, and may refuse. */
+        uc->nested_level++;
+        if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) != 0) {
+            // We a get cpu fault in get_page_addr_code, ignore it.
+            uc->invalid_addr = invalid_addr;
+            uc->invalid_error = invalid_error;
+            uc->nested_level--;
+            return;
+        }
+
+        // GPA to ram addr
+        // https://raw.githubusercontent.com/android/platform_external_qemu/master/docs/QEMU-MEMORY-MANAGEMENT.TXT
+        // start_addr : GPA
+        // start (returned): ram addr
+        // (GPA -> HVA via memory_region_get_ram_addr(mr) + GPA + block->host,
+        // GVA -> GPA via tlb & softmmu
+        // HVA -> HPA via host mmu)
+        start = get_page_addr_code(uc->cpu->env_ptr, start_addr) & (target_ulong)(-1);
+
         uc->nested_level--;
-        return;
-    }
 
-    // GPA to ram addr
-    // https://raw.githubusercontent.com/android/platform_external_qemu/master/docs/QEMU-MEMORY-MANAGEMENT.TXT
-    // start_addr : GPA
-    // start (returned): ram addr
-    // (GPA -> HVA via memory_region_get_ram_addr(mr) + GPA + block->host,
-    // GVA -> GPA via tlb & softmmu
-    // HVA -> HPA via host mmu)
-    start = get_page_addr_code(uc->cpu->env_ptr, start_addr) & (target_ulong)(-1);
-
-    uc->nested_level--;
-
-    if (start == -1) {
-        uc->invalid_addr = invalid_addr;
-        uc->invalid_error = invalid_error;
-        return;
+        if (start == -1) {
+            uc->invalid_addr = invalid_addr;
+            uc->invalid_error = invalid_error;
+            return;
+        }
     }
 
     // For 32bit target.
