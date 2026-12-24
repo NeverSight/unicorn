@@ -3,7 +3,8 @@
  *  TSS, interrupts, system calls, jumps and call/task gates, descriptors
  *
  *  Copyright (c) 2003 Fabrice Bellard
- *  Modified by NeverD contributors, 2026-12-24: the limit bits in LAR.
+ *  Modified by NeverD contributors, 2026-12-24: the limit bits in LAR; no null
+ *  selector for LTR.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1380,10 +1381,8 @@ void helper_ltr(CPUX86State *env, int selector)
 
     selector &= 0xffff;
     if ((selector & 0xfffc) == 0) {
-        /* NULL selector case: invalid TR */
-        env->tr.base = 0;
-        env->tr.limit = 0;
-        env->tr.flags = 0;
+        /* The task register takes no null selector. */
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
     } else {
         if (selector & 0x4) {
             raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());

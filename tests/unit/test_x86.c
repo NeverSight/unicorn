@@ -5,7 +5,7 @@
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
    code, memory or block callback, and after a run started from one;
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
-   SGDT and x87 images; LAR and SMSW in protected mode. */
+   SGDT and x87 images; LAR, SMSW and LTR in protected mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12740,6 +12740,25 @@ static void test_x86_smsw_register(void)
     OK(uc_close(uc));
 }
 
+/* LTR raises #GP(0) for a null selector, whatever its RPL. It loaded an
+ * empty task register. */
+static void test_x86_ltr_null_selector(void)
+{
+    static const char *const codes[] = {
+        "\x66\xb8\x00\x00\x0f\x00\xd8", /* mov ax, 0; ltr ax */
+        "\x66\xb8\x03\x00\x0f\x00\xd8", /* mov ax, 3; ltr ax */
+    };
+
+    for (size_t i = 0; i < 2; i++) {
+        uc_engine *uc;
+
+        test_x86_protected_open(&uc, -1, codes[i], 7);
+        uc_assert_err(UC_ERR_EXCEPTION,
+                      uc_emu_start(uc, 0x300000, 0x300007, 0, 0));
+        OK(uc_close(uc));
+    }
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20374,6 +20393,7 @@ TEST_LIST = {
     {"test_x86_real_mode_x87_images", test_x86_real_mode_x87_images},
     {"test_x86_lar_limit_bits", test_x86_lar_limit_bits},
     {"test_x86_smsw_register", test_x86_smsw_register},
+    {"test_x86_ltr_null_selector", test_x86_ltr_null_selector},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
