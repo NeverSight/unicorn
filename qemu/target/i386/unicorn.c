@@ -176,7 +176,8 @@ static void reg_reset(struct uc_struct *uc)
         break;
     case UC_MODE_16:
         env->hflags = 0;
-        env->cr[0] = 0;
+        /* Real mode; ET reads as 1 on every processor since the P6. */
+        env->cr[0] = CR0_ET_MASK;
         // undo the damage done by the memset of env->segs above
         // for R_CS, not quite the same as x86_cpu_reset
         cpu_x86_load_seg_cache(env, R_CS, 0, 0, 0xffff,

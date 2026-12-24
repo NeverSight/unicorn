@@ -6,7 +6,7 @@
    code, memory or block callback, and after a run started from one;
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
-   levels and the task register in protected mode. */
+   levels and the task register in protected mode; CR0.ET in real mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13092,6 +13092,24 @@ static void test_x86_ltr_busy_type(void)
     OK(uc_close(uc));
 }
 
+/* CR0.ET reads as 1 on every processor since the P6. A 16-bit engine
+ * started with a CR0 of 0. */
+static void test_x86_real_mode_cr0_et(void)
+{
+    static const char code[] = "\x0f\x01\xe0"; /* smsw ax */
+    uc_engine *uc;
+    uint64_t cr0 = 0;
+    uint16_t ax = 0xffff;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_16, code, sizeof(code) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_CR0, &cr0));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_AX, &ax));
+    TEST_CHECK(cr0 == 0x10 && ax == 0x10);
+    TEST_MSG("cr0 %llx ax %04x", (unsigned long long)cr0, ax);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20738,6 +20756,7 @@ TEST_LIST = {
      test_x86_call_gate_to_conforming_code},
     {"test_x86_far_call_to_64bit_code", test_x86_far_call_to_64bit_code},
     {"test_x86_ltr_busy_type", test_x86_ltr_busy_type},
+    {"test_x86_real_mode_cr0_et", test_x86_real_mode_cr0_et},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
