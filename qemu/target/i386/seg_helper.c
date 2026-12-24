@@ -14,7 +14,7 @@
  *  refuse a code segment with L and D; returns take a null stack selector for
  *  64-bit code alone, keep the base of a segment they make null, leave the
  *  data segments alone at their own level, restore VIF and VIP at CPL 0 and
- *  ignore VM.
+ *  ignore VM; SYSRET follows the processor there.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1101,9 +1101,10 @@ void helper_sysret(CPUX86State *env, int dflag)
                                DESC_S_MASK | (3 << DESC_DPL_SHIFT) |
                                DESC_W_MASK | DESC_A_MASK);
 
-        cpu_load_eflags(env, (uint32_t)(env->regs[11]), TF_MASK | AC_MASK
-                        | ID_MASK | IF_MASK | IOPL_MASK | VM_MASK | RF_MASK |
-                        NT_MASK);
+        /* RFLAGS from R11, without RF and VM. */
+        cpu_load_eflags(env, (uint32_t)(env->regs[11]) & ~(VM_MASK | RF_MASK),
+                        TF_MASK | AC_MASK | ID_MASK | IF_MASK | IOPL_MASK |
+                        VM_MASK | RF_MASK | NT_MASK | VIF_MASK | VIP_MASK);
     } else {
         env->eflags |= IF_MASK;
         cpu_x86_load_seg_cache(env, R_CS, selector | 3,

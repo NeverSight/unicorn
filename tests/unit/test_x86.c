@@ -7,7 +7,7 @@
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
    levels and the task register in protected mode; CR0.ET in real mode; far
-   transfers and returns in long mode. */
+   transfers, returns and SYSRET in long mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13483,6 +13483,27 @@ static void test_x86_64_iretd_ignores_vm(void)
     OK(uc_close(uc));
 }
 
+/* SYSRET takes RFLAGS from R11 without RF and VM. It kept both. */
+static void test_x86_64_sysret_flags(void)
+{
+    /* mov rcx, 0x300014; mov r11, 0x30002; sysretq */
+    static const char code[] =
+        "\x48\xc7\xc1\x14\x00\x30\x00\x49\xc7\xc3\x02\x00\x03\x00\x48\x0f\x07";
+    uc_engine *uc;
+    uint64_t rflags = 0;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    vector = test_x86_long_run(uc, 0x300014);
+    OK(uc_reg_read(uc, UC_X86_REG_RFLAGS, &rflags));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x2b && !(rflags & 0x30000));
+    TEST_MSG("vector %d cs %04x rflags %llx", vector, cs,
+             (unsigned long long)rflags);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21143,6 +21164,7 @@ TEST_LIST = {
      test_x86_64_iret_same_level_segments},
     {"test_x86_iret_restores_vif_vip", test_x86_iret_restores_vif_vip},
     {"test_x86_64_iretd_ignores_vm", test_x86_64_iretd_ignores_vm},
+    {"test_x86_64_sysret_flags", test_x86_64_sysret_flags},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
