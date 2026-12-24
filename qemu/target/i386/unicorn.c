@@ -8,6 +8,7 @@
 /* Modified by NeverD contributors, 2026-12-24: CR8 is the task priority MOV CR8 keeps. */
 /* Modified by NeverD contributors, 2026-12-24: a 32-bit or 64-bit engine starts with flat segments. */
 /* Modified by NeverD contributors, 2026-12-24: a segment register write reports a guest fault. */
+/* Modified by NeverD contributors, 2026-12-24: a context restore keeps the breakpoints of the debug registers in step. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -1224,7 +1225,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_DR6:
         case UC_X86_REG_DR7:
             CHECK_REG_TYPE(uint32_t);
-            env->dr[regid - UC_X86_REG_DR0] = *(uint32_t *)value;
+            cpu_x86_write_dr(env, regid - UC_X86_REG_DR0, *(uint32_t *)value);
             break;
         case UC_X86_REG_EIP:
             CHECK_REG_TYPE(uint32_t);
@@ -1392,7 +1393,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_DR6:
         case UC_X86_REG_DR7:
             CHECK_REG_TYPE(uint64_t);
-            env->dr[regid - UC_X86_REG_DR0] = *(uint64_t *)value;
+            cpu_x86_write_dr(env, regid - UC_X86_REG_DR0, *(uint64_t *)value);
             break;
         case UC_X86_REG_RIP:
             CHECK_REG_TYPE(uint64_t);
@@ -1624,6 +1625,24 @@ static uc_err x86_context_write(CPUX86State *env, int mode, unsigned int regid,
         CHECK_REG_TYPE(uint64_t);
         env->xcr0 = ldq_he_p(value);
         return ret;
+    case UC_X86_REG_DR0:
+    case UC_X86_REG_DR1:
+    case UC_X86_REG_DR2:
+    case UC_X86_REG_DR3:
+    case UC_X86_REG_DR4:
+    case UC_X86_REG_DR5:
+    case UC_X86_REG_DR6:
+    case UC_X86_REG_DR7:
+        /* stored: a context has no breakpoints, and the restore arms what
+         * DR7 enables */
+        if (mode == UC_MODE_64) {
+            CHECK_REG_TYPE(uint64_t);
+            env->dr[regid - UC_X86_REG_DR0] = ldq_he_p(value);
+        } else {
+            CHECK_REG_TYPE(uint32_t);
+            env->dr[regid - UC_X86_REG_DR0] = ldl_he_p(value);
+        }
+        return ret;
     case UC_X86_REG_CS:
         seg = R_CS;
         break;
@@ -1834,7 +1853,9 @@ static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
 {
     CPUX86State *env = uc->cpu->env_ptr;
     const CPUX86State *saved = (const CPUX86State *)context->data;
+    bool was_armed = false, carries = false;
     bool flush;
+    int i;
 
     if (context->arch != uc->arch ||
         context->context_size != uc->cpu_context_size) {
@@ -1847,7 +1868,20 @@ static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
             ((env->hflags2 ^ saved->hflags2) & HF2_NPT_MASK) ||
             env->nested_cr3 != saved->nested_cr3 ||
             env->nested_pg_mode != saved->nested_pg_mode;
+    /* The breakpoints of the debug registers belong to this engine, not
+     * to the context: take down what is armed, and arm what the state
+     * that goes in enables. Almost always there is neither. */
+    for (i = 0; i < 4; i++) {
+        was_armed |= env->cpu_breakpoint[i] != NULL;
+        carries |= saved->cpu_breakpoint[i] != NULL;
+    }
+    if (unlikely(was_armed)) {
+        cpu_x86_drop_breakpoints(env);
+    }
     memcpy(env, saved, context->context_size);
+    if (unlikely(carries || (env->dr[7] & 0xff))) {
+        cpu_x86_arm_breakpoints(env);
+    }
     if (flush) {
         uc->tcg_flush_tlb(uc);
     }

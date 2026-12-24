@@ -14144,6 +14144,120 @@ static void test_x86_64_call_target_and_stack_faults(void)
     }
 }
 
+/* Runs code of test_x86_debug_registers_and_context and gives the vector of
+ * the exception that stopped it, or -1. */
+static int test_x86_debug_run(uc_engine *uc, uint64_t begin, uint64_t until)
+{
+    uc_hook hook;
+    int vector = -1;
+
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, begin, until, 0, 0));
+    OK(uc_hook_del(uc, hook));
+    return vector;
+}
+
+/* A breakpoint that guest code arms through the debug registers is an
+ * object of the engine. A context restore replaced the registers and left
+ * the object: the breakpoint of a state that was gone went on firing, and
+ * a context saved while it was armed brought back a pointer to an object
+ * that had been freed since, which the next write of DR7 freed again. */
+static void test_x86_debug_registers_and_context(void)
+{
+    /* 1000: mov rax, 0x1020; mov dr0, rax; mov eax, 1; mov dr7, rax */
+    static const char arm[] = "\x48\xb8\x20\x10\x00\x00\x00\x00\x00\x00\x0f\x23"
+                              "\xc0\xb8\x01\x00\x00\x00\x0f\x23\xf8";
+    /* 1040: xor eax, eax; mov dr7, rax */
+    static const char disarm[] = "\x31\xc0\x0f\x23\xf8";
+    uc_context *fresh, *armed;
+    uint8_t nops[0x100];
+    uint64_t rip = 0;
+    uc_engine *uc;
+
+    memset(nops, 0x90, sizeof(nops));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, nops, sizeof(nops)));
+    OK(uc_mem_write(uc, 0x1000, arm, sizeof(arm) - 1));
+    OK(uc_mem_write(uc, 0x1040, disarm, sizeof(disarm) - 1));
+    OK(uc_context_alloc(uc, &fresh));
+    OK(uc_context_alloc(uc, &armed));
+    OK(uc_context_save(uc, fresh));
+
+    /* armed: the instruction at 0x1020 traps */
+    TEST_CHECK(test_x86_debug_run(uc, 0x1000, 0x1015) == -1);
+    TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == 1);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(rip == 0x1020);
+    OK(uc_context_save(uc, armed));
+
+    /* the state from before it was armed: nothing traps */
+    OK(uc_context_restore(uc, fresh));
+    TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == -1);
+
+    /* the armed state again: it traps, and guest code can disarm it */
+    OK(uc_context_restore(uc, armed));
+    TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == 1);
+    TEST_CHECK(test_x86_debug_run(uc, 0x1040, 0x1045) == -1);
+    TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == -1);
+
+    /* disarmed, then the armed state, then disarmed by guest code again:
+     * the breakpoint of the saved state is a new object each time */
+    OK(uc_context_restore(uc, armed));
+    TEST_CHECK(test_x86_debug_run(uc, 0x1040, 0x1045) == -1);
+    OK(uc_context_restore(uc, armed));
+    TEST_CHECK(test_x86_debug_run(uc, 0x1040, 0x1045) == -1);
+    TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == -1);
+
+    /* The register API arms as MOV DR does: DR0 and DR7 written from
+     * outside trap the instruction, DR0 written again moves the
+     * breakpoint, and DR7 cleared takes it away. */
+    {
+        uint64_t address = 0x1020, enable = 1, dr7 = 0;
+
+        OK(uc_context_restore(uc, fresh));
+        OK(uc_reg_write(uc, UC_X86_REG_DR0, &address));
+        OK(uc_reg_write(uc, UC_X86_REG_DR7, &enable));
+        OK(uc_reg_read(uc, UC_X86_REG_DR7, &dr7));
+        TEST_CHECK(dr7 == 0x401);
+        TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == 1);
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        TEST_CHECK(rip == 0x1020);
+        address = 0x1024;
+        OK(uc_reg_write(uc, UC_X86_REG_DR0, &address));
+        TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == 1);
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        TEST_CHECK(rip == 0x1024);
+        TEST_MSG("rip %llx", (unsigned long long)rip);
+
+        /* the type of the armed breakpoint changed from outside, then
+         * the register cleared: each object is freed as what it is */
+        enable = 0x10001;
+        OK(uc_reg_write(uc, UC_X86_REG_DR7, &enable));
+        enable = 0;
+        OK(uc_reg_write(uc, UC_X86_REG_DR7, &enable));
+        TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == -1);
+
+        /* a context written register by register: the restore arms it */
+        address = 0x1028;
+        enable = 1;
+        OK(uc_context_save(uc, armed));
+        OK(uc_context_reg_write(armed, UC_X86_REG_DR0, &address));
+        OK(uc_context_reg_write(armed, UC_X86_REG_DR7, &enable));
+        TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == -1);
+        OK(uc_context_restore(uc, armed));
+        TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == 1);
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        TEST_CHECK(rip == 0x1028);
+        TEST_MSG("rip %llx", (unsigned long long)rip);
+    }
+
+    OK(uc_context_free(fresh));
+    OK(uc_context_free(armed));
+    OK(uc_close(uc));
+}
+
 typedef struct {
     int calls;
     uc_err err;
@@ -22009,6 +22123,8 @@ TEST_LIST = {
      test_x86_64_iret_stack_reads_new_ac},
     {"test_x86_64_call_target_and_stack_faults",
      test_x86_64_call_target_and_stack_faults},
+    {"test_x86_debug_registers_and_context",
+     test_x86_debug_registers_and_context},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},

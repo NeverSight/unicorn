@@ -2788,6 +2788,9 @@ void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0);
 void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3);
 void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4);
 void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7);
+void cpu_x86_drop_breakpoints(CPUX86State *env);
+void cpu_x86_arm_breakpoints(CPUX86State *env);
+void cpu_x86_write_dr(CPUX86State *env, int reg, target_ulong value);
 
 /* hw/pc.c */
 uint64_t cpu_get_tsc(CPUX86State *env);
