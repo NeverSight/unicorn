@@ -1,6 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
  * memory callback into a branch delay slot, and from a code callback in
- * one; the branch state code callbacks in a delay slot see and write. */
+ * one; the branch state code callbacks in a delay slot see and write;
+ * MIPS-3D branch condition codes. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x10000000;
@@ -1467,6 +1468,44 @@ static void test_mips_delay_slot_state_in_code_callback(void)
     }
 }
 
+/* The MIPS-3D branches BC1ANY2 and BC1ANY4 test two or four condition codes
+ * from an even one, or from code 0 or 4. From others they named a code past
+ * the eighth and tested a bit past the end of FCSR: they are reserved. */
+static void test_mips_3d_branch_condition_codes(void)
+{
+    static const struct {
+        uint32_t insn;
+        bool valid;
+    } cases[] = {
+        {0x45380001, true},  /* bc1any2f $fcc6, +4 */
+        {0x453c0001, false}, /* bc1any2f $fcc7 */
+        {0x453d0001, false}, /* bc1any2t $fcc7 */
+        {0x45500001, true},  /* bc1any4f $fcc4 */
+        {0x45540001, false}, /* bc1any4f $fcc5 */
+        {0x455d0001, false}, /* bc1any4t $fcc7 */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        char code[12] = {0};
+        uc_err err;
+
+        code[0] = (char)(cases[i].insn >> 24);
+        code[1] = (char)(cases[i].insn >> 16);
+        code[2] = (char)(cases[i].insn >> 8);
+        code[3] = (char)cases[i].insn;
+        /* a model with MIPS-3D */
+        OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS64 | UC_MODE_BIG_ENDIAN, &uc));
+        OK(uc_ctl_set_cpu_model(uc, UC_CPU_MIPS64_MIPS64R2_GENERIC));
+        OK(uc_mem_map(uc, code_start, code_len, UC_PROT_ALL));
+        OK(uc_mem_write(uc, code_start, code, sizeof(code)));
+        err = uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0);
+        TEST_CHECK((err == UC_ERR_OK) == cases[i].valid);
+        TEST_MSG("case %zu: %s", i, uc_strerror(err));
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_mips_store_in_delay_slot", test_mips_store_in_delay_slot},
     {"test_mips_context_restore_delay_slot",
@@ -1474,6 +1513,8 @@ TEST_LIST = {
     {"test_mips_restore_in_delay_slot", test_mips_restore_in_delay_slot},
     {"test_mips_delay_slot_state_in_code_callback",
      test_mips_delay_slot_state_in_code_callback},
+    {"test_mips_3d_branch_condition_codes",
+     test_mips_3d_branch_condition_codes},
     {"test_mips_tlb_callback_sees_store_pc", test_mips_tlb_callback_sees_store_pc},
     {"test_mips_fp_memory_alignment", test_mips_fp_memory_alignment},
     {"test_mips_r6_fp_unaligned_memory", test_mips_r6_fp_unaligned_memory},

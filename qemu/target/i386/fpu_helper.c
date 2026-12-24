@@ -2,6 +2,8 @@
  *  x86 FPU, MMX/3DNow!/SSE/SSE2/SSE3/SSSE3/SSE4/PNI helpers
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-24: the x87 images of real mode;
+ *  MXCSR in FXSAVE and FXRSTOR without CR4.OSFXSR.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2326,6 +2328,24 @@ static uint16_t x87_data_selector(CPUX86State *env)
                ? 0 : env->fpds;
 }
 
+/* FNSTENV, FNSAVE, FLDENV and FRSTOR use the real-address mode image in
+ * real-address and virtual-8086 mode. */
+static bool x87_real_mode_image(CPUX86State *env)
+{
+    return !(env->cr[0] & CR0_PE_MASK) || (env->eflags & VM_MASK);
+}
+
+/* A pointer of that image: the linear address, which processors that
+ * deprecate FCS and FDS keep, and which a selector and an offset give on
+ * the others. */
+static uint32_t x87_linear_pointer(CPUX86State *env, uint16_t selector,
+                                   target_ulong pointer)
+{
+    return env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_ZERO_FCS_FDS
+               ? (uint32_t)pointer
+               : ((uint32_t)selector << 4) + (uint32_t)pointer;
+}
+
 static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
                       uintptr_t retaddr)
 {
@@ -2354,7 +2374,37 @@ static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
         }
     }
 
-    if (data32) {
+    if (x87_real_mode_image(env)) {
+        /* Real-address and virtual-8086 mode: the pointers are linear
+         * addresses with no selectors, their upper bits from bit 12 of the
+         * word or doubleword after the low 16, and the last opcode shares
+         * the instruction pointer's. */
+        const uint32_t fip = x87_linear_pointer(env, env->fpcs, env->fpip);
+        const uint32_t fdp = x87_linear_pointer(env, env->fpds, env->fpdp);
+        const uint32_t fop = env->fpop & 0x7ff;
+
+        if (data32) {
+            cpu_stl_data_ra(env, ptr, 0xffff0000 | env->fpuc, retaddr);
+            cpu_stl_data_ra(env, ptr + 4, 0xffff0000 | fpus, retaddr);
+            cpu_stl_data_ra(env, ptr + 8, 0xffff0000 | fptag, retaddr);
+            cpu_stl_data_ra(env, ptr + 12, 0xffff0000 | (fip & 0xffff),
+                            retaddr);
+            cpu_stl_data_ra(env, ptr + 16, (fip >> 16) << 12 | fop, retaddr);
+            cpu_stl_data_ra(env, ptr + 20, 0xffff0000 | (fdp & 0xffff),
+                            retaddr);
+            cpu_stl_data_ra(env, ptr + 24, (fdp >> 16) << 12, retaddr);
+        } else {
+            cpu_stw_data_ra(env, ptr, env->fpuc, retaddr);
+            cpu_stw_data_ra(env, ptr + 2, fpus, retaddr);
+            cpu_stw_data_ra(env, ptr + 4, fptag, retaddr);
+            cpu_stw_data_ra(env, ptr + 6, fip & 0xffff, retaddr);
+            cpu_stw_data_ra(env, ptr + 8, ((fip >> 16) & 0xf) << 12 | fop,
+                            retaddr);
+            cpu_stw_data_ra(env, ptr + 10, fdp & 0xffff, retaddr);
+            cpu_stw_data_ra(env, ptr + 12, ((fdp >> 16) & 0xf) << 12,
+                            retaddr);
+        }
+    } else if (data32) {
         /* 32 bit; the reserved upper halves of the control, status, tag
          * and data selector words are stored as ones, and the last opcode
          * shares the code selector's doubleword. */
@@ -2461,6 +2511,20 @@ static void load_x87_environment(CPUX86State *env, int data32,
     for (i = 0; i < 8; i++) {
         env->fptags[i] = ((fptag & 3) == 3);
         fptag >>= 2;
+    }
+    if (x87_real_mode_image(env)) {
+        /* Linear pointers, kept as offsets from selectors of 0, and the
+         * opcode in both sizes. */
+        const uint32_t high = data32 ? 0xffff : 0xf;
+
+        env->fpip = (image->field[3] & 0xffff) |
+                    ((image->field[4] >> 12) & high) << 16;
+        env->fpcs = 0;
+        env->fpop = image->field[4] & 0x7ff;
+        env->fpdp = (image->field[5] & 0xffff) |
+                    ((image->field[6] >> 12) & high) << 16;
+        env->fpds = 0;
+        return;
     }
     /* The pointers and the last opcode FNSTENV stored come back too; the
      * 16-bit format has no opcode. */
@@ -2724,8 +2788,13 @@ void helper_fxsave(CPUX86State *env, target_ulong ptr)
 
     do_xsave_fpu(env, ptr, ra);
 
-    if (env->cr[4] & CR4_OSFXSR_MASK) {
+    /* Without CR4.OSFXSR the XMM registers are left out. What happens to
+     * MXCSR then depends on the processor: Intel ones save it and its
+     * mask. */
+    if ((env->cr[4] & CR4_OSFXSR_MASK) || IS_INTEL_CPU(env)) {
         do_xsave_mxcsr(env, ptr, ra);
+    }
+    if (env->cr[4] & CR4_OSFXSR_MASK) {
         /* Fast FXSAVE leaves out the XMM registers */
         if (!(env->efer & MSR_EFER_FFXSR)
             || (env->hflags & HF_CPL_MASK)
@@ -3190,7 +3259,8 @@ void helper_fxrstor(CPUX86State *env, target_ulong ptr)
      * included, comes before the MXCSR check and leaves the state alone. */
     check_state_area(env, ptr, 512, 1, false, true, ra);
 
-    restore_mxcsr = env->cr[4] & CR4_OSFXSR_MASK;
+    /* As FXSAVE: Intel processors load MXCSR without CR4.OSFXSR too. */
+    restore_mxcsr = (env->cr[4] & CR4_OSFXSR_MASK) || IS_INTEL_CPU(env);
     if (restore_mxcsr) {
         /* Reject reserved MXCSR bits before modifying any x87/SSE state. */
         mxcsr = load_xrstor_mxcsr(env, ptr, ra);
@@ -3200,6 +3270,8 @@ void helper_fxrstor(CPUX86State *env, target_ulong ptr)
 
     if (restore_mxcsr) {
         cpu_set_mxcsr(env, mxcsr);
+    }
+    if (env->cr[4] & CR4_OSFXSR_MASK) {
         /* Fast FXRSTOR leaves out the XMM registers */
         if (!(env->efer & MSR_EFER_FFXSR)
             || (env->hflags & HF_CPL_MASK)

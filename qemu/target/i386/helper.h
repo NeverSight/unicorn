@@ -1,4 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-19: x86 budget and exit checks. */
+/* Modified by NeverD contributors, 2026-12-24: BOUND takes the address of each bound. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
@@ -106,8 +107,8 @@ DEF_HELPER_1(cli, void, env)
 DEF_HELPER_1(sti, void, env)
 DEF_HELPER_1(clac, void, env)
 DEF_HELPER_1(stac, void, env)
-DEF_HELPER_3(boundw, void, env, tl, int)
-DEF_HELPER_3(boundl, void, env, tl, int)
+DEF_HELPER_4(boundw, void, env, tl, tl, int)
+DEF_HELPER_4(boundl, void, env, tl, tl, int)
 DEF_HELPER_1(rsm, void, env)
 DEF_HELPER_2(into, void, env, int)
 DEF_HELPER_2(cmpxchg8b_unlocked, void, env, tl)

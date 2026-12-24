@@ -3,7 +3,10 @@
    MSR register access for unknown MSRs; flag register writes; register
    access in a context; the XSAVE components in use in a context. */
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
-   code, memory or block callback, and after a run started from one. */
+   code, memory or block callback, and after a run started from one;
+   segment selector pushes; real-mode MOVBE, far returns, two-part operands,
+   SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
+   levels and the task register in protected mode; CR0.ET in real mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12389,6 +12392,724 @@ static void test_x86_context_restore_after_run(void)
     OK(uc_close(uc));
 }
 
+/* A segment selector push with a 32-bit operand size is a 2-byte write on
+ * Intel processors from the 486 on, which leaves the upper half of the
+ * stack slot as it was; AMD models store the zero-extended selector, and a
+ * 64-bit push always does. */
+static void test_x86_push_segment_selector(void)
+{
+    static const struct {
+        uc_mode mode;
+        int model;
+        const char *code;
+        uint64_t below; /* the 8 bytes below the old stack pointer after */
+        int width;      /* bytes the push moves the stack pointer by */
+    } cases[] = {
+        /* flat selectors, 0, in 32-bit and 64-bit code */
+        {UC_MODE_32, -1, "\x1e", 0xaaaa0000aaaaaaaaULL, 4},     /* push ds */
+        {UC_MODE_32, -1, "\x0f\xa0", 0xaaaa0000aaaaaaaaULL, 4}, /* push fs */
+        {UC_MODE_16, -1, "\x66\x1e", 0xaaaa002baaaaaaaaULL, 4}, /* o32 */
+        {UC_MODE_16, -1, "\x1e", 0x002baaaaaaaaaaaaULL, 2},     /* o16 */
+        {UC_MODE_32, UC_CPU_X86_EPYC, "\x1e", 0x00000000aaaaaaaaULL, 4},
+        {UC_MODE_64, -1, "\x0f\xa0", 0, 8},                     /* push fs */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        const uint64_t sp = 0x2100;
+        uint64_t below = 0, fill = 0xaaaaaaaaaaaaaaaaULL, sp_after = 0;
+        uint16_t ds = 0x2b;
+        size_t len = strlen(cases[i].code);
+        const int sp_reg = cases[i].mode == UC_MODE_64 ? UC_X86_REG_RSP
+                                                        : UC_X86_REG_ESP;
+
+        OK(uc_open(UC_ARCH_X86, cases[i].mode, &uc));
+        if (cases[i].model >= 0) {
+            OK(uc_ctl_set_cpu_model(uc, cases[i].model));
+        }
+        OK(uc_mem_map(uc, 0, 0x4000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, cases[i].code, len));
+        OK(uc_mem_write(uc, sp - 8, &fill, sizeof(fill)));
+        if (cases[i].mode == UC_MODE_16) {
+            /* A real-mode selector */
+            OK(uc_reg_write(uc, UC_X86_REG_DS, &ds));
+        }
+        OK(uc_reg_write(uc, sp_reg, &sp));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + len, 0, 0));
+        OK(uc_reg_read(uc, sp_reg, &sp_after));
+        if (cases[i].mode == UC_MODE_16) {
+            sp_after &= 0xffff;
+        } else if (cases[i].mode == UC_MODE_32) {
+            sp_after &= 0xffffffff;
+        }
+        OK(uc_mem_read(uc, sp - 8, &below, sizeof(below)));
+        TEST_CHECK(sp_after == sp - cases[i].width &&
+                   below == cases[i].below);
+        TEST_MSG("case %zu: sp %llx below %016llx", i,
+                 (unsigned long long)sp_after, (unsigned long long)below);
+        OK(uc_close(uc));
+    }
+}
+
+/* One real-mode engine with flat selectors of 0 over 128 KiB. */
+static void test_x86_real_mode_open(uc_engine **uc, const char *code,
+                                    size_t size)
+{
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, uc));
+    OK(uc_mem_map(*uc, 0, 0x20000, UC_PROT_ALL));
+    OK(uc_mem_write(*uc, 0x1000, code, size));
+}
+
+/* MOVBE, CRC32 and the other integer extensions at 0F 38 F0-FF are
+ * general-purpose instructions. With an operand-size prefix they went
+ * through the SSE checks, so they needed CR4.OSFXSR, which real mode
+ * leaves clear, and all of them stopped on CR0.TS and CR0.EM. */
+static void test_x86_integer_extensions_need_no_sse(void)
+{
+    /* movbe eax, [bx]; movbe [bx+4], ecx; crc32 edx, word [bx] */
+    static const char code[] = "\x66\x0f\x38\xf0\x07"
+                               "\x66\x0f\x38\xf1\x4f\x04"
+                               "\xf2\x0f\x38\xf1\x17";
+    static const uint64_t cr0_extra[] = {0, 8, 4, 12}; /* TS, EM */
+
+    for (size_t i = 0; i < sizeof(cr0_extra) / sizeof(cr0_extra[0]); i++) {
+        uc_engine *uc;
+        uint32_t value = 0x44332211, eax = 0, ecx = 0xaabbccdd, stored = 0;
+        uint32_t ebx = 0x3000, edx = 0;
+        uint64_t cr0 = 0;
+
+        test_x86_real_mode_open(&uc, code, sizeof(code) - 1);
+        OK(uc_mem_write(uc, 0x3000, &value, sizeof(value)));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+        OK(uc_reg_read(uc, UC_X86_REG_CR0, &cr0));
+        cr0 |= cr0_extra[i];
+        OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+        OK(uc_reg_read(uc, UC_X86_REG_EDX, &edx));
+        OK(uc_mem_read(uc, 0x3004, &stored, sizeof(stored)));
+        TEST_CHECK(eax == 0x11223344 && stored == 0xddccbbaa && edx != 0);
+        TEST_MSG("cr0 extra %llu: eax %08x stored %08x edx %08x",
+                 (unsigned long long)cr0_extra[i], eax, stored, edx);
+        OK(uc_close(uc));
+    }
+}
+
+/* A far return pops its offset and its selector as two stack accesses:
+ * with the offset in the stack segment's last word, the selector comes
+ * from the segment's first word, not from past its end. */
+static void test_x86_real_mode_far_return_wraps(void)
+{
+    /* push 0x0080; push 0x0807; retf; nop: 0080:0807 is the nop */
+    static const char code[] = "\x68\x80\x00\x68\x07\x08\xcb\x90";
+    uc_engine *uc;
+    uint32_t esp = 2;
+    uint16_t cs = 0, past = 0x9999;
+
+    test_x86_real_mode_open(&uc, code, sizeof(code) - 1);
+    OK(uc_mem_write(uc, 0x10000, &past, sizeof(past)));
+    OK(uc_reg_write(uc, UC_X86_REG_ESP, &esp));
+    OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_ESP, &esp));
+    TEST_CHECK(cs == 0x80 && (esp & 0xffff) == 2);
+    TEST_MSG("cs %04x sp %04x", cs, esp & 0xffff);
+    OK(uc_close(uc));
+}
+
+/* The second part of a far pointer or of a pair of bounds is at the
+ * effective address plus the first part's size, which wraps at the address
+ * size: after offset 0xFFFE comes offset 0, not the byte past the segment. */
+static void test_x86_real_mode_operand_parts_wrap(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+    } cases[] = {
+        {"\xc5\x0f", 2},     /* lds cx, [bx] */
+        {"\x62\x07", 2},     /* bound ax, [bx] */
+        {"\xff\x2f\x90", 3}, /* jmp far [bx], to the nop */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uint32_t ebx = 0xfffe, eax = 15, ecx = 0;
+        /* first part, the second where it wraps to, and past the segment */
+        uint16_t first = i == 1 ? 10 : (i == 2 ? 0x0802 : 0x1234);
+        uint16_t second = i == 1 ? 20 : (i == 2 ? 0x0080 : 0x0777);
+        uint16_t past = i == 1 ? 5 : 0x9999;
+        uint16_t ds = 0, cs = 0;
+
+        test_x86_real_mode_open(&uc, cases[i].code, cases[i].size);
+        OK(uc_mem_write(uc, 0xfffe, &first, sizeof(first)));
+        OK(uc_mem_write(uc, 0x0000, &second, sizeof(second)));
+        OK(uc_mem_write(uc, 0x10000, &past, sizeof(past)));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + cases[i].size, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
+        OK(uc_reg_read(uc, UC_X86_REG_DS, &ds));
+        OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+        if (i == 0) {
+            TEST_CHECK((ecx & 0xffff) == 0x1234 && ds == 0x0777);
+        } else if (i == 2) {
+            TEST_CHECK(cs == 0x80);
+        }
+        TEST_MSG("case %zu: cx %04x ds %04x cs %04x", i, ecx & 0xffff, ds, cs);
+        OK(uc_close(uc));
+    }
+}
+
+/* SGDT and SIDT store the whole 32-bit base on Intel processors, with a
+ * 16-bit operand size too; only LGDT and LIDT then take 24 bits of it. */
+static void test_x86_sgdt_stores_whole_base(void)
+{
+    static const char code[] = "\x0f\x01\x07\x0f\x01\x4f\x08"; /* sgdt [bx]; sidt [bx+8] */
+    static const struct {
+        int model;
+        uint8_t top;
+    } cases[] = {{-1, 0x12}, {UC_CPU_X86_EPYC, 0}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uc_x86_mmr gdtr = {0, 0x12345678, 0x1234, 0};
+        uc_x86_mmr idtr = {0, 0x12abcdef, 0x5678, 0};
+        uint32_t ebx = 0x3000;
+        uint8_t stored[16] = {0};
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        if (cases[i].model >= 0) {
+            OK(uc_ctl_set_cpu_model(uc, cases[i].model));
+        }
+        OK(uc_mem_map(uc, 0, 0x20000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+        OK(uc_reg_write(uc, UC_X86_REG_IDTR, &idtr));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+        OK(uc_mem_read(uc, 0x3000, stored, sizeof(stored)));
+        TEST_CHECK(!memcmp(stored, "\x34\x12\x78\x56\x34", 5) &&
+                   stored[5] == cases[i].top &&
+                   !memcmp(stored + 8, "\x78\x56\xef\xcd\xab", 5) &&
+                   stored[13] == cases[i].top);
+        TEST_MSG("case %zu: gdt top %02x idt top %02x", i, stored[5],
+                 stored[13]);
+        OK(uc_close(uc));
+    }
+}
+
+/* The x87 images in real mode, byte for byte as a Raptor Lake processor
+ * stores them. FNSTENV has a real-mode layout: the instruction and operand
+ * pointers are linear addresses, their upper bits at bit 12 of the next
+ * word or doubleword, with the last opcode beside the first and ones in the
+ * reserved words of the 32-bit form. The pointers are linear in FXSAVE's
+ * image too, which also holds MXCSR and its mask though CR4.OSFXSR is
+ * clear. FLDENV takes the pointers back. */
+static void test_x86_real_mode_x87_images(void)
+{
+    /* at 1000:0100, with DS = 0x2000 and BX = 0x4000:
+     *   mov word [bx], 0x037b; fldcw [bx]         unmask the zero divide
+     *   mov word [0x3000], 0; mov word [0x3002], 0
+     *   fld1; fdiv dword [0x3000]                 at 1000:0114
+     *   fnstenv [bx+0x10]; o32 fnstenv [bx+0x20]; fxsave [bx+0x40]
+     *   fld1; fldenv [bx+0x10]; fnstenv [bx+0x60] */
+    static const char code[] =
+        "\xc7\x07\x7b\x03\xd9\x2f\xc7\x06\x00\x30\x00\x00\xc7\x06\x02\x30"
+        "\x00\x00\xd9\xe8\xd8\x36\x00\x30\xd9\x77\x10\x66\xd9\x77\x20\x0f"
+        "\xae\x47\x40\xd9\xe8\xd9\x67\x10\xd9\x77\x60";
+    static const uint8_t env16[14] = {0x7b, 0x03, 0x84, 0xb8, 0xff, 0x3f, 0x14,
+                                      0x01, 0x36, 0x10, 0x00, 0x30, 0x00, 0x20};
+    static const uint8_t env32[28] = {
+        0x7f, 0x03, 0xff, 0xff, 0x04, 0x38, 0xff, 0xff, 0xff, 0x3f,
+        0xff, 0xff, 0x14, 0x01, 0xff, 0xff, 0x36, 0x10, 0x00, 0x00,
+        0x00, 0x30, 0xff, 0xff, 0x00, 0x20, 0x00, 0x00};
+    static const uint8_t fxsave[32] = {
+        0x7f, 0x03, 0x04, 0x38, 0x80, 0x00, 0x36, 0x00, 0x14, 0x01, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x80, 0x1f, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00};
+    uc_engine *uc;
+    uint16_t cs = 0x1000, ds = 0x2000;
+    uint32_t ebx = 0x4000;
+    uint8_t out[0x80], xmm_before[16], xmm_after[16];
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_X86_RAPTORLAKE));
+    OK(uc_mem_map(uc, 0, 0x40000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x10100, code, sizeof(code) - 1));
+    memset(out, 0xaa, sizeof(out));
+    OK(uc_mem_write(uc, 0x24000, out, sizeof(out)));
+    OK(uc_mem_read(uc, 0x24040 + 160, xmm_before, sizeof(xmm_before)));
+    OK(uc_reg_write(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_write(uc, UC_X86_REG_DS, &ds));
+    OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+    OK(uc_emu_start(uc, 0x10100, 0x10100 + sizeof(code) - 1, 0, 0));
+    OK(uc_mem_read(uc, 0x24000, out, sizeof(out)));
+    OK(uc_mem_read(uc, 0x24040 + 160, xmm_after, sizeof(xmm_after)));
+    TEST_CHECK(!memcmp(out + 0x10, env16, sizeof(env16)));
+    TEST_CHECK(!memcmp(out + 0x20, env32, sizeof(env32)));
+    TEST_CHECK(!memcmp(out + 0x40, fxsave, 14));
+    TEST_CHECK(!memcmp(out + 0x40 + 16, fxsave + 16, 16));
+    /* the image FLDENV loaded, stored again */
+    TEST_CHECK(!memcmp(out + 0x60, env16, sizeof(env16)));
+    /* no XMM registers without CR4.OSFXSR */
+    TEST_CHECK(!memcmp(xmm_before, xmm_after, sizeof(xmm_before)));
+    OK(uc_close(uc));
+}
+
+/* A 32-bit engine at CPL 0 with a GDT at 0x1000:
+ *   08 flat code, accessed          10 flat data, accessed
+ *   18 flat code                    20 code with a 64 KiB limit
+ *   28 flat code for ring 3         30 flat data for ring 3
+ *   38 ring 3 data, not present     40 conforming flat code
+ *   48 an available TSS at 0x1800   50 flat data, the TSS's ring 0 stack
+ *   58 ring 3 code with a 64 KiB limit
+ * and room for gates from 60 on. The code runs at 0x300000 on a stack
+ * below 0x1ff000; the TSS gives ring 0 the stack below 0x1ffc00. */
+static void test_x86_protected_open(uc_engine **uc, int model, const char *code,
+                                    size_t size)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0,    0,    0, 0,    0,    0,
+        0xff, 0xff, 0,    0,    0, 0x9b, 0xcf, 0, /* 08 */
+        0xff, 0xff, 0,    0,    0, 0x93, 0xcf, 0, /* 10 */
+        0xff, 0xff, 0,    0,    0, 0x9a, 0xcf, 0, /* 18 */
+        0xff, 0xff, 0,    0,    0, 0x9a, 0x40, 0, /* 20 */
+        0xff, 0xff, 0,    0,    0, 0xfa, 0xcf, 0, /* 28 */
+        0xff, 0xff, 0,    0,    0, 0xf2, 0xcf, 0, /* 30 */
+        0xff, 0xff, 0,    0,    0, 0x72, 0xcf, 0, /* 38 */
+        0xff, 0xff, 0,    0,    0, 0x9e, 0xcf, 0, /* 40 */
+        0x67, 0,    0,    0x18, 0, 0x89, 0,    0, /* 48 */
+        0xff, 0xff, 0,    0,    0, 0x92, 0xcf, 0, /* 50 */
+        0xff, 0xff, 0,    0,    0, 0xfa, 0x40, 0, /* 58 */
+    };
+    /* esp0 and ss0 */
+    static const uint8_t tss_stack0[] = {0x00, 0xfc, 0x1f, 0x00, 0x50, 0x00};
+    uc_x86_mmr gdtr = {0, 0x1000, 0x7f, 0};
+    uint16_t cs = 0x08, ds = 0x10;
+    uint32_t esp = 0x1ff000;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, uc));
+    if (model >= 0) {
+        OK(uc_ctl_set_cpu_model(*uc, model));
+    }
+    OK(uc_mem_map(*uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(*uc, 0x1fe000, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_map(*uc, 0x300000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(*uc, 0x1000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(*uc, 0x1804, tss_stack0, sizeof(tss_stack0)));
+    OK(uc_mem_write(*uc, 0x300000, code, size));
+    OK(uc_reg_write(*uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_reg_write(*uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_write(*uc, UC_X86_REG_SS, &ds));
+    OK(uc_reg_write(*uc, UC_X86_REG_DS, &ds));
+    OK(uc_reg_write(*uc, UC_X86_REG_ES, &ds));
+    OK(uc_reg_write(*uc, UC_X86_REG_ESP, &esp));
+}
+
+/* A 32-bit call gate at a GDT selector of test_x86_protected_open. */
+static void test_x86_protected_gate(uc_engine *uc, int selector, int target,
+                                    uint32_t offset, int dpl)
+{
+    uint8_t gate[8] = {(uint8_t)offset,         (uint8_t)(offset >> 8),
+                       (uint8_t)target,         (uint8_t)(target >> 8),
+                       0,                       (uint8_t)(0x8c | (dpl << 5)),
+                       (uint8_t)(offset >> 16), (uint8_t)(offset >> 24)};
+
+    OK(uc_mem_write(uc, 0x1000 + selector, gate, sizeof(gate)));
+}
+
+/* The task register as a snapshot of a machine has it: the TSS of
+ * test_x86_protected_open, with the busy type. */
+static void test_x86_protected_task(uc_engine *uc)
+{
+    uc_x86_mmr tr = {0x48, 0x1800, 0x67, 0x8b00};
+
+    OK(uc_reg_write(uc, UC_X86_REG_TR, &tr));
+}
+
+static void test_x86_vector_hook(uc_engine *uc, uint32_t intno, void *user_data)
+{
+    *(int *)user_data = (int)intno;
+    OK(uc_emu_stop(uc));
+}
+
+/* 15 bytes at 0x300000: push 0x33; push 0x1fe800; push 0x2b; push 0x30000f;
+ * retf. Ring 3 goes on at 0x30000f, with its stack below 0x1fe800. */
+#define X86_ENTER_RING3                                                        \
+    "\x6a\x33\x68\x00\xe8\x1f\x00\x6a\x2b\x68\x0f\x00\x30\x00\xcb"
+
+/* LAR leaves bits 19:16 of its result undefined. Intel processors give the
+ * descriptor's own bits there, the top of the segment limit; they were
+ * zero. */
+static void test_x86_lar_limit_bits(void)
+{
+    static const char code[] = "\x66\xb8\x08\x00\x0f\x02\xc8"; /* mov ax, 8; lar ecx, eax */
+    static const struct {
+        int model;
+        uint32_t rights;
+    } cases[] = {{-1, 0x00cf9b00}, {UC_CPU_X86_EPYC, 0x00c09b00}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uint32_t ecx = 0;
+
+        test_x86_protected_open(&uc, cases[i].model, code, sizeof(code) - 1);
+        OK(uc_emu_start(uc, 0x300000, 0x300000 + sizeof(code) - 1, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
+        TEST_CHECK(ecx == cases[i].rights);
+        TEST_MSG("case %zu: ecx %08x", i, ecx);
+        OK(uc_close(uc));
+    }
+}
+
+/* SMSW to a 32-bit register stores CR0 at the operand size. Outside 64-bit
+ * mode it stored 16 bits whatever the size and kept the rest of the
+ * register. */
+static void test_x86_smsw_register(void)
+{
+    static const char code[] = "\x0f\x01\xe1\x66\x0f\x01\xe2"; /* smsw ecx; smsw dx */
+    uc_engine *uc;
+    uint32_t ecx = 0xdeadbeef, edx = 0xdeadbeef;
+    uint64_t cr0 = 0;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_CR0, &cr0));
+    cr0 |= 0x60000000; /* CD and NW: something in the upper half */
+    OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &edx));
+    OK(uc_emu_start(uc, 0x300000, 0x300000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
+    OK(uc_reg_read(uc, UC_X86_REG_EDX, &edx));
+    TEST_CHECK(ecx == (uint32_t)cr0 &&
+               edx == (0xdead0000 | ((uint32_t)cr0 & 0xffff)));
+    TEST_MSG("cr0 %08x ecx %08x edx %08x", (uint32_t)cr0, ecx, edx);
+    OK(uc_close(uc));
+}
+
+/* LTR raises #GP(0) for a null selector, whatever its RPL. It loaded an
+ * empty task register. */
+static void test_x86_ltr_null_selector(void)
+{
+    static const char *const codes[] = {
+        "\x66\xb8\x00\x00\x0f\x00\xd8", /* mov ax, 0; ltr ax */
+        "\x66\xb8\x03\x00\x0f\x00\xd8", /* mov ax, 3; ltr ax */
+    };
+
+    for (size_t i = 0; i < 2; i++) {
+        uc_engine *uc;
+
+        test_x86_protected_open(&uc, -1, codes[i], 7);
+        uc_assert_err(UC_ERR_EXCEPTION,
+                      uc_emu_start(uc, 0x300000, 0x300007, 0, 0));
+        OK(uc_close(uc));
+    }
+}
+
+/* A far jump, call or return marks the code segment it enters accessed in
+ * the GDT, as a load of any other segment register does: with the selector
+ * in the instruction, or through a call gate at 0x60. */
+static void test_x86_far_transfer_marks_code_accessed(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+    } cases[] = {
+        {"\xea\x07\x00\x30\x00\x18\x00\x90", 8},     /* jmp far 0x18:next */
+        {"\x9a\x07\x00\x30\x00\x18\x00\x90", 8},     /* call far */
+        {"\x6a\x18\x68\x08\x00\x30\x00\xcb\x90", 9}, /* push 0x18; push next; retf */
+        {"\xea\x00\x00\x00\x00\x60\x00\x90", 8},     /* jmp far 0x60:0 */
+        {"\x9a\x00\x00\x00\x00\x60\x00\x90", 8},     /* call far 0x60:0 */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uint8_t access = 0;
+        uint16_t cs = 0;
+
+        test_x86_protected_open(&uc, -1, cases[i].code, cases[i].size);
+        test_x86_protected_gate(uc, 0x60, 0x18, 0x300007, 0);
+        OK(uc_emu_start(uc, 0x300000, 0x300000 + cases[i].size, 0, 0));
+        OK(uc_mem_read(uc, 0x1000 + 0x18 + 5, &access, 1));
+        OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+        TEST_CHECK(cs == 0x18 && access == 0x9b);
+        TEST_MSG("case %zu: cs %04x access %02x", i, cs, access);
+        OK(uc_close(uc));
+    }
+}
+
+/* A far return raises #GP(0) when the address it returns to lies beyond
+ * the limit of the code segment it returns to. It went there. A return to
+ * an outer level checks that last: the stack segment is marked accessed by
+ * then, and a stack segment that is not present is the fault instead. */
+static void test_x86_far_return_checks_limit(void)
+{
+    static const struct {
+        const char *code; /* push ss; push esp; */
+        size_t size;      /* push cs; push 0x300010; retf */
+        int vector;
+        uint8_t stack_access;
+    } cases[] = {
+        /* to ring 0 code with a 64 KiB limit */
+        {"\x6a\x20\x68\x10\x00\x30\x00\xcb", 8, 13, 0xf2},
+        /* to ring 3 code with a 64 KiB limit, on the ring 3 stack */
+        {"\x6a\x33\x68\x00\xe8\x1f\x00\x6a\x5b\x68\x10\x00\x30\x00\xcb", 15,
+         13, 0xf3},
+        /* the same, the stack segment not present */
+        {"\x6a\x3b\x68\x00\xe8\x1f\x00\x6a\x5b\x68\x10\x00\x30\x00\xcb", 15,
+         12, 0xf2},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint8_t access = 0;
+        uint16_t cs = 0;
+        int vector = -1;
+
+        test_x86_protected_open(&uc, -1, cases[i].code, cases[i].size);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                       1, 0));
+        OK(uc_emu_start(uc, 0x300000, 0x300010, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+        OK(uc_mem_read(uc, 0x1000 + 0x30 + 5, &access, 1));
+        TEST_CHECK(vector == cases[i].vector && cs == 0x08 &&
+                   access == cases[i].stack_access);
+        TEST_MSG("case %zu: vector %d cs %04x stack access %02x", i, vector, cs,
+                 access);
+        OK(uc_close(uc));
+    }
+}
+
+/* An inner call through a call gate takes its stack from the TSS the task
+ * register caches. The cached type is the busy one on a processor, and in
+ * a new engine: only the available one was accepted, and the call aborted
+ * the host process. A task register that holds no TSS is #TS. */
+static void test_x86_inner_call_task_register(void)
+{
+    /* in ring 3: call far 0x63:0, a gate to 0x18:0x300016; nop */
+    static const char code[] =
+        X86_ENTER_RING3 "\x9a\x00\x00\x00\x00\x63\x00\x90";
+    uc_x86_mmr none = {0x48, 0x1800, 0x67, 0};
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t esp = 0, frame[4] = {0};
+    uint16_t cs = 0, ss = 0;
+    int vector = -1;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    test_x86_protected_gate(uc, 0x60, 0x18, 0x300016, 3);
+    test_x86_protected_task(uc);
+    OK(uc_emu_start(uc, 0x300000, 0x300017, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_SS, &ss));
+    OK(uc_reg_read(uc, UC_X86_REG_ESP, &esp));
+    OK(uc_mem_read(uc, 0x1ffc00 - 16, frame, sizeof(frame)));
+    TEST_CHECK(cs == 0x18 && ss == 0x50 && esp == 0x1ffc00 - 16 &&
+               LEINT32(frame[0]) == 0x300016 && LEINT32(frame[1]) == 0x2b &&
+               LEINT32(frame[2]) == 0x1fe800 && LEINT32(frame[3]) == 0x33);
+    TEST_MSG("cs %04x ss %04x esp %08x frame %08x %08x %08x %08x", cs, ss, esp,
+             frame[0], frame[1], frame[2], frame[3]);
+    OK(uc_close(uc));
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    test_x86_protected_gate(uc, 0x60, 0x18, 0x300016, 3);
+    OK(uc_reg_write(uc, UC_X86_REG_TR, &none));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x300000, 0x300017, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == 10 && cs == 0x2b);
+    TEST_MSG("vector %d cs %04x", vector, cs);
+    OK(uc_close(uc));
+}
+
+/* A far transfer to another privilege level changes the stack segment and
+ * marks it accessed: a return to an outer level, and a call through a gate
+ * to an inner one. A return to a stack segment that is not present is a
+ * stack fault; it was segment-not-present. */
+static void test_x86_far_transfer_stack_segment(void)
+{
+    static const char outer[] = X86_ENTER_RING3 "\x90";
+    /* push 0x3b; push 0x1fe800; push 0x2b; push 0x30000f; retf */
+    static const char missing[] =
+        "\x6a\x3b\x68\x00\xe8\x1f\x00\x6a\x2b\x68\x0f\x00\x30\x00\xcb\x90";
+    static const char inner[] =
+        X86_ENTER_RING3 "\x9a\x00\x00\x00\x00\x63\x00\x90";
+    uc_engine *uc;
+    uc_hook hook;
+    uint8_t access = 0;
+    uint16_t cs = 0, ss = 0;
+    int vector = -1;
+
+    test_x86_protected_open(&uc, -1, outer, sizeof(outer) - 1);
+    OK(uc_emu_start(uc, 0x300000, 0x300010, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_SS, &ss));
+    OK(uc_mem_read(uc, 0x1000 + 0x30 + 5, &access, 1));
+    TEST_CHECK(cs == 0x2b && ss == 0x33 && access == 0xf3);
+    TEST_MSG("outer: cs %04x ss %04x access %02x", cs, ss, access);
+    OK(uc_close(uc));
+
+    test_x86_protected_open(&uc, -1, missing, sizeof(missing) - 1);
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x300000, 0x300010, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == 12 && cs == 0x08);
+    TEST_MSG("missing: vector %d cs %04x", vector, cs);
+    OK(uc_close(uc));
+
+    test_x86_protected_open(&uc, -1, inner, sizeof(inner) - 1);
+    test_x86_protected_gate(uc, 0x60, 0x18, 0x300016, 3);
+    test_x86_protected_task(uc);
+    OK(uc_emu_start(uc, 0x300000, 0x300017, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_SS, &ss));
+    OK(uc_mem_read(uc, 0x1000 + 0x50 + 5, &access, 1));
+    TEST_CHECK(ss == 0x50 && access == 0x93);
+    TEST_MSG("inner: ss %04x access %02x", ss, access);
+    OK(uc_close(uc));
+}
+
+/* A call through a gate raises #GP(0) when the gate's offset lies beyond
+ * the limit of the code segment the gate leads to. A processor has written
+ * the return address to the stack by then. The call went there. */
+static void test_x86_call_gate_checks_limit(void)
+{
+    /* in ring 3: call far 0x63:0, a gate to 0x58:0x300016, past 64 KiB */
+    static const char code[] =
+        X86_ENTER_RING3 "\x9a\x00\x00\x00\x00\x63\x00\x90";
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t esp = 0, pushed[2] = {0};
+    uint16_t cs = 0;
+    int vector = -1;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    test_x86_protected_gate(uc, 0x60, 0x58, 0x300016, 3);
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x300000, 0x300017, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_ESP, &esp));
+    OK(uc_mem_read(uc, 0x1fe800 - 8, pushed, sizeof(pushed)));
+    TEST_CHECK(vector == 13 && cs == 0x2b && esp == 0x1fe800 &&
+               LEINT32(pushed[0]) == 0x300016 && LEINT32(pushed[1]) == 0x2b);
+    TEST_MSG("vector %d cs %04x esp %08x pushed %08x %08x", vector, cs, esp,
+             pushed[0], pushed[1]);
+    OK(uc_close(uc));
+}
+
+/* A call through a gate to a conforming code segment runs at the caller's
+ * privilege level: CS carries it as its RPL. It carried the segment's DPL. */
+static void test_x86_call_gate_to_conforming_code(void)
+{
+    /* in ring 3: call far 0x63:0, a gate to 0x40:0x300016; nop */
+    static const char code[] =
+        X86_ENTER_RING3 "\x9a\x00\x00\x00\x00\x63\x00\x90";
+    uc_engine *uc;
+    uint32_t esp = 0;
+    uint16_t cs = 0, ss = 0;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    test_x86_protected_gate(uc, 0x60, 0x40, 0x300016, 3);
+    OK(uc_emu_start(uc, 0x300000, 0x300017, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_SS, &ss));
+    OK(uc_reg_read(uc, UC_X86_REG_ESP, &esp));
+    TEST_CHECK(cs == 0x43 && ss == 0x33 && esp == 0x1fe800 - 8);
+    TEST_MSG("cs %04x ss %04x esp %08x", cs, ss, esp);
+    OK(uc_close(uc));
+}
+
+/* 64-bit code has no segment limit. A far call from compatibility mode into
+ * a 64-bit segment compared the target with the descriptor's limit all the
+ * same, and faulted where the limit is 0; the far jump did not. */
+static void test_x86_far_call_to_64bit_code(void)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0, 0, 0, 0,    0,    0,
+        0,    0,    0, 0, 0, 0x9b, 0x20, 0, /* 08: 64-bit code, limit 0 */
+        0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0, /* 10: data */
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 18: 32-bit code */
+    };
+    /* 64-bit: mov ax, 0x10; mov ss, ax; push 0x18; push 0x300010; retfq
+     * at 0x300010, 32-bit: call far 0x08:0x300020
+     * at 0x300020, 64-bit: nop */
+    static const char enter[] =
+        "\x66\xb8\x10\x00\x8e\xd0\x6a\x18\x68\x10\x00\x30\x00\x48\xcb";
+    static const char call[] = "\x9a\x20\x00\x30\x00\x08\x00";
+    static const char nop[] = "\x90";
+    uc_x86_mmr gdtr = {0, 0x1000, sizeof(gdt) - 1, 0};
+    uc_engine *uc;
+    uint64_t rsp = 0x200800, rip = 0;
+    uint32_t pushed[2] = {0};
+    uint16_t cs = 0x08;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, 0x300000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(uc, 0x300000, enter, sizeof(enter) - 1));
+    OK(uc_mem_write(uc, 0x300010, call, sizeof(call) - 1));
+    OK(uc_mem_write(uc, 0x300020, nop, sizeof(nop) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_reg_write(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_emu_start(uc, 0x300000, 0x300021, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_mem_read(uc, 0x200800 - 8, pushed, sizeof(pushed)));
+    TEST_CHECK(cs == 0x08 && rip == 0x300021 && rsp == 0x200800 - 8 &&
+               LEINT32(pushed[0]) == 0x300017 && LEINT32(pushed[1]) == 0x18);
+    TEST_MSG("cs %04x rip %llx rsp %llx pushed %08x %08x", cs,
+             (unsigned long long)rip, (unsigned long long)rsp, pushed[0],
+             pushed[1]);
+    OK(uc_close(uc));
+}
+
+/* LTR leaves the busy type in the task register, as it does in the TSS
+ * descriptor. The register kept the available type. */
+static void test_x86_ltr_busy_type(void)
+{
+    static const char code[] = "\x66\xb8\x48\x00\x0f\x00\xd8"; /* mov ax, 0x48; ltr ax */
+    uc_engine *uc;
+    uc_x86_mmr tr;
+    uint8_t access = 0;
+
+    memset(&tr, 0, sizeof(tr));
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    OK(uc_emu_start(uc, 0x300000, 0x300000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_TR, &tr));
+    OK(uc_mem_read(uc, 0x1000 + 0x48 + 5, &access, 1));
+    TEST_CHECK(tr.selector == 0x48 && tr.base == 0x1800 &&
+               ((tr.flags >> 8) & 0xf) == 0xb && access == 0x8b);
+    TEST_MSG("selector %04x base %llx flags %x access %02x", tr.selector,
+             (unsigned long long)tr.base, tr.flags, access);
+    OK(uc_close(uc));
+}
+
+/* CR0.ET reads as 1 on every processor since the P6. A 16-bit engine
+ * started with a CR0 of 0. */
+static void test_x86_real_mode_cr0_et(void)
+{
+    static const char code[] = "\x0f\x01\xe0"; /* smsw ax */
+    uc_engine *uc;
+    uint64_t cr0 = 0;
+    uint16_t ax = 0xffff;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_16, code, sizeof(code) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_CR0, &cr0));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_AX, &ax));
+    TEST_CHECK(cr0 == 0x10 && ax == 0x10);
+    TEST_MSG("cr0 %llx ax %04x", (unsigned long long)cr0, ax);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20012,6 +20733,30 @@ TEST_LIST = {
     {"test_x86_context_restore_after_run", test_x86_context_restore_after_run},
     {"test_x86_context_restore_load_target",
      test_x86_context_restore_load_target},
+    {"test_x86_push_segment_selector", test_x86_push_segment_selector},
+    {"test_x86_integer_extensions_need_no_sse",
+     test_x86_integer_extensions_need_no_sse},
+    {"test_x86_real_mode_far_return_wraps",
+     test_x86_real_mode_far_return_wraps},
+    {"test_x86_real_mode_operand_parts_wrap",
+     test_x86_real_mode_operand_parts_wrap},
+    {"test_x86_sgdt_stores_whole_base", test_x86_sgdt_stores_whole_base},
+    {"test_x86_real_mode_x87_images", test_x86_real_mode_x87_images},
+    {"test_x86_lar_limit_bits", test_x86_lar_limit_bits},
+    {"test_x86_smsw_register", test_x86_smsw_register},
+    {"test_x86_ltr_null_selector", test_x86_ltr_null_selector},
+    {"test_x86_far_transfer_marks_code_accessed",
+     test_x86_far_transfer_marks_code_accessed},
+    {"test_x86_far_return_checks_limit", test_x86_far_return_checks_limit},
+    {"test_x86_inner_call_task_register", test_x86_inner_call_task_register},
+    {"test_x86_far_transfer_stack_segment",
+     test_x86_far_transfer_stack_segment},
+    {"test_x86_call_gate_checks_limit", test_x86_call_gate_checks_limit},
+    {"test_x86_call_gate_to_conforming_code",
+     test_x86_call_gate_to_conforming_code},
+    {"test_x86_far_call_to_64bit_code", test_x86_far_call_to_64bit_code},
+    {"test_x86_ltr_busy_type", test_x86_ltr_busy_type},
+    {"test_x86_real_mode_cr0_et", test_x86_real_mode_cr0_et},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
