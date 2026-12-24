@@ -6,6 +6,8 @@
  * MSR instruction hooks.
  * Modified by NeverD contributors, 2026-12-23: MSR accesses for the register
  * API, which report a fault instead of raising it.
+ * Modified by NeverD contributors, 2026-12-24: the FS and GS bases are
+ * canonical addresses.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -478,13 +480,23 @@ static bool x86_msr_write_ok(CPUX86State *env, uint32_t index, uint64_t val)
     case MSR_FMASK:
         env->fmask = val;
         break;
+    /* A base outside the canonical form is refused. */
     case MSR_FSBASE:
+        if (!x86_canonical_value(env, val)) {
+            return false;
+        }
         env->segs[R_FS].base = val;
         break;
     case MSR_GSBASE:
+        if (!x86_canonical_value(env, val)) {
+            return false;
+        }
         env->segs[R_GS].base = val;
         break;
     case MSR_KERNELGSBASE:
+        if (!x86_canonical_value(env, val)) {
+            return false;
+        }
         env->kernelgsbase = val;
         break;
 #endif

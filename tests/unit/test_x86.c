@@ -7,7 +7,7 @@
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
    levels and the task register in protected mode; CR0.ET in real mode; far
-   transfers, returns, SYSRET and SYSEXIT in long mode. */
+   transfers, returns, SYSRET, SYSEXIT and segment bases in long mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13568,6 +13568,46 @@ static void test_x86_64_sysexit(void)
     OK(uc_close(uc));
 }
 
+/* The FS and GS bases are canonical addresses. WRFSBASE, WRGSBASE and a
+ * write to the base MSRs took any value; they raise #GP for one outside
+ * the canonical form, and the register API refuses such an MSR write. */
+static void test_x86_64_segment_base_canonical(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+    } cases[] = {
+        /* mov rax, 0x800000000000; wrfsbase rax */
+        {"\x48\xb8\x00\x00\x00\x00\x00\x80\x00\x00\xf3\x48\x0f\xae\xd0", 15},
+        /* the same; wrgsbase rax */
+        {"\x48\xb8\x00\x00\x00\x00\x00\x80\x00\x00\xf3\x48\x0f\xae\xd8", 15},
+        /* mov ecx, 0xc0000100; xor eax, eax; mov edx, 0x8000; wrmsr */
+        {"\xb9\x00\x01\x00\xc0\x31\xc0\xba\x00\x80\x00\x00\x0f\x30", 14},
+        /* the same for 0xc0000102 */
+        {"\xb9\x02\x01\x00\xc0\x31\xc0\xba\x00\x80\x00\x00\x0f\x30", 14},
+    };
+    uc_x86_msr base = {0xc0000101, 0x0000800000000000ull};
+    uc_engine *uc;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint64_t fs_base = 1;
+        int vector;
+
+        test_x86_long_open(&uc, cases[i].code, cases[i].size);
+        vector = test_x86_long_run(uc, 0x300000 + cases[i].size);
+        OK(uc_reg_read(uc, UC_X86_REG_FS_BASE, &fs_base));
+        TEST_CHECK(vector == 13 && fs_base == 0);
+        TEST_MSG("case %zu: vector %d fs base %llx", i, vector,
+                 (unsigned long long)fs_base);
+        OK(uc_close(uc));
+    }
+    test_x86_long_open(&uc, "\x90", 1);
+    uc_assert_err(UC_ERR_ARG, uc_reg_write(uc, UC_X86_REG_MSR, &base));
+    base.value = 0xffff800000001000ull;
+    OK(uc_reg_write(uc, UC_X86_REG_MSR, &base));
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21232,6 +21272,8 @@ TEST_LIST = {
     {"test_x86_64_sysret_outside_64bit_code",
      test_x86_64_sysret_outside_64bit_code},
     {"test_x86_64_sysexit", test_x86_64_sysexit},
+    {"test_x86_64_segment_base_canonical",
+     test_x86_64_segment_base_canonical},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
