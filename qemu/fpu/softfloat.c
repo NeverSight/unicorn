@@ -2,7 +2,8 @@
  * QEMU float support
  * Modified by NeverD contributors, 2026-12-23: negate fused multiply-add
  * results after rounding; round double operands once to single precision,
- * for PowerPC only; the m68k scale of the extended exponent field 0.
+ * for PowerPC only; the m68k scale of the extended exponent field 0; the
+ * quotient of floatx80_modrem for exponent differences of 64 and more.
  *
  * The code in this source file is derived from release 2a of the SoftFloat
  * IEC/IEEE Floating-point Arithmetic Package. Those parts of the code (and
@@ -6480,6 +6481,8 @@ floatx80 floatx80_div(floatx80 a, floatx80 b, float_status *status)
 floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod, uint64_t *quotient,
                          float_status *status)
 {
+    bool looped;
+    int shift;
     flag aSign, zSign;
     int32_t aExp, bExp, expDiff, aExpOrig;
     uint64_t aSig0, aSig1, bSig;
@@ -6542,6 +6545,13 @@ floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod, uint64_t *quotient,
     *quotient = q = ( bSig <= aSig0 );
     if ( q ) aSig0 -= bSig;
     expDiff -= 64;
+    /*
+     * The first digit below takes 64 bits of quotient, as the remainder
+     * starts 64 bits up, and pushes the one bit above out of the 64; each
+     * later one takes 62, and so does the remainder's shift, which leaves
+     * the last digit 2 bits short of the final one's weight.
+     */
+    looped = false;
     while ( 0 < expDiff ) {
         q = estimateDiv128To64( aSig0, aSig1, bSig );
         q = ( 2 < q ) ? q - 2 : 0;
@@ -6549,8 +6559,8 @@ floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod, uint64_t *quotient,
         sub128( aSig0, aSig1, term0, term1, &aSig0, &aSig1 );
         shortShift128Left( aSig0, aSig1, 62, &aSig0, &aSig1 );
         expDiff -= 62;
-        *quotient <<= 62;
-        *quotient += q;
+        *quotient = looped ? (*quotient << 62) + q : q;
+        looped = true;
     }
     expDiff += 64;
     if ( 0 < expDiff ) {
@@ -6564,8 +6574,9 @@ floatx80 floatx80_modrem(floatx80 a, floatx80 b, bool mod, uint64_t *quotient,
             ++q;
             sub128( aSig0, aSig1, term0, term1, &aSig0, &aSig1 );
         }
-        if (expDiff < 64) {
-            *quotient <<= expDiff;
+        shift = looped ? expDiff - 2 : expDiff;
+        if (shift < 64) {
+            *quotient <<= shift;
         } else {
             *quotient = 0;
         }

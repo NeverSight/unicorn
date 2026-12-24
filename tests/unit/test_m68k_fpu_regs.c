@@ -461,7 +461,39 @@ static void test_m68k_fp_special_values(void)
              (unsigned long long)r.mantissa);
 }
 
+/* The quotient byte of FMOD for exponent differences of 64 and more: the
+ * expected bytes are the exact quotients' signs and low 7 bits. */
+static void test_m68k_fmod_large_quotient(void)
+{
+    static const uint16_t fmod_d1[] = {0xf200, 0x0421,  /* fmod.x %fp1, %fp0 */
+                                       0xf201, 0xa800}; /* fmove.l %fpsr, %d1 */
+    static const struct {
+        uint16_t e0;
+        uint64_t m0;
+        uint16_t e1;
+        uint64_t m1;
+        uint32_t byte;
+    } cases[] = {
+        {0xb9ce, 0xf230c62b63c8c978ull, 0x3207, 0x83056a010a71eb94ull, 0xac},
+        {0x7ffd, 0xdcea091bdb3ec8adull, 0xd7b4, 0xdb692201ca53ecccull, 0xeb},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc = open_with(fmod_d1, 4);
+        uint32_t d1 = 0;
+
+        put_fp(uc, UC_M68K_REG_FP0, cases[i].m0, cases[i].e0);
+        put_fp(uc, UC_M68K_REG_FP1, cases[i].m1, cases[i].e1);
+        OK(uc_emu_start(uc, code_start, code_start + 8, 0, 0));
+        OK(uc_reg_read(uc, UC_M68K_REG_D1, &d1));
+        TEST_CHECK(((d1 >> 16) & 0xff) == cases[i].byte);
+        TEST_MSG("case %u: fpsr %08x", (unsigned)i, d1);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_m68k_fp_data_registers", test_m68k_fp_data_registers},
+             {"test_m68k_fmod_large_quotient", test_m68k_fmod_large_quotient},
              {"test_m68k_fp_special_values", test_m68k_fp_special_values},
              {"test_m68k_fetoxm1_fmod", test_m68k_fetoxm1_fmod},
              {"test_m68k_fpsr_accrued", test_m68k_fpsr_accrued},
