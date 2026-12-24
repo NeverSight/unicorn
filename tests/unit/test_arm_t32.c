@@ -91,10 +91,17 @@ static void test_arm_cortex_m_models(void)
     static const uint8_t add_w[4] = {0x00, 0xeb, 0x01, 0x00};  /* add.w r0, r0, r1 */
     static const uint8_t sadd16[4] = {0x90, 0xfa, 0x01, 0xf0}; /* sadd16 r0, r0, r1 */
     static const uint8_t dmb[4] = {0xbf, 0xf3, 0x5f, 0x8f};    /* dmb sy */
+    static const uint8_t cbz[4] = {0x08, 0xb1, 0x00, 0xbf};    /* cbz r0, .+6; nop */
+    static const uint8_t it[4] = {0x08, 0xbf, 0x00, 0xbf};     /* it eq; nopeq */
 
-    /* ARMv6-M: no Thumb-2 beyond BL, MSR, MRS and the barriers */
+    /* ARMv6-M: no Thumb-2 beyond BL, MSR, MRS and the barriers, and no
+       CBZ, CBNZ or IT; the ARMv7-M Cortex-M3 has them */
     TEST_CHECK(m_undefined(UC_CPU_ARM_CORTEX_M0, add_w));
     TEST_CHECK(!m_undefined(UC_CPU_ARM_CORTEX_M0, dmb));
+    TEST_CHECK(m_undefined(UC_CPU_ARM_CORTEX_M0, cbz));
+    TEST_CHECK(m_undefined(UC_CPU_ARM_CORTEX_M0, it));
+    TEST_CHECK(!m_undefined(UC_CPU_ARM_CORTEX_M3, cbz));
+    TEST_CHECK(!m_undefined(UC_CPU_ARM_CORTEX_M3, it));
     /* ARMv7-M without the DSP extension, which the Cortex-M4 has */
     TEST_CHECK(!m_undefined(UC_CPU_ARM_CORTEX_M3, add_w));
     TEST_CHECK(m_undefined(UC_CPU_ARM_CORTEX_M3, sadd16));

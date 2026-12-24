@@ -21,7 +21,8 @@
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data and
    alignment of multiple and doubleword accesses and of NEON structures.
    Modified by NeverD contributors, 2026-12-23: VQDMULL with U set and
-   VMUL (floating-point) with size bit 1 set; Thumb stores with Rn = PC. */
+   VMUL (floating-point) with size bit 1 set; Thumb stores with Rn = PC;
+   CBZ, CBNZ and IT need Thumb-2. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -10762,7 +10763,13 @@ static bool trans_TBH(DisasContext *s, arg_tbranch *a)
 static bool trans_CBZ(DisasContext *s, arg_CBZ *a)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv_i32 tmp = load_reg(s, a->rn);
+    TCGv_i32 tmp;
+
+    /* CBZ was introduced in v6T2 and v7M */
+    if (!arm_dc_feature(s, ARM_FEATURE_THUMB2)) {
+        return false;
+    }
+    tmp = load_reg(s, a->rn);
 
     arm_gen_condlabel(s);
     tcg_gen_brcondi_i32(tcg_ctx, a->nz ? TCG_COND_EQ : TCG_COND_NE,
@@ -11017,6 +11024,16 @@ static bool trans_PLI(DisasContext *s, arg_PLD *a)
 static bool trans_IT(DisasContext *s, arg_IT *a)
 {
     int cond_mask = a->cond_mask;
+
+    /*
+     * IT insn introduced in v6T2 for A-profile; it is only present
+     * on M-profile if the Main Extension is implemented.
+     */
+    if (!(arm_dc_feature(s, ARM_FEATURE_M)
+          ? arm_dc_feature(s, ARM_FEATURE_M_MAIN)
+          : arm_dc_feature(s, ARM_FEATURE_THUMB2))) {
+        return false;
+    }
 
     /*
      * No actual code generated for this insn, just setup state.
