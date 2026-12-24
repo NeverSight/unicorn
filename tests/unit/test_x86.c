@@ -7,8 +7,8 @@
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
    levels and the task register in protected mode; CR0.ET in real mode; far
-   transfers, returns, SYSRET, SYSEXIT, segment bases and CR8 in long mode.
-   */
+   transfers, returns, SYSRET, SYSEXIT, segment bases, CR8 and PUSHF in long
+   mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13647,6 +13647,24 @@ static void test_x86_64_cr8(void)
     OK(uc_close(uc));
 }
 
+/* PUSHF stores its image with RF and VM clear. It stored RF as it stood,
+ * which an IRET may have set. */
+static void test_x86_pushf_clears_rf(void)
+{
+    /* push 0x10002; push 0x08; push 0x30000d; iretd; pushfd; pop eax */
+    static const char code[] =
+        "\x68\x02\x00\x01\x00\x6a\x08\x68\x0d\x00\x30\x00\xcf\x9c\x58";
+    uc_engine *uc;
+    uint32_t eax = 0;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    OK(uc_emu_start(uc, 0x300000, 0x300000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == 0x2);
+    TEST_MSG("eax %08x", eax);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21314,6 +21332,7 @@ TEST_LIST = {
     {"test_x86_64_segment_base_canonical",
      test_x86_64_segment_base_canonical},
     {"test_x86_64_cr8", test_x86_64_cr8},
+    {"test_x86_pushf_clears_rf", test_x86_pushf_clears_rf},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

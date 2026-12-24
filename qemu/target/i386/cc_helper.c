@@ -2,6 +2,8 @@
  *  x86 condition code helpers
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-24: PUSHF stores its image
+ *  without RF and VM.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -330,9 +332,10 @@ void helper_write_eflags(CPUX86State *env, target_ulong t0,
     cpu_load_eflags(env, (int)t0, update_mask);
 }
 
+/* The image PUSHF stores has RF and VM clear, whatever EFLAGS holds. */
 target_ulong helper_read_eflags(CPUX86State *env)
 {
-    return cpu_compute_eflags(env);
+    return cpu_compute_eflags(env) & ~(target_ulong)(VM_MASK | RF_MASK);
 }
 
 void helper_clts(CPUX86State *env)
