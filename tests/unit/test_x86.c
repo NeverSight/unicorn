@@ -6,7 +6,9 @@
    code, memory or block callback, and after a run started from one;
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
-   levels and the task register in protected mode; CR0.ET in real mode. */
+   levels and the task register in protected mode; CR0.ET in real mode; far
+   transfers, returns, SYSRET, SYSEXIT, segment bases, CR8, PUSHF and system
+   descriptors in long mode; the lookup of an exit address between runs. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13110,6 +13112,682 @@ static void test_x86_real_mode_cr0_et(void)
     OK(uc_close(uc));
 }
 
+/* A 64-bit engine at CPL 0 with a GDT at 0x1000:
+ *   08 64-bit code                  10 flat data
+ *   18 32-bit code for ring 3       20 flat data for ring 3
+ *   28 64-bit code for ring 3       30 32-bit code
+ *   38 code with L and D set        40 64-bit code, not yet accessed
+ *   48 a 64-bit TSS at 0x1800       58 a 64-bit TSS, base not canonical
+ *   68 an LDT, a type in its upper half
+ *   78 a 16-bit TSS                 88 room for a call gate
+ * The code runs at 0x300000 with its stack below 0x200800; STAR sends
+ * SYSRET to the ring 3 segments. */
+static void test_x86_long_open(uc_engine **uc, const char *code, size_t size)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0,    0,    0, 0,    0,    0,
+        0xff, 0xff, 0,    0,    0, 0x9b, 0xaf, 0, /* 08 */
+        0xff, 0xff, 0,    0,    0, 0x93, 0xcf, 0, /* 10 */
+        0xff, 0xff, 0,    0,    0, 0xfb, 0xcf, 0, /* 18 */
+        0xff, 0xff, 0,    0,    0, 0xf3, 0xcf, 0, /* 20 */
+        0xff, 0xff, 0,    0,    0, 0xfb, 0xaf, 0, /* 28 */
+        0xff, 0xff, 0,    0,    0, 0x9b, 0xcf, 0, /* 30 */
+        0xff, 0xff, 0,    0,    0, 0x9a, 0xef, 0, /* 38 */
+        0xff, 0xff, 0,    0,    0, 0x9a, 0xaf, 0, /* 40 */
+        0x67, 0,    0,    0x18, 0, 0x89, 0,    0, /* 48 */
+        0,    0,    0,    0,    0, 0,    0,    0,
+        0x67, 0,    0,    0x18, 0, 0x89, 0,    0, /* 58 */
+        0,    0x80, 0,    0,    0, 0,    0,    0,
+        0x3f, 0,    0,    0x20, 0, 0x82, 0,    0, /* 68 */
+        0,    0,    0,    0,    0, 0x01, 0,    0,
+        0x67, 0,    0,    0x18, 0, 0x81, 0,    0, /* 78 */
+        0,    0,    0,    0,    0, 0,    0,    0,
+    };
+    uc_x86_mmr gdtr = {0, 0x1000, 0x9f, 0};
+    uc_x86_msr star = {0xc0000081, ((uint64_t)0x1b << 48) | ((uint64_t)0x08 << 32)};
+    uc_x86_msr efer = {0xc0000080, 0};
+    uint64_t rsp = 0x200800;
+    uint16_t cs = 0x08;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, uc));
+    OK(uc_mem_map(*uc, 0x1000, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_map(*uc, 0x200000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(*uc, 0x300000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(*uc, 0x1000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(*uc, 0x300000, code, size));
+    OK(uc_reg_write(*uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_reg_write(*uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_write(*uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(*uc, UC_X86_REG_MSR, &efer));
+    efer.value |= 1; /* SCE */
+    OK(uc_reg_write(*uc, UC_X86_REG_MSR, &efer));
+    OK(uc_reg_write(*uc, UC_X86_REG_MSR, &star));
+}
+
+/* A 64-bit call gate at a GDT selector of test_x86_long_open. */
+static void test_x86_long_gate(uc_engine *uc, int selector, int target,
+                               uint64_t offset, int dpl)
+{
+    uint8_t gate[16] = {(uint8_t)offset,         (uint8_t)(offset >> 8),
+                        (uint8_t)target,         (uint8_t)(target >> 8),
+                        0,                       (uint8_t)(0x8c | (dpl << 5)),
+                        (uint8_t)(offset >> 16), (uint8_t)(offset >> 24),
+                        (uint8_t)(offset >> 32), (uint8_t)(offset >> 40),
+                        (uint8_t)(offset >> 48), (uint8_t)(offset >> 56)};
+
+    OK(uc_mem_write(uc, 0x1000 + selector, gate, sizeof(gate)));
+}
+
+/* Runs a long-mode case to its stop address and gives the vector of the
+ * exception it raised, or -1. */
+static int test_x86_long_run(uc_engine *uc, uint64_t until)
+{
+    uc_hook hook;
+    int vector = -1;
+
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x300000, until, 0, 0));
+    OK(uc_hook_del(uc, hook));
+    return vector;
+}
+
+/* 64-bit code reads and writes the frame of a far transfer at RSP, with
+ * every operand size and whatever the stack segment's descriptor says. A
+ * new engine's stack segment is a 16-bit one, and RETF, IRETD and a far
+ * call with a 32-bit operand size went by that: they used the frame at
+ * RSP & 0xffff. */
+static void test_x86_64_far_frame_at_rsp(void)
+{
+    /* sub rsp, 8; mov dword [rsp], 0x300020; mov dword [rsp + 4], 8; retf */
+    static const char retf[] =
+        "\x48\x83\xec\x08\xc7\x04\x24\x20\x00\x30\x00\xc7\x44\x24\x04\x08\x00"
+        "\x00\x00\xcb";
+    /* mov dword [0x300040], 0x300020; mov word [0x300044], 8;
+     * call far [0x300040] */
+    static const char call[] =
+        "\xc7\x04\x25\x40\x00\x30\x00\x20\x00\x30\x00\x66\xc7\x04\x25\x44\x00"
+        "\x30\x00\x08\x00\xff\x1c\x25\x40\x00\x30\x00";
+    /* sub rsp, 4; mov word [rsp], 0x2f00; mov word [rsp + 2], 8; retfw */
+    static const char retfw[] =
+        "\x48\x83\xec\x04\x66\xc7\x04\x24\x00\x2f\x66\xc7\x44\x24\x02\x08\x00"
+        "\x66\xcb";
+    uc_engine *uc;
+    uint64_t rsp = 0, rip = 0;
+    uint32_t frame[2] = {0};
+
+    test_x86_long_open(&uc, retf, sizeof(retf) - 1);
+    TEST_CHECK(test_x86_long_run(uc, 0x300020) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(rip == 0x300020 && rsp == 0x200800);
+    TEST_MSG("retf: rip %llx rsp %llx", (unsigned long long)rip,
+             (unsigned long long)rsp);
+    OK(uc_close(uc));
+
+    test_x86_long_open(&uc, retfw, sizeof(retfw) - 1);
+    TEST_CHECK(test_x86_long_run(uc, 0x2f00) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(rip == 0x2f00 && rsp == 0x200800);
+    TEST_MSG("retfw: rip %llx rsp %llx", (unsigned long long)rip,
+             (unsigned long long)rsp);
+    OK(uc_close(uc));
+
+    test_x86_long_open(&uc, call, sizeof(call) - 1);
+    TEST_CHECK(test_x86_long_run(uc, 0x300020) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_mem_read(uc, 0x200800 - 8, frame, sizeof(frame)));
+    TEST_CHECK(rip == 0x300020 && rsp == 0x200800 - 8 &&
+               LEINT32(frame[0]) == 0x30001c && LEINT32(frame[1]) == 0x08);
+    TEST_MSG("call: rip %llx rsp %llx frame %08x %08x",
+             (unsigned long long)rip, (unsigned long long)rsp, frame[0],
+             frame[1]);
+    OK(uc_close(uc));
+}
+
+/* A far transfer out of 64-bit code into 32-bit code leaves a 32-bit stack
+ * pointer, and a call through a 64-bit gate at the caller's level keeps
+ * the whole of RSP. With the stack above 4 GiB, the first kept the upper
+ * half and the second lost it. */
+static void test_x86_64_far_transfer_stack_pointer(void)
+{
+    /* mov ax, 0x10; mov ss, ax; then
+     * mov dword [0x300060], 0x300040; mov word [0x300064], 0x30;
+     * jmp far [0x300060] */
+    static const char jump[] =
+        "\x66\xb8\x10\x00\x8e\xd0"
+        "\xc7\x04\x25\x60\x00\x30\x00\x40\x00\x30\x00\x66\xc7\x04\x25\x64\x00"
+        "\x30\x00\x30\x00\xff\x2c\x25\x60\x00\x30\x00";
+    /* mov ax, 0x10; mov ss, ax; then
+     * mov word [0x300064], 0x88; call far [0x300060], a gate to
+     * 0x08:0x300040 */
+    static const char gate[] =
+        "\x66\xb8\x10\x00\x8e\xd0"
+        "\x66\xc7\x04\x25\x64\x00\x30\x00\x88\x00\xff\x1c\x25\x60\x00\x30\x00";
+    uc_engine *uc;
+    uint64_t rsp = 0x100200800ull;
+    uint16_t cs = 0;
+
+    test_x86_long_open(&uc, jump, sizeof(jump) - 1);
+    OK(uc_mem_map(uc, 0x100200000ull, 0x1000, UC_PROT_ALL));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+    TEST_CHECK(test_x86_long_run(uc, 0x300040) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(cs == 0x30 && rsp == 0x200800);
+    TEST_MSG("jump: cs %04x rsp %llx", cs, (unsigned long long)rsp);
+    OK(uc_close(uc));
+
+    rsp = 0x100200800ull;
+    test_x86_long_open(&uc, gate, sizeof(gate) - 1);
+    test_x86_long_gate(uc, 0x88, 0x08, 0x300040, 0);
+    OK(uc_mem_map(uc, 0x100200000ull, 0x1000, UC_PROT_ALL));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+    TEST_CHECK(test_x86_long_run(uc, 0x300040) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    TEST_CHECK(rsp == 0x100200800ull - 16);
+    TEST_MSG("gate: rsp %llx", (unsigned long long)rsp);
+    OK(uc_close(uc));
+}
+
+/* A far transfer in long mode refuses a target outside the canonical form
+ * when it leads into 64-bit code, at the transfer, and takes 32 bits of
+ * the offset when it leads into 32-bit code. Both went to the whole
+ * offset and faulted there, or not at all. */
+static void test_x86_64_far_transfer_target(void)
+{
+    /* push 0x10; push rsp; pushfq; push 0x08; mov rax, target; push rax;
+     * iretq */
+    static const char iret[] =
+        "\x6a\x10\x54\x9c\x6a\x08\x48\xb8\x30\x00\x30\x00\x00\x80\x00\x00\x50"
+        "\x48\xcf";
+    /* mov rax, 0x100300040; mov [0x300060], rax; mov word [0x300068], 0x30;
+     * jmp far [0x300060], m16:64 */
+    static const char jump[] =
+        "\x48\xb8\x40\x00\x30\x00\x01\x00\x00\x00\x48\x89\x04\x25\x60\x00\x30"
+        "\x00\x66\xc7\x04\x25\x68\x00\x30\x00\x30\x00\x48\xff\x2c\x25\x60\x00"
+        "\x30\x00";
+    uc_engine *uc;
+    uint64_t rip = 0;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, iret, sizeof(iret) - 1);
+    vector = test_x86_long_run(uc, 0x300030);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(vector == 13 && rip == 0x300011);
+    TEST_MSG("iret: vector %d rip %llx", vector, (unsigned long long)rip);
+    OK(uc_close(uc));
+
+    test_x86_long_open(&uc, jump, sizeof(jump) - 1);
+    vector = test_x86_long_run(uc, 0x300040);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x30 && rip == 0x300040);
+    TEST_MSG("jump: vector %d cs %04x rip %llx", vector, cs,
+             (unsigned long long)rip);
+    OK(uc_close(uc));
+}
+
+/* A code segment descriptor with both L and D set selects no mode. A far
+ * transfer in long mode refuses it with #GP and leaves it unmarked; it was
+ * taken as 64-bit code. */
+static void test_x86_64_code_with_l_and_d(void)
+{
+    /* mov dword [0x300060], 0x300040; mov word [0x300064], 0x38;
+     * jmp far [0x300060] */
+    static const char code[] =
+        "\xc7\x04\x25\x60\x00\x30\x00\x40\x00\x30\x00\x66\xc7\x04\x25\x64\x00"
+        "\x30\x00\x38\x00\xff\x2c\x25\x60\x00\x30\x00";
+    uc_engine *uc;
+    uint8_t access = 0;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    vector = test_x86_long_run(uc, 0x300040);
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_mem_read(uc, 0x1000 + 0x38 + 5, &access, 1));
+    TEST_CHECK(vector == 13 && cs == 0x08 && access == 0x9a);
+    TEST_MSG("vector %d cs %04x access %02x", vector, cs, access);
+    OK(uc_close(uc));
+}
+
+/* A return may load a null stack selector only into 64-bit code below ring
+ * 3, and the selector carries that ring as its RPL. IRETQ took a null
+ * selector with any RPL, and for 32-bit code too. */
+static void test_x86_64_iret_null_stack_selector(void)
+{
+    static const struct {
+        const char *code; /* push ss; push rsp; pushfq; push cs; */
+        int vector;       /* lea rax, [rip + 3]; push rax; iretq; nop */
+    } cases[] = {
+        {"\x6a\x00\x54\x9c\x6a\x08\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcf\x90",
+         -1},
+        {"\x6a\x02\x54\x9c\x6a\x08\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcf\x90",
+         13},
+        {"\x6a\x00\x54\x9c\x6a\x30\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcf\x90",
+         13},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        int vector;
+
+        test_x86_long_open(&uc, cases[i].code, 17);
+        vector = test_x86_long_run(uc, 0x300010);
+        TEST_CHECK(vector == cases[i].vector);
+        TEST_MSG("case %zu: vector %d", i, vector);
+        OK(uc_close(uc));
+    }
+}
+
+/* A return to an outer level makes a data segment register null when the
+ * new level may not use the segment, and the register keeps its base:
+ * 64-bit code goes on addressing through FS and GS with it. The base was
+ * cleared. */
+static void test_x86_64_return_keeps_segment_base(void)
+{
+    /* mov ax, 0x10; mov fs, ax; mov rax, 0x12345000; wrfsbase rax;
+     * push 0x23; push rsp; pushfq; push 0x2b; lea rax, [rip + 3]; push rax;
+     * iretq; nop */
+    static const char code[] =
+        "\x66\xb8\x10\x00\x8e\xe0\x48\xb8\x00\x50\x34\x12\x00\x00\x00\x00\xf3"
+        "\x48\x0f\xae\xd0\x6a\x23\x54\x9c\x6a\x2b\x48\x8d\x05\x03\x00\x00\x00"
+        "\x50\x48\xcf\x90";
+    uc_engine *uc;
+    uint64_t base = 0;
+    uint16_t fs = 0xffff, cs = 0;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    TEST_CHECK(test_x86_long_run(uc, 0x300000 + sizeof(code) - 2) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_FS, &fs));
+    OK(uc_reg_read(uc, UC_X86_REG_FS_BASE, &base));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(cs == 0x2b && fs == 0 && base == 0x12345000);
+    TEST_MSG("cs %04x fs %04x base %llx", cs, fs, (unsigned long long)base);
+    OK(uc_close(uc));
+}
+
+/* IRETQ pops SS:RSP for its own privilege level too, and then leaves the
+ * data segment registers alone: only a return to an outer level checks
+ * them. It made them null as if the level had changed. */
+static void test_x86_64_iret_same_level_segments(void)
+{
+    /* mov ax, 0x10; mov ds, ax; mov rcx, 0x300019; mov r11, 2; sysretq;
+     * then in ring 3: push 0x23; push rsp; pushfq; push 0x2b;
+     * lea rax, [rip + 3]; push rax; iretq; nop */
+    static const char code[] =
+        "\x66\xb8\x10\x00\x8e\xd8\x48\xc7\xc1\x19\x00\x30\x00\x49\xc7\xc3\x02"
+        "\x00\x00\x00\x48\x0f\x07\x90\x90"
+        "\x6a\x23\x54\x9c\x6a\x2b\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcf\x90";
+    uc_engine *uc;
+    uint16_t ds = 0xffff, cs = 0;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    TEST_CHECK(test_x86_long_run(uc, 0x300000 + sizeof(code) - 2) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_DS, &ds));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(cs == 0x2b && ds == 0x10);
+    TEST_MSG("cs %04x ds %04x", cs, ds);
+    OK(uc_close(uc));
+}
+
+/* IRET at CPL 0 restores VIF and VIP from its frame. They kept their old
+ * values. */
+static void test_x86_iret_restores_vif_vip(void)
+{
+    /* push 0x180002; push 0x08; push 0x300010; iretd */
+    static const char code[] =
+        "\x68\x02\x00\x18\x00\x6a\x08\x68\x10\x00\x30\x00\xcf";
+    uc_engine *uc;
+    uint32_t eflags = 0;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    OK(uc_emu_start(uc, 0x300000, 0x300010, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+    TEST_CHECK((eflags & 0x180000) == 0x180000);
+    TEST_MSG("eflags %08x", eflags);
+    OK(uc_close(uc));
+}
+
+/* Long mode has no virtual-8086 mode. IRET with a 32-bit operand size took
+ * VM in its frame for a return to it all the same, and loaded six more
+ * doublewords as real-mode segments. */
+static void test_x86_64_iretd_ignores_vm(void)
+{
+    /* sub rsp, 20; mov dword [rsp], 0x300040; mov dword [rsp + 4], 8;
+     * mov dword [rsp + 8], 0x20002; mov dword [rsp + 12], 0x200700;
+     * mov dword [rsp + 16], 0x10; iretd */
+    static const char code[] =
+        "\x48\x83\xec\x14\xc7\x04\x24\x40\x00\x30\x00\xc7\x44\x24\x04\x08\x00"
+        "\x00\x00\xc7\x44\x24\x08\x02\x00\x02\x00\xc7\x44\x24\x0c\x00\x07\x20"
+        "\x00\xc7\x44\x24\x10\x10\x00\x00\x00\xcf";
+    uc_engine *uc;
+    uint64_t rip = 0, rsp = 0, rflags = 0;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    vector = test_x86_long_run(uc, 0x300040);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_RFLAGS, &rflags));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x08 && rip == 0x300040 &&
+               rsp == 0x200700 && !(rflags & 0x20000));
+    TEST_MSG("vector %d cs %04x rip %llx rsp %llx rflags %llx", vector, cs,
+             (unsigned long long)rip, (unsigned long long)rsp,
+             (unsigned long long)rflags);
+    OK(uc_close(uc));
+}
+
+/* SYSRET takes RFLAGS from R11 without RF and VM. It kept both. */
+static void test_x86_64_sysret_flags(void)
+{
+    /* mov rcx, 0x300014; mov r11, 0x30002; sysretq */
+    static const char code[] =
+        "\x48\xc7\xc1\x14\x00\x30\x00\x49\xc7\xc3\x02\x00\x03\x00\x48\x0f\x07";
+    uc_engine *uc;
+    uint64_t rflags = 0;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    vector = test_x86_long_run(uc, 0x300014);
+    OK(uc_reg_read(uc, UC_X86_REG_RFLAGS, &rflags));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x2b && !(rflags & 0x30000));
+    TEST_MSG("vector %d cs %04x rflags %llx", vector, cs,
+             (unsigned long long)rflags);
+    OK(uc_close(uc));
+}
+
+/* On Intel models SYSRET is an invalid opcode outside 64-bit code, at
+ * every privilege level. It ran in 32-bit code under long mode. */
+static void test_x86_64_sysret_outside_64bit_code(void)
+{
+    /* push 0x30; lea rax, [rip + 3]; push rax; retfq; then in 32-bit code:
+     * mov ecx, 0x300040; sysret */
+    static const char code[] =
+        "\x6a\x30\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcb"
+        "\xb9\x40\x00\x30\x00\x0f\x07";
+    uc_engine *uc;
+    uint16_t cs = 0;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    uc_assert_err(UC_ERR_INSN_INVALID,
+                  uc_emu_start(uc, 0x300000, 0x300040, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(cs == 0x30);
+    TEST_MSG("cs %04x", cs);
+    OK(uc_close(uc));
+}
+
+/* SYSEXIT with a 32-bit operand size takes its stack pointer and target
+ * from ECX and EDX, and the 64-bit form refuses RCX or RDX outside the
+ * canonical form. The first took the whole registers and the second went
+ * wherever they said. */
+static void test_x86_64_sysexit(void)
+{
+    /* mov rdx, 0x100300030; mov rcx, 0x100200700; sysexit */
+    static const char narrow[] =
+        "\x48\xba\x30\x00\x30\x00\x01\x00\x00\x00\x48\xb9\x00\x07\x20\x00\x01"
+        "\x00\x00\x00\x0f\x35";
+    /* mov rdx, 0x800000300030; mov rcx, 0x200700; sysexitq */
+    static const char wide[] =
+        "\x48\xba\x30\x00\x30\x00\x00\x80\x00\x00\x48\xc7\xc1\x00\x07\x20\x00"
+        "\x48\x0f\x35";
+    uc_x86_msr sysenter_cs = {0x174, 0x08};
+    uc_engine *uc;
+    uint64_t rip = 0, rsp = 0;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, narrow, sizeof(narrow) - 1);
+    OK(uc_reg_write(uc, UC_X86_REG_MSR, &sysenter_cs));
+    vector = test_x86_long_run(uc, 0x300030);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x1b && rip == 0x300030 &&
+               rsp == 0x200700);
+    TEST_MSG("narrow: vector %d cs %04x rip %llx rsp %llx", vector, cs,
+             (unsigned long long)rip, (unsigned long long)rsp);
+    OK(uc_close(uc));
+
+    test_x86_long_open(&uc, wide, sizeof(wide) - 1);
+    OK(uc_reg_write(uc, UC_X86_REG_MSR, &sysenter_cs));
+    vector = test_x86_long_run(uc, 0x300030);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == 13 && cs == 0x08 && rip == 0x300011);
+    TEST_MSG("wide: vector %d cs %04x rip %llx", vector, cs,
+             (unsigned long long)rip);
+    OK(uc_close(uc));
+}
+
+/* The FS and GS bases are canonical addresses. WRFSBASE, WRGSBASE and a
+ * write to the base MSRs took any value; they raise #GP for one outside
+ * the canonical form, and the register API refuses such an MSR write. */
+static void test_x86_64_segment_base_canonical(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+    } cases[] = {
+        /* mov rax, 0x800000000000; wrfsbase rax */
+        {"\x48\xb8\x00\x00\x00\x00\x00\x80\x00\x00\xf3\x48\x0f\xae\xd0", 15},
+        /* the same; wrgsbase rax */
+        {"\x48\xb8\x00\x00\x00\x00\x00\x80\x00\x00\xf3\x48\x0f\xae\xd8", 15},
+        /* mov ecx, 0xc0000100; xor eax, eax; mov edx, 0x8000; wrmsr */
+        {"\xb9\x00\x01\x00\xc0\x31\xc0\xba\x00\x80\x00\x00\x0f\x30", 14},
+        /* the same for 0xc0000102 */
+        {"\xb9\x02\x01\x00\xc0\x31\xc0\xba\x00\x80\x00\x00\x0f\x30", 14},
+    };
+    uc_x86_msr base = {0xc0000101, 0x0000800000000000ull};
+    uc_engine *uc;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint64_t fs_base = 1;
+        int vector;
+
+        test_x86_long_open(&uc, cases[i].code, cases[i].size);
+        vector = test_x86_long_run(uc, 0x300000 + cases[i].size);
+        OK(uc_reg_read(uc, UC_X86_REG_FS_BASE, &fs_base));
+        TEST_CHECK(vector == 13 && fs_base == 0);
+        TEST_MSG("case %zu: vector %d fs base %llx", i, vector,
+                 (unsigned long long)fs_base);
+        OK(uc_close(uc));
+    }
+    test_x86_long_open(&uc, "\x90", 1);
+    uc_assert_err(UC_ERR_ARG, uc_reg_write(uc, UC_X86_REG_MSR, &base));
+    base.value = 0xffff800000001000ull;
+    OK(uc_reg_write(uc, UC_X86_REG_MSR, &base));
+    OK(uc_close(uc));
+}
+
+/* CR8 holds a four-bit task priority: a read gives what was written, and
+ * a write of any other bit is #GP. A read gave 0, and every write
+ * passed. The register API reads and writes the same value under the same
+ * rule; it kept one of its own. */
+static void test_x86_64_cr8(void)
+{
+    /* mov eax, 5; mov cr8, rax; mov rbx, cr8; mov eax, 0x15; mov cr8, rax */
+    static const char code[] =
+        "\xb8\x05\x00\x00\x00\x44\x0f\x22\xc0\x44\x0f\x20\xc3\xb8\x15\x00\x00"
+        "\x00\x44\x0f\x22\xc0";
+    static const char read[] = "\x44\x0f\x20\xc3"; /* mov rbx, cr8 */
+    uc_engine *uc;
+    uint64_t rbx = 0, rip = 0, cr8 = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    vector = test_x86_long_run(uc, 0x300000 + sizeof(code) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_CR8, &cr8));
+    TEST_CHECK(vector == 13 && rbx == 5 && rip == 0x300012 && cr8 == 5);
+    TEST_MSG("vector %d rbx %llx rip %llx cr8 %llx", vector,
+             (unsigned long long)rbx, (unsigned long long)rip,
+             (unsigned long long)cr8);
+    OK(uc_close(uc));
+
+    test_x86_long_open(&uc, read, sizeof(read) - 1);
+    cr8 = 0x10;
+    uc_assert_err(UC_ERR_ARG, uc_reg_write(uc, UC_X86_REG_CR8, &cr8));
+    cr8 = 9;
+    OK(uc_reg_write(uc, UC_X86_REG_CR8, &cr8));
+    TEST_CHECK(test_x86_long_run(uc, 0x300000 + sizeof(read) - 1) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
+    TEST_CHECK(rbx == 9);
+    TEST_MSG("api: rbx %llx", (unsigned long long)rbx);
+    OK(uc_close(uc));
+}
+
+/* PUSHF stores its image with RF and VM clear. It stored RF as it stood,
+ * which an IRET may have set. */
+static void test_x86_pushf_clears_rf(void)
+{
+    /* push 0x10002; push 0x08; push 0x30000d; iretd; pushfd; pop eax */
+    static const char code[] =
+        "\x68\x02\x00\x01\x00\x6a\x08\x68\x0d\x00\x30\x00\xcf\x9c\x58";
+    uc_engine *uc;
+    uint32_t eax = 0;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    OK(uc_emu_start(uc, 0x300000, 0x300000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == 0x2);
+    TEST_MSG("eax %08x", eax);
+    OK(uc_close(uc));
+}
+
+/* In long mode LAR and LSL know no 16-bit TSS, and LAR no 16-bit call gate
+ * or task gate; in 64-bit code a system descriptor is 16 bytes, and one
+ * with a type in its upper half is not valid. Both were accepted. */
+static void test_x86_64_lar_lsl_system_descriptors(void)
+{
+    static const struct {
+        uint8_t selector;
+        uint8_t opcode; /* 02 lar, 03 lsl */
+        bool valid;
+    } cases[] = {
+        {0x48, 0x02, true}, {0x48, 0x03, true},  /* a 64-bit TSS */
+        {0x78, 0x02, false}, {0x78, 0x03, false}, /* a 16-bit TSS */
+        {0x68, 0x02, false}, {0x68, 0x03, false}, /* a type above */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        /* mov ax, selector; lar/lsl ecx, eax */
+        char code[] = "\x66\xb8\x00\x00\x0f\x00\xc8";
+        uc_engine *uc;
+        uint64_t rflags = 0;
+
+        code[2] = (char)cases[i].selector;
+        code[5] = (char)cases[i].opcode;
+        test_x86_long_open(&uc, code, sizeof(code) - 1);
+        TEST_CHECK(test_x86_long_run(uc, 0x300007) == -1);
+        OK(uc_reg_read(uc, UC_X86_REG_RFLAGS, &rflags));
+        TEST_CHECK(!!(rflags & 0x40) == cases[i].valid);
+        TEST_MSG("case %zu: rflags %llx", i, (unsigned long long)rflags);
+        OK(uc_close(uc));
+    }
+}
+
+/* LTR and LLDT in 64-bit code take a 16-byte descriptor: its upper half
+ * holds no type, and the base is a canonical address. Long mode has no
+ * 16-bit TSS for LTR. In 32-bit code under long mode they take the lower
+ * eight bytes alone, with a 32-bit base. */
+static void test_x86_64_ltr_lldt(void)
+{
+    static const struct {
+        const char *code; /* mov ax, selector; ltr / lldt ax */
+        int vector;
+    } cases[] = {
+        {"\x66\xb8\x48\x00\x0f\x00\xd8", -1}, /* ltr: a 64-bit TSS */
+        {"\x66\xb8\x58\x00\x0f\x00\xd8", 13}, /* ltr: base not canonical */
+        {"\x66\xb8\x78\x00\x0f\x00\xd8", 13}, /* ltr: a 16-bit TSS */
+        {"\x66\xb8\x68\x00\x0f\x00\xd0", 13}, /* lldt: a type above */
+    };
+    /* push 0x30; lea rax, [rip + 3]; push rax; retfq; then in 32-bit code:
+     * mov ax, 0x58; ltr ax; mov ax, 0x68; lldt ax */
+    static const char compat[] =
+        "\x6a\x30\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcb"
+        "\x66\xb8\x58\x00\x0f\x00\xd8\x66\xb8\x68\x00\x0f\x00\xd0";
+    uc_engine *uc;
+    uc_x86_mmr tr, ldtr;
+    int vector;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        test_x86_long_open(&uc, cases[i].code, 7);
+        vector = test_x86_long_run(uc, 0x300007);
+        TEST_CHECK(vector == cases[i].vector);
+        TEST_MSG("case %zu: vector %d", i, vector);
+        OK(uc_close(uc));
+    }
+    memset(&tr, 0, sizeof(tr));
+    memset(&ldtr, 0, sizeof(ldtr));
+    test_x86_long_open(&uc, compat, sizeof(compat) - 1);
+    vector = test_x86_long_run(uc, 0x300000 + sizeof(compat) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_TR, &tr));
+    OK(uc_reg_read(uc, UC_X86_REG_LDTR, &ldtr));
+    TEST_CHECK(vector == -1 && tr.selector == 0x58 && tr.base == 0x1800 &&
+               ldtr.selector == 0x68 && ldtr.base == 0x2000);
+    TEST_MSG("compat: vector %d tr %04x %llx ldtr %04x %llx", vector,
+             tr.selector, (unsigned long long)tr.base, ldtr.selector,
+             (unsigned long long)ldtr.base);
+    OK(uc_close(uc));
+}
+
+/* Between runs the engine drops the block in front of each exit address,
+ * and looks that address up to find it. The lookup is not the guest's: it
+ * walked the guest's page tables all the same, left the address in CR2
+ * when the page was not present, which replaced the address of a page
+ * fault the run had just reported, and set the accessed bit of a page the
+ * guest never touched. */
+static void test_x86_64_exit_invalidation_is_quiet(void)
+{
+    /* 2 MiB pages: 0 to 4 MiB present and accessed, 4 to 6 MiB present and
+     * not yet accessed, nothing above */
+    static const uint64_t pml4 = 0x11000 | 0x23, pdpt = 0x12000 | 0x23;
+    static const uint64_t pd[3] = {0x000000 | 0xe3, 0x200000 | 0xe3,
+                                   0x400000 | 0x83};
+    /* mov rax, [0x780008] */
+    static const char code[] = "\x48\x8b\x04\x25\x08\x00\x78\x00";
+    uint64_t exits[2] = {0x400800, 0x700000};
+    uint64_t cr0 = 0x80000031, cr3 = 0x10000, cr4 = 0x20, cr2 = 0, entry = 0;
+    uint64_t rsp = 0x200800;
+    uc_engine *uc;
+    uc_hook hook;
+    int vector = -1;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0, 0x800000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x10000, &pml4, sizeof(pml4)));
+    OK(uc_mem_write(uc, 0x11000, &pdpt, sizeof(pdpt)));
+    OK(uc_mem_write(uc, 0x12000, pd, sizeof(pd)));
+    OK(uc_mem_write(uc, 0x300000, code, sizeof(code) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
+    OK(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+    OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_ctl_exits_enable(uc));
+    OK(uc_ctl_set_exits(uc, exits, 2));
+    OK(uc_emu_start(uc, 0x300000, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CR2, &cr2));
+    OK(uc_mem_read(uc, 0x12010, &entry, sizeof(entry)));
+    TEST_CHECK(vector == 14 && cr2 == 0x780008 &&
+               LEINT64(entry) == (0x400000 | 0x83));
+    TEST_MSG("vector %d cr2 %llx entry %llx", vector, (unsigned long long)cr2,
+             (unsigned long long)entry);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20757,6 +21435,32 @@ TEST_LIST = {
     {"test_x86_far_call_to_64bit_code", test_x86_far_call_to_64bit_code},
     {"test_x86_ltr_busy_type", test_x86_ltr_busy_type},
     {"test_x86_real_mode_cr0_et", test_x86_real_mode_cr0_et},
+    {"test_x86_64_far_frame_at_rsp", test_x86_64_far_frame_at_rsp},
+    {"test_x86_64_far_transfer_stack_pointer",
+     test_x86_64_far_transfer_stack_pointer},
+    {"test_x86_64_far_transfer_target", test_x86_64_far_transfer_target},
+    {"test_x86_64_code_with_l_and_d", test_x86_64_code_with_l_and_d},
+    {"test_x86_64_iret_null_stack_selector",
+     test_x86_64_iret_null_stack_selector},
+    {"test_x86_64_return_keeps_segment_base",
+     test_x86_64_return_keeps_segment_base},
+    {"test_x86_64_iret_same_level_segments",
+     test_x86_64_iret_same_level_segments},
+    {"test_x86_iret_restores_vif_vip", test_x86_iret_restores_vif_vip},
+    {"test_x86_64_iretd_ignores_vm", test_x86_64_iretd_ignores_vm},
+    {"test_x86_64_sysret_flags", test_x86_64_sysret_flags},
+    {"test_x86_64_sysret_outside_64bit_code",
+     test_x86_64_sysret_outside_64bit_code},
+    {"test_x86_64_sysexit", test_x86_64_sysexit},
+    {"test_x86_64_segment_base_canonical",
+     test_x86_64_segment_base_canonical},
+    {"test_x86_64_cr8", test_x86_64_cr8},
+    {"test_x86_pushf_clears_rf", test_x86_pushf_clears_rf},
+    {"test_x86_64_lar_lsl_system_descriptors",
+     test_x86_64_lar_lsl_system_descriptors},
+    {"test_x86_64_ltr_lldt", test_x86_64_ltr_lldt},
+    {"test_x86_64_exit_invalidation_is_quiet",
+     test_x86_64_exit_invalidation_is_quiet},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

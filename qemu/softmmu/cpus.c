@@ -5,6 +5,8 @@
  * Modified by NeverD contributors, 2026-12-19: invalidate exit-dependent TBs.
  * Modified by NeverD contributors, 2026-12-23: keep a run's exit blocks on
  * every target.
+ * Modified by NeverD contributors, 2026-12-24: keep the blocks of the exits
+ * uc_ctl sets.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -271,6 +273,19 @@ static inline void uc_invalidate_exit_tbs(struct uc_struct *uc, bool after)
         if (after) {
             uc->kept_exit = uc->exits[0];
             uc->exit_kept = true;
+            return;
+        }
+    }
+    if (uc->use_exits) {
+        /* The exits uc_ctl sets apply to every run until uc_ctl changes
+         * them, which drops these blocks. The first top-level run has
+         * cleared the cache of blocks that cross them; from its end on the
+         * cache holds nothing that another run with them could not use. */
+        if (uc->ctl_exits_kept) {
+            return;
+        }
+        if (after && uc->nested_level == 1) {
+            uc->ctl_exits_kept = true;
             return;
         }
     }

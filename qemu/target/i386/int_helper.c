@@ -2,6 +2,8 @@
  *  x86 integer helpers
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-24: WRFSBASE and WRGSBASE check
+ *  their base.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -491,6 +493,16 @@ void helper_cr4_testbit(CPUX86State *env, uint32_t bit)
         raise_exception_ra(env, EXCP06_ILLOP, GETPC());
     }
 }
+
+#ifdef TARGET_X86_64
+/* WRFSBASE and WRGSBASE refuse a base outside the canonical form. */
+void helper_check_segment_base(CPUX86State *env, target_ulong base)
+{
+    if (unlikely(!x86_canonical_value(env, base))) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+}
+#endif
 
 target_ulong HELPER(rdrand)(CPUX86State *env, uint32_t rdseed)
 {

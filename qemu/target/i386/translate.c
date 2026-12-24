@@ -11,7 +11,7 @@
  * descriptor table operand wraps with the effective address.
  * SGDT and SIDT store the whole base on Intel models. The x87 pointers are
  * linear addresses on models that deprecate FCS and FDS. SMSW fills a 32-bit
- * register.
+ * register. WRFSBASE and WRGSBASE check their base.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -23297,6 +23297,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 if (s->dflag == MO_32) {
                     tcg_gen_ext32u_tl(tcg_ctx, dst, src);
                 } else {
+                    if (modrm & 0x10) {
+                        gen_helper_check_segment_base(tcg_ctx, tcg_ctx->cpu_env,
+                                                      src);
+                    }
                     tcg_gen_mov_tl(tcg_ctx, dst, src);
                 }
                 break;

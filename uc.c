@@ -10,7 +10,8 @@
  * good.
  * Modified by NeverD contributors, 2026-12-24: a context restored from a
  * callback goes on from its PC, which leaves the block unless the callback
- * restores the address it runs for. */
+ * restores the address it runs for. The blocks kept for the exits uc_ctl
+ * set go when that set changes. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -266,6 +267,28 @@ bool uc_arch_supported(uc_arch arch)
             return __init_ret;                                                 \
         }                                                                      \
     }
+
+static gboolean uc_drop_exit_iter(gpointer key, gpointer val, gpointer data)
+{
+    uc_engine *uc = data;
+    uint64_t exit = *(uint64_t *)key;
+
+    (void)val;
+    if (exit) {
+        uc->invalidate_exit(uc, exit);
+    }
+    return false;
+}
+
+/* Drops the blocks kept for the exits uc_ctl set, which end at them:
+ * before that set changes or stops applying. */
+static void uc_drop_kept_ctl_exits(uc_engine *uc)
+{
+    if (uc->ctl_exits_kept) {
+        uc->ctl_exits_kept = false;
+        g_tree_foreach(uc->ctl_exits, uc_drop_exit_iter, uc);
+    }
+}
 
 static gint uc_exits_cmp(gconstpointer a, gconstpointer b, gpointer user_data)
 {
@@ -3165,6 +3188,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
     case UC_CTL_UC_USE_EXITS: {
         if (rw == UC_CTL_IO_WRITE) {
             int use_exits = va_arg(args, int);
+            if (uc->ctl_exits_kept) {
+                save_jit_state(uc);
+                uc_drop_kept_ctl_exits(uc);
+                restore_jit_state(uc);
+            }
             /* Re-enabling starts from an empty exit list. */
             if (!use_exits && uc->ctl_exits != NULL) {
                 g_tree_remove_all(uc->ctl_exits);
@@ -3218,6 +3246,7 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
             uint64_t *exits = va_arg(args, uint64_t *);
             size_t cnt = va_arg(args, size_t);
 
+            uc_drop_kept_ctl_exits(uc);
             g_tree_remove_all(uc->ctl_exits);
 
             for (size_t i = 0; i < cnt; i++) {

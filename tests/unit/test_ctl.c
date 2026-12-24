@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-24: the exits uc_ctl sets across
+   runs, changes of the set, writes and runs from a hook. */
 #include "unicorn_test.h"
 #include <time.h>
 #include <string.h>
@@ -123,6 +125,114 @@ static void test_uc_ctl_exits(void)
 
     TEST_CHECK(r_eax == 1);
     TEST_CHECK(r_ebx == 1);
+
+    OK(uc_close(uc));
+}
+
+static void exits_kept_nested_hook(uc_engine *uc, uint64_t address,
+                                   uint32_t size, void *user_data)
+{
+    int *done = user_data;
+
+    (void)size;
+    if (address == code_start && !*done) {
+        *done = 1;
+        /* the same exits apply: this run stops where the outer one will */
+        OK(uc_emu_start(uc, code_start + 4, 0, 0, 0));
+    }
+}
+
+/* The exits uc_ctl sets stay from run to run, and the blocks translated
+ * for them stay with them. Every change of the set, and of whether it
+ * applies, has to drop those blocks: a run with other exits must not stop
+ * at an old one, and must stop at a new one inside a block it once
+ * crossed. */
+static void test_uc_ctl_exits_kept(void)
+{
+    /* eight times inc eax, then nop */
+    char code[] = "\x40\x40\x40\x40\x40\x40\x40\x40\x90";
+    uint64_t exits[2];
+    uc_engine *uc;
+    uc_hook hook;
+    int eax = 0, ebx = 0, done = 0;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, code, sizeof(code) - 1);
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_ctl_exits_enable(uc));
+
+    /* the same exit three times: the second and third run use what the
+     * first translated */
+    exits[0] = code_start + 3;
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    for (int i = 0; i < 3; i++) {
+        OK(uc_emu_start(uc, code_start, 0, 0, 0));
+    }
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == 9);
+    TEST_MSG("one exit: eax %d", eax);
+
+    /* a later exit: the block that ends at the old one is gone */
+    exits[0] = code_start + 5;
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    OK(uc_emu_start(uc, code_start, 0, 0, 0));
+    OK(uc_emu_start(uc, code_start, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == 19);
+    TEST_MSG("later exit: eax %d", eax);
+
+    /* an earlier exit inside the block the last runs used, and one after */
+    exits[0] = code_start + 2;
+    exits[1] = code_start + 6;
+    OK(uc_ctl_set_exits(uc, exits, 2));
+    OK(uc_emu_start(uc, code_start, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == 21);
+    TEST_MSG("earlier exit: eax %d", eax);
+    OK(uc_emu_start(uc, code_start + 3, 0, 0, 0));
+    OK(uc_emu_start(uc, code_start + 3, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == 27);
+    TEST_MSG("second exit: eax %d", eax);
+
+    /* the set no longer applies: an until address decides, past them all */
+    OK(uc_ctl_exits_disable(uc));
+    OK(uc_emu_start(uc, code_start, code_start + 8, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == 35);
+    TEST_MSG("until: eax %d", eax);
+
+    /* and applies again, with a new exit inside the block until used */
+    OK(uc_ctl_exits_enable(uc));
+    exits[0] = code_start + 4;
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    OK(uc_emu_start(uc, code_start, 0, 0, 0));
+    OK(uc_emu_start(uc, code_start, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == 43);
+    TEST_MSG("again: eax %d", eax);
+
+    /* a write to the code between runs still counts */
+    OK(uc_mem_write(uc, code_start + 1, "\x43", 1)); /* inc ebx */
+    OK(uc_emu_start(uc, code_start, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_reg_read(uc, UC_X86_REG_EBX, &ebx));
+    TEST_CHECK(eax == 46 && ebx == 1);
+    TEST_MSG("write: eax %d ebx %d", eax, ebx);
+
+    /* a run started from a hook has the same exits: it runs from the
+     * fifth instruction to the exit at the seventh, then the outer run
+     * goes from the first to that exit */
+    exits[0] = code_start + 6;
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, exits_kept_nested_hook, &done, 1,
+                   0));
+    OK(uc_emu_start(uc, code_start, 0, 0, 0));
+    OK(uc_hook_del(uc, hook));
+    OK(uc_emu_start(uc, code_start, 0, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_reg_read(uc, UC_X86_REG_EBX, &ebx));
+    TEST_CHECK(eax == 46 + 2 + 5 + 5 && ebx == 3);
+    TEST_MSG("nested: eax %d ebx %d", eax, ebx);
 
     OK(uc_close(uc));
 }
@@ -1118,6 +1228,7 @@ TEST_LIST = {
     {"test_uc_ctl_arch", test_uc_ctl_arch},
     {"test_uc_ctl_time_out", test_uc_ctl_time_out},
     {"test_uc_ctl_exits", test_uc_ctl_exits},
+    {"test_uc_ctl_exits_kept", test_uc_ctl_exits_kept},
     {"test_uc_ctl_exit_mode_change", test_uc_ctl_exit_mode_change},
     {"test_uc_ctl_tb_cache", test_uc_ctl_tb_cache},
     {"test_uc_ctl_first_translation", test_uc_ctl_first_translation},

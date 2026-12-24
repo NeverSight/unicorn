@@ -9,6 +9,13 @@
  *  against the limit, fault on a missing stack segment and keep the
  *  caller's level in conforming code; a task register without a TSS is a
  *  fault, not an abort.
+ *  Long mode: far transfers keep their frame at RSP in 64-bit code, give
+ *  32-bit code a 32-bit stack pointer, take canonical or 32-bit targets and
+ *  refuse a code segment with L and D; returns take a null stack selector for
+ *  64-bit code alone, keep the base of a segment they make null, leave the
+ *  data segments alone at their own level, restore VIF and VIP at CPL 0 and
+ *  ignore VM; SYSRET, SYSEXIT, LAR, LSL, LTR and LLDT follow the processor
+ *  there.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -624,28 +631,42 @@ static inline uint64_t stack_load(CPUX86State *env, target_ulong addr,
                                     cpu_mmu_index_kernel(env), ra);
 }
 
+/* A stack slot in 64-bit code is at RSP, whatever the operand size and
+ * whatever the stack segment's descriptor says: a mask of all ones in a
+ * target_ulong selects that. */
+#ifdef TARGET_X86_64
+#define STACK_WIDE(sp_mask) ((target_ulong)(sp_mask) == (target_ulong)-1)
+#else
+#define STACK_WIDE(sp_mask) 0
+#endif
+
 #define PUSHW_RA(ssp, sp, sp_mask, val, ra)                      \
     {                                                            \
         sp -= 2;                                                 \
-        stack_store(env, (ssp) + (sp & (sp_mask)), (val), MO_TEUW, ra); \
+        stack_store(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) : \
+                    (ssp) + (sp & (sp_mask)), (val), MO_TEUW, ra); \
     }
 
 #define PUSHL_RA(ssp, sp, sp_mask, val, ra)                             \
     {                                                                   \
         sp -= 4;                                                        \
-        stack_store(env, SEG_ADDL(ssp, sp, sp_mask), (uint32_t)(val),   \
+        stack_store(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) :     \
+                    SEG_ADDL(ssp, sp, sp_mask), (uint32_t)(val),        \
                     MO_TEUL, ra);                                       \
     }
 
 #define POPW_RA(ssp, sp, sp_mask, val, ra)                       \
     {                                                            \
-        val = stack_load(env, (ssp) + (sp & (sp_mask)), MO_TEUW, ra); \
+        val = stack_load(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) : \
+                         (ssp) + (sp & (sp_mask)), MO_TEUW, ra); \
         sp += 2;                                                 \
     }
 
 #define POPL_RA(ssp, sp, sp_mask, val, ra)                              \
     {                                                                   \
-        val = (uint32_t)stack_load(env, SEG_ADDL(ssp, sp, sp_mask),     \
+        val = (uint32_t)stack_load(env, STACK_WIDE(sp_mask) ?           \
+                                   (target_ulong)(sp) :                 \
+                                   SEG_ADDL(ssp, sp, sp_mask),          \
                                    MO_TEUL, ra);                        \
         sp += 4;                                                        \
     }
@@ -1043,6 +1064,11 @@ void helper_sysret(CPUX86State *env, int dflag)
     if (!(env->efer & MSR_EFER_SCE)) {
         raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
     }
+    /* Intel processors have SYSRET in 64-bit code only: elsewhere it is
+     * an invalid opcode, at every privilege level. */
+    if (IS_INTEL_CPU(env) && !(env->hflags & HF_CS64_MASK)) {
+        raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
+    }
     cpl = env->hflags & HF_CPL_MASK;
     if (!(env->cr[0] & CR0_PE_MASK) || cpl != 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
@@ -1081,9 +1107,10 @@ void helper_sysret(CPUX86State *env, int dflag)
                                DESC_S_MASK | (3 << DESC_DPL_SHIFT) |
                                DESC_W_MASK | DESC_A_MASK);
 
-        cpu_load_eflags(env, (uint32_t)(env->regs[11]), TF_MASK | AC_MASK
-                        | ID_MASK | IF_MASK | IOPL_MASK | VM_MASK | RF_MASK |
-                        NT_MASK);
+        /* RFLAGS from R11, without RF and VM. */
+        cpu_load_eflags(env, (uint32_t)(env->regs[11]) & ~(VM_MASK | RF_MASK),
+                        TF_MASK | AC_MASK | ID_MASK | IF_MASK | IOPL_MASK |
+                        VM_MASK | RF_MASK | NT_MASK | VIF_MASK | VIP_MASK);
     } else {
         env->eflags |= IF_MASK;
         cpu_x86_load_seg_cache(env, R_CS, selector | 3,
@@ -1352,7 +1379,9 @@ void helper_lldt(CPUX86State *env, int selector)
         dt = &env->gdt;
         index = selector & ~7;
 #ifdef TARGET_X86_64
-        if (env->hflags & HF_LMA_MASK) {
+        /* 16 bytes in 64-bit code; compatibility mode takes the lower
+         * eight, and a 32-bit base from them. */
+        if (env->hflags & HF_CS64_MASK) {
             entry_limit = 15;
         } else
 #endif
@@ -1372,10 +1401,18 @@ void helper_lldt(CPUX86State *env, int selector)
             raise_exception_err_ra(env, EXCP0B_NOSEG, selector & 0xfffc, GETPC());
         }
 #ifdef TARGET_X86_64
-        if (env->hflags & HF_LMA_MASK) {
-            uint32_t e3;
+        if (env->hflags & HF_CS64_MASK) {
+            uint32_t e3, e4;
 
             e3 = cpu_ldl_kernel_ra(env, ptr + 8, GETPC());
+            e4 = cpu_ldl_kernel_ra(env, ptr + 12, GETPC());
+            /* The descriptor's upper half holds no type, and the base is
+             * a canonical address. */
+            if (((e4 >> DESC_TYPE_SHIFT) & 0x1f) ||
+                !x86_canonical_value(env, get_seg_base(e1, e2) |
+                                     ((uint64_t)e3 << 32))) {
+                raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
+            }
             load_seg_cache_raw_dt(&env->ldt, e1, e2);
             env->ldt.base |= (target_ulong)e3 << 32;
         } else
@@ -1405,7 +1442,9 @@ void helper_ltr(CPUX86State *env, int selector)
         dt = &env->gdt;
         index = selector & ~7;
 #ifdef TARGET_X86_64
-        if (env->hflags & HF_LMA_MASK) {
+        /* 16 bytes in 64-bit code; compatibility mode takes the lower
+         * eight, and a 32-bit base from them. */
+        if (env->hflags & HF_CS64_MASK) {
             entry_limit = 15;
         } else
 #endif
@@ -1419,20 +1458,26 @@ void helper_ltr(CPUX86State *env, int selector)
         e1 = cpu_ldl_kernel_ra(env, ptr, GETPC());
         e2 = cpu_ldl_kernel_ra(env, ptr + 4, GETPC());
         type = (e2 >> DESC_TYPE_SHIFT) & 0xf;
+        /* Long mode has no 16-bit TSS. */
         if ((e2 & DESC_S_MASK) ||
-            (type != 1 && type != 9)) {
+            (type != 1 && type != 9) ||
+            (type == 1 && (env->hflags & HF_LMA_MASK))) {
             raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
         }
         if (!(e2 & DESC_P_MASK)) {
             raise_exception_err_ra(env, EXCP0B_NOSEG, selector & 0xfffc, GETPC());
         }
 #ifdef TARGET_X86_64
-        if (env->hflags & HF_LMA_MASK) {
+        if (env->hflags & HF_CS64_MASK) {
             uint32_t e3, e4;
 
             e3 = cpu_ldl_kernel_ra(env, ptr + 8, GETPC());
             e4 = cpu_ldl_kernel_ra(env, ptr + 12, GETPC());
-            if ((e4 >> DESC_TYPE_SHIFT) & 0xf) {
+            /* The upper half holds no type, and the base is a canonical
+             * address. */
+            if (((e4 >> DESC_TYPE_SHIFT) & 0xf) ||
+                !x86_canonical_value(env, get_seg_base(e1, e2) |
+                                     ((uint64_t)e3 << 32))) {
                 raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
             }
             load_seg_cache_raw_dt(&env->tr, e1, e2);
@@ -1634,12 +1679,53 @@ static void mark_segment_accessed(CPUX86State *env, int selector, uint32_t *e2,
     }
 }
 
+/* A code segment descriptor with both L and D set selects no mode: a far
+ * transfer in long mode refuses it, before it marks anything. */
+static bool long_mode_bad_code(CPUX86State *env, uint32_t e2)
+{
+#ifdef TARGET_X86_64
+    return (env->hflags & HF_LMA_MASK) && (e2 & DESC_L_MASK) &&
+           (e2 & DESC_B_MASK);
+#else
+    return false;
+#endif
+}
+
+/* The target of a far transfer in long mode: an offset into 64-bit code
+ * has to be canonical, and one into any other code is 32 bits of it.
+ * False for an offset that is refused. */
+static bool long_mode_target(CPUX86State *env, uint32_t e2, target_ulong *eip)
+{
+#ifdef TARGET_X86_64
+    if (env->hflags & HF_LMA_MASK) {
+        if (e2 & DESC_L_MASK) {
+            return x86_canonical_value(env, *eip);
+        }
+        *eip = (uint32_t)*eip;
+    }
+#endif
+    return true;
+}
+
+/* A far transfer out of 64-bit code into 32-bit code leaves a 32-bit stack
+ * pointer: the upper half of RSP is clear afterwards, whether or not the
+ * transfer used the stack. was_64 is the code the transfer started in. */
+static void leave_64bit_stack(CPUX86State *env, bool was_64)
+{
+#ifdef TARGET_X86_64
+    if (was_64 && !(env->hflags & HF_CS64_MASK)) {
+        env->regs[R_ESP] = (uint32_t)env->regs[R_ESP];
+    }
+#endif
+}
+
 /* protected mode jump */
 void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                            target_ulong next_eip)
 {
     int gate_cs, type;
     uint32_t e1, e2, cpl, dpl, rpl, limit;
+    bool was_64 = (env->hflags & HF_CS64_MASK) != 0;
 
     if ((new_cs & 0xfffc) == 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
@@ -1668,18 +1754,23 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                 raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
             }
         }
+        if (long_mode_bad_code(env, e2)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
+        }
         if (!(e2 & DESC_P_MASK)) {
             raise_exception_err_ra(env, EXCP0B_NOSEG, new_cs & 0xfffc, GETPC());
         }
         mark_segment_accessed(env, new_cs, &e2, GETPC());
         limit = get_seg_limit(e1, e2);
-        if (new_eip > limit &&
-            (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
+        if (!long_mode_target(env, e2, &new_eip) ||
+            (new_eip > limit &&
+             (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK)))) {
             raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
         }
         cpu_x86_load_seg_cache(env, R_CS, (new_cs & 0xfffc) | cpl,
                        get_seg_base(e1, e2), limit, e2);
         env->eip = new_eip;
+        leave_64bit_stack(env, was_64);
     } else {
         /* jump to call or task gate */
         dpl = (e2 >> DESC_DPL_SHIFT) & 3;
@@ -1762,8 +1853,9 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             }
             mark_segment_accessed(env, gate_cs, &e2, GETPC());
             limit = get_seg_limit(e1, e2);
-            if (new_eip > limit &&
-                (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
+            if (!long_mode_target(env, e2, &new_eip) ||
+                (new_eip > limit &&
+                 (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK)))) {
                 raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
             }
             cpu_x86_load_seg_cache(env, R_CS, (gate_cs & 0xfffc) | cpl,
@@ -1809,9 +1901,10 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
 {
     int new_stack, i;
     uint32_t e1, e2, cpl, dpl, rpl, selector, param_count;
-    uint32_t ss = 0, ss_e1 = 0, ss_e2 = 0, type, ss_dpl, sp_mask;
+    uint32_t ss = 0, ss_e1 = 0, ss_e2 = 0, type, ss_dpl;
     uint32_t val, limit, old_sp_mask;
-    target_ulong ssp, old_ssp, offset, sp;
+    target_ulong ssp, old_ssp, offset, sp, sp_mask;
+    bool was_64 = (env->hflags & HF_CS64_MASK) != 0;
 
     LOG_PCALL("lcall %04x:" TARGET_FMT_lx " s=%d\n", new_cs, new_eip, shift);
     LOG_PCALL_STATE(env_cpu(env));
@@ -1843,13 +1936,15 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                 raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
             }
         }
+        if (long_mode_bad_code(env, e2)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
+        }
         if (!(e2 & DESC_P_MASK)) {
             raise_exception_err_ra(env, EXCP0B_NOSEG, new_cs & 0xfffc, GETPC());
         }
         mark_segment_accessed(env, new_cs, &e2, GETPC());
 
 #ifdef TARGET_X86_64
-        /* XXX: check 16/32 bit cases in long mode */
         if (shift == 2) {
             target_ulong rsp;
 
@@ -1857,17 +1952,28 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             rsp = env->regs[R_ESP];
             PUSHQ_RA(rsp, env->segs[R_CS].selector, GETPC());
             PUSHQ_RA(rsp, next_eip, GETPC());
+            if (!long_mode_target(env, e2, &new_eip) ||
+                (!(e2 & DESC_L_MASK) && new_eip > get_seg_limit(e1, e2))) {
+                raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+            }
             /* from this point, not restartable */
             env->regs[R_ESP] = rsp;
             cpu_x86_load_seg_cache(env, R_CS, (new_cs & 0xfffc) | cpl,
                                    get_seg_base(e1, e2),
                                    get_seg_limit(e1, e2), e2);
             env->eip = new_eip;
+            leave_64bit_stack(env, was_64);
         } else
 #endif
         {
             sp = env->regs[R_ESP];
             sp_mask = get_sp_mask(env->segs[R_SS].flags);
+#ifdef TARGET_X86_64
+            /* 64-bit code pushes at RSP with every operand size. */
+            if (env->hflags & HF_CS64_MASK) {
+                sp_mask = -1;
+            }
+#endif
             ssp = env->segs[R_SS].base;
             if (shift) {
                 PUSHL_RA(ssp, sp, sp_mask, env->segs[R_CS].selector, GETPC());
@@ -1879,8 +1985,9 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
 
             /* 64-bit code has no limit, as for the jump. */
             limit = get_seg_limit(e1, e2);
-            if (new_eip > limit &&
-                (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
+            if (!long_mode_target(env, e2, &new_eip) ||
+                (new_eip > limit &&
+                 (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK)))) {
                 raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
             }
             /* from this point, not restartable */
@@ -1888,6 +1995,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             cpu_x86_load_seg_cache(env, R_CS, (new_cs & 0xfffc) | cpl,
                                    get_seg_base(e1, e2), limit, e2);
             env->eip = new_eip;
+            leave_64bit_stack(env, was_64);
         }
     } else {
         /* check gate type */
@@ -2060,6 +2168,12 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             /* to same privilege */
             sp = env->regs[R_ESP];
             sp_mask = get_sp_mask(env->segs[R_SS].flags);
+#ifdef TARGET_X86_64
+            /* A 64-bit gate pushes at RSP and leaves the whole of it. */
+            if (shift == 2) {
+                sp_mask = -1;
+            }
+#endif
             ssp = env->segs[R_SS].base;
             /* push_size = (4 << shift); */
             new_stack = 0;
@@ -2082,8 +2196,9 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         /* The gate's offset has to lie in the segment it leads to. A
          * processor has written the return address when it finds out, as
          * for a call without a gate. */
-        if (offset > get_seg_limit(e1, e2) &&
-            (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
+        if (!long_mode_target(env, e2, &offset) ||
+            (offset > get_seg_limit(e1, e2) &&
+             (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK)))) {
             raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
         }
 
@@ -2173,7 +2288,12 @@ static inline void validate_seg(CPUX86State *env, int seg_reg, int cpl)
     if (!(e2 & DESC_CS_MASK) || !(e2 & DESC_C_MASK)) {
         /* data or non conforming code segment */
         if (dpl < cpl) {
-            cpu_x86_load_seg_cache(env, seg_reg, 0, 0, 0, 0);
+            /* The selector goes and the segment is unusable; the base
+             * stays, and 64-bit code still addresses through FS and GS
+             * with it. */
+            cpu_x86_load_seg_cache(env, seg_reg, 0, env->segs[seg_reg].base,
+                                   env->segs[seg_reg].limit,
+                                   env->segs[seg_reg].flags & ~DESC_P_MASK);
         }
     }
 }
@@ -2189,9 +2309,12 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
     int cpl, dpl, rpl, eflags_mask, iopl;
     target_ulong ssp, sp, new_eip, new_esp, sp_mask;
     bool eip_outside, null_ss = false;
+    bool was_64 = (env->hflags & HF_CS64_MASK) != 0;
 
 #ifdef TARGET_X86_64
-    if (shift == 2) {
+    /* 64-bit code reads its frame at RSP with every operand size: the
+     * stack segment's descriptor decides nothing there. */
+    if (shift == 2 || (env->hflags & HF_CS64_MASK)) {
         sp_mask = -1;
     } else
 #endif
@@ -2219,7 +2342,9 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
             new_cs &= 0xffff;
             if (is_iret) {
                 POPL_RA(ssp, sp, sp_mask, new_eflags, retaddr);
-                if (new_eflags & VM_MASK) {
+                /* Long mode has no virtual-8086 mode to return to: VM in
+                 * the frame means nothing there. */
+                if ((new_eflags & VM_MASK) && !(env->hflags & HF_LMA_MASK)) {
                     goto return_to_vm86;
                 }
             }
@@ -2245,6 +2370,9 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
         !(e2 & DESC_CS_MASK)) {
         raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, retaddr);
     }
+    if (long_mode_bad_code(env, e2)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, retaddr);
+    }
     cpl = env->hflags & HF_CPL_MASK;
     rpl = new_cs & 3;
     if (rpl < cpl) {
@@ -2267,8 +2395,9 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
     /* The return address has to lie in the segment it returns to. A
      * processor checks that last: after the stack segment of a return to
      * an outer level, which it has marked accessed by then. */
-    eip_outside = new_eip > get_seg_limit(e1, e2) &&
-                  (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK));
+    eip_outside = !long_mode_target(env, e2, &new_eip) ||
+                  (new_eip > get_seg_limit(e1, e2) &&
+                   (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK)));
 
     sp += addend;
     if (rpl == cpl && (!(env->hflags & HF_CS64_MASK) ||
@@ -2306,9 +2435,10 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
                   new_ss, new_esp);
         if ((new_ss & 0xfffc) == 0) {
 #ifdef TARGET_X86_64
-            /* NULL ss is allowed in long mode if cpl != 3 */
-            /* XXX: test CS64? */
-            if ((env->hflags & HF_LMA_MASK) && rpl != 3) {
+            /* A null stack selector is for a return to 64-bit code below
+             * ring 3, and carries that ring as its RPL. */
+            if ((env->hflags & HF_LMA_MASK) && (e2 & DESC_L_MASK) &&
+                rpl != 3 && (new_ss & 3) == rpl) {
                 null_ss = true;
                 ss_e2 = DESC_B_MASK; /* XXX: should not be needed? */
             } else
@@ -2368,21 +2498,26 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
             sp_mask = get_sp_mask(ss_e2);
         }
 
-        /* validate data segments */
-        validate_seg(env, R_ES, rpl);
-        validate_seg(env, R_DS, rpl);
-        validate_seg(env, R_FS, rpl);
-        validate_seg(env, R_GS, rpl);
+        /* The data segments are checked on a return to an outer level.
+         * IRET in 64-bit code comes this way for its own level too, and
+         * leaves them alone. */
+        if (rpl != cpl) {
+            validate_seg(env, R_ES, rpl);
+            validate_seg(env, R_DS, rpl);
+            validate_seg(env, R_FS, rpl);
+            validate_seg(env, R_GS, rpl);
+        }
 
         sp += addend;
     }
     SET_ESP(sp, sp_mask);
+    leave_64bit_stack(env, was_64);
     env->eip = new_eip;
     if (is_iret) {
         /* NOTE: 'cpl' is the _old_ CPL */
         eflags_mask = TF_MASK | AC_MASK | ID_MASK | RF_MASK | NT_MASK;
         if (cpl == 0) {
-            eflags_mask |= IOPL_MASK;
+            eflags_mask |= IOPL_MASK | VIF_MASK | VIP_MASK;
         }
         iopl = (env->eflags >> IOPL_SHIFT) & 3;
         if (cpl <= iopl) {
@@ -2495,6 +2630,12 @@ void helper_sysexit(CPUX86State *env, int dflag)
     }
 #ifdef TARGET_X86_64
     if (dflag == 2) {
+        /* The 64-bit form takes RIP and RSP whole, and refuses either
+         * outside the canonical form. */
+        if (!x86_canonical_value(env, env->regs[R_ECX]) ||
+            !x86_canonical_value(env, env->regs[R_EDX])) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
         cpu_x86_load_seg_cache(env, R_CS, ((env->sysenter_cs + 32) & 0xfffc) |
                                3, 0, 0xffffffff,
                                DESC_G_MASK | DESC_B_MASK | DESC_P_MASK |
@@ -2520,8 +2661,38 @@ void helper_sysexit(CPUX86State *env, int dflag)
                                DESC_S_MASK | (3 << DESC_DPL_SHIFT) |
                                DESC_W_MASK | DESC_A_MASK);
     }
+#ifdef TARGET_X86_64
+    if (dflag != 2) {
+        /* The 32-bit form takes ECX and EDX: nothing of their upper
+         * halves. */
+        env->regs[R_ESP] = (uint32_t)env->regs[R_ECX];
+        env->eip = (uint32_t)env->regs[R_EDX];
+        return;
+    }
+#endif
     env->regs[R_ESP] = env->regs[R_ECX];
     env->eip = env->regs[R_EDX];
+}
+
+/* A system descriptor takes 16 bytes in 64-bit code, and the type field of
+ * its upper half has to be zero for LAR and LSL to accept it. Compatibility
+ * mode looks at the lower half alone, except for a call gate, which is the
+ * 64-bit one there too. True where the upper half does not count. */
+static bool long_mode_system_descriptor(CPUX86State *env, uint32_t selector,
+                                        int type, uintptr_t retaddr)
+{
+#ifdef TARGET_X86_64
+    if ((env->hflags & HF_CS64_MASK) ||
+        ((env->hflags & HF_LMA_MASK) && type == 12)) {
+        uint32_t e3, e4;
+
+        if (load_segment_ra(env, &e3, &e4, selector + 8, retaddr) != 0) {
+            return false;
+        }
+        return ((e4 >> DESC_TYPE_SHIFT) & 0x1f) == 0;
+    }
+#endif
+    return true;
 }
 
 target_ulong helper_lsl(CPUX86State *env, target_ulong selector1)
@@ -2553,12 +2724,20 @@ target_ulong helper_lsl(CPUX86State *env, target_ulong selector1)
         type = (e2 >> DESC_TYPE_SHIFT) & 0xf;
         switch (type) {
         case 1:
-        case 2:
         case 3:
+            /* a 16-bit TSS: not in long mode */
+            if (env->hflags & HF_LMA_MASK) {
+                goto fail;
+            }
+            break;
+        case 2:
         case 9:
         case 11:
             break;
         default:
+            goto fail;
+        }
+        if (!long_mode_system_descriptor(env, selector, type, GETPC())) {
             goto fail;
         }
         if (dpl < cpl || dpl < rpl) {
@@ -2600,15 +2779,24 @@ target_ulong helper_lar(CPUX86State *env, target_ulong selector1)
         type = (e2 >> DESC_TYPE_SHIFT) & 0xf;
         switch (type) {
         case 1:
-        case 2:
         case 3:
         case 4:
         case 5:
+            /* a 16-bit TSS, a 16-bit call gate, a task gate: not in long
+             * mode */
+            if (env->hflags & HF_LMA_MASK) {
+                goto fail;
+            }
+            break;
+        case 2:
         case 9:
         case 11:
         case 12:
             break;
         default:
+            goto fail;
+        }
+        if (!long_mode_system_descriptor(env, selector, type, GETPC())) {
             goto fail;
         }
         if (dpl < cpl || dpl < rpl) {

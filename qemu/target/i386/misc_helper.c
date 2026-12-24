@@ -6,6 +6,8 @@
  * MSR instruction hooks.
  * Modified by NeverD contributors, 2026-12-23: MSR accesses for the register
  * API, which report a fault instead of raising it.
+ * Modified by NeverD contributors, 2026-12-24: the FS and GS bases are
+ * canonical addresses; CR8 reads back and refuses its reserved bits.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -226,12 +228,9 @@ target_ulong helper_read_crN(CPUX86State *env, int reg)
         val = env->cr[reg];
         break;
     case 8:
-        if (!(env->hflags2 & HF2_VINTR_MASK)) {
-            // val = cpu_get_apic_tpr(env_archcpu(env)->apic_state);
-            val = 0;
-        } else {
-            val = env->v_tpr;
-        }
+        /* No interrupt controller here: the task priority is what was
+         * written. */
+        val = env->v_tpr;
         break;
     }
     return val;
@@ -256,6 +255,10 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
             cpu_set_apic_tpr(env_archcpu(env)->apic_state, t0);
         }
 #endif
+        /* Only the four priority bits exist. */
+        if (t0 & ~(target_ulong)0x0f) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
         env->v_tpr = t0 & 0x0f;
         break;
     default:
@@ -478,13 +481,23 @@ static bool x86_msr_write_ok(CPUX86State *env, uint32_t index, uint64_t val)
     case MSR_FMASK:
         env->fmask = val;
         break;
+    /* A base outside the canonical form is refused. */
     case MSR_FSBASE:
+        if (!x86_canonical_value(env, val)) {
+            return false;
+        }
         env->segs[R_FS].base = val;
         break;
     case MSR_GSBASE:
+        if (!x86_canonical_value(env, val)) {
+            return false;
+        }
         env->segs[R_GS].base = val;
         break;
     case MSR_KERNELGSBASE:
+        if (!x86_canonical_value(env, val)) {
+            return false;
+        }
         env->kernelgsbase = val;
         break;
 #endif
