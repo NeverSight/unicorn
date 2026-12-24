@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-23: snapshot restores, unmaps and
+   copied regions; split MMIO regions. */
 #include "unicorn_test.h"
 
 static void test_map_correct(void)
@@ -682,6 +684,166 @@ static void test_snapshot_unmap(void)
     OK(uc_close(uc));
 }
 
+static uint64_t test_mmio_split_read(uc_engine *uc, uint64_t offset,
+                                     unsigned size, void *user_data)
+{
+    return offset;
+}
+
+static void test_mmio_split_write(uc_engine *uc, uint64_t offset,
+                                  unsigned size, uint64_t value,
+                                  void *user_data)
+{
+}
+
+/* An unmap or protect of part of an MMIO region maps its pieces again,
+ * which gave each piece the permissions of a new mapping. As in upstream
+ * Unicorn, the callbacks see offsets from each piece's start. */
+static void test_mmio_split_keeps_perms(void)
+{
+    static const uint8_t code[] = {0x88, 0x03}; /* mov [rbx], al */
+    uc_engine *uc;
+    uint32_t value = 0;
+    uint64_t rbx = 0x2000;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0x100000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x100000, code, sizeof(code)));
+    OK(uc_mmio_map(uc, 0x1000, 0x4000, test_mmio_split_read, NULL,
+                   test_mmio_split_write, NULL));
+    OK(uc_mem_protect(uc, 0x2000, 0x2000, UC_PROT_READ));
+    OK(uc_mem_unmap(uc, 0x3000, 0x2000));
+    OK(uc_mem_read(uc, 0x2000, &value, sizeof(value)));
+    TEST_CHECK(value == 0);
+    TEST_MSG("offset %x", value);
+    OK(uc_reg_write(uc, UC_X86_REG_RBX, &rbx));
+    uc_assert_err(UC_ERR_WRITE_PROT,
+                  uc_emu_start(uc, 0x100000, 0x100000 + sizeof(code), 0, 0));
+    OK(uc_close(uc));
+}
+
+/* A write after a snapshot moves the region into a container, which made
+ * its address relative to it: the mapped blocks, sorted by address and
+ * searched by halves, lost their order, and a map over the region passed. */
+static void test_snapshot_copied_block_order(void)
+{
+    uc_engine *uc;
+    uc_context *ctx;
+    uc_mem_region *regions;
+    uint32_t count = 0;
+    uint64_t tmp = 1;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY | UC_CTL_CONTEXT_CPU));
+    OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, 0x5000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, 0x9000, 0x1000, UC_PROT_ALL));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    OK(uc_mem_write(uc, 0x5000, &tmp, sizeof(tmp)));
+    uc_assert_err(UC_ERR_MAP, uc_mem_map(uc, 0x5000, 0x1000, UC_PROT_ALL));
+    uc_assert_err(UC_ERR_MAP, uc_mem_map(uc, 0x4000, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_regions(uc, &regions, &count));
+    TEST_CHECK(count == 3 && regions[1].begin == 0x5000 &&
+               regions[1].end == 0x5fff);
+    TEST_MSG("count %u, second %llx-%llx", count,
+             (unsigned long long)regions[1].begin,
+             (unsigned long long)regions[1].end);
+    OK(uc_free(regions));
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+}
+
+/* A restore unmapped the regions mapped since the snapshot before it freed
+ * the copies: the unmap rebuilt the memory map with a copy in it, which
+ * was then freed, and the next access used it. */
+static void test_snapshot_restore_frees_copies_first(void)
+{
+    static const uint8_t code[] = {0x48, 0xff, 0xc0}; /* inc rax */
+    uc_engine *uc;
+    uc_context *ctx;
+    uint64_t rax = 0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY | UC_CTL_CONTEXT_CPU));
+    OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    OK(uc_mem_write(uc, 0x1000, code, sizeof(code)));
+    OK(uc_mem_map(uc, 0x8000, 0x1000, UC_PROT_ALL));
+    OK(uc_context_restore(uc, ctx));
+    OK(uc_mem_write(uc, 0x1000, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+    OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_RAX, &rax));
+    TEST_CHECK(rax == 1);
+    uc_assert_err(UC_ERR_READ_UNMAPPED, uc_mem_read(uc, 0x8000, &rax, 1));
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+}
+
+/* A region mapped since the snapshot and unmapped was moved out as an older
+ * one is, so a restore brought it back, or failed with UC_ERR_MAP when it
+ * had taken the place of an older one. Regions mapped from a pointer since
+ * the snapshot stayed after a restore. */
+static void test_snapshot_unmap_new_regions(void)
+{
+    static uint8_t host[0x1000];
+    uc_engine *uc;
+    uc_context *ctx;
+    uint64_t tmp = 7;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY | UC_CTL_CONTEXT_CPU));
+    OK(uc_mem_map(uc, 0x1000, 0x3000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, &tmp, sizeof(tmp)));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    OK(uc_mem_map(uc, 0x10000, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_unmap(uc, 0x10000, 0x2000));
+    OK(uc_mem_unmap(uc, 0x1000, 0x3000));
+    OK(uc_mem_map(uc, 0x2000, 0x3000, UC_PROT_ALL));
+    OK(uc_mem_unmap(uc, 0x2000, 0x3000));
+    OK(uc_mem_map_ptr(uc, 0x20000, sizeof(host), UC_PROT_ALL, host));
+    OK(uc_context_restore(uc, ctx));
+    uc_assert_err(UC_ERR_READ_UNMAPPED, uc_mem_read(uc, 0x10000, &tmp, 1));
+    uc_assert_err(UC_ERR_READ_UNMAPPED, uc_mem_read(uc, 0x4000, &tmp, 1));
+    uc_assert_err(UC_ERR_READ_UNMAPPED, uc_mem_read(uc, 0x20000, &tmp, 1));
+    tmp = 0;
+    OK(uc_mem_read(uc, 0x1000, &tmp, sizeof(tmp)));
+    TEST_CHECK(tmp == 7);
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+}
+
+/* An unmap took the first subregion of a written region's container as the
+ * region mapped first, but that is a copy: the region stayed among the
+ * mapped blocks, and the restore found it in its own way. */
+static void test_snapshot_unmap_copied_region(void)
+{
+    uc_engine *uc;
+    uc_context *ctx;
+    uint64_t tmp = 5;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY | UC_CTL_CONTEXT_CPU));
+    OK(uc_mem_map(uc, 0x1000, 0x4000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x4000, &tmp, sizeof(tmp)));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    tmp = 6;
+    OK(uc_mem_write(uc, 0x4000, &tmp, sizeof(tmp)));
+    OK(uc_mem_unmap(uc, 0x1000, 0x4000));
+    OK(uc_context_restore(uc, ctx));
+    tmp = 0;
+    OK(uc_mem_read(uc, 0x4000, &tmp, sizeof(tmp)));
+    TEST_CHECK(tmp == 5);
+    TEST_MSG("restored %llu", (unsigned long long)tmp);
+    uc_assert_err(UC_ERR_MAP, uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+}
+
 /* Destroy the cached views before their RAM and MMIO regions, including
  * live copy-on-write pages, displaced mappings and caller-owned aliases. */
 static void test_close_mixed_regions(void)
@@ -1104,6 +1266,12 @@ static void test_mem_protect_add_exec_mem_write(void)
 }
 
 TEST_LIST = {{"test_map_correct", test_map_correct},
+             {"test_mmio_split_keeps_perms", test_mmio_split_keeps_perms},
+             {"test_snapshot_copied_block_order", test_snapshot_copied_block_order},
+             {"test_snapshot_restore_frees_copies_first",
+              test_snapshot_restore_frees_copies_first},
+             {"test_snapshot_unmap_new_regions", test_snapshot_unmap_new_regions},
+             {"test_snapshot_unmap_copied_region", test_snapshot_unmap_copied_region},
              {"test_reuse_pages_across_engines", test_reuse_pages_across_engines},
              {"test_map_wrapping", test_map_wrapping},
              {"test_mem_protect", test_mem_protect},

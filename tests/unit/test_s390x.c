@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -33,4 +34,27 @@ static void test_s390x_lr(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"test_s390x_lr", test_s390x_lr}, {NULL, NULL}};
+/* A context holds the CPU state alone. Which FPC bits are reserved depends
+ * on the CPU model, whose pointer an FPC write read past the context: FPC
+ * writes are refused there. */
+static void test_s390x_context_regs(void)
+{
+    uc_engine *uc;
+    uc_context *ctx;
+    uint32_t fpc = 1, val = 0;
+    uint64_t r2 = 9, v64 = 0;
+
+    OK(uc_open(UC_ARCH_S390X, UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    uc_assert_err(UC_ERR_ARG, uc_context_reg_write(ctx, UC_S390X_REG_FPC, &fpc));
+    OK(uc_context_reg_read(ctx, UC_S390X_REG_FPC, &val));
+    OK(uc_context_reg_write(ctx, UC_S390X_REG_R2, &r2));
+    OK(uc_context_reg_read(ctx, UC_S390X_REG_R2, &v64));
+    TEST_CHECK(v64 == 9);
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"test_s390x_context_regs", test_s390x_context_regs},
+             {"test_s390x_lr", test_s390x_lr}, {NULL, NULL}};

@@ -1,4 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-19: match the public hook ABI. */
+/* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -1250,7 +1251,37 @@ static void test_arm_context_cp_reg(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"test_arm_nop", test_arm_nop},
+/* A context holds the CPU state alone. FPSCR writes, whose helper reads the
+ * CPU's ID registers, read past it and are refused; the hflags a CPSR write
+ * changes are rebuilt when the context is restored. */
+static void test_arm_context_regs(void)
+{
+    static const char code[] = "\x00\x00\x0f\xe1"; /* mrs r0, cpsr */
+    uc_engine *uc;
+    uc_context *ctx;
+    uint32_t fpscr = 0x03c00000, cpsr = 0, val = 0;
+
+    uc_common_setup(&uc, UC_ARCH_ARM, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM_CORTEX_A15);
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    uc_assert_err(UC_ERR_ARG,
+                  uc_context_reg_write(ctx, UC_ARM_REG_FPSCR, &fpscr));
+    OK(uc_context_reg_read(ctx, UC_ARM_REG_FPSCR, &val));
+    OK(uc_context_reg_read(ctx, UC_ARM_REG_CPSR, &cpsr));
+    cpsr = (cpsr & ~0x1fu) | 0x10; /* User */
+    OK(uc_context_reg_write(ctx, UC_ARM_REG_CPSR, &cpsr));
+    OK(uc_context_restore(uc, ctx));
+    OK(uc_context_free(ctx));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM_REG_R0, &val));
+    TEST_CHECK((val & 0x1f) == 0x10);
+    TEST_MSG("cpsr %08x", val);
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"test_arm_context_regs", test_arm_context_regs},
+             {"test_arm_nop", test_arm_nop},
              {"test_arm_thumb_sub", test_arm_thumb_sub},
              {"test_armeb_sub", test_armeb_sub},
              {"test_armeb_be8_sub", test_armeb_be8_sub},

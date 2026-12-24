@@ -1,7 +1,7 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015-2021 */
 /* Modified by NeverD contributors, 2026-12-23: FPC writes install the
- * rounding mode. */
+ * rounding mode; no FPC writes to a context. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -127,8 +127,11 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_S390X_REG_FPC:
             CHECK_REG_TYPE(uint32_t);
-            /* as SET FPC: the rounding mode with it; reserved bits refused */
-            if (!s390_set_fpc(env, *(uint32_t *)value)) {
+            /* as SET FPC: the rounding mode with it; reserved bits refused.
+             * Which bits are reserved depends on the CPU model, which a
+             * context does not hold. */
+            if ((mode & UC_MODE_CONTEXT_REGS) ||
+                !s390_set_fpc(env, *(uint32_t *)value)) {
                 return UC_ERR_ARG;
             }
             break;

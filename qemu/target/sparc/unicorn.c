@@ -4,7 +4,8 @@
 /* Modified by NeverD contributors, 2026-12-22: condition codes at engine
  * creation and the whole PSR on reads.
  * Modified by NeverD contributors, 2026-12-23: Y, the floating-point
- * registers, FSR, NPC, FCC0 and ICC. */
+ * registers, FSR, NPC, FCC0 and ICC; the window registers from the state
+ * itself, in a context and after a restore. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -52,6 +53,27 @@ static void sparc_release(void *ctx)
     }
 }
 
+/* The current window, from the state itself: regwptr points into the state
+ * of the CPU it was saved from, which a context's copy is not. */
+static target_ulong *sparc_window(CPUSPARCState *env)
+{
+    return env->regbase + env->cwp * 16;
+}
+
+/* A restored state takes its window pointer from its own registers. */
+static uc_err sparc_context_restore(struct uc_struct *uc, uc_context *context)
+{
+    CPUSPARCState *env = uc->cpu->env_ptr;
+
+    if (context->arch != uc->arch ||
+        context->context_size != uc->cpu_context_size) {
+        return UC_ERR_ARG;
+    }
+    memcpy(env, context->data, context->context_size);
+    env->regwptr = sparc_window(env);
+    return UC_ERR_OK;
+}
+
 static void reg_reset(struct uc_struct *uc)
 {
     CPUArchState *env = uc->cpu->env_ptr;
@@ -81,13 +103,13 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         *(uint32_t *)value = env->gregs[regid - UC_SPARC_REG_G0];
     } else if (regid >= UC_SPARC_REG_O0 && regid <= UC_SPARC_REG_O7) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = env->regwptr[regid - UC_SPARC_REG_O0];
+        *(uint32_t *)value = sparc_window(env)[regid - UC_SPARC_REG_O0];
     } else if (regid >= UC_SPARC_REG_L0 && regid <= UC_SPARC_REG_L7) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = env->regwptr[8 + regid - UC_SPARC_REG_L0];
+        *(uint32_t *)value = sparc_window(env)[8 + regid - UC_SPARC_REG_L0];
     } else if (regid >= UC_SPARC_REG_I0 && regid <= UC_SPARC_REG_I7) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = env->regwptr[16 + regid - UC_SPARC_REG_I0];
+        *(uint32_t *)value = sparc_window(env)[16 + regid - UC_SPARC_REG_I0];
     } else if (regid == UC_SPARC_REG_PSR) {
         CHECK_REG_TYPE(uint32_t);
         /* env->psr holds only the condition codes. The PSR also holds
@@ -146,13 +168,13 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         env->gregs[regid - UC_SPARC_REG_G0] = *(uint32_t *)value;
     } else if (regid >= UC_SPARC_REG_O0 && regid <= UC_SPARC_REG_O7) {
         CHECK_REG_TYPE(uint32_t);
-        env->regwptr[regid - UC_SPARC_REG_O0] = *(uint32_t *)value;
+        sparc_window(env)[regid - UC_SPARC_REG_O0] = *(uint32_t *)value;
     } else if (regid >= UC_SPARC_REG_L0 && regid <= UC_SPARC_REG_L7) {
         CHECK_REG_TYPE(uint32_t);
-        env->regwptr[8 + regid - UC_SPARC_REG_L0] = *(uint32_t *)value;
+        sparc_window(env)[8 + regid - UC_SPARC_REG_L0] = *(uint32_t *)value;
     } else if (regid >= UC_SPARC_REG_I0 && regid <= UC_SPARC_REG_I7) {
         CHECK_REG_TYPE(uint32_t);
-        env->regwptr[16 + regid - UC_SPARC_REG_I0] = *(uint32_t *)value;
+        sparc_window(env)[16 + regid - UC_SPARC_REG_I0] = *(uint32_t *)value;
     } else if (regid == UC_SPARC_REG_PSR) {
         CHECK_REG_TYPE(uint32_t);
         env->psr = *(uint32_t *)value;
@@ -231,5 +253,6 @@ void uc_init(struct uc_struct *uc)
     uc->stop_interrupt = sparc_stop_interrupt;
     uc->cpus_init = sparc_cpus_init;
     uc->cpu_context_size = offsetof(CPUSPARCState, irq_manager);
+    uc->context_restore = sparc_context_restore;
     uc_common_init(uc);
 }

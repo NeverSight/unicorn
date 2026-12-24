@@ -1,6 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-19: callback, MMU step and reset coverage. */
 /* Modified by NeverD contributors, 2026-12-23: 16-bit exits with a high CS;
-   MSR register access for unknown MSRs; flag register writes. */
+   MSR register access for unknown MSRs; flag register writes; register
+   access in a context; the XSAVE components in use in a context. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12034,6 +12035,102 @@ static void test_x86_flags_writes(void)
     OK(uc_close(uc));
 }
 
+/* A context holds the CPU state alone. Register writes to it that need the
+ * CPU's TLB, model or memory crashed or read past the context: they are
+ * refused, and the others keep to the context. */
+static void test_x86_context_regs(void)
+{
+    static const uint8_t code[] = {0x50}; /* push ax */
+    uc_engine *uc;
+    uc_context *ctx;
+    uint64_t cr0 = 0x80000011, cr4 = 0x20, cr3 = 0x5000, out = 0;
+    uint16_t fs = 0x2b, ss = 0x2000, ax = 0x1234, sp = 0x100;
+    uc_x86_msr msr = {.rid = 0xc0000100, .value = 0x1000};
+    uint8_t pushed[2] = {0};
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    uc_assert_err(UC_ERR_ARG, uc_context_reg_write(ctx, UC_X86_REG_CR0, &cr0));
+    uc_assert_err(UC_ERR_ARG, uc_context_reg_write(ctx, UC_X86_REG_CR4, &cr4));
+    uc_assert_err(UC_ERR_ARG, uc_context_reg_write(ctx, UC_X86_REG_MSR, &msr));
+    uc_assert_err(UC_ERR_ARG, uc_context_reg_read(ctx, UC_X86_REG_MSR, &msr));
+    uc_assert_err(UC_ERR_ARG, uc_context_reg_write(ctx, UC_X86_REG_FS, &fs));
+    OK(uc_context_reg_write(ctx, UC_X86_REG_CR3, &cr3));
+    OK(uc_context_reg_read(ctx, UC_X86_REG_CR3, &out));
+    TEST_CHECK(out == cr3);
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+
+    /* a real-mode segment load in a context takes effect when restored */
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+    OK(uc_mem_map(uc, 0, 0x30000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_AX, &ax));
+    OK(uc_reg_write(uc, UC_X86_REG_SP, &sp));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    OK(uc_context_reg_write(ctx, UC_X86_REG_SS, &ss));
+    OK(uc_context_restore(uc, ctx));
+    OK(uc_context_free(ctx));
+    OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code), 0, 0));
+    OK(uc_mem_read(uc, 0x20000 + sp - 2, pushed, sizeof(pushed)));
+    TEST_CHECK(pushed[0] == 0x34 && pushed[1] == 0x12);
+    TEST_MSG("pushed %02x%02x", pushed[1], pushed[0]);
+    OK(uc_close(uc));
+}
+
+/* The XSAVE components in use lay past the saved CPU state: a restored
+ * context had its opmask registers but marked them unused, so an XSAVE
+ * stored them as in their initial state, and an XRSTOR then lost them. */
+static void test_x86_context_xinuse(void)
+{
+    static const uint8_t xrstor[] = {0x0f, 0xae, 0x2f}; /* xrstor [rdi] */
+    static const uint8_t xsave[] = {0x0f, 0xae, 0x26};  /* xsave [rsi] */
+    const uint64_t code = 0x1000, area = 0x2000;
+    uc_engine *uc;
+    uc_context *ctx;
+    uint64_t k1 = 5, cr4 = 0, xcr0 = 0xe7, rfbm = 0x20, zero = 0, rdi = area,
+             rsi = area + 0x1000, bv = 0;
+    uint8_t blank[0x1000] = {0};
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_X86_SKYLAKE_SERVER));
+    OK(uc_mem_map(uc, code, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, area, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, code, xrstor, sizeof(xrstor)));
+    OK(uc_mem_write(uc, code + 0x10, xsave, sizeof(xsave)));
+    OK(uc_mem_write(uc, area, blank, sizeof(blank)));
+    OK(uc_mem_write(uc, area + 0x1000, blank, sizeof(blank)));
+    OK(uc_reg_read(uc, UC_X86_REG_CR4, &cr4));
+    cr4 |= 1 << 18; /* OSXSAVE */
+    OK(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
+    OK(uc_reg_write(uc, UC_X86_REG_XCR0, &xcr0));
+    OK(uc_reg_write(uc, UC_X86_REG_K1, &k1));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+
+    /* XRSTOR of an area with nothing in use returns the opmasks to their
+     * initial state */
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &rfbm));
+    OK(uc_reg_write(uc, UC_X86_REG_RDX, &zero));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &rdi));
+    OK(uc_emu_start(uc, code, code + sizeof(xrstor), 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_K1, &k1));
+    TEST_CHECK(k1 == 0);
+
+    OK(uc_context_restore(uc, ctx));
+    OK(uc_context_free(ctx));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &rfbm));
+    OK(uc_reg_write(uc, UC_X86_REG_RDX, &zero));
+    OK(uc_reg_write(uc, UC_X86_REG_RSI, &rsi));
+    OK(uc_emu_start(uc, code + 0x10, code + 0x10 + sizeof(xsave), 0, 0));
+    OK(uc_mem_read(uc, rsi + 512, &bv, sizeof(bv)));
+    TEST_CHECK(LEINT64(bv) == 0x20);
+    TEST_MSG("XSTATE_BV %llx", (unsigned long long)LEINT64(bv));
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -19649,6 +19746,8 @@ TEST_LIST = {
     {"test_x86_16_exit_high_cs", test_x86_16_exit_high_cs},
     {"test_x86_msr_api_unknown", test_x86_msr_api_unknown},
     {"test_x86_flags_writes", test_x86_flags_writes},
+    {"test_x86_context_regs", test_x86_context_regs},
+    {"test_x86_context_xinuse", test_x86_context_xinuse},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

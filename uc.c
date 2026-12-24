@@ -1,7 +1,13 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified by NeverD contributors, 2026-12-22: x86 execution, observers,
- * run timers, contexts and TriCore models. */
+ * run timers, contexts and TriCore models.
+ * Modified by NeverD contributors, 2026-12-23: register access in a context
+ * says so to the targets; split MMIO regions keep their permissions;
+ * snapshots: the mapped blocks sorted by where they
+ * are mapped, a restore that frees the copies before it unmaps and maps the
+ * region mapped first back, and regions mapped since a snapshot unmapped for
+ * good. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -1712,6 +1718,25 @@ uc_err uc_emu_stop(uc_engine *uc)
 //
 // if there is overlap, between regions, ending address will be higher than the
 // starting address of the mapping at returned index
+/* A block that a snapshot made copy-on-write lies in a container at its
+ * address, and its own addr and end are then offsets in that container. The
+ * mapped blocks stay sorted by where they are mapped. */
+static uint64_t mapped_block_begin(const MemoryRegion *mr)
+{
+    const MemoryRegion *container = mr->container;
+
+    if (container && container != mr->uc->system_memory) {
+        return container->addr + mr->addr;
+    }
+    return mr->addr;
+}
+
+/* one past the last address */
+static uint64_t mapped_block_end(const MemoryRegion *mr)
+{
+    return mapped_block_begin(mr) + (mr->end - mr->addr);
+}
+
 static int bsearch_mapped_blocks(const uc_engine *uc, uint64_t address)
 {
     int left, right, mid;
@@ -1725,9 +1750,9 @@ static int bsearch_mapped_blocks(const uc_engine *uc, uint64_t address)
 
         mapping = uc->mapped_blocks[mid];
 
-        if (mapping->end - 1 < address) {
+        if (mapped_block_end(mapping) - 1 < address) {
             left = mid + 1;
-        } else if (mapping->addr > address) {
+        } else if (mapped_block_begin(mapping) > address) {
             right = mid;
         } else {
             return mid;
@@ -1750,7 +1775,7 @@ static bool memory_overlap(struct uc_struct *uc, uint64_t begin, size_t size)
         return false;
 
     // end address overlaps this region?
-    if (end >= uc->mapped_blocks[i]->addr)
+    if (end >= mapped_block_begin(uc->mapped_blocks[i]))
         return true;
 
     // not found
@@ -1788,7 +1813,7 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
         return UC_ERR_NOMEM;
     }
 
-    pos = bsearch_mapped_blocks(uc, block->addr);
+    pos = bsearch_mapped_blocks(uc, mapped_block_begin(block));
 
     // shift the array right to give space for the new pointer
     memmove(&uc->mapped_blocks[pos + 1], &uc->mapped_blocks[pos],
@@ -1915,12 +1940,33 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
 
     Note this function may be called recursively.
 */
+/* A piece of a split MMIO region keeps the region's permissions. As in
+ * upstream Unicorn, whose tests require it, its callbacks see offsets from
+ * the piece's own start. */
+static bool remap_mmio_piece(struct uc_struct *uc, const mmio_cbs *cbs,
+                             uint32_t perms, uint64_t start, uint64_t size)
+{
+    MemoryRegion *piece;
+
+    if (uc_mmio_map(uc, start, size, cbs->read, cbs->user_data_read,
+                    cbs->write, cbs->user_data_write) != UC_ERR_OK) {
+        return false;
+    }
+    piece = uc->memory_mapping(uc, start);
+    if (!piece) {
+        return false;
+    }
+    piece->perms = perms;
+    return true;
+}
+
 static bool split_mmio_region(struct uc_struct *uc, MemoryRegion *mr,
                               uint64_t address, uint64_t size, bool do_delete)
 {
     uint64_t begin, end, chunk_end;
     uint64_t l_size, r_size, m_size;
     mmio_cbs backup;
+    uint32_t perms;
 
     chunk_end = address + size;
 
@@ -1937,6 +1983,7 @@ static bool split_mmio_region(struct uc_struct *uc, MemoryRegion *mr,
     end = mr->end;
 
     memcpy(&backup, mr->opaque, sizeof(mmio_cbs));
+    perms = mr->perms;
 
     /* overlapping cases
      *               |------mr------|
@@ -1964,26 +2011,18 @@ static bool split_mmio_region(struct uc_struct *uc, MemoryRegion *mr,
     r_size = (uint64_t)(end - chunk_end);
     m_size = (uint64_t)(chunk_end - address);
 
-    if (l_size > 0) {
-        if (uc_mmio_map(uc, begin, l_size, backup.read, backup.user_data_read,
-                        backup.write, backup.user_data_write) != UC_ERR_OK) {
-            return false;
-        }
+    if (l_size > 0 && !remap_mmio_piece(uc, &backup, perms, begin, l_size)) {
+        return false;
     }
 
-    if (m_size > 0 && !do_delete) {
-        if (uc_mmio_map(uc, address, m_size, backup.read, backup.user_data_read,
-                        backup.write, backup.user_data_write) != UC_ERR_OK) {
-            return false;
-        }
+    if (m_size > 0 && !do_delete &&
+        !remap_mmio_piece(uc, &backup, perms, address, m_size)) {
+        return false;
     }
 
-    if (r_size > 0) {
-        if (uc_mmio_map(uc, chunk_end, r_size, backup.read,
-                        backup.user_data_read, backup.write,
-                        backup.user_data_write) != UC_ERR_OK) {
-            return false;
-        }
+    if (r_size > 0 &&
+        !remap_mmio_piece(uc, &backup, perms, chunk_end, r_size)) {
+        return false;
     }
 
     return true;
@@ -2019,7 +2058,7 @@ static bool split_region(uc_engine *uc, MemoryRegion *mr, uint64_t address,
         parts[n++].size = total - left - size;
     }
 
-    pos = bsearch_mapped_blocks(uc, mr->addr);
+    pos = bsearch_mapped_blocks(uc, mapped_block_begin(mr));
     if ((unsigned)pos >= uc->mapped_block_count || uc->mapped_blocks[pos] != mr ||
         !reserve_mapped_blocks(uc, n - 1) || !uc->split_ram(mr, parts, n)) {
         return false;
@@ -2158,6 +2197,17 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
 
     if (mr->addr != address || int128_get64(mr->size) != size) {
         return UC_ERR_ARG;
+    }
+
+    /* A region mapped since the snapshot is one a restore removes. Moved out
+     * as an older one is, a restore brought it back, over whatever had
+     * taken its place: it goes now. */
+    if (mr->priority >= uc->snapshot_level) {
+        if (ret) {
+            *ret = NULL;
+        }
+        uc->memory_unmap(uc, mr);
+        return UC_ERR_OK;
     }
 
     if (ret) {
@@ -2536,8 +2586,8 @@ uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count)
     }
 
     for (i = 0; i < *count; i++) {
-        r[i].begin = uc->mapped_blocks[i]->addr;
-        r[i].end = uc->mapped_blocks[i]->end - 1;
+        r[i].begin = mapped_block_begin(uc->mapped_blocks[i]);
+        r[i].end = mapped_block_end(uc->mapped_blocks[i]) - 1;
         r[i].perms = uc->mapped_blocks[i]->perms;
     }
 
@@ -2793,7 +2843,8 @@ uc_err uc_context_reg_write(uc_context *ctx, int regid, const void *value)
     int setpc = 0;
     size_t size = (size_t)-1;
     return find_context_reg_rw(ctx->arch, ctx->mode)
-        .write(ctx->data, ctx->mode, regid, value, &size, &setpc);
+        .write(ctx->data, ctx->mode | UC_MODE_CONTEXT_REGS, regid, value,
+               &size, &setpc);
 }
 
 UNICORN_EXPORT
@@ -2801,7 +2852,8 @@ uc_err uc_context_reg_read(uc_context *ctx, int regid, void *value)
 {
     size_t size = (size_t)-1;
     return find_context_reg_rw(ctx->arch, ctx->mode)
-        .read(ctx->data, ctx->mode, regid, value, &size);
+        .read(ctx->data, ctx->mode | UC_MODE_CONTEXT_REGS, regid, value,
+              &size);
 }
 
 UNICORN_EXPORT
@@ -2810,7 +2862,8 @@ uc_err uc_context_reg_write2(uc_context *ctx, int regid, const void *value,
 {
     int setpc = 0;
     return find_context_reg_rw(ctx->arch, ctx->mode)
-        .write(ctx->data, ctx->mode, regid, value, size, &setpc);
+        .write(ctx->data, ctx->mode | UC_MODE_CONTEXT_REGS, regid, value, size,
+               &setpc);
 }
 
 UNICORN_EXPORT
@@ -2818,7 +2871,8 @@ uc_err uc_context_reg_read2(uc_context *ctx, int regid, void *value,
                             size_t *size)
 {
     return find_context_reg_rw(ctx->arch, ctx->mode)
-        .read(ctx->data, ctx->mode, regid, value, size);
+        .read(ctx->data, ctx->mode | UC_MODE_CONTEXT_REGS, regid, value,
+              size);
 }
 
 UNICORN_EXPORT
@@ -2827,7 +2881,7 @@ uc_err uc_context_reg_write_batch(uc_context *ctx, int const *regs,
 {
     reg_write_t reg_write = find_context_reg_rw(ctx->arch, ctx->mode).write;
     void *env = ctx->data;
-    int mode = ctx->mode;
+    int mode = ctx->mode | UC_MODE_CONTEXT_REGS;
     int setpc = 0;
     int i;
 
@@ -2850,7 +2904,7 @@ uc_err uc_context_reg_read_batch(uc_context *ctx, int const *regs, void **vals,
 {
     reg_read_t reg_read = find_context_reg_rw(ctx->arch, ctx->mode).read;
     void *env = ctx->data;
-    int mode = ctx->mode;
+    int mode = ctx->mode | UC_MODE_CONTEXT_REGS;
     int i;
 
     for (i = 0; i < count; i++) {
@@ -2873,7 +2927,7 @@ uc_err uc_context_reg_write_batch2(uc_context *ctx, int const *regs,
 {
     reg_write_t reg_write = find_context_reg_rw(ctx->arch, ctx->mode).write;
     void *env = ctx->data;
-    int mode = ctx->mode;
+    int mode = ctx->mode | UC_MODE_CONTEXT_REGS;
     int setpc = 0;
     int i;
 
@@ -2895,7 +2949,7 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
 {
     reg_read_t reg_read = find_context_reg_rw(ctx->arch, ctx->mode).read;
     void *env = ctx->data;
-    int mode = ctx->mode;
+    int mode = ctx->mode | UC_MODE_CONTEXT_REGS;
     int i;
 
     for (i = 0; i < count; i++) {
@@ -3478,10 +3532,16 @@ static uc_err uc_restore_latest_snapshot(struct uc_struct *uc)
     MemoryRegion *subregion, *subregion_next, *mr, *initial_mr;
     int level;
 
+    /* Free the copies made since the snapshot first. An unmap below rebuilds
+     * the memory map, which must not take in a copy freed after it: the map
+     * would keep a pointer to it. */
+    QTAILQ_FOREACH(subregion, &uc->system_memory->subregions, subregions_link)
+    {
+        uc->memory_filter_subregions(subregion, uc->snapshot_level);
+    }
     QTAILQ_FOREACH_SAFE(subregion, &uc->system_memory->subregions,
                         subregions_link, subregion_next)
     {
-        uc->memory_filter_subregions(subregion, uc->snapshot_level);
         if (subregion->priority >= uc->snapshot_level ||
             (!subregion->terminates && QTAILQ_EMPTY(&subregion->subregions))) {
             uc->memory_unmap(uc, subregion);
@@ -3490,8 +3550,9 @@ static uc_err uc_restore_latest_snapshot(struct uc_struct *uc)
 
     for (size_t i = uc->unmapped_regions->len; i-- > 0;) {
         mr = g_array_index(uc->unmapped_regions, MemoryRegion *, i);
-        // same dirty hack as in memory_moveout see qemu/softmmu/memory.c
-        initial_mr = QTAILQ_FIRST(&mr->subregions);
+        // same dirty hack as in memory_moveout see qemu/softmmu/memory.c:
+        // the region mapped first has the smallest priority, and is last
+        initial_mr = QTAILQ_LAST(&mr->subregions);
         if (!initial_mr) {
             initial_mr = mr;
         }
@@ -3505,11 +3566,19 @@ static uc_err uc_restore_latest_snapshot(struct uc_struct *uc)
         if (memory_overlap(uc, mr->addr, int128_get64(mr->size))) {
             return UC_ERR_MAP;
         }
-        uc->memory_movein(uc, mr);
+        /* Free the copies while the region is out of the memory map, which
+         * moving it in rebuilds: a map with a copy in it would keep a
+         * pointer to it. */
         uc->memory_filter_subregions(mr, uc->snapshot_level);
         if (initial_mr != mr && QTAILQ_EMPTY(&mr->subregions)) {
-            uc->memory_unmap(uc, subregion);
+            /* everything in the container was newer than the snapshot, and
+             * is freed: the container goes, with no block to map */
+            mr->destructor(mr);
+            g_free(mr);
+            g_array_remove_range(uc->unmapped_regions, i, 1);
+            continue;
         }
+        uc->memory_movein(uc, mr);
         mem_map(uc, initial_mr);
         g_array_remove_range(uc->unmapped_regions, i, 1);
     }

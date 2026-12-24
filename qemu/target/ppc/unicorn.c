@@ -2,7 +2,8 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-23: XER through its split
-   flags; AltiVec and VSX registers; contexts without the SPR callbacks. */
+   flags; AltiVec and VSX registers; contexts without the SPR callbacks; no
+   FPSCR writes to a context. */
 
 #include "qemu/osdep.h"
 #include "hw/ppc/ppc.h"
@@ -299,6 +300,11 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_PPC_REG_FPSCR:
             CHECK_REG_TYPE(uint32_t);
+            /* An enabled exception the store finds marks the CPU, which a
+             * context lacks. */
+            if (mode & UC_MODE_CONTEXT_REGS) {
+                return UC_ERR_ARG;
+            }
             do_store_fpscr(env, *(uint32_t *)value, 0xffffffff);
             break;
         }

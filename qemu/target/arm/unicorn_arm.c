@@ -4,7 +4,8 @@
 /* Modified by NeverD contributors, 2026-12-22: coprocessor registers the
  * register API cannot access.
  * Modified by NeverD contributors, 2026-12-23: YIELD and WFE do not stop a
- * run; a run's exit keeps the Thumb state. */
+ * run; a run's exit keeps the Thumb state; register access in a context keeps
+ * to its state. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -144,8 +145,8 @@ static uint32_t v7m_mrs_xpsr(CPUARMState *env, uint32_t reg)
     return xpsr_read(env) & mask;
 }
 
-static void v7m_msr_xpsr(CPUARMState *env, uint32_t mask, uint32_t reg,
-                         uint32_t val)
+static void v7m_msr_xpsr(CPUARMState *env, bool in_context, uint32_t mask,
+                         uint32_t reg, uint32_t val)
 {
     uint32_t xpsrmask = 0;
 
@@ -167,7 +168,9 @@ static void v7m_msr_xpsr(CPUARMState *env, uint32_t mask, uint32_t reg,
     }
 
     xpsr_write(env, val, xpsrmask);
-    arm_rebuild_hflags(env);
+    if (!in_context) {
+        arm_rebuild_hflags(env);
+    }
 }
 
 static uc_err read_cp_reg(CPUARMState *env, uc_arm_cp_reg *cp)
@@ -248,12 +251,40 @@ static uc_err write_cp_reg(CPUARMState *env, uc_arm_cp_reg *cp)
     return UC_ERR_OK;
 }
 
+/* A context holds the CPU state alone, without the CPU's ID registers and
+ * coprocessor table. In it, the writes whose helpers read them are refused:
+ * FPSCR, the M-profile special registers MSR writes, and the coprocessor
+ * registers, which reads look up too. The hflags the other writes change
+ * are rebuilt when the context is restored. */
+static bool arm_context_refuses(unsigned int regid, bool write)
+{
+    switch (regid) {
+    case UC_ARM_REG_CP_REG:
+        return true;
+    case UC_ARM_REG_FPSCR:
+    case UC_ARM_REG_MSP:
+    case UC_ARM_REG_PSP:
+    case UC_ARM_REG_CONTROL:
+    case UC_ARM_REG_PRIMASK:
+    case UC_ARM_REG_BASEPRI:
+    case UC_ARM_REG_BASEPRI_MAX:
+    case UC_ARM_REG_FAULTMASK:
+        return write;
+    default:
+        return false;
+    }
+}
+
 DEFAULT_VISIBILITY
 uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
                 size_t *size)
 {
     CPUARMState *env = _env;
     uc_err ret = UC_ERR_ARG;
+
+    if ((mode & UC_MODE_CONTEXT_REGS) && arm_context_refuses(regid, false)) {
+        return UC_ERR_ARG;
+    }
 
     if (regid >= UC_ARM_REG_R0 && regid <= UC_ARM_REG_R12) {
         CHECK_REG_TYPE(uint32_t);
@@ -409,6 +440,11 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
 {
     CPUARMState *env = _env;
     uc_err ret = UC_ERR_ARG;
+    bool in_context = mode & UC_MODE_CONTEXT_REGS;
+
+    if (in_context && arm_context_refuses(regid, true)) {
+        return UC_ERR_ARG;
+    }
 
     if (regid >= UC_ARM_REG_R0 && regid <= UC_ARM_REG_R12) {
         CHECK_REG_TYPE(uint32_t);
@@ -442,21 +478,27 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             if (!arm_feature(env, ARM_FEATURE_M)) {
                 cpsr_write(env, *(uint32_t *)value,
                            (CPSR_NZCV | CPSR_Q | CPSR_GE), CPSRWriteByUnicorn);
-                arm_rebuild_hflags(env);
+                if (!in_context) {
+                    arm_rebuild_hflags(env);
+                }
             } else {
                 // Same with UC_ARM_REG_APSR_NZCVQ
-                v7m_msr_xpsr(env, 0b1000, 0, *(uint32_t *)value);
+                v7m_msr_xpsr(env, in_context, 0b1000, 0, *(uint32_t *)value);
             }
             break;
         case UC_ARM_REG_APSR_NZCV:
             CHECK_REG_TYPE(uint32_t);
             cpsr_write(env, *(uint32_t *)value, CPSR_NZCV, CPSRWriteByUnicorn);
-            arm_rebuild_hflags(env);
+            if (!in_context) {
+                arm_rebuild_hflags(env);
+            }
             break;
         case UC_ARM_REG_CPSR:
             CHECK_REG_TYPE(uint32_t);
             cpsr_write(env, *(uint32_t *)value, ~0, CPSRWriteByUnicorn);
-            arm_rebuild_hflags(env);
+            if (!in_context) {
+                arm_rebuild_hflags(env);
+            }
             break;
         case UC_ARM_REG_SPSR:
             CHECK_REG_TYPE(uint32_t);
@@ -506,7 +548,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_ARM_REG_IPSR:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b1000, 5, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b1000, 5, *(uint32_t *)value);
             break;
         case UC_ARM_REG_MSP:
             CHECK_REG_TYPE(uint32_t);
@@ -522,11 +564,11 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_ARM_REG_EPSR:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b1000, 6, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b1000, 6, *(uint32_t *)value);
             break;
         case UC_ARM_REG_IEPSR:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b1000, 7, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b1000, 7, *(uint32_t *)value);
             break;
         case UC_ARM_REG_PRIMASK:
             CHECK_REG_TYPE(uint32_t);
@@ -546,54 +588,54 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_ARM_REG_APSR_NZCVQ:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b1000, 0, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b1000, 0, *(uint32_t *)value);
             break;
         case UC_ARM_REG_APSR_G:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b0100, 0, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b0100, 0, *(uint32_t *)value);
             break;
         case UC_ARM_REG_APSR_NZCVQG:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b1100, 0, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b1100, 0, *(uint32_t *)value);
             break;
         case UC_ARM_REG_IAPSR:
         case UC_ARM_REG_IAPSR_NZCVQ:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b1000, 1, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b1000, 1, *(uint32_t *)value);
             break;
         case UC_ARM_REG_IAPSR_G:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b0100, 1, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b0100, 1, *(uint32_t *)value);
             break;
         case UC_ARM_REG_IAPSR_NZCVQG:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b1100, 1, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b1100, 1, *(uint32_t *)value);
             break;
         case UC_ARM_REG_EAPSR:
         case UC_ARM_REG_EAPSR_NZCVQ:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b1000, 2, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b1000, 2, *(uint32_t *)value);
             break;
         case UC_ARM_REG_EAPSR_G:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b0100, 2, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b0100, 2, *(uint32_t *)value);
             break;
         case UC_ARM_REG_EAPSR_NZCVQG:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b1100, 2, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b1100, 2, *(uint32_t *)value);
             break;
         case UC_ARM_REG_XPSR:
         case UC_ARM_REG_XPSR_NZCVQ:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b1000, 3, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b1000, 3, *(uint32_t *)value);
             break;
         case UC_ARM_REG_XPSR_G:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b0100, 3, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b0100, 3, *(uint32_t *)value);
             break;
         case UC_ARM_REG_XPSR_NZCVQG:
             CHECK_REG_TYPE(uint32_t);
-            v7m_msr_xpsr(env, 0b1100, 3, *(uint32_t *)value);
+            v7m_msr_xpsr(env, in_context, 0b1100, 3, *(uint32_t *)value);
             break;
         case UC_ARM_REG_CP_REG:
             CHECK_REG_TYPE(uc_arm_cp_reg);
@@ -849,6 +891,8 @@ static uc_err uc_arm_context_restore(struct uc_struct *uc, uc_context *context)
     // than the ones currently inserted, so rebuild them like QEMU does after
     // loading a VM state.
     hw_breakpoint_update_all(cpu);
+    /* for context register writes, which leave the hflags */
+    arm_rebuild_hflags(env);
     return UC_ERR_OK;
 }
 

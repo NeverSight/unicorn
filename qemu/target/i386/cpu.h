@@ -3,6 +3,8 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: cache scalar steps and loop bounds outside CPU snapshots.
+ * Modified by NeverD contributors, 2026-12-23: the XSAVE components in use are
+ * part of the saved CPU state; a segment cache load for a context's state.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2305,6 +2307,8 @@ typedef struct CPUX86State {
     uint64_t tsc_aux;
 
     uint64_t xcr0;
+    /* The XSAVE components in use, which contexts save. */
+    uint64_t xstate_bv;
 
     uint64_t mcg_status;
     uint64_t msr_ia32_misc_enable;
@@ -2425,7 +2429,6 @@ typedef struct CPUX86State {
     uint64_t mcg_ctl;
     uint64_t mcg_ext_ctl;
     uint64_t mce_banks[MCE_BANKS_DEF*4];
-    uint64_t xstate_bv;
 
     /* vmstate */
     uint16_t fpus_vmstate;
@@ -2622,11 +2625,14 @@ void cpu_sync_bndcs_hflags(CPUX86State *env);
 
 /* this function must always be used to load data in the segment
    cache: it synchronizes the hflags with the segment cache values */
-static inline void cpu_x86_load_seg_cache(CPUX86State *env,
-                                          int seg_reg, unsigned int selector,
-                                          target_ulong base,
-                                          unsigned int limit,
-                                          unsigned int flags)
+/* SYNC_BNDCS false leaves the MPX flags, which read the CPU model, to the
+ * caller: a context's copy of the state has no model. */
+static inline void x86_load_seg_cache_state(CPUX86State *env, int seg_reg,
+                                            unsigned int selector,
+                                            target_ulong base,
+                                            unsigned int limit,
+                                            unsigned int flags,
+                                            bool sync_bndcs)
 {
     SegmentCache *sc;
     unsigned int new_hflags;
@@ -2662,7 +2668,9 @@ static inline void cpu_x86_load_seg_cache(CPUX86State *env,
 #endif
             env->hflags = (env->hflags & ~HF_CPL_MASK) | cpl;
             /* Possibly switch between BNDCFGS and BNDCFGU */
-            cpu_sync_bndcs_hflags(env);
+            if (sync_bndcs) {
+                cpu_sync_bndcs_hflags(env);
+            }
         }
         new_hflags = (env->segs[R_SS].flags & DESC_B_MASK)
             >> (DESC_B_SHIFT - HF_SS32_SHIFT);
@@ -2686,6 +2694,15 @@ static inline void cpu_x86_load_seg_cache(CPUX86State *env,
         env->hflags = (env->hflags &
                        ~(HF_SS32_MASK | HF_ADDSEG_MASK)) | new_hflags;
     }
+}
+
+static inline void cpu_x86_load_seg_cache(CPUX86State *env,
+                                          int seg_reg, unsigned int selector,
+                                          target_ulong base,
+                                          unsigned int limit,
+                                          unsigned int flags)
+{
+    x86_load_seg_cache_state(env, seg_reg, selector, base, limit, flags, true);
 }
 
 static inline void cpu_x86_load_seg_cache_sipi(X86CPU *cpu,
