@@ -1851,6 +1851,8 @@ helper_rdtscp \
 helper_rdpmc \
 helper_wrmsr \
 helper_rdmsr \
+x86_api_msr_read \
+x86_api_msr_write \
 helper_hlt \
 helper_monitor \
 helper_mwait \

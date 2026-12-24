@@ -1,5 +1,8 @@
 /* Unicorn Emulator Engine */
 /* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
+/* Modified by NeverD contributors, 2026-12-23: the 16-bit PC from the CS base;
+   MSR accesses that fault are an invalid argument; flag writes keep only the
+   flags a processor has, and FLAGS writes the low half of EFLAGS. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -24,16 +27,27 @@ static void load_seg_16_helper(CPUX86State *env, int seg, uint32_t selector)
                            X86_NON_CS_FLAGS);
 }
 
-extern void helper_wrmsr(CPUX86State *env);
-extern void helper_rdmsr(CPUX86State *env);
+/* The flags a processor can hold; the others read as 0, but bit 1 as 1, which
+ * cpu_load_eflags sets. */
+#define X86_EFLAGS_DEFINED                                                     \
+    (CC_C | CC_P | CC_A | CC_Z | CC_S | TF_MASK | IF_MASK | DF_MASK | CC_O |   \
+     IOPL_MASK | NT_MASK | RF_MASK | VM_MASK | AC_MASK | VIF_MASK | VIP_MASK | \
+     ID_MASK)
+
+extern bool x86_api_msr_read(CPUX86State *env, uint32_t index, uint64_t *val);
+extern bool x86_api_msr_write(CPUX86State *env, uint32_t index, uint64_t val);
 
 static void x86_set_pc(struct uc_struct *uc, uint64_t address)
 {
+    CPUX86State *env = uc->cpu->env_ptr;
+
     if (uc->mode == UC_MODE_16) {
-        int16_t cs = (uint16_t)X86_CPU(uc->cpu)->env.segs[R_CS].selector;
-        ((CPUX86State *)uc->cpu->env_ptr)->eip = address - cs * 16;
+        /* Less the CS base, which a CS selector from 0x8000 up had made
+         * negative, as a signed 16-bit value, and which is not the
+         * selector times 16 in a protected-mode or cached 16-bit segment. */
+        env->eip = address - env->segs[R_CS].base;
     } else
-        ((CPUX86State *)uc->cpu->env_ptr)->eip = address;
+        env->eip = address;
 }
 
 /* Guarded register exits test this mirror instead of the engine. Only
@@ -52,7 +66,7 @@ static void x86_refresh_fast_guard(struct uc_struct *uc)
 static uint64_t x86_get_pc(struct uc_struct *uc)
 {
     if (uc->mode == UC_MODE_16) {
-        return X86_CPU(uc->cpu)->env.segs[R_CS].selector * 16 +
+        return X86_CPU(uc->cpu)->env.segs[R_CS].base +
                ((CPUX86State *)uc->cpu->env_ptr)->eip;
     } else {
         return ((CPUX86State *)uc->cpu->env_ptr)->eip;
@@ -216,45 +230,24 @@ static void reg_reset(struct uc_struct *uc)
     }
 }
 
-static int x86_msr_read(CPUX86State *env, uc_x86_msr *msr)
+/* RDMSR and WRMSR raise #GP for an MSR they do not know, which outside a run
+ * jumped through no saved context and crashed: the register API reports such
+ * an MSR as an invalid argument, not as a deprecated register, and runs no
+ * instruction hook. False for such an MSR. */
+static bool x86_msr_read(CPUX86State *env, uc_x86_msr *msr)
 {
-    uint64_t ecx = env->regs[R_ECX];
-    uint64_t eax = env->regs[R_EAX];
-    uint64_t edx = env->regs[R_EDX];
+    uint64_t value;
 
-    env->regs[R_ECX] = msr->rid;
-    helper_rdmsr(env);
-
-    msr->value = ((uint32_t)env->regs[R_EAX]) |
-                 ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
-
-    env->regs[R_EAX] = eax;
-    env->regs[R_ECX] = ecx;
-    env->regs[R_EDX] = edx;
-
-    /* The implementation doesn't throw exception or return an error if there is
-     * one, so we will return 0.  */
-    return 0;
+    if (!x86_api_msr_read(env, msr->rid, &value)) {
+        return false;
+    }
+    msr->value = value;
+    return true;
 }
 
-static int x86_msr_write(CPUX86State *env, uc_x86_msr *msr)
+static bool x86_msr_write(CPUX86State *env, uc_x86_msr *msr)
 {
-    uint64_t ecx = env->regs[R_ECX];
-    uint64_t eax = env->regs[R_EAX];
-    uint64_t edx = env->regs[R_EDX];
-
-    env->regs[R_ECX] = msr->rid;
-    env->regs[R_EAX] = (unsigned int)msr->value;
-    env->regs[R_EDX] = (unsigned int)(msr->value >> 32);
-    helper_wrmsr(env);
-
-    env->regs[R_ECX] = ecx;
-    env->regs[R_EAX] = eax;
-    env->regs[R_EDX] = edx;
-
-    /* The implementation doesn't throw exception or return an error if there is
-     * one, so we will return 0.  */
-    return 0;
+    return x86_api_msr_write(env, msr->rid, msr->value);
 }
 
 static bool x86_tilecfg_is_init_state(const uint8_t tilecfg[64])
@@ -653,7 +646,9 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            x86_msr_read(env, (uc_x86_msr *)value);
+            if (!x86_msr_read(env, (uc_x86_msr *)value)) {
+                return UC_ERR_ARG;
+            }
             break;
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
@@ -765,7 +760,9 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            x86_msr_read(env, (uc_x86_msr *)value);
+            if (!x86_msr_read(env, (uc_x86_msr *)value)) {
+                return UC_ERR_ARG;
+            }
             break;
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
@@ -1196,7 +1193,9 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            x86_msr_write(env, (uc_x86_msr *)value);
+            if (!x86_msr_write(env, (uc_x86_msr *)value)) {
+                return UC_ERR_ARG;
+            }
             break;
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
@@ -1351,7 +1350,9 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_MSR:
             CHECK_REG_TYPE(uc_x86_msr);
-            x86_msr_write(env, (uc_x86_msr *)value);
+            if (!x86_msr_write(env, (uc_x86_msr *)value)) {
+                return UC_ERR_ARG;
+            }
             break;
         case UC_X86_REG_MXCSR:
             CHECK_REG_TYPE(uint32_t);
@@ -1424,17 +1425,18 @@ x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
     switch (regid) {
     case UC_X86_REG_FLAGS:
         CHECK_REG_TYPE(uint16_t);
-        cpu_load_eflags(env, lduw_he_p(value), -1);
+        /* the low half, as POPF with a 16-bit operand */
+        cpu_load_eflags(env, lduw_he_p(value) & X86_EFLAGS_DEFINED, 0xffff);
         return ret;
     case UC_X86_REG_EFLAGS:
         CHECK_REG_TYPE(uint32_t);
-        cpu_load_eflags(env, ldl_he_p(value), -1);
+        cpu_load_eflags(env, ldl_he_p(value) & X86_EFLAGS_DEFINED, -1);
         return ret;
 #ifdef TARGET_X86_64
     case UC_X86_REG_RFLAGS:
         if (mode == UC_MODE_64) {
             CHECK_REG_TYPE(uint64_t);
-            cpu_load_eflags(env, ldq_he_p(value), -1);
+            cpu_load_eflags(env, ldq_he_p(value) & X86_EFLAGS_DEFINED, -1);
             return ret;
         }
         break;

@@ -24,7 +24,8 @@
    the store conditionals require their record bit; an FPR write clears
    doubleword 1 of its VSR; DS-form extended opcode 3, maddld's even
    neighbour and the record form of addex are not decoded; vmsumudm, the
-   BCD assists and the reserved no-op hash forms are. */
+   BCD assists and the reserved no-op hash forms are; the priority hints
+   do not end a run. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -1724,22 +1725,6 @@ GEN_LOGICAL2(nand, tcg_gen_nand_tl, 0x0E, PPC_INTEGER);
 GEN_LOGICAL2(nor, tcg_gen_nor_tl, 0x03, PPC_INTEGER);
 
 #if defined(TARGET_PPC64)
-static void gen_pause(DisasContext *ctx)
-{
-    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
-    TCGv_i32 t0 = tcg_const_i32(tcg_ctx, 0);
-#ifdef _MSC_VER
-    tcg_gen_st_i32(tcg_ctx, t0, tcg_ctx->cpu_env,
-                   0 - offsetof(PowerPCCPU, env) + offsetof(CPUState, halted));
-#else
-    tcg_gen_st_i32(tcg_ctx, t0, tcg_ctx->cpu_env,
-                   -offsetof(PowerPCCPU, env) + offsetof(CPUState, halted));
-#endif
-    tcg_temp_free_i32(tcg_ctx, t0);
-
-    /* Stop translation, this gives other CPUs a chance to run */
-    gen_exception_nip(ctx, EXCP_HLT, ctx->base.pc_next);
-}
 #endif /* defined(TARGET_PPC64) */
 
 /* or & or. */
@@ -1816,12 +1801,10 @@ static void gen_or(DisasContext *ctx)
             tcg_temp_free(tcg_ctx, t0);
         }
         /*
-         * Pause out of TCG otherwise spin loops with smt_low eat too
-         * much CPU and the kernel hangs.  This applies to all
-         * encodings other than no-op, e.g., miso(rs=26), yield(27),
-         * mdoio(29), mdoom(30), and all currently undefined.
+         * QEMU pauses out of TCG here, so that a spinning vCPU lets the
+         * others run. Unicorn has one CPU, and the pause, a halt, ended
+         * the run: these hints, and the yield (rs=27) among them, go on.
          */
-        gen_pause(ctx);
 #endif
     }
 }

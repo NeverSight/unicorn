@@ -2,7 +2,7 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-23: the FPU registers, FPSR
-   with the accrued exceptions. */
+   with the accrued exceptions, CACR on ColdFire. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -208,6 +208,9 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
                 env->cacr = val & 0x80008000;
             } else if (m68k_feature(env, M68K_FEATURE_M68060)) {
                 env->cacr = val & 0xf8e0e000;
+            } else if (m68k_feature(env, M68K_FEATURE_CF_ISA_A)) {
+                /* as MOVEC on ColdFire, where it was ignored */
+                env->cacr = val;
             }
             m68k_switch_sp(env);
             break;

@@ -2,7 +2,9 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-22: coprocessor registers the
- * register API cannot access. */
+ * register API cannot access.
+ * Modified by NeverD contributors, 2026-12-23: YIELD and WFE do not stop a
+ * run; a run's exit keeps the Thumb state. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -21,9 +23,16 @@ ARMCPU *cpu_arm_init(struct uc_struct *uc);
 
 static void arm_set_pc(struct uc_struct *uc, uint64_t address)
 {
-    ((CPUARMState *)uc->cpu->env_ptr)->pc = address;
-    ((CPUARMState *)uc->cpu->env_ptr)->regs[15] = address & ~1;
-    ((CPUARMState *)uc->cpu->env_ptr)->thumb = address & 1;
+    CPUARMState *env = uc->cpu->env_ptr;
+
+    /* A run's exit at the start of a block sets the PC with the block's
+     * address, which has no Thumb bit: the block runs in the current state,
+     * which stays. Only a set bit 0 selects Thumb. */
+    env->pc = address;
+    env->regs[15] = address & ~1;
+    if (address & 1) {
+        env->thumb = 1;
+    }
 }
 
 static uint64_t arm_get_pc(struct uc_struct *uc)
@@ -608,9 +617,10 @@ static bool arm_stop_interrupt(struct uc_struct *uc, int intno)
 {
     switch (intno) {
     default:
+        /* EXCP_YIELD among them: YIELD leaves the CPU loop, which resumes
+           after it, as on AArch64 */
         return false;
     case EXCP_UDEF:
-    case EXCP_YIELD:
         return true;
     case EXCP_INVSTATE:
         uc->invalid_error = UC_ERR_EXCEPTION;

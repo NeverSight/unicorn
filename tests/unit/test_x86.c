@@ -1,4 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-19: callback, MMU step and reset coverage. */
+/* Modified by NeverD contributors, 2026-12-23: 16-bit exits with a high CS;
+   MSR register access for unknown MSRs; flag register writes. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -11909,6 +11911,129 @@ static void test_x86_16_incorrect_ip(void)
     OK(uc_close(uc));
 }
 
+/* A run whose exit address starts a block that an earlier run translated
+ * leaves through the block's entry check, which sets EIP from the linear
+ * address. With a CS selector from 0x8000 up, EIP came out 64 KiB too
+ * high, which IP, its low half, does not show. */
+static void test_x86_16_exit_high_cs(void)
+{
+    static const uint16_t selectors[] = {0x1000, 0x8000, 0xf000};
+    static const uint8_t code[] = {0xeb, 0x00, /* jmp $+2 */
+                                   0x40,       /* inc ax */
+                                   0xf4};      /* hlt */
+
+    for (size_t i = 0; i < sizeof(selectors) / sizeof(selectors[0]); i++) {
+        uc_engine *uc;
+        uint16_t cs = selectors[i], ax = 0;
+        uint32_t eip = 0;
+        uint64_t start = ((uint64_t)cs << 4) + 0x100;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, (uint64_t)cs << 4, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, start, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_CS, &cs));
+        OK(uc_emu_start(uc, start, start + sizeof(code), 0, 0));
+        OK(uc_reg_write(uc, UC_X86_REG_AX, &ax));
+        OK(uc_emu_start(uc, start, start + 2, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+        OK(uc_reg_read(uc, UC_X86_REG_AX, &ax));
+        TEST_CHECK(eip == 0x102 && ax == 0);
+        TEST_MSG("cs %04x: eip %x ax %u", cs, eip, ax);
+        OK(uc_emu_start(uc, ((uint64_t)cs << 4) + eip, start + 3, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_AX, &ax));
+        TEST_CHECK(ax == 1);
+        TEST_MSG("cs %04x: resumed ax %u", cs, ax);
+        OK(uc_close(uc));
+    }
+}
+
+static int test_x86_msr_api_hook_calls;
+
+static int test_x86_msr_api_hook(uc_engine *uc, void *user_data)
+{
+    test_x86_msr_api_hook_calls++;
+    return 0;
+}
+
+static void test_x86_msr_api_interrupt(uc_engine *uc, uint32_t intno,
+                                       void *user_data)
+{
+    *(uint32_t *)user_data = intno;
+    OK(uc_emu_stop(uc));
+}
+
+/* RDMSR and WRMSR raise #GP for an MSR they do not know. The register API
+ * called them outside a run, where the raise jumped through no saved
+ * context and crashed; it also ran their instruction hooks. */
+static void test_x86_msr_api_unknown(void)
+{
+    static const uint8_t code[] = {0x0f, 0x32}; /* rdmsr */
+    uc_engine *uc;
+    uc_hook rd, wr, intr;
+    uc_x86_msr unknown = {.rid = 0x12345678, .value = 1};
+    uc_x86_msr fs = {.rid = 0xc0000100, .value = 0x7fff12345000};
+    uint64_t rcx = unknown.rid, rax = 0;
+    uint32_t intno = 0;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_64, (const char *)code,
+                    sizeof(code));
+    OK(uc_hook_add(uc, &rd, UC_HOOK_INSN, test_x86_msr_api_hook, NULL, 1, 0,
+                   UC_X86_INS_RDMSR));
+    OK(uc_hook_add(uc, &wr, UC_HOOK_INSN, test_x86_msr_api_hook, NULL, 1, 0,
+                   UC_X86_INS_WRMSR));
+    test_x86_msr_api_hook_calls = 0;
+    uc_assert_err(UC_ERR_ARG, uc_reg_write(uc, UC_X86_REG_MSR, &unknown));
+    uc_assert_err(UC_ERR_ARG, uc_reg_read(uc, UC_X86_REG_MSR, &unknown));
+    OK(uc_reg_write(uc, UC_X86_REG_MSR, &fs));
+    fs.value = 0;
+    OK(uc_reg_read(uc, UC_X86_REG_MSR, &fs));
+    TEST_CHECK(fs.value == 0x7fff12345000);
+    TEST_CHECK(test_x86_msr_api_hook_calls == 0);
+    TEST_MSG("hook calls %d", test_x86_msr_api_hook_calls);
+    OK(uc_hook_del(uc, rd));
+    OK(uc_hook_del(uc, wr));
+
+    /* the instruction still faults */
+    OK(uc_hook_add(uc, &intr, UC_HOOK_INTR, test_x86_msr_api_interrupt,
+                   &intno, 1, 0));
+    OK(uc_reg_write(uc, UC_X86_REG_RCX, &rcx));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
+    TEST_CHECK(intno == 13);
+    TEST_MSG("interrupt %u", intno);
+    OK(uc_close(uc));
+}
+
+/* Flag writes kept bits no processor has, which then read back and a PUSHF
+ * stored, and a FLAGS write cleared the high half of EFLAGS. */
+static void test_x86_flags_writes(void)
+{
+    uc_engine *uc;
+    uint32_t eflags = 0xffffffff;
+    uint16_t flags = 0x0001;
+    uint64_t rflags = ~(uint64_t)0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+    TEST_CHECK(eflags == 0x003f7fd7);
+    TEST_MSG("eflags %08x", eflags);
+    eflags = 0x00200202; /* ID, IF */
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags));
+    OK(uc_reg_write(uc, UC_X86_REG_FLAGS, &flags));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+    TEST_CHECK(eflags == 0x00200003);
+    TEST_MSG("after FLAGS: eflags %08x", eflags);
+    OK(uc_close(uc));
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_reg_write(uc, UC_X86_REG_RFLAGS, &rflags));
+    OK(uc_reg_read(uc, UC_X86_REG_RFLAGS, &rflags));
+    TEST_CHECK(rflags == 0x3f7fd7);
+    TEST_MSG("rflags %llx", (unsigned long long)rflags);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -19521,6 +19646,9 @@ TEST_LIST = {
 #endif
     {"test_x86_lazy_mapping", test_x86_lazy_mapping},
     {"test_x86_16_incorrect_ip", test_x86_16_incorrect_ip},
+    {"test_x86_16_exit_high_cs", test_x86_16_exit_high_cs},
+    {"test_x86_msr_api_unknown", test_x86_msr_api_unknown},
+    {"test_x86_flags_writes", test_x86_flags_writes},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
