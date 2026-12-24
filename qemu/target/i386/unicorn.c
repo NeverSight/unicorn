@@ -6,6 +6,9 @@
    writes to a context keep to its state. */
 /* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 /* Modified by NeverD contributors, 2026-12-24: CR8 is the task priority MOV CR8 keeps. */
+/* Modified by NeverD contributors, 2026-12-24: a 32-bit or 64-bit engine starts with flat segments. */
+/* Modified by NeverD contributors, 2026-12-24: a segment register write reports a guest fault. */
+/* Modified by NeverD contributors, 2026-12-24: a context restore keeps the breakpoints of the debug registers in step. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -96,6 +99,28 @@ static void x86_release(void *ctx)
     }
 
     free(xcc->model);
+}
+
+/* The segments a 32-bit or 64-bit engine starts with: flat ones, with the
+ * attributes its hidden flags already claim. The load of any one segment
+ * register works those flags out again from all of them, so with empty
+ * ones the first such load, a write of FS for a thread block for one,
+ * turned the stack into a 16-bit one. code is the size attribute of the
+ * code segment: D for 32-bit code, L for 64-bit code. */
+static void flat_segments(CPUX86State *env, uint32_t code)
+{
+    const uint32_t data = DESC_G_MASK | DESC_B_MASK | DESC_P_MASK |
+                          DESC_S_MASK | DESC_W_MASK | DESC_A_MASK;
+    int seg;
+
+    for (seg = 0; seg < 6; seg++) {
+        env->segs[seg].selector = 0;
+        env->segs[seg].base = 0;
+        env->segs[seg].limit = 0xffffffff;
+        env->segs[seg].flags = data;
+    }
+    env->segs[R_CS].flags = DESC_G_MASK | code | DESC_P_MASK | DESC_S_MASK |
+                            DESC_CS_MASK | DESC_R_MASK | DESC_A_MASK;
 }
 
 static void reg_reset(struct uc_struct *uc)
@@ -194,12 +219,14 @@ static void reg_reset(struct uc_struct *uc)
         break;
     case UC_MODE_32:
         env->hflags |= HF_CS32_MASK | HF_SS32_MASK | HF_OSFXSR_MASK;
+        flat_segments(env, DESC_B_MASK);
         break;
     case UC_MODE_64:
         env->hflags |= HF_CS32_MASK | HF_SS32_MASK | HF_CS64_MASK |
                        HF_LMA_MASK | HF_OSFXSR_MASK;
         env->hflags &= ~(HF_ADDSEG_MASK);
         env->efer |= MSR_EFER_LMA | MSR_EFER_LME; // extended mode activated
+        flat_segments(env, DESC_L_MASK);
 
         /* If we are operating in 64bit mode then add the Long Mode flag
          * to the CPUID feature flag
@@ -932,6 +959,82 @@ uc_err x86_read_reg(struct uc_struct *uc, unsigned regid, void *value)
     return x86_read_value(uc->cpu->env_ptr, uc->mode, regid, value, NULL);
 }
 
+/* A segment register write in protected mode reads the descriptor from
+ * guest memory and marks it accessed there. Either can fault through the
+ * guest's page tables, and a guest fault unwinds to the run that raised it.
+ * Outside a run there is none to unwind to, and inside a hook the run on the
+ * stack is not this write's to unwind. The load therefore gets a jump buffer
+ * of its own; a fault is reported by the write and leaves no exception, and
+ * no fault address, in the guest. Nor does it leave the engine's note of an
+ * access to unmapped memory, which would stop the run around a hook that
+ * made the write. QEMU_NOINLINE keeps the cost of sigsetjmp out of the
+ * callers. */
+static QEMU_NOINLINE uc_err x86_load_seg_guarded(CPUX86State *env, int seg,
+                                                 uint16_t selector)
+{
+    struct uc_struct *uc = env->uc;
+    CPUState *cs = env_cpu(env);
+    const target_ulong cr2 = env->cr[2];
+    const target_ulong next_eip = env->exception_next_eip;
+    const int32_t exception_index = cs->exception_index;
+    const int error_code = env->error_code;
+    const int is_int = env->exception_is_int;
+    const int old_exception = env->old_exception;
+    const int can_do_io = cs->can_do_io;
+    const uint64_t invalid_addr = uc->invalid_addr;
+    const int invalid_error = uc->invalid_error;
+    const bool exit_request = cs->exit_request;
+    const sig_atomic_t tcg_exit_req = cs->tcg_exit_req;
+    const uint16_t icount_high = cs->icount_decr_ptr->u16.high;
+    volatile uc_err ret;
+
+    if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
+        return UC_ERR_RESOURCE;
+    }
+    uc->nested_level++;
+    if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) == 0) {
+        ret = uc_check_cpu_x86_load_seg(env, seg, selector);
+        if (ret == UC_ERR_OK) {
+            cpu_x86_load_seg(env, seg, selector);
+        }
+    } else {
+        ret = UC_ERR_EXCEPTION;
+        env->cr[2] = cr2;
+        env->exception_next_eip = next_eip;
+        cs->exception_index = exception_index;
+        env->error_code = error_code;
+        env->exception_is_int = is_int;
+        env->old_exception = old_exception;
+        cs->can_do_io = can_do_io;
+        uc->invalid_addr = invalid_addr;
+        uc->invalid_error = invalid_error;
+        cs->exit_request = exit_request;
+        cs->tcg_exit_req = tcg_exit_req;
+        cs->icount_decr_ptr->u16.high = icount_high;
+    }
+    uc->nested_level--;
+    return ret;
+}
+
+/* The load of a segment register for the register API. Real mode and
+ * virtual-8086 mode read no descriptor, and neither does a null selector:
+ * those go without the guard. */
+static inline uc_err x86_load_seg_from_api(CPUX86State *env, int seg,
+                                           uint16_t selector)
+{
+    uc_err ret;
+
+    if ((env->cr[0] & CR0_PE_MASK) && !(env->eflags & VM_MASK) &&
+        (selector & 0xfffc)) {
+        return x86_load_seg_guarded(env, seg, selector);
+    }
+    ret = uc_check_cpu_x86_load_seg(env, seg, selector);
+    if (ret == UC_ERR_OK) {
+        cpu_x86_load_seg(env, seg, selector);
+    }
+    return ret;
+}
+
 static QEMU_NOINLINE uc_err
 x86_write_special(CPUX86State *env, int mode, unsigned regid,
                   const void *value, size_t *size, int *setpc)
@@ -1122,7 +1225,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_DR6:
         case UC_X86_REG_DR7:
             CHECK_REG_TYPE(uint32_t);
-            env->dr[regid - UC_X86_REG_DR0] = *(uint32_t *)value;
+            cpu_x86_write_dr(env, regid - UC_X86_REG_DR0, *(uint32_t *)value);
             break;
         case UC_X86_REG_EIP:
             CHECK_REG_TYPE(uint32_t);
@@ -1136,51 +1239,45 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_CS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_CS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_CS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_CS, *(uint16_t *)value);
             break;
         case UC_X86_REG_DS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_DS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_DS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_DS, *(uint16_t *)value);
             break;
         case UC_X86_REG_SS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_SS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_SS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_SS, *(uint16_t *)value);
             break;
         case UC_X86_REG_ES:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_ES, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_ES, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_ES, *(uint16_t *)value);
             break;
         case UC_X86_REG_FS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_FS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_FS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_FS, *(uint16_t *)value);
             break;
         case UC_X86_REG_GS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_GS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_GS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_GS, *(uint16_t *)value);
             break;
         case UC_X86_REG_IDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
@@ -1296,7 +1393,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         case UC_X86_REG_DR6:
         case UC_X86_REG_DR7:
             CHECK_REG_TYPE(uint64_t);
-            env->dr[regid - UC_X86_REG_DR0] = *(uint64_t *)value;
+            cpu_x86_write_dr(env, regid - UC_X86_REG_DR0, *(uint64_t *)value);
             break;
         case UC_X86_REG_RIP:
             CHECK_REG_TYPE(uint64_t);
@@ -1331,19 +1428,17 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_FS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_FS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_FS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_FS, *(uint16_t *)value);
             break;
         case UC_X86_REG_GS:
             CHECK_REG_TYPE(uint16_t);
-            ret = uc_check_cpu_x86_load_seg(env, R_GS, *(uint16_t *)value);
+            ret = x86_load_seg_from_api(env, R_GS, *(uint16_t *)value);
             if (ret) {
                 return ret;
             }
-            cpu_x86_load_seg(env, R_GS, *(uint16_t *)value);
             break;
         case UC_X86_REG_IDTR:
             CHECK_REG_TYPE(uc_x86_mmr);
@@ -1529,6 +1624,24 @@ static uc_err x86_context_write(CPUX86State *env, int mode, unsigned int regid,
     case UC_X86_REG_XCR0:
         CHECK_REG_TYPE(uint64_t);
         env->xcr0 = ldq_he_p(value);
+        return ret;
+    case UC_X86_REG_DR0:
+    case UC_X86_REG_DR1:
+    case UC_X86_REG_DR2:
+    case UC_X86_REG_DR3:
+    case UC_X86_REG_DR4:
+    case UC_X86_REG_DR5:
+    case UC_X86_REG_DR6:
+    case UC_X86_REG_DR7:
+        /* stored: a context has no breakpoints, and the restore arms what
+         * DR7 enables */
+        if (mode == UC_MODE_64) {
+            CHECK_REG_TYPE(uint64_t);
+            env->dr[regid - UC_X86_REG_DR0] = ldq_he_p(value);
+        } else {
+            CHECK_REG_TYPE(uint32_t);
+            env->dr[regid - UC_X86_REG_DR0] = ldl_he_p(value);
+        }
         return ret;
     case UC_X86_REG_CS:
         seg = R_CS;
@@ -1740,7 +1853,9 @@ static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
 {
     CPUX86State *env = uc->cpu->env_ptr;
     const CPUX86State *saved = (const CPUX86State *)context->data;
+    bool was_armed = false, carries = false;
     bool flush;
+    int i;
 
     if (context->arch != uc->arch ||
         context->context_size != uc->cpu_context_size) {
@@ -1753,7 +1868,20 @@ static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
             ((env->hflags2 ^ saved->hflags2) & HF2_NPT_MASK) ||
             env->nested_cr3 != saved->nested_cr3 ||
             env->nested_pg_mode != saved->nested_pg_mode;
+    /* The breakpoints of the debug registers belong to this engine, not
+     * to the context: take down what is armed, and arm what the state
+     * that goes in enables. Almost always there is neither. */
+    for (i = 0; i < 4; i++) {
+        was_armed |= env->cpu_breakpoint[i] != NULL;
+        carries |= saved->cpu_breakpoint[i] != NULL;
+    }
+    if (unlikely(was_armed)) {
+        cpu_x86_drop_breakpoints(env);
+    }
     memcpy(env, saved, context->context_size);
+    if (unlikely(carries || (env->dr[7] & 0xff))) {
+        cpu_x86_arm_breakpoints(env);
+    }
     if (flush) {
         uc->tcg_flush_tlb(uc);
     }

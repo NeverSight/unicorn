@@ -8,7 +8,8 @@
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
    levels and the task register in protected mode; CR0.ET in real mode; far
    transfers, returns, SYSRET, SYSEXIT, segment bases, CR8, PUSHF and system
-   descriptors in long mode; the lookup of an exit address between runs. */
+   descriptors in long mode; the lookup of an exit address between runs; the
+   segments a new engine starts with. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13788,6 +13789,656 @@ static void test_x86_64_exit_invalidation_is_quiet(void)
     OK(uc_close(uc));
 }
 
+/* SYSRET with a 32-bit operand size leaves 64-bit code for 32-bit code, and
+ * hands it a 32-bit stack pointer as a far transfer does. It kept the
+ * upper half of RSP. */
+static void test_x86_64_sysret_stack_pointer(void)
+{
+    /* mov ecx, 0x300040; mov r11d, 2; sysret */
+    static const char code[] =
+        "\xb9\x40\x00\x30\x00\x41\xbb\x02\x00\x00\x00\x0f\x07";
+    uc_engine *uc;
+    uint64_t rsp = 0x100200800ull;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    OK(uc_mem_map(uc, 0x100200000ull, 0x1000, UC_PROT_ALL));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+    vector = test_x86_long_run(uc, 0x300040);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x1b && rsp == 0x200800);
+    TEST_MSG("vector %d cs %04x rsp %llx", vector, cs, (unsigned long long)rsp);
+    OK(uc_close(uc));
+}
+
+/* A return to an outer privilege level empties the data segment registers
+ * the new level may not hold. A null selector with privilege bits, 0003,
+ * is among them in every register: a processor leaves 0000. The engine
+ * left FS and GS as they were. */
+static void test_x86_64_outer_return_null_selectors(void)
+{
+    /* mov ax, 3; mov fs, ax; mov gs, ax; mov es, ax; mov ds, ax;
+     * push 0x23; push 0x200800; pushfq; push 0x2b; push 0x300040; iretq */
+    static const char code[] =
+        "\x66\xb8\x03\x00\x8e\xe0\x8e\xe8\x8e\xc0\x8e\xd8"
+        "\x6a\x23\x68\x00\x08\x20\x00\x9c\x6a\x2b\x68\x40\x00\x30\x00\x48\xcf";
+    static const int regs[4] = {UC_X86_REG_ES, UC_X86_REG_DS, UC_X86_REG_FS,
+                                UC_X86_REG_GS};
+    uc_engine *uc;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    vector = test_x86_long_run(uc, 0x300040);
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x2b);
+    TEST_MSG("vector %d cs %04x", vector, cs);
+    for (int i = 0; i < 4; i++) {
+        uint16_t selector = 0xffff;
+
+        OK(uc_reg_read(uc, regs[i], &selector));
+        TEST_CHECK(selector == 0);
+        TEST_MSG("register %d: %04x", i, selector);
+    }
+    OK(uc_close(uc));
+}
+
+static void test_x86_step_trap_hook(uc_engine *uc, uint32_t intno, void *data)
+{
+    int *vector = data;
+
+    *vector = (int)intno;
+    OK(uc_emu_stop(uc));
+}
+
+/* MOV SS and POP SS hold the single-step trap back until the instruction
+ * after them has run. Of several such loads in a row only the first does:
+ * a processor traps after the second. The engine went on past each one. */
+static void test_x86_ss_loads_and_single_step(void)
+{
+    /* mov dx, ss; push ss; pushf; pop ax; or ax, 0x100; push ax; popf;
+     * then the loads, then inc bx; inc bx; inc bx */
+    static const char set_tf[] = "\x8c\xd2\x16\x9c\x58\x0d\x00\x01\x50\x9d";
+    static const struct {
+        const char *loads;
+        size_t size;
+        uint16_t bx; /* how many of the INCs run before the trap */
+    } cases[] = {
+        {"\x8e\xd2", 2, 1},                 /* mov ss, dx */
+        {"\x17", 1, 1},                     /* pop ss */
+        {"\x8e\xd2\x8e\xd2", 4, 0},         /* twice */
+        {"\x8e\xd2\x17", 3, 0},             /* mov ss, then pop ss */
+        {"\x17\x8e\xd2", 3, 0},             /* pop ss, then mov ss */
+        {"\x8e\xd2\x8e\xd2\x8e\xd2", 6, 0}, /* three: the trap follows the second */
+    };
+    uc_engine *uc;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char code[32];
+        size_t size = sizeof(set_tf) - 1;
+        uint16_t sp = 0x800, bx = 0, ip = 0;
+        uint16_t expected;
+        int vector = -1;
+        uc_hook hook;
+
+        memcpy(code, set_tf, size);
+        memcpy(code + size, cases[i].loads, cases[i].size);
+        size += cases[i].size;
+        /* three loads: the trap comes after the second of them */
+        expected = (uint16_t)(0x1000 + size - (cases[i].size == 6 ? 2 : 0) +
+                              cases[i].bx);
+        memcpy(code + size, "\x43\x43\x43", 3);
+        size += 3;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, 0, 0x2000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, size));
+        OK(uc_reg_write(uc, UC_X86_REG_SP, &sp));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_step_trap_hook,
+                       &vector, 1, 0));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + size, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_BX, &bx));
+        OK(uc_reg_read(uc, UC_X86_REG_IP, &ip));
+        TEST_CHECK(vector == 1 && bx == cases[i].bx && ip == expected);
+        TEST_MSG("case %d: vector %d bx %u ip %04x, expected ip %04x",
+                 (int)i, vector, bx, ip, expected);
+        OK(uc_close(uc));
+    }
+}
+
+typedef struct {
+    int count;
+    uint16_t ip[8];
+} test_x86_step_trace;
+
+static void test_x86_step_trace_hook(uc_engine *uc, uint32_t intno, void *data)
+{
+    test_x86_step_trace *trace = data;
+    uint16_t ip = 0;
+
+    OK(uc_reg_read(uc, UC_X86_REG_IP, &ip));
+    if (intno == 1 && trace->count < 8) {
+        trace->ip[trace->count] = ip;
+    }
+    trace->count++;
+}
+
+/* Single steps that go on after each trap. STI does not hold the trap back,
+ * and the MOV SS behind it is the first load of SS, not the second: the trap
+ * after it waits for one more instruction. */
+static void test_x86_sti_then_ss_load_single_step(void)
+{
+    /* 1000 mov dx, ss; 1002 pushf; 1003 pop ax; 1004 or ax, 0x100; 1007 push
+     * ax; 1008 popf; 1009 sti; 100a mov ss, dx; 100c inc bx; 100d inc bx */
+    static const char code[] =
+        "\x8c\xd2\x9c\x58\x0d\x00\x01\x50\x9d\xfb\x8e\xd2\x43\x43";
+    static const uint16_t expected[3] = {0x100a, 0x100d, 0x100e};
+    test_x86_step_trace trace = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    uint16_t sp = 0x800;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+    OK(uc_mem_map(uc, 0, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_SP, &sp));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_step_trace_hook, &trace,
+                   1, 0));
+    OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+    TEST_CHECK(trace.count == 3);
+    TEST_MSG("traps: %d", trace.count);
+    for (int i = 0; i < 3 && i < trace.count; i++) {
+        TEST_CHECK(trace.ip[i] == expected[i]);
+        TEST_MSG("trap %d at %04x, expected %04x", i, trace.ip[i],
+                 expected[i]);
+    }
+    OK(uc_close(uc));
+}
+
+/* Page tables for the engine of test_x86_long_open: the descriptor table
+ * for the supervisor, the code page at 0x300000 for everyone, the stack
+ * page at 0x200000 with the flags given, and nothing at 0x201000. */
+static void test_x86_long_paging(uc_engine *uc, uint64_t stack_flags,
+                                 uint64_t cr4_extra)
+{
+    static const uint64_t upper = 0x27; /* present, writable, user, accessed */
+    uint64_t entry;
+    uint64_t cr0 = 0x80010033, cr3 = 0x10000, cr4 = 0x20 | cr4_extra;
+
+    OK(uc_mem_map(uc, 0x10000, 0x5000, UC_PROT_ALL));
+    entry = 0x11000 | upper;
+    OK(uc_mem_write(uc, 0x10000, &entry, 8));
+    entry = 0x12000 | upper;
+    OK(uc_mem_write(uc, 0x11000, &entry, 8));
+    entry = 0x13000 | upper;
+    OK(uc_mem_write(uc, 0x12000, &entry, 8));
+    entry = 0x14000 | upper;
+    OK(uc_mem_write(uc, 0x12008, &entry, 8));
+    entry = 0x1000 | 0x63;
+    OK(uc_mem_write(uc, 0x13000 + 8 * 1, &entry, 8));
+    entry = 0x2000 | 0x63;
+    OK(uc_mem_write(uc, 0x13000 + 8 * 2, &entry, 8));
+    entry = 0x200000 | stack_flags;
+    OK(uc_mem_write(uc, 0x14000, &entry, 8));
+    entry = 0x300000 | 0x67;
+    OK(uc_mem_write(uc, 0x14000 + 8 * 0x100, &entry, 8));
+    OK(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+    OK(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
+    OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+}
+
+/* A far return, an IRET or a far call that stays in ring 3 uses its stack
+ * as the user code it is. The engine made these accesses as the supervisor:
+ * ring 3 read a frame out of a supervisor page and pushed one into it. */
+static void test_x86_64_ring3_far_transfer_stack(void)
+{
+    /* push 0x23; push 0x200900; pushfq; push 0x2b; push 0x300020; iretq;
+     * then, in ring 3 at 0x300020, the instruction under test */
+    static const char enter[] =
+        "\x6a\x23\x68\x00\x09\x20\x00\x9c\x6a\x2b\x68\x20\x00\x30\x00\x48\xcf";
+    static const struct {
+        const char *code;
+        size_t size;
+    } cases[3] = {
+        {"\x48\xcb", 2}, /* retfq */
+        {"\x48\xcf", 2}, /* iretq */
+        /* mov rbx, 0x300060; call far [rbx] */
+        {"\x48\xbb\x60\x00\x30\x00\x00\x00\x00\x00\x48\xff\x1b", 13},
+    };
+    static const uint64_t frame[5] = {0x300040, 0x2b, 0x2, 0x200a00, 0x23};
+    static const uint8_t pointer[10] = {0x40, 0, 0x30, 0, 0, 0, 0, 0, 0x2b, 0};
+
+    for (int i = 0; i < 3; i++) {
+        uint64_t rip = 0, rsp = 0;
+        uc_engine *uc;
+        int vector;
+
+        test_x86_long_open(&uc, enter, sizeof(enter) - 1);
+        OK(uc_mem_write(uc, 0x300020, cases[i].code, cases[i].size));
+        OK(uc_mem_write(uc, 0x300060, pointer, sizeof(pointer)));
+        OK(uc_mem_write(uc, 0x200900, frame, sizeof(frame)));
+        test_x86_long_paging(uc, 0x63, 0); /* the stack page: supervisor */
+        vector = test_x86_long_run(uc, 0x300040);
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+        TEST_CHECK(vector == 14 && rsp == 0x200900 &&
+                   rip == (i == 2 ? 0x30002a : 0x300020));
+        TEST_MSG("case %d: vector %d rip %llx rsp %llx", i, vector,
+                 (unsigned long long)rip, (unsigned long long)rsp);
+        OK(uc_close(uc));
+    }
+}
+
+/* A far return reads its frame from the top down: an IRET the flags, then
+ * CS, then the instruction pointer, and after those SS, then the stack
+ * pointer. The address a page fault names follows from that. The engine
+ * read upwards from the stack pointer. */
+static void test_x86_64_far_return_frame_order(void)
+{
+    static const struct {
+        const char *code; /* mov rsp, imm64; the return */
+        uint64_t fault;
+    } cases[4] = {
+        /* retfq, the frame in a page that is not there: CS first */
+        {"\x48\xbc\x00\x11\x20\x00\x00\x00\x00\x00\x48\xcb", 0x201108},
+        /* iretq there: the flags first */
+        {"\x48\xbc\x00\x11\x20\x00\x00\x00\x00\x00\x48\xcf", 0x201110},
+        /* iretq, the instruction pointer alone in the page that is there */
+        {"\x48\xbc\xf8\x0f\x20\x00\x00\x00\x00\x00\x48\xcf", 0x201008},
+        /* iretq, the stack pointer and SS in the page that is not: SS */
+        {"\x48\xbc\xe8\x0f\x20\x00\x00\x00\x00\x00\x48\xcf", 0x201008},
+    };
+    static const uint64_t frame[3] = {0x300040, 0x08, 0x2};
+
+    for (int i = 0; i < 4; i++) {
+        uint64_t cr2 = 0;
+        uc_engine *uc;
+        int vector;
+
+        test_x86_long_open(&uc, cases[i].code, 12);
+        OK(uc_mem_write(uc, 0x200fe8, frame, sizeof(frame)));
+        OK(uc_mem_write(uc, 0x200ff8, frame, 8));
+        test_x86_long_paging(uc, 0x63, 0);
+        vector = test_x86_long_run(uc, 0x300040);
+        OK(uc_reg_read(uc, UC_X86_REG_CR2, &cr2));
+        TEST_CHECK(vector == 14 && cr2 == cases[i].fault);
+        TEST_MSG("case %d: vector %d cr2 %llx", i, vector,
+                 (unsigned long long)cr2);
+        OK(uc_close(uc));
+    }
+}
+
+/* With SMAP, an IRET in supervisor code reads SS and the stack pointer
+ * under the AC flag of the image it has just read, not the one it started
+ * with: an image that clears AC is not let into a user page for them. */
+static void test_x86_64_iret_stack_reads_new_ac(void)
+{
+    /* stac; mov rsp, 0x200900; iretq */
+    static const char code[] =
+        "\x0f\x01\xcb\x48\xbc\x00\x09\x20\x00\x00\x00\x00\x00\x48\xcf";
+
+    for (int ac = 0; ac < 2; ac++) {
+        const uint64_t frame[5] = {0x300040, 0x08, ac ? 0x40002 : 0x2,
+                                   0x200a00, 0x10};
+        uint64_t cr2 = 0, rsp = 0;
+        uc_engine *uc;
+        int vector;
+
+        test_x86_long_open(&uc, code, sizeof(code) - 1);
+        OK(uc_mem_write(uc, 0x200900, frame, sizeof(frame)));
+        /* the stack page: a user page; SMAP on */
+        test_x86_long_paging(uc, 0x67, 1 << 21);
+        vector = test_x86_long_run(uc, 0x300040);
+        OK(uc_reg_read(uc, UC_X86_REG_CR2, &cr2));
+        OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+        if (ac) {
+            TEST_CHECK(vector == -1 && rsp == 0x200a00);
+        } else {
+            TEST_CHECK(vector == 14 && cr2 == 0x200920 && rsp == 0x200900);
+        }
+        TEST_MSG("image AC %d: vector %d cr2 %llx rsp %llx", ac, vector,
+                 (unsigned long long)cr2, (unsigned long long)rsp);
+        OK(uc_close(uc));
+    }
+}
+
+/* A near CALL to an address outside the canonical form raises #GP and
+ * writes nothing. A processor finds out first whether it could push: a
+ * stack slot that cannot be written raises its page fault, and a stack
+ * pointer outside the canonical form #SS, before that #GP. The engine
+ * raised #GP for all of them. */
+static void test_x86_64_call_target_and_stack_faults(void)
+{
+    static const struct {
+        const char *code; /* mov rsp, imm64; mov rbx, 0x800000000000; call rbx */
+        int vector;
+    } cases[3] = {
+        /* the stack in a page that can be written */
+        {"\x48\xbc\x00\x08\x20\x00\x00\x00\x00\x00"
+         "\x48\xbb\x00\x00\x00\x00\x00\x80\x00\x00\xff\xd3", 13},
+        /* in a page that is not there */
+        {"\x48\xbc\x00\x11\x20\x00\x00\x00\x00\x00"
+         "\x48\xbb\x00\x00\x00\x00\x00\x80\x00\x00\xff\xd3", 14},
+        /* at an address outside the canonical form */
+        {"\x48\xbc\x00\x10\x00\x00\x00\x80\x00\x00"
+         "\x48\xbb\x00\x00\x00\x00\x00\x80\x00\x00\xff\xd3", 12},
+    };
+
+    for (int i = 0; i < 3; i++) {
+        uint64_t rip = 0, slot = 0x1122334455667788ull;
+        uc_engine *uc;
+        int vector;
+
+        test_x86_long_open(&uc, cases[i].code, 22);
+        OK(uc_mem_write(uc, 0x2007f8, &slot, 8));
+        test_x86_long_paging(uc, 0x63, 0);
+        vector = test_x86_long_run(uc, 0x300040);
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        OK(uc_mem_read(uc, 0x2007f8, &slot, 8));
+        TEST_CHECK(vector == cases[i].vector && rip == 0x300014 &&
+                   slot == 0x1122334455667788ull);
+        TEST_MSG("case %d: vector %d rip %llx slot %llx", i, vector,
+                 (unsigned long long)rip, (unsigned long long)slot);
+        OK(uc_close(uc));
+    }
+}
+
+/* Runs code of test_x86_debug_registers_and_context and gives the vector of
+ * the exception that stopped it, or -1. */
+static int test_x86_debug_run(uc_engine *uc, uint64_t begin, uint64_t until)
+{
+    uc_hook hook;
+    int vector = -1;
+
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, begin, until, 0, 0));
+    OK(uc_hook_del(uc, hook));
+    return vector;
+}
+
+/* A breakpoint that guest code arms through the debug registers is an
+ * object of the engine. A context restore replaced the registers and left
+ * the object: the breakpoint of a state that was gone went on firing, and
+ * a context saved while it was armed brought back a pointer to an object
+ * that had been freed since, which the next write of DR7 freed again. */
+static void test_x86_debug_registers_and_context(void)
+{
+    /* 1000: mov rax, 0x1020; mov dr0, rax; mov eax, 1; mov dr7, rax */
+    static const char arm[] = "\x48\xb8\x20\x10\x00\x00\x00\x00\x00\x00\x0f\x23"
+                              "\xc0\xb8\x01\x00\x00\x00\x0f\x23\xf8";
+    /* 1040: xor eax, eax; mov dr7, rax */
+    static const char disarm[] = "\x31\xc0\x0f\x23\xf8";
+    uc_context *fresh, *armed;
+    uint8_t nops[0x100];
+    uint64_t rip = 0;
+    uc_engine *uc;
+
+    memset(nops, 0x90, sizeof(nops));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, nops, sizeof(nops)));
+    OK(uc_mem_write(uc, 0x1000, arm, sizeof(arm) - 1));
+    OK(uc_mem_write(uc, 0x1040, disarm, sizeof(disarm) - 1));
+    OK(uc_context_alloc(uc, &fresh));
+    OK(uc_context_alloc(uc, &armed));
+    OK(uc_context_save(uc, fresh));
+
+    /* armed: the instruction at 0x1020 traps */
+    TEST_CHECK(test_x86_debug_run(uc, 0x1000, 0x1015) == -1);
+    TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == 1);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(rip == 0x1020);
+    OK(uc_context_save(uc, armed));
+
+    /* the state from before it was armed: nothing traps */
+    OK(uc_context_restore(uc, fresh));
+    TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == -1);
+
+    /* the armed state again: it traps, and guest code can disarm it */
+    OK(uc_context_restore(uc, armed));
+    TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == 1);
+    TEST_CHECK(test_x86_debug_run(uc, 0x1040, 0x1045) == -1);
+    TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == -1);
+
+    /* disarmed, then the armed state, then disarmed by guest code again:
+     * the breakpoint of the saved state is a new object each time */
+    OK(uc_context_restore(uc, armed));
+    TEST_CHECK(test_x86_debug_run(uc, 0x1040, 0x1045) == -1);
+    OK(uc_context_restore(uc, armed));
+    TEST_CHECK(test_x86_debug_run(uc, 0x1040, 0x1045) == -1);
+    TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == -1);
+
+    /* The register API arms as MOV DR does: DR0 and DR7 written from
+     * outside trap the instruction, DR0 written again moves the
+     * breakpoint, and DR7 cleared takes it away. */
+    {
+        uint64_t address = 0x1020, enable = 1, dr7 = 0;
+
+        OK(uc_context_restore(uc, fresh));
+        OK(uc_reg_write(uc, UC_X86_REG_DR0, &address));
+        OK(uc_reg_write(uc, UC_X86_REG_DR7, &enable));
+        OK(uc_reg_read(uc, UC_X86_REG_DR7, &dr7));
+        TEST_CHECK(dr7 == 0x401);
+        TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == 1);
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        TEST_CHECK(rip == 0x1020);
+        address = 0x1024;
+        OK(uc_reg_write(uc, UC_X86_REG_DR0, &address));
+        TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == 1);
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        TEST_CHECK(rip == 0x1024);
+        TEST_MSG("rip %llx", (unsigned long long)rip);
+
+        /* the type of the armed breakpoint changed from outside, then
+         * the register cleared: each object is freed as what it is */
+        enable = 0x10001;
+        OK(uc_reg_write(uc, UC_X86_REG_DR7, &enable));
+        enable = 0;
+        OK(uc_reg_write(uc, UC_X86_REG_DR7, &enable));
+        TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == -1);
+
+        /* a context written register by register: the restore arms it */
+        address = 0x1028;
+        enable = 1;
+        OK(uc_context_save(uc, armed));
+        OK(uc_context_reg_write(armed, UC_X86_REG_DR0, &address));
+        OK(uc_context_reg_write(armed, UC_X86_REG_DR7, &enable));
+        TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == -1);
+        OK(uc_context_restore(uc, armed));
+        TEST_CHECK(test_x86_debug_run(uc, 0x1018, 0x1030) == 1);
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        TEST_CHECK(rip == 0x1028);
+        TEST_MSG("rip %llx", (unsigned long long)rip);
+    }
+
+    OK(uc_context_free(fresh));
+    OK(uc_context_free(armed));
+    OK(uc_close(uc));
+}
+
+typedef struct {
+    int calls;
+    uc_err err;
+} test_x86_segment_write_result;
+
+static void test_x86_segment_write_hook(uc_engine *uc, uint64_t address,
+                                        uint32_t size, void *data)
+{
+    test_x86_segment_write_result *result = data;
+    uint16_t selector = 0x10;
+
+    if (result->calls++ == 0) {
+        result->err = uc_reg_write(uc, UC_X86_REG_DS, &selector);
+    }
+}
+
+/* A segment register write reads its descriptor through the guest's page
+ * tables and marks it accessed. A page fault there had no run to unwind to:
+ * the write jumped through a buffer that was not set, or, in a hook, through
+ * the buffer of the run around it. The write now reports the fault, and
+ * leaves the fault address register and the guest alone. */
+static void test_x86_segment_write_guest_fault(void)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0, 0, 0, 0,    0,    0,
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 08: code */
+        0xff, 0xff, 0, 0, 0, 0x92, 0xcf, 0, /* 10: data, not accessed yet */
+    };
+    /* 4 MiB pages: the first 4 MiB as they are, the same again read-only at
+     * 0x400000, and nothing at 0x800000 */
+    static const uint32_t directory[3] = {0x00000083, 0x00000081, 0};
+    static const char code[] = "\x40\x40"; /* inc eax; inc eax */
+    test_x86_segment_write_result result = {0, UC_ERR_OK};
+    uc_x86_mmr gdtr = {0, 0x800000, sizeof(gdt) - 1, 0};
+    uint32_t cr0 = 0x80010011, cr3 = 0x2000, cr4 = 0x10, cr2 = 0x12345678;
+    uint32_t eax = 0;
+    uint16_t selector = 0x10;
+    uint8_t type = 0;
+    uc_engine *uc;
+    uc_hook hook;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0, 0x400000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(uc, 0x2000, directory, sizeof(directory)));
+    OK(uc_mem_write(uc, 0x3000, code, sizeof(code) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+    OK(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
+    OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+    OK(uc_reg_write(uc, UC_X86_REG_CR2, &cr2));
+
+    /* the table in a page that is not present */
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    uc_assert_err(UC_ERR_EXCEPTION,
+                  uc_reg_write(uc, UC_X86_REG_DS, &selector));
+    /* the table readable, the accessed bit not writable */
+    gdtr.base = 0x401000;
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    uc_assert_err(UC_ERR_EXCEPTION,
+                  uc_reg_write(uc, UC_X86_REG_DS, &selector));
+    OK(uc_mem_read(uc, 0x1015, &type, 1));
+    cr2 = 0;
+    OK(uc_reg_read(uc, UC_X86_REG_CR2, &cr2));
+    TEST_CHECK(type == 0x92 && cr2 == 0x12345678);
+    TEST_MSG("type %02x cr2 %08x", type, cr2);
+
+    /* the same write in a hook: the run around it goes on */
+    gdtr.base = 0x800000;
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_x86_segment_write_hook,
+                   &result, 1, 0));
+    OK(uc_emu_start(uc, 0x3000, 0x3002, 0, 0));
+    OK(uc_hook_del(uc, hook));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_reg_read(uc, UC_X86_REG_CR2, &cr2));
+    TEST_CHECK(result.calls == 2 && result.err == UC_ERR_EXCEPTION &&
+               eax == 2 && cr2 == 0x12345678);
+    TEST_MSG("calls %d err %d eax %u cr2 %08x", result.calls, result.err, eax,
+             cr2);
+
+    /* and a table that can be read and written */
+    gdtr.base = 0x1000;
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_reg_write(uc, UC_X86_REG_DS, &selector));
+    OK(uc_mem_read(uc, 0x1015, &type, 1));
+    TEST_CHECK(type == 0x93);
+    TEST_MSG("type %02x", type);
+    OK(uc_close(uc));
+
+    /* Without paging, a table at an address nothing is mapped at: the
+     * write fails, and the engine's note of the unmapped read does not
+     * stop the run around the hook. */
+    result.calls = 0;
+    result.err = UC_ERR_OK;
+    eax = 0;
+    gdtr.base = 0x900000;
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0, 0x400000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x3000, code, sizeof(code) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    uc_assert_err(UC_ERR_EXCEPTION,
+                  uc_reg_write(uc, UC_X86_REG_DS, &selector));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_x86_segment_write_hook,
+                   &result, 1, 0));
+    OK(uc_emu_start(uc, 0x3000, 0x3002, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(result.calls == 2 && result.err == UC_ERR_EXCEPTION &&
+               eax == 2);
+    TEST_MSG("calls %d err %d eax %u", result.calls, result.err, eax);
+    OK(uc_close(uc));
+}
+
+/* A 32-bit or 64-bit engine starts with flat segments. It started with
+ * empty ones, and the load of any one segment register works the stack's
+ * width out from them all: after a write of FS, DS or CS alone in a
+ * 32-bit engine, or a far jump into 32-bit code in a 64-bit one, a push
+ * went through a 16-bit stack pointer. */
+static void test_x86_segment_load_keeps_stack_width(void)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0, 0, 0, 0,    0,    0,
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 08: 32-bit code */
+        0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0, /* 10: data */
+        0,    0,    0, 0, 0, 0x9b, 0x20, 0, /* 18: 64-bit code */
+    };
+    static const int regs[3] = {UC_X86_REG_FS, UC_X86_REG_DS, UC_X86_REG_CS};
+    static const char push_pop[] = "\x50\x5b"; /* push eax; pop ebx */
+    /* mov dword [0x300040], 0x300030; mov word [0x300044], 8;
+     * jmp far [0x300040]; at 0x300030, 32-bit: push eax; pop ebx */
+    static const char jump[] =
+        "\xc7\x04\x25\x40\x00\x30\x00\x30\x00\x30\x00\x66\xc7\x04\x25\x44\x00"
+        "\x30\x00\x08\x00\xff\x2c\x25\x40\x00\x30\x00";
+    uc_x86_mmr gdtr = {0, 0x1000, sizeof(gdt) - 1, 0};
+    uc_engine *uc;
+
+    for (int i = 0; i < 3; i++) {
+        uint32_t esp = 0x200800, eax = 0x11223344, ebx = 0;
+        uint16_t selector = regs[i] == UC_X86_REG_CS ? 0x08 : 0x10;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x300000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, gdt, sizeof(gdt)));
+        OK(uc_mem_write(uc, 0x300000, push_pop, sizeof(push_pop) - 1));
+        OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+        OK(uc_reg_write(uc, regs[i], &selector));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &esp));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+        OK(uc_emu_start(uc, 0x300000, 0x300002, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_read(uc, UC_X86_REG_ESP, &esp));
+        TEST_CHECK(ebx == 0x11223344 && esp == 0x200800);
+        TEST_MSG("register %d: ebx %08x esp %08x", i, ebx, esp);
+        OK(uc_close(uc));
+    }
+    {
+        uint64_t rsp = 0x200800, rax = 0x11223344, rbx = 0;
+        uint16_t cs = 0x18;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x300000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, gdt, sizeof(gdt)));
+        OK(uc_mem_write(uc, 0x300000, jump, sizeof(jump) - 1));
+        OK(uc_mem_write(uc, 0x300030, push_pop, sizeof(push_pop) - 1));
+        OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+        OK(uc_reg_write(uc, UC_X86_REG_CS, &cs));
+        OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+        OK(uc_emu_start(uc, 0x300000, 0x300032, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
+        OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+        TEST_CHECK(rbx == 0x11223344 && rsp == 0x200800);
+        TEST_MSG("64-bit: rbx %llx rsp %llx", (unsigned long long)rbx,
+                 (unsigned long long)rsp);
+        OK(uc_close(uc));
+    }
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21461,6 +22112,24 @@ TEST_LIST = {
     {"test_x86_64_ltr_lldt", test_x86_64_ltr_lldt},
     {"test_x86_64_exit_invalidation_is_quiet",
      test_x86_64_exit_invalidation_is_quiet},
+    {"test_x86_64_sysret_stack_pointer", test_x86_64_sysret_stack_pointer},
+    {"test_x86_segment_load_keeps_stack_width",
+     test_x86_segment_load_keeps_stack_width},
+    {"test_x86_segment_write_guest_fault", test_x86_segment_write_guest_fault},
+    {"test_x86_64_ring3_far_transfer_stack",
+     test_x86_64_ring3_far_transfer_stack},
+    {"test_x86_64_far_return_frame_order", test_x86_64_far_return_frame_order},
+    {"test_x86_64_iret_stack_reads_new_ac",
+     test_x86_64_iret_stack_reads_new_ac},
+    {"test_x86_64_call_target_and_stack_faults",
+     test_x86_64_call_target_and_stack_faults},
+    {"test_x86_debug_registers_and_context",
+     test_x86_debug_registers_and_context},
+    {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
+    {"test_x86_sti_then_ss_load_single_step",
+     test_x86_sti_then_ss_load_single_step},
+    {"test_x86_64_outer_return_null_selectors",
+     test_x86_64_outer_return_null_selectors},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

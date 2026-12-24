@@ -2,6 +2,10 @@
  *  i386 breakpoint helpers
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-24: a single-step trap ends
+ *  what STI has held back. A context restore takes the breakpoints of the
+ *  debug registers down and arms them again, and a debug register written
+ *  through the register API keeps its breakpoint in step.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -116,6 +120,61 @@ static void hw_breakpoint_remove(CPUX86State *env, int index)
 
     case DR7_TYPE_IO_RW:
         /* HF_IOBPT_MASK cleared elsewhere.  */
+        break;
+    }
+}
+
+/* A context restore replaces the debug registers as a whole, and with them
+ * the pointers to the breakpoints they have armed. Those breakpoints are
+ * objects of this engine: the pointers a context carries are those of the
+ * moment it was saved, and may have been freed since.
+ *
+ * cpu_x86_drop_breakpoints takes down what the registers have armed, before
+ * the state is replaced. cpu_x86_arm_breakpoints arms what the state put in
+ * place enables. */
+void cpu_x86_drop_breakpoints(CPUX86State *env)
+{
+    int i;
+
+    for (i = 0; i < DR7_MAX_BP; i++) {
+        hw_breakpoint_remove(env, i);
+    }
+}
+
+void cpu_x86_arm_breakpoints(CPUX86State *env)
+{
+    int iobpt = 0;
+    int i;
+
+    for (i = 0; i < DR7_MAX_BP; i++) {
+        env->cpu_breakpoint[i] = NULL;
+        iobpt |= hw_breakpoint_insert(env, i);
+    }
+    env->hflags = (env->hflags & ~HF_IOBPT_MASK) | iobpt;
+}
+
+/* A debug register written through the register API, as MOV DR writes it
+ * but for the faults: DR0-DR3 move the breakpoint they have armed, and DR7
+ * arms and disarms. A register written behind the back of its breakpoint
+ * left it at the old address, and with the type bits of an armed one
+ * changed the object was taken for one of another kind when it was freed. */
+void cpu_x86_write_dr(CPUX86State *env, int reg, target_ulong value)
+{
+    switch (reg) {
+    case 0: case 1: case 2: case 3:
+        if (env->cpu_breakpoint[reg]) {
+            hw_breakpoint_remove(env, reg);
+            env->dr[reg] = value;
+            hw_breakpoint_insert(env, reg);
+        } else {
+            env->dr[reg] = value;
+        }
+        break;
+    case 7:
+        cpu_x86_update_dr7(env, value);
+        break;
+    default:
+        env->dr[reg] = value;
         break;
     }
 }
@@ -237,6 +296,10 @@ void helper_single_step(CPUX86State *env)
 {
     check_hw_breakpoints(env, true);
     env->dr[6] |= DR6_BS;
+    /* The trap ends what STI has held back. Left standing, it made a load
+     * of SS after the trap look like the second of two such loads, which
+     * does not hold its own trap back. */
+    env->hflags &= ~HF_INHIBIT_IRQ_MASK;
     raise_exception(env, EXCP01_DB);
 }
 

@@ -11,7 +11,9 @@
  * descriptor table operand wraps with the effective address.
  * SGDT and SIDT store the whole base on Intel models. The x87 pointers are
  * linear addresses on models that deprecate FCS and FDS. SMSW fills a 32-bit
- * register. WRFSBASE and WRGSBASE check their base.
+ * register. WRFSBASE and WRGSBASE check their base. Of several loads of SS
+ * in a row only the first holds the single-step trap back. A near CALL to a
+ * non-canonical target has its stack fault first.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1641,7 +1643,9 @@ static inline void gen_outs(DisasContext *s, MemOp ot)
  * memory, so even with ECX zero or a fault on the first element. REP MOVS
  * and REP STOS, the fast string forms, also zero-extend the pointers they
  * use; the others leave them until they update them. INS and OUTS, which
- * cannot be recorded from user mode, follow the other forms.
+ * cannot be recorded from user mode, follow the other forms. REP LODS on
+ * the E-cores of an Intel Core i9-13900H leaves RCX alone when it loads
+ * nothing; its P-cores extend it as here.
  */
 static void gen_rep_a32_start(DisasContext *s, bool rsi, bool rdi)
 {
@@ -3414,6 +3418,17 @@ static void gen_eob(DisasContext *s)
     gen_eob_worker(s, false, false);
 }
 
+/* End of block after MOV SS or POP SS: interrupts and the single-step trap
+ * wait until the next instruction has run. Of several such loads in a row
+ * only the first holds them back; a processor traps after the second. */
+static void gen_eob_ss_load(DisasContext *s)
+{
+    if (!(s->flags & HF_INHIBIT_IRQ_MASK)) {
+        s->tf = 0;
+    }
+    gen_eob_inhibit_irq(s, true);
+}
+
 /* Jump to register */
 static void gen_jr(DisasContext *s, TCGv dest)
 {
@@ -3457,7 +3472,7 @@ static void gen_relative_jump(DisasContext *s, target_ulong eip)
  * anything. Checks the target in EIP: TCG temps do not survive the
  * check's conditional branch, so callers keep the target there. The
  * helper repeats the check for 57-bit canonical form under LA57. */
-static void gen_check_branch_target(DisasContext *s)
+static void gen_check_branch_target_of(DisasContext *s, bool call)
 {
 #ifdef TARGET_X86_64
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -3472,9 +3487,20 @@ static void gen_check_branch_target(DisasContext *s)
     tcg_gen_sari_tl(tcg_ctx, s->tmp0, s->tmp0, 47);
     tcg_gen_addi_tl(tcg_ctx, s->tmp0, s->tmp0, 1);
     tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_LEU, s->tmp0, 1, canonical);
-    gen_helper_check_branch_target(tcg_ctx, tcg_ctx->cpu_env);
+    if (call) {
+        /* A CALL has its stack fault first: the helper tries the slot of
+         * the return address before it raises #GP. */
+        gen_helper_check_call_target(tcg_ctx, tcg_ctx->cpu_env);
+    } else {
+        gen_helper_check_branch_target(tcg_ctx, tcg_ctx->cpu_env);
+    }
     gen_set_label(tcg_ctx, canonical);
 #endif
+}
+
+static void gen_check_branch_target(DisasContext *s)
+{
+    gen_check_branch_target_of(s, false);
 }
 
 /* Before a near branch of real-mode or virtual-8086 code to a known
@@ -3502,7 +3528,7 @@ static void gen_check_branch_limit_in_T0(DisasContext *s, MemOp dflag)
 
 /* Checks a target in T0 before a CALL or RET moves the stack, so that #GP
  * leaves the stack as it was; T0 is reloaded after the check. */
-static void gen_check_target_in_T0(DisasContext *s)
+static void gen_check_target_in_T0_of(DisasContext *s, bool call)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
@@ -3510,10 +3536,15 @@ static void gen_check_target_in_T0(DisasContext *s)
         return;
     }
     gen_op_jmp_v(tcg_ctx, s->T0);
-    gen_check_branch_target(s);
+    gen_check_branch_target_of(s, call);
     tcg_gen_ld_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
                   offsetof(CPUX86State, eip));
     s->near_branch_checked = true;
+}
+
+static void gen_check_target_in_T0(DisasContext *s)
+{
+    gen_check_target_in_T0_of(s, false);
 }
 
 /* A near indirect branch often keeps the same target. Compare the
@@ -19505,8 +19536,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
             }
             /* The SDM raises #GP for a non-canonical target before the
-             * push; some cores still write the return address. */
-            gen_check_target_in_T0(s);
+             * push; some cores still write the return address. A fault of
+             * the stack slot comes before that #GP on all of them. */
+            gen_check_target_in_T0_of(s, true);
             gen_check_branch_limit_in_T0(s, dflag);
             next_eip = s->pc - s->cs_base;
             tcg_gen_movi_tl(tcg_ctx, s->T1, next_eip);
@@ -19984,8 +20016,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         if (s->base.is_jmp) {
             gen_jmp_im(s, s->pc - s->cs_base);
             if (reg == R_SS) {
-                s->tf = 0;
-                gen_eob_inhibit_irq(s, true);
+                gen_eob_ss_load(s);
             } else {
                 gen_eob(s);
             }
@@ -20054,8 +20085,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         if (s->base.is_jmp) {
             gen_jmp_im(s, s->pc - s->cs_base);
             if (reg == R_SS) {
-                s->tf = 0;
-                gen_eob_inhibit_irq(s, true);
+                gen_eob_ss_load(s);
             } else {
                 gen_eob(s);
             }
