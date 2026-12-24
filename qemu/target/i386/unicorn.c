@@ -1,7 +1,8 @@
 /* Unicorn Emulator Engine */
 /* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
 /* Modified by NeverD contributors, 2026-12-23: the 16-bit PC from the CS base;
-   MSR accesses that fault are an invalid argument. */
+   MSR accesses that fault are an invalid argument; flag writes keep only the
+   flags a processor has, and FLAGS writes the low half of EFLAGS. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -25,6 +26,13 @@ static void load_seg_16_helper(CPUX86State *env, int seg, uint32_t selector)
     cpu_x86_load_seg_cache(env, seg, selector, (selector << 4), 0xffff,
                            X86_NON_CS_FLAGS);
 }
+
+/* The flags a processor can hold; the others read as 0, but bit 1 as 1, which
+ * cpu_load_eflags sets. */
+#define X86_EFLAGS_DEFINED                                                     \
+    (CC_C | CC_P | CC_A | CC_Z | CC_S | TF_MASK | IF_MASK | DF_MASK | CC_O |   \
+     IOPL_MASK | NT_MASK | RF_MASK | VM_MASK | AC_MASK | VIF_MASK | VIP_MASK | \
+     ID_MASK)
 
 extern bool x86_api_msr_read(CPUX86State *env, uint32_t index, uint64_t *val);
 extern bool x86_api_msr_write(CPUX86State *env, uint32_t index, uint64_t val);
@@ -1417,17 +1425,18 @@ x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
     switch (regid) {
     case UC_X86_REG_FLAGS:
         CHECK_REG_TYPE(uint16_t);
-        cpu_load_eflags(env, lduw_he_p(value), -1);
+        /* the low half, as POPF with a 16-bit operand */
+        cpu_load_eflags(env, lduw_he_p(value) & X86_EFLAGS_DEFINED, 0xffff);
         return ret;
     case UC_X86_REG_EFLAGS:
         CHECK_REG_TYPE(uint32_t);
-        cpu_load_eflags(env, ldl_he_p(value), -1);
+        cpu_load_eflags(env, ldl_he_p(value) & X86_EFLAGS_DEFINED, -1);
         return ret;
 #ifdef TARGET_X86_64
     case UC_X86_REG_RFLAGS:
         if (mode == UC_MODE_64) {
             CHECK_REG_TYPE(uint64_t);
-            cpu_load_eflags(env, ldq_he_p(value), -1);
+            cpu_load_eflags(env, ldq_he_p(value) & X86_EFLAGS_DEFINED, -1);
             return ret;
         }
         break;

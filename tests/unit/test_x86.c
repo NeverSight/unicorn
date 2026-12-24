@@ -1,6 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-19: callback, MMU step and reset coverage. */
 /* Modified by NeverD contributors, 2026-12-23: 16-bit exits with a high CS;
-   MSR register access for unknown MSRs. */
+   MSR register access for unknown MSRs; flag register writes. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12004,6 +12004,36 @@ static void test_x86_msr_api_unknown(void)
     OK(uc_close(uc));
 }
 
+/* Flag writes kept bits no processor has, which then read back and a PUSHF
+ * stored, and a FLAGS write cleared the high half of EFLAGS. */
+static void test_x86_flags_writes(void)
+{
+    uc_engine *uc;
+    uint32_t eflags = 0xffffffff;
+    uint16_t flags = 0x0001;
+    uint64_t rflags = ~(uint64_t)0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+    TEST_CHECK(eflags == 0x003f7fd7);
+    TEST_MSG("eflags %08x", eflags);
+    eflags = 0x00200202; /* ID, IF */
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags));
+    OK(uc_reg_write(uc, UC_X86_REG_FLAGS, &flags));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+    TEST_CHECK(eflags == 0x00200003);
+    TEST_MSG("after FLAGS: eflags %08x", eflags);
+    OK(uc_close(uc));
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_reg_write(uc, UC_X86_REG_RFLAGS, &rflags));
+    OK(uc_reg_read(uc, UC_X86_REG_RFLAGS, &rflags));
+    TEST_CHECK(rflags == 0x3f7fd7);
+    TEST_MSG("rflags %llx", (unsigned long long)rflags);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -19618,6 +19648,7 @@ TEST_LIST = {
     {"test_x86_16_incorrect_ip", test_x86_16_incorrect_ip},
     {"test_x86_16_exit_high_cs", test_x86_16_exit_high_cs},
     {"test_x86_msr_api_unknown", test_x86_msr_api_unknown},
+    {"test_x86_flags_writes", test_x86_flags_writes},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
