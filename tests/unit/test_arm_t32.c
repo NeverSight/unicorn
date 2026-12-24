@@ -156,7 +156,38 @@ static void test_arm_yield(void)
     }
 }
 
+/* A run whose exit address starts a Thumb block, here the target of a
+ * branch, stops in the block's entry check, which set the PC from the
+ * block's address and so cleared the Thumb state: a run resumed from the
+ * state then took the Thumb code as Arm code. */
+static void test_arm_thumb_exit_keeps_state(void)
+{
+    static const uint8_t code[8] = {0x00, 0xe0,  /* b.n 0x10004 */
+                                    0x01, 0x30,  /* adds r0, #1 */
+                                    0x01, 0x31,  /* adds r1, #1 */
+                                    0x01, 0x32}; /* adds r2, #1 */
+    uc_engine *uc;
+    uint32_t r1 = 0, r2 = 0, pc = 0, cpsr = 0;
+
+    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB, &uc));
+    OK(uc_mem_map(uc, 0x10000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x10000, code, sizeof(code)));
+    OK(uc_emu_start(uc, 0x10001, 0x10004, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM_REG_PC, &pc));
+    OK(uc_reg_read(uc, UC_ARM_REG_CPSR, &cpsr));
+    OK(uc_reg_read(uc, UC_ARM_REG_R1, &r1));
+    TEST_CHECK(pc == 0x10004 && (cpsr & 0x20) && r1 == 0);
+    TEST_MSG("pc %x cpsr %x r1 %u", pc, cpsr, r1);
+    OK(uc_emu_start(uc, pc | ((cpsr >> 5) & 1), 0x10008, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM_REG_R1, &r1));
+    OK(uc_reg_read(uc, UC_ARM_REG_R2, &r2));
+    TEST_CHECK(r1 == 1 && r2 == 1);
+    TEST_MSG("resumed: r1 %u r2 %u", r1, r2);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm_t32_store_pc_base", test_arm_t32_store_pc_base},
              {"test_arm_yield", test_arm_yield},
              {"test_arm_cortex_m_models", test_arm_cortex_m_models},
+             {"test_arm_thumb_exit_keeps_state", test_arm_thumb_exit_keeps_state},
              {NULL, NULL}};
