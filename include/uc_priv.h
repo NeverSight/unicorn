@@ -5,7 +5,7 @@
 /* Modified by NeverD contributors, 2026-12-19: execution state and contexts. */
 /* Modified by NeverD contributors, 2026-12-23: the flag for register access in a context. */
 /* Modified by NeverD contributors, 2026-12-24: the general registers and the run a callback started;
-   the exit lookup out of line. */
+   the exit lookup out of line; the blocks kept for the exits uc_ctl sets. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -497,6 +497,9 @@ struct uc_struct {
      * block translated for that exit ends at it or never reaches it, so
      * the next run with the same exit can use them all. */
     bool exit_kept;
+    /* The same for the exits uc_ctl sets, which stay from run to run: the
+     * blocks translated for them are good until the set changes. */
+    bool ctl_exits_kept;
     unsigned traced_runs;
     uint64_t kept_exit;
 
