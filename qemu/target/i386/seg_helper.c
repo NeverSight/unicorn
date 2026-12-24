@@ -14,7 +14,7 @@
  *  refuse a code segment with L and D; returns take a null stack selector for
  *  64-bit code alone, keep the base of a segment they make null, leave the
  *  data segments alone at their own level, restore VIF and VIP at CPL 0 and
- *  ignore VM; SYSRET follows the processor there.
+ *  ignore VM; SYSRET and SYSEXIT follow the processor there.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2611,6 +2611,12 @@ void helper_sysexit(CPUX86State *env, int dflag)
     }
 #ifdef TARGET_X86_64
     if (dflag == 2) {
+        /* The 64-bit form takes RIP and RSP whole, and refuses either
+         * outside the canonical form. */
+        if (!x86_canonical_value(env, env->regs[R_ECX]) ||
+            !x86_canonical_value(env, env->regs[R_EDX])) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
         cpu_x86_load_seg_cache(env, R_CS, ((env->sysenter_cs + 32) & 0xfffc) |
                                3, 0, 0xffffffff,
                                DESC_G_MASK | DESC_B_MASK | DESC_P_MASK |
@@ -2636,6 +2642,15 @@ void helper_sysexit(CPUX86State *env, int dflag)
                                DESC_S_MASK | (3 << DESC_DPL_SHIFT) |
                                DESC_W_MASK | DESC_A_MASK);
     }
+#ifdef TARGET_X86_64
+    if (dflag != 2) {
+        /* The 32-bit form takes ECX and EDX: nothing of their upper
+         * halves. */
+        env->regs[R_ESP] = (uint32_t)env->regs[R_ECX];
+        env->eip = (uint32_t)env->regs[R_EDX];
+        return;
+    }
+#endif
     env->regs[R_ESP] = env->regs[R_ECX];
     env->eip = env->regs[R_EDX];
 }

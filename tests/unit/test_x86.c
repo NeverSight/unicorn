@@ -7,7 +7,7 @@
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
    levels and the task register in protected mode; CR0.ET in real mode; far
-   transfers, returns and SYSRET in long mode. */
+   transfers, returns, SYSRET and SYSEXIT in long mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13525,6 +13525,49 @@ static void test_x86_64_sysret_outside_64bit_code(void)
     OK(uc_close(uc));
 }
 
+/* SYSEXIT with a 32-bit operand size takes its stack pointer and target
+ * from ECX and EDX, and the 64-bit form refuses RCX or RDX outside the
+ * canonical form. The first took the whole registers and the second went
+ * wherever they said. */
+static void test_x86_64_sysexit(void)
+{
+    /* mov rdx, 0x100300030; mov rcx, 0x100200700; sysexit */
+    static const char narrow[] =
+        "\x48\xba\x30\x00\x30\x00\x01\x00\x00\x00\x48\xb9\x00\x07\x20\x00\x01"
+        "\x00\x00\x00\x0f\x35";
+    /* mov rdx, 0x800000300030; mov rcx, 0x200700; sysexitq */
+    static const char wide[] =
+        "\x48\xba\x30\x00\x30\x00\x00\x80\x00\x00\x48\xc7\xc1\x00\x07\x20\x00"
+        "\x48\x0f\x35";
+    uc_x86_msr sysenter_cs = {0x174, 0x08};
+    uc_engine *uc;
+    uint64_t rip = 0, rsp = 0;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, narrow, sizeof(narrow) - 1);
+    OK(uc_reg_write(uc, UC_X86_REG_MSR, &sysenter_cs));
+    vector = test_x86_long_run(uc, 0x300030);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x1b && rip == 0x300030 &&
+               rsp == 0x200700);
+    TEST_MSG("narrow: vector %d cs %04x rip %llx rsp %llx", vector, cs,
+             (unsigned long long)rip, (unsigned long long)rsp);
+    OK(uc_close(uc));
+
+    test_x86_long_open(&uc, wide, sizeof(wide) - 1);
+    OK(uc_reg_write(uc, UC_X86_REG_MSR, &sysenter_cs));
+    vector = test_x86_long_run(uc, 0x300030);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == 13 && cs == 0x08 && rip == 0x300011);
+    TEST_MSG("wide: vector %d cs %04x rip %llx", vector, cs,
+             (unsigned long long)rip);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21188,6 +21231,7 @@ TEST_LIST = {
     {"test_x86_64_sysret_flags", test_x86_64_sysret_flags},
     {"test_x86_64_sysret_outside_64bit_code",
      test_x86_64_sysret_outside_64bit_code},
+    {"test_x86_64_sysexit", test_x86_64_sysexit},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
