@@ -13813,6 +13813,38 @@ static void test_x86_64_sysret_stack_pointer(void)
     OK(uc_close(uc));
 }
 
+/* A return to an outer privilege level empties the data segment registers
+ * the new level may not hold. A null selector with privilege bits, 0003,
+ * is among them in every register: a processor leaves 0000. The engine
+ * left FS and GS as they were. */
+static void test_x86_64_outer_return_null_selectors(void)
+{
+    /* mov ax, 3; mov fs, ax; mov gs, ax; mov es, ax; mov ds, ax;
+     * push 0x23; push 0x200800; pushfq; push 0x2b; push 0x300040; iretq */
+    static const char code[] =
+        "\x66\xb8\x03\x00\x8e\xe0\x8e\xe8\x8e\xc0\x8e\xd8"
+        "\x6a\x23\x68\x00\x08\x20\x00\x9c\x6a\x2b\x68\x40\x00\x30\x00\x48\xcf";
+    static const int regs[4] = {UC_X86_REG_ES, UC_X86_REG_DS, UC_X86_REG_FS,
+                                UC_X86_REG_GS};
+    uc_engine *uc;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    vector = test_x86_long_run(uc, 0x300040);
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x2b);
+    TEST_MSG("vector %d cs %04x", vector, cs);
+    for (int i = 0; i < 4; i++) {
+        uint16_t selector = 0xffff;
+
+        OK(uc_reg_read(uc, regs[i], &selector));
+        TEST_CHECK(selector == 0);
+        TEST_MSG("register %d: %04x", i, selector);
+    }
+    OK(uc_close(uc));
+}
+
 static void test_x86_step_trap_hook(uc_engine *uc, uint32_t intno, void *data)
 {
     int *vector = data;
@@ -21672,6 +21704,8 @@ TEST_LIST = {
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},
+    {"test_x86_64_outer_return_null_selectors",
+     test_x86_64_outer_return_null_selectors},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

@@ -17,7 +17,8 @@
  *  ignore VM; SYSRET, SYSEXIT, LAR, LSL, LTR and LLDT follow the processor
  *  there.
  *  Modified by NeverD contributors, 2026-12-24: a 32-bit SYSRET leaves a
- *  32-bit stack pointer.
+ *  32-bit stack pointer. A return to an outer level clears a null selector
+ *  in FS and GS as well.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2280,14 +2281,9 @@ static inline void validate_seg(CPUX86State *env, int seg_reg, int cpl)
     int dpl;
     uint32_t e2;
 
-    /* XXX: on x86_64, we do not want to nullify FS and GS because
-       they may still contain a valid base. I would be interested to
-       know how a real x86_64 CPU behaves */
-    if ((seg_reg == R_FS || seg_reg == R_GS) &&
-        (env->segs[seg_reg].selector & 0xfffc) == 0) {
-        return;
-    }
-
+    /* FS and GS with a null selector go the same way as the others: a
+     * processor takes the privilege bits off the selector, 0003 becomes
+     * 0000, and leaves the base. */
     e2 = env->segs[seg_reg].flags;
     dpl = (e2 >> DESC_DPL_SHIFT) & 3;
     if (!(e2 & DESC_CS_MASK) || !(e2 & DESC_C_MASK)) {
