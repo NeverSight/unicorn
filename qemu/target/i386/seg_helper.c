@@ -5,9 +5,9 @@
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: the limit bits in LAR; no null
  *  selector for LTR; far transfers mark the segments they load accessed,
- *  check the new instruction pointer against the limit and fault on a
- *  missing stack segment; a task register without a TSS is a fault, not an
- *  abort.
+ *  check the new instruction pointer against the limit, fault on a missing
+ *  stack segment and keep the caller's level in conforming code; a task
+ *  register without a TSS is a fault, not an abort.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2100,7 +2100,8 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             }
         }
 
-        selector = (selector & ~3) | dpl;
+        /* A conforming segment runs at the caller's privilege level. */
+        selector = (selector & ~3) | (new_stack ? dpl : cpl);
         cpu_x86_load_seg_cache(env, R_CS, selector,
                        get_seg_base(e1, e2),
                        get_seg_limit(e1, e2),

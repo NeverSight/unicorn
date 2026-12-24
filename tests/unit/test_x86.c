@@ -13001,6 +13001,28 @@ static void test_x86_call_gate_checks_limit(void)
     OK(uc_close(uc));
 }
 
+/* A call through a gate to a conforming code segment runs at the caller's
+ * privilege level: CS carries it as its RPL. It carried the segment's DPL. */
+static void test_x86_call_gate_to_conforming_code(void)
+{
+    /* in ring 3: call far 0x63:0, a gate to 0x40:0x300016; nop */
+    static const char code[] =
+        X86_ENTER_RING3 "\x9a\x00\x00\x00\x00\x63\x00\x90";
+    uc_engine *uc;
+    uint32_t esp = 0;
+    uint16_t cs = 0, ss = 0;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    test_x86_protected_gate(uc, 0x60, 0x40, 0x300016, 3);
+    OK(uc_emu_start(uc, 0x300000, 0x300017, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_SS, &ss));
+    OK(uc_reg_read(uc, UC_X86_REG_ESP, &esp));
+    TEST_CHECK(cs == 0x43 && ss == 0x33 && esp == 0x1fe800 - 8);
+    TEST_MSG("cs %04x ss %04x esp %08x", cs, ss, esp);
+    OK(uc_close(uc));
+}
+
 /* 64-bit code has no segment limit. A far call from compatibility mode into
  * a 64-bit segment compared the target with the descriptor's limit all the
  * same, and faulted where the limit is 0; the far jump did not. */
@@ -20691,6 +20713,8 @@ TEST_LIST = {
     {"test_x86_far_transfer_stack_segment",
      test_x86_far_transfer_stack_segment},
     {"test_x86_call_gate_checks_limit", test_x86_call_gate_checks_limit},
+    {"test_x86_call_gate_to_conforming_code",
+     test_x86_call_gate_to_conforming_code},
     {"test_x86_far_call_to_64bit_code", test_x86_far_call_to_64bit_code},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
