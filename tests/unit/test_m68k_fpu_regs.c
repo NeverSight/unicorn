@@ -308,7 +308,51 @@ static void test_m68k_fmovem_control_order(void)
     TEST_CHECK(fmovem_ctl(0xf220, 0x9000, in, regs, &a0, mem) == 11);
 }
 
+/* FPSR's accrued exception byte stayed as written: no instruction set
+ * INEX, DZ or the others. */
+static void test_m68k_fpsr_accrued(void)
+{
+    static const uint16_t fdiv[] = {0xf200, 0x0420};     /* fdiv.x %fp1, %fp0 */
+    static const uint16_t fadd_read[] = {0xf200, 0x0422, /* fadd.x %fp1, %fp0 */
+                                         0xf200, 0xa800}; /* fmove.l %fpsr, %d0 */
+    const uint64_t one = 0x8000000000000000ull;
+    uint32_t fpsr, d0 = 0;
+    uc_engine *uc;
+
+    /* 1 / 3: inexact */
+    uc = open_with(fdiv, 2);
+    put_fp(uc, UC_M68K_REG_FP0, one, 0x3fff);
+    put_fp(uc, UC_M68K_REG_FP1, 0xc000000000000000ull, 0x4000);
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_M68K_REG_FPSR, &fpsr));
+    TEST_CHECK((fpsr & 0xf8) == 0x08);
+    TEST_MSG("1/3: fpsr %08x", fpsr);
+    OK(uc_close(uc));
+    /* 1 / 0: division by zero */
+    uc = open_with(fdiv, 2);
+    put_fp(uc, UC_M68K_REG_FP0, one, 0x3fff);
+    put_fp(uc, UC_M68K_REG_FP1, 0, 0);
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_M68K_REG_FPSR, &fpsr));
+    TEST_CHECK((fpsr & 0xf8) == 0x10);
+    TEST_MSG("1/0: fpsr %08x", fpsr);
+    OK(uc_close(uc));
+    /* an accrued IOP written through the API stays through an exact
+       addition, and FMOVE reads it */
+    uc = open_with(fadd_read, 4);
+    fpsr = 0x80;
+    OK(uc_reg_write(uc, UC_M68K_REG_FPSR, &fpsr));
+    put_fp(uc, UC_M68K_REG_FP0, one, 0x3fff);
+    put_fp(uc, UC_M68K_REG_FP1, one, 0x3fff);
+    OK(uc_emu_start(uc, code_start, code_start + 8, 0, 0));
+    OK(uc_reg_read(uc, UC_M68K_REG_D0, &d0));
+    TEST_CHECK((d0 & 0xf8) == 0x80);
+    TEST_MSG("d0 %08x", d0);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_m68k_fp_data_registers", test_m68k_fp_data_registers},
+             {"test_m68k_fpsr_accrued", test_m68k_fpsr_accrued},
              {"test_m68k_fmovem_control_order", test_m68k_fmovem_control_order},
              {"test_m68k_fp_encodings", test_m68k_fp_encodings},
              {"test_m68k_fpcr", test_m68k_fpcr},

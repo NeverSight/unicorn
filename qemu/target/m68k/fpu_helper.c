@@ -19,7 +19,7 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-23: unnormal operands are
-   normalized before arithmetic. */
+   normalized before arithmetic; FPSR with the accrued exceptions. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -194,6 +194,78 @@ void HELPER(fitrunc)(CPUM68KState *env, FPReg *res, FPReg *val)
 void HELPER(set_fpcr)(CPUM68KState *env, uint32_t val)
 {
     cpu_m68k_set_fpcr(env, val);
+}
+
+/*
+ * The accrued exception byte of FPSR, bits 7 to 3 (IOP, OVFL, UNFL, DZ and
+ * INEX), is softfloat's sticky exception flags: a read takes it from them,
+ * and a write sets them, as upstream QEMU does.
+ */
+static int fpsr_accrued_from_host(int host_bits)
+{
+    int target_bits = 0;
+
+    if (host_bits & float_flag_invalid) {
+        target_bits |= 0x80;
+    }
+    if (host_bits & float_flag_overflow) {
+        target_bits |= 0x40;
+    }
+    if (host_bits & (float_flag_underflow | float_flag_output_denormal)) {
+        target_bits |= 0x20;
+    }
+    if (host_bits & float_flag_divbyzero) {
+        target_bits |= 0x10;
+    }
+    if (host_bits & float_flag_inexact) {
+        target_bits |= 0x08;
+    }
+    return target_bits;
+}
+
+static int fpsr_accrued_to_host(int target_bits)
+{
+    int host_bits = 0;
+
+    if (target_bits & 0x80) {
+        host_bits |= float_flag_invalid;
+    }
+    if (target_bits & 0x40) {
+        host_bits |= float_flag_overflow;
+    }
+    if (target_bits & 0x20) {
+        host_bits |= float_flag_underflow;
+    }
+    if (target_bits & 0x10) {
+        host_bits |= float_flag_divbyzero;
+    }
+    if (target_bits & 0x08) {
+        host_bits |= float_flag_inexact;
+    }
+    return host_bits;
+}
+
+uint32_t cpu_m68k_get_fpsr(CPUM68KState *env)
+{
+    int host_flags = get_float_exception_flags(&env->fp_status);
+
+    return (env->fpsr & ~0xf8) | fpsr_accrued_from_host(host_flags);
+}
+
+void cpu_m68k_set_fpsr(CPUM68KState *env, uint32_t val)
+{
+    env->fpsr = val;
+    set_float_exception_flags(fpsr_accrued_to_host(val), &env->fp_status);
+}
+
+uint32_t HELPER(get_fpsr)(CPUM68KState *env)
+{
+    return cpu_m68k_get_fpsr(env);
+}
+
+void HELPER(set_fpsr)(CPUM68KState *env, uint32_t val)
+{
+    cpu_m68k_set_fpsr(env, val);
 }
 
 #define PREC_BEGIN(prec)                                        \

@@ -1313,6 +1313,10 @@
 #define helper_redf64 helper_redf64_m68k
 #define helper_firound helper_firound_m68k
 #define cpu_m68k_set_fpcr cpu_m68k_set_fpcr_m68k
+#define cpu_m68k_get_fpsr cpu_m68k_get_fpsr_m68k
+#define cpu_m68k_set_fpsr cpu_m68k_set_fpsr_m68k
+#define helper_get_fpsr helper_get_fpsr_m68k
+#define helper_set_fpsr helper_set_fpsr_m68k
 #define helper_fitrunc helper_fitrunc_m68k
 #define helper_set_fpcr helper_set_fpcr_m68k
 #define helper_fsround helper_fsround_m68k

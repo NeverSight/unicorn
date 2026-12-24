@@ -19,7 +19,8 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-23: the MOVE from SR privilege,
-   TRAPcc and 68010 and 68020 instruction set features; FPIAR. */
+   TRAPcc and 68010 and 68020 instruction set features; FPIAR; FPSR with
+   the accrued exceptions. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -193,6 +194,8 @@ void cpu_m68k_set_ccr(CPUM68KState *env, uint32_t);
 uint32_t cpu_m68k_get_sr(CPUM68KState *env);
 void cpu_m68k_set_sr(CPUM68KState *env, uint32_t);
 void cpu_m68k_set_fpcr(CPUM68KState *env, uint32_t val);
+uint32_t cpu_m68k_get_fpsr(CPUM68KState *env);
+void cpu_m68k_set_fpsr(CPUM68KState *env, uint32_t val);
 
 
 /*

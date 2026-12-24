@@ -28,7 +28,8 @@
    does not take; the operands each 680x0 instruction takes; the 68010 and
    68020 instructions the 68000 lacks; CHK2 and CMP2 of words and long
    words; PACK and UNPK; FDBcc and FTRAPcc; FPIAR keeps what FMOVE writes;
-   the memory order of FMOVEM's control registers. */
+   the memory order of FMOVEM's control registers; FPSR with the accrued
+   exceptions. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -5204,7 +5205,7 @@ static void gen_load_fcr(DisasContext *s, TCGv res, int reg)
         tcg_gen_ld_i32(tcg_ctx, res, tcg_ctx->cpu_env, offsetof(CPUM68KState, fpiar));
         break;
     case M68K_FPSR:
-        tcg_gen_ld_i32(tcg_ctx, res, tcg_ctx->cpu_env, offsetof(CPUM68KState, fpsr));
+        gen_helper_get_fpsr(tcg_ctx, res, tcg_ctx->cpu_env);
         break;
     case M68K_FPCR:
         tcg_gen_ld_i32(tcg_ctx, res, tcg_ctx->cpu_env, offsetof(CPUM68KState, fpcr));
@@ -5220,7 +5221,7 @@ static void gen_store_fcr(DisasContext *s, TCGv val, int reg)
         tcg_gen_st_i32(tcg_ctx, val, tcg_ctx->cpu_env, offsetof(CPUM68KState, fpiar));
         break;
     case M68K_FPSR:
-        tcg_gen_st_i32(tcg_ctx, val, tcg_ctx->cpu_env, offsetof(CPUM68KState, fpsr));
+        gen_helper_set_fpsr(tcg_ctx, tcg_ctx->cpu_env, val);
         break;
     case M68K_FPCR:
         gen_helper_set_fpcr(tcg_ctx, tcg_ctx->cpu_env, val);

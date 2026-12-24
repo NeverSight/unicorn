@@ -1,7 +1,8 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
-/* Modified by NeverD contributors, 2026-12-23: the FPU registers. */
+/* Modified by NeverD contributors, 2026-12-23: the FPU registers, FPSR
+   with the accrued exceptions. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -144,7 +145,7 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             break;
         case UC_M68K_REG_FPSR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->fpsr;
+            *(uint32_t *)value = cpu_m68k_get_fpsr(env);
             break;
         case UC_M68K_REG_FPIAR:
             CHECK_REG_TYPE(uint32_t);
@@ -261,8 +262,9 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             cpu_m68k_set_fpcr(env, *(uint32_t *)value);
             break;
         case UC_M68K_REG_FPSR:
+            /* as FMOVE to FPSR: the accrued exceptions too */
             CHECK_REG_TYPE(uint32_t);
-            env->fpsr = *(uint32_t *)value;
+            cpu_m68k_set_fpsr(env, *(uint32_t *)value);
             break;
         case UC_M68K_REG_FPIAR:
             CHECK_REG_TYPE(uint32_t);

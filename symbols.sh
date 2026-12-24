@@ -5715,6 +5715,10 @@ helper_extf64 \
 helper_redf64 \
 helper_firound \
 cpu_m68k_set_fpcr \
+cpu_m68k_get_fpsr \
+cpu_m68k_set_fpsr \
+helper_get_fpsr \
+helper_set_fpsr \
 helper_fitrunc \
 helper_set_fpcr \
 helper_fsround \
