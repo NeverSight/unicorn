@@ -122,8 +122,12 @@ static void flat_segments(CPUX86State *env, uint32_t code)
     }
     env->segs[R_CS].flags = DESC_G_MASK | code | DESC_P_MASK | DESC_S_MASK |
                             DESC_CS_MASK | DESC_R_MASK | DESC_A_MASK;
-    for (seg = 0; seg < 6; seg++) {
-        x86_seg_bounds_update(env, seg);
+    /* the five data segments are alike: their bounds are worked out once */
+    x86_seg_bounds_update(env, R_ES);
+    x86_seg_bounds_update(env, R_CS);
+    for (seg = R_SS; seg < 6; seg++) {
+        memcpy(env->seg_bounds[seg], env->seg_bounds[R_ES],
+               sizeof(env->seg_bounds[seg]));
     }
 }
 

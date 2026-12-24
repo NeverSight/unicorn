@@ -631,22 +631,27 @@ static TCGv gen_seg_checked_at(DisasContext *s, TCGv a0, TCGv ea, int size,
     span = tcg_temp_new(tcg_ctx);
     if (size == 1 || size == 2 || size == 4 || size == 8) {
         /* The common sizes compare the distance from lo with the number of
-         * offsets such an access may start at. An offset below lo is a
-         * distance above every count. */
-        tcg_gen_ld_tl(tcg_ctx, span, tcg_ctx->cpu_env,
-                      bounds + offsetof(X86SegBounds, starts[ctz32(size)]));
+         * offsets such an access may start at, a byte with the span itself.
+         * An offset below lo is a distance above every count. */
+        const TCGCond refused = size == 1 ? TCG_COND_GTU : TCG_COND_GEU;
+
+        tcg_gen_ld32u_tl(tcg_ctx, span, tcg_ctx->cpu_env,
+                         bounds + (size == 1
+                                   ? offsetof(X86SegBounds, span)
+                                   : offsetof(X86SegBounds,
+                                              starts[ctz32(size) - 1])));
         if (kind == X86_SEG_REAL) {
             /* the limit alone: lo is 0 */
-            tcg_gen_setcond_tl(tcg_ctx, TCG_COND_GEU, scratch, ea, span);
+            tcg_gen_setcond_tl(tcg_ctx, refused, scratch, ea, span);
         } else {
             tcg_gen_ld_tl(tcg_ctx, scratch, tcg_ctx->cpu_env,
                           bounds + offsetof(X86SegBounds, bias));
             tcg_gen_add_tl(tcg_ctx, scratch, ea, scratch);
-            tcg_gen_setcond_tl(tcg_ctx, TCG_COND_GEU, scratch, scratch, span);
+            tcg_gen_setcond_tl(tcg_ctx, refused, scratch, scratch, span);
         }
     } else {
-        tcg_gen_ld_tl(tcg_ctx, span, tcg_ctx->cpu_env,
-                      bounds + offsetof(X86SegBounds, span));
+        tcg_gen_ld32u_tl(tcg_ctx, span, tcg_ctx->cpu_env,
+                         bounds + offsetof(X86SegBounds, span));
         tcg_gen_ld_tl(tcg_ctx, scratch, tcg_ctx->cpu_env,
                       bounds + offsetof(X86SegBounds, bias));
         tcg_gen_add_tl(tcg_ctx, scratch, ea, scratch);

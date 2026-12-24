@@ -1258,10 +1258,11 @@ typedef struct SegmentCache {
  */
 typedef struct X86SegBounds {
     uint64_t bias; /* -lo */
-    uint64_t span;
-    /* For an access of 1, 2, 4 or 8 bytes: how many offsets from lo on it
-     * may start at, which is all translated code has to compare with. */
-    uint64_t starts[4];
+    uint32_t span;
+    /* For an access of 2, 4 or 8 bytes: how many offsets from lo on it may
+     * start at, which is all translated code has to compare with. An access
+     * of one byte compares with the span. */
+    uint32_t starts[3];
 } X86SegBounds;
 
 #define X86_SEG_OFFSET_MASK ((1ULL << 34) - 1)
@@ -2690,23 +2691,20 @@ void cpu_sync_bndcs_hflags(CPUX86State *env);
 static inline void x86_seg_bounds_set(X86SegBounds *bounds, bool allowed,
                                       uint64_t lo, uint64_t hi)
 {
-    int i;
-
     if (allowed && lo <= hi) {
-        bounds->bias = 0 - lo;
-        bounds->span = hi - lo;
-        for (i = 0; i < 4; i++) {
-            const uint64_t size = 1ULL << i;
+        const uint32_t span = hi - lo;
 
-            bounds->starts[i] = bounds->span >= size - 1
-                              ? bounds->span - (size - 1) + 1 : 0;
-        }
+        bounds->bias = 0 - lo;
+        bounds->span = span;
+        bounds->starts[0] = span;
+        bounds->starts[1] = span >= 3 ? span - 2 : 0;
+        bounds->starts[2] = span >= 7 ? span - 6 : 0;
     } else {
         bounds->bias = 0 - (1ULL << 33);
         bounds->span = 0;
-        for (i = 0; i < 4; i++) {
-            bounds->starts[i] = 0;
-        }
+        bounds->starts[0] = 0;
+        bounds->starts[1] = 0;
+        bounds->starts[2] = 0;
     }
 }
 
@@ -2719,7 +2717,6 @@ static inline void x86_seg_bounds_update(CPUX86State *env, int seg_reg)
     uint64_t lo = 0, hi = sc->limit;
     bool read, write;
 
-    x86_seg_bounds_set(&bounds[X86_SEG_REAL], true, 0, sc->limit);
     if (!(flags & DESC_P_MASK)) {
         /* nothing loaded, or emptied by a return to an outer level */
         read = write = false;
@@ -2734,8 +2731,19 @@ static inline void x86_seg_bounds_update(CPUX86State *env, int seg_reg)
             hi = (flags & DESC_B_MASK) ? 0xffffffffu : 0xffffu;
         }
     }
+    /* A writable data segment that grows upwards has the same three: the
+     * common case is worked out once. */
     x86_seg_bounds_set(&bounds[X86_SEG_READ], read, lo, hi);
-    x86_seg_bounds_set(&bounds[X86_SEG_WRITE], write, lo, hi);
+    if (write) {
+        bounds[X86_SEG_WRITE] = bounds[X86_SEG_READ];
+    } else {
+        x86_seg_bounds_set(&bounds[X86_SEG_WRITE], false, lo, hi);
+    }
+    if (read && lo == 0) {
+        bounds[X86_SEG_REAL] = bounds[X86_SEG_READ];
+    } else {
+        x86_seg_bounds_set(&bounds[X86_SEG_REAL], true, 0, sc->limit);
+    }
 }
 
 /* Whether protected-mode code must treat DS, ES or SS as more than nothing:
