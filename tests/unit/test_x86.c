@@ -12882,6 +12882,53 @@ static void test_x86_inner_call_task_register(void)
     OK(uc_close(uc));
 }
 
+/* A far transfer to another privilege level changes the stack segment and
+ * marks it accessed: a return to an outer level, and a call through a gate
+ * to an inner one. A return to a stack segment that is not present is a
+ * stack fault; it was segment-not-present. */
+static void test_x86_far_transfer_stack_segment(void)
+{
+    static const char outer[] = X86_ENTER_RING3 "\x90";
+    /* push 0x3b; push 0x1fe800; push 0x2b; push 0x30000f; retf */
+    static const char missing[] =
+        "\x6a\x3b\x68\x00\xe8\x1f\x00\x6a\x2b\x68\x0f\x00\x30\x00\xcb\x90";
+    static const char inner[] =
+        X86_ENTER_RING3 "\x9a\x00\x00\x00\x00\x63\x00\x90";
+    uc_engine *uc;
+    uc_hook hook;
+    uint8_t access = 0;
+    uint16_t cs = 0, ss = 0;
+    int vector = -1;
+
+    test_x86_protected_open(&uc, -1, outer, sizeof(outer) - 1);
+    OK(uc_emu_start(uc, 0x300000, 0x300010, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_SS, &ss));
+    OK(uc_mem_read(uc, 0x1000 + 0x30 + 5, &access, 1));
+    TEST_CHECK(cs == 0x2b && ss == 0x33 && access == 0xf3);
+    TEST_MSG("outer: cs %04x ss %04x access %02x", cs, ss, access);
+    OK(uc_close(uc));
+
+    test_x86_protected_open(&uc, -1, missing, sizeof(missing) - 1);
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x300000, 0x300010, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == 12 && cs == 0x08);
+    TEST_MSG("missing: vector %d cs %04x", vector, cs);
+    OK(uc_close(uc));
+
+    test_x86_protected_open(&uc, -1, inner, sizeof(inner) - 1);
+    test_x86_protected_gate(uc, 0x60, 0x18, 0x300016, 3);
+    test_x86_protected_task(uc);
+    OK(uc_emu_start(uc, 0x300000, 0x300017, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_SS, &ss));
+    OK(uc_mem_read(uc, 0x1000 + 0x50 + 5, &access, 1));
+    TEST_CHECK(ss == 0x50 && access == 0x93);
+    TEST_MSG("inner: ss %04x access %02x", ss, access);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20520,6 +20567,8 @@ TEST_LIST = {
     {"test_x86_far_transfer_marks_code_accessed",
      test_x86_far_transfer_marks_code_accessed},
     {"test_x86_inner_call_task_register", test_x86_inner_call_task_register},
+    {"test_x86_far_transfer_stack_segment",
+     test_x86_far_transfer_stack_segment},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

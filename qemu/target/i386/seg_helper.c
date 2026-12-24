@@ -4,8 +4,9 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: the limit bits in LAR; no null
- *  selector for LTR; far transfers mark code segments accessed; a task
- *  register without a TSS is a fault, not an abort.
+ *  selector for LTR; far transfers mark the segments they load accessed and
+ *  fault on a missing stack segment; a task register without a TSS is a
+ *  fault, not an abort.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1613,9 +1614,10 @@ void helper_load_seg(CPUX86State *env, int seg_reg, int selector)
 }
 
 /* A far transfer marks the code segment it enters accessed in its
- * descriptor table, as the load of any other segment register does. A
- * processor does so once the descriptor passes, before it checks the new
- * instruction pointer against the limit. */
+ * descriptor table, and the stack segment it changes to, as the load of
+ * any other segment register does. A processor does so once the
+ * descriptor passes, before it checks the new instruction pointer against
+ * the limit. */
 static void mark_segment_accessed(CPUX86State *env, int selector, uint32_t *e2,
                                   uintptr_t retaddr)
 {
@@ -2009,6 +2011,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                 if (!(ss_e2 & DESC_P_MASK)) {
                     raise_exception_err_ra(env, EXCP0A_TSS, ss & 0xfffc, GETPC());
                 }
+                mark_segment_accessed(env, ss, &ss_e2, GETPC());
 
                 sp_mask = get_sp_mask(ss_e2);
                 ssp = get_seg_base(ss_e1, ss_e2);
@@ -2309,8 +2312,10 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
                 raise_exception_err_ra(env, EXCP0D_GPF, new_ss & 0xfffc, retaddr);
             }
             if (!(ss_e2 & DESC_P_MASK)) {
-                raise_exception_err_ra(env, EXCP0B_NOSEG, new_ss & 0xfffc, retaddr);
+                /* a stack fault, not a segment-not-present one */
+                raise_exception_err_ra(env, EXCP0C_STACK, new_ss & 0xfffc, retaddr);
             }
+            mark_segment_accessed(env, new_ss, &ss_e2, retaddr);
             cpu_x86_load_seg_cache(env, R_SS, new_ss,
                                    get_seg_base(ss_e1, ss_e2),
                                    get_seg_limit(ss_e1, ss_e2),
