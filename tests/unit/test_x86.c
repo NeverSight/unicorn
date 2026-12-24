@@ -4,7 +4,7 @@
    access in a context; the XSAVE components in use in a context. */
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
    code, memory or block callback, and after a run started from one;
-   segment selector pushes. */
+   segment selector pushes; real-mode MOVBE. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12449,6 +12449,51 @@ static void test_x86_push_segment_selector(void)
     }
 }
 
+/* One real-mode engine with flat selectors of 0 over 128 KiB. */
+static void test_x86_real_mode_open(uc_engine **uc, const char *code,
+                                    size_t size)
+{
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, uc));
+    OK(uc_mem_map(*uc, 0, 0x20000, UC_PROT_ALL));
+    OK(uc_mem_write(*uc, 0x1000, code, size));
+}
+
+/* MOVBE, CRC32 and the other integer extensions at 0F 38 F0-FF are
+ * general-purpose instructions. With an operand-size prefix they went
+ * through the SSE checks, so they needed CR4.OSFXSR, which real mode
+ * leaves clear, and all of them stopped on CR0.TS and CR0.EM. */
+static void test_x86_integer_extensions_need_no_sse(void)
+{
+    /* movbe eax, [bx]; movbe [bx+4], ecx; crc32 edx, word [bx] */
+    static const char code[] = "\x66\x0f\x38\xf0\x07"
+                               "\x66\x0f\x38\xf1\x4f\x04"
+                               "\xf2\x0f\x38\xf1\x17";
+    static const uint64_t cr0_extra[] = {0, 8, 4, 12}; /* TS, EM */
+
+    for (size_t i = 0; i < sizeof(cr0_extra) / sizeof(cr0_extra[0]); i++) {
+        uc_engine *uc;
+        uint32_t value = 0x44332211, eax = 0, ecx = 0xaabbccdd, stored = 0;
+        uint32_t ebx = 0x3000, edx = 0;
+        uint64_t cr0 = 0;
+
+        test_x86_real_mode_open(&uc, code, sizeof(code) - 1);
+        OK(uc_mem_write(uc, 0x3000, &value, sizeof(value)));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+        OK(uc_reg_read(uc, UC_X86_REG_CR0, &cr0));
+        cr0 |= cr0_extra[i];
+        OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+        OK(uc_reg_read(uc, UC_X86_REG_EDX, &edx));
+        OK(uc_mem_read(uc, 0x3004, &stored, sizeof(stored)));
+        TEST_CHECK(eax == 0x11223344 && stored == 0xddccbbaa && edx != 0);
+        TEST_MSG("cr0 extra %llu: eax %08x stored %08x edx %08x",
+                 (unsigned long long)cr0_extra[i], eax, stored, edx);
+        OK(uc_close(uc));
+    }
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20073,6 +20118,8 @@ TEST_LIST = {
     {"test_x86_context_restore_load_target",
      test_x86_context_restore_load_target},
     {"test_x86_push_segment_selector", test_x86_push_segment_selector},
+    {"test_x86_integer_extensions_need_no_sse",
+     test_x86_integer_extensions_need_no_sse},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

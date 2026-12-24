@@ -4,7 +4,8 @@
  *  Copyright (c) 2003 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: counted execution and exit dependencies.
  * Modified by NeverD contributors, 2026-12-24: segment pushes with a 32-bit
- * operand size write two bytes on Intel models.
+ * operand size write two bytes on Intel models; the integer extensions at
+ * 0F 38 and 0F 3A F0-FF run whatever CR0.TS, CR0.EM and CR4.OSFXSR say.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -6384,6 +6385,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     SSEFunc_0_ppi sse_fn_ppi;
     SSEFunc_0_eppt sse_fn_eppt;
     MemOp ot;
+    bool integer_ext;
 
     b &= 0xff;
     /* F3 or F2 selects the operation even when 66 is also present. */
@@ -6589,12 +6591,17 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
             is_xmm = 1;
         }
     }
+    /* The integer extensions at 0F 38 F0-FF and 0F 3A F0-FF, such as MOVBE,
+     * CRC32, ADCX and RORX, are general-purpose instructions: CR0.TS, CR0.EM
+     * and CR4.OSFXSR do not apply to them. Their third opcode byte tells. */
+    integer_ext = (b == 0x38 || b == 0x3a) &&
+                  (translator_ldub(tcg_ctx, env, s->pc) & 0xf0) == 0xf0;
     /* simple MMX/SSE operation */
-    if (s->flags & HF_TS_MASK) {
+    if ((s->flags & HF_TS_MASK) && !integer_ext) {
         gen_exception(s, EXCP07_PREX, pc_start - s->cs_base);
         return;
     }
-    if (s->flags & HF_EM_MASK) {
+    if ((s->flags & HF_EM_MASK) && !integer_ext) {
     illegal_op:
         gen_illegal_opcode(s);
         return;
@@ -6604,6 +6611,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
         goto illegal_op;
     }
     if (is_xmm
+        && !integer_ext
         && !(s->flags & HF_OSFXSR_MASK)
         && ((b != 0x38 && b != 0x3a) || (s->prefix & PREFIX_DATA))) {
         goto unknown_op;
