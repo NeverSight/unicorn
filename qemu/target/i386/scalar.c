@@ -668,9 +668,13 @@ bool x86_can_link_pages(CPUState *cpu)
  * cache, and linking checks the block that is actually reached. */
 static unsigned cached_dispatcher(CPUState *cpu, target_ulong pc)
 {
-    TranslationBlock *tb =
-        atomic_read(&cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)]);
+    TranslationBlock *tb;
 
+    /* no run has translated anything yet, and the cache is not cleared */
+    if (cpu->tb_jmp_cache_raw) {
+        return 0;
+    }
+    tb = atomic_read(&cpu->tb_jmp_cache[tb_jmp_cache_hash_func(cpu->uc, pc)]);
     if (!tb || tb->pc != pc || tb->cs_base || tb->icount != 1 ||
         (tb_cflags(tb) & ~CF_CLUSTER_MASK)) {
         return 0;

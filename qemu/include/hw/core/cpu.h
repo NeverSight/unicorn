@@ -1,6 +1,8 @@
 /*
  * QEMU CPU model
  * Modified by NeverD contributors, 2026-12-19: track populated jump-cache groups.
+ * Modified by NeverD contributors, 2026-12-24: the jump cache is cleared when a
+ * run first needs it.
  *
  * Copyright (c) 2012 SUSE LINUX Products GmbH
  *
@@ -268,6 +270,11 @@ struct CPUState {
     bool crash_occurred;
     bool exit_request;
     bool in_exclusive_context;
+    /* A CPU made by cpu_zero_new() has not cleared its jump cache yet:
+     * cpu_tb_jmp_cache_ready() does, before a run first looks a block up.
+     * The flag lies in what was padding, so that the rest of the CPU state
+     * stays where it was. */
+    bool tb_jmp_cache_raw;
     uint32_t cflags_next_tb;
     /* updates protected by BQL */
     uint32_t interrupt_request;
@@ -342,6 +349,31 @@ static inline void cpu_tb_jmp_cache_set(CPUState *cpu, unsigned hash,
     QEMU_BUILD_BUG_ON(TB_JMP_CACHE_SIZE / TB_JMP_PAGE_SIZE > 64);
     cpu->tb_jmp_groups |= UINT64_C(1) << (hash >> TB_JMP_PAGE_BITS);
     cpu->tb_jmp_cache[hash] = tb;
+}
+
+/*
+ * Zeroes a new CPU object of SIZE bytes, all but its jump cache: 32 KiB
+ * that an engine which is never run, or runs without translating, has no
+ * use for.
+ */
+static inline void cpu_zero_new(CPUState *cpu, size_t size)
+{
+    const size_t before = offsetof(CPUState, tb_jmp_cache);
+    const size_t after = before + sizeof(cpu->tb_jmp_cache);
+
+    memset((void *)cpu, 0, before);
+    memset((char *)cpu + after, 0, size - after);
+    cpu->tb_jmp_cache_raw = true;
+}
+
+/* Before a block is looked up: the jump cache holds nothing but zeroes or
+ * blocks. */
+static inline void cpu_tb_jmp_cache_ready(CPUState *cpu)
+{
+    if (unlikely(cpu->tb_jmp_cache_raw)) {
+        memset(cpu->tb_jmp_cache, 0, sizeof(cpu->tb_jmp_cache));
+        cpu->tb_jmp_cache_raw = false;
+    }
 }
 
 static inline void cpu_tb_jmp_cache_clear_group(CPUState *cpu, unsigned group)

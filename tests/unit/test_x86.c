@@ -14753,6 +14753,57 @@ static void test_x86_x87_stack_fault_before_operand(void)
     OK(uc_close(uc));
 }
 
+/* A new engine clears its block lookup cache when a run first looks a
+ * block up, not when it is made. The memory of an engine that was closed
+ * comes back with that engine's blocks still in it: neither a block
+ * request, nor a removal, nor a run after a run without translation may
+ * take one of them for its own. */
+static void test_x86_jump_cache_first_use(void)
+{
+    /* cs: bswap eax; add eax, 42; jmp +1; int3: the prefix takes the
+     * translator, the rest alone runs without it */
+    static const char code[] = "\x2e\x0f\xc8\x83\xc0\x2a\xeb\x01\xcc";
+    uc_engine *uc;
+    uc_tb tb;
+    uint32_t eax;
+    int round;
+
+    for (round = 0; round < 6; round++) {
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        eax = 0x11223344;
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+        switch (round % 3) {
+        case 0:
+            /* a run that translates, to leave blocks behind */
+            OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+            break;
+        case 1:
+            /* a block request and a removal before any run */
+            OK(uc_ctl_request_cache(uc, 0x1000, &tb));
+            TEST_CHECK(tb.pc == 0x1000);
+            OK(uc_ctl_remove_cache(uc, 0x1000, 0x1010));
+            OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+            break;
+        default:
+            /* a run without translation, then one with it */
+            OK(uc_emu_start(uc, 0x1001, 0x1000 + sizeof(code) - 1, 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+            TEST_CHECK(eax == 0x44332211 + 42);
+            TEST_MSG("without translation: %x", eax);
+            eax = 0x11223344;
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+            OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+            break;
+        }
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+        TEST_CHECK(eax == 0x44332211 + 42);
+        TEST_MSG("round %d: %x", round, eax);
+        OK(uc_close(uc));
+    }
+}
+
 /* A far call, far return or IRET uses the stack through SS as a push or a
  * pop does: a slot that does not lie within the segment is #SS(0). */
 static void test_x86_far_transfer_stack_limit(void)
@@ -22670,6 +22721,7 @@ TEST_LIST = {
     {"test_x86_arpl_writes_when_raised", test_x86_arpl_writes_when_raised},
     {"test_x86_x87_stack_fault_before_operand",
      test_x86_x87_stack_fault_before_operand},
+    {"test_x86_jump_cache_first_use", test_x86_jump_cache_first_use},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},

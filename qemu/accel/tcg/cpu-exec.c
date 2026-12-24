@@ -21,7 +21,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  *  Modified by NeverD contributors, 2026-12-24: exception callbacks end the
- *  record of a run they started.
+ *  record of a run they started; a run clears the jump cache it finds raw.
  */
 
 #include "qemu/osdep.h"
@@ -790,6 +790,12 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
                 }
             }
 #endif
+            /* The jump cache is cleared before the first lookup. A run the
+             * scalar interpreter carries to its end never gets here. The
+             * test reads the CPU's own flag each time: a local variable
+             * that lived across the sigsetjmp above made every short run
+             * slower. */
+            cpu_tb_jmp_cache_ready(cpu);
             tb = tb_find(cpu, last_tb, tb_exit, cflags);
             if (unlikely(cpu->exit_request)) {
                 continue;
