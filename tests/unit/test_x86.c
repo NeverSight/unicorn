@@ -3,7 +3,8 @@
    MSR register access for unknown MSRs; flag register writes; register
    access in a context; the XSAVE components in use in a context. */
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
-   code, memory or block callback, and after a run started from one. */
+   code, memory or block callback, and after a run started from one;
+   segment selector pushes. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12389,6 +12390,65 @@ static void test_x86_context_restore_after_run(void)
     OK(uc_close(uc));
 }
 
+/* A segment selector push with a 32-bit operand size is a 2-byte write on
+ * Intel processors from the 486 on, which leaves the upper half of the
+ * stack slot as it was; AMD models store the zero-extended selector, and a
+ * 64-bit push always does. */
+static void test_x86_push_segment_selector(void)
+{
+    static const struct {
+        uc_mode mode;
+        int model;
+        const char *code;
+        uint64_t below; /* the 8 bytes below the old stack pointer after */
+        int width;      /* bytes the push moves the stack pointer by */
+    } cases[] = {
+        /* flat selectors, 0, in 32-bit and 64-bit code */
+        {UC_MODE_32, -1, "\x1e", 0xaaaa0000aaaaaaaaULL, 4},     /* push ds */
+        {UC_MODE_32, -1, "\x0f\xa0", 0xaaaa0000aaaaaaaaULL, 4}, /* push fs */
+        {UC_MODE_16, -1, "\x66\x1e", 0xaaaa002baaaaaaaaULL, 4}, /* o32 */
+        {UC_MODE_16, -1, "\x1e", 0x002baaaaaaaaaaaaULL, 2},     /* o16 */
+        {UC_MODE_32, UC_CPU_X86_EPYC, "\x1e", 0x00000000aaaaaaaaULL, 4},
+        {UC_MODE_64, -1, "\x0f\xa0", 0, 8},                     /* push fs */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        const uint64_t sp = 0x2100;
+        uint64_t below = 0, fill = 0xaaaaaaaaaaaaaaaaULL, sp_after = 0;
+        uint16_t ds = 0x2b;
+        size_t len = strlen(cases[i].code);
+        const int sp_reg = cases[i].mode == UC_MODE_64 ? UC_X86_REG_RSP
+                                                        : UC_X86_REG_ESP;
+
+        OK(uc_open(UC_ARCH_X86, cases[i].mode, &uc));
+        if (cases[i].model >= 0) {
+            OK(uc_ctl_set_cpu_model(uc, cases[i].model));
+        }
+        OK(uc_mem_map(uc, 0, 0x4000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, cases[i].code, len));
+        OK(uc_mem_write(uc, sp - 8, &fill, sizeof(fill)));
+        if (cases[i].mode == UC_MODE_16) {
+            /* A real-mode selector */
+            OK(uc_reg_write(uc, UC_X86_REG_DS, &ds));
+        }
+        OK(uc_reg_write(uc, sp_reg, &sp));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + len, 0, 0));
+        OK(uc_reg_read(uc, sp_reg, &sp_after));
+        if (cases[i].mode == UC_MODE_16) {
+            sp_after &= 0xffff;
+        } else if (cases[i].mode == UC_MODE_32) {
+            sp_after &= 0xffffffff;
+        }
+        OK(uc_mem_read(uc, sp - 8, &below, sizeof(below)));
+        TEST_CHECK(sp_after == sp - cases[i].width &&
+                   below == cases[i].below);
+        TEST_MSG("case %zu: sp %llx below %016llx", i,
+                 (unsigned long long)sp_after, (unsigned long long)below);
+        OK(uc_close(uc));
+    }
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20012,6 +20072,7 @@ TEST_LIST = {
     {"test_x86_context_restore_after_run", test_x86_context_restore_after_run},
     {"test_x86_context_restore_load_target",
      test_x86_context_restore_load_target},
+    {"test_x86_push_segment_selector", test_x86_push_segment_selector},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

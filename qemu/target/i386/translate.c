@@ -3,6 +3,8 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: counted execution and exit dependencies.
+ * Modified by NeverD contributors, 2026-12-24: segment pushes with a 32-bit
+ * operand size write two bytes on Intel models.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3102,6 +3104,32 @@ static void gen_push_v(DisasContext *s, TCGv val)
     }
 
     gen_op_st_v(s, d_ot | MO_STACK, val, s->A0);
+    gen_op_mov_reg_v(s, a_ot, R_ESP, new_esp);
+}
+
+/* Intel processors from the 486 on push a segment selector with a 32-bit
+ * operand size as a 2-byte write, leaving the rest of the stack slot as it
+ * was. Other vendors, and every 64-bit push, store the zero-extended
+ * selector. */
+static void gen_push_seg(DisasContext *s, CPUX86State *env, TCGv val)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    MemOp a_ot = mo_stacksize(s);
+    TCGv new_esp = s->A0;
+
+    if (mo_pushpop(s, s->dflag) != MO_32 || !IS_INTEL_CPU(env)) {
+        gen_push_v(s, val);
+        return;
+    }
+    tcg_gen_subi_tl(tcg_ctx, s->A0, tcg_ctx->cpu_regs[R_ESP], 4);
+    if (!CODE64(s)) {
+        if (s->addseg) {
+            new_esp = s->tmp4;
+            tcg_gen_mov_tl(tcg_ctx, new_esp, s->A0);
+        }
+        gen_lea_v_seg(s, a_ot, s->A0, R_SS, -1);
+    }
+    gen_op_st_v(s, MO_16 | MO_STACK, val, s->A0);
     gen_op_mov_reg_v(s, a_ot, R_ESP, new_esp);
 }
 
@@ -19896,12 +19924,12 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         if (CODE64(s))
             goto illegal_op;
         gen_op_movl_T0_seg(s, b >> 3);
-        gen_push_v(s, s->T0);
+        gen_push_seg(s, env, s->T0);
         break;
     case 0x1a0: /* push fs */
     case 0x1a8: /* push gs */
         gen_op_movl_T0_seg(s, (b >> 3) & 7);
-        gen_push_v(s, s->T0);
+        gen_push_seg(s, env, s->T0);
         break;
     case 0x07: /* pop es */
     case 0x17: /* pop ss */
