@@ -595,7 +595,8 @@ static inline bool uc_x86_trace_eligible(const uc_engine *uc)
 // it's complex to achieve so.
 /* Out of line: the address of its local would make each caller check its
  * stack on every call, and the exit checks run at every block start. */
-static inline QEMU_NOINLINE int uc_exits_contain(uc_engine *uc, uint64_t addr)
+static QEMU_NOINLINE QEMU_UNUSED_FUNC int uc_exits_contain(uc_engine *uc,
+                                                           uint64_t addr)
 {
     return g_tree_lookup(uc->ctl_exits, (gpointer)(&addr)) == (gpointer)1;
 }
