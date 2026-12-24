@@ -13813,6 +13813,117 @@ static void test_x86_64_sysret_stack_pointer(void)
     OK(uc_close(uc));
 }
 
+static void test_x86_step_trap_hook(uc_engine *uc, uint32_t intno, void *data)
+{
+    int *vector = data;
+
+    *vector = (int)intno;
+    OK(uc_emu_stop(uc));
+}
+
+/* MOV SS and POP SS hold the single-step trap back until the instruction
+ * after them has run. Of several such loads in a row only the first does:
+ * a processor traps after the second. The engine went on past each one. */
+static void test_x86_ss_loads_and_single_step(void)
+{
+    /* mov dx, ss; push ss; pushf; pop ax; or ax, 0x100; push ax; popf;
+     * then the loads, then inc bx; inc bx; inc bx */
+    static const char set_tf[] = "\x8c\xd2\x16\x9c\x58\x0d\x00\x01\x50\x9d";
+    static const struct {
+        const char *loads;
+        size_t size;
+        uint16_t bx; /* how many of the INCs run before the trap */
+    } cases[] = {
+        {"\x8e\xd2", 2, 1},                 /* mov ss, dx */
+        {"\x17", 1, 1},                     /* pop ss */
+        {"\x8e\xd2\x8e\xd2", 4, 0},         /* twice */
+        {"\x8e\xd2\x17", 3, 0},             /* mov ss, then pop ss */
+        {"\x17\x8e\xd2", 3, 0},             /* pop ss, then mov ss */
+        {"\x8e\xd2\x8e\xd2\x8e\xd2", 6, 0}, /* three: the trap follows the second */
+    };
+    uc_engine *uc;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char code[32];
+        size_t size = sizeof(set_tf) - 1;
+        uint16_t sp = 0x800, bx = 0, ip = 0;
+        uint16_t expected;
+        int vector = -1;
+        uc_hook hook;
+
+        memcpy(code, set_tf, size);
+        memcpy(code + size, cases[i].loads, cases[i].size);
+        size += cases[i].size;
+        /* three loads: the trap comes after the second of them */
+        expected = (uint16_t)(0x1000 + size - (cases[i].size == 6 ? 2 : 0) +
+                              cases[i].bx);
+        memcpy(code + size, "\x43\x43\x43", 3);
+        size += 3;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, 0, 0x2000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, size));
+        OK(uc_reg_write(uc, UC_X86_REG_SP, &sp));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_step_trap_hook,
+                       &vector, 1, 0));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + size, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_BX, &bx));
+        OK(uc_reg_read(uc, UC_X86_REG_IP, &ip));
+        TEST_CHECK(vector == 1 && bx == cases[i].bx && ip == expected);
+        TEST_MSG("case %d: vector %d bx %u ip %04x, expected ip %04x",
+                 (int)i, vector, bx, ip, expected);
+        OK(uc_close(uc));
+    }
+}
+
+typedef struct {
+    int count;
+    uint16_t ip[8];
+} test_x86_step_trace;
+
+static void test_x86_step_trace_hook(uc_engine *uc, uint32_t intno, void *data)
+{
+    test_x86_step_trace *trace = data;
+    uint16_t ip = 0;
+
+    OK(uc_reg_read(uc, UC_X86_REG_IP, &ip));
+    if (intno == 1 && trace->count < 8) {
+        trace->ip[trace->count] = ip;
+    }
+    trace->count++;
+}
+
+/* Single steps that go on after each trap. STI does not hold the trap back,
+ * and the MOV SS behind it is the first load of SS, not the second: the trap
+ * after it waits for one more instruction. */
+static void test_x86_sti_then_ss_load_single_step(void)
+{
+    /* 1000 mov dx, ss; 1002 pushf; 1003 pop ax; 1004 or ax, 0x100; 1007 push
+     * ax; 1008 popf; 1009 sti; 100a mov ss, dx; 100c inc bx; 100d inc bx */
+    static const char code[] =
+        "\x8c\xd2\x9c\x58\x0d\x00\x01\x50\x9d\xfb\x8e\xd2\x43\x43";
+    static const uint16_t expected[3] = {0x100a, 0x100d, 0x100e};
+    test_x86_step_trace trace = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    uint16_t sp = 0x800;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+    OK(uc_mem_map(uc, 0, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_SP, &sp));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_step_trace_hook, &trace,
+                   1, 0));
+    OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+    TEST_CHECK(trace.count == 3);
+    TEST_MSG("traps: %d", trace.count);
+    for (int i = 0; i < 3 && i < trace.count; i++) {
+        TEST_CHECK(trace.ip[i] == expected[i]);
+        TEST_MSG("trap %d at %04x, expected %04x", i, trace.ip[i],
+                 expected[i]);
+    }
+    OK(uc_close(uc));
+}
+
 /* A 32-bit or 64-bit engine starts with flat segments. It started with
  * empty ones, and the load of any one segment register works the stack's
  * width out from them all: after a write of FS, DS or CS alone in a
@@ -21558,6 +21669,9 @@ TEST_LIST = {
     {"test_x86_64_sysret_stack_pointer", test_x86_64_sysret_stack_pointer},
     {"test_x86_segment_load_keeps_stack_width",
      test_x86_segment_load_keeps_stack_width},
+    {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
+    {"test_x86_sti_then_ss_load_single_step",
+     test_x86_sti_then_ss_load_single_step},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

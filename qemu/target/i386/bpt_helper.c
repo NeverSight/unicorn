@@ -2,6 +2,8 @@
  *  i386 breakpoint helpers
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-24: a single-step trap ends
+ *  what STI has held back.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -237,6 +239,10 @@ void helper_single_step(CPUX86State *env)
 {
     check_hw_breakpoints(env, true);
     env->dr[6] |= DR6_BS;
+    /* The trap ends what STI has held back. Left standing, it made a load
+     * of SS after the trap look like the second of two such loads, which
+     * does not hold its own trap back. */
+    env->hflags &= ~HF_INHIBIT_IRQ_MASK;
     raise_exception(env, EXCP01_DB);
 }
 

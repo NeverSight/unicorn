@@ -11,7 +11,8 @@
  * descriptor table operand wraps with the effective address.
  * SGDT and SIDT store the whole base on Intel models. The x87 pointers are
  * linear addresses on models that deprecate FCS and FDS. SMSW fills a 32-bit
- * register. WRFSBASE and WRGSBASE check their base.
+ * register. WRFSBASE and WRGSBASE check their base. Of several loads of SS
+ * in a row only the first holds the single-step trap back.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3412,6 +3413,17 @@ static void gen_eob_inhibit_irq(DisasContext *s, bool inhibit)
 static void gen_eob(DisasContext *s)
 {
     gen_eob_worker(s, false, false);
+}
+
+/* End of block after MOV SS or POP SS: interrupts and the single-step trap
+ * wait until the next instruction has run. Of several such loads in a row
+ * only the first holds them back; a processor traps after the second. */
+static void gen_eob_ss_load(DisasContext *s)
+{
+    if (!(s->flags & HF_INHIBIT_IRQ_MASK)) {
+        s->tf = 0;
+    }
+    gen_eob_inhibit_irq(s, true);
 }
 
 /* Jump to register */
@@ -19984,8 +19996,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         if (s->base.is_jmp) {
             gen_jmp_im(s, s->pc - s->cs_base);
             if (reg == R_SS) {
-                s->tf = 0;
-                gen_eob_inhibit_irq(s, true);
+                gen_eob_ss_load(s);
             } else {
                 gen_eob(s);
             }
@@ -20054,8 +20065,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         if (s->base.is_jmp) {
             gen_jmp_im(s, s->pc - s->cs_base);
             if (reg == R_SS) {
-                s->tf = 0;
-                gen_eob_inhibit_irq(s, true);
+                gen_eob_ss_load(s);
             } else {
                 gen_eob(s);
             }
