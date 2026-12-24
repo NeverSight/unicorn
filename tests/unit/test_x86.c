@@ -13697,6 +13697,51 @@ static void test_x86_64_lar_lsl_system_descriptors(void)
     }
 }
 
+/* LTR and LLDT in 64-bit code take a 16-byte descriptor: its upper half
+ * holds no type, and the base is a canonical address. Long mode has no
+ * 16-bit TSS for LTR. In 32-bit code under long mode they take the lower
+ * eight bytes alone, with a 32-bit base. */
+static void test_x86_64_ltr_lldt(void)
+{
+    static const struct {
+        const char *code; /* mov ax, selector; ltr / lldt ax */
+        int vector;
+    } cases[] = {
+        {"\x66\xb8\x48\x00\x0f\x00\xd8", -1}, /* ltr: a 64-bit TSS */
+        {"\x66\xb8\x58\x00\x0f\x00\xd8", 13}, /* ltr: base not canonical */
+        {"\x66\xb8\x78\x00\x0f\x00\xd8", 13}, /* ltr: a 16-bit TSS */
+        {"\x66\xb8\x68\x00\x0f\x00\xd0", 13}, /* lldt: a type above */
+    };
+    /* push 0x30; lea rax, [rip + 3]; push rax; retfq; then in 32-bit code:
+     * mov ax, 0x58; ltr ax; mov ax, 0x68; lldt ax */
+    static const char compat[] =
+        "\x6a\x30\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcb"
+        "\x66\xb8\x58\x00\x0f\x00\xd8\x66\xb8\x68\x00\x0f\x00\xd0";
+    uc_engine *uc;
+    uc_x86_mmr tr, ldtr;
+    int vector;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        test_x86_long_open(&uc, cases[i].code, 7);
+        vector = test_x86_long_run(uc, 0x300007);
+        TEST_CHECK(vector == cases[i].vector);
+        TEST_MSG("case %zu: vector %d", i, vector);
+        OK(uc_close(uc));
+    }
+    memset(&tr, 0, sizeof(tr));
+    memset(&ldtr, 0, sizeof(ldtr));
+    test_x86_long_open(&uc, compat, sizeof(compat) - 1);
+    vector = test_x86_long_run(uc, 0x300000 + sizeof(compat) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_TR, &tr));
+    OK(uc_reg_read(uc, UC_X86_REG_LDTR, &ldtr));
+    TEST_CHECK(vector == -1 && tr.selector == 0x58 && tr.base == 0x1800 &&
+               ldtr.selector == 0x68 && ldtr.base == 0x2000);
+    TEST_MSG("compat: vector %d tr %04x %llx ldtr %04x %llx", vector,
+             tr.selector, (unsigned long long)tr.base, ldtr.selector,
+             (unsigned long long)ldtr.base);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21367,6 +21412,7 @@ TEST_LIST = {
     {"test_x86_pushf_clears_rf", test_x86_pushf_clears_rf},
     {"test_x86_64_lar_lsl_system_descriptors",
      test_x86_64_lar_lsl_system_descriptors},
+    {"test_x86_64_ltr_lldt", test_x86_64_ltr_lldt},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

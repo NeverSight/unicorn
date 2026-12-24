@@ -14,7 +14,8 @@
  *  refuse a code segment with L and D; returns take a null stack selector for
  *  64-bit code alone, keep the base of a segment they make null, leave the
  *  data segments alone at their own level, restore VIF and VIP at CPL 0 and
- *  ignore VM; SYSRET, SYSEXIT, LAR and LSL follow the processor there.
+ *  ignore VM; SYSRET, SYSEXIT, LAR, LSL, LTR and LLDT follow the processor
+ *  there.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1378,7 +1379,9 @@ void helper_lldt(CPUX86State *env, int selector)
         dt = &env->gdt;
         index = selector & ~7;
 #ifdef TARGET_X86_64
-        if (env->hflags & HF_LMA_MASK) {
+        /* 16 bytes in 64-bit code; compatibility mode takes the lower
+         * eight, and a 32-bit base from them. */
+        if (env->hflags & HF_CS64_MASK) {
             entry_limit = 15;
         } else
 #endif
@@ -1398,10 +1401,18 @@ void helper_lldt(CPUX86State *env, int selector)
             raise_exception_err_ra(env, EXCP0B_NOSEG, selector & 0xfffc, GETPC());
         }
 #ifdef TARGET_X86_64
-        if (env->hflags & HF_LMA_MASK) {
-            uint32_t e3;
+        if (env->hflags & HF_CS64_MASK) {
+            uint32_t e3, e4;
 
             e3 = cpu_ldl_kernel_ra(env, ptr + 8, GETPC());
+            e4 = cpu_ldl_kernel_ra(env, ptr + 12, GETPC());
+            /* The descriptor's upper half holds no type, and the base is
+             * a canonical address. */
+            if (((e4 >> DESC_TYPE_SHIFT) & 0x1f) ||
+                !x86_canonical_value(env, get_seg_base(e1, e2) |
+                                     ((uint64_t)e3 << 32))) {
+                raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
+            }
             load_seg_cache_raw_dt(&env->ldt, e1, e2);
             env->ldt.base |= (target_ulong)e3 << 32;
         } else
@@ -1431,7 +1442,9 @@ void helper_ltr(CPUX86State *env, int selector)
         dt = &env->gdt;
         index = selector & ~7;
 #ifdef TARGET_X86_64
-        if (env->hflags & HF_LMA_MASK) {
+        /* 16 bytes in 64-bit code; compatibility mode takes the lower
+         * eight, and a 32-bit base from them. */
+        if (env->hflags & HF_CS64_MASK) {
             entry_limit = 15;
         } else
 #endif
@@ -1445,20 +1458,26 @@ void helper_ltr(CPUX86State *env, int selector)
         e1 = cpu_ldl_kernel_ra(env, ptr, GETPC());
         e2 = cpu_ldl_kernel_ra(env, ptr + 4, GETPC());
         type = (e2 >> DESC_TYPE_SHIFT) & 0xf;
+        /* Long mode has no 16-bit TSS. */
         if ((e2 & DESC_S_MASK) ||
-            (type != 1 && type != 9)) {
+            (type != 1 && type != 9) ||
+            (type == 1 && (env->hflags & HF_LMA_MASK))) {
             raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
         }
         if (!(e2 & DESC_P_MASK)) {
             raise_exception_err_ra(env, EXCP0B_NOSEG, selector & 0xfffc, GETPC());
         }
 #ifdef TARGET_X86_64
-        if (env->hflags & HF_LMA_MASK) {
+        if (env->hflags & HF_CS64_MASK) {
             uint32_t e3, e4;
 
             e3 = cpu_ldl_kernel_ra(env, ptr + 8, GETPC());
             e4 = cpu_ldl_kernel_ra(env, ptr + 12, GETPC());
-            if ((e4 >> DESC_TYPE_SHIFT) & 0xf) {
+            /* The upper half holds no type, and the base is a canonical
+             * address. */
+            if (((e4 >> DESC_TYPE_SHIFT) & 0xf) ||
+                !x86_canonical_value(env, get_seg_base(e1, e2) |
+                                     ((uint64_t)e3 << 32))) {
                 raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
             }
             load_seg_cache_raw_dt(&env->tr, e1, e2);
