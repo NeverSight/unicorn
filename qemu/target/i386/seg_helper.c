@@ -13,7 +13,8 @@
  *  32-bit code a 32-bit stack pointer, take canonical or 32-bit targets and
  *  refuse a code segment with L and D; returns take a null stack selector for
  *  64-bit code alone, keep the base of a segment they make null, leave the
- *  data segments alone at their own level and restore VIF and VIP at CPL 0.
+ *  data segments alone at their own level, restore VIF and VIP at CPL 0 and
+ *  ignore VM.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2316,7 +2317,9 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
             new_cs &= 0xffff;
             if (is_iret) {
                 POPL_RA(ssp, sp, sp_mask, new_eflags, retaddr);
-                if (new_eflags & VM_MASK) {
+                /* Long mode has no virtual-8086 mode to return to: VM in
+                 * the frame means nothing there. */
+                if ((new_eflags & VM_MASK) && !(env->hflags & HF_LMA_MASK)) {
                     goto return_to_vm86;
                 }
             }

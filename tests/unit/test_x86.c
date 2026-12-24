@@ -13452,6 +13452,37 @@ static void test_x86_iret_restores_vif_vip(void)
     OK(uc_close(uc));
 }
 
+/* Long mode has no virtual-8086 mode. IRET with a 32-bit operand size took
+ * VM in its frame for a return to it all the same, and loaded six more
+ * doublewords as real-mode segments. */
+static void test_x86_64_iretd_ignores_vm(void)
+{
+    /* sub rsp, 20; mov dword [rsp], 0x300040; mov dword [rsp + 4], 8;
+     * mov dword [rsp + 8], 0x20002; mov dword [rsp + 12], 0x200700;
+     * mov dword [rsp + 16], 0x10; iretd */
+    static const char code[] =
+        "\x48\x83\xec\x14\xc7\x04\x24\x40\x00\x30\x00\xc7\x44\x24\x04\x08\x00"
+        "\x00\x00\xc7\x44\x24\x08\x02\x00\x02\x00\xc7\x44\x24\x0c\x00\x07\x20"
+        "\x00\xc7\x44\x24\x10\x10\x00\x00\x00\xcf";
+    uc_engine *uc;
+    uint64_t rip = 0, rsp = 0, rflags = 0;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    vector = test_x86_long_run(uc, 0x300040);
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_RFLAGS, &rflags));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x08 && rip == 0x300040 &&
+               rsp == 0x200700 && !(rflags & 0x20000));
+    TEST_MSG("vector %d cs %04x rip %llx rsp %llx rflags %llx", vector, cs,
+             (unsigned long long)rip, (unsigned long long)rsp,
+             (unsigned long long)rflags);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21111,6 +21142,7 @@ TEST_LIST = {
     {"test_x86_64_iret_same_level_segments",
      test_x86_64_iret_same_level_segments},
     {"test_x86_iret_restores_vif_vip", test_x86_iret_restores_vif_vip},
+    {"test_x86_64_iretd_ignores_vm", test_x86_64_iretd_ignores_vm},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
