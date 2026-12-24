@@ -6,6 +6,7 @@
    writes to a context keep to its state. */
 /* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 /* Modified by NeverD contributors, 2026-12-24: CR8 is the task priority MOV CR8 keeps. */
+/* Modified by NeverD contributors, 2026-12-24: a 32-bit or 64-bit engine starts with flat segments. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -96,6 +97,28 @@ static void x86_release(void *ctx)
     }
 
     free(xcc->model);
+}
+
+/* The segments a 32-bit or 64-bit engine starts with: flat ones, with the
+ * attributes its hidden flags already claim. The load of any one segment
+ * register works those flags out again from all of them, so with empty
+ * ones the first such load, a write of FS for a thread block for one,
+ * turned the stack into a 16-bit one. code is the size attribute of the
+ * code segment: D for 32-bit code, L for 64-bit code. */
+static void flat_segments(CPUX86State *env, uint32_t code)
+{
+    const uint32_t data = DESC_G_MASK | DESC_B_MASK | DESC_P_MASK |
+                          DESC_S_MASK | DESC_W_MASK | DESC_A_MASK;
+    int seg;
+
+    for (seg = 0; seg < 6; seg++) {
+        env->segs[seg].selector = 0;
+        env->segs[seg].base = 0;
+        env->segs[seg].limit = 0xffffffff;
+        env->segs[seg].flags = data;
+    }
+    env->segs[R_CS].flags = DESC_G_MASK | code | DESC_P_MASK | DESC_S_MASK |
+                            DESC_CS_MASK | DESC_R_MASK | DESC_A_MASK;
 }
 
 static void reg_reset(struct uc_struct *uc)
@@ -194,12 +217,14 @@ static void reg_reset(struct uc_struct *uc)
         break;
     case UC_MODE_32:
         env->hflags |= HF_CS32_MASK | HF_SS32_MASK | HF_OSFXSR_MASK;
+        flat_segments(env, DESC_B_MASK);
         break;
     case UC_MODE_64:
         env->hflags |= HF_CS32_MASK | HF_SS32_MASK | HF_CS64_MASK |
                        HF_LMA_MASK | HF_OSFXSR_MASK;
         env->hflags &= ~(HF_ADDSEG_MASK);
         env->efer |= MSR_EFER_LMA | MSR_EFER_LME; // extended mode activated
+        flat_segments(env, DESC_L_MASK);
 
         /* If we are operating in 64bit mode then add the Long Mode flag
          * to the CPUID feature flag

@@ -8,7 +8,8 @@
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
    levels and the task register in protected mode; CR0.ET in real mode; far
    transfers, returns, SYSRET, SYSEXIT, segment bases, CR8, PUSHF and system
-   descriptors in long mode; the lookup of an exit address between runs. */
+   descriptors in long mode; the lookup of an exit address between runs; the
+   segments a new engine starts with. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13788,6 +13789,75 @@ static void test_x86_64_exit_invalidation_is_quiet(void)
     OK(uc_close(uc));
 }
 
+/* A 32-bit or 64-bit engine starts with flat segments. It started with
+ * empty ones, and the load of any one segment register works the stack's
+ * width out from them all: after a write of FS, DS or CS alone in a
+ * 32-bit engine, or a far jump into 32-bit code in a 64-bit one, a push
+ * went through a 16-bit stack pointer. */
+static void test_x86_segment_load_keeps_stack_width(void)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0, 0, 0, 0,    0,    0,
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 08: 32-bit code */
+        0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0, /* 10: data */
+        0,    0,    0, 0, 0, 0x9b, 0x20, 0, /* 18: 64-bit code */
+    };
+    static const int regs[3] = {UC_X86_REG_FS, UC_X86_REG_DS, UC_X86_REG_CS};
+    static const char push_pop[] = "\x50\x5b"; /* push eax; pop ebx */
+    /* mov dword [0x300040], 0x300030; mov word [0x300044], 8;
+     * jmp far [0x300040]; at 0x300030, 32-bit: push eax; pop ebx */
+    static const char jump[] =
+        "\xc7\x04\x25\x40\x00\x30\x00\x30\x00\x30\x00\x66\xc7\x04\x25\x44\x00"
+        "\x30\x00\x08\x00\xff\x2c\x25\x40\x00\x30\x00";
+    uc_x86_mmr gdtr = {0, 0x1000, sizeof(gdt) - 1, 0};
+    uc_engine *uc;
+
+    for (int i = 0; i < 3; i++) {
+        uint32_t esp = 0x200800, eax = 0x11223344, ebx = 0;
+        uint16_t selector = regs[i] == UC_X86_REG_CS ? 0x08 : 0x10;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x300000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, gdt, sizeof(gdt)));
+        OK(uc_mem_write(uc, 0x300000, push_pop, sizeof(push_pop) - 1));
+        OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+        OK(uc_reg_write(uc, regs[i], &selector));
+        OK(uc_reg_write(uc, UC_X86_REG_ESP, &esp));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+        OK(uc_emu_start(uc, 0x300000, 0x300002, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_read(uc, UC_X86_REG_ESP, &esp));
+        TEST_CHECK(ebx == 0x11223344 && esp == 0x200800);
+        TEST_MSG("register %d: ebx %08x esp %08x", i, ebx, esp);
+        OK(uc_close(uc));
+    }
+    {
+        uint64_t rsp = 0x200800, rax = 0x11223344, rbx = 0;
+        uint16_t cs = 0x18;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x300000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, gdt, sizeof(gdt)));
+        OK(uc_mem_write(uc, 0x300000, jump, sizeof(jump) - 1));
+        OK(uc_mem_write(uc, 0x300030, push_pop, sizeof(push_pop) - 1));
+        OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+        OK(uc_reg_write(uc, UC_X86_REG_CS, &cs));
+        OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+        OK(uc_emu_start(uc, 0x300000, 0x300032, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
+        OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+        TEST_CHECK(rbx == 0x11223344 && rsp == 0x200800);
+        TEST_MSG("64-bit: rbx %llx rsp %llx", (unsigned long long)rbx,
+                 (unsigned long long)rsp);
+        OK(uc_close(uc));
+    }
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21461,6 +21531,8 @@ TEST_LIST = {
     {"test_x86_64_ltr_lldt", test_x86_64_ltr_lldt},
     {"test_x86_64_exit_invalidation_is_quiet",
      test_x86_64_exit_invalidation_is_quiet},
+    {"test_x86_segment_load_keeps_stack_width",
+     test_x86_segment_load_keeps_stack_width},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
