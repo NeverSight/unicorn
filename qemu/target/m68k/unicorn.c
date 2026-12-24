@@ -4,6 +4,7 @@
 /* Modified by NeverD contributors, 2026-12-23: the FPU registers, FPSR
    with the accrued exceptions, CACR on ColdFire; no SR, CACR or FPCR writes
    to a context. */
+/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -311,5 +312,6 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = m68k_get_pc;
     uc->cpus_init = m68k_cpus_init;
     uc->cpu_context_size = offsetof(CPUM68KState, end_reset_fields);
+    UC_GPR_STATE(uc, CPUM68KState, dregs, aregs);
     uc_common_init(uc);
 }

@@ -1,5 +1,7 @@
 /* Original Thumb instruction tests, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
+/* Modified by NeverD contributors, 2026-12-24: a context restored from a
+ * code callback. */
 #include "unicorn_test.h"
 
 static const uint64_t code_start = 0x10000;
@@ -186,8 +188,59 @@ static void test_arm_thumb_exit_keeps_state(void)
     OK(uc_close(uc));
 }
 
+static uc_context *thumb_restore_ctx;
+static int thumb_restore_calls, thumb_restore_at;
+
+static void thumb_restore_cb(uc_engine *uc, uint64_t address, uint32_t size,
+                             void *user_data)
+{
+    if (thumb_restore_calls++ == thumb_restore_at) {
+        OK(uc_context_restore(uc, thumb_restore_ctx));
+    }
+}
+
+/* A context restored from a code callback goes on from its PC, which is
+ * the instruction's own address when the callback runs for that one: the
+ * block then goes on without running the callback again, though the PC
+ * has the Thumb bit. */
+static void test_arm_thumb_context_restore_in_hook(void)
+{
+    static const uint8_t code[10] = {0x01, 0x30, 0x01, 0x30,  /* adds r0, #1 */
+                                     0x01, 0x31, 0x01, 0x31,  /* adds r1, #1 */
+                                     0x01, 0x31};
+    static const struct {
+        int at, calls;
+    } cases[] = {{2, 8}, {0, 5}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint32_t r0 = 0, r1 = 0, pc = 0x10001;
+
+        OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB, &uc));
+        OK(uc_mem_map(uc, 0x10000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x10000, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_ARM_REG_PC, &pc));
+        OK(uc_context_alloc(uc, &thumb_restore_ctx));
+        OK(uc_context_save(uc, thumb_restore_ctx));
+        thumb_restore_calls = 0;
+        thumb_restore_at = cases[i].at;
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, thumb_restore_cb, NULL, 1, 0));
+        OK(uc_emu_start(uc, 0x10001, 0x10000 + sizeof(code), 0, 0));
+        OK(uc_reg_read(uc, UC_ARM_REG_R0, &r0));
+        OK(uc_reg_read(uc, UC_ARM_REG_R1, &r1));
+        TEST_CHECK(r0 == 2 && r1 == 3 && thumb_restore_calls == cases[i].calls);
+        TEST_MSG("restore at %d: r0 %u r1 %u calls %d", cases[i].at, r0, r1,
+                 thumb_restore_calls);
+        OK(uc_context_free(thumb_restore_ctx));
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_arm_t32_store_pc_base", test_arm_t32_store_pc_base},
              {"test_arm_yield", test_arm_yield},
              {"test_arm_cortex_m_models", test_arm_cortex_m_models},
              {"test_arm_thumb_exit_keeps_state", test_arm_thumb_exit_keeps_state},
+             {"test_arm_thumb_context_restore_in_hook",
+              test_arm_thumb_context_restore_in_hook},
              {NULL, NULL}};

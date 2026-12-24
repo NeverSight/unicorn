@@ -6,6 +6,7 @@
  * Modified by NeverD contributors, 2026-12-23: YIELD and WFE do not stop a
  * run; a run's exit keeps the Thumb state; register access in a context keeps
  * to its state. */
+/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -920,6 +921,7 @@ void uc_init(struct uc_struct *uc)
     uc->insn_hook_validate = arm_insn_hook_validate;
     uc->opcode_hook_invalidate = arm_opcode_hook_invalidate;
     uc->cpu_context_size = CONTEXT_COPYSIZE + CONTEXT_ZEROSIZE;
+    UC_GPR_STATE(uc, CPUARMState, regs, regs);
     uc->context_size = uc_arm_context_size;
     uc->context_save = uc_arm_context_save;
     uc->context_restore = uc_arm_context_restore;

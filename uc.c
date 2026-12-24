@@ -7,7 +7,10 @@
  * snapshots: the mapped blocks sorted by where they
  * are mapped, a restore that frees the copies before it unmaps and maps the
  * region mapped first back, and regions mapped since a snapshot unmapped for
- * good. */
+ * good.
+ * Modified by NeverD contributors, 2026-12-24: a context restored from a
+ * callback goes on from its PC, which leaves the block unless the callback
+ * restores the address it runs for. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -626,6 +629,8 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
  * register write API. */
 static inline void request_pc_change(uc_engine *uc)
 {
+    /* The run goes on from a new PC, not from a callback's address. */
+    uc->nested_trace = false;
     uc->quit_request = true;
     uc->skip_sync_pc_on_exit = true;
     break_translation_loop(uc);
@@ -1616,6 +1621,21 @@ static inline uc_err take_run_error(uc_engine *uc)
     return err;
 }
 
+/* In a callback, the address it runs for: the PC, which a run sets to
+ * that address before each call, unless a run started from the callback
+ * has moved it and nothing has run since. */
+static uint64_t callback_pc(uc_engine *uc)
+{
+    const uint64_t pc = uc->get_pc(uc);
+
+    if (uc->nested_trace && pc == uc->nested_exit_pc &&
+        !memcmp((char *)uc->cpu->env_ptr + uc->cpu_gpr_offset,
+                uc->nested_gprs, uc->cpu_gpr_size)) {
+        return uc->nested_trace_pc;
+    }
+    return pc;
+}
+
 /* Only a callback can suspend another run. Keep the outer x86
  * instruction budget live across both normal and failed nested starts. */
 static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
@@ -1629,10 +1649,17 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
     size_t saved_counter = uc->emu_counter;
     const uint64_t outer_timeout = uc->timeout;
     const int64_t outer_deadline = timeout ? save_emu_timer(uc) : 0;
+    /* The callback that starts this run goes on after it. */
+    const uint64_t trace_pc = callback_pc(uc);
     reset_run(uc);
     ++uc->nested_level;
     uc_err err = start_vm(uc, begin, until, timeout, count);
     --uc->nested_level;
+    uc->nested_trace_pc = trace_pc;
+    uc->nested_exit_pc = uc->get_pc(uc);
+    memcpy(uc->nested_gprs, (char *)uc->cpu->env_ptr + uc->cpu_gpr_offset,
+           uc->cpu_gpr_size);
+    uc->nested_trace = true;
     /* The outer run resumes inside a callback with its own exit. */
     if (uc->refresh_fast_guard) {
         uc->refresh_fast_guard(uc);
@@ -1659,6 +1686,7 @@ QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
     reset_run(uc);
     UC_INIT(uc);
     uc->nested_level = 1;
+    uc->nested_trace = false;
     uc_err err = UC_ERR_OK;
 
 #ifdef UNICORN_HAS_X86
@@ -2995,15 +3023,30 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
     }
 
     if (uc->context_content & UC_CTL_CONTEXT_CPU) {
+        const uint64_t trace_pc = uc->nested_level ? callback_pc(uc) : 0;
+
         if (!uc->context_restore) {
             memcpy(uc->cpu->env_ptr, context->data, context->context_size);
-            restore_jit_state(uc);
-            return UC_ERR_OK;
+            ret = UC_ERR_OK;
         } else {
             ret = uc->context_restore(uc, context);
-            restore_jit_state(uc);
-            return ret;
         }
+        /* In a callback, the restored state has its own PC: the block in
+         * flight stops, as for a PC write, and the run goes on from that
+         * PC. A callback that restores the address it runs for lets the
+         * block go on, which reloads the registers after it. The Thumb and
+         * MIPS16 bits of a PC are not part of the address. */
+        if (ret == UC_ERR_OK && uc->nested_level) {
+            uint64_t mask = ~(uint64_t)0;
+            if (uc->arch == UC_ARCH_ARM || uc->arch == UC_ARCH_MIPS) {
+                mask = ~(uint64_t)1;
+            }
+            if ((uc->get_pc(uc) & mask) != (trace_pc & mask)) {
+                request_pc_change(uc);
+            }
+        }
+        restore_jit_state(uc);
+        return ret;
     }
     return UC_ERR_OK;
 }

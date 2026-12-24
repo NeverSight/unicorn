@@ -3,6 +3,7 @@
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-23: the DSP accumulators and
    DSPControl fields; the MSA vector registers and MSACSR. */
+/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -430,5 +431,6 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = mips_get_pc;
     uc->cpus_init = mips_cpus_init;
     uc->cpu_context_size = offsetof(CPUMIPSState, end_reset_fields);
+    UC_GPR_STATE(uc, CPUMIPSState, active_tc.gpr, active_tc.gpr);
     uc_common_init(uc);
 }

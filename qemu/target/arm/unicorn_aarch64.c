@@ -5,6 +5,7 @@
  * coprocessor registers the register API cannot access.
  * Modified by NeverD contributors, 2026-12-23: register access in a context
  * keeps to its state. */
+/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -651,6 +652,7 @@ void uc_init(struct uc_struct *uc)
     uc->context_size = arm64_context_size;
     uc->context_save = arm64_context_save;
     uc->context_restore = arm64_context_restore;
+    UC_GPR_STATE(uc, CPUARMState, xregs, xregs);
     uc->pauth_sign = arm64_pauth_sign;
     uc->pauth_strip = arm64_pauth_strip;
     uc->pauth_auth = arm64_pauth_auth;
