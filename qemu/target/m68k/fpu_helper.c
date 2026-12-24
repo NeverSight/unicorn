@@ -19,8 +19,11 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-23: unnormal operands are
-   normalized before arithmetic; FPSR with the accrued exceptions; the
-   quotient byte of FMOD and FREM; FETOXM1. */
+   normalized before arithmetic, and infinity and NaN operands take one
+   form; rounding to the precision keeps infinities and NaNs, and applies
+   to FINT, FINTRZ, FMOD and FREM;
+   FPSR with the accrued exceptions; the quotient byte of FMOD and FREM;
+   FETOXM1. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -65,26 +68,35 @@ static const floatx80 fpu_rom[128] = {
  * normalized, or for a denormal or a zero when the value is too small: the
  * 68881 takes it so, and the 68040's software package for the data types
  * it traps. This port's floatx80 arithmetic assumes the integer bit is set
- * for such exponents, so the operand is normalized first. Infinities and
- * NaNs keep their encoding.
+ * for such exponents, so the operand is normalized first. For an infinity
+ * or a NaN the integer bit does not matter: an infinity takes the m68k
+ * form, with the bit clear, and a NaN the bit set, so that its payload
+ * carries into results and conversions, which give NaNs with the bit set,
+ * as upstream QEMU does.
  */
-static floatx80 fp_in(const FPReg *r)
+static floatx80 fp_canon(floatx80 a, bool nan_integer_bit)
 {
-    floatx80 a = r->d;
     int exp = a.high & 0x7fff;
 
-    if (exp != 0 && exp != 0x7fff && !(a.low >> 63)) {
+    if (exp == 0x7fff) {
+        if (!(a.low << 1)) {
+            a.low = 0;
+        } else if (nan_integer_bit) {
+            a.low |= 1ULL << 63;
+        }
+    } else if (exp != 0 && !(a.low >> 63)) {
         if (a.low == 0) {
             a.high &= 0x8000;
         } else {
             int shift = clz64(a.low);
 
-            if (shift < exp) {
+            if (shift <= exp) {
+                /* to the field 0 at least, which has the same scale */
                 a.low <<= shift;
                 a.high = (a.high & 0x8000) | (exp - shift);
             } else {
-                /* a denormal, whose exponent field 0 stands for 1 */
-                a.low <<= exp - 1;
+                /* a denormal */
+                a.low <<= exp;
                 a.high &= 0x8000;
             }
         }
@@ -92,9 +104,55 @@ static floatx80 fp_in(const FPReg *r)
     return a;
 }
 
+static floatx80 fp_in(const FPReg *r)
+{
+    return fp_canon(r->d, true);
+}
+
+/* An operand converted to an integer, whose conversion counts on the
+   integer bit of an infinity to saturate */
+static floatx80 fp_in_int(const FPReg *r)
+{
+    floatx80 a = fp_canon(r->d, true);
+
+    if ((a.high & 0x7fff) == 0x7fff && !(a.low << 1)) {
+        a.low = 1ULL << 63;
+    }
+    return a;
+}
+
+/*
+ * An operand of the transcendental and decomposition instructions, whose
+ * code comes from the 68040's software package: it quiets a signaling NaN
+ * and returns a quiet one as it is, with its integer bit, as upstream QEMU
+ * does.
+ */
+static floatx80 fp_in_fpsp(const FPReg *r)
+{
+    return fp_canon(r->d, false);
+}
+
+/*
+ * Rounds to the current rounding precision. floatx80_round re-rounds the
+ * fields as they are, and takes an infinity or a NaN, whose exponent is
+ * 0x7fff, for an overflow. An infinity stays as it is, and a NaN takes the
+ * integer bit and keeps its payload and kind, with no exception, as
+ * upstream QEMU rounds one.
+ */
+static floatx80 fp_round(floatx80 a, float_status *s)
+{
+    if ((a.high & 0x7fff) == 0x7fff) {
+        if (a.low << 1) {
+            a.low |= 1ULL << 63;
+        }
+        return a;
+    }
+    return floatx80_round(a, s);
+}
+
 int32_t HELPER(reds32)(CPUM68KState *env, FPReg *val)
 {
-    return floatx80_to_int32(fp_in(val), &env->fp_status);
+    return floatx80_to_int32(fp_in_int(val), &env->fp_status);
 }
 
 float32 HELPER(redf32)(CPUM68KState *env, FPReg *val)
@@ -122,9 +180,12 @@ float64 HELPER(redf64)(CPUM68KState *env, FPReg *val)
     return floatx80_to_float64(fp_in(val), &env->fp_status);
 }
 
+/* FINT, FINTRZ, FMOD and FREM round their results to the precision FPCR
+   selects, as the other arithmetic does */
 void HELPER(firound)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_round_to_int(fp_in(val), &env->fp_status);
+    res->d = fp_round(floatx80_round_to_int(fp_in(val), &env->fp_status),
+                      &env->fp_status);
 }
 
 static void m68k_restore_precision_mode(CPUM68KState *env)
@@ -189,6 +250,8 @@ void HELPER(fitrunc)(CPUM68KState *env, FPReg *res, FPReg *val)
     int rounding_mode = get_float_rounding_mode(&env->fp_status);
     set_float_rounding_mode(float_round_to_zero, &env->fp_status);
     res->d = floatx80_round_to_int(fp_in(val), &env->fp_status);
+    /* toward zero to the precision too, as upstream QEMU rounds it */
+    res->d = fp_round(res->d, &env->fp_status);
     set_float_rounding_mode(rounding_mode, &env->fp_status);
 }
 
@@ -282,14 +345,14 @@ void HELPER(set_fpsr)(CPUM68KState *env, uint32_t val)
 void HELPER(fsround)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(32);
-    res->d = floatx80_round(fp_in(val), &env->fp_status);
+    res->d = fp_round(fp_in(val), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fdround)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(64);
-    res->d = floatx80_round(fp_in(val), &env->fp_status);
+    res->d = fp_round(fp_in(val), &env->fp_status);
     PREC_END();
 }
 
@@ -314,39 +377,39 @@ void HELPER(fdsqrt)(CPUM68KState *env, FPReg *res, FPReg *val)
 
 void HELPER(fabs)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_round(floatx80_abs(fp_in(val)), &env->fp_status);
+    res->d = fp_round(floatx80_abs(fp_in(val)), &env->fp_status);
 }
 
 void HELPER(fsabs)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(32);
-    res->d = floatx80_round(floatx80_abs(fp_in(val)), &env->fp_status);
+    res->d = fp_round(floatx80_abs(fp_in(val)), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fdabs)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(64);
-    res->d = floatx80_round(floatx80_abs(fp_in(val)), &env->fp_status);
+    res->d = fp_round(floatx80_abs(fp_in(val)), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fneg)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_round(floatx80_chs(fp_in(val)), &env->fp_status);
+    res->d = fp_round(floatx80_chs(fp_in(val)), &env->fp_status);
 }
 
 void HELPER(fsneg)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(32);
-    res->d = floatx80_round(floatx80_chs(fp_in(val)), &env->fp_status);
+    res->d = fp_round(floatx80_chs(fp_in(val)), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fdneg)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(64);
-    res->d = floatx80_round(floatx80_chs(fp_in(val)), &env->fp_status);
+    res->d = fp_round(floatx80_chs(fp_in(val)), &env->fp_status);
     PREC_END();
 }
 
@@ -414,8 +477,8 @@ void HELPER(fsglmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 
     PREC_BEGIN(32);
     set_float_rounding_mode(float_round_to_zero, &env->fp_status);
-    a = floatx80_round(fp_in(val0), &env->fp_status);
-    b = floatx80_round(fp_in(val1), &env->fp_status);
+    a = fp_round(fp_in(val0), &env->fp_status);
+    b = fp_round(fp_in(val1), &env->fp_status);
     set_float_rounding_mode(rounding_mode, &env->fp_status);
     res->d = floatx80_mul(a, b, &env->fp_status);
     PREC_END();
@@ -447,8 +510,8 @@ void HELPER(fsgldiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 
     PREC_BEGIN(32);
     set_float_rounding_mode(float_round_to_zero, &env->fp_status);
-    a = floatx80_round(fp_in(val1), &env->fp_status);
-    b = floatx80_round(fp_in(val0), &env->fp_status);
+    a = fp_round(fp_in(val1), &env->fp_status);
+    b = fp_round(fp_in(val0), &env->fp_status);
     set_float_rounding_mode(rounding_mode, &env->fp_status);
     res->d = floatx80_div(a, b, &env->fp_status);
     PREC_END();
@@ -634,7 +697,8 @@ void HELPER(fmod)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
     uint64_t quotient;
     int sign = extractFloatx80Sign(a) ^ extractFloatx80Sign(b);
 
-    res->d = floatx80_modrem(a, b, true, &quotient, &env->fp_status);
+    res->d = fp_round(floatx80_modrem(a, b, true, &quotient, &env->fp_status),
+                      &env->fp_status);
     if (floatx80_is_any_nan(res->d)) {
         return;
     }
@@ -644,7 +708,8 @@ void HELPER(fmod)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 void HELPER(frem)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
     floatx80 a = fp_in(val1), b = fp_in(val0);
-    floatx80 fp_rem = floatx80_rem(a, b, &env->fp_status);
+    floatx80 fp_rem = fp_round(floatx80_rem(a, b, &env->fp_status),
+                               &env->fp_status);
 
     if (!floatx80_is_any_nan(fp_rem)) {
         /* the quotient rounded to nearest, as upstream QEMU computes it */
@@ -656,6 +721,9 @@ void HELPER(frem)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
         set_float_rounding_mode(float_round_nearest_even, &fp_status);
         fp_quot = floatx80_div(a, b, &fp_status);
         sign = extractFloatx80Sign(fp_quot);
+        if ((fp_quot.high & 0x7fff) == 0x7fff && !(fp_quot.low << 1)) {
+            fp_quot.low = 1ULL << 63; /* an infinity saturates */
+        }
         quotient = floatx80_to_int32(floatx80_abs(fp_quot), &env->fp_status);
         make_quotient(env, sign, quotient);
     }
@@ -664,77 +732,78 @@ void HELPER(frem)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 
 void HELPER(fgetexp)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_getexp(fp_in(val), &env->fp_status);
+    res->d = floatx80_getexp(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(fgetman)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_getman(fp_in(val), &env->fp_status);
+    res->d = floatx80_getman(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(fscale)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
+    /* its NaNs go through the generic propagation, which sets the bit */
     res->d = floatx80_scale(fp_in(val1), fp_in(val0), &env->fp_status);
 }
 
 void HELPER(flognp1)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_lognp1(fp_in(val), &env->fp_status);
+    res->d = floatx80_lognp1(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(flogn)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_logn(fp_in(val), &env->fp_status);
+    res->d = floatx80_logn(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(flog10)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_log10(fp_in(val), &env->fp_status);
+    res->d = floatx80_log10(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(flog2)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_log2(fp_in(val), &env->fp_status);
+    res->d = floatx80_log2(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(fetoxm1)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_etoxm1(fp_in(val), &env->fp_status);
+    res->d = floatx80_etoxm1(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(fetox)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_etox(fp_in(val), &env->fp_status);
+    res->d = floatx80_etox(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(ftwotox)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_twotox(fp_in(val), &env->fp_status);
+    res->d = floatx80_twotox(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(ftentox)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_tentox(fp_in(val), &env->fp_status);
+    res->d = floatx80_tentox(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(ftan)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_tan(fp_in(val), &env->fp_status);
+    res->d = floatx80_tan(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(fsin)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_sin(fp_in(val), &env->fp_status);
+    res->d = floatx80_sin(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(fcos)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_cos(fp_in(val), &env->fp_status);
+    res->d = floatx80_cos(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(fsincos)(CPUM68KState *env, FPReg *res0, FPReg *res1, FPReg *val)
 {
-    floatx80 a = fp_in(val);
+    floatx80 a = fp_in_fpsp(val);
     /*
      * If res0 and res1 specify the same floating-point data register,
      * the sine result is stored in the register, and the cosine
@@ -746,35 +815,35 @@ void HELPER(fsincos)(CPUM68KState *env, FPReg *res0, FPReg *res1, FPReg *val)
 
 void HELPER(fatan)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_atan(fp_in(val), &env->fp_status);
+    res->d = floatx80_atan(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(fasin)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_asin(fp_in(val), &env->fp_status);
+    res->d = floatx80_asin(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(facos)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_acos(fp_in(val), &env->fp_status);
+    res->d = floatx80_acos(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(fatanh)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_atanh(fp_in(val), &env->fp_status);
+    res->d = floatx80_atanh(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(ftanh)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_tanh(fp_in(val), &env->fp_status);
+    res->d = floatx80_tanh(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(fsinh)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_sinh(fp_in(val), &env->fp_status);
+    res->d = floatx80_sinh(fp_in_fpsp(val), &env->fp_status);
 }
 
 void HELPER(fcosh)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_cosh(fp_in(val), &env->fp_status);
+    res->d = floatx80_cosh(fp_in_fpsp(val), &env->fp_status);
 }

@@ -217,9 +217,10 @@ static void test_m68k_fp_encodings(void)
     TEST_MSG("unnormal 0.5 + 0.25: %04x:%016llx", r.exponent,
              (unsigned long long)r.mantissa);
     /* an unnormal too small to normalize is a denormal: 0x0003:0000...1
-       is 2^-16446, the denormal 0x0000:0000...4 */
+       is 2^-16443, the denormal 0x0000:0000...8, as the m68k exponent
+       field 0 has the scale 2^-16383 */
     r = fp_op(0x0422, 1, 0x0003, 0, 0, 0);
-    TEST_CHECK(r.exponent == 0 && r.mantissa == 4);
+    TEST_CHECK(r.exponent == 0 && r.mantissa == 8);
     TEST_MSG("unnormal to denormal: %04x:%016llx", r.exponent,
              (unsigned long long)r.mantissa);
     /* fsincos.x %fp0, %fp1:%fp0 of 2^16332 as an unnormal */
@@ -383,7 +384,85 @@ static void test_m68k_fetoxm1_fmod(void)
     }
 }
 
+/* Runs fmove.<fmt> %fp0, %d0 and returns D0, with the FPSR after it. */
+static uint32_t fmove_to_d0(uint16_t ext, uint64_t m, uint16_t e,
+                            uint32_t *fpsr)
+{
+    uint16_t words[2] = {0xf200, ext};
+    uc_engine *uc = open_with(words, 2);
+    uint32_t d0 = 0;
+
+    put_fp(uc, UC_M68K_REG_FP0, m, e);
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_M68K_REG_D0, &d0));
+    OK(uc_reg_read(uc, UC_M68K_REG_FPSR, fpsr));
+    OK(uc_close(uc));
+    return d0;
+}
+
+/*
+ * Rounding to the precision took an infinity or a NaN for an overflow: FNEG
+ * of a NaN gave an infinity, and FDMOVE of an infinity toward zero the
+ * largest double, with OVFL. +inf converted to 0 instead of saturating, a
+ * pseudo-NaN lost its payload in a conversion, a pseudo-denormal plus zero
+ * took the exponent 1, as Intel's format would, and FINT's result was not
+ * rounded to the precision.
+ */
+static void test_m68k_fp_special_values(void)
+{
+    uint32_t fpsr = 0;
+    uint32_t d0;
+    fp80 r;
+
+    /* fneg.x %fp0 of a quiet NaN */
+    r = fp_op(0x001a, 0xc000000000000001ull, 0x7fff, 0, 0, 0);
+    TEST_CHECK(r.exponent == 0xffff && r.mantissa == 0xc000000000000001ull);
+    TEST_MSG("fneg nan: %04x:%016llx", r.exponent,
+             (unsigned long long)r.mantissa);
+    /* fdmove.x %fp0 of -inf, toward zero */
+    {
+        uint16_t words[2] = {0xf200, 0x0044};
+        uc_engine *uc = open_with(words, 2);
+        uint32_t rz = 0x10;
+
+        put_fp(uc, UC_M68K_REG_FP0, 0, 0xffff);
+        OK(uc_reg_write(uc, UC_M68K_REG_FPCR, &rz));
+        OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+        r = get_fp(uc, UC_M68K_REG_FP0);
+        OK(uc_reg_read(uc, UC_M68K_REG_FPSR, &fpsr));
+        TEST_CHECK(r.exponent == 0xffff && r.mantissa == 0);
+        TEST_CHECK((fpsr & 0xf8) == 0);
+        TEST_MSG("fdmove -inf: %04x:%016llx fpsr %08x", r.exponent,
+                 (unsigned long long)r.mantissa, fpsr);
+        OK(uc_close(uc));
+    }
+    /* fmove.l %fp0, %d0 of +inf saturates, with IOP */
+    d0 = fmove_to_d0(0x6000, 0, 0x7fff, &fpsr);
+    TEST_CHECK(d0 == 0x7fffffff && (fpsr & 0x80));
+    TEST_MSG("fmove.l inf: %08x fpsr %08x", d0, fpsr);
+    /* fmove.s %fp0, %d0 of a pseudo-NaN keeps its payload */
+    d0 = fmove_to_d0(0x6400, 0x4281885265332660ull, 0x7fff, &fpsr);
+    TEST_CHECK(d0 == 0x7fc28188);
+    TEST_MSG("fmove.s pseudo-nan: %08x", d0);
+    /* fadd.x %fp1, %fp0: a pseudo-denormal plus zero */
+    r = fp_op(0x0422, 0x8000000000000000ull, 0x0000, 0, 0, 0);
+    TEST_CHECK(r.exponent == 0 && r.mantissa == 0x8000000000000000ull);
+    TEST_MSG("pseudo-denormal + 0: %04x:%016llx", r.exponent,
+             (unsigned long long)r.mantissa);
+    /* fint.x %fp0 of 2^63 + 1 in single precision */
+    r = fp_op(0x0001, 0x8000000000000001ull, 0x403e, 0, 0, 0x40);
+    TEST_CHECK(r.exponent == 0x403e && r.mantissa == 0x8000000000000000ull);
+    TEST_MSG("fint single: %04x:%016llx", r.exponent,
+             (unsigned long long)r.mantissa);
+    /* fsin.x %fp0 of a quiet NaN whose integer bit is clear: as it is */
+    r = fp_op(0x000e, 0x4000000000000001ull, 0x7fff, 0, 0, 0);
+    TEST_CHECK(r.exponent == 0x7fff && r.mantissa == 0x4000000000000001ull);
+    TEST_MSG("fsin nan: %04x:%016llx", r.exponent,
+             (unsigned long long)r.mantissa);
+}
+
 TEST_LIST = {{"test_m68k_fp_data_registers", test_m68k_fp_data_registers},
+             {"test_m68k_fp_special_values", test_m68k_fp_special_values},
              {"test_m68k_fetoxm1_fmod", test_m68k_fetoxm1_fmod},
              {"test_m68k_fpsr_accrued", test_m68k_fpsr_accrued},
              {"test_m68k_fmovem_control_order", test_m68k_fmovem_control_order},
