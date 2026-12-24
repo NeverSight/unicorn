@@ -3,6 +3,7 @@
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 /* Modified by NeverD contributors, 2026-12-19: execution state and contexts. */
+/* Modified by NeverD contributors, 2026-12-23: the flag for register access in a context. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -62,6 +63,11 @@ typedef struct _mmio_cbs {
 
 typedef uc_err (*query_t)(struct uc_struct *uc, uc_query_type type,
                           size_t *result);
+
+/* The context register functions add this to the mode they pass: the state
+ * is then a context's copy of the CPU state, with no CPU around it, which a
+ * register access must keep to. No public mode uses the bit. */
+#define UC_MODE_CONTEXT_REGS (1 << 29)
 
 typedef uc_err (*reg_read_t)(void *env, int mode, unsigned int regid,
                              void *value, size_t *size);

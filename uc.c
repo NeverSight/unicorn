@@ -1,7 +1,9 @@
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified by NeverD contributors, 2026-12-22: x86 execution, observers,
- * run timers, contexts and TriCore models. */
+ * run timers, contexts and TriCore models.
+ * Modified by NeverD contributors, 2026-12-23: register access in a context
+ * says so to the targets. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -2793,7 +2795,8 @@ uc_err uc_context_reg_write(uc_context *ctx, int regid, const void *value)
     int setpc = 0;
     size_t size = (size_t)-1;
     return find_context_reg_rw(ctx->arch, ctx->mode)
-        .write(ctx->data, ctx->mode, regid, value, &size, &setpc);
+        .write(ctx->data, ctx->mode | UC_MODE_CONTEXT_REGS, regid, value,
+               &size, &setpc);
 }
 
 UNICORN_EXPORT
@@ -2801,7 +2804,8 @@ uc_err uc_context_reg_read(uc_context *ctx, int regid, void *value)
 {
     size_t size = (size_t)-1;
     return find_context_reg_rw(ctx->arch, ctx->mode)
-        .read(ctx->data, ctx->mode, regid, value, &size);
+        .read(ctx->data, ctx->mode | UC_MODE_CONTEXT_REGS, regid, value,
+              &size);
 }
 
 UNICORN_EXPORT
@@ -2810,7 +2814,8 @@ uc_err uc_context_reg_write2(uc_context *ctx, int regid, const void *value,
 {
     int setpc = 0;
     return find_context_reg_rw(ctx->arch, ctx->mode)
-        .write(ctx->data, ctx->mode, regid, value, size, &setpc);
+        .write(ctx->data, ctx->mode | UC_MODE_CONTEXT_REGS, regid, value, size,
+               &setpc);
 }
 
 UNICORN_EXPORT
@@ -2818,7 +2823,8 @@ uc_err uc_context_reg_read2(uc_context *ctx, int regid, void *value,
                             size_t *size)
 {
     return find_context_reg_rw(ctx->arch, ctx->mode)
-        .read(ctx->data, ctx->mode, regid, value, size);
+        .read(ctx->data, ctx->mode | UC_MODE_CONTEXT_REGS, regid, value,
+              size);
 }
 
 UNICORN_EXPORT
@@ -2827,7 +2833,7 @@ uc_err uc_context_reg_write_batch(uc_context *ctx, int const *regs,
 {
     reg_write_t reg_write = find_context_reg_rw(ctx->arch, ctx->mode).write;
     void *env = ctx->data;
-    int mode = ctx->mode;
+    int mode = ctx->mode | UC_MODE_CONTEXT_REGS;
     int setpc = 0;
     int i;
 
@@ -2850,7 +2856,7 @@ uc_err uc_context_reg_read_batch(uc_context *ctx, int const *regs, void **vals,
 {
     reg_read_t reg_read = find_context_reg_rw(ctx->arch, ctx->mode).read;
     void *env = ctx->data;
-    int mode = ctx->mode;
+    int mode = ctx->mode | UC_MODE_CONTEXT_REGS;
     int i;
 
     for (i = 0; i < count; i++) {
@@ -2873,7 +2879,7 @@ uc_err uc_context_reg_write_batch2(uc_context *ctx, int const *regs,
 {
     reg_write_t reg_write = find_context_reg_rw(ctx->arch, ctx->mode).write;
     void *env = ctx->data;
-    int mode = ctx->mode;
+    int mode = ctx->mode | UC_MODE_CONTEXT_REGS;
     int setpc = 0;
     int i;
 
@@ -2895,7 +2901,7 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
 {
     reg_read_t reg_read = find_context_reg_rw(ctx->arch, ctx->mode).read;
     void *env = ctx->data;
-    int mode = ctx->mode;
+    int mode = ctx->mode | UC_MODE_CONTEXT_REGS;
     int i;
 
     for (i = 0; i < count; i++) {

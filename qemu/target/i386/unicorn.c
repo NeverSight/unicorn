@@ -2,7 +2,8 @@
 /* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
 /* Modified by NeverD contributors, 2026-12-23: the 16-bit PC from the CS base;
    MSR accesses that fault are an invalid argument; flag writes keep only the
-   flags a processor has, and FLAGS writes the low half of EFLAGS. */
+   flags a processor has, and FLAGS writes the low half of EFLAGS; register
+   writes to a context keep to its state. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -909,6 +910,13 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     if (unlikely(!size)) {
         return UC_ERR_ARG;
     }
+    if (mode & UC_MODE_CONTEXT_REGS) {
+        /* An MSR read can need the CPU model, which a context lacks. */
+        if (regid == UC_X86_REG_MSR) {
+            return UC_ERR_ARG;
+        }
+        mode &= ~UC_MODE_CONTEXT_REGS;
+    }
     return x86_read_value(_env, mode, regid, value, size);
 }
 
@@ -1476,12 +1484,90 @@ x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
     return ret;
 }
 
+/* A context holds the CPU state alone, without the CPU's TLB, its model or
+ * the guest's memory, and a write to it keeps to that state. CR0 and CR4,
+ * whose updates flush a TLB and read the model, the MSRs and the segment
+ * loads that read a descriptor from memory are refused. CR3 and XCR0 are
+ * stored, and the restore flushes the TLB and syncs the MPX flags as their
+ * updates do; a real-mode segment load leaves the MPX flags to the restore
+ * too. */
+static uc_err x86_context_write(CPUX86State *env, int mode, unsigned int regid,
+                                const void *value, size_t *size, int *setpc)
+{
+    uc_err ret = UC_ERR_OK;
+    int seg;
+
+    switch (regid) {
+    default:
+        return x86_write_value(env, mode, regid, value, size, setpc);
+    case UC_X86_REG_CR0:
+    case UC_X86_REG_CR4:
+    case UC_X86_REG_MSR:
+        return UC_ERR_ARG;
+    case UC_X86_REG_CR3:
+        if (mode == UC_MODE_64) {
+            CHECK_REG_TYPE(uint64_t);
+            env->cr[3] = ldq_he_p(value);
+        } else {
+            CHECK_REG_TYPE(uint32_t);
+            env->cr[3] = ldl_he_p(value);
+        }
+        return ret;
+    case UC_X86_REG_XCR0:
+        CHECK_REG_TYPE(uint64_t);
+        env->xcr0 = ldq_he_p(value);
+        return ret;
+    case UC_X86_REG_CS:
+        seg = R_CS;
+        break;
+    case UC_X86_REG_DS:
+        seg = R_DS;
+        break;
+    case UC_X86_REG_SS:
+        seg = R_SS;
+        break;
+    case UC_X86_REG_ES:
+        seg = R_ES;
+        break;
+    case UC_X86_REG_FS:
+        seg = R_FS;
+        break;
+    case UC_X86_REG_GS:
+        seg = R_GS;
+        break;
+    }
+    if (mode == UC_MODE_64 && seg != R_FS && seg != R_GS) {
+        /* the selector alone */
+        return x86_write_value(env, mode, regid, value, size, setpc);
+    }
+    CHECK_REG_TYPE(uint16_t);
+    if (mode == UC_MODE_16 && seg != R_CS) {
+        uint16_t selector = lduw_he_p(value);
+        x86_load_seg_cache_state(env, seg, selector, selector << 4, 0xffff,
+                                 X86_NON_CS_FLAGS, false);
+    } else if (!(env->cr[0] & CR0_PE_MASK) || (env->eflags & VM_MASK)) {
+        /* as cpu_x86_load_seg in real and virtual-8086 mode */
+        uint16_t selector = lduw_he_p(value);
+        int dpl = (env->eflags & VM_MASK) ? 3 : 0;
+        x86_load_seg_cache_state(env, seg, selector, selector << 4, 0xffff,
+                                 X86_NON_CS_FLAGS | (dpl << DESC_DPL_SHIFT),
+                                 false);
+    } else {
+        return UC_ERR_ARG;
+    }
+    return ret;
+}
+
 DEFAULT_VISIBILITY
 uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
                  size_t *size, int *setpc)
 {
     if (unlikely(!size)) {
         return UC_ERR_ARG;
+    }
+    if (mode & UC_MODE_CONTEXT_REGS) {
+        return x86_context_write(_env, mode & ~UC_MODE_CONTEXT_REGS, regid,
+                                 value, size, setpc);
     }
     return x86_write_value(_env, mode, regid, value, size, setpc);
 }
@@ -1658,6 +1744,8 @@ static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
     if (flush) {
         uc->tcg_flush_tlb(uc);
     }
+    /* which context register writes leave to the restore */
+    cpu_sync_bndcs_hflags(env);
     return UC_ERR_OK;
 }
 
