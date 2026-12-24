@@ -14724,6 +14724,35 @@ static void test_x86_arpl_writes_when_raised(void)
     TEST_MSG("read only: vector %d eip %x", vector, eip);
 }
 
+/* An operation on an empty ST0 reports a stack fault, IE with SF, and a
+ * signaling memory operand does not come before that. With IE unmasked the
+ * engine stopped at the operand and left SF clear. */
+static void test_x86_x87_stack_fault_before_operand(void)
+{
+    /* fninit; mov word [0x1000], 0x37e; fldcw [0x1000]; mov word [bx], 1;
+     * mov word [bx+2], 0x7f80; fdiv dword [bx] */
+    static const char unmasked[] =
+        "\xdb\xe3\xc7\x06\x00\x10\x7e\x03\xd9\x2e\x00\x10\xc7\x07\x01\x00\xc7"
+        "\x47\x02\x80\x7f\xd8\x37";
+    /* the same with every exception masked */
+    static const char masked[] =
+        "\xdb\xe3\xc7\x07\x01\x00\xc7\x47\x02\x80\x7f\xd8\x37";
+    uint16_t status = 0;
+    uc_engine *uc;
+    int vector;
+
+    vector = test_x86_real_run(&uc, unmasked, sizeof(unmasked) - 1, 0x2000, 0);
+    OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+    TEST_CHECK(vector == -1 && status == 0x80c1);
+    TEST_MSG("unmasked: vector %d status %04x", vector, status);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, masked, sizeof(masked) - 1, 0x2000, 0);
+    OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+    TEST_CHECK(vector == -1 && status == 0x0041);
+    TEST_MSG("masked: vector %d status %04x", vector, status);
+    OK(uc_close(uc));
+}
+
 /* A far call, far return or IRET uses the stack through SS as a push or a
  * pop does: a slot that does not lie within the segment is #SS(0). */
 static void test_x86_far_transfer_stack_limit(void)
@@ -22639,6 +22668,8 @@ TEST_LIST = {
     {"test_x86_x87_store_fault_keeps_status",
      test_x86_x87_store_fault_keeps_status},
     {"test_x86_arpl_writes_when_raised", test_x86_arpl_writes_when_raised},
+    {"test_x86_x87_stack_fault_before_operand",
+     test_x86_x87_stack_fault_before_operand},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},

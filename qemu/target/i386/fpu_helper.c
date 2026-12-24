@@ -501,6 +501,19 @@ static void fpu_raise_exception(CPUX86State *env, uintptr_t retaddr)
     }
 }
 
+/* The status of a memory operand's conversion. With ST0 empty the
+ * operation has a stack fault to report, and a signaling operand does not
+ * come before that: an unmasked IE would otherwise stop the instruction
+ * here, with SF clear. */
+static inline void x87_operand_end(CPUX86State *env)
+{
+    if (unlikely(get_float_exception_flags(&env->fp_status)) &&
+        x87_empty(env, 0)) {
+        return;
+    }
+    x87_end(env, false, false);
+}
+
 void helper_flds_FT0(CPUX86State *env, uint32_t val)
 {
     union {
@@ -522,7 +535,7 @@ void helper_flds_FT0(CPUX86State *env, uint32_t val)
     /* The operation decides DE, which a NaN in ST0 supersedes. */
     env->ft0_denormal = float32_is_denormal(u.f);
     env->ft0_empty = false;
-    x87_end(env, false, false);
+    x87_operand_end(env);
 }
 
 void helper_fldl_FT0(CPUX86State *env, uint64_t val)
@@ -543,7 +556,7 @@ void helper_fldl_FT0(CPUX86State *env, uint64_t val)
     }
     env->ft0_denormal = float64_is_denormal(u.f);
     env->ft0_empty = false;
-    x87_end(env, false, false);
+    x87_operand_end(env);
 }
 
 void helper_fildl_FT0(CPUX86State *env, int32_t val)
