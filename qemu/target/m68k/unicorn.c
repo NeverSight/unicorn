@@ -2,7 +2,8 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-23: the FPU registers, FPSR
-   with the accrued exceptions, CACR on ColdFire. */
+   with the accrued exceptions, CACR on ColdFire; no SR, CACR or FPCR writes
+   to a context. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -164,6 +165,14 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
 {
     CPUM68KState *env = _env;
     uc_err ret = UC_ERR_ARG;
+
+    /* A context holds the CPU state alone, without the model's features,
+     * which SR, CACR and FPCR writes consult: they are refused there. */
+    if ((mode & UC_MODE_CONTEXT_REGS) &&
+        (regid == UC_M68K_REG_SR || regid == UC_M68K_REG_CR_CACR ||
+         regid == UC_M68K_REG_FPCR)) {
+        return UC_ERR_ARG;
+    }
 
     if (regid >= UC_M68K_REG_A0 && regid <= UC_M68K_REG_A7) {
         CHECK_REG_TYPE(uint32_t);

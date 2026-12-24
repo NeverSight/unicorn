@@ -1,4 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-23: CACR on ColdFire. */
+/* Modified by NeverD contributors, 2026-12-23: CACR on ColdFire; register
+   access in a context. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -147,7 +148,32 @@ static void test_coldfire_cacr(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"test_move_to_sr", test_move_to_sr},
+/* A context holds the CPU state alone, without the model's features, which
+ * SR, CACR and FPCR writes read past it: they are refused there. */
+static void test_m68k_context_regs(void)
+{
+    uc_engine *uc;
+    uc_context *ctx;
+    uint32_t sr = 0x2700, fpcr = 0x10, cacr = 1, d0 = 7, val = 0;
+
+    OK(uc_open(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    uc_assert_err(UC_ERR_ARG, uc_context_reg_write(ctx, UC_M68K_REG_SR, &sr));
+    uc_assert_err(UC_ERR_ARG,
+                  uc_context_reg_write(ctx, UC_M68K_REG_FPCR, &fpcr));
+    uc_assert_err(UC_ERR_ARG,
+                  uc_context_reg_write(ctx, UC_M68K_REG_CR_CACR, &cacr));
+    OK(uc_context_reg_write(ctx, UC_M68K_REG_D0, &d0));
+    OK(uc_context_reg_read(ctx, UC_M68K_REG_D0, &val));
+    TEST_CHECK(val == 7);
+    OK(uc_context_reg_read(ctx, UC_M68K_REG_SR, &val));
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"test_m68k_context_regs", test_m68k_context_regs},
+             {"test_move_to_sr", test_move_to_sr},
              {"test_sr_contains_flags", test_sr_contains_flags},
              {"test_sr_read_preserves_flags", test_sr_read_preserves_flags},
              {"test_branch_on_initial_flags", test_branch_on_initial_flags},

@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -153,7 +154,30 @@ static void test_ppc32_spr_mftb(void)
     TEST_CHECK(t1 != t2);
 }
 
-TEST_LIST = {{"test_ppc32_add", test_ppc32_add},
+/* A context holds the CPU state alone. An FPSCR write that finds an enabled
+ * exception marks the CPU, which wrote past the context: FPSCR writes are
+ * refused there. */
+static void test_ppc_context_regs(void)
+{
+    uc_engine *uc;
+    uc_context *ctx;
+    uint32_t fpscr = 0x04000010, val = 0, r3 = 5;
+
+    OK(uc_open(UC_ARCH_PPC, UC_MODE_PPC32 | UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    uc_assert_err(UC_ERR_ARG,
+                  uc_context_reg_write(ctx, UC_PPC_REG_FPSCR, &fpscr));
+    OK(uc_context_reg_read(ctx, UC_PPC_REG_FPSCR, &val));
+    OK(uc_context_reg_write(ctx, UC_PPC_REG_3, &r3));
+    OK(uc_context_reg_read(ctx, UC_PPC_REG_3, &val));
+    TEST_CHECK(val == 5);
+    OK(uc_context_free(ctx));
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"test_ppc_context_regs", test_ppc_context_regs},
+             {"test_ppc32_add", test_ppc32_add},
              {"test_ppc32_fadd", test_ppc32_fadd},
              {"test_ppc32_sc", test_ppc32_sc},
              {"test_ppc32_cr", test_ppc32_cr},
