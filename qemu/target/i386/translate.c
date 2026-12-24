@@ -1643,7 +1643,9 @@ static inline void gen_outs(DisasContext *s, MemOp ot)
  * memory, so even with ECX zero or a fault on the first element. REP MOVS
  * and REP STOS, the fast string forms, also zero-extend the pointers they
  * use; the others leave them until they update them. INS and OUTS, which
- * cannot be recorded from user mode, follow the other forms.
+ * cannot be recorded from user mode, follow the other forms. REP LODS on
+ * the E-cores of an Intel Core i9-13900H leaves RCX alone when it loads
+ * nothing; its P-cores extend it as here.
  */
 static void gen_rep_a32_start(DisasContext *s, bool rsi, bool rdi)
 {
