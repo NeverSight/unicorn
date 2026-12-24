@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-23: CACR on ColdFire. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -122,8 +123,33 @@ static void test_branch_on_initial_flags(void)
     OK(uc_close(uc));
 }
 
+/* On ColdFire, MOVEC writes CACR, but a register API write of it was
+ * ignored. */
+static void test_coldfire_cacr(void)
+{
+    uc_engine *uc;
+    char code[] = "\x4e\x7b\x00\x02"; /* movec d0, cacr */
+    uint32_t cacr = 0x80000100, d0 = 0xa0000200, sr = 0x2700;
+
+    uc_common_setup(&uc, UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, code,
+                    sizeof(code) - 1, UC_CPU_M68K_CFV4E);
+    OK(uc_reg_write(uc, UC_M68K_REG_CR_CACR, &cacr));
+    cacr = 0;
+    OK(uc_reg_read(uc, UC_M68K_REG_CR_CACR, &cacr));
+    TEST_CHECK(cacr == 0x80000100);
+    TEST_MSG("cacr %08x", cacr);
+    OK(uc_reg_write(uc, UC_M68K_REG_D0, &d0));
+    OK(uc_reg_write(uc, UC_M68K_REG_SR, &sr)); /* MOVEC is privileged */
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_M68K_REG_CR_CACR, &cacr));
+    TEST_CHECK(cacr == d0);
+    TEST_MSG("after movec: cacr %08x", cacr);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_move_to_sr", test_move_to_sr},
              {"test_sr_contains_flags", test_sr_contains_flags},
              {"test_sr_read_preserves_flags", test_sr_read_preserves_flags},
              {"test_branch_on_initial_flags", test_branch_on_initial_flags},
+             {"test_coldfire_cacr", test_coldfire_cacr},
              {NULL, NULL}};
