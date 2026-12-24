@@ -4,9 +4,10 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: the limit bits in LAR; no null
- *  selector for LTR; far transfers mark the segments they load accessed and
- *  fault on a missing stack segment, and far returns check the limit; a task
- *  register without a TSS is a fault, not an abort.
+ *  selector for LTR; far transfers mark the segments they load accessed,
+ *  check the new instruction pointer against the limit and fault on a
+ *  missing stack segment; a task register without a TSS is a fault, not an
+ *  abort.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2070,6 +2071,14 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         } else {
             PUSHW_RA(ssp, sp, sp_mask, env->segs[R_CS].selector, GETPC());
             PUSHW_RA(ssp, sp, sp_mask, next_eip, GETPC());
+        }
+
+        /* The gate's offset has to lie in the segment it leads to. A
+         * processor has written the return address when it finds out, as
+         * for a call without a gate. */
+        if (offset > get_seg_limit(e1, e2) &&
+            (!(env->hflags & HF_LMA_MASK) || !(e2 & DESC_L_MASK))) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
         }
 
         /* from this point, not restartable */

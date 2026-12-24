@@ -12972,6 +12972,35 @@ static void test_x86_far_transfer_stack_segment(void)
     OK(uc_close(uc));
 }
 
+/* A call through a gate raises #GP(0) when the gate's offset lies beyond
+ * the limit of the code segment the gate leads to. A processor has written
+ * the return address to the stack by then. The call went there. */
+static void test_x86_call_gate_checks_limit(void)
+{
+    /* in ring 3: call far 0x63:0, a gate to 0x58:0x300016, past 64 KiB */
+    static const char code[] =
+        X86_ENTER_RING3 "\x9a\x00\x00\x00\x00\x63\x00\x90";
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t esp = 0, pushed[2] = {0};
+    uint16_t cs = 0;
+    int vector = -1;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    test_x86_protected_gate(uc, 0x60, 0x58, 0x300016, 3);
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x300000, 0x300017, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_read(uc, UC_X86_REG_ESP, &esp));
+    OK(uc_mem_read(uc, 0x1fe800 - 8, pushed, sizeof(pushed)));
+    TEST_CHECK(vector == 13 && cs == 0x2b && esp == 0x1fe800 &&
+               LEINT32(pushed[0]) == 0x300016 && LEINT32(pushed[1]) == 0x2b);
+    TEST_MSG("vector %d cs %04x esp %08x pushed %08x %08x", vector, cs, esp,
+             pushed[0], pushed[1]);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20613,6 +20642,7 @@ TEST_LIST = {
     {"test_x86_inner_call_task_register", test_x86_inner_call_task_register},
     {"test_x86_far_transfer_stack_segment",
      test_x86_far_transfer_stack_segment},
+    {"test_x86_call_gate_checks_limit", test_x86_call_gate_checks_limit},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
