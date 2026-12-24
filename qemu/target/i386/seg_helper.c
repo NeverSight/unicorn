@@ -12,7 +12,8 @@
  *  Long mode: far transfers keep their frame at RSP in 64-bit code, give
  *  32-bit code a 32-bit stack pointer, take canonical or 32-bit targets and
  *  refuse a code segment with L and D; returns take a null stack selector for
- *  64-bit code alone and keep the base of a segment they make null.
+ *  64-bit code alone, keep the base of a segment they make null and leave the
+ *  data segments alone at their own level.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2469,11 +2470,15 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
             sp_mask = get_sp_mask(ss_e2);
         }
 
-        /* validate data segments */
-        validate_seg(env, R_ES, rpl);
-        validate_seg(env, R_DS, rpl);
-        validate_seg(env, R_FS, rpl);
-        validate_seg(env, R_GS, rpl);
+        /* The data segments are checked on a return to an outer level.
+         * IRET in 64-bit code comes this way for its own level too, and
+         * leaves them alone. */
+        if (rpl != cpl) {
+            validate_seg(env, R_ES, rpl);
+            validate_seg(env, R_DS, rpl);
+            validate_seg(env, R_FS, rpl);
+            validate_seg(env, R_GS, rpl);
+        }
 
         sp += addend;
     }

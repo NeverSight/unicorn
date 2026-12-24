@@ -13410,6 +13410,30 @@ static void test_x86_64_return_keeps_segment_base(void)
     OK(uc_close(uc));
 }
 
+/* IRETQ pops SS:RSP for its own privilege level too, and then leaves the
+ * data segment registers alone: only a return to an outer level checks
+ * them. It made them null as if the level had changed. */
+static void test_x86_64_iret_same_level_segments(void)
+{
+    /* mov ax, 0x10; mov ds, ax; mov rcx, 0x300019; mov r11, 2; sysretq;
+     * then in ring 3: push 0x23; push rsp; pushfq; push 0x2b;
+     * lea rax, [rip + 3]; push rax; iretq; nop */
+    static const char code[] =
+        "\x66\xb8\x10\x00\x8e\xd8\x48\xc7\xc1\x19\x00\x30\x00\x49\xc7\xc3\x02"
+        "\x00\x00\x00\x48\x0f\x07\x90\x90"
+        "\x6a\x23\x54\x9c\x6a\x2b\x48\x8d\x05\x03\x00\x00\x00\x50\x48\xcf\x90";
+    uc_engine *uc;
+    uint16_t ds = 0xffff, cs = 0;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    TEST_CHECK(test_x86_long_run(uc, 0x300000 + sizeof(code) - 2) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_DS, &ds));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(cs == 0x2b && ds == 0x10);
+    TEST_MSG("cs %04x ds %04x", cs, ds);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21066,6 +21090,8 @@ TEST_LIST = {
      test_x86_64_iret_null_stack_selector},
     {"test_x86_64_return_keeps_segment_base",
      test_x86_64_return_keeps_segment_base},
+    {"test_x86_64_iret_same_level_segments",
+     test_x86_64_iret_same_level_segments},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
