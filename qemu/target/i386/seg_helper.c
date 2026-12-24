@@ -9,6 +9,7 @@
  *  against the limit, fault on a missing stack segment and keep the
  *  caller's level in conforming code; a task register without a TSS is a
  *  fault, not an abort.
+ *  Long mode: far transfers keep their frame at RSP in 64-bit code.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -624,28 +625,42 @@ static inline uint64_t stack_load(CPUX86State *env, target_ulong addr,
                                     cpu_mmu_index_kernel(env), ra);
 }
 
+/* A stack slot in 64-bit code is at RSP, whatever the operand size and
+ * whatever the stack segment's descriptor says: a mask of all ones in a
+ * target_ulong selects that. */
+#ifdef TARGET_X86_64
+#define STACK_WIDE(sp_mask) ((target_ulong)(sp_mask) == (target_ulong)-1)
+#else
+#define STACK_WIDE(sp_mask) 0
+#endif
+
 #define PUSHW_RA(ssp, sp, sp_mask, val, ra)                      \
     {                                                            \
         sp -= 2;                                                 \
-        stack_store(env, (ssp) + (sp & (sp_mask)), (val), MO_TEUW, ra); \
+        stack_store(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) : \
+                    (ssp) + (sp & (sp_mask)), (val), MO_TEUW, ra); \
     }
 
 #define PUSHL_RA(ssp, sp, sp_mask, val, ra)                             \
     {                                                                   \
         sp -= 4;                                                        \
-        stack_store(env, SEG_ADDL(ssp, sp, sp_mask), (uint32_t)(val),   \
+        stack_store(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) :     \
+                    SEG_ADDL(ssp, sp, sp_mask), (uint32_t)(val),        \
                     MO_TEUL, ra);                                       \
     }
 
 #define POPW_RA(ssp, sp, sp_mask, val, ra)                       \
     {                                                            \
-        val = stack_load(env, (ssp) + (sp & (sp_mask)), MO_TEUW, ra); \
+        val = stack_load(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) : \
+                         (ssp) + (sp & (sp_mask)), MO_TEUW, ra); \
         sp += 2;                                                 \
     }
 
 #define POPL_RA(ssp, sp, sp_mask, val, ra)                              \
     {                                                                   \
-        val = (uint32_t)stack_load(env, SEG_ADDL(ssp, sp, sp_mask),     \
+        val = (uint32_t)stack_load(env, STACK_WIDE(sp_mask) ?           \
+                                   (target_ulong)(sp) :                 \
+                                   SEG_ADDL(ssp, sp, sp_mask),          \
                                    MO_TEUL, ra);                        \
         sp += 4;                                                        \
     }
@@ -1809,9 +1824,9 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
 {
     int new_stack, i;
     uint32_t e1, e2, cpl, dpl, rpl, selector, param_count;
-    uint32_t ss = 0, ss_e1 = 0, ss_e2 = 0, type, ss_dpl, sp_mask;
+    uint32_t ss = 0, ss_e1 = 0, ss_e2 = 0, type, ss_dpl;
     uint32_t val, limit, old_sp_mask;
-    target_ulong ssp, old_ssp, offset, sp;
+    target_ulong ssp, old_ssp, offset, sp, sp_mask;
 
     LOG_PCALL("lcall %04x:" TARGET_FMT_lx " s=%d\n", new_cs, new_eip, shift);
     LOG_PCALL_STATE(env_cpu(env));
@@ -1849,7 +1864,6 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         mark_segment_accessed(env, new_cs, &e2, GETPC());
 
 #ifdef TARGET_X86_64
-        /* XXX: check 16/32 bit cases in long mode */
         if (shift == 2) {
             target_ulong rsp;
 
@@ -1868,6 +1882,12 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         {
             sp = env->regs[R_ESP];
             sp_mask = get_sp_mask(env->segs[R_SS].flags);
+#ifdef TARGET_X86_64
+            /* 64-bit code pushes at RSP with every operand size. */
+            if (env->hflags & HF_CS64_MASK) {
+                sp_mask = -1;
+            }
+#endif
             ssp = env->segs[R_SS].base;
             if (shift) {
                 PUSHL_RA(ssp, sp, sp_mask, env->segs[R_CS].selector, GETPC());
@@ -2191,7 +2211,9 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
     bool eip_outside, null_ss = false;
 
 #ifdef TARGET_X86_64
-    if (shift == 2) {
+    /* 64-bit code reads its frame at RSP with every operand size: the
+     * stack segment's descriptor decides nothing there. */
+    if (shift == 2 || (env->hflags & HF_CS64_MASK)) {
         sp_mask = -1;
     } else
 #endif

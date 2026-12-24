@@ -6,7 +6,8 @@
    code, memory or block callback, and after a run started from one;
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
    SGDT and x87 images; LAR, SMSW, LTR, far transfers between privilege
-   levels and the task register in protected mode; CR0.ET in real mode. */
+   levels and the task register in protected mode; CR0.ET in real mode; far
+   transfers in long mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -13110,6 +13111,127 @@ static void test_x86_real_mode_cr0_et(void)
     OK(uc_close(uc));
 }
 
+/* A 64-bit engine at CPL 0 with a GDT at 0x1000:
+ *   08 64-bit code                  10 flat data
+ *   18 32-bit code for ring 3       20 flat data for ring 3
+ *   28 64-bit code for ring 3       30 32-bit code
+ *   38 code with L and D set        40 64-bit code, not yet accessed
+ *   48 a 64-bit TSS at 0x1800       58 a 64-bit TSS, base not canonical
+ *   68 an LDT, a type in its upper half
+ *   78 a 16-bit TSS                 88 room for a call gate
+ * The code runs at 0x300000 with its stack below 0x200800; STAR sends
+ * SYSRET to the ring 3 segments. */
+static void test_x86_long_open(uc_engine **uc, const char *code, size_t size)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0,    0,    0, 0,    0,    0,
+        0xff, 0xff, 0,    0,    0, 0x9b, 0xaf, 0, /* 08 */
+        0xff, 0xff, 0,    0,    0, 0x93, 0xcf, 0, /* 10 */
+        0xff, 0xff, 0,    0,    0, 0xfb, 0xcf, 0, /* 18 */
+        0xff, 0xff, 0,    0,    0, 0xf3, 0xcf, 0, /* 20 */
+        0xff, 0xff, 0,    0,    0, 0xfb, 0xaf, 0, /* 28 */
+        0xff, 0xff, 0,    0,    0, 0x9b, 0xcf, 0, /* 30 */
+        0xff, 0xff, 0,    0,    0, 0x9a, 0xef, 0, /* 38 */
+        0xff, 0xff, 0,    0,    0, 0x9a, 0xaf, 0, /* 40 */
+        0x67, 0,    0,    0x18, 0, 0x89, 0,    0, /* 48 */
+        0,    0,    0,    0,    0, 0,    0,    0,
+        0x67, 0,    0,    0x18, 0, 0x89, 0,    0, /* 58 */
+        0,    0x80, 0,    0,    0, 0,    0,    0,
+        0x3f, 0,    0,    0x20, 0, 0x82, 0,    0, /* 68 */
+        0,    0,    0,    0,    0, 0x01, 0,    0,
+        0x67, 0,    0,    0x18, 0, 0x81, 0,    0, /* 78 */
+        0,    0,    0,    0,    0, 0,    0,    0,
+    };
+    uc_x86_mmr gdtr = {0, 0x1000, 0x9f, 0};
+    uc_x86_msr star = {0xc0000081, ((uint64_t)0x1b << 48) | ((uint64_t)0x08 << 32)};
+    uc_x86_msr efer = {0xc0000080, 0};
+    uint64_t rsp = 0x200800;
+    uint16_t cs = 0x08;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, uc));
+    OK(uc_mem_map(*uc, 0x1000, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_map(*uc, 0x200000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(*uc, 0x300000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(*uc, 0x1000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(*uc, 0x300000, code, size));
+    OK(uc_reg_write(*uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_reg_write(*uc, UC_X86_REG_CS, &cs));
+    OK(uc_reg_write(*uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(*uc, UC_X86_REG_MSR, &efer));
+    efer.value |= 1; /* SCE */
+    OK(uc_reg_write(*uc, UC_X86_REG_MSR, &efer));
+    OK(uc_reg_write(*uc, UC_X86_REG_MSR, &star));
+}
+
+/* Runs a long-mode case to its stop address and gives the vector of the
+ * exception it raised, or -1. */
+static int test_x86_long_run(uc_engine *uc, uint64_t until)
+{
+    uc_hook hook;
+    int vector = -1;
+
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x300000, until, 0, 0));
+    OK(uc_hook_del(uc, hook));
+    return vector;
+}
+
+/* 64-bit code reads and writes the frame of a far transfer at RSP, with
+ * every operand size and whatever the stack segment's descriptor says. A
+ * new engine's stack segment is a 16-bit one, and RETF, IRETD and a far
+ * call with a 32-bit operand size went by that: they used the frame at
+ * RSP & 0xffff. */
+static void test_x86_64_far_frame_at_rsp(void)
+{
+    /* sub rsp, 8; mov dword [rsp], 0x300020; mov dword [rsp + 4], 8; retf */
+    static const char retf[] =
+        "\x48\x83\xec\x08\xc7\x04\x24\x20\x00\x30\x00\xc7\x44\x24\x04\x08\x00"
+        "\x00\x00\xcb";
+    /* mov dword [0x300040], 0x300020; mov word [0x300044], 8;
+     * call far [0x300040] */
+    static const char call[] =
+        "\xc7\x04\x25\x40\x00\x30\x00\x20\x00\x30\x00\x66\xc7\x04\x25\x44\x00"
+        "\x30\x00\x08\x00\xff\x1c\x25\x40\x00\x30\x00";
+    /* sub rsp, 4; mov word [rsp], 0x2f00; mov word [rsp + 2], 8; retfw */
+    static const char retfw[] =
+        "\x48\x83\xec\x04\x66\xc7\x04\x24\x00\x2f\x66\xc7\x44\x24\x02\x08\x00"
+        "\x66\xcb";
+    uc_engine *uc;
+    uint64_t rsp = 0, rip = 0;
+    uint32_t frame[2] = {0};
+
+    test_x86_long_open(&uc, retf, sizeof(retf) - 1);
+    TEST_CHECK(test_x86_long_run(uc, 0x300020) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(rip == 0x300020 && rsp == 0x200800);
+    TEST_MSG("retf: rip %llx rsp %llx", (unsigned long long)rip,
+             (unsigned long long)rsp);
+    OK(uc_close(uc));
+
+    test_x86_long_open(&uc, retfw, sizeof(retfw) - 1);
+    TEST_CHECK(test_x86_long_run(uc, 0x2f00) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(rip == 0x2f00 && rsp == 0x200800);
+    TEST_MSG("retfw: rip %llx rsp %llx", (unsigned long long)rip,
+             (unsigned long long)rsp);
+    OK(uc_close(uc));
+
+    test_x86_long_open(&uc, call, sizeof(call) - 1);
+    TEST_CHECK(test_x86_long_run(uc, 0x300020) == -1);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_mem_read(uc, 0x200800 - 8, frame, sizeof(frame)));
+    TEST_CHECK(rip == 0x300020 && rsp == 0x200800 - 8 &&
+               LEINT32(frame[0]) == 0x30001c && LEINT32(frame[1]) == 0x08);
+    TEST_MSG("call: rip %llx rsp %llx frame %08x %08x",
+             (unsigned long long)rip, (unsigned long long)rsp, frame[0],
+             frame[1]);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20757,6 +20879,7 @@ TEST_LIST = {
     {"test_x86_far_call_to_64bit_code", test_x86_far_call_to_64bit_code},
     {"test_x86_ltr_busy_type", test_x86_ltr_busy_type},
     {"test_x86_real_mode_cr0_et", test_x86_real_mode_cr0_et},
+    {"test_x86_64_far_frame_at_rsp", test_x86_64_far_frame_at_rsp},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},
