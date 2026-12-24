@@ -1,5 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-23: snapshot restores, unmaps and
-   copied regions. */
+   copied regions; split MMIO regions. */
 #include "unicorn_test.h"
 
 static void test_map_correct(void)
@@ -684,6 +684,44 @@ static void test_snapshot_unmap(void)
     OK(uc_close(uc));
 }
 
+static uint64_t test_mmio_split_read(uc_engine *uc, uint64_t offset,
+                                     unsigned size, void *user_data)
+{
+    return offset;
+}
+
+static void test_mmio_split_write(uc_engine *uc, uint64_t offset,
+                                  unsigned size, uint64_t value,
+                                  void *user_data)
+{
+}
+
+/* An unmap or protect of part of an MMIO region maps its pieces again,
+ * which gave each piece the permissions of a new mapping. As in upstream
+ * Unicorn, the callbacks see offsets from each piece's start. */
+static void test_mmio_split_keeps_perms(void)
+{
+    static const uint8_t code[] = {0x88, 0x03}; /* mov [rbx], al */
+    uc_engine *uc;
+    uint32_t value = 0;
+    uint64_t rbx = 0x2000;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0x100000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x100000, code, sizeof(code)));
+    OK(uc_mmio_map(uc, 0x1000, 0x4000, test_mmio_split_read, NULL,
+                   test_mmio_split_write, NULL));
+    OK(uc_mem_protect(uc, 0x2000, 0x2000, UC_PROT_READ));
+    OK(uc_mem_unmap(uc, 0x3000, 0x2000));
+    OK(uc_mem_read(uc, 0x2000, &value, sizeof(value)));
+    TEST_CHECK(value == 0);
+    TEST_MSG("offset %x", value);
+    OK(uc_reg_write(uc, UC_X86_REG_RBX, &rbx));
+    uc_assert_err(UC_ERR_WRITE_PROT,
+                  uc_emu_start(uc, 0x100000, 0x100000 + sizeof(code), 0, 0));
+    OK(uc_close(uc));
+}
+
 /* A write after a snapshot moves the region into a container, which made
  * its address relative to it: the mapped blocks, sorted by address and
  * searched by halves, lost their order, and a map over the region passed. */
@@ -1228,6 +1266,7 @@ static void test_mem_protect_add_exec_mem_write(void)
 }
 
 TEST_LIST = {{"test_map_correct", test_map_correct},
+             {"test_mmio_split_keeps_perms", test_mmio_split_keeps_perms},
              {"test_snapshot_copied_block_order", test_snapshot_copied_block_order},
              {"test_snapshot_restore_frees_copies_first",
               test_snapshot_restore_frees_copies_first},

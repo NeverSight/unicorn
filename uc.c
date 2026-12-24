@@ -3,7 +3,8 @@
 /* Modified by NeverD contributors, 2026-12-22: x86 execution, observers,
  * run timers, contexts and TriCore models.
  * Modified by NeverD contributors, 2026-12-23: register access in a context
- * says so to the targets; snapshots: the mapped blocks sorted by where they
+ * says so to the targets; split MMIO regions keep their permissions;
+ * snapshots: the mapped blocks sorted by where they
  * are mapped, a restore that frees the copies before it unmaps and maps the
  * region mapped first back, and regions mapped since a snapshot unmapped for
  * good. */
@@ -1939,12 +1940,33 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
 
     Note this function may be called recursively.
 */
+/* A piece of a split MMIO region keeps the region's permissions. As in
+ * upstream Unicorn, whose tests require it, its callbacks see offsets from
+ * the piece's own start. */
+static bool remap_mmio_piece(struct uc_struct *uc, const mmio_cbs *cbs,
+                             uint32_t perms, uint64_t start, uint64_t size)
+{
+    MemoryRegion *piece;
+
+    if (uc_mmio_map(uc, start, size, cbs->read, cbs->user_data_read,
+                    cbs->write, cbs->user_data_write) != UC_ERR_OK) {
+        return false;
+    }
+    piece = uc->memory_mapping(uc, start);
+    if (!piece) {
+        return false;
+    }
+    piece->perms = perms;
+    return true;
+}
+
 static bool split_mmio_region(struct uc_struct *uc, MemoryRegion *mr,
                               uint64_t address, uint64_t size, bool do_delete)
 {
     uint64_t begin, end, chunk_end;
     uint64_t l_size, r_size, m_size;
     mmio_cbs backup;
+    uint32_t perms;
 
     chunk_end = address + size;
 
@@ -1961,6 +1983,7 @@ static bool split_mmio_region(struct uc_struct *uc, MemoryRegion *mr,
     end = mr->end;
 
     memcpy(&backup, mr->opaque, sizeof(mmio_cbs));
+    perms = mr->perms;
 
     /* overlapping cases
      *               |------mr------|
@@ -1988,26 +2011,18 @@ static bool split_mmio_region(struct uc_struct *uc, MemoryRegion *mr,
     r_size = (uint64_t)(end - chunk_end);
     m_size = (uint64_t)(chunk_end - address);
 
-    if (l_size > 0) {
-        if (uc_mmio_map(uc, begin, l_size, backup.read, backup.user_data_read,
-                        backup.write, backup.user_data_write) != UC_ERR_OK) {
-            return false;
-        }
+    if (l_size > 0 && !remap_mmio_piece(uc, &backup, perms, begin, l_size)) {
+        return false;
     }
 
-    if (m_size > 0 && !do_delete) {
-        if (uc_mmio_map(uc, address, m_size, backup.read, backup.user_data_read,
-                        backup.write, backup.user_data_write) != UC_ERR_OK) {
-            return false;
-        }
+    if (m_size > 0 && !do_delete &&
+        !remap_mmio_piece(uc, &backup, perms, address, m_size)) {
+        return false;
     }
 
-    if (r_size > 0) {
-        if (uc_mmio_map(uc, chunk_end, r_size, backup.read,
-                        backup.user_data_read, backup.write,
-                        backup.user_data_write) != UC_ERR_OK) {
-            return false;
-        }
+    if (r_size > 0 &&
+        !remap_mmio_piece(uc, &backup, perms, chunk_end, r_size)) {
+        return false;
     }
 
     return true;
