@@ -2,7 +2,8 @@
  *  x86 FPU, MMX/3DNow!/SSE/SSE2/SSE3/SSSE3/SSE4/PNI helpers
  *
  *  Copyright (c) 2003 Fabrice Bellard
- *  Modified by NeverD contributors, 2026-12-24: the x87 images of real mode.
+ *  Modified by NeverD contributors, 2026-12-24: the x87 images of real mode;
+ *  MXCSR in FXSAVE and FXRSTOR without CR4.OSFXSR.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2787,8 +2788,13 @@ void helper_fxsave(CPUX86State *env, target_ulong ptr)
 
     do_xsave_fpu(env, ptr, ra);
 
-    if (env->cr[4] & CR4_OSFXSR_MASK) {
+    /* Without CR4.OSFXSR the XMM registers are left out. What happens to
+     * MXCSR then depends on the processor: Intel ones save it and its
+     * mask. */
+    if ((env->cr[4] & CR4_OSFXSR_MASK) || IS_INTEL_CPU(env)) {
         do_xsave_mxcsr(env, ptr, ra);
+    }
+    if (env->cr[4] & CR4_OSFXSR_MASK) {
         /* Fast FXSAVE leaves out the XMM registers */
         if (!(env->efer & MSR_EFER_FFXSR)
             || (env->hflags & HF_CPL_MASK)
@@ -3253,7 +3259,8 @@ void helper_fxrstor(CPUX86State *env, target_ulong ptr)
      * included, comes before the MXCSR check and leaves the state alone. */
     check_state_area(env, ptr, 512, 1, false, true, ra);
 
-    restore_mxcsr = env->cr[4] & CR4_OSFXSR_MASK;
+    /* As FXSAVE: Intel processors load MXCSR without CR4.OSFXSR too. */
+    restore_mxcsr = (env->cr[4] & CR4_OSFXSR_MASK) || IS_INTEL_CPU(env);
     if (restore_mxcsr) {
         /* Reject reserved MXCSR bits before modifying any x87/SSE state. */
         mxcsr = load_xrstor_mxcsr(env, ptr, ra);
@@ -3263,6 +3270,8 @@ void helper_fxrstor(CPUX86State *env, target_ulong ptr)
 
     if (restore_mxcsr) {
         cpu_set_mxcsr(env, mxcsr);
+    }
+    if (env->cr[4] & CR4_OSFXSR_MASK) {
         /* Fast FXRSTOR leaves out the XMM registers */
         if (!(env->efer & MSR_EFER_FFXSR)
             || (env->hflags & HF_CPL_MASK)

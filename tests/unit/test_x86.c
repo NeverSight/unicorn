@@ -12603,7 +12603,8 @@ static void test_x86_sgdt_stores_whole_base(void)
  * pointers are linear addresses, their upper bits at bit 12 of the next
  * word or doubleword, with the last opcode beside the first and ones in the
  * reserved words of the 32-bit form. The pointers are linear in FXSAVE's
- * image too. FLDENV takes the pointers back. */
+ * image too, which also holds MXCSR and its mask though CR4.OSFXSR is
+ * clear. FLDENV takes the pointers back. */
 static void test_x86_real_mode_x87_images(void)
 {
     /* at 1000:0100, with DS = 0x2000 and BX = 0x4000:
@@ -12647,9 +12648,10 @@ static void test_x86_real_mode_x87_images(void)
     TEST_CHECK(!memcmp(out + 0x10, env16, sizeof(env16)));
     TEST_CHECK(!memcmp(out + 0x20, env32, sizeof(env32)));
     TEST_CHECK(!memcmp(out + 0x40, fxsave, 14));
-    TEST_CHECK(!memcmp(out + 0x40 + 16, fxsave + 16, 8));
+    TEST_CHECK(!memcmp(out + 0x40 + 16, fxsave + 16, 16));
     /* the image FLDENV loaded, stored again */
     TEST_CHECK(!memcmp(out + 0x60, env16, sizeof(env16)));
+    /* no XMM registers without CR4.OSFXSR */
     TEST_CHECK(!memcmp(xmm_before, xmm_after, sizeof(xmm_before)));
     OK(uc_close(uc));
 }
