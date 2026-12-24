@@ -19,7 +19,7 @@
  *  Modified by NeverD contributors, 2026-12-24: a 32-bit SYSRET leaves a
  *  32-bit stack pointer. A return to an outer level clears a null selector
  *  in FS and GS as well. A far transfer that stays in ring 3 uses its stack
- *  as user code.
+ *  as user code. A far return reads its frame from the top down.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2324,6 +2324,22 @@ static inline void validate_seg(CPUX86State *env, int seg_reg, int cpl)
     }
 }
 
+/* The slot n above sp of a far return's frame; sp stays. */
+#define FRAME_PEEKQ(sp, n, val, ra)                                         \
+    (val) = stack_load(env, (sp) + 8 * (n), MO_TEQ, stack_idx, ra)
+
+#define FRAME_PEEKL(ssp, sp, sp_mask, n, val, ra)                           \
+    (val) = (uint32_t)stack_load(env, STACK_WIDE(sp_mask) ?                 \
+                                 (target_ulong)((sp) + 4 * (n)) :           \
+                                 SEG_ADDL(ssp, ((sp) + 4 * (n)), sp_mask),  \
+                                 MO_TEUL, stack_idx, ra)
+
+#define FRAME_PEEKW(ssp, sp, sp_mask, n, val, ra)                           \
+    (val) = stack_load(env, STACK_WIDE(sp_mask) ?                           \
+                       (target_ulong)((sp) + 2 * (n)) :                     \
+                       (ssp) + (((sp) + 2 * (n)) & (sp_mask)),              \
+                       MO_TEUW, stack_idx, ra)
+
 /* protected mode iret */
 static inline void helper_ret_protected(CPUX86State *env, int shift,
                                         int is_iret, int addend,
@@ -2351,37 +2367,44 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
     sp = env->regs[R_ESP];
     ssp = env->segs[R_SS].base;
     new_eflags = 0; /* avoid warning */
+    /* A processor reads the frame from the top down: EFLAGS, then CS,
+     * then EIP. The order shows in the address a page fault names and in
+     * the pages a faulting return has touched. */
 #ifdef TARGET_X86_64
     if (shift == 2) {
-        POPQ_RA(sp, new_eip, retaddr);
-        POPQ_RA(sp, new_cs, retaddr);
-        new_cs &= 0xffff;
         if (is_iret) {
-            POPQ_RA(sp, new_eflags, retaddr);
+            FRAME_PEEKQ(sp, 2, new_eflags, retaddr);
         }
+        FRAME_PEEKQ(sp, 1, new_cs, retaddr);
+        FRAME_PEEKQ(sp, 0, new_eip, retaddr);
+        new_cs &= 0xffff;
+        sp += is_iret ? 24 : 16;
     } else
 #endif
     {
         if (shift == 1) {
             /* 32 bits */
-            POPL_RA(ssp, sp, sp_mask, new_eip, retaddr);
-            POPL_RA(ssp, sp, sp_mask, new_cs, retaddr);
-            new_cs &= 0xffff;
             if (is_iret) {
-                POPL_RA(ssp, sp, sp_mask, new_eflags, retaddr);
-                /* Long mode has no virtual-8086 mode to return to: VM in
-                 * the frame means nothing there. */
-                if ((new_eflags & VM_MASK) && !(env->hflags & HF_LMA_MASK)) {
-                    goto return_to_vm86;
-                }
+                FRAME_PEEKL(ssp, sp, sp_mask, 2, new_eflags, retaddr);
+            }
+            FRAME_PEEKL(ssp, sp, sp_mask, 1, new_cs, retaddr);
+            FRAME_PEEKL(ssp, sp, sp_mask, 0, new_eip, retaddr);
+            new_cs &= 0xffff;
+            sp += is_iret ? 12 : 8;
+            /* Long mode has no virtual-8086 mode to return to: VM in
+             * the frame means nothing there. */
+            if (is_iret && (new_eflags & VM_MASK) &&
+                !(env->hflags & HF_LMA_MASK)) {
+                goto return_to_vm86;
             }
         } else {
             /* 16 bits */
-            POPW_RA(ssp, sp, sp_mask, new_eip, retaddr);
-            POPW_RA(ssp, sp, sp_mask, new_cs, retaddr);
             if (is_iret) {
-                POPW_RA(ssp, sp, sp_mask, new_eflags, retaddr);
+                FRAME_PEEKW(ssp, sp, sp_mask, 2, new_eflags, retaddr);
             }
+            FRAME_PEEKW(ssp, sp, sp_mask, 1, new_cs, retaddr);
+            FRAME_PEEKW(ssp, sp, sp_mask, 0, new_eip, retaddr);
+            sp += is_iret ? 6 : 4;
         }
     }
     LOG_PCALL("lret new %04x:" TARGET_FMT_lx " s=%d addend=0x%x\n",
@@ -2439,23 +2462,27 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
                        e2);
     } else {
         /* return to different privilege level */
+        /* SS, then ESP. */
 #ifdef TARGET_X86_64
         if (shift == 2) {
-            POPQ_RA(sp, new_esp, retaddr);
-            POPQ_RA(sp, new_ss, retaddr);
+            FRAME_PEEKQ(sp, 1, new_ss, retaddr);
+            FRAME_PEEKQ(sp, 0, new_esp, retaddr);
             new_ss &= 0xffff;
+            sp += 16;
         } else
 #endif
         {
             if (shift == 1) {
                 /* 32 bits */
-                POPL_RA(ssp, sp, sp_mask, new_esp, retaddr);
-                POPL_RA(ssp, sp, sp_mask, new_ss, retaddr);
+                FRAME_PEEKL(ssp, sp, sp_mask, 1, new_ss, retaddr);
+                FRAME_PEEKL(ssp, sp, sp_mask, 0, new_esp, retaddr);
                 new_ss &= 0xffff;
+                sp += 8;
             } else {
                 /* 16 bits */
-                POPW_RA(ssp, sp, sp_mask, new_esp, retaddr);
-                POPW_RA(ssp, sp, sp_mask, new_ss, retaddr);
+                FRAME_PEEKW(ssp, sp, sp_mask, 1, new_ss, retaddr);
+                FRAME_PEEKW(ssp, sp, sp_mask, 0, new_esp, retaddr);
+                sp += 4;
             }
         }
         LOG_PCALL("new ss:esp=%04x:" TARGET_FMT_lx "\n",

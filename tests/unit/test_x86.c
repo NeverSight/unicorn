@@ -14030,6 +14030,45 @@ static void test_x86_64_ring3_far_transfer_stack(void)
     }
 }
 
+/* A far return reads its frame from the top down: an IRET the flags, then
+ * CS, then the instruction pointer, and after those SS, then the stack
+ * pointer. The address a page fault names follows from that. The engine
+ * read upwards from the stack pointer. */
+static void test_x86_64_far_return_frame_order(void)
+{
+    static const struct {
+        const char *code; /* mov rsp, imm64; the return */
+        uint64_t fault;
+    } cases[4] = {
+        /* retfq, the frame in a page that is not there: CS first */
+        {"\x48\xbc\x00\x11\x20\x00\x00\x00\x00\x00\x48\xcb", 0x201108},
+        /* iretq there: the flags first */
+        {"\x48\xbc\x00\x11\x20\x00\x00\x00\x00\x00\x48\xcf", 0x201110},
+        /* iretq, the instruction pointer alone in the page that is there */
+        {"\x48\xbc\xf8\x0f\x20\x00\x00\x00\x00\x00\x48\xcf", 0x201008},
+        /* iretq, the stack pointer and SS in the page that is not: SS */
+        {"\x48\xbc\xe8\x0f\x20\x00\x00\x00\x00\x00\x48\xcf", 0x201008},
+    };
+    static const uint64_t frame[3] = {0x300040, 0x08, 0x2};
+
+    for (int i = 0; i < 4; i++) {
+        uint64_t cr2 = 0;
+        uc_engine *uc;
+        int vector;
+
+        test_x86_long_open(&uc, cases[i].code, 12);
+        OK(uc_mem_write(uc, 0x200fe8, frame, sizeof(frame)));
+        OK(uc_mem_write(uc, 0x200ff8, frame, 8));
+        test_x86_long_paging(uc, 0x63, 0);
+        vector = test_x86_long_run(uc, 0x300040);
+        OK(uc_reg_read(uc, UC_X86_REG_CR2, &cr2));
+        TEST_CHECK(vector == 14 && cr2 == cases[i].fault);
+        TEST_MSG("case %d: vector %d cr2 %llx", i, vector,
+                 (unsigned long long)cr2);
+        OK(uc_close(uc));
+    }
+}
+
 typedef struct {
     int calls;
     uc_err err;
@@ -21890,6 +21929,7 @@ TEST_LIST = {
     {"test_x86_segment_write_guest_fault", test_x86_segment_write_guest_fault},
     {"test_x86_64_ring3_far_transfer_stack",
      test_x86_64_ring3_far_transfer_stack},
+    {"test_x86_64_far_return_frame_order", test_x86_64_far_return_frame_order},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},
