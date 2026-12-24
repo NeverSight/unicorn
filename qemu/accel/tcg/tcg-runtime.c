@@ -3,6 +3,8 @@
  *
  * Copyright (c) 2008 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
+ * Modified by NeverD contributors, 2026-12-24: a callback's new PC in a delay
+ * slot or an IT block.
  * Modified by NeverD contributors, 2026-10-04: bounded successor lookup.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -196,7 +198,10 @@ static inline void check_run_exit(uc_engine *uc, target_ulong pc,
         cpu_loop_exit(uc->cpu);
     }
 
-    if (cpu_loop_exit_requested(uc->cpu) && !in_delay_slot) {
+    /* A stop waits out a delay slot or an ARM IT block, but a callback's
+     * new PC, with the state the callback set, takes effect at once. */
+    if (cpu_loop_exit_requested(uc->cpu) &&
+        (!in_delay_slot || uc->skip_sync_pc_on_exit)) {
         if (uc->nested_level == 1) {
             /* Only the outermost run owns the executable buffer. */
             tb_exec_unlock(uc);

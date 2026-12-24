@@ -1,5 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
- * memory callback into a branch delay slot. */
+ * memory callback into a branch delay slot, and from a code callback in
+ * one. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x10000000;
@@ -1342,10 +1343,58 @@ static void test_mips_context_restore_delay_slot(void)
     OK(uc_close(uc));
 }
 
+typedef struct MipsSlotHookData {
+    uc_context *context;
+    int calls[5];
+} MipsSlotHookData;
+
+static void mips_slot_hook_cb(uc_engine *uc, uint64_t address, uint32_t size,
+                              void *user_data)
+{
+    MipsSlotHookData *data = user_data;
+    const int index = (int)((address - code_start) / 4);
+
+    if (index >= 0 && index < 5 && data->calls[index]++ == 0 && index == 2) {
+        /* The delay slot */
+        OK(uc_context_restore(uc, data->context));
+    }
+}
+
+/* A code callback in a delay slot that restores a context goes on from its
+ * PC at once, not after the branch, by when the PC had moved on. */
+static void test_mips_restore_in_delay_slot(void)
+{
+    static const char code[] = "\x25\x08\x00\x01"  /* addiu $t0, $t0, 1 */
+                               "\x10\x00\x00\x02"  /* b +0x10 */
+                               "\x25\x29\x00\x01"  /* addiu $t1, $t1, 1 */
+                               "\x25\x4a\x00\x01"  /* addiu $t2, $t2, 1 */
+                               "\x00\x00\x00\x00"; /* nop */
+    MipsSlotHookData data = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t pc = code_start, t0 = 0, t1 = 0, t2 = 0;
+
+    uc_common_setup(&uc, UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN,
+                    code, sizeof(code) - 1);
+    OK(uc_reg_write(uc, UC_MIPS_REG_PC, &pc));
+    OK(uc_context_alloc(uc, &data.context));
+    OK(uc_context_save(uc, data.context));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, mips_slot_hook_cb, &data, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_MIPS_REG_T0, &t0));
+    OK(uc_reg_read(uc, UC_MIPS_REG_T1, &t1));
+    OK(uc_reg_read(uc, UC_MIPS_REG_T2, &t2));
+    TEST_CHECK(data.calls[0] == 2 && t0 == 1 && t1 == 1 && t2 == 0);
+    TEST_MSG("first calls %d t0 %u t1 %u t2 %u", data.calls[0], t0, t1, t2);
+    OK(uc_context_free(data.context));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_mips_store_in_delay_slot", test_mips_store_in_delay_slot},
     {"test_mips_context_restore_delay_slot",
      test_mips_context_restore_delay_slot},
+    {"test_mips_restore_in_delay_slot", test_mips_restore_in_delay_slot},
     {"test_mips_tlb_callback_sees_store_pc", test_mips_tlb_callback_sees_store_pc},
     {"test_mips_fp_memory_alignment", test_mips_fp_memory_alignment},
     {"test_mips_r6_fp_unaligned_memory", test_mips_r6_fp_unaligned_memory},
