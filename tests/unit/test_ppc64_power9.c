@@ -431,7 +431,41 @@ static void test_p9_vnmsubfp_nj(void)
     OK(uc_close(uc));
 }
 
+/* The priority hints, or rs,rs,rs, which spin loops use, ended the run
+ * after them: QEMU halts there to let other vCPUs run. */
+static void test_p9_priority_hints(void)
+{
+    static const uint32_t code[] = {
+        0x7c210b78, /* or 1,1,1: low priority */
+        0x7c421378, /* or 2,2,2: medium priority */
+        0x7f7bdb78, /* or 27,27,27: yield */
+        0x38630001, /* addi 3,3,1 */
+    };
+    uint8_t bytes[sizeof(code)];
+    uc_engine *uc;
+    uint64_t r3 = 0, pc = 0;
+
+    for (size_t i = 0; i < sizeof(code) / sizeof(code[0]); i++) {
+        bytes[4 * i] = code[i] >> 24;
+        bytes[4 * i + 1] = code[i] >> 16;
+        bytes[4 * i + 2] = code[i] >> 8;
+        bytes[4 * i + 3] = code[i];
+    }
+    OK(uc_open(UC_ARCH_PPC, UC_MODE_PPC64 | UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_PPC64_POWER9_V2_0));
+    OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, code_start, bytes, sizeof(bytes)));
+    OK(uc_reg_write(uc, UC_PPC_REG_3, &r3));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(bytes), 0, 0));
+    OK(uc_reg_read(uc, UC_PPC_REG_3, &r3));
+    OK(uc_reg_read(uc, UC_PPC_REG_PC, &pc));
+    TEST_CHECK(r3 == 1 && pc == code_start + sizeof(bytes));
+    TEST_MSG("r3 %llu pc %llx", (unsigned long long)r3, (unsigned long long)pc);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
+    {"test_p9_priority_hints", test_p9_priority_hints},
     {"test_p9_scalar_results_clear_dw1", test_p9_scalar_results_clear_dw1},
     {"test_p9_vector_leaves_fi", test_p9_vector_leaves_fi},
     {"test_p9_xvcvdpsp_pairs", test_p9_xvcvdpsp_pairs},
