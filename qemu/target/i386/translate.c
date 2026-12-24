@@ -188,6 +188,9 @@ typedef struct DisasContext {
      * offset is in a0_ea, good until a label ends the basic block. */
     int a0_seg;
     int a0_labels;
+    /* An MMX instruction switches the x87 unit to MMX once it is through:
+     * see gen_sse. */
+    bool mmx_enter;
     TCGOp *insn_start_op; /* the instruction's restore data */
     CCOp insn_start_cc_op; /* the CC operation that data restores */
     CCOp insn_cc_op;      /* cc_op and cc_op_dirty when it began */
@@ -6608,8 +6611,8 @@ static bool vex_scalar_form(int b, int b1, int sub)
     return false;
 }
 
-static void gen_sse(CPUX86State *env, DisasContext *s, int b,
-                    target_ulong pc_start, int rex_r)
+static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
+                         target_ulong pc_start, int rex_r)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
@@ -6884,10 +6887,14 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
      * legacy MMX helper.  VZEROUPPER/VZEROALL returned above. */
     if ((s->prefix & PREFIX_VEX) && !is_xmm)
         goto illegal_op;
-    /* prepare MMX state (XXX: optimize by storing fptt and fptags in
-       the static cpu state) */
     if (!is_xmm) {
-        gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
+        /* A pending x87 exception comes first. The switch of the x87 unit
+         * to MMX waits for the end of the instruction: a fault on its
+         * memory operand leaves the x87 state as it was. */
+        if (s->flags & HF_X87_EXC_MASK) {
+            gen_x87_pending_check(s);
+        }
+        s->mmx_enter = true;
     }
 
     modrm = x86_ldub_code(env, s);
@@ -9300,6 +9307,35 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
     }
     if (mmx_write_reg >= 0)
         gen_mmx_set_x87_exp(s, mmx_write_reg);
+}
+
+/*
+ * An MMX, SSE or AVX instruction. One on the MMX registers leaves the x87
+ * unit in MMX state, the stack top at 0 and every register in use, and
+ * does so when it has reached its memory operand: a fault there leaves the
+ * x87 state as it was.
+ */
+static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                    target_ulong pc_start, int rex_r)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    s->mmx_enter = false;
+    gen_sse_insn(env, s, b, pc_start, rex_r);
+    if (s->mmx_enter) {
+        s->mmx_enter = false;
+        if (s->base.is_jmp != DISAS_NORETURN) {
+            TCGv_i32 zero = tcg_const_i32(tcg_ctx, 0);
+
+            tcg_gen_st_i32(tcg_ctx, zero, tcg_ctx->cpu_env,
+                           offsetof(CPUX86State, fpstt));
+            tcg_gen_st_i32(tcg_ctx, zero, tcg_ctx->cpu_env,
+                           offsetof(CPUX86State, fptags));
+            tcg_gen_st_i32(tcg_ctx, zero, tcg_ctx->cpu_env,
+                           offsetof(CPUX86State, fptags) + 4);
+            tcg_temp_free_i32(tcg_ctx, zero);
+        }
+    }
 }
 
 /*

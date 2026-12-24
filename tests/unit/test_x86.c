@@ -14902,6 +14902,43 @@ static void test_x86_fxsave_image_cells(void)
     OK(uc_close(uc));
 }
 
+/* An MMX instruction switches the x87 unit to MMX state, the stack top at 0
+ * and every register in use, once it has reached its memory operand. One
+ * that faults there leaves the x87 state as it was. The engine switched
+ * first. */
+static void test_x86_mmx_fault_keeps_x87_state(void)
+{
+    /* fninit; fld1; movq mm0, [rax] */
+    static const char load[] = "\xdb\xe3\xd9\xe8\x0f\x6f\x00";
+    /* fninit; fld1; movq [rax], mm1 */
+    static const char store[] = "\xdb\xe3\xd9\xe8\x0f\x7f\x08";
+    const char *codes[2] = {load, store};
+    uint64_t rax = 0x200000;
+    uint16_t status = 0, tags = 0;
+    uc_engine *uc;
+
+    for (int i = 0; i < 2; i++) {
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, codes[i], 7));
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+        uc_assert_err(i ? UC_ERR_WRITE_UNMAPPED : UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, 0x1000, 0x1007, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        OK(uc_reg_read(uc, UC_X86_REG_FPTAG, &tags));
+        TEST_CHECK((status & 0x3800) == 0x3800 && tags == 0x3fff);
+        TEST_MSG("case %d: status %04x tags %04x", i, status, tags);
+        /* with the memory there the instruction goes through */
+        OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
+        OK(uc_emu_start(uc, 0x1004, 0x1007, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        OK(uc_reg_read(uc, UC_X86_REG_FPTAG, &tags));
+        TEST_CHECK((status & 0x3800) == 0 && (tags & 0xc000) != 0xc000);
+        TEST_MSG("case %d, mapped: status %04x tags %04x", i, status, tags);
+        OK(uc_close(uc));
+    }
+}
+
 /* A far call, far return or IRET uses the stack through SS as a push or a
  * pop does: a slot that does not lie within the segment is #SS(0). */
 static void test_x86_far_transfer_stack_limit(void)
@@ -22822,6 +22859,7 @@ TEST_LIST = {
     {"test_x86_jump_cache_first_use", test_x86_jump_cache_first_use},
     {"test_x86_segment_vector_operands", test_x86_segment_vector_operands},
     {"test_x86_fxsave_image_cells", test_x86_fxsave_image_cells},
+    {"test_x86_mmx_fault_keeps_x87_state", test_x86_mmx_fault_keeps_x87_state},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},
