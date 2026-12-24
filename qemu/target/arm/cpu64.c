@@ -19,7 +19,8 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-23: the max model has the
-   common short sequence compression instructions. */
+   common short sequence compression instructions; the model bound counts
+   models. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -341,7 +342,7 @@ ARMCPU *cpu_aarch64_init(struct uc_struct *uc)
 
     if (uc->cpu_model == INT_MAX) {
         uc->cpu_model = UC_CPU_ARM64_MAX;
-    } else if (uc->cpu_model >= sizeof(aarch64_cpus)) {
+    } else if (uc->cpu_model >= ARRAY_SIZE(aarch64_cpus)) {
         free(cpu);
         return NULL;
     }
