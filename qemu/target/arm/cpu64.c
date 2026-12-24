@@ -18,6 +18,9 @@
  * <http://www.gnu.org/licenses/gpl-2.0.html>
  */
 
+/* Modified by NeverD contributors, 2026-12-23: the max model has the
+   common short sequence compression instructions. */
+
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include <exec/exec-all.h>
@@ -245,6 +248,10 @@ static void aarch64_max_initfn(struct uc_struct *uc, CPUState *obj)
     FIELD_DP64(t, ID_AA64ISAR1, FRINTTS, 1, t);
     FIELD_DP64(t, ID_AA64ISAR1, LRCPC, 2, t); /* ARMv8.4-RCPC */
     cpu->isar.id_aa64isar1 = t;
+
+    t = cpu->isar.id_aa64isar2;
+    FIELD_DP64(t, ID_AA64ISAR2, CSSC, 1, t); /* ARMv8.9-CSSC */
+    cpu->isar.id_aa64isar2 = t;
 
     t = cpu->isar.id_aa64pfr0;
     FIELD_DP64(t, ID_AA64PFR0, SVE, 1, t);

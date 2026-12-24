@@ -21,7 +21,8 @@
  * load-acquire and store-release.
  * Modified by NeverD contributors, 2026-12-23: the should-be-one fields of
  * LDAR, STLR, SMULH and UMULH; unallocated half-precision FMOV (vector,
- * immediate) and across-lanes encodings. */
+ * immediate) and across-lanes encodings; the common short sequence
+ * compression instructions. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -4373,14 +4374,93 @@ static void disas_extract(DisasContext *s, uint32_t insn)
 }
 
 /* Data processing - immediate */
+/* SMAX, UMAX, SMIN and UMIN of the common short sequence compression
+ * feature: op 0 to 3 in that order. On W registers the operands are
+ * extended to 64 bits first, and the result is zero-extended. */
+static void gen_cssc_minmax(DisasContext *s, unsigned int sf, int op,
+                            TCGv_i64 tcg_rd, TCGv_i64 n, TCGv_i64 m)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i64 a = tcg_temp_new_i64(tcg_ctx);
+    TCGv_i64 b = tcg_temp_new_i64(tcg_ctx);
+    const bool is_signed = !(op & 1);
+
+    if (sf) {
+        tcg_gen_mov_i64(tcg_ctx, a, n);
+        tcg_gen_mov_i64(tcg_ctx, b, m);
+    } else if (is_signed) {
+        tcg_gen_ext32s_i64(tcg_ctx, a, n);
+        tcg_gen_ext32s_i64(tcg_ctx, b, m);
+    } else {
+        tcg_gen_ext32u_i64(tcg_ctx, a, n);
+        tcg_gen_ext32u_i64(tcg_ctx, b, m);
+    }
+    switch (op) {
+    case 0:
+        tcg_gen_smax_i64(tcg_ctx, a, a, b);
+        break;
+    case 1:
+        tcg_gen_umax_i64(tcg_ctx, a, a, b);
+        break;
+    case 2:
+        tcg_gen_smin_i64(tcg_ctx, a, a, b);
+        break;
+    default:
+        tcg_gen_umin_i64(tcg_ctx, a, a, b);
+        break;
+    }
+    if (sf) {
+        tcg_gen_mov_i64(tcg_ctx, tcg_rd, a);
+    } else {
+        tcg_gen_ext32u_i64(tcg_ctx, tcg_rd, a);
+    }
+    tcg_temp_free_i64(tcg_ctx, a);
+    tcg_temp_free_i64(tcg_ctx, b);
+}
+
+/* Min/max (immediate)
+ *   31  30 29 28    23 22 21  18 17  10 9  5 4  0
+ * +----+-----+--------+--+------+------+----+----+
+ * | sf | 0 0 | 100011 | 1|  opc | imm8 | Rn | Rd |
+ * +----+-----+--------+--+------+------+----+----+
+ * imm8 is signed for SMAX and SMIN, unsigned for UMAX and UMIN.
+ */
+static void disas_minmax_imm(DisasContext *s, uint32_t insn)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const unsigned int sf = extract32(insn, 31, 1);
+    const unsigned int opc = extract32(insn, 18, 4);
+    const unsigned int rn = extract32(insn, 5, 5);
+    const unsigned int rd = extract32(insn, 0, 5);
+    TCGv_i64 imm;
+
+    if (extract32(insn, 29, 2) || opc > 3 || !dc_isar_feature(aa64_cssc, s)) {
+        unallocated_encoding(s);
+        return;
+    }
+    /* Both arms are 64-bit: mixed, the signed immediate would become an
+       unsigned 32-bit one. */
+    imm = tcg_const_i64(tcg_ctx, (opc & 1) ? (int64_t)extract32(insn, 10, 8)
+                                          : (int64_t)sextract32(insn, 10, 8));
+    gen_cssc_minmax(s, sf, opc, cpu_reg(s, rd), cpu_reg(s, rn), imm);
+    tcg_temp_free_i64(tcg_ctx, imm);
+}
+
 static void disas_data_proc_imm(DisasContext *s, uint32_t insn)
 {
     switch (extract32(insn, 23, 6)) {
     case 0x20: case 0x21: /* PC-rel. addressing */
         disas_pc_rel_adr(s, insn);
         break;
-    case 0x22: case 0x23: /* Add/subtract (immediate) */
+    case 0x22: /* Add/subtract (immediate) */
         disas_add_sub_imm(s, insn);
+        break;
+    case 0x23: /* Min/max (immediate), or a reserved add/subtract shift */
+        if (extract32(insn, 22, 1)) {
+            disas_minmax_imm(s, insn);
+        } else {
+            disas_add_sub_imm(s, insn);
+        }
         break;
     case 0x24: /* Logical (immediate) */
         disas_logic_imm(s, insn);
@@ -5205,6 +5285,48 @@ static void handle_rev16(DisasContext *s, unsigned int sf,
  * | sf | 1 | S | 1 1 0 1 0 1 1 0 | opcode2 | opcode |  Rn  |  Rd  |
  * +----+---+---+-----------------+---------+--------+------+------+
  */
+/* CTZ, CNT and ABS of the common short sequence compression feature:
+ * opcode 6, 7 and 8. */
+static void handle_cssc_1src(DisasContext *s, unsigned int sf,
+                             unsigned int opcode, unsigned int rn,
+                             unsigned int rd)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i64 tcg_rd = cpu_reg(s, rd);
+    TCGv_i64 tcg_rn = cpu_reg(s, rn);
+
+    if (sf) {
+        switch (opcode) {
+        case 6:
+            tcg_gen_ctzi_i64(tcg_ctx, tcg_rd, tcg_rn, 64);
+            break;
+        case 7:
+            tcg_gen_ctpop_i64(tcg_ctx, tcg_rd, tcg_rn);
+            break;
+        default:
+            tcg_gen_abs_i64(tcg_ctx, tcg_rd, tcg_rn);
+            break;
+        }
+    } else {
+        TCGv_i32 t = tcg_temp_new_i32(tcg_ctx);
+
+        tcg_gen_extrl_i64_i32(tcg_ctx, t, tcg_rn);
+        switch (opcode) {
+        case 6:
+            tcg_gen_ctzi_i32(tcg_ctx, t, t, 32);
+            break;
+        case 7:
+            tcg_gen_ctpop_i32(tcg_ctx, t, t);
+            break;
+        default:
+            tcg_gen_abs_i32(tcg_ctx, t, t);
+            break;
+        }
+        tcg_gen_extu_i32_i64(tcg_ctx, tcg_rd, t);
+        tcg_temp_free_i32(tcg_ctx, t);
+    }
+}
+
 static void disas_data_proc_1src(DisasContext *s, uint32_t insn)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -5247,6 +5369,17 @@ static void disas_data_proc_1src(DisasContext *s, uint32_t insn)
     case MAP(0, 0x00, 0x05): /* CLS */
     case MAP(1, 0x00, 0x05):
         handle_cls(s, sf, rn, rd);
+        break;
+    case MAP(0, 0x00, 0x06): /* CTZ */
+    case MAP(1, 0x00, 0x06):
+    case MAP(0, 0x00, 0x07): /* CNT */
+    case MAP(1, 0x00, 0x07):
+    case MAP(0, 0x00, 0x08): /* ABS */
+    case MAP(1, 0x00, 0x08):
+        if (!dc_isar_feature(aa64_cssc, s)) {
+            goto do_unallocated;
+        }
+        handle_cssc_1src(s, sf, opcode, rn, rd);
         break;
     case MAP(1, 0x01, 0x00): /* PACIA */
         if (s->pauth_active) {
@@ -5515,6 +5648,17 @@ static void disas_data_proc_2src(DisasContext *s, uint32_t insn)
     }
 
     switch (opcode) {
+    case 0x18: /* SMAX */
+    case 0x19: /* UMAX */
+    case 0x1a: /* SMIN */
+    case 0x1b: /* UMIN */
+        if (!dc_isar_feature(aa64_cssc, s)) {
+            unallocated_encoding(s);
+            break;
+        }
+        gen_cssc_minmax(s, sf, opcode - 0x18, cpu_reg(s, rd), cpu_reg(s, rn),
+                        cpu_reg(s, rm));
+        break;
     case 2: /* UDIV */
         handle_div(s, false, sf, rm, rn, rd);
         break;

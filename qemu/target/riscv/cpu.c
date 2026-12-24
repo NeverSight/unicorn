@@ -18,7 +18,8 @@
  */
 /* Modified by NeverD contributors, 2026-12-19: read-only restore data.
    Modified by NeverD contributors, 2026-12-23: the any model has the Zba,
-   Zbb, Zbc and Zbs extensions. */
+   Zbb, Zbc, Zbs, Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa, Zfhmin
+   and Zawrs extensions; models keep the privileged version they define. */
 
 #include "qemu/osdep.h"
 #include "qemu/ctype.h"
@@ -75,11 +76,22 @@ static void riscv_any_cpu_init(CPUState *obj)
     RISCVCPU *cpu = RISCV_CPU(obj);
     CPURISCVState *env = &cpu->env;
     set_misa(env, RVXLEN | RVI | RVM | RVA | RVF | RVD | RVC | RVU);
-    /* The generic model has the ratified bit manipulation extensions. */
+    /* The generic model has the ratified bit manipulation extensions, and
+       the scalar Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa, Zfhmin and
+       Zawrs of RVA23. */
     cpu->cfg.ext_zba = true;
     cpu->cfg.ext_zbb = true;
     cpu->cfg.ext_zbc = true;
     cpu->cfg.ext_zbs = true;
+    cpu->cfg.ext_zicond = true;
+    cpu->cfg.ext_zimop = true;
+    cpu->cfg.ext_zcmop = true;
+    cpu->cfg.ext_zicbom = true;
+    cpu->cfg.ext_zicboz = true;
+    cpu->cfg.ext_zcb = true;
+    cpu->cfg.ext_zfa = true;
+    cpu->cfg.ext_zfhmin = true;
+    cpu->cfg.ext_zawrs = true;
     set_priv_version(env, PRIV_VERSION_1_11_0);
     set_resetvec(env, DEFAULT_RSTVEC);
 }
@@ -200,7 +212,7 @@ static void riscv_cpu_realize(struct uc_struct *uc, CPUState *dev)
     CPUState *cs = CPU(dev);
     RISCVCPU *cpu = RISCV_CPU(dev);
     CPURISCVState *env = &cpu->env;
-    int priv_version = PRIV_VERSION_1_11_0;
+    int priv_version = 0;
     target_ulong target_misa = 0;
 
     cpu_exec_realizefn(cs);
@@ -218,7 +230,13 @@ static void riscv_cpu_realize(struct uc_struct *uc, CPUState *dev)
         }
     }
 
-    set_priv_version(env, priv_version);
+    /* A model keeps the privileged version its definition sets, as the
+       SiFive models' 1.10, unless one is asked for; 1.11 otherwise. */
+    if (priv_version) {
+        set_priv_version(env, priv_version);
+    } else if (!env->priv_ver) {
+        set_priv_version(env, PRIV_VERSION_1_11_0);
+    }
     set_resetvec(env, DEFAULT_RSTVEC);
 
     if (cpu->cfg.mmu) {
@@ -393,7 +411,6 @@ RISCVCPU *cpu_riscv_init(struct uc_struct *uc)
     cpu->cfg.ext_counters = true;
     cpu->cfg.ext_ifencei = true;
     cpu->cfg.ext_icsr = true;
-    cpu->cfg.priv_spec = "v1.11.0";
     cpu->cfg.mmu = true;
     cpu->cfg.pmp = true;
 

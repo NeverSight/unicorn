@@ -16,7 +16,8 @@
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-23: reserved compressed encodings;
-   the Zba, Zbb, Zbc and Zbs extensions. */
+   the Zba, Zbb, Zbc and Zbs extensions; the Zicond, Zimop, Zcmop, Zicbom,
+   Zicboz, Zcb, Zfa, Zfhmin and Zawrs extensions. */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -62,6 +63,15 @@ typedef struct DisasContext {
     bool ext_zbb;
     bool ext_zbc;
     bool ext_zbs;
+    bool ext_zicond;
+    bool ext_zimop;
+    bool ext_zcmop;
+    bool ext_zicbom;
+    bool ext_zicboz;
+    bool ext_zcb;
+    bool ext_zfa;
+    bool ext_zfhmin;
+    bool ext_zawrs;
 
     // Unicorn
     struct uc_struct *uc;
@@ -759,6 +769,17 @@ static bool gen_shift(DisasContext *ctx, arg_r *a,
 #endif
 #include "insn_trans/trans_rvb.inc.c"
 
+/* So do Zicond, Zimop, Zicbom and Zicboz, and the compressed Zcb and Zcmop,
+   which take encodings that the base decoders reserve. */
+#ifdef TARGET_RISCV32
+#include "riscv32/decode_rvext.inc.c"
+#include "riscv32/decode_zcb.inc.c"
+#else
+#include "riscv64/decode_rvext.inc.c"
+#include "riscv64/decode_zcb.inc.c"
+#endif
+#include "insn_trans/trans_rvext.inc.c"
+
 /* Include the auto-generated decoder for 16 bit insn */
 #ifdef TARGET_RISCV32
 #include "riscv32/decode_insn16.inc.c"
@@ -777,7 +798,9 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx, uint16_t opcode)
         } else {
             ctx->invalid = false;
             ctx->pc_succ_insn = ctx->base.pc_next + 2;
-            if (!decode_insn16(ctx, opcode)) {
+            if (decode_zcb(ctx, opcode)) {
+                /* Zcb or Zcmop, in space the base decoder reserves */
+            } else if (!decode_insn16(ctx, opcode)) {
                 /* fall back to old decoder */
                 decode_RV32_64C(ctx, opcode);
             } else {
@@ -792,7 +815,8 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx, uint16_t opcode)
         opcode32 = deposit32(opcode32, 16, 16,
                              translator_lduw(tcg_ctx, env, ctx->base.pc_next + 2));
         ctx->pc_succ_insn = ctx->base.pc_next + 4;
-        if (!decode_insn32(ctx, opcode32) && !decode_rvb(ctx, opcode32)) {
+        if (!decode_insn32(ctx, opcode32) && !decode_rvb(ctx, opcode32) &&
+            !decode_rvext(ctx, opcode32)) {
             gen_exception_illegal(ctx);
         }
     }
@@ -835,6 +859,15 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->ext_zbb = cpu->cfg.ext_zbb;
     ctx->ext_zbc = cpu->cfg.ext_zbc;
     ctx->ext_zbs = cpu->cfg.ext_zbs;
+    ctx->ext_zicond = cpu->cfg.ext_zicond;
+    ctx->ext_zimop = cpu->cfg.ext_zimop;
+    ctx->ext_zcmop = cpu->cfg.ext_zcmop;
+    ctx->ext_zicbom = cpu->cfg.ext_zicbom;
+    ctx->ext_zicboz = cpu->cfg.ext_zicboz;
+    ctx->ext_zcb = cpu->cfg.ext_zcb;
+    ctx->ext_zfa = cpu->cfg.ext_zfa;
+    ctx->ext_zfhmin = cpu->cfg.ext_zfhmin;
+    ctx->ext_zawrs = cpu->cfg.ext_zawrs;
 }
 
 static void riscv_tr_tb_start(DisasContextBase *db, CPUState *cpu)

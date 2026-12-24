@@ -16,7 +16,10 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-22: BE32 data endianness. */
+
+/* Modified by NeverD contributors, 2026-12-22: BE32 data endianness.
+   Modified by NeverD contributors, 2026-12-23: ID_AA64ISAR2 and the common
+   short sequence compression feature. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -851,6 +854,7 @@ struct ARMCPU {
         uint32_t dbgdidr;
         uint64_t id_aa64isar0;
         uint64_t id_aa64isar1;
+        uint64_t id_aa64isar2;
         uint64_t id_aa64pfr0;
         uint64_t id_aa64pfr1;
         uint64_t id_aa64mmfr0;
@@ -1764,6 +1768,8 @@ FIELD(ID_AA64ISAR1, GPI, 28, 4)
 FIELD(ID_AA64ISAR1, FRINTTS, 32, 4)
 FIELD(ID_AA64ISAR1, SB, 36, 4)
 FIELD(ID_AA64ISAR1, SPECRES, 40, 4)
+
+FIELD(ID_AA64ISAR2, CSSC, 52, 4)
 #endif
 
 FIELD(ID_AA64PFR0, EL0, 0, 4)
@@ -3666,6 +3672,11 @@ static inline bool isar_feature_aa64_sb(const ARMISARegisters *id)
 static inline bool isar_feature_aa64_predinv(const ARMISARegisters *id)
 {
     return FIELD_EX64(id->id_aa64isar1, ID_AA64ISAR1, SPECRES) != 0;
+}
+
+static inline bool isar_feature_aa64_cssc(const ARMISARegisters *id)
+{
+    return FIELD_EX64(id->id_aa64isar2, ID_AA64ISAR2, CSSC) != 0;
 }
 
 static inline bool isar_feature_aa64_frint(const ARMISARegisters *id)
