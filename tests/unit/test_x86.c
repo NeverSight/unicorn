@@ -12278,6 +12278,65 @@ static void test_x86_context_restore_in_callbacks(void)
     }
 }
 
+typedef struct TestX86LoadTargetData {
+    uc_context *context;
+    int reads;
+    bool saved;
+} TestX86LoadTargetData;
+
+static void test_x86_load_target_code_cb(uc_engine *uc, uint64_t address,
+                                         uint32_t size, void *user_data)
+{
+    TestX86LoadTargetData *data = user_data;
+
+    if (address == code_start && !data->saved) {
+        data->saved = true;
+        OK(uc_context_save(uc, data->context));
+    }
+}
+
+static void test_x86_load_target_mem_cb(uc_engine *uc, uc_mem_type type,
+                                        uint64_t address, int size,
+                                        int64_t value, void *user_data)
+{
+    TestX86LoadTargetData *data = user_data;
+
+    if (data->reads++ == 0) {
+        OK(uc_context_restore(uc, data->context));
+    }
+}
+
+/* A load whose memory callback restores a context ends there: it does not
+ * go on to write its destination over the restored register. */
+static void test_x86_context_restore_load_target(void)
+{
+    /* mov ebx, ecx; mov ecx, [0x2000]; nop */
+    static const char code[] = "\x89\xcb\x8b\x0c\x25\x00\x20\x00\x00\x90";
+    TestX86LoadTargetData data = {0};
+    uc_engine *uc;
+    uc_hook hook;
+    uint64_t rbx = 0, rcx = 7;
+    uint32_t value = 0x55;
+
+    uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_64, code, sizeof(code) - 1);
+    OK(uc_mem_write(uc, 0x2000, &value, sizeof(value)));
+    OK(uc_reg_write(uc, UC_X86_REG_RCX, &rcx));
+    OK(uc_context_alloc(uc, &data.context));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_x86_load_target_code_cb,
+                   &data, 1, 0));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, test_x86_load_target_mem_cb,
+                   &data, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
+    OK(uc_reg_read(uc, UC_X86_REG_RCX, &rcx));
+    /* The first mov ran again with the restored ecx */
+    TEST_CHECK(data.reads == 2 && rbx == 7 && rcx == 0x55);
+    TEST_MSG("reads %d rbx %llx rcx %llx", data.reads,
+             (unsigned long long)rbx, (unsigned long long)rcx);
+    OK(uc_context_free(data.context));
+    OK(uc_close(uc));
+}
+
 typedef struct TestX86AfterRunData {
     uc_context *context;
     int calls[3];
@@ -19951,6 +20010,8 @@ TEST_LIST = {
     {"test_x86_context_restore_in_callbacks",
      test_x86_context_restore_in_callbacks},
     {"test_x86_context_restore_after_run", test_x86_context_restore_after_run},
+    {"test_x86_context_restore_load_target",
+     test_x86_context_restore_load_target},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

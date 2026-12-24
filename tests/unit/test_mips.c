@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-24: a context restored from a
+ * memory callback into a branch delay slot. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x10000000;
@@ -1288,8 +1290,62 @@ static void test_mips_r6_fp_unaligned_memory(void)
     check_mips_fp_memory_alignment(true);
 }
 
+static uc_context *mips_slot_ctx;
+static int mips_slot_reads;
+
+static void mips_slot_mem_cb(uc_engine *uc, uc_mem_type type, uint64_t address,
+                             int size, int64_t value, void *user_data)
+{
+    switch (mips_slot_reads++) {
+    case 0:
+        /* lw in the delay slot */
+        OK(uc_context_save(uc, mips_slot_ctx));
+        break;
+    case 1:
+        /* lw at the branch target */
+        OK(uc_context_restore(uc, mips_slot_ctx));
+        break;
+    }
+}
+
+/* A memory callback that restores a context saved in a branch delay slot
+ * goes on from the delay slot and then to the branch target: the access
+ * does not go on, so its block's own branch state does not replace the
+ * context's. */
+static void test_mips_context_restore_delay_slot(void)
+{
+    static const char code[] = "\x3c\x04\x10\x00"  /* lui $a0, 0x1000 */
+                               "\x34\x84\x20\x00"  /* ori $a0, $a0, 0x2000 */
+                               "\x10\x00\x00\x03"  /* b +0x18 */
+                               "\x8c\x88\x00\x00"  /* lw $t0, 0($a0) */
+                               "\x25\x29\x00\x01"  /* addiu $t1, $t1, 1 */
+                               "\x00\x00\x00\x00"  /* nop */
+                               "\x8c\x8a\x00\x00"  /* lw $t2, 0($a0) */
+                               "\x25\x6b\x00\x01"  /* addiu $t3, $t3, 1 */
+                               "\x00\x00\x00\x00"; /* nop */
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t t1 = 0, t3 = 0;
+
+    uc_common_setup(&uc, UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN,
+                    code, sizeof(code) - 1);
+    OK(uc_context_alloc(uc, &mips_slot_ctx));
+    mips_slot_reads = 0;
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, mips_slot_mem_cb, NULL, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_MIPS_REG_T1, &t1));
+    OK(uc_reg_read(uc, UC_MIPS_REG_T3, &t3));
+    /* The skipped addiu stays skipped */
+    TEST_CHECK(mips_slot_reads == 4 && t1 == 0 && t3 == 1);
+    TEST_MSG("reads %d t1 %u t3 %u", mips_slot_reads, t1, t3);
+    OK(uc_context_free(mips_slot_ctx));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_mips_store_in_delay_slot", test_mips_store_in_delay_slot},
+    {"test_mips_context_restore_delay_slot",
+     test_mips_context_restore_delay_slot},
     {"test_mips_tlb_callback_sees_store_pc", test_mips_tlb_callback_sees_store_pc},
     {"test_mips_fp_memory_alignment", test_mips_fp_memory_alignment},
     {"test_mips_r6_fp_unaligned_memory", test_mips_r6_fp_unaligned_memory},

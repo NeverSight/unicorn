@@ -1,7 +1,7 @@
 /* Original Thumb instruction tests, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
- * code callback. */
+ * code callback, and from a memory callback in or into an IT block. */
 #include "unicorn_test.h"
 
 static const uint64_t code_start = 0x10000;
@@ -237,10 +237,119 @@ static void test_arm_thumb_context_restore_in_hook(void)
     }
 }
 
+static uc_context *thumb_it_ctx;
+static int thumb_it_reads;
+
+static void thumb_it_mem_cb(uc_engine *uc, uc_mem_type type, uint64_t address,
+                            int size, int64_t value, void *user_data)
+{
+    switch (thumb_it_reads++) {
+    case 0:
+        /* ldrne, in the IT block */
+        OK(uc_context_save(uc, thumb_it_ctx));
+        break;
+    case 1:
+        /* ldr, after it */
+        OK(uc_context_restore(uc, thumb_it_ctx));
+        break;
+    }
+}
+
+/* A memory callback that restores a context saved in an IT block goes on
+ * from its PC in that IT block: the access does not go on, so its block's
+ * own IT state does not replace the context's. Outside the IT block, ADDS
+ * would clear the carry that ADDNE keeps. */
+static void test_arm_thumb_context_restore_it_state(void)
+{
+    static const uint8_t code[] = {
+        0x01, 0x23, /* movs r3, #1 */
+        0x1c, 0xbf, /* itt ne */
+        0x11, 0x68, /* ldrne r1, [r2] */
+        0x01, 0x34, /* addne r4, #1 */
+        0x15, 0x68, /* ldr r5, [r2] */
+        0x00, 0xbf, /* nop */
+    };
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t r2 = 0x20000, r4 = 0, cpsr;
+
+    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB, &uc));
+    OK(uc_mem_map(uc, 0x10000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, 0x20000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x10000, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_ARM_REG_R2, &r2));
+    OK(uc_reg_read(uc, UC_ARM_REG_CPSR, &cpsr));
+    cpsr |= 1u << 29; /* C */
+    OK(uc_reg_write(uc, UC_ARM_REG_CPSR, &cpsr));
+    OK(uc_context_alloc(uc, &thumb_it_ctx));
+    thumb_it_reads = 0;
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, thumb_it_mem_cb, NULL, 1, 0));
+    OK(uc_emu_start(uc, 0x10001, 0x10000 + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
+    OK(uc_reg_read(uc, UC_ARM_REG_CPSR, &cpsr));
+    TEST_CHECK(thumb_it_reads == 4 && r4 == 1 && (cpsr & (1u << 29)));
+    TEST_MSG("reads %d r4 %u cpsr %08x", thumb_it_reads, r4, cpsr);
+    OK(uc_context_free(thumb_it_ctx));
+    OK(uc_close(uc));
+}
+
+static uc_context *thumb_it_mem_ctx;
+static int thumb_it_mem_reads;
+
+static void thumb_it_mem_restore_cb(uc_engine *uc, uc_mem_type type,
+                                    uint64_t address, int size, int64_t value,
+                                    void *user_data)
+{
+    if (thumb_it_mem_reads++ == 0) {
+        OK(uc_context_restore(uc, thumb_it_mem_ctx));
+    }
+}
+
+/* A memory callback in an IT block that restores a context ends the
+ * access and goes on from the context's PC at once. The IT block has no
+ * exit check, so its block went on and the PC moved past the restored one. */
+static void test_arm_thumb_restore_in_it_access(void)
+{
+    static const uint8_t code[] = {
+        0x01, 0x34, /* adds r4, #1 */
+        0x01, 0x23, /* movs r3, #1 */
+        0x1c, 0xbf, /* itt ne */
+        0x11, 0x68, /* ldrne r1, [r2] */
+        0x01, 0x35, /* addne r5, #1 */
+        0x00, 0xbf, /* nop */
+    };
+    uc_engine *uc;
+    uc_hook hook;
+    uint32_t r2 = 0x20000, r4 = 0, r5 = 0, pc = 0x10001;
+
+    OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB, &uc));
+    OK(uc_mem_map(uc, 0x10000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, 0x20000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x10000, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_ARM_REG_R2, &r2));
+    OK(uc_reg_write(uc, UC_ARM_REG_PC, &pc));
+    OK(uc_context_alloc(uc, &thumb_it_mem_ctx));
+    OK(uc_context_save(uc, thumb_it_mem_ctx));
+    thumb_it_mem_reads = 0;
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, thumb_it_mem_restore_cb, NULL,
+                   1, 0));
+    OK(uc_emu_start(uc, 0x10001, 0x10000 + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_ARM_REG_R4, &r4));
+    OK(uc_reg_read(uc, UC_ARM_REG_R5, &r5));
+    TEST_CHECK(thumb_it_mem_reads == 2 && r4 == 1 && r5 == 1);
+    TEST_MSG("reads %d r4 %u r5 %u", thumb_it_mem_reads, r4, r5);
+    OK(uc_context_free(thumb_it_mem_ctx));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm_t32_store_pc_base", test_arm_t32_store_pc_base},
              {"test_arm_yield", test_arm_yield},
              {"test_arm_cortex_m_models", test_arm_cortex_m_models},
              {"test_arm_thumb_exit_keeps_state", test_arm_thumb_exit_keeps_state},
              {"test_arm_thumb_context_restore_in_hook",
               test_arm_thumb_context_restore_in_hook},
+             {"test_arm_thumb_context_restore_it_state",
+              test_arm_thumb_context_restore_it_state},
+             {"test_arm_thumb_restore_in_it_access",
+              test_arm_thumb_restore_in_it_access},
              {NULL, NULL}};
