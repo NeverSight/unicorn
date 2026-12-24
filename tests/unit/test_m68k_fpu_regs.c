@@ -171,7 +171,59 @@ static void test_m68k_fp_context(void)
     OK(uc_close(uc));
 }
 
+/* Runs one FPU instruction on FP0 and FP1 and returns FP0. */
+static fp80 fp_op(uint16_t cmd, uint64_t m0, uint16_t e0, uint64_t m1,
+                  uint16_t e1, uint32_t fpcr)
+{
+    uint16_t words[2] = {0xf200, cmd};
+    uc_engine *uc = open_with(words, 2);
+    fp80 r;
+
+    put_fp(uc, UC_M68K_REG_FP0, m0, e0);
+    put_fp(uc, UC_M68K_REG_FP1, m1, e1);
+    OK(uc_reg_write(uc, UC_M68K_REG_FPCR, &fpcr));
+    /* the timeout bounds an instruction that would not end */
+    OK(uc_emu_start(uc, code_start, code_start + 4, 5 * 1000 * 1000, 0));
+    r = get_fp(uc, UC_M68K_REG_FP0);
+    OK(uc_close(uc));
+    return r;
+}
+
+/* The m68k infinity, which the FPU itself produces with the integer bit
+ * clear, gave a NaN as an operand, and so did an unnormal: the arithmetic
+ * took both for invalid encodings. FSINCOS of a huge unnormal never
+ * returned. */
+static void test_m68k_fp_encodings(void)
+{
+    const uint64_t one = 0x8000000000000000ull;
+    fp80 r;
+
+    /* fadd.x %fp1, %fp0: inf + 1 */
+    r = fp_op(0x0422, 0, 0x7fff, one, 0x3fff, 0);
+    TEST_CHECK(r.exponent == 0x7fff && r.mantissa == 0);
+    TEST_MSG("inf + 1: %04x:%016llx", r.exponent, (unsigned long long)r.mantissa);
+    /* fmul.x %fp1, %fp0: -inf * 1 */
+    r = fp_op(0x0423, 0, 0xffff, one, 0x3fff, 0);
+    TEST_CHECK(r.exponent == 0xffff && r.mantissa == 0);
+    /* an unnormal 0.5, 0x3fff:4000..., plus 0.25 */
+    r = fp_op(0x0422, 0x4000000000000000ull, 0x3fff, one, 0x3ffd, 0);
+    TEST_CHECK(r.exponent == 0x3ffe && r.mantissa == 0xc000000000000000ull);
+    TEST_MSG("unnormal 0.5 + 0.25: %04x:%016llx", r.exponent,
+             (unsigned long long)r.mantissa);
+    /* an unnormal too small to normalize is a denormal: 0x0003:0000...1
+       is 2^-16446, the denormal 0x0000:0000...4 */
+    r = fp_op(0x0422, 1, 0x0003, 0, 0, 0);
+    TEST_CHECK(r.exponent == 0 && r.mantissa == 4);
+    TEST_MSG("unnormal to denormal: %04x:%016llx", r.exponent,
+             (unsigned long long)r.mantissa);
+    /* fsincos.x %fp0, %fp1:%fp0 of 2^16332 as an unnormal */
+    r = fp_op(0x0031, 0x0c400016bb3d3328ull, 0x7fcb, 0, 0, 0x40);
+    TEST_CHECK((r.exponent & 0x7fff) < 0x3fff);
+    TEST_MSG("fsincos: %04x:%016llx", r.exponent, (unsigned long long)r.mantissa);
+}
+
 TEST_LIST = {{"test_m68k_fp_data_registers", test_m68k_fp_data_registers},
+             {"test_m68k_fp_encodings", test_m68k_fp_encodings},
              {"test_m68k_fpcr", test_m68k_fpcr},
              {"test_m68k_fpsr", test_m68k_fpsr},
              {"test_m68k_fpiar", test_m68k_fpiar},

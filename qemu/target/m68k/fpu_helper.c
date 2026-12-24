@@ -18,6 +18,9 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+/* Modified by NeverD contributors, 2026-12-23: unnormal operands are
+   normalized before arithmetic. */
+
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -55,14 +58,47 @@ static const floatx80 fpu_rom[128] = {
     [0x3f] = make_floatx80_init(0x7525, 0xc46052028a20979bULL),  /* 10^4096  */
 };
 
+/*
+ * An operand of an arithmetic instruction. An unnormal, a nonzero exponent
+ * below 0x7fff with the integer bit clear, stands for the same value
+ * normalized, or for a denormal or a zero when the value is too small: the
+ * 68881 takes it so, and the 68040's software package for the data types
+ * it traps. This port's floatx80 arithmetic assumes the integer bit is set
+ * for such exponents, so the operand is normalized first. Infinities and
+ * NaNs keep their encoding.
+ */
+static floatx80 fp_in(const FPReg *r)
+{
+    floatx80 a = r->d;
+    int exp = a.high & 0x7fff;
+
+    if (exp != 0 && exp != 0x7fff && !(a.low >> 63)) {
+        if (a.low == 0) {
+            a.high &= 0x8000;
+        } else {
+            int shift = clz64(a.low);
+
+            if (shift < exp) {
+                a.low <<= shift;
+                a.high = (a.high & 0x8000) | (exp - shift);
+            } else {
+                /* a denormal, whose exponent field 0 stands for 1 */
+                a.low <<= exp - 1;
+                a.high &= 0x8000;
+            }
+        }
+    }
+    return a;
+}
+
 int32_t HELPER(reds32)(CPUM68KState *env, FPReg *val)
 {
-    return floatx80_to_int32(val->d, &env->fp_status);
+    return floatx80_to_int32(fp_in(val), &env->fp_status);
 }
 
 float32 HELPER(redf32)(CPUM68KState *env, FPReg *val)
 {
-    return floatx80_to_float32(val->d, &env->fp_status);
+    return floatx80_to_float32(fp_in(val), &env->fp_status);
 }
 
 void HELPER(exts32)(CPUM68KState *env, FPReg *res, int32_t val)
@@ -82,12 +118,12 @@ void HELPER(extf64)(CPUM68KState *env, FPReg *res, float64 val)
 
 float64 HELPER(redf64)(CPUM68KState *env, FPReg *val)
 {
-    return floatx80_to_float64(val->d, &env->fp_status);
+    return floatx80_to_float64(fp_in(val), &env->fp_status);
 }
 
 void HELPER(firound)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_round_to_int(val->d, &env->fp_status);
+    res->d = floatx80_round_to_int(fp_in(val), &env->fp_status);
 }
 
 static void m68k_restore_precision_mode(CPUM68KState *env)
@@ -151,7 +187,7 @@ void HELPER(fitrunc)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     int rounding_mode = get_float_rounding_mode(&env->fp_status);
     set_float_rounding_mode(float_round_to_zero, &env->fp_status);
-    res->d = floatx80_round_to_int(val->d, &env->fp_status);
+    res->d = floatx80_round_to_int(fp_in(val), &env->fp_status);
     set_float_rounding_mode(rounding_mode, &env->fp_status);
 }
 
@@ -173,128 +209,128 @@ void HELPER(set_fpcr)(CPUM68KState *env, uint32_t val)
 void HELPER(fsround)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(32);
-    res->d = floatx80_round(val->d, &env->fp_status);
+    res->d = floatx80_round(fp_in(val), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fdround)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(64);
-    res->d = floatx80_round(val->d, &env->fp_status);
+    res->d = floatx80_round(fp_in(val), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fsqrt)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_sqrt(val->d, &env->fp_status);
+    res->d = floatx80_sqrt(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fssqrt)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(32);
-    res->d = floatx80_sqrt(val->d, &env->fp_status);
+    res->d = floatx80_sqrt(fp_in(val), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fdsqrt)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(64);
-    res->d = floatx80_sqrt(val->d, &env->fp_status);
+    res->d = floatx80_sqrt(fp_in(val), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fabs)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_round(floatx80_abs(val->d), &env->fp_status);
+    res->d = floatx80_round(floatx80_abs(fp_in(val)), &env->fp_status);
 }
 
 void HELPER(fsabs)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(32);
-    res->d = floatx80_round(floatx80_abs(val->d), &env->fp_status);
+    res->d = floatx80_round(floatx80_abs(fp_in(val)), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fdabs)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(64);
-    res->d = floatx80_round(floatx80_abs(val->d), &env->fp_status);
+    res->d = floatx80_round(floatx80_abs(fp_in(val)), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fneg)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_round(floatx80_chs(val->d), &env->fp_status);
+    res->d = floatx80_round(floatx80_chs(fp_in(val)), &env->fp_status);
 }
 
 void HELPER(fsneg)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(32);
-    res->d = floatx80_round(floatx80_chs(val->d), &env->fp_status);
+    res->d = floatx80_round(floatx80_chs(fp_in(val)), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fdneg)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
     PREC_BEGIN(64);
-    res->d = floatx80_round(floatx80_chs(val->d), &env->fp_status);
+    res->d = floatx80_round(floatx80_chs(fp_in(val)), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fadd)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
-    res->d = floatx80_add(val0->d, val1->d, &env->fp_status);
+    res->d = floatx80_add(fp_in(val0), fp_in(val1), &env->fp_status);
 }
 
 void HELPER(fsadd)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
     PREC_BEGIN(32);
-    res->d = floatx80_add(val0->d, val1->d, &env->fp_status);
+    res->d = floatx80_add(fp_in(val0), fp_in(val1), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fdadd)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
     PREC_BEGIN(64);
-    res->d = floatx80_add(val0->d, val1->d, &env->fp_status);
+    res->d = floatx80_add(fp_in(val0), fp_in(val1), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fsub)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
-    res->d = floatx80_sub(val1->d, val0->d, &env->fp_status);
+    res->d = floatx80_sub(fp_in(val1), fp_in(val0), &env->fp_status);
 }
 
 void HELPER(fssub)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
     PREC_BEGIN(32);
-    res->d = floatx80_sub(val1->d, val0->d, &env->fp_status);
+    res->d = floatx80_sub(fp_in(val1), fp_in(val0), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fdsub)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
     PREC_BEGIN(64);
-    res->d = floatx80_sub(val1->d, val0->d, &env->fp_status);
+    res->d = floatx80_sub(fp_in(val1), fp_in(val0), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
-    res->d = floatx80_mul(val0->d, val1->d, &env->fp_status);
+    res->d = floatx80_mul(fp_in(val0), fp_in(val1), &env->fp_status);
 }
 
 void HELPER(fsmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
     PREC_BEGIN(32);
-    res->d = floatx80_mul(val0->d, val1->d, &env->fp_status);
+    res->d = floatx80_mul(fp_in(val0), fp_in(val1), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fdmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
     PREC_BEGIN(64);
-    res->d = floatx80_mul(val0->d, val1->d, &env->fp_status);
+    res->d = floatx80_mul(fp_in(val0), fp_in(val1), &env->fp_status);
     PREC_END();
 }
 
@@ -305,8 +341,8 @@ void HELPER(fsglmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 
     PREC_BEGIN(32);
     set_float_rounding_mode(float_round_to_zero, &env->fp_status);
-    a = floatx80_round(val0->d, &env->fp_status);
-    b = floatx80_round(val1->d, &env->fp_status);
+    a = floatx80_round(fp_in(val0), &env->fp_status);
+    b = floatx80_round(fp_in(val1), &env->fp_status);
     set_float_rounding_mode(rounding_mode, &env->fp_status);
     res->d = floatx80_mul(a, b, &env->fp_status);
     PREC_END();
@@ -314,20 +350,20 @@ void HELPER(fsglmul)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 
 void HELPER(fdiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
-    res->d = floatx80_div(val1->d, val0->d, &env->fp_status);
+    res->d = floatx80_div(fp_in(val1), fp_in(val0), &env->fp_status);
 }
 
 void HELPER(fsdiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
     PREC_BEGIN(32);
-    res->d = floatx80_div(val1->d, val0->d, &env->fp_status);
+    res->d = floatx80_div(fp_in(val1), fp_in(val0), &env->fp_status);
     PREC_END();
 }
 
 void HELPER(fddiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
     PREC_BEGIN(64);
-    res->d = floatx80_div(val1->d, val0->d, &env->fp_status);
+    res->d = floatx80_div(fp_in(val1), fp_in(val0), &env->fp_status);
     PREC_END();
 }
 
@@ -338,8 +374,8 @@ void HELPER(fsgldiv)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 
     PREC_BEGIN(32);
     set_float_rounding_mode(float_round_to_zero, &env->fp_status);
-    a = floatx80_round(val1->d, &env->fp_status);
-    b = floatx80_round(val0->d, &env->fp_status);
+    a = floatx80_round(fp_in(val1), &env->fp_status);
+    b = floatx80_round(fp_in(val0), &env->fp_status);
     set_float_rounding_mode(rounding_mode, &env->fp_status);
     res->d = floatx80_div(a, b, &env->fp_status);
     PREC_END();
@@ -366,7 +402,7 @@ void HELPER(fcmp)(CPUM68KState *env, FPReg *val0, FPReg *val1)
 {
     int float_compare;
 
-    float_compare = floatx80_compare(val1->d, val0->d, &env->fp_status);
+    float_compare = floatx80_compare(fp_in(val1), fp_in(val0), &env->fp_status);
     env->fpsr = (env->fpsr & ~FPSR_CC_MASK) | float_comp_to_cc(float_compare);
 }
 
@@ -374,15 +410,15 @@ void HELPER(ftst)(CPUM68KState *env, FPReg *val)
 {
     uint32_t cc = 0;
 
-    if (floatx80_is_neg(val->d)) {
+    if (floatx80_is_neg(fp_in(val))) {
         cc |= FPSR_CC_N;
     }
 
-    if (floatx80_is_any_nan(val->d)) {
+    if (floatx80_is_any_nan(fp_in(val))) {
         cc |= FPSR_CC_A;
-    } else if (floatx80_is_infinity(val->d)) {
+    } else if (floatx80_is_infinity(fp_in(val))) {
         cc |= FPSR_CC_I;
-    } else if (floatx80_is_zero(val->d)) {
+    } else if (floatx80_is_zero(fp_in(val))) {
         cc |= FPSR_CC_Z;
     }
     env->fpsr = (env->fpsr & ~FPSR_CC_MASK) | cc;
@@ -533,86 +569,86 @@ static void make_quotient(CPUM68KState *env, floatx80 val)
 
 void HELPER(fmod)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
-    res->d = floatx80_mod(val1->d, val0->d, &env->fp_status);
+    res->d = floatx80_mod(fp_in(val1), fp_in(val0), &env->fp_status);
 
     make_quotient(env, res->d);
 }
 
 void HELPER(frem)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
-    res->d = floatx80_rem(val1->d, val0->d, &env->fp_status);
+    res->d = floatx80_rem(fp_in(val1), fp_in(val0), &env->fp_status);
 
     make_quotient(env, res->d);
 }
 
 void HELPER(fgetexp)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_getexp(val->d, &env->fp_status);
+    res->d = floatx80_getexp(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fgetman)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_getman(val->d, &env->fp_status);
+    res->d = floatx80_getman(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fscale)(CPUM68KState *env, FPReg *res, FPReg *val0, FPReg *val1)
 {
-    res->d = floatx80_scale(val1->d, val0->d, &env->fp_status);
+    res->d = floatx80_scale(fp_in(val1), fp_in(val0), &env->fp_status);
 }
 
 void HELPER(flognp1)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_lognp1(val->d, &env->fp_status);
+    res->d = floatx80_lognp1(fp_in(val), &env->fp_status);
 }
 
 void HELPER(flogn)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_logn(val->d, &env->fp_status);
+    res->d = floatx80_logn(fp_in(val), &env->fp_status);
 }
 
 void HELPER(flog10)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_log10(val->d, &env->fp_status);
+    res->d = floatx80_log10(fp_in(val), &env->fp_status);
 }
 
 void HELPER(flog2)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_log2(val->d, &env->fp_status);
+    res->d = floatx80_log2(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fetox)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_etox(val->d, &env->fp_status);
+    res->d = floatx80_etox(fp_in(val), &env->fp_status);
 }
 
 void HELPER(ftwotox)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_twotox(val->d, &env->fp_status);
+    res->d = floatx80_twotox(fp_in(val), &env->fp_status);
 }
 
 void HELPER(ftentox)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_tentox(val->d, &env->fp_status);
+    res->d = floatx80_tentox(fp_in(val), &env->fp_status);
 }
 
 void HELPER(ftan)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_tan(val->d, &env->fp_status);
+    res->d = floatx80_tan(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fsin)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_sin(val->d, &env->fp_status);
+    res->d = floatx80_sin(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fcos)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_cos(val->d, &env->fp_status);
+    res->d = floatx80_cos(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fsincos)(CPUM68KState *env, FPReg *res0, FPReg *res1, FPReg *val)
 {
-    floatx80 a = val->d;
+    floatx80 a = fp_in(val);
     /*
      * If res0 and res1 specify the same floating-point data register,
      * the sine result is stored in the register, and the cosine
@@ -624,35 +660,35 @@ void HELPER(fsincos)(CPUM68KState *env, FPReg *res0, FPReg *res1, FPReg *val)
 
 void HELPER(fatan)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_atan(val->d, &env->fp_status);
+    res->d = floatx80_atan(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fasin)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_asin(val->d, &env->fp_status);
+    res->d = floatx80_asin(fp_in(val), &env->fp_status);
 }
 
 void HELPER(facos)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_acos(val->d, &env->fp_status);
+    res->d = floatx80_acos(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fatanh)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_atanh(val->d, &env->fp_status);
+    res->d = floatx80_atanh(fp_in(val), &env->fp_status);
 }
 
 void HELPER(ftanh)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_tanh(val->d, &env->fp_status);
+    res->d = floatx80_tanh(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fsinh)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_sinh(val->d, &env->fp_status);
+    res->d = floatx80_sinh(fp_in(val), &env->fp_status);
 }
 
 void HELPER(fcosh)(CPUM68KState *env, FPReg *res, FPReg *val)
 {
-    res->d = floatx80_cosh(val->d, &env->fp_status);
+    res->d = floatx80_cosh(fp_in(val), &env->fp_status);
 }
