@@ -19,7 +19,8 @@
  *  Modified by NeverD contributors, 2026-12-24: a 32-bit SYSRET leaves a
  *  32-bit stack pointer. A return to an outer level clears a null selector
  *  in FS and GS as well. A far transfer that stays in ring 3 uses its stack
- *  as user code. A far return reads its frame from the top down.
+ *  as user code. A far return reads its frame from the top down, and an
+ *  IRET its SS and stack pointer under the AC flag of the image.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2345,7 +2346,7 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
                                         int is_iret, int addend,
                                         uintptr_t retaddr)
 {
-    const int stack_idx = stack_index_current(env);
+    int stack_idx = stack_index_current(env);
     uint32_t new_cs, new_eflags, new_ss;
     uint32_t new_es, new_ds, new_fs, new_gs;
     uint32_t e1, e2, ss_e1, ss_e2;
@@ -2462,7 +2463,15 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
                        e2);
     } else {
         /* return to different privilege level */
-        /* SS, then ESP. */
+        /* SS, then ESP. An IRET in supervisor code reads them with the AC
+         * flag of the image it has read: with SMAP that flag, not the one
+         * the instruction started with, lets it into user pages. A 16-bit
+         * image has no AC. */
+        if (is_iret && shift != 0 && cpl < 3 &&
+            (env->hflags & HF_SMAP_MASK)) {
+            stack_idx = (new_eflags & AC_MASK) ? MMU_KNOSMAP_IDX
+                                               : MMU_KSMAP_IDX;
+        }
 #ifdef TARGET_X86_64
         if (shift == 2) {
             FRAME_PEEKQ(sp, 1, new_ss, retaddr);

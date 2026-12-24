@@ -14069,6 +14069,40 @@ static void test_x86_64_far_return_frame_order(void)
     }
 }
 
+/* With SMAP, an IRET in supervisor code reads SS and the stack pointer
+ * under the AC flag of the image it has just read, not the one it started
+ * with: an image that clears AC is not let into a user page for them. */
+static void test_x86_64_iret_stack_reads_new_ac(void)
+{
+    /* stac; mov rsp, 0x200900; iretq */
+    static const char code[] =
+        "\x0f\x01\xcb\x48\xbc\x00\x09\x20\x00\x00\x00\x00\x00\x48\xcf";
+
+    for (int ac = 0; ac < 2; ac++) {
+        const uint64_t frame[5] = {0x300040, 0x08, ac ? 0x40002 : 0x2,
+                                   0x200a00, 0x10};
+        uint64_t cr2 = 0, rsp = 0;
+        uc_engine *uc;
+        int vector;
+
+        test_x86_long_open(&uc, code, sizeof(code) - 1);
+        OK(uc_mem_write(uc, 0x200900, frame, sizeof(frame)));
+        /* the stack page: a user page; SMAP on */
+        test_x86_long_paging(uc, 0x67, 1 << 21);
+        vector = test_x86_long_run(uc, 0x300040);
+        OK(uc_reg_read(uc, UC_X86_REG_CR2, &cr2));
+        OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+        if (ac) {
+            TEST_CHECK(vector == -1 && rsp == 0x200a00);
+        } else {
+            TEST_CHECK(vector == 14 && cr2 == 0x200920 && rsp == 0x200900);
+        }
+        TEST_MSG("image AC %d: vector %d cr2 %llx rsp %llx", ac, vector,
+                 (unsigned long long)cr2, (unsigned long long)rsp);
+        OK(uc_close(uc));
+    }
+}
+
 typedef struct {
     int calls;
     uc_err err;
@@ -21930,6 +21964,8 @@ TEST_LIST = {
     {"test_x86_64_ring3_far_transfer_stack",
      test_x86_64_ring3_far_transfer_stack},
     {"test_x86_64_far_return_frame_order", test_x86_64_far_return_frame_order},
+    {"test_x86_64_iret_stack_reads_new_ac",
+     test_x86_64_iret_stack_reads_new_ac},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},
