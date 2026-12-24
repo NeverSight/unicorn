@@ -14446,6 +14446,43 @@ static void test_x86_segment_checks(void)
     }
 }
 
+/* A far call, far return or IRET uses the stack through SS as a push or a
+ * pop does: a slot that does not lie within the segment is #SS(0). */
+static void test_x86_far_transfer_stack_limit(void)
+{
+    /* mov sp, 1; call far 0:0x100b; (0x100b) nop: the pushed CS would lie
+     * across the end of the stack segment */
+    static const char call[] = "\xbc\x01\x00\x9a\x0b\x10\x00\x00\x90\x90\x90\x90";
+    /* mov sp, 0xffff; retf: the offset and CS would */
+    static const char retf[] = "\xbc\xff\xff\xcb";
+    static const struct {
+        const char *code;
+        size_t size;
+        uint16_t fault;
+    } cases[2] = {{call, sizeof(call) - 1, 0x1003}, {retf, sizeof(retf) - 1,
+                                                    0x1003}};
+
+    for (int i = 0; i < 2; i++) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint16_t ip = 0, sp = 0;
+        int vector = -1;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, 0, 0x20000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, cases[i].code, cases[i].size));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                       1, 0));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + cases[i].size, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_IP, &ip));
+        OK(uc_reg_read(uc, UC_X86_REG_SP, &sp));
+        TEST_CHECK(vector == 12 && ip == cases[i].fault &&
+                   sp == (i ? 0xffff : 1));
+        TEST_MSG("case %d: vector %d ip %x sp %x", i, vector, ip, sp);
+        OK(uc_close(uc));
+    }
+}
+
 typedef struct {
     int calls;
     uc_err err;
@@ -22316,6 +22353,7 @@ TEST_LIST = {
     {"test_x86_segment_fault_before_hooks",
      test_x86_segment_fault_before_hooks},
     {"test_x86_segment_checks", test_x86_segment_checks},
+    {"test_x86_far_transfer_stack_limit", test_x86_far_transfer_stack_limit},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},
