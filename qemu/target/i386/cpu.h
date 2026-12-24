@@ -6,7 +6,8 @@
  * Modified by NeverD contributors, 2026-12-23: the XSAVE components in use are
  * part of the saved CPU state; a segment cache load for a context's state.
  * Modified by NeverD contributors, 2026-12-24: one test for the canonical form
- * of a system address; the offsets each segment register allows an access.
+ * of a system address; the offsets each segment register allows an access;
+ * the operand of an x87 image instruction for its helper.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2429,6 +2430,13 @@ typedef struct CPUX86State {
     int end_reset_fields;
 
     /* Fields after this point are preserved across CPU reset. */
+
+    /* The operand of FNSTENV, FNSAVE, FLDENV or FRSTOR, left by translated
+     * code for the helper: its offset, and in x87_image_seg bit 0 when the
+     * operand goes through a segment with bounds, the segment register
+     * from bit 8, and bit 16 for 16-bit addresses. The helper takes it. */
+    target_ulong x87_image_ea;
+    uint32_t x87_image_seg;
 
     /* processor features (e.g. for CPUID insn) */
     /* Minimum cpuid leaf 7 value */

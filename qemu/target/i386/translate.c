@@ -682,6 +682,26 @@ static inline TCGv gen_seg_a0(DisasContext *s, int size, bool write)
 #define SEG_A0_LD(s, mop) gen_seg_a0(s, 1 << ((mop) & MO_SIZE), false)
 #define SEG_A0_ST(s, mop) gen_seg_a0(s, 1 << ((mop) & MO_SIZE), true)
 
+/* Before FNSTENV, FNSAVE, FLDENV, FRSTOR or FBSTP: the offset and the segment
+ * of the operand at A0, for the helper to address and check the operand part
+ * by part; see x87_image and fbst_segment_check. */
+static void gen_x87_image_operand(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    uint32_t operand = 0;
+    TCGv_i32 value;
+
+    if (s->a0_seg >= 0 && tcg_ctx->nb_labels == s->a0_labels) {
+        operand = 1 | s->a0_seg << 8 | (s->aflag == MO_16 ? 0x10000 : 0);
+        tcg_gen_st_tl(tcg_ctx, s->a0_ea, tcg_ctx->cpu_env,
+                      offsetof(CPUX86State, x87_image_ea));
+    }
+    value = tcg_const_i32(tcg_ctx, operand);
+    tcg_gen_st_i32(tcg_ctx, value, tcg_ctx->cpu_env,
+                   offsetof(CPUX86State, x87_image_seg));
+    tcg_temp_free_i32(tcg_ctx, value);
+}
+
 /* Before a helper takes the operand at A0: the check of the whole operand,
  * with an access that is not allowed marked in A0 itself, so that the
  * helper's first access raises the fault. */
@@ -20727,6 +20747,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     }
                     break;
                 case 0x0c: /* fldenv mem */
+                    gen_x87_image_operand(s);
                     gen_helper_fldenv(tcg_ctx, tcg_ctx->cpu_env, s->A0, tcg_const_i32(tcg_ctx, dflag != MO_16));
                     gen_x87_exc_resync(s);
                     update_fip = update_fdp = false;
@@ -20739,6 +20760,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     break;
                 case 0x0e: /* fnstenv mem */
                     gen_check_code_write(s);
+                    gen_x87_image_operand(s);
                     gen_helper_fstenv(tcg_ctx, tcg_ctx->cpu_env, s->A0, tcg_const_i32(tcg_ctx, dflag != MO_16));
                     gen_x87_exc_resync(s);
                     update_fip = update_fdp = false;
@@ -20760,12 +20782,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     gen_x87_pop(s);
                     break;
                 case 0x2c: /* frstor mem */
+                    gen_x87_image_operand(s);
                     gen_helper_frstor(tcg_ctx, tcg_ctx->cpu_env, s->A0, tcg_const_i32(tcg_ctx, dflag != MO_16));
                     gen_x87_exc_resync(s);
                     update_fip = update_fdp = false;
                     break;
                 case 0x2e: /* fnsave mem */
                     gen_check_code_write(s);
+                    gen_x87_image_operand(s);
                     gen_helper_fsave(tcg_ctx, tcg_ctx->cpu_env, s->A0, tcg_const_i32(tcg_ctx, dflag != MO_16));
                     update_fip = update_fdp = false;
                     break;
@@ -20781,7 +20805,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     break;
                 case 0x3e: /* fbstp */
                     gen_check_code_write(s);
-                    gen_seg_check_A0(s, 10, true);
+                    /* the helper checks the operand against its segment:
+                     * how depends on what it stores */
+                    gen_x87_image_operand(s);
                     gen_helper_fbst_ST0(tcg_ctx, tcg_ctx->cpu_env, s->A0);
                     gen_x87_pop(s);
                     break;

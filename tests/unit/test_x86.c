@@ -14446,6 +14446,154 @@ static void test_x86_segment_checks(void)
     }
 }
 
+/* Runs real-mode code at 0x1000 with DS at 0x2000 and gives the vector of
+ * the exception it raised, or -1. */
+static int test_x86_real_run(uc_engine **uc, const char *code, size_t size,
+                             uint16_t bx, uint16_t si)
+{
+    uint16_t ds = 0x2000;
+    uc_hook hook;
+    int vector = -1;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, uc));
+    OK(uc_mem_map(*uc, 0, 0x40000, UC_PROT_ALL));
+    OK(uc_mem_write(*uc, 0x1000, code, size));
+    OK(uc_reg_write(*uc, UC_X86_REG_DS, &ds));
+    OK(uc_reg_write(*uc, UC_X86_REG_BX, &bx));
+    OK(uc_reg_write(*uc, UC_X86_REG_SI, &si));
+    OK(uc_hook_add(*uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(*uc, 0x1000, 0x1000 + size, 0, 0));
+    return vector;
+}
+
+/* FNSTENV and its relatives address their image in parts, and the offset
+ * of each part wraps with the address size: an image that runs over the
+ * end of a 64 KiB segment goes on at offset 0, and faults only when one
+ * part lies across the end, with the parts in front of it stored. The
+ * engine stored the image in one run past the end. */
+static void test_x86_x87_image_parts(void)
+{
+    static const char fnstenv[] = "\xd9\x37"; /* fnstenv [bx] */
+    uint8_t low[8], high[8], past[8];
+    uc_engine *uc;
+    int vector;
+
+    /* three words at the end of the segment */
+    vector = test_x86_real_run(&uc, fnstenv, 2, 0xfffa, 0);
+    OK(uc_mem_read(uc, 0x2fffa, high, 6));
+    TEST_CHECK(vector == -1 && high[0] == 0x7f && high[1] == 0x03 &&
+               high[4] == 0xff && high[5] == 0xff);
+    TEST_MSG("vector %d, at the end: %02x %02x .. %02x %02x", vector, high[0],
+             high[1], high[4], high[5]);
+    OK(uc_close(uc));
+
+    /* and four from its start: with the memory there filled, the start of
+     * the segment takes the rest of the image and nothing past its end
+     * changes */
+    {
+        uint16_t ds = 0x2000, bx = 0xfffa;
+        uint8_t fill[16];
+        uc_hook hook;
+
+        memset(fill, 0xa5, sizeof(fill));
+        vector = -1;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, 0, 0x40000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, fnstenv, 2));
+        OK(uc_mem_write(uc, 0x20000, fill, 8));
+        OK(uc_mem_write(uc, 0x30000, fill, 8));
+        OK(uc_reg_write(uc, UC_X86_REG_DS, &ds));
+        OK(uc_reg_write(uc, UC_X86_REG_BX, &bx));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                       1, 0));
+        OK(uc_emu_start(uc, 0x1000, 0x1002, 0, 0));
+        OK(uc_mem_read(uc, 0x20000, low, 8));
+        OK(uc_mem_read(uc, 0x30000, past, 8));
+        TEST_CHECK(vector == -1 && memcmp(past, fill, 8) == 0 &&
+                   memcmp(low, fill, 8) != 0);
+        TEST_MSG("vector %d, start %02x %02x, past %02x %02x", vector, low[0],
+                 low[1], past[0], past[1]);
+        OK(uc_close(uc));
+    }
+
+    /* a word across the end: #GP, with the three words in front stored */
+    vector = test_x86_real_run(&uc, fnstenv, 2, 0xfff9, 0);
+    OK(uc_mem_read(uc, 0x2fff9, high, 6));
+    TEST_CHECK(vector == 13 && high[0] == 0x7f && high[1] == 0x03);
+    TEST_MSG("vector %d, stored %02x %02x", vector, high[0], high[1]);
+    OK(uc_close(uc));
+}
+
+/* An image that runs past the limit through 32-bit addresses does not
+ * wrap: a store tries the last byte of its image before it writes anything,
+ * so nothing of it is stored. */
+static void test_x86_x87_image_past_limit(void)
+{
+    /* mov ax, 0x18; mov es, ax; fnstenv es:[0xff0]: 28 bytes, 16 of them
+     * within the limit of 0xfff */
+    static const char code[] =
+        "\x66\xb8\x18\x00\x8e\xc0\x26\xd9\x35\xf0\x0f\x00\x00";
+    uint8_t stored[16];
+    uint32_t eip = 0;
+    uc_engine *uc;
+    int vector;
+
+    vector = test_x86_segment_start(&uc, code, sizeof(code) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+    OK(uc_mem_read(uc, 0xff0, stored, sizeof(stored)));
+    TEST_CHECK(vector == 13 && eip == 0x3006 && stored[0] == 0 &&
+               stored[1] == 0 && stored[4] == 0 && stored[8] == 0);
+    TEST_MSG("vector %d eip %x, stored %02x %02x .. %02x .. %02x", vector, eip,
+             stored[0], stored[1], stored[4], stored[8]);
+    OK(uc_close(uc));
+}
+
+/* FBSTP checks the ten bytes of a result against the segment as one
+ * operand. The indefinite value it stores for an empty register it checks
+ * as eight bytes and two, the two where the offset wraps to, and stores in
+ * one run: at the last eight bytes of a 64 KiB segment that store does not
+ * fault, and a result's does. */
+static void test_x86_fbstp_operand_parts(void)
+{
+    static const char empty[] = "\xdb\xe3\xdf\x37";         /* fninit; fbstp [bx] */
+    static const char one[] = "\xdb\xe3\xd9\xe8\xdf\x37";   /* ... fld1; fbstp [bx] */
+    /* fninit; fld1; fldz; fdivp; fbstp [bx]: an infinity, which has no
+     * packed form */
+    static const char infinity[] = "\xdb\xe3\xd9\xe8\xd9\xee\xde\xf9\xdf\x37";
+    uint8_t stored[10];
+    uc_engine *uc;
+    int vector;
+
+    vector = test_x86_real_run(&uc, empty, sizeof(empty) - 1, 0xfff8, 0);
+    OK(uc_mem_read(uc, 0x2fff8, stored, 10));
+    TEST_CHECK(vector == -1 && stored[7] == 0xc0 && stored[8] == 0xff &&
+               stored[9] == 0xff);
+    TEST_MSG("empty: vector %d, %02x %02x %02x", vector, stored[7], stored[8],
+             stored[9]);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, infinity, sizeof(infinity) - 1, 0xfff8, 0);
+    OK(uc_mem_read(uc, 0x2fff8, stored, 10));
+    TEST_CHECK(vector == -1 && stored[7] == 0xc0 && stored[8] == 0xff &&
+               stored[9] == 0xff);
+    TEST_MSG("an infinity: vector %d, %02x %02x %02x", vector, stored[7],
+             stored[8], stored[9]);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, infinity, sizeof(infinity) - 1, 0xfff7, 0);
+    TEST_CHECK(vector == 13);
+    TEST_MSG("an infinity across the end: vector %d", vector);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, one, sizeof(one) - 1, 0xfff8, 0);
+    TEST_CHECK(vector == 13);
+    TEST_MSG("a result: vector %d", vector);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, one, sizeof(one) - 1, 0xfff6, 0);
+    OK(uc_mem_read(uc, 0x2fff6, stored, 10));
+    TEST_CHECK(vector == -1 && stored[0] == 0x01 && stored[9] == 0x00);
+    TEST_MSG("a result that fits: vector %d, %02x", vector, stored[0]);
+    OK(uc_close(uc));
+}
+
 /* A far call, far return or IRET uses the stack through SS as a push or a
  * pop does: a slot that does not lie within the segment is #SS(0). */
 static void test_x86_far_transfer_stack_limit(void)
@@ -22354,6 +22502,9 @@ TEST_LIST = {
      test_x86_segment_fault_before_hooks},
     {"test_x86_segment_checks", test_x86_segment_checks},
     {"test_x86_far_transfer_stack_limit", test_x86_far_transfer_stack_limit},
+    {"test_x86_x87_image_parts", test_x86_x87_image_parts},
+    {"test_x86_x87_image_past_limit", test_x86_x87_image_past_limit},
+    {"test_x86_fbstp_operand_parts", test_x86_fbstp_operand_parts},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},
