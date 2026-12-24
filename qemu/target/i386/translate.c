@@ -23293,6 +23293,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 break;
             }
             gen_lea_modrm(env, s, modrm);
+            /* the helper addresses and checks the image cell by cell */
+            gen_x87_image_operand(s);
             gen_check_code_write(s);
             gen_helper_fxsave(tcg_ctx, tcg_ctx->cpu_env, s->A0);
             break;
@@ -23308,6 +23310,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 break;
             }
             gen_lea_modrm(env, s, modrm);
+            gen_x87_image_operand(s);
             gen_helper_fxrstor(tcg_ctx, tcg_ctx->cpu_env, s->A0);
             /* MXCSR's exception masks change how SSE translates: look the
              * next block up again. */

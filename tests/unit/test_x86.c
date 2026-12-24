@@ -14853,6 +14853,55 @@ static void test_x86_segment_vector_operands(void)
     OK(uc_close(uc));
 }
 
+/* FXSAVE and FXRSTOR address their image in cells of sixteen bytes, each
+ * at an offset that wraps with the address size: through 16-bit addresses
+ * an image that runs over 64 KiB goes on at offset 0. Through 32-bit
+ * addresses nothing wraps, and an image that runs past the limit is
+ * #GP(0) with nothing stored. The engine stored the image in one run past
+ * either end. */
+static void test_x86_fxsave_image_cells(void)
+{
+    /* fninit; fld1; fxsave [bx] */
+    static const char real[] = "\xdb\xe3\xd9\xe8\x0f\xae\x07";
+    /* mov ax, 0x18; mov es, ax; fxsave es:[0xf00] */
+    static const char limited[] =
+        "\x66\xb8\x18\x00\x8e\xc0\x26\x0f\xae\x05\x00\x0f\x00\x00";
+    uint8_t cell[16], past[16], fill[16];
+    uint32_t eip = 0;
+    uc_engine *uc;
+    uc_hook hook;
+    uint16_t ds = 0x2000, bx = 0xffe0;
+    int vector = -1;
+
+    /* the header in the last 32 bytes of the segment, ST0 at its start */
+    memset(fill, 0xa5, sizeof(fill));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+    OK(uc_mem_map(uc, 0, 0x40000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, real, sizeof(real) - 1));
+    OK(uc_mem_write(uc, 0x20000, fill, sizeof(fill)));
+    OK(uc_mem_write(uc, 0x30000, fill, sizeof(fill)));
+    OK(uc_reg_write(uc, UC_X86_REG_DS, &ds));
+    OK(uc_reg_write(uc, UC_X86_REG_BX, &bx));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(real) - 1, 0, 0));
+    OK(uc_mem_read(uc, 0x20000, cell, sizeof(cell)));
+    OK(uc_mem_read(uc, 0x30000, past, sizeof(past)));
+    TEST_CHECK(vector == -1 && cell[7] == 0x80 && cell[8] == 0xff &&
+               cell[9] == 0x3f && memcmp(past, fill, sizeof(fill)) == 0);
+    TEST_MSG("vector %d, start %02x %02x %02x, past %02x", vector, cell[7],
+             cell[8], cell[9], past[7]);
+    OK(uc_close(uc));
+
+    vector = test_x86_segment_start(&uc, limited, sizeof(limited) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+    OK(uc_mem_read(uc, 0xf00, cell, sizeof(cell)));
+    TEST_CHECK(vector == 13 && eip == 0x3006 && cell[0] == 0 && cell[1] == 0);
+    TEST_MSG("limited: vector %d eip %x, %02x %02x", vector, eip, cell[0],
+             cell[1]);
+    OK(uc_close(uc));
+}
+
 /* A far call, far return or IRET uses the stack through SS as a push or a
  * pop does: a slot that does not lie within the segment is #SS(0). */
 static void test_x86_far_transfer_stack_limit(void)
@@ -22772,6 +22821,7 @@ TEST_LIST = {
      test_x86_x87_stack_fault_before_operand},
     {"test_x86_jump_cache_first_use", test_x86_jump_cache_first_use},
     {"test_x86_segment_vector_operands", test_x86_segment_vector_operands},
+    {"test_x86_fxsave_image_cells", test_x86_fxsave_image_cells},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},
