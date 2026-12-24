@@ -13434,6 +13434,24 @@ static void test_x86_64_iret_same_level_segments(void)
     OK(uc_close(uc));
 }
 
+/* IRET at CPL 0 restores VIF and VIP from its frame. They kept their old
+ * values. */
+static void test_x86_iret_restores_vif_vip(void)
+{
+    /* push 0x180002; push 0x08; push 0x300010; iretd */
+    static const char code[] =
+        "\x68\x02\x00\x18\x00\x6a\x08\x68\x10\x00\x30\x00\xcf";
+    uc_engine *uc;
+    uint32_t eflags = 0;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    OK(uc_emu_start(uc, 0x300000, 0x300010, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+    TEST_CHECK((eflags & 0x180000) == 0x180000);
+    TEST_MSG("eflags %08x", eflags);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -21092,6 +21110,7 @@ TEST_LIST = {
      test_x86_64_return_keeps_segment_base},
     {"test_x86_64_iret_same_level_segments",
      test_x86_64_iret_same_level_segments},
+    {"test_x86_iret_restores_vif_vip", test_x86_iret_restores_vif_vip},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

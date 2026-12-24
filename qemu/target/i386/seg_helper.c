@@ -12,8 +12,8 @@
  *  Long mode: far transfers keep their frame at RSP in 64-bit code, give
  *  32-bit code a 32-bit stack pointer, take canonical or 32-bit targets and
  *  refuse a code segment with L and D; returns take a null stack selector for
- *  64-bit code alone, keep the base of a segment they make null and leave the
- *  data segments alone at their own level.
+ *  64-bit code alone, keep the base of a segment they make null, leave the
+ *  data segments alone at their own level and restore VIF and VIP at CPL 0.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2489,7 +2489,7 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
         /* NOTE: 'cpl' is the _old_ CPL */
         eflags_mask = TF_MASK | AC_MASK | ID_MASK | RF_MASK | NT_MASK;
         if (cpl == 0) {
-            eflags_mask |= IOPL_MASK;
+            eflags_mask |= IOPL_MASK | VIF_MASK | VIP_MASK;
         }
         iopl = (env->eflags >> IOPL_SHIFT) & 3;
         if (cpl <= iopl) {
