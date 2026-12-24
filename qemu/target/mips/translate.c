@@ -11,7 +11,8 @@
  *  Modified by NeverD contributors, 2026-12-23: reserved LSA and DLSA
  *  encodings, SRAV's sign extension and GINVT of $zero.
  *  Modified by NeverD contributors, 2026-12-24: code callbacks in a delay slot
- *  see the pending branch.
+ *  see the pending branch; MIPS-3D branches from an odd condition code are
+ *  reserved.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -10589,6 +10590,28 @@ static void gen_compute_branch1(DisasContext *ctx, uint32_t op,
     }
 
     btarget = ctx->base.pc_next + 4 + offset;
+
+    /* The MIPS-3D branches test two or four condition codes from an even
+     * one, or from code 0 or 4. Others would name a code past the eighth,
+     * a bit past FCSR's end: reserved. */
+    switch (op) {
+    case OPC_BC1FANY2:
+    case OPC_BC1TANY2:
+        if (cc & 1) {
+            generate_exception_end(ctx, EXCP_RI);
+            goto out;
+        }
+        break;
+    case OPC_BC1FANY4:
+    case OPC_BC1TANY4:
+        if (cc & 3) {
+            generate_exception_end(ctx, EXCP_RI);
+            goto out;
+        }
+        break;
+    default:
+        break;
+    }
 
     switch (op) {
     case OPC_BC1F:
