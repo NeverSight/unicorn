@@ -5,7 +5,7 @@
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
    code, memory or block callback, and after a run started from one;
    segment selector pushes; real-mode MOVBE, far returns, two-part operands,
-   SGDT and x87 images; LAR in protected mode. */
+   SGDT and x87 images; LAR and SMSW in protected mode. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -12715,6 +12715,31 @@ static void test_x86_lar_limit_bits(void)
     }
 }
 
+/* SMSW to a 32-bit register stores CR0 at the operand size. Outside 64-bit
+ * mode it stored 16 bits whatever the size and kept the rest of the
+ * register. */
+static void test_x86_smsw_register(void)
+{
+    static const char code[] = "\x0f\x01\xe1\x66\x0f\x01\xe2"; /* smsw ecx; smsw dx */
+    uc_engine *uc;
+    uint32_t ecx = 0xdeadbeef, edx = 0xdeadbeef;
+    uint64_t cr0 = 0;
+
+    test_x86_protected_open(&uc, -1, code, sizeof(code) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_CR0, &cr0));
+    cr0 |= 0x60000000; /* CD and NW: something in the upper half */
+    OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+    OK(uc_reg_write(uc, UC_X86_REG_EDX, &edx));
+    OK(uc_emu_start(uc, 0x300000, 0x300000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
+    OK(uc_reg_read(uc, UC_X86_REG_EDX, &edx));
+    TEST_CHECK(ecx == (uint32_t)cr0 &&
+               edx == (0xdead0000 | ((uint32_t)cr0 & 0xffff)));
+    TEST_MSG("cr0 %08x ecx %08x edx %08x", (uint32_t)cr0, ecx, edx);
+    OK(uc_close(uc));
+}
+
 // Porting to BE: Only uc_mem_read/write needs endian fixing
 static void test_x86_mmu_prepare_tlb(uc_engine *uc, uint64_t vaddr,
                                      uint64_t tlb_base)
@@ -20348,6 +20373,7 @@ TEST_LIST = {
     {"test_x86_sgdt_stores_whole_base", test_x86_sgdt_stores_whole_base},
     {"test_x86_real_mode_x87_images", test_x86_real_mode_x87_images},
     {"test_x86_lar_limit_bits", test_x86_lar_limit_bits},
+    {"test_x86_smsw_register", test_x86_smsw_register},
     {"test_x86_mmu", test_x86_mmu},
     {"test_x86_step_mapping", test_x86_step_mapping},
     {"test_x86_read_virtual", test_x86_read_virtual},

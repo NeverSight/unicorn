@@ -10,7 +10,8 @@
  * wraps; the second part of a far pointer, a pair of bounds or a
  * descriptor table operand wraps with the effective address.
  * SGDT and SIDT store the whole base on Intel models. The x87 pointers are
- * linear addresses on models that deprecate FCS and FDS.
+ * linear addresses on models that deprecate FCS and FDS. SMSW fills a 32-bit
+ * register.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -22536,12 +22537,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         CASE_MODRM_OP(4): /* smsw */
             gen_svm_check_intercept(s, pc_start, SVM_EXIT_READ_CR0);
             tcg_gen_ld_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, cr[0]));
-            if (CODE64(s)) {
-                mod = (modrm >> 6) & 3;
-                ot = (mod != 3 ? MO_16 : s->dflag);
-            } else {
-                ot = MO_16;
-            }
+            /* 16 bits to memory; a register takes CR0 at the operand
+             * size, in every mode. */
+            mod = (modrm >> 6) & 3;
+            ot = (mod != 3 ? MO_16 : s->dflag);
             gen_ldst_modrm(env, s, modrm, ot, OR_TMP0, 1);
             break;
         case 0xee: /* rdpkru */
