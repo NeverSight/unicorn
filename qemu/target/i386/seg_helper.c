@@ -16,6 +16,8 @@
  *  data segments alone at their own level, restore VIF and VIP at CPL 0 and
  *  ignore VM; SYSRET, SYSEXIT, LAR, LSL, LTR and LLDT follow the processor
  *  there.
+ *  Modified by NeverD contributors, 2026-12-24: a 32-bit SYSRET leaves a
+ *  32-bit stack pointer.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1100,6 +1102,9 @@ void helper_sysret(CPUX86State *env, int dflag)
                                    DESC_S_MASK | (3 << DESC_DPL_SHIFT) |
                                    DESC_CS_MASK | DESC_R_MASK | DESC_A_MASK);
             env->eip = (uint32_t)env->regs[R_ECX];
+            /* 32-bit code gets a 32-bit stack pointer, as from a far
+             * transfer out of 64-bit code. */
+            env->regs[R_ESP] = (uint32_t)env->regs[R_ESP];
         }
         cpu_x86_load_seg_cache(env, R_SS, (selector + 8) | 3,
                                0, 0xffffffff,

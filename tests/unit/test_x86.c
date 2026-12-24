@@ -13789,6 +13789,30 @@ static void test_x86_64_exit_invalidation_is_quiet(void)
     OK(uc_close(uc));
 }
 
+/* SYSRET with a 32-bit operand size leaves 64-bit code for 32-bit code, and
+ * hands it a 32-bit stack pointer as a far transfer does. It kept the
+ * upper half of RSP. */
+static void test_x86_64_sysret_stack_pointer(void)
+{
+    /* mov ecx, 0x300040; mov r11d, 2; sysret */
+    static const char code[] =
+        "\xb9\x40\x00\x30\x00\x41\xbb\x02\x00\x00\x00\x0f\x07";
+    uc_engine *uc;
+    uint64_t rsp = 0x100200800ull;
+    uint16_t cs = 0;
+    int vector;
+
+    test_x86_long_open(&uc, code, sizeof(code) - 1);
+    OK(uc_mem_map(uc, 0x100200000ull, 0x1000, UC_PROT_ALL));
+    OK(uc_reg_write(uc, UC_X86_REG_RSP, &rsp));
+    vector = test_x86_long_run(uc, 0x300040);
+    OK(uc_reg_read(uc, UC_X86_REG_RSP, &rsp));
+    OK(uc_reg_read(uc, UC_X86_REG_CS, &cs));
+    TEST_CHECK(vector == -1 && cs == 0x1b && rsp == 0x200800);
+    TEST_MSG("vector %d cs %04x rsp %llx", vector, cs, (unsigned long long)rsp);
+    OK(uc_close(uc));
+}
+
 /* A 32-bit or 64-bit engine starts with flat segments. It started with
  * empty ones, and the load of any one segment register works the stack's
  * width out from them all: after a write of FS, DS or CS alone in a
@@ -21531,6 +21555,7 @@ TEST_LIST = {
     {"test_x86_64_ltr_lldt", test_x86_64_ltr_lldt},
     {"test_x86_64_exit_invalidation_is_quiet",
      test_x86_64_exit_invalidation_is_quiet},
+    {"test_x86_64_sysret_stack_pointer", test_x86_64_sysret_stack_pointer},
     {"test_x86_segment_load_keeps_stack_width",
      test_x86_segment_load_keeps_stack_width},
     {"test_x86_mmu", test_x86_mmu},
