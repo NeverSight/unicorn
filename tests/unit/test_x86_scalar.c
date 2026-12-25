@@ -2987,8 +2987,9 @@ static void test_loop_cmov(void)
  * hook keeps in translated code, around the least number of trips a
  * lowered loop takes, with every count that is zero under its mask and
  * each one's neighbours, and with a budget that stops the run in the
- * middle of the lowered loop, where the carry a NEG leaves in front of a
- * DEC is read from what the loop has saved of it. */
+ * middle of the lowered loop, where the carry in front of a DEC is read
+ * from what the loop has saved of it: a NEG's, a shift's, or with a count
+ * of zero the one the loop was entered with. */
 static void test_loop_register_forms(void)
 {
     enum { Forms = 14, FirstCount = 9 };
@@ -3048,14 +3049,19 @@ static void test_loop_register_forms(void)
             /* A count in ECX, each of the seven, or the loop counter. */
             const unsigned variants = by_count ? sizeof(counts) + 1 : 1;
 
-            for (unsigned run = 0; run < variants * 4 * 2 * 7; ++run) {
+            for (unsigned run = 0; run < variants * 4 * 3 * 7; ++run) {
                 const unsigned variant = run % variants;
                 /* INC and CMP; SUB; DEC; or an ADD of 4 early in the body
                  * with its CMP at the end, where every operation behind
                  * the ADD reads the counter it has advanced. */
                 const unsigned latch = run / variants % 4;
-                const bool form_last = run / variants / 4 % 2;
-                const unsigned pass = run / variants / 8;
+                /* The form in front of an XOR, which writes the carry
+                 * behind it; behind the XOR, as the last to write it; or
+                 * alone with instructions that never write it, where the
+                 * carry the loop was entered with has to come through. */
+                const unsigned order = run / variants / 4 % 3;
+                const bool form_last = order == 1;
+                const unsigned pass = run / variants / 12;
                 const bool counter_count = by_count && variant == sizeof(counts);
                 const unsigned most = latch == 3 ? 30 : 70;
                 const unsigned trips =
@@ -3078,13 +3084,29 @@ static void test_loop_register_forms(void)
                     code[n++] = counter_count ? 0xc1 : 0xc6;
                     code[n++] = 4;
                 }
-                if (wide) {
-                    code[n++] = 0x48;
+                if (order != 2) {
+                    if (wide) {
+                        code[n++] = 0x48;
+                    }
+                    code[n++] = 0x01; /* add (r/e)ax, (r/e)bx */
+                    code[n++] = 0xd8;
                 }
-                code[n++] = 0x01; /* add (r/e)ax, (r/e)bx */
-                code[n++] = 0xd8;
                 for (unsigned part = 0; part < 2; ++part) {
                     if ((part == 0) == form_last) {
+                        if (order == 2) {
+                            /* lea (r/e)ax, [(r/e)ax + (r/e)bx];
+                             * lea (r/e)di, [(r/e)di + (r/e)dx] */
+                            static const uint8_t sums[2][3] = {
+                                {0x8d, 0x04, 0x18}, {0x8d, 0x3c, 0x17}};
+                            for (unsigned k = 0; k < 2; ++k) {
+                                if (wide) {
+                                    code[n++] = 0x48;
+                                }
+                                memcpy(code + n, sums[k], 3);
+                                n += 3;
+                            }
+                            continue;
+                        }
                         if (wide) {
                             code[n++] = 0x48;
                         }
@@ -3149,6 +3171,7 @@ static void test_loop_register_forms(void)
                                        (pass - 4);
                 for (unsigned r = 0; r < 2; ++r) {
                     uc_engine *uc = engines[r];
+                    const uint32_t carry_set = 3; /* CF and the fixed bit */
                     OK(uc_mem_write(uc, Code, code, n));
                     for (unsigned k = 0; k < 6; ++k) {
                         uint32_t lo = values[k];
@@ -3158,6 +3181,7 @@ static void test_loop_register_forms(void)
                             OK(uc_reg_write(uc, regs[k], &lo));
                         }
                     }
+                    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &carry_set));
                     OK(uc_emu_start(uc, Code, Code + n, 0, budget));
                 }
                 for (unsigned k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {

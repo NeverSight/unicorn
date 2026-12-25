@@ -3024,6 +3024,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->vector_writes = 0;
     loop->carry = -1;
     loop->count_cl = false;
+    loop->carry_kept = 0;
     loop->flag_sources = 0;
     loop->memory = call ? &loop->stack : NULL;
     loop->table_ops = 0;
@@ -3088,6 +3089,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             loop->written |= 1u << op->dst;
             if (op->op >= SC_SHL_CL) {
                 loop->count_cl = true;
+                loop->carry_kept |= 1u << i;
             } else if (op->op == SC_NEG) {
                 /* CF is set unless the operand was zero, on the host
                  * as in the guest. */
@@ -3132,11 +3134,14 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     if ((tb_cflags(tb) & CF_UC_COUNT) && loop->select) {
         return false;
     }
-    /* A shift or rotate by CL leaves the flags alone when its count is
-     * zero, so what it leaves of the carry is not known here. Admit one
-     * only where the latch writes every flag: DEC keeps the carry. */
-    if (loop->count_cl && counter->op == SC_DEC) {
-        return false;
+    /* A shift or rotate by CL writes the carry unless its count is zero.
+     * In front of a DEC, which keeps the carry, each one behind the last
+     * instruction that always writes it passes the saved carry on: the
+     * host instruction gets it as its carry in and gives its own back. */
+    if (counter->op != SC_DEC) {
+        loop->carry_kept = 0;
+    } else if (loop->carry >= 0) {
+        loop->carry_kept &= ~((2u << loop->carry) - 1);
     }
     /* A conditional result must not supply the carry for DEC. */
     if ((loop->written & (1u << counter->dst)) ||

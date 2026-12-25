@@ -4,6 +4,10 @@
  */
 #include "scalar-loop.h"
 
+/* BT of a register with a constant bit number. */
+#define OPC_GRP8_EvIb (0xba | P_EXT)
+#define EXT8_BT 4
+
 /* Lower typed operands with the ordinary backend encoders. No guest register
  * number is used as a host register, including for the stack and frame. */
 static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
@@ -640,6 +644,14 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         } else if (loop.ops[i].op == SC_TEST &&
                    (loop.flag_sources & (1u << i))) {
             tcg_out_loop_test(s, &loop.ops[i], regs);
+        } else if (loop.carry_kept & (1u << i)) {
+            /* The saved carry goes in as CF, a count of zero leaves it
+             * there, and whatever CF is then is saved again. */
+            tcg_out_modrm(s, OPC_GRP8_EvIb, EXT8_BT, TCG_REG_EDX);
+            tcg_out8(s, 0);
+            tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
+                            false, TCG_REG_RAX, index, scale, 0);
+            tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, TCG_REG_EDX);
         } else {
             tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
                             !recover && loop.carry == (int)i, TCG_REG_RAX,
