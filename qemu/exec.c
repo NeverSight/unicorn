@@ -6,6 +6,8 @@
  *  dispatches and host writes during runs.
  *  Modified by NeverD contributors, 2026-12-23: host writes invalidate
  *  translated code on every target.
+ *  Modified by NeverD contributors, 2026-12-24: find_memory_mapping, with
+ *  a direct lookup of the section.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -504,6 +506,37 @@ MemoryRegion *flatview_translate(struct uc_struct *uc, FlatView *fv, hwaddr addr
     mr = section.mr;
 
     return mr;
+}
+
+/* Kept out of find_memory_mapping, which then needs no frame: the two
+ * values whose addresses are taken here bring a stack check with them. */
+static QEMU_NOINLINE MemoryRegion *find_iommu_mapping(struct uc_struct *uc,
+                                                      FlatView *fv,
+                                                      hwaddr address)
+{
+    hwaddr xlat = 0;
+    hwaddr len = 1;
+
+    return flatview_translate(uc, fv, address, &xlat, &len, false,
+                              MEMTXATTRS_UNSPECIFIED);
+}
+
+/* The region ADDRESS is mapped in, or NULL. The slow path of every access
+ * asks this, and a store to a page with translated code on it asks twice.
+ * It is the region flatview_translate finds, looked up the same way: that
+ * function also copies the section and works out an offset and a length,
+ * which nobody reads here, and took 97 instructions for it. */
+MemoryRegion *find_memory_mapping(struct uc_struct *uc, hwaddr address)
+{
+    FlatView *fv = address_space_to_flatview(&uc->address_space_memory);
+    MemoryRegionSection *section =
+        address_space_lookup_region(flatview_to_dispatch(fv), address, true);
+    MemoryRegion *mr = section->mr;
+
+    if (unlikely(memory_region_get_iommu(mr))) {
+        mr = find_iommu_mapping(uc, fv, address);
+    }
+    return mr == &uc->io_mem_unassigned ? NULL : mr;
 }
 
 /* Called from RCU critical section */

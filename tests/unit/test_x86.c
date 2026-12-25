@@ -10,7 +10,8 @@
    transfers, returns, SYSRET, SYSEXIT, segment bases, CR8, PUSHF and system
    descriptors in long mode; the lookup of an exit address between runs; the
    segments a new engine starts with; the flags behind LOOPZ and LOOPNZ,
-   and the loop instructions against a model. */
+   and the loop instructions against a model; stores beside the code of
+   their page. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -15436,6 +15437,343 @@ static void test_x86_loop_family_linked(void)
     }
 }
 
+/* xor ds:[edi], bl, bx, ebx or rbx; add edi, the size; dec ecx; jnz. The
+ * segment prefix changes nothing but who runs the loop: neither the first
+ * pass nor the loop planner takes an instruction with one, so the stores
+ * are the translator's. */
+static size_t test_x86_store_routine(uint8_t *out, unsigned size)
+{
+    size_t n = 0;
+
+    out[n++] = 0x3e;
+    if (size == 2) {
+        out[n++] = 0x66;
+    } else if (size == 8) {
+        out[n++] = 0x48;
+    }
+    out[n++] = size == 1 ? 0x30 : 0x31;
+    out[n++] = 0x1f;
+    out[n++] = 0x83;
+    out[n++] = 0xc7;
+    out[n++] = size;
+    out[n++] = 0xff;
+    out[n++] = 0xc9;
+    out[n] = 0x75;
+    out[n + 1] = (uint8_t)(0 - (n + 2));
+    return n + 2;
+}
+
+/* COUNT stores of SIZE bytes from ADDRESS on, each changing one bit of every
+ * byte, by the routine at ROUTINE. */
+static void test_x86_store_run(uc_engine *uc, uint64_t routine, size_t length,
+                               uint64_t address, uint64_t count)
+{
+    const uint64_t key = 0x0101010101010101ull;
+    size_t mode = 0;
+
+    OK(uc_query(uc, UC_QUERY_MODE, &mode));
+    if (mode & UC_MODE_64) {
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &address));
+        OK(uc_reg_write(uc, UC_X86_REG_RBX, &key));
+        OK(uc_reg_write(uc, UC_X86_REG_RCX, &count));
+    } else {
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &address));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &key));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &count));
+    }
+    OK(uc_emu_start(uc, routine, routine + length, 0, 0));
+}
+
+/* Counts the stores a memory hook is told of, and those of them that carry
+ * the byte the routine below stores into memory that was zero. */
+static void test_x86_store_seen(uc_engine *uc, uc_mem_type type,
+                                uint64_t address, int size, int64_t value,
+                                void *user)
+{
+    test_x86_loop_counts *counts = user;
+
+    counts->blocks++;
+    counts->instructions += size == 1 && value == 1;
+}
+
+/* What the function of the tests below leaves, from its seven bytes: stc
+ * or clc; mov eax or ecx, a constant; nop or xchg eax, ecx. */
+static void test_x86_function_model(const uint8_t *bytes, uint32_t *eax,
+                                    uint32_t *ecx, bool *carry)
+{
+    uint32_t constant;
+
+    memcpy(&constant, bytes + 2, 4);
+    *carry = bytes[0] == 0xf9;
+    *(bytes[1] == 0xb8 ? eax : ecx) = LEINT32(constant);
+    if (bytes[6] == 0x91) {
+        const uint32_t swap = *eax;
+        *eax = *ecx;
+        *ecx = swap;
+    }
+}
+
+/* Runs the function at ADDRESS and checks what it leaves against BYTES. */
+static void test_x86_function_check(uc_engine *uc, uint64_t address,
+                                    const uint8_t *bytes, const char *what)
+{
+    uint32_t eax = 0x11111111, ecx = 0x22222222, flags = 2;
+    uint32_t expect_eax = eax, expect_ecx = ecx;
+    bool carry;
+
+    test_x86_function_model(bytes, &expect_eax, &expect_ecx, &carry);
+    OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+    OK(uc_emu_start(uc, address, address + 7, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
+    TEST_CHECK(eax == expect_eax && ecx == expect_ecx &&
+               (flags & 1) == carry);
+    TEST_MSG("%s: eax %x for %x, ecx %x for %x, carry %u for %u", what, eax,
+             expect_eax, ecx, expect_ecx, flags & 1, carry);
+}
+
+/* Translated stores to a page that holds a function which has run. A store
+ * beside the function leaves it alone, and one into it drops its block:
+ * the function runs as its bytes say afterwards. The page's bitmap of
+ * code answers most such stores without the slow path, so each case first
+ * stores often enough beside the function for the bitmap to be there. The
+ * function lies where a word of the bitmap begins, for the stores that
+ * reach it from the word before, and then in the middle of a word, where
+ * the word's first bits say nothing about it. No hook is in these runs:
+ * with a block hook the function's block would not outlive the change of
+ * the address a run ends at, and the page would hold no code when the
+ * stores come. */
+static void test_x86_store_beside_code(void)
+{
+    enum { Routine = 0x1000, Page = 0x2000, Function = Page + 0x240,
+           Free = Page + 0x800 };
+    /* stc; mov eax, 0x44332211; nop */
+    static const uint8_t function[7] = {0xf9, 0xb8, 0x11, 0x22,
+                                        0x33, 0x44, 0x90};
+    static const struct {
+        uint8_t size;
+        int16_t from; /* the first store, from the function's first byte */
+        uint8_t count;
+    } cases[] = {
+        /* up to the function's first byte, and one byte further */
+        {1, -4, 4}, {2, -8, 4}, {4, -16, 4}, {8, -32, 4},
+        {1, -3, 4}, {2, -7, 4}, {4, -15, 4}, {8, -31, 4},
+        /* all of it, by each size */
+        {1, 0, 7}, {2, 0, 4}, {4, 0, 2}, {8, 0, 1},
+        /* its last byte, the byte behind it, and parts of it */
+        {1, 6, 1}, {1, 7, 4}, {4, 3, 1}, {2, -1, 1}, {8, -4, 1}, {4, 7, 1},
+    };
+
+    for (unsigned c = 0; c < 4 * sizeof(cases) / sizeof(cases[0]); c++) {
+        const bool long_mode = c & 1;
+        const unsigned which = c / 4, size = cases[which].size;
+        const uint64_t at = Function + (c & 2 ? 0x1b : 0);
+        const uint64_t first = at + cases[which].from;
+        uint8_t routine[16], expected[0x1000] = {0}, image[0x1000];
+        size_t length = test_x86_store_routine(routine, size);
+        uc_engine *uc;
+
+        if (size == 8 && !long_mode) {
+            continue;
+        }
+        uc_common_setup(&uc, UC_ARCH_X86, long_mode ? UC_MODE_64 : UC_MODE_32,
+                        (const char *)routine, length);
+        memcpy(expected + (at - Page), function, sizeof(function));
+        OK(uc_mem_write(uc, Page, expected, sizeof(expected)));
+        test_x86_function_check(uc, at, function, "as written");
+        /* 32 stores beside the function, then the stores of the case */
+        test_x86_store_run(uc, Routine, length, Free, 32);
+        for (unsigned i = 0; i < 32 * size; i++) {
+            expected[Free - Page + i] ^= 1;
+        }
+        test_x86_store_run(uc, Routine, length, first, cases[which].count);
+        for (unsigned i = 0; i < cases[which].count * size; i++) {
+            expected[first - Page + i] ^= 1;
+        }
+        OK(uc_mem_read(uc, Page, image, sizeof(image)));
+        TEST_CHECK(memcmp(image, expected, sizeof(image)) == 0);
+        TEST_MSG("case %u, %s-bit code, function at %x: the page is not "
+                 "what the stores were to leave",
+                 which, long_mode ? "64" : "32", (unsigned)at);
+        test_x86_function_check(uc, at, expected + (at - Page),
+                                "after the stores");
+        OK(uc_close(uc));
+    }
+    /* Two pages with code, written in turn: the answer for one is not the
+     * answer for the other. The second page's function lies elsewhere. */
+    {
+        enum { Other = 0x3000 };
+        uint8_t routine[16], bytes[7];
+        size_t length = test_x86_store_routine(routine, 1);
+        uc_engine *uc;
+
+        uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, (const char *)routine,
+                        length);
+        OK(uc_mem_write(uc, Function, function, sizeof(function)));
+        OK(uc_mem_write(uc, Other + 0x800, function, sizeof(function)));
+        test_x86_function_check(uc, Function, function, "the first page");
+        test_x86_function_check(uc, Other + 0x800, function,
+                                "the second page");
+        test_x86_store_run(uc, Routine, length, Free, 32);
+        test_x86_store_run(uc, Routine, length, Other + 0x100, 32);
+        /* the first byte of the first page's function, where the second
+         * page has no code */
+        test_x86_store_run(uc, Routine, length, Function, 1);
+        memcpy(bytes, function, sizeof(bytes));
+        bytes[0] ^= 1;
+        test_x86_function_check(uc, Function, bytes, "behind the other page");
+        OK(uc_close(uc));
+    }
+    /* A store across the end of the page, into a function at the start of
+     * the next: what the first page's bitmap says is not all of it. */
+    {
+        enum { Next = 0x3000 };
+        uint8_t routine[16], bytes[7];
+        size_t length = test_x86_store_routine(routine, 4);
+        uc_engine *uc;
+
+        uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, (const char *)routine,
+                        length);
+        OK(uc_mem_write(uc, Function, function, sizeof(function)));
+        OK(uc_mem_write(uc, Next, function, sizeof(function)));
+        test_x86_function_check(uc, Function, function, "the first page");
+        test_x86_function_check(uc, Next, function, "the next page");
+        test_x86_store_run(uc, Routine, length, Free, 32);
+        test_x86_store_run(uc, Routine, length, Next - 2, 1);
+        memcpy(bytes, function, sizeof(bytes));
+        bytes[0] ^= 1;
+        bytes[1] ^= 1;
+        test_x86_function_check(uc, Next, bytes, "across the page's end");
+        OK(uc_close(uc));
+    }
+    /* Storage mapped twice to run from. A store through one mapping,
+     * beside that mapping's own code, changes the function that ran
+     * through the other. */
+    {
+        enum { One = 0x10000, Two = 0x20000 };
+        uint8_t routine[16], bytes[7];
+        size_t length = test_x86_store_routine(routine, 1);
+        uint8_t *storage = calloc(1, 0x1000);
+        uc_engine *uc;
+
+        TEST_ASSERT(storage != NULL);
+        memcpy(storage + 0x240, function, sizeof(function));
+        memcpy(storage + 0x800, function, sizeof(function));
+        uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, (const char *)routine,
+                        length);
+        OK(uc_mem_map_ptr(uc, One, 0x1000, UC_PROT_ALL, storage));
+        OK(uc_mem_map_ptr(uc, Two, 0x1000, UC_PROT_ALL, storage));
+        test_x86_function_check(uc, Two + 0x240, function, "one mapping");
+        test_x86_function_check(uc, One + 0x800, function, "the other");
+        test_x86_store_run(uc, Routine, length, One + 0x900, 32);
+        test_x86_store_run(uc, Routine, length, One + 0x240, 1);
+        memcpy(bytes, function, sizeof(bytes));
+        bytes[0] ^= 1;
+        test_x86_function_check(uc, Two + 0x240, bytes,
+                                "through the other mapping");
+        OK(uc_close(uc));
+        free(storage);
+    }
+    /* Storage mapped twice, one byte apart: a store that is aligned in the
+     * mapping it goes through lies across two words of the other mapping's
+     * bitmap, with the function in the second. The mapping stored through
+     * cannot be run from, so every store asks about the other one's page
+     * alone, and that page's answer is the one kept. */
+    for (unsigned size = 2; size <= 4; size += 2) {
+        enum { One = 0x10000, Two = 0x20000 };
+        uint8_t routine[16], bytes[7];
+        size_t length = test_x86_store_routine(routine, size);
+        uint8_t *storage = calloc(1, 0x2000);
+        uc_engine *uc;
+
+        TEST_ASSERT(storage != NULL);
+        memcpy(storage + 1 + 0x240, function, sizeof(function));
+        uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, (const char *)routine,
+                        length);
+        OK(uc_mem_map_ptr(uc, One, 0x1000, UC_PROT_READ | UC_PROT_WRITE,
+                          storage));
+        OK(uc_mem_map_ptr(uc, Two, 0x1000, UC_PROT_ALL, storage + 1));
+        test_x86_function_check(uc, Two + 0x240, function, "as mapped");
+        test_x86_store_run(uc, Routine, length, One + 0x900, 32);
+        test_x86_function_check(uc, Two + 0x240, function,
+                                "behind stores beside it");
+        /* the byte in front of the function and its first bytes */
+        test_x86_store_run(uc, Routine, length, One + 0x240, 1);
+        memcpy(bytes, function, sizeof(bytes));
+        for (unsigned i = 0; i + 1 < size; i++) {
+            bytes[i] ^= 1;
+        }
+        test_x86_function_check(uc, Two + 0x240, bytes,
+                                "across two words of the bitmap");
+        OK(uc_close(uc));
+        free(storage);
+    }
+    /* Hooks on writes to the page. Each store beside the function is
+     * reported once before it and once after it, with its value, whether
+     * the hooks are there from the start or come when the page already
+     * has its bitmap of code. */
+    for (unsigned late = 0; late < 2; late++) {
+        uint8_t routine[16];
+        size_t length = test_x86_store_routine(routine, 1);
+        test_x86_loop_counts before = {0, 0, 0}, after = {0, 0, 0};
+        uc_hook hooks[2];
+        uc_engine *uc;
+
+        uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, (const char *)routine,
+                        length);
+        OK(uc_mem_write(uc, Function, function, sizeof(function)));
+        test_x86_function_check(uc, Function, function, "as written");
+        if (late) {
+            test_x86_store_run(uc, Routine, length, Free, 32);
+        }
+        OK(uc_hook_add(uc, &hooks[0], UC_HOOK_MEM_WRITE, test_x86_store_seen,
+                       &before, Free + 0x40, Free + 0x7f));
+        OK(uc_hook_add(uc, &hooks[1], UC_HOOK_MEM_WRITE_AFTER,
+                       test_x86_store_seen, &after, Free + 0x40, Free + 0x7f));
+        /* 32 stores outside the hooks' range, then 48 of which 40 are in it */
+        test_x86_store_run(uc, Routine, length, Free + 0x100, 32);
+        test_x86_store_run(uc, Routine, length, Free + 0x58, 48);
+        TEST_CHECK(before.blocks == 40 && after.blocks == 40 &&
+                   before.instructions == 40 && after.instructions == 40);
+        TEST_MSG("hooks %s: %u stores seen before and %u after, %u and %u of "
+                 "them with the value stored",
+                 late ? "added late" : "from the start",
+                 (unsigned)before.blocks, (unsigned)after.blocks,
+                 (unsigned)before.instructions, (unsigned)after.instructions);
+        test_x86_function_check(uc, Function, function, "beside the hooks");
+        OK(uc_close(uc));
+    }
+    /* A snapshot of memory. A store beside the function goes to a copy,
+     * and restoring the snapshot takes it back. */
+    {
+        uint8_t routine[16], byte = 0;
+        size_t length = test_x86_store_routine(routine, 1);
+        uc_context *snapshot;
+        uc_engine *uc;
+
+        uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, (const char *)routine,
+                        length);
+        OK(uc_mem_write(uc, Function, function, sizeof(function)));
+        test_x86_function_check(uc, Function, function, "as written");
+        test_x86_store_run(uc, Routine, length, Free, 32);
+        OK(uc_context_alloc(uc, &snapshot));
+        OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY));
+        OK(uc_context_save(uc, snapshot));
+        test_x86_store_run(uc, Routine, length, Free + 0x40, 4);
+        OK(uc_mem_read(uc, Free + 0x40, &byte, 1));
+        TEST_CHECK(byte == 1);
+        OK(uc_context_restore(uc, snapshot));
+        OK(uc_mem_read(uc, Free + 0x40, &byte, 1));
+        TEST_CHECK(byte == 0);
+        TEST_MSG("the byte is %02x after the snapshot was restored", byte);
+        OK(uc_context_free(snapshot));
+        OK(uc_close(uc));
+    }
+}
+
 /* What makes an MMX or SSE instruction undefined comes before CR0.TS: with
  * CR0.EM set, with SSE not enabled in CR4, and for 3DNow!, which this
  * processor does not have, the instruction is #UD when TS is set too. The
@@ -23605,6 +23943,7 @@ TEST_LIST = {
     {"test_x86_single_step_after_fldcw", test_x86_single_step_after_fldcw},
     {"test_x86_loopcc_keeps_flags", test_x86_loopcc_keeps_flags},
     {"test_x86_loop_family_linked", test_x86_loop_family_linked},
+    {"test_x86_store_beside_code", test_x86_store_beside_code},
     {"test_x86_undefined_before_task_switched",
      test_x86_undefined_before_task_switched},
     {"test_x86_context_tiles", test_x86_context_tiles},
