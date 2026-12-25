@@ -2,10 +2,12 @@
 /* Modified by NeverD contributors, 2026-12-24: BOUND takes the address of each bound. */
 /* Modified by NeverD contributors, 2026-12-24: a check for the base WRFSBASE and WRGSBASE write. */
 /* Modified by NeverD contributors, 2026-12-24: the check of a near CALL's target. */
+/* Modified by NeverD contributors, 2026-12-24: the check of a block with a run's end in it. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
 DEF_HELPER_2(x86_check_entry, void, ptr, tl)
+DEF_HELPER_2(x86_check_baked_exit, void, ptr, tl)
 DEF_HELPER_1(x86_check_stop, void, env)
 DEF_HELPER_2(x86_check_insn, void, env, tl)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)

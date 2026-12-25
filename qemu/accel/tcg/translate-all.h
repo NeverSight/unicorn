@@ -3,6 +3,8 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-19: cached callback state.
+ *  Modified by NeverD contributors, 2026-12-25: restore_cached_opc is always
+ *  inlined; whether a write is known to miss the code of its page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -35,8 +37,8 @@ static inline TCGRestoreEntry *restore_set(TCGContext *s, uintptr_t pc)
 
 /* Only memory and instruction observers can reuse a decoded boundary.
  * Faults and restarts always need the exact instruction index. */
-static inline bool restore_cached_opc(TCGContext *s, CPUArchState *env,
-                                      uintptr_t pc)
+static inline QEMU_ALWAYS_INLINE bool
+restore_cached_opc(TCGContext *s, CPUArchState *env, uintptr_t pc)
 {
     const TCGRestoreEntry *entry = restore_set(s, pc);
     if (entry->host_pc != pc) {
@@ -58,6 +60,8 @@ struct page_collection *page_collection_lock(struct uc_struct *uc, tb_page_addr_
                                              tb_page_addr_t end);
 void page_collection_unlock(struct page_collection *set);
 /* False only if the page has no translated code to protect. */
+bool tb_page_write_misses_code(struct uc_struct *uc, tb_page_addr_t start,
+                               unsigned len);
 bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
                                   tb_page_addr_t start, int len,
                                   uintptr_t retaddr);

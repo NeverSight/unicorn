@@ -15711,6 +15711,38 @@ static void test_x86_store_beside_code(void)
         OK(uc_close(uc));
         free(storage);
     }
+    /* Two mappings to run from that share half a page of storage. Stores
+     * through the first, outside the shared half, ask about no page but
+     * their own, so that page's answer is the one kept; the store that
+     * follows lands in the shared half, on the function that ran through
+     * the second mapping, where the first has no code. */
+    {
+        enum { One = 0x10000, Two = 0x20000 };
+        uint8_t routine[16], bytes[7];
+        size_t length = test_x86_store_routine(routine, 1);
+        uint8_t *storage = calloc(1, 0x2000);
+        uc_engine *uc;
+
+        TEST_ASSERT(storage != NULL);
+        memcpy(storage + 0x100, function, sizeof(function));
+        memcpy(storage + 0x840, function, sizeof(function));
+        uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_32, (const char *)routine,
+                        length);
+        OK(uc_mem_map_ptr(uc, One, 0x1000, UC_PROT_ALL, storage));
+        OK(uc_mem_map_ptr(uc, Two, 0x1000, UC_PROT_ALL, storage + 0x800));
+        test_x86_function_check(uc, One + 0x100, function, "the first");
+        test_x86_function_check(uc, Two + 0x40, function, "the second");
+        test_x86_store_run(uc, Routine, length, One + 0x200, 32);
+        test_x86_store_run(uc, Routine, length, One + 0x840, 1);
+        memcpy(bytes, function, sizeof(bytes));
+        bytes[0] ^= 1;
+        test_x86_function_check(uc, Two + 0x40, bytes,
+                                "through the mapping that shares half");
+        test_x86_function_check(uc, One + 0x100, function,
+                                "the first, left alone");
+        OK(uc_close(uc));
+        free(storage);
+    }
     /* Hooks on writes to the page. Each store beside the function is
      * reported once before it and once after it, with its value, whether
      * the hooks are there from the start or come when the page already

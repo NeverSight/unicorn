@@ -96,6 +96,8 @@ enum workload {
     count_shift,
     select_loop,
     byte_update,
+    switch_traced,
+    loop_update,
     workload_count
 };
 
@@ -117,7 +119,7 @@ static const char *const names[] = {
     "pointer-chain", "limit-program", "limit-memory", "string-scan",
     "string-compare", "create-step", "create-observed", "x87-arith",
     "sse-arith", "x87-transcendental", "extend", "count-shift", "select",
-    "byte-update"};
+    "byte-update", "switch-traced", "loop-update"};
 
 static bool absolute_links(enum workload w)
 {
@@ -361,7 +363,7 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             } else if (w == array_update) {
                 body = update;
                 size = sizeof(update);
-            } else if (w == byte_update) {
+            } else if (w == byte_update || w == loop_update) {
                 body = patch;
                 size = sizeof(patch);
             } else if (w == stream) {
@@ -447,9 +449,9 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         } else if (w == array_update) {
             words[i % stream_words] += (uint32_t)p->d;
             p->instructions += 6;
-        } else if (w == byte_update) {
+        } else if (w == byte_update || w == loop_update) {
             bytes[i % data_size] ^= (uint8_t)p->d;
-            p->instructions += 6;
+            p->instructions += w == loop_update ? 5 : 6;
         } else if (w == stream) {
             p->a = words[i % stream_words] += (uint32_t)p->d;
             p->instructions += 8;
@@ -475,14 +477,17 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         p->d = (p->d + 3) & mask;
     }
     if (!cold && w != calls && !repeated) {
-        if (!increasing(w)) {
+        if (!increasing(w) && w != loop_update) {
             p->code[p->length++] = 0xff; /* dec ecx */
             p->code[p->length++] = 0xc9;
         }
         /* JB for an unsigned bound, JG for reversed signed CMP or
-         * a positive countdown, JNZ for the equality-based loops. */
+         * a positive countdown, JNZ for the equality-based loops, and
+         * the LOOP instruction, which is the countdown as well. */
         uint8_t branch = 0x75;
-        if (w == unsigned_bound) {
+        if (w == loop_update) {
+            branch = 0xe2;
+        } else if (w == unsigned_bound) {
             branch = 0x72;
         } else if (w == signed_bound || w == signed_count) {
             branch = 0x7f;
@@ -497,7 +502,7 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         for (unsigned i = 0; i < stream_words; ++i) {
             put_le(p->expected + 4 * i, words[i], 4);
         }
-    } else if (w == byte_update) {
+    } else if (w == byte_update || w == loop_update) {
         memcpy(p->expected, bytes, data_size);
     } else if (w == calls) {
         unsigned width = long_mode ? 8 : 4;
@@ -754,7 +759,8 @@ static void run(uc_mode mode, enum workload workload)
                             workload == counted_array ? array_update :
                             workload == counted_calls ? calls :
                             workload == limit_program ? short_program :
-                            workload == limit_memory ? short_memory : workload;
+                            workload == limit_memory ? short_memory :
+                            workload == switch_traced ? short_switch : workload;
     const bool budget = w == counted || w == counted_block ||
                         w == counted_probes || w == counted_observed ||
                         workload == counted_memory || workload == counted_array ||
@@ -779,7 +785,8 @@ static void run(uc_mode mode, enum workload workload)
     const bool step = w == single_step || w == step_memory || w == step_alu ||
                       w == step_block || w == step_observed;
     const bool trace_block = w == block_traced || w == step_block ||
-                             w == counted_block || w == counted_probes;
+                             w == counted_block || w == counted_probes ||
+                             workload == switch_traced;
     const bool long_mode = mode == UC_MODE_64;
     const bool repeated = repeated_start(w);
     const unsigned loops = repeated ? short_runs
@@ -902,7 +909,8 @@ static void run(uc_mode mode, enum workload workload)
     verify("ebx", read_reg(uc, UC_X86_REG_EBX, false),
            (w == stream || w == array_sum || w == array_update)
                ? loops % stream_words
-           : w == byte_table || w == byte_update ? loops % data_size
+           : w == byte_table || w == byte_update || w == loop_update
+               ? loops % data_size
            : w == pointer_chase ? p.index
            : increasing(w)      ? loops
                                 : 0);
@@ -912,7 +920,16 @@ static void run(uc_mode mode, enum workload workload)
            absolute_links(w) ? data_base + 4 * p.index : data_base);
     verify("sp", read_reg(uc, sp_reg, long_mode), stack_top);
     uint32_t flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
-    if (!cold && !repeated) {
+    if (w == loop_update) {
+        /* LOOP writes no flag: the status is that of the AND in front of
+         * it, which leaves AF undefined. */
+        uint32_t index = loops % data_size;
+        uint8_t x = index;
+        x ^= x >> 4;
+        x ^= x >> 2;
+        x ^= x >> 1;
+        verify("status", flags & 0x8c5, (!index << 6) | (!(x & 1) << 2));
+    } else if (!cold && !repeated) {
         /* CMP ends with equality. DEC preserves the incoming carry on a
          * pure chain and the last ROL's carry on the mixed load loops. */
         unsigned carry = w == pointer_chain ? 1 :

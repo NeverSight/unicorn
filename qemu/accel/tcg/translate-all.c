@@ -8,7 +8,10 @@
  *  invalidation between runs leaves nothing in the guest; a block request
  *  clears the jump cache it finds raw; the bytes of a page that hold no
  *  translated code, for x86 loops; a write to a page with code keeps the
- *  descriptor it found.
+ *  descriptor it found; an x86 block with the halt of a run in it
+ *  outlives other runs.
+ *  Modified by NeverD contributors, 2026-12-25: whether a write is known
+ *  to miss the code of its page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1481,14 +1484,20 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
 
         tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
         cpu_tb_jmp_cache_set(cpu, hash, tb);
-
-        if (tb == NULL) {
-            mmap_lock();
-            tb = tb_gen_code(cpu, pc, cs_base, flags, cflags, true);
-            mmap_unlock();
-            /* We add the TB in the virtual pc hash table for the fast lookup */
-            cpu_tb_jmp_cache_set(cpu, hash, tb);
-        }
+    }
+#ifdef UC_X86_BAKED_EXIT_CHECK
+    if (tb && (tb_cflags(tb) & CF_UC_EXIT)) {
+        /* It has the halt of some run in it, and no run is under way. */
+        tb_phys_invalidate(uc->tcg_ctx, tb, -1);
+        tb = NULL;
+    }
+#endif
+    if (tb == NULL) {
+        mmap_lock();
+        tb = tb_gen_code(cpu, pc, cs_base, flags, cflags, true);
+        mmap_unlock();
+        /* We add the TB in the virtual pc hash table for the fast lookup */
+        cpu_tb_jmp_cache_set(cpu, hash, tb);
     }
 
     // If we still couldn't generate a TB, it must be out of memory.
@@ -2341,13 +2350,22 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
     PAGE_FOR_EACH_TB(p, tb, n) {
         assert_page_locked(p);
 #ifdef TARGET_I386
-        /* Invalidation at exit_pc - 1 is conservative. A terminating branch
-         * ending exactly there has no embedded halt and remains valid. Never
-         * apply this exception to code writes or explicit cache removal. */
+        /* Invalidation at exit_pc - 1 is conservative. A block that ends
+         * exactly there remains valid: a terminating branch has no halt in
+         * it, and a block with the halt of this address asks at each entry
+         * whether the address still ends the run. Never apply this
+         * exception to code writes or explicit cache removal. */
+#ifdef UC_X86_BAKED_EXIT_CHECK
+        if (exit_pc && tb->pc + tb_code_span(tb) == exit_pc &&
+            (tb->size || (tb_cflags(tb) & CF_UC_EXIT))) {
+            continue;
+        }
+#else
         if (exit_pc && tb->size && tb->pc + tb_code_span(tb) == exit_pc &&
             !(tb_cflags(tb) & CF_UC_EXIT)) {
             continue;
         }
+#endif
 #endif
         /* NOTE: this is subtle as a TB may span two physical pages */
         if (n == 0) {
@@ -2512,6 +2530,33 @@ tb_invalidate_phys_page_slow(struct uc_struct *uc,
     return true;
 }
 
+/* Whether a write of LEN bytes at START, all on one page, is known to
+ * touch no translated code: the page is the one the last write asked
+ * about, it has its bitmap of code, and the bitmap shows none under the
+ * write. False says nothing. */
+bool tb_page_write_misses_code(struct uc_struct *uc, tb_page_addr_t start,
+                               unsigned len)
+{
+    const PageDesc *p = uc->code_page_desc;
+    const unsigned nr = start & ~TARGET_PAGE_MASK;
+    const unsigned bit = nr % BITS_PER_LONG;
+
+    /* The bits of a write shorter than a word are in one word of the
+     * bitmap or in two. */
+    if (likely(p && uc->code_page_index == start >> TARGET_PAGE_BITS &&
+               p->first_tb && p->code_bitmap && len > 0 &&
+               len < BITS_PER_LONG && nr + len <= TARGET_PAGE_SIZE)) {
+        const unsigned long *map = p->code_bitmap + nr / BITS_PER_LONG;
+        unsigned long bits = map[0] >> bit;
+
+        if (bit + len > BITS_PER_LONG) {
+            bits |= map[1] << (BITS_PER_LONG - bit);
+        }
+        return !(bits & ((1ul << len) - 1));
+    }
+    return false;
+}
+
 /* len must be <= 8 and start must be a multiple of len.
  * Called via softmmu_template.h when code areas are written to with
  * iothread mutex not held.
@@ -2529,24 +2574,8 @@ bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *
                                   tb_page_addr_t start, int len,
                                   uintptr_t retaddr)
 {
-    const PageDesc *p = uc->code_page_desc;
-    const unsigned nr = start & ~TARGET_PAGE_MASK;
-    const unsigned bit = nr % BITS_PER_LONG;
-
-    /* The bits of a write shorter than a word are in one word of the
-     * bitmap or in two. */
-    if (likely(p && uc->code_page_index == start >> TARGET_PAGE_BITS &&
-               p->first_tb && p->code_bitmap && len > 0 &&
-               len < BITS_PER_LONG && nr + len <= TARGET_PAGE_SIZE)) {
-        const unsigned long *map = p->code_bitmap + nr / BITS_PER_LONG;
-        unsigned long bits = map[0] >> bit;
-
-        if (bit + len > BITS_PER_LONG) {
-            bits |= map[1] << (BITS_PER_LONG - bit);
-        }
-        if (!(bits & ((1ul << len) - 1))) {
-            return true;
-        }
+    if (likely(tb_page_write_misses_code(uc, start, len))) {
+        return true;
     }
     return tb_invalidate_phys_page_slow(uc, pages, start, len, retaddr);
 }

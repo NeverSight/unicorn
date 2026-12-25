@@ -10,6 +10,9 @@
  *  Modified by NeverD contributors, 2026-12-24: a hook that gives the run a
  *  new PC ends the access. A store that fails inside an x86 helper leaves
  *  with the state of its instruction.
+ *  Modified by NeverD contributors, 2026-12-25: what is inlined into the
+ *  helpers of loads and stores is stated. A store beside the code of its
+ *  page does not go through the slow path.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1487,8 +1490,9 @@ void *tlb_vaddr_to_host(CPUArchState *env, abi_ptr addr,
 
 /* Probe for a read-modify-write atomic operation.  Do not allow unaligned
  * operations, or io operations to proceed.  Return the host address.  */
-static void *atomic_mmu_lookup(CPUArchState *env, target_ulong addr,
-                               TCGMemOpIdx oi, uintptr_t retaddr)
+static QEMU_NOINLINE void *
+atomic_mmu_lookup(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+                  uintptr_t retaddr)
 {
 #ifdef TARGET_ARM
     struct uc_struct *uc = env->uc;
@@ -1779,10 +1783,10 @@ static inline bool live_tag_hit(CPUArchState *env, uintptr_t mmu_idx,
     return tlb_hit(env->uc, *tlb_addr, addr);
 }
 
-static uint64_t load_helper_slow(CPUArchState *env, target_ulong addr,
-                                 TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
-                                 bool code_read, FullLoadHelper *full_load,
-                                 MemoryNotification state)
+static QEMU_NOINLINE uint64_t
+load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+                 uintptr_t retaddr, MemOp op, bool code_read,
+                 FullLoadHelper *full_load, MemoryNotification state)
 {
     uintptr_t mmu_idx = get_mmuidx(oi);
     uintptr_t index = tlb_index(env, mmu_idx, addr);
@@ -2180,7 +2184,13 @@ static bool QEMU_NOINLINE x86_access_pages_ok(CPUArchState *env,
 }
 #endif
 
-static inline uint64_t
+/* What is inlined into the helpers of translated loads and stores is
+ * stated in this file, with QEMU_ALWAYS_INLINE and QEMU_NOINLINE, and not
+ * left to the compiler's budget for it. The file sits at the edge of that
+ * budget: twice a few lines added elsewhere in it changed the choice for
+ * the helper of a store with a memory hook, which went from 197 host
+ * instructions to 205 and to 230 on a path the lines were not on. */
+static inline QEMU_ALWAYS_INLINE uint64_t
 load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
             uintptr_t retaddr, MemOp op, bool code_read,
             FullLoadHelper *full_load)
@@ -2216,7 +2226,8 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
  * We don't bother with this widened value for SOFTMMU_CODE_ACCESS.
  */
 
-static uint64_t full_ldub_mmu(CPUArchState *env, target_ulong addr,
+static inline QEMU_ALWAYS_INLINE uint64_t
+full_ldub_mmu(CPUArchState *env, target_ulong addr,
                               TCGMemOpIdx oi, uintptr_t retaddr)
 {
     return load_helper(env, addr, oi, retaddr, MO_UB, false, full_ldub_mmu);
@@ -2228,7 +2239,8 @@ tcg_target_ulong helper_ret_ldub_mmu(CPUArchState *env, target_ulong addr,
     return full_ldub_mmu(env, addr, oi, retaddr);
 }
 
-static uint64_t full_le_lduw_mmu(CPUArchState *env, target_ulong addr,
+static inline QEMU_ALWAYS_INLINE uint64_t
+full_le_lduw_mmu(CPUArchState *env, target_ulong addr,
                                  TCGMemOpIdx oi, uintptr_t retaddr)
 {
     return load_helper(env, addr, oi, retaddr, MO_LEUW, false,
@@ -2241,7 +2253,8 @@ tcg_target_ulong helper_le_lduw_mmu(CPUArchState *env, target_ulong addr,
     return full_le_lduw_mmu(env, addr, oi, retaddr);
 }
 
-static uint64_t full_be_lduw_mmu(CPUArchState *env, target_ulong addr,
+static inline QEMU_ALWAYS_INLINE uint64_t
+full_be_lduw_mmu(CPUArchState *env, target_ulong addr,
                                  TCGMemOpIdx oi, uintptr_t retaddr)
 {
     return load_helper(env, addr, oi, retaddr, MO_BEUW, false,
@@ -2254,7 +2267,8 @@ tcg_target_ulong helper_be_lduw_mmu(CPUArchState *env, target_ulong addr,
     return full_be_lduw_mmu(env, addr, oi, retaddr);
 }
 
-static uint64_t full_le_ldul_mmu(CPUArchState *env, target_ulong addr,
+static inline QEMU_ALWAYS_INLINE uint64_t
+full_le_ldul_mmu(CPUArchState *env, target_ulong addr,
                                  TCGMemOpIdx oi, uintptr_t retaddr)
 {
     return load_helper(env, addr, oi, retaddr, MO_LEUL, false,
@@ -2267,7 +2281,8 @@ tcg_target_ulong helper_le_ldul_mmu(CPUArchState *env, target_ulong addr,
     return full_le_ldul_mmu(env, addr, oi, retaddr);
 }
 
-static uint64_t full_be_ldul_mmu(CPUArchState *env, target_ulong addr,
+static inline QEMU_ALWAYS_INLINE uint64_t
+full_be_ldul_mmu(CPUArchState *env, target_ulong addr,
                                  TCGMemOpIdx oi, uintptr_t retaddr)
 {
     return load_helper(env, addr, oi, retaddr, MO_BEUL, false,
@@ -2334,9 +2349,9 @@ tcg_target_ulong helper_be_ldsl_mmu(CPUArchState *env, target_ulong addr,
  * Load helpers for cpu_ldst.h.
  */
 
-static inline uint64_t cpu_load_helper(CPUArchState *env, abi_ptr addr,
-                                       int mmu_idx, uintptr_t retaddr,
-                                       MemOp op, FullLoadHelper *full_load) // qq
+static inline QEMU_ALWAYS_INLINE uint64_t
+cpu_load_helper(CPUArchState *env, abi_ptr addr, int mmu_idx,
+                uintptr_t retaddr, MemOp op, FullLoadHelper *full_load)
 {
     TCGMemOpIdx oi;
     uint64_t ret;
@@ -2758,9 +2773,50 @@ bool x86_probe_read(CPUArchState *env, target_ulong addr, size_t size,
 }
 #endif
 
-static void store_helper_slow(CPUArchState *env, target_ulong addr,
-                              uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr,
-                              MemOp op, MemoryNotification state)
+/* A page with translated code on it takes every store through the slow
+ * path, for the code under a store to be dropped. Most such stores touch
+ * no code: data next to a routine, or a buffer that a decoder on the same
+ * page fills. Once the page has its bitmap of code such a store is done
+ * here. The tag of the page says the rest: the one slow flag stands for
+ * code alone when no storage is mapped twice and no snapshot is held, an
+ * observer or a page that refuses writes has a flag of its own, and
+ * memory that is not mapped has no entry.
+ *
+ * This is asked at the start of the slow path and not in the helpers in
+ * front of it. There it made a store with a memory hook, which never
+ * comes here, longer: by four instructions when it was inlined, and by a
+ * twentieth of its time on an E-core, in a build by Clang, when it was
+ * called. */
+static inline QEMU_ALWAYS_INLINE bool
+store_beside_code(CPUArchState *env, target_ulong addr, uint64_t val,
+                  TCGMemOpIdx oi, MemOp op)
+{
+    struct uc_struct *uc = env->uc;
+    const uintptr_t mmu_idx = get_mmuidx(oi);
+    const CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
+    const unsigned size = memop_size(op);
+    const unsigned a_bits = get_alignment_bits(get_memop(oi));
+
+    if (tlb_addr_write(entry) != ((addr & TARGET_PAGE_MASK) | TLB_NOTDIRTY) ||
+        (addr & ((1u << a_bits) - 1)) || uc->snapshot_level ||
+        uc->host_alias_pairs) {
+        return false;
+    }
+    const uintptr_t index = tlb_index(env, mmu_idx, addr);
+    const ram_addr_t ram_addr =
+        addr + env_tlb(env)->d[mmu_idx].iotlb[index].addr;
+    /* This says no for a store that leaves the page as well. */
+    if (!tb_page_write_misses_code(uc, ram_addr, size)) {
+        return false;
+    }
+    store_memop((void *)((uintptr_t)addr + entry->addend), val, op);
+    return true;
+}
+
+static QEMU_NOINLINE void
+store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
+                  TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
+                  MemoryNotification state)
 {
     struct uc_struct *uc = env->uc;
     HOOK_FOREACH_VAR_DECLARE;
@@ -3106,9 +3162,23 @@ store_done:
 }
 
 
-static inline void store_helper(CPUArchState *env, target_ulong addr,
-                                uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr,
-                                MemOp op)
+/* Where the helpers send a store they did not finish. The store beside
+ * code is asked about here, in a function small enough to need next to
+ * no frame, and every other store goes on to the rest. */
+static QEMU_NOINLINE void
+store_helper_slow(CPUArchState *env, target_ulong addr, uint64_t val,
+                  TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
+                  MemoryNotification state)
+{
+    if (store_beside_code(env, addr, val, oi, op)) {
+        return;
+    }
+    store_helper_rest(env, addr, val, oi, retaddr, op, state);
+}
+
+static inline QEMU_ALWAYS_INLINE void
+store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+             TCGMemOpIdx oi, uintptr_t retaddr, MemOp op)
 {
     MemoryNotification state = {0};
 #ifdef TARGET_X86_64
@@ -3169,7 +3239,7 @@ void helper_be_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
  * Store Helpers for cpu_ldst.h
  */
 
-static inline void
+static inline QEMU_ALWAYS_INLINE void
 cpu_store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                  int mmu_idx, uintptr_t retaddr, MemOp op, MemOp flags)
 {

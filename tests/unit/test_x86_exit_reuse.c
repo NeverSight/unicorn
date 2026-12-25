@@ -1,11 +1,14 @@
-/* Original exit block reuse regression, NeverD contributors, 2026-12-21.
+/* Original exit block reuse regression, NeverD contributors, 2026-12-21;
+ * runs that end in turn at different addresses, 2026-12-24.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
 /* A top-level run keeps the blocks translated for its exit, so that the
- * next run with the same exit need not translate them again. Every run
- * must still stop exactly at its own exit and run through any other. A
- * block hook, or an instruction hook, makes every run translate. */
+ * next run with the same exit need not translate them again, and a block
+ * with the halt of an exit in it outlives the runs that end elsewhere.
+ * Every run must still stop exactly at its own exit and run through any
+ * other. A block hook, or an instruction hook, makes every run translate,
+ * and sees one block for a run that is one, whatever ran before. */
 static const uint64_t Code = 0x1000, Other = 0x3000;
 /* inc eax at Code, Code + 2, Code + 4 and Code + 6 */
 static const uint8_t Incs[] = {0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0, 0xff, 0xc0};
@@ -141,9 +144,152 @@ static void NestedRunWithOtherExit(void)
     OK(uc_close(UC));
 }
 
+/* Two routines with an exit each, run in turn. Each run is one block to
+ * a block hook, whichever run came before it, and no run stops at the
+ * other's exit or misses its own. */
+static void ExitsAlternate(void)
+{
+    unsigned Blocks = 0;
+    uc_engine *UC = open_engine(false, &Blocks);
+    uint32_t Eax = 0;
+
+    OK(uc_mem_write(UC, Other, Incs, sizeof(Incs)));
+    for (unsigned I = 0; I < 40; I++) {
+        /* two, three and four incs at Code; one and four at Other */
+        static const uint8_t Ends[] = {4, 2, 6, 8, 8, 4};
+        const uint64_t Begin = I & 1 ? Other : Code;
+        const unsigned End = Ends[I % 6];
+
+        Eax += End / 2;
+        run(UC, Begin, Begin + End, Eax);
+        TEST_CHECK(Blocks == I + 1);
+        TEST_MSG("%u blocks after %u runs", Blocks, I + 1);
+    }
+    OK(uc_close(UC));
+}
+
+/* A block that another block jumps to, and that a run ends in. The jump
+ * stays linked when the next run ends further on: that run enters the
+ * block with the first run's end in it, and has to go on through it. The
+ * hook is called once for the block, not twice, and the block that jumps
+ * runs once: a linked jump does not write the instruction pointer, and a
+ * run that took it up again from there would count in EBX twice. */
+static void ExitInLinkedBlock(void)
+{
+    /* inc ebx; jmp to Code + 0x20, where the incs are */
+    static const uint8_t Jump[] = {0xff, 0xc3, 0xeb, 0x1c};
+    const uint64_t Target = Code + 0x20;
+    unsigned Blocks = 0;
+    uc_engine *UC = open_engine(false, &Blocks);
+    uint32_t Eax = 0, Ebx = 0;
+
+    OK(uc_mem_write(UC, Code, Jump, sizeof(Jump)));
+    OK(uc_mem_write(UC, Target, Incs, sizeof(Incs)));
+    for (unsigned I = 0; I < 12; I++) {
+        static const uint8_t Ends[] = {4, 4, 8, 4, 6, 8};
+        const unsigned End = Ends[I % 6];
+
+        Eax += End / 2;
+        run(UC, Code, Target + End, Eax);
+        OK(uc_reg_read(UC, UC_X86_REG_EBX, &Ebx));
+        TEST_CHECK(Blocks == 2 * (I + 1) && Ebx == I + 1);
+        TEST_MSG("%u blocks and ebx %u after %u runs", Blocks, Ebx, I + 1);
+    }
+    OK(uc_close(UC));
+}
+
+/* The same in real-mode code with a code segment that does not start at
+ * zero: the ends of the runs are linear addresses. */
+static void ExitsAlternateInRealMode(void)
+{
+    const uint16_t Cs = 0x0100;
+    const uint64_t Base = (uint64_t)Cs << 4;
+    unsigned Blocks = 0;
+    uc_engine *UC = NULL;
+    uc_hook Hook;
+    uint16_t Ax = 0, Expected = 0;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, &UC));
+    OK(uc_mem_map(UC, Base, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(UC, Base, Incs, sizeof(Incs)));
+    OK(uc_mem_write(UC, Base + 0x100, Incs, sizeof(Incs)));
+    OK(uc_reg_write(UC, UC_X86_REG_CS, &Cs));
+    OK(uc_hook_add(UC, &Hook, UC_HOOK_BLOCK, on_block, &Blocks, 1, 0));
+    for (unsigned I = 0; I < 24; I++) {
+        static const uint8_t Ends[] = {4, 2, 6, 8, 8, 4};
+        const uint64_t Begin = Base + (I & 1 ? 0x100 : 0);
+        const unsigned End = Ends[I % 6];
+
+        Expected += End / 2;
+        OK(uc_emu_start(UC, Begin, Begin + End, 0, 0));
+        OK(uc_reg_read(UC, UC_X86_REG_AX, &Ax));
+        TEST_CHECK(Ax == Expected && Blocks == I + 1);
+        TEST_MSG("run %u: ax %u for %u, %u blocks", I, Ax, Expected, Blocks);
+    }
+    OK(uc_close(UC));
+}
+
+/* Runs with a budget of instructions, which ends some of them before
+ * their exit, between runs without one. */
+static void ExitsAlternateWithBudgets(void)
+{
+    unsigned Blocks = 0;
+    uc_engine *UC = open_engine(false, &Blocks);
+    uint32_t Eax = 0, Got = 0;
+
+    for (unsigned I = 0; I < 24; I++) {
+        static const uint8_t Ends[] = {4, 8, 6, 8, 2, 4};
+        static const uint8_t Budgets[] = {0, 3, 0, 1, 5, 0, 2};
+        const unsigned End = Ends[I % 6], Budget = Budgets[I % 7];
+        const unsigned Runs = Budget && Budget < End / 2 ? Budget : End / 2;
+
+        Eax += Runs;
+        OK(uc_emu_start(UC, Code, Code + End, 0, Budget));
+        OK(uc_reg_read(UC, UC_X86_REG_EAX, &Got));
+        TEST_CHECK(Got == Eax);
+        TEST_MSG("run %u to %u with a budget of %u: eax %u for %u", I, End,
+                 Budget, Got, Eax);
+    }
+    OK(uc_close(UC));
+}
+
+/* Several exits at once, set by uc_ctl and changed between runs. */
+static void ExitsSetByCtl(void)
+{
+    unsigned Blocks = 0;
+    uc_engine *UC = open_engine(false, &Blocks);
+    uint32_t Eax = 0, Got = 0;
+    uint64_t Rip = 0;
+
+    OK(uc_ctl_exits_enable(UC));
+    for (unsigned I = 0; I < 18; I++) {
+        /* the first exit a run from Code meets, of one or two set */
+        static const uint8_t Sets[][2] = {{4, 4}, {6, 6}, {4, 6},
+                                          {8, 2}, {8, 8}, {6, 2}};
+        uint64_t Exits[2] = {Code + Sets[I % 6][0], Code + Sets[I % 6][1]};
+        const unsigned End = Sets[I % 6][0] < Sets[I % 6][1] ? Sets[I % 6][0]
+                                                             : Sets[I % 6][1];
+
+        OK(uc_ctl_set_exits(UC, Exits, 2));
+        Eax += End / 2;
+        OK(uc_emu_start(UC, Code, 0, 0, 0));
+        OK(uc_reg_read(UC, UC_X86_REG_EAX, &Got));
+        OK(uc_reg_read(UC, UC_X86_REG_RIP, &Rip));
+        TEST_CHECK(Got == Eax && Rip == Code + End);
+        TEST_MSG("run %u: eax %u for %u, rip %llx", I, Got, Eax,
+                 (unsigned long long)Rip);
+    }
+    OK(uc_close(UC));
+}
+
 TEST_LIST = {{"ExitsMoveWithBlockHook", ExitsMoveWithBlockHook},
              {"ExitsMoveWithInsnHook", ExitsMoveWithInsnHook},
              {"CacheRequestAtExit", CacheRequestAtExit},
              {"CodeChangesBetweenRuns", CodeChangesBetweenRuns},
              {"NestedRunWithOtherExit", NestedRunWithOtherExit},
+             {"ExitsAlternate", ExitsAlternate},
+             {"ExitInLinkedBlock", ExitInLinkedBlock},
+             {"ExitsAlternateInRealMode", ExitsAlternateInRealMode},
+             {"ExitsAlternateWithBudgets", ExitsAlternateWithBudgets},
+             {"ExitsSetByCtl", ExitsSetByCtl},
              {NULL, NULL}};

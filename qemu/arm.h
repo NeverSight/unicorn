@@ -1280,6 +1280,7 @@
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_arm
 #define tb_invalidate_phys_range tb_invalidate_phys_range_arm
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_arm
+#define tb_page_write_misses_code tb_page_write_misses_code_arm
 #define tb_check_watchpoint tb_check_watchpoint_arm
 #define cpu_io_recompile cpu_io_recompile_arm
 #define tb_flush_jmp_cache tb_flush_jmp_cache_arm

@@ -861,11 +861,44 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     }
     CCOp cc = latch->op == SC_DEC ? (w ? CC_OP_DECQ : CC_OP_DECL)
                                   : (w ? CC_OP_SUBQ : CC_OP_SUBL);
-    tcg_out_st(s, TCG_TYPE_I64, cc_src, TCG_AREG0,
-               offsetof(CPUX86State, cc_src));
-    tcg_out_st(s, TCG_TYPE_I64, cc_dst, TCG_AREG0,
-               offsetof(CPUX86State, cc_dst));
-    tcg_out_sti(s, TCG_TYPE_I32, cc, TCG_AREG0, offsetof(CPUX86State, cc_op));
+    bool flags = true;
+    if (loop.flagless) {
+        /* The LOOP instruction wrote no flag: they are those of the body's
+         * last operation that writes any, or the ones the loop was entered
+         * with, which then stay as they are. */
+        flags = loop.flags_from >= 0;
+        if (flags) {
+            const X86ScalarInsn *from = &loop.ops[loop.flags_from];
+            cc_dst = regs[from->dst];
+            switch (from->op) {
+            case SC_INC:
+                /* with the saved carry, which is where cc_src comes from */
+                cc = from->wide ? CC_OP_INCQ : CC_OP_INCL;
+                break;
+            case SC_DEC:
+                cc = from->wide ? CC_OP_DECQ : CC_OP_DECL;
+                break;
+            case SC_ADD:
+            case SC_SUB:
+                cc = from->op == SC_ADD
+                         ? (from->wide ? CC_OP_ADDQ : CC_OP_ADDL)
+                         : (from->wide ? CC_OP_SUBQ : CC_OP_SUBL);
+                tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RDX, from->value);
+                break;
+            default:
+                cc = from->wide ? CC_OP_LOGICQ : CC_OP_LOGICL;
+                break;
+            }
+        }
+    }
+    if (flags) {
+        tcg_out_st(s, TCG_TYPE_I64, cc_src, TCG_AREG0,
+                   offsetof(CPUX86State, cc_src));
+        tcg_out_st(s, TCG_TYPE_I64, cc_dst, TCG_AREG0,
+                   offsetof(CPUX86State, cc_dst));
+        tcg_out_sti(s, TCG_TYPE_I32, cc, TCG_AREG0,
+                    offsetof(CPUX86State, cc_op));
+    }
     tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_RAX, tb->pc);
     tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_AREG0,
                offsetof(CPUX86State, eip));
