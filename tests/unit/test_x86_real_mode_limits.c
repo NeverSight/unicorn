@@ -1,4 +1,5 @@
-/* Original real-mode limit regression, NeverD contributors, 2026-12-22.
+/* Original real-mode limit regression, NeverD contributors, 2026-12-22;
+ * the loop instructions, 2026-12-24.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 #include <string.h>
@@ -179,8 +180,93 @@ static void test_real_mode_data_limits(void)
     TEST_CHECK(out.ip == 0);
 }
 
+/* LOOP, LOOPZ, LOOPNZ and JECXZ with a 32-bit operand size, at the end of
+ * the segment or at its start, so that the target lies past 64 KiB. As
+ * both core types of an Intel Core i9-13900H run them: a branch that is
+ * taken raises #GP(0) at the instruction with the count as it was, and
+ * one that is not taken decrements the count and goes on. With a 16-bit
+ * operand size the target wraps and nothing faults. */
+static void test_real_mode_loop_limits(void)
+{
+    enum { ZF = 0x40 };
+    static const struct {
+        uint8_t bytes[4];
+        uint8_t size;
+        uint16_t at;    /* where the instruction lies */
+        uint32_t count; /* ECX going in */
+        uint32_t flags;
+        bool faults;
+        uint32_t left;  /* ECX coming out */
+        uint16_t ip;    /* where it goes when it does not fault */
+    } cases[] = {
+        /* loop +0x10 at 0xfff0, taken, and with a count that runs out */
+        {{0x66, 0xe2, 0x10}, 3, 0xfff0, 5, 0, true, 5, 0},
+        {{0x66, 0xe2, 0x10}, 3, 0xfff0, 1, 0, false, 0, 0xfff3},
+        /* the count is CX: its upper half does not keep the loop going */
+        {{0x66, 0xe2, 0x10}, 3, 0xfff0, 0x70001, 0, false, 0x70000, 0xfff3},
+        /* loopz and loopnz, taken and not */
+        {{0x66, 0xe1, 0x10}, 3, 0xfff0, 5, ZF, true, 5, 0},
+        {{0x66, 0xe1, 0x10}, 3, 0xfff0, 5, 0, false, 4, 0xfff3},
+        {{0x66, 0xe1, 0x10}, 3, 0xfff0, 1, ZF, false, 0, 0xfff3},
+        {{0x66, 0xe0, 0x10}, 3, 0xfff0, 5, 0, true, 5, 0},
+        {{0x66, 0xe0, 0x10}, 3, 0xfff0, 5, ZF, false, 4, 0xfff3},
+        {{0x66, 0xe0, 0x10}, 3, 0xfff0, 1, 0, false, 0, 0xfff3},
+        /* jecxz */
+        {{0x66, 0xe3, 0x10}, 3, 0xfff0, 0, 0, true, 0, 0},
+        {{0x66, 0xe3, 0x10}, 3, 0xfff0, 5, 0, false, 5, 0xfff3},
+        /* with a 32-bit address size the count is ECX */
+        {{0x67, 0x66, 0xe2, 0x10}, 4, 0xfff0, 0x10001, 0, true, 0x10001, 0},
+        {{0x67, 0x66, 0xe2, 0x10}, 4, 0xfff0, 1, 0, false, 0, 0xfff4},
+        {{0x67, 0x66, 0xe3, 0x10}, 4, 0xfff0, 0x10000, 0, false, 0x10000,
+         0xfff4},
+        /* backwards from the start of the segment, to 0xfffffff3 */
+        {{0x66, 0xe2, 0xf0}, 3, 0, 5, 0, true, 5, 0},
+        /* a 16-bit operand size wraps: 0xfff2 + 0x10 is 2 */
+        {{0xe2, 0x10}, 2, 0xfff0, 5, 0, false, 4, 2},
+    };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uint16_t cs = CS_SELECTOR, ds = DS_SELECTOR;
+        const uint64_t at = CODE + cases[i].at;
+        uint32_t ecx = cases[i].count, flags = 2 | cases[i].flags;
+        interrupts seen = {0, 0};
+        uint16_t ip = 0;
+        uc_engine *uc = NULL;
+        uc_hook hook;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, CODE, 0x11000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, at, cases[i].bytes, cases[i].size));
+        OK(uc_reg_write(uc, UC_X86_REG_CS, &cs));
+        OK(uc_reg_write(uc, UC_X86_REG_DS, &ds));
+        OK(uc_reg_write(uc, UC_X86_REG_SS, &ds));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, &seen, 1, 0));
+        /* the run ends where the instruction goes when nothing faults,
+         * and behind an instruction that is to fault */
+        OK(uc_emu_start(uc, at,
+                        cases[i].faults ? at + cases[i].size
+                                        : CODE + cases[i].ip,
+                        0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
+        OK(uc_reg_read(uc, UC_X86_REG_IP, &ip));
+        if (cases[i].faults) {
+            TEST_CHECK(seen.count == 1 && seen.vector == 13 &&
+                       ip == cases[i].at && ecx == cases[i].left);
+        } else {
+            TEST_CHECK(seen.count == 0 && ip == cases[i].ip &&
+                       ecx == cases[i].left);
+        }
+        TEST_MSG("case %u: %d interrupts, vector %u, ip %04x, ecx %x", i,
+                 seen.count, seen.vector, ip, ecx);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_real_mode_branch_limits", test_real_mode_branch_limits},
              {"test_real_mode_branch_within_limit",
               test_real_mode_branch_within_limit},
              {"test_real_mode_data_limits", test_real_mode_data_limits},
+             {"test_real_mode_loop_limits", test_real_mode_loop_limits},
              {NULL, NULL}};

@@ -16,7 +16,8 @@
  * non-canonical target has its stack fault first. Outside 64-bit code an
  * access is checked against the limit and type of its segment. A single
  * step traps after an instruction that changes the x87 exception masks.
- * LOOPZ and LOOPNZ keep the flags when the count runs out.
+ * LOOPZ and LOOPNZ keep the flags when the count runs out. LOOP, LOOPZ,
+ * LOOPNZ and JECXZ check a target past 64 KiB against the CS limit.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -22337,6 +22338,36 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
              * that branch: stored behind it, as the test of ZF does for
              * itself, it is missing on the way the count takes. */
             gen_update_cc_op(s);
+            if (real_limits(s) && tval > 0xffff) {
+                /* A target past 64 KiB may lie beyond the CS limit, which
+                 * is #GP with the count as it was. Whether the branch is
+                 * taken is worked out before the count is written. */
+                if (b == 3) {
+                    gen_op_jnz_ecx(s, s->aflag, l3);
+                } else {
+                    tcg_gen_mov_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_regs[R_ECX]);
+                    gen_extu(tcg_ctx, s->aflag, s->tmp0);
+                    tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_EQ, s->tmp0, 1, l3);
+                    if (b < 2) {
+                        /* LOOPNZ stays for ZF set, LOOPZ for ZF clear. */
+                        gen_jcc1_noeob(s, (JCC_Z << 1) | b, l3);
+                    }
+                }
+                gen_jmp_im(s, tval);
+                gen_helper_check_branch_limit(tcg_ctx, tcg_ctx->cpu_env);
+                if (b != 3) {
+                    gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
+                }
+                tcg_gen_br(tcg_ctx, l2);
+                gen_set_label(tcg_ctx, l3);
+                if (b != 3) {
+                    gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
+                }
+                gen_jmp_im(s, next_eip);
+                gen_set_label(tcg_ctx, l2);
+                gen_eob(s);
+                break;
+            }
             switch(b) {
             case 0: /* loopnz */
             case 1: /* loopz */
