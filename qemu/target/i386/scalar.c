@@ -27,6 +27,7 @@ static int decode_scalar(const uint8_t *code, unsigned available, bool code64,
 {
     unsigned n = 0, rex = 0, bytes = 0;
     unsigned op, modrm, ext, rm, reg;
+    bool binary = false;
 
     if (!available) {
         return -1;
@@ -46,43 +47,89 @@ static int decode_scalar(const uint8_t *code, unsigned available, bool code64,
         op = 0x100 | code[n++];
     }
     *insn = (X86ScalarInsn){ .wide = (rex & 8) != 0 };
-    if ((op & ~7u) == 0xb8) {
+    /* One dispatch on the opcode: the forms without a ModR/M byte are
+     * decoded in their case, and the admitted ones with it go on below.
+     * Every other opcode is left to TCG. */
+    switch (op) {
+    case 0xb8: case 0xb9: case 0xba: case 0xbb:
+    case 0xbc: case 0xbd: case 0xbe: case 0xbf:
         insn->op = SC_MOV;
         insn->dst = (op & 7) | ((rex & 1) << 3);
         bytes = insn->wide ? 8 : 4;
-    } else if ((op & ~7u) == 0x1c8) {
+        goto operand;
+    case 0x1c8: case 0x1c9: case 0x1ca: case 0x1cb:
+    case 0x1cc: case 0x1cd: case 0x1ce: case 0x1cf:
         insn->op = SC_BSWAP;
         insn->dst = (op & 7) | ((rex & 1) << 3);
-    } else if (!code64 && (op & ~15u) == 0x40) {
+        goto operand;
+    case 0x40: case 0x41: case 0x42: case 0x43:
+    case 0x44: case 0x45: case 0x46: case 0x47:
+    case 0x48: case 0x49: case 0x4a: case 0x4b:
+    case 0x4c: case 0x4d: case 0x4e: case 0x4f:
+        /* A second REX prefix in 64-bit code. */
+        if (code64) {
+            return 0;
+        }
         insn->op = op & 8 ? SC_DEC : SC_INC;
         insn->dst = op & 7;
-    } else if (op == 0xa8) {
+        goto operand;
+    case 0xa8:
         insn->op = SC_TEST_BYTE;
         insn->wide = false;
         insn->dst = R_EAX;
         bytes = 1;
-    } else if ((op & ~X86_CONDITION_MASK) == 0x70 ||
-               (op & ~X86_CONDITION_MASK) == 0x180) {
+        goto operand;
+    case 0x70: case 0x71: case 0x72: case 0x73:
+    case 0x74: case 0x75: case 0x76: case 0x77:
+    case 0x78: case 0x79: case 0x7a: case 0x7b:
+    case 0x7c: case 0x7d: case 0x7e: case 0x7f:
         insn->op = SC_JCC;
         insn->condition = op & X86_CONDITION_MASK;
-        bytes = op < 0x100 ? 1 : 4;
-    } else if (op == 0xeb || op == 0xe9) {
+        bytes = 1;
+        goto operand;
+    case 0x180: case 0x181: case 0x182: case 0x183:
+    case 0x184: case 0x185: case 0x186: case 0x187:
+    case 0x188: case 0x189: case 0x18a: case 0x18b:
+    case 0x18c: case 0x18d: case 0x18e: case 0x18f:
+        insn->op = SC_JCC;
+        insn->condition = op & X86_CONDITION_MASK;
+        bytes = 4;
+        goto operand;
+    case 0xeb:
         insn->op = SC_JMP;
-        bytes = op == 0xe9 ? 4 : 1;
-    } else if ((op < 0x40 && (op & 7) == 5) || op == 0xa9) {
-        insn->op = op == 0xa9 ? SC_TEST : group1[op >> 3];
+        bytes = 1;
+        goto operand;
+    case 0xe9:
+        insn->op = SC_JMP;
+        bytes = 4;
+        goto operand;
+    case 0x05: case 0x0d: case 0x15: case 0x1d:
+    case 0x25: case 0x2d: case 0x35: case 0x3d:
+        insn->op = group1[op >> 3];
         insn->dst = R_EAX;
         bytes = 4;
-    } else {
-        /* Only request a ModR/M byte for an admitted opcode. */
-        bool binary = op < 0x40 && (op & 5) == 1;
-        if (!(binary || op == 0x69 || op == 0x6b || op == 0x81 ||
-              op == 0x83 || op == 0x85 || op == 0x89 || op == 0x8b ||
-              op == 0x8d || op == 0xc1 || op == 0xc7 || op == 0xd1 ||
-              op == 0xf6 || op == 0xf7 || op == 0xff || op == 0x1af ||
-              op == 0x1b6 || op == 0x1b7)) {
-            return 0;
-        }
+        goto operand;
+    case 0xa9:
+        insn->op = SC_TEST;
+        insn->dst = R_EAX;
+        bytes = 4;
+        goto operand;
+    /* The opcodes with a ModR/M byte: the binary operations in both
+     * directions, and the others below. */
+    case 0x01: case 0x03: case 0x09: case 0x0b:
+    case 0x11: case 0x13: case 0x19: case 0x1b:
+    case 0x21: case 0x23: case 0x29: case 0x2b:
+    case 0x31: case 0x33: case 0x39: case 0x3b:
+        binary = true;
+        break;
+    case 0x69: case 0x6b: case 0x81: case 0x83: case 0x85: case 0x89:
+    case 0x8b: case 0x8d: case 0xc1: case 0xc7: case 0xd1: case 0xf6:
+    case 0xf7: case 0xff: case 0x1af: case 0x1b6: case 0x1b7:
+        break;
+    default:
+        return 0;
+    }
+    {
         if (n == available) {
             return -1;
         }
@@ -146,48 +193,77 @@ static int decode_scalar(const uint8_t *code, unsigned available, bool code64,
                 }
                 return end + (op == 0x83);
             }
-        } else if (op == 0x69 || op == 0x6b || op == 0x1af) {
-            insn->op = SC_IMUL;
-            insn->dst = reg;
-            insn->src = rm;
-            bytes = op == 0x69 ? 4 : op == 0x6b ? 1 : 0;
-        } else if (op == 0x81 || op == 0x83) {
-            insn->op = group1[ext];
-            if (loop && (ext == 2 || ext == 3)) {
-                insn->op = ext == 2 ? SC_ADC : SC_SBB;
-            }
-            bytes = op == 0x83 ? 1 : 4;
-        } else if (op == 0xc7 && !ext) {
-            insn->op = SC_MOV;
-            bytes = 4;
-        } else if (op == 0xff && ext <= 1) {
-            insn->op = ext ? SC_DEC : SC_INC;
-        } else if (op == 0xc1 || op == 0xd1) {
-            static const X86ScalarOp shifts[] = {
-                SC_ROL, SC_ROR, SC_INVALID, SC_INVALID,
-                SC_SHL, SC_SHR, SC_INVALID, SC_SAR,
-            };
-            insn->op = shifts[ext];
-            insn->value = 1;
-            bytes = op == 0xc1;
-        } else if (op == 0xf7 && !ext) {
-            insn->op = SC_TEST;
-            bytes = 4;
-        } else if (op == 0xf6 && !ext && (rex || rm < 4)) {
-            /* Leave AH..BH to TCG. REX selects the low byte instead. */
-            insn->op = SC_TEST_BYTE;
-            insn->wide = false;
-            bytes = 1;
-        } else if (op == 0x85) {
-            insn->op = SC_TEST;
         } else if (binary || op == 0x89 || op == 0x8b) {
+            /* The commonest register forms first. */
             insn->op = op >= 0x80 ? SC_MOV : group1[op >> 3];
             if (op & 2) {
                 insn->dst = reg;
                 insn->src = rm;
             }
+        } else {
+            switch (op) {
+            case 0x83:
+            case 0x81:
+                insn->op = group1[ext];
+                if (loop && (ext == 2 || ext == 3)) {
+                    insn->op = ext == 2 ? SC_ADC : SC_SBB;
+                }
+                bytes = op == 0x83 ? 1 : 4;
+                break;
+            case 0x85:
+                insn->op = SC_TEST;
+                break;
+            case 0xc1:
+            case 0xd1: {
+                static const X86ScalarOp shifts[] = {
+                    SC_ROL, SC_ROR, SC_INVALID, SC_INVALID,
+                    SC_SHL, SC_SHR, SC_INVALID, SC_SAR,
+                };
+                insn->op = shifts[ext];
+                insn->value = 1;
+                bytes = op == 0xc1;
+                break;
+            }
+            case 0xff:
+                if (ext <= 1) {
+                    insn->op = ext ? SC_DEC : SC_INC;
+                }
+                break;
+            case 0xc7:
+                if (!ext) {
+                    insn->op = SC_MOV;
+                    bytes = 4;
+                }
+                break;
+            case 0x69:
+            case 0x6b:
+            case 0x1af:
+                insn->op = SC_IMUL;
+                insn->dst = reg;
+                insn->src = rm;
+                bytes = op == 0x69 ? 4 : op == 0x6b ? 1 : 0;
+                break;
+            case 0xf7:
+                if (!ext) {
+                    insn->op = SC_TEST;
+                    bytes = 4;
+                }
+                break;
+            case 0xf6:
+                /* Leave AH..BH to TCG. REX selects the low byte instead. */
+                if (!ext && (rex || rm < 4)) {
+                    insn->op = SC_TEST_BYTE;
+                    insn->wide = false;
+                    bytes = 1;
+                }
+                break;
+            default:
+                /* 0x8d, 0x1b6 and 0x1b7 have no register form here. */
+                break;
+            }
         }
     }
+operand:
     if (insn->op == SC_INVALID) {
         return 0;
     }
@@ -207,10 +283,135 @@ static int decode_scalar(const uint8_t *code, unsigned available, bool code64,
     return n + bytes;
 }
 
+/* The commonest forms, decoded in a function small enough to keep its
+ * state in a few registers: MOV, LEA and the binary operations between
+ * registers or with a memory operand of a base and a displacement, TEST
+ * and CMP of registers, the arithmetic of a register and a constant, MOV
+ * of a constant, and Jcc. Returns the length of the instruction, or zero
+ * for any other form and for one that the bytes at hand may not hold,
+ * which decode_scalar then takes. Where both decode an instruction they
+ * decode it alike. */
+static inline int decode_common(const uint8_t *code, unsigned available,
+                                bool code64, X86ScalarInsn *insn)
+{
+    unsigned n = 0, rex = 0, op, modrm, rm, reg;
+
+    /* The longest form here is REX, opcode, ModR/M and four more bytes. */
+    if (available < 8) {
+        return 0;
+    }
+    op = code[n++];
+    if (code64 && (op & 0xf0) == 0x40) {
+        rex = op;
+        op = code[n++];
+    }
+    *insn = (X86ScalarInsn){ .wide = (rex & 8) != 0 };
+    switch (op) {
+    case 0x70: case 0x71: case 0x72: case 0x73:
+    case 0x74: case 0x75: case 0x76: case 0x77:
+    case 0x78: case 0x79: case 0x7a: case 0x7b:
+    case 0x7c: case 0x7d: case 0x7e: case 0x7f:
+        insn->op = SC_JCC;
+        insn->condition = op & X86_CONDITION_MASK;
+        insn->immediate = true;
+        insn->value = (int8_t)code[n];
+        return n + 1;
+    case 0x0f:
+        op = code[n++];
+        if ((op & 0xf0) != 0x80) {
+            return 0;
+        }
+        insn->op = SC_JCC;
+        insn->condition = op & X86_CONDITION_MASK;
+        insn->immediate = true;
+        insn->value = (int32_t)ldl_le_p(code + n);
+        return n + 4;
+    case 0xb8: case 0xb9: case 0xba: case 0xbb:
+    case 0xbc: case 0xbd: case 0xbe: case 0xbf:
+        if (insn->wide) {
+            return 0;
+        }
+        insn->op = SC_MOV;
+        insn->dst = (op & 7) | ((rex & 1) << 3);
+        insn->immediate = true;
+        insn->value = (int32_t)ldl_le_p(code + n);
+        return n + 4;
+    case 0x01: case 0x03: case 0x09: case 0x0b:
+    case 0x21: case 0x23: case 0x29: case 0x2b:
+    case 0x31: case 0x33: case 0x39: case 0x3b:
+    case 0x81: case 0x83: case 0x85: case 0x89: case 0x8b: case 0x8d:
+        break;
+    default:
+        return 0;
+    }
+    modrm = code[n++];
+    rm = (modrm & 7) | ((rex & 1) << 3);
+    reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+    if (modrm >= 0xc0) {
+        if (op == 0x81 || op == 0x83) {
+            insn->op = group1[(modrm >> 3) & 7];
+            if (insn->op == SC_INVALID) {
+                return 0;
+            }
+            insn->dst = rm;
+            insn->src = reg;
+            insn->immediate = true;
+            if (op == 0x83) {
+                insn->value = (int8_t)code[n];
+                return n + 1;
+            }
+            insn->value = (int32_t)ldl_le_p(code + n);
+            return n + 4;
+        }
+        if (op == 0x8d) {
+            return 0;
+        }
+        insn->op = op == 0x85 ? SC_TEST : op >= 0x80 ? SC_MOV :
+                   group1[op >> 3];
+        if (op & 2) {
+            insn->dst = reg;
+            insn->src = rm;
+        } else {
+            insn->dst = rm;
+            insn->src = reg;
+        }
+        return n;
+    }
+    /* A memory operand: a base and a displacement, and no index. */
+    if ((modrm & 7) == 4 || (modrm < 0x40 && (modrm & 7) == 5) ||
+        op == 0x81 || op == 0x83 || op == 0x85) {
+        return 0;
+    }
+    if (op < 0x40) {
+        if (group1[op >> 3] == SC_CMP) {
+            return 0;
+        }
+        insn->op = op & 2 ? SC_ALU_LOAD : SC_ALU_STORE;
+        insn->arithmetic = group1[op >> 3];
+    } else {
+        insn->op = op == 0x89 ? SC_STORE : op == 0x8d ? SC_LEA : SC_LOAD;
+    }
+    insn->dst = reg;
+    insn->src = rm;
+    if (modrm >= 0x80) {
+        insn->immediate = true;
+        insn->value = (int32_t)ldl_le_p(code + n);
+        return n + 4;
+    }
+    if (modrm >= 0x40) {
+        insn->immediate = true;
+        insn->value = (int8_t)code[n];
+        return n + 1;
+    }
+    return n;
+}
+
 int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
                       X86ScalarInsn *insn)
 {
-    return decode_scalar(code, available, code64, insn, false);
+    int size = decode_common(code, available, code64, insn);
+
+    return size ? size : decode_scalar(code, available, code64, insn, false);
 }
 
 /* Peek without promoting a victim. This keeps a code page and a data page
