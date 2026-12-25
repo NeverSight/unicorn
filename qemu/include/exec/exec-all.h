@@ -4,7 +4,7 @@
  *  Copyright (c) 2003 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: identify counted and exit-dependent TBs.
  * Modified by NeverD contributors, 2026-12-24: the bytes of a page that hold
- * no translated code.
+ * no translated code; x86 blocks that check the run's end they hold.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -319,6 +319,14 @@ struct TranslationBlock {
 #define CF_UC_COUNT_HOOK 0x00200000 /* Charge via an instruction callback */
 /* Translation property only, not part of the cache key. */
 #define CF_UC_EXIT     0x00400000 /* Contains a synthetic x86 exit */
+/* On a 64-bit host an x86 block with the halt of a run in it asks at each
+ * entry whether its address still ends the run, and so outlives the runs
+ * that end elsewhere (helper_x86_check_baked_exit). The question is one
+ * 64-bit constant that the translator fills in. On other hosts such a
+ * block is dropped when the end of the run changes, as on other targets. */
+#if defined(TARGET_I386) && HOST_LONG_BITS == 64
+#define UC_X86_BAKED_EXIT_CHECK 1
+#endif
 #define CF_CLUSTER_MASK 0xff000000 /* Top 8 bits are cluster ID */
 #define CF_CLUSTER_SHIFT 24
 /* cflags' mask for hashing/comparison */

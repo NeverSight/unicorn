@@ -4,7 +4,8 @@
  * Copyright (c) 2008 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
  * Modified by NeverD contributors, 2026-12-24: a callback's new PC in a delay
- * slot or an IT block; the exits out of line.
+ * slot or an IT block; the exits out of line; the question an x86 block with
+ * a run's end in it asks at each entry.
  * Modified by NeverD contributors, 2026-10-04: bounded successor lookup.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -257,6 +258,29 @@ void HELPER(x86_check_entry)(void *p, target_ulong pc)
 void HELPER(x86_check_stop)(CPUArchState *env)
 {
     check_run_exit(env->uc, 0, false, false, GETPC());
+}
+
+/* A block that reaches the address its run ends at has the halt of that
+ * run in it. It stays in the cache when another run ends elsewhere, and
+ * is asked here, before anything of it runs and before its hook is told
+ * of it, whether its address still ends the run. If it does not, the
+ * block is dropped and translated anew as one that goes on. */
+void HELPER(x86_check_baked_exit)(void *p, target_ulong exit)
+{
+    uc_engine *uc = p;
+
+    if (unlikely(!uc_addr_is_exit(uc, exit))) {
+        TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, GETPC());
+        CPUX86State *env = uc->cpu->env_ptr;
+
+        /* A linked jump does not write the instruction pointer on its
+         * way here: without it the dispatch would run the block that
+         * jumped a second time. */
+        tcg_debug_assert(tb);
+        env->eip = tb->pc - tb->cs_base;
+        tb_phys_invalidate(uc->tcg_ctx, tb, -1);
+        cpu_loop_exit_noexc(uc->cpu);
+    }
 }
 
 /* These hooks supply a completed instruction, not a before-instruction

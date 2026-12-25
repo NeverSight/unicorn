@@ -8,7 +8,8 @@
  *  invalidation between runs leaves nothing in the guest; a block request
  *  clears the jump cache it finds raw; the bytes of a page that hold no
  *  translated code, for x86 loops; a write to a page with code keeps the
- *  descriptor it found.
+ *  descriptor it found; an x86 block with the halt of a run in it
+ *  outlives other runs.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1481,14 +1482,20 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
 
         tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
         cpu_tb_jmp_cache_set(cpu, hash, tb);
-
-        if (tb == NULL) {
-            mmap_lock();
-            tb = tb_gen_code(cpu, pc, cs_base, flags, cflags, true);
-            mmap_unlock();
-            /* We add the TB in the virtual pc hash table for the fast lookup */
-            cpu_tb_jmp_cache_set(cpu, hash, tb);
-        }
+    }
+#ifdef UC_X86_BAKED_EXIT_CHECK
+    if (tb && (tb_cflags(tb) & CF_UC_EXIT)) {
+        /* It has the halt of some run in it, and no run is under way. */
+        tb_phys_invalidate(uc->tcg_ctx, tb, -1);
+        tb = NULL;
+    }
+#endif
+    if (tb == NULL) {
+        mmap_lock();
+        tb = tb_gen_code(cpu, pc, cs_base, flags, cflags, true);
+        mmap_unlock();
+        /* We add the TB in the virtual pc hash table for the fast lookup */
+        cpu_tb_jmp_cache_set(cpu, hash, tb);
     }
 
     // If we still couldn't generate a TB, it must be out of memory.
@@ -2341,13 +2348,22 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
     PAGE_FOR_EACH_TB(p, tb, n) {
         assert_page_locked(p);
 #ifdef TARGET_I386
-        /* Invalidation at exit_pc - 1 is conservative. A terminating branch
-         * ending exactly there has no embedded halt and remains valid. Never
-         * apply this exception to code writes or explicit cache removal. */
+        /* Invalidation at exit_pc - 1 is conservative. A block that ends
+         * exactly there remains valid: a terminating branch has no halt in
+         * it, and a block with the halt of this address asks at each entry
+         * whether the address still ends the run. Never apply this
+         * exception to code writes or explicit cache removal. */
+#ifdef UC_X86_BAKED_EXIT_CHECK
+        if (exit_pc && tb->pc + tb_code_span(tb) == exit_pc &&
+            (tb->size || (tb_cflags(tb) & CF_UC_EXIT))) {
+            continue;
+        }
+#else
         if (exit_pc && tb->size && tb->pc + tb_code_span(tb) == exit_pc &&
             !(tb_cflags(tb) & CF_UC_EXIT)) {
             continue;
         }
+#endif
 #endif
         /* NOTE: this is subtle as a TB may span two physical pages */
         if (n == 0) {

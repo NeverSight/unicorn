@@ -2,6 +2,8 @@
  * Generic intermediate code generation.
  * Modified by NeverD contributors, 2026-12-22: trace invalidation at mutation,
  * block instruction counts and the state a faulting translation leaves.
+ * Modified by NeverD contributors, 2026-12-24: an x86 block with a run's end
+ * in it asks at each entry whether its address still ends the run.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -80,6 +82,9 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     TCGOp *prev_icount_op = NULL;
     bool block_hook = false;
     bool icount_hook = false;
+#ifdef UC_X86_BAKED_EXIT_CHECK
+    TCGOp *baked_prev, *baked_last;
+#endif
 
     /* Initialize DisasContext */
     db->tb = tb;
@@ -100,6 +105,21 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
 
     /* Reset the temp count so that we can identify leaks */
     tcg_clear_temp_count();
+
+#ifdef UC_X86_BAKED_EXIT_CHECK
+    /* In front of everything else: the question a block with a run's end
+     * in it asks at each entry. Where the block turns out to have none,
+     * the three operations are taken out again below. */
+    baked_prev = tcg_last_op(tcg_ctx);
+    {
+        TCGv_ptr puc = tcg_const_ptr(tcg_ctx, uc);
+        TCGv exit = tcg_const_tl(tcg_ctx, 0);
+        gen_helper_x86_check_baked_exit(tcg_ctx, puc, exit);
+        tcg_temp_free(tcg_ctx, exit);
+        tcg_temp_free_ptr(tcg_ctx, puc);
+    }
+    baked_last = tcg_last_op(tcg_ctx);
+#endif
 
     /* Unicorn: early check to see if the address of this block is
      * the "run until" address. */
@@ -224,4 +244,30 @@ _end_loop:
     if (unlikely(icount_hook)) {
         patch_block_icount(tcg_ctx, prev_icount_op, db->tb);
     }
+#ifdef UC_X86_BAKED_EXIT_CHECK
+    {
+        /* the constants of the call, then the call */
+        TCGOp *first = baked_prev ? QTAILQ_NEXT(baked_prev, link)
+                                  : QTAILQ_FIRST(&tcg_ctx->ops);
+
+        if (tb_cflags(db->tb) & CF_UC_EXIT) {
+            /* The halt is the last thing in the block. */
+            TCGOp *exit = QTAILQ_NEXT(first, link);
+
+            tcg_debug_assert(exit->opc == INDEX_op_movi_i64 &&
+                             QTAILQ_NEXT(exit, link) == baked_last);
+            exit->args[1] = db->pc_next;
+        } else {
+            TCGOp *op, *next;
+
+            for (op = first;; op = next) {
+                next = QTAILQ_NEXT(op, link);
+                tcg_op_remove(tcg_ctx, op);
+                if (op == baked_last) {
+                    break;
+                }
+            }
+        }
+    }
+#endif
 }

@@ -96,6 +96,7 @@ enum workload {
     count_shift,
     select_loop,
     byte_update,
+    switch_traced,
     workload_count
 };
 
@@ -117,7 +118,7 @@ static const char *const names[] = {
     "pointer-chain", "limit-program", "limit-memory", "string-scan",
     "string-compare", "create-step", "create-observed", "x87-arith",
     "sse-arith", "x87-transcendental", "extend", "count-shift", "select",
-    "byte-update"};
+    "byte-update", "switch-traced"};
 
 static bool absolute_links(enum workload w)
 {
@@ -754,7 +755,8 @@ static void run(uc_mode mode, enum workload workload)
                             workload == counted_array ? array_update :
                             workload == counted_calls ? calls :
                             workload == limit_program ? short_program :
-                            workload == limit_memory ? short_memory : workload;
+                            workload == limit_memory ? short_memory :
+                            workload == switch_traced ? short_switch : workload;
     const bool budget = w == counted || w == counted_block ||
                         w == counted_probes || w == counted_observed ||
                         workload == counted_memory || workload == counted_array ||
@@ -779,7 +781,8 @@ static void run(uc_mode mode, enum workload workload)
     const bool step = w == single_step || w == step_memory || w == step_alu ||
                       w == step_block || w == step_observed;
     const bool trace_block = w == block_traced || w == step_block ||
-                             w == counted_block || w == counted_probes;
+                             w == counted_block || w == counted_probes ||
+                             workload == switch_traced;
     const bool long_mode = mode == UC_MODE_64;
     const bool repeated = repeated_start(w);
     const unsigned loops = repeated ? short_runs
