@@ -12,7 +12,8 @@
  *  with the state of its instruction.
  *  Modified by NeverD contributors, 2026-12-25: what is inlined into the
  *  helpers of loads and stores is stated. A store beside the code of its
- *  page does not go through the slow path.
+ *  page does not go through the slow path. A C helper reaches plain RAM
+ *  directly.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2349,18 +2350,46 @@ tcg_target_ulong helper_be_ldsl_mmu(CPUArchState *env, target_ulong addr,
  * Load helpers for cpu_ldst.h.
  */
 
+/* The access of a C helper to plain RAM, made as translated code makes
+ * its own: the tag of the page in the TLB has no flag, so the page is
+ * mapped, may be accessed this way, and has no hook or watchpoint on it,
+ * and for a store it holds no translated code, is under no snapshot and
+ * shares its storage with no other mapping. Returns the host address, or
+ * NULL for an access that leaves the page, is not aligned as the memory
+ * operation asks, or needs the slow path, which looks up the mapping of
+ * the address, asks for its permissions and walks the hooks: about 300
+ * host instructions for a load. */
+static inline QEMU_ALWAYS_INLINE void *
+plain_ram(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi, unsigned size,
+          bool write)
+{
+    struct uc_struct *uc = env->uc;
+    const CPUTLBEntry *entry = tlb_entry(env, get_mmuidx(oi), addr);
+    const target_ulong tag = write ? tlb_addr_write(entry) : entry->addr_read;
+
+    (void)uc; /* Targets with variable page sizes read the mask from uc. */
+    if (unlikely(tag != (addr & TARGET_PAGE_MASK) ||
+                 (addr & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - size ||
+                 (addr & ((1u << get_alignment_bits(get_memop(oi))) - 1)))) {
+        return NULL;
+    }
+    return (void *)((uintptr_t)addr + entry->addend);
+}
+
 static inline QEMU_ALWAYS_INLINE uint64_t
 cpu_load_helper(CPUArchState *env, abi_ptr addr, int mmu_idx,
                 uintptr_t retaddr, MemOp op, FullLoadHelper *full_load)
 {
     TCGMemOpIdx oi;
-    uint64_t ret;
+    void *host;
 
     op &= ~MO_SIGN;
     oi = make_memop_idx(op, mmu_idx);
-    ret = full_load(env, addr, oi, retaddr);
-
-    return ret;
+    host = plain_ram(env, addr, oi, memop_size(op), false);
+    if (likely(host)) {
+        return load_memop(host, op);
+    }
+    return full_load(env, addr, oi, retaddr);
 }
 
 uint32_t cpu_ldub_mmuidx_ra(CPUArchState *env, abi_ptr addr,
@@ -2415,7 +2444,11 @@ uint64_t cpu_ld_flagged_mmuidx_ra(CPUArchState *env, abi_ptr addr, MemOp op,
                                   MemOp flags, int mmu_idx, uintptr_t ra)
 {
     const TCGMemOpIdx oi = make_memop_idx(op | flags, mmu_idx);
+    const void *host = plain_ram(env, addr, oi, memop_size(op), false);
 
+    if (likely(host)) {
+        return load_memop(host, op);
+    }
     switch (op) {
     case MO_UB:
         return full_ldub_mmu(env, addr, oi, ra);
@@ -3244,8 +3277,14 @@ cpu_store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                  int mmu_idx, uintptr_t retaddr, MemOp op, MemOp flags)
 {
     TCGMemOpIdx oi;
+    void *host;
 
     oi = make_memop_idx(op | flags, mmu_idx);
+    host = plain_ram(env, addr, oi, memop_size(op), true);
+    if (likely(host)) {
+        store_memop(host, val, op);
+        return;
+    }
     store_helper(env, addr, val, oi, retaddr, op);
 #ifdef TARGET_I386
     /* A failed load leaves the helper at once, but a failed store returns
