@@ -529,6 +529,9 @@ struct uc_struct {
     /* Pairs of RAM blocks that share host storage. While there is none a
      * store changes code of its own mapping only. */
     unsigned host_alias_pairs;
+    /* Counts the API calls that may change something: every call but the
+     * ones that read registers, memory or a property (uc.c, UC_INIT). */
+    uint32_t api_epoch;
 };
 
 /* Drops the blocks kept for the last run's exit: before a run with another

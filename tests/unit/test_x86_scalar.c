@@ -5838,6 +5838,464 @@ static void compare_observed_prefix(unsigned arithmetic, size_t count)
     }
 }
 
+/* A run that a code hook observes, with its data in RAM that no memory
+ * hook covers, in RAM that one covers, or in both by turns, and with
+ * callbacks that change what the run was admitted with. The first pass
+ * serves such a run without translating it, reads and writes the plain
+ * RAM as translated code would, and asks again whether it may go on
+ * behind a callback that called the API. Each case runs in an engine
+ * that may use the first pass and in one that a block hook keeps in
+ * translated code, and every callback, with the registers and flags it
+ * sees, the result of the run and the memory are compared. */
+enum observed_change {
+    ChangeNothing,
+    ChangeReadOnly,    /* the callback only reads registers and memory */
+    ChangeHookPage,    /* a memory hook is put on the data page */
+    ChangeHookAll,     /* a memory hook is put on every address */
+    ChangeProtect,     /* the data page becomes read-only */
+    ChangeUnmap,       /* the data page is unmapped */
+    ChangeTrapFlag,    /* TF is set */
+    ChangeBlockHook,   /* a block hook is added */
+    ChangeRegister,    /* the base register moves to the other page */
+    ChangeRemoveHook,  /* the code hook removes itself */
+    ChangeNestedTrap,  /* a run of other guest code sets TF */
+    ChangeCount
+};
+
+struct observed_run {
+    enum observed_change change;
+    unsigned at;        /* the instruction whose callback makes the change */
+    unsigned seen;      /* instructions seen so far */
+    unsigned count;
+    struct trace_event events[192];
+    uc_hook self, added;
+    bool changed;
+    bool nested; /* a run started by the callback is not noted */
+};
+
+static void observed_note(uc_engine *uc, struct observed_run *run,
+                          uint64_t addr, unsigned size, unsigned kind,
+                          uint32_t value)
+{
+    struct trace_event *e;
+
+    TEST_ASSERT(run->count < sizeof(run->events) / sizeof(run->events[0]));
+    e = &run->events[run->count++];
+    e->pc = read_reg(uc, UC_X86_REG_EIP, false);
+    e->address = addr;
+    e->size = size;
+    e->kind = kind;
+    e->value = value;
+    e->a = read_reg(uc, UC_X86_REG_EAX, false);
+    e->d = read_reg(uc, UC_X86_REG_EDX, false);
+    e->flags = read_reg(uc, UC_X86_REG_EFLAGS, false);
+}
+
+static void observed_access(uc_engine *uc, uc_mem_type type, uint64_t addr,
+                            int size, int64_t value, void *opaque)
+{
+    const struct observed_run *run = opaque;
+
+    if (!run->nested) {
+        observed_note(uc, opaque, addr, size, type, value);
+    }
+}
+
+static void observed_block(uc_engine *uc, uint64_t pc, uint32_t size,
+                           void *opaque)
+{
+    observed_note(uc, opaque, pc, size, 100, 0);
+}
+
+static void observed_insn(uc_engine *uc, uint64_t pc, uint32_t size,
+                          void *opaque)
+{
+    struct observed_run *run = opaque;
+    const uint32_t other = Data + Page + 64;
+    uint32_t flags;
+    uint8_t byte;
+
+    if (run->nested) {
+        return;
+    }
+    observed_note(uc, run, pc, size, 0, 0);
+    if (run->seen++ != run->at || run->changed) {
+        return;
+    }
+    run->changed = true;
+    switch (run->change) {
+    case ChangeReadOnly:
+        OK(uc_mem_read(uc, Data, &byte, 1));
+        break;
+    case ChangeHookPage:
+        OK(uc_hook_add(uc, &run->added, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                       observed_access, run, Data, Data + Page - 1));
+        break;
+    case ChangeHookAll:
+        OK(uc_hook_add(uc, &run->added,
+                       UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE |
+                       UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE_AFTER,
+                       observed_access, run, 1, 0));
+        break;
+    case ChangeProtect:
+        OK(uc_mem_protect(uc, Data, Page, UC_PROT_READ));
+        break;
+    case ChangeUnmap:
+        OK(uc_mem_unmap(uc, Data, Page));
+        break;
+    case ChangeTrapFlag:
+        flags = read_reg(uc, UC_X86_REG_EFLAGS, false) | 0x100;
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        break;
+    case ChangeBlockHook:
+        OK(uc_hook_add(uc, &run->added, UC_HOOK_BLOCK, observed_block, run, 1,
+                       0));
+        break;
+    case ChangeRegister:
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &other));
+        break;
+    case ChangeRemoveHook:
+        OK(uc_hook_del(uc, run->self));
+        break;
+    case ChangeNestedTrap:
+        /* pushf; or dword [esp],0x100; popf: the run ends behind the POPF,
+         * in front of the instruction the trap would follow */
+        run->nested = true;
+        OK(uc_emu_start(uc, Code + 0x800, Code + 0x809, 0, 0));
+        run->nested = false;
+        break;
+    default:
+        break;
+    }
+}
+
+/* Fourteen instructions on two data pages, the second of which a memory
+ * hook may cover from the start:
+ *   movzx ecx,byte [edi+1] /
+ *   add edx,1 / mov eax,[edi] / add eax,edx / mov [edi],eax /
+ *   add [edi+4],edx / mov ebx,[esi] / add ebx,[esi+8] / mov [esi+4],ebx /
+ *   movzx ecx,byte [edi+1] / movzx ebp,word [esi+2] / xor [esi],ecx /
+ *   lea eax,[eax+ebx+7] / mov ecx,[edi+8]
+ * and then an ADC, which the first pass leaves to the translator. The
+ * first load makes the first page known before anything else reads it,
+ * and the last leaves a value with its top bit set in a register nothing
+ * writes again. In 64-bit code the instructions that take it may have
+ * REX.W, and the first base may lie two bytes in front of the second
+ * page, so that its accesses end there or cross into it. The two pages
+ * have storage of the test's own with a page of other bytes between
+ * them: what lies behind the first in the host is not the second. */
+enum { ObservedInsns = 15 };
+static const struct {
+    uint8_t bytes[4];
+    uint8_t size;
+    bool rex_w;
+} observed_code[ObservedInsns] = {
+    {{0x0f, 0xb6, 0x4f, 0x01}, 4, false},
+    {{0x83, 0xc2, 0x01}, 3, true},       {{0x8b, 0x07}, 2, true},
+    {{0x01, 0xd0}, 2, true},             {{0x89, 0x07}, 2, true},
+    {{0x01, 0x57, 0x04}, 3, true},       {{0x8b, 0x1e}, 2, true},
+    {{0x03, 0x5e, 0x08}, 3, true},       {{0x89, 0x5e, 0x04}, 3, true},
+    {{0x0f, 0xb6, 0x4f, 0x01}, 4, false}, {{0x0f, 0xb7, 0x6e, 0x02}, 4, false},
+    {{0x31, 0x0e}, 2, true},             {{0x8d, 0x44, 0x18, 0x07}, 4, true},
+    {{0x8b, 0x4f, 0x08}, 3, true},       {{0x83, 0xd2, 0x00}, 3, false},
+};
+
+static void observed_plain_run(uc_mode mode, struct observed_run *run,
+                               bool force_tcg, unsigned variant,
+                               uc_err *result, uint8_t memory[2 * Page],
+                               uint64_t regs[6], uint8_t offsets[ObservedInsns])
+{
+    const bool hooked_page = variant & 1, wide = variant & 2;
+    const bool split = variant & 4;
+    static const int ids[6] = {UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RCX,
+                               UC_X86_REG_RDX, UC_X86_REG_RBP, UC_X86_REG_RIP};
+    static const int ids32[6] = {UC_X86_REG_EAX, UC_X86_REG_EBX,
+                                 UC_X86_REG_ECX, UC_X86_REG_EDX,
+                                 UC_X86_REG_EBP, UC_X86_REG_EIP};
+    static const uint8_t set_trap[] = {0x9c, 0x81, 0x0c, 0x24, 0x00, 0x01,
+                                       0x00, 0x00, 0x9d};
+    const uint64_t first = split ? Data + Page - 2 : Data + 16;
+    const uint64_t second = Data + Page + 32, stack = Data + Page + 0x800;
+    const uint64_t d = UINT64_C(0x7ffffffffffffff0);
+    uint8_t code[64], image[2 * Page];
+    uint8_t *storage = malloc(3 * Page);
+    size_t n = 0;
+    uc_engine *uc;
+    uc_hook h;
+
+    TEST_ASSERT(storage != NULL);
+    memset(storage, 0x5a, 3 * Page);
+    for (unsigned i = 0; i < ObservedInsns; i++) {
+        offsets[i] = n;
+        if (wide && observed_code[i].rex_w) {
+            code[n++] = 0x48;
+        }
+        memcpy(code + n, observed_code[i].bytes, observed_code[i].size);
+        n += observed_code[i].size;
+    }
+    for (unsigned i = 0; i < sizeof(image); i++) {
+        image[i] = (uint8_t)(i * 37 + 11);
+    }
+    OK(uc_open(UC_ARCH_X86, mode, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map_ptr(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE, storage));
+    OK(uc_mem_map_ptr(uc, Data + Page, Page, UC_PROT_READ | UC_PROT_WRITE,
+                      storage + 2 * Page));
+    OK(uc_mem_write(uc, Code, code, n));
+    OK(uc_mem_write(uc, Code + 0x800, set_trap, sizeof(set_trap)));
+    OK(uc_mem_write(uc, Data, image, sizeof(image)));
+    OK(uc_reg_write(uc, mode == UC_MODE_64 ? UC_X86_REG_RSP : UC_X86_REG_ESP,
+                    &stack));
+    if (mode == UC_MODE_64) {
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &first));
+        OK(uc_reg_write(uc, UC_X86_REG_RSI, &second));
+        OK(uc_reg_write(uc, UC_X86_REG_RDX, &d));
+    } else {
+        const uint32_t first32 = first, second32 = second;
+        const uint32_t d32 = (uint32_t)d;
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &first32));
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &second32));
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &d32));
+    }
+    OK(uc_hook_add(uc, &run->self, UC_HOOK_CODE, observed_insn, run, 1, 0));
+    if (hooked_page) {
+        OK(uc_hook_add(uc, &h,
+                       UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE |
+                       UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE_AFTER,
+                       observed_access, run, Data + Page,
+                       Data + 2 * Page - 1));
+    }
+    if (force_tcg) {
+        OK(uc_hook_add(uc, &h, UC_HOOK_BLOCK, unreachable_block, NULL, Data,
+                       Data));
+    }
+    *result = uc_emu_start(uc, Code, Code + n, 0, 0);
+    for (unsigned i = 0; i < 6; i++) {
+        regs[i] = read_reg(uc, mode == UC_MODE_64 ? ids[i] : ids32[i],
+                           mode == UC_MODE_64);
+    }
+    memset(memory, 0xee, 2 * Page);
+    /* what is still mapped of the two pages */
+    (void)uc_mem_read(uc, Data, memory, Page);
+    OK(uc_mem_read(uc, Data + Page, memory + Page, Page));
+    OK(uc_close(uc));
+    free(storage);
+}
+
+static void test_observed_plain_memory(void)
+{
+    static const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned m = 0; m < 2; ++m) {
+        for (unsigned change = 0; change < ChangeCount; ++change) {
+            /* Translated code takes these four at the end of the block
+             * that is running, the first pass behind the instruction: the
+             * two are not compared, and what the first pass does is
+             * checked by itself. */
+            const bool at_once = change == ChangeTrapFlag ||
+                                 change == ChangeNestedTrap ||
+                                 change == ChangeBlockHook ||
+                                 change == ChangeRemoveHook;
+
+            for (unsigned at = 0;
+                 at < (change ? ObservedInsns - 1 : 1); ++at) {
+                /* a hook on the second page; REX.W; the first base at the
+                 * end of its page */
+                for (unsigned hooked = 0; hooked < (m ? 8 : 6); ++hooked) {
+                    struct observed_run runs[2];
+                    static uint8_t memory[2][2 * Page];
+                    uint64_t regs[2][6];
+                    uint8_t observed_offsets[ObservedInsns];
+                    uc_err results[2];
+                    unsigned code_events = 0, block_events = 0;
+
+                    /* REX.W is for 64-bit code. An access across the end
+                     * of a page ends the first pass, so what it does
+                     * behind a change is asked without one. */
+                    if ((!m && (hooked & 2)) || (at_once && (hooked & 4))) {
+                        continue;
+                    }
+                    for (unsigned r = 0; r < (at_once ? 1 : 2); ++r) {
+                        memset(&runs[r], 0, sizeof(runs[r]));
+                        runs[r].change = change;
+                        runs[r].at = at;
+                        observed_plain_run(modes[m], &runs[r], r, hooked,
+                                           &results[r], memory[r], regs[r],
+                                           observed_offsets);
+                    }
+                    for (unsigned i = 0; i < runs[0].count; ++i) {
+                        code_events += runs[0].events[i].kind == 0;
+                        block_events += runs[0].events[i].kind == 100;
+                    }
+                    if (change == ChangeTrapFlag ||
+                        change == ChangeNestedTrap) {
+                        /* the trap comes behind the next instruction */
+                        TEST_CHECK(results[0] == UC_ERR_EXCEPTION &&
+                                   code_events == at + 2);
+                        TEST_MSG("mode=%u change=%u at=%u variant=%u: result "
+                                 "%u with %u instructions seen",
+                                 m, change, at, hooked, results[0],
+                                 code_events);
+                        continue;
+                    }
+                    if (change == ChangeBlockHook) {
+                        /* the block that starts behind the instruction */
+                        unsigned where = 0;
+
+                        for (unsigned i = 0; i < runs[0].count; ++i) {
+                            if (runs[0].events[i].kind == 100) {
+                                where = runs[0].events[i].address;
+                            }
+                        }
+                        TEST_CHECK(results[0] == UC_ERR_OK &&
+                                   code_events == ObservedInsns &&
+                                   block_events == 1 &&
+                                   where == Code + observed_offsets[at + 1]);
+                        TEST_MSG("mode=%u at=%u variant=%u: result %u, %u "
+                                 "instructions, %u blocks, the last at %x",
+                                 m, at, hooked, results[0], code_events,
+                                 block_events, where);
+                        continue;
+                    }
+                    if (change == ChangeRemoveHook) {
+                        TEST_CHECK(results[0] == UC_ERR_OK &&
+                                   code_events == at + 1);
+                        TEST_MSG("mode=%u at=%u variant=%u: result %u with %u "
+                                 "instructions seen",
+                                 m, at, hooked, results[0], code_events);
+                        continue;
+                    }
+                    TEST_CHECK(results[0] == results[1]);
+                    TEST_MSG("mode=%u change=%u at=%u variant=%u: results %u "
+                             "and %u",
+                             m, change, at, hooked, results[0], results[1]);
+                    TEST_CHECK(runs[0].count == runs[1].count);
+                    TEST_MSG("mode=%u change=%u at=%u variant=%u: %u events "
+                             "and %u",
+                             m, change, at, hooked, runs[0].count,
+                             runs[1].count);
+                    for (unsigned i = 0;
+                         i < runs[0].count && i < runs[1].count; ++i) {
+                        const struct trace_event *x = &runs[0].events[i];
+                        const struct trace_event *y = &runs[1].events[i];
+                        TEST_CHECK(!memcmp(x, y, sizeof(*x)));
+                        TEST_MSG("mode=%u change=%u at=%u variant=%u event=%u: "
+                                 "kind %u/%u pc %x/%x address %x/%x value "
+                                 "%x/%x eax %x/%x flags %x/%x",
+                                 m, change, at, hooked, i, x->kind, y->kind,
+                                 x->pc, y->pc, x->address, y->address,
+                                 x->value, y->value, x->a, y->a, x->flags,
+                                 y->flags);
+                    }
+                    TEST_CHECK(!memcmp(regs[0], regs[1], sizeof(regs[0])));
+                    TEST_MSG("mode=%u change=%u at=%u variant=%u: registers",
+                             m, change, at, hooked);
+                    TEST_CHECK(!memcmp(memory[0], memory[1],
+                                       sizeof(memory[0])));
+                    TEST_MSG("mode=%u change=%u at=%u variant=%u: memory", m,
+                             change, at, hooked);
+                }
+            }
+        }
+    }
+}
+
+/* A run under a code hook that writes over instructions it has yet to
+ * reach. Its first store goes from another page into free bytes of a
+ * page that may be run from and was never written, which is where such a
+ * page stops being watched for code when it has none; the run then goes
+ * on in that page, and its next store there replaces two INC that lie
+ * ahead with four NOP. The instructions that are then run are the ones
+ * that were stored, as a processor runs them, and the code hook is told
+ * of each instruction as translated code tells it: of the store into its
+ * own block twice, since that instruction is begun again. The same with
+ * the page's storage mapped a second time, and both stores through that
+ * mapping, where the addresses do not show that they reach the code. */
+static void test_observed_code_page_store(void)
+{
+    enum { Target = Code + 2 * Page, Alias = Code + 8 * Page };
+    static const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    /* mov eax,0x90909090 / mov [edi+0x40],eax / jmp Target */
+    static const uint8_t first[] = {0xb8, 0x90, 0x90, 0x90, 0x90,
+                                    0x89, 0x47, 0x40, 0xe9};
+    /* add edx,1 / mov [edi+9],eax / lea ebx,[edx+1], then at offset 9
+     * inc edx twice, then mov ecx,edx / adc edx,0 */
+    static const uint8_t second[] = {0x83, 0xc2, 0x01, 0x89, 0x47, 0x09,
+                                     0x8d, 0x5a, 0x01, 0xff, 0xc2, 0xff,
+                                     0xc2, 0x89, 0xd1, 0x83, 0xd2, 0x00};
+
+    for (unsigned v = 0; v < 4; ++v) {
+        const unsigned m = v & 1;
+        const bool aliased = v & 2;
+        struct observed_run runs[2];
+        uint64_t regs[2][3];
+        uint8_t code[2][sizeof(second)];
+        uc_err results[2];
+
+        for (unsigned r = 0; r < 2; ++r) {
+            const uint64_t base = aliased ? Alias : Target, d = 5;
+            uint8_t *storage = calloc(1, Page);
+            uint8_t bytes[16];
+            uc_engine *uc;
+            uc_hook h;
+
+            TEST_ASSERT(storage != NULL);
+            memset(&runs[r], 0, sizeof(runs[r]));
+            memcpy(bytes, first, sizeof(first));
+            /* the JMP's displacement, from the end of its five bytes */
+            bytes[9] = (uint8_t)(Target - (Code + sizeof(first) + 4));
+            bytes[10] = (uint8_t)((Target - (Code + sizeof(first) + 4)) >> 8);
+            bytes[11] = bytes[12] = 0;
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            if (aliased) {
+                OK(uc_mem_map_ptr(uc, Target, Page, UC_PROT_ALL, storage));
+                OK(uc_mem_map_ptr(uc, Alias, Page,
+                                  UC_PROT_READ | UC_PROT_WRITE, storage));
+            } else {
+                OK(uc_mem_map(uc, Target, Page, UC_PROT_ALL));
+            }
+            OK(uc_mem_write(uc, Code, bytes, sizeof(first) + 4));
+            OK(uc_mem_write(uc, Target, second, sizeof(second)));
+            OK(uc_reg_write(uc, modes[m] == UC_MODE_64 ? UC_X86_REG_RDI
+                                                       : UC_X86_REG_EDI,
+                            &base));
+            OK(uc_reg_write(uc, modes[m] == UC_MODE_64 ? UC_X86_REG_RDX
+                                                       : UC_X86_REG_EDX,
+                            &d));
+            OK(uc_hook_add(uc, &runs[r].self, UC_HOOK_CODE, observed_insn,
+                           &runs[r], 1, 0));
+            if (r) {
+                OK(uc_hook_add(uc, &h, UC_HOOK_BLOCK, unreachable_block, NULL,
+                               Data, Data));
+            }
+            results[r] = uc_emu_start(uc, Code, Target + sizeof(second), 0, 0);
+            regs[r][0] = read_reg(uc, UC_X86_REG_EDX, false);
+            regs[r][1] = read_reg(uc, UC_X86_REG_ECX, false);
+            regs[r][2] = read_reg(uc, UC_X86_REG_EBX, false);
+            OK(uc_mem_read(uc, Target, code[r], sizeof(second)));
+            OK(uc_close(uc));
+            free(storage);
+        }
+        /* edx was 5, one ADD made it 6 and no INC ran */
+        TEST_CHECK(results[0] == UC_ERR_OK && regs[0][0] == 6 &&
+                   regs[0][1] == 6 && regs[0][2] == 7);
+        TEST_MSG("mode=%u aliased=%u: result %u, edx %" PRIx64
+                 ", ecx %" PRIx64 ", ebx %" PRIx64,
+                 m, aliased, results[0], regs[0][0], regs[0][1], regs[0][2]);
+        TEST_CHECK(results[0] == results[1] &&
+                   !memcmp(regs[0], regs[1], sizeof(regs[0])) &&
+                   !memcmp(code[0], code[1], sizeof(code[0])) &&
+                   runs[0].count == runs[1].count &&
+                   !memcmp(runs[0].events, runs[1].events,
+                           runs[0].count * sizeof(runs[0].events[0])));
+        TEST_MSG("mode=%u aliased=%u: the two engines differ: results %u and "
+                 "%u, %u events and %u",
+                 m, aliased, results[0], results[1], runs[0].count,
+                 runs[1].count);
+    }
+}
+
 static void test_observed_prefix(void)
 {
     compare_observed_prefix(0, 0);
@@ -5874,6 +6332,8 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"observed_steps", test_observed_steps},
              {"observed_arithmetic", test_observed_arithmetic},
              {"observed_fetch", test_observed_fetch},
+             {"observed_plain_memory", test_observed_plain_memory},
+             {"observed_code_page_store", test_observed_code_page_store},
              {"observed_forward_branches", test_observed_forward_branches},
              {"traced_matrix", test_traced_matrix},
              {"virtual_steps", test_virtual_steps},

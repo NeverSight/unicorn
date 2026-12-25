@@ -1506,6 +1506,81 @@ static void test_mips_3d_branch_condition_codes(void)
     }
 }
 
+/* LWM, SWM, LDM and SDM raise an address error for a base that is not
+ * aligned to their element, and load and store nothing. They are done by
+ * C helpers, so each runs once with an aligned base on the same page
+ * first: the page is then known, and the address alone decides. */
+static void test_micromips_multiple_words_alignment(void)
+{
+    enum { Data = 0x20000 };
+    /* LWM32, SWM32, LDM and SDM of $s0 alone, with $a0 as the base */
+    static const uint32_t words[] = {0x20245000, 0x2024d000, 0x20247000,
+                                     0x2024f000};
+
+    for (unsigned wide = 0; wide < 2; ++wide) {
+        for (unsigned big = 0; big < 2; ++big) {
+            for (unsigned op = 0; op < (wide ? 4 : 2); ++op) {
+                const bool store = op & 1;
+                const unsigned size = op >= 2 ? 8 : 4;
+
+                for (unsigned off = 0; off < size; ++off) {
+                    const uint64_t aligned = Data + 0x100;
+                    const uint64_t base = Data + 0x200 + off;
+                    const uint64_t first = 0x1122334455667788ull;
+                    uint8_t code[4], before[16], after[16];
+                    uint64_t value = 0;
+                    uc_engine *uc;
+                    uc_err err;
+
+                    OK(uc_open(UC_ARCH_MIPS,
+                               (wide ? UC_MODE_MIPS64 : UC_MODE_MIPS32) |
+                                   (big ? UC_MODE_BIG_ENDIAN
+                                        : UC_MODE_LITTLE_ENDIAN),
+                               &uc));
+                    OK(uc_ctl_set_cpu_model(
+                        uc, wide ? UC_CPU_MIPS64_MICROMIPS64R2_GENERIC
+                                 : UC_CPU_MIPS32_MICROMIPS32R2_GENERIC));
+                    OK(uc_mem_map(uc, code_start, 4096, UC_PROT_ALL));
+                    OK(uc_mem_map(uc, Data, 4096, UC_PROT_ALL));
+                    for (unsigned k = 0; k < 4; ++k) {
+                        const unsigned half = words[op] >> (k < 2 ? 16 : 0);
+                        code[k] = half >> (8 * (big ? 1 - k % 2 : k % 2));
+                    }
+                    OK(uc_mem_write(uc, code_start, code, sizeof(code)));
+                    memset(before, 0x5a, sizeof(before));
+                    OK(uc_mem_write(uc, Data + 0x200, before, sizeof(before)));
+                    OK(uc_reg_write(uc, UC_MIPS_REG_S0, &first));
+                    OK(uc_reg_write(uc, UC_MIPS_REG_A0, &aligned));
+                    OK(uc_emu_start(uc, code_start | 1, code_start + 4, 0, 1));
+                    OK(uc_reg_write(uc, UC_MIPS_REG_S0, &first));
+                    OK(uc_reg_write(uc, UC_MIPS_REG_A0, &base));
+                    err = uc_emu_start(uc, code_start | 1, code_start + 4, 0,
+                                       1);
+                    TEST_CHECK(err == (!off    ? UC_ERR_OK
+                                       : store ? UC_ERR_WRITE_UNALIGNED
+                                               : UC_ERR_READ_UNALIGNED));
+                    TEST_MSG("wide %u big %u op %u offset %u: %s", wide, big,
+                             op, off, uc_strerror(err));
+                    OK(uc_reg_read(uc, UC_MIPS_REG_S0, &value));
+                    OK(uc_mem_read(uc, Data + 0x200, after, sizeof(after)));
+                    if (off) {
+                        TEST_CHECK(value == (wide ? first : (uint32_t)first));
+                        TEST_CHECK(!memcmp(before, after, sizeof(after)));
+                    } else {
+                        TEST_CHECK(store
+                                       ? memcmp(before, after, size) != 0
+                                       : value != (wide ? first
+                                                        : (uint32_t)first));
+                    }
+                    TEST_MSG("wide %u big %u op %u offset %u: $s0 %" PRIx64,
+                             wide, big, op, off, value);
+                    OK(uc_close(uc));
+                }
+            }
+        }
+    }
+}
+
 TEST_LIST = {
     {"test_mips_store_in_delay_slot", test_mips_store_in_delay_slot},
     {"test_mips_context_restore_delay_slot",
@@ -1519,6 +1594,8 @@ TEST_LIST = {
     {"test_mips_fp_memory_alignment", test_mips_fp_memory_alignment},
     {"test_mips_r6_fp_unaligned_memory", test_mips_r6_fp_unaligned_memory},
     {"test_micromips_multiple_words", test_micromips_multiple_words},
+    {"test_micromips_multiple_words_alignment",
+     test_micromips_multiple_words_alignment},
     {"test_micromips64_legacy_hilo", test_micromips64_legacy_hilo},
     {"test_micromips64_legacy_arguments_and_frame",
      test_micromips64_legacy_arguments_and_frame},
