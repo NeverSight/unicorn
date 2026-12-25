@@ -22,6 +22,21 @@ typedef enum X86ScalarOp {
     SC_NOT, SC_NEG,
     /* Shifts and rotates of dst by CL, from SC_SHL_CL on. */
     SC_SHL_CL, SC_SHR_CL, SC_SAR_CL, SC_ROL_CL, SC_ROR_CL,
+    /* Byte operations of loop bodies. Those with a memory operand name
+     * it as the wider ones do, with dst the byte register; where the other
+     * operand is a constant it is in imm8. Arithmetic is in the field of
+     * that name, where SC_MOV stands for a plain copy. */
+    SC_LOAD8_LOW,  /* MOV r8,[mem]: the low byte of dst alone */
+    SC_STORE8,     /* MOV [mem],r8 */
+    SC_ALU_LOAD8,  /* op r8,[mem] */
+    SC_ALU_STORE8, /* op [mem],r8 */
+    SC_ALU_IMM8,   /* op byte [mem],imm8, or MOV byte [mem],imm8 */
+    SC_ALU8,       /* op r8,r8 or op r8,imm8, or MOV of either */
+    /* One operand: arithmetic is SC_NOT, SC_NEG, SC_INC or SC_DEC, or a
+     * shift or rotate from SC_SHL to SC_ROR by a constant from 1 to 7,
+     * which the memory form has in imm8 and the register form in value. */
+    SC_ONE_MEM8, /* of byte [mem] */
+    SC_ONE8,     /* of r8 */
 } X86ScalarOp;
 
 typedef struct X86ScalarInsn {

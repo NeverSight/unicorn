@@ -95,6 +95,7 @@ enum workload {
     extend,
     count_shift,
     select_loop,
+    byte_update,
     workload_count
 };
 
@@ -115,7 +116,8 @@ static const char *const names[] = {
     "signed-count", "counted-memory", "counted-array", "counted-calls",
     "pointer-chain", "limit-program", "limit-memory", "string-scan",
     "string-compare", "create-step", "create-observed", "x87-arith",
-    "sse-arith", "x87-transcendental", "extend", "count-shift", "select"};
+    "sse-arith", "x87-transcendental", "extend", "count-shift", "select",
+    "byte-update"};
 
 static bool absolute_links(enum workload w)
 {
@@ -256,6 +258,11 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
                                   0xe3, 0xff, 0x0f, 0,    0};
     static const uint8_t update[] = {1,    0x14, 0x9f, 0x83, 0xc2, 3, 0xff,
                                      0xc3, 0x81, 0xe3, 0xff, 0x0f, 0, 0};
+    /* Change successive bytes in place, as a decryption stub does, with a
+     * key that changes: xor [edi+ebx],dl / add edx,3 / inc ebx /
+     * and ebx,0x3fff */
+    static const uint8_t patch[] = {0x30, 0x14, 0x1f, 0x83, 0xc2, 3, 0xff,
+                                    0xc3, 0x81, 0xe3, 0xff, 0x3f, 0, 0};
     /* Add to successive words using [edi + ebx*4], wrapping at 4096. */
     static const uint8_t walk[] = {0x8b, 0x04, 0x9f, 0x01, 0xd0, 0x89, 0x04,
                                    0x9f, 0x83, 0xc2, 3,    0xff, 0xc3, 0x81,
@@ -288,6 +295,7 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     bool forward_jumps = w == cold_branches || w == cold_jumps;
     const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
     uint32_t words[stream_words] = {17};
+    uint8_t bytes[data_size] = {17};
     p->expected[0] = 17;
     if (w == pointer_chase || w == array_sum || absolute_links(w)) {
         /* A full-period permutation. Every load supplies the next index. */
@@ -353,6 +361,9 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             } else if (w == array_update) {
                 body = update;
                 size = sizeof(update);
+            } else if (w == byte_update) {
+                body = patch;
+                size = sizeof(patch);
             } else if (w == stream) {
                 body = walk;
                 size = sizeof(walk);
@@ -436,6 +447,9 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         } else if (w == array_update) {
             words[i % stream_words] += (uint32_t)p->d;
             p->instructions += 6;
+        } else if (w == byte_update) {
+            bytes[i % data_size] ^= (uint8_t)p->d;
+            p->instructions += 6;
         } else if (w == stream) {
             p->a = words[i % stream_words] += (uint32_t)p->d;
             p->instructions += 8;
@@ -483,6 +497,8 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
         for (unsigned i = 0; i < stream_words; ++i) {
             put_le(p->expected + 4 * i, words[i], 4);
         }
+    } else if (w == byte_update) {
+        memcpy(p->expected, bytes, data_size);
     } else if (w == calls) {
         unsigned width = long_mode ? 8 : 4;
         put_le(p->expected + data_size - width, code_base + 5, width);
@@ -886,7 +902,7 @@ static void run(uc_mode mode, enum workload workload)
     verify("ebx", read_reg(uc, UC_X86_REG_EBX, false),
            (w == stream || w == array_sum || w == array_update)
                ? loops % stream_words
-           : w == byte_table    ? loops % data_size
+           : w == byte_table || w == byte_update ? loops % data_size
            : w == pointer_chase ? p.index
            : increasing(w)      ? loops
                                 : 0);

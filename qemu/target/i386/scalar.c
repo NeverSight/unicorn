@@ -1487,10 +1487,14 @@ static bool scalar_same_operand(const X86ScalarInsn *a, const X86ScalarInsn *b)
 
 static bool scalar_writes_register(const X86ScalarInsn *op)
 {
+    /* The byte operations that store, and those with a constant where
+     * the others name a register, write none either. */
     return op->op != SC_CMP && op->op != SC_TEST && op->op != SC_TEST_BYTE &&
            op->op != SC_STORE && op->op != SC_ALU_STORE &&
            !(op->op == SC_ALU_LOAD && op->arithmetic == SC_CMP) &&
-           op->op != SC_TABLE_IMM;
+           op->op != SC_TABLE_IMM && op->op != SC_STORE8 &&
+           op->op != SC_ALU_STORE8 && op->op != SC_ALU_IMM8 &&
+           op->op != SC_ONE_MEM8;
 }
 
 /* Source registers other than dst. Memory addresses are handled by
@@ -1890,11 +1894,10 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
 /* Check a single contiguous span before each iteration. Every address
  * must use the same entry registers and scale. Anchor the span at the
  * lowest displacement even when the first load is in the middle. */
-static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
+static bool scalar_loop_span(X86ScalarLoop *loop, const X86ScalarInsn *op,
+                             unsigned width, unsigned access)
 {
     const X86ScalarInsn *mem = loop->memory;
-
-    unsigned width = scalar_memory_width(op);
     unsigned span = loop->access >> X86_LOOP_WIDTH_SHIFT;
 
     if ((loop->written & (1u << op->src)) ||
@@ -1923,8 +1926,14 @@ static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
         loop->access |= X86_LOOP_INDEXED;
     }
     loop->access &= (1u << X86_LOOP_WIDTH_SHIFT) - 1;
-    loop->access |= (span << X86_LOOP_WIDTH_SHIFT) | scalar_memory_access(op);
+    loop->access |= (span << X86_LOOP_WIDTH_SHIFT) | access;
     return true;
+}
+
+static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
+{
+    return scalar_loop_span(loop, op, scalar_memory_width(op),
+                            scalar_memory_access(op));
 }
 
 /* Only linear loops with a final CMP can use an auxiliary table. Find
@@ -2111,6 +2120,305 @@ static int decode_loop_op(const uint8_t *code, unsigned available, bool code64,
     return n + 3;
 }
 
+/* The memory operand whose ModR/M byte is at code[n]: a base with an
+ * optional scaled index and displacement, which is what decode_scalar
+ * takes. Returns the offset behind it, 0 for a form that stays with TCG
+ * and -1 where the bytes run out. */
+static int decode_loop_memory(const uint8_t *code, unsigned n,
+                              unsigned available, unsigned rex,
+                              X86ScalarInsn *insn)
+{
+    unsigned modrm, rm, bytes;
+
+    if (n == available) {
+        return -1;
+    }
+    modrm = code[n++];
+    if (modrm >= 0xc0) {
+        return 0;
+    }
+    rm = (modrm & 7) | ((rex & 1) << 3);
+    if ((modrm & 7) == 4) {
+        if (n == available) {
+            return -1;
+        }
+        unsigned sib = code[n++];
+        rm = (sib & 7) | ((rex & 1) << 3);
+        insn->index = ((sib >> 3) & 7) | ((rex & 2) << 2);
+        insn->indexed = insn->index != R_ESP;
+        insn->scale = sib >> 6;
+    }
+    if (modrm < 0x40 && (rm & 7) == 5) {
+        return 0;
+    }
+    insn->src = rm;
+    bytes = modrm >= 0x80 ? 4 : modrm >= 0x40 ? 1 : 0;
+    if (n + bytes > available) {
+        return -1;
+    }
+    if (bytes) {
+        insn->value = bytes == 1 ? (int8_t)code[n]
+                                 : (int32_t)ldl_le_p(code + n);
+    }
+    return n + bytes;
+}
+
+/* Byte forms of MOV and of ADD, OR, AND, SUB and XOR, to a byte register
+ * or to memory, from a byte register, a constant or memory, and of NOT,
+ * NEG, INC and DEC and the shifts and rotates by a constant, of a byte
+ * register or of memory. AH, CH, DH and BH stay with TCG, and so do ADC,
+ * SBB, CMP, RCL and RCR. Returns as decode_scalar does. */
+static int decode_loop_byte_op(const uint8_t *code, unsigned available,
+                               bool code64, X86ScalarInsn *insn)
+{
+    unsigned n = 0, rex = 0, op, reg, rm;
+    X86ScalarOp arithmetic;
+    int end;
+
+    if (available && code64 && (code[0] & 0xf0) == 0x40) {
+        rex = code[n++];
+    }
+    if (n + 2 > available) {
+        return 0;
+    }
+    op = code[n++];
+    *insn = (X86ScalarInsn){ 0 };
+    if (op < 0x38 && (op & 7) == 4) {
+        /* op AL,imm8 */
+        arithmetic = group1[op >> 3];
+        if (arithmetic == SC_INVALID || arithmetic == SC_CMP) {
+            return 0;
+        }
+        insn->op = SC_ALU8;
+        insn->arithmetic = arithmetic;
+        insn->dst = R_EAX;
+        insn->immediate = true;
+        insn->value = code[n];
+        return n + 1;
+    }
+    if (op >= 0xb0 && op <= 0xb7) {
+        /* MOV r8,imm8 */
+        rm = (op & 7) | ((rex & 1) << 3);
+        if (!rex && rm >= 4) {
+            return 0;
+        }
+        insn->op = SC_ALU8;
+        insn->arithmetic = SC_MOV;
+        insn->dst = rm;
+        insn->immediate = true;
+        insn->value = code[n];
+        return n + 1;
+    }
+    reg = ((code[n] >> 3) & 7) | ((rex & 4) << 1);
+    rm = (code[n] & 7) | ((rex & 1) << 3);
+    if (op == 0xc6) {
+        /* MOV r/m8,imm8 */
+        if (code[n] & 0x38) {
+            return 0;
+        }
+        insn->arithmetic = SC_MOV;
+        if (code[n] >= 0xc0) {
+            if (!rex && rm >= 4) {
+                return 0;
+            }
+            if (n + 2 > available) {
+                return -1;
+            }
+            insn->op = SC_ALU8;
+            insn->dst = rm;
+            insn->immediate = true;
+            insn->value = code[n + 1];
+            return n + 2;
+        }
+        end = decode_loop_memory(code, n, available, rex, insn);
+        if (end <= 0) {
+            return end;
+        }
+        if ((unsigned)end == available) {
+            return -1;
+        }
+        insn->op = SC_ALU_IMM8;
+        insn->imm8 = code[end];
+        return end + 1;
+    }
+    if (op == 0xf6 || op == 0xfe || op == 0xc0 || op == 0xd0) {
+        static const uint8_t group2[8] = {
+            SC_ROL, SC_ROR, SC_INVALID, SC_INVALID,
+            SC_SHL, SC_SHR, SC_INVALID, SC_SAR,
+        };
+        const unsigned digit = (code[n] >> 3) & 7;
+        const bool shift = op == 0xc0 || op == 0xd0;
+        unsigned kind;
+
+        /* The field these go in holds six bits. */
+        QEMU_BUILD_BUG_ON(SC_NEG >= 64 || SC_ROR >= 64);
+        if (shift) {
+            kind = group2[digit];
+        } else if (op == 0xf6) {
+            kind = digit == 2 ? SC_NOT : digit == 3 ? SC_NEG : SC_INVALID;
+        } else {
+            kind = digit == 0 ? SC_INC : digit == 1 ? SC_DEC : SC_INVALID;
+        }
+        if (kind == SC_INVALID) {
+            return 0;
+        }
+        insn->arithmetic = kind;
+        if (code[n] >= 0xc0) {
+            if (!rex && rm >= 4) {
+                return 0;
+            }
+            insn->op = SC_ONE8;
+            insn->dst = rm;
+            end = n + 1;
+        } else {
+            end = decode_loop_memory(code, n, available, rex, insn);
+            if (end <= 0) {
+                return end;
+            }
+            insn->op = SC_ONE_MEM8;
+        }
+        if (shift) {
+            unsigned count = 1;
+            if (op == 0xc0) {
+                if ((unsigned)end == available) {
+                    return -1;
+                }
+                count = code[end++] & 31;
+            }
+            /* Up to seven the carry is the last bit that left the byte.
+             * A count of zero writes no flag, and from eight on the
+             * flags are not ones to take from the host. */
+            if (count < 1 || count > 7) {
+                return 0;
+            }
+            if (insn->op == SC_ONE8) {
+                insn->value = count;
+            } else {
+                insn->imm8 = count;
+            }
+        }
+        return end;
+    }
+    if (op == 0x80) {
+        arithmetic = group1[(code[n] >> 3) & 7];
+        if (arithmetic == SC_INVALID || arithmetic == SC_CMP) {
+            return 0;
+        }
+        insn->arithmetic = arithmetic;
+        if (code[n] >= 0xc0) {
+            if (!rex && rm >= 4) {
+                return 0;
+            }
+            if (n + 2 > available) {
+                return -1;
+            }
+            insn->op = SC_ALU8;
+            insn->dst = rm;
+            insn->immediate = true;
+            insn->value = code[n + 1];
+            return n + 2;
+        }
+        end = decode_loop_memory(code, n, available, rex, insn);
+        if (end <= 0) {
+            return end;
+        }
+        if ((unsigned)end == available) {
+            return -1;
+        }
+        insn->op = SC_ALU_IMM8;
+        insn->imm8 = code[end];
+        return end + 1;
+    }
+    if (op == 0x88 || op == 0x8a) {
+        if (!rex && reg >= 4) {
+            return 0;
+        }
+        if (code[n] >= 0xc0) {
+            /* MOV r8,r8 in either encoding */
+            if (!rex && rm >= 4) {
+                return 0;
+            }
+            insn->op = SC_ALU8;
+            insn->arithmetic = SC_MOV;
+            insn->dst = op & 2 ? reg : rm;
+            insn->src = op & 2 ? rm : reg;
+            return n + 1;
+        }
+        insn->op = op == 0x88 ? SC_STORE8 : SC_LOAD8_LOW;
+    } else if (op < 0x34 && (op & 5) == 0) {
+        /* op r/m8,r8 and op r8,r/m8 */
+        arithmetic = group1[op >> 3];
+        if (arithmetic == SC_INVALID || arithmetic == SC_CMP ||
+            (!rex && reg >= 4)) {
+            return 0;
+        }
+        insn->arithmetic = arithmetic;
+        if (code[n] >= 0xc0) {
+            if (!rex && rm >= 4) {
+                return 0;
+            }
+            insn->op = SC_ALU8;
+            insn->dst = op & 2 ? reg : rm;
+            insn->src = op & 2 ? rm : reg;
+            return n + 1;
+        }
+        insn->op = op & 2 ? SC_ALU_LOAD8 : SC_ALU_STORE8;
+    } else {
+        return 0;
+    }
+    end = decode_loop_memory(code, n, available, rex, insn);
+    if (end > 0) {
+        insn->dst = reg;
+    }
+    return end;
+}
+
+/* A byte operation. */
+static inline bool loop_byte_op(const X86ScalarInsn *op)
+{
+    return op->op >= SC_LOAD8_LOW && op->op <= SC_ONE8;
+}
+
+/* Whether one always writes the carry, as the host's instruction then
+ * does: the arithmetic, NEG, and the shifts and rotates, whose count is
+ * never zero. INC and DEC keep it, and NOT and MOV write no flag. */
+static inline bool loop_byte_carry(const X86ScalarInsn *op)
+{
+    switch (op->op) {
+    case SC_ALU_LOAD8:
+    case SC_ALU_STORE8:
+        return true;
+    case SC_ALU_IMM8:
+    case SC_ALU8:
+        return op->arithmetic != SC_MOV;
+    case SC_ONE_MEM8:
+    case SC_ONE8:
+        return op->arithmetic == SC_NEG ||
+               (op->arithmetic >= SC_SHL && op->arithmetic <= SC_ROR);
+    default:
+        return false;
+    }
+}
+
+static inline unsigned loop_byte_access(const X86ScalarInsn *op)
+{
+    switch (op->op) {
+    case SC_LOAD8_LOW:
+    case SC_ALU_LOAD8:
+        return X86_LOOP_READ;
+    case SC_STORE8:
+        return X86_LOOP_WRITE;
+    case SC_ALU_IMM8:
+        return op->arithmetic == SC_MOV ? X86_LOOP_WRITE
+                                        : X86_LOOP_READ | X86_LOOP_WRITE;
+    case SC_ALU_STORE8:
+    case SC_ONE_MEM8:
+        return X86_LOOP_READ | X86_LOOP_WRITE;
+    default:
+        return 0;
+    }
+}
+
 /* Register operations a loop body can hold beyond those the first pass
  * executes: the extensions, NOT, NEG, and the shifts and rotates by CL,
  * all with register operands. Everything else is decode_loop_op's. */
@@ -2191,7 +2499,8 @@ static int decode_loop_body_op(const uint8_t *code, unsigned available,
             return n + 1;
         }
     }
-    return decode_loop_op(code, available, code64, insn);
+    int size = decode_loop_byte_op(code, available, code64, insn);
+    return size ? size : decode_loop_op(code, available, code64, insn);
 }
 
 /* An operation decode_loop_body_op alone yields, that reads no flag. */
@@ -2772,7 +3081,15 @@ static bool scalar_countdown_step(X86CountdownRun *run,
     }
     for (unsigned i = 0; i < n - 2; ++i) {
         const X86ScalarInsn *op = &ops[i];
-        unsigned mask = 1u << op->dst;
+        unsigned mask;
+
+        /* Nothing else is taken, and of some other operations dst is a
+         * constant, not a register to make a mask of. */
+        if (op->op != SC_INC && op->op != SC_DEC && op->op != SC_LEA &&
+            op->op != SC_ADD && op->op != SC_SUB) {
+            return false;
+        }
+        mask = 1u << op->dst;
         if (op->dst == counter->dst ||
             ((written & mask) && !!(wide & mask) != op->wide)) {
             return false;
@@ -3076,6 +3393,28 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             loop->used |= 1u << op->dst;
             if (op->op == SC_POP) {
                 loop->written |= 1u << op->dst;
+            }
+            continue;
+        }
+        if (loop_byte_op(op)) {
+            unsigned access = loop_byte_access(op);
+            if (call || loop->select || loop->joins ||
+                (access && !scalar_loop_span(loop, op, 1, access))) {
+                return false;
+            }
+            if (op->op != SC_ALU_IMM8 && op->op != SC_ONE_MEM8) {
+                /* The others name a byte register in dst. */
+                loop->used |= 1u << op->dst;
+                if (op->op == SC_ALU8 && !op->immediate) {
+                    loop->used |= 1u << op->src;
+                }
+                if (op->op != SC_STORE8 && op->op != SC_ALU_STORE8) {
+                    loop->written |= 1u << op->dst;
+                }
+            }
+            if (loop_byte_carry(op)) {
+                /* The host's byte instruction sets CF as the guest's. */
+                loop->carry = i;
             }
             continue;
         }
