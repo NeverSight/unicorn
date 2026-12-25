@@ -15153,6 +15153,46 @@ static void test_x86_fstp_m80_stores_all_or_nothing(void)
     }
 }
 
+/* A single step takes its trap after every instruction. FLDCW ends the
+ * translated block to look the next one up with the masks it has loaded:
+ * when it changed which exceptions are unmasked, that way out skipped the
+ * trap, and the step ran on through the next instruction. */
+static void test_x86_single_step_after_fldcw(void)
+{
+    /* pushf; pop ax; or ax, 0x100; push ax; popf; fninit; fldcw [bx];
+     * inc cx; inc cx */
+    static const char code[] =
+        "\x9c\x58\x0d\x00\x01\x50\x9d\xdb\xe3\xd9\x2f\x41\x41";
+    static const uint16_t words[2] = {0x037e, 0x037f}; /* IE unmasked; all masked */
+
+    for (int i = 0; i < 2; i++) {
+        uint16_t sp = 0x800, bx = 0x1800, cx = 0;
+        test_x86_step_trace trace;
+        uc_engine *uc;
+        uc_hook hook;
+
+        memset(&trace, 0, sizeof(trace));
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, 0, 0x2000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        OK(uc_mem_write(uc, 0x1800, &words[i], 2));
+        OK(uc_reg_write(uc, UC_X86_REG_SP, &sp));
+        OK(uc_reg_write(uc, UC_X86_REG_BX, &bx));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_step_trace_hook,
+                       &trace, 1, 0));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_CX, &cx));
+        /* a trap after fninit, then one after fldcw, then the incs */
+        TEST_CHECK(trace.count >= 3 && trace.ip[0] == 0x1009 &&
+                   trace.ip[1] == 0x100b && trace.ip[2] == 0x100c && cx == 2);
+        TEST_MSG("control word %04x: %d traps at %04x %04x %04x, cx %u",
+                 words[i], trace.count, trace.ip[0], trace.ip[1], trace.ip[2],
+                 cx);
+        OK(uc_close(uc));
+    }
+}
+
 /* What makes an MMX or SSE instruction undefined comes before CR0.TS: with
  * CR0.EM set, with SSE not enabled in CR4, and for 3DNow!, which this
  * processor does not have, the instruction is #UD when TS is set too. The
@@ -23319,6 +23359,7 @@ TEST_LIST = {
      test_x86_helper_store_fault_keeps_rip},
     {"test_x86_fstp_m80_stores_all_or_nothing",
      test_x86_fstp_m80_stores_all_or_nothing},
+    {"test_x86_single_step_after_fldcw", test_x86_single_step_after_fldcw},
     {"test_x86_undefined_before_task_switched",
      test_x86_undefined_before_task_switched},
     {"test_x86_context_tiles", test_x86_context_tiles},

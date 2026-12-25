@@ -14,7 +14,8 @@
  * register. WRFSBASE and WRGSBASE check their base. Of several loads of SS
  * in a row only the first holds the single-step trap back. A near CALL to a
  * non-canonical target has its stack fault first. Outside 64-bit code an
- * access is checked against the limit and type of its segment.
+ * access is checked against the limit and type of its segment. A single
+ * step traps after an instruction that changes the x87 exception masks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -956,9 +957,17 @@ static void gen_x87_pop(DisasContext *s)
 static void gen_x87_exc_resync(DisasContext *s)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGLabel *same = gen_new_label(tcg_ctx);
-    TCGv_i32 flags = tcg_temp_new_i32(tcg_ctx);
+    TCGLabel *same;
+    TCGv_i32 flags;
 
+    if (s->tf || s->base.singlestep_enabled) {
+        /* A single step ends the block at this instruction with its trap,
+         * and the next block is looked up with the flags as they are by
+         * then. Leaving from here would take the trap with it. */
+        return;
+    }
+    same = gen_new_label(tcg_ctx);
+    flags = tcg_temp_new_i32(tcg_ctx);
     gen_update_cc_op(s);
     tcg_gen_ld_i32(tcg_ctx, flags, tcg_ctx->cpu_env,
                    offsetof(CPUX86State, hflags));
