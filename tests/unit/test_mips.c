@@ -1581,6 +1581,85 @@ static void test_micromips_multiple_words_alignment(void)
     }
 }
 
+/* A branch in the last word of a page, with its delay slot in the first of
+ * the next. The branch is changed to lead elsewhere, by uc_mem_write or by
+ * the guest's own store. The page of the delay slot is not written, so what
+ * was translated there stays, and has to lead to the new target. */
+static void test_mips_branch_changed_at_page_end(void)
+{
+    enum { Base = 0x10000, Branch = Base + 0xffc, Slot = Base + 0x1000,
+           First = Base + 0x1010, Second = Base + 0x1020,
+           End = Base + 0x1030, Store = Base + 0x40 };
+    /* taken each: beq $0,$0; bne $a0,$0; beql $0,$0; bnel $a0,$0;
+     * bgezal $0; bltz $a1 */
+    static const uint32_t branches[] = {0x10000000, 0x14800000, 0x50000000,
+                                        0x54800000, 0x04110000, 0x04a00000};
+    /* the kinds above, then j and jal */
+    enum { Kinds = sizeof(branches) / sizeof(branches[0]) + 2 };
+
+    for (unsigned big = 0; big < 2; ++big) {
+        for (unsigned kind = 0; kind < Kinds; ++kind) {
+            uint32_t page[16] = {0}, store[2];
+            uc_engine *uc;
+
+            page[0] = 0x24420001;                    /* addiu $v0,$v0,1 */
+            page[4] = 0x24030001;                    /* addiu $v1,$0,1 */
+            page[5] = 0x10000006;                    /* b End; nop */
+            page[8] = 0x24030002;                    /* addiu $v1,$0,2 */
+            page[9] = 0x10000002;                    /* b End; nop */
+            store[0] = 0xad070000;                   /* sw $a3,0($t0) */
+            store[1] = 0;
+            OK(uc_open(UC_ARCH_MIPS,
+                       UC_MODE_MIPS32 |
+                           (big ? UC_MODE_BIG_ENDIAN : UC_MODE_LITTLE_ENDIAN),
+                       &uc));
+            OK(uc_mem_map(uc, Base, 0x2000, UC_PROT_ALL));
+            for (unsigned i = 0; i < 16; ++i) {
+                page[i] = big ? BEINT32(page[i]) : LEINT32(page[i]);
+            }
+            for (unsigned i = 0; i < 2; ++i) {
+                store[i] = big ? BEINT32(store[i]) : LEINT32(store[i]);
+            }
+            OK(uc_mem_write(uc, Slot, page, sizeof(page)));
+            OK(uc_mem_write(uc, Store, store, sizeof(store)));
+            for (unsigned run = 0; run < 8; ++run) {
+                const unsigned second = run & 1;
+                const uint32_t to = second ? Second : First;
+                const uint32_t zero = 0, one = 1, minus = UINT32_MAX;
+                const uint32_t at = Branch;
+                uint32_t word, v0 = 0, v1 = 0;
+
+                if (kind < Kinds - 2) {
+                    word = branches[kind] | (((to - Slot) >> 2) & 0xffff);
+                } else {
+                    word = (kind == Kinds - 2 ? 0x08000000 : 0x0c000000) |
+                           ((to >> 2) & 0x3ffffff);
+                }
+                if (run < 4) {
+                    const uint32_t bytes = big ? BEINT32(word) : LEINT32(word);
+                    OK(uc_mem_write(uc, Branch, &bytes, sizeof(bytes)));
+                } else {
+                    OK(uc_reg_write(uc, UC_MIPS_REG_A3, &word));
+                    OK(uc_reg_write(uc, UC_MIPS_REG_T0, &at));
+                    OK(uc_emu_start(uc, Store, Store + 8, 0, 0));
+                }
+                OK(uc_reg_write(uc, UC_MIPS_REG_V0, &zero));
+                OK(uc_reg_write(uc, UC_MIPS_REG_V1, &zero));
+                OK(uc_reg_write(uc, UC_MIPS_REG_A0, &one));
+                OK(uc_reg_write(uc, UC_MIPS_REG_A1, &minus));
+                OK(uc_emu_start(uc, Branch, End, 0, 0));
+                OK(uc_reg_read(uc, UC_MIPS_REG_V0, &v0));
+                OK(uc_reg_read(uc, UC_MIPS_REG_V1, &v1));
+                TEST_CHECK(v0 == 1 && v1 == 1 + second);
+                TEST_MSG("big %u kind %u run %u: the delay slot ran %u times, "
+                         "target %u for %u",
+                         big, kind, run, v0, v1, 1 + second);
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {
     {"test_mips_store_in_delay_slot", test_mips_store_in_delay_slot},
     {"test_mips_context_restore_delay_slot",
@@ -1608,6 +1687,8 @@ TEST_LIST = {
     {"test_micromips64r6_generic", test_micromips64r6_generic},
     {"test_micromips_r6_lsa_align_encodings", test_micromips_r6_lsa_align_encodings},
     {"test_mips_dsp_maq_full_accumulator", test_mips_dsp_maq_full_accumulator},
+    {"test_mips_branch_changed_at_page_end",
+     test_mips_branch_changed_at_page_end},
     {"test_mips_stop_at_branch", test_mips_stop_at_branch},
     {"test_mips_stop_at_delay_slot", test_mips_stop_at_delay_slot},
     {"test_mips_el_ori", test_mips_el_ori},

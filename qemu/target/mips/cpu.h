@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-25: a block in a delay slot is
+ * looked up by the target of its branch. */
 #ifndef MIPS_CPU_H
 #define MIPS_CPU_H
 
@@ -1264,7 +1266,21 @@ static inline void cpu_get_tb_cpu_state(CPUMIPSState *env, target_ulong *pc,
                                         target_ulong *cs_base, uint32_t *flags)
 {
     *pc = env->active_tc.PC;
-    *cs_base = 0;
+    /* A block that begins in a delay slot has the target of the branch in
+     * front of it in its code, unless that is in a register. The branch may
+     * lie on another page, and may be changed there without this block
+     * being dropped: the target is part of what the block is looked up by,
+     * as npc is on SPARC. */
+    switch (env->hflags & MIPS_HFLAG_BMASK_BASE) {
+    case MIPS_HFLAG_B:
+    case MIPS_HFLAG_BC:
+    case MIPS_HFLAG_BL:
+        *cs_base = env->btarget;
+        break;
+    default:
+        *cs_base = 0;
+        break;
+    }
     *flags = env->hflags & (MIPS_HFLAG_TMASK | MIPS_HFLAG_BMASK |
                             MIPS_HFLAG_HWRENA_ULR);
 }
