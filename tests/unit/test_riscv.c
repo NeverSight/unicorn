@@ -1,4 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-23: register access in a context. */
+/* Modified by NeverD contributors, 2026-12-25: register access in a context;
+   the length of illegal encodings. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -1024,7 +1025,77 @@ static void test_riscv_context_fp_status(void)
     OK(uc_close(uc));
 }
 
+typedef struct {
+    int calls;
+    uint32_t size;
+} told_size;
+
+static void note_size(uc_engine *uc, uint64_t address, uint32_t size,
+                      void *user_data)
+{
+    told_size *told = user_data;
+
+    told->calls++;
+    told->size = size;
+}
+
+/* An encoding has the length its low bits give it, also where it is no
+ * instruction. A halfword of zeroes had a length of 0: one code hook was
+ * told so, and of two hooks none was called. */
+static void test_riscv_illegal_encoding_size(void)
+{
+    static const struct {
+        uc_mode mode;
+        int model;
+        uint32_t code;
+        uint32_t size;
+    } cases[] = {
+        {UC_MODE_RISCV32, UC_CPU_RISCV32_ANY, 0x00000000, 2},
+        {UC_MODE_RISCV64, UC_CPU_RISCV64_ANY, 0x00000000, 2},
+        {UC_MODE_RISCV64, UC_CPU_RISCV64_ANY, 0x0001001c, 2},
+        {UC_MODE_RISCV64, UC_CPU_RISCV64_ANY, 0x00019c00, 2},
+        {UC_MODE_RISCV64, UC_CPU_RISCV64_ANY, 0xffffffff, 4},
+        /* c.lbu, which this CPU does not have */
+        {UC_MODE_RISCV64, UC_CPU_RISCV64_SIFIVE_U54, 0x00018000, 2},
+    };
+
+    for (size_t i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); ++i) {
+        const int hooks = 1 + (int)(i & 1);
+        told_size told[2] = {{0, 0}, {0, 0}};
+        uint64_t pc = 0;
+        uint8_t code[4];
+        uc_engine *uc;
+        uc_hook hook;
+
+        for (int b = 0; b < 4; ++b) {
+            code[b] = (uint8_t)(cases[i / 2].code >> (8 * b));
+        }
+        OK(uc_open(UC_ARCH_RISCV, cases[i / 2].mode, &uc));
+        OK(uc_ctl_set_cpu_model(uc, cases[i / 2].model));
+        OK(uc_mem_map(uc, code_start, code_len, UC_PROT_ALL));
+        OK(uc_mem_write(uc, code_start, code, sizeof(code)));
+        for (int h = 0; h < hooks; ++h) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, note_size, &told[h], 1,
+                           0));
+        }
+        uc_assert_err(UC_ERR_EXCEPTION,
+                      uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+        OK(uc_reg_read(uc, UC_RISCV_REG_PC, &pc));
+        TEST_CHECK(pc == code_start);
+        for (int h = 0; h < hooks; ++h) {
+            TEST_CHECK(told[h].calls == 1 &&
+                       told[h].size == cases[i / 2].size);
+            TEST_MSG("%08x, hook %d of %d: %d calls, size %u for %u",
+                     cases[i / 2].code, h + 1, hooks, told[h].calls,
+                     told[h].size, cases[i / 2].size);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_riscv_context_fp_status", test_riscv_context_fp_status},
+             {"test_riscv_illegal_encoding_size",
+              test_riscv_illegal_encoding_size},
              
     {"test_riscv32_nop", test_riscv32_nop},
     {"test_riscv64_nop", test_riscv64_nop},
