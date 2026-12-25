@@ -1,5 +1,6 @@
-/* Modified by NeverD contributors, 2026-12-25: a block in a delay slot is
- * looked up by the target of its branch. */
+/* Modified by NeverD contributors, 2026-12-25: what the translator reads of
+ * the CPU beside the flags of a block; a block in a delay slot is looked up
+ * by the target of its branch. */
 #ifndef MIPS_CPU_H
 #define MIPS_CPU_H
 
@@ -1261,6 +1262,26 @@ void itc_reconfigure(struct MIPSITUState *tag);
 
 /* helper.c */
 target_ulong exception_resume_pc(CPUMIPSState *env);
+
+/* What the translator reads of the CPU that neither its model fixes nor
+ * the flags of a block hold: a change of it makes uc_ctl_flush_tb drop the
+ * blocks made before. */
+#define UC_TRANSLATOR_STATE_WORDS 10
+static inline void cpu_translator_state(const CPUMIPSState *env,
+                                        uint32_t *words)
+{
+    words[0] = env->CP0_Config1;
+    words[1] = env->CP0_Config2;
+    words[2] = env->CP0_Config3;
+    words[3] = env->CP0_Config4;
+    words[4] = env->CP0_Config5;
+    words[5] = env->active_fpu.fcr31 &
+               ((1u << FCR31_NAN2008) | (1u << FCR31_ABS2008));
+    words[6] = (uint32_t)env->PAMask;
+    words[7] = (uint32_t)((uint64_t)env->PAMask >> 32);
+    words[8] = env->CP0_VPEControl;
+    words[9] = env->CP0_VPEConf0;
+}
 
 static inline void cpu_get_tb_cpu_state(CPUMIPSState *env, target_ulong *pc,
                                         target_ulong *cs_base, uint32_t *flags)

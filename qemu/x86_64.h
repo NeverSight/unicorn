@@ -1281,6 +1281,8 @@
 #define tb_invalidate_phys_range tb_invalidate_phys_range_x86_64
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_x86_64
 #define tb_page_write_misses_code tb_page_write_misses_code_x86_64
+#define tb_check_code tb_check_code_x86_64
+#define ram_page_or_null ram_page_or_null_x86_64
 #define tb_check_watchpoint tb_check_watchpoint_x86_64
 #define cpu_io_recompile cpu_io_recompile_x86_64
 #define tb_flush_jmp_cache tb_flush_jmp_cache_x86_64

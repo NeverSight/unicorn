@@ -22,6 +22,8 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  *  Modified by NeverD contributors, 2026-12-24: exception callbacks end the
  *  record of a run they started; a run clears the jump cache it finds raw.
+ *  Modified by NeverD contributors, 2026-12-25: a block that a flush kept is
+ *  compared with memory when it is looked up.
  */
 
 #include "qemu/osdep.h"
@@ -201,6 +203,7 @@ TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
                                    uint32_t cf_mask)
 {
     struct uc_struct *uc = cpu->uc;
+    TranslationBlock *tb;
     tb_page_addr_t phys_pc;
     struct tb_desc desc;
     uint32_t h;
@@ -217,7 +220,14 @@ TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
     }
     desc.phys_page1 = phys_pc & TARGET_PAGE_MASK;
     h = tb_hash_func(phys_pc, pc, flags, cf_mask, *cpu->trace_dstate);
-    return qht_lookup_custom(uc, &cpu->uc->tcg_ctx->tb_ctx.htable, &desc, h, tb_lookup_cmp);
+    tb = qht_lookup_custom(uc, &cpu->uc->tcg_ctx->tb_ctx.htable, &desc, h, tb_lookup_cmp);
+    /* Every block is found here first after uc_ctl_flush_tb, which clears
+     * the jump cache; the ones it is linked to are looked at with it. */
+    if (tb && unlikely(tb->checked_at < uc->tb_flush_epoch) &&
+        !tb_check_code(uc, tb)) {
+        return NULL;
+    }
+    return tb;
 }
 
 void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)

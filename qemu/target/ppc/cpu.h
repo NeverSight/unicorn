@@ -4,6 +4,8 @@
  *  Copyright (c) 2003-2007 Jocelyn Mayer
  *  Modified by NeverD contributors, 2026-12-23: the ISA 2.06 BCD assist
  *  instruction flag.
+ *  Modified by NeverD contributors, 2026-12-25: what the translator reads
+ *  of the CPU beside the flags of a block.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2416,6 +2418,18 @@ void cpu_write_xer(CPUPPCState *env, target_ulong xer);
  * have PPC_SEGMENT_64B.
  */
 #define is_book3s_arch2x(ctx) (!!((ctx)->insns_flags & PPC_SEGMENT_64B))
+
+/* What the translator reads of the CPU that neither its model fixes nor
+ * the flags of a block hold: a change of it makes uc_ctl_flush_tb drop the
+ * blocks made before. */
+#define UC_TRANSLATOR_STATE_WORDS 3
+static inline void cpu_translator_state(const CPUPPCState *env,
+                                        uint32_t *words)
+{
+    words[0] = !!(env->spr[SPR_LPCR] & LPCR_GTSE);
+    words[1] = (uint32_t)env->spr[SPR_BOOKE_DBCR0];
+    words[2] = (uint32_t)((uint64_t)env->spr[SPR_BOOKE_DBCR0] >> 32);
+}
 
 static inline void cpu_get_tb_cpu_state(CPUPPCState *env, target_ulong *pc,
                                         target_ulong *cs_base, uint32_t *flags)

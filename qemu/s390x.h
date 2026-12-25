@@ -1281,6 +1281,8 @@
 #define tb_invalidate_phys_range tb_invalidate_phys_range_s390x
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_s390x
 #define tb_page_write_misses_code tb_page_write_misses_code_s390x
+#define tb_check_code tb_check_code_s390x
+#define ram_page_or_null ram_page_or_null_s390x
 #define tb_check_watchpoint tb_check_watchpoint_s390x
 #define cpu_io_recompile cpu_io_recompile_s390x
 #define tb_flush_jmp_cache tb_flush_jmp_cache_s390x

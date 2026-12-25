@@ -9,7 +9,7 @@
  *  Modified by NeverD contributors, 2026-12-24: find_memory_mapping, with
  *  a direct lookup of the section.
  *  Modified by NeverD contributors, 2026-12-25: the pairs of blocks that
- *  share host storage are counted.
+ *  share host storage are counted; ram_page_or_null.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -521,6 +521,23 @@ static QEMU_NOINLINE MemoryRegion *find_iommu_mapping(struct uc_struct *uc,
 
     return flatview_translate(uc, fv, address, &xlat, &len, false,
                               MEMTXATTRS_UNSPECIFIED);
+}
+
+/* The host address of the guest page at RAM address ADDR, or NULL when no
+ * block of RAM holds it. */
+const uint8_t *ram_page_or_null(struct uc_struct *uc, ram_addr_t addr)
+{
+    RAMBlock *block = uc->ram_list.mru_block;
+
+    if (block && addr - block->offset < block->max_length) {
+        return ramblock_ptr(block, addr - block->offset);
+    }
+    RAMBLOCK_FOREACH(block) {
+        if (addr - block->offset < block->max_length) {
+            return ramblock_ptr(block, addr - block->offset);
+        }
+    }
+    return NULL;
 }
 
 /* The region ADDRESS is mapped in, or NULL. The slow path of every access

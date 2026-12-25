@@ -3,6 +3,7 @@
  *
  * Copyright (c) 2008 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: cache recovery data and emit TB prefixes.
+ * Modified by NeverD contributors, 2026-12-25: hold the size of a block's header.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -885,6 +886,13 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
     uintptr_t align = s->uc->qemu_icache_linesize;
     TranslationBlock *tb;
     void *next;
+
+#if defined(TARGET_X86_64) && HOST_LONG_BITS == 64
+    /* Three cache lines. With a fourth, many a small block and the next lie
+     * 512 bytes apart and meet in the same few sets of the caches: loops
+     * over 64 to 1024 of them took twice as long on an Intel E-core. */
+    QEMU_BUILD_BUG_ON(sizeof(TranslationBlock) > 192);
+#endif
 
  retry:
     tb = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, align);

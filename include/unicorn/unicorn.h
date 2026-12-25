@@ -601,7 +601,9 @@ typedef enum uc_control_type {
     // Invalidate a tb cache at a specific address
     // Write: @args = (uint64_t, uint64_t)
     UC_CTL_TB_REMOVE_CACHE,
-    // Invalidate all translation blocks.
+    // Make the next run execute the code that memory holds, also where it was
+    // written without the engine's knowledge, through a pointer given to
+    // uc_mem_map_ptr. A translation block whose code is unchanged may be kept.
     // No arguments.
     UC_CTL_TB_FLUSH,
     // Invalidate all TLB cache entries and translation blocks.
