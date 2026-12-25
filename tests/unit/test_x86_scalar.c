@@ -3177,6 +3177,174 @@ static void test_loop_register_forms(void)
     }
 }
 
+/* CMOVcc and SETcc in a loop body read the host's flags where the loop is
+ * lowered. The instruction that sets them can be a CMP, a TEST, a NEG, or
+ * an ADD or SUB of two registers, and between the two can lie instructions
+ * that leave the flags alone. A SUB of a constant can be lowered to an
+ * instruction that keeps the carry, and a constant copy to one that writes
+ * the flags, so neither may stand there: such a loop stays in translated
+ * code, and gives the same answer. Every condition is read through each
+ * combination and in front of each kind of latch, in an engine that can
+ * lower the loop and in one that a block hook keeps in translated code. */
+static void test_loop_flag_readers(void)
+{
+    enum { Sources = 9, Between = 9, Readers = 3 };
+    static const struct {
+        uint8_t bytes[5];
+        uint8_t size;
+        bool rex_w;
+    } sources[Sources] = {
+        {{0x39, 0xd0}, 2, true},                   /* cmp eax, edx */
+        {{0x83, 0xf8, 0x40}, 3, true},             /* cmp eax, 0x40 */
+        {{0x85, 0xd0}, 2, true},                   /* test eax, edx */
+        {{0xa9, 0x00, 0x00, 0x01, 0x80}, 5, true}, /* test eax, 0x80010000 */
+        {{0xf7, 0xda}, 2, true},                   /* neg edx */
+        {{0x29, 0xc2}, 2, true},                   /* sub edx, eax */
+        {{0x01, 0xc2}, 2, true},                   /* add edx, eax */
+        {{0x83, 0xea, 0x01}, 3, true},             /* sub edx, 1 */
+        {{0x21, 0xc2}, 2, true},                   /* and edx, eax */
+    }, between[Between] = {
+        {{0}, 0, false},
+        {{0x89, 0xc6}, 2, true},                    /* mov esi, eax */
+        {{0x0f, 0xb6, 0xf0}, 3, false},             /* movzx esi, al */
+        {{0xf7, 0xd6}, 2, true},                    /* not esi */
+        {{0x8d, 0x70, 0x05}, 3, true},              /* lea esi, [eax + 5] */
+        {{0x0f, 0x42, 0xf0}, 3, true},              /* cmovb esi, eax */
+        {{0xbe, 0x00, 0x00, 0x00, 0x00}, 5, false}, /* mov esi, 0 */
+        {{0x31, 0xc6}, 2, true}, /* xor esi, eax, whose flags are the ones read */
+        /* rol esi, 5, which changes CF and OF and whose host form can be
+         * one that changes neither */
+        {{0xc1, 0xc6, 0x05}, 3, true},
+    };
+    uint32_t seed = 40961;
+
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const bool wide = mode == 2;
+        uc_engine *engines[2];
+        uc_hook hook;
+        const int regs[] = {
+            mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+            mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+            mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+            mode ? UC_X86_REG_RDX : UC_X86_REG_EDX,
+            mode ? UC_X86_REG_RSI : UC_X86_REG_ESI,
+            mode ? UC_X86_REG_RDI : UC_X86_REG_EDI,
+            mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+            UC_X86_REG_EFLAGS,
+        };
+
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32,
+                       &engines[r]));
+            OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+        for (unsigned run = 0; run < Sources * Between * Readers * 16 * 3;
+             ++run) {
+            const unsigned condition = run % 16;
+            const unsigned reader = run / 16 % Readers;
+            const unsigned gap = run / 16 / Readers % Between;
+            const unsigned source = run / 16 / Readers / Between % Sources;
+            /* INC and CMP, which a lowered loop needs here; SUB; DEC */
+            const unsigned latch = run / 16 / Readers / Between / Sources;
+            uint8_t code[48];
+            unsigned n = 0, body;
+
+            code[n++] = 0x90; /* the loop starts a block of its own */
+            body = n;
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x01; /* add (r/e)ax, (r/e)bx */
+            code[n++] = 0xd8;
+            code[n++] = 0xc1; /* rol edx, 3 */
+            code[n++] = 0xc2;
+            code[n++] = 3;
+            if (wide && sources[source].rex_w) {
+                code[n++] = 0x48;
+            }
+            memcpy(code + n, sources[source].bytes, sources[source].size);
+            n += sources[source].size;
+            if (wide && between[gap].rex_w) {
+                code[n++] = 0x48;
+            }
+            memcpy(code + n, between[gap].bytes, between[gap].size);
+            n += between[gap].size;
+            if (reader == 0) {
+                if (wide) {
+                    code[n++] = 0x48;
+                }
+                code[n++] = 0x0f; /* cmovcc (r/e)di, (r/e)ax */
+                code[n++] = 0x40 + condition;
+                code[n++] = 0xf8;
+            } else {
+                /* setcc bl; or setcc ah, which is not SPL */
+                code[n++] = 0x0f;
+                code[n++] = 0x90 + condition;
+                code[n++] = reader == 1 ? 0xc3 : 0xc4;
+            }
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x01; /* add (r/e)di, (r/e)si */
+            code[n++] = 0xf7;
+            if (latch == 0) {
+                code[n++] = 0xff; /* inc ecx; cmp ecx, 23 */
+                code[n++] = 0xc1;
+                code[n++] = 0x83;
+                code[n++] = 0xf9;
+                code[n++] = 23;
+            } else if (latch == 1) {
+                code[n++] = 0x83; /* sub ecx, 1 */
+                code[n++] = 0xe9;
+                code[n++] = 1;
+            } else {
+                code[n++] = 0xff; /* dec ecx */
+                code[n++] = 0xc9;
+            }
+            code[n] = 0x75; /* jne body */
+            code[n + 1] = (uint8_t)(body - (n + 2));
+            n += 2;
+
+            const uint64_t values[] = {
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                latch ? 23 : 0,
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+            };
+            for (unsigned r = 0; r < 2; ++r) {
+                uc_engine *uc = engines[r];
+                OK(uc_mem_write(uc, Code, code, n));
+                for (unsigned k = 0; k < 6; ++k) {
+                    uint32_t lo = values[k];
+                    if (mode) {
+                        OK(uc_reg_write(uc, regs[k], &values[k]));
+                    } else {
+                        OK(uc_reg_write(uc, regs[k], &lo));
+                    }
+                }
+                /* every third run stops inside the lowered loop */
+                OK(uc_emu_start(uc, Code, Code + n, 0, run % 3 ? 0 : 101));
+            }
+            for (unsigned k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {
+                const bool full = mode && regs[k] != UC_X86_REG_EFLAGS;
+                const uint64_t lowered = read_reg(engines[0], regs[k], full);
+                const uint64_t translated = read_reg(engines[1], regs[k], full);
+                TEST_CHECK(lowered == translated);
+                TEST_MSG("mode=%u source=%u between=%u reader=%u condition=%u "
+                         "reg=%u: %" PRIx64 " and %" PRIx64,
+                         mode, source, gap, reader, condition, k, lowered,
+                         translated);
+            }
+        }
+        OK(uc_close(engines[0]));
+        OK(uc_close(engines[1]));
+    }
+}
+
 static void test_conditional_loop(void)
 {
     /* test al,0x80 / jz skip / add ebx,edx / add eax,13 / dec ecx / jnz.
@@ -4679,6 +4847,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"loops32", test_loops32},
              {"loops64", test_loops64},
              {"loop_register_forms", test_loop_register_forms},
+             {"loop_flag_readers", test_loop_flag_readers},
              {"ascending_loops", test_ascending_loops},
              {"descending_bounds", test_descending_bounds},
              {"conditional_carry", test_conditional_carry},

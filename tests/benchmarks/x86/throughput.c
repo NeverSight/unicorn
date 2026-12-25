@@ -94,6 +94,7 @@ enum workload {
     x87_transcendental,
     extend,
     count_shift,
+    select_loop,
     workload_count
 };
 
@@ -114,7 +115,7 @@ static const char *const names[] = {
     "signed-count", "counted-memory", "counted-array", "counted-calls",
     "pointer-chain", "limit-program", "limit-memory", "string-scan",
     "string-compare", "create-step", "create-observed", "x87-arith",
-    "sse-arith", "x87-transcendental", "extend", "count-shift"};
+    "sse-arith", "x87-transcendental", "extend", "count-shift", "select"};
 
 static bool absolute_links(enum workload w)
 {
@@ -124,7 +125,7 @@ static bool absolute_links(enum workload w)
 static bool increasing(enum workload w)
 {
     return w == ascending || w == unsigned_bound || w == signed_bound ||
-           w == extend || w == count_shift;
+           w == extend || w == count_shift || w == select_loop;
 }
 
 static bool repeated_start(enum workload w)
@@ -235,6 +236,11 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     static const uint8_t widen[] = {0x0f, 0xbe, 0xf0, 0x01, 0xf0, 0x0f, 0xb7,
                                     0xf2, 0x31, 0xf0, 0x01, 0xd8, 0x83, 0xc2,
                                     3,    0xff, 0xc3, 0x39, 0xcb};
+    /* add eax,ebx / cmp eax,edx / cmova edx,eax / seta al / add edx,3 /
+     * inc ebx / cmp ebx,ecx */
+    static const uint8_t choose[] = {0x01, 0xd8, 0x39, 0xd0, 0x0f, 0x47,
+                                     0xd0, 0x0f, 0x97, 0xc0, 0x83, 0xc2,
+                                     3,    0xff, 0xc3, 0x39, 0xcb};
     /* The counter is ECX here, so that it is the count as well:
      * add eax,ecx / rol eax,cl / mov esi,edx / shr esi,cl / add eax,esi /
      * xor eax,edx / add edx,3 / inc ecx / cmp ecx,ebx */
@@ -329,6 +335,9 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             } else if (w == count_shift) {
                 body = shifts;
                 size = sizeof(shifts);
+            } else if (w == select_loop) {
+                body = choose;
+                size = sizeof(choose);
             } else if (increasing(w)) {
                 body = ascend;
                 size = sizeof(ascend);
@@ -404,6 +413,14 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             p->a = (uint32_t)(value + ((uint32_t)p->d >> count)) ^
                    (uint32_t)p->d;
             p->instructions += 10;
+        } else if (w == select_loop) {
+            uint32_t value = (uint32_t)p->a + i;
+            bool above = value > (uint32_t)p->d;
+            if (above) {
+                p->d = value;
+            }
+            p->a = (value & ~0xffu) | above;
+            p->instructions += 8;
         } else if (increasing(w)) {
             p->a = (uint32_t)(p->a + i) ^ p->d;
             p->instructions += 6;

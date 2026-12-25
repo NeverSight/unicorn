@@ -2128,35 +2128,51 @@ static int decode_loop_body_op(const uint8_t *code, unsigned available,
     if (available && code64 && (code[0] & 0xf0) == 0x40) {
         rex = code[n++];
     }
-    if (n + 2 <= available) {
-        unsigned op = code[n];
-        if (op == 0x0f && n + 3 <= available) {
-            switch (code[n + 1]) {
-            case 0xb6:
-                kind = SC_MOVZX8;
-                break;
-            case 0xb7:
-                kind = SC_MOVZX16;
-                break;
-            case 0xbe:
-                kind = SC_MOVSX8;
-                break;
-            case 0xbf:
-                kind = SC_MOVSX16;
-                break;
-            default:
-                break;
+    if (n + 3 <= available && code[n] == 0x0f) {
+        /* n is at the ModR/M byte behind a two-byte opcode */
+        unsigned op = code[n + 1];
+        n += 2;
+        switch (op) {
+        case 0xb6:
+            kind = SC_MOVZX8;
+            break;
+        case 0xb7:
+            kind = SC_MOVZX16;
+            break;
+        case 0xbe:
+            kind = SC_MOVSX8;
+            break;
+        case 0xbf:
+            kind = SC_MOVSX16;
+            break;
+        default:
+            if ((op & 0xf0) == 0x90) {
+                kind = SC_SETCC;
             }
-            n += 2;
-        } else if (op == 0x63 && (rex & 8)) {
+            break;
+        }
+    } else if (n + 2 <= available) {
+        unsigned op = code[n];
+        n += 1;
+        if (op == 0x63 && (rex & 8)) {
             kind = SC_MOVSXD;
-            n += 1;
         } else if (op == 0xf7 || op == 0xd3) {
-            kind = (op == 0xf7 ? group3 : by_cl)[(code[n + 1] >> 3) & 7];
-            n += 1;
+            kind = (op == 0xf7 ? group3 : by_cl)[(code[n] >> 3) & 7];
         }
     }
-    if (kind != SC_INVALID && code[n] >= 0xc0) {
+    if (kind == SC_SETCC && code[n] >= 0xc0) {
+        /* SETcc of a byte register other than AH to BH. */
+        unsigned rm = (code[n] & 7) | ((rex & 1) << 3);
+        if (rex || rm < 4) {
+            *insn = (X86ScalarInsn){
+                .op = SC_SETCC,
+                .condition = code[n - 1] & X86_CONDITION_MASK,
+                .dst = rm,
+                .src = rm,
+            };
+            return n + 1;
+        }
+    } else if (kind != SC_INVALID && code[n] >= 0xc0) {
         unsigned modrm = code[n];
         unsigned reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
         unsigned rm = (modrm & 7) | ((rex & 1) << 3);
@@ -2178,7 +2194,7 @@ static int decode_loop_body_op(const uint8_t *code, unsigned available,
     return decode_loop_op(code, available, code64, insn);
 }
 
-/* An operation decode_loop_body_op alone yields. */
+/* An operation decode_loop_body_op alone yields, that reads no flag. */
 static inline bool loop_body_op(const X86ScalarInsn *op)
 {
     return op->op >= SC_MOVZX8 && op->op <= SC_ROR_CL;
@@ -2206,6 +2222,51 @@ static bool loop_comparison(const X86ScalarInsn *op)
     return op->op == SC_CMP ||
            ((op->op == SC_ALU_LOAD || op->op == SC_ALU_STORE) &&
             op->arithmetic == SC_CMP);
+}
+
+/* The operation a CMOV or SETcc at index i takes its flags from, or -1.
+ * Between the two only operations may lie that leave the flags alone in
+ * the guest and are one host instruction that does the same. The source
+ * is one whose host instruction sets every flag a condition reads as the
+ * guest's does: CMP, TEST and NEG, and ADD, SUB, AND, OR or XOR of two
+ * registers. With a constant these can become INC, DEC, LEA or a zero
+ * extension, and a constant copy XOR. A shift, a rotate or a multiplication
+ * leaves flags undefined that the host's core types fill in differently. */
+static int loop_flag_source(const X86ScalarLoop *loop, unsigned i)
+{
+    while (i) {
+        const X86ScalarInsn *op = &loop->ops[--i];
+        switch (op->op) {
+        case SC_MOV:
+            if (op->immediate) {
+                return -1;
+            }
+            break;
+        case SC_LEA:
+        case SC_CMOV:
+        case SC_SETCC:
+        case SC_MOVZX8:
+        case SC_MOVZX16:
+        case SC_MOVSX8:
+        case SC_MOVSX16:
+        case SC_MOVSXD:
+        case SC_NOT:
+            break;
+        case SC_CMP:
+        case SC_TEST:
+        case SC_NEG:
+            return i;
+        case SC_ADD:
+        case SC_SUB:
+        case SC_AND:
+        case SC_OR:
+        case SC_XOR:
+            return op->immediate ? -1 : (int)i;
+        default:
+            return loop_comparison(op) ? (int)i : -1;
+        }
+    }
+    return -1;
 }
 
 static bool loop_select_op(const X86ScalarInsn *op)
@@ -2963,6 +3024,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->vector_writes = 0;
     loop->carry = -1;
     loop->count_cl = false;
+    loop->flag_sources = 0;
     loop->memory = call ? &loop->stack : NULL;
     loop->table_ops = 0;
     loop->table_access = 0;
@@ -2985,23 +3047,22 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             loop->written |= 1u << op->dst;
             continue;
         }
-        if (op->op == SC_CMOV) {
-            /* Use the host comparison directly. A register copy between
-             * CMP and CMOV preserves flags. A constant copy can lower to
-             * XOR, so leave it to TCG. The latch CMP kills these flags. */
-            unsigned prev = i;
-            while (prev && loop->ops[prev - 1].op == SC_MOV &&
-                   !loop->ops[prev - 1].immediate) {
-                --prev;
-            }
-            if (!loop->limit || loop->select || loop->joins || call || !prev ||
-                loop->ops[prev - 1].op != SC_CMP ||
-                !(env->features[FEAT_1_EDX] & CPUID_CMOV)) {
+        if (op->op == SC_CMOV || op->op == SC_SETCC) {
+            /* Use the host's flags directly. The latch writes the flags
+             * anew, and what a DEC keeps of them is the carry, which is
+             * saved behind its last writer as in any other body. */
+            int source = loop_flag_source(loop, i);
+            if (loop->select || loop->joins || call || source < 0 ||
+                (op->op == SC_CMOV &&
+                 !(env->features[FEAT_1_EDX] & CPUID_CMOV))) {
                 return false;
             }
+            loop->flag_sources |= 1u << source;
             loop->used |= (1u << op->dst) | (1u << op->src);
             loop->written |= 1u << op->dst;
-            loop->access |= X86_LOOP_CMOV;
+            if (op->op == SC_CMOV) {
+                loop->access |= X86_LOOP_CMOV;
+            }
             continue;
         }
         if (op->op == SC_PACKED) {

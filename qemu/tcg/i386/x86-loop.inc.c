@@ -117,7 +117,11 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
         break;
     case SC_TEST:
     case SC_TEST_BYTE:
-        /* TEST only clears the live carry, already initialized to zero. */
+        /* TEST only clears the live carry, already initialized to zero.
+         * One whose flags a CMOV or SETcc reads is tcg_out_loop_test's. */
+        return;
+    case SC_SETCC:
+        tcg_out_modrm(s, OPC_SETCC | op->condition, 0, dst);
         return;
     case SC_MOVZX8:
         tcg_out_ext8u(s, dst, regs[op->src]);
@@ -181,6 +185,21 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
     }
     if (carry) {
         tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, TCG_REG_EDX);
+    }
+}
+
+/* A TEST of registers or of a register and a constant, for the CMOV or
+ * SETcc behind it. */
+static void tcg_out_loop_test(TCGContext *s, const X86ScalarInsn *op,
+                              const TCGReg *regs)
+{
+    int w = op->wide ? P_REXW : 0;
+
+    if (op->immediate) {
+        tcg_out_modrm(s, OPC_GRP3_Ev | w, EXT3_TEST, regs[op->dst]);
+        tcg_out32(s, op->value);
+    } else {
+        tcg_out_modrm(s, OPC_TESTL | w, regs[op->src], regs[op->dst]);
     }
 }
 
@@ -618,6 +637,9 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
                 tcg_out_loop_op(s, op, regs, dst, false, table, regs[op->index],
                                 op->scale, loop.table.value);
             }
+        } else if (loop.ops[i].op == SC_TEST &&
+                   (loop.flag_sources & (1u << i))) {
+            tcg_out_loop_test(s, &loop.ops[i], regs);
         } else {
             tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
                             !recover && loop.carry == (int)i, TCG_REG_RAX,
