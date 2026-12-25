@@ -1,4 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-19: release optional hook metadata. */
+/* Modified by NeverD contributors, 2026-12-24: find_memory_mapping is defined in exec.c. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 #ifndef UNICORN_COMMON_H
 #define UNICORN_COMMON_H
@@ -187,17 +188,8 @@ static uc_err uc_set_tlb(struct uc_struct *uc, int mode)
     return UC_ERR_OK;
 }
 
-MemoryRegion *find_memory_mapping(struct uc_struct *uc, hwaddr address)
-{
-    hwaddr xlat = 0;
-    hwaddr len = 1;
-    MemoryRegion *mr = address_space_translate(&uc->address_space_memory, address, &xlat, &len, false, MEMTXATTRS_UNSPECIFIED);
-
-    if (mr == &uc->io_mem_unassigned) {
-        return NULL;
-    }
-    return mr;
-}
+/* In exec.c, next to the lookup it uses. */
+MemoryRegion *find_memory_mapping(struct uc_struct *uc, hwaddr address);
 
 void softfloat_init(void);
 static inline void uc_common_init(struct uc_struct* uc)

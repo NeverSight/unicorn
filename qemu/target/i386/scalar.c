@@ -280,6 +280,64 @@ static inline uintptr_t scalar_resident_ram(CPUX86State *env, target_ulong addr,
     return (uintptr_t)addr + entry->addend;
 }
 
+/* A page that holds translated code takes its stores through the slow
+ * path, which looks for code under each one, and so does a page of
+ * executable memory that has not been written since it was filled in.
+ * The part of such a page that holds no code can be written directly:
+ * nothing is translated while a host loop runs, so what is free of code
+ * when the loop is entered stays so until it leaves. Returns the host
+ * address of ADDR, with the page offsets that bound the free bytes
+ * around it, or zero. */
+static uintptr_t scalar_code_page_ram(CPUX86State *env, target_ulong addr,
+                                      unsigned access, unsigned *first,
+                                      unsigned *end)
+{
+    uc_engine *uc = env->uc;
+    int mmu = cpu_mmu_index(env, false);
+    const target_ulong page = addr & TARGET_PAGE_MASK;
+    const target_ulong tag = page | TLB_NOTDIRTY;
+    CPUTLBEntry *entry = tlb_entry(env, mmu, addr);
+
+    /* The one slow flag that stands for code, and no other. */
+    if (entry->addr_write != tag) {
+        entry = NULL;
+        for (unsigned i = 0; i < CPU_VTLB_SIZE; ++i) {
+            CPUTLBEntry *victim = &env_tlb(env)->d[mmu].vtable[i];
+            if (victim->addr_write == tag) {
+                entry = victim;
+                break;
+            }
+        }
+    }
+    if (!entry ||
+        ((access & X86_LOOP_READ) && entry->addr_read != page)) {
+        return 0;
+    }
+    uintptr_t host = (uintptr_t)addr + entry->addend;
+    hwaddr paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+    MemoryRegion *mr = uc->memory_mapping(uc, paddr);
+    RAMBlock *ram = mr ? mr->ram_block : NULL;
+    /* A write to aliased storage can change code of another mapping. */
+    if (!ram || ram->host_aliases || host < (uintptr_t)ram->host ||
+        host - (uintptr_t)ram->host >= ram->used_length) {
+        return 0;
+    }
+    *first = 0;
+    *end = TARGET_PAGE_SIZE;
+    if ((mr->perms & UC_PROT_EXEC) &&
+        !tb_page_code_free_range(uc,
+                                 ram->offset + (host - (uintptr_t)ram->host),
+                                 first, end)) {
+        return 0;
+    }
+    if (!*first && *end == TARGET_PAGE_SIZE &&
+        mr->priority >= uc->snapshot_level) {
+        /* No code at all: the first store would have found that out. */
+        entry->addr_write = page;
+    }
+    return host;
+}
+
 static inline target_ulong scalar_load_word(const void *p, bool wide)
 {
     /* ldl_le_p returns signed int. A dword load clears the high half. */
@@ -1487,10 +1545,14 @@ static bool scalar_same_operand(const X86ScalarInsn *a, const X86ScalarInsn *b)
 
 static bool scalar_writes_register(const X86ScalarInsn *op)
 {
+    /* The byte operations that store, and those with a constant where
+     * the others name a register, write none either. */
     return op->op != SC_CMP && op->op != SC_TEST && op->op != SC_TEST_BYTE &&
            op->op != SC_STORE && op->op != SC_ALU_STORE &&
            !(op->op == SC_ALU_LOAD && op->arithmetic == SC_CMP) &&
-           op->op != SC_TABLE_IMM;
+           op->op != SC_TABLE_IMM && op->op != SC_STORE8 &&
+           op->op != SC_ALU_STORE8 && op->op != SC_ALU_IMM8 &&
+           op->op != SC_ONE_MEM8;
 }
 
 /* Source registers other than dst. Memory addresses are handled by
@@ -1867,6 +1929,22 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
         return 0;
     }
     uintptr_t ptr = scalar_resident_ram(env, addr, access);
+    if (!ptr && (access & X86_LOOP_WRITE) && !(access & X86_LOOP_STACK)) {
+        /* Translated code on the page leaves the rest of it to the loop. */
+        unsigned first, end;
+        ptr = scalar_code_page_ram(env, addr, access, &first, &end);
+        if (ptr && (first || end != TARGET_PAGE_SIZE)) {
+            if (offset + width > end) {
+                return 0;
+            }
+            if (access & X86_LOOP_INDEXED) {
+                cpu->loop_window_start = (addr & TARGET_PAGE_MASK) + first;
+                cpu->loop_window_limit = end - first - width;
+                return ptr - offset + first;
+            }
+            return ptr;
+        }
+    }
     if (ptr && (access & X86_LOOP_STACK)) {
         /* A leaf may reuse the CALL's return word only on a private stack.
          * Match the translation to its unaliased RAM allocation, with both
@@ -1890,11 +1968,10 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
 /* Check a single contiguous span before each iteration. Every address
  * must use the same entry registers and scale. Anchor the span at the
  * lowest displacement even when the first load is in the middle. */
-static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
+static bool scalar_loop_span(X86ScalarLoop *loop, const X86ScalarInsn *op,
+                             unsigned width, unsigned access)
 {
     const X86ScalarInsn *mem = loop->memory;
-
-    unsigned width = scalar_memory_width(op);
     unsigned span = loop->access >> X86_LOOP_WIDTH_SHIFT;
 
     if ((loop->written & (1u << op->src)) ||
@@ -1923,8 +2000,14 @@ static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
         loop->access |= X86_LOOP_INDEXED;
     }
     loop->access &= (1u << X86_LOOP_WIDTH_SHIFT) - 1;
-    loop->access |= (span << X86_LOOP_WIDTH_SHIFT) | scalar_memory_access(op);
+    loop->access |= (span << X86_LOOP_WIDTH_SHIFT) | access;
     return true;
+}
+
+static bool scalar_loop_memory(X86ScalarLoop *loop, const X86ScalarInsn *op)
+{
+    return scalar_loop_span(loop, op, scalar_memory_width(op),
+                            scalar_memory_access(op));
 }
 
 /* Only linear loops with a final CMP can use an auxiliary table. Find
@@ -2111,6 +2194,395 @@ static int decode_loop_op(const uint8_t *code, unsigned available, bool code64,
     return n + 3;
 }
 
+/* The memory operand whose ModR/M byte is at code[n]: a base with an
+ * optional scaled index and displacement, which is what decode_scalar
+ * takes. Returns the offset behind it, 0 for a form that stays with TCG
+ * and -1 where the bytes run out. */
+static int decode_loop_memory(const uint8_t *code, unsigned n,
+                              unsigned available, unsigned rex,
+                              X86ScalarInsn *insn)
+{
+    unsigned modrm, rm, bytes;
+
+    if (n == available) {
+        return -1;
+    }
+    modrm = code[n++];
+    if (modrm >= 0xc0) {
+        return 0;
+    }
+    rm = (modrm & 7) | ((rex & 1) << 3);
+    if ((modrm & 7) == 4) {
+        if (n == available) {
+            return -1;
+        }
+        unsigned sib = code[n++];
+        rm = (sib & 7) | ((rex & 1) << 3);
+        insn->index = ((sib >> 3) & 7) | ((rex & 2) << 2);
+        insn->indexed = insn->index != R_ESP;
+        insn->scale = sib >> 6;
+    }
+    if (modrm < 0x40 && (rm & 7) == 5) {
+        return 0;
+    }
+    insn->src = rm;
+    bytes = modrm >= 0x80 ? 4 : modrm >= 0x40 ? 1 : 0;
+    if (n + bytes > available) {
+        return -1;
+    }
+    if (bytes) {
+        insn->value = bytes == 1 ? (int8_t)code[n]
+                                 : (int32_t)ldl_le_p(code + n);
+    }
+    return n + bytes;
+}
+
+/* Byte forms of MOV and of ADD, OR, AND, SUB and XOR, to a byte register
+ * or to memory, from a byte register, a constant or memory, and of NOT,
+ * NEG, INC and DEC and the shifts and rotates by a constant, of a byte
+ * register or of memory. AH, CH, DH and BH stay with TCG, and so do ADC,
+ * SBB, CMP, RCL and RCR. Returns as decode_scalar does. */
+static int decode_loop_byte_op(const uint8_t *code, unsigned available,
+                               bool code64, X86ScalarInsn *insn)
+{
+    unsigned n = 0, rex = 0, op, reg, rm;
+    X86ScalarOp arithmetic;
+    int end;
+
+    if (available && code64 && (code[0] & 0xf0) == 0x40) {
+        rex = code[n++];
+    }
+    if (n + 2 > available) {
+        return 0;
+    }
+    op = code[n++];
+    *insn = (X86ScalarInsn){ 0 };
+    if (op < 0x38 && (op & 7) == 4) {
+        /* op AL,imm8 */
+        arithmetic = group1[op >> 3];
+        if (arithmetic == SC_INVALID || arithmetic == SC_CMP) {
+            return 0;
+        }
+        insn->op = SC_ALU8;
+        insn->arithmetic = arithmetic;
+        insn->dst = R_EAX;
+        insn->immediate = true;
+        insn->value = code[n];
+        return n + 1;
+    }
+    if (op >= 0xb0 && op <= 0xb7) {
+        /* MOV r8,imm8 */
+        rm = (op & 7) | ((rex & 1) << 3);
+        if (!rex && rm >= 4) {
+            return 0;
+        }
+        insn->op = SC_ALU8;
+        insn->arithmetic = SC_MOV;
+        insn->dst = rm;
+        insn->immediate = true;
+        insn->value = code[n];
+        return n + 1;
+    }
+    reg = ((code[n] >> 3) & 7) | ((rex & 4) << 1);
+    rm = (code[n] & 7) | ((rex & 1) << 3);
+    if (op == 0xc6) {
+        /* MOV r/m8,imm8 */
+        if (code[n] & 0x38) {
+            return 0;
+        }
+        insn->arithmetic = SC_MOV;
+        if (code[n] >= 0xc0) {
+            if (!rex && rm >= 4) {
+                return 0;
+            }
+            if (n + 2 > available) {
+                return -1;
+            }
+            insn->op = SC_ALU8;
+            insn->dst = rm;
+            insn->immediate = true;
+            insn->value = code[n + 1];
+            return n + 2;
+        }
+        end = decode_loop_memory(code, n, available, rex, insn);
+        if (end <= 0) {
+            return end;
+        }
+        if ((unsigned)end == available) {
+            return -1;
+        }
+        insn->op = SC_ALU_IMM8;
+        insn->imm8 = code[end];
+        return end + 1;
+    }
+    if (op == 0xf6 || op == 0xfe || op == 0xc0 || op == 0xd0) {
+        static const uint8_t group2[8] = {
+            SC_ROL, SC_ROR, SC_INVALID, SC_INVALID,
+            SC_SHL, SC_SHR, SC_INVALID, SC_SAR,
+        };
+        const unsigned digit = (code[n] >> 3) & 7;
+        const bool shift = op == 0xc0 || op == 0xd0;
+        unsigned kind;
+
+        /* The field these go in holds six bits. */
+        QEMU_BUILD_BUG_ON(SC_NEG >= 64 || SC_ROR >= 64);
+        if (shift) {
+            kind = group2[digit];
+        } else if (op == 0xf6) {
+            kind = digit == 2 ? SC_NOT : digit == 3 ? SC_NEG : SC_INVALID;
+        } else {
+            kind = digit == 0 ? SC_INC : digit == 1 ? SC_DEC : SC_INVALID;
+        }
+        if (kind == SC_INVALID) {
+            return 0;
+        }
+        insn->arithmetic = kind;
+        if (code[n] >= 0xc0) {
+            if (!rex && rm >= 4) {
+                return 0;
+            }
+            insn->op = SC_ONE8;
+            insn->dst = rm;
+            end = n + 1;
+        } else {
+            end = decode_loop_memory(code, n, available, rex, insn);
+            if (end <= 0) {
+                return end;
+            }
+            insn->op = SC_ONE_MEM8;
+        }
+        if (shift) {
+            unsigned count = 1;
+            if (op == 0xc0) {
+                if ((unsigned)end == available) {
+                    return -1;
+                }
+                count = code[end++] & 31;
+            }
+            /* Up to seven the carry is the last bit that left the byte.
+             * A count of zero writes no flag, and from eight on the
+             * flags are not ones to take from the host. */
+            if (count < 1 || count > 7) {
+                return 0;
+            }
+            if (insn->op == SC_ONE8) {
+                insn->value = count;
+            } else {
+                insn->imm8 = count;
+            }
+        }
+        return end;
+    }
+    if (op == 0x80) {
+        arithmetic = group1[(code[n] >> 3) & 7];
+        if (arithmetic == SC_INVALID || arithmetic == SC_CMP) {
+            return 0;
+        }
+        insn->arithmetic = arithmetic;
+        if (code[n] >= 0xc0) {
+            if (!rex && rm >= 4) {
+                return 0;
+            }
+            if (n + 2 > available) {
+                return -1;
+            }
+            insn->op = SC_ALU8;
+            insn->dst = rm;
+            insn->immediate = true;
+            insn->value = code[n + 1];
+            return n + 2;
+        }
+        end = decode_loop_memory(code, n, available, rex, insn);
+        if (end <= 0) {
+            return end;
+        }
+        if ((unsigned)end == available) {
+            return -1;
+        }
+        insn->op = SC_ALU_IMM8;
+        insn->imm8 = code[end];
+        return end + 1;
+    }
+    if (op == 0x88 || op == 0x8a) {
+        if (!rex && reg >= 4) {
+            return 0;
+        }
+        if (code[n] >= 0xc0) {
+            /* MOV r8,r8 in either encoding */
+            if (!rex && rm >= 4) {
+                return 0;
+            }
+            insn->op = SC_ALU8;
+            insn->arithmetic = SC_MOV;
+            insn->dst = op & 2 ? reg : rm;
+            insn->src = op & 2 ? rm : reg;
+            return n + 1;
+        }
+        insn->op = op == 0x88 ? SC_STORE8 : SC_LOAD8_LOW;
+    } else if (op < 0x34 && (op & 5) == 0) {
+        /* op r/m8,r8 and op r8,r/m8 */
+        arithmetic = group1[op >> 3];
+        if (arithmetic == SC_INVALID || arithmetic == SC_CMP ||
+            (!rex && reg >= 4)) {
+            return 0;
+        }
+        insn->arithmetic = arithmetic;
+        if (code[n] >= 0xc0) {
+            if (!rex && rm >= 4) {
+                return 0;
+            }
+            insn->op = SC_ALU8;
+            insn->dst = op & 2 ? reg : rm;
+            insn->src = op & 2 ? rm : reg;
+            return n + 1;
+        }
+        insn->op = op & 2 ? SC_ALU_LOAD8 : SC_ALU_STORE8;
+    } else {
+        return 0;
+    }
+    end = decode_loop_memory(code, n, available, rex, insn);
+    if (end > 0) {
+        insn->dst = reg;
+    }
+    return end;
+}
+
+/* A byte operation. */
+static inline bool loop_byte_op(const X86ScalarInsn *op)
+{
+    return op->op >= SC_LOAD8_LOW && op->op <= SC_ONE8;
+}
+
+/* Whether one always writes the carry, as the host's instruction then
+ * does: the arithmetic, NEG, and the shifts and rotates, whose count is
+ * never zero. INC and DEC keep it, and NOT and MOV write no flag. */
+static inline bool loop_byte_carry(const X86ScalarInsn *op)
+{
+    switch (op->op) {
+    case SC_ALU_LOAD8:
+    case SC_ALU_STORE8:
+        return true;
+    case SC_ALU_IMM8:
+    case SC_ALU8:
+        return op->arithmetic != SC_MOV;
+    case SC_ONE_MEM8:
+    case SC_ONE8:
+        return op->arithmetic == SC_NEG ||
+               (op->arithmetic >= SC_SHL && op->arithmetic <= SC_ROR);
+    default:
+        return false;
+    }
+}
+
+static inline unsigned loop_byte_access(const X86ScalarInsn *op)
+{
+    switch (op->op) {
+    case SC_LOAD8_LOW:
+    case SC_ALU_LOAD8:
+        return X86_LOOP_READ;
+    case SC_STORE8:
+        return X86_LOOP_WRITE;
+    case SC_ALU_IMM8:
+        return op->arithmetic == SC_MOV ? X86_LOOP_WRITE
+                                        : X86_LOOP_READ | X86_LOOP_WRITE;
+    case SC_ALU_STORE8:
+    case SC_ONE_MEM8:
+        return X86_LOOP_READ | X86_LOOP_WRITE;
+    default:
+        return 0;
+    }
+}
+
+/* Register operations a loop body can hold beyond those the first pass
+ * executes: the extensions, NOT, NEG, and the shifts and rotates by CL,
+ * all with register operands. Everything else is decode_loop_op's. */
+static int decode_loop_body_op(const uint8_t *code, unsigned available,
+                               bool code64, X86ScalarInsn *insn)
+{
+    static const X86ScalarOp group3[8] = { [2] = SC_NOT, [3] = SC_NEG };
+    static const X86ScalarOp by_cl[8] = {
+        [0] = SC_ROL_CL, [1] = SC_ROR_CL, [4] = SC_SHL_CL, [5] = SC_SHR_CL,
+        [7] = SC_SAR_CL,
+    };
+    unsigned n = 0, rex = 0;
+    X86ScalarOp kind = SC_INVALID;
+
+    if (available && code64 && (code[0] & 0xf0) == 0x40) {
+        rex = code[n++];
+    }
+    if (n + 3 <= available && code[n] == 0x0f) {
+        /* n is at the ModR/M byte behind a two-byte opcode */
+        unsigned op = code[n + 1];
+        n += 2;
+        switch (op) {
+        case 0xb6:
+            kind = SC_MOVZX8;
+            break;
+        case 0xb7:
+            kind = SC_MOVZX16;
+            break;
+        case 0xbe:
+            kind = SC_MOVSX8;
+            break;
+        case 0xbf:
+            kind = SC_MOVSX16;
+            break;
+        default:
+            if ((op & 0xf0) == 0x90) {
+                kind = SC_SETCC;
+            }
+            break;
+        }
+    } else if (n + 2 <= available) {
+        unsigned op = code[n];
+        n += 1;
+        if (op == 0x63 && (rex & 8)) {
+            kind = SC_MOVSXD;
+        } else if (op == 0xf7 || op == 0xd3) {
+            kind = (op == 0xf7 ? group3 : by_cl)[(code[n] >> 3) & 7];
+        }
+    }
+    if (kind == SC_SETCC && code[n] >= 0xc0) {
+        /* SETcc of a byte register other than AH to BH. */
+        unsigned rm = (code[n] & 7) | ((rex & 1) << 3);
+        if (rex || rm < 4) {
+            *insn = (X86ScalarInsn){
+                .op = SC_SETCC,
+                .condition = code[n - 1] & X86_CONDITION_MASK,
+                .dst = rm,
+                .src = rm,
+            };
+            return n + 1;
+        }
+    } else if (kind != SC_INVALID && code[n] >= 0xc0) {
+        unsigned modrm = code[n];
+        unsigned reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+        unsigned rm = (modrm & 7) | ((rex & 1) << 3);
+        bool byte_source = kind == SC_MOVZX8 || kind == SC_MOVSX8;
+
+        /* Without a REX prefix the byte registers 4 to 7 are AH to BH. */
+        if (!(byte_source && !rex && rm >= 4)) {
+            *insn = (X86ScalarInsn){ .op = kind, .wide = (rex & 8) != 0 };
+            if (kind <= SC_MOVSXD) {
+                insn->dst = reg;
+                insn->src = rm;
+            } else {
+                insn->dst = rm;
+                insn->src = kind >= SC_SHL_CL ? R_ECX : rm;
+            }
+            return n + 1;
+        }
+    }
+    int size = decode_loop_byte_op(code, available, code64, insn);
+    return size ? size : decode_loop_op(code, available, code64, insn);
+}
+
+/* An operation decode_loop_body_op alone yields, that reads no flag. */
+static inline bool loop_body_op(const X86ScalarInsn *op)
+{
+    return op->op >= SC_MOVZX8 && op->op <= SC_ROR_CL;
+}
+
 static bool scalar_loop_backedge(const X86ScalarInsn *op)
 {
     if (op->op != SC_JCC) {
@@ -2133,6 +2605,51 @@ static bool loop_comparison(const X86ScalarInsn *op)
     return op->op == SC_CMP ||
            ((op->op == SC_ALU_LOAD || op->op == SC_ALU_STORE) &&
             op->arithmetic == SC_CMP);
+}
+
+/* The operation a CMOV or SETcc at index i takes its flags from, or -1.
+ * Between the two only operations may lie that leave the flags alone in
+ * the guest and are one host instruction that does the same. The source
+ * is one whose host instruction sets every flag a condition reads as the
+ * guest's does: CMP, TEST and NEG, and ADD, SUB, AND, OR or XOR of two
+ * registers. With a constant these can become INC, DEC, LEA or a zero
+ * extension, and a constant copy XOR. A shift, a rotate or a multiplication
+ * leaves flags undefined that the host's core types fill in differently. */
+static int loop_flag_source(const X86ScalarLoop *loop, unsigned i)
+{
+    while (i) {
+        const X86ScalarInsn *op = &loop->ops[--i];
+        switch (op->op) {
+        case SC_MOV:
+            if (op->immediate) {
+                return -1;
+            }
+            break;
+        case SC_LEA:
+        case SC_CMOV:
+        case SC_SETCC:
+        case SC_MOVZX8:
+        case SC_MOVZX16:
+        case SC_MOVSX8:
+        case SC_MOVSX16:
+        case SC_MOVSXD:
+        case SC_NOT:
+            break;
+        case SC_CMP:
+        case SC_TEST:
+        case SC_NEG:
+            return i;
+        case SC_ADD:
+        case SC_SUB:
+        case SC_AND:
+        case SC_OR:
+        case SC_XOR:
+            return op->immediate ? -1 : (int)i;
+        default:
+            return loop_comparison(op) ? (int)i : -1;
+        }
+    }
+    return -1;
 }
 
 static bool loop_select_op(const X86ScalarInsn *op)
@@ -2445,7 +2962,8 @@ static bool scalar_loop_stride(X86ScalarLoop *loop, bool code64)
     for (unsigned i = at + 1; i < loop->body; ++i) {
         X86ScalarInsn *op = &loop->ops[i];
         if ((op->op != SC_TABLE_IMM && op->dst == reg) ||
-            (scalar_sources(op) & (1u << reg))) {
+            ((loop_body_op(op) ? 1u << op->src : scalar_sources(op)) &
+             (1u << reg))) {
             return false;
         }
         if (scalar_memory_access(op)) {
@@ -2463,7 +2981,7 @@ static bool scalar_loop_stride(X86ScalarLoop *loop, bool code64)
                 }
                 op->value = disp;
             }
-        } else if (!scalar_register_op(op)) {
+        } else if (!scalar_register_op(op) && !loop_body_op(op)) {
             return false;
         }
     }
@@ -2637,7 +3155,15 @@ static bool scalar_countdown_step(X86CountdownRun *run,
     }
     for (unsigned i = 0; i < n - 2; ++i) {
         const X86ScalarInsn *op = &ops[i];
-        unsigned mask = 1u << op->dst;
+        unsigned mask;
+
+        /* Nothing else is taken, and of some other operations dst is a
+         * constant, not a register to make a mask of. */
+        if (op->op != SC_INC && op->op != SC_DEC && op->op != SC_LEA &&
+            op->op != SC_ADD && op->op != SC_SUB) {
+            return false;
+        }
+        mask = 1u << op->dst;
         if (op->dst == counter->dst ||
             ((written & mask) && !!(wide & mask) != op->wide)) {
             return false;
@@ -2768,8 +3294,8 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             offset = tb->size;
             break;
         }
-        int size = decode_loop_op(code + offset, tb->size - offset, code64,
-                                  &loop->ops[i]);
+        int size = decode_loop_body_op(code + offset, tb->size - offset,
+                                       code64, &loop->ops[i]);
         if (size <= 0) {
             return false;
         }
@@ -2888,6 +3414,9 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->vectors = 0;
     loop->vector_writes = 0;
     loop->carry = -1;
+    loop->count_cl = false;
+    loop->carry_kept = 0;
+    loop->flag_sources = 0;
     loop->memory = call ? &loop->stack : NULL;
     loop->table_ops = 0;
     loop->table_access = 0;
@@ -2910,23 +3439,22 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             loop->written |= 1u << op->dst;
             continue;
         }
-        if (op->op == SC_CMOV) {
-            /* Use the host comparison directly. A register copy between
-             * CMP and CMOV preserves flags. A constant copy can lower to
-             * XOR, so leave it to TCG. The latch CMP kills these flags. */
-            unsigned prev = i;
-            while (prev && loop->ops[prev - 1].op == SC_MOV &&
-                   !loop->ops[prev - 1].immediate) {
-                --prev;
-            }
-            if (!loop->limit || loop->select || loop->joins || call || !prev ||
-                loop->ops[prev - 1].op != SC_CMP ||
-                !(env->features[FEAT_1_EDX] & CPUID_CMOV)) {
+        if (op->op == SC_CMOV || op->op == SC_SETCC) {
+            /* Use the host's flags directly. The latch writes the flags
+             * anew, and what a DEC keeps of them is the carry, which is
+             * saved behind its last writer as in any other body. */
+            int source = loop_flag_source(loop, i);
+            if (loop->select || loop->joins || call || source < 0 ||
+                (op->op == SC_CMOV &&
+                 !(env->features[FEAT_1_EDX] & CPUID_CMOV))) {
                 return false;
             }
+            loop->flag_sources |= 1u << source;
             loop->used |= (1u << op->dst) | (1u << op->src);
             loop->written |= 1u << op->dst;
-            loop->access |= X86_LOOP_CMOV;
+            if (op->op == SC_CMOV) {
+                loop->access |= X86_LOOP_CMOV;
+            }
             continue;
         }
         if (op->op == SC_PACKED) {
@@ -2939,6 +3467,46 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             loop->used |= 1u << op->dst;
             if (op->op == SC_POP) {
                 loop->written |= 1u << op->dst;
+            }
+            continue;
+        }
+        if (loop_byte_op(op)) {
+            unsigned access = loop_byte_access(op);
+            if (call || loop->select || loop->joins ||
+                (access && !scalar_loop_span(loop, op, 1, access))) {
+                return false;
+            }
+            if (op->op != SC_ALU_IMM8 && op->op != SC_ONE_MEM8) {
+                /* The others name a byte register in dst. */
+                loop->used |= 1u << op->dst;
+                if (op->op == SC_ALU8 && !op->immediate) {
+                    loop->used |= 1u << op->src;
+                }
+                if (op->op != SC_STORE8 && op->op != SC_ALU_STORE8) {
+                    loop->written |= 1u << op->dst;
+                }
+            }
+            if (loop_byte_carry(op)) {
+                /* The host's byte instruction sets CF as the guest's. */
+                loop->carry = i;
+            }
+            continue;
+        }
+        if (loop_body_op(op)) {
+            /* None of these is a leaf's operation, and a conditional
+             * region keeps to what it had. */
+            if (call || loop->select || loop->joins) {
+                return false;
+            }
+            loop->used |= (1u << op->dst) | (1u << op->src);
+            loop->written |= 1u << op->dst;
+            if (op->op >= SC_SHL_CL) {
+                loop->count_cl = true;
+                loop->carry_kept |= 1u << i;
+            } else if (op->op == SC_NEG) {
+                /* CF is set unless the operand was zero, on the host
+                 * as in the guest. */
+                loop->carry = i;
             }
             continue;
         }
@@ -2978,6 +3546,15 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
      * RAM window check spills before any operation of the next iteration. */
     if ((tb_cflags(tb) & CF_UC_COUNT) && loop->select) {
         return false;
+    }
+    /* A shift or rotate by CL writes the carry unless its count is zero.
+     * In front of a DEC, which keeps the carry, each one behind the last
+     * instruction that always writes it passes the saved carry on: the
+     * host instruction gets it as its carry in and gives its own back. */
+    if (counter->op != SC_DEC) {
+        loop->carry_kept = 0;
+    } else if (loop->carry >= 0) {
+        loop->carry_kept &= ~((2u << loop->carry) - 1);
     }
     /* A conditional result must not supply the carry for DEC. */
     if ((loop->written & (1u << counter->dst)) ||

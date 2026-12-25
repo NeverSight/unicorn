@@ -5,7 +5,8 @@
 /* Modified by NeverD contributors, 2026-12-19: execution state and contexts. */
 /* Modified by NeverD contributors, 2026-12-23: the flag for register access in a context. */
 /* Modified by NeverD contributors, 2026-12-24: the general registers and the run a callback started;
-   the exit lookup out of line; the blocks kept for the exits uc_ctl sets. */
+   the exit lookup out of line; the blocks kept for the exits uc_ctl sets; the last page with code
+   that was written. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -519,6 +520,11 @@ struct uc_struct {
     uint64_t nested_trace_pc;
     uint64_t nested_exit_pc;
     uint8_t nested_gprs[UC_GPR_STATE_MAX];
+    /* The page a write to translated code's page last asked about, and
+     * its descriptor, which lives until tb_cleanup. They stand at the end
+     * for every field in front of them to keep its place. */
+    uint64_t code_page_index;
+    void *code_page_desc;
 };
 
 /* Drops the blocks kept for the last run's exit: before a run with another

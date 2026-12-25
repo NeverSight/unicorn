@@ -3,6 +3,7 @@
 # Modified by NeverD contributors, 2026-12-23: rename every symbol two targets
 # define, and the aliases added by hand; the RISC-V carry-less multiply helpers;
 # the SPARC cpu_put_fsr.
+# Modified by NeverD contributors, 2026-12-24: tb_page_code_free_range.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -1853,6 +1854,7 @@ helper_wrmsr \
 helper_rdmsr \
 x86_api_msr_read \
 x86_api_msr_write \
+tb_page_code_free_range \
 helper_hlt \
 helper_monitor \
 helper_mwait \

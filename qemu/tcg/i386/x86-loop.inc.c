@@ -4,6 +4,21 @@
  */
 #include "scalar-loop.h"
 
+/* BT of a register with a constant bit number. */
+#define OPC_GRP8_EvIb (0xba | P_EXT)
+#define EXT8_BT 4
+/* Byte arithmetic: op r/m8,r8 plus (ARITH_FOO << 3) and its reverse two
+ * above it, and the byte load. */
+#define OPC_ARITH_EbGb (0x00)
+#define OPC_MOVB_GvEv (0x8a)
+/* NOT and NEG of a byte, INC and DEC of one, and its shifts and rotates
+ * by a constant, for an operand that is memory or names its own prefix. */
+#define OPC_UNARY_Eb (0xf6)
+#define OPC_INCDEC_Eb (0xfe)
+#define EXT4_INC 0
+#define EXT4_DEC 1
+#define OPC_SHIFT_EbIb (0xc0)
+
 /* Lower typed operands with the ordinary backend encoders. No guest register
  * number is used as a host register, including for the stack and frame. */
 static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
@@ -117,8 +132,167 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
         break;
     case SC_TEST:
     case SC_TEST_BYTE:
-        /* TEST only clears the live carry, already initialized to zero. */
+        /* TEST only clears the live carry, already initialized to zero.
+         * One whose flags a CMOV or SETcc reads is tcg_out_loop_test's. */
         return;
+    case SC_SETCC:
+        tcg_out_modrm(s, OPC_SETCC | op->condition, 0, dst);
+        return;
+    case SC_LOAD8_LOW:
+        tcg_out_modrm_sib_offset(s, OPC_MOVB_GvEv | P_REXB_R, dst, base, index,
+                                 scale, op->value - base_disp);
+        return;
+    case SC_STORE8:
+        tcg_out_modrm_sib_offset(s, OPC_MOVB_EvGv | P_REXB_R, dst, base, index,
+                                 scale, op->value - base_disp);
+        return;
+    case SC_ALU_LOAD8:
+    case SC_ALU_STORE8:
+        arith = arithmetic[op->arithmetic];
+        tcg_out_modrm_sib_offset(s,
+                                 (OPC_ARITH_EbGb + (arith << 3) +
+                                  (op->op == SC_ALU_LOAD8 ? 2 : 0)) |
+                                     P_REXB_R,
+                                 dst, base, index, scale,
+                                 op->value - base_disp);
+        goto byte_carry;
+    case SC_ALU_IMM8:
+        if (op->arithmetic == SC_MOV) {
+            tcg_out_modrm_sib_offset(s, OPC_MOVB_EvIz, 0, base, index, scale,
+                                     op->value - base_disp);
+            tcg_out8(s, op->imm8);
+            return;
+        }
+        arith = arithmetic[op->arithmetic];
+        tcg_out_modrm_sib_offset(s, OPC_ARITH_EbIb, arith, base, index, scale,
+                                 op->value - base_disp);
+        tcg_out8(s, op->imm8);
+        goto byte_carry;
+    case SC_ALU8:
+        if (op->arithmetic == SC_MOV) {
+            if (op->immediate) {
+                tcg_out_modrm(s, OPC_MOVB_EvIz | P_REXB_RM, 0, dst);
+                tcg_out8(s, op->value);
+            } else {
+                tcg_out_modrm(s, OPC_MOVB_EvGv | P_REXB_R | P_REXB_RM,
+                              regs[op->src], dst);
+            }
+            return;
+        }
+        arith = arithmetic[op->arithmetic];
+        if (op->immediate) {
+            tcg_out_modrm(s, OPC_ARITH_EbIb | P_REXB_RM, arith, dst);
+            tcg_out8(s, op->value);
+        } else {
+            tcg_out_modrm(s,
+                          (OPC_ARITH_EbGb + (arith << 3)) | P_REXB_R |
+                              P_REXB_RM,
+                          regs[op->src], dst);
+        }
+    byte_carry:
+        /* AND, OR and XOR clear the carry, which starts out as zero. */
+        if (arith == ARITH_AND || arith == ARITH_OR || arith == ARITH_XOR) {
+            return;
+        }
+        break;
+    case SC_ONE_MEM8:
+    case SC_ONE8: {
+        /* The guest's own instruction on the host's operand. */
+        const bool shift = op->arithmetic >= SC_SHL &&
+                           op->arithmetic <= SC_ROR;
+        int opc = shift ? OPC_SHIFT_EbIb : OPC_UNARY_Eb, digit;
+
+        switch (op->arithmetic) {
+        case SC_NOT:
+            digit = EXT3_NOT;
+            break;
+        case SC_NEG:
+            digit = EXT3_NEG;
+            break;
+        case SC_INC:
+            opc = OPC_INCDEC_Eb;
+            digit = EXT4_INC;
+            break;
+        case SC_DEC:
+            opc = OPC_INCDEC_Eb;
+            digit = EXT4_DEC;
+            break;
+        case SC_SHL:
+            digit = SHIFT_SHL;
+            break;
+        case SC_SHR:
+            digit = SHIFT_SHR;
+            break;
+        case SC_SAR:
+            digit = SHIFT_SAR;
+            break;
+        case SC_ROL:
+            digit = SHIFT_ROL;
+            break;
+        case SC_ROR:
+            digit = SHIFT_ROR;
+            break;
+        default:
+            g_assert_not_reached();
+        }
+        if (op->op == SC_ONE8) {
+            tcg_out_modrm(s, opc | P_REXB_RM, digit, dst);
+            if (shift) {
+                tcg_out8(s, op->value);
+            }
+        } else {
+            tcg_out_modrm_sib_offset(s, opc, digit, base, index, scale,
+                                     op->value - base_disp);
+            if (shift) {
+                tcg_out8(s, op->imm8);
+            }
+        }
+        /* NEG and the shifts write the carry; the others leave it. */
+        if (op->arithmetic != SC_NEG && !shift) {
+            return;
+        }
+        break;
+    }
+    case SC_MOVZX8:
+        tcg_out_ext8u(s, dst, regs[op->src]);
+        return;
+    case SC_MOVZX16:
+        tcg_out_ext16u(s, dst, regs[op->src]);
+        return;
+    case SC_MOVSX8:
+        tcg_out_ext8s(s, dst, regs[op->src], w);
+        return;
+    case SC_MOVSX16:
+        tcg_out_ext16s(s, dst, regs[op->src], w);
+        return;
+    case SC_MOVSXD:
+        tcg_out_ext32s(s, dst, regs[op->src]);
+        return;
+    case SC_NOT:
+        tcg_out_modrm(s, OPC_GRP3_Ev | w, EXT3_NOT, dst);
+        return;
+    case SC_NEG:
+        tcg_out_modrm(s, OPC_GRP3_Ev | w, EXT3_NEG, dst);
+        break;
+    case SC_SHL_CL:
+    case SC_SHR_CL:
+    case SC_SAR_CL:
+    case SC_ROL_CL:
+    case SC_ROR_CL: {
+        /* The count is the guest's CL, which the prefix keeps in the
+         * host's. No flag of these is ever taken: a count of zero
+         * leaves them as some earlier host instruction did. */
+        static const int shift[] = {
+            [SC_SHL_CL - SC_SHL_CL] = SHIFT_SHL,
+            [SC_SHR_CL - SC_SHL_CL] = SHIFT_SHR,
+            [SC_SAR_CL - SC_SHL_CL] = SHIFT_SAR,
+            [SC_ROL_CL - SC_SHL_CL] = SHIFT_ROL,
+            [SC_ROR_CL - SC_SHL_CL] = SHIFT_ROR,
+        };
+        tcg_debug_assert(regs[R_ECX] == TCG_REG_RCX);
+        tcg_out_modrm(s, OPC_SHIFT_cl | w, shift[op->op - SC_SHL_CL], dst);
+        return;
+    }
     case SC_ADD:
     case SC_SUB:
     case SC_XOR:
@@ -141,6 +315,21 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
     }
     if (carry) {
         tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, TCG_REG_EDX);
+    }
+}
+
+/* A TEST of registers or of a register and a constant, for the CMOV or
+ * SETcc behind it. */
+static void tcg_out_loop_test(TCGContext *s, const X86ScalarInsn *op,
+                              const TCGReg *regs)
+{
+    int w = op->wide ? P_REXW : 0;
+
+    if (op->immediate) {
+        tcg_out_modrm(s, OPC_GRP3_Ev | w, EXT3_TEST, regs[op->dst]);
+        tcg_out32(s, op->value);
+    } else {
+        tcg_out_modrm(s, OPC_TESTL | w, regs[op->src], regs[op->dst]);
     }
 }
 
@@ -349,8 +538,15 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tcg_out_countdown_run(s, tb, &loop);
         return;
     }
+    if (loop.count_cl) {
+        /* A count in CL has to be in the host's CL: the guest's RCX takes
+         * the first available register, which is RCX. */
+        tcg_debug_assert(available[0] == TCG_REG_RCX &&
+                         (loop.used & (1u << R_ECX)));
+        regs[R_ECX] = available[assigned++];
+    }
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
-        if (loop.used & (1u << r)) {
+        if ((loop.used & (1u << r)) && !(loop.count_cl && r == R_ECX)) {
             if (assigned == ARRAY_SIZE(available)) {
                 return;
             }
@@ -571,6 +767,23 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
                 tcg_out_loop_op(s, op, regs, dst, false, table, regs[op->index],
                                 op->scale, loop.table.value);
             }
+        } else if (loop.ops[i].op == SC_TEST &&
+                   (loop.flag_sources & (1u << i))) {
+            tcg_out_loop_test(s, &loop.ops[i], regs);
+        } else if (loop.ops[i].op == SC_ALU_IMM8 ||
+                   loop.ops[i].op == SC_ONE_MEM8) {
+            /* A constant is where the others have a register. */
+            tcg_out_loop_op(s, &loop.ops[i], regs, TCG_REG_RAX,
+                            !recover && loop.carry == (int)i, TCG_REG_RAX,
+                            index, scale, mem ? mem->value : 0);
+        } else if (loop.carry_kept & (1u << i)) {
+            /* The saved carry goes in as CF, a count of zero leaves it
+             * there, and whatever CF is then is saved again. */
+            tcg_out_modrm(s, OPC_GRP8_EvIb, EXT8_BT, TCG_REG_EDX);
+            tcg_out8(s, 0);
+            tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
+                            false, TCG_REG_RAX, index, scale, 0);
+            tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, TCG_REG_EDX);
         } else {
             tcg_out_loop_op(s, &loop.ops[i], regs, regs[loop.ops[i].dst],
                             !recover && loop.carry == (int)i, TCG_REG_RAX,

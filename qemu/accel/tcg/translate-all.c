@@ -6,7 +6,9 @@
  *  invalidation, code from devices and blocks a code fetch abandons.
  *  Modified by NeverD contributors, 2026-12-24: the lookup for an
  *  invalidation between runs leaves nothing in the guest; a block request
- *  clears the jump cache it finds raw.
+ *  clears the jump cache it finds raw; the bytes of a page that hold no
+ *  translated code, for x86 loops; a write to a page with code keeps the
+ *  descriptor it found.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1587,6 +1589,7 @@ void tb_cleanup(struct uc_struct *uc)
 {
     int i;
 
+    uc->code_page_desc = NULL;
     if (!uc->l1_map) {
         return;
     }
@@ -1930,6 +1933,52 @@ static void build_page_bitmap(struct uc_struct *uc, PageDesc *p)
         qemu_bitmap_set(p->code_bitmap, tb_start, tb_end - tb_start);
     }
 }
+
+#ifdef TARGET_I386
+/* The bytes around ADDR on its page that a write changes without
+ * invalidating a translation: *first is the page offset of the first of
+ * them and *end is one past the last. The rule is the one a write is
+ * held to in tb_invalidate_phys_page_range__locked. False where ADDR lies
+ * in translated code, and where the page holds a block without code,
+ * which any write to its page invalidates. */
+bool tb_page_code_free_range(struct uc_struct *uc, tb_page_addr_t addr,
+                             unsigned *first, unsigned *end)
+{
+    const unsigned at = addr & ~TARGET_PAGE_MASK;
+    PageDesc *p = page_find(uc, addr >> TARGET_PAGE_BITS);
+    unsigned lo = 0, hi = TARGET_PAGE_SIZE;
+    TranslationBlock *tb;
+    int n;
+
+    if (p) {
+        PAGE_FOR_EACH_TB(p, tb, n) {
+            unsigned tb_start, tb_end;
+
+            if (n == 0) {
+                tb_start = tb->pc & ~TARGET_PAGE_MASK;
+                tb_end = tb_start + tb_code_span(tb);
+                tb_start -= tb_code_before(tb);
+            } else {
+                tb_start = 0;
+                tb_end = (tb->pc + tb_code_span(tb)) & ~TARGET_PAGE_MASK;
+            }
+            if (tb_start == tb_end) {
+                return false;
+            }
+            if (tb_end <= at) {
+                lo = MAX(lo, tb_end);
+            } else if (tb_start > at) {
+                hi = MIN(hi, tb_start);
+            } else {
+                return false;
+            }
+        }
+    }
+    *first = lo;
+    *end = hi;
+    return true;
+}
+#endif
 
 /* add the tb in the target page and protect it if necessary
  *
@@ -2419,22 +2468,27 @@ void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t
     invalidate_phys_range(uc, start, end, 0);
 }
 
-/* len must be <= 8 and start must be a multiple of len.
- * Called via softmmu_template.h when code areas are written to with
- * iothread mutex not held.
- *
- * Call with all @pages in the range [@start, @start + len[ locked.
- */
-bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
-                                  tb_page_addr_t start, int len,
-                                  uintptr_t retaddr)
+/* The whole of tb_invalidate_phys_page_fast, for the writes it does not
+ * answer at once: the first ones to a page, the ones that touch code, and
+ * the ones to a page other than the last. */
+static QEMU_NOINLINE bool
+tb_invalidate_phys_page_slow(struct uc_struct *uc,
+                             struct page_collection *pages,
+                             tb_page_addr_t start, int len, uintptr_t retaddr)
 {
+    const tb_page_addr_t index = start >> TARGET_PAGE_BITS;
     PageDesc *p;
 
     assert_memory_lock();
 
-    p = page_find(uc, start >> TARGET_PAGE_BITS);
-    if (!p || !p->first_tb) {
+    p = page_find(uc, index);
+    if (!p) {
+        return false;
+    }
+    /* A descriptor lives until tb_cleanup. */
+    uc->code_page_index = index;
+    uc->code_page_desc = p;
+    if (!p->first_tb) {
         return false;
     }
 
@@ -2456,6 +2510,45 @@ bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *
                                               retaddr, 0);
     }
     return true;
+}
+
+/* len must be <= 8 and start must be a multiple of len.
+ * Called via softmmu_template.h when code areas are written to with
+ * iothread mutex not held.
+ *
+ * Call with all @pages in the range [@start, @start + len[ locked.
+ *
+ * Most writes to a page with code on it touch no code, and one page takes
+ * most of them in a row: data next to a routine, a buffer that a decoder
+ * on the same page fills. Those are answered here from the page's bitmap,
+ * with the descriptor the last write found and without a frame: the walk
+ * to the descriptor and the search of the bitmap were most of the 135
+ * instructions this took. Everything else goes the whole way.
+ */
+bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
+                                  tb_page_addr_t start, int len,
+                                  uintptr_t retaddr)
+{
+    const PageDesc *p = uc->code_page_desc;
+    const unsigned nr = start & ~TARGET_PAGE_MASK;
+    const unsigned bit = nr % BITS_PER_LONG;
+
+    /* The bits of a write shorter than a word are in one word of the
+     * bitmap or in two. */
+    if (likely(p && uc->code_page_index == start >> TARGET_PAGE_BITS &&
+               p->first_tb && p->code_bitmap && len > 0 &&
+               len < BITS_PER_LONG && nr + len <= TARGET_PAGE_SIZE)) {
+        const unsigned long *map = p->code_bitmap + nr / BITS_PER_LONG;
+        unsigned long bits = map[0] >> bit;
+
+        if (bit + len > BITS_PER_LONG) {
+            bits |= map[1] << (BITS_PER_LONG - bit);
+        }
+        if (!(bits & ((1ul << len) - 1))) {
+            return true;
+        }
+    }
+    return tb_invalidate_phys_page_slow(uc, pages, start, len, retaddr);
 }
 
 /* user-mode: call with mmap_lock held */

@@ -83,6 +83,9 @@ typedef struct X86ScalarLoop {
     unsigned vector_writes;
     int carry;
     bool reads_counter;
+    bool count_cl; /* An operation takes its count from CL. */
+    unsigned carry_kept; /* Counts by CL that pass the saved carry on. */
+    unsigned flag_sources; /* Operations a CMOV or SETcc reads the flags of. */
     unsigned stride_shift; /* Log2 of the positive counter increment. */
     uint8_t condition; /* Back edge with the counter on the left. */
     bool reversed;     /* The guest CMP has the limit on the left. */

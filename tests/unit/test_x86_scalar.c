@@ -2981,6 +2981,1185 @@ static void test_loop_cmov(void)
     }
 }
 
+/* Loop bodies with the register operations that the loop planner alone
+ * decodes: the extensions, NOT, NEG, and the shifts and rotates by CL. Each
+ * body runs in an engine that can lower its loop and in one that a block
+ * hook keeps in translated code, around the least number of trips a
+ * lowered loop takes, with every count that is zero under its mask and
+ * each one's neighbours, and with a budget that stops the run in the
+ * middle of the lowered loop, where the carry in front of a DEC is read
+ * from what the loop has saved of it: a NEG's, a shift's, or with a count
+ * of zero the one the loop was entered with. */
+static void test_loop_register_forms(void)
+{
+    enum { Forms = 14, FirstCount = 9 };
+    static const struct {
+        uint8_t bytes[3];
+        uint8_t size;
+        uint8_t narrow[3]; /* in 32-bit code, where the form does not exist */
+        uint8_t narrow_size;
+        bool rex_w; /* the wide variant takes REX.W */
+    } forms[Forms] = {
+        {{0x0f, 0xb6, 0xd0}, 3, {0}, 0, false}, /* movzx edx, al */
+        {{0x0f, 0xb7, 0xd0}, 3, {0}, 0, false}, /* movzx edx, ax */
+        {{0x0f, 0xbe, 0xd0}, 3, {0}, 0, true},  /* movsx edx, al */
+        {{0x0f, 0xbf, 0xd0}, 3, {0}, 0, true},  /* movsx edx, ax */
+        /* movsxd rdx, eax; movzx edx, bl in 32-bit code */
+        {{0x63, 0xd0}, 2, {0x0f, 0xb6, 0xd3}, 3, true},
+        /* movzx edx, sil, with its REX prefix; movzx edx, cl */
+        {{0x0f, 0xb6, 0xd6}, 3, {0x0f, 0xb6, 0xd1}, 3, false},
+        /* movzx edx, ah, which a REX prefix would make SPL */
+        {{0x0f, 0xb6, 0xd4}, 3, {0}, 0, false},
+        {{0xf7, 0xd2}, 2, {0}, 0, true}, /* not edx */
+        {{0xf7, 0xda}, 2, {0}, 0, true}, /* neg edx */
+        {{0xd3, 0xe2}, 2, {0}, 0, true}, /* shl edx, cl */
+        {{0xd3, 0xea}, 2, {0}, 0, true}, /* shr edx, cl */
+        {{0xd3, 0xfa}, 2, {0}, 0, true}, /* sar edx, cl */
+        {{0xd3, 0xc2}, 2, {0}, 0, true}, /* rol edx, cl */
+        {{0xd3, 0xca}, 2, {0}, 0, true}, /* ror edx, cl */
+    };
+    static const uint8_t counts[] = {0, 1, 31, 32, 33, 63, 64};
+    static const uint8_t trip_counts[] = {7, 8, 9, 70};
+    uint32_t seed = 9173;
+
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const bool wide = mode == 2;
+        uc_engine *engines[2];
+        uc_hook hook;
+        const int regs[] = {
+            mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+            mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+            mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+            mode ? UC_X86_REG_RDX : UC_X86_REG_EDX,
+            mode ? UC_X86_REG_RSI : UC_X86_REG_ESI,
+            mode ? UC_X86_REG_RDI : UC_X86_REG_EDI,
+            mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+            UC_X86_REG_EFLAGS,
+        };
+
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32,
+                       &engines[r]));
+            OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+        for (unsigned form = 0; form < Forms; ++form) {
+            const bool by_count = form >= FirstCount;
+            /* A count in ECX, each of the seven, or the loop counter. */
+            const unsigned variants = by_count ? sizeof(counts) + 1 : 1;
+
+            for (unsigned run = 0; run < variants * 4 * 3 * 7; ++run) {
+                const unsigned variant = run % variants;
+                /* INC and CMP; SUB; DEC; or an ADD of 4 early in the body
+                 * with its CMP at the end, where every operation behind
+                 * the ADD reads the counter it has advanced. */
+                const unsigned latch = run / variants % 4;
+                /* The form in front of an XOR, which writes the carry
+                 * behind it; behind the XOR, as the last to write it; or
+                 * alone with instructions that never write it, where the
+                 * carry the loop was entered with has to come through. */
+                const unsigned order = run / variants / 4 % 3;
+                const bool form_last = order == 1;
+                const unsigned pass = run / variants / 12;
+                const bool counter_count = by_count && variant == sizeof(counts);
+                const unsigned most = latch == 3 ? 30 : 70;
+                const unsigned trips =
+                    pass < 4 && trip_counts[pass] < most ? trip_counts[pass]
+                                                         : most;
+                uint8_t code[40];
+                unsigned n = 0, body, per_trip;
+
+                code[n++] = 0x90; /* the loop starts a block of its own */
+                body = n;
+                /* The copy comes first and writes no flag: a budget that
+                 * ends behind it reads the carry of the trip before. */
+                if (wide) {
+                    code[n++] = 0x48;
+                }
+                code[n++] = 0x89; /* mov (r/e)dx, (r/e)ax */
+                code[n++] = 0xc2;
+                if (latch == 3) {
+                    code[n++] = 0x83; /* add counter, 4 */
+                    code[n++] = counter_count ? 0xc1 : 0xc6;
+                    code[n++] = 4;
+                }
+                if (order != 2) {
+                    if (wide) {
+                        code[n++] = 0x48;
+                    }
+                    code[n++] = 0x01; /* add (r/e)ax, (r/e)bx */
+                    code[n++] = 0xd8;
+                }
+                for (unsigned part = 0; part < 2; ++part) {
+                    if ((part == 0) == form_last) {
+                        if (order == 2) {
+                            /* lea (r/e)ax, [(r/e)ax + (r/e)bx];
+                             * lea (r/e)di, [(r/e)di + (r/e)dx] */
+                            static const uint8_t sums[2][3] = {
+                                {0x8d, 0x04, 0x18}, {0x8d, 0x3c, 0x17}};
+                            for (unsigned k = 0; k < 2; ++k) {
+                                if (wide) {
+                                    code[n++] = 0x48;
+                                }
+                                memcpy(code + n, sums[k], 3);
+                                n += 3;
+                            }
+                            continue;
+                        }
+                        if (wide) {
+                            code[n++] = 0x48;
+                        }
+                        code[n++] = 0x31; /* xor (r/e)di, (r/e)dx */
+                        code[n++] = 0xd7;
+                    } else if (!mode && forms[form].narrow_size) {
+                        memcpy(code + n, forms[form].narrow,
+                               forms[form].narrow_size);
+                        n += forms[form].narrow_size;
+                    } else {
+                        if (wide && forms[form].rex_w) {
+                            code[n++] = 0x48;
+                        } else if (mode && form == 5) {
+                            code[n++] = 0x40;
+                        }
+                        memcpy(code + n, forms[form].bytes, forms[form].size);
+                        n += forms[form].size;
+                    }
+                }
+                /* the counter is ESI, or ECX where it is the count too */
+                if (latch == 0) {
+                    code[n++] = 0xff; /* inc; cmp counter, trips */
+                    code[n++] = counter_count ? 0xc1 : 0xc6;
+                    code[n++] = 0x83;
+                    code[n++] = counter_count ? 0xf9 : 0xfe;
+                    code[n++] = trips;
+                } else if (latch == 1) {
+                    code[n++] = 0x83; /* sub counter, 1 */
+                    code[n++] = counter_count ? 0xe9 : 0xee;
+                    code[n++] = 1;
+                } else if (latch == 2) {
+                    code[n++] = 0xff; /* dec counter */
+                    code[n++] = counter_count ? 0xc9 : 0xce;
+                } else {
+                    code[n++] = 0x83; /* cmp counter, 4 * trips */
+                    code[n++] = counter_count ? 0xf9 : 0xfe;
+                    code[n++] = 4 * trips;
+                }
+                per_trip = 4 + (latch == 0 || latch == 3 ? 2 : 1) + 1;
+                code[n] = 0x75; /* jne body */
+                code[n + 1] = (uint8_t)(body - (n + 2));
+                n += 2;
+
+                const uint64_t counter = latch == 1 || latch == 2 ? trips : 0;
+                const uint64_t count_value =
+                    counter_count ? counter
+                                  : (by_count ? counts[variant] : 0) |
+                                        ((uint64_t)next_value(&seed) << 8);
+                const uint64_t values[] = {
+                    ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                    ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                    counter_count ? count_value : (uint32_t)count_value |
+                        ((uint64_t)next_value(&seed) << 32),
+                    ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                    counter,
+                    ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                };
+                /* A budget that ends inside the lowered loop: at the end
+                 * of a trip, or one or two instructions into the next. */
+                const size_t budget =
+                    pass < 4 ? 0 : 1 + per_trip * (pass == 4 ? 10 : 20) +
+                                       (pass - 4);
+                for (unsigned r = 0; r < 2; ++r) {
+                    uc_engine *uc = engines[r];
+                    const uint32_t carry_set = 3; /* CF and the fixed bit */
+                    OK(uc_mem_write(uc, Code, code, n));
+                    for (unsigned k = 0; k < 6; ++k) {
+                        uint32_t lo = values[k];
+                        if (mode) {
+                            OK(uc_reg_write(uc, regs[k], &values[k]));
+                        } else {
+                            OK(uc_reg_write(uc, regs[k], &lo));
+                        }
+                    }
+                    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &carry_set));
+                    OK(uc_emu_start(uc, Code, Code + n, 0, budget));
+                }
+                for (unsigned k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {
+                    const bool full = mode && regs[k] != UC_X86_REG_EFLAGS;
+                    const uint64_t lowered = read_reg(engines[0], regs[k], full);
+                    const uint64_t translated =
+                        read_reg(engines[1], regs[k], full);
+                    TEST_CHECK(lowered == translated);
+                    TEST_MSG("mode=%u form=%u run=%u reg=%u: %" PRIx64
+                             " and %" PRIx64,
+                             mode, form, run, k, lowered, translated);
+                }
+            }
+        }
+        OK(uc_close(engines[0]));
+        OK(uc_close(engines[1]));
+    }
+}
+
+/* CMOVcc and SETcc in a loop body read the host's flags where the loop is
+ * lowered. The instruction that sets them can be a CMP, a TEST, a NEG, or
+ * an ADD or SUB of two registers, and between the two can lie instructions
+ * that leave the flags alone. A SUB of a constant can be lowered to an
+ * instruction that keeps the carry, and a constant copy to one that writes
+ * the flags, so neither may stand there: such a loop stays in translated
+ * code, and gives the same answer. Every condition is read through each
+ * combination and in front of each kind of latch, in an engine that can
+ * lower the loop and in one that a block hook keeps in translated code. */
+static void test_loop_flag_readers(void)
+{
+    enum { Sources = 9, Between = 9, Readers = 3 };
+    static const struct {
+        uint8_t bytes[5];
+        uint8_t size;
+        bool rex_w;
+    } sources[Sources] = {
+        {{0x39, 0xd0}, 2, true},                   /* cmp eax, edx */
+        {{0x83, 0xf8, 0x40}, 3, true},             /* cmp eax, 0x40 */
+        {{0x85, 0xd0}, 2, true},                   /* test eax, edx */
+        {{0xa9, 0x00, 0x00, 0x01, 0x80}, 5, true}, /* test eax, 0x80010000 */
+        {{0xf7, 0xda}, 2, true},                   /* neg edx */
+        {{0x29, 0xc2}, 2, true},                   /* sub edx, eax */
+        {{0x01, 0xc2}, 2, true},                   /* add edx, eax */
+        {{0x83, 0xea, 0x01}, 3, true},             /* sub edx, 1 */
+        {{0x21, 0xc2}, 2, true},                   /* and edx, eax */
+    }, between[Between] = {
+        {{0}, 0, false},
+        {{0x89, 0xc6}, 2, true},                    /* mov esi, eax */
+        {{0x0f, 0xb6, 0xf0}, 3, false},             /* movzx esi, al */
+        {{0xf7, 0xd6}, 2, true},                    /* not esi */
+        {{0x8d, 0x70, 0x05}, 3, true},              /* lea esi, [eax + 5] */
+        {{0x0f, 0x42, 0xf0}, 3, true},              /* cmovb esi, eax */
+        {{0xbe, 0x00, 0x00, 0x00, 0x00}, 5, false}, /* mov esi, 0 */
+        {{0x31, 0xc6}, 2, true}, /* xor esi, eax, whose flags are the ones read */
+        /* rol esi, 5, which changes CF and OF and whose host form can be
+         * one that changes neither */
+        {{0xc1, 0xc6, 0x05}, 3, true},
+    };
+    uint32_t seed = 40961;
+
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const bool wide = mode == 2;
+        uc_engine *engines[2];
+        uc_hook hook;
+        const int regs[] = {
+            mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+            mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+            mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+            mode ? UC_X86_REG_RDX : UC_X86_REG_EDX,
+            mode ? UC_X86_REG_RSI : UC_X86_REG_ESI,
+            mode ? UC_X86_REG_RDI : UC_X86_REG_EDI,
+            mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+            UC_X86_REG_EFLAGS,
+        };
+
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32,
+                       &engines[r]));
+            OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+        for (unsigned run = 0; run < Sources * Between * Readers * 16 * 3;
+             ++run) {
+            const unsigned condition = run % 16;
+            const unsigned reader = run / 16 % Readers;
+            const unsigned gap = run / 16 / Readers % Between;
+            const unsigned source = run / 16 / Readers / Between % Sources;
+            /* INC and CMP, which a lowered loop needs here; SUB; DEC */
+            const unsigned latch = run / 16 / Readers / Between / Sources;
+            uint8_t code[48];
+            unsigned n = 0, body;
+
+            code[n++] = 0x90; /* the loop starts a block of its own */
+            body = n;
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x01; /* add (r/e)ax, (r/e)bx */
+            code[n++] = 0xd8;
+            code[n++] = 0xc1; /* rol edx, 3 */
+            code[n++] = 0xc2;
+            code[n++] = 3;
+            if (wide && sources[source].rex_w) {
+                code[n++] = 0x48;
+            }
+            memcpy(code + n, sources[source].bytes, sources[source].size);
+            n += sources[source].size;
+            if (wide && between[gap].rex_w) {
+                code[n++] = 0x48;
+            }
+            memcpy(code + n, between[gap].bytes, between[gap].size);
+            n += between[gap].size;
+            if (reader == 0) {
+                if (wide) {
+                    code[n++] = 0x48;
+                }
+                code[n++] = 0x0f; /* cmovcc (r/e)di, (r/e)ax */
+                code[n++] = 0x40 + condition;
+                code[n++] = 0xf8;
+            } else {
+                /* setcc bl; or setcc ah, which is not SPL */
+                code[n++] = 0x0f;
+                code[n++] = 0x90 + condition;
+                code[n++] = reader == 1 ? 0xc3 : 0xc4;
+            }
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x01; /* add (r/e)di, (r/e)si */
+            code[n++] = 0xf7;
+            if (latch == 0) {
+                code[n++] = 0xff; /* inc ecx; cmp ecx, 23 */
+                code[n++] = 0xc1;
+                code[n++] = 0x83;
+                code[n++] = 0xf9;
+                code[n++] = 23;
+            } else if (latch == 1) {
+                code[n++] = 0x83; /* sub ecx, 1 */
+                code[n++] = 0xe9;
+                code[n++] = 1;
+            } else {
+                code[n++] = 0xff; /* dec ecx */
+                code[n++] = 0xc9;
+            }
+            code[n] = 0x75; /* jne body */
+            code[n + 1] = (uint8_t)(body - (n + 2));
+            n += 2;
+
+            const uint64_t values[] = {
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                latch ? 23 : 0,
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+            };
+            for (unsigned r = 0; r < 2; ++r) {
+                uc_engine *uc = engines[r];
+                OK(uc_mem_write(uc, Code, code, n));
+                for (unsigned k = 0; k < 6; ++k) {
+                    uint32_t lo = values[k];
+                    if (mode) {
+                        OK(uc_reg_write(uc, regs[k], &values[k]));
+                    } else {
+                        OK(uc_reg_write(uc, regs[k], &lo));
+                    }
+                }
+                /* every third run stops inside the lowered loop */
+                OK(uc_emu_start(uc, Code, Code + n, 0, run % 3 ? 0 : 101));
+            }
+            for (unsigned k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {
+                const bool full = mode && regs[k] != UC_X86_REG_EFLAGS;
+                const uint64_t lowered = read_reg(engines[0], regs[k], full);
+                const uint64_t translated = read_reg(engines[1], regs[k], full);
+                TEST_CHECK(lowered == translated);
+                TEST_MSG("mode=%u source=%u between=%u reader=%u condition=%u "
+                         "reg=%u: %" PRIx64 " and %" PRIx64,
+                         mode, source, gap, reader, condition, k, lowered,
+                         translated);
+            }
+        }
+        OK(uc_close(engines[0]));
+        OK(uc_close(engines[1]));
+    }
+}
+
+/* Loops over bytes of memory in place, as a decryption stub writes them:
+ * a byte of the buffer is changed where it lies, by a constant or by a byte
+ * register, by NOT, NEG, INC or DEC or by a shift or rotate, or loaded into
+ * a byte register, changed there and stored. The
+ * buffer is walked by an index up to a bound or by a base that a countdown
+ * moves. Each loop runs in an engine that can lower it and in one that a
+ * block hook keeps in translated code, and the registers, the flags and
+ * the buffer have to agree, also where a budget stops the run inside the
+ * lowered loop, and where the buffer ends at memory that is not mapped
+ * and the run ends there with the flags of the trip before. AH has no
+ * part in a lowered loop and has to give the same answer from translated
+ * code. */
+static void test_loop_byte_forms(void)
+{
+    enum { Buffer = Data + 64, Bytes = 96, Shapes = 35, Left = 30 };
+    /* places in the table of registers below */
+    enum { Counter = 2, Base = 4, Written = 8, Pc = 8 };
+    /* group 1 by its opcode extension: ADD, OR, AND, SUB, XOR */
+    static const uint8_t arithmetic[] = {0, 1, 4, 5, 6};
+    /* NOT, NEG, INC and DEC by opcode and extension, and the shifts and
+     * rotates by theirs: ROL, ROR, SHL, SHR, SAR */
+    static const uint8_t unary[4][2] = {
+        {0xf6, 2}, {0xf6, 3}, {0xfe, 0}, {0xfe, 1},
+    };
+    static const uint8_t shifts[] = {0, 1, 4, 5, 7};
+    /* counts that stay with translated code */
+    static const uint8_t other_counts[] = {0, 8, 9, 16, 31, 32, 0x23};
+    static const uint8_t trip_counts[] = {7, 8, 9, 60};
+    uint32_t seed = 60013;
+
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        uc_engine *engines[2];
+        uc_hook hook;
+        const int regs[] = {
+            mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+            mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+            mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+            mode ? UC_X86_REG_RDX : UC_X86_REG_EDX,
+            mode ? UC_X86_REG_RSI : UC_X86_REG_ESI,
+            mode ? UC_X86_REG_R8 : UC_X86_REG_EDI,
+            /* no loop here uses the stack, and none may write these */
+            mode ? UC_X86_REG_RSP : UC_X86_REG_ESP,
+            mode ? UC_X86_REG_RBP : UC_X86_REG_EBP,
+            mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+            UC_X86_REG_EFLAGS,
+        };
+
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32,
+                       &engines[r]));
+            OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+            OK(uc_mem_map(engines[r], Data, Page,
+                          UC_PROT_READ | UC_PROT_WRITE));
+        }
+        OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+        for (unsigned run = 0; run < Shapes * 20 * 3 * 7; ++run) {
+            const unsigned shape = run % Shapes;
+            const unsigned group = arithmetic[run / Shapes % 5];
+            const uint8_t *const one = unary[run / Shapes % 4];
+            const unsigned shift = shifts[run / Shapes % 5];
+            /* an index and its bound; a moving base with SUB; with DEC */
+            const unsigned latch = run / Shapes / 20 % 3;
+            const unsigned pass = run / Shapes / 60;
+            const unsigned trips = pass < 4 ? trip_counts[pass] : 60;
+            /* In the last pass the buffer has Left bytes before memory
+             * that is not mapped, and the loop wants more. */
+            const bool off_end = pass == 6;
+            const uint64_t buffer = off_end ? Data + Page - Left : Buffer;
+            const uint64_t region = off_end ? Data + Page - Bytes : Buffer - 16;
+            /* [esi + ecx] where ECX is the index, [esi] where ESI moves */
+            const bool indexed = latch == 0;
+            const uint8_t constant = next_value(&seed) >> 16;
+            const uint8_t count = 1 + constant % 7;
+            uint8_t code[48], data[2][Bytes];
+            unsigned n = 0, body, per_trip;
+
+            code[n++] = 0x90; /* the loop starts a block of its own */
+            body = n;
+/* an opcode, then the operand [esi + ecx] or [esi] with a register field */
+#define MEMORY(opcode, field)                                                  \
+    do {                                                                       \
+        code[n++] = (opcode);                                                  \
+        code[n++] = (uint8_t)(((field) << 3) | (indexed ? 4 : 6));             \
+        if (indexed) {                                                         \
+            code[n++] = 0x0e;                                                  \
+        }                                                                      \
+    } while (0)
+            switch (shape) {
+            case 0: /* op byte [mem], constant */
+                MEMORY(0x80, group);
+                code[n++] = constant;
+                per_trip = 1;
+                break;
+            case 1: /* op [mem], bl */
+                MEMORY(group << 3, 3);
+                per_trip = 1;
+                break;
+            case 2: /* op bl, [mem]; mov [mem], bl */
+                MEMORY((group << 3) | 2, 3);
+                MEMORY(0x88, 3);
+                per_trip = 2;
+                break;
+            case 3: /* mov al, [mem]; op al, constant; mov [mem], al */
+                MEMORY(0x8a, 0);
+                code[n++] = (group << 3) | 4;
+                code[n++] = constant;
+                MEMORY(0x88, 0);
+                per_trip = 3;
+                break;
+            case 4: /* mov dl, [mem]; op dl, bl; mov [mem], dl */
+                MEMORY(0x8a, 2);
+                code[n++] = group << 3;
+                code[n++] = 0xda;
+                MEMORY(0x88, 2);
+                per_trip = 3;
+                break;
+            case 5: /* mov dl, [mem]; op bl, dl; op dl, constant; mov [mem], dl */
+                MEMORY(0x8a, 2);
+                code[n++] = (group << 3) | 2;
+                code[n++] = 0xda;
+                code[n++] = 0x80;
+                code[n++] = 0xc2 | (group << 3);
+                code[n++] = constant;
+                MEMORY(0x88, 2);
+                per_trip = 4;
+                break;
+            case 6: /* through R8B in 64-bit code, DL otherwise:
+                     * mov r8b, [mem]; op r8b, constant; mov [mem], r8b */
+                if (mode) {
+                    code[n++] = 0x44;
+                }
+                MEMORY(0x8a, mode ? 0 : 2);
+                if (mode) {
+                    code[n++] = 0x41;
+                }
+                code[n++] = 0x80;
+                code[n++] = (mode ? 0xc0 : 0xc2) | (group << 3);
+                code[n++] = constant;
+                if (mode) {
+                    code[n++] = 0x44;
+                }
+                MEMORY(0x88, mode ? 0 : 2);
+                per_trip = 3;
+                break;
+            case 7: /* through AH: mov ah, [mem]; op ah, constant;
+                     * mov [mem], ah */
+                MEMORY(0x8a, 4);
+                code[n++] = 0x80;
+                code[n++] = 0xc4 | (group << 3);
+                code[n++] = constant;
+                MEMORY(0x88, 4);
+                per_trip = 3;
+                break;
+            case 8: /* movzx eax, byte [mem]; xor eax, ebx; mov [mem], al */
+                code[n++] = 0x0f;
+                MEMORY(0xb6, 0);
+                code[n++] = 0x31;
+                code[n++] = 0xd8;
+                MEMORY(0x88, 0);
+                per_trip = 3;
+                break;
+            case 9: /* With EAX in use as well, DL is a host register whose
+                     * low byte takes a prefix to name:
+                     * lea eax, [eax + edx]; op [mem], dl */
+                code[n++] = 0x8d;
+                code[n++] = 0x04;
+                code[n++] = 0x10;
+                MEMORY(group << 3, 2);
+                per_trip = 2;
+                break;
+            case 10: /* lea eax, [eax + edx]; op dl, [mem]; mov [mem], dl */
+                code[n++] = 0x8d;
+                code[n++] = 0x04;
+                code[n++] = 0x10;
+                MEMORY((group << 3) | 2, 2);
+                MEMORY(0x88, 2);
+                per_trip = 3;
+                break;
+            /* AH in one instruction alone, in each place a byte register
+             * can stand */
+            case 11: /* mov ah, [mem]; xor al, constant; mov [mem], al */
+                MEMORY(0x8a, 4);
+                code[n++] = 0x34;
+                code[n++] = constant;
+                MEMORY(0x88, 0);
+                per_trip = 3;
+                break;
+            case 12: /* mov al, [mem]; op ah, constant; mov [mem], al */
+                MEMORY(0x8a, 0);
+                code[n++] = 0x80;
+                code[n++] = 0xc4 | (group << 3);
+                code[n++] = constant;
+                MEMORY(0x88, 0);
+                per_trip = 3;
+                break;
+            case 13: /* mov al, [mem]; op al, constant; mov [mem], ah */
+                MEMORY(0x8a, 0);
+                code[n++] = (group << 3) | 4;
+                code[n++] = constant;
+                MEMORY(0x88, 4);
+                per_trip = 3;
+                break;
+            case 14: /* mov dl, [mem]; op dl, ah; mov [mem], dl */
+                MEMORY(0x8a, 2);
+                code[n++] = group << 3;
+                code[n++] = 0xe2;
+                MEMORY(0x88, 2);
+                per_trip = 3;
+                break;
+            case 15: /* mov dl, [mem]; op ah, dl; mov [mem], dl */
+                MEMORY(0x8a, 2);
+                code[n++] = group << 3;
+                code[n++] = 0xd4;
+                MEMORY(0x88, 2);
+                per_trip = 3;
+                break;
+            case 16: /* not, neg, inc or dec byte [mem] */
+                MEMORY(one[0], one[1]);
+                per_trip = 1;
+                break;
+            case 17: /* mov al, [mem]; not, neg, inc or dec al; mov [mem], al */
+                MEMORY(0x8a, 0);
+                code[n++] = one[0];
+                code[n++] = 0xc0 | (one[1] << 3);
+                MEMORY(0x88, 0);
+                per_trip = 3;
+                break;
+            case 18: /* a shift or rotate of byte [mem] by a constant */
+                MEMORY(0xc0, shift);
+                code[n++] = count;
+                per_trip = 1;
+                break;
+            case 19: /* by one, in the encoding that has no count */
+                MEMORY(0xd0, shift);
+                per_trip = 1;
+                break;
+            case 20: /* mov dl, [mem]; a shift of dl; mov [mem], dl */
+                MEMORY(0x8a, 2);
+                code[n++] = (run / Shapes) & 1 ? 0xc0 : 0xd0;
+                code[n++] = 0xc2 | (shift << 3);
+                if ((run / Shapes) & 1) {
+                    code[n++] = count;
+                }
+                MEMORY(0x88, 2);
+                per_trip = 3;
+                break;
+            case 21: /* With EAX in use as well, as in shape 9:
+                      * lea eax, [eax + edx]; mov dl, [mem]; not, neg, inc
+                      * or dec dl; a shift of dl; mov [mem], dl */
+                code[n++] = 0x8d;
+                code[n++] = 0x04;
+                code[n++] = 0x10;
+                MEMORY(0x8a, 2);
+                code[n++] = one[0];
+                code[n++] = 0xc2 | (one[1] << 3);
+                code[n++] = 0xc0;
+                code[n++] = 0xc2 | (shift << 3);
+                code[n++] = count;
+                MEMORY(0x88, 2);
+                per_trip = 5;
+                break;
+            case 22: /* AH again: mov al, [mem]; a shift of ah; not, neg,
+                      * inc or dec ah; mov [mem], al */
+                MEMORY(0x8a, 0);
+                code[n++] = 0xc0;
+                code[n++] = 0xc4 | (shift << 3);
+                code[n++] = count;
+                code[n++] = one[0];
+                code[n++] = 0xc4 | (one[1] << 3);
+                MEMORY(0x88, 0);
+                per_trip = 4;
+                break;
+            case 23: /* A count of zero, which writes no flag, and counts
+                      * past seven: a shift of byte [mem]; mov dl, [mem];
+                      * the shift of dl; mov [mem], dl */
+                MEMORY(0xc0, shift);
+                code[n++] = other_counts[constant % sizeof(other_counts)];
+                MEMORY(0x8a, 2);
+                code[n++] = 0xc0;
+                code[n++] = 0xc2 | (shift << 3);
+                code[n++] = other_counts[constant % sizeof(other_counts)];
+                MEMORY(0x88, 2);
+                per_trip = 4;
+                break;
+            /* A key that changes from byte to byte, and that nothing but
+             * the one instruction writes */
+            case 24: /* op [mem], bl; not, neg, inc or dec bl */
+                MEMORY(group << 3, 3);
+                code[n++] = one[0];
+                code[n++] = 0xc3 | (one[1] << 3);
+                per_trip = 2;
+                break;
+            case 25: /* op [mem], bl; a rotate or shift of bl */
+                MEMORY(group << 3, 3);
+                code[n++] = 0xc0;
+                code[n++] = 0xc3 | (shift << 3);
+                code[n++] = count;
+                per_trip = 2;
+                break;
+            case 26: /* xor [mem], bl; op bl, constant */
+                MEMORY(0x30, 3);
+                code[n++] = 0x80;
+                code[n++] = 0xc3 | (group << 3);
+                code[n++] = constant;
+                per_trip = 2;
+                break;
+            case 27: /* xor [mem], bl; op bl, dl */
+                MEMORY(0x30, 3);
+                code[n++] = group << 3;
+                code[n++] = 0xd3;
+                per_trip = 2;
+                break;
+            case 28: /* A register that nothing but the load writes:
+                      * mov dl, [mem]; op [mem], dl */
+                MEMORY(0x8a, 2);
+                MEMORY(group << 3, 2);
+                per_trip = 2;
+                break;
+            /* Copies, which write no flag, with nothing else in the body
+             * that does: of a constant to memory, and to a byte register
+             * of a constant or of another, in each of their encodings */
+            case 29: /* mov byte [mem], constant */
+                MEMORY(0xc6, 0);
+                code[n++] = constant;
+                per_trip = 1;
+                break;
+            case 30: /* With EAX in use, as in shape 9:
+                      * lea eax, [eax + edx]; mov dl, constant; mov [mem], dl */
+                code[n++] = 0x8d;
+                code[n++] = 0x04;
+                code[n++] = 0x10;
+                if ((run / Shapes) & 1) {
+                    code[n++] = 0xb2;
+                } else {
+                    code[n++] = 0xc6;
+                    code[n++] = 0xc2;
+                }
+                code[n++] = constant;
+                MEMORY(0x88, 2);
+                per_trip = 3;
+                break;
+            case 31: /* mov al, bl; mov [mem], al */
+                code[n++] = (run / Shapes) & 1 ? 0x88 : 0x8a;
+                code[n++] = (run / Shapes) & 1 ? 0xd8 : 0xc3;
+                MEMORY(0x88, 0);
+                per_trip = 2;
+                break;
+            case 32: /* between arithmetic, and a byte further on:
+                      * op [mem], bl; mov byte [mem + 1], constant */
+                MEMORY(group << 3, 3);
+                code[n++] = 0xc6;
+                code[n++] = indexed ? 0x44 : 0x46;
+                if (indexed) {
+                    code[n++] = 0x0e;
+                }
+                code[n++] = 1;
+                code[n++] = constant;
+                per_trip = 2;
+                break;
+            case 33: /* AH takes a constant in translated code alone, in
+                      * either encoding: mov ah, constant; op [mem], al */
+                if ((run / Shapes) & 1) {
+                    code[n++] = 0xb4;
+                } else {
+                    code[n++] = 0xc6;
+                    code[n++] = 0xc4;
+                }
+                code[n++] = constant;
+                MEMORY(group << 3, 0);
+                per_trip = 2;
+                break;
+            default: /* AH in a copy stays with translated code:
+                      * mov dl, [mem]; mov ah, dl; mov al, ah; mov [mem], al */
+                MEMORY(0x8a, 2);
+                code[n++] = 0x88;
+                code[n++] = 0xd4;
+                code[n++] = 0x8a;
+                code[n++] = 0xc4;
+                MEMORY(0x88, 0);
+                per_trip = 4;
+                break;
+            }
+#undef MEMORY
+            if (latch == 0) {
+                code[n++] = 0xff; /* inc ecx; cmp ecx, trips */
+                code[n++] = 0xc1;
+                code[n++] = 0x83;
+                code[n++] = 0xf9;
+                code[n++] = trips;
+                per_trip += 3;
+            } else {
+                code[n++] = 0xff; /* inc esi */
+                code[n++] = 0xc6;
+                if (latch == 1) {
+                    code[n++] = 0x83; /* sub ecx, 1 */
+                    code[n++] = 0xe9;
+                    code[n++] = 1;
+                } else {
+                    code[n++] = 0xff; /* dec ecx */
+                    code[n++] = 0xc9;
+                }
+                per_trip += 3;
+            }
+            code[n] = 0x75; /* jne body */
+            code[n + 1] = (uint8_t)(body - (n + 2));
+            n += 2;
+
+            const uint64_t values[] = {
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                latch ? trips : 0,
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                buffer,
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+            };
+            /* A budget that ends inside the lowered loop: at the end of a
+             * trip, or one instruction into the next. */
+            const size_t budget =
+                pass == 4 || pass == 5
+                    ? 1 + per_trip * (pass == 4 ? 12 : 23) + (pass - 4)
+                    : 0;
+            /* One byte in three is zero, which NEG tells apart. */
+            uint8_t fill[Bytes];
+            for (unsigned k = 0; k < Bytes; ++k) {
+                const uint32_t value = next_value(&seed) >> 16;
+                fill[k] = value % 3 ? value >> 2 : 0;
+            }
+            /* The six arithmetic flags as they come, and the fixed bit.
+             * The generator's low bits repeat too soon to use. */
+            const uint32_t flags = 2 | ((next_value(&seed) >> 16) & 0x8d5);
+            uc_err ended[2];
+            for (unsigned r = 0; r < 2; ++r) {
+                uc_engine *uc = engines[r];
+                OK(uc_mem_write(uc, Code, code, n));
+                OK(uc_mem_write(uc, region, fill, Bytes));
+                for (unsigned k = 0; k < Written; ++k) {
+                    uint32_t lo = values[k];
+                    if (mode) {
+                        OK(uc_reg_write(uc, regs[k], &values[k]));
+                    } else {
+                        OK(uc_reg_write(uc, regs[k], &lo));
+                    }
+                }
+                OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+                ended[r] = uc_emu_start(uc, Code, Code + n, 0, budget);
+                OK(uc_mem_read(uc, region, data[r], Bytes));
+            }
+            TEST_CHECK(ended[0] == ended[1] &&
+                       (ended[0] != UC_ERR_OK) == off_end);
+            TEST_MSG("mode=%u shape=%u group=%u latch=%u pass=%u: ended with "
+                     "%u and %u",
+                     mode, shape, group, latch, pass, ended[0], ended[1]);
+            for (unsigned k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {
+                const bool full = mode && regs[k] != UC_X86_REG_EFLAGS;
+                const uint64_t lowered = read_reg(engines[0], regs[k], full);
+                const uint64_t translated = read_reg(engines[1], regs[k], full);
+                TEST_CHECK(lowered == translated);
+                TEST_MSG("mode=%u shape=%u group=%u latch=%u pass=%u reg=%u: %"
+                         PRIx64 " and %" PRIx64,
+                         mode, shape, group, latch, pass, k, lowered,
+                         translated);
+            }
+            TEST_CHECK(memcmp(data[0], data[1], Bytes) == 0);
+            TEST_MSG("mode=%u shape=%u group=%u latch=%u pass=%u: the buffers "
+                     "differ",
+                     mode, shape, group, latch, pass);
+        }
+        /* Permissions. An earlier loop has read the page, or has written
+         * it, and so the engine knows where its bytes lie. A loop that
+         * stores has to find the page writable all the same, and a loop
+         * that loads has to find it readable: the run ends at the first
+         * instruction with nothing done. Each loop is entered where a
+         * lowered loop starts. */
+        for (unsigned r = 0; r < 2; ++r) {
+            enum { Loops = 7, Trips = 40 };
+            static const struct {
+                uint8_t bytes[4];
+                uint8_t size;
+            } loops[Loops] = {
+                {{0x88, 0x04, 0x0e}, 3},       /* mov [esi + ecx], al */
+                {{0x30, 0x1c, 0x0e}, 3},       /* xor [esi + ecx], bl */
+                {{0x80, 0x34, 0x0e, 0x5a}, 4}, /* xor byte [esi + ecx], 0x5a */
+                {{0xf6, 0x14, 0x0e}, 3},       /* not byte [esi + ecx] */
+                {{0x8a, 0x14, 0x0e}, 3},       /* mov dl, [esi + ecx] */
+                {{0x32, 0x1c, 0x0e}, 3},       /* xor bl, [esi + ecx] */
+                {{0xc6, 0x04, 0x0e, 0x5a}, 4}, /* mov byte [esi + ecx], 0x5a */
+            };
+            const uint64_t buffer = Data + Page + 64, zero = 0;
+            uc_engine *uc = engines[r];
+            uint64_t heads[Loops];
+            unsigned sizes[Loops];
+
+            OK(uc_mem_map(uc, Data + Page, Page,
+                          UC_PROT_READ | UC_PROT_WRITE));
+            for (unsigned k = 0; k < Loops; ++k) {
+                uint8_t code[12];
+                unsigned n = loops[k].size;
+
+                memcpy(code, loops[k].bytes, n);
+                code[n++] = 0xff; /* inc ecx; cmp ecx, Trips */
+                code[n++] = 0xc1;
+                code[n++] = 0x83;
+                code[n++] = 0xf9;
+                code[n++] = Trips;
+                code[n] = 0x75; /* jne to the first instruction */
+                code[n + 1] = (uint8_t)(0 - (n + 2));
+                n += 2;
+                heads[k] = Code + 0x100 + 16 * k;
+                sizes[k] = n;
+                OK(uc_mem_write(uc, heads[k], code, n));
+            }
+            OK(uc_reg_write(uc, regs[Base], &buffer));
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                /* a page that can only be read, then one that can only be
+                 * written, and a loop that either allows */
+                const unsigned allowed = pass ? 0 : 4;
+
+                OK(uc_mem_protect(uc, Data + Page, Page,
+                                  pass ? UC_PROT_WRITE : UC_PROT_READ));
+                OK(uc_reg_write(uc, regs[Counter], &zero));
+                OK(uc_emu_start(uc, heads[allowed],
+                                heads[allowed] + sizes[allowed], 0, 0));
+                TEST_CHECK(read_reg(uc, regs[Counter], mode) == Trips);
+                for (unsigned k = 0; k < Loops; ++k) {
+                    /* a store alone needs no more than to write */
+                    const bool refused = pass ? k > 0 && k < 6 : k < 4 || k == 6;
+                    uint8_t before[Trips], after[Trips];
+
+                    if (!refused) {
+                        continue;
+                    }
+                    OK(uc_mem_read(uc, buffer, before, Trips));
+                    OK(uc_reg_write(uc, regs[Counter], &zero));
+                    uc_assert_err(pass ? UC_ERR_READ_PROT : UC_ERR_WRITE_PROT,
+                                  uc_emu_start(uc, heads[k],
+                                               heads[k] + sizes[k], 0, 0));
+                    OK(uc_mem_read(uc, buffer, after, Trips));
+                    TEST_CHECK(memcmp(before, after, Trips) == 0 &&
+                               read_reg(uc, regs[Counter], mode) == 0 &&
+                               read_reg(uc, regs[Pc], mode) == heads[k]);
+                    TEST_MSG("mode=%u engine=%u pass=%u loop=%u: counter %"
+                             PRIx64 ", pc %" PRIx64,
+                             mode, r, pass, k, read_reg(uc, regs[Counter], mode),
+                             read_reg(uc, regs[Pc], mode));
+                }
+            }
+        }
+        OK(uc_close(engines[0]));
+        OK(uc_close(engines[1]));
+    }
+}
+
+/* A loop that changes bytes on a page with translated code on it, its own
+ * or another's, as a decoder does that lies next to what it decodes. The
+ * bytes that hold no code can be written by the lowered loop. A store
+ * into translated code has to drop that translation, in the lowered loop
+ * as anywhere: a function that ran before the loop and whose bytes the
+ * loop changes runs as its new bytes say afterwards. Each case runs in an
+ * engine that can lower the loop and in one that a block hook keeps in
+ * translated code, and the two must agree on registers, flags and both
+ * pages, which must also hold exactly the bytes the loop was to leave.
+ *
+ * The last trip of a lowered loop runs in translated code, and its store
+ * drops what it lies in, as does the store of the trip behind a window's
+ * end. So where a walk has to be seen to have dropped a translation at
+ * exactly the right byte, nothing may follow that byte: the guarded cases
+ * have a function across the two pages and one page that takes no writes,
+ * and the walk ends in that page's refusal. */
+static void test_loop_code_page(void)
+{
+    enum { Up, Down, Wide, Fixed, None = 0 };
+    /* xor [esi], bl; inc esi; dec ecx; jnz */
+    static const uint8_t up[] = {0x30, 0x1e, 0xff, 0xc6, 0xff, 0xc9, 0x75, 0xf8};
+    /* xor [esi + ecx - 1], bl; dec ecx; jnz */
+    static const uint8_t down[] = {0x30, 0x5c, 0x0e, 0xff,
+                                   0xff, 0xc9, 0x75, 0xf8};
+    /* xor [esi], ebx; add esi, 4; dec ecx; jnz */
+    static const uint8_t wide[] = {0x31, 0x1e, 0x83, 0xc6, 0x04,
+                                   0xff, 0xc9, 0x75, 0xf7};
+    /* One dword that does not move: add [esi], ebx; dec ecx; jnz */
+    static const uint8_t fixed[] = {0x01, 0x1e, 0xff, 0xc9, 0x75, 0xfa};
+    /* stc; mov eax, 0x44332211; nop. The STC is there for the block: the
+     * first pass runs a MOV without translating it. With its bytes
+     * changed by one bit each the function is clc; mov ecx, 0x45322310;
+     * xchg eax, ecx. */
+    static const uint8_t function[] = {0xf9, 0xb8, 0x11, 0x22,
+                                       0x33, 0x44, 0x90};
+    static const struct {
+        uint8_t loop;      /* which of the three */
+        uint16_t at;       /* where the loop lies */
+        uint16_t first;    /* the bytes it changes */
+        uint16_t end;
+        uint16_t function; /* a function that has run before, or None */
+        uint8_t key;
+        uint8_t guarded;   /* this page, 1 or 2, takes no writes */
+    } cases[] = {
+        /* behind the loop, in front of it, downwards, by dwords */
+        {Up, 0x010, 0x100, 0x1c8, None, 1},
+        {Up, 0x800, 0x100, 0x1c8, None, 1},
+        {Down, 0x010, 0x100, 0x1c8, None, 1},
+        {Wide, 0x010, 0x100, 0x1c8, None, 1},
+        /* over a function that has run, from below and from above */
+        {Up, 0x010, 0x180, 0x280, 0x200, 1},
+        {Down, 0x010, 0x180, 0x280, 0x200, 1},
+        {Wide, 0x010, 0x1fe, 0x27e, 0x200, 1},
+        /* up to its first byte, and from the byte behind its last */
+        {Up, 0x010, 0x180, 0x200, 0x200, 1},
+        {Up, 0x010, 0x207, 0x280, 0x200, 1},
+        {Down, 0x010, 0x207, 0x280, 0x200, 1},
+        /* its first byte alone, with nothing behind it to store */
+        {Up, 0x010, 0x180, 0x201, 0x200, 1},
+        /* a dword that lies across its first bytes, added to 16 times:
+         * only the constant it loads changes, by 16 */
+        {Fixed, 0x010, 0x1ff, 0x203, 0x200, 1},
+        /* its last byte alone, reached last and reached first */
+        {Down, 0x010, 0x206, 0x280, 0x200, 1},
+        {Up, 0x010, 0x206, 0x280, 0x200, 1},
+        /* a function that lies across the two pages: over the part on the
+         * second, behind that part, and down to it */
+        {Up, 0x010, 0x1000, 0x1100, 0xffe, 1},
+        {Up, 0x010, 0x1005, 0x1100, 0xffe, 1},
+        {Down, 0x010, 0x1000, 0x1040, 0xffe, 1},
+        {Down, 0x010, 0x1005, 0x1040, 0xffe, 1},
+        /* walked into from above until the first page refuses the store:
+         * a function with its constant on the second page, and one with
+         * its last byte alone there */
+        {Down, 0x010, 0xff0, 0x1040, 0xffe, 1, 1},
+        {Down, 0x010, 0xff0, 0x1040, 0xffa, 1, 1},
+        /* and from below until the second page refuses: a function with
+         * its first byte alone on the first page */
+        {Up, 0x010, 0xf80, 0x1040, 0xfff, 1, 2},
+        /* the loop's own bytes, left as they are */
+        {Up, 0x010, 0x000, 0x040, None, 0},
+        /* a page without code that has not been written, and from one
+         * page into the other */
+        {Up, 0x010, 0x1100, 0x11c8, None, 1},
+        {Up, 0x010, 0xf80, 0x1080, None, 1},
+        {Down, 0x010, 0xf80, 0x1080, None, 1},
+        {Wide, 0x010, 0xf80, 0x1080, None, 1},
+    };
+    static const int regs[][2] = {
+        {UC_X86_REG_EAX, UC_X86_REG_RAX}, {UC_X86_REG_EBX, UC_X86_REG_RBX},
+        {UC_X86_REG_ECX, UC_X86_REG_RCX}, {UC_X86_REG_EDX, UC_X86_REG_RDX},
+        {UC_X86_REG_ESI, UC_X86_REG_RSI}, {UC_X86_REG_EDI, UC_X86_REG_RDI},
+        {UC_X86_REG_EIP, UC_X86_REG_RIP}, {UC_X86_REG_EFLAGS,
+                                          UC_X86_REG_EFLAGS},
+    };
+    enum { Regs = sizeof(regs) / sizeof(regs[0]) };
+
+    for (unsigned c = 0; c < 2 * sizeof(cases) / sizeof(cases[0]); ++c) {
+        const unsigned mode = c & 1, which = c / 2;
+        const unsigned kind = cases[which].loop;
+        const uint8_t *const body = kind == Up ? up : kind == Down ? down :
+                                    kind == Wide ? wide : fixed;
+        const unsigned size = kind == Wide ? sizeof(wide) :
+                              kind == Fixed ? sizeof(fixed) : sizeof(up);
+        const unsigned first = cases[which].first, end = cases[which].end;
+        const uint64_t loop = Code + cases[which].at;
+        const uint64_t called = Code + cases[which].function;
+        const bool calls = cases[which].function != None;
+        const unsigned guarded = cases[which].guarded;
+        uint8_t expected[2 * Page], image[2][2 * Page];
+        uint64_t state[2][Regs];
+        uint32_t seed = 0x5eed + which;
+
+        for (unsigned i = 0; i < 2 * Page; ++i) {
+            expected[i] = next_value(&seed) >> 16;
+        }
+        memcpy(expected + cases[which].at, body, size);
+        if (calls) {
+            memcpy(expected + cases[which].function, function,
+                   sizeof(function));
+        }
+        for (unsigned r = 0; r < 2; ++r) {
+            const uint64_t buffer = Code + first, zero = 0;
+            const uint64_t key = kind == Fixed ? 0x01000000u
+                                               : cases[which].key * 0x01010101u;
+            const uint64_t trips = kind == Wide ? (end - first) / 4 :
+                                   kind == Fixed ? 16 : end - first;
+            const uint32_t flags = 2;
+            uc_engine *uc;
+            uc_hook hook;
+
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32, &uc));
+            OK(uc_mem_map(uc, Code, 2 * Page, UC_PROT_ALL));
+            if (r) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, unreachable_block,
+                               NULL, Data, Data));
+            }
+            OK(uc_mem_write(uc, Code, expected, 2 * Page));
+            if (calls) {
+                OK(uc_emu_start(uc, called, called + sizeof(function), 0, 0));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 0x44332211);
+            }
+            if (guarded) {
+                OK(uc_mem_protect(uc, Code + (guarded - 1) * Page, Page,
+                                  UC_PROT_READ | UC_PROT_EXEC));
+            }
+            OK(uc_reg_write(uc, regs[4][mode], &buffer));
+            OK(uc_reg_write(uc, regs[1][mode], &key));
+            OK(uc_reg_write(uc, regs[2][mode], &trips));
+            OK(uc_reg_write(uc, regs[0][mode], &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+            const uc_err ending = guarded ? UC_ERR_WRITE_PROT : UC_ERR_OK;
+            uc_assert_err(ending, uc_emu_start(uc, loop, loop + size, 0, 0));
+            if (calls) {
+                OK(uc_emu_start(uc, called, called + sizeof(function), 0, 0));
+            }
+            for (unsigned k = 0; k < Regs; ++k) {
+                state[r][k] = read_reg(uc, regs[k][mode],
+                                       mode && k + 1 < Regs);
+            }
+            OK(uc_mem_read(uc, Code, image[r], 2 * Page));
+            OK(uc_close(uc));
+        }
+        if (kind == Fixed) {
+            expected[first + 3] += 16;
+        } else {
+            for (unsigned i = guarded == 1 ? Page : first;
+                 i < (guarded == 2 ? Page : end); ++i) {
+                expected[i] ^= cases[which].key;
+            }
+        }
+        for (unsigned k = 0; k < Regs; ++k) {
+            TEST_CHECK(state[0][k] == state[1][k]);
+            TEST_MSG("case %u mode %u register %u: %" PRIx64 " and %" PRIx64,
+                     which, mode, k, state[0][k], state[1][k]);
+        }
+        for (unsigned r = 0; r < 2; ++r) {
+            TEST_CHECK(memcmp(image[r], expected, 2 * Page) == 0);
+            TEST_MSG("case %u mode %u engine %u: the pages differ from what "
+                     "the loop was to leave",
+                     which, mode, r);
+        }
+        if (calls && !guarded &&
+            (kind == Fixed || end <= cases[which].function ||
+             first >= cases[which].function + sizeof(function))) {
+            /* the function as it was, or with its constant 16 higher */
+            const uint64_t result = 0x44332211 + (kind == Fixed ? 16 : 0);
+            TEST_CHECK(state[0][0] == result);
+            TEST_MSG("case %u mode %u: the function returned %" PRIx64,
+                     which, mode, state[0][0]);
+        }
+    }
+    /* The same storage mapped twice, once to run from and once as data.
+     * The data mapping holds no code of its own, and a store through it
+     * changes the code of the other all the same. */
+    for (unsigned c = 0; c < 4; ++c) {
+        const unsigned mode = c & 1, r = c / 2;
+        const uint64_t alias = Data + 4 * Page, called = Code + Page + 0x200;
+        const uint64_t buffer = alias + 0x180, trips = 0x100, key = 1;
+        const uint64_t zero = 0;
+        uint8_t *storage = calloc(1, Page);
+        uc_engine *uc;
+        uc_hook hook;
+
+        TEST_ASSERT(storage != NULL);
+        memcpy(storage + 0x200, function, sizeof(function));
+        OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map_ptr(uc, Code + Page, Page, UC_PROT_ALL, storage));
+        OK(uc_mem_map_ptr(uc, alias, Page, UC_PROT_READ | UC_PROT_WRITE,
+                          storage));
+        if (r) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, unreachable_block, NULL,
+                           Data, Data));
+        }
+        OK(uc_mem_write(uc, Code, up, sizeof(up)));
+        OK(uc_emu_start(uc, called, called + sizeof(function), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 0x44332211);
+        OK(uc_reg_write(uc, regs[4][mode], &buffer));
+        OK(uc_reg_write(uc, regs[1][mode], &key));
+        OK(uc_reg_write(uc, regs[2][mode], &trips));
+        OK(uc_reg_write(uc, regs[0][mode], &zero));
+        OK(uc_emu_start(uc, Code, Code + sizeof(up), 0, 0));
+        OK(uc_emu_start(uc, called, called + sizeof(function), 0, 0));
+        /* clc; mov ecx, 0x45322310; xchg eax, ecx */
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 0x45322310 &&
+                   read_reg(uc, UC_X86_REG_ECX, false) == 0 &&
+                   !(read_reg(uc, UC_X86_REG_EFLAGS, false) & 1));
+        TEST_MSG("mode %u engine %u: eax %" PRIx64 " ecx %" PRIx64, mode, r,
+                 read_reg(uc, UC_X86_REG_EAX, false),
+                 read_reg(uc, UC_X86_REG_ECX, false));
+        OK(uc_close(uc));
+        free(storage);
+    }
+}
+
 static void test_conditional_loop(void)
 {
     /* test al,0x80 / jz skip / add ebx,edx / add eax,13 / dec ecx / jnz.
@@ -4482,6 +5661,10 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"scalar64", test_scalar64},
              {"loops32", test_loops32},
              {"loops64", test_loops64},
+             {"loop_register_forms", test_loop_register_forms},
+             {"loop_flag_readers", test_loop_flag_readers},
+             {"loop_byte_forms", test_loop_byte_forms},
+             {"loop_code_page", test_loop_code_page},
              {"ascending_loops", test_ascending_loops},
              {"descending_bounds", test_descending_bounds},
              {"conditional_carry", test_conditional_carry},
