@@ -412,7 +412,8 @@ scalar_binary(X86ScalarOp kind, bool wide, target_ulong a, target_ulong b,
  * ZF. Rotates and explicit flags must use their own representations. */
 static inline bool scalar_condition(CPUX86State *env, unsigned condition)
 {
-    unsigned op = (unsigned)env->cc_op - CC_OP_MULB;
+    /* an operation whose carry a bit test replaced has its ZF all the same */
+    unsigned op = ((unsigned)env->cc_op & ~(unsigned)CC_OP_CARRY) - CC_OP_MULB;
     if ((condition | 1) == X86_CONDITION_NE &&
         op <= CC_OP_BMILGQ - CC_OP_MULB) {
         static const uint64_t masks[] = {

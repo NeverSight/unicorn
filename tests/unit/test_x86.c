@@ -14804,6 +14804,395 @@ static void test_x86_jump_cache_first_use(void)
     }
 }
 
+/* BT, BTS, BTR and BTC put the tested bit in CF and leave every other flag
+ * as it was: OF and AF as well, which the manuals call undefined. The
+ * engine worked both out as a shift would have left them. */
+static void test_x86_bit_test_keeps_flags(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        uint32_t ebx;
+        uint32_t flags; /* OF, SF, ZF, AF, PF and CF */
+    } cases[] = {
+        /* Each starts with a CS override, which sends the run through the
+         * translator, where the flags of the instruction in front are still
+         * to be worked out when the bit test comes. */
+        /* mov eax, 0x7fffffff; add eax, 1; bt ebx, 5: OF, SF, AF, PF */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\x0f\xba\xe3\x05", 13, 0, 0x894},
+        /* the same with the bit set */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\x0f\xba\xe3\x05", 13, 0x20,
+         0x895},
+        /* mov eax, 0x80000000; sub eax, 1; bt ebx, 5: OF, AF, PF */
+        {"\x2e\xb8\x00\x00\x00\x80\x83\xe8\x01\x0f\xba\xe3\x05", 13, 0, 0x814},
+        /* xor eax, eax; sub eax, 1; bts ebx, 5: SF, AF, PF, and no OF */
+        {"\x2e\x31\xc0\x83\xe8\x01\x0f\xba\xeb\x05", 10, 0, 0x094},
+        /* mov eax, 0x7fffffff; add eax, 1; btr bx, 5; with 16 bits */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\x66\x0f\xba\xf3\x05", 14, 0x20,
+         0x895},
+        /* mov eax, -1; test eax, eax; btc ebx, ecx (ecx is 0): a logical
+         * operation in front, SF and PF */
+        {"\x2e\xb8\xff\xff\xff\xff\x85\xc0\x0f\xbb\xcb", 11, 1, 0x085},
+        /* xor eax, eax; bt ebx, 0: ZF and PF, and the bit */
+        {"\x2e\x31\xc0\x0f\xba\xe3\x00", 7, 1, 0x045},
+        /* mov al, 0x7f; inc al; bt ebx, 5: a byte in front, OF, SF, AF */
+        {"\x2e\xb0\x7f\xfe\xc0\x0f\xba\xe3\x05", 9, 0, 0x890},
+        /* mov eax, 0x7fffffff; add eax, 1; bt ebx, 5; bt ebx, 0; adc eax,
+         * 0 leaves eax at 0x80000001 and its own flags: SF */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\x0f\xba\xe3\x05\x0f\xba\xe3\x00"
+         "\x83\xd0\x00", 20, 1, 0x080},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t ebx = cases[i].ebx, ecx = 0, eflags = 0;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, cases[i].code, cases[i].size));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + cases[i].size, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+        TEST_CHECK((eflags & 0x8d5) == cases[i].flags);
+        TEST_MSG("case %d: flags %03x, expected %03x", (int)i, eflags & 0x8d5,
+                 cases[i].flags);
+        OK(uc_close(uc));
+    }
+}
+
+/* CMC, CLC and STC change CF and nothing else, whatever instruction left
+ * the other flags and however late those are worked out. */
+static void test_x86_carry_instructions_keep_flags(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        uint32_t flags; /* OF, SF, ZF, AF, PF and CF */
+        uint32_t eax;
+    } cases[] = {
+        /* cs: mov eax, 0x7fffffff; add eax, 1; stc: OF, SF, AF, PF, CF */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\xf9", 10, 0x895, 0x80000000},
+        /* ... clc */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\xf8", 10, 0x894, 0x80000000},
+        /* ... cmc: the addition left no carry */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\xf5", 10, 0x895, 0x80000000},
+        /* cs: xor eax, eax; sub eax, 1; cmc: the borrow goes */
+        {"\x2e\x31\xc0\x83\xe8\x01\xf5", 7, 0x094, 0xffffffff},
+        /* cs: mov eax, 0x7fffffff; add eax, 1; stc; cmc; stc; adc eax, 0 */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\xf9\xf5\xf9\x83\xd0\x00", 15,
+         0x080, 0x80000001},
+        /* cs: mov eax, 0x7fffffff; add eax, 1; bt eax, 31; cmc; inc eax:
+         * the increment keeps the carry it finds, which is clear */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\x0f\xba\xe0\x1f\xf5\x40", 15,
+         0x080, 0x80000001},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t eflags = 0, eax = 0;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, cases[i].code, cases[i].size));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + cases[i].size, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+        TEST_CHECK((eflags & 0x8d5) == cases[i].flags && eax == cases[i].eax);
+        TEST_MSG("case %d: flags %03x eax %x, expected %03x %x", (int)i,
+                 eflags & 0x8d5, eax, cases[i].flags, cases[i].eax);
+        OK(uc_close(uc));
+    }
+}
+
+static bool test_x86_helper_store_fault_hook(uc_engine *uc, uc_mem_type type,
+                                             uint64_t address, int size,
+                                             int64_t value, void *data)
+{
+    uint64_t *rip = data;
+
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, rip));
+    return false;
+}
+
+/* A general register by the engine's mode: the 64-bit one, or its low half. */
+static void test_x86_write_by_mode(uc_engine *uc, uc_mode mode, int reg64,
+                                   int reg32, uint64_t value)
+{
+    uint32_t low = (uint32_t)value;
+
+    if (mode == UC_MODE_64) {
+        OK(uc_reg_write(uc, reg64, &value));
+    } else {
+        OK(uc_reg_write(uc, reg32, &low));
+    }
+}
+
+static uint64_t test_x86_read_by_mode(uc_engine *uc, uc_mode mode, int reg64,
+                                      int reg32)
+{
+    uint64_t value = 0;
+    uint32_t low = 0;
+
+    if (mode == UC_MODE_64) {
+        OK(uc_reg_read(uc, reg64, &value));
+        return value;
+    }
+    OK(uc_reg_read(uc, reg32, &low));
+    return low;
+}
+
+/* A store that fails ends the run at its instruction. An 80-bit FSTP,
+ * CMPXCHG8B and CMPXCHG16B, a far CALL in real mode and a segment register
+ * load store from a helper, and such a store left the helper without the
+ * state of its instruction: the run ended with the instruction pointer
+ * where the block had last written it. With a hook on the fault it was
+ * right, the hook's call having worked the state out. */
+static void test_x86_helper_store_fault_keeps_rip(void)
+{
+    static const struct {
+        uc_mode mode;
+        const char *code; /* behind fninit; fld1, at 0x1004 */
+        size_t size;
+        uint32_t perms; /* of the page the store goes to; 0 for none */
+        bool hook;
+        size_t count; /* of the run; 0 for none */
+    } cases[] = {
+        {UC_MODE_64, "\xdb\x38", 2, 0, false, 0}, /* fstp tword [rax] */
+        {UC_MODE_64, "\xdb\x38", 2, UC_PROT_READ, false, 0},
+        {UC_MODE_64, "\xdb\x38", 2, 0, true, 0},
+        {UC_MODE_64, "\xdb\x38", 2, 0, false, 3},
+        /* cmpxchg16b [rax], and with LOCK */
+        {UC_MODE_64, "\x48\x0f\xc7\x08", 4, UC_PROT_READ, false, 0},
+        {UC_MODE_64, "\xf0\x48\x0f\xc7\x08", 5, UC_PROT_READ, false, 0},
+        {UC_MODE_32, "\xdb\x38", 2, 0, false, 0},
+        /* cmpxchg8b [eax], and with LOCK */
+        {UC_MODE_32, "\x0f\xc7\x08", 3, UC_PROT_READ, false, 0},
+        {UC_MODE_32, "\xf0\x0f\xc7\x08", 4, UC_PROT_READ, false, 0},
+        /* call far 0:0x1100, with the stack at the page */
+        {UC_MODE_16, "\x9a\x00\x11\x00\x00", 5, 0, false, 0},
+        {UC_MODE_16, "\x9a\x00\x11\x00\x00", 5, UC_PROT_READ, false, 0},
+        {UC_MODE_16, "\xdb\x3f", 2, 0, false, 0}, /* fstp tword [bx] */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uc_mode mode = cases[i].mode;
+        char code[16] = "\xdb\xe3\xd9\xe8";
+        uint64_t rax, rdx, rsp, rip, seen = 0;
+        uint16_t status = 0;
+        uc_engine *uc;
+        uc_hook hook;
+
+        memcpy(code + 4, cases[i].code, cases[i].size);
+        OK(uc_open(UC_ARCH_X86, cases[i].mode, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        if (cases[i].perms) {
+            OK(uc_mem_map(uc, 0x8000, 0x1000, cases[i].perms));
+        }
+        if (cases[i].hook) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE_UNMAPPED,
+                           test_x86_helper_store_fault_hook, &seen, 1, 0));
+        }
+        OK(uc_mem_write(uc, 0x1000, code, 4 + cases[i].size));
+        test_x86_write_by_mode(uc, mode, UC_X86_REG_RAX, UC_X86_REG_EAX,
+                               0x8000);
+        test_x86_write_by_mode(uc, mode, UC_X86_REG_RBX, UC_X86_REG_EBX,
+                               0x8000);
+        test_x86_write_by_mode(uc, mode, UC_X86_REG_RDX, UC_X86_REG_EDX,
+                               0x1122);
+        test_x86_write_by_mode(uc, mode, UC_X86_REG_RSP, UC_X86_REG_ESP,
+                               0x8800);
+        uc_assert_err(cases[i].perms ? UC_ERR_WRITE_PROT
+                                     : UC_ERR_WRITE_UNMAPPED,
+                      uc_emu_start(uc, 0x1000, 0x1004 + cases[i].size, 0,
+                                   cases[i].count));
+        rip = test_x86_read_by_mode(uc, mode, UC_X86_REG_RIP, UC_X86_REG_EIP);
+        rax = test_x86_read_by_mode(uc, mode, UC_X86_REG_RAX, UC_X86_REG_EAX);
+        rdx = test_x86_read_by_mode(uc, mode, UC_X86_REG_RDX, UC_X86_REG_EDX);
+        rsp = test_x86_read_by_mode(uc, mode, UC_X86_REG_RSP, UC_X86_REG_ESP);
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        /* at the instruction, which has popped, loaded or pushed nothing */
+        TEST_CHECK(rip == 0x1004 && rax == 0x8000 && rdx == 0x1122 &&
+                   rsp == 0x8800 && (status & 0x3800) == 0x3800);
+        TEST_MSG("case %d: rip %" PRIx64 " rax %" PRIx64 " rdx %" PRIx64
+                 " rsp %" PRIx64 " status %04x",
+                 (int)i, rip, rax, rdx, rsp, status);
+        TEST_CHECK(!cases[i].hook || seen == 0x1004);
+        TEST_MSG("case %d: the hook saw rip %" PRIx64, (int)i, seen);
+        OK(uc_close(uc));
+    }
+
+    /* A segment register load sets the accessed bit of its descriptor, from
+     * a helper too: with the table in memory that cannot be written the run
+     * ends at the load. */
+    {
+        /* inc ebx; inc ebx; mov ax, 0x10; mov ds, ax; inc ebx */
+        static const char code[] = "\x43\x43\x66\xb8\x10\x00\x8e\xd8\x43";
+        /* the null descriptor, flat code, and flat data not yet accessed */
+        static const uint8_t gdt[24] = {0,    0,    0, 0, 0, 0,    0,    0,
+                                        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0,
+                                        0xff, 0xff, 0, 0, 0, 0x92, 0xcf, 0};
+        uc_x86_mmr gdtr = {0};
+        uint32_t eip = 0, ebx = 0;
+        uint8_t type = 0;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x3000, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        OK(uc_mem_write(uc, 0x3000, gdt, sizeof(gdt)));
+        OK(uc_mem_protect(uc, 0x3000, 0x1000, UC_PROT_READ));
+        gdtr.base = 0x3000;
+        gdtr.limit = sizeof(gdt) - 1;
+        OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+        uc_assert_err(UC_ERR_WRITE_PROT,
+                      uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0,
+                                   0));
+        OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+        OK(uc_reg_read(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_mem_read(uc, 0x3000 + 21, &type, 1));
+        TEST_CHECK(eip == 0x1006 && ebx == 2 && type == 0x92);
+        TEST_MSG("segment load: eip %x ebx %u type %02x", eip, ebx, type);
+        OK(uc_close(uc));
+    }
+}
+
+typedef struct {
+    int calls;
+    uint64_t address;
+    int size;
+    int64_t value;
+} test_x86_fstp_m80_fault;
+
+static bool test_x86_fstp_m80_fault_hook(uc_engine *uc, uc_mem_type type,
+                                         uint64_t address, int size,
+                                         int64_t value, void *data)
+{
+    test_x86_fstp_m80_fault *fault = data;
+
+    fault->calls++;
+    fault->address = address;
+    fault->size = size;
+    fault->value = value;
+    return false;
+}
+
+/* FSTP of an 80-bit value stores nothing when its operand faults: with the
+ * last bytes in a page that is not there, the first ones, in a page that
+ * is, stay as they were. The engine stored the low eight bytes and then
+ * faulted on the top two. A hook on the fault is told the part that
+ * faults, with its value. */
+static void test_x86_fstp_m80_stores_all_or_nothing(void)
+{
+    /* fninit; fldpi; fstp tword [rax] */
+    static const char code[] = "\xdb\xe3\xd9\xeb\xdb\x38";
+    static const uint8_t pi[10] = {0x35, 0xc2, 0x68, 0x21, 0xa2,
+                                   0xda, 0x0f, 0xc9, 0x00, 0x40};
+    static const struct {
+        int mapped; /* bytes of the operand in the page that is there */
+        int size;   /* what a hook on the fault is told */
+        int64_t value;
+    } cases[] = {
+        {8, 2, 0x4000},     /* the top two in the next page */
+        {9, 1, 0x40},       /* the top one */
+        {4, 4, 0xc90fdaa2}, /* a part of the low eight */
+    };
+
+    for (size_t i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); i++) {
+        const int mapped = cases[i / 2].mapped;
+        const bool hooked = i & 1;
+        uint64_t rax = 0x3000 - mapped, rip = 0;
+        test_x86_fstp_m80_fault fault = {0};
+        uint8_t stored[10];
+        uint16_t status = 0;
+        uc_engine *uc;
+        uc_hook hook;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x2000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+        if (hooked) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE_UNMAPPED,
+                           test_x86_fstp_m80_fault_hook, &fault, 1, 0));
+        }
+        uc_assert_err(UC_ERR_WRITE_UNMAPPED,
+                      uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0,
+                                   0));
+        memset(stored, 0xff, sizeof(stored));
+        OK(uc_mem_read(uc, rax, stored, mapped));
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        for (int k = 0; k < mapped; k++) {
+            TEST_CHECK(stored[k] == 0);
+            TEST_MSG("%d bytes mapped: byte %d is %02x", mapped, k, stored[k]);
+        }
+        TEST_CHECK(rip == 0x1004 && (status & 0x3800) == 0x3800);
+        TEST_MSG("%d bytes mapped: rip %" PRIx64 ", status %04x", mapped, rip,
+                 status);
+        if (hooked) {
+            TEST_CHECK(fault.calls == 1 && fault.address == 0x3000 &&
+                       fault.size == cases[i / 2].size &&
+                       fault.value == cases[i / 2].value);
+            TEST_MSG("%d bytes mapped: %d calls, the last at %" PRIx64
+                     " of %d bytes with %" PRIx64,
+                     mapped, fault.calls, fault.address, fault.size,
+                     (uint64_t)fault.value);
+        }
+        /* with the page there the store goes through and pops */
+        OK(uc_mem_map(uc, 0x3000, 0x1000, UC_PROT_ALL));
+        OK(uc_emu_start(uc, rip, 0x1000 + sizeof(code) - 1, 0, 0));
+        OK(uc_mem_read(uc, rax, stored, sizeof(stored)));
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        TEST_CHECK(memcmp(stored, pi, sizeof(pi)) == 0 &&
+                   (status & 0x3800) == 0);
+        TEST_MSG("%d bytes mapped, then all: stored %02x .. %02x, status %04x",
+                 mapped, stored[0], stored[9], status);
+        OK(uc_close(uc));
+    }
+}
+
+/* A single step takes its trap after every instruction. FLDCW ends the
+ * translated block to look the next one up with the masks it has loaded:
+ * when it changed which exceptions are unmasked, that way out skipped the
+ * trap, and the step ran on through the next instruction. */
+static void test_x86_single_step_after_fldcw(void)
+{
+    /* pushf; pop ax; or ax, 0x100; push ax; popf; fninit; fldcw [bx];
+     * inc cx; inc cx */
+    static const char code[] =
+        "\x9c\x58\x0d\x00\x01\x50\x9d\xdb\xe3\xd9\x2f\x41\x41";
+    static const uint16_t words[2] = {0x037e, 0x037f}; /* IE unmasked; all masked */
+
+    for (int i = 0; i < 2; i++) {
+        uint16_t sp = 0x800, bx = 0x1800, cx = 0;
+        test_x86_step_trace trace;
+        uc_engine *uc;
+        uc_hook hook;
+
+        memset(&trace, 0, sizeof(trace));
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, 0, 0x2000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        OK(uc_mem_write(uc, 0x1800, &words[i], 2));
+        OK(uc_reg_write(uc, UC_X86_REG_SP, &sp));
+        OK(uc_reg_write(uc, UC_X86_REG_BX, &bx));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_step_trace_hook,
+                       &trace, 1, 0));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_CX, &cx));
+        /* a trap after fninit, then one after fldcw, then the incs */
+        TEST_CHECK(trace.count >= 3 && trace.ip[0] == 0x1009 &&
+                   trace.ip[1] == 0x100b && trace.ip[2] == 0x100c && cx == 2);
+        TEST_MSG("control word %04x: %d traps at %04x %04x %04x, cx %u",
+                 words[i], trace.count, trace.ip[0], trace.ip[1], trace.ip[2],
+                 cx);
+        OK(uc_close(uc));
+    }
+}
+
 /* What makes an MMX or SSE instruction undefined comes before CR0.TS: with
  * CR0.EM set, with SSE not enabled in CR4, and for 3DNow!, which this
  * processor does not have, the instruction is #UD when TS is set too. The
@@ -22963,6 +23352,14 @@ TEST_LIST = {
     {"test_x86_x87_stack_fault_before_operand",
      test_x86_x87_stack_fault_before_operand},
     {"test_x86_jump_cache_first_use", test_x86_jump_cache_first_use},
+    {"test_x86_bit_test_keeps_flags", test_x86_bit_test_keeps_flags},
+    {"test_x86_carry_instructions_keep_flags",
+     test_x86_carry_instructions_keep_flags},
+    {"test_x86_helper_store_fault_keeps_rip",
+     test_x86_helper_store_fault_keeps_rip},
+    {"test_x86_fstp_m80_stores_all_or_nothing",
+     test_x86_fstp_m80_stores_all_or_nothing},
+    {"test_x86_single_step_after_fldcw", test_x86_single_step_after_fldcw},
     {"test_x86_undefined_before_task_switched",
      test_x86_undefined_before_task_switched},
     {"test_x86_context_tiles", test_x86_context_tiles},

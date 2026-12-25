@@ -3,7 +3,7 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: PUSHF stores its image
- *  without RF and VM.
+ *  without RF and VM; an operation's flags with a carry of their own.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -96,12 +96,29 @@ static target_ulong compute_all_adcox(target_ulong dst, target_ulong src1,
     return (src1 & ~(CC_C | CC_O)) | (dst * CC_C) | (src2 * CC_O);
 }
 
+/* The flags of an operation whose carry is held in CC_SRC2. Out of line:
+ * called from within the function below it would cost every other
+ * operation a stack frame. */
+static QEMU_NOINLINE target_ulong cc_compute_all_carry(target_ulong dst,
+                                                       target_ulong src1,
+                                                       target_ulong src2,
+                                                       int op)
+{
+    if (op & CC_OP_CARRY) {
+        return (helper_cc_compute_all(dst, src1, 0, op & ~CC_OP_CARRY) &
+                ~(target_ulong)CC_C) | (src2 & CC_C);
+    }
+    return 0;
+}
+
 target_ulong helper_cc_compute_all(target_ulong dst, target_ulong src1,
                                    target_ulong src2, int op)
 {
     switch (op) {
-    default: /* should never happen */
-        return 0;
+    default:
+        /* an operation with a carry of its own, or what should never
+         * happen */
+        return cc_compute_all_carry(dst, src1, src2, op);
 
     case CC_OP_EFLAGS:
         return src1;
@@ -230,7 +247,9 @@ target_ulong helper_cc_compute_c(target_ulong dst, target_ulong src1,
                                  target_ulong src2, int op)
 {
     switch (op) {
-    default: /* should never happen */
+    default:
+        /* an operation with C from CC_SRC2, or what should never happen */
+        return op & CC_OP_CARRY ? src2 & CC_C : 0;
     case CC_OP_LOGICB:
     case CC_OP_LOGICW:
     case CC_OP_LOGICL:

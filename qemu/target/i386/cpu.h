@@ -1230,7 +1230,14 @@ typedef enum {
     CC_OP_CLR, /* Z set, all other flags clear.  */
     CC_OP_POPCNT, /* Z via CC_SRC, all other flags clear.  */
 
-    CC_OP_NB,
+    /* Set in one of CC_OP_MULB to CC_OP_SARQ, apart from the ADC and SBB
+     * ones: the flags of that operation, but C is the lowest bit of
+     * CC_SRC2. For an instruction that sets C and leaves the other flags
+     * as they were, such as a bit test, behind an operation whose flags
+     * are still to be worked out. */
+    CC_OP_CARRY = 0x40,
+
+    CC_OP_NB = CC_OP_CARRY + CC_OP_SARQ + 1,
 } CCOp;
 
 typedef struct SegmentCache {
@@ -3036,6 +3043,10 @@ void QEMU_NORETURN raise_exception_ra(CPUX86State *env, int exception_index,
                                       uintptr_t retaddr);
 void QEMU_NORETURN raise_exception_err(CPUX86State *env, int exception_index,
                                        int error_code);
+/* A store made from a helper has failed, on memory that is not mapped or
+ * that refuses it: leaves the helper and ends the run. */
+void QEMU_NORETURN x86_helper_store_failed(CPUX86State *env,
+                                           uintptr_t retaddr);
 void QEMU_NORETURN raise_exception_err_ra(CPUX86State *env, int exception_index,
                                           int error_code, uintptr_t retaddr);
 void QEMU_NORETURN raise_interrupt(CPUX86State *nenv, int intno, int is_int,

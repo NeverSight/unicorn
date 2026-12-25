@@ -14,7 +14,8 @@
  * register. WRFSBASE and WRGSBASE check their base. Of several loads of SS
  * in a row only the first holds the single-step trap back. A near CALL to a
  * non-canonical target has its stack fault first. Outside 64-bit code an
- * access is checked against the limit and type of its segment.
+ * access is checked against the limit and type of its segment. A single
+ * step traps after an instruction that changes the x87 exception masks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -380,6 +381,23 @@ static const uint8_t cc_op_live[CC_OP_NB] = {
     [CC_OP_ADCOX] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2,
     [CC_OP_CLR] = 0,
     [CC_OP_POPCNT] = USES_CC_SRC,
+
+    /* an operation's flags with C from CC_SRC2 */
+#define CARRY_LIVE(op) \
+    [CC_OP_CARRY | (op)] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2
+#define CARRY_LIVE4(family)                                              \
+    CARRY_LIVE(family##B), CARRY_LIVE(family##W), CARRY_LIVE(family##L), \
+    CARRY_LIVE(family##Q)
+    CARRY_LIVE4(CC_OP_MUL),
+    CARRY_LIVE4(CC_OP_ADD),
+    CARRY_LIVE4(CC_OP_SUB),
+    CARRY_LIVE4(CC_OP_LOGIC),
+    CARRY_LIVE4(CC_OP_INC),
+    CARRY_LIVE4(CC_OP_DEC),
+    CARRY_LIVE4(CC_OP_SHL),
+    CARRY_LIVE4(CC_OP_SAR),
+#undef CARRY_LIVE4
+#undef CARRY_LIVE
 };
 
 static inline void gen_jmp_im(DisasContext *s, target_ulong pc);
@@ -939,9 +957,17 @@ static void gen_x87_pop(DisasContext *s)
 static void gen_x87_exc_resync(DisasContext *s)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGLabel *same = gen_new_label(tcg_ctx);
-    TCGv_i32 flags = tcg_temp_new_i32(tcg_ctx);
+    TCGLabel *same;
+    TCGv_i32 flags;
 
+    if (s->tf || s->base.singlestep_enabled) {
+        /* A single step ends the block at this instruction with its trap,
+         * and the next block is looked up with the flags as they are by
+         * then. Leaving from here would take the trap with it. */
+        return;
+    }
+    same = gen_new_label(tcg_ctx);
+    flags = tcg_temp_new_i32(tcg_ctx);
     gen_update_cc_op(s);
     tcg_gen_ld_i32(tcg_ctx, flags, tcg_ctx->cpu_env,
                    offsetof(CPUX86State, hflags));
@@ -1329,6 +1355,46 @@ static void gen_compute_eflags(DisasContext *s)
     }
 }
 
+/*
+ * After an instruction that puts CARRY (its lowest bit) in CF and leaves
+ * every other flag as it was. A bit test does: the manuals call OF, SF, AF
+ * and PF undefined after it, and a processor leaves them alone.
+ *
+ * The flags of the instruction in front are usually still to be worked
+ * out. Working them out here would cost a helper call for flags that are
+ * seldom read, so the lazy state stays that operation's with CC_OP_CARRY
+ * set: its operands stay where they are and the new carry goes to CC_SRC2,
+ * which the operations this is done for do not use.
+ */
+/* Whether an operation's lazy state can take a carry of its own: one of
+ * CC_OP_MULB to CC_OP_SARQ that leaves CC_SRC2 free. */
+static inline bool cc_op_takes_carry(CCOp op)
+{
+    if (op < CC_OP_MULB || op > CC_OP_SARQ) {
+        return false;
+    }
+    return !(op >= CC_OP_ADCB && op <= CC_OP_ADCQ) &&
+           !(op >= CC_OP_SBBB && op <= CC_OP_SBBQ);
+}
+
+static void gen_set_carry_keep_flags(DisasContext *s, TCGv carry)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (s->cc_op & CC_OP_CARRY) {
+        /* a second one */
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, carry);
+    } else if (cc_op_takes_carry(s->cc_op)) {
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, carry);
+        set_cc_op(s, s->cc_op | CC_OP_CARRY);
+    } else {
+        /* Otherwise, generate EFLAGS and replace the C bit.  */
+        gen_compute_eflags(s);
+        tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src,
+                           carry, ctz32(CC_C), 1);
+    }
+}
+
 typedef struct CCPrepare {
     TCGCond cond;
     TCGv reg;
@@ -1346,6 +1412,11 @@ static CCPrepare gen_prepare_eflags_c(DisasContext *s, TCGv reg)
     TCGv t0, t1;
     int size, shift;
 
+    if (s->cc_op & CC_OP_CARRY) {
+        /* CC_SRC2 & 1 */
+        return (CCPrepare) { .cond = TCG_COND_NE,
+                             .reg = tcg_ctx->cpu_cc_src2, .mask = CC_C };
+    }
     switch (s->cc_op) {
     case CC_OP_SUBB:
     case CC_OP_SUBW:
@@ -21800,23 +21871,32 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                            tcg_ctx->cpu_regs[X86ImplicitAHRegister], s->T0,
                            X86ImplicitAHOffset, X86ImplicitAHWidth);
         break;
+    /* CMC, CLC and STC change the carry alone: the flags of the instruction
+     * in front stay to be worked out when they are asked for. */
     case 0xf5: /* cmc */
         if (s->prefix & PREFIX_LOCK)
             goto illegal_op;
-        gen_compute_eflags(s);
-        tcg_gen_xori_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src, CC_C);
+        if ((s->cc_op & CC_OP_CARRY) || cc_op_takes_carry(s->cc_op)) {
+            gen_compute_eflags_c(s, s->tmp4);
+            tcg_gen_xori_tl(tcg_ctx, s->tmp4, s->tmp4, 1);
+            gen_set_carry_keep_flags(s, s->tmp4);
+        } else {
+            gen_compute_eflags(s);
+            tcg_gen_xori_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src,
+                            CC_C);
+        }
         break;
     case 0xf8: /* clc */
         if (s->prefix & PREFIX_LOCK)
             goto illegal_op;
-        gen_compute_eflags(s);
-        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src, ~CC_C);
+        tcg_gen_movi_tl(tcg_ctx, s->tmp4, 0);
+        gen_set_carry_keep_flags(s, s->tmp4);
         break;
     case 0xf9: /* stc */
         if (s->prefix & PREFIX_LOCK)
             goto illegal_op;
-        gen_compute_eflags(s);
-        tcg_gen_ori_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src, CC_C);
+        tcg_gen_movi_tl(tcg_ctx, s->tmp4, 1);
+        gen_set_carry_keep_flags(s, s->tmp4);
         break;
     case 0xfc: /* cld */
         tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, 1);
@@ -21936,78 +22016,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
         }
 
-        /* Delay all CC updates until after the store above.  Note that
-           C is the result of the test, Z is unchanged, and the others
-           are all undefined.  */
-        switch (s->cc_op) {
-        case CC_OP_MULB:
-        case CC_OP_MULW:
-        case CC_OP_MULL:
-        case CC_OP_MULQ:
-
-        case CC_OP_ADDB:
-        case CC_OP_ADDW:
-        case CC_OP_ADDL:
-        case CC_OP_ADDQ:
-
-        case CC_OP_ADCB:
-        case CC_OP_ADCW:
-        case CC_OP_ADCL:
-        case CC_OP_ADCQ:
-
-        case CC_OP_SUBB:
-        case CC_OP_SUBW:
-        case CC_OP_SUBL:
-        case CC_OP_SUBQ:
-
-        case CC_OP_SBBB:
-        case CC_OP_SBBW:
-        case CC_OP_SBBL:
-        case CC_OP_SBBQ:
-
-        case CC_OP_LOGICB:
-        case CC_OP_LOGICW:
-        case CC_OP_LOGICL:
-        case CC_OP_LOGICQ:
-
-        case CC_OP_INCB:
-        case CC_OP_INCW:
-        case CC_OP_INCL:
-        case CC_OP_INCQ:
-
-        case CC_OP_DECB:
-        case CC_OP_DECW:
-        case CC_OP_DECL:
-        case CC_OP_DECQ:
-
-        case CC_OP_SHLB:
-        case CC_OP_SHLW:
-        case CC_OP_SHLL:
-        case CC_OP_SHLQ:
-
-        case CC_OP_SARB:
-        case CC_OP_SARW:
-        case CC_OP_SARL:
-        case CC_OP_SARQ:
-
-        case CC_OP_BMILGB:
-        case CC_OP_BMILGW:
-        case CC_OP_BMILGL:
-        case CC_OP_BMILGQ:
-            /* Z was going to be computed from the non-zero status of CC_DST.
-               We can get that same Z value (and the new C value) by leaving
-               CC_DST alone, setting CC_SRC, and using a CC_OP_SAR of the
-               same width.  */
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src, s->tmp4);
-            set_cc_op(s, ((s->cc_op - CC_OP_MULB) & 3) + CC_OP_SARB);
-            break;
-        default:
-            /* Otherwise, generate EFLAGS and replace the C bit.  */
-            gen_compute_eflags(s);
-            tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src, s->tmp4,
-                               ctz32(CC_C), 1);
-            break;
-        }
+        /* Delay all CC updates until after the store above. C is the
+         * result of the test, and every other flag stays as it was. */
+        gen_set_carry_keep_flags(s, s->tmp4);
         break;
     case 0x1bc: /* bsf / tzcnt */
     case 0x1bd: /* bsr / lzcnt */
