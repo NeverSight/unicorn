@@ -14804,6 +14804,63 @@ static void test_x86_jump_cache_first_use(void)
     }
 }
 
+/* BT, BTS, BTR and BTC put the tested bit in CF and leave every other flag
+ * as it was: OF and AF as well, which the manuals call undefined. The
+ * engine worked both out as a shift would have left them. */
+static void test_x86_bit_test_keeps_flags(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        uint32_t ebx;
+        uint32_t flags; /* OF, SF, ZF, AF, PF and CF */
+    } cases[] = {
+        /* Each starts with a CS override, which sends the run through the
+         * translator, where the flags of the instruction in front are still
+         * to be worked out when the bit test comes. */
+        /* mov eax, 0x7fffffff; add eax, 1; bt ebx, 5: OF, SF, AF, PF */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\x0f\xba\xe3\x05", 13, 0, 0x894},
+        /* the same with the bit set */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\x0f\xba\xe3\x05", 13, 0x20,
+         0x895},
+        /* mov eax, 0x80000000; sub eax, 1; bt ebx, 5: OF, AF, PF */
+        {"\x2e\xb8\x00\x00\x00\x80\x83\xe8\x01\x0f\xba\xe3\x05", 13, 0, 0x814},
+        /* xor eax, eax; sub eax, 1; bts ebx, 5: SF, AF, PF, and no OF */
+        {"\x2e\x31\xc0\x83\xe8\x01\x0f\xba\xeb\x05", 10, 0, 0x094},
+        /* mov eax, 0x7fffffff; add eax, 1; btr bx, 5; with 16 bits */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\x66\x0f\xba\xf3\x05", 14, 0x20,
+         0x895},
+        /* mov eax, -1; test eax, eax; btc ebx, ecx (ecx is 0): a logical
+         * operation in front, SF and PF */
+        {"\x2e\xb8\xff\xff\xff\xff\x85\xc0\x0f\xbb\xcb", 11, 1, 0x085},
+        /* xor eax, eax; bt ebx, 0: ZF and PF, and the bit */
+        {"\x2e\x31\xc0\x0f\xba\xe3\x00", 7, 1, 0x045},
+        /* mov al, 0x7f; inc al; bt ebx, 5: a byte in front, OF, SF, AF */
+        {"\x2e\xb0\x7f\xfe\xc0\x0f\xba\xe3\x05", 9, 0, 0x890},
+        /* mov eax, 0x7fffffff; add eax, 1; bt ebx, 5; bt ebx, 0; adc eax,
+         * 0 leaves eax at 0x80000001 and its own flags: SF */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\x0f\xba\xe3\x05\x0f\xba\xe3\x00"
+         "\x83\xd0\x00", 20, 1, 0x080},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t ebx = cases[i].ebx, ecx = 0, eflags = 0;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, cases[i].code, cases[i].size));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + cases[i].size, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+        TEST_CHECK((eflags & 0x8d5) == cases[i].flags);
+        TEST_MSG("case %d: flags %03x, expected %03x", (int)i, eflags & 0x8d5,
+                 cases[i].flags);
+        OK(uc_close(uc));
+    }
+}
+
 /* What makes an MMX or SSE instruction undefined comes before CR0.TS: with
  * CR0.EM set, with SSE not enabled in CR4, and for 3DNow!, which this
  * processor does not have, the instruction is #UD when TS is set too. The
@@ -22963,6 +23020,7 @@ TEST_LIST = {
     {"test_x86_x87_stack_fault_before_operand",
      test_x86_x87_stack_fault_before_operand},
     {"test_x86_jump_cache_first_use", test_x86_jump_cache_first_use},
+    {"test_x86_bit_test_keeps_flags", test_x86_bit_test_keeps_flags},
     {"test_x86_undefined_before_task_switched",
      test_x86_undefined_before_task_switched},
     {"test_x86_context_tiles", test_x86_context_tiles},
