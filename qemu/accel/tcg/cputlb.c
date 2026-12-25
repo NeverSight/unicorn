@@ -8,7 +8,8 @@
  *  Modified by NeverD contributors, 2026-12-23: the alignment of split
  *  stores on aligned-only targets.
  *  Modified by NeverD contributors, 2026-12-24: a hook that gives the run a
- *  new PC ends the access.
+ *  new PC ends the access. A store that fails inside an x86 helper leaves
+ *  with the state of its instruction.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3180,10 +3181,9 @@ cpu_store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
     /* A failed load leaves the helper at once, but a failed store returns
      * to the translated code's stop check, which a C helper does not have:
      * it would go on with its other stores and the instruction would end
-     * as if it had completed. Leave now; the store has already restored
-     * the faulting instruction's state. */
+     * as if it had completed. Leave now, as that check does. */
     if (unlikely(env->uc->invalid_error != UC_ERR_OK)) {
-        cpu_loop_exit(env_cpu(env));
+        x86_helper_store_failed(env, retaddr);
     }
 #endif
 }

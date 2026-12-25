@@ -5,6 +5,8 @@
  *  Modified by NeverD contributors, 2026-12-24: a near CALL to a
  *  non-canonical target tries its stack slot first. An access its segment
  *  does not allow faults from the address translated code marked.
+ *  A store that fails inside a helper leaves with the state of its
+ *  instruction.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -201,6 +203,26 @@ void raise_exception_err_ra(CPUX86State *env, int exception_index,
                             int error_code, uintptr_t retaddr)
 {
     raise_interrupt2(env, exception_index, 0, error_code, 0, retaddr);
+}
+
+/*
+ * A translated store that fails returns to the stop check behind it, which
+ * leaves the block with the state of its instruction. A store made from a
+ * helper has no such check and leaves from here, with the same state: the
+ * store itself has restored it only when a hook saw the failure. A hook
+ * that has given the run a state of its own keeps it.
+ *
+ * This is not in the file of the stores, where the helpers of translated
+ * loads and stores are compiled: what goes into that file decides how the
+ * compiler inlines them, and a few lines here cost a hooked 32-bit store
+ * eight instructions.
+ */
+void x86_helper_store_failed(CPUX86State *env, uintptr_t retaddr)
+{
+    if (env->uc->skip_sync_pc_on_exit) {
+        cpu_loop_exit(env_cpu(env));
+    }
+    cpu_loop_exit_restore(env_cpu(env), retaddr);
 }
 
 void raise_exception(CPUX86State *env, int exception_index)

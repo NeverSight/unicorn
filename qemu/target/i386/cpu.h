@@ -3043,6 +3043,10 @@ void QEMU_NORETURN raise_exception_ra(CPUX86State *env, int exception_index,
                                       uintptr_t retaddr);
 void QEMU_NORETURN raise_exception_err(CPUX86State *env, int exception_index,
                                        int error_code);
+/* A store made from a helper has failed, on memory that is not mapped or
+ * that refuses it: leaves the helper and ends the run. */
+void QEMU_NORETURN x86_helper_store_failed(CPUX86State *env,
+                                           uintptr_t retaddr);
 void QEMU_NORETURN raise_exception_err_ra(CPUX86State *env, int exception_index,
                                           int error_code, uintptr_t retaddr);
 void QEMU_NORETURN raise_interrupt(CPUX86State *nenv, int intno, int is_int,

@@ -14905,6 +14905,159 @@ static void test_x86_carry_instructions_keep_flags(void)
     }
 }
 
+static bool test_x86_helper_store_fault_hook(uc_engine *uc, uc_mem_type type,
+                                             uint64_t address, int size,
+                                             int64_t value, void *data)
+{
+    uint64_t *rip = data;
+
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, rip));
+    return false;
+}
+
+/* A general register by the engine's mode: the 64-bit one, or its low half. */
+static void test_x86_write_by_mode(uc_engine *uc, uc_mode mode, int reg64,
+                                   int reg32, uint64_t value)
+{
+    uint32_t low = (uint32_t)value;
+
+    if (mode == UC_MODE_64) {
+        OK(uc_reg_write(uc, reg64, &value));
+    } else {
+        OK(uc_reg_write(uc, reg32, &low));
+    }
+}
+
+static uint64_t test_x86_read_by_mode(uc_engine *uc, uc_mode mode, int reg64,
+                                      int reg32)
+{
+    uint64_t value = 0;
+    uint32_t low = 0;
+
+    if (mode == UC_MODE_64) {
+        OK(uc_reg_read(uc, reg64, &value));
+        return value;
+    }
+    OK(uc_reg_read(uc, reg32, &low));
+    return low;
+}
+
+/* A store that fails ends the run at its instruction. An 80-bit FSTP,
+ * CMPXCHG8B and CMPXCHG16B, a far CALL in real mode and a segment register
+ * load store from a helper, and such a store left the helper without the
+ * state of its instruction: the run ended with the instruction pointer
+ * where the block had last written it. With a hook on the fault it was
+ * right, the hook's call having worked the state out. */
+static void test_x86_helper_store_fault_keeps_rip(void)
+{
+    static const struct {
+        uc_mode mode;
+        const char *code; /* behind fninit; fld1, at 0x1004 */
+        size_t size;
+        uint32_t perms; /* of the page the store goes to; 0 for none */
+        bool hook;
+        size_t count; /* of the run; 0 for none */
+    } cases[] = {
+        {UC_MODE_64, "\xdb\x38", 2, 0, false, 0}, /* fstp tword [rax] */
+        {UC_MODE_64, "\xdb\x38", 2, UC_PROT_READ, false, 0},
+        {UC_MODE_64, "\xdb\x38", 2, 0, true, 0},
+        {UC_MODE_64, "\xdb\x38", 2, 0, false, 3},
+        /* cmpxchg16b [rax], and with LOCK */
+        {UC_MODE_64, "\x48\x0f\xc7\x08", 4, UC_PROT_READ, false, 0},
+        {UC_MODE_64, "\xf0\x48\x0f\xc7\x08", 5, UC_PROT_READ, false, 0},
+        {UC_MODE_32, "\xdb\x38", 2, 0, false, 0},
+        /* cmpxchg8b [eax], and with LOCK */
+        {UC_MODE_32, "\x0f\xc7\x08", 3, UC_PROT_READ, false, 0},
+        {UC_MODE_32, "\xf0\x0f\xc7\x08", 4, UC_PROT_READ, false, 0},
+        /* call far 0:0x1100, with the stack at the page */
+        {UC_MODE_16, "\x9a\x00\x11\x00\x00", 5, 0, false, 0},
+        {UC_MODE_16, "\x9a\x00\x11\x00\x00", 5, UC_PROT_READ, false, 0},
+        {UC_MODE_16, "\xdb\x3f", 2, 0, false, 0}, /* fstp tword [bx] */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uc_mode mode = cases[i].mode;
+        char code[16] = "\xdb\xe3\xd9\xe8";
+        uint64_t rax, rdx, rsp, rip, seen = 0;
+        uint16_t status = 0;
+        uc_engine *uc;
+        uc_hook hook;
+
+        memcpy(code + 4, cases[i].code, cases[i].size);
+        OK(uc_open(UC_ARCH_X86, cases[i].mode, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        if (cases[i].perms) {
+            OK(uc_mem_map(uc, 0x8000, 0x1000, cases[i].perms));
+        }
+        if (cases[i].hook) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE_UNMAPPED,
+                           test_x86_helper_store_fault_hook, &seen, 1, 0));
+        }
+        OK(uc_mem_write(uc, 0x1000, code, 4 + cases[i].size));
+        test_x86_write_by_mode(uc, mode, UC_X86_REG_RAX, UC_X86_REG_EAX,
+                               0x8000);
+        test_x86_write_by_mode(uc, mode, UC_X86_REG_RBX, UC_X86_REG_EBX,
+                               0x8000);
+        test_x86_write_by_mode(uc, mode, UC_X86_REG_RDX, UC_X86_REG_EDX,
+                               0x1122);
+        test_x86_write_by_mode(uc, mode, UC_X86_REG_RSP, UC_X86_REG_ESP,
+                               0x8800);
+        uc_assert_err(cases[i].perms ? UC_ERR_WRITE_PROT
+                                     : UC_ERR_WRITE_UNMAPPED,
+                      uc_emu_start(uc, 0x1000, 0x1004 + cases[i].size, 0,
+                                   cases[i].count));
+        rip = test_x86_read_by_mode(uc, mode, UC_X86_REG_RIP, UC_X86_REG_EIP);
+        rax = test_x86_read_by_mode(uc, mode, UC_X86_REG_RAX, UC_X86_REG_EAX);
+        rdx = test_x86_read_by_mode(uc, mode, UC_X86_REG_RDX, UC_X86_REG_EDX);
+        rsp = test_x86_read_by_mode(uc, mode, UC_X86_REG_RSP, UC_X86_REG_ESP);
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        /* at the instruction, which has popped, loaded or pushed nothing */
+        TEST_CHECK(rip == 0x1004 && rax == 0x8000 && rdx == 0x1122 &&
+                   rsp == 0x8800 && (status & 0x3800) == 0x3800);
+        TEST_MSG("case %d: rip %" PRIx64 " rax %" PRIx64 " rdx %" PRIx64
+                 " rsp %" PRIx64 " status %04x",
+                 (int)i, rip, rax, rdx, rsp, status);
+        TEST_CHECK(!cases[i].hook || seen == 0x1004);
+        TEST_MSG("case %d: the hook saw rip %" PRIx64, (int)i, seen);
+        OK(uc_close(uc));
+    }
+
+    /* A segment register load sets the accessed bit of its descriptor, from
+     * a helper too: with the table in memory that cannot be written the run
+     * ends at the load. */
+    {
+        /* inc ebx; inc ebx; mov ax, 0x10; mov ds, ax; inc ebx */
+        static const char code[] = "\x43\x43\x66\xb8\x10\x00\x8e\xd8\x43";
+        /* the null descriptor, flat code, and flat data not yet accessed */
+        static const uint8_t gdt[24] = {0,    0,    0, 0, 0, 0,    0,    0,
+                                        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0,
+                                        0xff, 0xff, 0, 0, 0, 0x92, 0xcf, 0};
+        uc_x86_mmr gdtr = {0};
+        uint32_t eip = 0, ebx = 0;
+        uint8_t type = 0;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x3000, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        OK(uc_mem_write(uc, 0x3000, gdt, sizeof(gdt)));
+        OK(uc_mem_protect(uc, 0x3000, 0x1000, UC_PROT_READ));
+        gdtr.base = 0x3000;
+        gdtr.limit = sizeof(gdt) - 1;
+        OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+        uc_assert_err(UC_ERR_WRITE_PROT,
+                      uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0,
+                                   0));
+        OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+        OK(uc_reg_read(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_mem_read(uc, 0x3000 + 21, &type, 1));
+        TEST_CHECK(eip == 0x1006 && ebx == 2 && type == 0x92);
+        TEST_MSG("segment load: eip %x ebx %u type %02x", eip, ebx, type);
+        OK(uc_close(uc));
+    }
+}
+
 /* What makes an MMX or SSE instruction undefined comes before CR0.TS: with
  * CR0.EM set, with SSE not enabled in CR4, and for 3DNow!, which this
  * processor does not have, the instruction is #UD when TS is set too. The
@@ -23067,6 +23220,8 @@ TEST_LIST = {
     {"test_x86_bit_test_keeps_flags", test_x86_bit_test_keeps_flags},
     {"test_x86_carry_instructions_keep_flags",
      test_x86_carry_instructions_keep_flags},
+    {"test_x86_helper_store_fault_keeps_rip",
+     test_x86_helper_store_fault_keeps_rip},
     {"test_x86_undefined_before_task_switched",
      test_x86_undefined_before_task_switched},
     {"test_x86_context_tiles", test_x86_context_tiles},
