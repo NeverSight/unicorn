@@ -1161,14 +1161,34 @@ static bool scalar_trace_allowed(CPUState *cpu, CPUX86State *env, bool code64)
            scalar_mode(cpu, env, code64);
 }
 
-/* A store to the executing page can trigger a precise retry. An external
- * mapping can alias that page at a different guest address. */
-static bool scalar_may_modify_code(uc_engine *uc, target_ulong pc,
-                                   target_ulong addr)
+/* Out of line: a store to a page whose tag for writes has no flag, which
+ * most are, does not ask. */
+static QEMU_NOINLINE bool scalar_code_is_aliased(uc_engine *uc,
+                                                 target_ulong pc)
 {
     const MemoryRegion *mr = uc->memory_mapping(uc, pc);
-    return ((addr ^ pc) & TARGET_PAGE_MASK) == 0 || !mr || !mr->ram_block ||
-           mr->ram_block->host_aliases;
+
+    return !mr || !mr->ram_block || mr->ram_block->host_aliases;
+}
+
+/* A store to the executing page can trigger a precise retry, in which
+ * translated code tells its code hooks of the storing instruction a
+ * second time: such a store is left to translated code whatever the page
+ * is tagged with, for the hooks to see what they have always seen. An
+ * external mapping can alias the executing page at a different guest
+ * address. It does not where the page stored to has a tag for writes
+ * without a flag, since storage that is mapped twice keeps one. */
+static inline QEMU_ALWAYS_INLINE bool
+scalar_may_modify_code(CPUX86State *env, target_ulong pc, target_ulong addr)
+{
+    const CPUTLBEntry *entry;
+
+    if (((addr ^ pc) & TARGET_PAGE_MASK) == 0) {
+        return true;
+    }
+    entry = tlb_entry(env, cpu_mmu_index(env, false), addr);
+    return tlb_addr_write(entry) != (addr & TARGET_PAGE_MASK) &&
+           scalar_code_is_aliased(env->uc, pc);
 }
 
 /* Both fast step paths run only at the top level. A nested run cannot
@@ -1254,7 +1274,7 @@ observed_plan(uc_engine *uc, uint64_t pc, uint64_t until, X86ObservedStep *step)
         target_ulong addr = scalar_address(env, op, code64);
         if ((addr & ~TARGET_PAGE_MASK) >
                 TARGET_PAGE_SIZE - scalar_memory_width(op) ||
-            scalar_may_modify_code(uc, pc, addr)) {
+            scalar_may_modify_code(env, pc, addr)) {
             return false;
         }
     }
@@ -1401,25 +1421,41 @@ QEMU_ALIGNED(64) bool x86_observed_step(uc_engine *uc, uint64_t pc,
 static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
 {
     uc_engine *uc = cpu->uc;
+    /* The page the code is read from and where it lies in the host. Like
+     * the admission below they hold until a callback calls the API: no
+     * instruction here can change the mapping of its own code. */
+    target_ulong page = -1;
+    const uint8_t *base = NULL;
+    uint32_t epoch;
+
     if (!scalar_trace_allowed(cpu, env, code64)) {
         return false;
     }
+    epoch = uc->api_epoch;
     tb_exec_lock(uc);
     while (env->eip != uc->exits[0] && !atomic_read(&cpu->exit_request)) {
         target_ulong pc = env->eip;
         unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
-        int mmu = cpu_mmu_index(env, true);
-        const uint8_t *code = scalar_cached_code(env, pc, mmu);
+        const uint8_t *code;
         X86ScalarInsn op;
-        if (!code) {
-            code = tlb_vaddr_to_host(env, pc, MMU_INST_FETCH, mmu);
+
+        if (unlikely((pc & TARGET_PAGE_MASK) != page)) {
+            const int mmu = cpu_mmu_index(env, true);
+
+            code = scalar_cached_code(env, pc, mmu);
             if (!code) {
-                break;
+                code = tlb_vaddr_to_host(env, pc, MMU_INST_FETCH, mmu);
+                if (!code) {
+                    break;
+                }
             }
+            page = pc & TARGET_PAGE_MASK;
+            base = code - (pc & ~TARGET_PAGE_MASK);
         }
+        code = base + (pc & ~TARGET_PAGE_MASK);
         /* Commit to handling the instruction before notifying observers.
-         * Leave back edges and unknown encodings to TCG. Never retain
-         * a pointer to guest memory across a callback. */
+         * Leave back edges and unknown encodings to TCG. No pointer to
+         * guest memory is kept across a callback that calls the API. */
         int size = x86_decode_scalar(code, available, code64, &op);
         if (unlikely(size < 0)) {
             size = scalar_cross_page(env, pc, code, available, code64, &op);
@@ -1439,9 +1475,9 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
             target_ulong addr = scalar_address(env, &op, code64);
             if ((addr & ~TARGET_PAGE_MASK) >
                     TARGET_PAGE_SIZE - scalar_memory_width(&op) ||
-                scalar_may_modify_code(uc, pc, addr) ||
+                scalar_may_modify_code(env, pc, addr) ||
                 (size > available &&
-                 scalar_may_modify_code(uc, next - 1, addr))) {
+                 scalar_may_modify_code(env, next - 1, addr))) {
                 break;
             }
         }
@@ -1458,8 +1494,17 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
             g_assert_not_reached();
         }
         env->eip = next;
-        if (!scalar_trace_allowed(cpu, env, code64)) {
-            break;
+        /* What the loop was admitted with is changed by an API call from
+         * a callback and by nothing an instruction here does, so it is
+         * asked about again only behind such a call. An interrupt or a
+         * halt comes from elsewhere and is looked at each time. */
+        if (unlikely(uc->api_epoch != epoch || cpu->interrupt_request ||
+                     cpu->halted)) {
+            if (!scalar_trace_allowed(cpu, env, code64)) {
+                break;
+            }
+            epoch = uc->api_epoch;
+            page = -1;
         }
     }
     tb_exec_unlock(uc);

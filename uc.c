@@ -259,7 +259,9 @@ bool uc_arch_supported(uc_arch arch)
     }
 }
 
-#define UC_INIT(uc)                                                            \
+/* What every API call starts with. A call that only reads uses this form:
+ * it changes nothing a run was admitted with. */
+#define UC_INIT_READ(uc)                                                       \
     save_jit_state(uc);                                                        \
     if (unlikely(!(uc)->init_done)) {                                          \
         int __init_ret = uc_init_engine(uc);                                   \
@@ -267,6 +269,13 @@ bool uc_arch_supported(uc_arch arch)
             return __init_ret;                                                 \
         }                                                                      \
     }
+
+/* Every other call counts itself, whatever it goes on to do: a loop that
+ * runs between callbacks asks the count whether a callback may have
+ * changed hooks, registers, mappings or the way the run ends. */
+#define UC_INIT(uc)                                                            \
+    ++(uc)->api_epoch;                                                         \
+    UC_INIT_READ(uc)
 
 static gboolean uc_drop_exit_iter(gpointer key, gpointer val, gpointer data)
 {
@@ -618,7 +627,7 @@ uc_err uc_close(uc_engine *uc)
 UNICORN_EXPORT
 uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
 {
-    UC_INIT(uc);
+    UC_INIT_READ(uc);
 #ifdef UNICORN_HAS_X86
     if (uc->arch == UC_ARCH_X86) {
         uc_err err = x86_read_batch(uc, regs, vals, count);
@@ -702,7 +711,7 @@ UNICORN_EXPORT
 uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
                           size_t *sizes, int count)
 {
-    UC_INIT(uc);
+    UC_INIT_READ(uc);
     reg_read_t reg_read = uc->reg_read;
     void *env = uc->cpu->env_ptr;
     int mode = uc->mode;
@@ -762,7 +771,7 @@ generic_read_reg(uc_engine *uc, int regid, void *value)
 UNICORN_EXPORT
 uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
 {
-    UC_INIT(uc);
+    UC_INIT_READ(uc);
     uc_err err;
 #ifdef UNICORN_HAS_X86
     if (uc->arch == UC_ARCH_X86) {
@@ -812,7 +821,7 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
 UNICORN_EXPORT
 uc_err uc_reg_read2(uc_engine *uc, int regid, void *value, size_t *size)
 {
-    UC_INIT(uc);
+    UC_INIT_READ(uc);
     uc_err err = uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, size);
     restore_jit_state(uc);
     return err;
@@ -1012,7 +1021,7 @@ uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
     uint8_t *bytes = _bytes;
     MemoryRegion *mr;
 
-    UC_INIT(uc);
+    UC_INIT_READ(uc);
     mr = check_mem_area(uc, address, size);
     while (size && mr) {
         uint64_t len = memory_region_len(uc, mr, address, size);
@@ -1668,6 +1677,8 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
     if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
         return UC_ERR_RESOURCE;
     }
+    /* What a run of guest code changes counts as an API call does. */
+    ++uc->api_epoch;
     size_t saved_count = uc->emu_count;
     size_t saved_counter = uc->emu_counter;
     const uint64_t outer_timeout = uc->timeout;
@@ -2623,7 +2634,7 @@ uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count)
     uint32_t i;
     uc_mem_region *r = NULL;
 
-    UC_INIT(uc);
+    UC_INIT_READ(uc);
 
     *count = uc->mapped_block_count;
 
@@ -2651,7 +2662,7 @@ uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count)
 UNICORN_EXPORT
 uc_err uc_query(uc_engine *uc, uc_query_type type, size_t *result)
 {
-    UC_INIT(uc);
+    UC_INIT_READ(uc);
 
     switch (type) {
     default:
@@ -3107,6 +3118,8 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
     uc_err err = UC_ERR_OK;
     va_list args;
 
+    /* Every control counts, the ones that only read as well. */
+    ++uc->api_epoch;
     // MSVC Would do signed shift on signed integers.
     rw = (uint32_t)control >> 30;
     type = (control & ((1 << 16) - 1));

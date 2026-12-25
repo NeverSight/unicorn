@@ -6200,6 +6200,102 @@ static void test_observed_plain_memory(void)
     }
 }
 
+/* A run under a code hook that writes over instructions it has yet to
+ * reach. Its first store goes from another page into free bytes of a
+ * page that may be run from and was never written, which is where such a
+ * page stops being watched for code when it has none; the run then goes
+ * on in that page, and its next store there replaces two INC that lie
+ * ahead with four NOP. The instructions that are then run are the ones
+ * that were stored, as a processor runs them, and the code hook is told
+ * of each instruction as translated code tells it: of the store into its
+ * own block twice, since that instruction is begun again. The same with
+ * the page's storage mapped a second time, and both stores through that
+ * mapping, where the addresses do not show that they reach the code. */
+static void test_observed_code_page_store(void)
+{
+    enum { Target = Code + 2 * Page, Alias = Code + 8 * Page };
+    static const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    /* mov eax,0x90909090 / mov [edi+0x40],eax / jmp Target */
+    static const uint8_t first[] = {0xb8, 0x90, 0x90, 0x90, 0x90,
+                                    0x89, 0x47, 0x40, 0xe9};
+    /* add edx,1 / mov [edi+9],eax / lea ebx,[edx+1], then at offset 9
+     * inc edx twice, then mov ecx,edx / adc edx,0 */
+    static const uint8_t second[] = {0x83, 0xc2, 0x01, 0x89, 0x47, 0x09,
+                                     0x8d, 0x5a, 0x01, 0xff, 0xc2, 0xff,
+                                     0xc2, 0x89, 0xd1, 0x83, 0xd2, 0x00};
+
+    for (unsigned v = 0; v < 4; ++v) {
+        const unsigned m = v & 1;
+        const bool aliased = v & 2;
+        struct observed_run runs[2];
+        uint64_t regs[2][3];
+        uint8_t code[2][sizeof(second)];
+        uc_err results[2];
+
+        for (unsigned r = 0; r < 2; ++r) {
+            const uint64_t base = aliased ? Alias : Target, d = 5;
+            uint8_t *storage = calloc(1, Page);
+            uint8_t bytes[16];
+            uc_engine *uc;
+            uc_hook h;
+
+            TEST_ASSERT(storage != NULL);
+            memset(&runs[r], 0, sizeof(runs[r]));
+            memcpy(bytes, first, sizeof(first));
+            /* the JMP's displacement, from the end of its five bytes */
+            bytes[9] = (uint8_t)(Target - (Code + sizeof(first) + 4));
+            bytes[10] = (uint8_t)((Target - (Code + sizeof(first) + 4)) >> 8);
+            bytes[11] = bytes[12] = 0;
+            OK(uc_open(UC_ARCH_X86, modes[m], &uc));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            if (aliased) {
+                OK(uc_mem_map_ptr(uc, Target, Page, UC_PROT_ALL, storage));
+                OK(uc_mem_map_ptr(uc, Alias, Page,
+                                  UC_PROT_READ | UC_PROT_WRITE, storage));
+            } else {
+                OK(uc_mem_map(uc, Target, Page, UC_PROT_ALL));
+            }
+            OK(uc_mem_write(uc, Code, bytes, sizeof(first) + 4));
+            OK(uc_mem_write(uc, Target, second, sizeof(second)));
+            OK(uc_reg_write(uc, modes[m] == UC_MODE_64 ? UC_X86_REG_RDI
+                                                       : UC_X86_REG_EDI,
+                            &base));
+            OK(uc_reg_write(uc, modes[m] == UC_MODE_64 ? UC_X86_REG_RDX
+                                                       : UC_X86_REG_EDX,
+                            &d));
+            OK(uc_hook_add(uc, &runs[r].self, UC_HOOK_CODE, observed_insn,
+                           &runs[r], 1, 0));
+            if (r) {
+                OK(uc_hook_add(uc, &h, UC_HOOK_BLOCK, unreachable_block, NULL,
+                               Data, Data));
+            }
+            results[r] = uc_emu_start(uc, Code, Target + sizeof(second), 0, 0);
+            regs[r][0] = read_reg(uc, UC_X86_REG_EDX, false);
+            regs[r][1] = read_reg(uc, UC_X86_REG_ECX, false);
+            regs[r][2] = read_reg(uc, UC_X86_REG_EBX, false);
+            OK(uc_mem_read(uc, Target, code[r], sizeof(second)));
+            OK(uc_close(uc));
+            free(storage);
+        }
+        /* edx was 5, one ADD made it 6 and no INC ran */
+        TEST_CHECK(results[0] == UC_ERR_OK && regs[0][0] == 6 &&
+                   regs[0][1] == 6 && regs[0][2] == 7);
+        TEST_MSG("mode=%u aliased=%u: result %u, edx %" PRIx64
+                 ", ecx %" PRIx64 ", ebx %" PRIx64,
+                 m, aliased, results[0], regs[0][0], regs[0][1], regs[0][2]);
+        TEST_CHECK(results[0] == results[1] &&
+                   !memcmp(regs[0], regs[1], sizeof(regs[0])) &&
+                   !memcmp(code[0], code[1], sizeof(code[0])) &&
+                   runs[0].count == runs[1].count &&
+                   !memcmp(runs[0].events, runs[1].events,
+                           runs[0].count * sizeof(runs[0].events[0])));
+        TEST_MSG("mode=%u aliased=%u: the two engines differ: results %u and "
+                 "%u, %u events and %u",
+                 m, aliased, results[0], results[1], runs[0].count,
+                 runs[1].count);
+    }
+}
+
 static void test_observed_prefix(void)
 {
     compare_observed_prefix(0, 0);
@@ -6237,6 +6333,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"observed_arithmetic", test_observed_arithmetic},
              {"observed_fetch", test_observed_fetch},
              {"observed_plain_memory", test_observed_plain_memory},
+             {"observed_code_page_store", test_observed_code_page_store},
              {"observed_forward_branches", test_observed_forward_branches},
              {"traced_matrix", test_traced_matrix},
              {"virtual_steps", test_virtual_steps},
