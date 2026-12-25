@@ -15058,6 +15058,101 @@ static void test_x86_helper_store_fault_keeps_rip(void)
     }
 }
 
+typedef struct {
+    int calls;
+    uint64_t address;
+    int size;
+    int64_t value;
+} test_x86_fstp_m80_fault;
+
+static bool test_x86_fstp_m80_fault_hook(uc_engine *uc, uc_mem_type type,
+                                         uint64_t address, int size,
+                                         int64_t value, void *data)
+{
+    test_x86_fstp_m80_fault *fault = data;
+
+    fault->calls++;
+    fault->address = address;
+    fault->size = size;
+    fault->value = value;
+    return false;
+}
+
+/* FSTP of an 80-bit value stores nothing when its operand faults: with the
+ * last bytes in a page that is not there, the first ones, in a page that
+ * is, stay as they were. The engine stored the low eight bytes and then
+ * faulted on the top two. A hook on the fault is told the part that
+ * faults, with its value. */
+static void test_x86_fstp_m80_stores_all_or_nothing(void)
+{
+    /* fninit; fldpi; fstp tword [rax] */
+    static const char code[] = "\xdb\xe3\xd9\xeb\xdb\x38";
+    static const uint8_t pi[10] = {0x35, 0xc2, 0x68, 0x21, 0xa2,
+                                   0xda, 0x0f, 0xc9, 0x00, 0x40};
+    static const struct {
+        int mapped; /* bytes of the operand in the page that is there */
+        int size;   /* what a hook on the fault is told */
+        int64_t value;
+    } cases[] = {
+        {8, 2, 0x4000},     /* the top two in the next page */
+        {9, 1, 0x40},       /* the top one */
+        {4, 4, 0xc90fdaa2}, /* a part of the low eight */
+    };
+
+    for (size_t i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); i++) {
+        const int mapped = cases[i / 2].mapped;
+        const bool hooked = i & 1;
+        uint64_t rax = 0x3000 - mapped, rip = 0;
+        test_x86_fstp_m80_fault fault = {0};
+        uint8_t stored[10];
+        uint16_t status = 0;
+        uc_engine *uc;
+        uc_hook hook;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x2000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+        if (hooked) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE_UNMAPPED,
+                           test_x86_fstp_m80_fault_hook, &fault, 1, 0));
+        }
+        uc_assert_err(UC_ERR_WRITE_UNMAPPED,
+                      uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0,
+                                   0));
+        memset(stored, 0xff, sizeof(stored));
+        OK(uc_mem_read(uc, rax, stored, mapped));
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        for (int k = 0; k < mapped; k++) {
+            TEST_CHECK(stored[k] == 0);
+            TEST_MSG("%d bytes mapped: byte %d is %02x", mapped, k, stored[k]);
+        }
+        TEST_CHECK(rip == 0x1004 && (status & 0x3800) == 0x3800);
+        TEST_MSG("%d bytes mapped: rip %" PRIx64 ", status %04x", mapped, rip,
+                 status);
+        if (hooked) {
+            TEST_CHECK(fault.calls == 1 && fault.address == 0x3000 &&
+                       fault.size == cases[i / 2].size &&
+                       fault.value == cases[i / 2].value);
+            TEST_MSG("%d bytes mapped: %d calls, the last at %" PRIx64
+                     " of %d bytes with %" PRIx64,
+                     mapped, fault.calls, fault.address, fault.size,
+                     (uint64_t)fault.value);
+        }
+        /* with the page there the store goes through and pops */
+        OK(uc_mem_map(uc, 0x3000, 0x1000, UC_PROT_ALL));
+        OK(uc_emu_start(uc, rip, 0x1000 + sizeof(code) - 1, 0, 0));
+        OK(uc_mem_read(uc, rax, stored, sizeof(stored)));
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        TEST_CHECK(memcmp(stored, pi, sizeof(pi)) == 0 &&
+                   (status & 0x3800) == 0);
+        TEST_MSG("%d bytes mapped, then all: stored %02x .. %02x, status %04x",
+                 mapped, stored[0], stored[9], status);
+        OK(uc_close(uc));
+    }
+}
+
 /* What makes an MMX or SSE instruction undefined comes before CR0.TS: with
  * CR0.EM set, with SSE not enabled in CR4, and for 3DNow!, which this
  * processor does not have, the instruction is #UD when TS is set too. The
@@ -23222,6 +23317,8 @@ TEST_LIST = {
      test_x86_carry_instructions_keep_flags},
     {"test_x86_helper_store_fault_keeps_rip",
      test_x86_helper_store_fault_keeps_rip},
+    {"test_x86_fstp_m80_stores_all_or_nothing",
+     test_x86_fstp_m80_stores_all_or_nothing},
     {"test_x86_undefined_before_task_switched",
      test_x86_undefined_before_task_switched},
     {"test_x86_context_tiles", test_x86_context_tiles},

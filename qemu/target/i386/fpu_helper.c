@@ -5,7 +5,8 @@
  *  Modified by NeverD contributors, 2026-12-24: the x87 images of real mode;
  *  MXCSR in FXSAVE and FXRSTOR without CR4.OSFXSR. FNSTENV, FNSAVE, FLDENV
  *  and FRSTOR address and check their image part by part, FXSAVE and
- *  FXRSTOR theirs cell by cell.
+ *  FXRSTOR theirs cell by cell. FSTP of an 80-bit value writes nothing when
+ *  a part of its operand faults.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -808,16 +809,38 @@ void helper_fldt_ST0(CPUX86State *env, target_ulong ptr)
     }
 }
 
+/* FSTP of an 80-bit value writes nothing when its operand faults. Its low
+ * eight bytes go in one store, which a page refuses as a whole, and its
+ * top two in another. Only when the eight end in one page and the two
+ * reach into the next can the first store go through and the second
+ * fault: both are tried first then, the low one first, where FBSTP tries
+ * its top two first. A hook on the fault sees the value of the part. */
+static inline void fstt_check(CPUX86State *env, floatx80 f, target_ulong ptr,
+                              uintptr_t ra)
+{
+    if (unlikely(((ptr + 9) ^ (ptr + 7)) & TARGET_PAGE_MASK)) {
+        CPU_LDoubleU temp;
+
+        temp.d = f;
+        if (!x86_evex_store_preflight(env, ptr, 8, temp.l.lower, ra) ||
+            !x86_evex_store_preflight(env, ptr + 8, 2, temp.l.upper, ra)) {
+            cpu_loop_exit_restore(env_cpu(env), ra);
+        }
+    }
+}
+
 void helper_fstt_ST0(CPUX86State *env, target_ulong ptr)
 {
     if (x87_empty(env, 0)) {
         /* the store first: when it faults the status word stays as it was */
         if (env->fpuc & FPUC_IM) {
+            fstt_check(env, x87_indefinite(env), ptr, GETPC());
             helper_fstt(env, x87_indefinite(env), ptr, GETPC());
         }
         x87_stack_fault(env, false);
         return;
     }
+    fstt_check(env, ST0, ptr, GETPC());
     helper_fstt(env, ST0, ptr, GETPC());
     env->fpus &= ~FPUS_C1;
 }
