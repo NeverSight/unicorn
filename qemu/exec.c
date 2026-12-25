@@ -8,6 +8,8 @@
  *  translated code on every target.
  *  Modified by NeverD contributors, 2026-12-24: find_memory_mapping, with
  *  a direct lookup of the section.
+ *  Modified by NeverD contributors, 2026-12-25: the pairs of blocks that
+ *  share host storage are counted.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1237,9 +1239,11 @@ static void update_host_aliases(struct uc_struct *uc, RAMBlock *block, bool add)
         if (add) {
             ++other->host_aliases;
             ++block->host_aliases;
+            ++uc->host_alias_pairs;
         } else {
-            assert(other->host_aliases);
+            assert(other->host_aliases && uc->host_alias_pairs);
             --other->host_aliases;
+            --uc->host_alias_pairs;
         }
     }
 }

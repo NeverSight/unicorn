@@ -4,7 +4,7 @@
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-19: cached callback state.
  *  Modified by NeverD contributors, 2026-12-25: restore_cached_opc is always
- *  inlined.
+ *  inlined; whether a write is known to miss the code of its page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -60,6 +60,8 @@ struct page_collection *page_collection_lock(struct uc_struct *uc, tb_page_addr_
                                              tb_page_addr_t end);
 void page_collection_unlock(struct page_collection *set);
 /* False only if the page has no translated code to protect. */
+bool tb_page_write_misses_code(struct uc_struct *uc, tb_page_addr_t start,
+                               unsigned len);
 bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
                                   tb_page_addr_t start, int len,
                                   uintptr_t retaddr);

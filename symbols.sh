@@ -4,6 +4,7 @@
 # define, and the aliases added by hand; the RISC-V carry-less multiply helpers;
 # the SPARC cpu_put_fsr.
 # Modified by NeverD contributors, 2026-12-24: tb_page_code_free_range.
+# Modified by NeverD contributors, 2026-12-25: tb_page_write_misses_code.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -1285,6 +1286,7 @@ tb_exec_unlock \
 tb_invalidate_phys_page_range \
 tb_invalidate_phys_range \
 tb_invalidate_phys_page_fast \
+tb_page_write_misses_code \
 tb_check_watchpoint \
 cpu_io_recompile \
 tb_flush_jmp_cache \

@@ -7,6 +7,7 @@
 /* Modified by NeverD contributors, 2026-12-24: the general registers and the run a callback started;
    the exit lookup out of line; the blocks kept for the exits uc_ctl sets; the last page with code
    that was written. */
+/* Modified by NeverD contributors, 2026-12-25: the count of RAM blocks that share host storage. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -525,6 +526,9 @@ struct uc_struct {
      * for every field in front of them to keep its place. */
     uint64_t code_page_index;
     void *code_page_desc;
+    /* Pairs of RAM blocks that share host storage. While there is none a
+     * store changes code of its own mapping only. */
+    unsigned host_alias_pairs;
 };
 
 /* Drops the blocks kept for the last run's exit: before a run with another

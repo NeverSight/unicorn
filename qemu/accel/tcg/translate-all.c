@@ -10,6 +10,8 @@
  *  translated code, for x86 loops; a write to a page with code keeps the
  *  descriptor it found; an x86 block with the halt of a run in it
  *  outlives other runs.
+ *  Modified by NeverD contributors, 2026-12-25: whether a write is known
+ *  to miss the code of its page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2528,6 +2530,33 @@ tb_invalidate_phys_page_slow(struct uc_struct *uc,
     return true;
 }
 
+/* Whether a write of LEN bytes at START, all on one page, is known to
+ * touch no translated code: the page is the one the last write asked
+ * about, it has its bitmap of code, and the bitmap shows none under the
+ * write. False says nothing. */
+bool tb_page_write_misses_code(struct uc_struct *uc, tb_page_addr_t start,
+                               unsigned len)
+{
+    const PageDesc *p = uc->code_page_desc;
+    const unsigned nr = start & ~TARGET_PAGE_MASK;
+    const unsigned bit = nr % BITS_PER_LONG;
+
+    /* The bits of a write shorter than a word are in one word of the
+     * bitmap or in two. */
+    if (likely(p && uc->code_page_index == start >> TARGET_PAGE_BITS &&
+               p->first_tb && p->code_bitmap && len > 0 &&
+               len < BITS_PER_LONG && nr + len <= TARGET_PAGE_SIZE)) {
+        const unsigned long *map = p->code_bitmap + nr / BITS_PER_LONG;
+        unsigned long bits = map[0] >> bit;
+
+        if (bit + len > BITS_PER_LONG) {
+            bits |= map[1] << (BITS_PER_LONG - bit);
+        }
+        return !(bits & ((1ul << len) - 1));
+    }
+    return false;
+}
+
 /* len must be <= 8 and start must be a multiple of len.
  * Called via softmmu_template.h when code areas are written to with
  * iothread mutex not held.
@@ -2545,24 +2574,8 @@ bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *
                                   tb_page_addr_t start, int len,
                                   uintptr_t retaddr)
 {
-    const PageDesc *p = uc->code_page_desc;
-    const unsigned nr = start & ~TARGET_PAGE_MASK;
-    const unsigned bit = nr % BITS_PER_LONG;
-
-    /* The bits of a write shorter than a word are in one word of the
-     * bitmap or in two. */
-    if (likely(p && uc->code_page_index == start >> TARGET_PAGE_BITS &&
-               p->first_tb && p->code_bitmap && len > 0 &&
-               len < BITS_PER_LONG && nr + len <= TARGET_PAGE_SIZE)) {
-        const unsigned long *map = p->code_bitmap + nr / BITS_PER_LONG;
-        unsigned long bits = map[0] >> bit;
-
-        if (bit + len > BITS_PER_LONG) {
-            bits |= map[1] << (BITS_PER_LONG - bit);
-        }
-        if (!(bits & ((1ul << len) - 1))) {
-            return true;
-        }
+    if (likely(tb_page_write_misses_code(uc, start, len))) {
+        return true;
     }
     return tb_invalidate_phys_page_slow(uc, pages, start, len, retaddr);
 }

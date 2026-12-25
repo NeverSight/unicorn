@@ -11,7 +11,8 @@
  *  new PC ends the access. A store that fails inside an x86 helper leaves
  *  with the state of its instruction.
  *  Modified by NeverD contributors, 2026-12-25: what is inlined into the
- *  helpers of loads and stores is stated.
+ *  helpers of loads and stores is stated. A store beside the code of its
+ *  page does not go through the slow path.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2772,8 +2773,48 @@ bool x86_probe_read(CPUArchState *env, target_ulong addr, size_t size,
 }
 #endif
 
+/* A page with translated code on it takes every store through the slow
+ * path, for the code under a store to be dropped. Most such stores touch
+ * no code: data next to a routine, or a buffer that a decoder on the same
+ * page fills. Once the page has its bitmap of code such a store is done
+ * here. The tag of the page says the rest: the one slow flag stands for
+ * code alone when no storage is mapped twice and no snapshot is held, an
+ * observer or a page that refuses writes has a flag of its own, and
+ * memory that is not mapped has no entry.
+ *
+ * This is asked at the start of the slow path and not in the helpers in
+ * front of it. There it made a store with a memory hook, which never
+ * comes here, longer: by four instructions when it was inlined, and by a
+ * twentieth of its time on an E-core, in a build by Clang, when it was
+ * called. */
+static inline QEMU_ALWAYS_INLINE bool
+store_beside_code(CPUArchState *env, target_ulong addr, uint64_t val,
+                  TCGMemOpIdx oi, MemOp op)
+{
+    struct uc_struct *uc = env->uc;
+    const uintptr_t mmu_idx = get_mmuidx(oi);
+    const CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
+    const unsigned size = memop_size(op);
+    const unsigned a_bits = get_alignment_bits(get_memop(oi));
+
+    if (tlb_addr_write(entry) != ((addr & TARGET_PAGE_MASK) | TLB_NOTDIRTY) ||
+        (addr & ((1u << a_bits) - 1)) || uc->snapshot_level ||
+        uc->host_alias_pairs) {
+        return false;
+    }
+    const uintptr_t index = tlb_index(env, mmu_idx, addr);
+    const ram_addr_t ram_addr =
+        addr + env_tlb(env)->d[mmu_idx].iotlb[index].addr;
+    /* This says no for a store that leaves the page as well. */
+    if (!tb_page_write_misses_code(uc, ram_addr, size)) {
+        return false;
+    }
+    store_memop((void *)((uintptr_t)addr + entry->addend), val, op);
+    return true;
+}
+
 static QEMU_NOINLINE void
-store_helper_slow(CPUArchState *env, target_ulong addr, uint64_t val,
+store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
                   TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
                   MemoryNotification state)
 {
@@ -3120,6 +3161,20 @@ store_done:
     }
 }
 
+
+/* Where the helpers send a store they did not finish. The store beside
+ * code is asked about here, in a function small enough to need next to
+ * no frame, and every other store goes on to the rest. */
+static QEMU_NOINLINE void
+store_helper_slow(CPUArchState *env, target_ulong addr, uint64_t val,
+                  TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
+                  MemoryNotification state)
+{
+    if (store_beside_code(env, addr, val, oi, op)) {
+        return;
+    }
+    store_helper_rest(env, addr, val, oi, retaddr, op, state);
+}
 
 static inline QEMU_ALWAYS_INLINE void
 store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
