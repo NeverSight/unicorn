@@ -2981,6 +2981,202 @@ static void test_loop_cmov(void)
     }
 }
 
+/* Loop bodies with the register operations that the loop planner alone
+ * decodes: the extensions, NOT, NEG, and the shifts and rotates by CL. Each
+ * body runs in an engine that can lower its loop and in one that a block
+ * hook keeps in translated code, around the least number of trips a
+ * lowered loop takes, with every count that is zero under its mask and
+ * each one's neighbours, and with a budget that stops the run in the
+ * middle of the lowered loop, where the carry a NEG leaves in front of a
+ * DEC is read from what the loop has saved of it. */
+static void test_loop_register_forms(void)
+{
+    enum { Forms = 14, FirstCount = 9 };
+    static const struct {
+        uint8_t bytes[3];
+        uint8_t size;
+        uint8_t narrow[3]; /* in 32-bit code, where the form does not exist */
+        uint8_t narrow_size;
+        bool rex_w; /* the wide variant takes REX.W */
+    } forms[Forms] = {
+        {{0x0f, 0xb6, 0xd0}, 3, {0}, 0, false}, /* movzx edx, al */
+        {{0x0f, 0xb7, 0xd0}, 3, {0}, 0, false}, /* movzx edx, ax */
+        {{0x0f, 0xbe, 0xd0}, 3, {0}, 0, true},  /* movsx edx, al */
+        {{0x0f, 0xbf, 0xd0}, 3, {0}, 0, true},  /* movsx edx, ax */
+        /* movsxd rdx, eax; movzx edx, bl in 32-bit code */
+        {{0x63, 0xd0}, 2, {0x0f, 0xb6, 0xd3}, 3, true},
+        /* movzx edx, sil, with its REX prefix; movzx edx, cl */
+        {{0x0f, 0xb6, 0xd6}, 3, {0x0f, 0xb6, 0xd1}, 3, false},
+        /* movzx edx, ah, which a REX prefix would make SPL */
+        {{0x0f, 0xb6, 0xd4}, 3, {0}, 0, false},
+        {{0xf7, 0xd2}, 2, {0}, 0, true}, /* not edx */
+        {{0xf7, 0xda}, 2, {0}, 0, true}, /* neg edx */
+        {{0xd3, 0xe2}, 2, {0}, 0, true}, /* shl edx, cl */
+        {{0xd3, 0xea}, 2, {0}, 0, true}, /* shr edx, cl */
+        {{0xd3, 0xfa}, 2, {0}, 0, true}, /* sar edx, cl */
+        {{0xd3, 0xc2}, 2, {0}, 0, true}, /* rol edx, cl */
+        {{0xd3, 0xca}, 2, {0}, 0, true}, /* ror edx, cl */
+    };
+    static const uint8_t counts[] = {0, 1, 31, 32, 33, 63, 64};
+    static const uint8_t trip_counts[] = {7, 8, 9, 70};
+    uint32_t seed = 9173;
+
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const bool wide = mode == 2;
+        uc_engine *engines[2];
+        uc_hook hook;
+        const int regs[] = {
+            mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+            mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+            mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+            mode ? UC_X86_REG_RDX : UC_X86_REG_EDX,
+            mode ? UC_X86_REG_RSI : UC_X86_REG_ESI,
+            mode ? UC_X86_REG_RDI : UC_X86_REG_EDI,
+            mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+            UC_X86_REG_EFLAGS,
+        };
+
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32,
+                       &engines[r]));
+            OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+        for (unsigned form = 0; form < Forms; ++form) {
+            const bool by_count = form >= FirstCount;
+            /* A count in ECX, each of the seven, or the loop counter. */
+            const unsigned variants = by_count ? sizeof(counts) + 1 : 1;
+
+            for (unsigned run = 0; run < variants * 4 * 2 * 7; ++run) {
+                const unsigned variant = run % variants;
+                /* INC and CMP; SUB; DEC; or an ADD of 4 early in the body
+                 * with its CMP at the end, where every operation behind
+                 * the ADD reads the counter it has advanced. */
+                const unsigned latch = run / variants % 4;
+                const bool form_last = run / variants / 4 % 2;
+                const unsigned pass = run / variants / 8;
+                const bool counter_count = by_count && variant == sizeof(counts);
+                const unsigned most = latch == 3 ? 30 : 70;
+                const unsigned trips =
+                    pass < 4 && trip_counts[pass] < most ? trip_counts[pass]
+                                                         : most;
+                uint8_t code[40];
+                unsigned n = 0, body, per_trip;
+
+                code[n++] = 0x90; /* the loop starts a block of its own */
+                body = n;
+                /* The copy comes first and writes no flag: a budget that
+                 * ends behind it reads the carry of the trip before. */
+                if (wide) {
+                    code[n++] = 0x48;
+                }
+                code[n++] = 0x89; /* mov (r/e)dx, (r/e)ax */
+                code[n++] = 0xc2;
+                if (latch == 3) {
+                    code[n++] = 0x83; /* add counter, 4 */
+                    code[n++] = counter_count ? 0xc1 : 0xc6;
+                    code[n++] = 4;
+                }
+                if (wide) {
+                    code[n++] = 0x48;
+                }
+                code[n++] = 0x01; /* add (r/e)ax, (r/e)bx */
+                code[n++] = 0xd8;
+                for (unsigned part = 0; part < 2; ++part) {
+                    if ((part == 0) == form_last) {
+                        if (wide) {
+                            code[n++] = 0x48;
+                        }
+                        code[n++] = 0x31; /* xor (r/e)di, (r/e)dx */
+                        code[n++] = 0xd7;
+                    } else if (!mode && forms[form].narrow_size) {
+                        memcpy(code + n, forms[form].narrow,
+                               forms[form].narrow_size);
+                        n += forms[form].narrow_size;
+                    } else {
+                        if (wide && forms[form].rex_w) {
+                            code[n++] = 0x48;
+                        } else if (mode && form == 5) {
+                            code[n++] = 0x40;
+                        }
+                        memcpy(code + n, forms[form].bytes, forms[form].size);
+                        n += forms[form].size;
+                    }
+                }
+                /* the counter is ESI, or ECX where it is the count too */
+                if (latch == 0) {
+                    code[n++] = 0xff; /* inc; cmp counter, trips */
+                    code[n++] = counter_count ? 0xc1 : 0xc6;
+                    code[n++] = 0x83;
+                    code[n++] = counter_count ? 0xf9 : 0xfe;
+                    code[n++] = trips;
+                } else if (latch == 1) {
+                    code[n++] = 0x83; /* sub counter, 1 */
+                    code[n++] = counter_count ? 0xe9 : 0xee;
+                    code[n++] = 1;
+                } else if (latch == 2) {
+                    code[n++] = 0xff; /* dec counter */
+                    code[n++] = counter_count ? 0xc9 : 0xce;
+                } else {
+                    code[n++] = 0x83; /* cmp counter, 4 * trips */
+                    code[n++] = counter_count ? 0xf9 : 0xfe;
+                    code[n++] = 4 * trips;
+                }
+                per_trip = 4 + (latch == 0 || latch == 3 ? 2 : 1) + 1;
+                code[n] = 0x75; /* jne body */
+                code[n + 1] = (uint8_t)(body - (n + 2));
+                n += 2;
+
+                const uint64_t counter = latch == 1 || latch == 2 ? trips : 0;
+                const uint64_t count_value =
+                    counter_count ? counter
+                                  : (by_count ? counts[variant] : 0) |
+                                        ((uint64_t)next_value(&seed) << 8);
+                const uint64_t values[] = {
+                    ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                    ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                    counter_count ? count_value : (uint32_t)count_value |
+                        ((uint64_t)next_value(&seed) << 32),
+                    ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                    counter,
+                    ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                };
+                /* A budget that ends inside the lowered loop: at the end
+                 * of a trip, or one or two instructions into the next. */
+                const size_t budget =
+                    pass < 4 ? 0 : 1 + per_trip * (pass == 4 ? 10 : 20) +
+                                       (pass - 4);
+                for (unsigned r = 0; r < 2; ++r) {
+                    uc_engine *uc = engines[r];
+                    OK(uc_mem_write(uc, Code, code, n));
+                    for (unsigned k = 0; k < 6; ++k) {
+                        uint32_t lo = values[k];
+                        if (mode) {
+                            OK(uc_reg_write(uc, regs[k], &values[k]));
+                        } else {
+                            OK(uc_reg_write(uc, regs[k], &lo));
+                        }
+                    }
+                    OK(uc_emu_start(uc, Code, Code + n, 0, budget));
+                }
+                for (unsigned k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {
+                    const bool full = mode && regs[k] != UC_X86_REG_EFLAGS;
+                    const uint64_t lowered = read_reg(engines[0], regs[k], full);
+                    const uint64_t translated =
+                        read_reg(engines[1], regs[k], full);
+                    TEST_CHECK(lowered == translated);
+                    TEST_MSG("mode=%u form=%u run=%u reg=%u: %" PRIx64
+                             " and %" PRIx64,
+                             mode, form, run, k, lowered, translated);
+                }
+            }
+        }
+        OK(uc_close(engines[0]));
+        OK(uc_close(engines[1]));
+    }
+}
+
 static void test_conditional_loop(void)
 {
     /* test al,0x80 / jz skip / add ebx,edx / add eax,13 / dec ecx / jnz.
@@ -4482,6 +4678,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"scalar64", test_scalar64},
              {"loops32", test_loops32},
              {"loops64", test_loops64},
+             {"loop_register_forms", test_loop_register_forms},
              {"ascending_loops", test_ascending_loops},
              {"descending_bounds", test_descending_bounds},
              {"conditional_carry", test_conditional_carry},

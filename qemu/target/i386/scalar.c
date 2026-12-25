@@ -2111,6 +2111,79 @@ static int decode_loop_op(const uint8_t *code, unsigned available, bool code64,
     return n + 3;
 }
 
+/* Register operations a loop body can hold beyond those the first pass
+ * executes: the extensions, NOT, NEG, and the shifts and rotates by CL,
+ * all with register operands. Everything else is decode_loop_op's. */
+static int decode_loop_body_op(const uint8_t *code, unsigned available,
+                               bool code64, X86ScalarInsn *insn)
+{
+    static const X86ScalarOp group3[8] = { [2] = SC_NOT, [3] = SC_NEG };
+    static const X86ScalarOp by_cl[8] = {
+        [0] = SC_ROL_CL, [1] = SC_ROR_CL, [4] = SC_SHL_CL, [5] = SC_SHR_CL,
+        [7] = SC_SAR_CL,
+    };
+    unsigned n = 0, rex = 0;
+    X86ScalarOp kind = SC_INVALID;
+
+    if (available && code64 && (code[0] & 0xf0) == 0x40) {
+        rex = code[n++];
+    }
+    if (n + 2 <= available) {
+        unsigned op = code[n];
+        if (op == 0x0f && n + 3 <= available) {
+            switch (code[n + 1]) {
+            case 0xb6:
+                kind = SC_MOVZX8;
+                break;
+            case 0xb7:
+                kind = SC_MOVZX16;
+                break;
+            case 0xbe:
+                kind = SC_MOVSX8;
+                break;
+            case 0xbf:
+                kind = SC_MOVSX16;
+                break;
+            default:
+                break;
+            }
+            n += 2;
+        } else if (op == 0x63 && (rex & 8)) {
+            kind = SC_MOVSXD;
+            n += 1;
+        } else if (op == 0xf7 || op == 0xd3) {
+            kind = (op == 0xf7 ? group3 : by_cl)[(code[n + 1] >> 3) & 7];
+            n += 1;
+        }
+    }
+    if (kind != SC_INVALID && code[n] >= 0xc0) {
+        unsigned modrm = code[n];
+        unsigned reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+        unsigned rm = (modrm & 7) | ((rex & 1) << 3);
+        bool byte_source = kind == SC_MOVZX8 || kind == SC_MOVSX8;
+
+        /* Without a REX prefix the byte registers 4 to 7 are AH to BH. */
+        if (!(byte_source && !rex && rm >= 4)) {
+            *insn = (X86ScalarInsn){ .op = kind, .wide = (rex & 8) != 0 };
+            if (kind <= SC_MOVSXD) {
+                insn->dst = reg;
+                insn->src = rm;
+            } else {
+                insn->dst = rm;
+                insn->src = kind >= SC_SHL_CL ? R_ECX : rm;
+            }
+            return n + 1;
+        }
+    }
+    return decode_loop_op(code, available, code64, insn);
+}
+
+/* An operation decode_loop_body_op alone yields. */
+static inline bool loop_body_op(const X86ScalarInsn *op)
+{
+    return op->op >= SC_MOVZX8 && op->op <= SC_ROR_CL;
+}
+
 static bool scalar_loop_backedge(const X86ScalarInsn *op)
 {
     if (op->op != SC_JCC) {
@@ -2445,7 +2518,8 @@ static bool scalar_loop_stride(X86ScalarLoop *loop, bool code64)
     for (unsigned i = at + 1; i < loop->body; ++i) {
         X86ScalarInsn *op = &loop->ops[i];
         if ((op->op != SC_TABLE_IMM && op->dst == reg) ||
-            (scalar_sources(op) & (1u << reg))) {
+            ((loop_body_op(op) ? 1u << op->src : scalar_sources(op)) &
+             (1u << reg))) {
             return false;
         }
         if (scalar_memory_access(op)) {
@@ -2463,7 +2537,7 @@ static bool scalar_loop_stride(X86ScalarLoop *loop, bool code64)
                 }
                 op->value = disp;
             }
-        } else if (!scalar_register_op(op)) {
+        } else if (!scalar_register_op(op) && !loop_body_op(op)) {
             return false;
         }
     }
@@ -2768,8 +2842,8 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             offset = tb->size;
             break;
         }
-        int size = decode_loop_op(code + offset, tb->size - offset, code64,
-                                  &loop->ops[i]);
+        int size = decode_loop_body_op(code + offset, tb->size - offset,
+                                       code64, &loop->ops[i]);
         if (size <= 0) {
             return false;
         }
@@ -2888,6 +2962,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->vectors = 0;
     loop->vector_writes = 0;
     loop->carry = -1;
+    loop->count_cl = false;
     loop->memory = call ? &loop->stack : NULL;
     loop->table_ops = 0;
     loop->table_access = 0;
@@ -2942,6 +3017,23 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             }
             continue;
         }
+        if (loop_body_op(op)) {
+            /* None of these is a leaf's operation, and a conditional
+             * region keeps to what it had. */
+            if (call || loop->select || loop->joins) {
+                return false;
+            }
+            loop->used |= (1u << op->dst) | (1u << op->src);
+            loop->written |= 1u << op->dst;
+            if (op->op >= SC_SHL_CL) {
+                loop->count_cl = true;
+            } else if (op->op == SC_NEG) {
+                /* CF is set unless the operand was zero, on the host
+                 * as in the guest. */
+                loop->carry = i;
+            }
+            continue;
+        }
         if (scalar_memory_access(op)) {
             if (call) {
                 return false;
@@ -2977,6 +3069,12 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     /* Only linear iterations have a constant instruction cost. A failed
      * RAM window check spills before any operation of the next iteration. */
     if ((tb_cflags(tb) & CF_UC_COUNT) && loop->select) {
+        return false;
+    }
+    /* A shift or rotate by CL leaves the flags alone when its count is
+     * zero, so what it leaves of the carry is not known here. Admit one
+     * only where the latch writes every flag: DEC keeps the carry. */
+    if (loop->count_cl && counter->op == SC_DEC) {
         return false;
     }
     /* A conditional result must not supply the carry for DEC. */

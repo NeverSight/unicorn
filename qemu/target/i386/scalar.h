@@ -14,6 +14,13 @@ typedef enum X86ScalarOp {
     SC_JMP, SC_JCC, SC_PACKED, SC_CMOV, SC_ADC, SC_SBB,
     SC_PUSH, SC_POP, /* Statically balanced leaf stack slots, loops only. */
     SC_TABLE_IMM, /* Non-locking memory update with dead flags, loops only. */
+    /* Register operations of loop bodies only. The loop planner alone
+     * decodes them: the first pass and the short blocks never see one.
+     * Kept behind every range the tests above name. */
+    SC_MOVZX8, SC_MOVZX16, SC_MOVSX8, SC_MOVSX16, SC_MOVSXD, /* dst from src */
+    SC_NOT, SC_NEG,
+    /* Shifts and rotates of dst by CL, from SC_SHL_CL on. */
+    SC_SHL_CL, SC_SHR_CL, SC_SAR_CL, SC_ROL_CL, SC_ROR_CL,
 } X86ScalarOp;
 
 typedef struct X86ScalarInsn {

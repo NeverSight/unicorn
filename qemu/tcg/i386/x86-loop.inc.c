@@ -119,6 +119,46 @@ static void tcg_out_loop_op(TCGContext *s, const X86ScalarInsn *op,
     case SC_TEST_BYTE:
         /* TEST only clears the live carry, already initialized to zero. */
         return;
+    case SC_MOVZX8:
+        tcg_out_ext8u(s, dst, regs[op->src]);
+        return;
+    case SC_MOVZX16:
+        tcg_out_ext16u(s, dst, regs[op->src]);
+        return;
+    case SC_MOVSX8:
+        tcg_out_ext8s(s, dst, regs[op->src], w);
+        return;
+    case SC_MOVSX16:
+        tcg_out_ext16s(s, dst, regs[op->src], w);
+        return;
+    case SC_MOVSXD:
+        tcg_out_ext32s(s, dst, regs[op->src]);
+        return;
+    case SC_NOT:
+        tcg_out_modrm(s, OPC_GRP3_Ev | w, EXT3_NOT, dst);
+        return;
+    case SC_NEG:
+        tcg_out_modrm(s, OPC_GRP3_Ev | w, EXT3_NEG, dst);
+        break;
+    case SC_SHL_CL:
+    case SC_SHR_CL:
+    case SC_SAR_CL:
+    case SC_ROL_CL:
+    case SC_ROR_CL: {
+        /* The count is the guest's CL, which the prefix keeps in the
+         * host's. No flag of these is ever taken: a count of zero
+         * leaves them as some earlier host instruction did. */
+        static const int shift[] = {
+            [SC_SHL_CL - SC_SHL_CL] = SHIFT_SHL,
+            [SC_SHR_CL - SC_SHL_CL] = SHIFT_SHR,
+            [SC_SAR_CL - SC_SHL_CL] = SHIFT_SAR,
+            [SC_ROL_CL - SC_SHL_CL] = SHIFT_ROL,
+            [SC_ROR_CL - SC_SHL_CL] = SHIFT_ROR,
+        };
+        tcg_debug_assert(regs[R_ECX] == TCG_REG_RCX);
+        tcg_out_modrm(s, OPC_SHIFT_cl | w, shift[op->op - SC_SHL_CL], dst);
+        return;
+    }
     case SC_ADD:
     case SC_SUB:
     case SC_XOR:
@@ -349,8 +389,15 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tcg_out_countdown_run(s, tb, &loop);
         return;
     }
+    if (loop.count_cl) {
+        /* A count in CL has to be in the host's CL: the guest's RCX takes
+         * the first available register, which is RCX. */
+        tcg_debug_assert(available[0] == TCG_REG_RCX &&
+                         (loop.used & (1u << R_ECX)));
+        regs[R_ECX] = available[assigned++];
+    }
     for (unsigned r = 0; r < CPU_NB_REGS; ++r) {
-        if (loop.used & (1u << r)) {
+        if ((loop.used & (1u << r)) && !(loop.count_cl && r == R_ECX)) {
             if (assigned == ARRAY_SIZE(available)) {
                 return;
             }

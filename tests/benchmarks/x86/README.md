@@ -86,6 +86,8 @@ the run order, and compare medians from multiple runs.
 | conditional | A data-dependent branch inside the loop |
 | ascending | Add and XOR using an increasing index compared with a live register bound |
 | unsigned-bound, signed-bound | Ascending loop with unsigned JB or a reversed signed comparison and JG |
+| extend | Ascending loop that sign-extends a byte register and zero-extends a word register |
+| count-shift | Ascending loop that rotates and shifts by CL, with the counter as the count |
 | signed-count | Integer loop terminating with DEC and JG on a positive count |
 | cold-jumps | First execution of cold-branches with a callback at each executed instruction |
 | limit-program, limit-memory | Run short-program and short-memory with a four-instruction budget and no reachable exit address |

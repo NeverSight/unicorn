@@ -92,6 +92,8 @@ enum workload {
     x87_arith,
     sse_arith,
     x87_transcendental,
+    extend,
+    count_shift,
     workload_count
 };
 
@@ -112,7 +114,7 @@ static const char *const names[] = {
     "signed-count", "counted-memory", "counted-array", "counted-calls",
     "pointer-chain", "limit-program", "limit-memory", "string-scan",
     "string-compare", "create-step", "create-observed", "x87-arith",
-    "sse-arith", "x87-transcendental"};
+    "sse-arith", "x87-transcendental", "extend", "count-shift"};
 
 static bool absolute_links(enum workload w)
 {
@@ -121,7 +123,8 @@ static bool absolute_links(enum workload w)
 
 static bool increasing(enum workload w)
 {
-    return w == ascending || w == unsigned_bound || w == signed_bound;
+    return w == ascending || w == unsigned_bound || w == signed_bound ||
+           w == extend || w == count_shift;
 }
 
 static bool repeated_start(enum workload w)
@@ -227,6 +230,17 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
     /* add eax,ebx / xor eax,edx / add edx,3 / inc ebx / cmp ebx,ecx */
     static const uint8_t ascend[] = {1, 0xd8, 0x31, 0xd0, 0x83, 0xc2,
                                      3, 0xff, 0xc3, 0x39, 0xcb};
+    /* movsx esi,al / add eax,esi / movzx esi,dx / xor eax,esi / add eax,ebx /
+     * add edx,3 / inc ebx / cmp ebx,ecx */
+    static const uint8_t widen[] = {0x0f, 0xbe, 0xf0, 0x01, 0xf0, 0x0f, 0xb7,
+                                    0xf2, 0x31, 0xf0, 0x01, 0xd8, 0x83, 0xc2,
+                                    3,    0xff, 0xc3, 0x39, 0xcb};
+    /* The counter is ECX here, so that it is the count as well:
+     * add eax,ecx / rol eax,cl / mov esi,edx / shr esi,cl / add eax,esi /
+     * xor eax,edx / add edx,3 / inc ecx / cmp ecx,ebx */
+    static const uint8_t shifts[] = {0x01, 0xc8, 0xd3, 0xc0, 0x89, 0xd6, 0xd3,
+                                     0xee, 0x01, 0xf0, 0x31, 0xd0, 0x83, 0xc2,
+                                     3,    0xff, 0xc1, 0x39, 0xd9};
     /* ADD EAX,[EDI] / XOR [EDI],EDX / ROL EAX,5 / ADD EDX,3 */
     static const uint8_t direct[] = {3,    7, 0x31, 0x17, 0xc1,
                                      0xc0, 5, 0x83, 0xc2, 3};
@@ -309,6 +323,12 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             } else if (w == byte_table) {
                 body = lookup;
                 size = sizeof(lookup);
+            } else if (w == extend) {
+                body = widen;
+                size = sizeof(widen);
+            } else if (w == count_shift) {
+                body = shifts;
+                size = sizeof(shifts);
             } else if (increasing(w)) {
                 body = ascend;
                 size = sizeof(ascend);
@@ -373,6 +393,17 @@ static void build(struct program *p, enum workload w, unsigned loops, bool cold,
             p->d = (uint32_t)(p->d + p->a);
             p->instructions += 6;
             continue;
+        } else if (w == extend) {
+            uint32_t value = (uint32_t)p->a + (uint32_t)(int8_t)p->a;
+            p->a = (uint32_t)((value ^ (p->d & 0xffff)) + i);
+            p->instructions += 9;
+        } else if (w == count_shift) {
+            uint32_t value = (uint32_t)p->a + i;
+            unsigned count = i & 31;
+            value = count ? (value << count) | (value >> (32 - count)) : value;
+            p->a = (uint32_t)(value + ((uint32_t)p->d >> count)) ^
+                   (uint32_t)p->d;
+            p->instructions += 10;
         } else if (increasing(w)) {
             p->a = (uint32_t)(p->a + i) ^ p->d;
             p->instructions += 6;
@@ -785,8 +816,9 @@ static void run(uc_mode mode, enum workload workload)
         unsigned remaining = pass ? loops : warm_iterations;
         write_reg(uc, a_reg, a, wide);
         write_reg(uc, d_reg, d, wide);
-        write_reg(uc, UC_X86_REG_EBX, 0, false);
-        write_reg(uc, UC_X86_REG_ECX, remaining, false);
+        /* The count-shift loop counts in ECX up to EBX. */
+        write_reg(uc, UC_X86_REG_EBX, w == count_shift ? remaining : 0, false);
+        write_reg(uc, UC_X86_REG_ECX, w == count_shift ? 0 : remaining, false);
         write_reg(uc, sp_reg, stack_top, long_mode);
         write_reg(uc, UC_X86_REG_EDI, data_base, false);
         if (w == pointer_chain) {
