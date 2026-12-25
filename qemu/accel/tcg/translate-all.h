@@ -3,6 +3,8 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-19: cached callback state.
+ *  Modified by NeverD contributors, 2026-12-25: restore_cached_opc is always
+ *  inlined.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -35,8 +37,8 @@ static inline TCGRestoreEntry *restore_set(TCGContext *s, uintptr_t pc)
 
 /* Only memory and instruction observers can reuse a decoded boundary.
  * Faults and restarts always need the exact instruction index. */
-static inline bool restore_cached_opc(TCGContext *s, CPUArchState *env,
-                                      uintptr_t pc)
+static inline QEMU_ALWAYS_INLINE bool
+restore_cached_opc(TCGContext *s, CPUArchState *env, uintptr_t pc)
 {
     const TCGRestoreEntry *entry = restore_set(s, pc);
     if (entry->host_pc != pc) {
