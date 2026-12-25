@@ -6,7 +6,8 @@
  *  invalidation, code from devices and blocks a code fetch abandons.
  *  Modified by NeverD contributors, 2026-12-24: the lookup for an
  *  invalidation between runs leaves nothing in the guest; a block request
- *  clears the jump cache it finds raw.
+ *  clears the jump cache it finds raw; the bytes of a page that hold no
+ *  translated code, for x86 loops.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1930,6 +1931,52 @@ static void build_page_bitmap(struct uc_struct *uc, PageDesc *p)
         qemu_bitmap_set(p->code_bitmap, tb_start, tb_end - tb_start);
     }
 }
+
+#ifdef TARGET_I386
+/* The bytes around ADDR on its page that a write changes without
+ * invalidating a translation: *first is the page offset of the first of
+ * them and *end is one past the last. The rule is the one a write is
+ * held to in tb_invalidate_phys_page_range__locked. False where ADDR lies
+ * in translated code, and where the page holds a block without code,
+ * which any write to its page invalidates. */
+bool tb_page_code_free_range(struct uc_struct *uc, tb_page_addr_t addr,
+                             unsigned *first, unsigned *end)
+{
+    const unsigned at = addr & ~TARGET_PAGE_MASK;
+    PageDesc *p = page_find(uc, addr >> TARGET_PAGE_BITS);
+    unsigned lo = 0, hi = TARGET_PAGE_SIZE;
+    TranslationBlock *tb;
+    int n;
+
+    if (p) {
+        PAGE_FOR_EACH_TB(p, tb, n) {
+            unsigned tb_start, tb_end;
+
+            if (n == 0) {
+                tb_start = tb->pc & ~TARGET_PAGE_MASK;
+                tb_end = tb_start + tb_code_span(tb);
+                tb_start -= tb_code_before(tb);
+            } else {
+                tb_start = 0;
+                tb_end = (tb->pc + tb_code_span(tb)) & ~TARGET_PAGE_MASK;
+            }
+            if (tb_start == tb_end) {
+                return false;
+            }
+            if (tb_end <= at) {
+                lo = MAX(lo, tb_end);
+            } else if (tb_start > at) {
+                hi = MIN(hi, tb_start);
+            } else {
+                return false;
+            }
+        }
+    }
+    *first = lo;
+    *end = hi;
+    return true;
+}
+#endif
 
 /* add the tb in the target page and protect it if necessary
  *

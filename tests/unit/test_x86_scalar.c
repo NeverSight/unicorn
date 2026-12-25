@@ -3924,6 +3924,242 @@ static void test_loop_byte_forms(void)
     }
 }
 
+/* A loop that changes bytes on a page with translated code on it, its own
+ * or another's, as a decoder does that lies next to what it decodes. The
+ * bytes that hold no code can be written by the lowered loop. A store
+ * into translated code has to drop that translation, in the lowered loop
+ * as anywhere: a function that ran before the loop and whose bytes the
+ * loop changes runs as its new bytes say afterwards. Each case runs in an
+ * engine that can lower the loop and in one that a block hook keeps in
+ * translated code, and the two must agree on registers, flags and both
+ * pages, which must also hold exactly the bytes the loop was to leave.
+ *
+ * The last trip of a lowered loop runs in translated code, and its store
+ * drops what it lies in, as does the store of the trip behind a window's
+ * end. So where a walk has to be seen to have dropped a translation at
+ * exactly the right byte, nothing may follow that byte: the guarded cases
+ * have a function across the two pages and one page that takes no writes,
+ * and the walk ends in that page's refusal. */
+static void test_loop_code_page(void)
+{
+    enum { Up, Down, Wide, Fixed, None = 0 };
+    /* xor [esi], bl; inc esi; dec ecx; jnz */
+    static const uint8_t up[] = {0x30, 0x1e, 0xff, 0xc6, 0xff, 0xc9, 0x75, 0xf8};
+    /* xor [esi + ecx - 1], bl; dec ecx; jnz */
+    static const uint8_t down[] = {0x30, 0x5c, 0x0e, 0xff,
+                                   0xff, 0xc9, 0x75, 0xf8};
+    /* xor [esi], ebx; add esi, 4; dec ecx; jnz */
+    static const uint8_t wide[] = {0x31, 0x1e, 0x83, 0xc6, 0x04,
+                                   0xff, 0xc9, 0x75, 0xf7};
+    /* One dword that does not move: add [esi], ebx; dec ecx; jnz */
+    static const uint8_t fixed[] = {0x01, 0x1e, 0xff, 0xc9, 0x75, 0xfa};
+    /* stc; mov eax, 0x44332211; nop. The STC is there for the block: the
+     * first pass runs a MOV without translating it. With its bytes
+     * changed by one bit each the function is clc; mov ecx, 0x45322310;
+     * xchg eax, ecx. */
+    static const uint8_t function[] = {0xf9, 0xb8, 0x11, 0x22,
+                                       0x33, 0x44, 0x90};
+    static const struct {
+        uint8_t loop;      /* which of the three */
+        uint16_t at;       /* where the loop lies */
+        uint16_t first;    /* the bytes it changes */
+        uint16_t end;
+        uint16_t function; /* a function that has run before, or None */
+        uint8_t key;
+        uint8_t guarded;   /* this page, 1 or 2, takes no writes */
+    } cases[] = {
+        /* behind the loop, in front of it, downwards, by dwords */
+        {Up, 0x010, 0x100, 0x1c8, None, 1},
+        {Up, 0x800, 0x100, 0x1c8, None, 1},
+        {Down, 0x010, 0x100, 0x1c8, None, 1},
+        {Wide, 0x010, 0x100, 0x1c8, None, 1},
+        /* over a function that has run, from below and from above */
+        {Up, 0x010, 0x180, 0x280, 0x200, 1},
+        {Down, 0x010, 0x180, 0x280, 0x200, 1},
+        {Wide, 0x010, 0x1fe, 0x27e, 0x200, 1},
+        /* up to its first byte, and from the byte behind its last */
+        {Up, 0x010, 0x180, 0x200, 0x200, 1},
+        {Up, 0x010, 0x207, 0x280, 0x200, 1},
+        {Down, 0x010, 0x207, 0x280, 0x200, 1},
+        /* its first byte alone, with nothing behind it to store */
+        {Up, 0x010, 0x180, 0x201, 0x200, 1},
+        /* a dword that lies across its first bytes, added to 16 times:
+         * only the constant it loads changes, by 16 */
+        {Fixed, 0x010, 0x1ff, 0x203, 0x200, 1},
+        /* its last byte alone, reached last and reached first */
+        {Down, 0x010, 0x206, 0x280, 0x200, 1},
+        {Up, 0x010, 0x206, 0x280, 0x200, 1},
+        /* a function that lies across the two pages: over the part on the
+         * second, behind that part, and down to it */
+        {Up, 0x010, 0x1000, 0x1100, 0xffe, 1},
+        {Up, 0x010, 0x1005, 0x1100, 0xffe, 1},
+        {Down, 0x010, 0x1000, 0x1040, 0xffe, 1},
+        {Down, 0x010, 0x1005, 0x1040, 0xffe, 1},
+        /* walked into from above until the first page refuses the store:
+         * a function with its constant on the second page, and one with
+         * its last byte alone there */
+        {Down, 0x010, 0xff0, 0x1040, 0xffe, 1, 1},
+        {Down, 0x010, 0xff0, 0x1040, 0xffa, 1, 1},
+        /* and from below until the second page refuses: a function with
+         * its first byte alone on the first page */
+        {Up, 0x010, 0xf80, 0x1040, 0xfff, 1, 2},
+        /* the loop's own bytes, left as they are */
+        {Up, 0x010, 0x000, 0x040, None, 0},
+        /* a page without code that has not been written, and from one
+         * page into the other */
+        {Up, 0x010, 0x1100, 0x11c8, None, 1},
+        {Up, 0x010, 0xf80, 0x1080, None, 1},
+        {Down, 0x010, 0xf80, 0x1080, None, 1},
+        {Wide, 0x010, 0xf80, 0x1080, None, 1},
+    };
+    static const int regs[][2] = {
+        {UC_X86_REG_EAX, UC_X86_REG_RAX}, {UC_X86_REG_EBX, UC_X86_REG_RBX},
+        {UC_X86_REG_ECX, UC_X86_REG_RCX}, {UC_X86_REG_EDX, UC_X86_REG_RDX},
+        {UC_X86_REG_ESI, UC_X86_REG_RSI}, {UC_X86_REG_EDI, UC_X86_REG_RDI},
+        {UC_X86_REG_EIP, UC_X86_REG_RIP}, {UC_X86_REG_EFLAGS,
+                                          UC_X86_REG_EFLAGS},
+    };
+    enum { Regs = sizeof(regs) / sizeof(regs[0]) };
+
+    for (unsigned c = 0; c < 2 * sizeof(cases) / sizeof(cases[0]); ++c) {
+        const unsigned mode = c & 1, which = c / 2;
+        const unsigned kind = cases[which].loop;
+        const uint8_t *const body = kind == Up ? up : kind == Down ? down :
+                                    kind == Wide ? wide : fixed;
+        const unsigned size = kind == Wide ? sizeof(wide) :
+                              kind == Fixed ? sizeof(fixed) : sizeof(up);
+        const unsigned first = cases[which].first, end = cases[which].end;
+        const uint64_t loop = Code + cases[which].at;
+        const uint64_t called = Code + cases[which].function;
+        const bool calls = cases[which].function != None;
+        const unsigned guarded = cases[which].guarded;
+        uint8_t expected[2 * Page], image[2][2 * Page];
+        uint64_t state[2][Regs];
+        uint32_t seed = 0x5eed + which;
+
+        for (unsigned i = 0; i < 2 * Page; ++i) {
+            expected[i] = next_value(&seed) >> 16;
+        }
+        memcpy(expected + cases[which].at, body, size);
+        if (calls) {
+            memcpy(expected + cases[which].function, function,
+                   sizeof(function));
+        }
+        for (unsigned r = 0; r < 2; ++r) {
+            const uint64_t buffer = Code + first, zero = 0;
+            const uint64_t key = kind == Fixed ? 0x01000000u
+                                               : cases[which].key * 0x01010101u;
+            const uint64_t trips = kind == Wide ? (end - first) / 4 :
+                                   kind == Fixed ? 16 : end - first;
+            const uint32_t flags = 2;
+            uc_engine *uc;
+            uc_hook hook;
+
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32, &uc));
+            OK(uc_mem_map(uc, Code, 2 * Page, UC_PROT_ALL));
+            if (r) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, unreachable_block,
+                               NULL, Data, Data));
+            }
+            OK(uc_mem_write(uc, Code, expected, 2 * Page));
+            if (calls) {
+                OK(uc_emu_start(uc, called, called + sizeof(function), 0, 0));
+                TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 0x44332211);
+            }
+            if (guarded) {
+                OK(uc_mem_protect(uc, Code + (guarded - 1) * Page, Page,
+                                  UC_PROT_READ | UC_PROT_EXEC));
+            }
+            OK(uc_reg_write(uc, regs[4][mode], &buffer));
+            OK(uc_reg_write(uc, regs[1][mode], &key));
+            OK(uc_reg_write(uc, regs[2][mode], &trips));
+            OK(uc_reg_write(uc, regs[0][mode], &zero));
+            OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+            const uc_err ending = guarded ? UC_ERR_WRITE_PROT : UC_ERR_OK;
+            uc_assert_err(ending, uc_emu_start(uc, loop, loop + size, 0, 0));
+            if (calls) {
+                OK(uc_emu_start(uc, called, called + sizeof(function), 0, 0));
+            }
+            for (unsigned k = 0; k < Regs; ++k) {
+                state[r][k] = read_reg(uc, regs[k][mode],
+                                       mode && k + 1 < Regs);
+            }
+            OK(uc_mem_read(uc, Code, image[r], 2 * Page));
+            OK(uc_close(uc));
+        }
+        if (kind == Fixed) {
+            expected[first + 3] += 16;
+        } else {
+            for (unsigned i = guarded == 1 ? Page : first;
+                 i < (guarded == 2 ? Page : end); ++i) {
+                expected[i] ^= cases[which].key;
+            }
+        }
+        for (unsigned k = 0; k < Regs; ++k) {
+            TEST_CHECK(state[0][k] == state[1][k]);
+            TEST_MSG("case %u mode %u register %u: %" PRIx64 " and %" PRIx64,
+                     which, mode, k, state[0][k], state[1][k]);
+        }
+        for (unsigned r = 0; r < 2; ++r) {
+            TEST_CHECK(memcmp(image[r], expected, 2 * Page) == 0);
+            TEST_MSG("case %u mode %u engine %u: the pages differ from what "
+                     "the loop was to leave",
+                     which, mode, r);
+        }
+        if (calls && !guarded &&
+            (kind == Fixed || end <= cases[which].function ||
+             first >= cases[which].function + sizeof(function))) {
+            /* the function as it was, or with its constant 16 higher */
+            const uint64_t result = 0x44332211 + (kind == Fixed ? 16 : 0);
+            TEST_CHECK(state[0][0] == result);
+            TEST_MSG("case %u mode %u: the function returned %" PRIx64,
+                     which, mode, state[0][0]);
+        }
+    }
+    /* The same storage mapped twice, once to run from and once as data.
+     * The data mapping holds no code of its own, and a store through it
+     * changes the code of the other all the same. */
+    for (unsigned c = 0; c < 4; ++c) {
+        const unsigned mode = c & 1, r = c / 2;
+        const uint64_t alias = Data + 4 * Page, called = Code + Page + 0x200;
+        const uint64_t buffer = alias + 0x180, trips = 0x100, key = 1;
+        const uint64_t zero = 0;
+        uint8_t *storage = calloc(1, Page);
+        uc_engine *uc;
+        uc_hook hook;
+
+        TEST_ASSERT(storage != NULL);
+        memcpy(storage + 0x200, function, sizeof(function));
+        OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map_ptr(uc, Code + Page, Page, UC_PROT_ALL, storage));
+        OK(uc_mem_map_ptr(uc, alias, Page, UC_PROT_READ | UC_PROT_WRITE,
+                          storage));
+        if (r) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, unreachable_block, NULL,
+                           Data, Data));
+        }
+        OK(uc_mem_write(uc, Code, up, sizeof(up)));
+        OK(uc_emu_start(uc, called, called + sizeof(function), 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 0x44332211);
+        OK(uc_reg_write(uc, regs[4][mode], &buffer));
+        OK(uc_reg_write(uc, regs[1][mode], &key));
+        OK(uc_reg_write(uc, regs[2][mode], &trips));
+        OK(uc_reg_write(uc, regs[0][mode], &zero));
+        OK(uc_emu_start(uc, Code, Code + sizeof(up), 0, 0));
+        OK(uc_emu_start(uc, called, called + sizeof(function), 0, 0));
+        /* clc; mov ecx, 0x45322310; xchg eax, ecx */
+        TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 0x45322310 &&
+                   read_reg(uc, UC_X86_REG_ECX, false) == 0 &&
+                   !(read_reg(uc, UC_X86_REG_EFLAGS, false) & 1));
+        TEST_MSG("mode %u engine %u: eax %" PRIx64 " ecx %" PRIx64, mode, r,
+                 read_reg(uc, UC_X86_REG_EAX, false),
+                 read_reg(uc, UC_X86_REG_ECX, false));
+        OK(uc_close(uc));
+        free(storage);
+    }
+}
+
 static void test_conditional_loop(void)
 {
     /* test al,0x80 / jz skip / add ebx,edx / add eax,13 / dec ecx / jnz.
@@ -5428,6 +5664,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"loop_register_forms", test_loop_register_forms},
              {"loop_flag_readers", test_loop_flag_readers},
              {"loop_byte_forms", test_loop_byte_forms},
+             {"loop_code_page", test_loop_code_page},
              {"ascending_loops", test_ascending_loops},
              {"descending_bounds", test_descending_bounds},
              {"conditional_carry", test_conditional_carry},

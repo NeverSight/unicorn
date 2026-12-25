@@ -3,6 +3,8 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: identify counted and exit-dependent TBs.
+ * Modified by NeverD contributors, 2026-12-24: the bytes of a page that hold
+ * no translated code.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -430,6 +432,10 @@ static inline uint32_t curr_cflags(void)
 
 /* TranslationBlock invalidate API */
 void tb_invalidate_phys_addr(AddressSpace *as, hwaddr addr, MemTxAttrs attrs);
+#ifdef TARGET_I386
+bool tb_page_code_free_range(struct uc_struct *uc, tb_page_addr_t addr,
+                             unsigned *first, unsigned *end);
+#endif
 void tb_flush(CPUState *cpu);
 void tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, tb_page_addr_t page_addr);
 TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,

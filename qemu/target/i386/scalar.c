@@ -280,6 +280,64 @@ static inline uintptr_t scalar_resident_ram(CPUX86State *env, target_ulong addr,
     return (uintptr_t)addr + entry->addend;
 }
 
+/* A page that holds translated code takes its stores through the slow
+ * path, which looks for code under each one, and so does a page of
+ * executable memory that has not been written since it was filled in.
+ * The part of such a page that holds no code can be written directly:
+ * nothing is translated while a host loop runs, so what is free of code
+ * when the loop is entered stays so until it leaves. Returns the host
+ * address of ADDR, with the page offsets that bound the free bytes
+ * around it, or zero. */
+static uintptr_t scalar_code_page_ram(CPUX86State *env, target_ulong addr,
+                                      unsigned access, unsigned *first,
+                                      unsigned *end)
+{
+    uc_engine *uc = env->uc;
+    int mmu = cpu_mmu_index(env, false);
+    const target_ulong page = addr & TARGET_PAGE_MASK;
+    const target_ulong tag = page | TLB_NOTDIRTY;
+    CPUTLBEntry *entry = tlb_entry(env, mmu, addr);
+
+    /* The one slow flag that stands for code, and no other. */
+    if (entry->addr_write != tag) {
+        entry = NULL;
+        for (unsigned i = 0; i < CPU_VTLB_SIZE; ++i) {
+            CPUTLBEntry *victim = &env_tlb(env)->d[mmu].vtable[i];
+            if (victim->addr_write == tag) {
+                entry = victim;
+                break;
+            }
+        }
+    }
+    if (!entry ||
+        ((access & X86_LOOP_READ) && entry->addr_read != page)) {
+        return 0;
+    }
+    uintptr_t host = (uintptr_t)addr + entry->addend;
+    hwaddr paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
+    MemoryRegion *mr = uc->memory_mapping(uc, paddr);
+    RAMBlock *ram = mr ? mr->ram_block : NULL;
+    /* A write to aliased storage can change code of another mapping. */
+    if (!ram || ram->host_aliases || host < (uintptr_t)ram->host ||
+        host - (uintptr_t)ram->host >= ram->used_length) {
+        return 0;
+    }
+    *first = 0;
+    *end = TARGET_PAGE_SIZE;
+    if ((mr->perms & UC_PROT_EXEC) &&
+        !tb_page_code_free_range(uc,
+                                 ram->offset + (host - (uintptr_t)ram->host),
+                                 first, end)) {
+        return 0;
+    }
+    if (!*first && *end == TARGET_PAGE_SIZE &&
+        mr->priority >= uc->snapshot_level) {
+        /* No code at all: the first store would have found that out. */
+        entry->addr_write = page;
+    }
+    return host;
+}
+
 static inline target_ulong scalar_load_word(const void *p, bool wide)
 {
     /* ldl_le_p returns signed int. A dword load clears the high half. */
@@ -1871,6 +1929,22 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
         return 0;
     }
     uintptr_t ptr = scalar_resident_ram(env, addr, access);
+    if (!ptr && (access & X86_LOOP_WRITE) && !(access & X86_LOOP_STACK)) {
+        /* Translated code on the page leaves the rest of it to the loop. */
+        unsigned first, end;
+        ptr = scalar_code_page_ram(env, addr, access, &first, &end);
+        if (ptr && (first || end != TARGET_PAGE_SIZE)) {
+            if (offset + width > end) {
+                return 0;
+            }
+            if (access & X86_LOOP_INDEXED) {
+                cpu->loop_window_start = (addr & TARGET_PAGE_MASK) + first;
+                cpu->loop_window_limit = end - first - width;
+                return ptr - offset + first;
+            }
+            return ptr;
+        }
+    }
     if (ptr && (access & X86_LOOP_STACK)) {
         /* A leaf may reuse the CALL's return word only on a private stack.
          * Match the translation to its unaliased RAM allocation, with both

@@ -1846,6 +1846,7 @@
 #define helper_rdmsr helper_rdmsr_x86_64
 #define x86_api_msr_read x86_api_msr_read_x86_64
 #define x86_api_msr_write x86_api_msr_write_x86_64
+#define tb_page_code_free_range tb_page_code_free_range_x86_64
 #define helper_hlt helper_hlt_x86_64
 #define helper_monitor helper_monitor_x86_64
 #define helper_mwait helper_mwait_x86_64
