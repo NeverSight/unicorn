@@ -16,6 +16,7 @@
  * non-canonical target has its stack fault first. Outside 64-bit code an
  * access is checked against the limit and type of its segment. A single
  * step traps after an instruction that changes the x87 exception masks.
+ * LOOPZ and LOOPNZ keep the flags when the count runs out.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -22331,6 +22332,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             l2 = gen_new_label(tcg_ctx);
             l3 = gen_new_label(tcg_ctx);
             b &= 3;
+            /* LOOPZ and LOOPNZ leave by the count before they look at ZF.
+             * The operation the flags come from is stored in front of
+             * that branch: stored behind it, as the test of ZF does for
+             * itself, it is missing on the way the count takes. */
+            gen_update_cc_op(s);
             switch(b) {
             case 0: /* loopnz */
             case 1: /* loopz */

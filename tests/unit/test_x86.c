@@ -9,7 +9,7 @@
    levels and the task register in protected mode; CR0.ET in real mode; far
    transfers, returns, SYSRET, SYSEXIT, segment bases, CR8, PUSHF and system
    descriptors in long mode; the lookup of an exit address between runs; the
-   segments a new engine starts with. */
+   segments a new engine starts with; the flags behind LOOPZ and LOOPNZ. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -15193,6 +15193,70 @@ static void test_x86_single_step_after_fldcw(void)
     }
 }
 
+/* LOOPZ and LOOPNZ leave by the count before they look at ZF, and the
+ * flags behind them are those of the instruction in front, as behind LOOP
+ * and JECXZ. With a compare and the loop instruction in one translated
+ * block, the way the count takes left the flags' operation unstored: the
+ * SETcc and whatever else followed read flags that nothing had set. CLD
+ * is in front so that the block is translated as one; the first pass
+ * would run the compare by itself. */
+static void test_x86_loopcc_keeps_flags(void)
+{
+    static const struct {
+        uc_mode mode;
+        unsigned bits; /* of the compare and of the count */
+    } modes[] = {{UC_MODE_16, 16}, {UC_MODE_32, 32}, {UC_MODE_64, 32}};
+    static const uint32_t pairs[][2] = {
+        {5, 5}, {5, 7}, {7, 5}, {0x80000000u, 1}, {0x7fff, 0x8000},
+    };
+
+    for (unsigned c = 0; c < 3 * 4 * 5 * 3; c++) {
+        /* cld; cmp eax, ebx; loopnz, loopz, loop or jecxz to the next
+         * instruction; setz dl; setb dh */
+        uint8_t code[] = {0xfc, 0x39, 0xd8, 0xe0, 0x00, 0x0f,
+                          0x94, 0xc2, 0x0f, 0x92, 0xc6};
+        const unsigned mode = c % 3, opcode = c / 3 % 4, pair = c / 12 % 5;
+        const unsigned bits = modes[mode].bits;
+        const uint32_t mask = bits == 16 ? 0xffff : 0xffffffffu;
+        const uint32_t a = pairs[pair][0] & mask, b = pairs[pair][1] & mask;
+        const uint32_t result = (a - b) & mask, sign = 1u << (bits - 1);
+        const uint64_t count = c / 60; /* 0, 1 and 2 */
+        uint64_t eax = a, ebx = b, ecx = count, edx = 0x5555, flags = 0x8d7;
+        uint32_t expected, parity = result & 0xff;
+        uc_engine *uc;
+
+        parity ^= parity >> 4;
+        parity ^= parity >> 2;
+        parity ^= parity >> 1;
+        expected = (a < b) | (!(parity & 1) << 2) |
+                   (((a ^ b ^ result) & 0x10) ? 0x10 : 0) | (!result << 6) |
+                   ((result & sign) ? 0x80 : 0) |
+                   (((a ^ b) & (a ^ result) & sign) ? 0x800 : 0);
+        code[3] = 0xe0 + opcode;
+        uc_common_setup(&uc, UC_ARCH_X86, modes[mode].mode, (const char *)code,
+                        sizeof(code));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+        OK(uc_reg_write(uc, UC_X86_REG_EDX, &edx));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
+        OK(uc_reg_read(uc, UC_X86_REG_EDX, &edx));
+        OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
+        TEST_CHECK((flags & 0x8d5) == expected &&
+                   (edx & 0xffff) == ((a < b) << 8 | !result) &&
+                   (uint32_t)ecx ==
+                       (opcode == 3 ? count : (uint32_t)(count - 1) & mask));
+        TEST_MSG("%u-bit code, opcode e%u, %x and %x, count %u: flags %03x "
+                 "for %03x, dx %04x, ecx %x",
+                 mode == 2 ? 64 : bits, opcode, a, b, (unsigned)count,
+                 (unsigned)(flags & 0x8d5), expected, (unsigned)(edx & 0xffff),
+                 (unsigned)ecx);
+        OK(uc_close(uc));
+    }
+}
+
 /* What makes an MMX or SSE instruction undefined comes before CR0.TS: with
  * CR0.EM set, with SSE not enabled in CR4, and for 3DNow!, which this
  * processor does not have, the instruction is #UD when TS is set too. The
@@ -23360,6 +23424,7 @@ TEST_LIST = {
     {"test_x86_fstp_m80_stores_all_or_nothing",
      test_x86_fstp_m80_stores_all_or_nothing},
     {"test_x86_single_step_after_fldcw", test_x86_single_step_after_fldcw},
+    {"test_x86_loopcc_keeps_flags", test_x86_loopcc_keeps_flags},
     {"test_x86_undefined_before_task_switched",
      test_x86_undefined_before_task_switched},
     {"test_x86_context_tiles", test_x86_context_tiles},
