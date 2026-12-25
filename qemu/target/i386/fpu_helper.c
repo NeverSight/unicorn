@@ -3,7 +3,9 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: the x87 images of real mode;
- *  MXCSR in FXSAVE and FXRSTOR without CR4.OSFXSR.
+ *  MXCSR in FXSAVE and FXRSTOR without CR4.OSFXSR. FNSTENV, FNSAVE, FLDENV
+ *  and FRSTOR address and check their image part by part, FXSAVE and
+ *  FXRSTOR theirs cell by cell.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -500,6 +502,19 @@ static void fpu_raise_exception(CPUX86State *env, uintptr_t retaddr)
     }
 }
 
+/* The status of a memory operand's conversion. With ST0 empty the
+ * operation has a stack fault to report, and a signaling operand does not
+ * come before that: an unmasked IE would otherwise stop the instruction
+ * here, with SF clear. */
+static inline void x87_operand_end(CPUX86State *env)
+{
+    if (unlikely(get_float_exception_flags(&env->fp_status)) &&
+        x87_empty(env, 0)) {
+        return;
+    }
+    x87_end(env, false, false);
+}
+
 void helper_flds_FT0(CPUX86State *env, uint32_t val)
 {
     union {
@@ -521,7 +536,7 @@ void helper_flds_FT0(CPUX86State *env, uint32_t val)
     /* The operation decides DE, which a NaN in ST0 supersedes. */
     env->ft0_denormal = float32_is_denormal(u.f);
     env->ft0_empty = false;
-    x87_end(env, false, false);
+    x87_operand_end(env);
 }
 
 void helper_fldl_FT0(CPUX86State *env, uint64_t val)
@@ -542,7 +557,7 @@ void helper_fldl_FT0(CPUX86State *env, uint64_t val)
     }
     env->ft0_denormal = float64_is_denormal(u.f);
     env->ft0_empty = false;
-    x87_end(env, false, false);
+    x87_operand_end(env);
 }
 
 void helper_fildl_FT0(CPUX86State *env, int32_t val)
@@ -648,8 +663,22 @@ static inline bool x87_store_exact(CPUX86State *env, bool tiny)
     return false;
 }
 
+/*
+ * A store reports its exceptions once its memory is written: one that
+ * faults leaves the status word as it was. The helpers that convert for a
+ * store in translated code keep the status word as it was on entry and
+ * leave the new one in fpus_store, which translated code installs after
+ * the store.
+ */
+static inline void x87_store_defer(CPUX86State *env, uint16_t before)
+{
+    env->fpus_store = env->fpus;
+    env->fpus = before;
+}
+
 uint32_t helper_fsts_ST0(CPUX86State *env)
 {
+    const uint16_t before = env->fpus;
     union {
         float32 f;
         uint32_t i;
@@ -658,6 +687,7 @@ uint32_t helper_fsts_ST0(CPUX86State *env)
 
     if (x87_empty(env, 0)) {
         x87_stack_fault(env, false);
+        x87_store_defer(env, before);
         return float32_default_nan(&env->fp_status);
     }
     x87_begin(env);
@@ -668,11 +698,13 @@ uint32_t helper_fsts_ST0(CPUX86State *env)
                                      float32_to_floatx80(u.f,
                                                          &env->fp_status)));
     }
+    x87_store_defer(env, before);
     return u.i;
 }
 
 uint64_t helper_fstl_ST0(CPUX86State *env)
 {
+    const uint16_t before = env->fpus;
     union {
         float64 f;
         uint64_t i;
@@ -681,6 +713,7 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
 
     if (x87_empty(env, 0)) {
         x87_stack_fault(env, false);
+        x87_store_defer(env, before);
         return float64_default_nan(&env->fp_status);
     }
     x87_begin(env);
@@ -691,6 +724,7 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
                                      float64_to_floatx80(u.f,
                                                          &env->fp_status)));
     }
+    x87_store_defer(env, before);
     return u.i;
 }
 
@@ -701,6 +735,7 @@ uint64_t helper_fstl_ST0(CPUX86State *env)
  */
 static int64_t x87_to_int(CPUX86State *env, int bits, bool truncate)
 {
+    const uint16_t before = env->fpus;
     int64_t min = -(INT64_C(1) << (bits - 1)), max = -(min + 1);
     int64_t val;
     bool rounded_up = false;
@@ -708,6 +743,7 @@ static int64_t x87_to_int(CPUX86State *env, int bits, bool truncate)
     if (x87_empty(env, 0)) {
         /* The integer indefinite. */
         x87_stack_fault(env, false);
+        x87_store_defer(env, before);
         return min;
     }
     x87_begin(env);
@@ -728,6 +764,7 @@ static int64_t x87_to_int(CPUX86State *env, int bits, bool truncate)
             x87_rounded_up(env, ST0, int64_to_floatx80(val, &env->fp_status));
     }
     x87_end(env, false, rounded_up);
+    x87_store_defer(env, before);
     return val;
 }
 
@@ -774,9 +811,11 @@ void helper_fldt_ST0(CPUX86State *env, target_ulong ptr)
 void helper_fstt_ST0(CPUX86State *env, target_ulong ptr)
 {
     if (x87_empty(env, 0)) {
-        if (x87_stack_fault(env, false)) {
+        /* the store first: when it faults the status word stays as it was */
+        if (env->fpuc & FPUC_IM) {
             helper_fstt(env, x87_indefinite(env), ptr, GETPC());
         }
+        x87_stack_fault(env, false);
         return;
     }
     helper_fstt(env, ST0, ptr, GETPC());
@@ -1380,18 +1419,53 @@ static void fbst_check(CPUX86State *env, target_ulong ptr, uintptr_t ra)
     }
 }
 
+/*
+ * FBSTP's check of its operand against the segment. A processor takes the
+ * ten bytes of a result as one operand. The indefinite value it stores for
+ * an operand it cannot convert, or for an empty register, it checks as
+ * eight bytes and two, the two where the offset wraps to with the address
+ * size, and then stores in one run all the same. Translated code has left
+ * the operand's offset and segment in the CPU state.
+ */
+static void fbst_segment_check(CPUX86State *env, uint32_t operand, uint32_t ea,
+                               bool result, uintptr_t ra)
+{
+    const int seg = (operand >> 8) & 7;
+    const uint32_t mask = (operand & 0x10000) ? 0xffff : 0xffffffff;
+    const X86SegBounds *bounds;
+
+    if (!(operand & 1)) {
+        return;
+    }
+    bounds = &env->seg_bounds[seg][(!(env->cr[0] & CR0_PE_MASK) ||
+                                    (env->eflags & VM_MASK))
+                                   ? X86_SEG_REAL : X86_SEG_WRITE];
+    if (result ? !x86_seg_bounds_allow(bounds, ea, 10)
+               : !x86_seg_bounds_allow(bounds, ea, 8) ||
+                 !x86_seg_bounds_allow(bounds, (ea + 8) & mask, 2)) {
+        raise_exception_err_ra(env, seg == R_SS ? EXCP0C_STACK : EXCP0D_GPF,
+                               0, ra);
+    }
+}
+
 void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
 {
+    const uint32_t operand = env->x87_image_seg;
+    const uint32_t ea = env->x87_image_ea;
     int v;
     target_ulong mem_ref, mem_end;
     int64_t val;
     bool rounded_up, negative;
 
+    env->x87_image_seg = 0;
     if (x87_empty(env, 0)) {
-        if (x87_stack_fault(env, false)) {
+        /* the store first: when it faults the status word stays as it was */
+        if (env->fpuc & FPUC_IM) {
+            fbst_segment_check(env, operand, ea, false, GETPC());
             fbst_check(env, ptr, GETPC());
             helper_fstt(env, x87_indefinite(env), ptr, GETPC());
         }
+        x87_stack_fault(env, false);
         return;
     }
     x87_begin(env);
@@ -1399,17 +1473,19 @@ void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
     if ((get_float_exception_flags(&env->fp_status) & float_flag_invalid) ||
         val > INT64_C(999999999999999999) ||
         val < -INT64_C(999999999999999999)) {
-        set_float_exception_flags(float_flag_invalid, &env->fp_status);
-        x87_end(env, false, false);
         if (env->fpuc & FPUC_IM) {
+            fbst_segment_check(env, operand, ea, false, GETPC());
             fbst_check(env, ptr, GETPC());
             helper_fstt(env, x87_indefinite(env), ptr, GETPC());
         }
+        set_float_exception_flags(float_flag_invalid, &env->fp_status);
+        x87_end(env, false, false);
         return;
     }
     rounded_up =
         x87_rounded_up(env, ST0, int64_to_floatx80(val, &env->fp_status));
     negative = floatx80_is_neg(ST0);
+    fbst_segment_check(env, operand, ea, true, GETPC());
     fbst_check(env, ptr, GETPC());
     mem_ref = ptr;
     mem_end = mem_ref + 9;
@@ -2346,8 +2422,9 @@ static uint32_t x87_linear_pointer(CPUX86State *env, uint16_t selector,
                : ((uint32_t)selector << 4) + (uint32_t)pointer;
 }
 
-static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
-                      uintptr_t retaddr)
+/* The seven words or doublewords of the environment FNSTENV and FNSAVE store. */
+static void x87_environment_fields(CPUX86State *env, int data32,
+                                   uint32_t field[7])
 {
     int fpus, fptag, exp, i;
     uint64_t mant;
@@ -2384,49 +2461,194 @@ static void do_fstenv(CPUX86State *env, target_ulong ptr, int data32,
         const uint32_t fop = env->fpop & 0x7ff;
 
         if (data32) {
-            cpu_stl_data_ra(env, ptr, 0xffff0000 | env->fpuc, retaddr);
-            cpu_stl_data_ra(env, ptr + 4, 0xffff0000 | fpus, retaddr);
-            cpu_stl_data_ra(env, ptr + 8, 0xffff0000 | fptag, retaddr);
-            cpu_stl_data_ra(env, ptr + 12, 0xffff0000 | (fip & 0xffff),
-                            retaddr);
-            cpu_stl_data_ra(env, ptr + 16, (fip >> 16) << 12 | fop, retaddr);
-            cpu_stl_data_ra(env, ptr + 20, 0xffff0000 | (fdp & 0xffff),
-                            retaddr);
-            cpu_stl_data_ra(env, ptr + 24, (fdp >> 16) << 12, retaddr);
+            field[0] = 0xffff0000 | env->fpuc;
+            field[1] = 0xffff0000 | fpus;
+            field[2] = 0xffff0000 | fptag;
+            field[3] = 0xffff0000 | (fip & 0xffff);
+            field[4] = (fip >> 16) << 12 | fop;
+            field[5] = 0xffff0000 | (fdp & 0xffff);
+            field[6] = (fdp >> 16) << 12;
         } else {
-            cpu_stw_data_ra(env, ptr, env->fpuc, retaddr);
-            cpu_stw_data_ra(env, ptr + 2, fpus, retaddr);
-            cpu_stw_data_ra(env, ptr + 4, fptag, retaddr);
-            cpu_stw_data_ra(env, ptr + 6, fip & 0xffff, retaddr);
-            cpu_stw_data_ra(env, ptr + 8, ((fip >> 16) & 0xf) << 12 | fop,
-                            retaddr);
-            cpu_stw_data_ra(env, ptr + 10, fdp & 0xffff, retaddr);
-            cpu_stw_data_ra(env, ptr + 12, ((fdp >> 16) & 0xf) << 12,
-                            retaddr);
+            field[0] = env->fpuc;
+            field[1] = fpus;
+            field[2] = fptag;
+            field[3] = fip & 0xffff;
+            field[4] = ((fip >> 16) & 0xf) << 12 | fop;
+            field[5] = fdp & 0xffff;
+            field[6] = ((fdp >> 16) & 0xf) << 12;
         }
     } else if (data32) {
         /* 32 bit; the reserved upper halves of the control, status, tag
          * and data selector words are stored as ones, and the last opcode
          * shares the code selector's doubleword. */
-        cpu_stl_data_ra(env, ptr, 0xffff0000 | env->fpuc, retaddr);
-        cpu_stl_data_ra(env, ptr + 4, 0xffff0000 | fpus, retaddr);
-        cpu_stl_data_ra(env, ptr + 8, 0xffff0000 | fptag, retaddr);
-        cpu_stl_data_ra(env, ptr + 12, env->fpip, retaddr); /* fpip */
-        cpu_stl_data_ra(env, ptr + 16,
-                        x87_code_selector(env) | (env->fpop & 0x7ff) << 16,
-                        retaddr); /* fpcs and fop */
-        cpu_stl_data_ra(env, ptr + 20, env->fpdp, retaddr); /* fpoo */
-        cpu_stl_data_ra(env, ptr + 24, 0xffff0000 | x87_data_selector(env),
-                        retaddr); /* fpos */
+        field[0] = 0xffff0000 | env->fpuc;
+        field[1] = 0xffff0000 | fpus;
+        field[2] = 0xffff0000 | fptag;
+        field[3] = env->fpip;
+        field[4] = x87_code_selector(env) | (env->fpop & 0x7ff) << 16;
+        field[5] = env->fpdp;
+        field[6] = 0xffff0000 | x87_data_selector(env);
     } else {
         /* 16 bit */
-        cpu_stw_data_ra(env, ptr, env->fpuc, retaddr);
-        cpu_stw_data_ra(env, ptr + 2, fpus, retaddr);
-        cpu_stw_data_ra(env, ptr + 4, fptag, retaddr);
-        cpu_stw_data_ra(env, ptr + 6, env->fpip, retaddr);
-        cpu_stw_data_ra(env, ptr + 8, x87_code_selector(env), retaddr);
-        cpu_stw_data_ra(env, ptr + 10, env->fpdp, retaddr);
-        cpu_stw_data_ra(env, ptr + 12, x87_data_selector(env), retaddr);
+        field[0] = env->fpuc;
+        field[1] = fpus;
+        field[2] = fptag;
+        field[3] = env->fpip;
+        field[4] = x87_code_selector(env);
+        field[5] = env->fpdp;
+        field[6] = x87_data_selector(env);
+    }
+}
+
+/*
+ * FNSTENV, FNSAVE, FLDENV and FRSTOR address their image in parts: seven
+ * words or doublewords, then for the two larger ones eight registers of ten
+ * bytes. Through a segment with bounds the offset of each part wraps with
+ * the address size and each part is checked where it lies: an image that
+ * runs over 64 KiB through 16-bit addresses goes on at offset 0, and faults
+ * only when one of its parts lies across the limit. Translated code leaves
+ * the operand's offset and segment in the CPU state; without them the image
+ * is one run of bytes from its linear address.
+ */
+typedef struct X87Image {
+    target_ulong ptr;
+    uint32_t ea;
+    uint32_t mask;
+    int seg;
+} X87Image;
+
+static X87Image x87_image(CPUX86State *env, target_ulong ptr)
+{
+    X87Image image = {ptr, 0, 0, -1};
+    const uint32_t operand = env->x87_image_seg;
+
+    if (operand & 1) {
+        image.seg = (operand >> 8) & 7;
+        image.mask = (operand & 0x10000) ? 0xffff : 0xffffffff;
+        image.ea = (uint32_t)env->x87_image_ea;
+    }
+    env->x87_image_seg = 0;
+    return image;
+}
+
+static target_ulong x87_image_part(CPUX86State *env, const X87Image *image,
+                                   unsigned offset)
+{
+    if (image->seg < 0) {
+        return image->ptr + offset;
+    }
+    return (uint32_t)(env->segs[image->seg].base +
+                      ((image->ea + offset) & image->mask));
+}
+
+/* Whether a part of the image lies within its segment. */
+static bool x87_image_part_allowed(CPUX86State *env, const X87Image *image,
+                                   unsigned offset, unsigned size, bool write)
+{
+    const int kind = (!(env->cr[0] & CR0_PE_MASK) || (env->eflags & VM_MASK))
+                   ? X86_SEG_REAL : write ? X86_SEG_WRITE : X86_SEG_READ;
+
+    return x86_seg_bounds_allow(&env->seg_bounds[image->seg][kind],
+                                (image->ea + offset) & image->mask, size);
+}
+
+static void QEMU_NORETURN x87_image_fault(CPUX86State *env,
+                                          const X87Image *image, uintptr_t ra)
+{
+    raise_exception_err_ra(env, image->seg == R_SS ? EXCP0C_STACK
+                                                   : EXCP0D_GPF, 0, ra);
+}
+
+/* The parts of an image: seven words or doublewords, then the registers. */
+static unsigned x87_image_part_offset(int data32, int part, unsigned *size)
+{
+    const unsigned unit = 2 << data32;
+
+    if (part < 7) {
+        *size = unit;
+        return part * unit;
+    }
+    *size = 10;
+    return 7 * unit + (part - 7) * 10;
+}
+
+/*
+ * Before a store or a load part by part. The memory of every part the
+ * instruction will reach is tried first, so that a page fault leaves
+ * nothing stored. A part that lies across the limit is another matter: a
+ * processor finds it only when it gets there, with the parts in front of
+ * it stored, so for a store the trying stops at that part and the store
+ * raises the fault when it arrives. A load has nothing to undo and faults
+ * here.
+ */
+static void x87_image_check_parts(CPUX86State *env, const X87Image *image,
+                                  int data32, bool registers, bool write,
+                                  uintptr_t ra)
+{
+    const int parts = registers ? 15 : 7;
+    int i;
+
+    if (write) {
+        /* A store tries the last byte of its image before it writes
+         * anything: an image that runs past the limit stores nothing. One
+         * that wraps to the start of the segment ends within it. */
+        unsigned size;
+        const unsigned last =
+            x87_image_part_offset(data32, parts - 1, &size) + size - 1;
+
+        if (!x87_image_part_allowed(env, image, last, 1, true)) {
+            x87_image_fault(env, image, ra);
+        }
+    }
+    for (i = 0; i < parts; i++) {
+        unsigned size;
+        const unsigned offset = x87_image_part_offset(data32, i, &size);
+
+        if (!x87_image_part_allowed(env, image, offset, size, write)) {
+            if (!write) {
+                x87_image_fault(env, image, ra);
+            }
+            return;
+        }
+        if (!(write ? x86_probe_write : x86_probe_read)(
+                env, x87_image_part(env, image, offset), size, ra)) {
+            cpu_loop_exit_restore(env_cpu(env), ra);
+        }
+    }
+}
+
+/* Where a part of a store goes: the fault of a part across the limit comes
+ * here, after the parts in front of it. */
+static target_ulong x87_image_store_part(CPUX86State *env,
+                                         const X87Image *image, int data32,
+                                         int part, uintptr_t ra)
+{
+    unsigned size;
+    const unsigned offset = x87_image_part_offset(data32, part, &size);
+
+    if (image->seg >= 0 &&
+        !x87_image_part_allowed(env, image, offset, size, true)) {
+        x87_image_fault(env, image, ra);
+    }
+    return x87_image_part(env, image, offset);
+}
+
+static void do_fstenv(CPUX86State *env, const X87Image *image, int data32,
+                      uintptr_t retaddr)
+{
+    uint32_t field[7];
+    int i;
+
+    x87_environment_fields(env, data32, field);
+    for (i = 0; i < 7; i++) {
+        const target_ulong at = x87_image_store_part(env, image, data32, i,
+                                                     retaddr);
+
+        if (data32) {
+            cpu_stl_data_ra(env, at, field[i], retaddr);
+        } else {
+            cpu_stw_data_ra(env, at, field[i], retaddr);
+        }
     }
 }
 
@@ -2459,9 +2681,15 @@ static void check_state_area(CPUX86State *env, target_ulong ptr, size_t size,
 
 void helper_fstenv(CPUX86State *env, target_ulong ptr, int data32)
 {
-    check_state_area(env, ptr, 14 << data32, 2 << data32, true, false,
-                     GETPC());
-    do_fstenv(env, ptr, data32, GETPC());
+    const X87Image image = x87_image(env, ptr);
+
+    if (image.seg >= 0) {
+        x87_image_check_parts(env, &image, data32, false, true, GETPC());
+    } else {
+        check_state_area(env, ptr, 14 << data32, 2 << data32, true, false,
+                         GETPC());
+    }
+    do_fstenv(env, &image, data32, GETPC());
     /* Then it masks every exception, which clears ES and B. */
     cpu_set_fpuc(env, env->fpuc | 0x3f);
 }
@@ -2491,13 +2719,14 @@ typedef struct X87Environment {
     uint32_t field[7];
 } X87Environment;
 
-static void read_x87_environment(CPUX86State *env, target_ulong ptr,
+static void read_x87_environment(CPUX86State *env, const X87Image *at,
                                  int data32, X87Environment *image,
                                  uintptr_t retaddr)
 {
     for (int i = 0; i < 7; i++) {
-        image->field[i] = data32 ? cpu_ldl_data_ra(env, ptr + 4 * i, retaddr)
-                                 : cpu_lduw_data_ra(env, ptr + 2 * i, retaddr);
+        image->field[i] = data32
+            ? cpu_ldl_data_ra(env, x87_image_part(env, at, 4 * i), retaddr)
+            : cpu_lduw_data_ra(env, x87_image_part(env, at, 2 * i), retaddr);
     }
 }
 
@@ -2537,36 +2766,47 @@ static void load_x87_environment(CPUX86State *env, int data32,
     env->fpds = image->field[6] & 0xffff;
 }
 
-static void do_fldenv(CPUX86State *env, target_ulong ptr, int data32,
+static void do_fldenv(CPUX86State *env, const X87Image *at, int data32,
                       uintptr_t retaddr)
 {
     X87Environment image;
 
-    read_x87_environment(env, ptr, data32, &image, retaddr);
+    read_x87_environment(env, at, data32, &image, retaddr);
     load_x87_environment(env, data32, &image);
 }
 
 void helper_fldenv(CPUX86State *env, target_ulong ptr, int data32)
 {
-    check_state_area(env, ptr, 14 << data32, 2 << data32, false, false,
-                     GETPC());
-    do_fldenv(env, ptr, data32, GETPC());
+    const X87Image at = x87_image(env, ptr);
+
+    if (at.seg >= 0) {
+        x87_image_check_parts(env, &at, data32, false, false, GETPC());
+    } else {
+        check_state_area(env, ptr, 14 << data32, 2 << data32, false, false,
+                         GETPC());
+    }
+    do_fldenv(env, &at, data32, GETPC());
 }
 
 void helper_fsave(CPUX86State *env, target_ulong ptr, int data32)
 {
+    const X87Image image = x87_image(env, ptr);
     floatx80 tmp;
     int i;
 
-    check_state_area(env, ptr, (14 << data32) + 80, 2 << data32, true, false,
-                     GETPC());
-    do_fstenv(env, ptr, data32, GETPC());
+    if (image.seg >= 0) {
+        x87_image_check_parts(env, &image, data32, true, true, GETPC());
+    } else {
+        check_state_area(env, ptr, (14 << data32) + 80, 2 << data32, true,
+                         false, GETPC());
+    }
+    do_fstenv(env, &image, data32, GETPC());
 
-    ptr += (14 << data32);
     for (i = 0; i < 8; i++) {
         tmp = ST(i);
-        helper_fstt(env, tmp, ptr, GETPC());
-        ptr += 10;
+        helper_fstt(env, tmp,
+                    x87_image_store_part(env, &image, data32, 7 + i, GETPC()),
+                    GETPC());
     }
 
     do_fninit(env);
@@ -2574,16 +2814,24 @@ void helper_fsave(CPUX86State *env, target_ulong ptr, int data32)
 
 void helper_frstor(CPUX86State *env, target_ulong ptr, int data32)
 {
+    const X87Image at = x87_image(env, ptr);
     X87Environment image;
     floatx80 regs[8];
     int i;
 
     /* Everything is read before anything is loaded. */
-    check_state_area(env, ptr, (14 << data32) + 80, 2 << data32, false,
-                     false, GETPC());
-    read_x87_environment(env, ptr, data32, &image, GETPC());
+    if (at.seg >= 0) {
+        x87_image_check_parts(env, &at, data32, true, false, GETPC());
+    } else {
+        check_state_area(env, ptr, (14 << data32) + 80, 2 << data32, false,
+                         false, GETPC());
+    }
+    read_x87_environment(env, &at, data32, &image, GETPC());
     for (i = 0; i < 8; i++) {
-        regs[i] = helper_fldt(env, ptr + (14 << data32) + 10 * i, GETPC());
+        regs[i] = helper_fldt(env,
+                              x87_image_part(env, &at,
+                                             (14 << data32) + 10 * i),
+                              GETPC());
     }
     load_x87_environment(env, data32, &image);
     for (i = 0; i < 8; i++) {
@@ -2593,7 +2841,13 @@ void helper_frstor(CPUX86State *env, target_ulong ptr, int data32)
 
 #define XO(X)  offsetof(X86XSaveArea, X)
 
-static void do_xsave_fpu(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+/* The legacy area of FXSAVE and XSAVE, addressed through an image: every
+ * field lies within one of its 16-byte cells, and the offset of each cell
+ * wraps with the address size as the parts of an x87 image do. */
+#define LEGACY(area, field) x87_image_part(env, area, XO(legacy.field))
+
+static void do_xsave_fpu(CPUX86State *env, const X87Image *area,
+                         uintptr_t ra)
 {
     int fpus, fptag, i;
     target_ulong addr;
@@ -2604,33 +2858,35 @@ static void do_xsave_fpu(CPUX86State *env, target_ulong ptr, uintptr_t ra)
         fptag |= (env->fptags[i] << i);
     }
 
-    cpu_stw_data_ra(env, ptr + XO(legacy.fcw), env->fpuc, ra);
-    cpu_stw_data_ra(env, ptr + XO(legacy.fsw), fpus, ra);
-    cpu_stw_data_ra(env, ptr + XO(legacy.ftw), fptag ^ 0xff, ra);
-    cpu_stw_data_ra(env, ptr + XO(legacy.fpop), env->fpop, ra);
+    cpu_stw_data_ra(env, LEGACY(area, fcw), env->fpuc, ra);
+    cpu_stw_data_ra(env, LEGACY(area, fsw), fpus, ra);
+    cpu_stw_data_ra(env, LEGACY(area, ftw), fptag ^ 0xff, ra);
+    cpu_stw_data_ra(env, LEGACY(area, fpop), env->fpop, ra);
 
     /* The last instruction and data pointers, in their 64-bit form. */
-    cpu_stq_data_ra(env, ptr + XO(legacy.fpip), env->fpip, ra); /* eip+sel; rip */
-    cpu_stq_data_ra(env, ptr + XO(legacy.fpdp), env->fpdp, ra); /* edp+sel; rdp */
+    cpu_stq_data_ra(env, LEGACY(area, fpip), env->fpip, ra); /* eip+sel; rip */
+    cpu_stq_data_ra(env, LEGACY(area, fpdp), env->fpdp, ra); /* edp+sel; rdp */
 
-    addr = ptr + XO(legacy.fpregs);
     for (i = 0; i < 8; i++) {
         floatx80 tmp = ST(i);
+
+        addr = x87_image_part(env, area, XO(legacy.fpregs) + 16 * i);
         helper_fstt(env, tmp, addr, ra);
         cpu_stl_data_ra(env, addr + 10, 0, ra);
         cpu_stw_data_ra(env, addr + 14, 0, ra);
-        addr += 16;
     }
 }
 
-static void do_xsave_mxcsr(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xsave_mxcsr(CPUX86State *env, const X87Image *area,
+                           uintptr_t ra)
 {
     update_mxcsr_from_sse_status(env);
-    cpu_stl_data_ra(env, ptr + XO(legacy.mxcsr), env->mxcsr, ra);
-    cpu_stl_data_ra(env, ptr + XO(legacy.mxcsr_mask), 0x0000ffff, ra);
+    cpu_stl_data_ra(env, LEGACY(area, mxcsr), env->mxcsr, ra);
+    cpu_stl_data_ra(env, LEGACY(area, mxcsr_mask), 0x0000ffff, ra);
 }
 
-static void do_xsave_sse(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xsave_sse(CPUX86State *env, const X87Image *area,
+                         uintptr_t ra)
 {
     int i, nb_xmm_regs;
     target_ulong addr;
@@ -2641,11 +2897,10 @@ static void do_xsave_sse(CPUX86State *env, target_ulong ptr, uintptr_t ra)
         nb_xmm_regs = 8;
     }
 
-    addr = ptr + XO(legacy.xmm_regs);
     for (i = 0; i < nb_xmm_regs; i++) {
+        addr = x87_image_part(env, area, XO(legacy.xmm_regs) + 16 * i);
         cpu_stq_data_ra(env, addr, env->xmm_regs[i].ZMM_Q(0), ra);
         cpu_stq_data_ra(env, addr + 8, env->xmm_regs[i].ZMM_Q(1), ra);
-        addr += 16;
     }
 }
 
@@ -2775,8 +3030,40 @@ static void do_xsave_pkru(CPUX86State *env, target_ulong ptr, uintptr_t ra)
     cpu_stq_data_ra(env, ptr, env->pkru, ra);
 }
 
+/*
+ * FXSAVE and FXRSTOR through a segment with bounds. The image is 32 cells
+ * of 16 bytes, and the offset of each wraps with the address size: through
+ * 16-bit addresses an image that runs over 64 KiB goes on at offset 0.
+ * The last byte is tried first, then every cell, so that nothing is stored
+ * or loaded when one of them is out of reach.
+ */
+static void check_fx_image(CPUX86State *env, const X87Image *area, bool write,
+                           uintptr_t ra)
+{
+    X86AreaProbe *probe = write ? x86_probe_write : x86_probe_read;
+    int i;
+
+    if (!x87_image_part_allowed(env, area, 511, 1, write)) {
+        x87_image_fault(env, area, ra);
+    }
+    for (i = 0; i < 32; i++) {
+        if (!x87_image_part_allowed(env, area, 16 * i, 16, write)) {
+            x87_image_fault(env, area, ra);
+        }
+    }
+    if (!probe(env, x87_image_part(env, area, 511), 1, ra)) {
+        cpu_loop_exit_restore(env_cpu(env), ra);
+    }
+    for (i = 0; i < 32; i++) {
+        if (!probe(env, x87_image_part(env, area, 16 * i), 16, ra)) {
+            cpu_loop_exit_restore(env_cpu(env), ra);
+        }
+    }
+}
+
 void helper_fxsave(CPUX86State *env, target_ulong ptr)
 {
+    const X87Image area = x87_image(env, ptr);
     uintptr_t ra = GETPC();
 
     /* The operand must be 16 byte aligned */
@@ -2784,22 +3071,26 @@ void helper_fxsave(CPUX86State *env, target_ulong ptr)
         raise_exception_ra(env, EXCP0D_GPF, ra);
     }
     /* All 512 bytes, though the last 48 are not written. */
-    check_state_area(env, ptr, 512, 1, true, true, ra);
+    if (area.seg >= 0) {
+        check_fx_image(env, &area, true, ra);
+    } else {
+        check_state_area(env, ptr, 512, 1, true, true, ra);
+    }
 
-    do_xsave_fpu(env, ptr, ra);
+    do_xsave_fpu(env, &area, ra);
 
     /* Without CR4.OSFXSR the XMM registers are left out. What happens to
      * MXCSR then depends on the processor: Intel ones save it and its
      * mask. */
     if ((env->cr[4] & CR4_OSFXSR_MASK) || IS_INTEL_CPU(env)) {
-        do_xsave_mxcsr(env, ptr, ra);
+        do_xsave_mxcsr(env, &area, ra);
     }
     if (env->cr[4] & CR4_OSFXSR_MASK) {
         /* Fast FXSAVE leaves out the XMM registers */
         if (!(env->efer & MSR_EFER_FFXSR)
             || (env->hflags & HF_CPL_MASK)
             || !(env->hflags & HF_LMA_MASK)) {
-            do_xsave_sse(env, ptr, ra);
+            do_xsave_sse(env, &area, ra);
         }
     }
 }
@@ -2869,6 +3160,8 @@ static uint64_t get_xinuse(CPUX86State *env)
 static void do_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
                      uint64_t inuse, uint64_t opt, uintptr_t ra)
 {
+    /* the XSAVE area is one run of bytes from its linear address */
+    const X87Image area = {ptr, 0, 0, -1};
     uint64_t old_bv, new_bv;
 
     /* The OS must have enabled XSAVE.  */
@@ -2887,15 +3180,15 @@ static void do_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
     check_xsave_area(env, ptr, rfbm, rfbm, true, ra);
 
     if (opt & XSTATE_FP_MASK) {
-        do_xsave_fpu(env, ptr, ra);
+        do_xsave_fpu(env, &area, ra);
     }
     if (rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK)) {
         /* MXCSR goes with SSE or AVX state, and saving it is not
            suppressed by XSAVEOPT.  */
-        do_xsave_mxcsr(env, ptr, ra);
+        do_xsave_mxcsr(env, &area, ra);
     }
     if (opt & XSTATE_SSE_MASK) {
-        do_xsave_sse(env, ptr, ra);
+        do_xsave_sse(env, &area, ra);
     }
     if (opt & XSTATE_YMM_MASK) {
         do_xsave_ymmh(env, ptr + XO(avx_state), ra);
@@ -2945,19 +3238,20 @@ void helper_xsaveopt(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     do_xsave(env, ptr, rfbm, inuse, inuse, GETPC());
 }
 
-static void do_xrstor_fpu(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xrstor_fpu(CPUX86State *env, const X87Image *area,
+                          uintptr_t ra)
 {
     int i, fpuc, fpus, fptag;
     target_ulong addr;
 
-    fpuc = cpu_lduw_data_ra(env, ptr + XO(legacy.fcw), ra);
-    fpus = cpu_lduw_data_ra(env, ptr + XO(legacy.fsw), ra);
-    fptag = cpu_lduw_data_ra(env, ptr + XO(legacy.ftw), ra);
+    fpuc = cpu_lduw_data_ra(env, LEGACY(area, fcw), ra);
+    fpus = cpu_lduw_data_ra(env, LEGACY(area, fsw), ra);
+    fptag = cpu_lduw_data_ra(env, LEGACY(area, ftw), ra);
     /* The last opcode and the instruction and data pointers come back,
      * as FXSAVE and XSAVE stored them. */
-    env->fpop = cpu_lduw_data_ra(env, ptr + XO(legacy.fpop), ra) & 0x7ff;
-    env->fpip = cpu_ldq_data_ra(env, ptr + XO(legacy.fpip), ra);
-    env->fpdp = cpu_ldq_data_ra(env, ptr + XO(legacy.fpdp), ra);
+    env->fpop = cpu_lduw_data_ra(env, LEGACY(area, fpop), ra) & 0x7ff;
+    env->fpip = cpu_ldq_data_ra(env, LEGACY(area, fpip), ra);
+    env->fpdp = cpu_ldq_data_ra(env, LEGACY(area, fpdp), ra);
     cpu_set_fpuc(env, fpuc);
     cpu_set_fpus(env, fpus);
     fptag ^= 0xff;
@@ -2965,18 +3259,19 @@ static void do_xrstor_fpu(CPUX86State *env, target_ulong ptr, uintptr_t ra)
         env->fptags[i] = ((fptag >> i) & 1);
     }
 
-    addr = ptr + XO(legacy.fpregs);
     for (i = 0; i < 8; i++) {
-        floatx80 tmp = helper_fldt(env, addr, ra);
+        floatx80 tmp;
+
+        addr = x87_image_part(env, area, XO(legacy.fpregs) + 16 * i);
+        tmp = helper_fldt(env, addr, ra);
         ST(i) = tmp;
-        addr += 16;
     }
 }
 
-static uint32_t load_xrstor_mxcsr(CPUX86State *env, target_ulong ptr,
+static uint32_t load_xrstor_mxcsr(CPUX86State *env, const X87Image *area,
                                   uintptr_t ra)
 {
-    uint32_t mxcsr = cpu_ldl_data_ra(env, ptr + XO(legacy.mxcsr), ra);
+    uint32_t mxcsr = cpu_ldl_data_ra(env, LEGACY(area, mxcsr), ra);
 
     if (mxcsr & 0xffff0000U) {
         raise_exception_ra(env, EXCP0D_GPF, ra);
@@ -2984,7 +3279,8 @@ static uint32_t load_xrstor_mxcsr(CPUX86State *env, target_ulong ptr,
     return mxcsr;
 }
 
-static void do_xrstor_sse(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xrstor_sse(CPUX86State *env, const X87Image *area,
+                          uintptr_t ra)
 {
     int i, nb_xmm_regs;
     target_ulong addr;
@@ -2995,11 +3291,10 @@ static void do_xrstor_sse(CPUX86State *env, target_ulong ptr, uintptr_t ra)
         nb_xmm_regs = 8;
     }
 
-    addr = ptr + XO(legacy.xmm_regs);
     for (i = 0; i < nb_xmm_regs; i++) {
+        addr = x87_image_part(env, area, XO(legacy.xmm_regs) + 16 * i);
         env->xmm_regs[i].ZMM_Q(0) = cpu_ldq_data_ra(env, addr, ra);
         env->xmm_regs[i].ZMM_Q(1) = cpu_ldq_data_ra(env, addr + 8, ra);
-        addr += 16;
     }
 }
 
@@ -3247,6 +3542,7 @@ static void do_xrstor_pkru(CPUX86State *env, target_ulong ptr, uintptr_t ra)
 
 void helper_fxrstor(CPUX86State *env, target_ulong ptr)
 {
+    const X87Image area = x87_image(env, ptr);
     uintptr_t ra = GETPC();
     uint32_t mxcsr = 0;
     bool restore_mxcsr;
@@ -3257,16 +3553,20 @@ void helper_fxrstor(CPUX86State *env, target_ulong ptr)
     }
     /* A fault on any of the 512 bytes, the 48 unread ones at the end
      * included, comes before the MXCSR check and leaves the state alone. */
-    check_state_area(env, ptr, 512, 1, false, true, ra);
+    if (area.seg >= 0) {
+        check_fx_image(env, &area, false, ra);
+    } else {
+        check_state_area(env, ptr, 512, 1, false, true, ra);
+    }
 
     /* As FXSAVE: Intel processors load MXCSR without CR4.OSFXSR too. */
     restore_mxcsr = (env->cr[4] & CR4_OSFXSR_MASK) || IS_INTEL_CPU(env);
     if (restore_mxcsr) {
         /* Reject reserved MXCSR bits before modifying any x87/SSE state. */
-        mxcsr = load_xrstor_mxcsr(env, ptr, ra);
+        mxcsr = load_xrstor_mxcsr(env, &area, ra);
     }
 
-    do_xrstor_fpu(env, ptr, ra);
+    do_xrstor_fpu(env, &area, ra);
 
     if (restore_mxcsr) {
         cpu_set_mxcsr(env, mxcsr);
@@ -3276,13 +3576,14 @@ void helper_fxrstor(CPUX86State *env, target_ulong ptr)
         if (!(env->efer & MSR_EFER_FFXSR)
             || (env->hflags & HF_CPL_MASK)
             || !(env->hflags & HF_LMA_MASK)) {
-            do_xrstor_sse(env, ptr, ra);
+            do_xrstor_sse(env, &area, ra);
         }
     }
 }
 
 void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
 {
+    const X87Image area = {ptr, 0, 0, -1};
     uintptr_t ra = GETPC();
     uint64_t xstate_bv, xcomp_bv, reserve0;
     uint32_t mxcsr = 0;
@@ -3327,12 +3628,12 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
        restored.  */
     check_xsave_area(env, ptr, rfbm, rfbm & xstate_bv, false, ra);
     if (rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK)) {
-        mxcsr = load_xrstor_mxcsr(env, ptr, ra);
+        mxcsr = load_xrstor_mxcsr(env, &area, ra);
     }
 
     if (rfbm & XSTATE_FP_MASK) {
         if (xstate_bv & XSTATE_FP_MASK) {
-            do_xrstor_fpu(env, ptr, ra);
+            do_xrstor_fpu(env, &area, ra);
         } else {
             do_fninit(env);
             memset(env->fpregs, 0, sizeof(env->fpregs));
@@ -3345,7 +3646,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     }
     if (rfbm & XSTATE_SSE_MASK) {
         if (xstate_bv & XSTATE_SSE_MASK) {
-            do_xrstor_sse(env, ptr, ra);
+            do_xrstor_sse(env, &area, ra);
         } else {
             do_clear_sse(env);
         }

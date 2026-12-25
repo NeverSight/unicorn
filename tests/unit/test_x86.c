@@ -14258,6 +14258,830 @@ static void test_x86_debug_registers_and_context(void)
     OK(uc_close(uc));
 }
 
+static void test_x86_segment_refused_hook(uc_engine *uc, uc_mem_type type,
+                                          uint64_t address, int size,
+                                          int64_t value, void *data)
+{
+    int *seen = data;
+
+    if (address >= 0xff0 && address < 0x1010) {
+        *seen += 1;
+    }
+}
+
+static bool test_x86_segment_invalid_hook(uc_engine *uc, uc_mem_type type,
+                                          uint64_t address, int size,
+                                          int64_t value, void *data)
+{
+    int *seen = data;
+
+    *seen += 1;
+    return false;
+}
+
+/* The fault of an access its segment refuses comes before the access: no
+ * memory hook sees it, as a read or as an access to memory that is not
+ * there. */
+static void test_x86_segment_fault_before_hooks(void)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0, 0, 0, 0,    0,    0,
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 08: code */
+        0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0, /* 10: data */
+        0xff, 0x0f, 0, 0, 0, 0x93, 0x40, 0, /* 18: data, limit 0xfff */
+    };
+    /* mov ax, 0x18; mov es, ax; mov eax, es:[0xffd]; mov es:[0xffe], eax */
+    static const char code[] = "\x66\xb8\x18\x00\x8e\xc0\x26\xa1\xfd\x0f\x00"
+                               "\x00\x26\xa3\xfe\x0f\x00\x00";
+    uc_x86_mmr gdtr = {0, 0x8000, sizeof(gdt) - 1, 0};
+    int vector = -1, accesses = 0, invalid = 0;
+    uc_hook hooks[3];
+    uint32_t eip = 0;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0, 0x10000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x8000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(uc, 0x3000, code, sizeof(code) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_hook_add(uc, &hooks[0], UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                   1, 0));
+    OK(uc_hook_add(uc, &hooks[1], UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                   test_x86_segment_refused_hook, &accesses, 1, 0));
+    OK(uc_hook_add(uc, &hooks[2], UC_HOOK_MEM_INVALID,
+                   test_x86_segment_invalid_hook, &invalid, 1, 0));
+    /* the load, then the store on its own */
+    OK(uc_emu_start(uc, 0x3000, 0x3000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+    TEST_CHECK(vector == 13 && eip == 0x3006 && accesses == 0 && invalid == 0);
+    TEST_MSG("load: vector %d eip %x accesses %d invalid %d", vector, eip,
+             accesses, invalid);
+    vector = -1;
+    OK(uc_emu_start(uc, 0x300c, 0x3000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+    TEST_CHECK(vector == 13 && eip == 0x300c && accesses == 0 && invalid == 0);
+    TEST_MSG("store: vector %d eip %x accesses %d invalid %d", vector, eip,
+             accesses, invalid);
+    OK(uc_close(uc));
+}
+
+/* Runs 32-bit code at 0x3000 over the descriptor table of
+ * test_x86_segment_checks and gives the vector of the exception it raised,
+ * or -1, with the engine left open. */
+static int test_x86_segment_start(uc_engine **engine, const char *code,
+                                  size_t size)
+{
+    static const uint8_t gdt[] = {
+        0,    0,    0, 0, 0, 0,    0,    0,
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xcf, 0, /* 08: code */
+        0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0, /* 10: data */
+        0xff, 0x0f, 0, 0, 0, 0x93, 0x40, 0, /* 18: data, limit 0xfff */
+        0xff, 0xff, 0, 0, 0, 0x91, 0xcf, 0, /* 20: data, read only */
+        0xff, 0x0f, 0, 0, 0, 0x97, 0x40, 0, /* 28: expand-down from 0xfff */
+    };
+    uc_x86_mmr gdtr = {0, 0x8000, sizeof(gdt) - 1, 0};
+    uint32_t esp = 0x7000;
+    uc_engine *uc;
+    uc_hook hook;
+    int vector = -1;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0, 0x10000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x8000, gdt, sizeof(gdt)));
+    OK(uc_mem_write(uc, 0x3000, code, size));
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_reg_write(uc, UC_X86_REG_ESP, &esp));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x3000, 0x3000 + size, 0, 0));
+    *engine = uc;
+    return vector;
+}
+
+/* The same, with where it stopped. */
+static int test_x86_segment_run(const char *code, size_t size, uint32_t *eip)
+{
+    uc_engine *uc;
+    int vector = test_x86_segment_start(&uc, code, size);
+
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, eip));
+    OK(uc_close(uc));
+    return vector;
+}
+
+/* An access has to lie within its segment and suit its type: #GP(0), or
+ * #SS(0) through SS, otherwise. The engine checked none of it. */
+static void test_x86_segment_checks(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        int vector;
+        uint32_t fault; /* the instruction that faults, when one does */
+    } cases[] = {
+        /* mov ax, 0x18; mov es, ax; mov eax, es:[0xffc]: the last four
+         * bytes within the limit */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\xa1\xfc\x0f\x00\x00", 12, -1, 0},
+        /* es:[0xffd]: one byte past it */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\xa1\xfd\x0f\x00\x00", 12, 13, 0x3006},
+        /* a byte at es:[0xfff], then one at es:[0x1000] */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\xa0\xff\x0f\x00\x00\x26\xa0\x00\x10"
+         "\x00\x00", 18, 13, 0x300c},
+        /* mov ax, 0x20; mov es, ax; mov eax, es:[0x4000]; mov es:[0x4000],
+         * eax: read only */
+        {"\x66\xb8\x20\x00\x8e\xc0\x26\xa1\x00\x40\x00\x00\x26\xa3\x00\x40"
+         "\x00\x00", 18, 13, 0x300c},
+        /* xor eax, eax; mov fs, ax; mov eax, fs:[0x4000]: no segment */
+        {"\x31\xc0\x8e\xe0\x64\xa1\x00\x40\x00\x00", 10, 13, 0x3004},
+        /* mov ax, 0x28; mov es, ax; mov eax, es:[0x1000]; mov eax,
+         * es:[0xfff]: expand-down, the offsets above the limit */
+        {"\x66\xb8\x28\x00\x8e\xc0\x26\xa1\x00\x10\x00\x00\x26\xa1\xff\x0f"
+         "\x00\x00", 18, 13, 0x300c},
+        /* mov ax, 0x18; mov ss, ax; mov esp, 0x1002; push eax: #SS */
+        {"\x66\xb8\x18\x00\x8e\xd0\xbc\x02\x10\x00\x00\x50", 12, 12, 0x300b},
+        /* lock add es:[0xffd], eax: an atomic access, checked the same */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\xf0\x01\x05\xfd\x0f\x00\x00", 14, 13,
+         0x3006},
+        /* lea eax, es:[0xffffffff]: no access, no fault */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\x8d\x05\xff\xff\xff\xff", 13, -1, 0},
+        /* mov ax, 0x20; mov es, ax; lock neg dword es:[0x4000]: the
+         * exchange of a locked NEG writes, and the segment is read only */
+        {"\x66\xb8\x20\x00\x8e\xc0\x26\xf0\xf7\x1d\x00\x40\x00\x00", 14, 13,
+         0x3006},
+        /* mov dword [0x5000], 0x35f; fldcw [0x5000]; fldpi; mov ax, 0x18;
+         * mov es, ax; fstp dword es:[0xffd]: an x87 store while the control
+         * word unmasks an exception */
+        {"\xc7\x05\x00\x50\x00\x00\x5f\x03\x00\x00\xd9\x2d\x00\x50\x00\x00"
+         "\xd9\xeb\x66\xb8\x18\x00\x8e\xc0\x26\xd9\x1d\xfd\x0f\x00\x00", 31, 13,
+         0x3018},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t eip = 0;
+        int vector = test_x86_segment_run(cases[i].code, cases[i].size, &eip);
+
+        TEST_CHECK(vector == cases[i].vector &&
+                   (vector == -1 || eip == cases[i].fault));
+        TEST_MSG("case %d: vector %d eip %x", (int)i, vector, eip);
+    }
+    {
+        /* real mode: mov bx, 0xffff; mov al, [bx]; mov ax, [bx]: the word
+         * runs over the limit of 64 KiB */
+        static const char code[] = "\xbb\xff\xff\x8a\x07\x8b\x07";
+        uc_engine *uc;
+        uc_hook hook;
+        uint16_t ip = 0;
+        int vector = -1;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, 0, 0x20000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                       1, 0));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_IP, &ip));
+        TEST_CHECK(vector == 13 && ip == 0x1005);
+        TEST_MSG("real mode: vector %d ip %x", vector, ip);
+        OK(uc_close(uc));
+    }
+}
+
+/* Runs real-mode code at 0x1000 with DS at 0x2000 and gives the vector of
+ * the exception it raised, or -1. */
+static int test_x86_real_run(uc_engine **uc, const char *code, size_t size,
+                             uint16_t bx, uint16_t si)
+{
+    uint16_t ds = 0x2000;
+    uc_hook hook;
+    int vector = -1;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, uc));
+    OK(uc_mem_map(*uc, 0, 0x40000, UC_PROT_ALL));
+    OK(uc_mem_write(*uc, 0x1000, code, size));
+    OK(uc_reg_write(*uc, UC_X86_REG_DS, &ds));
+    OK(uc_reg_write(*uc, UC_X86_REG_BX, &bx));
+    OK(uc_reg_write(*uc, UC_X86_REG_SI, &si));
+    OK(uc_hook_add(*uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(*uc, 0x1000, 0x1000 + size, 0, 0));
+    return vector;
+}
+
+/* FNSTENV and its relatives address their image in parts, and the offset
+ * of each part wraps with the address size: an image that runs over the
+ * end of a 64 KiB segment goes on at offset 0, and faults only when one
+ * part lies across the end, with the parts in front of it stored. The
+ * engine stored the image in one run past the end. */
+static void test_x86_x87_image_parts(void)
+{
+    static const char fnstenv[] = "\xd9\x37"; /* fnstenv [bx] */
+    uint8_t low[8], high[8], past[8];
+    uc_engine *uc;
+    int vector;
+
+    /* three words at the end of the segment */
+    vector = test_x86_real_run(&uc, fnstenv, 2, 0xfffa, 0);
+    OK(uc_mem_read(uc, 0x2fffa, high, 6));
+    TEST_CHECK(vector == -1 && high[0] == 0x7f && high[1] == 0x03 &&
+               high[4] == 0xff && high[5] == 0xff);
+    TEST_MSG("vector %d, at the end: %02x %02x .. %02x %02x", vector, high[0],
+             high[1], high[4], high[5]);
+    OK(uc_close(uc));
+
+    /* and four from its start: with the memory there filled, the start of
+     * the segment takes the rest of the image and nothing past its end
+     * changes */
+    {
+        uint16_t ds = 0x2000, bx = 0xfffa;
+        uint8_t fill[16];
+        uc_hook hook;
+
+        memset(fill, 0xa5, sizeof(fill));
+        vector = -1;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, 0, 0x40000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, fnstenv, 2));
+        OK(uc_mem_write(uc, 0x20000, fill, 8));
+        OK(uc_mem_write(uc, 0x30000, fill, 8));
+        OK(uc_reg_write(uc, UC_X86_REG_DS, &ds));
+        OK(uc_reg_write(uc, UC_X86_REG_BX, &bx));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                       1, 0));
+        OK(uc_emu_start(uc, 0x1000, 0x1002, 0, 0));
+        OK(uc_mem_read(uc, 0x20000, low, 8));
+        OK(uc_mem_read(uc, 0x30000, past, 8));
+        TEST_CHECK(vector == -1 && memcmp(past, fill, 8) == 0 &&
+                   memcmp(low, fill, 8) != 0);
+        TEST_MSG("vector %d, start %02x %02x, past %02x %02x", vector, low[0],
+                 low[1], past[0], past[1]);
+        OK(uc_close(uc));
+    }
+
+    /* a word across the end: #GP, with the three words in front stored */
+    vector = test_x86_real_run(&uc, fnstenv, 2, 0xfff9, 0);
+    OK(uc_mem_read(uc, 0x2fff9, high, 6));
+    TEST_CHECK(vector == 13 && high[0] == 0x7f && high[1] == 0x03);
+    TEST_MSG("vector %d, stored %02x %02x", vector, high[0], high[1]);
+    OK(uc_close(uc));
+}
+
+/* An image that runs past the limit through 32-bit addresses does not
+ * wrap: a store tries the last byte of its image before it writes anything,
+ * so nothing of it is stored. */
+static void test_x86_x87_image_past_limit(void)
+{
+    /* mov ax, 0x18; mov es, ax; fnstenv es:[0xff0]: 28 bytes, 16 of them
+     * within the limit of 0xfff */
+    static const char code[] =
+        "\x66\xb8\x18\x00\x8e\xc0\x26\xd9\x35\xf0\x0f\x00\x00";
+    uint8_t stored[16];
+    uint32_t eip = 0;
+    uc_engine *uc;
+    int vector;
+
+    vector = test_x86_segment_start(&uc, code, sizeof(code) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+    OK(uc_mem_read(uc, 0xff0, stored, sizeof(stored)));
+    TEST_CHECK(vector == 13 && eip == 0x3006 && stored[0] == 0 &&
+               stored[1] == 0 && stored[4] == 0 && stored[8] == 0);
+    TEST_MSG("vector %d eip %x, stored %02x %02x .. %02x .. %02x", vector, eip,
+             stored[0], stored[1], stored[4], stored[8]);
+    OK(uc_close(uc));
+}
+
+/* FBSTP checks the ten bytes of a result against the segment as one
+ * operand. The indefinite value it stores for an empty register it checks
+ * as eight bytes and two, the two where the offset wraps to, and stores in
+ * one run: at the last eight bytes of a 64 KiB segment that store does not
+ * fault, and a result's does. */
+static void test_x86_fbstp_operand_parts(void)
+{
+    static const char empty[] = "\xdb\xe3\xdf\x37";         /* fninit; fbstp [bx] */
+    static const char one[] = "\xdb\xe3\xd9\xe8\xdf\x37";   /* ... fld1; fbstp [bx] */
+    /* fninit; fld1; fldz; fdivp; fbstp [bx]: an infinity, which has no
+     * packed form */
+    static const char infinity[] = "\xdb\xe3\xd9\xe8\xd9\xee\xde\xf9\xdf\x37";
+    uint8_t stored[10];
+    uc_engine *uc;
+    int vector;
+
+    vector = test_x86_real_run(&uc, empty, sizeof(empty) - 1, 0xfff8, 0);
+    OK(uc_mem_read(uc, 0x2fff8, stored, 10));
+    TEST_CHECK(vector == -1 && stored[7] == 0xc0 && stored[8] == 0xff &&
+               stored[9] == 0xff);
+    TEST_MSG("empty: vector %d, %02x %02x %02x", vector, stored[7], stored[8],
+             stored[9]);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, infinity, sizeof(infinity) - 1, 0xfff8, 0);
+    OK(uc_mem_read(uc, 0x2fff8, stored, 10));
+    TEST_CHECK(vector == -1 && stored[7] == 0xc0 && stored[8] == 0xff &&
+               stored[9] == 0xff);
+    TEST_MSG("an infinity: vector %d, %02x %02x %02x", vector, stored[7],
+             stored[8], stored[9]);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, infinity, sizeof(infinity) - 1, 0xfff7, 0);
+    TEST_CHECK(vector == 13);
+    TEST_MSG("an infinity across the end: vector %d", vector);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, one, sizeof(one) - 1, 0xfff8, 0);
+    TEST_CHECK(vector == 13);
+    TEST_MSG("a result: vector %d", vector);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, one, sizeof(one) - 1, 0xfff6, 0);
+    OK(uc_mem_read(uc, 0x2fff6, stored, 10));
+    TEST_CHECK(vector == -1 && stored[0] == 0x01 && stored[9] == 0x00);
+    TEST_MSG("a result that fits: vector %d, %02x", vector, stored[0]);
+    OK(uc_close(uc));
+}
+
+/* BOUND compares with the lower bound before it reads the upper one: an
+ * index below the lower bound is #BR even when the upper bound could not
+ * be read. Both bounds are checked against the segment where they lie. */
+static void test_x86_bound_reads_in_order(void)
+{
+    /* mov word [bx], 10; bound si, [bx] */
+    static const char code[] = "\xc7\x07\x0a\x00\x62\x37";
+    uc_engine *uc;
+    int vector;
+
+    /* the upper bound lies across the end of the segment */
+    vector = test_x86_real_run(&uc, code, sizeof(code) - 1, 0xfffd, 5);
+    TEST_CHECK(vector == 5);
+    TEST_MSG("index below the lower bound: vector %d", vector);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, code, sizeof(code) - 1, 0xfffd, 20);
+    TEST_CHECK(vector == 13);
+    TEST_MSG("index above it: vector %d", vector);
+    OK(uc_close(uc));
+}
+
+/* An x87 store reports its exceptions once its memory is written: one that
+ * faults leaves the status word as it was. The engine set the flags of the
+ * conversion, or of the empty register, before the store. */
+static void test_x86_x87_store_fault_keeps_status(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        uint16_t bx;
+        uint16_t status;
+    } cases[] = {
+        /* fninit; fldpi; fstp dword [bx]: inexact */
+        {"\xdb\xe3\xd9\xeb\xd9\x1f", 6, 0xffff, 0x3800},
+        /* ... fstp qword [bx] */
+        {"\xdb\xe3\xd9\xeb\xdd\x1f", 6, 0xffff, 0x3800},
+        /* ... fistp word [bx] */
+        {"\xdb\xe3\xd9\xeb\xdf\x1f", 6, 0xffff, 0x3800},
+        /* ... fisttp dword [bx] */
+        {"\xdb\xe3\xd9\xeb\xdb\x0f", 6, 0xffff, 0x3800},
+        /* fninit; fstp dword [bx]: an empty register */
+        {"\xdb\xe3\xd9\x1f", 4, 0xffff, 0},
+        /* fninit; fstp tword [bx] */
+        {"\xdb\xe3\xdb\x3f", 4, 0xfff9, 0},
+        /* fninit; fbstp [bx] */
+        {"\xdb\xe3\xdf\x37", 4, 0xfff9, 0},
+    };
+    /* fninit; fldpi; fstp qword [rax] */
+    static const char code64[] = "\xdb\xe3\xd9\xeb\xdd\x18";
+    uint64_t rax = 0x200000, rip = 0;
+    uint16_t status = 0xffff;
+    uc_engine *uc;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int vector =
+            test_x86_real_run(&uc, cases[i].code, cases[i].size, cases[i].bx, 0);
+
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        TEST_CHECK(vector == 13 && status == cases[i].status);
+        TEST_MSG("case %d: vector %d status %04x", (int)i, vector, status);
+        OK(uc_close(uc));
+    }
+
+    /* the same when the memory is not there: the run ends at the store,
+     * and the store reports once it has gone through */
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, code64, sizeof(code64) - 1));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+    uc_assert_err(UC_ERR_WRITE_UNMAPPED,
+                  uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code64) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(status == 0x3800 && rip == 0x1004);
+    TEST_MSG("unmapped: status %04x rip %" PRIx64, status, rip);
+    OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
+    OK(uc_emu_start(uc, rip, 0x1000 + sizeof(code64) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+    TEST_CHECK((status & 0x3820) == 0x0020);
+    TEST_MSG("mapped: status %04x", status);
+    OK(uc_close(uc));
+}
+
+static void test_x86_count_writes(uc_engine *uc, uc_mem_type type,
+                                  uint64_t address, int size, int64_t value,
+                                  void *user_data)
+{
+    ++*(int *)user_data;
+}
+
+/* ARPL writes its operand only when it raises the RPL, and only then does
+ * the operand have to allow the write. The engine wrote it back every
+ * time. */
+static void test_x86_arpl_writes_when_raised(void)
+{
+    /* xor ebx, ebx; arpl [0x4000], bx; mov ebx, 3; arpl [0x4000], bx */
+    static const char code[] = "\x31\xdb\x63\x1d\x00\x40\x00\x00\xbb\x03\x00"
+                               "\x00\x00\x63\x1d\x00\x40\x00\x00";
+    /* mov ax, 0x20; mov es, ax; xor ebx, ebx; arpl es:[0x4000], bx;
+     * mov ebx, 3; arpl es:[0x4000], bx: a read-only segment */
+    static const char read_only[] =
+        "\x66\xb8\x20\x00\x8e\xc0\x31\xdb\x26\x63\x1d\x00\x40\x00\x00\xbb\x03"
+        "\x00\x00\x00\x26\x63\x1d\x00\x40\x00\x00";
+    uint32_t eip = 0, eflags = 0;
+    uint16_t word = 0;
+    uc_engine *uc;
+    uc_hook hook;
+    int writes = 0, vector;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+    OK(uc_mem_map(uc, 0, 0x10000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x3000, code, sizeof(code) - 1));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, test_x86_count_writes,
+                   &writes, 1, 0));
+    OK(uc_emu_start(uc, 0x3000, 0x3008, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+    TEST_CHECK(writes == 0 && !(eflags & 0x40));
+    TEST_MSG("not raised: %d writes, eflags %x", writes, eflags);
+    OK(uc_emu_start(uc, 0x3008, 0x3000 + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+    OK(uc_mem_read(uc, 0x4000, &word, sizeof(word)));
+    TEST_CHECK(writes == 1 && (eflags & 0x40) && word == 3);
+    TEST_MSG("raised: %d writes, eflags %x, %x", writes, eflags, word);
+    OK(uc_close(uc));
+
+    vector = test_x86_segment_run(read_only, sizeof(read_only) - 1, &eip);
+    TEST_CHECK(vector == 13 && eip == 0x3014);
+    TEST_MSG("read only: vector %d eip %x", vector, eip);
+}
+
+/* An operation on an empty ST0 reports a stack fault, IE with SF, and a
+ * signaling memory operand does not come before that. With IE unmasked the
+ * engine stopped at the operand and left SF clear. */
+static void test_x86_x87_stack_fault_before_operand(void)
+{
+    /* fninit; mov word [0x1000], 0x37e; fldcw [0x1000]; mov word [bx], 1;
+     * mov word [bx+2], 0x7f80; fdiv dword [bx] */
+    static const char unmasked[] =
+        "\xdb\xe3\xc7\x06\x00\x10\x7e\x03\xd9\x2e\x00\x10\xc7\x07\x01\x00\xc7"
+        "\x47\x02\x80\x7f\xd8\x37";
+    /* the same with every exception masked */
+    static const char masked[] =
+        "\xdb\xe3\xc7\x07\x01\x00\xc7\x47\x02\x80\x7f\xd8\x37";
+    uint16_t status = 0;
+    uc_engine *uc;
+    int vector;
+
+    vector = test_x86_real_run(&uc, unmasked, sizeof(unmasked) - 1, 0x2000, 0);
+    OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+    TEST_CHECK(vector == -1 && status == 0x80c1);
+    TEST_MSG("unmasked: vector %d status %04x", vector, status);
+    OK(uc_close(uc));
+    vector = test_x86_real_run(&uc, masked, sizeof(masked) - 1, 0x2000, 0);
+    OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+    TEST_CHECK(vector == -1 && status == 0x0041);
+    TEST_MSG("masked: vector %d status %04x", vector, status);
+    OK(uc_close(uc));
+}
+
+/* A new engine clears its block lookup cache when a run first looks a
+ * block up, not when it is made. The memory of an engine that was closed
+ * comes back with that engine's blocks still in it: neither a block
+ * request, nor a removal, nor a run after a run without translation may
+ * take one of them for its own. */
+static void test_x86_jump_cache_first_use(void)
+{
+    /* cs: bswap eax; add eax, 42; jmp +1; int3: the prefix takes the
+     * translator, the rest alone runs without it */
+    static const char code[] = "\x2e\x0f\xc8\x83\xc0\x2a\xeb\x01\xcc";
+    uc_engine *uc;
+    uc_tb tb;
+    uint32_t eax;
+    int round;
+
+    for (round = 0; round < 6; round++) {
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, code, sizeof(code) - 1));
+        eax = 0x11223344;
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+        switch (round % 3) {
+        case 0:
+            /* a run that translates, to leave blocks behind */
+            OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+            break;
+        case 1:
+            /* a block request and a removal before any run */
+            OK(uc_ctl_request_cache(uc, 0x1000, &tb));
+            TEST_CHECK(tb.pc == 0x1000);
+            OK(uc_ctl_remove_cache(uc, 0x1000, 0x1010));
+            OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+            break;
+        default:
+            /* a run without translation, then one with it */
+            OK(uc_emu_start(uc, 0x1001, 0x1000 + sizeof(code) - 1, 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+            TEST_CHECK(eax == 0x44332211 + 42);
+            TEST_MSG("without translation: %x", eax);
+            eax = 0x11223344;
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+            OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code) - 1, 0, 0));
+            break;
+        }
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+        TEST_CHECK(eax == 0x44332211 + 42);
+        TEST_MSG("round %d: %x", round, eax);
+        OK(uc_close(uc));
+    }
+}
+
+/* What makes an MMX or SSE instruction undefined comes before CR0.TS: with
+ * CR0.EM set, with SSE not enabled in CR4, and for 3DNow!, which this
+ * processor does not have, the instruction is #UD when TS is set too. The
+ * engine raised #NM for TS first. */
+static void test_x86_undefined_before_task_switched(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        uint32_t cr0;
+        uint32_t cr4;
+        int vector; /* 6 is reported as an invalid instruction */
+    } cases[] = {
+        /* movups xmm0, xmm1 */
+        {"\x0f\x10\xc1", 3, 0x1b, 0x600, 7},  /* TS */
+        {"\x0f\x10\xc1", 3, 0x17, 0x600, 6},  /* EM */
+        {"\x0f\x10\xc1", 3, 0x1f, 0x600, 6},  /* EM and TS */
+        {"\x0f\x10\xc1", 3, 0x1b, 0, 6},      /* TS, SSE not enabled */
+        /* movq mm0, mm1 */
+        {"\x0f\x6f\xc1", 3, 0x1b, 0x600, 7},
+        {"\x0f\x6f\xc1", 3, 0x1f, 0x600, 6},
+        /* emms */
+        {"\x0f\x77", 2, 0x1f, 0x600, 6},
+        /* femms */
+        {"\x0f\x0e", 2, 0x1b, 0x600, 6},
+        /* fld1: x87 instructions are #NM either way */
+        {"\xd9\xe8", 2, 0x1f, 0x600, 7},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint64_t cr0 = cases[i].cr0, cr4 = cases[i].cr4;
+        uc_engine *uc;
+        uc_hook hook;
+        uc_err err;
+        int vector = -1;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, cases[i].code, cases[i].size));
+        OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+        OK(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                       1, 0));
+        err = uc_emu_start(uc, 0x1000, 0x1000 + cases[i].size, 0, 0);
+        if (cases[i].vector == 6) {
+            TEST_CHECK(err == UC_ERR_INSN_INVALID && vector == -1);
+        } else {
+            TEST_CHECK(err == UC_ERR_OK && vector == cases[i].vector);
+        }
+        TEST_MSG("case %d: error %d, vector %d", (int)i, err, vector);
+        OK(uc_close(uc));
+    }
+}
+
+/* A context leaves the AMX tiles out while they are in their initial
+ * state. What a register read gives, and what a restore leaves in the
+ * engine, is the same as when every byte was copied. */
+static void test_x86_context_tiles(void)
+{
+    uint8_t tile[1024], read[1024];
+    uc_context *empty, *full;
+    uc_engine *uc;
+
+    memset(tile, 0x5a, sizeof(tile));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_context_alloc(uc, &empty));
+    OK(uc_context_alloc(uc, &full));
+    /* a context with tiles, then the same context saved again without */
+    OK(uc_reg_write(uc, UC_X86_REG_TMM2, tile));
+    OK(uc_context_save(uc, full));
+    OK(uc_context_save(uc, empty));
+    OK(uc_context_reg_read(full, UC_X86_REG_TMM2, read));
+    TEST_CHECK(memcmp(read, tile, sizeof(tile)) == 0);
+    /* an engine without tiles: a context saved from it holds none, whatever
+     * its memory held before */
+    OK(uc_close(uc));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_context_save(uc, empty));
+    OK(uc_context_reg_read(empty, UC_X86_REG_TMM2, read));
+    TEST_CHECK(read[0] == 0 && read[1023] == 0);
+    TEST_MSG("a context without tiles reads %02x", read[0]);
+    /* tiles in the engine, none in the context: the restore clears them */
+    OK(uc_reg_write(uc, UC_X86_REG_TMM5, tile));
+    OK(uc_context_restore(uc, empty));
+    OK(uc_reg_read(uc, UC_X86_REG_TMM5, read));
+    TEST_CHECK(read[0] == 0 && read[1023] == 0);
+    TEST_MSG("after a restore without tiles: %02x", read[0]);
+    /* a tile written into a context without tiles: the others stay empty */
+    OK(uc_context_reg_write(empty, UC_X86_REG_TMM3, tile));
+    OK(uc_context_restore(uc, empty));
+    OK(uc_reg_read(uc, UC_X86_REG_TMM3, read));
+    TEST_CHECK(memcmp(read, tile, sizeof(tile)) == 0);
+    OK(uc_reg_read(uc, UC_X86_REG_TMM2, read));
+    TEST_CHECK(read[0] == 0 && read[1023] == 0);
+    TEST_MSG("the tile next to the one written: %02x", read[0]);
+    /* and a context with tiles brings them back */
+    OK(uc_context_restore(uc, full));
+    OK(uc_reg_read(uc, UC_X86_REG_TMM2, read));
+    TEST_CHECK(memcmp(read, tile, sizeof(tile)) == 0);
+    OK(uc_reg_read(uc, UC_X86_REG_TMM3, read));
+    TEST_CHECK(read[0] == 0);
+    OK(uc_context_free(empty));
+    OK(uc_context_free(full));
+    OK(uc_close(uc));
+}
+
+/* A vector operand has to lie within its segment as a whole: sixteen bytes
+ * of which the last lies past the limit are #GP(0), for a load and for a
+ * store, which then stores nothing. The engine checked no vector operand. */
+static void test_x86_segment_vector_operands(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        int vector;
+        uint32_t fault;
+    } cases[] = {
+        /* mov ax, 0x18; mov es, ax; movups xmm0, es:[0xff0]: the last
+         * sixteen bytes within the limit of 0xfff */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\x0f\x10\x05\xf0\x0f\x00\x00", 14, -1, 0},
+        /* ... es:[0xff1]: one byte past it */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\x0f\x10\x05\xf1\x0f\x00\x00", 14, 13,
+         0x3006},
+        /* movaps xmm0, es:[0xff0], then paddb xmm0, es:[0x1000] */
+        {"\x66\xb8\x18\x00\x8e\xc0\x26\x0f\x28\x05\xf0\x0f\x00\x00\x26\x66\x0f"
+         "\xfc\x05\x00\x10\x00\x00", 23, 13, 0x300e},
+        /* mov ax, 0x20; mov es, ax; movups es:[0x4000], xmm0: read only */
+        {"\x66\xb8\x20\x00\x8e\xc0\x26\x0f\x11\x05\x00\x40\x00\x00", 14, 13,
+         0x3006},
+        /* xor eax, eax; mov fs, ax; movdqu xmm1, fs:[0x4000]: no segment */
+        {"\x31\xc0\x8e\xe0\x64\xf3\x0f\x6f\x0d\x00\x40\x00\x00", 13, 13, 0x3004},
+    };
+    /* mov ax, 0x18; mov es, ax; pcmpeqb xmm0, xmm0; movups es:[0xff8],
+     * xmm0: a store across the limit */
+    static const char store[] =
+        "\x66\xb8\x18\x00\x8e\xc0\x66\x0f\x74\xc0\x26\x0f\x11\x05\xf8\x0f\x00"
+        "\x00";
+    uint8_t stored[8];
+    uint32_t eip = 0;
+    uc_engine *uc;
+    int vector;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        vector = test_x86_segment_run(cases[i].code, cases[i].size, &eip);
+        TEST_CHECK(vector == cases[i].vector &&
+                   (vector == -1 || eip == cases[i].fault));
+        TEST_MSG("case %d: vector %d eip %x", (int)i, vector, eip);
+    }
+    vector = test_x86_segment_start(&uc, store, sizeof(store) - 1);
+    OK(uc_mem_read(uc, 0xff8, stored, sizeof(stored)));
+    TEST_CHECK(vector == 13 && stored[0] == 0 && stored[7] == 0);
+    TEST_MSG("store: vector %d, %02x %02x", vector, stored[0], stored[7]);
+    OK(uc_close(uc));
+}
+
+/* FXSAVE and FXRSTOR address their image in cells of sixteen bytes, each
+ * at an offset that wraps with the address size: through 16-bit addresses
+ * an image that runs over 64 KiB goes on at offset 0. Through 32-bit
+ * addresses nothing wraps, and an image that runs past the limit is
+ * #GP(0) with nothing stored. The engine stored the image in one run past
+ * either end. */
+static void test_x86_fxsave_image_cells(void)
+{
+    /* fninit; fld1; fxsave [bx] */
+    static const char real[] = "\xdb\xe3\xd9\xe8\x0f\xae\x07";
+    /* mov ax, 0x18; mov es, ax; fxsave es:[0xf00] */
+    static const char limited[] =
+        "\x66\xb8\x18\x00\x8e\xc0\x26\x0f\xae\x05\x00\x0f\x00\x00";
+    uint8_t cell[16], past[16], fill[16];
+    uint32_t eip = 0;
+    uc_engine *uc;
+    uc_hook hook;
+    uint16_t ds = 0x2000, bx = 0xffe0;
+    int vector = -1;
+
+    /* the header in the last 32 bytes of the segment, ST0 at its start */
+    memset(fill, 0xa5, sizeof(fill));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+    OK(uc_mem_map(uc, 0, 0x40000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, 0x1000, real, sizeof(real) - 1));
+    OK(uc_mem_write(uc, 0x20000, fill, sizeof(fill)));
+    OK(uc_mem_write(uc, 0x30000, fill, sizeof(fill)));
+    OK(uc_reg_write(uc, UC_X86_REG_DS, &ds));
+    OK(uc_reg_write(uc, UC_X86_REG_BX, &bx));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
+                   0));
+    OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(real) - 1, 0, 0));
+    OK(uc_mem_read(uc, 0x20000, cell, sizeof(cell)));
+    OK(uc_mem_read(uc, 0x30000, past, sizeof(past)));
+    TEST_CHECK(vector == -1 && cell[7] == 0x80 && cell[8] == 0xff &&
+               cell[9] == 0x3f && memcmp(past, fill, sizeof(fill)) == 0);
+    TEST_MSG("vector %d, start %02x %02x %02x, past %02x", vector, cell[7],
+             cell[8], cell[9], past[7]);
+    OK(uc_close(uc));
+
+    vector = test_x86_segment_start(&uc, limited, sizeof(limited) - 1);
+    OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+    OK(uc_mem_read(uc, 0xf00, cell, sizeof(cell)));
+    TEST_CHECK(vector == 13 && eip == 0x3006 && cell[0] == 0 && cell[1] == 0);
+    TEST_MSG("limited: vector %d eip %x, %02x %02x", vector, eip, cell[0],
+             cell[1]);
+    OK(uc_close(uc));
+}
+
+/* An MMX instruction switches the x87 unit to MMX state, the stack top at 0
+ * and every register in use, once it has reached its memory operand. One
+ * that faults there leaves the x87 state as it was. The engine switched
+ * first. */
+static void test_x86_mmx_fault_keeps_x87_state(void)
+{
+    /* fninit; fld1; movq mm0, [rax] */
+    static const char load[] = "\xdb\xe3\xd9\xe8\x0f\x6f\x00";
+    /* fninit; fld1; movq [rax], mm1 */
+    static const char store[] = "\xdb\xe3\xd9\xe8\x0f\x7f\x08";
+    const char *codes[2] = {load, store};
+    uint64_t rax = 0x200000;
+    uint16_t status = 0, tags = 0;
+    uc_engine *uc;
+
+    for (int i = 0; i < 2; i++) {
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, codes[i], 7));
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+        uc_assert_err(i ? UC_ERR_WRITE_UNMAPPED : UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(uc, 0x1000, 0x1007, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        OK(uc_reg_read(uc, UC_X86_REG_FPTAG, &tags));
+        TEST_CHECK((status & 0x3800) == 0x3800 && tags == 0x3fff);
+        TEST_MSG("case %d: status %04x tags %04x", i, status, tags);
+        /* with the memory there the instruction goes through */
+        OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
+        OK(uc_emu_start(uc, 0x1004, 0x1007, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_FPSW, &status));
+        OK(uc_reg_read(uc, UC_X86_REG_FPTAG, &tags));
+        TEST_CHECK((status & 0x3800) == 0 && (tags & 0xc000) != 0xc000);
+        TEST_MSG("case %d, mapped: status %04x tags %04x", i, status, tags);
+        OK(uc_close(uc));
+    }
+}
+
+/* A far call, far return or IRET uses the stack through SS as a push or a
+ * pop does: a slot that does not lie within the segment is #SS(0). */
+static void test_x86_far_transfer_stack_limit(void)
+{
+    /* mov sp, 1; call far 0:0x100b; (0x100b) nop: the pushed CS would lie
+     * across the end of the stack segment */
+    static const char call[] = "\xbc\x01\x00\x9a\x0b\x10\x00\x00\x90\x90\x90\x90";
+    /* mov sp, 0xffff; retf: the offset and CS would */
+    static const char retf[] = "\xbc\xff\xff\xcb";
+    static const struct {
+        const char *code;
+        size_t size;
+        uint16_t fault;
+    } cases[2] = {{call, sizeof(call) - 1, 0x1003}, {retf, sizeof(retf) - 1,
+                                                    0x1003}};
+
+    for (int i = 0; i < 2; i++) {
+        uc_engine *uc;
+        uc_hook hook;
+        uint16_t ip = 0, sp = 0;
+        int vector = -1;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, 0, 0x20000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, cases[i].code, cases[i].size));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector,
+                       1, 0));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + cases[i].size, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_IP, &ip));
+        OK(uc_reg_read(uc, UC_X86_REG_SP, &sp));
+        TEST_CHECK(vector == 12 && ip == cases[i].fault &&
+                   sp == (i ? 0xffff : 1));
+        TEST_MSG("case %d: vector %d ip %x sp %x", i, vector, ip, sp);
+        OK(uc_close(uc));
+    }
+}
+
 typedef struct {
     int calls;
     uc_err err;
@@ -22125,6 +22949,26 @@ TEST_LIST = {
      test_x86_64_call_target_and_stack_faults},
     {"test_x86_debug_registers_and_context",
      test_x86_debug_registers_and_context},
+    {"test_x86_segment_fault_before_hooks",
+     test_x86_segment_fault_before_hooks},
+    {"test_x86_segment_checks", test_x86_segment_checks},
+    {"test_x86_far_transfer_stack_limit", test_x86_far_transfer_stack_limit},
+    {"test_x86_x87_image_parts", test_x86_x87_image_parts},
+    {"test_x86_x87_image_past_limit", test_x86_x87_image_past_limit},
+    {"test_x86_fbstp_operand_parts", test_x86_fbstp_operand_parts},
+    {"test_x86_bound_reads_in_order", test_x86_bound_reads_in_order},
+    {"test_x86_x87_store_fault_keeps_status",
+     test_x86_x87_store_fault_keeps_status},
+    {"test_x86_arpl_writes_when_raised", test_x86_arpl_writes_when_raised},
+    {"test_x86_x87_stack_fault_before_operand",
+     test_x86_x87_stack_fault_before_operand},
+    {"test_x86_jump_cache_first_use", test_x86_jump_cache_first_use},
+    {"test_x86_undefined_before_task_switched",
+     test_x86_undefined_before_task_switched},
+    {"test_x86_context_tiles", test_x86_context_tiles},
+    {"test_x86_segment_vector_operands", test_x86_segment_vector_operands},
+    {"test_x86_fxsave_image_cells", test_x86_fxsave_image_cells},
+    {"test_x86_mmx_fault_keeps_x87_state", test_x86_mmx_fault_keeps_x87_state},
     {"test_x86_ss_loads_and_single_step", test_x86_ss_loads_and_single_step},
     {"test_x86_sti_then_ss_load_single_step",
      test_x86_sti_then_ss_load_single_step},

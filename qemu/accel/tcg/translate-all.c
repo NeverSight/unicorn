@@ -5,7 +5,8 @@
  *  Modified by NeverD contributors, 2026-12-22: RAM protection, exit
  *  invalidation, code from devices and blocks a code fetch abandons.
  *  Modified by NeverD contributors, 2026-12-24: the lookup for an
- *  invalidation between runs leaves nothing in the guest.
+ *  invalidation between runs leaves nothing in the guest; a block request
+ *  clears the jump cache it finds raw.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1462,6 +1463,7 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
     // Unicorn: Our hack here.
     pc = addr;
 
+    cpu_tb_jmp_cache_ready(cpu);
     hash = tb_jmp_cache_hash_func(env->uc, pc);
     tb = cpu->tb_jmp_cache[hash];
 

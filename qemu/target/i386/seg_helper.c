@@ -21,6 +21,8 @@
  *  in FS and GS as well. A far transfer that stays in ring 3 uses its stack
  *  as user code. A far return reads its frame from the top down, and an
  *  IRET its SS and stack pointer under the AC flag of the image.
+ *  Modified by NeverD contributors, 2026-12-24: a far transfer checks its
+ *  stack slots against SS.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -646,6 +648,29 @@ static inline int stack_index_current(CPUX86State *env)
     return cpu_mmu_index(env, false);
 }
 
+/* An access to the stack the instruction started with has to lie within SS:
+ * #SS(0) otherwise. Each function that uses the macros below says in a
+ * variable stack_limits whether its accesses go to that stack; those to the
+ * stack of an inner level, whose segment is not in SS yet, do not.
+ * 64-bit code has no such limits. */
+static inline void stack_limit_check(CPUX86State *env, bool limits,
+                                     target_ulong offset, int size,
+                                     bool write, uintptr_t ra)
+{
+    const X86SegBounds *bounds;
+    int kind;
+
+    if (!limits || (env->hflags & HF_CS64_MASK)) {
+        return;
+    }
+    kind = (!(env->cr[0] & CR0_PE_MASK) || (env->eflags & VM_MASK))
+         ? X86_SEG_REAL : write ? X86_SEG_WRITE : X86_SEG_READ;
+    bounds = &env->seg_bounds[R_SS][kind];
+    if (!x86_seg_bounds_allow(bounds, (uint32_t)offset, size)) {
+        raise_exception_err_ra(env, EXCP0C_STACK, 0, ra);
+    }
+}
+
 /* an inner level's stack, before the level has changed */
 static inline int stack_index_inner(CPUX86State *env)
 {
@@ -664,6 +689,8 @@ static inline int stack_index_inner(CPUX86State *env)
 #define PUSHW_RA(ssp, sp, sp_mask, val, ra)                      \
     {                                                            \
         sp -= 2;                                                 \
+        stack_limit_check(env, stack_limits && !STACK_WIDE(sp_mask), \
+                          sp & (sp_mask), 2, true, ra);          \
         stack_store(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) : \
                     (ssp) + (sp & (sp_mask)), (val), MO_TEUW, stack_idx, ra); \
     }
@@ -671,6 +698,8 @@ static inline int stack_index_inner(CPUX86State *env)
 #define PUSHL_RA(ssp, sp, sp_mask, val, ra)                             \
     {                                                                   \
         sp -= 4;                                                        \
+        stack_limit_check(env, stack_limits && !STACK_WIDE(sp_mask),    \
+                          sp & (sp_mask), 4, true, ra);                 \
         stack_store(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) :     \
                     SEG_ADDL(ssp, sp, sp_mask), (uint32_t)(val),        \
                     MO_TEUL, stack_idx, ra);                            \
@@ -678,6 +707,8 @@ static inline int stack_index_inner(CPUX86State *env)
 
 #define POPW_RA(ssp, sp, sp_mask, val, ra)                       \
     {                                                            \
+        stack_limit_check(env, stack_limits && !STACK_WIDE(sp_mask), \
+                          sp & (sp_mask), 2, false, ra);         \
         val = stack_load(env, STACK_WIDE(sp_mask) ? (target_ulong)(sp) : \
                          (ssp) + (sp & (sp_mask)), MO_TEUW, stack_idx, ra); \
         sp += 2;                                                 \
@@ -685,6 +716,8 @@ static inline int stack_index_inner(CPUX86State *env)
 
 #define POPL_RA(ssp, sp, sp_mask, val, ra)                              \
     {                                                                   \
+        stack_limit_check(env, stack_limits && !STACK_WIDE(sp_mask),    \
+                          sp & (sp_mask), 4, false, ra);                \
         val = (uint32_t)stack_load(env, STACK_WIDE(sp_mask) ?           \
                                    (target_ulong)(sp) :                 \
                                    SEG_ADDL(ssp, sp, sp_mask),          \
@@ -703,6 +736,7 @@ static void do_interrupt_protected(CPUX86State *env, int intno, int is_int,
                                    int is_hw)
 {
     const int stack_idx = stack_index_inner(env);
+    const bool stack_limits = false;
     SegmentCache *dt;
     target_ulong ptr, ssp;
     int type, dpl, selector, ss_dpl, cpl;
@@ -1159,6 +1193,7 @@ static void do_interrupt_real(CPUX86State *env, int intno, int is_int,
                               int error_code, unsigned int next_eip)
 {
     const int stack_idx = stack_index_inner(env);
+    const bool stack_limits = false;
     SegmentCache *dt;
     target_ulong ptr, ssp;
     int selector;
@@ -1901,6 +1936,7 @@ void helper_lcall_real(CPUX86State *env, int new_cs, target_ulong new_eip1,
                        int shift, int next_eip)
 {
     const int stack_idx = stack_index_current(env);
+    const bool stack_limits = true;
     int new_eip;
     uint32_t esp, esp_mask;
     target_ulong ssp;
@@ -1928,6 +1964,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                             int shift, target_ulong next_eip)
 {
     int stack_idx = stack_index_current(env);
+    bool stack_limits = true;
     int new_stack, i;
     uint32_t e1, e2, cpl, dpl, rpl, selector, param_count;
     uint32_t ss = 0, ss_e1 = 0, ss_e2 = 0, type, ss_dpl;
@@ -2165,6 +2202,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
 
             /* from here on the pushes go to the inner level's stack */
             stack_idx = stack_index_inner(env);
+            stack_limits = false;
             old_sp_mask = get_sp_mask(env->segs[R_SS].flags);
             old_ssp = env->segs[R_SS].base;
 #ifdef TARGET_X86_64
@@ -2265,6 +2303,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
 void helper_iret_real(CPUX86State *env, int shift)
 {
     const int stack_idx = stack_index_current(env);
+    const bool stack_limits = true;
     uint32_t sp, new_cs, new_eip, new_eflags, sp_mask;
     target_ulong ssp;
     int eflags_mask;
@@ -2330,12 +2369,16 @@ static inline void validate_seg(CPUX86State *env, int seg_reg, int cpl)
     (val) = stack_load(env, (sp) + 8 * (n), MO_TEQ, stack_idx, ra)
 
 #define FRAME_PEEKL(ssp, sp, sp_mask, n, val, ra)                           \
+    stack_limit_check(env, stack_limits && !STACK_WIDE(sp_mask),            \
+                      ((sp) + 4 * (n)) & (sp_mask), 4, false, ra);          \
     (val) = (uint32_t)stack_load(env, STACK_WIDE(sp_mask) ?                 \
                                  (target_ulong)((sp) + 4 * (n)) :           \
                                  SEG_ADDL(ssp, ((sp) + 4 * (n)), sp_mask),  \
                                  MO_TEUL, stack_idx, ra)
 
 #define FRAME_PEEKW(ssp, sp, sp_mask, n, val, ra)                           \
+    stack_limit_check(env, stack_limits && !STACK_WIDE(sp_mask),            \
+                      ((sp) + 2 * (n)) & (sp_mask), 2, false, ra);          \
     (val) = stack_load(env, STACK_WIDE(sp_mask) ?                           \
                        (target_ulong)((sp) + 2 * (n)) :                     \
                        (ssp) + (((sp) + 2 * (n)) & (sp_mask)),              \
@@ -2347,6 +2390,7 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
                                         uintptr_t retaddr)
 {
     int stack_idx = stack_index_current(env);
+    const bool stack_limits = true;
     uint32_t new_cs, new_eflags, new_ss;
     uint32_t new_es, new_ds, new_fs, new_gs;
     uint32_t e1, e2, ss_e1, ss_e2;

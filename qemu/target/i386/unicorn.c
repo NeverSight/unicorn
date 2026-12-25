@@ -9,6 +9,8 @@
 /* Modified by NeverD contributors, 2026-12-24: a 32-bit or 64-bit engine starts with flat segments. */
 /* Modified by NeverD contributors, 2026-12-24: a segment register write reports a guest fault. */
 /* Modified by NeverD contributors, 2026-12-24: a context restore keeps the breakpoints of the debug registers in step. */
+/* Modified by NeverD contributors, 2026-12-24: a new 32-bit engine needs no segment base added;
+ * a context leaves the AMX tiles out while they are in their initial state. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -121,6 +123,13 @@ static void flat_segments(CPUX86State *env, uint32_t code)
     }
     env->segs[R_CS].flags = DESC_G_MASK | code | DESC_P_MASK | DESC_S_MASK |
                             DESC_CS_MASK | DESC_R_MASK | DESC_A_MASK;
+    /* the five data segments are alike: their bounds are worked out once */
+    x86_seg_bounds_update(env, R_ES);
+    x86_seg_bounds_update(env, R_CS);
+    for (seg = R_SS; seg < 6; seg++) {
+        memcpy(env->seg_bounds[seg], env->seg_bounds[R_ES],
+               sizeof(env->seg_bounds[seg]));
+    }
 }
 
 static void reg_reset(struct uc_struct *uc)
@@ -220,6 +229,10 @@ static void reg_reset(struct uc_struct *uc)
     case UC_MODE_32:
         env->hflags |= HF_CS32_MASK | HF_SS32_MASK | HF_OSFXSR_MASK;
         flat_segments(env, DESC_B_MASK);
+        /* Flat segments need no base added and no bounds checked: the
+         * flag that asks for both was left over from the reset to real
+         * mode. A load of DS, ES or SS works it out again. */
+        env->hflags &= ~HF_ADDSEG_MASK;
         break;
     case UC_MODE_64:
         env->hflags |= HF_CS32_MASK | HF_SS32_MASK | HF_CS64_MASK |
@@ -512,7 +525,13 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
     case UC_X86_REG_TMM6:
     case UC_X86_REG_TMM7:
         CHECK_REG_TYPE(uint8_t[1024]);
-        memcpy(value, env->xtiledata[regid - UC_X86_REG_TMM0], 1024);
+        /* a context saved while the tiles were in their initial state does
+         * not hold them */
+        if (env->xstate_bv & XSTATE_XTILE_DATA_MASK) {
+            memcpy(value, env->xtiledata[regid - UC_X86_REG_TMM0], 1024);
+        } else {
+            memset(value, 0, 1024);
+        }
         return ret;
     case UC_X86_REG_ST0:
     case UC_X86_REG_ST1:
@@ -1102,6 +1121,11 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
     case UC_X86_REG_TMM6:
     case UC_X86_REG_TMM7:
         CHECK_REG_TYPE(uint8_t[1024]);
+        if (!(env->xstate_bv & XSTATE_XTILE_DATA_MASK)) {
+            /* the first tile written: in a context the others may hold
+             * what an earlier save left there */
+            memset(env->xtiledata, 0, sizeof(env->xtiledata));
+        }
         memcpy(env->xtiledata[regid - UC_X86_REG_TMM0], value, 1024);
         env->xstate_bv |= XSTATE_XTILE_DATA_MASK;
         return ret;
@@ -1849,6 +1873,33 @@ static int x86_cpus_init(struct uc_struct *uc, const char *cpu_model)
 /* A raw register restore bypasses the CR setters. A stale code or data
  * translation is observable even when the next PC is unchanged. Keep
  * cached entries for restores within the same address space. */
+/*
+ * The eight AMX tiles are 8 KiB of a state of 14, and almost no guest
+ * touches them. While XINUSE says the tile data is in its initial state it
+ * is all zeroes, and a context leaves it out: a save does not copy it, and
+ * a restore clears the engine's tiles only when they were in use.
+ */
+static inline void x86_context_copy(CPUX86State *to, const CPUX86State *from,
+                                    size_t size)
+{
+    const size_t tiles = offsetof(CPUX86State, xtiledata);
+    const size_t after = tiles + sizeof(from->xtiledata);
+
+    if (unlikely(from->xstate_bv & XSTATE_XTILE_DATA_MASK)) {
+        memcpy(to, from, size);
+        return;
+    }
+    memcpy(to, from, tiles);
+    memcpy((char *)to + after, (const char *)from + after, size - after);
+}
+
+static uc_err x86_context_save(struct uc_struct *uc, uc_context *context)
+{
+    x86_context_copy((CPUX86State *)context->data, uc->cpu->env_ptr,
+                     context->context_size);
+    return UC_ERR_OK;
+}
+
 static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
 {
     CPUX86State *env = uc->cpu->env_ptr;
@@ -1878,7 +1929,12 @@ static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
     if (unlikely(was_armed)) {
         cpu_x86_drop_breakpoints(env);
     }
-    memcpy(env, saved, context->context_size);
+    if (unlikely(env->xstate_bv & XSTATE_XTILE_DATA_MASK) &&
+        !(saved->xstate_bv & XSTATE_XTILE_DATA_MASK)) {
+        /* tiles in use here, and none in the state that goes in */
+        memset(env->xtiledata, 0, sizeof(env->xtiledata));
+    }
+    x86_context_copy(env, saved, context->context_size);
     if (unlikely(carries || (env->dr[7] & 0xff))) {
         cpu_x86_arm_breakpoints(env);
     }
@@ -1906,6 +1962,7 @@ void uc_init(struct uc_struct *uc)
     uc->cpus_init = x86_cpus_init;
     uc->cpu_context_size = offsetof(CPUX86State, end_reset_fields);
     UC_GPR_STATE(uc, CPUX86State, regs, regs);
+    uc->context_save = x86_context_save;
     uc->context_restore = x86_context_restore;
     uc_common_init(uc);
 }
