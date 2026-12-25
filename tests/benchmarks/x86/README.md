@@ -91,6 +91,7 @@ the run order, and compare medians from multiple runs.
 | select | Ascending loop that keeps a running maximum with CMOVA and stores the comparison with SETA |
 | byte-update | Change the bytes of a 16 KiB circular buffer in place with XOR by a byte register that changes, as a decryption stub does |
 | switch-traced | short-switch with a basic-block callback: four programs that each end at an address of their own, run in turn |
+| loop-update | byte-update with the LOOP instruction in place of DEC and JNZ, as hand-written stubs end their loops |
 | signed-count | Integer loop terminating with DEC and JG on a positive count |
 | cold-jumps | First execution of cold-branches with a callback at each executed instruction |
 | limit-program, limit-memory | Run short-program and short-memory with a four-instruction budget and no reachable exit address |

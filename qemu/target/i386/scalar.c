@@ -3264,6 +3264,96 @@ static bool scalar_countdown_run(X86ScalarLoop *loop, unsigned n,
     return run->steps > 1 || (run->steps && run->next == pc);
 }
 
+/* Whether a body operation writes an arithmetic flag. */
+static bool loop_writes_flags(const X86ScalarInsn *op)
+{
+    switch (op->op) {
+    case SC_MOV:
+    case SC_LEA:
+    case SC_BSWAP:
+    case SC_LOAD8:
+    case SC_LOAD16:
+    case SC_LOAD:
+    case SC_STORE:
+    case SC_CMOV:
+    case SC_SETCC:
+    case SC_MOVZX8:
+    case SC_MOVZX16:
+    case SC_MOVSX8:
+    case SC_MOVSX16:
+    case SC_MOVSXD:
+    case SC_NOT:
+    case SC_PACKED:
+    case SC_LOAD8_LOW:
+    case SC_STORE8:
+        return false;
+    case SC_ALU_IMM8:
+    case SC_ALU8:
+        return op->arithmetic != SC_MOV;
+    case SC_ONE_MEM8:
+    case SC_ONE8:
+        return op->arithmetic != SC_NOT;
+    case SC_SHL:
+    case SC_SHR:
+    case SC_SAR:
+    case SC_ROL:
+    case SC_ROR:
+        return (op->value & (op->wide ? 63 : 31)) != 0;
+    default:
+        return true;
+    }
+}
+
+/* The LOOP instruction writes no flag, so behind a trip the flags are
+ * those of the body: of its last operation that writes any, together
+ * with the carry where that operation keeps it. They have to be at hand
+ * wherever the host loop is left. That is so for a body that writes no
+ * flag, and for one whose last such operation is INC or DEC of a
+ * register, ADD or SUB of a register and a constant, or AND, OR or XOR
+ * of a register, with the register as that operation left it. Returns
+ * false for any other body, which stays with the translator. */
+static bool loop_flagless_flags(X86ScalarLoop *loop)
+{
+    const X86ScalarInsn *from;
+    int last = -1;
+
+    for (unsigned i = 0; i < loop->body; ++i) {
+        if (loop_writes_flags(&loop->ops[i])) {
+            last = i;
+        }
+    }
+    loop->flags_from = last;
+    if (last < 0) {
+        return true;
+    }
+    from = &loop->ops[last];
+    switch (from->op) {
+    case SC_INC:
+    case SC_DEC:
+    case SC_AND:
+    case SC_OR:
+    case SC_XOR:
+        break;
+    case SC_ADD:
+    case SC_SUB:
+        if (!from->immediate) {
+            return false;
+        }
+        break;
+    default:
+        return false;
+    }
+    for (unsigned i = last + 1; i < loop->body; ++i) {
+        const X86ScalarInsn *op = &loop->ops[i];
+        /* Of what can follow, only these have no register in dst. */
+        if (op->op != SC_STORE8 && op->op != SC_PACKED &&
+            scalar_writes_register(op) && op->dst == from->dst) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Recognize a complete, single-page counter loop. The canonical TB
  * remains the fallback for every rejected entry. */
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
@@ -3273,7 +3363,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     bool code64 = (tb->flags & HF_CS64_MASK) != 0;
     unsigned n = tb->icount, offset = 0, span = 0;
     unsigned available = TARGET_PAGE_SIZE - (tb->pc & ~TARGET_PAGE_MASK);
-    bool call = false;
+    bool call = false, flagless = false;
     const uint8_t *code;
     X86ScalarInsn *counter, *branch;
 
@@ -3291,6 +3381,24 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         if (i + 1 == n && tb->size - offset == 5 && code[offset] == 0xe8) {
             call = true;
             n = i;
+            offset = tb->size;
+            break;
+        }
+        if (i + 1 == n && i && n < X86_LOOP_MAX_INSNS &&
+            tb->size - offset == 2 && code[offset] == 0xe2) {
+            /* LOOP: the count register goes down by one with no flag
+             * written, and the branch is taken until it is zero. The
+             * instruction becomes a decrement and a branch here, and the
+             * flags behind it are seen to below. */
+            loop->ops[i] = (X86ScalarInsn){
+                .op = SC_DEC, .dst = R_ECX, .wide = code64,
+            };
+            loop->ops[i + 1] = (X86ScalarInsn){
+                .op = SC_JCC, .condition = X86_CONDITION_NE,
+                .value = (target_long)(int8_t)code[offset + 1],
+            };
+            flagless = true;
+            n = i + 2;
             offset = tb->size;
             break;
         }
@@ -3316,7 +3424,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             return false;
         }
         n = scalar_loop_call(loop, n, code, available, code64, &span);
-    } else if (n >= 2) {
+    } else if (!flagless && n >= 2) {
         const X86ScalarInsn *last = &loop->ops[n - 1];
         if (!(tb_cflags(tb) & CF_UC_COUNT) && !cpu->uc->active_hook_entries &&
             last->op == SC_JCC && last->condition == X86_CONDITION_NE &&
@@ -3349,7 +3457,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     }
     /* Each decoded operation costs one instruction. A balanced leaf
      * also executes the CALL and RET omitted from the operation array. */
-    loop->icount = n + (call ? 2 : 0);
+    loop->icount = n + (call ? 2 : 0) - flagless;
     loop->body = n - 2;
     loop->limit = NULL;
     loop->condition = branch->condition;
@@ -3417,6 +3525,8 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     loop->count_cl = false;
     loop->carry_kept = 0;
     loop->flag_sources = 0;
+    loop->flagless = flagless;
+    loop->flags_from = -1;
     loop->memory = call ? &loop->stack : NULL;
     loop->table_ops = 0;
     loop->table_access = 0;
@@ -3547,6 +3657,9 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     if ((tb_cflags(tb) & CF_UC_COUNT) && loop->select) {
         return false;
     }
+    if (flagless && !loop_flagless_flags(loop)) {
+        return false;
+    }
     /* A shift or rotate by CL writes the carry unless its count is zero.
      * In front of a DEC, which keeps the carry, each one behind the last
      * instruction that always writes it passes the saved carry on: the
@@ -3609,6 +3722,14 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     }
     if (counter->op == SC_SUB || loop->limit) {
         loop->carry = -1;
+    }
+    /* Behind a LOOP latch the carry is wanted where an INC or DEC, which
+     * keeps it, is the last to write the flags, and nowhere else. */
+    if (flagless && (loop->flags_from < 0 ||
+                     (loop->ops[loop->flags_from].op != SC_INC &&
+                      loop->ops[loop->flags_from].op != SC_DEC))) {
+        loop->carry = -1;
+        loop->access &= ~X86_LOOP_KEEP_CARRY;
     }
     return true;
 }

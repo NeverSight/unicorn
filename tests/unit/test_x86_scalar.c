@@ -3201,6 +3201,199 @@ static void test_loop_register_forms(void)
     }
 }
 
+/* Loops that end in the LOOP instruction. It writes no flag, so behind
+ * each trip the flags are those the body left: of its last instruction
+ * that writes any, with the carry in front of it where that instruction
+ * is an INC or DEC, or the ones the loop was entered with where the body
+ * writes none. A lowered loop has to leave them so wherever it is left,
+ * and what it cannot leave so it must not take: an ADD or SUB of two
+ * registers, a shift, a rotate, NEG, CMP or TEST as the last writer, or
+ * a register that is written again behind the instruction its flags are
+ * of. The flags of a trip are read when a budget ends the run on one of
+ * the next trip's instructions in front of the one that writes them
+ * anew, so every body runs with a budget that ends on each instruction
+ * of a trip, in an engine that can lower its loop and in one that a
+ * block hook keeps in translated code. The constants end in 0xf, where
+ * a constant that is off by one gives another auxiliary carry, and the
+ * wide forms run on values whose halves differ in sign and in being
+ * zero. */
+static void test_loop_instruction_latch(void)
+{
+    static const struct {
+        uint8_t bytes[6];
+        uint8_t size;
+    } forms[] = {
+        {{0xff, 0xc6}, 2},                         /* inc esi */
+        {{0xff, 0xce}, 2},                         /* dec esi */
+        {{0x83, 0xc6, 0x7f}, 3},                   /* add esi, 0x7f */
+        {{0x83, 0xc6, 0xff}, 3},                   /* add esi, -1 */
+        {{0x81, 0xc6, 0x0f, 0x00, 0x00, 0x40}, 6}, /* add esi, 0x4000000f */
+        {{0x83, 0xee, 0x7f}, 3},                   /* sub esi, 0x7f */
+        {{0x81, 0xee, 0xff, 0xff, 0xff, 0x7f}, 6}, /* sub esi, 0x7fffffff */
+        {{0x83, 0xe6, 0xf7}, 3},                   /* and esi, -9 */
+        {{0x83, 0xce, 0x11}, 3},                   /* or esi, 0x11 */
+        {{0x81, 0xf6, 0x55, 0xaa, 0x55, 0x80}, 6}, /* xor esi, 0x8055aa55 */
+        {{0x31, 0xd6}, 2},                         /* xor esi, edx */
+        {{0x21, 0xd6}, 2},                         /* and esi, edx */
+        {{0x09, 0xd6}, 2},                         /* or esi, edx */
+        {{0x8d, 0x76, 0x01}, 3},                   /* lea esi, [esi + 1] */
+        {{0x0f, 0xb7, 0xf2}, 3},                   /* movzx esi, dx */
+        {{0xf7, 0xd6}, 2},                         /* not esi */
+        /* the ones that keep the loop with the translator */
+        {{0x01, 0xd6}, 2},       /* add esi, edx */
+        {{0x29, 0xd6}, 2},       /* sub esi, edx */
+        {{0xc1, 0xe6, 0x03}, 3}, /* shl esi, 3 */
+        {{0xc1, 0xee, 0x05}, 3}, /* shr esi, 5 */
+        {{0xc1, 0xc6, 0x03}, 3}, /* rol esi, 3 */
+        {{0xd3, 0xe6}, 2},       /* shl esi, cl */
+        {{0xd3, 0xce}, 2},       /* ror esi, cl */
+        {{0xf7, 0xde}, 2},       /* neg esi */
+        {{0x39, 0xd6}, 2},       /* cmp esi, edx */
+        {{0x85, 0xd6}, 2},       /* test esi, edx */
+    };
+    enum { Forms = sizeof(forms) / sizeof(forms[0]), PerTrip = 5 };
+    static const uint8_t trip_counts[] = {7, 8, 9, 70};
+    /* every arithmetic flag, none of them, and the carry alone */
+    static const uint32_t flags_in[] = {0x8d7, 0x002, 0x003};
+    uint32_t seed = 40961;
+
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const bool wide = mode == 2;
+        uc_engine *engines[2];
+        uc_hook hook;
+        const int regs[] = {
+            mode ? UC_X86_REG_RAX : UC_X86_REG_EAX,
+            mode ? UC_X86_REG_RBX : UC_X86_REG_EBX,
+            mode ? UC_X86_REG_RDX : UC_X86_REG_EDX,
+            mode ? UC_X86_REG_RSI : UC_X86_REG_ESI,
+            mode ? UC_X86_REG_RDI : UC_X86_REG_EDI,
+            mode ? UC_X86_REG_RCX : UC_X86_REG_ECX,
+            mode ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+            UC_X86_REG_EFLAGS,
+        };
+
+        for (unsigned r = 0; r < 2; ++r) {
+            OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32,
+                       &engines[r]));
+            OK(uc_mem_map(engines[r], Code, Page, UC_PROT_ALL));
+        }
+        OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
+                       NULL, Data, Data));
+        for (unsigned run = 0; run < Forms * 7 * 9 * 3; ++run) {
+            const unsigned form = run % Forms;
+            /* An ADD of two registers in front of the form, which writes
+             * the carry an INC or DEC keeps; nothing that writes a flag
+             * around it, where the carry of the entry comes through; the
+             * ADD in front and a LEA behind that writes the form's
+             * register again; a LEA behind that reads the count; an
+             * XOR in front, whose flags a lowered loop could leave as
+             * well and must not leave in place of the form's; a rotate
+             * by CL in front, which writes the carry unless its count,
+             * the loop's own, is zero under its mask; or the form as
+             * the last instruction of the body. */
+            const unsigned order = run / Forms % 7;
+            const unsigned pass = run / Forms / 7 % 9;
+            const unsigned trips = pass < 4 ? trip_counts[pass] : 70;
+            /* A budget that ends behind a trip or on each of the next
+             * trip's instructions but the last. */
+            const size_t budget =
+                pass < 4 ? 0 : 1 + PerTrip * (pass & 1 ? 20 : 33) + (pass - 4);
+            uint8_t code[40];
+            unsigned n = 0, body;
+
+            code[n++] = 0x90; /* the loop starts a block of its own */
+            body = n;
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            code[n++] = 0x89; /* mov (r/e)dx, (r/e)ax */
+            code[n++] = 0xc2;
+            if (wide) {
+                code[n++] = 0x48;
+            }
+            if (order == 1) {
+                code[n++] = 0x8d; /* lea (r/e)ax, [(r/e)ax + (r/e)bx] */
+                code[n++] = 0x04;
+                code[n++] = 0x18;
+            } else if (order == 5) {
+                code[n++] = 0xd3; /* rol (r/e)ax, cl */
+                code[n++] = 0xc0;
+            } else {
+                /* add (r/e)ax, (r/e)bx, or xor */
+                code[n++] = order == 4 ? 0x31 : 0x01;
+                code[n++] = 0xd8;
+            }
+            for (unsigned part = 0; part < 2; ++part) {
+                if (wide) {
+                    code[n++] = 0x48;
+                }
+                if ((part == 0) != (order == 6)) {
+                    memcpy(code + n, forms[form].bytes, forms[form].size);
+                    n += forms[form].size;
+                    continue;
+                }
+                code[n++] = 0x8d;
+                if (order == 2) {
+                    code[n++] = 0x34; /* lea (r/e)si, [(r/e)si + (r/e)dx] */
+                    code[n++] = 0x16;
+                } else if (order == 3) {
+                    code[n++] = 0x3c; /* lea (r/e)di, [(r/e)di + (r/e)cx] */
+                    code[n++] = 0x0f;
+                } else {
+                    code[n++] = 0x3c; /* lea (r/e)di, [(r/e)di + (r/e)dx] */
+                    code[n++] = 0x17;
+                }
+            }
+            code[n] = 0xe2; /* loop body */
+            code[n + 1] = (uint8_t)(body - (n + 2));
+            n += 2;
+
+            /* The form's register: random, or with halves that differ in
+             * sign and in being zero. */
+            static const uint64_t corners[] = {
+                UINT64_C(0x0000000100000000), UINT64_C(0x8000000000000001),
+                UINT64_C(0x00000000ffffffff), UINT64_C(0xffffffff00000000),
+                UINT64_C(0x7fffffff80000000), UINT64_C(0x0000000080000000),
+            };
+            const uint64_t values[] = {
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                run % 4 == 3 ? corners[run / 4 % 6]
+                             : ((uint64_t)next_value(&seed) << 32) |
+                                   next_value(&seed),
+                ((uint64_t)next_value(&seed) << 32) | next_value(&seed),
+                trips,
+            };
+            for (unsigned r = 0; r < 2; ++r) {
+                uc_engine *uc = engines[r];
+                OK(uc_mem_write(uc, Code, code, n));
+                for (unsigned k = 0; k < 6; ++k) {
+                    uint32_t lo = values[k];
+                    if (mode) {
+                        OK(uc_reg_write(uc, regs[k], &values[k]));
+                    } else {
+                        OK(uc_reg_write(uc, regs[k], &lo));
+                    }
+                }
+                OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags_in[run % 3]));
+                OK(uc_emu_start(uc, Code, Code + n, 0, budget));
+            }
+            for (unsigned k = 0; k < sizeof(regs) / sizeof(regs[0]); ++k) {
+                const bool full = mode && regs[k] != UC_X86_REG_EFLAGS;
+                const uint64_t lowered = read_reg(engines[0], regs[k], full);
+                const uint64_t translated = read_reg(engines[1], regs[k], full);
+                TEST_CHECK(lowered == translated);
+                TEST_MSG("mode=%u form=%u order=%u pass=%u reg=%u: %" PRIx64
+                         " and %" PRIx64,
+                         mode, form, order, pass, k, lowered, translated);
+            }
+        }
+        OK(uc_close(engines[0]));
+        OK(uc_close(engines[1]));
+    }
+}
+
 /* CMOVcc and SETcc in a loop body read the host's flags where the loop is
  * lowered. The instruction that sets them can be a CMP, a TEST, a NEG, or
  * an ADD or SUB of two registers, and between the two can lie instructions
@@ -3383,7 +3576,8 @@ static void test_loop_flag_readers(void)
  * code. */
 static void test_loop_byte_forms(void)
 {
-    enum { Buffer = Data + 64, Bytes = 96, Shapes = 35, Left = 30 };
+    enum { Buffer = Data + 64, Bytes = 96, Shapes = 35, Left = 30,
+           Latches = 7 };
     /* places in the table of registers below */
     enum { Counter = 2, Base = 4, Written = 8, Pc = 8 };
     /* group 1 by its opcode extension: ADD, OR, AND, SUB, XOR */
@@ -3425,22 +3619,30 @@ static void test_loop_byte_forms(void)
         }
         OK(uc_hook_add(engines[1], &hook, UC_HOOK_BLOCK, unreachable_block,
                        NULL, Data, Data));
-        for (unsigned run = 0; run < Shapes * 20 * 3 * 7; ++run) {
+        for (unsigned run = 0; run < Shapes * 20 * Latches * 7; ++run) {
             const unsigned shape = run % Shapes;
             const unsigned group = arithmetic[run / Shapes % 5];
             const uint8_t *const one = unary[run / Shapes % 4];
             const unsigned shift = shifts[run / Shapes % 5];
-            /* an index and its bound; a moving base with SUB; with DEC */
-            const unsigned latch = run / Shapes / 20 % 3;
-            const unsigned pass = run / Shapes / 60;
+            /* An index and its bound; a moving base with SUB; with DEC.
+             * Then the LOOP instruction, which writes no flag, so that the
+             * flags behind a trip are the body's: behind a base moved by
+             * INC, behind nothing but the shape with ECX as the index,
+             * behind a base moved by ADD, and behind an XOR of a register
+             * with the base moved by LEA. */
+            const unsigned latch = run / Shapes / 20 % Latches;
+            const unsigned pass = run / Shapes / 20 / Latches;
             const unsigned trips = pass < 4 ? trip_counts[pass] : 60;
-            /* In the last pass the buffer has Left bytes before memory
-             * that is not mapped, and the loop wants more. */
-            const bool off_end = pass == 6;
-            const uint64_t buffer = off_end ? Data + Page - Left : Buffer;
-            const uint64_t region = off_end ? Data + Page - Bytes : Buffer - 16;
             /* [esi + ecx] where ECX is the index, [esi] where ESI moves */
-            const bool indexed = latch == 0;
+            const bool indexed = latch == 0 || latch == 4;
+            /* In the last pass the buffer has Left bytes before memory
+             * that is not mapped, and the loop wants more: behind it, or
+             * in front of it where the index counts down. */
+            const bool off_end = pass == 6;
+            const uint64_t buffer = !off_end ? Buffer :
+                                    latch == 4 ? Data - Left : Data + Page - Left;
+            const uint64_t region = !off_end ? Buffer - 16 :
+                                    latch == 4 ? Data : Data + Page - Bytes;
             const uint8_t constant = next_value(&seed) >> 16;
             const uint8_t count = 1 + constant % 7;
             uint8_t code[48], data[2][Bytes];
@@ -3760,7 +3962,7 @@ static void test_loop_byte_forms(void)
                 code[n++] = 0xf9;
                 code[n++] = trips;
                 per_trip += 3;
-            } else {
+            } else if (latch < 3) {
                 code[n++] = 0xff; /* inc esi */
                 code[n++] = 0xc6;
                 if (latch == 1) {
@@ -3772,8 +3974,27 @@ static void test_loop_byte_forms(void)
                     code[n++] = 0xc9;
                 }
                 per_trip += 3;
+            } else if (latch == 3) {
+                code[n++] = 0xff; /* inc esi */
+                code[n++] = 0xc6;
+                per_trip += 2;
+            } else if (latch == 4) {
+                per_trip += 1;
+            } else if (latch == 5) {
+                code[n++] = 0x83; /* add esi, 1 */
+                code[n++] = 0xc6;
+                code[n++] = 1;
+                per_trip += 2;
+            } else {
+                code[n++] = 0x8d; /* lea esi, [esi + 1]; xor ebx, 0x55 */
+                code[n++] = 0x76;
+                code[n++] = 1;
+                code[n++] = 0x83;
+                code[n++] = 0xf3;
+                code[n++] = 0x55;
+                per_trip += 3;
             }
-            code[n] = 0x75; /* jne body */
+            code[n] = latch < 3 ? 0x75 : 0xe2; /* jne body, or loop body */
             code[n + 1] = (uint8_t)(body - (n + 2));
             n += 2;
 
@@ -5662,6 +5883,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"loops32", test_loops32},
              {"loops64", test_loops64},
              {"loop_register_forms", test_loop_register_forms},
+             {"loop_instruction_latch", test_loop_instruction_latch},
              {"loop_flag_readers", test_loop_flag_readers},
              {"loop_byte_forms", test_loop_byte_forms},
              {"loop_code_page", test_loop_code_page},
