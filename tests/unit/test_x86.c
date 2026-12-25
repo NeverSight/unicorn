@@ -14861,6 +14861,50 @@ static void test_x86_bit_test_keeps_flags(void)
     }
 }
 
+/* CMC, CLC and STC change CF and nothing else, whatever instruction left
+ * the other flags and however late those are worked out. */
+static void test_x86_carry_instructions_keep_flags(void)
+{
+    static const struct {
+        const char *code;
+        size_t size;
+        uint32_t flags; /* OF, SF, ZF, AF, PF and CF */
+        uint32_t eax;
+    } cases[] = {
+        /* cs: mov eax, 0x7fffffff; add eax, 1; stc: OF, SF, AF, PF, CF */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\xf9", 10, 0x895, 0x80000000},
+        /* ... clc */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\xf8", 10, 0x894, 0x80000000},
+        /* ... cmc: the addition left no carry */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\xf5", 10, 0x895, 0x80000000},
+        /* cs: xor eax, eax; sub eax, 1; cmc: the borrow goes */
+        {"\x2e\x31\xc0\x83\xe8\x01\xf5", 7, 0x094, 0xffffffff},
+        /* cs: mov eax, 0x7fffffff; add eax, 1; stc; cmc; stc; adc eax, 0 */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\xf9\xf5\xf9\x83\xd0\x00", 15,
+         0x080, 0x80000001},
+        /* cs: mov eax, 0x7fffffff; add eax, 1; bt eax, 31; cmc; inc eax:
+         * the increment keeps the carry it finds, which is clear */
+        {"\x2e\xb8\xff\xff\xff\x7f\x83\xc0\x01\x0f\xba\xe0\x1f\xf5\x40", 15,
+         0x080, 0x80000001},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t eflags = 0, eax = 0;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0x1000, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, 0x1000, cases[i].code, cases[i].size));
+        OK(uc_emu_start(uc, 0x1000, 0x1000 + cases[i].size, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+        TEST_CHECK((eflags & 0x8d5) == cases[i].flags && eax == cases[i].eax);
+        TEST_MSG("case %d: flags %03x eax %x, expected %03x %x", (int)i,
+                 eflags & 0x8d5, eax, cases[i].flags, cases[i].eax);
+        OK(uc_close(uc));
+    }
+}
+
 /* What makes an MMX or SSE instruction undefined comes before CR0.TS: with
  * CR0.EM set, with SSE not enabled in CR4, and for 3DNow!, which this
  * processor does not have, the instruction is #UD when TS is set too. The
@@ -23021,6 +23065,8 @@ TEST_LIST = {
      test_x86_x87_stack_fault_before_operand},
     {"test_x86_jump_cache_first_use", test_x86_jump_cache_first_use},
     {"test_x86_bit_test_keeps_flags", test_x86_bit_test_keeps_flags},
+    {"test_x86_carry_instructions_keep_flags",
+     test_x86_carry_instructions_keep_flags},
     {"test_x86_undefined_before_task_switched",
      test_x86_undefined_before_task_switched},
     {"test_x86_context_tiles", test_x86_context_tiles},

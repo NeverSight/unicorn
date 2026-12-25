@@ -1357,6 +1357,17 @@ static void gen_compute_eflags(DisasContext *s)
  * set: its operands stay where they are and the new carry goes to CC_SRC2,
  * which the operations this is done for do not use.
  */
+/* Whether an operation's lazy state can take a carry of its own: one of
+ * CC_OP_MULB to CC_OP_SARQ that leaves CC_SRC2 free. */
+static inline bool cc_op_takes_carry(CCOp op)
+{
+    if (op < CC_OP_MULB || op > CC_OP_SARQ) {
+        return false;
+    }
+    return !(op >= CC_OP_ADCB && op <= CC_OP_ADCQ) &&
+           !(op >= CC_OP_SBBB && op <= CC_OP_SBBQ);
+}
+
 static void gen_set_carry_keep_flags(DisasContext *s, TCGv carry)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -1364,57 +1375,14 @@ static void gen_set_carry_keep_flags(DisasContext *s, TCGv carry)
     if (s->cc_op & CC_OP_CARRY) {
         /* a second one */
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, carry);
-        return;
-    }
-    switch (s->cc_op) {
-    case CC_OP_MULB:
-    case CC_OP_MULW:
-    case CC_OP_MULL:
-    case CC_OP_MULQ:
-
-    case CC_OP_ADDB:
-    case CC_OP_ADDW:
-    case CC_OP_ADDL:
-    case CC_OP_ADDQ:
-
-    case CC_OP_SUBB:
-    case CC_OP_SUBW:
-    case CC_OP_SUBL:
-    case CC_OP_SUBQ:
-
-    case CC_OP_LOGICB:
-    case CC_OP_LOGICW:
-    case CC_OP_LOGICL:
-    case CC_OP_LOGICQ:
-
-    case CC_OP_INCB:
-    case CC_OP_INCW:
-    case CC_OP_INCL:
-    case CC_OP_INCQ:
-
-    case CC_OP_DECB:
-    case CC_OP_DECW:
-    case CC_OP_DECL:
-    case CC_OP_DECQ:
-
-    case CC_OP_SHLB:
-    case CC_OP_SHLW:
-    case CC_OP_SHLL:
-    case CC_OP_SHLQ:
-
-    case CC_OP_SARB:
-    case CC_OP_SARW:
-    case CC_OP_SARL:
-    case CC_OP_SARQ:
+    } else if (cc_op_takes_carry(s->cc_op)) {
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, carry);
         set_cc_op(s, s->cc_op | CC_OP_CARRY);
-        break;
-    default:
+    } else {
         /* Otherwise, generate EFLAGS and replace the C bit.  */
         gen_compute_eflags(s);
         tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src,
                            carry, ctz32(CC_C), 1);
-        break;
     }
 }
 
@@ -21894,23 +21862,32 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                            tcg_ctx->cpu_regs[X86ImplicitAHRegister], s->T0,
                            X86ImplicitAHOffset, X86ImplicitAHWidth);
         break;
+    /* CMC, CLC and STC change the carry alone: the flags of the instruction
+     * in front stay to be worked out when they are asked for. */
     case 0xf5: /* cmc */
         if (s->prefix & PREFIX_LOCK)
             goto illegal_op;
-        gen_compute_eflags(s);
-        tcg_gen_xori_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src, CC_C);
+        if ((s->cc_op & CC_OP_CARRY) || cc_op_takes_carry(s->cc_op)) {
+            gen_compute_eflags_c(s, s->tmp4);
+            tcg_gen_xori_tl(tcg_ctx, s->tmp4, s->tmp4, 1);
+            gen_set_carry_keep_flags(s, s->tmp4);
+        } else {
+            gen_compute_eflags(s);
+            tcg_gen_xori_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src,
+                            CC_C);
+        }
         break;
     case 0xf8: /* clc */
         if (s->prefix & PREFIX_LOCK)
             goto illegal_op;
-        gen_compute_eflags(s);
-        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src, ~CC_C);
+        tcg_gen_movi_tl(tcg_ctx, s->tmp4, 0);
+        gen_set_carry_keep_flags(s, s->tmp4);
         break;
     case 0xf9: /* stc */
         if (s->prefix & PREFIX_LOCK)
             goto illegal_op;
-        gen_compute_eflags(s);
-        tcg_gen_ori_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src, CC_C);
+        tcg_gen_movi_tl(tcg_ctx, s->tmp4, 1);
+        gen_set_carry_keep_flags(s, s->tmp4);
         break;
     case 0xfc: /* cld */
         tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, 1);
