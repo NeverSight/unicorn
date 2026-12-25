@@ -9,7 +9,8 @@
    levels and the task register in protected mode; CR0.ET in real mode; far
    transfers, returns, SYSRET, SYSEXIT, segment bases, CR8, PUSHF and system
    descriptors in long mode; the lookup of an exit address between runs; the
-   segments a new engine starts with; the flags behind LOOPZ and LOOPNZ. */
+   segments a new engine starts with; the flags behind LOOPZ and LOOPNZ,
+   and the loop instructions against a model. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -15257,6 +15258,184 @@ static void test_x86_loopcc_keeps_flags(void)
     }
 }
 
+typedef struct {
+    uint64_t blocks, instructions;
+    uint64_t stop_at; /* a block count to stop the run at, or 0 */
+} test_x86_loop_counts;
+
+static void test_x86_loop_block(uc_engine *uc, uint64_t address, uint32_t size,
+                                void *user)
+{
+    test_x86_loop_counts *counts = user;
+
+    if (++counts->blocks == counts->stop_at) {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+static void test_x86_loop_code(uc_engine *uc, uint64_t address, uint32_t size,
+                               void *user)
+{
+    ((test_x86_loop_counts *)user)->instructions++;
+}
+
+/* LOOP, LOOPZ and LOOPNZ at the end of a loop body, and JECXZ over one,
+ * with each of the two ways out of each linked to its block. The results
+ * are those of a model in C: after a run to the end, after a budget of
+ * instructions that ends in any place, and with a block hook and a code
+ * hook, neither of which may miss a block or an instruction. A loop that
+ * would go on for 2^64 trips still ends when a hook stops the run and
+ * when its time is up. */
+static void test_x86_loop_family_linked(void)
+{
+    static const struct {
+        uc_mode mode;
+        unsigned bits;
+    } modes[] = {{UC_MODE_16, 16}, {UC_MODE_32, 32}, {UC_MODE_64, 64}};
+    /* inc eax; test eax, edi; loopnz, loopz or loop to the inc; inc ebx */
+    uint8_t code[] = {0xff, 0xc0, 0x85, 0xf8, 0xe0, 0xfa, 0xff, 0xc3};
+    /* jecxz over the inc; inc eax; inc ebx */
+    static const uint8_t jecxz[] = {0xe3, 0x02, 0xff, 0xc0, 0xff, 0xc3};
+    /* loop to itself */
+    static const uint8_t forever[] = {0xe2, 0xfe};
+
+    for (unsigned c = 0; c < 3 * 3 * 4; c++) {
+        const unsigned mode = c % 3, opcode = c / 3 % 3, set = c / 9;
+        const unsigned bits = modes[mode].bits;
+        /* the bits of the operands, which are never 64 here */
+        const uint32_t mask = bits == 16 ? 0xffff : 0xffffffffu;
+        /* a count that runs out, and bits of EAX that end the loop first */
+        static const uint32_t counts[] = {9, 40, 1, 300};
+        static const uint32_t tested[] = {0x100, 4, 1, 0x40};
+        const uint32_t count = counts[set], edi = tested[set];
+        uint32_t eax = 0, ecx = count, trips = 0;
+        bool zero, taken;
+
+        code[4] = 0xe0 + opcode;
+        do {
+            eax = (eax + 1) & mask;
+            zero = !(eax & edi & mask);
+            ecx--;
+            trips++;
+            taken = ecx && (opcode == 2 || (opcode == 1 ? zero : !zero));
+        } while (taken);
+        /* a run to the end, then the same with hooks, then budgets */
+        for (unsigned run = 0; run < 2 + 3 * trips + 1; run++) {
+            const uint64_t budget = run < 2 ? 0 : run - 1;
+            uint64_t rax = 0, rbx = 0, rcx = count, rdi = edi, pc = 0;
+            uint64_t steps = 0, expect_ax = 0, expect_cx = count;
+            uint64_t expect_bx = 0, expect_pc = code_start;
+            test_x86_loop_counts seen = {0, 0, 0};
+            uc_hook block, each;
+            uc_engine *uc;
+
+            /* the model, an instruction at a time */
+            while ((!budget || steps < budget) &&
+                   expect_pc != code_start + sizeof(code)) {
+                switch (expect_pc - code_start) {
+                case 0:
+                    expect_ax = (expect_ax + 1) & mask;
+                    expect_pc += 2;
+                    break;
+                case 2:
+                    expect_pc += 2;
+                    break;
+                case 4:
+                    zero = !(expect_ax & edi & mask);
+                    expect_cx--;
+                    taken = expect_cx &&
+                            (opcode == 2 || (opcode == 1 ? zero : !zero));
+                    expect_pc = taken ? code_start : expect_pc + 2;
+                    break;
+                default:
+                    expect_bx++;
+                    expect_pc += 2;
+                    break;
+                }
+                steps++;
+            }
+            uc_common_setup(&uc, UC_ARCH_X86, modes[mode].mode,
+                            (const char *)code, sizeof(code));
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &rax));
+            OK(uc_reg_write(uc, UC_X86_REG_EBX, &rbx));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &rcx));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &rdi));
+            if (run == 1) {
+                OK(uc_hook_add(uc, &block, UC_HOOK_BLOCK, test_x86_loop_block,
+                               &seen, 1, 0));
+                OK(uc_hook_add(uc, &each, UC_HOOK_CODE, test_x86_loop_code,
+                               &seen, 1, 0));
+            }
+            OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0,
+                            budget));
+            OK(uc_reg_read(uc, UC_X86_REG_EAX, &rax));
+            OK(uc_reg_read(uc, UC_X86_REG_EBX, &rbx));
+            OK(uc_reg_read(uc, UC_X86_REG_ECX, &rcx));
+            OK(uc_reg_read(uc, bits == 64 ? UC_X86_REG_RIP : UC_X86_REG_EIP,
+                           &pc));
+            TEST_CHECK((uint32_t)rax == (uint32_t)expect_ax &&
+                       (uint32_t)rbx == (uint32_t)expect_bx &&
+                       (uint32_t)rcx == ((uint32_t)expect_cx & mask) &&
+                       pc == expect_pc);
+            TEST_MSG("%u-bit code, opcode e%u, count %u, budget %u: eax %x "
+                     "for %x, ebx %x, ecx %x for %x, pc %x for %x",
+                     bits, opcode, count, (unsigned)budget, (unsigned)rax,
+                     (unsigned)expect_ax, (unsigned)rbx, (unsigned)rcx,
+                     (unsigned)expect_cx, (unsigned)pc, (unsigned)expect_pc);
+            if (run == 1) {
+                /* a block for each trip and one for what follows */
+                TEST_CHECK(seen.blocks == trips + 1 &&
+                           seen.instructions == 3 * (uint64_t)trips + 1);
+                TEST_MSG("%u trips: %u blocks, %u instructions", trips,
+                         (unsigned)seen.blocks, (unsigned)seen.instructions);
+            }
+            OK(uc_close(uc));
+        }
+    }
+    for (unsigned c = 0; c < 3 * 2; c++) {
+        const unsigned mode = c % 3;
+        uint64_t rax = 0, rbx = 0, rcx = c / 3;
+        uc_engine *uc;
+
+        uc_common_setup(&uc, UC_ARCH_X86, modes[mode].mode,
+                        (const char *)jecxz, sizeof(jecxz));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &rax));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &rbx));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &rcx));
+        OK(uc_emu_start(uc, code_start, code_start + sizeof(jecxz), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &rax));
+        OK(uc_reg_read(uc, UC_X86_REG_EBX, &rbx));
+        TEST_CHECK((uint32_t)rax == c / 3 && (uint32_t)rbx == 1);
+        OK(uc_close(uc));
+    }
+    for (unsigned c = 0; c < 2; c++) {
+        /* 64-bit code with a count of zero: 2^64 trips */
+        uint64_t rcx = 0;
+        test_x86_loop_counts seen = {0, 0, 5000};
+        uc_hook block;
+        uc_engine *uc;
+
+        uc_common_setup(&uc, UC_ARCH_X86, UC_MODE_64, (const char *)forever,
+                        sizeof(forever));
+        OK(uc_reg_write(uc, UC_X86_REG_RCX, &rcx));
+        if (c) {
+            /* a twentieth of a second */
+            OK(uc_emu_start(uc, code_start, code_start + sizeof(forever),
+                            50000, 0));
+        } else {
+            OK(uc_hook_add(uc, &block, UC_HOOK_BLOCK, test_x86_loop_block,
+                           &seen, 1, 0));
+            OK(uc_emu_start(uc, code_start, code_start + sizeof(forever), 0,
+                            0));
+        }
+        OK(uc_reg_read(uc, UC_X86_REG_RCX, &rcx));
+        TEST_CHECK(c ? rcx != 0 : rcx == 0 - (uint64_t)(seen.stop_at - 1));
+        TEST_MSG("%s: rcx %" PRIx64 " after %" PRIu64 " blocks",
+                 c ? "timeout" : "stopped by a hook", rcx, seen.blocks);
+        OK(uc_close(uc));
+    }
+}
+
 /* What makes an MMX or SSE instruction undefined comes before CR0.TS: with
  * CR0.EM set, with SSE not enabled in CR4, and for 3DNow!, which this
  * processor does not have, the instruction is #UD when TS is set too. The
@@ -23425,6 +23604,7 @@ TEST_LIST = {
      test_x86_fstp_m80_stores_all_or_nothing},
     {"test_x86_single_step_after_fldcw", test_x86_single_step_after_fldcw},
     {"test_x86_loopcc_keeps_flags", test_x86_loopcc_keeps_flags},
+    {"test_x86_loop_family_linked", test_x86_loop_family_linked},
     {"test_x86_undefined_before_task_switched",
      test_x86_undefined_before_task_switched},
     {"test_x86_context_tiles", test_x86_context_tiles},

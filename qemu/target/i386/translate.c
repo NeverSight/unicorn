@@ -17,7 +17,8 @@
  * access is checked against the limit and type of its segment. A single
  * step traps after an instruction that changes the x87 exception masks.
  * LOOPZ and LOOPNZ keep the flags when the count runs out. LOOP, LOOPZ,
- * LOOPNZ and JECXZ check a target past 64 KiB against the CS limit.
+ * LOOPNZ and JECXZ check a target past 64 KiB against the CS limit, and
+ * link both of their ways out.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -22386,13 +22387,22 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
 
             gen_set_label(tcg_ctx, l3);
-            gen_jmp_im(s, next_eip);
-            tcg_gen_br(tcg_ctx, l2);
+            if (s->jmp_opt) {
+                /* Both ways out are known addresses, as those of a Jcc
+                 * are: each is linked to its block. */
+                set_cc_op(s, CC_OP_DYNAMIC);
+                gen_goto_tb(s, 0, next_eip);
+                gen_set_label(tcg_ctx, l1);
+                gen_goto_tb(s, 1, tval);
+            } else {
+                gen_jmp_im(s, next_eip);
+                tcg_gen_br(tcg_ctx, l2);
 
-            gen_set_label(tcg_ctx, l1);
-            gen_jmp_im(s, tval);
-            gen_set_label(tcg_ctx, l2);
-            gen_eob(s);
+                gen_set_label(tcg_ctx, l1);
+                gen_jmp_im(s, tval);
+                gen_set_label(tcg_ctx, l2);
+                gen_eob(s);
+            }
         }
         break;
     case 0x130: /* wrmsr */
