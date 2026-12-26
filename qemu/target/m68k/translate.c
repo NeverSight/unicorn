@@ -3924,42 +3924,41 @@ DISAS_INSN(shift_reg)
 DISAS_INSN(shift_mem)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    int logical = insn & 8;
+    int logical = insn & 0x200; /* bit 3 belongs to the operand here */
     int left = insn & 0x100;
     TCGv src;
     TCGv addr;
+    TCGv n = tcg_temp_new(tcg_ctx);
+    TCGv v = tcg_const_i32(tcg_ctx, 0);
 
     SRC_EA(env, src, OS_WORD, !logical, &addr);
-    tcg_gen_movi_i32(tcg_ctx, QREG_CC_V, 0);
     if (left) {
-        tcg_gen_shri_i32(tcg_ctx, QREG_CC_C, src, 15);
-        tcg_gen_shli_i32(tcg_ctx, QREG_CC_N, src, 1);
-
-        /*
-         * Note that ColdFire always clears V,
-         * while M68000 sets if the most significant bit is changed at
-         * any time during the shift operation
-         */
-        if (!logical && m68k_feature(s->env, M68K_FEATURE_M68000)) {
-            src = gen_extend(s, src, OS_WORD, 1);
-            tcg_gen_xor_i32(tcg_ctx, QREG_CC_V, QREG_CC_N, src);
-        }
+        tcg_gen_shli_i32(tcg_ctx, n, src, 1);
+    } else if (logical) {
+        tcg_gen_shri_i32(tcg_ctx, n, src, 1);
     } else {
-        tcg_gen_mov_i32(tcg_ctx, QREG_CC_C, src);
-        if (logical) {
-            tcg_gen_shri_i32(tcg_ctx, QREG_CC_N, src, 1);
-        } else {
-            tcg_gen_sari_i32(tcg_ctx, QREG_CC_N, src, 1);
-        }
+        tcg_gen_sari_i32(tcg_ctx, n, src, 1);
     }
+    gen_ext(tcg_ctx, n, n, OS_WORD, 1);
 
-    gen_ext(tcg_ctx, QREG_CC_N, QREG_CC_N, OS_WORD, 1);
-    tcg_gen_andi_i32(tcg_ctx, QREG_CC_C, QREG_CC_C, 1);
-    tcg_gen_mov_i32(tcg_ctx, QREG_CC_Z, QREG_CC_N);
+    /*
+     * Note that ColdFire always clears V,
+     * while M68000 sets if the most significant bit is changed at
+     * any time during the shift operation
+     */
+    if (left && !logical && m68k_feature(s->env, M68K_FEATURE_M68000)) {
+        tcg_gen_xor_i32(tcg_ctx, v, n, src);
+    }
+    DEST_EA(env, insn, OS_WORD, n, &addr);
+
+    tcg_gen_extract_i32(tcg_ctx, QREG_CC_C, src, left ? 15 : 0, 1);
     tcg_gen_mov_i32(tcg_ctx, QREG_CC_X, QREG_CC_C);
-
-    DEST_EA(env, insn, OS_WORD, QREG_CC_N, &addr);
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_N, n);
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_Z, n);
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_V, v);
     set_cc_op(s, CC_OP_FLAGS);
+    tcg_temp_free(tcg_ctx, n);
+    tcg_temp_free(tcg_ctx, v);
 }
 
 static void rotate(TCGContext *tcg_ctx, TCGv reg, TCGv shift, int left, int size)
