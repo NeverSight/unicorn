@@ -129,7 +129,11 @@ static inline void cpu_publish_run(CPUState *cpu)
     neg->x86_fast_guard = uc->nested_level != 1 || uc->use_exits ||
                           uc->active_hook_entries;
 #endif
-    neg->icount_decr.u16.low = uc->use_exits;
+    /* Blocks read it together with the half that asks for an exit, and a
+     * load of both waits for a store to one of them. */
+    if (neg->icount_decr.u16.low != uc->use_exits) {
+        neg->icount_decr.u16.low = uc->use_exits;
+    }
     if (uc->nested_level) {
         neg->run_exit = uc->exits[uc->nested_level - 1];
     }

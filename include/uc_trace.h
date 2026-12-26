@@ -3,7 +3,8 @@
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-19: shared trace dispatch. */
 /* Modified by NeverD contributors, 2026-12-25: every hook is told of code
- * that runs before a stop. */
+ * that runs before a stop.
+ * Modified by NeverD contributors, 2026-12-26: fewer tests around a hook. */
 #ifndef UNICORN_UC_TRACE_H
 #define UNICORN_UC_TRACE_H
 
@@ -26,6 +27,23 @@ uc_trace_leaves(uc_engine *uc, uintptr_t retaddr, enum uc_fetched what)
     return false;
 }
 
+/* An invalid instruction can notify only the synthetic counter, which is
+ * always registered ahead of user observers. */
+static QEMU_NOINLINE QEMU_UNUSED_FUNC void uc_count_invalid(uc_engine *uc,
+                                                            uint64_t address)
+{
+    struct list_item *item = uc->hook[UC_HOOK_CODE_IDX].head;
+    struct hook *hook;
+
+    while (item && (hook = item->data) && hook->to_delete) {
+        item = item->next;
+    }
+    if (item) {
+        JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(uc, address, 0,
+                                                              hook->user_data));
+    }
+}
+
 /* Specialize ordinary block and instruction events where the hook index
  * is known. Callbacks can append or delete observers while walking the
  * list, so do not snapshot its tail or cache the next item. RETADDR says
@@ -44,8 +62,15 @@ uc_dispatch_trace(uc_engine *uc, uc_hook_idx index, uint64_t address,
 
     /* The run leaves in front of what it does not report here, and reports
      * it when it is taken up there. */
-    if (unlikely(uc_requests(uc) & UC_REQUEST_STOP_OR_FETCH) && !stop_waits &&
+    if (unlikely(uc_stop_or_fetch(uc)) && !stop_waits &&
         uc_trace_leaves(uc, retaddr, what)) {
+        return;
+    }
+
+    if (unlikely(!size)) {
+        if (index == UC_HOOK_CODE_IDX && uc->count_hook) {
+            uc_count_invalid(uc, address);
+        }
         return;
     }
 
@@ -55,22 +80,12 @@ uc_dispatch_trace(uc_engine *uc, uc_hook_idx index, uint64_t address,
             continue;
         }
 
-        /* An invalid instruction can notify only the synthetic counter,
-         * which is always registered ahead of user observers. */
-        if (!size) {
-            if (index == UC_HOOK_CODE_IDX && uc->count_hook) {
-                JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
-                    uc, address, size, hook->user_data));
-            }
-            return;
-        }
-
         if (HOOK_BOUND_CHECK(hook, address)) {
             JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
                 uc, address, size, hook->user_data));
         }
-        if (unlikely(uc_requests(uc) & UC_REQUEST_STOP_OR_FETCH) &&
-            !stop_waits && uc_trace_leaves(uc, retaddr, what)) {
+        if (unlikely(uc_stop_or_fetch(uc)) && !stop_waits &&
+            uc_trace_leaves(uc, retaddr, what)) {
             break;
         }
     }

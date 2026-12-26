@@ -11,7 +11,7 @@
    the count of RAM blocks that share host storage; the state of the code
    around a callback that starts a run.
    Modified by NeverD contributors, 2026-12-26: whether a counted run has
-   executed its last instruction. */
+   executed its last instruction; the range of a hook in one comparison. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -233,6 +233,9 @@ struct hook {
                     // destruction of the hook is delayed.
     uint64_t begin, end; // only trigger if PC or memory access is in this
                          // address (depends on hook type)
+    /* The same for HOOK_BOUND_CHECK: the first address and the distance to
+     * the last. A hook for every address, begin > end, has 0 and ~0. */
+    uint64_t first, span;
     void *callback;      // a uc_cb_* type
     void *user_data;
 };
@@ -313,9 +316,7 @@ typedef enum uc_hook_idx {
 
 // if statement to check hook bounds
 #define HOOK_BOUND_CHECK(hh, addr)                                             \
-    ((((addr) >= (hh)->begin && (addr) <= (hh)->end) ||                        \
-      (hh)->begin > (hh)->end) &&                                              \
-     !((hh)->to_delete))
+    ((uint64_t)(addr) - (hh)->first <= (hh)->span && !((hh)->to_delete))
 
 #define HOOK_EXISTS(uc, idx) ((uc)->hook[idx##_IDX].head != NULL)
 #define HOOK_EXISTS_BOUNDED(uc, idx, addr)                                     \
@@ -505,6 +506,9 @@ struct uc_struct {
                       // default)
     bool scalar_entry; // One prefix attempt per eligible top-level x86 run.
     bool init_done;       // Whether the initialization is done.
+    /* 32-bit or 64-bit x86 code: its blocks charge a counted run on their
+     * own, and a short run may need no block at all. */
+    bool block_budget;
 
     sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
 
@@ -760,11 +764,6 @@ static inline const struct uc_outer_code *uc_outer_insn(const uc_engine *uc)
 void uc_resume_outer(uc_engine *uc);
 
 /* What callbacks have asked of the run, with one load. */
-#ifdef HOST_WORDS_BIGENDIAN
-#define UC_REQUEST_STOP_OR_FETCH 0xff00ff00u
-#else
-#define UC_REQUEST_STOP_OR_FETCH 0x00ff00ffu
-#endif
 static inline uint32_t uc_requests(const uc_engine *uc)
 {
     uint32_t requests;
@@ -773,6 +772,14 @@ static inline uint32_t uc_requests(const uc_engine *uc)
            (const char *)uc + offsetof(struct uc_struct, stop_request),
            sizeof(requests));
     return requests;
+}
+
+/* The same for the two that count between the hooks of an instruction. A
+ * callback has often just asked for the stop, and a load of more than that
+ * byte would wait until it is in the cache. */
+static inline bool uc_stop_or_fetch(const uc_engine *uc)
+{
+    return uc->stop_request | uc->fetch_request;
 }
 
 /* Whether the instruction is to be fetched again before the run goes on. It

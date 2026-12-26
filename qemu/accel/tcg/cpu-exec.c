@@ -27,7 +27,7 @@
  *  the PC behind the system calls of every target.
  *  Modified by NeverD contributors, 2026-12-26: a run ends before the next
  *  block is looked up; m68k RTE is no longer finished here; the exit flag
- *  and a stop from another thread.
+ *  and a stop from another thread; blocks are made out of line.
  */
 
 #include "qemu/osdep.h"
@@ -271,6 +271,54 @@ static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
     return;
 }
 
+/* No block begins at PC yet. Out of line: the records that the hooks of a new
+ * edge are given would cost every run a larger frame, and the check of it. */
+static QEMU_NOINLINE TranslationBlock *tb_make(CPUState *cpu, target_ulong pc,
+                                               target_ulong cs_base,
+                                               uint32_t flags, uint32_t cf_mask)
+{
+    TranslationBlock *tb;
+    uc_tb cur_tb, prev_tb;
+    uc_engine *uc = cpu->uc;
+    struct list_item *cur;
+    struct hook *hook;
+
+    if (uc_run_ends(uc, pc)) {
+        cpu->exception_index = EXCP_HLT;
+        cpu_loop_exit(cpu);
+    }
+    mmap_lock();
+    tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask, false);
+    mmap_unlock();
+#ifdef TARGET_I386
+    if (unlikely(!tb)) {
+        uc->invalid_error = UC_ERR_NOMEM;
+        cpu->exception_index = EXCP_HLT;
+        cpu_loop_exit(cpu);
+    }
+#endif
+    /* We add the TB in the virtual pc hash table for the fast lookup */
+    cpu_tb_jmp_cache_set(cpu, tb_jmp_cache_hash_func(cpu->uc, pc), tb);
+
+    if (uc->last_tb) {
+        UC_TB_COPY(&cur_tb, tb);
+        UC_TB_COPY(&prev_tb, uc->last_tb);
+        for (cur = uc->hook[UC_HOOK_EDGE_GENERATED_IDX].head;
+             cur != NULL && (hook = (struct hook *)cur->data);
+             cur = cur->next) {
+            if (hook->to_delete) {
+                continue;
+            }
+
+            if (HOOK_BOUND_CHECK(hook, (uint64_t)tb->pc)) {
+                JIT_CALLBACK_GUARD(((uc_hook_edge_gen_t)hook->callback)(
+                    uc, &cur_tb, &prev_tb, hook->user_data));
+            }
+        }
+    }
+    return tb;
+}
+
 static inline TranslationBlock *tb_find(CPUState *cpu,
                                         TranslationBlock *last_tb,
                                         int tb_exit, uint32_t cf_mask)
@@ -278,51 +326,17 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
     TranslationBlock *tb;
     target_ulong cs_base, pc;
     uint32_t flags;
-    uc_tb cur_tb, prev_tb;
-    uc_engine *uc = cpu->uc;
-    struct list_item *cur;
-    struct hook *hook;
 
     tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, cf_mask);
     if (!tb && (cf_mask & CF_UC_COUNT) && !(cf_mask & CF_COUNT_MASK)) {
-        size_t left = uc->emu_count - uc->emu_counter;
+        size_t left = cpu->uc->emu_count - cpu->uc->emu_counter;
         if (left < TCG_MAX_INSNS) {
             tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags,
                                       cf_mask | (uint32_t)left);
         }
     }
     if (tb == NULL) {
-        if (uc_run_ends(uc, pc)) {
-            cpu->exception_index = EXCP_HLT;
-            cpu_loop_exit(cpu);
-        }
-        mmap_lock();
-        tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask, false);
-        mmap_unlock();
-#ifdef TARGET_I386
-        if (unlikely(!tb)) {
-            uc->invalid_error = UC_ERR_NOMEM;
-            cpu->exception_index = EXCP_HLT;
-            cpu_loop_exit(cpu);
-        }
-#endif
-        /* We add the TB in the virtual pc hash table for the fast lookup */
-        cpu_tb_jmp_cache_set(cpu, tb_jmp_cache_hash_func(cpu->uc, pc), tb);
-
-        if (uc->last_tb) {
-            UC_TB_COPY(&cur_tb, tb);
-            UC_TB_COPY(&prev_tb, uc->last_tb);
-            for (cur = uc->hook[UC_HOOK_EDGE_GENERATED_IDX].head;
-                cur != NULL && (hook = (struct hook *)cur->data); cur = cur->next) {
-                if (hook->to_delete) {
-                    continue;
-                }
-
-                if (HOOK_BOUND_CHECK(hook, (uint64_t)tb->pc)) {
-                    JIT_CALLBACK_GUARD(((uc_hook_edge_gen_t)hook->callback)(uc, &cur_tb, &prev_tb, hook->user_data));
-                }
-            }
-        }
+        tb = tb_make(cpu, pc, cs_base, flags, cf_mask);
     }
     /* We don't take care of direct jumps when address mapping changes in
      * system emulation. So it's not safe to make a direct jump to a TB
@@ -415,13 +429,15 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
     struct hook *hook;
 
     /* Avoid invoking the architecture's invalid-instruction classifier
-     * at normal entry or when the requested exit has been reached. */
+     * at normal entry, when the requested exit has been reached, or for a
+     * stop or a new PC. */
     if (likely(cpu->exception_index < 0)) {
         return false;
     }
-    if (cpu->exception_index == EXCP_HLT) {
+    if (cpu->exception_index == EXCP_HLT ||
+        cpu->exception_index == EXCP_INTERRUPT) {
+        *ret = cpu->exception_index;
         cpu->exception_index = -1;
-        *ret = EXCP_HLT;
         return true;
     }
 #if defined(TARGET_ARM)
@@ -761,19 +777,21 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
              * avoids the precise-SMC restart that counts the same store twice
              * before it commits. Guest exceptions are handled by the outer
              * loop before this completed-step boundary is considered. */
-            uint32_t count_flags = uc_count_cflags(uc);
-            bool step = uc_use_bounded_step(uc);
-            if (uc_count_ends(cpu->env_ptr)) {
-                if (count_flags == CF_UC_COUNT) {
-                    cpu->exception_index = EXCP_HLT;
-                    break;
+            if (uc->emu_count) {
+                const uint32_t count_flags = uc_count_cflags(uc);
+
+                if (uc_count_ends(cpu->env_ptr)) {
+                    if (count_flags == CF_UC_COUNT) {
+                        cpu->exception_index = EXCP_HLT;
+                        break;
+                    }
+                    uc_emu_stop(uc);
+                    continue;
                 }
-                uc_emu_stop(uc);
-                continue;
-            }
-            cflags |= count_flags;
-            if (step) {
-                cflags = (cflags & ~CF_COUNT_MASK) | 1;
+                cflags |= count_flags;
+                if (uc_use_bounded_step(uc)) {
+                    cflags = (cflags & ~CF_COUNT_MASK) | 1;
+                }
             }
 
 #ifdef TARGET_I386

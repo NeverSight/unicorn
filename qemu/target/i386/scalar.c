@@ -888,19 +888,29 @@ static inline bool scalar_register_op(const X86ScalarInsn *op)
 }
 
 /* Modes in which code is fetched from where EIP points and nothing but
- * the instruction itself happens. FORBIDDEN adds flags that must be off. */
+ * the instruction itself happens. FORBIDDEN adds flags that must be off.
+ * The code size must be that of the engine's mode. All of it is asked with
+ * one branch, since every step asks: each term is zero in such a mode. */
 static inline QEMU_ALWAYS_INLINE bool
-scalar_code_mode(CPUState *cpu, CPUX86State *env, bool code64,
-                 uint32_t forbidden)
+scalar_code_mode(CPUState *cpu, CPUX86State *env, uint32_t forbidden)
 {
-    forbidden |= HF_INHIBIT_IRQ_MASK | HF_GUEST_MASK | HF_MPX_EN_MASK |
-                 HF_MPX_IU_MASK | HF_SMM_MASK;
-    return (env->hflags & (HF_CS32_MASK | forbidden)) == HF_CS32_MASK &&
-           code64 == (cpu->uc->mode == UC_MODE_64) &&
-           !(env->hflags2 & HF2_NPT_MASK) &&
-           !(env->eflags & (TF_MASK | RF_MASK | VM_MASK | AC_MASK)) &&
-           !env->segs[R_CS].base && !cpu->singlestep_enabled &&
-           QTAILQ_EMPTY(&cpu->breakpoints) && QTAILQ_EMPTY(&cpu->watchpoints);
+    const uint32_t size =
+        HF_CS32_MASK | (cpu->uc->mode == UC_MODE_64 ? HF_CS64_MASK : 0);
+    const uint32_t flags = HF_CS32_MASK | HF_CS64_MASK | HF_INHIBIT_IRQ_MASK |
+                           HF_GUEST_MASK | HF_MPX_EN_MASK | HF_MPX_IU_MASK |
+                           HF_SMM_MASK | forbidden;
+    return !(((env->hflags ^ size) & flags) | (env->hflags2 & HF2_NPT_MASK) |
+             (env->eflags & (TF_MASK | RF_MASK | VM_MASK | AC_MASK)) |
+             env->segs[R_CS].base | cpu->singlestep_enabled |
+             (uintptr_t)QTAILQ_FIRST(&cpu->breakpoints) |
+             (uintptr_t)QTAILQ_FIRST(&cpu->watchpoints));
+}
+
+/* What the run loop looks at before it executes anything. */
+static inline QEMU_ALWAYS_INLINE bool scalar_run_waits(CPUState *cpu)
+{
+    return cpu->halted | cpu->interrupt_request | cpu_loop_exit_requested(cpu) |
+           ~cpu->cflags_next_tb | cpu->uc->exit_request;
 }
 
 /* For a loop: another thread may ask for the end of the run. */
@@ -915,16 +925,16 @@ static inline bool scalar_exit_asked(CPUState *cpu)
  * Nothing here adds a segment's base or compares with its limit: the flag
  * that tells the translator to do so for DS, ES and SS, a null selector
  * included, must be off. 64-bit code never has it. */
-static inline QEMU_ALWAYS_INLINE bool
-scalar_cpu_mode(CPUState *cpu, CPUX86State *env, bool code64)
+static inline QEMU_ALWAYS_INLINE bool scalar_cpu_mode(CPUState *cpu,
+                                                      CPUX86State *env)
 {
-    return scalar_code_mode(cpu, env, code64, HF_ADDSEG_MASK);
+    return scalar_code_mode(cpu, env, HF_ADDSEG_MASK);
 }
 
-static inline QEMU_ALWAYS_INLINE bool
-scalar_mode(CPUState *cpu, CPUX86State *env, bool code64)
+static inline QEMU_ALWAYS_INLINE bool scalar_mode(CPUState *cpu,
+                                                  CPUX86State *env)
 {
-    return scalar_cpu_mode(cpu, env, code64) && scalar_flat_memory(cpu, env);
+    return scalar_cpu_mode(cpu, env) && scalar_flat_memory(cpu, env);
 }
 
 /* A cross-page direct edge must never hide a page walk, a translation
@@ -936,7 +946,7 @@ bool x86_can_link_pages(CPUState *cpu)
     return !uc->active_hook_entries && !uc->mapped_mmio_count &&
            !uc->snapshot_level && !uc->use_exits && uc->nested_level <= 1 &&
            x86_get_a20_mask(env) == -1 && scalar_flat_memory(cpu, env) &&
-           scalar_code_mode(cpu, env, (env->hflags & HF_CS64_MASK) != 0, 0);
+           scalar_code_mode(cpu, env, 0);
 }
 
 /* A dispatcher whose page has left the TLB is often still known from its
@@ -1403,7 +1413,7 @@ static bool scalar_trace_allowed(CPUState *cpu, CPUX86State *env, bool code64)
            !uc->mapped_mmio_count && !uc->snapshot_level &&
            !cpu->interrupt_request && !cpu->halted &&
            ((env->hflags & HF_CS64_MASK) != 0) == code64 &&
-           scalar_mode(cpu, env, code64);
+           scalar_mode(cpu, env);
 }
 
 /* Out of line: a store to a page whose tag for writes has no flag, which
@@ -1486,13 +1496,11 @@ observed_plan(uc_engine *uc, uint64_t pc, uint64_t until, X86ObservedStep *step)
 
     bool flat = scalar_flat_memory(cpu, env);
     bool first = cpu->stopped && cpu->created && !cpu->stop && flat;
-    if ((cpu->stopped && !first) || cpu->halted || cpu->interrupt_request ||
-        cpu_loop_exit_requested(cpu) || cpu->cflags_next_tb != -1 ||
-        uc->exit_request ||
+    if ((cpu->stopped && !first) || scalar_run_waits(cpu) ||
         (uc->hook_mask &
          (UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |
           UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))) ||
-        !scalar_cpu_mode(cpu, env, code64) || pc == until) {
+        !scalar_cpu_mode(cpu, env) || pc == until) {
         return false;
     }
     code = scalar_cached_code(env, pc, cpu_mmu_index(env, true));
@@ -1784,7 +1792,7 @@ bool x86_run_scalar(CPUState *cpu)
     size_t left = uc->emu_count;
     target_ulong until = uc->exits[0];
 
-    if (!scalar_mode(cpu, env, code64)) {
+    if (!scalar_mode(cpu, env)) {
         return false;
     }
     if (uc->active_hook_entries) {
@@ -2083,7 +2091,6 @@ QEMU_ALIGNED(64) bool x86_resident_scalar(uc_engine *uc, uint64_t pc,
     CPUX86State *env = cpu->env_ptr;
     bool code64 = (env->hflags & HF_CS64_MASK) != 0;
     unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
-    X86ScalarInsn decoded;
     const X86ScalarInsn *insn;
     const uint8_t *code;
     target_ulong next;
@@ -2094,9 +2101,7 @@ QEMU_ALIGNED(64) bool x86_resident_scalar(uc_engine *uc, uint64_t pc,
         return false;
     }
     bool flat = scalar_flat_memory(cpu, env);
-    if (cpu->stopped || cpu->halted || cpu->interrupt_request ||
-        cpu_loop_exit_requested(cpu) || cpu->cflags_next_tb != -1 ||
-        uc->exit_request || !scalar_cpu_mode(cpu, env, code64) ||
+    if (cpu->stopped || scalar_run_waits(cpu) || !scalar_cpu_mode(cpu, env) ||
         (!step && (!flat || count > X86_SHORT_MAX_INSNS))) {
         return false;
     }
@@ -2111,7 +2116,8 @@ QEMU_ALIGNED(64) bool x86_resident_scalar(uc_engine *uc, uint64_t pc,
     if (!step) {
         return scalar_short(cpu, code, pc, until, count, code64);
     }
-    insn = scalar_decode_step(cpu, pc, code, available, code64, &decoded, &size);
+    insn = scalar_decode_step(cpu, pc, code, available, code64,
+                              &X86_CPU(cpu)->step_insn, &size);
     if (!insn || (unlikely(!flat) && !scalar_register_op(insn))) {
         return false;
     }
@@ -2147,8 +2153,7 @@ static bool x86_loop_allowed(CPUX86State *env, const TranslationBlock *tb)
            !uc->snapshot_level && !uc->stop_request &&
            !cpu->interrupt_request && !cpu_loop_exit_requested(cpu) &&
            !tb_covers_code(tb, uc->exits[0]) &&
-           !((env->hflags ^ tb->flags) & HF_CS64_MASK) &&
-           scalar_mode(cpu, env, (tb->flags & HF_CS64_MASK) != 0);
+           !((env->hflags ^ tb->flags) & HF_CS64_MASK) && scalar_mode(cpu, env);
 }
 
 static bool loop_sse2_enabled(const CPUX86State *env)

@@ -17,7 +17,7 @@
  * apart, for uc_ctl_flush_tb; the end of a run in a callback leaves the
  * count, the stop and the timeout of the run around it alone.
  * Modified by NeverD contributors, 2026-12-26: a stop from another thread at
- * the beginning of a run is not lost. */
+ * the beginning of a run is not lost; what a run writes before it begins. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -381,6 +381,8 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
         uc->errnum = UC_ERR_OK;
         uc->arch = arch;
         uc->mode = mode;
+        uc->block_budget =
+            arch == UC_ARCH_X86 && (mode == UC_MODE_32 || mode == UC_MODE_64);
         uc->reg_read = default_reg_read;
         uc->reg_write = default_reg_write;
 
@@ -1472,12 +1474,6 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
     }
 }
 
-static bool x86_block_budget(const uc_engine *uc)
-{
-    return uc->arch == UC_ARCH_X86 &&
-           (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64);
-}
-
 static void adjust_hook_entries(uc_engine *uc, int index, int delta)
 {
     QEMU_BUILD_BUG_ON(UC_HOOK_MAX > 32);
@@ -1562,6 +1558,9 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
                                      size_t count)
 {
     uint32_t begin_pc32 = READ_DWORD(begin);
+    /* No code runs yet that would have to be left for the new PC. In a
+     * callback the timer of a run around this one looks at this. */
+    uc->emulation_done = uc->nested_level == 1;
     switch (uc->arch) {
     default:
         break;
@@ -1660,6 +1659,7 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
         break;
 #endif
     }
+    uc->emulation_done = false;
     uc->skip_sync_pc_on_exit = false;
     uc->outer_moved = false;
 
@@ -1674,7 +1674,7 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
         // In this case, we have to drop all translated blocks.
         uc->tb_flush(uc);
     }
-    const bool block_budget = x86_block_budget(uc);
+    const bool block_budget = uc->block_budget;
     const bool unobserved = block_budget && uc->nested_level == 1 &&
                             !uc->active_hook_entries && !uc->mapped_mmio_count;
     uc->scalar_entry = (unobserved || cold_x86_trace(uc, begin, until)) &&
@@ -1836,19 +1836,22 @@ QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
         return start_nested(uc, begin, until, timeout, count);
     }
     UC_INIT(uc);
-    /* A stop from another thread is for this run from here on. */
+    /* Fields that lie side by side, for one store each. A stop from another
+     * thread is for this run from here on. */
     reset_run(uc);
     uc->stop_request = false;
+    uc->quit_request = false;
     uc->nested_level = 1;
     uc->outer_moved = false;
+    uc->outer_state_written = false;
     uc->code_taken = false;
+    uc->interpreting = false;
     uc_err err = UC_ERR_OK;
 
 #ifdef UNICORN_HAS_X86
     bool resident = false;
-    if (!timeout && x86_block_budget(uc) &&
-        !uc->use_exits && !uc->snapshot_level && !uc->count_hook &&
-        !uc->mapped_mmio_count) {
+    if (!timeout && uc->block_budget &&
+        !(uc->use_exits | uc->snapshot_level | uc->mapped_mmio_count)) {
         uint64_t pc = uc->mode == UC_MODE_32 ? READ_DWORD(begin) : begin;
         if (!uc->active_hook_entries) {
             resident = x86_resident_scalar(uc, pc, until, count);
@@ -2571,6 +2574,8 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
 
     hook->begin = begin;
     hook->end = end;
+    hook->first = begin > end ? 0 : begin;
+    hook->span = begin > end ? UINT64_MAX : end - begin;
     hook->type = type;
     hook->callback = callback;
     hook->user_data = user_data;

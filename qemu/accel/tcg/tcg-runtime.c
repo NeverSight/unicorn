@@ -431,6 +431,10 @@ uint32_t HELPER(x86_leave_trace)(CPUArchState *env)
     uc_engine *uc = env->uc;
 
     uc_callback_returns(uc);
+    if (likely(uc->stop_request)) {
+        uc->skip_sync_pc_on_exit = false;
+        return true;
+    }
     if (uc_fetch_waits(uc)) {
         uc_fetch_again(uc, GETPC(), UC_FETCH_INSN);
     }

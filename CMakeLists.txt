@@ -1440,6 +1440,7 @@ list(APPEND UNICORN_TEST_FILE
     test_page_crossing
     test_code_taken
     test_count_end
+    test_hook_ranges
     test_nested_run
     test_nested_state
     test_restart
