@@ -10,7 +10,8 @@
  *  registers up to date; an instruction that has stored some of its result
  *  is completed.
  *  Modified by NeverD contributors, 2026-12-26: what overlapping operands
- *  hold after a move does not depend on hooks.
+ *  hold after a move does not depend on hooks; COMPARE AND SWAP AND STORE
+ *  stores a byte at any address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1864,8 +1865,8 @@ static uint32_t do_csst(CPUS390XState *env, uint32_t r3, uint64_t a1,
         }
     }
 
-    /* Sanity check the alignments.  */
-    if (extract32(a1, 0, fc + 2) || extract32(a2, 0, sc)) {
+    /* Sanity check the alignments.  A store of one byte needs none. */
+    if (extract32(a1, 0, fc + 2) || (a2 & ((1 << sc) - 1))) {
         goto spec_exception;
     }
 

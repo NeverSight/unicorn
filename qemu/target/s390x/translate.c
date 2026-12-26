@@ -32,7 +32,7 @@
    one instruction to hooks.
    Modified by NeverD contributors, 2026-12-26: an instruction that crosses
    into the next page begins a block; the condition codes of the I/O
-   instructions. */
+   instructions; the registers of CDSG have even numbers. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -2304,6 +2304,11 @@ static DisasJumpType op_cdsg(DisasContext *s, DisasOps *o)
     DisasJumpType ret = DISAS_NEXT;
     TCGv_i64 addr;
     TCGv_i32 t_r1, t_r3;
+
+    if ((r1 | r3) & 1) {
+        gen_program_exception(s, PGM_SPECIFICATION);
+        return DISAS_NORETURN;
+    }
 
     /* Note that R1:R1+1 = expected value and R3:R3+1 = new value.  */
     addr = get_address(s, 0, b2, d2);
