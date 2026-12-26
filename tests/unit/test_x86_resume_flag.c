@@ -20,6 +20,7 @@ static const struct program programs[] = {
     {"add [rsi], ebx; nop", CODE(2, "\1\x1e\x90")},
     {"mov ebx, [rsi]; nop", CODE(2, "\x8b\x1e\x90")},
     {"cpuid; nop", CODE(2, "\x0f\xa2\x90")},
+    {"jmp +0; nop", CODE(2, "\xeb\0\x90")},
 };
 
 enum { Runs, Hooked, Stopped, Steps, Ways };
