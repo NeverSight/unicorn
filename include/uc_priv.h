@@ -550,6 +550,10 @@ struct uc_struct {
     struct uc_requested_fill *requested_fill;
     /* Whether the run a callback started last ran out of time. */
     bool nested_timed_out;
+    /* A translator that keeps track of flags on its own, and not in the CPU
+     * state, has made blocks while there was no memory hook to change them.
+     * The first such hook drops the blocks. */
+    bool unwatched_flags;
 };
 
 /* The epoch of a change that uc_ctl_flush_tb has to know of. The blocks keep

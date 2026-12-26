@@ -2528,6 +2528,12 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     const uint32_t api_epoch = cpu->uc->api_epoch;
 
     note_translator_state(cpu->uc);
+#if defined(TARGET_I386) || defined(TARGET_M68K) || defined(TARGET_S390X) ||  \
+    defined(TARGET_SPARC)
+    if (!(cpu->uc->hook_mask & UC_MEMORY_HOOKS)) {
+        cpu->uc->unwatched_flags = true;
+    }
+#endif
     assert_memory_lock();
 #ifdef HAVE_PTHREAD_JIT_PROTECT
     tb_exec_unlock(cpu->uc);

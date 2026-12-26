@@ -1323,6 +1323,8 @@
 #define helper_stqcx_le_parallel helper_stqcx_le_parallel_x86_64
 #define helper_stqcx_be_parallel helper_stqcx_be_parallel_x86_64
 #define helper_ins helper_ins_x86_64
+#define uc_lazy_flags_changed uc_lazy_flags_changed_x86_64
+#define uc_lazy_flags_value uc_lazy_flags_value_x86_64
 #define cpu_get_tsc cpu_get_tsc_x86_64
 #define x86_cpu_get_memory_mapping x86_cpu_get_memory_mapping_x86_64
 #define cpu_x86_update_dr7 cpu_x86_update_dr7_x86_64

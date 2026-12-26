@@ -6942,6 +6942,73 @@ static bool is_fp_pair(int reg)
     return !(reg & 0x2);
 }
 
+/* Whether the instruction may access memory. Everything that is not known
+ * to work on registers, immediate values and addresses alone does: this
+ * costs a condition code that is computed later, not a wrong one. */
+static bool insn_can_access(const DisasInsn *insn)
+{
+    switch (insn->fmt) {
+    case FMT_E:
+    case FMT_I:
+    case FMT_RI_a:
+    case FMT_RI_b:
+    case FMT_RI_c:
+    case FMT_RIE_a:
+    case FMT_RIE_b:
+    case FMT_RIE_c:
+    case FMT_RIE_d:
+    case FMT_RIE_e:
+    case FMT_RIE_f:
+    case FMT_RIE_g:
+    case FMT_RIL_a:
+    case FMT_RIL_c:
+    case FMT_RIS:
+    case FMT_RR_b:
+    case FMT_RRD:
+    case FMT_RRF_e:
+    case FMT_RRS:
+    case FMT_VRI_a:
+    case FMT_VRI_b:
+    case FMT_VRI_c:
+    case FMT_VRI_d:
+    case FMT_VRI_e:
+    case FMT_VRR_a:
+    case FMT_VRR_b:
+    case FMT_VRR_c:
+    case FMT_VRR_d:
+    case FMT_VRR_e:
+    case FMT_VRR_f:
+    case FMT_VRS_c:
+        return false;
+    case FMT_RR_a:
+        return insn->help_op == op_clcl || insn->help_op == op_mvcl;
+    case FMT_RRE:
+    case FMT_RRF_a:
+    case FMT_RRF_c:
+        /* A compare has no operation of its own. */
+        return insn->help_op && insn->help_op != op_abs &&
+               insn->help_op != op_add && insn->help_op != op_addc &&
+               insn->help_op != op_and && insn->help_op != op_loc &&
+               insn->help_op != op_mov2 && insn->help_op != op_mul &&
+               insn->help_op != op_neg && insn->help_op != op_or &&
+               insn->help_op != op_sub && insn->help_op != op_subb &&
+               insn->help_op != op_xor;
+    case FMT_RS_a:
+    case FMT_RSY_a:
+        return insn->help_op != op_sla && insn->help_op != op_sll &&
+               insn->help_op != op_sra && insn->help_op != op_srl &&
+               insn->help_op != op_rll32 && insn->help_op != op_rll64;
+    case FMT_RIL_b:
+    case FMT_RX_a:
+    case FMT_RXY_a:
+        /* LARL, LA and LAY load an address. */
+        return insn->help_op != op_mov2 ||
+               (insn->help_in2 != in2_a2 && insn->help_in2 != in2_ri2);
+    default:
+        return true;
+    }
+}
+
 static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -6961,7 +7028,9 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
      * between the two. */
     bool hooked = !s->ex_value &&
                   HOOK_EXISTS_BOUNDED(s->uc, UC_HOOK_CODE, s->base.pc_next);
-    if (hooked) {
+    /* So does the hook of an access. What it writes holds from there on. */
+    if (hooked || (unlikely(s->uc->hook_mask & UC_MEMORY_HOOKS) && insn &&
+                   insn_can_access(insn))) {
         update_cc_op(s);
         s->cc_op = CC_OP_DYNAMIC;
     }

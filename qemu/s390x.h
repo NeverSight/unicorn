@@ -1323,6 +1323,8 @@
 #define helper_stqcx_le_parallel helper_stqcx_le_parallel_s390x
 #define helper_stqcx_be_parallel helper_stqcx_be_parallel_s390x
 #define helper_uc_s390x_exit helper_uc_s390x_exit_s390x
+#define uc_lazy_flags_changed uc_lazy_flags_changed_s390x
+#define uc_lazy_flags_value uc_lazy_flags_value_s390x
 #define tcg_s390_tod_updated tcg_s390_tod_updated_s390x
 #define tcg_s390_program_interrupt tcg_s390_program_interrupt_s390x
 #define tcg_s390_data_exception tcg_s390_data_exception_s390x

@@ -6912,6 +6912,49 @@ static void m68k_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     dc->insn_start_op = tcg_last_op(tcg_ctx);
 }
 
+/* Whether the instruction may access memory. Everything that is not known
+ * to work on registers and immediate values alone does: this costs flags
+ * that are computed later, not wrong ones. */
+static bool insn_can_access(uint16_t insn)
+{
+    const int mode = extract32(insn, 3, 3);
+    const int size = extract32(insn, 6, 2);
+    const bool reg = mode <= 1;
+
+    switch (insn >> 12) {
+    case 0x0: /* immediate and bit operations; mode 1 is MOVEP */
+        return mode != 0;
+    case 0x1: /* MOVE, MOVEA */
+    case 0x2:
+    case 0x3:
+        return extract32(insn, 6, 3) > 1 || !(reg || (insn & 0x3f) == 0x3c);
+    case 0x4:
+        if ((insn & 0x1c0) == 0x1c0 && mode != 0) {
+            /* LEA; an address with an index can be read from memory */
+            return mode == 6 || (insn & 0x3f) == 0x3b;
+        }
+        /* NEGX, CLR, NEG, NOT, TST with a size; SWAP and EXT */
+        return !(mode == 0 && (size != 3 || (insn & 0xf00) >= 0x800) &&
+                 (insn & 0xf00) < 0xc00);
+    case 0x5: /* ADDQ, SUBQ, Scc, DBcc */
+        return !reg;
+    case 0x6: /* branches; BSR pushes */
+        return (insn & 0xf00) == 0x100;
+    case 0x7: /* MOVEQ; ColdFire's MVS and MVZ have an operand */
+        return (insn & 0x100) && !reg;
+    case 0x8: /* arithmetic; with bit 8, mode 1 is a pair of -(An) or (An)+ */
+    case 0x9:
+    case 0xb:
+    case 0xc:
+    case 0xd:
+        return !(mode == 0 || (mode == 1 && (!(insn & 0x100) || size == 3)));
+    case 0xe: /* shifts; without a size those of memory, and bit fields */
+        return size == 3;
+    default:
+        return true;
+    }
+}
+
 static bool m68k_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
                                      const CPUBreakpoint *bp)
 {
@@ -6956,6 +6999,15 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     insn = read_im16(env, dc);
     dc->insn = insn;
+
+    /* The hook of an access reads and writes the condition codes as a code
+     * hook does. What it writes holds from there on. */
+    if (unlikely(uc->hook_mask & UC_MEMORY_HOOKS) &&
+        dc->cc_op != CC_OP_DYNAMIC && insn_can_access(insn)) {
+        update_cc_op(dc);
+        dc->cc_op = CC_OP_DYNAMIC;
+        tcg_set_insn_start_param(dc->insn_start_op, 1, CC_OP_DYNAMIC);
+    }
 
     ((disas_proc)env->opcode_table[insn])(env, dc, insn);
     do_writebacks(dc);

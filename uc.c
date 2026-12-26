@@ -2627,6 +2627,12 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         free(hook);
     } else {
         refresh_memory_hooks(uc, type);
+        if ((uc->hook_mask & UC_MEMORY_HOOKS) && uc->unwatched_flags) {
+            const struct hook everywhere = {.type = type, .begin = 1};
+
+            uc->unwatched_flags = false;
+            uc->invalidate_trace(uc, &everywhere);
+        }
         /* The internal x86 instruction counter has a dedicated TB key. */
         if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT)) &&
             !(uc->hook_insert && uc->arch == UC_ARCH_X86)) {

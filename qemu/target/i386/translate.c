@@ -201,6 +201,7 @@ typedef struct DisasContext {
     CCOp insn_start_cc_op; /* the CC operation that data restores */
     CCOp insn_cc_op;      /* cc_op and cc_op_dirty when it began */
     bool insn_cc_op_dirty;
+    bool watched;         /* memory hooks exist: gen_watched_flags */
     int ss32;   /* 32 bit stack segment */
     CCOp cc_op;  /* current CC operation */
     bool cc_op_dirty;
@@ -19021,6 +19022,69 @@ static void gen_clear_zmm_hi256(DisasContext *s, int reg)
     }
 }
 
+/* Whether the instruction whose opcode is B, with 0x100 added for the map
+ * behind 0F, can access memory. The common ones that cannot are told apart,
+ * and any other is taken to. */
+static bool insn_can_access(DisasContext *s, CPUX86State *env, int b)
+{
+    int modrm;
+
+    if (b < 0x40) {
+        if ((b & 7) >= 4) {
+            /* a constant; PUSH and POP of a segment; DAA to AAS */
+            return (b & 7) >= 6 && b < 0x20;
+        }
+    } else if (b < 0x50 ||                    /* INC, DEC */
+               (b >= 0x70 && b < 0x80) ||     /* Jcc */
+               b == 0x8d ||                   /* LEA */
+               (b >= 0x90 && b < 0x9a) ||     /* XCHG, CBW, CWD */
+               b == 0x9e || b == 0x9f ||      /* SAHF, LAHF */
+               b == 0xa8 || b == 0xa9 ||      /* TEST */
+               (b >= 0xb0 && b < 0xc0) ||     /* MOV */
+               (b >= 0xe0 && b < 0xe4) ||     /* LOOP, JCXZ */
+               b == 0xe9 || b == 0xeb ||      /* JMP */
+               b == 0xf5 || b == 0xf8 || b == 0xf9 || /* CMC, CLC, STC */
+               b == 0xfc || b == 0xfd ||      /* CLD, STD */
+               (b >= 0x118 && b < 0x120) ||   /* NOP */
+               b == 0x177 ||                  /* EMMS */
+               (b >= 0x180 && b < 0x190) ||   /* Jcc */
+               (b >= 0x1c8 && b < 0x1d0)) {   /* BSWAP */
+        return false;
+    } else if (!(b == 0x63 || b == 0x69 || b == 0x6b ||
+                 (b >= 0x80 && b < 0x8c) ||
+                 b == 0xc0 || b == 0xc1 || b == 0xc6 || b == 0xc7 ||
+                 (b >= 0xd0 && b < 0xd4) || (b >= 0xd8 && b < 0xe0) ||
+                 b == 0xf6 || b == 0xf7 || b == 0xfe || b == 0xff ||
+                 (b >= 0x110 && b < 0x118) || (b >= 0x128 && b < 0x130) ||
+                 (b >= 0x140 && b < 0x180) || (b >= 0x190 && b < 0x1a0) ||
+                 (b >= 0x1a3 && b < 0x1a6) || (b >= 0x1ab && b < 0x1c8) ||
+                 (b >= 0x1d0 && b < 0x1f7) || (b >= 0x1f8 && b < 0x1ff))) {
+        return true;
+    }
+    /* The ModRM byte tells the rest, but for CALL and PUSH. */
+    modrm = translator_ldub(s->uc->tcg_ctx, env, s->pc);
+    if (b == 0xff && ((modrm >> 3) & 7) >= 2 && ((modrm >> 3) & 7) != 4) {
+        return true;
+    }
+    return (modrm >> 6) != 3;
+}
+
+/* A memory hook is called in the middle of an instruction and may write
+ * the flags. The code behind the access knows them by the last operation
+ * it generated and would not see that. While there are such hooks, an
+ * instruction that can access memory therefore stores the operation before
+ * it begins, and takes it from the CPU state from there on. */
+static void gen_watched_flags(DisasContext *s)
+{
+    gen_update_cc_op(s);
+    set_cc_op(s, CC_OP_DYNAMIC);
+    tcg_set_insn_start_param(s->insn_start_op, 1, CC_OP_DYNAMIC);
+    s->insn_start_cc_op = CC_OP_DYNAMIC;
+    s->insn_ops = tcg_last_op(s->uc->tcg_ctx);
+    s->insn_cc_op = CC_OP_DYNAMIC;
+    s->insn_cc_op_dirty = false;
+}
+
 static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -19358,6 +19422,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
     /* now check op code */
  reswitch:
+    if (unlikely(s->watched) && b != 0x0f && s->cc_op != CC_OP_DYNAMIC &&
+        insn_can_access(s, env, b)) {
+        gen_watched_flags(s);
+    }
     switch(b) {
     case 0x0f:
         /**************************/
@@ -23943,6 +24011,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->cc_op = CC_OP_DYNAMIC;
     dc->insn_ops = NULL;
     dc->cc_op_dirty = false;
+    dc->watched = dc->uc->hook_mask & UC_MEMORY_HOOKS;
     dc->cs_base = cs_base;
     dc->popl_esp_hack = 0;
     /* select memory access functions */
@@ -24038,7 +24107,8 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
             : dc->cc_op;
     /* uc_insn_start may add the check for a stop. It comes in front of what
      * stores the lazy flags for a hook, and restores them the same way. */
-    if (tcg_ctx->stop_check && restore_cc_op == CC_OP_DYNAMIC) {
+    if (tcg_ctx->stop_check &&
+        (dc->watched || restore_cc_op == CC_OP_DYNAMIC)) {
         gen_update_cc_op(dc);
     }
     tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, restore_cc_op);

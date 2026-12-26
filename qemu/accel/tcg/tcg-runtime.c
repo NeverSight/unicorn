@@ -187,6 +187,25 @@ void HELPER(exit_atomic)(CPUArchState *env)
     cpu_loop_exit_atomic(env_cpu(env), GETPC());
 }
 
+#ifdef UC_HAS_LAZY_FLAGS
+bool uc_lazy_flags_changed(CPUArchState *env, const UCLazyFlags *flags)
+{
+    UCLazyFlags written;
+    uint64_t value;
+
+    uc_lazy_flags_save(env, &written);
+    value = uc_lazy_flags_value(env);
+    UC_LAZY_FLAGS(UC_LAZY_FLAGS_LOAD)
+    if (uc_lazy_flags_value(env) == value) {
+        UC_LAZY_FLAGS(UC_LAZY_FLAGS_LOAD)
+        return false;
+    }
+    flags = &written;
+    UC_LAZY_FLAGS(UC_LAZY_FLAGS_LOAD)
+    return true;
+}
+#endif
+
 /* The exits, out of line: the checks run at every block start and after
  * every callback, and keep no stack frame this way. */
 static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,

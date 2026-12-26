@@ -70,6 +70,7 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
     struct uc_struct *uc = cs->uc;
     CPUArchState *env = cs->env_ptr;
     UCLiveState live = {0};
+    UCLazyFlags flags;
     uc_tlb_entry e;
     struct hook *hook;
     HOOK_FOREACH_VAR_DECLARE;
@@ -87,6 +88,7 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
         if (!handled) {
             uc_live_state_save(env, &live);
             cpu_restore_state(cs, retaddr, false);
+            uc_lazy_flags_save(env, &flags);
             handled = true;
         }
         JIT_CALLBACK_GUARD_VAR(ret, ((uc_cb_tlbevent_t)hook->callback)(uc, address & TARGET_PAGE_MASK, rw_to_mem_type(rw), &e, hook->user_data));
@@ -134,6 +136,11 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
 
     if (ret) {
         tlb_set_page(cs, address & TARGET_PAGE_MASK, e.paddr & TARGET_PAGE_MASK, perms_to_prot(e.perms), mmu_idx, TARGET_PAGE_SIZE);
+        if (handled && uc_lazy_flags_resume(env, &flags) && retaddr) {
+            /* Begin the instruction again, with the flags that the
+             * callback wrote. */
+            leave_for_new_pc(uc, retaddr);
+        }
         if (handled) {
             if (retaddr) {
                 leave_at_hook(uc, env, true, retaddr);

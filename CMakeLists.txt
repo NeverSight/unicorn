@@ -1421,6 +1421,7 @@ endif()
 list(APPEND UNICORN_TEST_FILE
     test_access_callbacks
     test_arm_run_end_wfi
+    test_callback_flags
     test_callback_registers
     test_delay_slots
     test_insn_hooks

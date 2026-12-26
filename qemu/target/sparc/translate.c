@@ -26,7 +26,10 @@
    applies the right edge only within one 8-byte block; the VIS 8x16
    multiplies, FPMERGE and FEXPAND read single-precision sources where VIS
    defines them; floating-point loads through twin ASIs check alignment
-   before their data access trap. */
+   before their data access trap.
+   Modified by NeverD contributors, 2026-12-25: the flags that a memory hook
+   sees; delay slots; a trap that a hook takes goes on behind the
+   instruction. */
 
 #include "qemu/osdep.h"
 
@@ -5610,6 +5613,12 @@ static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
             /* ??? gen_address_mask prevents us from using a source
                register directly.  Always generate a temporary.  */
             TCGv cpu_addr = get_temp_tl(dc);
+
+            /* Unicorn: the hook of an access may write the condition codes.
+             * Their operands and the operation are in the CPU state. */
+            if (unlikely(dc->uc->hook_mask & UC_MEMORY_HOOKS)) {
+                dc->cc_op = CC_OP_DYNAMIC;
+            }
 
             tcg_gen_mov_tl(tcg_ctx, cpu_addr, get_src1(dc, insn));
             if (xop == 0x3c || xop == 0x3e) {

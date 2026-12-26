@@ -4,6 +4,7 @@
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: PUSHF stores its image
  *  without RF and VM; an operation's flags with a carry of their own.
+ *  Modified by NeverD contributors, 2026-12-25: uc_lazy_flags_value.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -236,6 +237,11 @@ target_ulong helper_cc_compute_all(target_ulong dst, target_ulong src1,
         return compute_all_bmilgq(dst, src1);
 #endif
     }
+}
+
+uint64_t uc_lazy_flags_value(CPUX86State *env)
+{
+    return cpu_cc_compute_all(env, CC_OP);
 }
 
 uint32_t cpu_cc_compute_all(CPUX86State *env, int op)

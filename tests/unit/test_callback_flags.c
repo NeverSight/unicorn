@@ -1,0 +1,407 @@
+/* Original tests of the condition codes that callbacks see and write, NeverD
+ * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
+ * tests. */
+#include "unicorn_test.h"
+
+/* The condition codes of one instruction are in use behind another one, which
+ * calls a callback and leaves them alone. The callback sees them, and what it
+ * writes is what the code behind it uses. A translator that knows how they are
+ * kept must neither hide them from the callback nor go on with the old ones. */
+enum {
+    Code = 0x10000,
+    Nest = Code + 0x1000,
+    Data = 0x20000,
+    Device = 0x30000,
+    Hole = 0x40000,
+    ReadOnly = 0x50000,
+    Virtual = 0x60000, /* of Data */
+    Size = 0x2000,     /* a page of SPARC64 */
+};
+
+enum action { Nothing, WriteBack, NestedRun, WriteOther, Actions };
+
+static const char *const actions[] = {"does nothing", "writes them back",
+                                      "runs code and writes them back",
+                                      "writes others"};
+
+struct code {
+    const char *name;
+    unsigned size;
+    const char *bytes;
+};
+
+#define CODE(name, bytes) {name, sizeof(bytes) - 1, bytes}
+
+struct row {
+    const char *name;
+    uc_arch arch;
+    int mode;
+    int flags, base, result;
+    uint64_t mask, others; /* the codes, and which of them to change */
+    struct code set, access;
+    struct code use;    /* turns them into the result */
+    struct code nested; /* sets others */
+};
+
+static struct {
+    enum action action;
+    int flags, result;
+    uint64_t others, seen;
+    unsigned calls;
+    uint64_t at; /* of the instruction with the callback */
+    uint64_t nested_end;
+} c;
+
+static uint64_t read_reg(uc_engine *uc, int reg)
+{
+    uint64_t value = 0;
+
+    OK(uc_reg_read(uc, reg, &value));
+    return value;
+}
+
+static void act(uc_engine *uc)
+{
+    uint64_t flags, result;
+
+    if (c.calls++) {
+        return;
+    }
+    flags = read_reg(uc, c.flags);
+    result = read_reg(uc, c.result);
+    c.seen = flags;
+    if (c.action == NestedRun) {
+        OK(uc_emu_start(uc, Nest, c.nested_end, 0, 0));
+        OK(uc_reg_write(uc, c.result, &result));
+    }
+    if (c.action == WriteOther) {
+        flags ^= c.others;
+    }
+    if (c.action != Nothing) {
+        OK(uc_reg_write(uc, c.flags, &flags));
+    }
+}
+
+static void on_access(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                      int64_t value, void *user_data)
+{
+    act(uc);
+}
+
+/* The codes behind the instruction are used by the same block: the programs
+ * have no other branch than their last. */
+static const struct row rows[] = {
+    /* cmp %g0, 0; ld or st; bne +12; nop; mov 1, %o3 */
+    {"sparc32 ld", UC_ARCH_SPARC, UC_MODE_SPARC32 | UC_MODE_BIG_ENDIAN,
+     UC_SPARC_REG_ICC, UC_SPARC_REG_O1, UC_SPARC_REG_O3, 0xf, 4,
+     CODE("cmp", "\x80\xa0\x20\x00"), CODE("ld", "\xd4\x02\x40\x00"),
+     CODE("bne", "\x12\x80\x00\x03\1\0\0\0\x96\x10\x20\1"),
+     CODE("cmp %g0, 1", "\x80\xa0\x20\1")},
+    {"sparc32 st", UC_ARCH_SPARC, UC_MODE_SPARC32 | UC_MODE_BIG_ENDIAN,
+     UC_SPARC_REG_ICC, UC_SPARC_REG_O1, UC_SPARC_REG_O3, 0xf, 4,
+     CODE("cmp", "\x80\xa0\x20\x00"), CODE("st", "\xd4\x22\x40\x00"),
+     CODE("bne", "\x12\x80\x00\x03\1\0\0\0\x96\x10\x20\1"),
+     CODE("cmp %g0, 1", "\x80\xa0\x20\1")},
+    {"sparc64 ld", UC_ARCH_SPARC, UC_MODE_SPARC64 | UC_MODE_BIG_ENDIAN,
+     UC_SPARC_REG_ICC, UC_SPARC_REG_O1, UC_SPARC_REG_O3, 0xf, 4,
+     CODE("cmp", "\x80\xa0\x20\x00"), CODE("ld", "\xd4\x02\x40\x00"),
+     CODE("bne", "\x12\x80\x00\x03\1\0\0\0\x96\x10\x20\1"),
+     CODE("cmp %g0, 1", "\x80\xa0\x20\1")},
+    /* ltr %r1, %r1; l or st %r2, 0(%r4); jne +8; lhi %r3, 1 */
+    {"s390x l", UC_ARCH_S390X, UC_MODE_BIG_ENDIAN, UC_S390X_REG_PSWM,
+     UC_S390X_REG_R4, UC_S390X_REG_R3, 3ull << 44, 1ull << 44,
+     CODE("ltr", "\x12\x11"), CODE("l", "\x58\x20\x40\x00"),
+     CODE("jne", "\xa7\x74\0\4\xa7\x38\0\1"), CODE("ltr %r4, %r4", "\x12\x44")},
+    {"s390x st", UC_ARCH_S390X, UC_MODE_BIG_ENDIAN, UC_S390X_REG_PSWM,
+     UC_S390X_REG_R4, UC_S390X_REG_R3, 3ull << 44, 1ull << 44,
+     CODE("ltr", "\x12\x11"), CODE("st", "\x50\x20\x40\x00"),
+     CODE("jne", "\xa7\x74\0\4\xa7\x38\0\1"), CODE("ltr %r4, %r4", "\x12\x44")},
+    /* tst.l %d1; movea.l (%a0), %a1 or movem.l %d0, (%a0); bne +4;
+     * moveq #1, %d3 */
+    {"m68k movea", UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, UC_M68K_REG_SR,
+     UC_M68K_REG_A0, UC_M68K_REG_D3, 0x1f, 4, CODE("tst", "\x4a\x81"),
+     CODE("movea.l", "\x22\x50"), CODE("bne", "\x66\2\x76\1"),
+     CODE("move.l %a0, %d4", "\x28\x08")},
+    {"m68k movem", UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, UC_M68K_REG_SR,
+     UC_M68K_REG_A0, UC_M68K_REG_D3, 0x1f, 4, CODE("tst", "\x4a\x81"),
+     CODE("movem.l", "\x48\xd0\0\1"), CODE("bne", "\x66\2\x76\1"),
+     CODE("move.l %a0, %d4", "\x28\x08")},
+};
+
+static void test_callback_condition_codes(void)
+{
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const struct row *row = &rows[i];
+
+        if (!uc_arch_supported(row->arch)) {
+            continue;
+        }
+        for (enum action action = Nothing; action < Actions; action++) {
+            const uint64_t data = Data, zero = 0;
+            const uint64_t access = Code + row->set.size;
+            const uint64_t use = access + row->access.size;
+            const uint64_t expected = action != WriteOther;
+            uint64_t result;
+            uc_engine *uc;
+            uc_hook hook;
+
+            OK(uc_open(row->arch, row->mode, &uc));
+            OK(uc_mem_map(uc, Code, 2 * Size, UC_PROT_ALL));
+            OK(uc_mem_map(uc, Data, Size, UC_PROT_ALL));
+            OK(uc_mem_write(uc, Code, row->set.bytes, row->set.size));
+            OK(uc_mem_write(uc, access, row->access.bytes, row->access.size));
+            OK(uc_mem_write(uc, use, row->use.bytes, row->use.size));
+            OK(uc_mem_write(uc, Nest, row->nested.bytes, row->nested.size));
+            OK(uc_reg_write(uc, row->base, &data));
+            OK(uc_reg_write(uc, row->result, &zero));
+            memset(&c, 0, sizeof(c));
+            c.flags = row->flags;
+            c.result = row->result;
+            c.others = row->others;
+            c.action = action;
+            c.nested_end = Nest + row->nested.size;
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                           on_access, NULL, 1, 0));
+            OK(uc_emu_start(uc, Code, use + row->use.size, 0, 0));
+            result = read_reg(uc, row->result);
+            TEST_CHECK(c.calls == 1 && result == expected);
+            TEST_MSG("%s, the callback %s: %u calls, result %u, not %u",
+                     row->name, actions[action], c.calls, (unsigned)result,
+                     (unsigned)expected);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+static bool on_failure(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                       int64_t value, void *user_data)
+{
+    if (type == UC_MEM_WRITE_PROT) {
+        OK(uc_mem_protect(uc, ReadOnly, Size, UC_PROT_ALL));
+    } else {
+        OK(uc_mem_map(uc, Hole, Size, UC_PROT_ALL));
+    }
+    act(uc);
+    return true;
+}
+
+static uint64_t device_read(uc_engine *uc, uint64_t at, unsigned size,
+                            void *user_data)
+{
+    act(uc);
+    return 1;
+}
+
+static void device_write(uc_engine *uc, uint64_t at, unsigned size,
+                         uint64_t value, void *user_data)
+{
+    act(uc);
+}
+
+static uint32_t on_in(uc_engine *uc, uint32_t port, int size, void *user_data)
+{
+    act(uc);
+    return 7;
+}
+
+static void on_out(uc_engine *uc, uint32_t port, int size, uint32_t value,
+                   void *user_data)
+{
+    act(uc);
+}
+
+static int on_cpuid(uc_engine *uc, void *user_data)
+{
+    act(uc);
+    return 1;
+}
+
+static void on_syscall(uc_engine *uc, void *user_data)
+{
+    act(uc);
+}
+
+static void on_interrupt(uc_engine *uc, uint32_t number, void *user_data)
+{
+    act(uc);
+}
+
+static void on_code(uc_engine *uc, uint64_t at, uint32_t size, void *user_data)
+{
+    if (at == c.at) {
+        act(uc);
+    }
+}
+
+static bool on_tlb(uc_engine *uc, uint64_t at, uc_mem_type type,
+                   uc_tlb_entry *result, void *user_data)
+{
+    result->paddr = at >= Virtual ? at - Virtual + Data : at;
+    result->perms = UC_PROT_ALL;
+    if (at >= Virtual) {
+        act(uc);
+    }
+    return true;
+}
+
+struct x86_row {
+    struct code code;
+    uint64_t rdi;
+    int type, insn;
+    void *callback;
+};
+
+static const struct x86_row x86_rows[] = {
+    {CODE("device read", "\x8b\x37"), Device, 0, 0, NULL},
+    {CODE("device write", "\x89\x37"), Device, 0, 0, NULL},
+    {CODE("fxsave to a device", "\x0f\xae\7"), Device, 0, 0, NULL},
+    {CODE("unmapped read", "\x8b\x37"), Hole, UC_HOOK_MEM_READ_UNMAPPED, 0,
+     (void *)on_failure},
+    {CODE("unmapped write", "\x89\x37"), Hole, UC_HOOK_MEM_WRITE_UNMAPPED, 0,
+     (void *)on_failure},
+    {CODE("protected write", "\x89\x37"), ReadOnly, UC_HOOK_MEM_WRITE_PROT, 0,
+     (void *)on_failure},
+    {CODE("TLB fill of a read", "\x8b\x37"), Virtual, UC_HOOK_TLB_FILL, 0,
+     (void *)on_tlb},
+    {CODE("TLB fill of a write", "\x89\x37"), Virtual, UC_HOOK_TLB_FILL, 0,
+     (void *)on_tlb},
+    {CODE("read", "\x8b\x37"), Data, UC_HOOK_MEM_READ, 0, (void *)on_access},
+    {CODE("read, told behind it", "\x8b\x37"), Data, UC_HOOK_MEM_READ_AFTER, 0,
+     (void *)on_access},
+    {CODE("write", "\x89\x37"), Data, UC_HOOK_MEM_WRITE, 0, (void *)on_access},
+    {CODE("movsb", "\xa4"), Data, UC_HOOK_MEM_READ, 0, (void *)on_access},
+    {CODE("push", "\x56"), Data, UC_HOOK_MEM_WRITE, 0, (void *)on_access},
+    {CODE("fxsave", "\x0f\xae\7"), Data, UC_HOOK_MEM_WRITE, 0,
+     (void *)on_access},
+    {CODE("in", "\xe4\x10"), Data, UC_HOOK_INSN, UC_X86_INS_IN, (void *)on_in},
+    {CODE("in dx", "\xed"), Data, UC_HOOK_INSN, UC_X86_INS_IN, (void *)on_in},
+    {CODE("insb", "\x6c"), Data, UC_HOOK_INSN, UC_X86_INS_IN, (void *)on_in},
+    {CODE("rep insb", "\xf3\x6c"), Data, UC_HOOK_INSN, UC_X86_INS_IN,
+     (void *)on_in},
+    {CODE("out", "\xe6\x10"), Data, UC_HOOK_INSN, UC_X86_INS_OUT,
+     (void *)on_out},
+    {CODE("outsb", "\x6e"), Data, UC_HOOK_INSN, UC_X86_INS_OUT, (void *)on_out},
+    {CODE("cpuid", "\x0f\xa2"), Data, UC_HOOK_INSN, UC_X86_INS_CPUID,
+     (void *)on_cpuid},
+    {CODE("syscall", "\x0f\5"), Data, UC_HOOK_INSN, UC_X86_INS_SYSCALL,
+     (void *)on_syscall},
+    {CODE("int 0x80", "\xcd\x80"), Data, UC_HOOK_INTR, 0, (void *)on_interrupt},
+    {CODE("code hook", "\x8b\x37"), Data, UC_HOOK_CODE, 0, (void *)on_code},
+};
+
+/* The translator keeps the flags of each of these in another way. */
+static const struct code x86_sets[] = {
+    CODE("cmp", "\x39\xd8"),   CODE("add", "\1\xd8"),
+    CODE("and", "\x21\xd8"),   CODE("inc", "\xff\xc0"),
+    CODE("shl", "\xc1\xe0\3"), CODE("imul", "\x0f\xaf\xc3"),
+    CODE("stc", "\xf9"),       CODE("sbb", "\x19\xd8"),
+};
+
+/* The result is in RDX, which is 0x10. */
+static const struct code x86_uses[] = {
+    CODE("pushfq; pop rdx", "\x9c\x5a"),
+    CODE("setc dl; setz dh", "\x0f\x92\xc2\x0f\x94\xc6"),
+    CODE("adc edx, edx", "\x11\xd2"),
+};
+
+enum { Carry = 1, Zero = 0x40, Status = 0x8d5, Stack = Data + 0x800 };
+
+static uint64_t x86_result(unsigned use, uint64_t flags)
+{
+    return use == 0   ? flags & Status
+           : use == 1 ? (flags & Carry) | (flags & Zero ? 0x100 : 0)
+                      : 0x20 + (flags & Carry);
+}
+
+/* Runs the instruction that sets the flags, then the row's one if there is
+ * one, then what uses them. */
+static uint64_t x86_run(const struct x86_row *row, unsigned set, unsigned use)
+{
+    static const struct {
+        int reg;
+        uint64_t value;
+    } regs[] = {
+        {UC_X86_REG_RAX, 0x80000001}, {UC_X86_REG_RBX, 0x80000003},
+        {UC_X86_REG_RCX, 1},          {UC_X86_REG_RDX, 0x10},
+        {UC_X86_REG_RSI, Data},       {UC_X86_REG_RSP, Stack},
+        {UC_X86_REG_EFLAGS, 0x202},
+    };
+    const uint64_t rdi = row ? row->rdi : Data;
+    uint64_t end = Code, result;
+    uc_engine *uc;
+    uc_hook hook;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, 2 * Size, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Size, UC_PROT_ALL));
+    OK(uc_mem_map(uc, ReadOnly, Size, UC_PROT_READ));
+    OK(uc_mmio_map(uc, Device, Size, device_read, NULL, device_write, NULL));
+    OK(uc_mem_write(uc, end, x86_sets[set].bytes, x86_sets[set].size));
+    end += x86_sets[set].size;
+    if (row) {
+        c.at = end;
+        OK(uc_mem_write(uc, end, row->code.bytes, row->code.size));
+        end += row->code.size;
+        if (row->type == UC_HOOK_TLB_FILL) {
+            OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+        }
+        if (row->type) {
+            OK(uc_hook_add(uc, &hook, row->type, row->callback, NULL, 1, 0,
+                           row->insn));
+        }
+    }
+    OK(uc_mem_write(uc, end, x86_uses[use].bytes, x86_uses[use].size));
+    end += x86_uses[use].size;
+    /* xor eax, eax; sub eax, 1 */
+    OK(uc_mem_write(uc, Nest, "\x31\xc0\x83\xe8\1", 5));
+    c.nested_end = Nest + 5;
+    for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+        OK(uc_reg_write(uc, regs[i].reg, &regs[i].value));
+    }
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &rdi));
+    OK(uc_emu_start(uc, Code, end, 0, 0));
+    result = read_reg(uc, UC_X86_REG_RDX);
+    OK(uc_close(uc));
+    return use == 0 ? result & Status : result;
+}
+
+static void test_callback_x86_flags(void)
+{
+    const size_t kinds = sizeof(x86_rows) / sizeof(x86_rows[0]);
+    const unsigned sets = sizeof(x86_sets) / sizeof(x86_sets[0]);
+    const unsigned uses = sizeof(x86_uses) / sizeof(x86_uses[0]);
+
+    if (!uc_arch_supported(UC_ARCH_X86)) {
+        return;
+    }
+    for (size_t i = 0; i < kinds * sets * uses * Actions; i++) {
+        const struct x86_row *row = &x86_rows[i / (sets * uses * Actions)];
+        const unsigned set = i / (uses * Actions) % sets;
+        const unsigned use = i / Actions % uses;
+        const enum action action = i % Actions;
+        const uint64_t flags = x86_run(NULL, set, 0);
+        const uint64_t others = action == WriteOther ? Status : 0;
+        const uint64_t expected = x86_result(use, flags ^ others);
+        uint64_t result;
+
+        if (action == WriteOther && !row->type) {
+            continue; /* a device's callback changes no flags */
+        }
+        memset(&c, 0, sizeof(c));
+        c.flags = UC_X86_REG_EFLAGS;
+        c.result = UC_X86_REG_RAX;
+        c.others = others;
+        c.action = action;
+        result = x86_run(row, set, use);
+        TEST_CHECK(c.calls && (c.seen & Status) == flags && result == expected);
+        TEST_MSG("%s; %s; %s, the callback %s: it saw %x, not %x, and the "
+                 "result is %x, not %x",
+                 x86_sets[set].name, row->code.name, x86_uses[use].name,
+                 actions[action], (unsigned)(c.seen & Status), (unsigned)flags,
+                 (unsigned)result, (unsigned)expected);
+    }
+}
+
+TEST_LIST = {{"test_callback_condition_codes", test_callback_condition_codes},
+             {"test_callback_x86_flags", test_callback_x86_flags},
+             {NULL, NULL}};

@@ -17,6 +17,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-25: uc_lazy_flags_value. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -837,6 +838,11 @@ uint32_t cpu_m68k_get_ccr(CPUM68KState *env)
     v = v >> 31;
 
     return x * CCF_X + n * CCF_N + z * CCF_Z + v * CCF_V + c * CCF_C;
+}
+
+uint64_t uc_lazy_flags_value(CPUM68KState *env)
+{
+    return cpu_m68k_get_ccr(env);
 }
 
 uint32_t HELPER(get_ccr)(CPUM68KState *env)

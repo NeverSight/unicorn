@@ -121,6 +121,65 @@ static inline void uc_block_state(CPUArchState *env,
 #endif
 }
 
+/* x86, SPARC, s390x and m68k keep the operands of the last instruction that
+ * set the flags, and the code of a block knows which operation they belong
+ * to. A callback that writes the flags, be it the ones it has read, or that
+ * starts a run and puts the registers back, leaves other operands for the
+ * same flags. The block gets its own again. Memory hooks do not need this:
+ * the code around an access that has some takes the flags from the CPU
+ * state (UC_MEMORY_HOOKS). */
+#if defined(TARGET_I386) || defined(TARGET_SPARC) ||                          \
+    defined(TARGET_S390X) || defined(TARGET_M68K)
+#define UC_HAS_LAZY_FLAGS 1
+#endif
+
+typedef struct UCLazyFlags {
+#if defined(TARGET_I386)
+    target_ulong dst, src, src2;
+    uint32_t op;
+#elif defined(TARGET_SPARC)
+    target_ulong dst, src, src2;
+    uint32_t op, psr;
+#ifdef TARGET_SPARC64
+    uint32_t xcc;
+#endif
+#elif defined(TARGET_S390X)
+    uint64_t dst, src, vr;
+    uint32_t op;
+#elif defined(TARGET_M68K)
+    uint32_t op, x, n, v, c, z;
+#else
+    char unused;
+#endif
+} UCLazyFlags;
+
+#ifdef UC_HAS_LAZY_FLAGS
+#if defined(TARGET_I386)
+#define UC_LAZY_FLAGS(X)                                                       \
+    X(dst, cc_dst) X(src, cc_src) X(src2, cc_src2) X(op, cc_op)
+#elif defined(TARGET_SPARC64)
+#define UC_LAZY_FLAGS(X)                                                       \
+    X(dst, cc_dst) X(src, cc_src) X(src2, cc_src2) X(op, cc_op) X(psr, psr)    \
+    X(xcc, xcc)
+#elif defined(TARGET_SPARC)
+#define UC_LAZY_FLAGS(X)                                                       \
+    X(dst, cc_dst) X(src, cc_src) X(src2, cc_src2) X(op, cc_op) X(psr, psr)
+#elif defined(TARGET_S390X)
+#define UC_LAZY_FLAGS(X)                                                       \
+    X(dst, cc_dst) X(src, cc_src) X(vr, cc_vr) X(op, cc_op)
+#else
+#define UC_LAZY_FLAGS(X)                                                       \
+    X(op, cc_op) X(x, cc_x) X(n, cc_n) X(v, cc_v) X(c, cc_c) X(z, cc_z)
+#endif
+#define UC_LAZY_FLAGS_SAVE(field, name) flags->field = env->name;
+#define UC_LAZY_FLAGS_LOAD(field, name) env->name = flags->field;
+#define UC_LAZY_FLAGS_SAME(field, name) && env->name == flags->field
+
+/* The flags. This may bring the operands into another form. */
+uint64_t uc_lazy_flags_value(CPUArchState *env);
+bool uc_lazy_flags_changed(CPUArchState *env, const UCLazyFlags *flags);
+#endif
+
 /* Leave the block that called for the PC in the CPU state. */
 QEMU_NORETURN void leave_for_new_pc(uc_engine *uc, uintptr_t retaddr);
 /* Behind the callbacks of an access, with the state in front of the
@@ -128,6 +187,32 @@ QEMU_NORETURN void leave_for_new_pc(uc_engine *uc, uintptr_t retaddr);
  * stopped it where MAY_STOP allows that and the instruction can start over. */
 void leave_at_hook(uc_engine *uc, CPUArchState *env, bool may_stop,
                    uintptr_t retaddr);
+
+/* After the state has been synchronized for a callback. */
+static inline void uc_lazy_flags_save(CPUArchState *env, UCLazyFlags *flags)
+{
+#ifdef UC_HAS_LAZY_FLAGS
+    UC_LAZY_FLAGS(UC_LAZY_FLAGS_SAVE)
+#else
+    (void)env;
+    (void)flags;
+#endif
+}
+
+/* When the callback has returned. True if the flags are others now, which
+ * the block will not notice before it ends. */
+static inline bool uc_lazy_flags_resume(CPUArchState *env,
+                                        const UCLazyFlags *flags)
+{
+#ifdef UC_HAS_LAZY_FLAGS
+    return !(true UC_LAZY_FLAGS(UC_LAZY_FLAGS_SAME)) &&
+           uc_lazy_flags_changed(env, flags);
+#else
+    (void)env;
+    (void)flags;
+    return false;
+#endif
+}
 
 /* Whether the guest translates its own addresses. Its page tables can refuse
  * an access then, which writes its fault registers. */

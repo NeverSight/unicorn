@@ -1333,6 +1333,8 @@ helper_stqcx_be_parallel \
 
 x86_64_SYMBOLS="
 helper_ins \
+uc_lazy_flags_changed \
+uc_lazy_flags_value \
 cpu_get_tsc \
 x86_cpu_get_memory_mapping \
 cpu_x86_update_dr7 \
@@ -5593,6 +5595,8 @@ mips64_SYMBOLS=${mips_SYMBOLS}
 mips64el_SYMBOLS=${mips_SYMBOLS}
 
 sparc_SYMBOLS="
+uc_lazy_flags_changed \
+uc_lazy_flags_value \
 helper_compute_psr \
 helper_compute_C_icc \
 cpu_sparc_set_id \
@@ -5736,6 +5740,8 @@ helper_retry \
 sparc64_SYMBOLS=${sparc_SYMBOLS}
 
 m68k_SYMBOLS="
+uc_lazy_flags_changed \
+uc_lazy_flags_value \
 cpu_m68k_init \
 helper_reds32 \
 helper_redf32 \
@@ -6784,6 +6790,8 @@ helper_dxexq \
 ppc64_SYMBOLS=${ppc_SYMBOLS}
 
 s390x_SYMBOLS="helper_uc_s390x_exit \
+uc_lazy_flags_changed \
+uc_lazy_flags_value \
 tcg_s390_tod_updated \
 tcg_s390_program_interrupt \
 tcg_s390_data_exception \

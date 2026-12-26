@@ -1223,6 +1223,8 @@ static QEMU_NOINLINE bool event_handled(uc_engine *uc, uc_hook_idx index,
 {
     CPUArchState *env = uc->cpu->env_ptr;
     struct list_item *item;
+    UCLazyFlags flags;
+    bool called = false;
     bool handled = false;
 
     for (item = uc->hook[index].head; item; item = item->next) {
@@ -1232,6 +1234,10 @@ static QEMU_NOINLINE bool event_handled(uc_engine *uc, uc_hook_idx index,
             continue;
         }
         hook_sync(uc, env, retaddr, sync, false);
+        if (!called) {
+            uc_lazy_flags_save(env, &flags);
+            called = true;
+        }
         JIT_CALLBACK_GUARD_VAR(handled, ((uc_cb_eventmem_t)hook->callback)(
                                             uc, type, addr, size, value,
                                             hook->user_data));
@@ -1241,6 +1247,12 @@ static QEMU_NOINLINE bool event_handled(uc_engine *uc, uc_hook_idx index,
     }
     if (handled) {
         uc->invalid_error = UC_ERR_OK;
+        if (uc_lazy_flags_resume(env, &flags) && retaddr) {
+            /* The code of the block would not see the flags the callback
+             * wrote. The instruction has done nothing yet: it begins again,
+             * in a block that starts with them. */
+            leave_for_new_pc(uc, retaddr);
+        }
         hook_resume(uc, env, sync, false, retaddr);
     }
     return handled;
@@ -1267,6 +1279,7 @@ static uint64_t io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
     uint64_t val;
     MemTxResult r;
     HookSync sync = {false};
+    UCLazyFlags flags;
 
     section = iotlb_to_section(cpu, iotlbentry->addr, iotlbentry->attrs);
     mr = section->mr;
@@ -1274,8 +1287,10 @@ static uint64_t io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
     cpu->mem_io_pc = retaddr;
 
     hook_sync(uc, env, retaddr, &sync, true);
+    uc_lazy_flags_save(env, &flags);
     r = memory_region_dispatch_read(uc, mr, mr_offset, &val, op, iotlbentry->attrs);
     device_accessed(cpu);
+    uc_lazy_flags_resume(env, &flags);
     hook_resume(uc, env, &sync, true, retaddr);
     if (r != MEMTX_OK) {
 #if 0
@@ -1302,6 +1317,7 @@ static void io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
     MemoryRegion *mr;
     MemTxResult r;
     HookSync sync = {false};
+    UCLazyFlags flags;
 
     section = iotlb_to_section(cpu, iotlbentry->addr, iotlbentry->attrs);
     mr = section->mr;
@@ -1309,8 +1325,10 @@ static void io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
     cpu->mem_io_pc = retaddr;
 
     hook_sync(uc, env, retaddr, &sync, true);
+    uc_lazy_flags_save(env, &flags);
     r = memory_region_dispatch_write(uc, mr, mr_offset, val, op, iotlbentry->attrs);
     device_accessed(cpu);
+    uc_lazy_flags_resume(env, &flags);
     hook_resume(uc, env, &sync, true, retaddr);
     if (r != MEMTX_OK) {
 #if 0

@@ -5,6 +5,7 @@
  *  Copyright (c) 2009 Alexander Graf
  *  Modified by NeverD contributors, 2026-12-23: the condition codes of the
  *  multiplies that check overflow, from upstream QEMU.
+ *  Modified by NeverD contributors, 2026-12-25: uc_lazy_flags_value.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -561,6 +562,11 @@ uint32_t calc_cc(CPUS390XState *env, uint32_t cc_op, uint64_t src, uint64_t dst,
                  uint64_t vr)
 {
     return do_calc_cc(env, cc_op, src, dst, vr);
+}
+
+uint64_t uc_lazy_flags_value(CPUS390XState *env)
+{
+    return do_calc_cc(env, env->cc_op, env->cc_src, env->cc_dst, env->cc_vr);
 }
 
 uint32_t HELPER(calc_cc)(CPUS390XState *env, uint32_t cc_op, uint64_t src,
