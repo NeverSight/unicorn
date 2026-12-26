@@ -668,6 +668,44 @@ static void test_tricore_denormal_results(void)
     }
 }
 
+/* updfl d2: D2[15:8] selects the flags and the bits of the rounding mode that
+ * D2[7:0] replaces. The others stay as they are, and the next operation rounds
+ * in the new mode. */
+static void test_tricore_updfl(void)
+{
+    /* updfl d2; add.f d4, d5, d6 */
+    static const uint32_t insns[] = {0x20c1024b, 0x4521066b};
+    static const struct {
+        uint32_t flags, d2, want;
+    } rows[] = {{0xfc, 0x0000, 0xfc}, {0xfc, 0x80ff, 0xfc},
+                {0xfc, 0xff00, 0},    {0xfc, 0x5400, 0xa8},
+                {0x00, 0xa8ff, 0xa8}, {0x00, 0x00ff, 0},
+                {0xff, 0x0300, 0xfc}, {0x00, 0x0301, 0x01},
+                {0x01, 0x0302, 0x02}, {0x02, 0x0101, 0x03}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        RegValue regs[] = {{UC_TRICORE_REG_PSW, PSW0 | rows[i].flags << 24},
+                           {UC_TRICORE_REG_D2, rows[i].d2 | 0xabcd0000},
+                           {UC_TRICORE_REG_D5, 0x3f800000},
+                           {UC_TRICORE_REG_D6, 0x30800000}};
+        uc_engine *uc = run(insns, sizeof(insns), regs, 4, 1);
+        const uint32_t psw = reg(uc, UC_TRICORE_REG_PSW);
+        /* 1 + 2^-30 is above 1 if it is rounded up. */
+        const uint32_t sum = 0x3f800000 + ((rows[i].want & 3) == 1);
+        uint32_t d4;
+
+        TEST_CHECK(psw == (PSW0 | rows[i].want << 24));
+        TEST_MSG("flags %02x, d2 %04x: PSW %08x", rows[i].flags, rows[i].d2,
+                 psw);
+        OK(uc_emu_start(uc, PC0 + 4, code + 0xfffe, 0, 1));
+        d4 = reg(uc, UC_TRICORE_REG_D4);
+        TEST_CHECK(d4 == sum);
+        TEST_MSG("flags %02x, d2 %04x: sum %08x", rows[i].flags, rows[i].d2,
+                 d4);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_mtcr_icr_in_block", test_tricore_mtcr_icr_in_block},
              {"test_tricore_call_pcxi_layout", test_tricore_call_pcxi_layout},
@@ -686,4 +724,5 @@ TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_circular_aln_trap", test_tricore_circular_aln_trap},
              {"test_tricore_syscall", test_tricore_syscall},
              {"test_tricore_denormal_results", test_tricore_denormal_results},
+             {"test_tricore_updfl", test_tricore_updfl},
              {NULL, NULL}};
