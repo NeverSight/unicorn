@@ -561,6 +561,10 @@ struct uc_struct {
      * state, has made blocks while there was no memory hook to change them.
      * The first such hook drops the blocks. */
     bool unwatched_flags;
+    /* Blocks call C helpers that access memory, and do not ask behind them
+     * what a callback has asked for: there was no memory hook, and no device.
+     * The first of either drops the blocks. */
+    bool unwatched_helpers;
 };
 
 /* The epoch of a change that uc_ctl_flush_tb has to know of. The blocks keep

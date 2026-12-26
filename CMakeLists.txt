@@ -1430,6 +1430,7 @@ list(APPEND UNICORN_TEST_FILE
     test_delay_slots
     test_insn_hooks
     test_invalid_handled
+    test_helper_stops
     test_lookup_callbacks
     test_nested_run
     test_nested_state

@@ -2951,11 +2951,14 @@ static bool load_replaces(TCGContext *tcg_ctx, const TCGTemp *ts, TCGv addr)
 }
 
 /* Around the call of a C helper that accesses memory. No check stands behind
- * the accesses it makes: where they have hooks, one stands behind the
- * instruction. */
+ * the accesses it makes: where they have hooks, or may be those of a device,
+ * one stands behind the instruction. */
 void uc_helper_accesses(TCGContext *tcg_ctx, bool begins)
 {
-    if (!(tcg_ctx->uc->hook_mask & UC_MEMORY_HOOKS)) {
+    uc_engine *uc = tcg_ctx->uc;
+
+    if (!(uc->hook_mask & UC_MEMORY_HOOKS) && !uc->mapped_mmio_count) {
+        uc->unwatched_helpers = true;
         return;
     }
     if (begins) {
