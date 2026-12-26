@@ -20,6 +20,8 @@
    instruction fixes from later QEMU and circular addressing. */
 /* Modified by NeverD contributors, 2026-12-25: SYSCALL traps; the base
    register is written behind the access. */
+/* Modified by NeverD contributors, 2026-12-26: traps as the architecture manual
+   describes them. */
 
 /*
    Modified for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
@@ -3514,7 +3516,7 @@ static void gen_goto_tb(DisasContext *ctx, int n, target_ulong dest)
     }
 }
 
-static void generate_trap(DisasContext *ctx, int class, int tin)
+static void gen_raise_trap(DisasContext *ctx, int class, int tin)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
 
@@ -3523,10 +3525,29 @@ static void generate_trap(DisasContext *ctx, int class, int tin)
 
     gen_save_pc(ctx, ctx->base.pc_next);
     gen_helper_raise_exception_sync(tcg_ctx, tcg_ctx->cpu_env, classtemp, tintemp);
-    ctx->base.is_jmp = DISAS_NORETURN;
 
     tcg_temp_free(tcg_ctx, classtemp);
     tcg_temp_free(tcg_ctx, tintemp);
+}
+
+/* The instruction does nothing but trap: the block ends here. */
+static void generate_trap(DisasContext *ctx, int class, int tin)
+{
+    gen_raise_trap(ctx, class, tin);
+    ctx->base.is_jmp = DISAS_NORETURN;
+}
+
+/* The instruction traps if bit 31 of a status flag is set, and otherwise the
+ * block goes on. It used to end here in both cases, without a way out: the
+ * instruction was run again and again for as long as the flag was clear. */
+static void gen_trap_if_set(DisasContext *ctx, TCGv flag, int class, int tin)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGLabel *clear = gen_new_label(tcg_ctx);
+
+    tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_GE, flag, 0, clear);
+    gen_raise_trap(ctx, class, tin);
+    gen_set_label(tcg_ctx, clear);
 }
 
 static inline void gen_branch_cond(DisasContext *ctx, TCGCond cond, TCGv r1,
@@ -9068,16 +9089,10 @@ static void decode_sys_interrupts(DisasContext *ctx)
         }
         break;
     case OPC2_32_SYS_TRAPSV:
-        l1 = gen_new_label(tcg_ctx);
-        tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_GE, tcg_ctx->cpu_PSW_SV, 0, l1);
-        generate_trap(ctx, TRAPC_ASSERT, TIN5_SOVF);
-        gen_set_label(tcg_ctx, l1);
+        gen_trap_if_set(ctx, tcg_ctx->cpu_PSW_SV, TRAPC_ASSERT, TIN5_SOVF);
         break;
     case OPC2_32_SYS_TRAPV:
-        l1 = gen_new_label(tcg_ctx);
-        tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_GE, tcg_ctx->cpu_PSW_V, 0, l1);
-        generate_trap(ctx, TRAPC_ASSERT, TIN5_OVF);
-        gen_set_label(tcg_ctx, l1);
+        gen_trap_if_set(ctx, tcg_ctx->cpu_PSW_V, TRAPC_ASSERT, TIN5_OVF);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
