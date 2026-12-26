@@ -246,8 +246,142 @@ static void test_cache_request_at_pending_state(void)
     }
 }
 
+/* The page of the code that is asked for needs a hook. What the hook asks for
+ * is for the run whose callback has made the request. The request goes on. */
+enum { WritesPC, Stops, Asks };
+
+static const char *const asks[] = {"a new PC", "a stop"};
+
+static struct {
+    const struct run_target *t;
+    int asks;
+    bool armed, by_tlb;
+    unsigned calls;
+    uc_err err;
+    uc_tb tb;
+} r;
+
+static void ask_run(uc_engine *uc)
+{
+    if (r.calls++) {
+        return; /* for the entry that the hook of the fetch has dropped */
+    }
+    switch (r.asks) {
+    case WritesPC:
+        run_target_write(uc, r.t->pc, (Code + 0x800) | r.t->isa_bit);
+        break;
+    default:
+        OK(uc_emu_stop(uc));
+        break;
+    }
+}
+
+static bool on_fetch(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                     int64_t value, void *user_data)
+{
+    if (at < Asked) {
+        return false;
+    }
+    OK(uc_mem_protect(uc, Asked, End - Asked, UC_PROT_ALL));
+    if (!r.by_tlb) {
+        ask_run(uc);
+    }
+    return true;
+}
+
+static bool on_fill(uc_engine *uc, uint64_t at, uc_mem_type type,
+                    uc_tlb_entry *result, void *user_data)
+{
+    result->paddr = at;
+    result->perms = UC_PROT_ALL;
+    if (r.armed && r.by_tlb && at >= Asked) {
+        ask_run(uc);
+    }
+    return true;
+}
+
+static void on_request(uc_engine *uc, uint64_t at, uint32_t size,
+                       void *user_data)
+{
+    if (r.armed) {
+        r.err = uc_ctl_request_cache(uc, Asked | r.t->isa_bit, &r.tb);
+        r.armed = false;
+    }
+}
+
+/* A run that goes on past its code ends. */
+static void on_loop(uc_engine *uc, uint64_t at, uint32_t size, void *user_data)
+{
+    OK(uc_emu_stop(uc));
+}
+
+static void test_hook_of_request_asks_run(void)
+{
+    enum { At = 5 };
+
+    FOREACH_RUN_TARGET(t)
+    {
+        for (int variant = 0; variant < Asks * 2 * 2; variant++) {
+            const uint64_t end = Code + 0x800 + Count * t->size;
+            const uint64_t at = Code + At * t->size;
+            const uint64_t loop = Code + Count * t->size;
+            const int warm = variant / Asks / 2 * 100;
+            uint64_t value, pc;
+            uc_engine *uc;
+            uc_hook hook;
+            uc_err err;
+
+            memset(&r, 0, sizeof(r));
+            r.t = t;
+            r.asks = variant % Asks;
+            r.by_tlb = variant / Asks % 2;
+            OK(uc_open(t->arch, t->mode, &uc));
+            OK(uc_mem_map(uc, Code, Asked - Code, UC_PROT_ALL));
+            OK(uc_mem_map(uc, Asked, End - Asked, UC_PROT_READ));
+            if (r.by_tlb) {
+                OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+            }
+            OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, on_fill, NULL, 1, 0));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, on_fetch, NULL,
+                           1, 0));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_request, NULL, at, at));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_loop, NULL, loop, loop));
+            run_target_fill(t, uc, Code, Count);
+            OK(uc_mem_write(uc, loop, t->loop, t->loop_size));
+            run_target_fill(t, uc, Code + 0x800, Count);
+            run_target_fill(t, uc, Asked, Count);
+            OK(uc_mem_write(uc, Asked + Count * t->size, t->loop,
+                            t->loop_size));
+            for (int i = 0; i < warm; i++) {
+                OK(uc_emu_start(uc, Code | t->isa_bit, end, 0, Count));
+            }
+            r.armed = true;
+            run_target_write(uc, t->reg, 0);
+            err = uc_emu_start(uc, Code | t->isa_bit, end, 0, 0);
+            value = run_target_read(uc, t->reg);
+            pc = run_target_read(uc, t->pc);
+            TEST_CHECK(!r.err && r.calls && r.tb.pc == Asked);
+            TEST_MSG("%s, a %s that asks for %s: the request gives %s, a "
+                     "block at %llx, with %u calls",
+                     t->name, r.by_tlb ? "TLB fill" : "fetch", asks[r.asks],
+                     uc_strerror(r.err), (unsigned long long)r.tb.pc, r.calls);
+            if (r.asks == WritesPC) {
+                TEST_CHECK(!err && value == At + Count && pc == end);
+            } else {
+                TEST_CHECK(!err && value == At && pc == at);
+            }
+            TEST_MSG("%s, a %s that asks for %s%s: %s, register %u, PC %llx",
+                     t->name, r.by_tlb ? "TLB fill" : "fetch", asks[r.asks],
+                     warm ? ", after other runs" : "", uc_strerror(err),
+                     (unsigned)value, (unsigned long long)pc);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {
     {"test_cache_request_is_first_block", test_cache_request_is_first_block},
+    {"test_hook_of_request_asks_run", test_hook_of_request_asks_run},
     {"test_cache_request_at_pending_state",
      test_cache_request_at_pending_state},
     {NULL, NULL}};

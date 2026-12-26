@@ -13,7 +13,8 @@
  *  Modified by NeverD contributors, 2026-12-25: whether a write is known
  *  to miss the code of its page; uc_ctl_flush_tb keeps the blocks whose
  *  code is unchanged; what a callback does to the translated code leaves
- *  the blocks of the runs around it in place.
+ *  the blocks of the runs around it in place; a cache request makes the
+ *  block that a run would begin with.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1591,6 +1592,7 @@ static QEMU_NOINLINE uc_err make_requested_tb(struct uc_struct *uc,
     const uint16_t icount_high = cpu->icount_decr_ptr->u16.high;
     const int invalid_error = uc->invalid_error;
     const int size_recur_mem = uc->size_recur_mem;
+    const uint8_t insn_state = cpu->uc_insn_state;
     const uint16_t level = uc->nested_level;
     TCGContext *translation;
     uc_err err = UC_ERR_OK;
@@ -1608,6 +1610,8 @@ static QEMU_NOINLINE uc_err make_requested_tb(struct uc_struct *uc,
     uc->invalid_error = UC_ERR_OK;
     uc->size_recur_mem = 0;
     cpu->stopped = false;
+    /* What a hook asks for is for the run around the request, and waits. */
+    cpu->uc_insn_state = UC_INSN_COMPLETES;
 
     if (sigsetjmp(uc->jmp_bufs[level], 0) == 0) {
         TranslationBlock *tb = requested_tb(
@@ -1640,15 +1644,17 @@ static QEMU_NOINLINE uc_err make_requested_tb(struct uc_struct *uc,
     uc->nested_level = level;
     uc->invalid_error = invalid_error;
     uc->size_recur_mem = size_recur_mem;
+    cpu->uc_insn_state = insn_state;
     cpu->stopped = stopped;
     cpu->can_do_io = can_do_io;
     cpu->exception_index = exception_index;
     cpu->exit_request = exit_request;
     cpu->tcg_exit_req = tcg_exit_req;
     cpu->icount_decr_ptr->u16.high = icount_high;
-    /* A timer may have asked the run around the request to stop. */
+    /* A hook of the fetch, or a timer, may have asked the run around the
+     * request for something. */
     smp_mb();
-    if (level && uc->stop_request) {
+    if (level && (uc->stop_request || uc->quit_request)) {
         cpu_exit(cpu);
     }
     /* A hook that a fetch called can have started a run. */
