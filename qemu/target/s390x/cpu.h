@@ -21,6 +21,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-25: the TOD clock. */
 
 #ifndef S390X_CPU_H
 #define S390X_CPU_H
@@ -104,6 +105,9 @@ struct CPUS390XState {
 
     uint64_t gbea;
     uint64_t pp;
+
+    /* The TOD clock. It stands still, at the value SET CLOCK gave it. */
+    uint64_t tod;
 
     /* Fields up to this point are not cleared by normal CPU reset */
     int start_normal_reset_fields;

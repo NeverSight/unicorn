@@ -163,6 +163,7 @@ struct DisasContext {
 
     // Unicorn
     struct uc_struct *uc;
+    TCGOp *insn_start;
 };
 
 /* Information carried about a condition to be evaluated.  */
@@ -2357,6 +2358,7 @@ static DisasJumpType op_csp(DisasContext *s, DisasOps *o)
     cc = tcg_temp_new_i64(tcg_ctx);
     tcg_gen_setcond_i64(tcg_ctx, TCG_COND_NE, cc, o->in1, old);
     tcg_gen_extrl_i64_i32(tcg_ctx, tcg_ctx->cc_op, cc);
+    set_cc_static(s);
 
     /* Write back the output now, so that it happens before the
        following branch, so that we don't need local temps.  */
@@ -4404,6 +4406,8 @@ static DisasJumpType op_soc(DisasContext *s, DisasOps *o)
     int r1;
 
     disas_jcc(s, &c, get_field(s, m3));
+    /* A fault of the store finds the condition code as that left it. */
+    tcg_set_insn_start_param(s->insn_start, 1, s->cc_op);
 
     /* We want to store when the condition is fulfilled, so branch
        out when it's not */
@@ -4613,6 +4617,8 @@ static DisasJumpType op_stck(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_stck(tcg_ctx, o->out, tcg_ctx->cpu_env);
+    /* Here, for a fault to find the condition code as it was. */
+    tcg_gen_qemu_st64(tcg_ctx, o->out, o->addr1, get_mem_index(s));
     /* ??? We don't implement clock states.  */
     gen_op_movi_cc(s, 0);
     return DISAS_NEXT;
@@ -4649,8 +4655,7 @@ static DisasJumpType op_stcke(DisasContext *s, DisasOps *o)
 static DisasJumpType op_sck(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    tcg_gen_qemu_ld_i64(tcg_ctx, o->in1, o->addr1, get_mem_index(s), MO_TEQ | MO_ALIGN);
-    gen_helper_sck(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, o->in1);
+    gen_helper_sck(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, o->in2);
     set_cc_static(s);
     return DISAS_NEXT;
 }
@@ -5235,7 +5240,7 @@ static DisasJumpType op_tr(DisasContext *s, DisasOps *o)
     TCGv_i32 l = tcg_const_i32(tcg_ctx, get_field(s, l1));
     gen_helper_tr(tcg_ctx, tcg_ctx->cpu_env, l, o->addr1, o->in2);
     tcg_temp_free_i32(tcg_ctx, l);
-    set_cc_static(s);
+    /* The condition code stays, computed or not. */
     return DISAS_NEXT;
 }
 
@@ -6948,6 +6953,7 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
 
     /* Emit insn_start now that we know the ILEN.  */
     tcg_gen_insn_start(tcg_ctx, s->base.pc_next, s->cc_op, s->ilen);
+    s->insn_start = tcg_last_op(tcg_ctx);
 
     // Unicorn: trace this instruction on request
     if (hooked) {

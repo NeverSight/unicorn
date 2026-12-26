@@ -17,6 +17,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-25: SET CLOCK sets what STORE
+ * CLOCK reads; STFL stores with an ordinary access. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -73,7 +75,7 @@ uint64_t HELPER(stck)(CPUS390XState *env)
     tdc->get(td, &tod, &error_abort);
     return tod.low;
 #endif
-    return 0;
+    return env->tod;
 }
 
 /* SCLP service call */
@@ -170,9 +172,8 @@ static void update_ckc_timer(CPUS390XState *env)
 /* Set Clock Comparator */
 void HELPER(sckc)(CPUS390XState *env, uint64_t ckc)
 {
-#if 0
     env->ckc = ckc;
-
+#if 0
     qemu_mutex_lock_iothread();
     update_ckc_timer(env);
     qemu_mutex_unlock_iothread();
@@ -202,6 +203,7 @@ uint32_t HELPER(sck)(CPUS390XState *env, uint64_t tod_low)
     qemu_mutex_unlock_iothread();
 #endif
 
+    env->tod = tod_low;
     return 0;
 }
 
@@ -675,14 +677,25 @@ static void prepare_stfl(void)
 #endif
 }
 
+/* An ordinary store, which hooks see and which fails where no memory is
+ * mapped. Low-address protection does not apply to it. */
 void HELPER(stfl)(CPUS390XState *env)
 {
-    LowCore *lowcore;
+    const uint64_t addr = offsetof(LowCore, stfl_fac_list);
+    uint32_t list;
 
-    lowcore = cpu_map_lowcore(env);
     prepare_stfl();
-    memcpy(&lowcore->stfl_fac_list, stfl_bytes, sizeof(lowcore->stfl_fac_list));
-    cpu_unmap_lowcore(env, lowcore);
+    list = ldl_be_p(stfl_bytes);
+    if (env->cregs[0] & CR0_LOWPROT) {
+#ifdef UNICORN_ARCH_POSTFIX
+        glue(stl_phys, UNICORN_ARCH_POSTFIX)(env->uc, env_cpu(env)->as,
+                                             env->psa + addr, list);
+#else
+        stl_phys(env->uc, env_cpu(env)->as, env->psa + addr, list);
+#endif
+        return;
+    }
+    cpu_stl_mmuidx_ra(env, addr, list, MMU_REAL_IDX, GETPC());
 }
 
 uint32_t HELPER(stfle)(CPUS390XState *env, uint64_t addr)
