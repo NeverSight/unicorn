@@ -33,7 +33,7 @@
    Modified by NeverD contributors, 2026-12-26: a twin load changes its
    registers behind both accesses; a branch in the delay slot of a
    conditional branch; the flags of addxcc and subxcc behind an instruction
-   that clears the carry. */
+   that clears the carry; the registers of block loads and stores. */
 
 #include "qemu/osdep.h"
 
@@ -2630,8 +2630,8 @@ static void gen_ldf_asi(DisasContext *dc, TCGv addr,
         break;
 
     case GET_ASI_BLOCK:
-        /* Valid for lddfa on aligned registers only.  */
-        if (size == 8 && (rd & 7) == 0) {
+        /* Valid for lddfa on aligned registers only: a block is 8 doubles. */
+        if (size == 8 && (rd & 15) == 0) {
             MemOp memop;
             TCGv eight;
             int i;
@@ -2747,8 +2747,8 @@ static void gen_stf_asi(DisasContext *dc, TCGv addr,
         break;
 
     case GET_ASI_BLOCK:
-        /* Valid for stdfa on aligned registers only.  */
-        if (size == 8 && (rd & 7) == 0) {
+        /* Valid for stdfa on aligned registers only: a block is 8 doubles. */
+        if (size == 8 && (rd & 15) == 0) {
             MemOp memop;
             TCGv eight;
             int i;
