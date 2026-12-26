@@ -5291,12 +5291,19 @@ static DisasJumpType op_trtr(DisasContext *s, DisasOps *o)
 static DisasJumpType op_trXX(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv_i32 r1 = tcg_const_i32(tcg_ctx, get_field(s, r1));
-    TCGv_i32 r2 = tcg_const_i32(tcg_ctx, get_field(s, r2));
-    TCGv_i32 sizes = tcg_const_i32(tcg_ctx, s->insn->opc & 3);
-    TCGv_i32 tst = tcg_temp_new_i32(tcg_ctx);
+    TCGv_i32 r1, r2, sizes, tst;
     int m3 = get_field(s, m3);
 
+    /* R1 must be even.  */
+    if (get_field(s, r1) & 1) {
+        gen_program_exception(s, PGM_SPECIFICATION);
+        return DISAS_NORETURN;
+    }
+
+    r1 = tcg_const_i32(tcg_ctx, get_field(s, r1));
+    r2 = tcg_const_i32(tcg_ctx, get_field(s, r2));
+    sizes = tcg_const_i32(tcg_ctx, s->insn->opc & 3);
+    tst = tcg_temp_new_i32(tcg_ctx);
     if (!s390_has_feat(s->uc, S390_FEAT_ETF2_ENH)) {
         m3 = 0;
     }
