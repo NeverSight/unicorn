@@ -31,7 +31,8 @@
    sees; delay slots; a trap that a hook takes goes on behind the
    instruction.
    Modified by NeverD contributors, 2026-12-26: a twin load changes its
-   registers behind both accesses. */
+   registers behind both accesses; a branch in the delay slot of a
+   conditional branch. */
 
 #include "qemu/osdep.h"
 
@@ -988,9 +989,28 @@ static inline void gen_branch2(DisasContext *dc, target_ulong pc1,
 static void gen_branch_a(DisasContext *dc, target_ulong pc1)
 {
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
-    TCGLabel *l1 = gen_new_label(tcg_ctx);
     target_ulong npc = dc->npc;
+    TCGLabel *l1;
 
+    if (npc == DYNAMIC_PC) {
+        /* in the delay slot of another branch */
+        TCGv target = tcg_const_tl(tcg_ctx, pc1);
+        TCGv zero = tcg_const_tl(tcg_ctx, 0);
+
+        tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_pc, tcg_ctx->cpu_npc, 4);
+        tcg_gen_movcond_tl(tcg_ctx, TCG_COND_NE, tcg_ctx->cpu_pc,
+                           tcg_ctx->cpu_cond, zero, tcg_ctx->cpu_npc,
+                           tcg_ctx->cpu_pc);
+        tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_npc, tcg_ctx->cpu_npc, 8);
+        tcg_gen_movcond_tl(tcg_ctx, TCG_COND_NE, tcg_ctx->cpu_npc,
+                           tcg_ctx->cpu_cond, zero, target, tcg_ctx->cpu_npc);
+        tcg_temp_free(tcg_ctx, target);
+        tcg_temp_free(tcg_ctx, zero);
+        dc->pc = DYNAMIC_PC;
+        return;
+    }
+
+    l1 = gen_new_label(tcg_ctx);
     tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_EQ, tcg_ctx->cpu_cond, 0, l1);
 
     gen_goto_tb(dc, 0, npc, pc1);
@@ -1109,6 +1129,25 @@ static inline void gen_mov_pc_npc(DisasContext *dc)
         dc->pc = DYNAMIC_PC;
     } else {
         dc->pc = dc->npc;
+    }
+}
+
+/* A branch that is never taken: its delay slot is next, or if that is
+ * annulled the instruction behind it. */
+static void gen_branch_never(DisasContext *dc, bool annul)
+{
+    if (dc->npc == DYNAMIC_PC || dc->npc == JUMP_PC) {
+        TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+
+        gen_mov_pc_npc(dc);
+        if (annul) {
+            tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_pc, tcg_ctx->cpu_pc, 4);
+        }
+        tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_npc, tcg_ctx->cpu_pc, 4);
+        dc->npc = DYNAMIC_PC;
+    } else {
+        dc->pc = dc->npc + (annul ? 4 : 0);
+        dc->npc = dc->pc + 4;
     }
 }
 
@@ -1470,22 +1509,15 @@ static void do_branch(DisasContext *dc, int32_t offset, uint32_t insn, int cc)
 #endif
     if (cond == 0x0) {
         /* unconditional not taken */
-        if (a) {
-            dc->pc = dc->npc + 4;
-            dc->npc = dc->pc + 4;
-        } else {
-            dc->pc = dc->npc;
-            dc->npc = dc->pc + 4;
-        }
+        gen_branch_never(dc, a);
     } else if (cond == 0x8) {
         /* unconditional taken */
         if (a) {
             dc->pc = target;
             dc->npc = dc->pc + 4;
         } else {
-            dc->pc = dc->npc;
+            gen_mov_pc_npc(dc);
             dc->npc = target;
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_pc, tcg_ctx->cpu_npc);
         }
     } else {
         flush_cond(dc);
@@ -1511,22 +1543,15 @@ static void do_fbranch(DisasContext *dc, int32_t offset, uint32_t insn, int cc)
 #endif
     if (cond == 0x0) {
         /* unconditional not taken */
-        if (a) {
-            dc->pc = dc->npc + 4;
-            dc->npc = dc->pc + 4;
-        } else {
-            dc->pc = dc->npc;
-            dc->npc = dc->pc + 4;
-        }
+        gen_branch_never(dc, a);
     } else if (cond == 0x8) {
         /* unconditional taken */
         if (a) {
             dc->pc = target;
             dc->npc = dc->pc + 4;
         } else {
-            dc->pc = dc->npc;
+            gen_mov_pc_npc(dc);
             dc->npc = target;
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_pc, tcg_ctx->cpu_npc);
         }
     } else {
         flush_cond(dc);
