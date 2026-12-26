@@ -1762,30 +1762,26 @@ static void gen_set_nzcv(TCGContext *tcg_ctx, TCGv_i64 tcg_rt)
 }
 
 
-static TCGLabel *gen_hook_sys(DisasContext *s, uint32_t insn, struct hook *hk)
+/* The hooks of a system instruction, which branch to the label if one of them
+ * has taken its place. */
+static TCGLabel *gen_hook_sys(DisasContext *s, uint32_t insn, int hook_insn)
 {
-    uc_engine *uc = s->uc;
-    TCGContext *tcg_ctx = uc->tcg_ctx;
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGLabel *label = gen_new_label(tcg_ctx);
-    TCGv_i32 tcg_skip, tcg_insn;
-    TCGv_ptr tcg_hk;
-
-    tcg_skip = tcg_temp_new_i32(tcg_ctx);
-    tcg_insn = tcg_const_i32(tcg_ctx, insn);
-    tcg_hk = tcg_const_ptr(tcg_ctx, (void*)hk);
+    TCGv_i32 tcg_skip = tcg_temp_new_i32(tcg_ctx);
+    TCGv_i32 tcg_insn = tcg_const_i32(tcg_ctx, insn);
+    TCGv_i32 tcg_hook_insn = tcg_const_i32(tcg_ctx, hook_insn);
 
     // Sync pc in advance.
     gen_a64_set_pc_im(tcg_ctx, s->pc_curr);
 
-    // Only one hook per instruction for SYS/SYSL/MRS/MSR is allowed.
-    // This is intended and may be extended if it's really necessary.
-    gen_helper_uc_hooksys64(tcg_ctx, tcg_skip, tcg_ctx->cpu_env, tcg_insn, tcg_hk);
-
+    gen_helper_uc_hooksys64(tcg_ctx, tcg_skip, tcg_ctx->cpu_env, tcg_insn,
+                            tcg_hook_insn);
     tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, tcg_skip, 0, label);
-    
+
     tcg_temp_free_i32(tcg_ctx, tcg_skip);
     tcg_temp_free_i32(tcg_ctx, tcg_insn);
-    tcg_temp_free_ptr(tcg_ctx, tcg_hk);
+    tcg_temp_free_i32(tcg_ctx, tcg_hook_insn);
 
     return label;
 }
@@ -1833,46 +1829,15 @@ static void handle_sys(DisasContext *s, uint32_t insn, bool isread,
     uc_engine *uc = s->uc;
     TCGLabel *label = NULL;
     struct hook *hook;
+    const int hook_insn = op0 == 1 ? isread ? UC_ARM64_INS_SYSL
+                                            : UC_ARM64_INS_SYS
+                          : isread ? UC_ARM64_INS_MRS
+                                   : UC_ARM64_INS_MSR;
     HOOK_FOREACH_VAR_DECLARE;
 
     HOOK_FOREACH(uc, hook, UC_HOOK_INSN) {
-        if (hook->to_delete)
-            continue;
-
-        if (!HOOK_BOUND_CHECK(hook, s->pc_curr)) {
-            continue;
-        }
-
-        switch (hook->insn) {
-            case UC_ARM64_INS_MRS: {
-                if (isread && (op0 == 2 || op0 == 3)) {
-                    label = gen_hook_sys(s, insn, hook);
-                }
-                break;
-            }
-            case UC_ARM64_INS_MSR: {
-                if (!isread && (op0 == 2 || op0 == 3)) {
-                    label = gen_hook_sys(s, insn, hook);
-                }
-                break;
-            }
-            case UC_ARM64_INS_SYSL: {
-                if (isread && op0 == 1) {
-                    label = gen_hook_sys(s, insn, hook);
-                }
-                break;
-            }
-            case UC_ARM64_INS_SYS: {
-                if (!isread && op0 == 1) {
-                    label = gen_hook_sys(s, insn, hook);
-                }
-                break;
-            }
-            default:
-                break;
-        }
-
-        if (label) {
+        if (hook->insn == hook_insn && HOOK_BOUND_CHECK(hook, s->pc_curr)) {
+            label = gen_hook_sys(s, insn, hook_insn);
             break;
         }
     }

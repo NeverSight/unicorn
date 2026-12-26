@@ -3,9 +3,9 @@
 #include "unicorn_test.h"
 
 /* What a UC_HOOK_INSN callback asks for holds whatever the other hooks of the
- * instruction are: a stop ends the run behind it, and a new PC is where the run
- * goes on. An IN and a system instruction of AArch64 have their first hook
- * called alone. */
+ * instruction are: each of them is called, the instruction is not executed if
+ * one of them has taken its place, a stop ends the run behind it, and a new PC
+ * is where the run goes on. The value of an IN is that of its first hook. */
 enum { Code = 0x10000, Hooks = 2, Kept = 0x5a5a };
 
 enum kind { Plain, Port, PortWrite, System, Random };
@@ -110,7 +110,8 @@ static int insn_callback(uc_engine *uc, void *user_data)
             break;
         }
     }
-    return 1; /* in the place of the instruction */
+    /* It takes the place of the instruction, and the other one does not. */
+    return self == hooked.actor;
 }
 
 static uint32_t port_callback(uc_engine *uc, uint32_t port, int size,
@@ -137,7 +138,8 @@ static uint32_t system_callback(uc_engine *uc, uc_arm64_reg reg,
     return insn_callback(uc, user_data);
 }
 
-static void add_hook(uc_engine *uc, const struct row *row, int number)
+static uc_hook add_hook(uc_engine *uc, const struct row *row, int number,
+                        bool bounded)
 {
     static int numbers[Hooks] = {0, 1};
     static void *const callbacks[] = {
@@ -147,7 +149,9 @@ static void add_hook(uc_engine *uc, const struct row *row, int number)
     uc_hook hook;
 
     OK(uc_hook_add(uc, &hook, UC_HOOK_INSN, callbacks[row->kind],
-                   &numbers[number], 1, 0, row->insn));
+                   &numbers[number], bounded ? Code : 1, bounded ? Code : 0,
+                   row->insn));
+    return hook;
 }
 
 /* The instruction, and two that count. */
@@ -172,11 +176,6 @@ static uc_engine *machine(const struct row *row)
     return uc;
 }
 
-static bool only_first(const struct row *row)
-{
-    return row->kind == Port || row->kind == System;
-}
-
 static uint64_t read_reg(uc_engine *uc, int reg)
 {
     uint64_t value = 0;
@@ -185,17 +184,17 @@ static uint64_t read_reg(uc_engine *uc, int reg)
     return value;
 }
 
-static void check(const struct row *row)
+static void check(const struct row *row, bool bounded)
 {
     const struct common *c = common(row);
     const uint64_t behind = Code + row->size;
     const uint64_t end = behind + 2 * c->size;
-    const unsigned calls = only_first(row) ? 0 : 1; /* of the second one */
+    const unsigned calls = row->kind == Port ? 0 : 1; /* of the second one */
     uc_engine *uc = machine(row);
     uint64_t pc, count;
 
     for (int i = 0; i < Hooks; i++) {
-        add_hook(uc, row, i);
+        add_hook(uc, row, i, bounded);
     }
     memset(hooked.calls, 0, sizeof(hooked.calls));
     hooked.row = row;
@@ -208,9 +207,9 @@ static void check(const struct row *row)
                count == (hooked.action == Stop    ? 0
                          : hooked.action == NewPC ? 1
                                                   : 2));
-    TEST_MSG("%s, hook %d %s: %u and %u calls, PC +%llx, %llu "
+    TEST_MSG("%s, %shook %d %s: %u and %u calls, PC +%llx, %llu "
              "instructions behind it",
-             row->name, hooked.actor,
+             row->name, bounded ? "bounded " : "", hooked.actor,
              hooked.action == Stop    ? "stops"
              : hooked.action == NewPC ? "writes the PC"
                                       : "does nothing",
@@ -218,7 +217,8 @@ static void check(const struct row *row)
              (unsigned long long)count);
     if (row->result) {
         TEST_CHECK(read_reg(uc, row->result) == Kept);
-        TEST_MSG("%s, its place is taken: it wrote its result", row->name);
+        TEST_MSG("%s, %shook %d takes its place: it wrote its result",
+                 row->name, bounded ? "bounded " : "", hooked.actor);
     }
     if (hooked.action == Stop) {
         OK(uc_emu_start(uc, pc | (uint64_t)row->isa_bit, end, 0, 0));
@@ -234,15 +234,49 @@ static void test_insn_hook_actions(void)
         if (!uc_arch_supported(rows[i].arch)) {
             continue;
         }
-        for (int variant = 0; variant < Hooks * Actions; variant++) {
-            hooked.action = variant / Hooks;
-            hooked.actor = variant % Hooks;
-            if (!only_first(&rows[i]) || hooked.actor == 0) {
-                check(&rows[i]);
+        for (int variant = 0; variant < 2 * Hooks * Actions; variant++) {
+            hooked.action = variant / 2 / Hooks;
+            hooked.actor = variant / 2 % Hooks;
+            if (rows[i].kind != Port || hooked.actor == 0) {
+                check(&rows[i], variant & 1);
             }
         }
     }
 }
 
+/* A hook that is added when the instruction has been executed is called the
+ * next time, and one that is removed is not. */
+static void test_insn_hook_added_late(void)
+{
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const struct row *row = &rows[i];
+        const uint64_t begin = Code | (uint64_t)row->isa_bit;
+        const uint64_t end = Code + row->size;
+        unsigned added, removed;
+        uc_engine *uc;
+        uc_hook hook;
+
+        if (!uc_arch_supported(row->arch)) {
+            continue;
+        }
+        uc = machine(row);
+        memset(&hooked, 0, sizeof(hooked));
+        hooked.row = row;
+        /* Some raise an exception without a hook. */
+        uc_emu_start(uc, begin, end, 0, 0);
+        hook = add_hook(uc, row, 0, false);
+        OK(uc_emu_start(uc, begin, end, 0, 0));
+        added = hooked.calls[0];
+        OK(uc_hook_del(uc, hook));
+        uc_emu_start(uc, begin, end, 0, 0);
+        removed = hooked.calls[0] - added;
+        TEST_CHECK(added == 1 && removed == 0);
+        TEST_MSG("%s: %u calls, and %u when the hook is removed", row->name,
+                 added, removed);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_insn_hook_actions", test_insn_hook_actions},
+             {"test_insn_hook_added_late", test_insn_hook_added_late},
              {NULL, NULL}};

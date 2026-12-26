@@ -2561,6 +2561,11 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         }
 
         adjust_hook_entries(uc, UC_HOOK_INSN_IDX, 1);
+        if (uc->arch == UC_ARCH_ARM64) {
+            /* Whether a system instruction has a hook is decided when it is
+             * translated. */
+            uc->invalidate_trace(uc, hook);
+        }
         restore_jit_state(uc);
         return UC_ERR_OK;
     }

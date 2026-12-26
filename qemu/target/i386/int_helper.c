@@ -515,6 +515,7 @@ target_ulong HELPER(rdrand)(CPUX86State *env, uint32_t rdseed)
     struct hook *hook;
     bool synced = false;
     uint32_t insn = rdseed ? UC_X86_INS_RDSEED : UC_X86_INS_RDRAND;
+    const target_ulong pc = env->eip;
 
     success = qemu_guest_getrandom(&ret, sizeof(ret)) == 0;
     // The callback takes a uint64_t regardless of the size of target_ulong.
@@ -523,15 +524,13 @@ target_ulong HELPER(rdrand)(CPUX86State *env, uint32_t rdseed)
     // Unicorn: call the hooks registered for this insn.
     HOOK_FOREACH_VAR_DECLARE;
     HOOK_FOREACH(uc, hook, UC_HOOK_INSN) {
-        if (hook->to_delete)
-            continue;
-        if (!HOOK_BOUND_CHECK(hook, env->eip))
+        if (!HOOK_BOUND_CHECK(hook, pc))
             continue;
 
         if (hook->insn == insn) {
-            uintptr_t pc = GETPC();
-            if (!synced && !uc->skip_sync_pc_on_exit && pc) {
-                cpu_restore_state(uc->cpu, pc, false);
+            uintptr_t ra = GETPC();
+            if (!synced && !uc->skip_sync_pc_on_exit && ra) {
+                cpu_restore_state(uc->cpu, ra, false);
                 synced = true;
             }
             JIT_CALLBACK_GUARD(

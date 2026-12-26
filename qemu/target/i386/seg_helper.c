@@ -1089,18 +1089,17 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
     // Unicorn: call registered syscall hooks
     struct hook *hook;
     uc_engine *uc = env->uc;
+    const target_ulong pc = env->eip;
     bool synced = false;
 
     HOOK_FOREACH_VAR_DECLARE;
     HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
-        if (hook->to_delete)
-            continue;
-        if (!HOOK_BOUND_CHECK(hook, env->eip))
+        if (!HOOK_BOUND_CHECK(hook, pc))
             continue;
         if (hook->insn == UC_X86_INS_SYSCALL) {
-            uintptr_t pc = GETPC();
-            if (!synced && !uc->skip_sync_pc_on_exit && pc) {
-                cpu_restore_state(uc->cpu, pc, false);
+            uintptr_t ra = GETPC();
+            if (!synced && !uc->skip_sync_pc_on_exit && ra) {
+                cpu_restore_state(uc->cpu, ra, false);
                 synced = true;
             }
             JIT_CALLBACK_GUARD(((uc_cb_insn_syscall_t)hook->callback)(env->uc, hook->user_data));
@@ -2704,18 +2703,17 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
     // Unicorn: call registered SYSENTER hooks
     struct hook *hook;
     uc_engine *uc = env->uc;
+    const target_ulong pc = env->eip;
     bool synced = false;
 
     HOOK_FOREACH_VAR_DECLARE;
     HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
-        if (hook->to_delete)
-            continue;
-        if (!HOOK_BOUND_CHECK(hook, env->eip))
+        if (!HOOK_BOUND_CHECK(hook, pc))
             continue;
         if (hook->insn == UC_X86_INS_SYSENTER) {
-            uintptr_t pc = GETPC();
-            if (!synced && !uc->skip_sync_pc_on_exit && pc) {
-                cpu_restore_state(uc->cpu, pc, false);
+            uintptr_t ra = GETPC();
+            if (!synced && !uc->skip_sync_pc_on_exit && ra) {
+                cpu_restore_state(uc->cpu, ra, false);
                 synced = true;
             }
             JIT_CALLBACK_GUARD(((uc_cb_insn_syscall_t)hook->callback)(env->uc, hook->user_data));

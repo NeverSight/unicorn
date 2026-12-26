@@ -334,7 +334,10 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
                 cpu_restore_state(uc->cpu, pc, false);
                 synced = true;
             }
-            JIT_CALLBACK_GUARD_VAR(skip_wfi, ((uc_cb_insn_wfi_t)hook->callback)(env->uc, hook->user_data));
+            int skip;
+
+            JIT_CALLBACK_GUARD_VAR(skip, ((uc_cb_insn_wfi_t)hook->callback)(env->uc, hook->user_data));
+            skip_wfi |= skip != 0;
         }
     }
 
@@ -1028,40 +1031,39 @@ void HELPER(uc_hooked_insn)(CPUARMState *env, uint64_t next)
     cpu_loop_exit(uc->cpu);
 }
 
-uint32_t HELPER(uc_hooksys64)(CPUARMState *env, uint32_t insn, void *hk)
+/* Calls the hooks of a system instruction. The answer is whether one of them
+ * has taken its place, so that it is not executed. */
+uint32_t HELPER(uc_hooksys64)(CPUARMState *env, uint32_t insn,
+                              uint32_t hook_insn)
 {
-    uc_arm64_reg uc_rt;
-    struct hook *hook = (struct hook*)hk;
-    uc_arm64_cp_reg cp_reg;
-    uint32_t rt;
     uc_engine *uc = env->uc;
+    const uint64_t pc = env->pc;
+    const uint32_t rt = extract32(insn, 0, 5);
+    const uc_arm64_reg uc_rt = rt <= 28   ? UC_ARM64_REG_X0 + rt
+                               : rt == 29 ? UC_ARM64_REG_X29
+                               : rt == 30 ? UC_ARM64_REG_X30
+                                          : UC_ARM64_REG_XZR;
+    struct hook *hook;
+    bool skip = false;
+    HOOK_FOREACH_VAR_DECLARE;
 
-    if (hook->to_delete) {
-        return 0;
+    HOOK_FOREACH(uc, hook, UC_HOOK_INSN) {
+        uc_arm64_cp_reg cp_reg;
+        uint32_t ret;
+
+        if (hook->insn != (int)hook_insn || !HOOK_BOUND_CHECK(hook, pc)) {
+            continue;
+        }
+        cp_reg.op0 = extract32(insn, 19, 2);
+        cp_reg.op1 = extract32(insn, 16, 3);
+        cp_reg.crn = extract32(insn, 12, 4);
+        cp_reg.crm = extract32(insn, 8, 4);
+        cp_reg.op2 = extract32(insn, 5, 3);
+        cp_reg.val = rt == 31 ? 0 : env->xregs[rt];
+        JIT_CALLBACK_GUARD_VAR(
+            ret, ((uc_cb_insn_sys_t)hook->callback)(uc, uc_rt, &cp_reg,
+                                                    hook->user_data));
+        skip |= ret != 0;
     }
-
-    rt = extract32(insn, 0, 5);
-    cp_reg.op0 = extract32(insn, 19, 2);
-    cp_reg.op1 = extract32(insn, 16, 3);
-    cp_reg.crn = extract32(insn, 12, 4);
-    cp_reg.crm = extract32(insn, 8, 4);
-    cp_reg.op2 = extract32(insn, 5, 3);
-
-    if (rt <= 28 && rt >= 0) {
-        uc_rt = UC_ARM64_REG_X0 + rt;
-        cp_reg.val = env->xregs[rt];
-    } else if (rt == 29 ) {
-        uc_rt = UC_ARM64_REG_X29;
-        cp_reg.val = env->xregs[29];
-    } else if (rt == 30) {
-        uc_rt = UC_ARM64_REG_X30;
-        cp_reg.val = env->xregs[30];
-    } else {
-        uc_rt = UC_ARM64_REG_XZR;
-        cp_reg.val = 0;
-    }
-
-    uint32_t ret;
-    JIT_CALLBACK_GUARD_VAR(ret, ((uc_cb_insn_sys_t)(hook->callback))(uc, uc_rt, &cp_reg, hook->user_data));
-    return ret;
+    return skip;
 }
