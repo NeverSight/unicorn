@@ -300,10 +300,88 @@ static void test_tricore_ret_context_type(void)
     }
 }
 
+static void count_write(uc_engine *uc, uc_mem_type type, uint64_t address,
+                        int size, int64_t value, void *user_data)
+{
+    ++*(int *)user_data;
+}
+
+/* The instructions that restore a context write its link word, once. If that
+ * is refused nothing has changed yet, and the instruction does the same as
+ * ever once the page can be written. */
+static void test_tricore_restore_refused(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t insn, type;
+    } rows[] = {{"ret", 0x0180000d, 1},
+                {"rfe", 0x01c0000d, 1},
+                {"rslcx", 0x0240000d, 0}};
+    static const int ids[] = {
+        UC_TRICORE_REG_PC,  UC_TRICORE_REG_PSW, UC_TRICORE_REG_PCXI,
+        UC_TRICORE_REG_ICR, UC_TRICORE_REG_FCX, UC_TRICORE_REG_A2,
+        UC_TRICORE_REG_A7,  UC_TRICORE_REG_A10, UC_TRICORE_REG_A11,
+        UC_TRICORE_REG_A15, UC_TRICORE_REG_D0,  UC_TRICORE_REG_D7,
+        UC_TRICORE_REG_D8,  UC_TRICORE_REG_D15};
+    enum { N = sizeof(ids) / sizeof(ids[0]) };
+    const uint32_t area = CSA + 0x8000;
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const char *name = rows[i].name;
+        uint32_t words[16];
+        RegValue want[N];
+
+        for (uint32_t k = 0; k < 16; k++) {
+            words[k] = 0x9000 + 4 * k;
+        }
+        words[0] = 1u << 20 | csa_link(CSA + 0x4000);
+        words[1] = 0xb85;
+        for (int refuse = 0; refuse < 2; refuse++) {
+            const uint32_t pcxi = 9u << 22 | 1u << 21 | rows[i].type << 20;
+            const RegValue regs[] = {
+                {UC_TRICORE_REG_PCXI, pcxi | csa_link(area)},
+                {UC_TRICORE_REG_A11, PC0 + 0x40},
+                {UC_TRICORE_REG_ICR, 3}};
+            uc_engine *uc = prepare(&rows[i].insn, 4, regs, 3);
+            uint32_t link = 0;
+            int writes = 0;
+            uc_hook hook;
+
+            OK(uc_mem_write(uc, area, words, sizeof(words)));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, count_write, &writes,
+                           1, 0));
+            if (refuse) {
+                OK(uc_mem_protect(uc, area, 0x4000, UC_PROT_READ));
+                uc_assert_err(UC_ERR_WRITE_PROT,
+                              uc_emu_start(uc, PC0, 0, 0, 1));
+                CHECK_REGS(uc, name, {UC_TRICORE_REG_PC, PC0},
+                           {UC_TRICORE_REG_A11, PC0 + 0x40});
+                OK(uc_mem_protect(uc, area, 0x4000, UC_PROT_ALL));
+                writes = 0;
+            }
+            OK(uc_emu_start(uc, PC0, 0, 0, 1));
+            TEST_CHECK(writes == 1);
+            TEST_MSG("%s: %d writes", name, writes);
+            OK(uc_mem_read(uc, area, &link, sizeof(link)));
+            TEST_CHECK(link == csa_link(CSA));
+            if (refuse) {
+                check_regs(uc, name, want, N);
+            } else {
+                for (int k = 0; k < N; k++) {
+                    want[k].reg = ids[k];
+                    want[k].value = reg(uc, ids[k]);
+                }
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_context_depletion", test_tricore_context_depletion},
              {"test_tricore_context_list_end", test_tricore_context_list_end},
              {"test_tricore_trap_mode", test_tricore_trap_mode},
              {"test_tricore_call_psw", test_tricore_call_psw},
              {"test_tricore_ret_context_type", test_tricore_ret_context_type},
+             {"test_tricore_restore_refused", test_tricore_restore_refused},
              {NULL, NULL}};

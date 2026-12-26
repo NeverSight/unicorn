@@ -2511,14 +2511,10 @@ static void load_context(CPUTriCoreState *env, target_ulong ea,
     }
 }
 
-static void restore_context_upper(CPUTriCoreState *env, int ea,
-                                  target_ulong *new_PCXI, target_ulong *new_PSW)
+/* The registers of an upper context but for PCXI and PSW, the first words. */
+static void set_upper_context(CPUTriCoreState *env,
+                              const target_ulong words[16])
 {
-    target_ulong words[16];
-
-    load_context(env, ea, words);
-    *new_PCXI = words[0];
-    *new_PSW = words[1];
     env->gpr_a[10] = words[2];
     env->gpr_a[11] = words[3];
     memcpy(&env->gpr_d[8], &words[4], 4 * sizeof(words[0]));
@@ -2526,19 +2522,35 @@ static void restore_context_upper(CPUTriCoreState *env, int ea,
     memcpy(&env->gpr_d[12], &words[12], 4 * sizeof(words[0]));
 }
 
-static void restore_context_lower(CPUTriCoreState *env, int ea,
-                                  target_ulong *ra, target_ulong *pcxi)
+/* The registers of a lower context but for PCXI and A[11], the first words. */
+static void set_lower_context(CPUTriCoreState *env,
+                              const target_ulong words[16])
 {
-    target_ulong words[16];
-
-    load_context(env, ea, words);
-    *pcxi = words[0];
-    *ra = words[1];
     env->gpr_a[2] = words[2];
     env->gpr_a[3] = words[3];
     memcpy(&env->gpr_d[0], &words[4], 4 * sizeof(words[0]));
     memcpy(&env->gpr_a[4], &words[8], 4 * sizeof(words[0]));
     memcpy(&env->gpr_d[4], &words[12], 4 * sizeof(words[0]));
+}
+
+/* Loads the context that PCXI names, and links its save area in front of the
+ * free ones. The registers follow behind the last access: free_context and
+ * those of the context. */
+static void load_previous_context(CPUTriCoreState *env, target_ulong words[16])
+{
+    const uint32_t ea = csa_address(env->PCXI);
+
+    load_context(env, ea, words);
+    /* M(EA, word) = FCX; */
+    cpu_stl_data(env, ea, env->FCX);
+}
+
+static void free_context(CPUTriCoreState *env, uint32_t new_PCXI)
+{
+    /* FCX[19: 0] = PCXI[19: 0]; */
+    env->FCX = deposit32(env->FCX, 0, 20, env->PCXI);
+    /* PCXI = new_PCXI; */
+    env->PCXI = new_PCXI;
 }
 
 void helper_call(CPUTriCoreState *env, uint32_t next_pc, uint32_t target)
@@ -2569,9 +2581,8 @@ void helper_call(CPUTriCoreState *env, uint32_t next_pc, uint32_t target)
 
 void helper_ret(CPUTriCoreState *env)
 {
-    target_ulong ea;
-    target_ulong new_PCXI;
-    target_ulong new_PSW, psw;
+    target_ulong words[16];
+    target_ulong psw;
 
     psw = psw_read(env);
      /* if (PSW.CDE) then if (cdc_decrement()) then trap(CDU);*/
@@ -2593,31 +2604,22 @@ void helper_ret(CPUTriCoreState *env)
         /* CTYP trap, with the call depth count from the start of helper */
         raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
     }
-    /* PC = {A11 [31: 1], 1’b0}; */
-    env->PC = env->gpr_a[11] & 0xfffffffe;
-
-    /* EA = {PCXI.PCXS, 6'b0, PCXI.PCXO, 6'b0}; */
-    ea = ((env->PCXI & MASK_PCXI_PCXS) << 12) +
-         ((env->PCXI & MASK_PCXI_PCXO) << 6);
     /* {new_PCXI, new_PSW, A[10], A[11], D[8], D[9], D[10], D[11], A[12],
         A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16 * word); */
-    restore_context_upper(env, ea, &new_PCXI, &new_PSW);
-    /* M(EA, word) = FCX; */
-    cpu_stl_data(env, ea, env->FCX);
-    /* FCX[19: 0] = PCXI[19: 0]; */
-    env->FCX = (env->FCX & 0xfff00000) + (env->PCXI & 0x000fffff);
-    /* PCXI = new_PCXI; */
-    env->PCXI = new_PCXI;
+    load_previous_context(env, words);
+    /* PC = {A11 [31: 1], 1’b0}; */
+    env->PC = env->gpr_a[11] & 0xfffffffe;
+    free_context(env, words[0]);
+    set_upper_context(env, words);
 
     if (tricore_feature(env, TRICORE_FEATURE_131)) {
         /* PSW = {new_PSW[31:26], PSW[25:24], new_PSW[23:0]}; */
-        psw_write(env, deposit32(new_PSW, 24, 2, extract32(psw, 24, 2)));
+        psw_write(env, deposit32(words[1], 24, 2, extract32(psw, 24, 2)));
     } else { /* TriCore 1.3 */
         /* PSW = new_PSW */
-        psw_write(env, new_PSW);
+        psw_write(env, words[1]);
     }
 }
-
 
 void helper_bisr(CPUTriCoreState *env, uint32_t const9, uint32_t next_pc)
 {
@@ -2639,9 +2641,8 @@ void helper_bisr(CPUTriCoreState *env, uint32_t const9, uint32_t next_pc)
 
 void helper_rfe(CPUTriCoreState *env)
 {
-    target_ulong ea;
-    target_ulong new_PCXI;
-    target_ulong new_PSW;
+    target_ulong words[16];
+
     /* if (PCXI[19: 0] == 0) then trap(CSU); */
     if ((env->PCXI & 0xfffff) == 0) {
         /* raise csu trap */
@@ -2657,25 +2658,18 @@ void helper_rfe(CPUTriCoreState *env)
         /* raise NEST trap */
         raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_NEST, GETPC());
     }
+    /*{new_PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11], A[12],
+      A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16 * word); */
+    load_previous_context(env, words);
     env->PC = env->gpr_a[11] & ~0x1;
     /* ICR.IE = PCXI.PIE; */
     icr_set_ie(env, pcxi_get_pie(env));
     /* ICR.CCPN = PCXI.PCPN; */
     icr_set_ccpn(env, pcxi_get_pcpn(env));
-    /*EA = {PCXI.PCXS, 6'b0, PCXI.PCXO, 6'b0};*/
-    ea = ((env->PCXI & MASK_PCXI_PCXS) << 12) +
-         ((env->PCXI & MASK_PCXI_PCXO) << 6);
-    /*{new_PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11], A[12],
-      A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16 * word); */
-    restore_context_upper(env, ea, &new_PCXI, &new_PSW);
-    /* M(EA, word) = FCX;*/
-    cpu_stl_data(env, ea, env->FCX);
-    /* FCX[19: 0] = PCXI[19: 0]; */
-    env->FCX = (env->FCX & 0xfff00000) + (env->PCXI & 0x000fffff);
-    /* PCXI = new_PCXI; */
-    env->PCXI = new_PCXI;
+    free_context(env, words[0]);
+    set_upper_context(env, words);
     /* write psw */
-    psw_write(env, new_PSW);
+    psw_write(env, words[1]);
 }
 
 void helper_rfm(CPUTriCoreState *env)
@@ -2698,16 +2692,20 @@ void helper_rfm(CPUTriCoreState *env)
 
 void helper_ldlcx(CPUTriCoreState *env, uint32_t ea)
 {
-    uint32_t dummy;
+    target_ulong words[16];
+
     /* insn doesn't load PCXI and RA */
-    restore_context_lower(env, ea, &dummy, &dummy);
+    load_context(env, ea, words);
+    set_lower_context(env, words);
 }
 
 void helper_lducx(CPUTriCoreState *env, uint32_t ea)
 {
-    uint32_t dummy;
+    target_ulong words[16];
+
     /* insn doesn't load PCXI and PSW */
-    restore_context_upper(env, ea, &dummy, &dummy);
+    load_context(env, ea, words);
+    set_upper_context(env, words);
 }
 
 void helper_stlcx(CPUTriCoreState *env, uint32_t ea)
@@ -2740,8 +2738,8 @@ void helper_svlcx(CPUTriCoreState *env, uint32_t next_pc)
 
 void helper_rslcx(CPUTriCoreState *env)
 {
-    target_ulong ea;
-    target_ulong new_PCXI;
+    target_ulong words[16];
+
     /*   if (PCXI[19: 0] == 0) then trap(CSU); */
     if ((env->PCXI & 0xfffff) == 0) {
         /* CSU trap */
@@ -2752,20 +2750,12 @@ void helper_rslcx(CPUTriCoreState *env)
         /* CTYP trap */
         raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
     }
-    /* EA = {PCXI.PCXS, 6'b0, PCXI.PCXO, 6'b0}; */
-    ea = ((env->PCXI & MASK_PCXI_PCXS) << 12) +
-         ((env->PCXI & MASK_PCXI_PCXO) << 6);
-    /* {new_PCXI, A[11], A[10], A[11], D[8], D[9], D[10], D[11], A[12],
-        A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16 * word); */
-    restore_context_lower(env, ea, &env->gpr_a[11], &new_PCXI);
-    /* M(EA, word) = FCX; */
-    cpu_stl_data(env, ea, env->FCX);
-    /* M(EA, word) = FCX; */
-    cpu_stl_data(env, ea, env->FCX);
-    /* FCX[19: 0] = PCXI[19: 0]; */
-    env->FCX = (env->FCX & 0xfff00000) + (env->PCXI & 0x000fffff);
-    /* PCXI = new_PCXI; */
-    env->PCXI = new_PCXI;
+    /* {new_PCXI, A[11], A[2], A[3], D[0], D[1], D[2], D[3], A[4], A[5], A[6],
+        A[7], D[4], D[5], D[6], D[7]} = M(EA, 16 * word); */
+    load_previous_context(env, words);
+    free_context(env, words[0]);
+    env->gpr_a[11] = words[1];
+    set_lower_context(env, words);
 }
 
 void helper_psw_write(CPUTriCoreState *env, uint32_t arg)
