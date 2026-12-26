@@ -887,22 +887,32 @@ static inline bool scalar_register_op(const X86ScalarInsn *op)
            (op->op >= SC_ADD && op->op <= SC_ROR);
 }
 
-/* A register-only step needs just the current executable translation.
- * The caller checks its exact fetch tag and instruction bytes. Keep data
- * accesses and control transfers behind the full flat-memory guard. */
+/* Modes in which code is fetched from where EIP points and nothing but
+ * the instruction itself happens. FORBIDDEN adds flags that must be off. */
 static inline QEMU_ALWAYS_INLINE bool
-scalar_cpu_mode(CPUState *cpu, CPUX86State *env, bool code64)
+scalar_code_mode(CPUState *cpu, CPUX86State *env, bool code64,
+                 uint32_t forbidden)
 {
-    const uint32_t forbidden = HF_INHIBIT_IRQ_MASK | HF_GUEST_MASK |
-                               HF_MPX_EN_MASK | HF_MPX_IU_MASK | HF_SMM_MASK;
-    target_ulong segment_bases = env->segs[R_CS].base | env->segs[R_DS].base |
-                                 env->segs[R_SS].base;
+    forbidden |= HF_INHIBIT_IRQ_MASK | HF_GUEST_MASK | HF_MPX_EN_MASK |
+                 HF_MPX_IU_MASK | HF_SMM_MASK;
     return (env->hflags & (HF_CS32_MASK | forbidden)) == HF_CS32_MASK &&
            code64 == (cpu->uc->mode == UC_MODE_64) &&
            !(env->hflags2 & HF2_NPT_MASK) &&
            !(env->eflags & (TF_MASK | RF_MASK | VM_MASK | AC_MASK)) &&
-           !segment_bases && !cpu->singlestep_enabled &&
+           !env->segs[R_CS].base && !cpu->singlestep_enabled &&
            QTAILQ_EMPTY(&cpu->breakpoints) && QTAILQ_EMPTY(&cpu->watchpoints);
+}
+
+/* A register-only step needs just the current executable translation.
+ * The caller checks its exact fetch tag and instruction bytes. Keep data
+ * accesses and control transfers behind the full flat-memory guard.
+ * Nothing here adds a segment's base or compares with its limit: the flag
+ * that tells the translator to do so for DS, ES and SS, a null selector
+ * included, must be off. 64-bit code never has it. */
+static inline QEMU_ALWAYS_INLINE bool
+scalar_cpu_mode(CPUState *cpu, CPUX86State *env, bool code64)
+{
+    return scalar_code_mode(cpu, env, code64, HF_ADDSEG_MASK);
 }
 
 static inline QEMU_ALWAYS_INLINE bool
@@ -919,8 +929,8 @@ bool x86_can_link_pages(CPUState *cpu)
     uc_engine *uc = cpu->uc;
     return !uc->active_hook_entries && !uc->mapped_mmio_count &&
            !uc->snapshot_level && !uc->use_exits && uc->nested_level <= 1 &&
-           x86_get_a20_mask(env) == -1 &&
-           scalar_mode(cpu, env, (env->hflags & HF_CS64_MASK) != 0);
+           x86_get_a20_mask(env) == -1 && scalar_flat_memory(cpu, env) &&
+           scalar_code_mode(cpu, env, (env->hflags & HF_CS64_MASK) != 0, 0);
 }
 
 /* A dispatcher whose page has left the TLB is often still known from its
@@ -1137,7 +1147,7 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
     bool repz = code[0] == 0xf3;
     bool source = false, compare = false;
 
-    if (available < 2 || env->segs[R_ES].base) {
+    if (available < 2) {
         return 0;
     }
     if (code[n] == 0x66 || (code64 && code[n] == 0x48)) {

@@ -1327,6 +1327,7 @@ if(UNICORN_HAS_X86)
     list(APPEND UNICORN_TEST_FILE
         test_x86_cmpxchg_flags
         test_x86_resume_flag
+        test_x86_segment_limits
         test_x86_segment_write_requests
         test_x86_string_ports
     )
