@@ -22,6 +22,8 @@
    Copyright 2022 Aptiv 
 */
 
+/* Modified by NeverD contributors, 2026-12-26: denormal results. */
+
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "qemu/host-utils.h"
@@ -53,6 +55,20 @@ static inline uint8_t f_get_excp_flags(CPUTriCoreState *env)
               | float_flag_output_denormal
               | float_flag_divbyzero
               | float_flag_inexact);
+}
+
+/* Volume 1, 11.2.2 and 11.3.2: a result is rounded to a number that IEEE-754
+ * has, and then a signed zero takes the place of a denormal one. Softfloat's
+ * own replacement comes before the rounding, and a result next to 2^-126 that
+ * is to be rounded up to it was lost. Any result that is tiny before it is
+ * rounded underflows (11.2.4), an exact one, too. */
+static float32 f_replace_denormal(CPUTriCoreState *env, float32 result)
+{
+    if (float32_is_denormal(result)) {
+        float_raise(float_flag_output_denormal, &env->fp_status);
+        result = float32_set_sign(float32_zero, float32_is_neg(result));
+    }
+    return result;
 }
 
 static inline float32 f_maddsub_nan_result(float32 arg1, float32 arg2,
@@ -133,6 +149,7 @@ uint32_t helper_f##op(CPUTriCoreState *env, uint32_t r1, uint32_t r2)          \
     float32 f_result;                                                          \
                                                                                \
     f_result = float32_##op(arg2, arg1, &env->fp_status);                      \
+    f_result = f_replace_denormal(env, f_result);                              \
     flags = f_get_excp_flags(env);                                             \
     if (flags) {                                                               \
         /* If the output is a NaN, but the inputs aren't,                      \
@@ -159,6 +176,7 @@ uint32_t helper_fmul(CPUTriCoreState *env, uint32_t r1, uint32_t r2)
     float32 f_result;
 
     f_result = float32_mul(arg1, arg2, &env->fp_status);
+    f_result = f_replace_denormal(env, f_result);
 
     flags = f_get_excp_flags(env);
     if (flags) {
@@ -266,6 +284,7 @@ uint32_t helper_fdiv(CPUTriCoreState *env, uint32_t r1, uint32_t r2)
     float32 f_result;
 
     f_result = float32_div(arg1, arg2 , &env->fp_status);
+    f_result = f_replace_denormal(env, f_result);
 
     flags = f_get_excp_flags(env);
     if (flags) {
@@ -294,6 +313,7 @@ uint32_t helper_fmadd(CPUTriCoreState *env, uint32_t r1,
     float32 f_result;
 
     f_result = float32_muladd(arg1, arg2, arg3, 0, &env->fp_status);
+    f_result = f_replace_denormal(env, f_result);
 
     flags = f_get_excp_flags(env);
     if (flags) {
@@ -321,6 +341,7 @@ uint32_t helper_fmsub(CPUTriCoreState *env, uint32_t r1,
 
     f_result = float32_muladd(arg1, arg2, arg3, float_muladd_negate_product,
                               &env->fp_status);
+    f_result = f_replace_denormal(env, f_result);
 
     flags = f_get_excp_flags(env);
     if (flags) {

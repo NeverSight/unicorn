@@ -141,7 +141,8 @@ void fpu_set_state(CPUTriCoreState *env)
     set_float_rounding_mode(rounding[extract32(env->PSW, 24, 2)],
                             &env->fp_status);
     set_flush_inputs_to_zero(1, &env->fp_status);
-    set_flush_to_zero(1, &env->fp_status);
+    /* f_replace_denormal looks after denormal results. */
+    set_float_detect_tininess(float_tininess_before_rounding, &env->fp_status);
     set_default_nan_mode(1, &env->fp_status);
 }
 

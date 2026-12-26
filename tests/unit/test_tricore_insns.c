@@ -592,6 +592,82 @@ static void test_tricore_syscall(void)
     }
 }
 
+/* A result is rounded to a number that IEEE-754 has, and then a signed zero
+ * takes the place of a denormal one: next to 2^-126 a result can be rounded up
+ * to it. Every tiny result underflows, an exact one, too. */
+static void test_tricore_denormal_results(void)
+{
+    /* mul.f d4, d2, d3; div.f d4, d2, d3; sub.f d4, d2, d3; madd.f and msub.f
+     * d4, d5, d2, d3 */
+    enum {
+        MUL = 0x4041324b,
+        DIV = 0x4051324b,
+        SUB = 0x4231036b,
+        MADD = 0x4561326b,
+        MSUB = 0x4571326b
+    };
+    /* FS, FU and FX */
+    const uint32_t tiny = 1u << 31 | 1u << 27 | 1u << 26;
+    static const struct {
+        const char *name;
+        uint32_t insn, d2, d3;
+        /* to nearest, up, down and to zero */
+        uint32_t want[4];
+        bool normal;
+    } rows[] = {
+        /* half way between the last denormal number and 2^-126 */
+        {"mul.f", MUL, 0x00ffffff, 0x3f000000, {0x00800000, 0x00800000, 0, 0}},
+        {"mul.f, negative",
+         MUL,
+         0x80ffffff,
+         0x3f000000,
+         {0x80800000, 0x80000000, 0x80800000, 0x80000000}},
+        {"div.f", DIV, 0x00ffffff, 0x40000000, {0x00800000, 0x00800000, 0, 0}},
+        {"madd.f",
+         MADD,
+         0x00ffffff,
+         0x3f000000,
+         {0x00800000, 0x00800000, 0, 0}},
+        {"msub.f",
+         MSUB,
+         0x00ffffff,
+         0x3f000000,
+         {0x80800000, 0x80000000, 0x80800000, 0x80000000}},
+        /* a denormal number, exactly */
+        {"mul.f, 2^-127", MUL, 0x00800000, 0x3f000000, {0, 0, 0, 0}},
+        {"sub.f, 2^-149", SUB, 0x00800001, 0x00800000, {0, 0, 0, 0}},
+        {"sub.f, -2^-149",
+         SUB,
+         0x00800000,
+         0x00800001,
+         {0x80000000, 0x80000000, 0x80000000, 0x80000000}},
+        /* 2^-126 is a number of the FPU. */
+        {"mul.f, 2^-126",
+         MUL,
+         0x01000000,
+         0x3f000000,
+         {0x00800000, 0x00800000, 0x00800000, 0x00800000},
+         true}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        for (uint32_t rm = 0; rm < 4; rm++) {
+            const uint32_t psw = PSW0 | rm << 24;
+            const uint32_t want = psw | (rows[i].normal ? 0 : tiny);
+            RegValue regs[] = {{UC_TRICORE_REG_PSW, psw},
+                               {UC_TRICORE_REG_D2, rows[i].d2},
+                               {UC_TRICORE_REG_D3, rows[i].d3}};
+            uc_engine *uc = run(&rows[i].insn, 4, regs, 3, 1);
+            const uint32_t d4 = reg(uc, UC_TRICORE_REG_D4);
+            const uint32_t got = reg(uc, UC_TRICORE_REG_PSW);
+
+            TEST_CHECK(d4 == rows[i].want[rm] && got == want);
+            TEST_MSG("%s, mode %u: %08x, PSW %08x, not %08x, PSW %08x",
+                     rows[i].name, rm, d4, got, rows[i].want[rm], want);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_mtcr_icr_in_block", test_tricore_mtcr_icr_in_block},
              {"test_tricore_call_pcxi_layout", test_tricore_call_pcxi_layout},
@@ -609,4 +685,5 @@ TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
               test_tricore_circular_single_access},
              {"test_tricore_circular_aln_trap", test_tricore_circular_aln_trap},
              {"test_tricore_syscall", test_tricore_syscall},
+             {"test_tricore_denormal_results", test_tricore_denormal_results},
              {NULL, NULL}};
