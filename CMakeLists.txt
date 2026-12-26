@@ -1405,6 +1405,10 @@ endif()
 if(UNICORN_HAS_X86 OR UNICORN_HAS_ARM OR UNICORN_HAS_AARCH64)
     list(APPEND UNICORN_TEST_FILE test_count_one)
 endif()
+# Of all the targets that the library has
+list(APPEND UNICORN_TEST_FILE
+    test_arm_run_end_wfi
+)
 set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_ctl)
 
 if(UNICORN_TRACER)

@@ -11575,6 +11575,17 @@ static void arm_post_translate_insn(DisasContext *dc)
     translator_loop_temp_check(&dc->base);
 }
 
+/* Unicorn: the run ends in front of the next instruction. */
+static void gen_end_run(DisasContext *dc)
+{
+    TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+
+    gen_set_condexec(dc);
+    gen_set_pc_im(dc, dc->base.pc_next);
+    gen_helper_uc_end_run(tcg_ctx, tcg_ctx->cpu_env);
+    dc->base.is_jmp = DISAS_NORETURN;
+}
+
 static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -11587,8 +11598,7 @@ static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(dc->uc, dcbase->pc_next)) {
-        // imitate WFI instruction to halt emulation
-        dcbase->is_jmp = DISAS_WFI;
+        gen_end_run(dc);
     } else {
         dc->pc_curr = dc->base.pc_next;
         insn = arm_ldl_code(env, dc->base.pc_next, dc->sctlr_b);
@@ -11604,7 +11614,7 @@ static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         //
         // See discussion here: https://github.com/unicorn-engine/unicorn/issues/1536
         if (dc->uc->invalid_error) {
-            dcbase->is_jmp = DISAS_WFI;
+            gen_end_run(dc);
             return;
         }
 
@@ -11697,8 +11707,7 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(uc, dcbase->pc_next)) {
-        // imitate WFI instruction to halt emulation
-        dcbase->is_jmp = DISAS_WFI;
+        gen_end_run(dc);
         return;
     }
 

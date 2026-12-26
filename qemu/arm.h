@@ -1760,6 +1760,7 @@
 #define helper_setend helper_setend_arm
 #define helper_align_fault helper_align_fault_arm
 #define helper_wfi helper_wfi_arm
+#define helper_uc_end_run helper_uc_end_run_arm
 #define helper_wfe helper_wfe_arm
 #define helper_yield helper_yield_arm
 #define helper_exception_internal helper_exception_internal_arm

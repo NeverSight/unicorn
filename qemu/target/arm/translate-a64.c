@@ -14957,11 +14957,13 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     CPUARMState *env = cpu->env_ptr;
+    TCGContext *tcg_ctx = dc->uc->tcg_ctx;
 
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(dc->uc, dcbase->pc_next)) {
-        // imitate WFI instruction to halt emulation
-        dcbase->is_jmp = DISAS_WFI;
+        gen_a64_set_pc_im(tcg_ctx, dcbase->pc_next);
+        gen_helper_uc_end_run(tcg_ctx, tcg_ctx->cpu_env);
+        dcbase->is_jmp = DISAS_NORETURN;
     } else {
         if (dc->ss_active && !dc->pstate_ss) {
             /* Singlestep state is Active-pending.

@@ -294,6 +294,17 @@ static inline int check_wfx_trap(CPUARMState *env, bool is_wfe)
     return 0;
 }
 
+/* The run ends at the instruction that the PC is at. This is no WFI, which
+ * has hooks and which the guest can have trapped. */
+void HELPER(uc_end_run)(CPUARMState *env)
+{
+    CPUState *cs = env_cpu(env);
+
+    cs->exception_index = EXCP_HLT;
+    cs->halted = 1;
+    cpu_loop_exit(cs);
+}
+
 void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
 {
     CPUState *cs = env_cpu(env);
