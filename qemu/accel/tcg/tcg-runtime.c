@@ -159,7 +159,9 @@ uint64_t HELPER(ctpop_i64)(uint64_t arg)
     return ctpop64(arg);
 }
 
-void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+/* Loops over many blocks spend much of their time here: at the start of a
+ * cache line, wherever the code in front of it ends. */
+QEMU_ALIGNED(64) void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 {
     CPUState *cpu = env_cpu(env);
     TranslationBlock *tb;

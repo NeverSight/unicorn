@@ -27,7 +27,7 @@
  *  the PC behind the system calls of every target.
  *  Modified by NeverD contributors, 2026-12-26: a run ends before the next
  *  block is looked up; m68k RTE is no longer finished here; the exit flag
- *  and a stop from another thread; blocks are made out of line.
+ *  and a stop from another thread; making a block; leaving at a run's end.
  */
 
 #include "qemu/osdep.h"
@@ -283,10 +283,6 @@ static QEMU_NOINLINE TranslationBlock *tb_make(CPUState *cpu, target_ulong pc,
     struct list_item *cur;
     struct hook *hook;
 
-    if (uc_run_ends(uc, pc)) {
-        cpu->exception_index = EXCP_HLT;
-        cpu_loop_exit(cpu);
-    }
     mmap_lock();
     tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask, false);
     mmap_unlock();
@@ -319,6 +315,7 @@ static QEMU_NOINLINE TranslationBlock *tb_make(CPUState *cpu, target_ulong pc,
     return tb;
 }
 
+/* NULL where the run ends. */
 static inline TranslationBlock *tb_find(CPUState *cpu,
                                         TranslationBlock *last_tb,
                                         int tb_exit, uint32_t cf_mask)
@@ -336,6 +333,9 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
         }
     }
     if (tb == NULL) {
+        if (uc_run_ends(cpu->uc, pc)) {
+            return NULL;
+        }
         tb = tb_make(cpu, pc, cs_base, flags, cf_mask);
     }
     /* We don't take care of direct jumps when address mapping changes in
@@ -814,6 +814,11 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
              * slower. */
             cpu_tb_jmp_cache_ready(cpu);
             tb = tb_find(cpu, last_tb, tb_exit, cflags);
+            if (!tb) {
+                /* A siglongjmp takes longer than the rest of a short run. */
+                cpu->exception_index = EXCP_HLT;
+                break;
+            }
             if (unlikely(cpu->exit_request) && !stop_waits(cpu)) {
                 continue;
             }

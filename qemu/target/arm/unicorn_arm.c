@@ -234,6 +234,10 @@ static void move_it_state(CPUARMState *env, uint32_t pc)
     written = uc->it_state_written == state;
     uc->it_state_written = -1;
     outer = uc_outer_insn(uc);
+    if (!state && !outer) {
+        /* No IT block is near. */
+        return;
+    }
     /* What the callback has written goes with its own instruction. */
     if (!(outer && uc->outer_state_written) &&
         it_state_reaches(env, env->regs[15], state, pc)) {
