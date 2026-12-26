@@ -2,7 +2,8 @@
  * TO DECIMAL (64), MONITOR CALL, MOVE RIGHT TO LEFT, and conversions to
  * integers that set the condition code. */
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
- * are marked with TCG_CALL_MEMORY. */
+ * are marked with TCG_CALL_MEMORY.
+ * Modified by NeverD contributors, 2026-12-26: STCRW needs no helper. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 DEF_HELPER_1(uc_s390x_exit, void, env)
@@ -353,7 +354,6 @@ DEF_HELPER_2(rsch, void, env, i64)
 DEF_HELPER_2(sal, void, env, i64)
 DEF_HELPER_4(schm, void, env, i64, i64, i64)
 DEF_HELPER_3(ssch, void, env, i64, i64)
-DEF_HELPER_2(stcrw, void, env, i64)
 DEF_HELPER_3(stsch, void, env, i64, i64)
 DEF_HELPER_2(tpi, i32, env, i64)
 DEF_HELPER_3(tsch, void, env, i64, i64)

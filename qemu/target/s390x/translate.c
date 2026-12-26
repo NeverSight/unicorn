@@ -29,7 +29,9 @@
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data and
    the condition code around code hooks.
    Modified by NeverD contributors, 2026-12-25: EXECUTE and its target are
-   one instruction to hooks. */
+   one instruction to hooks.
+   Modified by NeverD contributors, 2026-12-26: the condition codes of the I/O
+   instructions. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -4757,52 +4759,56 @@ static DisasJumpType op_spx(DisasContext *s, DisasOps *o)
     return DISAS_NEXT;
 }
 
+/* There are no subchannels, channel paths and PCI functions here, and the
+ * helpers of the instructions that name one do nothing. The architecture has
+ * a condition code for that, which SIGA gives below as well: a translator
+ * that called it static would keep one that had not been computed. */
+static DisasJumpType not_operational(DisasContext *s)
+{
+    gen_op_movi_cc(s, 3);
+    return DISAS_NEXT;
+}
+
 static DisasJumpType op_xsch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_xsch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1]);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_csch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_csch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1]);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_hsch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_hsch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1]);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_msch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_msch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1], o->in2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_rchp(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_rchp(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1]);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_rsch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_rsch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1]);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_sal(DisasContext *s, DisasOps *o)
@@ -4836,23 +4842,26 @@ static DisasJumpType op_ssch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_ssch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1], o->in2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_stsch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_stsch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1], o->in2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_stcrw(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    gen_helper_stcrw(tcg_ctx, tcg_ctx->cpu_env, o->in2);
-    set_cc_static(s);
+    TCGv_i64 zero = tcg_const_i64(tcg_ctx, 0);
+
+    /* No channel report is ever pending. */
+    tcg_gen_qemu_st_tl(tcg_ctx, zero, o->addr1, get_mem_index(s),
+                       MO_TEUL | MO_ALIGN);
+    tcg_temp_free_i64(tcg_ctx, zero);
+    gen_op_movi_cc(s, 1);
     return DISAS_NEXT;
 }
 
@@ -4868,16 +4877,14 @@ static DisasJumpType op_tsch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_tsch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1], o->in2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_chsc(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_chsc(tcg_ctx, tcg_ctx->cpu_env, o->in2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_stpx(DisasContext *s, DisasOps *o)
@@ -5507,8 +5514,7 @@ static DisasJumpType op_clp(DisasContext *s, DisasOps *o)
 
     gen_helper_clp(tcg_ctx, tcg_ctx->cpu_env, r2);
     tcg_temp_free_i32(tcg_ctx, r2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_pcilg(DisasContext *s, DisasOps *o)
@@ -5520,8 +5526,7 @@ static DisasJumpType op_pcilg(DisasContext *s, DisasOps *o)
     gen_helper_pcilg(tcg_ctx, tcg_ctx->cpu_env, r1, r2);
     tcg_temp_free_i32(tcg_ctx, r1);
     tcg_temp_free_i32(tcg_ctx, r2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_pcistg(DisasContext *s, DisasOps *o)
@@ -5533,8 +5538,7 @@ static DisasJumpType op_pcistg(DisasContext *s, DisasOps *o)
     gen_helper_pcistg(tcg_ctx, tcg_ctx->cpu_env, r1, r2);
     tcg_temp_free_i32(tcg_ctx, r1);
     tcg_temp_free_i32(tcg_ctx, r2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_stpcifc(DisasContext *s, DisasOps *o)
@@ -5546,8 +5550,7 @@ static DisasJumpType op_stpcifc(DisasContext *s, DisasOps *o)
     gen_helper_stpcifc(tcg_ctx, tcg_ctx->cpu_env, r1, o->addr1, ar);
     tcg_temp_free_i32(tcg_ctx, ar);
     tcg_temp_free_i32(tcg_ctx, r1);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_sic(DisasContext *s, DisasOps *o)
@@ -5566,8 +5569,7 @@ static DisasJumpType op_rpcit(DisasContext *s, DisasOps *o)
     gen_helper_rpcit(tcg_ctx, tcg_ctx->cpu_env, r1, r2);
     tcg_temp_free_i32(tcg_ctx, r1);
     tcg_temp_free_i32(tcg_ctx, r2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_pcistb(DisasContext *s, DisasOps *o)
@@ -5581,8 +5583,7 @@ static DisasJumpType op_pcistb(DisasContext *s, DisasOps *o)
     tcg_temp_free_i32(tcg_ctx, ar);
     tcg_temp_free_i32(tcg_ctx, r1);
     tcg_temp_free_i32(tcg_ctx, r3);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_mpcifc(DisasContext *s, DisasOps *o)
@@ -5594,8 +5595,7 @@ static DisasJumpType op_mpcifc(DisasContext *s, DisasOps *o)
     gen_helper_mpcifc(tcg_ctx, tcg_ctx->cpu_env, r1, o->addr1, ar);
     tcg_temp_free_i32(tcg_ctx, ar);
     tcg_temp_free_i32(tcg_ctx, r1);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 #include "translate_vx.inc.c"

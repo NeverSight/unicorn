@@ -6,6 +6,7 @@
  *  upstream QEMU.
  *  Modified by NeverD contributors, 2026-12-25: STCK, STCKF and SCK access
  *  their operand themselves.
+ *  Modified by NeverD contributors, 2026-12-26: so does STCRW.
  */
 /*
  *  Arguments to the opcode prototypes
@@ -1398,7 +1399,7 @@
     F(0xb274, SIGA,    S,     Z,   0, 0, 0, 0, siga, 0, IF_PRIV)
     F(0xb23a, STCPS,   S,     Z,   0, 0, 0, 0, stcps, 0, IF_PRIV)
     F(0xb233, SSCH,    S,     Z,   0, insn, 0, 0, ssch, 0, IF_PRIV)
-    F(0xb239, STCRW,   S,     Z,   0, insn, 0, 0, stcrw, 0, IF_PRIV)
+    F(0xb239, STCRW,   S,     Z,   la2, 0, 0, 0, stcrw, 0, IF_PRIV)
     F(0xb234, STSCH,   S,     Z,   0, insn, 0, 0, stsch, 0, IF_PRIV)
     F(0xb236, TPI ,    S,     Z,   la2, 0, 0, 0, tpi, 0, IF_PRIV)
     F(0xb235, TSCH,    S,     Z,   0, insn, 0, 0, tsch, 0, IF_PRIV)

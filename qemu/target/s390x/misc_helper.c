@@ -18,7 +18,9 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-25: SET CLOCK sets what STORE
- * CLOCK reads; STFL stores with an ordinary access. */
+ * CLOCK reads; STFL stores with an ordinary access.
+ * Modified by NeverD contributors, 2026-12-26: TEST PENDING INTERRUPTION
+ * finds none. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -497,17 +499,6 @@ void HELPER(ssch)(CPUS390XState *env, uint64_t r1, uint64_t inst)
 #endif
 }
 
-void HELPER(stcrw)(CPUS390XState *env, uint64_t inst)
-{
-#if 0
-    S390CPU *cpu = env_archcpu(env);
-
-    qemu_mutex_lock_iothread();
-    ioinst_handle_stcrw(cpu, inst >> 16, GETPC());
-    qemu_mutex_unlock_iothread();
-#endif
-}
-
 void HELPER(stsch)(CPUS390XState *env, uint64_t r1, uint64_t inst)
 {
 #if 0
@@ -520,17 +511,19 @@ void HELPER(stsch)(CPUS390XState *env, uint64_t r1, uint64_t inst)
 
 uint32_t HELPER(tpi)(CPUS390XState *env, uint64_t addr)
 {
-#if 0
     const uintptr_t ra = GETPC();
+#if 0
     S390CPU *cpu = env_archcpu(env);
     QEMUS390FLICState *flic = s390_get_qemu_flic(s390_get_flic());
     QEMUS390FlicIO *io = NULL;
     LowCore *lowcore;
+#endif
 
     if (addr & 0x3) {
         tcg_s390_program_interrupt(env, PGM_SPECIFICATION, ra);
     }
 
+#if 0
     qemu_mutex_lock_iothread();
     io = qemu_s390_flic_dequeue_io(flic, env->cregs[6]);
     if (!io) {
@@ -570,7 +563,8 @@ uint32_t HELPER(tpi)(CPUS390XState *env, uint64_t addr)
     g_free(io);
     qemu_mutex_unlock_iothread();
 #endif
-    return 1;
+    /* No interruption is ever pending. */
+    return 0;
 }
 
 void HELPER(tsch)(CPUS390XState *env, uint64_t r1, uint64_t inst)
