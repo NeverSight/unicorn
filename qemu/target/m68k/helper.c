@@ -19,6 +19,8 @@
  */
 /* Modified by NeverD contributors, 2026-12-25: uc_lazy_flags_value, and the
    stack pointer in use under its own name. */
+/* Modified by NeverD contributors, 2026-12-26: a control register that is not
+   modelled is an illegal instruction. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -27,6 +29,16 @@
 #include "fpu/softfloat.h"
 
 #define SIGNBIT (1u << 31)
+
+/* A control register the CPU does not have, or that is not modelled. */
+static void QEMU_NORETURN no_control_register(CPUM68KState *env,
+                                              uintptr_t retaddr)
+{
+    CPUState *cs = env_cpu(env);
+
+    cs->exception_index = EXCP_ILLEGAL;
+    cpu_loop_exit_restore(cs, retaddr);
+}
 
 void HELPER(cf_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
 {
@@ -46,9 +58,7 @@ void HELPER(cf_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
         break;
     /* TODO: Implement control registers.  */
     default:
-        cpu_abort(env_cpu(env),
-                  "Unimplemented control register write 0x%x = 0x%x\n",
-                  reg, val);
+        no_control_register(env, GETPC());
     }
 }
 
@@ -114,9 +124,7 @@ void HELPER(m68k_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
         env->mmu.ttr[M68K_DTTR1] = val;
         return;
     }
-    cpu_abort(env_cpu(env),
-              "Unimplemented control register write 0x%x = 0x%x\n",
-              reg, val);
+    no_control_register(env, GETPC());
 }
 
 uint32_t HELPER(m68k_movec_from)(CPUM68KState *env, uint32_t reg)
@@ -157,8 +165,7 @@ uint32_t HELPER(m68k_movec_from)(CPUM68KState *env, uint32_t reg)
     case M68K_CR_DTT1:
         return env->mmu.ttr[M68K_DTTR1];
     }
-    cpu_abort(env_cpu(env), "Unimplemented control register read 0x%x\n",
-              reg);
+    no_control_register(env, GETPC());
 }
 
 void HELPER(set_macsr)(CPUM68KState *env, uint32_t val)

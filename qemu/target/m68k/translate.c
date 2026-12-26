@@ -32,7 +32,9 @@
    exceptions; FETOXM1.
    Modified by NeverD contributors, 2026-12-25: an instruction changes
    registers and flags behind its last access; a TRAP that a hook takes goes
-   on behind the instruction; a block goes on to another page by a look-up. */
+   on behind the instruction; a block goes on to another page by a look-up.
+   Modified by NeverD contributors, 2026-12-26: WDEBUG is an illegal
+   instruction. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -5269,8 +5271,8 @@ DISAS_INSN(wdebug)
         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
         return;
     }
-    /* TODO: Implement wdebug.  */
-    cpu_abort(env_cpu(env), "WDEBUG not implemented");
+    /* There is no debug module to write to. */
+    gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
 }
 
 DISAS_INSN(trap)
