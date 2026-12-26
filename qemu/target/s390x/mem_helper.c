@@ -9,6 +9,8 @@
  *  check what they will access first, and TRANSLATE EXTENDED keeps its
  *  registers up to date; an instruction that has stored some of its result
  *  is completed.
+ *  Modified by NeverD contributors, 2026-12-26: what overlapping operands
+ *  hold after a move does not depend on hooks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -262,21 +264,33 @@ static void access_set_byte(CPUS390XState *env, S390Access *access,
 
 /*
  * Move data with the same semantics as memmove() in case ranges don't overlap
- * or src > dest. Undefined behavior on destructive overlaps.
+ * or src > dest. The architecture leaves the result of a destructive overlap
+ * open where one gets here. It is that of memmove() as well, so that it does
+ * not depend on whether a hook watches the pages.
  */
 static void access_memmove(CPUS390XState *env, S390Access *desta,
                            S390Access *srca, uintptr_t ra)
 {
-    int diff;
+    const int len = desta->size1 + desta->size2;
+    const bool host = desta->haddr1 && (!desta->size2 || desta->haddr2) &&
+                      srca->haddr1 && (!srca->size2 || srca->haddr2);
+    int diff, i;
 
-    g_assert(desta->size1 + desta->size2 == srca->size1 + srca->size2);
+    g_assert(len == srca->size1 + srca->size2);
+
+    if (unlikely(!host || desta->size2 || srca->size2) &&
+        is_destructive_overlap(env, desta->vaddr1, srca->vaddr1, len)) {
+        for (i = len - 1; i >= 0; i--) {
+            uint8_t byte = access_get_byte(env, srca, i, ra);
+
+            access_set_byte(env, desta, i, byte, ra);
+        }
+        return;
+    }
 
     /* Fallback to slow access in case we don't have access to all host pages */
-    if (unlikely(!desta->haddr1 || (desta->size2 && !desta->haddr2) ||
-                 !srca->haddr1 || (srca->size2 && !srca->haddr2))) {
-        int i;
-
-        for (i = 0; i < desta->size1 + desta->size2; i++) {
+    if (unlikely(!host)) {
+        for (i = 0; i < len; i++) {
             uint8_t byte = access_get_byte(env, srca, i, ra);
 
             access_set_byte(env, desta, i, byte, ra);
