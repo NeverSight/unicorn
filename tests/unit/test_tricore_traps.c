@@ -565,6 +565,58 @@ static void test_tricore_alignment(void)
     }
 }
 
+/* An instruction is an illegal opcode (class 2, TIN 1) for the cores that came
+ * before it: the TC1796 has TriCore 1.3, the TC1797 1.3.1 and the TC27x
+ * 1.6.1. */
+static void test_tricore_core_versions(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t insn;
+        int first;
+    } rows[] = {{"ftou d4, d2", 0x4121024b, UC_CPU_TRICORE_TC1796},
+                {"ftoq31 d4, d2, d3", 0x4111324b, UC_CPU_TRICORE_TC1796},
+                {"ftoiz d4, d2", 0x4131024b, UC_CPU_TRICORE_TC1797},
+                {"ftouz d4, d2", 0x4171024b, UC_CPU_TRICORE_TC1797},
+                {"ftoq31z d4, d2, d3", 0x4181324b, UC_CPU_TRICORE_TC1797},
+                {"cachei.w [a2]0", 0x0ac02089, UC_CPU_TRICORE_TC1797},
+                {"cachei.i [a2]0", 0x0a802089, UC_CPU_TRICORE_TC27X},
+                {"disable d4", 0x03c0040d, UC_CPU_TRICORE_TC27X},
+                {"restore d4", 0x0380040d, UC_CPU_TRICORE_TC27X},
+                {"div e4, d2, d3", 0x4201324b, UC_CPU_TRICORE_TC27X},
+                {"fcall", 0x00080061, UC_CPU_TRICORE_TC27X},
+                {"fcalla", 0x040000e1, UC_CPU_TRICORE_TC27X},
+                {"fcalli a4", 0x0010042d, UC_CPU_TRICORE_TC27X},
+                {"fret", 0x00c0000d, UC_CPU_TRICORE_TC27X},
+                {"fret, 16 bits", 0x7000, UC_CPU_TRICORE_TC27X},
+                {"cmpswap.w [a2]0, e4", 0x08c02449, UC_CPU_TRICORE_TC27X},
+                {"cmpswap.w [p2+r], e4", 0x00c02469, UC_CPU_TRICORE_TC27X},
+                {"swapmsk.w [a2]0, e4", 0x08802449, UC_CPU_TRICORE_TC27X},
+                {"swapmsk.w [p2+c]0, e4", 0x04802469, UC_CPU_TRICORE_TC27X},
+                {"wait", 0x0580000d, UC_CPU_TRICORE_TC27X}};
+    const RegValue regs[] = {
+        {UC_TRICORE_REG_D3, 5},           {UC_TRICORE_REG_D15, 0},
+        {UC_TRICORE_REG_A2, DATA_AT},     {UC_TRICORE_REG_A3, 0x100000},
+        {UC_TRICORE_REG_A4, PC0 + 0x100}, {UC_TRICORE_REG_A10, DATA_AT + 0x80}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        for (int model = UC_CPU_TRICORE_TC1796; model <= UC_CPU_TRICORE_TC27X;
+             model++) {
+            uc_engine *uc = prepare_model(model, &rows[i].insn, 4, regs,
+                                          sizeof(regs) / sizeof(regs[0]));
+            bool illegal;
+
+            OK(uc_emu_start(uc, PC0, HANDLER(2), 0, 1));
+            illegal = reg(uc, UC_TRICORE_REG_PC) == HANDLER(2) &&
+                      reg(uc, UC_TRICORE_REG_D15) == 1;
+            TEST_CHECK(illegal == (model < rows[i].first));
+            TEST_MSG("%s, model %d: %s", rows[i].name, model,
+                     illegal ? "illegal" : "legal");
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_context_depletion", test_tricore_context_depletion},
              {"test_tricore_context_list_end", test_tricore_context_list_end},
@@ -575,4 +627,5 @@ TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_rfm", test_tricore_rfm},
              {"test_tricore_odd_pair", test_tricore_odd_pair},
              {"test_tricore_alignment", test_tricore_alignment},
+             {"test_tricore_core_versions", test_tricore_core_versions},
              {NULL, NULL}};

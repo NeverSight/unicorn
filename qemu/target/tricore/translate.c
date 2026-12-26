@@ -3789,10 +3789,12 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc, int r1,
         gen_call(ctx, EA_B_ABSOLUT(offset));
         break;
     case OPC1_32_B_FCALL:
+        CHECK_FEATURE(TRICORE_FEATURE_16);
         gen_fcall_save_ctx(ctx);
         gen_goto_tb(ctx, 0, ctx->base.pc_next + offset * 2);
         break;
     case OPC1_32_B_FCALLA:
+        CHECK_FEATURE(TRICORE_FEATURE_16);
         gen_fcall_save_ctx(ctx);
         gen_goto_tb(ctx, 0, EA_B_ABSOLUT(offset));
         break;
@@ -4310,6 +4312,7 @@ static void decode_sr_system(DisasContext *ctx)
         /* raise EXCP_DEBUG */
         break;
     case OPC2_16_SR_FRET:
+        CHECK_FEATURE(TRICORE_FEATURE_16);
         gen_fret(ctx);
         break;
     default:
@@ -5951,32 +5954,38 @@ static void decode_bo_addrmode_stctx_post_pre_base(DisasContext *ctx)
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], temp);
         break;
     case OPC2_32_BO_CMPSWAP_W_SHORTOFF:
+        CHECK_FEATURE(TRICORE_FEATURE_161);
         CHECK_REG_PAIR(r1);
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
         gen_cmpswap(ctx, r1, temp);
         break;
     case OPC2_32_BO_CMPSWAP_W_POSTINC:
+        CHECK_FEATURE(TRICORE_FEATURE_161);
         CHECK_REG_PAIR(r1);
         gen_cmpswap(ctx, r1, tcg_ctx->cpu_gpr_a[r2]);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_CMPSWAP_W_PREINC:
+        CHECK_FEATURE(TRICORE_FEATURE_161);
         CHECK_REG_PAIR(r1);
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
         gen_cmpswap(ctx, r1, temp);
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], temp);
         break;
     case OPC2_32_BO_SWAPMSK_W_SHORTOFF:
+        CHECK_FEATURE(TRICORE_FEATURE_161);
         CHECK_REG_PAIR(r1);
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
         gen_swapmsk(ctx, r1, temp);
         break;
     case OPC2_32_BO_SWAPMSK_W_POSTINC:
+        CHECK_FEATURE(TRICORE_FEATURE_161);
         CHECK_REG_PAIR(r1);
         gen_swapmsk(ctx, r1, tcg_ctx->cpu_gpr_a[r2]);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_SWAPMSK_W_PREINC:
+        CHECK_FEATURE(TRICORE_FEATURE_161);
         CHECK_REG_PAIR(r1);
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
         gen_swapmsk(ctx, r1, temp);
@@ -6007,6 +6016,10 @@ static void decode_bo_addrmode_ldmst_bitreverse_circular(DisasContext *ctx)
 
     temp = tcg_temp_new(tcg_ctx);
     temp2 = tcg_temp_new(tcg_ctx);
+    if (op2 == OPC2_32_BO_CMPSWAP_W_BR || op2 == OPC2_32_BO_CMPSWAP_W_CIRC ||
+        op2 == OPC2_32_BO_SWAPMSK_W_BR || op2 == OPC2_32_BO_SWAPMSK_W_CIRC) {
+        CHECK_FEATURE(TRICORE_FEATURE_161);
+    }
     CHECK_REG_PAIR(r2);
     if (op2 != OPC2_32_BO_SWAP_W_BR && op2 != OPC2_32_BO_SWAP_W_CIRC) {
         CHECK_REG_PAIR(r1);
@@ -7315,6 +7328,7 @@ static void decode_rr_idirect(DisasContext *ctx)
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_PC, target);
         break;
     case OPC2_32_RR_FCALLI:
+        CHECK_FEATURE(TRICORE_FEATURE_16);
         gen_fcall_save_ctx(ctx);
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_PC, target);
         break;
@@ -7506,19 +7520,16 @@ static void decode_rr_divide(DisasContext *ctx)
                           tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r2]);
         break;
     case OPC2_32_RR_FTOQ31Z:
-        if (has_feature(ctx, TRICORE_FEATURE_131)) {
-            gen_helper_ftoq31z(tcg_ctx, tcg_ctx->cpu_gpr_d[r3],
-                               tcg_ctx->cpu_env, tcg_ctx->cpu_gpr_d[r1],
-                               tcg_ctx->cpu_gpr_d[r2]);
-        } else {
-            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
-        }
+        CHECK_FEATURE(TRICORE_FEATURE_131);
+        gen_helper_ftoq31z(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_env,
+                           tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r2]);
         break;
     case OPC2_32_RR_Q31TOF:
         gen_helper_q31tof(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_env,
                           tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r2]);
         break;
     case OPC2_32_RR_FTOUZ:
+        CHECK_FEATURE(TRICORE_FEATURE_131);
         gen_helper_ftouz(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_env, tcg_ctx->cpu_gpr_d[r1]);
         break;
     case OPC2_32_RR_UPDFL:
@@ -7528,6 +7539,7 @@ static void decode_rr_divide(DisasContext *ctx)
         gen_helper_utof(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_env, tcg_ctx->cpu_gpr_d[r1]);
         break;
     case OPC2_32_RR_FTOIZ:
+        CHECK_FEATURE(TRICORE_FEATURE_131);
         gen_helper_ftoiz(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_env, tcg_ctx->cpu_gpr_d[r1]);
         break;
     case OPC2_32_RR_QSEED_F:
@@ -9240,6 +9252,7 @@ static void decode_sys_interrupts(DisasContext *ctx)
         gen_compute_branch(ctx, op2, 0, 0, 0, 0);
         break;
     case OPC2_32_SYS_FRET:
+        CHECK_FEATURE(TRICORE_FEATURE_16);
         gen_fret(ctx);
         break;
     case OPC2_32_SYS_RFE:
