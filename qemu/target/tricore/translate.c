@@ -7480,6 +7480,27 @@ static void decode_rr_divide(DisasContext *ctx)
     case OPC2_32_RR_ITOF:
         gen_helper_itof(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_env, tcg_ctx->cpu_gpr_d[r1]);
         break;
+    case OPC2_32_RR_FTOU:
+        gen_helper_ftou(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_env,
+                        tcg_ctx->cpu_gpr_d[r1]);
+        break;
+    case OPC2_32_RR_FTOQ31:
+        gen_helper_ftoq31(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_env,
+                          tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r2]);
+        break;
+    case OPC2_32_RR_FTOQ31Z:
+        if (has_feature(ctx, TRICORE_FEATURE_131)) {
+            gen_helper_ftoq31z(tcg_ctx, tcg_ctx->cpu_gpr_d[r3],
+                               tcg_ctx->cpu_env, tcg_ctx->cpu_gpr_d[r1],
+                               tcg_ctx->cpu_gpr_d[r2]);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_Q31TOF:
+        gen_helper_q31tof(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_env,
+                          tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r2]);
+        break;
     case OPC2_32_RR_FTOUZ:
         gen_helper_ftouz(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_env, tcg_ctx->cpu_gpr_d[r1]);
         break;

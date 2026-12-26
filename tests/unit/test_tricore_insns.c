@@ -706,6 +706,69 @@ static void test_tricore_updfl(void)
     }
 }
 
+/* The conversions from floating point to unsigned integers and to fractions
+ * with 31 bits, which saturate and set FI outside their range, and from such
+ * fractions. A 9-bit exponent is taken from the second operand. */
+static void test_tricore_conversions(void)
+{
+    /* ftou, ftouz, ftoq31, ftoq31z and q31tof d4, d2(, d3) */
+    enum {
+        FTOU = 0x4121024b,
+        FTOUZ = 0x4171024b,
+        FTOQ31 = 0x4111324b,
+        FTOQ31Z = 0x4181324b,
+        Q31TOF = 0x4151324b
+    };
+    /* the flags of an operation */
+    enum { FI = 0xc0, FU = 0x88, FX = 0x84 };
+    static const struct {
+        const char *name;
+        uint32_t insn, rm, d2, d3, want, flags;
+    } rows[] = {
+        {"ftou 2.5, to nearest", FTOU, 0, 0x40200000, 0, 2, FX},
+        {"ftou 2.5, up", FTOU, 1, 0x40200000, 0, 3, FX},
+        {"ftou 7", FTOU, 0, 0x40e00000, 0, 7, 0},
+        {"ftou -0.25", FTOU, 0, 0xbe800000, 0, 0, FI},
+        {"ftou -0", FTOU, 0, 0x80000000, 0, 0, 0},
+        {"ftou 2^32 - 2^8", FTOU, 0, 0x4f7fffff, 0, 0xffffff00, 0},
+        {"ftou 2^32", FTOU, 0, 0x4f800000, 0, 0xffffffff, FI},
+        {"ftou NaN", FTOU, 0, 0x7fc00000, 0, 0, FI},
+        {"ftouz 2.5, up", FTOUZ, 1, 0x40200000, 0, 2, FX},
+        {"ftouz -0.25", FTOUZ, 0, 0xbe800000, 0, 0, FI},
+        {"ftoq31 0.5", FTOQ31, 0, 0x3f000000, 0, 0x40000000, 0},
+        {"ftoq31 2, 2", FTOQ31, 0, 0x40000000, 2, 0x40000000, 0},
+        {"ftoq31 2^-31, -1", FTOQ31, 0, 0x30000000, 0xfffffbff, 2, 0},
+        {"ftoq31 -1", FTOQ31, 0, 0xbf800000, 0, 0x80000000, 0},
+        {"ftoq31 1", FTOQ31, 0, 0x3f800000, 0, 0x7fffffff, FI},
+        {"ftoq31 -2", FTOQ31, 0, 0xc0000000, 0, 0x80000000, FI},
+        {"ftoq31 NaN", FTOQ31, 0, 0x7fc00000, 0, 0, FI},
+        {"ftoq31 2^-32, up", FTOQ31, 1, 0x2f800000, 0, 1, FX},
+        {"ftoq31z 2^-32, up", FTOQ31Z, 1, 0x2f800000, 0, 0, FX},
+        {"ftoq31z -2^-32, down", FTOQ31Z, 2, 0xaf800000, 0, 0, FX},
+        {"q31tof 0.5", Q31TOF, 0, 0x40000000, 0, 0x3f000000, 0},
+        {"q31tof -1, 3", Q31TOF, 0, 0x80000000, 3, 0xc1000000, 0},
+        {"q31tof 1 - 2^-31", Q31TOF, 0, 0x7fffffff, 0, 0x3f800000, FX},
+        {"q31tof 1 - 2^-31, down", Q31TOF, 2, 0x7fffffff, 0, 0x3f7fffff, FX},
+        {"q31tof 0.5, -126", Q31TOF, 0, 0x40000000, 0x182, 0, FU | FX},
+        {"q31tof 0.5, 255", Q31TOF, 0, 0x40000000, 0xff, 0x7f800000, FX}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const uint32_t psw = PSW0 | rows[i].rm << 24;
+        const uint32_t want = psw | rows[i].flags << 24;
+        RegValue regs[] = {{UC_TRICORE_REG_PSW, psw},
+                           {UC_TRICORE_REG_D2, rows[i].d2},
+                           {UC_TRICORE_REG_D3, rows[i].d3}};
+        uc_engine *uc = run(&rows[i].insn, 4, regs, 3, 1);
+        const uint32_t d4 = reg(uc, UC_TRICORE_REG_D4);
+        const uint32_t got = reg(uc, UC_TRICORE_REG_PSW);
+
+        TEST_CHECK(d4 == rows[i].want && got == want);
+        TEST_MSG("%s: %08x, PSW %08x, not %08x, PSW %08x", rows[i].name, d4,
+                 got, rows[i].want, want);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_mtcr_icr_in_block", test_tricore_mtcr_icr_in_block},
              {"test_tricore_call_pcxi_layout", test_tricore_call_pcxi_layout},
@@ -725,4 +788,5 @@ TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_syscall", test_tricore_syscall},
              {"test_tricore_denormal_results", test_tricore_denormal_results},
              {"test_tricore_updfl", test_tricore_updfl},
+             {"test_tricore_conversions", test_tricore_conversions},
              {NULL, NULL}};
