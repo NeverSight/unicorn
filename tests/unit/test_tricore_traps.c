@@ -28,8 +28,8 @@ static uint32_t csa_link(uint32_t addr)
 
 /* INSNS at PC0, the trap vectors at BTV, eight free context save areas with
  * LCX at the seventh, and the given registers. */
-static uc_engine *prepare(const void *insns, size_t len, const RegValue *regs,
-                          size_t nregs)
+static uc_engine *prepare_model(int model, const void *insns, size_t len,
+                                const RegValue *regs, size_t nregs)
 {
     const RegValue all[] = {{UC_TRICORE_REG_PSW, PSW0},
                             {UC_TRICORE_REG_BTV, BTV},
@@ -39,6 +39,7 @@ static uc_engine *prepare(const void *insns, size_t len, const RegValue *regs,
     uc_engine *uc;
 
     OK(uc_open(UC_ARCH_TRICORE, UC_MODE_LITTLE_ENDIAN, &uc));
+    OK(uc_ctl_set_cpu_model(uc, model));
     OK(uc_mem_map(uc, CODE_AT, 0x10000, UC_PROT_ALL));
     OK(uc_mem_map(uc, DATA_AT, 0x40000, UC_PROT_ALL));
     OK(uc_mem_write(uc, PC0, insns, len));
@@ -56,6 +57,12 @@ static uc_engine *prepare(const void *insns, size_t len, const RegValue *regs,
     return uc;
 }
 
+static uc_engine *prepare(const void *insns, size_t len, const RegValue *regs,
+                          size_t nregs)
+{
+    return prepare_model(UC_CPU_TRICORE_TC27X, insns, len, regs, nregs);
+}
+
 static uint32_t reg(uc_engine *uc, int id)
 {
     uint32_t value = 0;
@@ -63,6 +70,23 @@ static uint32_t reg(uc_engine *uc, int id)
     OK(uc_reg_read(uc, id, &value));
     return value;
 }
+
+/* Compares registers, and names those that differ. */
+static void check_regs(uc_engine *uc, const char *name, const RegValue *want,
+                       size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t got = reg(uc, want[i].reg);
+
+        TEST_CHECK(got == want[i].value);
+        TEST_MSG("%s: register %d is %08x, not %08x", name, want[i].reg, got,
+                 want[i].value);
+    }
+}
+
+#define CHECK_REGS(uc, name, ...)                                              \
+    check_regs(uc, name, (const RegValue[]){__VA_ARGS__},                      \
+               sizeof((const RegValue[]){__VA_ARGS__}) / sizeof(RegValue))
 
 /* trapv and trapsv trap if PSW.V and PSW.SV are set, with TIN 1 and 2 of class
  * 5, and are done with if the flag is clear. */
@@ -73,10 +97,13 @@ static void test_tricore_trapv(void)
     static const struct {
         const char *name;
         uint32_t insn, flags, tin;
-    } rows[] = {{"trapv", 0x0500000d, V, 1},      {"trapv", 0x0500000d, SV, 0},
-                {"trapv", 0x0500000d, 0, 0},      {"trapsv", 0x0540000d, SV, 2},
-                {"trapsv", 0x0540000d, V, 0},     {"trapsv", 0x0540000d, 0, 0},
-                {"trapsv", 0x0540000d, V | SV, 2}};
+    } rows[] = {{"trapv, V", 0x0500000d, V, 1},
+                {"trapv, SV", 0x0500000d, SV, 0},
+                {"trapv", 0x0500000d, 0, 0},
+                {"trapsv, SV", 0x0540000d, SV, 2},
+                {"trapsv, V", 0x0540000d, V, 0},
+                {"trapsv", 0x0540000d, 0, 0},
+                {"trapsv, V and SV", 0x0540000d, V | SV, 2}};
 #undef V
 #undef SV
 
@@ -84,22 +111,127 @@ static void test_tricore_trapv(void)
         const uint8_t mov_d2_7[] = {0x82, 0x72};
         const RegValue psw = {UC_TRICORE_REG_PSW, PSW0 | rows[i].flags};
         uc_engine *uc = prepare(&rows[i].insn, 4, &psw, 1);
-        uint32_t pc;
 
         OK(uc_mem_write(uc, PC0 + 4, mov_d2_7, sizeof(mov_d2_7)));
         OK(uc_emu_start(uc, PC0, HANDLER(5), 0, 2));
-        pc = reg(uc, UC_TRICORE_REG_PC);
         if (rows[i].tin) {
-            TEST_CHECK(pc == HANDLER(5) &&
-                       reg(uc, UC_TRICORE_REG_D15) == rows[i].tin &&
-                       reg(uc, UC_TRICORE_REG_A11) == PC0);
+            CHECK_REGS(uc, rows[i].name, {UC_TRICORE_REG_PC, HANDLER(5)},
+                       {UC_TRICORE_REG_D15, rows[i].tin},
+                       {UC_TRICORE_REG_A11, PC0});
         } else {
-            TEST_CHECK(pc == PC0 + 6 && reg(uc, UC_TRICORE_REG_D2) == 7);
+            CHECK_REGS(uc, rows[i].name, {UC_TRICORE_REG_PC, PC0 + 6},
+                       {UC_TRICORE_REG_D2, 7});
         }
-        TEST_MSG("%s with PSW %08x: PC %08x, D15 %x", rows[i].name, psw.value,
-                 pc, reg(uc, UC_TRICORE_REG_D15));
         OK(uc_close(uc));
     }
 }
 
-TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv}, {NULL, NULL}};
+/* An instruction or a trap that saves a context in the area LCX names is
+ * completed, and then the FCD trap is taken (class 3, TIN 1). Its return
+ * address is where the instruction or the trap has led to, so that rfe goes on
+ * there: at the called function, behind svlcx and bisr, or at the handler that
+ * was to be entered. */
+static void test_tricore_context_depletion(void)
+{
+    const uint32_t callee = PC0 + 0x20;
+    const struct {
+        const char *name;
+        uint32_t insn, len, reached, a11, type;
+    } rows[] = {{"call", 0x0010006d, 4, callee, PC0 + 4, 1},
+                {"call, 16 bits", 0x105c, 2, callee, PC0 + 2, 1},
+                {"calla", 0x081080ed, 4, callee, PC0 + 4, 1},
+                {"calli a4", 0x0000042d, 4, callee, PC0 + 4, 1},
+                {"svlcx", 0x0200000d, 4, PC0 + 4, 0x1234, 0},
+                {"bisr 5", 0x000050ad, 4, PC0 + 4, 0x1234, 0},
+                {"bisr 5, 16 bits", 0x05e0, 2, PC0 + 2, 0x1234, 0},
+                {"syscall 9", 0x008090ad, 4, HANDLER(6), PC0 + 4, 1}};
+    const uint32_t rfe = 0x01c0000d;
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const RegValue regs[] = {{UC_TRICORE_REG_LCX, csa_link(CSA)},
+                                 {UC_TRICORE_REG_A4, callee},
+                                 {UC_TRICORE_REG_A11, 0x1234}};
+        const char *name = rows[i].name;
+        uc_engine *uc = prepare(&rows[i].insn, rows[i].len, regs, 3);
+        uint32_t a11;
+
+        OK(uc_mem_write(uc, HANDLER(3), &rfe, sizeof(rfe)));
+        OK(uc_emu_start(uc, PC0, HANDLER(3), 0, 1));
+        CHECK_REGS(uc, name, {UC_TRICORE_REG_PC, HANDLER(3)},
+                   {UC_TRICORE_REG_D15, 1},
+                   {UC_TRICORE_REG_A11, rows[i].reached},
+                   {UC_TRICORE_REG_SYSCON, 1}, /* FCDSF */
+                   {UC_TRICORE_REG_FCX, csa_link(CSA + 128)});
+        /* The second context is that of the place reached. */
+        OK(uc_mem_read(uc, CSA + 64 + 12, &a11, sizeof(a11)));
+        TEST_CHECK(a11 == rows[i].a11);
+        TEST_MSG("%s: A11 is %08x in the second context", name, a11);
+
+        OK(uc_emu_start(uc, HANDLER(3), 0, 0, 1));
+        CHECK_REGS(uc, name, {UC_TRICORE_REG_PC, rows[i].reached},
+                   {UC_TRICORE_REG_A11, rows[i].a11},
+                   {UC_TRICORE_REG_FCX, csa_link(CSA + 64)});
+        TEST_CHECK((reg(uc, UC_TRICORE_REG_PCXI) & 0x1fffff) ==
+                   (rows[i].type << 20 | csa_link(CSA)));
+        OK(uc_close(uc));
+    }
+}
+
+/* With no area at all for the second context an FCU trap (class 3, TIN 4)
+ * takes the place of the FCD trap. A list of free areas that leads back to its
+ * limit does not trap for ever: with PCXI in it that used up the stack of the
+ * host. */
+static void test_tricore_context_list_end(void)
+{
+    static const struct {
+        const char *name;
+        bool loop, linked;
+        uint32_t tin;
+    } rows[] = {{"no second area", false, false, 4},
+                {"a loop", true, false, 1},
+                {"a loop in PCXI", true, true, 1}};
+    const uint32_t call = 0x0010006d;
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const uint32_t self = csa_link(CSA);
+        const uint32_t next = rows[i].loop ? self : 0;
+        const RegValue regs[] = {
+            {UC_TRICORE_REG_LCX, self},
+            {UC_TRICORE_REG_PCXI, rows[i].linked ? 1u << 20 | self : 0}};
+        uc_engine *uc = prepare(&call, sizeof(call), regs, 2);
+
+        OK(uc_mem_write(uc, CSA, &next, sizeof(next)));
+        OK(uc_emu_start(uc, PC0, HANDLER(3), 0, 1));
+        CHECK_REGS(uc, rows[i].name, {UC_TRICORE_REG_PC, HANDLER(3)},
+                   {UC_TRICORE_REG_D15, rows[i].tin});
+        OK(uc_close(uc));
+    }
+}
+
+/* A handler runs in supervisor mode (PSW.IO = 2) whatever mode the trap was
+ * taken in, and rfe gives that one back. */
+static void test_tricore_trap_mode(void)
+{
+    static const char *const names[] = {"user-0", "user-1", "supervisor"};
+    const uint32_t syscall = 0x008090ad, rfe = 0x01c0000d;
+
+    for (uint32_t mode = 0; mode < 3; mode++) {
+        const RegValue psw = {UC_TRICORE_REG_PSW,
+                              (PSW0 & ~(3u << 10)) | mode << 10};
+        uc_engine *uc = prepare(&syscall, sizeof(syscall), &psw, 1);
+
+        OK(uc_mem_write(uc, HANDLER(6), &rfe, sizeof(rfe)));
+        OK(uc_emu_start(uc, PC0, HANDLER(6), 0, 1));
+        /* The interrupt stack, call depth counting from zero */
+        CHECK_REGS(uc, names[mode], {UC_TRICORE_REG_PSW, 0xa80});
+        OK(uc_emu_start(uc, HANDLER(6), 0, 0, 1));
+        CHECK_REGS(uc, names[mode], {UC_TRICORE_REG_PC, PC0 + 4}, psw);
+        OK(uc_close(uc));
+    }
+}
+
+TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
+             {"test_tricore_context_depletion", test_tricore_context_depletion},
+             {"test_tricore_context_list_end", test_tricore_context_list_end},
+             {"test_tricore_trap_mode", test_tricore_trap_mode},
+             {NULL, NULL}};

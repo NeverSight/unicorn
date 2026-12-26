@@ -3617,6 +3617,29 @@ static void gen_fret(DisasContext *ctx)
     tcg_temp_free(tcg_ctx, temp);
 }
 
+static void gen_call(DisasContext *ctx, target_ulong target)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv next_pc = tcg_const_i32(tcg_ctx, ctx->pc_succ_insn);
+    TCGv to = tcg_const_i32(tcg_ctx, target);
+
+    gen_helper_call(tcg_ctx, tcg_ctx->cpu_env, next_pc, to);
+    tcg_temp_free(tcg_ctx, next_pc);
+    tcg_temp_free(tcg_ctx, to);
+    gen_goto_tb(ctx, 0, target);
+}
+
+static void gen_bisr(DisasContext *ctx, uint32_t const9)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGv priority = tcg_const_i32(tcg_ctx, const9 & 0xff);
+    TCGv next_pc = tcg_const_i32(tcg_ctx, ctx->pc_succ_insn);
+
+    gen_helper_bisr(tcg_ctx, tcg_ctx->cpu_env, priority, next_pc);
+    tcg_temp_free(tcg_ctx, priority);
+    tcg_temp_free(tcg_ctx, next_pc);
+}
+
 static void gen_compute_branch(DisasContext *ctx, uint32_t opc, int r1,
                                int r2 , int32_t constant , int32_t offset)
 {
@@ -3633,8 +3656,7 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc, int r1,
         break;
     case OPC1_32_B_CALL:
     case OPC1_16_SB_CALL:
-        gen_helper_1arg(tcg_ctx, call, ctx->pc_succ_insn);
-        gen_goto_tb(ctx, 0, ctx->base.pc_next + offset * 2);
+        gen_call(ctx, ctx->base.pc_next + offset * 2);
         break;
     case OPC1_16_SB_JZ:
         gen_branch_condi(ctx, TCG_COND_EQ, tcg_ctx->cpu_gpr_d[15], 0, offset);
@@ -3726,8 +3748,7 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc, int r1,
         break;
 /* B-format */
     case OPC1_32_B_CALLA:
-        gen_helper_1arg(tcg_ctx, call, ctx->pc_succ_insn);
-        gen_goto_tb(ctx, 0, EA_B_ABSOLUT(offset));
+        gen_call(ctx, EA_B_ABSOLUT(offset));
         break;
     case OPC1_32_B_FCALL:
         gen_fcall_save_ctx(ctx);
@@ -4111,7 +4132,7 @@ static void decode_sc_opc(DisasContext *ctx, int op1)
         tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[15], tcg_ctx->cpu_gpr_d[15], const16);
         break;
     case OPC1_16_SC_BISR:
-        gen_helper_1arg(tcg_ctx, bisr, const16 & 0xff);
+        gen_bisr(ctx, const16);
         break;
     case OPC1_16_SC_LD_A:
         gen_offset_ld(ctx, tcg_ctx->cpu_gpr_a[15], tcg_ctx->cpu_gpr_a[10], const16 * 4, MO_LESL);
@@ -6282,7 +6303,7 @@ static void decode_rc_serviceroutine(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_RC_BISR:
-        gen_helper_1arg(tcg_ctx, bisr, const9);
+        gen_bisr(ctx, const9);
         break;
     case OPC2_32_RC_SYSCALL:
         generate_trap(ctx, TRAPC_SYSCALL, const9 & 0xff);
@@ -7144,7 +7165,7 @@ static void decode_rr_idirect(DisasContext *ctx)
     uint32_t op2;
     int r1;
 
-    TCGv target;
+    TCGv target, next_pc;
 
     op2 = MASK_OP_RR_OP2(ctx->opcode);
     r1 = MASK_OP_RR_S1(ctx->opcode);
@@ -7162,7 +7183,9 @@ static void decode_rr_idirect(DisasContext *ctx)
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_PC, target);
         break;
     case OPC2_32_RR_CALLI:
-        gen_helper_1arg(tcg_ctx, call, ctx->pc_succ_insn);
+        next_pc = tcg_const_i32(tcg_ctx, ctx->pc_succ_insn);
+        gen_helper_call(tcg_ctx, tcg_ctx->cpu_env, next_pc, target);
+        tcg_temp_free(tcg_ctx, next_pc);
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_PC, target);
         break;
     case OPC2_32_RR_FCALLI:
@@ -9075,7 +9098,7 @@ static void decode_sys_interrupts(DisasContext *ctx)
         gen_helper_rslcx(tcg_ctx, tcg_ctx->cpu_env);
         break;
     case OPC2_32_SYS_SVLCX:
-        gen_helper_svlcx(tcg_ctx, tcg_ctx->cpu_env);
+        gen_helper_1arg(tcg_ctx, svlcx, ctx->pc_succ_insn);
         break;
     case OPC2_32_SYS_RESTORE:
         if (has_feature(ctx, TRICORE_FEATURE_16)) {
