@@ -234,12 +234,21 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
 #ifdef TARGET_SPARC
     /* Behind a branch that is not taken the PC says how to go on: nothing of
      * the instruction in its delay slot needs to run, or to be reported. */
-    if (in_delay_slot == UC_ASK_SLOT && uc->stop_request &&
-        !uc->skip_sync_pc_on_exit) {
+    if (in_delay_slot == UC_ASK_SLOT &&
+        (uc->stop_request || uc->fetch_request) && !uc->skip_sync_pc_on_exit) {
         cpu_restore_state(uc->cpu, retaddr, true);
         in_delay_slot = uc_mid_sequence(uc->cpu->env_ptr);
     }
 #endif
+    if (uc_fetch_waits(uc) && !in_delay_slot) {
+        uc_fetch_again(uc, retaddr,
+                       check_exit_address ? UC_FETCH_BLOCK : UC_FETCH_INSN);
+        if (uc_fetch_waits(uc)) {
+            /* The hooks of the fetch have asked for that of the next
+             * instruction. */
+            return;
+        }
+    }
     /* A stop waits out a delay slot, but a callback's new PC, with the
      * state the callback set, takes effect at once. */
     if (cpu_loop_exit_requested(uc->cpu) &&
@@ -298,6 +307,16 @@ static void ask_baked(CPUX86State *env, target_ulong exit, uintptr_t retaddr)
 static void ask_insn(CPUX86State *env, target_ulong next, uintptr_t retaddr)
 {
     uc_engine *uc = env->uc;
+
+    uc_callback_returns(uc);
+    if (uc_fetch_waits(uc)) {
+        env->eip = next;
+        env->eflags &= ~RF_MASK;
+        uc_fetch_again(uc, retaddr, UC_FETCH_STATE);
+        if (uc_fetch_waits(uc)) {
+            return;
+        }
+    }
     if (cpu_loop_exit_requested(uc->cpu)) {
         if (!uc->skip_sync_pc_on_exit) {
             env->eip = next;
@@ -392,7 +411,7 @@ void HELPER(uc_traceslot)(CPUArchState *env, uint32_t size, uint32_t index,
     if (uc_mid_sequence(env)) {
         index |= UC_HOOK_FLAG_STOP_WAITS;
     }
-    uc_dispatch_trace(env->uc, index, pc, size);
+    uc_dispatch_trace(env->uc, index, pc, size, GETPC());
 }
 
 /* Where a stop has to wait, but not a new PC: behind the write of an
@@ -411,7 +430,10 @@ uint32_t HELPER(x86_leave_trace)(CPUArchState *env)
     uc_engine *uc = env->uc;
 
     uc_callback_returns(uc);
-    if (!cpu_loop_exit_requested(uc->cpu)) {
+    if (uc_fetch_waits(uc)) {
+        uc_fetch_again(uc, GETPC(), UC_FETCH_INSN);
+    }
+    if (!cpu_loop_exit_requested(uc->cpu) || uc_fetch_waits(uc)) {
         return false;
     }
     uc->skip_sync_pc_on_exit = false;

@@ -17,6 +17,8 @@
 
 void vm_start(struct uc_struct*);
 void uc_publish_run(struct uc_struct *uc);
+bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
+                    enum uc_fetched what);
 void tcg_exec_init(struct uc_struct *uc, uint32_t tb_size);
 bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
                       MMUAccessType rw, int mmu_idx,
@@ -212,6 +214,7 @@ static inline void uc_common_init(struct uc_struct* uc)
     uc->cpu_exec_init_all = cpu_exec_init_all;
     uc->vm_start = vm_start;
     uc->publish_run = uc_publish_run;
+    uc->fetch_again = uc_fetch_again;
     uc->memory_map = memory_map;
     uc->memory_map_ptr = memory_map_ptr;
     uc->split_ram = memory_split_ram;

@@ -612,6 +612,7 @@ tcg_gen_goto_tb \
 tcg_gen_lookup_and_goto_ptr \
 check_exit_request \
 uc_ask \
+uc_fetch_again \
 uc_publish_run \
 helper_check_count \
 helper_check_entry \

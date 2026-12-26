@@ -336,7 +336,8 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
             }
             int skip;
 
-            JIT_CALLBACK_GUARD_VAR(skip, ((uc_cb_insn_wfi_t)hook->callback)(env->uc, hook->user_data));
+            JIT_CALLBACK_GUARD_VAR(skip, ((uc_cb_insn_wfi_t)hook->callback)(
+                                             env->uc, hook->user_data));
             skip_wfi |= skip != 0;
         }
     }
@@ -1022,6 +1023,12 @@ void HELPER(uc_hooked_insn)(CPUARMState *env, uint64_t next)
     if (!uc->skip_sync_pc_on_exit) {
         env->pc = next;
         env->btype = 0;
+    }
+    if (uc_fetch_waits(uc)) {
+        uc_fetch_again(uc, GETPC(), UC_FETCH_STATE);
+        if (!cpu_loop_exit_requested(uc->cpu) || uc_fetch_waits(uc)) {
+            return;
+        }
     }
     uc->skip_sync_pc_on_exit = false;
     if (uc->nested_level == 1) {

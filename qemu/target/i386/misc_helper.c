@@ -39,13 +39,15 @@
 
 /* The count leaves out a halt at the run's end. */
 static QEMU_NOINLINE void x86_count_block_icount(CPUX86State *env,
-                                                 const TranslationBlock *tb)
+                                                 const TranslationBlock *tb,
+                                                 uintptr_t retaddr)
 {
     uc_engine *uc = env->uc;
 
     env->eip = tb->pc - tb->cs_base;
     uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, tb->pc,
-                      tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0));
+                      tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0),
+                      retaddr);
     if (cpu_loop_exit_requested(uc->cpu)) {
         helper_check_stop(env);
     }
@@ -69,13 +71,14 @@ static inline QEMU_ALWAYS_INLINE void x86_count_block(CPUX86State *env,
          * execution. A shorter retry must report its own byte length. */
         if (uc->hook_mask & UC_HOOK_BIT(BLOCK)) {
             env->eip = tb->pc - tb->cs_base;
-            uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, tb->pc, tb->size);
+            uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, tb->pc, tb->size,
+                              GETPC());
             if (cpu_loop_exit_requested(uc->cpu)) {
                 helper_check_stop(env);
             }
         }
         if (icount && (uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT))) {
-            x86_count_block_icount(env, tb);
+            x86_count_block_icount(env, tb, GETPC());
         }
         uc->emu_counter += tb->icount;
         return;

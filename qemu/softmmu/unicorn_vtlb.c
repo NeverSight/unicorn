@@ -140,8 +140,15 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
     }
 
     if (ret) {
+        const bool again =
+            handled && uc_lazy_flags_resume(env, &flags) && retaddr;
+
+        if (handled && retaddr && uc_fetch_waits(uc)) {
+            /* First, for it may drop the entry that is made here. */
+            leave_at_hook(uc, env, true, retaddr);
+        }
         tlb_set_page(cs, address & TARGET_PAGE_MASK, e.paddr & TARGET_PAGE_MASK, perms_to_prot(e.perms), mmu_idx, TARGET_PAGE_SIZE);
-        if (handled && uc_lazy_flags_resume(env, &flags) && retaddr) {
+        if (again) {
             leave_to_begin_again(uc, retaddr);
         }
         if (handled) {

@@ -116,6 +116,31 @@ typedef void (*uc_args_uc_u64_t)(struct uc_struct *, uint64_t addr);
 
 typedef uint64_t (*uc_get_pc_t)(struct uc_struct *);
 
+/* A callback may have taken away the memory of the instruction that the run
+ * is about to execute. Fetches it again and returns true if that succeeds.
+ * RETADDR is the host address in its block. The interpreter has none: it
+ * passes UC_NO_RETADDR, or UC_NO_CATCH where nothing catches the exception of
+ * a fetch that fails. The function returns false then, for the run to leave. */
+enum uc_fetched {
+    UC_FETCH_INSN,  /* the instruction at RETADDR */
+    UC_FETCH_BLOCK, /* the first one of the block, which is not charged yet */
+    UC_FETCH_STATE, /* the one that the CPU has the state of. The flags of it
+                     * may be what a callback wrote. */
+};
+typedef bool (*uc_fetch_again_t)(struct uc_struct *uc, uintptr_t retaddr,
+                                 enum uc_fetched what);
+#define UC_NO_RETADDR 0
+#define UC_NO_CATCH 1
+
+/* In a helper, the host address in the block that calls it. */
+#ifdef _MSC_VER
+#include <intrin.h>
+#define UC_RETADDR() ((uintptr_t)_ReturnAddress())
+#else
+#define UC_RETADDR()                                                          \
+    ((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)))
+#endif
+
 // what a block keeps in the CPU state for itself: see exec/uc_live_state.h
 #define UC_BLOCK_STATE_WORDS 3
 typedef void (*uc_keep_block_state_t)(struct uc_struct *uc, uint64_t *state,
@@ -356,6 +381,7 @@ struct uc_struct {
     uc_args_uc_t refresh_tlb_hooks;
     // Publishes again what translated code asks beside the CPU state.
     uc_args_uc_t publish_run;
+    uc_fetch_again_t fetch_again;
     uc_invalidate_tb_t uc_invalidate_tb;
     void (*invalidate_trace)(struct uc_struct *uc, const struct hook *hook);
     void (*invalidate_exit)(struct uc_struct *uc, uint64_t exit_pc);
@@ -424,14 +450,18 @@ struct uc_struct {
 
     int size_recur_mem; // size for mem access when in a recursive call
 
-    bool init_tcg;       // already initialized local TCGv variables?
+    /* What a callback can ask of the run, side by side for one load
+     * (uc_requests). */
     bool stop_request;   // request to immediately stop emulation - for
                          // uc_emu_stop()
     bool quit_request;   // request to quit the current TB, but continue to
-                         // emulate - for uc_mem_protect()
-    bool emulation_done; // emulation is done by uc_emu_start()
+                         // emulate - for a new PC
+    bool fetch_request;  // request to fetch the instruction again before it
+                         // is executed - for uc_mem_protect() and the like
     bool timed_out;      // emulation timed out, that can retrieve via
                          // uc_query(UC_QUERY_TIMEOUT)
+    bool init_tcg;       // already initialized local TCGv variables?
+    bool emulation_done; // emulation is done by uc_emu_start()
     /* Bit i is set while hooks_count[i] is nonzero, so that the run paths
      * test several hook types at once. In padding: nothing else moves. */
     uint32_t hook_mask;
@@ -520,6 +550,9 @@ struct uc_struct {
     /* The callback has written what outer.block_state holds since that run
      * ended: ARM's CPSR, with the IT state and the instruction set. */
     bool outer_state_written;
+    /* A callback of this run, or of one within it, has taken memory away
+     * that can hold code: see take_code in uc.c. */
+    bool code_taken;
     /* The first-pass interpreter runs an instruction: the CPU state is that
      * of the instruction during its accesses, which have no code address to
      * restore it from. */
@@ -725,6 +758,29 @@ static inline const struct uc_outer_code *uc_outer_insn(const uc_engine *uc)
 }
 
 void uc_resume_outer(uc_engine *uc);
+
+/* What callbacks have asked of the run, with one load. */
+#ifdef HOST_WORDS_BIGENDIAN
+#define UC_REQUEST_STOP_OR_FETCH 0xff00ff00u
+#else
+#define UC_REQUEST_STOP_OR_FETCH 0x00ff00ffu
+#endif
+static inline uint32_t uc_requests(const uc_engine *uc)
+{
+    uint32_t requests;
+
+    memcpy(&requests,
+           (const char *)uc + offsetof(struct uc_struct, stop_request),
+           sizeof(requests));
+    return requests;
+}
+
+/* Whether the instruction is to be fetched again before the run goes on. It
+ * is not where the run leaves it, for a stop or for a new PC. */
+static inline bool uc_fetch_waits(const uc_engine *uc)
+{
+    return uc->fetch_request && !uc->stop_request && !uc->skip_sync_pc_on_exit;
+}
 
 /* Behind every callback, before anything else looks at the CPU state. The
  * JIT_CALLBACK_GUARD macros do it. For a call in generated code the exit

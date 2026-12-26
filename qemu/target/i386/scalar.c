@@ -1007,6 +1007,21 @@ static int scalar_cross_page(CPUX86State *env, target_ulong pc,
     return x86_decode_scalar(bytes, sizeof(bytes), code64, insn);
 }
 
+bool x86_scalar_crosses_page(CPUState *cpu, uint64_t pc)
+{
+    CPUX86State *env = cpu->env_ptr;
+    const unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
+    const uint8_t *code;
+    X86ScalarInsn insn;
+
+    if (available >= TARGET_MAX_INSN_SIZE) {
+        return false;
+    }
+    code = tlb_vaddr_to_host(env, pc, MMU_INST_FETCH, cpu_mmu_index(env, true));
+    return code && x86_decode_scalar(code, available,
+                                     env->hflags & HF_CS64_MASK, &insn) < 0;
+}
+
 /* A chunk contains only whole elements on one page. A split element, a
  * slow tag or an inaccessible page resumes at REP with the registers from
  * the preceding completed chunk. */
@@ -1533,7 +1548,8 @@ static void observed_stop(uc_engine *uc, CPUState *cpu)
 static QEMU_NOINLINE bool observed_step_icount(uc_engine *uc, CPUState *cpu,
                                                uint64_t pc, bool memory)
 {
-    uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, pc, 1);
+    uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, pc, 1,
+                      memory ? UC_NO_RETADDR : UC_NO_CATCH);
     if (cpu_loop_exit_requested(cpu)) {
         if (memory) {
             helper_check_stop(cpu->env_ptr);
@@ -1570,7 +1586,8 @@ observed_take(uc_engine *uc, const X86ObservedStep *step, uint64_t pc,
     x86_prepare_exec_flags(env);
     tb_exec_lock(uc);
     if (uc->hook_mask & UC_HOOK_BIT(BLOCK)) {
-        uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, pc, step->size);
+        uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, pc, step->size,
+                          memory ? UC_NO_RETADDR : UC_NO_CATCH);
         if (cpu_loop_exit_requested(cpu)) {
             if (memory) {
                 helper_check_stop(env);
@@ -1585,7 +1602,8 @@ observed_take(uc_engine *uc, const X86ObservedStep *step, uint64_t pc,
     }
     uc->emu_counter = 1;
     if (uc->hook_mask & UC_HOOK_BIT(CODE)) {
-        uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, step->size);
+        uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, step->size,
+                          memory ? UC_NO_RETADDR : UC_NO_CATCH);
         if (cpu_loop_exit_requested(cpu)) {
             if (memory) {
                 helper_check_stop(env);
@@ -1714,7 +1732,7 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
             }
         }
         if (uc->hook_mask & UC_HOOK_BIT(CODE)) {
-            uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, size);
+            uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, size, UC_NO_RETADDR);
         }
         if (cpu_loop_exit_requested(cpu)) {
             helper_check_stop(env);

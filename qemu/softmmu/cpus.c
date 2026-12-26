@@ -115,6 +115,9 @@ static QEMU_ALIGNED(64) int tcg_cpu_exec(struct uc_struct *uc)
         //                  (cpu->singlestep_enabled & SSTEP_NOTIMER) == 0);
         if (cpu_can_run(cpu)) {
             uc->quit_request = false;
+            /* The next block is looked up, which fetches its code. What the
+             * hooks of that fetch have allowed runs, whatever they took. */
+            uc->fetch_request = false;
             uc->size_recur_mem = 0;
             r = cpu_exec(uc, cpu);
 

@@ -1668,7 +1668,7 @@ static QEMU_NOINLINE uc_err make_requested_tb(struct uc_struct *uc,
     /* A hook of the fetch, or a timer, may have asked the run around the
      * request for something. */
     smp_mb();
-    if (level && (uc->stop_request || uc->quit_request)) {
+    if (level && uc_requests(uc)) {
         cpu_exit(cpu);
     }
     /* A hook that a fetch called can have started a run. */

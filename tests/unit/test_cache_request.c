@@ -248,9 +248,10 @@ static void test_cache_request_at_pending_state(void)
 
 /* The page of the code that is asked for needs a hook. What the hook asks for
  * is for the run whose callback has made the request. The request goes on. */
-enum { WritesPC, Stops, Asks };
+enum { WritesPC, Stops, TakesCode, Asks };
 
-static const char *const asks[] = {"a new PC", "a stop"};
+static const char *const asks[] = {"a new PC", "a stop",
+                                   "the code of the run away"};
 
 static struct {
     const struct run_target *t;
@@ -270,8 +271,11 @@ static void ask_run(uc_engine *uc)
     case WritesPC:
         run_target_write(uc, r.t->pc, (Code + 0x800) | r.t->isa_bit);
         break;
-    default:
+    case Stops:
         OK(uc_emu_stop(uc));
+        break;
+    default:
+        OK(uc_mem_protect(uc, Code, Asked - Code, UC_PROT_READ));
         break;
     }
 }
@@ -368,7 +372,9 @@ static void test_hook_of_request_asks_run(void)
             if (r.asks == WritesPC) {
                 TEST_CHECK(!err && value == At + Count && pc == end);
             } else {
-                TEST_CHECK(!err && value == At && pc == at);
+                TEST_CHECK(err == (r.asks == Stops ? UC_ERR_OK
+                                                   : UC_ERR_FETCH_PROT) &&
+                           value == At && pc == at);
             }
             TEST_MSG("%s, a %s that asks for %s%s: %s, register %u, PC %llx",
                      t->name, r.by_tlb ? "TLB fill" : "fetch", asks[r.asks],

@@ -206,7 +206,75 @@ static void test_next_page_missing(void)
     }
 }
 
+/* The hook of the instruction takes the second page away. */
+static void on_crossing(uc_engine *uc, uint64_t address, uint32_t size,
+                        void *user_data)
+{
+    const bool *armed = user_data;
+
+    if (*armed) {
+        OK(uc_mem_protect(uc, Second, Size, UC_PROT_READ));
+    }
+}
+
+static void test_next_page_taken(void)
+{
+    FOREACH_CROSSING(c)
+    {
+        const uint64_t at = Second - c->head;
+        const uint64_t begin = (at - c->front_size) | (uint64_t)c->isa_bit;
+        const uint64_t end = at + c->size + c->skipped;
+
+        for (int variant = 0; variant < 4; variant++) {
+            const size_t count = variant & 1 ? 100 : 0;
+            const int warm = variant & 2 ? 100 : 0;
+            bool armed = false;
+            unsigned calls = 0;
+            uint64_t value, pc;
+            uc_engine *uc;
+            uc_hook hook;
+            uc_err err;
+
+            OK(uc_open(c->arch, c->mode, &uc));
+            if (c->cpu >= 0) {
+                OK(uc_ctl_set_cpu_model(uc, c->cpu));
+            }
+            OK(uc_mem_map(uc, First, Size, UC_PROT_ALL));
+            OK(uc_mem_map(uc, Second, Size, UC_PROT_ALL));
+            OK(uc_mem_write(uc, at - c->front_size, c->front, c->front_size));
+            OK(uc_mem_write(uc, at, c->insn, c->size));
+            OK(uc_mem_write(uc, at + c->size, c->skip, c->skipped));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_crossing, &armed, at,
+                           at));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, on_fetch, &calls,
+                           1, 0));
+            for (int i = 0; i < warm; i++) {
+                OK(uc_emu_start(uc, begin, end, 0, count));
+            }
+            armed = true;
+            write_reg(uc, c->reg, 0);
+            err = uc_emu_start(uc, begin, end, 0, count);
+            value = read_reg(uc, c->reg);
+            pc = read_reg(uc, c->pc);
+            if (c->skipped) {
+                /* In its delay slot the instruction is executed. */
+                TEST_CHECK(err == UC_ERR_OK && !calls &&
+                           value == c->ones + 16 && pc == end);
+            } else {
+                TEST_CHECK(err == UC_ERR_FETCH_PROT && calls == 1 &&
+                           value == c->ones && pc == at);
+            }
+            TEST_MSG("%s, count %u, %d runs before: %s, %u fetches told, "
+                     "register %llu, PC %+lld",
+                     c->name, (unsigned)count, warm, uc_strerror(err), calls,
+                     (unsigned long long)value, (long long)(pc - at));
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {
     {"test_next_page_missing", test_next_page_missing},
+    {"test_next_page_taken", test_next_page_taken},
     {NULL, NULL},
 };

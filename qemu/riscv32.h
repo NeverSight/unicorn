@@ -603,6 +603,7 @@
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_riscv32
 #define check_exit_request check_exit_request_riscv32
 #define uc_ask uc_ask_riscv32
+#define uc_fetch_again uc_fetch_again_riscv32
 #define uc_publish_run uc_publish_run_riscv32
 #define helper_check_count helper_check_count_riscv32
 #define helper_check_entry helper_check_entry_riscv32

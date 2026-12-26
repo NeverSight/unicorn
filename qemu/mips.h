@@ -603,6 +603,7 @@
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_mips
 #define check_exit_request check_exit_request_mips
 #define uc_ask uc_ask_mips
+#define uc_fetch_again uc_fetch_again_mips
 #define uc_publish_run uc_publish_run_mips
 #define helper_check_count helper_check_count_mips
 #define helper_check_entry helper_check_entry_mips

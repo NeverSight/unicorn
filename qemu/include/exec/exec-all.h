@@ -120,6 +120,10 @@ enum {
 #endif
 };
 
+/* uc_fetch_again_t */
+bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
+                    enum uc_fetched what);
+
 void uc_ask(CPUArchState *env, target_ulong pc, uint32_t what,
             uintptr_t retaddr);
 

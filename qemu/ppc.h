@@ -603,6 +603,7 @@
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_ppc
 #define check_exit_request check_exit_request_ppc
 #define uc_ask uc_ask_ppc
+#define uc_fetch_again uc_fetch_again_ppc
 #define uc_publish_run uc_publish_run_ppc
 #define helper_check_count helper_check_count_ppc
 #define helper_check_entry helper_check_entry_ppc

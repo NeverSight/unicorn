@@ -18,10 +18,14 @@ enum {
     Size = 0x2000,     /* a page of SPARC64 */
 };
 
-/* A run with a count does as many instructions as one without. */
-enum variant { Counted = 1, Variants = 2 };
+/* The callback may also take the right to execute the code away, which the hook
+ * of the fetch gives back. A run with a count does as many instructions. */
+enum variant { TakesCode = 1, Counted = 2, Variants = 4 };
 
-static const char *const variants[] = {"", ", in a run with a count"};
+static const char *const variants[] = {"", ", takes the code away",
+                                       ", in a run with a count",
+                                       ", takes the code away in a run with a "
+                                       "count"};
 
 enum action { Nothing, WriteBack, NestedRun, WriteOther, SkipsInsn, Actions };
 
@@ -54,7 +58,8 @@ static struct {
     enum action action;
     int flags, result;
     uint64_t others, seen;
-    unsigned calls;
+    unsigned calls, fetches;
+    bool takes_code;
     int pc;
     uint64_t at, next; /* the instruction with the callback, and its end */
     uint64_t nested_end;
@@ -88,9 +93,20 @@ static void act(uc_engine *uc)
     if (c.action != Nothing) {
         OK(uc_reg_write(uc, c.flags, &flags));
     }
+    if (c.takes_code) {
+        OK(uc_mem_protect(uc, Code, 2 * Size, UC_PROT_READ));
+    }
     if (c.action == SkipsInsn) {
         OK(uc_reg_write(uc, c.pc, &c.next));
     }
+}
+
+static bool on_fetch(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                     int64_t value, void *user_data)
+{
+    c.fetches++;
+    OK(uc_mem_protect(uc, Code, 2 * Size, UC_PROT_ALL));
+    return true;
 }
 
 static void on_access(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
@@ -257,6 +273,7 @@ static void check_row(const struct row *row, unsigned kind, enum action action,
     c.result = row->result;
     c.others = row->others;
     c.action = action;
+    c.takes_code = variant & TakesCode;
     c.pc = row->pc;
     c.next = use;
     c.nested_end = Nest + row->nested.size;
@@ -265,15 +282,17 @@ static void check_row(const struct row *row, unsigned kind, enum action action,
     }
     OK(uc_hook_add(uc, &hook, kinds[kind].type, kinds[kind].callback, NULL, 1,
                    0));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, on_fetch, NULL, 1, 0));
     OK(uc_emu_start(uc, Code, variant & Counted ? end + row->set.size : end, 0,
                     variant & Counted ? count : 0));
     result = read_reg(uc, row->result);
     pc = read_reg(uc, row->pc);
-    TEST_CHECK(c.calls == 1 && result == expected && pc == end);
-    TEST_MSG("%s, the callback of %s %s%s: %u calls, result %u, not %u, PC "
-             "%llx",
+    TEST_CHECK(c.calls == 1 && result == expected && pc == end &&
+               c.fetches == c.takes_code);
+    TEST_MSG("%s, the callback of %s %s%s: %u calls, %u fetches, result %u, "
+             "not %u, PC %llx",
              row->name, kinds[kind].name, actions[action], variants[variant],
-             c.calls, (unsigned)result, (unsigned)expected,
+             c.calls, c.fetches, (unsigned)result, (unsigned)expected,
              (unsigned long long)pc);
     OK(uc_close(uc));
 }
@@ -417,6 +436,7 @@ static uint64_t x86_run(const struct x86_row *row, unsigned set, unsigned use,
         OK(uc_reg_write(uc, regs[i].reg, &regs[i].value));
     }
     OK(uc_reg_write(uc, UC_X86_REG_RDI, &rdi));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, on_fetch, NULL, 1, 0));
     OK(uc_emu_start(uc, Code, counted ? end + 1 : end, 0, count));
     TEST_CHECK(read_reg(uc, UC_X86_REG_RIP) == end);
     result = read_reg(uc, UC_X86_REG_RDX);
@@ -454,14 +474,16 @@ static void test_callback_x86_flags(void)
         c.result = UC_X86_REG_RAX;
         c.others = others;
         c.action = action;
+        c.takes_code = variant & TakesCode;
         result = x86_run(row, set, use, variant & Counted);
-        TEST_CHECK(c.calls && (c.seen & Status) == flags && result == expected);
+        TEST_CHECK(c.calls && (c.seen & Status) == flags &&
+                   result == expected && c.fetches == c.takes_code);
         TEST_MSG("%s; %s; %s, the callback %s%s: it saw %x, not %x, and the "
-                 "result is %x, not %x",
+                 "result is %x, not %x, with %u fetches",
                  x86_sets[set].name, row->code.name, x86_uses[use].name,
                  actions[action], variants[variant],
                  (unsigned)(c.seen & Status), (unsigned)flags, (unsigned)result,
-                 (unsigned)expected);
+                 (unsigned)expected, c.fetches);
     }
 }
 

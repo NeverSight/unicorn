@@ -1333,6 +1333,10 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
  Unmap a region of emulation memory.
  This API deletes a memory mapping from the emulation memory space.
 
+ A callback may unmap the code that is running. The run then ends in front of
+ the next instruction with UC_ERR_FETCH_UNMAPPED, unless the memory is mapped
+ again by then or a UC_HOOK_MEM_FETCH_UNMAPPED callback maps it.
+
  @uc: handle returned by uc_open()
  @address: starting address of the memory region to be unmapped.
     This address must be aligned to 4KB, or this will return with UC_ERR_ARG
@@ -1350,6 +1354,11 @@ uc_err uc_mem_unmap(uc_engine *uc, uint64_t address, uint64_t size);
 /*
  Set memory permissions for emulation memory.
  This API changes permissions on an existing memory region.
+
+ A callback may take UC_PROT_EXEC away from the code that is running. The run
+ then ends in front of the next instruction with UC_ERR_FETCH_PROT, unless it
+ has the permission again by then or a UC_HOOK_MEM_FETCH_PROT callback gives
+ it back.
 
  @uc: handle returned by uc_open()
  @address: starting address of the memory region to be modified.

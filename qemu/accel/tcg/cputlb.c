@@ -15,6 +15,7 @@
  *  page does not go through the slow path. A C helper reaches plain RAM
  *  directly. An access that fails, or in front of which a hook stops the
  *  run, leaves the instruction to be executed again, on every target.
+ *  Modified by NeverD contributors, 2026-12-26: uc_fetch_again.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -49,6 +50,9 @@
 
 #include <uc_priv.h>
 #include "exec/uc_live_state.h"
+#ifdef TARGET_I386
+#include "scalar.h"
+#endif
 
 #include <glib_compat.h>
 
@@ -1181,6 +1185,12 @@ QEMU_NOINLINE void leave_at_hook(uc_engine *uc, CPUArchState *env,
     if (uc->skip_sync_pc_on_exit) {
         leave_for_new_pc(uc, retaddr);
     }
+    /* Not at the look-up of a block, which is a fetch itself. */
+    if (uc_fetch_waits(uc) && (retaddr || uc->interpreting) &&
+        uc->cpu->uc_insn_state != UC_INSN_FETCHED &&
+        stop_leaves(uc, env, may_stop)) {
+        uc_fetch_again(uc, retaddr, UC_FETCH_STATE);
+    }
     if (uc->stop_request && stop_leaves(uc, env, may_stop)) {
         if (uc->nested_level == 1) {
             tb_exec_unlock(uc);
@@ -1192,16 +1202,14 @@ QEMU_NOINLINE void leave_at_hook(uc_engine *uc, CPUArchState *env,
 
 /* Call when the access continues after its hooks. It does not when a hook
  * gives the run a new PC, which is a request to quit the block, or stops
- * it. Every hooked access comes by here: the two requests are read with one
+ * it. Every hooked access comes by here: the requests are read with one
  * load, and the address of SYNC stays in the caller, which would get a
  * stack canary otherwise. */
 static inline QEMU_ALWAYS_INLINE void
 hook_resume(uc_engine *uc, CPUArchState *env, const HookSync *sync,
             bool access_done, uintptr_t retaddr)
 {
-    QEMU_BUILD_BUG_ON(offsetof(struct uc_struct, quit_request) !=
-                      offsetof(struct uc_struct, stop_request) + 1);
-    if (unlikely(lduw_he_p(&uc->stop_request))) {
+    if (unlikely(uc_requests(uc))) {
         leave_at_hook(uc, env,
                       !access_done && (sync->done || uc->interpreting),
                       retaddr);
@@ -3435,4 +3443,119 @@ uint64_t cpu_ldq_code(CPUArchState *env, abi_ptr addr)
 {
     TCGMemOpIdx oi = make_memop_idx(MO_TEQ, cpu_mmu_index(env, true));
     return full_ldq_code(env, addr, oi, 0);
+}
+
+/* As a translator does with the part of an instruction in one page. */
+static void fetch_insn_part(CPUArchState *env, target_ulong addr)
+{
+    const int mmu_idx = cpu_mmu_index(env, true);
+#ifdef TARGET_I386
+    full_ldub_code(env, addr, make_memop_idx(MO_UB, mmu_idx), 0);
+#else
+#if defined(TARGET_M68K) || defined(TARGET_RISCV) || defined(TARGET_S390X) ||  \
+    defined(TARGET_TRICORE)
+    const bool halfwords = true;
+#elif defined(TARGET_ARM)
+    const bool halfwords = !is_a64(env) && env->thumb;
+#elif defined(TARGET_MIPS)
+    const bool halfwords = (env->hflags & MIPS_HFLAG_M16) ||
+                           (env->insn_flags & ISA_NANOMIPS32);
+#else
+    const bool halfwords = false;
+#endif
+    if (halfwords) {
+        full_lduw_code(env, addr, make_memop_idx(MO_TEUW, mmu_idx), 0);
+    } else {
+        full_ldl_code(env, addr, make_memop_idx(MO_TEUL, mmu_idx), 0);
+    }
+#endif
+}
+
+/* The request is dealt with, and so is the flag that was raised with it.
+ * Another thread sets its request before it raises the flag. */
+static void end_fetch_request(uc_engine *uc)
+{
+    CPUState *cpu = uc->cpu;
+
+    uc->fetch_request = false;
+    cpu->exit_request = 0;
+    cpu->tcg_exit_req = 0;
+    cpu->icount_decr_ptr->u16.high = cpu->interrupt_request ? -1 : 0;
+    smp_mb();
+    if (uc->stop_request) {
+        break_translation_loop(uc);
+    }
+}
+
+#ifdef TARGET_I386
+/* For a step of the interpreter that nothing else can leave. */
+static QEMU_NOINLINE bool fetch_again_caught(uc_engine *uc)
+{
+    if (!sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0)) {
+        return uc_fetch_again(uc, UC_NO_RETADDR, UC_FETCH_STATE);
+    }
+    break_translation_loop(uc);
+    return false;
+}
+#endif
+
+/* A callback has taken memory away, and the instruction that is about to be
+ * executed may have been there. If it was, the fetch asks the hooks, and ends
+ * the run in front of the instruction if none of them allows it. Otherwise
+ * the block goes on: its hooks are told of an instruction once.
+ *
+ * What the callbacks of this fetch take away is for the next instruction. A
+ * hook that lets one page at a time be executed would not get past one that
+ * crosses into the next page. */
+bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
+                    enum uc_fetched what)
+{
+    CPUState *cpu = uc->cpu;
+    CPUArchState *env = cpu->env_ptr;
+    const uint8_t state = cpu->uc_insn_state;
+    const TranslationBlock *tb;
+    HookSync sync = {false};
+    target_ulong pc, cs_base;
+    uint32_t flags;
+    bool crosses;
+#ifdef TARGET_I386
+    const size_t counter = uc->emu_counter;
+
+    if (retaddr == UC_NO_CATCH) {
+        return fetch_again_caught(uc);
+    }
+#endif
+    end_fetch_request(uc);
+    if (what != UC_FETCH_STATE) {
+        hook_sync(uc, env, retaddr, &sync, false);
+    }
+    cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
+    /* An instruction that reaches into the next page begins its block. */
+    tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
+    crosses = tb && pc == tb->pc &&
+              ((pc + tb_code_span(tb) - 1) ^ pc) & TARGET_PAGE_MASK;
+#ifdef TARGET_I386
+    if (what != UC_FETCH_BLOCK && uc->emu_count > 1 && !uc->count_hook) {
+        /* The charge for the rest of the block, if a hook leaves it. */
+        x86_refund_redirect(cpu, retaddr);
+    }
+#endif
+    cpu->uc_insn_state = UC_INSN_FETCHED;
+    fetch_insn_part(env, pc);
+#ifdef TARGET_I386
+    crosses = tb ? crosses : x86_scalar_crosses_page(cpu, pc);
+#endif
+    if (crosses) {
+        fetch_insn_part(env, (pc & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE);
+    }
+    cpu->uc_insn_state = state;
+#ifdef TARGET_I386
+    uc->emu_counter = counter;
+#endif
+#ifdef UC_HAS_LIVE_STATE
+    if (sync.done) {
+        uc_live_state_load(env, &sync.code);
+    }
+#endif
+    return true;
 }

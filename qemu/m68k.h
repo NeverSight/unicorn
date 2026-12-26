@@ -603,6 +603,7 @@
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_m68k
 #define check_exit_request check_exit_request_m68k
 #define uc_ask uc_ask_m68k
+#define uc_fetch_again uc_fetch_again_m68k
 #define uc_publish_run uc_publish_run_m68k
 #define helper_check_count helper_check_count_m68k
 #define helper_check_entry helper_check_entry_m68k

@@ -362,6 +362,8 @@ enum {
     /* It has done what cannot be done again, and does not leave for a new PC
      * from a hook either: INS has read its port. */
     UC_INSN_COMPLETES,
+    /* It is fetched again and starts over: see uc_fetch_again. */
+    UC_INSN_FETCHED,
 };
 
 #define CPU(obj) ((CPUState *)(obj))

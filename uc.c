@@ -1349,6 +1349,7 @@ static inline void reset_run(uc_engine *uc)
     uc->invalid_error = UC_ERR_OK;
     uc->emulation_done = false;
     uc->size_recur_mem = 0;
+    uc->fetch_request = false;
     uc->timed_out = false;
 }
 
@@ -1730,6 +1731,20 @@ static struct uc_outer_code outer_code(uc_engine *uc)
     return outer;
 }
 
+/* A callback has taken memory away, or the right to execute it, and the run
+ * may be about to execute an instruction there. The run finds out when the
+ * callback has returned, by fetching the instruction again: only the CPU
+ * knows its address, and until then the callback can give the memory back.
+ * The runs around this one do the same when their callback returns. */
+static void take_code(uc_engine *uc)
+{
+    if (uc->nested_level) {
+        uc->code_taken = true;
+        uc->fetch_request = true;
+        break_translation_loop(uc);
+    }
+}
+
 /* A callback that has started a run returns. The run around it goes on
  * where it was, unless the callback has written a PC since. */
 void uc_resume_outer(uc_engine *uc)
@@ -1755,6 +1770,9 @@ void uc_resume_outer(uc_engine *uc)
     smp_mb();
     if (uc->stop_request || cpu->exit_request) {
         cpu->icount_decr_ptr->u16.high = -1;
+    }
+    if (uc->code_taken) {
+        take_code(uc);
     }
 }
 
@@ -1792,6 +1810,7 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
      * the address the run ended at, is not for the outer run. */
     uc->skip_sync_pc_on_exit = false;
     uc->quit_request = false;
+    uc->fetch_request = false;
     uc->cpu->exit_request = 0;
     uc->cpu->icount_decr_ptr->u16.high = -1;
     /* The outer run resumes inside a callback with its own exit. */
@@ -1815,6 +1834,7 @@ QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
     UC_INIT(uc);
     uc->nested_level = 1;
     uc->outer_moved = false;
+    uc->code_taken = false;
     uc_err err = UC_ERR_OK;
 
 #ifdef UNICORN_HAS_X86
@@ -2250,10 +2270,10 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
 {
     MemoryRegion *mr;
     uint64_t addr = address;
-    uint64_t pc;
     uint64_t count, len;
     bool remove_exec = false;
     bool permissions_changed = false;
+    uc_err err = UC_ERR_OK;
 
     UC_INIT(uc);
 
@@ -2304,8 +2324,8 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
         len = memory_region_len(uc, mr, addr, size - count);
         if (mr->ram) {
             if (!split_region(uc, mr, addr, len, false)) {
-                restore_jit_state(uc);
-                return UC_ERR_NOMEM;
+                err = UC_ERR_NOMEM;
+                break;
             }
 
             mr = uc->memory_mapping(uc, addr);
@@ -2321,8 +2341,8 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
 
         } else {
             if (!split_mmio_region(uc, mr, addr, len, false)) {
-                restore_jit_state(uc);
-                return UC_ERR_NOMEM;
+                err = UC_ERR_NOMEM;
+                break;
             }
 
             mr = uc->memory_mapping(uc, addr);
@@ -2336,14 +2356,8 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
         addr += len;
     }
 
-    // if EXEC permission is removed, then quit TB and continue at the same
-    // place
     if (remove_exec) {
-        pc = uc->get_pc(uc);
-        if (pc - address < size) {
-            uc->quit_request = true;
-            uc_emu_stop(uc);
-        }
+        take_code(uc);
     }
 
     /* TLB entries cache the fast-path read/write/execute permissions.  Flush
@@ -2354,7 +2368,7 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
     }
 
     restore_jit_state(uc);
-    return UC_ERR_OK;
+    return err;
 }
 
 static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
@@ -2397,6 +2411,7 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
     MemoryRegion *mr;
     uint64_t addr;
     uint64_t count, len;
+    uc_err err = UC_ERR_OK;
 
     UC_INIT(uc);
 
@@ -2426,6 +2441,7 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
 
     if (uc->snapshot_level > 0) {
         uc_err res = uc_mem_unmap_snapshot(uc, address, size, NULL);
+        take_code(uc);
         restore_jit_state(uc);
         return res;
     }
@@ -2439,13 +2455,13 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
         len = memory_region_len(uc, mr, addr, size - count);
         if (!mr->ram) {
             if (!split_mmio_region(uc, mr, addr, len, true)) {
-                restore_jit_state(uc);
-                return UC_ERR_NOMEM;
+                err = UC_ERR_NOMEM;
+                break;
             }
         } else {
             if (!split_region(uc, mr, addr, len, true)) {
-                restore_jit_state(uc);
-                return UC_ERR_NOMEM;
+                err = UC_ERR_NOMEM;
+                break;
             }
         }
 
@@ -2458,9 +2474,10 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
         count += len;
         addr += len;
     }
+    take_code(uc);
 
     restore_jit_state(uc);
-    return UC_ERR_OK;
+    return err;
 }
 
 static void refresh_memory_hooks(uc_engine *uc, int type)
@@ -2758,7 +2775,7 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
                          int64_t address)
 {
     struct uc_struct *uc = handle;
-    uc_dispatch_trace(uc, index, address, size);
+    uc_dispatch_trace(uc, index, address, size, UC_RETADDR());
 }
 
 UNICORN_EXPORT
@@ -3181,6 +3198,7 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
             return UC_ERR_NOMEM;
         }
         ret = uc_restore_latest_snapshot(uc);
+        take_code(uc);
         if (ret != UC_ERR_OK) {
             restore_jit_state(uc);
             return ret;
