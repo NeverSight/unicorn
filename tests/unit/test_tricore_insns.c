@@ -526,6 +526,72 @@ static void test_tricore_circular_aln_trap(void)
     }
 }
 
+/* syscall 0x12 enters the handler at BTV + (6 << 5) with TIN in D15, the
+ * return address in A11 and interrupts disabled; rfe goes on behind the call
+ * and gives D15 and ICR.IE back. */
+static void test_tricore_syscall(void)
+{
+    static const struct {
+        int model;
+        uint32_t ie, syscon; /* ICR.IE and SYSCON.TS */
+    } cases[] = {{UC_CPU_TRICORE_TC27X, 1u << 15, 0},
+                 {UC_CPU_TRICORE_TC27X, 1u << 15, 1u << 4},
+                 {UC_CPU_TRICORE_TC27X, 0, 0},
+                 {UC_CPU_TRICORE_TC1797, 1u << 8, 0}};
+    const uint32_t syscall = 0x008120ad, rfe = 0x01c0000d;
+    const uint32_t btv = (uint32_t)code + 0x2000;
+    const uint32_t handler = btv + (6 << 5);
+    const uint32_t csa = (uint32_t)data + 0x20000, isp = (uint32_t)data + 0x100;
+    const uint32_t fcx = csa_link(csa), lcx = fcx + 7;
+    const uint32_t d15 = 0x5a5a5a5a, a11 = 0x12345678, psw = PSW0;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uint32_t icr = cases[i].ie | 5;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_TRICORE, UC_MODE_LITTLE_ENDIAN, &uc));
+        OK(uc_ctl_set_cpu_model(uc, cases[i].model));
+        OK(uc_mem_map(uc, code, 0x10000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, data, 0x40000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, PC0, &syscall, sizeof(syscall)));
+        OK(uc_mem_write(uc, handler, &rfe, sizeof(rfe)));
+        for (int k = 0; k < 8; k++) {
+            const uint32_t next = csa_link(csa + 64 * (k + 1));
+
+            OK(uc_mem_write(uc, csa + 64 * k, &next, sizeof(next)));
+        }
+        OK(uc_reg_write(uc, UC_TRICORE_REG_PSW, &psw));
+        OK(uc_reg_write(uc, UC_TRICORE_REG_SYSCON, &cases[i].syscon));
+        OK(uc_reg_write(uc, UC_TRICORE_REG_FCX, &fcx));
+        OK(uc_reg_write(uc, UC_TRICORE_REG_LCX, &lcx));
+        OK(uc_reg_write(uc, UC_TRICORE_REG_BTV, &btv));
+        OK(uc_reg_write(uc, UC_TRICORE_REG_ISP, &isp));
+        OK(uc_reg_write(uc, UC_TRICORE_REG_ICR, &icr));
+        OK(uc_reg_write(uc, UC_TRICORE_REG_D15, &d15));
+        OK(uc_reg_write(uc, UC_TRICORE_REG_A11, &a11));
+
+        for (int step = 0; step < 2; step++) {
+            const uint32_t want[] = {step ? PC0 + 4 : handler,
+                                     step ? d15 : 0x12,
+                                     step ? a11 : PC0 + 4, step ? icr : 5};
+            uint32_t got[4], ts;
+
+            OK(uc_emu_start(uc, step ? handler : PC0, code + 0xfffe, 0, 1));
+            got[0] = reg(uc, UC_TRICORE_REG_PC);
+            got[1] = reg(uc, UC_TRICORE_REG_D15);
+            got[2] = reg(uc, UC_TRICORE_REG_A11);
+            got[3] = reg(uc, UC_TRICORE_REG_ICR);
+            ts = reg(uc, UC_TRICORE_REG_PSW) >> 14 & 1;
+            TEST_CHECK(!memcmp(got, want, sizeof(got)) &&
+                       (step || ts == cases[i].syscon >> 4));
+            TEST_MSG("case %zu, %s: PC %x, D15 %x, A11 %x, ICR %x, TS %u", i,
+                     step ? "behind the call" : "in the handler", got[0],
+                     got[1], got[2], got[3], ts);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_mtcr_icr_in_block", test_tricore_mtcr_icr_in_block},
              {"test_tricore_call_pcxi_layout", test_tricore_call_pcxi_layout},
@@ -542,4 +608,5 @@ TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_circular_single_access",
               test_tricore_circular_single_access},
              {"test_tricore_circular_aln_trap", test_tricore_circular_aln_trap},
+             {"test_tricore_syscall", test_tricore_syscall},
              {NULL, NULL}};

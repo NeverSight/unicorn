@@ -16,6 +16,8 @@
  */
 /* Modified by NeverD contributors, 2026-12-22: the TriCore 1.6 PCXI and ICR
    layout, the BISR priority and the circular index update. */
+/* Modified by NeverD contributors, 2026-12-25: the state a trap is entered
+   with. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "qemu/host-utils.h"
@@ -93,14 +95,15 @@ raise_exception_sync_internal(CPUTriCoreState *env, uint32_t class, int tin,
     /* in case we come from a helper-call we need to restore the PC */
     cpu_restore_state(cs, pc, true);
 
-    /* Tin is loaded into d[15] */
-    env->gpr_d[15] = tin;
-
     if (class == TRAPC_CTX_MNG && tin == TIN3_FCU) {
         /* upper context cannot be saved, if the context list is empty */
     } else {
         helper_svucx(env);
     }
+
+    /* TIN is loaded into D[15], whose old value is in the upper context: RFE
+     * gives it back. */
+    env->gpr_d[15] = tin;
 
     /* The return address in a[11] is updated */
     if (class == TRAPC_CTX_MNG && tin == TIN3_FCD) {
@@ -147,6 +150,11 @@ raise_exception_sync_internal(CPUTriCoreState *env, uint32_t class, int tin,
     pcxi_set_pie(env, icr_get_ie(env));
     /* PCXI.PCPN = ICR.CCPN */
     pcxi_set_pcpn(env, icr_get_ccpn(env));
+    icr_set_ie(env, 0);
+    /* PSW.S = SYSCON.TS, which TriCore 1.6 added */
+    if (layout_161(env)) {
+        env->PSW = deposit32(env->PSW, 14, 1, extract32(env->SYSCON, 4, 1));
+    }
     /* Update PC using the trap vector table */
     env->PC = env->BTV | (class << 5);
 

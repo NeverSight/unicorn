@@ -18,6 +18,8 @@
  */
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data,
    instruction fixes from later QEMU and circular addressing. */
+/* Modified by NeverD contributors, 2026-12-25: SYSCALL traps; the base
+   register is written behind the access. */
 
 /*
    Modified for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
@@ -6258,7 +6260,7 @@ static void decode_rc_serviceroutine(DisasContext *ctx)
         gen_helper_1arg(tcg_ctx, bisr, const9);
         break;
     case OPC2_32_RC_SYSCALL:
-        /* TODO: Add exception generation */
+        generate_trap(ctx, TRAPC_SYSCALL, const9 & 0xff);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
