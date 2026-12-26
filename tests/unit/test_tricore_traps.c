@@ -422,6 +422,62 @@ static void test_tricore_rfm(void)
     }
 }
 
+/* An odd register number for E[n] or P[n] is an invalid operand (class 2, TIN
+ * 3): nothing else happens, and an invalid circular buffer in the same
+ * instruction, here one without a length, comes second. */
+static void test_tricore_odd_pair(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t insn;
+    } rows[] = {{"div e5, d4, d6", 0x5201644b},
+                {"div e15, d4, d6", 0xf201644b},
+                {"div.u e5, d4, d6", 0x5211644b},
+                {"dvinit.u e5, d4, d6", 0x50a0644b},
+                {"mov e5, #1", 0x15d2},
+                {"imask e5, d4, d6, #3", 0x56234057},
+                {"msub.u e5, e2, d4, d6", 0x52686423},
+                {"msub.u e4, e3, d4, d6", 0x43686423},
+                {"cmpswap.w [a2]0, e5", 0x08c02549},
+                {"cmpswap.w [a2+]4, e5", 0x00c42549},
+                {"cmpswap.w [+a2]4, e5", 0x04c42549},
+                {"cmpswap.w [p2+r], e5", 0x00c02569},
+                {"cmpswap.w [p2+c]4, e5", 0x04c42569},
+                {"swapmsk.w [a2]0, e5", 0x08802549},
+                {"swapmsk.w [a2+]4, e5", 0x00842549},
+                {"swapmsk.w [+a2]4, e5", 0x04842549},
+                {"swapmsk.w [p2+r], e5", 0x00802569},
+                {"swapmsk.w [p2+c]4, e5", 0x04842569},
+                {"ldmst [a2]0, e5", 0x08402549},
+                {"ldmst [a2+]4, e5", 0x00442549},
+                {"ldmst [+a2]4, e5", 0x04442549},
+                {"ldmst [p2+r], e5", 0x00402569},
+                {"ldmst [p2+c]4, e5", 0x04442569},
+                {"ld.d e5, [p2+c]8", 0x05482529},
+                {"ld.da p5, [p2+c]8", 0x05c82529},
+                {"st.d [p2+c]8, e5", 0x054825a9},
+                {"st.da [p2+c]8, p5", 0x05c825a9}};
+    const RegValue regs[] = {
+        {UC_TRICORE_REG_A2, DATA_AT + 0x100}, {UC_TRICORE_REG_A3, 0},
+        {UC_TRICORE_REG_A5, 0x50a5},          {UC_TRICORE_REG_A6, 0x60a6},
+        {UC_TRICORE_REG_D4, 0x40d4},          {UC_TRICORE_REG_D5, 0x50d5},
+        {UC_TRICORE_REG_D6, 0x60d6},          {UC_TRICORE_REG_D7, 0x70d7}};
+    enum { N = sizeof(regs) / sizeof(regs[0]) };
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        uc_engine *uc = prepare(&rows[i].insn, 4, regs, N);
+        uint32_t word = 0;
+
+        OK(uc_emu_start(uc, PC0, HANDLER(2), 0, 1));
+        CHECK_REGS(uc, rows[i].name, {UC_TRICORE_REG_PC, HANDLER(2)},
+                   {UC_TRICORE_REG_D15, 3}, {UC_TRICORE_REG_A11, PC0});
+        check_regs(uc, rows[i].name, regs, N);
+        OK(uc_mem_read(uc, DATA_AT + 0x100, &word, sizeof(word)));
+        TEST_CHECK(word == 0);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_context_depletion", test_tricore_context_depletion},
              {"test_tricore_context_list_end", test_tricore_context_list_end},
@@ -430,4 +486,5 @@ TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_ret_context_type", test_tricore_ret_context_type},
              {"test_tricore_restore_refused", test_tricore_restore_refused},
              {"test_tricore_rfm", test_tricore_rfm},
+             {"test_tricore_odd_pair", test_tricore_odd_pair},
              {NULL, NULL}};
