@@ -5,6 +5,9 @@
  *  Copyright (c) 2009 Alexander Graf
  *  Modified by NeverD contributors, 2026-12-23: the access COMPARE LOGICAL
  *  CHARACTERS UNDER MASK makes for a zero mask; MOVE RIGHT TO LEFT.
+ *  Modified by NeverD contributors, 2026-12-25: TRANSLATE checks what it will
+ *  access first; an instruction that has stored some of its result is
+ *  completed.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1532,11 +1535,63 @@ uint32_t HELPER(tp)(CPUS390XState *env, uint64_t dest, uint32_t destlen)
     return cc;
 }
 
+/* The byte at ADDR for a look ahead, which no hook and no device sees. */
+static bool peek_byte(CPUS390XState *env, uint64_t addr, int mmu_idx,
+                      uint8_t *byte)
+{
+    struct uc_struct *uc = env->uc;
+    target_ulong paddr;
+    MemoryRegion *mr;
+
+    if (!tlb_vaddr_to_paddr(env, addr, MMU_DATA_LOAD, mmu_idx, &paddr)) {
+        return false;
+    }
+    mr = uc->memory_mapping(uc, paddr);
+    return mr && mr->ram && uc->read_mem(&uc->address_space_memory, paddr,
+                                         byte, 1);
+}
+
+/*
+ * TRANSLATE replaces the bytes of its first operand one by one. A fault has
+ * the instruction start over, and must find that operand as it was: all that
+ * it will access is checked before. Of the table that are the entries which
+ * the operand selects.
+ */
+static void translate_prepare(CPUS390XState *env, uint32_t len,
+                              uint64_t array, uint64_t trans, uintptr_t ra)
+{
+    const int mmu_idx = cpu_mmu_index(env, false);
+    bool checked[2] = {false, false};
+    uint32_t i;
+
+    access_prepare(env, array, len + 1, MMU_DATA_STORE, mmu_idx, ra);
+    if (!((trans ^ (trans + 0xff)) & TARGET_PAGE_MASK)) {
+        /* The entry for the first byte faults, or none does. */
+        return;
+    }
+    for (i = 0; i <= len && !(checked[0] && checked[1]); i++) {
+        uint64_t entry;
+        uint8_t byte;
+        bool second;
+
+        if (!peek_byte(env, array + i, mmu_idx, &byte)) {
+            return;
+        }
+        entry = trans + byte;
+        second = (entry ^ trans) & TARGET_PAGE_MASK;
+        if (!checked[second]) {
+            probe_read(env, entry, 1, mmu_idx, ra);
+            checked[second] = true;
+        }
+    }
+}
+
 static uint32_t do_helper_tr(CPUS390XState *env, uint32_t len, uint64_t array,
                              uint64_t trans, uintptr_t ra)
 {
     uint32_t i;
 
+    translate_prepare(env, len, array, trans, ra);
     for (i = 0; i <= len; i++) {
         uint8_t byte = cpu_ldub_data_ra(env, array + i, ra);
         uint8_t new_byte = cpu_ldub_data_ra(env, trans + byte, ra);

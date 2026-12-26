@@ -9122,7 +9122,7 @@ static bool trans_LDRD_rr(DisasContext *s, arg_ldst_rr *a)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_idx = get_mem_index(s);
-    TCGv_i32 addr, tmp;
+    TCGv_i32 addr, tmp, tmp2;
 
     if (!ENABLE_ARCH_5TE) {
         return false;
@@ -9135,13 +9135,15 @@ static bool trans_LDRD_rr(DisasContext *s, arg_ldst_rr *a)
 
     tmp = tcg_temp_new_i32(tcg_ctx);
     gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
-    store_reg(s, a->rt, tmp);
 
     tcg_gen_addi_i32(tcg_ctx, addr, addr, 4);
 
-    tmp = tcg_temp_new_i32(tcg_ctx);
-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
-    store_reg(s, a->rt + 1, tmp);
+    tmp2 = tcg_temp_new_i32(tcg_ctx);
+    gen_aa32_ld_i32(s, tmp2, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
+
+    /* The first may be the base, which a fault of the second load leaves. */
+    store_reg(s, a->rt, tmp);
+    store_reg(s, a->rt + 1, tmp2);
 
     /* LDRD w/ base writeback is undefined if the registers overlap.  */
     op_addr_rr_post(s, a, addr, -4);
@@ -9280,19 +9282,21 @@ static bool op_ldrd_ri(DisasContext *s, arg_ldst_ri *a, int rt2)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_idx = get_mem_index(s);
-    TCGv_i32 addr, tmp;
+    TCGv_i32 addr, tmp, tmp2;
 
     addr = op_addr_ri_pre(s, a);
 
     tmp = tcg_temp_new_i32(tcg_ctx);
     gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
-    store_reg(s, a->rt, tmp);
 
     tcg_gen_addi_i32(tcg_ctx, addr, addr, 4);
 
-    tmp = tcg_temp_new_i32(tcg_ctx);
-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
-    store_reg(s, rt2, tmp);
+    tmp2 = tcg_temp_new_i32(tcg_ctx);
+    gen_aa32_ld_i32(s, tmp2, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
+
+    /* The first may be the base, which a fault of the second load leaves. */
+    store_reg(s, a->rt, tmp);
+    store_reg(s, rt2, tmp2);
 
     /* LDRD w/ base writeback is undefined if the registers overlap.  */
     op_addr_ri_post(s, a, addr, -4);
@@ -10566,14 +10570,14 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a, int min_n)
 
         tmp = tcg_temp_new_i32(tcg_ctx);
         gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
-        if (user) {
+        if (i == a->rn) {
+            loaded_var = tmp;
+            loaded_base = true;
+        } else if (user) {
             tmp2 = tcg_const_i32(tcg_ctx, i);
             gen_helper_set_user_reg(tcg_ctx, tcg_ctx->cpu_env, tmp2, tmp);
             tcg_temp_free_i32(tcg_ctx, tmp2);
             tcg_temp_free_i32(tcg_ctx, tmp);
-        } else if (i == a->rn) {
-            loaded_var = tmp;
-            loaded_base = true;
         } else if (i == 15 && exc_return) {
             store_pc_exc_ret(s, tmp);
         } else {
@@ -10588,7 +10592,12 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a, int min_n)
 
     op_addr_block_post(s, a, addr, n);
 
-    if (loaded_base) {
+    if (loaded_base && user) {
+        tmp2 = tcg_const_i32(tcg_ctx, a->rn);
+        gen_helper_set_user_reg(tcg_ctx, tcg_ctx->cpu_env, tmp2, loaded_var);
+        tcg_temp_free_i32(tcg_ctx, tmp2);
+        tcg_temp_free_i32(tcg_ctx, loaded_var);
+    } else if (loaded_base) {
         /* Note that we reject base == pc above.  */
         store_reg(s, a->rn, loaded_var);
     }

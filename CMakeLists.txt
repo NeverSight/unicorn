@@ -1350,6 +1350,7 @@ if(UNICORN_HAS_M68K)
     target_link_libraries(m68k-softmmu PRIVATE unicorn-common)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_m68k test_m68k_hook_flags test_m68k_models test_m68k_rte test_m68k_fpu_decode test_m68k_user_mode test_m68k_operands test_m68k_fpu_regs)
     list(APPEND UNICORN_TEST_FILE test_m68k_memory_shifts)
+    list(APPEND UNICORN_TEST_FILE test_m68k_flag_order)
 endif()
 if(UNICORN_HAS_MIPS)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_MIPS -DUNICORN_HAS_MIPSEL -DUNICORN_HAS_MIPS64 -DUNICORN_HAS_MIPS64EL)
@@ -1416,6 +1417,7 @@ endif()
 list(APPEND UNICORN_TEST_FILE
     test_arm_run_end_wfi
     test_insn_hooks
+    test_restart
     test_syscall_resume
 )
 set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_ctl)

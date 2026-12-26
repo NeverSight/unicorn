@@ -2715,6 +2715,7 @@ static DisasJumpType op_icm(DisasContext *s, DisasOps *o)
     int m3 = get_field(s, m3);
     int pos, len, base = s->insn->data;
     TCGv_i64 tmp = tcg_temp_new_i64(tcg_ctx);
+    TCGv_i64 val;
     uint64_t ccm;
 
     switch (m3) {
@@ -2758,16 +2759,21 @@ static DisasJumpType op_icm(DisasContext *s, DisasOps *o)
         /* This is going to be a sequence of loads and inserts.  */
         pos = base + 32 - 8;
         ccm = 0;
+        /* The register may be the base: it is written behind the last. */
+        val = tcg_temp_new_i64(tcg_ctx);
+        tcg_gen_mov_i64(tcg_ctx, val, o->out);
         while (m3) {
             if (m3 & 0x8) {
                 tcg_gen_qemu_ld8u(tcg_ctx, tmp, o->in2, get_mem_index(s));
                 tcg_gen_addi_i64(tcg_ctx, o->in2, o->in2, 1);
-                tcg_gen_deposit_i64(tcg_ctx, o->out, o->out, tmp, pos, 8);
+                tcg_gen_deposit_i64(tcg_ctx, val, val, tmp, pos, 8);
                 ccm |= 0xffull << pos;
             }
             m3 = (m3 << 1) & 0xf;
             pos -= 8;
         }
+        tcg_gen_mov_i64(tcg_ctx, o->out, val);
+        tcg_temp_free_i64(tcg_ctx, val);
         break;
     }
 
