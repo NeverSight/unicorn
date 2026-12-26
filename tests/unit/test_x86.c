@@ -14328,8 +14328,9 @@ static void test_x86_segment_fault_before_hooks(void)
 }
 
 /* Runs 32-bit code at 0x3000 over the descriptor table of
- * test_x86_segment_checks and gives the vector of the exception it raised,
- * or -1, with the engine left open. */
+ * test_x86_segment_checks, with a descriptor of it in every segment register,
+ * and gives the vector of the exception it raised, or -1, with the engine left
+ * open. */
 static int test_x86_segment_start(uc_engine **engine, const char *code,
                                   size_t size)
 {
@@ -14341,7 +14342,10 @@ static int test_x86_segment_start(uc_engine **engine, const char *code,
         0xff, 0xff, 0, 0, 0, 0x91, 0xcf, 0, /* 20: data, read only */
         0xff, 0x0f, 0, 0, 0, 0x97, 0x40, 0, /* 28: expand-down from 0xfff */
     };
+    static const int data[] = {UC_X86_REG_DS, UC_X86_REG_ES, UC_X86_REG_SS,
+                               UC_X86_REG_FS, UC_X86_REG_GS};
     uc_x86_mmr gdtr = {0, 0x8000, sizeof(gdt) - 1, 0};
+    uint16_t cs = 0x08, ds = 0x10;
     uint32_t esp = 0x7000;
     uc_engine *uc;
     uc_hook hook;
@@ -14352,6 +14356,10 @@ static int test_x86_segment_start(uc_engine **engine, const char *code,
     OK(uc_mem_write(uc, 0x8000, gdt, sizeof(gdt)));
     OK(uc_mem_write(uc, 0x3000, code, size));
     OK(uc_reg_write(uc, UC_X86_REG_GDTR, &gdtr));
+    OK(uc_reg_write(uc, UC_X86_REG_CS, &cs));
+    for (size_t i = 0; i < sizeof(data) / sizeof(data[0]); i++) {
+        OK(uc_reg_write(uc, data[i], &ds));
+    }
     OK(uc_reg_write(uc, UC_X86_REG_ESP, &esp));
     OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, test_x86_vector_hook, &vector, 1,
                    0));

@@ -10,6 +10,8 @@
  * the operand of an x87 image instruction for its helper.
  * Modified by NeverD contributors, 2026-12-25: a store that fails inside a
  * helper leaves from cputlb.c.
+ * Modified by NeverD contributors, 2026-12-26: the flat data segments an
+ * engine begins with.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2779,6 +2781,12 @@ static inline bool x86_segments_not_flat(CPUX86State *env)
     }
     return false;
 }
+
+/* The flat data segment with which a 32-bit and a 64-bit engine begin, with
+ * the null selector and no descriptor for it. */
+#define X86_FLAT_DATA_LIMIT 0xffffffffu
+#define X86_FLAT_DATA_FLAGS (DESC_G_MASK | DESC_B_MASK | DESC_P_MASK | \
+                             DESC_S_MASK | DESC_W_MASK | DESC_A_MASK)
 
 /* SYNC_BNDCS false leaves the MPX flags, which read the CPU model, to the
  * caller: a context's copy of the state has no model. */

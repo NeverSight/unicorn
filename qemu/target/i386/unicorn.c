@@ -12,7 +12,9 @@
  * a context leaves the AMX tiles out while they are in their initial state. */
 /* Modified by NeverD contributors, 2026-12-25: a segment register written
  * behind a stop or a new PC; the exits of a run are published for every
- * target. */
+ * target.
+ * Modified by NeverD contributors, 2026-12-26: writes of the null selector
+ * while the segments an engine begins with are in use. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -99,15 +101,13 @@ static void x86_release(void *ctx)
  * code segment: D for 32-bit code, L for 64-bit code. */
 static void flat_segments(CPUX86State *env, uint32_t code)
 {
-    const uint32_t data = DESC_G_MASK | DESC_B_MASK | DESC_P_MASK |
-                          DESC_S_MASK | DESC_W_MASK | DESC_A_MASK;
     int seg;
 
     for (seg = 0; seg < 6; seg++) {
         env->segs[seg].selector = 0;
         env->segs[seg].base = 0;
-        env->segs[seg].limit = 0xffffffff;
-        env->segs[seg].flags = data;
+        env->segs[seg].limit = X86_FLAT_DATA_LIMIT;
+        env->segs[seg].flags = X86_FLAT_DATA_FLAGS;
     }
     env->segs[R_CS].flags = DESC_G_MASK | code | DESC_P_MASK | DESC_S_MASK |
                             DESC_CS_MASK | DESC_R_MASK | DESC_A_MASK;
