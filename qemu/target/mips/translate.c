@@ -33,7 +33,8 @@
  * length. */
 /* Modified by NeverD contributors, 2026-12-26: conditions that CMP.cond.fmt
  * does not have, and a branch on the FPU in a delay slot, are reserved;
- * nanoMIPS branches that compare a register with itself or with zero. */
+ * nanoMIPS branches that compare a register with itself or with zero;
+ * nanoMIPS DSP instructions that write $zero. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -21377,8 +21378,7 @@ static void gen_pool32a5_nanomips_insn(DisasContext *ctx, int opc,
             /* PRECR_SRA_PH_W */
             {
                 TCGv_i32 sa_t = tcg_const_i32(tcg_ctx, rd);
-                gen_helper_precr_sra_ph_w(tcg_ctx, v1_t, sa_t, v1_t,
-                                          tcg_ctx->cpu_gpr[rt]);
+                gen_helper_precr_sra_ph_w(tcg_ctx, v1_t, sa_t, v1_t, v2_t);
                 gen_store_gpr(tcg_ctx, v1_t, rt);
                 tcg_temp_free_i32(tcg_ctx, sa_t);
             }
@@ -21387,8 +21387,7 @@ static void gen_pool32a5_nanomips_insn(DisasContext *ctx, int opc,
             /* PRECR_SRA_R_PH_W */
             {
                 TCGv_i32 sa_t = tcg_const_i32(tcg_ctx, rd);
-                gen_helper_precr_sra_r_ph_w(tcg_ctx, v1_t, sa_t, v1_t,
-                                            tcg_ctx->cpu_gpr[rt]);
+                gen_helper_precr_sra_r_ph_w(tcg_ctx, v1_t, sa_t, v1_t, v2_t);
                 gen_store_gpr(tcg_ctx, v1_t, rt);
                 tcg_temp_free_i32(tcg_ctx, sa_t);
             }
@@ -21427,6 +21426,9 @@ static void gen_pool32a5_nanomips_insn(DisasContext *ctx, int opc,
         break;
     case NM_APPEND:
         check_dsp_r2(ctx);
+        if (rt == 0) {
+            break;
+        }
         gen_load_gpr(tcg_ctx, t0, rs);
         if (rd != 0) {
             tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_gpr[rt], t0, tcg_ctx->cpu_gpr[rt], rd, 32 - rd);

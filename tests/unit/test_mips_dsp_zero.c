@@ -182,7 +182,61 @@ static void test_mips_dspr2_compare_control(void)
     }
 }
 
+/* These read their destination, too. With $zero they change nothing, as long
+ * as the DSP is enabled. */
+static void test_nanomips_dsp_zero_destination(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t insn; /* rt is in bit 21, rs in bit 16 and sa in bit 11 */
+        unsigned sa;
+        uint32_t result; /* in rt = 0x12345678, from rs = 0x9abcdef0 */
+    } rows[] = {
+        {"precr_sra.ph.w", 0x200003cd, 4, 0x4567cdef},
+        {"precr_sra_r.ph.w", 0x200007cd, 4, 0x4568cdef},
+        {"append", 0x20000215, 8, 0x345678f0},
+        {"append", 0x20000215, 0, 0x12345678},
+    };
+    const uint32_t address = 0x10000, a0 = 0x9abcdef0, a1 = 0x12345678;
+
+    for (size_t i = 0; i < 4 * sizeof(rows) / sizeof(rows[0]); i++) {
+        const bool enabled = i & 1;
+        const unsigned rt = i & 2 ? 5 : 0;
+        const uint32_t word =
+            rows[i / 4].insn | rt << 21 | 4 << 16 | rows[i / 4].sa << 11;
+        const uint8_t code[] = {word >> 16, word >> 24, word, word >> 8};
+        const uint32_t expected = enabled && rt ? rows[i / 4].result : a1;
+        uint32_t status, source, result, zero = 1, pc;
+        uc_engine *uc;
+        uc_err err;
+
+        OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS32, &uc));
+        OK(uc_ctl_set_cpu_model(uc, UC_CPU_MIPS32_I7200));
+        OK(uc_mem_map(uc, address, 4096, UC_PROT_ALL));
+        OK(uc_mem_write(uc, address, code, sizeof(code)));
+        OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+        status = (status & ~(1u << 24)) | (uint32_t)enabled << 24;
+        OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+        OK(uc_reg_write(uc, UC_MIPS_REG_A0, &a0));
+        OK(uc_reg_write(uc, UC_MIPS_REG_A1, &a1));
+        err = uc_emu_start(uc, address, address + sizeof(code), 0, 0);
+        OK(uc_reg_read(uc, UC_MIPS_REG_ZERO, &zero));
+        OK(uc_reg_read(uc, UC_MIPS_REG_A0, &source));
+        OK(uc_reg_read(uc, UC_MIPS_REG_A1, &result));
+        OK(uc_reg_read(uc, UC_MIPS_REG_PC, &pc));
+        TEST_CHECK(err == (enabled ? UC_ERR_OK : UC_ERR_EXCEPTION) &&
+                   pc == address + (enabled ? 4 : 0) && zero == 0 &&
+                   source == a0 && result == expected);
+        TEST_MSG("%s, rt = $%u, DSP %s: %s at %+d, $zero %x, $a0 %x, $a1 %x, "
+                 "not %x",
+                 rows[i / 4].name, rt, enabled ? "on" : "off", uc_strerror(err),
+                 (int)(pc - address), zero, source, result, expected);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
+    {"test_nanomips_dsp_zero_destination", test_nanomips_dsp_zero_destination},
     {"test_mips_dspr2_compare_control", test_mips_dspr2_compare_control},
     {"test_mips_dsp_discarded_extraction", test_mips_dsp_discarded_extraction},
     {"test_mips_dsp_zero_effects", test_mips_dsp_zero_effects},
