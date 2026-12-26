@@ -4,7 +4,6 @@
    MSR accesses that fault are an invalid argument; flag writes keep only the
    flags a processor has, and FLAGS writes the low half of EFLAGS; register
    writes to a context keep to its state. */
-/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 /* Modified by NeverD contributors, 2026-12-24: CR8 is the task priority MOV CR8 keeps. */
 /* Modified by NeverD contributors, 2026-12-24: a 32-bit or 64-bit engine starts with flat segments. */
 /* Modified by NeverD contributors, 2026-12-24: a segment register write reports a guest fault. */
@@ -1944,7 +1943,6 @@ void uc_init(struct uc_struct *uc)
     uc->opcode_hook_invalidate = x86_opcode_hook_invalidate;
     uc->cpus_init = x86_cpus_init;
     uc->cpu_context_size = offsetof(CPUX86State, end_reset_fields);
-    UC_GPR_STATE(uc, CPUX86State, regs, regs);
     uc->context_save = x86_context_save;
     uc->context_restore = x86_context_restore;
     uc_common_init(uc);

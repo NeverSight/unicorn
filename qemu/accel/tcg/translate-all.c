@@ -12,7 +12,8 @@
  *  outlives other runs.
  *  Modified by NeverD contributors, 2026-12-25: whether a write is known
  *  to miss the code of its page; uc_ctl_flush_tb keeps the blocks whose
- *  code is unchanged.
+ *  code is unchanged; what a callback does to the translated code leaves
+ *  the blocks of the runs around it in place.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -40,6 +41,7 @@
 
 #include "exec/cputlb.h"
 #include "exec/tb-hash.h"
+#include "exec/uc_live_state.h"
 #include "translate-all.h"
 #include "qemu/bitmap.h"
 #include "qemu/timer.h"
@@ -1322,22 +1324,26 @@ static void note_translator_state(struct uc_struct *uc)
 static void uc_tb_recheck(struct uc_struct *uc)
 {
     TCGContext *s = uc->tcg_ctx;
+    const bool made_again =
+        uc->hook_mask & (UC_HOOK_BIT(EDGE_GENERATED) |
+                         UC_HOOK_BIT(TCG_OPCODE) | UC_HOOK_BIT(TLB_FILL));
 
     if (!tcg_nb_tbs(s)) {
         return;
     }
-    if ((uc->hook_mask & (UC_HOOK_BIT(EDGE_GENERATED) |
-                          UC_HOOK_BIT(TCG_OPCODE) | UC_HOOK_BIT(TLB_FILL))) ||
-        tcg_code_size(s) > UC_KEPT_CODE_MAX) {
-        uc_tb_flush(uc);
-        return;
-    }
-    if (uc->tb_epoch == UINT32_MAX && !uc->nested_level) {
+    if (!uc->nested_level &&
+        (made_again || tcg_code_size(s) > UC_KEPT_CODE_MAX ||
+         uc->tb_epoch == UINT32_MAX)) {
         uc_tb_flush(uc);
         uc->tb_epoch = uc->tb_flush_epoch = uc->tb_state_epoch = 0;
         return;
     }
     note_translator_state(uc);
+    if (made_again) {
+        /* A callback asks: the block it returns to must stay where it is.
+         * Each block made before is dropped when it is looked up. */
+        uc->tb_state_epoch = uc_next_epoch(uc);
+    }
     cpu_tb_jmp_cache_clear(uc->cpu);
     uc->tb_flush_epoch = uc_next_epoch(uc);
 }
@@ -1510,7 +1516,151 @@ static void uc_invalidate_exit(struct uc_struct *uc, uint64_t exit_pc)
     }
 }
 
-static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb) 
+/* A cached block that a request may return, or NULL. */
+static TranslationBlock *requested_tb(struct uc_struct *uc,
+                                      TranslationBlock *tb)
+{
+#ifdef UC_X86_BAKED_EXIT_CHECK
+    if (tb && (tb_cflags(tb) & CF_UC_EXIT)) {
+        /* It has the halt of some run in it, and no run is under way. */
+        tb_phys_invalidate(uc->tcg_ctx, tb, -1);
+        return NULL;
+    }
+#endif
+    return tb;
+}
+
+/* A request that is under way. Where the guest's own translation refuses a
+ * page, its fault registers are written. The copy of the CPU state that takes
+ * this back is large on some targets: it waits for the first miss of a guest
+ * that translates its addresses. */
+struct uc_requested_fill {
+    bool (*tlb_fill)(CPUState *cpu, vaddr address, int size,
+                     MMUAccessType access_type, int mmu_idx, bool probe,
+                     uintptr_t retaddr);
+    void *env;
+};
+
+#ifdef TARGET_M68K
+/* Its table of 65536 decoders, which nothing changes, is behind the rest. */
+#define REQUEST_ENV_SIZE offsetof(CPUArchState, opcode_table)
+#else
+#define REQUEST_ENV_SIZE offsetof(CPUArchState, uc)
+#endif
+
+static bool requested_tlb_fill(CPUState *cpu, vaddr address, int size,
+                               MMUAccessType access_type, int mmu_idx,
+                               bool probe, uintptr_t retaddr)
+{
+    struct uc_requested_fill *request = cpu->uc->requested_fill;
+
+    /* A hook in the fill finds everything as it was. */
+    cpu->cc->tlb_fill = request->tlb_fill;
+    if (uc_guest_translates(cpu->env_ptr)) {
+        request->env = g_malloc(REQUEST_ENV_SIZE);
+        memcpy(request->env, cpu->env_ptr, REQUEST_ENV_SIZE);
+    }
+    return request->tlb_fill(cpu, address, size, access_type, mmu_idx, probe,
+                             retaddr);
+}
+
+/* Finds or makes the block at PC for a request, as a level of its own: code
+ * that cannot be fetched leaves by cpu_loop_exit, and a hook that a fetch
+ * calls can start a run. A request that fails leaves neither a block nor a
+ * trace in the guest. QEMU_NOINLINE keeps sigsetjmp out of the caller. */
+static QEMU_NOINLINE uc_err make_requested_tb(struct uc_struct *uc,
+                                              target_ulong pc,
+                                              target_ulong cs_base,
+                                              uint32_t flags, uint32_t cflags,
+                                              TranslationBlock **made)
+{
+    CPUState *cpu = uc->cpu;
+    struct uc_requested_fill *const around = uc->requested_fill;
+    struct uc_requested_fill request = {cpu->cc->tlb_fill, NULL};
+    const int32_t exception_index = cpu->exception_index;
+    const int can_do_io = cpu->can_do_io;
+    const bool stopped = cpu->stopped;
+    const bool exit_request = cpu->exit_request;
+    const sig_atomic_t tcg_exit_req = cpu->tcg_exit_req;
+    const uint16_t icount_high = cpu->icount_decr_ptr->u16.high;
+    const int invalid_error = uc->invalid_error;
+    const int size_recur_mem = uc->size_recur_mem;
+    const uint16_t level = uc->nested_level;
+    TCGContext *translation;
+    uc_err err = UC_ERR_OK;
+
+    if (level >= UC_MAX_NESTED_LEVEL) {
+        return UC_ERR_RESOURCE;
+    }
+    translation = level ? tcg_suspend(uc->tcg_ctx) : NULL;
+    uc->requested_fill = &request;
+    cpu->cc->tlb_fill = requested_tlb_fill;
+    /* Outside a run no address is an exit. The one in front of the block is
+     * not in it. */
+    uc->exits[level] = level ? uc->exits[level - 1] : (uint64_t)pc - 1;
+    uc->nested_level = level + 1;
+    uc->invalid_error = UC_ERR_OK;
+    uc->size_recur_mem = 0;
+    cpu->stopped = false;
+
+    if (sigsetjmp(uc->jmp_bufs[level], 0) == 0) {
+        TranslationBlock *tb = requested_tb(
+            uc, tb_htable_lookup(cpu, pc, cs_base, flags, cflags));
+
+        if (!tb) {
+            mmap_lock();
+            tb = tb_gen_code(cpu, pc, cs_base, flags, cflags, true);
+            mmap_unlock();
+        }
+        *made = tb;
+        /* The buffer has no room for it. */
+        err = tb ? UC_ERR_OK : UC_ERR_NOMEM;
+    } else if (uc->invalid_error) {
+        err = uc->invalid_error;
+    } else {
+        /* The guest's own translation refused, which its fault registers
+         * tell the guest. */
+        err = UC_ERR_EXCEPTION;
+        if (request.env) {
+            memcpy(cpu->env_ptr, request.env, REQUEST_ENV_SIZE);
+        }
+    }
+
+    g_free(request.env);
+    if (cpu->cc->tlb_fill == requested_tlb_fill) {
+        cpu->cc->tlb_fill = request.tlb_fill;
+    }
+    uc->requested_fill = around;
+    uc->nested_level = level;
+    uc->invalid_error = invalid_error;
+    uc->size_recur_mem = size_recur_mem;
+    cpu->stopped = stopped;
+    cpu->can_do_io = can_do_io;
+    cpu->exception_index = exception_index;
+    cpu->exit_request = exit_request;
+    cpu->tcg_exit_req = tcg_exit_req;
+    cpu->icount_decr_ptr->u16.high = icount_high;
+    /* A timer may have asked the run around the request to stop. */
+    smp_mb();
+    if (level && uc->stop_request) {
+        cpu_exit(cpu);
+    }
+    /* A hook that a fetch called can have started a run. */
+    cpu_publish_run(cpu);
+    tcg_resume(uc->tcg_ctx, translation);
+    return err;
+}
+
+/* Whether a lookup of the code at PC finds its page without a fault or a
+ * hook. */
+static bool code_page_known(CPUArchState *env, target_ulong pc)
+{
+    const uintptr_t mmu_idx = cpu_mmu_index(env, true);
+
+    return tlb_hit(env->uc, tlb_entry(env, mmu_idx, pc)->addr_code, pc);
+}
+
+static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
 {
     TranslationBlock *tb;
 
@@ -1547,27 +1697,20 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
                    tb->trace_vcpu_dstate == *cpu->trace_dstate &&
                    (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cflags))) {
 
-        tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
+        tb = code_page_known(env, pc)
+                 ? tb_htable_lookup(cpu, pc, cs_base, flags, cflags) : NULL;
         cpu_tb_jmp_cache_set(cpu, hash, tb);
     }
-#ifdef UC_X86_BAKED_EXIT_CHECK
-    if (tb && (tb_cflags(tb) & CF_UC_EXIT)) {
-        /* It has the halt of some run in it, and no run is under way. */
-        tb_phys_invalidate(uc->tcg_ctx, tb, -1);
-        tb = NULL;
-    }
-#endif
+    tb = requested_tb(uc, tb);
     if (tb == NULL) {
-        mmap_lock();
-        tb = tb_gen_code(cpu, pc, cs_base, flags, cflags, true);
-        mmap_unlock();
+        const uc_err err =
+            make_requested_tb(uc, pc, cs_base, flags, cflags, &tb);
+
+        if (err != UC_ERR_OK) {
+            return err;
+        }
         /* We add the TB in the virtual pc hash table for the fast lookup */
         cpu_tb_jmp_cache_set(cpu, hash, tb);
-    }
-
-    // If we still couldn't generate a TB, it must be out of memory.
-    if (tb == NULL) {
-        return UC_ERR_NOMEM;
     }
 
     if (out_tb != NULL) {
@@ -1779,6 +1922,75 @@ void tb_flush(CPUState *cpu)
 {
     unsigned tb_flush_count = cpu->uc->tcg_ctx->tb_ctx.tb_flush_count;
     do_tb_flush(cpu, RUN_ON_CPU_HOST_INT(tb_flush_count));
+}
+
+/* Whether the current run may translate another block. A run in a callback
+ * can take back only the space it filled itself: each run leaves the next
+ * level a part of the buffer, a quarter at the outermost. */
+static bool code_space_left(const struct uc_struct *uc)
+{
+    const TCGContext *s = uc->tcg_ctx;
+    const size_t left =
+        (char *)s->code_gen_highwater - (char *)s->code_gen_ptr;
+    const int level = MIN(MAX(uc->nested_level, 1), 24);
+
+    return left > s->code_gen_buffer_size >> (level + 1);
+}
+
+struct blocks_behind {
+    void *mark;
+    TranslationBlock **blocks;
+    size_t count;
+    size_t copies; /* where the guest bytes of the other blocks end */
+};
+
+static gboolean collect_block_behind(gpointer key, gpointer value,
+                                     gpointer data)
+{
+    struct blocks_behind *behind = data;
+    TranslationBlock *tb = value;
+
+    if (value >= behind->mark) {
+        behind->blocks[behind->count++] = tb;
+    } else if (tb->code_copy) {
+        const size_t end =
+            tb->code_copy - 1 + tb_code_before(tb) + tb_code_span(tb);
+
+        behind->copies = MAX(behind->copies, end);
+    }
+    return false;
+}
+
+/* tb_flush for a run that a callback started. The runs around it go on in
+ * their blocks when the callbacks return. Those blocks lie in front of
+ * uc->nested_code: the ones behind it, which were made since this run
+ * began, are dropped and their space is taken back. Returns false if there
+ * are none. */
+static bool tb_flush_nested(struct uc_struct *uc)
+{
+    TCGContext *s = uc->tcg_ctx;
+    struct blocks_behind behind = {uc->nested_code};
+
+    if (!behind.mark) {
+        /* No code had been translated when this run began. */
+        tb_flush(uc->cpu);
+        return true;
+    }
+    behind.blocks = g_new(TranslationBlock *, tcg_nb_tbs(s) + 1);
+    tcg_tb_foreach(s, collect_block_behind, &behind);
+    for (size_t i = 0; i < behind.count; ++i) {
+        TranslationBlock *tb = behind.blocks[i];
+
+        if (!(tb_cflags(tb) & CF_INVALID)) {
+            tb_phys_invalidate(s, tb, -1);
+        }
+        tcg_tb_remove(s, tb);
+    }
+    g_free(behind.blocks);
+    cpu_tb_jmp_cache_clear(uc->cpu);
+    tcg_code_reset_to(s, behind.mark);
+    uc->tb_copies_used = behind.copies;
+    return behind.count != 0;
 }
 
 /*
@@ -2359,23 +2571,35 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
      * is still the last allocation: give its space back. Doing it here
      * keeps the execution loop as it was. */
     if (unlikely(tcg_ctx->uc_pending_tb)) {
-        tcg_ctx->code_gen_ptr = tcg_ctx->uc_pending_tb;
+        /* unless a hook that the fetch called made blocks behind it */
+        if (tcg_ctx->code_gen_ptr == tcg_ctx->uc_pending_tb->tc.ptr) {
+            tcg_ctx->code_gen_ptr = tcg_ctx->uc_pending_tb;
+        }
         tcg_ctx->uc_pending_tb = NULL;
     }
-    tb = tcg_tb_alloc(tcg_ctx);
+    tb = code_space_left(cpu->uc) ? tcg_tb_alloc(tcg_ctx) : NULL;
     if (unlikely(!tb)) {
         if (requested) {
             /* A control request has no execution loop to restart. Inside
              * a hook, a flush could also reclaim the caller's live code.
-             * Leave that request to the caller to retry after execution. */
-            if (cpu->uc->nested_level || retried) {
+             * Leave that request to the caller to retry after execution.
+             * The request itself is the first level. */
+            if (cpu->uc->nested_level > 1 || retried) {
                 return NULL;
             }
             tb_flush(cpu);
             retried = true;
             goto buffer_overflow;
         }
-        tb_flush(cpu);
+        if (cpu->uc->nested_level <= 1) {
+            tb_flush(cpu);
+        } else if (!tb_flush_nested(cpu->uc)) {
+            /* Too deep in callbacks for the size of the buffer. */
+            mmap_unlock();
+            cpu->uc->invalid_error = UC_ERR_NOMEM;
+            cpu->exception_index = EXCP_HLT;
+            cpu_loop_exit(cpu);
+        }
         mmap_unlock();
         /* Make the execution loop process the flush as soon as possible.  */
         cpu->exception_index = EXCP_INTERRUPT;
@@ -2408,6 +2632,12 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tcg_ctx->uc_pending_tb = tb;
     gen_intermediate_code(cpu, tb, max_insns);
     tcg_ctx->uc_pending_tb = NULL;
+    if (unlikely(tcg_ctx->code_gen_ptr != gen_code_buf)) {
+        /* A hook that a fetch called made blocks behind this one. */
+        gen_code_buf = tb->tc.ptr = tcg_ctx->code_gen_ptr =
+            (void *)ROUND_UP((uintptr_t)tcg_ctx->code_gen_ptr,
+                             cpu->uc->qemu_icache_linesize);
+    }
     /* Key a translation that reached the budget cap by its exact
      * length. It must not split a later run's block or its callback. */
     if (budget_cap && tb->icount == budget_cap) {
@@ -2504,13 +2734,20 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
      * No explicit memory barrier is required -- tb_link_page() makes the
      * TB visible in a consistent state.
      */
-    existing_tb = tb_link_page(cpu->uc, tb, phys_pc, phys_page2);
+    do {
+        existing_tb = tb_link_page(cpu->uc, tb, phys_pc, phys_page2);
+        /* One that a run in a fetch hook made, in front of a flush there,
+         * is compared with memory like any other that is looked up. */
+    } while (unlikely(existing_tb != tb) &&
+             existing_tb->checked_at < cpu->uc->tb_flush_epoch &&
+             !tb_check_code(cpu->uc, existing_tb));
     /* if the TB already exists, discard what we just translated */
     if (unlikely(existing_tb != tb)) {
-        uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
+        const size_t size =
+            ROUND_UP(sizeof(*tb), tcg_ctx->uc->qemu_icache_linesize);
 
-        orig_aligned -= ROUND_UP(sizeof(*tb), tcg_ctx->uc->qemu_icache_linesize);
-        tcg_ctx->code_gen_ptr = (void *)orig_aligned;
+        tcg_ctx->code_gen_ptr = (char *)tb + size == (char *)gen_code_buf
+                                    ? (void *)tb : gen_code_buf;
         return existing_tb;
     }
     tb_save_code(cpu->uc, tb, phys_pc, phys_page2, api_epoch);

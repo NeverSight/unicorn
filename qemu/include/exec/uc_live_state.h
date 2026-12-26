@@ -6,6 +6,8 @@
 #ifndef UC_LIVE_STATE_H
 #define UC_LIVE_STATE_H
 
+#include "uc_priv.h"
+
 /* Restoring the CPU state for a callback in the middle of a block also
  * rewrites state that the block's generated code keeps for itself until
  * the block ends: ARM's IT state, and MIPS's branch delay flags. If the
@@ -65,6 +67,62 @@ static inline bool uc_mid_sequence(CPUArchState *env)
 #else
     (void)env;
     return false;
+#endif
+}
+
+/* A run that a callback starts leaves its own such state behind, and more
+ * of it: the condition of a branch, the instruction set. No register write
+ * of the callback puts these back, and the block around it goes on with
+ * them. LOAD gives it its own again. */
+static inline void uc_block_state(CPUArchState *env,
+                                  uint64_t state[UC_BLOCK_STATE_WORDS],
+                                  bool load)
+{
+#if defined(TARGET_ARM)
+    if (load) {
+        env->condexec_bits = state[0];
+        env->thumb = state[1];
+    } else {
+        state[0] = env->condexec_bits;
+        state[1] = env->thumb;
+    }
+#elif defined(TARGET_MIPS)
+    const uint32_t mask = MIPS_HFLAG_BMASK | MIPS_HFLAG_M16;
+
+    if (load) {
+        env->hflags = (env->hflags & ~mask) | (uint32_t)state[0];
+        env->btarget = state[1];
+        env->bcond = state[2];
+    } else {
+        state[0] = env->hflags & mask;
+        state[1] = env->btarget;
+        state[2] = env->bcond;
+    }
+#elif defined(TARGET_SPARC)
+    if (load) {
+        env->npc = state[0];
+        env->cond = state[1];
+    } else {
+        state[0] = env->npc;
+        state[1] = env->cond;
+    }
+#else
+    (void)env;
+    (void)state;
+    (void)load;
+#endif
+}
+
+/* Whether the guest translates its own addresses. Its page tables can refuse
+ * an access then, which writes its fault registers. */
+static inline bool uc_guest_translates(CPUArchState *env)
+{
+#if defined(TARGET_I386)
+    return (env->cr[0] & CR0_PG_MASK) || (env->hflags2 & HF2_NPT_MASK);
+#elif defined(TARGET_M68K)
+    return env->mmu.tcr & M68K_TCR_ENABLED;
+#else
+    return true;
 #endif
 }
 

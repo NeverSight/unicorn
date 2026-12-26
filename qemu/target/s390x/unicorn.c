@@ -184,6 +184,5 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = s390_get_pc;
     uc->cpus_init = s390_cpus_init;
     uc->cpu_context_size = offsetof(CPUS390XState, end_reset_fields);
-    UC_GPR_STATE(uc, CPUS390XState, regs, regs);
     uc_common_init(uc);
 }

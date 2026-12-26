@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-25: a callback returns through
+ * uc_callback_returns. */
 
 /*
  * Credits to: https://siguza.github.io/APRR/
@@ -117,6 +119,7 @@ static inline void jit_write_protect(int enabled)
     bool executable = uc->current_executable;       \
     assert_executable(executable);                  \
     x;                                              \
+    uc_callback_returns(uc);                        \
     jit_write_protect(executable);                  \
 }                                                   \
 
@@ -126,6 +129,7 @@ static inline void jit_write_protect(int enabled)
     bool executable = uc->current_executable;           \
     assert_executable(executable);                      \
     var = x;                                            \
+    uc_callback_returns(uc);                            \
     jit_write_protect(executable);                      \
 }                                                       \
 
@@ -139,15 +143,15 @@ static inline void jit_write_protect(int enabled)
 
 #define JIT_CALLBACK_GUARD(x) \
 {                             \
-    (void)uc;                 \
     x;                        \
+    uc_callback_returns(uc);  \
 }                             \
 
 
 #define JIT_CALLBACK_GUARD_VAR(var, x)  \
 {                                       \
-    (void)uc;                           \
     var = x;                            \
+    uc_callback_returns(uc);            \
 }                                       \
 
 #endif

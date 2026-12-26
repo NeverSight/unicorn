@@ -458,8 +458,6 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
                 break;
             }
         }
-        /* A run it started no longer moves a callback's address. */
-        uc->nested_trace = false;
         if (!catched) {
             uc->invalid_error = UC_ERR_INSN_INVALID;
             // we want to stop emulation
@@ -545,7 +543,6 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
             JIT_CALLBACK_GUARD(((uc_cb_hookintr_t)hook->callback)(uc, cpu->exception_index, hook->user_data));
             catched = true;
         }
-        uc->nested_trace = false;
         // Unicorn: If un-catched interrupt, stop executions.
         if (!catched) {
             // printf("AAAAAAAAAAAA\n"); qq

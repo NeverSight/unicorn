@@ -7,6 +7,7 @@ DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
 DEF_HELPER_2(x86_check_baked_exit, void, env, tl)
+DEF_HELPER_1(x86_leave_trace, i32, env)
 DEF_HELPER_2(x86_check_insn, void, env, tl)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 

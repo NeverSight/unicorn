@@ -436,6 +436,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_mips
 #define tcg_nb_tbs tcg_nb_tbs_mips
 #define tcg_region_reset_all tcg_region_reset_all_mips
+#define tcg_code_reset_to tcg_code_reset_to_mips
+#define tcg_suspend tcg_suspend_mips
+#define tcg_resume tcg_resume_mips
 #define tcg_region_init tcg_region_init_mips
 #define tcg_code_size tcg_code_size_mips
 #define tcg_code_capacity tcg_code_capacity_mips

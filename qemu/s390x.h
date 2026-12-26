@@ -436,6 +436,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_s390x
 #define tcg_nb_tbs tcg_nb_tbs_s390x
 #define tcg_region_reset_all tcg_region_reset_all_s390x
+#define tcg_code_reset_to tcg_code_reset_to_s390x
+#define tcg_suspend tcg_suspend_s390x
+#define tcg_resume tcg_resume_s390x
 #define tcg_region_init tcg_region_init_s390x
 #define tcg_code_size tcg_code_size_s390x
 #define tcg_code_capacity tcg_code_capacity_s390x

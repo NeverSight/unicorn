@@ -193,6 +193,7 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
                                     bool check_exit_address,
                                     uint32_t in_delay_slot, uintptr_t retaddr)
 {
+    uc_callback_returns(uc);
     if (check_exit_address && uc_addr_is_exit(uc, pc)) {
         uc->set_pc(uc, pc);
         uc->cpu->halted = 1;
@@ -351,6 +352,20 @@ void HELPER(uc_traceslot)(CPUArchState *env, uint32_t size, uint32_t index,
 }
 
 #ifdef TARGET_I386
+/* Behind a code hook that raised the exit flag: whether to leave the block.
+ * It stays if the hook has only started a run of its own. */
+uint32_t HELPER(x86_leave_trace)(CPUArchState *env)
+{
+    uc_engine *uc = env->uc;
+
+    uc_callback_returns(uc);
+    if (!cpu_loop_exit_requested(uc->cpu)) {
+        return false;
+    }
+    uc->skip_sync_pc_on_exit = false;
+    return true;
+}
+
 void HELPER(x86_check_insn)(CPUX86State *env, target_ulong next)
 {
     uc_ask(env, next, UC_ASK_INSN, GETPC());

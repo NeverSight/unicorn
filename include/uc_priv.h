@@ -7,7 +7,8 @@
 /* Modified by NeverD contributors, 2026-12-24: the general registers and the run a callback started;
    the exit lookup out of line; the blocks kept for the exits uc_ctl sets; the last page with code
    that was written. */
-/* Modified by NeverD contributors, 2026-12-25: the epochs of uc_ctl_flush_tb; the count of RAM blocks that share host storage. */
+/* Modified by NeverD contributors, 2026-12-25: the epochs of uc_ctl_flush_tb; the count of RAM blocks that share host storage;
+   the state of the code around a callback that starts a run. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -73,22 +74,6 @@ typedef uc_err (*query_t)(struct uc_struct *uc, uc_query_type type,
  * register access must keep to. No public mode uses the bit. */
 #define UC_MODE_CONTEXT_REGS (1 << 29)
 
-/* The largest general register file of a CPU state, thirty-two 64-bit
- * registers. */
-#define UC_GPR_STATE_MAX 256
-
-/* For a target's uc_init: its general registers, FIRST through LAST in the
- * CPU state TYPE. */
-#define UC_GPR_STATE(uc, type, first, last)                                    \
-    do {                                                                       \
-        QEMU_BUILD_BUG_ON(offsetof(type, last) + sizeof(((type *)0)->last) -   \
-                              offsetof(type, first) >                          \
-                          UC_GPR_STATE_MAX);                                   \
-        (uc)->cpu_gpr_offset = offsetof(type, first);                          \
-        (uc)->cpu_gpr_size = offsetof(type, last) +                            \
-                             sizeof(((type *)0)->last) - offsetof(type, first); \
-    } while (0)
-
 typedef uc_err (*reg_read_t)(void *env, int mode, unsigned int regid,
                              void *value, size_t *size);
 typedef uc_err (*reg_write_t)(void *env, int mode, unsigned int regid,
@@ -127,6 +112,19 @@ typedef void (*uc_args_uc_long_t)(struct uc_struct *, uint32_t);
 typedef void (*uc_args_uc_u64_t)(struct uc_struct *, uint64_t addr);
 
 typedef uint64_t (*uc_get_pc_t)(struct uc_struct *);
+
+// what a block keeps in the CPU state for itself: see exec/uc_live_state.h
+#define UC_BLOCK_STATE_WORDS 3
+typedef void (*uc_keep_block_state_t)(struct uc_struct *uc, uint64_t *state,
+                                      bool load);
+
+/* What the code around a callback goes on with, and a run started by the
+ * callback overwrites. */
+struct uc_outer_code {
+    uint64_t pc;
+    uint64_t block_state[UC_BLOCK_STATE_WORDS];
+    bool new_pc; // the callback had written that PC: leave the block for it
+};
 
 typedef MemoryRegion *(*uc_args_uc_ram_size_t)(struct uc_struct *, hwaddr begin,
                                                size_t size, uint32_t perms);
@@ -330,6 +328,7 @@ struct uc_struct {
     uc_args_void_t release;  // release resource when uc_close()
     uc_args_uc_u64_t set_pc; // set PC for tracecode
     uc_get_pc_t get_pc;
+    uc_keep_block_state_t keep_block_state;
     uc_args_int_t
         stop_interrupt; // check if the interrupt should stop emulation
     uc_memory_map_io_t memory_map_io;
@@ -507,18 +506,11 @@ struct uc_struct {
     bool memory_region_update_pending;
     uc_set_tlb_t set_tlb;
 
-    /* The general registers in the CPU state, which only executed code and
-     * register writes change. */
-    uint16_t cpu_gpr_offset;
-    uint16_t cpu_gpr_size;
-    /* A run sets the PC to the address of each callback it calls, and a run
-     * started from a callback moves it. While the outer run has not gone on:
-     * the address that callback runs for, the PC the run ended at and the
-     * general registers it left. */
-    bool nested_trace;
-    uint64_t nested_trace_pc;
-    uint64_t nested_exit_pc;
-    uint8_t nested_gprs[UC_GPR_STATE_MAX];
+    /* A run that a callback started has ended. The callback goes on with the
+     * state that run left, and the code around the callback gets its own
+     * back when the callback returns: uc_callback_returns. */
+    bool outer_moved;
+    struct uc_outer_code outer;
     /* The page a write to translated code's page last asked about, and
      * its descriptor, which lives until tb_cleanup. They stand at the end
      * for every field in front of them to keep its place. */
@@ -546,6 +538,14 @@ struct uc_struct {
     size_t tb_copies_used;
     size_t tb_copies_size;
     uc_tb_flush_t tb_recheck;
+    /* The end of the translated code when the innermost run began, if a
+     * callback started it, else NULL. The runs around it are suspended in
+     * blocks in front of it, which a full buffer must not take back. */
+    void *nested_code;
+    /* The innermost uc_ctl_request_cache that is making a block, or NULL. */
+    struct uc_requested_fill *requested_fill;
+    /* Whether the run a callback started last ran out of time. */
+    bool nested_timed_out;
 };
 
 /* The epoch of a change that uc_ctl_flush_tb has to know of. The blocks keep
@@ -677,6 +677,24 @@ static inline uc_err break_translation_loop(uc_engine *uc)
     return UC_ERR_OK;
 }
 
+/* The instruction a callback was called for, if the CPU is not there: a run
+ * that the callback started has moved it. */
+static inline const struct uc_outer_code *uc_outer_insn(const uc_engine *uc)
+{
+    return uc->outer_moved && !uc->skip_sync_pc_on_exit ? &uc->outer : NULL;
+}
+
+void uc_resume_outer(uc_engine *uc);
+
+/* Behind every callback, before anything else looks at the CPU state. The
+ * JIT_CALLBACK_GUARD macros do it. For a call in generated code the exit
+ * check behind the call does: the end of a nested run raises its flag. */
+static inline void uc_callback_returns(uc_engine *uc)
+{
+    if (unlikely(uc->outer_moved)) {
+        uc_resume_outer(uc);
+    }
+}
 
 #ifdef UNICORN_TRACER
 #define UC_TRACE_START(loc) trace_start(get_tracer(), loc)

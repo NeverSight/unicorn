@@ -3,7 +3,8 @@
  *
  * Copyright (c) 2008 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: cache recovery data and emit TB prefixes.
- * Modified by NeverD contributors, 2026-12-25: hold the size of a block's header.
+ * Modified by NeverD contributors, 2026-12-25: take back a part of the code
+ * buffer; set a translation aside.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -498,6 +499,72 @@ void tcg_region_reset_all(TCGContext *tcg_ctx)
 #endif
 
     tcg_region_tree_reset_all(tcg_ctx);
+}
+
+/* Takes back the code buffer from PTR on. The caller has dropped the blocks
+ * there from every other table. */
+void tcg_code_reset_to(TCGContext *tcg_ctx, void *ptr)
+{
+    tcg_ctx->uc->last_tb = NULL;
+    memset(tcg_ctx->restore_cache, 0, sizeof(tcg_ctx->restore_cache));
+#ifdef TARGET_I386
+    for (TranslationBlock **next = &tcg_ctx->x86_page_targets; *next;) {
+        if ((void *)*next >= ptr) {
+            *next = (*next)->x86_page_next;
+        } else {
+            next = &(*next)->x86_page_next;
+        }
+    }
+#endif
+    tcg_ctx->uc_pending_tb = NULL;
+    tcg_ctx->code_gen_ptr = ptr;
+}
+
+/* A hook that a code fetch calls runs in the middle of a translation. Before
+ * it translates code itself, that translation is set aside. Returns NULL if
+ * there is none. */
+TCGContext *tcg_suspend(TCGContext *s)
+{
+    TCGContext *outer;
+
+    if (likely(!s->uc_pending_tb)) {
+        return NULL;
+    }
+    outer = g_new(TCGContext, 1);
+    *outer = *s;
+    s->pool_first = s->pool_current = s->pool_first_large = NULL;
+    s->pool_cur = s->pool_end = NULL;
+    s->uc_pending_tb = NULL;
+    return outer;
+}
+
+/* Goes back to it. The blocks made since stay, and so does all that finds
+ * them. */
+void tcg_resume(TCGContext *s, TCGContext *outer)
+{
+    TCGPool *p, *next;
+
+    if (likely(!outer)) {
+        return;
+    }
+    tcg_pool_reset(s);
+    for (p = s->pool_first; p; p = next) {
+        next = p->next;
+        g_free(p);
+    }
+    outer->code_gen_ptr = s->code_gen_ptr;
+    outer->data_gen_ptr = s->data_gen_ptr;
+    outer->tb_phys_invalidate_count = s->tb_phys_invalidate_count;
+    outer->tb_ctx = s->tb_ctx;
+    memcpy(outer->restore_cache, s->restore_cache, sizeof(s->restore_cache));
+    outer->halt_at_page_start = s->halt_at_page_start;
+    outer->x86_last_code_byte = s->x86_last_code_byte;
+    outer->x86_page_targets = s->x86_page_targets;
+    outer->custom_helper_infos = s->custom_helper_infos;
+    outer->region = s->region;
+    outer->tree = s->tree;
+    *s = *outer;
+    g_free(outer);
 }
 
 /*

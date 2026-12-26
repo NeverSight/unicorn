@@ -437,6 +437,5 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = mips_get_pc;
     uc->cpus_init = mips_cpus_init;
     uc->cpu_context_size = offsetof(CPUMIPSState, end_reset_fields);
-    UC_GPR_STATE(uc, CPUMIPSState, active_tc.gpr, active_tc.gpr);
     uc_common_init(uc);
 }

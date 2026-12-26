@@ -443,6 +443,9 @@ tcg_tb_lookup \
 tcg_tb_foreach \
 tcg_nb_tbs \
 tcg_region_reset_all \
+tcg_code_reset_to \
+tcg_suspend \
+tcg_resume \
 tcg_region_init \
 tcg_code_size \
 tcg_code_capacity \

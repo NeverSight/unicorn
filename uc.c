@@ -11,7 +11,11 @@
  * Modified by NeverD contributors, 2026-12-24: a context restored from a
  * callback goes on from its PC, which leaves the block unless the callback
  * restores the address it runs for. The blocks kept for the exits uc_ctl
- * set go when that set changes. */
+ * set go when that set changes.
+ * Modified by NeverD contributors, 2026-12-25: the calls that may change
+ * something are counted, and the hooks a translator looks at are told
+ * apart, for uc_ctl_flush_tb; the end of a run in a callback leaves the
+ * count, the stop and the timeout of the run around it alone. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -659,8 +663,6 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
  * register write API. */
 static inline void request_pc_change(uc_engine *uc)
 {
-    /* The run goes on from a new PC, not from a callback's address. */
-    uc->nested_trace = false;
     uc->quit_request = true;
     uc->skip_sync_pc_on_exit = true;
     break_translation_loop(uc);
@@ -1341,28 +1343,82 @@ static QEMU_NOINLINE void disable_emu_timer(uc_engine *uc)
     }
 }
 
-static int64_t save_emu_timer(uc_engine *uc)
+static inline void reset_run(uc_engine *uc)
+{
+    uc->emu_counter = 0;
+    uc->invalid_error = UC_ERR_OK;
+    uc->emulation_done = false;
+    uc->size_recur_mem = 0;
+    uc->timed_out = false;
+}
+
+/* What a run in a callback uses as well: the run around it gets it back. */
+struct suspended_run {
+    size_t count;
+    size_t counter;
+    int size_recur_mem;
+    uint64_t timeout;
+    int64_t deadline;
+    bool stop;
+    bool timed_out;
+};
+
+/* Before a run in a callback. It has a timeout of its own if TIMED, and
+ * else runs on the time of the runs around it. The thread of the timer sets
+ * its two flags with the lock held. */
+static void suspend_run(uc_engine *uc, struct suspended_run *run, bool timed)
 {
     struct uc_run_timer *t = live_run_timer(uc);
-    int64_t deadline = 0;
 
     if (t) {
         run_timer_lock(t);
-        deadline = t->deadline;
+    }
+    run->count = uc->emu_count;
+    run->counter = uc->emu_counter;
+    run->size_recur_mem = uc->size_recur_mem;
+    run->timeout = uc->timeout;
+    run->deadline = t ? t->deadline : 0;
+    run->stop = uc->stop_request;
+    run->timed_out = uc->timed_out;
+    reset_run(uc);
+    if (t) {
+        if (timed) {
+            t->deadline = 0;
+        }
         run_timer_unlock(t);
     }
-    return deadline;
 }
 
-/* After a nested timed run, the outer run gets its deadline back. */
-static void restore_emu_timer(uc_engine *uc, int64_t deadline,
-                              uint64_t timeout)
+/* After it. A stop, a count or a timeout ends the run it is for and none
+ * around that one. */
+static void resume_run(uc_engine *uc, const struct suspended_run *run,
+                       bool timed)
 {
-    uc->timeout = timeout;
-    if (deadline) {
-        arm_emu_timer(uc, deadline);
-    } else {
-        disable_emu_timer(uc);
+    struct uc_run_timer *t = live_run_timer(uc);
+
+    if (t) {
+        run_timer_lock(t);
+    }
+    uc->emu_count = run->count;
+    uc->emu_counter = run->counter;
+    uc->size_recur_mem = run->size_recur_mem;
+    uc->nested_timed_out = uc->timed_out;
+    if (timed) {
+        uc->timeout = run->timeout;
+        uc->timed_out = run->timed_out;
+    }
+    uc->stop_request = run->stop || uc->timed_out;
+    if (t) {
+        if (timed) {
+            t->deadline = 0;
+        }
+        run_timer_unlock(t);
+    }
+    if (uc->stop_request) {
+        break_translation_loop(uc);
+    }
+    if (timed && run->deadline) {
+        arm_emu_timer(uc, run->deadline);
     }
 }
 
@@ -1389,7 +1445,9 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
     uc->emu_counter++;
     // printf(":: emu counter = %u, at %lx\n", uc->emu_counter, address);
 
-    if (uc->emu_counter > uc->emu_count) {
+    /* A run without a limit gets here when a callback started it: the hook
+     * is that of a run around it. */
+    if (uc->emu_count && uc->emu_counter > uc->emu_count) {
         // printf(":: emu counter = %u, stop emulation\n", uc->emu_counter);
         uc_emu_stop(uc);
     }
@@ -1586,10 +1644,13 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
     }
     uc->skip_sync_pc_on_exit = false;
     uc->stop_request = false;
+    uc->outer_moved = false;
 
     uc->emu_count = count;
     // remove count hook if counting isn't necessary
-    if (count <= 0 && uc->count_hook != 0) {
+    /* A run in a callback leaves it: a run around this one may count with
+     * it, and the block that one goes on in must not be dropped. */
+    if (count <= 0 && uc->count_hook != 0 && uc->nested_level == 1) {
         uc_hook_del(uc, uc->count_hook);
         uc->count_hook = 0;
 
@@ -1635,15 +1696,6 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
     return UC_ERR_OK;
 }
 
-static inline void reset_run(uc_engine *uc)
-{
-    uc->emu_counter = 0;
-    uc->invalid_error = UC_ERR_OK;
-    uc->emulation_done = false;
-    uc->size_recur_mem = 0;
-    uc->timed_out = false;
-}
-
 static inline uc_err take_run_error(uc_engine *uc)
 {
     uc_err err = uc->invalid_error;
@@ -1651,22 +1703,48 @@ static inline uc_err take_run_error(uc_engine *uc)
     return err;
 }
 
-/* In a callback, the address it runs for: the PC, which a run sets to
- * that address before each call, unless a run started from the callback
- * has moved it and nothing has run since. */
-static uint64_t callback_pc(uc_engine *uc)
+/* In a callback, where the run around it goes on: at the address the
+ * callback was called for, or at a PC that the callback has written. */
+static struct uc_outer_code outer_code(uc_engine *uc)
 {
-    const uint64_t pc = uc->get_pc(uc);
+    struct uc_outer_code outer;
 
-    if (uc->nested_trace && pc == uc->nested_exit_pc &&
-        !memcmp((char *)uc->cpu->env_ptr + uc->cpu_gpr_offset,
-                uc->nested_gprs, uc->cpu_gpr_size)) {
-        return uc->nested_trace_pc;
+    if (uc->outer_moved && !uc->skip_sync_pc_on_exit) {
+        /* Another run the callback started has moved the PC. */
+        return uc->outer;
     }
-    return pc;
+    outer.pc = uc->get_pc(uc);
+    outer.new_pc = uc->skip_sync_pc_on_exit;
+    uc->keep_block_state(uc, outer.block_state, false);
+    return outer;
 }
 
-/* Only a callback can suspend another run. Keep the outer x86
+/* A callback that has started a run returns. The run around it goes on
+ * where it was, unless the callback has written a PC since. */
+void uc_resume_outer(uc_engine *uc)
+{
+    CPUState *cpu = uc->cpu;
+
+    uc->outer_moved = false;
+    if (uc->skip_sync_pc_on_exit) {
+        return;
+    }
+    uc->set_pc(uc, uc->outer.pc);
+    uc->keep_block_state(uc, uc->outer.block_state, true);
+    if (uc->outer.new_pc) {
+        request_pc_change(uc);
+        return;
+    }
+    /* Take the flag back that start_nested raised, and leave it to anyone
+     * who has asked for a stop. */
+    cpu->icount_decr_ptr->u16.high = 0;
+    smp_mb();
+    if (uc->stop_request || cpu->exit_request) {
+        cpu->icount_decr_ptr->u16.high = -1;
+    }
+}
+
+/* Only a callback can suspend another run. Keep the outer run's
  * instruction budget live across both normal and failed nested starts. */
 static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
                                         uint64_t until, uint64_t timeout,
@@ -1677,32 +1755,34 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
     }
     /* What a run of guest code changes counts as an API call does. */
     ++uc->api_epoch;
-    size_t saved_count = uc->emu_count;
-    size_t saved_counter = uc->emu_counter;
-    const uint64_t outer_timeout = uc->timeout;
-    const int64_t outer_deadline = timeout ? save_emu_timer(uc) : 0;
-    /* The callback that starts this run goes on after it. */
-    const uint64_t trace_pc = callback_pc(uc);
-    reset_run(uc);
+    struct suspended_run run;
+    suspend_run(uc, &run, timeout != 0);
+    if (!timeout && run.timed_out) {
+        /* The time of a run around this one, which it would run on, is up. */
+        uc->timed_out = true;
+        resume_run(uc, &run, false);
+        return UC_ERR_OK;
+    }
+    /* A run that begins at the instruction of the callback finds what is
+     * pending there. */
+    const struct uc_outer_code outer = outer_code(uc);
+    uc->outer = outer;
+    uc->outer_moved = true;
     ++uc->nested_level;
     uc_err err = start_vm(uc, begin, until, timeout, count);
     --uc->nested_level;
-    uc->nested_trace_pc = trace_pc;
-    uc->nested_exit_pc = uc->get_pc(uc);
-    memcpy(uc->nested_gprs, (char *)uc->cpu->env_ptr + uc->cpu_gpr_offset,
-           uc->cpu_gpr_size);
-    uc->nested_trace = true;
+    uc->outer = outer;
+    uc->outer_moved = true;
+    /* What a callback asked for behind the last instruction, as one that maps
+     * the address the run ended at, is not for the outer run. */
+    uc->skip_sync_pc_on_exit = false;
+    uc->cpu->exit_request = 0;
+    uc->cpu->icount_decr_ptr->u16.high = -1;
     /* The outer run resumes inside a callback with its own exit. */
     if (uc->publish_run) {
         uc->publish_run(uc);
     }
-    if (timeout && err == UC_ERR_OK) {
-        restore_emu_timer(uc, outer_deadline, outer_timeout);
-    }
-    if (uc->arch == UC_ARCH_X86) {
-        uc->emu_count = saved_count;
-        uc->emu_counter = saved_counter;
-    }
+    resume_run(uc, &run, timeout != 0);
     return err ? err : take_run_error(uc);
 }
 
@@ -1718,7 +1798,7 @@ QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
     reset_run(uc);
     UC_INIT(uc);
     uc->nested_level = 1;
-    uc->nested_trace = false;
+    uc->outer_moved = false;
     uc_err err = UC_ERR_OK;
 
 #ifdef UNICORN_HAS_X86
@@ -2699,7 +2779,9 @@ uc_err uc_query(uc_engine *uc, uc_query_type type, size_t *result)
         break;
 
     case UC_QUERY_TIMEOUT:
-        *result = uc->timed_out;
+        /* a callback asks about the run it started */
+        *result = uc->nested_level && uc->outer_moved ? uc->nested_timed_out
+                                                       : uc->timed_out;
         break;
     }
 
@@ -3070,7 +3152,7 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
     }
 
     if (uc->context_content & UC_CTL_CONTEXT_CPU) {
-        const uint64_t trace_pc = uc->nested_level ? callback_pc(uc) : 0;
+        const uint64_t trace_pc = uc->nested_level ? outer_code(uc).pc : 0;
 
         if (!uc->context_restore) {
             memcpy(uc->cpu->env_ptr, context->data, context->context_size);

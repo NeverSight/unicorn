@@ -1131,6 +1131,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
  Stop emulation (which was started by uc_emu_start() API.
  This is typically called from callback functions registered via tracing APIs.
 
+ instruction it was called for is not executed, or not to its end.
+
+ A callback may call uc_emu_start() itself. A stop, @count or @timeout ends
+ the run it is for, and the run whose callback started another one goes on
  @uc: handle returned by uc_open()
 
  @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum

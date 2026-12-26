@@ -18713,12 +18713,9 @@ static void gen_trace_exit(TCGContext *ctx)
 
     tcg_gen_ld_i32(ctx, request, ctx->cpu_env, decr);
     tcg_gen_brcondi_i32(ctx, TCG_COND_GE, request, 0, resume);
+    gen_helper_x86_leave_trace(ctx, request, ctx->cpu_env);
+    tcg_gen_brcondi_i32(ctx, TCG_COND_EQ, request, 0, resume);
     tcg_temp_free_i32(ctx, request);
-    TCGv_ptr engine = tcg_const_ptr(ctx, ctx->uc);
-    TCGv_i32 zero = tcg_const_i32(ctx, 0);
-    tcg_gen_st8_i32(ctx, zero, engine, offsetof(uc_engine, skip_sync_pc_on_exit));
-    tcg_temp_free_i32(ctx, zero);
-    tcg_temp_free_ptr(ctx, engine);
     tcg_gen_exit_tb(ctx, NULL, 0);
     gen_set_label(ctx, resume);
 }

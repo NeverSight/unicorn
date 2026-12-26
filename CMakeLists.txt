@@ -1420,6 +1420,8 @@ list(APPEND UNICORN_TEST_FILE
     test_arm_run_end_wfi
     test_delay_slots
     test_insn_hooks
+    test_nested_run
+    test_nested_state
     test_restart
     test_run_end_blocks
     test_syscall_resume

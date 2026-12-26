@@ -436,6 +436,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_ppc64
 #define tcg_nb_tbs tcg_nb_tbs_ppc64
 #define tcg_region_reset_all tcg_region_reset_all_ppc64
+#define tcg_code_reset_to tcg_code_reset_to_ppc64
+#define tcg_suspend tcg_suspend_ppc64
+#define tcg_resume tcg_resume_ppc64
 #define tcg_region_init tcg_region_init_ppc64
 #define tcg_code_size tcg_code_size_ppc64
 #define tcg_code_capacity tcg_code_capacity_ppc64

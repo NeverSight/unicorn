@@ -7,6 +7,8 @@
  * every target.
  * Modified by NeverD contributors, 2026-12-24: keep the blocks of the exits
  * uc_ctl sets.
+ * Modified by NeverD contributors, 2026-12-25: a run in a callback notes
+ * where the blocks of the runs around it end.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -120,6 +122,11 @@ static QEMU_ALIGNED(64) int tcg_cpu_exec(struct uc_struct *uc)
             if (uc->quit_request && !uc->stop_request) {
                 // reset stop_request
                 uc->stop_request = false;
+                /* No block is running, and the CPU has the PC that the
+                 * callback wrote. Where the callback had not run inside a
+                 * block, or the block ended behind it, this stayed set, and
+                 * kept the PC from the later callbacks of the run. */
+                uc->skip_sync_pc_on_exit = false;
 
                 // resume cpu
                 cpu->halted = 0;
@@ -351,8 +358,33 @@ void uc_publish_run(struct uc_struct *uc)
     }
 }
 
+/* A run that a callback started. */
+static QEMU_NOINLINE void vm_start_nested(struct uc_struct *uc)
+{
+    void *const outer = uc->nested_code;
+    TCGContext *const translation = tcg_suspend(uc->tcg_ctx);
+    const int32_t exception_index = uc->cpu->exception_index;
+
+    /* The time of a run around it can be up since the flag was reset. */
+    if (uc->timed_out) {
+        uc->stop_request = true;
+    }
+    uc->nested_code = uc->tcg_ctx->code_gen_ptr;
+    resume_all_vcpus(uc);
+    uc->nested_code = outer;
+    tcg_resume(uc->tcg_ctx, translation);
+    /* What ended this run, a halt or an exception, does not end the one
+     * around it, whose own exception a callback may be called for. */
+    uc->cpu->halted = 0;
+    uc->cpu->exception_index = exception_index;
+}
+
 void vm_start(struct uc_struct* uc)
 {
+    if (unlikely(uc->nested_level > 1)) {
+        vm_start_nested(uc);
+        return;
+    }
     resume_all_vcpus(uc);
 }
 

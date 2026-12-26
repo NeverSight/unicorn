@@ -6,6 +6,8 @@
  * Modified by NeverD contributors, 2026-12-23: regions mapped from a pointer
  * or for MMIO since a snapshot are removed by its restore; an unmap during a
  * snapshot takes the region it mapped, not its copy, out of the mapped blocks.
+ * Modified by NeverD contributors, 2026-12-25: the callbacks of a device
+ * return through uc_callback_returns.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -141,7 +143,10 @@ static uint64_t mmio_read_wrapper(struct uc_struct *uc, void *opaque, hwaddr add
     // We have to care about 32bit target.
     addr = addr & ( (target_ulong)(-1) );
     if (cbs->read) {
-        return cbs->read(uc, addr, size, cbs->user_data_read);
+        uint64_t value = cbs->read(uc, addr, size, cbs->user_data_read);
+
+        uc_callback_returns(uc);
+        return value;
     } else {
         return 0;
     }
@@ -155,6 +160,7 @@ static void mmio_write_wrapper(struct uc_struct *uc, void *opaque, hwaddr addr, 
     addr = addr & ( (target_ulong)(-1) );
     if (cbs->write) {
         cbs->write(uc, addr, size, data, cbs->user_data_write);
+        uc_callback_returns(uc);
     }
 }
 

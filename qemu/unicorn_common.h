@@ -1,5 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-19: release optional hook metadata. */
 /* Modified by NeverD contributors, 2026-12-24: find_memory_mapping is defined in exec.c. */
+/* Modified by NeverD contributors, 2026-12-25: what a run in a callback gives
+ * back. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 #ifndef UNICORN_COMMON_H
 #define UNICORN_COMMON_H
@@ -8,6 +10,7 @@
 #include "qemu-common.h"
 #include "exec/memory.h"
 #include "exec/cpu_ldst.h"
+#include "exec/uc_live_state.h"
 
 // This header define common patterns/codes that will be included in all arch-sepcific
 // codes for unicorns purposes.
@@ -189,6 +192,12 @@ static uc_err uc_set_tlb(struct uc_struct *uc, int mode)
     return UC_ERR_OK;
 }
 
+static void uc_keep_block_state(struct uc_struct *uc, uint64_t *state,
+                                bool load)
+{
+    uc_block_state(uc->cpu->env_ptr, state, load);
+}
+
 /* In exec.c, next to the lookup it uses. */
 MemoryRegion *find_memory_mapping(struct uc_struct *uc, hwaddr address);
 
@@ -198,6 +207,7 @@ static inline void uc_common_init(struct uc_struct* uc)
     uc->read_mem = cpu_physical_mem_read;
     uc->read_mem_virtual = cpu_virtual_mem_read;
     uc->virtual_to_physical = cpu_virtual_to_physical;
+    uc->keep_block_state = uc_keep_block_state;
     uc->tcg_exec_init = tcg_exec_init;
     uc->cpu_exec_init_all = cpu_exec_init_all;
     uc->vm_start = vm_start;

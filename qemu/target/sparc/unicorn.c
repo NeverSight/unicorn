@@ -254,7 +254,6 @@ void uc_init(struct uc_struct *uc)
     uc->stop_interrupt = sparc_stop_interrupt;
     uc->cpus_init = sparc_cpus_init;
     uc->cpu_context_size = offsetof(CPUSPARCState, irq_manager);
-    UC_GPR_STATE(uc, CPUSPARCState, gregs, gregs);
     uc->context_restore = sparc_context_restore;
     uc_common_init(uc);
 }

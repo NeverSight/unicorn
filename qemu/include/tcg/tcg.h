@@ -4,6 +4,7 @@
  * Copyright (c) 2008 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-22: cache recovery data, check pool
  * bounds and blocks a code fetch abandons.
+ * Modified by NeverD contributors, 2026-12-25: tcg_code_reset_to, tcg_suspend.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -849,7 +850,8 @@ struct TCGContext {
 
     /* Unicorn: the block whose guest code is being translated. A fault
      * fetching that code leaves translation by longjmp: the block is not
-     * linked anywhere, and the next translation gives its space back. */
+     * linked anywhere, and the next translation gives its space back. While
+     * a hook that the fetch called runs code, tcg_suspend has it. */
     struct TranslationBlock *uc_pending_tb;
 };
 
@@ -1001,6 +1003,9 @@ size_t tcg_code_capacity(TCGContext *tcg_ctx);
 
 void tcg_tb_insert(TCGContext *tcg_ctx, TranslationBlock *tb);
 void tcg_tb_remove(TCGContext *tcg_ctx, TranslationBlock *tb);
+void tcg_code_reset_to(TCGContext *tcg_ctx, void *ptr);
+TCGContext *tcg_suspend(TCGContext *s);
+void tcg_resume(TCGContext *s, TCGContext *outer);
 size_t tcg_tb_phys_invalidate_count(TCGContext *tcg_ctx);
 TranslationBlock *tcg_tb_lookup(TCGContext *tcg_ctx, uintptr_t tc_ptr);
 /* glib gtree:
