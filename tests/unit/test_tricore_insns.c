@@ -769,6 +769,56 @@ static void test_tricore_conversions(void)
     }
 }
 
+/* disable d4 gives the old ICR.IE, and nothing else of ICR changes. */
+static void test_tricore_disable_d(void)
+{
+    static const uint32_t disable_d4 = 0x03c0040d;
+
+    for (uint32_t ie = 0; ie < 2; ie++) {
+        RegValue regs[] = {{UC_TRICORE_REG_ICR, ie << 15 | 0x25},
+                           {UC_TRICORE_REG_D4, 0xffffffff}};
+        uc_engine *uc = run(&disable_d4, sizeof(disable_d4), regs, 2, 1);
+
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == ie);
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_ICR) == 0x25);
+        OK(uc_close(uc));
+    }
+}
+
+/* cachei.i [a2]4; cachei.i [a2+]4; cachei.i [+a2]4: there is no cache, but the
+ * two last ones change the address register. */
+static void test_tricore_cachei_i(void)
+{
+    static const uint32_t insns[] = {0x0a842089, 0x02842089, 0x06842089};
+    static const uint32_t moved[] = {0, 4, 8};
+    RegValue a2 = {UC_TRICORE_REG_A2, 0x100};
+    uc_engine *uc = prepare(insns, sizeof(insns), &a2, 1);
+
+    for (int i = 0; i < 3; i++) {
+        OK(uc_emu_start(uc, PC0 + 4 * i, code + 0xfffe, 0, 1));
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_A2) == 0x100 + moved[i]);
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == PC0 + 4 * i + 4);
+    }
+    OK(uc_close(uc));
+}
+
+/* mov d2, 1; wait; mov d3, 2: the run ends behind the wait, and another one
+ * goes on from there. */
+static void test_tricore_wait(void)
+{
+    static const uint8_t insns[] = {0x82, 0x12, 0x0d, 0x00,
+                                    0x80, 0x05, 0x82, 0x23};
+    uc_engine *uc = run(insns, sizeof(insns), NULL, 0, 0);
+
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D2) == 1);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D3) == 0);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == PC0 + 6);
+    OK(uc_emu_start(uc, PC0 + 6, PC0 + 8, 0, 0));
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D3) == 2);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == PC0 + 8);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_mtcr_icr_in_block", test_tricore_mtcr_icr_in_block},
              {"test_tricore_call_pcxi_layout", test_tricore_call_pcxi_layout},
@@ -789,4 +839,7 @@ TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_denormal_results", test_tricore_denormal_results},
              {"test_tricore_updfl", test_tricore_updfl},
              {"test_tricore_conversions", test_tricore_conversions},
+             {"test_tricore_disable_d", test_tricore_disable_d},
+             {"test_tricore_cachei_i", test_tricore_cachei_i},
+             {"test_tricore_wait", test_tricore_wait},
              {NULL, NULL}};

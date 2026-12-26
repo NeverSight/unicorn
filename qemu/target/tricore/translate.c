@@ -191,6 +191,14 @@ static void gen_raise_trap(DisasContext *ctx, int class, int tin);
     }                                                 \
 } while (0)
 
+/* An instruction that a later core has is an illegal opcode for this one. */
+#define CHECK_FEATURE(feature) do {                    \
+    if (!has_feature(ctx, feature)) {                  \
+        generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC); \
+        return;                                        \
+    }                                                  \
+} while (0)
+
 /* Functions for load/save to/from memory */
 
 /* Volume 1, 2.2.1: data of a half-word or more lies on a half-word boundary,
@@ -5104,6 +5112,15 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
            the addressing mode */
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
+    case OPC2_32_BO_CACHEI_I_SHORTOFF:
+        CHECK_FEATURE(TRICORE_FEATURE_16);
+        break;
+    case OPC2_32_BO_CACHEI_I_POSTINC:
+    case OPC2_32_BO_CACHEI_I_PREINC:
+        CHECK_FEATURE(TRICORE_FEATURE_16);
+        tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2],
+                        tcg_ctx->cpu_gpr_a[r2], off10);
+        break;
     case OPC2_32_BO_CACHEI_WI_SHORTOFF:
     case OPC2_32_BO_CACHEI_W_SHORTOFF:
         if (!has_feature(ctx, TRICORE_FEATURE_131)) {
@@ -9190,6 +9207,23 @@ static void decode_sys_interrupts(DisasContext *ctx)
         tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR,
                         has_feature(ctx, TRICORE_FEATURE_161) ? ~MASK_ICR_IE_1_6
                                                               : ~MASK_ICR_IE_1_3);
+        break;
+    case OPC2_32_SYS_DISABLE_D:
+        CHECK_FEATURE(TRICORE_FEATURE_16);
+        tcg_gen_extract_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_ICR,
+                           has_feature(ctx, TRICORE_FEATURE_161) ? 15 : 8, 1);
+        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR,
+                        has_feature(ctx, TRICORE_FEATURE_161)
+                            ? ~MASK_ICR_IE_1_6
+                            : ~MASK_ICR_IE_1_3);
+        break;
+    case OPC2_32_SYS_WAIT:
+        /* There is no interrupt that could end the wait: the run is over, and
+         * another one goes on behind the instruction. */
+        CHECK_FEATURE(TRICORE_FEATURE_161);
+        gen_save_pc(ctx, ctx->pc_succ_insn);
+        gen_helper_wait(tcg_ctx, tcg_ctx->cpu_env);
+        ctx->base.is_jmp = DISAS_NORETURN;
         break;
     case OPC2_32_SYS_DSYNC:
         break;

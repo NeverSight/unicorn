@@ -242,6 +242,15 @@ void tricore_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
     raise_exception_sync_helper(cs->env_ptr, TRAPC_INSN_ERR, TIN2_ALN, retaddr);
 }
 
+void helper_wait(CPUTriCoreState *env)
+{
+    CPUState *cs = env_cpu(env);
+
+    cs->halted = 1;
+    cs->exception_index = EXCP_HLT;
+    cpu_loop_exit(cs);
+}
+
 void helper_raise_exception_sync(CPUTriCoreState *env, uint32_t class,
                                  uint32_t tin)
 {

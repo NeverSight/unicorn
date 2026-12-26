@@ -14,6 +14,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-26: CACHEI.I, DISABLE D[a], WAIT. */
 
 #ifndef TARGET_TRICORE_TRICORE_OPCODES_H
 #define TARGET_TRICORE_TRICORE_OPCODES_H
@@ -657,6 +658,9 @@ enum {
     OPC2_32_BO_CACHEA_WI_POSTINC                 = 0x0d,
     OPC2_32_BO_CACHEA_WI_PREINC                  = 0x1d,
     /* 1.3.1 only */
+    OPC2_32_BO_CACHEI_I_SHORTOFF                 = 0x2a, /* 1.6 */
+    OPC2_32_BO_CACHEI_I_POSTINC                  = 0x0a, /* 1.6 */
+    OPC2_32_BO_CACHEI_I_PREINC                   = 0x1a, /* 1.6 */
     OPC2_32_BO_CACHEI_W_SHORTOFF                 = 0x2b,
     OPC2_32_BO_CACHEI_W_POSTINC                  = 0x0b,
     OPC2_32_BO_CACHEI_W_PREINC                   = 0x1b,
@@ -1469,6 +1473,8 @@ enum {
     OPC2_32_SYS_TRAPV                            = 0x14,
     OPC2_32_SYS_RESTORE                          = 0x0e,
     OPC2_32_SYS_FRET                             = 0x03,
+    OPC2_32_SYS_DISABLE_D                        = 0x0f, /* 1.6 */
+    OPC2_32_SYS_WAIT                             = 0x16, /* 1.6.1 */
 };
 
 #endif
