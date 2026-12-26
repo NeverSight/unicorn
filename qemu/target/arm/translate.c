@@ -24,7 +24,10 @@
    VMUL (floating-point) with size bit 1 set; Thumb stores with Rn = PC;
    CBZ, CBNZ and IT need Thumb-2.
    Modified by NeverD contributors, 2026-12-24: code callbacks in an IT block
-   see the IT state, and a new PC they give takes effect at once. */
+   see the IT state, and a new PC they give takes effect at once.
+   Modified by NeverD contributors, 2026-12-25: the base register is loaded
+   last; a run can stop inside an IT block; the end of a run calls no WFI
+   hook. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -11683,23 +11686,6 @@ static bool thumb_insn_is_unconditional(DisasContext *s, uint32_t insn)
     return false;
 }
 
-/* After a callback that waits for the end of an IT block to stop: leave
- * only for a new PC the callback gave. */
-static void gen_exit_for_new_pc(TCGContext *tcg_ctx)
-{
-    TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
-    TCGv pc = tcg_const_tl(tcg_ctx, 0);
-    TCGv_i32 check_exit_address = tcg_const_i32(tcg_ctx, 0);
-    TCGv_i32 deferred = tcg_const_i32(tcg_ctx, 1);
-
-    gen_helper_check_exit_request(tcg_ctx, puc, pc, check_exit_address,
-                                  deferred);
-    tcg_temp_free_i32(tcg_ctx, deferred);
-    tcg_temp_free_i32(tcg_ctx, check_exit_address);
-    tcg_temp_free(tcg_ctx, pc);
-    tcg_temp_free_ptr(tcg_ctx, puc);
-}
-
 static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -11744,12 +11730,6 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         }
     }
     
-    // Unicorn:
-    //   We can't stop in the middle of the IT block.
-    //   In other words, treat the whole IT block as
-    //   a single instruction.
-    uc->no_exit_request = (dc->condexec_mask != 0);
-
     // Unicorn: trace this instruction on request
     insn_size = is_16bit ? 2 : 4;
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, dc->base.pc_next - insn_size)) {
@@ -11757,20 +11737,17 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         // Sync PC in advance
         gen_set_pc_im(dc, dc->base.pc_next - insn_size);
 
-        if (uc->no_exit_request) {
-            /* The callback sees the IT state, which the block keeps to
-             * itself until it ends. A stop waits for the IT block's end,
-             * but a new PC the callback gives takes effect at once. */
-            TCGv_i32 zero;
-            gen_set_condexec(dc);
-            gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX | UC_HOOK_FLAG_NO_STOP, uc, dc->base.pc_next - insn_size);
-            gen_exit_for_new_pc(tcg_ctx);
-            zero = tcg_const_i32(tcg_ctx, 0);
+        /* The callback sees the IT state, which the block keeps to itself
+         * until it ends, and can stop the run inside an IT block: the next
+         * run goes on there with that state. */
+        gen_set_condexec(dc);
+        gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX, uc,
+                         dc->base.pc_next - insn_size);
+        // the callback might want to stop emulation immediately
+        check_exit_request(tcg_ctx);
+        if (dc->condexec_mask) {
+            TCGv_i32 zero = tcg_const_i32(tcg_ctx, 0);
             store_cpu_field(tcg_ctx, zero, condexec_bits);
-        } else {
-            gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX, uc, dc->base.pc_next - insn_size);
-            // the callback might want to stop emulation immediately
-            check_exit_request(tcg_ctx);
         }
     }
 

@@ -271,8 +271,6 @@ typedef enum uc_hook_idx {
 #define UC_HOOK_IDX_MASK ((1 << 6) - 1)
 
 // hook flags
-#define UC_HOOK_FLAG_NO_STOP                                                   \
-    (1 << 6) // Don't stop emulation in this uc_tracecode.
 
 // The rest of bits are reserved for hook flags.
 #define UC_HOOK_FLAG_MASK (~(UC_HOOK_IDX_MASK))
@@ -467,8 +465,6 @@ struct uc_struct {
     bool hook_insert; // insert new hook at begin of the hook list (append by
                       // default)
     bool scalar_entry; // One prefix attempt per eligible top-level x86 run.
-    bool no_exit_request; // Disable check_exit_request temporarily. A
-                          // workaround to treat the IT block as a whole block.
     bool init_done;       // Whether the initialization is done.
 
     sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
@@ -678,13 +674,6 @@ static inline uc_err break_translation_loop(uc_engine *uc)
     return UC_ERR_OK;
 }
 
-static inline void revert_uc_emu_stop(uc_engine *uc)
-{
-    uc->stop_request = 0;
-    uc->cpu->exit_request = 0;
-    uc->cpu->tcg_exit_req = 0;
-    uc->cpu->icount_decr_ptr->u16.high = 0;
-}
 
 #ifdef UNICORN_TRACER
 #define UC_TRACE_START(loc) trace_start(get_tracer(), loc)

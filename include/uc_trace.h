@@ -17,14 +17,10 @@ uc_dispatch_trace(uc_engine *uc, uc_hook_idx index, uint64_t address,
 {
     struct list_item *item;
     struct hook *hook;
-    bool no_stop = index & UC_HOOK_FLAG_NO_STOP;
     index &= UC_HOOK_IDX_MASK;
 
     if (uc->stop_request) {
-        if (!no_stop) {
-            return;
-        }
-        revert_uc_emu_stop(uc);
+        return;
     }
 
     for (item = uc->hook[index].head; item && (hook = item->data);
@@ -48,11 +44,7 @@ uc_dispatch_trace(uc_engine *uc, uc_hook_idx index, uint64_t address,
                 uc, address, size, hook->user_data));
         }
         if (uc->stop_request) {
-            if (!no_stop) {
-                break;
-            }
-            /* Preserve the indivisible execution of ARM IT blocks. */
-            revert_uc_emu_stop(uc);
+            break;
         }
     }
 }

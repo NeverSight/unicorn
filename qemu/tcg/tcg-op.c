@@ -2853,13 +2853,6 @@ static void gen_ldst_i64(TCGContext *tcg_ctx, TCGOpcode opc, TCGv_i64 val, TCGv 
 // if so, we jump to the block epilogue to quit immediately.
 void check_exit_request(TCGContext *tcg_ctx)
 {
-    // Unicorn:
-    //   For ARM IT block, we couldn't exit in the middle of the
-    //   block and this is the our hack here.
-    if (tcg_ctx->uc->no_exit_request) {
-        return;
-    }
-
 #ifdef TARGET_I386
     gen_helper_x86_check_stop(tcg_ctx, tcg_ctx->cpu_env);
 #else
