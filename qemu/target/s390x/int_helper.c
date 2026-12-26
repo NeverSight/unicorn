@@ -5,6 +5,8 @@
  *  Copyright (c) 2009 Alexander Graf
  *  Modified by NeverD contributors, 2026-12-23: CONVERT TO BINARY and
  *  CONVERT TO DECIMAL (64).
+ *  Modified by NeverD contributors, 2026-12-25: a DIVIDE (64 to 32) that
+ *  overflows does not trap on the host.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -42,7 +44,8 @@ int64_t HELPER(divs32)(CPUS390XState *env, int64_t a, int64_t b64)
     int32_t ret, b = b64;
     int64_t q;
 
-    if (b == 0) {
+    /* The host's own division would trap at the second, which overflows. */
+    if (b == 0 || (b == -1 && a == INT64_MIN)) {
         tcg_s390_program_interrupt(env, PGM_FIXPT_DIVIDE, GETPC());
     }
 

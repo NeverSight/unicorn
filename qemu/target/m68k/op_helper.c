@@ -19,6 +19,8 @@
 
 /* Modified by NeverD contributors, 2026-12-25: CMP2, and the PC after a CHK2
    trap; CAS2 checks its second store before the first. */
+/* Modified by NeverD contributors, 2026-12-25: a DIVS that overflows does not
+   trap on the host. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -450,8 +452,14 @@ void HELPER(divsw)(CPUM68KState *env, int destr, int32_t den)
     if (den == 0) {
         raise_exception_ra(env, EXCP_DIV0, GETPC());
     }
-    quot = num / den;
-    rem = num % den;
+    if (den == -1 && num == INT32_MIN) {
+        /* An overflow, at which the host's own division would trap. */
+        quot = num;
+        rem = 0;
+    } else {
+        quot = num / den;
+        rem = num % den;
+    }
 
     env->cc_c = 0; /* always cleared, even if overflow */
     if (quot != (int16_t)quot) {
@@ -506,10 +514,20 @@ void HELPER(divsl)(CPUM68KState *env, int numr, int regr, int32_t den)
     if (den == 0) {
         raise_exception_ra(env, EXCP_DIV0, GETPC());
     }
+    env->cc_c = 0; /* always cleared, even if overflow */
+    if (den == -1 && num == INT32_MIN) {
+        /* The host's own division would trap. */
+        env->cc_v = -1;
+        /*
+         * real 68040 keeps N and unset Z on overflow,
+         * whereas documentation says "undefined"
+         */
+        env->cc_z = 1;
+        return;
+    }
     quot = num / den;
     rem = num % den;
 
-    env->cc_c = 0;
     env->cc_z = quot;
     env->cc_n = quot;
     env->cc_v = 0;
@@ -570,8 +588,14 @@ void HELPER(divsll)(CPUM68KState *env, int numr, int regr, int32_t den)
     if (den == 0) {
         raise_exception_ra(env, EXCP_DIV0, GETPC());
     }
-    quot = num / den;
-    rem = num % den;
+    if (den == -1 && num == INT64_MIN) {
+        /* An overflow, at which the host's own division would trap. */
+        quot = num;
+        rem = 0;
+    } else {
+        quot = num / den;
+        rem = num % den;
+    }
 
     env->cc_c = 0; /* always cleared, even if overflow */
     if (quot != (int32_t)quot) {

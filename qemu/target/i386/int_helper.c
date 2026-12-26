@@ -5,7 +5,8 @@
  *  Modified by NeverD contributors, 2026-12-24: WRFSBASE and WRGSBASE check
  *  their base.
  *  Modified by NeverD contributors, 2026-12-25: every RDRAND hook is called,
- *  also behind one that stops the run.
+ *  also behind one that stops the run. An IDIV that overflows does not
+ *  trap on the host.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -149,7 +150,8 @@ void helper_idivl_EAX(CPUX86State *env, target_ulong t0)
 
     num = ((uint32_t)env->regs[R_EAX]) | ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
     den = (int)t0;
-    if (den == 0) {
+    /* The host's own division would trap at the second, which overflows. */
+    if (den == 0 || (den == -1 && num == INT64_MIN)) {
         raise_exception_ra(env, EXCP00_DIVZ, GETPC());
     }
     q = (num / den);
