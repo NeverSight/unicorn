@@ -700,6 +700,115 @@ static void test_tricore_undefined_opcodes(void)
     }
 }
 
+/* An instruction outside its privilege levels traps (class 1, TIN 1) and does
+ * nothing else. PSW.IO is 0 for User-0, 1 for User-1 and 2 for Supervisor mode;
+ * SYSCON.U1_IED takes ENABLE and its like from User-1 mode. The levels of one
+ * engine take turns on the same code. */
+static void test_tricore_privileges(void)
+{
+    enum { Any, User1, Supervisor };
+    static const struct {
+        const char *name;
+        uint32_t insn;
+        int from;
+    } rows[] = {{"mtcr btv, d2", 0x0fe242cd, Supervisor},
+                {"mtcr psw, d2", 0x0fe042cd, Supervisor},
+                {"mtcr icr, d2", 0x0fe2c2cd, Supervisor},
+                {"bisr 5", 0x000050ad, Supervisor},
+                {"bisr 5, 16 bits", 0x05e0, Supervisor},
+                {"rfm", 0x0140000d, Supervisor},
+                {"cachei.i [a2]0", 0x0a802089, Supervisor},
+                {"cachea.i [a2]0", 0x0b802089, Supervisor},
+                {"cachea.i [a2+]4", 0x03842089, Supervisor},
+                {"cachea.i [+a2]4", 0x07842089, Supervisor},
+                {"cachea.i [p2+r]", 0x038020a9, Supervisor},
+                {"cachea.i [p2+c]4", 0x078420a9, Supervisor},
+                {"enable", 0x0300000d, User1},
+                {"disable", 0x0340000d, User1},
+                {"disable d4", 0x03c0040d, User1},
+                {"restore d4", 0x0380040d, User1},
+                {"mfcr d4, psw", 0x4fe0404d, Any},
+                {"cachea.wi [a2]0", 0x0b402089, Any},
+                {"cachei.w [a2]0", 0x0ac02089, Any},
+                {"rstv", 0x0000002f, Any},
+                {"isync", 0x04c0000d, Any}};
+    static const uint32_t levels[] = {2, 0, 1, 2, 3, 0};
+
+    for (size_t i = 0; i < 2 * sizeof(rows) / sizeof(rows[0]); i++) {
+        const int from = rows[i / 2].from;
+        const uint32_t syscon = i % 2 ? 0x10000 : 0;
+        uc_engine *uc = prepare(&rows[i / 2].insn, 4, NULL, 0);
+
+        for (size_t k = 0; k < sizeof(levels) / sizeof(levels[0]); k++) {
+            const uint32_t io = levels[k];
+            const bool allowed =
+                io == 2 || from == Any || (io == 1 && from == User1 && !syscon);
+            const RegValue regs[] = {
+                {UC_TRICORE_REG_PSW, (PSW0 & ~0xc00) | io << 10},
+                {UC_TRICORE_REG_SYSCON, syscon},
+                {UC_TRICORE_REG_BTV, BTV},
+                {UC_TRICORE_REG_ICR, 0x25},
+                {UC_TRICORE_REG_FCX, csa_link(CSA)},
+                {UC_TRICORE_REG_D2, PSW0},
+                {UC_TRICORE_REG_D4, 1},
+                {UC_TRICORE_REG_D15, 0},
+                {UC_TRICORE_REG_A2, DATA_AT},
+                {UC_TRICORE_REG_A3, 0x100000},
+                {UC_TRICORE_REG_A11, 0}};
+            const uint32_t next = csa_link(CSA + 64);
+            uint32_t pc, tin, back, a2, icr;
+
+            OK(uc_mem_write(uc, CSA, &next, sizeof(next)));
+            for (size_t r = 0; r < sizeof(regs) / sizeof(regs[0]); r++) {
+                OK(uc_reg_write(uc, regs[r].reg, &regs[r].value));
+            }
+            OK(uc_emu_start(uc, PC0, CODE_AT, 0, 1));
+            pc = reg(uc, UC_TRICORE_REG_PC);
+            tin = reg(uc, UC_TRICORE_REG_D15);
+            back = reg(uc, UC_TRICORE_REG_A11);
+            a2 = reg(uc, UC_TRICORE_REG_A2);
+            icr = reg(uc, UC_TRICORE_REG_ICR);
+            if (allowed) {
+                TEST_CHECK(pc != HANDLER(1) && tin == 0);
+            } else {
+                TEST_CHECK(pc == HANDLER(1) && tin == 1 && back == PC0 &&
+                           a2 == DATA_AT && icr == 0x25);
+            }
+            TEST_MSG("%s, level %u, SYSCON %x: PC %x, D15 %x, A11 %x, A2 %x, "
+                     "ICR %x",
+                     rows[i / 2].name, io, syscon, pc, tin, back, a2, icr);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* The level that MTCR and RFE set is that of the next instruction. */
+static void test_tricore_privilege_changes(void)
+{
+    /* mtcr psw, d2; enable; mfcr d4, psw */
+    static const uint32_t insns[] = {0x0fe042cd, 0x0300000d, 0x4fe0404d};
+    /* enable; lea a11, [a11]4; rfe: behind the trapping instruction */
+    static const uint32_t handler[] = {0x0300000d, 0x0004bbd9, 0x01c0000d};
+    const RegValue regs[] = {{UC_TRICORE_REG_D2, PSW0 & ~0xc00},
+                             {UC_TRICORE_REG_ICR, 0x25}};
+    uc_engine *uc = prepare(insns, sizeof(insns), regs, 2);
+
+    OK(uc_emu_start(uc, PC0, CODE_AT, 0, 2));
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == HANDLER(1));
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D15) == 1);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_A11) == PC0 + 4);
+    TEST_CHECK((reg(uc, UC_TRICORE_REG_PSW) & 0xc00) == 0x800);
+    OK(uc_close(uc));
+
+    uc = prepare(insns, sizeof(insns), regs, 2);
+    OK(uc_mem_write(uc, HANDLER(1), handler, sizeof(handler)));
+    OK(uc_emu_start(uc, PC0, PC0 + 12, 0, 6));
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == PC0 + 12);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == (PSW0 & ~0xc00));
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_ICR) == 0x25);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_context_depletion", test_tricore_context_depletion},
              {"test_tricore_context_list_end", test_tricore_context_list_end},
@@ -712,4 +821,6 @@ TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_alignment", test_tricore_alignment},
              {"test_tricore_core_versions", test_tricore_core_versions},
              {"test_tricore_undefined_opcodes", test_tricore_undefined_opcodes},
+             {"test_tricore_privileges", test_tricore_privileges},
+             {"test_tricore_privilege_changes", test_tricore_privilege_changes},
              {NULL, NULL}};

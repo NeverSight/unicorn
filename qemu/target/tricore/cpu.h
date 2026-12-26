@@ -246,6 +246,7 @@ void tricore_cpu_dump_state(CPUState *cpu, FILE *f, int flags);
 #define MASK_PSW_CDC 0x0000007f
 #define MASK_PSW_FPU_RM 0x3000000
 
+#define MASK_SYSCON_U1_IED  0x10000
 #define MASK_SYSCON_PRO_TEN 0x2
 #define MASK_SYSCON_FCD_SF  0x1
 
@@ -271,10 +272,15 @@ void tricore_cpu_dump_state(CPUState *cpu, FILE *f, int flags);
 #define MASK_DBGSR_PEVT 0x40
 #define MASK_DBGSR_EVTSRC 0x1f00
 
+/* The state that code is translated for. The I/O privilege level is PSW.IO: 3
+ * is reserved and has no privilege here. */
 #define TRICORE_HFLAG_KUU     0x3
-#define TRICORE_HFLAG_UM0     0x00002 /* user mode-0 flag          */
+#define TRICORE_HFLAG_UM0     0x00000 /* user mode-0 flag          */
 #define TRICORE_HFLAG_UM1     0x00001 /* user mode-1 flag          */
-#define TRICORE_HFLAG_SM      0x00000 /* kernel mode flag          */
+#define TRICORE_HFLAG_SM      0x00002 /* kernel mode flag          */
+/* SYSCON.U1_IED takes the right to use ENABLE, DISABLE and RESTORE from user
+ * mode-1. */
+#define TRICORE_HFLAG_U1_IED  0x00004
 
 enum tricore_features {
     TRICORE_FEATURE_13,
@@ -396,7 +402,11 @@ static inline void cpu_get_tb_cpu_state(CPUTriCoreState *env, target_ulong *pc,
 {
     *pc = env->PC;
     *cs_base = 0;
-    *flags = 0;
+    *flags = extract32(env->PSW, 10, 2);
+    if (*flags == TRICORE_HFLAG_UM1 && (env->SYSCON & MASK_SYSCON_U1_IED) &&
+        tricore_feature(env, TRICORE_FEATURE_161)) {
+        *flags |= TRICORE_HFLAG_U1_IED;
+    }
 }
 
 #define TRICORE_CPU_TYPE_SUFFIX "-" TYPE_TRICORE_CPU

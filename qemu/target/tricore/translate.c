@@ -182,6 +182,7 @@ enum {
 /* For two 32-bit registers used a 64-bit register, the first
    registernumber needs to be even. Otherwise we trap, and there is nothing
    else to translate: the second register of E[15] and P[15] does not exist. */
+static inline void gen_save_pc(DisasContext *ctx, target_ulong pc);
 static inline void generate_trap(DisasContext *ctx, int class, int tin);
 static void gen_raise_trap(DisasContext *ctx, int class, int tin);
 #define CHECK_REG_PAIR(reg) do {                      \
@@ -200,6 +201,25 @@ static void gen_raise_trap(DisasContext *ctx, int class, int tin);
     }                                                  \
 } while (0)
 #define CHECK_FEATURE(feature) CHECK_OPCODE(has_feature(ctx, feature))
+
+static bool in_supervisor_mode(DisasContext *ctx)
+{
+    return (ctx->hflags & TRICORE_HFLAG_KUU) == TRICORE_HFLAG_SM;
+}
+
+/* ENABLE, DISABLE and RESTORE */
+static bool may_switch_interrupts(DisasContext *ctx)
+{
+    return in_supervisor_mode(ctx) || ctx->hflags == TRICORE_HFLAG_UM1;
+}
+
+/* It has less priority than the traps for the opcode and the operands. */
+#define CHECK_PRIVILEGE(allowed) do {               \
+    if (!(allowed)) {                               \
+        generate_trap(ctx, TRAPC_PROT, TIN1_PRIV);  \
+        return;                                     \
+    }                                               \
+} while (0)
 
 /* Functions for load/save to/from memory */
 
@@ -451,21 +471,22 @@ static inline void gen_mtcr(DisasContext *ctx, TCGv r1,
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
 
-    if ((ctx->hflags & TRICORE_HFLAG_KUU) == TRICORE_HFLAG_SM) {
-        /* since we're caching PSW make this a special case */
-        if (offset == 0xfe04) {
-            gen_helper_psw_write(tcg_ctx, tcg_ctx->cpu_env, r1);
-        /* A store to the CPU state was overwritten by the stale TCG
-         * global of ICR. */
-        } else if (offset == 0xfe2c) {
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_ICR, r1);
-        } else {
-            switch (offset) {
-#include "csfr.def"
-            }
-        }
+    CHECK_PRIVILEGE(in_supervisor_mode(ctx));
+    /* since we're caching PSW make this a special case */
+    if (offset == 0xfe04) {
+        gen_helper_psw_write(tcg_ctx, tcg_ctx->cpu_env, r1);
+        /* The code behind it is translated for another PSW.IO. */
+        gen_save_pc(ctx, ctx->pc_succ_insn);
+        tcg_gen_exit_tb(tcg_ctx, NULL, 0);
+        ctx->base.is_jmp = DISAS_NORETURN;
+    /* A store to the CPU state was overwritten by the stale TCG
+     * global of ICR. */
+    } else if (offset == 0xfe2c) {
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_ICR, r1);
     } else {
-        /* generate privilege trap */
+        switch (offset) {
+#include "csfr.def"
+        }
     }
 }
 
@@ -4175,6 +4196,7 @@ static void decode_sc_opc(DisasContext *ctx, int op1)
         tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[15], tcg_ctx->cpu_gpr_d[15], const16);
         break;
     case OPC1_16_SC_BISR:
+        CHECK_PRIVILEGE(in_supervisor_mode(ctx));
         gen_bisr(ctx, const16);
         break;
     case OPC1_16_SC_LD_A:
@@ -5100,6 +5122,12 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
     off10 = MASK_OP_BO_OFF10_SEXT(ctx->opcode);
     op2 = MASK_OP_BO_OP2(ctx->opcode);
 
+    if (op2 == OPC2_32_BO_CACHEA_I_SHORTOFF ||
+        op2 == OPC2_32_BO_CACHEA_I_POSTINC ||
+        op2 == OPC2_32_BO_CACHEA_I_PREINC) {
+        CHECK_PRIVILEGE(in_supervisor_mode(ctx));
+    }
+
     switch (op2) {
     case OPC2_32_BO_CACHEA_WI_SHORTOFF:
     case OPC2_32_BO_CACHEA_W_SHORTOFF:
@@ -5122,10 +5150,12 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
         break;
     case OPC2_32_BO_CACHEI_I_SHORTOFF:
         CHECK_FEATURE(TRICORE_FEATURE_16);
+        CHECK_PRIVILEGE(in_supervisor_mode(ctx));
         break;
     case OPC2_32_BO_CACHEI_I_POSTINC:
     case OPC2_32_BO_CACHEI_I_PREINC:
         CHECK_FEATURE(TRICORE_FEATURE_16);
+        CHECK_PRIVILEGE(in_supervisor_mode(ctx));
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2],
                         tcg_ctx->cpu_gpr_a[r2], off10);
         break;
@@ -5575,6 +5605,9 @@ static void decode_bo_addrmode_bitreverse_circular(DisasContext *ctx)
     CHECK_REG_PAIR(r2);
     if (size == 8) {
         CHECK_REG_PAIR(r1);
+    }
+    if (op2 == OPC2_32_BO_CACHEA_I_BR || op2 == OPC2_32_BO_CACHEA_I_CIRC) {
+        CHECK_PRIVILEGE(in_supervisor_mode(ctx));
     }
     if (op2 & BO_CIRCULAR) {
         gen_circ_check(ctx, r2, size);
@@ -6462,8 +6495,6 @@ static void decode_rc_accumulator(DisasContext *ctx)
 
 static void decode_rc_serviceroutine(DisasContext *ctx)
 {
-    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
-
     uint32_t op2;
     uint32_t const9;
 
@@ -6472,6 +6503,7 @@ static void decode_rc_serviceroutine(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_RC_BISR:
+        CHECK_PRIVILEGE(in_supervisor_mode(ctx));
         gen_bisr(ctx, const9);
         break;
     case OPC2_32_RC_SYSCALL:
@@ -9278,6 +9310,7 @@ static void decode_sys_interrupts(DisasContext *ctx)
         /* raise EXCP_DEBUG */
         break;
     case OPC2_32_SYS_DISABLE:
+        CHECK_PRIVILEGE(may_switch_interrupts(ctx));
         /* ICR.IE moved from bit 8 to bit 15 in TriCore 1.6. */
         tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR,
                         has_feature(ctx, TRICORE_FEATURE_161) ? ~MASK_ICR_IE_1_6
@@ -9285,6 +9318,7 @@ static void decode_sys_interrupts(DisasContext *ctx)
         break;
     case OPC2_32_SYS_DISABLE_D:
         CHECK_FEATURE(TRICORE_FEATURE_16);
+        CHECK_PRIVILEGE(may_switch_interrupts(ctx));
         tcg_gen_extract_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_ICR,
                            has_feature(ctx, TRICORE_FEATURE_161) ? 15 : 8, 1);
         tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR,
@@ -9303,6 +9337,7 @@ static void decode_sys_interrupts(DisasContext *ctx)
     case OPC2_32_SYS_DSYNC:
         break;
     case OPC2_32_SYS_ENABLE:
+        CHECK_PRIVILEGE(may_switch_interrupts(ctx));
         tcg_gen_ori_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR,
                        has_feature(ctx, TRICORE_FEATURE_161) ? MASK_ICR_IE_1_6
                                                              : MASK_ICR_IE_1_3);
@@ -9324,21 +9359,19 @@ static void decode_sys_interrupts(DisasContext *ctx)
         ctx->base.is_jmp = DISAS_NORETURN;
         break;
     case OPC2_32_SYS_RFM:
-        if ((ctx->hflags & TRICORE_HFLAG_KUU) == TRICORE_HFLAG_SM) {
-            tmp = tcg_temp_new(tcg_ctx);
-            l1 = gen_new_label(tcg_ctx);
+        CHECK_PRIVILEGE(in_supervisor_mode(ctx));
+        tmp = tcg_temp_new(tcg_ctx);
+        l1 = gen_new_label(tcg_ctx);
 
-            tcg_gen_ld32u_tl(tcg_ctx, tmp, tcg_ctx->cpu_env, offsetof(CPUTriCoreState, DBGSR));
-            tcg_gen_andi_tl(tcg_ctx, tmp, tmp, MASK_DBGSR_DE);
-            tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_NE, tmp, 1, l1);
-            gen_helper_rfm(tcg_ctx, tcg_ctx->cpu_env);
-            tcg_gen_exit_tb(tcg_ctx, NULL, 0);
-            /* Without debugging it is a NOP: the block goes on. */
-            gen_set_label(tcg_ctx, l1);
-            tcg_temp_free(tcg_ctx, tmp);
-        } else {
-            /* generate privilege trap */
-        }
+        tcg_gen_ld32u_tl(tcg_ctx, tmp, tcg_ctx->cpu_env,
+                         offsetof(CPUTriCoreState, DBGSR));
+        tcg_gen_andi_tl(tcg_ctx, tmp, tmp, MASK_DBGSR_DE);
+        tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_NE, tmp, 1, l1);
+        gen_helper_rfm(tcg_ctx, tcg_ctx->cpu_env);
+        tcg_gen_exit_tb(tcg_ctx, NULL, 0);
+        /* Without debugging it is a NOP: the block goes on. */
+        gen_set_label(tcg_ctx, l1);
+        tcg_temp_free(tcg_ctx, tmp);
         break;
     case OPC2_32_SYS_RSLCX:
         gen_helper_rslcx(tcg_ctx, tcg_ctx->cpu_env);
@@ -9347,15 +9380,11 @@ static void decode_sys_interrupts(DisasContext *ctx)
         gen_helper_1arg(tcg_ctx, svlcx, ctx->pc_succ_insn);
         break;
     case OPC2_32_SYS_RESTORE:
-        if (has_feature(ctx, TRICORE_FEATURE_16)) {
-            if ((ctx->hflags & TRICORE_HFLAG_KUU) == TRICORE_HFLAG_SM ||
-                (ctx->hflags & TRICORE_HFLAG_KUU) == TRICORE_HFLAG_UM1) {
-                tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR, tcg_ctx->cpu_gpr_d[r1],
-                                   has_feature(ctx, TRICORE_FEATURE_161) ? 15 : 8, 1);
-            } /* else raise privilege trap */
-        } else {
-            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
-        }
+        CHECK_FEATURE(TRICORE_FEATURE_16);
+        CHECK_PRIVILEGE(may_switch_interrupts(ctx));
+        tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_ICR, tcg_ctx->cpu_ICR,
+                           tcg_ctx->cpu_gpr_d[r1],
+                           has_feature(ctx, TRICORE_FEATURE_161) ? 15 : 8, 1);
         break;
     case OPC2_32_SYS_TRAPSV:
         gen_trap_if_set(ctx, tcg_ctx->cpu_PSW_SV, TRAPC_ASSERT, TIN5_SOVF);
