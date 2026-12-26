@@ -32,7 +32,7 @@
    exceptions; FETOXM1.
    Modified by NeverD contributors, 2026-12-25: an instruction changes
    registers and flags behind its last access; a TRAP that a hook takes goes
-   on behind the instruction. */
+   on behind the instruction; a block goes on to another page by a look-up. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -1615,10 +1615,11 @@ static void gen_exit_tb(DisasContext *s)
         }                                                               \
     } while (0)
 
+/* Another page can be another one by the next time, also the one that begins
+ * behind this block. */
 static inline bool use_goto_tb(DisasContext *s, uint32_t dest)
 {
-    return (s->base.pc_first & TARGET_PAGE_MASK) == (dest & TARGET_PAGE_MASK)
-        || (s->base.pc_next & TARGET_PAGE_MASK) == (dest & TARGET_PAGE_MASK);
+    return (s->base.pc_first & TARGET_PAGE_MASK) == (dest & TARGET_PAGE_MASK);
 }
 
 /* Generate a jump to an immediate address.  */
@@ -1633,7 +1634,7 @@ static void gen_jmp_tb(DisasContext *s, int n, uint32_t dest)
         tcg_gen_exit_tb(tcg_ctx, s->base.tb, n);
     } else {
         gen_jmp_im(s, dest);
-        tcg_gen_exit_tb(tcg_ctx, NULL, 0);
+        tcg_gen_lookup_and_goto_ptr(tcg_ctx);
     }
     s->base.is_jmp = DISAS_NORETURN;
 }
