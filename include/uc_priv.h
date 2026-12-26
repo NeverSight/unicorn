@@ -655,6 +655,13 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
      UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |                   \
      UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))
 
+/* The hooks that are told of the address at which a run ends: that it is
+ * looked up, fetched and translated, and of the edge that leads there. With
+ * any others it is not fetched, as without hooks. */
+#define UC_END_OBSERVERS                                                       \
+    (UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |                   \
+     UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))
+
 /* The hooks that are called for an access, in the middle of a block. */
 #define UC_MEMORY_HOOKS                                                        \
     (UC_HOOK_BIT(MEM_READ) | UC_HOOK_BIT(MEM_WRITE) |                          \

@@ -291,6 +291,10 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
         }
     }
     if (tb == NULL) {
+        if (uc_run_ends(uc, pc)) {
+            cpu->exception_index = EXCP_HLT;
+            cpu_loop_exit(cpu);
+        }
         mmap_lock();
         tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask, false);
         mmap_unlock();
@@ -777,12 +781,12 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
 
 #ifdef TARGET_I386
             /* Test the live exit before fetching a successor, including
-             * a traced block that ended without an embedded halt. */
+             * a traced block that ended without an embedded halt. A run
+             * with several exits looks for them only where there is no
+             * block, which would ask at its start. */
             if (!uc->use_exits) {
                 CPUX86State *env = cpu->env_ptr;
-                target_ulong pc = env->segs[R_CS].base + env->eip;
-                if (unlikely(uc_addr_is_exit(uc, pc)) &&
-                    (!uc->active_hook_entries || uc_x86_trace_eligible(uc))) {
+                if (uc_run_ends(uc, env->segs[R_CS].base + env->eip)) {
                     cpu->exception_index = EXCP_HLT;
                     break;
                 }

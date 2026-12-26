@@ -1,6 +1,7 @@
 /*
  * Copyright (C) 2017, Emilio G. Cota <cota@braap.org>
  * Modified by NeverD contributors, 2026-12-19: counted x86 execution.
+ * Modified by NeverD contributors, 2026-12-26: no block where a run ends.
  *
  * License: GNU GPL, version 2 or later.
  *   See the COPYING file in the top-level directory.
@@ -27,7 +28,17 @@ static inline uint32_t uc_count_cflags(const struct uc_struct *uc)
     return uc->count_hook ? CF_UC_COUNT_HOOK : CF_UC_COUNT;
 }
 
-/* Might cause an exception, so have a longjmp destination ready */
+/* Whether the run ends at PC with nothing there looked up. Neither memory nor
+ * the page tables need to have the address, since the guest does nothing
+ * there. */
+static inline bool uc_run_ends(struct uc_struct *uc, target_ulong pc)
+{
+    return unlikely(uc_addr_is_exit(uc, pc)) &&
+           !(uc->hook_mask & UC_END_OBSERVERS);
+}
+
+/* Might cause an exception, so have a longjmp destination ready. There is no
+ * block where the run ends: the dispatch ends it when it gets there. */
 static inline TranslationBlock *
 tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
                      uint32_t *flags, uint32_t cf_mask)
@@ -50,6 +61,9 @@ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
                tb->trace_vcpu_dstate == *cpu->trace_dstate &&
                (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cf_mask)) {
         return tb;
+    }
+    if (uc_run_ends(cpu->uc, *pc)) {
+        return NULL;
     }
     tb = tb_htable_lookup(cpu, *pc, *cs_base, *flags, cf_mask);
     if (tb == NULL) {
