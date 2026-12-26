@@ -32,7 +32,8 @@
    instruction.
    Modified by NeverD contributors, 2026-12-26: a twin load changes its
    registers behind both accesses; a branch in the delay slot of a
-   conditional branch. */
+   conditional branch; the flags of addxcc and subxcc behind an instruction
+   that clears the carry. */
 
 #include "qemu/osdep.h"
 
@@ -468,6 +469,8 @@ static void gen_op_addx_int(DisasContext *dc, TCGv dst, TCGv src1,
         /* Carry is known to be zero.  Fall back to plain ADD.  */
         if (update_cc) {
             gen_op_add_cc(tcg_ctx, dst, src1, src2);
+            tcg_gen_movi_i32(tcg_ctx, tcg_ctx->cpu_cc_op, CC_OP_ADD);
+            dc->cc_op = CC_OP_ADD;
         } else {
             tcg_gen_add_tl(tcg_ctx, dst, src1, src2);
         }
@@ -548,6 +551,8 @@ static void gen_op_subx_int(DisasContext *dc, TCGv dst, TCGv src1,
         /* Carry is known to be zero.  Fall back to plain SUB.  */
         if (update_cc) {
             gen_op_sub_cc(tcg_ctx, dst, src1, src2);
+            tcg_gen_movi_i32(tcg_ctx, tcg_ctx->cpu_cc_op, CC_OP_SUB);
+            dc->cc_op = CC_OP_SUB;
         } else {
             tcg_gen_sub_tl(tcg_ctx, dst, src1, src2);
         }
