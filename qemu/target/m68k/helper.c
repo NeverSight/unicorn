@@ -17,7 +17,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-25: uc_lazy_flags_value. */
+/* Modified by NeverD contributors, 2026-12-25: uc_lazy_flags_value, and the
+   stack pointer in use under its own name. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -91,13 +92,13 @@ void HELPER(m68k_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
         env->mmu.urp = val;
         return;
     case M68K_CR_USP:
-        env->sp[M68K_USP] = val;
+        *m68k_stack_pointer(env, M68K_USP) = val;
         return;
     case M68K_CR_MSP:
-        env->sp[M68K_SSP] = val;
+        *m68k_stack_pointer(env, M68K_SSP) = val;
         return;
     case M68K_CR_ISP:
-        env->sp[M68K_ISP] = val;
+        *m68k_stack_pointer(env, M68K_ISP) = val;
         return;
     /* MC68040/MC68LC040 */
     case M68K_CR_ITT0:
@@ -139,11 +140,11 @@ uint32_t HELPER(m68k_movec_from)(CPUM68KState *env, uint32_t reg)
     case M68K_CR_SRP:
         return env->mmu.srp;
     case M68K_CR_USP:
-        return env->sp[M68K_USP];
+        return *m68k_stack_pointer(env, M68K_USP);
     case M68K_CR_MSP:
-        return env->sp[M68K_SSP];
+        return *m68k_stack_pointer(env, M68K_SSP);
     case M68K_CR_ISP:
-        return env->sp[M68K_ISP];
+        return *m68k_stack_pointer(env, M68K_ISP);
     /* MC68040/MC68LC040 */
     case M68K_CR_URP:
         return env->mmu.urp;

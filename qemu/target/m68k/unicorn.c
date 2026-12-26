@@ -4,6 +4,8 @@
 /* Modified by NeverD contributors, 2026-12-23: the FPU registers, FPSR
    with the accrued exceptions, CACR on ColdFire; no SR, CACR or FPCR writes
    to a context. */
+/* Modified by NeverD contributors, 2026-12-25: the stack pointer in use under
+   its own name. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -110,15 +112,15 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             break;
         case UC_M68K_REG_CR_USP:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->sp[M68K_USP];
+            *(uint32_t *)value = *m68k_stack_pointer(env, M68K_USP);
             break;
         case UC_M68K_REG_CR_MSP:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->sp[M68K_SSP];
+            *(uint32_t *)value = *m68k_stack_pointer(env, M68K_SSP);
             break;
         case UC_M68K_REG_CR_ISP:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->sp[M68K_ISP];
+            *(uint32_t *)value = *m68k_stack_pointer(env, M68K_ISP);
             break;
         case UC_M68K_REG_CR_URP:
             CHECK_REG_TYPE(uint32_t);
@@ -238,15 +240,15 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_M68K_REG_CR_USP:
             CHECK_REG_TYPE(uint32_t);
-            env->sp[M68K_USP] = *(uint32_t *)value;
+            *m68k_stack_pointer(env, M68K_USP) = *(uint32_t *)value;
             break;
         case UC_M68K_REG_CR_MSP:
             CHECK_REG_TYPE(uint32_t);
-            env->sp[M68K_SSP] = *(uint32_t *)value;
+            *m68k_stack_pointer(env, M68K_SSP) = *(uint32_t *)value;
             break;
         case UC_M68K_REG_CR_ISP:
             CHECK_REG_TYPE(uint32_t);
-            env->sp[M68K_ISP] = *(uint32_t *)value;
+            *m68k_stack_pointer(env, M68K_ISP) = *(uint32_t *)value;
             break;
         case UC_M68K_REG_CR_URP:
             CHECK_REG_TYPE(uint32_t);

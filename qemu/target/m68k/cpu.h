@@ -21,6 +21,7 @@
 /* Modified by NeverD contributors, 2026-12-23: the MOVE from SR privilege,
    TRAPcc and 68010 and 68020 instruction set features; FPIAR; FPSR with
    the accrued exceptions. */
+/* Modified by NeverD contributors, 2026-12-25: m68k_stack_pointer. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -242,6 +243,12 @@ typedef enum {
 #define M68K_SSP    0
 #define M68K_USP    1
 #define M68K_ISP    2
+
+/* The stack pointer that SR selects is in A7, and env->sp has the others. */
+static inline uint32_t *m68k_stack_pointer(CPUM68KState *env, int which)
+{
+    return which == env->current_sp ? &env->aregs[7] : &env->sp[which];
+}
 
 /* bits for 68040 special status word */
 #define M68K_CP_040  0x8000
