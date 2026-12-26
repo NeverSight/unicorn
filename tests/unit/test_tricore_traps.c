@@ -230,8 +230,80 @@ static void test_tricore_trap_mode(void)
     }
 }
 
+/* The PSW that a call saves has the call depth count from before the call and
+ * always PSW.CDE. The return gives back all of it but the rounding mode, which
+ * only TriCore 1.3 takes from there. */
+static void test_tricore_call_psw(void)
+{
+#define CDE (1u << 7)
+    static const struct {
+        const char *name;
+        int model;
+        uint32_t rm, count, saved, called, returned_rm;
+    } rows[] = {
+        {"counted", UC_CPU_TRICORE_TC27X, 0, CDE | 5, CDE | 5, CDE | 6, 3},
+        {"not counted", UC_CPU_TRICORE_TC27X, 0, 5, CDE | 5, CDE | 5, 3},
+        {"mode 1", UC_CPU_TRICORE_TC27X, 1, CDE | 5, CDE | 5, CDE | 6, 3},
+        {"mode 1, 1.3.1", UC_CPU_TRICORE_TC1797, 1, 5, CDE | 5, CDE | 5, 3},
+        {"mode 1, 1.3", UC_CPU_TRICORE_TC1796, 1, 5, CDE | 5, CDE | 5, 1}};
+#undef CDE
+    const uint32_t call = 0x0010006d, ret = 0x0180000d, callee = PC0 + 0x20;
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const char *name = rows[i].name;
+        const uint32_t before = rows[i].rm << 24 | 0xb00;
+        const uint32_t in_callee = 3u << 24 | 0xb00 | rows[i].called;
+        const RegValue psw = {UC_TRICORE_REG_PSW, before | rows[i].count};
+        uc_engine *uc =
+            prepare_model(rows[i].model, &call, sizeof(call), &psw, 1);
+        uint32_t saved;
+
+        OK(uc_mem_write(uc, callee, &ret, sizeof(ret)));
+        OK(uc_emu_start(uc, PC0, 0, 0, 1));
+        CHECK_REGS(uc, name, {UC_TRICORE_REG_PC, callee},
+                   {UC_TRICORE_REG_PSW, before | rows[i].called});
+        OK(uc_mem_read(uc, CSA + 4, &saved, sizeof(saved)));
+        TEST_CHECK(saved == (before | rows[i].saved));
+        TEST_MSG("%s: the saved PSW is %08x", name, saved);
+
+        /* The function sets another rounding mode. */
+        OK(uc_reg_write(uc, UC_TRICORE_REG_PSW, &in_callee));
+        OK(uc_emu_start(uc, callee, 0, 0, 1));
+        CHECK_REGS(uc, name, {UC_TRICORE_REG_PC, PC0 + 4},
+                   {UC_TRICORE_REG_PSW,
+                    rows[i].returned_rm << 24 | 0xb00 | rows[i].saved});
+        OK(uc_close(uc));
+    }
+}
+
+/* ret traps if PCXI names a lower context (class 3, TIN 6). The handler finds
+ * the call depth count of the instruction in the saved PSW, whether calls are
+ * counted (PSW.CDE) or not. */
+static void test_tricore_ret_context_type(void)
+{
+    const uint32_t ret = 0x0180000d;
+
+    for (uint32_t cde = 0; cde < 2; cde++) {
+        const uint32_t psw = 0xb00 | cde << 7 | 5;
+        const RegValue regs[] = {{UC_TRICORE_REG_PSW, psw},
+                                 {UC_TRICORE_REG_PCXI, csa_link(CSA + 64 * 7)}};
+        uc_engine *uc = prepare(&ret, sizeof(ret), regs, 2);
+        uint32_t saved;
+
+        OK(uc_emu_start(uc, PC0, HANDLER(3), 0, 1));
+        CHECK_REGS(uc, "ret", {UC_TRICORE_REG_PC, HANDLER(3)},
+                   {UC_TRICORE_REG_D15, 6}, {UC_TRICORE_REG_A11, PC0});
+        OK(uc_mem_read(uc, CSA + 4, &saved, sizeof(saved)));
+        TEST_CHECK(saved == psw);
+        TEST_MSG("CDE %u: the saved PSW is %08x, not %08x", cde, saved, psw);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_context_depletion", test_tricore_context_depletion},
              {"test_tricore_context_list_end", test_tricore_context_list_end},
              {"test_tricore_trap_mode", test_tricore_trap_mode},
+             {"test_tricore_call_psw", test_tricore_call_psw},
+             {"test_tricore_ret_context_type", test_tricore_ret_context_type},
              {NULL, NULL}};

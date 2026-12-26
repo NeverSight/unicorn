@@ -2555,8 +2555,11 @@ void helper_call(CPUTriCoreState *env, uint32_t next_pc, uint32_t target)
     if ((psw & MASK_PSW_CDE) && cdc_increment(&psw)) {
         raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CDO, GETPC());
     }
+    /* PSW.CDE = 1. It is set in the saved PSW as well (volume 1, 12.6), which
+     * keeps the call depth count from before the call: that is the one RET
+     * gives back (volume 1, 4.3). */
+    r.psw |= MASK_PSW_CDE;
     last = save_context(env, &r, true);
-    /* PSW.CDE = 1;*/
     r.psw = psw | MASK_PSW_CDE;
     /* A[11] = next_pc[31: 0]; */
     r.a11 = next_pc;
@@ -2587,9 +2590,7 @@ void helper_ret(CPUTriCoreState *env)
     }
     /* if (PCXI.UL == 0) then trap(CTYP); */
     if (pcxi_get_ul(env) == 0) {
-        /* CTYP trap */
-        cdc_increment(&psw); /* restore to the start of helper */
-        psw_write(env, psw);
+        /* CTYP trap, with the call depth count from the start of helper */
         raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
     }
     /* PC = {A11 [31: 1], 1’b0}; */
@@ -2608,14 +2609,15 @@ void helper_ret(CPUTriCoreState *env)
     /* PCXI = new_PCXI; */
     env->PCXI = new_PCXI;
 
-    if (tricore_feature(env, TRICORE_FEATURE_13)) {
+    if (tricore_feature(env, TRICORE_FEATURE_131)) {
+        /* PSW = {new_PSW[31:26], PSW[25:24], new_PSW[23:0]}; */
+        psw_write(env, deposit32(new_PSW, 24, 2, extract32(psw, 24, 2)));
+    } else { /* TriCore 1.3 */
         /* PSW = new_PSW */
         psw_write(env, new_PSW);
-    } else {
-        /* PSW = {new_PSW[31:26], PSW[25:24], new_PSW[23:0]}; */
-        psw_write(env, (new_PSW & ~(0x3000000)) + (psw & (0x3000000)));
     }
 }
+
 
 void helper_bisr(CPUTriCoreState *env, uint32_t const9, uint32_t next_pc)
 {
