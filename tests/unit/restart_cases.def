@@ -275,6 +275,10 @@ RESTART(m68k, "lsr.w (a0)", "\xe2\xd0")
 RESTART(m68k, "roxl.w (a0)", "\xe5\xd0")
 RESTART(m68k, "rol.w (a0)", "\xe7\xd0")
 RESTART(m68k, "bfins d0,(a0){7:32}", "\xef\xd0\x01\xc0")
+RESTART(m68k, "cas2.l d4:d5,d0:d2,(a0):(a1)",
+        "\x0e\xfc\x80\x04\x90\x85")
+RESTART(m68k, "cas2.w d6:d7,d0:d2,(a0):(a1)",
+        "\x0c\xfc\x80\x06\x90\x87")
 RESTART(tricore, "swap.w [+a2]4, d4", "\x49\x24\x04\x04")
 RESTART(tricore, "swap.w [a2+]4, d4", "\x49\x24\x04\x00")
 RESTART(tricore, "swap.w [a2]4, d4", "\x49\x24\x04\x08")

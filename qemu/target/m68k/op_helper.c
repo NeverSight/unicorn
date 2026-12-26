@@ -17,8 +17,8 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Modified by NeverD contributors, 2026-12-23: CMP2, and the PC after a CHK2
-   trap. */
+/* Modified by NeverD contributors, 2026-12-25: CMP2, and the PC after a CHK2
+   trap; CAS2 checks its second store before the first. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -597,6 +597,21 @@ void HELPER(divsll)(CPUM68KState *env, int numr, int regr, int32_t den)
 }
 
 /* We're executing in a serial context -- no need to be atomic.  */
+/* CAS2 stores two operands. A fault at the second store has the instruction
+ * start over, and must find the first operand as it was: it is checked before
+ * either is stored. */
+static void cas2_check_store(CPUM68KState *env, uint32_t addr, int size,
+                             uintptr_t ra)
+{
+    const int mmu_idx = cpu_mmu_index(env, false);
+    const int size1 = MIN(size, (int)-(addr | TARGET_PAGE_MASK));
+
+    probe_write(env, addr, size1, mmu_idx, ra);
+    if (size1 < size) {
+        probe_write(env, addr + size1, size - size1, mmu_idx, ra);
+    }
+}
+
 void HELPER(cas2w)(CPUM68KState *env, uint32_t regs, uint32_t a1, uint32_t a2)
 {
     uint32_t Dc1 = extract32(regs, 9, 3);
@@ -613,6 +628,7 @@ void HELPER(cas2w)(CPUM68KState *env, uint32_t regs, uint32_t a1, uint32_t a2)
     l1 = cpu_lduw_data_ra(env, a1, ra);
     l2 = cpu_lduw_data_ra(env, a2, ra);
     if (l1 == c1 && l2 == c2) {
+        cas2_check_store(env, a2, 2, ra);
         cpu_stw_data_ra(env, a1, u1, ra);
         cpu_stw_data_ra(env, a2, u2, ra);
     }
@@ -676,6 +692,7 @@ static void do_cas2l(CPUM68KState *env, uint32_t regs, uint32_t a1, uint32_t a2,
         l1 = cpu_ldl_data_ra(env, a1, ra);
         l2 = cpu_ldl_data_ra(env, a2, ra);
         if (l1 == c1 && l2 == c2) {
+            cas2_check_store(env, a2, 4, ra);
             cpu_stl_data_ra(env, a1, u1, ra);
             cpu_stl_data_ra(env, a2, u2, ra);
         }
