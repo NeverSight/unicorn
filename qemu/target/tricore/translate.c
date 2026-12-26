@@ -191,13 +191,15 @@ static void gen_raise_trap(DisasContext *ctx, int class, int tin);
     }                                                 \
 } while (0)
 
-/* An instruction that a later core has is an illegal opcode for this one. */
-#define CHECK_FEATURE(feature) do {                    \
-    if (!has_feature(ctx, feature)) {                  \
+/* A word that no instruction has is an illegal opcode, whatever its operands
+ * are, and so is an instruction that came with a later core. */
+#define CHECK_OPCODE(defined) do {                     \
+    if (!(defined)) {                                  \
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC); \
         return;                                        \
     }                                                  \
 } while (0)
+#define CHECK_FEATURE(feature) CHECK_OPCODE(has_feature(ctx, feature))
 
 /* Functions for load/save to/from memory */
 
@@ -4591,9 +4593,11 @@ static void decode_16Bit_opc(DisasContext *ctx)
         break;
     case OPC1_16_SR_JI:
         r1 = MASK_OP_SR_S1D(ctx->opcode);
+        CHECK_OPCODE(MASK_OP_SR_OP2(ctx->opcode) == 0);
         gen_compute_branch(ctx, op1, r1, 0, 0, 0);
         break;
     case OPC1_16_SR_NOT:
+        CHECK_OPCODE(MASK_OP_SR_OP2(ctx->opcode) == 0);
         r1 = MASK_OP_SR_S1D(ctx->opcode);
         tcg_gen_not_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r1]);
         break;
@@ -4895,6 +4899,7 @@ static void decode_bit_insert(DisasContext *ctx)
     int pos1, pos2;
     TCGv temp;
     op2 = MASK_OP_BIT_OP2(ctx->opcode);
+    CHECK_OPCODE(op2 == OPC2_32_BIT_INS_T || op2 == OPC2_32_BIT_INSN_T);
     r1 = MASK_OP_BIT_S1(ctx->opcode);
     r2 = MASK_OP_BIT_S2(ctx->opcode);
     r3 = MASK_OP_BIT_D(ctx->opcode);
@@ -5464,23 +5469,36 @@ static void gen_circ_update(DisasContext *ctx, int r2, int32_t off10)
     tcg_temp_free(tcg_ctx, off);
 }
 
-/* The access sizes of the circular addressing modes, 0 for bit-reverse
- * addressing. A cache operation reads no data. */
-static int circ_size_st(uint32_t op2)
+/* This bit of the opcode tells circular from bit-reverse addressing. */
+#define BO_CIRCULAR 0x10
+
+/* The access sizes of the instructions with these addressing modes, 0 for an
+ * opcode that no instruction has. A cache operation reads no data. */
+static int access_size_st(uint32_t op2)
 {
     switch (op2) {
+    case OPC2_32_BO_CACHEA_WI_BR:
     case OPC2_32_BO_CACHEA_WI_CIRC:
+    case OPC2_32_BO_CACHEA_W_BR:
     case OPC2_32_BO_CACHEA_W_CIRC:
+    case OPC2_32_BO_CACHEA_I_BR:
     case OPC2_32_BO_CACHEA_I_CIRC:
+    case OPC2_32_BO_ST_B_BR:
     case OPC2_32_BO_ST_B_CIRC:
         return 1;
+    case OPC2_32_BO_ST_H_BR:
     case OPC2_32_BO_ST_H_CIRC:
+    case OPC2_32_BO_ST_Q_BR:
     case OPC2_32_BO_ST_Q_CIRC:
         return 2;
+    case OPC2_32_BO_ST_A_BR:
     case OPC2_32_BO_ST_A_CIRC:
+    case OPC2_32_BO_ST_W_BR:
     case OPC2_32_BO_ST_W_CIRC:
         return 4;
+    case OPC2_32_BO_ST_D_BR:
     case OPC2_32_BO_ST_D_CIRC:
+    case OPC2_32_BO_ST_DA_BR:
     case OPC2_32_BO_ST_DA_CIRC:
         return 8;
     default:
@@ -5488,20 +5506,29 @@ static int circ_size_st(uint32_t op2)
     }
 }
 
-static int circ_size_ld(uint32_t op2)
+static int access_size_ld(uint32_t op2)
 {
     switch (op2) {
+    case OPC2_32_BO_LD_B_BR:
     case OPC2_32_BO_LD_B_CIRC:
+    case OPC2_32_BO_LD_BU_BR:
     case OPC2_32_BO_LD_BU_CIRC:
         return 1;
+    case OPC2_32_BO_LD_H_BR:
     case OPC2_32_BO_LD_H_CIRC:
+    case OPC2_32_BO_LD_HU_BR:
     case OPC2_32_BO_LD_HU_CIRC:
+    case OPC2_32_BO_LD_Q_BR:
     case OPC2_32_BO_LD_Q_CIRC:
         return 2;
+    case OPC2_32_BO_LD_A_BR:
     case OPC2_32_BO_LD_A_CIRC:
+    case OPC2_32_BO_LD_W_BR:
     case OPC2_32_BO_LD_W_CIRC:
         return 4;
+    case OPC2_32_BO_LD_D_BR:
     case OPC2_32_BO_LD_D_CIRC:
+    case OPC2_32_BO_LD_DA_BR:
     case OPC2_32_BO_LD_DA_CIRC:
         return 8;
     default:
@@ -5509,12 +5536,16 @@ static int circ_size_ld(uint32_t op2)
     }
 }
 
-static int circ_size_ldmst(uint32_t op2)
+static int access_size_ldmst(uint32_t op2)
 {
     switch (op2) {
+    case OPC2_32_BO_LDMST_BR:
     case OPC2_32_BO_LDMST_CIRC:
+    case OPC2_32_BO_SWAP_W_BR:
     case OPC2_32_BO_SWAP_W_CIRC:
+    case OPC2_32_BO_CMPSWAP_W_BR:
     case OPC2_32_BO_CMPSWAP_W_CIRC:
+    case OPC2_32_BO_SWAPMSK_W_BR:
     case OPC2_32_BO_SWAPMSK_W_CIRC:
         return 4;
     default:
@@ -5530,7 +5561,7 @@ static void decode_bo_addrmode_bitreverse_circular(DisasContext *ctx)
     uint32_t off10;
     int32_t r1, r2;
     TCGv temp, temp2;
-    int circ_size;
+    int size;
 
     r1 = MASK_OP_BO_S1D(ctx->opcode);
     r2  = MASK_OP_BO_S2(ctx->opcode);
@@ -5539,13 +5570,14 @@ static void decode_bo_addrmode_bitreverse_circular(DisasContext *ctx)
 
     temp = tcg_temp_new(tcg_ctx);
     temp2 = tcg_temp_new(tcg_ctx);
+    size = access_size_st(op2);
+    CHECK_OPCODE(size);
     CHECK_REG_PAIR(r2);
-    circ_size = circ_size_st(op2);
-    if (circ_size == 8) {
+    if (size == 8) {
         CHECK_REG_PAIR(r1);
     }
-    if (circ_size) {
-        gen_circ_check(ctx, r2, circ_size);
+    if (op2 & BO_CIRCULAR) {
+        gen_circ_check(ctx, r2, size);
     }
     tcg_gen_ext16u_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2+1]);
     tcg_gen_add_tl(tcg_ctx, temp2, tcg_ctx->cpu_gpr_a[r2], temp);
@@ -5578,7 +5610,6 @@ static void decode_bo_addrmode_bitreverse_circular(DisasContext *ctx)
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_ST_D_BR:
-        CHECK_REG_PAIR(r1);
         gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1 + 1], tcg_ctx->cpu_gpr_d[r1],
                         temp2, MO_ALIGN_2);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
@@ -5588,7 +5619,6 @@ static void decode_bo_addrmode_bitreverse_circular(DisasContext *ctx)
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_ST_DA_BR:
-        CHECK_REG_PAIR(r1);
         gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1 + 1], tcg_ctx->cpu_gpr_a[r1],
                         temp2, MO_ALIGN_4);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
@@ -5777,7 +5807,7 @@ static void decode_bo_addrmode_ld_bitreverse_circular(DisasContext *ctx)
     int r1, r2;
 
     TCGv temp, temp2;
-    int circ_size;
+    int size;
 
     r1 = MASK_OP_BO_S1D(ctx->opcode);
     r2 = MASK_OP_BO_S2(ctx->opcode);
@@ -5786,13 +5816,14 @@ static void decode_bo_addrmode_ld_bitreverse_circular(DisasContext *ctx)
 
     temp = tcg_temp_new(tcg_ctx);
     temp2 = tcg_temp_new(tcg_ctx);
+    size = access_size_ld(op2);
+    CHECK_OPCODE(size);
     CHECK_REG_PAIR(r2);
-    circ_size = circ_size_ld(op2);
-    if (circ_size == 8) {
+    if (size == 8) {
         CHECK_REG_PAIR(r1);
     }
-    if (circ_size) {
-        gen_circ_check(ctx, r2, circ_size);
+    if (op2 & BO_CIRCULAR) {
+        gen_circ_check(ctx, r2, size);
     }
     tcg_gen_ext16u_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2+1]);
     tcg_gen_add_tl(tcg_ctx, temp2, tcg_ctx->cpu_gpr_a[r2], temp);
@@ -5824,7 +5855,6 @@ static void decode_bo_addrmode_ld_bitreverse_circular(DisasContext *ctx)
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_LD_D_BR:
-        CHECK_REG_PAIR(r1);
         gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1 + 1], tcg_ctx->cpu_gpr_d[r1],
                         temp2, MO_ALIGN_2);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
@@ -5834,7 +5864,6 @@ static void decode_bo_addrmode_ld_bitreverse_circular(DisasContext *ctx)
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_LD_DA_BR:
-        CHECK_REG_PAIR(r1);
         gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1 + 1], tcg_ctx->cpu_gpr_a[r1],
                         temp2, MO_ALIGN_4);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
@@ -6007,7 +6036,7 @@ static void decode_bo_addrmode_ldmst_bitreverse_circular(DisasContext *ctx)
     int r1, r2;
 
     TCGv temp, temp2;
-    int circ_size;
+    int size;
 
     r1 = MASK_OP_BO_S1D(ctx->opcode);
     r2 = MASK_OP_BO_S2(ctx->opcode);
@@ -6020,13 +6049,14 @@ static void decode_bo_addrmode_ldmst_bitreverse_circular(DisasContext *ctx)
         op2 == OPC2_32_BO_SWAPMSK_W_BR || op2 == OPC2_32_BO_SWAPMSK_W_CIRC) {
         CHECK_FEATURE(TRICORE_FEATURE_161);
     }
+    size = access_size_ldmst(op2);
+    CHECK_OPCODE(size);
     CHECK_REG_PAIR(r2);
     if (op2 != OPC2_32_BO_SWAP_W_BR && op2 != OPC2_32_BO_SWAP_W_CIRC) {
         CHECK_REG_PAIR(r1);
     }
-    circ_size = circ_size_ldmst(op2);
-    if (circ_size) {
-        gen_circ_check(ctx, r2, circ_size);
+    if (op2 & BO_CIRCULAR) {
+        gen_circ_check(ctx, r2, size);
     }
     tcg_gen_ext16u_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2+1]);
     tcg_gen_add_tl(tcg_ctx, temp2, tcg_ctx->cpu_gpr_a[r2], temp);
@@ -7340,6 +7370,33 @@ static void decode_rr_idirect(DisasContext *ctx)
     ctx->base.is_jmp = DISAS_NORETURN;
 }
 
+/* Bits 17:16 are a part of the opcode: 1 for the instructions of the FPU, DIV
+ * and DIV.U, else 0. */
+static bool rr_divide_is_defined(uint32_t op2, uint32_t n)
+{
+    switch (op2) {
+    case OPC2_32_RR_CMP_F:
+    case OPC2_32_RR_MUL_F:
+    case OPC2_32_RR_DIV_F:
+    case OPC2_32_RR_UPDFL:
+    case OPC2_32_RR_FTOI:
+    case OPC2_32_RR_FTOQ31:
+    case OPC2_32_RR_FTOU:
+    case OPC2_32_RR_FTOIZ:
+    case OPC2_32_RR_ITOF:
+    case OPC2_32_RR_Q31TOF:
+    case OPC2_32_RR_UTOF:
+    case OPC2_32_RR_FTOUZ:
+    case OPC2_32_RR_FTOQ31Z:
+    case OPC2_32_RR_QSEED_F:
+    case OPC2_32_RR_DIV:
+    case OPC2_32_RR_DIV_U:
+        return n == 1;
+    default:
+        return n == 0;
+    }
+}
+
 static void decode_rr_divide(DisasContext *ctx)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
@@ -7354,6 +7411,7 @@ static void decode_rr_divide(DisasContext *ctx)
     r2 = MASK_OP_RR_S2(ctx->opcode);
     r1 = MASK_OP_RR_S1(ctx->opcode);
 
+    CHECK_OPCODE(rr_divide_is_defined(op2, MASK_OP_RR_N(ctx->opcode)));
     switch (op2) {
     case OPC2_32_RR_BMERGE:
         gen_helper_bmerge(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r2]);
@@ -7909,6 +7967,11 @@ static void decode_rrr_divide(DisasContext *ctx)
     r3 = MASK_OP_RRR_S3(ctx->opcode);
     r4 = MASK_OP_RRR_D(ctx->opcode);
 
+    /* Bits 17:16 are a part of the opcode: 1 for the instructions of the FPU,
+     * else 0. */
+    CHECK_OPCODE(MASK_OP_RRR_N(ctx->opcode) ==
+                 (op2 == OPC2_32_RRR_ADD_F || op2 == OPC2_32_RRR_SUB_F ||
+                  op2 == OPC2_32_RRR_MADD_F || op2 == OPC2_32_RRR_MSUB_F));
     switch (op2) {
     case OPC2_32_RRR_DVADJ:
         CHECK_REG_PAIR(r3);
@@ -9344,6 +9407,7 @@ static void decode_32Bit_opc(DisasContext *ctx)
         decode_abs_storeb_h(ctx);
         break;
     case OPC1_32_ABS_STOREQ:
+        CHECK_OPCODE(MASK_OP_ABS_OP2(ctx->opcode) == 0);
         address = MASK_OP_ABS_OFF18(ctx->opcode);
         r1 = MASK_OP_ABS_S1D(ctx->opcode);
         temp = tcg_const_i32(tcg_ctx, EA_ABS_FORMAT(address));
@@ -9356,6 +9420,7 @@ static void decode_32Bit_opc(DisasContext *ctx)
         tcg_temp_free(tcg_ctx, temp);
         break;
     case OPC1_32_ABS_LD_Q:
+        CHECK_OPCODE(MASK_OP_ABS_OP2(ctx->opcode) == 0);
         address = MASK_OP_ABS_OFF18(ctx->opcode);
         r1 = MASK_OP_ABS_S1D(ctx->opcode);
         temp = tcg_const_i32(tcg_ctx, EA_ABS_FORMAT(address));
@@ -9366,12 +9431,14 @@ static void decode_32Bit_opc(DisasContext *ctx)
         tcg_temp_free(tcg_ctx, temp);
         break;
     case OPC1_32_ABS_LEA:
+        CHECK_OPCODE(MASK_OP_ABS_OP2(ctx->opcode) == 0);
         address = MASK_OP_ABS_OFF18(ctx->opcode);
         r1 = MASK_OP_ABS_S1D(ctx->opcode);
         tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], EA_ABS_FORMAT(address));
         break;
 /* ABSB-format */
     case OPC1_32_ABSB_ST_T:
+        CHECK_OPCODE(MASK_OP_ABSB_OP2(ctx->opcode) == 0);
         address = MASK_OP_ABS_OFF18(ctx->opcode);
         b = MASK_OP_ABSB_B(ctx->opcode);
         bpos = MASK_OP_ABSB_BPOS(ctx->opcode);
@@ -9502,6 +9569,7 @@ static void decode_32Bit_opc(DisasContext *ctx)
         break;
 /* RCRR Format */
     case OPC1_32_RCRR_INSERT:
+        CHECK_OPCODE(MASK_OP_RCRR_OP2(ctx->opcode) == 0);
         r1 = MASK_OP_RCRR_S1(ctx->opcode);
         r2 = MASK_OP_RCRR_S3(ctx->opcode);
         r3 = MASK_OP_RCRR_D(ctx->opcode);
@@ -9582,6 +9650,7 @@ static void decode_32Bit_opc(DisasContext *ctx)
         decode_rrpw_extract_insert(ctx);
         break;
     case OPC1_32_RRPW_DEXTR:
+        CHECK_OPCODE(MASK_OP_RRPW_OP2(ctx->opcode) == 0);
         r1 = MASK_OP_RRPW_S1(ctx->opcode);
         r2 = MASK_OP_RRPW_S2(ctx->opcode);
         r3 = MASK_OP_RRPW_D(ctx->opcode);
@@ -9637,6 +9706,7 @@ static void decode_32Bit_opc(DisasContext *ctx)
         decode_sys_interrupts(ctx);
         break;
     case OPC1_32_SYS_RSTV:
+        CHECK_OPCODE(MASK_OP_SYS_OP2(ctx->opcode) == 0);
         tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_PSW_V, 0);
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_PSW_SV, tcg_ctx->cpu_PSW_V);
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_PSW_AV, tcg_ctx->cpu_PSW_V);

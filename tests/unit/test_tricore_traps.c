@@ -617,6 +617,89 @@ static void test_tricore_core_versions(void)
     }
 }
 
+/* Each value of the second opcode, with the values that the manual defines. A
+ * word with another one is an illegal opcode (class 2, TIN 1), also with an odd
+ * register where the defined ones need a pair (rows 29, 69 and a9), which is
+ * the trap of less priority. */
+static void test_tricore_undefined_opcodes(void)
+{
+    static const struct {
+        uint32_t word;
+        int shift, bits, ndefined;
+        uint8_t defined[24];
+    } rows[] = {
+        {0x00003529,
+         22,
+         6,
+         18,
+         {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x10, 0x11,
+          0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18}},
+        {0x0000242f, 22, 6, 1, {0x00}},
+        {0x0000d445, 26, 2, 1, {0x00}},
+        {0x00000446, 12, 4, 1, {0x00}},
+        /* bits 17:16 are a third opcode of 4b and 6b */
+        {0x4000004b,
+         20,
+         8,
+         11,
+         {0x01, 0x02, 0x03, 0x08, 0x09, 0x0a, 0x1a, 0x2a, 0x3a, 0x4a, 0x5a}},
+        {0x4001004b,
+         20,
+         8,
+         16,
+         {0x00, 0x04, 0x05, 0x0c, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
+          0x17, 0x18, 0x19, 0x20, 0x21}},
+        {0x4002004b, 20, 8, 0, {0}},
+        {0x4003004b, 20, 8, 0, {0}},
+        {0x0000d465, 26, 2, 1, {0x00}},
+        {0x40002467, 21, 2, 2, {0x00, 0x01}},
+        {0x00003569,
+         22,
+         6,
+         8,
+         {0x00, 0x01, 0x02, 0x03, 0x10, 0x11, 0x12, 0x13}},
+        {0x4000006b,
+         20,
+         4,
+         8,
+         {0x00, 0x08, 0x09, 0x0a, 0x0b, 0x0d, 0x0e, 0x0f}},
+        {0x4001006b, 20, 4, 4, {0x02, 0x03, 0x06, 0x07}},
+        {0x4002006b, 20, 4, 0, {0}},
+        {0x4003006b, 20, 4, 0, {0}},
+        {0x40002477, 21, 2, 1, {0x00}},
+        {0x40002497, 21, 3, 1, {0x00}},
+        {0x000035a9, 22, 6, 20, {0x00, 0x02, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                 0x0c, 0x0d, 0x0e, 0x10, 0x12, 0x14, 0x15,
+                                 0x16, 0x17, 0x18, 0x1c, 0x1d, 0x1e}},
+        {0x0000d4c5, 26, 2, 1, {0x00}},
+        {0x0000d4d5, 26, 2, 1, {0x00}},
+        {0x000004dc, 12, 4, 1, {0x00}}};
+    const RegValue regs[] = {{UC_TRICORE_REG_D15, 0},
+                             {UC_TRICORE_REG_A2, DATA_AT},
+                             {UC_TRICORE_REG_A3, 0x100000},
+                             {UC_TRICORE_REG_A4, PC0 + 0x100}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        for (uint32_t op2 = 0; op2 < 1u << rows[i].bits; op2++) {
+            const uint32_t insn = rows[i].word | op2 << rows[i].shift;
+            uc_engine *uc = prepare(&insn, sizeof(insn), regs,
+                                    sizeof(regs) / sizeof(regs[0]));
+            bool defined = false;
+            bool illegal;
+
+            for (int d = 0; d < rows[i].ndefined; d++) {
+                defined |= rows[i].defined[d] == op2;
+            }
+            OK(uc_emu_start(uc, PC0, HANDLER(2), 0, 1));
+            illegal = reg(uc, UC_TRICORE_REG_PC) == HANDLER(2) &&
+                      reg(uc, UC_TRICORE_REG_D15) == 1;
+            TEST_CHECK(illegal == !defined);
+            TEST_MSG("%08x: %s", insn, illegal ? "illegal" : "legal");
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_context_depletion", test_tricore_context_depletion},
              {"test_tricore_context_list_end", test_tricore_context_list_end},
@@ -628,4 +711,5 @@ TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_odd_pair", test_tricore_odd_pair},
              {"test_tricore_alignment", test_tricore_alignment},
              {"test_tricore_core_versions", test_tricore_core_versions},
+             {"test_tricore_undefined_opcodes", test_tricore_undefined_opcodes},
              {NULL, NULL}};
