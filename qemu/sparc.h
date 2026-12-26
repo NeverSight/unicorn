@@ -599,9 +599,11 @@
 #define uc_ask uc_ask_sparc
 #define uc_publish_run uc_publish_run_sparc
 #define helper_check_entry helper_check_entry_sparc
+#define helper_check_slot_entry helper_check_slot_entry_sparc
 #define helper_check_reported helper_check_reported_sparc
 #define helper_check_stop helper_check_stop_sparc
 #define helper_check_slot helper_check_slot_sparc
+#define helper_uc_traceslot helper_uc_traceslot_sparc
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_sparc
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_sparc
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_sparc

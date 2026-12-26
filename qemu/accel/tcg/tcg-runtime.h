@@ -263,6 +263,8 @@ DEF_HELPER_FLAGS_4(gvec_leu64, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
 DEF_HELPER_FLAGS_5(gvec_bitsel, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
 
 DEF_HELPER_2(check_entry, void, env, tl)
+DEF_HELPER_2(check_slot_entry, void, env, tl)
 DEF_HELPER_2(check_reported, void, env, tl)
 DEF_HELPER_1(check_stop, void, env)
 DEF_HELPER_1(check_slot, void, env)
+DEF_HELPER_4(uc_traceslot, void, env, i32, i32, i64)

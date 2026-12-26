@@ -606,9 +606,11 @@ check_exit_request \
 uc_ask \
 uc_publish_run \
 helper_check_entry \
+helper_check_slot_entry \
 helper_check_reported \
 helper_check_stop \
 helper_check_slot \
+helper_uc_traceslot \
 tcg_gen_qemu_ld_i32 \
 tcg_gen_qemu_st_i32 \
 tcg_gen_qemu_ld_i64 \

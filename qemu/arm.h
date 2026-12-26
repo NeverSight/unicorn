@@ -599,9 +599,11 @@
 #define uc_ask uc_ask_arm
 #define uc_publish_run uc_publish_run_arm
 #define helper_check_entry helper_check_entry_arm
+#define helper_check_slot_entry helper_check_slot_entry_arm
 #define helper_check_reported helper_check_reported_arm
 #define helper_check_stop helper_check_stop_arm
 #define helper_check_slot helper_check_slot_arm
+#define helper_uc_traceslot helper_uc_traceslot_arm
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_arm
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_arm
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_arm

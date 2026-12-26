@@ -64,7 +64,12 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
 
     } else {
         ttype = tcg_const_i32(tcg_ctx, type);
-        gen_helper_uc_tracecode(tcg_ctx, tsize, ttype, tuc, tpc);
+        if (tcg_ctx->in_delay_slot) {
+            gen_helper_uc_traceslot(tcg_ctx, tcg_ctx->cpu_env, tsize, ttype,
+                                    tpc);
+        } else {
+            gen_helper_uc_tracecode(tcg_ctx, tsize, ttype, tuc, tpc);
+        }
         tcg_temp_free_i32(tcg_ctx, ttype);
     }
     tcg_temp_free_i64(tcg_ctx, tpc);

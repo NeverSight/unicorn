@@ -271,6 +271,9 @@ typedef enum uc_hook_idx {
 #define UC_HOOK_IDX_MASK ((1 << 6) - 1)
 
 // hook flags
+/* The block or instruction runs although a stop is asked for, which waits for
+ * the end of a delay slot: every hook is told of it. */
+#define UC_HOOK_FLAG_STOP_WAITS (1 << 6)
 
 // The rest of bits are reserved for hook flags.
 #define UC_HOOK_FLAG_MASK (~(UC_HOOK_IDX_MASK))

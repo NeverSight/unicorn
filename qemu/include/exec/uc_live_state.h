@@ -53,4 +53,19 @@ static inline void uc_live_state_load(CPUArchState *env,
 #endif
 }
 
+/* Whether the instruction is in the delay slot of a branch. A stop waits for
+ * the end of it: the PC alone does not say that the branch is still to be
+ * taken. Needs the state of the instruction. */
+static inline bool uc_mid_sequence(CPUArchState *env)
+{
+#if defined(TARGET_MIPS)
+    return (env->hflags & MIPS_HFLAG_BMASK) != 0;
+#elif defined(TARGET_SPARC)
+    return env->npc != env->pc + 4;
+#else
+    (void)env;
+    return false;
+#endif
+}
+
 #endif

@@ -6122,6 +6122,9 @@ static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         return;
     }
 
+    /* The PC alone would not take the branch up again: a stop waits. */
+    tcg_ctx->in_delay_slot = dc->npc != (target_ulong)(dc->pc + 4);
+
     // Unicorn: trace this instruction on request
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, dc->pc)) {
 

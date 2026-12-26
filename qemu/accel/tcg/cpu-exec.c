@@ -23,7 +23,8 @@
  *  Modified by NeverD contributors, 2026-12-24: exception callbacks end the
  *  record of a run they started; a run clears the jump cache it finds raw.
  *  Modified by NeverD contributors, 2026-12-25: a block that a flush kept is
- *  compared with memory when it is looked up.
+ *  compared with memory when it is looked up; a stop waits in a delay slot;
+ *  the PC behind the system calls of every target.
  */
 
 #include "qemu/osdep.h"
@@ -36,6 +37,7 @@
 #include "exec/tb-hash.h"
 #include "exec/tb-lookup.h"
 #include "sysemu/cpus.h"
+#include "exec/uc_live_state.h"
 #include "uc_priv.h"
 
 /* -icount align implementation. */
@@ -378,6 +380,33 @@ static inline void cpu_handle_debug_exception(CPUState *cpu)
     cc->debug_excp_handler(cpu);
 }
 
+/* A stop waits also where one block ends between a branch and its delay slot,
+ * and the next one begins. A new PC does not, nor does the end of a run
+ * whose access has failed in the slot. */
+static inline bool stop_waits(CPUState *cpu)
+{
+    uc_engine *uc = cpu->uc;
+
+    return uc->stop_request && !uc->quit_request && !uc->invalid_error &&
+           uc_mid_sequence(cpu->env_ptr);
+}
+
+/* Behind the hooks of an exception: the instruction has not been executed. No
+ * end of a run waits for it in a delay slot, for it may raise the exception
+ * each time. The next run goes on there, with the branch pending. */
+static inline bool ends_in_slot(CPUState *cpu)
+{
+    uc_engine *uc = cpu->uc;
+
+    if (!uc_mid_sequence(cpu->env_ptr)) {
+        return false;
+    }
+    if (uc->emu_count && uc->emu_counter >= uc->emu_count) {
+        uc_emu_stop(uc);
+    }
+    return stop_waits(cpu);
+}
+
 static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
 {
     bool catched = false;
@@ -439,7 +468,8 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
         }
         // Continue execution because user hints us it has been handled
         cpu->exception_index = -1;
-        return false;
+        *ret = EXCP_INTERRUPT;
+        return ends_in_slot(cpu);
     }
 
     if (cpu->exception_index >= EXCP_INTERRUPT) {
@@ -544,7 +574,7 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
     }
 
     *ret = EXCP_INTERRUPT;
-    return false;
+    return ends_in_slot(cpu);
 }
 
 static inline bool cpu_handle_interrupt(CPUState *cpu,
@@ -612,6 +642,10 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 
     /* Finally, check if we need to exit to the main loop.  */
     if (unlikely(cpu->exit_request)) {
+        if (stop_waits(cpu)) {
+            cpu_neg(cpu)->icount_decr.u16.high = -1;
+            return false;
+        }
         cpu->exit_request = 0;
         if (cpu->exception_index == -1) {
             cpu->exception_index = EXCP_INTERRUPT;
@@ -767,7 +801,7 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
              * slower. */
             cpu_tb_jmp_cache_ready(cpu);
             tb = tb_find(cpu, last_tb, tb_exit, cflags);
-            if (unlikely(cpu->exit_request)) {
+            if (unlikely(cpu->exit_request) && !stop_waits(cpu)) {
                 continue;
             }
             cpu_loop_exec_tb(cpu, tb, &last_tb, &tb_exit);

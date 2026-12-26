@@ -599,9 +599,11 @@
 #define uc_ask uc_ask_aarch64
 #define uc_publish_run uc_publish_run_aarch64
 #define helper_check_entry helper_check_entry_aarch64
+#define helper_check_slot_entry helper_check_slot_entry_aarch64
 #define helper_check_reported helper_check_reported_aarch64
 #define helper_check_stop helper_check_stop_aarch64
 #define helper_check_slot helper_check_slot_aarch64
+#define helper_uc_traceslot helper_uc_traceslot_aarch64
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_aarch64
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_aarch64
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_aarch64

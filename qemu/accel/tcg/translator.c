@@ -38,6 +38,13 @@ void translator_loop_temp_check(DisasContextBase *db)
 #endif
 }
 
+/* A block in a delay slot is reported to every hook, whichever of them asks
+ * for a stop: it runs before the stop. */
+static inline int block_hook_flags(const TranslationBlock *tb)
+{
+    return gen_tb_in_delay_slot(tb) ? UC_HOOK_FLAG_STOP_WAITS : 0;
+}
+
 /* Report the block to UC_HOOK_BLOCK_ICOUNT. Out of line so that the
  * translation loop keeps its code: few runs count instructions per block.
  * Returns false if no such hook covers the block, else stores the op after
@@ -57,7 +64,8 @@ static QEMU_NOINLINE bool gen_block_icount(const TranslatorOps *ops,
         ops->pc_sync(db, cpu);
     }
     *prev_op = tcg_last_op(tcg_ctx);
-    gen_uc_tracecode(tcg_ctx, 0xf8f8f8f9, UC_HOOK_BLOCK_ICOUNT_IDX, uc,
+    gen_uc_tracecode(tcg_ctx, 0xf8f8f8f9,
+                     UC_HOOK_BLOCK_ICOUNT_IDX | block_hook_flags(db->tb), uc,
                      db->pc_first);
     return true;
 }
@@ -166,7 +174,9 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
         ops->pc_sync(db, cpu);
         prev_op = tcg_last_op(tcg_ctx);
         block_hook = true;
-        gen_uc_tracecode(tcg_ctx, 0xf8f8f8f8, UC_HOOK_BLOCK_IDX, uc, db->pc_first);
+        gen_uc_tracecode(tcg_ctx, 0xf8f8f8f8,
+                         UC_HOOK_BLOCK_IDX | block_hook_flags(tb), uc,
+                         db->pc_first);
     }
     /* uc_hook_add keeps the two kinds apart, but a deleted block hook can
      * remain in its list until the run ends. */

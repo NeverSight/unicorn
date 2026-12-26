@@ -39,8 +39,10 @@
 #ifdef TARGET_I386
 #include "translate-all.h"
 #endif
+#include "exec/uc_live_state.h"
 
 #include <uc_priv.h>
+#include "uc_trace.h"
 
 /* 32-bit helpers */
 
@@ -191,15 +193,24 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
                                     bool check_exit_address,
                                     uint32_t in_delay_slot, uintptr_t retaddr)
 {
-    if (check_exit_address && uc_addr_is_exit(uc, pc) && !in_delay_slot) {
+    if (check_exit_address && uc_addr_is_exit(uc, pc)) {
         uc->set_pc(uc, pc);
         uc->cpu->halted = 1;
         uc->cpu->exception_index = EXCP_HLT;
         cpu_loop_exit(uc->cpu);
     }
 
-    /* A stop waits out a delay slot or an ARM IT block, but a callback's
-     * new PC, with the state the callback set, takes effect at once. */
+#ifdef TARGET_SPARC
+    /* Behind a branch that is not taken the PC says how to go on: nothing of
+     * the instruction in its delay slot needs to run, or to be reported. */
+    if (in_delay_slot == UC_ASK_SLOT && uc->stop_request &&
+        !uc->skip_sync_pc_on_exit) {
+        cpu_restore_state(uc->cpu, retaddr, true);
+        in_delay_slot = uc_mid_sequence(uc->cpu->env_ptr);
+    }
+#endif
+    /* A stop waits out a delay slot, but a callback's new PC, with the
+     * state the callback set, takes effect at once. */
     if (cpu_loop_exit_requested(uc->cpu) &&
         (!in_delay_slot || uc->skip_sync_pc_on_exit)) {
         if (uc->nested_level == 1) {
@@ -302,6 +313,12 @@ void HELPER(check_entry)(CPUArchState *env, target_ulong pc)
     uc_ask(env, pc, UC_ASK_ENTRY, GETPC());
 }
 
+/* The start of a block in a delay slot. */
+void HELPER(check_slot_entry)(CPUArchState *env, target_ulong pc)
+{
+    uc_ask(env, pc, UC_ASK_ENTRY | UC_ASK_NEW_PC, GETPC());
+}
+
 /* Behind the callbacks that were told of a block. The run does not end
  * there: that was asked in front of them. They can have stopped the run or
  * have changed its list of exits. */
@@ -318,6 +335,18 @@ void HELPER(check_stop)(CPUArchState *env)
 void HELPER(check_slot)(CPUArchState *env)
 {
     uc_ask(env, 0, UC_ASK_SLOT, GETPC());
+}
+
+/* The code hooks of an instruction in a delay slot. It is executed although
+ * a stop waits, except behind a branch that is not taken, which only the
+ * state in front of the instruction tells: see leave_run. */
+void HELPER(uc_traceslot)(CPUArchState *env, uint32_t size, uint32_t index,
+                          uint64_t pc)
+{
+    if (uc_mid_sequence(env)) {
+        index |= UC_HOOK_FLAG_STOP_WAITS;
+    }
+    uc_dispatch_trace(env->uc, index, pc, size);
 }
 
 #ifdef TARGET_I386

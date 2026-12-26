@@ -1417,6 +1417,7 @@ endif()
 # Of all the targets that the library has
 list(APPEND UNICORN_TEST_FILE
     test_arm_run_end_wfi
+    test_delay_slots
     test_insn_hooks
     test_restart
     test_run_end_blocks

@@ -599,9 +599,11 @@
 #define uc_ask uc_ask_s390x
 #define uc_publish_run uc_publish_run_s390x
 #define helper_check_entry helper_check_entry_s390x
+#define helper_check_slot_entry helper_check_slot_entry_s390x
 #define helper_check_reported helper_check_reported_s390x
 #define helper_check_stop helper_check_stop_s390x
 #define helper_check_slot helper_check_slot_s390x
+#define helper_uc_traceslot helper_uc_traceslot_s390x
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_s390x
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_s390x
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_s390x

@@ -33,10 +33,28 @@ static inline void gen_io_end(TCGContext *tcg_ctx)
     tcg_temp_free_i32(tcg_ctx, tmp);
 }
 
+/* A block can begin in a delay slot, when its branch ends a page or the count
+ * of a run. The state that is part of its key tells. */
+static inline bool gen_tb_in_delay_slot(const TranslationBlock *tb)
+{
+#if defined(TARGET_SPARC)
+    return tb->cs_base != (target_ulong)(tb->pc + 4);
+#elif defined(TARGET_MIPS)
+    return (tb->flags & MIPS_HFLAG_BMASK) != 0;
+#else
+    return false;
+#endif
+}
+
 static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
 {
     TCGv pc = tcg_const_tl(tcg_ctx, tb->pc);
-    gen_helper_check_entry(tcg_ctx, tcg_ctx->cpu_env, pc);
+
+    if (gen_tb_in_delay_slot(tb)) {
+        gen_helper_check_slot_entry(tcg_ctx, tcg_ctx->cpu_env, pc);
+    } else {
+        gen_helper_check_entry(tcg_ctx, tcg_ctx->cpu_env, pc);
+    }
     tcg_temp_free(tcg_ctx, pc);
 }
 
@@ -44,10 +62,14 @@ static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
  * asked in front of them. */
 static inline void gen_tb_reported(TCGContext *tcg_ctx, TranslationBlock *tb)
 {
-    TCGv pc = tcg_const_tl(tcg_ctx, tb->pc);
+    if (gen_tb_in_delay_slot(tb)) {
+        gen_tb_start(tcg_ctx, tb);
+    } else {
+        TCGv pc = tcg_const_tl(tcg_ctx, tb->pc);
 
-    gen_helper_check_reported(tcg_ctx, tcg_ctx->cpu_env, pc);
-    tcg_temp_free(tcg_ctx, pc);
+        gen_helper_check_reported(tcg_ctx, tcg_ctx->cpu_env, pc);
+        tcg_temp_free(tcg_ctx, pc);
+    }
 }
 
 static inline void gen_tb_end(TCGContext *tcg_ctx, TranslationBlock *tb, int num_insns)
