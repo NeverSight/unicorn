@@ -32,7 +32,8 @@
  * it is in a delay slot when it is translated; a system call tells its
  * length. */
 /* Modified by NeverD contributors, 2026-12-26: conditions that CMP.cond.fmt
- * does not have, and a branch on the FPU in a delay slot, are reserved. */
+ * does not have, and a branch on the FPU in a delay slot, are reserved;
+ * nanoMIPS branches that compare a register with itself or with zero. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -6328,9 +6329,7 @@ static void gen_compute_branch_nm(DisasContext *ctx, uint32_t opc,
             ctx->hflags |= MIPS_HFLAG_B;
             break;
         case OPC_BNE:     /* rx != rx        */
-            tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_gpr[31], ctx->base.pc_next + 8);
-            /* Skip the instruction in the delay slot */
-            ctx->base.pc_next += 4;
+            /* Never taken: no link, and no delay slot to skip. */
             goto out;
         case OPC_JR:
             ctx->hflags |= MIPS_HFLAG_BR;
@@ -6373,11 +6372,11 @@ static void gen_compute_branch_nm(DisasContext *ctx, uint32_t opc,
     }
 
     ctx->btarget = btgt;
-
- out:
     if (insn_bytes == 2) {
         ctx->hflags |= MIPS_HFLAG_B16;
     }
+
+ out:
     tcg_temp_free(tcg_ctx, t0);
     tcg_temp_free(tcg_ctx, t1);
 }
@@ -22465,19 +22464,18 @@ static int decode_nanomips_32_48_opc(CPUMIPSState *env, DisasContext *ctx)
                 check_nms(ctx);
                 gen_compute_branch_nm(ctx, OPC_BNE, 4, rs, rt, s);
                 break;
+            /* A register is not less than itself: never taken. nanoMIPS has
+             * no slot behind such a branch that would forbid another. */
             case NM_BLTC:
-                if (rs != 0 && rt != 0 && rs == rt) {
-                    /* NOP */
-                    ctx->hflags |= MIPS_HFLAG_FBNSLOT;
-                } else {
+                if (rs != rt) {
                     gen_compute_compact_branch_nm(ctx, OPC_BLTC, rs, rt, s);
                 }
                 break;
             case NM_BLTUC:
-                if (rs == 0 || rs == rt) {
-                    /* NOP */
-                    ctx->hflags |= MIPS_HFLAG_FBNSLOT;
-                } else {
+                if (rs == 0) {
+                    /* Zero is less than all that is not zero. */
+                    gen_compute_branch_nm(ctx, OPC_BNE, 4, rs, rt, s);
+                } else if (rs != rt) {
                     gen_compute_compact_branch_nm(ctx, OPC_BLTUC, rs, rt, s);
                 }
                 break;
