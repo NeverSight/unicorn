@@ -1424,6 +1424,8 @@
 #define helper_mttc0_status helper_mttc0_status_mipsel
 #define helper_mtc0_intctl helper_mtc0_intctl_mipsel
 #define helper_mtc0_srsctl helper_mtc0_srsctl_mipsel
+#define helper_rdpgpr helper_rdpgpr_mipsel
+#define helper_wrpgpr helper_wrpgpr_mipsel
 #define helper_mtc0_cause helper_mtc0_cause_mipsel
 #define helper_mttc0_cause helper_mttc0_cause_mipsel
 #define helper_mftc0_epc helper_mftc0_epc_mipsel

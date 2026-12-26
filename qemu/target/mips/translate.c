@@ -34,7 +34,8 @@
 /* Modified by NeverD contributors, 2026-12-26: conditions that CMP.cond.fmt
  * does not have, and a branch on the FPU in a delay slot, are reserved;
  * nanoMIPS branches that compare a register with itself or with zero;
- * nanoMIPS DSP instructions that write $zero. */
+ * nanoMIPS DSP instructions that write $zero; RDPGPR and WRPGPR go through
+ * helpers. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -2622,19 +2623,10 @@ static inline void gen_load_srsgpr(TCGContext *tcg_ctx, int from, int to)
     if (from == 0) {
         tcg_gen_movi_tl(tcg_ctx, t0, 0);
     } else {
-        TCGv_i32 t2 = tcg_temp_new_i32(tcg_ctx);
-        TCGv_ptr addr = tcg_temp_new_ptr(tcg_ctx);
+        TCGv_i32 reg = tcg_const_i32(tcg_ctx, from);
 
-        tcg_gen_ld_i32(tcg_ctx, t2, tcg_ctx->cpu_env, offsetof(CPUMIPSState, CP0_SRSCtl));
-        tcg_gen_shri_i32(tcg_ctx, t2, t2, CP0SRSCtl_PSS);
-        tcg_gen_andi_i32(tcg_ctx, t2, t2, 0xf);
-        tcg_gen_muli_i32(tcg_ctx, t2, t2, sizeof(target_ulong) * 32);
-        tcg_gen_ext_i32_ptr(tcg_ctx, addr, t2);
-        tcg_gen_add_ptr(tcg_ctx, addr, tcg_ctx->cpu_env, addr);
-
-        tcg_gen_ld_tl(tcg_ctx, t0, addr, sizeof(target_ulong) * from);
-        tcg_temp_free_ptr(tcg_ctx, addr);
-        tcg_temp_free_i32(tcg_ctx, t2);
+        gen_helper_rdpgpr(tcg_ctx, t0, tcg_ctx->cpu_env, reg);
+        tcg_temp_free_i32(tcg_ctx, reg);
     }
     gen_store_gpr(tcg_ctx, t0, to);
     tcg_temp_free(tcg_ctx, t0);
@@ -2644,20 +2636,11 @@ static inline void gen_store_srsgpr(TCGContext *tcg_ctx, int from, int to)
 {
     if (to != 0) {
         TCGv t0 = tcg_temp_new(tcg_ctx);
-        TCGv_i32 t2 = tcg_temp_new_i32(tcg_ctx);
-        TCGv_ptr addr = tcg_temp_new_ptr(tcg_ctx);
+        TCGv_i32 reg = tcg_const_i32(tcg_ctx, to);
 
         gen_load_gpr(tcg_ctx, t0, from);
-        tcg_gen_ld_i32(tcg_ctx, t2, tcg_ctx->cpu_env, offsetof(CPUMIPSState, CP0_SRSCtl));
-        tcg_gen_shri_i32(tcg_ctx, t2, t2, CP0SRSCtl_PSS);
-        tcg_gen_andi_i32(tcg_ctx, t2, t2, 0xf);
-        tcg_gen_muli_i32(tcg_ctx, t2, t2, sizeof(target_ulong) * 32);
-        tcg_gen_ext_i32_ptr(tcg_ctx, addr, t2);
-        tcg_gen_add_ptr(tcg_ctx, addr, tcg_ctx->cpu_env, addr);
-
-        tcg_gen_st_tl(tcg_ctx, t0, addr, sizeof(target_ulong) * to);
-        tcg_temp_free_ptr(tcg_ctx, addr);
-        tcg_temp_free_i32(tcg_ctx, t2);
+        gen_helper_wrpgpr(tcg_ctx, tcg_ctx->cpu_env, t0, reg);
+        tcg_temp_free_i32(tcg_ctx, reg);
         tcg_temp_free(tcg_ctx, t0);
     }
 }

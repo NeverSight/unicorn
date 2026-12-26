@@ -1,6 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-23: no PMON monitor helper. */
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
- * are marked with TCG_CALL_MEMORY. */
+ * are marked with TCG_CALL_MEMORY.
+ * Modified by NeverD contributors, 2026-12-26: RDPGPR and WRPGPR. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 
@@ -148,6 +149,8 @@ DEF_HELPER_2(mtc0_status, void, env, tl)
 DEF_HELPER_2(mttc0_status, void, env, tl)
 DEF_HELPER_2(mtc0_intctl, void, env, tl)
 DEF_HELPER_2(mtc0_srsctl, void, env, tl)
+DEF_HELPER_2(rdpgpr, tl, env, i32)
+DEF_HELPER_3(wrpgpr, void, env, tl, i32)
 DEF_HELPER_2(mtc0_cause, void, env, tl)
 DEF_HELPER_2(mttc0_cause, void, env, tl)
 DEF_HELPER_2(mtc0_ebase, void, env, tl)

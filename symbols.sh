@@ -6,7 +6,8 @@
 # Modified by NeverD contributors, 2026-12-24: tb_page_code_free_range.
 # Modified by NeverD contributors, 2026-12-25: tb_page_write_misses_code;
 # tb_check_code and ram_page_or_null.
-# Modified by NeverD contributors, 2026-12-26: helper_check_count.
+# Modified by NeverD contributors, 2026-12-26: helper_check_count;
+# helper_rdpgpr and helper_wrpgpr.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -4577,6 +4578,8 @@ helper_mtc0_status \
 helper_mttc0_status \
 helper_mtc0_intctl \
 helper_mtc0_srsctl \
+helper_rdpgpr \
+helper_wrpgpr \
 helper_mtc0_cause \
 helper_mttc0_cause \
 helper_mftc0_epc \
