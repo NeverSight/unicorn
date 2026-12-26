@@ -280,12 +280,9 @@ bool uc_arch_supported(uc_arch arch)
 static gboolean uc_drop_exit_iter(gpointer key, gpointer val, gpointer data)
 {
     uc_engine *uc = data;
-    uint64_t exit = *(uint64_t *)key;
 
     (void)val;
-    if (exit) {
-        uc->invalidate_exit(uc, exit);
-    }
+    uc->invalidate_exit(uc, *(uint64_t *)key);
     return false;
 }
 

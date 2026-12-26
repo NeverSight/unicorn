@@ -481,6 +481,7 @@ void tcg_region_reset_all(TCGContext *tcg_ctx)
 {
     /* Return addresses and TB storage can both be reused after a flush. */
     tcg_ctx->uc->last_tb = NULL;
+    tcg_ctx->halt_at_page_start = false;
     tcg_ctx->x86_last_code_byte = 0;
     memset(tcg_ctx->restore_cache, 0, sizeof(tcg_ctx->restore_cache));
     if (!tcg_ctx->code_gen_prologue) {

@@ -210,17 +210,15 @@ static inline gboolean uc_exit_invalidate_iter(gpointer key, gpointer val, gpoin
     uint64_t exit = *((uint64_t*)key);
     uc_engine *uc = (uc_engine*)data;
     
-    if (exit != 0) {
-        // Unicorn: Why addr - 1?
-        // 
-        // 0: INC ecx
-        // 1: DEC edx <--- We put exit here, then the range of TB is [0, 1)
-        //
-        // While tb_invalidate_phys_range invalides [start, end)
-        //
-        // This function is designed to used with g_tree_foreach
-        uc->invalidate_exit(uc, exit);
-    }
+    // Unicorn: Why addr - 1?
+    // 
+    // 0: INC ecx
+    // 1: DEC edx <--- We put exit here, then the range of TB is [0, 1)
+    //
+    // While tb_invalidate_phys_range invalides [start, end)
+    //
+    // This function is designed to used with g_tree_foreach
+    uc->invalidate_exit(uc, exit);
 
     return false;
 }

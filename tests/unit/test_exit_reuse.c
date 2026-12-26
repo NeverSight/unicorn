@@ -1,6 +1,6 @@
 /* Original exit block reuse regression for the targets other than x86,
- * NeverD contributors, 2026-12-23. Licensed under the same terms as the
- * Unicorn unit tests. */
+ * NeverD contributors, 2026-12-23; runs that end where a page begins,
+ * 2026-12-25. Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
 /* A top-level run keeps the blocks translated for its exit, so that the
@@ -232,6 +232,83 @@ static void mips_exit_in_delay_slot(void)
     OK(uc_close(uc));
 }
 
+/* An unconditional branch over OFFSET bytes. */
+static uint32_t branch(const struct target *t, int32_t offset)
+{
+    const uint32_t imm = (uint32_t)offset;
+
+    switch (t->arch) {
+    case UC_ARCH_ARM64:
+        return 0x14000000 | (imm >> 2 & 0x3ffffff);
+    case UC_ARCH_ARM:
+        return 0xea000000 | ((imm - 8) >> 2 & 0xffffff);
+    case UC_ARCH_MIPS:
+        return 0x10000000 | ((imm - 4) >> 2 & 0xffff);
+    default: /* RISC-V's jal x0 */
+        return (imm >> 20 & 1) << 31 | (imm >> 1 & 0x3ff) << 21 |
+               (imm >> 11 & 1) << 20 | (imm >> 12 & 0xff) << 12 | 0x6f;
+    }
+}
+
+struct nested_at_page {
+    uint64_t page;
+    bool done;
+};
+
+static void on_branch(uc_engine *uc, uint64_t address, uint32_t size,
+                      void *user_data)
+{
+    struct nested_at_page *nested = user_data;
+
+    if (!nested->done) {
+        nested->done = true;
+        OK(uc_emu_start(uc, nested->page + 12, nested->page, 0, 0));
+    }
+}
+
+/* A run that jumps to its end at the first byte of a page. The halt there is
+ * a block without bytes, and no other run may enter it, with or without
+ * memory in front of the page. Nor may the run around a nested one. */
+static void exit_at_page_start(void)
+{
+    static const uint64_t pages[] = {0x2000, 0x3000, 0};
+
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        for (size_t j = 0; j < sizeof(pages) / sizeof(pages[0]); j++) {
+            const struct target *t = &targets[i];
+            const uint64_t page = pages[j];
+            /* The zeros are the delay slots of MIPS, and unused elsewhere. */
+            const uint32_t code[] = {
+                t->inc, branch(t, (int32_t)(Code - page - 4)), 0,
+                t->inc, branch(t, -16), 0,
+            };
+            const uint32_t to_page[] = {
+                branch(t, (int32_t)(page - Code - 8)), 0,
+            };
+            struct nested_at_page nested = {page, false};
+            unsigned calls = 0;
+            uc_engine *uc = open_engine(t, false, &calls);
+            uc_hook hook;
+
+            if (page != Other) {
+                OK(uc_mem_map(uc, page, 0x1000, UC_PROT_ALL));
+            }
+            OK(uc_mem_write(uc, page, code, sizeof(code)));
+            OK(uc_mem_write(uc, Code + 8, to_page, sizeof(to_page)));
+            run(t, uc, page + 12, page, 1);
+            run(t, uc, page, Code + 4, 3);
+            run(t, uc, page + 12, page, 4);
+            run(t, uc, page + 12, Code + 4, 7);
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_branch, &nested,
+                           Code + 8, Code + 8));
+            run(t, uc, Code + 8, Code + 4, 10);
+            TEST_CHECK(nested.done);
+            run(t, uc, page, Code + 4, 12);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"exits_move_with_block_hook", exits_move_with_block_hook},
              {"exits_move_with_insn_hook", exits_move_with_insn_hook},
              {"cache_request_at_exit", cache_request_at_exit},
@@ -240,4 +317,5 @@ TEST_LIST = {{"exits_move_with_block_hook", exits_move_with_block_hook},
               write_invalidates_branch_block},
              {"nested_run_with_other_exit", nested_run_with_other_exit},
              {"mips_exit_in_delay_slot", mips_exit_in_delay_slot},
+             {"exit_at_page_start", exit_at_page_start},
              {NULL, NULL}};

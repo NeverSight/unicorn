@@ -1,5 +1,6 @@
 /* Original exit block reuse regression, NeverD contributors, 2026-12-21;
- * runs that end in turn at different addresses, 2026-12-24.
+ * runs that end in turn at different addresses, 2026-12-24; an end behind
+ * an absent page, 2026-12-25.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
@@ -282,6 +283,59 @@ static void ExitsSetByCtl(void)
     OK(uc_close(UC));
 }
 
+static void on_interrupt(uc_engine *UC, uint32_t Number, void *user_data)
+{
+    (*(unsigned *)user_data)++;
+    OK(uc_emu_stop(UC));
+}
+
+/* A run that ends at the first byte of a page, where the guest's page tables
+ * have nothing in front of it. The guest touches nothing there, and gets no
+ * page fault. */
+static void ExitBehindAbsentPage(void)
+{
+    const uint64_t Page = 0x9000;
+    /* inc eax; jmp Page */
+    const uint8_t Back[] = {0xff, 0xc0, 0xeb, 0xec};
+    uint32_t Table[1024] = {0};
+
+    for (int ByCtl = 0; ByCtl < 2; ByCtl++) {
+        uint32_t Directory = 0x2003, Cr0 = 0x80000011, Cr3 = 0x1000;
+        uint32_t Eax = 0, Eip = 0, Cr2 = 0;
+        unsigned Blocks = 0, Faults = 0;
+        uint64_t Exit = Page;
+        uc_engine *UC;
+        uc_hook Hook;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &UC));
+        OK(uc_mem_map(UC, 0, 0x10000, UC_PROT_ALL));
+        for (uint32_t i = 0; i < 16; i++) {
+            Table[i] = i == 8 ? 0 : i << 12 | 3;
+        }
+        OK(uc_mem_write(UC, Cr3, &Directory, sizeof(Directory)));
+        OK(uc_mem_write(UC, 0x2000, Table, sizeof(Table)));
+        OK(uc_mem_write(UC, Page + 16, Back, sizeof(Back)));
+        OK(uc_reg_write(UC, UC_X86_REG_CR3, &Cr3));
+        OK(uc_reg_write(UC, UC_X86_REG_CR0, &Cr0));
+        OK(uc_reg_write(UC, UC_X86_REG_EAX, &Eax));
+        OK(uc_hook_add(UC, &Hook, UC_HOOK_BLOCK, on_block, &Blocks, 1, 0));
+        OK(uc_hook_add(UC, &Hook, UC_HOOK_INTR, on_interrupt, &Faults, 1, 0));
+        if (ByCtl) {
+            OK(uc_ctl_exits_enable(UC));
+            OK(uc_ctl_set_exits(UC, &Exit, 1));
+        }
+        OK(uc_emu_start(UC, Page + 16, ByCtl ? 0 : Exit, 0, 0));
+        OK(uc_reg_read(UC, UC_X86_REG_EAX, &Eax));
+        OK(uc_reg_read(UC, UC_X86_REG_EIP, &Eip));
+        OK(uc_reg_read(UC, UC_X86_REG_CR2, &Cr2));
+        TEST_CHECK(Eax == 1 && Eip == Page && Blocks == 1);
+        TEST_CHECK(Faults == 0 && Cr2 == 0);
+        TEST_MSG("eax %u, eip %x, %u blocks, %u faults, cr2 %x", Eax, Eip,
+                 Blocks, Faults, Cr2);
+        OK(uc_close(UC));
+    }
+}
+
 TEST_LIST = {{"ExitsMoveWithBlockHook", ExitsMoveWithBlockHook},
              {"ExitsMoveWithInsnHook", ExitsMoveWithInsnHook},
              {"CacheRequestAtExit", CacheRequestAtExit},
@@ -292,4 +346,5 @@ TEST_LIST = {{"ExitsMoveWithBlockHook", ExitsMoveWithBlockHook},
              {"ExitsAlternateInRealMode", ExitsAlternateInRealMode},
              {"ExitsAlternateWithBudgets", ExitsAlternateWithBudgets},
              {"ExitsSetByCtl", ExitsSetByCtl},
+             {"ExitBehindAbsentPage", ExitBehindAbsentPage},
              {NULL, NULL}};

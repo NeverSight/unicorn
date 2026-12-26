@@ -572,9 +572,7 @@ static inline void uc_drop_kept_exit(struct uc_struct *uc)
 {
     if (uc->exit_kept) {
         uc->exit_kept = false;
-        if (uc->kept_exit) {
-            uc->invalidate_exit(uc, uc->kept_exit);
-        }
+        uc->invalidate_exit(uc, uc->kept_exit);
     }
 }
 

@@ -1493,9 +1493,18 @@ static void uc_invalidate_trace(struct uc_struct *uc, const struct hook *hook)
     mmap_unlock();
 }
 
+/* Where a run ends at EXIT_PC and another does not: drops the blocks that
+ * halt there and those that pass it. They have the byte in front of it, but
+ * for one: the halt of a run that jumps to the first byte of a page is a
+ * block without bytes, and nothing in front of it is on its page. */
 static void uc_invalidate_exit(struct uc_struct *uc, uint64_t exit_pc)
 {
-    invalidate_virtual_range(uc, exit_pc - 1, 1, exit_pc);
+    if (exit_pc) {
+        invalidate_virtual_range(uc, exit_pc - 1, 1, exit_pc);
+    }
+    if (uc->tcg_ctx->halt_at_page_start && !(exit_pc & ~TARGET_PAGE_MASK)) {
+        invalidate_virtual_range(uc, exit_pc, 0, exit_pc);
+    }
 }
 
 static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb) 
@@ -2476,10 +2485,16 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         tb_reset_jump(tb, 1);
     }
 
-    /* check next page if needed */
+    /* check next page if needed. A block without bytes has none, and the
+     * guest may have nothing in front of its page: to look there would raise
+     * a fault. */
     virt_page2 = (pc + tb_code_span(tb) - 1) & TARGET_PAGE_MASK;
     phys_page2 = -1;
-    if ((pc & TARGET_PAGE_MASK) != virt_page2) {
+    if (!tb_code_span(tb)) {
+        if (!(pc & ~TARGET_PAGE_MASK)) {
+            tcg_ctx->halt_at_page_start = true;
+        }
+    } else if ((pc & TARGET_PAGE_MASK) != virt_page2) {
         phys_page2 = get_page_addr_code(env, virt_page2);
     }
 
@@ -2656,24 +2671,24 @@ static void invalidate_phys_range(struct uc_struct *uc, ram_addr_t start,
                                   ram_addr_t end, uint64_t exit_pc)
 {
     struct page_collection *pages;
-    tb_page_addr_t next;
+    tb_page_addr_t next = (start & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
 
     assert_memory_lock();
 
     pages = page_collection_lock(uc, start, end);
-    for (next = (start & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
-         //start < end; Unicorn: Fix possible wrap around
-         (intptr_t)(end - start) > 0;
-         start = next, next += TARGET_PAGE_SIZE) {
+    /* An empty range is one of its page: the blocks without bytes there. */
+    do {
         PageDesc *pd = page_find(uc, start >> TARGET_PAGE_BITS);
         tb_page_addr_t bound = MIN(next, end);
 
-        if (pd == NULL) {
-            continue;
+        if (pd) {
+            tb_invalidate_phys_page_range__locked(uc, pages, pd, start, bound,
+                                                  0, exit_pc);
         }
-        tb_invalidate_phys_page_range__locked(uc, pages, pd, start, bound, 0,
-                                              exit_pc);
-    }
+        start = next;
+        next += TARGET_PAGE_SIZE;
+        //start < end; Unicorn: Fix possible wrap around
+    } while ((intptr_t)(end - start) > 0);
     page_collection_unlock(pages);
 }
 
