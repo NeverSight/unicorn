@@ -2326,7 +2326,8 @@ uint64_t helper_dvstep_u(uint64_t r1, uint32_t r2)
     for (i = 0; i < 8; i++) {
         remainder = (remainder << 1) | extract32(dividend_quotient, 31, 1);
         dividend_quotient <<= 1;
-        temp = (remainder & 0xffffffff) - r2;
+        /* The shifted remainder can have 33 bits. */
+        temp = remainder - r2;
         if (temp >= 0) {
             remainder = temp;
         }

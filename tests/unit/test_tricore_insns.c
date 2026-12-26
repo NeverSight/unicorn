@@ -819,6 +819,38 @@ static void test_tricore_wait(void)
     OK(uc_close(uc));
 }
 
+/* Four steps of dvstep.u divide the 64 bits of e2 by d6. Shifted by a bit, a
+ * partial remainder of 2^31 or more has 33 bits. */
+static void test_tricore_dvstep_u(void)
+{
+    /* dvstep.u e2, e2, d6, four times */
+    static const uint32_t insns[] = {0x22e0606b, 0x22e0606b, 0x22e0606b,
+                                     0x22e0606b};
+    static const struct {
+        uint64_t dividend;
+        uint32_t divisor;
+    } rows[] = {
+        {0x00000000ffffffff, 10},         {0x00000000ffffffff, 0xc0000000},
+        {0x0000000100000000, 3},          {0x7fffffffffffffff, 0x80000000},
+        {0x9000000080000000, 0xa0000000}, {0xfffffffe12345678, 0xffffffff}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        RegValue regs[] = {
+            {UC_TRICORE_REG_D2, (uint32_t)rows[i].dividend},
+            {UC_TRICORE_REG_D3, (uint32_t)(rows[i].dividend >> 32)},
+            {UC_TRICORE_REG_D6, rows[i].divisor}};
+        uc_engine *uc = run(insns, sizeof(insns), regs, 3, 4);
+        const uint32_t quotient = reg(uc, UC_TRICORE_REG_D2);
+        const uint32_t remainder = reg(uc, UC_TRICORE_REG_D3);
+
+        TEST_CHECK(quotient == rows[i].dividend / rows[i].divisor);
+        TEST_CHECK(remainder == rows[i].dividend % rows[i].divisor);
+        TEST_MSG("%016" PRIx64 " by %08x: %08x, %08x", rows[i].dividend,
+                 rows[i].divisor, quotient, remainder);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_mtcr_icr_in_block", test_tricore_mtcr_icr_in_block},
              {"test_tricore_call_pcxi_layout", test_tricore_call_pcxi_layout},
@@ -842,4 +874,5 @@ TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_disable_d", test_tricore_disable_d},
              {"test_tricore_cachei_i", test_tricore_cachei_i},
              {"test_tricore_wait", test_tricore_wait},
+             {"test_tricore_dvstep_u", test_tricore_dvstep_u},
              {NULL, NULL}};
