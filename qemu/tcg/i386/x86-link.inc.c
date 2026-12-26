@@ -79,7 +79,7 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
     /* The selected exit was outside this block at translation.
      * Only enter while it remains on the same side. RCX holds no guest
      * state before the register loads below. */
-    const int exit_ofs = (int)offsetof(ArchCPU, neg.x86_fast_exit) -
+    const int exit_ofs = (int)offsetof(ArchCPU, neg.run_exit) -
                          (int)offsetof(ArchCPU, env);
     bool after = s->uc->exits[0] >= tb->pc + tb->size;
     uint64_t bound = after ? tb->pc + tb->size : tb->pc;

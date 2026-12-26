@@ -4,7 +4,6 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _ppc
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_ppc
 #define unicorn_fill_tlb unicorn_fill_tlb_ppc
 #define reg_read reg_read_ppc
 #define reg_write reg_write_ppc
@@ -597,6 +596,12 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_ppc
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_ppc
 #define check_exit_request check_exit_request_ppc
+#define uc_ask uc_ask_ppc
+#define uc_publish_run uc_publish_run_ppc
+#define helper_check_entry helper_check_entry_ppc
+#define helper_check_reported helper_check_reported_ppc
+#define helper_check_stop helper_check_stop_ppc
+#define helper_check_slot helper_check_slot_ppc
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_ppc
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_ppc
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_ppc
@@ -1284,7 +1289,6 @@
 #define tb_check_code tb_check_code_ppc
 #define ram_page_or_null ram_page_or_null_ppc
 #define tb_check_watchpoint tb_check_watchpoint_ppc
-#define cpu_io_recompile cpu_io_recompile_ppc
 #define tb_flush_jmp_cache tb_flush_jmp_cache_ppc
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_ppc
 #define translator_loop_temp_check translator_loop_temp_check_ppc

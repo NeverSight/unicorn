@@ -1295,7 +1295,7 @@ static inline target_ulong scalar_observed_load(CPUX86State *env,
     target_ulong value = cpu_ld_flagged_mmuidx_ra(
         env, addr, op, flags, cpu_mmu_index(env, false), 0);
     if (cpu_loop_exit_requested(env_cpu(env))) {
-        helper_x86_check_stop(env);
+        helper_check_stop(env);
     }
     return value;
 }
@@ -1307,7 +1307,7 @@ static inline void scalar_observed_store(CPUX86State *env, target_ulong addr,
     cpu_st_flagged_mmuidx_ra(env, addr, value, wide ? MO_TEQ : MO_TEUL, flags,
                              cpu_mmu_index(env, false), 0);
     if (cpu_loop_exit_requested(env_cpu(env))) {
-        helper_x86_check_stop(env);
+        helper_check_stop(env);
     }
 }
 
@@ -1513,7 +1513,7 @@ static QEMU_NOINLINE bool observed_step_icount(uc_engine *uc, CPUState *cpu,
     uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, pc, 1);
     if (cpu_loop_exit_requested(cpu)) {
         if (memory) {
-            helper_x86_check_stop(cpu->env_ptr);
+            helper_check_stop(cpu->env_ptr);
         }
         observed_stop(uc, cpu);
         return false;
@@ -1550,7 +1550,7 @@ observed_take(uc_engine *uc, const X86ObservedStep *step, uint64_t pc,
         uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, pc, step->size);
         if (cpu_loop_exit_requested(cpu)) {
             if (memory) {
-                helper_x86_check_stop(env);
+                helper_check_stop(env);
             }
             observed_stop(uc, cpu);
             return false;
@@ -1565,7 +1565,7 @@ observed_take(uc_engine *uc, const X86ObservedStep *step, uint64_t pc,
         uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, step->size);
         if (cpu_loop_exit_requested(cpu)) {
             if (memory) {
-                helper_x86_check_stop(env);
+                helper_check_stop(env);
             }
             observed_stop(uc, cpu);
             return false;
@@ -1686,7 +1686,7 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
             uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, size);
         }
         if (cpu_loop_exit_requested(cpu)) {
-            helper_x86_check_stop(env);
+            helper_check_stop(env);
         }
         if (op.op >= SC_LOAD8 && op.op <= SC_ALU_STORE) {
             scalar_observed_memory(env, &op, code64);

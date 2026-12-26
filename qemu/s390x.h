@@ -4,7 +4,6 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _s390x
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_s390x
 #define unicorn_fill_tlb unicorn_fill_tlb_s390x
 #define reg_read reg_read_s390x
 #define reg_write reg_write_s390x
@@ -597,6 +596,12 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_s390x
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_s390x
 #define check_exit_request check_exit_request_s390x
+#define uc_ask uc_ask_s390x
+#define uc_publish_run uc_publish_run_s390x
+#define helper_check_entry helper_check_entry_s390x
+#define helper_check_reported helper_check_reported_s390x
+#define helper_check_stop helper_check_stop_s390x
+#define helper_check_slot helper_check_slot_s390x
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_s390x
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_s390x
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_s390x
@@ -1284,7 +1289,6 @@
 #define tb_check_code tb_check_code_s390x
 #define ram_page_or_null ram_page_or_null_s390x
 #define tb_check_watchpoint tb_check_watchpoint_s390x
-#define cpu_io_recompile cpu_io_recompile_s390x
 #define tb_flush_jmp_cache tb_flush_jmp_cache_s390x
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_s390x
 #define translator_loop_temp_check translator_loop_temp_check_s390x

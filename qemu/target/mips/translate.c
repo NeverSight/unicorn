@@ -28,6 +28,9 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
+/* Modified by NeverD contributors, 2026-12-25: an instruction knows whether
+ * it is in a delay slot when it is translated; a system call tells its
+ * length. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -31170,9 +31173,6 @@ static void mips_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 
 static void mips_tr_tb_start(DisasContextBase *dcbase, CPUState *cs)
 {
-    DisasContext *ctx = container_of(dcbase, DisasContext, base);
-    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
-    tcg_ctx->delay_slot_flag = tcg_temp_local_new_i32(tcg_ctx);
 }
 
 static void mips_tr_insn_start(DisasContextBase *dcbase, CPUState *cs)
@@ -31182,7 +31182,7 @@ static void mips_tr_insn_start(DisasContextBase *dcbase, CPUState *cs)
 
     tcg_gen_insn_start(tcg_ctx, ctx->base.pc_next, ctx->hflags & MIPS_HFLAG_BMASK,
                        ctx->btarget);
-    tcg_gen_movi_i32(tcg_ctx, tcg_ctx->delay_slot_flag, 0);
+    tcg_ctx->in_delay_slot = (ctx->hflags & MIPS_HFLAG_BMASK) != 0;
 }
 
 static bool mips_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cs,
@@ -31210,7 +31210,7 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
     struct uc_struct *uc = cs->uc;
     TCGContext *tcg_ctx = uc->tcg_ctx;
-    TCGOp *tcg_op, *prev_op = NULL, *slot_op = NULL;
+    TCGOp *tcg_op, *prev_op = NULL;
     int insn_bytes;
     int is_slot;
     bool hook_insn = false;
@@ -31237,12 +31237,6 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         ctx->base.is_jmp = DISAS_NORETURN;
         return;
     }
-
-    /* Patched below once decoding tells whether this instruction is in a
-     * delay slot. A temporary here would last to the end of the block, and
-     * a long block would run out of them. */
-    tcg_gen_movi_i32(tcg_ctx, tcg_ctx->delay_slot_flag, 0);
-    slot_op = tcg_last_op(tcg_ctx);
 
     // Unicorn: trace this instruction on request
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, ctx->base.pc_next)) {
@@ -31276,7 +31270,6 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     } else {
         generate_exception_end(ctx, EXCP_RI);
         g_assert(ctx->base.is_jmp == DISAS_NORETURN);
-        slot_op->args[1] = is_slot;
         return;
     }
 
@@ -31314,10 +31307,6 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         }
 
         tcg_op->args[1] = insn_bytes;
-    }
-
-    if (slot_op) {
-        slot_op->args[1] = is_slot;
     }
 
     if (is_slot) {
@@ -31371,10 +31360,6 @@ static void mips_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
             g_assert_not_reached();
         }
     }
-    if (tcg_ctx->delay_slot_flag) {
-        tcg_temp_free_i32(tcg_ctx, tcg_ctx->delay_slot_flag);
-    }
-    tcg_ctx->delay_slot_flag = NULL;
 }
 
 static void mips_sync_pc(DisasContextBase *db, CPUState *cpu)

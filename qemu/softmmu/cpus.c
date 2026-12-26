@@ -344,6 +344,13 @@ QEMU_ALIGNED(64) void resume_all_vcpus(struct uc_struct* uc)
     cpu->created = false;
 }
 
+void uc_publish_run(struct uc_struct *uc)
+{
+    if (uc->cpu) {
+        cpu_publish_run(uc->cpu);
+    }
+}
+
 void vm_start(struct uc_struct* uc)
 {
     resume_all_vcpus(uc);

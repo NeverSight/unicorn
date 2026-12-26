@@ -37,9 +37,6 @@
 #include "exec/tb-lookup.h"
 #include "sysemu/cpus.h"
 #include "uc_priv.h"
-#ifdef TARGET_I386
-#include "fast-guard.h"
-#endif
 
 /* -icount align implementation. */
 
@@ -127,37 +124,6 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
         cpu->tcg_exit_req = 0;
     }
     return ret;
-}
-
-/* Execute the code without caching the generated code. An interpreter
-   could be used if available. */
-static void cpu_exec_nocache(CPUState *cpu, int max_cycles,
-                             TranslationBlock *orig_tb, bool ignore_icount)
-{
-    TranslationBlock *tb;
-    uint32_t cflags = curr_cflags() | CF_NOCACHE;
-
-    if (ignore_icount) {
-        cflags &= ~CF_USE_ICOUNT;
-    }
-
-    /* Should never happen.
-       We only end up here when an existing TB is too long.  */
-    cflags |= MIN(max_cycles, CF_COUNT_MASK);
-
-    mmap_lock();
-    tb = tb_gen_code(cpu, orig_tb->pc, orig_tb->cs_base,
-                     orig_tb->flags, cflags, false);
-    tb->orig_tb = orig_tb;
-    mmap_unlock();
-
-    /* execute the generated code */
-    cpu_tb_exec(cpu, tb);
-
-    mmap_lock();
-    tb_phys_invalidate(cpu->uc->tcg_ctx, tb, -1);
-    mmap_unlock();
-    tcg_tb_remove(cpu->uc->tcg_ctx, tb);
 }
 
 struct tb_desc {
@@ -660,7 +626,6 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
                                     TranslationBlock **last_tb, int *tb_exit)
 {
     uintptr_t ret;
-    int32_t insns_left;
 
     // trace_exec_tb(tb, tb->pc);
     ret = cpu_tb_exec(cpu, tb);
@@ -673,31 +638,13 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
     }
 
     *last_tb = NULL;
-    insns_left = cpu_neg(cpu)->icount_decr.u32;
-    if (insns_left < 0) {
-        /* Something asked us to stop executing chained TBs; just
-         * continue round the main loop. Whatever requested the exit
-         * will also have set something else (eg exit_request or
-         * interrupt_request) which will be handled by
-         * cpu_handle_interrupt.  cpu_handle_interrupt will also
-         * clear cpu->icount_decr.u16.high.
-         */
-        return;
-    }
-
-    /* Instruction counter expired.  */
-    /* Refill decrementer and continue execution.  */
-    insns_left = MIN(0xffff, cpu->icount_budget);
-    cpu_neg(cpu)->icount_decr.u16.low = insns_left;
-    cpu->icount_extra = cpu->icount_budget - insns_left;
-    if (!cpu->icount_extra) {
-        /* Execute any remaining instructions, then let the main loop
-         * handle the next event.
-         */
-        if (insns_left > 0) {
-            cpu_exec_nocache(cpu, insns_left, tb, false);
-        }
-    }
+    /* Something asked us to stop executing chained TBs; just continue
+     * round the main loop. Whatever requested the exit will also have set
+     * something else (eg exit_request or interrupt_request) which will be
+     * handled by cpu_handle_interrupt. cpu_handle_interrupt will also clear
+     * cpu->icount_decr.u16.high. No other instruction counter runs out: the
+     * lower half of that word belongs to cpu_publish_run.
+     */
 }
 
 /* main execution loop */
@@ -715,9 +662,7 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
     // rcu_read_lock();
 
     cc->cpu_exec_enter(cpu);
-#ifdef TARGET_I386
-    x86_publish_fast_guard(uc);
-#endif
+    cpu_publish_run(cpu);
 
     /* Calculate difference between guest clock and host clock.
      * This delay includes the delay of the last cycle, so

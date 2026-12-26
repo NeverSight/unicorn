@@ -7,6 +7,8 @@
  * slot or an IT block; the exits out of line; the question an x86 block with
  * a run's end in it asks at each entry.
  * Modified by NeverD contributors, 2026-10-04: bounded successor lookup.
+ * Modified by NeverD contributors, 2026-12-25: uc_ask answers what translated
+ * code asks; the code hooks of a delay slot.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -186,8 +188,8 @@ void HELPER(exit_atomic)(CPUArchState *env)
 /* The exits, out of line: the checks run at every block start and after
  * every callback, and keep no stack frame this way. */
 static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
-                                    bool check_exit_address, bool in_delay_slot,
-                                    uintptr_t retaddr)
+                                    bool check_exit_address,
+                                    uint32_t in_delay_slot, uintptr_t retaddr)
 {
     if (check_exit_address && uc_addr_is_exit(uc, pc) && !in_delay_slot) {
         uc->set_pc(uc, pc);
@@ -220,58 +222,18 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
     }
 }
 
-static inline void check_run_exit(uc_engine *uc, target_ulong pc,
-                                  bool check_exit_address, bool in_delay_slot,
-                                  uintptr_t retaddr)
-{
-    /*
-     * Exit addresses are run-specific while translated blocks are cached.
-     * Check at execution time so a block chained during an earlier run cannot
-     * bypass a newly selected exit address. A run with several exits looks
-     * them up out of line.
-     */
-    const bool maybe_exit =
-        unlikely(check_exit_address) &&
-        (uc->use_exits ||
-         (uc->nested_level && uc->exits[uc->nested_level - 1] == pc));
-
-    if (unlikely(maybe_exit || cpu_loop_exit_requested(uc->cpu))) {
-        leave_run(uc, pc, check_exit_address, in_delay_slot, retaddr);
-    }
-}
-
-void HELPER(check_exit_request)(void *p, target_ulong pc,
-                                uint32_t check_exit_address,
-                                uint32_t in_delay_slot)
-{
-    check_run_exit(p, pc, check_exit_address, in_delay_slot, GETPC());
-}
-
 #ifdef TARGET_I386
-/* Split the two common checks so the backend can guard the calls without
- * decoding argument values or changing the register allocator's barriers. */
-void HELPER(x86_check_entry)(void *p, target_ulong pc)
-{
-    check_run_exit(p, pc, true, false, GETPC());
-}
-
-void HELPER(x86_check_stop)(CPUArchState *env)
-{
-    check_run_exit(env->uc, 0, false, false, GETPC());
-}
-
 /* A block that reaches the address its run ends at has the halt of that
  * run in it. It stays in the cache when another run ends elsewhere, and
  * is asked here, before anything of it runs and before its hook is told
  * of it, whether its address still ends the run. If it does not, the
  * block is dropped and translated anew as one that goes on. */
-void HELPER(x86_check_baked_exit)(void *p, target_ulong exit)
+static void ask_baked(CPUX86State *env, target_ulong exit, uintptr_t retaddr)
 {
-    uc_engine *uc = p;
+    uc_engine *uc = env->uc;
 
     if (unlikely(!uc_addr_is_exit(uc, exit))) {
-        TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, GETPC());
-        CPUX86State *env = uc->cpu->env_ptr;
+        TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
 
         /* A linked jump does not write the instruction pointer on its
          * way here: without it the dispatch would run the block that
@@ -286,7 +248,7 @@ void HELPER(x86_check_baked_exit)(void *p, target_ulong exit)
 /* These hooks supply a completed instruction, not a before-instruction
  * event. Stop at its successor unless the observer wrote a different PC.
  * The completed instruction keeps its charge in either case. */
-void HELPER(x86_check_insn)(CPUArchState *env, target_ulong next)
+static void ask_insn(CPUX86State *env, target_ulong next, uintptr_t retaddr)
 {
     uc_engine *uc = env->uc;
     if (cpu_loop_exit_requested(uc->cpu)) {
@@ -294,7 +256,78 @@ void HELPER(x86_check_insn)(CPUArchState *env, target_ulong next)
             env->eip = next;
             uc->skip_sync_pc_on_exit = true;
         }
-        check_run_exit(uc, 0, false, false, GETPC());
+        leave_run(uc, 0, false, UC_ASK_STOP, retaddr);
     }
+}
+#endif
+
+/* The full answer to a question of translated code, which leaves the block or
+ * returns. RETADDR is the host address the question stands at. */
+void uc_ask(CPUArchState *env, target_ulong pc, uint32_t what,
+            uintptr_t retaddr)
+{
+    uc_engine *uc = env->uc;
+    const bool entry = what & UC_ASK_ENTRY;
+
+#ifdef TARGET_I386
+    if (what == UC_ASK_BAKED) {
+        ask_baked(env, pc, retaddr);
+        return;
+    }
+    if (what == UC_ASK_INSN) {
+        ask_insn(env, pc, retaddr);
+        return;
+    }
+#endif
+    /*
+     * Exit addresses are run-specific while translated blocks are cached.
+     * Check at execution time so a block chained during an earlier run cannot
+     * bypass a newly selected exit address. A run with several exits looks
+     * them up out of line.
+     */
+    const bool maybe_exit =
+        unlikely(entry) &&
+        (uc->use_exits ||
+         (uc->nested_level && uc->exits[uc->nested_level - 1] == pc));
+
+    if (unlikely(maybe_exit || cpu_loop_exit_requested(uc->cpu))) {
+        leave_run(uc, pc, entry, what & ~UC_ASK_ENTRY, retaddr);
+    }
+}
+
+/* A backend may answer the common case of these inline and call uc_ask for
+ * the rest (tcg_out_question of the x86 backend). */
+void HELPER(check_entry)(CPUArchState *env, target_ulong pc)
+{
+    uc_ask(env, pc, UC_ASK_ENTRY, GETPC());
+}
+
+/* Behind the callbacks that were told of a block. The run does not end
+ * there: that was asked in front of them. They can have stopped the run or
+ * have changed its list of exits. */
+void HELPER(check_reported)(CPUArchState *env, target_ulong pc)
+{
+    uc_ask(env, pc, UC_ASK_ENTRY, GETPC());
+}
+
+void HELPER(check_stop)(CPUArchState *env)
+{
+    uc_ask(env, 0, UC_ASK_STOP, GETPC());
+}
+
+void HELPER(check_slot)(CPUArchState *env)
+{
+    uc_ask(env, 0, UC_ASK_SLOT, GETPC());
+}
+
+#ifdef TARGET_I386
+void HELPER(x86_check_insn)(CPUX86State *env, target_ulong next)
+{
+    uc_ask(env, next, UC_ASK_INSN, GETPC());
+}
+
+void HELPER(x86_check_baked_exit)(CPUX86State *env, target_ulong exit)
+{
+    uc_ask(env, exit, UC_ASK_BAKED, GETPC());
 }
 #endif

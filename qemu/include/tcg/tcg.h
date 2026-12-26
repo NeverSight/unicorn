@@ -685,7 +685,9 @@ struct TCGContext {
     struct TCGLabelPoolData *pool_labels;
 #endif
 
-    TCGv_i32 delay_slot_flag;
+    /* The instruction in translation is in a delay slot, where a stop waits
+     * for its end. */
+    bool in_delay_slot;
 
     TCGTempSet free_temps[TCG_TYPE_COUNT * 2];
 

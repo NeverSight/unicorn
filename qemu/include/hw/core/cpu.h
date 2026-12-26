@@ -144,6 +144,10 @@ typedef struct CPUClass {
  * for this CPU and return to its top level loop (even in non-icount mode).
  * This allows a single read-compare-cbranch-write sequence to test
  * for both decrementer underflow and exceptions.
+ *
+ * Unicorn does not count instructions here. Its low 16 bits say whether the
+ * current run has a list of exits (uc_ctl_set_exits), which the start of
+ * each block has to look its address up in: see cpu_publish_run.
  */
 typedef union IcountDecr {
     uint32_t u32;

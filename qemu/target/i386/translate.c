@@ -19041,7 +19041,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
 
         if (tb_cflags(s->base.tb) & CF_UC_COUNT) {
             /* A redirected probe must also refund its unused TB tail. */
-            gen_helper_x86_check_stop(tcg_ctx, tcg_ctx->cpu_env);
+            gen_helper_check_stop(tcg_ctx, tcg_ctx->cpu_env);
         } else {
             gen_trace_exit(tcg_ctx);
         }

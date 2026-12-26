@@ -4,7 +4,6 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _mips64el
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_mips64el
 #define unicorn_fill_tlb unicorn_fill_tlb_mips64el
 #define reg_read reg_read_mips64el
 #define reg_write reg_write_mips64el
@@ -597,6 +596,12 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_mips64el
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_mips64el
 #define check_exit_request check_exit_request_mips64el
+#define uc_ask uc_ask_mips64el
+#define uc_publish_run uc_publish_run_mips64el
+#define helper_check_entry helper_check_entry_mips64el
+#define helper_check_reported helper_check_reported_mips64el
+#define helper_check_stop helper_check_stop_mips64el
+#define helper_check_slot helper_check_slot_mips64el
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_mips64el
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_mips64el
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_mips64el
@@ -1284,7 +1289,6 @@
 #define tb_check_code tb_check_code_mips64el
 #define ram_page_or_null ram_page_or_null_mips64el
 #define tb_check_watchpoint tb_check_watchpoint_mips64el
-#define cpu_io_recompile cpu_io_recompile_mips64el
 #define tb_flush_jmp_cache tb_flush_jmp_cache_mips64el
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_mips64el
 #define translator_loop_temp_check translator_loop_temp_check_mips64el

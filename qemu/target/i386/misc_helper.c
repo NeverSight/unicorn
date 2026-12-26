@@ -47,7 +47,7 @@ static QEMU_NOINLINE void x86_count_block_icount(CPUX86State *env,
     uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, tb->pc,
                       tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0));
     if (cpu_loop_exit_requested(uc->cpu)) {
-        helper_x86_check_stop(env);
+        helper_check_stop(env);
     }
 }
 
@@ -71,7 +71,7 @@ static inline QEMU_ALWAYS_INLINE void x86_count_block(CPUX86State *env,
             env->eip = tb->pc - tb->cs_base;
             uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, tb->pc, tb->size);
             if (cpu_loop_exit_requested(uc->cpu)) {
-                helper_x86_check_stop(env);
+                helper_check_stop(env);
             }
         }
         if (icount && (uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT))) {

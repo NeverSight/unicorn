@@ -5,7 +5,8 @@
  * Modified by NeverD contributors, 2026-12-19: identify counted and exit-dependent TBs.
  * Modified by NeverD contributors, 2026-12-24: the bytes of a page that hold
  * no translated code; x86 blocks that check the run's end they hold.
- * Modified by NeverD contributors, 2026-12-25: what a flush compares of a block.
+ * Modified by NeverD contributors, 2026-12-25: what a flush compares of a
+ * block; what translated code asks, and the state a block begins with.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -60,7 +61,6 @@ void restore_state_to_opc(CPUArchState *env, TranslationBlock *tb,
 bool cpu_restore_state(CPUState *cpu, uintptr_t searched_pc, bool will_exit);
 
 void QEMU_NORETURN cpu_loop_exit_noexc(CPUState *cpu);
-void QEMU_NORETURN cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
 TranslationBlock *tb_gen_code(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
                               uint32_t flags, int cflags, bool requested);
@@ -85,6 +85,43 @@ static inline bool cpu_loop_exit_requested(CPUState *cpu)
 {
     return (int32_t)cpu_neg(cpu)->icount_decr.u32 < 0;
 }
+
+/* Puts what translated code asks before it goes on beside the CPU state: a
+ * run publishes it when it starts, and when a run in one of its callbacks
+ * has ended. A callback that changes the exits or the hooks does as well. */
+static inline void cpu_publish_run(CPUState *cpu)
+{
+    const struct uc_struct *uc = cpu->uc;
+    CPUNegativeOffsetState *neg = cpu_neg(cpu);
+
+#ifdef TARGET_I386
+    neg->x86_fast_guard = uc->nested_level != 1 || uc->use_exits ||
+                          uc->active_hook_entries;
+#endif
+    neg->icount_decr.u16.low = uc->use_exits;
+    if (uc->nested_level) {
+        neg->run_exit = uc->exits[uc->nested_level - 1];
+    }
+}
+
+/* What translated code asks (uc_ask). A block asks for a stop and for the
+ * end of the run at its start; the code behind an access or a hook asks for
+ * a stop and for a PC that a callback wrote. */
+enum {
+    UC_ASK_STOP = 0,
+    UC_ASK_SLOT = 1,    /* in a delay slot, where a stop waits for its end */
+    UC_ASK_NEW_PC = 2,  /* where a stop waits, but not a new PC */
+    UC_ASK_ENTRY = 4,   /* also whether the run ends at PC */
+#ifdef TARGET_I386
+    UC_ASK_INSN = 8,    /* behind an instruction that a hook has supplied; PC
+                         * is the next one */
+    UC_ASK_BAKED = 16,  /* whether a block with the halt at PC in it is still
+                         * the one to run */
+#endif
+};
+
+void uc_ask(CPUArchState *env, target_ulong pc, uint32_t what,
+            uintptr_t retaddr);
 
 void cpu_reloading_memory_map(void);
 /**
@@ -340,8 +377,6 @@ struct TranslationBlock {
 
     struct tb_tc tc;
 
-    /* original tb when cflags has CF_NOCACHE */
-    struct TranslationBlock *orig_tb;
     /* first and second physical page containing code. The lower bit
        of the pointer tells the index in page_next[].
        The list is protected by the TB's page('s) lock(s) */

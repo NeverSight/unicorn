@@ -1411,8 +1411,8 @@ static void adjust_hook_entries(uc_engine *uc, int index, int delta)
         uc->hook_mask &= ~(1u << index);
     }
     uc->active_hook_entries += delta;
-    if (uc->refresh_fast_guard) {
-        uc->refresh_fast_guard(uc);
+    if (uc->publish_run) {
+        uc->publish_run(uc);
     }
 }
 
@@ -1693,8 +1693,8 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
            uc->cpu_gpr_size);
     uc->nested_trace = true;
     /* The outer run resumes inside a callback with its own exit. */
-    if (uc->refresh_fast_guard) {
-        uc->refresh_fast_guard(uc);
+    if (uc->publish_run) {
+        uc->publish_run(uc);
     }
     if (timeout && err == UC_ERR_OK) {
         restore_emu_timer(uc, outer_deadline, outer_timeout);
@@ -3224,8 +3224,8 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
                 g_tree_remove_all(uc->ctl_exits);
             }
             uc->use_exits = use_exits != 0;
-            if (uc->refresh_fast_guard) {
-                uc->refresh_fast_guard(uc);
+            if (uc->publish_run) {
+                uc->publish_run(uc);
             }
         } else {
             err = UC_ERR_ARG;

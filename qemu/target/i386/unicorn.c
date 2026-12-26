@@ -20,7 +20,6 @@
 #include "unicorn_common.h"
 #include <unicorn/x86.h> /* needed for uc_x86_mmr */
 #include "unicorn.h"
-#include "fast-guard.h"
 
 /* FPn and STn expose the same two host-endian fields without trailing
  * structure padding, even in unaligned buffers from packed contexts. */
@@ -56,19 +55,6 @@ static void x86_set_pc(struct uc_struct *uc, uint64_t address)
         env->eip = address - env->segs[R_CS].base;
     } else
         env->eip = address;
-}
-
-/* Guarded register exits test this mirror instead of the engine. Only
- * translated blocks read it, and they run only inside cpu_exec, which
- * republishes it at entry. A callback that changes observers, nesting or
- * the exit list republishes it as well. Between runs it may keep the last
- * run's state, which nothing reads. Nonzero keeps every guarded exit on
- * its normal path. */
-static void x86_refresh_fast_guard(struct uc_struct *uc)
-{
-    if (uc->cpu) {
-        x86_publish_fast_guard(uc);
-    }
 }
 
 static uint64_t x86_get_pc(struct uc_struct *uc)
@@ -1864,8 +1850,6 @@ static int x86_cpus_init(struct uc_struct *uc, const char *cpu_model)
     if (cpu == NULL) {
         return -1;
     }
-    /* Start unsafe; the first execution entry republishes the mirror. */
-    x86_refresh_fast_guard(uc);
 
     return 0;
 }
@@ -1954,7 +1938,6 @@ void uc_init(struct uc_struct *uc)
     uc->reg_reset = reg_reset;
     uc->release = x86_release;
     uc->set_pc = x86_set_pc;
-    uc->refresh_fast_guard = x86_refresh_fast_guard;
     uc->get_pc = x86_get_pc;
     uc->stop_interrupt = x86_stop_interrupt;
     uc->insn_hook_validate = x86_insn_hook_validate;
