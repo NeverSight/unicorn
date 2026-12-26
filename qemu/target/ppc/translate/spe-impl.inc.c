@@ -2,6 +2,8 @@
  * translate-spe.c
  *
  * Freescale SPE extension translation
+ *
+ * Modified by NeverD contributors, 2026-12-26: shifts without branches.
  */
 
 /***                           SPE extension                               ***/
@@ -169,55 +171,48 @@ static inline void gen_##name(DisasContext *ctx)                              \
     tcg_temp_free_i32(tcg_ctx, t1);                                                    \
 }
 
-static inline void gen_op_evsrwu(TCGContext *tcg_ctx, TCGv_i32 ret, TCGv_i32 arg1, TCGv_i32 arg2)
-{
-    TCGLabel *l1 = gen_new_label(tcg_ctx);
-    TCGLabel *l2 = gen_new_label(tcg_ctx);
-    TCGv_i32 t0 = tcg_temp_local_new_i32(tcg_ctx);
+/* The six bits of the count reach past the word: 32 to 63 shift all of it
+ * out, which a shift of 64 bits does without a branch. A branch would end
+ * the life of the temporaries the callers above compute in. */
+typedef void SPEShift(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv_i64 arg1,
+                      TCGv_i64 arg2);
 
-    /* No error here: 6 bits are used */
-    tcg_gen_andi_i32(tcg_ctx, t0, arg2, 0x3F);
-    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_GE, t0, 32, l1);
-    tcg_gen_shr_i32(tcg_ctx, ret, arg1, t0);
-    tcg_gen_br(tcg_ctx, l2);
-    gen_set_label(tcg_ctx, l1);
-    tcg_gen_movi_i32(tcg_ctx, ret, 0);
-    gen_set_label(tcg_ctx, l2);
-    tcg_temp_free_i32(tcg_ctx, t0);
+static inline void gen_spe_shift(TCGContext *tcg_ctx, TCGv_i32 ret,
+                                 TCGv_i32 arg1, TCGv_i32 arg2,
+                                 SPEShift *shift, bool is_signed)
+{
+    TCGv_i64 word = tcg_temp_new_i64(tcg_ctx);
+    TCGv_i64 count = tcg_temp_new_i64(tcg_ctx);
+
+    if (is_signed) {
+        tcg_gen_ext_i32_i64(tcg_ctx, word, arg1);
+    } else {
+        tcg_gen_extu_i32_i64(tcg_ctx, word, arg1);
+    }
+    tcg_gen_extu_i32_i64(tcg_ctx, count, arg2);
+    tcg_gen_andi_i64(tcg_ctx, count, count, 0x3F);
+    shift(tcg_ctx, word, word, count);
+    tcg_gen_extrl_i64_i32(tcg_ctx, ret, word);
+    tcg_temp_free_i64(tcg_ctx, count);
+    tcg_temp_free_i64(tcg_ctx, word);
+}
+
+static inline void gen_op_evsrwu(TCGContext *tcg_ctx, TCGv_i32 ret,
+                                 TCGv_i32 arg1, TCGv_i32 arg2)
+{
+    gen_spe_shift(tcg_ctx, ret, arg1, arg2, tcg_gen_shr_i64, false);
 }
 GEN_SPEOP_ARITH2(evsrwu, gen_op_evsrwu);
-static inline void gen_op_evsrws(TCGContext *tcg_ctx, TCGv_i32 ret, TCGv_i32 arg1, TCGv_i32 arg2)
+static inline void gen_op_evsrws(TCGContext *tcg_ctx, TCGv_i32 ret,
+                                 TCGv_i32 arg1, TCGv_i32 arg2)
 {
-    TCGLabel *l1 = gen_new_label(tcg_ctx);
-    TCGLabel *l2 = gen_new_label(tcg_ctx);
-    TCGv_i32 t0 = tcg_temp_local_new_i32(tcg_ctx);
-
-    /* No error here: 6 bits are used */
-    tcg_gen_andi_i32(tcg_ctx, t0, arg2, 0x3F);
-    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_GE, t0, 32, l1);
-    tcg_gen_sar_i32(tcg_ctx, ret, arg1, t0);
-    tcg_gen_br(tcg_ctx, l2);
-    gen_set_label(tcg_ctx, l1);
-    tcg_gen_movi_i32(tcg_ctx, ret, 0);
-    gen_set_label(tcg_ctx, l2);
-    tcg_temp_free_i32(tcg_ctx, t0);
+    gen_spe_shift(tcg_ctx, ret, arg1, arg2, tcg_gen_sar_i64, true);
 }
 GEN_SPEOP_ARITH2(evsrws, gen_op_evsrws);
-static inline void gen_op_evslw(TCGContext *tcg_ctx, TCGv_i32 ret, TCGv_i32 arg1, TCGv_i32 arg2)
+static inline void gen_op_evslw(TCGContext *tcg_ctx, TCGv_i32 ret,
+                                TCGv_i32 arg1, TCGv_i32 arg2)
 {
-    TCGLabel *l1 = gen_new_label(tcg_ctx);
-    TCGLabel *l2 = gen_new_label(tcg_ctx);
-    TCGv_i32 t0 = tcg_temp_local_new_i32(tcg_ctx);
-
-    /* No error here: 6 bits are used */
-    tcg_gen_andi_i32(tcg_ctx, t0, arg2, 0x3F);
-    tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_GE, t0, 32, l1);
-    tcg_gen_shl_i32(tcg_ctx, ret, arg1, t0);
-    tcg_gen_br(tcg_ctx, l2);
-    gen_set_label(tcg_ctx, l1);
-    tcg_gen_movi_i32(tcg_ctx, ret, 0);
-    gen_set_label(tcg_ctx, l2);
-    tcg_temp_free_i32(tcg_ctx, t0);
+    gen_spe_shift(tcg_ctx, ret, arg1, arg2, tcg_gen_shl_i64, false);
 }
 GEN_SPEOP_ARITH2(evslw, gen_op_evslw);
 static inline void gen_op_evrlw(TCGContext *tcg_ctx, TCGv_i32 ret, TCGv_i32 arg1, TCGv_i32 arg2)
