@@ -27,7 +27,9 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data and
-   the condition code around code hooks. */
+   the condition code around code hooks.
+   Modified by NeverD contributors, 2026-12-25: EXECUTE and its target are
+   one instruction to hooks. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -3343,6 +3345,7 @@ static DisasJumpType op_lm32(DisasContext *s, DisasOps *o)
         tcg_temp_free(tcg_ctx, t1);
         return DISAS_NEXT;
     }
+    uc_insn_changes(tcg_ctx);
 
     /* Then load the remaining registers. Page fault can't occur. */
     r3 = (r3 - 1) & 15;
@@ -3390,6 +3393,7 @@ static DisasJumpType op_lmh(DisasContext *s, DisasOps *o)
         tcg_temp_free(tcg_ctx, t1);
         return DISAS_NEXT;
     }
+    uc_insn_changes(tcg_ctx);
 
     /* Then load the remaining registers. Page fault can't occur. */
     r3 = (r3 - 1) & 15;
@@ -3434,6 +3438,7 @@ static DisasJumpType op_lm64(DisasContext *s, DisasOps *o)
         tcg_temp_free(tcg_ctx, t1);
         return DISAS_NEXT;
     }
+    uc_insn_changes(tcg_ctx);
 
     /* Then load the remaining registers. Page fault can't occur. */
     r3 = (r3 - 1) & 15;
@@ -6962,8 +6967,15 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
     }
 
     /* Emit insn_start now that we know the ILEN.  */
+    if (tcg_ctx->stop_check) {
+        /* The check for a stop that uc_insn_start adds comes before the
+         * instruction computes its condition code, and finds it the same
+         * way. */
+        update_cc_op(s);
+    }
     tcg_gen_insn_start(tcg_ctx, s->base.pc_next, s->cc_op, s->ilen);
     s->insn_start = tcg_last_op(tcg_ctx);
+    uc_insn_start(tcg_ctx);
 
     // Unicorn: trace this instruction on request
     if (hooked) {

@@ -1,4 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-23: no PMON monitor helper. */
+/* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
+ * are marked with TCG_CALL_MEMORY. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 
@@ -9,15 +11,15 @@ DEF_HELPER_1(raise_exception_debug, noreturn, env)
 // DEF_HELPER_1(do_semihosting, void, env)
 
 #ifdef TARGET_MIPS64
-DEF_HELPER_4(sdl, void, env, tl, tl, int)
-DEF_HELPER_4(sdr, void, env, tl, tl, int)
+DEF_HELPER_FLAGS_4(sdl, TCG_CALL_MEMORY, void, env, tl, tl, int)
+DEF_HELPER_FLAGS_4(sdr, TCG_CALL_MEMORY, void, env, tl, tl, int)
 #endif
-DEF_HELPER_4(swl, void, env, tl, tl, int)
-DEF_HELPER_4(swr, void, env, tl, tl, int)
+DEF_HELPER_FLAGS_4(swl, TCG_CALL_MEMORY, void, env, tl, tl, int)
+DEF_HELPER_FLAGS_4(swr, TCG_CALL_MEMORY, void, env, tl, tl, int)
 
-DEF_HELPER_3(ll, tl, env, tl, int)
+DEF_HELPER_FLAGS_3(ll, TCG_CALL_MEMORY, tl, env, tl, int)
 #ifdef TARGET_MIPS64
-DEF_HELPER_3(lld, tl, env, tl, int)
+DEF_HELPER_FLAGS_3(lld, TCG_CALL_MEMORY, tl, env, tl, int)
 #endif
 
 DEF_HELPER_3(muls, tl, env, tl, tl)
@@ -199,11 +201,11 @@ DEF_HELPER_1(dvp, tl, env)
 DEF_HELPER_1(evp, tl, env)
 
 /* microMIPS functions */
-DEF_HELPER_4(lwm, void, env, tl, tl, i32)
-DEF_HELPER_4(swm, void, env, tl, tl, i32)
+DEF_HELPER_FLAGS_4(lwm, TCG_CALL_MEMORY, void, env, tl, tl, i32)
+DEF_HELPER_FLAGS_4(swm, TCG_CALL_MEMORY, void, env, tl, tl, i32)
 #ifdef TARGET_MIPS64
-DEF_HELPER_4(ldm, void, env, tl, tl, i32)
-DEF_HELPER_4(sdm, void, env, tl, tl, i32)
+DEF_HELPER_FLAGS_4(ldm, TCG_CALL_MEMORY, void, env, tl, tl, i32)
+DEF_HELPER_FLAGS_4(sdm, TCG_CALL_MEMORY, void, env, tl, tl, i32)
 #endif
 
 DEF_HELPER_2(fork, void, tl, tl)
@@ -1156,9 +1158,9 @@ DEF_HELPER_4(msa_ftint_u_df, void, env, i32, i32, i32)
 DEF_HELPER_4(msa_ffint_s_df, void, env, i32, i32, i32)
 DEF_HELPER_4(msa_ffint_u_df, void, env, i32, i32, i32)
 
-#define MSALDST_PROTO(type)                         \
-DEF_HELPER_3(msa_ld_ ## type, void, env, i32, tl)   \
-DEF_HELPER_3(msa_st_ ## type, void, env, i32, tl)
+#define MSALDST_PROTO(type)                                                  \
+DEF_HELPER_FLAGS_3(msa_ld_ ## type, TCG_CALL_MEMORY, void, env, i32, tl)     \
+DEF_HELPER_FLAGS_3(msa_st_ ## type, TCG_CALL_MEMORY, void, env, i32, tl)
 MSALDST_PROTO(b)
 MSALDST_PROTO(h)
 MSALDST_PROTO(w)

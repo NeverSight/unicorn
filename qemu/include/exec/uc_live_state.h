@@ -70,6 +70,14 @@ static inline bool uc_mid_sequence(CPUArchState *env)
 #endif
 }
 
+/* For a C helper that has stored something, or has written a register that
+ * it began with, and has more accesses to make: a stop that a hook asks for
+ * waits for the end of the instruction from here on. */
+static inline void uc_helper_changes(CPUArchState *env)
+{
+    env_cpu(env)->uc_helper_changed = true;
+}
+
 /* A run that a callback starts leaves its own such state behind, and more
  * of it: the condition of a branch, the instruction set. No register write
  * of the callback puts these back, and the block around it goes on with
@@ -112,6 +120,14 @@ static inline void uc_block_state(CPUArchState *env,
     (void)load;
 #endif
 }
+
+/* Leave the block that called for the PC in the CPU state. */
+QEMU_NORETURN void leave_for_new_pc(uc_engine *uc, uintptr_t retaddr);
+/* Behind the callbacks of an access, with the state in front of the
+ * instruction restored: leaves if one of them gave the run a new PC, or
+ * stopped it where MAY_STOP allows that and the instruction can start over. */
+void leave_at_hook(uc_engine *uc, CPUArchState *env, bool may_stop,
+                   uintptr_t retaddr);
 
 /* Whether the guest translates its own addresses. Its page tables can refuse
  * an access then, which writes its fault registers. */

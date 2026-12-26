@@ -307,6 +307,7 @@ QEMU_NOINLINE bool x86_observed_memory_step(uc_engine *uc,
     if (!sigsetjmp(uc->jmp_bufs[0], 0)) {
         return x86_take_observed_step(uc, step, pc, until);
     }
+    uc->interpreting = false;
     return false;
 }
 

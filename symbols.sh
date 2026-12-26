@@ -11,6 +11,8 @@ CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
 
 COMMON_SYMBOLS="
+leave_for_new_pc \
+leave_at_hook \
 unicorn_fill_tlb \
 reg_read \
 reg_write \
@@ -613,7 +615,11 @@ helper_check_slot_entry \
 helper_check_reported \
 helper_check_stop \
 helper_check_slot \
+helper_check_new_pc \
 helper_uc_traceslot \
+uc_insn_changes \
+uc_insn_start \
+uc_helper_accesses \
 tcg_gen_qemu_ld_i32 \
 tcg_gen_qemu_st_i32 \
 tcg_gen_qemu_ld_i64 \
@@ -1326,6 +1332,7 @@ helper_stqcx_be_parallel \
 "
 
 x86_64_SYMBOLS="
+helper_ins \
 cpu_get_tsc \
 x86_cpu_get_memory_mapping \
 cpu_x86_update_dr7 \

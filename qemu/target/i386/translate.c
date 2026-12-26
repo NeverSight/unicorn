@@ -19,6 +19,8 @@
  * LOOPZ and LOOPNZ keep the flags when the count runs out. LOOP, LOOPZ,
  * LOOPNZ and JECXZ check a target past 64 KiB against the CS limit, and
  * link both of their ways out.
+ * Modified by NeverD contributors, 2026-12-25: an instruction changes
+ * registers and flags behind its last access that can fail or stop the run.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1852,6 +1854,14 @@ static void gen_bpt_io(DisasContext *s, TCGv_i32 t_port, int ot)
 }
 
 
+/* The callback of a port may write the flags. What follows takes them from
+ * the CPU state. */
+static void gen_port_callback(DisasContext *s)
+{
+    gen_update_cc_op(s);
+    set_cc_op(s, CC_OP_DYNAMIC);
+}
+
 static inline void gen_ins(DisasContext *s, MemOp ot)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -1860,14 +1870,15 @@ static inline void gen_ins(DisasContext *s, MemOp ot)
         gen_io_start(tcg_ctx);
     }
     gen_string_movl_A0_EDI(s);
-    /* Note: we must do this dummy write first to be restartable in
-       case of page fault. */
-    tcg_gen_movi_tl(tcg_ctx, s->T0, 0);
-    gen_op_st_v(s, ot, s->T0, s->A0);
     tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_regs[R_EDX]);
     tcg_gen_andi_i32(tcg_ctx, s->tmp2_i32, s->tmp2_i32, 0xffff);
-    gen_helper_in_func(tcg_ctx, ot, s->T0, s->tmp2_i32);
-    gen_op_st_v(s, ot, s->T0, s->A0);
+    gen_port_callback(s);
+    /* QEMU stores a zero first, for a fault of the destination to come before
+     * the port is read. A memory hook would see it, and so would a callback
+     * of the port that looks. */
+    TCGv_i32 size = tcg_const_i32(tcg_ctx, 1 << ot);
+    gen_helper_ins(tcg_ctx, tcg_ctx->cpu_env, s->A0, s->tmp2_i32, size);
+    tcg_temp_free_i32(tcg_ctx, size);
     gen_op_movl_T0_Dshift(s, ot);
     gen_op_add_reg_T0(s, s->aflag, R_EDI);
     gen_bpt_io(s, s->tmp2_i32, ot);
@@ -1889,6 +1900,7 @@ static inline void gen_outs(DisasContext *s, MemOp ot)
     tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_regs[R_EDX]);
     tcg_gen_andi_i32(tcg_ctx, s->tmp2_i32, s->tmp2_i32, 0xffff);
     tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp3_i32, s->T0);
+    gen_port_callback(s);
     gen_helper_out_func(tcg_ctx, ot, s->tmp2_i32, s->tmp3_i32);
     gen_op_movl_T0_Dshift(s, ot);
     gen_op_add_reg_T0(s, s->aflag, R_ESI);
@@ -1949,8 +1961,28 @@ static inline void gen_repz_ ## op(DisasContext *s, MemOp ot,              \
 GEN_REPZ(movs, true, true)
 GEN_REPZ(stos, false, true)
 GEN_REPZ(lods, false, false)
-GEN_REPZ(ins, false, false)
-GEN_REPZ(outs, false, false)
+
+static void gen_repz_port(DisasContext *s, MemOp ot, target_ulong cur_eip,
+                          target_ulong next_eip, bool in)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGLabel *l2;
+
+    gen_update_cc_op(s);
+    gen_rep_a32_start(s, false, false);
+    l2 = gen_jz_ecx_string(s, next_eip);
+    if (in) {
+        gen_ins(s, ot);
+    } else {
+        gen_outs(s, ot);
+    }
+    gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
+    gen_helper_check_new_pc(tcg_ctx, tcg_ctx->cpu_env);
+    if (s->repz_opt) {
+        gen_op_jz_ecx(s, s->aflag, l2);
+    }
+    gen_jmp(s, cur_eip);
+}
 
 /*
  * REPE and REPNE CMPS and SCAS. The processor commits the flags only when
@@ -21420,9 +21452,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         gen_check_io(s, ot, pc_start - s->cs_base, 
                      SVM_IOIO_TYPE_MASK | svm_is_rep(prefixes) | 4);
         if (prefixes & (PREFIX_REPZ | PREFIX_REPNZ)) {
-            gen_repz_ins(s, ot, pc_start - s->cs_base, s->pc - s->cs_base);
+            gen_repz_port(s, ot, pc_start - s->cs_base, s->pc - s->cs_base,
+                          true);
         } else {
             gen_ins(s, ot);
+            gen_insn_hook_exit(s);
             if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
                 gen_jmp(s, s->pc - s->cs_base);
             }
@@ -21435,9 +21469,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         gen_check_io(s, ot, pc_start - s->cs_base,
                      svm_is_rep(prefixes) | 4);
         if (prefixes & (PREFIX_REPZ | PREFIX_REPNZ)) {
-            gen_repz_outs(s, ot, pc_start - s->cs_base, s->pc - s->cs_base);
+            gen_repz_port(s, ot, pc_start - s->cs_base, s->pc - s->cs_base,
+                          false);
         } else {
             gen_outs(s, ot);
+            gen_insn_hook_exit(s);
             if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
                 gen_jmp(s, s->pc - s->cs_base);
             }
@@ -22445,6 +22481,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
         } else {
             TCGv_i32 addend = tcg_const_i32(tcg_ctx, s->pc - pc_start);
+            gen_update_cc_op(s);
+            gen_jmp_im(s, pc_start - s->cs_base);
             gen_helper_sysenter(tcg_ctx, tcg_ctx->cpu_env, addend);
             gen_eob(s);
             tcg_temp_free_i32(tcg_ctx, addend);
@@ -23998,6 +24036,11 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
         HOOK_EXISTS_BOUNDED(dc->uc, UC_HOOK_CODE, dc->base.pc_next)
             ? CC_OP_DYNAMIC
             : dc->cc_op;
+    /* uc_insn_start may add the check for a stop. It comes in front of what
+     * stores the lazy flags for a hook, and restores them the same way. */
+    if (tcg_ctx->stop_check && restore_cc_op == CC_OP_DYNAMIC) {
+        gen_update_cc_op(dc);
+    }
     tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, restore_cc_op);
     dc->insn_start_op = tcg_last_op(tcg_ctx);
     dc->insn_start_cc_op = restore_cc_op;

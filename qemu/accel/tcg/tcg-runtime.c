@@ -351,6 +351,14 @@ void HELPER(uc_traceslot)(CPUArchState *env, uint32_t size, uint32_t index,
     uc_dispatch_trace(env->uc, index, pc, size);
 }
 
+/* Where a stop has to wait, but not a new PC: behind the write of an
+ * instruction that has read what it wrote, and behind an iteration of INS
+ * or OUTS, before the jump to the next one writes over the PC. */
+void HELPER(check_new_pc)(CPUArchState *env)
+{
+    uc_ask(env, 0, UC_ASK_NEW_PC, GETPC());
+}
+
 #ifdef TARGET_I386
 /* Behind a code hook that raised the exit flag: whether to leave the block.
  * It stays if the hook has only started a run of its own. */

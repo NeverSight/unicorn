@@ -98,6 +98,21 @@ enum event {
     NestedRunInReadHook,
 };
 
+static const char *const events[] = {
+    "nothing",
+    "stop in the first code hook",
+    "stop in the last code hook",
+    "stop in the block hook",
+    "stop in the read hook",
+    "stop in the edge hook",
+    "stop in the TLB hook",
+    "stop in the fetch hook",
+    "nested run",
+    "nested run, PC written back",
+    "PC written",
+    "nested run in the read hook",
+};
+
 static struct {
     const struct branch *branch;
     const struct machine *m;
@@ -324,5 +339,50 @@ static void test_delay_slot_steps(void)
     }
 }
 
+static void check_events(enum event first, enum event last)
+{
+    FOREACH_BRANCH (b, before, hooks) {
+        for (enum event event = first; event <= last; event++) {
+            /* A new PC is where hooks are told of the instruction again. */
+            const bool again = event == NestedRunAndPc || event == PcWritten;
+            uc_engine *uc;
+            unsigned runs;
+
+            if ((event == StopInFetchHook || event == StopInTlbHook) &&
+                before != 1) {
+                continue;
+            }
+            uc = machine(b, before, event, hooks);
+            map_data(uc);
+            runs = finish(uc, s.begin, 0);
+            check_end(uc, events[event], runs, before, hooks);
+            /* Each hook is told of the slot, and in no run twice. */
+            for (unsigned i = 0; i < hooks; i++) {
+                const unsigned told =
+                    s.told[hooks == 1 ? event == StopInLastCodeHook : i];
+
+                TEST_CHECK(told >= 1 && told <= runs + again);
+                TEST_MSG("%s, %u in front of a page end, %u code hooks, %s: "
+                         "hook %u is told %u times of the slot in %u runs",
+                         b->name, before, hooks, events[event], i, told, runs);
+            }
+            if (s.happened && event >= NestedRun && event != PcWritten) {
+                const uint64_t nested = read_reg(uc, s.m->nested);
+
+                TEST_CHECK(nested == 2);
+                TEST_MSG("%s, %s: %u instructions of the nested run", b->name,
+                         events[event], (unsigned)nested);
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
+static void test_delay_slot_stops(void)
+{
+    check_events(StopInFirstCodeHook, StopInFetchHook);
+}
+
 TEST_LIST = {{"test_delay_slot_steps", test_delay_slot_steps},
+             {"test_delay_slot_stops", test_delay_slot_stops},
              {NULL, NULL}};

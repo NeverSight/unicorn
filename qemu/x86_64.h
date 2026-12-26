@@ -4,6 +4,8 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _x86_64
 #endif
+#define leave_for_new_pc leave_for_new_pc_x86_64
+#define leave_at_hook leave_at_hook_x86_64
 #define unicorn_fill_tlb unicorn_fill_tlb_x86_64
 #define reg_read reg_read_x86_64
 #define reg_write reg_write_x86_64
@@ -606,7 +608,11 @@
 #define helper_check_reported helper_check_reported_x86_64
 #define helper_check_stop helper_check_stop_x86_64
 #define helper_check_slot helper_check_slot_x86_64
+#define helper_check_new_pc helper_check_new_pc_x86_64
 #define helper_uc_traceslot helper_uc_traceslot_x86_64
+#define uc_insn_changes uc_insn_changes_x86_64
+#define uc_insn_start uc_insn_start_x86_64
+#define uc_helper_accesses uc_helper_accesses_x86_64
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_x86_64
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_x86_64
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_x86_64
@@ -1316,6 +1322,7 @@
 #define tlb_reset_dirty_by_vaddr tlb_reset_dirty_by_vaddr_x86_64
 #define helper_stqcx_le_parallel helper_stqcx_le_parallel_x86_64
 #define helper_stqcx_be_parallel helper_stqcx_be_parallel_x86_64
+#define helper_ins helper_ins_x86_64
 #define cpu_get_tsc cpu_get_tsc_x86_64
 #define x86_cpu_get_memory_mapping x86_cpu_get_memory_mapping_x86_64
 #define cpu_x86_update_dr7 cpu_x86_update_dr7_x86_64

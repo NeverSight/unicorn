@@ -10,6 +10,9 @@
 /* Modified by NeverD contributors, 2026-12-24: a context restore keeps the breakpoints of the debug registers in step. */
 /* Modified by NeverD contributors, 2026-12-24: a new 32-bit engine needs no segment base added;
  * a context leaves the AMX tiles out while they are in their initial state. */
+/* Modified by NeverD contributors, 2026-12-25: a segment register written
+ * behind a stop or a new PC; the exits of a run are published for every
+ * target. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -990,12 +993,18 @@ static QEMU_NOINLINE uc_err x86_load_seg_guarded(CPUX86State *env, int seg,
     const bool exit_request = cs->exit_request;
     const sig_atomic_t tcg_exit_req = cs->tcg_exit_req;
     const uint16_t icount_high = cs->icount_decr_ptr->u16.high;
+    const bool new_pc = uc->skip_sync_pc_on_exit;
+    const uint8_t insn_state = cs->uc_insn_state;
     volatile uc_err ret;
 
     if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
         return UC_ERR_RESOURCE;
     }
     uc->nested_level++;
+    /* The accesses belong to no instruction of the guest that could begin
+     * again. A stop or a new PC, which the callback has asked for in front
+     * of the write or a hook of these accesses asks for, waits. */
+    cs->uc_insn_state = UC_INSN_COMPLETES;
     if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) == 0) {
         ret = uc_check_cpu_x86_load_seg(env, seg, selector);
         if (ret == UC_ERR_OK) {
@@ -1012,11 +1021,18 @@ static QEMU_NOINLINE uc_err x86_load_seg_guarded(CPUX86State *env, int seg,
         cs->can_do_io = can_do_io;
         uc->invalid_addr = invalid_addr;
         uc->invalid_error = invalid_error;
+        uc->skip_sync_pc_on_exit |= new_pc;
         cs->exit_request = exit_request;
         cs->tcg_exit_req = tcg_exit_req;
         cs->icount_decr_ptr->u16.high = icount_high;
+        if (uc->stop_request || uc->skip_sync_pc_on_exit) {
+            break_translation_loop(uc);
+        }
     }
+    cs->uc_insn_state = insn_state;
     uc->nested_level--;
+    /* A run in a callback of that level left the end of the level. */
+    uc->publish_run(uc);
     return ret;
 }
 

@@ -1684,6 +1684,7 @@ static bool tcg_out_question(TCGContext *s, tcg_insn_unit *dest)
         {helper_check_stop, UC_ASK_STOP, JCC_JS, -1},
         {helper_check_entry, UC_ASK_ENTRY, JCC_JNE, JCC_JE},
         {helper_check_reported, UC_ASK_ENTRY, JCC_JNE, -1},
+        {helper_check_new_pc, UC_ASK_NEW_PC, JCC_JS, -1},
         {helper_check_slot, UC_ASK_SLOT, JCC_JS, -1},
         {helper_check_slot_entry, UC_ASK_ENTRY | UC_ASK_NEW_PC, JCC_JNE,
          JCC_JE},

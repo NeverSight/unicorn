@@ -6903,6 +6903,10 @@ static void m68k_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     if (HOOK_EXISTS_BOUNDED(dc->uc, UC_HOOK_CODE, dc->base.pc_next)) {
         update_cc_op(dc);
         dc->cc_op = CC_OP_DYNAMIC;
+    } else if (tcg_ctx->stop_check) {
+        /* The check for a stop that uc_insn_start adds comes before the
+         * instruction flushes its flags, and finds them the same way. */
+        update_cc_op(dc);
     }
     tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, dc->cc_op);
     dc->insn_start_op = tcg_last_op(tcg_ctx);

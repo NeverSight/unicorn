@@ -1657,6 +1657,9 @@ static void tcg_gen_call_info(TCGContext *tcg_ctx, const TCGHelperInfo *info,
     }
 #endif /* TCG_TARGET_EXTEND_ARGS */
 
+    if (unlikely(flags & TCG_CALL_MEMORY)) {
+        uc_helper_accesses(tcg_ctx, true);
+    }
     op = tcg_emit_op(tcg_ctx, INDEX_op_call);
 
     pi = 0;
@@ -1737,6 +1740,10 @@ static void tcg_gen_call_info(TCGContext *tcg_ctx, const TCGHelperInfo *info,
     /* Make sure the fields didn't overflow.  */
     tcg_debug_assert(TCGOP_CALLI(op) == real_args);
     tcg_debug_assert(pi <= ARRAY_SIZE(op->args));
+
+    if (unlikely(flags & TCG_CALL_MEMORY)) {
+        uc_helper_accesses(tcg_ctx, false);
+    }
 
 #if defined(__sparc__) && !defined(__arch64__)
     /* Free all of the parts we allocated above.  */

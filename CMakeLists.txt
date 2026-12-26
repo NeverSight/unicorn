@@ -1327,6 +1327,8 @@ if(UNICORN_HAS_X86)
     list(APPEND UNICORN_TEST_FILE
         test_x86_cmpxchg_flags
         test_x86_resume_flag
+        test_x86_segment_write_requests
+        test_x86_string_ports
     )
 endif()
 if(UNICORN_HAS_ARM)
@@ -1417,7 +1419,9 @@ if(UNICORN_HAS_X86 OR UNICORN_HAS_ARM OR UNICORN_HAS_AARCH64)
 endif()
 # Of all the targets that the library has
 list(APPEND UNICORN_TEST_FILE
+    test_access_callbacks
     test_arm_run_end_wfi
+    test_callback_registers
     test_delay_slots
     test_insn_hooks
     test_nested_run

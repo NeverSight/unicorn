@@ -1,5 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-22: live state around TLB fill
  * callbacks. */
+/* Modified by NeverD contributors, 2026-12-25: a stop or a new PC from a TLB
+ * fill callback leaves in front of the access. */
 #include <stdint.h>
 #include "qemu/osdep.h"
 #include "qemu-common.h"
@@ -67,7 +69,7 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
     bool ret = false;
     struct uc_struct *uc = cs->uc;
     CPUArchState *env = cs->env_ptr;
-    UCLiveState live;
+    UCLiveState live = {0};
     uc_tlb_entry e;
     struct hook *hook;
     HOOK_FOREACH_VAR_DECLARE;
@@ -132,9 +134,12 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
 
     if (ret) {
         tlb_set_page(cs, address & TARGET_PAGE_MASK, e.paddr & TARGET_PAGE_MASK, perms_to_prot(e.perms), mmu_idx, TARGET_PAGE_SIZE);
-        /* The access continues in its block, which keeps its live state
-         * (see uc_live_state.h) until it ends. */
-        if (handled && !uc->stop_request) {
+        if (handled) {
+            if (retaddr) {
+                leave_at_hook(uc, env, true, retaddr);
+            }
+            /* The access continues in its block, which keeps its live state
+             * (see uc_live_state.h) until it ends. */
             uc_live_state_load(env, &live);
         }
         return true;

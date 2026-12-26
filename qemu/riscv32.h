@@ -4,6 +4,8 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _riscv32
 #endif
+#define leave_for_new_pc leave_for_new_pc_riscv32
+#define leave_at_hook leave_at_hook_riscv32
 #define unicorn_fill_tlb unicorn_fill_tlb_riscv32
 #define reg_read reg_read_riscv32
 #define reg_write reg_write_riscv32
@@ -606,7 +608,11 @@
 #define helper_check_reported helper_check_reported_riscv32
 #define helper_check_stop helper_check_stop_riscv32
 #define helper_check_slot helper_check_slot_riscv32
+#define helper_check_new_pc helper_check_new_pc_riscv32
 #define helper_uc_traceslot helper_uc_traceslot_riscv32
+#define uc_insn_changes uc_insn_changes_riscv32
+#define uc_insn_start uc_insn_start_riscv32
+#define uc_helper_accesses uc_helper_accesses_riscv32
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_riscv32
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_riscv32
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_riscv32

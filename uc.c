@@ -1361,6 +1361,9 @@ struct suspended_run {
     int64_t deadline;
     bool stop;
     bool timed_out;
+    bool interpreting;
+    uint8_t insn_state;
+    uint8_t helper_changed;
 };
 
 /* Before a run in a callback. It has a timeout of its own if TIMED, and
@@ -1380,6 +1383,11 @@ static void suspend_run(uc_engine *uc, struct suspended_run *run, bool timed)
     run->deadline = t ? t->deadline : 0;
     run->stop = uc->stop_request;
     run->timed_out = uc->timed_out;
+    run->interpreting = uc->interpreting;
+    uc->interpreting = false;
+    run->insn_state = uc->cpu->uc_insn_state;
+    run->helper_changed = uc->cpu->uc_helper_changed;
+    uc->cpu->uc_insn_state = UC_INSN_STARTS_OVER;
     reset_run(uc);
     if (t) {
         if (timed) {
@@ -1402,6 +1410,9 @@ static void resume_run(uc_engine *uc, const struct suspended_run *run,
     uc->emu_count = run->count;
     uc->emu_counter = run->counter;
     uc->size_recur_mem = run->size_recur_mem;
+    uc->interpreting = run->interpreting;
+    uc->cpu->uc_insn_state = run->insn_state;
+    uc->cpu->uc_helper_changed = run->helper_changed;
     uc->nested_timed_out = uc->timed_out;
     if (timed) {
         uc->timeout = run->timeout;

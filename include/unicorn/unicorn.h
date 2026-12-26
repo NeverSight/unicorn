@@ -2,6 +2,9 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015-2017 */
 /* Modified by NeverD contributors, 2026-12-22: unsigned control fields and
  * the write-after hook. */
+/* Modified by NeverD contributors, 2026-12-25: where a run ends when a
+ * callback stops it, what a failed access leaves, and runs that a callback
+ * starts. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -1120,6 +1123,11 @@ uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
        if uc_emu_start returns without any errors or errors have been handled in
        the callbacks.
 
+ NOTE: A memory access that fails ends the run in front of its instruction.
+       Once the memory is there the instruction can be executed again, and does
+       what it would have done at once. One that loads several registers may
+       have loaded some of them by then.
+
  @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
    for detailed error).
 */
@@ -1131,10 +1139,30 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
  Stop emulation (which was started by uc_emu_start() API.
  This is typically called from callback functions registered via tracing APIs.
 
+ uc_emu_start() at the PC where the run has ended, with bit 0 set for Thumb,
+ MIPS16 and microMIPS code, takes it up again as if it had not been stopped. A
+ callback ends the run
+  - in front of the instruction or block it is called for, from UC_HOOK_CODE
+    and UC_HOOK_BLOCK;
+  - in front of the instruction that makes the access, from the memory hooks,
+    UC_HOOK_TLB_FILL and uc_mmio_map(). The next run executes the instruction
+    from its start and calls these callbacks again. One that has changed what
+    it would read again is completed first, and the run ends behind it;
+  - behind the instruction, from UC_HOOK_INSN and, for a system call, from
+    UC_HOOK_INTR (not called on TriCore, which enters the trap handler);
+  - where the exception has left the PC, from UC_HOOK_INTR for any other one
+    and from UC_HOOK_INSN_INVALID: in front of an instruction that has failed.
+ Between a branch and the instruction in its delay slot (MIPS, SPARC) the run
+ does not end unless that instruction fails: it is completed first. Every hook
+ is told of what is executed before the run ends.
+
+ A callback that writes the PC sends the run there when it returns: the
  instruction it was called for is not executed, or not to its end.
 
  A callback may call uc_emu_start() itself. A stop, @count or @timeout ends
  the run it is for, and the run whose callback started another one goes on
+ when that callback returns, at the PC where it was.
+
  @uc: handle returned by uc_open()
 
  @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum

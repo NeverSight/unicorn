@@ -3,6 +3,8 @@
  *
  * Copyright (c) 2008 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: bounded opcode observers.
+ * Modified by NeverD contributors, 2026-12-25: the code hooks of a delay
+ * slot, and a stop that an opcode hook asks for.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -98,6 +100,9 @@ static inline void gen_uc_traceopcode(TCGContext *tcg_ctx, struct hook *hook,
 //     TCGv_i64 targ2 = arg2;
 // #endif
     gen_helper_uc_traceopcode(tcg_ctx, thook, arg1, arg2, tsz, tuc, tpc);
+    /* A stop that the callback asks for ends the run in front of the next
+     * instruction. */
+    tcg_ctx->stop_check = true;
     tcg_temp_free_i32(tcg_ctx, tsz);
     tcg_temp_free_i64(tcg_ctx, tpc);
     tcg_temp_free_ptr(tcg_ctx, tuc);

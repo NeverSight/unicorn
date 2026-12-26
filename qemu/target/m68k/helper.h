@@ -1,5 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-23: CMP2, and the CHK2
    instruction length; FPSR with the accrued exceptions; FETOXM1. */
+/* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
+   are marked with TCG_CALL_MEMORY. */
 
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
@@ -17,9 +19,9 @@ DEF_HELPER_2(set_sr, void, env, i32)
 DEF_HELPER_3(cf_movec_to, void, env, i32, i32)
 DEF_HELPER_3(m68k_movec_to, void, env, i32, i32)
 DEF_HELPER_2(m68k_movec_from, i32, env, i32)
-DEF_HELPER_4(cas2w, void, env, i32, i32, i32)
-DEF_HELPER_4(cas2l, void, env, i32, i32, i32)
-DEF_HELPER_4(cas2l_parallel, void, env, i32, i32, i32)
+DEF_HELPER_FLAGS_4(cas2w, TCG_CALL_MEMORY, void, env, i32, i32, i32)
+DEF_HELPER_FLAGS_4(cas2l, TCG_CALL_MEMORY, void, env, i32, i32, i32)
+DEF_HELPER_FLAGS_4(cas2l_parallel, TCG_CALL_MEMORY, void, env, i32, i32, i32)
 
 #define dh_alias_fp ptr
 #define dh_ctype_fp FPReg *
@@ -65,12 +67,12 @@ DEF_HELPER_2(set_fpsr, void, env, i32)
 DEF_HELPER_1(get_fpsr, i32, env)
 DEF_HELPER_FLAGS_2(ftst, TCG_CALL_NO_RWG, void, env, fp)
 DEF_HELPER_3(fconst, void, env, fp, i32)
-DEF_HELPER_3(fmovemx_st_predec, i32, env, i32, i32)
-DEF_HELPER_3(fmovemx_st_postinc, i32, env, i32, i32)
-DEF_HELPER_3(fmovemx_ld_postinc, i32, env, i32, i32)
-DEF_HELPER_3(fmovemd_st_predec, i32, env, i32, i32)
-DEF_HELPER_3(fmovemd_st_postinc, i32, env, i32, i32)
-DEF_HELPER_3(fmovemd_ld_postinc, i32, env, i32, i32)
+DEF_HELPER_FLAGS_3(fmovemx_st_predec, TCG_CALL_MEMORY, i32, env, i32, i32)
+DEF_HELPER_FLAGS_3(fmovemx_st_postinc, TCG_CALL_MEMORY, i32, env, i32, i32)
+DEF_HELPER_FLAGS_3(fmovemx_ld_postinc, TCG_CALL_MEMORY, i32, env, i32, i32)
+DEF_HELPER_FLAGS_3(fmovemd_st_predec, TCG_CALL_MEMORY, i32, env, i32, i32)
+DEF_HELPER_FLAGS_3(fmovemd_st_postinc, TCG_CALL_MEMORY, i32, env, i32, i32)
+DEF_HELPER_FLAGS_3(fmovemd_ld_postinc, TCG_CALL_MEMORY, i32, env, i32, i32)
 DEF_HELPER_4(fmod, void, env, fp, fp, fp)
 DEF_HELPER_4(frem, void, env, fp, fp, fp)
 DEF_HELPER_3(fgetexp, void, env, fp, fp)
@@ -121,13 +123,13 @@ DEF_HELPER_2(raise_exception, void, env, i32)
 
 DEF_HELPER_FLAGS_3(bfffo_reg, TCG_CALL_NO_RWG_SE, i32, i32, i32, i32)
 
-DEF_HELPER_FLAGS_4(bfexts_mem, TCG_CALL_NO_WG, i32, env, i32, s32, i32)
-DEF_HELPER_FLAGS_4(bfextu_mem, TCG_CALL_NO_WG, i64, env, i32, s32, i32)
-DEF_HELPER_FLAGS_5(bfins_mem, TCG_CALL_NO_WG, i32, env, i32, i32, s32, i32)
-DEF_HELPER_FLAGS_4(bfchg_mem, TCG_CALL_NO_WG, i32, env, i32, s32, i32)
-DEF_HELPER_FLAGS_4(bfclr_mem, TCG_CALL_NO_WG, i32, env, i32, s32, i32)
-DEF_HELPER_FLAGS_4(bfset_mem, TCG_CALL_NO_WG, i32, env, i32, s32, i32)
-DEF_HELPER_FLAGS_4(bfffo_mem, TCG_CALL_NO_WG, i64, env, i32, s32, i32)
+DEF_HELPER_FLAGS_4(bfexts_mem, TCG_CALL_MEMORY, i32, env, i32, s32, i32)
+DEF_HELPER_FLAGS_4(bfextu_mem, TCG_CALL_MEMORY, i64, env, i32, s32, i32)
+DEF_HELPER_FLAGS_5(bfins_mem, TCG_CALL_MEMORY, i32, env, i32, i32, s32, i32)
+DEF_HELPER_FLAGS_4(bfchg_mem, TCG_CALL_MEMORY, i32, env, i32, s32, i32)
+DEF_HELPER_FLAGS_4(bfclr_mem, TCG_CALL_MEMORY, i32, env, i32, s32, i32)
+DEF_HELPER_FLAGS_4(bfset_mem, TCG_CALL_MEMORY, i32, env, i32, s32, i32)
+DEF_HELPER_FLAGS_4(bfffo_mem, TCG_CALL_MEMORY, i64, env, i32, s32, i32)
 
 DEF_HELPER_3(chk, void, env, s32, s32)
 DEF_HELPER_5(chk2, void, env, s32, s32, s32, s32)

@@ -722,6 +722,8 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
         // byte stores without returning through their cleanup. The next
         // instruction attempt is not part of that recursive memory access.
         uc->size_recur_mem = 0;
+        uc->interpreting = false;
+        cpu->uc_insn_state = UC_INSN_STARTS_OVER;
         assert_no_pages_locked();
     }
 

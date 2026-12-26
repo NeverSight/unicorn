@@ -30,6 +30,7 @@
 #include "exec/helper-proto.h"
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
+#include "exec/uc_live_state.h"
 #include "qemu/int128.h"
 #include "qemu/atomic128.h"
 #include "tcg/tcg.h"
@@ -234,6 +235,7 @@ static void do_access_set_byte(CPUS390XState *env, vaddr vaddr, char **haddr,
 
     if (likely(*haddr)) {
         stb_p(*haddr + offset, byte);
+        uc_helper_changes(env);
         return;
     }
     /*
@@ -241,6 +243,7 @@ static void do_access_set_byte(CPUS390XState *env, vaddr vaddr, char **haddr,
      * page. This is especially relevant to speed up TLB_NOTDIRTY.
      */
     helper_ret_stb_mmu(env, vaddr + offset, byte, oi, ra);
+    uc_helper_changes(env);
     *haddr = tlb_vaddr_to_host(env, vaddr, MMU_DATA_STORE, mmu_idx);
 }
 

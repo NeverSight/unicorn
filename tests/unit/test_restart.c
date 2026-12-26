@@ -272,6 +272,11 @@ static uint64_t read_pc(void)
     return pc;
 }
 
+static void on_code(uc_engine *uc, uint64_t address, uint32_t size,
+                    void *user_data)
+{
+}
+
 static void open_target(const struct insn *insn, int hook_type)
 {
     const struct target *t = insn->target;
@@ -406,7 +411,63 @@ static void test_restart_after_fault(void)
     }
 }
 
+/* A callback stops the run at an access. The run ends in front of the
+ * instruction, or behind it if it could not start over, and never later. */
+static void stop_at_each_access(const struct insn *insn, int hook_type,
+                                bool code_hook)
+{
+    static struct outcome want, got;
+    const uint64_t begin_at = Code | (uint64_t)insn->target->isa_bit;
+    const uint64_t until = Code + insn->size;
+    const char *when = hook_type & UC_HOOK_MEM_READ ? "stop at" : "stop behind";
+    unsigned count;
+    uint64_t pc;
+    uc_hook hook;
+
+    open_target(insn, hook_type);
+    if (code_hook) {
+        OK(uc_hook_add(run.uc, &hook, UC_HOOK_CODE, on_code, NULL, 1, 0));
+    }
+    begin();
+    OK(uc_emu_start(run.uc, begin_at, until, 0, 0));
+    end(&want);
+    count = run.calls < MaxEvents ? run.calls : MaxEvents;
+    TEST_CHECK(count > 0);
+    for (unsigned i = 1; i <= count; i++) {
+        begin();
+        run.stop_at = i;
+        OK(uc_emu_start(run.uc, begin_at, until + Filler / 2, 0, 0));
+        run.stop_at = 0;
+        pc = read_pc();
+        TEST_CHECK(pc == Code || pc == until);
+        TEST_MSG("%s, %s, %s access %u: PC +%llx", insn->target->name,
+                 insn->text, when, i, (unsigned long long)(pc - Code));
+        if (pc == Code) {
+            OK(uc_emu_start(run.uc, begin_at, until, 0, 0));
+        }
+        end(&got);
+        check_same(&got, &want, true, when, i);
+    }
+    close_target();
+}
+
+static void test_restart_after_stop(void)
+{
+    static const int types[] = {
+        UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+        UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE_AFTER,
+    };
+
+    for (size_t i = 0; i < sizeof(insns) / sizeof(insns[0]); i++) {
+        for (int j = 0; j < 4 && uc_arch_supported(insns[i].target->arch);
+             j++) {
+            stop_at_each_access(&insns[i], types[j / 2], j % 2);
+        }
+    }
+}
+
 TEST_LIST = {
     {"test_restart_after_fault", test_restart_after_fault},
+    {"test_restart_after_stop", test_restart_after_stop},
     {NULL, NULL},
 };

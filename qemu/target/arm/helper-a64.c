@@ -30,6 +30,7 @@
 #include "qemu/crc32c.h"
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
+#include "exec/uc_live_state.h"
 #include "qemu/int128.h"
 #include "qemu/atomic128.h"
 #include "tcg/tcg.h"
@@ -561,6 +562,7 @@ uint64_t HELPER(paired_cmpxchg64_le)(CPUARMState *env, uint64_t addr,
     success = int128_eq(oldv, cmpv);
     if (success) {
         helper_le_stq_mmu(env, addr + 0, int128_getlo(newv), oi1, ra);
+        uc_helper_changes(env);
         helper_le_stq_mmu(env, addr + 8, int128_gethi(newv), oi1, ra);
     }
 
@@ -618,6 +620,7 @@ uint64_t HELPER(paired_cmpxchg64_be)(CPUARMState *env, uint64_t addr,
     success = int128_eq(oldv, cmpv);
     if (success) {
         helper_be_stq_mmu(env, addr + 0, int128_gethi(newv), oi1, ra);
+        uc_helper_changes(env);
         helper_be_stq_mmu(env, addr + 8, int128_getlo(newv), oi1, ra);
     }
 

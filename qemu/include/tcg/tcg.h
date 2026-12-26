@@ -414,6 +414,9 @@ typedef TCGv_ptr TCGv_env;
 #define TCG_CALL_NO_SE          TCG_CALL_NO_SIDE_EFFECTS
 #define TCG_CALL_NO_RWG_SE      (TCG_CALL_NO_RWG | TCG_CALL_NO_SE)
 #define TCG_CALL_NO_WG_SE       (TCG_CALL_NO_WG | TCG_CALL_NO_SE)
+/* Helper accesses guest memory. QEMU declares most of these as not writing
+ * globals, but a Unicorn callback inside one can write registers. */
+#define TCG_CALL_MEMORY             0x0010
 
 /* Used to align parameters.  See the comment before tcgv_i32_temp.  */
 #define TCG_CALL_DUMMY_ARG      ((TCGArg)0)
@@ -689,6 +692,14 @@ struct TCGContext {
     /* The instruction in translation is in a delay slot, where a stop waits
      * for its end. */
     bool in_delay_slot;
+    /* What it has done so far: it has read memory; it has changed something
+     * it began with, and can no longer start over. */
+    bool insn_loads;
+    bool insn_changed;
+    /* Its first operation, tcg_gen_insn_start's. */
+    TCGOp *insn_first_op;
+    /* A stop that had to wait is asked for by the next instruction. */
+    bool stop_check;
 
     TCGTempSet free_temps[TCG_TYPE_COUNT * 2];
 
@@ -1618,6 +1629,9 @@ static inline const TCGOpcode *tcg_swap_vecop_list(const TCGOpcode *n)
 bool tcg_can_emit_vecop_list(TCGContext *tcg_ctx, const TCGOpcode *, TCGType, unsigned);
 
 void check_exit_request(TCGContext *tcg_ctx);
+void uc_insn_start(TCGContext *tcg_ctx);
+void uc_insn_changes(TCGContext *tcg_ctx);
+void uc_helper_accesses(TCGContext *tcg_ctx, bool begins);
 
 void tcg_dump_ops(TCGContext *s, bool have_prefs, const char *headline);
 

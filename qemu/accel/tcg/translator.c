@@ -127,6 +127,10 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     /* A fault while fetching code can have ended the last translation in
      * the middle of an instruction. */
     tcg_ctx->in_delay_slot = false;
+    tcg_ctx->insn_loads = false;
+    tcg_ctx->insn_changed = false;
+    tcg_ctx->insn_first_op = NULL;
+    tcg_ctx->stop_check = false;
 
     /* Reset the temp count so that we can identify leaks */
     tcg_clear_temp_count();
@@ -205,6 +209,10 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
 
         ops->insn_start(db, cpu);
         tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
+#ifndef TARGET_S390X
+        /* Its translator starts an instruction once it knows the length. */
+        uc_insn_start(tcg_ctx);
+#endif
 
         /* Pass breakpoint hits to target for further processing */
         if (!db->singlestep_enabled

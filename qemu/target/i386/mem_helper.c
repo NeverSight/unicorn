@@ -3,6 +3,8 @@
  * Modified by NeverD contributors, 2026-12-19: share x86 condition evaluation.
  * Modified by NeverD contributors, 2026-12-24: BOUND takes the address of each
  * bound, and compares with the lower one before it reads the upper one.
+ * Modified by NeverD contributors, 2026-12-25: INS checks its destination
+ * before it reads the port.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -25,6 +27,7 @@
 #include "exec/helper-proto.h"
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
+#include "exec/ioport.h"
 #include "fpu/softfloat.h"
 #include "qemu/host-utils.h"
 #include "qemu/int128.h"
@@ -4722,6 +4725,35 @@ void helper_enter_probe(CPUX86State *env, target_ulong address, uint32_t size)
     if (!x86_probe_write(env, address, size, ra)) {
         cpu_loop_exit_restore(env_cpu(env), ra);
     }
+}
+
+/* INS, without its registers. It checks the destination before it reads the
+ * port, which it cannot read again: from there on the instruction, or the
+ * iteration of it, is completed. */
+void helper_ins(CPUX86State *env, target_ulong address, uint32_t port,
+                uint32_t size)
+{
+    const uintptr_t ra = GETPC();
+    uc_engine *uc = env->uc;
+    const uint8_t state = uc->cpu->uc_insn_state;
+    uint32_t value;
+
+    if (!x86_probe_write(env, address, size, ra)) {
+        cpu_loop_exit_restore(env_cpu(env), ra);
+    }
+    value = size == 1   ? cpu_inb(uc, port, ra)
+            : size == 2 ? cpu_inw(uc, port, ra)
+                        : cpu_inl(uc, port, ra);
+    uc_callback_returns(uc);
+    uc->cpu->uc_insn_state = UC_INSN_COMPLETES;
+    if (size == 1) {
+        cpu_stb_data_ra(env, address, value, ra);
+    } else if (size == 2) {
+        cpu_stw_data_ra(env, address, value, ra);
+    } else {
+        cpu_stl_data_ra(env, address, value, ra);
+    }
+    uc->cpu->uc_insn_state = state;
 }
 
 void helper_apx_push_pop_check(CPUX86State *env, uint32_t desc)

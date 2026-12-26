@@ -31,6 +31,17 @@ static void on_write(uc_engine *uc, uc_mem_type type, uint64_t address,
     }
 }
 
+static bool on_unmapped(uc_engine *uc, uc_mem_type type, uint64_t address,
+                        int size, int64_t value, void *user_data)
+{
+    told.faults++;
+    told.fault = address;
+    if (told.map) {
+        OK(uc_mem_map(uc, address & ~0xfffull, 0x1000, UC_PROT_ALL));
+    }
+    return told.map;
+}
+
 static uc_engine *machine(uint64_t address)
 {
     uc_engine *uc;
@@ -82,5 +93,36 @@ static void test_arm64_dc_zva_write_hook(void)
     }
 }
 
+static void test_arm64_dc_zva_unmapped(void)
+{
+    static const unsigned offsets[] = {0, 0x47, 0xfff};
+
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        for (int map = 0; map < 2; map++) {
+            const uint64_t address = Data + offsets[i];
+            uc_engine *uc = machine(address);
+            uc_hook hook;
+            uint64_t pc = 0;
+
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE_UNMAPPED, on_unmapped,
+                           NULL, 1, 0));
+            told.map = map;
+            uc_assert_err((map ? UC_ERR_OK : UC_ERR_WRITE_UNMAPPED),
+                          uc_emu_start(uc, Code, Code + Length, 0, 0));
+            OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+            TEST_CHECK(told.faults == 1 && told.fault - address + 7 < 8 &&
+                       pc == (uint64_t)Code + (map ? Length : 0));
+            TEST_MSG("%llx: %u faults, at %llx, PC %llx",
+                     (unsigned long long)address, told.faults,
+                     (unsigned long long)told.fault, (unsigned long long)pc);
+            if (map) {
+                check_told(address, "mapped by the callback");
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_arm64_dc_zva_write_hook", test_arm64_dc_zva_write_hook},
+             {"test_arm64_dc_zva_unmapped", test_arm64_dc_zva_unmapped},
              {NULL, NULL}};

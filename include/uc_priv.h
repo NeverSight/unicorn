@@ -510,6 +510,10 @@ struct uc_struct {
      * state that run left, and the code around the callback gets its own
      * back when the callback returns: uc_callback_returns. */
     bool outer_moved;
+    /* The first-pass interpreter runs an instruction: the CPU state is that
+     * of the instruction during its accesses, which have no code address to
+     * restore it from. */
+    bool interpreting;
     struct uc_outer_code outer;
     /* The page a write to translated code's page last asked about, and
      * its descriptor, which lives until tb_cleanup. They stand at the end
@@ -626,6 +630,11 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
     (UC_HOOK_BIT(BLOCK) | UC_HOOK_BIT(BLOCK_ICOUNT) | UC_HOOK_BIT(INSN) |       \
      UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |                   \
      UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))
+
+/* The hooks that are called for an access, in the middle of a block. */
+#define UC_MEMORY_HOOKS                                                        \
+    (UC_HOOK_BIT(MEM_READ) | UC_HOOK_BIT(MEM_WRITE) |                          \
+     UC_HOOK_BIT(MEM_READ_AFTER) | UC_HOOK_BIT(MEM_WRITE_AFTER))
 
 static inline bool uc_x86_trace_eligible(const uc_engine *uc)
 {

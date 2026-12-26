@@ -1300,15 +1300,27 @@ static inline target_ulong scalar_observed_load(CPUX86State *env,
     return value;
 }
 
+/* A plain store starts over behind a stop. One that writes what it has
+ * calculated from MODIFIED memory would do that twice: the instruction is
+ * completed, and scalar_modified asks for the stop. */
 static inline void scalar_observed_store(CPUX86State *env, target_ulong addr,
                                          target_ulong value, bool wide,
-                                         MemOp flags)
+                                         MemOp flags, bool modified)
 {
     cpu_st_flagged_mmuidx_ra(env, addr, value, wide ? MO_TEQ : MO_TEUL, flags,
                              cpu_mmu_index(env, false), 0);
     if (cpu_loop_exit_requested(env_cpu(env))) {
-        helper_check_stop(env);
+        if (modified) {
+            helper_check_new_pc(env);
+        } else {
+            helper_check_stop(env);
+        }
     }
+}
+
+static inline bool scalar_modified(CPUState *cpu, const X86ScalarInsn *op)
+{
+    return op->op == SC_ALU_STORE && unlikely(cpu_loop_exit_requested(cpu));
 }
 
 static void scalar_observed_memory(CPUX86State *env, const X86ScalarInsn *op,
@@ -1318,7 +1330,8 @@ static void scalar_observed_memory(CPUX86State *env, const X86ScalarInsn *op,
     unsigned width = scalar_memory_width(op);
     const MemOp flags = scalar_segment_flags(op);
     if (op->op == SC_STORE) {
-        scalar_observed_store(env, addr, env->regs[op->dst], op->wide, flags);
+        scalar_observed_store(env, addr, env->regs[op->dst], op->wide, flags,
+                              false);
     } else if (op->op == SC_ALU_LOAD || op->op == SC_ALU_STORE) {
         /* TCG captures the source of an RMW before the read. A register
          * destination, however, is read after the load hooks. Keep the
@@ -1338,7 +1351,7 @@ static void scalar_observed_memory(CPUX86State *env, const X86ScalarInsn *op,
             result = (uint32_t)result;
         }
         if (op->op == SC_ALU_STORE) {
-            scalar_observed_store(env, addr, result, op->wide, flags);
+            scalar_observed_store(env, addr, result, op->wide, flags, true);
         } else {
             env->regs[op->dst] = result;
         }
@@ -1572,7 +1585,14 @@ observed_take(uc_engine *uc, const X86ObservedStep *step, uint64_t pc,
         }
     }
     if (memory) {
+        uc->interpreting = true;
         scalar_observed_memory(env, op, step->code64);
+        uc->interpreting = false;
+        if (scalar_modified(cpu, op)) {
+            env->eip = next;
+            observed_stop(uc, cpu);
+            return false;
+        }
     } else if (!scalar_execute(env, op, step->code64, &next, SCALAR_STEP,
                                NULL)) {
         g_assert_not_reached();
@@ -1633,6 +1653,7 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
         return false;
     }
     epoch = uc->api_epoch;
+    uc->interpreting = true;
     tb_exec_lock(uc);
     while (env->eip != uc->exits[0] && !atomic_read(&cpu->exit_request)) {
         target_ulong pc = env->eip;
@@ -1690,6 +1711,10 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
         }
         if (op.op >= SC_LOAD8 && op.op <= SC_ALU_STORE) {
             scalar_observed_memory(env, &op, code64);
+            if (scalar_modified(cpu, &op)) {
+                env->eip = next;
+                helper_check_stop(env);
+            }
         } else if (!scalar_execute(env, &op, code64, &next, SCALAR_PREFIX,
                                    NULL)) {
             g_assert_not_reached();
@@ -1709,6 +1734,7 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
         }
     }
     tb_exec_unlock(uc);
+    uc->interpreting = false;
     return env->eip == uc->exits[0] && !uc->use_exits;
 }
 
