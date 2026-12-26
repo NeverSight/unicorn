@@ -265,6 +265,7 @@ static void ask_insn(CPUX86State *env, target_ulong next, uintptr_t retaddr)
     if (cpu_loop_exit_requested(uc->cpu)) {
         if (!uc->skip_sync_pc_on_exit) {
             env->eip = next;
+            env->eflags &= ~RF_MASK;
             uc->skip_sync_pc_on_exit = true;
         }
         leave_run(uc, 0, false, UC_ASK_STOP, retaddr);

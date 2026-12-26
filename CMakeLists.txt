@@ -1326,6 +1326,7 @@ if(UNICORN_HAS_X86)
         test_ctl_cache_arguments)
     list(APPEND UNICORN_TEST_FILE
         test_x86_cmpxchg_flags
+        test_x86_resume_flag
     )
 endif()
 if(UNICORN_HAS_ARM)

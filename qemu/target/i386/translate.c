@@ -23985,6 +23985,11 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
 
+    /* RF is over with the instruction it was set for. A block of one resets
+     * it at its end. */
+    if (unlikely(dc->base.num_insns == 2 && (dc->flags & HF_RF_MASK))) {
+        gen_helper_reset_rf(tcg_ctx, tcg_ctx->cpu_env);
+    }
     dc->prev_pc = dc->base.pc_next - dc->cs_base;
     /* A code hook materializes lazy flags before the instruction executes.
      * A later memory callback or fault restores this instruction's metadata;
