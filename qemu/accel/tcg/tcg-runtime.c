@@ -10,7 +10,7 @@
  * Modified by NeverD contributors, 2026-12-25: uc_ask answers what translated
  * code asks; the code hooks of a delay slot.
  * Modified by NeverD contributors, 2026-12-26: a counted run ends in front of
- * the next block.
+ * the next block; an exit flag without a reason is not followed.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -252,7 +252,8 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
     /* A stop waits out a delay slot, but a callback's new PC, with the
      * state the callback set, takes effect at once. */
     if (cpu_loop_exit_requested(uc->cpu) &&
-        (!in_delay_slot || uc->skip_sync_pc_on_exit)) {
+        (!in_delay_slot || uc->skip_sync_pc_on_exit) &&
+        !cpu_exit_flag_is_late(uc->cpu)) {
         if (uc->nested_level == 1) {
             /* Only the outermost run owns the executable buffer. */
             tb_exec_unlock(uc);
@@ -433,7 +434,8 @@ uint32_t HELPER(x86_leave_trace)(CPUArchState *env)
     if (uc_fetch_waits(uc)) {
         uc_fetch_again(uc, GETPC(), UC_FETCH_INSN);
     }
-    if (!cpu_loop_exit_requested(uc->cpu) || uc_fetch_waits(uc)) {
+    if (!cpu_loop_exit_requested(uc->cpu) || uc_fetch_waits(uc) ||
+        cpu_exit_flag_is_late(uc->cpu)) {
         return false;
     }
     uc->skip_sync_pc_on_exit = false;

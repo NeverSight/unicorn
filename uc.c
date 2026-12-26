@@ -15,7 +15,9 @@
  * Modified by NeverD contributors, 2026-12-25: the calls that may change
  * something are counted, and the hooks a translator looks at are told
  * apart, for uc_ctl_flush_tb; the end of a run in a callback leaves the
- * count, the stop and the timeout of the run around it alone. */
+ * count, the stop and the timeout of the run around it alone.
+ * Modified by NeverD contributors, 2026-12-26: a stop from another thread at
+ * the beginning of a run is not lost. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
 #include "unicorn/unicorn.h"
@@ -348,6 +350,8 @@ static uc_err uc_init_engine(uc_engine *uc)
 
     uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
 
+    /* Another thread that sees this uses the CPU, to stop a run. */
+    smp_wmb();
     uc->init_done = true;
 
     return UC_ERR_OK;
@@ -1383,6 +1387,9 @@ static void suspend_run(uc_engine *uc, struct suspended_run *run, bool timed)
     run->timeout = uc->timeout;
     run->deadline = t ? t->deadline : 0;
     run->stop = uc->stop_request;
+    if (run->stop) {
+        uc->stop_request = false;
+    }
     run->timed_out = uc->timed_out;
     run->interpreting = uc->interpreting;
     uc->interpreting = false;
@@ -1541,7 +1548,6 @@ x86_observed_repeat(uc_engine *uc, uint64_t begin, uint64_t until, uint64_t pc)
         return false;
     }
     uc->skip_sync_pc_on_exit = false;
-    uc->stop_request = false;
     uc->emu_count = 0;
     uc->scalar_entry = false;
     uc->exits[0] = until;
@@ -1655,7 +1661,6 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
 #endif
     }
     uc->skip_sync_pc_on_exit = false;
-    uc->stop_request = false;
     uc->outer_moved = false;
 
     uc->emu_count = count;
@@ -1830,8 +1835,10 @@ QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
     if (unlikely(uc->nested_level)) {
         return start_nested(uc, begin, until, timeout, count);
     }
-    reset_run(uc);
     UC_INIT(uc);
+    /* A stop from another thread is for this run from here on. */
+    reset_run(uc);
+    uc->stop_request = false;
     uc->nested_level = 1;
     uc->outer_moved = false;
     uc->code_taken = false;
@@ -1879,11 +1886,18 @@ QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
 UNICORN_EXPORT
 uc_err uc_emu_stop(uc_engine *uc)
 {
-    UC_INIT(uc);
+    /* Any thread can call this, and does not see at once that a run begins
+     * or ends: it raises the flag in any case, behind the request. A run
+     * that puts the flag down looks at the request afterwards. api_epoch is
+     * not for other threads to count. */
     uc->stop_request = true;
-    uc_err err = break_translation_loop(uc);
-    restore_jit_state(uc);
-    return err;
+    smp_wmb();
+    if (uc->init_done) {
+        /* What uc_init_engine wrote before it is read after it. */
+        smp_rmb();
+        cpu_exit(uc->cpu);
+    }
+    return UC_ERR_OK;
 }
 
 // return target index where a memory region at the address exists, or could be

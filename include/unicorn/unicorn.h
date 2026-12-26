@@ -1149,6 +1149,8 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 /*
  Stop emulation (which was started by uc_emu_start() API.
  This is typically called from callback functions registered via tracing APIs.
+ Any other thread may call it as well, to end a run that has begun: it has no
+ effect on one that begins later.
 
  uc_emu_start() at the PC where the run has ended, with bit 0 set for Thumb,
  MIPS16 and microMIPS code, takes it up again as if it had not been stopped. A

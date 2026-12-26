@@ -903,6 +903,12 @@ scalar_code_mode(CPUState *cpu, CPUX86State *env, bool code64,
            QTAILQ_EMPTY(&cpu->breakpoints) && QTAILQ_EMPTY(&cpu->watchpoints);
 }
 
+/* For a loop: another thread may ask for the end of the run. */
+static inline bool scalar_exit_asked(CPUState *cpu)
+{
+    return (int32_t)atomic_read(&cpu_neg(cpu)->icount_decr.u32) < 0;
+}
+
 /* A register-only step needs just the current executable translation.
  * The caller checks its exact fetch tag and instruction bytes. Keep data
  * accesses and control transfers behind the full flat-memory guard.
@@ -1217,7 +1223,7 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
         const uint8_t *src = NULL;
         uint8_t *dst;
 
-        if (atomic_read(&cpu->exit_request)) {
+        if (scalar_exit_asked(cpu)) {
             return 0;
         }
         if (out) {
@@ -1481,7 +1487,8 @@ observed_plan(uc_engine *uc, uint64_t pc, uint64_t until, X86ObservedStep *step)
     bool flat = scalar_flat_memory(cpu, env);
     bool first = cpu->stopped && cpu->created && !cpu->stop && flat;
     if ((cpu->stopped && !first) || cpu->halted || cpu->interrupt_request ||
-        cpu->exit_request || cpu->cflags_next_tb != -1 || uc->exit_request ||
+        cpu_loop_exit_requested(cpu) || cpu->cflags_next_tb != -1 ||
+        uc->exit_request ||
         (uc->hook_mask &
          (UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |
           UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))) ||
@@ -1543,6 +1550,23 @@ static void observed_stop(uc_engine *uc, CPUState *cpu)
     cpu->can_do_io = 1;
 }
 
+/* Behind an observer that raised the exit flag. A step that accesses memory
+ * leaves from here, to its exception target; for any other the answer is
+ * whether it ends. */
+static QEMU_NOINLINE bool observed_leaves(uc_engine *uc, CPUState *cpu,
+                                          bool memory)
+{
+    if (memory) {
+        helper_check_stop(cpu->env_ptr);
+        return false;
+    }
+    if (cpu_exit_flag_is_late(cpu)) {
+        return false;
+    }
+    observed_stop(uc, cpu);
+    return true;
+}
+
 /* A step is a block of one instruction. Out of line so that block hooks
  * keep their code. Returns false if an observer stopped the run. */
 static QEMU_NOINLINE bool observed_step_icount(uc_engine *uc, CPUState *cpu,
@@ -1550,14 +1574,7 @@ static QEMU_NOINLINE bool observed_step_icount(uc_engine *uc, CPUState *cpu,
 {
     uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, pc, 1,
                       memory ? UC_NO_RETADDR : UC_NO_CATCH);
-    if (cpu_loop_exit_requested(cpu)) {
-        if (memory) {
-            helper_check_stop(cpu->env_ptr);
-        }
-        observed_stop(uc, cpu);
-        return false;
-    }
-    return true;
+    return !cpu_loop_exit_requested(cpu) || !observed_leaves(uc, cpu, memory);
 }
 
 /* A memory operation can fault and needs the caller's exception target,
@@ -1588,11 +1605,7 @@ observed_take(uc_engine *uc, const X86ObservedStep *step, uint64_t pc,
     if (uc->hook_mask & UC_HOOK_BIT(BLOCK)) {
         uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, pc, step->size,
                           memory ? UC_NO_RETADDR : UC_NO_CATCH);
-        if (cpu_loop_exit_requested(cpu)) {
-            if (memory) {
-                helper_check_stop(env);
-            }
-            observed_stop(uc, cpu);
+        if (cpu_loop_exit_requested(cpu) && observed_leaves(uc, cpu, memory)) {
             return false;
         }
     }
@@ -1604,11 +1617,7 @@ observed_take(uc_engine *uc, const X86ObservedStep *step, uint64_t pc,
     if (uc->hook_mask & UC_HOOK_BIT(CODE)) {
         uc_dispatch_trace(uc, UC_HOOK_CODE_IDX, pc, step->size,
                           memory ? UC_NO_RETADDR : UC_NO_CATCH);
-        if (cpu_loop_exit_requested(cpu)) {
-            if (memory) {
-                helper_check_stop(env);
-            }
-            observed_stop(uc, cpu);
+        if (cpu_loop_exit_requested(cpu) && observed_leaves(uc, cpu, memory)) {
             return false;
         }
     }
@@ -1651,7 +1660,6 @@ QEMU_ALIGNED(64) bool x86_observed_step(uc_engine *uc, uint64_t pc,
     X86ObservedStep step;
     bool done;
 
-    uc->stop_request = false;
     if (!observed_plan(uc, pc, until, &step)) {
         return false;
     }
@@ -1683,7 +1691,7 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
     epoch = uc->api_epoch;
     uc->interpreting = true;
     tb_exec_lock(uc);
-    while (env->eip != uc->exits[0] && !atomic_read(&cpu->exit_request)) {
+    while (env->eip != uc->exits[0] && !scalar_exit_asked(cpu)) {
         target_ulong pc = env->eip;
         unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
         const uint8_t *code;
@@ -1782,7 +1790,7 @@ bool x86_run_scalar(CPUState *cpu)
     if (uc->active_hook_entries) {
         return scalar_traced_prefix(cpu, env, code64);
     }
-    while (pc != until && !atomic_read(&cpu->exit_request)) {
+    while (pc != until && !scalar_exit_asked(cpu)) {
         X86ScalarInsn insn;
         unsigned offset = pc & ~TARGET_PAGE_MASK;
         unsigned available = TARGET_PAGE_SIZE - offset;
@@ -2087,7 +2095,7 @@ QEMU_ALIGNED(64) bool x86_resident_scalar(uc_engine *uc, uint64_t pc,
     }
     bool flat = scalar_flat_memory(cpu, env);
     if (cpu->stopped || cpu->halted || cpu->interrupt_request ||
-        cpu->exit_request || cpu->cflags_next_tb != -1 || uc->stop_request ||
+        cpu_loop_exit_requested(cpu) || cpu->cflags_next_tb != -1 ||
         uc->exit_request || !scalar_cpu_mode(cpu, env, code64) ||
         (!step && (!flat || count > X86_SHORT_MAX_INSNS))) {
         return false;

@@ -7,6 +7,8 @@
  * no translated code; x86 blocks that check the run's end they hold.
  * Modified by NeverD contributors, 2026-12-25: what a flush compares of a
  * block; what translated code asks, and the state a block begins with.
+ * Modified by NeverD contributors, 2026-12-26: the exit flag that another
+ * thread raises.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -84,6 +86,35 @@ void QEMU_NORETURN cpu_loop_exit_atomic(CPUState *cpu, uintptr_t pc);
 static inline bool cpu_loop_exit_requested(CPUState *cpu)
 {
     return (int32_t)cpu_neg(cpu)->icount_decr.u32 < 0;
+}
+
+/* Puts the exit flag down and returns whether a stop is asked for, which
+ * raises it again. Any thread can ask for one (uc_emu_stop): it sets the
+ * request first and raises the flag then, once. So whoever puts the flag down
+ * looks at the request behind that. */
+static inline bool cpu_take_exit_flag(CPUState *cpu)
+{
+    cpu_neg(cpu)->icount_decr.u16.high = 0;
+    smp_mb();
+    if (likely(!cpu->uc->stop_request)) {
+        return false;
+    }
+    cpu_neg(cpu)->icount_decr.u16.high = -1;
+    return true;
+}
+
+/* Whether the exit flag is up for no reason: no request, no interrupt, and no
+ * fetch that has failed. A run can end by a stop before the thread that has
+ * asked for it raises the flag, which is then up in the next run. Nothing
+ * leaves its block for that: the hooks of the instruction there have been
+ * called. */
+static inline bool cpu_exit_flag_is_late(CPUState *cpu)
+{
+    const struct uc_struct *uc = cpu->uc;
+
+    return !uc_requests(uc) && !uc->invalid_error &&
+           cpu->exception_index == -1 && !cpu->interrupt_request &&
+           !cpu_take_exit_flag(cpu);
 }
 
 /* Puts what translated code asks before it goes on beside the CPU state: a

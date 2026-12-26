@@ -9,6 +9,8 @@
  * uc_ctl sets.
  * Modified by NeverD contributors, 2026-12-25: a run in a callback notes
  * where the blocks of the runs around it end.
+ * Modified by NeverD contributors, 2026-12-26: what a run that has ended
+ * leaves for a stop from another thread.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -123,8 +125,6 @@ static QEMU_ALIGNED(64) int tcg_cpu_exec(struct uc_struct *uc)
 
             // quit current TB but continue emulating?
             if (uc->quit_request && !uc->stop_request) {
-                // reset stop_request
-                uc->stop_request = false;
                 /* No block is running, and the CPU has the PC that the
                  * callback wrote. Where the callback had not run inside a
                  * block, or the block ended behind it, this stayed set, and
@@ -166,7 +166,11 @@ static QEMU_ALIGNED(64) int tcg_cpu_exec(struct uc_struct *uc)
     }
     uc->exit_request = 0;
     uc->cpu->exit_request = 0;
-    uc->cpu->icount_decr_ptr->u16.high = 0;
+    if (uc->cpu->icount_decr_ptr->u16.high) {
+        uc->cpu->icount_decr_ptr->u16.high = 0;
+        /* A stop of the next run raises the flag behind this. */
+        smp_wmb();
+    }
     uc->cpu->tcg_exit_req = 0;
 
     return finish;

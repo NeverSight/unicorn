@@ -26,7 +26,8 @@
  *  compared with memory when it is looked up; a stop waits in a delay slot;
  *  the PC behind the system calls of every target.
  *  Modified by NeverD contributors, 2026-12-26: a run ends before the next
- *  block is looked up; m68k RTE is no longer finished here.
+ *  block is looked up; m68k RTE is no longer finished here; the exit flag
+ *  and a stop from another thread.
  */
 
 #include "qemu/osdep.h"
@@ -572,10 +573,15 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 
     /* Clear the interrupt flag now since we're processing
      * cpu->interrupt_request and cpu->exit_request.
-     * Ensure zeroing happens before reading cpu->exit_request or
-     * cpu->interrupt_request (see also smp_wmb in cpu_exit())
+     * Where it is down nothing is stored, which could take back what another
+     * thread asks for at this moment. A stop leaves it up, for the end of the
+     * run to put down. That thread's cpu->exit_request may be lost, as a run
+     * resets it when it begins: the stop itself counts.
      */
-    cpu_neg(cpu)->icount_decr.u16.high = 0;
+    if (cpu_neg(cpu)->icount_decr.u16.high &&
+        (cpu->uc->stop_request || cpu_take_exit_flag(cpu))) {
+        cpu->exit_request = 1;
+    }
 
     if (unlikely(cpu->interrupt_request)) {
         int interrupt_request;

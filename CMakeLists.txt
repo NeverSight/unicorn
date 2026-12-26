@@ -1444,6 +1444,7 @@ list(APPEND UNICORN_TEST_FILE
     test_nested_state
     test_restart
     test_run_end_blocks
+    test_stop_threads
     test_syscall_resume
 )
 set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_ctl)

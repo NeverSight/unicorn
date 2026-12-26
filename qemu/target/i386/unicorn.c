@@ -1025,6 +1025,7 @@ static QEMU_NOINLINE uc_err x86_load_seg_guarded(CPUX86State *env, int seg,
         cs->exit_request = exit_request;
         cs->tcg_exit_req = tcg_exit_req;
         cs->icount_decr_ptr->u16.high = icount_high;
+        smp_mb();
         if (uc->stop_request || uc->skip_sync_pc_on_exit) {
             break_translation_loop(uc);
         }

@@ -10,6 +10,9 @@
  *
  * See docs/atomics.txt for discussion about the guarantees each
  * atomic primitive is meant to provide.
+ *
+ * Modified by NeverD contributors, 2026-12-26: barriers between the thread
+ * that runs the guest and one that stops it.
  */
 
 #ifndef QEMU_ATOMIC_H
@@ -17,10 +20,31 @@
 
 #include "qemu/compiler.h"
 
+/* One thread runs the guest, but any thread can stop it, that of the timer
+ * among them: see cpu_take_exit_flag. */
+#ifdef _MSC_VER
+#include <intrin.h>
+#if defined(_M_IX86) || defined(_M_X64)
+static inline void smp_mb(void)
+{
+    long any = 0;
+
+    _InterlockedOr(&any, 0);
+}
+#define smp_wmb() _ReadWriteBarrier()
+#define smp_rmb() _ReadWriteBarrier()
+#else
+#define smp_mb() __dmb(_ARM64_BARRIER_ISH)
+#define smp_wmb() smp_mb()
+#define smp_rmb() smp_mb()
+#endif
+#else
+#define smp_mb() __sync_synchronize()
+#define smp_wmb() __atomic_thread_fence(__ATOMIC_RELEASE)
+#define smp_rmb() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#endif
+
 // we do not really support multiple CPUs, so we dont care
-#define smp_mb()
-#define smp_wmb()
-#define smp_rmb()
 #define barrier()
 
 /* The variable that receives the old value of an atomically-accessed
