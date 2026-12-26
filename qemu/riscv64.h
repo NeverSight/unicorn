@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _riscv64
 #endif
 #define leave_for_new_pc leave_for_new_pc_riscv64
+#define leave_to_begin_again leave_to_begin_again_riscv64
 #define leave_at_hook leave_at_hook_riscv64
 #define unicorn_fill_tlb unicorn_fill_tlb_riscv64
 #define reg_read reg_read_riscv64

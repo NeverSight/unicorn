@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _arm
 #endif
 #define leave_for_new_pc leave_for_new_pc_arm
+#define leave_to_begin_again leave_to_begin_again_arm
 #define leave_at_hook leave_at_hook_arm
 #define unicorn_fill_tlb unicorn_fill_tlb_arm
 #define reg_read reg_read_arm

@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _ppc
 #endif
 #define leave_for_new_pc leave_for_new_pc_ppc
+#define leave_to_begin_again leave_to_begin_again_ppc
 #define leave_at_hook leave_at_hook_ppc
 #define unicorn_fill_tlb unicorn_fill_tlb_ppc
 #define reg_read reg_read_ppc

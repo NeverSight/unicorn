@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _m68k
 #endif
 #define leave_for_new_pc leave_for_new_pc_m68k
+#define leave_to_begin_again leave_to_begin_again_m68k
 #define leave_at_hook leave_at_hook_m68k
 #define unicorn_fill_tlb unicorn_fill_tlb_m68k
 #define reg_read reg_read_m68k

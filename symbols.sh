@@ -12,6 +12,7 @@ SOURCE_DIR=$(dirname ${CMD_PATH})
 
 COMMON_SYMBOLS="
 leave_for_new_pc \
+leave_to_begin_again \
 leave_at_hook \
 unicorn_fill_tlb \
 reg_read \

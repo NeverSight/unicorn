@@ -142,9 +142,7 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
     if (ret) {
         tlb_set_page(cs, address & TARGET_PAGE_MASK, e.paddr & TARGET_PAGE_MASK, perms_to_prot(e.perms), mmu_idx, TARGET_PAGE_SIZE);
         if (handled && uc_lazy_flags_resume(env, &flags) && retaddr) {
-            /* Begin the instruction again, with the flags that the
-             * callback wrote. */
-            leave_for_new_pc(uc, retaddr);
+            leave_to_begin_again(uc, retaddr);
         }
         if (handled) {
             /* Without RETADDR it is the look-up of the next block, or an

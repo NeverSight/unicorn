@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _tricore
 #endif
 #define leave_for_new_pc leave_for_new_pc_tricore
+#define leave_to_begin_again leave_to_begin_again_tricore
 #define leave_at_hook leave_at_hook_tricore
 #define unicorn_fill_tlb unicorn_fill_tlb_tricore
 #define reg_read reg_read_tricore

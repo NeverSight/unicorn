@@ -1126,6 +1126,26 @@ QEMU_NORETURN QEMU_NOINLINE void leave_for_new_pc(uc_engine *uc,
     cpu_loop_exit(uc->cpu);
 }
 
+/* The code of the block would not see the flags that a callback has written.
+ * The instruction begins again, in a block that starts with them. It has done
+ * nothing yet, and counts once. With a new PC from the callback it does not
+ * begin again, and has been counted. */
+QEMU_NORETURN QEMU_NOINLINE void leave_to_begin_again(uc_engine *uc,
+                                                      uintptr_t retaddr)
+{
+#ifdef TARGET_I386
+    const TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
+    const bool charged = uc->count_hook || (tb_cflags(tb) & CF_UC_COUNT);
+#else
+    const bool charged = true;
+#endif
+
+    if (uc->emu_count && charged && !uc->skip_sync_pc_on_exit) {
+        uc->emu_counter--;
+    }
+    leave_for_new_pc(uc, retaddr);
+}
+
 /* A stop is asked for: whether the run leaves in front of the access, whose
  * hooks are being called, and leaves the instruction to the run that comes
  * next. It has done nothing that it would not do again, for any access of it
@@ -1248,10 +1268,7 @@ static QEMU_NOINLINE bool event_handled(uc_engine *uc, uc_hook_idx index,
     if (handled) {
         uc->invalid_error = UC_ERR_OK;
         if (uc_lazy_flags_resume(env, &flags) && retaddr) {
-            /* The code of the block would not see the flags the callback
-             * wrote. The instruction has done nothing yet: it begins again,
-             * in a block that starts with them. */
-            leave_for_new_pc(uc, retaddr);
+            leave_to_begin_again(uc, retaddr);
         }
         hook_resume(uc, env, sync, false, retaddr);
     }

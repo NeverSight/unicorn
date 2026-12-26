@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _mips64
 #endif
 #define leave_for_new_pc leave_for_new_pc_mips64
+#define leave_to_begin_again leave_to_begin_again_mips64
 #define leave_at_hook leave_at_hook_mips64
 #define unicorn_fill_tlb unicorn_fill_tlb_mips64
 #define reg_read reg_read_mips64

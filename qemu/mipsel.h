@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _mipsel
 #endif
 #define leave_for_new_pc leave_for_new_pc_mipsel
+#define leave_to_begin_again leave_to_begin_again_mipsel
 #define leave_at_hook leave_at_hook_mipsel
 #define unicorn_fill_tlb unicorn_fill_tlb_mipsel
 #define reg_read reg_read_mipsel

@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _x86_64
 #endif
 #define leave_for_new_pc leave_for_new_pc_x86_64
+#define leave_to_begin_again leave_to_begin_again_x86_64
 #define leave_at_hook leave_at_hook_x86_64
 #define unicorn_fill_tlb unicorn_fill_tlb_x86_64
 #define reg_read reg_read_x86_64

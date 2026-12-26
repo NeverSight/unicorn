@@ -187,6 +187,8 @@ bool uc_lazy_flags_changed(CPUArchState *env, const UCLazyFlags *flags);
 
 /* Leave the block that called for the PC in the CPU state. */
 QEMU_NORETURN void leave_for_new_pc(uc_engine *uc, uintptr_t retaddr);
+/* The same for the instruction itself, with the flags that a callback wrote. */
+QEMU_NORETURN void leave_to_begin_again(uc_engine *uc, uintptr_t retaddr);
 /* Behind the callbacks of an access, with the state in front of the
  * instruction restored: leaves if one of them gave the run a new PC, or
  * stopped it where MAY_STOP allows that and the instruction can start over. */

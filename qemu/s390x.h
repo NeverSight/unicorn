@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _s390x
 #endif
 #define leave_for_new_pc leave_for_new_pc_s390x
+#define leave_to_begin_again leave_to_begin_again_s390x
 #define leave_at_hook leave_at_hook_s390x
 #define unicorn_fill_tlb unicorn_fill_tlb_s390x
 #define reg_read reg_read_s390x
