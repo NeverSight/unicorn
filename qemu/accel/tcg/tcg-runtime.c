@@ -206,6 +206,14 @@ bool uc_lazy_flags_changed(CPUArchState *env, const UCLazyFlags *flags)
 }
 #endif
 
+/* Whether a callback has written the PC. A block that is entered then is not
+ * where the run goes on: the callback mapped its page, when the block was
+ * looked up. */
+static inline bool new_pc_waits(uc_engine *uc)
+{
+    return uc->skip_sync_pc_on_exit && cpu_loop_exit_requested(uc->cpu);
+}
+
 /* The exits, out of line: the checks run at every block start and after
  * every callback, and keep no stack frame this way. */
 static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
@@ -213,7 +221,7 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
                                     uint32_t in_delay_slot, uintptr_t retaddr)
 {
     uc_callback_returns(uc);
-    if (check_exit_address && uc_addr_is_exit(uc, pc)) {
+    if (check_exit_address && !new_pc_waits(uc) && uc_addr_is_exit(uc, pc)) {
         TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
 
         tcg_debug_assert(tb && tb->pc == pc);
@@ -244,7 +252,8 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
 
         if (uc->skip_sync_pc_on_exit) {
 #ifdef TARGET_I386
-            if (uc->emu_count > 1 && !uc->count_hook) {
+            /* A block is charged behind the question at its start. */
+            if (!check_exit_address && uc->emu_count > 1 && !uc->count_hook) {
                 x86_refund_redirect(uc->cpu, retaddr);
             }
 #endif
@@ -266,6 +275,10 @@ static void ask_baked(CPUX86State *env, target_ulong exit, uintptr_t retaddr)
 {
     uc_engine *uc = env->uc;
 
+    uc_callback_returns(uc);
+    if (unlikely(new_pc_waits(uc))) {
+        leave_run(uc, 0, true, UC_ASK_STOP, retaddr);
+    }
     if (unlikely(!uc_addr_is_exit(uc, exit))) {
         TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
 

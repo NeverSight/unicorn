@@ -1791,6 +1791,7 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
     /* What a callback asked for behind the last instruction, as one that maps
      * the address the run ended at, is not for the outer run. */
     uc->skip_sync_pc_on_exit = false;
+    uc->quit_request = false;
     uc->cpu->exit_request = 0;
     uc->cpu->icount_decr_ptr->u16.high = -1;
     /* The outer run resumes inside a callback with its own exit. */

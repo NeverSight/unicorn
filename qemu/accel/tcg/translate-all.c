@@ -1408,13 +1408,18 @@ static void invalidate_virtual_range(struct uc_struct *uc, uint64_t start_addr,
         }
         start &= (target_ulong)(-1);
     } else {
-        /* The caller's own TLB decides, and may refuse. */
+        const uint8_t insn_state = uc->cpu->uc_insn_state;
+
+        /* The caller's own TLB decides, and may refuse. What its hook asks
+         * for is for the run, and waits. */
         uc->nested_level++;
+        uc->cpu->uc_insn_state = UC_INSN_COMPLETES;
         if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) != 0) {
             // We a get cpu fault in get_page_addr_code, ignore it.
             uc->invalid_addr = invalid_addr;
             uc->invalid_error = invalid_error;
             uc->nested_level--;
+            uc->cpu->uc_insn_state = insn_state;
             cpu_publish_run(uc->cpu);
             return;
         }
@@ -1428,6 +1433,7 @@ static void invalidate_virtual_range(struct uc_struct *uc, uint64_t start_addr,
         // HVA -> HPA via host mmu)
         start = get_page_addr_code(uc->cpu->env_ptr, start_addr) & (target_ulong)(-1);
 
+        uc->cpu->uc_insn_state = insn_state;
         uc->nested_level--;
         /* A run in a callback of that level left the end of the level. */
         cpu_publish_run(uc->cpu);

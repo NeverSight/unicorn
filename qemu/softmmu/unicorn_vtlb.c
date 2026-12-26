@@ -11,6 +11,7 @@
 
 #include <stdio.h>
 
+/* A PC that a callback has written stays. */
 static void raise_mmu_exception(CPUState *cs, target_ulong address,
                                 int rw, uintptr_t retaddr)
 {
@@ -29,6 +30,10 @@ static void raise_mmu_exception(CPUState *cs, target_ulong address,
     }
     cs->uc->invalid_addr = address;
     cpu_exit(cs->uc->cpu);
+    if (cs->uc->skip_sync_pc_on_exit) {
+        cs->uc->skip_sync_pc_on_exit = false;
+        retaddr = 0;
+    }
     cpu_loop_exit_restore(cs, retaddr);
 }
 
@@ -142,7 +147,9 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
             leave_for_new_pc(uc, retaddr);
         }
         if (handled) {
-            if (retaddr) {
+            /* Without RETADDR it is the look-up of the next block, or an
+             * access that no instruction of the guest makes. */
+            if (retaddr || (rw == MMU_INST_FETCH && !probe)) {
                 leave_at_hook(uc, env, true, retaddr);
             }
             /* The access continues in its block, which keeps its live state
