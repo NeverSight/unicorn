@@ -91,8 +91,13 @@ static inline void uc_block_state(CPUArchState *env,
         env->condexec_bits = state[0];
         env->thumb = state[1];
     } else {
+        const uc_engine *uc = env->uc;
+
         state[0] = env->condexec_bits;
         state[1] = env->thumb;
+        /* what the callback has found, which it may have replaced */
+        state[2] = uc->it_state_written >= 0 ? uc->it_state_before
+                                             : env->condexec_bits;
     }
 #elif defined(TARGET_MIPS)
     const uint32_t mask = MIPS_HFLAG_BMASK | MIPS_HFLAG_M16;

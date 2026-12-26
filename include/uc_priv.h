@@ -450,6 +450,10 @@ struct uc_struct {
                       // details.
 
     int thumb; // thumb mode for ARM
+    /* The IT state that register writes have given an ARM CPU since the last
+     * write of the PC, or -1, and the one it had in front of them. */
+    int it_state_written;
+    int it_state_before;
     MemoryRegion **mapped_blocks;
     uint32_t mapped_block_count;
     uint32_t mapped_mmio_count;
@@ -510,6 +514,9 @@ struct uc_struct {
      * state that run left, and the code around the callback gets its own
      * back when the callback returns: uc_callback_returns. */
     bool outer_moved;
+    /* The callback has written what outer.block_state holds since that run
+     * ended: ARM's CPSR, with the IT state and the instruction set. */
+    bool outer_state_written;
     /* The first-pass interpreter runs an instruction: the CPU state is that
      * of the instruction during its accesses, which have no code address to
      * restore it from. */

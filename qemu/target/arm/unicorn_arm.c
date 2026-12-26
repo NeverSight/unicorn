@@ -6,7 +6,8 @@
  * Modified by NeverD contributors, 2026-12-23: YIELD and WFE do not stop a
  * run; a run's exit keeps the Thumb state; register access in a context keeps
  * to its state. */
-/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
+/* Modified by NeverD contributors, 2026-12-25: the IT state follows the
+ * PC. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -146,9 +147,112 @@ static uint32_t v7m_mrs_xpsr(CPUARMState *env, uint32_t reg)
     return xpsr_read(env) & mask;
 }
 
+/* The IT state and the instruction set have been written, which a run that a
+ * callback starts leaves changed: the callback's own write holds. BEFORE is
+ * the IT state that was replaced. One that is written back as the callback
+ * has found it is no new one, whatever has been written in between. */
+static void note_block_state(CPUARMState *env, uint32_t before)
+{
+    uc_engine *uc = env->uc;
+
+    if (!uc) {
+        /* env is a context */
+        return;
+    }
+    if (uc->it_state_written < 0) {
+        uc->it_state_before = uc_outer_insn(uc) && !uc->outer_state_written
+                                  ? uc->outer.block_state[2]
+                                  : before;
+    }
+    uc->it_state_written = env->condexec_bits != uc->it_state_before
+                               ? env->condexec_bits
+                               : -1;
+    uc->outer_state_written = true;
+}
+
+/* As arm_lduw_code, without a TLB fill, which can call hooks. */
+static bool read_thumb_code(CPUARMState *env, uint32_t addr, uint16_t *insn)
+{
+    uc_engine *uc = env->uc;
+    CPUState *cs = env_cpu(env);
+    const bool swapped = arm_sctlr_b(env);
+    CPUTLBEntry *entry;
+    uint8_t code[2];
+
+    if (swapped) {
+        addr ^= 2;
+    }
+    entry = tlb_entry(env, cpu_mmu_index(env, true), addr);
+    if (entry->addr_code == (addr & TARGET_PAGE_MASK)) {
+        memcpy(code, (void *)((uintptr_t)addr + entry->addend), sizeof(code));
+    } else if (cs->cc->tlb_fill != cs->cc->tlb_fill_cpu ||
+               cpu_memory_rw_debug(cs, addr, code, sizeof(code), false)) {
+        return false;
+    }
+    *insn = lduw_p(code);
+    if (bswap_code(swapped)) {
+        *insn = bswap16(*insn);
+    }
+    return true;
+}
+
+/* Whether PC is AT, where the IT state is STATE, or an instruction behind it
+ * in the same IT block. If so, the IT state goes on to PC. */
+static bool it_state_reaches(CPUARMState *env, uint32_t at, uint32_t state,
+                             uint32_t pc)
+{
+    while (at != pc) {
+        uint16_t insn;
+
+        if (!(state & 0xf) || !read_thumb_code(env, at, &insn)) {
+            return false;
+        }
+        at += insn >= 0xe800 ? 4 : 2;
+        state = (state & 0xe0) | ((state << 1) & 0x1f);
+    }
+    env->condexec_bits = state & 0xf ? state : 0;
+    return true;
+}
+
+/* The PC is written, by the API or because a run begins there. The IT state
+ * is that of the instruction the CPU is at, or that the callback was called
+ * for. An instruction behind it in the same IT block has the state of its
+ * own place there, and any other one is in no IT block, unless the caller
+ * has written a state to go with it. */
+static void move_it_state(CPUARMState *env, uint32_t pc)
+{
+    uc_engine *uc = env->uc;
+    const uint32_t state = env->condexec_bits;
+    const struct uc_outer_code *outer;
+    bool written;
+
+    if (!uc) {
+        return;
+    }
+    written = uc->it_state_written == state;
+    uc->it_state_written = -1;
+    outer = uc_outer_insn(uc);
+    /* What the callback has written goes with its own instruction. */
+    if (!(outer && uc->outer_state_written) &&
+        it_state_reaches(env, env->regs[15], state, pc)) {
+        return;
+    }
+    if (outer && it_state_reaches(env, outer->pc & ~1,
+                                  uc->outer_state_written
+                                      ? state
+                                      : outer->block_state[0],
+                                  pc)) {
+        return;
+    }
+    if (!written) {
+        env->condexec_bits = 0;
+    }
+}
+
 static void v7m_msr_xpsr(CPUARMState *env, bool in_context, uint32_t mask,
                          uint32_t reg, uint32_t val)
 {
+    const uint32_t it_state = env->condexec_bits;
     uint32_t xpsrmask = 0;
 
     if (reg & 1) {
@@ -169,6 +273,9 @@ static void v7m_msr_xpsr(CPUARMState *env, bool in_context, uint32_t mask,
     }
 
     xpsr_write(env, val, xpsrmask);
+    if (reg & 2) {
+        note_block_state(env, it_state);
+    }
     if (!in_context) {
         arm_rebuild_hflags(env);
     }
@@ -494,13 +601,16 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
                 arm_rebuild_hflags(env);
             }
             break;
-        case UC_ARM_REG_CPSR:
+        case UC_ARM_REG_CPSR: {
+            const uint32_t it_state = env->condexec_bits;
             CHECK_REG_TYPE(uint32_t);
             cpsr_write(env, *(uint32_t *)value, ~0, CPSRWriteByUnicorn);
+            note_block_state(env, it_state);
             if (!in_context) {
                 arm_rebuild_hflags(env);
             }
             break;
+        }
         case UC_ARM_REG_SPSR:
             CHECK_REG_TYPE(uint32_t);
             env->spsr = *(uint32_t *)value;
@@ -518,6 +628,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         // case UC_ARM_REG_PC:
         case UC_ARM_REG_R15:
             CHECK_REG_TYPE(uint32_t);
+            move_it_state(env, *(uint32_t *)value & ~1);
             env->pc = (*(uint32_t *)value & ~1);
             env->thumb = (*(uint32_t *)value & 1);
             if (env->uc) {

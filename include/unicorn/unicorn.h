@@ -1128,6 +1128,12 @@ uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
        what it would have done at once. One that loads several registers may
        have loaded some of them by then.
 
+ NOTE: A run that begins at the PC where the CPU is goes on with what is
+       pending there: the branch whose delay slot is next (MIPS, SPARC), or
+       the IT block that the instruction is in (Thumb). A run that begins
+       elsewhere, or a PC written with another value, leaves that behind,
+       except for an instruction further on in the same IT block.
+
  @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
    for detailed error).
 */

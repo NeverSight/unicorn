@@ -214,7 +214,10 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
 {
     uc_callback_returns(uc);
     if (check_exit_address && uc_addr_is_exit(uc, pc)) {
-        uc->set_pc(uc, pc);
+        TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
+
+        tcg_debug_assert(tb && tb->pc == pc);
+        cpu_begin_at_tb(uc->cpu, tb);
         uc->cpu->halted = 1;
         uc->cpu->exception_index = EXCP_HLT;
         cpu_loop_exit(uc->cpu);

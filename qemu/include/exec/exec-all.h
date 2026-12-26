@@ -443,6 +443,20 @@ struct TranslationBlock {
 #endif
 };
 
+/* TB has not run: the CPU is where it begins. A linked jump to it does not
+ * write the PC, nor what else the block is known by. */
+static inline void cpu_begin_at_tb(CPUState *cpu, TranslationBlock *tb)
+{
+    CPUClass *cc = CPU_GET_CLASS(cpu);
+
+    if (cc->synchronize_from_tb) {
+        cc->synchronize_from_tb(cpu, tb);
+    } else {
+        assert(cc->set_pc);
+        cc->set_pc(cpu, tb->pc);
+    }
+}
+
 // extern bool parallel_cpus;
 
 /* Hide the atomic_read to make code a little easier on the eyes */

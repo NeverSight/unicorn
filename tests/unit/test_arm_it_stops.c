@@ -69,6 +69,8 @@ static struct {
     unsigned told;
     uint64_t last;
     unsigned stop_at; /* the instruction that is told to be stopped at */
+    unsigned from;    /* the instruction whose hook writes the PC */
+    uint64_t to;
 } h;
 
 static void on_code(uc_engine *uc, uint64_t at, uint32_t size, void *user_data)
@@ -76,6 +78,12 @@ static void on_code(uc_engine *uc, uint64_t at, uint32_t size, void *user_data)
     h.last = at;
     if (++h.told == h.stop_at) {
         OK(uc_emu_stop(uc));
+    }
+    if (h.to && at == address(h.from)) {
+        const uint32_t pc = (uint32_t)h.to | 1;
+
+        h.to = 0;
+        OK(uc_reg_write(uc, UC_ARM_REG_PC, &pc));
     }
 }
 
@@ -179,6 +187,112 @@ static void test_arm_it_count(void)
     }
 }
 
+/* The instruction at a PC that a hook writes has the condition of its place in
+ * the block, and behind the block none. */
+static void test_arm_it_new_pc(void)
+{
+    for (unsigned shape = 0; shape < Shapes; shape++) {
+        make_program(shape, false);
+        for (unsigned from = 2; from < 2 + p.conditional; from++) {
+            for (unsigned to = from; to <= p.length; to++) {
+                const bool far_away = to == p.length;
+                const unsigned end =
+                    2 + p.conditional > to ? 2 + p.conditional : to;
+                const uint32_t expected4 =
+                    p.r4[from] + (far_away ? 0 : p.r4[p.length] - p.r4[to]);
+                const uint32_t expected6 = far_away ? 8 : p.length - end;
+                uint32_t r4, r6;
+                uc_engine *uc;
+
+                if (!p.executed[from]) {
+                    continue;
+                }
+                uc = machine(true);
+                h.from = from;
+                h.to = far_away ? Far : address(to);
+                OK(uc_emu_start(uc, Code | 1,
+                                far_away ? Far + 16 : address(p.length), 0, 0));
+                r4 = read_reg(uc, UC_ARM_REG_R4);
+                r6 = read_reg(uc, UC_ARM_REG_R6);
+                TEST_CHECK(r4 == expected4 && r6 == expected6);
+                TEST_MSG("shape %u, from %u to %u%s: R4 %x, not %x; R6 %u, "
+                         "not %u",
+                         shape, from, to, far_away ? " (far away)" : "", r4,
+                         expected4, r6, expected6);
+                OK(uc_close(uc));
+            }
+        }
+    }
+}
+
+/* A callback that leaves the IT block for a run of its own and puts back what
+ * it has found has written no IT state: a PC that it writes then is in no
+ * block. One that it has written does go with the PC. */
+static struct {
+    bool own_state; /* a state of its own goes with the new PC */
+    bool done;
+} w;
+
+enum {
+    ItMask = 0x0600fc00,
+    ItHigher = 0x8800, /* one more instruction, if C is set and Z is not */
+    Carry = 0x20000000,
+};
+
+static void on_code_restore(uc_engine *uc, uint64_t at, uint32_t size,
+                            void *user_data)
+{
+    const uint32_t far_away = Far | 1;
+    uint32_t cpsr, outside, r6;
+
+    if (w.done || at != address(h.from)) {
+        return;
+    }
+    w.done = true;
+    OK(uc_reg_read(uc, UC_ARM_REG_CPSR, &cpsr));
+    OK(uc_reg_read(uc, UC_ARM_REG_R6, &r6));
+    outside = cpsr & ~(uint32_t)ItMask;
+    OK(uc_reg_write(uc, UC_ARM_REG_CPSR, &outside));
+    OK(uc_emu_start(uc, Far | 1, Far + 4, 0, 0));
+    OK(uc_reg_write(uc, UC_ARM_REG_R6, &r6));
+    if (w.own_state) {
+        cpsr = (outside & ~(uint32_t)Carry) | ItHigher;
+    }
+    OK(uc_reg_write(uc, UC_ARM_REG_CPSR, &cpsr));
+    OK(uc_reg_write(uc, UC_ARM_REG_PC, &far_away));
+}
+
+static void test_arm_it_restored(void)
+{
+    for (unsigned shape = 0; shape < 2 * Shapes; shape++) {
+        const bool own_state = shape % 2;
+
+        make_program(shape / 2, false);
+        for (unsigned from = 2; from < 2 + p.conditional; from++) {
+            uint32_t r6;
+            uc_engine *uc;
+            uc_hook hook;
+
+            if (!p.executed[from]) {
+                continue;
+            }
+            uc = machine(false);
+            h.from = from;
+            w.done = false;
+            w.own_state = own_state;
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_code_restore, NULL, 1,
+                           0));
+            OK(uc_emu_start(uc, Code | 1, Far + 16, 0, 0));
+            r6 = read_reg(uc, UC_ARM_REG_R6);
+            TEST_CHECK(r6 == (own_state ? 7 : 8));
+            TEST_MSG("shape %u, from %u, %s state: %u of 8 instructions",
+                     shape / 2, from, own_state ? "its own" : "the restored",
+                     r6);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 /* A load whose memory is mapped only when it has failed, or whose hook stops
  * the run. */
 static void on_read(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
@@ -253,6 +367,8 @@ static void test_arm_it_timeout(void)
 
 TEST_LIST = {{"test_arm_it_stop", test_arm_it_stop},
              {"test_arm_it_count", test_arm_it_count},
+             {"test_arm_it_new_pc", test_arm_it_new_pc},
+             {"test_arm_it_restored", test_arm_it_restored},
              {"test_arm_it_access", test_arm_it_access},
              {"test_arm_it_timeout", test_arm_it_timeout},
              {NULL, NULL}};

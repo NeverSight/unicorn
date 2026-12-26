@@ -1740,6 +1740,9 @@ void uc_resume_outer(uc_engine *uc)
     if (uc->skip_sync_pc_on_exit) {
         return;
     }
+    if (uc->outer_state_written) {
+        uc->keep_block_state(uc, uc->outer.block_state, false);
+    }
     uc->set_pc(uc, uc->outer.pc);
     uc->keep_block_state(uc, uc->outer.block_state, true);
     if (uc->outer.new_pc) {
@@ -1784,6 +1787,7 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
     --uc->nested_level;
     uc->outer = outer;
     uc->outer_moved = true;
+    uc->outer_state_written = false;
     /* What a callback asked for behind the last instruction, as one that maps
      * the address the run ended at, is not for the outer run. */
     uc->skip_sync_pc_on_exit = false;

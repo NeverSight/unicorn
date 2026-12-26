@@ -40,6 +40,12 @@ static const struct program programs[] = {
     {"x86-64, cmpxchg16b [m]; mov r, [m]", X86_64,
      {UC_X86_REG_RDI, UC_X86_REG_RAX, UC_X86_REG_RBX},
      CODE("\x48\x0f\xc7\x0f\x48\x8b\x5f\x08")},
+    /* b +12; lw $8, 0($4) (slot); sw $8, 8($4) (skipped); nop;
+     * sw $8, 12($4); nop */
+    {"MIPS32, b; lw in the slot; sw", MIPS32,
+     {UC_MIPS_REG_A0, UC_MIPS_REG_T0, UC_MIPS_REG_T1},
+     CODE("\3\0\0\x10\0\0\x88\x8c\x08\0\x88\xac\0\0\0\0"
+          "\x0c\0\x88\xac\0\0\0\0")},
     {"MIPS32, swl; lw", MIPS32,
      {UC_MIPS_REG_A0, UC_MIPS_REG_T0, UC_MIPS_REG_T1},
      CODE("\5\0\x88\xa8\x08\0\x88\x8c\0\0\0\0")},

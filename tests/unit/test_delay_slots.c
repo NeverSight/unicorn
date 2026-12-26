@@ -55,6 +55,7 @@ static const struct branch branches[] = {
 static const struct machine {
     int pc, base, target, loaded, skipped, behind, nested;
     uint32_t load, skip, count, nest;
+    uint32_t trap, invalid; /* for UC_HOOK_INTR and UC_HOOK_INSN_INVALID */
 } mips = {
     .pc = UC_MIPS_REG_PC,
     .base = UC_MIPS_REG_9,
@@ -67,6 +68,7 @@ static const struct machine {
     .skip = 0x25080001,  /* addiu $8, $8, 1 */
     .count = 0x254a0001, /* addiu $10, $10, 1 */
     .nest = 0x25ad0001,  /* addiu $13, $13, 1 */
+    .trap = 0x00000034,  /* teq $0, $0 */
 }, sparc = {
     .pc = UC_SPARC_REG_PC,
     .base = UC_SPARC_REG_G2,
@@ -79,6 +81,8 @@ static const struct machine {
     .skip = 0x82006001,    /* add %g1, 1, %g1 */
     .count = 0x8600e001,   /* add %g3, 1, %g3 */
     .nest = 0x8a016001,    /* add %g5, 1, %g5 */
+    .trap = 0x88704000,    /* udiv %g1, %g0, %g4 */
+    .invalid = 0x00000001, /* unimp 1 */
 };
 
 enum event {
@@ -113,6 +117,23 @@ static const char *const events[] = {
     "nested run in the read hook",
 };
 
+/* A slot that raises an exception, until a hook has written the load there. */
+static const struct failure {
+    const char *name;
+    bool stops, nests; /* what the hook does then */
+    unsigned times;    /* the exceptions until it writes the load */
+    size_t count;      /* the limit of each run */
+    enum event event;  /* in front of the slot */
+} failures[] = {
+    {"stop at each exception", true, false, 3, 0, Nothing},
+    {"stop at the exception", true, false, 1, 0, Nothing},
+    {"exceptions, steps", false, false, 3, 1, Nothing},
+    {"exception", false, false, 1, 0, Nothing},
+    {"nested run at the exception", false, true, 1, 0, Nothing},
+    {"exceptions, stop in the code hook", false, false, 2, 0,
+     StopInFirstCodeHook},
+};
+
 static struct {
     const struct branch *branch;
     const struct machine *m;
@@ -120,6 +141,8 @@ static struct {
     enum event event;
     bool happened;
     unsigned told[2]; /* the slot */
+    const struct failure *failure;
+    unsigned raised, most; /* exceptions, and those of one run */
 } s;
 
 static uint64_t read_reg(uc_engine *uc, int reg)
@@ -191,6 +214,26 @@ static void put(uc_engine *uc, uint64_t at, uint32_t code)
     const uint8_t bytes[] = {code >> 24, code >> 16, code >> 8, code};
 
     OK(uc_mem_write(uc, at, bytes, sizeof(bytes)));
+}
+
+static void on_exception(uc_engine *uc, uint32_t number, void *user_data)
+{
+    if (++s.raised == s.failure->times) {
+        put(uc, s.begin + Slot, s.m->load);
+    }
+    if (s.failure->nests) {
+        OK(uc_emu_start(uc, Nest, Nest + 8, 0, 0));
+    }
+    /* A run that has lost its way raises more of them. */
+    if (s.failure->stops || s.raised > s.failure->times) {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+static bool on_invalid(uc_engine *uc, void *user_data)
+{
+    on_exception(uc, 0, user_data);
+    return true;
 }
 
 static bool on_tlb(uc_engine *uc, uint64_t at, uc_mem_type type,
@@ -287,9 +330,14 @@ static unsigned finish(uc_engine *uc, uint64_t pc, size_t count)
     unsigned runs = 0;
 
     while (pc != s.begin + End && runs < MaxRuns) {
+        const unsigned raised = s.raised;
+
         OK(uc_emu_start(uc, pc, s.begin + End, 0, count));
         pc = read_reg(uc, s.m->pc);
         runs++;
+        if (s.raised - raised > s.most) {
+            s.most = s.raised - raised;
+        }
     }
     return runs;
 }
@@ -339,6 +387,91 @@ static void test_delay_slot_steps(void)
     }
 }
 
+/* A run ends at an address in the program, and another one goes on there. */
+static void test_delay_slot_until(void)
+{
+    FOREACH_BRANCH (b, before, hooks) {
+        for (unsigned until = 4; until < End; until += 4) {
+            uc_engine *uc = machine(b, before, Nothing, hooks);
+
+            if (b->taken && until > Slot && until < Target) {
+                OK(uc_close(uc));
+                continue; /* never reached */
+            }
+            map_data(uc);
+            OK(uc_emu_start(uc, s.begin, s.begin + until, 0, 0));
+            finish(uc, read_reg(uc, s.m->pc), 0);
+            check_end(uc, "until +", until, before, hooks);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* The slot's access fails and is repeated. */
+static void test_delay_slot_fault(void)
+{
+    FOREACH_BRANCH (b, before, hooks) {
+        for (unsigned count = 0; count < 2; count++) {
+            uc_engine *uc = machine(b, before, Nothing, hooks);
+
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_emu_start(uc, s.begin, s.begin + End, 0,
+                                       count ? 100 : 0));
+            map_data(uc);
+            finish(uc, read_reg(uc, s.m->pc), 0);
+            check_end(uc, "fault, limited run", count, before, hooks);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* The slot raises an exception. A stop or a limit ends the run there: none
+ * waits for an instruction that may raise it again. */
+static void test_delay_slot_exceptions(void)
+{
+    const size_t kinds = sizeof(failures) / sizeof(failures[0]);
+
+    FOREACH_BRANCH (b, before, hooks) {
+        for (size_t i = 0; i < 2 * kinds; i++) {
+            const struct failure *f = &failures[i / 2];
+            const bool invalid = i % 2;
+            uc_engine *uc = machine(b, before, f->event, hooks);
+            uc_hook hook;
+
+            /* A stop in front of the slot waits for a branch only. */
+            if ((invalid && !s.m->invalid) ||
+                (f->event && (!hooks || !b->taken))) {
+                OK(uc_close(uc));
+                continue;
+            }
+            s.failure = f;
+            map_data(uc);
+            put(uc, s.begin + Slot, invalid ? s.m->invalid : s.m->trap);
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_exception, NULL, 1, 0));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INSN_INVALID, on_invalid, NULL, 1,
+                           0));
+            finish(uc, s.begin, f->count);
+            check_end(uc, f->name, i % 2, before, hooks);
+            TEST_CHECK(s.raised == f->times && s.most == 1 &&
+                       (hooks < 1 || s.told[0] == f->times + 1) &&
+                       (hooks < 2 || s.told[1] == f->times + 1));
+            TEST_MSG("%s, %u in front of a page end, %u code hooks, %s: %u "
+                     "exceptions, %u in one run, the slot is told %u and %u "
+                     "times",
+                     b->name, before, hooks, f->name, s.raised, s.most,
+                     s.told[0], s.told[1]);
+            if (f->nests) {
+                const uint64_t nested = read_reg(uc, s.m->nested);
+
+                TEST_CHECK(nested == 2);
+                TEST_MSG("%s, %s: %u instructions of the nested run", b->name,
+                         f->name, (unsigned)nested);
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
 static void check_events(enum event first, enum event last)
 {
     FOREACH_BRANCH (b, before, hooks) {
@@ -383,6 +516,15 @@ static void test_delay_slot_stops(void)
     check_events(StopInFirstCodeHook, StopInFetchHook);
 }
 
+static void test_delay_slot_nested_runs(void)
+{
+    check_events(NestedRun, NestedRunInReadHook);
+}
+
 TEST_LIST = {{"test_delay_slot_steps", test_delay_slot_steps},
+             {"test_delay_slot_until", test_delay_slot_until},
+             {"test_delay_slot_fault", test_delay_slot_fault},
+             {"test_delay_slot_exceptions", test_delay_slot_exceptions},
              {"test_delay_slot_stops", test_delay_slot_stops},
+             {"test_delay_slot_nested_runs", test_delay_slot_nested_runs},
              {NULL, NULL}};
