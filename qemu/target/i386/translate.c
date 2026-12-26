@@ -21,6 +21,8 @@
  * link both of their ways out.
  * Modified by NeverD contributors, 2026-12-25: an instruction changes
  * registers and flags behind its last access that can fail or stop the run.
+ * Modified by NeverD contributors, 2026-12-26: a block of a counted run is
+ * not left in its middle.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -970,6 +972,12 @@ static void gen_x87_exc_resync(DisasContext *s)
         /* A single step ends the block at this instruction with its trap,
          * and the next block is looked up with the flags as they are by
          * then. Leaving from here would take the trap with it. */
+        return;
+    }
+    if (tb_cflags(s->base.tb) & CF_UC_COUNT) {
+        /* A counted run is charged for the whole block when it begins, so
+         * the block has to end here. */
+        s->base.is_jmp = DISAS_TOO_MANY;
         return;
     }
     same = gen_new_label(tcg_ctx);

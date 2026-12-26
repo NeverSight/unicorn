@@ -273,6 +273,57 @@ static void test_counted_blocks(void)
     }
 }
 
+/* An instruction that writes the x87 control word ends its block where that
+ * unmasks an exception, or masks the last one. The rest of the block, which
+ * is charged when it begins, was not given back: a counted run ended early by
+ * as many instructions. */
+static void test_counted_exception_mask(void)
+{
+    static const struct {
+        const char *name;
+        uint8_t code[2];
+    } writers[] = {
+        {"fldcw [esi]", {0xd9, 0x2e}},
+        {"fldenv [esi]", {0xd9, 0x26}},
+        {"frstor [esi]", {0xdd, 0x26}},
+        {"fnstenv [esi]", {0xd9, 0x36}}, /* masks every exception */
+    };
+    /* five times inc eax */
+    static const uint8_t rest[] = {0xff, 0xc0, 0xff, 0xc0, 0xff,
+                                   0xc0, 0xff, 0xc0, 0xff, 0xc0};
+    static const uint16_t controls[] = {0x037f, 0x037e};
+    static const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned k = 0; k < 2 * 4 * 2 * 2; k++) {
+        const unsigned writer = k >> 2 & 3;
+        const uint16_t now = controls[k & 1], loaded = controls[k >> 1 & 1];
+        uint8_t image[108] = {loaded & 0xff, loaded >> 8};
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, modes[k >> 4], &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, writers[writer].code, 2));
+        OK(uc_mem_write(uc, Code + 2, rest, sizeof(rest)));
+        for (unsigned count = 1; count < 14; count++) {
+            const uint32_t n = (count - 1) % 6 + 1; /* and all of it twice */
+            uint32_t eax = 0, eip = 0, data = Data;
+
+            OK(uc_mem_write(uc, Data, image, sizeof(image)));
+            OK(uc_reg_write(uc, UC_X86_REG_FPCW, &now));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &data));
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+            OK(uc_emu_start(uc, Code, Code + 2 + sizeof(rest), 0, n));
+            OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+            OK(uc_reg_read(uc, UC_X86_REG_EIP, &eip));
+            TEST_CHECK(eax == n - 1 && eip == Code + 2 * n);
+            TEST_MSG("%s, %x to %x, a count of %u: %u behind it, eip %x",
+                     writers[writer].name, now, loaded, n, eax, eip);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 struct changing_blocks {
     uc_hook other;
     unsigned calls;
@@ -1743,6 +1794,7 @@ TEST_LIST = {{"repeat", test_repeat},
              {"cold_observed_step", test_cold_observed_step},
              {"observed_step", test_observed_step},
              {"counted_blocks", test_counted_blocks},
+             {"counted_exception_mask", test_counted_exception_mask},
              {"changing_blocks", test_changing_blocks},
              {"counted_probes", test_counted_probes},
              {"special_probe", test_special_probe},
