@@ -193,6 +193,31 @@ static void gen_raise_trap(DisasContext *ctx, int class, int tin);
 
 /* Functions for load/save to/from memory */
 
+/* Volume 1, 2.2.1: data of a half-word or more lies on a half-word boundary,
+ * whatever its size. An address register, and a word that one instruction
+ * reads and writes, lies on a word boundary: MO_ADDR. */
+#define MO_ADDR (MO_LEUL | MO_ALIGN_4)
+
+static MemOp aligned_op(MemOp mop)
+{
+    if ((mop & MO_SIZE) != MO_8 && !(mop & MO_AMASK)) {
+        mop |= MO_ALIGN_2;
+    }
+    return mop;
+}
+
+static void gen_load(DisasContext *ctx, TCGv value, TCGv ea, MemOp mop)
+{
+    tcg_gen_qemu_ld_tl(ctx->uc->tcg_ctx, value, ea, ctx->mem_idx,
+                       aligned_op(mop));
+}
+
+static void gen_store(DisasContext *ctx, TCGv value, TCGv ea, MemOp mop)
+{
+    tcg_gen_qemu_st_tl(ctx->uc->tcg_ctx, value, ea, ctx->mem_idx,
+                       aligned_op(mop));
+}
+
 static inline void gen_offset_ld(DisasContext *ctx, TCGv r1, TCGv r2,
                                  int16_t con, MemOp mop)
 {
@@ -200,7 +225,7 @@ static inline void gen_offset_ld(DisasContext *ctx, TCGv r1, TCGv r2,
 
     TCGv temp = tcg_temp_new(tcg_ctx);
     tcg_gen_addi_tl(tcg_ctx, temp, r2, con);
-    tcg_gen_qemu_ld_tl(tcg_ctx, r1, temp, ctx->mem_idx, mop);
+    gen_load(ctx, r1, temp, mop);
     tcg_temp_free(tcg_ctx, temp);
 }
 
@@ -211,54 +236,57 @@ static inline void gen_offset_st(DisasContext *ctx, TCGv r1, TCGv r2,
 
     TCGv temp = tcg_temp_new(tcg_ctx);
     tcg_gen_addi_tl(tcg_ctx, temp, r2, con);
-    tcg_gen_qemu_st_tl(tcg_ctx, r1, temp, ctx->mem_idx, mop);
+    gen_store(ctx, r1, temp, mop);
     tcg_temp_free(tcg_ctx, temp);
 }
 
-static void gen_st_2regs_64(DisasContext *ctx, TCGv rh, TCGv rl, TCGv address)
+/* E[n], or with MO_ALIGN_4 P[n] */
+static void gen_st_2regs_64(DisasContext *ctx, TCGv rh, TCGv rl, TCGv address,
+                            MemOp align)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
 
     TCGv_i64 temp = tcg_temp_new_i64(tcg_ctx);
 
     tcg_gen_concat_i32_i64(tcg_ctx, temp, rl, rh);
-    // tcg_gen_qemu_st_i64(tcg_ctx, temp, address, ctx->mem_idx, MO_LEUQ);
-    tcg_gen_qemu_st_i64(tcg_ctx, temp, address, ctx->mem_idx, MO_LE | MO_Q);
+    tcg_gen_qemu_st_i64(tcg_ctx, temp, address, ctx->mem_idx, MO_LEQ | align);
 
     tcg_temp_free_i64(tcg_ctx, temp);
 }
 
-static void gen_offset_st_2regs(DisasContext *ctx, TCGv rh, TCGv rl, TCGv base, int16_t con)
+static void gen_offset_st_2regs(DisasContext *ctx, TCGv rh, TCGv rl, TCGv base,
+                                int16_t con, MemOp align)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
 
     TCGv temp = tcg_temp_new(tcg_ctx);
     tcg_gen_addi_tl(tcg_ctx, temp, base, con);
-    gen_st_2regs_64(ctx, rh, rl, temp);
+    gen_st_2regs_64(ctx, rh, rl, temp, align);
     tcg_temp_free(tcg_ctx, temp);
 }
 
-static void gen_ld_2regs_64(DisasContext *ctx, TCGv rh, TCGv rl, TCGv address)
+static void gen_ld_2regs_64(DisasContext *ctx, TCGv rh, TCGv rl, TCGv address,
+                            MemOp align)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
 
     TCGv_i64 temp = tcg_temp_new_i64(tcg_ctx);
 
-    // tcg_gen_qemu_ld_i64(tcg_ctx, temp, address, ctx->mem_idx, MO_LEUQ);
-    tcg_gen_qemu_ld_i64(tcg_ctx, temp, address, ctx->mem_idx, MO_LE | MO_Q);
+    tcg_gen_qemu_ld_i64(tcg_ctx, temp, address, ctx->mem_idx, MO_LEQ | align);
     /* write back to two 32 bit regs */
     tcg_gen_extr_i64_i32(tcg_ctx, rl, rh, temp);
 
     tcg_temp_free_i64(tcg_ctx, temp);
 }
 
-static void gen_offset_ld_2regs(DisasContext *ctx, TCGv rh, TCGv rl, TCGv base, int16_t con)
+static void gen_offset_ld_2regs(DisasContext *ctx, TCGv rh, TCGv rl, TCGv base,
+                                int16_t con, MemOp align)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
 
     TCGv temp = tcg_temp_new(tcg_ctx);
     tcg_gen_addi_tl(tcg_ctx, temp, base, con);
-    gen_ld_2regs_64(ctx, rh, rl, temp);
+    gen_ld_2regs_64(ctx, rh, rl, temp, align);
     tcg_temp_free(tcg_ctx, temp);
 }
 
@@ -269,7 +297,7 @@ static void gen_st_preincr(DisasContext *ctx, TCGv r1, TCGv r2, int16_t off,
 
     TCGv temp = tcg_temp_new(tcg_ctx);
     tcg_gen_addi_tl(tcg_ctx, temp, r2, off);
-    tcg_gen_qemu_st_tl(tcg_ctx, r1, temp, ctx->mem_idx, mop);
+    gen_store(ctx, r1, temp, mop);
     tcg_gen_mov_tl(tcg_ctx, r2, temp);
     tcg_temp_free(tcg_ctx, temp);
 }
@@ -281,7 +309,7 @@ static void gen_ld_preincr(DisasContext *ctx, TCGv r1, TCGv r2, int16_t off,
 
     TCGv temp = tcg_temp_new(tcg_ctx);
     tcg_gen_addi_tl(tcg_ctx, temp, r2, off);
-    tcg_gen_qemu_ld_tl(tcg_ctx, r1, temp, ctx->mem_idx, mop);
+    gen_load(ctx, r1, temp, mop);
     tcg_gen_mov_tl(tcg_ctx, r2, temp);
     tcg_temp_free(tcg_ctx, temp);
 }
@@ -295,7 +323,7 @@ static void gen_ldmst(DisasContext *ctx, int ereg, TCGv ea)
     TCGv temp2 = tcg_temp_new(tcg_ctx);
 
     /* temp = (M(EA, word) */
-    tcg_gen_qemu_ld_tl(tcg_ctx, temp, ea, ctx->mem_idx, MO_LEUL);
+    gen_load(ctx, temp, ea, MO_ADDR);
     /* temp = temp & ~E[a][63:32]) */
     tcg_gen_andc_tl(tcg_ctx, temp, temp, tcg_ctx->cpu_gpr_d[ereg+1]);
     /* temp2 = (E[a][31:0] & E[a][63:32]); */
@@ -303,7 +331,7 @@ static void gen_ldmst(DisasContext *ctx, int ereg, TCGv ea)
     /* temp = temp | temp2; */
     tcg_gen_or_tl(tcg_ctx, temp, temp, temp2);
     /* M(EA, word) = temp; */
-    tcg_gen_qemu_st_tl(tcg_ctx, temp, ea, ctx->mem_idx, MO_LEUL);
+    gen_store(ctx, temp, ea, MO_ADDR);
 
     tcg_temp_free(tcg_ctx, temp);
     tcg_temp_free(tcg_ctx, temp2);
@@ -318,8 +346,8 @@ static void gen_swap(DisasContext *ctx, int reg, TCGv ea)
 
     TCGv temp = tcg_temp_new(tcg_ctx);
 
-    tcg_gen_qemu_ld_tl(tcg_ctx, temp, ea, ctx->mem_idx, MO_LEUL);
-    tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[reg], ea, ctx->mem_idx, MO_LEUL);
+    gen_load(ctx, temp, ea, MO_ADDR);
+    gen_store(ctx, tcg_ctx->cpu_gpr_d[reg], ea, MO_ADDR);
     tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[reg], temp);
 
     tcg_temp_free(tcg_ctx, temp);
@@ -331,10 +359,10 @@ static void gen_cmpswap(DisasContext *ctx, int reg, TCGv ea)
 
     TCGv temp = tcg_temp_new(tcg_ctx);
     TCGv temp2 = tcg_temp_new(tcg_ctx);
-    tcg_gen_qemu_ld_tl(tcg_ctx, temp, ea, ctx->mem_idx, MO_LEUL);
+    gen_load(ctx, temp, ea, MO_ADDR);
     tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, temp2, tcg_ctx->cpu_gpr_d[reg+1], temp,
                        tcg_ctx->cpu_gpr_d[reg], temp);
-    tcg_gen_qemu_st_tl(tcg_ctx, temp2, ea, ctx->mem_idx, MO_LEUL);
+    gen_store(ctx, temp2, ea, MO_ADDR);
     tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[reg], temp);
 
     tcg_temp_free(tcg_ctx, temp);
@@ -349,11 +377,11 @@ static void gen_swapmsk(DisasContext *ctx, int reg, TCGv ea)
     TCGv temp2 = tcg_temp_new(tcg_ctx);
     TCGv temp3 = tcg_temp_new(tcg_ctx);
 
-    tcg_gen_qemu_ld_tl(tcg_ctx, temp, ea, ctx->mem_idx, MO_LEUL);
+    gen_load(ctx, temp, ea, MO_ADDR);
     tcg_gen_and_tl(tcg_ctx, temp2, tcg_ctx->cpu_gpr_d[reg], tcg_ctx->cpu_gpr_d[reg+1]);
     tcg_gen_andc_tl(tcg_ctx, temp3, temp, tcg_ctx->cpu_gpr_d[reg+1]);
     tcg_gen_or_tl(tcg_ctx, temp2, temp2, temp3);
-    tcg_gen_qemu_st_tl(tcg_ctx, temp2, ea, ctx->mem_idx, MO_LEUL);
+    gen_store(ctx, temp2, ea, MO_ADDR);
     tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[reg], temp);
 
     tcg_temp_free(tcg_ctx, temp);
@@ -3596,7 +3624,7 @@ static void gen_fcall_save_ctx(DisasContext *ctx)
     TCGv temp = tcg_temp_new(tcg_ctx);
 
     tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[10], -4);
-    tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[11], temp, ctx->mem_idx, MO_LESL);
+    gen_store(ctx, tcg_ctx->cpu_gpr_a[11], temp, MO_ADDR);
     tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[11], ctx->pc_succ_insn);
     tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[10], temp);
 
@@ -3610,7 +3638,7 @@ static void gen_fret(DisasContext *ctx)
     TCGv temp = tcg_temp_new(tcg_ctx);
 
     tcg_gen_andi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[11], ~0x1);
-    tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[11], tcg_ctx->cpu_gpr_a[10], ctx->mem_idx, MO_LESL);
+    gen_load(ctx, tcg_ctx->cpu_gpr_a[11], tcg_ctx->cpu_gpr_a[10], MO_ADDR);
     tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[10], tcg_ctx->cpu_gpr_a[10], 4);
     tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_PC, temp);
     tcg_gen_exit_tb(tcg_ctx, NULL, 0);
@@ -4090,31 +4118,31 @@ static void decode_ssr_opc(DisasContext *ctx, int op1)
 
     switch (op1) {
     case OPC1_16_SSR_ST_A:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LEUL);
+        gen_store(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], MO_ADDR);
         break;
     case OPC1_16_SSR_ST_A_POSTINC:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LEUL);
+        gen_store(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], MO_ADDR);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], 4);
         break;
     case OPC1_16_SSR_ST_B:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_UB);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_UB);
         break;
     case OPC1_16_SSR_ST_B_POSTINC:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_UB);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_UB);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], 1);
         break;
     case OPC1_16_SSR_ST_H:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LEUW);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LEUW);
         break;
     case OPC1_16_SSR_ST_H_POSTINC:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LEUW);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LEUW);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], 2);
         break;
     case OPC1_16_SSR_ST_W:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LEUL);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LEUL);
         break;
     case OPC1_16_SSR_ST_W_POSTINC:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LEUL);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LEUL);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], 4);
         break;
     default:
@@ -4138,7 +4166,8 @@ static void decode_sc_opc(DisasContext *ctx, int op1)
         gen_bisr(ctx, const16);
         break;
     case OPC1_16_SC_LD_A:
-        gen_offset_ld(ctx, tcg_ctx->cpu_gpr_a[15], tcg_ctx->cpu_gpr_a[10], const16 * 4, MO_LESL);
+        gen_offset_ld(ctx, tcg_ctx->cpu_gpr_a[15], tcg_ctx->cpu_gpr_a[10],
+                      const16 * 4, MO_ADDR);
         break;
     case OPC1_16_SC_LD_W:
         gen_offset_ld(ctx, tcg_ctx->cpu_gpr_d[15], tcg_ctx->cpu_gpr_a[10], const16 * 4, MO_LESL);
@@ -4150,7 +4179,8 @@ static void decode_sc_opc(DisasContext *ctx, int op1)
         tcg_gen_ori_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[15], tcg_ctx->cpu_gpr_d[15], const16);
         break;
     case OPC1_16_SC_ST_A:
-        gen_offset_st(ctx, tcg_ctx->cpu_gpr_a[15], tcg_ctx->cpu_gpr_a[10], const16 * 4, MO_LESL);
+        gen_offset_st(ctx, tcg_ctx->cpu_gpr_a[15], tcg_ctx->cpu_gpr_a[10],
+                      const16 * 4, MO_ADDR);
         break;
     case OPC1_16_SC_ST_W:
         gen_offset_st(ctx, tcg_ctx->cpu_gpr_d[15], tcg_ctx->cpu_gpr_a[10], const16 * 4, MO_LESL);
@@ -4175,31 +4205,31 @@ static void decode_slr_opc(DisasContext *ctx, int op1)
     switch (op1) {
 /* SLR-format */
     case OPC1_16_SLR_LD_A:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LESL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], MO_ADDR);
         break;
     case OPC1_16_SLR_LD_A_POSTINC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LESL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], MO_ADDR);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], 4);
         break;
     case OPC1_16_SLR_LD_BU:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_UB);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_UB);
         break;
     case OPC1_16_SLR_LD_BU_POSTINC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_UB);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_UB);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], 1);
         break;
     case OPC1_16_SLR_LD_H:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LESW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LESW);
         break;
     case OPC1_16_SLR_LD_H_POSTINC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LESW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LESW);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], 2);
         break;
     case OPC1_16_SLR_LD_W:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LESL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LESL);
         break;
     case OPC1_16_SLR_LD_W_POSTINC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx, MO_LESL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LESL);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], 4);
         break;
     default:
@@ -4220,7 +4250,8 @@ static void decode_sro_opc(DisasContext *ctx, int op1)
 /* SRO-format */
     switch (op1) {
     case OPC1_16_SRO_LD_A:
-        gen_offset_ld(ctx, tcg_ctx->cpu_gpr_a[15], tcg_ctx->cpu_gpr_a[r2], address * 4, MO_LESL);
+        gen_offset_ld(ctx, tcg_ctx->cpu_gpr_a[15], tcg_ctx->cpu_gpr_a[r2],
+                      address * 4, MO_ADDR);
         break;
     case OPC1_16_SRO_LD_BU:
         gen_offset_ld(ctx, tcg_ctx->cpu_gpr_d[15], tcg_ctx->cpu_gpr_a[r2], address, MO_UB);
@@ -4232,7 +4263,8 @@ static void decode_sro_opc(DisasContext *ctx, int op1)
         gen_offset_ld(ctx, tcg_ctx->cpu_gpr_d[15], tcg_ctx->cpu_gpr_a[r2], address * 4, MO_LESL);
         break;
     case OPC1_16_SRO_ST_A:
-        gen_offset_st(ctx, tcg_ctx->cpu_gpr_a[15], tcg_ctx->cpu_gpr_a[r2], address * 4, MO_LESL);
+        gen_offset_st(ctx, tcg_ctx->cpu_gpr_a[15], tcg_ctx->cpu_gpr_a[r2],
+                      address * 4, MO_ADDR);
         break;
     case OPC1_16_SRO_ST_B:
         gen_offset_st(ctx, tcg_ctx->cpu_gpr_d[15], tcg_ctx->cpu_gpr_a[r2], address, MO_UB);
@@ -4407,7 +4439,8 @@ static void decode_16Bit_opc(DisasContext *ctx)
     case OPC1_16_SLRO_LD_A:
         r1 = MASK_OP_SLRO_D(ctx->opcode);
         const16 = MASK_OP_SLRO_OFF4(ctx->opcode);
-        gen_offset_ld(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[15], const16 * 4, MO_LESL);
+        gen_offset_ld(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[15],
+                      const16 * 4, MO_ADDR);
         break;
     case OPC1_16_SLRO_LD_BU:
         r1 = MASK_OP_SLRO_D(ctx->opcode);
@@ -4520,7 +4553,8 @@ static void decode_16Bit_opc(DisasContext *ctx)
     case OPC1_16_SSRO_ST_A:
         r1 = MASK_OP_SSRO_S1(ctx->opcode);
         const16 = MASK_OP_SSRO_OFF4(ctx->opcode);
-        gen_offset_st(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[15], const16 * 4, MO_LESL);
+        gen_offset_st(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[15],
+                      const16 * 4, MO_ADDR);
         break;
     case OPC1_16_SSRO_ST_B:
         r1 = MASK_OP_SSRO_S1(ctx->opcode);
@@ -4579,18 +4613,20 @@ static void decode_abs_ldw(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_ABS_LD_A:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], temp, ctx->mem_idx, MO_LESL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_a[r1], temp, MO_ADDR);
         break;
     case OPC2_32_ABS_LD_D:
         CHECK_REG_PAIR(r1);
-        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1+1], tcg_ctx->cpu_gpr_d[r1], temp);
+        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1 + 1], tcg_ctx->cpu_gpr_d[r1],
+                        temp, MO_ALIGN_2);
         break;
     case OPC2_32_ABS_LD_DA:
         CHECK_REG_PAIR(r1);
-        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1], temp);
+        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1 + 1], tcg_ctx->cpu_gpr_a[r1],
+                        temp, MO_ALIGN_4);
         break;
     case OPC2_32_ABS_LD_W:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LESL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp, MO_LESL);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -4616,16 +4652,16 @@ static void decode_abs_ldb(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_ABS_LD_B:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp, ctx->mem_idx, MO_SB);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp, MO_SB);
         break;
     case OPC2_32_ABS_LD_BU:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp, ctx->mem_idx, MO_UB);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp, MO_UB);
         break;
     case OPC2_32_ABS_LD_H:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LESW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp, MO_LESW);
         break;
     case OPC2_32_ABS_LD_HU:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LEUW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp, MO_LEUW);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -4709,18 +4745,20 @@ static void decode_abs_store(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_ABS_ST_A:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], temp, ctx->mem_idx, MO_LESL);
+        gen_store(ctx, tcg_ctx->cpu_gpr_a[r1], temp, MO_ADDR);
         break;
     case OPC2_32_ABS_ST_D:
         CHECK_REG_PAIR(r1);
-        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1+1], tcg_ctx->cpu_gpr_d[r1], temp);
+        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1 + 1], tcg_ctx->cpu_gpr_d[r1],
+                        temp, MO_ALIGN_2);
         break;
     case OPC2_32_ABS_ST_DA:
         CHECK_REG_PAIR(r1);
-        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1], temp);
+        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1 + 1], tcg_ctx->cpu_gpr_a[r1],
+                        temp, MO_ALIGN_4);
         break;
     case OPC2_32_ABS_ST_W:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LESL);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], temp, MO_LESL);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -4745,10 +4783,10 @@ static void decode_abs_storeb_h(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_ABS_ST_B:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp, ctx->mem_idx, MO_UB);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], temp, MO_UB);
         break;
     case OPC2_32_ABS_ST_H:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LEUW);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], temp, MO_LEUW);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -5089,22 +5127,22 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
         }
         break;
     case OPC2_32_BO_ST_A_SHORTOFF:
-        gen_offset_st(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_LESL);
+        gen_offset_st(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2],
+                      off10, MO_ADDR);
         break;
     case OPC2_32_BO_ST_A_POSTINC:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_LESL);
+        gen_store(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], MO_ADDR);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_A_PREINC:
-        gen_st_preincr(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_LESL);
+        gen_st_preincr(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2],
+                       off10, MO_ADDR);
         break;
     case OPC2_32_BO_ST_B_SHORTOFF:
         gen_offset_st(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_UB);
         break;
     case OPC2_32_BO_ST_B_POSTINC:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_UB);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_UB);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_B_PREINC:
@@ -5112,37 +5150,43 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
         break;
     case OPC2_32_BO_ST_D_SHORTOFF:
         CHECK_REG_PAIR(r1);
-        gen_offset_st_2regs(ctx, tcg_ctx->cpu_gpr_d[r1+1], tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2],
-                            off10);
+        gen_offset_st_2regs(ctx, tcg_ctx->cpu_gpr_d[r1 + 1],
+                            tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2],
+                            off10, MO_ALIGN_2);
         break;
     case OPC2_32_BO_ST_D_POSTINC:
         CHECK_REG_PAIR(r1);
-        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1+1], tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2]);
+        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1 + 1], tcg_ctx->cpu_gpr_d[r1],
+                        tcg_ctx->cpu_gpr_a[r2], MO_ALIGN_2);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_D_PREINC:
         CHECK_REG_PAIR(r1);
         temp = tcg_temp_new(tcg_ctx);
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
-        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1+1], tcg_ctx->cpu_gpr_d[r1], temp);
+        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1 + 1], tcg_ctx->cpu_gpr_d[r1],
+                        temp, MO_ALIGN_2);
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], temp);
         tcg_temp_free(tcg_ctx, temp);
         break;
     case OPC2_32_BO_ST_DA_SHORTOFF:
         CHECK_REG_PAIR(r1);
-        gen_offset_st_2regs(ctx, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2],
-                            off10);
+        gen_offset_st_2regs(ctx, tcg_ctx->cpu_gpr_a[r1 + 1],
+                            tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2],
+                            off10, MO_ALIGN_4);
         break;
     case OPC2_32_BO_ST_DA_POSTINC:
         CHECK_REG_PAIR(r1);
-        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2]);
+        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1 + 1], tcg_ctx->cpu_gpr_a[r1],
+                        tcg_ctx->cpu_gpr_a[r2], MO_ALIGN_4);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_DA_PREINC:
         CHECK_REG_PAIR(r1);
         temp = tcg_temp_new(tcg_ctx);
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
-        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1], temp);
+        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1 + 1], tcg_ctx->cpu_gpr_a[r1],
+                        temp, MO_ALIGN_4);
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], temp);
         tcg_temp_free(tcg_ctx, temp);
         break;
@@ -5150,8 +5194,7 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
         gen_offset_st(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_LEUW);
         break;
     case OPC2_32_BO_ST_H_POSTINC:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_LEUW);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LEUW);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_H_PREINC:
@@ -5166,8 +5209,7 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
     case OPC2_32_BO_ST_Q_POSTINC:
         temp = tcg_temp_new(tcg_ctx);
         tcg_gen_shri_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_d[r1], 16);
-        tcg_gen_qemu_st_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_LEUW);
+        gen_store(ctx, temp, tcg_ctx->cpu_gpr_a[r2], MO_LEUW);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         tcg_temp_free(tcg_ctx, temp);
         break;
@@ -5181,8 +5223,7 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
         gen_offset_st(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_LEUL);
         break;
     case OPC2_32_BO_ST_W_POSTINC:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_LEUL);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LEUL);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_W_PREINC:
@@ -5283,9 +5324,9 @@ static void gen_circ_ld(DisasContext *ctx, int r2, TCGv rh, TCGv rl)
     gen_circ_brcond_split(ctx, r2, halves * 2, split);
     gen_circ_addr(ctx, addr, r2, 0);
     if (rh) {
-        gen_ld_2regs_64(ctx, rh, rl, addr);
+        gen_ld_2regs_64(ctx, rh, rl, addr, MO_ALIGN_2);
     } else {
-        tcg_gen_qemu_ld_tl(tcg_ctx, rl, addr, ctx->mem_idx, MO_LEUL);
+        gen_load(ctx, rl, addr, MO_LEUL);
     }
     tcg_gen_br(tcg_ctx, done);
 
@@ -5293,7 +5334,7 @@ static void gen_circ_ld(DisasContext *ctx, int r2, TCGv rh, TCGv rl)
     for (i = 0; i < halves; i++) {
         part[i] = tcg_temp_new(tcg_ctx);
         gen_circ_addr(ctx, addr, r2, 2 * i);
-        tcg_gen_qemu_ld_tl(tcg_ctx, part[i], addr, ctx->mem_idx, MO_LEUW);
+        gen_load(ctx, part[i], addr, MO_LEUW);
     }
     tcg_gen_deposit_tl(tcg_ctx, rl, part[0], part[1], 16, 16);
     if (rh) {
@@ -5303,6 +5344,32 @@ static void gen_circ_ld(DisasContext *ctx, int r2, TCGv rh, TCGv rl)
         tcg_temp_free(tcg_ctx, part[i]);
     }
     gen_set_label(tcg_ctx, done);
+    tcg_temp_free(tcg_ctx, addr);
+}
+
+/* The same for P[n], which lies on a word boundary: at the end of the buffer
+ * its second word is at the start. */
+static void gen_circ_ld_da(DisasContext *ctx, int r2, TCGv rh, TCGv rl)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGLabel *split = gen_new_label(tcg_ctx);
+    TCGLabel *done = gen_new_label(tcg_ctx);
+    TCGv addr = tcg_temp_new(tcg_ctx);
+    TCGv low = tcg_temp_new(tcg_ctx);
+
+    gen_circ_brcond_split(ctx, r2, 8, split);
+    gen_circ_addr(ctx, addr, r2, 0);
+    gen_ld_2regs_64(ctx, rh, rl, addr, MO_ALIGN_4);
+    tcg_gen_br(tcg_ctx, done);
+
+    gen_set_label(tcg_ctx, split);
+    gen_circ_addr(ctx, addr, r2, 0);
+    gen_load(ctx, low, addr, MO_ADDR);
+    gen_circ_addr(ctx, addr, r2, 4);
+    gen_load(ctx, rh, addr, MO_ADDR);
+    tcg_gen_mov_tl(tcg_ctx, rl, low);
+    gen_set_label(tcg_ctx, done);
+    tcg_temp_free(tcg_ctx, low);
     tcg_temp_free(tcg_ctx, addr);
 }
 
@@ -5320,9 +5387,9 @@ static void gen_circ_st(DisasContext *ctx, int r2, TCGv rh, TCGv rl)
     gen_circ_brcond_split(ctx, r2, halves * 2, split);
     gen_circ_addr(ctx, addr, r2, 0);
     if (rh) {
-        gen_st_2regs_64(ctx, rh, rl, addr);
+        gen_st_2regs_64(ctx, rh, rl, addr, MO_ALIGN_2);
     } else {
-        tcg_gen_qemu_st_tl(tcg_ctx, rl, addr, ctx->mem_idx, MO_LEUL);
+        gen_store(ctx, rl, addr, MO_LEUL);
     }
     tcg_gen_br(tcg_ctx, done);
 
@@ -5335,10 +5402,32 @@ static void gen_circ_st(DisasContext *ctx, int r2, TCGv rh, TCGv rl)
             tcg_gen_shri_tl(tcg_ctx, upper, value, 16);
             value = upper;
         }
-        tcg_gen_qemu_st_tl(tcg_ctx, value, addr, ctx->mem_idx, MO_LEUW);
+        gen_store(ctx, value, addr, MO_LEUW);
     }
     gen_set_label(tcg_ctx, done);
     tcg_temp_free(tcg_ctx, upper);
+    tcg_temp_free(tcg_ctx, addr);
+}
+
+/* The store counterpart of gen_circ_ld_da. */
+static void gen_circ_st_da(DisasContext *ctx, int r2, TCGv rh, TCGv rl)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGLabel *split = gen_new_label(tcg_ctx);
+    TCGLabel *done = gen_new_label(tcg_ctx);
+    TCGv addr = tcg_temp_new(tcg_ctx);
+
+    gen_circ_brcond_split(ctx, r2, 8, split);
+    gen_circ_addr(ctx, addr, r2, 0);
+    gen_st_2regs_64(ctx, rh, rl, addr, MO_ALIGN_4);
+    tcg_gen_br(tcg_ctx, done);
+
+    gen_set_label(tcg_ctx, split);
+    gen_circ_addr(ctx, addr, r2, 0);
+    gen_store(ctx, rl, addr, MO_ADDR);
+    gen_circ_addr(ctx, addr, r2, 4);
+    gen_store(ctx, rh, addr, MO_ADDR);
+    gen_set_label(tcg_ctx, done);
     tcg_temp_free(tcg_ctx, addr);
 }
 
@@ -5453,24 +5542,25 @@ static void decode_bo_addrmode_bitreverse_circular(DisasContext *ctx)
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_ST_A_BR:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_store(ctx, tcg_ctx->cpu_gpr_a[r1], temp2, MO_ADDR);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_ST_A_CIRC:
-        gen_circ_st(ctx, r2, NULL, tcg_ctx->cpu_gpr_a[r1]);
+        gen_store(ctx, tcg_ctx->cpu_gpr_a[r1], temp2, MO_ADDR);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_ST_B_BR:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_UB);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_UB);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_ST_B_CIRC:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_UB);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_UB);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_ST_D_BR:
         CHECK_REG_PAIR(r1);
-        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1+1], tcg_ctx->cpu_gpr_d[r1], temp2);
+        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1 + 1], tcg_ctx->cpu_gpr_d[r1],
+                        temp2, MO_ALIGN_2);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_ST_D_CIRC:
@@ -5479,33 +5569,35 @@ static void decode_bo_addrmode_bitreverse_circular(DisasContext *ctx)
         break;
     case OPC2_32_BO_ST_DA_BR:
         CHECK_REG_PAIR(r1);
-        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1], temp2);
+        gen_st_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1 + 1], tcg_ctx->cpu_gpr_a[r1],
+                        temp2, MO_ALIGN_4);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_ST_DA_CIRC:
-        gen_circ_st(ctx, r2, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1]);
+        gen_circ_st_da(ctx, r2, tcg_ctx->cpu_gpr_a[r1 + 1],
+                       tcg_ctx->cpu_gpr_a[r1]);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_ST_H_BR:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_LEUW);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_ST_H_CIRC:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_LEUW);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_ST_Q_BR:
         tcg_gen_shri_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_d[r1], 16);
-        tcg_gen_qemu_st_tl(tcg_ctx, temp, temp2, ctx->mem_idx, MO_LEUW);
+        gen_store(ctx, temp, temp2, MO_LEUW);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_ST_Q_CIRC:
         tcg_gen_shri_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_d[r1], 16);
-        tcg_gen_qemu_st_tl(tcg_ctx, temp, temp2, ctx->mem_idx, MO_LEUW);
+        gen_store(ctx, temp, temp2, MO_LEUW);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_ST_W_BR:
-        tcg_gen_qemu_st_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_store(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_LEUL);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_ST_W_CIRC:
@@ -5535,22 +5627,22 @@ static void decode_bo_addrmode_ld_post_pre_base(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_BO_LD_A_SHORTOFF:
-        gen_offset_ld(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_LEUL);
+        gen_offset_ld(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2],
+                      off10, MO_ADDR);
         break;
     case OPC2_32_BO_LD_A_POSTINC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_LEUL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], MO_ADDR);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_A_PREINC:
-        gen_ld_preincr(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_LEUL);
+        gen_ld_preincr(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2],
+                       off10, MO_ADDR);
         break;
     case OPC2_32_BO_LD_B_SHORTOFF:
         gen_offset_ld(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_SB);
         break;
     case OPC2_32_BO_LD_B_POSTINC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_SB);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_SB);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_B_PREINC:
@@ -5560,8 +5652,7 @@ static void decode_bo_addrmode_ld_post_pre_base(DisasContext *ctx)
         gen_offset_ld(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_UB);
         break;
     case OPC2_32_BO_LD_BU_POSTINC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_UB);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_UB);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_BU_PREINC:
@@ -5569,37 +5660,43 @@ static void decode_bo_addrmode_ld_post_pre_base(DisasContext *ctx)
         break;
     case OPC2_32_BO_LD_D_SHORTOFF:
         CHECK_REG_PAIR(r1);
-        gen_offset_ld_2regs(ctx, tcg_ctx->cpu_gpr_d[r1+1], tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2],
-                            off10);
+        gen_offset_ld_2regs(ctx, tcg_ctx->cpu_gpr_d[r1 + 1],
+                            tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2],
+                            off10, MO_ALIGN_2);
         break;
     case OPC2_32_BO_LD_D_POSTINC:
         CHECK_REG_PAIR(r1);
-        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1+1], tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2]);
+        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1 + 1], tcg_ctx->cpu_gpr_d[r1],
+                        tcg_ctx->cpu_gpr_a[r2], MO_ALIGN_2);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_D_PREINC:
         CHECK_REG_PAIR(r1);
         temp = tcg_temp_new(tcg_ctx);
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
-        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1+1], tcg_ctx->cpu_gpr_d[r1], temp);
+        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1 + 1], tcg_ctx->cpu_gpr_d[r1],
+                        temp, MO_ALIGN_2);
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], temp);
         tcg_temp_free(tcg_ctx, temp);
         break;
     case OPC2_32_BO_LD_DA_SHORTOFF:
         CHECK_REG_PAIR(r1);
-        gen_offset_ld_2regs(ctx, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2],
-                            off10);
+        gen_offset_ld_2regs(ctx, tcg_ctx->cpu_gpr_a[r1 + 1],
+                            tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2],
+                            off10, MO_ALIGN_4);
         break;
     case OPC2_32_BO_LD_DA_POSTINC:
         CHECK_REG_PAIR(r1);
-        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2]);
+        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1 + 1], tcg_ctx->cpu_gpr_a[r1],
+                        tcg_ctx->cpu_gpr_a[r2], MO_ALIGN_4);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_DA_PREINC:
         CHECK_REG_PAIR(r1);
         temp = tcg_temp_new(tcg_ctx);
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
-        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1], temp);
+        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1 + 1], tcg_ctx->cpu_gpr_a[r1],
+                        temp, MO_ALIGN_4);
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], temp);
         tcg_temp_free(tcg_ctx, temp);
         break;
@@ -5607,8 +5704,7 @@ static void decode_bo_addrmode_ld_post_pre_base(DisasContext *ctx)
         gen_offset_ld(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_LESW);
         break;
     case OPC2_32_BO_LD_H_POSTINC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_LESW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LESW);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_H_PREINC:
@@ -5618,8 +5714,7 @@ static void decode_bo_addrmode_ld_post_pre_base(DisasContext *ctx)
         gen_offset_ld(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_LEUW);
         break;
     case OPC2_32_BO_LD_HU_POSTINC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_LEUW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LEUW);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_HU_PREINC:
@@ -5630,8 +5725,7 @@ static void decode_bo_addrmode_ld_post_pre_base(DisasContext *ctx)
         tcg_gen_shli_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r1], 16);
         break;
     case OPC2_32_BO_LD_Q_POSTINC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_LEUW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LEUW);
         tcg_gen_shli_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r1], 16);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
@@ -5643,8 +5737,7 @@ static void decode_bo_addrmode_ld_post_pre_base(DisasContext *ctx)
         gen_offset_ld(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], off10, MO_LEUL);
         break;
     case OPC2_32_BO_LD_W_POSTINC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_LEUL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_a[r2], MO_LEUL);
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_W_PREINC:
@@ -5687,32 +5780,33 @@ static void decode_bo_addrmode_ld_bitreverse_circular(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_BO_LD_A_BR:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_a[r1], temp2, MO_ADDR);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_LD_A_CIRC:
-        gen_circ_ld(ctx, r2, NULL, tcg_ctx->cpu_gpr_a[r1]);
+        gen_load(ctx, tcg_ctx->cpu_gpr_a[r1], temp2, MO_ADDR);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_LD_B_BR:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_SB);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_SB);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_LD_B_CIRC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_SB);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_SB);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_LD_BU_BR:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_UB);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_UB);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_LD_BU_CIRC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_UB);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_UB);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_LD_D_BR:
         CHECK_REG_PAIR(r1);
-        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1+1], tcg_ctx->cpu_gpr_d[r1], temp2);
+        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_d[r1 + 1], tcg_ctx->cpu_gpr_d[r1],
+                        temp2, MO_ALIGN_2);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_LD_D_CIRC:
@@ -5721,41 +5815,43 @@ static void decode_bo_addrmode_ld_bitreverse_circular(DisasContext *ctx)
         break;
     case OPC2_32_BO_LD_DA_BR:
         CHECK_REG_PAIR(r1);
-        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1], temp2);
+        gen_ld_2regs_64(ctx, tcg_ctx->cpu_gpr_a[r1 + 1], tcg_ctx->cpu_gpr_a[r1],
+                        temp2, MO_ALIGN_4);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_LD_DA_CIRC:
-        gen_circ_ld(ctx, r2, tcg_ctx->cpu_gpr_a[r1+1], tcg_ctx->cpu_gpr_a[r1]);
+        gen_circ_ld_da(ctx, r2, tcg_ctx->cpu_gpr_a[r1 + 1],
+                       tcg_ctx->cpu_gpr_a[r1]);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_LD_H_BR:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LESW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_LESW);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_LD_H_CIRC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LESW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_LESW);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_LD_HU_BR:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_LEUW);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_LD_HU_CIRC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_LEUW);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_LD_Q_BR:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_LEUW);
         tcg_gen_shli_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r1], 16);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_LD_Q_CIRC:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_LEUW);
         tcg_gen_shli_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r1], 16);
         gen_circ_update(ctx, r2, off10);
         break;
     case OPC2_32_BO_LD_W_BR:
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp2, MO_LEUL);
         gen_helper_br_update(tcg_ctx, tcg_ctx->cpu_gpr_a[r2+1], tcg_ctx->cpu_gpr_a[r2+1]);
         break;
     case OPC2_32_BO_LD_W_CIRC:
@@ -5962,13 +6058,13 @@ static void decode_bol_opc(DisasContext *ctx, int32_t op1)
     case OPC1_32_BOL_LD_A_LONGOFF:
         temp = tcg_temp_new(tcg_ctx);
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], address);
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r1], temp, ctx->mem_idx, MO_LEUL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_a[r1], temp, MO_ADDR);
         tcg_temp_free(tcg_ctx, temp);
         break;
     case OPC1_32_BOL_LD_W_LONGOFF:
         temp = tcg_temp_new(tcg_ctx);
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], address);
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LEUL);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp, MO_LEUL);
         tcg_temp_free(tcg_ctx, temp);
         break;
     case OPC1_32_BOL_LEA_LONGOFF:
@@ -5976,7 +6072,8 @@ static void decode_bol_opc(DisasContext *ctx, int32_t op1)
         break;
     case OPC1_32_BOL_ST_A_LONGOFF:
         if (has_feature(ctx, TRICORE_FEATURE_16)) {
-            gen_offset_st(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2], address, MO_LEUL);
+            gen_offset_st(ctx, tcg_ctx->cpu_gpr_a[r1], tcg_ctx->cpu_gpr_a[r2],
+                          address, MO_ADDR);
         } else {
             generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
         }
@@ -9185,7 +9282,7 @@ static void decode_32Bit_opc(DisasContext *ctx)
         temp2 = tcg_temp_new(tcg_ctx);
 
         tcg_gen_shri_tl(tcg_ctx, temp2, tcg_ctx->cpu_gpr_d[r1], 16);
-        tcg_gen_qemu_st_tl(tcg_ctx, temp2, temp, ctx->mem_idx, MO_LEUW);
+        gen_store(ctx, temp2, temp, MO_LEUW);
 
         tcg_temp_free(tcg_ctx, temp2);
         tcg_temp_free(tcg_ctx, temp);
@@ -9195,7 +9292,7 @@ static void decode_32Bit_opc(DisasContext *ctx)
         r1 = MASK_OP_ABS_S1D(ctx->opcode);
         temp = tcg_const_i32(tcg_ctx, EA_ABS_FORMAT(address));
 
-        tcg_gen_qemu_ld_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LEUW);
+        gen_load(ctx, tcg_ctx->cpu_gpr_d[r1], temp, MO_LEUW);
         tcg_gen_shli_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r1], 16);
 
         tcg_temp_free(tcg_ctx, temp);
@@ -9214,10 +9311,10 @@ static void decode_32Bit_opc(DisasContext *ctx)
         temp = tcg_const_i32(tcg_ctx, EA_ABS_FORMAT(address));
         temp2 = tcg_temp_new(tcg_ctx);
 
-        tcg_gen_qemu_ld_tl(tcg_ctx, temp2, temp, ctx->mem_idx, MO_UB);
+        gen_load(ctx, temp2, temp, MO_UB);
         tcg_gen_andi_tl(tcg_ctx, temp2, temp2, ~(0x1u << bpos));
         tcg_gen_ori_tl(tcg_ctx, temp2, temp2, (b << bpos));
-        tcg_gen_qemu_st_tl(tcg_ctx, temp2, temp, ctx->mem_idx, MO_UB);
+        gen_store(ctx, temp2, temp, MO_UB);
 
         tcg_temp_free(tcg_ctx, temp);
         tcg_temp_free(tcg_ctx, temp2);

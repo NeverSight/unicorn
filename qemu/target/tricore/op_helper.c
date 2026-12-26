@@ -235,6 +235,13 @@ static void QEMU_NORETURN raise_exception_sync_helper(CPUTriCoreState *env,
     cpu_loop_exit(cs);
 }
 
+void tricore_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
+                                     MMUAccessType access_type, int mmu_idx,
+                                     uintptr_t retaddr)
+{
+    raise_exception_sync_helper(cs->env_ptr, TRAPC_INSN_ERR, TIN2_ALN, retaddr);
+}
+
 void helper_raise_exception_sync(CPUTriCoreState *env, uint32_t class,
                                  uint32_t tin)
 {
@@ -2696,10 +2703,20 @@ void helper_rfm(CPUTriCoreState *env)
     }
 }
 
+/* Volume 1, 2.2.1: a context lies on a 16-word boundary. */
+static void check_context_address(CPUTriCoreState *env, uint32_t ea,
+                                  uintptr_t pc)
+{
+    if (ea & 63) {
+        raise_exception_sync_helper(env, TRAPC_INSN_ERR, TIN2_ALN, pc);
+    }
+}
+
 void helper_ldlcx(CPUTriCoreState *env, uint32_t ea)
 {
     target_ulong words[16];
 
+    check_context_address(env, ea, GETPC());
     /* insn doesn't load PCXI and RA */
     load_context(env, ea, words);
     set_lower_context(env, words);
@@ -2709,6 +2726,7 @@ void helper_lducx(CPUTriCoreState *env, uint32_t ea)
 {
     target_ulong words[16];
 
+    check_context_address(env, ea, GETPC());
     /* insn doesn't load PCXI and PSW */
     load_context(env, ea, words);
     set_upper_context(env, words);
@@ -2718,6 +2736,7 @@ void helper_stlcx(CPUTriCoreState *env, uint32_t ea)
 {
     const ContextRegs r = context_regs(env);
 
+    check_context_address(env, ea, GETPC());
     store_lower_context(env, ea, &r);
 }
 
@@ -2725,6 +2744,7 @@ void helper_stucx(CPUTriCoreState *env, uint32_t ea)
 {
     const ContextRegs r = context_regs(env);
 
+    check_context_address(env, ea, GETPC());
     store_upper_context(env, ea, &r);
 }
 

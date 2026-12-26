@@ -478,6 +478,93 @@ static void test_tricore_odd_pair(void)
     }
 }
 
+/* Data of a half-word or more lies on a half-word boundary, whatever its size;
+ * an address register, and a word that one instruction reads and writes, on a
+ * word boundary; a context on a 16-word boundary. Another address is an ALN
+ * trap (class 2, TIN 4) before anything has changed, and no memory hook hears
+ * of it. */
+static void data_access_cb(uc_engine *uc, uc_mem_type type, uint64_t address,
+                           int size, int64_t value, void *user_data)
+{
+    ++*(int *)user_data;
+}
+
+static void test_tricore_alignment(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t insn, boundary;
+        int base;
+    } rows[] = {{"ld.h d4, [a2]", 0x08802409, 2, UC_TRICORE_REG_A2},
+                {"ld.q d4, [a2]", 0x0a002409, 2, UC_TRICORE_REG_A2},
+                {"ld.w d4, [a2]", 0x09002409, 2, UC_TRICORE_REG_A2},
+                {"ld.d e4, [a2]", 0x09402409, 2, UC_TRICORE_REG_A2},
+                {"ld.a a4, [a2]", 0x09802409, 4, UC_TRICORE_REG_A2},
+                {"ld.da p4, [a2]", 0x09c02409, 4, UC_TRICORE_REG_A2},
+                {"st.h [a2], d4", 0x08802489, 2, UC_TRICORE_REG_A2},
+                {"st.q [a2], d4", 0x0a002489, 2, UC_TRICORE_REG_A2},
+                {"st.w [a2], d4", 0x09002489, 2, UC_TRICORE_REG_A2},
+                {"st.d [a2], e4", 0x09402489, 2, UC_TRICORE_REG_A2},
+                {"st.a [a2], a4", 0x09802489, 4, UC_TRICORE_REG_A2},
+                {"st.da [a2], p4", 0x09c02489, 4, UC_TRICORE_REG_A2},
+                {"ld.w d4, [a2+]4", 0x01042409, 2, UC_TRICORE_REG_A2},
+                {"ld.a a4, [+a2]4", 0x05842409, 4, UC_TRICORE_REG_A2},
+                {"swap.w [a2], d4", 0x08002449, 4, UC_TRICORE_REG_A2},
+                {"ldmst [a2], e4", 0x08402449, 4, UC_TRICORE_REG_A2},
+                {"cmpswap.w [a2], e4", 0x08c02449, 4, UC_TRICORE_REG_A2},
+                {"swapmsk.w [a2], e4", 0x08802449, 4, UC_TRICORE_REG_A2},
+                {"ldlcx [a2]", 0x09002049, 64, UC_TRICORE_REG_A2},
+                {"lducx [a2]", 0x09402049, 64, UC_TRICORE_REG_A2},
+                {"stlcx [a2]", 0x09802049, 64, UC_TRICORE_REG_A2},
+                {"stucx [a2]", 0x09c02049, 64, UC_TRICORE_REG_A2},
+                {"fcall", 0x00080061, 4, UC_TRICORE_REG_A10},
+                {"fret", 0x00c0000d, 4, UC_TRICORE_REG_A10}};
+    uint8_t before[0x200], after[sizeof(before)];
+
+    for (size_t i = 0; i < sizeof(before); i++) {
+        before[i] = (uint8_t)(i * 7 + 1);
+    }
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        for (int k = 1; k <= 2; k++) {
+            const RegValue regs[] = {
+                {UC_TRICORE_REG_A2, DATA_AT + 0x40},
+                {UC_TRICORE_REG_A4, 0x40a4},
+                {UC_TRICORE_REG_A5, 0x50a5},
+                {UC_TRICORE_REG_D4, 0x40d4},
+                {UC_TRICORE_REG_D5, 0x50d5},
+                {rows[i].base, DATA_AT + 0x80 + k * rows[i].boundary / 2}};
+            enum { N = sizeof(regs) / sizeof(regs[0]) };
+            /* The last value given for the base register is the one it has. */
+            const int skip = rows[i].base == UC_TRICORE_REG_A2;
+            uc_engine *uc = prepare(&rows[i].insn, 4, regs, N);
+            uc_hook hook;
+            int calls = 0;
+            uint32_t pc;
+
+            OK(uc_mem_write(uc, DATA_AT, before, sizeof(before)));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                           data_access_cb, &calls, DATA_AT, DATA_AT + 0xfff));
+            OK(uc_emu_start(uc, PC0, HANDLER(2), 0, 1));
+            if (k == 2) {
+                pc = reg(uc, UC_TRICORE_REG_PC);
+                TEST_CHECK(pc != HANDLER(2) && calls > 0);
+                TEST_MSG("%s: aligned, but pc %08x and %d calls", rows[i].name,
+                         pc, calls);
+                OK(uc_close(uc));
+                continue;
+            }
+            CHECK_REGS(uc, rows[i].name, {UC_TRICORE_REG_PC, HANDLER(2)},
+                       {UC_TRICORE_REG_D15, 4}, {UC_TRICORE_REG_A11, PC0});
+            check_regs(uc, rows[i].name, regs + skip, N - skip);
+            OK(uc_mem_read(uc, DATA_AT, after, sizeof(after)));
+            TEST_CHECK(memcmp(before, after, sizeof(before)) == 0);
+            TEST_CHECK(calls == 0);
+            TEST_MSG("%s: %d calls of the memory hook", rows[i].name, calls);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_context_depletion", test_tricore_context_depletion},
              {"test_tricore_context_list_end", test_tricore_context_list_end},
@@ -487,4 +574,5 @@ TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_restore_refused", test_tricore_restore_refused},
              {"test_tricore_rfm", test_tricore_rfm},
              {"test_tricore_odd_pair", test_tricore_odd_pair},
+             {"test_tricore_alignment", test_tricore_alignment},
              {NULL, NULL}};
