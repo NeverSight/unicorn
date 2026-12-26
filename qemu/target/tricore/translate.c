@@ -9086,9 +9086,9 @@ static void decode_sys_interrupts(DisasContext *ctx)
             tcg_gen_andi_tl(tcg_ctx, tmp, tmp, MASK_DBGSR_DE);
             tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_NE, tmp, 1, l1);
             gen_helper_rfm(tcg_ctx, tcg_ctx->cpu_env);
-            gen_set_label(tcg_ctx, l1);
             tcg_gen_exit_tb(tcg_ctx, NULL, 0);
-            ctx->base.is_jmp = DISAS_NORETURN;
+            /* Without debugging it is a NOP: the block goes on. */
+            gen_set_label(tcg_ctx, l1);
             tcg_temp_free(tcg_ctx, tmp);
         } else {
             /* generate privilege trap */

@@ -377,6 +377,51 @@ static void test_tricore_restore_refused(void)
     }
 }
 
+/* rfm does nothing if debugging is disabled (DBGSR.DE = 0). Otherwise it goes
+ * to A11 with ICR out of PCXI, and loads PCXI, PSW, A10 and A11 from DCX. If
+ * the third word is refused nothing has changed yet. */
+static void test_tricore_rfm(void)
+{
+    const uint32_t code[] = {
+        0x0fd001cd, /* mtcr #0xfd00, d1: DBGSR */
+        0x0fd442cd, /* mtcr #0xfd44, d2: DCX */
+        0x0140000d, /* rfm */
+    };
+    const uint32_t dcx = DATA_AT + 0x40000 - 8, back = PC0 + 0x40;
+    const uint32_t words[] = {0x00100abc, 0xb85, 0x1010, 0x1111};
+
+    for (uint32_t enabled = 0; enabled < 2; enabled++) {
+        const RegValue regs[] = {{UC_TRICORE_REG_D1, enabled},
+                                 {UC_TRICORE_REG_D2, dcx},
+                                 {UC_TRICORE_REG_A11, back},
+                                 {UC_TRICORE_REG_ICR, 3},
+                                 {UC_TRICORE_REG_PCXI, 9u << 22 | 1u << 21}};
+        uc_engine *uc = prepare(code, sizeof(code), regs, 5);
+
+        OK(uc_mem_write(uc, dcx, words, 8));
+        OK(uc_emu_start(uc, PC0, 0, 0, 2));
+        if (!enabled) {
+            OK(uc_emu_start(uc, PC0 + 8, 0, 0, 1));
+            CHECK_REGS(uc, "rfm, disabled", {UC_TRICORE_REG_PC, PC0 + 12},
+                       regs[2], regs[3], regs[4]);
+            OK(uc_close(uc));
+            continue;
+        }
+        uc_assert_err(UC_ERR_READ_UNMAPPED, uc_emu_start(uc, PC0 + 8, 0, 0, 1));
+        CHECK_REGS(uc, "rfm, refused", {UC_TRICORE_REG_PC, PC0 + 8}, regs[2],
+                   regs[3], regs[4]);
+        OK(uc_mem_map(uc, DATA_AT + 0x40000, 0x4000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, dcx + 8, &words[2], 8));
+        OK(uc_emu_start(uc, PC0 + 8, 0, 0, 1));
+        CHECK_REGS(
+            uc, "rfm", {UC_TRICORE_REG_PC, back},
+            {UC_TRICORE_REG_ICR, 1u << 15 | 9}, {UC_TRICORE_REG_PCXI, words[0]},
+            {UC_TRICORE_REG_PSW, words[1]}, {UC_TRICORE_REG_A10, words[2]},
+            {UC_TRICORE_REG_A11, words[3]});
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_context_depletion", test_tricore_context_depletion},
              {"test_tricore_context_list_end", test_tricore_context_list_end},
@@ -384,4 +429,5 @@ TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_call_psw", test_tricore_call_psw},
              {"test_tricore_ret_context_type", test_tricore_ret_context_type},
              {"test_tricore_restore_refused", test_tricore_restore_refused},
+             {"test_tricore_rfm", test_tricore_rfm},
              {NULL, NULL}};

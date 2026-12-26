@@ -2674,16 +2674,22 @@ void helper_rfe(CPUTriCoreState *env)
 
 void helper_rfm(CPUTriCoreState *env)
 {
+    target_ulong words[4];
+    int i;
+
+    /* {PCXI, PSW, A[10], A[11]} = M(DCX, 4 * word); */
+    for (i = 0; i < 4; i++) {
+        words[i] = cpu_ldl_data(env, env->DCX + 4 * i);
+    }
     env->PC = (env->gpr_a[11] & ~0x1);
     /* ICR.IE = PCXI.PIE; */
     icr_set_ie(env, pcxi_get_pie(env));
     /* ICR.CCPN = PCXI.PCPN; */
     icr_set_ccpn(env, pcxi_get_pcpn(env));
-    /* {PCXI, PSW, A[10], A[11]} = M(DCX, 4 * word); */
-    env->PCXI = cpu_ldl_data(env, env->DCX);
-    psw_write(env, cpu_ldl_data(env, env->DCX+4));
-    env->gpr_a[10] = cpu_ldl_data(env, env->DCX+8);
-    env->gpr_a[11] = cpu_ldl_data(env, env->DCX+12);
+    env->PCXI = words[0];
+    psw_write(env, words[1]);
+    env->gpr_a[10] = words[2];
+    env->gpr_a[11] = words[3];
 
     if (tricore_feature(env, TRICORE_FEATURE_131)) {
         env->DBGTCR = 0;
