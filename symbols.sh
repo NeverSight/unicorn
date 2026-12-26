@@ -6,6 +6,7 @@
 # Modified by NeverD contributors, 2026-12-24: tb_page_code_free_range.
 # Modified by NeverD contributors, 2026-12-25: tb_page_write_misses_code;
 # tb_check_code and ram_page_or_null.
+# Modified by NeverD contributors, 2026-12-26: helper_check_count.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -611,6 +612,7 @@ tcg_gen_lookup_and_goto_ptr \
 check_exit_request \
 uc_ask \
 uc_publish_run \
+helper_check_count \
 helper_check_entry \
 helper_check_slot_entry \
 helper_check_reported \

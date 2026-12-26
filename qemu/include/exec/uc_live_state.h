@@ -70,6 +70,21 @@ static inline bool uc_mid_sequence(CPUArchState *env)
 #endif
 }
 
+/* Whether the run ends here because it has executed as many instructions as
+ * it may. One in a delay slot still belongs to it, and so does what EXECUTE
+ * executes. The next one need not exist: nothing there is looked up, or
+ * reported to a hook. Needs the state between two blocks, which a linked jump
+ * does not write on its way. */
+static inline bool uc_count_ends(CPUArchState *env)
+{
+#if defined(TARGET_S390X)
+    if (env->ex_value) {
+        return false;
+    }
+#endif
+    return uc_count_reached(env->uc) && !uc_mid_sequence(env);
+}
+
 /* For a C helper that has stored something, or has written a register that
  * it began with, and has more accesses to make: a stop that a hook asks for
  * waits for the end of the instruction from here on. */

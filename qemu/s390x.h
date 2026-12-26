@@ -604,6 +604,7 @@
 #define check_exit_request check_exit_request_s390x
 #define uc_ask uc_ask_s390x
 #define uc_publish_run uc_publish_run_s390x
+#define helper_check_count helper_check_count_s390x
 #define helper_check_entry helper_check_entry_s390x
 #define helper_check_slot_entry helper_check_slot_entry_s390x
 #define helper_check_reported helper_check_reported_s390x

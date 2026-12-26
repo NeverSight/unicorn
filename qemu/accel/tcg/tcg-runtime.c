@@ -9,6 +9,8 @@
  * Modified by NeverD contributors, 2026-10-04: bounded successor lookup.
  * Modified by NeverD contributors, 2026-12-25: uc_ask answers what translated
  * code asks; the code hooks of a delay slot.
+ * Modified by NeverD contributors, 2026-12-26: a counted run ends in front of
+ * the next block.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -166,15 +168,13 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     struct uc_struct *uc = (struct uc_struct *)cpu->uc;
 
     /* An indirect exit can walk the successor's page tables before returning
-     * to cpu_exec. Retire a completed single step before this speculative
-     * translation can raise a guest instruction abort. */
-    uint32_t count_flags = uc_count_cflags(uc);
-    if ((count_flags == CF_UC_COUNT || uc_use_bounded_step(uc)) &&
-        uc->emu_counter >= uc->emu_count) {
+     * to cpu_exec. Retire a counted run that is complete before this
+     * speculative translation can raise a guest instruction abort. */
+    if (uc_count_ends(env)) {
         return uc->tcg_ctx->code_gen_epilogue;
     }
 
-    uint32_t cflags = curr_cflags() | count_flags;
+    uint32_t cflags = curr_cflags() | uc_count_cflags(uc);
     tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, cflags);
     if (tb == NULL) {
         return uc->tcg_ctx->code_gen_epilogue;
@@ -348,6 +348,15 @@ void uc_ask(CPUArchState *env, target_ulong pc, uint32_t what,
 void HELPER(check_entry)(CPUArchState *env, target_ulong pc)
 {
     uc_ask(env, pc, UC_ASK_ENTRY, GETPC());
+}
+
+/* In front of the question at the start of a block that is reported, where the
+ * run counts with a hook: a run that is complete does not enter the block. */
+void HELPER(check_count)(CPUArchState *env)
+{
+    if (uc_count_reached(env->uc)) {
+        uc_emu_stop(env->uc);
+    }
 }
 
 /* The start of a block in a delay slot. */

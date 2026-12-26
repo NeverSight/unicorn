@@ -604,6 +604,7 @@
 #define check_exit_request check_exit_request_mipsel
 #define uc_ask uc_ask_mipsel
 #define uc_publish_run uc_publish_run_mipsel
+#define helper_check_count helper_check_count_mipsel
 #define helper_check_entry helper_check_entry_mipsel
 #define helper_check_slot_entry helper_check_slot_entry_mipsel
 #define helper_check_reported helper_check_reported_mipsel

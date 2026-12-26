@@ -6,6 +6,8 @@
  * in it asks at each entry whether its address still ends the run.
  * Modified by NeverD contributors, 2026-12-25: a block where the run ends is
  * not reported to the block hooks, nor is the target of an EXECUTE.
+ * Modified by NeverD contributors, 2026-12-26: nor is a block behind the last
+ * instruction of a counted run.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -167,6 +169,9 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     asked = reported && (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc) ||
                          HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK_ICOUNT, tb->pc));
     if (asked) {
+        if (uc->count_hook && !gen_tb_in_delay_slot(tb)) {
+            gen_helper_check_count(tcg_ctx, tcg_ctx->cpu_env);
+        }
         gen_tb_start(tcg_ctx, tb);
     }
 

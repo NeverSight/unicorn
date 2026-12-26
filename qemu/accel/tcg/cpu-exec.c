@@ -25,6 +25,8 @@
  *  Modified by NeverD contributors, 2026-12-25: a block that a flush kept is
  *  compared with memory when it is looked up; a stop waits in a delay slot;
  *  the PC behind the system calls of every target.
+ *  Modified by NeverD contributors, 2026-12-26: a run ends before the next
+ *  block is looked up.
  */
 
 #include "qemu/osdep.h"
@@ -395,7 +397,7 @@ static inline bool ends_in_slot(CPUState *cpu)
     if (!uc_mid_sequence(cpu->env_ptr)) {
         return false;
     }
-    if (uc->emu_count && uc->emu_counter >= uc->emu_count) {
+    if (uc_count_reached(uc)) {
         uc_emu_stop(uc);
     }
     return stop_waits(cpu);
@@ -753,15 +755,14 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
                 cpu->cflags_next_tb = -1;
             }
 
-            /* A one-instruction run must not fetch its successor merely to
-             * reach the count hook. A one-instruction TB also avoids the
-             * precise-SMC restart that counts the same store twice before
-             * it commits. Guest exceptions are handled by the outer loop
-             * before this completed-step boundary is considered. */
+            /* A counted run must not fetch the instruction behind its last
+             * one merely to reach the count hook. A one-instruction TB also
+             * avoids the precise-SMC restart that counts the same store twice
+             * before it commits. Guest exceptions are handled by the outer
+             * loop before this completed-step boundary is considered. */
             uint32_t count_flags = uc_count_cflags(uc);
             bool step = uc_use_bounded_step(uc);
-            if ((count_flags == CF_UC_COUNT || step) &&
-                uc->emu_counter >= uc->emu_count) {
+            if (uc_count_ends(cpu->env_ptr)) {
                 if (count_flags == CF_UC_COUNT) {
                     cpu->exception_index = EXCP_HLT;
                     break;

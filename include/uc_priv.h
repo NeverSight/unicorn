@@ -7,8 +7,11 @@
 /* Modified by NeverD contributors, 2026-12-24: the general registers and the run a callback started;
    the exit lookup out of line; the blocks kept for the exits uc_ctl sets; the last page with code
    that was written. */
-/* Modified by NeverD contributors, 2026-12-25: the epochs of uc_ctl_flush_tb; the count of RAM blocks that share host storage;
-   the state of the code around a callback that starts a run. */
+/* Modified by NeverD contributors, 2026-12-25: the epochs of uc_ctl_flush_tb;
+   the count of RAM blocks that share host storage; the state of the code
+   around a callback that starts a run.
+   Modified by NeverD contributors, 2026-12-26: whether a counted run has
+   executed its last instruction. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -617,6 +620,12 @@ static inline void uc_add_exit(uc_engine *uc, uint64_t addr)
     uint64_t *new_exit = g_malloc(sizeof(uint64_t));
     *new_exit = addr;
     g_tree_insert(uc->ctl_exits, (gpointer)new_exit, (gpointer)1);
+}
+
+/* Whether the run has executed as many instructions as it may. */
+static inline bool uc_count_reached(const uc_engine *uc)
+{
+    return uc->emu_count && uc->emu_counter >= uc->emu_count;
 }
 
 /* Other targets retain their count hook contract. In particular, a MIPS

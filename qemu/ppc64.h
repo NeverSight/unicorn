@@ -604,6 +604,7 @@
 #define check_exit_request check_exit_request_ppc64
 #define uc_ask uc_ask_ppc64
 #define uc_publish_run uc_publish_run_ppc64
+#define helper_check_count helper_check_count_ppc64
 #define helper_check_entry helper_check_entry_ppc64
 #define helper_check_slot_entry helper_check_slot_entry_ppc64
 #define helper_check_reported helper_check_reported_ppc64

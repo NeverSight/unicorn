@@ -604,6 +604,7 @@
 #define check_exit_request check_exit_request_m68k
 #define uc_ask uc_ask_m68k
 #define uc_publish_run uc_publish_run_m68k
+#define helper_check_count helper_check_count_m68k
 #define helper_check_entry helper_check_entry_m68k
 #define helper_check_slot_entry helper_check_slot_entry_m68k
 #define helper_check_reported helper_check_reported_m68k
