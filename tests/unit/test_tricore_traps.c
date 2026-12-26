@@ -809,6 +809,91 @@ static void test_tricore_privilege_changes(void)
     OK(uc_close(uc));
 }
 
+static void count_access(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                         int64_t value, void *user_data)
+{
+    ++*(int *)user_data;
+}
+
+/* With PSW.GW clear an instruction that writes A0, A1, A8 or A9 traps (class 1,
+ * TIN 7) and does nothing else, also when it would write the value that the
+ * register has. */
+static void test_tricore_global_registers(void)
+{
+    static const int global[] = {UC_TRICORE_REG_A0, UC_TRICORE_REG_A1,
+                                 UC_TRICORE_REG_A8, UC_TRICORE_REG_A9};
+    static const struct {
+        const char *name;
+        uint32_t insn;
+        bool writes;
+    } rows[] = {{"mov.a a0, d2", 0x06302001, true},
+                {"mov.a a1, d2, 16 bits", 0x2160, true},
+                {"mov.aa a8, a2", 0x80002001, true},
+                {"mov.aa a9, a9, 16 bits", 0x9940, true},
+                {"movh.a a0, 0x1234", 0x01234091, true},
+                {"addih.a a1, a1, 0", 0x10000111, true},
+                {"add.a a8, a2, a4", 0x80104201, true},
+                {"add.a a8, 0, 16 bits", 0x08b0, true},
+                {"sub.a a9, a2, a4", 0x90204201, true},
+                {"addsc.a a0, a2, d2, 1", 0x06012201, true},
+                {"lea a0, [a2]4", 0x000420d9, true},
+                {"lea a1, 0xd0000000", 0x0000d1c5, true},
+                {"ld.a a8, [a2]0", 0x09802809, true},
+                {"ld.da p0, [a2]0", 0x09c02009, true},
+                {"ld.w d4, [a8+]4", 0x01048409, true},
+                {"ld.w d4, [a8+]0", 0x01008409, true},
+                {"ld.w d4, [a8+], 16 bits", 0x8444, true},
+                {"st.w [+a8]4, d4", 0x05048489, true},
+                {"st.w [p8+c]4, d4", 0x050484a9, true},
+                {"ld.w d4, [p8+r]", 0x01008429, true},
+                {"swap.w [a8+]4, d4", 0x00048449, true},
+                {"cachea.wi [a8+]4", 0x03448089, true},
+                {"loop a8, 8", 0x000480fd, true},
+                {"ld.w d4, [a8]4", 0x09048409, false},
+                {"st.a [a2]0, a8", 0x09802889, false},
+                {"mov.aa a2, a8", 0x20008001, false},
+                {"mov.d d4, a8", 0x44c08001, false},
+                {"jnz.a a8, 8", 0x800408bd, false},
+                {"loopu 8", 0x800400fd, false}};
+    const RegValue regs[] = {
+        {UC_TRICORE_REG_D2, 0x111},          {UC_TRICORE_REG_D15, 0},
+        {UC_TRICORE_REG_A0, DATA_AT + 0x40}, {UC_TRICORE_REG_A1, DATA_AT},
+        {UC_TRICORE_REG_A2, DATA_AT + 0x80}, {UC_TRICORE_REG_A4, 0x20},
+        {UC_TRICORE_REG_A8, DATA_AT + 0xc0}, {UC_TRICORE_REG_A9, 0x400000}};
+
+    for (size_t i = 0; i < 2 * sizeof(rows) / sizeof(rows[0]); i++) {
+        const bool allowed = i % 2;
+        uc_engine *uc =
+            prepare(&rows[i / 2].insn, 4, regs, sizeof(regs) / sizeof(regs[0]));
+        const uint32_t psw = allowed ? PSW0 : PSW0 & ~0x100;
+        uint32_t before[4], pc, tin;
+        int accesses = 0;
+        bool kept = true;
+        uc_hook hook;
+
+        for (int k = 0; k < 4; k++) {
+            before[k] = reg(uc, global[k]);
+        }
+        OK(uc_reg_write(uc, UC_TRICORE_REG_PSW, &psw));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                       count_access, &accesses, DATA_AT, DATA_AT + 0x1000));
+        OK(uc_emu_start(uc, PC0, CODE_AT, 0, 1));
+        pc = reg(uc, UC_TRICORE_REG_PC);
+        tin = reg(uc, UC_TRICORE_REG_D15);
+        for (int k = 0; k < 4; k++) {
+            kept &= before[k] == reg(uc, global[k]);
+        }
+        if (allowed || !rows[i / 2].writes) {
+            TEST_CHECK(pc > PC0 && pc <= PC0 + 8 && tin == 0);
+        } else {
+            TEST_CHECK(pc == HANDLER(1) && tin == 7 && kept && accesses == 0);
+        }
+        TEST_MSG("%s, PSW %x: PC %x, D15 %x, %d accesses%s", rows[i / 2].name,
+                 psw, pc, tin, accesses, kept ? "" : ", written");
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_context_depletion", test_tricore_context_depletion},
              {"test_tricore_context_list_end", test_tricore_context_list_end},
@@ -823,4 +908,5 @@ TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_undefined_opcodes", test_tricore_undefined_opcodes},
              {"test_tricore_privileges", test_tricore_privileges},
              {"test_tricore_privilege_changes", test_tricore_privilege_changes},
+             {"test_tricore_global_registers", test_tricore_global_registers},
              {NULL, NULL}};

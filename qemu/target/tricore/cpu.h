@@ -281,6 +281,8 @@ void tricore_cpu_dump_state(CPUState *cpu, FILE *f, int flags);
 /* SYSCON.U1_IED takes the right to use ENABLE, DISABLE and RESTORE from user
  * mode-1. */
 #define TRICORE_HFLAG_U1_IED  0x00004
+/* PSW.GW is clear: A0, A1, A8 and A9 cannot be written. */
+#define TRICORE_HFLAG_NO_GW   0x00008
 
 enum tricore_features {
     TRICORE_FEATURE_13,
@@ -406,6 +408,9 @@ static inline void cpu_get_tb_cpu_state(CPUTriCoreState *env, target_ulong *pc,
     if (*flags == TRICORE_HFLAG_UM1 && (env->SYSCON & MASK_SYSCON_U1_IED) &&
         tricore_feature(env, TRICORE_FEATURE_161)) {
         *flags |= TRICORE_HFLAG_U1_IED;
+    }
+    if (!(env->PSW & MASK_PSW_GW)) {
+        *flags |= TRICORE_HFLAG_NO_GW;
     }
 }
 
