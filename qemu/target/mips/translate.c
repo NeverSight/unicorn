@@ -37,7 +37,8 @@
  * nanoMIPS DSP instructions that write $zero; RDPGPR and WRPGPR go through
  * helpers; an instruction that crosses into the next page begins a block;
  * nanoMIPS CACHEE on a CPU without EVA or an ITC; the numbers of the DSP
- * accumulators; COPY_U.D is reserved. */
+ * accumulators; COPY_U.D is reserved, and so are RECIP1 and RSQRT1 of
+ * microMIPS in release 6; its RECIP1.D takes a double. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -16175,23 +16176,32 @@ static void gen_pool32fxf(DisasContext *ctx, int rt, int rs)
         /* Reciprocal square root step */
     case FLOAT_2BIT_FMT(RSQRT1_FMT, FMT_SDPS_S):
         mips32_op = OPC_RSQRT1_S;
-        goto do_unaryfp;
+        goto do_step;
     case FLOAT_2BIT_FMT(RSQRT1_FMT, FMT_SDPS_D):
         mips32_op = OPC_RSQRT1_D;
-        goto do_unaryfp;
+        goto do_step;
     case FLOAT_2BIT_FMT(RSQRT1_FMT, FMT_SDPS_PS):
         mips32_op = OPC_RSQRT1_PS;
-        goto do_unaryfp;
+        goto do_step;
 
         /* Reciprocal step */
     case FLOAT_2BIT_FMT(RECIP1_FMT, FMT_SDPS_S):
         mips32_op = OPC_RECIP1_S;
-        goto do_unaryfp;
+        goto do_step;
     case FLOAT_2BIT_FMT(RECIP1_FMT, FMT_SDPS_D):
-        mips32_op = OPC_RECIP1_S;
-        goto do_unaryfp;
+        mips32_op = OPC_RECIP1_D;
+        goto do_step;
     case FLOAT_2BIT_FMT(RECIP1_FMT, FMT_SDPS_PS):
         mips32_op = OPC_RECIP1_PS;
+    do_step:
+        /*
+         * Release 6 has neither. MIPS32 gives their codes to MAX and MINA
+         * there, which need a second operand.
+         */
+        if (ctx->insn_flags & ISA_MIPS32R6) {
+            generate_exception_end(ctx, EXCP_RI);
+            break;
+        }
         goto do_unaryfp;
 
         /* Conversions from double */
