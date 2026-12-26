@@ -96,8 +96,47 @@ static void test_mips_translation_after_fetch_fault(void)
     OK(uc_close(uc));
 }
 
+static void on_exception(uc_engine *uc, uint32_t number, void *user_data)
+{
+    *(uint32_t *)user_data = number;
+    OK(uc_emu_stop(uc));
+}
+
+/* CACHEE belongs to EVA, which the I7200 does not have: it is reserved. It
+ * used to reach for the tags of an inter-thread communication unit that is not
+ * there, and ended the host. */
+static void test_nanomips_cachee(void)
+{
+    enum { Reserved = 20 };
+    static const struct {
+        const char *name, *code;
+    } rows[] = {
+        {"cachee 0, 65($s6)", "\x16\xa4\x41\x3a"},
+        {"cachee 5, 65($s6), which loads a tag", "\xb6\xa4\x41\x3a"},
+        {"cachee 9, 65($s6), which stores a tag", "\x36\xa5\x41\x3a"},
+    };
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        uint32_t number = 0, pc = 0;
+        uc_engine *uc;
+        uc_hook hook;
+
+        OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS32, &uc));
+        OK(uc_ctl_set_cpu_model(uc, UC_CPU_MIPS32_I7200));
+        OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, code_start, rows[i].code, 4));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_exception, &number, 1, 0));
+        OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+        OK(uc_reg_read(uc, UC_MIPS_REG_PC, &pc));
+        TEST_CHECK(number == Reserved && pc == code_start);
+        TEST_MSG("%s: exception %u, PC %x", rows[i].name, number, pc);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_mips32_long_block", test_mips32_long_block},
              {"test_mips64_long_block", test_mips64_long_block},
              {"test_mips_translation_after_fetch_fault",
               test_mips_translation_after_fetch_fault},
+             {"test_nanomips_cachee", test_nanomips_cachee},
              {NULL, NULL}};

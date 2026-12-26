@@ -35,7 +35,8 @@
  * does not have, and a branch on the FPU in a delay slot, are reserved;
  * nanoMIPS branches that compare a register with itself or with zero;
  * nanoMIPS DSP instructions that write $zero; RDPGPR and WRPGPR go through
- * helpers; an instruction that crosses into the next page begins a block. */
+ * helpers; an instruction that crosses into the next page begins a block;
+ * nanoMIPS CACHEE on a CPU without EVA or an ITC. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -22239,8 +22240,12 @@ static int decode_nanomips_32_48_opc(CPUMIPSState *env, DisasContext *ctx)
                     gen_ld(ctx, OPC_LHUE, rt, rs, s);
                     break;
                 case NM_CACHEE:
+                    check_eva(ctx);
+                    check_cp0_enabled(ctx);
                     check_nms_dl_il_sl_tl_l2c(ctx);
-                    gen_cache_operation(ctx, rt, rs, s);
+                    if (ctx->hflags & MIPS_HFLAG_ITC_CACHE) {
+                        gen_cache_operation(ctx, rt, rs, s);
+                    }
                     break;
                 case NM_LWE:
                     check_eva(ctx);
