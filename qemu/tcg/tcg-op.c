@@ -2886,12 +2886,14 @@ static void gen_ldst_i64(TCGContext *tcg_ctx, TCGOpcode opc, TCGv_i64 val, TCGv 
     }
 }
 
-/* Where a stop has to wait: leaves only for a PC that a callback wrote. The
- * next instruction, or block, asks for the stop. */
-static void check_new_pc(TCGContext *tcg_ctx)
+/* Behind an access where a stop has to wait: the next instruction, or block,
+ * asks for it. For a PC that a callback of the access has written the access
+ * itself leaves (leave_at_hook); the registers it may have written as well
+ * are read again. */
+static void defer_stop(TCGContext *tcg_ctx)
 {
     tcg_ctx->stop_check = true;
-    gen_helper_check_new_pc(tcg_ctx, tcg_ctx->cpu_env);
+    tcg_emit_op(tcg_ctx, INDEX_op_reload_globals);
 }
 
 /* Unicorn: leaves if a callback of the access or hook in front of this asked
@@ -2979,7 +2981,7 @@ static void check_loaded(TCGContext *tcg_ctx)
 {
     tcg_ctx->insn_loads = true;
     if (tcg_ctx->insn_changed) {
-        check_new_pc(tcg_ctx);
+        defer_stop(tcg_ctx);
     } else {
         check_exit_request(tcg_ctx);
     }
@@ -2989,7 +2991,7 @@ static void check_stored(TCGContext *tcg_ctx)
 {
     if (tcg_ctx->insn_loads) {
         tcg_ctx->insn_changed = true;
-        check_new_pc(tcg_ctx);
+        defer_stop(tcg_ctx);
     } else {
         check_exit_request(tcg_ctx);
     }

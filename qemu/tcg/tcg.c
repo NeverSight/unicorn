@@ -1316,6 +1316,7 @@ bool tcg_op_supported(TCGOpcode op)
 
     switch (op) {
     case INDEX_op_discard:
+    case INDEX_op_reload_globals:
     case INDEX_op_set_label:
     case INDEX_op_call:
     case INDEX_op_br:
@@ -2644,6 +2645,9 @@ static void liveness_pass_1(TCGContext *s)
             ts->state = TS_DEAD;
             la_reset_pref(s, ts);
             break;
+        case INDEX_op_reload_globals:
+            la_global_kill(s, nb_globals);
+            break;
 
         case INDEX_op_add2_i32:
             opc_new = INDEX_op_add_i32;
@@ -2878,7 +2882,8 @@ static bool liveness_pass_2(TCGContext *s)
             nb_oargs = def->nb_oargs;
 
             /* Set flags similar to how calls require.  */
-            if (def->flags & TCG_OPF_BB_END) {
+            if ((def->flags & TCG_OPF_BB_END) ||
+                opc == INDEX_op_reload_globals) {
                 /* Like writing globals: save_globals */
                 call_flags = 0;
             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
@@ -3815,7 +3820,12 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
     
     /* assign input registers */
     allocated_regs = s->reserved_regs;
-    for (i = 0; i < nb_regs; i++) {
+    i = 0;
+#ifdef TCG_TARGET_HAS_QUESTIONS
+    /* The CPU state is passed where uc_ask is called, out of line. */
+    i = question_index(func_addr) >= 0;
+#endif
+    for (; i < nb_regs; i++) {
         arg = op->args[nb_oargs + i];
         if (arg != TCG_CALL_DUMMY_ARG) {
             ts = arg_temp(arg);
@@ -4009,6 +4019,9 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
             break;
         case INDEX_op_discard:
             temp_dead(s, arg_temp(op->args[0]));
+            break;
+        case INDEX_op_reload_globals:
+            save_globals(s, s->reserved_regs);
             break;
         case INDEX_op_set_label:
             tcg_reg_alloc_bb_end(s, s->reserved_regs);

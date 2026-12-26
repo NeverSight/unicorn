@@ -4,6 +4,9 @@
  * Copyright (c) 2010 Samsung Electronics.
  * Contributed by Kirill Batuzov <batuzovk@ispras.ru>
  *
+ * Modified by NeverD contributors, 2026-12-25: what a callback of a memory
+ * access may have written to a global is not assumed to be known.
+ *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
  * in the Software without restriction, including without limitation the rights
@@ -596,6 +599,17 @@ static bool swap_commutative2(TCGArg *p1, TCGArg *p2)
         return true;
     }
     return false;
+}
+
+/* Forget what is known of the globals. */
+static void reset_globals(TCGContext *s, const TCGTempSet *temps_used,
+                          int nb_globals)
+{
+    for (int i = 0; i < nb_globals; i++) {
+        if (test_bit(i, temps_used->l)) {
+            reset_ts(&s->temps[i]);
+        }
+    }
 }
 
 /* Propagate constants and copies, fold constant expressions. */
@@ -1472,13 +1486,13 @@ void tcg_optimize(TCGContext *s)
         case INDEX_op_call:
             if (!(op->args[nb_oargs + nb_iargs + 1]
                   & (TCG_CALL_NO_READ_GLOBALS | TCG_CALL_NO_WRITE_GLOBALS))) {
-                for (i = 0; i < nb_globals; i++) {
-                    if (test_bit(i, temps_used.l)) {
-                        reset_ts(&s->temps[i]);
-                    }
-                }
+                reset_globals(s, &temps_used, nb_globals);
             }
             goto do_reset_output;
+
+        case INDEX_op_reload_globals:
+            reset_globals(s, &temps_used, nb_globals);
+            break;
 
         default:
         do_default:

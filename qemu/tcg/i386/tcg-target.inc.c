@@ -1673,34 +1673,45 @@ static void tcg_out_branch(TCGContext *s, int call, tcg_insn_unit *dest)
  * callbacks that change them. Inline stands only what decides the common
  * case, on the words that cpu_publish_run keeps in front of the CPU state;
  * uc_ask is called out of line for the rest. */
+static const struct {
+    void *helper;
+    uint8_t what;
+    uint8_t flag; /* the condition of the stop flag that is slow */
+    int8_t exit;  /* the one of comparing the run's exit, or -1 */
+} questions[] = {
+    {helper_check_stop, UC_ASK_STOP, JCC_JS, -1},
+    {helper_check_entry, UC_ASK_ENTRY, JCC_JNE, JCC_JE},
+    {helper_check_reported, UC_ASK_ENTRY, JCC_JNE, -1},
+    {helper_check_new_pc, UC_ASK_NEW_PC, JCC_JS, -1},
+    {helper_check_slot, UC_ASK_SLOT, JCC_JS, -1},
+    {helper_check_slot_entry, UC_ASK_ENTRY | UC_ASK_NEW_PC, JCC_JNE, JCC_JE},
+#ifdef TARGET_I386
+    {helper_x86_check_insn, UC_ASK_INSN, JCC_JS, -1},
+    {helper_x86_check_baked_exit, UC_ASK_BAKED, JCC_JNE, JCC_JNE},
+#endif
+};
+
+/* Which question the call of HELPER is, or -1. */
+static int question_index(const tcg_insn_unit *helper)
+{
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(questions); i++) {
+        if ((const tcg_insn_unit *)questions[i].helper == helper) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 static bool tcg_out_question(TCGContext *s, tcg_insn_unit *dest)
 {
-    static const struct {
-        void *helper;
-        uint8_t what;
-        uint8_t flag; /* the condition of the stop flag that is slow */
-        int8_t exit;  /* the one of comparing the run's exit, or -1 */
-    } questions[] = {
-        {helper_check_stop, UC_ASK_STOP, JCC_JS, -1},
-        {helper_check_entry, UC_ASK_ENTRY, JCC_JNE, JCC_JE},
-        {helper_check_reported, UC_ASK_ENTRY, JCC_JNE, -1},
-        {helper_check_new_pc, UC_ASK_NEW_PC, JCC_JS, -1},
-        {helper_check_slot, UC_ASK_SLOT, JCC_JS, -1},
-        {helper_check_slot_entry, UC_ASK_ENTRY | UC_ASK_NEW_PC, JCC_JNE,
-         JCC_JE},
-#ifdef TARGET_I386
-        {helper_x86_check_insn, UC_ASK_INSN, JCC_JS, -1},
-        {helper_x86_check_baked_exit, UC_ASK_BAKED, JCC_JNE, JCC_JNE},
-#endif
-    };
     const int env = (int)offsetof(ArchCPU, env);
+    const int i = question_index(dest);
     TCGLabelQemuLdst *label;
-    size_t i;
 
-    for (i = 0; (tcg_insn_unit *)questions[i].helper != dest; i++) {
-        if (i == ARRAY_SIZE(questions) - 1) {
-            return false;
-        }
+    if (i < 0) {
+        return false;
     }
     label = new_ldst_label(s);
     label->question = true;
@@ -1772,12 +1783,13 @@ static void tcg_out_direct_jump(TCGContext *s, unsigned idx)
 #endif
 #endif
 
-/* The first two arguments of the helper are in place. */
+/* The PC, if the question has one, is in place. */
 static void tcg_out_question_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
 {
     for (int i = 0; i < 2 && l->label_ptr[i]; i++) {
         tcg_patch32(l->label_ptr[i], s->code_ptr - l->label_ptr[i] - 4);
     }
+    tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
     tcg_out_movi(s, TCG_TYPE_I32, tcg_target_call_iarg_regs[2], l->oi);
     tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[3],
                  (uintptr_t)l->raddr);
