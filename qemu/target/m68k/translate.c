@@ -34,7 +34,7 @@
    registers and flags behind its last access; a TRAP that a hook takes goes
    on behind the instruction; a block goes on to another page by a look-up.
    Modified by NeverD contributors, 2026-12-26: WDEBUG is an illegal
-   instruction. */
+   instruction; RTE is a helper. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -5140,11 +5140,17 @@ DISAS_INSN(stop)
 
 DISAS_INSN(rte)
 {
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
     if (IS_USER(s)) {
         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
         return;
     }
-    gen_exception(s, s->base.pc_next, EXCP_RTE);
+    /* The PC and the condition codes are those of the frame. */
+    gen_helper_rte(tcg_ctx, tcg_ctx->cpu_env);
+    set_cc_op(s, CC_OP_FLAGS);
+    update_cc_op(s);
+    s->base.is_jmp = DISAS_EXIT;
 }
 
 DISAS_INSN(cf_movec)

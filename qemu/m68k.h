@@ -1404,6 +1404,7 @@
 #define helper_m68k_movec_to helper_m68k_movec_to_m68k
 #define helper_m68k_movec_from helper_m68k_movec_from_m68k
 #define helper_set_macsr helper_set_macsr_m68k
+#define m68k_active_stack m68k_active_stack_m68k
 #define m68k_switch_sp m68k_switch_sp_m68k
 #define m68k_cpu_get_phys_page_debug m68k_cpu_get_phys_page_debug_m68k
 #define m68k_set_irq_level m68k_set_irq_level_m68k
@@ -1414,6 +1415,7 @@
 #define cpu_m68k_get_sr cpu_m68k_get_sr_m68k
 #define cpu_m68k_set_sr cpu_m68k_set_sr_m68k
 #define helper_set_sr helper_set_sr_m68k
+#define helper_rte helper_rte_m68k
 #define helper_mac_move helper_mac_move_m68k
 #define helper_macmuls helper_macmuls_m68k
 #define helper_macmulu helper_macmulu_m68k

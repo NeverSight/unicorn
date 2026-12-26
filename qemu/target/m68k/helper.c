@@ -20,7 +20,7 @@
 /* Modified by NeverD contributors, 2026-12-25: uc_lazy_flags_value, and the
    stack pointer in use under its own name. */
 /* Modified by NeverD contributors, 2026-12-26: a control register that is not
-   modelled is an illegal instruction. */
+   modelled is an illegal instruction; m68k_active_stack. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -202,25 +202,23 @@ void HELPER(set_macsr)(CPUM68KState *env, uint32_t val)
     env->macsr = val;
 }
 
+/* The stack pointer that A7 is under SR. */
+int m68k_active_stack(CPUM68KState *env, uint32_t sr)
+{
+    if (m68k_feature(env, M68K_FEATURE_M68000)) {
+        if (!(sr & SR_S)) {
+            return M68K_USP;
+        }
+        return sr & SR_M ? M68K_SSP : M68K_ISP;
+    }
+    return (sr & SR_S && env->cacr & M68K_CACR_EUSP) ? M68K_SSP : M68K_USP;
+}
+
 void m68k_switch_sp(CPUM68KState *env)
 {
-    int new_sp;
+    const int new_sp = m68k_active_stack(env, env->sr);
 
     env->sp[env->current_sp] = env->aregs[7];
-    if (m68k_feature(env, M68K_FEATURE_M68000)) {
-        if (env->sr & SR_S) {
-            if (env->sr & SR_M) {
-                new_sp = M68K_SSP;
-            } else {
-                new_sp = M68K_ISP;
-            }
-        } else {
-            new_sp = M68K_USP;
-        }
-    } else {
-        new_sp = (env->sr & SR_S && env->cacr & M68K_CACR_EUSP)
-                 ? M68K_SSP : M68K_USP;
-    }
     env->aregs[7] = env->sp[new_sp];
     env->current_sp = new_sp;
 }

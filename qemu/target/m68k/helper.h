@@ -2,6 +2,7 @@
    instruction length; FPSR with the accrued exceptions; FETOXM1. */
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
    are marked with TCG_CALL_MEMORY. */
+/* Modified by NeverD contributors, 2026-12-26: RTE. */
 
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
@@ -16,6 +17,7 @@ DEF_HELPER_4(divsl, void, env, int, int, s32)
 DEF_HELPER_4(divull, void, env, int, int, i32)
 DEF_HELPER_4(divsll, void, env, int, int, s32)
 DEF_HELPER_2(set_sr, void, env, i32)
+DEF_HELPER_FLAGS_1(rte, TCG_CALL_MEMORY, void, env)
 DEF_HELPER_3(cf_movec_to, void, env, i32, i32)
 DEF_HELPER_3(m68k_movec_to, void, env, i32, i32)
 DEF_HELPER_2(m68k_movec_from, i32, env, i32)

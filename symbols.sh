@@ -7,7 +7,7 @@
 # Modified by NeverD contributors, 2026-12-25: tb_page_write_misses_code;
 # tb_check_code and ram_page_or_null.
 # Modified by NeverD contributors, 2026-12-26: helper_check_count;
-# helper_rdpgpr and helper_wrpgpr.
+# helper_rdpgpr and helper_wrpgpr; helper_rte and m68k_active_stack.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -5826,6 +5826,7 @@ helper_cf_movec_to \
 helper_m68k_movec_to \
 helper_m68k_movec_from \
 helper_set_macsr \
+m68k_active_stack \
 m68k_switch_sp \
 m68k_cpu_get_phys_page_debug \
 m68k_set_irq_level \
@@ -5836,6 +5837,7 @@ helper_sats \
 cpu_m68k_get_sr \
 cpu_m68k_set_sr \
 helper_set_sr \
+helper_rte \
 helper_mac_move \
 helper_macmuls \
 helper_macmulu \

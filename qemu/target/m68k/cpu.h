@@ -22,6 +22,8 @@
    TRAPcc and 68010 and 68020 instruction set features; FPIAR; FPSR with
    the accrued exceptions. */
 /* Modified by NeverD contributors, 2026-12-25: m68k_stack_pointer. */
+/* Modified by NeverD contributors, 2026-12-26: m68k_active_stack; RTE is no
+   exception. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -71,7 +73,6 @@
 #define EXCP_MMU_ILLEGAL    57  /* MMU Illegal Operation Error */
 #define EXCP_MMU_ACCESS     58  /* MMU Access Level Violation Error */
 
-#define EXCP_RTE            0x100
 #define EXCP_HALT_INSN      0x101
 
 #define M68K_DTTR0   0
@@ -467,6 +468,7 @@ static inline uint32_t *m68k_stack_pointer(CPUM68KState *env, int which)
 #define MACSR_EV    0x001
 
 void m68k_set_irq_level(M68kCPU *cpu, int level, uint8_t vector);
+int m68k_active_stack(CPUM68KState *env, uint32_t sr);
 void m68k_switch_sp(CPUM68KState *env);
 
 void do_m68k_semihosting(CPUM68KState *env, int nr);

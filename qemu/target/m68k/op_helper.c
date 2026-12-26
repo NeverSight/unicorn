@@ -21,6 +21,8 @@
    trap; CAS2 checks its second store before the first. */
 /* Modified by NeverD contributors, 2026-12-25: a DIVS that overflows does not
    trap on the host. */
+/* Modified by NeverD contributors, 2026-12-26: RTE is a helper that can start
+   over, and finds the frame behind a throwaway one on the right stack. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -28,57 +30,76 @@
 #include "exec/cpu_ldst.h"
 
 
-static void cf_rte(CPUM68KState *env)
+static void cf_rte(CPUM68KState *env, uintptr_t ra)
 {
-    uint32_t sp;
-    uint32_t fmt;
+    uint32_t sp = env->aregs[7];
+    const uint32_t fmt = cpu_ldl_mmuidx_ra(env, sp, MMU_KERNEL_IDX, ra);
+    const uint32_t pc = cpu_ldl_mmuidx_ra(env, sp + 4, MMU_KERNEL_IDX, ra);
 
-    sp = env->aregs[7];
-    fmt = cpu_ldl_mmuidx_ra(env, sp, MMU_KERNEL_IDX, 0);
-    env->pc = cpu_ldl_mmuidx_ra(env, sp + 4, MMU_KERNEL_IDX, 0);
     sp |= (fmt >> 28) & 3;
     env->aregs[7] = sp + 8;
-
+    env->pc = pc;
     cpu_m68k_set_sr(env, fmt);
 }
 
-static void m68k_rte(CPUM68KState *env)
+static void m68k_rte(CPUM68KState *env, uintptr_t ra)
 {
-    uint32_t sp;
-    uint16_t fmt;
+    int stack = env->current_sp;
+    uint32_t stacks[ARRAY_SIZE(env->sp)];
+    uint32_t pc;
     uint16_t sr;
+    unsigned format = 0;
 
-    sp = env->aregs[7];
-throwaway:
-    sr = cpu_lduw_mmuidx_ra(env, sp, MMU_KERNEL_IDX, 0);
-    sp += 2;
-    env->pc = cpu_ldl_mmuidx_ra(env, sp, MMU_KERNEL_IDX, 0);
-    sp += 4;
-    if (m68k_feature(env, M68K_FEATURE_QUAD_MULDIV)) {
-        /*  all except 68000 */
-        fmt = cpu_lduw_mmuidx_ra(env, sp, MMU_KERNEL_IDX, 0);
-        sp += 2;
-        switch (fmt >> 12) {
-        case 0:
-            break;
-        case 1:
-            env->aregs[7] = sp;
-            cpu_m68k_set_sr(env, sr);
-            goto throwaway;
-        case 2:
-        case 3:
-            sp += 4;
-            break;
-        case 4:
-            sp += 8;
-            break;
-        case 7:
-            sp += 52;
+    memcpy(stacks, env->sp, sizeof(stacks));
+    stacks[stack] = env->aregs[7];
+    do {
+        uint32_t *sp;
+
+        if (format == 1) {
+            /* A throwaway frame: the next one is on the stack that the SR in
+             * it selects. */
+            stack = m68k_active_stack(env, sr);
+        }
+        sp = &stacks[stack];
+        sr = cpu_lduw_mmuidx_ra(env, *sp, MMU_KERNEL_IDX, ra);
+        pc = cpu_ldl_mmuidx_ra(env, *sp + 2, MMU_KERNEL_IDX, ra);
+        if (!m68k_feature(env, M68K_FEATURE_QUAD_MULDIV)) {
+            /* the 68000 */
+            *sp += 6;
             break;
         }
-    }
-    env->aregs[7] = sp;
+        format = cpu_lduw_mmuidx_ra(env, *sp + 6, MMU_KERNEL_IDX, ra) >> 12;
+        *sp += 8;
+        switch (format) {
+        case 2:
+        case 3:
+            *sp += 4;
+            break;
+        case 4:
+            *sp += 8;
+            break;
+        case 7:
+            *sp += 52;
+            break;
+        }
+    } while (format == 1);
+
+    memcpy(env->sp, stacks, sizeof(stacks));
+    env->aregs[7] = stacks[stack];
+    env->current_sp = stack;
+    env->pc = pc;
     cpu_m68k_set_sr(env, sr);
+}
+
+/* It reads all that it needs before it changes anything, and can start over
+ * behind an access that has failed, or whose callback has stopped the run. */
+void HELPER(rte)(CPUM68KState *env)
+{
+    if (m68k_feature(env, M68K_FEATURE_M68000)) {
+        m68k_rte(env, GETPC());
+    } else {
+        cf_rte(env, GETPC());
+    }
 }
 
 static void cf_interrupt_all(CPUM68KState *env, int is_hw)
@@ -95,10 +116,6 @@ static void cf_interrupt_all(CPUM68KState *env, int is_hw)
 
     if (!is_hw) {
         switch (cs->exception_index) {
-        case EXCP_RTE:
-            /* Return from an exception.  */
-            cf_rte(env);
-            return;
         case EXCP_HALT_INSN:
             cs->halted = 1;
             cs->exception_index = EXCP_HLT;
@@ -182,10 +199,6 @@ static void m68k_interrupt_all(CPUM68KState *env, int is_hw)
 
     if (!is_hw) {
         switch (cs->exception_index) {
-        case EXCP_RTE:
-            /* Return from an exception.  */
-            m68k_rte(env);
-            return;
         case EXCP_TRAP0:
         case EXCP_TRAP0 + 1:
         case EXCP_TRAP0 + 2:
