@@ -100,8 +100,48 @@ static void test_control_drops_privileges(void)
     }
 }
 
+/* ZCR_ELx decide how long the vectors are. No model said which lengths it has,
+ * and with assertions on, the host ended where SVE was enabled or a length was
+ * reduced. */
+static void test_sve_vector_length(void)
+{
+    /* msr zcr_el1, x0; isb; rdvl x1, #1; msr zcr_el1, xzr; isb; rdvl x2, #1 */
+    static const char code[] = "\x00\x12\x18\xd5\xdf\x3f\x03\xd5"
+                               "\x21\x50\xbf\x04\x1f\x12\x18\xd5"
+                               "\xdf\x3f\x03\xd5\x22\x50\xbf\x04";
+    uc_arm64_cp_reg upper[] = {
+        {.crn = 1, .crm = 1, .op0 = 3, .op1 = 6, .op2 = 2, .val = 0x100},
+        {.crn = 1, .crm = 2, .op0 = 3, .op1 = 6, .op2 = 0, .val = 15},
+        {.crn = 1, .crm = 2, .op0 = 3, .op1 = 4, .op2 = 0, .val = 15},
+    }; /* CPTR_EL3, ZCR_EL3, ZCR_EL2: no trap and no limit */
+    const uint32_t cpacr = 0x330000;
+
+    if (!uc_arch_supported(UC_ARCH_ARM64)) {
+        return;
+    }
+    for (uint64_t length = 0; length < 16; length++) {
+        uint64_t x1 = 0, x2 = 0;
+        uc_engine *uc = open_with(UC_ARCH_ARM64, UC_MODE_ARM, UC_CPU_ARM64_MAX,
+                                  code, sizeof(code) - 1);
+
+        for (size_t i = 0; i < sizeof(upper) / sizeof(upper[0]); i++) {
+            OK(uc_reg_write(uc, UC_ARM64_REG_CP_REG, &upper[i]));
+        }
+        OK(uc_reg_write(uc, UC_ARM64_REG_CPACR_EL1, &cpacr));
+        OK(uc_reg_write(uc, UC_ARM64_REG_X0, &length));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code) - 1, 0, 0));
+        OK(uc_reg_read(uc, UC_ARM64_REG_X1, &x1));
+        OK(uc_reg_read(uc, UC_ARM64_REG_X2, &x2));
+        TEST_CHECK(x1 == 16 * (length + 1) && x2 == 16);
+        TEST_MSG("ZCR_EL1 %u: vectors of %u and then %u bytes",
+                 (unsigned)length, (unsigned)x1, (unsigned)x2);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_cpacr_enables_sve", test_cpacr_enables_sve},
+    {"test_sve_vector_length", test_sve_vector_length},
     {"test_control_drops_privileges", test_control_drops_privileges},
     {NULL, NULL},
 };

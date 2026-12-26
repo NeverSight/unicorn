@@ -20,7 +20,9 @@
 
 /* Modified by NeverD contributors, 2026-12-23: the max model has the
    common short sequence compression instructions; the model bound counts
-   models. */
+   models.
+   Modified by NeverD contributors, 2026-12-26: the max model has vector
+   lengths. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -200,6 +202,10 @@ static void aarch64_max_initfn(struct uc_struct *uc, CPUState *obj)
     ARMCPU *cpu = ARM_CPU(obj);
 
     aarch64_a57_initfn(uc, obj);
+
+    /* Every vector length that the state has room for. */
+    cpu->sve_max_vq = ARM_MAX_VQ;
+    bitmap_fill(cpu->sve_vq_map, ARM_MAX_VQ);
 
     /*
      * Reset MIDR so the guest doesn't mistake our 'max' CPU type for a real
