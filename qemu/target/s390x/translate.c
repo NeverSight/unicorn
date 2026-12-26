@@ -5258,8 +5258,12 @@ static DisasJumpType op_tr(DisasContext *s, DisasOps *o)
 static DisasJumpType op_tre(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    gen_helper_tre(tcg_ctx, o->out, tcg_ctx->cpu_env, o->out, o->out2, o->in2);
-    return_low128(tcg_ctx, o->out2);
+    TCGv_i32 r1 = tcg_const_i32(tcg_ctx, get_field(s, r1));
+    TCGv_i32 r2 = tcg_const_i32(tcg_ctx, get_field(s, r2));
+
+    gen_helper_tre(tcg_ctx, tcg_ctx->cpu_env, r1, r2);
+    tcg_temp_free_i32(tcg_ctx, r1);
+    tcg_temp_free_i32(tcg_ctx, r2);
     set_cc_static(s);
     return DISAS_NEXT;
 }

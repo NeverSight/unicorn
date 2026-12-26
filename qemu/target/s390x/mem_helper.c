@@ -5,9 +5,10 @@
  *  Copyright (c) 2009 Alexander Graf
  *  Modified by NeverD contributors, 2026-12-23: the access COMPARE LOGICAL
  *  CHARACTERS UNDER MASK makes for a zero mask; MOVE RIGHT TO LEFT.
- *  Modified by NeverD contributors, 2026-12-25: TRANSLATE checks what it will
- *  access first; an instruction that has stored some of its result is
- *  completed.
+ *  Modified by NeverD contributors, 2026-12-25: TRANSLATE, PACK and UNPACK
+ *  check what they will access first, and TRANSLATE EXTENDED keeps its
+ *  registers up to date; an instruction that has stored some of its result
+ *  is completed.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1309,6 +1310,23 @@ uint64_t HELPER(cksm)(CPUS390XState *env, uint64_t r1,
     return len;
 }
 
+/*
+ * PACK and UNPACK store each byte before they load the next, and their
+ * operands may overlap. A fault has the instruction start over, and must find
+ * the second operand as it was: the SIZE bytes of both that end at DEST and
+ * SRC are checked before.
+ */
+static void pack_prepare(CPUS390XState *env, uint64_t dest, int dest_size,
+                         uint64_t src, int src_size, uintptr_t ra)
+{
+    const int mmu_idx = cpu_mmu_index(env, false);
+
+    access_prepare(env, wrap_address(env, src - (src_size - 1)), src_size,
+                   MMU_DATA_LOAD, mmu_idx, ra);
+    access_prepare(env, wrap_address(env, dest - (dest_size - 1)), dest_size,
+                   MMU_DATA_STORE, mmu_idx, ra);
+}
+
 void HELPER(pack)(CPUS390XState *env, uint32_t len, uint64_t dest, uint64_t src)
 {
     uintptr_t ra = GETPC();
@@ -1318,6 +1336,8 @@ void HELPER(pack)(CPUS390XState *env, uint32_t len, uint64_t dest, uint64_t src)
 
     dest += len_dest;
     src += len_src;
+    pack_prepare(env, dest, len_dest + 1, src, MIN(len_src, 2 * len_dest) + 1,
+                 ra);
 
     /* last byte is special, it only flips the nibbles */
     b = cpu_ldub_data_ra(env, src, ra);
@@ -1404,6 +1424,8 @@ void HELPER(unpk)(CPUS390XState *env, uint32_t len, uint64_t dest,
 
     dest += len_dest;
     src += len_src;
+    pack_prepare(env, dest, len_dest + 1, src,
+                 MIN(len_src, (len_dest + 1) / 2) + 1, ra);
 
     /* last byte is special, it only flips the nibbles */
     b = cpu_ldub_data_ra(env, src, ra);
@@ -1610,44 +1632,45 @@ void HELPER(tr)(CPUS390XState *env, uint32_t len, uint64_t array,
     do_helper_tr(env, len, array, trans, GETPC());
 }
 
-uint64_t HELPER(tre)(CPUS390XState *env, uint64_t array,
-                     uint64_t len, uint64_t trans)
+/* The registers keep up with the bytes that are translated: a fault at a later
+ * one has the instruction go on from there, and not translate them again. */
+void HELPER(tre)(CPUS390XState *env, uint32_t r1, uint32_t r2)
 {
     uintptr_t ra = GETPC();
-    uint8_t end = env->regs[0] & 0xff;
-    uint64_t l = len;
-    uint64_t i;
+    const uint8_t end = env->regs[0] & 0xff;
+    const uint64_t trans = get_address(env, r2);
+    uint64_t array = get_address(env, r1);
+    uint64_t len = wrap_length32(env, env->regs[r1 + 1]);
     uint32_t cc = 0;
+    int i;
 
-    if (!(env->psw.mask & PSW_MASK_64)) {
-        array &= 0x7fffffff;
-        l = (uint32_t)l;
-    }
-
-    /* Lest we fail to service interrupts in a timely manner, limit the
-       amount of work we're willing to do.  For now, let's cap at 8k.  */
-    if (l > 0x2000) {
-        l = 0x2000;
-        cc = 3;
-    }
-
-    for (i = 0; i < l; i++) {
+    for (i = 0; len > 0; i++) {
         uint8_t byte, new_byte;
 
-        byte = cpu_ldub_data_ra(env, array + i, ra);
+        /* Lest we fail to service interrupts in a timely manner, limit the
+           amount of work we're willing to do.  For now, let's cap at 8k.  */
+        if (i == 0x2000) {
+            cc = 3;
+            break;
+        }
+
+        byte = cpu_ldub_data_ra(env, array, ra);
 
         if (byte == end) {
             cc = 1;
             break;
         }
 
-        new_byte = cpu_ldub_data_ra(env, trans + byte, ra);
-        cpu_stb_data_ra(env, array + i, new_byte, ra);
+        new_byte = cpu_ldub_data_ra(env, wrap_address(env, trans + byte), ra);
+        cpu_stb_data_ra(env, array, new_byte, ra);
+
+        array = wrap_address(env, array + 1);
+        len--;
+        set_address(env, r1, array);
+        set_length(env, r1 + 1, len);
     }
 
     env->cc_op = cc;
-    env->retxl = len - i;
-    return array + i;
 }
 
 static inline uint32_t do_helper_trt(CPUS390XState *env, int len,
