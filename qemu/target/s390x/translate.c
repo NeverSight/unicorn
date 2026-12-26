@@ -6945,7 +6945,11 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
      * Store the translator's state before the hook and take it from env
      * after, also when the instruction faults and its recorded state is
      * restored. */
-    bool hooked = HOOK_EXISTS_BOUNDED(s->uc, UC_HOOK_CODE, s->base.pc_next);
+    /* The target of an EXECUTE is part of that instruction, which has been
+     * reported and counted and has the address: the run does not stop
+     * between the two. */
+    bool hooked = !s->ex_value &&
+                  HOOK_EXISTS_BOUNDED(s->uc, UC_HOOK_CODE, s->base.pc_next);
     if (hooked) {
         update_cc_op(s);
         s->cc_op = CC_OP_DYNAMIC;

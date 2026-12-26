@@ -2,7 +2,8 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015-2021 */
 /* Modified by NeverD contributors, 2026-12-23: FPC writes install the
  * rounding mode; no FPC writes to a context. */
-/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
+/* Modified by NeverD contributors, 2026-12-25: a PC write drops the target of
+ * an EXECUTE. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -13,9 +14,18 @@
 
 S390CPU *cpu_s390_init(struct uc_struct *uc, const char *cpu_model);
 
+/* The instruction at the address is next. The target of an EXECUTE that has
+ * only just been fetched is not: a run that stopped between the two stands
+ * at the EXECUTE. */
+static void set_address(CPUS390XState *env, uint64_t address)
+{
+    env->psw.addr = address;
+    env->ex_value = 0;
+}
+
 static void s390_set_pc(struct uc_struct *uc, uint64_t address)
 {
-    ((CPUS390XState *)uc->cpu->env_ptr)->psw.addr = address;
+    set_address(uc->cpu->env_ptr, address);
 }
 
 static uint64_t s390_get_pc(struct uc_struct *uc)
@@ -138,7 +148,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_S390X_REG_PC:
             CHECK_REG_TYPE(uint64_t);
-            env->psw.addr = *(uint64_t *)value;
+            set_address(env, *(uint64_t *)value);
             *setpc = 1;
             break;
         case UC_S390X_REG_PSWM:

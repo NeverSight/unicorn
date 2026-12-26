@@ -72,6 +72,17 @@ static QEMU_NOINLINE void patch_block_icount(TCGContext *tcg_ctx,
     tcg_op->args[1] = tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0);
 }
 
+/* The target of an s390x EXECUTE has a block to itself. It is part of the
+ * instruction the block before it ended with, and has its address. */
+static inline bool finishes_instruction(const TranslationBlock *tb)
+{
+#ifdef TARGET_S390X
+    return tb->cs_base != 0;
+#else
+    return false;
+#endif
+}
+
 void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
                      CPUState *cpu, TranslationBlock *tb, int max_insns)
 {
@@ -82,6 +93,10 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     TCGOp *prev_icount_op = NULL;
     bool block_hook = false;
     bool icount_hook = false;
+    /* The x86 budget helper must reject an oversized block before a
+     * callback can see it. It delivers the accepted block itself. */
+    const bool reported =
+        !(tb_cflags(tb) & CF_UC_COUNT) && !finishes_instruction(tb);
 #ifdef UC_X86_BAKED_EXIT_CHECK
     TCGOp *baked_prev, *baked_last;
 #endif
@@ -138,10 +153,7 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
      * Only hook this block if it is not broken from previous translation due to
      * full translation cache
      */
-    /* The x86 budget helper must reject an oversized block before a
-     * callback can see it. It delivers the accepted block itself. */
-    if (!(tb_cflags(tb) & CF_UC_COUNT) &&
-        HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc)) {
+    if (reported && HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc)) {
         ops->pc_sync(db, cpu);
         prev_op = tcg_last_op(tcg_ctx);
         block_hook = true;
@@ -149,8 +161,7 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     }
     /* uc_hook_add keeps the two kinds apart, but a deleted block hook can
      * remain in its list until the run ends. */
-    if (unlikely(uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT)) &&
-        !(tb_cflags(tb) & CF_UC_COUNT)) {
+    if (unlikely(uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT)) && reported) {
         icount_hook =
             gen_block_icount(ops, db, cpu, block_hook, &prev_icount_op);
     }
