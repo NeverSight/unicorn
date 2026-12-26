@@ -1324,6 +1324,9 @@ if(UNICORN_HAS_X86)
         test_x86_loop_targets
         test_x86_branch_targets
         test_ctl_cache_arguments)
+    list(APPEND UNICORN_TEST_FILE
+        test_x86_cmpxchg_flags
+    )
 endif()
 if(UNICORN_HAS_ARM)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_ARM)

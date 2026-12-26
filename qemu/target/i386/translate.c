@@ -20102,6 +20102,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     goto illegal_op;
                 }
                 gen_lea_modrm(env, s, modrm);
+                /* The helper reads all the flags to change one. */
+                gen_update_cc_op(s);
                 if ((s->prefix & PREFIX_LOCK) &&
                     (tb_cflags(s->base.tb) & CF_PARALLEL)) {
                     gen_check_code_write(s);
@@ -20119,6 +20121,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
             gen_lea_modrm(env, s, modrm);
             gen_seg_check_A0(s, 8, true);
+            gen_update_cc_op(s);
             if ((s->prefix & PREFIX_LOCK) &&
                 (tb_cflags(s->base.tb) & CF_PARALLEL)) {
                 gen_check_code_write(s);
