@@ -37,7 +37,7 @@
  * nanoMIPS DSP instructions that write $zero; RDPGPR and WRPGPR go through
  * helpers; an instruction that crosses into the next page begins a block;
  * nanoMIPS CACHEE on a CPU without EVA or an ITC; the numbers of the DSP
- * accumulators. */
+ * accumulators; COPY_U.D is reserved. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -29809,6 +29809,11 @@ static void gen_msa_elm_df(CPUMIPSState *env, DisasContext *ctx, uint32_t df,
             break;
         }
 #endif
+        /* A doubleword fills the register: there is COPY_S.D only. */
+        if (MASK_MSA_ELM(ctx->opcode) == OPC_COPY_U_df && df == DF_DOUBLE) {
+            generate_exception_end(ctx, EXCP_RI);
+            break;
+        }
         switch (MASK_MSA_ELM(ctx->opcode)) {
         case OPC_COPY_S_df:
             if (likely(wd != 0)) {

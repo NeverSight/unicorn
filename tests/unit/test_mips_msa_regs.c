@@ -4,9 +4,9 @@
 
 static const uint64_t code_start = 0x10000;
 
-/* A P5600 with MSA enabled: Config5.MSAEn set from kernel mode, then
+/* A CPU with MSA enabled: Config5.MSAEn set from kernel mode, then
  * Status.CU1 and Status.FR. */
-static uc_engine *open_msa(void)
+static uc_engine *open_msa_on(uc_mode mode, int cpu)
 {
     static const uint32_t setup[] = {
         0x40088005, /* mfc0 $8, $16, 5 */
@@ -16,10 +16,10 @@ static uc_engine *open_msa(void)
         0x000000c0, /* ehb */
     };
     uc_engine *uc;
-    uint32_t status;
+    uint64_t status = 0;
 
-    OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_LITTLE_ENDIAN, &uc));
-    OK(uc_ctl_set_cpu_model(uc, UC_CPU_MIPS32_P5600));
+    OK(uc_open(UC_ARCH_MIPS, mode | UC_MODE_LITTLE_ENDIAN, &uc));
+    OK(uc_ctl_set_cpu_model(uc, cpu));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
     OK(uc_mem_write(uc, code_start, setup, sizeof(setup)));
     OK(uc_emu_start(uc, code_start, code_start + sizeof(setup), 0, 0));
@@ -27,6 +27,11 @@ static uc_engine *open_msa(void)
     status |= (1u << 29) | (1u << 26);
     OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
     return uc;
+}
+
+static uc_engine *open_msa(void)
+{
+    return open_msa_on(UC_MODE_MIPS32, UC_CPU_MIPS32_P5600);
 }
 
 static void run(uc_engine *uc, uint32_t insn)
@@ -97,6 +102,48 @@ static void test_mips_msa_csr(void)
     OK(uc_close(uc));
 }
 
+static void on_exception(uc_engine *uc, uint32_t number, void *user_data)
+{
+    *(uint32_t *)user_data = number;
+    OK(uc_emu_stop(uc));
+}
+
+/* COPY_U.D does not exist: a doubleword has nothing to extend. It did nothing,
+ * and a build with assertions ended the host. */
+static void test_mips64_msa_copy_u(void)
+{
+    enum { Reserved = 20 };
+    static const struct {
+        const char *name;
+        uint32_t word, exception;
+        uint64_t result;
+    } rows[] = {
+        {"copy_s.w $13, $w10[1]", 0x78b15359, 0, 0xffffffff80000001},
+        {"copy_u.w $13, $w10[1]", 0x78f15359, 0, 0x80000001},
+        {"copy_s.d $13, $w10[1]", 0x78b95359, 0, 0x8000000300000004},
+        {"copy_u.d $13, $w10[1]", 0x78f95359, Reserved, 0x5555},
+    };
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        uc_engine *uc = open_msa_on(UC_MODE_MIPS64, UC_CPU_MIPS64_I6400);
+        uint64_t w10[2] = {0x8000000100000002, 0x8000000300000004};
+        uint64_t r13 = 0x5555;
+        uint32_t number = 0;
+        uc_hook hook;
+
+        OK(uc_reg_write(uc, UC_MIPS_REG_W10, w10));
+        OK(uc_reg_write(uc, UC_MIPS_REG_13, &r13));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_exception, &number, 1, 0));
+        run(uc, rows[i].word);
+        OK(uc_reg_read(uc, UC_MIPS_REG_13, &r13));
+        TEST_CHECK(number == rows[i].exception && r13 == rows[i].result);
+        TEST_MSG("%s: exception %u, $13 is %llx", rows[i].name, number,
+                 (unsigned long long)r13);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_mips_msa_vector_regs", test_mips_msa_vector_regs},
              {"test_mips_msa_csr", test_mips_msa_csr},
+             {"test_mips64_msa_copy_u", test_mips64_msa_copy_u},
              {NULL, NULL}};
