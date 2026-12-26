@@ -35,10 +35,20 @@ struct row {
 #define MIPS(name, mode, model, isa_bit, size, code, next, count)              \
     {name, UC_ARCH_MIPS, mode, model, isa_bit, UC_MIPS_REG_PC,                 \
      UC_MIPS_REG_4, UC_MIPS_REG_8, size, code, next, count}
+#define SPARC(name, mode, code, next, count)                                   \
+    {name, UC_ARCH_SPARC, mode | UC_MODE_BIG_ENDIAN, -1, 0, UC_SPARC_REG_PC,   \
+     UC_SPARC_REG_O0, UC_SPARC_REG_O1, sizeof(code) - 1, code, next, count}
+#define S390X(name, size, code, next)                                          \
+    {name, UC_ARCH_S390X, UC_MODE_BIG_ENDIAN, -1, 0, UC_S390X_REG_PC,          \
+     UC_S390X_REG_R2, UC_S390X_REG_R3, size, code, next, 2}
+
 /* mips32: addiu $4, $4, 1; BRANCH to behind the next but one; syscall;
  * addiu $4, $4, 16; addiu $4, $4, 1 */
 #define MIPS_SLOT(branch)                                                      \
     "\x24\x84\0\1" branch "\0\0\0\x0c\x24\x84\0\x10\x24\x84\0\1"
+/* add %o0, 1, %o0; BRANCH; ta; add %o0, 16, %o0; add %o0, 1, %o0 */
+#define SPARC_SLOT(branch, ta)                                                 \
+    "\x90\x02\x20\1" branch ta "\x90\x02\x20\x10\x90\x02\x20\1"
 #define BIG32 (UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN)
 #define BIG64 (UC_MODE_MIPS64 | UC_MODE_BIG_ENDIAN)
 
@@ -57,6 +67,26 @@ static const struct row rows[] = {
     {"ppc32 sc", UC_ARCH_PPC, UC_MODE_PPC32 | UC_MODE_BIG_ENDIAN, -1, 0,
      UC_PPC_REG_PC, UC_PPC_REG_3, UC_PPC_REG_4, 12,
      "\x38\x63\0\1\x44\0\0\2\x38\x63\0\1", 8, 2},
+    {"m68k trap", UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, -1, 0, UC_M68K_REG_PC,
+     UC_M68K_REG_D0, UC_M68K_REG_A0, 6, "\x52\x80\x4e\x40\x52\x80", 4, 2},
+    S390X("s390x svc", 10, "\xa7\x2a\0\1\x0a\0\xa7\x2a\0\1", 6),
+    /* ex %r0, 0(%r3) of an svc */
+    S390X("s390x svc, executed", 12, "\xa7\x2a\0\1\x44\0\x30\0\xa7\x2a\0\1",
+          8),
+    SPARC("sparc32 ta", UC_MODE_SPARC32,
+          "\x90\x02\x20\1\x91\xd0\x20\x10\x90\x02\x20\1", 8, 2),
+    SPARC("sparc32 ta behind ba", UC_MODE_SPARC32,
+          SPARC_SLOT("\x10\x80\0\3", "\x91\xd0\x20\x10"), 16, 2),
+    SPARC("sparc32 ta behind bne", UC_MODE_SPARC32,
+          SPARC_SLOT("\x12\x80\0\3", "\x91\xd0\x20\x10"), 16, 2),
+    SPARC("sparc32 ta behind be, not taken", UC_MODE_SPARC32,
+          SPARC_SLOT("\2\x80\0\3", "\x91\xd0\x20\x10"), 12, 18),
+    SPARC("sparc32 ta behind jmp", UC_MODE_SPARC32,
+          SPARC_SLOT("\x81\xc2\x40\0", "\x91\xd0\x20\x10"), 16, 2),
+    SPARC("sparc64 ta behind ba", UC_MODE_SPARC64,
+          SPARC_SLOT("\x10\x80\0\3", "\x91\xd0\x20\x6d"), 16, 2),
+    SPARC("sparc64 ta behind jmp", UC_MODE_SPARC64,
+          SPARC_SLOT("\x81\xc2\x40\0", "\x91\xd0\x20\x6d"), 16, 2),
     MIPS("mips32 syscall", BIG32, -1, 0, 12,
          "\x24\x84\0\1\0\0\0\x0c\x24\x84\0\1", 8, 2),
     MIPS("mips32 syscall behind b", BIG32, -1, 0, 20,

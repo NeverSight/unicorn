@@ -516,6 +516,21 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
         /* Software traps (Ticc) are the system calls. */
         if (cpu->exception_index >= TT_TRAP) {
             env->pc = env->npc;
+            env->npc = env->pc + 4;
+        }
+#endif
+#if defined(TARGET_M68K)
+        CPUM68KState *env = &(M68K_CPU(uc->cpu)->env);
+        if (cpu->exception_index >= EXCP_TRAP0 &&
+            cpu->exception_index <= EXCP_TRAP15) {
+            env->pc += 2;
+        }
+#endif
+#if defined(TARGET_S390X)
+        CPUS390XState *env = &(S390_CPU(uc->cpu)->env);
+        if (cpu->exception_index == EXCP_SVC) {
+            /* of the EXECUTE, if the SVC is the target of one */
+            env->psw.addr += env->int_svc_ilen;
         }
 #endif
 #if defined(TARGET_PPC)
