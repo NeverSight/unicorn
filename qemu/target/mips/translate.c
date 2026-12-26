@@ -31,6 +31,8 @@
 /* Modified by NeverD contributors, 2026-12-25: an instruction knows whether
  * it is in a delay slot when it is translated; a system call tells its
  * length. */
+/* Modified by NeverD contributors, 2026-12-26: conditions that CMP.cond.fmt
+ * does not have, and a branch on the FPU in a delay slot, are reserved. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -3330,7 +3332,11 @@ static inline void gen_r6_cmp_ ## fmt(DisasContext *ctx, int n,         \
         gen_helper_r6_cmp_ ## fmt ## _sne(tcg_ctx, fp0, tcg_ctx->cpu_env, fp0, fp1);      \
         break;                                                          \
     default:                                                            \
-        abort();                                                        \
+        /* The microMIPS decoder passes any condition field. */         \
+        tcg_temp_free_i ## bits(tcg_ctx, fp0);                          \
+        tcg_temp_free_i ## bits(tcg_ctx, fp1);                          \
+        generate_exception_end(ctx, EXCP_RI);                           \
+        return;                                                         \
     }                                                                   \
     STORE;                                                              \
     tcg_temp_free_i ## bits(tcg_ctx, fp0);                                       \
@@ -10589,7 +10595,8 @@ static void gen_compute_branch1(DisasContext *ctx, uint32_t op,
     target_ulong btarget;
     TCGv_i32 t0 = tcg_temp_new_i32(tcg_ctx);
 
-    if ((ctx->insn_flags & ISA_MIPS32R6) && (ctx->hflags & MIPS_HFLAG_BMASK)) {
+    /* As any other branch in a delay slot. */
+    if (ctx->hflags & MIPS_HFLAG_BMASK) {
         generate_exception_end(ctx, EXCP_RI);
         goto out;
     }
