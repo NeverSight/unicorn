@@ -36,7 +36,8 @@
  * nanoMIPS branches that compare a register with itself or with zero;
  * nanoMIPS DSP instructions that write $zero; RDPGPR and WRPGPR go through
  * helpers; an instruction that crosses into the next page begins a block;
- * nanoMIPS CACHEE on a CPU without EVA or an ITC. */
+ * nanoMIPS CACHEE on a CPU without EVA or an ITC; the numbers of the DSP
+ * accumulators. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -19514,7 +19515,7 @@ static void gen_pool32axf_1_nanomips_insn(DisasContext *ctx, uint32_t opc,
         check_dsp(ctx);
         switch (extract32(ctx->opcode, 12, 2)) {
         case NM_MTHLIP:
-            tcg_gen_movi_tl(tcg_ctx, t0, v2);
+            tcg_gen_movi_tl(tcg_ctx, t0, v2 >> 3);
             gen_helper_mthlip(tcg_ctx, t0, v0_t, tcg_ctx->cpu_env);
             break;
         case NM_SHILOV:
@@ -27636,6 +27637,20 @@ static void decode_opc_special3_r6(CPUMIPSState *env, DisasContext *ctx)
     }
 }
 
+/*
+ * The number of a DSP accumulator is the low two bits of a register field, and
+ * the other three are zero.  Where they are not, the instruction is reserved.
+ */
+static bool dsp_accumulator_is_reserved(DisasContext *ctx, int field)
+{
+    if (field > 3) {
+        MIPS_INVAL("DSP accumulator");
+        generate_exception_end(ctx, EXCP_RI);
+        return true;
+    }
+    return false;
+}
+
 static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
@@ -27848,7 +27863,9 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_MAQ_SA_W_PHL:
         case OPC_MAQ_SA_W_PHR:
         case OPC_MULSA_W_PH:
-            gen_mipsdsp_multiply(ctx, op1, op2, rd, rs, rt, 0);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_multiply(ctx, op1, op2, rd, rs, rt, 0);
+            }
             break;
         default:            /* Invalid */
             MIPS_INVAL("MASK DPAW.PH");
@@ -27904,16 +27921,20 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_EXTPV:
         case OPC_EXTPDP:
         case OPC_EXTPDPV:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd);
+            }
             break;
         case OPC_RDDSP:
+        case OPC_WRDSP:
             gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
             break;
         case OPC_SHILO:
         case OPC_SHILOV:
         case OPC_MTHLIP:
-        case OPC_WRDSP:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
+            }
             break;
         default:            /* Invalid */
             MIPS_INVAL("MASK EXTR.W");
@@ -28075,12 +28096,16 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_DEXTRV_W:
         case OPC_DEXTRV_R_W:
         case OPC_DEXTRV_RS_W:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd);
+            }
             break;
         case OPC_DMTHLIP:
         case OPC_DSHILO:
         case OPC_DSHILOV:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
+            }
             break;
         default:            /* Invalid */
             MIPS_INVAL("MASK EXTR.W");
@@ -28103,8 +28128,6 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_DPAQ_SA_L_PW:
         case OPC_DPSQ_SA_L_PW:
         case OPC_MULSAQ_S_L_PW:
-            gen_mipsdsp_multiply(ctx, op1, op2, rd, rs, rt, 0);
-            break;
         case OPC_MAQ_S_W_QHLL:
         case OPC_MAQ_S_W_QHLR:
         case OPC_MAQ_S_W_QHRL:
@@ -28119,7 +28142,9 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_DMADDU:
         case OPC_DMSUB:
         case OPC_DMSUBU:
-            gen_mipsdsp_multiply(ctx, op1, op2, rd, rs, rt, 0);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_multiply(ctx, op1, op2, rd, rs, rt, 0);
+            }
             break;
         default:            /* Invalid */
             MIPS_INVAL("MASK DPAQ.W.QH");
