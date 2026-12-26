@@ -360,6 +360,22 @@ static void gen_addi_a(DisasContext *ctx, int dst, int src, int32_t imm)
     }
 }
 
+/* D[ret] = D[r1] with the WIDTH lowest bits of VALUE at POS. No bits, which a
+ * deposit of TCG cannot have, are D[r1]. */
+static void gen_insert_imm(DisasContext *ctx, int ret, int r1, TCGv value,
+                           int pos, int width)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+
+    if (width) {
+        tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[ret],
+                           tcg_ctx->cpu_gpr_d[r1], value, pos, width);
+    } else {
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[ret],
+                       tcg_ctx->cpu_gpr_d[r1]);
+    }
+}
+
 /* M(EA, word) = (M(EA, word) & ~E[a][63:32]) | (E[a][31:0] & E[a][63:32]); */
 static void gen_ldmst(DisasContext *ctx, int ereg, TCGv ea)
 {
@@ -6599,7 +6615,7 @@ static void decode_rcpw_insert(DisasContext *ctx)
         /* if pos + width > 32 undefined result */
         if (pos + width <= 32) {
             temp = tcg_const_i32(tcg_ctx, const4);
-            tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r2], tcg_ctx->cpu_gpr_d[r1], temp, pos, width);
+            gen_insert_imm(ctx, r2, r1, temp, pos, width);
             tcg_temp_free(tcg_ctx, temp);
         }
         break;
@@ -7942,8 +7958,7 @@ static void decode_rrpw_extract_insert(DisasContext *ctx)
         break;
     case OPC2_32_RRPW_INSERT:
         if (pos + width <= 32) {
-            tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r3], tcg_ctx->cpu_gpr_d[r1], tcg_ctx->cpu_gpr_d[r2],
-                               pos, width);
+            gen_insert_imm(ctx, r3, r1, tcg_ctx->cpu_gpr_d[r2], pos, width);
         }
         break;
     default:
@@ -9265,6 +9280,11 @@ static void decode_rrrw_extract_insert(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_RRRW_EXTR:
+        if (width == 0) {
+            /* The result is undefined. */
+            tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_gpr_d[r4], 0);
+            break;
+        }
         tcg_gen_andi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_d[r3], 0x1f);
         tcg_gen_addi_tl(tcg_ctx, temp, temp, width);
         tcg_gen_subfi_tl(tcg_ctx, temp, 32, temp);

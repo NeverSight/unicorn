@@ -851,6 +851,39 @@ static void test_tricore_dvstep_u(void)
     }
 }
 
+/* insert with a field of each kind of operand, also with a field of no bits,
+ * which leaves the first operand. e6 is {width, position}. */
+static void test_tricore_insert(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t insn, d6, d7, result;
+    } rows[] = {{"insert d4, d2, 5, 3, 0", 0x418052b7, 0, 0, 0x12345678},
+                {"insert d4, d2, d3, 3, 0", 0x41803237, 0, 0, 0x12345678},
+                {"insert d4, d2, 5, d6, 0", 0x460052d7, 3, 0, 0x12345678},
+                {"insert d4, d2, d3, d6, 0", 0x46003257, 3, 0, 0x12345678},
+                {"insert d4, d2, 5, e6", 0x46005297, 3, 0, 0x12345678},
+                {"insert d4, d2, d3, e6", 0x46003217, 3, 0, 0x12345678},
+                {"insert d4, d2, d3, 0, 31", 0x401f3237, 0, 0, 0x7fffffff},
+                {"insert d4, d2, d3, 31, 1", 0x4f813237, 0, 0, 0x92345678},
+                {"insert d4, d2, 5, 28, 4", 0x4e0452b7, 0, 0, 0x52345678},
+                {"insert d4, d2, 5, e6", 0x46005297, 28, 4, 0x52345678},
+                {"insert d4, d2, d3, e6", 0x46003217, 4, 8, 0x12345ff8}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const RegValue regs[] = {{UC_TRICORE_REG_D2, 0x12345678},
+                                 {UC_TRICORE_REG_D3, 0xffffffff},
+                                 {UC_TRICORE_REG_D6, rows[i].d6},
+                                 {UC_TRICORE_REG_D7, rows[i].d7}};
+        uc_engine *uc = run(&rows[i].insn, 4, regs, 4, 1);
+        const uint32_t result = reg(uc, UC_TRICORE_REG_D4);
+
+        TEST_CHECK(result == rows[i].result);
+        TEST_MSG("%s: %08x, not %08x", rows[i].name, result, rows[i].result);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_mtcr_icr_in_block", test_tricore_mtcr_icr_in_block},
              {"test_tricore_call_pcxi_layout", test_tricore_call_pcxi_layout},
@@ -875,4 +908,5 @@ TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_cachei_i", test_tricore_cachei_i},
              {"test_tricore_wait", test_tricore_wait},
              {"test_tricore_dvstep_u", test_tricore_dvstep_u},
+             {"test_tricore_insert", test_tricore_insert},
              {NULL, NULL}};
