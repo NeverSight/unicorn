@@ -7,7 +7,7 @@
  * run; a run's exit keeps the Thumb state; register access in a context keeps
  * to its state. */
 /* Modified by NeverD contributors, 2026-12-25: the IT state follows the
- * PC. */
+ * PC; a run goes on where a hook has dealt with a wrong instruction set. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -775,9 +775,7 @@ static bool arm_stop_interrupt(struct uc_struct *uc, int intno)
            after it, as on AArch64 */
         return false;
     case EXCP_UDEF:
-        return true;
     case EXCP_INVSTATE:
-        uc->invalid_error = UC_ERR_EXCEPTION;
         return true;
     }
 }

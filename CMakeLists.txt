@@ -1428,6 +1428,7 @@ list(APPEND UNICORN_TEST_FILE
     test_callback_registers
     test_delay_slots
     test_insn_hooks
+    test_invalid_handled
     test_nested_run
     test_nested_state
     test_restart
