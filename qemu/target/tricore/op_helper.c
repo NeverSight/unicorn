@@ -17,7 +17,7 @@
 /* Modified by NeverD contributors, 2026-12-22: the TriCore 1.6 PCXI and ICR
    layout, the BISR priority and the circular index update. */
 /* Modified by NeverD contributors, 2026-12-25: the state a trap is entered
-   with. */
+   with; a context is loaded before a register is written. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "qemu/host-utils.h"
@@ -2455,46 +2455,48 @@ static void save_context_lower(CPUTriCoreState *env, int ea)
     cpu_stl_data(env, ea+60, env->gpr_d[7]);
 }
 
+/* Unicorn: all of a context is loaded before a register is written. The address
+ * of LDLCX and LDUCX comes from one that is part of it, as a rule, and the
+ * instruction starts over behind an access that fails, or at which a hook
+ * stops the run. */
+static void load_context(CPUTriCoreState *env, target_ulong ea,
+                         target_ulong words[16])
+{
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        words[i] = cpu_ldl_data(env, ea + 4 * i);
+    }
+}
+
 static void restore_context_upper(CPUTriCoreState *env, int ea,
                                   target_ulong *new_PCXI, target_ulong *new_PSW)
 {
-    *new_PCXI = cpu_ldl_data(env, ea);
-    *new_PSW = cpu_ldl_data(env, ea+4);
-    env->gpr_a[10] = cpu_ldl_data(env, ea+8);
-    env->gpr_a[11] = cpu_ldl_data(env, ea+12);
-    env->gpr_d[8]  = cpu_ldl_data(env, ea+16);
-    env->gpr_d[9]  = cpu_ldl_data(env, ea+20);
-    env->gpr_d[10] = cpu_ldl_data(env, ea+24);
-    env->gpr_d[11] = cpu_ldl_data(env, ea+28);
-    env->gpr_a[12] = cpu_ldl_data(env, ea+32);
-    env->gpr_a[13] = cpu_ldl_data(env, ea+36);
-    env->gpr_a[14] = cpu_ldl_data(env, ea+40);
-    env->gpr_a[15] = cpu_ldl_data(env, ea+44);
-    env->gpr_d[12] = cpu_ldl_data(env, ea+48);
-    env->gpr_d[13] = cpu_ldl_data(env, ea+52);
-    env->gpr_d[14] = cpu_ldl_data(env, ea+56);
-    env->gpr_d[15] = cpu_ldl_data(env, ea+60);
+    target_ulong words[16];
+
+    load_context(env, ea, words);
+    *new_PCXI = words[0];
+    *new_PSW = words[1];
+    env->gpr_a[10] = words[2];
+    env->gpr_a[11] = words[3];
+    memcpy(&env->gpr_d[8], &words[4], 4 * sizeof(words[0]));
+    memcpy(&env->gpr_a[12], &words[8], 4 * sizeof(words[0]));
+    memcpy(&env->gpr_d[12], &words[12], 4 * sizeof(words[0]));
 }
 
 static void restore_context_lower(CPUTriCoreState *env, int ea,
                                   target_ulong *ra, target_ulong *pcxi)
 {
-    *pcxi = cpu_ldl_data(env, ea);
-    *ra = cpu_ldl_data(env, ea+4);
-    env->gpr_a[2] = cpu_ldl_data(env, ea+8);
-    env->gpr_a[3] = cpu_ldl_data(env, ea+12);
-    env->gpr_d[0] = cpu_ldl_data(env, ea+16);
-    env->gpr_d[1] = cpu_ldl_data(env, ea+20);
-    env->gpr_d[2] = cpu_ldl_data(env, ea+24);
-    env->gpr_d[3] = cpu_ldl_data(env, ea+28);
-    env->gpr_a[4] = cpu_ldl_data(env, ea+32);
-    env->gpr_a[5] = cpu_ldl_data(env, ea+36);
-    env->gpr_a[6] = cpu_ldl_data(env, ea+40);
-    env->gpr_a[7] = cpu_ldl_data(env, ea+44);
-    env->gpr_d[4] = cpu_ldl_data(env, ea+48);
-    env->gpr_d[5] = cpu_ldl_data(env, ea+52);
-    env->gpr_d[6] = cpu_ldl_data(env, ea+56);
-    env->gpr_d[7] = cpu_ldl_data(env, ea+60);
+    target_ulong words[16];
+
+    load_context(env, ea, words);
+    *pcxi = words[0];
+    *ra = words[1];
+    env->gpr_a[2] = words[2];
+    env->gpr_a[3] = words[3];
+    memcpy(&env->gpr_d[0], &words[4], 4 * sizeof(words[0]));
+    memcpy(&env->gpr_a[4], &words[8], 4 * sizeof(words[0]));
+    memcpy(&env->gpr_d[4], &words[12], 4 * sizeof(words[0]));
 }
 
 void helper_call(CPUTriCoreState *env, uint32_t next_pc)

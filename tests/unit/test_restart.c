@@ -154,7 +154,7 @@ static const struct target tricore = {
     {{UC_TRICORE_REG_A2, AT(0x1000)}, {UC_TRICORE_REG_D4, 0x11223344},
      {UC_TRICORE_REG_D5, 0x55667788}, {UC_TRICORE_REG_D6, 0x99aabbcc},
      {UC_TRICORE_REG_D7, 0xffff}, {UC_TRICORE_REG_A10, AT(0x1100)},
-     {UC_TRICORE_REG_A11, 11}}};
+     {UC_TRICORE_REG_A11, 11}, {UC_TRICORE_REG_A12, AT(0x1000)}}};
 #undef V
 
 struct insn {
