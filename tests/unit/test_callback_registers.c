@@ -72,6 +72,8 @@ static const struct program programs[] = {
     {"arm64 ldxp; stxp", ARM64, -1, ARM64_REGS,
      ARM64_CODE("\x26\x7c\x7f\xc8\x26\x1c\x25\xc8")},
     {"arm strd", ARM, ARM_REGS, ARM_CODE("\xf0\x60\xc1\xe1")},
+    {"arm ldr", ARM, ARM_REGS, ARM_CODE("\0\0\x91\xe5")},
+    {"arm strb", ARM, ARM_REGS, ARM_CODE("\0\0\xc1\xe5")},
     {"s390x mvc", S390X, S390X_REGS, S390X_CODE("\xd2\7\x20\0\x40\0")},
     {"s390x clc", S390X, S390X_REGS, S390X_CODE("\xd5\x0a\x20\0\x40\0")},
     {"s390x xc", S390X, S390X_REGS, S390X_CODE("\xd7\x0a\x20\0\x40\0")},
@@ -107,12 +109,10 @@ static void on_access(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
     }
 }
 
-static void check(const struct program *p, int type)
+static uc_engine *open_program(const struct program *p)
 {
     const uint64_t old = 5;
-    uint64_t written = 0, copy = 0;
     uc_engine *uc;
-    uc_hook hook;
 
     OK(uc_open(p->arch, p->mode, &uc));
     if (p->cpu >= 0) {
@@ -127,6 +127,15 @@ static void check(const struct program *p, int type)
         OK(uc_reg_write(uc, p->base[i], &data));
     }
     OK(uc_reg_write(uc, p->written, &old));
+    return uc;
+}
+
+static void check(const struct program *p, int type)
+{
+    uint64_t written = 0, copy = 0;
+    uc_engine *uc = open_program(p);
+    uc_hook hook;
+
     c.written = p->written;
     c.calls = 0;
     OK(uc_hook_add(uc, &hook, type, on_access, NULL, 1, 0));
@@ -158,5 +167,58 @@ static void test_callback_register_writes(void)
     }
 }
 
+enum { Registers = 512, Width = 64 };
+
+static void on_nothing(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                       int64_t value, void *user_data)
+{
+}
+
+static void read_registers(const struct program *p, bool hooked,
+                           uint8_t values[Registers][Width])
+{
+    uc_engine *uc = open_program(p);
+    uc_hook hook;
+
+    if (hooked) {
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                       on_nothing, NULL, 1, 0));
+    }
+    OK(uc_emu_start(uc, Code, Code + p->size, 0, 0));
+    memset(values, 0, Registers * Width);
+    for (int i = 1; i < Registers; i++) {
+        /* Not every number is that of a register. */
+        uc_reg_read(uc, i, values[i]);
+    }
+    OK(uc_close(uc));
+}
+
+/* A callback that does nothing leaves every register as it is without one,
+ * also those that tell of the last exception. */
+static void test_idle_callback(void)
+{
+    static uint8_t plain[Registers][Width], again[Registers][Width],
+        hooked[Registers][Width];
+
+    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); i++) {
+        const struct program *p = &programs[i];
+
+        if (!uc_arch_supported(p->arch)) {
+            continue;
+        }
+        read_registers(p, false, plain);
+        read_registers(p, false, again);
+        read_registers(p, true, hooked);
+        for (int j = 1; j < Registers; j++) {
+            /* A clock differs from run to run. */
+            const bool same = !memcmp(plain[j], again[j], Width);
+
+            TEST_CHECK(!same || !memcmp(plain[j], hooked[j], Width));
+            TEST_MSG("%s: register %d differs", p->name, j);
+        }
+    }
+}
+
 TEST_LIST = {{"test_callback_register_writes", test_callback_register_writes},
+             {"test_idle_callback", test_idle_callback},
              {NULL, NULL}};

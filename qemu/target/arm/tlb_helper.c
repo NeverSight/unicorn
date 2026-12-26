@@ -4,6 +4,8 @@
  * This code is licensed under the GNU GPL v2 or later.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome.
  */
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -89,7 +91,7 @@ static void QEMU_NORETURN arm_deliver_fault(ARMCPU *cpu, vaddr addr,
         syn = syn_insn_abort(same_el, fi->ea, fi->s1ptw, fsc);
         exc = EXCP_PREFETCH_ABORT;
     } else {
-        syn = merge_syn_data_abort(env->exception.syndrome, target_el,
+        syn = merge_syn_data_abort(env->exception.insn_syndrome, target_el,
                                    same_el, fi->ea, fi->s1ptw,
                                    access_type == MMU_DATA_STORE,
                                    fsc);

@@ -27,7 +27,8 @@
    see the IT state, and a new PC they give takes effect at once.
    Modified by NeverD contributors, 2026-12-25: the base register is loaded
    last; a run can stop inside an IT block; the end of a run calls no WFI
-   hook. */
+   hook.
+   Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -11965,10 +11966,10 @@ void restore_state_to_opc(CPUARMState *env, TranslationBlock *tb,
     if (is_a64(env)) {
         env->pc = data[0];
         env->condexec_bits = 0;
-        env->exception.syndrome = data[2] << ARM_INSN_START_WORD2_SHIFT;
+        env->exception.insn_syndrome = data[2] << ARM_INSN_START_WORD2_SHIFT;
     } else {
         env->regs[15] = data[0];
         env->condexec_bits = data[1];
-        env->exception.syndrome = data[2] << ARM_INSN_START_WORD2_SHIFT;
+        env->exception.insn_syndrome = data[2] << ARM_INSN_START_WORD2_SHIFT;
     }
 }
