@@ -28,7 +28,8 @@
    Modified by NeverD contributors, 2026-12-25: the base register is loaded
    last; a run can stop inside an IT block; the end of a run calls no WFI
    hook.
-   Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome. */
+   Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome; LDC
+   and STC of a coprocessor register are undefined. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -7278,6 +7279,10 @@ static int disas_coproc_insn(DisasContext *s, uint32_t insn)
 
     /* Otherwise treat as a generic register access */
     is64 = (insn & (1 << 25)) == 0;
+    if (is64 && (insn & 0x0fe00000) != 0x0c400000) {
+        /* ldc, stc: neither mrrc nor mcrr */
+        return 1;
+    }
     if (!is64 && ((insn & (1 << 4)) == 0)) {
         /* cdp */
         return 1;
