@@ -29,7 +29,9 @@
    before their data access trap.
    Modified by NeverD contributors, 2026-12-25: the flags that a memory hook
    sees; delay slots; a trap that a hook takes goes on behind the
-   instruction. */
+   instruction.
+   Modified by NeverD contributors, 2026-12-26: a twin load changes its
+   registers behind both accesses. */
 
 #include "qemu/osdep.h"
 
@@ -2772,10 +2774,19 @@ static void gen_ldda_asi(DisasContext *dc, TCGv addr, int insn, int rd)
         return;
 
     case GET_ASI_DTWINX:
-        gen_address_mask(dc, addr);
-        tcg_gen_qemu_ld_i64(tcg_ctx, hi, addr, da.mem_idx, da.memop | MO_ALIGN_16);
-        tcg_gen_addi_tl(tcg_ctx, addr, addr, 8);
-        tcg_gen_qemu_ld_i64(tcg_ctx, lo, addr, da.mem_idx, da.memop);
+        {
+            /* RD may be the base. It changes behind the second load: up to
+             * there the instruction can start over. */
+            TCGv_i64 first = tcg_temp_new_i64(tcg_ctx);
+
+            gen_address_mask(dc, addr);
+            tcg_gen_qemu_ld_i64(tcg_ctx, first, addr, da.mem_idx,
+                                da.memop | MO_ALIGN_16);
+            tcg_gen_addi_tl(tcg_ctx, addr, addr, 8);
+            tcg_gen_qemu_ld_i64(tcg_ctx, lo, addr, da.mem_idx, da.memop);
+            tcg_gen_mov_i64(tcg_ctx, hi, first);
+            tcg_temp_free_i64(tcg_ctx, first);
+        }
         break;
 
     case GET_ASI_DIRECT:
