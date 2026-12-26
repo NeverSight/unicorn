@@ -2616,10 +2616,7 @@ void helper_uc_traceopcode(struct hook *hook, uint64_t arg1, uint64_t arg2,
 {
     struct uc_struct *uc = handle;
 
-    if (unlikely(uc->stop_request)) {
-        return;
-    }
-
+    /* The instruction is executed also if a stop has been asked for. */
     if (unlikely(hook->to_delete)) {
         return;
     }
@@ -2633,10 +2630,6 @@ void helper_uc_traceopcode(struct hook *hook, uint64_t arg1, uint64_t arg2,
     // TODO: Shall we have a flag to allow users to control whether updating PC?
     JIT_CALLBACK_GUARD(((uc_hook_tcg_op_2)hook->callback)(
         uc, address, arg1, arg2, size, hook->user_data));
-
-    if (unlikely(uc->stop_request)) {
-        return;
-    }
 }
 
 void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,

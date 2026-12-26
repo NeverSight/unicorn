@@ -18,6 +18,9 @@
  */
 /* Modified by NeverD contributors, 2026-12-22: alignment faults the TLB
    cannot detect. */
+/* Modified by NeverD contributors, 2026-12-25: a WFI hook sees the state of
+   its instruction, and can skip it, stop the run or give it a new PC;
+   uc_end_run. */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "cpu.h"
@@ -25,6 +28,7 @@
 #include "internals.h"
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
+#include "exec/uc_live_state.h"
 
 #define SIGNBIT (uint32_t)0x80000000
 #define SIGNBIT64 ((uint64_t)1 << 63)
@@ -313,25 +317,44 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
     struct hook * hook;
     bool skip_wfi = false;
     bool synced = false;
+    /* The block has stored the PC behind the instruction. */
+    const uint64_t next = env->aarch64 ? env->pc : env->regs[15];
+    UCLiveState block_state = {0};
 
     HOOK_FOREACH_VAR_DECLARE;
     HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
         if (hook->to_delete)
             continue;
-        if (!HOOK_BOUND_CHECK(hook, env->pc))
+        if (!HOOK_BOUND_CHECK(hook, next - insn_len))
             continue;
         if (hook->insn == (env->aarch64 ? UC_ARM64_INS_WFI : UC_ARM_INS_WFI)) {
             uintptr_t pc = GETPC();
             if (!synced && !uc->skip_sync_pc_on_exit && pc) {
+                uc_live_state_save(env, &block_state);
                 cpu_restore_state(uc->cpu, pc, false);
                 synced = true;
             }
             JIT_CALLBACK_GUARD_VAR(skip_wfi, ((uc_cb_insn_wfi_t)hook->callback)(env->uc, hook->user_data));
         }
+    }
 
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
+    if (uc->skip_sync_pc_on_exit) {
+        /* A callback gave the run a new PC. It goes on there, not behind
+         * the instruction, and does not wait. */
+        if (uc->nested_level == 1) {
+            tb_exec_unlock(uc);
+        }
+        uc->skip_sync_pc_on_exit = false;
+        cpu_loop_exit(cs);
+    }
+    if (synced) {
+        /* The callbacks saw the state in front of the instruction. */
+        if (env->aarch64) {
+            env->pc = next;
+        } else {
+            env->regs[15] = next;
+        }
+        uc_live_state_load(env, &block_state);
     }
 
     if (skip_wfi) {
@@ -984,6 +1007,25 @@ uint32_t HELPER(ror_cc)(CPUARMState *env, uint32_t x, uint32_t i)
         env->CF = (x >> (shift - 1)) & 1;
         return ((uint32_t)x >> shift) | (x << (32 - shift));
     }
+}
+
+void HELPER(uc_hooked_insn)(CPUARMState *env, uint64_t next)
+{
+    uc_engine *uc = env->uc;
+
+    if (!cpu_loop_exit_requested(uc->cpu)) {
+        return;
+    }
+    if (!uc->skip_sync_pc_on_exit) {
+        env->pc = next;
+        env->btype = 0;
+    }
+    uc->skip_sync_pc_on_exit = false;
+    if (uc->nested_level == 1) {
+        tb_exec_unlock(uc);
+    }
+    uc->cpu->tcg_exit_req = 0;
+    cpu_loop_exit(uc->cpu);
 }
 
 uint32_t HELPER(uc_hooksys64)(CPUARMState *env, uint32_t insn, void *hk)

@@ -2376,6 +2376,7 @@ helper_usat16 \
 helper_setend \
 helper_align_fault \
 helper_wfi \
+helper_uc_hooked_insn \
 helper_uc_end_run \
 helper_wfe \
 helper_yield \
@@ -4331,6 +4332,7 @@ ssra_op \
 aarch64_translator_ops \
 pred_esz_masks \
 helper_uc_hooksys64 \
+helper_uc_hooked_insn \
 helper_uc_end_run \
 "
 

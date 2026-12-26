@@ -23,6 +23,8 @@
  *  IRET its SS and stack pointer under the AC flag of the image.
  *  Modified by NeverD contributors, 2026-12-24: a far transfer checks its
  *  stack slots against SS.
+ *  Modified by NeverD contributors, 2026-12-25: every SYSCALL and SYSENTER
+ *  hook is called, and can give the run a new PC.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1103,13 +1105,13 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
             }
             JIT_CALLBACK_GUARD(((uc_cb_insn_syscall_t)hook->callback)(env->uc, hook->user_data));
         }
-
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
     }
 
-    env->eip += next_eip_addend;
+    /* The run goes on behind the instruction, or where a callback has
+     * sent it. */
+    if (!uc->skip_sync_pc_on_exit) {
+        env->eip += next_eip_addend;
+    }
 }
 #endif
 
@@ -2718,13 +2720,13 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
             }
             JIT_CALLBACK_GUARD(((uc_cb_insn_syscall_t)hook->callback)(env->uc, hook->user_data));
         }
-
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
     }
 
-    env->eip += next_eip_addend;
+    /* The run goes on behind the instruction, or where a callback has
+     * sent it. */
+    if (!uc->skip_sync_pc_on_exit) {
+        env->eip += next_eip_addend;
+    }
 }
 
 void helper_sysexit(CPUX86State *env, int dflag)

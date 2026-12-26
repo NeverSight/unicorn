@@ -4,6 +4,8 @@
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-24: WRFSBASE and WRGSBASE check
  *  their base.
+ *  Modified by NeverD contributors, 2026-12-25: every RDRAND hook is called,
+ *  also behind one that stops the run.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -536,9 +538,6 @@ target_ulong HELPER(rdrand)(CPUX86State *env, uint32_t rdseed)
                 ((uc_cb_insn_rdrand_t)hook->callback)(uc, &value, &success,
                                                       hook->user_data));
         }
-
-        if (uc->stop_request)
-            break;
     }
 
     if (!success) {

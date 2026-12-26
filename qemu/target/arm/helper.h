@@ -85,6 +85,7 @@ DEF_HELPER_2(get_cp_reg, i32, env, ptr)
 DEF_HELPER_3(set_cp_reg64, void, env, ptr, i64)
 DEF_HELPER_2(get_cp_reg64, i64, env, ptr)
 DEF_HELPER_3(uc_hooksys64, i32, env, i32, ptr)
+DEF_HELPER_2(uc_hooked_insn, void, env, i64)
 DEF_HELPER_1(uc_end_run, noreturn, env)
 
 DEF_HELPER_2(get_r13_banked, i32, env, i32)

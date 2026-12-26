@@ -1408,6 +1408,7 @@ endif()
 # Of all the targets that the library has
 list(APPEND UNICORN_TEST_FILE
     test_arm_run_end_wfi
+    test_insn_hooks
 )
 set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_ctl)
 

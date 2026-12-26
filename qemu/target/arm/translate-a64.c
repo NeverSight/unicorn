@@ -22,7 +22,9 @@
  * Modified by NeverD contributors, 2026-12-23: the should-be-one fields of
  * LDAR, STLR, SMULH and UMULH; unallocated half-precision FMOV (vector,
  * immediate) and across-lanes encodings; the common short sequence
- * compression instructions. */
+ * compression instructions.
+ * Modified by NeverD contributors, 2026-12-25: where the hook of an
+ * instruction leaves the run; the end of a run calls no WFI hook. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -1788,9 +1790,17 @@ static TCGLabel *gen_hook_sys(DisasContext *s, uint32_t insn, struct hook *hk)
     return label;
 }
 
+/* The instruction of a hook is complete, whether the hook skipped it or
+ * not: a stop ends the run behind it, and a new PC is where it goes on. */
 static void may_gen_set_label(DisasContext *s, TCGLabel *label) {
     if (label) {
-        gen_set_label(s->uc->tcg_ctx, label);
+        TCGContext *tcg_ctx = s->uc->tcg_ctx;
+        TCGv_i64 next;
+
+        gen_set_label(tcg_ctx, label);
+        next = tcg_const_i64(tcg_ctx, s->base.pc_next);
+        gen_helper_uc_hooked_insn(tcg_ctx, tcg_ctx->cpu_env, next);
+        tcg_temp_free_i64(tcg_ctx, next);
     }
 }
 
@@ -1801,7 +1811,7 @@ static void may_gen_set_label(DisasContext *s, TCGLabel *label) {
 static void may_gen_skip_exception(DisasContext *s, TCGLabel *label)
 {
     if (label) {
-        gen_set_label(s->uc->tcg_ctx, label);
+        may_gen_set_label(s, label);
         gen_goto_tb(s, 0, s->base.pc_next);
     }
 }
@@ -1898,7 +1908,11 @@ static void handle_sys(DisasContext *s, uint32_t insn, bool isread,
         TCGv_i32 tcg_syn, tcg_isread;
         uint32_t syndrome;
 
-        gen_a64_set_pc_im(tcg_ctx, s->pc_curr);
+        /* A hook's call has stored the PC, and its callback may have
+         * written another. */
+        if (!label) {
+            gen_a64_set_pc_im(tcg_ctx, s->pc_curr);
+        }
         tmpptr = tcg_const_ptr(tcg_ctx, ri);
         syndrome = syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread);
         tcg_syn = tcg_const_i32(tcg_ctx, syndrome);
@@ -1912,7 +1926,9 @@ static void handle_sys(DisasContext *s, uint32_t insn, bool isread,
          * The readfn or writefn might raise an exception;
          * synchronize the CPU state in case it does.
          */
-        gen_a64_set_pc_im(tcg_ctx, s->pc_curr);
+        if (!label) {
+            gen_a64_set_pc_im(tcg_ctx, s->pc_curr);
+        }
     }
 
     /* Handle special cases first */

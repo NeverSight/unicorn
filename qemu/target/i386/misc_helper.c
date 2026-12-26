@@ -8,6 +8,8 @@
  * API, which report a fault instead of raising it.
  * Modified by NeverD contributors, 2026-12-24: the FS and GS bases are
  * canonical addresses; CR8 reads back and refuses its reserved bits.
+ * Modified by NeverD contributors, 2026-12-25: every hook of an instruction
+ * is called, also behind one that stops the run.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -201,10 +203,6 @@ void helper_cpuid(CPUX86State *env)
             }
             JIT_CALLBACK_GUARD_VAR(skip_cpuid, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
         }
-
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
     }
 
     if (!skip_cpuid) {
@@ -314,10 +312,6 @@ void helper_rdtsc(CPUX86State *env)
             }
             JIT_CALLBACK_GUARD_VAR(skip_rdtsc, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
         }
-
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
     }
 
     if (!skip_rdtsc) {
@@ -358,10 +352,6 @@ void helper_rdtscp(CPUX86State *env)
             }
             JIT_CALLBACK_GUARD_VAR(skip_rdtscp, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
         }
-
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
     }
 
     if (!skip_rdtscp) {
@@ -412,8 +402,6 @@ static bool x86_msr_hooked(CPUX86State *env, uint32_t insn, uintptr_t retaddr)
             JIT_CALLBACK_GUARD_VAR(
                 skip, ((uc_cb_insn_cpuid_t)hook->callback)(uc, hook->user_data));
         }
-        if (uc->stop_request)
-            break;
     }
     return skip != 0;
 }
