@@ -382,6 +382,8 @@ static void request(uc_engine *uc)
     uc_tb tb = {0};
 
     OK(uc_ctl_request_cache(uc, Inner | isa_bit, &tb));
+    TEST_CHECK(tb.pc == Inner);
+    TEST_MSG("%s: block at %llx", n.t->name, (unsigned long long)tb.pc);
     n.err = uc_ctl_request_cache(uc, Pages | isa_bit, &tb);
 }
 

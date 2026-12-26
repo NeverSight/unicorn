@@ -1660,6 +1660,46 @@ static bool code_page_known(CPUArchState *env, target_ulong pc)
     return tlb_hit(env->uc, tlb_entry(env, mmu_idx, pc)->addr_code, pc);
 }
 
+/* What the block at ADDR is looked up by where a run begins with it: nothing
+ * of the place that the CPU is at, a branch, an IT block or the target of
+ * an EXECUTE, is pending there. An address with bit 0 set asks for Thumb,
+ * microMIPS or MIPS16 code, as for a run, and any other one for the instruction
+ * set that the CPU is in. */
+static void requested_tb_state(CPUArchState *env, uint64_t addr,
+                               target_ulong *pc, target_ulong *cs_base,
+                               uint32_t *flags)
+{
+    uint64_t state[UC_BLOCK_STATE_WORDS] = {0};
+#if defined(TARGET_S390X)
+    const uint64_t ex_value = env->ex_value;
+
+    env->ex_value = 0;
+#endif
+
+    uc_block_state(env, state, false);
+#if defined(TARGET_ARM)
+    env->condexec_bits = 0;
+    if (!is_a64(env) && (addr & 1)) {
+        env->thumb = true;
+        addr--;
+    }
+#elif defined(TARGET_MIPS)
+    env->hflags &= ~MIPS_HFLAG_BMASK;
+    if (addr & 1) {
+        env->hflags |= MIPS_HFLAG_M16;
+        addr--;
+    }
+#elif defined(TARGET_SPARC)
+    env->npc = addr + 4;
+#endif
+    cpu_get_tb_cpu_state(env, pc, cs_base, flags);
+    *pc = addr;
+    uc_block_state(env, state, true);
+#if defined(TARGET_S390X)
+    env->ex_value = ex_value;
+#endif
+}
+
 static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
 {
     TranslationBlock *tb;
@@ -1678,10 +1718,7 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
         cflags = curr_cflags();
     }
 
-    cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
-
-    // Unicorn: Our hack here.
-    pc = addr;
+    requested_tb_state(env, addr, &pc, &cs_base, &flags);
 
     cpu_tb_jmp_cache_ready(cpu);
     hash = tb_jmp_cache_hash_func(env->uc, pc);

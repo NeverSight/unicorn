@@ -598,7 +598,10 @@ typedef enum uc_control_type {
     // Write: @args = (int)
     // Read:  @args = (int*)
     UC_CTL_CPU_MODEL,
-    // Request a tb cache at a specific address
+    // Request a tb cache at a specific address: the block that a run would
+    // begin with there. For Thumb, microMIPS and MIPS16 code set bit 0 of the
+    // address, as for uc_emu_start; without it, the instruction set is the one
+    // that the CPU is in.
     // Read: @args = (uint64_t, uc_tb*)
     UC_CTL_TB_REQUEST_CACHE,
     // Invalidate a tb cache at a specific address
