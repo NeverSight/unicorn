@@ -15,6 +15,8 @@
  *  code is unchanged; what a callback does to the translated code leaves
  *  the blocks of the runs around it in place; a cache request makes the
  *  block that a run would begin with.
+ *  Modified by NeverD contributors, 2026-12-26: a counted run charges each
+ *  attempt at an instruction that faults, and a retry of its own once.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -376,9 +378,10 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
         cpu_neg(cpu)->icount_decr.u16.low += num_insns - i;
     }
     if (reset_icount && (tb_cflags(tb) & CF_UC_COUNT)) {
-        /* A precise SMC retry resumes at instruction i. Refund both the
-         * uncommitted instruction and its unexecuted successors. */
-        cpu->uc->emu_counter -= num_insns - i;
+        /* The block has been charged as a whole: refund what is behind
+         * instruction i. The attempt at it counts, as with a count hook, or
+         * a run would not end whose callback lets a fault be repeated. */
+        cpu->uc->emu_counter -= num_insns - i - 1;
     }
     if (!reset_icount && !(tb_cflags(tb) & (CF_NOCACHE | CF_INVALID))) {
         uintptr_t retaddr = searched_pc;
@@ -395,6 +398,17 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
     restore_state_to_opc(env, tb, data);
 
     return 0;
+}
+
+/* The instruction is to be executed again, alone, for the engine's own
+ * reasons: it counts once. */
+static void restore_state_to_retry(CPUState *cpu, TranslationBlock *tb,
+                                   uintptr_t retaddr)
+{
+    cpu_restore_state_from_tb(cpu, tb, retaddr, true);
+    if (tb_cflags(tb) & (CF_UC_COUNT | CF_UC_COUNT_HOOK)) {
+        cpu->uc->emu_counter--;
+    }
 }
 
 bool cpu_restore_state(CPUState *cpu, uintptr_t host_pc, bool will_exit)
@@ -2901,7 +2915,7 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
                  * restore the CPU state.
                  */
                 current_tb_modified = true;
-                cpu_restore_state_from_tb(cpu, current_tb, retaddr, true);
+                restore_state_to_retry(cpu, current_tb, retaddr);
                 cpu_get_tb_cpu_state(env, &current_pc, &current_cs_base,
                                      &current_flags);
             }
@@ -3096,7 +3110,7 @@ void tb_check_watchpoint(CPUState *cpu, uintptr_t retaddr)
     tb = tcg_tb_lookup(tcg_ctx, retaddr);
     if (tb) {
         /* We can use retranslation to find the PC.  */
-        cpu_restore_state_from_tb(cpu, tb, retaddr, true);
+        restore_state_to_retry(cpu, tb, retaddr);
         tb_phys_invalidate(tcg_ctx, tb, -1);
     } else {
         /* The exception probably happened in a helper.  The CPU state should

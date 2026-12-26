@@ -168,6 +168,95 @@ static void test_smc_retry(void)
     OK(uc_close(uc));
 }
 
+static const uc_mode all_modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+
+/* A store into the code of its own block is executed again, alone, before it
+ * changes anything: it counts once, wherever the run ends. The byte that is
+ * incremented tells how often it has been made. */
+static void test_counted_self_store(void)
+{
+    enum { Nops = 12, Before = 4, After = 3, Warm = 200 };
+
+    for (unsigned i = 0; i < 3 * 2 * Before * (Before + After); i++) {
+        const uc_mode mode = all_modes[i % 3];
+        const bool warm = i / 3 % 2;
+        const unsigned before = i / 6 % Before;
+        const unsigned count = i / 6 / Before + 1;
+        const uint64_t byte = Code + Nops - 1, data = Data;
+        const bool stored = count > before;
+        uint8_t code[Nops], value;
+        uc_engine *uc;
+
+        if (count > before + After) {
+            continue;
+        }
+        memset(code, 0x90, sizeof(code));
+        /* incb (%bx) or (%ebx) or (%rbx) */
+        memcpy(code + before, mode == UC_MODE_16 ? "\xfe\x07" : "\xfe\x03", 2);
+        OK(uc_open(UC_ARCH_X86, mode, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &data));
+        for (unsigned j = 0; j < (warm ? Warm : 0); j++) {
+            OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, count));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &byte));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, count));
+        check_reg(uc, UC_X86_REG_EIP, Code + count + stored);
+        OK(uc_mem_read(uc, byte, &value, 1));
+        TEST_CHECK(value == 0x90 + stored);
+        TEST_MSG("%u bits, behind %u others, count %u%s: the byte is %x", mode * 8,
+                 before, count, warm ? ", after other runs" : "", value);
+        OK(uc_close(uc));
+    }
+}
+
+static void count_exception(uc_engine *uc, uint32_t number, void *data)
+{
+    unsigned *calls = data;
+
+    TEST_CHECK(number == 0);
+    if (++*calls == 1000) {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+/* A callback of an exception that changes nothing lets the instruction be
+ * tried again. Each attempt counts, so that the run ends. */
+static void test_counted_attempts(void)
+{
+    /* nop; nop; div cx or ecx; nop */
+    const uint8_t code[] = {0x90, 0x90, 0xf7, 0xf1, 0x90};
+
+    for (unsigned i = 0; i < 3 * 2 * 8; i++) {
+        const uc_mode mode = all_modes[i % 3];
+        const bool warm = i / 3 % 2;
+        const unsigned count = i / 6 + 2;
+        uint64_t divisor = 1;
+        unsigned calls = 0;
+        uc_engine *uc;
+        uc_hook hook;
+
+        OK(uc_open(UC_ARCH_X86, mode, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, count_exception, &calls, 1, 0));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &divisor));
+        for (unsigned j = 0; j < (warm ? 200 : 0); j++) {
+            OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 1000));
+        }
+        divisor = 0;
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &divisor));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, count));
+        check_reg(uc, UC_X86_REG_EIP, Code + 2);
+        TEST_CHECK(calls == count - 2);
+        TEST_MSG("%u bits, count %u%s: %u attempts", mode * 8, count,
+                 warm ? ", after other runs" : "", calls);
+        OK(uc_close(uc));
+    }
+}
+
 static void traced_instruction(uc_engine *uc, uint64_t pc, uint32_t size,
                                void *opaque)
 {
@@ -1813,4 +1902,6 @@ TEST_LIST = {{"repeat", test_repeat},
              {"counted_leaf", test_counted_leaf},
              {"indirect_at_limit", test_indirect_at_limit},
              {"smc_retry", test_smc_retry},
+             {"counted_self_store", test_counted_self_store},
+             {"counted_attempts", test_counted_attempts},
              {NULL, NULL}};
