@@ -386,9 +386,17 @@ void tricore_cpu_list(void);
 
 #define cpu_list tricore_cpu_list
 
+/* Segments E and F */
+static inline bool is_peripheral_space(uint32_t address)
+{
+    return address >= 0xe0000000;
+}
+
+/* Data accesses in User-0 mode have an index of their own: they do not reach
+ * the peripheral space. */
 static inline int cpu_mmu_index(CPUTriCoreState *env, bool ifetch)
 {
-    return 0;
+    return !ifetch && !extract32(env->PSW, 10, 2) ? MMU_USER_IDX : 0;
 }
 
 typedef CPUTriCoreState CPUArchState;
@@ -424,6 +432,8 @@ bool tricore_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                           bool probe, uintptr_t retaddr);
 
 /* op_helper.c */
+void QEMU_NORETURN tricore_cpu_raise_trap(CPUTriCoreState *env, uint32_t class,
+                                          int tin, uintptr_t retaddr);
 void tricore_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
                                      MMUAccessType access_type, int mmu_idx,
                                      uintptr_t retaddr);

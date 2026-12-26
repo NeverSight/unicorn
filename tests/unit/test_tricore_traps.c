@@ -894,6 +894,191 @@ static void test_tricore_global_registers(void)
     }
 }
 
+static uint64_t read_device(uc_engine *uc, uint64_t at, unsigned size,
+                            void *user_data)
+{
+    ++*(int *)user_data;
+    return 5;
+}
+
+static void write_device(uc_engine *uc, uint64_t at, unsigned size,
+                         uint64_t value, void *user_data)
+{
+    ++*(int *)user_data;
+}
+
+/* Segments E and F are the peripheral space. A data access in User-0 mode traps
+ * (class 1, TIN 5) in front of the access, also where Supervisor mode has just
+ * been, and code cannot run there (class 4, TIN 1). */
+static void test_tricore_peripheral_space(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t insn;
+        int accesses;
+    } rows[] = {
+        {"ld.w d4, [a2]0", 0x09002409, 1},  {"ld.bu d4, [a2]0", 0x08402409, 1},
+        {"ld.a a4, [a2]0", 0x09802409, 1},  {"ld.w d4, [a2+]4", 0x01042409, 1},
+        {"st.w [a2]0, d4", 0x09002489, 1},  {"ldmst [a2]0, e4", 0x08402449, 2},
+        {"ldlcx [a2]0", 0x09002049, 16},    {"lducx [a2]0", 0x09402049, 16},
+        {"stlcx [a2]0", 0x09802049, 16},    {"stucx [a2]0", 0x09c02049, 16},
+        {"swap.w [a2]0, d4", 0x08002449, 2}};
+    static const uint32_t places[] = {0xe0000000, 0xf0000000, 0xffffc000};
+    static const uint32_t levels[] = {2, 0, 1, 0, 2};
+
+    for (size_t i = 0; i < 3 * sizeof(rows) / sizeof(rows[0]); i++) {
+        const uint32_t a2 = places[i % 3];
+        uc_engine *uc = prepare(&rows[i / 3].insn, 4, NULL, 0);
+        int accesses = 0;
+
+        OK(uc_mmio_map(uc, a2, 0x4000, read_device, &accesses, write_device,
+                       &accesses));
+        for (size_t k = 0; k < sizeof(levels) / sizeof(levels[0]); k++) {
+            const RegValue regs[] = {
+                {UC_TRICORE_REG_PSW, (PSW0 & ~0xc00) | levels[k] << 10},
+                {UC_TRICORE_REG_FCX, csa_link(CSA)},
+                {UC_TRICORE_REG_A2, a2},
+                {UC_TRICORE_REG_D15, 0}};
+            const uint32_t next = csa_link(CSA + 64);
+            uint32_t pc, tin;
+
+            OK(uc_mem_write(uc, CSA, &next, sizeof(next)));
+            for (size_t r = 0; r < sizeof(regs) / sizeof(regs[0]); r++) {
+                OK(uc_reg_write(uc, regs[r].reg, &regs[r].value));
+            }
+            accesses = 0;
+            OK(uc_emu_start(uc, PC0, CODE_AT, 0, 1));
+            pc = reg(uc, UC_TRICORE_REG_PC);
+            tin = reg(uc, UC_TRICORE_REG_D15);
+            if (levels[k]) {
+                TEST_CHECK(pc == PC0 + 4 && accesses == rows[i / 3].accesses);
+            } else {
+                TEST_CHECK(pc == HANDLER(1) && tin == 5 && !accesses &&
+                           reg(uc, UC_TRICORE_REG_A11) == PC0 &&
+                           reg(uc, UC_TRICORE_REG_A2) == a2);
+            }
+            TEST_MSG("%s at %x, level %u: PC %x, D15 %x, %d accesses",
+                     rows[i / 3].name, a2, levels[k], pc, tin, accesses);
+        }
+        OK(uc_close(uc));
+    }
+
+    /* The core saves and restores contexts itself: there the level of the code
+     * has no part in it. enable is not allowed in User-0 mode. */
+    for (int k = 0; k < 2; k++) {
+        static const uint32_t enable = 0x0300000d;
+        const RegValue regs[] = {{UC_TRICORE_REG_PSW, PSW0 & ~0xc00},
+                                 {UC_TRICORE_REG_FCX, csa_link(places[k])},
+                                 {UC_TRICORE_REG_D15, 0}};
+        const uint32_t next = csa_link(CSA);
+        uc_engine *uc = prepare(&enable, sizeof(enable), regs, 3);
+
+        OK(uc_mem_map(uc, places[k], 0x4000, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, places[k], &next, sizeof(next)));
+        OK(uc_emu_start(uc, PC0, CODE_AT, 0, 1));
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == HANDLER(1));
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_D15) == 1);
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_FCX) == csa_link(CSA));
+        OK(uc_close(uc));
+    }
+}
+
+/* Code cannot be fetched from segments E and F (class 4, TIN 1), also where a
+ * load from the page has been before. If the handlers are there too, the run
+ * ends with an error: a trap in front of the fetch would have no end. */
+static void test_tricore_no_code_in_peripheral_space(void)
+{
+    static const uint32_t places[] = {0xe0000000, 0xf0000000};
+    /* ld.w d4, [a2]0; ji a4 */
+    static const uint32_t load_ji[] = {0x09002409, 0x0030042d};
+
+    for (int k = 0; k < 8; k++) {
+        const uint32_t place = places[k & 1];
+        const int load = k >> 1 & 1, no_handler = k >> 2;
+        const uc_err want = no_handler ? UC_ERR_FETCH_PROT : UC_ERR_OK;
+        const RegValue regs[] = {{UC_TRICORE_REG_A2, place},
+                                 {UC_TRICORE_REG_A4, place},
+                                 {UC_TRICORE_REG_BTV, no_handler ? place : BTV},
+                                 {UC_TRICORE_REG_D15, 0}};
+        uc_engine *uc = prepare(load_ji, sizeof(load_ji), regs, 4);
+
+        if (load) {
+            OK(uc_mem_map(uc, place, 0x4000, UC_PROT_ALL));
+        }
+        uc_assert_err(
+            want, uc_emu_start(uc, load ? PC0 : PC0 + 4, HANDLER(4), 0, 10));
+        if (no_handler) {
+            CHECK_REGS(uc, "no handler", {UC_TRICORE_REG_PC, place},
+                       {UC_TRICORE_REG_D15, 0},
+                       {UC_TRICORE_REG_FCX, csa_link(CSA)});
+        } else {
+            CHECK_REGS(uc, load ? "a load first" : "no load",
+                       {UC_TRICORE_REG_PC, HANDLER(4)}, {UC_TRICORE_REG_D15, 1},
+                       {UC_TRICORE_REG_FCX, csa_link(CSA + 64)},
+                       {UC_TRICORE_REG_A11, place});
+        }
+        OK(uc_close(uc));
+    }
+
+    /* enable in User-0 mode is a trap whose handler is there. A run can end at
+     * it, and does not get behind. */
+    for (int k = 0; k < 4; k++) {
+        static const uint32_t enable = 0x0300000d;
+        const uint32_t handler = places[k & 1] | 1 << 5;
+        const uint32_t until = k & 2 ? handler : CODE_AT;
+        const uc_err want = k & 2 ? UC_ERR_OK : UC_ERR_FETCH_PROT;
+        const RegValue regs[] = {{UC_TRICORE_REG_PSW, PSW0 & ~0xc00},
+                                 {UC_TRICORE_REG_BTV, places[k & 1]},
+                                 {UC_TRICORE_REG_D15, 0}};
+        uc_engine *uc = prepare(&enable, sizeof(enable), regs, 3);
+
+        uc_assert_err(want, uc_emu_start(uc, PC0, until, 0, 10));
+        CHECK_REGS(uc, "enable", {UC_TRICORE_REG_PC, handler},
+                   {UC_TRICORE_REG_D15, 1}, {UC_TRICORE_REG_A11, PC0},
+                   {UC_TRICORE_REG_FCX, csa_link(CSA + 64)});
+        OK(uc_close(uc));
+    }
+
+    /* The second half of an instruction is there. The one in front of it is
+     * executed. */
+    {
+        static const uint8_t code[] = {0x82, 0x72, 0x3b, 0x50}; /* mov d2, 7 */
+        const uint32_t end = places[0];
+        const RegValue d15 = {UC_TRICORE_REG_D15, 0};
+        uc_engine *uc = prepare(code, sizeof(code), &d15, 1);
+
+        OK(uc_mem_map(uc, end - 0x4000, 0x8000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, end - 4, code, sizeof(code)));
+        OK(uc_emu_start(uc, end - 4, HANDLER(4), 0, 10));
+        CHECK_REGS(uc, "two halves", {UC_TRICORE_REG_PC, HANDLER(4)},
+                   {UC_TRICORE_REG_D2, 7}, {UC_TRICORE_REG_D15, 1},
+                   {UC_TRICORE_REG_A11, end - 2});
+        OK(uc_close(uc));
+    }
+
+    /* A cache request enters no handler: it leaves the registers, and the
+     * memory for contexts, as they are. */
+    for (int k = 0; k < 4; k++) {
+        const RegValue regs[] = {
+            {UC_TRICORE_REG_PSW, k & 2 ? PSW0 : PSW0 & ~0xc00},
+            {UC_TRICORE_REG_PC, PC0},
+            {UC_TRICORE_REG_D15, 0},
+            {UC_TRICORE_REG_FCX, csa_link(CSA)}};
+        const uint32_t next = csa_link(CSA + 64);
+        uint32_t area[16];
+        uc_tb tb;
+        uc_engine *uc = prepare(load_ji, sizeof(load_ji), regs, 4);
+
+        OK(uc_mem_map(uc, places[k & 1], 0x4000, UC_PROT_ALL));
+        uc_assert_err(UC_ERR_EXCEPTION,
+                      uc_ctl_request_cache(uc, places[k & 1], &tb));
+        check_regs(uc, "request", regs, 4);
+        OK(uc_mem_read(uc, CSA, area, sizeof(area)));
+        TEST_CHECK(area[0] == next && !area[1] && !area[15]);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_context_depletion", test_tricore_context_depletion},
              {"test_tricore_context_list_end", test_tricore_context_list_end},
@@ -909,4 +1094,7 @@ TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_privileges", test_tricore_privileges},
              {"test_tricore_privilege_changes", test_tricore_privilege_changes},
              {"test_tricore_global_registers", test_tricore_global_registers},
+             {"test_tricore_peripheral_space", test_tricore_peripheral_space},
+             {"test_tricore_no_code_in_peripheral_space",
+              test_tricore_no_code_in_peripheral_space},
              {NULL, NULL}};

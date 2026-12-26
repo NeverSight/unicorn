@@ -114,13 +114,25 @@ static uint32_t csa_address(uint32_t link)
     return (link & MASK_FCX_FCXS) << 12 | (link & MASK_FCX_FCXO) << 6;
 }
 
+/* The core saves and restores contexts itself: the I/O privilege level of the
+ * code has no part in it. */
+static uint32_t load_context_word(CPUTriCoreState *env, uint32_t ea)
+{
+    return cpu_ldl_mmuidx_ra(env, ea, 0, 0);
+}
+
+static void store_context_word(CPUTriCoreState *env, uint32_t ea, uint32_t word)
+{
+    cpu_stl_mmuidx_ra(env, ea, word, 0, 0);
+}
+
 static void store_context(CPUTriCoreState *env, uint32_t ea,
                           const uint32_t words[16])
 {
     int i;
 
     for (i = 0; i < 16; i++) {
-        cpu_stl_data(env, ea + 4 * i, words[i]);
+        store_context_word(env, ea + 4 * i, words[i]);
     }
 }
 
@@ -154,7 +166,7 @@ static bool save_context(CPUTriCoreState *env, ContextRegs *r, bool upper)
     const bool v161 = layout_161(env);
     const bool last = !((r->fcx ^ env->LCX) & MASK_CSA_LINK);
     const uint32_t ea = csa_address(r->fcx);
-    const uint32_t next = cpu_ldl_data(env, ea);
+    const uint32_t next = load_context_word(env, ea);
 
     if (upper) {
         store_upper_context(env, ea, r);
@@ -240,6 +252,12 @@ void tricore_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
                                      uintptr_t retaddr)
 {
     raise_exception_sync_helper(cs->env_ptr, TRAPC_INSN_ERR, TIN2_ALN, retaddr);
+}
+
+void tricore_cpu_raise_trap(CPUTriCoreState *env, uint32_t class, int tin,
+                            uintptr_t retaddr)
+{
+    raise_exception_sync_helper(env, class, tin, retaddr);
 }
 
 void helper_wait(CPUTriCoreState *env)
@@ -2524,7 +2542,7 @@ static void load_context(CPUTriCoreState *env, target_ulong ea,
     int i;
 
     for (i = 0; i < 16; i++) {
-        words[i] = cpu_ldl_data(env, ea + 4 * i);
+        words[i] = load_context_word(env, ea + 4 * i);
     }
 }
 
@@ -2559,7 +2577,7 @@ static void load_previous_context(CPUTriCoreState *env, target_ulong words[16])
 
     load_context(env, ea, words);
     /* M(EA, word) = FCX; */
-    cpu_stl_data(env, ea, env->FCX);
+    store_context_word(env, ea, env->FCX);
 }
 
 static void free_context(CPUTriCoreState *env, uint32_t new_PCXI)
@@ -2696,7 +2714,7 @@ void helper_rfm(CPUTriCoreState *env)
 
     /* {PCXI, PSW, A[10], A[11]} = M(DCX, 4 * word); */
     for (i = 0; i < 4; i++) {
-        words[i] = cpu_ldl_data(env, env->DCX + 4 * i);
+        words[i] = load_context_word(env, env->DCX + 4 * i);
     }
     env->PC = (env->gpr_a[11] & ~0x1);
     /* ICR.IE = PCXI.PIE; */
@@ -2713,12 +2731,17 @@ void helper_rfm(CPUTriCoreState *env)
     }
 }
 
-/* Volume 1, 2.2.1: a context lies on a 16-word boundary. */
+/* Volume 1, 2.2.1: a context lies on a 16-word boundary. This one is at an
+ * address of the program, which does not reach the peripheral space in User-0
+ * mode. */
 static void check_context_address(CPUTriCoreState *env, uint32_t ea,
                                   uintptr_t pc)
 {
     if (ea & 63) {
         raise_exception_sync_helper(env, TRAPC_INSN_ERR, TIN2_ALN, pc);
+    }
+    if (is_peripheral_space(ea) && cpu_mmu_index(env, false) == MMU_USER_IDX) {
+        raise_exception_sync_helper(env, TRAPC_PROT, TIN1_MPP, pc);
     }
 }
 

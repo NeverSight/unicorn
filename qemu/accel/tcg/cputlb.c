@@ -1090,14 +1090,13 @@ static void tlb_fill(CPUState *cpu, target_ulong addr, int size,
 #endif
 }
 
-/* The copy is large on some targets, and a guest that cannot refuse needs none.
- * A run that a hook of the request starts takes its faults itself. */
+/* The copy is large on some targets, and a guest that cannot refuse needs
+ * none. */
 static QEMU_NOINLINE void request_keeps_env(CPUArchState *env)
 {
     struct uc_requested_fill *request = env->uc->requested_fill;
 
-    if (request->level == env->uc->nested_level &&
-        uc_guest_can_refuse_code(env)) {
+    if (uc_fill_is_for_request(env) && uc_guest_can_refuse_code(env)) {
         if (!request->env) {
             request->env = g_malloc(UC_REQUEST_ENV_SIZE);
         }
