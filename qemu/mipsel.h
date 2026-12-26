@@ -1962,6 +1962,7 @@
 #define mips_cpu_tlb_fill mips_cpu_tlb_fill_mipsel
 #define cpu_mips_translate_address cpu_mips_translate_address_mipsel
 #define exception_resume_pc exception_resume_pc_mipsel
+#define cpu_mips_end_syscall cpu_mips_end_syscall_mipsel
 #define mips_cpu_do_interrupt mips_cpu_do_interrupt_mipsel
 #define mips_cpu_exec_interrupt mips_cpu_exec_interrupt_mipsel
 #define r4k_invalidate_tlb r4k_invalidate_tlb_mipsel

@@ -464,7 +464,6 @@ struct uc_struct {
     /* ARCH_REGS_STORAGE_SIZE */
     uc_context_content context_content;
     int cpu_context_size;
-    uint64_t next_pc; // save next PC for some special cases
     bool hook_insert; // insert new hook at begin of the hook list (append by
                       // default)
     bool scalar_entry; // One prefix attempt per eligible top-level x86 run.

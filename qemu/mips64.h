@@ -1962,6 +1962,7 @@
 #define mips_cpu_tlb_fill mips_cpu_tlb_fill_mips64
 #define cpu_mips_translate_address cpu_mips_translate_address_mips64
 #define exception_resume_pc exception_resume_pc_mips64
+#define cpu_mips_end_syscall cpu_mips_end_syscall_mips64
 #define mips_cpu_do_interrupt mips_cpu_do_interrupt_mips64
 #define mips_cpu_exec_interrupt mips_cpu_exec_interrupt_mips64
 #define r4k_invalidate_tlb r4k_invalidate_tlb_mips64

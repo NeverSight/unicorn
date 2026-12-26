@@ -493,15 +493,15 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
         }
 #endif
         /* A system call continues after its instruction, so the hook can
-         * emulate it and resume. Any other exception keeps the PC of the
+         * emulate it and resume: at the target of the branch if the call is
+         * in its delay slot. Any other exception keeps the PC of the
          * instruction that raised it, as QEMU restored it: these targets
          * advanced the PC for every exception, and MIPS set it to the
          * successor of the last system call, or to 0. */
 #if defined(TARGET_MIPS) || defined(TARGET_MIPS64)
-        // Unicorn: Imported from https://github.com/unicorn-engine/unicorn/pull/1098
         CPUMIPSState *env = &(MIPS_CPU(cpu)->env);
         if (cpu->exception_index == EXCP_SYSCALL) {
-            env->active_tc.PC = uc->next_pc;
+            cpu_mips_end_syscall(env);
         }
 #endif
 #if defined(TARGET_RISCV)

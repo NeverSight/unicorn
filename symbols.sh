@@ -5111,6 +5111,7 @@ mips_cpu_get_phys_page_debug \
 mips_cpu_tlb_fill \
 cpu_mips_translate_address \
 exception_resume_pc \
+cpu_mips_end_syscall \
 mips_cpu_do_interrupt \
 mips_cpu_exec_interrupt \
 r4k_invalidate_tlb \

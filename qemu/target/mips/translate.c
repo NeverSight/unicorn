@@ -2753,6 +2753,12 @@ static inline void generate_exception_end(DisasContext *ctx, int excp)
     generate_exception_err(ctx, excp, 0);
 }
 
+/* The run goes on behind it: see cpu_mips_end_syscall. */
+static void generate_syscall(DisasContext *ctx, int insn_bytes)
+{
+    generate_exception_err(ctx, EXCP_SYSCALL, insn_bytes);
+}
+
 /* Floating point register moves. */
 static void gen_load_fpr32(DisasContext *ctx, TCGv_i32 t, int reg)
 {
@@ -15905,7 +15911,7 @@ static void gen_pool32axf(CPUMIPSState *env, DisasContext *ctx, int rt, int rs)
             gen_sync(tcg_ctx, extract32(ctx->opcode, 16, 5));
             break;
         case SYSCALL:
-            generate_exception_end(ctx, EXCP_SYSCALL);
+            generate_syscall(ctx, 4);
             break;
         case SDBBP:
             if (is_uhi(extract32(ctx->opcode, 16, 10))) {
@@ -21602,7 +21608,7 @@ static int decode_nanomips_32_48_opc(CPUMIPSState *env, DisasContext *ctx)
                 break;
             case NM_P_SYSCALL:
                 if ((extract32(ctx->opcode, 18, 1)) == NM_SYSCALL) {
-                    generate_exception_end(ctx, EXCP_SYSCALL);
+                    generate_syscall(ctx, 4);
                 } else {
                     generate_exception_end(ctx, EXCP_RI);
                 }
@@ -22520,7 +22526,7 @@ static int decode_nanomips_opc(CPUMIPSState *env, DisasContext *ctx)
             switch (extract32(ctx->opcode, 3, 2)) {
             case NM_P16_SYSCALL:
                 if (extract32(ctx->opcode, 2, 1) == 0) {
-                    generate_exception_end(ctx, EXCP_SYSCALL);
+                    generate_syscall(ctx, 2);
                 } else {
                     generate_exception_end(ctx, EXCP_RI);
                 }
@@ -24916,7 +24922,7 @@ static void decode_opc_special(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case OPC_SYSCALL:
-        generate_exception_end(ctx, EXCP_SYSCALL);
+        generate_syscall(ctx, 4);
         break;
     case OPC_BREAK:
         generate_exception_end(ctx, EXCP_BREAK);

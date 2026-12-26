@@ -1,6 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-25: what the translator reads of
  * the CPU beside the flags of a block; a block in a delay slot is looked up
- * by the target of its branch. */
+ * by the target of its branch; cpu_mips_end_syscall. */
 #ifndef MIPS_CPU_H
 #define MIPS_CPU_H
 
@@ -1262,6 +1262,7 @@ void itc_reconfigure(struct MIPSITUState *tag);
 
 /* helper.c */
 target_ulong exception_resume_pc(CPUMIPSState *env);
+void cpu_mips_end_syscall(CPUMIPSState *env);
 
 /* What the translator reads of the CPU that neither its model fixes nor
  * the flags of a block hold: a change of it makes uc_ctl_flush_tb drop the

@@ -2,6 +2,8 @@
  *  MIPS emulation helpers for qemu.
  *
  *  Copyright (c) 2004-2005 Jocelyn Mayer
+ *  Modified by NeverD contributors, 2026-12-25: where a run goes on behind a
+ *  system call, in the delay slot of a branch too.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1491,10 +1493,43 @@ void QEMU_NORETURN do_raise_exception_err(CPUMIPSState *env,
     cs->exception_index = exception;
     env->error_code = error_code;
 
-    // Unicorn: Imported from https://github.com/unicorn-engine/unicorn/pull/1098
-    if (exception == 0x11){
-        env->uc->next_pc = env->active_tc.PC + 4;
-    }
-
     cpu_loop_exit_restore(cs, pc);
+}
+
+/* The PC behind a system call, which its hook finds and where the run goes
+ * on. The translator gives the length of the instruction in error_code. In
+ * the delay slot of a branch the call completes the branch, as gen_branch
+ * does. */
+void cpu_mips_end_syscall(CPUMIPSState *env)
+{
+    const uint32_t branch = env->hflags & MIPS_HFLAG_BMASK;
+    target_ulong pc = env->active_tc.PC + env->error_code;
+
+    env->hflags &= ~MIPS_HFLAG_BMASK;
+    switch (branch & MIPS_HFLAG_BMASK_BASE) {
+    case MIPS_HFLAG_BC:
+        if (env->bcond) {
+            pc = env->btarget;
+        }
+        break;
+    case MIPS_HFLAG_B:
+        if (branch & MIPS_HFLAG_BX) {
+            env->hflags ^= MIPS_HFLAG_M16;
+        }
+        /* fall through */
+    case MIPS_HFLAG_BL:
+        pc = env->btarget;
+        break;
+    case MIPS_HFLAG_BR:
+        pc = env->btarget;
+        if (env->insn_flags & (ASE_MIPS16 | ASE_MICROMIPS)) {
+            env->hflags &= ~MIPS_HFLAG_M16;
+            env->hflags |= (pc & 1) << MIPS_HFLAG_M16_SHIFT;
+            pc &= ~(target_ulong)1;
+        }
+        break;
+    default:
+        break;
+    }
+    env->active_tc.PC = pc;
 }

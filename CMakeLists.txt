@@ -1414,6 +1414,7 @@ endif()
 list(APPEND UNICORN_TEST_FILE
     test_arm_run_end_wfi
     test_insn_hooks
+    test_syscall_resume
 )
 set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_ctl)
 
