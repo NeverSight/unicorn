@@ -1437,6 +1437,7 @@ list(APPEND UNICORN_TEST_FILE
     test_arm_system_registers
     test_helper_stops
     test_lookup_callbacks
+    test_page_crossing
     test_count_end
     test_nested_run
     test_nested_state

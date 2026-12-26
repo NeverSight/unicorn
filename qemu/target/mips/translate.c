@@ -35,7 +35,7 @@
  * does not have, and a branch on the FPU in a delay slot, are reserved;
  * nanoMIPS branches that compare a register with itself or with zero;
  * nanoMIPS DSP instructions that write $zero; RDPGPR and WRPGPR go through
- * helpers. */
+ * helpers; an instruction that crosses into the next page begins a block. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -31194,6 +31194,31 @@ static bool mips_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cs,
     return true;
 }
 
+/* Whether the instruction in the last four bytes of a page goes on in the
+ * next page. It begins a block, also behind the branch whose delay slot it is
+ * in: a fault at its other half would else be raised while the block is
+ * translated, and undo the instructions in front of it. */
+static bool insn_crosses_page(CPUMIPSState *env, DisasContext *ctx)
+{
+    const target_ulong pc = ctx->base.pc_next;
+    unsigned op, size;
+
+    if (!(ctx->insn_flags & ISA_NANOMIPS32) &&
+        !(ctx->hflags & MIPS_HFLAG_M16)) {
+        return false;
+    }
+    op = cpu_lduw_code(env, pc) >> 10;
+    if (ctx->insn_flags & ISA_NANOMIPS32) {
+        size = op & 4 ? 2 : op == NM_P48I ? 6 : 4;
+    } else if (ctx->insn_flags & ASE_MICROMIPS) {
+        size = (op & 7) >= 1 && (op & 7) <= 3 ? 2 : 4;
+    } else {
+        op >>= 1;
+        size = op == M16_OPC_EXTEND || op == M16_OPC_JAL ? 4 : 2;
+    }
+    return (pc ^ (pc + size - 1)) & TARGET_PAGE_MASK;
+}
+
 static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
     CPUMIPSState *env = cs->env_ptr;
@@ -31317,7 +31342,9 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         (ctx->hflags & MIPS_HFLAG_BMASK) == 0) {
         ctx->base.is_jmp = DISAS_TOO_MANY;
     }
-    if (ctx->base.pc_next - ctx->page_start >= TARGET_PAGE_SIZE) {
+    if (ctx->base.pc_next - ctx->page_start >= TARGET_PAGE_SIZE ||
+        (ctx->base.pc_next - ctx->page_start >= TARGET_PAGE_SIZE - 4 &&
+         insn_crosses_page(env, ctx))) {
         ctx->base.is_jmp = DISAS_TOO_MANY;
     }
 }

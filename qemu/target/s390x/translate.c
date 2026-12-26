@@ -30,7 +30,8 @@
    the condition code around code hooks.
    Modified by NeverD contributors, 2026-12-25: EXECUTE and its target are
    one instruction to hooks.
-   Modified by NeverD contributors, 2026-12-26: the condition codes of the I/O
+   Modified by NeverD contributors, 2026-12-26: an instruction that crosses
+   into the next page begins a block; the condition codes of the I/O
    instructions. */
 
 /* #define DEBUG_INLINE_BRANCHES */
@@ -7241,6 +7242,16 @@ static bool s390x_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cs,
     return true;
 }
 
+/* Whether the instruction in the last four bytes of a page goes on in the
+ * next page. It begins a block: a fault at its other half would else be raised
+ * while the block is translated, and undo the instructions in front of it. */
+static bool insn_crosses_page(CPUS390XState *env, uint64_t pc)
+{
+    const uint64_t last = pc + get_ilen(ld_code2(env, pc) >> 8) - 1;
+
+    return (pc ^ last) & TARGET_PAGE_MASK;
+}
+
 static void s390x_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
     CPUS390XState *env = cs->env_ptr;
@@ -7256,7 +7267,10 @@ static void s390x_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
             uint64_t page_start;
 
             page_start = dc->base.pc_first & TARGET_PAGE_MASK;
-            if (dc->base.pc_next - page_start >= TARGET_PAGE_SIZE || dc->ex_value) {
+            if (dc->base.pc_next - page_start >= TARGET_PAGE_SIZE ||
+                dc->ex_value ||
+                (dc->base.pc_next - page_start >= TARGET_PAGE_SIZE - 4 &&
+                 insn_crosses_page(env, dc->base.pc_next))) {
                 dc->base.is_jmp = DISAS_TOO_MANY;
             }
         }
