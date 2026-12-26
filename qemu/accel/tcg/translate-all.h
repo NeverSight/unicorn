@@ -60,6 +60,7 @@ struct page_collection *page_collection_lock(struct uc_struct *uc, tb_page_addr_
                                              tb_page_addr_t end);
 void page_collection_unlock(struct page_collection *set);
 /* False only if the page has no translated code to protect. */
+const uint8_t *ram_page_or_null(struct uc_struct *uc, ram_addr_t addr);
 bool tb_page_write_misses_code(struct uc_struct *uc, tb_page_addr_t start,
                                unsigned len);
 bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,

@@ -5,6 +5,7 @@
  * Modified by NeverD contributors, 2026-12-19: identify counted and exit-dependent TBs.
  * Modified by NeverD contributors, 2026-12-24: the bytes of a page that hold
  * no translated code; x86 blocks that check the run's end they hold.
+ * Modified by NeverD contributors, 2026-12-25: what a flush compares of a block.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -387,6 +388,15 @@ struct TranslationBlock {
     uintptr_t jmp_list_next[2];
     uintptr_t jmp_dest[2];
     uint32_t hash;  // unicorn needs this hash to remove this TB from QHT cache
+    /* For uc_ctl_flush_tb, which keeps a block whose code is unchanged: the
+     * guest bytes the block was made from, as one more than their place in
+     * uc->tb_copies, or 0 where they cannot be vouched for; the epoch it was
+     * made in; and the one its bytes were last known in to be those in
+     * memory. On x86 this structure fills three cache lines. A fourth would
+     * be 64 bytes more for each block that runs. */
+    uint32_t code_copy;
+    uint32_t made_at;
+    uint32_t checked_at;
 #ifdef TARGET_I386
     /* Register indices plus one. Exit zero owns the direct dependency
      * on a dispatcher. Exit one caches that dispatcher's dynamic target. */
@@ -446,6 +456,10 @@ bool tb_page_code_free_range(struct uc_struct *uc, tb_page_addr_t addr,
 #endif
 void tb_flush(CPUState *cpu);
 void tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, tb_page_addr_t page_addr);
+/* Whether TB may run after a flush asked for by uc_ctl: its code and that
+ * of the blocks it is linked to is compared with memory, once per flush.
+ * A block whose code has changed is dropped. */
+bool tb_check_code(struct uc_struct *uc, TranslationBlock *tb);
 TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
                                    target_ulong cs_base, uint32_t flags,
                                    uint32_t cf_mask);

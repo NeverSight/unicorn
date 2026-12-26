@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-25: what the translator reads of
+ * the CPU beside the flags of a block. */
 /* Modified by NeverD contributors, 2026-12-23: the Zba, Zbb, Zbc, Zbs,
    Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa, Zfhmin and Zawrs
    configuration; the floating-point status is part of the saved state. */
@@ -339,6 +341,22 @@ void riscv_cpu_set_fflags(CPURISCVState *env, target_ulong);
 
 #define TB_FLAGS_MMU_MASK   3
 #define TB_FLAGS_MSTATUS_FS MSTATUS_FS
+
+/* What the translator reads of the CPU that neither its model fixes nor
+ * the flags of a block hold: a change of it makes uc_ctl_flush_tb drop the
+ * blocks made before. */
+#define UC_TRANSLATOR_STATE_WORDS 5
+static inline void cpu_translator_state(CPURISCVState *env, uint32_t *words)
+{
+    words[0] = (uint32_t)env->misa;
+    words[1] = (uint32_t)((uint64_t)env->misa >> 32);
+    words[2] = (uint32_t)env->priv;
+    words[3] = riscv_cpu_virt_enabled(env);
+    words[4] = (get_field(env->mstatus, MSTATUS_MPRV) ? 1 : 0) |
+               (MSTATUS_MPV_ISSET(env) ? 2 : 0) |
+               (get_field(env->hstatus, HSTATUS_SPRV) ? 4 : 0) |
+               (get_field(env->hstatus, HSTATUS_SPV) ? 8 : 0);
+}
 
 static inline void cpu_get_tb_cpu_state(CPURISCVState *env, target_ulong *pc,
                                         target_ulong *cs_base, uint32_t *flags)

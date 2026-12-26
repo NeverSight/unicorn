@@ -614,6 +614,7 @@ uc_err uc_close(uc_engine *uc)
     }
 
     free(uc->mapped_blocks);
+    free(uc->tb_copies);
 
     g_tree_destroy(uc->ctl_exits);
 
@@ -2361,6 +2362,21 @@ static void refresh_memory_hooks(uc_engine *uc, int type)
     }
 }
 
+/* Hooks of these types are asked for when an access or an event happens
+ * and never by a translator, but for the memory hooks on AArch64. A change
+ * of any other hook makes uc_ctl_flush_tb drop the blocks made before. */
+static void note_translator_hooks(uc_engine *uc, int type)
+{
+    const int accesses = UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE |
+                         UC_HOOK_MEM_READ_AFTER | UC_HOOK_MEM_WRITE_AFTER;
+    const int events = UC_HOOK_MEM_INVALID | UC_HOOK_INTR |
+                       UC_HOOK_INSN_INVALID;
+
+    if (type & ~(events | (uc->arch == UC_ARCH_ARM64 ? 0 : accesses))) {
+        uc->tb_state_epoch = uc_next_epoch(uc);
+    }
+}
+
 UNICORN_EXPORT
 uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
                    void *user_data, uint64_t begin, uint64_t end, ...)
@@ -2374,6 +2390,10 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     if (type <= 0 || ((unsigned int)type & ~valid_hook_types) != 0) {
         restore_jit_state(uc);
         return UC_ERR_HOOK;
+    }
+    /* The internal x86 instruction counter has a dedicated TB key. */
+    if (!(uc->hook_insert && uc->arch == UC_ARCH_X86)) {
+        note_translator_hooks(uc, type);
     }
 
     /* A block is reported to UC_HOOK_BLOCK, with its size, or to
@@ -2564,6 +2584,9 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
         }
     }
 
+    if (hh != uc->count_hook || uc->arch != UC_ARCH_X86) {
+        note_translator_hooks(uc, removed);
+    }
     refresh_memory_hooks(uc, removed);
     restore_jit_state(uc);
     return UC_ERR_OK;
@@ -3422,7 +3445,7 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
         UC_INIT(uc);
 
         if (rw == UC_CTL_IO_WRITE) {
-            uc->tb_flush(uc);
+            uc->tb_recheck(uc);
         } else {
             err = UC_ERR_ARG;
         }

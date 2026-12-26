@@ -7,7 +7,7 @@
 /* Modified by NeverD contributors, 2026-12-24: the general registers and the run a callback started;
    the exit lookup out of line; the blocks kept for the exits uc_ctl sets; the last page with code
    that was written. */
-/* Modified by NeverD contributors, 2026-12-25: the count of RAM blocks that share host storage. */
+/* Modified by NeverD contributors, 2026-12-25: the epochs of uc_ctl_flush_tb; the count of RAM blocks that share host storage. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -532,7 +532,39 @@ struct uc_struct {
     /* Counts the API calls that may change something: every call but the
      * ones that read registers, memory or a property (uc.c, UC_INIT). */
     uint32_t api_epoch;
+    /* uc_ctl_flush_tb: the blocks are kept, and each is compared with the
+     * code in memory before it runs again. The epoch grows with every such
+     * flush and with every change of what a translator looks at beside the
+     * code, the hooks and some of the CPU's state; the other two are its
+     * values at the last one of each. */
+    uint32_t tb_epoch;
+    uint32_t tb_flush_epoch;
+    uint32_t tb_state_epoch;
+    uint32_t translator_state[10];
+    /* The guest bytes that the blocks were made from, one block's behind the
+     * other's, until a full flush. They are apart from the host code, whose
+     * placement they would change otherwise. */
+    uint8_t *tb_copies;
+    size_t tb_copies_used;
+    size_t tb_copies_size;
+    uc_tb_flush_t tb_recheck;
 };
+
+/* The epoch of a change that uc_ctl_flush_tb has to know of. The blocks keep
+ * theirs in 32 bits. At the end of the range the epoch stays and every block
+ * is older: each lookup compares it with memory again, until a flush between
+ * two runs starts over. */
+static inline uint32_t uc_next_epoch(struct uc_struct *uc)
+{
+    uc->tb_epoch += uc->tb_epoch != UINT32_MAX;
+    return uc->tb_epoch;
+}
+
+/* The epoch that a block made or compared now remembers. */
+static inline uint32_t uc_block_epoch(const struct uc_struct *uc)
+{
+    return uc->tb_epoch - (uc->tb_epoch == UINT32_MAX);
+}
 
 /* Drops the blocks kept for the last run's exit: before a run with another
  * exit, a nested run, or a translation outside any run. */

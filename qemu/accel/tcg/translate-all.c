@@ -11,7 +11,8 @@
  *  descriptor it found; an x86 block with the halt of a run in it
  *  outlives other runs.
  *  Modified by NeverD contributors, 2026-12-25: whether a write is known
- *  to miss the code of its page.
+ *  to miss the code of its page; uc_ctl_flush_tb keeps the blocks whose
+ *  code is unchanged.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1283,10 +1284,62 @@ static void tb_htable_init(struct uc_struct *uc)
 }
 
 
+/* The most host code uc_ctl_flush_tb keeps. A full flush starts the buffer
+ * over, and a caller that flushes in front of every run counts on that for
+ * its memory: past this the flush is a full one. */
+#define UC_KEPT_CODE_MAX (8 * MiB)
+
 static void uc_tb_flush(struct uc_struct *uc) {
     tb_exec_unlock(uc);
     tb_flush(uc->cpu);
     tb_exec_lock(uc);
+}
+
+/* Whether the CPU's state that a translator looks at, where it looks at any
+ * beside a block's flags, is what it was for the last block or flush. When
+ * it is not, a flush drops the blocks made before. */
+static void note_translator_state(struct uc_struct *uc)
+{
+#ifdef UC_TRANSLATOR_STATE_WORDS
+    uint32_t words[UC_TRANSLATOR_STATE_WORDS];
+
+    QEMU_BUILD_BUG_ON(sizeof(words) > sizeof(uc->translator_state));
+    cpu_translator_state(uc->cpu->env_ptr, words);
+    if (memcmp(words, uc->translator_state, sizeof(words))) {
+        memcpy(uc->translator_state, words, sizeof(words));
+        uc->tb_state_epoch = uc_next_epoch(uc);
+    }
+#endif
+}
+
+/* uc_ctl_flush_tb. What it promises is that the next run executes the code
+ * that memory holds, whoever wrote it there. Translating a block takes
+ * thousands of times as long as comparing the bytes it was made from, and
+ * most callers flush in front of every run to be safe, with nothing
+ * changed. So the blocks are kept here, and tb_htable_lookup has each one
+ * compared with memory before it runs again. With a hook on translation
+ * itself the blocks are dropped: its caller waits for them to be made. */
+static void uc_tb_recheck(struct uc_struct *uc)
+{
+    TCGContext *s = uc->tcg_ctx;
+
+    if (!tcg_nb_tbs(s)) {
+        return;
+    }
+    if ((uc->hook_mask & (UC_HOOK_BIT(EDGE_GENERATED) |
+                          UC_HOOK_BIT(TCG_OPCODE) | UC_HOOK_BIT(TLB_FILL))) ||
+        tcg_code_size(s) > UC_KEPT_CODE_MAX) {
+        uc_tb_flush(uc);
+        return;
+    }
+    if (uc->tb_epoch == UINT32_MAX && !uc->nested_level) {
+        uc_tb_flush(uc);
+        uc->tb_epoch = uc->tb_flush_epoch = uc->tb_state_epoch = 0;
+        return;
+    }
+    note_translator_state(uc);
+    cpu_tb_jmp_cache_clear(uc->cpu);
+    uc->tb_flush_epoch = uc_next_epoch(uc);
 }
 
 static void invalidate_phys_range(struct uc_struct *uc, ram_addr_t start,
@@ -1551,6 +1604,7 @@ void tcg_exec_init(struct uc_struct *uc, uint32_t tb_size)
     uc->invalidate_exit = uc_invalidate_exit;
     uc->uc_gen_tb = uc_gen_tb;
     uc->tb_flush = uc_tb_flush;
+    uc->tb_recheck = uc_tb_recheck;
 
     /* Inline hooks optimization */
     uc->add_inline_hook = uc_add_inline_hook;
@@ -1698,6 +1752,7 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
     cpu->uc->tcg_ctx->x86_page_targets = NULL;
 #endif
     tcg_region_reset_all(cpu->uc->tcg_ctx);
+    cpu->uc->tb_copies_used = 0;
     /* No block survives to be given back. */
     cpu->uc->tcg_ctx->uc_pending_tb = NULL;
     /* XXX: flush processor icache at this point if cache flush is
@@ -1915,6 +1970,81 @@ void tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, tb_page_addr_
     }
 }
 
+/* Whether the bytes TB was made from are the ones in memory, and the hooks
+ * and the state its translator looked at the ones there are. */
+static bool tb_code_is_current(struct uc_struct *uc,
+                               const TranslationBlock *tb)
+{
+    const unsigned before = tb_code_before(tb);
+    const unsigned len = before + tb_code_span(tb);
+    const unsigned offset = (tb->pc & ~TARGET_PAGE_MASK) - before;
+    const unsigned first = MIN(len, TARGET_PAGE_SIZE - offset);
+    const uint8_t *copy, *page;
+
+    if (!tb->code_copy || tb->made_at < uc->tb_state_epoch) {
+        return false;
+    }
+    copy = uc->tb_copies + tb->code_copy - 1;
+    page = ram_page_or_null(uc, tb->page_addr[0]);
+    if (!page || memcmp(page + offset, copy, first)) {
+        return false;
+    }
+    if (len > first) {
+        page = tb->page_addr[1] == -1 ? NULL
+                                      : ram_page_or_null(uc, tb->page_addr[1]);
+        return page && !memcmp(page, copy + first, len - first);
+    }
+    return true;
+}
+
+/* A block that is known to hold the code in memory is linked to such
+ * blocks alone: a jump from one to another passes no lookup. The blocks TB
+ * leads to are therefore looked at with it, as far as TB_CHECK_MAX of them
+ * go, which keeps the links of a routine or a loop; behind that the links
+ * are undone, and made again when the jump is taken. */
+#define TB_CHECK_MAX 64
+
+bool tb_check_code(struct uc_struct *uc, TranslationBlock *tb)
+{
+    TranslationBlock *todo[TB_CHECK_MAX + 1];
+    unsigned left = TB_CHECK_MAX, n = 0;
+    const bool locked = tb_exec_is_locked(uc);
+    const bool current = tb_code_is_current(uc, tb);
+
+    tb_exec_unlock(uc);
+    if (current) {
+        tb->checked_at = uc_block_epoch(uc);
+        todo[n++] = tb;
+    } else {
+        tb_phys_invalidate(uc->tcg_ctx, tb, -1);
+    }
+    while (n) {
+        const TranslationBlock *from = todo[--n];
+
+        for (unsigned exit = 0; exit < 2; ++exit) {
+            TranslationBlock *to =
+                (TranslationBlock *)(from->jmp_dest[exit] & ~(uintptr_t)1);
+
+            if (!to || to->checked_at >= uc->tb_flush_epoch) {
+                continue;
+            }
+            if (!left) {
+                tb_jmp_unlink(to);
+                continue;
+            }
+            left--;
+            if (tb_code_is_current(uc, to)) {
+                to->checked_at = uc_block_epoch(uc);
+                todo[n++] = to;
+            } else {
+                tb_phys_invalidate(uc->tcg_ctx, to, -1);
+            }
+        }
+    }
+    tb_exec_change(uc, locked);
+    return current;
+}
+
 /* call with @p->lock held */
 static void build_page_bitmap(struct uc_struct *uc, PageDesc *p)
 {
@@ -2091,6 +2221,69 @@ tb_link_page(struct uc_struct *uc, TranslationBlock *tb, tb_page_addr_t phys_pc,
     return tb;
 }
 
+/* Room for LEN bytes behind those that are saved, or NULL. */
+static uint8_t *tb_copy_room(struct uc_struct *uc, size_t len)
+{
+    const size_t used = uc->tb_copies_used;
+
+    if (!uc->tb_copies || uc->tb_copies_size - used < len) {
+        const size_t size = MAX(2 * uc->tb_copies_size, used + len + 1000);
+        /* a block holds its place in 32 bits */
+        uint8_t *copies = size < UINT32_MAX ? realloc(uc->tb_copies, size)
+                                            : NULL;
+
+        if (!copies) {
+            return NULL;
+        }
+        uc->tb_copies = copies;
+        uc->tb_copies_size = size;
+    }
+    uc->tb_copies_used = used + len;
+    return uc->tb_copies + used;
+}
+
+/* Saves the guest bytes TB depends on, those that a write to them drops it
+ * for. Nothing is saved, and uc_ctl_flush_tb then drops the block, for code
+ * that is not in RAM, where a callback called the API while the block was
+ * made and may have changed the bytes behind the translator, and without
+ * memory for them. A block of no bytes has nothing that could tell a
+ * change: it is vouched for only where it ends the run at its address
+ * without looking at the code. */
+static void tb_save_code(struct uc_struct *uc, TranslationBlock *tb,
+                         tb_page_addr_t phys_pc, tb_page_addr_t phys_page2,
+                         uint32_t api_epoch)
+{
+    const unsigned before = tb_code_before(tb);
+    const unsigned len = before + tb_code_span(tb);
+    const unsigned offset = (tb->pc & ~TARGET_PAGE_MASK) - before;
+    const unsigned first = MIN(len, TARGET_PAGE_SIZE - offset);
+    const uint8_t *page, *next = NULL;
+    uint8_t *copy;
+
+    tb->code_copy = 0;
+    tb->made_at = tb->checked_at = uc_block_epoch(uc);
+    if (phys_pc == -1 || uc->api_epoch != api_epoch ||
+        (!len && !uc_addr_is_exit(uc, tb->pc))) {
+        return;
+    }
+    page = ram_page_or_null(uc, phys_pc & TARGET_PAGE_MASK);
+    if (len > first && phys_page2 != -1) {
+        next = ram_page_or_null(uc, phys_page2);
+    }
+    if (!page || (len > first && !next)) {
+        return;
+    }
+    copy = tb_copy_room(uc, len);
+    if (!copy) {
+        return;
+    }
+    memcpy(copy, page + offset, first);
+    if (len > first) {
+        memcpy(copy + first, next, len - first);
+    }
+    tb->code_copy = copy - uc->tb_copies + 1;
+}
+
 /* Called with mmap_lock held for user mode emulation.  */
 TranslationBlock *tb_gen_code(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
@@ -2108,7 +2301,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     int gen_code_size, search_size, max_insns;
     unsigned budget_cap = 0;
     bool retried = false;
+    const uint32_t api_epoch = cpu->uc->api_epoch;
 
+    note_translator_state(cpu->uc);
     assert_memory_lock();
 #ifdef HAVE_PTHREAD_JIT_PROTECT
     tb_exec_unlock(cpu->uc);
@@ -2301,6 +2496,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         tcg_ctx->code_gen_ptr = (void *)orig_aligned;
         return existing_tb;
     }
+    tb_save_code(cpu->uc, tb, phys_pc, phys_page2, api_epoch);
     tcg_tb_insert(tcg_ctx, tb);
     if (phys_pc == -1) {
         /* Code from a device is fetched again each time it runs. The

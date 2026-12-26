@@ -98,6 +98,7 @@ enum workload {
     byte_update,
     switch_traced,
     loop_update,
+    flush_traced,
     workload_count
 };
 
@@ -119,7 +120,8 @@ static const char *const names[] = {
     "pointer-chain", "limit-program", "limit-memory", "string-scan",
     "string-compare", "create-step", "create-observed", "x87-arith",
     "sse-arith", "x87-transcendental", "extend", "count-shift", "select",
-    "byte-update", "switch-traced", "loop-update"};
+    "byte-update", "switch-traced", "loop-update",
+    "flush-traced"};
 
 static bool absolute_links(enum workload w)
 {
@@ -760,7 +762,8 @@ static void run(uc_mode mode, enum workload workload)
                             workload == counted_calls ? calls :
                             workload == limit_program ? short_program :
                             workload == limit_memory ? short_memory :
-                            workload == switch_traced ? short_switch : workload;
+                            workload == switch_traced ? short_switch :
+                            workload == flush_traced ? short_traced : workload;
     const bool budget = w == counted || w == counted_block ||
                         w == counted_probes || w == counted_observed ||
                         workload == counted_memory || workload == counted_array ||
@@ -886,6 +889,9 @@ static void run(uc_mode mode, enum workload workload)
             }
         } else if (repeated) {
             for (unsigned i = 0; i < remaining; ++i) {
+                if (workload == flush_traced) {
+                    check(uc_ctl_flush_tb(uc));
+                }
                 check(uc_emu_start(uc, code_base,
                                    w == slice_stop ? UINT64_MAX : end, 0, 0));
             }

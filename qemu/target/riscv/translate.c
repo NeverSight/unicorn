@@ -15,7 +15,7 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-23: reserved compressed encodings;
+/* Modified by NeverD contributors, 2026-12-25: reserved compressed encodings;
    the Zba, Zbb, Zbc and Zbs extensions; the Zicond, Zimop, Zcmop, Zicbom,
    Zicboz, Zcb, Zfa, Zfhmin and Zawrs extensions. */
 
@@ -75,7 +75,6 @@ typedef struct DisasContext {
 
     // Unicorn
     struct uc_struct *uc;
-    bool invalid;   // invalid instruction, discoverd by translator
 } DisasContext;
 
 #ifdef TARGET_RISCV64
@@ -791,24 +790,19 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx, uint16_t opcode)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
 
+    /* The low bits of an encoding give its length, also where it is no
+     * instruction: hooks are told the length, and a block covers the bytes
+     * it was made from. */
     /* check for compressed insn */
     if (extract16(opcode, 0, 2) != 3) {
+        ctx->pc_succ_insn = ctx->base.pc_next + 2;
         if (!has_ext(ctx, RVC)) {
             gen_exception_illegal(ctx);
-        } else {
-            ctx->invalid = false;
-            ctx->pc_succ_insn = ctx->base.pc_next + 2;
-            if (decode_zcb(ctx, opcode)) {
-                /* Zcb or Zcmop, in space the base decoder reserves */
-            } else if (!decode_insn16(ctx, opcode)) {
-                /* fall back to old decoder */
-                decode_RV32_64C(ctx, opcode);
-            } else {
-                // invalid instruction does not advance PC
-                if (ctx->invalid) {
-                    ctx->pc_succ_insn -= 2;
-                }
-            }
+        } else if (decode_zcb(ctx, opcode)) {
+            /* Zcb or Zcmop, in space the base decoder reserves */
+        } else if (!decode_insn16(ctx, opcode)) {
+            /* fall back to old decoder */
+            decode_RV32_64C(ctx, opcode);
         }
     } else {
         uint32_t opcode32 = opcode;
