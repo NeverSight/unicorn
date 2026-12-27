@@ -20251,6 +20251,44 @@ static void test_x86_haswell_exposes_vector_features_and_state(void)
     OK(uc_close(uc));
 }
 
+/* Every bit of a random number changes, and the host program's own random
+ * numbers stay as they are. */
+static void test_x86_rdrand_changes_every_bit(void)
+{
+    static const uint8_t code[] = {
+        0x48, 0x0f, 0xc7, 0xf0, /* rdrand rax */
+        0x48, 0x0f, 0xc7, 0xf3, /* rdrand rbx */
+    };
+    uint64_t set = 0, clear = 0, last = 0;
+    int first, second;
+    uc_engine *uc;
+
+    uc_common_setup_cpu(&uc, UC_MODE_64, UC_CPU_X86_IVYBRIDGE, code,
+                        sizeof(code));
+    srand(26);
+    first = rand();
+    srand(26);
+    for (int run = 0; run < 64; run++) {
+        uint64_t rax = 0, rbx = 0;
+
+        OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_RAX, &rax));
+        OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
+        TEST_CHECK(rax != rbx && rax != last);
+        TEST_MSG("run %d: %" PRIx64 ", %" PRIx64 " and %" PRIx64, run, last,
+                 rax, rbx);
+        set |= rax | rbx;
+        clear |= ~rax | ~rbx;
+        last = rbx;
+    }
+    second = rand();
+    TEST_CHECK(set == UINT64_MAX && clear == UINT64_MAX);
+    TEST_MSG("bits seen set %" PRIx64 ", clear %" PRIx64, set, clear);
+    TEST_CHECK(first == second);
+    TEST_MSG("the host has %d, not %d", second, first);
+    OK(uc_close(uc));
+}
+
 static void test_x86_rdseed_uses_its_own_cpuid_feature(void)
 {
     static const uint8_t rdrand[] = {
@@ -24325,6 +24363,7 @@ TEST_LIST = {
      test_x86_rdpmc_user_access_fails_without_virtual_pmu},
     {"test_x86_haswell_exposes_vector_features_and_state",
      test_x86_haswell_exposes_vector_features_and_state},
+    {"test_x86_rdrand_changes_every_bit", test_x86_rdrand_changes_every_bit},
     {"test_x86_rdseed_uses_its_own_cpuid_feature",
      test_x86_rdseed_uses_its_own_cpuid_feature},
     {"test_x86_rdpid_reads_tsc_aux_and_checks_cpuid",
