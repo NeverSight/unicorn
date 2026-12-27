@@ -9,7 +9,8 @@
  * Modified by NeverD contributors, 2026-12-25: the callbacks of a device
  * return through uc_callback_returns.
  * Modified by NeverD contributors, 2026-12-27: a device may be unmapped by its
- * own callback; no block stays linked to one of a page that has been copied.
+ * own callback; no block stays linked to one of a page that has been copied; a
+ * short way to the callbacks of a device.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -1383,6 +1384,14 @@ static MemTxResult memory_region_dispatch_read1(struct uc_struct *uc, MemoryRegi
     }
 }
 
+/* A device of uc_mmio_map, which IS_CALLBACK says it is, has no rules of its
+ * own: it takes an access of up to 4 bytes, at a multiple of its size, with one
+ * call. */
+static inline bool asks_once(bool is_callback, hwaddr addr, unsigned size)
+{
+    return is_callback && size <= 4 && !(addr & (size - 1));
+}
+
 MemTxResult memory_region_dispatch_read(struct uc_struct *uc, MemoryRegion *mr,
                                         hwaddr addr,
                                         uint64_t *pval,
@@ -1393,6 +1402,12 @@ MemTxResult memory_region_dispatch_read(struct uc_struct *uc, MemoryRegion *mr,
     unsigned size = memop_size(op);
     MemTxResult r;
 
+    if (likely(asks_once(mr->ops->read == mmio_read_wrapper, addr, size))) {
+        *pval = mmio_read_wrapper(uc, mr->opaque, addr, size) &
+                MAKE_64BIT_MASK(0, size * 8);
+        adjust_endianness(DEVICE_NATIVE_ENDIAN, pval, op);
+        return MEMTX_OK;
+    }
     if (!memory_region_access_valid(uc, mr, addr, size, false, attrs)) {
         *pval = unassigned_mem_read(mr, addr, size);
         return MEMTX_DECODE_ERROR;
@@ -1411,6 +1426,12 @@ MemTxResult memory_region_dispatch_write(struct uc_struct *uc, MemoryRegion *mr,
 {
     unsigned size = memop_size(op);
 
+    if (likely(asks_once(mr->ops->write == mmio_write_wrapper, addr, size))) {
+        adjust_endianness(DEVICE_NATIVE_ENDIAN, &data, op);
+        mmio_write_wrapper(uc, mr->opaque, addr,
+                           data & MAKE_64BIT_MASK(0, size * 8), size);
+        return MEMTX_OK;
+    }
     if (!memory_region_access_valid(uc, mr, addr, size, true, attrs)) {
         unassigned_mem_write(mr, addr, data, size);
         return MEMTX_DECODE_ERROR;

@@ -23,7 +23,8 @@
  *  translation; pages whose parts have protections of their own; a flush of a
  *  page whatever the tag of its address; accesses that two pages of plain RAM
  *  share; tables that grow between flushes; the rest of an access whose device
- *  has gone; C helpers do not write to the pages of a snapshot.
+ *  has gone; C helpers do not write to the pages of a snapshot; a short way to
+ *  devices.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1249,13 +1250,11 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     }
 
     read_address = address;
-    if (is_ram) {
-        if (!(section->mr->perms & UC_PROT_READ)) {
-            read_address |= TLB_FORCE_SLOW;
-        }
-        if (!(section->mr->perms & UC_PROT_WRITE)) {
-            write_address |= TLB_FORCE_SLOW;
-        }
+    if (!(section->mr->perms & UC_PROT_READ)) {
+        read_address |= TLB_FORCE_SLOW;
+    }
+    if (!(section->mr->perms & UC_PROT_WRITE)) {
+        write_address |= TLB_FORCE_SLOW;
     }
 
     wp_flags = cpu_watchpoint_address_matches(cpu, vaddr_page,
@@ -2370,6 +2369,64 @@ static void store_other_half(CPUArchState *env, target_ulong addr,
     uc->size_recur_mem = old_size;
 }
 
+/* Whether an access goes to a device and nobody else is told of it: that its
+ * page is one of a device is all that the tag says, so it may be accessed this
+ * way. Hooks on devices are not in the tags. A device takes accesses at
+ * multiples of their size. */
+static inline QEMU_ALWAYS_INLINE bool device_alone(CPUArchState *env,
+                                                   target_ulong addr,
+                                                   TCGMemOpIdx oi, MemOp op,
+                                                   bool write)
+{
+    struct uc_struct *uc = env->uc;
+    const CPUTLBEntry *entry = tlb_entry(env, get_mmuidx(oi), addr);
+    const target_ulong tag = write ? tlb_addr_write(entry) : entry->addr_read;
+
+    if ((tag ^ TLB_MMIO) != (addr & TARGET_PAGE_MASK) ||
+        (addr & (memop_size(op) - 1))) {
+        return false;
+    }
+    if (write) {
+        return !HOOK_EXISTS(uc, UC_HOOK_MEM_WRITE) || uc->size_recur_mem;
+    }
+    return (!HOOK_EXISTS(uc, UC_HOOK_MEM_READ) &&
+            !HOOK_EXISTS(uc, UC_HOOK_MEM_READ_AFTER)) ||
+           uc->size_recur_mem;
+}
+
+static QEMU_NOINLINE uint64_t load_from_device(CPUArchState *env,
+                                               target_ulong addr,
+                                               TCGMemOpIdx oi,
+                                               uintptr_t retaddr, MemOp op)
+{
+    const uintptr_t mmu_idx = get_mmuidx(oi);
+    CPUIOTLBEntry *iotlb =
+        &env_tlb(env)->d[mmu_idx].iotlb[tlb_index(env, mmu_idx, addr)];
+    bool half;
+    uint64_t val =
+        io_readx(env, iotlb, mmu_idx, addr, retaddr, MMU_DATA_LOAD, op, &half);
+
+    if (unlikely(half)) {
+        val = deposit64(val, memop_big_endian(op) ? 0 : 32, 32,
+                        load_other_half(env, addr + 4, oi, retaddr, op, false));
+    }
+    return val;
+}
+
+static QEMU_NOINLINE void store_to_device(CPUArchState *env, target_ulong addr,
+                                          uint64_t val, TCGMemOpIdx oi,
+                                          uintptr_t retaddr, MemOp op)
+{
+    const uintptr_t mmu_idx = get_mmuidx(oi);
+    CPUIOTLBEntry *iotlb =
+        &env_tlb(env)->d[mmu_idx].iotlb[tlb_index(env, mmu_idx, addr)];
+
+    if (unlikely(io_writex(env, iotlb, mmu_idx, val, addr, retaddr, op))) {
+        store_other_half(env, addr + 4, memop_big_endian(op) ? val : val >> 32,
+                         oi, retaddr, op);
+    }
+}
+
 /* Keep resident data accesses out of the fault, split and device handlers.
  * If the callback changed the mapping, retry there with the notification
  * state intact. No TLB entry or host pointer survives a callback. */
@@ -3081,6 +3138,9 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
 
         if (host) {
             return load_memop(host, op);
+        }
+        if (device_alone(env, addr, oi, op, false)) {
+            return load_from_device(env, addr, oi, retaddr, op);
         }
         filled = true;
     }
@@ -4104,6 +4164,10 @@ store_helper_slow(CPUArchState *env, target_ulong addr, uint64_t val,
 
         if (host) {
             store_memop(host, val, op);
+            return;
+        }
+        if (device_alone(env, addr, oi, op, true)) {
+            store_to_device(env, addr, val, oi, retaddr, op);
             return;
         }
         filled = true;
