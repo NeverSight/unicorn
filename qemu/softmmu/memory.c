@@ -9,7 +9,7 @@
  * Modified by NeverD contributors, 2026-12-25: the callbacks of a device
  * return through uc_callback_returns.
  * Modified by NeverD contributors, 2026-12-27: a device may be unmapped by its
- * own callback.
+ * own callback; no block stays linked to one of a page that has been copied.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -128,6 +128,11 @@ MemoryRegion *memory_cow(struct uc_struct *uc, MemoryRegion *current, hwaddr beg
 
     memcpy(ramblock_ptr(ram->ram_block, 0), ramblock_ptr(current->ram_block, current_offset), size);
     memory_region_add_subregion_overlap(current->container, offset, ram, uc->snapshot_level);
+
+    /* Code is looked up by its address in RAM, and finds the copy from now
+     * on. Blocks that have been linked to each other look nothing up. */
+    current_offset += memory_region_get_ram_addr(current);
+    tb_unlink_pages(uc, current_offset, current_offset + size);
 
     if (uc->cpu) {
         for (addr = ram->addr; (int64_t)(ram->end - addr) > 0; addr += uc->target_page_size) {

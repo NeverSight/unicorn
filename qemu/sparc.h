@@ -1294,6 +1294,7 @@
 #define tb_flush tb_flush_sparc
 #define tb_phys_invalidate tb_phys_invalidate_sparc
 #define tb_gen_code tb_gen_code_sparc
+#define tb_unlink_pages tb_unlink_pages_sparc
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_sparc
 #define uc_code_in_parts uc_code_in_parts_sparc
 #define uc_code_goes_on uc_code_goes_on_sparc

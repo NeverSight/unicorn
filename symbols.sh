@@ -1305,6 +1305,7 @@ tb_cleanup \
 tb_flush \
 tb_phys_invalidate \
 tb_gen_code \
+tb_unlink_pages \
 tlb_flush_page_bits_by_mmuidx \
 uc_code_in_parts \
 uc_code_goes_on \

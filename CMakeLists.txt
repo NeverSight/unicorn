@@ -1445,6 +1445,7 @@ list(APPEND UNICORN_TEST_FILE
     test_device_unmap
     test_division_overflow
     test_operand_taken_away
+    test_snapshot_stores
     test_callback_flags
     test_callback_registers
     test_delay_slots
