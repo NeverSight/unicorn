@@ -1294,6 +1294,9 @@
 #define tb_flush tb_flush_mipsel
 #define tb_phys_invalidate tb_phys_invalidate_mipsel
 #define tb_gen_code tb_gen_code_mipsel
+#define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_mipsel
+#define uc_code_in_parts uc_code_in_parts_mipsel
+#define uc_code_goes_on uc_code_goes_on_mipsel
 #define tb_exec_lock tb_exec_lock_mipsel
 #define tb_exec_unlock tb_exec_unlock_mipsel
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_mipsel

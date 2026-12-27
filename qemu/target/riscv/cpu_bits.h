@@ -1,4 +1,6 @@
 /* RISC-V ISA constants */
+/* Modified by NeverD contributors, 2026-12-27: the reserved bits of a page
+   table entry. */
 
 #ifndef TARGET_RISCV_CPU_BITS_H
 #define TARGET_RISCV_CPU_BITS_H
@@ -501,6 +503,7 @@
 #define PTE_A               0x040 /* Accessed */
 #define PTE_D               0x080 /* Dirty */
 #define PTE_SOFT            0x300 /* Reserved for Software */
+#define PTE_RESERVED        0xFFC0000000000000ULL /* Sv39, Sv48 and Sv57 */
 
 /* Page table PPN shift amount */
 #define PTE_PPN_SHIFT       10

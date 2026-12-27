@@ -8,7 +8,9 @@
  * condition codes; the window registers from the state itself, in a context
  * and after a restore.
  * Modified by NeverD contributors, 2026-12-25: a PC written where the CPU is
- * leaves the branch of its delay slot pending. */
+ * leaves the branch of its delay slot pending.
+ * Modified by NeverD contributors, 2026-12-27: what the TLB has of another
+ * address space goes when a context is restored; an engine frees its TLB. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -59,41 +61,15 @@ static void write_pc(CPUSPARCState *env, struct uc_struct *uc, target_ulong pc)
 
 static void sparc_release(void *ctx)
 {
-    release_common(ctx);
-
-#if 0
+    TCGContext *tcg_ctx = ctx;
+    CPUTLB *tlb = &((SPARCCPU *)tcg_ctx->uc->cpu)->neg.tlb;
     int i;
-    TCGContext *tcg_ctx = (TCGContext *) ctx;
-    SPARCCPU *cpu = SPARC_CPU(tcg_ctx->uc->cpu);
-    CPUSPARCState *env = &cpu->env;
 
-    g_free(tcg_ctx->cpu_wim);
-    g_free(tcg_ctx->cpu_cond);
-    g_free(tcg_ctx->cpu_cc_src);
-    g_free(tcg_ctx->cpu_cc_src2);
-    g_free(tcg_ctx->cpu_cc_dst);
-    g_free(tcg_ctx->cpu_fsr);
-    g_free(tcg_ctx->sparc_cpu_pc);
-    g_free(tcg_ctx->cpu_npc);
-    g_free(tcg_ctx->cpu_y);
-    g_free(tcg_ctx->cpu_tbr);
-
-    for (i = 0; i < 8; i++) {
-      g_free(tcg_ctx->cpu_gregs[i]);
+    release_common(ctx);
+    for (i = 0; i < NB_MMU_MODES; i++) {
+        g_free(tlb->d[i].iotlb);
+        g_free(tlb->f[i].table);
     }
-    for (i = 0; i < 32; i++) {
-        g_free(tcg_ctx->cpu_gpr[i]);
-    }
-
-    g_free(tcg_ctx->cpu_PC);
-    g_free(tcg_ctx->btarget);
-    g_free(tcg_ctx->bcond);
-    g_free(tcg_ctx->cpu_dspctrl);
-
-    g_free(tcg_ctx->tb_ctx.tbs);
-
-    g_free(env->def);
-#endif
 }
 
 /* The current window, from the state itself: regwptr points into the state
@@ -107,12 +83,18 @@ static target_ulong *sparc_window(CPUSPARCState *env)
 static uc_err sparc_context_restore(struct uc_struct *uc, uc_context *context)
 {
     CPUSPARCState *env = uc->cpu->env_ptr;
+    const CPUSPARCState *saved = (const CPUSPARCState *)context->data;
+    bool same;
 
-    if (context->arch != uc->arch ||
-        context->context_size != uc->cpu_context_size) {
-        return UC_ERR_ARG;
-    }
+    /* Accesses that are not translated have entries of their own. */
+    same = !((env->lsu | saved->lsu) & (IMMU_E | DMMU_E)) ||
+           (UC_SAME_FIELD(env, saved, dmmu.mmu_primary_context) &&
+            UC_SAME_FIELD(env, saved, dmmu.mmu_secondary_context) &&
+            UC_SAME_FIELD(env, saved, itlb) && UC_SAME_FIELD(env, saved, dtlb));
     memcpy(env, context->data, context->context_size);
+    if (!same) {
+        tlb_flush(uc->cpu);
+    }
     env->regwptr = sparc_window(env);
     return UC_ERR_OK;
 }

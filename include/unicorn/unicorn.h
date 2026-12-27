@@ -6,7 +6,7 @@
  * callback stops it, what a failed access leaves, and runs that a callback
  * starts. */
 /* Modified by NeverD contributors, 2026-12-27: what the query of the mode
- * tells. */
+ * tells; contexts of other engines, and what needs a flush of the TLB. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -620,6 +620,8 @@ typedef enum uc_control_type {
     // No arguments.
     UC_CTL_TB_FLUSH,
     // Invalidate all TLB cache entries and translation blocks.
+    // For page tables that uc_mem_write() has changed, as a program flushes
+    // the TLB of a CPU. What uc_reg_write() changes needs none.
     // No arguments
     UC_CTL_TLB_FLUSH,
     // Change the tlb implementation
@@ -1572,12 +1574,17 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
  This API should be used to roll the CPU context back to a previous
  state saved by uc_context_save().
 
+ The context may come from another engine, which may have been closed since,
+ if that has a CPU of the same kind. Accesses behind it are translated with the
+ registers that it brings: this needs no uc_ctl_flush_tlb().
+
  @uc: handle returned by uc_open()
  @context: handle returned by uc_context_alloc that has been used with
  uc_context_save
 
- @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
-   for detailed error).
+ @return UC_ERR_OK on success; UC_ERR_ARG if the context does not fit the CPU
+   of @uc, which keeps its state; or other value on failure (refer to uc_err
+   enum for detailed error).
 */
 UNICORN_EXPORT
 uc_err uc_context_restore(uc_engine *uc, uc_context *context);

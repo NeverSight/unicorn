@@ -7,7 +7,8 @@
  * keeps to its state.
  * Modified by NeverD contributors, 2026-12-26: writes of CPACR_EL1 and of the
  * debug registers.
- * Modified by NeverD contributors, 2026-12-27: AArch64 batch reads. */
+ * Modified by NeverD contributors, 2026-12-27: AArch64 batch reads; what the
+ * TLB has of other tables goes when the registers of a translation change. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -485,11 +486,13 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_ARM64_REG_TTBR0_EL1:
             CHECK_REG_TYPE(uint64_t);
-            env->cp15.ttbr0_el[1] = *(uint64_t *)value;
+            UC_WRITE_TRANSLATION_REG(env, mode, env->cp15.ttbr0_el[1],
+                                     *(uint64_t *)value);
             break;
         case UC_ARM64_REG_TTBR1_EL1:
             CHECK_REG_TYPE(uint64_t);
-            env->cp15.ttbr1_el[1] = *(uint64_t *)value;
+            UC_WRITE_TRANSLATION_REG(env, mode, env->cp15.ttbr1_el[1],
+                                     *(uint64_t *)value);
             break;
         case UC_ARM64_REG_PAR_EL1:
             CHECK_REG_TYPE(uint64_t);
@@ -497,7 +500,8 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_ARM64_REG_MAIR_EL1:
             CHECK_REG_TYPE(uint64_t);
-            env->cp15.mair_el[1] = *(uint64_t *)value;
+            UC_WRITE_TRANSLATION_REG(env, mode, env->cp15.mair_el[1],
+                                     *(uint64_t *)value);
             break;
         case UC_ARM64_REG_CP_REG:
             CHECK_REG_TYPE(uc_arm64_cp_reg);
@@ -622,14 +626,21 @@ static uc_err arm64_context_save(struct uc_struct *uc, uc_context *context)
 
 static uc_err arm64_context_restore(struct uc_struct *uc, uc_context *context)
 {
-    memcpy(uc->cpu->env_ptr, context->data, CONTEXT_COPYSIZE);
+    CPUARMState *env = uc->cpu->env_ptr;
+    const bool same =
+        uc_arm_same_translation(env, (const CPUARMState *)context->data);
+
+    memcpy(env, context->data, CONTEXT_COPYSIZE);
+    if (!same) {
+        tlb_flush(uc->cpu);
+    }
 
     // The restored debug registers may enable different hardware breakpoints
     // than the ones currently inserted, so rebuild them like QEMU does after
     // loading a VM state.
     hw_breakpoint_update_all(ARM_CPU(uc->cpu));
     /* for context register writes, which leave the hflags */
-    arm_rebuild_hflags(uc->cpu->env_ptr);
+    arm_rebuild_hflags(env);
     return UC_ERR_OK;
 }
 

@@ -1,6 +1,9 @@
 /*
  * Constants for memory operations
  *
+ * Modified by NeverD contributors, 2026-12-27: the loads of
+ * instructions that store where they load.
+ *
  * Authors:
  *  Richard Henderson <rth@twiddle.net>
  *
@@ -100,6 +103,13 @@ typedef enum MemOp {
     MO_SPAN_2 = 1 << MO_SPAN_SHIFT,
     MO_SPAN_4 = 2 << MO_SPAN_SHIFT,
     MO_SPAN_8 = 3 << MO_SPAN_SHIFT,
+
+    /*
+     * MO_RMW marks the load of an instruction that goes on to store at the
+     * same address. The fast path ignores it; the slow path hands it to the
+     * target, where RISC-V raises the exceptions of a store for it.
+     */
+    MO_RMW = 1 << 10,
 
     /* Combinations of the above, for ease of use.  */
     MO_UB    = MO_8,

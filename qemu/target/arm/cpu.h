@@ -22,7 +22,8 @@
    short sequence compression feature.
    Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome.
    Modified by NeverD contributors, 2026-12-27: the fields of the ID registers
-   and the alignment of the vector registers for MSVC. */
+   and the alignment of the vector registers for MSVC;
+   TARGET_PROTECTS_SUBPAGES. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -116,6 +117,11 @@ enum {
  * 2: Partial exception syndrome for data aborts
  */
 #define TARGET_INSN_START_EXTRA_WORDS 2
+
+#ifndef TARGET_AARCH64
+/* The regions of a memory protection unit are smaller than a page. */
+#define TARGET_PROTECTS_SUBPAGES
+#endif
 
 /* The 2nd extra word holding syndrome info for data aborts does not use
  * the upper 6 bits nor the lower 14 bits. We mask and shift it down to

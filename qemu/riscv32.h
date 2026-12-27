@@ -1294,6 +1294,9 @@
 #define tb_flush tb_flush_riscv32
 #define tb_phys_invalidate tb_phys_invalidate_riscv32
 #define tb_gen_code tb_gen_code_riscv32
+#define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_riscv32
+#define uc_code_in_parts uc_code_in_parts_riscv32
+#define uc_code_goes_on uc_code_goes_on_riscv32
 #define tb_exec_lock tb_exec_lock_riscv32
 #define tb_exec_unlock tb_exec_unlock_riscv32
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_riscv32
@@ -1419,7 +1422,8 @@
 #define helper_mret helper_mret_riscv32
 #define helper_wfi helper_wfi_riscv32
 #define helper_tlb_flush helper_tlb_flush_riscv32
-#define pmp_hart_has_privs pmp_hart_has_privs_riscv32
+#define pmp_access_prot pmp_access_prot_riscv32
+#define pmp_splits_page pmp_splits_page_riscv32
 #define pmpcfg_csr_write pmpcfg_csr_write_riscv32
 #define pmpcfg_csr_read pmpcfg_csr_read_riscv32
 #define pmpaddr_csr_write pmpaddr_csr_write_riscv32

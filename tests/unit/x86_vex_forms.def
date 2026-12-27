@@ -28,4 +28,5 @@ UC_X86_VEX_CASE(MoveWide, true, 0xc5, 0xfc, 0x10, 0xc1)
 #ifdef UC_X86_VEX_TEST
 UC_X86_VEX_TEST(GenericEntry)
 UC_X86_VEX_TEST(ResidentEntry)
+UC_X86_VEX_TEST(EndOfMemory)
 #endif

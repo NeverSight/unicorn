@@ -10,7 +10,9 @@
  * PC; a run goes on where a hook has dealt with a wrong instruction set.
  * Modified by NeverD contributors, 2026-12-26: the registers of the M profile
  * are accessible in unprivileged thread mode; writes of CONTROL and of the
- * debug registers. */
+ * debug registers.
+ * Modified by NeverD contributors, 2026-12-27: what the TLB has of other
+ * tables or regions goes when a context is restored. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -981,13 +983,18 @@ static uc_err uc_arm_context_restore(struct uc_struct *uc, uc_context *context)
     ARMCPU *cpu = (ARMCPU *)uc->cpu;
     CPUARMState *env = (CPUARMState *)&cpu->env;
     uint32_t nr, ctx_nr;
+    /* whether the entries of the TLB hold for what goes in */
+    bool same =
+        uc_arm_same_translation(env, (const CPUARMState *)context->data);
 
 #define ARM_ENV_RESTORE(field)                                                 \
     ctx_nr = *(uint32_t *)p;                                                   \
     if (ctx_nr != 0) {                                                         \
         p += sizeof(uint32_t);                                                 \
         if (field && nr != 0) {                                                \
-            memcpy(field, p, sizeof(uint32_t) * (ctx_nr > nr ? nr : ctx_nr));  \
+            const size_t size = sizeof(uint32_t) * MIN(ctx_nr, nr);            \
+            same &= !memcmp(field, p, size);                                   \
+            memcpy(field, p, size);                                            \
         }                                                                      \
         p += sizeof(uint32_t) * ctx_nr;                                        \
     } else {                                                                   \
@@ -995,6 +1002,7 @@ static uc_err uc_arm_context_restore(struct uc_struct *uc, uc_context *context)
     }
 
     p = context->data;
+    same &= UC_SAME_FIELD(env, (const CPUARMState *)p, v7m.mpu_ctrl);
     memcpy(uc->cpu->env_ptr, p, CONTEXT_COPYSIZE);
     p += CONTEXT_COPYSIZE + CONTEXT_ZEROSIZE;
 
@@ -1018,10 +1026,15 @@ static uc_err uc_arm_context_restore(struct uc_struct *uc, uc_context *context)
     ARM_ENV_RESTORE(env->sau.rlar)
     memcpy(&env->sau.rnr, p, sizeof(env->sau.rnr));
     p += sizeof(env->sau.rnr);
+    same &= !memcmp(&env->sau.ctrl, p, sizeof(env->sau.ctrl));
     memcpy(&env->sau.ctrl, p, sizeof(env->sau.ctrl));
     p += sizeof(env->sau.ctrl);
 
 #undef ARM_ENV_RESTORE
+
+    if (!same) {
+        tlb_flush(uc->cpu);
+    }
 
     // The restored debug registers may enable different hardware breakpoints
     // than the ones currently inserted, so rebuild them like QEMU does after

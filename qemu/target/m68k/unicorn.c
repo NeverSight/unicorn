@@ -6,6 +6,8 @@
    to a context. */
 /* Modified by NeverD contributors, 2026-12-25: the stack pointer in use under
    its own name. */
+/* Modified by NeverD contributors, 2026-12-27: what the TLB has of other
+   tables goes when the registers of a translation change. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -228,7 +230,8 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         }
         case UC_M68K_REG_CR_TC:
             CHECK_REG_TYPE(uint16_t);
-            env->mmu.tcr = *(uint16_t *)value;
+            UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.tcr,
+                                     *(uint16_t *)value);
             break;
         case UC_M68K_REG_CR_MMUSR:
             CHECK_REG_TYPE(uint32_t);
@@ -236,7 +239,8 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_M68K_REG_CR_SRP:
             CHECK_REG_TYPE(uint32_t);
-            env->mmu.srp = *(uint32_t *)value;
+            UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.srp,
+                                     *(uint32_t *)value);
             break;
         case UC_M68K_REG_CR_USP:
             CHECK_REG_TYPE(uint32_t);
@@ -252,23 +256,28 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_M68K_REG_CR_URP:
             CHECK_REG_TYPE(uint32_t);
-            env->mmu.urp = *(uint32_t *)value;
+            UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.urp,
+                                     *(uint32_t *)value);
             break;
         case UC_M68K_REG_CR_ITT0:
             CHECK_REG_TYPE(uint32_t);
-            env->mmu.ttr[M68K_ITTR0] = *(uint32_t *)value;
+            UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.ttr[M68K_ITTR0],
+                                     *(uint32_t *)value);
             break;
         case UC_M68K_REG_CR_ITT1:
             CHECK_REG_TYPE(uint32_t);
-            env->mmu.ttr[M68K_ITTR1] = *(uint32_t *)value;
+            UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.ttr[M68K_ITTR1],
+                                     *(uint32_t *)value);
             break;
         case UC_M68K_REG_CR_DTT0:
             CHECK_REG_TYPE(uint32_t);
-            env->mmu.ttr[M68K_DTTR0] = *(uint32_t *)value;
+            UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.ttr[M68K_DTTR0],
+                                     *(uint32_t *)value);
             break;
         case UC_M68K_REG_CR_DTT1:
             CHECK_REG_TYPE(uint32_t);
-            env->mmu.ttr[M68K_DTTR1] = *(uint32_t *)value;
+            UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.ttr[M68K_DTTR1],
+                                     *(uint32_t *)value);
             break;
         case UC_M68K_REG_FPCR:
             /* as FMOVE to FPCR: the rounding mode and precision too */
@@ -302,6 +311,23 @@ static int m68k_cpus_init(struct uc_struct *uc, const char *cpu_model)
     return 0;
 }
 
+static uc_err context_restore(struct uc_struct *uc, uc_context *context)
+{
+    CPUM68KState *env = uc->cpu->env_ptr;
+    const CPUM68KState *saved = (const CPUM68KState *)context->data;
+    bool same;
+
+    same = UC_SAME_FIELD(env, saved, mmu.tcr) &&
+           UC_SAME_FIELD(env, saved, mmu.urp) &&
+           UC_SAME_FIELD(env, saved, mmu.srp) &&
+           UC_SAME_FIELD(env, saved, mmu.ttr);
+    memcpy(env, saved, context->context_size);
+    if (!same) {
+        tlb_flush(uc->cpu);
+    }
+    return UC_ERR_OK;
+}
+
 DEFAULT_VISIBILITY
 void uc_init(struct uc_struct *uc)
 {
@@ -313,5 +339,6 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = m68k_get_pc;
     uc->cpus_init = m68k_cpus_init;
     uc->cpu_context_size = offsetof(CPUM68KState, end_reset_fields);
+    uc->context_restore = context_restore;
     uc_common_init(uc);
 }

@@ -38,7 +38,9 @@
    changes it; bits that the 68000 family does not look at; traps behind
    divisions and CHK; packed decimal instructions on any byte; MULx.L into
    one register; address errors; the integer instructions that the 68060
-   leaves to software. */
+   leaves to software.
+   Modified by NeverD contributors, 2026-12-27: a block goes on up to the end
+   of its page. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -142,6 +144,11 @@ typedef struct DisasContext {
     TCGv release[MAX_TO_RELEASE];
     uint16_t insn; /* first word of the instruction being translated */
     MemOp align;   /* of words and long words */
+    /* CC_OP in front of that instruction, which is left to the next block when
+     * it goes on in another page. */
+    CCOp block_cc_op;
+    int block_cc_op_synced;
+    bool leaves_page;
 
     // Unicorn
     struct uc_struct *uc;
@@ -451,6 +458,14 @@ static inline uint16_t read_im16(CPUM68KState *env, DisasContext *s)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     uint16_t im;
+
+    /* To fetch from the next page can fault. That is a fault of this
+     * instruction, once those in front of it have run: it begins a block. */
+    if (unlikely((s->pc ^ s->base.pc_next) & TARGET_PAGE_MASK) &&
+        s->base.num_insns > 1) {
+        s->leaves_page = true;
+        return 0;
+    }
     im = translator_lduw(tcg_ctx, env, s->pc);
     s->pc += 2;
     return im;
@@ -6960,6 +6975,7 @@ static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->done_mac = 0;
     dc->writeback_mask = 0;
     dc->align = m68k_words_are_aligned(env) ? MO_ALIGN_2 : MO_UNALN;
+    dc->leaves_page = false;
     init_release_array(dc);
 }
 
@@ -6972,6 +6988,8 @@ static void m68k_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
 
+    dc->block_cc_op = dc->cc_op;
+    dc->block_cc_op_synced = dc->cc_op_synced;
     /* Unicorn: a code hook reads and writes the condition codes in env.
      * Store the translator's state before the hook and take it from env
      * after, also when the instruction faults and its recorded state is
@@ -7097,28 +7115,19 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     do_writebacks(dc);
     do_release(dc);
 
+    if (unlikely(dc->leaves_page)) {
+        translator_leave_insn(tcg_ctx, &dc->base);
+        dc->cc_op = dc->block_cc_op;
+        dc->cc_op_synced = dc->block_cc_op_synced;
+        dc->pc = dc->base.pc_next;
+        return;
+    }
     dc->base.pc_next = dc->pc;
 
-    if (dc->base.is_jmp == DISAS_NEXT) {
-        /*
-         * Stop translation when the next insn might touch a new page.
-         * This ensures that prefetch aborts at the right place.
-         *
-         * We cannot determine the size of the next insn without
-         * completely decoding it.  However, the maximum insn size
-         * is 32 bytes, so end if we do not have that much remaining.
-         * This may produce several small TBs at the end of each page,
-         * but they will all be linked with goto_tb.
-         *
-         * ??? ColdFire maximum is 4 bytes; MC68000's maximum is also
-         * smaller than MC68020's.
-         */
-        target_ulong start_page_offset
-            = dc->pc - (dc->base.pc_first & TARGET_PAGE_MASK);
-
-        if (start_page_offset >= TARGET_PAGE_SIZE - 32) {
-            dc->base.is_jmp = DISAS_TOO_MANY;
-        }
+    /* An instruction of another page begins a block, see read_im16. */
+    if (dc->base.is_jmp == DISAS_NEXT &&
+        ((dc->pc ^ dc->base.pc_first) & TARGET_PAGE_MASK)) {
+        dc->base.is_jmp = DISAS_TOO_MANY;
     }
 }
 

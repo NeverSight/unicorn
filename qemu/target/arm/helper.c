@@ -7,7 +7,9 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-23: ID_AA64ISAR2_EL1 reads the
-   CPU's value. */
+   CPU's value.
+   Modified by NeverD contributors, 2026-12-27: subregions inside a page; TLBI
+   by address with tags; addresses while EL1 has no MMU. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -39,6 +41,8 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
                                ARMMMUFaultInfo *fi, ARMCacheAttrs *cacheattrs);
 
 static void switch_mode(CPUARMState *env, int mode);
+static uint32_t regime_el(CPUARMState *env, ARMMMUIdx mmu_idx);
+static int aa64_va_parameter_tbi(uint64_t tcr, ARMMMUIdx mmu_idx);
 
 static uint64_t raw_read(CPUARMState *env, const ARMCPRegInfo *ri)
 {
@@ -4131,6 +4135,22 @@ static void tlbi_aa64_alle3is_write(CPUARMState *env, const ARMCPRegInfo *ri,
     tlb_flush_by_mmuidx_all_cpus_synced(cs, ARMMMUIdxBit_SE3);
 }
 
+/*
+ * Invalidates a page of a stage 1 regime by the operand of a TLBI, whatever
+ * tag its entries were made with.
+ */
+static void tlbi_aa64_page(CPUARMState *env, uint64_t value, ARMMMUIdx mmu_idx,
+                           uint16_t idxmap)
+{
+    uint64_t pageaddr = sextract64(value << 12, 0, 56);
+    uint64_t tcr = env->cp15.tcr_el[regime_el(env, mmu_idx)].raw_tcr;
+    int tbi = aa64_va_parameter_tbi(tcr, mmu_idx) >>
+              extract64(pageaddr, 55, 1);
+
+    tlb_flush_page_bits_by_mmuidx(env_cpu(env), pageaddr, idxmap,
+                                  tbi & 1 ? 56 : 64);
+}
+
 static void tlbi_aa64_vae2_write(CPUARMState *env, const ARMCPRegInfo *ri,
                                  uint64_t value)
 {
@@ -4138,11 +4158,10 @@ static void tlbi_aa64_vae2_write(CPUARMState *env, const ARMCPRegInfo *ri,
      * Currently handles both VAE2 and VALE2, since we don't support
      * flush-last-level-only.
      */
-    CPUState *cs = env_cpu(env);
-    int mask = e2_tlbmask(env);
-    uint64_t pageaddr = sextract64(value << 12, 0, 56);
-
-    tlb_flush_page_by_mmuidx(cs, pageaddr, mask);
+    tlbi_aa64_page(env, value,
+                   env->cp15.hcr_el2 & HCR_E2H ? ARMMMUIdx_E20_2
+                                               : ARMMMUIdx_E2,
+                   e2_tlbmask(env));
 }
 
 static void tlbi_aa64_vae3_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -4152,21 +4171,7 @@ static void tlbi_aa64_vae3_write(CPUARMState *env, const ARMCPRegInfo *ri,
      * Currently handles both VAE3 and VALE3, since we don't support
      * flush-last-level-only.
      */
-    ARMCPU *cpu = env_archcpu(env);
-    CPUState *cs = CPU(cpu);
-    uint64_t pageaddr = sextract64(value << 12, 0, 56);
-
-    tlb_flush_page_by_mmuidx(cs, pageaddr, ARMMMUIdxBit_SE3);
-}
-
-static void tlbi_aa64_vae1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
-                                   uint64_t value)
-{
-    CPUState *cs = env_cpu(env);
-    int mask = vae1_tlbmask(env);
-    uint64_t pageaddr = sextract64(value << 12, 0, 56);
-
-    tlb_flush_page_by_mmuidx_all_cpus_synced(cs, pageaddr, mask);
+    tlbi_aa64_page(env, value, ARMMMUIdx_SE3, ARMMMUIdxBit_SE3);
 }
 
 static void tlbi_aa64_vae1_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -4177,35 +4182,12 @@ static void tlbi_aa64_vae1_write(CPUARMState *env, const ARMCPRegInfo *ri,
      * since we don't support flush-for-specific-ASID-only or
      * flush-last-level-only.
      */
-    CPUState *cs = env_cpu(env);
     int mask = vae1_tlbmask(env);
-    uint64_t pageaddr = sextract64(value << 12, 0, 56);
 
-    if (tlb_force_broadcast(env)) {
-        tlb_flush_page_by_mmuidx_all_cpus_synced(cs, pageaddr, mask);
-    } else {
-        tlb_flush_page_by_mmuidx(cs, pageaddr, mask);
-    }
-}
-
-static void tlbi_aa64_vae2is_write(CPUARMState *env, const ARMCPRegInfo *ri,
-                                   uint64_t value)
-{
-    CPUState *cs = env_cpu(env);
-    uint64_t pageaddr = sextract64(value << 12, 0, 56);
-
-    tlb_flush_page_by_mmuidx_all_cpus_synced(cs, pageaddr,
-                                             ARMMMUIdxBit_E2);
-}
-
-static void tlbi_aa64_vae3is_write(CPUARMState *env, const ARMCPRegInfo *ri,
-                                   uint64_t value)
-{
-    CPUState *cs = env_cpu(env);
-    uint64_t pageaddr = sextract64(value << 12, 0, 56);
-
-    tlb_flush_page_by_mmuidx_all_cpus_synced(cs, pageaddr,
-                                             ARMMMUIdxBit_SE3);
+    tlbi_aa64_page(env, value,
+                   mask & ARMMMUIdxBit_E20_2 ? ARMMMUIdx_E20_2
+                                             : ARMMMUIdx_E10_1,
+                   mask);
 }
 
 static void tlbi_aa64_ipas2e1_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -4439,7 +4421,7 @@ static const ARMCPRegInfo v8_cp_reginfo[] = {
     { .name = "TLBI_VAE1IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 1,
       .access = PL1_W, .accessfn = access_ttlb, .type = ARM_CP_NO_RAW,
-      .writefn = tlbi_aa64_vae1is_write },
+      .writefn = tlbi_aa64_vae1_write },
     { .name = "TLBI_ASIDE1IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 2,
       .access = PL1_W, .accessfn = access_ttlb, .type = ARM_CP_NO_RAW,
@@ -4447,15 +4429,15 @@ static const ARMCPRegInfo v8_cp_reginfo[] = {
     { .name = "TLBI_VAAE1IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 3,
       .access = PL1_W, .accessfn = access_ttlb, .type = ARM_CP_NO_RAW,
-      .writefn = tlbi_aa64_vae1is_write },
+      .writefn = tlbi_aa64_vae1_write },
     { .name = "TLBI_VALE1IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 5,
       .access = PL1_W, .accessfn = access_ttlb, .type = ARM_CP_NO_RAW,
-      .writefn = tlbi_aa64_vae1is_write },
+      .writefn = tlbi_aa64_vae1_write },
     { .name = "TLBI_VAALE1IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 7,
       .access = PL1_W, .accessfn = access_ttlb, .type = ARM_CP_NO_RAW,
-      .writefn = tlbi_aa64_vae1is_write },
+      .writefn = tlbi_aa64_vae1_write },
     { .name = "TLBI_VMALLE1", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 7, .opc2 = 0,
       .access = PL1_W, .accessfn = access_ttlb, .type = ARM_CP_NO_RAW,
@@ -5160,11 +5142,11 @@ static const ARMCPRegInfo el2_cp_reginfo[] = {
     { .name = "TLBI_VAE2IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 4, .crn = 8, .crm = 3, .opc2 = 1,
       .type = ARM_CP_NO_RAW, .access = PL2_W,
-      .writefn = tlbi_aa64_vae2is_write },
+      .writefn = tlbi_aa64_vae2_write },
     { .name = "TLBI_VALE2IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 4, .crn = 8, .crm = 3, .opc2 = 5,
       .access = PL2_W, .type = ARM_CP_NO_RAW,
-      .writefn = tlbi_aa64_vae2is_write },
+      .writefn = tlbi_aa64_vae2_write },
     /* Unlike the other EL2-related AT operations, these must
      * UNDEF from EL3 if EL2 is not implemented, which is why we
      * define them here rather than with the rest of the AT ops.
@@ -5363,11 +5345,11 @@ static const ARMCPRegInfo el3_cp_reginfo[] = {
     { .name = "TLBI_VAE3IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 6, .crn = 8, .crm = 3, .opc2 = 1,
       .access = PL3_W, .type = ARM_CP_NO_RAW,
-      .writefn = tlbi_aa64_vae3is_write },
+      .writefn = tlbi_aa64_vae3_write },
     { .name = "TLBI_VALE3IS", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 6, .crn = 8, .crm = 3, .opc2 = 5,
       .access = PL3_W, .type = ARM_CP_NO_RAW,
-      .writefn = tlbi_aa64_vae3is_write },
+      .writefn = tlbi_aa64_vae3_write },
     { .name = "TLBI_ALLE3", .state = ARM_CP_STATE_AA64,
       .opc0 = 1, .opc1 = 6, .crn = 8, .crm = 7, .opc2 = 0,
       .access = PL3_W, .type = ARM_CP_NO_RAW,
@@ -10407,6 +10389,11 @@ static bool get_phys_addr_pmsav7(CPUARMState *env, uint32_t address,
                 }
             }
             if (srdis) {
+                /* The page has other parts of the region, which the result
+                 * for this one is not for. */
+                if (rsize < TARGET_PAGE_BITS) {
+                    *page_size = 1;
+                }
                 continue;
             }
             if (rsize < TARGET_PAGE_BITS) {
@@ -11127,6 +11114,9 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
         /*
          * MMU disabled.  S1 addresses within aa64 translation regimes are
          * still checked for bounds -- see AArch64.TranslateAddressS1Off.
+         * Here that is so for EL3 alone: below it memory may be mapped at
+         * every address of 64 bits, and only a tag that TCR says to ignore
+         * is taken away.
          */
         if (mmu_idx != ARMMMUIdx_Stage2) {
             int r_el = regime_el(env, mmu_idx);
@@ -11142,20 +11132,27 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
                 tbi = (tbi >> extract64(address, 55, 1)) & 1;
                 addrtop = (tbi ? 55 : 63);
 
-                if (extract64(address, pamax, addrtop - pamax + 1) != 0) {
+                if (r_el != 3) {
+                    if (tbi) {
+                        address = regime_has_2_ranges(mmu_idx)
+                                      ? sextract64(address, 0, 56)
+                                      : extract64(address, 0, 56);
+                    }
+                } else if (extract64(address, pamax,
+                                     addrtop - pamax + 1) != 0) {
                     fi->type = ARMFault_AddressSize;
                     fi->level = 0;
                     fi->stage2 = false;
                     return 1;
+                } else {
+                    /*
+                     * When TBI is disabled, we've just validated that all of
+                     * the bits above PAMax are zero, so logically we only need
+                     * to clear the top byte for TBI.  But it's clearer to
+                     * follow the pseudocode set of addrdesc.paddress.
+                     */
+                    address = extract64(address, 0, 52);
                 }
-
-                /*
-                 * When TBI is disabled, we've just validated that all of the
-                 * bits above PAMax are zero, so logically we only need to
-                 * clear the top byte for TBI.  But it's clearer to follow
-                 * the pseudocode set of addrdesc.paddress.
-                 */
-                address = extract64(address, 0, 52);
             }
         }
         *phys_ptr = address;

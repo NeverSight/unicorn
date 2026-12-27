@@ -1266,6 +1266,7 @@ if(UNICORN_HAS_X86)
         test_x86_legacy_forms
         test_x86_fpu_control_load
         test_x86_near_branch_size
+        test_x86_page_end
         test_x86_unaligned_operands
         test_x86_canonical_addresses
         test_x86_noncanonical_branch
@@ -1341,7 +1342,7 @@ if(UNICORN_HAS_ARM)
     set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_arm)
     target_link_libraries(arm-softmmu PRIVATE unicorn-common)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm test_arm_cp_regs test_arm_alignment test_arm_vcmla test_arm_be32_data test_arm_m_exception_return test_arm_neon_align test_arm_neon_decode test_arm_t32)
-    list(APPEND UNICORN_TEST_FILE test_arm_it_stops)
+    list(APPEND UNICORN_TEST_FILE test_arm_it_stops test_arm_mpu)
 endif()
 if(UNICORN_HAS_AARCH64)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_ARM64)
@@ -1350,7 +1351,7 @@ if(UNICORN_HAS_AARCH64)
     target_link_libraries(aarch64-softmmu PRIVATE unicorn-common)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm64 test_arm64_pauth_load test_arm64_state_writes test_arm64_fp16_decode test_arm64_sys_hook_skip test_arm64_acquire_release_align test_arm64_sbo_fields test_arm64_fp16_simd test_arm64_cssc)
     list(APPEND UNICORN_TEST_FILE test_arm64_sve_division)
-    list(APPEND UNICORN_TEST_FILE test_arm64_dc_zva)
+    list(APPEND UNICORN_TEST_FILE test_arm64_dc_zva test_arm64_el1)
 endif()
 if(UNICORN_HAS_M68K)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_M68K)
@@ -1363,6 +1364,7 @@ if(UNICORN_HAS_M68K)
     list(APPEND UNICORN_TEST_FILE test_m68k_stack_pointers)
     list(APPEND UNICORN_TEST_FILE test_m68k_traps)
     list(APPEND UNICORN_TEST_FILE test_m68k_bcd)
+    list(APPEND UNICORN_TEST_FILE test_m68k_mmu)
 endif()
 if(UNICORN_HAS_MIPS)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_MIPS -DUNICORN_HAS_MIPSEL -DUNICORN_HAS_MIPS64 -DUNICORN_HAS_MIPS64EL)
@@ -1398,6 +1400,7 @@ if(UNICORN_HAS_RISCV)
     target_link_libraries(riscv64-softmmu PRIVATE unicorn-common)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_riscv test_riscv_csr test_riscv_exception_pc test_riscv_rvc_reserved test_riscv_zb test_riscv_fma_invalid test_riscv_rva23 test_riscv_fminmax)
     list(APPEND UNICORN_TEST_FILE test_riscv_zero_halfword test_riscv_page_tables)
+    list(APPEND UNICORN_TEST_FILE test_riscv_pmp)
 endif()
 if (UNICORN_HAS_S390X)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_S390X)
@@ -1435,6 +1438,7 @@ list(APPEND UNICORN_TEST_FILE
     test_address_spaces
     test_arm_run_end_wfi
     test_cache_request
+    test_code_page_end
     test_division_overflow
     test_callback_flags
     test_callback_registers
@@ -1446,6 +1450,7 @@ list(APPEND UNICORN_TEST_FILE
     test_late_page
     test_lookup_callbacks
     test_page_crossing
+    test_two_pages
     test_code_taken
     test_count_end
     test_hook_ranges
@@ -1455,6 +1460,7 @@ list(APPEND UNICORN_TEST_FILE
     test_run_end_blocks
     test_stop_threads
     test_syscall_resume
+    test_translation_registers
 )
 set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_ctl)
 

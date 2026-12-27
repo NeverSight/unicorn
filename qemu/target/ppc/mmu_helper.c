@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-27: what a write of a block register
+   drops from the TLB. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -1880,19 +1882,24 @@ static inline void dump_store_bat(CPUPPCState *env, char ID, int ul, int nr,
              nr, ul == 0 ? 'u' : 'l', value, env->nip);
 }
 
+/* Drops what the TLB has of the block that an upper register describes. */
+static void flush_BAT(CPUPPCState *env, target_ulong BATu)
+{
+#if !defined(FLUSH_ALL_TLBS)
+    do_invalidate_BAT(env, BATu, (BATu << 15) & 0x0FFE0000UL);
+#else
+    tlb_flush(env_cpu(env));
+#endif
+}
+
 void helper_store_ibatu(CPUPPCState *env, uint32_t nr, target_ulong value)
 {
     target_ulong mask;
-#if defined(FLUSH_ALL_TLBS)
-    PowerPCCPU *cpu = env_archcpu(env);
-#endif
 
     dump_store_bat(env, 'I', 0, nr, value);
     if (env->IBAT[0][nr] != value) {
-        mask = (value << 15) & 0x0FFE0000UL;
-#if !defined(FLUSH_ALL_TLBS)
-        do_invalidate_BAT(env, env->IBAT[0][nr], mask);
-#endif
+        /* The block that was there has a size of its own. */
+        flush_BAT(env, env->IBAT[0][nr]);
         /*
          * When storing valid upper BAT, mask BEPI and BRPN and
          * invalidate all TLBs covered by this BAT
@@ -1902,54 +1909,47 @@ void helper_store_ibatu(CPUPPCState *env, uint32_t nr, target_ulong value)
             (value & ~0x0001FFFFUL & ~mask);
         env->IBAT[1][nr] = (env->IBAT[1][nr] & 0x0000007B) |
             (env->IBAT[1][nr] & ~0x0001FFFF & ~mask);
-#if !defined(FLUSH_ALL_TLBS)
-        do_invalidate_BAT(env, env->IBAT[0][nr], mask);
-#else
-        tlb_flush(env_cpu(env));
-#endif
+        flush_BAT(env, env->IBAT[0][nr]);
     }
 }
 
 void helper_store_ibatl(CPUPPCState *env, uint32_t nr, target_ulong value)
 {
     dump_store_bat(env, 'I', 1, nr, value);
-    env->IBAT[1][nr] = value;
+    if (env->IBAT[1][nr] != value) {
+        env->IBAT[1][nr] = value;
+        flush_BAT(env, env->IBAT[0][nr]);
+    }
 }
 
 void helper_store_dbatu(CPUPPCState *env, uint32_t nr, target_ulong value)
 {
     target_ulong mask;
-#if defined(FLUSH_ALL_TLBS)
-    PowerPCCPU *cpu = env_archcpu(env);
-#endif
 
     dump_store_bat(env, 'D', 0, nr, value);
     if (env->DBAT[0][nr] != value) {
+        /* The block that was there has a size of its own. */
+        flush_BAT(env, env->DBAT[0][nr]);
         /*
          * When storing valid upper BAT, mask BEPI and BRPN and
          * invalidate all TLBs covered by this BAT
          */
         mask = (value << 15) & 0x0FFE0000UL;
-#if !defined(FLUSH_ALL_TLBS)
-        do_invalidate_BAT(env, env->DBAT[0][nr], mask);
-#endif
-        mask = (value << 15) & 0x0FFE0000UL;
         env->DBAT[0][nr] = (value & 0x00001FFFUL) |
             (value & ~0x0001FFFFUL & ~mask);
         env->DBAT[1][nr] = (env->DBAT[1][nr] & 0x0000007B) |
             (env->DBAT[1][nr] & ~0x0001FFFF & ~mask);
-#if !defined(FLUSH_ALL_TLBS)
-        do_invalidate_BAT(env, env->DBAT[0][nr], mask);
-#else
-        tlb_flush(env_cpu(env));
-#endif
+        flush_BAT(env, env->DBAT[0][nr]);
     }
 }
 
 void helper_store_dbatl(CPUPPCState *env, uint32_t nr, target_ulong value)
 {
     dump_store_bat(env, 'D', 1, nr, value);
-    env->DBAT[1][nr] = value;
+    if (env->DBAT[1][nr] != value) {
+        env->DBAT[1][nr] = value;
+        flush_BAT(env, env->DBAT[0][nr]);
+    }
 }
 
 void helper_store_601_batu(CPUPPCState *env, uint32_t nr, target_ulong value)

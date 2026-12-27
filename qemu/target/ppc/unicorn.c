@@ -3,7 +3,9 @@
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-23: XER through its split
    flags; AltiVec and VSX registers; contexts without the SPR callbacks; no
-   FPSCR writes to a context. */
+   FPSCR writes to a context.
+   Modified by NeverD contributors, 2026-12-27: a context brings registers
+   only; the timers of an engine end with it. */
 
 #include "qemu/osdep.h"
 #include "hw/ppc/ppc.h"
@@ -13,6 +15,7 @@
 #include "uc_priv.h"
 #include "unicorn.h"
 #include "helper_regs.h"
+#include "mmu-hash64.h"
 #include "exec/helper-proto.h"
 #include "cpu.h"
 
@@ -134,6 +137,12 @@ static void ppc_release(void *ctx)
             g_free(env->tlb.tlbm);
             break;
         }
+    }
+
+    if (env->tb_env) {
+        timer_free(env->tb_env->decr_timer);
+        timer_free(env->tb_env->hdecr_timer);
+        g_free(env->tb_env);
     }
 
     ppc_cpu_instance_finalize(tcg_ctx->uc->cpu);
@@ -346,17 +355,78 @@ static uc_err ppc_context_save(struct uc_struct *uc, uc_context *context)
     return UC_ERR_OK;
 }
 
+/* Whether the entries of the TLB of one state hold for the other. */
+static bool same_translation(const CPUPPCState *a, const CPUPPCState *b)
+{
+    static const uint16_t sprs[] = {
+        SPR_SDR1,       SPR_LPCR,       SPR_PTCR,       SPR_LPIDR,
+        SPR_BOOKE_PID,  SPR_BOOKE_PID1, SPR_BOOKE_PID2, SPR_BOOKE_EPLC,
+        SPR_BOOKE_EPSC, SPR_40x_PID,    SPR_40x_ZPR,    SPR_MMUCSR0,
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(sprs); i++) {
+        if (a->spr[sprs[i]] != b->spr[sprs[i]]) {
+            return false;
+        }
+    }
+#if defined(TARGET_PPC64)
+    if (!UC_SAME_FIELD(a, b, slb)) {
+        return false;
+    }
+#endif
+    return UC_SAME_FIELD(a, b, sr) && UC_SAME_FIELD(a, b, DBAT) &&
+           UC_SAME_FIELD(a, b, IBAT) && UC_SAME_FIELD(a, b, pb);
+}
+
+/* Another model has other registers behind the numbers of the special ones,
+ * and an MMU of another size. */
+static bool same_model(const CPUPPCState *a, const CPUPPCState *b)
+{
+    return a->spr[SPR_PVR] == b->spr[SPR_PVR] && a->mmu_model == b->mmu_model &&
+           a->nb_tlb == b->nb_tlb && a->insns_flags == b->insns_flags &&
+           a->insns_flags2 == b->insns_flags2;
+}
+
 static uc_err ppc_context_restore(struct uc_struct *uc, uc_context *context)
 {
-    char *env = uc->cpu->env_ptr;
+    CPUPPCState *env = uc->cpu->env_ptr;
+    const CPUPPCState *saved = (const CPUPPCState *)context->data;
+    /* What ends with an engine stays with it: the entries that a program has
+     * put into the TLB, and the devices. */
+    const ppc_tlb_t tlb = env->tlb;
+    const int last_way = env->last_way;
+    ppc_tb_t *const tb_env = env->tb_env;
+    ppc_dcr_t *const dcr_env = env->dcr_env;
+    void **const irq_inputs = env->irq_inputs;
+    void *const load_info = env->load_info;
+    bool flush;
 
-    if (context->arch != uc->arch ||
-        context->context_size != uc->cpu_context_size) {
+    if (!same_model(env, saved)) {
         return UC_ERR_ARG;
     }
+    flush = env->tlb_need_flush || !same_translation(env, saved);
     memcpy(env, context->data, PPC_CONTEXT_SKIP);
-    memcpy(env + PPC_CONTEXT_RESUME, context->data + PPC_CONTEXT_RESUME,
+    memcpy((char *)env + PPC_CONTEXT_RESUME, context->data + PPC_CONTEXT_RESUME,
            context->context_size - PPC_CONTEXT_RESUME);
+    env->tlb = tlb;
+    env->last_way = last_way;
+    env->tb_env = tb_env;
+    env->dcr_env = dcr_env;
+    env->irq_inputs = irq_inputs;
+    env->load_info = load_info;
+    if (!flush) {
+        return UC_ERR_OK;
+    }
+#if defined(TARGET_PPC64)
+    /* An entry of the SLB refers to the page sizes of its engine. */
+    for (size_t i = 0; i < ARRAY_SIZE(env->slb); i++) {
+        if (env->slb[i].sps) {
+            ppc_store_slb(env_archcpu(env), i, env->slb[i].esid,
+                          env->slb[i].vsid);
+        }
+    }
+#endif
+    tlb_flush(uc->cpu);
     return UC_ERR_OK;
 }
 

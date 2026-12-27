@@ -17,7 +17,9 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-25: LMW, LSWI, LSWX and LSCBX are
- * completed once they have loaded a register. */
+ * completed once they have loaded a register.
+ * Modified by NeverD contributors, 2026-12-27: two pages without a pointer are
+ * not contiguous. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -82,7 +84,7 @@ static void *probe_contiguous(CPUPPCState *env, target_ulong addr, uint32_t nb,
     host2 = probe_access(env, addr, nb_pg2, access_type, mmu_idx, raddr);
 
     /* If the two host pages are contiguous, optimize.  */
-    if (host2 == host1 + nb_pg1) {
+    if (host1 && host2 == host1 + nb_pg1) {
         return host1;
     }
     return NULL;

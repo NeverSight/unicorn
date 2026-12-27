@@ -1,6 +1,7 @@
 /*
  * Generic intermediate code generation.
- * Modified by NeverD contributors, 2026-12-27: how far the code is read.
+ * Modified by NeverD contributors, 2026-12-27: how far the code is read;
+ * instructions that a block leaves to the next one.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -65,6 +66,7 @@ typedef enum DisasJumpType {
  * @singlestep_enabled: "Hardware" single stepping enabled.
  * @code_end: End of the code that the last instruction depends on, if that
  *            is behind @pc_next.
+ * @insn_ops: The last operation in front of the current instruction.
  *
  * Architecture-agnostic disassembly context.
  */
@@ -77,6 +79,7 @@ typedef struct DisasContextBase {
     int max_insns;
     bool singlestep_enabled;
     target_ulong code_end;
+    TCGOp *insn_ops;
 } DisasContextBase;
 
 /**
@@ -146,6 +149,23 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
                      CPUState *cpu, TranslationBlock *tb, int max_insns);
 
 void translator_loop_temp_check(DisasContextBase *db);
+
+/* Takes back all operations of the current instruction. The block ends in
+ * front of it. A target calls this for an instruction, not the first one, that
+ * turns out to go on in another page: to fetch the rest can fault, which is a
+ * fault of this instruction once those in front of it have run. */
+static inline void translator_leave_insn(TCGContext *tcg_ctx,
+                                         DisasContextBase *db)
+{
+    TCGOp *op;
+
+    tcg_debug_assert(db->num_insns > 1);
+    while ((op = tcg_last_op(tcg_ctx)) != db->insn_ops) {
+        tcg_op_remove(tcg_ctx, op);
+    }
+    db->num_insns--;
+    db->is_jmp = DISAS_TOO_MANY;
+}
 
 /*
  * Translator Load Functions

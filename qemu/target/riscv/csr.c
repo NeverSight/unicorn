@@ -16,7 +16,9 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-22: counter-enable checks. */
+/* Modified by NeverD contributors, 2026-12-22: counter-enable checks.
+   Modified by NeverD contributors, 2026-12-27: the PMP registers of RV64; what
+   a write of mstatus drops from the TLB. */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -507,6 +509,11 @@ static int hmode(CPURISCVState *env, int csrno)
 
 static int pmp(CPURISCVState *env, int csrno)
 {
+#ifdef TARGET_RISCV64
+    if (csrno == CSR_PMPCFG1 || csrno == CSR_PMPCFG3) {
+        return -1;
+    }
+#endif
     return -!riscv_feature(env, RISCV_FEATURE_PMP);
 }
 
@@ -704,12 +711,18 @@ static int write_mstatus(CPURISCVState *env, int csrno, target_ulong val)
 {
     target_ulong mstatus = env->mstatus;
     target_ulong mask = 0;
+    /* The fields that the entries of the TLB depend on. MPRV and MPP choose
+     * among the entries of the privileges (riscv_cpu_mmu_index), but for
+     * accesses to the memory of a guest, which are made with those of M. */
+    target_ulong flush = MSTATUS_MXR | MSTATUS_SUM;
     int dirty;
 
+    if (riscv_has_ext(env, RVH)) {
+        flush |= MSTATUS_MPRV | MSTATUS_MPP;
+    }
     /* flush tlb on mstatus fields that affect VM */
     if (env->priv_ver <= PRIV_VERSION_1_09_1) {
-        if ((val ^ mstatus) & (MSTATUS_MXR | MSTATUS_MPP |
-                MSTATUS_MPRV | MSTATUS_SUM | MSTATUS_VM)) {
+        if ((val ^ mstatus) & (flush | MSTATUS_VM)) {
             tlb_flush(env_cpu(env));
         }
         mask = MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_MIE | MSTATUS_MPIE |
@@ -719,8 +732,10 @@ static int write_mstatus(CPURISCVState *env, int csrno, target_ulong val)
                 MSTATUS_VM : 0);
     }
     if (env->priv_ver >= PRIV_VERSION_1_10_0) {
-        if ((val ^ mstatus) & (MSTATUS_MXR | MSTATUS_MPP | MSTATUS_MPV |
-                MSTATUS_MPRV | MSTATUS_SUM)) {
+#if defined(TARGET_RISCV64)
+        flush |= MSTATUS_MPV;
+#endif
+        if ((val ^ mstatus) & flush) {
             tlb_flush(env_cpu(env));
         }
         mask = MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_MIE | MSTATUS_MPIE |

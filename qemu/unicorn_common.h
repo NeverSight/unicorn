@@ -3,11 +3,13 @@
 /* Modified by NeverD contributors, 2026-12-25: what a run in a callback gives
  * back. */
 /* Modified by NeverD contributors, 2026-12-27: the address of a fetch; pages
- * that no store has reached; whole physical addresses. */
+ * that no store has reached; whole physical addresses; the registers that a
+ * translation depends on. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 #ifndef UNICORN_COMMON_H
 #define UNICORN_COMMON_H
 
+#include "exec/exec-all.h"
 #include "tcg/tcg.h"
 #include "qemu-common.h"
 #include "exec/memory.h"
@@ -124,6 +126,42 @@ static bool cpu_virtual_to_physical(struct uc_struct *uc, vaddr addr, uint32_t p
 
 void tb_cleanup(struct uc_struct *uc);
 void free_code_gen_buffer(struct uc_struct *uc);
+
+/* Which registers the entries of a TLB were made with is the target's to say.
+ * uc_context_restore() keeps the entries where those that go in have the same
+ * values; the register API drops them where it changes one of them. Programs
+ * have their own instructions for that. SAME(field) compares one of them. */
+#define UC_SAME_FIELD(a, b, field)                                             \
+    uc_same_bytes(&(a)->field, &(b)->field, sizeof((a)->field))
+
+/* Most of them are a few words long, which takes less time than a call. */
+static inline QEMU_ALWAYS_INLINE bool uc_same_bytes(const void *a,
+                                                    const void *b, size_t size)
+{
+    uint64_t other = 0;
+    size_t i;
+
+    if (size > 64 || size % 4) {
+        return !memcmp(a, b, size);
+    }
+    for (i = 0; i + 8 <= size; i += 8) {
+        other |= ldq_he_p((const char *)a + i) ^ ldq_he_p((const char *)b + i);
+    }
+    if (i < size) {
+        other |= (uint32_t)ldl_he_p((const char *)a + i) ^
+                 (uint32_t)ldl_he_p((const char *)b + i);
+    }
+    return !other;
+}
+
+#define UC_WRITE_TRANSLATION_REG(env, mode, field, value)                      \
+    do {                                                                       \
+        const bool changed_ = (field) != (value);                              \
+        (field) = (value);                                                     \
+        if (changed_ && !((mode) & UC_MODE_CONTEXT_REGS)) {                    \
+            tlb_flush(env_cpu(env));                                           \
+        }                                                                      \
+    } while (0)
 
 /** Freeing common resources */
 static void release_common(void *t)

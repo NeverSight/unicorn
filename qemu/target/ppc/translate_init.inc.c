@@ -20,6 +20,8 @@
 /* Modified by NeverD contributors, 2026-12-22: e200 special registers. */
 /* Modified by NeverD contributors, 2026-12-23: the 7450 family lacks fsqrt,
    fsqrts and tlbia; POWER7 and later have the ISA 2.06 BCD assists. */
+/* Modified by NeverD contributors, 2026-12-27: PID and ZPR of the 40x drop
+   what the TLB has. */
 
 #include "sysemu/cpus.h"
 #include "sysemu/tcg.h"
@@ -1727,6 +1729,7 @@ static void spr_write_booke206_mmucsr0(DisasContext *ctx, int sprn, int gprn)
     gen_helper_booke206_tlbflush(tcg_ctx, tcg_ctx->cpu_env, cpu_gpr[gprn]);
 }
 
+/* Also for the zones of a 40x: what a page permits changes with the register. */
 static void spr_write_booke_pid(DisasContext *ctx, int sprn, int gprn)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
@@ -2254,7 +2257,7 @@ static void gen_spr_405(CPUPPCState *env)
     /* MMU */
     spr_register(env, SPR_40x_PID, "PID",
                  SPR_NOACCESS, SPR_NOACCESS,
-                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_booke_pid,
                  0x00000000);
     spr_register(env, SPR_4xx_CCR0, "CCR0",
                  SPR_NOACCESS, SPR_NOACCESS,
@@ -2323,7 +2326,7 @@ static void gen_spr_405(CPUPPCState *env)
                  0x00000000);
     spr_register(env, SPR_40x_ZPR, "ZPR",
                  SPR_NOACCESS, SPR_NOACCESS,
-                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_booke_pid,
                  0x00000000);
     /* XXX : not implemented */
     spr_register(env, SPR_405_SU0R, "SU0R",
@@ -2430,11 +2433,11 @@ static void gen_spr_401x2(CPUPPCState *env)
     gen_spr_401(env);
     spr_register(env, SPR_40x_PID, "PID",
                  SPR_NOACCESS, SPR_NOACCESS,
-                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_booke_pid,
                  0x00000000);
     spr_register(env, SPR_40x_ZPR, "ZPR",
                  SPR_NOACCESS, SPR_NOACCESS,
-                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_booke_pid,
                  0x00000000);
 }
 
@@ -2500,11 +2503,11 @@ static void gen_spr_403_mmu(CPUPPCState *env)
     /* MMU */
     spr_register(env, SPR_40x_PID, "PID",
                  SPR_NOACCESS, SPR_NOACCESS,
-                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_booke_pid,
                  0x00000000);
     spr_register(env, SPR_40x_ZPR, "ZPR",
                  SPR_NOACCESS, SPR_NOACCESS,
-                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_booke_pid,
                  0x00000000);
 }
 

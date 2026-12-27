@@ -1294,6 +1294,9 @@
 #define tb_flush tb_flush_arm
 #define tb_phys_invalidate tb_phys_invalidate_arm
 #define tb_gen_code tb_gen_code_arm
+#define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_arm
+#define uc_code_in_parts uc_code_in_parts_arm
+#define uc_code_goes_on uc_code_goes_on_arm
 #define tb_exec_lock tb_exec_lock_arm
 #define tb_exec_unlock tb_exec_unlock_arm
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_arm

@@ -9,6 +9,8 @@
  * block; what translated code asks, and the state a block begins with.
  * Modified by NeverD contributors, 2026-12-26: the exit flag that another
  * thread raises.
+ * Modified by NeverD contributors, 2026-12-27: code in pages with several
+ * protections; a flush of a page whatever its tag.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -253,6 +255,15 @@ void tlb_flush_all_cpus_synced(CPUState *src_cpu);
  */
 void tlb_flush_page_by_mmuidx(CPUState *cpu, target_ulong addr,
                               uint16_t idxmap);
+/**
+ * tlb_flush_page_bits_by_mmuidx:
+ * @bits: number of low bits of an address that tell pages apart
+ *
+ * Like tlb_flush_page_by_mmuidx, for a page that programs access with
+ * different tags in the bits above.
+ */
+void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, target_ulong addr,
+                                   uint16_t idxmap, unsigned bits);
 /**
  * tlb_flush_page_by_mmuidx_all_cpus:
  * @cpu: Originating CPU of the flush
@@ -633,6 +644,11 @@ tb_page_addr_t get_page_addr_code(CPUArchState *env, target_ulong addr);
  */
 tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
                                         void **hostp);
+
+#ifdef TARGET_PROTECTS_SUBPAGES
+bool uc_code_in_parts(CPUArchState *env, target_ulong pc);
+bool uc_code_goes_on(CPUArchState *env, target_ulong pc);
+#endif
 
 void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length);
 

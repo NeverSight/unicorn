@@ -6,7 +6,8 @@
 /* Modified by NeverD contributors, 2026-12-24: a PC set through the API has no
    branch pending.
    Modified by NeverD contributors, 2026-12-25: unless the CPU is there.
-   Modified by NeverD contributors, 2026-12-27: the query of the mode. */
+   Modified by NeverD contributors, 2026-12-27: the query of the mode; what
+   the TLB has of another address space goes when a context is restored. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -20,6 +21,9 @@ typedef uint64_t mipsreg_t;
 #else
 typedef uint32_t mipsreg_t;
 #endif
+
+/* What says which 64-bit segments there are */
+#define STATUS_SEGMENTS (1 << CP0St_KX | 1 << CP0St_SX | 1 << CP0St_UX)
 
 MIPSCPU *cpu_mips_init(struct uc_struct *uc);
 
@@ -366,6 +370,10 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             // https://s3-eu-west-1.amazonaws.com/downloads-mips/documents/MD00090-2B-MIPS32PRA-AFP-06.02.pdf
             // https://s3-eu-west-1.amazonaws.com/downloads-mips/documents/MD00582-2B-microMIPS32-AFP-05.04.pdf
             CHECK_REG_TYPE(mipsreg_t);
+            if (!(mode & UC_MODE_CONTEXT_REGS) &&
+                ((env->CP0_Status ^ *(mipsreg_t *)value) & STATUS_SEGMENTS)) {
+                tlb_flush(env_cpu(env));
+            }
             env->CP0_Status = *(mipsreg_t *)value;
             compute_hflags(env);
             break;
@@ -459,6 +467,29 @@ static int mips_cpus_init(struct uc_struct *uc, const char *cpu_model)
     return 0;
 }
 
+static uc_err context_restore(struct uc_struct *uc, uc_context *context)
+{
+    CPUMIPSState *env = uc->cpu->env_ptr;
+    const CPUMIPSState *saved = (const CPUMIPSState *)context->data;
+    bool same;
+
+    same = !((env->CP0_EntryHi ^ saved->CP0_EntryHi) &
+             env->CP0_EntryHi_ASID_mask) &&
+           !((env->CP0_Status ^ saved->CP0_Status) & STATUS_SEGMENTS) &&
+           UC_SAME_FIELD(env, saved, CP0_MemoryMapID) &&
+           UC_SAME_FIELD(env, saved, CP0_Config5) &&
+           UC_SAME_FIELD(env, saved, CP0_SegCtl0) &&
+           UC_SAME_FIELD(env, saved, CP0_SegCtl1) &&
+           UC_SAME_FIELD(env, saved, CP0_SegCtl2) &&
+           UC_SAME_FIELD(env, saved, SEGMask) &&
+           UC_SAME_FIELD(env, saved, PAMask);
+    memcpy(env, saved, context->context_size);
+    if (!same) {
+        tlb_flush(uc->cpu);
+    }
+    return UC_ERR_OK;
+}
+
 DEFAULT_VISIBILITY
 void uc_init(struct uc_struct *uc)
 {
@@ -471,5 +502,6 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = mips_get_pc;
     uc->cpus_init = mips_cpus_init;
     uc->cpu_context_size = offsetof(CPUMIPSState, end_reset_fields);
+    uc->context_restore = context_restore;
     uc_common_init(uc);
 }

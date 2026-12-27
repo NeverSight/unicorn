@@ -8,6 +8,8 @@
 # tb_check_code and ram_page_or_null.
 # Modified by NeverD contributors, 2026-12-26: helper_check_count;
 # helper_rdpgpr and helper_wrpgpr; helper_rte and m68k_active_stack.
+# Modified by NeverD contributors, 2026-12-27: the RISC-V PMP functions;
+# uc_code_in_parts, uc_code_goes_on and tlb_flush_page_bits_by_mmuidx.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -1303,6 +1305,9 @@ tb_cleanup \
 tb_flush \
 tb_phys_invalidate \
 tb_gen_code \
+tlb_flush_page_bits_by_mmuidx \
+uc_code_in_parts \
+uc_code_goes_on \
 tb_exec_lock \
 tb_exec_unlock \
 tb_invalidate_phys_page_range \
@@ -4454,7 +4459,8 @@ helper_sret \
 helper_mret \
 helper_wfi \
 helper_tlb_flush \
-pmp_hart_has_privs \
+pmp_access_prot \
+pmp_splits_page \
 pmpcfg_csr_write \
 pmpcfg_csr_read \
 pmpaddr_csr_write \

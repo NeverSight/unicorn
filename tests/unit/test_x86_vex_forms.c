@@ -1,4 +1,4 @@
-/* Original VEX-form regression, NeverD contributors, 2026-12-21.
+/* Original VEX-form regression, NeverD contributors, 2026-12-21, 2026-12-27.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
@@ -45,6 +45,34 @@ static void run_cases(uint64_t Limit) {
 
 static void GenericEntry(void) { run_cases(Timeout); }
 static void ResidentEntry(void) { run_cases(0); }
+
+/* VZEROUPPER and VZEROALL have no ModRM byte. They run as the last bytes of
+ * the memory that there is. */
+static void EndOfMemory(void) {
+  static const struct {
+    uint8_t Size, Low;
+    uint8_t Bytes[4];
+  } Clears[] = {{3, 7, {0xc5, 0xf8, 0x77}},
+                {3, 0, {0xc5, 0xfc, 0x77}},
+                {4, 7, {0xc4, 0xe1, 0x78, 0x77}}};
+  for (size_t I = 0; I < sizeof(Clears) / sizeof(Clears[0]); ++I) {
+    for (int Entry = 0; Entry < 2; ++Entry) {
+      const uint64_t End = Code + PageBytes;
+      uint64_t YMM[4] = {7, 7, 7, 7};
+      uc_engine *UC = NULL;
+      OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
+      OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
+      OK(uc_mem_write(UC, End - Clears[I].Size, Clears[I].Bytes,
+                      Clears[I].Size));
+      OK(uc_reg_write(UC, UC_X86_REG_YMM0, YMM));
+      OK(uc_emu_start(UC, End - Clears[I].Size, End, Entry ? Timeout : 0, 0));
+      OK(uc_reg_read(UC, UC_X86_REG_YMM0, YMM));
+      TEST_CHECK(YMM[0] == Clears[I].Low && YMM[1] == Clears[I].Low &&
+                 !YMM[2] && !YMM[3]);
+      OK(uc_close(UC));
+    }
+  }
+}
 
 TEST_LIST = {
 #define UC_X86_VEX_TEST(Name) {#Name, Name},
