@@ -1295,6 +1295,7 @@
 #define tb_phys_invalidate tb_phys_invalidate_mips
 #define tb_gen_code tb_gen_code_mips
 #define tb_unlink_pages tb_unlink_pages_mips
+#define address_space_translate_store address_space_translate_store_mips
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_mips
 #define uc_code_in_parts uc_code_in_parts_mips
 #define uc_code_goes_on uc_code_goes_on_mips

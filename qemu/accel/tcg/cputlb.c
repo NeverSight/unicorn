@@ -23,7 +23,7 @@
  *  translation; pages whose parts have protections of their own; a flush of a
  *  page whatever the tag of its address; accesses that two pages of plain RAM
  *  share; tables that grow between flushes; the rest of an access whose device
- *  has gone.
+ *  has gone; C helpers do not write to the pages of a snapshot.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1229,7 +1229,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
                 write_address |= TLB_FORCE_SLOW;
             } else if (((section->mr->perms & UC_PROT_EXEC) ||
                         section->mr->ram_block->host_aliases ||
-                        section->mr->priority < cpu->uc->snapshot_level) &&
+                        uc_snapshot_holds(cpu->uc, section->mr)) &&
                        cpu_physical_memory_is_clean(iotlb)) {
                 write_address |= TLB_NOTDIRTY;
             }
@@ -1940,7 +1940,7 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
 
     /* Only this translation was checked. Other MMU modes can map this
      * virtual address to unrelated RAM. Preserve independent slow tags. */
-    if (mr && mr->priority >= cpu->uc->snapshot_level) {
+    if (mr && !uc_snapshot_holds(cpu->uc, mr)) {
         tlbe->addr_write &= ~TLB_NOTDIRTY;
     }
 }
@@ -2032,6 +2032,12 @@ void *probe_access(CPUArchState *env, target_ulong addr, int size,
 
         /* Handle clean RAM pages.  */
         if (tlb_addr & TLB_NOTDIRTY) {
+            /* Unicorn: the first store to a page that a snapshot holds makes
+             * a copy of it, which the store helpers see to. */
+            if (uc_snapshot_holds(
+                    env->uc, env->uc->memory_mapping(env->uc, entry->paddr))) {
+                return NULL;
+            }
             notdirty_write(env_cpu(env), addr, size, iotlbentry, retaddr, entry);
         }
     }
@@ -2203,6 +2209,15 @@ atomic_mmu_lookup(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
         goto stop_the_world;
     }
 
+    if (unlikely(tlb_addr & TLB_NOTDIRTY) &&
+        uc_snapshot_holds(env->uc,
+                          env->uc->memory_mapping(env->uc, tlbe->paddr))) {
+        access_preflight(env, addr, 1 << s_bits, 0, mmu_idx, retaddr,
+                         MMU_DATA_STORE, true);
+        index = tlb_index(env, mmu_idx, addr);
+        tlbe = tlb_entry(env, mmu_idx, addr);
+        tlb_addr = tlb_addr_write(tlbe);
+    }
     hostaddr = (void *)((uintptr_t)addr + tlbe->addend);
 
     if (unlikely(tlb_addr & TLB_NOTDIRTY)) {
@@ -3617,8 +3632,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
         }
     }
 
-    if (prepare_write && uc->snapshot_level && mr->ram &&
-        mr->priority < uc->snapshot_level) {
+    if (prepare_write && uc_snapshot_holds(uc, mr)) {
         mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
         if (!mr) {
             access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);
@@ -3879,7 +3893,7 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
         }
     }
 
-    if (uc->snapshot_level && mr->ram && mr->priority < uc->snapshot_level) {
+    if (uc_snapshot_holds(uc, mr)) {
         mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
         if (!mr) {
             access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);

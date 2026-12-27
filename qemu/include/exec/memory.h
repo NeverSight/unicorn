@@ -4,7 +4,8 @@
  * Copyright 2011 Red Hat, Inc. and/or its affiliates
  * Modified by NeverD contributors, 2026-12-19: guest RAM permissions.
  * Modified by NeverD contributors, 2026-12-27: address_space_read_continue, in
- * place of flatview_read_continue, follows the map of memory.
+ * place of flatview_read_continue, follows the map of memory; stores leave the
+ * pages of a snapshot alone.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -1071,11 +1072,23 @@ MemoryRegion *flatview_translate(struct uc_struct *uc, FlatView *fv,
                                  hwaddr *len, bool is_write,
                                  MemTxAttrs attrs);
 
+/* address_space_translate_store: translate for a store that will be made
+ *
+ * Unicorn: a page that a snapshot holds is never written to. It gets a copy,
+ * which takes its place in the map, and the store goes there.
+ */
+MemoryRegion *address_space_translate_store(AddressSpace *as, hwaddr addr,
+                                            hwaddr *xlat, hwaddr *len,
+                                            MemTxAttrs attrs);
+
 static inline MemoryRegion *address_space_translate(AddressSpace *as,
                                                     hwaddr addr, hwaddr *xlat,
                                                     hwaddr *len, bool is_write,
                                                     MemTxAttrs attrs)
 {
+    if (is_write) {
+        return address_space_translate_store(as, addr, xlat, len, attrs);
+    }
     return flatview_translate(as->uc, address_space_to_flatview(as),
                               addr, xlat, len, is_write, attrs);
 }

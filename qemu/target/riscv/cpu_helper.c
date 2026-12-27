@@ -20,7 +20,8 @@
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-27: MPRV; the faults of the page
-   walk; the limits of physical memory protection. */
+   walk; the limits of physical memory protection; the A and D bits of a page
+   that a snapshot holds. */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -551,8 +552,8 @@ restart:
                  */
                 MemoryRegion *mr;
                 hwaddr l = sizeof(target_ulong), addr1;
-                mr = address_space_translate(cs->as, pte_addr,
-                    &addr1, &l, false, MEMTXATTRS_UNSPECIFIED);
+                mr = address_space_translate(cs->as, pte_addr, &addr1, &l, true,
+                                             MEMTXATTRS_UNSPECIFIED);
                 if (memory_region_is_ram(mr)) {
                     target_ulong *pte_pa =
                         qemu_map_ram_ptr(mr->uc, mr->ram_block, addr1);

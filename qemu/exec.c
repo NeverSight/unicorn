@@ -11,7 +11,8 @@
  *  Modified by NeverD contributors, 2026-12-25: the pairs of blocks that
  *  share host storage are counted; ram_page_or_null.
  *  Modified by NeverD contributors, 2026-12-27: a device that the host reads
- *  or writes may change the map of memory.
+ *  or writes may change the map of memory; no store goes to a page that a
+ *  snapshot holds.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -510,6 +511,33 @@ MemoryRegion *flatview_translate(struct uc_struct *uc, FlatView *fv, hwaddr addr
     mr = section.mr;
 
     return mr;
+}
+
+MemoryRegion *address_space_translate_store(AddressSpace *as, hwaddr addr,
+                                            hwaddr *xlat, hwaddr *plen,
+                                            MemTxAttrs attrs)
+{
+    struct uc_struct *uc = as->uc;
+    const hwaddr len = *plen;
+    MemoryRegion *mr = flatview_translate(uc, address_space_to_flatview(as),
+                                          addr, xlat, plen, true, attrs);
+
+    if (likely(!uc_snapshot_holds(uc, mr))) {
+        return mr;
+    }
+    if (!memory_cow(uc, mr, addr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE)) {
+        /* The store is not made. A run ends here. */
+        uc->invalid_addr = addr;
+        uc->invalid_error = UC_ERR_NOMEM;
+        if (uc->nested_level > 0 && !uc->cpu->stopped) {
+            cpu_exit(uc->cpu);
+            cpu_loop_exit(uc->cpu);
+        }
+        return &uc->io_mem_unassigned;
+    }
+    *plen = len;
+    return flatview_translate(uc, address_space_to_flatview(as), addr, xlat,
+                              plen, true, attrs);
 }
 
 /* Kept out of find_memory_mapping, which then needs no frame: the two
