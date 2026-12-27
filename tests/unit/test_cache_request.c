@@ -105,7 +105,7 @@ static void check_used(uc_engine *uc, const struct run_target *t,
 {
     uint64_t added;
 
-    memset(memory + last_block(t) - Code, 0, Count * t->size);
+    memset(memory + (last_block(t) - Code), 0, Count * t->size);
     run_target_write(uc, t->reg, 0);
     (void)uc_emu_start(uc, last_block(t) | t->isa_bit, 0, 0, 0);
     added = run_target_read(uc, t->reg);
