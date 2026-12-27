@@ -15,9 +15,11 @@ struct program {
     int regs[3]; /* the pointer to Data, a value, and one that is loaded */
     unsigned size;
     const char *code;
+    unsigned stores; /* how many, for test_values_of_narrow_stores */
 };
 
 #define CODE(bytes) sizeof(bytes) - 1, bytes
+#define STORES(count, bytes) CODE(bytes), count
 #define X86_64 UC_ARCH_X86, UC_MODE_64, 0, UC_X86_REG_RIP
 #define MIPS32 UC_ARCH_MIPS, UC_MODE_MIPS32, 0, UC_MIPS_REG_PC
 #define BE(arch, mode, pc) arch, (mode) | UC_MODE_BIG_ENDIAN, 0, pc
@@ -521,9 +523,166 @@ static void test_stop_in_device_callback(void)
     }
 }
 
+/* A byte, a halfword, a word and, from a 64-bit register, a doubleword: the
+ * low parts of a register whose other bits are set. */
+static const struct program stores[] = {
+    {"x86-64",
+     X86_64,
+     {UC_X86_REG_RDI, UC_X86_REG_RAX, UC_X86_REG_RBX},
+     STORES(4, "\x88\x07\x66\x89\x47\x08\x89\x47\x10\x48\x89\x47\x18")},
+    {"x86-32",
+     UC_ARCH_X86,
+     UC_MODE_32,
+     0,
+     UC_X86_REG_EIP,
+     {UC_X86_REG_EDI, UC_X86_REG_EAX, UC_X86_REG_EBX},
+     STORES(3, "\x88\x07\x66\x89\x47\x08\x89\x47\x10")},
+    {"ARM64",
+     UC_ARCH_ARM64,
+     UC_MODE_ARM,
+     0,
+     UC_ARM64_REG_PC,
+     {UC_ARM64_REG_X0, UC_ARM64_REG_X2, UC_ARM64_REG_X3},
+     STORES(4, "\2\0\0\x39\2\x10\0\x79\2\x10\0\xb9\2\x0c\0\xf9")},
+    {"ARM",
+     UC_ARCH_ARM,
+     UC_MODE_ARM,
+     0,
+     UC_ARM_REG_PC,
+     {UC_ARM_REG_R0, UC_ARM_REG_R2, UC_ARM_REG_R3},
+     STORES(3, "\0\x20\xc0\xe5\xb8\x20\xc0\xe1\x10\x20\x80\xe5")},
+    {"Thumb",
+     UC_ARCH_ARM,
+     UC_MODE_THUMB,
+     1,
+     UC_ARM_REG_PC,
+     {UC_ARM_REG_R0, UC_ARM_REG_R2, UC_ARM_REG_R3},
+     STORES(3, "\2\x70\2\x81\2\x61")},
+    {"MIPS32",
+     MIPS32,
+     {UC_MIPS_REG_A0, UC_MIPS_REG_T0, UC_MIPS_REG_T1},
+     STORES(3, "\0\0\x88\xa0\x08\0\x88\xa4\x10\0\x88\xac\0\0\0\0")},
+    {"MIPS64",
+     BE(UC_ARCH_MIPS, UC_MODE_MIPS64, UC_MIPS_REG_PC),
+     {UC_MIPS_REG_A0, UC_MIPS_REG_T0, UC_MIPS_REG_T1},
+     STORES(4, "\xa0\x88\0\0\xa4\x88\0\x08\xac\x88\0\x10\xfc\x88\0\x18"
+               "\0\0\0\0")},
+    {"SPARC32",
+     SPARC32,
+     {UC_SPARC_REG_O0, UC_SPARC_REG_O2, UC_SPARC_REG_O3},
+     STORES(3, "\xd4\x2a\0\0\xd4\x32\x20\x08\xd4\x22\x20\x10\1\0\0\0")},
+    {"SPARC64",
+     BE(UC_ARCH_SPARC, UC_MODE_SPARC64, UC_SPARC_REG_PC),
+     {UC_SPARC_REG_O0, UC_SPARC_REG_O2, UC_SPARC_REG_O3},
+     STORES(4, "\xd4\x2a\0\0\xd4\x32\x20\x08\xd4\x22\x20\x10\xd4\x72\x20\x18"
+               "\1\0\0\0")},
+    {"PPC32",
+     BE(UC_ARCH_PPC, UC_MODE_PPC32, UC_PPC_REG_PC),
+     {UC_PPC_REG_3, UC_PPC_REG_30, UC_PPC_REG_31},
+     STORES(3, "\x9b\xc3\0\0\xb3\xc3\0\x08\x93\xc3\0\x10")},
+    {"PPC64",
+     BE(UC_ARCH_PPC, UC_MODE_PPC64, UC_PPC_REG_PC),
+     {UC_PPC_REG_3, UC_PPC_REG_30, UC_PPC_REG_31},
+     STORES(4, "\x9b\xc3\0\0\xb3\xc3\0\x08\x93\xc3\0\x10\xfb\xc3\0\x18")},
+    {"s390x",
+     BE(UC_ARCH_S390X, 0, UC_S390X_REG_PC),
+     {UC_S390X_REG_R2, UC_S390X_REG_R3, UC_S390X_REG_R4},
+     STORES(4, "\x42\x30\x20\0\x40\x30\x20\x08\x50\x30\x20\x10"
+               "\xe3\x30\x20\x18\0\x24")},
+    {"m68k",
+     BE(UC_ARCH_M68K, 0, UC_M68K_REG_PC),
+     {UC_M68K_REG_A0, UC_M68K_REG_D0, UC_M68K_REG_D1},
+     STORES(3, "\x10\x80\x31\x40\0\x08\x21\x40\0\x10")},
+    {"RISC-V",
+     UC_ARCH_RISCV,
+     UC_MODE_RISCV64,
+     0,
+     UC_RISCV_REG_PC,
+     {UC_RISCV_REG_A0, UC_RISCV_REG_A1, UC_RISCV_REG_A2},
+     STORES(4, "\x23\0\xb5\0\x23\x14\xb5\0\x23\x28\xb5\0\x23\x3c\xb5\0")},
+    {"TriCore",
+     UC_ARCH_TRICORE,
+     UC_MODE_LITTLE_ENDIAN,
+     0,
+     UC_TRICORE_REG_PC,
+     {UC_TRICORE_REG_A2, UC_TRICORE_REG_D1, UC_TRICORE_REG_D2},
+     STORES(3, "\x34\x21\xb4\x21\x74\x21")},
+};
+
+struct told {
+    unsigned count;
+    int sizes[4];
+    uint64_t values[4];
+};
+
+static void on_store(uc_engine *uc, uc_mem_type type, uint64_t address,
+                     int size, int64_t value, void *user_data)
+{
+    struct told *told = user_data;
+
+    if (told->count < 4) {
+        told->sizes[told->count] = size;
+        told->values[told->count] = value;
+    }
+    told->count++;
+}
+
+/* The hooks of a store are told of what it stores, not of the other bits of
+ * the register: in a program that runs for the first time, in one that has
+ * run often, and in single steps. */
+static void test_values_of_narrow_stores(void)
+{
+    static const char *const ways[] = {"first run", "warm", "steps"};
+    const uint64_t value = 0x8182838485868788;
+
+    for (unsigned i = 0; i < 3 * sizeof(stores) / sizeof(stores[0]); i++) {
+        const struct program *p = &stores[i / 3];
+        const unsigned count = p->stores, way = i % 3;
+        const uint64_t end = Code + p->size;
+        struct told told[2] = {{0}, {0}};
+        uint64_t pc = Code;
+        uc_engine *uc;
+        uc_hook hook;
+
+        if (!uc_arch_supported(p->arch)) {
+            continue;
+        }
+        uc = open_program(p, Data);
+        OK(uc_reg_write(uc, p->regs[1], &value));
+        for (int k = 0; way == 1 && k < 300; k++) {
+            OK(uc_emu_start(uc, Code | (uint64_t)p->isa_bit, end, 0, 0));
+        }
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, on_store, &told[0], 1, 0));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE_AFTER, on_store, &told[1],
+                       1, 0));
+        for (int k = 0; k < 8 && pc != end; k++) {
+            OK(uc_emu_start(uc, pc | (uint64_t)p->isa_bit, end, 0, way == 2));
+            pc = read_reg(uc, p->pc);
+        }
+        TEST_CHECK(pc == end);
+        TEST_MSG("%s, %s: ends at +%llx", p->name, ways[way],
+                 (unsigned long long)(pc - Code));
+        for (unsigned k = 0; k < 2 * count; k++) {
+            const struct told *t = &told[k / count];
+            const unsigned n = k % count;
+            const uint64_t want = value & (UINT64_MAX >> (64 - (8 << n)));
+
+            TEST_CHECK(t->count == count && t->sizes[n] == 1 << n &&
+                       t->values[n] == want);
+            TEST_MSG("%s, %s, %s the store: %u stores told, number %u of "
+                     "%d bytes with %llx, not %llx",
+                     p->name, ways[way], k < count ? "before" : "behind",
+                     t->count, n, t->sizes[n], (unsigned long long)t->values[n],
+                     (unsigned long long)want);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_all_hooks_hear_of_an_access", test_all_hooks_hear_of_an_access},
     {"test_hooks_of_a_failed_access", test_hooks_of_a_failed_access},
     {"test_stop_in_tlb_hook", test_stop_in_tlb_hook},
     {"test_stop_in_device_callback", test_stop_in_device_callback},
+    {"test_values_of_narrow_stores", test_values_of_narrow_stores},
     {NULL, NULL}};

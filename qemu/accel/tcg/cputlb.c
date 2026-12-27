@@ -17,6 +17,7 @@
  *  run, leaves the instruction to be executed again, on every target.
  *  Modified by NeverD contributors, 2026-12-26: uc_fetch_again; what a cache
  *  request keeps in front of a look-up. A table starts with two slots on x86.
+ *  A write hook is told of the bytes that are stored.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3230,6 +3231,9 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
              TCGMemOpIdx oi, uintptr_t retaddr, MemOp op)
 {
     MemoryNotification state = {0};
+
+    /* The hooks are told of what is stored, which may be a part of VAL. */
+    val &= MAKE_64BIT_MASK(0, memop_size(op) * 8);
 #ifdef TARGET_X86_64
     if (unlikely(x86_access_reaches_page(addr, oi, op)) &&
         !x86_access_pages_ok(env, addr, val, oi, retaddr, op,
@@ -3242,19 +3246,19 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
     }
 }
 
-void helper_ret_stb_mmu(CPUArchState *env, target_ulong addr, uint8_t val,
+void helper_ret_stb_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                         TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_UB);
 }
 
-void helper_le_stw_mmu(CPUArchState *env, target_ulong addr, uint16_t val,
+void helper_le_stw_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_LEUW);
 }
 
-void helper_be_stw_mmu(CPUArchState *env, target_ulong addr, uint16_t val,
+void helper_be_stw_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_BEUW);
