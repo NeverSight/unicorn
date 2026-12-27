@@ -1,5 +1,6 @@
 /* Original AArch64 state write regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
+/* Modified by NeverD contributors, 2026-12-27: ordered register reads. */
 #include "unicorn_test.h"
 
 /* A PSTATE write changes the exception level, which translated code takes
@@ -133,9 +134,43 @@ static void test_arm64_cp_reg_refused(void)
     OK(uc_close(uc));
 }
 
+static void test_arm64_batch_reads(void)
+{
+    uc_engine *uc = open_arm64();
+    uint64_t x = 0x123456789abcdef0ULL;
+    uint64_t q[2] = {0x1122334455667788ULL, 0x99aabbccddeeff00ULL};
+    uint64_t v[2] = {0}, out[2] = {0}, last = 0;
+    uint32_t w = 0;
+    int regs[] = {UC_ARM64_REG_X28, UC_ARM64_REG_W28, UC_ARM64_REG_V31,
+                  UC_ARM64_REG_Q31, UC_ARM64_REG_X0};
+    void *values[] = {&last, &w, v, out, &last};
+    size_t size = sizeof(uint64_t);
+
+    strict_register_errors();
+    OK(uc_reg_write(uc, UC_ARM64_REG_X28, &x));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X0, &q[0]));
+    OK(uc_reg_write(uc, UC_ARM64_REG_Q31, q));
+    OK(uc_reg_read_batch(uc, regs, values, 5));
+    TEST_CHECK(last == q[0]); /* Later writes to the same output win. */
+    TEST_CHECK(w == (uint32_t)x);
+    TEST_CHECK(v[0] == q[0] && v[1] == q[1]);
+    TEST_CHECK(out[0] == q[0] && out[1] == q[1]);
+
+    /* Stop at the first error, keeping earlier writes but not later ones. */
+    regs[1] = UC_ARM64_REG_INVALID;
+    out[0] = 0;
+    uc_assert_err(UC_ERR_ARG, uc_reg_read_batch(uc, regs, values, 5));
+    TEST_CHECK(last == x && out[0] == 0);
+    uc_assert_err(UC_ERR_OVERFLOW,
+                  uc_reg_read2(uc, UC_ARM64_REG_Q31, out, &size));
+    TEST_CHECK(out[0] == 0);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm64_pstate_write_sets_el",
               test_arm64_pstate_write_sets_el},
              {"test_arm64_pstate_write_to_el0", test_arm64_pstate_write_to_el0},
              {"test_arm64_cp_reg_computed", test_arm64_cp_reg_computed},
              {"test_arm64_cp_reg_refused", test_arm64_cp_reg_refused},
+             {"test_arm64_batch_reads", test_arm64_batch_reads},
              {NULL, NULL}};
