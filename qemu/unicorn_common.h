@@ -2,7 +2,8 @@
 /* Modified by NeverD contributors, 2026-12-24: find_memory_mapping is defined in exec.c. */
 /* Modified by NeverD contributors, 2026-12-25: what a run in a callback gives
  * back. */
-/* Modified by NeverD contributors, 2026-12-27: whole physical addresses. */
+/* Modified by NeverD contributors, 2026-12-27: pages that no store has
+ * reached; whole physical addresses. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 #ifndef UNICORN_COMMON_H
 #define UNICORN_COMMON_H
@@ -35,6 +36,8 @@ static inline bool cpu_physical_mem_read(AddressSpace *as, hwaddr addr,
 static bool cpu_virtual_mem_read(struct uc_struct *uc, vaddr addr, uint32_t prot, uint8_t *buf, int len)
 {
     MMUAccessType access_type;
+    const MemoryRegion *mr;
+    hwaddr paddr;
     void *hostptr;
     int mmu_idx = cpu_mmu_index(uc->cpu->env_ptr, false);
 
@@ -59,11 +62,20 @@ static bool cpu_virtual_mem_read(struct uc_struct *uc, vaddr addr, uint32_t prot
     }
 
     hostptr = tlb_vaddr_to_host(uc->cpu->env_ptr, addr, access_type, mmu_idx);
-    if (!hostptr) {
+    if (hostptr) {
+        memcpy(buf, hostptr, len);
+        return true;
+    }
+    /* No host address stands for a page that is accessed on a slower way: it
+     * may have code or a watchpoint, or not permit the access. A device is not
+     * asked for its bytes. */
+    if (!tlb_vaddr_to_paddr(uc->cpu->env_ptr, addr, access_type, mmu_idx,
+                            &paddr)) {
         return false;
     }
-    memcpy(buf, hostptr, len);
-    return true;
+    mr = uc->memory_mapping(uc, paddr);
+    return mr && mr->ram && (mr->perms & prot) &&
+           uc->read_mem(&uc->address_space_memory, paddr, buf, len);
 }
 
 static bool cpu_virtual_to_physical(struct uc_struct *uc, vaddr addr, uint32_t prot, uint64_t *paddr)

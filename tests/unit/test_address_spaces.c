@@ -16,6 +16,57 @@ static void write_reg(uc_engine *uc, int reg, uint64_t value)
     OK(uc_reg_write(uc, reg, &value));
 }
 
+/* The API reads the bytes of a page for the kinds of access that it permits,
+ * whether or not the program has stored to it. */
+static void test_read_for_each_access(void)
+{
+    static const struct {
+        const char *name;
+        uc_arch arch;
+        int mode;
+    } targets[] = {
+        {"x86-32", UC_ARCH_X86, UC_MODE_32},
+        {"x86-64", UC_ARCH_X86, UC_MODE_64},
+        {"ARM", UC_ARCH_ARM, UC_MODE_ARM},
+        {"ARM64", UC_ARCH_ARM64, UC_MODE_ARM},
+        {"MIPS", UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN},
+        {"RISC-V 64", UC_ARCH_RISCV, UC_MODE_RISCV64},
+        {"PowerPC", UC_ARCH_PPC, UC_MODE_PPC32 | UC_MODE_BIG_ENDIAN},
+        {"s390x", UC_ARCH_S390X, UC_MODE_BIG_ENDIAN},
+        {"m68k", UC_ARCH_M68K, UC_MODE_BIG_ENDIAN},
+        {"TriCore", UC_ARCH_TRICORE, UC_MODE_LITTLE_ENDIAN},
+    };
+    static const uc_prot kinds[] = {UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC,
+                                    UC_PROT_ALL};
+    enum { Address = 0x100000, Size = 0x4000 };
+
+    for (size_t i = 0; i < sizeof(targets) / sizeof(*targets); i++) {
+        if (!uc_arch_supported(targets[i].arch)) {
+            continue;
+        }
+        for (int permitted = 0; permitted < 4; permitted++) {
+            uc_engine *uc;
+
+            OK(uc_open(targets[i].arch, targets[i].mode, &uc));
+            OK(uc_mem_map(uc, Address, Size, kinds[permitted]));
+            OK(uc_mem_write(uc, Address, "bytes", 5));
+            for (int asked = 0; asked < 3; asked++) {
+                char bytes[5] = "";
+                uc_err err = uc_vmem_read(uc, Address, kinds[asked], bytes, 5);
+                const bool same = !memcmp(bytes, "bytes", 5);
+
+                TEST_CHECK(kinds[asked] & kinds[permitted]
+                               ? err == UC_ERR_OK && same
+                               : err == UC_ERR_READ_PROT && !same);
+                TEST_MSG("%s, a page for access %d, read for %d: %s, %.5s",
+                         targets[i].name, kinds[permitted], kinds[asked],
+                         uc_strerror(err), bytes);
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
 enum { Wide = 0x40000000 };
 static const uint64_t behind_4g = 0x300000000;
 
@@ -92,10 +143,13 @@ static void test_wide_physical_address(void)
         TEST_CHECK(!memcmp(low, "\0\0\0", 4) && !memcmp(bytes, "wide", 4));
         TEST_MSG("%s: wrote %.4s to %x, %.4s to %llx", targets[i].name, low, At,
                  bytes, (unsigned long long)behind_4g + At);
-        memset(bytes, 0, sizeof(bytes));
-        OK(uc_vmem_read(uc, Wide + At, UC_PROT_READ, bytes, 4));
-        TEST_CHECK(!memcmp(bytes, "wide", 4));
-        TEST_MSG("%s: read %.4s", targets[i].name, bytes);
+        for (int written = 0; written < 2; written++) {
+            memset(bytes, 0, sizeof(bytes));
+            OK(uc_vmem_read(uc, Wide + At,
+                            written ? UC_PROT_WRITE : UC_PROT_READ, bytes, 4));
+            TEST_CHECK(!memcmp(bytes, "wide", 4));
+            TEST_MSG("%s: read %.4s", targets[i].name, bytes);
+        }
 
         /* The program loads the bytes and stores them over others. */
         OK(uc_mem_write(uc, Run, targets[i].load, size));
@@ -213,6 +267,7 @@ static void test_page_tables_behind_4g(void)
 }
 
 TEST_LIST = {
+    {"test_read_for_each_access", test_read_for_each_access},
     {"test_wide_physical_address", test_wide_physical_address},
     {"test_page_tables_behind_4g", test_page_tables_behind_4g},
     {NULL, NULL}};
