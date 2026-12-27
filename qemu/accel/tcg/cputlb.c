@@ -18,6 +18,8 @@
  *  Modified by NeverD contributors, 2026-12-26: uc_fetch_again; what a cache
  *  request keeps in front of a look-up. A table starts with two slots on x86.
  *  A write hook is told of the bytes that are stored.
+ *  Modified by NeverD contributors, 2026-12-27: the last page of the address
+ *  space, mapped by the hook of an access.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2076,8 +2078,11 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
         }
 
         if (handled) {
-            /* If the TLB entry is for a different page, reload and try again.  */
-            if (!tlb_hit(env->uc, tlb_addr, addr)) {
+            /* The callback has mapped the page, and nothing knows of it yet.
+             * What was read of the entry before is no answer: without its
+             * invalid bit, an empty one is that of the last page. */
+            if (!live_tag_hit(env, mmu_idx, addr, code_read, &index, &entry,
+                              &tlb_addr)) {
                 if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
                                     addr & TARGET_PAGE_MASK)) {
                     if (code_read) {
@@ -2998,8 +3003,10 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
             access_fails(uc, UC_ERR_WRITE_UNMAPPED, paddr, retaddr);
             return;
         } else {
-            /* If the TLB entry is for a different page, reload and try again.
-             */
+            /* As for a load. */
+            index = tlb_index(env, mmu_idx, addr);
+            entry = tlb_entry(env, mmu_idx, addr);
+            tlb_addr = tlb_addr_write(entry);
             if (!tlb_hit(env->uc, tlb_addr, addr)) {
                 if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
                                     addr & TARGET_PAGE_MASK)) {

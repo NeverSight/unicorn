@@ -1439,6 +1439,7 @@ list(APPEND UNICORN_TEST_FILE
     test_invalid_handled
     test_arm_system_registers
     test_helper_stops
+    test_late_page
     test_lookup_callbacks
     test_page_crossing
     test_code_taken
