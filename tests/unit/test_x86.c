@@ -12,6 +12,8 @@
    segments a new engine starts with; the flags behind LOOPZ and LOOPNZ,
    and the loop instructions against a model; stores beside the code of
    their page. */
+/* Modified by NeverD contributors, 2026-12-26: accesses that reach into the
+   only page known. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -23626,6 +23628,203 @@ static void test_x86_lock_btc_reg(void)
     OK(uc_close(uc));
 }
 
+/* Two pages in a row, whose storage is a page apart. */
+struct test_x86_page_pair {
+    uint32_t low;
+    uint8_t *storage;
+};
+
+static void test_x86_map_page_pair(uc_engine *uc, uint64_t address,
+                                   uint32_t size, void *user_data)
+{
+    const struct test_x86_page_pair *pair = user_data;
+
+    OK(uc_mem_map_ptr(uc, pair->low, 0x1000, UC_PROT_ALL, pair->storage));
+    OK(uc_mem_map_ptr(uc, pair->low + 0x1000, 0x1000, UC_PROT_ALL,
+                      pair->storage + 0x2000));
+}
+
+/* An access that begins in one page and ends in the next one, when that is
+ * the only page an engine has used so far. Its first bytes are those of the
+ * page it begins in, not what the host has in front of the storage of the
+ * other. The page is that of the code, or one that a callback has mapped and
+ * the instruction in front of the access has read and written. */
+static void test_x86_access_reaches_only_known_page(void)
+{
+    enum { Page = 0x1000, Apart = 0x10000 };
+    enum { Value = 0x100, Entry = 0x800, Warm = 0xc00 };
+    /* nop; or byte ptr [ebx], 0 */
+    static const uint8_t touch[] = {0x90, 0x80, 0x0b, 0x00};
+    static const struct {
+        uint8_t code[4];
+        uint8_t length;
+        uint8_t size;
+        bool store;
+        int reg; /* the operand; the x87 store loads it from Value */
+    } cases[] = {
+        {{0x66, 0x8b, 0x07}, 3, 2, false, UC_X86_REG_AX},
+        {{0x8b, 0x07}, 2, 4, false, UC_X86_REG_EAX},
+        {{0xf3, 0x0f, 0x7e, 0x07}, 4, 8, false, UC_X86_REG_XMM0},
+        {{0xdb, 0x2f}, 2, 10, false, UC_X86_REG_ST0},
+        {{0x0f, 0x10, 0x07}, 3, 16, false, UC_X86_REG_XMM0},
+        {{0x66, 0x89, 0x07}, 3, 2, true, UC_X86_REG_AX},
+        {{0x89, 0x07}, 2, 4, true, UC_X86_REG_EAX},
+        {{0x66, 0x0f, 0xd6, 0x07}, 4, 8, true, UC_X86_REG_XMM0},
+        {{0xdb, 0x2b, 0xdb, 0x3f}, 4, 10, true, UC_X86_REG_INVALID},
+        {{0x0f, 0x11, 0x07}, 3, 16, true, UC_X86_REG_XMM0},
+    };
+    static const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+    /* the low page, storage that no page has, the high page, the code */
+    uint8_t *storage = malloc(4 * Page);
+
+    TEST_ASSERT(storage != NULL);
+    for (unsigned run = 0; run < 16; run++) {
+        const bool apart = run & 1, warm = run & 2;
+        const uc_mode mode = modes[run >> 2 & 1];
+        /* The number of the high page is odd, and even. */
+        const uint32_t lower = run & 8 ? 0x5000 : 0x4000, upper = lower + Page;
+        struct test_x86_page_pair pair = {lower, storage};
+
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            const uint32_t address = upper - (cases[i].size > 2 ? 3 : 1);
+            const uint32_t source = upper + Value;
+            const uint32_t base = apart ? Apart : upper;
+            uint8_t *low = storage, *none = storage + Page;
+            uint8_t *high = storage + 2 * Page, *code = high + Page;
+            uint8_t *entry = (apart ? code : high) + Entry;
+            uint8_t value[16], want[16], got[16] = {0};
+            unsigned written = 0;
+            uint32_t end = base + Entry + cases[i].length;
+            uc_engine *uc;
+            uc_hook hook;
+
+            memset(low, 0x11, Page);
+            memset(none, 0x33, Page);
+            memset(high, 0x90, 2 * Page);
+            for (unsigned k = 0; k < 16; k++) {
+                high[k] = 0xa0 + k;
+                value[k] = 0xc0 + k;
+            }
+            memcpy(high + Value, value, sizeof(value));
+            memcpy(want, low + (address - lower), upper - address);
+            memcpy(want + (upper - address), high, address + 16 - upper);
+
+            OK(uc_open(UC_ARCH_X86, mode, &uc));
+            if (apart) {
+                memcpy(entry, touch, sizeof(touch));
+                entry += sizeof(touch);
+                end += sizeof(touch);
+                OK(uc_mem_map_ptr(uc, Apart, Page, UC_PROT_ALL, code));
+                OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_x86_map_page_pair,
+                               &pair, Apart + Entry, Apart + Entry));
+            } else {
+                test_x86_map_page_pair(uc, 0, 0, &pair);
+            }
+            memcpy(entry, cases[i].code, cases[i].length);
+            for (unsigned k = 0; warm && k < 300; k++) {
+                OK(uc_emu_start(uc, base + Warm, base + Warm + 8, 0, 0));
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &address));
+            OK(uc_reg_write(uc, UC_X86_REG_EBX, &source));
+            if (cases[i].store) {
+                memcpy(want, value, cases[i].size);
+                if (cases[i].reg != UC_X86_REG_INVALID) {
+                    OK(uc_reg_write(uc, cases[i].reg, value));
+                }
+            }
+            OK(uc_emu_start(uc, base + Entry, end, 0, 0));
+            if (cases[i].store) {
+                OK(uc_mem_read(uc, address, got, cases[i].size));
+            } else {
+                OK(uc_reg_read(uc, cases[i].reg, got));
+            }
+            for (unsigned k = 0; k < Page; k++) {
+                written += none[k] != 0x33;
+            }
+            TEST_CHECK(!memcmp(got, want, cases[i].size) && !written);
+            TEST_MSG("%s, pages at %x, code %s, %s, case %u: %02x %02x .. "
+                     "%02x, expected %02x %02x .. %02x; %u bytes between the "
+                     "pages' storage were written",
+                     mode == UC_MODE_64 ? "64-bit" : "32-bit", lower,
+                     apart ? "apart" : "in the page", warm ? "warm" : "cold", i,
+                     got[0], got[1], got[cases[i].size - 1], want[0], want[1],
+                     want[cases[i].size - 1], written);
+            OK(uc_close(uc));
+        }
+    }
+    free(storage);
+}
+
+struct test_x86_device_calls {
+    unsigned count;
+    uint64_t offsets[4];
+};
+
+static uint64_t test_x86_device_read(uc_engine *uc, uint64_t offset,
+                                     unsigned size, void *user_data)
+{
+    struct test_x86_device_calls *calls = user_data;
+
+    if (calls->count < 4) {
+        calls->offsets[calls->count] = offset;
+    }
+    calls->count++;
+    return offset + 0x5a000000;
+}
+
+static void test_x86_map_another_page(uc_engine *uc, uint64_t address,
+                                      uint32_t size, void *user_data)
+{
+    OK(uc_mem_map(uc, 0x80000, 0x1000, UC_PROT_ALL));
+}
+
+/* The first page that is used gets another place when the second one makes the
+ * table grow that they are looked up in. What is known of a device moves with
+ * it: the later reads are at the right offsets. */
+static void test_x86_device_page_is_first_known(void)
+{
+    enum { Code = 0x10000, Data = 0x30000, Device = 0x40000 };
+    /* nop; mov eax, [ebx]; mov ecx, [esi]; mov edx, [ebx + 4] */
+    static const uint8_t code[] = {0x90, 0x8b, 0x03, 0x8b,
+                                   0x0e, 0x8b, 0x53, 0x04};
+    static const uc_mode modes[] = {UC_MODE_32, UC_MODE_64};
+
+    for (unsigned run = 0; run < 16; run++) {
+        const uint32_t offset = (run & 7) * 0x1000 + 0x10;
+        const uint32_t ebx = Device + offset, esi = Data, value = 0x1234;
+        struct test_x86_device_calls calls = {0};
+        uint32_t eax = 0, ecx = 0, edx = 0;
+        uc_engine *uc;
+        uc_hook hook;
+
+        OK(uc_open(UC_ARCH_X86, modes[run >> 3], &uc));
+        OK(uc_mem_map(uc, Code, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, 0x1000, UC_PROT_ALL));
+        OK(uc_mmio_map(uc, Device, 0x8000, test_x86_device_read, &calls, NULL,
+                       NULL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_mem_write(uc, Data, &value, sizeof(value)));
+        /* Behind it no page is known, not even that of the code. */
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, test_x86_map_another_page, NULL,
+                       Code, Code));
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &esi));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+        OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
+        OK(uc_reg_read(uc, UC_X86_REG_EDX, &edx));
+        TEST_CHECK(calls.count == 2 && calls.offsets[0] == offset &&
+                   calls.offsets[1] == offset + 4);
+        TEST_MSG("%u reads, at %x and %x, not %x", calls.count,
+                 (unsigned)calls.offsets[0], (unsigned)calls.offsets[1],
+                 offset);
+        TEST_CHECK(eax == offset + 0x5a000000 && ecx == value &&
+                   edx == offset + 0x5a000004);
+        TEST_MSG("offset %x: %x, %x and %x", offset, eax, ecx, edx);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_x86_in", test_x86_in},
     {"test_x86_out", test_x86_out},
@@ -24132,6 +24331,10 @@ TEST_LIST = {
      test_x86_rdpid_reads_tsc_aux_and_checks_cpuid},
     {"test_x86_until_honored_after_cached_tb_chaining",
      test_x86_until_honored_after_cached_tb_chaining},
+    {"test_x86_access_reaches_only_known_page",
+     test_x86_access_reaches_only_known_page},
+    {"test_x86_device_page_is_first_known",
+     test_x86_device_page_is_first_known},
     {"test_x86_sse_avx_nan_first_source", test_x86_sse_avx_nan_first_source},
     {"test_x86_mmx_writes_set_x87_exponent",
      test_x86_mmx_writes_set_x87_exponent},

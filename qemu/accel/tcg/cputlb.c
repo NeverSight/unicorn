@@ -16,7 +16,8 @@
  *  directly. An access that fails, or in front of which a hook stops the
  *  run, leaves the instruction to be executed again, on every target.
  *  Modified by NeverD contributors, 2026-12-26: uc_fetch_again; what a cache
- *  request keeps in front of a look-up.
+ *  request keeps in front of a look-up. A table starts with two slots on x86.
+ *  A write hook is told of the bytes that are stored.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -89,6 +90,12 @@ QEMU_BUILD_BUG_ON(sizeof(target_ulong) > sizeof(run_on_cpu_data));
  */
 QEMU_BUILD_BUG_ON(NB_MMU_MODES > 16);
 #define ALL_MMUIDX_BITS ((1 << NB_MMU_MODES) - 1)
+
+/* What a table starts with on x86. An access that reaches into the next page
+ * is looked up by its first byte, and the page of its last byte is compared
+ * with the entry there. In a table of one it would take the entry of the next
+ * page for its own. Two pages in a row have different slots of two. */
+#define TLB_INITIAL_ENTRIES 2
 
 static inline size_t tlb_n_entries(CPUTLBDescFast *fast)
 {
@@ -241,8 +248,8 @@ static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx,
     CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
     CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
 
-    /* A one-entry initial table has no useful occupancy history yet. */
-    if (fast->mask) {
+    /* The initial table has no useful occupancy history yet. */
+    if (tlb_n_entries(fast) > TLB_INITIAL_ENTRIES) {
         tlb_mmu_resize_locked(env->uc, desc, fast, now);
     }
     tlb_mmu_flush_locked(desc, fast);
@@ -255,10 +262,10 @@ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
     tlb_window_reset(desc, now, 0);
     desc->n_used_entries = 0;
 #ifdef TARGET_I386
-    /* Reserve normal capacity, but initialize only slot zero until
+    /* Reserve normal capacity, but initialize only the first slots until
      * another translation needs this MMU mode. Both generated and
      * interpreted lookups use the mask to determine the visible slots. */
-    fast->mask = 0;
+    fast->mask = (TLB_INITIAL_ENTRIES - 1) << CPU_TLB_ENTRY_BITS;
 #else
     fast->mask = (n_entries - 1) << CPU_TLB_ENTRY_BITS;
 #endif
@@ -833,22 +840,27 @@ static void tlb_expand_initial(CPUArchState *env, int mmu_idx)
 {
     CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
     CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
-    CPUTLBEntry *first = fast->table;
+    CPUTLBEntry *table = fast->table;
     size_t capacity = 1 << CPU_TLB_DYN_DEFAULT_BITS;
+    unsigned from = 0;
 
-    if (tlb_entry_is_empty(first)) {
-        return;
+    while (tlb_entry_is_empty(&table[from])) {
+        if (++from == TLB_INITIAL_ENTRIES) {
+            return;
+        }
     }
+    const CPUTLBEntry *first = &table[from];
     target_ulong tag = first->addr_read != -1 ? first->addr_read :
                        first->addr_write != -1 ? first->addr_write :
                                                  first->addr_code;
-    memset(first + 1, -1, (capacity - 1) * sizeof(*first));
+    memset(table + TLB_INITIAL_ENTRIES, -1,
+           (capacity - TLB_INITIAL_ENTRIES) * sizeof(*table));
     fast->mask = (capacity - 1) << CPU_TLB_ENTRY_BITS;
     unsigned slot = tlb_index(env, mmu_idx, tag);
-    if (slot) {
-        copy_tlb_helper_locked(&first[slot], first);
-        desc->iotlb[slot] = desc->iotlb[0];
-        memset(first, -1, sizeof(*first));
+    if (slot != from) {
+        copy_tlb_helper_locked(&table[slot], first);
+        desc->iotlb[slot] = desc->iotlb[from];
+        memset(&table[from], -1, sizeof(*table));
     }
 }
 #endif
@@ -961,7 +973,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
                                               TARGET_PAGE_SIZE);
 
 #ifdef TARGET_I386
-    if (unlikely(!tlb->f[mmu_idx].mask)) {
+    if (unlikely(tlb_n_entries(&tlb->f[mmu_idx]) == TLB_INITIAL_ENTRIES)) {
         tlb_expand_initial(env, mmu_idx);
     }
 #endif
@@ -3219,6 +3231,9 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
              TCGMemOpIdx oi, uintptr_t retaddr, MemOp op)
 {
     MemoryNotification state = {0};
+
+    /* The hooks are told of what is stored, which may be a part of VAL. */
+    val &= MAKE_64BIT_MASK(0, memop_size(op) * 8);
 #ifdef TARGET_X86_64
     if (unlikely(x86_access_reaches_page(addr, oi, op)) &&
         !x86_access_pages_ok(env, addr, val, oi, retaddr, op,
@@ -3231,19 +3246,19 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
     }
 }
 
-void helper_ret_stb_mmu(CPUArchState *env, target_ulong addr, uint8_t val,
+void helper_ret_stb_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                         TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_UB);
 }
 
-void helper_le_stw_mmu(CPUArchState *env, target_ulong addr, uint16_t val,
+void helper_le_stw_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_LEUW);
 }
 
-void helper_be_stw_mmu(CPUArchState *env, target_ulong addr, uint16_t val,
+void helper_be_stw_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_BEUW);

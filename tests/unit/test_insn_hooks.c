@@ -8,7 +8,7 @@
  * is where the run goes on. The value of an IN is that of its first hook. */
 enum { Code = 0x10000, Hooks = 2, Kept = 0x5a5a };
 
-enum kind { Plain, Port, PortWrite, System, Random };
+enum kind { Plain, Port, PortWrite, System, Random, SystemCall };
 
 struct row {
     const char *name;
@@ -43,8 +43,8 @@ static const struct row rows[] = {
     X86("rdmsr", RDMSR, UC_X86_REG_RAX, Plain, "\x0f\x32"),
     X86("wrmsr", WRMSR, 0, Plain, "\x0f\x30"),
     X86("rdrand", RDRAND, 0, Random, "\x0f\xc7\xf1"),
-    X86("syscall", SYSCALL, 0, Plain, "\x0f\5"),
-    X86("sysenter", SYSENTER, 0, Plain, "\x0f\x34"),
+    X86("syscall", SYSCALL, 0, SystemCall, "\x0f\5"),
+    X86("sysenter", SYSENTER, 0, SystemCall, "\x0f\x34"),
     X86("in", IN, 0, Port, "\xec"),
     X86("out", OUT, 0, PortWrite, "\xee"),
     ARM64("arm64 wfi", WFI, 0, Plain, "\x7f\x20\3\xd5"),
@@ -114,6 +114,11 @@ static int insn_callback(uc_engine *uc, void *user_data)
     return self == hooked.actor;
 }
 
+static void call_callback(uc_engine *uc, void *user_data)
+{
+    insn_callback(uc, user_data);
+}
+
 static uint32_t port_callback(uc_engine *uc, uint32_t port, int size,
                               void *user_data)
 {
@@ -143,9 +148,9 @@ static uc_hook add_hook(uc_engine *uc, const struct row *row, int number,
 {
     static int numbers[Hooks] = {0, 1};
     static void *const callbacks[] = {
-        (void *)insn_callback, (void *)port_callback,
+        (void *)insn_callback,       (void *)port_callback,
         (void *)port_write_callback, (void *)system_callback,
-        (void *)random_callback};
+        (void *)random_callback,     (void *)call_callback};
     uc_hook hook;
 
     OK(uc_hook_add(uc, &hook, UC_HOOK_INSN, callbacks[row->kind],
