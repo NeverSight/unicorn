@@ -39,7 +39,8 @@
  * nanoMIPS CACHEE on a CPU without EVA or an ITC; the numbers of the DSP
  * accumulators; COPY_U.D is reserved, and so are RECIP1 and RSQRT1 of
  * microMIPS in release 6; its RECIP1.D takes a double; paired-single
- * instructions with an odd condition code are reserved. */
+ * instructions with an odd condition code are reserved; no hook is told of an
+ * instruction in a slot that is skipped. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -30442,16 +30443,6 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
         return;
     }
 
-    /* Handle blikely not taken case */
-    if ((ctx->hflags & MIPS_HFLAG_BMASK_BASE) == MIPS_HFLAG_BL) {
-        TCGLabel *l1 = gen_new_label(tcg_ctx);
-
-        tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_NE, tcg_ctx->bcond, 0, l1);
-        tcg_gen_movi_i32(tcg_ctx, tcg_ctx->hflags, ctx->hflags & ~MIPS_HFLAG_BMASK);
-        gen_goto_tb(ctx, 1, ctx->base.pc_next + 4);
-        gen_set_label(tcg_ctx, l1);
-    }
-
     op = MASK_OP_MAJOR(ctx->opcode);
     rs = (ctx->opcode >> 21) & 0x1f;
     rt = (ctx->opcode >> 16) & 0x1f;
@@ -31279,6 +31270,19 @@ static bool insn_crosses_page(CPUMIPSState *env, DisasContext *ctx)
     return (pc ^ (pc + size - 1)) & TARGET_PAGE_MASK;
 }
 
+/* The slot of a branch-likely that is not taken is skipped. The CPU does not
+ * execute the instruction there: no hook is told of it. */
+static void gen_skip_slot(DisasContext *ctx)
+{
+    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
+    TCGLabel *taken = gen_new_label(tcg_ctx);
+
+    tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_NE, tcg_ctx->bcond, 0, taken);
+    tcg_gen_movi_i32(tcg_ctx, tcg_ctx->hflags, ctx->hflags & ~MIPS_HFLAG_BMASK);
+    gen_goto_tb(ctx, 1, ctx->base.pc_next + 4);
+    gen_set_label(tcg_ctx, taken);
+}
+
 static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
     CPUMIPSState *env = cs->env_ptr;
@@ -31311,6 +31315,10 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         gen_helper_wait(tcg_ctx, tcg_ctx->cpu_env);
         ctx->base.is_jmp = DISAS_NORETURN;
         return;
+    }
+
+    if ((ctx->hflags & MIPS_HFLAG_BMASK_BASE) == MIPS_HFLAG_BL) {
+        gen_skip_slot(ctx);
     }
 
     // Unicorn: trace this instruction on request

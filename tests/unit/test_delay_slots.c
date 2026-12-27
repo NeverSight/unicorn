@@ -1,6 +1,6 @@
 /* Original tests of runs that end, begin and are interrupted at the delay slot
- * of a branch, NeverD contributors, 2026-12-25. Licensed under the same terms
- * as the Unicorn unit tests. */
+ * of a branch, or skip it, NeverD contributors, 2026-12-25. Licensed under the
+ * same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
 /* Whatever happens between a branch and its delay slot, the slot is executed
@@ -521,10 +521,75 @@ static void test_delay_slot_nested_runs(void)
     check_events(NestedRun, NestedRunInReadHook);
 }
 
+/* Branches that skip their slot when they are not taken, and are not. */
+static const struct branch skipping[] = {
+    {"mips32 beql", MIPS32, false, 0x51200004},
+    {"mips32 bltzl", MIPS32, false, 0x05220004},
+    {"mips64 beql", MIPS64, false, 0x51200004},
+    {"sparc32 be,a", SPARC32, false, 0x22800005},
+    {"sparc64 be,a", SPARC64, false, 0x22800005},
+};
+
+struct told {
+    unsigned count;
+    uint64_t at[8];
+};
+
+static void on_told(uc_engine *uc, uint64_t at, uint32_t size, void *user_data)
+{
+    struct told *told = user_data;
+
+    if (told->count < 8) {
+        told->at[told->count] = at - s.begin;
+    }
+    told->count++;
+}
+
+/* The CPU does not execute the instruction in a slot that is skipped: no hook
+ * is told of it, and a run that counts goes past it. */
+static void test_delay_slot_skipped(void)
+{
+    static const uint64_t executed[] = {0, 8, 0xc, 0x10, 0x14, 0x18, End};
+    enum { Insns = sizeof(executed) / sizeof(executed[0]) - 1 };
+
+    for (unsigned i = 0; i < sizeof(skipping) / sizeof(skipping[0]); i++) {
+        const struct branch *branch = &skipping[i];
+
+        if (!uc_arch_supported(branch->arch)) {
+            continue;
+        }
+        /* The slot follows in the same page, or begins the next one. */
+        for (unsigned before = 1; before < 5; before += 3) {
+            struct told told = {0};
+            uc_engine *uc = machine(branch, before, Nothing, 0);
+            uc_hook hook;
+            uint64_t pc;
+
+            TEST_CASE(branch->name);
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_told, &told, 1, 0));
+            OK(uc_emu_start(uc, s.begin, s.begin + End, 0, 0));
+            TEST_CHECK(told.count == Insns &&
+                       !memcmp(told.at, executed, sizeof(told.at[0]) * Insns));
+            TEST_MSG("before %u: told of %u, the second at +%x", before,
+                     told.count, (unsigned)told.at[1]);
+            OK(uc_hook_del(uc, hook));
+            for (unsigned count = 1; count <= Insns; count++) {
+                OK(uc_emu_start(uc, s.begin, s.begin + End, 0, count));
+                pc = read_reg(uc, s.m->pc) - s.begin;
+                TEST_CHECK(pc == executed[count]);
+                TEST_MSG("before %u, count %u: ends at +%x, not +%x", before,
+                         count, (unsigned)pc, (unsigned)executed[count]);
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_delay_slot_steps", test_delay_slot_steps},
              {"test_delay_slot_until", test_delay_slot_until},
              {"test_delay_slot_fault", test_delay_slot_fault},
              {"test_delay_slot_exceptions", test_delay_slot_exceptions},
              {"test_delay_slot_stops", test_delay_slot_stops},
              {"test_delay_slot_nested_runs", test_delay_slot_nested_runs},
+             {"test_delay_slot_skipped", test_delay_slot_skipped},
              {NULL, NULL}};
