@@ -8,7 +8,9 @@
  * condition codes; the window registers from the state itself, in a context
  * and after a restore.
  * Modified by NeverD contributors, 2026-12-25: a PC written where the CPU is
- * leaves the branch of its delay slot pending. */
+ * leaves the branch of its delay slot pending.
+ * Modified by NeverD contributors, 2026-12-27: what the TLB has of another
+ * address space goes when a context is restored; an engine frees its TLB. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -59,41 +61,15 @@ static void write_pc(CPUSPARCState *env, struct uc_struct *uc, target_ulong pc)
 
 static void sparc_release(void *ctx)
 {
-    release_common(ctx);
-
-#if 0
+    TCGContext *tcg_ctx = ctx;
+    CPUTLB *tlb = &((SPARCCPU *)tcg_ctx->uc->cpu)->neg.tlb;
     int i;
-    TCGContext *tcg_ctx = (TCGContext *) ctx;
-    SPARCCPU *cpu = SPARC_CPU(tcg_ctx->uc->cpu);
-    CPUSPARCState *env = &cpu->env;
 
-    g_free(tcg_ctx->cpu_wim);
-    g_free(tcg_ctx->cpu_cond);
-    g_free(tcg_ctx->cpu_cc_src);
-    g_free(tcg_ctx->cpu_cc_src2);
-    g_free(tcg_ctx->cpu_cc_dst);
-    g_free(tcg_ctx->cpu_fsr);
-    g_free(tcg_ctx->sparc_cpu_pc);
-    g_free(tcg_ctx->cpu_npc);
-    g_free(tcg_ctx->cpu_y);
-    g_free(tcg_ctx->cpu_tbr);
-
-    for (i = 0; i < 8; i++) {
-      g_free(tcg_ctx->cpu_gregs[i]);
+    release_common(ctx);
+    for (i = 0; i < NB_MMU_MODES; i++) {
+        g_free(tlb->d[i].iotlb);
+        g_free(tlb->f[i].table);
     }
-    for (i = 0; i < 32; i++) {
-        g_free(tcg_ctx->cpu_gpr[i]);
-    }
-
-    g_free(tcg_ctx->cpu_PC);
-    g_free(tcg_ctx->btarget);
-    g_free(tcg_ctx->bcond);
-    g_free(tcg_ctx->cpu_dspctrl);
-
-    g_free(tcg_ctx->tb_ctx.tbs);
-
-    g_free(env->def);
-#endif
 }
 
 /* The current window, from the state itself: regwptr points into the state

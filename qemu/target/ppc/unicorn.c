@@ -3,7 +3,9 @@
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-23: XER through its split
    flags; AltiVec and VSX registers; contexts without the SPR callbacks; no
-   FPSCR writes to a context. */
+   FPSCR writes to a context.
+   Modified by NeverD contributors, 2026-12-27: a context brings registers
+   only; the timers of an engine end with it. */
 
 #include "qemu/osdep.h"
 #include "hw/ppc/ppc.h"
@@ -134,6 +136,12 @@ static void ppc_release(void *ctx)
             g_free(env->tlb.tlbm);
             break;
         }
+    }
+
+    if (env->tb_env) {
+        timer_free(env->tb_env->decr_timer);
+        timer_free(env->tb_env->hdecr_timer);
+        g_free(env->tb_env);
     }
 
     ppc_cpu_instance_finalize(tcg_ctx->uc->cpu);

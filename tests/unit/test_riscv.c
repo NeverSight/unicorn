@@ -735,7 +735,7 @@ static void test_riscv64_mmio_map(void)
 }
 
 static bool test_riscv_correct_address_in_small_jump_hook_callback(
-    uc_engine *uc, int type, uint64_t address, int size, int64_t value,
+    uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value,
     void *user_data)
 {
     // Check registers
@@ -783,7 +783,7 @@ static void test_riscv_correct_address_in_small_jump_hook(void)
 }
 
 static bool test_riscv_correct_address_in_long_jump_hook_callback(
-    uc_engine *uc, int type, uint64_t address, int size, int64_t value,
+    uc_engine *uc, uc_mem_type type, uint64_t address, int size, int64_t value,
     void *user_data)
 {
     // Check registers
@@ -991,6 +991,7 @@ static void test_riscv_priv(void)
     OK(uc_emu_start(uc, main_address, main_end_address, 0, 0));
     OK(uc_reg_read(uc, UC_RISCV_REG_SSCRATCH, &reg_value));
     TEST_ASSERT(reg_value == 0);
+    OK(uc_close(uc));
 }
 
 /* The floating-point status lay past the saved CPU state, so a restored
