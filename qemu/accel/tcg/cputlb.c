@@ -646,6 +646,59 @@ void tlb_flush_page(CPUState *cpu, target_ulong addr)
     tlb_flush_page_by_mmuidx(cpu, addr, ALL_MMUIDX_BITS);
 }
 
+static bool tlb_flush_entry_bits_locked(struct uc_struct *uc,
+                                        CPUTLBEntry *entry, target_ulong page,
+                                        target_ulong mask)
+{
+    /* An entry that is not in use has other low bits than a page. */
+    if (tlb_hit_page(uc, entry->addr_read & (mask | ~TARGET_PAGE_MASK), page) ||
+        tlb_hit_page(uc, tlb_addr_write(entry) & (mask | ~TARGET_PAGE_MASK),
+                     page) ||
+        tlb_hit_page(uc, entry->addr_code & (mask | ~TARGET_PAGE_MASK), page)) {
+        memset(entry, -1, sizeof(*entry));
+        return true;
+    }
+    return false;
+}
+
+void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, target_ulong addr,
+                                   uint16_t idxmap, unsigned bits)
+{
+    CPUArchState *env = cpu->env_ptr;
+    struct uc_struct *uc = cpu->uc;
+    target_ulong mask, page;
+    int mmu_idx, k;
+
+    if (bits >= TARGET_LONG_BITS) {
+        tlb_flush_page_by_mmuidx(cpu, addr, idxmap);
+        return;
+    }
+    mask = ((target_ulong)1 << bits) - 1;
+    page = addr & TARGET_PAGE_MASK & mask;
+    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+        CPUTLBDesc *d = &env_tlb(env)->d[mmu_idx];
+
+        if (!((idxmap >> mmu_idx) & 1)) {
+            continue;
+        }
+        /* The tag is no part of a page's place in the table. */
+        if (((page ^ d->large_page_addr) & d->large_page_mask & mask) == 0) {
+            tlb_flush_one_mmuidx_locked(env, mmu_idx, get_clock_realtime());
+            continue;
+        }
+        if (tlb_flush_entry_bits_locked(uc, tlb_entry(env, mmu_idx, page), page,
+                                        mask)) {
+            tlb_n_used_entries_dec(env, mmu_idx);
+        }
+        for (k = 0; k < CPU_VTLB_SIZE; k++) {
+            if (tlb_flush_entry_bits_locked(uc, &d->vtable[k], page, mask)) {
+                tlb_n_used_entries_dec(env, mmu_idx);
+            }
+        }
+    }
+    tb_flush_jmp_cache(cpu, addr);
+}
+
 void tlb_flush_page_by_mmuidx_all_cpus(CPUState *src_cpu, target_ulong addr,
                                        uint16_t idxmap)
 {

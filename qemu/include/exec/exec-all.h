@@ -256,6 +256,15 @@ void tlb_flush_all_cpus_synced(CPUState *src_cpu);
 void tlb_flush_page_by_mmuidx(CPUState *cpu, target_ulong addr,
                               uint16_t idxmap);
 /**
+ * tlb_flush_page_bits_by_mmuidx:
+ * @bits: number of low bits of an address that tell pages apart
+ *
+ * Like tlb_flush_page_by_mmuidx, for a page that programs access with
+ * different tags in the bits above.
+ */
+void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, target_ulong addr,
+                                   uint16_t idxmap, unsigned bits);
+/**
  * tlb_flush_page_by_mmuidx_all_cpus:
  * @cpu: Originating CPU of the flush
  * @addr: virtual address of page to be flushed

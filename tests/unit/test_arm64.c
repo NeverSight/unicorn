@@ -464,8 +464,9 @@ static void test_arm64_mmu(void)
     OK(uc_mem_map(uc, 0, 0x2000, UC_PROT_ALL));
     OK(uc_mem_write(uc, 0, code, sizeof(code) - 1));
 
-    // generate tlb entries
-    tlbe[0] = 0x41;
+    // generate tlb entries, for EL1 alone: it does not execute a page that EL0
+    // may write
+    tlbe[0] = 0x01;
     tlbe[1] = 0x07;
     tlbe[2] = 0;
     tlbe[3] = 0;

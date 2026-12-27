@@ -22,7 +22,9 @@
    common short sequence compression instructions; the model bound counts
    models.
    Modified by NeverD contributors, 2026-12-26: the max model has vector
-   lengths. */
+   lengths.
+   Modified by NeverD contributors, 2026-12-27: EL2 and EL1 are in AArch64
+   state. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -396,6 +398,10 @@ ARMCPU *cpu_aarch64_init(struct uc_struct *uc)
 
     // Backward compatability to enable FULL 64bits address space.
     env->pstate = PSTATE_MODE_EL1h;
+    /* What firmware does before it enters a level below its own: EL2 and EL1
+     * are in AArch64 state. */
+    env->cp15.scr_el3 |= SCR_RW;
+    env->cp15.hcr_el2 |= HCR_RW;
 
     arm_rebuild_hflags(env);
 
