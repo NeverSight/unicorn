@@ -152,6 +152,8 @@ if(MSVC)
     # Disable some warnings
     add_compile_options($<$<COMPILE_LANGUAGE:C>:/wd4018>)
     add_compile_options($<$<COMPILE_LANGUAGE:C>:/wd4098>)
+    # inline together with __forceinline
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:/wd4141>)
     add_compile_options($<$<COMPILE_LANGUAGE:C>:/wd4244>)
     add_compile_options($<$<COMPILE_LANGUAGE:C>:/wd4267>)
 

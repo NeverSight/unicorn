@@ -45,11 +45,6 @@ static inline void __builtin___clear_cache(void *beg, void *e)
     FlushInstructionCache(GetCurrentProcess(), start, end - start);
 }
 
-static inline double rint( double x )
-{
-    return floor(x < 0 ? x - 0.5 : x + 0.5);
-}
-
 union MSVC_FLOAT_HACK
 {
    unsigned char Bytes[4];
@@ -94,7 +89,7 @@ static union MSVC_FLOAT_HACK __NAN = {{0x00, 0x00, 0xC0, 0x7F}};
 #define sizeof_field(type, field) sizeof(((type *)0)->field)
 
 #define QEMU_FLATTEN
-#define QEMU_ALWAYS_INLINE  __declspec(inline)
+#define QEMU_ALWAYS_INLINE  __forceinline
 
 #else  // Unix compilers
 
