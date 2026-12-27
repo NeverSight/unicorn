@@ -20,7 +20,7 @@
  * the beginning of a run is not lost; what a run writes before it begins. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-27: AArch64 batch reads; the mode
- * that a target tells. */
+ * that a target tells; contexts that do not fit the CPU. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -3214,6 +3214,13 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
     UC_INIT(uc);
     uc_err ret;
 
+    /* The CPU of a context is one of this kind. ARM cores differ in their
+     * numbers of protected regions, and take those that they have. */
+    if (context->arch != uc->arch ||
+        (!uc->context_size && context->context_size != uc->cpu_context_size)) {
+        restore_jit_state(uc);
+        return UC_ERR_ARG;
+    }
     /* Restore only parts the context holds: a context saved without its
      * memory has no memory map to restore. */
     if (uc->context_content &

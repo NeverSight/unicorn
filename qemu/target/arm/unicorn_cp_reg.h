@@ -37,9 +37,55 @@ static inline bool uc_arm_cp_reg_debug(const ARMCPRegInfo *ri)
            ri->fieldoffset < offsetof(CPUARMState, cp15.mdscr_el1);
 }
 
+/* The registers that a translation depends on, beside the mode of the CPU and
+ * the regions of a protection unit. */
+#define UC_ARM_TRANSLATION_REGS(REG)                                           \
+    REG(cp15.sctlr_el)                                                         \
+    REG(cp15.ttbr0_el)                                                         \
+    REG(cp15.ttbr1_el)                                                         \
+    REG(cp15.vttbr_el2)                                                        \
+    REG(cp15.tcr_el)                                                           \
+    REG(cp15.vtcr_el2)                                                         \
+    REG(cp15.dacr_ns)                                                          \
+    REG(cp15.dacr_s)                                                           \
+    REG(cp15.pmsav5_data_ap)                                                   \
+    REG(cp15.pmsav5_insn_ap)                                                   \
+    REG(cp15.hcr_el2)                                                          \
+    REG(cp15.scr_el3)                                                          \
+    REG(cp15.c6_region)                                                        \
+    REG(cp15.mair_el)                                                          \
+    REG(cp15.fcseidr_ns)                                                       \
+    REG(cp15.fcseidr_s)                                                        \
+    REG(cp15.contextidr_el)
+
+static inline bool uc_arm_same_translation(const CPUARMState *a,
+                                           const CPUARMState *b)
+{
+#define SAME(field) UC_SAME_FIELD(a, b, field) &&
+    return UC_ARM_TRANSLATION_REGS(SAME) true;
+#undef SAME
+}
+
+static inline bool uc_arm_cp_reg_translates(const ARMCPRegInfo *ri)
+{
+#define HAS(field)                                                             \
+    (ri->fieldoffset >= offsetof(CPUARMState, field) &&                        \
+     ri->fieldoffset <                                                         \
+         offsetof(CPUARMState, field) + sizeof(((CPUARMState *)0)->field)) ||
+    return UC_ARM_TRANSLATION_REGS(HAS) false;
+#undef HAS
+}
+
+static inline uint64_t uc_arm_cp_reg_field(CPUARMState *env,
+                                           const ARMCPRegInfo *ri)
+{
+    return cpreg_field_is_64bit(ri) ? CPREG_FIELD64(env, ri)
+                                    : CPREG_FIELD32(env, ri);
+}
+
 /* Stores a value without what else a write of the guest does. A breakpoint or
  * a watchpoint is armed by that write, or disarmed, and is by this one. */
-static inline void uc_arm_cp_reg_write(CPUARMState *env, const ARMCPRegInfo *ri,
+static inline void uc_arm_cp_reg_store(CPUARMState *env, const ARMCPRegInfo *ri,
                                        uint64_t value)
 {
     if (ri->writefn && (!ri->raw_writefn || uc_arm_cp_reg_debug(ri))) {
@@ -50,6 +96,18 @@ static inline void uc_arm_cp_reg_write(CPUARMState *env, const ARMCPRegInfo *ri,
         CPREG_FIELD64(env, ri) = value;
     } else {
         CPREG_FIELD32(env, ri) = value;
+    }
+}
+
+static inline void uc_arm_cp_reg_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                       uint64_t value)
+{
+    const bool translates = uc_arm_cp_reg_translates(ri);
+    const uint64_t before = translates ? uc_arm_cp_reg_field(env, ri) : 0;
+
+    uc_arm_cp_reg_store(env, ri, value);
+    if (translates && uc_arm_cp_reg_field(env, ri) != before) {
+        tlb_flush(env_cpu(env));
     }
 }
 

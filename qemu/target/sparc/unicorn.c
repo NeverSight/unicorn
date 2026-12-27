@@ -7,7 +7,9 @@
  * registers, FSR, NPC, FCC0 and ICC; the window registers from the state
  * itself, in a context and after a restore.
  * Modified by NeverD contributors, 2026-12-25: a PC written where the CPU is
- * leaves the branch of its delay slot pending. */
+ * leaves the branch of its delay slot pending.
+ * Modified by NeverD contributors, 2026-12-27: what the TLB has of another
+ * address space goes when a context is restored. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -84,12 +86,17 @@ static target_ulong *sparc_window(CPUSPARCState *env)
 static uc_err sparc_context_restore(struct uc_struct *uc, uc_context *context)
 {
     CPUSPARCState *env = uc->cpu->env_ptr;
+    const CPUSPARCState *saved = (const CPUSPARCState *)context->data;
+    bool same;
 
-    if (context->arch != uc->arch ||
-        context->context_size != uc->cpu_context_size) {
-        return UC_ERR_ARG;
-    }
+    /* the control register, the table of the contexts and the context */
+    same = UC_SAME_FIELD(env, saved, mmuregs[0]) &&
+           UC_SAME_FIELD(env, saved, mmuregs[1]) &&
+           UC_SAME_FIELD(env, saved, mmuregs[2]);
     memcpy(env, context->data, context->context_size);
+    if (!same) {
+        tlb_flush(uc->cpu);
+    }
     env->regwptr = sparc_window(env);
     return UC_ERR_OK;
 }

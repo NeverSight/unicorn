@@ -6,7 +6,9 @@
  * Modified by NeverD contributors, 2026-12-23: CSR access in a context keeps
  * to the context's state; the floating-point status is saved with it.
  * Modified by NeverD contributors, 2026-12-25: a run goes on behind an EBREAK
- * that a hook has dealt with. */
+ * that a hook has dealt with.
+ * Modified by NeverD contributors, 2026-12-27: what the TLB has of other
+ * tables goes when the registers of a translation change. */
 
 #include "uc_priv.h"
 #include "sysemu/cpus.h"
@@ -288,7 +290,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         env->fpr[regid - UC_RISCV_REG_F0] = *(uint64_t *)value;
     } else if (regid >= UC_RISCV_REG_USTATUS &&
                regid < UC_RISCV_REG_USTATUS + csrno_count) {
-        target_ulong val;
+        target_ulong val, now;
         int csrno = csrno_map[regid - UC_RISCV_REG_USTATUS];
 #ifdef TARGET_RISCV64
         CHECK_REG_TYPE(uint64_t);
@@ -309,6 +311,12 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             ret = UC_ERR_ARG;
         }
 #endif
+        /* A program would follow a change with a fence. */
+        if (!in_context && ret == UC_ERR_OK &&
+            (csrno == CSR_SATP || csrno == CSR_VSATP || csrno == CSR_HGATP) &&
+            csr_access(env, false, csrno, &now, 0, 0) >= 0 && now != val) {
+            tlb_flush(env_cpu(env));
+        }
     } else {
         switch (regid) {
         default:
@@ -377,6 +385,32 @@ static int riscv_cpus_init(struct uc_struct *uc, const char *cpu_model)
     return 0;
 }
 
+static uc_err context_restore(struct uc_struct *uc, uc_context *context)
+{
+    CPURISCVState *env = uc->cpu->env_ptr;
+    const CPURISCVState *saved = (const CPURISCVState *)context->data;
+    /* MPRV and MPP choose among the entries, but for a guest's memory. */
+    target_ulong translation = MSTATUS_MXR | MSTATUS_SUM | MSTATUS_VM;
+    bool same;
+
+    if (riscv_has_ext(env, RVH)) {
+        translation = ~(target_ulong)0;
+    }
+    same =
+        !((env->mstatus ^ saved->mstatus) & translation) &&
+        UC_SAME_FIELD(env, saved, sptbr) && UC_SAME_FIELD(env, saved, satp) &&
+        UC_SAME_FIELD(env, saved, virt) && UC_SAME_FIELD(env, saved, hstatus) &&
+        UC_SAME_FIELD(env, saved, hgatp) && UC_SAME_FIELD(env, saved, vsatp) &&
+        UC_SAME_FIELD(env, saved, vsstatus) &&
+        ((!env->pmp_state.num_rules && !saved->pmp_state.num_rules) ||
+         UC_SAME_FIELD(env, saved, pmp_state));
+    memcpy(env, saved, context->context_size);
+    if (!same) {
+        tlb_flush(uc->cpu);
+    }
+    return UC_ERR_OK;
+}
+
 DEFAULT_VISIBILITY
 void uc_init(struct uc_struct *uc)
 {
@@ -390,5 +424,6 @@ void uc_init(struct uc_struct *uc)
     uc->insn_hook_validate = riscv_insn_hook_validate;
     uc->cpus_init = riscv_cpus_init;
     uc->cpu_context_size = offsetof(CPURISCVState, rdtime_fn);
+    uc->context_restore = context_restore;
     uc_common_init(uc);
 }

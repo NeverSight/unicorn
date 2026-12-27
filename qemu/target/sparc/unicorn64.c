@@ -83,12 +83,18 @@ static target_ulong *sparc_window(CPUSPARCState *env)
 static uc_err sparc_context_restore(struct uc_struct *uc, uc_context *context)
 {
     CPUSPARCState *env = uc->cpu->env_ptr;
+    const CPUSPARCState *saved = (const CPUSPARCState *)context->data;
+    bool same;
 
-    if (context->arch != uc->arch ||
-        context->context_size != uc->cpu_context_size) {
-        return UC_ERR_ARG;
-    }
+    /* Accesses that are not translated have entries of their own. */
+    same = !((env->lsu | saved->lsu) & (IMMU_E | DMMU_E)) ||
+           (UC_SAME_FIELD(env, saved, dmmu.mmu_primary_context) &&
+            UC_SAME_FIELD(env, saved, dmmu.mmu_secondary_context) &&
+            UC_SAME_FIELD(env, saved, itlb) && UC_SAME_FIELD(env, saved, dtlb));
     memcpy(env, context->data, context->context_size);
+    if (!same) {
+        tlb_flush(uc->cpu);
+    }
     env->regwptr = sparc_window(env);
     return UC_ERR_OK;
 }
