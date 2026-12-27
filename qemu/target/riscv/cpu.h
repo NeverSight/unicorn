@@ -324,7 +324,14 @@ void riscv_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
                                      int mmu_idx, MemTxAttrs attrs,
                                      MemTxResult response, uintptr_t retaddr);
 
-#define cpu_mmu_index riscv_cpu_mmu_index
+/* Every look-up of a block asks for it. */
+static inline int cpu_mmu_index(CPURISCVState *env, bool ifetch)
+{
+    /* Without MPRV every access is made with the privilege of the code. */
+    return likely(!(env->mstatus & MSTATUS_MPRV))
+               ? env->priv
+               : riscv_cpu_mmu_index(env, ifetch);
+}
 
 void riscv_cpu_swap_hypervisor_regs(CPURISCVState *env);
 int riscv_cpu_claim_interrupts(RISCVCPU *cpu, uint32_t interrupts);
@@ -372,7 +379,7 @@ static inline void cpu_get_tb_cpu_state(CPURISCVState *env, target_ulong *pc,
     /* The MMU index is that of data accesses. The code is fetched with the
      * privilege itself, which is another one under mstatus.MPRV. */
     *flags = cpu_mmu_index(env, false) | env->priv << TB_FLAGS_PRIV_SHIFT;
-    if (riscv_cpu_fp_enabled(env)) {
+    if ((env->mstatus & MSTATUS_FS) && riscv_cpu_fp_enabled(env)) {
         *flags |= env->mstatus & MSTATUS_FS;
     }
 }
