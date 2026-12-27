@@ -6,6 +6,7 @@
  *  Modified by NeverD contributors, 2026-12-23: unmapped addresses reach
  *  the memory layer instead of raising an addressing exception; MONITOR
  *  CALL.
+ *  Modified by NeverD contributors, 2026-12-27: the access-register mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -628,6 +629,16 @@ void s390x_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
     CPUS390XState *env = &cpu->env;
 
     tcg_s390_program_interrupt(env, PGM_SPECIFICATION, retaddr);
+}
+
+void HELPER(uc_s390x_access_registers)(CPUS390XState *env)
+{
+    CPUState *cs = env_cpu(env);
+
+    env->uc->invalid_error = UC_ERR_EXCEPTION;
+    cs->exception_index = EXCP_HLT;
+    cs->halted = 1;
+    cpu_loop_exit_restore(cs, GETPC());
 }
 
 void helper_uc_s390x_exit(CPUS390XState *env)

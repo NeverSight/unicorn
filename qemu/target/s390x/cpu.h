@@ -21,7 +21,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-25: the TOD clock. */
+/* Modified by NeverD contributors, 2026-12-25: the TOD clock.
+   Modified by NeverD contributors, 2026-12-27: access_register_mode. */
 
 #ifndef S390X_CPU_H
 #define S390X_CPU_H
@@ -360,10 +361,19 @@ static inline int cpu_mmu_index(CPUS390XState *env, bool ifetch)
     case PSW_ASC_HOME:
         return MMU_HOME_IDX;
     case PSW_ASC_ACCREG:
-        /* Fallthrough: access register mode is not yet supported */
+        /* Fallthrough: no access is made, see access_register_mode */
     default:
         abort();
     }
+}
+
+/* Whether instructions look their operands up through the access registers,
+ * which is not implemented: a run ends in front of the first instruction in
+ * this mode, and the API finds nothing. */
+static inline bool access_register_mode(const CPUS390XState *env)
+{
+    return (env->psw.mask & (PSW_MASK_DAT | PSW_MASK_ASC)) ==
+           (PSW_MASK_DAT | PSW_ASC_ACCREG);
 }
 
 static inline void cpu_get_tb_cpu_state(CPUS390XState* env, target_ulong *pc,

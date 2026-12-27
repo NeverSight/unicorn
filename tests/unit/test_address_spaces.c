@@ -408,10 +408,82 @@ static void test_s390x_fetch_translation(void)
     OK(uc_close(uc));
 }
 
+static void on_interrupt(uc_engine *uc, uint32_t number, void *user_data)
+{
+    ++*(unsigned *)user_data;
+    OK(uc_emu_stop(uc)); /* and is not raised again for ever */
+}
+
+/* What an instruction finds through the access registers is not implemented:
+ * the run says so, in front of the first instruction in that mode, whichever
+ * way led into it. */
+static void test_s390x_access_register_mode(void)
+{
+    /* sacf 0x200; lg %r2, 0(%r3) */
+    static const char code[] = "\xb2\x79\x02\x00\xe3\x20\x30\x00\x00\x04";
+    enum { Load = Code + 4, End = Load + 6 };
+    uint64_t physical, mask, pc, value;
+    unsigned interrupts;
+    uint8_t byte = 0;
+    uc_engine *uc;
+    uc_hook hook;
+    uc_err err;
+
+    if (!uc_arch_supported(UC_ARCH_S390X)) {
+        return;
+    }
+    for (int way = 0; way < 2; way++) {
+        const uint64_t begin = way ? Load : Code;
+
+        uc = open_s390x(code, sizeof(code) - 1);
+        interrupts = 0;
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, &interrupts, 1,
+                       0));
+        write_reg(uc, UC_S390X_REG_R2, 1);
+        write_reg(uc, UC_S390X_REG_PSWM,
+                  psw_mask(Dat, way ? AccessRegisterMode : PrimaryMode));
+        err = uc_emu_start(uc, begin, Load, 0, 0);
+        mask = read_reg(uc, UC_S390X_REG_PSWM);
+        TEST_CHECK(err == UC_ERR_OK && (mask >> 46 & 3) == AccessRegisterMode);
+        TEST_MSG("way %d, into the mode: %s, PSW mask %llx", way,
+                 uc_strerror(err), (unsigned long long)mask);
+        for (int counted = 0; counted < 2; counted++) {
+            err = uc_emu_start(uc, Load, End, 0, counted);
+            pc = read_reg(uc, UC_S390X_REG_PC);
+            value = read_reg(uc, UC_S390X_REG_R2);
+            TEST_CHECK(err == UC_ERR_EXCEPTION && !interrupts && pc == Load &&
+                       value == 1);
+            TEST_MSG("way %d: %s, PC %llx, register %llx, %u interrupts", way,
+                     uc_strerror(err), (unsigned long long)pc,
+                     (unsigned long long)value, interrupts);
+        }
+
+        /* Nor has the API an answer, but for a fetch. */
+        uc_assert_err(UC_ERR_READ_PROT,
+                      uc_vmem_translate(uc, Virtual, UC_PROT_READ, &physical));
+        uc_assert_err(UC_ERR_WRITE_PROT,
+                      uc_vmem_translate(uc, Virtual, UC_PROT_WRITE, &physical));
+        uc_assert_err(UC_ERR_READ_PROT,
+                      uc_vmem_read(uc, Virtual, UC_PROT_READ, &byte, 1));
+        uc_assert_err(UC_ERR_WRITE_PROT,
+                      uc_vmem_write(uc, Virtual, UC_PROT_WRITE, &byte, 1));
+        check_address(uc, "s390x, access registers", Virtual, UC_PROT_EXEC,
+                      Primary);
+
+        /* Without translation there is nothing to look up. */
+        write_reg(uc, UC_S390X_REG_PSWM, psw_mask(Real, AccessRegisterMode));
+        OK(uc_mem_write(uc, Virtual, in_primary, sizeof(in_primary)));
+        OK(uc_emu_start(uc, Load, End, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_S390X_REG_R2) == loaded(in_primary));
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_read_for_each_access", test_read_for_each_access},
     {"test_wide_physical_address", test_wide_physical_address},
     {"test_page_tables_behind_4g", test_page_tables_behind_4g},
     {"test_ppc_fetch_translation", test_ppc_fetch_translation},
     {"test_s390x_fetch_translation", test_s390x_fetch_translation},
+    {"test_s390x_access_register_mode", test_s390x_access_register_mode},
     {NULL, NULL}};

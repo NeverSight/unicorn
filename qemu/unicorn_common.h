@@ -33,10 +33,19 @@ static inline bool cpu_physical_mem_read(AddressSpace *as, hwaddr addr,
     return cpu_physical_memory_rw(as, addr, (void *)buf, len, 0);
 }
 
-/* The MMU index that the guest makes an access of this kind with. */
+/* The MMU index that the guest makes an access of this kind with, or -1 if it
+ * makes none. */
 static inline int access_mmu_index(struct uc_struct *uc, uint32_t prot)
 {
-    return cpu_mmu_index(uc->cpu->env_ptr, prot == UC_PROT_EXEC);
+    CPUArchState *env = uc->cpu->env_ptr;
+    const bool ifetch = prot == UC_PROT_EXEC;
+
+#ifdef TARGET_S390X
+    if (!ifetch && access_register_mode(env)) {
+        return -1;
+    }
+#endif
+    return cpu_mmu_index(env, ifetch);
 }
 
 static bool cpu_virtual_mem_read(struct uc_struct *uc, vaddr addr, uint32_t prot, uint8_t *buf, int len)
@@ -53,6 +62,9 @@ static bool cpu_virtual_mem_read(struct uc_struct *uc, vaddr addr, uint32_t prot
      */
     assert((addr & TARGET_PAGE_MASK) == ((addr + len - 1) & TARGET_PAGE_MASK));
 
+    if (mmu_idx < 0) {
+        return false;
+    }
     switch(prot) {
     case UC_PROT_READ:
         access_type = MMU_DATA_LOAD;
@@ -89,6 +101,9 @@ static bool cpu_virtual_to_physical(struct uc_struct *uc, vaddr addr, uint32_t p
     MMUAccessType access_type;
     int mmu_idx = access_mmu_index(uc, prot);
 
+    if (mmu_idx < 0) {
+        return false;
+    }
     switch(prot) {
     case UC_PROT_READ:
         access_type = MMU_DATA_LOAD;
