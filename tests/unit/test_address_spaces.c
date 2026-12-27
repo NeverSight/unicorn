@@ -3,6 +3,8 @@
  * Unicorn unit tests. */
 #include "unicorn_test.h"
 
+enum { Page = 0x1000 };
+
 static uint64_t read_reg(uc_engine *uc, int reg)
 {
     uint64_t value = 0;
@@ -14,6 +16,24 @@ static uint64_t read_reg(uc_engine *uc, int reg)
 static void write_reg(uc_engine *uc, int reg, uint64_t value)
 {
     OK(uc_reg_write(uc, reg, &value));
+}
+
+/* What the API finds at an address, for an access of each kind. */
+static void check_address(uc_engine *uc, const char *name, uint64_t address,
+                          uc_prot prot, uint64_t expected)
+{
+    uint64_t physical = 0;
+    uint8_t byte = 0, want = 0;
+    uc_err err = uc_vmem_translate(uc, address, prot, &physical);
+
+    TEST_CHECK(err == UC_ERR_OK && physical == expected);
+    TEST_MSG("%s, access %d: %s, %llx, not %llx", name, prot, uc_strerror(err),
+             (unsigned long long)physical, (unsigned long long)expected);
+    OK(uc_mem_read(uc, expected, &want, 1));
+    err = uc_vmem_read(uc, address, prot, &byte, 1);
+    TEST_CHECK(err == UC_ERR_OK && byte == want);
+    TEST_MSG("%s, access %d: %s, a byte %02x, not %02x", name, prot,
+             uc_strerror(err), byte, want);
 }
 
 /* The API reads the bytes of a page for the kinds of access that it permits,
@@ -266,8 +286,132 @@ static void test_page_tables_behind_4g(void)
     }
 }
 
+/* Instructions are translated by a block of the memory management unit, data
+ * is not translated. */
+static void test_ppc_fetch_translation(void)
+{
+    enum { Code = 0x10000, Virtual = 0x40000000, Physical = 0x100000 };
+    /* mtspr IBAT0U, r3; mtspr IBAT0L, r4 */
+    static const char code[] = "\x7c\x70\x83\xa6\x7c\x91\x83\xa6";
+    uc_engine *uc;
+
+    if (!uc_arch_supported(UC_ARCH_PPC)) {
+        return;
+    }
+    OK(uc_open(UC_ARCH_PPC, UC_MODE_PPC32 | UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Physical, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Virtual, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code) - 1));
+    OK(uc_mem_write(uc, Physical, "\x11", 1));
+    OK(uc_mem_write(uc, Virtual, "\x22", 1));
+    write_reg(uc, UC_PPC_REG_3, Virtual | 3);  /* 128 KB, valid */
+    write_reg(uc, UC_PPC_REG_4, Physical | 2); /* read and write */
+    OK(uc_emu_start(uc, Code, Code + sizeof(code) - 1, 0, 0));
+    write_reg(uc, UC_PPC_REG_MSR, 0x20); /* IR */
+
+    check_address(uc, "PowerPC", Virtual, UC_PROT_EXEC, Physical);
+    check_address(uc, "PowerPC", Virtual, UC_PROT_READ, Virtual);
+    check_address(uc, "PowerPC", Virtual, UC_PROT_WRITE, Virtual);
+    OK(uc_close(uc));
+}
+
+/* The address spaces of s390x: the page at Virtual is that at Primary, or that
+ * at Secondary. The code is where its address says in both. */
+enum {
+    Code = 0x10000,
+    Virtual = 0x20000,
+    Tables = 0x30000, /* one segment and one page table for each space */
+    Primary = 0x40000,
+    Secondary = 0x50000,
+};
+
+enum { Real = 0, Dat = 1 };
+enum { PrimaryMode = 0, AccessRegisterMode = 1, SecondaryMode = 2 };
+
+static const char in_primary[] = "a word in the primary space";
+static const char in_secondary[] = "a word in the secondary one";
+
+static uint64_t psw_mask(int dat, int mode)
+{
+    return (uint64_t)dat << 58 | (uint64_t)mode << 46 | (uint64_t)3 << 31;
+}
+
+static void put64(uc_engine *uc, uint64_t address, uint64_t value)
+{
+    uint8_t bytes[8];
+
+    for (int i = 0; i < 8; i++) {
+        bytes[i] = (uint8_t)(value >> (56 - 8 * i));
+    }
+    OK(uc_mem_write(uc, address, bytes, sizeof(bytes)));
+}
+
+static uint64_t loaded(const char *bytes)
+{
+    uint64_t value = 0;
+
+    for (int i = 0; i < 8; i++) {
+        value = value << 8 | (uint8_t)bytes[i];
+    }
+    return value;
+}
+
+static uc_engine *open_s390x(const char *code, size_t size)
+{
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_S390X, UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_mem_map(uc, 0, 2 * Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Tables, 4 * Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Primary, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Secondary, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Virtual, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, size));
+    OK(uc_mem_write(uc, Primary, in_primary, sizeof(in_primary)));
+    OK(uc_mem_write(uc, Secondary, in_secondary, sizeof(in_secondary)));
+    for (int space = 0; space < 2; space++) {
+        const uint64_t segments = Tables + space * 2 * Page;
+        const uint64_t pages = segments + Page;
+
+        put64(uc, segments, pages);
+        put64(uc, pages + Code / Page * 8, Code);
+        put64(uc, pages + Virtual / Page * 8, space ? Secondary : Primary);
+        write_reg(uc, space ? UC_S390X_REG_CR7 : UC_S390X_REG_CR1, segments);
+    }
+    write_reg(uc, UC_S390X_REG_R3, Virtual);
+    return uc;
+}
+
+static void test_s390x_fetch_translation(void)
+{
+    /* lg %r2, 0(%r3) */
+    static const char code[] = "\xe3\x20\x30\x00\x00\x04";
+    uc_engine *uc;
+
+    if (!uc_arch_supported(UC_ARCH_S390X)) {
+        return;
+    }
+    uc = open_s390x(code, sizeof(code) - 1);
+    write_reg(uc, UC_S390X_REG_PSWM, psw_mask(Dat, SecondaryMode));
+    check_address(uc, "s390x, secondary", Virtual, UC_PROT_EXEC, Primary);
+    check_address(uc, "s390x, secondary", Virtual, UC_PROT_READ, Secondary);
+    check_address(uc, "s390x, secondary", Virtual, UC_PROT_WRITE, Secondary);
+    OK(uc_emu_start(uc, Code, Code + sizeof(code) - 1, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_S390X_REG_R2) == loaded(in_secondary));
+    write_reg(uc, UC_S390X_REG_PSWM, psw_mask(Dat, PrimaryMode));
+    check_address(uc, "s390x, primary", Virtual, UC_PROT_EXEC, Primary);
+    check_address(uc, "s390x, primary", Virtual, UC_PROT_READ, Primary);
+    OK(uc_emu_start(uc, Code, Code + sizeof(code) - 1, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_S390X_REG_R2) == loaded(in_primary));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_read_for_each_access", test_read_for_each_access},
     {"test_wide_physical_address", test_wide_physical_address},
     {"test_page_tables_behind_4g", test_page_tables_behind_4g},
+    {"test_ppc_fetch_translation", test_ppc_fetch_translation},
+    {"test_s390x_fetch_translation", test_s390x_fetch_translation},
     {NULL, NULL}};
