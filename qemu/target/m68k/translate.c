@@ -34,7 +34,10 @@
    registers and flags behind its last access; a TRAP that a hook takes goes
    on behind the instruction; a block goes on to another page by a look-up.
    Modified by NeverD contributors, 2026-12-26: WDEBUG is an illegal
-   instruction; RTE is a helper. */
+   instruction; RTE is a helper; A7 as the operand of an instruction that
+   changes it; bits that the 68000 family does not look at; traps behind
+   divisions and CHK; packed decimal instructions on any byte; MULx.L into
+   one register; address errors. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -2633,7 +2636,10 @@ DISAS_INSN(cas)
 
     switch (extract32(insn, 3, 3)) {
     case 3: /* Indirect postincrement.  */
-        tcg_gen_addi_i32(tcg_ctx, AREG(insn, 0), addr, opsize_bytes(opsize));
+        /* A byte takes the stack pointer to the next word. */
+        tcg_gen_addi_i32(
+            tcg_ctx, AREG(insn, 0), addr,
+            opsize == OS_BYTE && REG(insn, 0) == 7 ? 2 : opsize_bytes(opsize));
         break;
     case 4: /* Indirect predecrememnt.  */
         tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), addr);
@@ -3120,7 +3126,12 @@ static void gen_link(DisasContext *s, uint16_t insn, int32_t offset)
     reg = AREG(insn, 0);
     tmp = tcg_temp_new(tcg_ctx);
     tcg_gen_subi_i32(tcg_ctx, tmp, QREG_SP, 4);
-    gen_store(s, OS_LONG, tmp, reg, IS_USER(s));
+    /* LINK A7 stores A7 as it was, but on the 68040 as it is now. */
+    gen_store(s, OS_LONG, tmp,
+              (insn & 7) == 7 && m68k_feature(s->env, M68K_FEATURE_M68040)
+                  ? tmp
+                  : reg,
+              IS_USER(s));
     if ((insn & 7) != 7) {
         tcg_gen_mov_i32(tcg_ctx, reg, tmp);
     }
@@ -3155,8 +3166,9 @@ DISAS_INSN(unlk)
     reg = AREG(insn, 0);
     tcg_gen_mov_i32(tcg_ctx, src, reg);
     tmp = gen_load(s, OS_LONG, src, 0, IS_USER(s));
-    tcg_gen_mov_i32(tcg_ctx, reg, tmp);
+    /* The loaded register comes last: of A7 it is what stays. */
     tcg_gen_addi_i32(tcg_ctx, QREG_SP, src, 4);
+    tcg_gen_mov_i32(tcg_ctx, reg, tmp);
     tcg_temp_free(tcg_ctx, src);
     tcg_temp_free(tcg_ctx, tmp);
 }
@@ -3202,14 +3214,12 @@ DISAS_INSN(pack)
     TCGv hi = tcg_temp_new(tcg_ctx);
 
     if (insn & 8) {
-        TCGv lo_byte = gen_ea_mode(env, s, 4, REG(insn, 0), OS_BYTE,
-                                   tcg_ctx->NULL_QREG, NULL, EA_LOADU,
-                                   IS_USER(s));
-        TCGv hi_byte = gen_ea_mode(env, s, 4, REG(insn, 0), OS_BYTE,
-                                   tcg_ctx->NULL_QREG, NULL, EA_LOADU,
-                                   IS_USER(s));
+        /* Both digits are one word, also behind the stack pointer. */
+        TCGv digits =
+            gen_ea_mode(env, s, 4, REG(insn, 0), OS_WORD, tcg_ctx->NULL_QREG,
+                        NULL, EA_LOADU, IS_USER(s));
 
-        tcg_gen_deposit_i32(tcg_ctx, src, lo_byte, hi_byte, 8, 8);
+        tcg_gen_mov_i32(tcg_ctx, src, digits);
     } else {
         tcg_gen_mov_i32(tcg_ctx, src, DREG(insn, 0));
     }
@@ -3248,10 +3258,7 @@ DISAS_INSN(unpk)
     tcg_gen_or_i32(tcg_ctx, word, word, hi);
     tcg_gen_addi_i32(tcg_ctx, word, word, adj);
     if (insn & 8) {
-        gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, word, NULL, EA_STORE,
-                    IS_USER(s));
-        tcg_gen_shri_i32(tcg_ctx, hi, word, 8);
-        gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, hi, NULL, EA_STORE,
+        gen_ea_mode(env, s, 4, REG(insn, 9), OS_WORD, word, NULL, EA_STORE,
                     IS_USER(s));
     } else {
         tcg_gen_deposit_i32(tcg_ctx, DREG(insn, 9), DREG(insn, 9), word, 0,
@@ -3363,6 +3370,13 @@ DISAS_INSN(jump)
     }
     if ((insn & 0x40) == 0) {
         /* jsr */
+        if ((insn & 0x3f) == 0x17) {
+            /* (A7): the stack pointer before the push */
+            TCGv target = mark_to_release(s, tcg_temp_new(tcg_ctx));
+
+            tcg_gen_mov_i32(tcg_ctx, target, tmp);
+            tmp = target;
+        }
         gen_push(s, tcg_const_i32(tcg_ctx, s->pc));
     }
     gen_jmp(s, tmp);
