@@ -1,4 +1,4 @@
-/* Original m68k trap tests, NeverD contributors,
+/* Original m68k trap and address error tests, NeverD contributors,
  * 2026-12-26. Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
@@ -321,6 +321,209 @@ static void test_m68k_division_keeps_computed_flags(void)
     }
 }
 
+/* No model fetches an instruction from an odd address. */
+static void test_m68k_odd_instruction_address(void)
+{
+    static const struct {
+        const char *name;
+        uint16_t words[3];
+        int n;
+        uint32_t target; /* 0: A0 + 1 */
+        int models;
+    } cases[] = {
+        {"jmp (a0)", {0x4ed0}, 1, 0, -1},
+        {"jsr (a0)", {0x4e90}, 1, 0, -1},
+        {"rts", {0x4e75}, 1, 0, -1},
+        {"bra.b", {0x6003}, 1, Code + 5, -1},
+        {"bsr.w", {0x6100, 0x0101}, 2, Code + 0x103, -1},
+        {"beq.b", {0x6703}, 1, Code + 5,
+         ~((1 << UC_CPU_M68K_M68040) | (1 << UC_CPU_M68K_M68060))},
+        /* The 68000 has no long branches: ff is a displacement of -1. */
+        {"bra.b, ff", {0x60ff}, 1, Code + 1, 1 << UC_CPU_M68K_M68000},
+        {"beq.b, ff", {0x67ff}, 1, Code + 1, 1 << UC_CPU_M68K_M68000},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int model = 0; model < UC_CPU_M68K_ENDING; model++) {
+            static const uint16_t odd[] = {0, Data + 1};
+            const uint32_t target =
+                cases[i].target ? cases[i].target : Data + 1;
+            Interrupt seen = {-1, 0, 0};
+            uc_engine *uc;
+            uc_hook hook;
+
+            if (!(cases[i].models & (1 << model))) {
+                continue;
+            }
+            uc = open_model(model, cases[i].words, cases[i].n);
+            write_words(uc, Stack, odd, 2);
+            write_reg(uc, UC_M68K_REG_A0, Data + 1);
+            write_reg(uc, UC_M68K_REG_SR, 0x2704);
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt_stop, &seen,
+                           1, 0));
+            OK(uc_emu_start(uc, Code, 0, 0, 4));
+            TEST_CHECK(seen.intno == 3 && seen.pc == target);
+            TEST_MSG("%s, model %d: interrupt %d at %x", cases[i].name, model,
+                     seen.intno, seen.pc);
+            OK(uc_close(uc));
+
+            /* It is where the run ends if that is its end. */
+            uc = open_model(model, cases[i].words, cases[i].n);
+            write_words(uc, Stack, odd, 2);
+            write_reg(uc, UC_M68K_REG_A0, Data + 1);
+            write_reg(uc, UC_M68K_REG_SR, 0x2704);
+            OK(uc_emu_start(uc, Code, target, 0, 4));
+            TEST_CHECK(read_reg(uc, UC_M68K_REG_PC) == target);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* The 68040 and the 68060 find an odd displacement of a branch that is not
+ * taken, too. The others go on behind it. */
+static void test_m68k_odd_branch_not_taken(void)
+{
+    static const struct {
+        const char *name;
+        uint16_t words[2];
+        int n;
+    } cases[] = {
+        {"bne.b", {0x6603}, 1},
+        {"bne.w", {0x6600, 0x0101}, 2},
+        {"dbf d0", {0x51c8, 0x0101}, 2},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int model = 0; model < UC_CPU_M68K_ENDING; model++) {
+            const bool found =
+                model == UC_CPU_M68K_M68040 || model == UC_CPU_M68K_M68060;
+            Interrupt seen = {-1, 0, 0};
+            uc_engine *uc;
+            uc_hook hook;
+
+            if (i == 2 && !(ANY_OF_68K & (1 << model))) {
+                continue; /* ColdFire has no DBcc */
+            }
+            uc = open_model(model, cases[i].words, cases[i].n);
+            write_reg(uc, UC_M68K_REG_SR, 0x2704);
+            write_reg(uc, UC_M68K_REG_D0, 0);
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt_stop, &seen,
+                           1, 0));
+            OK(uc_emu_start(uc, Code, Code + 2 * cases[i].n + 6, 0, 0));
+            TEST_CHECK(seen.intno == (found ? 3 : -1));
+            TEST_CHECK(read_reg(uc, UC_M68K_REG_PC) ==
+                       (found ? Code : Code + 2 * cases[i].n + 6));
+            TEST_MSG("%s, model %d: interrupt %d, PC %x", cases[i].name, model,
+                     seen.intno, read_reg(uc, UC_M68K_REG_PC));
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* The 68000 has words and long words at even addresses only. The others
+ * access them anywhere. */
+static void test_m68k_odd_operand_address(void)
+{
+    static const struct {
+        const char *name;
+        uint16_t words[2];
+        int n;
+        bool byte;
+    } cases[] = {
+        {"move.w (a0),d1", {0x3210}, 1, false},
+        {"move.l (a0),d1", {0x2210}, 1, false},
+        {"move.b (a0),d1", {0x1210}, 1, true},
+        {"move.w d0,(a0)", {0x3080}, 1, false},
+        {"move.l d0,(a0)", {0x2080}, 1, false},
+        {"move.b d0,(a0)", {0x1080}, 1, true},
+        {"add.w d0,(a0)", {0xd150}, 1, false},
+        {"tst.w (a0)", {0x4a50}, 1, false},
+        {"movem.l (a0),d1-d2", {0x4cd0, 6}, 2, false},
+        {"movem.l d1-d2,(a0)", {0x48d0, 6}, 2, false},
+        {"pea (a0)", {0x4850}, 1, false},
+        {"rts", {0x4e75}, 1, false},
+        {"link a0", {0x4e50, 0}, 2, false},
+        {"unlk a0", {0x4e58}, 1, false},
+        {"rte", {0x4e73}, 1, false},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int model = 0; model < UC_CPU_M68K_ENDING; model++) {
+            const bool fails = model == UC_CPU_M68K_M68000 && !cases[i].byte;
+            /* the frame of RTE in the format of the model */
+            static const uint16_t frame[] = {0x4000, 0x2700, 0, 0, 0};
+            Interrupt seen = {-1, 0, 0};
+            uc_engine *uc;
+            uc_hook hook;
+
+            if (cases[i].words[0] == 0xd150 && model == UC_CPU_M68K_M5206) {
+                continue; /* ADD.L alone */
+            }
+            if (cases[i].words[0] == 0x4e73 && model != UC_CPU_M68K_M68000) {
+                continue;
+            }
+            uc = open_model(model, cases[i].words, cases[i].n);
+            write_words(uc, Stack, frame, 5);
+            write_reg(uc, UC_M68K_REG_A0, Data + 1);
+            write_reg(uc, UC_M68K_REG_A7, Stack + 1);
+            write_reg(uc, UC_M68K_REG_D0, 0x55667788);
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt_stop, &seen,
+                           1, 0));
+            OK(uc_emu_start(uc, Code, 0, 0, 1));
+            if (cases[i].words[0] == 0xd150 && seen.intno == 4) {
+                OK(uc_close(uc));
+                continue; /* ColdFire has ADD.L alone */
+            }
+            TEST_CHECK(seen.intno == (fails ? 3 : -1));
+            TEST_MSG("%s, model %d: interrupt %d", cases[i].name, model,
+                     seen.intno);
+            if (fails) {
+                /* in front of the instruction, which has done nothing */
+                TEST_CHECK(seen.pc == Code &&
+                           read_reg(uc, UC_M68K_REG_A0) == Data + 1 &&
+                           read_reg(uc, UC_M68K_REG_A7) == Stack + 1 &&
+                           read_reg(uc, UC_M68K_REG_D1) == 0);
+                TEST_MSG("%s: PC %x", cases[i].name, seen.pc);
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* ColdFire calls an index word that it does not have an address error. */
+static void test_m68k_coldfire_index_words(void)
+{
+    static const struct {
+        uint16_t index; /* behind move.l (0,a0,d0),d1 */
+        int intno_v2, intno_v4;
+    } cases[] = {
+        {0x0800, -1, -1}, /* d0.l */
+        {0x0c00, -1, -1}, /* d0.l*4 */
+        {0x0000, 3, 3},   /* d0.w */
+        {0x0e00, 3, -1},  /* d0.l*8, which takes an FPU */
+        {0x0910, 3, 3},   /* the full format */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int v4 = 0; v4 < 2; v4++) {
+            const uint16_t words[] = {0x2230, cases[i].index};
+            const int want = v4 ? cases[i].intno_v4 : cases[i].intno_v2;
+            uc_engine *uc = open_model(
+                v4 ? UC_CPU_M68K_CFV4E : UC_CPU_M68K_M5208, words, 2);
+            Interrupt seen = {-1, 0, 0};
+            uc_hook hook;
+
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt_stop, &seen,
+                           1, 0));
+            OK(uc_emu_start(uc, Code, 0, 0, 1));
+            TEST_CHECK(seen.intno == want && (want < 0 || seen.pc == Code));
+            TEST_MSG("%04x, V%d: interrupt %d at %x", cases[i].index,
+                     v4 ? 4 : 2, seen.intno, seen.pc);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {
     {"test_m68k_traps_behind_instructions",
      test_m68k_traps_behind_instructions},
@@ -329,5 +532,9 @@ TEST_LIST = {
     {"test_m68k_flags_of_chk", test_m68k_flags_of_chk},
     {"test_m68k_division_keeps_computed_flags",
      test_m68k_division_keeps_computed_flags},
+    {"test_m68k_odd_instruction_address", test_m68k_odd_instruction_address},
+    {"test_m68k_odd_branch_not_taken", test_m68k_odd_branch_not_taken},
+    {"test_m68k_odd_operand_address", test_m68k_odd_operand_address},
+    {"test_m68k_coldfire_index_words", test_m68k_coldfire_index_words},
     {NULL, NULL},
 };

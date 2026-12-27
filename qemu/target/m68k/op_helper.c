@@ -44,6 +44,15 @@ static void cf_rte(CPUM68KState *env, uintptr_t ra)
     cpu_m68k_set_sr(env, fmt);
 }
 
+/* Of the 68000, whose words are at even addresses */
+void m68k_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
+                                  MMUAccessType access_type, int mmu_idx,
+                                  uintptr_t retaddr)
+{
+    cs->exception_index = EXCP_ADDRESS;
+    cpu_loop_exit_restore(cs, retaddr);
+}
+
 static void m68k_rte(CPUM68KState *env, uintptr_t ra)
 {
     int stack = env->current_sp;
@@ -63,6 +72,10 @@ static void m68k_rte(CPUM68KState *env, uintptr_t ra)
             stack = m68k_active_stack(env, sr);
         }
         sp = &stacks[stack];
+        if ((*sp & 1) && m68k_words_are_aligned(env)) {
+            m68k_cpu_do_unaligned_access(env_cpu(env), *sp, MMU_DATA_LOAD,
+                                         MMU_KERNEL_IDX, ra);
+        }
         sr = cpu_lduw_mmuidx_ra(env, *sp, MMU_KERNEL_IDX, ra);
         pc = cpu_ldl_mmuidx_ra(env, *sp + 2, MMU_KERNEL_IDX, ra);
         if (!m68k_feature(env, M68K_FEATURE_QUAD_MULDIV)) {

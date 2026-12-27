@@ -140,6 +140,7 @@ typedef struct DisasContext {
     int release_count;
     TCGv release[MAX_TO_RELEASE];
     uint16_t insn; /* first word of the instruction being translated */
+    MemOp align;   /* of words and long words */
 
     // Unicorn
     struct uc_struct *uc;
@@ -374,12 +375,12 @@ static inline TCGv gen_load(DisasContext *s, int opsize, TCGv addr,
         break;
     case OS_WORD:
         if (sign)
-            tcg_gen_qemu_ld16s(tcg_ctx, tmp, addr, index);
+            tcg_gen_qemu_ld_tl(tcg_ctx, tmp, addr, index, MO_TESW | s->align);
         else
-            tcg_gen_qemu_ld16u(tcg_ctx, tmp, addr, index);
+            tcg_gen_qemu_ld_tl(tcg_ctx, tmp, addr, index, MO_TEUW | s->align);
         break;
     case OS_LONG:
-        tcg_gen_qemu_ld32u(tcg_ctx, tmp, addr, index);
+        tcg_gen_qemu_ld_tl(tcg_ctx, tmp, addr, index, MO_TEUL | s->align);
         break;
     default:
         g_assert_not_reached();
@@ -397,10 +398,10 @@ static inline void gen_store(DisasContext *s, int opsize, TCGv addr, TCGv val,
         tcg_gen_qemu_st8(tcg_ctx, val, addr, index);
         break;
     case OS_WORD:
-        tcg_gen_qemu_st16(tcg_ctx, val, addr, index);
+        tcg_gen_qemu_st_tl(tcg_ctx, val, addr, index, MO_TEUW | s->align);
         break;
     case OS_LONG:
-        tcg_gen_qemu_st32(tcg_ctx, val, addr, index);
+        tcg_gen_qemu_st_tl(tcg_ctx, val, addr, index, MO_TEUL | s->align);
         break;
     default:
         g_assert_not_reached();
@@ -500,8 +501,17 @@ static TCGv gen_lea_indexed(CPUM68KState *env, DisasContext *s, TCGv base)
     offset = s->pc;
     ext = read_im16(env, s);
 
-    if ((ext & 0x800) == 0 && !m68k_feature(s->env, M68K_FEATURE_WORD_INDEX))
+    if (((ext & 0x800) == 0 &&
+         !m68k_feature(s->env, M68K_FEATURE_WORD_INDEX)) ||
+        ((ext & 0x100) != 0 && !m68k_feature(s->env, M68K_FEATURE_M68000) &&
+         !m68k_feature(s->env, M68K_FEATURE_EXT_FULL)) ||
+        ((ext & 0x700) == 0x600 && !m68k_feature(s->env, M68K_FEATURE_M68000) &&
+         !m68k_feature(s->env, M68K_FEATURE_CF_FPU))) {
+        /* ColdFire calls a word index, the full format and, without an FPU,
+         * the scale of 8 an address error. */
+        gen_exception(s, s->base.pc_next, EXCP_ADDRESS);
         return tcg_ctx->NULL_QREG;
+    }
 
     if (m68k_feature(s->env, M68K_FEATURE_M68000) &&
         !m68k_feature(s->env, M68K_FEATURE_SCALED_INDEX)) {
@@ -512,9 +522,6 @@ static TCGv gen_lea_indexed(CPUM68KState *env, DisasContext *s, TCGv base)
 
     if (ext & 0x100) {
         /* full extension word format */
-        if (!m68k_feature(s->env, M68K_FEATURE_EXT_FULL))
-            return tcg_ctx->NULL_QREG;
-
         if ((ext & 0x30) > 0x10) {
             /* base displacement */
             if ((ext & 0x30) == 0x20) {
@@ -1668,6 +1675,21 @@ DISAS_INSN(scc)
     tcg_temp_free(tcg_ctx, tmp);
 }
 
+/*
+ * The 68040 and the 68060 take the address error for an odd displacement of a
+ * conditional branch that is not taken, too. The other models and the branches
+ * that are taken find it at the target.
+ */
+static bool gen_odd_branch(DisasContext *s, int32_t offset)
+{
+    if ((offset & 1) && (m68k_feature(s->env, M68K_FEATURE_M68040) ||
+                         m68k_feature(s->env, M68K_FEATURE_M68060))) {
+        gen_exception(s, s->base.pc_next, EXCP_ADDRESS);
+        return true;
+    }
+    return false;
+}
+
 DISAS_INSN(dbcc)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -1680,6 +1702,9 @@ DISAS_INSN(dbcc)
     reg = DREG(insn, 0);
     base = s->pc;
     offset = (int16_t)read_im16(env, s);
+    if (gen_odd_branch(s, offset)) {
+        return;
+    }
     l1 = gen_new_label(tcg_ctx);
     gen_jmpcc(s, (insn >> 8) & 0xf, l1);
 
@@ -3428,8 +3453,13 @@ DISAS_INSN(branch)
     offset = (int8_t)insn;
     if (offset == 0) {
         offset = (int16_t)read_im16(env, s);
-    } else if (offset == -1) {
+    } else if (offset == -1 && !(m68k_feature(s->env, M68K_FEATURE_M68000) &&
+                                 !m68k_feature(s->env, M68K_FEATURE_BCCL))) {
+        /* The 68000 has no long branches: -1 is one of its displacements. */
         offset = read_im32(env, s);
+    }
+    if (op > 1 && gen_odd_branch(s, offset)) {
+        return;
     }
     if (op == 1) {
         /* bsr */
@@ -5918,6 +5948,9 @@ DISAS_INSN(fbcc)
     if (insn & (1 << 6)) {
         offset = (offset << 16) | read_im16(env, s);
     }
+    if (gen_odd_branch(s, offset)) {
+        return;
+    }
 
     l1 = gen_new_label(tcg_ctx);
     update_cc_op(s);
@@ -5947,6 +5980,9 @@ DISAS_INSN(fdbcc)
     offset = (int16_t)read_im16(env, s);
     if (!fpu_predicate_valid(cond)) {
         disas_undef_fpu(env, s, insn);
+        return;
+    }
+    if (gen_odd_branch(s, offset)) {
         return;
     }
     done = gen_new_label(tcg_ctx);
@@ -6749,6 +6785,7 @@ void register_m68k_insns (CPUM68KState *env)
     BASE(branch,    6000, f000);
     /* Disable long branch instructions, then add back the ones we want.  */
     BASE(undef,     60ff, f0ff); /* All long branches.  */
+    INSN(branch,    60ff, f0ff, M68000); /* the 68000's to an odd address */
     INSN(branch,    60ff, f0ff, CF_ISA_B);
     INSN(undef,     60ff, ffff, CF_ISA_B); /* bra.l */
     INSN(branch,    60ff, ffff, BRAL);
@@ -6882,6 +6919,7 @@ static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->cc_op_synced = 1;
     dc->done_mac = 0;
     dc->writeback_mask = 0;
+    dc->align = m68k_words_are_aligned(env) ? MO_ALIGN_2 : MO_UNALN;
     init_release_array(dc);
 }
 
@@ -6981,6 +7019,14 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(uc, dc->pc)) {
         gen_exception(dc, dc->pc, EXCP_HLT);
+        return;
+    }
+
+    if (dc->pc & 1) {
+        /* No model fetches an instruction from an odd address. */
+        gen_exception(dc, dc->pc, EXCP_ADDRESS);
+        dc->pc += 2;
+        dc->base.pc_next = dc->pc;
         return;
     }
 

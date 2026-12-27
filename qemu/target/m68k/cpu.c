@@ -22,7 +22,8 @@
    on every model but the 68000; the 68020 and later have TRAPcc and the
    68010 and 68020 instruction sets.
    Modified by NeverD contributors, 2026-12-25: A7 is the user stack pointer
-   at first. */
+   at first.
+   Modified by NeverD contributors, 2026-12-26: do_unaligned_access. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -250,6 +251,7 @@ static void m68k_cpu_class_init(CPUClass *c)
     cc->cpu_exec_interrupt = m68k_cpu_exec_interrupt;
     cc->set_pc = m68k_cpu_set_pc;
     cc->tlb_fill_cpu = m68k_cpu_tlb_fill;
+    cc->do_unaligned_access = m68k_cpu_do_unaligned_access;
     cc->get_phys_page_debug = m68k_cpu_get_phys_page_debug;
     cc->tcg_initialize = m68k_tcg_init;
 }
