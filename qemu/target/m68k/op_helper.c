@@ -22,7 +22,9 @@
 /* Modified by NeverD contributors, 2026-12-25: a DIVS that overflows does not
    trap on the host. */
 /* Modified by NeverD contributors, 2026-12-26: RTE is a helper that can start
-   over, and finds the frame behind a throwaway one on the right stack. */
+   over, and finds the frame behind a throwaway one on the right stack; the
+   traps of divisions and CHK behind the instruction, and their flags; address
+   errors of the 68000. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -430,40 +432,139 @@ void HELPER(raise_exception)(CPUM68KState *env, uint32_t tt)
     raise_exception(env, tt);
 }
 
-void HELPER(divuw)(CPUM68KState *env, int destr, uint32_t den)
+/*
+ * What a model makes of the flags that the manual of the 68000 family leaves
+ * open: at a division by zero, at the overflow of a division, and for CHK.
+ * They are what the CPU tester of WinUAE has found on the chips. ColdFire's
+ * manual leaves none open.
+ */
+typedef enum {
+    FLAGS_COLDFIRE,
+    FLAGS_68000,
+    FLAGS_68020, /* and the 68030 */
+    FLAGS_68040, /* and the 68060: most of them stay as they were */
+} OpenFlags;
+
+static OpenFlags open_flags(CPUM68KState *env)
+{
+    if (!m68k_feature(env, M68K_FEATURE_M68000)) {
+        return FLAGS_COLDFIRE;
+    }
+    if (m68k_feature(env, M68K_FEATURE_M68040) ||
+        m68k_feature(env, M68K_FEATURE_M68060)) {
+        return FLAGS_68040;
+    }
+    return m68k_feature(env, M68K_FEATURE_M68020_ISA) ? FLAGS_68020
+                                                      : FLAGS_68000;
+}
+
+/*
+ * A trap that the 68000 family takes behind the instruction, which is ilen
+ * bytes long: the PC is that of the next one. It is that of the instruction
+ * before, and the flags are in their places.
+ */
+static void QEMU_NORETURN raise_trap_behind(CPUM68KState *env, int tt, int ilen)
+{
+    CPUState *cs = env_cpu(env);
+
+    env->cc_op = CC_OP_FLAGS;
+    env->pc += ilen;
+    cs->exception_index = tt;
+    cpu_loop_exit(cs);
+}
+
+/* num is the dividend, or its low half. */
+static void QEMU_NORETURN divide_by_zero(CPUM68KState *env, bool sign,
+                                         bool word, int32_t num, int ilen,
+                                         uintptr_t raddr)
+{
+    OpenFlags model = open_flags(env);
+
+    if (model == FLAGS_COLDFIRE) {
+        /* A fault: it finds the PC and every register as they were. */
+        raise_exception_ra(env, EXCP_DIV0, raddr);
+    }
+    cpu_restore_state(env_cpu(env), raddr, true);
+    HELPER(flush_flags)(env, env->cc_op);
+    if (model != FLAGS_68040) {
+        if (sign) {
+            env->cc_n = 0;
+            env->cc_z = 0; /* set */
+            if (word) {
+                env->cc_v = 0;
+            }
+        } else {
+            env->cc_n = word ? num >> 16 : num;
+            env->cc_z = env->cc_n;
+            env->cc_v = model == FLAGS_68020 ? -1 : 0;
+        }
+    }
+    env->cc_c = 0;
+    raise_trap_behind(env, EXCP_DIV0, ilen);
+}
+
+/*
+ * The quotient does not fit: the registers stay as they were. n and z are
+ * the flags of the 68020, z being zero where Z is set.
+ */
+static void divide_overflows(CPUM68KState *env, int32_t n, int32_t z)
+{
+    switch (open_flags(env)) {
+    case FLAGS_COLDFIRE:
+        env->cc_n = 0;
+        env->cc_z = 1;
+        break;
+    case FLAGS_68000:
+        env->cc_n = -1;
+        env->cc_z = 1;
+        break;
+    case FLAGS_68020:
+        env->cc_n = n;
+        env->cc_z = z;
+        break;
+    case FLAGS_68040:
+        /* The translator has stored what they are computed from. */
+        HELPER(flush_flags)(env, env->cc_op);
+        break;
+    }
+    env->cc_v = -1;
+    env->cc_c = 0;
+}
+
+static void divide_done(CPUM68KState *env, int32_t quot)
+{
+    env->cc_z = quot;
+    env->cc_n = quot;
+    env->cc_v = 0;
+    env->cc_c = 0;
+}
+
+void HELPER(divuw)(CPUM68KState *env, int destr, uint32_t den, int ilen)
 {
     uint32_t num = env->dregs[destr];
     uint32_t quot, rem;
 
     if (den == 0) {
-        raise_exception_ra(env, EXCP_DIV0, GETPC());
+        divide_by_zero(env, false, true, num, ilen, GETPC());
     }
     quot = num / den;
     rem = num % den;
 
-    env->cc_c = 0; /* always cleared, even if overflow */
     if (quot > 0xffff) {
-        env->cc_v = -1;
-        /*
-         * real 68040 keeps N and unset Z on overflow,
-         * whereas documentation says "undefined"
-         */
-        env->cc_z = 1;
+        divide_overflows(env, num, 1);
         return;
     }
     env->dregs[destr] = deposit32(quot, 16, 16, rem);
-    env->cc_z = (int16_t)quot;
-    env->cc_n = (int16_t)quot;
-    env->cc_v = 0;
+    divide_done(env, (int16_t)quot);
 }
 
-void HELPER(divsw)(CPUM68KState *env, int destr, int32_t den)
+void HELPER(divsw)(CPUM68KState *env, int destr, int32_t den, int ilen)
 {
     int32_t num = env->dregs[destr];
     uint32_t quot, rem;
 
     if (den == 0) {
-        raise_exception_ra(env, EXCP_DIV0, GETPC());
+        divide_by_zero(env, true, true, num, ilen, GETPC());
     }
     if (den == -1 && num == INT32_MIN) {
         /* An overflow, at which the host's own division would trap. */
@@ -474,132 +575,89 @@ void HELPER(divsw)(CPUM68KState *env, int destr, int32_t den)
         rem = num % den;
     }
 
-    env->cc_c = 0; /* always cleared, even if overflow */
     if (quot != (int16_t)quot) {
-        env->cc_v = -1;
-        /* nothing else is modified */
-        /*
-         * real 68040 keeps N and unset Z on overflow,
-         * whereas documentation says "undefined"
-         */
-        env->cc_z = 1;
+        uint32_t n = num < 0 ? -(uint32_t)num : num;
+        uint32_t d = den < 0 ? -(uint32_t)den : den;
+
+        /* The 68020 has given up, or looks at a byte of the quotient. */
+        if (n >> 16 >= d) {
+            divide_overflows(env, 0, 1);
+        } else {
+            divide_overflows(env, (int8_t)(n / d), (int8_t)(n / d));
+        }
         return;
     }
     env->dregs[destr] = deposit32(quot, 16, 16, rem);
-    env->cc_z = (int16_t)quot;
-    env->cc_n = (int16_t)quot;
-    env->cc_v = 0;
+    divide_done(env, (int16_t)quot);
 }
 
-void HELPER(divul)(CPUM68KState *env, int numr, int regr, uint32_t den)
+/* The results of a division whose quotient fits */
+static void set_quot_rem(CPUM68KState *env, int numr, int regr, uint32_t quot,
+                         uint32_t rem)
+{
+    if (m68k_feature(env, M68K_FEATURE_CF_ISA_A)) {
+        /* One of the two: DIVU and DIVS, or REMU and REMS */
+        env->dregs[regr] = numr == regr ? quot : rem;
+    } else {
+        /* The quotient stays if both go to the same register. */
+        env->dregs[regr] = rem;
+        env->dregs[numr] = quot;
+    }
+    divide_done(env, quot);
+}
+
+void HELPER(divul)(CPUM68KState *env, int numr, int regr, uint32_t den,
+                   int ilen)
 {
     uint32_t num = env->dregs[numr];
-    uint32_t quot, rem;
 
     if (den == 0) {
-        raise_exception_ra(env, EXCP_DIV0, GETPC());
+        divide_by_zero(env, false, false, num, ilen, GETPC());
     }
-    quot = num / den;
-    rem = num % den;
-
-    env->cc_c = 0;
-    env->cc_z = quot;
-    env->cc_n = quot;
-    env->cc_v = 0;
-
-    if (m68k_feature(env, M68K_FEATURE_CF_ISA_A)) {
-        if (numr == regr) {
-            env->dregs[numr] = quot;
-        } else {
-            env->dregs[regr] = rem;
-        }
-    } else {
-        env->dregs[regr] = rem;
-        env->dregs[numr] = quot;
-    }
+    set_quot_rem(env, numr, regr, num / den, num % den);
 }
 
-void HELPER(divsl)(CPUM68KState *env, int numr, int regr, int32_t den)
+void HELPER(divsl)(CPUM68KState *env, int numr, int regr, int32_t den, int ilen)
 {
     int32_t num = env->dregs[numr];
-    int32_t quot, rem;
 
     if (den == 0) {
-        raise_exception_ra(env, EXCP_DIV0, GETPC());
+        divide_by_zero(env, true, false, num, ilen, GETPC());
     }
-    env->cc_c = 0; /* always cleared, even if overflow */
     if (den == -1 && num == INT32_MIN) {
         /* The host's own division would trap. */
-        env->cc_v = -1;
-        /*
-         * real 68040 keeps N and unset Z on overflow,
-         * whereas documentation says "undefined"
-         */
-        env->cc_z = 1;
+        divide_overflows(env, num, num);
         return;
     }
-    quot = num / den;
-    rem = num % den;
-
-    env->cc_z = quot;
-    env->cc_n = quot;
-    env->cc_v = 0;
-
-    if (m68k_feature(env, M68K_FEATURE_CF_ISA_A)) {
-        if (numr == regr) {
-            env->dregs[numr] = quot;
-        } else {
-            env->dregs[regr] = rem;
-        }
-    } else {
-        env->dregs[regr] = rem;
-        env->dregs[numr] = quot;
-    }
+    set_quot_rem(env, numr, regr, num / den, num % den);
 }
 
-void HELPER(divull)(CPUM68KState *env, int numr, int regr, uint32_t den)
+void HELPER(divull)(CPUM68KState *env, int numr, int regr, uint32_t den,
+                    int ilen)
 {
     uint64_t num = deposit64(env->dregs[numr], 32, 32, env->dregs[regr]);
     uint64_t quot;
-    uint32_t rem;
 
     if (den == 0) {
-        raise_exception_ra(env, EXCP_DIV0, GETPC());
+        divide_by_zero(env, false, false, num, ilen, GETPC());
     }
     quot = num / den;
-    rem = num % den;
-
-    env->cc_c = 0; /* always cleared, even if overflow */
     if (quot > 0xffffffffULL) {
-        env->cc_v = -1;
-        /*
-         * real 68040 keeps N and unset Z on overflow,
-         * whereas documentation says "undefined"
-         */
-        env->cc_z = 1;
+        divide_overflows(env, num, num);
         return;
     }
-    env->cc_z = quot;
-    env->cc_n = quot;
-    env->cc_v = 0;
-
-    /*
-     * If Dq and Dr are the same, the quotient is returned.
-     * therefore we set Dq last.
-     */
-
-    env->dregs[regr] = rem;
-    env->dregs[numr] = quot;
+    set_quot_rem(env, numr, regr, quot, num % den);
 }
 
-void HELPER(divsll)(CPUM68KState *env, int numr, int regr, int32_t den)
+void HELPER(divsll)(CPUM68KState *env, int numr, int regr, int32_t den,
+                    int ilen)
 {
     int64_t num = deposit64(env->dregs[numr], 32, 32, env->dregs[regr]);
     int64_t quot;
     int32_t rem;
 
     if (den == 0) {
-        raise_exception_ra(env, EXCP_DIV0, GETPC());
+        divide_by_zero(env, true, false, num, ilen, GETPC());
     }
     if (den == -1 && num == INT64_MIN) {
         /* An overflow, at which the host's own division would trap. */
@@ -610,27 +668,20 @@ void HELPER(divsll)(CPUM68KState *env, int numr, int regr, int32_t den)
         rem = num % den;
     }
 
-    env->cc_c = 0; /* always cleared, even if overflow */
     if (quot != (int32_t)quot) {
-        env->cc_v = -1;
-        /*
-         * real 68040 keeps N and unset Z on overflow,
-         * whereas documentation says "undefined"
-         */
-        env->cc_z = 1;
+        int32_t high = num >> 32;
+        int32_t low = num;
+
+        if (high == 0) {
+            divide_overflows(env, 0, 0);
+        } else if (high < 0 && den < 0 && high > den) {
+            divide_overflows(env, 0, 1);
+        } else {
+            divide_overflows(env, low ? low ^ high : 0, low);
+        }
         return;
     }
-    env->cc_z = quot;
-    env->cc_n = quot;
-    env->cc_v = 0;
-
-    /*
-     * If Dq and Dr are the same, the quotient is returned.
-     * therefore we set Dq last.
-     */
-
-    env->dregs[regr] = rem;
-    env->dregs[numr] = quot;
+    set_quot_rem(env, numr, regr, quot, rem);
 }
 
 /* We're executing in a serial context -- no need to be atomic.  */
@@ -993,34 +1044,45 @@ uint64_t HELPER(bfffo_mem)(CPUM68KState *env, uint32_t addr,
     return n | ffo;
 }
 
-void HELPER(chk)(CPUM68KState *env, int32_t val, int32_t ub)
+/* The operands of CHK.W are in the high halves. */
+void HELPER(chk)(CPUM68KState *env, int32_t val, int32_t ub, int ilen)
 {
+    bool trap = val < 0 || val > ub;
+
     /*
      * From the specs:
      *   X: Not affected, C,V,Z: Undefined,
      *   N: Set if val < 0; cleared if val > ub, undefined otherwise
-     * We implement here values found from a real MC68040:
-     *   X,V,Z: Not affected
-     *   N: Set if val < 0; cleared if val >= 0
-     *   C: if 0 <= ub: set if val < 0 or val > ub, cleared otherwise
-     *      if 0 > ub: set if val > ub and val < 0, cleared otherwise
      */
-    env->cc_n = val;
-    env->cc_c = 0 <= ub ? val < 0 || val > ub : val > ub && val < 0;
+    switch (open_flags(env)) {
+    default:
+        /* The 68000: as a test of val */
+        env->cc_n = val;
+        env->cc_z = val;
+        env->cc_v = 0;
+        env->cc_c = 0;
+        break;
+    case FLAGS_68020:
+        env->cc_n = val;
+        env->cc_z = val;
+        /* That of ub - val */
+        env->cc_v = trap ? (ub ^ val) & (ub ^ ((uint32_t)ub - val)) : 0;
+        env->cc_c = trap && (ub >= 0 || (val < 0 && val > ub));
+        break;
+    case FLAGS_68040:
+        if (m68k_feature(env, M68K_FEATURE_M68060)) {
+            env->cc_n = trap ? val : 0;
+        } else {
+            env->cc_n = val;
+            env->cc_c = trap && (ub >= 0 || (val < 0 && val > ub));
+        }
+        break;
+    }
 
-    if (val < 0 || val > ub) {
-        CPUState *cs = env_cpu(env);
-
-        /* Recover PC and CC_OP for the beginning of the insn.  */
-        cpu_restore_state(cs, GETPC(), true);
-
-        /* flags have been modified by gen_flush_flags() */
-        env->cc_op = CC_OP_FLAGS;
-        /* Adjust PC to end of the insn.  */
-        env->pc += 2;
-
-        cs->exception_index = EXCP_CHK;
-        cpu_loop_exit(cs);
+    if (trap) {
+        /* The PC of the instruction */
+        cpu_restore_state(env_cpu(env), GETPC(), true);
+        raise_trap_behind(env, EXCP_CHK, ilen);
     }
 }
 
@@ -1042,19 +1104,9 @@ void HELPER(chk2)(CPUM68KState *env, int32_t val, int32_t lb, int32_t ub,
     env->cc_c = lb <= ub ? val < lb || val > ub : val > ub && val < lb;
 
     if (env->cc_c) {
-        CPUState *cs = env_cpu(env);
-
-        /* Recover PC and CC_OP for the beginning of the insn.  */
-        cpu_restore_state(cs, GETPC(), true);
-
-        /* flags have been modified by gen_flush_flags() */
-        env->cc_op = CC_OP_FLAGS;
-        /* Adjust PC to end of the insn, which the extension word and the
-           operand's own extension words make 4 to 10 bytes long.  */
-        env->pc += ilen;
-
-        cs->exception_index = EXCP_CHK;
-        cpu_loop_exit(cs);
+        /* The PC of the instruction */
+        cpu_restore_state(env_cpu(env), GETPC(), true);
+        raise_trap_behind(env, EXCP_CHK, ilen);
     }
 }
 

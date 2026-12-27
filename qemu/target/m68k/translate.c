@@ -1737,12 +1737,32 @@ DISAS_INSN(mulw)
     tcg_temp_free(tcg_ctx, tmp);
 }
 
+/*
+ * In front of the helper of an instruction that may trap when it has been
+ * executed. The 68000 family takes the trap behind the instruction: the
+ * address register that its operand steps has stepped by then. ColdFire's
+ * is a fault, which finds every register as it was.
+ * Returns the length of the instruction.
+ */
+static TCGv gen_before_trap(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (m68k_feature(s->env, M68K_FEATURE_M68000)) {
+        do_writebacks(s);
+    }
+    /* A division that fails keeps some of the flags. */
+    update_cc_op(s);
+    return tcg_const_i32(tcg_ctx, s->pc - s->base.pc_next);
+}
+
 DISAS_INSN(divw)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int sign;
     TCGv src;
     TCGv destr;
+    TCGv ilen;
 
     /* divX.w <EA>,Dn    32/16 -> 16r:16q */
 
@@ -1752,11 +1772,13 @@ DISAS_INSN(divw)
 
     SRC_EA(env, src, OS_WORD, sign, NULL);
     destr = tcg_const_i32(tcg_ctx, REG(insn, 9));
+    ilen = gen_before_trap(s);
     if (sign) {
-        gen_helper_divsw(tcg_ctx, tcg_ctx->cpu_env, destr, src);
+        gen_helper_divsw(tcg_ctx, tcg_ctx->cpu_env, destr, src, ilen);
     } else {
-        gen_helper_divuw(tcg_ctx, tcg_ctx->cpu_env, destr, src);
+        gen_helper_divuw(tcg_ctx, tcg_ctx->cpu_env, destr, src, ilen);
     }
+    tcg_temp_free(tcg_ctx, ilen);
     tcg_temp_free(tcg_ctx, destr);
 
     set_cc_op(s, CC_OP_FLAGS);
@@ -1765,7 +1787,7 @@ DISAS_INSN(divw)
 DISAS_INSN(divl)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv num, reg, den;
+    TCGv num, reg, den, ilen;
     int sign;
     uint16_t ext;
 
@@ -1784,11 +1806,13 @@ DISAS_INSN(divl)
         SRC_EA(env, den, OS_LONG, 0, NULL);
         num = tcg_const_i32(tcg_ctx, REG(ext, 12));
         reg = tcg_const_i32(tcg_ctx, REG(ext, 0));
+        ilen = gen_before_trap(s);
         if (sign) {
-            gen_helper_divsll(tcg_ctx, tcg_ctx->cpu_env, num, reg, den);
+            gen_helper_divsll(tcg_ctx, tcg_ctx->cpu_env, num, reg, den, ilen);
         } else {
-            gen_helper_divull(tcg_ctx, tcg_ctx->cpu_env, num, reg, den);
+            gen_helper_divull(tcg_ctx, tcg_ctx->cpu_env, num, reg, den, ilen);
         }
+        tcg_temp_free(tcg_ctx, ilen);
         tcg_temp_free(tcg_ctx, reg);
         tcg_temp_free(tcg_ctx, num);
         set_cc_op(s, CC_OP_FLAGS);
@@ -1801,11 +1825,13 @@ DISAS_INSN(divl)
     SRC_EA(env, den, OS_LONG, 0, NULL);
     num = tcg_const_i32(tcg_ctx, REG(ext, 12));
     reg = tcg_const_i32(tcg_ctx, REG(ext, 0));
+    ilen = gen_before_trap(s);
     if (sign) {
-        gen_helper_divsl(tcg_ctx, tcg_ctx->cpu_env, num, reg, den);
+        gen_helper_divsl(tcg_ctx, tcg_ctx->cpu_env, num, reg, den, ilen);
     } else {
-        gen_helper_divul(tcg_ctx, tcg_ctx->cpu_env, num, reg, den);
+        gen_helper_divul(tcg_ctx, tcg_ctx->cpu_env, num, reg, den, ilen);
     }
+    tcg_temp_free(tcg_ctx, ilen);
     tcg_temp_free(tcg_ctx, reg);
     tcg_temp_free(tcg_ctx, num);
 
@@ -4843,7 +4869,7 @@ DISAS_INSN(ff1)
 DISAS_INSN(chk)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src, reg;
+    TCGv src, reg, val, ub, ilen;
     int opsize;
 
     switch ((insn >> 7) & 3) {
@@ -4863,8 +4889,18 @@ DISAS_INSN(chk)
     SRC_EA(env, src, opsize, 1, NULL);
     reg = gen_extend(s, DREG(insn, 9), opsize, 1);
 
+    /* Words in the high halves, where they overflow as long words do. */
+    val = tcg_temp_new(tcg_ctx);
+    ub = tcg_temp_new(tcg_ctx);
+    tcg_gen_shli_i32(tcg_ctx, val, reg, opsize == OS_WORD ? 16 : 0);
+    tcg_gen_shli_i32(tcg_ctx, ub, src, opsize == OS_WORD ? 16 : 0);
+
     gen_flush_flags(s);
-    gen_helper_chk(tcg_ctx, tcg_ctx->cpu_env, reg, src);
+    ilen = gen_before_trap(s);
+    gen_helper_chk(tcg_ctx, tcg_ctx->cpu_env, val, ub, ilen);
+    tcg_temp_free(tcg_ctx, ilen);
+    tcg_temp_free(tcg_ctx, ub);
+    tcg_temp_free(tcg_ctx, val);
 }
 
 DISAS_INSN(chk2)
