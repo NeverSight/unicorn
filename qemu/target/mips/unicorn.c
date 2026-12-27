@@ -3,8 +3,9 @@
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-23: the DSP accumulators and
    DSPControl fields; the MSA vector registers and MSACSR. */
-/* Modified by NeverD contributors, 2026-12-24: its general registers for run
-   records; a PC set through the API has no branch pending. */
+/* Modified by NeverD contributors, 2026-12-24: a PC set through the API has no
+   branch pending.
+   Modified by NeverD contributors, 2026-12-25: unless the CPU is there. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -21,8 +22,6 @@ typedef uint32_t mipsreg_t;
 
 MIPSCPU *cpu_mips_init(struct uc_struct *uc);
 
-/* A PC set through the API starts a new instruction stream, with no branch
- * pending. */
 static void mips_set_pc(struct uc_struct *uc, uint64_t address)
 {
     ((CPUMIPSState *)uc->cpu->env_ptr)->active_tc.PC =
@@ -39,6 +38,28 @@ static uint64_t mips_get_pc(struct uc_struct *uc)
 {
     return ((CPUMIPSState *)uc->cpu->env_ptr)->active_tc.PC |
            !!(((CPUMIPSState *)uc->cpu->env_ptr)->hflags & (MIPS_HFLAG_M16));
+}
+
+/* A PC written through the API. The branch whose delay slot is next stays
+ * pending if the PC does not change: a run that ended there, at an access
+ * that failed or at its last address, goes on with it. Any other PC starts
+ * a new instruction stream, with no branch pending. UC is NULL for a
+ * context. */
+static void write_pc(CPUMIPSState *env, struct uc_struct *uc, mipsreg_t value)
+{
+    const uint32_t isa_mode = value & 1 ? MIPS_HFLAG_M16 : 0;
+    const struct uc_outer_code *outer = uc ? uc_outer_insn(uc) : NULL;
+    const target_ulong pc = value & ~(mipsreg_t)1;
+
+    if (env->active_tc.PC == pc && (env->hflags & MIPS_HFLAG_M16) == isa_mode) {
+        return;
+    }
+    env->active_tc.PC = pc;
+    env->hflags &= ~(MIPS_HFLAG_BMASK | MIPS_HFLAG_M16);
+    env->hflags |= isa_mode;
+    if (outer && (mipsreg_t)outer->pc == value) {
+        uc_block_state(env, uc->outer.block_state, true);
+    }
 }
 
 static void mips_release(void *ctx)
@@ -314,14 +335,8 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         }
         case UC_MIPS_REG_PC:
             CHECK_REG_TYPE(mipsreg_t);
-            env->active_tc.PC = *(mipsreg_t *)value & ~1ULL;
-            if ((*(uint32_t *)value & 1)) {
-                env->hflags |= MIPS_HFLAG_M16;
-            } else {
-                env->hflags &= ~(MIPS_HFLAG_M16);
-            }
-            /* As mips_set_pc: no branch pending */
-            env->hflags &= ~MIPS_HFLAG_BMASK;
+            write_pc(env, mode & UC_MODE_CONTEXT_REGS ? NULL : env->uc,
+                     *(mipsreg_t *)value);
             *setpc = 1;
             break;
         case UC_MIPS_REG_CP0_CONFIG3:
@@ -437,6 +452,5 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = mips_get_pc;
     uc->cpus_init = mips_cpus_init;
     uc->cpu_context_size = offsetof(CPUMIPSState, end_reset_fields);
-    UC_GPR_STATE(uc, CPUMIPSState, active_tc.gpr, active_tc.gpr);
     uc_common_init(uc);
 }

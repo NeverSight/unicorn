@@ -8,6 +8,8 @@
  * API, which report a fault instead of raising it.
  * Modified by NeverD contributors, 2026-12-24: the FS and GS bases are
  * canonical addresses; CR8 reads back and refuses its reserved bits.
+ * Modified by NeverD contributors, 2026-12-25: every hook of an instruction
+ * is called, also behind one that stops the run, and any can skip it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -37,15 +39,17 @@
 
 /* The count leaves out a halt at the run's end. */
 static QEMU_NOINLINE void x86_count_block_icount(CPUX86State *env,
-                                                 const TranslationBlock *tb)
+                                                 const TranslationBlock *tb,
+                                                 uintptr_t retaddr)
 {
     uc_engine *uc = env->uc;
 
     env->eip = tb->pc - tb->cs_base;
     uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, tb->pc,
-                      tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0));
+                      tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0),
+                      retaddr);
     if (cpu_loop_exit_requested(uc->cpu)) {
-        helper_x86_check_stop(env);
+        helper_check_stop(env);
     }
 }
 
@@ -67,13 +71,14 @@ static inline QEMU_ALWAYS_INLINE void x86_count_block(CPUX86State *env,
          * execution. A shorter retry must report its own byte length. */
         if (uc->hook_mask & UC_HOOK_BIT(BLOCK)) {
             env->eip = tb->pc - tb->cs_base;
-            uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, tb->pc, tb->size);
+            uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, tb->pc, tb->size,
+                              GETPC());
             if (cpu_loop_exit_requested(uc->cpu)) {
-                helper_x86_check_stop(env);
+                helper_check_stop(env);
             }
         }
         if (icount && (uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT))) {
-            x86_count_block_icount(env, tb);
+            x86_count_block_icount(env, tb, GETPC());
         }
         uc->emu_counter += tb->icount;
         return;
@@ -174,40 +179,40 @@ void helper_into(CPUX86State *env, int next_eip_addend)
     }
 }
 
+/* Unicorn: calls the hooks of the instruction INSN. The answer is whether one
+ * of them has taken its place, so that it is not executed. */
+static bool x86_insn_hooked(CPUX86State *env, int insn, uintptr_t retaddr)
+{
+    uc_engine *uc = env->uc;
+    const target_ulong pc = env->eip;
+    struct hook *hook;
+    bool hooked = false, synced = false;
+    HOOK_FOREACH_VAR_DECLARE;
+
+    HOOK_FOREACH(uc, hook, UC_HOOK_INSN) {
+        int skip;
+
+        if (hook->insn != insn || !HOOK_BOUND_CHECK(hook, pc)) {
+            continue;
+        }
+        if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
+            cpu_restore_state(uc->cpu, retaddr, false);
+            synced = true;
+        }
+        JIT_CALLBACK_GUARD_VAR(
+            skip, ((uc_cb_insn_cpuid_t)hook->callback)(uc, hook->user_data));
+        hooked |= skip != 0;
+    }
+    return hooked;
+}
+
 void helper_cpuid(CPUX86State *env)
 {
     uint32_t eax, ebx, ecx, edx;
-    uc_engine *uc = env->uc;
-    struct hook *hook;
-    int skip_cpuid = 0;
-    bool synced = false;
+
     cpu_svm_check_intercept_param(env, SVM_EXIT_CPUID, 0, GETPC());
 
-    // Unicorn: call registered CPUID hooks
-    HOOK_FOREACH_VAR_DECLARE;
-    HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
-        if (hook->to_delete)
-            continue;
-        if (!HOOK_BOUND_CHECK(hook, env->eip))
-            continue;
-        
-        // Multiple cpuid callbacks returning different values is undefined.
-        // true -> skip the cpuid instruction
-        if (hook->insn == UC_X86_INS_CPUID) {
-            uintptr_t pc = GETPC();
-            if (!synced && !uc->skip_sync_pc_on_exit && pc) {
-                cpu_restore_state(uc->cpu, pc, false);
-                synced = true;
-            }
-            JIT_CALLBACK_GUARD_VAR(skip_cpuid, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
-        }
-
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
-    }
-
-    if (!skip_cpuid) {
+    if (!x86_insn_hooked(env, UC_X86_INS_CPUID, GETPC())) {
         cpu_x86_cpuid(env, (uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX],
                     &eax, &ebx, &ecx, &edx);
         env->regs[R_EAX] = eax;
@@ -215,7 +220,6 @@ void helper_cpuid(CPUX86State *env)
         env->regs[R_ECX] = ecx;
         env->regs[R_EDX] = edx;
     }
-    
 }
 
 target_ulong helper_read_crN(CPUX86State *env, int reg)
@@ -286,41 +290,13 @@ void helper_invlpg(CPUX86State *env, target_ulong addr)
 void helper_rdtsc(CPUX86State *env)
 {
     uint64_t val;
-    uc_engine *uc = env->uc;
-    struct hook *hook;
-    int skip_rdtsc = 0;
-    bool synced = false;
 
     if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
         raise_exception_ra(env, EXCP0D_GPF, GETPC());
     }
     cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
 
-    // Unicorn: call registered RDTSC hooks
-    HOOK_FOREACH_VAR_DECLARE;
-    HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
-        if (hook->to_delete)
-            continue;
-        if (!HOOK_BOUND_CHECK(hook, env->eip))
-            continue;
-
-        // Multiple rdtsc callbacks returning different values is undefined.
-        // true -> skip the rdtsc instruction
-        if (hook->insn == UC_X86_INS_RDTSC) {
-            uintptr_t pc = GETPC();
-            if (!synced && !uc->skip_sync_pc_on_exit && pc) {
-                cpu_restore_state(uc->cpu, pc, false);
-                synced = true;
-            }
-            JIT_CALLBACK_GUARD_VAR(skip_rdtsc, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
-        }
-
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
-    }
-
-    if (!skip_rdtsc) {
+    if (!x86_insn_hooked(env, UC_X86_INS_RDTSC, GETPC())) {
         val = cpu_get_tsc(env) + env->tsc_offset;
         env->regs[R_EAX] = (uint32_t)(val);
         env->regs[R_EDX] = (uint32_t)(val >> 32);
@@ -330,45 +306,16 @@ void helper_rdtsc(CPUX86State *env)
 void helper_rdtscp(CPUX86State *env)
 {
     uint64_t val;
-    uc_engine *uc = env->uc;
-    struct hook *hook;
-    int skip_rdtscp = 0;
-    bool synced = false;
 
     if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
         raise_exception_ra(env, EXCP0D_GPF, GETPC());
     }
     cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
 
-    // Unicorn: call registered RDTSCP hooks
-    HOOK_FOREACH_VAR_DECLARE;
-    HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
-        if (hook->to_delete)
-            continue;
-        if (!HOOK_BOUND_CHECK(hook, env->eip))
-            continue;
-
-        // Multiple rdtscp callbacks returning different values is undefined.
-        // true -> skip the rdtscp instruction
-        if (hook->insn == UC_X86_INS_RDTSCP) {
-            uintptr_t pc = GETPC();
-            if (!synced && !uc->skip_sync_pc_on_exit && pc) {
-                cpu_restore_state(uc->cpu, pc, false);
-                synced = true;
-            }
-            JIT_CALLBACK_GUARD_VAR(skip_rdtscp, ((uc_cb_insn_cpuid_t)hook->callback)(env->uc, hook->user_data));
-        }
-
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
-    }
-
-    if (!skip_rdtscp) {
+    if (!x86_insn_hooked(env, UC_X86_INS_RDTSCP, GETPC())) {
         val = cpu_get_tsc(env) + env->tsc_offset;
         env->regs[R_EAX] = (uint32_t)(val);
         env->regs[R_EDX] = (uint32_t)(val >> 32);
-
         env->regs[R_ECX] = (uint32_t)(env->tsc_aux);
     }
 }
@@ -390,34 +337,6 @@ void helper_rdpmc(CPUX86State *env)
  * which a UC_HOOK_INSN callback can read and replace. A callback that
  * returns nonzero completes the instruction itself. The APX forms with an
  * immediate index leave no register naming the MSR, so they run no hooks. */
-static bool x86_msr_hooked(CPUX86State *env, uint32_t insn, uintptr_t retaddr)
-{
-    uc_engine *uc = env->uc;
-    struct hook *hook;
-    int skip = 0;
-    bool synced = false;
-    HOOK_FOREACH_VAR_DECLARE;
-
-    HOOK_FOREACH(uc, hook, UC_HOOK_INSN)
-    {
-        if (hook->to_delete)
-            continue;
-        if (!HOOK_BOUND_CHECK(hook, env->eip))
-            continue;
-        if (hook->insn == insn) {
-            if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-                synced = true;
-            }
-            JIT_CALLBACK_GUARD_VAR(
-                skip, ((uc_cb_insn_cpuid_t)hook->callback)(uc, hook->user_data));
-        }
-        if (uc->stop_request)
-            break;
-    }
-    return skip != 0;
-}
-
 /* The callers check the SVM intercept first. False for a write that
  * faults, which changes nothing. */
 static bool x86_msr_write_ok(CPUX86State *env, uint32_t index, uint64_t val)
@@ -598,7 +517,7 @@ void helper_wrmsr(CPUX86State *env)
     uint64_t val;
 
     cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 1, GETPC());
-    if (x86_msr_hooked(env, UC_X86_INS_WRMSR, GETPC())) {
+    if (x86_insn_hooked(env, UC_X86_INS_WRMSR, GETPC())) {
         return;
     }
     val = ((uint32_t)env->regs[R_EAX]) |
@@ -790,7 +709,7 @@ void helper_rdmsr(CPUX86State *env)
     uint64_t val;
 
     cpu_svm_check_intercept_param(env, SVM_EXIT_MSR, 0, GETPC());
-    if (x86_msr_hooked(env, UC_X86_INS_RDMSR, GETPC())) {
+    if (x86_insn_hooked(env, UC_X86_INS_RDMSR, GETPC())) {
         return;
     }
     val = x86_msr_read(env, (uint32_t)env->regs[R_ECX], GETPC());

@@ -4,7 +4,9 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _ppc64
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_ppc64
+#define leave_for_new_pc leave_for_new_pc_ppc64
+#define leave_to_begin_again leave_to_begin_again_ppc64
+#define leave_at_hook leave_at_hook_ppc64
 #define unicorn_fill_tlb unicorn_fill_tlb_ppc64
 #define reg_read reg_read_ppc64
 #define reg_write reg_write_ppc64
@@ -437,6 +439,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_ppc64
 #define tcg_nb_tbs tcg_nb_tbs_ppc64
 #define tcg_region_reset_all tcg_region_reset_all_ppc64
+#define tcg_code_reset_to tcg_code_reset_to_ppc64
+#define tcg_suspend tcg_suspend_ppc64
+#define tcg_resume tcg_resume_ppc64
 #define tcg_region_init tcg_region_init_ppc64
 #define tcg_code_size tcg_code_size_ppc64
 #define tcg_code_capacity tcg_code_capacity_ppc64
@@ -597,6 +602,20 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_ppc64
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_ppc64
 #define check_exit_request check_exit_request_ppc64
+#define uc_ask uc_ask_ppc64
+#define uc_fetch_again uc_fetch_again_ppc64
+#define uc_publish_run uc_publish_run_ppc64
+#define helper_check_count helper_check_count_ppc64
+#define helper_check_entry helper_check_entry_ppc64
+#define helper_check_slot_entry helper_check_slot_entry_ppc64
+#define helper_check_reported helper_check_reported_ppc64
+#define helper_check_stop helper_check_stop_ppc64
+#define helper_check_slot helper_check_slot_ppc64
+#define helper_check_new_pc helper_check_new_pc_ppc64
+#define helper_uc_traceslot helper_uc_traceslot_ppc64
+#define uc_insn_changes uc_insn_changes_ppc64
+#define uc_insn_start uc_insn_start_ppc64
+#define uc_helper_accesses uc_helper_accesses_ppc64
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_ppc64
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_ppc64
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_ppc64
@@ -1284,7 +1303,6 @@
 #define tb_check_code tb_check_code_ppc64
 #define ram_page_or_null ram_page_or_null_ppc64
 #define tb_check_watchpoint tb_check_watchpoint_ppc64
-#define cpu_io_recompile cpu_io_recompile_ppc64
 #define tb_flush_jmp_cache tb_flush_jmp_cache_ppc64
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_ppc64
 #define translator_loop_temp_check translator_loop_temp_check_ppc64

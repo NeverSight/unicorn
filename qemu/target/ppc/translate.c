@@ -26,6 +26,8 @@
    neighbour and the record form of addex are not decoded; vmsumudm, the
    BCD assists and the reserved no-op hash forms are; the priority hints
    do not end a run. */
+/* Modified by NeverD contributors, 2026-12-25: LQ writes its base register
+   behind the second load. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -2871,9 +2873,14 @@ static void gen_lq(DisasContext *ctx)
             ctx->base.is_jmp = DISAS_NORETURN;
 #endif
     } else if (ctx->le_mode) {
-        tcg_gen_qemu_ld_i64(tcg_ctx, lo, EA, ctx->mem_idx, MO_LEQ);
+        /* RD+1 may be RA, which a fault of the second load leaves. */
+        TCGv_i64 first = tcg_temp_new_i64(tcg_ctx);
+
+        tcg_gen_qemu_ld_i64(tcg_ctx, first, EA, ctx->mem_idx, MO_LEQ);
         gen_addr_add(ctx, EA, EA, 8);
         tcg_gen_qemu_ld_i64(tcg_ctx, hi, EA, ctx->mem_idx, MO_LEQ);
+        tcg_gen_mov_i64(tcg_ctx, lo, first);
+        tcg_temp_free_i64(tcg_ctx, first);
     } else {
         tcg_gen_qemu_ld_i64(tcg_ctx, hi, EA, ctx->mem_idx, MO_BEQ);
         gen_addr_add(ctx, EA, EA, 8);

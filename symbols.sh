@@ -6,12 +6,16 @@
 # Modified by NeverD contributors, 2026-12-24: tb_page_code_free_range.
 # Modified by NeverD contributors, 2026-12-25: tb_page_write_misses_code;
 # tb_check_code and ram_page_or_null.
+# Modified by NeverD contributors, 2026-12-26: helper_check_count;
+# helper_rdpgpr and helper_wrpgpr; helper_rte and m68k_active_stack.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
 
 COMMON_SYMBOLS="
-gen_helper_check_exit_request \
+leave_for_new_pc \
+leave_to_begin_again \
+leave_at_hook \
 unicorn_fill_tlb \
 reg_read \
 reg_write \
@@ -444,6 +448,9 @@ tcg_tb_lookup \
 tcg_tb_foreach \
 tcg_nb_tbs \
 tcg_region_reset_all \
+tcg_code_reset_to \
+tcg_suspend \
+tcg_resume \
 tcg_region_init \
 tcg_code_size \
 tcg_code_capacity \
@@ -604,6 +611,20 @@ tcg_gen_exit_tb \
 tcg_gen_goto_tb \
 tcg_gen_lookup_and_goto_ptr \
 check_exit_request \
+uc_ask \
+uc_fetch_again \
+uc_publish_run \
+helper_check_count \
+helper_check_entry \
+helper_check_slot_entry \
+helper_check_reported \
+helper_check_stop \
+helper_check_slot \
+helper_check_new_pc \
+helper_uc_traceslot \
+uc_insn_changes \
+uc_insn_start \
+uc_helper_accesses \
 tcg_gen_qemu_ld_i32 \
 tcg_gen_qemu_st_i32 \
 tcg_gen_qemu_ld_i64 \
@@ -1291,7 +1312,6 @@ tb_page_write_misses_code \
 tb_check_code \
 ram_page_or_null \
 tb_check_watchpoint \
-cpu_io_recompile \
 tb_flush_jmp_cache \
 tcg_flush_softmmu_tlb \
 translator_loop_temp_check \
@@ -1317,6 +1337,9 @@ helper_stqcx_be_parallel \
 "
 
 x86_64_SYMBOLS="
+helper_ins \
+uc_lazy_flags_changed \
+uc_lazy_flags_value \
 cpu_get_tsc \
 x86_cpu_get_memory_mapping \
 cpu_x86_update_dr7 \
@@ -2376,6 +2399,8 @@ helper_usat16 \
 helper_setend \
 helper_align_fault \
 helper_wfi \
+helper_uc_hooked_insn \
+helper_uc_end_run \
 helper_wfe \
 helper_yield \
 helper_exception_internal \
@@ -4330,6 +4355,8 @@ ssra_op \
 aarch64_translator_ops \
 pred_esz_masks \
 helper_uc_hooksys64 \
+helper_uc_hooked_insn \
+helper_uc_end_run \
 "
 
 riscv32_SYMBOLS="
@@ -4552,6 +4579,8 @@ helper_mtc0_status \
 helper_mttc0_status \
 helper_mtc0_intctl \
 helper_mtc0_srsctl \
+helper_rdpgpr \
+helper_wrpgpr \
 helper_mtc0_cause \
 helper_mttc0_cause \
 helper_mftc0_epc \
@@ -5107,6 +5136,7 @@ mips_cpu_get_phys_page_debug \
 mips_cpu_tlb_fill \
 cpu_mips_translate_address \
 exception_resume_pc \
+cpu_mips_end_syscall \
 mips_cpu_do_interrupt \
 mips_cpu_exec_interrupt \
 r4k_invalidate_tlb \
@@ -5572,6 +5602,8 @@ mips64_SYMBOLS=${mips_SYMBOLS}
 mips64el_SYMBOLS=${mips_SYMBOLS}
 
 sparc_SYMBOLS="
+uc_lazy_flags_changed \
+uc_lazy_flags_value \
 helper_compute_psr \
 helper_compute_C_icc \
 cpu_sparc_set_id \
@@ -5715,6 +5747,8 @@ helper_retry \
 sparc64_SYMBOLS=${sparc_SYMBOLS}
 
 m68k_SYMBOLS="
+uc_lazy_flags_changed \
+uc_lazy_flags_value \
 cpu_m68k_init \
 helper_reds32 \
 helper_redf32 \
@@ -5792,6 +5826,7 @@ helper_cf_movec_to \
 helper_m68k_movec_to \
 helper_m68k_movec_from \
 helper_set_macsr \
+m68k_active_stack \
 m68k_switch_sp \
 m68k_cpu_get_phys_page_debug \
 m68k_set_irq_level \
@@ -5802,6 +5837,7 @@ helper_sats \
 cpu_m68k_get_sr \
 cpu_m68k_set_sr \
 helper_set_sr \
+helper_rte \
 helper_mac_move \
 helper_macmuls \
 helper_macmulu \
@@ -6763,6 +6799,8 @@ helper_dxexq \
 ppc64_SYMBOLS=${ppc_SYMBOLS}
 
 s390x_SYMBOLS="helper_uc_s390x_exit \
+uc_lazy_flags_changed \
+uc_lazy_flags_value \
 tcg_s390_tod_updated \
 tcg_s390_program_interrupt \
 tcg_s390_data_exception \

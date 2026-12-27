@@ -4,6 +4,10 @@
  * block instruction counts and the state a faulting translation leaves.
  * Modified by NeverD contributors, 2026-12-24: an x86 block with a run's end
  * in it asks at each entry whether its address still ends the run.
+ * Modified by NeverD contributors, 2026-12-25: a block where the run ends is
+ * not reported to the block hooks, nor is the target of an EXECUTE.
+ * Modified by NeverD contributors, 2026-12-26: nor is a block behind the last
+ * instruction of a counted run.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -36,6 +40,13 @@ void translator_loop_temp_check(DisasContextBase *db)
 #endif
 }
 
+/* A block in a delay slot is reported to every hook, whichever of them asks
+ * for a stop: it runs before the stop. */
+static inline int block_hook_flags(const TranslationBlock *tb)
+{
+    return gen_tb_in_delay_slot(tb) ? UC_HOOK_FLAG_STOP_WAITS : 0;
+}
+
 /* Report the block to UC_HOOK_BLOCK_ICOUNT. Out of line so that the
  * translation loop keeps its code: few runs count instructions per block.
  * Returns false if no such hook covers the block, else stores the op after
@@ -55,7 +66,8 @@ static QEMU_NOINLINE bool gen_block_icount(const TranslatorOps *ops,
         ops->pc_sync(db, cpu);
     }
     *prev_op = tcg_last_op(tcg_ctx);
-    gen_uc_tracecode(tcg_ctx, 0xf8f8f8f9, UC_HOOK_BLOCK_ICOUNT_IDX, uc,
+    gen_uc_tracecode(tcg_ctx, 0xf8f8f8f9,
+                     UC_HOOK_BLOCK_ICOUNT_IDX | block_hook_flags(db->tb), uc,
                      db->pc_first);
     return true;
 }
@@ -72,6 +84,17 @@ static QEMU_NOINLINE void patch_block_icount(TCGContext *tcg_ctx,
     tcg_op->args[1] = tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0);
 }
 
+/* The target of an s390x EXECUTE has a block to itself. It is part of the
+ * instruction the block before it ended with, and has its address. */
+static inline bool finishes_instruction(const TranslationBlock *tb)
+{
+#ifdef TARGET_S390X
+    return tb->cs_base != 0;
+#else
+    return false;
+#endif
+}
+
 void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
                      CPUState *cpu, TranslationBlock *tb, int max_insns)
 {
@@ -82,6 +105,11 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     TCGOp *prev_icount_op = NULL;
     bool block_hook = false;
     bool icount_hook = false;
+    bool asked;
+    /* The x86 budget helper must reject an oversized block before a
+     * callback can see it. It delivers the accepted block itself. */
+    const bool reported =
+        !(tb_cflags(tb) & CF_UC_COUNT) && !finishes_instruction(tb);
 #ifdef UC_X86_BAKED_EXIT_CHECK
     TCGOp *baked_prev, *baked_last;
 #endif
@@ -98,10 +126,13 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     ops->init_disas_context(db, cpu);
     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
 
-    /* A fault while fetching code ends a translation before its target
-     * frees the delay slot flag. Its temporaries are gone: do not read it
-     * at the start of this block. */
-    tcg_ctx->delay_slot_flag = NULL;
+    /* A fault while fetching code can have ended the last translation in
+     * the middle of an instruction. */
+    tcg_ctx->in_delay_slot = false;
+    tcg_ctx->insn_loads = false;
+    tcg_ctx->insn_changed = false;
+    tcg_ctx->insn_first_op = NULL;
+    tcg_ctx->stop_check = false;
 
     /* Reset the temp count so that we can identify leaks */
     tcg_clear_temp_count();
@@ -109,14 +140,12 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
 #ifdef UC_X86_BAKED_EXIT_CHECK
     /* In front of everything else: the question a block with a run's end
      * in it asks at each entry. Where the block turns out to have none,
-     * the three operations are taken out again below. */
+     * both operations are taken out again below. */
     baked_prev = tcg_last_op(tcg_ctx);
     {
-        TCGv_ptr puc = tcg_const_ptr(tcg_ctx, uc);
         TCGv exit = tcg_const_tl(tcg_ctx, 0);
-        gen_helper_x86_check_baked_exit(tcg_ctx, puc, exit);
+        gen_helper_x86_check_baked_exit(tcg_ctx, tcg_ctx->cpu_env, exit);
         tcg_temp_free(tcg_ctx, exit);
-        tcg_temp_free_ptr(tcg_ctx, puc);
     }
     baked_last = tcg_last_op(tcg_ctx);
 #endif
@@ -134,23 +163,33 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
         goto _end_loop;
     }
 
+    /* A cached block can begin where a later run ends. That run does not
+     * enter it: ask before the block is reported. The callbacks may stop
+     * the run, so ask for that again behind them. */
+    asked = reported && (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc) ||
+                         HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK_ICOUNT, tb->pc));
+    if (asked) {
+        if (uc->count_hook && !gen_tb_in_delay_slot(tb)) {
+            gen_helper_check_count(tcg_ctx, tcg_ctx->cpu_env);
+        }
+        gen_tb_start(tcg_ctx, tb);
+    }
+
     /* Unicorn: trace this block on request
      * Only hook this block if it is not broken from previous translation due to
      * full translation cache
      */
-    /* The x86 budget helper must reject an oversized block before a
-     * callback can see it. It delivers the accepted block itself. */
-    if (!(tb_cflags(tb) & CF_UC_COUNT) &&
-        HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc)) {
+    if (reported && HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc)) {
         ops->pc_sync(db, cpu);
         prev_op = tcg_last_op(tcg_ctx);
         block_hook = true;
-        gen_uc_tracecode(tcg_ctx, 0xf8f8f8f8, UC_HOOK_BLOCK_IDX, uc, db->pc_first);
+        gen_uc_tracecode(tcg_ctx, 0xf8f8f8f8,
+                         UC_HOOK_BLOCK_IDX | block_hook_flags(tb), uc,
+                         db->pc_first);
     }
     /* uc_hook_add keeps the two kinds apart, but a deleted block hook can
      * remain in its list until the run ends. */
-    if (unlikely(uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT)) &&
-        !(tb_cflags(tb) & CF_UC_COUNT)) {
+    if (unlikely(uc->hook_mask & UC_HOOK_BIT(BLOCK_ICOUNT)) && reported) {
         icount_hook =
             gen_block_icount(ops, db, cpu, block_hook, &prev_icount_op);
     }
@@ -158,7 +197,11 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     // tcg_dump_ops(tcg_ctx, false, "translator loop");
 
     /* Start translating.  */
-    gen_tb_start(tcg_ctx, db->tb);
+    if (asked) {
+        gen_tb_reported(tcg_ctx, db->tb);
+    } else {
+        gen_tb_start(tcg_ctx, db->tb);
+    }
     // tcg_dump_ops(tcg_ctx, false, "tb start");
 
     ops->tb_start(db, cpu);
@@ -171,6 +214,10 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
 
         ops->insn_start(db, cpu);
         tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
+#ifndef TARGET_S390X
+        /* Its translator starts an instruction once it knows the length. */
+        uc_insn_start(tcg_ctx);
+#endif
 
         /* Pass breakpoint hits to target for further processing */
         if (!db->singlestep_enabled
@@ -246,13 +293,13 @@ _end_loop:
     }
 #ifdef UC_X86_BAKED_EXIT_CHECK
     {
-        /* the constants of the call, then the call */
+        /* the address for the call, then the call */
         TCGOp *first = baked_prev ? QTAILQ_NEXT(baked_prev, link)
                                   : QTAILQ_FIRST(&tcg_ctx->ops);
 
         if (tb_cflags(db->tb) & CF_UC_EXIT) {
             /* The halt is the last thing in the block. */
-            TCGOp *exit = QTAILQ_NEXT(first, link);
+            TCGOp *exit = first;
 
             tcg_debug_assert(exit->opc == INDEX_op_movi_i64 &&
                              QTAILQ_NEXT(exit, link) == baked_last);

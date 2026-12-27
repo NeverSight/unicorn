@@ -1,4 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-19: x86 block entry checks. */
+/* Modified by NeverD contributors, 2026-12-25: the checks at the start of a
+ * block, on every target. */
 #ifndef GEN_ICOUNT_H
 #define GEN_ICOUNT_H
 
@@ -31,35 +33,47 @@ static inline void gen_io_end(TCGContext *tcg_ctx)
     tcg_temp_free_i32(tcg_ctx, tmp);
 }
 
+/* A block can begin in a delay slot, when its branch ends a page or the count
+ * of a run. The state that is part of its key tells. */
+static inline bool gen_tb_in_delay_slot(const TranslationBlock *tb)
+{
+#if defined(TARGET_SPARC)
+    return tb->cs_base != (target_ulong)(tb->pc + 4);
+#elif defined(TARGET_MIPS)
+    return (tb->flags & MIPS_HFLAG_BMASK) != 0;
+#else
+    return false;
+#endif
+}
+
 static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
 {
-    TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
     TCGv pc = tcg_const_tl(tcg_ctx, tb->pc);
-#ifdef TARGET_I386
-    gen_helper_x86_check_entry(tcg_ctx, puc, pc);
-#else
-    TCGv_i32 check_exit_address = tcg_const_i32(tcg_ctx, 1);
-    TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
-    // Unicorn:
-    //    We CANT'T use brcondi_i32 here or we will fail liveness analysis
-    //    because it marks the end of BB
-    if (tcg_ctx->delay_slot_flag != NULL) {
-        tcg_gen_mov_i32(tcg_ctx, tmp, tcg_ctx->delay_slot_flag);
+
+    if (gen_tb_in_delay_slot(tb)) {
+        gen_helper_check_slot_entry(tcg_ctx, tcg_ctx->cpu_env, pc);
+    } else {
+        gen_helper_check_entry(tcg_ctx, tcg_ctx->cpu_env, pc);
     }
-    gen_helper_check_exit_request(tcg_ctx, puc, pc, check_exit_address, tmp);
-    tcg_temp_free_i32(tcg_ctx, tmp);
-    tcg_temp_free_i32(tcg_ctx, check_exit_address);
-#endif
     tcg_temp_free(tcg_ctx, pc);
-    tcg_temp_free_ptr(tcg_ctx, puc);
+}
+
+/* Behind the callbacks that were told of the block, where gen_tb_start has
+ * asked in front of them. */
+static inline void gen_tb_reported(TCGContext *tcg_ctx, TranslationBlock *tb)
+{
+    if (gen_tb_in_delay_slot(tb)) {
+        gen_tb_start(tcg_ctx, tb);
+    } else {
+        TCGv pc = tcg_const_tl(tcg_ctx, tb->pc);
+
+        gen_helper_check_reported(tcg_ctx, tcg_ctx->cpu_env, pc);
+        tcg_temp_free(tcg_ctx, pc);
+    }
 }
 
 static inline void gen_tb_end(TCGContext *tcg_ctx, TranslationBlock *tb, int num_insns)
 {
-    if (tcg_ctx->delay_slot_flag != NULL){
-        tcg_temp_free_i32(tcg_ctx, tcg_ctx->delay_slot_flag);
-    }
-    tcg_ctx->delay_slot_flag = NULL;
     if (tb_cflags(tb) & CF_USE_ICOUNT) {
         /* Update the num_insn immediate parameter now that we know
          * the actual insn count.  */

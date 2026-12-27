@@ -5,6 +5,13 @@
  *  Copyright (c) 2009 Alexander Graf
  *  Modified by NeverD contributors, 2026-12-23: the access COMPARE LOGICAL
  *  CHARACTERS UNDER MASK makes for a zero mask; MOVE RIGHT TO LEFT.
+ *  Modified by NeverD contributors, 2026-12-25: TRANSLATE, PACK and UNPACK
+ *  check what they will access first, and TRANSLATE EXTENDED keeps its
+ *  registers up to date; an instruction that has stored some of its result
+ *  is completed.
+ *  Modified by NeverD contributors, 2026-12-26: what overlapping operands
+ *  hold after a move does not depend on hooks; COMPARE AND SWAP AND STORE
+ *  stores a byte at any address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -27,6 +34,7 @@
 #include "exec/helper-proto.h"
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
+#include "exec/uc_live_state.h"
 #include "qemu/int128.h"
 #include "qemu/atomic128.h"
 #include "tcg/tcg.h"
@@ -231,6 +239,7 @@ static void do_access_set_byte(CPUS390XState *env, vaddr vaddr, char **haddr,
 
     if (likely(*haddr)) {
         stb_p(*haddr + offset, byte);
+        uc_helper_changes(env);
         return;
     }
     /*
@@ -238,6 +247,7 @@ static void do_access_set_byte(CPUS390XState *env, vaddr vaddr, char **haddr,
      * page. This is especially relevant to speed up TLB_NOTDIRTY.
      */
     helper_ret_stb_mmu(env, vaddr + offset, byte, oi, ra);
+    uc_helper_changes(env);
     *haddr = tlb_vaddr_to_host(env, vaddr, MMU_DATA_STORE, mmu_idx);
 }
 
@@ -255,21 +265,33 @@ static void access_set_byte(CPUS390XState *env, S390Access *access,
 
 /*
  * Move data with the same semantics as memmove() in case ranges don't overlap
- * or src > dest. Undefined behavior on destructive overlaps.
+ * or src > dest. The architecture leaves the result of a destructive overlap
+ * open where one gets here. It is that of memmove() as well, so that it does
+ * not depend on whether a hook watches the pages.
  */
 static void access_memmove(CPUS390XState *env, S390Access *desta,
                            S390Access *srca, uintptr_t ra)
 {
-    int diff;
+    const int len = desta->size1 + desta->size2;
+    const bool host = desta->haddr1 && (!desta->size2 || desta->haddr2) &&
+                      srca->haddr1 && (!srca->size2 || srca->haddr2);
+    int diff, i;
 
-    g_assert(desta->size1 + desta->size2 == srca->size1 + srca->size2);
+    g_assert(len == srca->size1 + srca->size2);
+
+    if (unlikely(!host || desta->size2 || srca->size2) &&
+        is_destructive_overlap(env, desta->vaddr1, srca->vaddr1, len)) {
+        for (i = len - 1; i >= 0; i--) {
+            uint8_t byte = access_get_byte(env, srca, i, ra);
+
+            access_set_byte(env, desta, i, byte, ra);
+        }
+        return;
+    }
 
     /* Fallback to slow access in case we don't have access to all host pages */
-    if (unlikely(!desta->haddr1 || (desta->size2 && !desta->haddr2) ||
-                 !srca->haddr1 || (srca->size2 && !srca->haddr2))) {
-        int i;
-
-        for (i = 0; i < desta->size1 + desta->size2; i++) {
+    if (unlikely(!host)) {
+        for (i = 0; i < len; i++) {
             uint8_t byte = access_get_byte(env, srca, i, ra);
 
             access_set_byte(env, desta, i, byte, ra);
@@ -1303,6 +1325,23 @@ uint64_t HELPER(cksm)(CPUS390XState *env, uint64_t r1,
     return len;
 }
 
+/*
+ * PACK and UNPACK store each byte before they load the next, and their
+ * operands may overlap. A fault has the instruction start over, and must find
+ * the second operand as it was: the SIZE bytes of both that end at DEST and
+ * SRC are checked before.
+ */
+static void pack_prepare(CPUS390XState *env, uint64_t dest, int dest_size,
+                         uint64_t src, int src_size, uintptr_t ra)
+{
+    const int mmu_idx = cpu_mmu_index(env, false);
+
+    access_prepare(env, wrap_address(env, src - (src_size - 1)), src_size,
+                   MMU_DATA_LOAD, mmu_idx, ra);
+    access_prepare(env, wrap_address(env, dest - (dest_size - 1)), dest_size,
+                   MMU_DATA_STORE, mmu_idx, ra);
+}
+
 void HELPER(pack)(CPUS390XState *env, uint32_t len, uint64_t dest, uint64_t src)
 {
     uintptr_t ra = GETPC();
@@ -1312,6 +1351,8 @@ void HELPER(pack)(CPUS390XState *env, uint32_t len, uint64_t dest, uint64_t src)
 
     dest += len_dest;
     src += len_src;
+    pack_prepare(env, dest, len_dest + 1, src, MIN(len_src, 2 * len_dest) + 1,
+                 ra);
 
     /* last byte is special, it only flips the nibbles */
     b = cpu_ldub_data_ra(env, src, ra);
@@ -1398,6 +1439,8 @@ void HELPER(unpk)(CPUS390XState *env, uint32_t len, uint64_t dest,
 
     dest += len_dest;
     src += len_src;
+    pack_prepare(env, dest, len_dest + 1, src,
+                 MIN(len_src, (len_dest + 1) / 2) + 1, ra);
 
     /* last byte is special, it only flips the nibbles */
     b = cpu_ldub_data_ra(env, src, ra);
@@ -1532,11 +1575,63 @@ uint32_t HELPER(tp)(CPUS390XState *env, uint64_t dest, uint32_t destlen)
     return cc;
 }
 
+/* The byte at ADDR for a look ahead, which no hook and no device sees. */
+static bool peek_byte(CPUS390XState *env, uint64_t addr, int mmu_idx,
+                      uint8_t *byte)
+{
+    struct uc_struct *uc = env->uc;
+    target_ulong paddr;
+    MemoryRegion *mr;
+
+    if (!tlb_vaddr_to_paddr(env, addr, MMU_DATA_LOAD, mmu_idx, &paddr)) {
+        return false;
+    }
+    mr = uc->memory_mapping(uc, paddr);
+    return mr && mr->ram && uc->read_mem(&uc->address_space_memory, paddr,
+                                         byte, 1);
+}
+
+/*
+ * TRANSLATE replaces the bytes of its first operand one by one. A fault has
+ * the instruction start over, and must find that operand as it was: all that
+ * it will access is checked before. Of the table that are the entries which
+ * the operand selects.
+ */
+static void translate_prepare(CPUS390XState *env, uint32_t len,
+                              uint64_t array, uint64_t trans, uintptr_t ra)
+{
+    const int mmu_idx = cpu_mmu_index(env, false);
+    bool checked[2] = {false, false};
+    uint32_t i;
+
+    access_prepare(env, array, len + 1, MMU_DATA_STORE, mmu_idx, ra);
+    if (!((trans ^ (trans + 0xff)) & TARGET_PAGE_MASK)) {
+        /* The entry for the first byte faults, or none does. */
+        return;
+    }
+    for (i = 0; i <= len && !(checked[0] && checked[1]); i++) {
+        uint64_t entry;
+        uint8_t byte;
+        bool second;
+
+        if (!peek_byte(env, array + i, mmu_idx, &byte)) {
+            return;
+        }
+        entry = trans + byte;
+        second = (entry ^ trans) & TARGET_PAGE_MASK;
+        if (!checked[second]) {
+            probe_read(env, entry, 1, mmu_idx, ra);
+            checked[second] = true;
+        }
+    }
+}
+
 static uint32_t do_helper_tr(CPUS390XState *env, uint32_t len, uint64_t array,
                              uint64_t trans, uintptr_t ra)
 {
     uint32_t i;
 
+    translate_prepare(env, len, array, trans, ra);
     for (i = 0; i <= len; i++) {
         uint8_t byte = cpu_ldub_data_ra(env, array + i, ra);
         uint8_t new_byte = cpu_ldub_data_ra(env, trans + byte, ra);
@@ -1552,44 +1647,45 @@ void HELPER(tr)(CPUS390XState *env, uint32_t len, uint64_t array,
     do_helper_tr(env, len, array, trans, GETPC());
 }
 
-uint64_t HELPER(tre)(CPUS390XState *env, uint64_t array,
-                     uint64_t len, uint64_t trans)
+/* The registers keep up with the bytes that are translated: a fault at a later
+ * one has the instruction go on from there, and not translate them again. */
+void HELPER(tre)(CPUS390XState *env, uint32_t r1, uint32_t r2)
 {
     uintptr_t ra = GETPC();
-    uint8_t end = env->regs[0] & 0xff;
-    uint64_t l = len;
-    uint64_t i;
+    const uint8_t end = env->regs[0] & 0xff;
+    const uint64_t trans = get_address(env, r2);
+    uint64_t array = get_address(env, r1);
+    uint64_t len = wrap_length32(env, env->regs[r1 + 1]);
     uint32_t cc = 0;
+    int i;
 
-    if (!(env->psw.mask & PSW_MASK_64)) {
-        array &= 0x7fffffff;
-        l = (uint32_t)l;
-    }
-
-    /* Lest we fail to service interrupts in a timely manner, limit the
-       amount of work we're willing to do.  For now, let's cap at 8k.  */
-    if (l > 0x2000) {
-        l = 0x2000;
-        cc = 3;
-    }
-
-    for (i = 0; i < l; i++) {
+    for (i = 0; len > 0; i++) {
         uint8_t byte, new_byte;
 
-        byte = cpu_ldub_data_ra(env, array + i, ra);
+        /* Lest we fail to service interrupts in a timely manner, limit the
+           amount of work we're willing to do.  For now, let's cap at 8k.  */
+        if (i == 0x2000) {
+            cc = 3;
+            break;
+        }
+
+        byte = cpu_ldub_data_ra(env, array, ra);
 
         if (byte == end) {
             cc = 1;
             break;
         }
 
-        new_byte = cpu_ldub_data_ra(env, trans + byte, ra);
-        cpu_stb_data_ra(env, array + i, new_byte, ra);
+        new_byte = cpu_ldub_data_ra(env, wrap_address(env, trans + byte), ra);
+        cpu_stb_data_ra(env, array, new_byte, ra);
+
+        array = wrap_address(env, array + 1);
+        len--;
+        set_address(env, r1, array);
+        set_length(env, r1 + 1, len);
     }
 
     env->cc_op = cc;
-    env->retxl = len - i;
-    return array + i;
 }
 
 static inline uint32_t do_helper_trt(CPUS390XState *env, int len,
@@ -1769,8 +1865,8 @@ static uint32_t do_csst(CPUS390XState *env, uint32_t r3, uint64_t a1,
         }
     }
 
-    /* Sanity check the alignments.  */
-    if (extract32(a1, 0, fc + 2) || extract32(a2, 0, sc)) {
+    /* Sanity check the alignments.  A store of one byte needs none. */
+    if (extract32(a1, 0, fc + 2) || (a2 & ((1 << sc) - 1))) {
         goto spec_exception;
     }
 

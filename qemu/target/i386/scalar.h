@@ -103,6 +103,9 @@ typedef struct X86ShortBlock {
 #endif
 } X86ShortBlock;
 
+/* Whether the instruction at PC, which can be fetched there, is one that the
+ * interpreter runs and goes on in the next page. */
+bool x86_scalar_crosses_page(CPUState *cpu, uint64_t pc);
 /* Positive byte length, zero for TCG, negative for an incomplete encoding. */
 int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
                       X86ScalarInsn *insn);

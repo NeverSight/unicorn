@@ -1,5 +1,6 @@
 /* Original exit block reuse regression, NeverD contributors, 2026-12-21;
- * runs that end in turn at different addresses, 2026-12-24.
+ * runs that end in turn at different addresses, 2026-12-24; an end behind
+ * an absent page, 2026-12-25.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
@@ -282,6 +283,137 @@ static void ExitsSetByCtl(void)
     OK(uc_close(UC));
 }
 
+static void on_interrupt(uc_engine *UC, uint32_t Number, void *user_data)
+{
+    (*(unsigned *)user_data)++;
+    OK(uc_emu_stop(UC));
+}
+
+/* A run that ends at the first byte of a page, where the guest's page tables
+ * have nothing in front of it. The guest touches nothing there, and gets no
+ * page fault. */
+static void ExitBehindAbsentPage(void)
+{
+    const uint64_t Page = 0x9000;
+    /* inc eax; jmp Page */
+    const uint8_t Back[] = {0xff, 0xc0, 0xeb, 0xec};
+    uint32_t Table[1024] = {0};
+
+    for (int ByCtl = 0; ByCtl < 2; ByCtl++) {
+        uint32_t Directory = 0x2003, Cr0 = 0x80000011, Cr3 = 0x1000;
+        uint32_t Eax = 0, Eip = 0, Cr2 = 0;
+        unsigned Blocks = 0, Faults = 0;
+        uint64_t Exit = Page;
+        uc_engine *UC;
+        uc_hook Hook;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &UC));
+        OK(uc_mem_map(UC, 0, 0x10000, UC_PROT_ALL));
+        for (uint32_t i = 0; i < 16; i++) {
+            Table[i] = i == 8 ? 0 : i << 12 | 3;
+        }
+        OK(uc_mem_write(UC, Cr3, &Directory, sizeof(Directory)));
+        OK(uc_mem_write(UC, 0x2000, Table, sizeof(Table)));
+        OK(uc_mem_write(UC, Page + 16, Back, sizeof(Back)));
+        OK(uc_reg_write(UC, UC_X86_REG_CR3, &Cr3));
+        OK(uc_reg_write(UC, UC_X86_REG_CR0, &Cr0));
+        OK(uc_reg_write(UC, UC_X86_REG_EAX, &Eax));
+        OK(uc_hook_add(UC, &Hook, UC_HOOK_BLOCK, on_block, &Blocks, 1, 0));
+        OK(uc_hook_add(UC, &Hook, UC_HOOK_INTR, on_interrupt, &Faults, 1, 0));
+        if (ByCtl) {
+            OK(uc_ctl_exits_enable(UC));
+            OK(uc_ctl_set_exits(UC, &Exit, 1));
+        }
+        OK(uc_emu_start(UC, Page + 16, ByCtl ? 0 : Exit, 0, 0));
+        OK(uc_reg_read(UC, UC_X86_REG_EAX, &Eax));
+        OK(uc_reg_read(UC, UC_X86_REG_EIP, &Eip));
+        OK(uc_reg_read(UC, UC_X86_REG_CR2, &Cr2));
+        TEST_CHECK(Eax == 1 && Eip == Page && Blocks == 1);
+        TEST_CHECK(Faults == 0 && Cr2 == 0);
+        TEST_MSG("eax %u, eip %x, %u blocks, %u faults, cr2 %x", Eax, Eip,
+                 Blocks, Faults, Cr2);
+        OK(uc_close(UC));
+    }
+}
+
+static void on_access(uc_engine *UC, uc_mem_type Type, uint64_t Address,
+                      int Size, int64_t Value, void *user_data)
+{
+}
+
+/* The end of a run is no code of the guest's, and the page tables need not
+ * have it: the run is over when the PC gets there, whatever hooks it has. */
+static void ExitOnAbsentPage(void)
+{
+    static const struct {
+        const char *Name;
+        uint8_t Code[5];
+        size_t Size;
+        uint32_t Begin;
+    } Ways[] = {
+        {"at the end of a page", {0xff, 0xc0}, 2, 0x7ffe},
+        {"by a jump", {0xff, 0xc0, 0xeb, 0x0c}, 4, 0x7ff0},
+        {"by a return", {0xff, 0xc0, 0xc3}, 3, 0x7f00},
+    };
+    static const struct {
+        const char *Name;
+        int Type;
+        void *Callback;
+    } Hooks[] = {
+        {"no hook", 0, NULL},
+        {"a code hook", UC_HOOK_CODE, on_block},
+        {"a block hook", UC_HOOK_BLOCK, on_block},
+        {"a hook for accesses", UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+         on_access},
+    };
+    const uint32_t Page = 0x8000, Directory = 0x2003, Cr3 = 0x1000;
+    const uint32_t Cr0 = 0x80000011, Stack = 0x5000;
+    uint32_t Table[1024] = {0};
+
+    for (uint32_t I = 0; I < 16; I++) {
+        Table[I] = I == 8 ? 0 : I << 12 | 3;
+    }
+    for (unsigned Case = 0; Case < 3 * 4 * 2 * 2; Case++) {
+        const unsigned Way = Case % 3, Kind = Case / 3 % 4;
+        const bool Counted = Case / 12 % 2, ByCtl = Case / 24;
+        uint32_t Eax = 0, Eip = 0;
+        unsigned Calls = 0, Faults = 0;
+        uint64_t Exit = Page;
+        uc_engine *UC;
+        uc_hook Hook;
+        uc_err Err;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &UC));
+        OK(uc_mem_map(UC, 0, 0x10000, UC_PROT_ALL));
+        OK(uc_mem_write(UC, Cr3, &Directory, sizeof(Directory)));
+        OK(uc_mem_write(UC, 0x2000, Table, sizeof(Table)));
+        OK(uc_mem_write(UC, Ways[Way].Begin, Ways[Way].Code, Ways[Way].Size));
+        OK(uc_mem_write(UC, Stack, &Page, sizeof(Page)));
+        OK(uc_reg_write(UC, UC_X86_REG_ESP, &Stack));
+        OK(uc_reg_write(UC, UC_X86_REG_CR3, &Cr3));
+        OK(uc_reg_write(UC, UC_X86_REG_CR0, &Cr0));
+        OK(uc_reg_write(UC, UC_X86_REG_EAX, &Eax));
+        OK(uc_hook_add(UC, &Hook, UC_HOOK_INTR, on_interrupt, &Faults, 1, 0));
+        if (Hooks[Kind].Type) {
+            OK(uc_hook_add(UC, &Hook, Hooks[Kind].Type, Hooks[Kind].Callback,
+                           &Calls, 1, 0));
+        }
+        if (ByCtl) {
+            OK(uc_ctl_exits_enable(UC));
+            OK(uc_ctl_set_exits(UC, &Exit, 1));
+        }
+        Err = uc_emu_start(UC, Ways[Way].Begin, ByCtl ? 0 : Exit, 0,
+                           Counted ? 100 : 0);
+        OK(uc_reg_read(UC, UC_X86_REG_EAX, &Eax));
+        OK(uc_reg_read(UC, UC_X86_REG_EIP, &Eip));
+        TEST_CHECK(Err == UC_ERR_OK && Eax == 1 && Eip == Page && Faults == 0);
+        TEST_MSG("%s, %s%s%s: error %d, eax %u, eip %x, %u faults",
+                 Ways[Way].Name, Hooks[Kind].Name, Counted ? ", counted" : "",
+                 ByCtl ? ", an exit set by uc_ctl" : "", Err, Eax, Eip, Faults);
+        OK(uc_close(UC));
+    }
+}
+
 TEST_LIST = {{"ExitsMoveWithBlockHook", ExitsMoveWithBlockHook},
              {"ExitsMoveWithInsnHook", ExitsMoveWithInsnHook},
              {"CacheRequestAtExit", CacheRequestAtExit},
@@ -292,4 +424,6 @@ TEST_LIST = {{"ExitsMoveWithBlockHook", ExitsMoveWithBlockHook},
              {"ExitsAlternateInRealMode", ExitsAlternateInRealMode},
              {"ExitsAlternateWithBudgets", ExitsAlternateWithBudgets},
              {"ExitsSetByCtl", ExitsSetByCtl},
+             {"ExitBehindAbsentPage", ExitBehindAbsentPage},
+             {"ExitOnAbsentPage", ExitOnAbsentPage},
              {NULL, NULL}};

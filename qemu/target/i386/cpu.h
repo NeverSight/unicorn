@@ -8,6 +8,10 @@
  * Modified by NeverD contributors, 2026-12-24: one test for the canonical form
  * of a system address; the offsets each segment register allows an access;
  * the operand of an x87 image instruction for its helper.
+ * Modified by NeverD contributors, 2026-12-25: a store that fails inside a
+ * helper leaves from cputlb.c.
+ * Modified by NeverD contributors, 2026-12-26: the flat data segments an
+ * engine begins with.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2547,6 +2551,7 @@ struct X86CPU {
     CPUNegativeOffsetState neg;
     CPUX86State env;
     X86StepEntry step_cache[X86_STEP_CACHE_SIZE];
+    X86ScalarInsn step_insn; /* one that the cache does not take */
     X86ShortBlock short_blocks[X86_SHORT_CACHE_SIZE];
     /* Guest bounds for one guarded prefix. No host mappings are retained. */
     target_ulong loop_window_start;
@@ -2777,6 +2782,12 @@ static inline bool x86_segments_not_flat(CPUX86State *env)
     }
     return false;
 }
+
+/* The flat data segment with which a 32-bit and a 64-bit engine begin, with
+ * the null selector and no descriptor for it. */
+#define X86_FLAT_DATA_LIMIT 0xffffffffu
+#define X86_FLAT_DATA_FLAGS (DESC_G_MASK | DESC_B_MASK | DESC_P_MASK | \
+                             DESC_S_MASK | DESC_W_MASK | DESC_A_MASK)
 
 /* SYNC_BNDCS false leaves the MPX flags, which read the CPU model, to the
  * caller: a context's copy of the state has no model. */
@@ -3043,10 +3054,6 @@ void QEMU_NORETURN raise_exception_ra(CPUX86State *env, int exception_index,
                                       uintptr_t retaddr);
 void QEMU_NORETURN raise_exception_err(CPUX86State *env, int exception_index,
                                        int error_code);
-/* A store made from a helper has failed, on memory that is not mapped or
- * that refuses it: leaves the helper and ends the run. */
-void QEMU_NORETURN x86_helper_store_failed(CPUX86State *env,
-                                           uintptr_t retaddr);
 void QEMU_NORETURN raise_exception_err_ra(CPUX86State *env, int exception_index,
                                           int error_code, uintptr_t retaddr);
 void QEMU_NORETURN raise_interrupt(CPUX86State *nenv, int intno, int is_int,

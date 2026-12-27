@@ -4,6 +4,9 @@
  *  the relative-long alignment; LDER's format; CVB, CVBY, CVBG, CVDG and
  *  MC; the miscellaneous-instruction-extensions facilities 2 and 3, from
  *  upstream QEMU.
+ *  Modified by NeverD contributors, 2026-12-25: STCK, STCKF and SCK access
+ *  their operand themselves.
+ *  Modified by NeverD contributors, 2026-12-26: so does STCRW.
  */
 /*
  *  Arguments to the opcode prototypes
@@ -889,8 +892,8 @@
     C(0xe32f, STRVG,   RXY_a, Z,   la2, r1_o, new, m1_64, rev64, 0)
 
 /* STORE CLOCK */
-    C(0xb205, STCK,    S,     Z,   la2, 0, new, m1_64, stck, 0)
-    C(0xb27c, STCKF,   S,     SCF, la2, 0, new, m1_64, stck, 0)
+    C(0xb205, STCK,    S,     Z,   la2, 0, new, 0, stck, 0)
+    C(0xb27c, STCKF,   S,     SCF, la2, 0, new, 0, stck, 0)
 /* STORE CLOCK EXTENDED */
     C(0xb278, STCKE,   S,     Z,   0, a2, 0, 0, stcke, 0)
 
@@ -987,7 +990,7 @@
 /* TRANSLATE AND TEST REVERSE */
     C(0xd000, TRTR,    SS_a,  ETF3, la1, a2, 0, 0, trtr, 0)
 /* TRANSLATE EXTENDED */
-    C(0xb2a5, TRE,     RRE,   Z,   0, r2, r1_P, 0, tre, 0)
+    C(0xb2a5, TRE,     RRE,   Z,   0, 0, r1_P, 0, tre, 0)
 
 /* TRANSLATE ONE TO ONE */
     C(0xb993, TROO,    RRF_c, E2,  0, 0, 0, 0, trXX, 0)
@@ -1338,7 +1341,7 @@
 /* SET ADDRESS SPACE CONTROL FAST */
     F(0xb279, SACF,    S,     Z,   0, a2, 0, 0, sacf, 0, IF_PRIV)
 /* SET CLOCK */
-    F(0xb204, SCK,     S,     Z,   la2, 0, 0, 0, sck, 0, IF_PRIV)
+    F(0xb204, SCK,     S,     Z,   0, m2_64a, 0, 0, sck, 0, IF_PRIV)
 /* SET CLOCK COMPARATOR */
     F(0xb206, SCKC,    S,     Z,   0, m2_64a, 0, 0, sckc, 0, IF_PRIV)
 /* SET CLOCK PROGRAMMABLE FIELD */
@@ -1396,7 +1399,7 @@
     F(0xb274, SIGA,    S,     Z,   0, 0, 0, 0, siga, 0, IF_PRIV)
     F(0xb23a, STCPS,   S,     Z,   0, 0, 0, 0, stcps, 0, IF_PRIV)
     F(0xb233, SSCH,    S,     Z,   0, insn, 0, 0, ssch, 0, IF_PRIV)
-    F(0xb239, STCRW,   S,     Z,   0, insn, 0, 0, stcrw, 0, IF_PRIV)
+    F(0xb239, STCRW,   S,     Z,   la2, 0, 0, 0, stcrw, 0, IF_PRIV)
     F(0xb234, STSCH,   S,     Z,   0, insn, 0, 0, stsch, 0, IF_PRIV)
     F(0xb236, TPI ,    S,     Z,   la2, 0, 0, 0, tpi, 0, IF_PRIV)
     F(0xb235, TSCH,    S,     Z,   0, insn, 0, 0, tsch, 0, IF_PRIV)

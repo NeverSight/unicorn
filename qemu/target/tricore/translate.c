@@ -18,6 +18,8 @@
  */
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data,
    instruction fixes from later QEMU and circular addressing. */
+/* Modified by NeverD contributors, 2026-12-25: SYSCALL traps; the base
+   register is written behind the access. */
 
 /*
    Modified for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
@@ -5758,8 +5760,9 @@ static void decode_bo_addrmode_stctx_post_pre_base(DisasContext *ctx)
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LDMST_PREINC:
-        tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
-        gen_ldmst(ctx, r1, tcg_ctx->cpu_gpr_a[r2]);
+        tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
+        gen_ldmst(ctx, r1, temp);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], temp);
         break;
     case OPC2_32_BO_LDUCX_SHORTOFF:
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
@@ -5785,8 +5788,9 @@ static void decode_bo_addrmode_stctx_post_pre_base(DisasContext *ctx)
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_SWAP_W_PREINC:
-        tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
-        gen_swap(ctx, r1, tcg_ctx->cpu_gpr_a[r2]);
+        tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
+        gen_swap(ctx, r1, temp);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], temp);
         break;
     case OPC2_32_BO_CMPSWAP_W_SHORTOFF:
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
@@ -5797,8 +5801,9 @@ static void decode_bo_addrmode_stctx_post_pre_base(DisasContext *ctx)
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_CMPSWAP_W_PREINC:
-        tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
-        gen_cmpswap(ctx, r1, tcg_ctx->cpu_gpr_a[r2]);
+        tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
+        gen_cmpswap(ctx, r1, temp);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], temp);
         break;
     case OPC2_32_BO_SWAPMSK_W_SHORTOFF:
         tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
@@ -5809,8 +5814,9 @@ static void decode_bo_addrmode_stctx_post_pre_base(DisasContext *ctx)
         tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_SWAPMSK_W_PREINC:
-        tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], tcg_ctx->cpu_gpr_a[r2], off10);
-        gen_swapmsk(ctx, r1, tcg_ctx->cpu_gpr_a[r2]);
+        tcg_gen_addi_tl(tcg_ctx, temp, tcg_ctx->cpu_gpr_a[r2], off10);
+        gen_swapmsk(ctx, r1, temp);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_gpr_a[r2], temp);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -6258,7 +6264,7 @@ static void decode_rc_serviceroutine(DisasContext *ctx)
         gen_helper_1arg(tcg_ctx, bisr, const9);
         break;
     case OPC2_32_RC_SYSCALL:
-        /* TODO: Add exception generation */
+        generate_trap(ctx, TRAPC_SYSCALL, const9 & 0xff);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);

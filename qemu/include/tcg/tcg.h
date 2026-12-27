@@ -4,6 +4,7 @@
  * Copyright (c) 2008 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-22: cache recovery data, check pool
  * bounds and blocks a code fetch abandons.
+ * Modified by NeverD contributors, 2026-12-25: tcg_code_reset_to, tcg_suspend.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -413,6 +414,9 @@ typedef TCGv_ptr TCGv_env;
 #define TCG_CALL_NO_SE          TCG_CALL_NO_SIDE_EFFECTS
 #define TCG_CALL_NO_RWG_SE      (TCG_CALL_NO_RWG | TCG_CALL_NO_SE)
 #define TCG_CALL_NO_WG_SE       (TCG_CALL_NO_WG | TCG_CALL_NO_SE)
+/* Helper accesses guest memory. QEMU declares most of these as not writing
+ * globals, but a Unicorn callback inside one can write registers. */
+#define TCG_CALL_MEMORY             0x0010
 
 /* Used to align parameters.  See the comment before tcgv_i32_temp.  */
 #define TCG_CALL_DUMMY_ARG      ((TCGArg)0)
@@ -685,7 +689,17 @@ struct TCGContext {
     struct TCGLabelPoolData *pool_labels;
 #endif
 
-    TCGv_i32 delay_slot_flag;
+    /* The instruction in translation is in a delay slot, where a stop waits
+     * for its end. */
+    bool in_delay_slot;
+    /* What it has done so far: it has read memory; it has changed something
+     * it began with, and can no longer start over. */
+    bool insn_loads;
+    bool insn_changed;
+    /* Its first operation, tcg_gen_insn_start's. */
+    TCGOp *insn_first_op;
+    /* A stop that had to wait is asked for by the next instruction. */
+    bool stop_check;
 
     TCGTempSet free_temps[TCG_TYPE_COUNT * 2];
 
@@ -704,6 +718,8 @@ struct TCGContext {
     /* qemu/accel/tcg/translate-all.c */
     TBContext tb_ctx;
     TCGRestoreEntry restore_cache[TCG_RESTORE_CACHE_SIZE];
+    /* A block without bytes is at the first byte of a page. */
+    bool halt_at_page_start;
     /* Upper bound on x86 exits that can intersect a cached block. */
     uint64_t x86_last_code_byte;
     /* Same-page taken edge of the current x86 conditional branch. */
@@ -845,7 +861,8 @@ struct TCGContext {
 
     /* Unicorn: the block whose guest code is being translated. A fault
      * fetching that code leaves translation by longjmp: the block is not
-     * linked anywhere, and the next translation gives its space back. */
+     * linked anywhere, and the next translation gives its space back. While
+     * a hook that the fetch called runs code, tcg_suspend has it. */
     struct TranslationBlock *uc_pending_tb;
 };
 
@@ -997,6 +1014,9 @@ size_t tcg_code_capacity(TCGContext *tcg_ctx);
 
 void tcg_tb_insert(TCGContext *tcg_ctx, TranslationBlock *tb);
 void tcg_tb_remove(TCGContext *tcg_ctx, TranslationBlock *tb);
+void tcg_code_reset_to(TCGContext *tcg_ctx, void *ptr);
+TCGContext *tcg_suspend(TCGContext *s);
+void tcg_resume(TCGContext *s, TCGContext *outer);
 size_t tcg_tb_phys_invalidate_count(TCGContext *tcg_ctx);
 TranslationBlock *tcg_tb_lookup(TCGContext *tcg_ctx, uintptr_t tc_ptr);
 /* glib gtree:
@@ -1609,6 +1629,9 @@ static inline const TCGOpcode *tcg_swap_vecop_list(const TCGOpcode *n)
 bool tcg_can_emit_vecop_list(TCGContext *tcg_ctx, const TCGOpcode *, TCGType, unsigned);
 
 void check_exit_request(TCGContext *tcg_ctx);
+void uc_insn_start(TCGContext *tcg_ctx);
+void uc_insn_changes(TCGContext *tcg_ctx);
+void uc_helper_accesses(TCGContext *tcg_ctx, bool begins);
 
 void tcg_dump_ops(TCGContext *s, bool have_prefs, const char *headline);
 

@@ -5,8 +5,9 @@
  * creation and the whole PSR on reads.
  * Modified by NeverD contributors, 2026-12-23: Y, the floating-point
  * registers, FSR, NPC, FCC0 and ICC; the window registers from the state
- * itself, in a context and after a restore. */
-/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
+ * itself, in a context and after a restore.
+ * Modified by NeverD contributors, 2026-12-25: a PC written where the CPU is
+ * leaves the branch of its delay slot pending. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -33,6 +34,24 @@ static void sparc_set_pc(struct uc_struct *uc, uint64_t address)
 static uint64_t sparc_get_pc(struct uc_struct *uc)
 {
     return ((CPUSPARCState *)uc->cpu->env_ptr)->pc;
+}
+
+/* A PC written through the API. NPC, which holds the target of the branch in
+ * whose delay slot the CPU is, stays if the PC does not change: a run that
+ * ended there, at an access that failed or at its last address, goes on
+ * with it. UC is NULL for a context. */
+static void write_pc(CPUSPARCState *env, struct uc_struct *uc, target_ulong pc)
+{
+    const struct uc_outer_code *outer = uc ? uc_outer_insn(uc) : NULL;
+
+    if (env->pc == pc) {
+        return;
+    }
+    env->pc = pc;
+    env->npc = pc + 4;
+    if (outer && (target_ulong)outer->pc == pc) {
+        uc_block_state(env, uc->outer.block_state, true);
+    }
 }
 
 static void sparc_release(void *ctx)
@@ -84,7 +103,7 @@ static void reg_reset(struct uc_struct *uc)
     memset(env->regbase, 0, sizeof(env->regbase));
 
     env->pc = 0;
-    env->npc = 0;
+    env->npc = 4;
     env->regwptr = env->regbase;
     /* The CPU is never reset, which leaves cc_op at CC_OP_DYNAMIC: the
      * first instruction to read the carry would call a missing routine.
@@ -194,8 +213,8 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_SPARC_REG_PC:
             CHECK_REG_TYPE(uint32_t);
-            env->pc = *(uint32_t *)value;
-            env->npc = *(uint32_t *)value + 4;
+            write_pc(env, mode & UC_MODE_CONTEXT_REGS ? NULL : env->uc,
+                     *(uint32_t *)value);
             *setpc = 1;
             break;
         case UC_SPARC_REG_NPC:
@@ -254,7 +273,6 @@ void uc_init(struct uc_struct *uc)
     uc->stop_interrupt = sparc_stop_interrupt;
     uc->cpus_init = sparc_cpus_init;
     uc->cpu_context_size = offsetof(CPUSPARCState, irq_manager);
-    UC_GPR_STATE(uc, CPUSPARCState, gregs, gregs);
     uc->context_restore = sparc_context_restore;
     uc_common_init(uc);
 }

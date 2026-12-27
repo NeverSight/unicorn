@@ -64,8 +64,63 @@ static void test_arm_cp_reg_constant_and_field(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"test_arm_cp_reg_operation_refused",
-              test_arm_cp_reg_operation_refused},
-             {"test_arm_cp_reg_constant_and_field",
-              test_arm_cp_reg_constant_and_field},
-             {NULL, NULL}};
+/* LDC and STC are undefined for the system registers. They used to act as the
+ * MRRC and MCRR with the same fields. */
+static void test_arm_ldc_stc(void)
+{
+    enum { Code = 0x10000, Old = 0x1111 };
+    static const struct {
+        const char *name, *arm, *thumb;
+        bool defined;
+    } rows[] = {
+        {"mrrc p15, 1, r2, r3, c14", "\x1e\x2f\x53\xec", "\x53\xec\x1e\x2f",
+         true},
+        {"mcrr p15, 0, r2, r3, c2", "\x02\x2f\x43\xec", "\x43\xec\x02\x2f",
+         true},
+        {"ldc p15, c2, [r3], #-120", "\x1e\x2f\x33\xec", "\x33\xec\x1e\x2f",
+         false},
+        {"ldcl p15, c2, [r3, #-120]", "\x1e\x2f\x53\xed", "\x53\xed\x1e\x2f",
+         false},
+        {"ldc p15, c2, [r3], {30}", "\x1e\x2f\x93\xec", "\x93\xec\x1e\x2f",
+         false},
+        {"stc p15, c2, [r3], #-8", "\x02\x2f\x23\xec", "\x23\xec\x02\x2f",
+         false},
+        {"stcl p15, c2, [r3, #8]", "\x02\x2f\xc3\xed", "\xc3\xed\x02\x2f",
+         false},
+    };
+
+    for (size_t i = 0; i < 2 * sizeof(rows) / sizeof(rows[0]); i++) {
+        const bool thumb = i & 1, defined = rows[i / 2].defined;
+        const char *code = thumb ? rows[i / 2].thumb : rows[i / 2].arm;
+        uc_arm_cp_reg ttbr0 = {.cp = 15, .is64 = 1, .crm = 2, .opc1 = 0};
+        uint32_t r2 = Old, r3 = Old;
+        uc_engine *uc;
+        uc_err err;
+
+        OK(uc_open(UC_ARCH_ARM, thumb ? UC_MODE_THUMB : UC_MODE_ARM, &uc));
+        OK(uc_mem_map(uc, Code, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, 4));
+        OK(uc_reg_write(uc, UC_ARM_REG_R2, &r2));
+        OK(uc_reg_write(uc, UC_ARM_REG_R3, &r3));
+        err = uc_emu_start(uc, Code | thumb, Code + 4, 0, 0);
+        OK(uc_reg_read(uc, UC_ARM_REG_R2, &r2));
+        OK(uc_reg_read(uc, UC_ARM_REG_R3, &r3));
+        OK(uc_reg_read(uc, UC_ARM_REG_CP_REG, &ttbr0));
+        if (defined) {
+            TEST_CHECK(err == UC_ERR_OK);
+        } else {
+            TEST_CHECK(err == UC_ERR_INSN_INVALID && r2 == Old && r3 == Old &&
+                       ttbr0.val == 0);
+        }
+        TEST_MSG("%s, %s: %s, R2 %x, R3 %x, TTBR0 %llx", rows[i / 2].name,
+                 thumb ? "Thumb" : "ARM", uc_strerror(err), r2, r3,
+                 (unsigned long long)ttbr0.val);
+        OK(uc_close(uc));
+    }
+}
+
+TEST_LIST = {
+    {"test_arm_cp_reg_operation_refused", test_arm_cp_reg_operation_refused},
+    {"test_arm_cp_reg_constant_and_field", test_arm_cp_reg_constant_and_field},
+    {"test_arm_ldc_stc", test_arm_ldc_stc},
+    {NULL, NULL}};

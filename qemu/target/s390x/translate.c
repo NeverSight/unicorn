@@ -27,7 +27,12 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-22: read-only restore data and
-   the condition code around code hooks. */
+   the condition code around code hooks.
+   Modified by NeverD contributors, 2026-12-25: EXECUTE and its target are
+   one instruction to hooks.
+   Modified by NeverD contributors, 2026-12-26: an instruction that crosses
+   into the next page begins a block; the condition codes of the I/O
+   instructions; the registers of CDSG have even numbers. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -163,6 +168,7 @@ struct DisasContext {
 
     // Unicorn
     struct uc_struct *uc;
+    TCGOp *insn_start;
 };
 
 /* Information carried about a condition to be evaluated.  */
@@ -2299,6 +2305,11 @@ static DisasJumpType op_cdsg(DisasContext *s, DisasOps *o)
     TCGv_i64 addr;
     TCGv_i32 t_r1, t_r3;
 
+    if ((r1 | r3) & 1) {
+        gen_program_exception(s, PGM_SPECIFICATION);
+        return DISAS_NORETURN;
+    }
+
     /* Note that R1:R1+1 = expected value and R3:R3+1 = new value.  */
     addr = get_address(s, 0, b2, d2);
     t_r1 = tcg_const_i32(tcg_ctx, r1);
@@ -2357,6 +2368,7 @@ static DisasJumpType op_csp(DisasContext *s, DisasOps *o)
     cc = tcg_temp_new_i64(tcg_ctx);
     tcg_gen_setcond_i64(tcg_ctx, TCG_COND_NE, cc, o->in1, old);
     tcg_gen_extrl_i64_i32(tcg_ctx, tcg_ctx->cc_op, cc);
+    set_cc_static(s);
 
     /* Write back the output now, so that it happens before the
        following branch, so that we don't need local temps.  */
@@ -2713,6 +2725,7 @@ static DisasJumpType op_icm(DisasContext *s, DisasOps *o)
     int m3 = get_field(s, m3);
     int pos, len, base = s->insn->data;
     TCGv_i64 tmp = tcg_temp_new_i64(tcg_ctx);
+    TCGv_i64 val;
     uint64_t ccm;
 
     switch (m3) {
@@ -2756,16 +2769,21 @@ static DisasJumpType op_icm(DisasContext *s, DisasOps *o)
         /* This is going to be a sequence of loads and inserts.  */
         pos = base + 32 - 8;
         ccm = 0;
+        /* The register may be the base: it is written behind the last. */
+        val = tcg_temp_new_i64(tcg_ctx);
+        tcg_gen_mov_i64(tcg_ctx, val, o->out);
         while (m3) {
             if (m3 & 0x8) {
                 tcg_gen_qemu_ld8u(tcg_ctx, tmp, o->in2, get_mem_index(s));
                 tcg_gen_addi_i64(tcg_ctx, o->in2, o->in2, 1);
-                tcg_gen_deposit_i64(tcg_ctx, o->out, o->out, tmp, pos, 8);
+                tcg_gen_deposit_i64(tcg_ctx, val, val, tmp, pos, 8);
                 ccm |= 0xffull << pos;
             }
             m3 = (m3 << 1) & 0xf;
             pos -= 8;
         }
+        tcg_gen_mov_i64(tcg_ctx, o->out, val);
+        tcg_temp_free_i64(tcg_ctx, val);
         break;
     }
 
@@ -3335,6 +3353,7 @@ static DisasJumpType op_lm32(DisasContext *s, DisasOps *o)
         tcg_temp_free(tcg_ctx, t1);
         return DISAS_NEXT;
     }
+    uc_insn_changes(tcg_ctx);
 
     /* Then load the remaining registers. Page fault can't occur. */
     r3 = (r3 - 1) & 15;
@@ -3382,6 +3401,7 @@ static DisasJumpType op_lmh(DisasContext *s, DisasOps *o)
         tcg_temp_free(tcg_ctx, t1);
         return DISAS_NEXT;
     }
+    uc_insn_changes(tcg_ctx);
 
     /* Then load the remaining registers. Page fault can't occur. */
     r3 = (r3 - 1) & 15;
@@ -3426,6 +3446,7 @@ static DisasJumpType op_lm64(DisasContext *s, DisasOps *o)
         tcg_temp_free(tcg_ctx, t1);
         return DISAS_NEXT;
     }
+    uc_insn_changes(tcg_ctx);
 
     /* Then load the remaining registers. Page fault can't occur. */
     r3 = (r3 - 1) & 15;
@@ -4404,6 +4425,8 @@ static DisasJumpType op_soc(DisasContext *s, DisasOps *o)
     int r1;
 
     disas_jcc(s, &c, get_field(s, m3));
+    /* A fault of the store finds the condition code as that left it. */
+    tcg_set_insn_start_param(s->insn_start, 1, s->cc_op);
 
     /* We want to store when the condition is fulfilled, so branch
        out when it's not */
@@ -4613,6 +4636,8 @@ static DisasJumpType op_stck(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_stck(tcg_ctx, o->out, tcg_ctx->cpu_env);
+    /* Here, for a fault to find the condition code as it was. */
+    tcg_gen_qemu_st64(tcg_ctx, o->out, o->addr1, get_mem_index(s));
     /* ??? We don't implement clock states.  */
     gen_op_movi_cc(s, 0);
     return DISAS_NEXT;
@@ -4649,8 +4674,7 @@ static DisasJumpType op_stcke(DisasContext *s, DisasOps *o)
 static DisasJumpType op_sck(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    tcg_gen_qemu_ld_i64(tcg_ctx, o->in1, o->addr1, get_mem_index(s), MO_TEQ | MO_ALIGN);
-    gen_helper_sck(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, o->in1);
+    gen_helper_sck(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, o->in2);
     set_cc_static(s);
     return DISAS_NEXT;
 }
@@ -4741,52 +4765,56 @@ static DisasJumpType op_spx(DisasContext *s, DisasOps *o)
     return DISAS_NEXT;
 }
 
+/* There are no subchannels, channel paths and PCI functions here, and the
+ * helpers of the instructions that name one do nothing. The architecture has
+ * a condition code for that, which SIGA gives below as well: a translator
+ * that called it static would keep one that had not been computed. */
+static DisasJumpType not_operational(DisasContext *s)
+{
+    gen_op_movi_cc(s, 3);
+    return DISAS_NEXT;
+}
+
 static DisasJumpType op_xsch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_xsch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1]);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_csch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_csch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1]);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_hsch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_hsch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1]);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_msch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_msch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1], o->in2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_rchp(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_rchp(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1]);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_rsch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_rsch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1]);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_sal(DisasContext *s, DisasOps *o)
@@ -4820,23 +4848,26 @@ static DisasJumpType op_ssch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_ssch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1], o->in2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_stsch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_stsch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1], o->in2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_stcrw(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    gen_helper_stcrw(tcg_ctx, tcg_ctx->cpu_env, o->in2);
-    set_cc_static(s);
+    TCGv_i64 zero = tcg_const_i64(tcg_ctx, 0);
+
+    /* No channel report is ever pending. */
+    tcg_gen_qemu_st_tl(tcg_ctx, zero, o->addr1, get_mem_index(s),
+                       MO_TEUL | MO_ALIGN);
+    tcg_temp_free_i64(tcg_ctx, zero);
+    gen_op_movi_cc(s, 1);
     return DISAS_NEXT;
 }
 
@@ -4852,16 +4883,14 @@ static DisasJumpType op_tsch(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_tsch(tcg_ctx, tcg_ctx->cpu_env, tcg_ctx->regs[1], o->in2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_chsc(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_chsc(tcg_ctx, tcg_ctx->cpu_env, o->in2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_stpx(DisasContext *s, DisasOps *o)
@@ -5235,15 +5264,19 @@ static DisasJumpType op_tr(DisasContext *s, DisasOps *o)
     TCGv_i32 l = tcg_const_i32(tcg_ctx, get_field(s, l1));
     gen_helper_tr(tcg_ctx, tcg_ctx->cpu_env, l, o->addr1, o->in2);
     tcg_temp_free_i32(tcg_ctx, l);
-    set_cc_static(s);
+    /* The condition code stays, computed or not. */
     return DISAS_NEXT;
 }
 
 static DisasJumpType op_tre(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    gen_helper_tre(tcg_ctx, o->out, tcg_ctx->cpu_env, o->out, o->out2, o->in2);
-    return_low128(tcg_ctx, o->out2);
+    TCGv_i32 r1 = tcg_const_i32(tcg_ctx, get_field(s, r1));
+    TCGv_i32 r2 = tcg_const_i32(tcg_ctx, get_field(s, r2));
+
+    gen_helper_tre(tcg_ctx, tcg_ctx->cpu_env, r1, r2);
+    tcg_temp_free_i32(tcg_ctx, r1);
+    tcg_temp_free_i32(tcg_ctx, r2);
     set_cc_static(s);
     return DISAS_NEXT;
 }
@@ -5271,12 +5304,19 @@ static DisasJumpType op_trtr(DisasContext *s, DisasOps *o)
 static DisasJumpType op_trXX(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv_i32 r1 = tcg_const_i32(tcg_ctx, get_field(s, r1));
-    TCGv_i32 r2 = tcg_const_i32(tcg_ctx, get_field(s, r2));
-    TCGv_i32 sizes = tcg_const_i32(tcg_ctx, s->insn->opc & 3);
-    TCGv_i32 tst = tcg_temp_new_i32(tcg_ctx);
+    TCGv_i32 r1, r2, sizes, tst;
     int m3 = get_field(s, m3);
 
+    /* R1 must be even.  */
+    if (get_field(s, r1) & 1) {
+        gen_program_exception(s, PGM_SPECIFICATION);
+        return DISAS_NORETURN;
+    }
+
+    r1 = tcg_const_i32(tcg_ctx, get_field(s, r1));
+    r2 = tcg_const_i32(tcg_ctx, get_field(s, r2));
+    sizes = tcg_const_i32(tcg_ctx, s->insn->opc & 3);
+    tst = tcg_temp_new_i32(tcg_ctx);
     if (!s390_has_feat(s->uc, S390_FEAT_ETF2_ENH)) {
         m3 = 0;
     }
@@ -5480,8 +5520,7 @@ static DisasJumpType op_clp(DisasContext *s, DisasOps *o)
 
     gen_helper_clp(tcg_ctx, tcg_ctx->cpu_env, r2);
     tcg_temp_free_i32(tcg_ctx, r2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_pcilg(DisasContext *s, DisasOps *o)
@@ -5493,8 +5532,7 @@ static DisasJumpType op_pcilg(DisasContext *s, DisasOps *o)
     gen_helper_pcilg(tcg_ctx, tcg_ctx->cpu_env, r1, r2);
     tcg_temp_free_i32(tcg_ctx, r1);
     tcg_temp_free_i32(tcg_ctx, r2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_pcistg(DisasContext *s, DisasOps *o)
@@ -5506,8 +5544,7 @@ static DisasJumpType op_pcistg(DisasContext *s, DisasOps *o)
     gen_helper_pcistg(tcg_ctx, tcg_ctx->cpu_env, r1, r2);
     tcg_temp_free_i32(tcg_ctx, r1);
     tcg_temp_free_i32(tcg_ctx, r2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_stpcifc(DisasContext *s, DisasOps *o)
@@ -5519,8 +5556,7 @@ static DisasJumpType op_stpcifc(DisasContext *s, DisasOps *o)
     gen_helper_stpcifc(tcg_ctx, tcg_ctx->cpu_env, r1, o->addr1, ar);
     tcg_temp_free_i32(tcg_ctx, ar);
     tcg_temp_free_i32(tcg_ctx, r1);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_sic(DisasContext *s, DisasOps *o)
@@ -5539,8 +5575,7 @@ static DisasJumpType op_rpcit(DisasContext *s, DisasOps *o)
     gen_helper_rpcit(tcg_ctx, tcg_ctx->cpu_env, r1, r2);
     tcg_temp_free_i32(tcg_ctx, r1);
     tcg_temp_free_i32(tcg_ctx, r2);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_pcistb(DisasContext *s, DisasOps *o)
@@ -5554,8 +5589,7 @@ static DisasJumpType op_pcistb(DisasContext *s, DisasOps *o)
     tcg_temp_free_i32(tcg_ctx, ar);
     tcg_temp_free_i32(tcg_ctx, r1);
     tcg_temp_free_i32(tcg_ctx, r3);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 static DisasJumpType op_mpcifc(DisasContext *s, DisasOps *o)
@@ -5567,8 +5601,7 @@ static DisasJumpType op_mpcifc(DisasContext *s, DisasOps *o)
     gen_helper_mpcifc(tcg_ctx, tcg_ctx->cpu_env, r1, o->addr1, ar);
     tcg_temp_free_i32(tcg_ctx, ar);
     tcg_temp_free_i32(tcg_ctx, r1);
-    set_cc_static(s);
-    return DISAS_NEXT;
+    return not_operational(s);
 }
 
 #include "translate_vx.inc.c"
@@ -6926,6 +6959,73 @@ static bool is_fp_pair(int reg)
     return !(reg & 0x2);
 }
 
+/* Whether the instruction may access memory. Everything that is not known
+ * to work on registers, immediate values and addresses alone does: this
+ * costs a condition code that is computed later, not a wrong one. */
+static bool insn_can_access(const DisasInsn *insn)
+{
+    switch (insn->fmt) {
+    case FMT_E:
+    case FMT_I:
+    case FMT_RI_a:
+    case FMT_RI_b:
+    case FMT_RI_c:
+    case FMT_RIE_a:
+    case FMT_RIE_b:
+    case FMT_RIE_c:
+    case FMT_RIE_d:
+    case FMT_RIE_e:
+    case FMT_RIE_f:
+    case FMT_RIE_g:
+    case FMT_RIL_a:
+    case FMT_RIL_c:
+    case FMT_RIS:
+    case FMT_RR_b:
+    case FMT_RRD:
+    case FMT_RRF_e:
+    case FMT_RRS:
+    case FMT_VRI_a:
+    case FMT_VRI_b:
+    case FMT_VRI_c:
+    case FMT_VRI_d:
+    case FMT_VRI_e:
+    case FMT_VRR_a:
+    case FMT_VRR_b:
+    case FMT_VRR_c:
+    case FMT_VRR_d:
+    case FMT_VRR_e:
+    case FMT_VRR_f:
+    case FMT_VRS_c:
+        return false;
+    case FMT_RR_a:
+        return insn->help_op == op_clcl || insn->help_op == op_mvcl;
+    case FMT_RRE:
+    case FMT_RRF_a:
+    case FMT_RRF_c:
+        /* A compare has no operation of its own. */
+        return insn->help_op && insn->help_op != op_abs &&
+               insn->help_op != op_add && insn->help_op != op_addc &&
+               insn->help_op != op_and && insn->help_op != op_loc &&
+               insn->help_op != op_mov2 && insn->help_op != op_mul &&
+               insn->help_op != op_neg && insn->help_op != op_or &&
+               insn->help_op != op_sub && insn->help_op != op_subb &&
+               insn->help_op != op_xor;
+    case FMT_RS_a:
+    case FMT_RSY_a:
+        return insn->help_op != op_sla && insn->help_op != op_sll &&
+               insn->help_op != op_sra && insn->help_op != op_srl &&
+               insn->help_op != op_rll32 && insn->help_op != op_rll64;
+    case FMT_RIL_b:
+    case FMT_RX_a:
+    case FMT_RXY_a:
+        /* LARL, LA and LAY load an address. */
+        return insn->help_op != op_mov2 ||
+               (insn->help_in2 != in2_a2 && insn->help_in2 != in2_ri2);
+    default:
+        return true;
+    }
+}
+
 static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -6940,14 +7040,28 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
      * Store the translator's state before the hook and take it from env
      * after, also when the instruction faults and its recorded state is
      * restored. */
-    bool hooked = HOOK_EXISTS_BOUNDED(s->uc, UC_HOOK_CODE, s->base.pc_next);
-    if (hooked) {
+    /* The target of an EXECUTE is part of that instruction, which has been
+     * reported and counted and has the address: the run does not stop
+     * between the two. */
+    bool hooked = !s->ex_value &&
+                  HOOK_EXISTS_BOUNDED(s->uc, UC_HOOK_CODE, s->base.pc_next);
+    /* So does the hook of an access. What it writes holds from there on. */
+    if (hooked || (unlikely(s->uc->hook_mask & UC_MEMORY_HOOKS) && insn &&
+                   insn_can_access(insn))) {
         update_cc_op(s);
         s->cc_op = CC_OP_DYNAMIC;
     }
 
     /* Emit insn_start now that we know the ILEN.  */
+    if (tcg_ctx->stop_check) {
+        /* The check for a stop that uc_insn_start adds comes before the
+         * instruction computes its condition code, and finds it the same
+         * way. */
+        update_cc_op(s);
+    }
     tcg_gen_insn_start(tcg_ctx, s->base.pc_next, s->cc_op, s->ilen);
+    s->insn_start = tcg_last_op(tcg_ctx);
+    uc_insn_start(tcg_ctx);
 
     // Unicorn: trace this instruction on request
     if (hooked) {
@@ -7133,6 +7247,16 @@ static bool s390x_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cs,
     return true;
 }
 
+/* Whether the instruction in the last four bytes of a page goes on in the
+ * next page. It begins a block: a fault at its other half would else be raised
+ * while the block is translated, and undo the instructions in front of it. */
+static bool insn_crosses_page(CPUS390XState *env, uint64_t pc)
+{
+    const uint64_t last = pc + get_ilen(ld_code2(env, pc) >> 8) - 1;
+
+    return (pc ^ last) & TARGET_PAGE_MASK;
+}
+
 static void s390x_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
     CPUS390XState *env = cs->env_ptr;
@@ -7148,7 +7272,10 @@ static void s390x_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
             uint64_t page_start;
 
             page_start = dc->base.pc_first & TARGET_PAGE_MASK;
-            if (dc->base.pc_next - page_start >= TARGET_PAGE_SIZE || dc->ex_value) {
+            if (dc->base.pc_next - page_start >= TARGET_PAGE_SIZE ||
+                dc->ex_value ||
+                (dc->base.pc_next - page_start >= TARGET_PAGE_SIZE - 4 &&
+                 insn_crosses_page(env, dc->base.pc_next))) {
                 dc->base.is_jmp = DISAS_TOO_MANY;
             }
         }

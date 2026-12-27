@@ -4,6 +4,8 @@
  * Copyright (c) 2008 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: guard exits and lower scalar
  * loops and short runs.
+ * Modified by NeverD contributors, 2026-12-25: questions of translated code
+ * are answered inline.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1663,55 +1665,83 @@ static void tcg_out_branch(TCGContext *s, int call, tcg_insn_unit *dest)
     }
 }
 
-#if defined(TARGET_I386) && TCG_TARGET_REG_BITS == 64
-/* Preserve the full TCG call boundary, including callback register writes.
- * Only skip the call itself when neither stop condition can be true. */
-static void tcg_out_x86_exit_guard(TCGContext *s, tcg_insn_unit *dest,
-                                   bool entry)
+#include "../tcg-ldst.inc.c"
+
+#if TCG_TARGET_REG_BITS == 64
+/* The questions that translated code asks before it goes on. To TCG each is
+ * the call of a helper, which keeps its registers and globals ready for
+ * callbacks that change them. Inline stands only what decides the common
+ * case, on the words that cpu_publish_run keeps in front of the CPU state;
+ * uc_ask is called out of line for the rest. */
+static const struct {
+    void *helper;
+    uint8_t what;
+    uint8_t flag; /* the condition of the stop flag that is slow */
+    int8_t exit;  /* the one of comparing the run's exit, or -1 */
+} questions[] = {
+    {helper_check_stop, UC_ASK_STOP, JCC_JS, -1},
+    {helper_check_entry, UC_ASK_ENTRY, JCC_JNE, JCC_JE},
+    {helper_check_reported, UC_ASK_ENTRY, JCC_JNE, -1},
+    {helper_check_new_pc, UC_ASK_NEW_PC, JCC_JS, -1},
+    {helper_check_slot, UC_ASK_SLOT, JCC_JS, -1},
+    {helper_check_slot_entry, UC_ASK_ENTRY | UC_ASK_NEW_PC, JCC_JNE, JCC_JE},
+#ifdef TARGET_I386
+    {helper_x86_check_insn, UC_ASK_INSN, JCC_JS, -1},
+    {helper_x86_check_baked_exit, UC_ASK_BAKED, JCC_JNE, JCC_JNE},
+#endif
+};
+
+/* Which question the call of HELPER is, or -1. */
+static int question_index(const tcg_insn_unit *helper)
 {
-    const int decr = (int)offsetof(ArchCPU, neg.icount_decr.u32) -
-                     (int)offsetof(ArchCPU, env);
-    TCGLabel *done = gen_new_label(s);
+    int i;
 
-    /* Match cpu_loop_exit_requested, including asynchronous cancellation. */
-    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, decr);
-    tcg_out8(s, 0);
-    if (entry) {
-        TCGLabel *slow = gen_new_label(s);
-        TCGReg uc = tcg_target_call_iarg_regs[0];
-        TCGReg pc = tcg_target_call_iarg_regs[1];
-        TCGReg level = tcg_target_call_iarg_regs[2];
-
-        /* Multiple exits need a tree lookup. Otherwise compare against
-         * exits[nested_level - 1] at run time, even on a direct chain. */
-        tcg_out_jxx(s, JCC_JS, slow, 1);
-        QEMU_BUILD_BUG_ON(UC_MAX_NESTED_LEVEL > UINT16_MAX);
-        QEMU_BUILD_BUG_ON(offsetof(uc_engine, use_exits) !=
-                          offsetof(uc_engine, nested_level) + sizeof(uint16_t));
-        /* A nonzero high half always exceeds the maximum nesting depth. */
-        tcg_out_ld(s, TCG_TYPE_I32, level, uc, offsetof(uc_engine, nested_level));
-        tgen_arithi(s, ARITH_CMP, level, UC_MAX_NESTED_LEVEL, 0);
-        tcg_out_jxx(s, JCC_JA, slow, 1);
-        tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv | P_REXW, pc, uc, level, 3,
-                                 offsetof(uc_engine, exits) - sizeof(uint64_t));
-        tcg_out_jxx(s, JCC_JNE, done, 1);
-        tcg_out_label(s, slow, s->code_ptr);
-    } else {
-        tcg_out_jxx(s, JCC_JNS, done, 1);
+    for (i = 0; i < ARRAY_SIZE(questions); i++) {
+        if ((const tcg_insn_unit *)questions[i].helper == helper) {
+            return i;
+        }
     }
-    tcg_out_branch(s, 1, dest);
-    tcg_out_label(s, done, s->code_ptr);
+    return -1;
+}
+
+static bool tcg_out_question(TCGContext *s, tcg_insn_unit *dest)
+{
+    const int env = (int)offsetof(ArchCPU, env);
+    const int i = question_index(dest);
+    TCGLabelQemuLdst *label;
+
+    if (i < 0) {
+        return false;
+    }
+    label = new_ldst_label(s);
+    label->question = true;
+    label->oi = questions[i].what;
+    /* The upper half of the word is the stop flag. The lower half says that
+     * the run has a list of exits, and only the start of a block asks. */
+    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0,
+                         (int)offsetof(ArchCPU, neg.icount_decr.u32) - env);
+    tcg_out8(s, 0);
+    tcg_out_opc(s, OPC_JCC_long + questions[i].flag, 0, 0, 0);
+    label->label_ptr[0] = s->code_ptr;
+    s->code_ptr += 4;
+    label->label_ptr[1] = NULL;
+    if (questions[i].exit >= 0) {
+        tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW,
+                             tcg_target_call_iarg_regs[1], TCG_AREG0,
+                             (int)offsetof(ArchCPU, neg.run_exit) - env);
+        tcg_out_opc(s, OPC_JCC_long + questions[i].exit, 0, 0, 0);
+        label->label_ptr[1] = s->code_ptr;
+        s->code_ptr += 4;
+    }
+    label->raddr = s->code_ptr;
+    return true;
 }
 #endif
 
 static inline void tcg_out_call(TCGContext *s, tcg_insn_unit *dest)
 {
-#if defined(TARGET_I386) && TCG_TARGET_REG_BITS == 64
-    if (dest == (tcg_insn_unit *)helper_x86_check_stop ||
-        dest == (tcg_insn_unit *)helper_x86_check_insn ||
-        dest == (tcg_insn_unit *)helper_x86_check_entry) {
-        tcg_out_x86_exit_guard(s, dest,
-                               dest == (tcg_insn_unit *)helper_x86_check_entry);
+#if TCG_TARGET_REG_BITS == 64
+    if (tcg_out_question(s, dest)) {
         return;
     }
 #endif
@@ -1753,7 +1783,19 @@ static void tcg_out_direct_jump(TCGContext *s, unsigned idx)
 #endif
 #endif
 
-#include "../tcg-ldst.inc.c"
+/* The PC, if the question has one, is in place. */
+static void tcg_out_question_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+{
+    for (int i = 0; i < 2 && l->label_ptr[i]; i++) {
+        tcg_patch32(l->label_ptr[i], s->code_ptr - l->label_ptr[i] - 4);
+    }
+    tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
+    tcg_out_movi(s, TCG_TYPE_I32, tcg_target_call_iarg_regs[2], l->oi);
+    tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[3],
+                 (uintptr_t)l->raddr);
+    tcg_out_branch(s, 1, (tcg_insn_unit *)uc_ask);
+    tcg_out_jmp(s, l->raddr);
+}
 
 /* helper signature: helper_ret_ld_mmu(CPUState *env, target_ulong addr,
  *                                     int mmu_idx, uintptr_t ra)

@@ -3,6 +3,8 @@
  *
  * Copyright (c) 2008 Fabrice Bellard
  * Modified by NeverD contributors, 2026-12-19: guard exit checks.
+ * Modified by NeverD contributors, 2026-12-25: a stop leaves in front of an
+ * instruction that can start over, and waits for the end of any other.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -2813,10 +2815,34 @@ static inline MemOp tcg_canonicalize_memop(MemOp op, bool is64, bool st)
     return op;
 }
 
+/* What a hook of the accesses that follow is to know of the instruction. */
+static void gen_insn_state(TCGContext *tcg_ctx, unsigned state)
+{
+    TCGv_i32 value = tcg_const_i32(tcg_ctx, state);
+
+    /* uc_helper_changed goes with it. */
+    QEMU_BUILD_BUG_ON(offsetof(CPUState, uc_insn_state) % 2 ||
+                      offsetof(CPUState, uc_helper_changed) !=
+                      offsetof(CPUState, uc_insn_state) + 1);
+#ifdef HOST_WORDS_BIGENDIAN
+    tcg_gen_movi_i32(tcg_ctx, value, state << 8);
+#endif
+    tcg_gen_st16_i32(tcg_ctx, value, tcg_ctx->cpu_env,
+                     offsetof(ArchCPU, parent_obj.uc_insn_state) -
+                     offsetof(ArchCPU, env));
+    tcg_temp_free_i32(tcg_ctx, value);
+}
+
 static void gen_ldst_i32(TCGContext *tcg_ctx, TCGOpcode opc, TCGv_i32 val, TCGv addr,
                          MemOp memop, TCGArg idx)
 {
     TCGMemOpIdx oi = make_memop_idx(memop, idx);
+    /* CAS2, or CMPXCHG16B: a second access behind the first store. */
+    const bool late = unlikely(tcg_ctx->insn_changed);
+
+    if (late) {
+        gen_insn_state(tcg_ctx, UC_INSN_CHANGED);
+    }
 #if TARGET_LONG_BITS == 32
     tcg_gen_op3i_i32(tcg_ctx, opc, val, addr, oi);
 #else
@@ -2826,12 +2852,21 @@ static void gen_ldst_i32(TCGContext *tcg_ctx, TCGOpcode opc, TCGv_i32 val, TCGv 
         tcg_gen_op3(tcg_ctx, opc, tcgv_i32_arg(tcg_ctx, val), tcgv_i64_arg(tcg_ctx, addr), oi);
 #endif
 #endif
+    if (late) {
+        gen_insn_state(tcg_ctx, UC_INSN_STARTS_OVER);
+    }
 }
 
 static void gen_ldst_i64(TCGContext *tcg_ctx, TCGOpcode opc, TCGv_i64 val, TCGv addr,
                          MemOp memop, TCGArg idx)
 {
     TCGMemOpIdx oi = make_memop_idx(memop, idx);
+    /* CAS2, or CMPXCHG16B: a second access behind the first store. */
+    const bool late = unlikely(tcg_ctx->insn_changed);
+
+    if (late) {
+        gen_insn_state(tcg_ctx, UC_INSN_CHANGED);
+    }
 #if TARGET_LONG_BITS == 32
 #if TCG_TARGET_REG_BITS == 32
         tcg_gen_op4i_i32(tcg_ctx, opc, TCGV_LOW(tcg_ctx, val), TCGV_HIGH(tcg_ctx, val), addr, oi);
@@ -2846,39 +2881,136 @@ static void gen_ldst_i64(TCGContext *tcg_ctx, TCGOpcode opc, TCGv_i64 val, TCGv 
         tcg_gen_op3i_i64(tcg_ctx, opc, val, addr, oi);
 #endif
 #endif
+    if (late) {
+        gen_insn_state(tcg_ctx, UC_INSN_STARTS_OVER);
+    }
 }
 
-// Unicorn engine
-// check if the last memory access was invalid
-// if so, we jump to the block epilogue to quit immediately.
+/* Behind an access where a stop has to wait: the next instruction, or block,
+ * asks for it. For a PC that a callback of the access has written the access
+ * itself leaves (leave_at_hook); the registers it may have written as well
+ * are read again. */
+static void defer_stop(TCGContext *tcg_ctx)
+{
+    tcg_ctx->stop_check = true;
+    tcg_emit_op(tcg_ctx, INDEX_op_reload_globals);
+}
+
+/* Unicorn: leaves if a callback of the access or hook in front of this asked
+ * for a stop or a new PC. The helper decides: a branch here would end the
+ * basic block, and with it every temporary. */
 void check_exit_request(TCGContext *tcg_ctx)
 {
-    // Unicorn:
-    //   For ARM IT block, we couldn't exit in the middle of the
-    //   block and this is the our hack here.
-    if (tcg_ctx->uc->no_exit_request) {
+    if (tcg_ctx->in_delay_slot) {
+        gen_helper_check_slot(tcg_ctx, tcg_ctx->cpu_env);
+    } else {
+        gen_helper_check_stop(tcg_ctx, tcg_ctx->cpu_env);
+    }
+}
+
+/* The instruction in translation changes a register that its accesses have
+ * been computed from, with more of them to come: from here it cannot start
+ * over, and is completed when the run is stopped. */
+void uc_insn_changes(TCGContext *tcg_ctx)
+{
+    tcg_ctx->insn_changed = true;
+    tcg_ctx->stop_check = true;
+}
+
+/* Whether a load from ADDR into TS replaces a register that the instruction
+ * has read, its base as a rule. The register is written behind the check that
+ * follows the load then: what starts over there computes its address again. */
+static bool load_replaces(TCGContext *tcg_ctx, const TCGTemp *ts, TCGv addr)
+{
+    const TCGOp *op;
+
+    if (!ts->temp_global) {
+        return false;
+    }
+#if TARGET_LONG_BITS == 32
+    if (ts == tcgv_i32_temp(tcg_ctx, addr)) {
+#else
+    if (ts == tcgv_i64_temp(tcg_ctx, addr)) {
+#endif
+        return true;
+    }
+    for (op = tcg_ctx->insn_first_op; op; op = QTAILQ_NEXT(op, link)) {
+        const TCGOpDef *def = &tcg_ctx->tcg_op_defs[op->opc];
+        const bool call = op->opc == INDEX_op_call;
+        const int first = call ? TCGOP_CALLO(op) : def->nb_oargs;
+        const int end = first + (call ? TCGOP_CALLI(op) : def->nb_iargs);
+        int i;
+
+        for (i = first; i < end; i++) {
+            if (op->args[i] == temp_arg((TCGTemp *)ts)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Around the call of a C helper that accesses memory. No check stands behind
+ * the accesses it makes: where they have hooks, or may be those of a device,
+ * one stands behind the instruction. */
+void uc_helper_accesses(TCGContext *tcg_ctx, bool begins)
+{
+    uc_engine *uc = tcg_ctx->uc;
+
+    if (!(uc->hook_mask & UC_MEMORY_HOOKS) && !uc->mapped_mmio_count) {
+        uc->unwatched_helpers = true;
         return;
     }
-
-#ifdef TARGET_I386
-    gen_helper_x86_check_stop(tcg_ctx, tcg_ctx->cpu_env);
-#else
-    TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
-    TCGv pc = tcg_const_tl(tcg_ctx, 0);
-    TCGv_i32 check_exit_address = tcg_const_i32(tcg_ctx, 0);
-    TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
-    // Unicorn:
-    //    We CANT'T use brcondi_i32 here or we will fail liveness analysis
-    //    because it marks the end of BB
-    if (tcg_ctx->delay_slot_flag != NULL) {
-        tcg_gen_mov_i32(tcg_ctx, tmp, tcg_ctx->delay_slot_flag);
+    if (begins) {
+        gen_insn_state(tcg_ctx, tcg_ctx->insn_changed ? UC_INSN_CHANGED
+                                                      : UC_INSN_IN_HELPER);
+    } else {
+        gen_insn_state(tcg_ctx, UC_INSN_STARTS_OVER);
+        tcg_ctx->insn_loads = true;
+        tcg_ctx->insn_changed = true;
+        tcg_ctx->stop_check = true;
     }
-    gen_helper_check_exit_request(tcg_ctx, puc, pc, check_exit_address, tmp);
-    tcg_temp_free_i32(tcg_ctx, tmp);
-    tcg_temp_free_i32(tcg_ctx, check_exit_address);
-    tcg_temp_free(tcg_ctx, pc);
-    tcg_temp_free_ptr(tcg_ctx, puc);
-#endif
+}
+
+/* The checks behind an access. Besides a stop, they are where the code reads
+ * the registers again, which a callback of the access may have written.
+ *
+ * A run that a stop, a timeout or another thread ends is taken up again at
+ * the PC it left. Behind a read the instruction has done nothing yet: it
+ * starts over. So does one that has only written, and writes the same again.
+ * One that has read what it writes would add, exchange or compare a second
+ * time. It is completed, and the next instruction, or block, asks for it. */
+static void check_loaded(TCGContext *tcg_ctx)
+{
+    tcg_ctx->insn_loads = true;
+    if (tcg_ctx->insn_changed) {
+        defer_stop(tcg_ctx);
+    } else {
+        check_exit_request(tcg_ctx);
+    }
+}
+
+static void check_stored(TCGContext *tcg_ctx)
+{
+    if (tcg_ctx->insn_loads) {
+        tcg_ctx->insn_changed = true;
+        defer_stop(tcg_ctx);
+    } else {
+        check_exit_request(tcg_ctx);
+    }
+}
+
+/* Behind tcg_gen_insn_start: a check that leaves here has the PC and the
+ * state of the instruction that starts. */
+void uc_insn_start(TCGContext *tcg_ctx)
+{
+    tcg_ctx->insn_loads = false;
+    tcg_ctx->insn_changed = false;
+    tcg_ctx->insn_first_op = tcg_last_op(tcg_ctx);
+    if (unlikely(tcg_ctx->stop_check)) {
+        tcg_ctx->stop_check = false;
+        check_exit_request(tcg_ctx);
+    }
 }
 
 static void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)
@@ -2894,7 +3026,13 @@ static void tcg_gen_req_mo(TCGContext *tcg_ctx, TCGBar type)
 
 void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg idx, MemOp memop)
 {
+    TCGv_i32 reg = NULL;
     MemOp orig_memop;
+
+    if (load_replaces(tcg_ctx, tcgv_i32_temp(tcg_ctx, val), addr)) {
+        reg = val;
+        val = tcg_temp_new_i32(tcg_ctx);
+    }
 
     tcg_gen_req_mo(tcg_ctx, TCG_MO_LD_LD | TCG_MO_ST_LD);
     memop = tcg_canonicalize_memop(memop, 0, 0);
@@ -2926,7 +3064,11 @@ void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg id
         }
     }
 
-    check_exit_request(tcg_ctx);
+    check_loaded(tcg_ctx);
+    if (reg) {
+        tcg_gen_mov_i32(tcg_ctx, reg, val);
+        tcg_temp_free_i32(tcg_ctx, val);
+    }
 }
 
 void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg idx, MemOp memop)
@@ -2961,11 +3103,12 @@ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg id
         tcg_temp_free_i32(tcg_ctx, swap);
     }
 
-    check_exit_request(tcg_ctx);
+    check_stored(tcg_ctx);
 }
 
 void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg idx, MemOp memop)
 {
+    TCGv_i64 reg = NULL;
     MemOp orig_memop;
 
 #if TCG_TARGET_REG_BITS == 32
@@ -2976,10 +3119,15 @@ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
         } else {
             tcg_gen_movi_i32(tcg_ctx, TCGV_HIGH(tcg_ctx, val), 0);
         }
-        check_exit_request(tcg_ctx);
+        check_loaded(tcg_ctx);
         return;
     }
 #endif
+
+    if (load_replaces(tcg_ctx, tcgv_i64_temp(tcg_ctx, val), addr)) {
+        reg = val;
+        val = tcg_temp_new_i64(tcg_ctx);
+    }
 
     tcg_gen_req_mo(tcg_ctx, TCG_MO_LD_LD | TCG_MO_ST_LD);
     memop = tcg_canonicalize_memop(memop, 1, 0);
@@ -3018,7 +3166,11 @@ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
             g_assert_not_reached();
         }
     }
-    check_exit_request(tcg_ctx);
+    check_loaded(tcg_ctx);
+    if (reg) {
+        tcg_gen_mov_i64(tcg_ctx, reg, val);
+        tcg_temp_free_i64(tcg_ctx, val);
+    }
 }
 
 void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg idx, MemOp memop)
@@ -3028,7 +3180,7 @@ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
 #if TCG_TARGET_REG_BITS == 32
     if ((memop & MO_SIZE) < MO_64) {
         tcg_gen_qemu_st_i32(tcg_ctx, TCGV_LOW(tcg_ctx, val), addr, idx, memop);
-        check_exit_request(tcg_ctx);
+        check_stored(tcg_ctx);
         return;
     }
 #endif
@@ -3064,7 +3216,7 @@ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
     if (swap) {
         tcg_temp_free_i64(tcg_ctx, swap);
     }
-    check_exit_request(tcg_ctx);
+    check_stored(tcg_ctx);
 }
 
 static void tcg_gen_ext_i32(TCGContext *tcg_ctx, TCGv_i32 ret, TCGv_i32 val, MemOp opc)

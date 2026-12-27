@@ -2,6 +2,9 @@
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015-2017 */
 /* Modified by NeverD contributors, 2026-12-22: unsigned control fields and
  * the write-after hook. */
+/* Modified by NeverD contributors, 2026-12-25: where a run ends when a
+ * callback stops it, what a failed access leaves, and runs that a callback
+ * starts. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -369,7 +372,9 @@ typedef enum uc_hook_type {
     // Hook all interrupt/syscall events
     UC_HOOK_INTR = 1 << 0,
     // Hook a particular instruction - only a very small subset of instructions
-    // supported here
+    // supported here. Every hook of the instruction is called, and it is not
+    // executed if one of them returns that it takes its place. For IN, only the
+    // first hook is called, whose value is read.
     UC_HOOK_INSN = 1 << 1,
     // Hook a range of code
     UC_HOOK_CODE = 1 << 2,
@@ -595,7 +600,10 @@ typedef enum uc_control_type {
     // Write: @args = (int)
     // Read:  @args = (int*)
     UC_CTL_CPU_MODEL,
-    // Request a tb cache at a specific address
+    // Request a tb cache at a specific address: the block that a run would
+    // begin with there. For Thumb, microMIPS and MIPS16 code set bit 0 of the
+    // address, as for uc_emu_start; without it, the instruction set is the one
+    // that the CPU is in.
     // Read: @args = (uint64_t, uc_tb*)
     UC_CTL_TB_REQUEST_CACHE,
     // Invalidate a tb cache at a specific address
@@ -1120,6 +1128,17 @@ uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
        if uc_emu_start returns without any errors or errors have been handled in
        the callbacks.
 
+ NOTE: A memory access that fails ends the run in front of its instruction.
+       Once the memory is there the instruction can be executed again, and does
+       what it would have done at once. One that loads several registers may
+       have loaded some of them by then.
+
+ NOTE: A run that begins at the PC where the CPU is goes on with what is
+       pending there: the branch whose delay slot is next (MIPS, SPARC), or
+       the IT block that the instruction is in (Thumb). A run that begins
+       elsewhere, or a PC written with another value, leaves that behind,
+       except for an instruction further on in the same IT block.
+
  @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
    for detailed error).
 */
@@ -1130,6 +1149,32 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 /*
  Stop emulation (which was started by uc_emu_start() API.
  This is typically called from callback functions registered via tracing APIs.
+ Any other thread may call it as well, to end a run that has begun: it has no
+ effect on one that begins later.
+
+ uc_emu_start() at the PC where the run has ended, with bit 0 set for Thumb,
+ MIPS16 and microMIPS code, takes it up again as if it had not been stopped. A
+ callback ends the run
+  - in front of the instruction or block it is called for, from UC_HOOK_CODE
+    and UC_HOOK_BLOCK;
+  - in front of the instruction that makes the access, from the memory hooks,
+    UC_HOOK_TLB_FILL and uc_mmio_map(). The next run executes the instruction
+    from its start and calls these callbacks again. One that has changed what
+    it would read again is completed first, and the run ends behind it;
+  - behind the instruction, from UC_HOOK_INSN and, for a system call, from
+    UC_HOOK_INTR (not called on TriCore, which enters the trap handler);
+  - where the exception has left the PC, from UC_HOOK_INTR for any other one
+    and from UC_HOOK_INSN_INVALID: in front of an instruction that has failed.
+ Between a branch and the instruction in its delay slot (MIPS, SPARC) the run
+ does not end unless that instruction fails: it is completed first. Every hook
+ is told of what is executed before the run ends.
+
+ A callback that writes the PC sends the run there when it returns: the
+ instruction it was called for is not executed, or not to its end.
+
+ A callback may call uc_emu_start() itself. A stop, @count or @timeout ends
+ the run it is for, and the run whose callback started another one goes on
+ when that callback returns, at the PC where it was.
 
  @uc: handle returned by uc_open()
 
@@ -1290,6 +1335,10 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
  Unmap a region of emulation memory.
  This API deletes a memory mapping from the emulation memory space.
 
+ A callback may unmap the code that is running. The run then ends in front of
+ the next instruction with UC_ERR_FETCH_UNMAPPED, unless the memory is mapped
+ again by then or a UC_HOOK_MEM_FETCH_UNMAPPED callback maps it.
+
  @uc: handle returned by uc_open()
  @address: starting address of the memory region to be unmapped.
     This address must be aligned to 4KB, or this will return with UC_ERR_ARG
@@ -1307,6 +1356,11 @@ uc_err uc_mem_unmap(uc_engine *uc, uint64_t address, uint64_t size);
 /*
  Set memory permissions for emulation memory.
  This API changes permissions on an existing memory region.
+
+ A callback may take UC_PROT_EXEC away from the code that is running. The run
+ then ends in front of the next instruction with UC_ERR_FETCH_PROT, unless it
+ has the permission again by then or a UC_HOOK_MEM_FETCH_PROT callback gives
+ it back.
 
  @uc: handle returned by uc_open()
  @address: starting address of the memory region to be modified.

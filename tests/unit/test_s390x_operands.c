@@ -180,6 +180,87 @@ static void test_s390x_lcbb(void)
     OK(uc_close(uc));
 }
 
+/* CDSG names two pairs of registers: an odd number is a specification
+ * exception. It used to go on with the register behind, and behind register 15
+ * with half of a vector register. */
+static void test_s390x_cdsg_odd_registers(void)
+{
+    static const uint8_t pairs[][2] = {
+        {4, 6}, {5, 6}, {4, 7}, {15, 6}, {4, 15}};
+    static const uint8_t old[16] = {1, 2, 3, 4, 5, 6, 7, 8};
+
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        /* cdsg %r<first>, %r<second>, 256(%r2) */
+        const uint8_t code[] = {0xeb, (uint8_t)(pairs[i][0] << 4 | pairs[i][1]),
+                                0x21, 0x00, 0x00, 0x3e};
+        bool even = !((pairs[i][0] | pairs[i][1]) & 1);
+        uint64_t before[16], after[16];
+        uc_engine *uc = open_with(code, sizeof(code));
+
+        OK(uc_mem_write(uc, code_start + 256, old, sizeof(old)));
+        for (int r = 0; r < 16; r++) {
+            OK(uc_reg_read(uc, UC_S390X_REG_R0 + r, &before[r]));
+        }
+        run(uc, sizeof(code), NULL);
+        TEST_CHECK(hook_count == !even);
+        TEST_MSG("cdsg %%r%u, %%r%u: %d exceptions", pairs[i][0], pairs[i][1],
+                 hook_count);
+        for (int r = 0; r < 16; r++) {
+            /* The comparison fails, which loads the first pair. */
+            uint64_t want = even && r == 4   ? 0x0102030405060708ULL
+                            : even && r == 5 ? 0
+                                             : before[r];
+
+            OK(uc_reg_read(uc, UC_S390X_REG_R0 + r, &after[r]));
+            TEST_CHECK(after[r] == want);
+            TEST_MSG("cdsg %%r%u, %%r%u: r%d is %llx", pairs[i][0], pairs[i][1],
+                     r, (unsigned long long)after[r]);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* COMPARE AND SWAP AND STORE stores 1 to 16 bytes, which have to be aligned to
+ * their size. Almost no address was good enough for a single byte. */
+static void test_s390x_csst_alignment(void)
+{
+    /* csst 256(%r2), 0(%r4), %r6 */
+    static const uint8_t code[] = {0xc8, 0x62, 0x21, 0x00, 0x40, 0x00};
+    uint8_t list[32];
+
+    for (size_t i = 0; i < sizeof(list); i++) {
+        list[i] = (uint8_t)(0x40 + i);
+    }
+    for (unsigned size = 0; size < 5; size++) {
+        for (unsigned offset = 0; offset < 32; offset++) {
+            /* function code 0, which compares and swaps a word */
+            uint64_t r0 = size << 8, r1 = code_start + 512, r6 = 0;
+            uint64_t r4 = code_start + 768 + offset;
+            bool aligned = offset % (1u << size) == 0;
+            uint8_t word[4], stored[64], want[64] = {0};
+            uc_engine *uc = open_with(code, sizeof(code));
+
+            OK(uc_mem_write(uc, r1, list, sizeof(list)));
+            OK(uc_reg_write(uc, UC_S390X_REG_R0, &r0));
+            OK(uc_reg_write(uc, UC_S390X_REG_R1, &r1));
+            OK(uc_reg_write(uc, UC_S390X_REG_R4, &r4));
+            OK(uc_reg_write(uc, UC_S390X_REG_R6, &r6));
+            run(uc, sizeof(code), NULL);
+            OK(uc_mem_read(uc, code_start + 256, word, sizeof(word)));
+            OK(uc_mem_read(uc, code_start + 768, stored, sizeof(stored)));
+            if (aligned) {
+                memcpy(want + offset, list + 16, 1u << size);
+            }
+            TEST_CHECK(hook_count == !aligned &&
+                       memcmp(stored, want, sizeof(want)) == 0 &&
+                       memcmp(word, aligned ? list : want + 60, 4) == 0);
+            TEST_MSG("%u bytes at offset %u: %d exceptions", 1u << size, offset,
+                     hook_count);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_s390x_lzrf", test_s390x_lzrf},
              {"test_s390x_chrl_cghrl", test_s390x_chrl_cghrl},
              {"test_s390x_locfhr", test_s390x_locfhr},
@@ -187,4 +268,6 @@ TEST_LIST = {{"test_s390x_lzrf", test_s390x_lzrf},
               test_s390x_relative_long_alignment},
              {"test_s390x_icm_clm", test_s390x_icm_clm},
              {"test_s390x_lcbb", test_s390x_lcbb},
+             {"test_s390x_cdsg_odd_registers", test_s390x_cdsg_odd_registers},
+             {"test_s390x_csst_alignment", test_s390x_csst_alignment},
              {NULL, NULL}};

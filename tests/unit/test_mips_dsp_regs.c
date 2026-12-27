@@ -87,6 +87,154 @@ static void test_mips_dsp_control_fields(void)
     OK(uc_close(uc));
 }
 
+static void on_reserved(uc_engine *uc, uint32_t number, void *user_data)
+{
+    enum { Reserved = 20 };
+
+    if (number == Reserved) {
+        ++*(unsigned *)user_data;
+    }
+    OK(uc_emu_stop(uc));
+}
+
+/* One instruction on a CPU with the DSP module: how often it was reserved, and
+ * whether an accumulator has another value than before. */
+static unsigned run_dsp(int cpu, int mode, uint32_t word, bool *changed)
+{
+    static const int accumulators[] = {UC_MIPS_REG_AC0, UC_MIPS_REG_AC1,
+                                       UC_MIPS_REG_AC2, UC_MIPS_REG_AC3};
+    uint64_t status = 0, value = 0x1234567;
+    unsigned reserved = 0;
+    uc_engine *uc;
+    uc_hook hook;
+
+    OK(uc_open(UC_ARCH_MIPS, mode | UC_MODE_LITTLE_ENDIAN, &uc));
+    OK(uc_ctl_set_cpu_model(uc, cpu));
+    OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, code_start, &word, 4));
+    OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+    status |= 1u << 24;
+    OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+    OK(uc_reg_write(uc, UC_MIPS_REG_4, &value));
+    OK(uc_reg_write(uc, UC_MIPS_REG_5, &value));
+    for (unsigned i = 0; i < 4; i++) {
+        uint64_t pair[2] = {0x0102030405060708 * (i + 1), 0x1112131415161718};
+
+        OK(uc_reg_write(uc, accumulators[i], pair));
+    }
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_reserved, &reserved, 1, 0));
+    OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+    *changed = false;
+    for (unsigned i = 0; i < 4; i++) {
+        uint64_t pair[2] = {0x0102030405060708 * (i + 1), 0x1112131415161718};
+        uint64_t now[2] = {0, 0}, expected[2] = {pair[0], pair[1]};
+
+        if (mode & UC_MODE_MIPS32) {
+            memset(expected, 0, sizeof(expected));
+            memcpy(expected, pair, 8);
+        }
+        OK(uc_reg_read(uc, accumulators[i], now));
+        *changed |= memcmp(now, expected, sizeof(now)) != 0;
+    }
+    OK(uc_close(uc));
+    return reserved;
+}
+
+/* The number of an accumulator has two bits in a field of five. With another of
+ * the bits set the instruction is reserved; it used to take what lies behind
+ * the four accumulators for one, and change that. */
+static void test_mips_dsp_reserved_accumulators(void)
+{
+    enum { RdDsp = 0x12, WrDsp = 0x13 };
+    /* DPA.W.PH, EXTR.W, DPAQ.W.QH and DEXTR.W */
+    static const uint32_t groups[] = {0x30, 0x38, 0x34, 0x3c};
+    static const struct {
+        int cpu, mode;
+        unsigned groups, instructions;
+    } cpus[] = {{UC_CPU_MIPS32_74KF, UC_MODE_MIPS32, 2, 37},
+                {UC_CPU_MIPS64_MIPS64DSPR2, UC_MODE_MIPS64, 4, 84}};
+
+    for (unsigned c = 0; c < 2; c++) {
+        unsigned instructions = 0;
+
+        for (unsigned g = 0; g < cpus[c].groups; g++) {
+            for (uint32_t op = 0; op < 32; op++) {
+                /* op $ac1, $4, $5, or op $5, $ac1, 4 */
+                uint32_t word = 0x7c850800 | op << 6 | groups[g];
+                bool changed;
+
+                if (groups[g] == 0x38 && (op == RdDsp || op == WrDsp)) {
+                    continue;
+                }
+                if (run_dsp(cpus[c].cpu, cpus[c].mode, word, &changed)) {
+                    continue;
+                }
+                instructions++;
+                for (unsigned bit = 13; bit < 16; bit++) {
+                    unsigned reserved = run_dsp(cpus[c].cpu, cpus[c].mode,
+                                                word | 1u << bit, &changed);
+
+                    TEST_CHECK(reserved == 1 && !changed);
+                    TEST_MSG("%08x: reserved %u times, an accumulator %s",
+                             word | 1u << bit, reserved,
+                             changed ? "changed" : "is as before");
+                }
+            }
+        }
+        TEST_CHECK(instructions == cpus[c].instructions);
+        TEST_MSG("CPU %u: %u instructions", c, instructions);
+    }
+}
+
+/* MTHLIP of nanoMIPS took the whole field for the number, so that only AC0 was
+ * right. */
+static void test_nanomips_dsp_mthlip(void)
+{
+    static const int accumulators[] = {UC_MIPS_REG_AC0, UC_MIPS_REG_AC1,
+                                       UC_MIPS_REG_AC2, UC_MIPS_REG_AC3};
+
+    for (uint32_t ac = 0; ac < 4; ac++) {
+        /* mthlip $a0, $ac: the halfword with the opcode comes first */
+        uint16_t code[] = {0x2004, (uint16_t)(ac << 14 | 0x27f)};
+        uint32_t status = 0, a0 = 0x55667788, pos = 3;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_LITTLE_ENDIAN, &uc));
+        OK(uc_ctl_set_cpu_model(uc, UC_CPU_MIPS32_I7200));
+        OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, code_start, code, sizeof(code)));
+        OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+        status |= 1u << 24;
+        OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+        OK(uc_reg_write(uc, UC_MIPS_REG_4, &a0));
+        OK(uc_reg_write(uc, UC_MIPS_REG_DSPPOS, &pos));
+        for (uint32_t i = 0; i < 4; i++) {
+            uint32_t pair[2] = {0x1000 + i, 0x2000 + i};
+
+            OK(uc_reg_write(uc, accumulators[i], pair));
+        }
+        OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
+        for (uint32_t i = 0; i < 4; i++) {
+            /* LO goes to HI, and the register to LO. */
+            uint32_t lo = i == ac ? a0 : 0x1000 + i;
+            uint32_t hi = i == ac ? 0x1000 + i : 0x2000 + i;
+            uint32_t pair[2] = {0, 0};
+
+            OK(uc_reg_read(uc, accumulators[i], pair));
+            TEST_CHECK(pair[0] == lo && pair[1] == hi);
+            TEST_MSG("mthlip $a0, $ac%u: ac%u is %x %x", ac, i, pair[1],
+                     pair[0]);
+        }
+        OK(uc_reg_read(uc, UC_MIPS_REG_DSPPOS, &pos));
+        TEST_CHECK(pos == 35);
+        TEST_MSG("mthlip $a0, $ac%u: pos %u", ac, pos);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_mips_dsp_accumulators", test_mips_dsp_accumulators},
              {"test_mips_dsp_control_fields", test_mips_dsp_control_fields},
+             {"test_mips_dsp_reserved_accumulators",
+              test_mips_dsp_reserved_accumulators},
+             {"test_nanomips_dsp_mthlip", test_nanomips_dsp_mthlip},
              {NULL, NULL}};

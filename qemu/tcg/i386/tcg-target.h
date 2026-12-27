@@ -21,6 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
+/* Modified by NeverD contributors, 2026-12-25: TCG_TARGET_HAS_QUESTIONS. */
 
 #ifndef I386_TCG_TARGET_H
 #define I386_TCG_TARGET_H
@@ -232,6 +233,10 @@ static inline void tb_target_set_jmp_target(uintptr_t tc_ptr,
 #define TCG_TARGET_HAS_MEMORY_BSWAP  1
 
 #define TCG_TARGET_NEED_LDST_LABELS
+#if TCG_TARGET_REG_BITS == 64
+/* tcg_out_question */
+#define TCG_TARGET_HAS_QUESTIONS
+#endif
 #define TCG_TARGET_NEED_POOL_LABELS
 
 #endif

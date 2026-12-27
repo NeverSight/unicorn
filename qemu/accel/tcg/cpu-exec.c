@@ -23,7 +23,11 @@
  *  Modified by NeverD contributors, 2026-12-24: exception callbacks end the
  *  record of a run they started; a run clears the jump cache it finds raw.
  *  Modified by NeverD contributors, 2026-12-25: a block that a flush kept is
- *  compared with memory when it is looked up.
+ *  compared with memory when it is looked up; a stop waits in a delay slot;
+ *  the PC behind the system calls of every target.
+ *  Modified by NeverD contributors, 2026-12-26: a run ends before the next
+ *  block is looked up; m68k RTE is no longer finished here; the exit flag
+ *  and a stop from another thread; making a block; leaving at a run's end.
  */
 
 #include "qemu/osdep.h"
@@ -36,10 +40,8 @@
 #include "exec/tb-hash.h"
 #include "exec/tb-lookup.h"
 #include "sysemu/cpus.h"
+#include "exec/uc_live_state.h"
 #include "uc_priv.h"
-#ifdef TARGET_I386
-#include "fast-guard.h"
-#endif
 
 /* -icount align implementation. */
 
@@ -97,7 +99,6 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
          * counter hit zero); we must restore the guest PC to the address
          * of the start of the TB.
          */
-        CPUClass *cc = CPU_GET_CLASS(cpu);
         if (!HOOK_EXISTS(env->uc, UC_HOOK_CODE)) {
             // We should sync pc for R/W error.
             switch (env->uc->invalid_error) {
@@ -114,12 +115,7 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
                 default:
                     // If we receive a quit request, users has sync-ed PC themselves.
                     if (!cpu->uc->quit_request) {
-                        if (cc->synchronize_from_tb) {
-                            cc->synchronize_from_tb(cpu, last_tb);
-                        } else {
-                            assert(cc->set_pc);
-                            cc->set_pc(cpu, last_tb->pc);
-                        }
+                        cpu_begin_at_tb(cpu, last_tb);
                     }
             }
         }
@@ -127,37 +123,6 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
         cpu->tcg_exit_req = 0;
     }
     return ret;
-}
-
-/* Execute the code without caching the generated code. An interpreter
-   could be used if available. */
-static void cpu_exec_nocache(CPUState *cpu, int max_cycles,
-                             TranslationBlock *orig_tb, bool ignore_icount)
-{
-    TranslationBlock *tb;
-    uint32_t cflags = curr_cflags() | CF_NOCACHE;
-
-    if (ignore_icount) {
-        cflags &= ~CF_USE_ICOUNT;
-    }
-
-    /* Should never happen.
-       We only end up here when an existing TB is too long.  */
-    cflags |= MIN(max_cycles, CF_COUNT_MASK);
-
-    mmap_lock();
-    tb = tb_gen_code(cpu, orig_tb->pc, orig_tb->cs_base,
-                     orig_tb->flags, cflags, false);
-    tb->orig_tb = orig_tb;
-    mmap_unlock();
-
-    /* execute the generated code */
-    cpu_tb_exec(cpu, tb);
-
-    mmap_lock();
-    tb_phys_invalidate(cpu->uc->tcg_ctx, tb, -1);
-    mmap_unlock();
-    tcg_tb_remove(cpu->uc->tcg_ctx, tb);
 }
 
 struct tb_desc {
@@ -306,6 +271,51 @@ static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
     return;
 }
 
+/* No block begins at PC yet. Out of line: the records that the hooks of a new
+ * edge are given would cost every run a larger frame, and the check of it. */
+static QEMU_NOINLINE TranslationBlock *tb_make(CPUState *cpu, target_ulong pc,
+                                               target_ulong cs_base,
+                                               uint32_t flags, uint32_t cf_mask)
+{
+    TranslationBlock *tb;
+    uc_tb cur_tb, prev_tb;
+    uc_engine *uc = cpu->uc;
+    struct list_item *cur;
+    struct hook *hook;
+
+    mmap_lock();
+    tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask, false);
+    mmap_unlock();
+#ifdef TARGET_I386
+    if (unlikely(!tb)) {
+        uc->invalid_error = UC_ERR_NOMEM;
+        cpu->exception_index = EXCP_HLT;
+        cpu_loop_exit(cpu);
+    }
+#endif
+    /* We add the TB in the virtual pc hash table for the fast lookup */
+    cpu_tb_jmp_cache_set(cpu, tb_jmp_cache_hash_func(cpu->uc, pc), tb);
+
+    if (uc->last_tb) {
+        UC_TB_COPY(&cur_tb, tb);
+        UC_TB_COPY(&prev_tb, uc->last_tb);
+        for (cur = uc->hook[UC_HOOK_EDGE_GENERATED_IDX].head;
+             cur != NULL && (hook = (struct hook *)cur->data);
+             cur = cur->next) {
+            if (hook->to_delete) {
+                continue;
+            }
+
+            if (HOOK_BOUND_CHECK(hook, (uint64_t)tb->pc)) {
+                JIT_CALLBACK_GUARD(((uc_hook_edge_gen_t)hook->callback)(
+                    uc, &cur_tb, &prev_tb, hook->user_data));
+            }
+        }
+    }
+    return tb;
+}
+
+/* NULL where the run ends. */
 static inline TranslationBlock *tb_find(CPUState *cpu,
                                         TranslationBlock *last_tb,
                                         int tb_exit, uint32_t cf_mask)
@@ -313,47 +323,20 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
     TranslationBlock *tb;
     target_ulong cs_base, pc;
     uint32_t flags;
-    uc_tb cur_tb, prev_tb;
-    uc_engine *uc = cpu->uc;
-    struct list_item *cur;
-    struct hook *hook;
 
     tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, cf_mask);
     if (!tb && (cf_mask & CF_UC_COUNT) && !(cf_mask & CF_COUNT_MASK)) {
-        size_t left = uc->emu_count - uc->emu_counter;
+        size_t left = cpu->uc->emu_count - cpu->uc->emu_counter;
         if (left < TCG_MAX_INSNS) {
             tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags,
                                       cf_mask | (uint32_t)left);
         }
     }
     if (tb == NULL) {
-        mmap_lock();
-        tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask, false);
-        mmap_unlock();
-#ifdef TARGET_I386
-        if (unlikely(!tb)) {
-            uc->invalid_error = UC_ERR_NOMEM;
-            cpu->exception_index = EXCP_HLT;
-            cpu_loop_exit(cpu);
+        if (uc_run_ends(cpu->uc, pc)) {
+            return NULL;
         }
-#endif
-        /* We add the TB in the virtual pc hash table for the fast lookup */
-        cpu_tb_jmp_cache_set(cpu, tb_jmp_cache_hash_func(cpu->uc, pc), tb);
-
-        if (uc->last_tb) {
-            UC_TB_COPY(&cur_tb, tb);
-            UC_TB_COPY(&prev_tb, uc->last_tb);
-            for (cur = uc->hook[UC_HOOK_EDGE_GENERATED_IDX].head;
-                cur != NULL && (hook = (struct hook *)cur->data); cur = cur->next) {
-                if (hook->to_delete) {
-                    continue;
-                }
-
-                if (HOOK_BOUND_CHECK(hook, (uint64_t)tb->pc)) {
-                    JIT_CALLBACK_GUARD(((uc_hook_edge_gen_t)hook->callback)(uc, &cur_tb, &prev_tb, hook->user_data));
-                }
-            }
-        }
+        tb = tb_make(cpu, pc, cs_base, flags, cf_mask);
     }
     /* We don't take care of direct jumps when address mapping changes in
      * system emulation. So it's not safe to make a direct jump to a TB
@@ -412,6 +395,33 @@ static inline void cpu_handle_debug_exception(CPUState *cpu)
     cc->debug_excp_handler(cpu);
 }
 
+/* A stop waits also where one block ends between a branch and its delay slot,
+ * and the next one begins. A new PC does not, nor does the end of a run
+ * whose access has failed in the slot. */
+static inline bool stop_waits(CPUState *cpu)
+{
+    uc_engine *uc = cpu->uc;
+
+    return uc->stop_request && !uc->quit_request && !uc->invalid_error &&
+           uc_mid_sequence(cpu->env_ptr);
+}
+
+/* Behind the hooks of an exception: the instruction has not been executed. No
+ * end of a run waits for it in a delay slot, for it may raise the exception
+ * each time. The next run goes on there, with the branch pending. */
+static inline bool ends_in_slot(CPUState *cpu)
+{
+    uc_engine *uc = cpu->uc;
+
+    if (!uc_mid_sequence(cpu->env_ptr)) {
+        return false;
+    }
+    if (uc_count_reached(uc)) {
+        uc_emu_stop(uc);
+    }
+    return stop_waits(cpu);
+}
+
 static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
 {
     bool catched = false;
@@ -419,29 +429,22 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
     struct hook *hook;
 
     /* Avoid invoking the architecture's invalid-instruction classifier
-     * at normal entry or when the requested exit has been reached. */
+     * at normal entry, when the requested exit has been reached, or for a
+     * stop or a new PC. */
     if (likely(cpu->exception_index < 0)) {
         return false;
     }
-    if (cpu->exception_index == EXCP_HLT) {
+    if (cpu->exception_index == EXCP_HLT ||
+        cpu->exception_index == EXCP_INTERRUPT) {
+        *ret = cpu->exception_index;
         cpu->exception_index = -1;
-        *ret = EXCP_HLT;
         return true;
     }
-#if defined(TARGET_M68K)
-    /* QEMU finishes RTE in its exception code, which pops the exception
-     * frame. It is an instruction, not an exception for the hooks: they
-     * saw it again on every attempt, and the run never got past it. */
-    if (cpu->exception_index == EXCP_RTE) {
-        CPU_GET_CLASS(cpu)->do_interrupt(cpu);
-        cpu->exception_index = -1;
-        return false;
-    }
-#endif
 #if defined(TARGET_ARM)
-    /* So does M-profile exception return, a BX to an EXC_RETURN value: the
-     * CPU's code pops the exception frame. A return that fails its checks
-     * keeps the exception, with the fault status set, for the hooks. */
+    /* QEMU finishes M-profile exception return, a BX to an EXC_RETURN value,
+     * in its exception code, which pops the exception frame. A return that
+     * fails its checks keeps the exception, with the fault status set, for
+     * the hooks. */
     if (cpu->exception_index == EXCP_EXCEPTION_EXIT) {
         CPU_GET_CLASS(cpu)->do_interrupt(cpu);
         if (cpu->exception_index == -1) {
@@ -463,8 +466,6 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
                 break;
             }
         }
-        /* A run it started no longer moves a callback's address. */
-        uc->nested_trace = false;
         if (!catched) {
             uc->invalid_error = UC_ERR_INSN_INVALID;
             // we want to stop emulation
@@ -473,7 +474,8 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
         }
         // Continue execution because user hints us it has been handled
         cpu->exception_index = -1;
-        return false;
+        *ret = EXCP_INTERRUPT;
+        return ends_in_slot(cpu);
     }
 
     if (cpu->exception_index >= EXCP_INTERRUPT) {
@@ -493,15 +495,15 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
         }
 #endif
         /* A system call continues after its instruction, so the hook can
-         * emulate it and resume. Any other exception keeps the PC of the
+         * emulate it and resume: at the target of the branch if the call is
+         * in its delay slot. Any other exception keeps the PC of the
          * instruction that raised it, as QEMU restored it: these targets
          * advanced the PC for every exception, and MIPS set it to the
          * successor of the last system call, or to 0. */
 #if defined(TARGET_MIPS) || defined(TARGET_MIPS64)
-        // Unicorn: Imported from https://github.com/unicorn-engine/unicorn/pull/1098
         CPUMIPSState *env = &(MIPS_CPU(cpu)->env);
         if (cpu->exception_index == EXCP_SYSCALL) {
-            env->active_tc.PC = uc->next_pc;
+            cpu_mips_end_syscall(env);
         }
 #endif
 #if defined(TARGET_RISCV)
@@ -516,6 +518,21 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
         /* Software traps (Ticc) are the system calls. */
         if (cpu->exception_index >= TT_TRAP) {
             env->pc = env->npc;
+            env->npc = env->pc + 4;
+        }
+#endif
+#if defined(TARGET_M68K)
+        CPUM68KState *env = &(M68K_CPU(uc->cpu)->env);
+        if (cpu->exception_index >= EXCP_TRAP0 &&
+            cpu->exception_index <= EXCP_TRAP15) {
+            env->pc += 2;
+        }
+#endif
+#if defined(TARGET_S390X)
+        CPUS390XState *env = &(S390_CPU(uc->cpu)->env);
+        if (cpu->exception_index == EXCP_SVC) {
+            /* of the EXECUTE, if the SVC is the target of one */
+            env->psw.addr += env->int_svc_ilen;
         }
 #endif
 #if defined(TARGET_PPC)
@@ -534,7 +551,6 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
             JIT_CALLBACK_GUARD(((uc_cb_hookintr_t)hook->callback)(uc, cpu->exception_index, hook->user_data));
             catched = true;
         }
-        uc->nested_trace = false;
         // Unicorn: If un-catched interrupt, stop executions.
         if (!catched) {
             // printf("AAAAAAAAAAAA\n"); qq
@@ -563,7 +579,7 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
     }
 
     *ret = EXCP_INTERRUPT;
-    return false;
+    return ends_in_slot(cpu);
 }
 
 static inline bool cpu_handle_interrupt(CPUState *cpu,
@@ -573,10 +589,15 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 
     /* Clear the interrupt flag now since we're processing
      * cpu->interrupt_request and cpu->exit_request.
-     * Ensure zeroing happens before reading cpu->exit_request or
-     * cpu->interrupt_request (see also smp_wmb in cpu_exit())
+     * Where it is down nothing is stored, which could take back what another
+     * thread asks for at this moment. A stop leaves it up, for the end of the
+     * run to put down. That thread's cpu->exit_request may be lost, as a run
+     * resets it when it begins: the stop itself counts.
      */
-    cpu_neg(cpu)->icount_decr.u16.high = 0;
+    if (cpu_neg(cpu)->icount_decr.u16.high &&
+        (cpu->uc->stop_request || cpu_take_exit_flag(cpu))) {
+        cpu->exit_request = 1;
+    }
 
     if (unlikely(cpu->interrupt_request)) {
         int interrupt_request;
@@ -631,6 +652,10 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 
     /* Finally, check if we need to exit to the main loop.  */
     if (unlikely(cpu->exit_request)) {
+        if (stop_waits(cpu)) {
+            cpu_neg(cpu)->icount_decr.u16.high = -1;
+            return false;
+        }
         cpu->exit_request = 0;
         if (cpu->exception_index == -1) {
             cpu->exception_index = EXCP_INTERRUPT;
@@ -645,7 +670,6 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
                                     TranslationBlock **last_tb, int *tb_exit)
 {
     uintptr_t ret;
-    int32_t insns_left;
 
     // trace_exec_tb(tb, tb->pc);
     ret = cpu_tb_exec(cpu, tb);
@@ -658,31 +682,13 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
     }
 
     *last_tb = NULL;
-    insns_left = cpu_neg(cpu)->icount_decr.u32;
-    if (insns_left < 0) {
-        /* Something asked us to stop executing chained TBs; just
-         * continue round the main loop. Whatever requested the exit
-         * will also have set something else (eg exit_request or
-         * interrupt_request) which will be handled by
-         * cpu_handle_interrupt.  cpu_handle_interrupt will also
-         * clear cpu->icount_decr.u16.high.
-         */
-        return;
-    }
-
-    /* Instruction counter expired.  */
-    /* Refill decrementer and continue execution.  */
-    insns_left = MIN(0xffff, cpu->icount_budget);
-    cpu_neg(cpu)->icount_decr.u16.low = insns_left;
-    cpu->icount_extra = cpu->icount_budget - insns_left;
-    if (!cpu->icount_extra) {
-        /* Execute any remaining instructions, then let the main loop
-         * handle the next event.
-         */
-        if (insns_left > 0) {
-            cpu_exec_nocache(cpu, insns_left, tb, false);
-        }
-    }
+    /* Something asked us to stop executing chained TBs; just continue
+     * round the main loop. Whatever requested the exit will also have set
+     * something else (eg exit_request or interrupt_request) which will be
+     * handled by cpu_handle_interrupt. cpu_handle_interrupt will also clear
+     * cpu->icount_decr.u16.high. No other instruction counter runs out: the
+     * lower half of that word belongs to cpu_publish_run.
+     */
 }
 
 /* main execution loop */
@@ -700,9 +706,7 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
     // rcu_read_lock();
 
     cc->cpu_exec_enter(cpu);
-#ifdef TARGET_I386
-    x86_publish_fast_guard(uc);
-#endif
+    cpu_publish_run(cpu);
 
     /* Calculate difference between guest clock and host clock.
      * This delay includes the delay of the last cycle, so
@@ -731,6 +735,8 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
         // byte stores without returning through their cleanup. The next
         // instruction attempt is not part of that recursive memory access.
         uc->size_recur_mem = 0;
+        uc->interpreting = false;
+        cpu->uc_insn_state = UC_INSN_STARTS_OVER;
         assert_no_pages_locked();
     }
 
@@ -766,35 +772,36 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
                 cpu->cflags_next_tb = -1;
             }
 
-            /* A one-instruction run must not fetch its successor merely to
-             * reach the count hook. A one-instruction TB also avoids the
-             * precise-SMC restart that counts the same store twice before
-             * it commits. Guest exceptions are handled by the outer loop
-             * before this completed-step boundary is considered. */
-            uint32_t count_flags = uc_count_cflags(uc);
-            bool step = uc_use_bounded_step(uc);
-            if ((count_flags == CF_UC_COUNT || step) &&
-                uc->emu_counter >= uc->emu_count) {
-                if (count_flags == CF_UC_COUNT) {
-                    cpu->exception_index = EXCP_HLT;
-                    break;
+            /* A counted run must not fetch the instruction behind its last
+             * one merely to reach the count hook. A one-instruction TB also
+             * avoids the precise-SMC restart that counts the same store twice
+             * before it commits. Guest exceptions are handled by the outer
+             * loop before this completed-step boundary is considered. */
+            if (uc->emu_count) {
+                const uint32_t count_flags = uc_count_cflags(uc);
+
+                if (uc_count_ends(cpu->env_ptr)) {
+                    if (count_flags == CF_UC_COUNT) {
+                        cpu->exception_index = EXCP_HLT;
+                        break;
+                    }
+                    uc_emu_stop(uc);
+                    continue;
                 }
-                uc_emu_stop(uc);
-                continue;
-            }
-            cflags |= count_flags;
-            if (step) {
-                cflags = (cflags & ~CF_COUNT_MASK) | 1;
+                cflags |= count_flags;
+                if (uc_use_bounded_step(uc)) {
+                    cflags = (cflags & ~CF_COUNT_MASK) | 1;
+                }
             }
 
 #ifdef TARGET_I386
             /* Test the live exit before fetching a successor, including
-             * a traced block that ended without an embedded halt. */
+             * a traced block that ended without an embedded halt. A run
+             * with several exits looks for them only where there is no
+             * block, which would ask at its start. */
             if (!uc->use_exits) {
                 CPUX86State *env = cpu->env_ptr;
-                target_ulong pc = env->segs[R_CS].base + env->eip;
-                if (unlikely(uc_addr_is_exit(uc, pc)) &&
-                    (!uc->active_hook_entries || uc_x86_trace_eligible(uc))) {
+                if (uc_run_ends(uc, env->segs[R_CS].base + env->eip)) {
                     cpu->exception_index = EXCP_HLT;
                     break;
                 }
@@ -807,7 +814,12 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
              * slower. */
             cpu_tb_jmp_cache_ready(cpu);
             tb = tb_find(cpu, last_tb, tb_exit, cflags);
-            if (unlikely(cpu->exit_request)) {
+            if (!tb) {
+                /* A siglongjmp takes longer than the rest of a short run. */
+                cpu->exception_index = EXCP_HLT;
+                break;
+            }
+            if (unlikely(cpu->exit_request) && !stop_waits(cpu)) {
                 continue;
             }
             cpu_loop_exec_tb(cpu, tb, &last_tb, &tb_exit);

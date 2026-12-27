@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-25: uc_lazy_flags_value. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -463,6 +464,16 @@ void helper_compute_psr(CPUSPARCState *env)
     env->xcc = new_psr;
 #endif
     CC_OP = CC_OP_FLAGS;
+}
+
+uint64_t uc_lazy_flags_value(CPUSPARCState *env)
+{
+    helper_compute_psr(env);
+#ifdef TARGET_SPARC64
+    return (uint64_t)env->xcc << 32 | env->psr;
+#else
+    return env->psr;
+#endif
 }
 
 uint32_t helper_compute_C_icc(CPUSPARCState *env)

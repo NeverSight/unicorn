@@ -20,7 +20,9 @@
 /* Modified by NeverD contributors, 2026-12-22: the model each CPU id builds.
    Modified by NeverD contributors, 2026-12-23: MOVE from SR is privileged
    on every model but the 68000; the 68020 and later have TRAPcc and the
-   68010 and 68020 instruction sets. */
+   68010 and 68020 instruction sets.
+   Modified by NeverD contributors, 2026-12-25: A7 is the user stack pointer
+   at first. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -314,6 +316,9 @@ M68kCPU *cpu_m68k_init(struct uc_struct *uc)
     m68k_cpus_type_infos[uc->cpu_model].initfn(cs);
 
     m68k_cpu_realizefn(cs);
+
+    /* An engine begins in user mode, with SR 0. */
+    cpu->env.current_sp = M68K_USP;
 
     // init address space
     cpu_address_space_init(cs, 0, cs->memory);

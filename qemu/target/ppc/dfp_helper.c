@@ -18,6 +18,8 @@
  * Modified by NeverD contributors, 2026-12-23: a result clears doubleword 1
  * of each VSR holding it; cdtbcd and cbcdtd; denbcd of an invalid operand
  * gives the default NaN.
+ * Modified by NeverD contributors, 2026-12-26: denbcd of an invalid operand
+ * with the exception enabled; the enable bit of invalid conversions.
  *
  */
 
@@ -784,7 +786,7 @@ static void _dfp_reround(uint8_t rmc, int32_t ref_sig, int32_t xmax,
         dfp->t = dfp->b;
         if (decNumberIsSNaN(&dfp->b)) {
             dfp_makeQNaN(&dfp->t);
-            dfp_set_FPSCR_flag(dfp, FP_VX | FP_VXSNAN, FPSCR_VE);
+            dfp_set_FPSCR_flag(dfp, FP_VX | FP_VXSNAN, FP_VE);
         }
         return;
     }
@@ -799,7 +801,7 @@ static void _dfp_reround(uint8_t rmc, int32_t ref_sig, int32_t xmax,
         dfp->t.digits = 0;
         dfp->t.bits &= ~DECNEG;
         dfp_makeQNaN(&dfp->t);
-        dfp_set_FPSCR_flag(dfp, FP_VX | FP_VXCVI, FPSCR_VE);
+        dfp_set_FPSCR_flag(dfp, FP_VX | FP_VXCVI, FP_VE);
         return;
     }
 
@@ -1089,23 +1091,25 @@ static inline uint8_t dfp_get_bcd_digit_128(ppc_vsr_t *t, unsigned n)
 }
 
 /*
- * An invalid BCD operand sets VXCVI and, with VE clear, gives the
- * default quiet NaN, as upstream QEMU does.
+ * An invalid BCD operand sets VXCVI. With VE clear the result is the default
+ * quiet NaN, as in upstream QEMU; with VE set the target keeps its value.
  */
-static inline void dfp_invalid_op_vxcvi_64(struct PPC_DFP *dfp)
+static inline void dfp_invalid_op_vxcvi_64(struct PPC_DFP *dfp, ppc_fprp_t *t)
 {
-    dfp_set_FPSCR_flag(dfp, FP_VX | FP_VXCVI, FPSCR_VE);
+    dfp_set_FPSCR_flag(dfp, FP_VX | FP_VXCVI, FP_VE);
     if ((dfp->env->fpscr & FP_VE) == 0) {
         dfp->vt.VsrD(1) = 0x7c00000000000000ULL; /* QNaN */
+        set_dfp64(t, &dfp->vt);
     }
 }
 
-static inline void dfp_invalid_op_vxcvi_128(struct PPC_DFP *dfp)
+static inline void dfp_invalid_op_vxcvi_128(struct PPC_DFP *dfp, ppc_fprp_t *t)
 {
-    dfp_set_FPSCR_flag(dfp, FP_VX | FP_VXCVI, FPSCR_VE);
+    dfp_set_FPSCR_flag(dfp, FP_VX | FP_VXCVI, FP_VE);
     if ((dfp->env->fpscr & FP_VE) == 0) {
         dfp->vt.VsrD(0) = 0x7c00000000000000ULL; /* QNaN */
         dfp->vt.VsrD(1) = 0;
+        set_dfp128(t, &dfp->vt);
     }
 }
 
@@ -1135,8 +1139,7 @@ void helper_##op(CPUPPCState *env, ppc_fprp_t *t, ppc_fprp_t *b,             \
             sgn = 0;                                                         \
             break;                                                           \
         default:                                                             \
-            dfp_invalid_op_vxcvi_##size(&dfp);                               \
-            set_dfp##size(t, &dfp.vt);                                       \
+            dfp_invalid_op_vxcvi_##size(&dfp, t);                            \
             return;                                                          \
         }                                                                    \
         }                                                                    \
@@ -1145,9 +1148,8 @@ void helper_##op(CPUPPCState *env, ppc_fprp_t *t, ppc_fprp_t *b,             \
         n++;                                                                 \
         digits[(size) / 4 - n] = dfp_get_bcd_digit_##size(&dfp.vb,           \
                                                           offset++);         \
-        if (digits[(size) / 4 - n] > 10) {                                   \
-            dfp_invalid_op_vxcvi_##size(&dfp);                               \
-            set_dfp##size(t, &dfp.vt);                                       \
+        if (digits[(size) / 4 - n] > 9) {                                    \
+            dfp_invalid_op_vxcvi_##size(&dfp, t);                            \
             return;                                                          \
         } else {                                                             \
             nonzero |= (digits[(size) / 4 - n] > 0);                         \

@@ -14,6 +14,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
+ * are marked with TCG_CALL_MEMORY. */
 
 /*
    Modified for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
@@ -142,18 +144,18 @@ DEF_HELPER_FLAGS_5(mulr_h, TCG_CALL_NO_RWG_SE, i32, i32, i32, i32, i32, i32)
 /* crc32 */
 DEF_HELPER_FLAGS_2(crc32, TCG_CALL_NO_RWG_SE, i32, i32, i32)
 /* CSA */
-DEF_HELPER_2(call, void, env, i32)
-DEF_HELPER_1(ret, void, env)
-DEF_HELPER_2(bisr, void, env, i32)
-DEF_HELPER_1(rfe, void, env)
-DEF_HELPER_1(rfm, void, env)
-DEF_HELPER_2(ldlcx, void, env, i32)
-DEF_HELPER_2(lducx, void, env, i32)
-DEF_HELPER_2(stlcx, void, env, i32)
-DEF_HELPER_2(stucx, void, env, i32)
-DEF_HELPER_1(svlcx, void, env)
-DEF_HELPER_1(svucx, void, env)
-DEF_HELPER_1(rslcx, void, env)
+DEF_HELPER_FLAGS_2(call, TCG_CALL_MEMORY, void, env, i32)
+DEF_HELPER_FLAGS_1(ret, TCG_CALL_MEMORY, void, env)
+DEF_HELPER_FLAGS_2(bisr, TCG_CALL_MEMORY, void, env, i32)
+DEF_HELPER_FLAGS_1(rfe, TCG_CALL_MEMORY, void, env)
+DEF_HELPER_FLAGS_1(rfm, TCG_CALL_MEMORY, void, env)
+DEF_HELPER_FLAGS_2(ldlcx, TCG_CALL_MEMORY, void, env, i32)
+DEF_HELPER_FLAGS_2(lducx, TCG_CALL_MEMORY, void, env, i32)
+DEF_HELPER_FLAGS_2(stlcx, TCG_CALL_MEMORY, void, env, i32)
+DEF_HELPER_FLAGS_2(stucx, TCG_CALL_MEMORY, void, env, i32)
+DEF_HELPER_FLAGS_1(svlcx, TCG_CALL_MEMORY, void, env)
+DEF_HELPER_FLAGS_1(svucx, TCG_CALL_MEMORY, void, env)
+DEF_HELPER_FLAGS_1(rslcx, TCG_CALL_MEMORY, void, env)
 /* Address mode helper */
 DEF_HELPER_1(br_update, i32, i32)
 DEF_HELPER_2(circ_update, i32, i32, i32)

@@ -4,7 +4,9 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _aarch64
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_aarch64
+#define leave_for_new_pc leave_for_new_pc_aarch64
+#define leave_to_begin_again leave_to_begin_again_aarch64
+#define leave_at_hook leave_at_hook_aarch64
 #define unicorn_fill_tlb unicorn_fill_tlb_aarch64
 #define reg_read reg_read_aarch64
 #define reg_write reg_write_aarch64
@@ -437,6 +439,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_aarch64
 #define tcg_nb_tbs tcg_nb_tbs_aarch64
 #define tcg_region_reset_all tcg_region_reset_all_aarch64
+#define tcg_code_reset_to tcg_code_reset_to_aarch64
+#define tcg_suspend tcg_suspend_aarch64
+#define tcg_resume tcg_resume_aarch64
 #define tcg_region_init tcg_region_init_aarch64
 #define tcg_code_size tcg_code_size_aarch64
 #define tcg_code_capacity tcg_code_capacity_aarch64
@@ -597,6 +602,20 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_aarch64
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_aarch64
 #define check_exit_request check_exit_request_aarch64
+#define uc_ask uc_ask_aarch64
+#define uc_fetch_again uc_fetch_again_aarch64
+#define uc_publish_run uc_publish_run_aarch64
+#define helper_check_count helper_check_count_aarch64
+#define helper_check_entry helper_check_entry_aarch64
+#define helper_check_slot_entry helper_check_slot_entry_aarch64
+#define helper_check_reported helper_check_reported_aarch64
+#define helper_check_stop helper_check_stop_aarch64
+#define helper_check_slot helper_check_slot_aarch64
+#define helper_check_new_pc helper_check_new_pc_aarch64
+#define helper_uc_traceslot helper_uc_traceslot_aarch64
+#define uc_insn_changes uc_insn_changes_aarch64
+#define uc_insn_start uc_insn_start_aarch64
+#define uc_helper_accesses uc_helper_accesses_aarch64
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_aarch64
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_aarch64
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_aarch64
@@ -1284,7 +1303,6 @@
 #define tb_check_code tb_check_code_aarch64
 #define ram_page_or_null ram_page_or_null_aarch64
 #define tb_check_watchpoint tb_check_watchpoint_aarch64
-#define cpu_io_recompile cpu_io_recompile_aarch64
 #define tb_flush_jmp_cache tb_flush_jmp_cache_aarch64
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_aarch64
 #define translator_loop_temp_check translator_loop_temp_check_aarch64
@@ -3005,4 +3023,6 @@
 #define aarch64_translator_ops aarch64_translator_ops_aarch64
 #define pred_esz_masks pred_esz_masks_aarch64
 #define helper_uc_hooksys64 helper_uc_hooksys64_aarch64
+#define helper_uc_hooked_insn helper_uc_hooked_insn_aarch64
+#define helper_uc_end_run helper_uc_end_run_aarch64
 #endif

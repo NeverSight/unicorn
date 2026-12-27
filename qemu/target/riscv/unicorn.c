@@ -4,8 +4,9 @@
 /* Modified by NeverD contributors, 2026-12-22: CSR access at any privilege
  * level.
  * Modified by NeverD contributors, 2026-12-23: CSR access in a context keeps
- * to the context's state; the floating-point status is saved with it. */
-/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
+ * to the context's state; the floating-point status is saved with it.
+ * Modified by NeverD contributors, 2026-12-25: a run goes on behind an EBREAK
+ * that a hook has dealt with. */
 
 #include "uc_priv.h"
 #include "sysemu/cpus.h"
@@ -353,9 +354,7 @@ static bool riscv_stop_interrupt(struct uc_struct *uc, int intno)
     default:
         return false;
     case RISCV_EXCP_UNICORN_END:
-        return true;
     case RISCV_EXCP_BREAKPOINT:
-        uc->invalid_error = UC_ERR_EXCEPTION;
         return true;
     }
 }
@@ -391,6 +390,5 @@ void uc_init(struct uc_struct *uc)
     uc->insn_hook_validate = riscv_insn_hook_validate;
     uc->cpus_init = riscv_cpus_init;
     uc->cpu_context_size = offsetof(CPURISCVState, rdtime_fn);
-    UC_GPR_STATE(uc, CPURISCVState, gpr, gpr);
     uc_common_init(uc);
 }

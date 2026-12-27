@@ -4,7 +4,9 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _mipsel
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_mipsel
+#define leave_for_new_pc leave_for_new_pc_mipsel
+#define leave_to_begin_again leave_to_begin_again_mipsel
+#define leave_at_hook leave_at_hook_mipsel
 #define unicorn_fill_tlb unicorn_fill_tlb_mipsel
 #define reg_read reg_read_mipsel
 #define reg_write reg_write_mipsel
@@ -437,6 +439,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_mipsel
 #define tcg_nb_tbs tcg_nb_tbs_mipsel
 #define tcg_region_reset_all tcg_region_reset_all_mipsel
+#define tcg_code_reset_to tcg_code_reset_to_mipsel
+#define tcg_suspend tcg_suspend_mipsel
+#define tcg_resume tcg_resume_mipsel
 #define tcg_region_init tcg_region_init_mipsel
 #define tcg_code_size tcg_code_size_mipsel
 #define tcg_code_capacity tcg_code_capacity_mipsel
@@ -597,6 +602,20 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_mipsel
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_mipsel
 #define check_exit_request check_exit_request_mipsel
+#define uc_ask uc_ask_mipsel
+#define uc_fetch_again uc_fetch_again_mipsel
+#define uc_publish_run uc_publish_run_mipsel
+#define helper_check_count helper_check_count_mipsel
+#define helper_check_entry helper_check_entry_mipsel
+#define helper_check_slot_entry helper_check_slot_entry_mipsel
+#define helper_check_reported helper_check_reported_mipsel
+#define helper_check_stop helper_check_stop_mipsel
+#define helper_check_slot helper_check_slot_mipsel
+#define helper_check_new_pc helper_check_new_pc_mipsel
+#define helper_uc_traceslot helper_uc_traceslot_mipsel
+#define uc_insn_changes uc_insn_changes_mipsel
+#define uc_insn_start uc_insn_start_mipsel
+#define uc_helper_accesses uc_helper_accesses_mipsel
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_mipsel
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_mipsel
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_mipsel
@@ -1284,7 +1303,6 @@
 #define tb_check_code tb_check_code_mipsel
 #define ram_page_or_null ram_page_or_null_mipsel
 #define tb_check_watchpoint tb_check_watchpoint_mipsel
-#define cpu_io_recompile cpu_io_recompile_mipsel
 #define tb_flush_jmp_cache tb_flush_jmp_cache_mipsel
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_mipsel
 #define translator_loop_temp_check translator_loop_temp_check_mipsel
@@ -1407,6 +1425,8 @@
 #define helper_mttc0_status helper_mttc0_status_mipsel
 #define helper_mtc0_intctl helper_mtc0_intctl_mipsel
 #define helper_mtc0_srsctl helper_mtc0_srsctl_mipsel
+#define helper_rdpgpr helper_rdpgpr_mipsel
+#define helper_wrpgpr helper_wrpgpr_mipsel
 #define helper_mtc0_cause helper_mtc0_cause_mipsel
 #define helper_mttc0_cause helper_mttc0_cause_mipsel
 #define helper_mftc0_epc helper_mftc0_epc_mipsel
@@ -1962,6 +1982,7 @@
 #define mips_cpu_tlb_fill mips_cpu_tlb_fill_mipsel
 #define cpu_mips_translate_address cpu_mips_translate_address_mipsel
 #define exception_resume_pc exception_resume_pc_mipsel
+#define cpu_mips_end_syscall cpu_mips_end_syscall_mipsel
 #define mips_cpu_do_interrupt mips_cpu_do_interrupt_mipsel
 #define mips_cpu_exec_interrupt mips_cpu_exec_interrupt_mipsel
 #define r4k_invalidate_tlb r4k_invalidate_tlb_mipsel

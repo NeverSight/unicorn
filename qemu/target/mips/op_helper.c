@@ -3,6 +3,8 @@
  *
  *  Copyright (c) 2004-2005 Jocelyn Mayer
  *  Modified by NeverD contributors, 2026-12-23: no PMON monitor helper.
+ *  Modified by NeverD contributors, 2026-12-25: LWM and LDM are completed
+ *  once they have loaded a register.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -26,6 +28,7 @@
 #include "exec/helper-proto.h"
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
+#include "exec/uc_live_state.h"
 #include "exec/memop.h"
 
 
@@ -471,6 +474,7 @@ void helper_lwm(CPUMIPSState *env, target_ulong addr, target_ulong reglist,
         for (i = 0; i < base_reglist; i++) {
             env->active_tc.gpr[multiple_regs[i]] =
                 (int32_t)cpu_ldl_mmuidx_ra(env, addr, mem_idx, GETPC());
+            uc_helper_changes(env);
             addr += 4;
         }
     }
@@ -515,6 +519,7 @@ void helper_ldm(CPUMIPSState *env, target_ulong addr, target_ulong reglist,
         for (i = 0; i < base_reglist; i++) {
             env->active_tc.gpr[multiple_regs[i]] =
                 cpu_ldq_mmuidx_ra(env, addr, mem_idx, GETPC());
+            uc_helper_changes(env);
             addr += 8;
         }
     }

@@ -133,6 +133,86 @@ static void test_paired_sign(void)
         }
 }
 
+static void on_reserved(uc_engine *uc, uint32_t number, void *user_data)
+{
+    *(uint32_t *)user_data = number;
+    OK(uc_emu_stop(uc));
+}
+
+/* RECIP1.fmt and RSQRT1.fmt of microMIPS, with $f2 and $f4. Release 6 has
+ * neither. It took them for MINA and MAX with a register that does not exist,
+ * and RECIP1.D of the older releases for RECIP1.S. */
+static void test_micromips_reciprocal_steps(void)
+{
+    static const struct {
+        uint32_t word;
+        uint64_t input, result;
+        bool full_register;
+    } cases[] = {
+        {0x5444177b, 0x40000000, 0x3f000000, false}, // recip1.s
+        {0x5444377b, 0x4000000000000000ull, 0x3fe0000000000000ull,
+         true}, // recip1.d
+        {0x5444577b, 0x4080000040000000ull, 0x3e8000003f000000ull,
+         true},                                      // recip1.ps
+        {0x5444077b, 0x40800000, 0x3f000000, false}, // rsqrt1.s
+        {0x5444277b, 0x4010000000000000ull, 0x3fe0000000000000ull,
+         true}, // rsqrt1.d
+        {0x5444477b, 0x4180000040800000ull, 0x3e8000003f000000ull,
+         true}, // rsqrt1.ps
+    };
+    static const struct {
+        int mode, cpu;
+        bool reserved;
+    } models[] = {
+        {UC_MODE_MIPS32, UC_CPU_MIPS32_MICROMIPS32R2_GENERIC, false},
+        {UC_MODE_MIPS64, UC_CPU_MIPS64_MICROMIPS64R2_GENERIC, false},
+        {UC_MODE_MIPS32, UC_CPU_MIPS32_MIPS32R6_GENERIC, true},
+        {UC_MODE_MIPS64, UC_CPU_MIPS64_MICROMIPS64R6_GENERIC, true},
+    };
+
+    for (unsigned m = 0; m < sizeof(models) / sizeof(models[0]); ++m) {
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            const uint64_t before = 0x123456789abcdef0ull;
+            uint64_t status = 0, result = 0;
+            uint32_t raised = 0;
+            uint8_t code[4];
+            uc_engine *uc;
+            uc_hook hook;
+
+            TEST_CASE_("model=%u word=%08x", m, cases[i].word);
+            for (unsigned k = 0; k < 4; ++k) {
+                code[k] = cases[i].word >> (8 * ((k & 2 ? 0 : 2) + (k & 1)));
+            }
+            OK(uc_open(UC_ARCH_MIPS, models[m].mode | UC_MODE_LITTLE_ENDIAN,
+                       &uc));
+            OK(uc_ctl_set_cpu_model(uc, models[m].cpu));
+            OK(uc_mem_map(uc, 0x10000, 4096, UC_PROT_ALL));
+            OK(uc_mem_write(uc, 0x10000, code, sizeof(code)));
+            OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            status |= 0x24000000; // CU1 and FR=1
+            OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            OK(uc_reg_write(uc, UC_MIPS_REG_F2, &before));
+            OK(uc_reg_write(uc, UC_MIPS_REG_F4, &cases[i].input));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_reserved, &raised, 1,
+                           0));
+            OK(uc_emu_start(uc, 0x10001, 0x10004, 0, 1));
+            OK(uc_reg_read(uc, UC_MIPS_REG_F2, &result));
+            TEST_CHECK(raised == (models[m].reserved ? 20 : 0));
+            TEST_MSG("exception %u", raised);
+            if (models[m].reserved) {
+                TEST_CHECK(result == before);
+            } else if (cases[i].full_register) {
+                TEST_CHECK(result == cases[i].result);
+            } else {
+                TEST_CHECK((uint32_t)result == cases[i].result);
+            }
+            TEST_MSG("f2 %" PRIx64, result);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"MIPS scalar legacy and ABS2008 sign operations", test_scalar_sign},
              {"MIPS paired-single arithmetic sign operations", test_paired_sign},
+             {"microMIPS reciprocal steps", test_micromips_reciprocal_steps},
              {NULL, NULL}};

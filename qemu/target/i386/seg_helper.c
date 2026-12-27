@@ -23,6 +23,10 @@
  *  IRET its SS and stack pointer under the AC flag of the image.
  *  Modified by NeverD contributors, 2026-12-24: a far transfer checks its
  *  stack slots against SS.
+ *  Modified by NeverD contributors, 2026-12-25: every SYSCALL and SYSENTER
+ *  hook is called, and can give the run a new PC.
+ *  Modified by NeverD contributors, 2026-12-26: the null selector of an
+ *  engine that has loaded no segment yet.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1087,29 +1091,28 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
     // Unicorn: call registered syscall hooks
     struct hook *hook;
     uc_engine *uc = env->uc;
+    const target_ulong pc = env->eip;
     bool synced = false;
 
     HOOK_FOREACH_VAR_DECLARE;
     HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
-        if (hook->to_delete)
-            continue;
-        if (!HOOK_BOUND_CHECK(hook, env->eip))
+        if (!HOOK_BOUND_CHECK(hook, pc))
             continue;
         if (hook->insn == UC_X86_INS_SYSCALL) {
-            uintptr_t pc = GETPC();
-            if (!synced && !uc->skip_sync_pc_on_exit && pc) {
-                cpu_restore_state(uc->cpu, pc, false);
+            uintptr_t ra = GETPC();
+            if (!synced && !uc->skip_sync_pc_on_exit && ra) {
+                cpu_restore_state(uc->cpu, ra, false);
                 synced = true;
             }
             JIT_CALLBACK_GUARD(((uc_cb_insn_syscall_t)hook->callback)(env->uc, hook->user_data));
         }
-
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
     }
 
-    env->eip += next_eip_addend;
+    /* The run goes on behind the instruction, or where a callback has
+     * sent it. */
+    if (!uc->skip_sync_pc_on_exit) {
+        env->eip += next_eip_addend;
+    }
 }
 #endif
 
@@ -1558,6 +1561,32 @@ void helper_ltr(CPUX86State *env, int selector)
     env->tr.selector = selector;
 }
 
+/*
+ * Whether a null selector stands for a flat segment. An engine that is not
+ * opened in 16-bit mode begins with flat segments under the null selector.
+ * While a segment register still holds one of them the selector names it: code
+ * that copies DS to ES, or that saves a segment register and loads it again,
+ * and a script that writes back what it has read, get the segment they had.
+ * Once every register has been loaded with a descriptor, null is null.
+ */
+static bool null_selector_is_flat(CPUX86State *env)
+{
+    int i;
+
+    if (env->uc->mode == UC_MODE_16) {
+        return false;
+    }
+    for (i = 0; i < 6; i++) {
+        const SegmentCache *sc = &env->segs[i];
+
+        if (!(sc->selector & 0xfffc) && !sc->base &&
+            sc->limit == X86_FLAT_DATA_LIMIT && (sc->flags & DESC_P_MASK)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Unicorn: check the arguments before run cpu_x86_load_seg().
 int uc_check_cpu_x86_load_seg(CPUX86State *env, int seg_reg, int sel)
 {
@@ -1579,7 +1608,7 @@ int uc_check_cpu_x86_load_seg(CPUX86State *env, int seg_reg, int sel)
 #ifdef TARGET_X86_64
                 && (!(env->hflags & HF_CS64_MASK) || cpl == 3)
 #endif
-                ) {
+                && ((selector & 3) != cpl || !null_selector_is_flat(env))) {
                 return UC_ERR_EXCEPTION;
             }
             return 0;
@@ -1649,6 +1678,12 @@ void helper_load_seg(CPUX86State *env, int seg_reg, int selector)
     cpl = env->hflags & HF_CPL_MASK;
     if ((selector & 0xfffc) == 0) {
         /* null selector case */
+        if ((seg_reg != R_SS || (selector & 3) == cpl) &&
+            null_selector_is_flat(env)) {
+            cpu_x86_load_seg_cache(env, seg_reg, selector, 0,
+                                   X86_FLAT_DATA_LIMIT, X86_FLAT_DATA_FLAGS);
+            return;
+        }
         if (seg_reg == R_SS
 #ifdef TARGET_X86_64
             && (!(env->hflags & HF_CS64_MASK) || cpl == 3 ||
@@ -2702,29 +2737,28 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
     // Unicorn: call registered SYSENTER hooks
     struct hook *hook;
     uc_engine *uc = env->uc;
+    const target_ulong pc = env->eip;
     bool synced = false;
 
     HOOK_FOREACH_VAR_DECLARE;
     HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
-        if (hook->to_delete)
-            continue;
-        if (!HOOK_BOUND_CHECK(hook, env->eip))
+        if (!HOOK_BOUND_CHECK(hook, pc))
             continue;
         if (hook->insn == UC_X86_INS_SYSENTER) {
-            uintptr_t pc = GETPC();
-            if (!synced && !uc->skip_sync_pc_on_exit && pc) {
-                cpu_restore_state(uc->cpu, pc, false);
+            uintptr_t ra = GETPC();
+            if (!synced && !uc->skip_sync_pc_on_exit && ra) {
+                cpu_restore_state(uc->cpu, ra, false);
                 synced = true;
             }
             JIT_CALLBACK_GUARD(((uc_cb_insn_syscall_t)hook->callback)(env->uc, hook->user_data));
         }
-
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
     }
 
-    env->eip += next_eip_addend;
+    /* The run goes on behind the instruction, or where a callback has
+     * sent it. */
+    if (!uc->skip_sync_pc_on_exit) {
+        env->eip += next_eip_addend;
+    }
 }
 
 void helper_sysexit(CPUX86State *env, int dflag)

@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-25: DC ZVA reports each byte once;
+ * a pair that has stored its first half is completed. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -28,6 +30,7 @@
 #include "qemu/crc32c.h"
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
+#include "exec/uc_live_state.h"
 #include "qemu/int128.h"
 #include "qemu/atomic128.h"
 #include "tcg/tcg.h"
@@ -559,6 +562,7 @@ uint64_t HELPER(paired_cmpxchg64_le)(CPUARMState *env, uint64_t addr,
     success = int128_eq(oldv, cmpv);
     if (success) {
         helper_le_stq_mmu(env, addr + 0, int128_getlo(newv), oi1, ra);
+        uc_helper_changes(env);
         helper_le_stq_mmu(env, addr + 8, int128_gethi(newv), oi1, ra);
     }
 
@@ -616,6 +620,7 @@ uint64_t HELPER(paired_cmpxchg64_be)(CPUARMState *env, uint64_t addr,
     success = int128_eq(oldv, cmpv);
     if (success) {
         helper_be_stq_mmu(env, addr + 0, int128_gethi(newv), oi1, ra);
+        uc_helper_changes(env);
         helper_be_stq_mmu(env, addr + 8, int128_getlo(newv), oi1, ra);
     }
 
@@ -1113,7 +1118,8 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
     void *hostaddr[DIV_ROUND_UP(2 * KiB, 1 << TARGET_PAGE_BITS_MIN)];
     int try, i;
     unsigned mmu_idx = cpu_mmu_index(env, false);
-    TCGMemOpIdx oi = make_memop_idx(MO_UB, mmu_idx);
+    TCGMemOpIdx oi = make_memop_idx(MO_LEQ, mmu_idx);
+    const uint64_t first = vaddr_in & ~(uint64_t)7;
 
     assert(maxidx <= ARRAY_SIZE(hostaddr));
 
@@ -1139,35 +1145,42 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
             return;
         }
         /*
-         * OK, try a store and see if we can populate the tlb. This
-         * might cause an exception if the memory isn't writable,
-         * in which case we will longjmp out of here. We must for
-         * this purpose use the actual register value passed to us
-         * so that we get the fault address right.
+         * OK, see if we can populate the tlb. This might cause an
+         * exception if the memory isn't writable, in which case we will
+         * longjmp out of here. We must for this purpose use the actual
+         * register value passed to us so that we get the fault address
+         * right. Unicorn: nothing is stored here, for a memory hook
+         * would be told of it.
          */
-        helper_ret_stb_mmu(env, vaddr_in, 0, oi, GETPC());
+        probe_write(env, vaddr_in, 1, mmu_idx, GETPC());
         /* Now we can populate the other TLB entries, if any */
         for (i = 0; i < maxidx; i++) {
             uint64_t va = vaddr + TARGET_PAGE_SIZE * i;
             if (va != (vaddr_in & TARGET_PAGE_MASK)) {
-                helper_ret_stb_mmu(env, va, 0, oi, GETPC());
+                probe_write(env, va, 1, mmu_idx, GETPC());
             }
         }
     }
 
     /*
-     * Slow path (probably attempt to do this to an I/O device or
+     * Slow path (a memory hook, an address that is not mapped or not
+     * writable, probably an attempt to do this to an I/O device or
      * similar, or clearing of a block of code we have translations
-     * cached for). Just do a series of byte writes as the architecture
-     * demands. It's not worth trying to use a cpu_physical_memory_map(),
+     * cached for). It's not worth trying to use a cpu_physical_memory_map(),
      * memset(), unmap() sequence here because:
      *  + we'd need to account for the blocksize being larger than a page
      *  + the direct-RAM access case is almost always going to be dealt
      *    with in the fastpath code above, so there's no speed benefit
      *  + we would have to deal with the map returning NULL because the
      *    bounce buffer was in use
+     * Unicorn: hooks see each byte of the block once. The doubleword that
+     * vaddr_in points into comes first, so that it is the one reported if
+     * nothing is mapped there.
      */
-    for (i = 0; i < blocklen; i++) {
-        helper_ret_stb_mmu(env, vaddr + i, 0, oi, GETPC());
+    helper_le_stq_mmu(env, first, 0, oi, GETPC());
+    for (i = 0; i < blocklen; i += 8) {
+        if (vaddr + i != first) {
+            helper_le_stq_mmu(env, vaddr + i, 0, oi, GETPC());
+        }
     }
 }

@@ -1,6 +1,8 @@
 /*
  * common defines for all CPUs
  * Modified by NeverD contributors, 2026-12-19: track observed TLB permissions.
+ * Modified by NeverD contributors, 2026-12-25: the end of the run, for every
+ * target.
  *
  * Copyright (c) 2003 Fabrice Bellard
  *
@@ -234,8 +236,8 @@ typedef struct CPUNegativeOffsetState {
      * where guarded register exits may run. It follows icount_decr, so
      * one 8-byte comparison also sees a pending exit request. */
     uint32_t x86_fast_guard;
-    uint64_t x86_fast_exit; /* The single exit of that run. */
 #endif
+    uint64_t run_exit; /* Where the current run ends, without a list. */
 } CPUNegativeOffsetState;
 
 #endif

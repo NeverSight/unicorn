@@ -4,13 +4,17 @@
    MSR accesses that fault are an invalid argument; flag writes keep only the
    flags a processor has, and FLAGS writes the low half of EFLAGS; register
    writes to a context keep to its state. */
-/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
 /* Modified by NeverD contributors, 2026-12-24: CR8 is the task priority MOV CR8 keeps. */
 /* Modified by NeverD contributors, 2026-12-24: a 32-bit or 64-bit engine starts with flat segments. */
 /* Modified by NeverD contributors, 2026-12-24: a segment register write reports a guest fault. */
 /* Modified by NeverD contributors, 2026-12-24: a context restore keeps the breakpoints of the debug registers in step. */
 /* Modified by NeverD contributors, 2026-12-24: a new 32-bit engine needs no segment base added;
  * a context leaves the AMX tiles out while they are in their initial state. */
+/* Modified by NeverD contributors, 2026-12-25: a segment register written
+ * behind a stop or a new PC; the exits of a run are published for every
+ * target.
+ * Modified by NeverD contributors, 2026-12-26: writes of the null selector
+ * while the segments an engine begins with are in use. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -20,7 +24,6 @@
 #include "unicorn_common.h"
 #include <unicorn/x86.h> /* needed for uc_x86_mmr */
 #include "unicorn.h"
-#include "fast-guard.h"
 
 /* FPn and STn expose the same two host-endian fields without trailing
  * structure padding, even in unaligned buffers from packed contexts. */
@@ -56,19 +59,6 @@ static void x86_set_pc(struct uc_struct *uc, uint64_t address)
         env->eip = address - env->segs[R_CS].base;
     } else
         env->eip = address;
-}
-
-/* Guarded register exits test this mirror instead of the engine. Only
- * translated blocks read it, and they run only inside cpu_exec, which
- * republishes it at entry. A callback that changes observers, nesting or
- * the exit list republishes it as well. Between runs it may keep the last
- * run's state, which nothing reads. Nonzero keeps every guarded exit on
- * its normal path. */
-static void x86_refresh_fast_guard(struct uc_struct *uc)
-{
-    if (uc->cpu) {
-        x86_publish_fast_guard(uc);
-    }
 }
 
 static uint64_t x86_get_pc(struct uc_struct *uc)
@@ -111,15 +101,13 @@ static void x86_release(void *ctx)
  * code segment: D for 32-bit code, L for 64-bit code. */
 static void flat_segments(CPUX86State *env, uint32_t code)
 {
-    const uint32_t data = DESC_G_MASK | DESC_B_MASK | DESC_P_MASK |
-                          DESC_S_MASK | DESC_W_MASK | DESC_A_MASK;
     int seg;
 
     for (seg = 0; seg < 6; seg++) {
         env->segs[seg].selector = 0;
         env->segs[seg].base = 0;
-        env->segs[seg].limit = 0xffffffff;
-        env->segs[seg].flags = data;
+        env->segs[seg].limit = X86_FLAT_DATA_LIMIT;
+        env->segs[seg].flags = X86_FLAT_DATA_FLAGS;
     }
     env->segs[R_CS].flags = DESC_G_MASK | code | DESC_P_MASK | DESC_S_MASK |
                             DESC_CS_MASK | DESC_R_MASK | DESC_A_MASK;
@@ -1005,12 +993,18 @@ static QEMU_NOINLINE uc_err x86_load_seg_guarded(CPUX86State *env, int seg,
     const bool exit_request = cs->exit_request;
     const sig_atomic_t tcg_exit_req = cs->tcg_exit_req;
     const uint16_t icount_high = cs->icount_decr_ptr->u16.high;
+    const bool new_pc = uc->skip_sync_pc_on_exit;
+    const uint8_t insn_state = cs->uc_insn_state;
     volatile uc_err ret;
 
     if (uc->nested_level >= UC_MAX_NESTED_LEVEL) {
         return UC_ERR_RESOURCE;
     }
     uc->nested_level++;
+    /* The accesses belong to no instruction of the guest that could begin
+     * again. A stop or a new PC, which the callback has asked for in front
+     * of the write or a hook of these accesses asks for, waits. */
+    cs->uc_insn_state = UC_INSN_COMPLETES;
     if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) == 0) {
         ret = uc_check_cpu_x86_load_seg(env, seg, selector);
         if (ret == UC_ERR_OK) {
@@ -1027,11 +1021,19 @@ static QEMU_NOINLINE uc_err x86_load_seg_guarded(CPUX86State *env, int seg,
         cs->can_do_io = can_do_io;
         uc->invalid_addr = invalid_addr;
         uc->invalid_error = invalid_error;
+        uc->skip_sync_pc_on_exit |= new_pc;
         cs->exit_request = exit_request;
         cs->tcg_exit_req = tcg_exit_req;
         cs->icount_decr_ptr->u16.high = icount_high;
+        smp_mb();
+        if (uc->stop_request || uc->skip_sync_pc_on_exit) {
+            break_translation_loop(uc);
+        }
     }
+    cs->uc_insn_state = insn_state;
     uc->nested_level--;
+    /* A run in a callback of that level left the end of the level. */
+    uc->publish_run(uc);
     return ret;
 }
 
@@ -1864,8 +1866,6 @@ static int x86_cpus_init(struct uc_struct *uc, const char *cpu_model)
     if (cpu == NULL) {
         return -1;
     }
-    /* Start unsafe; the first execution entry republishes the mirror. */
-    x86_refresh_fast_guard(uc);
 
     return 0;
 }
@@ -1954,14 +1954,12 @@ void uc_init(struct uc_struct *uc)
     uc->reg_reset = reg_reset;
     uc->release = x86_release;
     uc->set_pc = x86_set_pc;
-    uc->refresh_fast_guard = x86_refresh_fast_guard;
     uc->get_pc = x86_get_pc;
     uc->stop_interrupt = x86_stop_interrupt;
     uc->insn_hook_validate = x86_insn_hook_validate;
     uc->opcode_hook_invalidate = x86_opcode_hook_invalidate;
     uc->cpus_init = x86_cpus_init;
     uc->cpu_context_size = offsetof(CPUX86State, end_reset_fields);
-    UC_GPR_STATE(uc, CPUX86State, regs, regs);
     uc->context_save = x86_context_save;
     uc->context_restore = x86_context_restore;
     uc_common_init(uc);

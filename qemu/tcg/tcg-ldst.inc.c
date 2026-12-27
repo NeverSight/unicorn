@@ -19,8 +19,11 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
+/* Modified by NeverD contributors, 2026-12-25: the slow paths of questions,
+ * tcg_out_question. */
 
 typedef struct TCGLabelQemuLdst {
+    bool question;          /* not an access: OI is what to ask uc_ask */
     bool is_ld;             /* qemu_ld: true, qemu_st: false */
     TCGMemOpIdx oi;
     TCGType type;           /* result type of a load */
@@ -40,6 +43,9 @@ typedef struct TCGLabelQemuLdst {
 
 static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
 static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
+#ifdef TCG_TARGET_HAS_QUESTIONS
+static void tcg_out_question_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
+#endif
 
 static int tcg_out_ldst_finalize(TCGContext *s)
 {
@@ -47,6 +53,11 @@ static int tcg_out_ldst_finalize(TCGContext *s)
 
     /* qemu_ld/st slow paths */
     QSIMPLEQ_FOREACH(lb, &s->ldst_labels, next) {
+#ifdef TCG_TARGET_HAS_QUESTIONS
+        if (lb->question) {
+            tcg_out_question_slow_path(s, lb);
+        } else
+#endif
         if (lb->is_ld
             ? !tcg_out_qemu_ld_slow_path(s, lb)
             : !tcg_out_qemu_st_slow_path(s, lb)) {
@@ -72,6 +83,7 @@ static inline TCGLabelQemuLdst *new_ldst_label(TCGContext *s)
 {
     TCGLabelQemuLdst *l = tcg_malloc(s, sizeof(*l));
 
+    l->question = false;
     QSIMPLEQ_INSERT_TAIL(&s->ldst_labels, l, next);
 
     return l;

@@ -22,7 +22,9 @@
  * Modified by NeverD contributors, 2026-12-23: the should-be-one fields of
  * LDAR, STLR, SMULH and UMULH; unallocated half-precision FMOV (vector,
  * immediate) and across-lanes encodings; the common short sequence
- * compression instructions. */
+ * compression instructions.
+ * Modified by NeverD contributors, 2026-12-25: where the hook of an
+ * instruction leaves the run; the end of a run calls no WFI hook. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -1760,37 +1762,41 @@ static void gen_set_nzcv(TCGContext *tcg_ctx, TCGv_i64 tcg_rt)
 }
 
 
-static TCGLabel *gen_hook_sys(DisasContext *s, uint32_t insn, struct hook *hk)
+/* The hooks of a system instruction, which branch to the label if one of them
+ * has taken its place. */
+static TCGLabel *gen_hook_sys(DisasContext *s, uint32_t insn, int hook_insn)
 {
-    uc_engine *uc = s->uc;
-    TCGContext *tcg_ctx = uc->tcg_ctx;
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGLabel *label = gen_new_label(tcg_ctx);
-    TCGv_i32 tcg_skip, tcg_insn;
-    TCGv_ptr tcg_hk;
-
-    tcg_skip = tcg_temp_new_i32(tcg_ctx);
-    tcg_insn = tcg_const_i32(tcg_ctx, insn);
-    tcg_hk = tcg_const_ptr(tcg_ctx, (void*)hk);
+    TCGv_i32 tcg_skip = tcg_temp_new_i32(tcg_ctx);
+    TCGv_i32 tcg_insn = tcg_const_i32(tcg_ctx, insn);
+    TCGv_i32 tcg_hook_insn = tcg_const_i32(tcg_ctx, hook_insn);
 
     // Sync pc in advance.
     gen_a64_set_pc_im(tcg_ctx, s->pc_curr);
 
-    // Only one hook per instruction for SYS/SYSL/MRS/MSR is allowed.
-    // This is intended and may be extended if it's really necessary.
-    gen_helper_uc_hooksys64(tcg_ctx, tcg_skip, tcg_ctx->cpu_env, tcg_insn, tcg_hk);
-
+    gen_helper_uc_hooksys64(tcg_ctx, tcg_skip, tcg_ctx->cpu_env, tcg_insn,
+                            tcg_hook_insn);
     tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, tcg_skip, 0, label);
-    
+
     tcg_temp_free_i32(tcg_ctx, tcg_skip);
     tcg_temp_free_i32(tcg_ctx, tcg_insn);
-    tcg_temp_free_ptr(tcg_ctx, tcg_hk);
+    tcg_temp_free_i32(tcg_ctx, tcg_hook_insn);
 
     return label;
 }
 
+/* The instruction of a hook is complete, whether the hook skipped it or
+ * not: a stop ends the run behind it, and a new PC is where it goes on. */
 static void may_gen_set_label(DisasContext *s, TCGLabel *label) {
     if (label) {
-        gen_set_label(s->uc->tcg_ctx, label);
+        TCGContext *tcg_ctx = s->uc->tcg_ctx;
+        TCGv_i64 next;
+
+        gen_set_label(tcg_ctx, label);
+        next = tcg_const_i64(tcg_ctx, s->base.pc_next);
+        gen_helper_uc_hooked_insn(tcg_ctx, tcg_ctx->cpu_env, next);
+        tcg_temp_free_i64(tcg_ctx, next);
     }
 }
 
@@ -1801,7 +1807,7 @@ static void may_gen_set_label(DisasContext *s, TCGLabel *label) {
 static void may_gen_skip_exception(DisasContext *s, TCGLabel *label)
 {
     if (label) {
-        gen_set_label(s->uc->tcg_ctx, label);
+        may_gen_set_label(s, label);
         gen_goto_tb(s, 0, s->base.pc_next);
     }
 }
@@ -1823,46 +1829,15 @@ static void handle_sys(DisasContext *s, uint32_t insn, bool isread,
     uc_engine *uc = s->uc;
     TCGLabel *label = NULL;
     struct hook *hook;
+    const int hook_insn = op0 == 1 ? isread ? UC_ARM64_INS_SYSL
+                                            : UC_ARM64_INS_SYS
+                          : isread ? UC_ARM64_INS_MRS
+                                   : UC_ARM64_INS_MSR;
     HOOK_FOREACH_VAR_DECLARE;
 
     HOOK_FOREACH(uc, hook, UC_HOOK_INSN) {
-        if (hook->to_delete)
-            continue;
-
-        if (!HOOK_BOUND_CHECK(hook, s->pc_curr)) {
-            continue;
-        }
-
-        switch (hook->insn) {
-            case UC_ARM64_INS_MRS: {
-                if (isread && (op0 == 2 || op0 == 3)) {
-                    label = gen_hook_sys(s, insn, hook);
-                }
-                break;
-            }
-            case UC_ARM64_INS_MSR: {
-                if (!isread && (op0 == 2 || op0 == 3)) {
-                    label = gen_hook_sys(s, insn, hook);
-                }
-                break;
-            }
-            case UC_ARM64_INS_SYSL: {
-                if (isread && op0 == 1) {
-                    label = gen_hook_sys(s, insn, hook);
-                }
-                break;
-            }
-            case UC_ARM64_INS_SYS: {
-                if (!isread && op0 == 1) {
-                    label = gen_hook_sys(s, insn, hook);
-                }
-                break;
-            }
-            default:
-                break;
-        }
-
-        if (label) {
+        if (hook->insn == hook_insn && HOOK_BOUND_CHECK(hook, s->pc_curr)) {
+            label = gen_hook_sys(s, insn, hook_insn);
             break;
         }
     }
@@ -1898,7 +1873,11 @@ static void handle_sys(DisasContext *s, uint32_t insn, bool isread,
         TCGv_i32 tcg_syn, tcg_isread;
         uint32_t syndrome;
 
-        gen_a64_set_pc_im(tcg_ctx, s->pc_curr);
+        /* A hook's call has stored the PC, and its callback may have
+         * written another. */
+        if (!label) {
+            gen_a64_set_pc_im(tcg_ctx, s->pc_curr);
+        }
         tmpptr = tcg_const_ptr(tcg_ctx, ri);
         syndrome = syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread);
         tcg_syn = tcg_const_i32(tcg_ctx, syndrome);
@@ -1912,7 +1891,9 @@ static void handle_sys(DisasContext *s, uint32_t insn, bool isread,
          * The readfn or writefn might raise an exception;
          * synchronize the CPU state in case it does.
          */
-        gen_a64_set_pc_im(tcg_ctx, s->pc_curr);
+        if (!label) {
+            gen_a64_set_pc_im(tcg_ctx, s->pc_curr);
+        }
     }
 
     /* Handle special cases first */
@@ -14957,11 +14938,13 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     CPUARMState *env = cpu->env_ptr;
+    TCGContext *tcg_ctx = dc->uc->tcg_ctx;
 
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(dc->uc, dcbase->pc_next)) {
-        // imitate WFI instruction to halt emulation
-        dcbase->is_jmp = DISAS_WFI;
+        gen_a64_set_pc_im(tcg_ctx, dcbase->pc_next);
+        gen_helper_uc_end_run(tcg_ctx, tcg_ctx->cpu_env);
+        dcbase->is_jmp = DISAS_NORETURN;
     } else {
         if (dc->ss_active && !dc->pstate_ss) {
             /* Singlestep state is Active-pending.

@@ -1,5 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-23: single-precision, FPSCR
  * status, VSX, vector and BCD assist helpers. */
+/* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
+ * are marked with TCG_CALL_MEMORY. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 
@@ -27,16 +29,16 @@ DEF_HELPER_2(store_pcr, void, env, tl)
 DEF_HELPER_1(check_tlb_flush_local, void, env)
 DEF_HELPER_1(check_tlb_flush_global, void, env)
 
-DEF_HELPER_3(lmw, void, env, tl, i32)
-DEF_HELPER_FLAGS_3(stmw, TCG_CALL_NO_WG, void, env, tl, i32)
-DEF_HELPER_4(lsw, void, env, tl, i32, i32)
-DEF_HELPER_5(lswx, void, env, tl, i32, i32, i32)
-DEF_HELPER_FLAGS_4(stsw, TCG_CALL_NO_WG, void, env, tl, i32, i32)
-DEF_HELPER_FLAGS_3(dcbz, TCG_CALL_NO_WG, void, env, tl, i32)
-DEF_HELPER_FLAGS_3(dcbzep, TCG_CALL_NO_WG, void, env, tl, i32)
-DEF_HELPER_FLAGS_2(icbi, TCG_CALL_NO_WG, void, env, tl)
-DEF_HELPER_FLAGS_2(icbiep, TCG_CALL_NO_WG, void, env, tl)
-DEF_HELPER_5(lscbx, tl, env, tl, i32, i32, i32)
+DEF_HELPER_FLAGS_3(lmw, TCG_CALL_MEMORY, void, env, tl, i32)
+DEF_HELPER_FLAGS_3(stmw, TCG_CALL_MEMORY, void, env, tl, i32)
+DEF_HELPER_FLAGS_4(lsw, TCG_CALL_MEMORY, void, env, tl, i32, i32)
+DEF_HELPER_FLAGS_5(lswx, TCG_CALL_MEMORY, void, env, tl, i32, i32, i32)
+DEF_HELPER_FLAGS_4(stsw, TCG_CALL_MEMORY, void, env, tl, i32, i32)
+DEF_HELPER_FLAGS_3(dcbz, TCG_CALL_MEMORY, void, env, tl, i32)
+DEF_HELPER_FLAGS_3(dcbzep, TCG_CALL_MEMORY, void, env, tl, i32)
+DEF_HELPER_FLAGS_2(icbi, TCG_CALL_MEMORY, void, env, tl)
+DEF_HELPER_FLAGS_2(icbiep, TCG_CALL_MEMORY, void, env, tl)
+DEF_HELPER_FLAGS_5(lscbx, TCG_CALL_MEMORY, tl, env, tl, i32, i32, i32)
 
 #if defined(TARGET_PPC64)
 DEF_HELPER_4(divdeu, i64, env, i64, i64, i32)
@@ -286,17 +288,17 @@ DEF_HELPER_FLAGS_1(cdtbcd, TCG_CALL_NO_RWG_SE, tl, tl)
 DEF_HELPER_FLAGS_1(cbcdtd, TCG_CALL_NO_RWG_SE, tl, tl)
 DEF_HELPER_FLAGS_2(mtvscr, TCG_CALL_NO_RWG, void, env, i32)
 DEF_HELPER_FLAGS_1(mfvscr, TCG_CALL_NO_RWG, i32, env)
-DEF_HELPER_3(lvebx, void, env, avr, tl)
-DEF_HELPER_3(lvehx, void, env, avr, tl)
-DEF_HELPER_3(lvewx, void, env, avr, tl)
-DEF_HELPER_3(stvebx, void, env, avr, tl)
-DEF_HELPER_3(stvehx, void, env, avr, tl)
-DEF_HELPER_3(stvewx, void, env, avr, tl)
+DEF_HELPER_FLAGS_3(lvebx, TCG_CALL_MEMORY, void, env, avr, tl)
+DEF_HELPER_FLAGS_3(lvehx, TCG_CALL_MEMORY, void, env, avr, tl)
+DEF_HELPER_FLAGS_3(lvewx, TCG_CALL_MEMORY, void, env, avr, tl)
+DEF_HELPER_FLAGS_3(stvebx, TCG_CALL_MEMORY, void, env, avr, tl)
+DEF_HELPER_FLAGS_3(stvehx, TCG_CALL_MEMORY, void, env, avr, tl)
+DEF_HELPER_FLAGS_3(stvewx, TCG_CALL_MEMORY, void, env, avr, tl)
 #if defined(TARGET_PPC64)
-DEF_HELPER_4(lxvl, void, env, tl, vsr, tl)
-DEF_HELPER_4(lxvll, void, env, tl, vsr, tl)
-DEF_HELPER_4(stxvl, void, env, tl, vsr, tl)
-DEF_HELPER_4(stxvll, void, env, tl, vsr, tl)
+DEF_HELPER_FLAGS_4(lxvl, TCG_CALL_MEMORY, void, env, tl, vsr, tl)
+DEF_HELPER_FLAGS_4(lxvll, TCG_CALL_MEMORY, void, env, tl, vsr, tl)
+DEF_HELPER_FLAGS_4(stxvl, TCG_CALL_MEMORY, void, env, tl, vsr, tl)
+DEF_HELPER_FLAGS_4(stxvll, TCG_CALL_MEMORY, void, env, tl, vsr, tl)
 #endif
 DEF_HELPER_4(vsumsws, void, env, avr, avr, avr)
 DEF_HELPER_4(vsum2sws, void, env, avr, avr, avr)
@@ -767,12 +769,14 @@ DEF_HELPER_1(tbegin, void, env)
 DEF_HELPER_FLAGS_1(fixup_thrm, TCG_CALL_NO_RWG, void, env)
 
 #ifdef TARGET_PPC64
-DEF_HELPER_FLAGS_3(lq_le_parallel, TCG_CALL_NO_WG, i64, env, tl, i32)
-DEF_HELPER_FLAGS_3(lq_be_parallel, TCG_CALL_NO_WG, i64, env, tl, i32)
-DEF_HELPER_FLAGS_5(stq_le_parallel, TCG_CALL_NO_WG,
+DEF_HELPER_FLAGS_3(lq_le_parallel, TCG_CALL_MEMORY, i64, env, tl, i32)
+DEF_HELPER_FLAGS_3(lq_be_parallel, TCG_CALL_MEMORY, i64, env, tl, i32)
+DEF_HELPER_FLAGS_5(stq_le_parallel, TCG_CALL_MEMORY,
                    void, env, tl, i64, i64, i32)
-DEF_HELPER_FLAGS_5(stq_be_parallel, TCG_CALL_NO_WG,
+DEF_HELPER_FLAGS_5(stq_be_parallel, TCG_CALL_MEMORY,
                    void, env, tl, i64, i64, i32)
-DEF_HELPER_5(stqcx_le_parallel, i32, env, tl, i64, i64, i32)
-DEF_HELPER_5(stqcx_be_parallel, i32, env, tl, i64, i64, i32)
+DEF_HELPER_FLAGS_5(stqcx_le_parallel, TCG_CALL_MEMORY, i32, env, tl, i64, i64,
+                   i32)
+DEF_HELPER_FLAGS_5(stqcx_be_parallel, TCG_CALL_MEMORY, i32, env, tl, i64, i64,
+                   i32)
 #endif

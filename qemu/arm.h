@@ -4,7 +4,9 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _arm
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_arm
+#define leave_for_new_pc leave_for_new_pc_arm
+#define leave_to_begin_again leave_to_begin_again_arm
+#define leave_at_hook leave_at_hook_arm
 #define unicorn_fill_tlb unicorn_fill_tlb_arm
 #define reg_read reg_read_arm
 #define reg_write reg_write_arm
@@ -437,6 +439,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_arm
 #define tcg_nb_tbs tcg_nb_tbs_arm
 #define tcg_region_reset_all tcg_region_reset_all_arm
+#define tcg_code_reset_to tcg_code_reset_to_arm
+#define tcg_suspend tcg_suspend_arm
+#define tcg_resume tcg_resume_arm
 #define tcg_region_init tcg_region_init_arm
 #define tcg_code_size tcg_code_size_arm
 #define tcg_code_capacity tcg_code_capacity_arm
@@ -597,6 +602,20 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_arm
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_arm
 #define check_exit_request check_exit_request_arm
+#define uc_ask uc_ask_arm
+#define uc_fetch_again uc_fetch_again_arm
+#define uc_publish_run uc_publish_run_arm
+#define helper_check_count helper_check_count_arm
+#define helper_check_entry helper_check_entry_arm
+#define helper_check_slot_entry helper_check_slot_entry_arm
+#define helper_check_reported helper_check_reported_arm
+#define helper_check_stop helper_check_stop_arm
+#define helper_check_slot helper_check_slot_arm
+#define helper_check_new_pc helper_check_new_pc_arm
+#define helper_uc_traceslot helper_uc_traceslot_arm
+#define uc_insn_changes uc_insn_changes_arm
+#define uc_insn_start uc_insn_start_arm
+#define uc_helper_accesses uc_helper_accesses_arm
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_arm
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_arm
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_arm
@@ -1284,7 +1303,6 @@
 #define tb_check_code tb_check_code_arm
 #define ram_page_or_null ram_page_or_null_arm
 #define tb_check_watchpoint tb_check_watchpoint_arm
-#define cpu_io_recompile cpu_io_recompile_arm
 #define tb_flush_jmp_cache tb_flush_jmp_cache_arm
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_arm
 #define translator_loop_temp_check translator_loop_temp_check_arm
@@ -1760,6 +1778,8 @@
 #define helper_setend helper_setend_arm
 #define helper_align_fault helper_align_fault_arm
 #define helper_wfi helper_wfi_arm
+#define helper_uc_hooked_insn helper_uc_hooked_insn_arm
+#define helper_uc_end_run helper_uc_end_run_arm
 #define helper_wfe helper_wfe_arm
 #define helper_yield helper_yield_arm
 #define helper_exception_internal helper_exception_internal_arm

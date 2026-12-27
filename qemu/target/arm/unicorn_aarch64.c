@@ -4,9 +4,9 @@
 /* Modified by NeverD contributors, 2026-12-22: PSTATE writes and
  * coprocessor registers the register API cannot access.
  * Modified by NeverD contributors, 2026-12-23: register access in a context
- * keeps to its state. */
-/* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
-/* Modified by NeverD contributors, 2026-12-27: AArch64 batch reads. */
+ * keeps to its state.
+ * Modified by NeverD contributors, 2026-12-26: writes of CPACR_EL1.
+ * Modified by NeverD contributors, 2026-12-27: AArch64 batch reads. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -443,6 +443,10 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         case UC_ARM64_REG_CPACR_EL1:
             CHECK_REG_TYPE(uint32_t);
             env->cp15.cpacr_el1 = *(uint32_t *)value;
+            /* Whether SVE instructions trap is cached. */
+            if (!in_context) {
+                arm_rebuild_hflags(env);
+            }
             break;
         case UC_ARM64_REG_TPIDR_EL0:
             CHECK_REG_TYPE(uint64_t);
@@ -676,7 +680,6 @@ void uc_init(struct uc_struct *uc)
     uc->context_size = arm64_context_size;
     uc->context_save = arm64_context_save;
     uc->context_restore = arm64_context_restore;
-    UC_GPR_STATE(uc, CPUARMState, xregs, xregs);
     uc->pauth_sign = arm64_pauth_sign;
     uc->pauth_strip = arm64_pauth_strip;
     uc->pauth_auth = arm64_pauth_auth;

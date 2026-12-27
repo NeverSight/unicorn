@@ -19,6 +19,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  *
  */
+/* Modified by NeverD contributors, 2026-12-26: RDPGPR and WRPGPR. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -1227,6 +1228,26 @@ void helper_mtc0_srsctl(CPUMIPSState *env, target_ulong arg1)
     if (ess > hss)
         ess = hss;
     env->CP0_SRSCtl = (val & ~mask) | (pss << CP0SRSCtl_PSS) | (ess << CP0SRSCtl_ESS);
+}
+
+/* A register of the previous shadow set. Set 0 is the one in use, whose
+ * registers translated code may hold elsewhere until it calls a helper; the
+ * others are the registers of the other thread contexts. */
+static target_ulong *previous_gpr(CPUMIPSState *env, uint32_t reg)
+{
+    const unsigned set = (env->CP0_SRSCtl >> CP0SRSCtl_PSS) & 0xf;
+
+    return set ? &env->tcs[set].gpr[reg] : &env->active_tc.gpr[reg];
+}
+
+target_ulong helper_rdpgpr(CPUMIPSState *env, uint32_t reg)
+{
+    return *previous_gpr(env, reg);
+}
+
+void helper_wrpgpr(CPUMIPSState *env, target_ulong value, uint32_t reg)
+{
+    *previous_gpr(env, reg) = value;
 }
 
 void helper_mtc0_cause(CPUMIPSState *env, target_ulong arg1)

@@ -399,6 +399,87 @@ static void test_p9_denbcd_invalid(void)
     OK(uc_close(uc));
 }
 
+/* Decimal operands that are not valid: a digit or a sign that is none, a
+ * signalling NaN, a result with an exponent that is too large. FEX says that
+ * the invalid operation is enabled, whatever the rounding mode, and then
+ * denbcd and denbcdq leave the target as it is. */
+static void test_p9_decimal_invalid(void)
+{
+    enum {
+        VE = 0x80,
+        Invalid = 0xa0000100,    /* FX, VX and VXCVI */
+        Enabled = 0xe0000180,    /* and FEX, with VE */
+        Signalling = 0xa1000000, /* FX, VX and VXSNAN */
+    };
+    static const uint64_t old = 0x1111222233334444, nan = 0x7c00000000000000;
+    static const struct {
+        const char *name;
+        uint32_t insn;
+        uint64_t b;
+        uint32_t fpscr, flags;
+        uint64_t want[2];
+    } rows[] = {
+        {"denbcd 1, +1234",
+         0xec502684,
+         0x1234c,
+         0,
+         0,
+         {0x2238000000000534, old}},
+        {"denbcd 1, digit a", 0xec502684, 0x12a4c, 0, Invalid, {nan, old}},
+        {"denbcd 0, digit a", 0xec402684, 0xa, 0, Invalid, {nan, old}},
+        {"denbcd 1, sign 7", 0xec502684, 0x12347, 0, Invalid, {nan, old}},
+        {"denbcd 1, digit b, RN 1",
+         0xec502684,
+         0x12b4c,
+         1,
+         Invalid | 1,
+         {nan, old}},
+        {"denbcd 1, digit a, VE", 0xec502684, 0x12a4c, VE, Enabled, {old, old}},
+        {"denbcd 0, digit b, VE", 0xec402684, 0xb, VE, Enabled, {old, old}},
+        {"denbcd 1, sign 7, VE", 0xec502684, 0x12347, VE, Enabled, {old, old}},
+        {"denbcdq 1, digit a", 0xfc502684, 0x12a4c, 0, Invalid, {nan, 0}},
+        {"denbcdq 0, digit b, VE", 0xfc402684, 0xb, VE, Enabled, {old, old}},
+        {"denbcdq 1, sign 7, VE", 0xfc502684, 0x12347, VE, Enabled, {old, old}},
+        {"drrnd of a signalling NaN, RN 1",
+         0xec432046,
+         0x7e00000000000000,
+         1,
+         Signalling | 1,
+         {nan, old}},
+        {"drrnd of 12345e369 to four digits, RN 1",
+         0xec432046,
+         0x43fc0000000049c5,
+         1,
+         Invalid | 1,
+         {nan, old}},
+    };
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        uc_engine *uc = p9_open(rows[i].insn);
+        uint32_t fpscr = rows[i].fpscr;
+        uint64_t zero = 0, f2 = old, f3 = old;
+
+        OK(uc_reg_write(uc, UC_PPC_REG_FPSCR, &fpscr));
+        OK(uc_reg_write(uc, UC_PPC_REG_FPR2, &f2));
+        OK(uc_reg_write(uc, UC_PPC_REG_FPR3, &f3));
+        /* The low half of a quad operand is in the second register. */
+        OK(uc_reg_write(uc, UC_PPC_REG_FPR4,
+                        rows[i].insn >> 28 == 0xf ? &zero : &rows[i].b));
+        OK(uc_reg_write(uc, UC_PPC_REG_FPR5, &rows[i].b));
+        p9_run(uc);
+        OK(uc_reg_read(uc, UC_PPC_REG_FPR2, &f2));
+        OK(uc_reg_read(uc, UC_PPC_REG_FPR3, &f3));
+        OK(uc_reg_read(uc, UC_PPC_REG_FPSCR, &fpscr));
+        /* FPRF describes the result of the valid one. */
+        fpscr &= ~0x1f000u;
+        TEST_CHECK(f2 == rows[i].want[0] && f3 == rows[i].want[1] &&
+                   fpscr == rows[i].flags);
+        TEST_MSG("%s: %016" PRIx64 " %016" PRIx64 ", FPSCR %08x", rows[i].name,
+                 f2, f3, fpscr);
+        OK(uc_close(uc));
+    }
+}
+
 /* vinsertd 3, 4, 9: an index past the last doubleword inserts nothing. */
 static void test_p9_vinsertd_out_of_range(void)
 {
@@ -484,6 +565,7 @@ TEST_LIST = {
     {"test_p9_vrlwmi_word_fields", test_p9_vrlwmi_word_fields},
     {"test_p9_dtstsfi_uim", test_p9_dtstsfi_uim},
     {"test_p9_denbcd_invalid", test_p9_denbcd_invalid},
+    {"test_p9_decimal_invalid", test_p9_decimal_invalid},
     {"test_p9_vinsertd_out_of_range", test_p9_vinsertd_out_of_range},
     {"test_p9_vnmsubfp_nj", test_p9_vnmsubfp_nj},
     {NULL, NULL}};

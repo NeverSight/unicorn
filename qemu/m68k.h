@@ -4,7 +4,9 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _m68k
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_m68k
+#define leave_for_new_pc leave_for_new_pc_m68k
+#define leave_to_begin_again leave_to_begin_again_m68k
+#define leave_at_hook leave_at_hook_m68k
 #define unicorn_fill_tlb unicorn_fill_tlb_m68k
 #define reg_read reg_read_m68k
 #define reg_write reg_write_m68k
@@ -437,6 +439,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_m68k
 #define tcg_nb_tbs tcg_nb_tbs_m68k
 #define tcg_region_reset_all tcg_region_reset_all_m68k
+#define tcg_code_reset_to tcg_code_reset_to_m68k
+#define tcg_suspend tcg_suspend_m68k
+#define tcg_resume tcg_resume_m68k
 #define tcg_region_init tcg_region_init_m68k
 #define tcg_code_size tcg_code_size_m68k
 #define tcg_code_capacity tcg_code_capacity_m68k
@@ -597,6 +602,20 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_m68k
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_m68k
 #define check_exit_request check_exit_request_m68k
+#define uc_ask uc_ask_m68k
+#define uc_fetch_again uc_fetch_again_m68k
+#define uc_publish_run uc_publish_run_m68k
+#define helper_check_count helper_check_count_m68k
+#define helper_check_entry helper_check_entry_m68k
+#define helper_check_slot_entry helper_check_slot_entry_m68k
+#define helper_check_reported helper_check_reported_m68k
+#define helper_check_stop helper_check_stop_m68k
+#define helper_check_slot helper_check_slot_m68k
+#define helper_check_new_pc helper_check_new_pc_m68k
+#define helper_uc_traceslot helper_uc_traceslot_m68k
+#define uc_insn_changes uc_insn_changes_m68k
+#define uc_insn_start uc_insn_start_m68k
+#define uc_helper_accesses uc_helper_accesses_m68k
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_m68k
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_m68k
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_m68k
@@ -1284,7 +1303,6 @@
 #define tb_check_code tb_check_code_m68k
 #define ram_page_or_null ram_page_or_null_m68k
 #define tb_check_watchpoint tb_check_watchpoint_m68k
-#define cpu_io_recompile cpu_io_recompile_m68k
 #define tb_flush_jmp_cache tb_flush_jmp_cache_m68k
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_m68k
 #define translator_loop_temp_check translator_loop_temp_check_m68k
@@ -1307,6 +1325,8 @@
 #define tlb_reset_dirty_by_vaddr tlb_reset_dirty_by_vaddr_m68k
 #define helper_stqcx_le_parallel helper_stqcx_le_parallel_m68k
 #define helper_stqcx_be_parallel helper_stqcx_be_parallel_m68k
+#define uc_lazy_flags_changed uc_lazy_flags_changed_m68k
+#define uc_lazy_flags_value uc_lazy_flags_value_m68k
 #define cpu_m68k_init cpu_m68k_init_m68k
 #define helper_reds32 helper_reds32_m68k
 #define helper_redf32 helper_redf32_m68k
@@ -1384,6 +1404,7 @@
 #define helper_m68k_movec_to helper_m68k_movec_to_m68k
 #define helper_m68k_movec_from helper_m68k_movec_from_m68k
 #define helper_set_macsr helper_set_macsr_m68k
+#define m68k_active_stack m68k_active_stack_m68k
 #define m68k_switch_sp m68k_switch_sp_m68k
 #define m68k_cpu_get_phys_page_debug m68k_cpu_get_phys_page_debug_m68k
 #define m68k_set_irq_level m68k_set_irq_level_m68k
@@ -1394,6 +1415,7 @@
 #define cpu_m68k_get_sr cpu_m68k_get_sr_m68k
 #define cpu_m68k_set_sr cpu_m68k_set_sr_m68k
 #define helper_set_sr helper_set_sr_m68k
+#define helper_rte helper_rte_m68k
 #define helper_mac_move helper_mac_move_m68k
 #define helper_macmuls helper_macmuls_m68k
 #define helper_macmulu helper_macmulu_m68k

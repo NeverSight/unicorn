@@ -11,7 +11,13 @@
  * Modified by NeverD contributors, 2026-12-24: a context restored from a
  * callback goes on from its PC, which leaves the block unless the callback
  * restores the address it runs for. The blocks kept for the exits uc_ctl
- * set go when that set changes. */
+ * set go when that set changes.
+ * Modified by NeverD contributors, 2026-12-25: the calls that may change
+ * something are counted, and the hooks a translator looks at are told
+ * apart, for uc_ctl_flush_tb; the end of a run in a callback leaves the
+ * count, the stop and the timeout of the run around it alone.
+ * Modified by NeverD contributors, 2026-12-26: a stop from another thread at
+ * the beginning of a run is not lost; what a run writes before it begins. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-27: AArch64 batch reads. */
 
@@ -281,12 +287,9 @@ bool uc_arch_supported(uc_arch arch)
 static gboolean uc_drop_exit_iter(gpointer key, gpointer val, gpointer data)
 {
     uc_engine *uc = data;
-    uint64_t exit = *(uint64_t *)key;
 
     (void)val;
-    if (exit) {
-        uc->invalidate_exit(uc, exit);
-    }
+    uc->invalidate_exit(uc, *(uint64_t *)key);
     return false;
 }
 
@@ -348,6 +351,8 @@ static uc_err uc_init_engine(uc_engine *uc)
 
     uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
 
+    /* Another thread that sees this uses the CPU, to stop a run. */
+    smp_wmb();
     uc->init_done = true;
 
     return UC_ERR_OK;
@@ -377,6 +382,8 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
         uc->errnum = UC_ERR_OK;
         uc->arch = arch;
         uc->mode = mode;
+        uc->block_budget =
+            arch == UC_ARCH_X86 && (mode == UC_MODE_32 || mode == UC_MODE_64);
         uc->reg_read = default_reg_read;
         uc->reg_write = default_reg_write;
 
@@ -670,8 +677,6 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
  * register write API. */
 static inline void request_pc_change(uc_engine *uc)
 {
-    /* The run goes on from a new PC, not from a callback's address. */
-    uc->nested_trace = false;
     uc->quit_request = true;
     uc->skip_sync_pc_on_exit = true;
     break_translation_loop(uc);
@@ -1352,28 +1357,97 @@ static QEMU_NOINLINE void disable_emu_timer(uc_engine *uc)
     }
 }
 
-static int64_t save_emu_timer(uc_engine *uc)
+static inline void reset_run(uc_engine *uc)
+{
+    uc->emu_counter = 0;
+    uc->invalid_error = UC_ERR_OK;
+    uc->emulation_done = false;
+    uc->size_recur_mem = 0;
+    uc->fetch_request = false;
+    uc->timed_out = false;
+}
+
+/* What a run in a callback uses as well: the run around it gets it back. */
+struct suspended_run {
+    size_t count;
+    size_t counter;
+    int size_recur_mem;
+    uint64_t timeout;
+    int64_t deadline;
+    bool stop;
+    bool timed_out;
+    bool interpreting;
+    uint8_t insn_state;
+    uint8_t helper_changed;
+};
+
+/* Before a run in a callback. It has a timeout of its own if TIMED, and
+ * else runs on the time of the runs around it. The thread of the timer sets
+ * its two flags with the lock held. */
+static void suspend_run(uc_engine *uc, struct suspended_run *run, bool timed)
 {
     struct uc_run_timer *t = live_run_timer(uc);
-    int64_t deadline = 0;
 
     if (t) {
         run_timer_lock(t);
-        deadline = t->deadline;
+    }
+    run->count = uc->emu_count;
+    run->counter = uc->emu_counter;
+    run->size_recur_mem = uc->size_recur_mem;
+    run->timeout = uc->timeout;
+    run->deadline = t ? t->deadline : 0;
+    run->stop = uc->stop_request;
+    if (run->stop) {
+        uc->stop_request = false;
+    }
+    run->timed_out = uc->timed_out;
+    run->interpreting = uc->interpreting;
+    uc->interpreting = false;
+    run->insn_state = uc->cpu->uc_insn_state;
+    run->helper_changed = uc->cpu->uc_helper_changed;
+    uc->cpu->uc_insn_state = UC_INSN_STARTS_OVER;
+    reset_run(uc);
+    if (t) {
+        if (timed) {
+            t->deadline = 0;
+        }
         run_timer_unlock(t);
     }
-    return deadline;
 }
 
-/* After a nested timed run, the outer run gets its deadline back. */
-static void restore_emu_timer(uc_engine *uc, int64_t deadline,
-                              uint64_t timeout)
+/* After it. A stop, a count or a timeout ends the run it is for and none
+ * around that one. */
+static void resume_run(uc_engine *uc, const struct suspended_run *run,
+                       bool timed)
 {
-    uc->timeout = timeout;
-    if (deadline) {
-        arm_emu_timer(uc, deadline);
-    } else {
-        disable_emu_timer(uc);
+    struct uc_run_timer *t = live_run_timer(uc);
+
+    if (t) {
+        run_timer_lock(t);
+    }
+    uc->emu_count = run->count;
+    uc->emu_counter = run->counter;
+    uc->size_recur_mem = run->size_recur_mem;
+    uc->interpreting = run->interpreting;
+    uc->cpu->uc_insn_state = run->insn_state;
+    uc->cpu->uc_helper_changed = run->helper_changed;
+    uc->nested_timed_out = uc->timed_out;
+    if (timed) {
+        uc->timeout = run->timeout;
+        uc->timed_out = run->timed_out;
+    }
+    uc->stop_request = run->stop || uc->timed_out;
+    if (t) {
+        if (timed) {
+            t->deadline = 0;
+        }
+        run_timer_unlock(t);
+    }
+    if (uc->stop_request) {
+        break_translation_loop(uc);
+    }
+    if (timed && run->deadline) {
+        arm_emu_timer(uc, run->deadline);
     }
 }
 
@@ -1400,16 +1474,12 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
     uc->emu_counter++;
     // printf(":: emu counter = %u, at %lx\n", uc->emu_counter, address);
 
-    if (uc->emu_counter > uc->emu_count) {
+    /* A run without a limit gets here when a callback started it: the hook
+     * is that of a run around it. */
+    if (uc->emu_count && uc->emu_counter > uc->emu_count) {
         // printf(":: emu counter = %u, stop emulation\n", uc->emu_counter);
         uc_emu_stop(uc);
     }
-}
-
-static bool x86_block_budget(const uc_engine *uc)
-{
-    return uc->arch == UC_ARCH_X86 &&
-           (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_64);
 }
 
 static void adjust_hook_entries(uc_engine *uc, int index, int delta)
@@ -1422,8 +1492,8 @@ static void adjust_hook_entries(uc_engine *uc, int index, int delta)
         uc->hook_mask &= ~(1u << index);
     }
     uc->active_hook_entries += delta;
-    if (uc->refresh_fast_guard) {
-        uc->refresh_fast_guard(uc);
+    if (uc->publish_run) {
+        uc->publish_run(uc);
     }
 }
 
@@ -1482,7 +1552,6 @@ x86_observed_repeat(uc_engine *uc, uint64_t begin, uint64_t until, uint64_t pc)
         return false;
     }
     uc->skip_sync_pc_on_exit = false;
-    uc->stop_request = false;
     uc->emu_count = 0;
     uc->scalar_entry = false;
     uc->exits[0] = until;
@@ -1497,6 +1566,9 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
                                      size_t count)
 {
     uint32_t begin_pc32 = READ_DWORD(begin);
+    /* No code runs yet that would have to be left for the new PC. In a
+     * callback the timer of a run around this one looks at this. */
+    uc->emulation_done = uc->nested_level == 1;
     switch (uc->arch) {
     default:
         break;
@@ -1595,19 +1667,22 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
         break;
 #endif
     }
+    uc->emulation_done = false;
     uc->skip_sync_pc_on_exit = false;
-    uc->stop_request = false;
+    uc->outer_moved = false;
 
     uc->emu_count = count;
     // remove count hook if counting isn't necessary
-    if (count <= 0 && uc->count_hook != 0) {
+    /* A run in a callback leaves it: a run around this one may count with
+     * it, and the block that one goes on in must not be dropped. */
+    if (count <= 0 && uc->count_hook != 0 && uc->nested_level == 1) {
         uc_hook_del(uc, uc->count_hook);
         uc->count_hook = 0;
 
         // In this case, we have to drop all translated blocks.
         uc->tb_flush(uc);
     }
-    const bool block_budget = x86_block_budget(uc);
+    const bool block_budget = uc->block_budget;
     const bool unobserved = block_budget && uc->nested_level == 1 &&
                             !uc->active_hook_entries && !uc->mapped_mmio_count;
     uc->scalar_entry = (unobserved || cold_x86_trace(uc, begin, until)) &&
@@ -1646,15 +1721,6 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
     return UC_ERR_OK;
 }
 
-static inline void reset_run(uc_engine *uc)
-{
-    uc->emu_counter = 0;
-    uc->invalid_error = UC_ERR_OK;
-    uc->emulation_done = false;
-    uc->size_recur_mem = 0;
-    uc->timed_out = false;
-}
-
 static inline uc_err take_run_error(uc_engine *uc)
 {
     uc_err err = uc->invalid_error;
@@ -1662,22 +1728,68 @@ static inline uc_err take_run_error(uc_engine *uc)
     return err;
 }
 
-/* In a callback, the address it runs for: the PC, which a run sets to
- * that address before each call, unless a run started from the callback
- * has moved it and nothing has run since. */
-static uint64_t callback_pc(uc_engine *uc)
+/* In a callback, where the run around it goes on: at the address the
+ * callback was called for, or at a PC that the callback has written. */
+static struct uc_outer_code outer_code(uc_engine *uc)
 {
-    const uint64_t pc = uc->get_pc(uc);
+    struct uc_outer_code outer;
 
-    if (uc->nested_trace && pc == uc->nested_exit_pc &&
-        !memcmp((char *)uc->cpu->env_ptr + uc->cpu_gpr_offset,
-                uc->nested_gprs, uc->cpu_gpr_size)) {
-        return uc->nested_trace_pc;
+    if (uc->outer_moved && !uc->skip_sync_pc_on_exit) {
+        /* Another run the callback started has moved the PC. */
+        return uc->outer;
     }
-    return pc;
+    outer.pc = uc->get_pc(uc);
+    outer.new_pc = uc->skip_sync_pc_on_exit;
+    uc->keep_block_state(uc, outer.block_state, false);
+    return outer;
 }
 
-/* Only a callback can suspend another run. Keep the outer x86
+/* A callback has taken memory away, or the right to execute it, and the run
+ * may be about to execute an instruction there. The run finds out when the
+ * callback has returned, by fetching the instruction again: only the CPU
+ * knows its address, and until then the callback can give the memory back.
+ * The runs around this one do the same when their callback returns. */
+static void take_code(uc_engine *uc)
+{
+    if (uc->nested_level) {
+        uc->code_taken = true;
+        uc->fetch_request = true;
+        break_translation_loop(uc);
+    }
+}
+
+/* A callback that has started a run returns. The run around it goes on
+ * where it was, unless the callback has written a PC since. */
+void uc_resume_outer(uc_engine *uc)
+{
+    CPUState *cpu = uc->cpu;
+
+    uc->outer_moved = false;
+    if (uc->skip_sync_pc_on_exit) {
+        return;
+    }
+    if (uc->outer_state_written) {
+        uc->keep_block_state(uc, uc->outer.block_state, false);
+    }
+    uc->set_pc(uc, uc->outer.pc);
+    uc->keep_block_state(uc, uc->outer.block_state, true);
+    if (uc->outer.new_pc) {
+        request_pc_change(uc);
+        return;
+    }
+    /* Take the flag back that start_nested raised, and leave it to anyone
+     * who has asked for a stop. */
+    cpu->icount_decr_ptr->u16.high = 0;
+    smp_mb();
+    if (uc->stop_request || cpu->exit_request) {
+        cpu->icount_decr_ptr->u16.high = -1;
+    }
+    if (uc->code_taken) {
+        take_code(uc);
+    }
+}
+
+/* Only a callback can suspend another run. Keep the outer run's
  * instruction budget live across both normal and failed nested starts. */
 static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
                                         uint64_t until, uint64_t timeout,
@@ -1688,32 +1800,37 @@ static QEMU_NOINLINE uc_err start_nested(uc_engine *uc, uint64_t begin,
     }
     /* What a run of guest code changes counts as an API call does. */
     ++uc->api_epoch;
-    size_t saved_count = uc->emu_count;
-    size_t saved_counter = uc->emu_counter;
-    const uint64_t outer_timeout = uc->timeout;
-    const int64_t outer_deadline = timeout ? save_emu_timer(uc) : 0;
-    /* The callback that starts this run goes on after it. */
-    const uint64_t trace_pc = callback_pc(uc);
-    reset_run(uc);
+    struct suspended_run run;
+    suspend_run(uc, &run, timeout != 0);
+    if (!timeout && run.timed_out) {
+        /* The time of a run around this one, which it would run on, is up. */
+        uc->timed_out = true;
+        resume_run(uc, &run, false);
+        return UC_ERR_OK;
+    }
+    /* A run that begins at the instruction of the callback finds what is
+     * pending there. */
+    const struct uc_outer_code outer = outer_code(uc);
+    uc->outer = outer;
+    uc->outer_moved = true;
     ++uc->nested_level;
     uc_err err = start_vm(uc, begin, until, timeout, count);
     --uc->nested_level;
-    uc->nested_trace_pc = trace_pc;
-    uc->nested_exit_pc = uc->get_pc(uc);
-    memcpy(uc->nested_gprs, (char *)uc->cpu->env_ptr + uc->cpu_gpr_offset,
-           uc->cpu_gpr_size);
-    uc->nested_trace = true;
+    uc->outer = outer;
+    uc->outer_moved = true;
+    uc->outer_state_written = false;
+    /* What a callback asked for behind the last instruction, as one that maps
+     * the address the run ended at, is not for the outer run. */
+    uc->skip_sync_pc_on_exit = false;
+    uc->quit_request = false;
+    uc->fetch_request = false;
+    uc->cpu->exit_request = 0;
+    uc->cpu->icount_decr_ptr->u16.high = -1;
     /* The outer run resumes inside a callback with its own exit. */
-    if (uc->refresh_fast_guard) {
-        uc->refresh_fast_guard(uc);
+    if (uc->publish_run) {
+        uc->publish_run(uc);
     }
-    if (timeout && err == UC_ERR_OK) {
-        restore_emu_timer(uc, outer_deadline, outer_timeout);
-    }
-    if (uc->arch == UC_ARCH_X86) {
-        uc->emu_count = saved_count;
-        uc->emu_counter = saved_counter;
-    }
+    resume_run(uc, &run, timeout != 0);
     return err ? err : take_run_error(uc);
 }
 
@@ -1726,17 +1843,23 @@ QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
     if (unlikely(uc->nested_level)) {
         return start_nested(uc, begin, until, timeout, count);
     }
-    reset_run(uc);
     UC_INIT(uc);
+    /* Fields that lie side by side, for one store each. A stop from another
+     * thread is for this run from here on. */
+    reset_run(uc);
+    uc->stop_request = false;
+    uc->quit_request = false;
     uc->nested_level = 1;
-    uc->nested_trace = false;
+    uc->outer_moved = false;
+    uc->outer_state_written = false;
+    uc->code_taken = false;
+    uc->interpreting = false;
     uc_err err = UC_ERR_OK;
 
 #ifdef UNICORN_HAS_X86
     bool resident = false;
-    if (!timeout && x86_block_budget(uc) &&
-        !uc->use_exits && !uc->snapshot_level && !uc->count_hook &&
-        !uc->mapped_mmio_count) {
+    if (!timeout && uc->block_budget &&
+        !(uc->use_exits | uc->snapshot_level | uc->mapped_mmio_count)) {
         uint64_t pc = uc->mode == UC_MODE_32 ? READ_DWORD(begin) : begin;
         if (!uc->active_hook_entries) {
             resident = x86_resident_scalar(uc, pc, until, count);
@@ -1774,11 +1897,18 @@ QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
 UNICORN_EXPORT
 uc_err uc_emu_stop(uc_engine *uc)
 {
-    UC_INIT(uc);
+    /* Any thread can call this, and does not see at once that a run begins
+     * or ends: it raises the flag in any case, behind the request. A run
+     * that puts the flag down looks at the request afterwards. api_epoch is
+     * not for other threads to count. */
     uc->stop_request = true;
-    uc_err err = break_translation_loop(uc);
-    restore_jit_state(uc);
-    return err;
+    smp_wmb();
+    if (uc->init_done) {
+        /* What uc_init_engine wrote before it is read after it. */
+        smp_rmb();
+        cpu_exit(uc->cpu);
+    }
+    return UC_ERR_OK;
 }
 
 // return target index where a memory region at the address exists, or could be
@@ -1983,6 +2113,19 @@ uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
     return res;
 }
 
+/* Drops the blocks that were made while nothing could call back in the middle
+ * of their instructions. DROP says so for more than the calls of helpers. */
+static void drop_unwatched_blocks(uc_engine *uc, bool drop)
+{
+    const struct hook everywhere = {.begin = 1};
+
+    if (drop || uc->unwatched_helpers) {
+        uc->unwatched_flags = false;
+        uc->unwatched_helpers = false;
+        uc->invalidate_trace(uc, &everywhere);
+    }
+}
+
 UNICORN_EXPORT
 uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
                    uc_cb_mmio_read_t read_cb, void *user_data_read,
@@ -2002,6 +2145,9 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
     // (or lack thereof) will determine the permissions used.
     res = mem_map(uc, uc->memory_map_io(uc, address, size, read_cb, write_cb,
                                         user_data_read, user_data_write));
+    if (res == UC_ERR_OK) {
+        drop_unwatched_blocks(uc, false);
+    }
     restore_jit_state(uc);
     return res;
 }
@@ -2149,10 +2295,10 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
 {
     MemoryRegion *mr;
     uint64_t addr = address;
-    uint64_t pc;
     uint64_t count, len;
     bool remove_exec = false;
     bool permissions_changed = false;
+    uc_err err = UC_ERR_OK;
 
     UC_INIT(uc);
 
@@ -2203,8 +2349,8 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
         len = memory_region_len(uc, mr, addr, size - count);
         if (mr->ram) {
             if (!split_region(uc, mr, addr, len, false)) {
-                restore_jit_state(uc);
-                return UC_ERR_NOMEM;
+                err = UC_ERR_NOMEM;
+                break;
             }
 
             mr = uc->memory_mapping(uc, addr);
@@ -2220,8 +2366,8 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
 
         } else {
             if (!split_mmio_region(uc, mr, addr, len, false)) {
-                restore_jit_state(uc);
-                return UC_ERR_NOMEM;
+                err = UC_ERR_NOMEM;
+                break;
             }
 
             mr = uc->memory_mapping(uc, addr);
@@ -2235,14 +2381,8 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
         addr += len;
     }
 
-    // if EXEC permission is removed, then quit TB and continue at the same
-    // place
     if (remove_exec) {
-        pc = uc->get_pc(uc);
-        if (pc - address < size) {
-            uc->quit_request = true;
-            uc_emu_stop(uc);
-        }
+        take_code(uc);
     }
 
     /* TLB entries cache the fast-path read/write/execute permissions.  Flush
@@ -2253,7 +2393,7 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
     }
 
     restore_jit_state(uc);
-    return UC_ERR_OK;
+    return err;
 }
 
 static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
@@ -2296,6 +2436,7 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
     MemoryRegion *mr;
     uint64_t addr;
     uint64_t count, len;
+    uc_err err = UC_ERR_OK;
 
     UC_INIT(uc);
 
@@ -2325,6 +2466,7 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
 
     if (uc->snapshot_level > 0) {
         uc_err res = uc_mem_unmap_snapshot(uc, address, size, NULL);
+        take_code(uc);
         restore_jit_state(uc);
         return res;
     }
@@ -2338,13 +2480,13 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
         len = memory_region_len(uc, mr, addr, size - count);
         if (!mr->ram) {
             if (!split_mmio_region(uc, mr, addr, len, true)) {
-                restore_jit_state(uc);
-                return UC_ERR_NOMEM;
+                err = UC_ERR_NOMEM;
+                break;
             }
         } else {
             if (!split_region(uc, mr, addr, len, true)) {
-                restore_jit_state(uc);
-                return UC_ERR_NOMEM;
+                err = UC_ERR_NOMEM;
+                break;
             }
         }
 
@@ -2357,9 +2499,10 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
         count += len;
         addr += len;
     }
+    take_code(uc);
 
     restore_jit_state(uc);
-    return UC_ERR_OK;
+    return err;
 }
 
 static void refresh_memory_hooks(uc_engine *uc, int type)
@@ -2439,6 +2582,8 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
 
     hook->begin = begin;
     hook->end = end;
+    hook->first = begin > end ? 0 : begin;
+    hook->span = begin > end ? UINT64_MAX : end - begin;
     hook->type = type;
     hook->callback = callback;
     hook->user_data = user_data;
@@ -2477,6 +2622,11 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         }
 
         adjust_hook_entries(uc, UC_HOOK_INSN_IDX, 1);
+        if (uc->arch == UC_ARCH_ARM64) {
+            /* Whether a system instruction has a hook is decided when it is
+             * translated. */
+            uc->invalidate_trace(uc, hook);
+        }
         restore_jit_state(uc);
         return UC_ERR_OK;
     }
@@ -2547,6 +2697,9 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         free(hook);
     } else {
         refresh_memory_hooks(uc, type);
+        if (uc->hook_mask & UC_MEMORY_HOOKS) {
+            drop_unwatched_blocks(uc, uc->unwatched_flags);
+        }
         /* The internal x86 instruction counter has a dedicated TB key. */
         if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT)) &&
             !(uc->hook_insert && uc->arch == UC_ARCH_X86)) {
@@ -2627,10 +2780,7 @@ void helper_uc_traceopcode(struct hook *hook, uint64_t arg1, uint64_t arg2,
 {
     struct uc_struct *uc = handle;
 
-    if (unlikely(uc->stop_request)) {
-        return;
-    }
-
+    /* The instruction is executed also if a stop has been asked for. */
     if (unlikely(hook->to_delete)) {
         return;
     }
@@ -2644,10 +2794,6 @@ void helper_uc_traceopcode(struct hook *hook, uint64_t arg1, uint64_t arg2,
     // TODO: Shall we have a flag to allow users to control whether updating PC?
     JIT_CALLBACK_GUARD(((uc_hook_tcg_op_2)hook->callback)(
         uc, address, arg1, arg2, size, hook->user_data));
-
-    if (unlikely(uc->stop_request)) {
-        return;
-    }
 }
 
 void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
@@ -2656,7 +2802,7 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
                          int64_t address)
 {
     struct uc_struct *uc = handle;
-    uc_dispatch_trace(uc, index, address, size);
+    uc_dispatch_trace(uc, index, address, size, UC_RETADDR());
 }
 
 UNICORN_EXPORT
@@ -2717,7 +2863,9 @@ uc_err uc_query(uc_engine *uc, uc_query_type type, size_t *result)
         break;
 
     case UC_QUERY_TIMEOUT:
-        *result = uc->timed_out;
+        /* a callback asks about the run it started */
+        *result = uc->nested_level && uc->outer_moved ? uc->nested_timed_out
+                                                       : uc->timed_out;
         break;
     }
 
@@ -3077,6 +3225,7 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
             return UC_ERR_NOMEM;
         }
         ret = uc_restore_latest_snapshot(uc);
+        take_code(uc);
         if (ret != UC_ERR_OK) {
             restore_jit_state(uc);
             return ret;
@@ -3088,7 +3237,7 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
     }
 
     if (uc->context_content & UC_CTL_CONTEXT_CPU) {
-        const uint64_t trace_pc = uc->nested_level ? callback_pc(uc) : 0;
+        const uint64_t trace_pc = uc->nested_level ? outer_code(uc).pc : 0;
 
         if (!uc->context_restore) {
             memcpy(uc->cpu->env_ptr, context->data, context->context_size);
@@ -3242,8 +3391,8 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
                 g_tree_remove_all(uc->ctl_exits);
             }
             uc->use_exits = use_exits != 0;
-            if (uc->refresh_fast_guard) {
-                uc->refresh_fast_guard(uc);
+            if (uc->publish_run) {
+                uc->publish_run(uc);
             }
         } else {
             err = UC_ERR_ARG;

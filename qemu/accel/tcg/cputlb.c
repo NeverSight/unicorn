@@ -13,7 +13,10 @@
  *  Modified by NeverD contributors, 2026-12-25: what is inlined into the
  *  helpers of loads and stores is stated. A store beside the code of its
  *  page does not go through the slow path. A C helper reaches plain RAM
- *  directly.
+ *  directly. An access that fails, or in front of which a hook stops the
+ *  run, leaves the instruction to be executed again, on every target.
+ *  Modified by NeverD contributors, 2026-12-26: uc_fetch_again; what a cache
+ *  request keeps in front of a look-up.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -48,6 +51,9 @@
 
 #include <uc_priv.h>
 #include "exec/uc_live_state.h"
+#ifdef TARGET_I386
+#include "scalar.h"
+#endif
 
 #include <glib_compat.h>
 
@@ -1072,6 +1078,244 @@ static void tlb_fill(CPUState *cpu, target_ulong addr, int size,
 #endif
 }
 
+/* The copy is large on some targets, and a guest that cannot refuse needs none.
+ * A run that a hook of the request starts takes its faults itself. */
+static QEMU_NOINLINE void request_keeps_env(CPUArchState *env)
+{
+    struct uc_requested_fill *request = env->uc->requested_fill;
+
+    if (request->level == env->uc->nested_level &&
+        uc_guest_can_refuse_code(env)) {
+        if (!request->env) {
+            request->env = g_malloc(UC_REQUEST_ENV_SIZE);
+        }
+        memcpy(request->env, env, UC_REQUEST_ENV_SIZE);
+    }
+}
+
+/* Comes in front of each fill of the TLB for code. */
+static inline void before_code_fill(CPUArchState *env)
+{
+    if (unlikely(env->uc->requested_fill)) {
+        request_keeps_env(env);
+    }
+}
+
+/* Guest state is restored for the callbacks of an access once. That
+ * also rewrites the live state uc_live_state.h describes, such as ARM's
+ * IT state. An access that continues after its hooks gives the code its
+ * own live state back, and later hooks of the same access see the
+ * instruction's again. */
+typedef struct HookSync {
+    bool done;
+#ifdef UC_HAS_LIVE_STATE
+    UCLiveState code;
+    UCLiveState insn;
+#endif
+} HookSync;
+
+static inline QEMU_ALWAYS_INLINE void
+hook_sync(uc_engine *uc, CPUArchState *env, uintptr_t retaddr, HookSync *sync,
+          bool cached)
+{
+    if (!sync->done && !uc->skip_sync_pc_on_exit && retaddr) {
+#ifdef UC_HAS_LIVE_STATE
+        uc_live_state_save(env, &sync->code);
+#endif
+        if (!cached || !restore_cached_opc(uc->tcg_ctx, env, retaddr)) {
+            cpu_restore_state(uc->cpu, retaddr, false);
+        }
+        sync->done = true;
+#ifdef UC_HAS_LIVE_STATE
+        uc_live_state_save(env, &sync->insn);
+    } else if (sync->done) {
+        uc_live_state_load(env, &sync->insn);
+#endif
+    }
+}
+
+/* A hook gave the run a new PC: leave the block now, as the generated
+ * code's exit check would, before the access or the block writes anything
+ * over the state the hook set. */
+QEMU_NORETURN QEMU_NOINLINE void leave_for_new_pc(uc_engine *uc,
+                                                  uintptr_t retaddr)
+{
+    if (uc->nested_level == 1) {
+        /* Only the outermost run owns the executable buffer. */
+        tb_exec_unlock(uc);
+    }
+    uc->cpu->tcg_exit_req = 0;
+#ifdef TARGET_I386
+    if (uc->emu_count > 1 && !uc->count_hook) {
+        x86_refund_redirect(uc->cpu, retaddr);
+    }
+#endif
+    uc->skip_sync_pc_on_exit = false;
+    cpu_loop_exit(uc->cpu);
+}
+
+/* The code of the block would not see the flags that a callback has written.
+ * The instruction begins again, in a block that starts with them. It has done
+ * nothing yet, and counts once. With a new PC from the callback it does not
+ * begin again, and has been counted. */
+QEMU_NORETURN QEMU_NOINLINE void leave_to_begin_again(uc_engine *uc,
+                                                      uintptr_t retaddr)
+{
+#ifdef TARGET_I386
+    const TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
+    const bool charged = uc->count_hook || (tb_cflags(tb) & CF_UC_COUNT);
+#else
+    const bool charged = true;
+#endif
+
+    if (uc->emu_count && charged && !uc->skip_sync_pc_on_exit) {
+        uc->emu_counter--;
+    }
+    leave_for_new_pc(uc, retaddr);
+}
+
+/* A stop is asked for: whether the run leaves in front of the access, whose
+ * hooks are being called, and leaves the instruction to the run that comes
+ * next. It has done nothing that it would not do again, for any access of it
+ * may fault. Behind the access it may have, and the stop is left to the
+ * check that follows. So it is where the PC alone does not say how to go on.
+ * An access that is made is told to every hook. */
+static QEMU_NOINLINE bool stop_leaves(uc_engine *uc, CPUArchState *env,
+                                      bool may_stop)
+{
+    const unsigned state = uc->cpu->uc_insn_state;
+
+    return may_stop && state != UC_INSN_COMPLETES &&
+           state != UC_INSN_CHANGED &&
+           !(state == UC_INSN_IN_HELPER && uc->cpu->uc_helper_changed) &&
+           !uc_mid_sequence(env);
+}
+
+QEMU_NOINLINE void leave_at_hook(uc_engine *uc, CPUArchState *env,
+                                 bool may_stop, uintptr_t retaddr)
+{
+    if (uc->cpu->uc_insn_state == UC_INSN_COMPLETES) {
+        return;
+    }
+    if (!cpu_loop_exit_requested(uc->cpu)) {
+        if (!uc->stop_request) {
+            return;
+        }
+        /* Another thread has set the request, and not yet raised the flag
+         * that ends the run: leaving without it would come back for the
+         * same access. */
+        break_translation_loop(uc);
+    }
+    if (uc->skip_sync_pc_on_exit) {
+        leave_for_new_pc(uc, retaddr);
+    }
+    /* Not at the look-up of a block, which is a fetch itself. */
+    if (uc_fetch_waits(uc) && (retaddr || uc->interpreting) &&
+        uc->cpu->uc_insn_state != UC_INSN_FETCHED &&
+        stop_leaves(uc, env, may_stop)) {
+        uc_fetch_again(uc, retaddr, UC_FETCH_STATE);
+    }
+    if (uc->stop_request && stop_leaves(uc, env, may_stop)) {
+        if (uc->nested_level == 1) {
+            tb_exec_unlock(uc);
+        }
+        uc->cpu->tcg_exit_req = 0;
+        cpu_loop_exit(uc->cpu);
+    }
+}
+
+/* Call when the access continues after its hooks. It does not when a hook
+ * gives the run a new PC, which is a request to quit the block, or stops
+ * it. Every hooked access comes by here: the requests are read with one
+ * load, and the address of SYNC stays in the caller, which would get a
+ * stack canary otherwise. */
+static inline QEMU_ALWAYS_INLINE void
+hook_resume(uc_engine *uc, CPUArchState *env, const HookSync *sync,
+            bool access_done, uintptr_t retaddr)
+{
+    if (unlikely(uc_requests(uc))) {
+        leave_at_hook(uc, env,
+                      !access_done && (sync->done || uc->interpreting),
+                      retaddr);
+    }
+#ifdef UC_HAS_LIVE_STATE
+    if (sync->done) {
+        uc_live_state_load(env, &sync->code);
+    }
+#endif
+}
+
+/* An access that cannot be made ends the run in front of its instruction. A
+ * load must not write its register, a store must not let the instruction
+ * change what it changes after it, and a C helper must not go on to its next
+ * access. A PC that a callback has written stays. Outside a run, where the
+ * API writes a segment register, the caller looks at the error. */
+static QEMU_NOINLINE void access_fails(uc_engine *uc, uc_err error,
+                                       hwaddr addr, uintptr_t retaddr)
+{
+    uc->invalid_addr = addr;
+    uc->invalid_error = error;
+    if (uc->nested_level > 0 && !uc->cpu->stopped) {
+        cpu_exit(uc->cpu);
+        if (uc->skip_sync_pc_on_exit) {
+            uc->skip_sync_pc_on_exit = false;
+            retaddr = 0;
+        }
+        cpu_loop_exit_restore(uc->cpu, retaddr);
+    }
+}
+
+/* Memory that is not mapped, or that refuses the access: ask the event
+ * hooks, until one of them says that it has dealt with it. The access then
+ * goes on, and the block with it, unless the hook gave the run a new PC. */
+static QEMU_NOINLINE bool event_handled(uc_engine *uc, uc_hook_idx index,
+                                        uc_mem_type type, hwaddr addr,
+                                        int size, int64_t value,
+                                        uintptr_t retaddr, HookSync *sync)
+{
+    CPUArchState *env = uc->cpu->env_ptr;
+    struct list_item *item;
+    UCLazyFlags flags;
+    bool called = false;
+    bool handled = false;
+
+    for (item = uc->hook[index].head; item; item = item->next) {
+        struct hook *hook = item->data;
+
+        if (!HOOK_BOUND_CHECK(hook, addr)) {
+            continue;
+        }
+        hook_sync(uc, env, retaddr, sync, false);
+        if (!called) {
+            uc_lazy_flags_save(env, &flags);
+            called = true;
+        }
+        JIT_CALLBACK_GUARD_VAR(handled, ((uc_cb_eventmem_t)hook->callback)(
+                                            uc, type, addr, size, value,
+                                            hook->user_data));
+        if (handled) {
+            break;
+        }
+    }
+    if (handled) {
+        uc->invalid_error = UC_ERR_OK;
+        if (uc_lazy_flags_resume(env, &flags) && retaddr) {
+            leave_to_begin_again(uc, retaddr);
+        }
+        hook_resume(uc, env, sync, false, retaddr);
+    }
+    return handled;
+}
+
+/* A device is not asked twice: a C helper that has accessed one goes on to
+ * its end before a stop that waits. */
+static inline void device_accessed(CPUState *cpu)
+{
+    if (cpu->uc_insn_state == UC_INSN_IN_HELPER) {
+        cpu->uc_helper_changed = true;
+    }
+}
+
 static uint64_t io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
                          int mmu_idx, target_ulong addr, uintptr_t retaddr,
                          MMUAccessType access_type, MemOp op)
@@ -1083,16 +1327,20 @@ static uint64_t io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
     MemoryRegion *mr;
     uint64_t val;
     MemTxResult r;
+    HookSync sync = {false};
+    UCLazyFlags flags;
 
     section = iotlb_to_section(cpu, iotlbentry->addr, iotlbentry->attrs);
     mr = section->mr;
     mr_offset = (iotlbentry->addr & TARGET_PAGE_MASK) + addr;
     cpu->mem_io_pc = retaddr;
-    if (!cpu->can_do_io) {
-        cpu_io_recompile(cpu, retaddr);
-    }
 
+    hook_sync(uc, env, retaddr, &sync, true);
+    uc_lazy_flags_save(env, &flags);
     r = memory_region_dispatch_read(uc, mr, mr_offset, &val, op, iotlbentry->attrs);
+    device_accessed(cpu);
+    uc_lazy_flags_resume(env, &flags);
+    hook_resume(uc, env, &sync, true, retaddr);
     if (r != MEMTX_OK) {
 #if 0
         hwaddr physaddr = mr_offset +
@@ -1117,16 +1365,20 @@ static void io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
     MemoryRegionSection *section;
     MemoryRegion *mr;
     MemTxResult r;
+    HookSync sync = {false};
+    UCLazyFlags flags;
 
     section = iotlb_to_section(cpu, iotlbentry->addr, iotlbentry->attrs);
     mr = section->mr;
     mr_offset = (iotlbentry->addr & TARGET_PAGE_MASK) + addr;
-    if (!cpu->can_do_io) {
-        cpu_io_recompile(cpu, retaddr);
-    }
     cpu->mem_io_pc = retaddr;
 
+    hook_sync(uc, env, retaddr, &sync, true);
+    uc_lazy_flags_save(env, &flags);
     r = memory_region_dispatch_write(uc, mr, mr_offset, val, op, iotlbentry->attrs);
+    device_accessed(cpu);
+    uc_lazy_flags_resume(env, &flags);
+    hook_resume(uc, env, &sync, true, retaddr);
     if (r != MEMTX_OK) {
 #if 0
         hwaddr physaddr = mr_offset +
@@ -1207,6 +1459,7 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
 
     if (unlikely(!tlb_hit(uc, entry->addr_code, addr))) {
         if (!VICTIM_TLB_HIT(addr_code, addr)) {
+            before_code_fill(env);
             tlb_fill(env_cpu(env), addr, 0, MMU_INST_FETCH, mmu_idx, 0);
             index = tlb_index(env, mmu_idx, addr);
             entry = tlb_entry(env, mmu_idx, addr);
@@ -1309,6 +1562,11 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     }
 }
 
+static bool access_preflight(CPUArchState *env, target_ulong addr,
+                             size_t size, uint64_t val, uintptr_t mmu_idx,
+                             uintptr_t retaddr, MMUAccessType access,
+                             bool prepare_write);
+
 /*
  * Probe for whether the specified guest access is permitted. If it is not
  * permitted then an exception will be taken in the same way as if this
@@ -1373,6 +1631,13 @@ void *probe_access(CPUArchState *env, target_ulong addr, int size,
 
         /* Reject I/O access, or other required slow-path.  */
         if (tlb_addr & (TLB_MMIO | TLB_BSWAP | TLB_FORCE_SLOW)) {
+            /* Unicorn: so are memory that is not mapped and memory that
+             * refuses the access. They fail here, before the helper that
+             * probes has changed anything, as any other fault does. */
+            if (access_type != MMU_INST_FETCH) {
+                access_preflight(env, addr, size, 0, mmu_idx, retaddr,
+                                 access_type, false);
+            }
             return NULL;
         }
 
@@ -1604,82 +1869,14 @@ load_memop(const void *haddr, MemOp op)
     }
 }
 
-/* Guest state is restored for the memory hooks once per access. That
- * also rewrites the live state uc_live_state.h describes, such as ARM's
- * IT state. An access that continues after its hooks gives the code its
- * own live state back, and later hooks of the same access see the
- * instruction's again. */
-typedef struct HookSync {
-    bool done;
-#ifdef UC_HAS_LIVE_STATE
-    UCLiveState code;
-    UCLiveState insn;
-#endif
-} HookSync;
-
-static inline QEMU_ALWAYS_INLINE void
-hook_sync(uc_engine *uc, CPUArchState *env, uintptr_t retaddr, HookSync *sync,
-          bool cached)
-{
-    if (!sync->done && !uc->skip_sync_pc_on_exit && retaddr) {
-#ifdef UC_HAS_LIVE_STATE
-        uc_live_state_save(env, &sync->code);
-#endif
-        if (!cached || !restore_cached_opc(uc->tcg_ctx, env, retaddr)) {
-            cpu_restore_state(uc->cpu, retaddr, false);
-        }
-        sync->done = true;
-#ifdef UC_HAS_LIVE_STATE
-        uc_live_state_save(env, &sync->insn);
-    } else if (sync->done) {
-        uc_live_state_load(env, &sync->insn);
-#endif
-    }
-}
-
-/* A hook gave the run a new PC: leave the block now, as the generated
- * code's exit check would, before the access or the block writes anything
- * over the state the hook set. */
-static QEMU_NORETURN QEMU_NOINLINE void leave_for_new_pc(uc_engine *uc,
-                                                         uintptr_t retaddr)
-{
-    if (uc->nested_level == 1) {
-        /* Only the outermost run owns the executable buffer. */
-        tb_exec_unlock(uc);
-    }
-    uc->cpu->tcg_exit_req = 0;
-#ifdef TARGET_I386
-    if (uc->emu_count > 1 && !uc->count_hook) {
-        x86_refund_redirect(uc->cpu, retaddr);
-    }
-#endif
-    uc->skip_sync_pc_on_exit = false;
-    cpu_loop_exit(uc->cpu);
-}
-
-/* Call when the access continues after its hooks. It does not when a hook
- * gives the run a new PC. */
-static inline QEMU_ALWAYS_INLINE void
-hook_resume(uc_engine *uc, CPUArchState *env, const HookSync *sync,
-            uintptr_t retaddr)
-{
-    if (unlikely(uc->skip_sync_pc_on_exit) &&
-        cpu_loop_exit_requested(uc->cpu)) {
-        leave_for_new_pc(uc, retaddr);
-    }
-#ifdef UC_HAS_LIVE_STATE
-    if (sync->done && !uc->stop_request) {
-        uc_live_state_load(env, &sync->code);
-    }
-#endif
-}
-
 /* Synchronize guest state once per access, even when both before and
  * after observers are installed. Hook removal is deferred during a run. */
 static inline QEMU_ALWAYS_INLINE bool
 notify_memory(uc_engine *uc, uc_hook_idx index, uc_mem_type type, hwaddr addr,
               int size, int64_t value, uintptr_t retaddr, HookSync *sync)
 {
+    const bool done = index == UC_HOOK_MEM_READ_AFTER_IDX ||
+                      index == UC_HOOK_MEM_WRITE_AFTER_IDX;
     struct list_item *item;
     bool called = false;
 
@@ -1690,14 +1887,18 @@ notify_memory(uc_engine *uc, uc_hook_idx index, uc_mem_type type, hwaddr addr,
         }
         hook_sync(uc, uc->cpu->env_ptr, retaddr, sync, true);
         called = true;
-        JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(
-            uc, type, addr, size, value, hook->user_data));
-        if (uc->stop_request) {
+        /* The run leaves in front of an access that is not made: no hook
+         * is told of it from here on. */
+        if (unlikely(uc->stop_request) &&
+            stop_leaves(uc, uc->cpu->env_ptr,
+                        !done && (sync->done || uc->interpreting))) {
             break;
         }
+        JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(
+            uc, type, addr, size, value, hook->user_data));
     }
     if (called) {
-        hook_resume(uc, uc->cpu->env_ptr, sync, retaddr);
+        hook_resume(uc, uc->cpu->env_ptr, sync, done, retaddr);
     }
     return called;
 }
@@ -1803,9 +2004,7 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     uint64_t res;
     size_t size = memop_size(op);
     int error_code;
-    struct hook *hook;
     bool handled;
-    HOOK_FOREACH_VAR_DECLARE;
     struct uc_struct *uc = env->uc;
     MemoryRegion *mr;
     HookSync sync = state.sync;
@@ -1827,6 +2026,9 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     if (!tlb_hit(env->uc, tlb_addr, addr)) {
         if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
                             addr & TARGET_PAGE_MASK)) {
+            if (code_read) {
+                before_code_fill(env);
+            }
             tlb_fill(env_cpu(env), addr, size,
                      access_type, mmu_idx, retaddr);
             index = tlb_index(env, mmu_idx, addr);
@@ -1848,51 +2050,28 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
             if (code_read) {
                 // code fetching  
                 error_code = UC_ERR_FETCH_UNMAPPED;
-                HOOK_FOREACH(uc, hook, UC_HOOK_MEM_FETCH_UNMAPPED) {
-                    if (hook->to_delete)
-                        continue;
-                    if (!HOOK_BOUND_CHECK(hook, paddr))
-                        continue;
-                    hook_sync(uc, env, retaddr, &sync, false);
-                    JIT_CALLBACK_GUARD_VAR(handled,
-                                           ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_FETCH_UNMAPPED, paddr, size, 0, hook->user_data));
-                    if (handled)
-                        break;
-
-                    // the last callback may already asked to stop emulation
-                    if (uc->stop_request)
-                        break;
-                }
+                handled = event_handled(uc, UC_HOOK_MEM_FETCH_UNMAPPED_IDX,
+                                        UC_MEM_FETCH_UNMAPPED, paddr, size, 0,
+                                        retaddr, &sync);
             } else {
                 // data reading
                 error_code = UC_ERR_READ_UNMAPPED;
-                HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ_UNMAPPED) {
-                    if (hook->to_delete)
-                        continue;
-                    if (!HOOK_BOUND_CHECK(hook, paddr))
-                        continue;
-                    hook_sync(uc, env, retaddr, &sync, false);
-                    JIT_CALLBACK_GUARD_VAR(handled, 
-                                           ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_READ_UNMAPPED, paddr, size, 0, hook->user_data));
-                    if (handled)
-                        break;
-
-                    // the last callback may already asked to stop emulation
-                    if (uc->stop_request)
-                        break;
-                }
+                handled = event_handled(uc, UC_HOOK_MEM_READ_UNMAPPED_IDX,
+                                        UC_MEM_READ_UNMAPPED, paddr, size, 0,
+                                        retaddr, &sync);
             }
         } else {
             error_code = uc->invalid_error;
         }
 
         if (handled) {
-            uc->invalid_error = UC_ERR_OK;
-            hook_resume(uc, env, &sync, retaddr);
             /* If the TLB entry is for a different page, reload and try again.  */
             if (!tlb_hit(env->uc, tlb_addr, addr)) {
                 if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
                                     addr & TARGET_PAGE_MASK)) {
+                    if (code_read) {
+                        before_code_fill(env);
+                    }
                     tlb_fill(env_cpu(env), addr, size,
                              access_type, mmu_idx, retaddr);
                     index = tlb_index(env, mmu_idx, addr);
@@ -1904,26 +2083,11 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
             paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
             mr = uc->memory_mapping(uc, paddr);
             if (mr == NULL) {
-                uc->invalid_error = UC_ERR_MAP;
-                if (uc->nested_level > 0 && !uc->cpu->stopped) {
-                    cpu_exit(uc->cpu);
-                    // XXX(@lazymio): We have to exit early so that the target register won't be overwritten
-                    //                because qemu might generate tcg code like:
-                    //                       qemu_ld_i64 x0,x1,leq,8  sync: 0  dead: 0 1
-                    //                where we don't have a change to recover x0 value
-                    cpu_loop_exit_restore(uc->cpu, retaddr);
-                }
+                access_fails(uc, UC_ERR_MAP, paddr, retaddr);
                 return 0;
             }
         } else {
-            uc->invalid_addr = paddr;
-            uc->invalid_error = error_code;
-            // printf("***** Invalid fetch (unmapped memory) at " TARGET_FMT_lx "\n", addr);
-            if (uc->nested_level > 0 && !uc->cpu->stopped) {
-                cpu_exit(uc->cpu);
-                // See comments above
-                cpu_loop_exit_restore(uc->cpu, retaddr);
-            }
+            access_fails(uc, error_code, paddr, retaddr);
             return 0;
         }
     }
@@ -1954,40 +2118,15 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
         // callback on non-readable memory
         if (!prot_handled && mr != NULL &&
             !(mr->perms & UC_PROT_READ)) {  //non-readable
-            handled = false;
-            HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ_PROT) {
-                if (hook->to_delete)
-                    continue;
-                if (!HOOK_BOUND_CHECK(hook, paddr))
-                    continue;
-                hook_sync(uc, env, retaddr, &sync, false);
-                JIT_CALLBACK_GUARD_VAR(handled, 
-                                       ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_READ_PROT, paddr, size, 0, hook->user_data));
-                if (handled)
-                    break;
-
-                // the last callback may already asked to stop emulation
-                if (uc->stop_request)
-                    break;
-            }
-
-            if (handled) {
-                uc->invalid_error = UC_ERR_OK;
+            if (event_handled(uc, UC_HOOK_MEM_READ_PROT_IDX, UC_MEM_READ_PROT,
+                              paddr, size, 0, retaddr, &sync)) {
                 prot_handled = true;
-                hook_resume(uc, env, &sync, retaddr);
                 if (!live_tag_hit(env, mmu_idx, addr, code_read, &index,
                                   &entry, &tlb_addr)) {
                     goto retry_read;
                 }
             } else {
-                uc->invalid_addr = paddr;
-                uc->invalid_error = UC_ERR_READ_PROT;
-                // printf("***** Invalid memory read (non-readable) at " TARGET_FMT_lx "\n", addr);
-                if (uc->nested_level > 0 && !uc->cpu->stopped) {
-                    cpu_exit(uc->cpu);
-                    // See comments above
-                    cpu_loop_exit_restore(uc->cpu, retaddr);
-                }
+                access_fails(uc, UC_ERR_READ_PROT, paddr, retaddr);
                 return 0;
             }
         }
@@ -1996,40 +2135,15 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
         // Unicorn: callback on fetch from NX
         if (!prot_handled && mr != NULL &&
             !(mr->perms & UC_PROT_EXEC)) {  // non-executable
-            handled = false;
-            HOOK_FOREACH(uc, hook, UC_HOOK_MEM_FETCH_PROT) {
-                if (hook->to_delete)
-                    continue;
-                if (!HOOK_BOUND_CHECK(hook, paddr))
-                    continue;
-                hook_sync(uc, env, retaddr, &sync, false);
-                JIT_CALLBACK_GUARD_VAR(handled,
-                                       ((uc_cb_eventmem_t)hook->callback)(uc, UC_MEM_FETCH_PROT, paddr, size, 0, hook->user_data));
-                if (handled)
-                    break;
-
-                // the last callback may already asked to stop emulation
-                if (uc->stop_request)
-                    break;
-            }
-
-            if (handled) {
-                uc->invalid_error = UC_ERR_OK;
+            if (event_handled(uc, UC_HOOK_MEM_FETCH_PROT_IDX, UC_MEM_FETCH_PROT,
+                              paddr, size, 0, retaddr, &sync)) {
                 prot_handled = true;
-                hook_resume(uc, env, &sync, retaddr);
                 if (!live_tag_hit(env, mmu_idx, addr, code_read, &index,
                                   &entry, &tlb_addr)) {
                     goto retry_read;
                 }
             } else {
-                uc->invalid_addr = paddr;
-                uc->invalid_error = UC_ERR_FETCH_PROT;
-                // printf("***** Invalid fetch (non-executable) at " TARGET_FMT_lx "\n", addr);
-                if (uc->nested_level > 0 && !uc->cpu->stopped) {
-                    cpu_exit(uc->cpu);
-                    // See comments above
-                    cpu_loop_exit_restore(uc->cpu, retaddr);
-                }
+                access_fails(uc, UC_ERR_FETCH_PROT, paddr, retaddr);
                 return 0;
             }
         }
@@ -2563,11 +2677,6 @@ store_memop(void *haddr, uint64_t val, MemOp op)
     }
 }
 
-/* HOOK_FOREACH for a hook type chosen at run time. */
-#define HOOK_FOREACH_AT(uc, hh, index)                                         \
-    for (cur = (uc)->hook[index].head;                                         \
-         cur != NULL && ((hh) = (struct hook *)cur->data); cur = cur->next)
-
 /*
  * Validate a page before an unaligned store starts modifying memory, or
  * before an instruction that must read all of an area or none of it does.
@@ -2583,7 +2692,6 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
                           CPUTLBEntry **entry_out, target_ulong *tlb_addr_out)
 {
     struct uc_struct *uc = env->uc;
-    HOOK_FOREACH_VAR_DECLARE;
     const bool is_store = access == MMU_DATA_STORE;
     const size_t tlb_off = is_store ? offsetof(CPUTLBEntry, addr_write)
                                     : offsetof(CPUTLBEntry, addr_read);
@@ -2603,8 +2711,6 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
     target_ulong tlb_addr = tlb_read_ofs(entry, tlb_off);
     hwaddr paddr;
     MemoryRegion *mr;
-    struct hook *hook;
-    bool handled;
 
     if (!tlb_hit(env->uc, tlb_addr, addr)) {
         if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
@@ -2620,31 +2726,12 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
     mr = uc->memory_mapping(uc, paddr);
     if (mr == NULL) {
-        handled = false;
-        HOOK_FOREACH_AT(uc, hook, unmapped_hook)
-        {
-            if (hook->to_delete || !HOOK_BOUND_CHECK(hook, paddr)) {
-                continue;
-            }
-            hook_sync(uc, env, retaddr, sync, false);
-            JIT_CALLBACK_GUARD_VAR(handled,
-                                   ((uc_cb_eventmem_t)hook->callback)(
-                                       uc, unmapped_type, paddr, size, val,
-                                       hook->user_data));
-            if (handled || uc->stop_request) {
-                break;
-            }
-        }
-
-        if (!handled) {
-            uc->invalid_addr = paddr;
-            uc->invalid_error = unmapped_error;
-            cpu_exit(uc->cpu);
+        if (!event_handled(uc, unmapped_hook, unmapped_type, paddr, size, val,
+                           retaddr, sync)) {
+            access_fails(uc, unmapped_error, paddr, retaddr);
             return false;
         }
 
-        uc->invalid_error = UC_ERR_OK;
-        hook_resume(uc, env, sync, retaddr);
         index = tlb_index(env, mmu_idx, addr);
         entry = tlb_entry(env, mmu_idx, addr);
         tlb_addr = tlb_read_ofs(entry, tlb_off);
@@ -2661,33 +2748,15 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
         paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
         mr = uc->memory_mapping(uc, paddr);
         if (mr == NULL) {
-            uc->invalid_addr = paddr;
-            uc->invalid_error = UC_ERR_MAP;
-            cpu_exit(uc->cpu);
+            access_fails(uc, UC_ERR_MAP, paddr, retaddr);
             return false;
         }
     }
 
     if (!(mr->perms & perm)) {
-        handled = false;
-        HOOK_FOREACH_AT(uc, hook, prot_hook)
-        {
-            if (hook->to_delete || !HOOK_BOUND_CHECK(hook, paddr)) {
-                continue;
-            }
-            hook_sync(uc, env, retaddr, sync, false);
-            JIT_CALLBACK_GUARD_VAR(handled, ((uc_cb_eventmem_t)hook->callback)(
-                                                uc, prot_type, paddr, size,
-                                                val, hook->user_data));
-            if (handled || uc->stop_request) {
-                break;
-            }
-        }
-
-        if (!handled) {
-            uc->invalid_addr = paddr;
-            uc->invalid_error = prot_error;
-            cpu_exit(uc->cpu);
+        if (!event_handled(uc, prot_hook, prot_type, paddr, size, val,
+                           retaddr, sync)) {
+            access_fails(uc, prot_error, paddr, retaddr);
             return false;
         }
 
@@ -2707,22 +2776,16 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
         paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
         mr = uc->memory_mapping(uc, paddr);
         if (mr == NULL || !(mr->perms & perm)) {
-            uc->invalid_addr = paddr;
-            uc->invalid_error = prot_error;
-            cpu_exit(uc->cpu);
+            access_fails(uc, prot_error, paddr, retaddr);
             return false;
         }
-        uc->invalid_error = UC_ERR_OK;
-        hook_resume(uc, env, sync, retaddr);
     }
 
     if (prepare_write && uc->snapshot_level && mr->ram &&
         mr->priority < uc->snapshot_level) {
         mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
         if (!mr) {
-            uc->invalid_addr = paddr;
-            uc->invalid_error = UC_ERR_NOMEM;
-            cpu_exit(uc->cpu);
+            access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);
             return false;
         }
         tlb_fill(env_cpu(env), addr, size, access, mmu_idx, retaddr);
@@ -2737,16 +2800,19 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
     return true;
 }
 
-#ifdef TARGET_X86_64
 /* Share physical permissions and repair callbacks between actual stores and
  * permission probes. A probe must not dirty RAM, perform device I/O or report
  * an access to the memory hooks. */
-static bool x86_access_preflight(CPUArchState *env, target_ulong addr,
-                                 size_t size, uint64_t val, uintptr_t retaddr,
-                                 MMUAccessType access, bool prepare_write)
+static QEMU_NOINLINE bool access_preflight(CPUArchState *env,
+                                           target_ulong addr, size_t size,
+                                           uint64_t val, uintptr_t mmu_idx,
+                                           uintptr_t retaddr,
+                                           MMUAccessType access,
+                                           bool prepare_write)
 {
+#ifdef TARGET_ARM
     struct uc_struct *uc = env->uc;
-    const uintptr_t mmu_idx = cpu_mmu_index(env, false);
+#endif
     HookSync sync = {0};
     size_t consumed = 0;
 
@@ -2766,9 +2832,6 @@ static bool x86_access_preflight(CPUArchState *env, target_ulong addr,
         if (!validate_page(env, part_addr, part_size, part_val, mmu_idx,
                            retaddr, &sync, access, prepare_write, &index,
                            &entry, &tlb_addr)) {
-            if (!sync.done && !uc->skip_sync_pc_on_exit && retaddr) {
-                cpu_restore_state(uc->cpu, retaddr, false);
-            }
             return false;
         }
         if (prepare_write && unlikely(tlb_addr & TLB_WATCHPOINT)) {
@@ -2781,28 +2844,27 @@ static bool x86_access_preflight(CPUArchState *env, target_ulong addr,
     return true;
 }
 
+#ifdef TARGET_X86_64
 /* Validate a complete x86 vector-store element before any lane is committed. */
 bool x86_evex_store_preflight(CPUArchState *env, target_ulong addr, size_t size,
                               uint64_t val, uintptr_t retaddr)
 {
-    return x86_access_preflight(env, addr, size, val, retaddr, MMU_DATA_STORE,
-                                true);
+    return access_preflight(env, addr, size, val, cpu_mmu_index(env, false),
+                            retaddr, MMU_DATA_STORE, true);
 }
 
 bool x86_probe_write(CPUArchState *env, target_ulong addr, size_t size,
                      uintptr_t retaddr)
 {
-    return x86_access_preflight(env, addr, size, 0, retaddr, MMU_DATA_STORE,
-                                false) &&
-           !env->uc->stop_request;
+    return access_preflight(env, addr, size, 0, cpu_mmu_index(env, false),
+                            retaddr, MMU_DATA_STORE, false);
 }
 
 bool x86_probe_read(CPUArchState *env, target_ulong addr, size_t size,
                     uintptr_t retaddr)
 {
-    return x86_access_preflight(env, addr, size, 0, retaddr, MMU_DATA_LOAD,
-                                false) &&
-           !env->uc->stop_request;
+    return access_preflight(env, addr, size, 0, cpu_mmu_index(env, false),
+                            retaddr, MMU_DATA_LOAD, false);
 }
 #endif
 
@@ -2852,7 +2914,6 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
                   MemoryNotification state)
 {
     struct uc_struct *uc = env->uc;
-    HOOK_FOREACH_VAR_DECLARE;
     uintptr_t mmu_idx = get_mmuidx(oi);
     uintptr_t index = tlb_index(env, mmu_idx, addr);
     CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
@@ -2862,8 +2923,6 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
     unsigned a_bits = get_alignment_bits(get_memop(oi));
     void *haddr;
     size_t size = memop_size(op);
-    struct hook *hook;
-    bool handled;
     MemoryRegion *mr;
     HookSync sync = state.sync;
     bool write_hook_called = state.called;
@@ -2922,37 +2981,12 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
 
     // Unicorn: callback on invalid memory
     if (mr == NULL) {
-        handled = false;
-        HOOK_FOREACH(uc, hook, UC_HOOK_MEM_WRITE_UNMAPPED)
-        {
-            if (hook->to_delete)
-                continue;
-            if (!HOOK_BOUND_CHECK(hook, paddr))
-                continue;
-            hook_sync(uc, env, retaddr, &sync, false);
-            JIT_CALLBACK_GUARD_VAR(handled,
-                                   ((uc_cb_eventmem_t)hook->callback)(
-                                       uc, UC_MEM_WRITE_UNMAPPED, paddr, size,
-                                       val, hook->user_data));
-            if (handled)
-                break;
-
-            // the last callback may already asked to stop emulation
-            if (uc->stop_request)
-                break;
-        }
-
-        if (!handled) {
-            // save error & quit
-            uc->invalid_addr = paddr;
-            uc->invalid_error = UC_ERR_WRITE_UNMAPPED;
-            // printf("***** Invalid memory write at " TARGET_FMT_lx "\n",
-            // addr);
-            cpu_exit(uc->cpu);
+        if (!event_handled(uc, UC_HOOK_MEM_WRITE_UNMAPPED_IDX,
+                           UC_MEM_WRITE_UNMAPPED, paddr, size, val, retaddr,
+                           &sync)) {
+            access_fails(uc, UC_ERR_WRITE_UNMAPPED, paddr, retaddr);
             return;
         } else {
-            uc->invalid_error = UC_ERR_OK;
-            hook_resume(uc, env, &sync, retaddr);
             /* If the TLB entry is for a different page, reload and try again.
              */
             if (!tlb_hit(env->uc, tlb_addr, addr)) {
@@ -2968,8 +3002,7 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
             paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
             mr = uc->memory_mapping(uc, paddr);
             if (mr == NULL) {
-                uc->invalid_error = UC_ERR_MAP;
-                cpu_exit(uc->cpu);
+                access_fails(uc, UC_ERR_MAP, paddr, retaddr);
                 return;
             }
         }
@@ -2978,26 +3011,8 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
     // Unicorn: callback on non-writable memory
     if (mr != NULL && !(mr->perms & UC_PROT_WRITE)) { // non-writable
         // printf("not writable memory???\n");
-        handled = false;
-        HOOK_FOREACH(uc, hook, UC_HOOK_MEM_WRITE_PROT)
-        {
-            if (hook->to_delete)
-                continue;
-            if (!HOOK_BOUND_CHECK(hook, paddr))
-                continue;
-            hook_sync(uc, env, retaddr, &sync, false);
-            JIT_CALLBACK_GUARD_VAR(handled, ((uc_cb_eventmem_t)hook->callback)(
-                                                uc, UC_MEM_WRITE_PROT, paddr,
-                                                size, val, hook->user_data));
-            if (handled)
-                break;
-
-            // the last callback may already asked to stop emulation
-            if (uc->stop_request)
-                break;
-        }
-
-        if (handled) {
+        if (event_handled(uc, UC_HOOK_MEM_WRITE_PROT_IDX, UC_MEM_WRITE_PROT,
+                          paddr, size, val, retaddr, &sync)) {
             /* The handler is successful only after it repairs the mapping and
              * permissions.  It may also have flushed or replaced this entry. */
             index = tlb_index(env, mmu_idx, addr);
@@ -3016,19 +3031,11 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
             paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
             mr = uc->memory_mapping(uc, paddr);
             if (mr == NULL || !(mr->perms & UC_PROT_WRITE)) {
-                uc->invalid_addr = paddr;
-                uc->invalid_error = UC_ERR_WRITE_PROT;
-                cpu_exit(uc->cpu);
+                access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr);
                 return;
             }
-            uc->invalid_error = UC_ERR_OK;
-            hook_resume(uc, env, &sync, retaddr);
         } else {
-            uc->invalid_addr = paddr;
-            uc->invalid_error = UC_ERR_WRITE_PROT;
-            // printf("***** Invalid memory write (ro) at " TARGET_FMT_lx "\n",
-            // addr);
-            cpu_exit(uc->cpu);
+            access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr);
             return;
         }
     }
@@ -3036,9 +3043,7 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
     if (uc->snapshot_level && mr->ram && mr->priority < uc->snapshot_level) {
         mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
         if (!mr) {
-            uc->invalid_addr = paddr;
-            uc->invalid_error = UC_ERR_NOMEM;
-            cpu_exit(uc->cpu);
+            access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);
             return;
         }
         /* refill tlb after CoW */
@@ -3283,18 +3288,11 @@ cpu_store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
     host = plain_ram(env, addr, oi, memop_size(op), true);
     if (likely(host)) {
         store_memop(host, val, op);
+        uc_helper_changes(env);
         return;
     }
     store_helper(env, addr, val, oi, retaddr, op);
-#ifdef TARGET_I386
-    /* A failed load leaves the helper at once, but a failed store returns
-     * to the translated code's stop check, which a C helper does not have:
-     * it would go on with its other stores and the instruction would end
-     * as if it had completed. Leave now, as that check does. */
-    if (unlikely(env->uc->invalid_error != UC_ERR_OK)) {
-        x86_helper_store_failed(env, retaddr);
-    }
-#endif
+    uc_helper_changes(env);
 }
 
 void cpu_stb_mmuidx_ra(CPUArchState *env, target_ulong addr, uint32_t val,
@@ -3476,4 +3474,119 @@ uint64_t cpu_ldq_code(CPUArchState *env, abi_ptr addr)
 {
     TCGMemOpIdx oi = make_memop_idx(MO_TEQ, cpu_mmu_index(env, true));
     return full_ldq_code(env, addr, oi, 0);
+}
+
+/* As a translator does with the part of an instruction in one page. */
+static void fetch_insn_part(CPUArchState *env, target_ulong addr)
+{
+    const int mmu_idx = cpu_mmu_index(env, true);
+#ifdef TARGET_I386
+    full_ldub_code(env, addr, make_memop_idx(MO_UB, mmu_idx), 0);
+#else
+#if defined(TARGET_M68K) || defined(TARGET_RISCV) || defined(TARGET_S390X) ||  \
+    defined(TARGET_TRICORE)
+    const bool halfwords = true;
+#elif defined(TARGET_ARM)
+    const bool halfwords = !is_a64(env) && env->thumb;
+#elif defined(TARGET_MIPS)
+    const bool halfwords = (env->hflags & MIPS_HFLAG_M16) ||
+                           (env->insn_flags & ISA_NANOMIPS32);
+#else
+    const bool halfwords = false;
+#endif
+    if (halfwords) {
+        full_lduw_code(env, addr, make_memop_idx(MO_TEUW, mmu_idx), 0);
+    } else {
+        full_ldl_code(env, addr, make_memop_idx(MO_TEUL, mmu_idx), 0);
+    }
+#endif
+}
+
+/* The request is dealt with, and so is the flag that was raised with it.
+ * Another thread sets its request before it raises the flag. */
+static void end_fetch_request(uc_engine *uc)
+{
+    CPUState *cpu = uc->cpu;
+
+    uc->fetch_request = false;
+    cpu->exit_request = 0;
+    cpu->tcg_exit_req = 0;
+    cpu->icount_decr_ptr->u16.high = cpu->interrupt_request ? -1 : 0;
+    smp_mb();
+    if (uc->stop_request) {
+        break_translation_loop(uc);
+    }
+}
+
+#ifdef TARGET_I386
+/* For a step of the interpreter that nothing else can leave. */
+static QEMU_NOINLINE bool fetch_again_caught(uc_engine *uc)
+{
+    if (!sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0)) {
+        return uc_fetch_again(uc, UC_NO_RETADDR, UC_FETCH_STATE);
+    }
+    break_translation_loop(uc);
+    return false;
+}
+#endif
+
+/* A callback has taken memory away, and the instruction that is about to be
+ * executed may have been there. If it was, the fetch asks the hooks, and ends
+ * the run in front of the instruction if none of them allows it. Otherwise
+ * the block goes on: its hooks are told of an instruction once.
+ *
+ * What the callbacks of this fetch take away is for the next instruction. A
+ * hook that lets one page at a time be executed would not get past one that
+ * crosses into the next page. */
+bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
+                    enum uc_fetched what)
+{
+    CPUState *cpu = uc->cpu;
+    CPUArchState *env = cpu->env_ptr;
+    const uint8_t state = cpu->uc_insn_state;
+    const TranslationBlock *tb;
+    HookSync sync = {false};
+    target_ulong pc, cs_base;
+    uint32_t flags;
+    bool crosses;
+#ifdef TARGET_I386
+    const size_t counter = uc->emu_counter;
+
+    if (retaddr == UC_NO_CATCH) {
+        return fetch_again_caught(uc);
+    }
+#endif
+    end_fetch_request(uc);
+    if (what != UC_FETCH_STATE) {
+        hook_sync(uc, env, retaddr, &sync, false);
+    }
+    cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
+    /* An instruction that reaches into the next page begins its block. */
+    tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
+    crosses = tb && pc == tb->pc &&
+              ((pc + tb_code_span(tb) - 1) ^ pc) & TARGET_PAGE_MASK;
+#ifdef TARGET_I386
+    if (what != UC_FETCH_BLOCK && uc->emu_count > 1 && !uc->count_hook) {
+        /* The charge for the rest of the block, if a hook leaves it. */
+        x86_refund_redirect(cpu, retaddr);
+    }
+#endif
+    cpu->uc_insn_state = UC_INSN_FETCHED;
+    fetch_insn_part(env, pc);
+#ifdef TARGET_I386
+    crosses = tb ? crosses : x86_scalar_crosses_page(cpu, pc);
+#endif
+    if (crosses) {
+        fetch_insn_part(env, (pc & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE);
+    }
+    cpu->uc_insn_state = state;
+#ifdef TARGET_I386
+    uc->emu_counter = counter;
+#endif
+#ifdef UC_HAS_LIVE_STATE
+    if (sync.done) {
+        uc_live_state_load(env, &sync.code);
+    }
+#endif
+    return true;
 }

@@ -20,7 +20,9 @@
 /* Modified by NeverD contributors, 2026-12-23: SPARC64 ASIs this processor
    does not define trap instead of reading 0 or dropping the store, and
    no-fault loads with the D-MMU disabled read memory without translation;
-   a load through a twin ASI that reaches the helper traps. */
+   a load through a twin ASI that reaches the helper traps.
+   Modified by NeverD contributors, 2026-12-26: ASI_P is none of SPARC V8,
+   and block copies and fills have one form each. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -813,7 +815,6 @@ uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
 
     case ASI_USERDATA: /* User data access */
     case ASI_KERNELDATA: /* Supervisor data access */
-    case ASI_P: /* Implicit primary context data access (v9 only?) */
     case ASI_M_BYPASS:    /* MMU passthrough */
     case ASI_LEON_BYPASS: /* LEON MMU passthrough */
         /* These are always handled inline.  */
@@ -1182,17 +1183,16 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
         break;
     case ASI_USERTXT: /* User code access, XXX */
     case ASI_KERNELTXT: /* Supervisor code access, XXX */
+    case ASI_M_BCOPY: /* Block copy, inline with sta, sth and stb only */
+    case ASI_M_BFILL: /* Block fill, inline with stda only */
     default:
         sparc_raise_mmu_fault(cs, addr, true, false, asi, size, GETPC());
         break;
 
     case ASI_USERDATA: /* User data access */
     case ASI_KERNELDATA: /* Supervisor data access */
-    case ASI_P:
     case ASI_M_BYPASS:    /* MMU passthrough */
     case ASI_LEON_BYPASS: /* LEON MMU passthrough */
-    case ASI_M_BCOPY: /* Block copy, sta access */
-    case ASI_M_BFILL: /* Block fill, stda access */
         /* These are always handled inline.  */
         g_assert_not_reached();
     }

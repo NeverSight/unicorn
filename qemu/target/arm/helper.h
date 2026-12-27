@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
+ * are marked with TCG_CALL_MEMORY; uc_hooked_insn and uc_end_run. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 
@@ -68,14 +70,14 @@ DEF_HELPER_3(v7m_msr, void, env, i32, i32)
 DEF_HELPER_2(v7m_mrs, i32, env, i32)
 
 DEF_HELPER_2(v7m_bxns, void, env, i32)
-DEF_HELPER_2(v7m_blxns, void, env, i32)
+DEF_HELPER_FLAGS_2(v7m_blxns, TCG_CALL_MEMORY, void, env, i32)
 
 DEF_HELPER_3(v7m_tt, i32, env, i32, i32)
 
 DEF_HELPER_1(v7m_preserve_fp_state, void, env)
 
-DEF_HELPER_2(v7m_vlstm, void, env, i32)
-DEF_HELPER_2(v7m_vlldm, void, env, i32)
+DEF_HELPER_FLAGS_2(v7m_vlstm, TCG_CALL_MEMORY, void, env, i32)
+DEF_HELPER_FLAGS_2(v7m_vlldm, TCG_CALL_MEMORY, void, env, i32)
 
 DEF_HELPER_2(v8m_stackcheck, void, env, i32)
 
@@ -84,7 +86,9 @@ DEF_HELPER_3(set_cp_reg, void, env, ptr, i32)
 DEF_HELPER_2(get_cp_reg, i32, env, ptr)
 DEF_HELPER_3(set_cp_reg64, void, env, ptr, i64)
 DEF_HELPER_2(get_cp_reg64, i64, env, ptr)
-DEF_HELPER_3(uc_hooksys64, i32, env, i32, ptr)
+DEF_HELPER_3(uc_hooksys64, i32, env, i32, i32)
+DEF_HELPER_2(uc_hooked_insn, void, env, i64)
+DEF_HELPER_1(uc_end_run, noreturn, env)
 
 DEF_HELPER_2(get_r13_banked, i32, env, i32)
 DEF_HELPER_3(set_r13_banked, void, env, i32, i32)

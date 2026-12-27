@@ -7,7 +7,11 @@
 /* Modified by NeverD contributors, 2026-12-24: the general registers and the run a callback started;
    the exit lookup out of line; the blocks kept for the exits uc_ctl sets; the last page with code
    that was written. */
-/* Modified by NeverD contributors, 2026-12-25: the epochs of uc_ctl_flush_tb; the count of RAM blocks that share host storage. */
+/* Modified by NeverD contributors, 2026-12-25: the epochs of uc_ctl_flush_tb;
+   the count of RAM blocks that share host storage; the state of the code
+   around a callback that starts a run.
+   Modified by NeverD contributors, 2026-12-26: whether a counted run has
+   executed its last instruction; the range of a hook in one comparison. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -73,22 +77,6 @@ typedef uc_err (*query_t)(struct uc_struct *uc, uc_query_type type,
  * register access must keep to. No public mode uses the bit. */
 #define UC_MODE_CONTEXT_REGS (1 << 29)
 
-/* The largest general register file of a CPU state, thirty-two 64-bit
- * registers. */
-#define UC_GPR_STATE_MAX 256
-
-/* For a target's uc_init: its general registers, FIRST through LAST in the
- * CPU state TYPE. */
-#define UC_GPR_STATE(uc, type, first, last)                                    \
-    do {                                                                       \
-        QEMU_BUILD_BUG_ON(offsetof(type, last) + sizeof(((type *)0)->last) -   \
-                              offsetof(type, first) >                          \
-                          UC_GPR_STATE_MAX);                                   \
-        (uc)->cpu_gpr_offset = offsetof(type, first);                          \
-        (uc)->cpu_gpr_size = offsetof(type, last) +                            \
-                             sizeof(((type *)0)->last) - offsetof(type, first); \
-    } while (0)
-
 typedef uc_err (*reg_read_t)(void *env, int mode, unsigned int regid,
                              void *value, size_t *size);
 typedef uc_err (*reg_write_t)(void *env, int mode, unsigned int regid,
@@ -127,6 +115,44 @@ typedef void (*uc_args_uc_long_t)(struct uc_struct *, uint32_t);
 typedef void (*uc_args_uc_u64_t)(struct uc_struct *, uint64_t addr);
 
 typedef uint64_t (*uc_get_pc_t)(struct uc_struct *);
+
+/* A callback may have taken away the memory of the instruction that the run
+ * is about to execute. Fetches it again and returns true if that succeeds.
+ * RETADDR is the host address in its block. The interpreter has none: it
+ * passes UC_NO_RETADDR, or UC_NO_CATCH where nothing catches the exception of
+ * a fetch that fails. The function returns false then, for the run to leave. */
+enum uc_fetched {
+    UC_FETCH_INSN,  /* the instruction at RETADDR */
+    UC_FETCH_BLOCK, /* the first one of the block, which is not charged yet */
+    UC_FETCH_STATE, /* the one that the CPU has the state of. The flags of it
+                     * may be what a callback wrote. */
+};
+typedef bool (*uc_fetch_again_t)(struct uc_struct *uc, uintptr_t retaddr,
+                                 enum uc_fetched what);
+#define UC_NO_RETADDR 0
+#define UC_NO_CATCH 1
+
+/* In a helper, the host address in the block that calls it. */
+#ifdef _MSC_VER
+#include <intrin.h>
+#define UC_RETADDR() ((uintptr_t)_ReturnAddress())
+#else
+#define UC_RETADDR()                                                          \
+    ((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)))
+#endif
+
+// what a block keeps in the CPU state for itself: see exec/uc_live_state.h
+#define UC_BLOCK_STATE_WORDS 3
+typedef void (*uc_keep_block_state_t)(struct uc_struct *uc, uint64_t *state,
+                                      bool load);
+
+/* What the code around a callback goes on with, and a run started by the
+ * callback overwrites. */
+struct uc_outer_code {
+    uint64_t pc;
+    uint64_t block_state[UC_BLOCK_STATE_WORDS];
+    bool new_pc; // the callback had written that PC: leave the block for it
+};
 
 typedef MemoryRegion *(*uc_args_uc_ram_size_t)(struct uc_struct *, hwaddr begin,
                                                size_t size, uint32_t perms);
@@ -207,6 +233,9 @@ struct hook {
                     // destruction of the hook is delayed.
     uint64_t begin, end; // only trigger if PC or memory access is in this
                          // address (depends on hook type)
+    /* The same for HOOK_BOUND_CHECK: the first address and the distance to
+     * the last. A hook for every address, begin > end, has 0 and ~0. */
+    uint64_t first, span;
     void *callback;      // a uc_cb_* type
     void *user_data;
 };
@@ -271,8 +300,9 @@ typedef enum uc_hook_idx {
 #define UC_HOOK_IDX_MASK ((1 << 6) - 1)
 
 // hook flags
-#define UC_HOOK_FLAG_NO_STOP                                                   \
-    (1 << 6) // Don't stop emulation in this uc_tracecode.
+/* The block or instruction runs although a stop is asked for, which waits for
+ * the end of a delay slot: every hook is told of it. */
+#define UC_HOOK_FLAG_STOP_WAITS (1 << 6)
 
 // The rest of bits are reserved for hook flags.
 #define UC_HOOK_FLAG_MASK (~(UC_HOOK_IDX_MASK))
@@ -286,9 +316,7 @@ typedef enum uc_hook_idx {
 
 // if statement to check hook bounds
 #define HOOK_BOUND_CHECK(hh, addr)                                             \
-    ((((addr) >= (hh)->begin && (addr) <= (hh)->end) ||                        \
-      (hh)->begin > (hh)->end) &&                                              \
-     !((hh)->to_delete))
+    ((uint64_t)(addr) - (hh)->first <= (hh)->span && !((hh)->to_delete))
 
 #define HOOK_EXISTS(uc, idx) ((uc)->hook[idx##_IDX].head != NULL)
 #define HOOK_EXISTS_BOUNDED(uc, idx, addr)                                     \
@@ -329,6 +357,7 @@ struct uc_struct {
     uc_args_void_t release;  // release resource when uc_close()
     uc_args_uc_u64_t set_pc; // set PC for tracecode
     uc_get_pc_t get_pc;
+    uc_keep_block_state_t keep_block_state;
     uc_args_int_t
         stop_interrupt; // check if the interrupt should stop emulation
     uc_memory_map_io_t memory_map_io;
@@ -351,8 +380,9 @@ struct uc_struct {
     uc_softfloat_initialize softfloat_initialize;
     uc_tcg_flush_tlb tcg_flush_tlb;
     uc_args_uc_t refresh_tlb_hooks;
-    // Republish run state that generated code tests without the engine.
-    uc_args_uc_t refresh_fast_guard;
+    // Publishes again what translated code asks beside the CPU state.
+    uc_args_uc_t publish_run;
+    uc_fetch_again_t fetch_again;
     uc_invalidate_tb_t uc_invalidate_tb;
     void (*invalidate_trace)(struct uc_struct *uc, const struct hook *hook);
     void (*invalidate_exit)(struct uc_struct *uc, uint64_t exit_pc);
@@ -421,14 +451,18 @@ struct uc_struct {
 
     int size_recur_mem; // size for mem access when in a recursive call
 
-    bool init_tcg;       // already initialized local TCGv variables?
+    /* What a callback can ask of the run, side by side for one load
+     * (uc_requests). */
     bool stop_request;   // request to immediately stop emulation - for
                          // uc_emu_stop()
     bool quit_request;   // request to quit the current TB, but continue to
-                         // emulate - for uc_mem_protect()
-    bool emulation_done; // emulation is done by uc_emu_start()
+                         // emulate - for a new PC
+    bool fetch_request;  // request to fetch the instruction again before it
+                         // is executed - for uc_mem_protect() and the like
     bool timed_out;      // emulation timed out, that can retrieve via
                          // uc_query(UC_QUERY_TIMEOUT)
+    bool init_tcg;       // already initialized local TCGv variables?
+    bool emulation_done; // emulation is done by uc_emu_start()
     /* Bit i is set while hooks_count[i] is nonzero, so that the run paths
      * test several hook types at once. In padding: nothing else moves. */
     uint32_t hook_mask;
@@ -450,6 +484,10 @@ struct uc_struct {
                       // details.
 
     int thumb; // thumb mode for ARM
+    /* The IT state that register writes have given an ARM CPU since the last
+     * write of the PC, or -1, and the one it had in front of them. */
+    int it_state_written;
+    int it_state_before;
     MemoryRegion **mapped_blocks;
     uint32_t mapped_block_count;
     uint32_t mapped_mmio_count;
@@ -464,13 +502,13 @@ struct uc_struct {
     /* ARCH_REGS_STORAGE_SIZE */
     uc_context_content context_content;
     int cpu_context_size;
-    uint64_t next_pc; // save next PC for some special cases
     bool hook_insert; // insert new hook at begin of the hook list (append by
                       // default)
     bool scalar_entry; // One prefix attempt per eligible top-level x86 run.
-    bool no_exit_request; // Disable check_exit_request temporarily. A
-                          // workaround to treat the IT block as a whole block.
     bool init_done;       // Whether the initialization is done.
+    /* 32-bit or 64-bit x86 code: its blocks charge a counted run on their
+     * own, and a short run may need no block at all. */
+    bool block_budget;
 
     sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
 
@@ -509,18 +547,21 @@ struct uc_struct {
     bool memory_region_update_pending;
     uc_set_tlb_t set_tlb;
 
-    /* The general registers in the CPU state, which only executed code and
-     * register writes change. */
-    uint16_t cpu_gpr_offset;
-    uint16_t cpu_gpr_size;
-    /* A run sets the PC to the address of each callback it calls, and a run
-     * started from a callback moves it. While the outer run has not gone on:
-     * the address that callback runs for, the PC the run ended at and the
-     * general registers it left. */
-    bool nested_trace;
-    uint64_t nested_trace_pc;
-    uint64_t nested_exit_pc;
-    uint8_t nested_gprs[UC_GPR_STATE_MAX];
+    /* A run that a callback started has ended. The callback goes on with the
+     * state that run left, and the code around the callback gets its own
+     * back when the callback returns: uc_callback_returns. */
+    bool outer_moved;
+    /* The callback has written what outer.block_state holds since that run
+     * ended: ARM's CPSR, with the IT state and the instruction set. */
+    bool outer_state_written;
+    /* A callback of this run, or of one within it, has taken memory away
+     * that can hold code: see take_code in uc.c. */
+    bool code_taken;
+    /* The first-pass interpreter runs an instruction: the CPU state is that
+     * of the instruction during its accesses, which have no code address to
+     * restore it from. */
+    bool interpreting;
+    struct uc_outer_code outer;
     /* The page a write to translated code's page last asked about, and
      * its descriptor, which lives until tb_cleanup. They stand at the end
      * for every field in front of them to keep its place. */
@@ -548,6 +589,22 @@ struct uc_struct {
     size_t tb_copies_used;
     size_t tb_copies_size;
     uc_tb_flush_t tb_recheck;
+    /* The end of the translated code when the innermost run began, if a
+     * callback started it, else NULL. The runs around it are suspended in
+     * blocks in front of it, which a full buffer must not take back. */
+    void *nested_code;
+    /* The innermost uc_ctl_request_cache that is making a block, or NULL. */
+    struct uc_requested_fill *requested_fill;
+    /* Whether the run a callback started last ran out of time. */
+    bool nested_timed_out;
+    /* A translator that keeps track of flags on its own, and not in the CPU
+     * state, has made blocks while there was no memory hook to change them.
+     * The first such hook drops the blocks. */
+    bool unwatched_flags;
+    /* Blocks call C helpers that access memory, and do not ask behind them
+     * what a callback has asked for: there was no memory hook, and no device.
+     * The first of either drops the blocks. */
+    bool unwatched_helpers;
 };
 
 /* The epoch of a change that uc_ctl_flush_tb has to know of. The blocks keep
@@ -572,9 +629,7 @@ static inline void uc_drop_kept_exit(struct uc_struct *uc)
 {
     if (uc->exit_kept) {
         uc->exit_kept = false;
-        if (uc->kept_exit) {
-            uc->invalidate_exit(uc, uc->kept_exit);
-        }
+        uc->invalidate_exit(uc, uc->kept_exit);
     }
 }
 
@@ -604,6 +659,12 @@ static inline void uc_add_exit(uc_engine *uc, uint64_t addr)
     g_tree_insert(uc->ctl_exits, (gpointer)new_exit, (gpointer)1);
 }
 
+/* Whether the run has executed as many instructions as it may. */
+static inline bool uc_count_reached(const uc_engine *uc)
+{
+    return uc->emu_count && uc->emu_counter >= uc->emu_count;
+}
+
 /* Other targets retain their count hook contract. In particular, a MIPS
  * branch and its delay slot must complete together before stopping. */
 static inline bool uc_use_bounded_step(const uc_engine *uc)
@@ -630,6 +691,18 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
     (UC_HOOK_BIT(BLOCK) | UC_HOOK_BIT(BLOCK_ICOUNT) | UC_HOOK_BIT(INSN) |       \
      UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |                   \
      UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))
+
+/* The hooks that are told of the address at which a run ends: that it is
+ * looked up, fetched and translated, and of the edge that leads there. With
+ * any others it is not fetched, as without hooks. */
+#define UC_END_OBSERVERS                                                       \
+    (UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |                   \
+     UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))
+
+/* The hooks that are called for an access, in the middle of a block. */
+#define UC_MEMORY_HOOKS                                                        \
+    (UC_HOOK_BIT(MEM_READ) | UC_HOOK_BIT(MEM_WRITE) |                          \
+     UC_HOOK_BIT(MEM_READ_AFTER) | UC_HOOK_BIT(MEM_WRITE_AFTER))
 
 static inline bool uc_x86_trace_eligible(const uc_engine *uc)
 {
@@ -681,12 +754,49 @@ static inline uc_err break_translation_loop(uc_engine *uc)
     return UC_ERR_OK;
 }
 
-static inline void revert_uc_emu_stop(uc_engine *uc)
+/* The instruction a callback was called for, if the CPU is not there: a run
+ * that the callback started has moved it. */
+static inline const struct uc_outer_code *uc_outer_insn(const uc_engine *uc)
 {
-    uc->stop_request = 0;
-    uc->cpu->exit_request = 0;
-    uc->cpu->tcg_exit_req = 0;
-    uc->cpu->icount_decr_ptr->u16.high = 0;
+    return uc->outer_moved && !uc->skip_sync_pc_on_exit ? &uc->outer : NULL;
+}
+
+void uc_resume_outer(uc_engine *uc);
+
+/* What callbacks have asked of the run, with one load. */
+static inline uint32_t uc_requests(const uc_engine *uc)
+{
+    uint32_t requests;
+
+    memcpy(&requests,
+           (const char *)uc + offsetof(struct uc_struct, stop_request),
+           sizeof(requests));
+    return requests;
+}
+
+/* The same for the two that count between the hooks of an instruction. A
+ * callback has often just asked for the stop, and a load of more than that
+ * byte would wait until it is in the cache. */
+static inline bool uc_stop_or_fetch(const uc_engine *uc)
+{
+    return uc->stop_request | uc->fetch_request;
+}
+
+/* Whether the instruction is to be fetched again before the run goes on. It
+ * is not where the run leaves it, for a stop or for a new PC. */
+static inline bool uc_fetch_waits(const uc_engine *uc)
+{
+    return uc->fetch_request && !uc->stop_request && !uc->skip_sync_pc_on_exit;
+}
+
+/* Behind every callback, before anything else looks at the CPU state. The
+ * JIT_CALLBACK_GUARD macros do it. For a call in generated code the exit
+ * check behind the call does: the end of a nested run raises its flag. */
+static inline void uc_callback_returns(uc_engine *uc)
+{
+    if (unlikely(uc->outer_moved)) {
+        uc_resume_outer(uc);
+    }
 }
 
 #ifdef UNICORN_TRACER

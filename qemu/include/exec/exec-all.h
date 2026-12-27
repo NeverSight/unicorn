@@ -5,7 +5,10 @@
  * Modified by NeverD contributors, 2026-12-19: identify counted and exit-dependent TBs.
  * Modified by NeverD contributors, 2026-12-24: the bytes of a page that hold
  * no translated code; x86 blocks that check the run's end they hold.
- * Modified by NeverD contributors, 2026-12-25: what a flush compares of a block.
+ * Modified by NeverD contributors, 2026-12-25: what a flush compares of a
+ * block; what translated code asks, and the state a block begins with.
+ * Modified by NeverD contributors, 2026-12-26: the exit flag that another
+ * thread raises.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -60,7 +63,6 @@ void restore_state_to_opc(CPUArchState *env, TranslationBlock *tb,
 bool cpu_restore_state(CPUState *cpu, uintptr_t searched_pc, bool will_exit);
 
 void QEMU_NORETURN cpu_loop_exit_noexc(CPUState *cpu);
-void QEMU_NORETURN cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
 TranslationBlock *tb_gen_code(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
                               uint32_t flags, int cflags, bool requested);
@@ -85,6 +87,80 @@ static inline bool cpu_loop_exit_requested(CPUState *cpu)
 {
     return (int32_t)cpu_neg(cpu)->icount_decr.u32 < 0;
 }
+
+/* Puts the exit flag down and returns whether a stop is asked for, which
+ * raises it again. Any thread can ask for one (uc_emu_stop): it sets the
+ * request first and raises the flag then, once. So whoever puts the flag down
+ * looks at the request behind that. */
+static inline bool cpu_take_exit_flag(CPUState *cpu)
+{
+    cpu_neg(cpu)->icount_decr.u16.high = 0;
+    smp_mb();
+    if (likely(!cpu->uc->stop_request)) {
+        return false;
+    }
+    cpu_neg(cpu)->icount_decr.u16.high = -1;
+    return true;
+}
+
+/* Whether the exit flag is up for no reason: no request, no interrupt, and no
+ * fetch that has failed. A run can end by a stop before the thread that has
+ * asked for it raises the flag, which is then up in the next run. Nothing
+ * leaves its block for that: the hooks of the instruction there have been
+ * called. */
+static inline bool cpu_exit_flag_is_late(CPUState *cpu)
+{
+    const struct uc_struct *uc = cpu->uc;
+
+    return !uc_requests(uc) && !uc->invalid_error &&
+           cpu->exception_index == -1 && !cpu->interrupt_request &&
+           !cpu_take_exit_flag(cpu);
+}
+
+/* Puts what translated code asks before it goes on beside the CPU state: a
+ * run publishes it when it starts, and when a run in one of its callbacks
+ * has ended. A callback that changes the exits or the hooks does as well. */
+static inline void cpu_publish_run(CPUState *cpu)
+{
+    const struct uc_struct *uc = cpu->uc;
+    CPUNegativeOffsetState *neg = cpu_neg(cpu);
+
+#ifdef TARGET_I386
+    neg->x86_fast_guard = uc->nested_level != 1 || uc->use_exits ||
+                          uc->active_hook_entries;
+#endif
+    /* Blocks read it together with the half that asks for an exit, and a
+     * load of both waits for a store to one of them. */
+    if (neg->icount_decr.u16.low != uc->use_exits) {
+        neg->icount_decr.u16.low = uc->use_exits;
+    }
+    if (uc->nested_level) {
+        neg->run_exit = uc->exits[uc->nested_level - 1];
+    }
+}
+
+/* What translated code asks (uc_ask). A block asks for a stop and for the
+ * end of the run at its start; the code behind an access or a hook asks for
+ * a stop and for a PC that a callback wrote. */
+enum {
+    UC_ASK_STOP = 0,
+    UC_ASK_SLOT = 1,    /* in a delay slot, where a stop waits for its end */
+    UC_ASK_NEW_PC = 2,  /* where a stop waits, but not a new PC */
+    UC_ASK_ENTRY = 4,   /* also whether the run ends at PC */
+#ifdef TARGET_I386
+    UC_ASK_INSN = 8,    /* behind an instruction that a hook has supplied; PC
+                         * is the next one */
+    UC_ASK_BAKED = 16,  /* whether a block with the halt at PC in it is still
+                         * the one to run */
+#endif
+};
+
+/* uc_fetch_again_t */
+bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
+                    enum uc_fetched what);
+
+void uc_ask(CPUArchState *env, target_ulong pc, uint32_t what,
+            uintptr_t retaddr);
 
 void cpu_reloading_memory_map(void);
 /**
@@ -340,8 +416,6 @@ struct TranslationBlock {
 
     struct tb_tc tc;
 
-    /* original tb when cflags has CF_NOCACHE */
-    struct TranslationBlock *orig_tb;
     /* first and second physical page containing code. The lower bit
        of the pointer tells the index in page_next[].
        The list is protected by the TB's page('s) lock(s) */
@@ -407,6 +481,20 @@ struct TranslationBlock {
     TranslationBlock *x86_page_next;
 #endif
 };
+
+/* TB has not run: the CPU is where it begins. A linked jump to it does not
+ * write the PC, nor what else the block is known by. */
+static inline void cpu_begin_at_tb(CPUState *cpu, TranslationBlock *tb)
+{
+    CPUClass *cc = CPU_GET_CLASS(cpu);
+
+    if (cc->synchronize_from_tb) {
+        cc->synchronize_from_tb(cpu, tb);
+    } else {
+        assert(cc->set_pc);
+        cc->set_pc(cpu, tb->pc);
+    }
+}
 
 // extern bool parallel_cpus;
 

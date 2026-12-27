@@ -4,7 +4,9 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _mips
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_mips
+#define leave_for_new_pc leave_for_new_pc_mips
+#define leave_to_begin_again leave_to_begin_again_mips
+#define leave_at_hook leave_at_hook_mips
 #define unicorn_fill_tlb unicorn_fill_tlb_mips
 #define reg_read reg_read_mips
 #define reg_write reg_write_mips
@@ -437,6 +439,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_mips
 #define tcg_nb_tbs tcg_nb_tbs_mips
 #define tcg_region_reset_all tcg_region_reset_all_mips
+#define tcg_code_reset_to tcg_code_reset_to_mips
+#define tcg_suspend tcg_suspend_mips
+#define tcg_resume tcg_resume_mips
 #define tcg_region_init tcg_region_init_mips
 #define tcg_code_size tcg_code_size_mips
 #define tcg_code_capacity tcg_code_capacity_mips
@@ -597,6 +602,20 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_mips
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_mips
 #define check_exit_request check_exit_request_mips
+#define uc_ask uc_ask_mips
+#define uc_fetch_again uc_fetch_again_mips
+#define uc_publish_run uc_publish_run_mips
+#define helper_check_count helper_check_count_mips
+#define helper_check_entry helper_check_entry_mips
+#define helper_check_slot_entry helper_check_slot_entry_mips
+#define helper_check_reported helper_check_reported_mips
+#define helper_check_stop helper_check_stop_mips
+#define helper_check_slot helper_check_slot_mips
+#define helper_check_new_pc helper_check_new_pc_mips
+#define helper_uc_traceslot helper_uc_traceslot_mips
+#define uc_insn_changes uc_insn_changes_mips
+#define uc_insn_start uc_insn_start_mips
+#define uc_helper_accesses uc_helper_accesses_mips
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_mips
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_mips
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_mips
@@ -1284,7 +1303,6 @@
 #define tb_check_code tb_check_code_mips
 #define ram_page_or_null ram_page_or_null_mips
 #define tb_check_watchpoint tb_check_watchpoint_mips
-#define cpu_io_recompile cpu_io_recompile_mips
 #define tb_flush_jmp_cache tb_flush_jmp_cache_mips
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_mips
 #define translator_loop_temp_check translator_loop_temp_check_mips
@@ -1407,6 +1425,8 @@
 #define helper_mttc0_status helper_mttc0_status_mips
 #define helper_mtc0_intctl helper_mtc0_intctl_mips
 #define helper_mtc0_srsctl helper_mtc0_srsctl_mips
+#define helper_rdpgpr helper_rdpgpr_mips
+#define helper_wrpgpr helper_wrpgpr_mips
 #define helper_mtc0_cause helper_mtc0_cause_mips
 #define helper_mttc0_cause helper_mttc0_cause_mips
 #define helper_mftc0_epc helper_mftc0_epc_mips
@@ -1962,6 +1982,7 @@
 #define mips_cpu_tlb_fill mips_cpu_tlb_fill_mips
 #define cpu_mips_translate_address cpu_mips_translate_address_mips
 #define exception_resume_pc exception_resume_pc_mips
+#define cpu_mips_end_syscall cpu_mips_end_syscall_mips
 #define mips_cpu_do_interrupt mips_cpu_do_interrupt_mips
 #define mips_cpu_exec_interrupt mips_cpu_exec_interrupt_mips
 #define r4k_invalidate_tlb r4k_invalidate_tlb_mips

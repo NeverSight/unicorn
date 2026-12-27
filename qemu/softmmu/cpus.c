@@ -7,6 +7,10 @@
  * every target.
  * Modified by NeverD contributors, 2026-12-24: keep the blocks of the exits
  * uc_ctl sets.
+ * Modified by NeverD contributors, 2026-12-25: a run in a callback notes
+ * where the blocks of the runs around it end.
+ * Modified by NeverD contributors, 2026-12-26: what a run that has ended
+ * leaves for a stop from another thread.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -113,13 +117,19 @@ static QEMU_ALIGNED(64) int tcg_cpu_exec(struct uc_struct *uc)
         //                  (cpu->singlestep_enabled & SSTEP_NOTIMER) == 0);
         if (cpu_can_run(cpu)) {
             uc->quit_request = false;
+            /* The next block is looked up, which fetches its code. What the
+             * hooks of that fetch have allowed runs, whatever they took. */
+            uc->fetch_request = false;
             uc->size_recur_mem = 0;
             r = cpu_exec(uc, cpu);
 
             // quit current TB but continue emulating?
             if (uc->quit_request && !uc->stop_request) {
-                // reset stop_request
-                uc->stop_request = false;
+                /* No block is running, and the CPU has the PC that the
+                 * callback wrote. Where the callback had not run inside a
+                 * block, or the block ended behind it, this stayed set, and
+                 * kept the PC from the later callbacks of the run. */
+                uc->skip_sync_pc_on_exit = false;
 
                 // resume cpu
                 cpu->halted = 0;
@@ -156,7 +166,11 @@ static QEMU_ALIGNED(64) int tcg_cpu_exec(struct uc_struct *uc)
     }
     uc->exit_request = 0;
     uc->cpu->exit_request = 0;
-    uc->cpu->icount_decr_ptr->u16.high = 0;
+    if (uc->cpu->icount_decr_ptr->u16.high) {
+        uc->cpu->icount_decr_ptr->u16.high = 0;
+        /* A stop of the next run raises the flag behind this. */
+        smp_wmb();
+    }
     uc->cpu->tcg_exit_req = 0;
 
     return finish;
@@ -210,17 +224,15 @@ static inline gboolean uc_exit_invalidate_iter(gpointer key, gpointer val, gpoin
     uint64_t exit = *((uint64_t*)key);
     uc_engine *uc = (uc_engine*)data;
     
-    if (exit != 0) {
-        // Unicorn: Why addr - 1?
-        // 
-        // 0: INC ecx
-        // 1: DEC edx <--- We put exit here, then the range of TB is [0, 1)
-        //
-        // While tb_invalidate_phys_range invalides [start, end)
-        //
-        // This function is designed to used with g_tree_foreach
-        uc->invalidate_exit(uc, exit);
-    }
+    // Unicorn: Why addr - 1?
+    // 
+    // 0: INC ecx
+    // 1: DEC edx <--- We put exit here, then the range of TB is [0, 1)
+    //
+    // While tb_invalidate_phys_range invalides [start, end)
+    //
+    // This function is designed to used with g_tree_foreach
+    uc->invalidate_exit(uc, exit);
 
     return false;
 }
@@ -302,6 +314,7 @@ QEMU_NOINLINE bool x86_observed_memory_step(uc_engine *uc,
     if (!sigsetjmp(uc->jmp_bufs[0], 0)) {
         return x86_take_observed_step(uc, step, pc, until);
     }
+    uc->interpreting = false;
     return false;
 }
 
@@ -346,8 +359,40 @@ QEMU_ALIGNED(64) void resume_all_vcpus(struct uc_struct* uc)
     cpu->created = false;
 }
 
+void uc_publish_run(struct uc_struct *uc)
+{
+    if (uc->cpu) {
+        cpu_publish_run(uc->cpu);
+    }
+}
+
+/* A run that a callback started. */
+static QEMU_NOINLINE void vm_start_nested(struct uc_struct *uc)
+{
+    void *const outer = uc->nested_code;
+    TCGContext *const translation = tcg_suspend(uc->tcg_ctx);
+    const int32_t exception_index = uc->cpu->exception_index;
+
+    /* The time of a run around it can be up since the flag was reset. */
+    if (uc->timed_out) {
+        uc->stop_request = true;
+    }
+    uc->nested_code = uc->tcg_ctx->code_gen_ptr;
+    resume_all_vcpus(uc);
+    uc->nested_code = outer;
+    tcg_resume(uc->tcg_ctx, translation);
+    /* What ended this run, a halt or an exception, does not end the one
+     * around it, whose own exception a callback may be called for. */
+    uc->cpu->halted = 0;
+    uc->cpu->exception_index = exception_index;
+}
+
 void vm_start(struct uc_struct* uc)
 {
+    if (unlikely(uc->nested_level > 1)) {
+        vm_start_nested(uc);
+        return;
+    }
     resume_all_vcpus(uc);
 }
 

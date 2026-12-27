@@ -29,7 +29,12 @@
    68020 instructions the 68000 lacks; CHK2 and CMP2 of words and long
    words; PACK and UNPK; FDBcc and FTRAPcc; FPIAR keeps what FMOVE writes;
    the memory order of FMOVEM's control registers; FPSR with the accrued
-   exceptions; FETOXM1. */
+   exceptions; FETOXM1.
+   Modified by NeverD contributors, 2026-12-25: an instruction changes
+   registers and flags behind its last access; a TRAP that a hook takes goes
+   on behind the instruction; a block goes on to another page by a look-up.
+   Modified by NeverD contributors, 2026-12-26: WDEBUG is an illegal
+   instruction; RTE is a helper. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -123,6 +128,7 @@ typedef struct DisasContext {
     target_ulong pc;
     CCOp cc_op; /* Current CC operation */
     int cc_op_synced;
+    TCGOp *insn_start_op;
     TCGv_i64 mactmp;
     int done_mac;
     int writeback_mask;
@@ -617,6 +623,12 @@ static void gen_flush_flags(DisasContext *s)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv t0, t1;
 
+    /* The CPU state may know the operation the codes are computed from, but
+     * not yet that they have been. */
+    if (s->cc_op != CC_OP_FLAGS) {
+        s->cc_op_synced = 0;
+    }
+
     switch (s->cc_op) {
     case CC_OP_FLAGS:
         return;
@@ -693,6 +705,19 @@ static void gen_flush_flags(DisasContext *s)
     s->cc_op = CC_OP_FLAGS;
 }
 
+/*
+ * For an instruction that needs the old condition codes, or keeps some of
+ * them, and accesses memory. They are computed in the place of the operands
+ * they are computed from: this has to be done before the first access, and
+ * the fault of an access has to find them so.
+ */
+static void gen_flush_flags_first(DisasContext *s)
+{
+    gen_flush_flags(s);
+    update_cc_op(s);
+    tcg_set_insn_start_param(s->insn_start_op, 1, CC_OP_DYNAMIC);
+}
+
 static inline TCGv gen_extend(DisasContext *s, TCGv val, int opsize, int sign)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -727,6 +752,31 @@ static void gen_update_cc_add(TCGContext *tcg_ctx, TCGv dest, TCGv src, int opsi
 {
     gen_ext(tcg_ctx, QREG_CC_N, dest, opsize, 1);
     tcg_gen_mov_i32(tcg_ctx, QREG_CC_V, src);
+}
+
+/*
+ * An instruction that computes flags and then stores writes them behind the
+ * store: a fault of it finds the old ones, and has the instruction start
+ * over with them. What they are computed from is copied, for the store may
+ * be to the register that holds it, and a callback of it may write any.
+ */
+static TCGv gen_copy(TCGContext *tcg_ctx, TCGv val)
+{
+    TCGv copy = tcg_temp_new(tcg_ctx);
+
+    tcg_gen_mov_i32(tcg_ctx, copy, val);
+    return copy;
+}
+
+/* The flags of DEST, the sum or difference with SRC, and X, its carry. */
+static void gen_addsub_flags(DisasContext *s, TCGv dest, TCGv src, TCGv x,
+                             int opsize, bool add)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_X, x);
+    set_cc_op(s, (add ? CC_OP_ADDB : CC_OP_SUBB) + opsize);
+    gen_update_cc_add(tcg_ctx, dest, src, opsize);
 }
 
 static inline int opsize_bytes(int opsize)
@@ -1567,10 +1617,11 @@ static void gen_exit_tb(DisasContext *s)
         }                                                               \
     } while (0)
 
+/* Another page can be another one by the next time, also the one that begins
+ * behind this block. */
 static inline bool use_goto_tb(DisasContext *s, uint32_t dest)
 {
-    return (s->base.pc_first & TARGET_PAGE_MASK) == (dest & TARGET_PAGE_MASK)
-        || (s->base.pc_next & TARGET_PAGE_MASK) == (dest & TARGET_PAGE_MASK);
+    return (s->base.pc_first & TARGET_PAGE_MASK) == (dest & TARGET_PAGE_MASK);
 }
 
 /* Generate a jump to an immediate address.  */
@@ -1585,7 +1636,7 @@ static void gen_jmp_tb(DisasContext *s, int n, uint32_t dest)
         tcg_gen_exit_tb(tcg_ctx, s->base.tb, n);
     } else {
         gen_jmp_im(s, dest);
-        tcg_gen_exit_tb(tcg_ctx, NULL, 0);
+        tcg_gen_lookup_and_goto_ptr(tcg_ctx);
     }
     s->base.is_jmp = DISAS_NORETURN;
 }
@@ -1599,6 +1650,9 @@ DISAS_INSN(scc)
 
     cond = (insn >> 8) & 0xf;
     gen_cc_cond(&c, s, cond);
+    /* A fault of the store finds the flags as the condition left them. */
+    update_cc_op(s);
+    tcg_set_insn_start_param(s->insn_start_op, 1, CC_OP_DYNAMIC);
 
     tmp = tcg_temp_new(tcg_ctx);
     tcg_gen_setcond_i32(tcg_ctx, c.tcond, tmp, c.v1, c.v2);
@@ -1906,7 +1960,7 @@ DISAS_INSN(abcd_mem)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv src, dest, addr = tcg_ctx->NULL_QREG; /* set by the load below */
 
-    gen_flush_flags(s); /* !Z is sticky */
+    gen_flush_flags_first(s); /* !Z is sticky */
 
     /* Indirect pre-decrement load (mode 4) */
 
@@ -1945,7 +1999,7 @@ DISAS_INSN(sbcd_mem)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv src, dest, addr = tcg_ctx->NULL_QREG; /* set by the load below */
 
-    gen_flush_flags(s); /* !Z is sticky */
+    gen_flush_flags_first(s); /* !Z is sticky */
 
     /* Indirect pre-decrement load (mode 4) */
 
@@ -1968,7 +2022,7 @@ DISAS_INSN(nbcd)
     TCGv src, dest;
     TCGv addr;
 
-    gen_flush_flags(s); /* !Z is sticky */
+    gen_flush_flags_first(s); /* !Z is sticky */
 
     SRC_EA(env, src, OS_BYTE, 0, &addr);
 
@@ -1990,6 +2044,7 @@ DISAS_INSN(addsub)
     TCGv src;
     TCGv tmp;
     TCGv addr;
+    TCGv x;
     int add;
     int opsize;
 
@@ -2004,21 +2059,24 @@ DISAS_INSN(addsub)
         tmp = reg;
         SRC_EA(env, src, opsize, 1, NULL);
     }
+    x = tcg_temp_new(tcg_ctx);
     if (add) {
         tcg_gen_add_i32(tcg_ctx, dest, tmp, src);
-        tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, QREG_CC_X, dest, src);
-        set_cc_op(s, CC_OP_ADDB + opsize);
+        tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, x, dest, src);
     } else {
-        tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, QREG_CC_X, tmp, src);
+        tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, x, tmp, src);
         tcg_gen_sub_i32(tcg_ctx, dest, tmp, src);
-        set_cc_op(s, CC_OP_SUBB + opsize);
     }
-    gen_update_cc_add(tcg_ctx, dest, src, opsize);
     if (insn & 0x100) {
+        src = gen_copy(tcg_ctx, src);
         DEST_EA(env, insn, opsize, dest, &addr);
+        gen_addsub_flags(s, dest, src, x, opsize, add);
+        tcg_temp_free(tcg_ctx, src);
     } else {
+        gen_addsub_flags(s, dest, src, x, opsize, add);
         gen_partset_reg(tcg_ctx, opsize, DREG(insn, 9), dest);
     }
+    tcg_temp_free(tcg_ctx, x);
     tcg_temp_free(tcg_ctx, dest);
 }
 
@@ -2041,15 +2099,16 @@ DISAS_INSN(bitop_reg)
     TCGv tmp;
     TCGv addr;
     TCGv dest;
+    TCGv z;
 
     if ((insn & 0x38) != 0)
         opsize = OS_BYTE;
     else
         opsize = OS_LONG;
     op = (insn >> 6) & 3;
+    gen_flush_flags_first(s);
     SRC_EA(env, src1, opsize, 0, op ? &addr: NULL);
 
-    gen_flush_flags(s);
     src2 = tcg_temp_new(tcg_ctx);
     if (opsize == OS_BYTE)
         tcg_gen_andi_i32(tcg_ctx, src2, DREG(insn, 9), 7);
@@ -2060,7 +2119,8 @@ DISAS_INSN(bitop_reg)
     tcg_gen_shl_i32(tcg_ctx, tmp, tmp, src2);
     tcg_temp_free(tcg_ctx, src2);
 
-    tcg_gen_and_i32(tcg_ctx, QREG_CC_Z, src1, tmp);
+    z = tcg_temp_new(tcg_ctx);
+    tcg_gen_and_i32(tcg_ctx, z, src1, tmp);
 
     dest = tcg_temp_new(tcg_ctx);
     switch (op) {
@@ -2080,6 +2140,8 @@ DISAS_INSN(bitop_reg)
     if (op) {
         DEST_EA(env, insn, opsize, dest, &addr);
     }
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_Z, z);
+    tcg_temp_free(tcg_ctx, z);
     tcg_temp_free(tcg_ctx, dest);
 }
 
@@ -2283,6 +2345,7 @@ DISAS_INSN(bitop_im)
     int bitnum;
     TCGv tmp;
     TCGv addr;
+    TCGv z;
 
     if ((insn & 0x38) != 0)
         opsize = OS_BYTE;
@@ -2303,16 +2366,17 @@ DISAS_INSN(bitop_im)
         }
     }
 
+    gen_flush_flags_first(s);
     SRC_EA(env, src1, opsize, 0, op ? &addr: NULL);
 
-    gen_flush_flags(s);
     if (opsize == OS_BYTE)
         bitnum &= 7;
     else
         bitnum &= 31;
     mask = 1 << bitnum;
 
-   tcg_gen_andi_i32(tcg_ctx, QREG_CC_Z, src1, mask);
+    z = tcg_temp_new(tcg_ctx);
+    tcg_gen_andi_i32(tcg_ctx, z, src1, mask);
 
     if (op) {
         tmp = tcg_temp_new(tcg_ctx);
@@ -2332,6 +2396,8 @@ DISAS_INSN(bitop_im)
         DEST_EA(env, insn, opsize, tmp, &addr);
         tcg_temp_free(tcg_ctx, tmp);
     }
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_Z, z);
+    tcg_temp_free(tcg_ctx, z);
 }
 
 static TCGv gen_get_ccr(DisasContext *s)
@@ -2410,6 +2476,7 @@ DISAS_INSN(arith_im)
     TCGv src1;
     TCGv dest;
     TCGv addr;
+    TCGv x;
     int opsize;
     bool with_SR = ((insn & 0x3f) == 0x3c);
 
@@ -2475,18 +2542,18 @@ DISAS_INSN(arith_im)
         }
         break;
     case 2: /* subi */
-        tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, QREG_CC_X, src1, im);
-        tcg_gen_sub_i32(tcg_ctx, dest, src1, im);
-        gen_update_cc_add(tcg_ctx, dest, im, opsize);
-        set_cc_op(s, CC_OP_SUBB + opsize);
-        DEST_EA(env, insn, opsize, dest, &addr);
-        break;
     case 3: /* addi */
-        tcg_gen_add_i32(tcg_ctx, dest, src1, im);
-        gen_update_cc_add(tcg_ctx, dest, im, opsize);
-        tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, QREG_CC_X, dest, im);
-        set_cc_op(s, CC_OP_ADDB + opsize);
+        x = tcg_temp_new(tcg_ctx);
+        if (op == 2) {
+            tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, x, src1, im);
+            tcg_gen_sub_i32(tcg_ctx, dest, src1, im);
+        } else {
+            tcg_gen_add_i32(tcg_ctx, dest, src1, im);
+            tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, x, dest, im);
+        }
         DEST_EA(env, insn, opsize, dest, &addr);
+        gen_addsub_flags(s, dest, im, x, opsize, op == 3);
+        tcg_temp_free(tcg_ctx, x);
         break;
     case 5: /* eori */
         tcg_gen_xor_i32(tcg_ctx, dest, src1, im);
@@ -2726,49 +2793,73 @@ DISAS_INSN(move)
     }
 }
 
+/*
+ * The flags of an instruction that extends an operation by X: N is the
+ * result, X its carry, V the overflow. !Z is sticky.
+ */
+static void gen_extend_flags(DisasContext *s, TCGv n, TCGv x, TCGv v)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_N, n);
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_X, x);
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_V, v);
+    tcg_gen_or_i32(tcg_ctx, QREG_CC_Z, QREG_CC_Z, n);
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_C, x);
+    set_cc_op(s, CC_OP_FLAGS);
+}
+
+/* N = DEST - (SRC + X), for the store that comes before gen_extend_flags. */
+static void gen_subx(TCGContext *tcg_ctx, TCGv src, TCGv dest, int opsize,
+                     TCGv n, TCGv x, TCGv v)
+{
+    TCGv tmp;
+
+    /*
+     * Perform substract with borrow.
+     * (X, N) = dest - (src + X);
+     */
+
+    tmp = tcg_const_i32(tcg_ctx, 0);
+    tcg_gen_add2_i32(tcg_ctx, n, x, src, tmp, QREG_CC_X, tmp);
+    tcg_gen_sub2_i32(tcg_ctx, n, x, dest, tmp, n, x);
+    gen_ext(tcg_ctx, n, n, opsize, 1);
+    tcg_gen_andi_i32(tcg_ctx, x, x, 1);
+
+    /* Compute signed-overflow for substract.  */
+
+    tcg_gen_xor_i32(tcg_ctx, v, n, dest);
+    tcg_gen_xor_i32(tcg_ctx, tmp, dest, src);
+    tcg_gen_and_i32(tcg_ctx, v, v, tmp);
+    tcg_temp_free(tcg_ctx, tmp);
+}
+
 DISAS_INSN(negx)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv n = tcg_temp_new(tcg_ctx);
+    TCGv x = tcg_temp_new(tcg_ctx);
+    TCGv v = tcg_temp_new(tcg_ctx);
     TCGv z;
     TCGv src;
     TCGv addr;
     int opsize;
 
     opsize = insn_opsize(insn);
+    gen_flush_flags_first(s); /* compute old Z */
     SRC_EA(env, src, opsize, 1, &addr);
 
-    gen_flush_flags(s); /* compute old Z */
-
-    /*
-     * Perform substract with borrow.
-     * (X, N) =  -(src + X);
-     */
-
+    /* 0 - (src + X) */
     z = tcg_const_i32(tcg_ctx, 0);
-    tcg_gen_add2_i32(tcg_ctx, QREG_CC_N, QREG_CC_X, src, z, QREG_CC_X, z);
-    tcg_gen_sub2_i32(tcg_ctx, QREG_CC_N, QREG_CC_X, z, z, QREG_CC_N, QREG_CC_X);
+    gen_subx(tcg_ctx, src, z, opsize, n, x, v);
     tcg_temp_free(tcg_ctx, z);
-    gen_ext(tcg_ctx, QREG_CC_N, QREG_CC_N, opsize, 1);
 
-    tcg_gen_andi_i32(tcg_ctx, QREG_CC_X, QREG_CC_X, 1);
+    DEST_EA(env, insn, opsize, n, &addr);
+    gen_extend_flags(s, n, x, v);
 
-    /*
-     * Compute signed-overflow for negation.  The normal formula for
-     * subtraction is (res ^ src) & (src ^ dest), but with dest==0
-     * this simplies to res & src.
-     */
-
-    tcg_gen_and_i32(tcg_ctx, QREG_CC_V, QREG_CC_N, src);
-
-    /* Copy the rest of the results into place.  */
-    tcg_gen_or_i32(tcg_ctx, QREG_CC_Z, QREG_CC_Z, QREG_CC_N); /* !Z is sticky */
-    tcg_gen_mov_i32(tcg_ctx, QREG_CC_C, QREG_CC_X);
-
-    set_cc_op(s, CC_OP_FLAGS);
-
-    /* result is in QREG_CC_N */
-
-    DEST_EA(env, insn, opsize, QREG_CC_N, &addr);
+    tcg_temp_free(tcg_ctx, n);
+    tcg_temp_free(tcg_ctx, x);
+    tcg_temp_free(tcg_ctx, v);
 }
 
 DISAS_INSN(lea)
@@ -2815,16 +2906,20 @@ DISAS_INSN(neg)
     TCGv src1;
     TCGv dest;
     TCGv addr;
+    TCGv x;
     int opsize;
 
     opsize = insn_opsize(insn);
     SRC_EA(env, src1, opsize, 1, &addr);
+    src1 = gen_copy(tcg_ctx, src1);
     dest = tcg_temp_new(tcg_ctx);
     tcg_gen_neg_i32(tcg_ctx, dest, src1);
-    set_cc_op(s, CC_OP_SUBB + opsize);
-    gen_update_cc_add(tcg_ctx, dest, src1, opsize);
-    tcg_gen_setcondi_i32(tcg_ctx, TCG_COND_NE, QREG_CC_X, dest, 0);
+    x = tcg_temp_new(tcg_ctx);
+    tcg_gen_setcondi_i32(tcg_ctx, TCG_COND_NE, x, dest, 0);
     DEST_EA(env, insn, opsize, dest, &addr);
+    gen_addsub_flags(s, dest, src1, x, opsize, false);
+    tcg_temp_free(tcg_ctx, x);
+    tcg_temp_free(tcg_ctx, src1);
     tcg_temp_free(tcg_ctx, dest);
 }
 
@@ -2946,9 +3041,9 @@ DISAS_INSN(tas)
     }
     dest = tcg_temp_new(tcg_ctx);
     SRC_EA(env, src1, OS_BYTE, 1, &addr);
-    gen_logic_cc(s, src1, OS_BYTE);
     tcg_gen_ori_i32(tcg_ctx, dest, src1, 0x80);
     DEST_EA(env, insn, OS_BYTE, dest, &addr);
+    gen_logic_cc(s, src1, OS_BYTE);
     tcg_temp_free(tcg_ctx, dest);
 }
 
@@ -3281,6 +3376,7 @@ DISAS_INSN(addsubq)
     TCGv val;
     int imm;
     TCGv addr;
+    TCGv x;
     int opsize;
 
     if ((insn & 070) == 010) {
@@ -3307,20 +3403,21 @@ DISAS_INSN(addsubq)
         } else {
             tcg_gen_add_i32(tcg_ctx, dest, dest, val);
         }
+        DEST_EA(env, insn, opsize, dest, &addr);
     } else {
+        x = tcg_temp_new(tcg_ctx);
         if (insn & 0x0100) {
-            tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, QREG_CC_X, dest, val);
+            tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, x, dest, val);
             tcg_gen_sub_i32(tcg_ctx, dest, dest, val);
-            set_cc_op(s, CC_OP_SUBB + opsize);
         } else {
             tcg_gen_add_i32(tcg_ctx, dest, dest, val);
-            tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, QREG_CC_X, dest, val);
-            set_cc_op(s, CC_OP_ADDB + opsize);
+            tcg_gen_setcond_i32(tcg_ctx, TCG_COND_LTU, x, dest, val);
         }
-        gen_update_cc_add(tcg_ctx, dest, val, opsize);
+        DEST_EA(env, insn, opsize, dest, &addr);
+        gen_addsub_flags(s, dest, val, x, opsize, !(insn & 0x0100));
+        tcg_temp_free(tcg_ctx, x);
     }
     tcg_temp_free(tcg_ctx, val);
-    DEST_EA(env, insn, opsize, dest, &addr);
     tcg_temp_free(tcg_ctx, dest);
 }
 
@@ -3433,43 +3530,12 @@ DISAS_INSN(suba)
     tcg_gen_sub_i32(tcg_ctx, reg, reg, src);
 }
 
-static inline void gen_subx(DisasContext *s, TCGv src, TCGv dest, int opsize)
-{
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv tmp;
-
-    gen_flush_flags(s); /* compute old Z */
-
-    /*
-     * Perform substract with borrow.
-     * (X, N) = dest - (src + X);
-     */
-
-    tmp = tcg_const_i32(tcg_ctx, 0);
-    tcg_gen_add2_i32(tcg_ctx, QREG_CC_N, QREG_CC_X, src, tmp, QREG_CC_X, tmp);
-    tcg_gen_sub2_i32(tcg_ctx, QREG_CC_N, QREG_CC_X, dest, tmp, QREG_CC_N, QREG_CC_X);
-    gen_ext(tcg_ctx, QREG_CC_N, QREG_CC_N, opsize, 1);
-    tcg_gen_andi_i32(tcg_ctx, QREG_CC_X, QREG_CC_X, 1);
-
-    /* Compute signed-overflow for substract.  */
-
-    tcg_gen_xor_i32(tcg_ctx, QREG_CC_V, QREG_CC_N, dest);
-    tcg_gen_xor_i32(tcg_ctx, tmp, dest, src);
-    tcg_gen_and_i32(tcg_ctx, QREG_CC_V, QREG_CC_V, tmp);
-    tcg_temp_free(tcg_ctx, tmp);
-
-    /* Copy the rest of the results into place.  */
-    tcg_gen_or_i32(tcg_ctx, QREG_CC_Z, QREG_CC_Z, QREG_CC_N); /* !Z is sticky */
-    tcg_gen_mov_i32(tcg_ctx, QREG_CC_C, QREG_CC_X);
-
-    set_cc_op(s, CC_OP_FLAGS);
-
-    /* result is in QREG_CC_N */
-}
-
 DISAS_INSN(subx_reg)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv n = tcg_temp_new(tcg_ctx);
+    TCGv x = tcg_temp_new(tcg_ctx);
+    TCGv v = tcg_temp_new(tcg_ctx);
     TCGv dest;
     TCGv src;
     int opsize;
@@ -3479,36 +3545,43 @@ DISAS_INSN(subx_reg)
     src = gen_extend(s, DREG(insn, 0), opsize, 1);
     dest = gen_extend(s, DREG(insn, 9), opsize, 1);
 
-    gen_subx(s, src, dest, opsize);
+    gen_flush_flags(s); /* compute old Z */
+    gen_subx(tcg_ctx, src, dest, opsize, n, x, v);
+    gen_partset_reg(tcg_ctx, opsize, DREG(insn, 9), n);
+    gen_extend_flags(s, n, x, v);
 
-    gen_partset_reg(tcg_ctx, opsize, DREG(insn, 9), QREG_CC_N);
+    tcg_temp_free(tcg_ctx, n);
+    tcg_temp_free(tcg_ctx, x);
+    tcg_temp_free(tcg_ctx, v);
 }
 
 DISAS_INSN(subx_mem)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src;
-    TCGv addr_src;
-    TCGv dest;
-    TCGv addr_dest;
+    TCGv n = tcg_temp_new(tcg_ctx);
+    TCGv x = tcg_temp_new(tcg_ctx);
+    TCGv v = tcg_temp_new(tcg_ctx);
+    TCGv src, dest, addr = tcg_ctx->NULL_QREG; /* set by the load below */
     int opsize;
 
     opsize = insn_opsize(insn);
+    gen_flush_flags_first(s); /* compute old Z */
 
-    addr_src = AREG(insn, 0);
-    tcg_gen_subi_i32(tcg_ctx, addr_src, addr_src, opsize_bytes(opsize));
-    src = gen_load(s, opsize, addr_src, 1, IS_USER(s));
+    /* Indirect pre-decrement load (mode 4) */
 
-    addr_dest = AREG(insn, 9);
-    tcg_gen_subi_i32(tcg_ctx, addr_dest, addr_dest, opsize_bytes(opsize));
-    dest = gen_load(s, opsize, addr_dest, 1, IS_USER(s));
+    src = gen_ea_mode(env, s, 4, REG(insn, 0), opsize,
+                      tcg_ctx->NULL_QREG, NULL, EA_LOADS, IS_USER(s));
+    dest = gen_ea_mode(env, s, 4, REG(insn, 9), opsize,
+                       tcg_ctx->NULL_QREG, &addr, EA_LOADS, IS_USER(s));
 
-    gen_subx(s, src, dest, opsize);
+    gen_subx(tcg_ctx, src, dest, opsize, n, x, v);
+    gen_ea_mode(env, s, 4, REG(insn, 9), opsize, n, &addr,
+                EA_STORE, IS_USER(s));
+    gen_extend_flags(s, n, x, v);
 
-    gen_store(s, opsize, addr_dest, QREG_CC_N, IS_USER(s));
-
-    tcg_temp_free(tcg_ctx, dest);
-    tcg_temp_free(tcg_ctx, src);
+    tcg_temp_free(tcg_ctx, n);
+    tcg_temp_free(tcg_ctx, x);
+    tcg_temp_free(tcg_ctx, v);
 }
 
 DISAS_INSN(mov3q)
@@ -3521,8 +3594,8 @@ DISAS_INSN(mov3q)
     if (val == 0)
         val = -1;
     src = tcg_const_i32(tcg_ctx, val);
-    gen_logic_cc(s, src, OS_LONG);
     DEST_EA(env, insn, OS_LONG, src, NULL);
+    gen_logic_cc(s, src, OS_LONG);
     tcg_temp_free(tcg_ctx, src);
 }
 
@@ -3585,8 +3658,8 @@ DISAS_INSN(eor)
     SRC_EA(env, src, opsize, 0, &addr);
     dest = tcg_temp_new(tcg_ctx);
     tcg_gen_xor_i32(tcg_ctx, dest, src, DREG(insn, 9));
-    gen_logic_cc(s, dest, opsize);
     DEST_EA(env, insn, opsize, dest, &addr);
+    gen_logic_cc(s, dest, opsize);
     tcg_temp_free(tcg_ctx, dest);
 }
 
@@ -3657,12 +3730,11 @@ DISAS_INSN(adda)
     tcg_gen_add_i32(tcg_ctx, reg, reg, src);
 }
 
-static inline void gen_addx(DisasContext *s, TCGv src, TCGv dest, int opsize)
+/* N = SRC + DEST + X, for the store that comes before gen_extend_flags. */
+static void gen_addx(TCGContext *tcg_ctx, TCGv src, TCGv dest, int opsize,
+                     TCGv n, TCGv x, TCGv v)
 {
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv tmp;
-
-    gen_flush_flags(s); /* compute old Z */
 
     /*
      * Perform addition with carry.
@@ -3670,68 +3742,70 @@ static inline void gen_addx(DisasContext *s, TCGv src, TCGv dest, int opsize)
      */
 
     tmp = tcg_const_i32(tcg_ctx, 0);
-    tcg_gen_add2_i32(tcg_ctx, QREG_CC_N, QREG_CC_X, QREG_CC_X, tmp, dest, tmp);
-    tcg_gen_add2_i32(tcg_ctx, QREG_CC_N, QREG_CC_X, QREG_CC_N, QREG_CC_X, src, tmp);
-    gen_ext(tcg_ctx, QREG_CC_N, QREG_CC_N, opsize, 1);
+    tcg_gen_add2_i32(tcg_ctx, n, x, QREG_CC_X, tmp, dest, tmp);
+    tcg_gen_add2_i32(tcg_ctx, n, x, n, x, src, tmp);
+    gen_ext(tcg_ctx, n, n, opsize, 1);
 
     /* Compute signed-overflow for addition.  */
 
-    tcg_gen_xor_i32(tcg_ctx, QREG_CC_V, QREG_CC_N, src);
+    tcg_gen_xor_i32(tcg_ctx, v, n, src);
     tcg_gen_xor_i32(tcg_ctx, tmp, dest, src);
-    tcg_gen_andc_i32(tcg_ctx, QREG_CC_V, QREG_CC_V, tmp);
+    tcg_gen_andc_i32(tcg_ctx, v, v, tmp);
     tcg_temp_free(tcg_ctx, tmp);
-
-    /* Copy the rest of the results into place.  */
-    tcg_gen_or_i32(tcg_ctx, QREG_CC_Z, QREG_CC_Z, QREG_CC_N); /* !Z is sticky */
-    tcg_gen_mov_i32(tcg_ctx, QREG_CC_C, QREG_CC_X);
-
-    set_cc_op(s, CC_OP_FLAGS);
-
-    /* result is in QREG_CC_N */
 }
 
 DISAS_INSN(addx_reg)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv n = tcg_temp_new(tcg_ctx);
+    TCGv x = tcg_temp_new(tcg_ctx);
+    TCGv v = tcg_temp_new(tcg_ctx);
     TCGv dest;
     TCGv src;
     int opsize;
 
     opsize = insn_opsize(insn);
 
-    dest = gen_extend(s, DREG(insn, 9), opsize, 1);
     src = gen_extend(s, DREG(insn, 0), opsize, 1);
+    dest = gen_extend(s, DREG(insn, 9), opsize, 1);
 
-    gen_addx(s, src, dest, opsize);
+    gen_flush_flags(s); /* compute old Z */
+    gen_addx(tcg_ctx, src, dest, opsize, n, x, v);
+    gen_partset_reg(tcg_ctx, opsize, DREG(insn, 9), n);
+    gen_extend_flags(s, n, x, v);
 
-    gen_partset_reg(tcg_ctx, opsize, DREG(insn, 9), QREG_CC_N);
+    tcg_temp_free(tcg_ctx, n);
+    tcg_temp_free(tcg_ctx, x);
+    tcg_temp_free(tcg_ctx, v);
 }
 
 DISAS_INSN(addx_mem)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src;
-    TCGv addr_src;
-    TCGv dest;
-    TCGv addr_dest;
+    TCGv n = tcg_temp_new(tcg_ctx);
+    TCGv x = tcg_temp_new(tcg_ctx);
+    TCGv v = tcg_temp_new(tcg_ctx);
+    TCGv src, dest, addr = tcg_ctx->NULL_QREG; /* set by the load below */
     int opsize;
 
     opsize = insn_opsize(insn);
+    gen_flush_flags_first(s); /* compute old Z */
 
-    addr_src = AREG(insn, 0);
-    tcg_gen_subi_i32(tcg_ctx, addr_src, addr_src, opsize_bytes(opsize));
-    src = gen_load(s, opsize, addr_src, 1, IS_USER(s));
+    /* Indirect pre-decrement load (mode 4) */
 
-    addr_dest = AREG(insn, 9);
-    tcg_gen_subi_i32(tcg_ctx, addr_dest, addr_dest, opsize_bytes(opsize));
-    dest = gen_load(s, opsize, addr_dest, 1, IS_USER(s));
+    src = gen_ea_mode(env, s, 4, REG(insn, 0), opsize,
+                      tcg_ctx->NULL_QREG, NULL, EA_LOADS, IS_USER(s));
+    dest = gen_ea_mode(env, s, 4, REG(insn, 9), opsize,
+                       tcg_ctx->NULL_QREG, &addr, EA_LOADS, IS_USER(s));
 
-    gen_addx(s, src, dest, opsize);
+    gen_addx(tcg_ctx, src, dest, opsize, n, x, v);
+    gen_ea_mode(env, s, 4, REG(insn, 9), opsize, n, &addr,
+                EA_STORE, IS_USER(s));
+    gen_extend_flags(s, n, x, v);
 
-    gen_store(s, opsize, addr_dest, QREG_CC_N, IS_USER(s));
-
-    tcg_temp_free(tcg_ctx, dest);
-    tcg_temp_free(tcg_ctx, src);
+    tcg_temp_free(tcg_ctx, n);
+    tcg_temp_free(tcg_ctx, x);
+    tcg_temp_free(tcg_ctx, v);
 }
 
 static inline void shift_im(DisasContext *s, uint16_t insn, int opsize)
@@ -3924,45 +3998,45 @@ DISAS_INSN(shift_reg)
 DISAS_INSN(shift_mem)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    int logical = insn & 8;
+    int logical = insn & 0x200; /* bit 3 belongs to the operand here */
     int left = insn & 0x100;
     TCGv src;
     TCGv addr;
+    TCGv n = tcg_temp_new(tcg_ctx);
+    TCGv v = tcg_const_i32(tcg_ctx, 0);
 
     SRC_EA(env, src, OS_WORD, !logical, &addr);
-    tcg_gen_movi_i32(tcg_ctx, QREG_CC_V, 0);
     if (left) {
-        tcg_gen_shri_i32(tcg_ctx, QREG_CC_C, src, 15);
-        tcg_gen_shli_i32(tcg_ctx, QREG_CC_N, src, 1);
-
-        /*
-         * Note that ColdFire always clears V,
-         * while M68000 sets if the most significant bit is changed at
-         * any time during the shift operation
-         */
-        if (!logical && m68k_feature(s->env, M68K_FEATURE_M68000)) {
-            src = gen_extend(s, src, OS_WORD, 1);
-            tcg_gen_xor_i32(tcg_ctx, QREG_CC_V, QREG_CC_N, src);
-        }
+        tcg_gen_shli_i32(tcg_ctx, n, src, 1);
+    } else if (logical) {
+        tcg_gen_shri_i32(tcg_ctx, n, src, 1);
     } else {
-        tcg_gen_mov_i32(tcg_ctx, QREG_CC_C, src);
-        if (logical) {
-            tcg_gen_shri_i32(tcg_ctx, QREG_CC_N, src, 1);
-        } else {
-            tcg_gen_sari_i32(tcg_ctx, QREG_CC_N, src, 1);
-        }
+        tcg_gen_sari_i32(tcg_ctx, n, src, 1);
     }
+    gen_ext(tcg_ctx, n, n, OS_WORD, 1);
 
-    gen_ext(tcg_ctx, QREG_CC_N, QREG_CC_N, OS_WORD, 1);
-    tcg_gen_andi_i32(tcg_ctx, QREG_CC_C, QREG_CC_C, 1);
-    tcg_gen_mov_i32(tcg_ctx, QREG_CC_Z, QREG_CC_N);
+    /*
+     * Note that ColdFire always clears V,
+     * while M68000 sets if the most significant bit is changed at
+     * any time during the shift operation
+     */
+    if (left && !logical && m68k_feature(s->env, M68K_FEATURE_M68000)) {
+        tcg_gen_xor_i32(tcg_ctx, v, n, src);
+    }
+    DEST_EA(env, insn, OS_WORD, n, &addr);
+
+    tcg_gen_extract_i32(tcg_ctx, QREG_CC_C, src, left ? 15 : 0, 1);
     tcg_gen_mov_i32(tcg_ctx, QREG_CC_X, QREG_CC_C);
-
-    DEST_EA(env, insn, OS_WORD, QREG_CC_N, &addr);
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_N, n);
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_Z, n);
+    tcg_gen_mov_i32(tcg_ctx, QREG_CC_V, v);
     set_cc_op(s, CC_OP_FLAGS);
+    tcg_temp_free(tcg_ctx, n);
+    tcg_temp_free(tcg_ctx, v);
 }
 
-static void rotate(TCGContext *tcg_ctx, TCGv reg, TCGv shift, int left, int size)
+static void rotate_value(TCGContext *tcg_ctx, TCGv reg, TCGv shift, int left,
+                         int size)
 {
     switch (size) {
     case 8:
@@ -3983,8 +4057,6 @@ static void rotate(TCGContext *tcg_ctx, TCGv reg, TCGv shift, int left, int size
         }
     }
 
-    /* compute flags */
-
     switch (size) {
     case 8:
         tcg_gen_ext8s_i32(tcg_ctx, reg, reg);
@@ -3995,7 +4067,10 @@ static void rotate(TCGContext *tcg_ctx, TCGv reg, TCGv shift, int left, int size
     default:
         break;
     }
+}
 
+static void rotate_flags(TCGContext *tcg_ctx, TCGv reg, int left)
+{
     /* QREG_CC_X is not affected */
 
     tcg_gen_mov_i32(tcg_ctx, QREG_CC_N, reg);
@@ -4008,6 +4083,12 @@ static void rotate(TCGContext *tcg_ctx, TCGv reg, TCGv shift, int left, int size
     }
 
     tcg_gen_movi_i32(tcg_ctx, QREG_CC_V, 0); /* always cleared */
+}
+
+static void rotate(TCGContext *tcg_ctx, TCGv reg, TCGv shift, int left, int size)
+{
+    rotate_value(tcg_ctx, reg, shift, left, size);
+    rotate_flags(tcg_ctx, reg, left);
 }
 
 static void rotate_x_flags(TCGContext *tcg_ctx, TCGv reg, TCGv X, int size)
@@ -4341,14 +4422,16 @@ DISAS_INSN(rotate_mem)
 
     shift = tcg_const_i32(tcg_ctx, 1);
     if (insn & 0x0200) {
-        rotate(tcg_ctx, src, shift, left, 16);
+        rotate_value(tcg_ctx, src, shift, left, 16);
+        DEST_EA(env, insn, OS_WORD, src, &addr);
+        rotate_flags(tcg_ctx, src, left);
     } else {
         TCGv X = rotate_x(tcg_ctx, src, shift, left, 16);
+        DEST_EA(env, insn, OS_WORD, src, &addr);
         rotate_x_flags(tcg_ctx, src, X, 16);
         tcg_temp_free(tcg_ctx, X);
     }
     tcg_temp_free(tcg_ctx, shift);
-    DEST_EA(env, insn, OS_WORD, src, &addr);
     set_cc_op(s, CC_OP_FLAGS);
 }
 
@@ -5057,11 +5140,17 @@ DISAS_INSN(stop)
 
 DISAS_INSN(rte)
 {
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
     if (IS_USER(s)) {
         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
         return;
     }
-    gen_exception(s, s->base.pc_next, EXCP_RTE);
+    /* The PC and the condition codes are those of the frame. */
+    gen_helper_rte(tcg_ctx, tcg_ctx->cpu_env);
+    set_cc_op(s, CC_OP_FLAGS);
+    update_cc_op(s);
+    s->base.is_jmp = DISAS_EXIT;
 }
 
 DISAS_INSN(cf_movec)
@@ -5188,8 +5277,8 @@ DISAS_INSN(wdebug)
         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
         return;
     }
-    /* TODO: Implement wdebug.  */
-    cpu_abort(env_cpu(env), "WDEBUG not implemented");
+    /* There is no debug module to write to. */
+    gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
 }
 
 DISAS_INSN(trap)
@@ -6823,8 +6912,56 @@ static void m68k_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     if (HOOK_EXISTS_BOUNDED(dc->uc, UC_HOOK_CODE, dc->base.pc_next)) {
         update_cc_op(dc);
         dc->cc_op = CC_OP_DYNAMIC;
+    } else if (tcg_ctx->stop_check) {
+        /* The check for a stop that uc_insn_start adds comes before the
+         * instruction flushes its flags, and finds them the same way. */
+        update_cc_op(dc);
     }
     tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, dc->cc_op);
+    dc->insn_start_op = tcg_last_op(tcg_ctx);
+}
+
+/* Whether the instruction may access memory. Everything that is not known
+ * to work on registers and immediate values alone does: this costs flags
+ * that are computed later, not wrong ones. */
+static bool insn_can_access(uint16_t insn)
+{
+    const int mode = extract32(insn, 3, 3);
+    const int size = extract32(insn, 6, 2);
+    const bool reg = mode <= 1;
+
+    switch (insn >> 12) {
+    case 0x0: /* immediate and bit operations; mode 1 is MOVEP */
+        return mode != 0;
+    case 0x1: /* MOVE, MOVEA */
+    case 0x2:
+    case 0x3:
+        return extract32(insn, 6, 3) > 1 || !(reg || (insn & 0x3f) == 0x3c);
+    case 0x4:
+        if ((insn & 0x1c0) == 0x1c0 && mode != 0) {
+            /* LEA; an address with an index can be read from memory */
+            return mode == 6 || (insn & 0x3f) == 0x3b;
+        }
+        /* NEGX, CLR, NEG, NOT, TST with a size; SWAP and EXT */
+        return !(mode == 0 && (size != 3 || (insn & 0xf00) >= 0x800) &&
+                 (insn & 0xf00) < 0xc00);
+    case 0x5: /* ADDQ, SUBQ, Scc, DBcc */
+        return !reg;
+    case 0x6: /* branches; BSR pushes */
+        return (insn & 0xf00) == 0x100;
+    case 0x7: /* MOVEQ; ColdFire's MVS and MVZ have an operand */
+        return (insn & 0x100) && !reg;
+    case 0x8: /* arithmetic; with bit 8, mode 1 is a pair of -(An) or (An)+ */
+    case 0x9:
+    case 0xb:
+    case 0xc:
+    case 0xd:
+        return !(mode == 0 || (mode == 1 && (!(insn & 0x100) || size == 3)));
+    case 0xe: /* shifts; without a size those of memory, and bit fields */
+        return size == 3;
+    default:
+        return true;
+    }
 }
 
 static bool m68k_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
@@ -6871,6 +7008,15 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     insn = read_im16(env, dc);
     dc->insn = insn;
+
+    /* The hook of an access reads and writes the condition codes as a code
+     * hook does. What it writes holds from there on. */
+    if (unlikely(uc->hook_mask & UC_MEMORY_HOOKS) &&
+        dc->cc_op != CC_OP_DYNAMIC && insn_can_access(insn)) {
+        update_cc_op(dc);
+        dc->cc_op = CC_OP_DYNAMIC;
+        tcg_set_insn_start_param(dc->insn_start_op, 1, CC_OP_DYNAMIC);
+    }
 
     ((disas_proc)env->opcode_table[insn])(env, dc, insn);
     do_writebacks(dc);

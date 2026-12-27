@@ -26,7 +26,14 @@
    applies the right edge only within one 8-byte block; the VIS 8x16
    multiplies, FPMERGE and FEXPAND read single-precision sources where VIS
    defines them; floating-point loads through twin ASIs check alignment
-   before their data access trap. */
+   before their data access trap.
+   Modified by NeverD contributors, 2026-12-25: the flags that a memory hook
+   sees; delay slots; a trap that a hook takes goes on behind the
+   instruction.
+   Modified by NeverD contributors, 2026-12-26: a twin load changes its
+   registers behind both accesses; a branch in the delay slot of a
+   conditional branch; the flags of addxcc and subxcc behind an instruction
+   that clears the carry; the registers of block loads and stores. */
 
 #include "qemu/osdep.h"
 
@@ -462,6 +469,8 @@ static void gen_op_addx_int(DisasContext *dc, TCGv dst, TCGv src1,
         /* Carry is known to be zero.  Fall back to plain ADD.  */
         if (update_cc) {
             gen_op_add_cc(tcg_ctx, dst, src1, src2);
+            tcg_gen_movi_i32(tcg_ctx, tcg_ctx->cpu_cc_op, CC_OP_ADD);
+            dc->cc_op = CC_OP_ADD;
         } else {
             tcg_gen_add_tl(tcg_ctx, dst, src1, src2);
         }
@@ -542,6 +551,8 @@ static void gen_op_subx_int(DisasContext *dc, TCGv dst, TCGv src1,
         /* Carry is known to be zero.  Fall back to plain SUB.  */
         if (update_cc) {
             gen_op_sub_cc(tcg_ctx, dst, src1, src2);
+            tcg_gen_movi_i32(tcg_ctx, tcg_ctx->cpu_cc_op, CC_OP_SUB);
+            dc->cc_op = CC_OP_SUB;
         } else {
             tcg_gen_sub_tl(tcg_ctx, dst, src1, src2);
         }
@@ -983,9 +994,28 @@ static inline void gen_branch2(DisasContext *dc, target_ulong pc1,
 static void gen_branch_a(DisasContext *dc, target_ulong pc1)
 {
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
-    TCGLabel *l1 = gen_new_label(tcg_ctx);
     target_ulong npc = dc->npc;
+    TCGLabel *l1;
 
+    if (npc == DYNAMIC_PC) {
+        /* in the delay slot of another branch */
+        TCGv target = tcg_const_tl(tcg_ctx, pc1);
+        TCGv zero = tcg_const_tl(tcg_ctx, 0);
+
+        tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_pc, tcg_ctx->cpu_npc, 4);
+        tcg_gen_movcond_tl(tcg_ctx, TCG_COND_NE, tcg_ctx->cpu_pc,
+                           tcg_ctx->cpu_cond, zero, tcg_ctx->cpu_npc,
+                           tcg_ctx->cpu_pc);
+        tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_npc, tcg_ctx->cpu_npc, 8);
+        tcg_gen_movcond_tl(tcg_ctx, TCG_COND_NE, tcg_ctx->cpu_npc,
+                           tcg_ctx->cpu_cond, zero, target, tcg_ctx->cpu_npc);
+        tcg_temp_free(tcg_ctx, target);
+        tcg_temp_free(tcg_ctx, zero);
+        dc->pc = DYNAMIC_PC;
+        return;
+    }
+
+    l1 = gen_new_label(tcg_ctx);
     tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_EQ, tcg_ctx->cpu_cond, 0, l1);
 
     gen_goto_tb(dc, 0, npc, pc1);
@@ -1104,6 +1134,25 @@ static inline void gen_mov_pc_npc(DisasContext *dc)
         dc->pc = DYNAMIC_PC;
     } else {
         dc->pc = dc->npc;
+    }
+}
+
+/* A branch that is never taken: its delay slot is next, or if that is
+ * annulled the instruction behind it. */
+static void gen_branch_never(DisasContext *dc, bool annul)
+{
+    if (dc->npc == DYNAMIC_PC || dc->npc == JUMP_PC) {
+        TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+
+        gen_mov_pc_npc(dc);
+        if (annul) {
+            tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_pc, tcg_ctx->cpu_pc, 4);
+        }
+        tcg_gen_addi_tl(tcg_ctx, tcg_ctx->cpu_npc, tcg_ctx->cpu_pc, 4);
+        dc->npc = DYNAMIC_PC;
+    } else {
+        dc->pc = dc->npc + (annul ? 4 : 0);
+        dc->npc = dc->pc + 4;
     }
 }
 
@@ -1465,22 +1514,15 @@ static void do_branch(DisasContext *dc, int32_t offset, uint32_t insn, int cc)
 #endif
     if (cond == 0x0) {
         /* unconditional not taken */
-        if (a) {
-            dc->pc = dc->npc + 4;
-            dc->npc = dc->pc + 4;
-        } else {
-            dc->pc = dc->npc;
-            dc->npc = dc->pc + 4;
-        }
+        gen_branch_never(dc, a);
     } else if (cond == 0x8) {
         /* unconditional taken */
         if (a) {
             dc->pc = target;
             dc->npc = dc->pc + 4;
         } else {
-            dc->pc = dc->npc;
+            gen_mov_pc_npc(dc);
             dc->npc = target;
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_pc, tcg_ctx->cpu_npc);
         }
     } else {
         flush_cond(dc);
@@ -1506,22 +1548,15 @@ static void do_fbranch(DisasContext *dc, int32_t offset, uint32_t insn, int cc)
 #endif
     if (cond == 0x0) {
         /* unconditional not taken */
-        if (a) {
-            dc->pc = dc->npc + 4;
-            dc->npc = dc->pc + 4;
-        } else {
-            dc->pc = dc->npc;
-            dc->npc = dc->pc + 4;
-        }
+        gen_branch_never(dc, a);
     } else if (cond == 0x8) {
         /* unconditional taken */
         if (a) {
             dc->pc = target;
             dc->npc = dc->pc + 4;
         } else {
-            dc->pc = dc->npc;
+            gen_mov_pc_npc(dc);
             dc->npc = target;
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_pc, tcg_ctx->cpu_npc);
         }
     } else {
         flush_cond(dc);
@@ -2595,8 +2630,8 @@ static void gen_ldf_asi(DisasContext *dc, TCGv addr,
         break;
 
     case GET_ASI_BLOCK:
-        /* Valid for lddfa on aligned registers only.  */
-        if (size == 8 && (rd & 7) == 0) {
+        /* Valid for lddfa on aligned registers only: a block is 8 doubles. */
+        if (size == 8 && (rd & 15) == 0) {
             MemOp memop;
             TCGv eight;
             int i;
@@ -2712,8 +2747,8 @@ static void gen_stf_asi(DisasContext *dc, TCGv addr,
         break;
 
     case GET_ASI_BLOCK:
-        /* Valid for stdfa on aligned registers only.  */
-        if (size == 8 && (rd & 7) == 0) {
+        /* Valid for stdfa on aligned registers only: a block is 8 doubles. */
+        if (size == 8 && (rd & 15) == 0) {
             MemOp memop;
             TCGv eight;
             int i;
@@ -2769,10 +2804,19 @@ static void gen_ldda_asi(DisasContext *dc, TCGv addr, int insn, int rd)
         return;
 
     case GET_ASI_DTWINX:
-        gen_address_mask(dc, addr);
-        tcg_gen_qemu_ld_i64(tcg_ctx, hi, addr, da.mem_idx, da.memop | MO_ALIGN_16);
-        tcg_gen_addi_tl(tcg_ctx, addr, addr, 8);
-        tcg_gen_qemu_ld_i64(tcg_ctx, lo, addr, da.mem_idx, da.memop);
+        {
+            /* RD may be the base. It changes behind the second load: up to
+             * there the instruction can start over. */
+            TCGv_i64 first = tcg_temp_new_i64(tcg_ctx);
+
+            gen_address_mask(dc, addr);
+            tcg_gen_qemu_ld_i64(tcg_ctx, first, addr, da.mem_idx,
+                                da.memop | MO_ALIGN_16);
+            tcg_gen_addi_tl(tcg_ctx, addr, addr, 8);
+            tcg_gen_qemu_ld_i64(tcg_ctx, lo, addr, da.mem_idx, da.memop);
+            tcg_gen_mov_i64(tcg_ctx, hi, first);
+            tcg_temp_free_i64(tcg_ctx, first);
+        }
         break;
 
     case GET_ASI_DIRECT:
@@ -5611,6 +5655,12 @@ static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
                register directly.  Always generate a temporary.  */
             TCGv cpu_addr = get_temp_tl(dc);
 
+            /* Unicorn: the hook of an access may write the condition codes.
+             * Their operands and the operation are in the CPU state. */
+            if (unlikely(dc->uc->hook_mask & UC_MEMORY_HOOKS)) {
+                dc->cc_op = CC_OP_DYNAMIC;
+            }
+
             tcg_gen_mov_tl(tcg_ctx, cpu_addr, get_src1(dc, insn));
             if (xop == 0x3c || xop == 0x3e) {
                 /* V9 casa/casxa : no offset */
@@ -6121,6 +6171,9 @@ static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         gen_exception(dc, EXCP_HLT);
         return;
     }
+
+    /* The PC alone would not take the branch up again: a stop waits. */
+    tcg_ctx->in_delay_slot = dc->npc != (target_ulong)(dc->pc + 4);
 
     // Unicorn: trace this instruction on request
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, dc->pc)) {

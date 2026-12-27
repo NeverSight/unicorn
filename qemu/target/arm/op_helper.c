@@ -18,6 +18,9 @@
  */
 /* Modified by NeverD contributors, 2026-12-22: alignment faults the TLB
    cannot detect. */
+/* Modified by NeverD contributors, 2026-12-25: a WFI hook sees the state of
+   its instruction, and can skip it, stop the run or give it a new PC;
+   uc_end_run. */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "cpu.h"
@@ -25,6 +28,7 @@
 #include "internals.h"
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
+#include "exec/uc_live_state.h"
 
 #define SIGNBIT (uint32_t)0x80000000
 #define SIGNBIT64 ((uint64_t)1 << 63)
@@ -294,6 +298,17 @@ static inline int check_wfx_trap(CPUARMState *env, bool is_wfe)
     return 0;
 }
 
+/* The run ends at the instruction that the PC is at. This is no WFI, which
+ * has hooks and which the guest can have trapped. */
+void HELPER(uc_end_run)(CPUARMState *env)
+{
+    CPUState *cs = env_cpu(env);
+
+    cs->exception_index = EXCP_HLT;
+    cs->halted = 1;
+    cpu_loop_exit(cs);
+}
+
 void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
 {
     CPUState *cs = env_cpu(env);
@@ -302,25 +317,48 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
     struct hook * hook;
     bool skip_wfi = false;
     bool synced = false;
+    /* The block has stored the PC behind the instruction. */
+    const uint64_t next = env->aarch64 ? env->pc : env->regs[15];
+    UCLiveState block_state = {0};
 
     HOOK_FOREACH_VAR_DECLARE;
     HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
         if (hook->to_delete)
             continue;
-        if (!HOOK_BOUND_CHECK(hook, env->pc))
+        if (!HOOK_BOUND_CHECK(hook, next - insn_len))
             continue;
         if (hook->insn == (env->aarch64 ? UC_ARM64_INS_WFI : UC_ARM_INS_WFI)) {
             uintptr_t pc = GETPC();
             if (!synced && !uc->skip_sync_pc_on_exit && pc) {
+                uc_live_state_save(env, &block_state);
                 cpu_restore_state(uc->cpu, pc, false);
                 synced = true;
             }
-            JIT_CALLBACK_GUARD_VAR(skip_wfi, ((uc_cb_insn_wfi_t)hook->callback)(env->uc, hook->user_data));
-        }
+            int skip;
 
-        // the last callback may already asked to stop emulation
-        if (env->uc->stop_request)
-            break;
+            JIT_CALLBACK_GUARD_VAR(skip, ((uc_cb_insn_wfi_t)hook->callback)(
+                                             env->uc, hook->user_data));
+            skip_wfi |= skip != 0;
+        }
+    }
+
+    if (uc->skip_sync_pc_on_exit) {
+        /* A callback gave the run a new PC. It goes on there, not behind
+         * the instruction, and does not wait. */
+        if (uc->nested_level == 1) {
+            tb_exec_unlock(uc);
+        }
+        uc->skip_sync_pc_on_exit = false;
+        cpu_loop_exit(cs);
+    }
+    if (synced) {
+        /* The callbacks saw the state in front of the instruction. */
+        if (env->aarch64) {
+            env->pc = next;
+        } else {
+            env->regs[15] = next;
+        }
+        uc_live_state_load(env, &block_state);
     }
 
     if (skip_wfi) {
@@ -975,40 +1013,64 @@ uint32_t HELPER(ror_cc)(CPUARMState *env, uint32_t x, uint32_t i)
     }
 }
 
-uint32_t HELPER(uc_hooksys64)(CPUARMState *env, uint32_t insn, void *hk)
+void HELPER(uc_hooked_insn)(CPUARMState *env, uint64_t next)
 {
-    uc_arm64_reg uc_rt;
-    struct hook *hook = (struct hook*)hk;
-    uc_arm64_cp_reg cp_reg;
-    uint32_t rt;
     uc_engine *uc = env->uc;
 
-    if (hook->to_delete) {
-        return 0;
+    if (!cpu_loop_exit_requested(uc->cpu)) {
+        return;
     }
-
-    rt = extract32(insn, 0, 5);
-    cp_reg.op0 = extract32(insn, 19, 2);
-    cp_reg.op1 = extract32(insn, 16, 3);
-    cp_reg.crn = extract32(insn, 12, 4);
-    cp_reg.crm = extract32(insn, 8, 4);
-    cp_reg.op2 = extract32(insn, 5, 3);
-
-    if (rt <= 28 && rt >= 0) {
-        uc_rt = UC_ARM64_REG_X0 + rt;
-        cp_reg.val = env->xregs[rt];
-    } else if (rt == 29 ) {
-        uc_rt = UC_ARM64_REG_X29;
-        cp_reg.val = env->xregs[29];
-    } else if (rt == 30) {
-        uc_rt = UC_ARM64_REG_X30;
-        cp_reg.val = env->xregs[30];
-    } else {
-        uc_rt = UC_ARM64_REG_XZR;
-        cp_reg.val = 0;
+    if (!uc->skip_sync_pc_on_exit) {
+        env->pc = next;
+        env->btype = 0;
     }
+    if (uc_fetch_waits(uc)) {
+        uc_fetch_again(uc, GETPC(), UC_FETCH_STATE);
+        if (!cpu_loop_exit_requested(uc->cpu) || uc_fetch_waits(uc)) {
+            return;
+        }
+    }
+    uc->skip_sync_pc_on_exit = false;
+    if (uc->nested_level == 1) {
+        tb_exec_unlock(uc);
+    }
+    uc->cpu->tcg_exit_req = 0;
+    cpu_loop_exit(uc->cpu);
+}
 
-    uint32_t ret;
-    JIT_CALLBACK_GUARD_VAR(ret, ((uc_cb_insn_sys_t)(hook->callback))(uc, uc_rt, &cp_reg, hook->user_data));
-    return ret;
+/* Calls the hooks of a system instruction. The answer is whether one of them
+ * has taken its place, so that it is not executed. */
+uint32_t HELPER(uc_hooksys64)(CPUARMState *env, uint32_t insn,
+                              uint32_t hook_insn)
+{
+    uc_engine *uc = env->uc;
+    const uint64_t pc = env->pc;
+    const uint32_t rt = extract32(insn, 0, 5);
+    const uc_arm64_reg uc_rt = rt <= 28   ? UC_ARM64_REG_X0 + rt
+                               : rt == 29 ? UC_ARM64_REG_X29
+                               : rt == 30 ? UC_ARM64_REG_X30
+                                          : UC_ARM64_REG_XZR;
+    struct hook *hook;
+    bool skip = false;
+    HOOK_FOREACH_VAR_DECLARE;
+
+    HOOK_FOREACH(uc, hook, UC_HOOK_INSN) {
+        uc_arm64_cp_reg cp_reg;
+        uint32_t ret;
+
+        if (hook->insn != (int)hook_insn || !HOOK_BOUND_CHECK(hook, pc)) {
+            continue;
+        }
+        cp_reg.op0 = extract32(insn, 19, 2);
+        cp_reg.op1 = extract32(insn, 16, 3);
+        cp_reg.crn = extract32(insn, 12, 4);
+        cp_reg.crm = extract32(insn, 8, 4);
+        cp_reg.op2 = extract32(insn, 5, 3);
+        cp_reg.val = rt == 31 ? 0 : env->xregs[rt];
+        JIT_CALLBACK_GUARD_VAR(
+            ret, ((uc_cb_insn_sys_t)hook->callback)(uc, uc_rt, &cp_reg,
+                                                    hook->user_data));
+        skip |= ret != 0;
+    }
+    return skip;
 }

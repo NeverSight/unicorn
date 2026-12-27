@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-25: LMW, LSWI, LSWX and LSCBX are
+ * completed once they have loaded a register. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -24,6 +26,7 @@
 #include "exec/helper-proto.h"
 #include "helper_regs.h"
 #include "exec/cpu_ldst.h"
+#include "exec/uc_live_state.h"
 #include "tcg/tcg.h"
 #include "internal.h"
 #include "qemu/atomic128.h"
@@ -102,6 +105,7 @@ void helper_lmw(CPUPPCState *env, target_ulong addr, uint32_t reg)
         /* Slow path -- at least some of the operation requires i/o.  */
         for (; reg < 32; reg++) {
             env->gpr[reg] = cpu_ldl_mmuidx_ra(env, addr, mmu_idx, raddr);
+            uc_helper_changes(env);
             addr = addr_add(env, addr, 4);
         }
     }
@@ -167,6 +171,7 @@ static void do_lsw(CPUPPCState *env, target_ulong addr, uint32_t nb,
         /* Slow path -- at least some of the operation requires i/o.  */
         for (; nb > 3; nb -= 4) {
             env->gpr[reg] = cpu_ldl_mmuidx_ra(env, addr, mmu_idx, raddr);
+            uc_helper_changes(env);
             reg = (reg + 1) % 32;
             addr = addr_add(env, addr, 4);
         }
@@ -358,6 +363,7 @@ target_ulong helper_lscbx(CPUPPCState *env, target_ulong addr, uint32_t reg,
         /* ra (if not 0) and rb are never modified */
         if (likely(reg != rb && (ra == 0 || reg != ra))) {
             env->gpr[reg] = (env->gpr[reg] & ~(0xFF << d)) | (c << d);
+            uc_helper_changes(env);
         }
         if (unlikely(c == xer_cmp)) {
             break;

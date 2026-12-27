@@ -1,5 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-22: live state around TLB fill
  * callbacks. */
+/* Modified by NeverD contributors, 2026-12-25: a stop or a new PC from a TLB
+ * fill callback leaves in front of the access. */
 #include <stdint.h>
 #include "qemu/osdep.h"
 #include "qemu-common.h"
@@ -9,6 +11,7 @@
 
 #include <stdio.h>
 
+/* A PC that a callback has written stays. */
 static void raise_mmu_exception(CPUState *cs, target_ulong address,
                                 int rw, uintptr_t retaddr)
 {
@@ -27,6 +30,10 @@ static void raise_mmu_exception(CPUState *cs, target_ulong address,
     }
     cs->uc->invalid_addr = address;
     cpu_exit(cs->uc->cpu);
+    if (cs->uc->skip_sync_pc_on_exit) {
+        cs->uc->skip_sync_pc_on_exit = false;
+        retaddr = 0;
+    }
     cpu_loop_exit_restore(cs, retaddr);
 }
 
@@ -67,7 +74,8 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
     bool ret = false;
     struct uc_struct *uc = cs->uc;
     CPUArchState *env = cs->env_ptr;
-    UCLiveState live;
+    UCLiveState live = {0};
+    UCLazyFlags flags;
     uc_tlb_entry e;
     struct hook *hook;
     HOOK_FOREACH_VAR_DECLARE;
@@ -85,6 +93,7 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
         if (!handled) {
             uc_live_state_save(env, &live);
             cpu_restore_state(cs, retaddr, false);
+            uc_lazy_flags_save(env, &flags);
             handled = true;
         }
         JIT_CALLBACK_GUARD_VAR(ret, ((uc_cb_tlbevent_t)hook->callback)(uc, address & TARGET_PAGE_MASK, rw_to_mem_type(rw), &e, hook->user_data));
@@ -131,10 +140,25 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
     }
 
     if (ret) {
+        const bool again =
+            handled && uc_lazy_flags_resume(env, &flags) && retaddr;
+
+        if (handled && retaddr && uc_fetch_waits(uc)) {
+            /* First, for it may drop the entry that is made here. */
+            leave_at_hook(uc, env, true, retaddr);
+        }
         tlb_set_page(cs, address & TARGET_PAGE_MASK, e.paddr & TARGET_PAGE_MASK, perms_to_prot(e.perms), mmu_idx, TARGET_PAGE_SIZE);
-        /* The access continues in its block, which keeps its live state
-         * (see uc_live_state.h) until it ends. */
-        if (handled && !uc->stop_request) {
+        if (again) {
+            leave_to_begin_again(uc, retaddr);
+        }
+        if (handled) {
+            /* Without RETADDR it is the look-up of the next block, or an
+             * access that no instruction of the guest makes. */
+            if (retaddr || (rw == MMU_INST_FETCH && !probe)) {
+                leave_at_hook(uc, env, true, retaddr);
+            }
+            /* The access continues in its block, which keeps its live state
+             * (see uc_live_state.h) until it ends. */
             uc_live_state_load(env, &live);
         }
         return true;

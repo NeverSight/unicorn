@@ -4,7 +4,9 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _riscv32
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_riscv32
+#define leave_for_new_pc leave_for_new_pc_riscv32
+#define leave_to_begin_again leave_to_begin_again_riscv32
+#define leave_at_hook leave_at_hook_riscv32
 #define unicorn_fill_tlb unicorn_fill_tlb_riscv32
 #define reg_read reg_read_riscv32
 #define reg_write reg_write_riscv32
@@ -437,6 +439,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_riscv32
 #define tcg_nb_tbs tcg_nb_tbs_riscv32
 #define tcg_region_reset_all tcg_region_reset_all_riscv32
+#define tcg_code_reset_to tcg_code_reset_to_riscv32
+#define tcg_suspend tcg_suspend_riscv32
+#define tcg_resume tcg_resume_riscv32
 #define tcg_region_init tcg_region_init_riscv32
 #define tcg_code_size tcg_code_size_riscv32
 #define tcg_code_capacity tcg_code_capacity_riscv32
@@ -597,6 +602,20 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_riscv32
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_riscv32
 #define check_exit_request check_exit_request_riscv32
+#define uc_ask uc_ask_riscv32
+#define uc_fetch_again uc_fetch_again_riscv32
+#define uc_publish_run uc_publish_run_riscv32
+#define helper_check_count helper_check_count_riscv32
+#define helper_check_entry helper_check_entry_riscv32
+#define helper_check_slot_entry helper_check_slot_entry_riscv32
+#define helper_check_reported helper_check_reported_riscv32
+#define helper_check_stop helper_check_stop_riscv32
+#define helper_check_slot helper_check_slot_riscv32
+#define helper_check_new_pc helper_check_new_pc_riscv32
+#define helper_uc_traceslot helper_uc_traceslot_riscv32
+#define uc_insn_changes uc_insn_changes_riscv32
+#define uc_insn_start uc_insn_start_riscv32
+#define uc_helper_accesses uc_helper_accesses_riscv32
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_riscv32
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_riscv32
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_riscv32
@@ -1284,7 +1303,6 @@
 #define tb_check_code tb_check_code_riscv32
 #define ram_page_or_null ram_page_or_null_riscv32
 #define tb_check_watchpoint tb_check_watchpoint_riscv32
-#define cpu_io_recompile cpu_io_recompile_riscv32
 #define tb_flush_jmp_cache tb_flush_jmp_cache_riscv32
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_riscv32
 #define translator_loop_temp_check translator_loop_temp_check_riscv32

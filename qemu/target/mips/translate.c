@@ -28,6 +28,17 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-19: read-only restore data. */
+/* Modified by NeverD contributors, 2026-12-25: an instruction knows whether
+ * it is in a delay slot when it is translated; a system call tells its
+ * length. */
+/* Modified by NeverD contributors, 2026-12-26: conditions that CMP.cond.fmt
+ * does not have, and a branch on the FPU in a delay slot, are reserved;
+ * nanoMIPS branches that compare a register with itself or with zero;
+ * nanoMIPS DSP instructions that write $zero; RDPGPR and WRPGPR go through
+ * helpers; an instruction that crosses into the next page begins a block;
+ * nanoMIPS CACHEE on a CPU without EVA or an ITC; the numbers of the DSP
+ * accumulators; COPY_U.D is reserved, and so are RECIP1 and RSQRT1 of
+ * microMIPS in release 6; its RECIP1.D takes a double. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -2615,19 +2626,10 @@ static inline void gen_load_srsgpr(TCGContext *tcg_ctx, int from, int to)
     if (from == 0) {
         tcg_gen_movi_tl(tcg_ctx, t0, 0);
     } else {
-        TCGv_i32 t2 = tcg_temp_new_i32(tcg_ctx);
-        TCGv_ptr addr = tcg_temp_new_ptr(tcg_ctx);
+        TCGv_i32 reg = tcg_const_i32(tcg_ctx, from);
 
-        tcg_gen_ld_i32(tcg_ctx, t2, tcg_ctx->cpu_env, offsetof(CPUMIPSState, CP0_SRSCtl));
-        tcg_gen_shri_i32(tcg_ctx, t2, t2, CP0SRSCtl_PSS);
-        tcg_gen_andi_i32(tcg_ctx, t2, t2, 0xf);
-        tcg_gen_muli_i32(tcg_ctx, t2, t2, sizeof(target_ulong) * 32);
-        tcg_gen_ext_i32_ptr(tcg_ctx, addr, t2);
-        tcg_gen_add_ptr(tcg_ctx, addr, tcg_ctx->cpu_env, addr);
-
-        tcg_gen_ld_tl(tcg_ctx, t0, addr, sizeof(target_ulong) * from);
-        tcg_temp_free_ptr(tcg_ctx, addr);
-        tcg_temp_free_i32(tcg_ctx, t2);
+        gen_helper_rdpgpr(tcg_ctx, t0, tcg_ctx->cpu_env, reg);
+        tcg_temp_free_i32(tcg_ctx, reg);
     }
     gen_store_gpr(tcg_ctx, t0, to);
     tcg_temp_free(tcg_ctx, t0);
@@ -2637,20 +2639,11 @@ static inline void gen_store_srsgpr(TCGContext *tcg_ctx, int from, int to)
 {
     if (to != 0) {
         TCGv t0 = tcg_temp_new(tcg_ctx);
-        TCGv_i32 t2 = tcg_temp_new_i32(tcg_ctx);
-        TCGv_ptr addr = tcg_temp_new_ptr(tcg_ctx);
+        TCGv_i32 reg = tcg_const_i32(tcg_ctx, to);
 
         gen_load_gpr(tcg_ctx, t0, from);
-        tcg_gen_ld_i32(tcg_ctx, t2, tcg_ctx->cpu_env, offsetof(CPUMIPSState, CP0_SRSCtl));
-        tcg_gen_shri_i32(tcg_ctx, t2, t2, CP0SRSCtl_PSS);
-        tcg_gen_andi_i32(tcg_ctx, t2, t2, 0xf);
-        tcg_gen_muli_i32(tcg_ctx, t2, t2, sizeof(target_ulong) * 32);
-        tcg_gen_ext_i32_ptr(tcg_ctx, addr, t2);
-        tcg_gen_add_ptr(tcg_ctx, addr, tcg_ctx->cpu_env, addr);
-
-        tcg_gen_st_tl(tcg_ctx, t0, addr, sizeof(target_ulong) * to);
-        tcg_temp_free_ptr(tcg_ctx, addr);
-        tcg_temp_free_i32(tcg_ctx, t2);
+        gen_helper_wrpgpr(tcg_ctx, tcg_ctx->cpu_env, t0, reg);
+        tcg_temp_free_i32(tcg_ctx, reg);
         tcg_temp_free(tcg_ctx, t0);
     }
 }
@@ -2751,6 +2744,12 @@ static inline void generate_exception(DisasContext *ctx, int excp)
 static inline void generate_exception_end(DisasContext *ctx, int excp)
 {
     generate_exception_err(ctx, excp, 0);
+}
+
+/* The run goes on behind it: see cpu_mips_end_syscall. */
+static void generate_syscall(DisasContext *ctx, int insn_bytes)
+{
+    generate_exception_err(ctx, EXCP_SYSCALL, insn_bytes);
 }
 
 /* Floating point register moves. */
@@ -3321,7 +3320,11 @@ static inline void gen_r6_cmp_ ## fmt(DisasContext *ctx, int n,         \
         gen_helper_r6_cmp_ ## fmt ## _sne(tcg_ctx, fp0, tcg_ctx->cpu_env, fp0, fp1);      \
         break;                                                          \
     default:                                                            \
-        abort();                                                        \
+        /* The microMIPS decoder passes any condition field. */         \
+        tcg_temp_free_i ## bits(tcg_ctx, fp0);                          \
+        tcg_temp_free_i ## bits(tcg_ctx, fp1);                          \
+        generate_exception_end(ctx, EXCP_RI);                           \
+        return;                                                         \
     }                                                                   \
     STORE;                                                              \
     tcg_temp_free_i ## bits(tcg_ctx, fp0);                                       \
@@ -6313,9 +6316,7 @@ static void gen_compute_branch_nm(DisasContext *ctx, uint32_t opc,
             ctx->hflags |= MIPS_HFLAG_B;
             break;
         case OPC_BNE:     /* rx != rx        */
-            tcg_gen_movi_tl(tcg_ctx, tcg_ctx->cpu_gpr[31], ctx->base.pc_next + 8);
-            /* Skip the instruction in the delay slot */
-            ctx->base.pc_next += 4;
+            /* Never taken: no link, and no delay slot to skip. */
             goto out;
         case OPC_JR:
             ctx->hflags |= MIPS_HFLAG_BR;
@@ -6358,11 +6359,11 @@ static void gen_compute_branch_nm(DisasContext *ctx, uint32_t opc,
     }
 
     ctx->btarget = btgt;
-
- out:
     if (insn_bytes == 2) {
         ctx->hflags |= MIPS_HFLAG_B16;
     }
+
+ out:
     tcg_temp_free(tcg_ctx, t0);
     tcg_temp_free(tcg_ctx, t1);
 }
@@ -10580,7 +10581,8 @@ static void gen_compute_branch1(DisasContext *ctx, uint32_t op,
     target_ulong btarget;
     TCGv_i32 t0 = tcg_temp_new_i32(tcg_ctx);
 
-    if ((ctx->insn_flags & ISA_MIPS32R6) && (ctx->hflags & MIPS_HFLAG_BMASK)) {
+    /* As any other branch in a delay slot. */
+    if (ctx->hflags & MIPS_HFLAG_BMASK) {
         generate_exception_end(ctx, EXCP_RI);
         goto out;
     }
@@ -15905,7 +15907,7 @@ static void gen_pool32axf(CPUMIPSState *env, DisasContext *ctx, int rt, int rs)
             gen_sync(tcg_ctx, extract32(ctx->opcode, 16, 5));
             break;
         case SYSCALL:
-            generate_exception_end(ctx, EXCP_SYSCALL);
+            generate_syscall(ctx, 4);
             break;
         case SDBBP:
             if (is_uhi(extract32(ctx->opcode, 16, 10))) {
@@ -16174,23 +16176,32 @@ static void gen_pool32fxf(DisasContext *ctx, int rt, int rs)
         /* Reciprocal square root step */
     case FLOAT_2BIT_FMT(RSQRT1_FMT, FMT_SDPS_S):
         mips32_op = OPC_RSQRT1_S;
-        goto do_unaryfp;
+        goto do_step;
     case FLOAT_2BIT_FMT(RSQRT1_FMT, FMT_SDPS_D):
         mips32_op = OPC_RSQRT1_D;
-        goto do_unaryfp;
+        goto do_step;
     case FLOAT_2BIT_FMT(RSQRT1_FMT, FMT_SDPS_PS):
         mips32_op = OPC_RSQRT1_PS;
-        goto do_unaryfp;
+        goto do_step;
 
         /* Reciprocal step */
     case FLOAT_2BIT_FMT(RECIP1_FMT, FMT_SDPS_S):
         mips32_op = OPC_RECIP1_S;
-        goto do_unaryfp;
+        goto do_step;
     case FLOAT_2BIT_FMT(RECIP1_FMT, FMT_SDPS_D):
-        mips32_op = OPC_RECIP1_S;
-        goto do_unaryfp;
+        mips32_op = OPC_RECIP1_D;
+        goto do_step;
     case FLOAT_2BIT_FMT(RECIP1_FMT, FMT_SDPS_PS):
         mips32_op = OPC_RECIP1_PS;
+    do_step:
+        /*
+         * Release 6 has neither. MIPS32 gives their codes to MAX and MINA
+         * there, which need a second operand.
+         */
+        if (ctx->insn_flags & ISA_MIPS32R6) {
+            generate_exception_end(ctx, EXCP_RI);
+            break;
+        }
         goto do_unaryfp;
 
         /* Conversions from double */
@@ -19514,7 +19525,7 @@ static void gen_pool32axf_1_nanomips_insn(DisasContext *ctx, uint32_t opc,
         check_dsp(ctx);
         switch (extract32(ctx->opcode, 12, 2)) {
         case NM_MTHLIP:
-            tcg_gen_movi_tl(tcg_ctx, t0, v2);
+            tcg_gen_movi_tl(tcg_ctx, t0, v2 >> 3);
             gen_helper_mthlip(tcg_ctx, t0, v0_t, tcg_ctx->cpu_env);
             break;
         case NM_SHILOV:
@@ -21362,8 +21373,7 @@ static void gen_pool32a5_nanomips_insn(DisasContext *ctx, int opc,
             /* PRECR_SRA_PH_W */
             {
                 TCGv_i32 sa_t = tcg_const_i32(tcg_ctx, rd);
-                gen_helper_precr_sra_ph_w(tcg_ctx, v1_t, sa_t, v1_t,
-                                          tcg_ctx->cpu_gpr[rt]);
+                gen_helper_precr_sra_ph_w(tcg_ctx, v1_t, sa_t, v1_t, v2_t);
                 gen_store_gpr(tcg_ctx, v1_t, rt);
                 tcg_temp_free_i32(tcg_ctx, sa_t);
             }
@@ -21372,8 +21382,7 @@ static void gen_pool32a5_nanomips_insn(DisasContext *ctx, int opc,
             /* PRECR_SRA_R_PH_W */
             {
                 TCGv_i32 sa_t = tcg_const_i32(tcg_ctx, rd);
-                gen_helper_precr_sra_r_ph_w(tcg_ctx, v1_t, sa_t, v1_t,
-                                            tcg_ctx->cpu_gpr[rt]);
+                gen_helper_precr_sra_r_ph_w(tcg_ctx, v1_t, sa_t, v1_t, v2_t);
                 gen_store_gpr(tcg_ctx, v1_t, rt);
                 tcg_temp_free_i32(tcg_ctx, sa_t);
             }
@@ -21412,6 +21421,9 @@ static void gen_pool32a5_nanomips_insn(DisasContext *ctx, int opc,
         break;
     case NM_APPEND:
         check_dsp_r2(ctx);
+        if (rt == 0) {
+            break;
+        }
         gen_load_gpr(tcg_ctx, t0, rs);
         if (rd != 0) {
             tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_gpr[rt], t0, tcg_ctx->cpu_gpr[rt], rd, 32 - rd);
@@ -21602,7 +21614,7 @@ static int decode_nanomips_32_48_opc(CPUMIPSState *env, DisasContext *ctx)
                 break;
             case NM_P_SYSCALL:
                 if ((extract32(ctx->opcode, 18, 1)) == NM_SYSCALL) {
-                    generate_exception_end(ctx, EXCP_SYSCALL);
+                    generate_syscall(ctx, 4);
                 } else {
                     generate_exception_end(ctx, EXCP_RI);
                 }
@@ -22239,8 +22251,12 @@ static int decode_nanomips_32_48_opc(CPUMIPSState *env, DisasContext *ctx)
                     gen_ld(ctx, OPC_LHUE, rt, rs, s);
                     break;
                 case NM_CACHEE:
+                    check_eva(ctx);
+                    check_cp0_enabled(ctx);
                     check_nms_dl_il_sl_tl_l2c(ctx);
-                    gen_cache_operation(ctx, rt, rs, s);
+                    if (ctx->hflags & MIPS_HFLAG_ITC_CACHE) {
+                        gen_cache_operation(ctx, rt, rs, s);
+                    }
                     break;
                 case NM_LWE:
                     check_eva(ctx);
@@ -22449,19 +22465,18 @@ static int decode_nanomips_32_48_opc(CPUMIPSState *env, DisasContext *ctx)
                 check_nms(ctx);
                 gen_compute_branch_nm(ctx, OPC_BNE, 4, rs, rt, s);
                 break;
+            /* A register is not less than itself: never taken. nanoMIPS has
+             * no slot behind such a branch that would forbid another. */
             case NM_BLTC:
-                if (rs != 0 && rt != 0 && rs == rt) {
-                    /* NOP */
-                    ctx->hflags |= MIPS_HFLAG_FBNSLOT;
-                } else {
+                if (rs != rt) {
                     gen_compute_compact_branch_nm(ctx, OPC_BLTC, rs, rt, s);
                 }
                 break;
             case NM_BLTUC:
-                if (rs == 0 || rs == rt) {
-                    /* NOP */
-                    ctx->hflags |= MIPS_HFLAG_FBNSLOT;
-                } else {
+                if (rs == 0) {
+                    /* Zero is less than all that is not zero. */
+                    gen_compute_branch_nm(ctx, OPC_BNE, 4, rs, rt, s);
+                } else if (rs != rt) {
                     gen_compute_compact_branch_nm(ctx, OPC_BLTUC, rs, rt, s);
                 }
                 break;
@@ -22520,7 +22535,7 @@ static int decode_nanomips_opc(CPUMIPSState *env, DisasContext *ctx)
             switch (extract32(ctx->opcode, 3, 2)) {
             case NM_P16_SYSCALL:
                 if (extract32(ctx->opcode, 2, 1) == 0) {
-                    generate_exception_end(ctx, EXCP_SYSCALL);
+                    generate_syscall(ctx, 2);
                 } else {
                     generate_exception_end(ctx, EXCP_RI);
                 }
@@ -24916,7 +24931,7 @@ static void decode_opc_special(CPUMIPSState *env, DisasContext *ctx)
         }
         break;
     case OPC_SYSCALL:
-        generate_exception_end(ctx, EXCP_SYSCALL);
+        generate_syscall(ctx, 4);
         break;
     case OPC_BREAK:
         generate_exception_end(ctx, EXCP_BREAK);
@@ -27632,6 +27647,20 @@ static void decode_opc_special3_r6(CPUMIPSState *env, DisasContext *ctx)
     }
 }
 
+/*
+ * The number of a DSP accumulator is the low two bits of a register field, and
+ * the other three are zero.  Where they are not, the instruction is reserved.
+ */
+static bool dsp_accumulator_is_reserved(DisasContext *ctx, int field)
+{
+    if (field > 3) {
+        MIPS_INVAL("DSP accumulator");
+        generate_exception_end(ctx, EXCP_RI);
+        return true;
+    }
+    return false;
+}
+
 static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
@@ -27844,7 +27873,9 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_MAQ_SA_W_PHL:
         case OPC_MAQ_SA_W_PHR:
         case OPC_MULSA_W_PH:
-            gen_mipsdsp_multiply(ctx, op1, op2, rd, rs, rt, 0);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_multiply(ctx, op1, op2, rd, rs, rt, 0);
+            }
             break;
         default:            /* Invalid */
             MIPS_INVAL("MASK DPAW.PH");
@@ -27900,16 +27931,20 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_EXTPV:
         case OPC_EXTPDP:
         case OPC_EXTPDPV:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd);
+            }
             break;
         case OPC_RDDSP:
+        case OPC_WRDSP:
             gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
             break;
         case OPC_SHILO:
         case OPC_SHILOV:
         case OPC_MTHLIP:
-        case OPC_WRDSP:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
+            }
             break;
         default:            /* Invalid */
             MIPS_INVAL("MASK EXTR.W");
@@ -28071,12 +28106,16 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_DEXTRV_W:
         case OPC_DEXTRV_R_W:
         case OPC_DEXTRV_RS_W:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_accinsn(ctx, op1, op2, rt, rs, rd);
+            }
             break;
         case OPC_DMTHLIP:
         case OPC_DSHILO:
         case OPC_DSHILOV:
-            gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_accinsn(ctx, op1, op2, rd, rs, rt);
+            }
             break;
         default:            /* Invalid */
             MIPS_INVAL("MASK EXTR.W");
@@ -28099,8 +28138,6 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_DPAQ_SA_L_PW:
         case OPC_DPSQ_SA_L_PW:
         case OPC_MULSAQ_S_L_PW:
-            gen_mipsdsp_multiply(ctx, op1, op2, rd, rs, rt, 0);
-            break;
         case OPC_MAQ_S_W_QHLL:
         case OPC_MAQ_S_W_QHLR:
         case OPC_MAQ_S_W_QHRL:
@@ -28115,7 +28152,9 @@ static void decode_opc_special3_legacy(CPUMIPSState *env, DisasContext *ctx)
         case OPC_DMADDU:
         case OPC_DMSUB:
         case OPC_DMSUBU:
-            gen_mipsdsp_multiply(ctx, op1, op2, rd, rs, rt, 0);
+            if (!dsp_accumulator_is_reserved(ctx, rd)) {
+                gen_mipsdsp_multiply(ctx, op1, op2, rd, rs, rt, 0);
+            }
             break;
         default:            /* Invalid */
             MIPS_INVAL("MASK DPAQ.W.QH");
@@ -29780,6 +29819,11 @@ static void gen_msa_elm_df(CPUMIPSState *env, DisasContext *ctx, uint32_t df,
             break;
         }
 #endif
+        /* A doubleword fills the register: there is COPY_S.D only. */
+        if (MASK_MSA_ELM(ctx->opcode) == OPC_COPY_U_df && df == DF_DOUBLE) {
+            generate_exception_end(ctx, EXCP_RI);
+            break;
+        }
         switch (MASK_MSA_ELM(ctx->opcode)) {
         case OPC_COPY_S_df:
             if (likely(wd != 0)) {
@@ -31164,9 +31208,6 @@ static void mips_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 
 static void mips_tr_tb_start(DisasContextBase *dcbase, CPUState *cs)
 {
-    DisasContext *ctx = container_of(dcbase, DisasContext, base);
-    TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
-    tcg_ctx->delay_slot_flag = tcg_temp_local_new_i32(tcg_ctx);
 }
 
 static void mips_tr_insn_start(DisasContextBase *dcbase, CPUState *cs)
@@ -31176,7 +31217,7 @@ static void mips_tr_insn_start(DisasContextBase *dcbase, CPUState *cs)
 
     tcg_gen_insn_start(tcg_ctx, ctx->base.pc_next, ctx->hflags & MIPS_HFLAG_BMASK,
                        ctx->btarget);
-    tcg_gen_movi_i32(tcg_ctx, tcg_ctx->delay_slot_flag, 0);
+    tcg_ctx->in_delay_slot = (ctx->hflags & MIPS_HFLAG_BMASK) != 0;
 }
 
 static bool mips_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cs,
@@ -31198,13 +31239,38 @@ static bool mips_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cs,
     return true;
 }
 
+/* Whether the instruction in the last four bytes of a page goes on in the
+ * next page. It begins a block, also behind the branch whose delay slot it is
+ * in: a fault at its other half would else be raised while the block is
+ * translated, and undo the instructions in front of it. */
+static bool insn_crosses_page(CPUMIPSState *env, DisasContext *ctx)
+{
+    const target_ulong pc = ctx->base.pc_next;
+    unsigned op, size;
+
+    if (!(ctx->insn_flags & ISA_NANOMIPS32) &&
+        !(ctx->hflags & MIPS_HFLAG_M16)) {
+        return false;
+    }
+    op = cpu_lduw_code(env, pc) >> 10;
+    if (ctx->insn_flags & ISA_NANOMIPS32) {
+        size = op & 4 ? 2 : op == NM_P48I ? 6 : 4;
+    } else if (ctx->insn_flags & ASE_MICROMIPS) {
+        size = (op & 7) >= 1 && (op & 7) <= 3 ? 2 : 4;
+    } else {
+        op >>= 1;
+        size = op == M16_OPC_EXTEND || op == M16_OPC_JAL ? 4 : 2;
+    }
+    return (pc ^ (pc + size - 1)) & TARGET_PAGE_MASK;
+}
+
 static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
     CPUMIPSState *env = cs->env_ptr;
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
     struct uc_struct *uc = cs->uc;
     TCGContext *tcg_ctx = uc->tcg_ctx;
-    TCGOp *tcg_op, *prev_op = NULL, *slot_op = NULL;
+    TCGOp *tcg_op, *prev_op = NULL;
     int insn_bytes;
     int is_slot;
     bool hook_insn = false;
@@ -31231,12 +31297,6 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         ctx->base.is_jmp = DISAS_NORETURN;
         return;
     }
-
-    /* Patched below once decoding tells whether this instruction is in a
-     * delay slot. A temporary here would last to the end of the block, and
-     * a long block would run out of them. */
-    tcg_gen_movi_i32(tcg_ctx, tcg_ctx->delay_slot_flag, 0);
-    slot_op = tcg_last_op(tcg_ctx);
 
     // Unicorn: trace this instruction on request
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, ctx->base.pc_next)) {
@@ -31270,7 +31330,6 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     } else {
         generate_exception_end(ctx, EXCP_RI);
         g_assert(ctx->base.is_jmp == DISAS_NORETURN);
-        slot_op->args[1] = is_slot;
         return;
     }
 
@@ -31310,10 +31369,6 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         tcg_op->args[1] = insn_bytes;
     }
 
-    if (slot_op) {
-        slot_op->args[1] = is_slot;
-    }
-
     if (is_slot) {
         gen_branch(ctx, insn_bytes);
     }
@@ -31332,7 +31387,9 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         (ctx->hflags & MIPS_HFLAG_BMASK) == 0) {
         ctx->base.is_jmp = DISAS_TOO_MANY;
     }
-    if (ctx->base.pc_next - ctx->page_start >= TARGET_PAGE_SIZE) {
+    if (ctx->base.pc_next - ctx->page_start >= TARGET_PAGE_SIZE ||
+        (ctx->base.pc_next - ctx->page_start >= TARGET_PAGE_SIZE - 4 &&
+         insn_crosses_page(env, ctx))) {
         ctx->base.is_jmp = DISAS_TOO_MANY;
     }
 }
@@ -31365,10 +31422,6 @@ static void mips_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
             g_assert_not_reached();
         }
     }
-    if (tcg_ctx->delay_slot_flag) {
-        tcg_temp_free_i32(tcg_ctx, tcg_ctx->delay_slot_flag);
-    }
-    tcg_ctx->delay_slot_flag = NULL;
 }
 
 static void mips_sync_pc(DisasContextBase *db, CPUState *cpu)

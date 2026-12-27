@@ -4,7 +4,9 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _sparc64
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_sparc64
+#define leave_for_new_pc leave_for_new_pc_sparc64
+#define leave_to_begin_again leave_to_begin_again_sparc64
+#define leave_at_hook leave_at_hook_sparc64
 #define unicorn_fill_tlb unicorn_fill_tlb_sparc64
 #define reg_read reg_read_sparc64
 #define reg_write reg_write_sparc64
@@ -437,6 +439,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_sparc64
 #define tcg_nb_tbs tcg_nb_tbs_sparc64
 #define tcg_region_reset_all tcg_region_reset_all_sparc64
+#define tcg_code_reset_to tcg_code_reset_to_sparc64
+#define tcg_suspend tcg_suspend_sparc64
+#define tcg_resume tcg_resume_sparc64
 #define tcg_region_init tcg_region_init_sparc64
 #define tcg_code_size tcg_code_size_sparc64
 #define tcg_code_capacity tcg_code_capacity_sparc64
@@ -597,6 +602,20 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_sparc64
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_sparc64
 #define check_exit_request check_exit_request_sparc64
+#define uc_ask uc_ask_sparc64
+#define uc_fetch_again uc_fetch_again_sparc64
+#define uc_publish_run uc_publish_run_sparc64
+#define helper_check_count helper_check_count_sparc64
+#define helper_check_entry helper_check_entry_sparc64
+#define helper_check_slot_entry helper_check_slot_entry_sparc64
+#define helper_check_reported helper_check_reported_sparc64
+#define helper_check_stop helper_check_stop_sparc64
+#define helper_check_slot helper_check_slot_sparc64
+#define helper_check_new_pc helper_check_new_pc_sparc64
+#define helper_uc_traceslot helper_uc_traceslot_sparc64
+#define uc_insn_changes uc_insn_changes_sparc64
+#define uc_insn_start uc_insn_start_sparc64
+#define uc_helper_accesses uc_helper_accesses_sparc64
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_sparc64
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_sparc64
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_sparc64
@@ -1284,7 +1303,6 @@
 #define tb_check_code tb_check_code_sparc64
 #define ram_page_or_null ram_page_or_null_sparc64
 #define tb_check_watchpoint tb_check_watchpoint_sparc64
-#define cpu_io_recompile cpu_io_recompile_sparc64
 #define tb_flush_jmp_cache tb_flush_jmp_cache_sparc64
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_sparc64
 #define translator_loop_temp_check translator_loop_temp_check_sparc64
@@ -1307,6 +1325,8 @@
 #define tlb_reset_dirty_by_vaddr tlb_reset_dirty_by_vaddr_sparc64
 #define helper_stqcx_le_parallel helper_stqcx_le_parallel_sparc64
 #define helper_stqcx_be_parallel helper_stqcx_be_parallel_sparc64
+#define uc_lazy_flags_changed uc_lazy_flags_changed_sparc64
+#define uc_lazy_flags_value uc_lazy_flags_value_sparc64
 #define helper_compute_psr helper_compute_psr_sparc64
 #define helper_compute_C_icc helper_compute_C_icc_sparc64
 #define cpu_sparc_set_id cpu_sparc_set_id_sparc64

@@ -24,7 +24,12 @@
    VMUL (floating-point) with size bit 1 set; Thumb stores with Rn = PC;
    CBZ, CBNZ and IT need Thumb-2.
    Modified by NeverD contributors, 2026-12-24: code callbacks in an IT block
-   see the IT state, and a new PC they give takes effect at once. */
+   see the IT state, and a new PC they give takes effect at once.
+   Modified by NeverD contributors, 2026-12-25: the base register is loaded
+   last; a run can stop inside an IT block; the end of a run calls no WFI
+   hook.
+   Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome; LDC
+   and STC of a coprocessor register are undefined. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -7274,6 +7279,10 @@ static int disas_coproc_insn(DisasContext *s, uint32_t insn)
 
     /* Otherwise treat as a generic register access */
     is64 = (insn & (1 << 25)) == 0;
+    if (is64 && (insn & 0x0fe00000) != 0x0c400000) {
+        /* ldc, stc: neither mrrc nor mcrr */
+        return 1;
+    }
     if (!is64 && ((insn & (1 << 4)) == 0)) {
         /* cdp */
         return 1;
@@ -9122,7 +9131,7 @@ static bool trans_LDRD_rr(DisasContext *s, arg_ldst_rr *a)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_idx = get_mem_index(s);
-    TCGv_i32 addr, tmp;
+    TCGv_i32 addr, tmp, tmp2;
 
     if (!ENABLE_ARCH_5TE) {
         return false;
@@ -9135,13 +9144,15 @@ static bool trans_LDRD_rr(DisasContext *s, arg_ldst_rr *a)
 
     tmp = tcg_temp_new_i32(tcg_ctx);
     gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
-    store_reg(s, a->rt, tmp);
 
     tcg_gen_addi_i32(tcg_ctx, addr, addr, 4);
 
-    tmp = tcg_temp_new_i32(tcg_ctx);
-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
-    store_reg(s, a->rt + 1, tmp);
+    tmp2 = tcg_temp_new_i32(tcg_ctx);
+    gen_aa32_ld_i32(s, tmp2, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
+
+    /* The first may be the base, which a fault of the second load leaves. */
+    store_reg(s, a->rt, tmp);
+    store_reg(s, a->rt + 1, tmp2);
 
     /* LDRD w/ base writeback is undefined if the registers overlap.  */
     op_addr_rr_post(s, a, addr, -4);
@@ -9280,19 +9291,21 @@ static bool op_ldrd_ri(DisasContext *s, arg_ldst_ri *a, int rt2)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int mem_idx = get_mem_index(s);
-    TCGv_i32 addr, tmp;
+    TCGv_i32 addr, tmp, tmp2;
 
     addr = op_addr_ri_pre(s, a);
 
     tmp = tcg_temp_new_i32(tcg_ctx);
     gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
-    store_reg(s, a->rt, tmp);
 
     tcg_gen_addi_i32(tcg_ctx, addr, addr, 4);
 
-    tmp = tcg_temp_new_i32(tcg_ctx);
-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
-    store_reg(s, rt2, tmp);
+    tmp2 = tcg_temp_new_i32(tcg_ctx);
+    gen_aa32_ld_i32(s, tmp2, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
+
+    /* The first may be the base, which a fault of the second load leaves. */
+    store_reg(s, a->rt, tmp);
+    store_reg(s, rt2, tmp2);
 
     /* LDRD w/ base writeback is undefined if the registers overlap.  */
     op_addr_ri_post(s, a, addr, -4);
@@ -10566,14 +10579,14 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a, int min_n)
 
         tmp = tcg_temp_new_i32(tcg_ctx);
         gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN | s->be_data);
-        if (user) {
+        if (i == a->rn) {
+            loaded_var = tmp;
+            loaded_base = true;
+        } else if (user) {
             tmp2 = tcg_const_i32(tcg_ctx, i);
             gen_helper_set_user_reg(tcg_ctx, tcg_ctx->cpu_env, tmp2, tmp);
             tcg_temp_free_i32(tcg_ctx, tmp2);
             tcg_temp_free_i32(tcg_ctx, tmp);
-        } else if (i == a->rn) {
-            loaded_var = tmp;
-            loaded_base = true;
         } else if (i == 15 && exc_return) {
             store_pc_exc_ret(s, tmp);
         } else {
@@ -10588,7 +10601,12 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a, int min_n)
 
     op_addr_block_post(s, a, addr, n);
 
-    if (loaded_base) {
+    if (loaded_base && user) {
+        tmp2 = tcg_const_i32(tcg_ctx, a->rn);
+        gen_helper_set_user_reg(tcg_ctx, tcg_ctx->cpu_env, tmp2, loaded_var);
+        tcg_temp_free_i32(tcg_ctx, tmp2);
+        tcg_temp_free_i32(tcg_ctx, loaded_var);
+    } else if (loaded_base) {
         /* Note that we reject base == pc above.  */
         store_reg(s, a->rn, loaded_var);
     }
@@ -11575,6 +11593,17 @@ static void arm_post_translate_insn(DisasContext *dc)
     translator_loop_temp_check(&dc->base);
 }
 
+/* Unicorn: the run ends in front of the next instruction. */
+static void gen_end_run(DisasContext *dc)
+{
+    TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+
+    gen_set_condexec(dc);
+    gen_set_pc_im(dc, dc->base.pc_next);
+    gen_helper_uc_end_run(tcg_ctx, tcg_ctx->cpu_env);
+    dc->base.is_jmp = DISAS_NORETURN;
+}
+
 static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -11587,8 +11616,7 @@ static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(dc->uc, dcbase->pc_next)) {
-        // imitate WFI instruction to halt emulation
-        dcbase->is_jmp = DISAS_WFI;
+        gen_end_run(dc);
     } else {
         dc->pc_curr = dc->base.pc_next;
         insn = arm_ldl_code(env, dc->base.pc_next, dc->sctlr_b);
@@ -11604,7 +11632,7 @@ static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         //
         // See discussion here: https://github.com/unicorn-engine/unicorn/issues/1536
         if (dc->uc->invalid_error) {
-            dcbase->is_jmp = DISAS_WFI;
+            gen_end_run(dc);
             return;
         }
 
@@ -11664,23 +11692,6 @@ static bool thumb_insn_is_unconditional(DisasContext *s, uint32_t insn)
     return false;
 }
 
-/* After a callback that waits for the end of an IT block to stop: leave
- * only for a new PC the callback gave. */
-static void gen_exit_for_new_pc(TCGContext *tcg_ctx)
-{
-    TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
-    TCGv pc = tcg_const_tl(tcg_ctx, 0);
-    TCGv_i32 check_exit_address = tcg_const_i32(tcg_ctx, 0);
-    TCGv_i32 deferred = tcg_const_i32(tcg_ctx, 1);
-
-    gen_helper_check_exit_request(tcg_ctx, puc, pc, check_exit_address,
-                                  deferred);
-    tcg_temp_free_i32(tcg_ctx, deferred);
-    tcg_temp_free_i32(tcg_ctx, check_exit_address);
-    tcg_temp_free(tcg_ctx, pc);
-    tcg_temp_free_ptr(tcg_ctx, puc);
-}
-
 static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -11697,8 +11708,7 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(uc, dcbase->pc_next)) {
-        // imitate WFI instruction to halt emulation
-        dcbase->is_jmp = DISAS_WFI;
+        gen_end_run(dc);
         return;
     }
 
@@ -11726,12 +11736,6 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         }
     }
     
-    // Unicorn:
-    //   We can't stop in the middle of the IT block.
-    //   In other words, treat the whole IT block as
-    //   a single instruction.
-    uc->no_exit_request = (dc->condexec_mask != 0);
-
     // Unicorn: trace this instruction on request
     insn_size = is_16bit ? 2 : 4;
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, dc->base.pc_next - insn_size)) {
@@ -11739,20 +11743,17 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         // Sync PC in advance
         gen_set_pc_im(dc, dc->base.pc_next - insn_size);
 
-        if (uc->no_exit_request) {
-            /* The callback sees the IT state, which the block keeps to
-             * itself until it ends. A stop waits for the IT block's end,
-             * but a new PC the callback gives takes effect at once. */
-            TCGv_i32 zero;
-            gen_set_condexec(dc);
-            gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX | UC_HOOK_FLAG_NO_STOP, uc, dc->base.pc_next - insn_size);
-            gen_exit_for_new_pc(tcg_ctx);
-            zero = tcg_const_i32(tcg_ctx, 0);
+        /* The callback sees the IT state, which the block keeps to itself
+         * until it ends, and can stop the run inside an IT block: the next
+         * run goes on there with that state. */
+        gen_set_condexec(dc);
+        gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX, uc,
+                         dc->base.pc_next - insn_size);
+        // the callback might want to stop emulation immediately
+        check_exit_request(tcg_ctx);
+        if (dc->condexec_mask) {
+            TCGv_i32 zero = tcg_const_i32(tcg_ctx, 0);
             store_cpu_field(tcg_ctx, zero, condexec_bits);
-        } else {
-            gen_uc_tracecode(tcg_ctx, insn_size, UC_HOOK_CODE_IDX, uc, dc->base.pc_next - insn_size);
-            // the callback might want to stop emulation immediately
-            check_exit_request(tcg_ctx);
         }
     }
 
@@ -11970,10 +11971,10 @@ void restore_state_to_opc(CPUARMState *env, TranslationBlock *tb,
     if (is_a64(env)) {
         env->pc = data[0];
         env->condexec_bits = 0;
-        env->exception.syndrome = data[2] << ARM_INSN_START_WORD2_SHIFT;
+        env->exception.insn_syndrome = data[2] << ARM_INSN_START_WORD2_SHIFT;
     } else {
         env->regs[15] = data[0];
         env->condexec_bits = data[1];
-        env->exception.syndrome = data[2] << ARM_INSN_START_WORD2_SHIFT;
+        env->exception.insn_syndrome = data[2] << ARM_INSN_START_WORD2_SHIFT;
     }
 }

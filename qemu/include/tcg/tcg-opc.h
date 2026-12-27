@@ -3,6 +3,8 @@
  *
  * Copyright (c) 2008 Fabrice Bellard
  *
+ * Modified by NeverD contributors, 2026-12-25: reload_globals.
+ *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
  * in the Software without restriction, including without limitation the rights
@@ -28,6 +30,8 @@
 
 /* predefined ops */
 DEF(discard, 1, 0, 0, TCG_OPF_NOT_PRESENT)
+/* the globals may have changed: what follows reads them again */
+DEF(reload_globals, 0, 0, 0, TCG_OPF_NOT_PRESENT)
 DEF(set_label, 0, 0, 1, TCG_OPF_BB_END | TCG_OPF_NOT_PRESENT)
 
 /* variable number of parameters */

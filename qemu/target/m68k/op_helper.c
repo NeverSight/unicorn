@@ -17,8 +17,12 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Modified by NeverD contributors, 2026-12-23: CMP2, and the PC after a CHK2
-   trap. */
+/* Modified by NeverD contributors, 2026-12-25: CMP2, and the PC after a CHK2
+   trap; CAS2 checks its second store before the first. */
+/* Modified by NeverD contributors, 2026-12-25: a DIVS that overflows does not
+   trap on the host. */
+/* Modified by NeverD contributors, 2026-12-26: RTE is a helper that can start
+   over, and finds the frame behind a throwaway one on the right stack. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -26,57 +30,76 @@
 #include "exec/cpu_ldst.h"
 
 
-static void cf_rte(CPUM68KState *env)
+static void cf_rte(CPUM68KState *env, uintptr_t ra)
 {
-    uint32_t sp;
-    uint32_t fmt;
+    uint32_t sp = env->aregs[7];
+    const uint32_t fmt = cpu_ldl_mmuidx_ra(env, sp, MMU_KERNEL_IDX, ra);
+    const uint32_t pc = cpu_ldl_mmuidx_ra(env, sp + 4, MMU_KERNEL_IDX, ra);
 
-    sp = env->aregs[7];
-    fmt = cpu_ldl_mmuidx_ra(env, sp, MMU_KERNEL_IDX, 0);
-    env->pc = cpu_ldl_mmuidx_ra(env, sp + 4, MMU_KERNEL_IDX, 0);
     sp |= (fmt >> 28) & 3;
     env->aregs[7] = sp + 8;
-
+    env->pc = pc;
     cpu_m68k_set_sr(env, fmt);
 }
 
-static void m68k_rte(CPUM68KState *env)
+static void m68k_rte(CPUM68KState *env, uintptr_t ra)
 {
-    uint32_t sp;
-    uint16_t fmt;
+    int stack = env->current_sp;
+    uint32_t stacks[ARRAY_SIZE(env->sp)];
+    uint32_t pc;
     uint16_t sr;
+    unsigned format = 0;
 
-    sp = env->aregs[7];
-throwaway:
-    sr = cpu_lduw_mmuidx_ra(env, sp, MMU_KERNEL_IDX, 0);
-    sp += 2;
-    env->pc = cpu_ldl_mmuidx_ra(env, sp, MMU_KERNEL_IDX, 0);
-    sp += 4;
-    if (m68k_feature(env, M68K_FEATURE_QUAD_MULDIV)) {
-        /*  all except 68000 */
-        fmt = cpu_lduw_mmuidx_ra(env, sp, MMU_KERNEL_IDX, 0);
-        sp += 2;
-        switch (fmt >> 12) {
-        case 0:
-            break;
-        case 1:
-            env->aregs[7] = sp;
-            cpu_m68k_set_sr(env, sr);
-            goto throwaway;
-        case 2:
-        case 3:
-            sp += 4;
-            break;
-        case 4:
-            sp += 8;
-            break;
-        case 7:
-            sp += 52;
+    memcpy(stacks, env->sp, sizeof(stacks));
+    stacks[stack] = env->aregs[7];
+    do {
+        uint32_t *sp;
+
+        if (format == 1) {
+            /* A throwaway frame: the next one is on the stack that the SR in
+             * it selects. */
+            stack = m68k_active_stack(env, sr);
+        }
+        sp = &stacks[stack];
+        sr = cpu_lduw_mmuidx_ra(env, *sp, MMU_KERNEL_IDX, ra);
+        pc = cpu_ldl_mmuidx_ra(env, *sp + 2, MMU_KERNEL_IDX, ra);
+        if (!m68k_feature(env, M68K_FEATURE_QUAD_MULDIV)) {
+            /* the 68000 */
+            *sp += 6;
             break;
         }
-    }
-    env->aregs[7] = sp;
+        format = cpu_lduw_mmuidx_ra(env, *sp + 6, MMU_KERNEL_IDX, ra) >> 12;
+        *sp += 8;
+        switch (format) {
+        case 2:
+        case 3:
+            *sp += 4;
+            break;
+        case 4:
+            *sp += 8;
+            break;
+        case 7:
+            *sp += 52;
+            break;
+        }
+    } while (format == 1);
+
+    memcpy(env->sp, stacks, sizeof(stacks));
+    env->aregs[7] = stacks[stack];
+    env->current_sp = stack;
+    env->pc = pc;
     cpu_m68k_set_sr(env, sr);
+}
+
+/* It reads all that it needs before it changes anything, and can start over
+ * behind an access that has failed, or whose callback has stopped the run. */
+void HELPER(rte)(CPUM68KState *env)
+{
+    if (m68k_feature(env, M68K_FEATURE_M68000)) {
+        m68k_rte(env, GETPC());
+    } else {
+        cf_rte(env, GETPC());
+    }
 }
 
 static void cf_interrupt_all(CPUM68KState *env, int is_hw)
@@ -93,10 +116,6 @@ static void cf_interrupt_all(CPUM68KState *env, int is_hw)
 
     if (!is_hw) {
         switch (cs->exception_index) {
-        case EXCP_RTE:
-            /* Return from an exception.  */
-            cf_rte(env);
-            return;
         case EXCP_HALT_INSN:
             cs->halted = 1;
             cs->exception_index = EXCP_HLT;
@@ -180,10 +199,6 @@ static void m68k_interrupt_all(CPUM68KState *env, int is_hw)
 
     if (!is_hw) {
         switch (cs->exception_index) {
-        case EXCP_RTE:
-            /* Return from an exception.  */
-            m68k_rte(env);
-            return;
         case EXCP_TRAP0:
         case EXCP_TRAP0 + 1:
         case EXCP_TRAP0 + 2:
@@ -450,8 +465,14 @@ void HELPER(divsw)(CPUM68KState *env, int destr, int32_t den)
     if (den == 0) {
         raise_exception_ra(env, EXCP_DIV0, GETPC());
     }
-    quot = num / den;
-    rem = num % den;
+    if (den == -1 && num == INT32_MIN) {
+        /* An overflow, at which the host's own division would trap. */
+        quot = num;
+        rem = 0;
+    } else {
+        quot = num / den;
+        rem = num % den;
+    }
 
     env->cc_c = 0; /* always cleared, even if overflow */
     if (quot != (int16_t)quot) {
@@ -506,10 +527,20 @@ void HELPER(divsl)(CPUM68KState *env, int numr, int regr, int32_t den)
     if (den == 0) {
         raise_exception_ra(env, EXCP_DIV0, GETPC());
     }
+    env->cc_c = 0; /* always cleared, even if overflow */
+    if (den == -1 && num == INT32_MIN) {
+        /* The host's own division would trap. */
+        env->cc_v = -1;
+        /*
+         * real 68040 keeps N and unset Z on overflow,
+         * whereas documentation says "undefined"
+         */
+        env->cc_z = 1;
+        return;
+    }
     quot = num / den;
     rem = num % den;
 
-    env->cc_c = 0;
     env->cc_z = quot;
     env->cc_n = quot;
     env->cc_v = 0;
@@ -570,8 +601,14 @@ void HELPER(divsll)(CPUM68KState *env, int numr, int regr, int32_t den)
     if (den == 0) {
         raise_exception_ra(env, EXCP_DIV0, GETPC());
     }
-    quot = num / den;
-    rem = num % den;
+    if (den == -1 && num == INT64_MIN) {
+        /* An overflow, at which the host's own division would trap. */
+        quot = num;
+        rem = 0;
+    } else {
+        quot = num / den;
+        rem = num % den;
+    }
 
     env->cc_c = 0; /* always cleared, even if overflow */
     if (quot != (int32_t)quot) {
@@ -597,6 +634,21 @@ void HELPER(divsll)(CPUM68KState *env, int numr, int regr, int32_t den)
 }
 
 /* We're executing in a serial context -- no need to be atomic.  */
+/* CAS2 stores two operands. A fault at the second store has the instruction
+ * start over, and must find the first operand as it was: it is checked before
+ * either is stored. */
+static void cas2_check_store(CPUM68KState *env, uint32_t addr, int size,
+                             uintptr_t ra)
+{
+    const int mmu_idx = cpu_mmu_index(env, false);
+    const int size1 = MIN(size, (int)-(addr | TARGET_PAGE_MASK));
+
+    probe_write(env, addr, size1, mmu_idx, ra);
+    if (size1 < size) {
+        probe_write(env, addr + size1, size - size1, mmu_idx, ra);
+    }
+}
+
 void HELPER(cas2w)(CPUM68KState *env, uint32_t regs, uint32_t a1, uint32_t a2)
 {
     uint32_t Dc1 = extract32(regs, 9, 3);
@@ -613,6 +665,7 @@ void HELPER(cas2w)(CPUM68KState *env, uint32_t regs, uint32_t a1, uint32_t a2)
     l1 = cpu_lduw_data_ra(env, a1, ra);
     l2 = cpu_lduw_data_ra(env, a2, ra);
     if (l1 == c1 && l2 == c2) {
+        cas2_check_store(env, a2, 2, ra);
         cpu_stw_data_ra(env, a1, u1, ra);
         cpu_stw_data_ra(env, a2, u2, ra);
     }
@@ -676,6 +729,7 @@ static void do_cas2l(CPUM68KState *env, uint32_t regs, uint32_t a1, uint32_t a2,
         l1 = cpu_ldl_data_ra(env, a1, ra);
         l2 = cpu_ldl_data_ra(env, a2, ra);
         if (l1 == c1 && l2 == c2) {
+            cas2_check_store(env, a2, 4, ra);
             cpu_stl_data_ra(env, a1, u1, ra);
             cpu_stl_data_ra(env, a2, u2, ra);
         }

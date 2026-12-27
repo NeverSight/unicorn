@@ -4,7 +4,9 @@
 #ifndef UNICORN_ARCH_POSTFIX
 #define UNICORN_ARCH_POSTFIX _tricore
 #endif
-#define gen_helper_check_exit_request gen_helper_check_exit_request_tricore
+#define leave_for_new_pc leave_for_new_pc_tricore
+#define leave_to_begin_again leave_to_begin_again_tricore
+#define leave_at_hook leave_at_hook_tricore
 #define unicorn_fill_tlb unicorn_fill_tlb_tricore
 #define reg_read reg_read_tricore
 #define reg_write reg_write_tricore
@@ -437,6 +439,9 @@
 #define tcg_tb_foreach tcg_tb_foreach_tricore
 #define tcg_nb_tbs tcg_nb_tbs_tricore
 #define tcg_region_reset_all tcg_region_reset_all_tricore
+#define tcg_code_reset_to tcg_code_reset_to_tricore
+#define tcg_suspend tcg_suspend_tricore
+#define tcg_resume tcg_resume_tricore
 #define tcg_region_init tcg_region_init_tricore
 #define tcg_code_size tcg_code_size_tricore
 #define tcg_code_capacity tcg_code_capacity_tricore
@@ -597,6 +602,20 @@
 #define tcg_gen_goto_tb tcg_gen_goto_tb_tricore
 #define tcg_gen_lookup_and_goto_ptr tcg_gen_lookup_and_goto_ptr_tricore
 #define check_exit_request check_exit_request_tricore
+#define uc_ask uc_ask_tricore
+#define uc_fetch_again uc_fetch_again_tricore
+#define uc_publish_run uc_publish_run_tricore
+#define helper_check_count helper_check_count_tricore
+#define helper_check_entry helper_check_entry_tricore
+#define helper_check_slot_entry helper_check_slot_entry_tricore
+#define helper_check_reported helper_check_reported_tricore
+#define helper_check_stop helper_check_stop_tricore
+#define helper_check_slot helper_check_slot_tricore
+#define helper_check_new_pc helper_check_new_pc_tricore
+#define helper_uc_traceslot helper_uc_traceslot_tricore
+#define uc_insn_changes uc_insn_changes_tricore
+#define uc_insn_start uc_insn_start_tricore
+#define uc_helper_accesses uc_helper_accesses_tricore
 #define tcg_gen_qemu_ld_i32 tcg_gen_qemu_ld_i32_tricore
 #define tcg_gen_qemu_st_i32 tcg_gen_qemu_st_i32_tricore
 #define tcg_gen_qemu_ld_i64 tcg_gen_qemu_ld_i64_tricore
@@ -1284,7 +1303,6 @@
 #define tb_check_code tb_check_code_tricore
 #define ram_page_or_null ram_page_or_null_tricore
 #define tb_check_watchpoint tb_check_watchpoint_tricore
-#define cpu_io_recompile cpu_io_recompile_tricore
 #define tb_flush_jmp_cache tb_flush_jmp_cache_tricore
 #define tcg_flush_softmmu_tlb tcg_flush_softmmu_tlb_tricore
 #define translator_loop_temp_check translator_loop_temp_check_tricore

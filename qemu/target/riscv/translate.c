@@ -17,7 +17,9 @@
  */
 /* Modified by NeverD contributors, 2026-12-25: reserved compressed encodings;
    the Zba, Zbb, Zbc and Zbs extensions; the Zicond, Zimop, Zcmop, Zicbom,
-   Zicboz, Zcb, Zfa, Zfhmin and Zawrs extensions. */
+   Zicboz, Zcb, Zfa, Zfhmin and Zawrs extensions.
+   Modified by NeverD contributors, 2026-12-26: an instruction that crosses
+   into the next page begins a block. */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -893,6 +895,17 @@ static bool riscv_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
     return true;
 }
 
+/* Whether the instruction in the last halfword of a page goes on in the next
+ * page. It begins a block: a fault at its second half would else be raised
+ * while the block is translated, and undo the instructions in front of it. */
+static bool insn_crosses_page(CPURISCVState *env, DisasContext *ctx)
+{
+    const uint16_t insn = translator_lduw(ctx->uc->tcg_ctx, env,
+                                          ctx->base.pc_next);
+
+    return extract16(insn, 0, 2) == 3;
+}
+
 static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
@@ -949,7 +962,9 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
             target_ulong page_start;
 
             page_start = ctx->base.pc_first & TARGET_PAGE_MASK;
-            if (ctx->base.pc_next - page_start >= TARGET_PAGE_SIZE) {
+            if (ctx->base.pc_next - page_start >= TARGET_PAGE_SIZE ||
+                (ctx->base.pc_next - page_start == TARGET_PAGE_SIZE - 2 &&
+                 insn_crosses_page(env, ctx))) {
                 ctx->base.is_jmp = DISAS_TOO_MANY;
             }
         }

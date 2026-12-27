@@ -1,0 +1,224 @@
+/* Original tests of registers that memory callbacks write, NeverD
+ * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
+ * tests. */
+#include "unicorn_test.h"
+
+/* A register that a memory callback writes holds for the code behind the
+ * access, also when the access is made by a helper and the translator has the
+ * register in a host one. Each program adds 1 to a register, accesses memory
+ * and copies the register. */
+enum { Code = 0x10000, Data = 0x20000, Size = 0x4000, Written = 0x1234 };
+
+struct program {
+    const char *name;
+    uc_arch arch;
+    int mode, cpu;
+    int written, copy;
+    int base[2]; /* point to memory */
+    unsigned size;
+    const char *code;
+};
+
+#define X86 UC_ARCH_X86, UC_MODE_64, -1
+#define ARM64 UC_ARCH_ARM64, UC_MODE_ARM
+#define ARM UC_ARCH_ARM, UC_MODE_ARM, -1
+#define S390X UC_ARCH_S390X, UC_MODE_BIG_ENDIAN, -1
+#define PPC32 UC_ARCH_PPC, UC_MODE_PPC32 | UC_MODE_BIG_ENDIAN, -1
+#define M68K UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, UC_CPU_M68K_M68040
+#define SPARC32 UC_ARCH_SPARC, UC_MODE_SPARC32 | UC_MODE_BIG_ENDIAN, -1
+#define SPARC64 UC_ARCH_SPARC, UC_MODE_SPARC64 | UC_MODE_BIG_ENDIAN, -1
+#define MIPS32 UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_LITTLE_ENDIAN, -1
+#define RISCV64 UC_ARCH_RISCV, UC_MODE_RISCV64, -1
+#define CODE(bytes) sizeof(bytes) - 1, bytes
+
+/* add rbx, 1; the access; mov rdx, rbx */
+#define X86_CODE(bytes) CODE("\x48\x83\xc3\1" bytes "\x48\x89\xda")
+#define X86_REGS UC_X86_REG_RBX, UC_X86_REG_RDX, {UC_X86_REG_RDI}
+/* add x3, x3, #1; the access; mov x4, x3 */
+#define ARM64_CODE(bytes) CODE("\x63\4\0\x91" bytes "\xe4\3\3\xaa")
+#define ARM64_REGS UC_ARM64_REG_X3, UC_ARM64_REG_X4, {UC_ARM64_REG_X1}
+/* add r3, r3, #1; the access; mov r4, r3 */
+#define ARM_CODE(bytes) CODE("\1\x30\x83\xe2" bytes "\3\x40\xa0\xe1")
+#define ARM_REGS UC_ARM_REG_R3, UC_ARM_REG_R4, {UC_ARM_REG_R1}
+/* ahi %r3, 1; the access; lgr %r5, %r3 */
+#define S390X_CODE(bytes) CODE("\xa7\x3a\0\1" bytes "\xb9\4\0\x53")
+#define S390X_REGS                                                             \
+    UC_S390X_REG_R3, UC_S390X_REG_R5, {UC_S390X_REG_R2, UC_S390X_REG_R4}
+/* addi 3, 3, 1; the access; mr 5, 3 */
+#define PPC_CODE(bytes) CODE("\x38\x63\0\1" bytes "\x7c\x65\x1b\x78")
+#define PPC_REGS UC_PPC_REG_3, UC_PPC_REG_5, {UC_PPC_REG_4}
+/* addq.l #1, %d3; the access; move.l %d3, %d5 */
+#define M68K_CODE(bytes) CODE("\x52\x83" bytes "\x2a\3")
+#define M68K_REGS UC_M68K_REG_D3, UC_M68K_REG_D5, {UC_M68K_REG_A0}
+/* add %g3, 1, %g3; the access; mov %g3, %g4 */
+#define SPARC_CODE(bytes) CODE("\x86\0\xe0\1" bytes "\x88\x10\0\3")
+#define SPARC_REGS UC_SPARC_REG_G3, UC_SPARC_REG_G4, {UC_SPARC_REG_G2}
+/* addiu $3, $3, 1; the access; move $4, $3 */
+#define MIPS_CODE(bytes) CODE("\1\0\x63\x24" bytes "\x25\x20\x60\0")
+#define MIPS_REGS UC_MIPS_REG_3, UC_MIPS_REG_4, {UC_MIPS_REG_5}
+/* addi x3, x3, 1; the access; mv x4, x3 */
+#define RISCV_CODE(bytes) CODE("\x93\x81\x11\0" bytes "\x13\x82\1\0")
+#define RISCV_REGS UC_RISCV_REG_X3, UC_RISCV_REG_X4, {UC_RISCV_REG_X5}
+
+static const struct program programs[] = {
+    {"x86 mov", X86, X86_REGS, X86_CODE("\x48\x89\7")},
+    {"x86 fxsave", X86, X86_REGS, X86_CODE("\x0f\xae\7")},
+    {"x86 fxrstor", X86, X86_REGS, X86_CODE("\x0f\xae\x0f")},
+    {"x86 fstp m80", X86, X86_REGS, X86_CODE("\xdb\x3f")},
+    {"arm64 dc zva", ARM64, -1, ARM64_REGS, ARM64_CODE("\x21\x74\x0b\xd5")},
+    {"arm64 str", ARM64, -1, ARM64_REGS, ARM64_CODE("\x20\0\0\xf9")},
+    {"arm64 casp", ARM64, UC_CPU_ARM64_MAX, ARM64_REGS,
+     ARM64_CODE("\x26\x7c\x28\x48")},
+    {"arm64 ldxp; stxp", ARM64, -1, ARM64_REGS,
+     ARM64_CODE("\x26\x7c\x7f\xc8\x26\x1c\x25\xc8")},
+    {"arm strd", ARM, ARM_REGS, ARM_CODE("\xf0\x60\xc1\xe1")},
+    {"arm ldr", ARM, ARM_REGS, ARM_CODE("\0\0\x91\xe5")},
+    {"arm strb", ARM, ARM_REGS, ARM_CODE("\0\0\xc1\xe5")},
+    {"s390x mvc", S390X, S390X_REGS, S390X_CODE("\xd2\7\x20\0\x40\0")},
+    {"s390x clc", S390X, S390X_REGS, S390X_CODE("\xd5\x0a\x20\0\x40\0")},
+    {"s390x xc", S390X, S390X_REGS, S390X_CODE("\xd7\x0a\x20\0\x40\0")},
+    {"s390x stg", S390X, S390X_REGS, S390X_CODE("\xe3\0\x20\0\0\x24")},
+    {"ppc dcbz", PPC32, PPC_REGS, PPC_CODE("\x7c\0\x27\xec")},
+    {"ppc stmw", PPC32, PPC_REGS, PPC_CODE("\xbf\xa4\0\0")},
+    {"ppc stw", PPC32, PPC_REGS, PPC_CODE("\x90\4\0\0")},
+    {"m68k move", M68K, M68K_REGS, M68K_CODE("\x20\x80")},
+    {"m68k bfset", M68K, M68K_REGS, M68K_CODE("\xee\xd0\0\x08")},
+    {"m68k movem", M68K, M68K_REGS, M68K_CODE("\x48\xd0\0\xc3")},
+    {"sparc32 st", SPARC32, SPARC_REGS, SPARC_CODE("\xc2\x20\x80\0")},
+    {"sparc32 std", SPARC32, SPARC_REGS, SPARC_CODE("\xd0\x38\x80\0")},
+    {"sparc64 lduba, no fault", SPARC64, SPARC_REGS,
+     SPARC_CODE("\xc2\x88\x90\x40")},
+    {"mips swl", MIPS32, MIPS_REGS, MIPS_CODE("\3\0\xa2\xa8")},
+    {"mips ll; sc", MIPS32, MIPS_REGS, MIPS_CODE("\0\0\xa2\xc0\0\0\xa2\xe0")},
+    {"riscv sd", RISCV64, RISCV_REGS, RISCV_CODE("\x23\xb0\x12\0")},
+    {"riscv amoadd.d", RISCV64, RISCV_REGS, RISCV_CODE("\x2f\xb3\x12\0")},
+};
+
+static struct {
+    int written;
+    unsigned calls;
+} c;
+
+static void on_access(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                      int64_t value, void *user_data)
+{
+    const uint64_t written = Written;
+
+    if (c.calls++ == 0) {
+        OK(uc_reg_write(uc, c.written, &written));
+    }
+}
+
+static uc_engine *open_program(const struct program *p)
+{
+    const uint64_t old = 5;
+    uc_engine *uc;
+
+    OK(uc_open(p->arch, p->mode, &uc));
+    if (p->cpu >= 0) {
+        OK(uc_ctl_set_cpu_model(uc, p->cpu));
+    }
+    OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Size, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, p->code, p->size));
+    for (unsigned i = 0; i < 2 && p->base[i]; i++) {
+        const uint64_t data = Data + 0x800 + 0x1000 * i;
+
+        OK(uc_reg_write(uc, p->base[i], &data));
+    }
+    OK(uc_reg_write(uc, p->written, &old));
+    return uc;
+}
+
+static void check(const struct program *p, int type)
+{
+    uint64_t written = 0, copy = 0;
+    uc_engine *uc = open_program(p);
+    uc_hook hook;
+
+    c.written = p->written;
+    c.calls = 0;
+    OK(uc_hook_add(uc, &hook, type, on_access, NULL, 1, 0));
+    OK(uc_emu_start(uc, Code, Code + p->size, 0, 0));
+    OK(uc_reg_read(uc, p->written, &written));
+    OK(uc_reg_read(uc, p->copy, &copy));
+    OK(uc_close(uc));
+    if (c.calls) {
+        TEST_CHECK((uint32_t)written == Written && (uint32_t)copy == Written);
+        TEST_MSG("%s, the callback of a %s: the register is %llx, its copy "
+                 "%llx",
+                 p->name, type == UC_HOOK_MEM_READ ? "read" : "write",
+                 (unsigned long long)written, (unsigned long long)copy);
+    }
+}
+
+static void test_callback_register_writes(void)
+{
+    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); i++) {
+        if (uc_arch_supported(programs[i].arch)) {
+            unsigned calls;
+
+            check(&programs[i], UC_HOOK_MEM_WRITE);
+            calls = c.calls;
+            check(&programs[i], UC_HOOK_MEM_READ);
+            TEST_CHECK(calls + c.calls);
+            TEST_MSG("%s accesses no memory", programs[i].name);
+        }
+    }
+}
+
+enum { Registers = 512, Width = 64 };
+
+static void on_nothing(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                       int64_t value, void *user_data)
+{
+}
+
+static void read_registers(const struct program *p, bool hooked,
+                           uint8_t values[Registers][Width])
+{
+    uc_engine *uc = open_program(p);
+    uc_hook hook;
+
+    if (hooked) {
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                       on_nothing, NULL, 1, 0));
+    }
+    OK(uc_emu_start(uc, Code, Code + p->size, 0, 0));
+    memset(values, 0, Registers * Width);
+    for (int i = 1; i < Registers; i++) {
+        /* Not every number is that of a register. */
+        uc_reg_read(uc, i, values[i]);
+    }
+    OK(uc_close(uc));
+}
+
+/* A callback that does nothing leaves every register as it is without one,
+ * also those that tell of the last exception. */
+static void test_idle_callback(void)
+{
+    static uint8_t plain[Registers][Width], again[Registers][Width],
+        hooked[Registers][Width];
+
+    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); i++) {
+        const struct program *p = &programs[i];
+
+        if (!uc_arch_supported(p->arch)) {
+            continue;
+        }
+        read_registers(p, false, plain);
+        read_registers(p, false, again);
+        read_registers(p, true, hooked);
+        for (int j = 1; j < Registers; j++) {
+            /* A clock differs from run to run. */
+            const bool same = !memcmp(plain[j], again[j], Width);
+
+            TEST_CHECK(!same || !memcmp(plain[j], hooked[j], Width));
+            TEST_MSG("%s: register %d differs", p->name, j);
+        }
+    }
+}
+
+TEST_LIST = {{"test_callback_register_writes", test_callback_register_writes},
+             {"test_idle_callback", test_idle_callback},
+             {NULL, NULL}};

@@ -1324,6 +1324,14 @@ if(UNICORN_HAS_X86)
         test_x86_loop_targets
         test_x86_branch_targets
         test_ctl_cache_arguments)
+    list(APPEND UNICORN_TEST_FILE
+        test_x86_cmpxchg_flags
+        test_x86_resume_flag
+        test_x86_null_selectors
+        test_x86_segment_limits
+        test_x86_segment_write_requests
+        test_x86_string_ports
+    )
 endif()
 if(UNICORN_HAS_ARM)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_ARM)
@@ -1331,6 +1339,7 @@ if(UNICORN_HAS_ARM)
     set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_arm)
     target_link_libraries(arm-softmmu PRIVATE unicorn-common)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm test_arm_cp_regs test_arm_alignment test_arm_vcmla test_arm_be32_data test_arm_m_exception_return test_arm_neon_align test_arm_neon_decode test_arm_t32)
+    list(APPEND UNICORN_TEST_FILE test_arm_it_stops)
 endif()
 if(UNICORN_HAS_AARCH64)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_ARM64)
@@ -1338,13 +1347,17 @@ if(UNICORN_HAS_AARCH64)
     set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_arm64)
     target_link_libraries(aarch64-softmmu PRIVATE unicorn-common)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm64 test_arm64_pauth_load test_arm64_state_writes test_arm64_fp16_decode test_arm64_sys_hook_skip test_arm64_acquire_release_align test_arm64_sbo_fields test_arm64_fp16_simd test_arm64_cssc)
+    list(APPEND UNICORN_TEST_FILE test_arm64_dc_zva)
 endif()
 if(UNICORN_HAS_M68K)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_M68K)
     set(UNICORN_LINK_LIBRARIES ${UNICORN_LINK_LIBRARIES} m68k-softmmu)
     set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_m68k)
     target_link_libraries(m68k-softmmu PRIVATE unicorn-common)
-    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_m68k test_m68k_hook_flags test_m68k_models test_m68k_rte test_m68k_fpu_decode test_m68k_user_mode test_m68k_operands test_m68k_fpu_regs)
+    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_m68k test_m68k_hook_flags test_m68k_models test_m68k_rte test_m68k_fpu_decode test_m68k_user_mode test_m68k_operands test_m68k_fpu_regs test_m68k_control_registers)
+    list(APPEND UNICORN_TEST_FILE test_m68k_memory_shifts)
+    list(APPEND UNICORN_TEST_FILE test_m68k_flag_order)
+    list(APPEND UNICORN_TEST_FILE test_m68k_stack_pointers)
 endif()
 if(UNICORN_HAS_MIPS)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_MIPS -DUNICORN_HAS_MIPSEL -DUNICORN_HAS_MIPS64 -DUNICORN_HAS_MIPS64EL)
@@ -1354,7 +1367,7 @@ if(UNICORN_HAS_MIPS)
     target_link_libraries(mipsel-softmmu PRIVATE unicorn-common)
     target_link_libraries(mips64-softmmu PRIVATE unicorn-common)
     target_link_libraries(mips64el-softmmu PRIVATE unicorn-common)
-    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_mips test_mips_msa_integer test_mips_dsp_zero test_mips64_dsp_extract test_mips_scalar_fp test_mips_stop_pc test_mips_hook_state test_mips_translation test_mips_exception_pc test_mips_dsp_regs test_mips_reserved_lsa test_mips64_srav test_mips64r6_ginvt test_mips_msa_regs test_mips_split_store)
+    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_mips test_mips_msa_integer test_mips_dsp_zero test_mips64_dsp_extract test_mips_scalar_fp test_mips_stop_pc test_mips_hook_state test_mips_translation test_mips_exception_pc test_mips_dsp_regs test_mips_reserved_lsa test_mips64_srav test_mips64r6_ginvt test_mips_msa_regs test_mips_split_store test_mips_reserved_branches test_nanomips_branches test_mips_shadow_registers)
 endif()
 if(UNICORN_HAS_SPARC)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_SPARC)
@@ -1362,7 +1375,7 @@ if(UNICORN_HAS_SPARC)
     set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_sparc)
     target_link_libraries(sparc-softmmu PRIVATE unicorn-common)
     target_link_libraries(sparc64-softmmu PRIVATE unicorn-common)
-    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_sparc test_sparc_state test_sparc_hooks test_sparc_rcond test_sparc_asi test_sparc_exception_pc test_sparc64_context test_sparc_regs test_sparc64_v9)
+    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_sparc test_sparc_state test_sparc_hooks test_sparc_rcond test_sparc_asi test_sparc_exception_pc test_sparc64_context test_sparc_regs test_sparc64_v9 test_sparc_couples test_sparc_carry test_sparc64_block_registers test_sparc32_asis)
 endif()
 if(UNICORN_HAS_PPC)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_PPC)
@@ -1370,7 +1383,7 @@ if(UNICORN_HAS_PPC)
     set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_ppc)
     target_link_libraries(ppc-softmmu PRIVATE unicorn-common)
     target_link_libraries(ppc64-softmmu PRIVATE unicorn-common)
-    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_ppc test_ppc_models test_ppc_exception_pc test_ppc_xer test_ppc_fp_rounding test_ppc_altivec_decode test_ppc_invalid_forms test_ppc_g4_optional test_ppc_vector_regs test_ppc64_power9 test_ppc_context)
+    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_ppc test_ppc_models test_ppc_exception_pc test_ppc_xer test_ppc_fp_rounding test_ppc_altivec_decode test_ppc_invalid_forms test_ppc_g4_optional test_ppc_vector_regs test_ppc64_power9 test_ppc_context test_ppc_spe_shifts)
 endif()
 if(UNICORN_HAS_RISCV)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_RISCV)
@@ -1379,6 +1392,7 @@ if(UNICORN_HAS_RISCV)
     target_link_libraries(riscv32-softmmu PRIVATE unicorn-common)
     target_link_libraries(riscv64-softmmu PRIVATE unicorn-common)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_riscv test_riscv_csr test_riscv_exception_pc test_riscv_rvc_reserved test_riscv_zb test_riscv_fma_invalid test_riscv_rva23 test_riscv_fminmax)
+    list(APPEND UNICORN_TEST_FILE test_riscv_zero_halfword)
 endif()
 if (UNICORN_HAS_S390X)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_S390X)
@@ -1386,6 +1400,11 @@ if (UNICORN_HAS_S390X)
     set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_s390x)
     target_link_libraries(s390x-softmmu PRIVATE unicorn-common)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_s390x test_s390x_hook_flags test_s390x_unmapped test_s390x_lae test_s390x_cvb_mc test_s390x_operands test_s390x_bfp test_s390x_vector_fixes test_s390x_rotate_cksm test_s390x_trap_vrep test_s390x_vector_convert test_s390x_mie)
+    list(APPEND UNICORN_TEST_FILE test_s390x_clock)
+    list(APPEND UNICORN_TEST_FILE test_s390x_execute)
+    list(APPEND UNICORN_TEST_FILE test_s390x_io_answers)
+    list(APPEND UNICORN_TEST_FILE test_s390x_overlapping_moves)
+    list(APPEND UNICORN_TEST_FILE test_s390x_translate)
 endif()
 if (UNICORN_HAS_TRICORE)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_TRICORE)
@@ -1404,6 +1423,31 @@ endif()
 if(UNICORN_HAS_X86 OR UNICORN_HAS_ARM OR UNICORN_HAS_AARCH64)
     list(APPEND UNICORN_TEST_FILE test_count_one)
 endif()
+# Of all the targets that the library has
+list(APPEND UNICORN_TEST_FILE
+    test_access_callbacks
+    test_arm_run_end_wfi
+    test_cache_request
+    test_division_overflow
+    test_callback_flags
+    test_callback_registers
+    test_delay_slots
+    test_insn_hooks
+    test_invalid_handled
+    test_arm_system_registers
+    test_helper_stops
+    test_lookup_callbacks
+    test_page_crossing
+    test_code_taken
+    test_count_end
+    test_hook_ranges
+    test_nested_run
+    test_nested_state
+    test_restart
+    test_run_end_blocks
+    test_stop_threads
+    test_syscall_resume
+)
 set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_ctl)
 
 if(UNICORN_TRACER)

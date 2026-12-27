@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-25: the checks of translated code,
+ * on every target. */
 DEF_HELPER_FLAGS_2(div_i32, TCG_CALL_NO_RWG_SE, s32, s32, s32)
 DEF_HELPER_FLAGS_2(rem_i32, TCG_CALL_NO_RWG_SE, s32, s32, s32)
 DEF_HELPER_FLAGS_2(divu_i32, TCG_CALL_NO_RWG_SE, i32, i32, i32)
@@ -260,4 +262,11 @@ DEF_HELPER_FLAGS_4(gvec_leu64, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, i32)
 
 DEF_HELPER_FLAGS_5(gvec_bitsel, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, ptr, i32)
 
-DEF_HELPER_4(check_exit_request, void, ptr, tl, i32, i32)
+DEF_HELPER_1(check_count, void, env)
+DEF_HELPER_2(check_entry, void, env, tl)
+DEF_HELPER_2(check_slot_entry, void, env, tl)
+DEF_HELPER_2(check_reported, void, env, tl)
+DEF_HELPER_1(check_stop, void, env)
+DEF_HELPER_1(check_slot, void, env)
+DEF_HELPER_1(check_new_pc, void, env)
+DEF_HELPER_4(uc_traceslot, void, env, i32, i32, i64)

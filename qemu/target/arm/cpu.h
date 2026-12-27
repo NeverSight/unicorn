@@ -19,7 +19,8 @@
 
 /* Modified by NeverD contributors, 2026-12-22: BE32 data endianness.
    Modified by NeverD contributors, 2026-12-23: ID_AA64ISAR2 and the common
-   short sequence compression feature. */
+   short sequence compression feature.
+   Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -540,6 +541,9 @@ typedef struct CPUARMState {
         uint32_t fsr; /* AArch32 format fault status register info */
         uint64_t vaddress; /* virtual addr associated with exception, if any */
         uint32_t target_el; /* EL the exception should be targeted for */
+        /* What restore_state_to_opc knows of a data abort's syndrome. It is
+         * called for hooks as well, which are no exception. */
+        uint32_t insn_syndrome;
         /* If we implement EL2 we will also need to store information
          * about the intermediate physical address for stage 2 faults.
          */

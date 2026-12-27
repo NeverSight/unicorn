@@ -3,6 +3,8 @@
  * Modified by NeverD contributors, 2026-12-19: track populated jump-cache groups.
  * Modified by NeverD contributors, 2026-12-24: the jump cache is cleared when a
  * run first needs it.
+ * Modified by NeverD contributors, 2026-12-25: whether the instruction that
+ * runs can start over.
  *
  * Copyright (c) 2012 SUSE LINUX Products GmbH
  *
@@ -144,6 +146,10 @@ typedef struct CPUClass {
  * for this CPU and return to its top level loop (even in non-icount mode).
  * This allows a single read-compare-cbranch-write sequence to test
  * for both decrementer underflow and exceptions.
+ *
+ * Unicorn does not count instructions here. Its low 16 bits say whether the
+ * current run has a list of exits (uc_ctl_set_exits), which the start of
+ * each block has to look its address up in: see cpu_publish_run.
  */
 typedef union IcountDecr {
     uint32_t u32;
@@ -335,6 +341,29 @@ struct CPUState {
     // Set to force TCG to stop executing linked TBs for this
     // CPU and return to its top level loop.
     volatile sig_atomic_t tcg_exit_req;
+
+    /* Whether a stop that a memory hook asks for can leave the instruction
+     * in front of the access, for the next run to start it over. Generated
+     * code writes UC_INSN_IN_HELPER around the call of a C helper that
+     * accesses memory, and clears the second byte with it. Such a helper
+     * sets that one once it has changed something, always, so that it need
+     * not ask; it means nothing outside of the call. */
+    uint8_t uc_insn_state;
+    uint8_t uc_helper_changed;
+};
+
+enum {
+    /* It has done nothing yet that it would not do again. */
+    UC_INSN_STARTS_OVER,
+    /* So it has if uc_helper_changed is clear. */
+    UC_INSN_IN_HELPER,
+    /* It has stored what it calculated from what it had read. */
+    UC_INSN_CHANGED,
+    /* It has done what cannot be done again, and does not leave for a new PC
+     * from a hook either: INS has read its port. */
+    UC_INSN_COMPLETES,
+    /* It is fetched again and starts over: see uc_fetch_again. */
+    UC_INSN_FETCHED,
 };
 
 #define CPU(obj) ((CPUState *)(obj))
