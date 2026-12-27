@@ -1,0 +1,218 @@
+/* Original tests of the translation of addresses, for programs and for the
+ * API, NeverD contributors, 2026-12-27. Licensed under the same terms as the
+ * Unicorn unit tests. */
+#include "unicorn_test.h"
+
+static uint64_t read_reg(uc_engine *uc, int reg)
+{
+    uint64_t value = 0;
+
+    OK(uc_reg_read(uc, reg, &value));
+    return value;
+}
+
+static void write_reg(uc_engine *uc, int reg, uint64_t value)
+{
+    OK(uc_reg_write(uc, reg, &value));
+}
+
+enum { Wide = 0x40000000 };
+static const uint64_t behind_4g = 0x300000000;
+
+static bool map_behind_4g(uc_engine *uc, uint64_t address, uc_mem_type type,
+                          uc_tlb_entry *entry, void *user_data)
+{
+    entry->paddr = address < Wide ? address : address - Wide + behind_4g;
+    entry->perms = UC_PROT_ALL;
+    return true;
+}
+
+struct told {
+    unsigned calls;
+    uint64_t address;
+};
+
+static void on_access(uc_engine *uc, uc_mem_type type, uint64_t address,
+                      int size, int64_t value, void *user_data)
+{
+    struct told *told = user_data;
+
+    told->calls++;
+    told->address = address;
+}
+
+/* A physical address can be wider than the registers. */
+static void test_wide_physical_address(void)
+{
+    static const struct {
+        const char *name;
+        uc_arch arch;
+        int mode, base;
+        unsigned size;
+        const char *load, *store;
+    } targets[] = {
+        {"x86-32", UC_ARCH_X86, UC_MODE_32, UC_X86_REG_EBX, 2, "\x8b\x0b",
+         "\x89\x0b"},
+        {"ARM", UC_ARCH_ARM, UC_MODE_ARM, UC_ARM_REG_R3, 4, "\x00\x10\x93\xe5",
+         "\x00\x10\x83\xe5"},
+        {"MIPS", UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN,
+         UC_MIPS_REG_4, 4, "\x8c\x85\x00\x00", "\xac\x85\x00\x00"},
+        {"RISC-V 32", UC_ARCH_RISCV, UC_MODE_RISCV32, UC_RISCV_REG_A2, 4,
+         "\x83\x25\x06\x00", "\x23\x20\xb6\x00"},
+        {"PowerPC", UC_ARCH_PPC, UC_MODE_PPC32 | UC_MODE_BIG_ENDIAN,
+         UC_PPC_REG_4, 4, "\x80\xa4\x00\x00", "\x90\xa4\x00\x00"},
+        {"SPARC", UC_ARCH_SPARC, UC_MODE_SPARC32 | UC_MODE_BIG_ENDIAN,
+         UC_SPARC_REG_O1, 4, "\xd4\x02\x40\x00", "\xd4\x22\x40\x00"},
+    };
+    enum { Size = 0x4000, Run = 0x2000, At = 0x120 };
+
+    for (size_t i = 0; i < sizeof(targets) / sizeof(*targets); i++) {
+        char low[4] = "", bytes[4] = "";
+        const unsigned size = targets[i].size;
+        struct told told = {0};
+        uint64_t physical = 0;
+        uc_engine *uc;
+        uc_hook hook;
+
+        if (!uc_arch_supported(targets[i].arch)) {
+            continue;
+        }
+        OK(uc_open(targets[i].arch, targets[i].mode, &uc));
+        OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, map_behind_4g, NULL, 1, 0));
+        OK(uc_mem_map(uc, 0, Size, UC_PROT_ALL));
+        OK(uc_mem_map(uc, behind_4g, Size, UC_PROT_ALL));
+
+        OK(uc_vmem_translate(uc, Wide + At, UC_PROT_READ, &physical));
+        TEST_CHECK(physical == behind_4g + At);
+        TEST_MSG("%s: %llx", targets[i].name, (unsigned long long)physical);
+        OK(uc_vmem_write(uc, Wide + At, UC_PROT_WRITE, "wide", 4));
+        OK(uc_mem_read(uc, At, low, 4));
+        OK(uc_mem_read(uc, behind_4g + At, bytes, 4));
+        TEST_CHECK(!memcmp(low, "\0\0\0", 4) && !memcmp(bytes, "wide", 4));
+        TEST_MSG("%s: wrote %.4s to %x, %.4s to %llx", targets[i].name, low, At,
+                 bytes, (unsigned long long)behind_4g + At);
+        memset(bytes, 0, sizeof(bytes));
+        OK(uc_vmem_read(uc, Wide + At, UC_PROT_READ, bytes, 4));
+        TEST_CHECK(!memcmp(bytes, "wide", 4));
+        TEST_MSG("%s: read %.4s", targets[i].name, bytes);
+
+        /* The program loads the bytes and stores them over others. */
+        OK(uc_mem_write(uc, Run, targets[i].load, size));
+        OK(uc_mem_write(uc, Run + size, targets[i].store, size));
+        write_reg(uc, targets[i].base, Wide + At);
+        OK(uc_emu_start(uc, Run, Run + size, 0, 0));
+        OK(uc_mem_write(uc, behind_4g + At, "????", 4));
+        OK(uc_emu_start(uc, Run + size, Run + 2 * size, 0, 0));
+        OK(uc_mem_read(uc, At, low, 4));
+        OK(uc_mem_read(uc, behind_4g + At, bytes, 4));
+        TEST_CHECK(!memcmp(low, "\0\0\0", 4) && !memcmp(bytes, "wide", 4));
+        TEST_MSG("%s: stored %.4s to %x, %.4s to %llx", targets[i].name, low,
+                 At, bytes, (unsigned long long)behind_4g + At);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                       on_access, &told, 1, 0));
+        for (unsigned access = 1; access <= 2; access++) {
+            OK(uc_emu_start(uc, Run + size * (access - 1), Run + size * access,
+                            0, 0));
+            TEST_CHECK(told.calls == access && told.address == behind_4g + At);
+            TEST_MSG("%s: access %u, a hook told %u times, of %llx",
+                     targets[i].name, access, told.calls,
+                     (unsigned long long)told.address);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+static void put32(uc_engine *uc, uint64_t address, uint32_t value,
+                  bool big_endian)
+{
+    uint8_t bytes[4];
+
+    for (int i = 0; i < 4; i++) {
+        bytes[i] = (uint8_t)(value >> (big_endian ? 24 - 8 * i : 8 * i));
+    }
+    OK(uc_mem_write(uc, address, bytes, sizeof(bytes)));
+}
+
+/* The page tables of RISC-V 32 and SPARC V8 have wider addresses in them, and
+ * can be there themselves. */
+static void test_page_tables_behind_4g(void)
+{
+    enum { Run = 0x10000, Size = 0x4000, At = 0x120, Value = 0x01020304 };
+    const uint64_t tables = behind_4g + 0x1000000;
+    uint64_t result;
+    uint8_t bytes[4];
+    uc_engine *uc;
+
+    if (uc_arch_supported(UC_ARCH_RISCV)) {
+        /* lw a1, 0(a2); addi a1, a1, 1; sw a1, 4(a2) */
+        static const char code[] = "\x83\x25\x06\x00\x93\x85\x15\x00"
+                                   "\x23\x22\xb6\x00";
+
+        OK(uc_open(UC_ARCH_RISCV, UC_MODE_RISCV32, &uc));
+        OK(uc_mem_map(uc, 0, Size, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Run, Size, UC_PROT_ALL));
+        OK(uc_mem_map(uc, behind_4g, Size, UC_PROT_ALL));
+        OK(uc_mem_map(uc, tables, Size, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Run, code, sizeof(code) - 1));
+        put32(uc, behind_4g + At, Value, false);
+        /* one page of 4 MB, valid, for reads and writes, used and written */
+        put32(uc, tables + (Wide >> 22) * 4, (uint32_t)(behind_4g >> 2) | 0xc7,
+              false);
+        write_reg(uc, UC_RISCV_REG_SATP, 0x80000000 | tables >> 12);
+        /* data accesses of the machine mode are made as in supervisor mode */
+        write_reg(uc, UC_RISCV_REG_MSTATUS, 1 << 17 | 1 << 11);
+        write_reg(uc, UC_RISCV_REG_A2, Wide + At);
+        OK(uc_emu_start(uc, Run, Run + sizeof(code) - 1, 0, 0));
+        result = read_reg(uc, UC_RISCV_REG_A1);
+        TEST_CHECK(result == Value + 1);
+        TEST_MSG("RISC-V: %llx", (unsigned long long)result);
+        OK(uc_mem_read(uc, behind_4g + At + 4, bytes, 4));
+        TEST_CHECK(!memcmp(bytes, "\5\3\2\1", 4));
+        TEST_MSG("RISC-V: stored %02x%02x%02x%02x", bytes[0], bytes[1],
+                 bytes[2], bytes[3]);
+        OK(uc_close(uc));
+    }
+    if (uc_arch_supported(UC_ARCH_SPARC)) {
+        /* sta %o0, [%g1] 4; sta %o3, [%g0] 4; ld [%o1], %o2; add %o2, 1, %o2;
+         * st %o2, [%o1 + 4]: the table of the contexts, translation on */
+        static const char code[] = "\xd0\xa0\x40\x80"
+                                   "\xd6\xa0\x00\x80"
+                                   "\xd4\x02\x40\x00\x94\x02\xa0\x01"
+                                   "\xd4\x22\x60\x04";
+        const uint64_t level1 = tables + 0x400;
+
+        OK(uc_open(UC_ARCH_SPARC, UC_MODE_SPARC32 | UC_MODE_BIG_ENDIAN, &uc));
+        OK(uc_ctl_set_cpu_model(uc, UC_CPU_SPARC32_TI_SUPERSPARC_II));
+        OK(uc_mem_map(uc, 0, Size, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Run, Size, UC_PROT_ALL));
+        OK(uc_mem_map(uc, behind_4g, Size, UC_PROT_ALL));
+        OK(uc_mem_map(uc, tables, Size, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Run, code, sizeof(code) - 1));
+        put32(uc, behind_4g + At, Value, true);
+        put32(uc, tables, (uint32_t)(level1 >> 4) | 1, true);
+        /* pages of 16 MB, for all accesses: the code, and the data */
+        put32(uc, level1, 0x6e, true);
+        put32(uc, level1 + (Wide >> 24) * 4, (uint32_t)(behind_4g >> 4) | 0x6e,
+              true);
+        write_reg(uc, UC_SPARC_REG_PSR, 0x80); /* supervisor mode */
+        write_reg(uc, UC_SPARC_REG_G1, 0x100);
+        write_reg(uc, UC_SPARC_REG_O0, tables >> 4);
+        write_reg(uc, UC_SPARC_REG_O3, 1);
+        write_reg(uc, UC_SPARC_REG_O1, Wide + At);
+        OK(uc_emu_start(uc, Run, Run + sizeof(code) - 1, 0, 0));
+        result = read_reg(uc, UC_SPARC_REG_O2);
+        TEST_CHECK(result == Value + 1);
+        TEST_MSG("SPARC: %llx", (unsigned long long)result);
+        OK(uc_mem_read(uc, behind_4g + At + 4, bytes, 4));
+        TEST_CHECK(!memcmp(bytes, "\1\2\3\5", 4));
+        TEST_MSG("SPARC: stored %02x%02x%02x%02x", bytes[0], bytes[1], bytes[2],
+                 bytes[3]);
+        OK(uc_close(uc));
+    }
+}
+
+TEST_LIST = {
+    {"test_wide_physical_address", test_wide_physical_address},
+    {"test_page_tables_behind_4g", test_page_tables_behind_4g},
+    {NULL, NULL}};

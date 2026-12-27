@@ -2,6 +2,7 @@
  *  Sparc MMU helpers
  *
  *  Copyright (c) 2003-2005 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-27: tables above 4 GB.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -94,7 +95,7 @@ static int get_physical_address(CPUSPARCState *env, hwaddr *physical,
 
     /* SPARC reference MMU table walk: Context table->L1->L2->PTE */
     /* Context base + context number */
-    pde_ptr = (env->mmuregs[1] << 4) + (env->mmuregs[2] << 2);
+    pde_ptr = ((hwaddr)env->mmuregs[1] << 4) + (env->mmuregs[2] << 2);
     pde = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, pde_ptr, MEMTXATTRS_UNSPECIFIED, &result);
     if (result != MEMTX_OK) {
         return 4 << 2; /* Translation fault, L = 0 */
@@ -109,7 +110,7 @@ static int get_physical_address(CPUSPARCState *env, hwaddr *physical,
     case 3: /* Reserved */
         return 4 << 2;
     case 1: /* L0 PDE */
-        pde_ptr = ((address >> 22) & ~3) + ((pde & ~3) << 4);
+        pde_ptr = ((address >> 22) & ~3) + ((hwaddr)(pde & ~3) << 4);
         pde = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, pde_ptr,
                                 MEMTXATTRS_UNSPECIFIED, &result);
         if (result != MEMTX_OK) {
@@ -123,7 +124,7 @@ static int get_physical_address(CPUSPARCState *env, hwaddr *physical,
         case 3: /* Reserved */
             return (1 << 8) | (4 << 2);
         case 1: /* L1 PDE */
-            pde_ptr = ((address & 0xfc0000) >> 16) + ((pde & ~3) << 4);
+            pde_ptr = ((address & 0xfc0000) >> 16) + ((hwaddr)(pde & ~3) << 4);
             pde = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, pde_ptr,
                                     MEMTXATTRS_UNSPECIFIED, &result);
             if (result != MEMTX_OK) {
@@ -137,7 +138,8 @@ static int get_physical_address(CPUSPARCState *env, hwaddr *physical,
             case 3: /* Reserved */
                 return (2 << 8) | (4 << 2);
             case 1: /* L2 PDE */
-                pde_ptr = ((address & 0x3f000) >> 10) + ((pde & ~3) << 4);
+                pde_ptr =
+                    ((address & 0x3f000) >> 10) + ((hwaddr)(pde & ~3) << 4);
                 pde = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, pde_ptr,
                                         MEMTXATTRS_UNSPECIFIED, &result);
                 if (result != MEMTX_OK) {
@@ -270,8 +272,7 @@ target_ulong mmu_probe(CPUSPARCState *env, target_ulong address, int mmulev)
      */
 
     /* Context base + context number */
-    pde_ptr = (hwaddr)(env->mmuregs[1] << 4) +
-        (env->mmuregs[2] << 2);
+    pde_ptr = ((hwaddr)env->mmuregs[1] << 4) + (env->mmuregs[2] << 2);
     pde = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, pde_ptr, MEMTXATTRS_UNSPECIFIED, &result);
     if (result != MEMTX_OK) {
         return 0;
@@ -287,7 +288,7 @@ target_ulong mmu_probe(CPUSPARCState *env, target_ulong address, int mmulev)
         if (mmulev == 3) {
             return pde;
         }
-        pde_ptr = ((address >> 22) & ~3) + ((pde & ~3) << 4);
+        pde_ptr = ((address >> 22) & ~3) + ((hwaddr)(pde & ~3) << 4);
         pde = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, pde_ptr,
                                 MEMTXATTRS_UNSPECIFIED, &result);
         if (result != MEMTX_OK) {
@@ -305,7 +306,7 @@ target_ulong mmu_probe(CPUSPARCState *env, target_ulong address, int mmulev)
             if (mmulev == 2) {
                 return pde;
             }
-            pde_ptr = ((address & 0xfc0000) >> 16) + ((pde & ~3) << 4);
+            pde_ptr = ((address & 0xfc0000) >> 16) + ((hwaddr)(pde & ~3) << 4);
             pde = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, pde_ptr,
                                     MEMTXATTRS_UNSPECIFIED, &result);
             if (result != MEMTX_OK) {
@@ -323,7 +324,8 @@ target_ulong mmu_probe(CPUSPARCState *env, target_ulong address, int mmulev)
                 if (mmulev == 1) {
                     return pde;
                 }
-                pde_ptr = ((address & 0x3f000) >> 10) + ((pde & ~3) << 4);
+                pde_ptr =
+                    ((address & 0x3f000) >> 10) + ((hwaddr)(pde & ~3) << 4);
                 pde = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, pde_ptr,
                                         MEMTXATTRS_UNSPECIFIED, &result);
                 if (result != MEMTX_OK) {

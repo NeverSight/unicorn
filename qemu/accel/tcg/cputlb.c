@@ -19,7 +19,8 @@
  *  request keeps in front of a look-up. A table starts with two slots on x86.
  *  A write hook is told of the bytes that are stored.
  *  Modified by NeverD contributors, 2026-12-27: the last page of the address
- *  space, mapped by the hook of an access.
+ *  space, mapped by the hook of an access; the whole physical address of a
+ *  translation.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1670,7 +1671,7 @@ void *probe_access(CPUArchState *env, target_ulong addr, int size,
 }
 
 bool tlb_vaddr_to_paddr(CPUArchState *env, abi_ptr addr,
-                        MMUAccessType access_type, int mmu_idx, target_ulong *paddr)
+                        MMUAccessType access_type, int mmu_idx, hwaddr *paddr)
 {
     struct uc_struct *uc = env->uc;
     CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);

@@ -1429,6 +1429,7 @@ endif()
 # Of all the targets that the library has
 list(APPEND UNICORN_TEST_FILE
     test_access_callbacks
+    test_address_spaces
     test_arm_run_end_wfi
     test_cache_request
     test_division_overflow
