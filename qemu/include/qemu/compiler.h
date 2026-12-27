@@ -2,6 +2,9 @@
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
+ *
+ * Modified by NeverD contributors, 2026-12-27: forced inlining and checks of
+ * the layout with MSVC.
  */
 
 #ifndef COMPILER_H
@@ -42,11 +45,6 @@ static inline void __builtin___clear_cache(void *beg, void *e)
     FlushInstructionCache(GetCurrentProcess(), start, end - start);
 }
 
-static inline double rint( double x )
-{
-    return floor(x < 0 ? x - 0.5 : x + 0.5);
-}
-
 union MSVC_FLOAT_HACK
 {
    unsigned char Bytes[4];
@@ -71,13 +69,16 @@ static union MSVC_FLOAT_HACK __NAN = {{0x00, 0x00, 0xC0, 0x7F}};
 #define QEMU_NOINLINE __declspec(noinline)
 
 #define QEMU_ALIGN(A, B) __declspec(align(A)) B
+/* Behind a declaration there is no such attribute: what relies on an alignment
+ * uses QEMU_ALIGN. This one is for code and data that are faster with it. */
 #define QEMU_ALIGNED(X)
 
 #define cat(x,y) x ## y
 #define cat2(x,y) cat(x,y)
-#define QEMU_BUILD_BUG_ON(x)
+#define QEMU_BUILD_BUG_MSG(x, msg) \
+    typedef char cat2(qemu_build_bug_on__, __COUNTER__)[(x) ? -1 : 1]
+#define QEMU_BUILD_BUG_ON(x) QEMU_BUILD_BUG_MSG(x, "not expecting: " #x)
 #define QEMU_BUILD_BUG_ON_ZERO(x)
-#define QEMU_BUILD_BUG_MSG(x, msg)
 
 #define GCC_FMT_ATTR(n, m)
 
@@ -85,9 +86,10 @@ static union MSVC_FLOAT_HACK __NAN = {{0x00, 0x00, 0xC0, 0x7F}};
 #define unlikely(x) (x)
 
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define sizeof_field(type, field) sizeof(((type *)0)->field)
 
 #define QEMU_FLATTEN
-#define QEMU_ALWAYS_INLINE  __declspec(inline)
+#define QEMU_ALWAYS_INLINE  __forceinline
 
 #else  // Unix compilers
 

@@ -20,6 +20,8 @@
  * file for a list of people on the GLib Team.  See the ChangeLog
  * files for a list of changes.  These files are distributed with
  * GLib at ftp://ftp.gtk.org/pub/gtk/.
+ *
+ * Modified by NeverD contributors, 2026-12-27: sizes of 64 bits on Windows.
  */
 
 #ifndef __G_TYPES_H__
@@ -57,7 +59,7 @@ typedef unsigned int guint;
 typedef char gchar;
 typedef int gboolean;
 typedef unsigned long gulong;
-typedef unsigned long gsize;
+typedef size_t gsize;
 
 typedef gint            grefcount;
 

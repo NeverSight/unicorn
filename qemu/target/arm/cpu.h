@@ -20,7 +20,9 @@
 /* Modified by NeverD contributors, 2026-12-22: BE32 data endianness.
    Modified by NeverD contributors, 2026-12-23: ID_AA64ISAR2 and the common
    short sequence compression feature.
-   Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome. */
+   Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome.
+   Modified by NeverD contributors, 2026-12-27: the fields of the ID registers
+   and the alignment of the vector registers for MSVC. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -185,13 +187,13 @@ typedef struct {
 #endif
 
 typedef struct ARMVectorReg {
-    uint64_t d[2 * ARM_MAX_VQ] QEMU_ALIGNED(16);
+    QEMU_ALIGN(16, uint64_t d[2 * ARM_MAX_VQ]);
 } ARMVectorReg;
 
 #ifdef TARGET_AARCH64
 /* In AArch32 mode, predicate registers do not exist at all.  */
 typedef struct ARMPredicateReg {
-    uint64_t p[DIV_ROUND_UP(2 * ARM_MAX_VQ, 8)] QEMU_ALIGNED(16);
+    QEMU_ALIGN(16, uint64_t p[DIV_ROUND_UP(2 * ARM_MAX_VQ, 8)]);
 } ARMPredicateReg;
 
 /* In AArch32 mode, PAC keys do not exist at all.  */
@@ -576,7 +578,7 @@ typedef struct CPUARMState {
 #endif
 
         /* We store these fpcsr fields separately for convenience.  */
-        uint32_t qc[4] QEMU_ALIGNED(16);
+        QEMU_ALIGN(16, uint32_t qc[4]);
         int vec_len;
         int vec_stride;
 
@@ -687,6 +689,10 @@ typedef struct CPUARMState {
     // Unicorn engine
     struct uc_struct *uc;
 } CPUARMState;
+
+/* The host's vector loads and stores fault where they are not aligned. */
+QEMU_BUILD_BUG_ON(offsetof(CPUARMState, vfp.zregs) % 16);
+QEMU_BUILD_BUG_ON(offsetof(CPUARMState, vfp.qc) % 16);
 
 /**
  * ARMELChangeHookFn:
@@ -1768,6 +1774,10 @@ FIELD(ID_AA64ISAR1, GPI, 28, 4)
 #define R_ID_AA64ISAR1_SPECRES_SHIFT    40
 #define R_ID_AA64ISAR1_SPECRES_LENGTH   4
 #define R_ID_AA64ISAR1_SPECRES_MASK     MAKE_64BIT_MASK(R_ID_AA64ISAR1_SPECRES_SHIFT, R_ID_AA64ISAR1_SPECRES_LENGTH)
+
+#define R_ID_AA64ISAR2_CSSC_SHIFT       52
+#define R_ID_AA64ISAR2_CSSC_LENGTH      4
+#define R_ID_AA64ISAR2_CSSC_MASK        MAKE_64BIT_MASK(R_ID_AA64ISAR2_CSSC_SHIFT, R_ID_AA64ISAR2_CSSC_LENGTH)
 #else
 FIELD(ID_AA64ISAR1, FRINTTS, 32, 4)
 FIELD(ID_AA64ISAR1, SB, 36, 4)
@@ -1785,7 +1795,7 @@ FIELD(ID_AA64PFR0, ADVSIMD, 20, 4)
 FIELD(ID_AA64PFR0, GIC, 24, 4)
 FIELD(ID_AA64PFR0, RAS, 28, 4)
 #ifdef _MSC_VER
-#define R_ID_AA64PFR0_SVE_SHIFT     60
+#define R_ID_AA64PFR0_SVE_SHIFT     32
 #define R_ID_AA64PFR0_SVE_LENGTH    4
 #define R_ID_AA64PFR0_SVE_MASK      MAKE_64BIT_MASK(R_ID_AA64PFR0_SVE_SHIFT, R_ID_AA64PFR0_SVE_LENGTH)
 #else

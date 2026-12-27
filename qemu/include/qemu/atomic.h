@@ -13,6 +13,8 @@
  *
  * Modified by NeverD contributors, 2026-12-26: barriers between the thread
  * that runs the guest and one that stops it.
+ * Modified by NeverD contributors, 2026-12-27: MSVC's operations have the
+ * width of their operand, and exchange what they are asked to.
  */
 
 #ifndef QEMU_ATOMIC_H
@@ -269,33 +271,98 @@ static inline void smp_mb(void)
 
 /* Provide shorter names for GCC atomic builtins.  */
 #ifdef _MSC_VER
-// these return the new value (so we make it return the previous value)
-#define atomic_fetch_inc(ptr)         ((InterlockedIncrement(ptr))-1)
-#define atomic_fetch_dec(ptr)         ((InterlockedDecrement(ptr))+1)
-#define atomic_fetch_add(ptr, n)      ((InterlockedAdd(ptr,  n))-n)
-#define atomic_fetch_sub(ptr, n)      ((InterlockedAdd(ptr, -n))+n)
-#define atomic_fetch_and(ptr, n)      ((InterlockedAnd(ptr, n)))
-#define atomic_fetch_or(ptr, n)       ((InterlockedOr(ptr, n)))
-#define atomic_fetch_xor(ptr, n)      ((InterlockedXor(ptr, n)))
+/*
+ * The name of an Interlocked function says its width. That of an operand here
+ * is the width of its type: a long has 32 bits, a pointer may have 64.
+ */
+static __forceinline uint64_t msvc_atomic_read(const volatile void *ptr,
+                                               size_t size)
+{
+    switch (size) {
+    case 1:
+        return *(const volatile uint8_t *)ptr;
+    case 2:
+        return *(const volatile uint16_t *)ptr;
+    case 4:
+        return *(const volatile uint32_t *)ptr;
+    default:
+        return *(const volatile uint64_t *)ptr;
+    }
+}
 
-#define atomic_inc_fetch(ptr)         (InterlockedIncrement((long*)(ptr)))
-#define atomic_dec_fetch(ptr)         (InterlockedDecrement((long*)(ptr)))
-#define atomic_add_fetch(ptr, n)      (InterlockedExchangeAdd((long*)ptr, n) + n)
-#define atomic_sub_fetch(ptr, n)      (InterlockedExchangeAdd((long*)ptr, n) - n)
-#define atomic_and_fetch(ptr, n)      (InterlockedAnd((long*)ptr, n) & n)
-#define atomic_or_fetch(ptr, n)       (InterlockedOr((long*)ptr, n) | n)
-#define atomic_xor_fetch(ptr, n)      (InterlockedXor((long*)ptr, n) ^ n)
+/* Returns what was there, whether the new value went in or not. */
+static __forceinline uint64_t
+msvc_atomic_cmpxchg(volatile void *ptr, uint64_t old, uint64_t val, size_t size)
+{
+    switch (size) {
+    case 1:
+        return (uint8_t)_InterlockedCompareExchange8((volatile char *)ptr,
+                                                     (char)val, (char)old);
+    case 2:
+        return (uint16_t)_InterlockedCompareExchange16((volatile short *)ptr,
+                                                       (short)val, (short)old);
+    case 4:
+        return (uint32_t)_InterlockedCompareExchange((volatile long *)ptr,
+                                                     (long)val, (long)old);
+    default:
+        return (uint64_t)_InterlockedCompareExchange64(
+            (volatile __int64 *)ptr, (__int64)val, (__int64)old);
+    }
+}
 
-#define atomic_cmpxchg(ptr, old, new) ((InterlockedCompareExchange(ptr, old, new)))
+#define MSVC_ATOMIC_FETCH(name, result)                                        \
+    static __forceinline uint64_t msvc_atomic_fetch_##name(                    \
+        volatile void *ptr, uint64_t n, size_t size)                           \
+    {                                                                          \
+        uint64_t now = msvc_atomic_read(ptr, size), old;                       \
+                                                                               \
+        do {                                                                   \
+            old = now;                                                         \
+            now = msvc_atomic_cmpxchg(ptr, old, result, size);                 \
+        } while (now != old);                                                  \
+        return old;                                                            \
+    }
+
+MSVC_ATOMIC_FETCH(add, old + n)
+MSVC_ATOMIC_FETCH(sub, old - n)
+MSVC_ATOMIC_FETCH(and, old & n)
+MSVC_ATOMIC_FETCH(or, old | n)
+MSVC_ATOMIC_FETCH(xor, old ^ n)
+#undef MSVC_ATOMIC_FETCH
+
+#define atomic_cmpxchg(ptr, old, new)                                          \
+    msvc_atomic_cmpxchg(ptr, (uint64_t)(old), (uint64_t)(new), sizeof(*(ptr)))
 #define atomic_cmpxchg__nocheck(ptr, old, new)  atomic_cmpxchg(ptr, old, new)
 
-#define atomic_inc(ptr)        ((void) InterlockedIncrement(ptr))
-#define atomic_dec(ptr)        ((void) InterlockedDecrement(ptr))
-#define atomic_add(ptr, n)     ((void) InterlockedAdd(ptr, n))
-#define atomic_sub(ptr, n)     ((void) InterlockedAdd(ptr, -n))
-#define atomic_and(ptr, n)     ((void) InterlockedAnd(ptr, n))
-#define atomic_or(ptr, n)      ((void) InterlockedOr(ptr, n))
-#define atomic_xor(ptr, n)     ((void) InterlockedXor(ptr, n))
+// these return the previous value
+#define atomic_fetch_add(ptr, n)                                               \
+    msvc_atomic_fetch_add(ptr, (uint64_t)(n), sizeof(*(ptr)))
+#define atomic_fetch_sub(ptr, n)                                               \
+    msvc_atomic_fetch_sub(ptr, (uint64_t)(n), sizeof(*(ptr)))
+#define atomic_fetch_and(ptr, n)                                               \
+    msvc_atomic_fetch_and(ptr, (uint64_t)(n), sizeof(*(ptr)))
+#define atomic_fetch_or(ptr, n)                                                \
+    msvc_atomic_fetch_or(ptr, (uint64_t)(n), sizeof(*(ptr)))
+#define atomic_fetch_xor(ptr, n)                                               \
+    msvc_atomic_fetch_xor(ptr, (uint64_t)(n), sizeof(*(ptr)))
+#define atomic_fetch_inc(ptr)         atomic_fetch_add(ptr, 1)
+#define atomic_fetch_dec(ptr)         atomic_fetch_sub(ptr, 1)
+
+#define atomic_add_fetch(ptr, n)      (atomic_fetch_add(ptr, n) + (n))
+#define atomic_sub_fetch(ptr, n)      (atomic_fetch_sub(ptr, n) - (n))
+#define atomic_and_fetch(ptr, n)      (atomic_fetch_and(ptr, n) & (n))
+#define atomic_or_fetch(ptr, n)       (atomic_fetch_or(ptr, n) | (n))
+#define atomic_xor_fetch(ptr, n)      (atomic_fetch_xor(ptr, n) ^ (n))
+#define atomic_inc_fetch(ptr)         atomic_add_fetch(ptr, 1)
+#define atomic_dec_fetch(ptr)         atomic_sub_fetch(ptr, 1)
+
+#define atomic_inc(ptr)        ((void) atomic_fetch_inc(ptr))
+#define atomic_dec(ptr)        ((void) atomic_fetch_dec(ptr))
+#define atomic_add(ptr, n)     ((void) atomic_fetch_add(ptr, n))
+#define atomic_sub(ptr, n)     ((void) atomic_fetch_sub(ptr, n))
+#define atomic_and(ptr, n)     ((void) atomic_fetch_and(ptr, n))
+#define atomic_or(ptr, n)      ((void) atomic_fetch_or(ptr, n))
+#define atomic_xor(ptr, n)     ((void) atomic_fetch_xor(ptr, n))
 #else // GCC/clang
 // these return the previous value
 #define atomic_fetch_inc(ptr)  __sync_fetch_and_add(ptr, 1)

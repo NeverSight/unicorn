@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-27: ASRD of 64-bit elements with
+ * MSVC. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -1134,7 +1136,7 @@ void HELPER(NAME)(void *vd, void *vn, void *vg, uint32_t desc)  \
    toward zero as per signed division.  Therefore before shifting,
    when N is negative, add 2**M-1.  */
 #ifdef _MSC_VER
- #define DO_ASRD(N, M) ((N + (N < 0 ? (1 << M) - 1 : 0)) >> M)
+ #define DO_ASRD(N, M) ((N + (N < 0 ? ((int64_t)1 << M) - 1 : 0)) >> M)
 #else
  #define DO_ASRD(N, M) ((N + (N < 0 ? ((__typeof(N))1 << M) - 1 : 0)) >> M)
 #endif

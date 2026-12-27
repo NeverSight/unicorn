@@ -1,4 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-23: cpu_put_fsr. */
+/* Modified by NeverD contributors, 2026-12-27: a declaration for MSVC. */
 #ifndef SPARC_CPU_H
 #define SPARC_CPU_H
 
@@ -580,11 +581,7 @@ void QEMU_NORETURN sparc_cpu_do_unaligned_access(CPUState *cpu, vaddr addr,
                                                  MMUAccessType access_type,
                                                  int mmu_idx,
                                                  uintptr_t retaddr);
-#ifdef _MSC_VER
-void cpu_raise_exception_ra(CPUSPARCState *, int, uintptr_t);
-#else
-void cpu_raise_exception_ra(CPUSPARCState *, int, uintptr_t) QEMU_NORETURN;
-#endif
+void QEMU_NORETURN cpu_raise_exception_ra(CPUSPARCState *, int, uintptr_t);
 
 #ifndef NO_CPU_IO_DEFS
 /* cpu_init.c */

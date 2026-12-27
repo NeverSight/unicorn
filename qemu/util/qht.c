@@ -1,5 +1,6 @@
 /*
  * Modified by NeverD contributors, 2026-12-19: size the initial block cache on demand.
+ * Modified by NeverD contributors, 2026-12-27: buckets of a line with MSVC.
  * qht.c - QEMU Hash Table, designed to scale for read-mostly workloads.
  *
  * Copyright (C) 2016, Emilio G. Cota <cota@braap.org>
@@ -115,10 +116,10 @@ struct qht_iter {
  * be grabbed first.
  */
 struct qht_bucket {
-    uint32_t hashes[QHT_BUCKET_ENTRIES];
+    QEMU_ALIGN(QHT_BUCKET_ALIGN, uint32_t hashes[QHT_BUCKET_ENTRIES]);
     void *pointers[QHT_BUCKET_ENTRIES];
     struct qht_bucket *next;
-} QEMU_ALIGNED(QHT_BUCKET_ALIGN);
+};
 
 QEMU_BUILD_BUG_ON(sizeof(struct qht_bucket) > QHT_BUCKET_ALIGN);
 

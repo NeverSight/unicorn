@@ -22,7 +22,8 @@
  * along with this program; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-25: the TOD clock.
-   Modified by NeverD contributors, 2026-12-27: access_register_mode. */
+   Modified by NeverD contributors, 2026-12-27: access_register_mode; the
+   alignment of the vector registers for MSVC. */
 
 #ifndef S390X_CPU_H
 #define S390X_CPU_H
@@ -54,7 +55,7 @@ struct CPUS390XState {
      * The floating point registers are part of the vector registers.
      * vregs[0][0] -> vregs[15][0] are 16 floating point registers
      */
-    uint64_t vregs[32][2] QEMU_ALIGNED(16);  /* vector registers */
+    QEMU_ALIGN(16, uint64_t vregs[32][2]); /* vector registers */
     uint32_t aregs[16];    /* access registers */
     uint64_t gscb[4];      /* guarded storage control */
     uint64_t etoken;       /* etoken */
@@ -144,6 +145,9 @@ struct CPUS390XState {
     // Unicorn engine
     struct uc_struct *uc;
 };
+
+/* The host's vector loads and stores fault where they are not aligned. */
+QEMU_BUILD_BUG_ON(offsetof(CPUS390XState, vregs) % 16);
 
 static inline uint64_t *get_freg(CPUS390XState *cs, int nr)
 {

@@ -32,6 +32,16 @@ static uc_engine *open_with(const uint8_t *code, size_t len)
     return uc;
 }
 
+static void write_be64(uc_engine *uc, uint64_t address, uint64_t value)
+{
+    uint8_t bytes[8];
+
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        bytes[i] = (uint8_t)(value >> (56 - 8 * i));
+    }
+    OK(uc_mem_write(uc, address, bytes, sizeof(bytes)));
+}
+
 static void test_s390x_cvb(void)
 {
     /* cvb %r1, 256(%r2) */
@@ -47,10 +57,9 @@ static void test_s390x_cvb(void)
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         uc_engine *uc = open_with(code, sizeof(code));
-        uint64_t be = __builtin_bswap64(cases[i].packed);
         uint64_t r1 = 0xaaaaaaaa55555555ULL;
 
-        OK(uc_mem_write(uc, code_start + 256, &be, 8));
+        write_be64(uc, code_start + 256, cases[i].packed);
         OK(uc_reg_write(uc, UC_S390X_REG_R1, &r1));
         OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
         OK(uc_reg_read(uc, UC_S390X_REG_R1, &r1));
@@ -63,9 +72,8 @@ static void test_s390x_cvb(void)
     /* an invalid digit is a data exception */
     {
         uc_engine *uc = open_with(code, sizeof(code));
-        uint64_t be = __builtin_bswap64(0x00000000001a345cULL);
 
-        OK(uc_mem_write(uc, code_start + 256, &be, 8));
+        write_be64(uc, code_start + 256, 0x00000000001a345cULL);
         OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
         TEST_CHECK(hook_count == 1 && hook_intno == 3);
         OK(uc_close(uc));

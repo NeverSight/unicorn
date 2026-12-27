@@ -4,6 +4,9 @@
  * Copyright (c) 2016-2017 Sagar Karandikar, sagark@eecs.berkeley.edu
  * Copyright (c) 2017-2018 SiFive, Inc.
  *
+ * Modified by NeverD contributors, 2026-12-27: page table entries and masks of
+ * 64 bits on every host.
+ *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms and conditions of the GNU General Public License,
  * version 2 or later, as published by the Free Software Foundation.
@@ -535,18 +538,10 @@ restart:
                     *pte_pa = pte = updated_pte;
 #else
                     target_ulong old_pte =
-#ifdef _MSC_VER
-#if TARGET_LONG_SIZE == 4
-                        atomic_cmpxchg((long *)pte_pa, cpu_to_le32(pte), cpu_to_le32(updated_pte));
-#else
-                        atomic_cmpxchg((long *)pte_pa, cpu_to_le64(pte), cpu_to_le64(updated_pte));
-#endif
-#else
 #if TARGET_LONG_SIZE == 4
                         atomic_cmpxchg(pte_pa, cpu_to_le32(pte), cpu_to_le32(updated_pte));
 #else
                         atomic_cmpxchg(pte_pa, cpu_to_le64(pte), cpu_to_le64(updated_pte));
-#endif
 #endif
                     if (old_pte != pte) {
                         goto restart;
@@ -565,10 +560,12 @@ restart:
                benefit. */
             target_ulong vpn = addr >> PGSHIFT;
             if (i == 0) {
-                *physical = (ppn | (vpn & ((1L << (ptshift + widened)) - 1))) <<
-                             PGSHIFT;
+                *physical =
+                    (ppn | (vpn & (((hwaddr)1 << (ptshift + widened)) - 1)))
+                    << PGSHIFT;
             } else {
-                *physical = (ppn | (vpn & ((1L << ptshift) - 1))) << PGSHIFT;
+                *physical = (ppn | (vpn & (((hwaddr)1 << ptshift) - 1)))
+                            << PGSHIFT;
             }
 
             /* set permissions on the TLB entry */

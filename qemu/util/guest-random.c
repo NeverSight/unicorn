@@ -7,6 +7,9 @@
  * under the terms of the GNU General Public License as published by the Free
  * Software Foundation; either version 2 of the License, or (at your option)
  * any later version.
+ *
+ * Modified by NeverD contributors, 2026-12-27: one generator for every host,
+ * and lengths that are no multiple of four.
  */
 
 #include "qemu/osdep.h"
@@ -19,16 +22,15 @@
 #include <string.h>
 #include <stdint.h>
 
-#ifndef _MSC_VER
-static __thread GRand *thread_rand;
+#ifdef _MSC_VER
+static __declspec(thread) GRand *thread_rand;
 #else
-static bool initialized = false;
+static __thread GRand *thread_rand;
 #endif
 static bool deterministic = true;
 
 static int glib_random_bytes(void *buf, size_t len)
 {
-#ifndef _MSC_VER
     GRand *rand = thread_rand;
     size_t i;
     uint32_t x;
@@ -40,33 +42,12 @@ static int glib_random_bytes(void *buf, size_t len)
 
     for (i = 0; i + 4 <= len; i += 4) {
         x = g_rand_int(rand);
-        __builtin_memcpy(buf + i, &x, 4);
+        memcpy((char *)buf + i, &x, 4);
     }
     if (i < len) {
         x = g_rand_int(rand);
-        __builtin_memcpy(buf + i, &x, i - len);
+        memcpy((char *)buf + i, &x, len - i);
     }
-#else
-    uint32_t x;
-    size_t i;
-
-    if (!initialized) {
-        if (deterministic) {
-            srand(0);
-        } else {
-            srand(time(NULL));
-        }
-
-        for (i = 0; i + 4 <= len; i += 4) {
-            x = rand();
-            memcpy(((uint8_t*)buf) + i, &x, 4);
-        }
-        if (i < len) {
-            x = rand();
-            memcpy(((uint8_t*)buf) + i, &x, i - len);
-        }
-    }
-#endif
     return 0;
 }
 
@@ -92,13 +73,11 @@ uint64_t qemu_guest_random_seed_thread_part1(void)
 
 void qemu_guest_random_seed_thread_part2(uint64_t seed)
 {
-#ifndef _MSC_VER
     g_assert(thread_rand == NULL);
     if (deterministic) {
         thread_rand =
             g_rand_new_with_seed_array((const guint32 *)&seed,
                                        sizeof(seed) / sizeof(guint32));
     }
-#endif
 }
 

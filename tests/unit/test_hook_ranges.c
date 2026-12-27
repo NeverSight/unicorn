@@ -35,7 +35,7 @@ struct calls {
     uint64_t at[Max];
 };
 
-static void tell(struct calls *c, uint64_t at)
+static void record(struct calls *c, uint64_t at)
 {
     if (c->count < Max) {
         c->at[c->count] = at;
@@ -45,13 +45,13 @@ static void tell(struct calls *c, uint64_t at)
 
 static void on_code(uc_engine *uc, uint64_t at, uint32_t size, void *user_data)
 {
-    tell(user_data, at);
+    record(user_data, at);
 }
 
 static void on_memory(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
                       int64_t value, void *user_data)
 {
-    tell(user_data, at);
+    record(user_data, at);
 }
 
 /* What a hook with this range is told, by code that is executed for the first
@@ -90,7 +90,7 @@ static void check(const struct program *p, int type, uint64_t data,
 
     for (unsigned i = 0; i < all->count; i++) {
         if (begin > end || (all->at[i] >= begin && all->at[i] <= end)) {
-            tell(&expected, all->at[i]);
+            record(&expected, all->at[i]);
         }
     }
     TEST_CHECK(told.count == expected.count &&
