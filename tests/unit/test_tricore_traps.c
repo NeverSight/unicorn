@@ -1079,6 +1079,81 @@ static void test_tricore_no_code_in_peripheral_space(void)
     }
 }
 
+typedef struct {
+    uint32_t pc;
+    int calls, wrong;
+} SeenPC;
+
+static void see_pc(uc_engine *uc, uc_mem_type type, uint64_t addr, int size,
+                   int64_t value, void *data)
+{
+    SeenPC *seen = data;
+
+    seen->calls++;
+    seen->wrong += reg(uc, UC_TRICORE_REG_PC) != seen->pc;
+}
+
+/* An instruction that saves or restores a context, behind others in its block:
+ * the PC is its own where an access fails, and in the hooks of its accesses. */
+static void test_tricore_context_pc(void)
+{
+#define UNMAPPED 0x50000400u
+#define UPPER (1u << 20)
+    static const struct {
+        const char *name;
+        uint32_t insn;
+        int reg;
+        bool link, upper, stores;
+    } rows[] = {{"call", 0x0010006d, UC_TRICORE_REG_FCX, true, false, false},
+                {"bisr", 0x000000ad, UC_TRICORE_REG_FCX, true, false, false},
+                {"svlcx", 0x0200000d, UC_TRICORE_REG_FCX, true, false, false},
+                {"ret", 0x0180000d, UC_TRICORE_REG_PCXI, true, true, false},
+                {"rfe", 0x01c0000d, UC_TRICORE_REG_PCXI, true, true, false},
+                {"rslcx", 0x0240000d, UC_TRICORE_REG_PCXI, true, false, false},
+                {"ldlcx", 0x09004049, UC_TRICORE_REG_A4, false, false, false},
+                {"lducx", 0x09404049, UC_TRICORE_REG_A4, false, false, false},
+                {"stlcx", 0x09804049, UC_TRICORE_REG_A4, false, false, true},
+                {"stucx", 0x09c04049, UC_TRICORE_REG_A4, false, false, true}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        /* mov %d1, 1; mov %d2, 2; mov %d3, 3 */
+        const uint32_t insns[] = {0x1000103b, 0x2000203b, 0x3000303b,
+                                  rows[i].insn};
+
+        for (int mapped = 0; mapped < 2; mapped++) {
+            const uint32_t at = mapped ? CSA : UNMAPPED;
+            const uint32_t value =
+                rows[i].link ? csa_link(at) | (rows[i].upper ? UPPER : 0) : at;
+            uc_engine *uc = prepare(insns, sizeof(insns),
+                                    &(const RegValue){rows[i].reg, value}, 1);
+            SeenPC seen = {PC0 + 12};
+            uc_hook hook;
+            uc_err err;
+
+            if (mapped) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                               see_pc, &seen, 1, 0));
+            }
+            err = uc_emu_start(uc, PC0, 0xffffffff, 0, mapped ? 4 : 0);
+            TEST_CHECK(err == (mapped           ? UC_ERR_OK
+                               : rows[i].stores ? UC_ERR_WRITE_UNMAPPED
+                                                : UC_ERR_READ_UNMAPPED));
+            TEST_MSG("%s: %s", rows[i].name, uc_strerror(err));
+            if (mapped) {
+                TEST_CHECK(seen.calls >= 16 && !seen.wrong);
+                TEST_MSG("%s: %d of %d hooks saw another PC", rows[i].name,
+                         seen.wrong, seen.calls);
+            } else {
+                CHECK_REGS(uc, rows[i].name, {UC_TRICORE_REG_PC, PC0 + 12},
+                           {UC_TRICORE_REG_D3, 3});
+            }
+            OK(uc_close(uc));
+        }
+    }
+#undef UNMAPPED
+#undef UPPER
+}
+
 TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_context_depletion", test_tricore_context_depletion},
              {"test_tricore_context_list_end", test_tricore_context_list_end},
@@ -1097,4 +1172,5 @@ TEST_LIST = {{"test_tricore_trapv", test_tricore_trapv},
              {"test_tricore_peripheral_space", test_tricore_peripheral_space},
              {"test_tricore_no_code_in_peripheral_space",
               test_tricore_no_code_in_peripheral_space},
+             {"test_tricore_context_pc", test_tricore_context_pc},
              {NULL, NULL}};
