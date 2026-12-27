@@ -30,9 +30,13 @@
  * see the license comment there.
  */
 
+/* Modified by NeverD contributors, 2026-12-27: aligned memory comes from the
+   heap. */
+
 #include <uc_priv.h>
 
 #include "qemu/osdep.h"
+#include <malloc.h>
 #include <windows.h>
 #include "qemu-common.h"
 #include "sysemu/sysemu.h"
@@ -53,7 +57,7 @@ void *qemu_try_memalign(size_t alignment, size_t size)
     if (!size) {
         abort();
     }
-    ptr = VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_READWRITE);
+    ptr = _aligned_malloc(size, alignment);
     //trace_qemu_memalign(alignment, size, ptr);
     return ptr;
 }
@@ -87,9 +91,7 @@ void *qemu_anon_ram_alloc(struct uc_struct *uc, size_t size, uint64_t *align)
 void qemu_vfree(void *ptr)
 {
     //trace_qemu_vfree(ptr);
-    if (ptr) {
-        VirtualFree(ptr, 0, MEM_RELEASE);
-    }
+    _aligned_free(ptr);
 }
 
 void qemu_anon_ram_free(struct uc_struct *uc, void *ptr, size_t size)
