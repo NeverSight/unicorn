@@ -1838,233 +1838,168 @@ DISAS_INSN(divl)
     set_cc_op(s, CC_OP_FLAGS);
 }
 
-static void bcd_add(TCGContext *tcg_ctx, TCGv dest, TCGv src)
+/*
+ * ABCD, SBCD and NBCD: res = dest + src + X or dest - src - X. bin is the
+ * result as binary numbers, of which each digit that has carried or borrowed,
+ * and in a sum each that is above 9, is corrected by 6. This makes of bytes
+ * that are no packed decimal digits what the chips make of them.
+ */
+static void gen_bcd(DisasContext *s, TCGv res, TCGv bin, TCGv dest, TCGv src,
+                    bool add)
 {
-    TCGv t0, t1;
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv six = tcg_temp_new(tcg_ctx);
+    TCGv tmp = tcg_temp_new(tcg_ctx);
 
-    /*
-     * dest10 = dest10 + src10 + X
-     *
-     *        t1 = src
-     *        t2 = t1 + 0x066
-     *        t3 = t2 + dest + X
-     *        t4 = t2 ^ dest
-     *        t5 = t3 ^ t4
-     *        t6 = ~t5 & 0x110
-     *        t7 = (t6 >> 2) | (t6 >> 3)
-     *        return t3 - t7
-     */
+    /* The carries out of the digits are the carries into bits 4 and 8. */
+    tcg_gen_xor_i32(tcg_ctx, six, dest, src);
+    if (add) {
+        tcg_gen_add_i32(tcg_ctx, bin, dest, src);
+        tcg_gen_add_i32(tcg_ctx, bin, bin, QREG_CC_X);
+        tcg_gen_addi_i32(tcg_ctx, tmp, bin, 0x66);
+        tcg_gen_xor_i32(tcg_ctx, tmp, tmp, bin);
+        tcg_gen_xor_i32(tcg_ctx, six, six, bin);
+        tcg_gen_or_i32(tcg_ctx, six, six, tmp);
+    } else {
+        tcg_gen_sub_i32(tcg_ctx, bin, dest, src);
+        tcg_gen_sub_i32(tcg_ctx, bin, bin, QREG_CC_X);
+        tcg_gen_xor_i32(tcg_ctx, six, six, bin);
+    }
 
-    /*
-     * t1 = (src + 0x066) + dest + X
-     *    = result with some possible exceding 0x6
-     */
-
-    t0 = tcg_const_i32(tcg_ctx, 0x066);
-    tcg_gen_add_i32(tcg_ctx, t0, t0, src);
-
-    t1 = tcg_temp_new(tcg_ctx);
-    tcg_gen_add_i32(tcg_ctx, t1, t0, dest);
-    tcg_gen_add_i32(tcg_ctx, t1, t1, QREG_CC_X);
-
-    /* we will remove exceding 0x6 where there is no carry */
-
-    /*
-     * t0 = (src + 0x0066) ^ dest
-     *    = t1 without carries
-     */
-
-    tcg_gen_xor_i32(tcg_ctx, t0, t0, dest);
-
-    /*
-     * extract the carries
-     * t0 = t0 ^ t1
-     *    = only the carries
-     */
-
-    tcg_gen_xor_i32(tcg_ctx, t0, t0, t1);
-
-    /*
-     * generate 0x1 where there is no carry
-     * and for each 0x10, generate a 0x6
-     */
-
-    tcg_gen_shri_i32(tcg_ctx, t0, t0, 3);
-    tcg_gen_not_i32(tcg_ctx, t0, t0);
-    tcg_gen_andi_i32(tcg_ctx, t0, t0, 0x22);
-    tcg_gen_add_i32(tcg_ctx, dest, t0, t0);
-    tcg_gen_add_i32(tcg_ctx, dest, dest, t0);
-    tcg_temp_free(tcg_ctx, t0);
-
-    /*
-     * remove the exceding 0x6
-     * for digits that have not generated a carry
-     */
-
-    tcg_gen_sub_i32(tcg_ctx, dest, t1, dest);
-    tcg_temp_free(tcg_ctx, t1);
+    /* 0x10 makes 0x06, and 0x100 makes 0x60 */
+    tcg_gen_andi_i32(tcg_ctx, six, six, 0x110);
+    tcg_gen_shri_i32(tcg_ctx, tmp, six, 3);
+    tcg_gen_shri_i32(tcg_ctx, six, six, 1);
+    tcg_gen_sub_i32(tcg_ctx, six, six, tmp);
+    if (add) {
+        tcg_gen_add_i32(tcg_ctx, res, bin, six);
+    } else {
+        tcg_gen_sub_i32(tcg_ctx, res, bin, six);
+    }
+    tcg_temp_free(tcg_ctx, tmp);
+    tcg_temp_free(tcg_ctx, six);
 }
 
-static void bcd_sub(TCGContext *tcg_ctx, TCGv dest, TCGv src)
+/* The flags of the above, when the result has been stored */
+static void gen_bcd_flags(DisasContext *s, TCGv res, TCGv bin, bool add)
 {
-    TCGv t0, t1, t2;
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
-    /*
-     *  dest10 = dest10 - src10 - X
-     *         = bcd_add(tcg_ctx, dest + 1 - X, 0x199 - src)
-     */
-
-    /* t0 = 0x066 + (0x199 - src) */
-
-    t0 = tcg_temp_new(tcg_ctx);
-    tcg_gen_subfi_i32(tcg_ctx, t0, 0x1ff, src);
-
-    /* t1 = t0 + dest + 1 - X*/
-
-    t1 = tcg_temp_new(tcg_ctx);
-    tcg_gen_add_i32(tcg_ctx, t1, t0, dest);
-    tcg_gen_addi_i32(tcg_ctx, t1, t1, 1);
-    tcg_gen_sub_i32(tcg_ctx, t1, t1, QREG_CC_X);
-
-    /* t2 = t0 ^ dest */
-
-    t2 = tcg_temp_new(tcg_ctx);
-    tcg_gen_xor_i32(tcg_ctx, t2, t0, dest);
-
-    /* t0 = t1 ^ t2 */
-
-    tcg_gen_xor_i32(tcg_ctx, t0, t1, t2);
-
-    /*
-     * t2 = ~t0 & 0x110
-     * t0 = (t2 >> 2) | (t2 >> 3)
-     *
-     * to fit on 8bit operands, changed in:
-     *
-     * t2 = ~(t0 >> 3) & 0x22
-     * t0 = t2 + t2
-     * t0 = t0 + t2
-     */
-
-    tcg_gen_shri_i32(tcg_ctx, t2, t0, 3);
-    tcg_gen_not_i32(tcg_ctx, t2, t2);
-    tcg_gen_andi_i32(tcg_ctx, t2, t2, 0x22);
-    tcg_gen_add_i32(tcg_ctx, t0, t2, t2);
-    tcg_gen_add_i32(tcg_ctx, t0, t0, t2);
-    tcg_temp_free(tcg_ctx, t2);
-
-    /* return t1 - t0 */
-
-    tcg_gen_sub_i32(tcg_ctx, dest, t1, t0);
-    tcg_temp_free(tcg_ctx, t0);
-    tcg_temp_free(tcg_ctx, t1);
-}
-
-static void bcd_flags(TCGContext *tcg_ctx, TCGv val)
-{
-    tcg_gen_andi_i32(tcg_ctx, QREG_CC_C, val, 0x0ff);
+    tcg_gen_andi_i32(tcg_ctx, QREG_CC_C, res, 0xff);
     tcg_gen_or_i32(tcg_ctx, QREG_CC_Z, QREG_CC_Z, QREG_CC_C);
-
-    tcg_gen_extract_i32(tcg_ctx, QREG_CC_C, val, 8, 1);
-
+    if (add) {
+        tcg_gen_setcondi_i32(tcg_ctx, TCG_COND_GTU, QREG_CC_C, res, 0xff);
+    } else {
+        tcg_gen_shri_i32(tcg_ctx, QREG_CC_C, res, 31);
+    }
     tcg_gen_mov_i32(tcg_ctx, QREG_CC_X, QREG_CC_C);
+
+    /* The manual leaves N and V open. The 68040 and the 68060 keep them. */
+    if (m68k_feature(s->env, M68K_FEATURE_M68040) ||
+        m68k_feature(s->env, M68K_FEATURE_M68060)) {
+        return;
+    }
+    tcg_gen_shli_i32(tcg_ctx, QREG_CC_N, res, 24);
+    if (m68k_feature(s->env, M68K_FEATURE_M68020_ISA)) {
+        tcg_gen_movi_i32(tcg_ctx, QREG_CC_V, 0);
+    } else {
+        /* Whether the correction has set the sign, or cleared it */
+        if (add) {
+            tcg_gen_andc_i32(tcg_ctx, QREG_CC_V, res, bin);
+        } else {
+            tcg_gen_andc_i32(tcg_ctx, QREG_CC_V, bin, res);
+        }
+        tcg_gen_shli_i32(tcg_ctx, QREG_CC_V, QREG_CC_V, 24);
+    }
+}
+
+static void gen_bcd_reg(DisasContext *s, uint16_t insn, bool add)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv res = tcg_temp_new(tcg_ctx);
+    TCGv bin = tcg_temp_new(tcg_ctx);
+
+    gen_flush_flags(s); /* !Z is sticky */
+
+    gen_bcd(s, res, bin, gen_extend(s, DREG(insn, 9), OS_BYTE, 0),
+            gen_extend(s, DREG(insn, 0), OS_BYTE, 0), add);
+    gen_partset_reg(tcg_ctx, OS_BYTE, DREG(insn, 9), res);
+    gen_bcd_flags(s, res, bin, add);
+
+    tcg_temp_free(tcg_ctx, bin);
+    tcg_temp_free(tcg_ctx, res);
+}
+
+static void gen_bcd_mem(CPUM68KState *env, DisasContext *s, uint16_t insn,
+                        bool add)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv src, dest, addr = tcg_ctx->NULL_QREG; /* set by the load below */
+    TCGv res = tcg_temp_new(tcg_ctx);
+    TCGv bin = tcg_temp_new(tcg_ctx);
+
+    gen_flush_flags_first(s); /* !Z is sticky */
+
+    /* Indirect pre-decrement load (mode 4) */
+
+    src = gen_ea_mode(env, s, 4, REG(insn, 0), OS_BYTE,
+                      tcg_ctx->NULL_QREG, NULL, EA_LOADU, IS_USER(s));
+    dest = gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE,
+                       tcg_ctx->NULL_QREG, &addr, EA_LOADU, IS_USER(s));
+
+    gen_bcd(s, res, bin, dest, src, add);
+
+    gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, res, &addr, EA_STORE,
+                IS_USER(s));
+
+    gen_bcd_flags(s, res, bin, add);
+
+    tcg_temp_free(tcg_ctx, bin);
+    tcg_temp_free(tcg_ctx, res);
 }
 
 DISAS_INSN(abcd_reg)
 {
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src;
-    TCGv dest;
-
-    gen_flush_flags(s); /* !Z is sticky */
-
-    src = gen_extend(s, DREG(insn, 0), OS_BYTE, 0);
-    dest = gen_extend(s, DREG(insn, 9), OS_BYTE, 0);
-    bcd_add(tcg_ctx, dest, src);
-    gen_partset_reg(tcg_ctx, OS_BYTE, DREG(insn, 9), dest);
-
-    bcd_flags(tcg_ctx, dest);
+    gen_bcd_reg(s, insn, true);
 }
 
 DISAS_INSN(abcd_mem)
 {
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src, dest, addr = tcg_ctx->NULL_QREG; /* set by the load below */
-
-    gen_flush_flags_first(s); /* !Z is sticky */
-
-    /* Indirect pre-decrement load (mode 4) */
-
-    src = gen_ea_mode(env, s, 4, REG(insn, 0), OS_BYTE,
-                      tcg_ctx->NULL_QREG, NULL, EA_LOADU, IS_USER(s));
-    dest = gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE,
-                       tcg_ctx->NULL_QREG, &addr, EA_LOADU, IS_USER(s));
-
-    bcd_add(tcg_ctx, dest, src);
-
-    gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, dest, &addr,
-                EA_STORE, IS_USER(s));
-
-    bcd_flags(tcg_ctx, dest);
+    gen_bcd_mem(env, s, insn, true);
 }
 
 DISAS_INSN(sbcd_reg)
 {
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src, dest;
-
-    gen_flush_flags(s); /* !Z is sticky */
-
-    src = gen_extend(s, DREG(insn, 0), OS_BYTE, 0);
-    dest = gen_extend(s, DREG(insn, 9), OS_BYTE, 0);
-
-    bcd_sub(tcg_ctx, dest, src);
-
-    gen_partset_reg(tcg_ctx, OS_BYTE, DREG(insn, 9), dest);
-
-    bcd_flags(tcg_ctx, dest);
+    gen_bcd_reg(s, insn, false);
 }
 
 DISAS_INSN(sbcd_mem)
 {
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src, dest, addr = tcg_ctx->NULL_QREG; /* set by the load below */
-
-    gen_flush_flags_first(s); /* !Z is sticky */
-
-    /* Indirect pre-decrement load (mode 4) */
-
-    src = gen_ea_mode(env, s, 4, REG(insn, 0), OS_BYTE,
-                      tcg_ctx->NULL_QREG, NULL, EA_LOADU, IS_USER(s));
-    dest = gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE,
-                       tcg_ctx->NULL_QREG, &addr, EA_LOADU, IS_USER(s));
-
-    bcd_sub(tcg_ctx, dest, src);
-
-    gen_ea_mode(env, s, 4, REG(insn, 9), OS_BYTE, dest, &addr,
-                EA_STORE, IS_USER(s));
-
-    bcd_flags(tcg_ctx, dest);
+    gen_bcd_mem(env, s, insn, false);
 }
 
 DISAS_INSN(nbcd)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv src, dest;
+    TCGv src, zero, res, bin;
     TCGv addr;
 
     gen_flush_flags_first(s); /* !Z is sticky */
 
     SRC_EA(env, src, OS_BYTE, 0, &addr);
 
-    dest = tcg_const_i32(tcg_ctx, 0);
-    bcd_sub(tcg_ctx, dest, src);
+    zero = tcg_const_i32(tcg_ctx, 0);
+    res = tcg_temp_new(tcg_ctx);
+    bin = tcg_temp_new(tcg_ctx);
+    gen_bcd(s, res, bin, zero, src, false);
 
-    DEST_EA(env, insn, OS_BYTE, dest, &addr);
+    DEST_EA(env, insn, OS_BYTE, res, &addr);
 
-    bcd_flags(tcg_ctx, dest);
+    gen_bcd_flags(s, res, bin, false);
 
-    tcg_temp_free(tcg_ctx, dest);
+    tcg_temp_free(tcg_ctx, bin);
+    tcg_temp_free(tcg_ctx, res);
+    tcg_temp_free(tcg_ctx, zero);
 }
 
 DISAS_INSN(addsub)
