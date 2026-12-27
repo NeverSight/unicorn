@@ -23,7 +23,8 @@
  */
 /* Modified by NeverD contributors, 2026-12-25: the TOD clock.
    Modified by NeverD contributors, 2026-12-27: access_register_mode; the
-   alignment of the vector registers for MSVC. */
+   alignment of the vector registers for MSVC; the state begins at a cache
+   line. */
 
 #ifndef S390X_CPU_H
 #define S390X_CPU_H
@@ -165,6 +166,7 @@ struct S390CPU {
     CPUState parent_obj;
     /*< public >*/
 
+    CPU_ENV_PADDING;
     CPUNegativeOffsetState neg;
     CPUS390XState env;
     S390CPUModel *model;

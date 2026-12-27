@@ -20,7 +20,8 @@
  * the beginning of a run is not lost; what a run writes before it begins. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-27: AArch64 batch reads; the mode
- * that a target tells; contexts that do not fit the CPU. */
+ * that a target tells; contexts that do not fit the CPU, and where their data
+ * lies. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -335,6 +336,7 @@ static uc_err uc_init_engine(uc_engine *uc)
     if (machine_initialize(uc)) {
         return UC_ERR_RESOURCE;
     }
+    assert((uintptr_t)uc->cpu->env_ptr % UC_CPU_STATE_ALIGNMENT == 0);
 
     // init tlb function
     if (!uc->cpu->cc->tlb_fill) {
@@ -2882,9 +2884,10 @@ uc_err uc_context_alloc(uc_engine *uc, uc_context **context)
     struct uc_context **_context = context;
     size_t size = uc_context_size(uc);
 
+    QEMU_BUILD_BUG_ON(offsetof(uc_context, data) != UC_CPU_STATE_ALIGNMENT);
     UC_INIT(uc);
 
-    *_context = qemu_try_memalign(UC_CONTEXT_ALIGNMENT, size);
+    *_context = qemu_try_memalign(UC_CPU_STATE_ALIGNMENT, size);
     if (*_context) {
         memset(*_context, 0, sizeof(uc_context));
         (*_context)->context_size = size - sizeof(uc_context);

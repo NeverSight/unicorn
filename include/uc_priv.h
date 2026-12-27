@@ -11,7 +11,9 @@
    the count of RAM blocks that share host storage; the state of the code
    around a callback that starts a run.
    Modified by NeverD contributors, 2026-12-26: whether a counted run has
-   executed its last instruction; the range of a hook in one comparison. */
+   executed its last instruction; the range of a hook in one comparison.
+   Modified by NeverD contributors, 2026-12-27: where the CPU state lies, in an
+   engine and in a context. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -637,6 +639,12 @@ static inline void uc_drop_kept_exit(struct uc_struct *uc)
  * Match the alignment of SIMD and floating-point register storage. */
 #define UC_CONTEXT_ALIGNMENT 16
 
+/* Where the CPU state begins in what the library allocates for an engine and
+ * for a context: at a cache line. Left to malloc(), saving and restoring it
+ * takes up to half as long again, and loops that wait for the registers of the
+ * guest are up to a sixth slower. */
+#define UC_CPU_STATE_ALIGNMENT 64
+
 // Metadata stub for the variable-size cpu context used with uc_context_*()
 struct uc_context {
     size_t context_size;  // size of the real internal context structure
@@ -645,6 +653,7 @@ struct uc_context {
     int snapshot_level;   // the memory snapshot level to restore
     int content;          // the UC_CTL_CONTEXT_* parts saved in this context
     FlatView *fv;         // The current flatview of the memory
+    char unused[UC_CPU_STATE_ALIGNMENT - 2 * sizeof(void *) - 4 * sizeof(int)];
     // The saved CPU state. Register readers treat this as the CPU's own state
     // type, whose 16-byte aligned fields an x86 compiler reads with aligned
     // vector operands, so the header must not leave it misaligned.

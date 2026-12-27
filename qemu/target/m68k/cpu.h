@@ -25,7 +25,8 @@
 /* Modified by NeverD contributors, 2026-12-26: m68k_active_stack; RTE is no
    exception; m68k_words_are_aligned; the exception for integer instructions
    that the 68060 leaves to software. */
-/* Modified by NeverD contributors, 2026-12-27: a declaration for MSVC. */
+/* Modified by NeverD contributors, 2026-12-27: a declaration for MSVC; the
+   state begins at a cache line. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -175,6 +176,7 @@ struct M68kCPU {
     CPUState parent_obj;
     /*< public >*/
 
+    CPU_ENV_PADDING;
     CPUNegativeOffsetState neg;
     CPUM68KState env;
 

@@ -21,7 +21,7 @@
 /* Modified by NeverD contributors, 2026-12-23: the 7450 family lacks fsqrt,
    fsqrts and tlbia; POWER7 and later have the ISA 2.06 BCD assists. */
 /* Modified by NeverD contributors, 2026-12-27: PID and ZPR of the 40x drop
-   what the TLB has. */
+   what the TLB has; the CPU begins at a cache line. */
 
 #include "sysemu/cpus.h"
 #include "sysemu/tcg.h"
@@ -11034,7 +11034,7 @@ PowerPCCPU *cpu_ppc_init(struct uc_struct *uc)
     PowerPCCPUClass *pcc;
 
     // vsr
-    cpu = qemu_memalign(16, sizeof(*cpu));
+    cpu = qemu_memalign(UC_CPU_STATE_ALIGNMENT, sizeof(*cpu));
     if (cpu == NULL) {
         return NULL;
     }
@@ -11043,7 +11043,7 @@ PowerPCCPU *cpu_ppc_init(struct uc_struct *uc)
     if (uc->cpu_model == INT_MAX) {
         uc->cpu_model = UC_CPU_PPC64_POWER10_V1_0; // power10_v1.0
     } else if (uc->cpu_model + UC_CPU_PPC32_7457A_V1_2 + 1 >= ARRAY_SIZE(ppc_cpus)) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
     uc->cpu_model += UC_CPU_PPC32_7457A_V1_2 + 1; // PPC64 models come after PPC32
@@ -11051,7 +11051,7 @@ PowerPCCPU *cpu_ppc_init(struct uc_struct *uc)
     if (uc->cpu_model == INT_MAX) {
         uc->cpu_model = UC_CPU_PPC32_7457A_V1_2; // 7457a_v1.2
     } else if (uc->cpu_model >= ARRAY_SIZE(ppc_cpus)) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 #endif

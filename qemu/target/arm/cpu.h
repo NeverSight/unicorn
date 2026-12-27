@@ -23,7 +23,7 @@
    Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome.
    Modified by NeverD contributors, 2026-12-27: the fields of the ID registers
    and the alignment of the vector registers for MSVC;
-   TARGET_PROTECTS_SUBPAGES. */
+   TARGET_PROTECTS_SUBPAGES; the state begins at a cache line. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -734,6 +734,7 @@ struct ARMCPU {
     CPUState parent_obj;
     /*< public >*/
 
+    CPU_ENV_PADDING;
     CPUNegativeOffsetState neg;
     CPUARMState env;
 

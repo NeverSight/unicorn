@@ -22,7 +22,7 @@
    Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa, Zfhmin and Zawrs
    configuration; the floating-point status is part of the saved state. */
 /* Modified by NeverD contributors, 2026-12-27: TARGET_PROTECTS_SUBPAGES; the
-   privilege of an access under MPRV. */
+   privilege of an access under MPRV; the state begins at a cache line. */
 
 #ifndef RISCV_CPU_H
 #define RISCV_CPU_H
@@ -237,6 +237,7 @@ typedef struct RISCVCPU {
     /*< private >*/
     CPUState parent_obj;
     /*< public >*/
+    CPU_ENV_PADDING;
     CPUNegativeOffsetState neg;
     CPURISCVState env;
 

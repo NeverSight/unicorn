@@ -3,7 +3,8 @@
  * Modified by NeverD contributors, 2026-12-19: initialize lazy flags and avoid redundant vector clears.
  * Modified by NeverD contributors, 2026-12-24: segments with bounds of their own are not flat;
  * a new CPU leaves its jump cache for the first translating run to clear.
- * Modified by NeverD contributors, 2026-12-27: what a new CPU does not clear.
+ * Modified by NeverD contributors, 2026-12-27: what a new CPU does not clear;
+ * a CPU starts a cache line.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -5496,7 +5497,7 @@ X86CPU *cpu_x86_init(struct uc_struct *uc)
     X86CPUClass *xcc;
 
     // env->fpregs
-    cpu = qemu_memalign(16, sizeof(*cpu));
+    cpu = qemu_memalign(UC_CPU_STATE_ALIGNMENT, sizeof(*cpu));
     if (cpu == NULL) {
         return NULL;
     }
@@ -5511,7 +5512,7 @@ X86CPU *cpu_x86_init(struct uc_struct *uc)
         uc->cpu_model = UC_CPU_X86_HASWELL; // qemu32
 #endif
     } else if (uc->cpu_model >= ARRAY_SIZE(builtin_x86_defs)) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 
@@ -5539,7 +5540,7 @@ X86CPU *cpu_x86_init(struct uc_struct *uc)
     xcc = &cpu->cc;
     xcc->model = calloc(1, sizeof(*(xcc->model)));
     if (xcc->model == NULL) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 
@@ -5548,7 +5549,7 @@ X86CPU *cpu_x86_init(struct uc_struct *uc)
 
     if (xcc->model->cpudef == NULL) {
         free(xcc->model);
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 

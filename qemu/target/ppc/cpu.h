@@ -7,7 +7,7 @@
  *  Modified by NeverD contributors, 2026-12-25: what the translator reads
  *  of the CPU beside the flags of a block.
  *  Modified by NeverD contributors, 2026-12-27: the alignment of the vector
- *  registers for MSVC.
+ *  registers for MSVC; the state begins at a cache line.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1149,6 +1149,7 @@ struct PowerPCCPU {
     CPUState parent_obj;
     /*< public >*/
 
+    CPU_ENV_PADDING;
     CPUNegativeOffsetState neg;
     CPUPPCState env;
 

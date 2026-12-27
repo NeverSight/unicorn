@@ -24,7 +24,7 @@
    Modified by NeverD contributors, 2026-12-26: the max model has vector
    lengths.
    Modified by NeverD contributors, 2026-12-27: EL2 and EL1 are in AArch64
-   state. */
+   state; a CPU starts a cache line. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -341,8 +341,7 @@ ARMCPU *cpu_aarch64_init(struct uc_struct *uc)
     CPUClass *cc;
     CPUARMState *env;
 
-    // cpu->env is 16 bytes alignment
-    cpu = qemu_memalign(16, sizeof(*cpu));
+    cpu = qemu_memalign(UC_CPU_STATE_ALIGNMENT, sizeof(*cpu));
     if (cpu == NULL) {
         return NULL;
     }
@@ -351,7 +350,7 @@ ARMCPU *cpu_aarch64_init(struct uc_struct *uc)
     if (uc->cpu_model == INT_MAX) {
         uc->cpu_model = UC_CPU_ARM64_MAX;
     } else if (uc->cpu_model >= ARRAY_SIZE(aarch64_cpus)) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 

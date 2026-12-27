@@ -3,7 +3,8 @@
  * Modified by NeverD contributors, 2026-12-19: track observed TLB permissions.
  * Modified by NeverD contributors, 2026-12-25: the end of the run, for every
  * target.
- * Modified by NeverD contributors, 2026-12-27: what the TLB marks and counts.
+ * Modified by NeverD contributors, 2026-12-27: what the TLB marks and counts;
+ * the CPU state begins at a cache line.
  *
  * Copyright (c) 2003 Fabrice Bellard
  *
@@ -35,6 +36,7 @@
 #include "hw/core/cpu.h"
 
 #include "cpu-param.h"
+#include "uc_priv.h"
 
 #ifndef TARGET_LONG_BITS
 # error TARGET_LONG_BITS must be defined in cpu-param.h
@@ -265,5 +267,13 @@ typedef struct CPUNegativeOffsetState {
 #endif
     uint64_t run_exit; /* Where the current run ends, without a list. */
 } CPUNegativeOffsetState;
+
+/* Goes in front of "neg" and puts "env" at a multiple of the alignment that the
+ * ArchCPU is allocated with. */
+#define CPU_ENV_PADDING                                                        \
+    uint8_t env_padding[UC_CPU_STATE_ALIGNMENT +                               \
+                        ((0 - sizeof(CPUState) -                               \
+                          sizeof(CPUNegativeOffsetState)) &                    \
+                         (UC_CPU_STATE_ALIGNMENT - 1))]
 
 #endif

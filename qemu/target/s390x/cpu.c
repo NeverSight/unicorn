@@ -19,6 +19,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -246,7 +247,7 @@ S390CPU *cpu_s390_init(struct uc_struct *uc, const char *cpu_model)
     // int i;
 
     // vregs
-    cpu = qemu_memalign(16, sizeof(*cpu));
+    cpu = qemu_memalign(UC_CPU_STATE_ALIGNMENT, sizeof(*cpu));
     if (cpu == NULL) {
         return NULL;
     }
@@ -255,7 +256,7 @@ S390CPU *cpu_s390_init(struct uc_struct *uc, const char *cpu_model)
     if (uc->cpu_model == INT_MAX) {
         uc->cpu_model = UC_CPU_S390X_QEMU; // qemu-s390x-cpu
     } else if (uc->cpu_model > UC_CPU_S390X_MAX) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 

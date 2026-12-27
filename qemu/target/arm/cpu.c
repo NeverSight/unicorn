@@ -19,7 +19,8 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-23: M-class mode keeps the
-   M-profile model chosen. */
+   M-profile model chosen.
+   Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line. */
 
 #include "cpu.h"
 #include "internals.h"
@@ -2109,7 +2110,7 @@ ARMCPU *cpu_arm_init(struct uc_struct *uc)
     CPUARMState *env;
 
     // cpu->env is 16 bytes aligned
-    cpu = qemu_memalign(16, sizeof(*cpu));
+    cpu = qemu_memalign(UC_CPU_STATE_ALIGNMENT, sizeof(*cpu));
     if (cpu == NULL) {
         return NULL;
     }
@@ -2136,7 +2137,7 @@ ARMCPU *cpu_arm_init(struct uc_struct *uc)
             uc->cpu_model = UC_CPU_ARM_CORTEX_A15; // cortex-a15
         }
     } else if (uc->cpu_model >= ARR_SIZE(arm_cpus)) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 #endif

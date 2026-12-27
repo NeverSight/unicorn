@@ -13,7 +13,8 @@
  * Modified by NeverD contributors, 2026-12-26: the flat data segments an
  * engine begins with.
  * Modified by NeverD contributors, 2026-12-27: what the interpreter finds in
- * the victim table; what host loops know of the memory they go through.
+ * the victim table; what host loops know of the memory they go through; the
+ * state begins at a cache line.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2574,6 +2575,7 @@ struct X86CPU {
     CPUState parent_obj;
     /*< public >*/
 
+    CPU_ENV_PADDING;
     CPUNegativeOffsetState neg;
     CPUX86State env;
     X86StepEntry step_cache[X86_STEP_CACHE_SIZE];

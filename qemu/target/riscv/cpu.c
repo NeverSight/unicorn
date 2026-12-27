@@ -19,7 +19,8 @@
 /* Modified by NeverD contributors, 2026-12-19: read-only restore data.
    Modified by NeverD contributors, 2026-12-23: the any model has the Zba,
    Zbb, Zbc, Zbs, Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa, Zfhmin
-   and Zawrs extensions; models keep the privileged version they define. */
+   and Zawrs extensions; models keep the privileged version they define.
+   Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line. */
 
 #include "qemu/osdep.h"
 #include "qemu/ctype.h"
@@ -362,7 +363,7 @@ RISCVCPU *cpu_riscv_init(struct uc_struct *uc)
     CPUState *cs;
     CPUClass *cc;
 
-    cpu = qemu_memalign(8, sizeof(*cpu));
+    cpu = qemu_memalign(UC_CPU_STATE_ALIGNMENT, sizeof(*cpu));
     if (cpu == NULL) {
         return NULL;
     }
@@ -380,7 +381,7 @@ RISCVCPU *cpu_riscv_init(struct uc_struct *uc)
 #endif
 
     if (uc->cpu_model >= ARRAY_SIZE(cpu_models)) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 

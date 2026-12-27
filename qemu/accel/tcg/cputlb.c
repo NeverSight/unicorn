@@ -95,6 +95,8 @@ QEMU_BUILD_BUG_ON(sizeof(target_ulong) > sizeof(run_on_cpu_data));
 /* We currently can't handle more than 16 bits in the MMUIDX bitmask.
  */
 QEMU_BUILD_BUG_ON(NB_MMU_MODES > 16);
+
+QEMU_BUILD_BUG_ON(offsetof(ArchCPU, env) % UC_CPU_STATE_ALIGNMENT);
 #define ALL_MMUIDX_BITS ((1 << NB_MMU_MODES) - 1)
 
 /* What a table starts with on x86. An access that reaches into the next page
