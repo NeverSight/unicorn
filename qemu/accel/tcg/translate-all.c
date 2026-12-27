@@ -16,7 +16,8 @@
  *  the blocks of the runs around it in place; a cache request makes the
  *  block that a run would begin with.
  *  Modified by NeverD contributors, 2026-12-26: a counted run charges each
- *  attempt at an instruction that faults, and a retry of its own once.
+ *  attempt at an instruction that faults, and a retry of its own once; a
+ *  cache request leaves the function that fills the TLB in place.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1551,40 +1552,6 @@ static TranslationBlock *requested_tb(struct uc_struct *uc,
     return tb;
 }
 
-/* A request that is under way. Where the guest's own translation refuses a
- * page, its fault registers are written. The copy of the CPU state that takes
- * this back is large on some targets: it waits for the first miss of a guest
- * that translates its addresses. */
-struct uc_requested_fill {
-    bool (*tlb_fill)(CPUState *cpu, vaddr address, int size,
-                     MMUAccessType access_type, int mmu_idx, bool probe,
-                     uintptr_t retaddr);
-    void *env;
-};
-
-#ifdef TARGET_M68K
-/* Its table of 65536 decoders, which nothing changes, is behind the rest. */
-#define REQUEST_ENV_SIZE offsetof(CPUArchState, opcode_table)
-#else
-#define REQUEST_ENV_SIZE offsetof(CPUArchState, uc)
-#endif
-
-static bool requested_tlb_fill(CPUState *cpu, vaddr address, int size,
-                               MMUAccessType access_type, int mmu_idx,
-                               bool probe, uintptr_t retaddr)
-{
-    struct uc_requested_fill *request = cpu->uc->requested_fill;
-
-    /* A hook in the fill finds everything as it was. */
-    cpu->cc->tlb_fill = request->tlb_fill;
-    if (uc_guest_translates(cpu->env_ptr)) {
-        request->env = g_malloc(REQUEST_ENV_SIZE);
-        memcpy(request->env, cpu->env_ptr, REQUEST_ENV_SIZE);
-    }
-    return request->tlb_fill(cpu, address, size, access_type, mmu_idx, probe,
-                             retaddr);
-}
-
 /* Finds or makes the block at PC for a request, as a level of its own: code
  * that cannot be fetched leaves by cpu_loop_exit, and a hook that a fetch
  * calls can start a run. A request that fails leaves neither a block nor a
@@ -1597,7 +1564,6 @@ static QEMU_NOINLINE uc_err make_requested_tb(struct uc_struct *uc,
 {
     CPUState *cpu = uc->cpu;
     struct uc_requested_fill *const around = uc->requested_fill;
-    struct uc_requested_fill request = {cpu->cc->tlb_fill, NULL};
     const int32_t exception_index = cpu->exception_index;
     const int can_do_io = cpu->can_do_io;
     const bool stopped = cpu->stopped;
@@ -1608,6 +1574,7 @@ static QEMU_NOINLINE uc_err make_requested_tb(struct uc_struct *uc,
     const int size_recur_mem = uc->size_recur_mem;
     const uint8_t insn_state = cpu->uc_insn_state;
     const uint16_t level = uc->nested_level;
+    struct uc_requested_fill request = {level + 1, NULL};
     TCGContext *translation;
     uc_err err = UC_ERR_OK;
 
@@ -1616,7 +1583,6 @@ static QEMU_NOINLINE uc_err make_requested_tb(struct uc_struct *uc,
     }
     translation = level ? tcg_suspend(uc->tcg_ctx) : NULL;
     uc->requested_fill = &request;
-    cpu->cc->tlb_fill = requested_tlb_fill;
     /* Outside a run no address is an exit. The one in front of the block is
      * not in it. */
     uc->exits[level] = level ? uc->exits[level - 1] : (uint64_t)pc - 1;
@@ -1646,14 +1612,11 @@ static QEMU_NOINLINE uc_err make_requested_tb(struct uc_struct *uc,
          * tell the guest. */
         err = UC_ERR_EXCEPTION;
         if (request.env) {
-            memcpy(cpu->env_ptr, request.env, REQUEST_ENV_SIZE);
+            memcpy(cpu->env_ptr, request.env, UC_REQUEST_ENV_SIZE);
         }
     }
 
     g_free(request.env);
-    if (cpu->cc->tlb_fill == requested_tlb_fill) {
-        cpu->cc->tlb_fill = request.tlb_fill;
-    }
     uc->requested_fill = around;
     uc->nested_level = level;
     uc->invalid_error = invalid_error;

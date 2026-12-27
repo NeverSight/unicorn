@@ -15,7 +15,8 @@
  *  page does not go through the slow path. A C helper reaches plain RAM
  *  directly. An access that fails, or in front of which a hook stops the
  *  run, leaves the instruction to be executed again, on every target.
- *  Modified by NeverD contributors, 2026-12-26: uc_fetch_again.
+ *  Modified by NeverD contributors, 2026-12-26: uc_fetch_again; what a cache
+ *  request keeps in front of a look-up.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1077,6 +1078,29 @@ static void tlb_fill(CPUState *cpu, target_ulong addr, int size,
 #endif
 }
 
+/* The copy is large on some targets, and a guest that cannot refuse needs none.
+ * A run that a hook of the request starts takes its faults itself. */
+static QEMU_NOINLINE void request_keeps_env(CPUArchState *env)
+{
+    struct uc_requested_fill *request = env->uc->requested_fill;
+
+    if (request->level == env->uc->nested_level &&
+        uc_guest_can_refuse_code(env)) {
+        if (!request->env) {
+            request->env = g_malloc(UC_REQUEST_ENV_SIZE);
+        }
+        memcpy(request->env, env, UC_REQUEST_ENV_SIZE);
+    }
+}
+
+/* Comes in front of each fill of the TLB for code. */
+static inline void before_code_fill(CPUArchState *env)
+{
+    if (unlikely(env->uc->requested_fill)) {
+        request_keeps_env(env);
+    }
+}
+
 /* Guest state is restored for the callbacks of an access once. That
  * also rewrites the live state uc_live_state.h describes, such as ARM's
  * IT state. An access that continues after its hooks gives the code its
@@ -1435,6 +1459,7 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
 
     if (unlikely(!tlb_hit(uc, entry->addr_code, addr))) {
         if (!VICTIM_TLB_HIT(addr_code, addr)) {
+            before_code_fill(env);
             tlb_fill(env_cpu(env), addr, 0, MMU_INST_FETCH, mmu_idx, 0);
             index = tlb_index(env, mmu_idx, addr);
             entry = tlb_entry(env, mmu_idx, addr);
@@ -2001,6 +2026,9 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     if (!tlb_hit(env->uc, tlb_addr, addr)) {
         if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
                             addr & TARGET_PAGE_MASK)) {
+            if (code_read) {
+                before_code_fill(env);
+            }
             tlb_fill(env_cpu(env), addr, size,
                      access_type, mmu_idx, retaddr);
             index = tlb_index(env, mmu_idx, addr);
@@ -2041,6 +2069,9 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
             if (!tlb_hit(env->uc, tlb_addr, addr)) {
                 if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
                                     addr & TARGET_PAGE_MASK)) {
+                    if (code_read) {
+                        before_code_fill(env);
+                    }
                     tlb_fill(env_cpu(env), addr, size,
                              access_type, mmu_idx, retaddr);
                     index = tlb_index(env, mmu_idx, addr);

@@ -236,17 +236,35 @@ static inline bool uc_lazy_flags_resume(CPUArchState *env,
 #endif
 }
 
-/* Whether the guest translates its own addresses. Its page tables can refuse
- * an access then, which writes its fault registers. */
-static inline bool uc_guest_translates(CPUArchState *env)
+/* Whether the guest's CPU can refuse an address that code is fetched from,
+ * which writes its fault registers. Its page tables can, and in long mode x86
+ * refuses an address that is not canonical without them. */
+static inline bool uc_guest_can_refuse_code(CPUArchState *env)
 {
 #if defined(TARGET_I386)
-    return (env->cr[0] & CR0_PG_MASK) || (env->hflags2 & HF2_NPT_MASK);
+    return (env->cr[0] & CR0_PG_MASK) || (env->hflags2 & HF2_NPT_MASK) ||
+           (env->hflags & HF_LMA_MASK);
 #elif defined(TARGET_M68K)
     return env->mmu.tcr & M68K_TCR_ENABLED;
 #else
     return true;
 #endif
 }
+
+/* A request for a block, uc_ctl_request_cache, that is under way at a level of
+ * its own. Where the guest's CPU refuses the code, ENV takes back what that
+ * wrote: it is the CPU as it was in front of the refusal, with what the hooks
+ * of the request have done. */
+struct uc_requested_fill {
+    uint16_t level;
+    void *env;
+};
+
+#ifdef TARGET_M68K
+/* Its table of 65536 decoders, which nothing changes, is behind the rest. */
+#define UC_REQUEST_ENV_SIZE offsetof(CPUArchState, opcode_table)
+#else
+#define UC_REQUEST_ENV_SIZE offsetof(CPUArchState, uc)
+#endif
 
 #endif

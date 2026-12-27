@@ -385,9 +385,180 @@ static void test_hook_of_request_asks_run(void)
     }
 }
 
+/* A hook of a request can make one itself. The page of the first request is not
+ * executable. It is in the TLB already where the target can read it before, so
+ * that the first look-up of a request is one of the hook's. */
+struct within {
+    uint64_t address;
+    unsigned calls;
+    uc_err err;
+    uc_tb tb;
+};
+
+static bool ask_within(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                       int64_t value, void *user_data)
+{
+    struct within *w = user_data;
+
+    if (w->calls++ == 0) {
+        w->err = uc_ctl_request_cache(uc, w->address, &w->tb);
+    }
+    return false;
+}
+
+static void test_cache_request_in_hook_of_request(void)
+{
+    enum { Refused = 0x4000, Page = 0x4000 };
+
+    FOREACH_RUN_TARGET(t)
+    {
+        for (int known = 0; known < 2; known++) {
+            struct within w = {Asked | t->isa_bit};
+            uc_engine *uc = machine(t);
+            uint8_t byte;
+            uc_err err;
+            uc_hook hook;
+            uc_tb tb;
+
+            run_target_fill(t, uc, Refused, Count);
+            OK(uc_mem_protect(uc, Refused, Page, UC_PROT_READ | UC_PROT_WRITE));
+            if (known) {
+                /* not on SPARC */
+                (void)uc_vmem_read(uc, Refused, UC_PROT_READ, &byte, 1);
+            }
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, ask_within, &w, 1,
+                           0));
+            err = uc_ctl_request_cache(uc, Refused | t->isa_bit, &tb);
+            TEST_CHECK(err == UC_ERR_FETCH_PROT && w.calls == 1 &&
+                       w.err == UC_ERR_OK && w.tb.pc == Asked);
+            TEST_MSG("%s, %d: %s, %u calls, %s, a block at %llx", t->name,
+                     known, uc_strerror(err), w.calls, uc_strerror(w.err),
+                     (unsigned long long)w.tb.pc);
+
+            /* A run is as it would be without all this. */
+            OK(uc_emu_start(uc, Asked | t->isa_bit, Asked + 4 * t->size, 0, 0));
+            TEST_CHECK((uint32_t)run_target_read(uc, t->reg) == 4);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* mov ecx, imm32 lies on two pages. A hook makes the first one executable, and
+ * the page tables of the guest refuse the second one. What the refusal wrote is
+ * taken back, and what the hook has done stays: it writes a register, or it
+ * runs a routine of the guest. */
+enum { Directory = 0x1000, Table = 0x2000, Routine = 0x5000, Second = 0x9000 };
+
+static bool allow_first(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                        int64_t value, void *user_data)
+{
+    const uint32_t written = 8;
+
+    OK(uc_mem_protect(uc, Second - 0x1000, 0x1000, UC_PROT_ALL));
+    if (*(int *)user_data) {
+        OK(uc_emu_start(uc, Routine, Routine + 8, 0, 0));
+    } else {
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &written));
+    }
+    return true;
+}
+
+static void test_cache_request_keeps_what_hooks_did(void)
+{
+    static const uint8_t crosses[] = {0xb9, 1, 2, 3, 4};
+
+    if (!uc_arch_supported(UC_ARCH_X86)) {
+        return;
+    }
+    for (int way = 0; way < 4; way++) {
+        const uint32_t directory = Table | 3, cr0 = 0x80000011, cr3 = Directory;
+        const uint32_t fault = 0x1234;
+        uint32_t table[16], eax, cr2;
+        uint8_t routine[8], byte;
+        int runs = way & 1;
+        uc_engine *uc;
+        uc_hook hook;
+        uc_err err;
+        uc_tb tb;
+
+        for (int i = 0; i < 16; i++) {
+            table[i] = i * 0x1000 == Second ? 0 : i * 0x1000 | 3;
+        }
+        memset(routine, 0x40, sizeof(routine)); /* inc eax */
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, 0, 0x10000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Directory, &directory, sizeof(directory)));
+        OK(uc_mem_write(uc, Table, table, sizeof(table)));
+        OK(uc_mem_write(uc, Routine, routine, sizeof(routine)));
+        OK(uc_mem_write(uc, Second - 2, crosses, sizeof(crosses)));
+        OK(uc_reg_write(uc, UC_X86_REG_CR3, &cr3));
+        OK(uc_reg_write(uc, UC_X86_REG_CR0, &cr0));
+        OK(uc_reg_write(uc, UC_X86_REG_CR2, &fault));
+        OK(uc_mem_protect(uc, Second - 0x1000, 0x1000,
+                          UC_PROT_READ | UC_PROT_WRITE));
+        if (way & 2) {
+            OK(uc_vmem_read(uc, Second - 2, UC_PROT_READ, &byte, 1));
+        }
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, allow_first, &runs, 1,
+                       0));
+        err = uc_ctl_request_cache(uc, Second - 2, &tb);
+        OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+        OK(uc_reg_read(uc, UC_X86_REG_CR2, &cr2));
+        TEST_CHECK(err == UC_ERR_EXCEPTION && eax == 8 && cr2 == fault);
+        TEST_MSG("%d: %s, EAX %u, CR2 %x", way, uc_strerror(err), eax, cr2);
+        OK(uc_close(uc));
+    }
+}
+
+/* A refused request is no exception of the guest. x86 combines an exception
+ * with the last one to a double fault, and with that to the end of the run. */
+static void on_exception(uc_engine *uc, uint32_t number, void *user_data)
+{
+    int *last = user_data;
+
+    *last = (int)number;
+    OK(uc_emu_stop(uc));
+}
+
+static void test_refused_request_is_no_exception(void)
+{
+    static const uint64_t wild = 0x800000000000; /* not canonical */
+    static const uint8_t load[] = {0x8b, 0x03};  /* mov eax, [rbx] */
+
+    if (!uc_arch_supported(UC_ARCH_X86)) {
+        return;
+    }
+    for (int requests = 0; requests < 4; requests++) {
+        int last = -1;
+        uc_engine *uc;
+        uc_hook hook;
+        uc_tb tb;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Code, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, load, sizeof(load)));
+        OK(uc_reg_write(uc, UC_X86_REG_RBX, &wild));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_exception, &last, 1, 0));
+        for (int i = 0; i < requests; i++) {
+            uc_assert_err(UC_ERR_EXCEPTION,
+                          uc_ctl_request_cache(uc, wild, &tb));
+        }
+        OK(uc_emu_start(uc, Code, Code + sizeof(load), 0, 0));
+        TEST_CHECK(last == 13);
+        TEST_MSG("behind %d requests: exception %d", requests, last);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_cache_request_is_first_block", test_cache_request_is_first_block},
     {"test_hook_of_request_asks_run", test_hook_of_request_asks_run},
     {"test_cache_request_at_pending_state",
      test_cache_request_at_pending_state},
+    {"test_cache_request_in_hook_of_request",
+     test_cache_request_in_hook_of_request},
+    {"test_cache_request_keeps_what_hooks_did",
+     test_cache_request_keeps_what_hooks_did},
+    {"test_refused_request_is_no_exception",
+     test_refused_request_is_no_exception},
     {NULL, NULL}};
