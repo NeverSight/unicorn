@@ -1438,6 +1438,7 @@ list(APPEND UNICORN_TEST_FILE
     test_address_spaces
     test_arm_run_end_wfi
     test_cache_request
+    test_code_page_end
     test_division_overflow
     test_callback_flags
     test_callback_registers
