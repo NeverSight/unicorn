@@ -2,6 +2,8 @@
  * Licensed under the same terms as the Unicorn unit tests. The behaviour
  * was recorded on both core types of an Intel Core i9-13900H by single
  * stepping the instructions with TF and by faulting them. */
+/* Modified by NeverD contributors, 2026-12-27: comparisons that end at a
+ * missing page. */
 #include "unicorn_test.h"
 #include <string.h>
 
@@ -113,6 +115,58 @@ static void CompareFlagsBetweenIterations(void)
     TEST_CASE(NULL);
 }
 
+/* A page that is missing ends a comparison of many elements in front of the
+ * one that needs it. The flags are still those from before the instruction:
+ * nobody has made the comparison that sets them. */
+static void MissingPageKeepsFlags(void)
+{
+    static const uint8_t Codes[][3] = {
+        {0xf3, 0xa6},       /* repe cmpsb */
+        {0xf3, 0xae},       /* repe scasb */
+        {0xf2, 0xae},       /* repne scasb */
+        {0xf3, 0x48, 0xa7}, /* repe cmpsq */
+    };
+
+    for (size_t I = 0; I < sizeof(Codes) / sizeof(Codes[0]); ++I) {
+        const size_t Size = Codes[I][1] == 0x48 ? 3 : 2;
+        uc_engine *UC = open_with(Codes[I], Size);
+        uint8_t Bytes[0x100];
+
+        memset(Bytes, 0x41, sizeof(Bytes));
+        OK(uc_mem_write(UC, Data, Bytes, sizeof(Bytes)));
+        OK(uc_mem_write(UC, Data + 0x1000 - sizeof(Bytes), Bytes,
+                        sizeof(Bytes)));
+        /* cold code, then code that has run before */
+        for (int Run = 0; Run < 100; ++Run) {
+            const uint64_t Count = 200, Rest = 64 / (Size == 3 ? 8 : 1);
+            uint64_t Rcx = Count, Rsi = Data, Rdi = Data + 0x1000 - 64;
+            uint64_t Rax = I == 2 ? 0 : 0x41, Rip = 0;
+            uint64_t Flags = Run & 1 ? 0xad7 : 0x202;
+            const uint64_t Before = Flags;
+
+            OK(uc_reg_write(UC, UC_X86_REG_RCX, &Rcx));
+            OK(uc_reg_write(UC, UC_X86_REG_RSI, &Rsi));
+            OK(uc_reg_write(UC, UC_X86_REG_RDI, &Rdi));
+            OK(uc_reg_write(UC, UC_X86_REG_RAX, &Rax));
+            OK(uc_reg_write(UC, UC_X86_REG_EFLAGS, &Flags));
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_emu_start(UC, Code, Code + Size, 0, 0));
+            OK(uc_reg_read(UC, UC_X86_REG_RCX, &Rcx));
+            OK(uc_reg_read(UC, UC_X86_REG_RDI, &Rdi));
+            OK(uc_reg_read(UC, UC_X86_REG_RIP, &Rip));
+            OK(uc_reg_read(UC, UC_X86_REG_EFLAGS, &Flags));
+            if (!TEST_CHECK(Flags == Before && Rcx == Count - Rest &&
+                            Rdi == Data + 0x1000 && Rip == Code)) {
+                TEST_MSG("%zu, run %d: flags %llx, not %llx, rcx %llu", I, Run,
+                         (unsigned long long)Flags, (unsigned long long)Before,
+                         (unsigned long long)Rcx);
+                break;
+            }
+        }
+        OK(uc_close(UC));
+    }
+}
+
 /* With 32-bit addresses in 64-bit mode a REP string instruction
  * zero-extends RCX as it starts, even with ECX zero or a fault on the first
  * element; REP MOVS and REP STOS also zero-extend the pointers they use.
@@ -206,5 +260,6 @@ static void AddressSize32Registers(void)
 }
 
 TEST_LIST = {{"CompareFlagsBetweenIterations", CompareFlagsBetweenIterations},
+             {"MissingPageKeepsFlags", MissingPageKeepsFlags},
              {"AddressSize32Registers", AddressSize32Registers},
              {NULL, NULL}};

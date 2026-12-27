@@ -1311,8 +1311,9 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
         }
         bool stop = false;
         if (compare) {
-            /* Never consume the incoming ZF. Commit the last subtraction
-             * before any probe of the next page or return to TCG. */
+            /* Never consume the incoming ZF. The flags are those of the
+             * comparison that ends the instruction: until then they stay as
+             * they were, for a page that is missing or a request to stop. */
             target_ulong bits = UINT64_MAX >> (64 - width * 8);
             target_ulong value = env->regs[R_EAX] & bits;
             unsigned done = string_compare_count(dst, src, value, width, count,
@@ -1320,11 +1321,13 @@ static int scalar_rep(CPUState *cpu, const uint8_t *page, target_ulong pc,
             unsigned offset = (backward ? count - done : done - 1) * width;
             target_ulong lhs = src ? string_element(src + offset, width) : value;
             target_ulong rhs = string_element(dst + offset, width);
-            env->cc_src = rhs;
-            env->cc_dst = (lhs - rhs) & bits;
-            env->cc_op = CC_OP_SUBB + ctz32(width);
             count = done;
             stop = (lhs == rhs) != repz;
+            if (stop || count == left) {
+                env->cc_src = rhs;
+                env->cc_dst = (lhs - rhs) & bits;
+                env->cc_op = CC_OP_SUBB + ctz32(width);
+            }
         } else {
             unsigned bytes = count * width;
             uintptr_t start = (uintptr_t)dst;

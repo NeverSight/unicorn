@@ -1035,7 +1035,8 @@ static void test_rep_compare_fault(void)
     check_reg(uc, UC_X86_REG_EDI, di + 3);
     check_reg(uc, UC_X86_REG_ESI, si + 3);
     check_reg(uc, UC_X86_REG_ECX, count - 3);
-    check_reg(uc, UC_X86_REG_EFLAGS, 0x46);
+    /* The comparison that sets the flags has not been made. */
+    check_reg(uc, UC_X86_REG_EFLAGS, flags);
     OK(uc_mem_map(uc, Data + Page, Page, UC_PROT_READ));
     OK(uc_mem_write(uc, di + 3, &one, 1));
     OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
