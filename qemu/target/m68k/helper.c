@@ -22,6 +22,8 @@
 /* Modified by NeverD contributors, 2026-12-26: a control register that is not
    modelled is an illegal instruction; m68k_active_stack; the bits of SR
    that a model has. */
+/* Modified by NeverD contributors, 2026-12-27: the table search, the
+   transparent registers and PTEST after the manual of the 68040. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -63,6 +65,27 @@ void HELPER(cf_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
     }
 }
 
+/*
+ * A register that translation depends on. The TLB has pages that no address
+ * translation cache has, those of the transparent registers and of the time
+ * without tables: a program need not flush them.
+ */
+static void set_translation_reg(CPUM68KState *env, uint32_t *reg, uint32_t val)
+{
+    if (*reg != val) {
+        *reg = val;
+        tlb_flush(env_cpu(env));
+    }
+}
+
+/* The bits that the registers have (as measured by the author of WinUAE) */
+#define TTR_MASK 0xffffe364
+
+static uint32_t root_mask(CPUM68KState *env)
+{
+    return m68k_feature(env, M68K_FEATURE_M68060) ? 0xfffffe00 : 0xffffffff;
+}
+
 void HELPER(m68k_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
 {
     switch (reg) {
@@ -91,16 +114,20 @@ void HELPER(m68k_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
         return;
     /* MC680[34]0 */
     case M68K_CR_TC:
-        env->mmu.tcr = val;
+        val &= m68k_feature(env, M68K_FEATURE_M68060) ? 0xfffe : 0xc000;
+        if (env->mmu.tcr != val) {
+            env->mmu.tcr = val;
+            tlb_flush(env_cpu(env));
+        }
         return;
     case M68K_CR_MMUSR:
         env->mmu.mmusr = val;
         return;
     case M68K_CR_SRP:
-        env->mmu.srp = val;
+        set_translation_reg(env, &env->mmu.srp, val & root_mask(env));
         return;
     case M68K_CR_URP:
-        env->mmu.urp = val;
+        set_translation_reg(env, &env->mmu.urp, val & root_mask(env));
         return;
     case M68K_CR_USP:
         *m68k_stack_pointer(env, M68K_USP) = val;
@@ -113,16 +140,16 @@ void HELPER(m68k_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
         return;
     /* MC68040/MC68LC040 */
     case M68K_CR_ITT0:
-        env->mmu.ttr[M68K_ITTR0] = val;
+        set_translation_reg(env, &env->mmu.ttr[M68K_ITTR0], val & TTR_MASK);
         return;
     case M68K_CR_ITT1:
-         env->mmu.ttr[M68K_ITTR1] = val;
+        set_translation_reg(env, &env->mmu.ttr[M68K_ITTR1], val & TTR_MASK);
         return;
     case M68K_CR_DTT0:
-        env->mmu.ttr[M68K_DTTR0] = val;
+        set_translation_reg(env, &env->mmu.ttr[M68K_DTTR0], val & TTR_MASK);
         return;
     case M68K_CR_DTT1:
-        env->mmu.ttr[M68K_DTTR1] = val;
+        set_translation_reg(env, &env->mmu.ttr[M68K_DTTR1], val & TTR_MASK);
         return;
     }
     no_control_register(env, GETPC());
@@ -226,8 +253,7 @@ void m68k_switch_sp(CPUM68KState *env)
     env->current_sp = new_sp;
 }
 
-static int check_TTR(uint32_t ttr, int *prot, target_ulong addr,
-                     int access_type)
+static int check_TTR(uint32_t ttr, target_ulong addr, int access_type)
 {
     uint32_t base, mask;
 
@@ -261,188 +287,157 @@ static int check_TTR(uint32_t ttr, int *prot, target_ulong addr,
     mask = (ttr & M68K_TTR_ADDR_MASK) ^ M68K_TTR_ADDR_MASK;
     mask <<= M68K_TTR_ADDR_MASK_SHIFT;
 
-    if ((addr & mask) != (base & mask)) {
-        return 0;
-    }
-
-    *prot = PAGE_READ | PAGE_EXEC;
-    if ((ttr & M68K_DESC_WRITEPROT) == 0) {
-        *prot |= PAGE_WRITE;
-    }
-
-    return 1;
+    return (addr & mask) == (base & mask);
 }
 
-static int get_physical_address(CPUM68KState *env, hwaddr *physical,
-                                int *prot, target_ulong address,
-                                int access_type, target_ulong *page_size)
+/*
+ * What the transparent translation registers for code, or those for data,
+ * permit at an address, or -1 if none of them has it. They work without the
+ * tables too (M68040 User's Manual, 3.1.3).
+ */
+static int transparent_prot(CPUM68KState *env, target_ulong address,
+                            int access_type)
+{
+    int prot = access_type & ACCESS_CODE ? PAGE_EXEC : PAGE_READ | PAGE_WRITE;
+    int i;
+
+    for (i = 0; i < M68K_MAX_TTR; i++) {
+        uint32_t ttr = env->mmu.TTR(access_type, i);
+
+        if (check_TTR(ttr, address, access_type)) {
+            return ttr & M68K_DESC_WRITEPROT ? prot & ~PAGE_WRITE : prot;
+        }
+    }
+    /* Without tables a logical address is the physical one. */
+    return env->mmu.tcr & M68K_TCR_ENABLED ? -1 : prot;
+}
+
+static bool load_descriptor(CPUM68KState *env, uint32_t entry, uint32_t *next)
 {
     CPUState *cs = env_cpu(env);
-    uint32_t entry;
-    uint32_t next;
-    target_ulong page_mask;
-    bool debug = access_type & ACCESS_DEBUG;
-    int page_bits;
-    int i;
     MemTxResult txres;
 
-    /* Transparent Translation (physical = logical) */
-    for (i = 0; i < M68K_MAX_TTR; i++) {
-        if (check_TTR(env->mmu.TTR(access_type, i),
-                      prot, address, access_type)) {
-            if (access_type & ACCESS_PTEST) {
-                /* Transparent Translation Register bit */
-                env->mmu.mmusr = M68K_MMU_T_040 | M68K_MMU_R_040;
-            }
-            *physical = address & TARGET_PAGE_MASK;
-            *page_size = TARGET_PAGE_SIZE;
-            return 0;
+    *next = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(
+        cs->as->uc, cs->as, entry, MEMTXATTRS_UNSPECIFIED, &txres);
+    return txres == MEMTX_OK;
+}
+
+/* Sets bits of the history that a descriptor has of its use. */
+static bool update_descriptor(CPUM68KState *env, uint32_t entry, uint32_t *next,
+                              uint32_t bits)
+{
+    CPUState *cs = env_cpu(env);
+    MemTxResult txres;
+
+    if ((*next & bits) == bits) {
+        return true;
+    }
+    *next |= bits;
+    glue(address_space_stl, UNICORN_ARCH_POSTFIX)(
+        cs->as->uc, cs->as, entry, *next, MEMTXATTRS_UNSPECIFIED, &txres);
+    return txres == MEMTX_OK;
+}
+
+/* The table search of a 68040 (M68040 User's Manual, figures 3-9, 3-10 and
+ * 3-22) */
+static int get_physical_address(CPUM68KState *env, hwaddr *physical, int *prot,
+                                target_ulong address, int access_type,
+                                target_ulong *page_size)
+{
+    const int mode = access_type & ACCESS_SUPER;
+    const int code = transparent_prot(env, address, mode | ACCESS_CODE);
+    const int data = transparent_prot(env, address, mode | ACCESS_DATA);
+    const int transparent = access_type & ACCESS_CODE ? code : data;
+    const bool store = access_type & ACCESS_STORE;
+    const bool debug = access_type & ACCESS_DEBUG;
+    uint32_t entry, next, history, writeprot;
+    bool refused;
+    int level;
+
+    if (transparent >= 0) {
+        if (access_type & ACCESS_PTEST) {
+            /* Transparent Translation Register bit */
+            env->mmu.mmusr = M68K_MMU_T_040 | M68K_MMU_R_040;
         }
+        /* The entry is for code and data, if both have the same address. */
+        *prot = MAX(code, 0) | MAX(data, 0);
+        *physical = address & TARGET_PAGE_MASK;
+        *page_size = TARGET_PAGE_SIZE;
+        return store && !(transparent & PAGE_WRITE) ? -1 : 0;
     }
 
-    /* Page Table Root Pointer */
-    *prot = PAGE_READ | PAGE_WRITE;
-    if (access_type & ACCESS_CODE) {
-        *prot |= PAGE_EXEC;
-    }
-    if (access_type & ACCESS_SUPER) {
-        next = env->mmu.srp;
-    } else {
-        next = env->mmu.urp;
-    }
-
-    /* Root Index */
+    /* The root and the pointer level */
+    next = mode ? env->mmu.srp : env->mmu.urp;
     entry = M68K_POINTER_BASE(next) | M68K_ROOT_INDEX(address);
-
-    next = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, entry, MEMTXATTRS_UNSPECIFIED, &txres);
-    if (txres != MEMTX_OK) {
-        goto txfail;
-    }
-    if (!M68K_UDT_VALID(next)) {
-        return -1;
-    }
-    if (!(next & M68K_DESC_USED) && !debug) {
-        glue(address_space_stl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, entry, next | M68K_DESC_USED,
-                          MEMTXATTRS_UNSPECIFIED, &txres);
-        if (txres != MEMTX_OK) {
+    writeprot = 0;
+    for (level = 0; level < 2; level++) {
+        if (!load_descriptor(env, entry, &next)) {
             goto txfail;
         }
-    }
-    if (next & M68K_DESC_WRITEPROT) {
-        if (access_type & ACCESS_PTEST) {
-            env->mmu.mmusr |= M68K_MMU_WP_040;
+        if (!M68K_UDT_VALID(next)) {
+            return -1;
         }
-        *prot &= ~PAGE_WRITE;
-        if (access_type & ACCESS_STORE) {
+        if (!debug && !update_descriptor(env, entry, &next, M68K_DESC_USED)) {
+            goto txfail;
+        }
+        writeprot |= next & M68K_DESC_WRITEPROT;
+        if (level == 0) {
+            entry = M68K_POINTER_BASE(next) | M68K_POINTER_INDEX(address);
+        } else if (env->mmu.tcr & M68K_TCR_PAGE_8K) {
+            entry = M68K_8K_PAGE_BASE(next) | M68K_8K_PAGE_INDEX(address);
+        } else {
+            entry = M68K_4K_PAGE_BASE(next) | M68K_4K_PAGE_INDEX(address);
+        }
+    }
+
+    /* The page level: an indirect descriptor leads to that of the page, which
+     * has the history. */
+    if (!load_descriptor(env, entry, &next)) {
+        goto txfail;
+    }
+    if (M68K_PDT_INDIRECT(next)) {
+        entry = M68K_INDIRECT_POINTER(next);
+        if (!load_descriptor(env, entry, &next)) {
+            goto txfail;
+        }
+        if (M68K_PDT_INDIRECT(next)) {
             return -1;
         }
     }
-
-    /* Pointer Index */
-    entry = M68K_POINTER_BASE(next) | M68K_POINTER_INDEX(address);
-
-    next = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, entry, MEMTXATTRS_UNSPECIFIED, &txres);
-    if (txres != MEMTX_OK) {
-        goto txfail;
-    }
-    if (!M68K_UDT_VALID(next)) {
-        return -1;
-    }
-    if (!(next & M68K_DESC_USED) && !debug) {
-        glue(address_space_stl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, entry, next | M68K_DESC_USED,
-                          MEMTXATTRS_UNSPECIFIED, &txres);
-        if (txres != MEMTX_OK) {
-            goto txfail;
-        }
-    }
-    if (next & M68K_DESC_WRITEPROT) {
-        if (access_type & ACCESS_PTEST) {
-            env->mmu.mmusr |= M68K_MMU_WP_040;
-        }
-        *prot &= ~PAGE_WRITE;
-        if (access_type & ACCESS_STORE) {
-            return -1;
-        }
-    }
-
-    /* Page Index */
-    if (env->mmu.tcr & M68K_TCR_PAGE_8K) {
-        entry = M68K_8K_PAGE_BASE(next) | M68K_8K_PAGE_INDEX(address);
-    } else {
-        entry = M68K_4K_PAGE_BASE(next) | M68K_4K_PAGE_INDEX(address);
-    }
-
-    next = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, entry, MEMTXATTRS_UNSPECIFIED, &txres);
-    if (txres != MEMTX_OK) {
-        goto txfail;
-    }
-
     if (!M68K_PDT_VALID(next)) {
         return -1;
     }
-    if (M68K_PDT_INDIRECT(next)) {
-        next = glue(address_space_ldl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, M68K_INDIRECT_POINTER(next),
-                                 MEMTXATTRS_UNSPECIFIED, &txres);
-        if (txres != MEMTX_OK) {
-            goto txfail;
-        }
+    writeprot |= next & M68K_DESC_WRITEPROT;
+    refused = (store && writeprot) || (!mode && (next & M68K_DESC_SUPERONLY));
+    history = M68K_DESC_USED;
+    if (store && !refused) {
+        history |= M68K_DESC_MODIFIED;
     }
-    if (access_type & ACCESS_STORE) {
-        if (next & M68K_DESC_WRITEPROT) {
-            if (!(next & M68K_DESC_USED) && !debug) {
-                glue(address_space_stl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, entry, next | M68K_DESC_USED,
-                                  MEMTXATTRS_UNSPECIFIED, &txres);
-                if (txres != MEMTX_OK) {
-                    goto txfail;
-                }
-            }
-        } else if ((next & (M68K_DESC_MODIFIED | M68K_DESC_USED)) !=
-                           (M68K_DESC_MODIFIED | M68K_DESC_USED) && !debug) {
-            glue(address_space_stl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, entry,
-                              next | (M68K_DESC_MODIFIED | M68K_DESC_USED),
-                              MEMTXATTRS_UNSPECIFIED, &txres);
-            if (txres != MEMTX_OK) {
-                goto txfail;
-            }
-        }
-    } else {
-        if (!(next & M68K_DESC_USED) && !debug) {
-            glue(address_space_stl, UNICORN_ARCH_POSTFIX)(cs->as->uc, cs->as, entry, next | M68K_DESC_USED,
-                              MEMTXATTRS_UNSPECIFIED, &txres);
-            if (txres != MEMTX_OK) {
-                goto txfail;
-            }
-        }
+    if (!debug && !update_descriptor(env, entry, &next, history)) {
+        goto txfail;
     }
 
-    if (env->mmu.tcr & M68K_TCR_PAGE_8K) {
-        page_bits = 13;
-    } else {
-        page_bits = 12;
+    *page_size = env->mmu.tcr & M68K_TCR_PAGE_8K ? 1 << 13 : 1 << 12;
+    *physical = next & ~(*page_size - 1);
+    /* The first store to a page finds no entry that permits it: it is to set
+     * the bit that tells of it. */
+    *prot = PAGE_READ | PAGE_EXEC;
+    if (!writeprot && (next & M68K_DESC_MODIFIED)) {
+        *prot |= PAGE_WRITE;
     }
-    *page_size = 1 << page_bits;
-    page_mask = ~(*page_size - 1);
-    *physical = next & page_mask;
+    if (code >= 0) {
+        *prot &= ~PAGE_EXEC;
+    }
+    if (data >= 0) {
+        *prot &= ~(PAGE_READ | PAGE_WRITE);
+    }
 
     if (access_type & ACCESS_PTEST) {
-        env->mmu.mmusr |= next & M68K_MMU_SR_MASK_040;
-        env->mmu.mmusr |= *physical & 0xfffff000;
-        env->mmu.mmusr |= M68K_MMU_R_040;
+        env->mmu.mmusr = (*physical & 0xfffff000) |
+                         (next & M68K_MMU_SR_MASK_040) |
+                         (writeprot ? M68K_MMU_WP_040 : 0) | M68K_MMU_R_040;
     }
-
-    if (next & M68K_DESC_WRITEPROT) {
-        *prot &= ~PAGE_WRITE;
-        if (access_type & ACCESS_STORE) {
-            return -1;
-        }
-    }
-    if (next & M68K_DESC_SUPERONLY) {
-        if ((access_type & ACCESS_SUPER) == 0) {
-            return -1;
-        }
-    }
-
-    return 0;
+    return refused ? -1 : 0;
 
 txfail:
     /*
@@ -450,6 +445,9 @@ txfail:
      * suitable guest fault here if this is not a debug access.
      * For now just return that the translation failed.
      */
+    if (access_type & ACCESS_PTEST) {
+        env->mmu.mmusr = M68K_MMU_B_040;
+    }
     return -1;
 }
 
@@ -462,11 +460,6 @@ hwaddr m68k_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
     int access_type;
     target_ulong page_size;
 
-    if ((env->mmu.tcr & M68K_TCR_ENABLED) == 0) {
-        /* MMU disabled */
-        return addr;
-    }
-
     access_type = ACCESS_DATA | ACCESS_DEBUG;
     if (env->sr & SR_S) {
         access_type |= ACCESS_SUPER;
@@ -475,7 +468,7 @@ hwaddr m68k_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
                              addr, access_type, &page_size) != 0) {
         return -1;
     }
-    return phys_addr;
+    return phys_addr + (addr & TARGET_PAGE_MASK & (page_size - 1));
 }
 
 /*
@@ -510,15 +503,6 @@ bool m68k_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     int access_type;
     int ret;
     target_ulong page_size;
-
-    if ((env->mmu.tcr & M68K_TCR_ENABLED) == 0) {
-        /* MMU disabled */
-        tlb_set_page(cs, address & TARGET_PAGE_MASK,
-                     address & TARGET_PAGE_MASK,
-                     PAGE_READ | PAGE_WRITE | PAGE_EXEC,
-                     mmu_idx, TARGET_PAGE_SIZE);
-        return true;
-    }
 
     if (qemu_access_type == MMU_INST_FETCH) {
         access_type = ACCESS_CODE;
@@ -1024,6 +1008,15 @@ void HELPER(set_mac_extu)(CPUM68KState *env, uint32_t val, uint32_t acc)
     env->macc[acc + 1] = res;
 }
 
+/* A page of 8 KB has two entries in the TLB. */
+static void pflush_page(CPUM68KState *env, uint32_t addr)
+{
+    tlb_flush_page(env_cpu(env), addr);
+    if (env->mmu.tcr & M68K_TCR_PAGE_8K) {
+        tlb_flush_page(env_cpu(env), addr ^ TARGET_PAGE_SIZE);
+    }
+}
+
 void HELPER(ptest)(CPUM68KState *env, uint32_t addr, uint32_t is_read)
 {
     hwaddr physical;
@@ -1045,14 +1038,15 @@ void HELPER(ptest)(CPUM68KState *env, uint32_t addr, uint32_t is_read)
 
     env->mmu.mmusr = 0;
     env->mmu.ssw = 0;
+    pflush_page(env, addr);
     ret = get_physical_address(env, &physical, &prot, addr,
                                access_type, &page_size);
     if (ret == 0) {
         addr &= TARGET_PAGE_MASK;
         physical += addr & (page_size - 1);
-        tlb_set_page(env_cpu(env), addr, physical,
-                     prot, access_type & ACCESS_SUPER ?
-                     MMU_KERNEL_IDX : MMU_USER_IDX, page_size);
+        tlb_set_page(env_cpu(env), addr, physical, prot,
+                     access_type & ACCESS_SUPER ? MMU_KERNEL_IDX : MMU_USER_IDX,
+                     TARGET_PAGE_SIZE);
     }
 }
 
@@ -1063,7 +1057,7 @@ void HELPER(pflush)(CPUM68KState *env, uint32_t addr, uint32_t opmode)
     switch (opmode) {
     case 0: /* Flush page entry if not global */
     case 1: /* Flush page entry */
-        tlb_flush_page(cs, addr);
+        pflush_page(env, addr);
         break;
     case 2: /* Flush all except global entries */
         tlb_flush(cs);
