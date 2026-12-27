@@ -33,7 +33,8 @@
    Modified by NeverD contributors, 2026-12-26: a twin load changes its
    registers behind both accesses; a branch in the delay slot of a
    conditional branch; the flags of addxcc and subxcc behind an instruction
-   that clears the carry; the registers of block loads and stores. */
+   that clears the carry; the registers of block loads and stores.
+   Modified by NeverD contributors, 2026-12-27: no case ranges, for MSVC. */
 
 #include "qemu/osdep.h"
 
@@ -3288,19 +3289,19 @@ static bool sparc64_encoding_ok(DisasContext *dc, unsigned int insn)
     const bool reserved_12_5 = !imm && (insn & 0x1fe0);
 
     if (op == 2) {
+        if (op3 == 0x19 || op3 == 0x1d) {
+            return false;                /* no cc form of MULX and UDIVX */
+        }
+        if (op3 <= 0x24) {               /* to MULScc and the tagged ops */
+            return !reserved_12_5;
+        }
         switch (op3) {
-        case 0x19:                       /* MULX has no cc form */
-        case 0x1d:                       /* nor UDIVX */
-            return false;
-        case 0x00 ... 0x18:
-        case 0x1a ... 0x1c:
-        case 0x1e ... 0x24:              /* to MULScc and the tagged ops */
         case 0x2d:                       /* SDIVX */
         case 0x32:                       /* WRPR */
-        case 0x38 ... 0x39:              /* JMPL, RETURN */
-        case 0x3c ... 0x3d:              /* SAVE, RESTORE */
+        case 0x38: case 0x39:            /* JMPL, RETURN */
+        case 0x3c: case 0x3d:            /* SAVE, RESTORE */
             return !reserved_12_5;
-        case 0x25 ... 0x27:              /* SLL, SRL, SRA */
+        case 0x25: case 0x26: case 0x27: /* SLL, SRL, SRA */
             if (imm && (insn & (1 << 12))) {
                 return !(insn & 0xfc0);  /* x: a 6-bit count, bits 11:6 */
             }

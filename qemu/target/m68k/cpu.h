@@ -25,6 +25,7 @@
 /* Modified by NeverD contributors, 2026-12-26: m68k_active_stack; RTE is no
    exception; m68k_words_are_aligned; the exception for integer instructions
    that the 68060 leaves to software. */
+/* Modified by NeverD contributors, 2026-12-27: a declaration for MSVC. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -562,9 +563,9 @@ static inline int cpu_mmu_index (CPUM68KState *env, bool ifetch)
     return (env->sr & SR_S) == 0 ? 1 : 0;
 }
 
-void m68k_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
-                                  MMUAccessType access_type, int mmu_idx,
-                                  uintptr_t retaddr) QEMU_NORETURN;
+void QEMU_NORETURN m68k_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
+                                                MMUAccessType access_type,
+                                                int mmu_idx, uintptr_t retaddr);
 bool m68k_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                        MMUAccessType access_type, int mmu_idx,
                        bool probe, uintptr_t retaddr);

@@ -20,7 +20,9 @@
 /* Modified by NeverD contributors, 2026-12-22: BE32 data endianness.
    Modified by NeverD contributors, 2026-12-23: ID_AA64ISAR2 and the common
    short sequence compression feature.
-   Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome. */
+   Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome.
+   Modified by NeverD contributors, 2026-12-27: the fields of the ID registers
+   and the alignment of the vector registers for MSVC. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -1768,6 +1770,10 @@ FIELD(ID_AA64ISAR1, GPI, 28, 4)
 #define R_ID_AA64ISAR1_SPECRES_SHIFT    40
 #define R_ID_AA64ISAR1_SPECRES_LENGTH   4
 #define R_ID_AA64ISAR1_SPECRES_MASK     MAKE_64BIT_MASK(R_ID_AA64ISAR1_SPECRES_SHIFT, R_ID_AA64ISAR1_SPECRES_LENGTH)
+
+#define R_ID_AA64ISAR2_CSSC_SHIFT       52
+#define R_ID_AA64ISAR2_CSSC_LENGTH      4
+#define R_ID_AA64ISAR2_CSSC_MASK        MAKE_64BIT_MASK(R_ID_AA64ISAR2_CSSC_SHIFT, R_ID_AA64ISAR2_CSSC_LENGTH)
 #else
 FIELD(ID_AA64ISAR1, FRINTTS, 32, 4)
 FIELD(ID_AA64ISAR1, SB, 36, 4)
@@ -1785,7 +1791,7 @@ FIELD(ID_AA64PFR0, ADVSIMD, 20, 4)
 FIELD(ID_AA64PFR0, GIC, 24, 4)
 FIELD(ID_AA64PFR0, RAS, 28, 4)
 #ifdef _MSC_VER
-#define R_ID_AA64PFR0_SVE_SHIFT     60
+#define R_ID_AA64PFR0_SVE_SHIFT     32
 #define R_ID_AA64PFR0_SVE_LENGTH    4
 #define R_ID_AA64PFR0_SVE_MASK      MAKE_64BIT_MASK(R_ID_AA64PFR0_SVE_SHIFT, R_ID_AA64PFR0_SVE_LENGTH)
 #else
