@@ -19,7 +19,8 @@
  * Modified by NeverD contributors, 2026-12-26: a stop from another thread at
  * the beginning of a run is not lost; what a run writes before it begins. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
-/* Modified by NeverD contributors, 2026-12-27: AArch64 batch reads. */
+/* Modified by NeverD contributors, 2026-12-27: AArch64 batch reads; the mode
+ * that a target tells. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -2854,11 +2855,13 @@ uc_err uc_query(uc_engine *uc, uc_query_type type, size_t *result)
         break;
 
     case UC_QUERY_MODE:
-#ifdef UNICORN_HAS_ARM
-        if (uc->arch == UC_ARCH_ARM) {
-            return uc->query(uc, type, result);
+        /* The CPU may be in another instruction set now. */
+        if (uc->query) {
+            const uc_err err = uc->query(uc, type, result);
+
+            restore_jit_state(uc);
+            return err;
         }
-#endif
         *result = uc->mode;
         break;
 

@@ -5,6 +5,8 @@
 /* Modified by NeverD contributors, 2026-12-25: where a run ends when a
  * callback stops it, what a failed access leaves, and runs that a callback
  * starts. */
+/* Modified by NeverD contributors, 2026-12-27: what the query of the mode
+ * tells. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -511,7 +513,10 @@ typedef struct uc_mem_region {
 
 // All type of queries for uc_query() API.
 typedef enum uc_query_type {
-    // Dynamically query current hardware mode.
+    // Dynamically query current hardware mode. For ARM it has UC_MODE_THUMB if
+    // the CPU executes Thumb instructions, for MIPS UC_MODE_MICRO if it
+    // executes microMIPS or MIPS16 instructions. A run that is to go on there
+    // begins at the PC with its lowest bit set.
     UC_QUERY_MODE = 1,
     UC_QUERY_PAGE_SIZE, // query pagesize of engine
     UC_QUERY_ARCH, // query architecture of engine (for ARM to query Thumb mode)
