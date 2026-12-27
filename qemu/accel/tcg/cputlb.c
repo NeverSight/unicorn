@@ -20,7 +20,8 @@
  *  A write hook is told of the bytes that are stored.
  *  Modified by NeverD contributors, 2026-12-27: the last page of the address
  *  space, mapped by the hook of an access; the whole physical address of a
- *  translation.
+ *  translation; pages whose parts have protections of their own; a flush of a
+ *  page whatever the tag of its address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1999,6 +2000,101 @@ static inline bool live_tag_hit(CPUArchState *env, uintptr_t mmu_idx,
     return tlb_hit(env->uc, *tlb_addr, addr);
 }
 
+#ifdef TARGET_PROTECTS_SUBPAGES
+/* Whether the page of ADDR, whose entry has just been filled for an access or
+ * found, is protected in parts: the entry holds for that access only. */
+static inline bool page_in_parts(CPUArchState *env, uintptr_t mmu_idx,
+                                 target_ulong addr, size_t tlb_off)
+{
+    return tlb_read_ofs(tlb_entry(env, mmu_idx, addr), tlb_off) &
+           TLB_INVALID_MASK;
+}
+
+/* Whether an access that is not aligned, to a page that has just been looked
+ * up for its first byte, reaches a part of a page with a protection of its
+ * own. This looks up the next page if the access reaches it. */
+static bool reaches_parts(CPUArchState *env, target_ulong addr, size_t size,
+                          MMUAccessType access_type, uintptr_t mmu_idx,
+                          size_t tlb_off, uintptr_t retaddr)
+{
+    struct uc_struct *uc = env->uc;
+    const target_ulong next = (addr + size - 1) & TARGET_PAGE_MASK;
+    uintptr_t index;
+
+    if (page_in_parts(env, mmu_idx, addr, tlb_off)) {
+        return true;
+    }
+    if (next == (addr & TARGET_PAGE_MASK)) {
+        return false;
+    }
+    index = tlb_index(env, mmu_idx, next);
+    if (tlb_hit(uc, tlb_read_ofs(tlb_entry(env, mmu_idx, next), tlb_off),
+                next) ||
+        victim_tlb_hit(env, mmu_idx, index, tlb_off, next)) {
+        return false;
+    }
+    tlb_fill(env_cpu(env), next, addr + size - next, access_type, mmu_idx,
+             retaddr);
+    return page_in_parts(env, mmu_idx, next, tlb_off);
+}
+
+/* The same for the page of code that has just been fetched. */
+bool uc_code_in_parts(CPUArchState *env, target_ulong pc)
+{
+    return page_in_parts(env, cpu_mmu_index(env, true), pc,
+                         offsetof(CPUTLBEntry, addr_code));
+}
+
+/* Whether the longest instruction at PC, or what is on the page of it, may be
+ * fetched. */
+bool uc_code_goes_on(CPUArchState *env, target_ulong pc)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = env->uc;
+#endif
+    CPUState *cs = env_cpu(env);
+    CPUClass *cc = CPU_GET_CLASS(cs);
+    const int mmu_idx = cpu_mmu_index(env, true);
+    target_ulong at;
+
+    for (at = pc; at < pc + 4; at += 2) {
+        if ((at & TARGET_PAGE_MASK) != (pc & TARGET_PAGE_MASK)) {
+            break;
+        }
+        if (!cc->tlb_fill(cs, at, 2, MMU_INST_FETCH, mmu_idx, true, 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t full_ldub_mmu(CPUArchState *env, target_ulong addr,
+                              TCGMemOpIdx oi, uintptr_t retaddr);
+
+/* The bytes of such an access one by one: two aligned reads around it would
+ * also be checked for bytes that it does not read. */
+static uint64_t load_each_byte(CPUArchState *env, target_ulong addr,
+                               TCGMemOpIdx oi, uintptr_t retaddr, MemOp op)
+{
+    struct uc_struct *uc = env->uc;
+    const TCGMemOpIdx byte_oi = make_memop_idx(
+        MO_UB | MO_UNALN | (get_memop(oi) & MO_RMW), get_mmuidx(oi));
+    const size_t size = memop_size(op);
+    const int old_size = uc->size_recur_mem;
+    uint64_t res = 0;
+    size_t i;
+
+    uc->size_recur_mem = size;
+    for (i = 0; i < size; i++) {
+        const uint64_t byte = full_ldub_mmu(env, addr + i, byte_oi, retaddr);
+
+        res |= byte << 8 * (memop_big_endian(op) ? size - 1 - i : i);
+    }
+    uc->size_recur_mem = old_size;
+    return res;
+}
+#endif
+
 static QEMU_NOINLINE uint64_t
 load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                  uintptr_t retaddr, MemOp op, bool code_read,
@@ -2165,6 +2261,18 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
             }
         }
     }
+
+#ifdef TARGET_PROTECTS_SUBPAGES
+    if ((addr & (size - 1)) != 0 && !code_read) {
+        if (reaches_parts(env, addr, size, access_type, mmu_idx, tlb_off,
+                          retaddr)) {
+            res = load_each_byte(env, addr, oi, retaddr, op);
+            goto _out;
+        }
+        /* The page behind it has been looked up. */
+        entry = tlb_entry(env, mmu_idx, addr);
+    }
+#endif
 
     /* Handle anything that isn't just a straight memory access.  */
     if (entry->hook_slow & PAGE_READ) {
@@ -3071,6 +3179,22 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
         entry = tlb_entry(env, mmu_idx, addr);
         tlb_addr = tlb_addr_write(entry);
     }
+
+#ifdef TARGET_PROTECTS_SUBPAGES
+    if ((addr & (size - 1)) != 0 &&
+        reaches_parts(env, addr, size, MMU_DATA_STORE, mmu_idx, tlb_off,
+                      retaddr)) {
+        size_t i;
+
+        /* Nothing is stored if one of the bytes may not be. */
+        for (i = 1; i < size; i++) {
+            tlb_fill(env_cpu(env), addr + i, 1, MMU_DATA_STORE, mmu_idx,
+                     retaddr);
+        }
+        index = tlb_index(env, mmu_idx, addr);
+        entry = tlb_entry(env, mmu_idx, addr);
+    }
+#endif
 
     /* A data observer alone does not require splitting unaligned RAM
      * stores. Permission and dirty-page checks still apply. */

@@ -18,6 +18,7 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-27: the interface of these rules. */
 
 #ifndef RISCV_PMP_H
 #define RISCV_PMP_H
@@ -41,9 +42,12 @@ typedef struct {
     uint8_t  cfg_reg;
 } pmp_entry_t;
 
+/* The bytes that an entry matches, from the first to the last one. It
+ * matches none if it is off, or if its range is empty. */
 typedef struct {
-    target_ulong sa;
-    target_ulong ea;
+    hwaddr sa;
+    hwaddr ea;
+    bool matches;
 } pmp_addr_t;
 
 typedef struct {
@@ -58,7 +62,8 @@ target_ulong pmpcfg_csr_read(CPURISCVState *env, uint32_t reg_index);
 void pmpaddr_csr_write(CPURISCVState *env, uint32_t addr_index,
     target_ulong val);
 target_ulong pmpaddr_csr_read(CPURISCVState *env, uint32_t addr_index);
-bool pmp_hart_has_privs(CPURISCVState *env, target_ulong addr,
-    target_ulong size, pmp_priv_t priv, target_ulong mode);
+int pmp_access_prot(CPURISCVState *env, hwaddr addr, hwaddr last,
+                    target_ulong mode);
+bool pmp_splits_page(CPURISCVState *env, hwaddr addr);
 
 #endif

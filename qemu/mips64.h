@@ -1294,6 +1294,9 @@
 #define tb_flush tb_flush_mips64
 #define tb_phys_invalidate tb_phys_invalidate_mips64
 #define tb_gen_code tb_gen_code_mips64
+#define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_mips64
+#define uc_code_in_parts uc_code_in_parts_mips64
+#define uc_code_goes_on uc_code_goes_on_mips64
 #define tb_exec_lock tb_exec_lock_mips64
 #define tb_exec_unlock tb_exec_unlock_mips64
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_mips64

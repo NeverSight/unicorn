@@ -9,6 +9,8 @@
  * block; what translated code asks, and the state a block begins with.
  * Modified by NeverD contributors, 2026-12-26: the exit flag that another
  * thread raises.
+ * Modified by NeverD contributors, 2026-12-27: code in pages with several
+ * protections; a flush of a page whatever its tag.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -633,6 +635,11 @@ tb_page_addr_t get_page_addr_code(CPUArchState *env, target_ulong addr);
  */
 tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
                                         void **hostp);
+
+#ifdef TARGET_PROTECTS_SUBPAGES
+bool uc_code_in_parts(CPUArchState *env, target_ulong pc);
+bool uc_code_goes_on(CPUArchState *env, target_ulong pc);
+#endif
 
 void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length);
 

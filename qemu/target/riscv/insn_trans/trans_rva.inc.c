@@ -17,6 +17,8 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-27: the faults of atomic
+   instructions are those of stores. */
 
 static inline bool gen_lr(DisasContext *ctx, arg_atomic *a, MemOp mop)
 {
@@ -55,8 +57,9 @@ static inline bool gen_sc(DisasContext *ctx, arg_atomic *a, MemOp mop)
      * Note that the TCG atomic primitives are SC,
      * so we can ignore AQ/RL along this path.
      */
-    tcg_gen_atomic_cmpxchg_tl(tcg_ctx, src1, tcg_ctx->load_res, tcg_ctx->load_val, src2,
-                              ctx->mem_idx, mop);
+    tcg_gen_atomic_cmpxchg_tl(tcg_ctx, src1, tcg_ctx->load_res,
+                              tcg_ctx->load_val, src2, ctx->mem_idx,
+                              mop | MO_RMW);
     tcg_gen_setcond_tl(tcg_ctx, TCG_COND_NE, dat, src1, tcg_ctx->load_val);
     gen_set_gpr(tcg_ctx, a->rd, dat);
     tcg_gen_br(tcg_ctx, l2);
@@ -94,7 +97,7 @@ static bool gen_amo(DisasContext *ctx, arg_atomic *a,
     gen_get_gpr(tcg_ctx, src1, a->rs1);
     gen_get_gpr(tcg_ctx, src2, a->rs2);
 
-    (*func)(tcg_ctx, src2, src1, src2, ctx->mem_idx, mop);
+    (*func)(tcg_ctx, src2, src1, src2, ctx->mem_idx, mop | MO_RMW);
 
     gen_set_gpr(tcg_ctx, a->rd, src2);
     tcg_temp_free(tcg_ctx, src1);

@@ -1294,6 +1294,9 @@
 #define tb_flush tb_flush_aarch64
 #define tb_phys_invalidate tb_phys_invalidate_aarch64
 #define tb_gen_code tb_gen_code_aarch64
+#define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_aarch64
+#define uc_code_in_parts uc_code_in_parts_aarch64
+#define uc_code_goes_on uc_code_goes_on_aarch64
 #define tb_exec_lock tb_exec_lock_aarch64
 #define tb_exec_unlock tb_exec_unlock_aarch64
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_aarch64

@@ -21,6 +21,8 @@
 /* Modified by NeverD contributors, 2026-12-23: the Zba, Zbb, Zbc, Zbs,
    Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa, Zfhmin and Zawrs
    configuration; the floating-point status is part of the saved state. */
+/* Modified by NeverD contributors, 2026-12-27: TARGET_PROTECTS_SUBPAGES; the
+   privilege of an access under MPRV. */
 
 #ifndef RISCV_CPU_H
 #define RISCV_CPU_H
@@ -339,7 +341,11 @@ void QEMU_NORETURN riscv_raise_exception(CPURISCVState *env,
 target_ulong riscv_cpu_get_fflags(CPURISCVState *env);
 void riscv_cpu_set_fflags(CPURISCVState *env, target_ulong);
 
+/* The entries of the physical memory protection are smaller than a page. */
+#define TARGET_PROTECTS_SUBPAGES
+
 #define TB_FLAGS_MMU_MASK   3
+#define TB_FLAGS_PRIV_SHIFT 2
 #define TB_FLAGS_MSTATUS_FS MSTATUS_FS
 
 /* What the translator reads of the CPU that neither its model fixes nor
@@ -363,7 +369,9 @@ static inline void cpu_get_tb_cpu_state(CPURISCVState *env, target_ulong *pc,
 {
     *pc = env->pc;
     *cs_base = 0;
-    *flags = cpu_mmu_index(env, 0);
+    /* The MMU index is that of data accesses. The code is fetched with the
+     * privilege itself, which is another one under mstatus.MPRV. */
+    *flags = cpu_mmu_index(env, false) | env->priv << TB_FLAGS_PRIV_SHIFT;
     if (riscv_cpu_fp_enabled(env)) {
         *flags |= env->mstatus & MSTATUS_FS;
     }

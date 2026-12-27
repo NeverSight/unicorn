@@ -19,6 +19,8 @@
  * You should have received a copy of the GNU General Public License along with
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-27: MPRV; the faults of the page
+   walk; the limits of physical memory protection. */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
@@ -28,6 +30,15 @@
 
 int riscv_cpu_mmu_index(CPURISCVState *env, bool ifetch)
 {
+    /* Loads and stores of M mode are made with the privilege in MPP while
+     * MPRV is set. They need entries of their own: the same address is not
+     * translated for a fetch. */
+    if (unlikely(env->mstatus & MSTATUS_MPRV) && env->priv == PRV_M &&
+        !ifetch && !(riscv_has_ext(env, RVH) && MSTATUS_MPV_ISSET(env))) {
+        const target_ulong mode = get_field(env->mstatus, MSTATUS_MPP);
+
+        return mode == PRV_H ? PRV_U : mode;
+    }
     return env->priv;
 }
 
@@ -452,9 +463,13 @@ restart:
             pte_addr = base + idx * ptesize;
         }
 
-        if (riscv_feature(env, RISCV_FEATURE_PMP) &&
-            !pmp_hart_has_privs(env, pte_addr, sizeof(target_ulong),
-            1 << MMU_DATA_LOAD, PRV_S)) {
+        int pte_prot = PAGE_READ | PAGE_WRITE;
+
+        if (riscv_feature(env, RISCV_FEATURE_PMP)) {
+            pte_prot =
+                pmp_access_prot(env, pte_addr, pte_addr + ptesize - 1, PRV_S);
+        }
+        if (!(pte_prot & PAGE_READ)) {
             return TRANSLATE_PMP_FAIL;
         }
 
@@ -472,7 +487,8 @@ restart:
 #endif
 #endif
         if (res != MEMTX_OK) {
-            return TRANSLATE_FAIL;
+            /* An access fault, as for an entry that is protected. */
+            return TRANSLATE_PMP_FAIL;
         }
 
         hwaddr ppn = pte >> PTE_PPN_SHIFT;
@@ -480,6 +496,11 @@ restart:
         if (!(pte & PTE_V)) {
             /* Invalid PTE */
             return TRANSLATE_FAIL;
+#ifdef TARGET_RISCV64
+        } else if (pte & PTE_RESERVED) {
+            /* Reserved bits, which are no part of the address */
+            return TRANSLATE_FAIL;
+#endif
         } else if (!(pte & (PTE_R | PTE_W | PTE_X))) {
             /* Inner PTE, continue walking */
             base = ppn << PGSHIFT;
@@ -517,6 +538,9 @@ restart:
 
             /* Page table updates need to be atomic with MTTCG enabled */
             if (updated_pte != pte) {
+                if (!(pte_prot & PAGE_WRITE)) {
+                    return TRANSLATE_PMP_FAIL;
+                }
                 /*
                  * - if accessed or dirty bits need updating, and the PTE is
                  *   in RAM, then we do so atomically with a compare and swap.
@@ -567,6 +591,7 @@ restart:
                 *physical = (ppn | (vpn & (((hwaddr)1 << ptshift) - 1)))
                             << PGSHIFT;
             }
+            *physical |= addr & ~TARGET_PAGE_MASK;
 
             /* set permissions on the TLB entry */
             if ((pte & PTE_R) || ((pte & PTE_X) && mxr)) {
@@ -682,6 +707,10 @@ void riscv_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
 {
     RISCVCPU *cpu = RISCV_CPU(cs);
     CPURISCVState *env = &cpu->env;
+
+    if (cs->tlb_fill_memop & MO_RMW) {
+        access_type = MMU_DATA_STORE;
+    }
     switch (access_type) {
     case MMU_INST_FETCH:
         cs->exception_index = RISCV_EXCP_INST_ADDR_MIS;
@@ -699,6 +728,26 @@ void riscv_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
     riscv_raise_exception(env, cs->exception_index, retaddr);
 }
 
+/* Takes from PROT what the physical memory protection forbids for the SIZE
+ * bytes at PA, which are on one page. Returns the size for the entry of the
+ * TLB: where the page is protected in parts, the entry holds for this access
+ * only. */
+static target_ulong pmp_limit_prot(CPURISCVState *env, hwaddr pa, int size,
+                                   target_ulong mode, int *prot)
+{
+    const hwaddr page = pa & TARGET_PAGE_MASK;
+    const hwaddr end = page + TARGET_PAGE_SIZE - 1;
+
+    if (!pmp_splits_page(env, pa)) {
+        *prot &= pmp_access_prot(env, page, end, mode);
+        return TARGET_PAGE_SIZE;
+    }
+    /* Without a size the page is looked up for the code or the data that
+     * begins here, which is checked with its size when it is read. */
+    *prot &= pmp_access_prot(env, pa, MIN(end, pa + MAX(size, 1) - 1), mode);
+    return 1;
+}
+
 bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                         MMUAccessType access_type, int mmu_idx,
                         bool probe, uintptr_t retaddr)
@@ -714,6 +763,7 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     bool first_stage_error = true;
     int ret = TRANSLATE_FAIL;
     int mode = mmu_idx;
+    target_ulong tlb_size = TARGET_PAGE_SIZE;
 
     env->guest_phys_fault_addr = 0;
 
@@ -766,9 +816,11 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                     __func__, im_address, ret, pa, prot);
 
             if (riscv_feature(env, RISCV_FEATURE_PMP) &&
-                (ret == TRANSLATE_SUCCESS) &&
-                !pmp_hart_has_privs(env, pa, size, 1 << access_type, mode)) {
-                ret = TRANSLATE_PMP_FAIL;
+                (ret == TRANSLATE_SUCCESS)) {
+                tlb_size = pmp_limit_prot(env, pa, size, mode, &prot);
+                if (!(prot & (1 << access_type))) {
+                    ret = TRANSLATE_PMP_FAIL;
+                }
             }
 
             if (ret != TRANSLATE_SUCCESS) {
@@ -793,10 +845,12 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                       __func__, address, ret, pa, prot);
     }
 
-    if (riscv_feature(env, RISCV_FEATURE_PMP) &&
-        (ret == TRANSLATE_SUCCESS) &&
-        !pmp_hart_has_privs(env, pa, size, 1 << access_type, mode)) {
-        ret = TRANSLATE_PMP_FAIL;
+    if (riscv_feature(env, RISCV_FEATURE_PMP) && (ret == TRANSLATE_SUCCESS)) {
+        tlb_size = pmp_limit_prot(env, pa, size, mode, &prot);
+        /* The page itself permits the access. */
+        if (!(prot & (1 << access_type))) {
+            ret = TRANSLATE_PMP_FAIL;
+        }
     }
     if (ret == TRANSLATE_PMP_FAIL) {
         pmp_violation = true;
@@ -804,11 +858,14 @@ bool riscv_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
 
     if (ret == TRANSLATE_SUCCESS) {
         tlb_set_page(cs, address & TARGET_PAGE_MASK, pa & TARGET_PAGE_MASK,
-                     prot, mmu_idx, TARGET_PAGE_SIZE);
+                     prot, mmu_idx, tlb_size);
         return true;
     } else if (probe) {
         return false;
     } else {
+        if (cs->tlb_fill_memop & MO_RMW) {
+            access_type = MMU_DATA_STORE;
+        }
         raise_mmu_exception(env, address, access_type, pmp_violation, first_stage_error);
         riscv_raise_exception(env, cs->exception_index, retaddr);
     }

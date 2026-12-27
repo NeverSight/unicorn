@@ -9,7 +9,8 @@
  * Modified by NeverD contributors, 2026-12-26: nor is a block behind the last
  * instruction of a counted run.
  * Modified by NeverD contributors, 2026-12-27: a block covers what the decoder
- * has judged its last instruction by.
+ * has judged its last instruction by, and ends in front of code that a part of
+ * its page forbids.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -112,6 +113,9 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
      * callback can see it. It delivers the accepted block itself. */
     const bool reported =
         !(tb_cflags(tb) & CF_UC_COUNT) && !finishes_instruction(tb);
+#ifdef TARGET_PROTECTS_SUBPAGES
+    bool in_parts;
+#endif
 #ifdef UC_X86_BAKED_EXIT_CHECK
     TCGOp *baked_prev, *baked_last;
 #endif
@@ -210,6 +214,9 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
 
     ops->tb_start(db, cpu);
     // tcg_dump_ops(tcg_ctx, false, "tb start 2");
+#ifdef TARGET_PROTECTS_SUBPAGES
+    in_parts = uc_code_in_parts(cpu->env_ptr, db->pc_first);
+#endif
 
     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
 
@@ -262,6 +269,14 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
             db->is_jmp = DISAS_TOO_MANY;
             break;
         }
+#ifdef TARGET_PROTECTS_SUBPAGES
+        /* A page that is protected in parts may forbid the code from here on.
+         * That is a fault of the next instruction, once these have run. */
+        if (in_parts && !uc_code_goes_on(cpu->env_ptr, db->pc_next)) {
+            db->is_jmp = DISAS_TOO_MANY;
+            break;
+        }
+#endif
     }
 
 _end_loop:
