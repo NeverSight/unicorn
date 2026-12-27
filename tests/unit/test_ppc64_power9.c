@@ -545,7 +545,43 @@ static void test_p9_priority_hints(void)
     OK(uc_close(uc));
 }
 
+/* slbfee. looks for the segment of an address and says in CR0 whether it is
+ * there. */
+static void test_p9_slbfee(void)
+{
+    const uint32_t slbmte = 0x7c602324, slbfee = 0x7c6027a7; /* r3, r4 */
+    const uint64_t segment = 0x50000000, vsid = 0x123400;
+    uc_engine *uc = p9_open(slbfee);
+
+    for (int there = 0; there < 2; there++) {
+        uint64_t r3 = vsid, r4 = segment | 1 << 27 | 3;
+        uint32_t cr0 = 0;
+
+        if (there) {
+            const uint32_t code = BEINT32(slbmte);
+
+            OK(uc_mem_write(uc, code_start + 4, &code, 4));
+            OK(uc_reg_write(uc, UC_PPC_REG_3, &r3));
+            OK(uc_reg_write(uc, UC_PPC_REG_4, &r4));
+            OK(uc_emu_start(uc, code_start + 4, code_start + 8, 0, 0));
+        }
+        r3 = 0xdead;
+        r4 = segment;
+        OK(uc_reg_write(uc, UC_PPC_REG_3, &r3));
+        OK(uc_reg_write(uc, UC_PPC_REG_4, &r4));
+        p9_run(uc);
+        OK(uc_reg_read(uc, UC_PPC_REG_3, &r3));
+        OK(uc_reg_read(uc, UC_PPC_REG_CR0, &cr0));
+        TEST_CHECK(r3 == (there ? vsid : 0) && (cr0 >> 1 & 1) == there &&
+                   !hook_count);
+        TEST_MSG("%s entry: r3 %" PRIx64 ", CR0 %x, %d interrupts",
+                 there ? "an" : "no", r3, cr0, hook_count);
+    }
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
+    {"test_p9_slbfee", test_p9_slbfee},
     {"test_p9_priority_hints", test_p9_priority_hints},
     {"test_p9_scalar_results_clear_dw1", test_p9_scalar_results_clear_dw1},
     {"test_p9_vector_leaves_fi", test_p9_vector_leaves_fi},

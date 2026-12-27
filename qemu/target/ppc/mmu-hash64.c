@@ -17,6 +17,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-27: slbfee. on Windows. */
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "cpu.h"
@@ -296,11 +297,7 @@ static int ppc_find_slb_vsid(PowerPCCPU *cpu, target_ulong rb,
     }
     slb = slb_lookup(cpu, rb);
     if (slb == NULL) {
-#ifdef _MSC_VER
-        *rt = (target_ulong)(0UL - 1UL);
-#else
-        *rt = (target_ulong)-1ul;
-#endif
+        *rt = (target_ulong)-1;
     } else {
         *rt = slb->vsid;
     }

@@ -20,6 +20,8 @@
  * file for a list of people on the GLib Team.  See the ChangeLog
  * files for a list of changes.  These files are distributed with
  * GLib at ftp://ftp.gtk.org/pub/gtk/.
+ *
+ * Modified by NeverD contributors, 2026-12-27: sizes of 64 bits on Windows.
  */
 
 #ifndef __G_MEM_H__
@@ -28,7 +30,7 @@
 #include <limits.h>
 #include "gmacros.h"
 
-#define G_MAXSIZE ULONG_MAX
+#define G_MAXSIZE SIZE_MAX
 
 /* Optimise: avoid the call to the (slower) _n function if we can
  * determine at compile-time that no overflow happens.

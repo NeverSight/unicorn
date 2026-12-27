@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-27: 64-bit masks on every host. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -177,7 +178,7 @@ static uint64_t ppc_radix64_walk_tree(PowerPCCPU *cpu, vaddr eaddr,
 
     /* Read page <directory/table> entry from guest address space */
     index = eaddr >> (*psize - nls); /* Shift */
-    index &= ((1UL << nls) - 1); /* Mask */
+    index &= ((1ULL << nls) - 1); /* Mask */
 #ifdef UNICORN_ARCH_POSTFIX
     pde = glue(ldq_phys, UNICORN_ARCH_POSTFIX)(cs->uc, cs->as, base_addr + (index * sizeof(pde)));
 #else
@@ -193,7 +194,7 @@ static uint64_t ppc_radix64_walk_tree(PowerPCCPU *cpu, vaddr eaddr,
     /* Check if Leaf Entry -> Page Table Entry -> Stop the Search */
     if (pde & R_PTE_LEAF) {
         uint64_t rpn = pde & R_PTE_RPN;
-        uint64_t mask = (1UL << *psize) - 1;
+        uint64_t mask = (1ULL << *psize) - 1;
 
         /* Or high bits of rpn and low bits to ea to form whole real addr */
         *raddr = (rpn & ~mask) | (eaddr & mask);
