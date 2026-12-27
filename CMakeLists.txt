@@ -1266,6 +1266,7 @@ if(UNICORN_HAS_X86)
         test_x86_legacy_forms
         test_x86_fpu_control_load
         test_x86_near_branch_size
+        test_x86_page_end
         test_x86_unaligned_operands
         test_x86_canonical_addresses
         test_x86_noncanonical_branch

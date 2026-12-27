@@ -25,7 +25,7 @@
  * not left in its middle.
  * Modified by NeverD contributors, 2026-12-27: the bytes that an instruction
  * is invalid for belong to its block; VZEROUPPER can be the last instruction
- * of the memory that there is.
+ * of the memory that there is; a block goes on up to the end of its page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -206,6 +206,10 @@ typedef struct DisasContext {
     CCOp insn_start_cc_op; /* the CC operation that data restores */
     CCOp insn_cc_op;      /* cc_op and cc_op_dirty when it began */
     bool insn_cc_op_dirty;
+    /* The same in front of what its hooks need: where a block ends that the
+     * instruction does not fit into. */
+    CCOp block_cc_op;
+    bool block_cc_op_dirty;
     bool watched;         /* memory hooks exist: gen_watched_flags */
     int ss32;   /* 32 bit stack segment */
     CCOp cc_op;  /* current CC operation */
@@ -261,6 +265,10 @@ typedef struct DisasContext {
     struct uc_struct *uc;
     target_ulong prev_pc; /* save address of the previous instruction */
 } DisasContext;
+
+/* The block ends behind an instruction that may have changed what the next
+ * one is known by. */
+#define DISAS_EOB_NEXT DISAS_TARGET_0
 
 static void gen_eob(DisasContext *s);
 static void gen_jr(DisasContext *s, TCGv dest);
@@ -980,7 +988,7 @@ static void gen_x87_exc_resync(DisasContext *s)
     if (tb_cflags(s->base.tb) & CF_UC_COUNT) {
         /* A counted run is charged for the whole block when it begins, so
          * the block has to end here. */
-        s->base.is_jmp = DISAS_TOO_MANY;
+        s->base.is_jmp = DISAS_EOB_NEXT;
         return;
     }
     same = gen_new_label(tcg_ctx);
@@ -2880,11 +2888,36 @@ static void gen_shifti(DisasContext *s1, int op, MemOp ot, int d, int c)
 
 #define X86_MAX_INSN_LENGTH 15
 
+/* What disas_insn is told of an instruction that it cannot finish. */
+enum {
+    INSN_TOO_LONG = 1,
+    INSN_LEAVES_PAGE,
+};
+
+/* The instruction has a byte at PC. To fetch from the next page can fault.
+ * That is a fault of this instruction, once those in front of it have run: it
+ * begins a block. */
+static inline void insn_reaches(DisasContext *s, target_ulong pc)
+{
+    if (unlikely((pc ^ s->pc_start) & TARGET_PAGE_MASK) &&
+        s->base.num_insns > 1) {
+        siglongjmp(s->jmpbuf, INSN_LEAVES_PAGE);
+    }
+}
+
+/* The byte that the instruction has at PC, ahead of its turn. */
+static uint8_t x86_peek_code(CPUX86State *env, DisasContext *s, target_ulong pc)
+{
+    insn_reaches(s, pc);
+    return translator_ldub(env->uc->tcg_ctx, env, pc);
+}
+
 static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
 {
     uint64_t pc = s->pc;
 
     s->pc += num_bytes;
+    insn_reaches(s, s->pc - 1);
     if (unlikely(s->pc - s->pc_start > X86_MAX_INSN_LENGTH)) {
         /* If the instruction's 16th byte is on a different page than the 1st, a
          * page fault on the second page wins over the general protection fault
@@ -2896,7 +2929,7 @@ static uint64_t advance_pc(CPUX86State *env, DisasContext *s, int num_bytes)
                 cpu_ldub_code(env, (s->pc - 1) & TARGET_PAGE_MASK);
             (void) unused;
         }
-        siglongjmp(s->jmpbuf, 1);
+        siglongjmp(s->jmpbuf, INSN_TOO_LONG);
     }
 
     return pc;
@@ -3368,12 +3401,12 @@ static void gen_movl_seg_T0(DisasContext *s, int seg_reg)
            stop as a special handling must be done to disable hardware
            interrupts for the next instruction */
         if (seg_reg == R_SS || (s->code32 && seg_reg < R_FS)) {
-            s->base.is_jmp = DISAS_TOO_MANY;
+            s->base.is_jmp = DISAS_EOB_NEXT;
         }
     } else {
         gen_op_movl_seg_T0_vm(s, seg_reg);
         if (seg_reg == R_SS) {
-            s->base.is_jmp = DISAS_TOO_MANY;
+            s->base.is_jmp = DISAS_EOB_NEXT;
         }
     }
 }
@@ -6758,8 +6791,7 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
         b1 = 0;
 #ifdef TARGET_X86_64
     if (b == 0x38 && !(s->prefix & PREFIX_VEX)) {
-        const int opcode =
-            translator_ldub(env->uc->tcg_ctx, env, s->pc);
+        const int opcode = x86_peek_code(env, s, s->pc);
 
         if (opcode == 0x8a || opcode == 0x8b) {
             AddressParts address;
@@ -6802,7 +6834,7 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
     /* Legacy MOVDIRI, NP 0F 38 F9, and MOVDIR64B, 66 0F 38 F8, which take
      * a memory operand. */
     if (b == 0x38 && (b1 == 0 || b1 == 1) && !(s->prefix & PREFIX_VEX) &&
-        translator_ldub(env->uc->tcg_ctx, env, s->pc) == (b1 ? 0xf8 : 0xf9)) {
+        x86_peek_code(env, s, s->pc) == (b1 ? 0xf8 : 0xf9)) {
         const bool line = b1 == 1;
         TCGv destination;
 
@@ -6838,9 +6870,8 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
         tcg_temp_free(tcg_ctx, destination);
         return;
     }
-    if (b == 0x38 && (b1 == 2 || b1 == 3) &&
-        !(s->prefix & PREFIX_VEX) &&
-        translator_ldub(env->uc->tcg_ctx, env, s->pc) == 0xf8) {
+    if (b == 0x38 && (b1 == 2 || b1 == 3) && !(s->prefix & PREFIX_VEX) &&
+        x86_peek_code(env, s, s->pc) == 0xf8) {
         AddressParts address;
         TCGv source;
         TCGv destination;
@@ -6892,7 +6923,7 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
         return;
     }
     if (b == 0x38 && b1 == 1 && !(s->prefix & PREFIX_VEX) &&
-        translator_ldub(env->uc->tcg_ctx, env, s->pc) == 0x82) {
+        x86_peek_code(env, s, s->pc) == 0x82) {
         AddressParts address;
         TCGv ea;
         TCGv_i64 type;
@@ -6954,7 +6985,7 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
      * CRC32, ADCX and RORX, are general-purpose instructions: CR0.TS, CR0.EM
      * and CR4.OSFXSR do not apply to them. Their third opcode byte tells. */
     integer_ext = (b == 0x38 || b == 0x3a) &&
-                  (translator_ldub(tcg_ctx, env, s->pc) & 0xf0) == 0xf0;
+                  (x86_peek_code(env, s, s->pc) & 0xf0) == 0xf0;
     /* simple MMX/SSE operation */
     /* What makes the instruction undefined as things stand comes before
      * CR0.TS: emulation asked for by CR0.EM, AVX or SSE not enabled, and
@@ -9483,8 +9514,8 @@ static void gen_sse_checked(CPUX86State *env, DisasContext *s, int b,
     }
     /* Three-byte opcodes, and VEX maps 2 and 3, put their last opcode
      * byte before ModRM. */
-    modrm = translator_ldub(tcg_ctx, env,
-                            s->pc + ((b & 0xff) == 0x38 || (b & 0xff) == 0x3a));
+    modrm = x86_peek_code(env, s,
+                          s->pc + ((b & 0xff) == 0x38 || (b & 0xff) == 0x3a));
     reg = tcg_const_i32(tcg_ctx, ((modrm >> 3) & 7) | rex_r);
     rm = tcg_const_i32(tcg_ctx, (modrm & 7) | REX_B(s));
     gen_helper_simd_exc_begin(tcg_ctx, tcg_ctx->cpu_env, reg, rm);
@@ -9580,7 +9611,7 @@ static VEXUserMSRDecodeResult gen_vex_user_msr(CPUX86State *env,
     if (b != 0x700) {
         return VEX_USER_MSR_NOT_HANDLED;
     }
-    opcode = translator_ldub(s->uc->tcg_ctx, env, s->pc);
+    opcode = x86_peek_code(env, s, s->pc);
     if (opcode != 0xf8) {
         return VEX_USER_MSR_NOT_HANDLED;
     }
@@ -10348,7 +10379,7 @@ static AMXVexDecodeResult gen_vex_amx(CPUX86State *env, DisasContext *s,
     if (b != 0x138 && b != 0x500) {
         return AMX_VEX_NOT_HANDLED;
     }
-    opcode = translator_ldub(env->uc->tcg_ctx, env, s->pc);
+    opcode = x86_peek_code(env, s, s->pc);
     /* Keep ownership of the retired map-2 opcode 48 byte sequence so it
      * cannot alias another VEX decoder, but always reject it. */
     if (b == 0x138 && opcode == 0x48) {
@@ -14531,7 +14562,7 @@ static bool gen_evex_instruction(CPUX86State *env, DisasContext *s,
             return false;
         }
         if ((opcode == 0xff || opcode == 0x8f) &&
-            (translator_ldub(env->uc->tcg_ctx, env, s->pc) & 0x38) ==
+            (x86_peek_code(env, s, s->pc) & 0x38) ==
                 (opcode == 0xff ? 0x30 : 0)) {
             return gen_apx_push2_pop2(env, s, rex_byte, p0, p1, p2,
                                       opcode);
@@ -14617,9 +14648,8 @@ static bool gen_evex_instruction(CPUX86State *env, DisasContext *s,
 
     /* U is not an ignored X4 for ModRM.Mod = 3.  Reject that reserved
      * encoding before any SIMD owner can publish register effects. */
-    if (!(p1 & X86EvexUMask) &&
-        (translator_ldub(tcg_ctx, env, operand_pc) & X86EvexModMask) ==
-            X86EvexRegisterMod) {
+    if (!(p1 & X86EvexUMask) && (x86_peek_code(env, s, operand_pc) &
+                                 X86EvexModMask) == X86EvexRegisterMod) {
         return false;
     }
 
@@ -15841,8 +15871,7 @@ static APXEVEXDecodeResult gen_apx_evex_conditional(
         return APX_EVEX_NOT_HANDLED;
     }
     if (immediate) {
-        const int candidate_group =
-            (translator_ldub(env->uc->tcg_ctx, env, s->pc) >> 3) & 7;
+        const int candidate_group = (x86_peek_code(env, s, s->pc) >> 3) & 7;
 
         /* The remaining group extensions are ordinary APX F6/F7 and
          * 80/81/83 scalar operations, not malformed CCMP/CTEST forms. */
@@ -16406,8 +16435,7 @@ static APXEVEXDecodeResult gen_apx_evex_msr(
 
     /* MAP4.F8 F2/F3 memory encodings are ENQCMD/ENQCMDS.  Only the
      * register form belongs to USER_MSR, so preserve that inherited path. */
-    if (map == 4 &&
-        (translator_ldub(tcg_ctx, env, s->pc) >> 6) != 3) {
+    if (map == 4 && (x86_peek_code(env, s, s->pc) >> 6) != 3) {
         return APX_EVEX_NOT_HANDLED;
     }
 
@@ -18800,7 +18828,6 @@ static const struct {
  * ModRM bytes are peeked. */
 static bool vex_form_allowed(CPUX86State *env, DisasContext *s, int b)
 {
-    TCGContext *tcg_ctx = env->uc->tcg_ctx;
     target_ulong pc = s->pc;
     int map = s->vex_map, op, pp, modrm, form;
     uint16_t mask;
@@ -18819,7 +18846,7 @@ static bool vex_form_allowed(CPUX86State *env, DisasContext *s, int b)
             return false;
         }
     } else {
-        op = translator_ldub(tcg_ctx, env, pc++);
+        op = x86_peek_code(env, s, pc++);
     }
     pp = s->prefix & PREFIX_DATA    ? 1
          : s->prefix & PREFIX_REPZ  ? 2
@@ -18827,7 +18854,7 @@ static bool vex_form_allowed(CPUX86State *env, DisasContext *s, int b)
                                     : 0;
     /* VZEROUPPER and VZEROALL alone have no ModRM byte: what is behind them
      * may be another page. */
-    modrm = map == 1 && op == 0x77 ? 0xc0 : translator_ldub(tcg_ctx, env, pc);
+    modrm = map == 1 && op == 0x77 ? 0xc0 : x86_peek_code(env, s, pc);
     form = s->vex_l << 3 | s->vex_w << 2 |
            (s->vex_v == 0) << 1 |
            ((modrm >> 6) != 3);
@@ -18856,7 +18883,6 @@ static bool vex_form_allowed(CPUX86State *env, DisasContext *s, int b)
  * opcode and ModRM bytes after B are peeked, not consumed. */
 static bool lock_prefix_allowed(CPUX86State *env, DisasContext *s, int b)
 {
-    TCGContext *tcg_ctx = env->uc->tcg_ctx;
     target_ulong pc = s->pc;
     int modrm, reg;
 
@@ -18865,7 +18891,7 @@ static bool lock_prefix_allowed(CPUX86State *env, DisasContext *s, int b)
         return true;
     }
     if (b == 0x0f) {
-        b = 0x100 | translator_ldub(tcg_ctx, env, pc++);
+        b = 0x100 | x86_peek_code(env, s, pc++);
     }
     switch (b) {
     case 0x00: case 0x01: case 0x08: case 0x09: case 0x10: case 0x11:
@@ -18880,11 +18906,11 @@ static bool lock_prefix_allowed(CPUX86State *env, DisasContext *s, int b)
         if (!(s->cpuid_ext3_features & CPUID_EXT3_CR8LEG)) {
             return false;
         }
-        return ((translator_ldub(tcg_ctx, env, pc) >> 3) & 7) == 0;
+        return ((x86_peek_code(env, s, pc) >> 3) & 7) == 0;
     default:
         return false;
     }
-    modrm = translator_ldub(tcg_ctx, env, pc);
+    modrm = x86_peek_code(env, s, pc);
     if ((modrm >> 6) == 3) {
         return false;
     }
@@ -19077,7 +19103,7 @@ static bool insn_can_access(DisasContext *s, CPUX86State *env, int b)
         return true;
     }
     /* The ModRM byte tells the rest, but for CALL and PUSH. */
-    modrm = translator_ldub(s->uc->tcg_ctx, env, s->pc);
+    modrm = x86_peek_code(env, s, s->pc);
     if (b == 0xff && ((modrm >> 3) & 7) >= 2 && ((modrm >> 3) & 7) != 4) {
         return true;
     }
@@ -19178,8 +19204,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     s->vex_w = 0;
     s->vex_v = 0;
     s->vex_map = 0;
-    if (sigsetjmp(s->jmpbuf, 0) != 0) {
-        gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
+    switch (sigsetjmp(s->jmpbuf, 0)) {
+    case 0:
+        break;
+    case INSN_LEAVES_PAGE:
+        translator_leave_insn(tcg_ctx, &s->base);
+        s->cc_op = s->block_cc_op;
+        s->cc_op_dirty = s->block_cc_op_dirty;
+        return s->pc_start;
+    default:
+        gen_exception(s, EXCP0D_GPF, s->pc_start - s->cs_base);
         return s->pc;
     }
 
@@ -20814,7 +20848,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 /* Every x87 instruction but FNSTENV, FNSTCW, FNSAVE, FNSTSW,
                  * FNCLEX, FNINIT and the legacy no-ops waits for a pending
                  * exception. */
-                const int next = translator_ldub(tcg_ctx, env, s->pc);
+                const int next = x86_peek_code(env, s, s->pc);
                 const int form = ((b & 7) << 3) | ((next >> 3) & 7);
                 const bool no_wait =
                     next < 0xc0
@@ -23834,8 +23868,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     case 0x138:
         if (b == 0x138 && !(prefixes & PREFIX_VEX) &&
             (prefixes & (PREFIX_REPZ | PREFIX_REPNZ)) &&
-            translator_ldub(tcg_ctx, env, s->pc) == 0xf8 &&
-            (translator_ldub(tcg_ctx, env, s->pc + 1) >> 6) == 3) {
+            x86_peek_code(env, s, s->pc) == 0xf8 &&
+            (x86_peek_code(env, s, s->pc + 1) >> 6) == 3) {
             /* Legacy F2/F3 0F 38 F8 /r is USER_MSR.  Decode its complete
              * ModRM form before failing closed: without IA32_USER_MSR_CTL
              * bitmap state, ENABLE is architecturally clear and execution
@@ -24106,6 +24140,8 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
 
+    dc->block_cc_op = dc->cc_op;
+    dc->block_cc_op_dirty = dc->cc_op_dirty;
     /* RF is over with the instruction it was set for. A block of one resets
      * it at its end. */
     if (unlikely(dc->base.num_insns == 2 && (dc->flags & HF_RF_MASK))) {
@@ -24184,17 +24220,11 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         /* End at an instruction boundary without baking a halt into a
          * reusable block. Dispatch tests the live exit before fetching. */
         dc->base.is_jmp = DISAS_TOO_MANY;
-    } else if (dc->base.is_jmp == DISAS_NEXT
-               && ((pc_next & TARGET_PAGE_MASK)
-                   != ((pc_next + TARGET_MAX_INSN_SIZE - 1)
-                       & TARGET_PAGE_MASK)
-                   || (pc_next & ~TARGET_PAGE_MASK) == 0)
-               && !uc_addr_is_exit(dc->uc, pc_next)) {
-        /* Start a new TB before speculative decoding can cross a page.
-           Otherwise a translation-time fetch exception would discard all
-           instructions already translated into the current TB. Keep an exit
-           address in this TB so it can stop without fetching an unmapped page.
-         */
+    } else if (dc->base.is_jmp == DISAS_NEXT &&
+               !(pc_next & ~TARGET_PAGE_MASK) &&
+               !uc_addr_is_exit(dc->uc, pc_next)) {
+        /* The next page begins a new block: see advance_pc. Keep an exit
+         * address in this one, so that it can stop without fetching there. */
         dc->base.is_jmp = DISAS_TOO_MANY;
     } else if ((pc_next - dc->base.pc_first) >= (TARGET_PAGE_SIZE - 32)) {
         dc->base.is_jmp = DISAS_TOO_MANY;
@@ -24207,8 +24237,13 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
 
+    const target_ulong eip = dc->base.pc_next - dc->cs_base;
+
     if (dc->base.is_jmp == DISAS_TOO_MANY) {
-        gen_jmp_im(dc, dc->base.pc_next - dc->cs_base);
+        /* Nothing that the next block is known by has changed. */
+        gen_jmp(dc, eip);
+    } else if (dc->base.is_jmp == DISAS_EOB_NEXT) {
+        gen_jmp_im(dc, eip);
         gen_eob(dc);
     }
 }
