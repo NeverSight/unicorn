@@ -19,6 +19,7 @@
  * Modified by NeverD contributors, 2026-12-26: a stop from another thread at
  * the beginning of a run is not lost; what a run writes before it begins. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
+/* Modified by NeverD contributors, 2026-12-27: AArch64 batch reads. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -639,6 +640,13 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
 #ifdef UNICORN_HAS_X86
     if (uc->arch == UC_ARCH_X86) {
         uc_err err = x86_read_batch(uc, regs, vals, count);
+        restore_jit_state(uc);
+        return err;
+    }
+#endif
+#ifdef UNICORN_HAS_ARM64
+    if (uc->arch == UC_ARCH_ARM64) {
+        uc_err err = arm64_read_batch(uc, regs, vals, count);
         restore_jit_state(uc);
         return err;
     }
