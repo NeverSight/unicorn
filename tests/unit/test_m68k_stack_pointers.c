@@ -215,10 +215,64 @@ static void test_m68k_stack_pointer_as_operand(void)
     }
 }
 
+/* The bits that a model has in SR, whichever way it is written, and the ones
+ * of them that choose the stack. All of the high 11 were kept, so that a 68000
+ * could change to a stack that it does not have, and a 68060 too. */
+static void test_m68k_status_register_bits(void)
+{
+    static const struct {
+        int model;
+        uint32_t bits;
+        int master; /* a stack of its own for M */
+    } models[] = {
+        {UC_CPU_M68K_M68000, 0xa71f, 0}, {UC_CPU_M68K_M68020, 0xf71f, 1},
+        {UC_CPU_M68K_M68030, 0xf71f, 1}, {UC_CPU_M68K_M68040, 0xf71f, 1},
+        {UC_CPU_M68K_M68060, 0xb71f, 0}, {UC_CPU_M68K_M5206, 0xb71f, 0},
+        {UC_CPU_M68K_M5208, 0xb71f, 0},  {UC_CPU_M68K_CFV4E, 0xb71f, 0},
+        {UC_CPU_M68K_ANY, 0xb71f, 0},
+    };
+    /* move.w d0,sr; move.w sr,d1; move.l a7,d2 */
+    static const uint8_t code[] = {0x46, 0xc0, 0x40, 0xc1, 0x24, 0x0f};
+
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
+        for (uint32_t sr = 0x2000; sr < 0x10000; sr += 0x1000) {
+            uc_engine *uc = open_model(models[i].model);
+            const uint32_t want = (sr | 0xfff) & models[i].bits;
+            uint32_t read, used, a7;
+
+            OK(uc_mem_write(uc, Code, code, sizeof(code)));
+            write_reg(uc, UC_M68K_REG_SR, 0x3000);
+            write_reg(uc, UC_M68K_REG_A7, 0x3333);
+            write_reg(uc, UC_M68K_REG_SR, 0x2000);
+            if (models[i].master) {
+                write_reg(uc, UC_M68K_REG_A7, 0x2222);
+            }
+            /* first by the instruction, then through the interface */
+            write_reg(uc, UC_M68K_REG_D0, sr | 0xfff);
+            if (sr & 0x2000) {
+                a7 = models[i].master && !(sr & 0x1000) ? 0x2222 : 0x3333;
+                OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+                read = read_reg(uc, UC_M68K_REG_D1) & 0xffff;
+                used = read_reg(uc, UC_M68K_REG_D2);
+                TEST_CHECK(read == want && used == a7);
+                TEST_MSG("model %d: %x reads as %x, and A7 is %x",
+                         models[i].model, sr | 0xfff, read, used);
+            }
+            write_reg(uc, UC_M68K_REG_SR, sr | 0xfff);
+            read = read_reg(uc, UC_M68K_REG_SR);
+            TEST_CHECK(read == want);
+            TEST_MSG("model %d: %x is read as %x", models[i].model, sr | 0xfff,
+                     read);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {
     {"test_m68k_first_status_write", test_m68k_first_status_write},
     {"test_m68k_stack_pointer_names", test_m68k_stack_pointer_names},
     {"test_m68k_movec_stack_pointers", test_m68k_movec_stack_pointers},
     {"test_m68k_stack_pointer_as_operand", test_m68k_stack_pointer_as_operand},
+    {"test_m68k_status_register_bits", test_m68k_status_register_bits},
     {NULL, NULL},
 };

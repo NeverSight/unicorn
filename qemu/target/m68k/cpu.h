@@ -239,6 +239,7 @@ typedef enum {
 #define SR_M  0x1000
 #define SR_S  0x2000
 #define SR_T_SHIFT 14
+#define SR_T0 0x4000
 #define SR_T  0xc000
 
 #define M68K_SSP    0
