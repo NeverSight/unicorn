@@ -9,7 +9,8 @@
 /* Modified by NeverD contributors, 2026-12-25: the IT state follows the
  * PC; a run goes on where a hook has dealt with a wrong instruction set.
  * Modified by NeverD contributors, 2026-12-26: the registers of the M profile
- * are accessible in unprivileged thread mode; writes of CONTROL. */
+ * are accessible in unprivileged thread mode; writes of CONTROL and of the
+ * debug registers. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -380,18 +381,7 @@ static uc_err write_cp_reg(CPUARMState *env, uc_arm_cp_reg *cp)
         return UC_ERR_ARG;
     }
 
-    if (ri->raw_writefn) {
-        ri->raw_writefn(env, ri, cp->val);
-    } else if (ri->writefn) {
-        ri->writefn(env, ri, cp->val);
-    } else {
-        if (cpreg_field_is_64bit(ri)) {
-            CPREG_FIELD64(env, ri) = cp->val;
-        } else {
-            CPREG_FIELD32(env, ri) = cp->val;
-        }
-    }
-
+    uc_arm_cp_reg_write(env, ri, cp->val);
     return UC_ERR_OK;
 }
 
