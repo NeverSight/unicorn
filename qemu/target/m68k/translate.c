@@ -505,7 +505,9 @@ static TCGv gen_lea_indexed(CPUM68KState *env, DisasContext *s, TCGv base)
 
     if (m68k_feature(s->env, M68K_FEATURE_M68000) &&
         !m68k_feature(s->env, M68K_FEATURE_SCALED_INDEX)) {
-        ext &= ~(3 << 9);
+        /* The 68000 knows neither the scale nor the full format, and takes
+         * no notice of their bits. */
+        ext &= ~(7 << 8);
     }
 
     if (ext & 0x100) {
@@ -2358,10 +2360,8 @@ DISAS_INSN(bitop_im)
 
     bitnum = read_im16(env, s);
     if (m68k_feature(s->env, M68K_FEATURE_M68000)) {
-        if (bitnum & 0xfe00) {
-            disas_undef(env, s, insn);
-            return;
-        }
+        /* The high byte of the word is not looked at. */
+        bitnum &= 0xff;
     } else {
         if (bitnum & 0xff00) {
             disas_undef(env, s, insn);
