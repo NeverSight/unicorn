@@ -8,6 +8,8 @@
  * snapshot takes the region it mapped, not its copy, out of the mapped blocks.
  * Modified by NeverD contributors, 2026-12-25: the callbacks of a device
  * return through uc_callback_returns.
+ * Modified by NeverD contributors, 2026-12-27: a device may be unmapped by its
+ * own callback.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -211,6 +213,7 @@ static void memory_region_remove_subregion(MemoryRegion *mr,
                                  MemoryRegion *subregion)
 {
     assert(subregion->container == mr);
+    mr->uc->removed_regions++;
     subregion->container = NULL;
     QTAILQ_REMOVE(&mr->subregions, subregion, subregions_link);
 }
@@ -600,9 +603,10 @@ static bool memory_region_big_endian(MemoryRegion *mr)
 #endif
 }
 
-static void adjust_endianness(MemoryRegion *mr, uint64_t *data, MemOp op)
+static void adjust_endianness(enum device_endian endian, uint64_t *data,
+                              MemOp op)
 {
-    if ((op & MO_BSWAP) != devend_memop(mr->ops->endianness)) {
+    if ((op & MO_BSWAP) != devend_memop(endian)) {
         switch (op & MO_SIZE) {
         case MO_8:
             break;
@@ -723,6 +727,7 @@ static MemTxResult access_with_adjusted_size(struct uc_struct *uc, hwaddr addr,
                                       MemoryRegion *mr,
                                       MemTxAttrs attrs)
 {
+    const unsigned removed = uc->removed_regions;
     uint64_t access_mask;
     unsigned access_size;
     unsigned i;
@@ -740,11 +745,17 @@ static MemTxResult access_with_adjusted_size(struct uc_struct *uc, hwaddr addr,
     access_mask = MAKE_64BIT_MASK(0, access_size * 8);
     if (memory_region_big_endian(mr)) {
         for (i = 0; i < size; i += access_size) {
+            if (uc->removed_regions != removed) {
+                return r | MEMTX_HALF; /* MR may be gone. */
+            }
             r |= access_fn(uc, mr, addr + i, value, access_size,
                         (size - access_size - i) * 8, access_mask, attrs);
         }
     } else {
         for (i = 0; i < size; i += access_size) {
+            if (uc->removed_regions != removed) {
+                return r | MEMTX_HALF;
+            }
             r |= access_fn(uc, mr, addr + i, value, access_size, i * 8,
                         access_mask, attrs);
         }
@@ -1373,6 +1384,7 @@ MemTxResult memory_region_dispatch_read(struct uc_struct *uc, MemoryRegion *mr,
                                         MemOp op,
                                         MemTxAttrs attrs)
 {
+    const enum device_endian endian = mr->ops->endianness;
     unsigned size = memop_size(op);
     MemTxResult r;
 
@@ -1382,7 +1394,7 @@ MemTxResult memory_region_dispatch_read(struct uc_struct *uc, MemoryRegion *mr,
     }
 
     r = memory_region_dispatch_read1(uc, mr, addr, pval, size, attrs);
-    adjust_endianness(mr, pval, op);
+    adjust_endianness(endian, pval, op);
     return r;
 }
 
@@ -1399,7 +1411,7 @@ MemTxResult memory_region_dispatch_write(struct uc_struct *uc, MemoryRegion *mr,
         return MEMTX_DECODE_ERROR;
     }
 
-    adjust_endianness(mr, &data, op);
+    adjust_endianness(mr->ops->endianness, &data, op);
 
     if (mr->ops->write) {
         return access_with_adjusted_size(uc, addr, &data, size,

@@ -106,7 +106,7 @@ iotlb_to_section \
 address_space_dispatch_new \
 address_space_dispatch_free \
 address_space_dispatch_clear \
-flatview_read_continue \
+address_space_read_continue \
 address_space_read_full \
 address_space_write \
 address_space_rw \

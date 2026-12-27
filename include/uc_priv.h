@@ -13,7 +13,7 @@
    Modified by NeverD contributors, 2026-12-26: whether a counted run has
    executed its last instruction; the range of a hook in one comparison.
    Modified by NeverD contributors, 2026-12-27: where the CPU state lies, in an
-   engine and in a context. */
+   engine and in a context; the count of the regions that were taken away. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -530,6 +530,9 @@ struct uc_struct {
     void *seh_closure;
 #endif
     GArray *unmapped_regions;
+    /* Counts the regions of memory that were taken away. The callback of a
+     * device can do that in the middle of an access. */
+    unsigned removed_regions;
     int32_t snapshot_level;
     uint64_t nested; // the nested level of all exposed API
     bool thread_executable_entry;

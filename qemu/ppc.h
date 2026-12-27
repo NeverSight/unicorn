@@ -95,7 +95,7 @@
 #define address_space_dispatch_new address_space_dispatch_new_ppc
 #define address_space_dispatch_free address_space_dispatch_free_ppc
 #define address_space_dispatch_clear address_space_dispatch_clear_ppc
-#define flatview_read_continue flatview_read_continue_ppc
+#define address_space_read_continue address_space_read_continue_ppc
 #define address_space_read_full address_space_read_full_ppc
 #define address_space_write address_space_write_ppc
 #define address_space_rw address_space_rw_ppc

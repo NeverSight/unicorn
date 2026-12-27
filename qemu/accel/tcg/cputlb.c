@@ -22,7 +22,8 @@
  *  space, mapped by the hook of an access; the whole physical address of a
  *  translation; pages whose parts have protections of their own; a flush of a
  *  page whatever the tag of its address; accesses that two pages of plain RAM
- *  share; tables that grow between flushes.
+ *  share; tables that grow between flushes; the rest of an access whose device
+ *  has gone.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1639,9 +1640,11 @@ static inline void device_accessed(CPUState *cpu)
     }
 }
 
-static uint64_t io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
-                         int mmu_idx, target_ulong addr, uintptr_t retaddr,
-                         MMUAccessType access_type, MemOp op)
+/* HALF: whether only the first 4 bytes of 8 were read, see MEMTX_HALF. */
+static inline QEMU_ALWAYS_INLINE uint64_t
+io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry, int mmu_idx,
+         target_ulong addr, uintptr_t retaddr, MMUAccessType access_type,
+         MemOp op, bool *half)
 {
     CPUState *cpu = env_cpu(env);
     struct uc_struct *uc = cpu->uc;
@@ -1675,12 +1678,14 @@ static uint64_t io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
 #endif
     }
 
+    *half = r & MEMTX_HALF;
     return val;
 }
 
-static void io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
-                      int mmu_idx, uint64_t val, target_ulong addr,
-                      uintptr_t retaddr, MemOp op)
+/* Returns whether only the first 4 bytes of 8 were written. */
+static inline QEMU_ALWAYS_INLINE bool
+io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry, int mmu_idx,
+          uint64_t val, target_ulong addr, uintptr_t retaddr, MemOp op)
 {
     CPUState *cpu = env_cpu(env);
     struct uc_struct *uc = env->uc;
@@ -1713,6 +1718,7 @@ static void io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
                                retaddr);
 #endif
     }
+    return r & MEMTX_HALF;
 }
 
 static inline target_ulong tlb_read_ofs(const CPUTLBEntry *entry, size_t ofs)
@@ -2298,6 +2304,56 @@ typedef struct MemoryNotification {
 } MemoryNotification;
 
 static inline void store_memop(void *haddr, uint64_t val, MemOp op);
+
+static uint64_t full_ldl_code(CPUArchState *env, target_ulong addr,
+                              TCGMemOpIdx oi, uintptr_t retaddr);
+
+/* A device is asked for 4 bytes at a time. Its callback may take memory away,
+ * the device as well. The other half of an access of 8 bytes, at ADDR, goes to
+ * what is there now: these are accesses of their own, except that nobody is
+ * told of them. */
+static inline TCGMemOpIdx half_of(TCGMemOpIdx oi)
+{
+    const MemOp op = get_memop(oi) & ~(MO_SIZE | MO_AMASK | MO_SPAN_MASK);
+
+    return make_memop_idx(op | MO_32 | MO_UNALN, get_mmuidx(oi));
+}
+
+static uint64_t load_other_half(CPUArchState *env, target_ulong addr,
+                                TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
+                                bool code_read)
+{
+    struct uc_struct *uc = env->uc;
+    const int old_size = uc->size_recur_mem;
+    uint64_t half;
+
+    uc->size_recur_mem = 8;
+    if (code_read) {
+        half = full_ldl_code(env, addr, half_of(oi), retaddr);
+    } else if (memop_big_endian(op)) {
+        half = helper_be_ldul_mmu(env, addr, half_of(oi), retaddr);
+    } else {
+        half = helper_le_ldul_mmu(env, addr, half_of(oi), retaddr);
+    }
+    uc->size_recur_mem = old_size;
+    return half;
+}
+
+static void store_other_half(CPUArchState *env, target_ulong addr,
+                             uint32_t half, TCGMemOpIdx oi, uintptr_t retaddr,
+                             MemOp op)
+{
+    struct uc_struct *uc = env->uc;
+    const int old_size = uc->size_recur_mem;
+
+    uc->size_recur_mem = 8;
+    if (memop_big_endian(op)) {
+        helper_be_stl_mmu(env, addr, half, half_of(oi), retaddr);
+    } else {
+        helper_le_stl_mmu(env, addr, half, half_of(oi), retaddr);
+    }
+    uc->size_recur_mem = old_size;
+}
 
 /* Keep resident data accesses out of the fault, split and device handlers.
  * If the callback changed the mapping, retry there with the notification
@@ -2917,8 +2973,16 @@ static QEMU_NOINLINE uint64_t load_helper_rest(
 
         /* Handle I/O access.  */
         if (likely(tlb_addr & TLB_MMIO)) {
-            res = io_readx(env, iotlbentry, mmu_idx, addr, retaddr,
-                            access_type, op ^ (need_swap * MO_BSWAP));
+            const MemOp page_op = op ^ (need_swap * MO_BSWAP);
+            bool half;
+
+            res = io_readx(env, iotlbentry, mmu_idx, addr, retaddr, access_type,
+                           page_op, &half);
+            if (unlikely(half)) {
+                res = deposit64(
+                    res, memop_big_endian(page_op) ? 0 : 32, 32,
+                    load_other_half(env, addr + 4, oi, retaddr, op, code_read));
+            }
             goto _out;
         }
 
@@ -3874,8 +3938,14 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
 
         /* Handle I/O access.  */
         if (tlb_addr & TLB_MMIO) {
-            io_writex(env, iotlbentry, mmu_idx, val, addr, retaddr,
-                      op ^ (need_swap * MO_BSWAP));
+            const MemOp page_op = op ^ (need_swap * MO_BSWAP);
+
+            if (unlikely(io_writex(env, iotlbentry, mmu_idx, val, addr, retaddr,
+                                   page_op))) {
+                store_other_half(env, addr + 4,
+                                 memop_big_endian(page_op) ? val : val >> 32,
+                                 oi, retaddr, op);
+            }
             return;
         }
 

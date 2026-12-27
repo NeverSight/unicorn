@@ -3,6 +3,8 @@
  *
  * Copyright 2011 Red Hat, Inc. and/or its affiliates
  * Modified by NeverD contributors, 2026-12-19: guest RAM permissions.
+ * Modified by NeverD contributors, 2026-12-27: address_space_read_continue, in
+ * place of flatview_read_continue, follows the map of memory.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -1132,10 +1134,10 @@ void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
 /* Internal functions, part of the implementation of address_space_read.  */
 MemTxResult address_space_read_full(AddressSpace *as, hwaddr addr,
                                     MemTxAttrs attrs, void *buf, hwaddr len);
-MemTxResult flatview_read_continue(struct uc_struct *, FlatView *fv, hwaddr addr,
-                                   MemTxAttrs attrs, void *buf,
-                                   hwaddr len, hwaddr addr1, hwaddr l,
-                                   MemoryRegion *mr);
+MemTxResult address_space_read_continue(AddressSpace *as, hwaddr addr,
+                                        MemTxAttrs attrs, void *buf, hwaddr len,
+                                        hwaddr addr1, hwaddr l,
+                                        MemoryRegion *mr);
 void *qemu_map_ram_ptr(struct uc_struct *uc, RAMBlock *ram_block, ram_addr_t addr);
 
 static inline bool memory_access_is_direct(MemoryRegion *mr, bool is_write)
@@ -1174,19 +1176,17 @@ MemTxResult address_space_read(AddressSpace *as, hwaddr addr,
     hwaddr l, addr1;
     void *ptr;
     MemoryRegion *mr;
-    FlatView *fv;
 
     if (__builtin_constant_p(len)) {
         if (len) {
-            fv = address_space_to_flatview(as);
             l = len;
-            mr = flatview_translate(as->uc, fv, addr, &addr1, &l, false, attrs);
+            mr = address_space_translate(as, addr, &addr1, &l, false, attrs);
             if (len == l && memory_access_is_direct(mr, false)) {
                 ptr = qemu_map_ram_ptr(mr->uc, mr->ram_block, addr1);
                 memcpy(buf, ptr, len);
             } else {
-                result = flatview_read_continue(as->uc, fv, addr, attrs, buf, len,
-                                                addr1, l, mr);
+                result = address_space_read_continue(as, addr, attrs, buf, len,
+                                                     addr1, l, mr);
             }
         }
     } else {

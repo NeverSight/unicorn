@@ -6,6 +6,8 @@
  * Authors:
  *  Peter Maydell <peter.maydell@linaro.org>
  *
+ * Modified by NeverD contributors, 2026-12-27: MEMTX_HALF.
+ *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
  *
@@ -66,6 +68,9 @@ typedef struct MemTxAttrs {
 #define MEMTX_OK 0
 #define MEMTX_ERROR             (1U << 0) /* device returned an error */
 #define MEMTX_DECODE_ERROR      (1U << 1) /* nothing at that address */
+/* Unicorn: a callback has taken memory away, perhaps the device that it is of,
+ * and only the first 4 of the 8 bytes were accessed. */
+#define MEMTX_HALF              (1U << 2)
 typedef uint32_t MemTxResult;
 
 #endif

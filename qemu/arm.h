@@ -95,7 +95,7 @@
 #define address_space_dispatch_new address_space_dispatch_new_arm
 #define address_space_dispatch_free address_space_dispatch_free_arm
 #define address_space_dispatch_clear address_space_dispatch_clear_arm
-#define flatview_read_continue flatview_read_continue_arm
+#define address_space_read_continue address_space_read_continue_arm
 #define address_space_read_full address_space_read_full_arm
 #define address_space_write address_space_write_arm
 #define address_space_rw address_space_rw_arm
