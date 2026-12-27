@@ -25,7 +25,8 @@
  * not left in its middle.
  * Modified by NeverD contributors, 2026-12-27: the bytes that an instruction
  * is invalid for belong to its block; VZEROUPPER can be the last instruction
- * of the memory that there is; a block goes on up to the end of its page.
+ * of the memory that there is; a block goes on up to the end of its page;
+ * the RF that IRET or a task switch loads outlives the block it ends.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -202,6 +203,8 @@ typedef struct DisasContext {
     /* An MMX instruction switches the x87 unit to MMX once it is through:
      * see gen_sse. */
     bool mmx_enter;
+    /* The instruction brings an RF of its own, from the stack or a task. */
+    bool loads_rf;
     TCGOp *insn_start_op; /* the instruction's restore data */
     CCOp insn_start_cc_op; /* the CC operation that data restores */
     CCOp insn_cc_op;      /* cc_op and cc_op_dirty when it began */
@@ -3721,7 +3724,10 @@ do_gen_eob_worker(DisasContext *s, bool inhibit, bool recheck_tf, bool jr)
         gen_reset_hflag(s, HF_INHIBIT_IRQ_MASK);
     }
 
-    if (s->base.tb->flags & HF_RF_MASK) {
+    /* RF is over with the first instruction, see i386_tr_insn_start, unless
+     * that one has brought another. */
+    if ((s->base.tb->flags & HF_RF_MASK) && s->base.num_insns == 1 &&
+        !s->loads_rf) {
         gen_helper_reset_rf(tcg_ctx, tcg_ctx->cpu_env);
     }
     if (s->base.singlestep_enabled) {
@@ -19980,6 +19986,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 gen_helper_lcall_protected(tcg_ctx, tcg_ctx->cpu_env, s->tmp2_i32, s->T1,
                                            tcg_const_i32(tcg_ctx, dflag - 1),
                                            tcg_const_tl(tcg_ctx, s->pc - s->cs_base));
+                s->loads_rf = true;
             } else {
                 tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
                 gen_helper_lcall_real(tcg_ctx, tcg_ctx->cpu_env, s->tmp2_i32, s->T1,
@@ -20010,6 +20017,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
                 gen_helper_ljmp_protected(tcg_ctx, tcg_ctx->cpu_env, s->tmp2_i32, s->T1,
                                           tcg_const_tl(tcg_ctx, s->pc - s->cs_base));
+                s->loads_rf = true;
             } else {
                 gen_op_movl_seg_T0_vm(s, R_CS);
                 gen_op_jmp_v(tcg_ctx, s->T1);
@@ -21754,6 +21762,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                                       tcg_const_i32(tcg_ctx, s->pc - s->cs_base));
             set_cc_op(s, CC_OP_EFLAGS);
         }
+        /* The 16-bit form takes no RF from the stack. */
+        s->loads_rf = dflag != MO_16;
         gen_eob(s);
         break;
     case 0xe8: /* call im */
@@ -23819,6 +23829,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         gen_update_cc_op(s);
         gen_jmp_im(s, s->pc - s->cs_base);
         gen_helper_rsm(tcg_ctx, tcg_ctx->cpu_env);
+        s->loads_rf = true;
         gen_eob(s);
         break;
     case 0x1b8: /* SSE4.2 popcnt */
@@ -24083,6 +24094,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->code64 = (flags >> HF_CS64_SHIFT) & 1;
 #endif
     dc->flags = flags;
+    dc->loads_rf = false;
     /* A direct jump leaves no room for what the end of the block does to
      * RF and to the inhibited interrupts. */
     dc->jmp_opt = !(dc->tf || dc->base.singlestep_enabled ||

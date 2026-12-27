@@ -27,6 +27,8 @@
  *  hook is called, and can give the run a new PC.
  *  Modified by NeverD contributors, 2026-12-26: the null selector of an
  *  engine that has loaded no segment yet.
+ *  Modified by NeverD contributors, 2026-12-27: IRET to virtual-8086 mode
+ *  loads RF, a far transfer clears it unless it switches the task.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1891,7 +1893,7 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             }
             switch_tss_ra(env, new_cs, e1, e2, SWITCH_TSS_JMP, next_eip,
                           false, 0, GETPC());
-            break;
+            return;
         case 4: /* 286 call gate */
         case 12: /* 386 call gate */
             if ((dpl < cpl) || (dpl < rpl)) {
@@ -1964,6 +1966,8 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             break;
         }
     }
+    /* As behind any instruction. Only a new task brings an RF. */
+    env->eflags &= ~RF_MASK;
 }
 
 /* real mode call */
@@ -2332,6 +2336,8 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         SET_ESP(sp, sp_mask);
         env->eip = offset;
     }
+    /* As behind any instruction. Only a new task brings an RF. */
+    env->eflags &= ~RF_MASK;
 }
 
 /* real and vm86 mode iret */
@@ -2681,9 +2687,9 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
     POPL_RA(ssp, sp, sp_mask, new_gs, retaddr);
 
     /* modify processor state */
-    cpu_load_eflags(env, new_eflags, TF_MASK | AC_MASK | ID_MASK |
-                    IF_MASK | IOPL_MASK | VM_MASK | NT_MASK | VIF_MASK |
-                    VIP_MASK);
+    cpu_load_eflags(env, new_eflags,
+                    TF_MASK | AC_MASK | ID_MASK | RF_MASK | IF_MASK |
+                        IOPL_MASK | VM_MASK | NT_MASK | VIF_MASK | VIP_MASK);
     load_seg_vm(env, R_CS, new_cs & 0xffff);
     load_seg_vm(env, R_SS, new_ss & 0xffff);
     load_seg_vm(env, R_ES, new_es & 0xffff);
