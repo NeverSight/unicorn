@@ -24,7 +24,8 @@
 /* Modified by NeverD contributors, 2026-12-26: RTE is a helper that can start
    over, and finds the frame behind a throwaway one on the right stack; the
    traps of divisions and CHK behind the instruction, and their flags; address
-   errors of the 68000. */
+   errors of the 68000; the format error of RTE, and the frames of the
+   68060. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -32,14 +33,28 @@
 #include "exec/cpu_ldst.h"
 
 
+/* RTE at a stack frame that the model does not know: it leaves the frame and
+ * every register as they are. */
+static void QEMU_NORETURN format_error(CPUM68KState *env, uintptr_t ra)
+{
+    CPUState *cs = env_cpu(env);
+
+    cs->exception_index = EXCP_FORMAT;
+    cpu_loop_exit_restore(cs, ra);
+}
+
 static void cf_rte(CPUM68KState *env, uintptr_t ra)
 {
-    uint32_t sp = env->aregs[7];
+    const uint32_t sp = env->aregs[7];
     const uint32_t fmt = cpu_ldl_mmuidx_ra(env, sp, MMU_KERNEL_IDX, ra);
     const uint32_t pc = cpu_ldl_mmuidx_ra(env, sp + 4, MMU_KERNEL_IDX, ra);
+    const uint32_t format = fmt >> 28;
 
-    sp |= (fmt >> 28) & 3;
-    env->aregs[7] = sp + 8;
+    if (format < 4 || format > 7) {
+        format_error(env, ra);
+    }
+    /* The format tells how far the stack pointer was from a long word. */
+    env->aregs[7] = sp + 4 + format;
     env->pc = pc;
     cpu_m68k_set_sr(env, fmt);
 }
@@ -53,6 +68,38 @@ void m68k_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
     cpu_loop_exit_restore(cs, retaddr);
 }
 
+/* The length of a stack frame of the 68020 and later models, or 0 for a
+ * format that the model does not know */
+static uint32_t frame_length(CPUM68KState *env, unsigned format)
+{
+    const bool m68040 = m68k_feature(env, M68K_FEATURE_M68040);
+    const bool m68060 = m68k_feature(env, M68K_FEATURE_M68060);
+
+    switch (format) {
+    case 0:
+        return 8;
+    case 1:
+        /* a throwaway frame: the 68060 has one supervisor stack */
+        return m68060 ? 0 : 8;
+    case 2:
+        return 12;
+    case 3:
+        return m68040 || m68060 ? 12 : 0;
+    case 4:
+        return m68040 || m68060 ? 16 : 0;
+    case 7:
+        return m68040 ? 60 : 0;
+    case 9:
+        return m68040 || m68060 ? 0 : 20;
+    case 10:
+        return m68040 || m68060 ? 0 : 32;
+    case 11:
+        return m68040 || m68060 ? 0 : 92;
+    default:
+        return 0;
+    }
+}
+
 static void m68k_rte(CPUM68KState *env, uintptr_t ra)
 {
     int stack = env->current_sp;
@@ -60,6 +107,7 @@ static void m68k_rte(CPUM68KState *env, uintptr_t ra)
     uint32_t pc;
     uint16_t sr;
     unsigned format = 0;
+    uint32_t length;
 
     memcpy(stacks, env->sp, sizeof(stacks));
     stacks[stack] = env->aregs[7];
@@ -78,25 +126,17 @@ static void m68k_rte(CPUM68KState *env, uintptr_t ra)
         }
         sr = cpu_lduw_mmuidx_ra(env, *sp, MMU_KERNEL_IDX, ra);
         pc = cpu_ldl_mmuidx_ra(env, *sp + 2, MMU_KERNEL_IDX, ra);
-        if (!m68k_feature(env, M68K_FEATURE_QUAD_MULDIV)) {
+        if (!m68k_feature(env, M68K_FEATURE_M68010_ISA)) {
             /* the 68000 */
             *sp += 6;
             break;
         }
         format = cpu_lduw_mmuidx_ra(env, *sp + 6, MMU_KERNEL_IDX, ra) >> 12;
-        *sp += 8;
-        switch (format) {
-        case 2:
-        case 3:
-            *sp += 4;
-            break;
-        case 4:
-            *sp += 8;
-            break;
-        case 7:
-            *sp += 52;
-            break;
+        length = frame_length(env, format);
+        if (length == 0) {
+            format_error(env, ra);
         }
+        *sp += length;
     } while (format == 1);
 
     memcpy(env->sp, stacks, sizeof(stacks));
@@ -176,7 +216,7 @@ static inline void do_stack_frame(CPUM68KState *env, uint32_t *sp,
                                   uint16_t format, uint16_t sr,
                                   uint32_t addr, uint32_t retaddr)
 {
-    if (m68k_feature(env, M68K_FEATURE_QUAD_MULDIV)) {
+    if (m68k_feature(env, M68K_FEATURE_M68010_ISA)) {
         /*  all except 68000 */
         CPUState *cs = env_cpu(env);
         switch (format) {
