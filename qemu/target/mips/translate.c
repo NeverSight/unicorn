@@ -38,7 +38,8 @@
  * helpers; an instruction that crosses into the next page begins a block;
  * nanoMIPS CACHEE on a CPU without EVA or an ITC; the numbers of the DSP
  * accumulators; COPY_U.D is reserved, and so are RECIP1 and RSQRT1 of
- * microMIPS in release 6; its RECIP1.D takes a double. */
+ * microMIPS in release 6; its RECIP1.D takes a double; paired-single
+ * instructions with an odd condition code are reserved. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -3161,6 +3162,11 @@ static inline void gen_cmp ## type ## _ ## fmt(DisasContext *ctx, int n,      \
     switch (ifmt) {                                                           \
     case FMT_PS:                                                              \
         check_ps(ctx);                                                        \
+        if (cc & 1) {                                                         \
+            /* two condition codes, from an even one */                       \
+            generate_exception_end(ctx, EXCP_RI);                             \
+            return;                                                           \
+        }                                                                     \
         break;                                                                \
     case FMT_D:                                                               \
         if (abs) {                                                            \
@@ -11139,9 +11145,18 @@ static inline void gen_movcf_ps(DisasContext *ctx, int fs, int fd,
 {
     TCGContext *tcg_ctx = ctx->uc->tcg_ctx;
     int cond;
-    TCGv_i32 t0 = tcg_temp_new_i32(tcg_ctx);
-    TCGLabel *l1 = gen_new_label(tcg_ctx);
-    TCGLabel *l2 = gen_new_label(tcg_ctx);
+    TCGv_i32 t0;
+    TCGLabel *l1, *l2;
+
+    if (cc & 1) {
+        /* two condition codes, from an even one */
+        generate_exception_end(ctx, EXCP_RI);
+        return;
+    }
+
+    t0 = tcg_temp_new_i32(tcg_ctx);
+    l1 = gen_new_label(tcg_ctx);
+    l2 = gen_new_label(tcg_ctx);
 
     if (tf) {
         cond = TCG_COND_EQ;

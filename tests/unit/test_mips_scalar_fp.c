@@ -212,7 +212,77 @@ static void test_micromips_reciprocal_steps(void)
     }
 }
 
+static void on_exception(uc_engine *uc, uint32_t intno, void *user_data)
+{
+    *(uint32_t *)user_data = intno;
+    OK(uc_emu_stop(uc));
+}
+
+/* The paired-single compares and conditional moves use two condition codes,
+ * from an even one. From an odd one the result is unpredictable. From the last
+ * one they named a ninth, whose bit is past the end of FCSR: the compares
+ * changed its rounding mode. They are reserved. */
+static void test_paired_condition_codes(void)
+{
+    /* f2 with f4, and f2 to f6 */
+    static const uint32_t words[] = {
+        0x46c41032, /* c.eq.ps $f2, $f4 */
+        0x46c41072, /* cabs.eq.ps $f2, $f4 */
+        0x46c01191, /* movf.ps $f6, $f2 */
+        0x46c11191, /* movt.ps $f6, $f2 */
+    };
+    const uint64_t f2 = 0x3f80000040000000ull, f4 = 0x3f80000040400000ull;
+    const uint64_t f6 = 0x1111111122222222ull;
+
+    for (unsigned op = 0; op < 4; op++) {
+        for (unsigned cc = 0; cc < 8; cc++) {
+            const uint32_t word = words[op] | cc << (op < 2 ? 8 : 18);
+            const uint8_t code[4] = {word >> 24, word >> 16 & 0xff,
+                                     word >> 8 & 0xff, word & 0xff};
+            /* of the two codes the first is 0 and the second 1, or both are
+             * the other way round for the compares */
+            const uint32_t first = 1u << (cc ? 24 + cc : 23);
+            const uint32_t second = 1u << (24 + (cc & 6) + 1);
+            const uint32_t before = op < 2 ? first | 2 : second | 2;
+            uint32_t csr = before, want = second | 2, raised = 0;
+            uint64_t status = 0, result = f6, moved = f6;
+            uc_engine *uc;
+            uc_hook hook;
+
+            OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS64 | UC_MODE_BIG_ENDIAN, &uc));
+            OK(uc_ctl_set_cpu_model(uc, UC_CPU_MIPS64_MIPS64R2_GENERIC));
+            OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            status |= 0x24000000;
+            OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            OK(uc_mem_map(uc, 0x10000, 4096, UC_PROT_ALL));
+            OK(uc_mem_write(uc, 0x10000, code, 4));
+            OK(uc_reg_write(uc, UC_MIPS_REG_FCSR, &csr));
+            OK(uc_reg_write(uc, UC_MIPS_REG_F2, &f2));
+            OK(uc_reg_write(uc, UC_MIPS_REG_F4, &f4));
+            OK(uc_reg_write(uc, UC_MIPS_REG_F6, &f6));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_exception, &raised, 1,
+                           0));
+            OK(uc_emu_start(uc, 0x10000, 0x10004, 0, 0));
+            OK(uc_reg_read(uc, UC_MIPS_REG_FCSR, &csr));
+            OK(uc_reg_read(uc, UC_MIPS_REG_F6, &result));
+            if (cc & 1) {
+                want = before;
+            } else if (op == 2) {
+                moved = (f6 & 0xffffffff00000000ull) | (uint32_t)f2;
+            } else if (op == 3) {
+                moved = (f2 & 0xffffffff00000000ull) | (uint32_t)f6;
+            }
+            TEST_CHECK(raised == (cc & 1 ? 20 : 0) && csr == want &&
+                       result == moved);
+            TEST_MSG("%08x with code %u: exception %u, FCSR %x, f6 %" PRIx64,
+                     word, cc, raised, csr, result);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"MIPS scalar legacy and ABS2008 sign operations", test_scalar_sign},
              {"MIPS paired-single arithmetic sign operations", test_paired_sign},
              {"microMIPS reciprocal steps", test_micromips_reciprocal_steps},
+             {"MIPS paired-single condition codes", test_paired_condition_codes},
              {NULL, NULL}};
