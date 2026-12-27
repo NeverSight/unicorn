@@ -7,7 +7,9 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-23: ID_AA64ISAR2_EL1 reads the
-   CPU's value. */
+   CPU's value.
+   Modified by NeverD contributors, 2026-12-27: subregions inside a page; TLBI
+   by address with tags; addresses while EL1 has no MMU. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -10407,6 +10409,11 @@ static bool get_phys_addr_pmsav7(CPUARMState *env, uint32_t address,
                 }
             }
             if (srdis) {
+                /* The page has other parts of the region, which the result
+                 * for this one is not for. */
+                if (rsize < TARGET_PAGE_BITS) {
+                    *page_size = 1;
+                }
                 continue;
             }
             if (rsize < TARGET_PAGE_BITS) {
