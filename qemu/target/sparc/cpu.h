@@ -1,5 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-23: cpu_put_fsr. */
-/* Modified by NeverD contributors, 2026-12-27: a declaration for MSVC. */
+/* Modified by NeverD contributors, 2026-12-27: a declaration for MSVC; the
+   state begins at a cache line. */
 #ifndef SPARC_CPU_H
 #define SPARC_CPU_H
 
@@ -568,6 +569,7 @@ struct SPARCCPU {
     CPUState parent_obj;
     /*< public >*/
 
+    CPU_ENV_PADDING;
     CPUNegativeOffsetState neg;
     CPUSPARCState env;
 

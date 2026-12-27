@@ -22,7 +22,7 @@
  *  space, mapped by the hook of an access; the whole physical address of a
  *  translation; pages whose parts have protections of their own; a flush of a
  *  page whatever the tag of its address; accesses that two pages of plain RAM
- *  share.
+ *  share; tables that grow between flushes.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -39,6 +39,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu-common.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
 #include "exec/memory.h"
@@ -94,6 +95,8 @@ QEMU_BUILD_BUG_ON(sizeof(target_ulong) > sizeof(run_on_cpu_data));
 /* We currently can't handle more than 16 bits in the MMUIDX bitmask.
  */
 QEMU_BUILD_BUG_ON(NB_MMU_MODES > 16);
+
+QEMU_BUILD_BUG_ON(offsetof(ArchCPU, env) % UC_CPU_STATE_ALIGNMENT);
 #define ALL_MMUIDX_BITS ((1 << NB_MMU_MODES) - 1)
 
 /* What a table starts with on x86. An access that reaches into the next page
@@ -112,6 +115,96 @@ static inline size_t sizeof_tlb(CPUTLBDescFast *fast)
     return fast->mask + (1 << CPU_TLB_ENTRY_BITS);
 }
 
+/* The slots that are in use are marked, so that going over all entries costs
+ * what the program has used, however large the table is. In a table with more
+ * slots than there are marks, a mark is for several of them. */
+static inline unsigned tlb_mark_shift(size_t n)
+{
+    return unlikely(n >> CPU_TLB_MARK_BITS > 1) ? ctz64(n) - CPU_TLB_MARK_BITS
+                                                : 0;
+}
+
+/* The bytes that hold the marks of N slots. */
+static inline size_t tlb_marks_size(size_t n)
+{
+    return DIV_ROUND_UP(n >> tlb_mark_shift(n), 64) * sizeof(uint64_t);
+}
+
+/* A table of N slots, its iotlb and the marks of its slots lie in one piece of
+ * memory; NULL if there is none. An entry is a cache line of the host: if the
+ * table began in the middle of one, each look-up could need two. */
+static void *tlb_new_storage(size_t n)
+{
+    return g_try_malloc(n * (sizeof(CPUTLBEntry) + sizeof(CPUIOTLBEntry)) +
+                        tlb_marks_size(n) + sizeof(CPUTLBEntry) - 1);
+}
+
+/* Makes a table of N slots of STORAGE. No slot is marked yet, and to clear the
+ * entries is left to the caller. */
+static void tlb_set_storage(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+                            void *storage, size_t n)
+{
+    desc->storage = storage;
+    fast->table =
+        (CPUTLBEntry *)QEMU_ALIGN_PTR_UP(storage, sizeof(CPUTLBEntry));
+    desc->iotlb = (CPUIOTLBEntry *)&fast->table[n];
+    desc->used = (uint64_t *)&desc->iotlb[n];
+    memset(desc->used, 0, tlb_marks_size(n));
+}
+
+static inline void tlb_mark_slot(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+                                 size_t slot)
+{
+    const size_t mark = slot >> tlb_mark_shift(tlb_n_entries(fast));
+
+    desc->used[mark / 64] |= 1ULL << (mark % 64);
+}
+
+/* Go over the slots that are marked: returns how many there are at *SLOT,
+ * which is moved to the first ones from there on, or 0 behind the last. */
+static size_t tlb_next_used(const CPUTLBDesc *desc, CPUTLBDescFast *fast,
+                            size_t *slot)
+{
+    const size_t n = tlb_n_entries(fast);
+    const unsigned shift = tlb_mark_shift(n);
+    const size_t n_marks = n >> shift;
+    size_t mark = *slot >> shift;
+
+    while (mark < n_marks) {
+        const uint64_t rest = desc->used[mark / 64] >> (mark % 64);
+
+        if (rest) {
+            *slot = (mark + ctz64(rest)) << shift;
+            return (size_t)1 << shift;
+        }
+        mark = (mark / 64 + 1) * 64;
+    }
+    return 0;
+}
+
+static void tlb_clear_used(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+{
+    const size_t n = tlb_n_entries(fast);
+    const unsigned shift = tlb_mark_shift(n);
+    size_t slot, n_slots;
+
+    for (slot = 0; slot < n; slot += (size_t)64 << shift) {
+        uint64_t *marks = &desc->used[slot >> shift >> 6];
+
+        /* Many of them are cleared faster together. */
+        if (ctpop64(*marks) > 16) {
+            memset(&fast->table[slot], -1,
+                   MIN(n - slot, (size_t)64 << shift) * sizeof(CPUTLBEntry));
+            *marks = 0;
+        }
+    }
+    for (slot = 0; (n_slots = tlb_next_used(desc, fast, &slot)) != 0;
+         slot += n_slots) {
+        memset(&fast->table[slot], -1, n_slots * sizeof(CPUTLBEntry));
+    }
+    memset(desc->used, 0, tlb_marks_size(n));
+}
+
 static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
                              size_t max_entries)
 {
@@ -126,10 +219,10 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
  *
  * Called with tlb_lock_held.
  *
- * We have two main constraints when resizing a TLB: (1) we only resize it
- * on a TLB flush (otherwise we'd have to take a perf hit by either rehashing
- * the array or unnecessarily flushing it), which means we do not control how
- * frequently the resizing can occur; (2) we don't have access to the guest's
+ * We have two main constraints when resizing a TLB: (1) this is done
+ * on a TLB flush only, which means we do not control how
+ * frequently the resizing can occur (what a program needs that does not
+ * flush its TLB, tlb_make_room sees); (2) we don't have access to the guest's
  * future scheduling decisions, and therefore have to decide the magnitude of
  * the resize based on past observations.
  *
@@ -168,6 +261,7 @@ static void tlb_mmu_resize_locked(struct uc_struct *uc, CPUTLBDesc *desc, CPUTLB
     int64_t window_len_ms = 100;
     int64_t window_len_ns = window_len_ms * 1000 * 1000;
     bool window_expired = now > desc->window_begin_ns + window_len_ns;
+    void *storage;
 
     if (desc->n_used_entries > desc->window_max_entries) {
         desc->window_max_entries = desc->n_used_entries;
@@ -203,48 +297,44 @@ static void tlb_mmu_resize_locked(struct uc_struct *uc, CPUTLBDesc *desc, CPUTLB
         return;
     }
 
-    g_free(fast->table);
-    g_free(desc->iotlb);
+    g_free(desc->storage);
 
     tlb_window_reset(desc, now, 0);
     /* desc->n_used_entries is cleared by the caller */
-    fast->mask = (new_size - 1) << CPU_TLB_ENTRY_BITS;
-    fast->table = g_try_new(CPUTLBEntry, new_size);
-    desc->iotlb = g_try_new(CPUIOTLBEntry, new_size);
-    if (desc->iotlb) {
-        memset(desc->iotlb, 0, sizeof(CPUIOTLBEntry) * new_size);
-    }
 
     /*
-     * If the allocations fail, try smaller sizes. We just freed some
+     * If the allocation fails, try smaller sizes. We just freed some
      * memory, so going back to half of new_size has a good chance of working.
      * Increased memory pressure elsewhere in the system might cause the
-     * allocations to fail though, so we progressively reduce the allocation
+     * allocation to fail though, so we progressively reduce the allocation
      * size, aborting if we cannot even allocate the smallest TLB we support.
      */
-    while (fast->table == NULL || desc->iotlb == NULL) {
+    while ((storage = tlb_new_storage(new_size)) == NULL) {
         if (new_size == (1 << CPU_TLB_DYN_MIN_BITS)) {
             fprintf(stderr, "%s: %s.\n", __func__, strerror(errno));
             abort();    // FIXME: do not abort
         }
         new_size = MAX(new_size >> 1, 1 << CPU_TLB_DYN_MIN_BITS);
-        fast->mask = (new_size - 1) << CPU_TLB_ENTRY_BITS;
-
-        g_free(fast->table);
-        g_free(desc->iotlb);
-        fast->table = g_try_new(CPUTLBEntry, new_size);
-        desc->iotlb = g_try_new(CPUIOTLBEntry, new_size);
     }
+    fast->mask = (new_size - 1) << CPU_TLB_ENTRY_BITS;
+    tlb_set_storage(desc, fast, storage, new_size);
+    memset(fast->table, -1, sizeof_tlb(fast));
 }
 
 static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
 {
+    tlb_clear_used(desc, fast);
     desc->n_used_entries = 0;
+    desc->n_evicted = 0;
+    desc->n_victim_hits = 0;
+    desc->n_peeks = 0;
     desc->large_page_addr = -1;
     desc->large_page_mask = -1;
-    desc->vindex = 0;
-    memset(fast->table, -1, sizeof_tlb(fast));
-    memset(desc->vtable, -1, sizeof(desc->vtable));
+    /* Nothing is in the victim table that has not been evicted. */
+    if (desc->vindex) {
+        desc->vindex = 0;
+        memset(desc->vtable, -1, sizeof(desc->vtable));
+    }
 }
 
 static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx,
@@ -253,6 +343,7 @@ static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx,
     CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
     CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
 
+    env_tlb(env)->c.changes++;
     /* The initial table has no useful occupancy history yet. */
     if (tlb_n_entries(fast) > TLB_INITIAL_ENTRIES) {
         tlb_mmu_resize_locked(env->uc, desc, fast, now);
@@ -274,8 +365,11 @@ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
 #else
     fast->mask = (n_entries - 1) << CPU_TLB_ENTRY_BITS;
 #endif
-    fast->table = g_new(CPUTLBEntry, n_entries);
-    desc->iotlb = g_new(CPUIOTLBEntry, n_entries);
+    tlb_set_storage(desc, fast, qemu_oom_check(tlb_new_storage(n_entries)),
+                    n_entries);
+    memset(fast->table, -1, sizeof_tlb(fast));
+    memset(desc->vtable, -1, sizeof(desc->vtable));
+    desc->vindex = 0;
     tlb_mmu_flush_locked(desc, fast);
 }
 
@@ -423,6 +517,14 @@ static inline bool tlb_entry_is_empty(const CPUTLBEntry *te)
     return te->addr_read == -1 && te->addr_write == -1 && te->addr_code == -1;
 }
 
+/* The page of an entry that is in use, with the flags of one kind of access. */
+static inline target_ulong tlb_entry_tag(const CPUTLBEntry *entry)
+{
+    return entry->addr_read != -1    ? entry->addr_read
+           : entry->addr_write != -1 ? entry->addr_write
+                                     : entry->addr_code;
+}
+
 /* Hooks are inclusive physical-address ranges. The fast path compares a
  * virtual page tag, so classify its backing page here, not at translation
  * time. The helper still checks the exact starting byte of each access. */
@@ -476,15 +578,18 @@ static void refresh_tlb_hooks(struct uc_struct *uc)
     CPUTLB *tlb = env_tlb(env);
     unsigned mask;
 
+    tlb->c.changes++;
     for (mask = tlb->c.dirty; mask; mask &= mask - 1) {
         int idx = ctz32(mask);
         CPUTLBDescFast *fast = &tlb->f[idx];
-        size_t n = tlb_n_entries(fast);
-        size_t i;
+        size_t slot, n, i;
 
-        for (i = 0; i < n; ++i) {
-            if (!tlb_entry_is_empty(&fast->table[i])) {
-                set_hook_tags(uc, &fast->table[i]);
+        for (slot = 0; (n = tlb_next_used(&tlb->d[idx], fast, &slot)) != 0;
+             slot += n) {
+            for (i = slot; i < slot + n; ++i) {
+                if (!tlb_entry_is_empty(&fast->table[i])) {
+                    set_hook_tags(uc, &fast->table[i]);
+                }
             }
         }
         for (i = 0; i < CPU_VTLB_SIZE; ++i) {
@@ -507,16 +612,50 @@ static inline bool tlb_flush_entry_locked(struct uc_struct *uc, CPUTLBEntry *tlb
     return false;
 }
 
+/* The slots of the victim table that may have PAGE, slot N as bit 8 * N + 7:
+ * those with its byte in CPUTLBDesc.victims. Another page seldom has the same,
+ * so mostly there is no such slot when the page is not there. */
+static inline uint64_t tlb_victim_slots(struct uc_struct *uc,
+                                        const CPUTLBDesc *desc,
+                                        target_ulong page)
+{
+    const uint64_t ones = 0x0101010101010101;
+    const uint64_t differ =
+        desc->victims ^ ((page >> TARGET_PAGE_BITS) & 0xff) * ones;
+
+    if (desc->vindex == 0) {
+        return 0; /* Nothing has been evicted since the last flush. */
+    }
+    /* Each byte that is zero, and at times one above it that is not. That does
+     * no harm: the tags of the slots are compared as well. */
+    return (differ - ones) & ~differ & ones << 7;
+}
+
+/* Slot VIDX of the victim table gets the page of ENTRY. */
+static inline void tlb_note_victim(struct uc_struct *uc, CPUTLBDesc *desc,
+                                   size_t vidx, const CPUTLBEntry *entry)
+{
+    const target_ulong page = tlb_entry_tag(entry) >> TARGET_PAGE_BITS;
+    const uint64_t differ = (desc->victims >> 8 * vidx ^ page) & 0xff;
+
+    desc->victims ^= differ << 8 * vidx;
+}
+
 /* Called with tlb_c.lock held */
 static inline void tlb_flush_vtlb_page_locked(CPUArchState *env, int mmu_idx,
                                               target_ulong page)
 {
     CPUTLBDesc *d = &env_tlb(env)->d[mmu_idx];
-    int k;
+    uint64_t slots;
 
     // assert_cpu_is_self(env_cpu(env));
-    for (k = 0; k < CPU_VTLB_SIZE; k++) {
-        if (tlb_flush_entry_locked(env->uc, &d->vtable[k], page)) {
+    for (slots = tlb_victim_slots(env->uc, d, page); slots;
+         slots &= slots - 1) {
+        CPUTLBEntry *entry = &d->vtable[ctz64(slots) / 8];
+
+        /* One tag tells: those that are in use are of the same page. */
+        if (tlb_hit_page(env->uc, tlb_entry_tag(entry), page)) {
+            memset(entry, -1, sizeof(*entry));
             tlb_n_used_entries_dec(env, mmu_idx);
         }
     }
@@ -528,6 +667,7 @@ static void tlb_flush_page_locked(CPUArchState *env, int midx,
     target_ulong lp_addr = env_tlb(env)->d[midx].large_page_addr;
     target_ulong lp_mask = env_tlb(env)->d[midx].large_page_mask;
 
+    env_tlb(env)->c.changes++;
     /* Check if we need to flush due to large pages.  */
     if ((page & lp_mask) == lp_addr) {
         tlb_flush_one_mmuidx_locked(env, midx, get_clock_realtime());
@@ -674,6 +814,7 @@ void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, target_ulong addr,
         tlb_flush_page_by_mmuidx(cpu, addr, idxmap);
         return;
     }
+    env_tlb(env)->c.changes++;
     mask = ((target_ulong)1 << bits) - 1;
     page = addr & TARGET_PAGE_MASK & mask;
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
@@ -850,14 +991,18 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
     CPUTLB *tlb = env_tlb(env);
     unsigned mask;
 
+    tlb->c.changes++;
     for (mask = tlb->c.dirty; mask; mask &= mask - 1) {
         int idx = ctz32(mask);
         CPUTLBDescFast *fast = &tlb->f[idx];
-        size_t n = tlb_n_entries(fast);
-        size_t i;
+        size_t slot, n, i;
 
-        for (i = 0; i < n; ++i) {
-            tlb_reset_dirty_range_locked(uc, &fast->table[i], start, length);
+        for (slot = 0; (n = tlb_next_used(&tlb->d[idx], fast, &slot)) != 0;
+             slot += n) {
+            for (i = slot; i < slot + n; ++i) {
+                tlb_reset_dirty_range_locked(uc, &fast->table[i], start,
+                                             length);
+            }
         }
         for (i = 0; i < CPU_VTLB_SIZE; ++i) {
             tlb_reset_dirty_range_locked(uc, &tlb->d[idx].vtable[i],
@@ -908,13 +1053,12 @@ static void tlb_expand_initial(CPUArchState *env, int mmu_idx)
         }
     }
     const CPUTLBEntry *first = &table[from];
-    target_ulong tag = first->addr_read != -1 ? first->addr_read :
-                       first->addr_write != -1 ? first->addr_write :
-                                                 first->addr_code;
     memset(table + TLB_INITIAL_ENTRIES, -1,
            (capacity - TLB_INITIAL_ENTRIES) * sizeof(*table));
     fast->mask = (capacity - 1) << CPU_TLB_ENTRY_BITS;
-    unsigned slot = tlb_index(env, mmu_idx, tag);
+    unsigned slot = tlb_index(env, mmu_idx, tlb_entry_tag(first));
+    memset(desc->used, 0, tlb_marks_size(capacity));
+    tlb_mark_slot(desc, fast, slot);
     if (slot != from) {
         copy_tlb_helper_locked(&table[slot], first);
         desc->iotlb[slot] = desc->iotlb[from];
@@ -922,6 +1066,92 @@ static void tlb_expand_initial(CPUArchState *env, int mmu_idx)
     }
 }
 #endif
+
+/* A table that is too small grows up to these sizes between two flushes:
+ * because the program uses more pages than it has slots for, or because two
+ * pages share a slot. A page has 64 bytes in it, and 16 in the iotlb. */
+#define TLB_GROWS_TO_BITS MIN(16, CPU_TLB_DYN_MAX_BITS)
+#define TLB_PARTS_PAGES_BITS MIN(14, CPU_TLB_DYN_MAX_BITS)
+
+/* Gives the table N slots, more than it has, and what it holds the new ones.
+ * Nothing is translated again, and no callback is asked. */
+static void tlb_grow(CPUArchState *env, int mmu_idx, size_t n)
+{
+    CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
+    CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
+    CPUTLBDescFast old = *fast;
+    const CPUIOTLBEntry *old_iotlb = desc->iotlb;
+    void *old_storage = desc->storage;
+    void *storage = tlb_new_storage(n);
+    size_t i;
+
+    if (!storage) {
+        desc->n_evicted = 0; /* The program goes on with what there is. */
+        return;
+    }
+    fast->mask = (n - 1) << CPU_TLB_ENTRY_BITS;
+    tlb_set_storage(desc, fast, storage, n);
+    memset(fast->table, -1, sizeof_tlb(fast));
+    for (i = 0; i < tlb_n_entries(&old); i++) {
+        const CPUTLBEntry *entry = &old.table[i];
+
+        if (!tlb_entry_is_empty(entry)) {
+            const size_t slot = tlb_index(env, mmu_idx, tlb_entry_tag(entry));
+
+            copy_tlb_helper_locked(&fast->table[slot], entry);
+            desc->iotlb[slot] = old_iotlb[i];
+            tlb_mark_slot(desc, fast, slot);
+        }
+    }
+    g_free(old_storage);
+    desc->n_evicted = 0;
+    desc->n_victim_hits = 0;
+    desc->n_peeks = 0;
+}
+
+/* Lets the table grow until PAGE has a slot of its own and the page that has
+ * the slot now another, if it does not get too large for that and COST, in
+ * accesses to the victim table, was as much as the new table will be. */
+static void tlb_part_pages(CPUArchState *env, int mmu_idx, target_ulong page,
+                           size_t cost)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = env->uc;
+#endif
+    const CPUTLBEntry *entry = tlb_entry(env, mmu_idx, page);
+    int bits;
+
+    if (tlb_entry_is_empty(entry)) {
+        return;
+    }
+    bits = ctz64((uint64_t)(page ^ tlb_entry_tag(entry)) >> TARGET_PAGE_BITS);
+    if (bits < TLB_PARTS_PAGES_BITS && cost >= (size_t)1 << bits >> 1) {
+        tlb_grow(env, mmu_idx, (size_t)2 << bits);
+    }
+}
+
+/* PAGE needs the slot of another page. When this has happened as often as
+ * there are slots, the table is too small for what the program uses. The new
+ * one costs less than the look-ups that led to it, so a program that never
+ * comes back to a page loses little. */
+static void tlb_make_room(CPUArchState *env, int mmu_idx, target_ulong page)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = env->uc;
+#endif
+    CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
+    const size_t n = tlb_n_entries(&env_tlb(env)->f[mmu_idx]);
+    const size_t most = (size_t)1 << TLB_GROWS_TO_BITS;
+
+    if (++desc->n_evicted < n || n >= most) {
+        return;
+    }
+    if (desc->n_used_entries >= n / 4) {
+        tlb_grow(env, mmu_idx, MIN(4 * n, most));
+    } else {
+        tlb_part_pages(env, mmu_idx, page, 4 * desc->n_evicted);
+    }
+}
 
 /* Add a new TLB entry. At most one entry for a given virtual address
  * is permitted. Only a single TARGET_PAGE_SIZE region is mapped, the
@@ -946,7 +1176,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     target_ulong read_address;
     target_ulong write_address;
     uintptr_t addend;
-    CPUTLBEntry *te, tn;
+    CPUTLBEntry *te;
     hwaddr iotlb, xlat, sz, paddr_page;
     target_ulong vaddr_page;
     int asidx = cpu_asidx_from_attrs(cpu, attrs);
@@ -1046,16 +1276,34 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
 
     /*
      * Only evict the old entry to the victim tlb if it's for a
-     * different page; otherwise just overwrite the stale data.
+     * different page; otherwise just overwrite the stale data. That is
+     * also so if the entry was good for one access only, TLB_INVALID_MASK.
      */
-    if (!tlb_hit_page_anyprot(env->uc, te, vaddr_page) && !tlb_entry_is_empty(te)) {
-        unsigned vidx = desc->vindex++ % CPU_VTLB_SIZE;
-        CPUTLBEntry *tv = &desc->vtable[vidx];
+    if (!tlb_entry_is_empty(te) &&
+        ((tlb_entry_tag(te) ^ vaddr_page) & TARGET_PAGE_MASK)) {
+        tlb_make_room(env, mmu_idx, vaddr_page);
+        index = tlb_index(env, mmu_idx, vaddr_page);
+        te = tlb_entry(env, mmu_idx, vaddr_page);
+        if (!tlb_entry_is_empty(te)) {
+            unsigned vidx = desc->vindex % CPU_VTLB_SIZE;
+            CPUTLBEntry *tv = &desc->vtable[vidx];
 
-        /* Evict the old entry into the victim tlb.  */
-        copy_tlb_helper_locked(tv, te);
-        desc->viotlb[vidx] = desc->iotlb[index];
-        tlb_n_used_entries_dec(env, mmu_idx);
+            desc->vindex = vidx + 1;
+
+            /* Evict the old entry into the victim tlb.  */
+            if (tlb_entry_is_empty(tv)) {
+                tlb_n_used_entries_inc(env, mmu_idx);
+            }
+            tlb_note_victim(env->uc, desc, vidx, te);
+            copy_tlb_helper_locked(tv, te);
+            desc->viotlb[vidx] = desc->iotlb[index];
+        }
+    }
+    if (tlb_entry_is_empty(te)) {
+        tlb_n_used_entries_inc(env, mmu_idx);
+        tlb_mark_slot(desc, &tlb->f[mmu_idx], index);
+    } else {
+        tlb->c.changes++;
     }
 
     /* refill the tlb */
@@ -1074,44 +1322,50 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     desc->iotlb[index].addr = iotlb - vaddr_page;
     desc->iotlb[index].attrs = attrs;
 
-    /* Now calculate the new entry */
-    tn.addend = addend - vaddr_page;
-    tn.paddr = paddr_page;
+    /* Now calculate the new entry, in its place: a copy of it would wait for
+     * the parts that it is made of. */
+    te->addend = addend - vaddr_page;
+    te->paddr = paddr_page;
     if (prot & PAGE_READ) {
-        tn.addr_read = read_address;
         if (wp_flags & BP_MEM_READ) {
-            tn.addr_read |= TLB_WATCHPOINT;
+            read_address |= TLB_WATCHPOINT;
         }
+        te->addr_read = read_address;
     } else {
-        tn.addr_read = -1;
+        te->addr_read = -1;
     }
 
     if (prot & PAGE_EXEC) {
-        tn.addr_code = address;
         /* A non-faulting instruction probe may only expose executable RAM.
          * The normal fetch helper still reports the precise access error. */
         if (is_ram && !(section->mr->perms & UC_PROT_EXEC)) {
-            tn.addr_code |= TLB_FORCE_SLOW;
+            address |= TLB_FORCE_SLOW;
         }
+        te->addr_code = address;
     } else {
-        tn.addr_code = -1;
+        te->addr_code = -1;
     }
 
-    tn.addr_write = -1;
     if (prot & PAGE_WRITE) {
-        tn.addr_write = write_address;
         if (prot & PAGE_WRITE_INV) {
-            tn.addr_write |= TLB_INVALID_MASK;
+            write_address |= TLB_INVALID_MASK;
         }
         if (wp_flags & BP_MEM_WRITE) {
-            tn.addr_write |= TLB_WATCHPOINT;
+            write_address |= TLB_WATCHPOINT;
         }
+        te->addr_write = write_address;
+    } else {
+        te->addr_write = -1;
     }
 
-    tn.hook_slow = 0;
-    set_hook_tags(cpu->uc, &tn);
-    copy_tlb_helper_locked(te, &tn);
-    tlb_n_used_entries_inc(env, mmu_idx);
+    te->hook_slow = 0;
+    set_hook_tags(cpu->uc, te);
+
+    if (!(prot & (PAGE_READ | PAGE_WRITE | PAGE_EXEC))) {
+        /* No access will find it. Only the one under way looks at it, for
+         * the physical address where nothing is mapped. */
+        tlb_n_used_entries_dec(env, mmu_idx);
+    }
 }
 
 /* Add a new TLB entry, but without specifying the memory
@@ -1461,7 +1715,7 @@ static void io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
     }
 }
 
-static inline target_ulong tlb_read_ofs(CPUTLBEntry *entry, size_t ofs)
+static inline target_ulong tlb_read_ofs(const CPUTLBEntry *entry, size_t ofs)
 {
 #if TCG_OVERSIZED_GUEST
     return *(target_ulong *)((uintptr_t)entry + ofs);
@@ -1470,36 +1724,90 @@ static inline target_ulong tlb_read_ofs(CPUTLBEntry *entry, size_t ofs)
 #endif
 }
 
+#define TLB_SWAP(type, a, b)                                                   \
+    do {                                                                       \
+        const type old = (a);                                                  \
+        (a) = (b);                                                             \
+        (b) = old;                                                             \
+    } while (0)
+
+/* Entry VIDX of the victim table and the one at INDEX change places, field by
+ * field: a copy of an entry would lie on the stack. */
+static inline void tlb_swap_victim(struct uc_struct *uc, CPUTLBDesc *desc,
+                                   CPUTLBDescFast *fast, size_t index,
+                                   size_t vidx)
+{
+    CPUTLBEntry *entry = &fast->table[index], *victim = &desc->vtable[vidx];
+
+    if (tlb_entry_is_empty(entry)) {
+        tlb_mark_slot(desc, fast, index);
+    }
+    tlb_note_victim(uc, desc, vidx, entry);
+    TLB_SWAP(target_ulong, entry->addr_read, victim->addr_read);
+    TLB_SWAP(target_ulong, entry->addr_write, victim->addr_write);
+    TLB_SWAP(target_ulong, entry->addr_code, victim->addr_code);
+    TLB_SWAP(hwaddr, entry->paddr, victim->paddr);
+    TLB_SWAP(uintptr_t, entry->addend, victim->addend);
+    TLB_SWAP(uint8_t, entry->hook_slow, victim->hook_slow);
+    TLB_SWAP(CPUIOTLBEntry, desc->iotlb[index], desc->viotlb[vidx]);
+}
+
+/* The slot of the victim table, one of SLOTS, that has PAGE for the kind of
+ * access whose tag is at TAG_OFS, or CPU_VTLB_SIZE. */
+static inline size_t tlb_find_victim(struct uc_struct *uc,
+                                     const CPUTLBDesc *desc, uint64_t slots,
+                                     target_ulong page, size_t tag_ofs)
+{
+    for (; slots; slots &= slots - 1) {
+        const size_t vidx = ctz64(slots) / 8;
+
+        /* The helper handles any slow tags after the swap. Match the
+         * page just as in the primary TLB so observers do not trigger
+         * additional user translation callbacks. */
+        if (tlb_hit_page(uc, tlb_read_ofs(&desc->vtable[vidx], tag_ofs),
+                         page)) {
+            return vidx;
+        }
+    }
+    return CPU_VTLB_SIZE;
+}
+
+#ifdef TARGET_I386
+/* The interpreter has found PAGE in slot VIDX of the victim table once more. It
+ * leaves the entry there, which costs it an eighth of what a helper needs; so
+ * the table grows later than it does for a helper, but it grows until PAGE and
+ * the page that has its slot can both have one. Returns the entry of PAGE. */
+CPUTLBEntry *x86_part_peeked(CPUX86State *env, int mmu_idx, target_ulong page,
+                             size_t vidx)
+{
+    CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
+
+    tlb_part_pages(env, mmu_idx, page, desc->n_peeks / 8);
+    if (desc->n_peeks != 0) {
+        return &desc->vtable[vidx]; /* The table is what it was. */
+    }
+    tlb_swap_victim(env->uc, desc, &env_tlb(env)->f[mmu_idx],
+                    tlb_index(env, mmu_idx, page), vidx);
+    return tlb_entry(env, mmu_idx, page);
+}
+#endif
+
 /* Return true if ADDR is present in the victim tlb, and has been copied
    back to the main tlb.  */
 static bool victim_tlb_hit(CPUArchState *env, size_t mmu_idx, size_t index,
                            size_t elt_ofs, target_ulong page)
 {
-    size_t vidx;
+    CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
+    const size_t vidx = tlb_find_victim(
+        env->uc, desc, tlb_victim_slots(env->uc, desc, page), page, elt_ofs);
 
     // assert_cpu_is_self(env_cpu(env));
-    for (vidx = 0; vidx < CPU_VTLB_SIZE; ++vidx) {
-        CPUTLBEntry *vtlb = &env_tlb(env)->d[mmu_idx].vtable[vidx];
-        target_ulong cmp = tlb_read_ofs(vtlb, elt_ofs);
-
-        /* The helper handles any slow tags after the swap. Match the
-         * page just as in the primary TLB so observers do not trigger
-         * additional user translation callbacks. */
-        if (tlb_hit_page(env->uc, cmp, page)) {
-            /* Found entry in victim tlb, swap tlb and iotlb.  */
-            CPUTLBEntry tmptlb, *tlb = &env_tlb(env)->f[mmu_idx].table[index];
-
-            copy_tlb_helper_locked(&tmptlb, tlb);
-            copy_tlb_helper_locked(tlb, vtlb);
-            copy_tlb_helper_locked(vtlb, &tmptlb);
-
-            CPUIOTLBEntry tmpio, *io = &env_tlb(env)->d[mmu_idx].iotlb[index];
-            CPUIOTLBEntry *vio = &env_tlb(env)->d[mmu_idx].viotlb[vidx];
-            tmpio = *io; *io = *vio; *vio = tmpio;
-            return true;
-        }
+    if (vidx == CPU_VTLB_SIZE) {
+        return false;
     }
-    return false;
+    /* Found entry in victim tlb, swap tlb and iotlb.  */
+    tlb_swap_victim(env->uc, desc, &env_tlb(env)->f[mmu_idx], index, vidx);
+    return true;
 }
 
 /* Macro to call the above, with local variables from the use context.  */
@@ -2237,6 +2545,111 @@ store_plain_pages(CPUArchState *env, target_ulong addr, uint64_t val,
     return true;
 }
 
+/* Now and then the table grows until a page that has taken a slot and the one
+ * that had it, now in slot VIDX of the victim table, have one each. Returns
+ * HOST: with this at its end the function below needs no frame. */
+static QEMU_NOINLINE void *tlb_part_victim(CPUArchState *env,
+                                           const CPUTLBDescFast *fast,
+                                           size_t vidx, void *host)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = env->uc;
+#endif
+    const int mmu_idx = fast - env_tlb(env)->f;
+    const CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
+    const CPUTLBEntry *victim = &desc->vtable[vidx];
+
+    if (!tlb_entry_is_empty(victim)) {
+        tlb_part_pages(env, mmu_idx, tlb_entry_tag(victim) & TARGET_PAGE_MASK,
+                       desc->n_victim_hits);
+    }
+    return host;
+}
+
+/* Look for the page of an access in SLOTS of the victim table; TAG_OFS says
+ * which tag is that of the access. A page that is there takes the slot of the
+ * one that has it. Returns where the access is in the memory of the host if the
+ * page is plain RAM for it, see plain_ram, and NULL otherwise. */
+static QEMU_NOINLINE void *host_of_victim(CPUArchState *env, target_ulong addr,
+                                          CPUTLBDesc *desc,
+                                          CPUTLBDescFast *fast, size_t tag_ofs,
+                                          uint64_t slots)
+{
+    struct uc_struct *uc = env->uc;
+    const target_ulong page = addr & TARGET_PAGE_MASK;
+    const size_t vidx = tlb_find_victim(uc, desc, slots, page, tag_ofs);
+    const size_t index =
+        (page >> TARGET_PAGE_BITS) & (fast->mask >> CPU_TLB_ENTRY_BITS);
+    const CPUTLBEntry *entry = &fast->table[index];
+    void *host = NULL;
+
+    if (vidx == CPU_VTLB_SIZE) {
+        return NULL;
+    }
+    tlb_swap_victim(uc, desc, fast, index, vidx);
+    if (tlb_read_ofs(entry, tag_ofs) == page) {
+        host = (void *)((uintptr_t)addr + entry->addend);
+    }
+    if (unlikely(++desc->n_victim_hits % 64 == 0)) {
+        return tlb_part_victim(env, fast, vidx, host);
+    }
+    return host;
+}
+
+/* The same for a page that is in none of the tables: it gets its entry. */
+static QEMU_NOINLINE void *host_of_fill(CPUArchState *env, target_ulong addr,
+                                        TCGMemOpIdx oi, size_t size,
+                                        MMUAccessType access, size_t tag_ofs,
+                                        uintptr_t retaddr)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = env->uc;
+#endif
+    const uintptr_t mmu_idx = get_mmuidx(oi);
+    const CPUTLBEntry *entry;
+
+    env_cpu(env)->tlb_fill_memop = get_memop(oi);
+    tlb_fill(env_cpu(env), addr, size, access, mmu_idx, retaddr);
+    entry = tlb_entry(env, mmu_idx, addr);
+    if (tlb_read_ofs(entry, tag_ofs) != (addr & TARGET_PAGE_MASK)) {
+        return NULL;
+    }
+    return (void *)((uintptr_t)addr + entry->addend);
+}
+
+/* Where an access inside of one page, at an address that it may have, is in the
+ * memory of the host, if the page is plain RAM for it, see plain_ram; NULL if
+ * not. The table has the entry of the page then, and it is good for this
+ * access, though perhaps for no other one, see TLB_INVALID_MASK. */
+static inline QEMU_ALWAYS_INLINE void *
+host_of_access(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi, MemOp op,
+               MMUAccessType access, size_t tag_ofs, uintptr_t retaddr)
+{
+    struct uc_struct *uc = env->uc;
+    CPUTLBDesc *desc = &env_tlb(env)->d[get_mmuidx(oi)];
+    const uint64_t slots = tlb_victim_slots(uc, desc, addr);
+    const CPUTLBEntry *entry;
+    target_ulong tag;
+
+    if (slots) {
+        void *host = host_of_victim(
+            env, addr, desc, &env_tlb(env)->f[get_mmuidx(oi)], tag_ofs, slots);
+
+        if (host) {
+            return host;
+        }
+    }
+    entry = tlb_entry(env, get_mmuidx(oi), addr);
+    tag = tlb_read_ofs(entry, tag_ofs);
+    if (!tlb_hit(uc, tag, addr)) {
+        return host_of_fill(env, addr, oi, memop_size(op), access, tag_ofs,
+                            retaddr);
+    }
+    return tag == (addr & TARGET_PAGE_MASK)
+               ? (void *)((uintptr_t)addr + entry->addend)
+               : NULL;
+}
+
 #ifdef TARGET_X86_64
 static bool x86_access_pages_ok(CPUArchState *env, target_ulong addr,
                                 uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr,
@@ -2294,10 +2707,10 @@ static bool QEMU_NOINLINE store_across(CPUArchState *env, target_ulong addr,
 #endif
 }
 
-static QEMU_NOINLINE uint64_t
-load_helper_rest(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
-                 uintptr_t retaddr, MemOp op, bool code_read,
-                 FullLoadHelper *full_load, MemoryNotification state)
+static QEMU_NOINLINE uint64_t load_helper_rest(
+    CPUArchState *env, target_ulong addr, TCGMemOpIdx oi, uintptr_t retaddr,
+    MemOp op, bool code_read, FullLoadHelper *full_load,
+    MemoryNotification state, bool filled)
 {
     uintptr_t mmu_idx = get_mmuidx(oi);
     uintptr_t index = tlb_index(env, mmu_idx, addr);
@@ -2332,7 +2745,7 @@ load_helper_rest(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
 
  retry_read:
     /* If the TLB entry is for a different page, reload and try again.  */
-    if (!tlb_hit(env->uc, tlb_addr, addr)) {
+    if (!filled && !tlb_hit(env->uc, tlb_addr, addr)) {
         if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
                             addr & TARGET_PAGE_MASK)) {
             if (code_read) {
@@ -2344,7 +2757,11 @@ load_helper_rest(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
             entry = tlb_entry(env, mmu_idx, addr);
         }
         tlb_addr = code_read ? entry->addr_code : entry->addr_read;
-        tlb_addr &= ~TLB_INVALID_MASK;
+        filled = true;
+    }
+    if (filled) {
+        tlb_addr &= ~TLB_INVALID_MASK; /* It is good for this access. */
+        filled = false;
     }
 
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
@@ -2468,7 +2885,8 @@ load_helper_rest(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
             res = load_each_byte(env, addr, oi, retaddr, op);
             goto _out;
         }
-        /* The page behind it has been looked up. */
+        /* The page behind it has been looked up, the table may have grown. */
+        index = tlb_index(env, mmu_idx, addr);
         entry = tlb_entry(env, mmu_idx, addr);
     }
 #endif
@@ -2565,18 +2983,30 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                  uintptr_t retaddr, MemOp op, bool code_read,
                  FullLoadHelper *full_load, MemoryNotification state)
 {
+    bool filled = false; /* The table has the entry of this access. */
+
+    if (code_read || (addr & ((1u << get_alignment_bits(get_memop(oi))) - 1))) {
+        /* neither of these */
+    } else if (unlikely(leaves_page(env->uc, addr, memop_size(op)))) {
 #ifndef TARGET_X86_64 /* It has asked, see x86_access_reaches_page. */
-    if (unlikely(leaves_page(env->uc, addr, memop_size(op))) && !code_read &&
-        !(addr & ((1u << get_alignment_bits(get_memop(oi))) - 1))) {
         const LoadAcross across = load_across(env, addr, oi, retaddr, op);
 
         if (across.done) {
             return across.val;
         }
-    }
 #endif
+    } else {
+        const void *host =
+            host_of_access(env, addr, oi, op, MMU_DATA_LOAD,
+                           offsetof(CPUTLBEntry, addr_read), retaddr);
+
+        if (host) {
+            return load_memop(host, op);
+        }
+        filled = true;
+    }
     return load_helper_rest(env, addr, oi, retaddr, op, code_read, full_load,
-                            state);
+                            state, filled);
 }
 
 static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
@@ -3242,7 +3672,6 @@ store_beside_code(CPUArchState *env, target_ulong addr, uint64_t val,
     const uintptr_t index = tlb_index(env, mmu_idx, addr);
     const ram_addr_t ram_addr =
         addr + env_tlb(env)->d[mmu_idx].iotlb[index].addr;
-    /* This says no for a store that leaves the page as well. */
     if (!tb_page_write_misses_code(uc, ram_addr, size)) {
         return false;
     }
@@ -3250,10 +3679,11 @@ store_beside_code(CPUArchState *env, target_ulong addr, uint64_t val,
     return true;
 }
 
-static QEMU_NOINLINE void
-store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
-                  TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
-                  MemoryNotification state)
+static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
+                                            target_ulong addr, uint64_t val,
+                                            TCGMemOpIdx oi, uintptr_t retaddr,
+                                            MemOp op, MemoryNotification state,
+                                            bool filled)
 {
     struct uc_struct *uc = env->uc;
     uintptr_t mmu_idx = get_mmuidx(oi);
@@ -3277,7 +3707,7 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
     }
 
     /* If the TLB entry is for a different page, reload and try again.  */
-    if (!tlb_hit(env->uc, tlb_addr, addr)) {
+    if (!filled && !tlb_hit(env->uc, tlb_addr, addr)) {
         if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
                             addr & TARGET_PAGE_MASK)) {
             tlb_fill(env_cpu(env), addr, size, MMU_DATA_STORE, mmu_idx,
@@ -3285,8 +3715,9 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
             index = tlb_index(env, mmu_idx, addr);
             entry = tlb_entry(env, mmu_idx, addr);
         }
-        tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
+        tlb_addr = tlb_addr_write(entry);
     }
+    tlb_addr &= ~TLB_INVALID_MASK; /* The entry is good for this access. */
 
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
     if (!uc->size_recur_mem && !write_hook_called) {
@@ -3398,16 +3829,18 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
     }
 
 #ifdef TARGET_PROTECTS_SUBPAGES
-    if ((addr & (size - 1)) != 0 &&
-        reaches_parts(env, addr, size, MMU_DATA_STORE, mmu_idx, tlb_off,
-                      retaddr)) {
-        size_t i;
+    if ((addr & (size - 1)) != 0) {
+        if (reaches_parts(env, addr, size, MMU_DATA_STORE, mmu_idx, tlb_off,
+                          retaddr)) {
+            size_t i;
 
-        /* Nothing is stored if one of the bytes may not be. */
-        for (i = 1; i < size; i++) {
-            tlb_fill(env_cpu(env), addr + i, 1, MMU_DATA_STORE, mmu_idx,
-                     retaddr);
+            /* Nothing is stored if one of the bytes may not be. */
+            for (i = 1; i < size; i++) {
+                tlb_fill(env_cpu(env), addr + i, 1, MMU_DATA_STORE, mmu_idx,
+                         retaddr);
+            }
         }
+        /* The page behind it has been looked up, the table may have grown. */
         index = tlb_index(env, mmu_idx, addr);
         entry = tlb_entry(env, mmu_idx, addr);
     }
@@ -3509,6 +3942,7 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
          * must happen before any store.
          */
         if (unlikely(tlb_addr & TLB_WATCHPOINT)) {
+            index = tlb_index(env, mmu_idx, addr);
             cpu_check_watchpoint(env_cpu(env), addr, size - size2,
                                  env_tlb(env)->d[mmu_idx].iotlb[index].attrs,
                                  BP_MEM_WRITE, retaddr);
@@ -3568,17 +4002,29 @@ store_helper_slow(CPUArchState *env, target_ulong addr, uint64_t val,
                   TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
                   MemoryNotification state)
 {
-    if (store_beside_code(env, addr, val, oi, op)) {
-        return;
-    }
+    const bool aligned =
+        !(addr & ((1u << get_alignment_bits(get_memop(oi))) - 1));
+    bool filled = false; /* The table has the entry of this access. */
+
+    if (unlikely(leaves_page(env->uc, addr, memop_size(op)))) {
 #ifndef TARGET_X86_64 /* It has asked, see x86_access_reaches_page. */
-    if (unlikely(leaves_page(env->uc, addr, memop_size(op))) &&
-        !(addr & ((1u << get_alignment_bits(get_memop(oi))) - 1)) &&
-        store_across(env, addr, val, oi, retaddr, op)) {
-        return;
-    }
+        if (aligned && store_across(env, addr, val, oi, retaddr, op)) {
+            return;
+        }
 #endif
-    store_helper_rest(env, addr, val, oi, retaddr, op, state);
+    } else if (store_beside_code(env, addr, val, oi, op)) {
+        return;
+    } else if (aligned) {
+        void *host = host_of_access(env, addr, oi, op, MMU_DATA_STORE,
+                                    offsetof(CPUTLBEntry, addr_write), retaddr);
+
+        if (host) {
+            store_memop(host, val, op);
+            return;
+        }
+        filled = true;
+    }
+    store_helper_rest(env, addr, val, oi, retaddr, op, state, filled);
 }
 
 static inline QEMU_ALWAYS_INLINE void

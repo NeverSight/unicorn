@@ -1,6 +1,8 @@
 /* Modified by NeverD contributors, 2026-12-25: what the translator reads of
  * the CPU beside the flags of a block; a block in a delay slot is looked up
- * by the target of its branch; cpu_mips_end_syscall. */
+ * by the target of its branch; cpu_mips_end_syscall.
+ * Modified by NeverD contributors, 2026-12-27: the state begins at a cache
+ * line. */
 #ifndef MIPS_CPU_H
 #define MIPS_CPU_H
 
@@ -1138,6 +1140,7 @@ struct MIPSCPU {
     CPUState parent_obj;
     /*< public >*/
 
+    CPU_ENV_PADDING;
     CPUNegativeOffsetState neg;
     CPUMIPSState env;
 

@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -517,7 +518,7 @@ SPARCCPU *cpu_sparc_init(struct uc_struct *uc)
     CPUClass *cc;
     SPARCCPUClass *scc;
 
-    cpu = qemu_memalign(8, sizeof(*cpu));
+    cpu = qemu_memalign(UC_CPU_STATE_ALIGNMENT, sizeof(*cpu));
     if (cpu == NULL) {
         return NULL;
     }
@@ -530,7 +531,7 @@ SPARCCPU *cpu_sparc_init(struct uc_struct *uc)
         uc->cpu_model = UC_CPU_SPARC32_LEON3; // Leon 3
 #endif
     } else if (uc->cpu_model >= ARRAY_SIZE(sparc_defs)) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 

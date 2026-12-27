@@ -23,7 +23,8 @@
    68010 and 68020 instruction sets.
    Modified by NeverD contributors, 2026-12-25: A7 is the user stack pointer
    at first.
-   Modified by NeverD contributors, 2026-12-26: do_unaligned_access. */
+   Modified by NeverD contributors, 2026-12-26: do_unaligned_access.
+   Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -289,7 +290,7 @@ M68kCPU *cpu_m68k_init(struct uc_struct *uc)
     CPUState *cs;
     CPUClass *cc;
 
-    cpu = qemu_memalign(8, sizeof(*cpu));
+    cpu = qemu_memalign(UC_CPU_STATE_ALIGNMENT, sizeof(*cpu));
     if (cpu == NULL) {
         return NULL;
     }
@@ -298,7 +299,7 @@ M68kCPU *cpu_m68k_init(struct uc_struct *uc)
     if (uc->cpu_model == INT_MAX) {
         uc->cpu_model = UC_CPU_M68K_CFV4E; // cfv4e
     } else if (uc->cpu_model >= ARRAY_SIZE(m68k_cpus_type_infos)) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 

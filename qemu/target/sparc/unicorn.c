@@ -56,25 +56,6 @@ static void write_pc(CPUSPARCState *env, struct uc_struct *uc, target_ulong pc)
     }
 }
 
-static void sparc_release(void *ctx)
-{
-    int i;
-    TCGContext *tcg_ctx = (TCGContext *)ctx;
-    SPARCCPU *cpu = (SPARCCPU *)tcg_ctx->uc->cpu;
-    CPUTLBDesc *d = cpu->neg.tlb.d;
-    CPUTLBDescFast *f = cpu->neg.tlb.f;
-    CPUTLBDesc *desc;
-    CPUTLBDescFast *fast;
-
-    release_common(ctx);
-    for (i = 0; i < NB_MMU_MODES; i++) {
-        desc = &(d[i]);
-        fast = &(f[i]);
-        g_free(desc->iotlb);
-        g_free(fast->table);
-    }
-}
-
 /* The current window, from the state itself: regwptr points into the state
  * of the CPU it was saved from, which a context's copy is not. */
 static target_ulong *sparc_window(CPUSPARCState *env)
@@ -271,7 +252,7 @@ static int sparc_cpus_init(struct uc_struct *uc, const char *cpu_model)
 DEFAULT_VISIBILITY
 void uc_init(struct uc_struct *uc)
 {
-    uc->release = sparc_release;
+    uc->release = release_common;
     uc->reg_read = reg_read;
     uc->reg_write = reg_write;
     uc->reg_reset = reg_reset;

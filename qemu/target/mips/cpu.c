@@ -17,6 +17,7 @@
  * License along with this library; if not, see
  * <http://www.gnu.org/licenses/lgpl-2.1.html>
  */
+/* Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -157,7 +158,7 @@ MIPSCPU *cpu_mips_init(struct uc_struct *uc)
     CPUClass *cc;
     CPUMIPSState *env;
 
-    cpu = qemu_memalign(8, sizeof(*cpu));
+    cpu = qemu_memalign(UC_CPU_STATE_ALIGNMENT, sizeof(*cpu));
     if (cpu == NULL) {
         return NULL;
     }
@@ -167,14 +168,14 @@ MIPSCPU *cpu_mips_init(struct uc_struct *uc)
     if (uc->cpu_model == INT_MAX) {
         uc->cpu_model = UC_CPU_MIPS64_R4000; // R4000
     } else if (uc->cpu_model + UC_CPU_MIPS32_I7200 + 1 >= mips_defs_number ) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 #else
     if (uc->cpu_model == INT_MAX) {
         uc->cpu_model = UC_CPU_MIPS32_74KF; // 74kf
     } else if (uc->cpu_model >= mips_defs_number) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 #endif
@@ -202,7 +203,7 @@ MIPSCPU *cpu_mips_init(struct uc_struct *uc)
     }
 
     if (env->cpu_model == NULL) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 

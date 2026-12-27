@@ -438,7 +438,8 @@ static void tcg_out_loop_guard(TCGContext *s, TranslationBlock *tb,
 
 /* Compute the invariant part of the address relative to the first
  * validated page. A moving base contributes only its displacement here. */
-static void tcg_out_loop_bias(TCGContext *s, const X86ScalarInsn *mem, int w)
+static void tcg_out_loop_bias(TCGContext *s, const X86ScalarInsn *mem, int w,
+                              int record)
 {
     TCGType type = w ? TCG_TYPE_I64 : TCG_TYPE_I32;
     if (mem->indexed) {
@@ -450,10 +451,8 @@ static void tcg_out_loop_bias(TCGContext *s, const X86ScalarInsn *mem, int w)
     } else {
         tcg_out_movi(s, type, TCG_REG_R11, mem->value);
     }
-    tcg_out_modrm_offset(s, OPC_ARITH_GvEv | (ARITH_SUB << 3) | w,
-                         TCG_REG_R11, TCG_AREG0,
-                         offsetof(X86CPU, loop_window_start) -
-                         offsetof(X86CPU, env));
+    tcg_out_modrm_offset(s, OPC_ARITH_GvEv | (ARITH_SUB << 3) | w, TCG_REG_R11,
+                         TCG_AREG0, record + offsetof(X86LoopRecord, start));
 }
 
 /* Use only volatile vector registers on both x86-64 ABIs. Legacy SSE2
@@ -614,11 +613,26 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tgen_arithi(s, w | ARITH_CMP, trips, INT32_MAX, 0);
         tcg_out_jxx(s, JCC_JA, normal, 0);
     }
+    const int record = (int)offsetof(X86CPU, loops[x86_loop_record(tb)]) -
+                       (int)offsetof(X86CPU, env);
+    if (loop.access & X86_LOOP_INDEXED) {
+        const int waits = record + (int)offsetof(X86LoopRecord, waits);
+        TCGLabel *enter = gen_new_label(s);
+
+        X86_CPU(s->uc->cpu)->loops[x86_loop_record(tb)] = (X86LoopRecord){0};
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, waits);
+        tcg_out8(s, 0);
+        tcg_out_jxx(s, JCC_JE, enter, 1);
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_SUB, TCG_AREG0, waits);
+        tcg_out8(s, 1);
+        tcg_out_jxx(s, JCC_JMP, normal, 0);
+        tcg_out_label(s, enter, s->code_ptr);
+    }
     /* A memory guard uses both the address argument and the pointer
      * result. Exchange the trip count through per-CPU scratch instead. */
     const int trip_offset = (int)offsetof(X86CPU, loop_trips) -
                             (int)offsetof(X86CPU, env);
-    if (counted) {
+    if (counted || (loop.access & X86_LOOP_INDEXED)) {
         tcg_out_st(s, TCG_TYPE_I64, trips, TCG_AREG0, trip_offset);
     }
     /* Both trailing GPRs are nonvolatile on both x86-64 ABIs. Retain
@@ -665,7 +679,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     if (loop.access & X86_LOOP_INDEXED) {
         index = regs[mem->indexed ? mem->index : mem->src];
         scale = mem->indexed ? mem->scale : 0;
-        tcg_out_loop_bias(s, mem, addr_w);
+        tcg_out_loop_bias(s, mem, addr_w, record);
         if (addr_w) {
             /* The checked offset and the host address use identical
              * 64-bit arithmetic. Fold the invariant bias into the host
@@ -724,8 +738,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tcg_out_modrm_sib_offset(s, OPC_LEA | addr_w, TCG_REG_RSI, TCG_REG_R11,
                                  index, scale, 0);
         tcg_out_modrm_offset(s, OPC_CMP_GvEv | addr_w, TCG_REG_RSI, TCG_AREG0,
-                             offsetof(X86CPU, loop_window_limit) -
-                             offsetof(X86CPU, env));
+                             record + offsetof(X86LoopRecord, limit));
         tcg_out_jxx(s, JCC_JA, spill, 0);
         if (!addr_w) {
             index = TCG_REG_RSI;
@@ -823,6 +836,10 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     }
 
     tcg_out_label(s, spill, s->code_ptr);
+    if (index >= 0) {
+        tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RSI, TCG_AREG0,
+                   record + offsetof(X86LoopRecord, checked));
+    }
     if (counted) {
         if (!loop.reads_counter) {
             tgen_arithr(s, w | ARITH_ADD, count, counter_bias);

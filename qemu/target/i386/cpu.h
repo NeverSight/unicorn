@@ -12,6 +12,9 @@
  * helper leaves from cputlb.c.
  * Modified by NeverD contributors, 2026-12-26: the flat data segments an
  * engine begins with.
+ * Modified by NeverD contributors, 2026-12-27: what the interpreter finds in
+ * the victim table; what host loops know of the memory they go through; the
+ * state begins at a cache line.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2534,6 +2537,30 @@ typedef struct CPUX86State {
     } simd_undo;
 } CPUX86State;
 
+/* What is known of a host loop from the last time that it was entered. A block
+ * that is such a loop begins with a record of its own. */
+#define X86_LOOP_RECORDS 64
+typedef struct X86LoopRecord {
+    const struct TranslationBlock *tb;
+    /* The window: accesses that begin at START to START + LIMIT are at HOST and
+     * behind it. It holds for this kind of access, X86LoopAccess, as long as
+     * the TLB does not change. */
+    target_ulong start, limit;
+    uintptr_t host;
+    size_t tlb_changes;
+    uint32_t access;
+    /* Trips that are left to the block from now on, because entering the loop
+     * costs more than it gains when it leaves each window after a few trips;
+     * and how many they were the last time. */
+    uint32_t waits, last_waits;
+    unsigned short_visits; /* how often in turn it was a few */
+    uint64_t trips;        /* that the loop had to go when it was entered */
+    /* The offset that its last trip was checked with. It is above the limit
+     * if the loop has left the window, and not if it came to its end. */
+    uint64_t checked;
+    bool down; /* The last window that it left, it left at its start. */
+} X86LoopRecord;
+
 /**
  * X86CPU:
  * @env: #CPUX86State
@@ -2548,14 +2575,12 @@ struct X86CPU {
     CPUState parent_obj;
     /*< public >*/
 
+    CPU_ENV_PADDING;
     CPUNegativeOffsetState neg;
     CPUX86State env;
     X86StepEntry step_cache[X86_STEP_CACHE_SIZE];
     X86ScalarInsn step_insn; /* one that the cache does not take */
     X86ShortBlock short_blocks[X86_SHORT_CACHE_SIZE];
-    /* Guest bounds for one guarded prefix. No host mappings are retained. */
-    target_ulong loop_window_start;
-    target_ulong loop_window_limit;
     uint64_t loop_trips; /* Distance in, budgeted whole iterations out. */
     uint32_t loop_carry; /* Incoming CF when no body operation defines it. */
 
@@ -2656,6 +2681,9 @@ struct X86CPU {
     int32_t hv_max_vps;
 
     struct X86CPUClass cc;
+
+    /* The last ones, which a new CPU does not clear: tcg_out_tb_prefix does. */
+    X86LoopRecord loops[X86_LOOP_RECORDS];
 };
 
 #define X86_CPU(obj) ((X86CPU *)obj)
@@ -2916,6 +2944,9 @@ void host_vendor_fms(char *vendor, int *family, int *model, int *stepping);
 bool x86_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                       MMUAccessType access_type, int mmu_idx,
                       bool probe, uintptr_t retaddr);
+/* cputlb.c: a page that the interpreter finds in the victim table often */
+CPUTLBEntry *x86_part_peeked(CPUX86State *env, int mmu_idx, target_ulong page,
+                             size_t vidx);
 void x86_cpu_set_a20(X86CPU *cpu, int a20_state);
 
 /* translate-all.c */

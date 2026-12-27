@@ -35,24 +35,13 @@ static uint64_t arm64_get_pc(struct uc_struct *uc)
 
 static void arm64_release(void *ctx)
 {
-    int i;
     TCGContext *tcg_ctx = (TCGContext *)ctx;
     ARMCPU *cpu = (ARMCPU *)tcg_ctx->uc->cpu;
-    CPUTLBDesc *d = cpu->neg.tlb.d;
-    CPUTLBDescFast *f = cpu->neg.tlb.f;
-    CPUTLBDesc *desc;
-    CPUTLBDescFast *fast;
     ARMELChangeHook *entry, *next;
     CPUARMState *env = &cpu->env;
     uint32_t nr;
 
     release_common(ctx);
-    for (i = 0; i < NB_MMU_MODES; i++) {
-        desc = &(d[i]);
-        fast = &(f[i]);
-        g_free(desc->iotlb);
-        g_free(fast->table);
-    }
 
     QLIST_FOREACH_SAFE(entry, &cpu->pre_el_change_hooks, node, next)
     {

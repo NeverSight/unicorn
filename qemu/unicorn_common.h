@@ -4,7 +4,7 @@
  * back. */
 /* Modified by NeverD contributors, 2026-12-27: the address of a fetch; pages
  * that no store has reached; whole physical addresses; the registers that a
- * translation depends on. */
+ * translation depends on; the tables of the TLB go in one place. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 #ifndef UNICORN_COMMON_H
 #define UNICORN_COMMON_H
@@ -168,9 +168,8 @@ static void release_common(void *t)
 {
     TCGPool *po, *to;
     TCGContext *s = (TCGContext *)t;
-#if TCG_TARGET_REG_BITS == 32
+    CPUTLB *tlb = env_tlb((CPUArchState *)s->uc->cpu->env_ptr);
     int i;
-#endif
 
     // Clear bps
     cpu_watchpoint_remove_all(CPU(s->uc->cpu), BP_CPU);
@@ -211,7 +210,9 @@ static void release_common(void *t)
     free_code_gen_buffer(s->uc);
     /* qemu/util/qht.c:264: map = qht_map_create(n_buckets); */
     qht_destroy(&s->tb_ctx.htable);
-
+    for (i = 0; i < NB_MMU_MODES; i++) {
+        g_free(tlb->d[i].storage);
+    }
 
 #if TCG_TARGET_REG_BITS == 32
     for(i = 0; i < s->nb_globals; i++) {

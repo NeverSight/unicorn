@@ -86,21 +86,10 @@ static uc_err mips_query(struct uc_struct *uc, uc_query_type type,
 
 static void mips_release(void *ctx)
 {
-    int i;
     TCGContext *tcg_ctx = (TCGContext *)ctx;
     MIPSCPU *cpu = (MIPSCPU *)tcg_ctx->uc->cpu;
-    CPUTLBDesc *d = cpu->neg.tlb.d;
-    CPUTLBDescFast *f = cpu->neg.tlb.f;
-    CPUTLBDesc *desc;
-    CPUTLBDescFast *fast;
 
     release_common(ctx);
-    for (i = 0; i < NB_MMU_MODES; i++) {
-        desc = &(d[i]);
-        fast = &(f[i]);
-        g_free(desc->iotlb);
-        g_free(fast->table);
-    }
 
     g_free(cpu->env.mvp);
     g_free(cpu->env.tlb);

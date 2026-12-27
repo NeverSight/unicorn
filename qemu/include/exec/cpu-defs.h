@@ -3,6 +3,8 @@
  * Modified by NeverD contributors, 2026-12-19: track observed TLB permissions.
  * Modified by NeverD contributors, 2026-12-25: the end of the run, for every
  * target.
+ * Modified by NeverD contributors, 2026-12-27: what the TLB marks and counts;
+ * the CPU state begins at a cache line.
  *
  * Copyright (c) 2003 Fabrice Bellard
  *
@@ -34,6 +36,7 @@
 #include "hw/core/cpu.h"
 
 #include "cpu-param.h"
+#include "uc_priv.h"
 
 #ifndef TARGET_LONG_BITS
 # error TARGET_LONG_BITS must be defined in cpu-param.h
@@ -78,6 +81,10 @@ typedef uint64_t target_ulong;
 
 /* use a fully associative victim tlb of 8 entries */
 #define CPU_VTLB_SIZE 8
+
+/* The slots of a table are marked as used with at most 1 << 12 bits, see
+ * tlb_mark_slot. */
+#define CPU_TLB_MARK_BITS 12
 
 #if HOST_LONG_BITS == 32 && TARGET_LONG_BITS == 32
 #define CPU_TLB_ENTRY_BITS 5
@@ -166,14 +173,30 @@ typedef struct CPUTLBDesc {
     int64_t window_begin_ns;
     /* maximum number of entries observed in the window */
     size_t window_max_entries;
+    /* what is in use, in the table and in the victim table */
     size_t n_used_entries;
-    /* The next index to use in the tlb victim table.  */
+    /* How often a page has taken the slot of another one since the table was
+     * last flushed or resized. */
+    size_t n_evicted;
+    /* How many accesses the victim table has served since then, and how many of
+     * x86's interpreter, which leaves the entry where it is. */
+    size_t n_victim_hits;
+    size_t n_peeks;
+    /* marks for the slots that are in use, or have been since the last flush */
+    uint64_t *used;
+    /* The next index to use in the tlb victim table, which is empty as long as
+     * this is zero: the index behind the last one is CPU_VTLB_SIZE. */
     size_t vindex;
+    /* A byte of the number of each page in the victim table, that of slot N in
+     * bits 8 * N and up: one look at them tells that a page is not there. */
+    uint64_t victims;
     /* The tlb victim table, in two parts.  */
     CPUTLBEntry vtable[CPU_VTLB_SIZE];
     CPUIOTLBEntry viotlb[CPU_VTLB_SIZE];
     /* The iotlb.  */
     CPUIOTLBEntry *iotlb;
+    /* the memory that the table, the iotlb and the marks lie in */
+    void *storage;
 } CPUTLBDesc;
 
 /*
@@ -197,6 +220,11 @@ typedef struct CPUTLBCommon {
      * Protected by tlb_c.lock.
      */
     uint16_t dirty;
+    /*
+     * Goes up whenever an entry is taken away or gets another meaning. What
+     * has been found in the tables holds as long as this stands still.
+     */
+    size_t changes;
     /*
      * Statistics.  These are not lock protected, but are read and
      * written atomically.  This allows the monitor to print a snapshot
@@ -239,5 +267,13 @@ typedef struct CPUNegativeOffsetState {
 #endif
     uint64_t run_exit; /* Where the current run ends, without a list. */
 } CPUNegativeOffsetState;
+
+/* Goes in front of "neg" and puts "env" at a multiple of the alignment that the
+ * ArchCPU is allocated with. */
+#define CPU_ENV_PADDING                                                        \
+    uint8_t env_padding[UC_CPU_STATE_ALIGNMENT +                               \
+                        ((0 - sizeof(CPUState) -                               \
+                          sizeof(CPUNegativeOffsetState)) &                    \
+                         (UC_CPU_STATE_ALIGNMENT - 1))]
 
 #endif

@@ -1325,11 +1325,13 @@ if(UNICORN_HAS_X86)
         test_context_parts
         test_x86_mmio_code
         test_x86_loop_targets
+        test_x86_strided_loops
         test_x86_branch_targets
         test_ctl_cache_arguments)
     list(APPEND UNICORN_TEST_FILE
         test_x86_cmpxchg_flags
         test_x86_resume_flag
+        test_x86_operand_sizes
         test_x86_null_selectors
         test_x86_segment_limits
         test_x86_segment_write_requests
@@ -1451,6 +1453,7 @@ list(APPEND UNICORN_TEST_FILE
     test_lookup_callbacks
     test_page_crossing
     test_two_pages
+    test_tlb_size
     test_code_taken
     test_count_end
     test_hook_ranges

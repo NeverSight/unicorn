@@ -25,6 +25,13 @@ X86ShortEntry x86_compile_short(CPUState *cpu, const X86ShortBlock *block,
 #define X86_LOOP_MIN_TRIPS 8
 /* Bound the work done probing adjacent translations on a loop entry. */
 #define X86_LOOP_WINDOW_PAGES 16
+/* A loop that has left its window in fewer trips than this so many times in
+ * turn is left to its block, first for the lower number of trips, and for
+ * twice as many each time that it does so again. */
+#define X86_LOOP_FEW_TRIPS 32
+#define X86_LOOP_SHORT_VISITS 4
+#define X86_LOOP_WAIT_FIRST 64
+#define X86_LOOP_WAIT_MOST 4096
 
 enum X86LoopAccess {
     X86_LOOP_READ = 1,
@@ -121,6 +128,12 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
 
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
                    X86ScalarLoop *loop);
+/* Loops that have the same one forget each other's. */
+static inline unsigned x86_loop_record(const TranslationBlock *tb)
+{
+    return (tb->pc ^ tb->pc >> 6) % X86_LOOP_RECORDS;
+}
+
 uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
                          target_ulong addr, unsigned access);
 

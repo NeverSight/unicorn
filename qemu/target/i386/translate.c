@@ -25,7 +25,10 @@
  * not left in its middle.
  * Modified by NeverD contributors, 2026-12-27: the bytes that an instruction
  * is invalid for belong to its block; VZEROUPPER can be the last instruction
- * of the memory that there is; a block goes on up to the end of its page.
+ * of the memory that there is; a block goes on up to the end of its page;
+ * the RF that IRET or a task switch loads outlives the block it ends;
+ * memory operands that are narrower than their register are read as narrow
+ * as the processor reads them.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -202,6 +205,8 @@ typedef struct DisasContext {
     /* An MMX instruction switches the x87 unit to MMX once it is through:
      * see gen_sse. */
     bool mmx_enter;
+    /* The instruction brings an RF of its own, from the stack or a task. */
+    bool loads_rf;
     TCGOp *insn_start_op; /* the instruction's restore data */
     CCOp insn_start_cc_op; /* the CC operation that data restores */
     CCOp insn_cc_op;      /* cc_op and cc_op_dirty when it began */
@@ -3721,7 +3726,10 @@ do_gen_eob_worker(DisasContext *s, bool inhibit, bool recheck_tf, bool jr)
         gen_reset_hflag(s, HF_INHIBIT_IRQ_MASK);
     }
 
-    if (s->base.tb->flags & HF_RF_MASK) {
+    /* RF is over with the first instruction, see i386_tr_insn_start, unless
+     * that one has brought another. */
+    if ((s->base.tb->flags & HF_RF_MASK) && s->base.num_insns == 1 &&
+        !s->loads_rf) {
         gen_helper_reset_rf(tcg_ctx, tcg_ctx->cpu_env);
     }
     if (s->base.singlestep_enabled) {
@@ -6177,15 +6185,36 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             if (mod == 3) {
                 gen_op_movo(s, t0, offsetof(CPUX86State, xmm_regs[rm]));
             } else {
+                /* The memory operand is what the two lanes consume. */
                 gen_lea_modrm(env, s, modrm);
-                gen_ldo_env_A0(s, t0);
+                if (step == 8) {
+                    gen_ldo_env_A0(s, t0);
+                } else if (step == 4) {
+                    gen_ldq_env_A0(s, t0 + offsetof(ZMMReg, ZMM_Q(0)));
+                } else {
+                    gen_op_ld_v(s, MO_32, s->T0, s->A0);
+                    tcg_gen_st32_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
+                                    t0 + offsetof(ZMMReg, ZMM_L(0)));
+                }
             }
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, t0);
             fn(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
                              op1_offset + YMM_HI_LANE_OFF);
-            tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, t0 + step);
+            if (step == 8) {
+                t0 += 8;
+            } else {
+                /* A helper takes its operand at the address of a register. */
+                tcg_gen_ld_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
+                               t0 + offsetof(ZMMReg, ZMM_L(step / 4)));
+                if (step == 2) {
+                    tcg_gen_shri_i32(tcg_ctx, s->tmp2_i32, s->tmp2_i32, 16);
+                }
+                tcg_gen_st_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
+                               t0 + offsetof(ZMMReg, ZMM_L(0)));
+            }
+            tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, t0);
             fn(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
             return true;
         }
@@ -6572,7 +6601,11 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             gen_op_movy(s, t0, offsetof(CPUX86State, xmm_regs[rm]));
         } else {
             gen_lea_modrm(env, s, modrm);
-            gen_ldy_env_A0(s, t0);
+            if (widen) {
+                gen_ldo_env_A0(s, t0);
+            } else {
+                gen_ldy_env_A0(s, t0);
+            }
         }
         if (widen) {
             /* dst high lane <- src elements 2,3 (low128 bytes 8..15). */
@@ -9388,7 +9421,15 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
             if (mod != 3) {
                 gen_lea_modrm(env, s, modrm);
                 op2_offset = offsetof(CPUX86State,mmx_t0);
-                gen_ldq_env_A0(s, op2_offset);
+                if (b >= 0x60 && b <= 0x62) {
+                    /* PUNPCKLBW, PUNPCKLWD and PUNPCKLDQ have a 32-bit
+                     * operand. */
+                    gen_op_ld_v(s, MO_32, s->T0, s->A0);
+                    tcg_gen_st32_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
+                                    op2_offset + offsetof(MMXReg, MMX_L(0)));
+                } else {
+                    gen_ldq_env_A0(s, op2_offset);
+                }
             } else {
             rm = (modrm & 7);
             op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
@@ -19980,6 +20021,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 gen_helper_lcall_protected(tcg_ctx, tcg_ctx->cpu_env, s->tmp2_i32, s->T1,
                                            tcg_const_i32(tcg_ctx, dflag - 1),
                                            tcg_const_tl(tcg_ctx, s->pc - s->cs_base));
+                s->loads_rf = true;
             } else {
                 tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
                 gen_helper_lcall_real(tcg_ctx, tcg_ctx->cpu_env, s->tmp2_i32, s->T1,
@@ -20010,6 +20052,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
                 gen_helper_ljmp_protected(tcg_ctx, tcg_ctx->cpu_env, s->tmp2_i32, s->T1,
                                           tcg_const_tl(tcg_ctx, s->pc - s->cs_base));
+                s->loads_rf = true;
             } else {
                 gen_op_movl_seg_T0_vm(s, R_CS);
                 gen_op_jmp_v(tcg_ctx, s->T1);
@@ -21754,6 +21797,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                                       tcg_const_i32(tcg_ctx, s->pc - s->cs_base));
             set_cc_op(s, CC_OP_EFLAGS);
         }
+        /* The 16-bit form takes no RF from the stack. */
+        s->loads_rf = dflag != MO_16;
         gen_eob(s);
         break;
     case 0xe8: /* call im */
@@ -23094,7 +23139,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 gen_op_mov_reg_v(s, d_ot, reg, s->T0);
             } else {
                 gen_lea_modrm(env, s, modrm);
-                gen_op_ld_v(s, MO_32 | MO_SIGN, s->T0, s->A0);
+                /* With a 16-bit operand size the source has 16 bits too. */
+                gen_op_ld_v(s, (d_ot == MO_16 ? MO_16 : MO_32) | MO_SIGN, s->T0,
+                            s->A0);
                 gen_op_mov_reg_v(s, d_ot, reg, s->T0);
             }
         } else
@@ -23819,6 +23866,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         gen_update_cc_op(s);
         gen_jmp_im(s, s->pc - s->cs_base);
         gen_helper_rsm(tcg_ctx, tcg_ctx->cpu_env);
+        s->loads_rf = true;
         gen_eob(s);
         break;
     case 0x1b8: /* SSE4.2 popcnt */
@@ -24083,6 +24131,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->code64 = (flags >> HF_CS64_SHIFT) & 1;
 #endif
     dc->flags = flags;
+    dc->loads_rf = false;
     /* A direct jump leaves no room for what the end of the block does to
      * RF and to the inhibited interrupts. */
     dc->jmp_opt = !(dc->tf || dc->base.singlestep_enabled ||

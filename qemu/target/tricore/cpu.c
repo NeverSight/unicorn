@@ -21,7 +21,8 @@
    Modified for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
    Copyright 2022 Aptiv 
 */
-/* Modified by NeverD contributors, 2026-12-26: alignment traps. */
+/* Modified by NeverD contributors, 2026-12-26: alignment traps.
+   Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -167,7 +168,7 @@ TriCoreCPU *cpu_tricore_init(struct uc_struct *uc)
     CPUState *cs;
     CPUClass *cc;
 
-    cpu = qemu_memalign(8, sizeof(*cpu));
+    cpu = qemu_memalign(UC_CPU_STATE_ALIGNMENT, sizeof(*cpu));
     if (cpu == NULL) {
         return NULL;
     }
@@ -176,7 +177,7 @@ TriCoreCPU *cpu_tricore_init(struct uc_struct *uc)
     if (uc->cpu_model == INT_MAX) {
         uc->cpu_model = 2; // tc27x
     } else if (uc->cpu_model >= ARRAY_SIZE(tricore_cpus_type_infos)) {
-        free(cpu);
+        qemu_vfree(cpu);
         return NULL;
     }
 
