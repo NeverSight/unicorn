@@ -27,25 +27,6 @@ static uint64_t m68k_get_pc(struct uc_struct *uc)
     return ((CPUM68KState *)uc->cpu->env_ptr)->pc;
 }
 
-static void m68k_release(void *ctx)
-{
-    int i;
-    TCGContext *tcg_ctx = (TCGContext *)ctx;
-    M68kCPU *cpu = (M68kCPU *)tcg_ctx->uc->cpu;
-    CPUTLBDesc *d = cpu->neg.tlb.d;
-    CPUTLBDescFast *f = cpu->neg.tlb.f;
-    CPUTLBDesc *desc;
-    CPUTLBDescFast *fast;
-
-    release_common(ctx);
-    for (i = 0; i < NB_MMU_MODES; i++) {
-        desc = &(d[i]);
-        fast = &(f[i]);
-        g_free(desc->iotlb);
-        g_free(fast->table);
-    }
-}
-
 static void reg_reset(struct uc_struct *uc)
 {
     CPUArchState *env = uc->cpu->env_ptr;
@@ -331,7 +312,7 @@ static uc_err context_restore(struct uc_struct *uc, uc_context *context)
 DEFAULT_VISIBILITY
 void uc_init(struct uc_struct *uc)
 {
-    uc->release = m68k_release;
+    uc->release = release_common;
     uc->reg_read = reg_read;
     uc->reg_write = reg_write;
     uc->reg_reset = reg_reset;

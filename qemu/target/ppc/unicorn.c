@@ -102,18 +102,8 @@ static void ppc_release(void *ctx)
     TCGContext *tcg_ctx = (TCGContext *)ctx;
     PowerPCCPU *cpu = (PowerPCCPU *)tcg_ctx->uc->cpu;
     CPUPPCState *env = &cpu->env;
-    CPUTLBDesc *d = cpu->neg.tlb.d;
-    CPUTLBDescFast *f = cpu->neg.tlb.f;
-    CPUTLBDesc *desc;
-    CPUTLBDescFast *fast;
 
     release_common(ctx);
-    for (i = 0; i < NB_MMU_MODES; i++) {
-        desc = &(d[i]);
-        fast = &(f[i]);
-        g_free(desc->iotlb);
-        g_free(fast->table);
-    }
 
     for (i = 0; i < 32; i++) {
         g_free(tcg_ctx->cpu_gpr[i]);

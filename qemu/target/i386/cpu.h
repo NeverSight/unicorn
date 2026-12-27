@@ -12,6 +12,8 @@
  * helper leaves from cputlb.c.
  * Modified by NeverD contributors, 2026-12-26: the flat data segments an
  * engine begins with.
+ * Modified by NeverD contributors, 2026-12-27: what the interpreter finds in
+ * the victim table.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2916,6 +2918,9 @@ void host_vendor_fms(char *vendor, int *family, int *model, int *stepping);
 bool x86_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                       MMUAccessType access_type, int mmu_idx,
                       bool probe, uintptr_t retaddr);
+/* cputlb.c: a page that the interpreter finds in the victim table often */
+CPUTLBEntry *x86_part_peeked(CPUX86State *env, int mmu_idx, target_ulong page,
+                             size_t vidx);
 void x86_cpu_set_a20(X86CPU *cpu, int a20_state);
 
 /* translate-all.c */

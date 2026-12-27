@@ -1452,6 +1452,7 @@ list(APPEND UNICORN_TEST_FILE
     test_lookup_callbacks
     test_page_crossing
     test_two_pages
+    test_tlb_size
     test_code_taken
     test_count_end
     test_hook_ranges

@@ -5,7 +5,8 @@
    Created for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
    Copyright 2022 Aptiv
 */
-/* Modified by NeverD contributors, 2026-12-22: PSW access. */
+/* Modified by NeverD contributors, 2026-12-22: PSW access.
+   Modified by NeverD contributors, 2026-12-27: release_common frees the TLB. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -261,25 +262,6 @@ static int tricore_cpus_init(struct uc_struct *uc, const char *cpu_model)
     return 0;
 }
 
-static void tricore_release(void *ctx)
-{
-    int i;
-    TCGContext *tcg_ctx = (TCGContext *)ctx;
-    TriCoreCPU *cpu = (TriCoreCPU *)tcg_ctx->uc->cpu;
-    CPUTLBDesc *d = cpu->neg.tlb.d;
-    CPUTLBDescFast *f = cpu->neg.tlb.f;
-    CPUTLBDesc *desc;
-    CPUTLBDescFast *fast;
-
-    release_common(ctx);
-    for (i = 0; i < NB_MMU_MODES; i++) {
-        desc = &(d[i]);
-        fast = &(f[i]);
-        g_free(desc->iotlb);
-        g_free(fast->table);
-    }
-}
-
 DEFAULT_VISIBILITY
 void uc_init(struct uc_struct *uc)
 {
@@ -289,7 +271,7 @@ void uc_init(struct uc_struct *uc)
     uc->set_pc = tricore_set_pc;
     uc->get_pc = tricore_get_pc;
     uc->cpus_init = tricore_cpus_init;
-    uc->release = tricore_release;
+    uc->release = release_common;
     uc->cpu_context_size = offsetof(CPUTriCoreState, end_reset_fields);
     uc_common_init(uc);
 }

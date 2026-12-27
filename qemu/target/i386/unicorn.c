@@ -14,7 +14,8 @@
  * behind a stop or a new PC; the exits of a run are published for every
  * target.
  * Modified by NeverD contributors, 2026-12-26: writes of the null selector
- * while the segments an engine begins with are in use. */
+ * while the segments an engine begins with are in use.
+ * Modified by NeverD contributors, 2026-12-27: release_common frees the TLB. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -73,22 +74,11 @@ static uint64_t x86_get_pc(struct uc_struct *uc)
 
 static void x86_release(void *ctx)
 {
-    int i;
     TCGContext *tcg_ctx = (TCGContext *)ctx;
     X86CPU *cpu = (X86CPU *)tcg_ctx->uc->cpu;
-    CPUTLBDesc *d = cpu->neg.tlb.d;
-    CPUTLBDescFast *f = cpu->neg.tlb.f;
-    CPUTLBDesc *desc;
-    CPUTLBDescFast *fast;
     X86CPUClass *xcc = X86_CPU_GET_CLASS(cpu);
 
     release_common(ctx);
-    for (i = 0; i < NB_MMU_MODES; i++) {
-        desc = &(d[i]);
-        fast = &(f[i]);
-        g_free(desc->iotlb);
-        g_free(fast->table);
-    }
 
     free(xcc->model);
 }

@@ -414,9 +414,9 @@ int x86_decode_scalar(const uint8_t *code, unsigned available, bool code64,
     return size ? size : decode_scalar(code, available, code64, insn, false);
 }
 
-/* Peek without promoting a victim. This keeps a code page and a data page
- * resident when they have the same direct-mapped index. Exact comparison
- * intentionally rejects every slow flag, including write protection. */
+/* The interpreter peeks: it promotes no victim, so a code page and a data page
+ * with the same direct-mapped index both stay. Exact comparison intentionally
+ * rejects every slow flag, including write protection. */
 static inline target_ulong scalar_tag(const CPUTLBEntry *entry,
                                       MMUAccessType access)
 {
@@ -424,9 +424,52 @@ static inline target_ulong scalar_tag(const CPUTLBEntry *entry,
            access == MMU_DATA_LOAD ? entry->addr_read : entry->addr_write;
 }
 
+/* The entry of a page that has lost its slot, or NULL. */
+static inline QEMU_ALWAYS_INLINE CPUTLBEntry *
+scalar_find_victim(CPUTLBDesc *desc, target_ulong page, MMUAccessType access)
+{
+    if (desc->vindex == 0) {
+        return NULL; /* None has lost it since the last flush. */
+    }
+    for (unsigned i = 0; i < CPU_VTLB_SIZE; ++i) {
+        if (scalar_tag(&desc->vtable[i], access) == page) {
+            return &desc->vtable[i];
+        }
+    }
+    return NULL;
+}
+
+/* A function of its own, since most pages have their slots. It changes nothing,
+ * so its callers can keep what they have in registers. */
+static QEMU_NOINLINE CPUTLBEntry *scalar_victim_entry(CPUX86State *env,
+                                                      target_ulong page,
+                                                      int mmu,
+                                                      MMUAccessType access)
+{
+    return scalar_find_victim(&env_tlb(env)->d[mmu], page, access);
+}
+
+/* The same for the first look-ups of a run. Where runs are short, they are the
+ * most of its work, and the next run has them again: when they have been here
+ * often, the page gets a slot. */
+static QEMU_NOINLINE CPUTLBEntry *scalar_victim_of_run(CPUX86State *env,
+                                                       target_ulong page,
+                                                       int mmu,
+                                                       MMUAccessType access)
+{
+    CPUTLBDesc *desc = &env_tlb(env)->d[mmu];
+    CPUTLBEntry *entry = scalar_find_victim(desc, page, access);
+
+    if (entry && unlikely(++desc->n_peeks % 512 == 0)) {
+        return x86_part_peeked(env, mmu, page, entry - desc->vtable);
+    }
+    return entry;
+}
+
 static inline CPUTLBEntry *scalar_cached_entry(CPUX86State *env,
-                                                target_ulong addr, int mmu,
-                                                MMUAccessType access)
+                                               target_ulong addr, int mmu,
+                                               MMUAccessType access,
+                                               bool short_run)
 {
     target_ulong page = addr & TARGET_PAGE_MASK;
     CPUTLBEntry *entry = tlb_entry(env, mmu, addr);
@@ -435,21 +478,18 @@ static inline CPUTLBEntry *scalar_cached_entry(CPUX86State *env,
     if (tag == page) {
         return entry;
     }
-    if ((tag & TARGET_PAGE_MASK) != page) {
-        for (unsigned i = 0; i < CPU_VTLB_SIZE; ++i) {
-            entry = &env_tlb(env)->d[mmu].vtable[i];
-            if (scalar_tag(entry, access) == page) {
-                return entry;
-            }
-        }
+    if ((tag & TARGET_PAGE_MASK) == page) {
+        return NULL;
     }
-    return NULL;
+    return short_run ? scalar_victim_of_run(env, page, mmu, access)
+                     : scalar_victim_entry(env, page, mmu, access);
 }
 
-static inline const uint8_t *scalar_cached_code(CPUX86State *env,
-                                                target_ulong addr, int mmu)
+static inline const uint8_t *
+scalar_cached_code(CPUX86State *env, target_ulong addr, int mmu, bool short_run)
 {
-    CPUTLBEntry *entry = scalar_cached_entry(env, addr, mmu, MMU_INST_FETCH);
+    CPUTLBEntry *entry =
+        scalar_cached_entry(env, addr, mmu, MMU_INST_FETCH, short_run);
     return entry ? (void *)((uintptr_t)addr + entry->addend) : NULL;
 }
 
@@ -466,12 +506,12 @@ static target_ulong scalar_address(CPUX86State *env, const X86ScalarInsn *insn,
 /* No fills or exceptions are possible here. A read-modify-write needs
  * both permissions and identical host storage for its two translations. */
 static inline uintptr_t scalar_resident_ram(CPUX86State *env, target_ulong addr,
-                                            unsigned access)
+                                            unsigned access, bool short_run)
 {
     int mmu = cpu_mmu_index(env, false);
     bool read = access & X86_LOOP_READ;
     MMUAccessType type = read ? MMU_DATA_LOAD : MMU_DATA_STORE;
-    CPUTLBEntry *entry = scalar_cached_entry(env, addr, mmu, type);
+    CPUTLBEntry *entry = scalar_cached_entry(env, addr, mmu, type, short_run);
     /* A read-modify-write must have both exact tags on the same entry.
      * Its addend already identifies the common host storage. */
     if (!entry || (read && (access & X86_LOOP_WRITE) &&
@@ -594,7 +634,7 @@ static inline void *scalar_memory_ptr(CPUX86State *env,
     if ((addr & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - width) {
         return NULL;
     }
-    uintptr_t ptr = scalar_resident_ram(env, addr, access);
+    uintptr_t ptr = scalar_resident_ram(env, addr, access, !probe);
     if (ptr || !probe) {
         return (void *)ptr;
     }
@@ -981,7 +1021,7 @@ unsigned x86_dispatch_hint(CPUState *cpu, target_ulong pc)
     if (!x86_can_link_pages(cpu)) {
         return 0;
     }
-    code = scalar_cached_code(env, pc, cpu_mmu_index(env, true));
+    code = scalar_cached_code(env, pc, cpu_mmu_index(env, true), false);
     if (!code) {
         return cached_dispatcher(cpu, pc);
     }
@@ -1503,7 +1543,7 @@ observed_plan(uc_engine *uc, uint64_t pc, uint64_t until, X86ObservedStep *step)
         !scalar_cpu_mode(cpu, env) || pc == until) {
         return false;
     }
-    code = scalar_cached_code(env, pc, cpu_mmu_index(env, true));
+    code = scalar_cached_code(env, pc, cpu_mmu_index(env, true), true);
     if (unlikely(!code && first)) {
         /* No translated block has primed the TLB. Probe only flat RAM,
          * leaving faults, virtual translation and devices to the VM. */
@@ -1708,7 +1748,7 @@ static bool scalar_traced_prefix(CPUState *cpu, CPUX86State *env, bool code64)
         if (unlikely((pc & TARGET_PAGE_MASK) != page)) {
             const int mmu = cpu_mmu_index(env, true);
 
-            code = scalar_cached_code(env, pc, mmu);
+            code = scalar_cached_code(env, pc, mmu, false);
             if (!code) {
                 code = tlb_vaddr_to_host(env, pc, MMU_INST_FETCH, mmu);
                 if (!code) {
@@ -2042,7 +2082,7 @@ static QEMU_NOINLINE bool scalar_short(CPUState *cpu, const uint8_t *code,
         if ((addr & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - width) {
             return false;
         }
-        uintptr_t ptr = scalar_resident_ram(env, addr, block->access);
+        uintptr_t ptr = scalar_resident_ram(env, addr, block->access, true);
         /* Check host ranges so a writable alias cannot modify the bytes
          * of a later instruction in the decoded interval. */
         if (!ptr || ((block->access & X86_LOOP_WRITE) &&
@@ -2109,7 +2149,7 @@ QEMU_ALIGNED(64) bool x86_resident_scalar(uc_engine *uc, uint64_t pc,
         env->eip = pc;
         return true;
     }
-    code = scalar_cached_code(env, pc, cpu_mmu_index(env, true));
+    code = scalar_cached_code(env, pc, cpu_mmu_index(env, true), true);
     if (!code) {
         return false;
     }
@@ -2178,7 +2218,8 @@ static uintptr_t scalar_loop_window(CPUX86State *env, target_ulong addr,
 
     while (bytes < cap && start && host > TARGET_PAGE_SIZE) {
         target_ulong prev = start - TARGET_PAGE_SIZE;
-        if (scalar_resident_ram(env, prev, access) != host - TARGET_PAGE_SIZE) {
+        if (scalar_resident_ram(env, prev, access, false) !=
+            host - TARGET_PAGE_SIZE) {
             break;
         }
         start = prev;
@@ -2186,7 +2227,8 @@ static uintptr_t scalar_loop_window(CPUX86State *env, target_ulong addr,
         bytes += TARGET_PAGE_SIZE;
     }
     while (bytes < cap && start <= last - bytes && host <= UINTPTR_MAX - bytes) {
-        if (scalar_resident_ram(env, start + bytes, access) != host + bytes) {
+        if (scalar_resident_ram(env, start + bytes, access, false) !=
+            host + bytes) {
             break;
         }
         bytes += TARGET_PAGE_SIZE;
@@ -2241,7 +2283,7 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
     if (offset > TARGET_PAGE_SIZE - width) {
         return 0;
     }
-    uintptr_t ptr = scalar_resident_ram(env, addr, access);
+    uintptr_t ptr = scalar_resident_ram(env, addr, access, false);
     if (!ptr && (access & X86_LOOP_WRITE) && !(access & X86_LOOP_STACK)) {
         /* Translated code on the page leaves the rest of it to the loop. */
         unsigned first, end;
@@ -3329,7 +3371,7 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
         !x86_loop_allowed(env, tb)) {
         return false;
     }
-    code = scalar_cached_code(env, tb->pc, cpu_mmu_index(env, true));
+    code = scalar_cached_code(env, tb->pc, cpu_mmu_index(env, true), false);
     if (!code) {
         return false;
     }
@@ -3686,7 +3728,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         !x86_loop_allowed(env, tb)) {
         return false;
     }
-    code = scalar_cached_code(env, tb->pc, cpu_mmu_index(env, true));
+    code = scalar_cached_code(env, tb->pc, cpu_mmu_index(env, true), false);
     if (!code) {
         return false;
     }

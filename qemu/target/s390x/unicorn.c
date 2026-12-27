@@ -38,21 +38,10 @@ static uint64_t s390_get_pc(struct uc_struct *uc)
 static void s390_release(void *ctx)
 {
 
-    int i;
     TCGContext *tcg_ctx = (TCGContext *)ctx;
     S390CPU *cpu = (S390CPU *)tcg_ctx->uc->cpu;
-    CPUTLBDesc *d = cpu->neg.tlb.d;
-    CPUTLBDescFast *f = cpu->neg.tlb.f;
-    CPUTLBDesc *desc;
-    CPUTLBDescFast *fast;
 
     release_common(ctx);
-    for (i = 0; i < NB_MMU_MODES; i++) {
-        desc = &(d[i]);
-        fast = &(f[i]);
-        g_free(desc->iotlb);
-        g_free(fast->table);
-    }
 
     s390_cpu_model_finalize((CPUState *)cpu);
     // TODO: Anymore to free?

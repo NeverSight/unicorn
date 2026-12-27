@@ -3,6 +3,7 @@
  * Modified by NeverD contributors, 2026-12-19: track observed TLB permissions.
  * Modified by NeverD contributors, 2026-12-25: the end of the run, for every
  * target.
+ * Modified by NeverD contributors, 2026-12-27: what the TLB marks and counts.
  *
  * Copyright (c) 2003 Fabrice Bellard
  *
@@ -78,6 +79,10 @@ typedef uint64_t target_ulong;
 
 /* use a fully associative victim tlb of 8 entries */
 #define CPU_VTLB_SIZE 8
+
+/* The slots of a table are marked as used with at most 1 << 12 bits, see
+ * tlb_mark_slot. */
+#define CPU_TLB_MARK_BITS 12
 
 #if HOST_LONG_BITS == 32 && TARGET_LONG_BITS == 32
 #define CPU_TLB_ENTRY_BITS 5
@@ -166,14 +171,30 @@ typedef struct CPUTLBDesc {
     int64_t window_begin_ns;
     /* maximum number of entries observed in the window */
     size_t window_max_entries;
+    /* what is in use, in the table and in the victim table */
     size_t n_used_entries;
-    /* The next index to use in the tlb victim table.  */
+    /* How often a page has taken the slot of another one since the table was
+     * last flushed or resized. */
+    size_t n_evicted;
+    /* How many accesses the victim table has served since then, and how many of
+     * x86's interpreter, which leaves the entry where it is. */
+    size_t n_victim_hits;
+    size_t n_peeks;
+    /* marks for the slots that are in use, or have been since the last flush */
+    uint64_t *used;
+    /* The next index to use in the tlb victim table, which is empty as long as
+     * this is zero: the index behind the last one is CPU_VTLB_SIZE. */
     size_t vindex;
+    /* A byte of the number of each page in the victim table, that of slot N in
+     * bits 8 * N and up: one look at them tells that a page is not there. */
+    uint64_t victims;
     /* The tlb victim table, in two parts.  */
     CPUTLBEntry vtable[CPU_VTLB_SIZE];
     CPUIOTLBEntry viotlb[CPU_VTLB_SIZE];
     /* The iotlb.  */
     CPUIOTLBEntry *iotlb;
+    /* the memory that the table, the iotlb and the marks lie in */
+    void *storage;
 } CPUTLBDesc;
 
 /*
