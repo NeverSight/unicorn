@@ -18,6 +18,7 @@
  *  Modified by NeverD contributors, 2026-12-26: a counted run charges each
  *  attempt at an instruction that faults, and a retry of its own once; a
  *  cache request leaves the function that fills the TLB in place.
+ *  Modified by NeverD contributors, 2026-12-27: MSVC links blocks like others.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2104,11 +2105,7 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
             tb->x86_dispatch_ready = false;
         }
 #endif
-#ifdef _MSC_VER
-        atomic_and((long *)&tb->jmp_dest[n], (uintptr_t)NULL | 1);
-#else
         atomic_and(&tb->jmp_dest[n], (uintptr_t)NULL | 1);
-#endif
         /* No need to clear the list entry; setting the dest ptr is enough */
     }
     dest->jmp_list_head = (uintptr_t)NULL;

@@ -28,6 +28,7 @@
  *  Modified by NeverD contributors, 2026-12-26: a run ends before the next
  *  block is looked up; m68k RTE is no longer finished here; the exit flag
  *  and a stop from another thread; making a block; leaving at a run's end.
+ *  Modified by NeverD contributors, 2026-12-27: MSVC links blocks like others.
  */
 
 #include "qemu/osdep.h"
@@ -231,11 +232,7 @@ static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
         goto out_unlock_next;
     }
     /* Atomically claim the jump destination slot only if it was NULL */
-#ifdef _MSC_VER
-    old = atomic_cmpxchg((long *)&tb->jmp_dest[n], (uintptr_t)NULL, (uintptr_t)tb_next);
-#else
     old = atomic_cmpxchg(&tb->jmp_dest[n], (uintptr_t)NULL, (uintptr_t)tb_next);
-#endif
     if (old) {
         goto out_unlock_next;
     }
