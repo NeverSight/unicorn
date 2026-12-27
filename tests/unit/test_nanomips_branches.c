@@ -65,5 +65,57 @@ static void test_nanomips_same_register(void)
     }
 }
 
+static void on_block(uc_engine *uc, uint64_t address, uint32_t size,
+                     void *user_data)
+{
+    uint32_t *first = user_data;
+
+    (void)uc;
+    if (address == Code) {
+        *first = size;
+    }
+}
+
+/* What is behind a branch that is always taken is no part of its block. */
+static void test_nanomips_always_taken(void)
+{
+    static const struct {
+        const char *name, *code; /* with a displacement of 2 */
+    } rows[] = {
+        {"bgec $a0, $a0", "\x84\x88\x02\x80"},
+        {"bgeuc $a0, $a0", "\x84\x88\x02\xc0"},
+        {"bgeuc $a0, $zero", "\x04\x88\x02\xc0"},
+    };
+    /* addiu $a1, $a1, 1, which is skipped; addiu $a2, $a2, 1 */
+    static const uint8_t behind[] = {0xa9, 0x90, 0xc9, 0x90};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        for (unsigned count = 0; count < 3; count++) {
+            const uint32_t end = Code + 4 + sizeof(behind);
+            const uint32_t stop = count == 1 ? Code + 6 : end;
+            uint32_t a1 = 0, a2 = 0, pc = 0, first = 0;
+            uc_engine *uc;
+            uc_hook hook;
+
+            OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS32, &uc));
+            OK(uc_ctl_set_cpu_model(uc, UC_CPU_MIPS32_I7200));
+            OK(uc_mem_map(uc, Code, 0x1000, UC_PROT_ALL));
+            OK(uc_mem_write(uc, Code, rows[i].code, 4));
+            OK(uc_mem_write(uc, Code + 4, behind, sizeof(behind)));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, on_block, &first, 1, 0));
+            OK(uc_emu_start(uc, Code, end, 0, count));
+            OK(uc_reg_read(uc, UC_MIPS_REG_A1, &a1));
+            OK(uc_reg_read(uc, UC_MIPS_REG_A2, &a2));
+            OK(uc_reg_read(uc, UC_MIPS_REG_PC, &pc));
+            TEST_CHECK(first == 4 && !a1 && a2 == (count != 1) && pc == stop);
+            TEST_MSG("%s, a limit of %u: a block of %u bytes, $a1 = %u, "
+                     "$a2 = %u, at +%x",
+                     rows[i].name, count, first, a1, a2, pc - Code);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_nanomips_same_register", test_nanomips_same_register},
+             {"test_nanomips_always_taken", test_nanomips_always_taken},
              {NULL, NULL}};

@@ -1,5 +1,6 @@
 /* Original AArch64 state write regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
+/* Modified by NeverD contributors, 2026-12-26: breakpoints of the API. */
 /* Modified by NeverD contributors, 2026-12-27: ordered register reads. */
 #include "unicorn_test.h"
 
@@ -167,10 +168,125 @@ static void test_arm64_batch_reads(void)
     OK(uc_close(uc));
 }
 
+/* A breakpoint that the debug registers describe is armed when the API writes
+ * them, as when the guest does. It is taken in front of its instruction, and
+ * not any more when the hook that is told of it has written the register. */
+struct debug_registers {
+    const char *name;
+    uc_arch arch;
+    uc_mode mode;
+    int pc, counter;
+    const char *add;
+};
+
+static const struct debug_registers debug_registers[] = {
+    {"AArch64", UC_ARCH_ARM64, UC_MODE_ARM, UC_ARM64_REG_PC, UC_ARM64_REG_X0,
+     "\0\4\0\x91"},
+    {"AArch32", UC_ARCH_ARM, UC_MODE_ARM, UC_ARM_REG_PC, UC_ARM_REG_R0,
+     "\1\0\x80\xe2"},
+};
+
+/* The register with these CRm and op2 of the debug registers. */
+static void write_debug(uc_engine *uc, const struct debug_registers *row,
+                        int crm, int op2, uint32_t value)
+{
+    if (row->arch == UC_ARCH_ARM64) {
+        const uc_arm64_cp_reg reg = {0, crm, 2, 0, op2, value};
+
+        OK(uc_reg_write(uc, UC_ARM64_REG_CP_REG, &reg));
+    } else {
+        const uc_arm_cp_reg reg = {14, 0, 0, 0, crm, 0, op2, value};
+
+        OK(uc_reg_write(uc, UC_ARM_REG_CP_REG, &reg));
+    }
+}
+
+struct breakpoint_calls {
+    const struct debug_registers *row;
+    unsigned count;
+    uint32_t number;
+    uint64_t pc;
+};
+
+static void on_breakpoint(uc_engine *uc, uint32_t number, void *user_data)
+{
+    struct breakpoint_calls *calls = user_data;
+
+    calls->count++;
+    calls->number = number;
+    calls->pc = 0;
+    OK(uc_reg_read(uc, calls->row->pc, &calls->pc));
+    write_debug(uc, calls->row, 0, 5, 0);
+    if (calls->count > 3) {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+static void test_arm_api_arms_breakpoint(void)
+{
+    enum { Count = 6, At = 3, PrefetchAbort = 3, Stop = 0x1e6 };
+
+    for (size_t i = 0; i < 2; i++) {
+        const struct debug_registers *row = &debug_registers[i];
+        const uint32_t at = (uint32_t)code_start + 4 * At;
+
+        /* It is there, or never enabled, or taken away again. */
+        for (unsigned way = 0; way < 3; way++) {
+            struct breakpoint_calls calls = {row, 0, 0, 0};
+            uint64_t counter = 0, zero = 0, state = 0;
+            uc_engine *uc;
+            uc_hook hook;
+
+            if (!uc_arch_supported(row->arch)) {
+                continue;
+            }
+            OK(uc_open(row->arch, row->mode, &uc));
+            OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+            for (unsigned k = 0; k < Count; k++) {
+                OK(uc_mem_write(uc, code_start + 4 * k, row->add, 4));
+            }
+            OK(uc_reg_write(uc, row->counter, &zero));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_breakpoint, &calls, 1,
+                           0));
+            /* MDSCR.MDE and KDE, and PSTATE.D for AArch64 */
+            write_debug(uc, row, 2, 2, 0xa000);
+            if (row->arch == UC_ARCH_ARM64) {
+                OK(uc_reg_read(uc, UC_ARM64_REG_PSTATE, &state));
+                state &= ~0x200ull;
+                OK(uc_reg_write(uc, UC_ARM64_REG_PSTATE, &state));
+            }
+            write_debug(uc, row, 0, 4, at);
+            write_debug(uc, row, 0, 5, Stop | (way != 1));
+            if (way == 2) {
+                write_debug(uc, row, 0, 5, Stop);
+            }
+            /* Blocks that are there already are made anew as well. */
+            for (unsigned again = 0; again < 2; again++) {
+                const bool armed = way == 0;
+
+                calls.count = 0;
+                OK(uc_reg_write(uc, row->counter, &zero));
+                OK(uc_emu_start(uc, code_start, code_start + 4 * Count, 0, 0));
+                OK(uc_reg_read(uc, row->counter, &counter));
+                TEST_CHECK((uint32_t)counter == Count && calls.count == armed &&
+                           (!armed ||
+                            (calls.pc == at && calls.number == PrefetchAbort)));
+                TEST_MSG("%s, way %u, run %u: %u instructions, %u exceptions, "
+                         "the last is %u at %llx",
+                         row->name, way, again, (unsigned)counter, calls.count,
+                         calls.number, (unsigned long long)calls.pc);
+                write_debug(uc, row, 0, 5, Stop | armed);
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_arm64_pstate_write_sets_el",
               test_arm64_pstate_write_sets_el},
              {"test_arm64_pstate_write_to_el0", test_arm64_pstate_write_to_el0},
              {"test_arm64_cp_reg_computed", test_arm64_cp_reg_computed},
              {"test_arm64_cp_reg_refused", test_arm64_cp_reg_refused},
              {"test_arm64_batch_reads", test_arm64_batch_reads},
+             {"test_arm_api_arms_breakpoint", test_arm_api_arms_breakpoint},
              {NULL, NULL}};

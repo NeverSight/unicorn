@@ -6,6 +6,7 @@
  *  Modified by NeverD contributors, 2026-12-23: the condition codes of the
  *  multiplies that check overflow, from upstream QEMU.
  *  Modified by NeverD contributors, 2026-12-25: uc_lazy_flags_value.
+ *  Modified by NeverD contributors, 2026-12-27: the access-register mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -594,6 +595,10 @@ void HELPER(sacf)(CPUS390XState *env, uint64_t a1)
     case 0x100:
         env->psw.mask &= ~PSW_MASK_ASC;
         env->psw.mask |= PSW_ASC_SECONDARY;
+        break;
+    case 0x200:
+        env->psw.mask &= ~PSW_MASK_ASC;
+        env->psw.mask |= PSW_ASC_ACCREG;
         break;
     case 0x300:
         env->psw.mask &= ~PSW_MASK_ASC;

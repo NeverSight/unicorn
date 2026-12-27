@@ -2,6 +2,8 @@
  * defines common to all virtual CPUs
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ *  Modified by NeverD contributors, 2026-12-27: TARGET_PAGE_MASK keeps the
+ *  upper bits of physical addresses.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -238,7 +240,8 @@ extern TargetPageBits target_page;
 #else
 #define TARGET_PAGE_BITS_MIN TARGET_PAGE_BITS
 #define TARGET_PAGE_SIZE   (1 << TARGET_PAGE_BITS)
-#define TARGET_PAGE_MASK   ((target_ulong)-1 << TARGET_PAGE_BITS)
+/* Signed: a physical address can be wider than a register. */
+#define TARGET_PAGE_MASK   ((target_long)(-TARGET_PAGE_SIZE))
 #endif
 
 #define TARGET_PAGE_ALIGN(addr) ROUND_UP((addr), TARGET_PAGE_SIZE)

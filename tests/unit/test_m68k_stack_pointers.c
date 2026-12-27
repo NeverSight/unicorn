@@ -131,9 +131,148 @@ static void test_m68k_movec_stack_pointers(void)
     }
 }
 
+static void write_long(uc_engine *uc, uint32_t address, uint32_t value)
+{
+    uint8_t bytes[4] = {value >> 24, value >> 16 & 0xff, value >> 8 & 0xff,
+                        value & 0xff};
+
+    OK(uc_mem_write(uc, address, bytes, 4));
+}
+
+static uint32_t read_long(uc_engine *uc, uint32_t address)
+{
+    uint8_t bytes[4];
+
+    OK(uc_mem_read(uc, address, bytes, 4));
+    return (uint32_t)bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3];
+}
+
+/* Instructions that change the stack pointer and name A7 as well */
+static void test_m68k_stack_pointer_as_operand(void)
+{
+    enum {
+        Stack = Code + 0x800,
+        Any = (1 << UC_CPU_M68K_ENDING) - 1,
+        M68040 = 1 << UC_CPU_M68K_M68040,
+        From68020 = (1 << UC_CPU_M68K_M68020) | (1 << UC_CPU_M68K_M68030) |
+                    (1 << UC_CPU_M68K_M68040),
+    };
+    static const struct {
+        const char *name;
+        uint8_t code[6];
+        int length;
+        int models;
+        uint32_t pc, a7;
+        uint32_t at, value; /* what is in memory behind it */
+    } cases[] = {
+        /* the target is A7 in front of the push */
+        {"jsr (a7)", {0x4e, 0x97}, 2, Any, Stack, Stack - 4, Stack - 4,
+         Code + 2},
+        /* A7 as it was is stored, but on the 68040 as it is then */
+        {"link a7,#-8", {0x4e, 0x57, 0xff, 0xf8}, 4, Any & ~M68040, Code + 4,
+         Stack - 12, Stack - 4, Stack},
+        {"link a7,#-8", {0x4e, 0x57, 0xff, 0xf8}, 4, M68040, Code + 4,
+         Stack - 12, Stack - 4, Stack - 4},
+        /* A7 is the long word that it points to */
+        {"unlk a7", {0x4e, 0x5f}, 2, Any, Code + 2, 0x11223344, Stack,
+         0x11223344},
+        /* a byte steps it by a word, and the digits of PACK are one */
+        {"cas.b d0,d1,(a7)+", {0x0a, 0xdf, 0x00, 0x40}, 4, From68020, Code + 4,
+         Stack + 2, Stack, 0x11223344},
+        {"cas.b d0,d1,-(a7)", {0x0a, 0xe7, 0x00, 0x40}, 4, From68020, Code + 4,
+         Stack - 2, Stack, 0x11223344},
+        {"pack -(a7),-(a0),#0", {0x81, 0x4f, 0x00, 0x00}, 4, From68020,
+         Code + 4, Stack - 2, Stack, 0x11223344},
+        {"unpk -(a0),-(a7),#0", {0x8f, 0x88, 0x00, 0x00}, 4, From68020,
+         Code + 4, Stack - 2, Stack - 4, 0x0000060a},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int model = 0; model < UC_CPU_M68K_ENDING; model++) {
+            uint32_t pc, a7, value;
+            uc_engine *uc;
+
+            if (!(cases[i].models & (1 << model))) {
+                continue;
+            }
+            uc = open_model(model);
+            OK(uc_mem_write(uc, Code, cases[i].code, cases[i].length));
+            write_reg(uc, UC_M68K_REG_SR, 0x2700);
+            write_reg(uc, UC_M68K_REG_A7, Stack);
+            write_reg(uc, UC_M68K_REG_A0, Code + 0x900);
+            write_long(uc, Stack, 0x11223344);
+            write_long(uc, Code + 0x8fc, 0x0000006a);
+            OK(uc_emu_start(uc, Code, 0, 0, 1));
+            pc = read_reg(uc, UC_M68K_REG_PC);
+            a7 = read_reg(uc, UC_M68K_REG_A7);
+            value = read_long(uc, cases[i].at);
+            TEST_CHECK(pc == cases[i].pc && a7 == cases[i].a7 &&
+                       value == cases[i].value);
+            TEST_MSG("%s, model %d: PC %x, A7 %x, %x at %x", cases[i].name,
+                     model, pc, a7, value, cases[i].at);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* The bits that a model has in SR, whichever way it is written, and the ones
+ * of them that choose the stack. All of the high 11 were kept, so that a 68000
+ * could change to a stack that it does not have, and a 68060 too. */
+static void test_m68k_status_register_bits(void)
+{
+    static const struct {
+        int model;
+        uint32_t bits;
+        int master; /* a stack of its own for M */
+    } models[] = {
+        {UC_CPU_M68K_M68000, 0xa71f, 0}, {UC_CPU_M68K_M68020, 0xf71f, 1},
+        {UC_CPU_M68K_M68030, 0xf71f, 1}, {UC_CPU_M68K_M68040, 0xf71f, 1},
+        {UC_CPU_M68K_M68060, 0xb71f, 0}, {UC_CPU_M68K_M5206, 0xb71f, 0},
+        {UC_CPU_M68K_M5208, 0xb71f, 0},  {UC_CPU_M68K_CFV4E, 0xb71f, 0},
+        {UC_CPU_M68K_ANY, 0xb71f, 0},
+    };
+    /* move.w d0,sr; move.w sr,d1; move.l a7,d2 */
+    static const uint8_t code[] = {0x46, 0xc0, 0x40, 0xc1, 0x24, 0x0f};
+
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
+        for (uint32_t sr = 0x2000; sr < 0x10000; sr += 0x1000) {
+            uc_engine *uc = open_model(models[i].model);
+            const uint32_t want = (sr | 0xfff) & models[i].bits;
+            uint32_t read, used, a7;
+
+            OK(uc_mem_write(uc, Code, code, sizeof(code)));
+            write_reg(uc, UC_M68K_REG_SR, 0x3000);
+            write_reg(uc, UC_M68K_REG_A7, 0x3333);
+            write_reg(uc, UC_M68K_REG_SR, 0x2000);
+            if (models[i].master) {
+                write_reg(uc, UC_M68K_REG_A7, 0x2222);
+            }
+            /* first by the instruction, then through the interface */
+            write_reg(uc, UC_M68K_REG_D0, sr | 0xfff);
+            if (sr & 0x2000) {
+                a7 = models[i].master && !(sr & 0x1000) ? 0x2222 : 0x3333;
+                OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+                read = read_reg(uc, UC_M68K_REG_D1) & 0xffff;
+                used = read_reg(uc, UC_M68K_REG_D2);
+                TEST_CHECK(read == want && used == a7);
+                TEST_MSG("model %d: %x reads as %x, and A7 is %x",
+                         models[i].model, sr | 0xfff, read, used);
+            }
+            write_reg(uc, UC_M68K_REG_SR, sr | 0xfff);
+            read = read_reg(uc, UC_M68K_REG_SR);
+            TEST_CHECK(read == want);
+            TEST_MSG("model %d: %x is read as %x", models[i].model, sr | 0xfff,
+                     read);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {
     {"test_m68k_first_status_write", test_m68k_first_status_write},
     {"test_m68k_stack_pointer_names", test_m68k_stack_pointer_names},
     {"test_m68k_movec_stack_pointers", test_m68k_movec_stack_pointers},
+    {"test_m68k_stack_pointer_as_operand", test_m68k_stack_pointer_as_operand},
+    {"test_m68k_status_register_bits", test_m68k_status_register_bits},
     {NULL, NULL},
 };

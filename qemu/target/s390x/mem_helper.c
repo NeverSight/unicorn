@@ -12,6 +12,8 @@
  *  Modified by NeverD contributors, 2026-12-26: what overlapping operands
  *  hold after a move does not depend on hooks; COMPARE AND SWAP AND STORE
  *  stores a byte at any address.
+ *  Modified by NeverD contributors, 2026-12-27: the type of a physical
+ *  address.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1580,7 +1582,7 @@ static bool peek_byte(CPUS390XState *env, uint64_t addr, int mmu_idx,
                       uint8_t *byte)
 {
     struct uc_struct *uc = env->uc;
-    target_ulong paddr;
+    hwaddr paddr;
     MemoryRegion *mr;
 
     if (!tlb_vaddr_to_paddr(env, addr, MMU_DATA_LOAD, mmu_idx, &paddr)) {

@@ -18,6 +18,9 @@
  *  Modified by NeverD contributors, 2026-12-26: uc_fetch_again; what a cache
  *  request keeps in front of a look-up. A table starts with two slots on x86.
  *  A write hook is told of the bytes that are stored.
+ *  Modified by NeverD contributors, 2026-12-27: the last page of the address
+ *  space, mapped by the hook of an access; the whole physical address of a
+ *  translation.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1090,14 +1093,13 @@ static void tlb_fill(CPUState *cpu, target_ulong addr, int size,
 #endif
 }
 
-/* The copy is large on some targets, and a guest that cannot refuse needs none.
- * A run that a hook of the request starts takes its faults itself. */
+/* The copy is large on some targets, and a guest that cannot refuse needs
+ * none. */
 static QEMU_NOINLINE void request_keeps_env(CPUArchState *env)
 {
     struct uc_requested_fill *request = env->uc->requested_fill;
 
-    if (request->level == env->uc->nested_level &&
-        uc_guest_can_refuse_code(env)) {
+    if (uc_fill_is_for_request(env) && uc_guest_can_refuse_code(env)) {
         if (!request->env) {
             request->env = g_malloc(UC_REQUEST_ENV_SIZE);
         }
@@ -1669,7 +1671,7 @@ void *probe_access(CPUArchState *env, target_ulong addr, int size,
 }
 
 bool tlb_vaddr_to_paddr(CPUArchState *env, abi_ptr addr,
-                        MMUAccessType access_type, int mmu_idx, target_ulong *paddr)
+                        MMUAccessType access_type, int mmu_idx, hwaddr *paddr)
 {
     struct uc_struct *uc = env->uc;
     CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
@@ -2077,8 +2079,11 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
         }
 
         if (handled) {
-            /* If the TLB entry is for a different page, reload and try again.  */
-            if (!tlb_hit(env->uc, tlb_addr, addr)) {
+            /* The callback has mapped the page, and nothing knows of it yet.
+             * What was read of the entry before is no answer: without its
+             * invalid bit, an empty one is that of the last page. */
+            if (!live_tag_hit(env, mmu_idx, addr, code_read, &index, &entry,
+                              &tlb_addr)) {
                 if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
                                     addr & TARGET_PAGE_MASK)) {
                     if (code_read) {
@@ -2999,8 +3004,10 @@ store_helper_rest(CPUArchState *env, target_ulong addr, uint64_t val,
             access_fails(uc, UC_ERR_WRITE_UNMAPPED, paddr, retaddr);
             return;
         } else {
-            /* If the TLB entry is for a different page, reload and try again.
-             */
+            /* As for a load. */
+            index = tlb_index(env, mmu_idx, addr);
+            entry = tlb_entry(env, mmu_idx, addr);
+            tlb_addr = tlb_addr_write(entry);
             if (!tlb_hit(env->uc, tlb_addr, addr)) {
                 if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
                                     addr & TARGET_PAGE_MASK)) {

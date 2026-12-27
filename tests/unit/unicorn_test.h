@@ -29,8 +29,8 @@
  */
 #define uc_assert_err(expect, err)                                             \
     do {                                                                       \
-        uc_err __err = err;                                                    \
-        if (!TEST_CHECK(__err == expect)) {                                    \
+        uc_err __err = (err);                                                  \
+        if (!TEST_CHECK(__err == (expect))) {                                  \
             TEST_MSG("%s", uc_strerror(__err));                                \
         }                                                                      \
     } while (0)

@@ -306,6 +306,93 @@ static void test_m68k_rte_throwaway_frame(void)
     }
 }
 
+typedef struct Interrupts {
+    uint32_t intno;
+    uint32_t pc;
+    int count;
+} Interrupts;
+
+static void on_interrupt(uc_engine *uc, uint32_t intno, void *user_data)
+{
+    Interrupts *seen = user_data;
+
+    seen->intno = intno;
+    seen->pc = read_reg(uc, UC_M68K_REG_PC);
+    seen->count++;
+    OK(uc_emu_stop(uc));
+}
+
+/* A frame of a format that the model does not have is exception 14 at the
+ * RTE, which has changed nothing. RTE popped 8 bytes and returned, also from
+ * the longer frames 9, 10 and 11 of the 68020. */
+static void test_m68k_rte_formats(void)
+{
+    static const struct {
+        int model;
+        uint8_t popped[16]; /* format 1 has a frame of format 0 behind it */
+    } models[] = {
+        {-1, {0, 0, 0, 0, 8, 9, 10, 11}},
+        {UC_CPU_M68K_M5208, {0, 0, 0, 0, 8, 9, 10, 11}},
+        {UC_CPU_M68K_M68020, {8, 16, 12, 0, 0, 0, 0, 0, 0, 20, 32, 92}},
+        {UC_CPU_M68K_M68030, {8, 16, 12, 0, 0, 0, 0, 0, 0, 20, 32, 92}},
+        {UC_CPU_M68K_M68040, {8, 16, 12, 12, 16, 0, 0, 60}},
+        {UC_CPU_M68K_M68060, {8, 0, 12, 12, 16}},
+    };
+    static const char rte[] = "\x4e\x73", nop[] = "\x4e\x71";
+    static const uint32_t stacks[] = {0x8000, 0x8002};
+    size_t i, at;
+    int format;
+
+    for (i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
+        const bool coldfire = models[i].popped[0] == 0;
+
+        for (at = 0; at < 2; at++) {
+            for (format = 0; format < 16; format++) {
+                const uint8_t top = (uint8_t)(format << 4);
+                const uint8_t cf[] = {top, 0, 0x27, 0x10, 0, 0, 0x12, 0x34};
+                const uint8_t mc[] = {0x27, 0x10, 0, 0, 0x12, 0x34, top, 0,
+                                      0x27, 0x10, 0, 0, 0x12, 0x34, 0,   0};
+                const uint8_t popped = models[i].popped[format];
+                Interrupts seen = {0, 0, 0};
+                uint32_t sr = 0x2710, a7 = stacks[at], pc;
+                uc_engine *uc;
+                uc_hook hook;
+
+                OK(uc_open(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, &uc));
+                if (models[i].model >= 0) {
+                    OK(uc_ctl_set_cpu_model(uc, models[i].model));
+                }
+                OK(uc_mem_map(uc, 0, 0x10000, UC_PROT_ALL));
+                OK(uc_mem_write(uc, code_start, rte, 2));
+                OK(uc_mem_write(uc, return_pc, nop, 2));
+                OK(uc_mem_write(uc, a7, coldfire ? cf : mc,
+                                coldfire ? sizeof(cf) : sizeof(mc)));
+                OK(uc_reg_write(uc, UC_M68K_REG_SR, &sr));
+                OK(uc_reg_write(uc, UC_M68K_REG_A7, &a7));
+                OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, &seen, 1,
+                               0));
+                OK(uc_emu_start(uc, code_start, return_pc + 2, 0, 0));
+                pc = read_reg(uc, UC_M68K_REG_PC);
+                a7 = read_reg(uc, UC_M68K_REG_A7);
+                if (popped) {
+                    TEST_CHECK(seen.count == 0 && pc == return_pc + 2 &&
+                               a7 == stacks[at] + popped);
+                } else {
+                    TEST_CHECK(seen.count == 1 && seen.intno == 14 &&
+                               seen.pc == code_start && pc == code_start &&
+                               a7 == stacks[at] &&
+                               read_reg(uc, UC_M68K_REG_SR) == 0x2710);
+                }
+                TEST_MSG("model %d, format %d: %d interrupts, last %u at 0x%x, "
+                         "then pc 0x%x a7 0x%x",
+                         models[i].model, format, seen.count, seen.intno,
+                         seen.pc, pc, a7);
+                OK(uc_close(uc));
+            }
+        }
+    }
+}
+
 TEST_LIST = {{"test_m68k_rte_coldfire", test_m68k_rte_coldfire},
              {"test_m68k_rte_68000", test_m68k_rte_68000},
              {"test_m68k_rte_68040", test_m68k_rte_68040},
@@ -313,4 +400,5 @@ TEST_LIST = {{"test_m68k_rte_coldfire", test_m68k_rte_coldfire},
              {"test_m68k_rte_mapped_frame", test_m68k_rte_mapped_frame},
              {"test_m68k_rte_frame_callbacks", test_m68k_rte_frame_callbacks},
              {"test_m68k_rte_throwaway_frame", test_m68k_rte_throwaway_frame},
+             {"test_m68k_rte_formats", test_m68k_rte_formats},
              {NULL, NULL}};

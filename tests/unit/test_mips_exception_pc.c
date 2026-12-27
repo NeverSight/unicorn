@@ -63,5 +63,64 @@ static void test_mips_exception_pc(void)
     }
 }
 
+static void on_bad_base(uc_engine *uc, uint32_t intno, void *user_data)
+{
+    const uint32_t good = *(const uint32_t *)user_data;
+
+    hook_count++;
+    OK(uc_reg_write(uc, UC_MIPS_REG_A0, &good));
+}
+
+/* A hook that gives the access another address deals with its exception: the
+ * run goes on, and returns no error. Without a hook the run ends with one. */
+static void test_mips_handled_access(void)
+{
+    /* lw $t0, ($a0) or sw $t0, ($a0); addiu $t1, $zero, 5 */
+    static const uint32_t insns[2][2] = {{0x8c880000, 0x24090005},
+                                         {0xac880000, 0x24090005}};
+    static const struct {
+        uint32_t base;
+        uc_err errors[2];
+    } bases[] = {
+        /* an address that is not aligned; one that needs an entry of the TLB */
+        {0x11002, {UC_ERR_READ_UNALIGNED, UC_ERR_WRITE_UNALIGNED}},
+        {0xc0000000, {UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED}}};
+
+    for (unsigned i = 0; i < 8; i++) {
+        const unsigned store = i & 1, hooked = i >> 1 & 1, b = i >> 2;
+        const uint32_t good = 0x11000, word = 0x12345678, value = 0x9abcdef0;
+        const uc_err want = hooked ? UC_ERR_OK : bases[b].errors[store];
+        uint32_t t0 = 0, t1 = 0, memory = 0;
+        uc_engine *uc;
+        uc_hook hook;
+        uc_err err;
+
+        OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_LITTLE_ENDIAN, &uc));
+        OK(uc_mem_map(uc, code_start, 0x2000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, code_start, insns[store], sizeof(insns[store])));
+        OK(uc_mem_write(uc, good, &word, sizeof(word)));
+        OK(uc_reg_write(uc, UC_MIPS_REG_A0, &bases[b].base));
+        OK(uc_reg_write(uc, UC_MIPS_REG_T0, &value));
+        if (hooked) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_bad_base, (void *)&good,
+                           1, 0));
+        }
+        hook_count = 0;
+        err = uc_emu_start(uc, code_start, code_start + 8, 0, 0);
+        OK(uc_reg_read(uc, UC_MIPS_REG_T0, &t0));
+        OK(uc_reg_read(uc, UC_MIPS_REG_T1, &t1));
+        OK(uc_mem_read(uc, good, &memory, sizeof(memory)));
+        TEST_CHECK(err == want);
+        TEST_MSG("%s %08x, %s: %s", store ? "sw" : "lw", bases[b].base,
+                 hooked ? "hooked" : "not hooked", uc_strerror(err));
+        TEST_CHECK(hook_count == (int)hooked);
+        TEST_CHECK(t0 == (hooked && !store ? word : value));
+        TEST_CHECK(memory == (hooked && store ? value : word));
+        TEST_CHECK(t1 == (hooked ? 5 : 0));
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_mips_exception_pc", test_mips_exception_pc},
+             {"test_mips_handled_access", test_mips_handled_access},
              {NULL, NULL}};

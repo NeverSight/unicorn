@@ -22,6 +22,9 @@
    Copyright 2022 Aptiv 
 */
 
+/* Modified by NeverD contributors, 2026-12-26: denormal results, UPDFL, FTOU,
+   FTOQ31, FTOQ31Z, Q31TOF. */
+
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "qemu/host-utils.h"
@@ -53,6 +56,20 @@ static inline uint8_t f_get_excp_flags(CPUTriCoreState *env)
               | float_flag_output_denormal
               | float_flag_divbyzero
               | float_flag_inexact);
+}
+
+/* Volume 1, 11.2.2 and 11.3.2: a result is rounded to a number that IEEE-754
+ * has, and then a signed zero takes the place of a denormal one. Softfloat's
+ * own replacement comes before the rounding, and a result next to 2^-126 that
+ * is to be rounded up to it was lost. Any result that is tiny before it is
+ * rounded underflows (11.2.4), an exact one, too. */
+static float32 f_replace_denormal(CPUTriCoreState *env, float32 result)
+{
+    if (float32_is_denormal(result)) {
+        float_raise(float_flag_output_denormal, &env->fp_status);
+        result = float32_set_sign(float32_zero, float32_is_neg(result));
+    }
+    return result;
 }
 
 static inline float32 f_maddsub_nan_result(float32 arg1, float32 arg2,
@@ -133,6 +150,7 @@ uint32_t helper_f##op(CPUTriCoreState *env, uint32_t r1, uint32_t r2)          \
     float32 f_result;                                                          \
                                                                                \
     f_result = float32_##op(arg2, arg1, &env->fp_status);                      \
+    f_result = f_replace_denormal(env, f_result);                              \
     flags = f_get_excp_flags(env);                                             \
     if (flags) {                                                               \
         /* If the output is a NaN, but the inputs aren't,                      \
@@ -159,6 +177,7 @@ uint32_t helper_fmul(CPUTriCoreState *env, uint32_t r1, uint32_t r2)
     float32 f_result;
 
     f_result = float32_mul(arg1, arg2, &env->fp_status);
+    f_result = f_replace_denormal(env, f_result);
 
     flags = f_get_excp_flags(env);
     if (flags) {
@@ -266,6 +285,7 @@ uint32_t helper_fdiv(CPUTriCoreState *env, uint32_t r1, uint32_t r2)
     float32 f_result;
 
     f_result = float32_div(arg1, arg2 , &env->fp_status);
+    f_result = f_replace_denormal(env, f_result);
 
     flags = f_get_excp_flags(env);
     if (flags) {
@@ -294,6 +314,7 @@ uint32_t helper_fmadd(CPUTriCoreState *env, uint32_t r1,
     float32 f_result;
 
     f_result = float32_muladd(arg1, arg2, arg3, 0, &env->fp_status);
+    f_result = f_replace_denormal(env, f_result);
 
     flags = f_get_excp_flags(env);
     if (flags) {
@@ -321,6 +342,7 @@ uint32_t helper_fmsub(CPUTriCoreState *env, uint32_t r1,
 
     f_result = float32_muladd(arg1, arg2, arg3, float_muladd_negate_product,
                               &env->fp_status);
+    f_result = f_replace_denormal(env, f_result);
 
     flags = f_get_excp_flags(env);
     if (flags) {
@@ -436,25 +458,10 @@ uint32_t helper_ftoiz(CPUTriCoreState *env, uint32_t arg)
     return result;
 }
 
-uint32_t helper_ftouz(CPUTriCoreState *env, uint32_t arg)
+/* The end of a conversion: sets the flags and gives its result. */
+static uint32_t f_converted(CPUTriCoreState *env, uint32_t result,
+                            uint32_t flags)
 {
-    float32 f_arg = make_float32(arg);
-    uint32_t result;
-    int32_t flags;
-
-    result = float32_to_uint32_round_to_zero(f_arg, &env->fp_status);
-
-    flags = f_get_excp_flags(env);
-    if (flags & float_flag_invalid) {
-        flags &= ~float_flag_inexact;
-        if (float32_is_any_nan(f_arg)) {
-            result = 0;
-        }
-    } else if (float32_lt_quiet(f_arg, 0, &env->fp_status)) {
-        flags = float_flag_invalid;
-        result = 0;
-    }
-
     if (flags) {
         f_update_psw_flags(env, flags);
     } else {
@@ -463,16 +470,73 @@ uint32_t helper_ftouz(CPUTriCoreState *env, uint32_t arg)
     return result;
 }
 
+static uint32_t f_to_unsigned(CPUTriCoreState *env, uint32_t arg, int mode)
+{
+    const float32 f_arg = make_float32(arg);
+    uint32_t result;
+
+    /* A negative number is out of range even if it is rounded to 0. */
+    if (float32_is_any_nan(f_arg) ||
+        float32_lt_quiet(f_arg, float32_zero, &env->fp_status)) {
+        return f_converted(env, 0, float_flag_invalid);
+    }
+    result = float32_to_uint32_scalbn(f_arg, mode, 0, &env->fp_status);
+    return f_converted(env, result, f_get_excp_flags(env));
+}
+
+uint32_t helper_ftou(CPUTriCoreState *env, uint32_t arg)
+{
+    return f_to_unsigned(env, arg, get_float_rounding_mode(&env->fp_status));
+}
+
+uint32_t helper_ftouz(CPUTriCoreState *env, uint32_t arg)
+{
+    return f_to_unsigned(env, arg, float_round_to_zero);
+}
+
+/* exp[8:0] is subtracted from the exponent of the argument. The result has 31
+ * bits behind the binary point; numbers outside [-1, 1) saturate. */
+static uint32_t f_to_q31(CPUTriCoreState *env, uint32_t arg, uint32_t exp,
+                         int mode)
+{
+    const float32 f_arg = make_float32(arg);
+    uint32_t result;
+
+    if (float32_is_any_nan(f_arg)) {
+        return f_converted(env, 0, float_flag_invalid);
+    }
+    result = float32_to_int32_scalbn(f_arg, mode, 31 - sextract32(exp, 0, 9),
+                                     &env->fp_status);
+    return f_converted(env, result, f_get_excp_flags(env));
+}
+
+uint32_t helper_ftoq31(CPUTriCoreState *env, uint32_t arg, uint32_t exp)
+{
+    return f_to_q31(env, arg, exp, get_float_rounding_mode(&env->fp_status));
+}
+
+uint32_t helper_ftoq31z(CPUTriCoreState *env, uint32_t arg, uint32_t exp)
+{
+    return f_to_q31(env, arg, exp, float_round_to_zero);
+}
+
+/* exp[8:0] is added to the exponent of the result. An overflow is inexact, but
+ * this instruction does not set FV. */
+uint32_t helper_q31tof(CPUTriCoreState *env, uint32_t arg, uint32_t exp)
+{
+    float32 f_result = int32_to_float32_scalbn(
+        arg, sextract32(exp, 0, 9) - 31, &env->fp_status);
+
+    f_result = f_replace_denormal(env, f_result);
+    return f_converted(env, f_result,
+                       f_get_excp_flags(env) & ~float_flag_overflow);
+}
+
+/* D[a][15:8] selects which of the flags and of the bits of the rounding mode
+ * take their value from D[a][7:0]; the others stay. */
 void helper_updfl(CPUTriCoreState *env, uint32_t arg)
 {
-    env->FPU_FS =  extract32(arg, 7, 1) & extract32(arg, 15, 1);
-    env->FPU_FI = (extract32(arg, 6, 1) & extract32(arg, 14, 1)) << 31;
-    env->FPU_FV = (extract32(arg, 5, 1) & extract32(arg, 13, 1)) << 31;
-    env->FPU_FZ = (extract32(arg, 4, 1) & extract32(arg, 12, 1)) << 31;
-    env->FPU_FU = (extract32(arg, 3, 1) & extract32(arg, 11, 1)) << 31;
-    /* clear FX and RM */
-    env->PSW &= ~(extract32(arg, 10, 1) << 26);
-    env->PSW |= (extract32(arg, 2, 1) & extract32(arg, 10, 1)) << 26;
+    const uint32_t mask = (arg & 0xff00) << 16;
 
-    fpu_set_state(env);
+    psw_write(env, (psw_read(env) & ~mask) | (arg << 24 & mask));
 }

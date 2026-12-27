@@ -237,7 +237,98 @@ static void test_m68k_pack_unpk(void)
     }
 }
 
+/* The 68000 knows no scale and no full format of an index, and takes no
+ * notice of the bits that select them. */
+static void test_m68k_index_bits_of_68000(void)
+{
+    /* move.b (4,%a0,%d0.w),%d1 with each value of bits 10 to 8 */
+    static const uint8_t bytes[] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+                                    0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc};
+
+    for (uint16_t bits = 0; bits < 8; bits++) {
+        const uint16_t code[] = {0x1230, (uint16_t)(bits << 8 | 4)};
+        uint8_t raw[4] = {code[0] >> 8, code[0] & 0xff, code[1] >> 8,
+                          code[1] & 0xff};
+        uint32_t d0 = 2, d1 = 0, a0 = (uint32_t)data_addr;
+        uint32_t sr = 0;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, &uc));
+        OK(uc_ctl_set_cpu_model(uc, UC_CPU_M68K_M68000));
+        OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, 0x20000, 0x2000, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, code_start, raw, sizeof(raw)));
+        OK(uc_mem_write(uc, data_addr, bytes, sizeof(bytes)));
+        OK(uc_reg_write(uc, UC_M68K_REG_SR, &sr));
+        OK(uc_reg_write(uc, UC_M68K_REG_D0, &d0));
+        OK(uc_reg_write(uc, UC_M68K_REG_A0, &a0));
+        OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
+        OK(uc_reg_read(uc, UC_M68K_REG_D1, &d1));
+        TEST_CHECK(d1 == 0x77);
+        TEST_MSG("bits %d: d1 is %x", bits, d1);
+        OK(uc_close(uc));
+    }
+}
+
+/* The high byte of the word with a bit number is not looked at. */
+static void test_m68k_bit_number_word(void)
+{
+    static const int models[] = {UC_CPU_M68K_M68000, UC_CPU_M68K_M68020,
+                                 UC_CPU_M68K_M68030, UC_CPU_M68K_M68040,
+                                 UC_CPU_M68K_M68060};
+
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
+        for (uint32_t high = 0; high < 0x10000; high += 0x1100) {
+            const uint16_t bset[] = {0x08c0, (uint16_t)(high | 0x25)};
+            uint32_t d[2] = {0, 0};
+            int intno = run_one(models[i], bset, 2, d, NULL, NULL);
+
+            TEST_CHECK(intno == -1 && d[0] == 0x20);
+            TEST_MSG("model %d, word %04x: interrupt %d, d0 is %x", models[i],
+                     bset[1], intno, d[0]);
+        }
+    }
+}
+
+/* A product of 64 bits into one register: the 68020 and the 68030 leave its
+ * high half there, the 68040 the low one. */
+static void test_m68k_product_into_one_register(void)
+{
+    static const struct {
+        int model;
+        uint32_t signed_product, unsigned_product;
+    } cases[] = {
+        {UC_CPU_M68K_M68020, 0xffffffff, 1},
+        {UC_CPU_M68K_M68030, 0xffffffff, 1},
+        {UC_CPU_M68K_M68040, 0xfffffffe, 0xfffffffe},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int sign = 0; sign < 2; sign++) {
+            /* mulu.l %d0,%d1:%d1 or muls.l */
+            const uint16_t code[] = {0x4c00, (uint16_t)(0x1401 | sign << 11)};
+            const uint32_t want =
+                sign ? cases[i].signed_product : cases[i].unsigned_product;
+            uint32_t d[2] = {2, 0xffffffff}, sr = 0;
+            uc_engine *uc;
+
+            TEST_CHECK(run_one(cases[i].model, code, 2, d, NULL, &uc) == -1);
+            TEST_CHECK(d[1] == want);
+            TEST_MSG("model %d, signed %d: d1 is %x", cases[i].model, sign,
+                     d[1]);
+            /* The flags are those of the 64 bits. */
+            OK(uc_reg_read(uc, UC_M68K_REG_SR, &sr));
+            TEST_CHECK((sr & 0xf) == (sign ? 8 : 0));
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_m68k_operand_classes", test_m68k_operand_classes},
              {"test_m68k_model_instructions", test_m68k_model_instructions},
              {"test_m68k_pack_unpk", test_m68k_pack_unpk},
+             {"test_m68k_index_bits_of_68000", test_m68k_index_bits_of_68000},
+             {"test_m68k_bit_number_word", test_m68k_bit_number_word},
+             {"test_m68k_product_into_one_register",
+              test_m68k_product_into_one_register},
              {NULL, NULL}};

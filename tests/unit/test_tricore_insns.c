@@ -592,6 +592,298 @@ static void test_tricore_syscall(void)
     }
 }
 
+/* A result is rounded to a number that IEEE-754 has, and then a signed zero
+ * takes the place of a denormal one: next to 2^-126 a result can be rounded up
+ * to it. Every tiny result underflows, an exact one, too. */
+static void test_tricore_denormal_results(void)
+{
+    /* mul.f d4, d2, d3; div.f d4, d2, d3; sub.f d4, d2, d3; madd.f and msub.f
+     * d4, d5, d2, d3 */
+    enum {
+        MUL = 0x4041324b,
+        DIV = 0x4051324b,
+        SUB = 0x4231036b,
+        MADD = 0x4561326b,
+        MSUB = 0x4571326b
+    };
+    /* FS, FU and FX */
+    const uint32_t tiny = 1u << 31 | 1u << 27 | 1u << 26;
+    static const struct {
+        const char *name;
+        uint32_t insn, d2, d3;
+        /* to nearest, up, down and to zero */
+        uint32_t want[4];
+        bool normal;
+    } rows[] = {
+        /* half way between the last denormal number and 2^-126 */
+        {"mul.f", MUL, 0x00ffffff, 0x3f000000, {0x00800000, 0x00800000, 0, 0}},
+        {"mul.f, negative",
+         MUL,
+         0x80ffffff,
+         0x3f000000,
+         {0x80800000, 0x80000000, 0x80800000, 0x80000000}},
+        {"div.f", DIV, 0x00ffffff, 0x40000000, {0x00800000, 0x00800000, 0, 0}},
+        {"madd.f",
+         MADD,
+         0x00ffffff,
+         0x3f000000,
+         {0x00800000, 0x00800000, 0, 0}},
+        {"msub.f",
+         MSUB,
+         0x00ffffff,
+         0x3f000000,
+         {0x80800000, 0x80000000, 0x80800000, 0x80000000}},
+        /* a denormal number, exactly */
+        {"mul.f, 2^-127", MUL, 0x00800000, 0x3f000000, {0, 0, 0, 0}},
+        {"sub.f, 2^-149", SUB, 0x00800001, 0x00800000, {0, 0, 0, 0}},
+        {"sub.f, -2^-149",
+         SUB,
+         0x00800000,
+         0x00800001,
+         {0x80000000, 0x80000000, 0x80000000, 0x80000000}},
+        /* 2^-126 is a number of the FPU. */
+        {"mul.f, 2^-126",
+         MUL,
+         0x01000000,
+         0x3f000000,
+         {0x00800000, 0x00800000, 0x00800000, 0x00800000},
+         true}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        for (uint32_t rm = 0; rm < 4; rm++) {
+            const uint32_t psw = PSW0 | rm << 24;
+            const uint32_t want = psw | (rows[i].normal ? 0 : tiny);
+            RegValue regs[] = {{UC_TRICORE_REG_PSW, psw},
+                               {UC_TRICORE_REG_D2, rows[i].d2},
+                               {UC_TRICORE_REG_D3, rows[i].d3}};
+            uc_engine *uc = run(&rows[i].insn, 4, regs, 3, 1);
+            const uint32_t d4 = reg(uc, UC_TRICORE_REG_D4);
+            const uint32_t got = reg(uc, UC_TRICORE_REG_PSW);
+
+            TEST_CHECK(d4 == rows[i].want[rm] && got == want);
+            TEST_MSG("%s, mode %u: %08x, PSW %08x, not %08x, PSW %08x",
+                     rows[i].name, rm, d4, got, rows[i].want[rm], want);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* updfl d2: D2[15:8] selects the flags and the bits of the rounding mode that
+ * D2[7:0] replaces. The others stay as they are, and the next operation rounds
+ * in the new mode. */
+static void test_tricore_updfl(void)
+{
+    /* updfl d2; add.f d4, d5, d6 */
+    static const uint32_t insns[] = {0x20c1024b, 0x4521066b};
+    static const struct {
+        uint32_t flags, d2, want;
+    } rows[] = {{0xfc, 0x0000, 0xfc}, {0xfc, 0x80ff, 0xfc},
+                {0xfc, 0xff00, 0},    {0xfc, 0x5400, 0xa8},
+                {0x00, 0xa8ff, 0xa8}, {0x00, 0x00ff, 0},
+                {0xff, 0x0300, 0xfc}, {0x00, 0x0301, 0x01},
+                {0x01, 0x0302, 0x02}, {0x02, 0x0101, 0x03}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        RegValue regs[] = {{UC_TRICORE_REG_PSW, PSW0 | rows[i].flags << 24},
+                           {UC_TRICORE_REG_D2, rows[i].d2 | 0xabcd0000},
+                           {UC_TRICORE_REG_D5, 0x3f800000},
+                           {UC_TRICORE_REG_D6, 0x30800000}};
+        uc_engine *uc = run(insns, sizeof(insns), regs, 4, 1);
+        const uint32_t psw = reg(uc, UC_TRICORE_REG_PSW);
+        /* 1 + 2^-30 is above 1 if it is rounded up. */
+        const uint32_t sum = 0x3f800000 + ((rows[i].want & 3) == 1);
+        uint32_t d4;
+
+        TEST_CHECK(psw == (PSW0 | rows[i].want << 24));
+        TEST_MSG("flags %02x, d2 %04x: PSW %08x", rows[i].flags, rows[i].d2,
+                 psw);
+        OK(uc_emu_start(uc, PC0 + 4, code + 0xfffe, 0, 1));
+        d4 = reg(uc, UC_TRICORE_REG_D4);
+        TEST_CHECK(d4 == sum);
+        TEST_MSG("flags %02x, d2 %04x: sum %08x", rows[i].flags, rows[i].d2,
+                 d4);
+        OK(uc_close(uc));
+    }
+}
+
+/* The conversions from floating point to unsigned integers and to fractions
+ * with 31 bits, which saturate and set FI outside their range, and from such
+ * fractions. A 9-bit exponent is taken from the second operand. */
+static void test_tricore_conversions(void)
+{
+    /* ftou, ftouz, ftoq31, ftoq31z and q31tof d4, d2(, d3) */
+    enum {
+        FTOU = 0x4121024b,
+        FTOUZ = 0x4171024b,
+        FTOQ31 = 0x4111324b,
+        FTOQ31Z = 0x4181324b,
+        Q31TOF = 0x4151324b
+    };
+    /* the flags of an operation */
+    enum { FI = 0xc0, FU = 0x88, FX = 0x84 };
+    static const struct {
+        const char *name;
+        uint32_t insn, rm, d2, d3, want, flags;
+    } rows[] = {
+        {"ftou 2.5, to nearest", FTOU, 0, 0x40200000, 0, 2, FX},
+        {"ftou 2.5, up", FTOU, 1, 0x40200000, 0, 3, FX},
+        {"ftou 7", FTOU, 0, 0x40e00000, 0, 7, 0},
+        {"ftou -0.25", FTOU, 0, 0xbe800000, 0, 0, FI},
+        {"ftou -0", FTOU, 0, 0x80000000, 0, 0, 0},
+        {"ftou 2^32 - 2^8", FTOU, 0, 0x4f7fffff, 0, 0xffffff00, 0},
+        {"ftou 2^32", FTOU, 0, 0x4f800000, 0, 0xffffffff, FI},
+        {"ftou NaN", FTOU, 0, 0x7fc00000, 0, 0, FI},
+        {"ftouz 2.5, up", FTOUZ, 1, 0x40200000, 0, 2, FX},
+        {"ftouz -0.25", FTOUZ, 0, 0xbe800000, 0, 0, FI},
+        {"ftoq31 0.5", FTOQ31, 0, 0x3f000000, 0, 0x40000000, 0},
+        {"ftoq31 2, 2", FTOQ31, 0, 0x40000000, 2, 0x40000000, 0},
+        {"ftoq31 2^-31, -1", FTOQ31, 0, 0x30000000, 0xfffffbff, 2, 0},
+        {"ftoq31 -1", FTOQ31, 0, 0xbf800000, 0, 0x80000000, 0},
+        {"ftoq31 1", FTOQ31, 0, 0x3f800000, 0, 0x7fffffff, FI},
+        {"ftoq31 -2", FTOQ31, 0, 0xc0000000, 0, 0x80000000, FI},
+        {"ftoq31 NaN", FTOQ31, 0, 0x7fc00000, 0, 0, FI},
+        {"ftoq31 2^-32, up", FTOQ31, 1, 0x2f800000, 0, 1, FX},
+        {"ftoq31z 2^-32, up", FTOQ31Z, 1, 0x2f800000, 0, 0, FX},
+        {"ftoq31z -2^-32, down", FTOQ31Z, 2, 0xaf800000, 0, 0, FX},
+        {"q31tof 0.5", Q31TOF, 0, 0x40000000, 0, 0x3f000000, 0},
+        {"q31tof -1, 3", Q31TOF, 0, 0x80000000, 3, 0xc1000000, 0},
+        {"q31tof 1 - 2^-31", Q31TOF, 0, 0x7fffffff, 0, 0x3f800000, FX},
+        {"q31tof 1 - 2^-31, down", Q31TOF, 2, 0x7fffffff, 0, 0x3f7fffff, FX},
+        {"q31tof 0.5, -126", Q31TOF, 0, 0x40000000, 0x182, 0, FU | FX},
+        {"q31tof 0.5, 255", Q31TOF, 0, 0x40000000, 0xff, 0x7f800000, FX}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const uint32_t psw = PSW0 | rows[i].rm << 24;
+        const uint32_t want = psw | rows[i].flags << 24;
+        RegValue regs[] = {{UC_TRICORE_REG_PSW, psw},
+                           {UC_TRICORE_REG_D2, rows[i].d2},
+                           {UC_TRICORE_REG_D3, rows[i].d3}};
+        uc_engine *uc = run(&rows[i].insn, 4, regs, 3, 1);
+        const uint32_t d4 = reg(uc, UC_TRICORE_REG_D4);
+        const uint32_t got = reg(uc, UC_TRICORE_REG_PSW);
+
+        TEST_CHECK(d4 == rows[i].want && got == want);
+        TEST_MSG("%s: %08x, PSW %08x, not %08x, PSW %08x", rows[i].name, d4,
+                 got, rows[i].want, want);
+        OK(uc_close(uc));
+    }
+}
+
+/* disable d4 gives the old ICR.IE, and nothing else of ICR changes. */
+static void test_tricore_disable_d(void)
+{
+    static const uint32_t disable_d4 = 0x03c0040d;
+
+    for (uint32_t ie = 0; ie < 2; ie++) {
+        RegValue regs[] = {{UC_TRICORE_REG_ICR, ie << 15 | 0x25},
+                           {UC_TRICORE_REG_D4, 0xffffffff}};
+        uc_engine *uc = run(&disable_d4, sizeof(disable_d4), regs, 2, 1);
+
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == ie);
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_ICR) == 0x25);
+        OK(uc_close(uc));
+    }
+}
+
+/* cachei.i [a2]4; cachei.i [a2+]4; cachei.i [+a2]4: there is no cache, but the
+ * two last ones change the address register. */
+static void test_tricore_cachei_i(void)
+{
+    static const uint32_t insns[] = {0x0a842089, 0x02842089, 0x06842089};
+    static const uint32_t moved[] = {0, 4, 8};
+    RegValue a2 = {UC_TRICORE_REG_A2, 0x100};
+    uc_engine *uc = prepare(insns, sizeof(insns), &a2, 1);
+
+    for (int i = 0; i < 3; i++) {
+        OK(uc_emu_start(uc, PC0 + 4 * i, code + 0xfffe, 0, 1));
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_A2) == 0x100 + moved[i]);
+        TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == PC0 + 4 * i + 4);
+    }
+    OK(uc_close(uc));
+}
+
+/* mov d2, 1; wait; mov d3, 2: the run ends behind the wait, and another one
+ * goes on from there. */
+static void test_tricore_wait(void)
+{
+    static const uint8_t insns[] = {0x82, 0x12, 0x0d, 0x00,
+                                    0x80, 0x05, 0x82, 0x23};
+    uc_engine *uc = run(insns, sizeof(insns), NULL, 0, 0);
+
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D2) == 1);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D3) == 0);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == PC0 + 6);
+    OK(uc_emu_start(uc, PC0 + 6, PC0 + 8, 0, 0));
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_D3) == 2);
+    TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == PC0 + 8);
+    OK(uc_close(uc));
+}
+
+/* Four steps of dvstep.u divide the 64 bits of e2 by d6. Shifted by a bit, a
+ * partial remainder of 2^31 or more has 33 bits. */
+static void test_tricore_dvstep_u(void)
+{
+    /* dvstep.u e2, e2, d6, four times */
+    static const uint32_t insns[] = {0x22e0606b, 0x22e0606b, 0x22e0606b,
+                                     0x22e0606b};
+    static const struct {
+        uint64_t dividend;
+        uint32_t divisor;
+    } rows[] = {
+        {0x00000000ffffffff, 10},         {0x00000000ffffffff, 0xc0000000},
+        {0x0000000100000000, 3},          {0x7fffffffffffffff, 0x80000000},
+        {0x9000000080000000, 0xa0000000}, {0xfffffffe12345678, 0xffffffff}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        RegValue regs[] = {
+            {UC_TRICORE_REG_D2, (uint32_t)rows[i].dividend},
+            {UC_TRICORE_REG_D3, (uint32_t)(rows[i].dividend >> 32)},
+            {UC_TRICORE_REG_D6, rows[i].divisor}};
+        uc_engine *uc = run(insns, sizeof(insns), regs, 3, 4);
+        const uint32_t quotient = reg(uc, UC_TRICORE_REG_D2);
+        const uint32_t remainder = reg(uc, UC_TRICORE_REG_D3);
+
+        TEST_CHECK(quotient == rows[i].dividend / rows[i].divisor);
+        TEST_CHECK(remainder == rows[i].dividend % rows[i].divisor);
+        TEST_MSG("%016" PRIx64 " by %08x: %08x, %08x", rows[i].dividend,
+                 rows[i].divisor, quotient, remainder);
+        OK(uc_close(uc));
+    }
+}
+
+/* insert with a field of each kind of operand, also with a field of no bits,
+ * which leaves the first operand. e6 is {width, position}. */
+static void test_tricore_insert(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t insn, d6, d7, result;
+    } rows[] = {{"insert d4, d2, 5, 3, 0", 0x418052b7, 0, 0, 0x12345678},
+                {"insert d4, d2, d3, 3, 0", 0x41803237, 0, 0, 0x12345678},
+                {"insert d4, d2, 5, d6, 0", 0x460052d7, 3, 0, 0x12345678},
+                {"insert d4, d2, d3, d6, 0", 0x46003257, 3, 0, 0x12345678},
+                {"insert d4, d2, 5, e6", 0x46005297, 3, 0, 0x12345678},
+                {"insert d4, d2, d3, e6", 0x46003217, 3, 0, 0x12345678},
+                {"insert d4, d2, d3, 0, 31", 0x401f3237, 0, 0, 0x7fffffff},
+                {"insert d4, d2, d3, 31, 1", 0x4f813237, 0, 0, 0x92345678},
+                {"insert d4, d2, 5, 28, 4", 0x4e0452b7, 0, 0, 0x52345678},
+                {"insert d4, d2, 5, e6", 0x46005297, 28, 4, 0x52345678},
+                {"insert d4, d2, d3, e6", 0x46003217, 4, 8, 0x12345ff8}};
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const RegValue regs[] = {{UC_TRICORE_REG_D2, 0x12345678},
+                                 {UC_TRICORE_REG_D3, 0xffffffff},
+                                 {UC_TRICORE_REG_D6, rows[i].d6},
+                                 {UC_TRICORE_REG_D7, rows[i].d7}};
+        uc_engine *uc = run(&rows[i].insn, 4, regs, 4, 1);
+        const uint32_t result = reg(uc, UC_TRICORE_REG_D4);
+
+        TEST_CHECK(result == rows[i].result);
+        TEST_MSG("%s: %08x, not %08x", rows[i].name, result, rows[i].result);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
              {"test_tricore_mtcr_icr_in_block", test_tricore_mtcr_icr_in_block},
              {"test_tricore_call_pcxi_layout", test_tricore_call_pcxi_layout},
@@ -609,4 +901,12 @@ TEST_LIST = {{"test_tricore_ld_h_short_offset", test_tricore_ld_h_short_offset},
               test_tricore_circular_single_access},
              {"test_tricore_circular_aln_trap", test_tricore_circular_aln_trap},
              {"test_tricore_syscall", test_tricore_syscall},
+             {"test_tricore_denormal_results", test_tricore_denormal_results},
+             {"test_tricore_updfl", test_tricore_updfl},
+             {"test_tricore_conversions", test_tricore_conversions},
+             {"test_tricore_disable_d", test_tricore_disable_d},
+             {"test_tricore_cachei_i", test_tricore_cachei_i},
+             {"test_tricore_wait", test_tricore_wait},
+             {"test_tricore_dvstep_u", test_tricore_dvstep_u},
+             {"test_tricore_insert", test_tricore_insert},
              {NULL, NULL}};

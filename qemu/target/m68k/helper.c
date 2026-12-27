@@ -20,7 +20,8 @@
 /* Modified by NeverD contributors, 2026-12-25: uc_lazy_flags_value, and the
    stack pointer in use under its own name. */
 /* Modified by NeverD contributors, 2026-12-26: a control register that is not
-   modelled is an illegal instruction; m68k_active_stack. */
+   modelled is an illegal instruction; m68k_active_stack; the bits of SR
+   that a model has. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -209,7 +210,9 @@ int m68k_active_stack(CPUM68KState *env, uint32_t sr)
         if (!(sr & SR_S)) {
             return M68K_USP;
         }
-        return sr & SR_M ? M68K_SSP : M68K_ISP;
+        /* The 68060 has the bit, but one stack. */
+        return sr & SR_M && !m68k_feature(env, M68K_FEATURE_M68060) ? M68K_SSP
+                                                                    : M68K_ISP;
     }
     return (sr & SR_S && env->cacr & M68K_CACR_EUSP) ? M68K_SSP : M68K_USP;
 }
@@ -602,9 +605,23 @@ uint32_t cpu_m68k_get_sr(CPUM68KState *env) {
     return env->sr | cpu_m68k_get_ccr(env);
 }
 
+/* The bits that the model has in the high byte of SR. The others are zero. */
+static uint32_t sr_system_bits(CPUM68KState *env)
+{
+    const uint32_t bits = SR_T | SR_S | SR_M | SR_I;
+
+    if (!m68k_feature(env, M68K_FEATURE_M68000)) {
+        return bits & ~SR_T0;
+    }
+    if (!m68k_feature(env, M68K_FEATURE_M68020_ISA)) {
+        return bits & ~(SR_T0 | SR_M);
+    }
+    return m68k_feature(env, M68K_FEATURE_M68060) ? bits & ~SR_T0 : bits;
+}
+
 void cpu_m68k_set_sr(CPUM68KState *env, uint32_t sr)
 {
-    env->sr = sr & 0xffe0;
+    env->sr = sr & sr_system_bits(env);
     cpu_m68k_set_ccr(env, sr);
     m68k_switch_sp(env);
 }

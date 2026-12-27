@@ -548,6 +548,9 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
             if (hook->to_delete) {
                 continue;
             }
+            /* MIPS has named the error of an access, for a run that no hook
+             * deals with the exception of. */
+            uc->invalid_error = UC_ERR_OK;
             JIT_CALLBACK_GUARD(((uc_cb_hookintr_t)hook->callback)(uc, cpu->exception_index, hook->user_data));
             catched = true;
         }

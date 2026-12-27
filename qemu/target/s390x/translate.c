@@ -32,7 +32,8 @@
    one instruction to hooks.
    Modified by NeverD contributors, 2026-12-26: an instruction that crosses
    into the next page begins a block; the condition codes of the I/O
-   instructions; the registers of CDSG have even numbers. */
+   instructions; the registers of CDSG have even numbers.
+   Modified by NeverD contributors, 2026-12-27: the access-register mode. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -579,21 +580,6 @@ static void gen_op_update3_cc_i64(DisasContext *s, enum cc_op op, TCGv_i64 src,
 static void set_cc_nz_u64(DisasContext *s, TCGv_i64 val)
 {
     gen_op_update1_cc_i64(s, CC_OP_NZ, val);
-}
-
-static void gen_set_cc_nz_f32(DisasContext *s, TCGv_i64 val)
-{
-    gen_op_update1_cc_i64(s, CC_OP_NZ_F32, val);
-}
-
-static void gen_set_cc_nz_f64(DisasContext *s, TCGv_i64 val)
-{
-    gen_op_update1_cc_i64(s, CC_OP_NZ_F64, val);
-}
-
-static void gen_set_cc_nz_f128(DisasContext *s, TCGv_i64 vh, TCGv_i64 vl)
-{
-    gen_op_update2_cc_i64(s, CC_OP_NZ_F128, vh, vl);
 }
 
 /* CC value is in env->cc_op */
@@ -7076,6 +7062,12 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
         // qemu_log_mask(LOG_UNIMP, "unimplemented opcode 0x%02x%02x\n",
         //               s->fields.op, s->fields.op2);
         gen_illegal_opcode(s);
+        return DISAS_NORETURN;
+    }
+
+    if ((s->base.tb->flags & (FLAG_MASK_DAT | FLAG_MASK_ASC)) ==
+        (FLAG_MASK_DAT | PSW_ASC_ACCREG >> FLAG_MASK_PSW_SHIFT)) {
+        gen_helper_uc_s390x_access_registers(tcg_ctx, tcg_ctx->cpu_env);
         return DISAS_NORETURN;
     }
 

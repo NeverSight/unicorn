@@ -2,7 +2,8 @@
    instruction length; FPSR with the accrued exceptions; FETOXM1. */
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
    are marked with TCG_CALL_MEMORY. */
-/* Modified by NeverD contributors, 2026-12-26: RTE. */
+/* Modified by NeverD contributors, 2026-12-26: RTE; the length of divisions
+   and of CHK. */
 
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
@@ -10,12 +11,12 @@ DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 DEF_HELPER_1(bitrev, i32, i32)
 DEF_HELPER_1(ff1, i32, i32)
 DEF_HELPER_FLAGS_2(sats, TCG_CALL_NO_RWG_SE, i32, i32, i32)
-DEF_HELPER_3(divuw, void, env, int, i32)
-DEF_HELPER_3(divsw, void, env, int, s32)
-DEF_HELPER_4(divul, void, env, int, int, i32)
-DEF_HELPER_4(divsl, void, env, int, int, s32)
-DEF_HELPER_4(divull, void, env, int, int, i32)
-DEF_HELPER_4(divsll, void, env, int, int, s32)
+DEF_HELPER_4(divuw, void, env, int, i32, int)
+DEF_HELPER_4(divsw, void, env, int, s32, int)
+DEF_HELPER_5(divul, void, env, int, int, i32, int)
+DEF_HELPER_5(divsl, void, env, int, int, s32, int)
+DEF_HELPER_5(divull, void, env, int, int, i32, int)
+DEF_HELPER_5(divsll, void, env, int, int, s32, int)
 DEF_HELPER_2(set_sr, void, env, i32)
 DEF_HELPER_FLAGS_1(rte, TCG_CALL_MEMORY, void, env)
 DEF_HELPER_3(cf_movec_to, void, env, i32, i32)
@@ -133,8 +134,8 @@ DEF_HELPER_FLAGS_4(bfclr_mem, TCG_CALL_MEMORY, i32, env, i32, s32, i32)
 DEF_HELPER_FLAGS_4(bfset_mem, TCG_CALL_MEMORY, i32, env, i32, s32, i32)
 DEF_HELPER_FLAGS_4(bfffo_mem, TCG_CALL_MEMORY, i64, env, i32, s32, i32)
 
-DEF_HELPER_3(chk, void, env, s32, s32)
-DEF_HELPER_5(chk2, void, env, s32, s32, s32, s32)
+DEF_HELPER_4(chk, void, env, s32, s32, int)
+DEF_HELPER_5(chk2, void, env, s32, s32, s32, int)
 DEF_HELPER_4(cmp2, void, env, s32, s32, s32)
 
 DEF_HELPER_3(ptest, void, env, i32, i32)

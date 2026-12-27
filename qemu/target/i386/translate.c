@@ -23,6 +23,8 @@
  * registers and flags behind its last access that can fail or stop the run.
  * Modified by NeverD contributors, 2026-12-26: a block of a counted run is
  * not left in its middle.
+ * Modified by NeverD contributors, 2026-12-27: the bytes that an instruction
+ * is invalid for belong to its block.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2173,6 +2175,8 @@ static void gen_illegal_opcode(DisasContext *s)
         s->cc_op = s->insn_cc_op;
         s->cc_op_dirty = s->insn_cc_op_dirty;
     }
+    /* A byte that the decoder has only looked at may be the reason. */
+    s->base.code_end = tcg_ctx->code_read;
     gen_exception(s, EXCP06_ILLOP, s->pc_start - s->cs_base);
 }
 

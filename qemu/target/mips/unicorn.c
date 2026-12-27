@@ -5,7 +5,8 @@
    DSPControl fields; the MSA vector registers and MSACSR. */
 /* Modified by NeverD contributors, 2026-12-24: a PC set through the API has no
    branch pending.
-   Modified by NeverD contributors, 2026-12-25: unless the CPU is there. */
+   Modified by NeverD contributors, 2026-12-25: unless the CPU is there.
+   Modified by NeverD contributors, 2026-12-27: the query of the mode. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -60,6 +61,23 @@ static void write_pc(CPUMIPSState *env, struct uc_struct *uc, mipsreg_t value)
     if (outer && (mipsreg_t)outer->pc == value) {
         uc_block_state(env, uc->outer.block_state, true);
     }
+}
+
+/* The mode has the instruction set that the CPU is in. nanoMIPS cores have only
+ * that one. */
+static uc_err mips_query(struct uc_struct *uc, uc_query_type type,
+                         size_t *result)
+{
+    const CPUMIPSState *env = uc->cpu->env_ptr;
+
+    if (type != UC_QUERY_MODE) {
+        return UC_ERR_ARG;
+    }
+    *result = uc->mode;
+    if ((env->hflags & MIPS_HFLAG_M16) && !(env->insn_flags & ISA_NANOMIPS32)) {
+        *result |= UC_MODE_MICRO;
+    }
+    return UC_ERR_OK;
 }
 
 static void mips_release(void *ctx)
@@ -448,6 +466,7 @@ void uc_init(struct uc_struct *uc)
     uc->reg_write = reg_write;
     uc->reg_reset = reg_reset;
     uc->release = mips_release;
+    uc->query = mips_query;
     uc->set_pc = mips_set_pc;
     uc->get_pc = mips_get_pc;
     uc->cpus_init = mips_cpus_init;

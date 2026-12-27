@@ -1,4 +1,5 @@
-/* Original live code write regression, NeverD contributors, 2026-12-22.
+/* Original live code write regression, NeverD contributors, 2026-12-22, and of
+ * an invalid instruction that is repaired, 2026-12-27.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
@@ -186,7 +187,87 @@ static void test_live_write_from_memory_hook(void)
     OK(uc_close(uc));
 }
 
+typedef struct {
+    uint64_t at;
+    uint8_t byte;
+    int calls;
+} repair;
+
+static bool on_invalid(uc_engine *uc, void *user_data)
+{
+    repair *r = user_data;
+
+    if (++r->calls > 1) {
+        return false;
+    }
+    OK(uc_mem_write(uc, r->at, &r->byte, 1));
+    return true;
+}
+
+/* An instruction can be invalid for a byte behind those that the decoder has
+ * taken. The one that takes its place there is executed: in the next run, and
+ * in the same one if the hook of invalid instructions has written it. */
+static void test_invalid_instruction_repaired(void)
+{
+    static const struct {
+        const char *name;
+        uint8_t code[8];
+        unsigned size, at; /* of the byte that makes it valid */
+        uint8_t byte;
+    } rows[] = {
+        /* lock add eax, eax; add [edi], eax */
+        {"LOCK, ModRM", {0xf0, 0x01, 0xc0}, 3, 2, 0x07},
+        /* no instruction; lock xadd [edi], eax */
+        {"LOCK, second opcode byte", {0xf0, 0x0f, 0xb8, 0x07}, 4, 2, 0xc1},
+        /* vbroadcastf128 ymm0, xmm1, which there is not; ymm0, [ecx] */
+        {"VEX, ModRM", {0xc4, 0xe2, 0x7d, 0x1a, 0xc1}, 5, 4, 0x01},
+        /* no instruction; vpsignw xmm0, xmm5, [edi + 2] */
+        {"VEX, opcode", {0xc4, 0xe2, 0x51, 0x21, 0x47, 0x02}, 6, 3, 0x09},
+    };
+    const uint32_t cr4 = 0x40600, data = 0x3000, one = 1;
+    const uint64_t xcr0 = 7;
+
+    /* All of it in one page, or the byte in the next one. */
+    for (size_t i = 0; i < 4 * sizeof(rows) / sizeof(rows[0]); i++) {
+        const bool hooked = i & 1, crosses = i & 2;
+        const uint64_t begin = CODE + 0x1000 - (crosses ? rows[i / 4].at : 8);
+        const uint64_t end = begin + rows[i / 4].size;
+        repair r = {begin + rows[i / 4].at, rows[i / 4].byte, 0};
+        uint32_t pc = 0;
+        uc_engine *uc;
+        uc_hook hook;
+        uc_err err;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, CODE, 0x2000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(uc, begin, rows[i / 4].code, rows[i / 4].size));
+        OK(uc_reg_write(uc, UC_X86_REG_CR4, &cr4));
+        OK(uc_reg_write(uc, UC_X86_REG_XCR0, &xcr0));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &data));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &data));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &one));
+        if (hooked) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INSN_INVALID, on_invalid, &r, 1,
+                           0));
+        } else {
+            uc_assert_err(UC_ERR_INSN_INVALID,
+                          uc_emu_start(uc, begin, end, 0, 0));
+            OK(uc_mem_write(uc, r.at, &r.byte, 1));
+        }
+        err = uc_emu_start(uc, begin, end, 0, 0);
+        OK(uc_reg_read(uc, UC_X86_REG_EIP, &pc));
+        TEST_CHECK(err == UC_ERR_OK && pc == end && r.calls == hooked);
+        TEST_MSG("%s%s, repaired %s: %s, PC %+d, %d calls", rows[i / 4].name,
+                 crosses ? " in the next page" : "",
+                 hooked ? "by the hook" : "between two runs", uc_strerror(err),
+                 (int)(pc - begin), r.calls);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
+    {"test_invalid_instruction_repaired", test_invalid_instruction_repaired},
     {"test_live_write_from_interrupt_hook_16",
      test_live_write_from_interrupt_hook_16},
     {"test_live_write_from_interrupt_hook_32",

@@ -21,6 +21,7 @@
    Modified for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
    Copyright 2022 Aptiv 
 */
+/* Modified by NeverD contributors, 2026-12-26: alignment traps. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -138,6 +139,7 @@ static void tricore_cpu_class_init(CPUClass *c)
     cc->get_phys_page_debug = tricore_cpu_get_phys_page_debug;
 
     cc->tlb_fill_cpu = tricore_cpu_tlb_fill;
+    cc->do_unaligned_access = tricore_cpu_do_unaligned_access;
     cc->tcg_initialize = tricore_tcg_init;
 }
 

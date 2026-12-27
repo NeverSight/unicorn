@@ -20,12 +20,14 @@
    Copyright 2022 Aptiv 
 */
 /* Modified by NeverD contributors, 2026-12-22: the FPU rounding mode and
-   PSW reads. */
+   PSW reads.
+   Modified by NeverD contributors, 2026-12-26: the peripheral space. */
 
 #include "qemu/osdep.h"
 
 #include "cpu.h"
 #include "exec/exec-all.h"
+#include "exec/uc_live_state.h"
 #include "fpu/softfloat-helpers.h"
 
 enum {
@@ -41,12 +43,18 @@ static int get_physical_address(CPUTriCoreState *env, hwaddr *physical,
                                 int *prot, target_ulong address,
                                 MMUAccessType access_type, int mmu_idx)
 {
-    int ret = TLBRET_MATCH;
-
     *physical = address & 0xFFFFFFFF;
     *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
 
-    return ret;
+    /* The peripheral space is for data accesses in the modes User-1 and
+     * Supervisor. */
+    if (is_peripheral_space(address)) {
+        *prot = PAGE_READ | PAGE_WRITE;
+        if (access_type == MMU_INST_FETCH || mmu_idx == MMU_USER_IDX) {
+            return TLBRET_BADADDR;
+        }
+    }
+    return TLBRET_MATCH;
 }
 
 hwaddr tricore_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
@@ -64,11 +72,6 @@ hwaddr tricore_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
 }
 #endif
 
-/* TODO: Add exeption support*/
-static void raise_mmu_exception(CPUTriCoreState *env, target_ulong address,
-                                int rw, int tlb_error)
-{
-}
 
 bool tricore_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                           MMUAccessType rw, int mmu_idx,
@@ -78,9 +81,8 @@ bool tricore_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     CPUTriCoreState *env = &cpu->env;
     hwaddr physical;
     int prot;
-    int ret = 0;
+    int ret;
 
-    rw &= 1;
     ret = get_physical_address(env, &physical, &prot,
                                address, rw, mmu_idx);
 
@@ -90,16 +92,31 @@ bool tricore_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
 
     if (ret == TLBRET_MATCH) {
         tlb_set_page(cs, address & TARGET_PAGE_MASK,
-                     physical & TARGET_PAGE_MASK, prot | PAGE_EXEC,
-                     mmu_idx, TARGET_PAGE_SIZE);
+                     physical & TARGET_PAGE_MASK, prot, mmu_idx,
+                     TARGET_PAGE_SIZE);
         return true;
     } else {
         assert(ret < 0);
         if (probe) {
             return false;
         }
-        raise_mmu_exception(env, address, rw, ret);
-        cpu_loop_exit_restore(cs, retaddr);
+        if (rw == MMU_INST_FETCH) {
+            /* A cache request does not enter a handler, which would save a
+             * context in memory. */
+            if (uc_fill_is_for_request(env)) {
+                cpu_loop_exit(cs);
+            }
+            /* With the handlers in the peripheral space too, the fetch of this
+             * one would trap again, without an end. */
+            if (is_peripheral_space(env->BTV)) {
+                env->uc->invalid_error = UC_ERR_FETCH_PROT;
+                env->uc->invalid_addr = address;
+                cs->exception_index = EXCP_HLT;
+                cpu_loop_exit(cs);
+            }
+            tricore_cpu_raise_trap(env, TRAPC_SYSBUS, TIN4_PSE, retaddr);
+        }
+        tricore_cpu_raise_trap(env, TRAPC_PROT, TIN1_MPP, retaddr);
     }
 }
 
@@ -141,7 +158,8 @@ void fpu_set_state(CPUTriCoreState *env)
     set_float_rounding_mode(rounding[extract32(env->PSW, 24, 2)],
                             &env->fp_status);
     set_flush_inputs_to_zero(1, &env->fp_status);
-    set_flush_to_zero(1, &env->fp_status);
+    /* f_replace_denormal looks after denormal results. */
+    set_float_detect_tininess(float_tininess_before_rounding, &env->fp_status);
     set_default_nan_mode(1, &env->fp_status);
 }
 

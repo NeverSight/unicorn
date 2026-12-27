@@ -267,4 +267,13 @@ struct uc_requested_fill {
 #define UC_REQUEST_ENV_SIZE offsetof(CPUArchState, uc)
 #endif
 
+/* Whether a look-up of code is for a request. A run that a hook of the request
+ * starts takes its faults itself. */
+static inline bool uc_fill_is_for_request(CPUArchState *env)
+{
+    struct uc_requested_fill *request = env->uc->requested_fill;
+
+    return unlikely(request) && request->level == env->uc->nested_level;
+}
+
 #endif

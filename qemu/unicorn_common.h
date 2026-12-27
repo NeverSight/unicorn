@@ -2,6 +2,8 @@
 /* Modified by NeverD contributors, 2026-12-24: find_memory_mapping is defined in exec.c. */
 /* Modified by NeverD contributors, 2026-12-25: what a run in a callback gives
  * back. */
+/* Modified by NeverD contributors, 2026-12-27: the address of a fetch; pages
+ * that no store has reached; whole physical addresses. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 #ifndef UNICORN_COMMON_H
 #define UNICORN_COMMON_H
@@ -31,11 +33,28 @@ static inline bool cpu_physical_mem_read(AddressSpace *as, hwaddr addr,
     return cpu_physical_memory_rw(as, addr, (void *)buf, len, 0);
 }
 
+/* The MMU index that the guest makes an access of this kind with, or -1 if it
+ * makes none. */
+static inline int access_mmu_index(struct uc_struct *uc, uint32_t prot)
+{
+    CPUArchState *env = uc->cpu->env_ptr;
+    const bool ifetch = prot == UC_PROT_EXEC;
+
+#ifdef TARGET_S390X
+    if (!ifetch && access_register_mode(env)) {
+        return -1;
+    }
+#endif
+    return cpu_mmu_index(env, ifetch);
+}
+
 static bool cpu_virtual_mem_read(struct uc_struct *uc, vaddr addr, uint32_t prot, uint8_t *buf, int len)
 {
     MMUAccessType access_type;
+    const MemoryRegion *mr;
+    hwaddr paddr;
     void *hostptr;
-    int mmu_idx = cpu_mmu_index(uc->cpu->env_ptr, false);
+    int mmu_idx = access_mmu_index(uc, prot);
 
     /*
      * Only page aligned access is allowed,
@@ -43,6 +62,9 @@ static bool cpu_virtual_mem_read(struct uc_struct *uc, vaddr addr, uint32_t prot
      */
     assert((addr & TARGET_PAGE_MASK) == ((addr + len - 1) & TARGET_PAGE_MASK));
 
+    if (mmu_idx < 0) {
+        return false;
+    }
     switch(prot) {
     case UC_PROT_READ:
         access_type = MMU_DATA_LOAD;
@@ -58,19 +80,30 @@ static bool cpu_virtual_mem_read(struct uc_struct *uc, vaddr addr, uint32_t prot
     }
 
     hostptr = tlb_vaddr_to_host(uc->cpu->env_ptr, addr, access_type, mmu_idx);
-    if (!hostptr) {
+    if (hostptr) {
+        memcpy(buf, hostptr, len);
+        return true;
+    }
+    /* No host address stands for a page that is accessed on a slower way: it
+     * may have code or a watchpoint, or not permit the access. A device is not
+     * asked for its bytes. */
+    if (!tlb_vaddr_to_paddr(uc->cpu->env_ptr, addr, access_type, mmu_idx,
+                            &paddr)) {
         return false;
     }
-    memcpy(buf, hostptr, len);
-    return true;
+    mr = uc->memory_mapping(uc, paddr);
+    return mr && mr->ram && (mr->perms & prot) &&
+           uc->read_mem(&uc->address_space_memory, paddr, buf, len);
 }
 
 static bool cpu_virtual_to_physical(struct uc_struct *uc, vaddr addr, uint32_t prot, uint64_t *paddr)
 {
-    target_ulong res;
     MMUAccessType access_type;
-    int mmu_idx = cpu_mmu_index(uc->cpu->env_ptr, false);
+    int mmu_idx = access_mmu_index(uc, prot);
 
+    if (mmu_idx < 0) {
+        return false;
+    }
     switch(prot) {
     case UC_PROT_READ:
         access_type = MMU_DATA_LOAD;
@@ -85,12 +118,8 @@ static bool cpu_virtual_to_physical(struct uc_struct *uc, vaddr addr, uint32_t p
         return false;
     }
 
-    if (!tlb_vaddr_to_paddr(uc->cpu->env_ptr, addr, access_type, mmu_idx, &res)) {
-        return false;
-    }
-
-    *paddr = res;
-    return true;
+    return tlb_vaddr_to_paddr(uc->cpu->env_ptr, addr, access_type, mmu_idx,
+                              paddr);
 }
 
 void tb_cleanup(struct uc_struct *uc);

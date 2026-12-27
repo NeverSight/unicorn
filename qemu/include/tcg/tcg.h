@@ -6,6 +6,7 @@
  * bounds and blocks a code fetch abandons.
  * Modified by NeverD contributors, 2026-12-25: tcg_code_reset_to, tcg_suspend.
  * Modified by NeverD contributors, 2026-12-26: the value of the store helpers.
+ * Modified by NeverD contributors, 2026-12-27: how far the code is read.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -843,6 +844,10 @@ struct TCGContext {
     
     // Used to store the start of current instrution.
     uint64_t pc_start;
+
+    /* End of the code that the translator has read for the block, which is
+     * behind the code that it has taken where it looks ahead. */
+    uint64_t code_read;
 
     // target/s390x/translate.c
     TCGv_i64 psw_addr;

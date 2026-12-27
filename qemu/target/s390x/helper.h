@@ -3,10 +3,12 @@
  * integers that set the condition code. */
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
  * are marked with TCG_CALL_MEMORY.
- * Modified by NeverD contributors, 2026-12-26: STCRW needs no helper. */
+ * Modified by NeverD contributors, 2026-12-26: STCRW needs no helper.
+ * Modified by NeverD contributors, 2026-12-27: uc_s390x_access_registers. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 DEF_HELPER_1(uc_s390x_exit, void, env)
+DEF_HELPER_1(uc_s390x_access_registers, noreturn, env)
 
 DEF_HELPER_2(exception, noreturn, env, i32)
 DEF_HELPER_2(data_exception, noreturn, env, i32)

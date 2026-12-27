@@ -30,6 +30,29 @@ static inline bool uc_arm_cp_reg_writable(const ARMCPRegInfo *ri)
     return ri->raw_writefn || ri->writefn || ri->fieldoffset;
 }
 
+/* The registers of the breakpoints and the watchpoints. */
+static inline bool uc_arm_cp_reg_debug(const ARMCPRegInfo *ri)
+{
+    return ri->fieldoffset >= offsetof(CPUARMState, cp15.dbgbvr) &&
+           ri->fieldoffset < offsetof(CPUARMState, cp15.mdscr_el1);
+}
+
+/* Stores a value without what else a write of the guest does. A breakpoint or
+ * a watchpoint is armed by that write, or disarmed, and is by this one. */
+static inline void uc_arm_cp_reg_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                       uint64_t value)
+{
+    if (ri->writefn && (!ri->raw_writefn || uc_arm_cp_reg_debug(ri))) {
+        ri->writefn(env, ri, value);
+    } else if (ri->raw_writefn) {
+        ri->raw_writefn(env, ri, value);
+    } else if (cpreg_field_is_64bit(ri)) {
+        CPREG_FIELD64(env, ri) = value;
+    } else {
+        CPREG_FIELD32(env, ri) = value;
+    }
+}
+
 /* The special register a type names, if any: ARM_CP_NZCV and so on. */
 static inline int uc_arm_cp_reg_special(const ARMCPRegInfo *ri)
 {

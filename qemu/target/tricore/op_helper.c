@@ -18,6 +18,9 @@
    layout, the BISR priority and the circular index update. */
 /* Modified by NeverD contributors, 2026-12-25: the state a trap is entered
    with; a context is loaded before a register is written. */
+/* Modified by NeverD contributors, 2026-12-26: the registers change behind the
+   last access of a context operation and of the traps that follow from it, and
+   these accesses say which instruction makes them. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "qemu/host-utils.h"
@@ -37,19 +40,9 @@ static bool layout_161(CPUTriCoreState *env)
     return tricore_feature(env, TRICORE_FEATURE_161);
 }
 
-static uint32_t icr_get_ie(CPUTriCoreState *env)
-{
-    return extract32(env->ICR, layout_161(env) ? 15 : 8, 1);
-}
-
 static void icr_set_ie(CPUTriCoreState *env, uint32_t val)
 {
     env->ICR = deposit32(env->ICR, layout_161(env) ? 15 : 8, 1, val);
-}
-
-static uint32_t icr_get_ccpn(CPUTriCoreState *env)
-{
-    return extract32(env->ICR, 0, 8);
 }
 
 static void icr_set_ccpn(CPUTriCoreState *env, uint32_t val)
@@ -62,19 +55,9 @@ static uint32_t pcxi_get_pcpn(CPUTriCoreState *env)
     return extract32(env->PCXI, layout_161(env) ? 22 : 24, 8);
 }
 
-static void pcxi_set_pcpn(CPUTriCoreState *env, uint32_t val)
-{
-    env->PCXI = deposit32(env->PCXI, layout_161(env) ? 22 : 24, 8, val);
-}
-
 static uint32_t pcxi_get_pie(CPUTriCoreState *env)
 {
     return extract32(env->PCXI, layout_161(env) ? 21 : 23, 1);
-}
-
-static void pcxi_set_pie(CPUTriCoreState *env, uint32_t val)
-{
-    env->PCXI = deposit32(env->PCXI, layout_161(env) ? 21 : 23, 1, val);
 }
 
 static uint32_t pcxi_get_ul(CPUTriCoreState *env)
@@ -82,95 +65,234 @@ static uint32_t pcxi_get_ul(CPUTriCoreState *env)
     return extract32(env->PCXI, layout_161(env) ? 20 : 22, 1);
 }
 
-static void pcxi_set_ul(CPUTriCoreState *env, uint32_t val)
+/* The registers that change when a context is saved and when the handler of a
+ * trap is entered. They change in a copy, which is put in place behind the
+ * last access to memory. An instruction that takes the last free save area
+ * saves a second context for the trap that tells of it, and starts over where
+ * an access is refused. */
+typedef struct ContextRegs {
+    uint32_t pc, pcxi, psw, icr, syscon, fcx;
+    uint32_t a10, a11, d15;
+} ContextRegs;
+
+static ContextRegs context_regs(CPUTriCoreState *env)
 {
-    env->PCXI = deposit32(env->PCXI, layout_161(env) ? 20 : 22, 1, val);
+    ContextRegs r = {
+        .pc = env->PC,
+        .pcxi = env->PCXI,
+        .psw = psw_read(env),
+        .icr = env->ICR,
+        .syscon = env->SYSCON,
+        .fcx = env->FCX,
+        .a10 = env->gpr_a[10],
+        .a11 = env->gpr_a[11],
+        .d15 = env->gpr_d[15],
+    };
+
+    return r;
 }
 
-static void QEMU_NORETURN
-raise_exception_sync_internal(CPUTriCoreState *env, uint32_t class, int tin,
-                              uintptr_t pc, uint32_t fcd_pc)
+static void set_context_regs(CPUTriCoreState *env, const ContextRegs *r)
+{
+    env->PC = r->pc;
+    env->PCXI = r->pcxi;
+    /* The status flags, which are kept apart, and PSW.RM have not changed. */
+    env->PSW = r->psw;
+    env->ICR = r->icr;
+    env->SYSCON = r->syscon;
+    env->FCX = r->fcx;
+    env->gpr_a[10] = r->a10;
+    env->gpr_a[11] = r->a11;
+    env->gpr_d[15] = r->d15;
+}
+
+/* The address of the context save area that a link word, PCXI, FCX or LCX
+ * names: {link[19:16], 6'b0, link[15:0], 6'b0}. Zero stands for none. */
+#define MASK_CSA_LINK 0xfffff
+
+static uint32_t csa_address(uint32_t link)
+{
+    return (link & MASK_FCX_FCXS) << 12 | (link & MASK_FCX_FCXO) << 6;
+}
+
+/* The core saves and restores contexts itself: the I/O privilege level of the
+ * code has no part in it. RETADDR, as for any access of a helper, says which
+ * instruction makes it: hooks see its PC, and it starts over behind an access
+ * that fails. It is 0 where the state is that of the instruction already. */
+static uint32_t load_context_word(CPUTriCoreState *env, uint32_t ea,
+                                  uintptr_t retaddr)
+{
+    return cpu_ldl_mmuidx_ra(env, ea, 0, retaddr);
+}
+
+static void store_context_word(CPUTriCoreState *env, uint32_t ea, uint32_t word,
+                               uintptr_t retaddr)
+{
+    cpu_stl_mmuidx_ra(env, ea, word, 0, retaddr);
+}
+
+static void store_context(CPUTriCoreState *env, uint32_t ea,
+                          const uint32_t words[16], uintptr_t retaddr)
+{
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        store_context_word(env, ea + 4 * i, words[i], retaddr);
+    }
+}
+
+static void store_upper_context(CPUTriCoreState *env, uint32_t ea,
+                                const ContextRegs *r, uintptr_t retaddr)
+{
+    const uint32_t *a = env->gpr_a, *d = env->gpr_d;
+    const uint32_t words[16] = {r->pcxi, r->psw, r->a10, r->a11, d[8], d[9],
+                                d[10],   d[11],  a[12],  a[13],  a[14], a[15],
+                                d[12],   d[13],  d[14],  r->d15};
+
+    store_context(env, ea, words, retaddr);
+}
+
+static void store_lower_context(CPUTriCoreState *env, uint32_t ea,
+                                const ContextRegs *r, uintptr_t retaddr)
+{
+    const uint32_t *a = env->gpr_a, *d = env->gpr_d;
+    const uint32_t words[16] = {r->pcxi, r->a11, a[2], a[3], d[0], d[1],
+                                d[2],    d[3],   a[4], a[5], a[6], a[7],
+                                d[4],    d[5],   d[6], d[7]};
+
+    store_context(env, ea, words, retaddr);
+}
+
+/* Saves a context in the first free save area, of which there must be one, and
+ * links it in front of the previous contexts. Returns whether it was the area
+ * that LCX names. */
+static bool save_context(CPUTriCoreState *env, ContextRegs *r, bool upper,
+                         uintptr_t retaddr)
+{
+    const bool v161 = layout_161(env);
+    const bool last = !((r->fcx ^ env->LCX) & MASK_CSA_LINK);
+    const uint32_t ea = csa_address(r->fcx);
+    const uint32_t next = load_context_word(env, ea, retaddr);
+
+    if (upper) {
+        store_upper_context(env, ea, r, retaddr);
+    } else {
+        store_lower_context(env, ea, r, retaddr);
+    }
+
+    /* PCXI = {ICR.CCPN, ICR.IE, UL, FCX[19:0]} */
+    r->pcxi = deposit32(r->pcxi, 0, 20, r->fcx);
+    r->pcxi = deposit32(r->pcxi, v161 ? 20 : 22, 1, upper);
+    r->pcxi = deposit32(r->pcxi, v161 ? 21 : 23, 1,
+                        extract32(r->icr, v161 ? 15 : 8, 1));
+    r->pcxi = deposit32(r->pcxi, v161 ? 22 : 24, 8, r->icr);
+    r->fcx = deposit32(r->fcx, 0, 20, next);
+    return last;
+}
+
+/* The state in which the handler of a trap begins: volume 1, 6.2.5. */
+static void enter_handler(CPUTriCoreState *env, ContextRegs *r, uint32_t class,
+                          uint32_t tin, uint32_t return_pc, uintptr_t retaddr)
+{
+    const bool v161 = layout_161(env);
+    const bool depletion = class == TRAPC_CTX_MNG && tin == TIN3_FCD;
+    bool last = false;
+
+    if (depletion) {
+        r->syscon |= MASK_SYSCON_FCD_SF;
+    }
+    if (r->fcx & MASK_CSA_LINK) {
+        last = save_context(env, r, true, retaddr);
+    } else {
+        /* There is no room for the context. It is lost, and the handler that
+         * is told so takes the place of the one meant. */
+        class = TRAPC_CTX_MNG;
+        tin = TIN3_FCU;
+    }
+
+    /* D[15] and A[11] are in the upper context: RFE gives them back. */
+    r->d15 = tin;
+    r->a11 = return_pc;
+    if (!(r->psw & MASK_PSW_IS)) {
+        r->a10 = env->ISP;
+    }
+    /* Supervisor mode on the interrupt stack, with protection register set 0
+     * and the global registers write-protected; calls are counted from zero,
+     * up to 64. */
+    r->psw &= ~(MASK_PSW_PRS | MASK_PSW_IO | MASK_PSW_GW | MASK_PSW_CDC);
+    r->psw |= 2 << 10 | MASK_PSW_IS | MASK_PSW_CDE;
+    /* PSW.S = SYSCON.TS, which TriCore 1.6 added */
+    if (v161) {
+        r->psw = deposit32(r->psw, 14, 1, extract32(r->syscon, 4, 1));
+    }
+    r->icr = deposit32(r->icr, v161 ? 15 : 8, 1, 0);
+    r->pc = env->BTV | class << 5;
+
+    /* An FCD trap follows, from the first instruction of the handler. Its own
+     * entry raises no other one: with a list of free areas that leads back to
+     * LCX that would have no end. */
+    if (last && !depletion) {
+        enter_handler(env, r, TRAPC_CTX_MNG, TIN3_FCD, r->pc, retaddr);
+    }
+}
+
+static void QEMU_NORETURN raise_exception_sync_helper(CPUTriCoreState *env,
+                                                      uint32_t class,
+                                                      uint32_t tin,
+                                                      uintptr_t pc)
 {
     CPUState *cs = env_cpu(env);
+    ContextRegs r;
+
     /* in case we come from a helper-call we need to restore the PC */
     cpu_restore_state(cs, pc, true);
+    r = context_regs(env);
+    enter_handler(env, &r, class, tin, r.pc + (class == TRAPC_SYSCALL ? 4 : 0),
+                  0);
+    set_context_regs(env, &r);
+    cpu_loop_exit(cs);
+}
 
-    if (class == TRAPC_CTX_MNG && tin == TIN3_FCU) {
-        /* upper context cannot be saved, if the context list is empty */
-    } else {
-        helper_svucx(env);
-    }
+void tricore_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
+                                     MMUAccessType access_type, int mmu_idx,
+                                     uintptr_t retaddr)
+{
+    raise_exception_sync_helper(cs->env_ptr, TRAPC_INSN_ERR, TIN2_ALN, retaddr);
+}
 
-    /* TIN is loaded into D[15], whose old value is in the upper context: RFE
-     * gives it back. */
-    env->gpr_d[15] = tin;
+void tricore_cpu_raise_trap(CPUTriCoreState *env, uint32_t class, int tin,
+                            uintptr_t retaddr)
+{
+    raise_exception_sync_helper(env, class, tin, retaddr);
+}
 
-    /* The return address in a[11] is updated */
-    if (class == TRAPC_CTX_MNG && tin == TIN3_FCD) {
-        env->SYSCON |= MASK_SYSCON_FCD_SF;
-        /* when we run out of CSAs after saving a context a FCD trap is taken
-           and the return address is the start of the trap handler which used
-           the last CSA */
-        env->gpr_a[11] = fcd_pc;
-    } else if (class == TRAPC_SYSCALL) {
-        env->gpr_a[11] = env->PC + 4;
-    } else {
-        env->gpr_a[11] = env->PC;
-    }
-    /* The stack pointer in A[10] is set to the Interrupt Stack Pointer (ISP)
-       when the processor was not previously using the interrupt stack
-       (in case of PSW.IS = 0). The stack pointer bit is set for using the
-       interrupt stack: PSW.IS = 1. */
-    if ((env->PSW & MASK_PSW_IS) == 0) {
-        env->gpr_a[10] = env->ISP;
-    }
-    env->PSW |= MASK_PSW_IS;
-    /* The I/O mode is set to Supervisor mode, which means all permissions
-       are enabled: PSW.IO = 10 B .*/
-    env->PSW |= (2 << 10);
+void helper_wait(CPUTriCoreState *env)
+{
+    CPUState *cs = env_cpu(env);
 
-    /*The current Protection Register Set is set to 0: PSW.PRS = 00 B .*/
-    env->PSW &= ~MASK_PSW_PRS;
-
-    /* The Call Depth Counter (CDC) is cleared, and the call depth limit is
-       set for 64: PSW.CDC = 0000000 B .*/
-    env->PSW &= ~MASK_PSW_CDC;
-
-    /* Call Depth Counter is enabled, PSW.CDE = 1. */
-    env->PSW |= MASK_PSW_CDE;
-
-    /* Write permission to global registers A[0], A[1], A[8], A[9] is
-       disabled: PSW.GW = 0. */
-    env->PSW &= ~MASK_PSW_GW;
-
-    /*The interrupt system is globally disabled: ICR.IE = 0. The ‘old’
-      ICR.IE and ICR.CCPN are saved */
-
-    /* PCXI.PIE = ICR.IE */
-    pcxi_set_pie(env, icr_get_ie(env));
-    /* PCXI.PCPN = ICR.CCPN */
-    pcxi_set_pcpn(env, icr_get_ccpn(env));
-    icr_set_ie(env, 0);
-    /* PSW.S = SYSCON.TS, which TriCore 1.6 added */
-    if (layout_161(env)) {
-        env->PSW = deposit32(env->PSW, 14, 1, extract32(env->SYSCON, 4, 1));
-    }
-    /* Update PC using the trap vector table */
-    env->PC = env->BTV | (class << 5);
-
+    cs->halted = 1;
+    cs->exception_index = EXCP_HLT;
     cpu_loop_exit(cs);
 }
 
 void helper_raise_exception_sync(CPUTriCoreState *env, uint32_t class,
                                  uint32_t tin)
 {
-    raise_exception_sync_internal(env, class, tin, 0, 0);
+    raise_exception_sync_helper(env, class, tin, 0);
 }
 
-static void raise_exception_sync_helper(CPUTriCoreState *env, uint32_t class,
-                                        uint32_t tin, uintptr_t pc)
+/* The end of an instruction that has saved a context and goes on at NEXT_PC.
+ * LAST: in the area that LCX names, so an FCD trap is taken there. */
+static void finish_context_save(CPUTriCoreState *env, ContextRegs *r, bool last,
+                                uint32_t next_pc, uintptr_t retaddr)
 {
-    raise_exception_sync_internal(env, class, tin, pc, 0);
+    if (unlikely(last)) {
+        enter_handler(env, r, TRAPC_CTX_MNG, TIN3_FCD, next_pc, retaddr);
+    }
+    set_context_regs(env, r);
+    if (unlikely(last)) {
+        cpu_loop_exit(env_cpu(env));
+    }
 }
 
 /* Addressing mode helper */
@@ -2228,7 +2350,8 @@ uint64_t helper_dvstep_u(uint64_t r1, uint32_t r2)
     for (i = 0; i < 8; i++) {
         remainder = (remainder << 1) | extract32(dividend_quotient, 31, 1);
         dividend_quotient <<= 1;
-        temp = (remainder & 0xffffffff) - r2;
+        /* The shifted remainder can have 33 bits. */
+        temp = remainder - r2;
         if (temp >= 0) {
             remainder = temp;
         }
@@ -2415,68 +2538,24 @@ static bool cdc_zero(target_ulong *psw)
     return count == 0;
 }
 
-static void save_context_upper(CPUTriCoreState *env, int ea)
-{
-    cpu_stl_data(env, ea, env->PCXI);
-    cpu_stl_data(env, ea+4, psw_read(env));
-    cpu_stl_data(env, ea+8, env->gpr_a[10]);
-    cpu_stl_data(env, ea+12, env->gpr_a[11]);
-    cpu_stl_data(env, ea+16, env->gpr_d[8]);
-    cpu_stl_data(env, ea+20, env->gpr_d[9]);
-    cpu_stl_data(env, ea+24, env->gpr_d[10]);
-    cpu_stl_data(env, ea+28, env->gpr_d[11]);
-    cpu_stl_data(env, ea+32, env->gpr_a[12]);
-    cpu_stl_data(env, ea+36, env->gpr_a[13]);
-    cpu_stl_data(env, ea+40, env->gpr_a[14]);
-    cpu_stl_data(env, ea+44, env->gpr_a[15]);
-    cpu_stl_data(env, ea+48, env->gpr_d[12]);
-    cpu_stl_data(env, ea+52, env->gpr_d[13]);
-    cpu_stl_data(env, ea+56, env->gpr_d[14]);
-    cpu_stl_data(env, ea+60, env->gpr_d[15]);
-}
-
-static void save_context_lower(CPUTriCoreState *env, int ea)
-{
-    cpu_stl_data(env, ea, env->PCXI);
-    cpu_stl_data(env, ea+4, env->gpr_a[11]);
-    cpu_stl_data(env, ea+8, env->gpr_a[2]);
-    cpu_stl_data(env, ea+12, env->gpr_a[3]);
-    cpu_stl_data(env, ea+16, env->gpr_d[0]);
-    cpu_stl_data(env, ea+20, env->gpr_d[1]);
-    cpu_stl_data(env, ea+24, env->gpr_d[2]);
-    cpu_stl_data(env, ea+28, env->gpr_d[3]);
-    cpu_stl_data(env, ea+32, env->gpr_a[4]);
-    cpu_stl_data(env, ea+36, env->gpr_a[5]);
-    cpu_stl_data(env, ea+40, env->gpr_a[6]);
-    cpu_stl_data(env, ea+44, env->gpr_a[7]);
-    cpu_stl_data(env, ea+48, env->gpr_d[4]);
-    cpu_stl_data(env, ea+52, env->gpr_d[5]);
-    cpu_stl_data(env, ea+56, env->gpr_d[6]);
-    cpu_stl_data(env, ea+60, env->gpr_d[7]);
-}
-
 /* Unicorn: all of a context is loaded before a register is written. The address
  * of LDLCX and LDUCX comes from one that is part of it, as a rule, and the
  * instruction starts over behind an access that fails, or at which a hook
  * stops the run. */
 static void load_context(CPUTriCoreState *env, target_ulong ea,
-                         target_ulong words[16])
+                         target_ulong words[16], uintptr_t retaddr)
 {
     int i;
 
     for (i = 0; i < 16; i++) {
-        words[i] = cpu_ldl_data(env, ea + 4 * i);
+        words[i] = load_context_word(env, ea + 4 * i, retaddr);
     }
 }
 
-static void restore_context_upper(CPUTriCoreState *env, int ea,
-                                  target_ulong *new_PCXI, target_ulong *new_PSW)
+/* The registers of an upper context but for PCXI and PSW, the first words. */
+static void set_upper_context(CPUTriCoreState *env,
+                              const target_ulong words[16])
 {
-    target_ulong words[16];
-
-    load_context(env, ea, words);
-    *new_PCXI = words[0];
-    *new_PSW = words[1];
     env->gpr_a[10] = words[2];
     env->gpr_a[11] = words[3];
     memcpy(&env->gpr_d[8], &words[4], 4 * sizeof(words[0]));
@@ -2484,14 +2563,10 @@ static void restore_context_upper(CPUTriCoreState *env, int ea,
     memcpy(&env->gpr_d[12], &words[12], 4 * sizeof(words[0]));
 }
 
-static void restore_context_lower(CPUTriCoreState *env, int ea,
-                                  target_ulong *ra, target_ulong *pcxi)
+/* The registers of a lower context but for PCXI and A[11], the first words. */
+static void set_lower_context(CPUTriCoreState *env,
+                              const target_ulong words[16])
 {
-    target_ulong words[16];
-
-    load_context(env, ea, words);
-    *pcxi = words[0];
-    *ra = words[1];
     env->gpr_a[2] = words[2];
     env->gpr_a[3] = words[3];
     memcpy(&env->gpr_d[0], &words[4], 4 * sizeof(words[0]));
@@ -2499,67 +2574,57 @@ static void restore_context_lower(CPUTriCoreState *env, int ea,
     memcpy(&env->gpr_d[4], &words[12], 4 * sizeof(words[0]));
 }
 
-void helper_call(CPUTriCoreState *env, uint32_t next_pc)
+/* Loads the context that PCXI names, and links its save area in front of the
+ * free ones. The registers follow behind the last access: free_context and
+ * those of the context. */
+static void load_previous_context(CPUTriCoreState *env, target_ulong words[16],
+                                  uintptr_t retaddr)
 {
-    target_ulong tmp_FCX;
-    target_ulong ea;
-    target_ulong new_FCX;
-    target_ulong psw;
+    const uint32_t ea = csa_address(env->PCXI);
 
-    psw = psw_read(env);
+    load_context(env, ea, words, retaddr);
+    /* M(EA, word) = FCX; */
+    store_context_word(env, ea, env->FCX, retaddr);
+}
+
+static void free_context(CPUTriCoreState *env, uint32_t new_PCXI)
+{
+    /* FCX[19: 0] = PCXI[19: 0]; */
+    env->FCX = deposit32(env->FCX, 0, 20, env->PCXI);
+    /* PCXI = new_PCXI; */
+    env->PCXI = new_PCXI;
+}
+
+void helper_call(CPUTriCoreState *env, uint32_t next_pc, uint32_t target)
+{
+    ContextRegs r = context_regs(env);
+    target_ulong psw = r.psw;
+    bool last;
+
     /* if (FCX == 0) trap(FCU); */
-    if (env->FCX == 0) {
-        /* FCU trap */
+    if (!(r.fcx & MASK_CSA_LINK)) {
         raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
     }
     /* if (PSW.CDE) then if (cdc_increment()) then trap(CDO); */
-    if (psw & MASK_PSW_CDE) {
-        if (cdc_increment(&psw)) {
-            /* CDO trap */
-            raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CDO, GETPC());
-        }
+    if ((psw & MASK_PSW_CDE) && cdc_increment(&psw)) {
+        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CDO, GETPC());
     }
-    /* PSW.CDE = 1;*/
-    psw |= MASK_PSW_CDE;
-    /* tmp_FCX = FCX; */
-    tmp_FCX = env->FCX;
-    /* EA = {FCX.FCXS, 6'b0, FCX.FCXO, 6'b0}; */
-    ea = ((env->FCX & MASK_FCX_FCXS) << 12) +
-         ((env->FCX & MASK_FCX_FCXO) << 6);
-    /* new_FCX = M(EA, word); */
-    new_FCX = cpu_ldl_data(env, ea);
-    /* M(EA, 16 * word) = {PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11],
-                           A[12], A[13], A[14], A[15], D[12], D[13], D[14],
-                           D[15]}; */
-    save_context_upper(env, ea);
-
-    /* PCXI.PCPN = ICR.CCPN; */
-    pcxi_set_pcpn(env, icr_get_ccpn(env));
-    /* PCXI.PIE = ICR.IE; */
-    pcxi_set_pie(env, icr_get_ie(env));
-    /* PCXI.UL = 1; */
-    pcxi_set_ul(env, 1);
-
-    /* PCXI[19: 0] = FCX[19: 0]; */
-    env->PCXI = (env->PCXI & 0xfff00000) + (env->FCX & 0xfffff);
-    /* FCX[19: 0] = new_FCX[19: 0]; */
-    env->FCX = (env->FCX & 0xfff00000) + (new_FCX & 0xfffff);
+    /* PSW.CDE = 1. It is set in the saved PSW as well (volume 1, 12.6), which
+     * keeps the call depth count from before the call: that is the one RET
+     * gives back (volume 1, 4.3). */
+    r.psw |= MASK_PSW_CDE;
+    last = save_context(env, &r, true, GETPC());
+    r.psw = psw | MASK_PSW_CDE;
     /* A[11] = next_pc[31: 0]; */
-    env->gpr_a[11] = next_pc;
-
-    /* if (tmp_FCX == LCX) trap(FCD);*/
-    if (tmp_FCX == env->LCX) {
-        /* FCD trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCD, GETPC());
-    }
-    psw_write(env, psw);
+    r.a11 = next_pc;
+    /* if (tmp_FCX == LCX) trap(FCD); */
+    finish_context_save(env, &r, last, target, GETPC());
 }
 
 void helper_ret(CPUTriCoreState *env)
 {
-    target_ulong ea;
-    target_ulong new_PCXI;
-    target_ulong new_PSW, psw;
+    target_ulong words[16];
+    target_ulong psw;
 
     psw = psw_read(env);
      /* if (PSW.CDE) then if (cdc_decrement()) then trap(CDU);*/
@@ -2578,84 +2643,48 @@ void helper_ret(CPUTriCoreState *env)
     }
     /* if (PCXI.UL == 0) then trap(CTYP); */
     if (pcxi_get_ul(env) == 0) {
-        /* CTYP trap */
-        cdc_increment(&psw); /* restore to the start of helper */
-        psw_write(env, psw);
+        /* CTYP trap, with the call depth count from the start of helper */
         raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
     }
-    /* PC = {A11 [31: 1], 1’b0}; */
-    env->PC = env->gpr_a[11] & 0xfffffffe;
-
-    /* EA = {PCXI.PCXS, 6'b0, PCXI.PCXO, 6'b0}; */
-    ea = ((env->PCXI & MASK_PCXI_PCXS) << 12) +
-         ((env->PCXI & MASK_PCXI_PCXO) << 6);
     /* {new_PCXI, new_PSW, A[10], A[11], D[8], D[9], D[10], D[11], A[12],
         A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16 * word); */
-    restore_context_upper(env, ea, &new_PCXI, &new_PSW);
-    /* M(EA, word) = FCX; */
-    cpu_stl_data(env, ea, env->FCX);
-    /* FCX[19: 0] = PCXI[19: 0]; */
-    env->FCX = (env->FCX & 0xfff00000) + (env->PCXI & 0x000fffff);
-    /* PCXI = new_PCXI; */
-    env->PCXI = new_PCXI;
+    load_previous_context(env, words, GETPC());
+    /* PC = {A11 [31: 1], 1’b0}; */
+    env->PC = env->gpr_a[11] & 0xfffffffe;
+    free_context(env, words[0]);
+    set_upper_context(env, words);
 
-    if (tricore_feature(env, TRICORE_FEATURE_13)) {
-        /* PSW = new_PSW */
-        psw_write(env, new_PSW);
-    } else {
+    if (tricore_feature(env, TRICORE_FEATURE_131)) {
         /* PSW = {new_PSW[31:26], PSW[25:24], new_PSW[23:0]}; */
-        psw_write(env, (new_PSW & ~(0x3000000)) + (psw & (0x3000000)));
+        psw_write(env, deposit32(words[1], 24, 2, extract32(psw, 24, 2)));
+    } else { /* TriCore 1.3 */
+        /* PSW = new_PSW */
+        psw_write(env, words[1]);
     }
 }
 
-void helper_bisr(CPUTriCoreState *env, uint32_t const9)
+void helper_bisr(CPUTriCoreState *env, uint32_t const9, uint32_t next_pc)
 {
-    target_ulong tmp_FCX;
-    target_ulong ea;
-    target_ulong new_FCX;
+    ContextRegs r = context_regs(env);
+    bool last;
 
-    if (env->FCX == 0) {
+    if (!(r.fcx & MASK_CSA_LINK)) {
         /* FCU trap */
-       raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
+        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
     }
-
-    tmp_FCX = env->FCX;
-    ea = ((env->FCX & 0xf0000) << 12) + ((env->FCX & 0xffff) << 6);
-
-    /* new_FCX = M(EA, word); */
-    new_FCX = cpu_ldl_data(env, ea);
-    /* M(EA, 16 * word) = {PCXI, A[11], A[2], A[3], D[0], D[1], D[2], D[3], A[4]
-                           , A[5], A[6], A[7], D[4], D[5], D[6], D[7]}; */
-    save_context_lower(env, ea);
-
-
-    /* PCXI.PCPN = ICR.CCPN */
-    pcxi_set_pcpn(env, icr_get_ccpn(env));
-    /* PCXI.PIE  = ICR.IE */
-    pcxi_set_pie(env, icr_get_ie(env));
-    /* PCXI.UL = 0 */
-    pcxi_set_ul(env, 0);
-    /* PCXI[19: 0] = FCX[19: 0] */
-    env->PCXI = (env->PCXI & 0xfff00000) + (env->FCX & 0xfffff);
-    /* FXC[19: 0] = new_FCX[19: 0] */
-    env->FCX = (env->FCX & 0xfff00000) + (new_FCX & 0xfffff);
+    last = save_context(env, &r, false, GETPC());
     /* ICR.IE = 1 */
-    icr_set_ie(env, 1);
-
+    r.icr = deposit32(r.icr, layout_161(env) ? 15 : 8, 1, 1);
     /* ICR.CCPN = const9[7: 0]; OR left bits of the old priority set */
-    icr_set_ccpn(env, const9 & 0xff);
-
-    if (tmp_FCX == env->LCX) {
-        /* FCD trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCD, GETPC());
-    }
+    r.icr = deposit32(r.icr, 0, 8, const9);
+    /* if (tmp_FCX == LCX) trap(FCD); */
+    finish_context_save(env, &r, last, next_pc, GETPC());
 }
 
 void helper_rfe(CPUTriCoreState *env)
 {
-    target_ulong ea;
-    target_ulong new_PCXI;
-    target_ulong new_PSW;
+    target_ulong words[16];
+
     /* if (PCXI[19: 0] == 0) then trap(CSU); */
     if ((env->PCXI & 0xfffff) == 0) {
         /* raise csu trap */
@@ -2671,155 +2700,112 @@ void helper_rfe(CPUTriCoreState *env)
         /* raise NEST trap */
         raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_NEST, GETPC());
     }
+    /*{new_PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11], A[12],
+      A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16 * word); */
+    load_previous_context(env, words, GETPC());
     env->PC = env->gpr_a[11] & ~0x1;
     /* ICR.IE = PCXI.PIE; */
     icr_set_ie(env, pcxi_get_pie(env));
     /* ICR.CCPN = PCXI.PCPN; */
     icr_set_ccpn(env, pcxi_get_pcpn(env));
-    /*EA = {PCXI.PCXS, 6'b0, PCXI.PCXO, 6'b0};*/
-    ea = ((env->PCXI & MASK_PCXI_PCXS) << 12) +
-         ((env->PCXI & MASK_PCXI_PCXO) << 6);
-    /*{new_PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11], A[12],
-      A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16 * word); */
-    restore_context_upper(env, ea, &new_PCXI, &new_PSW);
-    /* M(EA, word) = FCX;*/
-    cpu_stl_data(env, ea, env->FCX);
-    /* FCX[19: 0] = PCXI[19: 0]; */
-    env->FCX = (env->FCX & 0xfff00000) + (env->PCXI & 0x000fffff);
-    /* PCXI = new_PCXI; */
-    env->PCXI = new_PCXI;
+    free_context(env, words[0]);
+    set_upper_context(env, words);
     /* write psw */
-    psw_write(env, new_PSW);
+    psw_write(env, words[1]);
 }
 
 void helper_rfm(CPUTriCoreState *env)
 {
+    target_ulong words[4];
+    int i;
+
+    /* {PCXI, PSW, A[10], A[11]} = M(DCX, 4 * word); */
+    for (i = 0; i < 4; i++) {
+        words[i] = load_context_word(env, env->DCX + 4 * i, GETPC());
+    }
     env->PC = (env->gpr_a[11] & ~0x1);
     /* ICR.IE = PCXI.PIE; */
     icr_set_ie(env, pcxi_get_pie(env));
     /* ICR.CCPN = PCXI.PCPN; */
     icr_set_ccpn(env, pcxi_get_pcpn(env));
-    /* {PCXI, PSW, A[10], A[11]} = M(DCX, 4 * word); */
-    env->PCXI = cpu_ldl_data(env, env->DCX);
-    psw_write(env, cpu_ldl_data(env, env->DCX+4));
-    env->gpr_a[10] = cpu_ldl_data(env, env->DCX+8);
-    env->gpr_a[11] = cpu_ldl_data(env, env->DCX+12);
+    env->PCXI = words[0];
+    psw_write(env, words[1]);
+    env->gpr_a[10] = words[2];
+    env->gpr_a[11] = words[3];
 
     if (tricore_feature(env, TRICORE_FEATURE_131)) {
         env->DBGTCR = 0;
     }
 }
 
+/* Volume 1, 2.2.1: a context lies on a 16-word boundary. This one is at an
+ * address of the program, which does not reach the peripheral space in User-0
+ * mode. */
+static void check_context_address(CPUTriCoreState *env, uint32_t ea,
+                                  uintptr_t pc)
+{
+    if (ea & 63) {
+        raise_exception_sync_helper(env, TRAPC_INSN_ERR, TIN2_ALN, pc);
+    }
+    if (is_peripheral_space(ea) && cpu_mmu_index(env, false) == MMU_USER_IDX) {
+        raise_exception_sync_helper(env, TRAPC_PROT, TIN1_MPP, pc);
+    }
+}
+
 void helper_ldlcx(CPUTriCoreState *env, uint32_t ea)
 {
-    uint32_t dummy;
+    target_ulong words[16];
+
+    check_context_address(env, ea, GETPC());
     /* insn doesn't load PCXI and RA */
-    restore_context_lower(env, ea, &dummy, &dummy);
+    load_context(env, ea, words, GETPC());
+    set_lower_context(env, words);
 }
 
 void helper_lducx(CPUTriCoreState *env, uint32_t ea)
 {
-    uint32_t dummy;
+    target_ulong words[16];
+
+    check_context_address(env, ea, GETPC());
     /* insn doesn't load PCXI and PSW */
-    restore_context_upper(env, ea, &dummy, &dummy);
+    load_context(env, ea, words, GETPC());
+    set_upper_context(env, words);
 }
 
 void helper_stlcx(CPUTriCoreState *env, uint32_t ea)
 {
-    save_context_lower(env, ea);
+    const ContextRegs r = context_regs(env);
+
+    check_context_address(env, ea, GETPC());
+    store_lower_context(env, ea, &r, GETPC());
 }
 
 void helper_stucx(CPUTriCoreState *env, uint32_t ea)
 {
-    save_context_upper(env, ea);
+    const ContextRegs r = context_regs(env);
+
+    check_context_address(env, ea, GETPC());
+    store_upper_context(env, ea, &r, GETPC());
 }
 
-void helper_svlcx(CPUTriCoreState *env)
+void helper_svlcx(CPUTriCoreState *env, uint32_t next_pc)
 {
-    target_ulong tmp_FCX;
-    target_ulong ea;
-    target_ulong new_FCX;
+    ContextRegs r = context_regs(env);
+    bool last;
 
-    if (env->FCX == 0) {
+    if (!(r.fcx & MASK_CSA_LINK)) {
         /* FCU trap */
         raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
     }
-    /* tmp_FCX = FCX; */
-    tmp_FCX = env->FCX;
-    /* EA = {FCX.FCXS, 6'b0, FCX.FCXO, 6'b0}; */
-    ea = ((env->FCX & MASK_FCX_FCXS) << 12) +
-         ((env->FCX & MASK_FCX_FCXO) << 6);
-    /* new_FCX = M(EA, word); */
-    new_FCX = cpu_ldl_data(env, ea);
-    /* M(EA, 16 * word) = {PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11],
-                           A[12], A[13], A[14], A[15], D[12], D[13], D[14],
-                           D[15]}; */
-    save_context_lower(env, ea);
-
-    /* PCXI.PCPN = ICR.CCPN; */
-    pcxi_set_pcpn(env, icr_get_ccpn(env));
-    /* PCXI.PIE = ICR.IE; */
-    pcxi_set_pie(env, icr_get_ie(env));
-    /* PCXI.UL = 0; */
-    pcxi_set_ul(env, 0);
-
-    /* PCXI[19: 0] = FCX[19: 0]; */
-    env->PCXI = (env->PCXI & 0xfff00000) + (env->FCX & 0xfffff);
-    /* FCX[19: 0] = new_FCX[19: 0]; */
-    env->FCX = (env->FCX & 0xfff00000) + (new_FCX & 0xfffff);
-
+    last = save_context(env, &r, false, GETPC());
     /* if (tmp_FCX == LCX) trap(FCD);*/
-    if (tmp_FCX == env->LCX) {
-        /* FCD trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCD, GETPC());
-    }
-}
-
-void helper_svucx(CPUTriCoreState *env)
-{
-    target_ulong tmp_FCX;
-    target_ulong ea;
-    target_ulong new_FCX;
-
-    if (env->FCX == 0) {
-        /* FCU trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
-    }
-    /* tmp_FCX = FCX; */
-    tmp_FCX = env->FCX;
-    /* EA = {FCX.FCXS, 6'b0, FCX.FCXO, 6'b0}; */
-    ea = ((env->FCX & MASK_FCX_FCXS) << 12) +
-         ((env->FCX & MASK_FCX_FCXO) << 6);
-    /* new_FCX = M(EA, word); */
-    new_FCX = cpu_ldl_data(env, ea);
-    /* M(EA, 16 * word) = {PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11],
-                           A[12], A[13], A[14], A[15], D[12], D[13], D[14],
-                           D[15]}; */
-    save_context_upper(env, ea);
-
-    /* PCXI.PCPN = ICR.CCPN; */
-    pcxi_set_pcpn(env, icr_get_ccpn(env));
-    /* PCXI.PIE = ICR.IE; */
-    pcxi_set_pie(env, icr_get_ie(env));
-    /* PCXI.UL = 1; */
-    pcxi_set_ul(env, 1);
-
-    /* PCXI[19: 0] = FCX[19: 0]; */
-    env->PCXI = (env->PCXI & 0xfff00000) + (env->FCX & 0xfffff);
-    /* FCX[19: 0] = new_FCX[19: 0]; */
-    env->FCX = (env->FCX & 0xfff00000) + (new_FCX & 0xfffff);
-
-    /* if (tmp_FCX == LCX) trap(FCD);*/
-    if (tmp_FCX == env->LCX) {
-        /* FCD trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCD, GETPC());
-    }
+    finish_context_save(env, &r, last, next_pc, GETPC());
 }
 
 void helper_rslcx(CPUTriCoreState *env)
 {
-    target_ulong ea;
-    target_ulong new_PCXI;
+    target_ulong words[16];
+
     /*   if (PCXI[19: 0] == 0) then trap(CSU); */
     if ((env->PCXI & 0xfffff) == 0) {
         /* CSU trap */
@@ -2830,20 +2816,12 @@ void helper_rslcx(CPUTriCoreState *env)
         /* CTYP trap */
         raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
     }
-    /* EA = {PCXI.PCXS, 6'b0, PCXI.PCXO, 6'b0}; */
-    ea = ((env->PCXI & MASK_PCXI_PCXS) << 12) +
-         ((env->PCXI & MASK_PCXI_PCXO) << 6);
-    /* {new_PCXI, A[11], A[10], A[11], D[8], D[9], D[10], D[11], A[12],
-        A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16 * word); */
-    restore_context_lower(env, ea, &env->gpr_a[11], &new_PCXI);
-    /* M(EA, word) = FCX; */
-    cpu_stl_data(env, ea, env->FCX);
-    /* M(EA, word) = FCX; */
-    cpu_stl_data(env, ea, env->FCX);
-    /* FCX[19: 0] = PCXI[19: 0]; */
-    env->FCX = (env->FCX & 0xfff00000) + (env->PCXI & 0x000fffff);
-    /* PCXI = new_PCXI; */
-    env->PCXI = new_PCXI;
+    /* {new_PCXI, A[11], A[2], A[3], D[0], D[1], D[2], D[3], A[4], A[5], A[6],
+        A[7], D[4], D[5], D[6], D[7]} = M(EA, 16 * word); */
+    load_previous_context(env, words, GETPC());
+    free_context(env, words[0]);
+    env->gpr_a[11] = words[1];
+    set_lower_context(env, words);
 }
 
 void helper_psw_write(CPUTriCoreState *env, uint32_t arg)

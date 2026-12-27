@@ -1358,6 +1358,8 @@ if(UNICORN_HAS_M68K)
     list(APPEND UNICORN_TEST_FILE test_m68k_memory_shifts)
     list(APPEND UNICORN_TEST_FILE test_m68k_flag_order)
     list(APPEND UNICORN_TEST_FILE test_m68k_stack_pointers)
+    list(APPEND UNICORN_TEST_FILE test_m68k_traps)
+    list(APPEND UNICORN_TEST_FILE test_m68k_bcd)
 endif()
 if(UNICORN_HAS_MIPS)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_MIPS -DUNICORN_HAS_MIPSEL -DUNICORN_HAS_MIPS64 -DUNICORN_HAS_MIPS64EL)
@@ -1411,7 +1413,8 @@ if (UNICORN_HAS_TRICORE)
     set(UNICORN_LINK_LIBRARIES ${UNICORN_LINK_LIBRARIES} tricore-softmmu)
     set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_tricore)
     target_link_libraries(tricore-softmmu unicorn-common)
-    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_tricore test_tricore_insns)
+    set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_tricore test_tricore_insns
+        test_tricore_traps)
 endif()
 
 # Extra tests
@@ -1426,6 +1429,7 @@ endif()
 # Of all the targets that the library has
 list(APPEND UNICORN_TEST_FILE
     test_access_callbacks
+    test_address_spaces
     test_arm_run_end_wfi
     test_cache_request
     test_division_overflow
@@ -1436,6 +1440,7 @@ list(APPEND UNICORN_TEST_FILE
     test_invalid_handled
     test_arm_system_registers
     test_helper_stops
+    test_late_page
     test_lookup_callbacks
     test_page_crossing
     test_code_taken
