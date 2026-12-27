@@ -1,5 +1,6 @@
 /*
  * Generic intermediate code generation.
+ * Modified by NeverD contributors, 2026-12-27: how far the code is read.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -62,6 +63,8 @@ typedef enum DisasJumpType {
  * @num_insns: Number of translated instructions (including current).
  * @max_insns: Maximum number of instructions to be translated in this TB.
  * @singlestep_enabled: "Hardware" single stepping enabled.
+ * @code_end: End of the code that the last instruction depends on, if that
+ *            is behind @pc_next.
  *
  * Architecture-agnostic disassembly context.
  */
@@ -73,6 +76,7 @@ typedef struct DisasContextBase {
     int num_insns;
     int max_insns;
     bool singlestep_enabled;
+    target_ulong code_end;
 } DisasContextBase;
 
 /**
@@ -159,6 +163,8 @@ void translator_loop_temp_check(DisasContextBase *db);
     fullname ## _swap(TCGContext *tcg_ctx, CPUArchState *env, abi_ptr pc, bool do_swap)      \
     {                                                                   \
         type ret = load_fn(env, pc);                                    \
+        tcg_ctx->code_read = MAX(tcg_ctx->code_read,                    \
+                                 (uint64_t)pc + sizeof(type));          \
         if (do_swap) {                                                  \
             ret = swap_fn(ret);                                         \
         }                                                               \

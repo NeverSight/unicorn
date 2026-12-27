@@ -8,6 +8,8 @@
  * not reported to the block hooks, nor is the target of an EXECUTE.
  * Modified by NeverD contributors, 2026-12-26: nor is a block behind the last
  * instruction of a counted run.
+ * Modified by NeverD contributors, 2026-12-27: a block covers what the decoder
+ * has judged its last instruction by.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -122,6 +124,7 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     db->num_insns = 0;
     db->max_insns = max_insns;
     db->singlestep_enabled = cpu->singlestep_enabled;
+    db->code_end = db->pc_first;
 
     ops->init_disas_context(db, cpu);
     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
@@ -129,6 +132,7 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     /* A fault while fetching code can have ended the last translation in
      * the middle of an instruction. */
     tcg_ctx->in_delay_slot = false;
+    tcg_ctx->code_read = db->pc_first;
     tcg_ctx->insn_loads = false;
     tcg_ctx->insn_changed = false;
     tcg_ctx->insn_first_op = NULL;
@@ -317,4 +321,9 @@ _end_loop:
         }
     }
 #endif
+
+    /* The hooks are told of what the instructions take. */
+    if (unlikely(db->code_end > db->pc_next)) {
+        db->tb->size = db->code_end - db->pc_first;
+    }
 }
