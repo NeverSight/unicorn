@@ -3038,9 +3038,13 @@ DISAS_INSN(mull)
         } else {
             tcg_gen_mulu2_i32(tcg_ctx, QREG_CC_Z, QREG_CC_N, src1, DREG(ext, 12));
         }
-        /* if Dl == Dh, 68040 returns low word */
+        /* if Dl == Dh, 68040 returns low word, 68020 and 68030 the high one */
         tcg_gen_mov_i32(tcg_ctx, DREG(ext, 0), QREG_CC_N);
-        tcg_gen_mov_i32(tcg_ctx, DREG(ext, 12), QREG_CC_Z);
+        if (REG(ext, 0) != REG(ext, 12) ||
+            !(m68k_feature(s->env, M68K_FEATURE_M68020) ||
+              m68k_feature(s->env, M68K_FEATURE_M68030))) {
+            tcg_gen_mov_i32(tcg_ctx, DREG(ext, 12), QREG_CC_Z);
+        }
         tcg_gen_or_i32(tcg_ctx, QREG_CC_Z, QREG_CC_Z, QREG_CC_N);
 
         tcg_gen_movi_i32(tcg_ctx, QREG_CC_V, 0);

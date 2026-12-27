@@ -290,9 +290,45 @@ static void test_m68k_bit_number_word(void)
     }
 }
 
+/* A product of 64 bits into one register: the 68020 and the 68030 leave its
+ * high half there, the 68040 the low one. */
+static void test_m68k_product_into_one_register(void)
+{
+    static const struct {
+        int model;
+        uint32_t signed_product, unsigned_product;
+    } cases[] = {
+        {UC_CPU_M68K_M68020, 0xffffffff, 1},
+        {UC_CPU_M68K_M68030, 0xffffffff, 1},
+        {UC_CPU_M68K_M68040, 0xfffffffe, 0xfffffffe},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int sign = 0; sign < 2; sign++) {
+            /* mulu.l %d0,%d1:%d1 or muls.l */
+            const uint16_t code[] = {0x4c00, (uint16_t)(0x1401 | sign << 11)};
+            const uint32_t want =
+                sign ? cases[i].signed_product : cases[i].unsigned_product;
+            uint32_t d[2] = {2, 0xffffffff}, sr = 0;
+            uc_engine *uc;
+
+            TEST_CHECK(run_one(cases[i].model, code, 2, d, NULL, &uc) == -1);
+            TEST_CHECK(d[1] == want);
+            TEST_MSG("model %d, signed %d: d1 is %x", cases[i].model, sign,
+                     d[1]);
+            /* The flags are those of the 64 bits. */
+            OK(uc_reg_read(uc, UC_M68K_REG_SR, &sr));
+            TEST_CHECK((sr & 0xf) == (sign ? 8 : 0));
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_m68k_operand_classes", test_m68k_operand_classes},
              {"test_m68k_model_instructions", test_m68k_model_instructions},
              {"test_m68k_pack_unpk", test_m68k_pack_unpk},
              {"test_m68k_index_bits_of_68000", test_m68k_index_bits_of_68000},
              {"test_m68k_bit_number_word", test_m68k_bit_number_word},
+             {"test_m68k_product_into_one_register",
+              test_m68k_product_into_one_register},
              {NULL, NULL}};
