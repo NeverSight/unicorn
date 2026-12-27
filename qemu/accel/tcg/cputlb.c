@@ -341,6 +341,7 @@ static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx,
     CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
     CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
 
+    env_tlb(env)->c.changes++;
     /* The initial table has no useful occupancy history yet. */
     if (tlb_n_entries(fast) > TLB_INITIAL_ENTRIES) {
         tlb_mmu_resize_locked(env->uc, desc, fast, now);
@@ -575,6 +576,7 @@ static void refresh_tlb_hooks(struct uc_struct *uc)
     CPUTLB *tlb = env_tlb(env);
     unsigned mask;
 
+    tlb->c.changes++;
     for (mask = tlb->c.dirty; mask; mask &= mask - 1) {
         int idx = ctz32(mask);
         CPUTLBDescFast *fast = &tlb->f[idx];
@@ -663,6 +665,7 @@ static void tlb_flush_page_locked(CPUArchState *env, int midx,
     target_ulong lp_addr = env_tlb(env)->d[midx].large_page_addr;
     target_ulong lp_mask = env_tlb(env)->d[midx].large_page_mask;
 
+    env_tlb(env)->c.changes++;
     /* Check if we need to flush due to large pages.  */
     if ((page & lp_mask) == lp_addr) {
         tlb_flush_one_mmuidx_locked(env, midx, get_clock_realtime());
@@ -809,6 +812,7 @@ void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, target_ulong addr,
         tlb_flush_page_by_mmuidx(cpu, addr, idxmap);
         return;
     }
+    env_tlb(env)->c.changes++;
     mask = ((target_ulong)1 << bits) - 1;
     page = addr & TARGET_PAGE_MASK & mask;
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
@@ -985,6 +989,7 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
     CPUTLB *tlb = env_tlb(env);
     unsigned mask;
 
+    tlb->c.changes++;
     for (mask = tlb->c.dirty; mask; mask &= mask - 1) {
         int idx = ctz32(mask);
         CPUTLBDescFast *fast = &tlb->f[idx];
@@ -1295,6 +1300,8 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     if (tlb_entry_is_empty(te)) {
         tlb_n_used_entries_inc(env, mmu_idx);
         tlb_mark_slot(desc, &tlb->f[mmu_idx], index);
+    } else {
+        tlb->c.changes++;
     }
 
     /* refill the tlb */

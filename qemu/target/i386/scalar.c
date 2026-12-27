@@ -2203,39 +2203,151 @@ static bool loop_sse2_enabled(const CPUX86State *env)
                HF_OSFXSR_MASK;
 }
 
-/* Grow from the checked first address in both directions. Only guest
- * pages with consecutive host storage and the same fast permissions can
- * be combined. A watched page or an unfilled translation ends the range. */
-static uintptr_t scalar_loop_window(CPUX86State *env, target_ulong addr,
-                                    uintptr_t ptr, unsigned access)
+/* Whether a loop that needs another window is left to its block for a while.
+ * GOES_ON: because it has left the last one, TRIPS in front of its end. */
+static bool scalar_loop_waits(X86LoopRecord *loop, bool goes_on, uint64_t trips)
 {
-    X86CPU *cpu = X86_CPU(env_cpu(env));
-    target_ulong start = addr & TARGET_PAGE_MASK;
-    target_ulong last = env->hflags & HF_CS64_MASK ? UINT64_MAX : UINT32_MAX;
-    uintptr_t host = ptr - (addr & ~TARGET_PAGE_MASK);
-    const unsigned cap = X86_LOOP_WINDOW_PAGES * TARGET_PAGE_SIZE;
-    unsigned bytes = TARGET_PAGE_SIZE;
+    if (!goes_on) {
+        loop->short_visits = 0;
+        return false;
+    }
+    if (loop->trips - trips >= X86_LOOP_FEW_TRIPS) {
+        loop->short_visits = 0;
+        loop->last_waits = 0;
+        return false;
+    }
+    if (++loop->short_visits < X86_LOOP_SHORT_VISITS && !loop->last_waits) {
+        return false;
+    }
+    loop->last_waits = loop->last_waits
+                           ? MIN(2 * loop->last_waits, X86_LOOP_WAIT_MOST)
+                           : X86_LOOP_WAIT_FIRST;
+    loop->waits = loop->last_waits;
+    loop->short_visits = 0;
+    loop->checked = 0; /* The next window does not follow this one. */
+    return true;
+}
 
-    while (bytes < cap && start && host > TARGET_PAGE_SIZE) {
-        target_ulong prev = start - TARGET_PAGE_SIZE;
-        if (scalar_resident_ram(env, prev, access, false) !=
-            host - TARGET_PAGE_SIZE) {
-            break;
-        }
-        start = prev;
-        host -= TARGET_PAGE_SIZE;
-        bytes += TARGET_PAGE_SIZE;
+/* Finds the window of the first access of a loop, and returns where that is in
+ * the memory of the host, or zero if the block has to make this trip.
+ *
+ * Grow from the checked first address in both directions. Only guest
+ * pages with consecutive host storage and the same fast permissions can
+ * be combined. A watched page or an unfilled translation ends the range.
+ * What is ahead comes first, and where the loop went the last time tells what
+ * that is. A loop that goes on in the same direction has no use for the pages
+ * behind it, but one that comes back, like an index into a ring, does. */
+static QEMU_NOINLINE uintptr_t
+scalar_loop_window(CPUX86State *env, const TranslationBlock *tb,
+                   X86LoopRecord *loop, target_ulong addr, unsigned access)
+{
+    const uint64_t trips = X86_CPU(env_cpu(env))->loop_trips;
+    const unsigned width = access >> X86_LOOP_WIDTH_SHIFT;
+    const unsigned offset = addr & ~TARGET_PAGE_MASK;
+    const target_ulong last =
+        env->hflags & HF_CS64_MASK ? UINT64_MAX : UINT32_MAX;
+    const unsigned cap = X86_LOOP_WINDOW_PAGES * TARGET_PAGE_SIZE;
+    unsigned first = 0, end = TARGET_PAGE_SIZE;
+    target_ulong start;
+    unsigned bytes;
+    uintptr_t host;
+    bool goes_on, whole, down;
+    int sides = 2;
+
+    if (loop->tb != tb) {
+        memset(loop, 0, sizeof(*loop));
+        loop->tb = tb;
     }
-    while (bytes < cap && start <= last - bytes && host <= UINTPTR_MAX - bytes) {
-        if (scalar_resident_ram(env, start + bytes, access, false) !=
-            host + bytes) {
-            break;
-        }
-        bytes += TARGET_PAGE_SIZE;
+    goes_on = loop->checked > loop->limit && trips < loop->trips;
+    if (scalar_loop_waits(loop, goes_on, trips)) {
+        return 0;
     }
-    cpu->loop_window_start = start;
-    cpu->loop_window_limit = bytes - (access >> X86_LOOP_WIDTH_SHIFT);
+    host = scalar_resident_ram(env, addr, access, false);
+    if (!host && (access & X86_LOOP_WRITE)) {
+        /* Translated code on the page leaves the rest of it to the loop. */
+        host = scalar_code_page_ram(env, addr, access, &first, &end);
+    }
+    loop->trips = trips;
+    if (!host || offset + width > end) {
+        loop->checked = UINT64_MAX; /* as if it had left a window at once */
+        return 0;
+    }
+    whole = !first && end == TARGET_PAGE_SIZE;
+    if (goes_on) {
+        down = addr < loop->start;
+        sides = down == loop->down ? 1 : 2;
+        loop->down = down;
+    }
+    start = (addr & TARGET_PAGE_MASK) + first;
+    host -= offset - first;
+    bytes = end - first;
+    for (int side = 0; whole && side < sides; side++) {
+        const bool below = side ? !loop->down : loop->down;
+
+        while (bytes < cap) {
+            if (below) {
+                if (!start || host <= TARGET_PAGE_SIZE ||
+                    scalar_resident_ram(env, start - TARGET_PAGE_SIZE, access,
+                                        false) != host - TARGET_PAGE_SIZE) {
+                    break;
+                }
+                start -= TARGET_PAGE_SIZE;
+                host -= TARGET_PAGE_SIZE;
+            } else if (start > last - bytes || host > UINTPTR_MAX - bytes ||
+                       scalar_resident_ram(env, start + bytes, access, false) !=
+                           host + bytes) {
+                break;
+            }
+            bytes += TARGET_PAGE_SIZE;
+        }
+    }
+    loop->start = start;
+    loop->limit = bytes - width;
+    loop->host = host;
+    /* The next code that is translated on a page with code does not change
+     * the TLB: what is free there has to be looked up each time. */
+    loop->access = whole ? access : 0;
+    loop->tlb_changes = env_tlb(env)->c.changes;
     return host;
+}
+
+/* Where the page of a loop that stays in one is in the memory of the host, for
+ * an access at ADDR; or zero. */
+static uintptr_t scalar_loop_page(CPUX86State *env, target_ulong addr,
+                                  unsigned access)
+{
+    const unsigned width = access >> X86_LOOP_WIDTH_SHIFT;
+    const unsigned offset = addr & ~TARGET_PAGE_MASK;
+    uintptr_t ptr;
+
+    if (offset > TARGET_PAGE_SIZE - width) {
+        return 0;
+    }
+    ptr = scalar_resident_ram(env, addr, access, false);
+    if (!ptr && (access & X86_LOOP_WRITE) && !(access & X86_LOOP_STACK)) {
+        /* Translated code on the page leaves the rest of it to the loop. */
+        unsigned first, end;
+
+        ptr = scalar_code_page_ram(env, addr, access, &first, &end);
+        if (ptr && offset + width > end) {
+            return 0;
+        }
+    }
+    if (ptr && (access & X86_LOOP_STACK)) {
+        /* A leaf may reuse the CALL's return word only on a private stack.
+         * Match the translation to its unaliased RAM allocation, with both
+         * permissions and all stack slots on the same resident page. */
+        uc_engine *uc = env->uc;
+        MemoryRegion *mr = uc->memory_mapping(uc, addr);
+        RAMBlock *ram = mr ? mr->ram_block : NULL;
+        if (uc->active_hook_entries ||
+            !(env->hflags & (HF_CS64_MASK | HF_SS32_MASK)) || !ram ||
+            (ram->flags & RAM_PREALLOC) || ram->host_aliases ||
+            ptr != (uintptr_t)ram->host + (addr - mr->addr)) {
+            return 0;
+        }
+    }
+    return ptr;
 }
 
 /* A direct RAM pointer is borrowed only until the first address outside
@@ -2245,12 +2357,30 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
 {
     X86CPU *cpu = X86_CPU(env_cpu(env));
     unsigned width = access >> X86_LOOP_WIDTH_SHIFT;
-    unsigned offset = addr & ~TARGET_PAGE_MASK;
+    uintptr_t ptr = 1; /* for a loop that does not access memory */
 
     if (!x86_loop_allowed(env, tb) ||
         ((access & X86_LOOP_CMOV) &&
          !(env->features[FEAT_1_EDX] & CPUID_CMOV)) ||
         ((access & X86_LOOP_SSE2) && !loop_sse2_enabled(env))) {
+        return 0;
+    }
+    if ((access & (X86_LOOP_INDEXED | X86_LOOP_TABLE)) == X86_LOOP_INDEXED) {
+        X86LoopRecord *loop = &cpu->loops[x86_loop_record(tb)];
+
+        /* A loop that is made over and over finds its window again. */
+        if (likely(loop->tb == tb && loop->access == access &&
+                   loop->tlb_changes == env_tlb(env)->c.changes &&
+                   addr - loop->start <= loop->limit)) {
+            loop->trips = cpu->loop_trips;
+            ptr = loop->host;
+        } else {
+            ptr = scalar_loop_window(env, tb, loop, addr, access);
+        }
+    } else if (width) {
+        ptr = scalar_loop_page(env, addr, access);
+    }
+    if (!ptr) {
         return 0;
     }
     /* The primary entry owns accounting. The optional table guard only
@@ -2276,46 +2406,6 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
          * separate so a memory loop can preserve CF across DEC. */
         cpu->loop_carry = helper_cc_compute_c(env->cc_dst, env->cc_src,
                                               env->cc_src2, env->cc_op) & 1;
-    }
-    if (!width) {
-        return 1;
-    }
-    if (offset > TARGET_PAGE_SIZE - width) {
-        return 0;
-    }
-    uintptr_t ptr = scalar_resident_ram(env, addr, access, false);
-    if (!ptr && (access & X86_LOOP_WRITE) && !(access & X86_LOOP_STACK)) {
-        /* Translated code on the page leaves the rest of it to the loop. */
-        unsigned first, end;
-        ptr = scalar_code_page_ram(env, addr, access, &first, &end);
-        if (ptr && (first || end != TARGET_PAGE_SIZE)) {
-            if (offset + width > end) {
-                return 0;
-            }
-            if (access & X86_LOOP_INDEXED) {
-                cpu->loop_window_start = (addr & TARGET_PAGE_MASK) + first;
-                cpu->loop_window_limit = end - first - width;
-                return ptr - offset + first;
-            }
-            return ptr;
-        }
-    }
-    if (ptr && (access & X86_LOOP_STACK)) {
-        /* A leaf may reuse the CALL's return word only on a private stack.
-         * Match the translation to its unaliased RAM allocation, with both
-         * permissions and all stack slots on the same resident page. */
-        uc_engine *uc = env->uc;
-        MemoryRegion *mr = uc->memory_mapping(uc, addr);
-        RAMBlock *ram = mr ? mr->ram_block : NULL;
-        if (uc->active_hook_entries ||
-            !(env->hflags & (HF_CS64_MASK | HF_SS32_MASK)) ||
-            !ram || (ram->flags & RAM_PREALLOC) || ram->host_aliases ||
-            ptr != (uintptr_t)ram->host + (addr - mr->addr)) {
-            return 0;
-        }
-    }
-    if (ptr && (access & X86_LOOP_INDEXED)) {
-        return scalar_loop_window(env, addr, ptr, access);
     }
     return ptr;
 }

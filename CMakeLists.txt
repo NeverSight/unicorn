@@ -1325,6 +1325,7 @@ if(UNICORN_HAS_X86)
         test_context_parts
         test_x86_mmio_code
         test_x86_loop_targets
+        test_x86_strided_loops
         test_x86_branch_targets
         test_ctl_cache_arguments)
     list(APPEND UNICORN_TEST_FILE

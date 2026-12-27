@@ -219,6 +219,11 @@ typedef struct CPUTLBCommon {
      */
     uint16_t dirty;
     /*
+     * Goes up whenever an entry is taken away or gets another meaning. What
+     * has been found in the tables holds as long as this stands still.
+     */
+    size_t changes;
+    /*
      * Statistics.  These are not lock protected, but are read and
      * written atomically.  This allows the monitor to print a snapshot
      * of the stats without interfering with the cpu.

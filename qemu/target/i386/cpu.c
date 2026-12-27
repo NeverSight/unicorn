@@ -3,6 +3,7 @@
  * Modified by NeverD contributors, 2026-12-19: initialize lazy flags and avoid redundant vector clears.
  * Modified by NeverD contributors, 2026-12-24: segments with bounds of their own are not flat;
  * a new CPU leaves its jump cache for the first translating run to clear.
+ * Modified by NeverD contributors, 2026-12-27: what a new CPU does not clear.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -5499,8 +5500,9 @@ X86CPU *cpu_x86_init(struct uc_struct *uc)
     if (cpu == NULL) {
         return NULL;
     }
-    /* all of it but the jump cache, which the first translating run clears */
-    cpu_zero_new(CPU(cpu), sizeof(*cpu));
+    /* All of it but the jump cache, which the first translating run clears,
+     * and what is known of loops, which their translation does. */
+    cpu_zero_new(CPU(cpu), offsetof(X86CPU, loops));
 
     if (uc->cpu_model == INT_MAX) {
 #ifdef TARGET_X86_64
