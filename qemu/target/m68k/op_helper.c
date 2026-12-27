@@ -59,12 +59,16 @@ static void cf_rte(CPUM68KState *env, uintptr_t ra)
     cpu_m68k_set_sr(env, fmt);
 }
 
-/* Of the 68000, whose words are at even addresses */
+/* Of the 68000, whose words are at even addresses, and of CAS on the 68060 */
 void m68k_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
                                   MMUAccessType access_type, int mmu_idx,
                                   uintptr_t retaddr)
 {
-    cs->exception_index = EXCP_ADDRESS;
+    CPUM68KState *env = cs->env_ptr;
+
+    cs->exception_index = m68k_feature(env, M68K_FEATURE_M68060)
+                              ? EXCP_UNIMP_INTEGER
+                              : EXCP_ADDRESS;
     cpu_loop_exit_restore(cs, retaddr);
 }
 

@@ -23,7 +23,8 @@
    the accrued exceptions. */
 /* Modified by NeverD contributors, 2026-12-25: m68k_stack_pointer. */
 /* Modified by NeverD contributors, 2026-12-26: m68k_active_stack; RTE is no
-   exception; m68k_words_are_aligned. */
+   exception; m68k_words_are_aligned; the exception for integer instructions
+   that the 68060 leaves to software. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -72,6 +73,7 @@
 #define EXCP_MMU_CONF       56  /* MMU Configuration Error */
 #define EXCP_MMU_ILLEGAL    57  /* MMU Illegal Operation Error */
 #define EXCP_MMU_ACCESS     58  /* MMU Access Level Violation Error */
+#define EXCP_UNIMP_INTEGER  61  /* Unimplemented integer instruction, 68060 */
 
 #define EXCP_HALT_INSN      0x101
 

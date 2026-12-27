@@ -163,6 +163,7 @@ static void m68060_cpu_initfn(CPUState *obj)
     m68k_set_feature(env, M68K_FEATURE_BKPT);
     m68k_set_feature(env, M68K_FEATURE_RTD);
     m68k_set_feature(env, M68K_FEATURE_CHK2);
+    m68k_set_feature(env, M68K_FEATURE_MOVEP); /* left to software */
     m68k_set_feature(env, M68K_FEATURE_M68060);
     m68k_set_feature(env, M68K_FEATURE_MOVEFROMSR_PRIV);
     m68k_set_feature(env, M68K_FEATURE_TRAPCC);

@@ -108,6 +108,7 @@ static void test_m68k_traps_behind_instructions(void)
             const uint32_t pc = Code + (fault ? 0 : length);
             const uint32_t a0 = Data + (fault ? 0 : cases[i].step);
             Interrupt seen = {-1, 0, 0};
+            uint32_t stepped;
             uc_engine *uc;
             uc_hook hook;
 
@@ -124,9 +125,9 @@ static void test_m68k_traps_behind_instructions(void)
                        seen.pc == pc);
             TEST_MSG("%s, model %d: interrupt %d at %x, %d times",
                      cases[i].name, model, seen.intno, seen.pc, seen.count);
-            TEST_CHECK(read_reg(uc, UC_M68K_REG_A0) == a0);
-            TEST_MSG("%s, model %d: A0 is %x", cases[i].name, model,
-                     read_reg(uc, UC_M68K_REG_A0));
+            stepped = read_reg(uc, UC_M68K_REG_A0);
+            TEST_CHECK(stepped == a0);
+            TEST_MSG("%s, model %d: A0 is %x", cases[i].name, model, stepped);
             TEST_CHECK(read_reg(uc, UC_M68K_REG_D0) == 0x12345678);
             /* The run goes on behind the instruction. */
             TEST_CHECK(read_reg(uc, UC_M68K_REG_D7) == !fault);
@@ -316,6 +317,85 @@ static void test_m68k_division_keeps_computed_flags(void)
             TEST_CHECK(sr == (0x2700 | want));
             TEST_MSG("%x - %x, divisor %u: sr is %x", cases[i].d1, cases[i].d0,
                      divisor, sr);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* What the 68060 leaves to software is its exception 61 at the instruction,
+ * which has changed nothing. MOVEP and the products and dividends of 64 bits
+ * were illegal instructions, and the others were executed. */
+static void test_m68k_instructions_left_to_software(void)
+{
+    static const struct {
+        const char *name;
+        uint16_t words[3];
+        int n;
+        uint32_t a0;
+        int intno; /* on the 68060, or -1 */
+    } cases[] = {
+        {"movep.w d0,(2,a0)", {0x0188, 2}, 2, Data, 61},
+        {"movep.l (2,a0),d0", {0x0148, 2}, 2, Data, 61},
+        {"muls.l d1,d2:d0", {0x4c01, 0x0c02}, 2, Data, 61},
+        {"mulu.l (a0)+,d2:d0", {0x4c18, 0x0402}, 2, Data, 61},
+        {"mulu.l d1,d0", {0x4c01, 0x0000}, 2, Data, -1},
+        {"divs.l d1,d2:d0", {0x4c41, 0x0c02}, 2, Data, 61},
+        {"divu.l d1,d2:d0", {0x4c41, 0x0402}, 2, Data, 61},
+        {"divul.l d1,d2:d0", {0x4c41, 0x0002}, 2, Data, -1},
+        {"cmp2.l (a0),d0", {0x04d0, 0x0000}, 2, Data, 61},
+        {"chk2.w (a0),d2", {0x02d0, 0x2800}, 2, Data, 61},
+        {"cas2.w d0:d1,d2:d3,(a0):(a1)", {0x0cfc, 0x8080, 0x90c1}, 3, Data, 61},
+        {"cas2.l d0:d1,d2:d3,(a0):(a1)", {0x0efc, 0x8080, 0x90c1}, 3, Data, 61},
+        {"cas.w d0,d1,(a0)+", {0x0cd8, 0x0040}, 2, Data + 1, 61},
+        {"cas.w d0,d1,(a0)+", {0x0cd8, 0x0040}, 2, Data + 2, -1},
+        {"cas.l d0,d1,-(a0)", {0x0ee0, 0x0040}, 2, Data + 6, 61},
+        {"cas.l d0,d1,(a0)", {0x0ed0, 0x0040}, 2, Data + 3, 61},
+        {"cas.l d0,d1,(a0)", {0x0ed0, 0x0040}, 2, Data + 4, -1},
+        {"cas.b d0,d1,(a0)", {0x0ad0, 0x0040}, 2, Data + 1, -1},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int m68060 = 0; m68060 < 2; m68060++) {
+            const int length = 2 * cases[i].n;
+            const int intno = m68060 ? cases[i].intno : -1;
+            Interrupt seen = {-1, 0, 0};
+            uc_context *before, *after;
+            uc_engine *uc;
+            uc_hook hook;
+            uint32_t end;
+
+            uc = open_model(m68060 ? UC_CPU_M68K_M68060 : UC_CPU_M68K_M68040,
+                            cases[i].words, cases[i].n);
+            for (int j = 0; j < 4; j++) {
+                write_reg(uc, UC_M68K_REG_D0 + j, j == 2 ? 0 : 3 + j);
+            }
+            write_reg(uc, UC_M68K_REG_A0, cases[i].a0);
+            write_reg(uc, UC_M68K_REG_A1, Data + 8);
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt_stop, &seen, 1,
+                           0));
+            OK(uc_context_alloc(uc, &before));
+            OK(uc_context_alloc(uc, &after));
+            OK(uc_context_save(uc, before));
+            OK(uc_emu_start(uc, Code, Code + length, 0, 0));
+            OK(uc_context_save(uc, after));
+            end = read_reg(uc, UC_M68K_REG_PC);
+            TEST_CHECK(seen.intno == intno && (intno < 0 || seen.pc == Code) &&
+                       end == (uint32_t)(intno < 0 ? Code + length : Code));
+            TEST_MSG("%s, 68060 %d: interrupt %d at %x, then at %x",
+                     cases[i].name, m68060, seen.intno, seen.pc, end);
+            if (intno >= 0) {
+                for (int reg = UC_M68K_REG_A0; reg <= UC_M68K_REG_D7; reg++) {
+                    uint32_t was = 0, is = 0;
+
+                    OK(uc_context_reg_read(before, reg, &was));
+                    OK(uc_context_reg_read(after, reg, &is));
+                    TEST_CHECK(was == is);
+                    TEST_MSG("%s: register %d was %x and is %x", cases[i].name,
+                             reg, was, is);
+                }
+            }
+            OK(uc_context_free(before));
+            OK(uc_context_free(after));
             OK(uc_close(uc));
         }
     }
@@ -532,6 +612,8 @@ TEST_LIST = {
     {"test_m68k_flags_of_chk", test_m68k_flags_of_chk},
     {"test_m68k_division_keeps_computed_flags",
      test_m68k_division_keeps_computed_flags},
+    {"test_m68k_instructions_left_to_software",
+     test_m68k_instructions_left_to_software},
     {"test_m68k_odd_instruction_address", test_m68k_odd_instruction_address},
     {"test_m68k_odd_branch_not_taken", test_m68k_odd_branch_not_taken},
     {"test_m68k_odd_operand_address", test_m68k_odd_operand_address},

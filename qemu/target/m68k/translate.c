@@ -37,7 +37,8 @@
    instruction; RTE is a helper; A7 as the operand of an instruction that
    changes it; bits that the 68000 family does not look at; traps behind
    divisions and CHK; packed decimal instructions on any byte; MULx.L into
-   one register; address errors. */
+   one register; address errors; the integer instructions that the 68060
+   leaves to software. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -354,6 +355,20 @@ static inline void gen_invalid_operand(DisasContext *s)
 {
     gen_exception(s, s->base.pc_next,
                   (s->insn & 0xf000) == 0xf000 ? EXCP_LINEF : EXCP_ILLEGAL);
+}
+
+/*
+ * The 68060 leaves some integer instructions of the 68020 to software: MOVEP,
+ * CHK2 and CMP2, CAS2, CAS of an operand that is not aligned, and the products
+ * and dividends of 64 bits. It has an exception for them.
+ */
+static bool gen_left_to_software(DisasContext *s)
+{
+    if (!m68k_feature(s->env, M68K_FEATURE_M68060)) {
+        return false;
+    }
+    gen_exception(s, s->base.pc_next, EXCP_UNIMP_INTEGER);
+    return true;
 }
 
 /*
@@ -1821,6 +1836,9 @@ DISAS_INSN(divl)
     sign = (ext & 0x0800) != 0;
 
     if (ext & 0x400) {
+        if (gen_left_to_software(s)) {
+            return;
+        }
         if (!m68k_feature(s->env, M68K_FEATURE_QUAD_MULDIV)) {
             gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
             return;
@@ -2290,6 +2308,10 @@ DISAS_INSN(movep)
     TCGv abuf;
     TCGv dbuf;
 
+    if (gen_left_to_software(s)) {
+        return;
+    }
+
     displ = read_im16(env, s);
 
     addr = AREG(insn, 0);
@@ -2595,6 +2617,9 @@ DISAS_INSN(cas)
 
     /* cas Dc,Du,<EA> */
 
+    if (m68k_feature(env, M68K_FEATURE_M68060)) {
+        opc |= MO_ALIGN; /* or it is left to software */
+    }
     addr = gen_lea(env, s, insn, opsize);
     if (IS_NULL_QREG(addr)) {
         gen_invalid_operand(s);
@@ -2639,6 +2664,10 @@ DISAS_INSN(cas2w)
     uint16_t ext1, ext2;
     TCGv addr1, addr2;
     TCGv regs;
+
+    if (gen_left_to_software(s)) {
+        return;
+    }
 
     /* cas2 Dc1:Dc2,Du1:Du2,(Rn1):(Rn2) */
 
@@ -2691,6 +2720,10 @@ DISAS_INSN(cas2l)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     uint16_t ext1, ext2;
     TCGv addr1, addr2, regs;
+
+    if (gen_left_to_software(s)) {
+        return;
+    }
 
     /* cas2 Dc1:Dc2,Du1:Du2,(Rn1):(Rn2) */
 
@@ -3051,6 +3084,9 @@ DISAS_INSN(mull)
     sign = ext & 0x800;
 
     if (ext & 0x400) {
+        if (gen_left_to_software(s)) {
+            return;
+        }
         if (!m68k_feature(s->env, M68K_FEATURE_QUAD_MULDIV)) {
             gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
             return;
@@ -4878,6 +4914,10 @@ DISAS_INSN(chk2)
     uint16_t ext;
     TCGv addr1, addr2, bound1, bound2, reg;
     int opsize;
+
+    if (gen_left_to_software(s)) {
+        return;
+    }
 
     switch ((insn >> 9) & 3) {
     case 0:
