@@ -24,7 +24,8 @@
  * Modified by NeverD contributors, 2026-12-26: a block of a counted run is
  * not left in its middle.
  * Modified by NeverD contributors, 2026-12-27: the bytes that an instruction
- * is invalid for belong to its block.
+ * is invalid for belong to its block; VZEROUPPER can be the last instruction
+ * of the memory that there is.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -18824,7 +18825,9 @@ static bool vex_form_allowed(CPUX86State *env, DisasContext *s, int b)
          : s->prefix & PREFIX_REPZ  ? 2
          : s->prefix & PREFIX_REPNZ ? 3
                                     : 0;
-    modrm = translator_ldub(tcg_ctx, env, pc);
+    /* VZEROUPPER and VZEROALL alone have no ModRM byte: what is behind them
+     * may be another page. */
+    modrm = map == 1 && op == 0x77 ? 0xc0 : translator_ldub(tcg_ctx, env, pc);
     form = s->vex_l << 3 | s->vex_w << 2 |
            (s->vex_v == 0) << 1 |
            ((modrm >> 6) != 3);
