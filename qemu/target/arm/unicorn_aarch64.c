@@ -6,6 +6,7 @@
  * Modified by NeverD contributors, 2026-12-23: register access in a context
  * keeps to its state. */
 /* Modified by NeverD contributors, 2026-12-24: its general registers for run records. */
+/* Modified by NeverD contributors, 2026-12-27: AArch64 batch reads. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -206,11 +207,9 @@ static bool arm64_context_refuses(unsigned int regid, bool write)
     }
 }
 
-DEFAULT_VISIBILITY
-uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
-                size_t *size)
+static inline QEMU_ALWAYS_INLINE uc_err arm64_read_value(
+    CPUARMState *env, int mode, unsigned int regid, void *value, size_t *size)
 {
-    CPUARMState *env = _env;
     uc_err ret = UC_ERR_ARG;
 
     if ((mode & UC_MODE_CONTEXT_REGS) && arm64_context_refuses(regid, false)) {
@@ -352,6 +351,31 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
 
     CHECK_RET_DEPRECATE(ret, regid);
     return ret;
+}
+
+DEFAULT_VISIBILITY
+uc_err reg_read(void *env, int mode, unsigned int regid, void *value,
+                size_t *size)
+{
+    return arm64_read_value(env, mode, regid, value, size);
+}
+
+/* Keep scalar ordering and first-error semantics. The unsized batch has no
+ * per-register capacity to check or publish. */
+uc_err arm64_read_batch(struct uc_struct *uc, const int *regs,
+                        void *const *vals, int count)
+{
+    CPUARMState *env = uc->cpu->env_ptr;
+    int mode = uc->mode;
+
+    for (int i = 0; i < count; ++i) {
+        size_t size = SIZE_MAX;
+        uc_err err = arm64_read_value(env, mode, regs[i], vals[i], &size);
+        if (err) {
+            return err;
+        }
+    }
+    return UC_ERR_OK;
 }
 
 DEFAULT_VISIBILITY
