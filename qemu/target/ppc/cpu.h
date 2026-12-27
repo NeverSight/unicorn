@@ -6,6 +6,8 @@
  *  instruction flag.
  *  Modified by NeverD contributors, 2026-12-25: what the translator reads
  *  of the CPU beside the flags of a block.
+ *  Modified by NeverD contributors, 2026-12-27: the alignment of the vector
+ *  registers for MSVC.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1015,9 +1017,9 @@ struct CPUPPCState {
     /* Vector status and control register, minus VSCR_SAT */
     uint32_t vscr;
     /* VSX registers (including FP and AVR) */
-    ppc_vsr_t vsr[64] QEMU_ALIGNED(16);
+    QEMU_ALIGN(16, ppc_vsr_t vsr[64]);
     /* Non-zero if and only if VSCR_SAT should be set */
-    ppc_vsr_t vscr_sat QEMU_ALIGNED(16);
+    QEMU_ALIGN(16, ppc_vsr_t vscr_sat);
     /* SPE registers */
     uint64_t spe_acc;
     uint32_t spe_fscr;
@@ -1108,6 +1110,10 @@ struct CPUPPCState {
     /* Unicorn engine */
     struct uc_struct *uc;
 };
+
+/* The host's vector loads and stores fault where they are not aligned. */
+QEMU_BUILD_BUG_ON(offsetof(CPUPPCState, vsr) % 16);
+QEMU_BUILD_BUG_ON(offsetof(CPUPPCState, vscr_sat) % 16);
 
 #define SET_FIT_PERIOD(a_, b_, c_, d_)          \
 do {                                            \

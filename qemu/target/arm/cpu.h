@@ -187,13 +187,13 @@ typedef struct {
 #endif
 
 typedef struct ARMVectorReg {
-    uint64_t d[2 * ARM_MAX_VQ] QEMU_ALIGNED(16);
+    QEMU_ALIGN(16, uint64_t d[2 * ARM_MAX_VQ]);
 } ARMVectorReg;
 
 #ifdef TARGET_AARCH64
 /* In AArch32 mode, predicate registers do not exist at all.  */
 typedef struct ARMPredicateReg {
-    uint64_t p[DIV_ROUND_UP(2 * ARM_MAX_VQ, 8)] QEMU_ALIGNED(16);
+    QEMU_ALIGN(16, uint64_t p[DIV_ROUND_UP(2 * ARM_MAX_VQ, 8)]);
 } ARMPredicateReg;
 
 /* In AArch32 mode, PAC keys do not exist at all.  */
@@ -578,7 +578,7 @@ typedef struct CPUARMState {
 #endif
 
         /* We store these fpcsr fields separately for convenience.  */
-        uint32_t qc[4] QEMU_ALIGNED(16);
+        QEMU_ALIGN(16, uint32_t qc[4]);
         int vec_len;
         int vec_stride;
 
@@ -689,6 +689,10 @@ typedef struct CPUARMState {
     // Unicorn engine
     struct uc_struct *uc;
 } CPUARMState;
+
+/* The host's vector loads and stores fault where they are not aligned. */
+QEMU_BUILD_BUG_ON(offsetof(CPUARMState, vfp.zregs) % 16);
+QEMU_BUILD_BUG_ON(offsetof(CPUARMState, vfp.qc) % 16);
 
 /**
  * ARMELChangeHookFn:
