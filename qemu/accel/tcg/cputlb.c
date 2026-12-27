@@ -21,7 +21,8 @@
  *  Modified by NeverD contributors, 2026-12-27: the last page of the address
  *  space, mapped by the hook of an access; the whole physical address of a
  *  translation; pages whose parts have protections of their own; a flush of a
- *  page whatever the tag of its address.
+ *  page whatever the tag of its address; accesses that two pages of plain RAM
+ *  share.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2148,8 +2149,153 @@ static uint64_t load_each_byte(CPUArchState *env, target_ulong addr,
 }
 #endif
 
+/* An access that goes on in the next page, or that is the first part of an
+ * operand of SPAN bytes that does, while both pages are plain RAM for it, see
+ * plain_ram: nothing is to be asked, nobody to be told and no code to be
+ * dropped. ADDENDS are those of the two pages. */
+static inline QEMU_ALWAYS_INLINE bool
+plain_pages(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi, unsigned span,
+            bool write, uintptr_t addends[2])
+{
+    struct uc_struct *uc = env->uc;
+    const uintptr_t mmu_idx = get_mmuidx(oi);
+    const target_ulong page = addr & TARGET_PAGE_MASK;
+    const target_ulong page2 = (addr + span - 1) & TARGET_PAGE_MASK;
+    const CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
+    const CPUTLBEntry *entry2 = tlb_entry(env, mmu_idx, page2);
+
+    (void)uc; /* Targets with variable page sizes read the mask from uc. */
+    if ((write ? tlb_addr_write(entry) : entry->addr_read) != page ||
+        (write ? tlb_addr_write(entry2) : entry2->addr_read) != page2) {
+        return false;
+    }
+    addends[0] = entry->addend;
+    addends[1] = entry2->addend;
+    return true;
+}
+
+static inline bool leaves_page(struct uc_struct *uc, target_ulong addr,
+                               unsigned size)
+{
+    (void)uc;
+    return (addr & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - size;
+}
+
+static inline QEMU_ALWAYS_INLINE bool
+load_plain_pages(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+                 unsigned span, MemOp op, uint64_t *val)
+{
+    const unsigned size = memop_size(op);
+    const unsigned first = addr & (size - 1);
+    const target_ulong addr1 = addr - first;
+    uintptr_t addends[2];
+    uint64_t r1, r2;
+
+    if (!plain_pages(env, addr, oi, span, false, addends)) {
+        return false;
+    }
+    if (!leaves_page(env->uc, addr, size)) {
+        *val = load_memop((void *)((uintptr_t)addr + addends[0]), op);
+        return true;
+    }
+    r1 = load_memop((void *)((uintptr_t)addr1 + addends[0]), op);
+    r2 = load_memop(
+        (void *)((uintptr_t)(target_ulong)(addr1 + size) + addends[1]), op);
+    if (memop_big_endian(op)) {
+        r1 = (r1 << first * 8) | (r2 >> (size - first) * 8);
+    } else {
+        r1 = (r1 >> first * 8) | (r2 << (size - first) * 8);
+    }
+    *val = r1 & MAKE_64BIT_MASK(0, size * 8);
+    return true;
+}
+
+static inline QEMU_ALWAYS_INLINE bool
+store_plain_pages(CPUArchState *env, target_ulong addr, uint64_t val,
+                  TCGMemOpIdx oi, unsigned span, MemOp op)
+{
+    struct uc_struct *uc = env->uc;
+    const unsigned size = memop_size(op);
+    uintptr_t addends[2];
+    unsigned i;
+
+    if (!plain_pages(env, addr, oi, span, true, addends)) {
+        return false;
+    }
+    if (!leaves_page(uc, addr, size)) {
+        store_memop((void *)((uintptr_t)addr + addends[0]), val, op);
+        return true;
+    }
+    for (i = 0; i < size; i++) {
+        const target_ulong at = addr + i;
+        const uintptr_t addend =
+            addends[(at ^ addr) & TARGET_PAGE_MASK ? 1 : 0];
+
+        *(uint8_t *)((uintptr_t)at + addend) =
+            val >> 8 * (memop_big_endian(op) ? size - 1 - i : i);
+    }
+    return true;
+}
+
+#ifdef TARGET_X86_64
+static bool x86_access_pages_ok(CPUArchState *env, target_ulong addr,
+                                uint64_t val, TCGMemOpIdx oi, uintptr_t retaddr,
+                                MemOp op, MMUAccessType access);
+#endif
+
+/* What the helpers do about an access that reaches another page, before they
+ * look at anything else. DONE when nothing is left of it: it has been made,
+ * or x86 refuses it. The result comes back in registers, because a variable
+ * whose address is taken costs every hooked load a check of the stack. */
+typedef struct LoadAcross {
+    uint64_t val;
+    bool done;
+} LoadAcross;
+
+static LoadAcross QEMU_NOINLINE load_across(CPUArchState *env,
+                                            target_ulong addr, TCGMemOpIdx oi,
+                                            uintptr_t retaddr, MemOp op)
+{
+    LoadAcross res = {0, true};
+#ifdef TARGET_X86_64
+    const unsigned span = 1u << memop_span_bits(get_memop(oi));
+#else
+    const unsigned span = memop_size(op);
+#endif
+
+    if (load_plain_pages(env, addr, oi, span, op, &res.val)) {
+        return res;
+    }
+#ifdef TARGET_X86_64
+    if (!x86_access_pages_ok(env, addr, 0, oi, retaddr, op, MMU_DATA_LOAD)) {
+        /* Leave before the destination is written, as for any read that
+         * faults in load_helper_slow. */
+        if (env->uc->nested_level > 0 && !env->uc->cpu->stopped) {
+            cpu_loop_exit_restore(env->uc->cpu, retaddr);
+        }
+        return res;
+    }
+#endif
+    res.done = false;
+    return res;
+}
+
+static bool QEMU_NOINLINE store_across(CPUArchState *env, target_ulong addr,
+                                       uint64_t val, TCGMemOpIdx oi,
+                                       uintptr_t retaddr, MemOp op)
+{
+#ifdef TARGET_X86_64
+    return store_plain_pages(env, addr, val, oi,
+                             1u << memop_span_bits(get_memop(oi)), op) ||
+           !x86_access_pages_ok(env, addr, val, oi, retaddr, op,
+                                MMU_DATA_STORE);
+#else
+    return store_plain_pages(env, addr, val, oi, memop_size(op), op);
+#endif
+}
+
 static QEMU_NOINLINE uint64_t
-load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+load_helper_rest(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                  uintptr_t retaddr, MemOp op, bool code_read,
                  FullLoadHelper *full_load, MemoryNotification state)
 {
@@ -2413,6 +2559,26 @@ _out:
     return res;
 }
 
+/* Where the helpers send a load they did not finish. */
+static QEMU_NOINLINE uint64_t
+load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+                 uintptr_t retaddr, MemOp op, bool code_read,
+                 FullLoadHelper *full_load, MemoryNotification state)
+{
+#ifndef TARGET_X86_64 /* It has asked, see x86_access_reaches_page. */
+    if (unlikely(leaves_page(env->uc, addr, memop_size(op))) && !code_read &&
+        !(addr & ((1u << get_alignment_bits(get_memop(oi))) - 1))) {
+        const LoadAcross across = load_across(env, addr, oi, retaddr, op);
+
+        if (across.done) {
+            return across.val;
+        }
+    }
+#endif
+    return load_helper_rest(env, addr, oi, retaddr, op, code_read, full_load,
+                            state);
+}
+
 static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
                           uint64_t val, uintptr_t mmu_idx, uintptr_t retaddr,
                           HookSync *sync, MMUAccessType access,
@@ -2491,14 +2657,12 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     MemoryNotification state = {0};
     uint64_t val = 0;
 #ifdef TARGET_X86_64
-    if (!code_read && unlikely(x86_access_reaches_page(addr, oi, op)) &&
-        !x86_access_pages_ok(env, addr, 0, oi, retaddr, op, MMU_DATA_LOAD)) {
-        /* Leave before the destination is written, as for any read that
-         * faults in load_helper_slow. */
-        if (env->uc->nested_level > 0 && !env->uc->cpu->stopped) {
-            cpu_loop_exit_restore(env->uc->cpu, retaddr);
+    if (!code_read && unlikely(x86_access_reaches_page(addr, oi, op))) {
+        const LoadAcross across = load_across(env, addr, oi, retaddr, op);
+
+        if (across.done) {
+            return across.val;
         }
-        return 0;
     }
 #endif
     if (!code_read &&
@@ -3407,6 +3571,13 @@ store_helper_slow(CPUArchState *env, target_ulong addr, uint64_t val,
     if (store_beside_code(env, addr, val, oi, op)) {
         return;
     }
+#ifndef TARGET_X86_64 /* It has asked, see x86_access_reaches_page. */
+    if (unlikely(leaves_page(env->uc, addr, memop_size(op))) &&
+        !(addr & ((1u << get_alignment_bits(get_memop(oi))) - 1)) &&
+        store_across(env, addr, val, oi, retaddr, op)) {
+        return;
+    }
+#endif
     store_helper_rest(env, addr, val, oi, retaddr, op, state);
 }
 
@@ -3420,8 +3591,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
     val &= MAKE_64BIT_MASK(0, memop_size(op) * 8);
 #ifdef TARGET_X86_64
     if (unlikely(x86_access_reaches_page(addr, oi, op)) &&
-        !x86_access_pages_ok(env, addr, val, oi, retaddr, op,
-                             MMU_DATA_STORE)) {
+        store_across(env, addr, val, oi, retaddr, op)) {
         return;
     }
 #endif
