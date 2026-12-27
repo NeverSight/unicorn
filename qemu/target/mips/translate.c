@@ -40,7 +40,8 @@
  * accumulators; COPY_U.D is reserved, and so are RECIP1 and RSQRT1 of
  * microMIPS in release 6; its RECIP1.D takes a double; paired-single
  * instructions with an odd condition code are reserved; no hook is told of an
- * instruction in a slot that is skipped. */
+ * instruction in a slot that is skipped; a nanoMIPS branch that is always taken
+ * ends its block. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -20504,6 +20505,9 @@ static void gen_compute_compact_branch_nm(DisasContext *ctx, uint32_t opc,
         /* Uncoditional compact branch */
         switch (opc) {
         case OPC_BC:
+            /* Always taken: nothing behind it is in this block. */
+            clear_branch_hflags(ctx);
+            ctx->base.is_jmp = DISAS_NORETURN;
             gen_goto_tb(ctx, 0, ctx->btarget);
             break;
         default:
