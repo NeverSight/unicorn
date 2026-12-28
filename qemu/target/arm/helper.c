@@ -12,7 +12,8 @@
    by address with tags; addresses while EL1 has no MMU; registers of wildcards
    are made when they are looked up; registers of Hyp mode; the modes and PMCR
    that the API writes; the secure state has no EL2; SCTLR.A; PAN, WXN, UWXN
-   and SIF in AArch32 state; the walk of the long descriptors. */
+   and SIF in AArch32 state; the walk of the long descriptors; the size of a
+   page of two stages. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -11176,6 +11177,7 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
             hwaddr ipa;
             int s2_prot;
             int ret;
+            target_ulong s1_size;
             ARMCacheAttrs cacheattrs2 = { 0 };
 
             ret = get_phys_addr(env, address, access_type,
@@ -11189,11 +11191,16 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
             }
 
             /* S1 is done. Now do S2 translation.  */
+            s1_size = *page_size;
             ret = get_phys_addr_lpae(env, ipa, access_type, ARMMMUIdx_Stage2,
                                      phys_ptr, attrs, &s2_prot,
                                      page_size, fi,
                                      cacheattrs != NULL ? &cacheattrs2 : NULL);
             fi->s2addr = ipa;
+            /* An invalidation by address is for all that the larger maps. */
+            if (!ret && *page_size < s1_size) {
+                *page_size = s1_size;
+            }
             /* Combine the S1 and S2 perms.  */
             *prot &= s2_prot;
 

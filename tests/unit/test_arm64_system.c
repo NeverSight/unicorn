@@ -887,6 +887,61 @@ static void test_arm64_absent_table(void)
     }
 }
 
+/* An invalidation by address takes a block with it whose pages stage 2 maps
+ * one by one. The engine's own pages are of 4 KB, as smaller ones would make a
+ * block of each page. */
+static void test_arm64_invalidate_block_over_pages(void)
+{
+    const uint64_t page = 0x201000, block = 0x40000000;
+    uint64_t first, second;
+    uc_engine *uc;
+    Taken taken;
+
+    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_A57));
+    OK(uc_ctl_set_page_size(uc, 0x1000));
+    OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Size, UC_PROT_READ | UC_PROT_WRITE));
+    start_walk(uc, &granules[0]);
+    /* Stage 2: the first 2 MB as they are, then a page in each of two blocks.
+     * It has pages alone, as a large block would be invalidated with all. */
+    write_quad(uc, table_at(4), (table_at(4) + 0x1000) | 3);
+    write_quad(uc, table_at(4) + 0x1000, (table_at(4) + 0x2000) | 3);
+    for (uint64_t n = 0; n < 512; n++) {
+        write_quad(uc, table_at(4) + 0x2000 + n * 8, n << 12 | 0x7ff);
+    }
+    write_quad(uc, table_at(4) + 8, table_at(5) | 3);
+    write_quad(uc, table_at(5), table_at(6) | 3);
+    write_quad(uc, table_at(5) + 8, table_at(7) | 3);
+    write_quad(uc, table_at(6) + 8, Data | 0x7ff);
+    write_quad(uc, table_at(7) + 8, (Data + 0x1000) | 0x7ff);
+    write_quad(uc, Data, 0x1111);
+    write_quad(uc, Data + 0x1000, 0x2222);
+    /* Stage 1: 2 MB as they are, then a block */
+    write_quad(uc, table_at(2), Descriptor);
+    write_quad(uc, table_at(2) + 8, block | Descriptor);
+    write_sys(uc, VTCR_EL2, 1ull << 31 | 2 << 16 | 1 << 6 | 24);
+    write_sys(uc, VTTBR_EL2, table_at(4));
+    write_sys(uc, SCR_EL3, ScrNS | ScrRW);
+    write_sys(uc, HCR_EL2, 1ull << 31 | 1);
+    write_reg(uc, UC_ARM64_REG_PSTATE, EL1h);
+    write_reg(uc, UC_ARM64_REG_X0, page);
+    write_reg(uc, UC_ARM64_REG_X1, block | 0x200000 | Descriptor);
+    write_reg(uc, UC_ARM64_REG_X4, table_at(2) + 8);
+    write_reg(uc, UC_ARM64_REG_X5, 0x200);
+    /* ldr x3, [x0]; str x1, [x4]; dsb ish; tlbi vae1, x5; dsb ish; isb;
+     * ldr x6, [x0] */
+    taken = RUN(uc, 0xf9400003, 0xf9000081, 0xd5033b9f, 0xd5088725, 0xd5033b9f,
+                0xd5033fdf, 0xf9400006);
+    first = read_reg(uc, UC_ARM64_REG_X3);
+    second = read_reg(uc, UC_ARM64_REG_X6);
+    TEST_CHECK(!taken.calls && first == 0x1111 && second == 0x2222);
+    TEST_MSG("%u exceptions, the first %u at %" PRIx64 "; read %" PRIx64
+             ", then %" PRIx64,
+             taken.calls, taken.number, taken.pc, first, second);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -906,4 +961,5 @@ TEST_LIST = {
     {"test_arm64_block_descriptors", test_arm64_block_descriptors},
     {"test_arm64_physical_address_size", test_arm64_physical_address_size},
     {"test_arm64_absent_table", test_arm64_absent_table},
+    {"test_arm64_invalidate_block_over_pages", test_arm64_invalidate_block_over_pages},
     {NULL, NULL}};
