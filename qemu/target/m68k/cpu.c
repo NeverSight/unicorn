@@ -24,7 +24,8 @@
    Modified by NeverD contributors, 2026-12-25: A7 is the user stack pointer
    at first.
    Modified by NeverD contributors, 2026-12-26: do_unaligned_access.
-   Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line. */
+   Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line; the
+   reset of the FPU is a function. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -54,18 +55,12 @@ static void m68k_cpu_reset(CPUState *dev)
     M68kCPU *cpu = M68K_CPU(s);
     M68kCPUClass *mcc = M68K_CPU_GET_CLASS(cpu);
     CPUM68KState *env = &cpu->env;
-    floatx80 nan = floatx80_default_nan(NULL);
-    int i;
 
     mcc->parent_reset(dev);
 
     memset(env, 0, offsetof(CPUM68KState, end_reset_fields));
     cpu_m68k_set_sr(env, SR_S | SR_I);
-    for (i = 0; i < 8; i++) {
-        env->fregs[i].d = nan;
-    }
-    cpu_m68k_set_fpcr(env, 0);
-    env->fpsr = 0;
+    cpu_m68k_reset_fpu(env);
 
     /* TODO: We should set PC from the interrupt vector.  */
     env->pc = 0;

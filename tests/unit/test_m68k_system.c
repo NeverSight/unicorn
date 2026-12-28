@@ -1168,6 +1168,352 @@ static void test_m68k_fmove_operands(void)
     }
 }
 
+/* The state frames of the models with a floating-point unit */
+enum { LineFEmulator = 11, FormatError = 14, Fpsr = 0x0f0000f8 };
+
+static const struct FrameRow {
+    int model;
+    uint8_t length; /* of an idle frame */
+    uint8_t null;   /* and of a null frame */
+    uint32_t idle;  /* the first long word of an idle frame */
+    uint32_t bad;   /* and one that the model does not know */
+    bool steps;     /* fsave -(An), frestore (An)+ */
+} frames[] = {
+    {UC_CPU_M68K_M68020, 60, 4, 0x1f380000, 0x1f180000, true},
+    {UC_CPU_M68K_M68030, 60, 4, 0x1f380000, 0x41000000, true},
+    {UC_CPU_M68K_M68040, 4, 4, 0x41000000, 0x1f380000, true},
+    {UC_CPU_M68K_M68060, 12, 12, 0x00006000, 0x00004100, true},
+    {UC_CPU_M68K_CFV4E, 16, 16, 0x05000000, 0x41000000, false},
+};
+
+/* How many bytes from address on are not 0xcc any more */
+static unsigned written(uc_engine *uc, uint32_t address)
+{
+    uint8_t b[128];
+    unsigned n = 0;
+
+    OK(uc_mem_read(uc, address, b, sizeof(b)));
+    while (n < sizeof(b) && b[n] != 0xcc) {
+        n++;
+    }
+    return n;
+}
+
+static void fill(uc_engine *uc, uint32_t address)
+{
+    uint8_t b[128];
+
+    memset(b, 0xcc, sizeof(b));
+    OK(uc_mem_write(uc, address, b, sizeof(b)));
+}
+
+/* The frame of a new engine's unit is an idle one, for its registers are not
+ * those of a reset. FRESTORE of a null frame resets the unit, and until an
+ * instruction uses it FSAVE stores a null frame. */
+static void test_m68k_fsave(void)
+{
+    static const uint8_t save[] = {0xf3, 0x10};             /* fsave (%a0) */
+    static const uint8_t move[] = {0xf2, 0x00, 0x00, 0x80}; /* fmove fp0,fp1 */
+    static const uint8_t restore[] = {0xf3, 0x51};          /* frestore (%a1) */
+    static const uint8_t nan[] = {0xff, 0xff, 0xff, 0xff, 0xff,
+                                  0xff, 0xff, 0xff, 0xff, 0x7f};
+
+    for (size_t i = 0; i < COUNT(frames); i++) {
+        uc_engine *uc = open_model(frames[i].model, save, sizeof(save));
+        uint8_t fp0[10];
+        uint32_t fpcr, fpsr, fpiar, first;
+        unsigned length;
+
+        OK(uc_mem_write(uc, Code + 0x100, move, sizeof(move)));
+        OK(uc_mem_write(uc, Code + 0x200, restore, sizeof(restore)));
+        write_reg(uc, UC_M68K_REG_A0, Data);
+        write_reg(uc, UC_M68K_REG_A1, Data + 0x100);
+
+        for (int round = 0; round < 3; round++) {
+            fill(uc, Data);
+            OK(uc_emu_start(uc, Code, Code + sizeof(save), 0, 0));
+            first = read_long(uc, Data);
+            length = written(uc, Data);
+            TEST_CHECK(first == frames[i].idle && length == frames[i].length);
+            TEST_MSG("model %d, round %d: an idle frame begins with %x and has "
+                     "%u bytes",
+                     frames[i].model, round, first, length);
+
+            memset(fp0, 0, sizeof(fp0));
+            OK(uc_reg_write(uc, UC_M68K_REG_FP0, fp0));
+            write_reg(uc, UC_M68K_REG_FPCR, 0x10);
+            write_reg(uc, UC_M68K_REG_FPSR, Fpsr);
+            write_reg(uc, UC_M68K_REG_FPIAR, 0x1234);
+            write_long(uc, Data + 0x100, 0);
+            OK(uc_emu_start(uc, Code + 0x200, Code + 0x202, 0, 0));
+            OK(uc_reg_read(uc, UC_M68K_REG_FP0, fp0));
+            fpcr = read_reg(uc, UC_M68K_REG_FPCR);
+            fpsr = read_reg(uc, UC_M68K_REG_FPSR);
+            fpiar = read_reg(uc, UC_M68K_REG_FPIAR);
+            TEST_CHECK(!memcmp(fp0, nan, sizeof(nan)) && !fpcr && !fpsr &&
+                       !fpiar);
+            TEST_MSG("model %d, reset by a null frame: FPCR %x, FPSR %x, "
+                     "FPIAR %x",
+                     frames[i].model, fpcr, fpsr, fpiar);
+
+            for (int again = 0; again < 2; again++) {
+                fill(uc, Data);
+                OK(uc_emu_start(uc, Code, Code + sizeof(save), 0, 0));
+                first = read_long(uc, Data);
+                length = written(uc, Data);
+                TEST_CHECK(first == 0 && length == frames[i].null);
+                TEST_MSG("model %d, round %d: a null frame begins with %x and "
+                         "has %u bytes",
+                         frames[i].model, round, first, length);
+            }
+            OK(uc_emu_start(uc, Code + 0x100, Code + 0x104, 0, 0));
+        }
+
+        /* What the API writes is no state of a reset either. */
+        OK(uc_emu_start(uc, Code + 0x200, Code + 0x202, 0, 0));
+        OK(uc_reg_write(uc, UC_M68K_REG_FP0, fp0));
+        OK(uc_emu_start(uc, Code, Code + sizeof(save), 0, 0));
+        TEST_CHECK(read_long(uc, Data) == frames[i].idle);
+        OK(uc_close(uc));
+    }
+}
+
+/* fsave -(%a7) and frestore (%a7)+ step over the frame that it is, and an
+ * idle frame leaves the registers alone. */
+static void test_m68k_fsave_on_the_stack(void)
+{
+    /* fmove.l #0x10, %fpcr; fsave -(%a7); frestore (%a7)+ */
+    static const uint8_t code[] = {0xf2, 0x3c, 0x90, 0x00, 0x00, 0x00,
+                                   0x00, 0x10, 0xf3, 0x27, 0xf3, 0x5f};
+
+    for (size_t i = 0; i < COUNT(frames); i++) {
+        uc_engine *uc = open_model(frames[i].model, code, sizeof(code));
+        Taken taken = {0};
+        uint32_t a7;
+        uc_hook hook;
+
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1,
+                       0));
+        OK(uc_emu_start(uc, frames[i].steps ? Code : Code + 8, Code + 10, 0,
+                        0));
+        a7 = read_reg(uc, UC_M68K_REG_A7);
+        if (!frames[i].steps) {
+            /* ColdFire has none of these modes. */
+            TEST_CHECK(taken.calls == 1 && taken.number[0] == LineFEmulator &&
+                       taken.pc[0] == Code + 8 && a7 == Stack + 0x100);
+            OK(uc_close(uc));
+            continue;
+        }
+        TEST_CHECK(taken.calls == 0 && a7 == Stack + 0x100 - frames[i].length &&
+                   read_long(uc, a7) == frames[i].idle);
+        TEST_MSG("model %d: %u exceptions, the first %u at %x, A7 %x",
+                 frames[i].model, taken.calls, taken.number[0], taken.pc[0],
+                 a7);
+        OK(uc_emu_start(uc, Code + 10, Code + 12, 0, 0));
+        TEST_CHECK(taken.calls == 0 &&
+                   read_reg(uc, UC_M68K_REG_A7) == Stack + 0x100 &&
+                   read_reg(uc, UC_M68K_REG_FPCR) == 0x10);
+
+        /* The null frame, as a program begins with the unit */
+        write_long(uc, Stack + 0x100, 0);
+        OK(uc_emu_start(uc, Code + 10, Code + 12, 0, 0));
+        TEST_CHECK(taken.calls == 0 &&
+                   read_reg(uc, UC_M68K_REG_A7) ==
+                       Stack + 0x100 + frames[i].null &&
+                   read_reg(uc, UC_M68K_REG_FPCR) == 0);
+        OK(uc_close(uc));
+    }
+}
+
+/* A frame that the model does not know is a format error, and the registers
+ * stay. A fault in the middle of a frame has done nothing either. */
+static void test_m68k_fsave_errors(void)
+{
+    /* frestore (%a7)+ or (%a0); fsave (%a0) */
+    static const uint8_t code[] = {0xf3, 0x5f, 0xf3, 0x50, 0xf3, 0x10};
+
+    for (size_t i = 0; i < COUNT(frames); i++) {
+        const int first = frames[i].steps ? 0 : 2;
+        uc_engine *uc = open_model(frames[i].model, code, sizeof(code));
+        Taken taken = {0};
+        uc_hook hook;
+
+        write_reg(uc, UC_M68K_REG_FPCR, 0x10);
+        write_reg(uc, UC_M68K_REG_A0, Stack + 0x100);
+        write_long(uc, Stack + 0x100, frames[i].bad);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1,
+                       0));
+        OK(uc_emu_start(uc, Code + first, Code + first + 2, 0, 0));
+        TEST_CHECK(taken.calls == 1 && taken.number[0] == FormatError &&
+                   taken.pc[0] == Code + first &&
+                   read_reg(uc, UC_M68K_REG_A7) == Stack + 0x100 &&
+                   read_reg(uc, UC_M68K_REG_FPCR) == 0x10);
+        TEST_MSG("model %d: %u exceptions, the first %u at %x", frames[i].model,
+                 taken.calls, taken.number[0], taken.pc[0]);
+
+        if (frames[i].length > 4) {
+            const uint32_t at = Data + Size - 4;
+
+            write_long(uc, at, 0x5a5a5a5a);
+            write_reg(uc, UC_M68K_REG_A0, at);
+            uc_assert_err(UC_ERR_WRITE_UNMAPPED,
+                          uc_emu_start(uc, Code + 4, Code + 6, 0, 0));
+            TEST_CHECK(read_long(uc, at) == 0x5a5a5a5a);
+            TEST_CHECK(read_reg(uc, UC_M68K_REG_FPCR) == 0x10);
+            write_long(uc, at, frames[i].idle);
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_emu_start(uc, Code + 2, Code + 4, 0, 0));
+            TEST_CHECK(read_reg(uc, UC_M68K_REG_FPCR) == 0x10);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* What brings the unit out of the state of a reset: on the 68040 no
+ * conditional instruction, on a ColdFire no store of its registers. */
+static void test_m68k_first_use_of_the_fpu(void)
+{
+    static const struct {
+        const char *name;
+        uint8_t code[4];
+        bool m68020, m68040, m68060, coldfire;
+    } rows[] = {
+        {"fnop", {0xf2, 0x80, 0, 0}, true, false, true, true},
+        {"fmove.l %fpcr, (%a0)",
+         {0xf2, 0x10, 0xb0, 0},
+         true,
+         true,
+         true,
+         false},
+        {"fmovem %fp0, (%a0)",
+         {0xf2, 0x10, 0xf0, 0x80},
+         true,
+         true,
+         true,
+         false},
+        {"fmovem (%a0), %fp0",
+         {0xf2, 0x10, 0xd0, 0x80},
+         true,
+         true,
+         true,
+         true},
+        {"ftst %fp0", {0xf2, 0x00, 0x00, 0x3a}, true, true, true, true},
+        {"nop; nop", {0x4e, 0x71, 0x4e, 0x71}, false, false, false, false},
+        {"fsave (%a0); nop",
+         {0xf3, 0x10, 0x4e, 0x71},
+         false,
+         false,
+         false,
+         false},
+    };
+
+    for (size_t i = 0; i < COUNT(rows) * COUNT(frames); i++) {
+        const size_t row = i / COUNT(frames);
+        const struct FrameRow *model = &frames[i % COUNT(frames)];
+        const bool uses =
+            !model->steps                        ? rows[row].coldfire
+            : model->model == UC_CPU_M68K_M68040 ? rows[row].m68040
+            : model->model == UC_CPU_M68K_M68060 ? rows[row].m68060
+                                                 : rows[row].m68020;
+        /* frestore (%a2); the row; fsave (%a1) */
+        uint8_t code[8] = {0xf3, 0x52, 0, 0, 0, 0, 0xf3, 0x11};
+        uc_engine *uc;
+        uint32_t first;
+
+        memcpy(code + 2, rows[row].code, 4);
+        uc = open_model(model->model, code, sizeof(code));
+        write_reg(uc, UC_M68K_REG_A0, Data);
+        write_reg(uc, UC_M68K_REG_A1, Data + 0x100);
+        write_reg(uc, UC_M68K_REG_A2, Data + 0x200);
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        first = read_long(uc, Data + 0x100);
+        TEST_CHECK(first == (uses ? model->idle : 0));
+        TEST_MSG("model %d behind %s: the frame begins with %x", model->model,
+                 rows[row].name, first);
+        OK(uc_close(uc));
+    }
+}
+
+/* The 68060 takes the exception of an EXCP frame at the next instruction of
+ * the unit, until FSAVE has it back. */
+static void test_m68k_pending_exception(void)
+{
+    enum { FirstVector = 48 };
+    /* frestore (%a0); nop; fnop; fsave (%a1); fnop */
+    static const uint8_t code[] = {0xf3, 0x50, 0x4e, 0x71, 0xf2, 0x80, 0x00,
+                                   0x00, 0xf3, 0x11, 0xf2, 0x80, 0x00, 0x00};
+
+    for (int vector = 0; vector < 8; vector++) {
+        uc_engine *uc = open_model(UC_CPU_M68K_M68060, code, sizeof(code));
+        Taken taken = {0};
+        uc_hook hook;
+
+        write_long(uc, Data, 0x4000e000 | vector);
+        write_long(uc, Data + 4, 0x12345678);
+        write_long(uc, Data + 8, 0x9abcdef0);
+        write_reg(uc, UC_M68K_REG_A0, Data);
+        write_reg(uc, UC_M68K_REG_A1, Data + 0x100);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1,
+                       0));
+        for (int i = 0; i < 2; i++) {
+            OK(uc_emu_start(uc, Code + i * 4, Code + sizeof(code), 0, 0));
+            TEST_CHECK(taken.calls == i + 1 &&
+                       taken.number[i] == FirstVector + vector &&
+                       taken.pc[i] == Code + 4);
+            TEST_MSG("vector %d: %u exceptions, the last %u at %x", vector,
+                     taken.calls, taken.number[i], taken.pc[i]);
+        }
+        OK(uc_emu_start(uc, Code + 8, Code + sizeof(code), 0, 0));
+        TEST_CHECK(taken.calls == 2 &&
+                   read_long(uc, Data + 0x100) == (0x4000e000 | vector) &&
+                   read_long(uc, Data + 0x104) == 0x12345678 &&
+                   read_long(uc, Data + 0x108) == 0x9abcdef0);
+        /* and the unit is idle again */
+        OK(uc_emu_start(uc, Code + 8, Code + 10, 0, 0));
+        TEST_CHECK(read_long(uc, Data + 0x100) == 0x6000);
+        OK(uc_close(uc));
+    }
+}
+
+/* A ColdFire has FPCR and FPSR in the frame: FSAVE clears FPCR, and FRESTORE
+ * brings both back. The format tells of an enabled exception. */
+static void test_m68k_coldfire_state_frame(void)
+{
+    static const struct {
+        uint32_t fpcr, fpsr, format;
+    } rows[] = {
+        {0x0010, 0x0f0000f8, 0x05000010}, {0x4000, 0x00002000, 0x05004000},
+        {0x8000, 0x0000ff00, 0xe5008000}, {0x4000, 0x0000ff00, 0xe5064000},
+        {0x7f10, 0x00003f00, 0xe5077f10}, {0x2200, 0x00002200, 0xe5042200},
+        {0x1200, 0x00001200, 0xe5051200}, {0x0a00, 0x00000a00, 0xe5030a00},
+        {0x0600, 0x00000600, 0xe5020600}, {0x0200, 0x00000200, 0xe5010200},
+    };
+    /* fsave 8(%a0); frestore 8(%a0) */
+    static const uint8_t code[] = {0xf3, 0x28, 0x00, 0x08,
+                                   0xf3, 0x68, 0x00, 0x08};
+
+    for (size_t i = 0; i < COUNT(rows); i++) {
+        uc_engine *uc = open_model(UC_CPU_M68K_CFV4E, code, sizeof(code));
+        uint32_t format, fpsr;
+
+        write_reg(uc, UC_M68K_REG_A0, Data);
+        write_reg(uc, UC_M68K_REG_FPCR, rows[i].fpcr);
+        write_reg(uc, UC_M68K_REG_FPSR, rows[i].fpsr);
+        OK(uc_emu_start(uc, Code, Code + 4, 0, 0));
+        format = read_long(uc, Data + 8);
+        fpsr = read_long(uc, Data + 20);
+        TEST_CHECK(format == rows[i].format && fpsr == rows[i].fpsr &&
+                   read_reg(uc, UC_M68K_REG_FPCR) == 0);
+        TEST_MSG("FPCR %x, FPSR %x: the frame has %x and %x", rows[i].fpcr,
+                 rows[i].fpsr, format, fpsr);
+        write_reg(uc, UC_M68K_REG_FPSR, 0);
+        OK(uc_emu_start(uc, Code + 4, Code + 8, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_M68K_REG_FPCR) == rows[i].fpcr &&
+                   read_reg(uc, UC_M68K_REG_FPSR) == rows[i].fpsr);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_m68k_move_to_sr_changes_stack", test_m68k_move_to_sr_changes_stack},
     {"test_m68k_macsr_to_ccr", test_m68k_macsr_to_ccr},
@@ -1187,4 +1533,10 @@ TEST_LIST = {
     {"test_m68k_fmove_keeps_condition_codes", test_m68k_fmove_keeps_condition_codes},
     {"test_m68k_fcmp_flags", test_m68k_fcmp_flags},
     {"test_m68k_fmove_operands", test_m68k_fmove_operands},
+    {"test_m68k_fsave", test_m68k_fsave},
+    {"test_m68k_fsave_on_the_stack", test_m68k_fsave_on_the_stack},
+    {"test_m68k_fsave_errors", test_m68k_fsave_errors},
+    {"test_m68k_first_use_of_the_fpu", test_m68k_first_use_of_the_fpu},
+    {"test_m68k_pending_exception", test_m68k_pending_exception},
+    {"test_m68k_coldfire_state_frame", test_m68k_coldfire_state_frame},
     {NULL, NULL}};

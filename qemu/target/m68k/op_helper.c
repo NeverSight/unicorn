@@ -27,16 +27,15 @@
    errors of the 68000; the format error of RTE, and the frames of the
    68060. */
 /* Modified by NeverD contributors, 2026-12-27: CAS2 with one register for
-   both operands. */
+   both operands; the state frames of FSAVE and FRESTORE. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
 
-
-/* RTE at a stack frame that the model does not know: it leaves the frame and
- * every register as they are. */
+/* RTE or FRESTORE at a frame that the model does not know: it leaves the frame
+ * and every register as they are. */
 static void QEMU_NORETURN format_error(CPUM68KState *env, uintptr_t ra)
 {
     CPUState *cs = env_cpu(env);
@@ -745,11 +744,11 @@ void HELPER(divsll)(CPUM68KState *env, int numr, int regr, int32_t den,
 }
 
 /* We're executing in a serial context -- no need to be atomic.  */
-/* CAS2 stores two operands. A fault at the second store has the instruction
- * start over, and must find the first operand as it was: it is checked before
- * either is stored. */
-static void cas2_check_store(CPUM68KState *env, uint32_t addr, int size,
-                             uintptr_t ra)
+/* An instruction with several stores: a fault at a later one has it start
+ * over, and must find memory as it was. So all are checked before the first.
+ * The operand is not longer than a page. */
+static void check_store(CPUM68KState *env, uint32_t addr, int size,
+                        uintptr_t ra)
 {
     const int mmu_idx = cpu_mmu_index(env, false);
     const int size1 = MIN(size, (int)-(addr | TARGET_PAGE_MASK));
@@ -776,7 +775,7 @@ void HELPER(cas2w)(CPUM68KState *env, uint32_t regs, uint32_t a1, uint32_t a2)
     l1 = cpu_lduw_data_ra(env, a1, ra);
     l2 = cpu_lduw_data_ra(env, a2, ra);
     if (l1 == c1 && l2 == c2) {
-        cas2_check_store(env, a2, 2, ra);
+        check_store(env, a2, 2, ra);
         cpu_stw_data_ra(env, a1, u1, ra);
         cpu_stw_data_ra(env, a2, u2, ra);
     }
@@ -841,7 +840,7 @@ static void do_cas2l(CPUM68KState *env, uint32_t regs, uint32_t a1, uint32_t a2,
         l1 = cpu_ldl_data_ra(env, a1, ra);
         l2 = cpu_ldl_data_ra(env, a2, ra);
         if (l1 == c1 && l2 == c2) {
-            cas2_check_store(env, a2, 4, ra);
+            check_store(env, a2, 4, ra);
             cpu_stl_data_ra(env, a1, u1, ra);
             cpu_stl_data_ra(env, a2, u2, ra);
         }
@@ -868,6 +867,164 @@ void HELPER(cas2l_parallel)(CPUM68KState *env, uint32_t regs, uint32_t a1,
                             uint32_t a2)
 {
     do_cas2l(env, regs, a1, a2, true);
+}
+
+/*
+ * The state frames of FSAVE and FRESTORE, with what a program does not see of
+ * the FPU otherwise. No instruction is ever in progress here, so the unit is
+ * idle, or as the last null frame has left it. The 68020 and 68030 have a
+ * 68882 as their coprocessor. M68000PRM, B.3; MC68040UM, 9.8; MC68060UM, 6.7;
+ * MCF5475RM, 6.6.2.
+ */
+enum {
+    FPU_NULL = 0x00,         /* in the byte that the model has the format in */
+    FPU_IDLE_68882 = 0x1f38, /* the version, and the bytes that follow */
+    FPU_IDLE_68040 = 0x4100,
+    FPU_IDLE_68060 = 0x60,
+    FPU_EXCP_68060 = 0xe0,
+    FPU_IDLE_COLDFIRE = 0x05,
+    FPU_EXCP_COLDFIRE = 0xe5,
+
+    FPU_FRAME_WORDS = 15, /* the longest */
+};
+
+/* The format of a ColdFire's frame and the vector in it: that of the enabled
+ * exception with the highest priority that FPSR has */
+static uint32_t coldfire_fpu_format(CPUM68KState *env)
+{
+    static const struct {
+        uint16_t bit;
+        uint8_t vector;
+    } exceptions[] = {
+        {0x8000, 0}, /* BSUN */
+        {0x4000, 6}, /* INAN */
+        {0x0100, 7}, /* IDE */
+        {0x2000, 4}, /* OPERR */
+        {0x1000, 5}, /* OVFL */
+        {0x0800, 3}, /* UNFL */
+        {0x0400, 2}, /* DZ */
+        {0x0200, 1}, /* INEX */
+    };
+    const uint32_t pending = env->fpsr & env->fpcr;
+
+    for (int i = 0; i < ARRAY_SIZE(exceptions); i++) {
+        if (pending & exceptions[i].bit) {
+            return FPU_EXCP_COLDFIRE << 8 | exceptions[i].vector;
+        }
+    }
+    return FPU_IDLE_COLDFIRE << 8;
+}
+
+/* Makes the frame and returns its length in long words. */
+static int fpu_state_frame(CPUM68KState *env, uint32_t *frame)
+{
+    const bool null = env->tb_flags & TB_FLAGS_FPU_NULL;
+
+    memset(frame, 0, FPU_FRAME_WORDS * sizeof(*frame));
+    if (!m68k_feature(env, M68K_FEATURE_M68000)) {
+        if (!null) {
+            frame[0] = coldfire_fpu_format(env) << 16 | env->fpcr;
+            frame[3] = cpu_m68k_get_fpsr(env);
+        }
+        return 4;
+    }
+    if (m68k_feature(env, M68K_FEATURE_M68060)) {
+        if (env->tb_flags & TB_FLAGS_FPU_PENDING) {
+            memcpy(frame, env->fpu_frame, sizeof(env->fpu_frame));
+        } else if (!null) {
+            frame[0] = FPU_IDLE_68060 << 8;
+        }
+        return 3;
+    }
+    if (null) {
+        return 1;
+    }
+    if (m68k_feature(env, M68K_FEATURE_M68040)) {
+        frame[0] = (uint32_t)FPU_IDLE_68040 << 16;
+        return 1;
+    }
+    frame[0] = (uint32_t)FPU_IDLE_68882 << 16;
+    frame[14] = 0x08000000; /* BIU flags: no exception is pending */
+    return 15;
+}
+
+/* Stores the frame, below addr if the mode is -(An), and returns its
+ * address. */
+uint32_t HELPER(fsave)(CPUM68KState *env, uint32_t addr, uint32_t below)
+{
+    uint32_t frame[FPU_FRAME_WORDS];
+    const int words = fpu_state_frame(env, frame);
+    uintptr_t ra = GETPC();
+
+    if (below) {
+        addr -= words * 4;
+    }
+    check_store(env, addr, words * 4, ra);
+    for (int i = 0; i < words; i++) {
+        cpu_stl_data_ra(env, addr + i * 4, frame[i], ra);
+    }
+    env->tb_flags &= ~TB_FLAGS_FPU_PENDING;
+    if (!m68k_feature(env, M68K_FEATURE_M68000)) {
+        cpu_m68k_set_fpcr(env, 0);
+    }
+    return addr;
+}
+
+/* Loads a frame and returns the address behind it. */
+uint32_t HELPER(frestore)(CPUM68KState *env, uint32_t addr)
+{
+    uintptr_t ra = GETPC();
+    const bool coldfire = !m68k_feature(env, M68K_FEATURE_M68000);
+    const bool is_060 = m68k_feature(env, M68K_FEATURE_M68060);
+    const bool is_040 = m68k_feature(env, M68K_FEATURE_M68040);
+    uint32_t frame[FPU_FRAME_WORDS];
+    uint32_t format;
+    bool null, known;
+    int words;
+
+    frame[0] = cpu_ldl_data_ra(env, addr, ra);
+    if (coldfire) {
+        format = frame[0] >> 24;
+        known = format == FPU_IDLE_COLDFIRE || format == FPU_EXCP_COLDFIRE;
+        words = 4;
+    } else if (is_060) {
+        format = frame[0] >> 8 & 0xff;
+        known = format == FPU_IDLE_68060 || format == FPU_EXCP_68060;
+        words = 3;
+    } else {
+        format = frame[0] >> 24;
+        known = frame[0] >> 16 == (is_040 ? FPU_IDLE_68040 : FPU_IDLE_68882);
+        words = format == FPU_NULL || is_040 ? 1 : 15;
+    }
+    null = format == FPU_NULL;
+    if (!null && !known) {
+        /* So are the frames of an unfinished instruction, that a 68040 and a
+         * 68882 have too: none comes from here. */
+        format_error(env, ra);
+    }
+    for (int i = 1; i < words && !null; i++) {
+        frame[i] = cpu_ldl_data_ra(env, addr + i * 4, ra);
+    }
+
+    if (null) {
+        cpu_m68k_reset_fpu(env);
+        return addr + words * 4;
+    }
+    env->tb_flags &= ~(TB_FLAGS_FPU_NULL | TB_FLAGS_FPU_PENDING);
+    if (coldfire) {
+        cpu_m68k_set_fpcr(env, frame[0]);
+        cpu_m68k_set_fpsr(env, frame[3]);
+    } else if (is_060 && format == FPU_EXCP_68060) {
+        env->tb_flags |= TB_FLAGS_FPU_PENDING;
+        memcpy(env->fpu_frame, frame, sizeof(env->fpu_frame));
+    }
+    return addr + words * 4;
+}
+
+/* The exception that FRESTORE has left, at the next instruction of the FPU */
+void HELPER(raise_fpu_pending)(CPUM68KState *env)
+{
+    raise_exception(env, EXCP_FP_BSUN + (env->fpu_frame[0] & 7));
 }
 
 struct bf_data {

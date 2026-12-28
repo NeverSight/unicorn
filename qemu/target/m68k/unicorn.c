@@ -8,7 +8,8 @@
    its own name. */
 /* Modified by NeverD contributors, 2026-12-27: what the TLB has of other
    tables goes when the registers of a translation change; VBR; CACR has the
-   bits of the model. */
+   bits of the model; the FPU is in use when one of its registers is
+   written. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -175,6 +176,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         memcpy(&env->fregs[regid - UC_M68K_REG_FP0].l.lower, value, 8);
         memcpy(&env->fregs[regid - UC_M68K_REG_FP0].l.upper,
                (const char *)value + 8, 2);
+        env->tb_flags &= ~TB_FLAGS_FPU_NULL;
     } else {
         switch (regid) {
         default:
@@ -261,15 +263,18 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             /* as FMOVE to FPCR: the rounding mode and precision too */
             CHECK_REG_TYPE(uint32_t);
             cpu_m68k_set_fpcr(env, *(uint32_t *)value);
+            env->tb_flags &= ~TB_FLAGS_FPU_NULL;
             break;
         case UC_M68K_REG_FPSR:
             /* as FMOVE to FPSR: the accrued exceptions too */
             CHECK_REG_TYPE(uint32_t);
             cpu_m68k_set_fpsr(env, *(uint32_t *)value);
+            env->tb_flags &= ~TB_FLAGS_FPU_NULL;
             break;
         case UC_M68K_REG_FPIAR:
             CHECK_REG_TYPE(uint32_t);
             env->fpiar = *(uint32_t *)value;
+            env->tb_flags &= ~TB_FLAGS_FPU_NULL;
             break;
         }
     }

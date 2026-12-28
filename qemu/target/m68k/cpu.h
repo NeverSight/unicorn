@@ -26,8 +26,8 @@
    exception; m68k_words_are_aligned; the exception for integer instructions
    that the 68060 leaves to software. */
 /* Modified by NeverD contributors, 2026-12-27: a declaration for MSVC; the
-   state begins at a cache line; CACR, CAAR, BUSCR and PCR; the trace
-   modes. */
+   state begins at a cache line; CACR, CAAR, BUSCR and PCR; the trace modes;
+   the states of the FPU. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -149,6 +149,7 @@ typedef struct CPUM68KState {
     uint32_t caar;  /* 68020 and 68030 */
     uint32_t buscr; /* 68060 */
     uint32_t pcr;   /* 68060: the bits that a program can write */
+    uint32_t fpu_frame[3]; /* that TB_FLAGS_FPU_PENDING is about */
     uint32_t sfc;
     uint32_t dfc;
 
@@ -209,6 +210,7 @@ void cpu_m68k_set_cacr(CPUM68KState *env, uint32_t val);
 void cpu_m68k_set_fpcr(CPUM68KState *env, uint32_t val);
 uint32_t cpu_m68k_get_fpsr(CPUM68KState *env);
 void cpu_m68k_set_fpsr(CPUM68KState *env, uint32_t val);
+void cpu_m68k_reset_fpu(CPUM68KState *env);
 
 
 /*
@@ -612,6 +614,14 @@ typedef M68kCPU ArchCPU;
 #define TB_FLAGS_DFC_S          (1 << TB_FLAGS_DFC_S_BIT)
 #define TB_FLAGS_FPU_OFF_BIT    18
 #define TB_FLAGS_FPU_OFF        (1 << TB_FLAGS_FPU_OFF_BIT)
+/* No instruction has used the FPU since FRESTORE of a null frame. */
+#define TB_FLAGS_FPU_NULL_BIT   19
+#define TB_FLAGS_FPU_NULL       (1 << TB_FLAGS_FPU_NULL_BIT)
+/* FRESTORE has left an exception for the next instruction (68060). */
+#define TB_FLAGS_FPU_PENDING_BIT 20
+#define TB_FLAGS_FPU_PENDING    (1 << TB_FLAGS_FPU_PENDING_BIT)
+#define TB_FLAGS_FPU \
+    (TB_FLAGS_FPU_OFF | TB_FLAGS_FPU_NULL | TB_FLAGS_FPU_PENDING)
 
 /* To be called when SR, SFC or DFC has changed */
 static inline void cpu_m68k_update_tb_flags(CPUM68KState *env)

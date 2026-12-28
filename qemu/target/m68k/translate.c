@@ -43,7 +43,8 @@
    of its page; MOVE to SR from the stack that it changes; MOVE MACSR,CCR; the
    FPU that PCR has off; the trace modes; ColdFire's INTOUCH, CPUSHL and
    WDDATA; FMOVE of the FPU control registers with every operand it has; FMOVE
-   to integers and to memory, and the operands of FMOVEM. */
+   to integers and to memory, and the operands of FMOVEM; FSAVE and FRESTORE
+   of every model. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -155,6 +156,8 @@ typedef struct DisasContext {
     /* The instruction ends in a trace exception, if it is not one of the
      * branches that gen_jmp_tb decides for. */
     bool traced;
+    /* It is the first to use the FPU, see disas_fpu_not_idle. */
+    bool uses_fpu;
 
     // Unicorn
     struct uc_struct *uc;
@@ -5648,6 +5651,12 @@ DISAS_INSN(fpu)
 
     ext = read_im16(env, s);
     opmode = ext & 0x7f;
+    if (!m68k_feature(s->env, M68K_FEATURE_M68000) &&
+        (ext & 0xa000) == 0xa000) {
+        /* A ColdFire does not count FMOVEM to memory and FMOVE from a
+         * control register, see disas_fpu_not_idle. */
+        s->uses_fpu = false;
+    }
     switch ((ext >> 13) & 7) {
     case 0:
         break;
@@ -6170,38 +6179,122 @@ DISAS_INSN(fscc)
     tcg_temp_free(tcg_ctx, tmp);
 }
 
+/* The address of a state frame. FSAVE takes -(An) and the modes that name
+ * memory that can be written, FRESTORE (An)+ and those of the control
+ * instructions. A ColdFire has (An), (d16,An), and FRESTORE (d16,PC). */
+static TCGv gen_fpu_frame_lea(CPUM68KState *env, DisasContext *s, uint16_t insn,
+                              bool save)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const int mode = extract32(insn, 3, 3), reg0 = REG(insn, 0);
+    bool allowed;
+
+    if (!m68k_feature(s->env, M68K_FEATURE_M68000)) {
+        allowed = mode == 2 || mode == 5 || (mode == 7 && reg0 == 2 && !save);
+    } else if (mode == (save ? 4 : 3)) {
+        return AREG(insn, 0);
+    } else {
+        allowed = mode != 7 || reg0 < 2 || !save;
+    }
+    return allowed ? gen_lea(env, s, insn, OS_UNSIZED) : tcg_ctx->NULL_QREG;
+}
+
 DISAS_INSN(frestore)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv addr;
+    TCGv addr, end;
 
     if (IS_USER(s)) {
         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
         return;
     }
-    if (m68k_feature(s->env, M68K_FEATURE_M68040)) {
-        SRC_EA(env, addr, OS_LONG, 0, NULL);
-        /* FIXME: check the state frame */
-    } else {
-        disas_undef(env, s, insn);
+    addr = gen_fpu_frame_lea(env, s, insn, false);
+    if (IS_NULL_QREG(addr)) {
+        gen_invalid_operand(s);
+        return;
     }
+    end = tcg_temp_new(tcg_ctx);
+    gen_helper_frestore(tcg_ctx, end, tcg_ctx->cpu_env, addr);
+    if (extract32(insn, 3, 3) == 3) {
+        tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), end);
+    }
+    tcg_temp_free(tcg_ctx, end);
+    /* TB_FLAGS_FPU */
+    gen_exit_tb(s);
 }
 
 DISAS_INSN(fsave)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const bool below = extract32(insn, 3, 3) == 4;
+    TCGv addr, start;
+
     if (IS_USER(s)) {
         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
         return;
     }
+    addr = gen_fpu_frame_lea(env, s, insn, true);
+    if (IS_NULL_QREG(addr)) {
+        gen_invalid_operand(s);
+        return;
+    }
+    start = tcg_const_i32(tcg_ctx, below);
+    gen_helper_fsave(tcg_ctx, start, tcg_ctx->cpu_env, addr, start);
+    if (below) {
+        tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), start);
+    }
+    tcg_temp_free(tcg_ctx, start);
+    gen_exit_tb(s);
+}
 
-    if (m68k_feature(s->env, M68K_FEATURE_M68040)) {
-        /* always write IDLE */
-        TCGv idle = tcg_const_i32(tcg_ctx, 0x41000000);
-        DEST_EA(env, insn, OS_LONG, idle, NULL);
-        tcg_temp_free(tcg_ctx, idle);
-    } else {
-        disas_undef(env, s, insn);
+/* An instruction has used the FPU after a null frame. */
+static void gen_fpu_in_use(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv flags = tcg_temp_new(tcg_ctx);
+
+    tcg_gen_ld_i32(tcg_ctx, flags, tcg_ctx->cpu_env,
+                   offsetof(CPUM68KState, tb_flags));
+    tcg_gen_andi_i32(tcg_ctx, flags, flags, ~TB_FLAGS_FPU_NULL);
+    tcg_gen_st_i32(tcg_ctx, flags, tcg_ctx->cpu_env,
+                   offsetof(CPUM68KState, tb_flags));
+    tcg_temp_free(tcg_ctx, flags);
+}
+
+/* An instruction that finds the FPU not just idle, see TB_FLAGS_FPU */
+static void disas_fpu_not_idle(CPUM68KState *env, DisasContext *s,
+                               uint16_t insn)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const uint32_t flags = s->base.tb->flags;
+    const bool frame = (insn & 0xff80) == 0xf300; /* FSAVE, FRESTORE */
+    const bool conditional = (insn & 0xffc0) != 0xf200;
+
+    if (flags & TB_FLAGS_FPU_OFF) {
+        disas_undef_fpu(env, s, insn);
+        return;
+    }
+    if (flags & TB_FLAGS_FPU_PENDING && !frame) {
+        update_cc_op(s);
+        tcg_gen_movi_i32(tcg_ctx, QREG_PC, s->base.pc_next);
+        gen_helper_raise_fpu_pending(tcg_ctx, tcg_ctx->cpu_env);
+        s->base.is_jmp = DISAS_NORETURN;
+        return;
+    }
+
+    /* The first instruction behind a null frame, but the conditional ones do
+     * not count on the 68040. */
+    s->uses_fpu = flags & TB_FLAGS_FPU_NULL && !frame &&
+                  !(conditional && m68k_feature(env, M68K_FEATURE_M68040));
+    if (s->uses_fpu && conditional) {
+        gen_fpu_in_use(s); /* before it leaves the block */
+    }
+    ((disas_proc)env->opcode_table[insn])(env, s, insn);
+    if (s->uses_fpu && s->base.is_jmp == DISAS_NEXT) {
+        if (!conditional) {
+            gen_fpu_in_use(s); /* when it has no fault */
+        }
+        s->base.is_jmp = DISAS_TOO_MANY;
     }
 }
 
@@ -7037,6 +7130,7 @@ static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->align = m68k_words_are_aligned(env) ? MO_ALIGN_2 : MO_UNALN;
     dc->leaves_page = false;
     dc->traced = false;
+    dc->uses_fpu = false;
     init_release_array(dc);
     if (dc->base.tb->flags & TB_FLAGS_TRACE_ANY) {
         dc->base.max_insns = 1;
@@ -7215,10 +7309,9 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         tcg_set_insn_start_param(dc->insn_start_op, 1, CC_OP_DYNAMIC);
     }
 
-    if (unlikely(dc->base.tb->flags & TB_FLAGS_FPU_OFF) &&
+    if (unlikely(dc->base.tb->flags & TB_FLAGS_FPU) &&
         (insn & 0xfe00) == 0xf200) {
-        /* An instruction of the floating-point unit, which PCR has off */
-        disas_undef_fpu(env, dc, insn);
+        disas_fpu_not_idle(env, dc, insn);
     } else {
         ((disas_proc)env->opcode_table[insn])(env, dc, insn);
     }

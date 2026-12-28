@@ -25,7 +25,8 @@
    FPSR with the accrued exceptions; the quotient byte of FMOD and FREM;
    FETOXM1. */
 /* Modified by NeverD contributors, 2026-12-27: FMOVE to integers; FCMP of
-   operands that are equal, and of quiet NaNs. */
+   operands that are equal, and of quiet NaNs; the state that a reset
+   leaves. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -359,6 +360,19 @@ void cpu_m68k_set_fpsr(CPUM68KState *env, uint32_t val)
 {
     env->fpsr = val;
     set_float_exception_flags(fpsr_accrued_to_host(val), &env->fp_status);
+}
+
+/* The state that a reset and FRESTORE of a null frame leave */
+void cpu_m68k_reset_fpu(CPUM68KState *env)
+{
+    for (int i = 0; i < 8; i++) {
+        env->fregs[i].d = floatx80_default_nan(NULL);
+    }
+    cpu_m68k_set_fpcr(env, 0);
+    cpu_m68k_set_fpsr(env, 0);
+    env->fpiar = 0;
+    env->tb_flags &= ~TB_FLAGS_FPU_PENDING;
+    env->tb_flags |= TB_FLAGS_FPU_NULL;
 }
 
 uint32_t HELPER(get_fpsr)(CPUM68KState *env)
