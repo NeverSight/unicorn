@@ -33,7 +33,8 @@
    Modified by NeverD contributors, 2026-12-26: an instruction that crosses
    into the next page begins a block; the condition codes of the I/O
    instructions; the registers of CDSG have even numbers.
-   Modified by NeverD contributors, 2026-12-27: the access-register mode. */
+   Modified by NeverD contributors, 2026-12-27: the access-register mode; the
+   condition code in what EXTRACT PSW stores. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -2597,11 +2598,16 @@ static DisasJumpType op_epsw(DisasContext *s, DisasOps *o)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int r1 = get_field(s, r1);
     int r2 = get_field(s, r2);
-    TCGv_i64 t = tcg_temp_new_i64(tcg_ctx);
+    TCGv_i64 t = tcg_temp_new_i64(tcg_ctx), cc;
 
     /* Note the "subsequently" in the PoO, which implies a defined result
        if r1 == r2.  Thus we cannot defer these writes to an output hook.  */
+    gen_op_calc_cc(s);
+    cc = tcg_temp_new_i64(tcg_ctx);
+    tcg_gen_extu_i32_i64(tcg_ctx, cc, tcg_ctx->cc_op);
     tcg_gen_shri_i64(tcg_ctx, t, tcg_ctx->psw_mask, 32);
+    tcg_gen_deposit_i64(tcg_ctx, t, t, cc, 12, 2);
+    tcg_temp_free_i64(tcg_ctx, cc);
     store_reg32_i64(tcg_ctx, r1, t);
     if (r2 != 0) {
         store_reg32_i64(tcg_ctx, r2, tcg_ctx->psw_mask);

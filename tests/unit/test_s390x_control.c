@@ -1,0 +1,209 @@
+/* Original tests of what a control program of s390x does and of what goes
+ * with it: status words and condition codes, the prefix, real addresses,
+ * storage keys. NeverD contributors, 2026-12-27.
+ * Licensed under the same terms as the Unicorn unit tests. */
+#include "unicorn_test.h"
+
+enum {
+    Page = 0x1000,
+    Code = 0x2000,
+    Data = 0x3000, /* what R4 has */
+    Next = 0x2040, /* where status words that are loaded go on */
+    Spare = 0x8000,
+    Segments = 0x10000,
+    Table = 0x14000, /* the page table of the first MB */
+    Memory = 0x40000,
+
+    Any = -1, /* condition code */
+};
+
+#define AMODE64 UINT64_C(0x180000000)
+#define AMODE31 UINT64_C(0x080000000)
+#define PROBLEM UINT64_C(0x0001000000000000)
+#define DAT UINT64_C(0x0400000000000000)
+#define SPACE(N) ((uint64_t)(N) << 46) /* 2: the secondary, 3: the home one */
+#define KEY(N) ((uint64_t)(N) << 52)
+#define CC(N) ((uint64_t)(N) << 44)
+#define SMALLEST (UINT64_C(1) << 63)
+
+struct program {
+    const char *name;
+    int length;
+    uint8_t code[32];
+    uint64_t before[4]; /* R0 to R3 */
+    uint64_t after[4];
+    int cc;            /* at the end, or Any */
+    uint8_t data[16];  /* at Data */
+    uint64_t mask;     /* of the status word, 0 for AMODE64 */
+    uint64_t end_mask; /* without the condition code, 0: the same */
+    uint64_t end;      /* 0: behind the program, or anywhere */
+    uint64_t until;    /* where the run would stop, 0: at END */
+    uint64_t cr0, cr3;
+    bool exception;
+};
+
+static void write_word(uc_engine *UC, uint64_t Address, uint64_t Value)
+{
+    Value = BEINT64(Value);
+    OK(uc_mem_write(UC, Address, &Value, sizeof(Value)));
+}
+
+/* Memory whose virtual addresses are its real ones in all address spaces, and
+ * a program with R4 at its data. */
+static uc_engine *start(const uint8_t *Program, size_t Length)
+{
+    static const int Spaces[] = {UC_S390X_REG_CR1, UC_S390X_REG_CR7,
+                                 UC_S390X_REG_CR13};
+    const uint64_t Origin = Segments, R4 = Data, Mask = AMODE64;
+    uc_engine *UC;
+
+    OK(uc_open(UC_ARCH_S390X, UC_MODE_BIG_ENDIAN, &UC));
+    OK(uc_ctl_set_cpu_model(UC, UC_CPU_S390X_MAX));
+    OK(uc_mem_map(UC, 0, Memory, UC_PROT_ALL));
+    OK(uc_mem_write(UC, Code, Program, Length));
+    for (unsigned I = 0; I < 512; I++) {
+        write_word(UC, Segments + I * 8, I ? 0x20 : Table);
+    }
+    for (unsigned I = 0; I < 256; I++) {
+        write_word(UC, Table + I * 8,
+                   I * Page < Memory ? I * Page : I * Page | 0x400);
+    }
+    for (unsigned I = 0; I < sizeof(Spaces) / sizeof(*Spaces); I++) {
+        OK(uc_reg_write(UC, Spaces[I], &Origin));
+    }
+    OK(uc_reg_write(UC, UC_S390X_REG_R4, &R4));
+    OK(uc_reg_write(UC, UC_S390X_REG_PSWM, &Mask));
+    return UC;
+}
+
+static void run_programs(const struct program *Programs, size_t Count)
+{
+    for (const struct program *P = Programs; P < Programs + Count; P++) {
+        uc_engine *UC = start(P->code, P->length);
+        const uint64_t Behind = Code + P->length;
+        const uint64_t End = P->end ? P->end : Behind;
+        const uint64_t Until = P->until       ? P->until
+                               : P->exception ? Behind
+                                              : End;
+        const uint64_t Mask = P->mask ? P->mask : AMODE64;
+        uint64_t Value;
+        uc_err Err;
+
+        OK(uc_mem_write(UC, Data, P->data, sizeof(P->data)));
+        for (int I = 0; I < 4; I++) {
+            OK(uc_reg_write(UC, UC_S390X_REG_R0 + I, &P->before[I]));
+        }
+        OK(uc_reg_write(UC, UC_S390X_REG_CR0, &P->cr0));
+        OK(uc_reg_write(UC, UC_S390X_REG_CR3, &P->cr3));
+        OK(uc_reg_write(UC, UC_S390X_REG_PSWM, &Mask));
+        Err = uc_emu_start(UC, Code, Until, 0, 0);
+        TEST_CHECK(Err == (P->exception ? UC_ERR_EXCEPTION : UC_ERR_OK));
+        TEST_MSG("%s: %s", P->name, uc_strerror(Err));
+        for (int I = 0; I < 4; I++) {
+            OK(uc_reg_read(UC, UC_S390X_REG_R0 + I, &Value));
+            TEST_CHECK(Value == P->after[I]);
+            TEST_MSG("%s: R%d is %016" PRIx64 ", not %016" PRIx64, P->name, I,
+                     Value, P->after[I]);
+        }
+        OK(uc_reg_read(UC, UC_S390X_REG_PSWM, &Value));
+        TEST_CHECK((Value & ~CC(3)) ==
+                   ((P->end_mask ? P->end_mask : Mask) & ~CC(3)));
+        TEST_MSG("%s: the mask is %016" PRIx64, P->name, Value);
+        TEST_CHECK(P->cc == Any || (Value & CC(3)) == CC(P->cc));
+        TEST_MSG("%s: condition code %d", P->name, (int)(Value >> 44) & 3);
+        OK(uc_reg_read(UC, UC_S390X_REG_PC, &Value));
+        TEST_CHECK(Value == End || (P->exception && !P->end));
+        TEST_MSG("%s: at %" PRIx64, P->name, Value);
+        OK(uc_close(UC));
+    }
+}
+
+#define RUN(PROGRAMS)                                                          \
+    run_programs(PROGRAMS, sizeof(PROGRAMS) / sizeof(*PROGRAMS))
+
+/* The condition codes of sums and differences, all pairs of the values around
+ * the ends of the numbers. */
+static void test_s390x_overflow(void)
+{
+    static const uint64_t Values[] = {
+        0,
+        1,
+        2,
+        UINT64_C(0x7fffffff),
+        UINT64_C(0x80000000),
+        UINT64_C(0x80000001),
+        UINT64_C(0xffffffff),
+        SMALLEST - 1,
+        SMALLEST,
+        SMALLEST + 1,
+        UINT64_MAX - 1,
+        UINT64_MAX,
+    };
+    /* AR, SR, AGR, SGR %r1,%r2 */
+    static const uint8_t Programs[4][4] = {{0x1a, 0x12},
+                                           {0x1b, 0x12},
+                                           {0xb9, 0x08, 0x00, 0x12},
+                                           {0xb9, 0x09, 0x00, 0x12}};
+    const unsigned Count = sizeof(Values) / sizeof(*Values);
+
+    for (unsigned Kind = 0; Kind < 4; Kind++) {
+        const unsigned Length = Kind < 2 ? 2 : 4;
+        const uint64_t Low = Kind < 2 ? UINT32_MAX : UINT64_MAX;
+        const uint64_t Sign = Low ^ (Low >> 1);
+        uc_engine *UC = start(Programs[Kind], Length);
+
+        for (unsigned I = 0; I < Count * Count; I++) {
+            const uint64_t A = Values[I / Count], B = Values[I % Count];
+            const uint64_t Sum = (Kind & 1 ? A - B : A + B) & Low;
+            /* the operands have one sign and the result has the other */
+            const bool Over =
+                ((Kind & 1 ? A ^ B : ~(A ^ B)) & (A ^ Sum) & Sign) != 0;
+            const int Expected = Over ? 3 : !Sum ? 0 : Sum & Sign ? 1 : 2;
+            uint64_t Result = A, Mask;
+
+            OK(uc_reg_write(UC, UC_S390X_REG_R1, &Result));
+            OK(uc_reg_write(UC, UC_S390X_REG_R2, &B));
+            OK(uc_emu_start(UC, Code, Code + Length, 0, 0));
+            OK(uc_reg_read(UC, UC_S390X_REG_R1, &Result));
+            OK(uc_reg_read(UC, UC_S390X_REG_PSWM, &Mask));
+            TEST_CHECK(Result == ((A & ~Low) | Sum));
+            TEST_CHECK((int)(Mask >> 44 & 3) == Expected);
+            TEST_MSG("%u: %" PRIx64 ", %" PRIx64 ": %d instead of %d", Kind, A,
+                     B, (int)(Mask >> 44 & 3), Expected);
+        }
+        OK(uc_close(UC));
+    }
+}
+
+/* CR %r2,%r3 and EPSW %r1,%r2 or EPSW %r1,%r0, which stores one word */
+static void test_s390x_extract_psw(void)
+{
+    static const struct program Programs[] = {
+        {"a high one",
+         6,
+         {0x19, 0x23, 0xb9, 0x8d, 0x00, 0x12},
+         {7, UINT64_MAX, UINT64_C(0x500000002), 1},
+         {7, UINT64_C(0xffffffff00002001), UINT64_C(0x580000000), 1},
+         2},
+        {"a low one",
+         6,
+         {0x19, 0x23, 0xb9, 0x8d, 0x00, 0x10},
+         {7, UINT64_MAX, 1, 2},
+         {7, UINT64_C(0xffffffff00001001), 1, 2},
+         1},
+        {"an equal one, 31 bits",
+         6,
+         {0x19, 0x23, 0xb9, 0x8d, 0x00, 0x12},
+         {7, 0, 2, 2},
+         {7, UINT64_C(0x04000000), UINT64_C(0x80000000), 2},
+         0,
+         {0},
+         DAT | AMODE31},
+    };
+
+    RUN(Programs);
+}
+
+TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
+             {"test_s390x_extract_psw", test_s390x_extract_psw},
+             {NULL, NULL}};
