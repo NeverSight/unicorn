@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-27: system registers are looked up
+   by the CPU. */
 #ifndef TARGET_ARM_TRANSLATE_H
 #define TARGET_ARM_TRANSLATE_H
 
@@ -52,7 +54,7 @@ typedef struct DisasContext {
     int current_el;
     /* Debug target exception level for single-step exceptions */
     int debug_target_el;
-    GHashTable *cp_regs;
+    ARMCPU *cpu;       /* whose system registers they are */
     uint64_t features; /* CPU features bits */
     /* Because unallocated encodings generate different exception syndrome
      * information from traps due to FP being disabled, we can't do a single

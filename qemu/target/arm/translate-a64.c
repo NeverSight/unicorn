@@ -24,7 +24,9 @@
  * immediate) and across-lanes encodings; the common short sequence
  * compression instructions.
  * Modified by NeverD contributors, 2026-12-25: where the hook of an
- * instruction leaves the run; the end of a run calls no WFI hook. */
+ * instruction leaves the run; the end of a run calls no WFI hook.
+ * Modified by NeverD contributors, 2026-12-27: system registers are looked up
+ * by the CPU. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -1842,9 +1844,9 @@ static void handle_sys(DisasContext *s, uint32_t insn, bool isread,
         }
     }
 
-    ri = get_arm_cp_reginfo(s->cp_regs,
-                            ENCODE_AA64_CP_REG(CP_REG_ARM64_SYSREG_CP,
-                                               crn, crm, op0, op1, op2));
+    ri =
+        get_arm_cp_reginfo(s->cpu, ENCODE_AA64_CP_REG(CP_REG_ARM64_SYSREG_CP,
+                                                      crn, crm, op0, op1, op2));
 
     if (!ri) {
         /* Unknown register; this might be a guest error or a QEMU
@@ -14857,7 +14859,7 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->unpriv = FIELD_EX32(tb_flags, TBFLAG_A64, UNPRIV);
     dc->vec_len = 0;
     dc->vec_stride = 0;
-    dc->cp_regs = arm_cpu->cp_regs;
+    dc->cpu = arm_cpu;
     dc->features = env->features;
 
     /* Single step state. The code-generation logic here is:

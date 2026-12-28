@@ -29,7 +29,9 @@
    last; a run can stop inside an IT block; the end of a run calls no WFI
    hook.
    Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome; LDC
-   and STC of a coprocessor register are undefined. */
+   and STC of a coprocessor register are undefined.
+   Modified by NeverD contributors, 2026-12-27: system registers are looked up
+   by the CPU. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -7303,8 +7305,8 @@ static int disas_coproc_insn(DisasContext *s, uint32_t insn)
     isread = (insn >> 20) & 1;
     rt = (insn >> 12) & 0xf;
 
-    ri = get_arm_cp_reginfo(s->cp_regs,
-            ENCODE_CP_REG(cpnum, is64, s->ns, crn, crm, opc1, opc2));
+    ri = get_arm_cp_reginfo(
+        s->cpu, ENCODE_CP_REG(cpnum, is64, s->ns, crn, crm, opc1, opc2));
     if (ri) {
         bool need_exit_tb;
 
@@ -11431,7 +11433,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
             dc->vec_stride = FIELD_EX32(tb_flags, TBFLAG_A32, VECSTRIDE);
         }
     }
-    dc->cp_regs = cpu->cp_regs;
+    dc->cpu = cpu;
     dc->features = env->features;
 
     /* Single step state. The code-generation logic here is:

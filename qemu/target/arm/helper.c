@@ -9,7 +9,8 @@
 /* Modified by NeverD contributors, 2026-12-23: ID_AA64ISAR2_EL1 reads the
    CPU's value.
    Modified by NeverD contributors, 2026-12-27: subregions inside a page; TLBI
-   by address with tags; addresses while EL1 has no MMU. */
+   by address with tags; addresses while EL1 has no MMU; registers of wildcards
+   are made when they are looked up. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -6096,29 +6097,25 @@ static void define_pmu_regs(ARMCPU *cpu)
     define_one_arm_cp_reg(cpu, &pmcr);
     define_one_arm_cp_reg(cpu, &pmcr64);
     for (i = 0; i < pmcrn; i++) {
-        char *pmevcntr_name = g_strdup_printf("PMEVCNTR%d", i);
-        char *pmevcntr_el0_name = g_strdup_printf("PMEVCNTR%d_EL0", i);
-        char *pmevtyper_name = g_strdup_printf("PMEVTYPER%d", i);
-        char *pmevtyper_el0_name = g_strdup_printf("PMEVTYPER%d_EL0", i);
         ARMCPRegInfo pmev_regs[] = {
-            { .name = pmevcntr_name, .cp = 15, .crn = 14,
+            { .name = "PMEVCNTR", .cp = 15, .crn = 14,
               .crm = 8 | (3 & (i >> 3)), .opc1 = 0, .opc2 = i & 7,
               .access = PL0_RW, .type = ARM_CP_IO | ARM_CP_ALIAS,
               .readfn = pmevcntr_readfn, .writefn = pmevcntr_writefn,
               .accessfn = pmreg_access },
-            { .name = pmevcntr_el0_name, .state = ARM_CP_STATE_AA64,
+            { .name = "PMEVCNTR_EL0", .state = ARM_CP_STATE_AA64,
               .opc0 = 3, .opc1 = 3, .crn = 14, .crm = 8 | (3 & (i >> 3)),
               .opc2 = i & 7, .access = PL0_RW, .accessfn = pmreg_access,
               .type = ARM_CP_IO,
               .readfn = pmevcntr_readfn, .writefn = pmevcntr_writefn,
               .raw_readfn = pmevcntr_rawread,
               .raw_writefn = pmevcntr_rawwrite },
-            { .name = pmevtyper_name, .cp = 15, .crn = 14,
+            { .name = "PMEVTYPER", .cp = 15, .crn = 14,
               .crm = 12 | (3 & (i >> 3)), .opc1 = 0, .opc2 = i & 7,
               .access = PL0_RW, .type = ARM_CP_IO | ARM_CP_ALIAS,
               .readfn = pmevtyper_readfn, .writefn = pmevtyper_writefn,
               .accessfn = pmreg_access },
-            { .name = pmevtyper_el0_name, .state = ARM_CP_STATE_AA64,
+            { .name = "PMEVTYPER_EL0", .state = ARM_CP_STATE_AA64,
               .opc0 = 3, .opc1 = 3, .crn = 14, .crm = 12 | (3 & (i >> 3)),
               .opc2 = i & 7, .access = PL0_RW, .accessfn = pmreg_access,
               .type = ARM_CP_IO,
@@ -6127,10 +6124,6 @@ static void define_pmu_regs(ARMCPU *cpu)
             REGINFO_SENTINEL
         };
         define_arm_cp_regs(cpu, pmev_regs);
-        g_free(pmevcntr_name);
-        g_free(pmevcntr_el0_name);
-        g_free(pmevtyper_name);
-        g_free(pmevtyper_el0_name);
     }
     if (cpu_isar_feature(aa32_pmu_8_1, cpu)) {
         ARMCPRegInfo v81_pmu_regs[] = {
@@ -7474,20 +7467,56 @@ void register_cp_regs_for_features(ARMCPU *cpu)
     }
 }
 
-static void add_cpreg_to_hashtable(ARMCPU *cpu, const ARMCPRegInfo *r,
-                                   void *opaque, int state, int secstate,
-                                   int crm, int opc1, int opc2,
-                                   const char *name)
+/* A copy of R that lives as long as the CPU, and the place for its key */
+static ARMCPRegInfo *new_cp_reg(ARMCPU *cpu, const ARMCPRegInfo *r,
+                                uint32_t **key)
+{
+    ARMCPRegBlock *b = cpu->cp_reg_blocks;
+
+    if (b == NULL || b->used == ARRAY_SIZE(b->regs)) {
+        b = g_new(ARMCPRegBlock, 1);
+        b->next = cpu->cp_reg_blocks;
+        b->used = 0;
+        cpu->cp_reg_blocks = b;
+    }
+    *key = &b->keys[b->used];
+    b->regs[b->used] = *r;
+    return &b->regs[b->used++];
+}
+
+#ifndef NDEBUG
+/* Overriding of an existing definition must be explicitly requested. */
+static void check_cp_reg_override(const ARMCPRegInfo *oldreg,
+                                  const ARMCPRegInfo *r)
+{
+    if (!((oldreg->type | r->type) & ARM_CP_OVERRIDE)) {
+        fprintf(stderr,
+                "Register redefined: cp=%d %d bit "
+                "crn=%d crm=%d opc1=%d opc2=%d, "
+                "was %s, now %s\n",
+                r->cp, r->type & ARM_CP_64BIT ? 64 : 32, r->crn, r->crm,
+                r->opc1, r->opc2, oldreg->name, r->name);
+        g_assert_not_reached();
+    }
+}
+#endif
+
+static ARMCPRegInfo *add_cpreg_to_hashtable(ARMCPU *cpu, const ARMCPRegInfo *r,
+                                            void *opaque, int state,
+                                            int secstate, int crm, int opc1,
+                                            int opc2)
 {
     /* Private utility function for define_one_arm_cp_reg_with_opaque():
      * add a single reginfo struct to the hash table.
      */
-    uint32_t *key = g_new(uint32_t, 1);
-    ARMCPRegInfo *r2 = g_memdup(r, sizeof(ARMCPRegInfo));
+    uint32_t *key;
+    ARMCPRegInfo *r2 = new_cp_reg(cpu, r, &key);
+#ifndef NDEBUG
+    const ARMCPRegInfo *oldreg;
+#endif
     int is64 = (r->type & ARM_CP_64BIT) ? 1 : 0;
     int ns = (secstate & ARM_CP_SECSTATE_NS) ? 1 : 0;
 
-    r2->name = g_strdup(name);
     /* Reset the secure state to the specific incoming state.  This is
      * necessary as the register may have been defined with both states.
      */
@@ -7590,24 +7619,118 @@ static void add_cpreg_to_hashtable(ARMCPU *cpu, const ARMCPRegInfo *r,
         // assert(!raw_accessors_invalid(r2));
     }
 
-    /* Overriding of an existing definition must be explicitly
-     * requested.
-     */
-    if (!(r->type & ARM_CP_OVERRIDE)) {
-        ARMCPRegInfo *oldreg;
-        oldreg = g_hash_table_lookup(cpu->cp_regs, key);
-        if (oldreg && !(oldreg->type & ARM_CP_OVERRIDE)) {
-            fprintf(stderr, "Register redefined: cp=%d %d bit "
-                    "crn=%d crm=%d opc1=%d opc2=%d, "
-                    "was %s, now %s\n", r2->cp, 32 + 32 * is64,
-                    r2->crn, r2->crm, r2->opc1, r2->opc2,
-                    oldreg->name, r2->name);
-            g_assert_not_reached();
-        }
+#ifndef NDEBUG
+    oldreg = g_hash_table_lookup(cpu->cp_regs, key);
+    if (oldreg != NULL) {
+        check_cp_reg_override(oldreg, r2);
     }
+#endif
     g_hash_table_insert(cpu->cp_regs, key, r2);
+    return r2;
 }
 
+/*
+ * The registers of R, which are the keys that differ from VALUE in the bits
+ * of ANY only: element 0 is for AArch32, element 1 for AArch64.
+ */
+static void get_cp_reg_keys(const ARMCPRegInfo *r, uint32_t value[2],
+                            uint32_t any[2])
+{
+    const int is64 = (r->type & ARM_CP_64BIT) ? 1 : 0;
+    const int any_crm = r->crm == CP_ANY ? 15 : 0;
+    const int any_opc1 = r->opc1 == CP_ANY ? 7 : 0;
+    const int any_opc2 = r->opc2 == CP_ANY ? 7 : 0;
+    const int crm = any_crm ? 0 : r->crm;
+    const int opc1 = any_opc1 ? 0 : r->opc1;
+    const int opc2 = any_opc2 ? 0 : r->opc2;
+
+    /* No key of that state, for a register that it does not have */
+    value[0] = CP_REG_AA64_MASK;
+    value[1] = 0;
+    any[0] = any[1] = 0;
+    if (r->state != ARM_CP_STATE_AA64) {
+        const int cp = r->state == ARM_CP_STATE_BOTH && !r->cp ? 15 : r->cp;
+
+        value[0] = ENCODE_CP_REG(cp, is64, 0, r->crn, crm, opc1, opc2);
+        any[0] = ENCODE_CP_REG(0, 0, 0, 0, any_crm, any_opc1, any_opc2);
+        if (r->secure == ARM_CP_SECSTATE_NS) {
+            value[0] |= CP_REG_NS_MASK;
+        } else if (r->secure != ARM_CP_SECSTATE_S) {
+            any[0] |= CP_REG_NS_MASK;
+        }
+    }
+    if (r->state != ARM_CP_STATE_AA32) {
+        const int cp = r->state == ARM_CP_STATE_BOTH || !r->cp
+                           ? CP_REG_ARM64_SYSREG_CP
+                           : r->cp;
+
+        value[1] = ENCODE_AA64_CP_REG(cp, r->crn, crm, r->opc0, opc1, opc2);
+        any[1] = ENCODE_AA64_CP_REG(0, 0, any_crm, 0, any_opc1, any_opc2) &
+                 ~CP_REG_AA64_MASK;
+    }
+}
+
+static bool wildcard_covers(const ARMCPRegWildcard *w, uint32_t key)
+{
+    const int aa64 = (key & CP_REG_AA64_MASK) != 0;
+
+    return (key & ~w->any[aa64]) == w->value[aa64];
+}
+
+/* Keeps a definition with wildcards. It replaces what was defined before. */
+static void add_cp_wildcard(ARMCPU *cpu, const ARMCPRegInfo *r, void *opaque)
+{
+    ARMCPRegWildcard *w = g_new(ARMCPRegWildcard, 1);
+    ARMCPRegBlock *b;
+    int i;
+
+    w->reg = *r;
+    if (opaque) {
+        w->reg.opaque = opaque;
+    }
+    get_cp_reg_keys(r, w->value, w->any);
+    for (b = cpu->cp_reg_blocks; b != NULL; b = b->next) {
+        for (i = 0; i < b->used; i++) {
+            if (wildcard_covers(w, b->keys[i])) {
+#ifndef NDEBUG
+                const ARMCPRegInfo *oldreg =
+                    g_hash_table_lookup(cpu->cp_regs, &b->keys[i]);
+
+                if (oldreg != NULL) {
+                    check_cp_reg_override(oldreg, r);
+                }
+#endif
+                g_hash_table_remove(cpu->cp_regs, &b->keys[i]);
+            }
+        }
+    }
+    w->older = cpu->cp_wildcards;
+    cpu->cp_wildcards = w;
+}
+
+/* Makes the register of KEY by the newest wildcard for it, if there is one. */
+static ARMCPRegInfo *add_cpreg_of_wildcard(ARMCPU *cpu, uint32_t key)
+{
+    const ARMCPRegWildcard *w = cpu->cp_wildcards;
+
+    while (w != NULL && !wildcard_covers(w, key)) {
+        w = w->older;
+    }
+    if (w == NULL) {
+        return NULL;
+    }
+    if (key & CP_REG_AA64_MASK) {
+        return add_cpreg_to_hashtable(
+            cpu, &w->reg, NULL, ARM_CP_STATE_AA64, ARM_CP_SECSTATE_NS,
+            extract32(key, CP_REG_ARM64_SYSREG_CRM_SHIFT, 4),
+            extract32(key, CP_REG_ARM64_SYSREG_OP1_SHIFT, 3),
+            extract32(key, CP_REG_ARM64_SYSREG_OP2_SHIFT, 3));
+    }
+    return add_cpreg_to_hashtable(
+        cpu, &w->reg, NULL, ARM_CP_STATE_AA32,
+        key & CP_REG_NS_MASK ? ARM_CP_SECSTATE_NS : ARM_CP_SECSTATE_S,
+        extract32(key, 7, 4), extract32(key, 3, 4), extract32(key, 0, 3));
+}
 
 void define_one_arm_cp_reg_with_opaque(ARMCPU *cpu,
                                        const ARMCPRegInfo *r, void *opaque)
@@ -7616,7 +7739,9 @@ void define_one_arm_cp_reg_with_opaque(ARMCPU *cpu,
      * We store these in a hashtable because typically
      * there are less than 150 registers in a space which
      * is 16*16*16*8*8 = 262144 in size.
-     * Wildcarding is supported for the crm, opc1 and opc2 fields.
+     * Wildcarding is supported for the crm, opc1 and opc2 fields. Only the
+     * first register of a wildcard is made here, which the reset needs; the
+     * others are made when they are looked up.
      * If a register is defined twice then the second definition is
      * used, so this can be used to define some generic registers and
      * then override them with implementation specific variations.
@@ -7635,13 +7760,11 @@ void define_one_arm_cp_reg_with_opaque(ARMCPU *cpu,
      * bits; the ARM_CP_64BIT* flag applies only to the AArch32 view of
      * the register, if any.
      */
-    int crm, opc1, opc2, state;
-    int crmmin = (r->crm == CP_ANY) ? 0 : r->crm;
-    int crmmax = (r->crm == CP_ANY) ? 15 : r->crm;
-    int opc1min = (r->opc1 == CP_ANY) ? 0 : r->opc1;
-    int opc1max = (r->opc1 == CP_ANY) ? 7 : r->opc1;
-    int opc2min = (r->opc2 == CP_ANY) ? 0 : r->opc2;
-    int opc2max = (r->opc2 == CP_ANY) ? 7 : r->opc2;
+    const int crm = (r->crm == CP_ANY) ? 0 : r->crm;
+    const int opc1 = (r->opc1 == CP_ANY) ? 0 : r->opc1;
+    const int opc2 = (r->opc2 == CP_ANY) ? 0 : r->opc2;
+    int state;
+
     /* 64 bit registers have only CRm and Opc1 fields */
     assert(!((r->type & ARM_CP_64BIT) && (r->opc2 || r->crn)));
     /* op0 only exists in the AArch64 encodings */
@@ -7710,47 +7833,53 @@ void define_one_arm_cp_reg_with_opaque(ARMCPU *cpu,
     }
     /* Bad type field probably means missing sentinel at end of reg list */
     assert(cptype_valid(r->type));
-    for (crm = crmmin; crm <= crmmax; crm++) {
-        for (opc1 = opc1min; opc1 <= opc1max; opc1++) {
-            for (opc2 = opc2min; opc2 <= opc2max; opc2++) {
-                for (state = ARM_CP_STATE_AA32;
-                     state <= ARM_CP_STATE_AA64; state++) {
-                    if (r->state != state && r->state != ARM_CP_STATE_BOTH) {
-                        continue;
-                    }
-                    if (state == ARM_CP_STATE_AA32) {
-                        /* Under AArch32 CP registers can be common
-                         * (same for secure and non-secure world) or banked.
-                         */
-                        char *name;
+#ifndef NDEBUG
+    {
+        uint32_t value[2], any[2];
+        const ARMCPRegWildcard *w;
+        int i;
 
-                        switch (r->secure) {
-                        case ARM_CP_SECSTATE_S:
-                        case ARM_CP_SECSTATE_NS:
-                            add_cpreg_to_hashtable(cpu, r, opaque, state,
-                                                   r->secure, crm, opc1, opc2,
-                                                   r->name);
-                            break;
-                        default:
-                            name = g_strdup_printf("%s_S", r->name);
-                            add_cpreg_to_hashtable(cpu, r, opaque, state,
-                                                   ARM_CP_SECSTATE_S,
-                                                   crm, opc1, opc2, name);
-                            g_free(name);
-                            add_cpreg_to_hashtable(cpu, r, opaque, state,
-                                                   ARM_CP_SECSTATE_NS,
-                                                   crm, opc1, opc2, r->name);
-                            break;
-                        }
-                    } else {
-                        /* AArch64 registers get mapped to non-secure instance
-                         * of AArch32 */
-                        add_cpreg_to_hashtable(cpu, r, opaque, state,
-                                               ARM_CP_SECSTATE_NS,
-                                               crm, opc1, opc2, r->name);
-                    }
+        get_cp_reg_keys(r, value, any);
+        for (w = cpu->cp_wildcards; w != NULL; w = w->older) {
+            for (i = 0; i < 2; i++) {
+                /* Not where neither of them has a register of that state. */
+                if (((value[i] & CP_REG_AA64_MASK) != 0) == i &&
+                    !((value[i] ^ w->value[i]) & ~(any[i] | w->any[i]))) {
+                    check_cp_reg_override(&w->reg, r);
                 }
             }
+        }
+    }
+#endif
+    if (r->crm == CP_ANY || r->opc1 == CP_ANY || r->opc2 == CP_ANY) {
+        add_cp_wildcard(cpu, r, opaque);
+    }
+    for (state = ARM_CP_STATE_AA32; state <= ARM_CP_STATE_AA64; state++) {
+        if (r->state != state && r->state != ARM_CP_STATE_BOTH) {
+            continue;
+        }
+        if (state == ARM_CP_STATE_AA32) {
+            /* Under AArch32 CP registers can be common
+             * (same for secure and non-secure world) or banked.
+             */
+            switch (r->secure) {
+            case ARM_CP_SECSTATE_S:
+            case ARM_CP_SECSTATE_NS:
+                add_cpreg_to_hashtable(cpu, r, opaque, state, r->secure, crm,
+                                       opc1, opc2);
+                break;
+            default:
+                add_cpreg_to_hashtable(cpu, r, opaque, state, ARM_CP_SECSTATE_S,
+                                       crm, opc1, opc2);
+                add_cpreg_to_hashtable(cpu, r, opaque, state,
+                                       ARM_CP_SECSTATE_NS, crm, opc1, opc2);
+                break;
+            }
+        } else {
+            /* AArch64 registers get mapped to non-secure instance
+             * of AArch32 */
+            add_cpreg_to_hashtable(cpu, r, opaque, state, ARM_CP_SECSTATE_NS,
+                                   crm, opc1, opc2);
         }
     }
 }
@@ -7803,9 +7932,11 @@ void modify_arm_cp_regs(ARMCPRegInfo *regs, const ARMCPRegUserSpaceInfo *mods)
     }
 }
 
-const ARMCPRegInfo *get_arm_cp_reginfo(GHashTable *cpregs, uint32_t encoded_cp)
+const ARMCPRegInfo *get_arm_cp_reginfo(ARMCPU *cpu, uint32_t encoded_cp)
 {
-    return g_hash_table_lookup(cpregs, &encoded_cp);
+    const ARMCPRegInfo *ri = g_hash_table_lookup(cpu->cp_regs, &encoded_cp);
+
+    return ri != NULL ? ri : add_cpreg_of_wildcard(cpu, encoded_cp);
 }
 
 void arm_cp_write_ignore(CPUARMState *env, const ARMCPRegInfo *ri,

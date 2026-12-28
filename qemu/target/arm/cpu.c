@@ -20,7 +20,8 @@
 
 /* Modified by NeverD contributors, 2026-12-23: M-class mode keeps the
    M-profile model chosen.
-   Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line. */
+   Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line; no
+   second reset without assertions. */
 
 #include "cpu.h"
 #include "internals.h"
@@ -124,6 +125,7 @@ static void cp_reg_reset(gpointer key, gpointer value, gpointer opaque)
     }
 }
 
+#ifndef NDEBUG
 static void cp_reg_check_reset(gpointer key, gpointer value,  gpointer opaque)
 {
     /* Purely an assertion check: we've already done reset once,
@@ -132,24 +134,19 @@ static void cp_reg_check_reset(gpointer key, gpointer value,  gpointer opaque)
      * both try to reset the same state field but to different values.
      */
     ARMCPRegInfo *ri = value;
-#ifndef NDEBUG
     ARMCPU *cpu = opaque;
     uint64_t oldvalue, newvalue;
-#endif
 
     if (ri->type & (ARM_CP_SPECIAL | ARM_CP_ALIAS | ARM_CP_NO_RAW)) {
         return;
     }
 
-#ifndef NDEBUG
     oldvalue = read_raw_cp_reg(&cpu->env, ri);
-#endif
     cp_reg_reset(key, value, opaque);
-#ifndef NDEBUG
     newvalue = read_raw_cp_reg(&cpu->env, ri);
     assert(oldvalue == newvalue);
-#endif
 }
+#endif
 
 static void arm_cpu_reset(CPUState *dev)
 {
@@ -163,7 +160,9 @@ static void arm_cpu_reset(CPUState *dev)
     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
 
     g_hash_table_foreach(cpu->cp_regs, cp_reg_reset, cpu);
+#ifndef NDEBUG
     g_hash_table_foreach(cpu->cp_regs, cp_reg_check_reset, cpu);
+#endif
 
     env->vfp.xregs[ARM_VFP_FPSID] = cpu->reset_fpsid;
     env->vfp.xregs[ARM_VFP_MVFR0] = cpu->isar.mvfr0;
@@ -617,20 +616,6 @@ static uint64_t arm_cpu_mp_affinity(int idx, uint8_t clustersz)
     return (Aff1 << ARM_AFF1_SHIFT) | Aff0;
 }
 
-static void cpreg_hashtable_data_destroy(gpointer data)
-{
-    /*
-     * Destroy function for cpu->cp_regs hashtable data entries.
-     * We must free the name string because it was g_strdup()ed in
-     * add_cpreg_to_hashtable(). It's OK to cast away the 'const'
-     * from r->name because we know we definitely allocated it.
-     */
-    ARMCPRegInfo *r = data;
-
-    g_free((void *)r->name);
-    g_free(r);
-}
-
 void arm_cpu_initfn(struct uc_struct *uc, CPUState *obj)
 {
     ARMCPU *cpu = ARM_CPU(obj);
@@ -638,8 +623,7 @@ void arm_cpu_initfn(struct uc_struct *uc, CPUState *obj)
 
     env->uc = uc;
     cpu_set_cpustate_pointers(cpu);
-    cpu->cp_regs = g_hash_table_new_full(g_int_hash, g_int_equal,
-                                         g_free, cpreg_hashtable_data_destroy);
+    cpu->cp_regs = g_hash_table_new(g_int_hash, g_int_equal);
 
     QLIST_INIT(&cpu->pre_el_change_hooks);
     QLIST_INIT(&cpu->el_change_hooks);

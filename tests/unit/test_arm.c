@@ -1280,6 +1280,105 @@ static void test_arm_context_regs(void)
     OK(uc_close(uc));
 }
 
+/*
+ * Definitions of system registers may have wildcards. Any register of one is
+ * found, and of two definitions for a register the later one counts, whether
+ * it is the one with the wildcard or the other.
+ */
+static void test_arm_cp_reg_wildcards(void)
+{
+#define MCR(rt, op1, crn, crm, op2)                                            \
+    (0xee000f10u | (op1) << 21 | (crn) << 16 | (rt) << 12 | (op2) << 5 | (crm))
+#define MRC(rt, op1, crn, crm, op2) (MCR(rt, op1, crn, crm, op2) | 1u << 20)
+    /* DACR has any op1, CRm and op2. */
+    const uint32_t dacr[] = {MCR(0, 5, 3, 9, 6), MRC(1, 0, 3, 0, 0),
+                             MRC(2, 2, 3, 1, 7)};
+    /* On the TI925T, DFSR replaces the registers of CRn = 5 ... */
+    const uint32_t dfsr[] = {MCR(0, 0, 5, 0, 0), MRC(1, 0, 5, 0, 1),
+                             MRC(2, 3, 5, 7, 4)};
+    /* ... and those of CRn = 0 replace one that ignores all writes. */
+    const uint32_t midr[] = {MCR(0, 0, 0, 0, 0), MCR(0, 4, 0, 9, 5),
+                             MRC(1, 0, 0, 0, 0)};
+    const uint32_t none[] = {MRC(1, 4, 0, 9, 5)};
+    /* Its cache operations replace those that do nothing: they clear IMAX. */
+    const uint32_t imax[] = {MCR(0, 0, 15, 2, 0), MCR(0, 0, 7, 5, 3),
+                             MRC(1, 0, 15, 2, 0)};
+#undef MCR
+#undef MRC
+    const struct {
+        int model;
+        const uint32_t *code;
+        size_t size;
+        uc_arm_cp_reg reg; /* which the interface reads */
+        uint32_t r1, r2;
+        uc_err err;
+    } cases[] = {
+        {UC_CPU_ARM_CORTEX_A8,
+         dacr,
+         sizeof(dacr),
+         {15, 0, 0, 3, 4, 3, 1},
+         0x55555555,
+         0x55555555,
+         UC_ERR_OK},
+        {UC_CPU_ARM_TI925T,
+         dfsr,
+         sizeof(dfsr),
+         {15, 0, 0, 5, 2, 6, 3},
+         0x55555555,
+         0x55555555,
+         UC_ERR_OK},
+        {UC_CPU_ARM_TI925T,
+         midr,
+         sizeof(midr),
+         {15, 0, 0, 0, 0, 0, 0},
+         0x54029252,
+         0x11111111,
+         UC_ERR_OK},
+        {UC_CPU_ARM_TI925T,
+         none,
+         sizeof(none),
+         {15, 0, 0, 0, 0, 0, 0},
+         0x11111111,
+         0x11111111,
+         UC_ERR_INSN_INVALID},
+        {UC_CPU_ARM_TI925T,
+         imax,
+         sizeof(imax),
+         {15, 0, 0, 15, 2, 0, 0},
+         0,
+         0x11111111,
+         UC_ERR_OK},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc;
+        uc_arm_cp_reg reg = cases[i].reg;
+        uint32_t r0 = 0x55555555, r1 = 0x11111111, r2 = 0x11111111;
+
+        TEST_CASE_("case %d", (int)i);
+        uc_common_setup(&uc, UC_ARCH_ARM, UC_MODE_ARM,
+                        (const char *)cases[i].code, cases[i].size,
+                        cases[i].model);
+        OK(uc_reg_write(uc, UC_ARM_REG_R0, &r0));
+        OK(uc_reg_write(uc, UC_ARM_REG_R1, &r1));
+        OK(uc_reg_write(uc, UC_ARM_REG_R2, &r2));
+        uc_assert_err(
+            cases[i].err,
+            uc_emu_start(uc, code_start, code_start + cases[i].size, 0, 0));
+        OK(uc_reg_read(uc, UC_ARM_REG_R1, &r1));
+        OK(uc_reg_read(uc, UC_ARM_REG_R2, &r2));
+        TEST_CHECK(r1 == cases[i].r1);
+        TEST_CHECK(r2 == cases[i].r2);
+        TEST_MSG("R1 %08x, R2 %08x", r1, r2);
+        if (cases[i].err == UC_ERR_OK) {
+            OK(uc_reg_read(uc, UC_ARM_REG_CP_REG, &reg));
+            TEST_CHECK_((uint32_t)reg.val == cases[i].r1, "%08x",
+                        (unsigned)reg.val);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_arm_context_regs", test_arm_context_regs},
              {"test_arm_nop", test_arm_nop},
              {"test_arm_thumb_sub", test_arm_thumb_sub},
@@ -1318,4 +1417,5 @@ TEST_LIST = {{"test_arm_context_regs", test_arm_context_regs},
              {"test_arm_context", test_arm_context},
              {"test_arm_context_hw_breakpoint", test_arm_context_hw_breakpoint},
              {"test_arm_context_cp_reg", test_arm_context_cp_reg},
+             {"test_arm_cp_reg_wildcards", test_arm_cp_reg_wildcards},
              {NULL, NULL}};

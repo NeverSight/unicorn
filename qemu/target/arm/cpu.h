@@ -23,7 +23,8 @@
    Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome.
    Modified by NeverD contributors, 2026-12-27: the fields of the ID registers
    and the alignment of the vector registers for MSVC;
-   TARGET_PROTECTS_SUBPAGES; the state begins at a cache line. */
+   TARGET_PROTECTS_SUBPAGES; the state begins at a cache line; registers of
+   wildcards are made when they are looked up. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -740,6 +741,8 @@ struct ARMCPU {
 
     /* Coprocessor information */
     GHashTable *cp_regs;
+    struct ARMCPRegBlock *cp_reg_blocks; /* the memory of its registers */
+    struct ARMCPRegWildcard *cp_wildcards; /* the newest one first */
     /* For marshalling (mostly coprocessor) register state between the
      * kernel and QEMU (for KVM) and between two QEMUs (for migration),
      * we use these arrays.
@@ -2700,7 +2703,44 @@ static inline void define_one_arm_cp_reg(ARMCPU *cpu, const ARMCPRegInfo *regs)
 {
     define_one_arm_cp_reg_with_opaque(cpu, regs, 0);
 }
-const ARMCPRegInfo *get_arm_cp_reginfo(GHashTable *cpregs, uint32_t encoded_cp);
+const ARMCPRegInfo *get_arm_cp_reginfo(ARMCPU *cpu, uint32_t encoded_cp);
+
+/* The memory of registers: a CPU has some hundred, as long as it lives. */
+typedef struct ARMCPRegBlock {
+    struct ARMCPRegBlock *next;
+    int used;
+    uint32_t keys[64];
+    ARMCPRegInfo regs[64];
+} ARMCPRegBlock;
+
+/*
+ * A definition with wildcards. It stands for up to 2048 registers, of which a
+ * program uses one or two, so they are made when they are looked up. Those
+ * are the keys that differ from VALUE in the bits of ANY only.
+ */
+typedef struct ARMCPRegWildcard {
+    struct ARMCPRegWildcard *older;
+    uint32_t value[2]; /* in AArch32 and AArch64 */
+    uint32_t any[2];
+    ARMCPRegInfo reg;
+} ARMCPRegWildcard;
+
+static inline void free_arm_cp_regs(ARMCPU *cpu)
+{
+    g_hash_table_destroy(cpu->cp_regs);
+    while (cpu->cp_reg_blocks != NULL) {
+        ARMCPRegBlock *next = cpu->cp_reg_blocks->next;
+
+        g_free(cpu->cp_reg_blocks);
+        cpu->cp_reg_blocks = next;
+    }
+    while (cpu->cp_wildcards != NULL) {
+        ARMCPRegWildcard *older = cpu->cp_wildcards->older;
+
+        g_free(cpu->cp_wildcards);
+        cpu->cp_wildcards = older;
+    }
+}
 
 /*
  * Definition of an ARM co-processor register as viewed from

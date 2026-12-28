@@ -9,7 +9,9 @@
  * debug registers.
  * Modified by NeverD contributors, 2026-12-27: AArch64 batch reads; what the
  * TLB has of other tables goes when the registers of a translation change.
- * Modified by NeverD contributors, 2026-12-28: live register batches. */
+ * Modified by NeverD contributors, 2026-12-28: live register batches.
+ * Modified by NeverD contributors, 2026-12-27: system registers are looked up
+ * by the CPU. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -85,7 +87,7 @@ static void arm64_release(void *ctx)
     g_free(cpu->cpreg_values);
     g_free(cpu->cpreg_vmstate_indexes);
     g_free(cpu->cpreg_vmstate_values);
-    g_hash_table_destroy(cpu->cp_regs);
+    free_arm_cp_regs(cpu);
 }
 
 static void reg_reset(struct uc_struct *uc)
@@ -107,9 +109,9 @@ static uc_err read_cp_reg(CPUARMState *env, uc_arm64_cp_reg *cp)
     }
 
     cpu = ARM_CPU(env->uc->cpu);
-    ri = get_arm_cp_reginfo(
-        cpu->cp_regs, ENCODE_AA64_CP_REG(CP_REG_ARM64_SYSREG_CP, cp->crn,
-                                         cp->crm, cp->op0, cp->op1, cp->op2));
+    ri = get_arm_cp_reginfo(cpu, ENCODE_AA64_CP_REG(CP_REG_ARM64_SYSREG_CP,
+                                                    cp->crn, cp->crm, cp->op0,
+                                                    cp->op1, cp->op2));
 
     if (!ri) {
         return UC_ERR_ARG;
@@ -146,9 +148,9 @@ static uc_err write_cp_reg(CPUARMState *env, uc_arm64_cp_reg *cp)
     }
 
     cpu = ARM_CPU(env->uc->cpu);
-    ri = get_arm_cp_reginfo(
-        cpu->cp_regs, ENCODE_AA64_CP_REG(CP_REG_ARM64_SYSREG_CP, cp->crn,
-                                         cp->crm, cp->op0, cp->op1, cp->op2));
+    ri = get_arm_cp_reginfo(cpu, ENCODE_AA64_CP_REG(CP_REG_ARM64_SYSREG_CP,
+                                                    cp->crn, cp->crm, cp->op0,
+                                                    cp->op1, cp->op2));
 
     if (!ri) {
         return UC_ERR_ARG;

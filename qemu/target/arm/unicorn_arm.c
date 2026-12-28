@@ -12,7 +12,8 @@
  * are accessible in unprivileged thread mode; writes of CONTROL and of the
  * debug registers.
  * Modified by NeverD contributors, 2026-12-27: what the TLB has of other
- * tables or regions goes when a context is restored. */
+ * tables or regions goes when a context is restored; system registers are
+ * looked up by the CPU. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -100,7 +101,7 @@ static void arm_release(void *ctx)
     g_free(cpu->cpreg_values);
     g_free(cpu->cpreg_vmstate_indexes);
     g_free(cpu->cpreg_vmstate_values);
-    g_hash_table_destroy(cpu->cp_regs);
+    free_arm_cp_regs(cpu);
 }
 
 static void reg_reset(struct uc_struct *uc)
@@ -321,9 +322,8 @@ static uc_err read_cp_reg(CPUARMState *env, uc_arm_cp_reg *cp)
     }
 
     cpu = ARM_CPU(env->uc->cpu);
-    ri = get_arm_cp_reginfo(
-        cpu->cp_regs, ENCODE_CP_REG(cp->cp, cp->is64, ns, cp->crn, cp->crm,
-                                    cp->opc1, cp->opc2));
+    ri = get_arm_cp_reginfo(cpu, ENCODE_CP_REG(cp->cp, cp->is64, ns, cp->crn,
+                                               cp->crm, cp->opc1, cp->opc2));
 
     if (!ri || !uc_arm_cp_reg_readable(ri)) {
         return UC_ERR_ARG;
@@ -350,9 +350,8 @@ static uc_err write_cp_reg(CPUARMState *env, uc_arm_cp_reg *cp)
     }
 
     cpu = ARM_CPU(env->uc->cpu);
-    ri = get_arm_cp_reginfo(
-        cpu->cp_regs, ENCODE_CP_REG(cp->cp, cp->is64, ns, cp->crn, cp->crm,
-                                    cp->opc1, cp->opc2));
+    ri = get_arm_cp_reginfo(cpu, ENCODE_CP_REG(cp->cp, cp->is64, ns, cp->crn,
+                                               cp->crm, cp->opc1, cp->opc2));
 
     if (!ri) {
         return UC_ERR_ARG;
