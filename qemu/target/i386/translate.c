@@ -4232,6 +4232,13 @@ static inline void gen_clear_ymmh(DisasContext *s, int reg)
     tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, off + offsetof(ZMMReg, ZMM_Q(3)));
 }
 
+/* How many registers VZEROUPPER and VZEROALL clear: code of 32 or 16 bits
+ * leaves the ones alone that it cannot name. */
+static int vzero_registers(DisasContext *s)
+{
+    return CODE64(s) ? 16 : 8;
+}
+
 static inline void gen_clear_ymm(DisasContext *s, int reg)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -7057,7 +7064,7 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
             if (s->vex_v != 0) {
                 goto illegal_op;
             }
-            for (reg = 0; reg < CPU_NB_REGS; reg++) {
+            for (reg = 0; reg < vzero_registers(s); reg++) {
                 if (s->vex_l) {
                     gen_clear_ymm(s, reg);
                 } else {
@@ -18975,7 +18982,7 @@ static bool lock_prefix_allowed(CPUX86State *env, DisasContext *s, int b)
  * The vector registers a VEX-encoded instruction writes, for the rule that
  * it clears bits MAXVL-1:256 of them when AVX-512 is enabled, as it clears
  * bits 255:128 in its 128-bit form. DEST gets up to two registers, -1 for
- * none, or 16 for all of XMM0-15. The bytes have been read already.
+ * none, or 16 for those of VZEROUPPER. The bytes have been read already.
  */
 static void vex_vector_destinations(CPUX86State *env, DisasContext *s,
                                     target_ulong pc_start, int dest[2])
@@ -23984,7 +23991,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         vex_vector_destinations(env, s, pc_start, dest);
         for (int i = 0; i < 2; i++) {
             if (dest[i] == 16) {
-                for (int r = 0; r < 16; r++) {
+                for (int r = 0; r < vzero_registers(s); r++) {
                     gen_clear_zmm_hi256(s, r);
                 }
             } else if (dest[i] >= 0) {
