@@ -16,7 +16,7 @@
    page of two stages; what address translation instructions report; the
    illegal execution state; the registers of the debug architecture; the
    identification registers of the models; the performance counters count; the
-   traps to EL2. */
+   traps to EL2; the generic timers. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -2165,10 +2165,9 @@ static CPAccessResult gt_counter_access(CPUARMState *env, int timeridx,
                 return CP_ACCESS_TRAP_EL2;
             }
         } else {
-            /* If HCR_EL2.<E2H> == 0: check CNTHCTL_EL2.EL1PCEN. */
-            if (arm_feature(env, ARM_FEATURE_EL2) &&
-                timeridx == GTIMER_PHYS && !secure &&
-                !extract32(env->cp15.cnthctl_el2, 1, 1)) {
+            /* If HCR_EL2.<E2H> == 0: check CNTHCTL_EL2.EL1PCTEN. */
+            if (arm_feature(env, ARM_FEATURE_EL2) && timeridx == GTIMER_PHYS &&
+                !secure && !extract32(env->cp15.cnthctl_el2, 0, 1)) {
                 return CP_ACCESS_TRAP_EL2;
             }
         }
@@ -2390,11 +2389,22 @@ static void gt_cval_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           int timeridx,
                           uint64_t value)
 {
-#if 0
-    trace_arm_gt_cval_write(timeridx, value);
     env->cp15.c14_timer[timeridx].cval = value;
     gt_recalc_timer(env_archcpu(env), timeridx);
-#endif
+}
+
+static uint64_t do_tval_read(CPUARMState *env, int timeridx, uint64_t offset)
+{
+    return (uint32_t)(env->cp15.c14_timer[timeridx].cval -
+                      (gt_get_countervalue(env) - offset));
+}
+
+static void do_tval_write(CPUARMState *env, int timeridx, uint64_t value,
+                          uint64_t offset)
+{
+    env->cp15.c14_timer[timeridx].cval =
+        gt_get_countervalue(env) - offset + sextract64(value, 0, 32);
+    gt_recalc_timer(env_archcpu(env), timeridx);
 }
 
 static uint64_t gt_tval_read(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2404,13 +2414,11 @@ static uint64_t gt_tval_read(CPUARMState *env, const ARMCPRegInfo *ri,
 
     switch (timeridx) {
     case GTIMER_VIRT:
-    case GTIMER_HYPVIRT:
         offset = gt_virt_cnt_offset(env);
         break;
     }
 
-    return (uint32_t)(env->cp15.c14_timer[timeridx].cval -
-                      (gt_get_countervalue(env) - offset));
+    return do_tval_read(env, timeridx, offset);
 }
 
 static void gt_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2421,37 +2429,35 @@ static void gt_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
 
     switch (timeridx) {
     case GTIMER_VIRT:
-    case GTIMER_HYPVIRT:
         offset = gt_virt_cnt_offset(env);
         break;
     }
 
-    env->cp15.c14_timer[timeridx].cval = gt_get_countervalue(env) - offset +
-                                         sextract64(value, 0, 32);
-    gt_recalc_timer(env_archcpu(env), timeridx);
+    do_tval_write(env, timeridx, value, offset);
+}
+
+/*
+ * Unicorn: no timer of the host sets ISTATUS when the count reaches the value
+ * to compare, so it is found out when the register is read.
+ */
+static uint64_t gt_ctl_read(CPUARMState *env, int timeridx)
+{
+    const ARMGenericTimer *gt = &env->cp15.c14_timer[timeridx];
+    const uint64_t offset = timeridx == GTIMER_VIRT ? env->cp15.cntvoff_el2 : 0;
+    uint64_t ctl = gt->ctl & 3;
+
+    if ((ctl & 1) && gt_get_countervalue(env) - offset >= gt->cval) {
+        ctl |= 4;
+    }
+    return ctl;
 }
 
 static void gt_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
                          int timeridx,
                          uint64_t value)
 {
-#if 0
-    ARMCPU *cpu = env_archcpu(env);
-    uint32_t oldval = env->cp15.c14_timer[timeridx].ctl;
-
-    env->cp15.c14_timer[timeridx].ctl = deposit64(oldval, 0, 2, value);
-    if ((oldval ^ value) & 1) {
-        /* Enable toggled */
-        gt_recalc_timer(cpu, timeridx);
-    } else if ((oldval ^ value) & 2) {
-        /* IMASK toggled: don't need to recalculate,
-         * just set the interrupt line based on ISTATUS
-         */
-        int irqstate = (oldval & 4) && !(value & 2);
-
-        qemu_set_irq(cpu->gt_timer_outputs[timeridx], irqstate);
-    }
-#endif
+    env->cp15.c14_timer[timeridx].ctl = value & 3;
+    gt_recalc_timer(env_archcpu(env), timeridx);
 }
 
 static void gt_phys_timer_reset(CPUARMState *env, const ARMCPRegInfo *ri)
@@ -2474,6 +2480,11 @@ static void gt_phys_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
                                uint64_t value)
 {
     gt_tval_write(env, ri, GTIMER_PHYS, value);
+}
+
+static uint64_t gt_phys_ctl_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return gt_ctl_read(env, GTIMER_PHYS);
 }
 
 static void gt_phys_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2538,7 +2549,7 @@ static uint64_t gt_phys_redir_ctl_read(CPUARMState *env,
                                        const ARMCPRegInfo *ri)
 {
     int timeridx = gt_phys_redir_timeridx(env);
-    return env->cp15.c14_timer[timeridx].ctl;
+    return gt_ctl_read(env, timeridx);
 }
 
 static void gt_phys_redir_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2559,15 +2570,22 @@ static void gt_virt_cval_write(CPUARMState *env, const ARMCPRegInfo *ri,
     gt_cval_write(env, ri, GTIMER_VIRT, value);
 }
 
+/* CNTV_TVAL_EL02 has the offset of CNTVOFF_EL2 always, which CNTV_TVAL_EL0
+ * does without where EL2 is the host's. */
 static uint64_t gt_virt_tval_read(CPUARMState *env, const ARMCPRegInfo *ri)
 {
-    return gt_tval_read(env, ri, GTIMER_VIRT);
+    return do_tval_read(env, GTIMER_VIRT, env->cp15.cntvoff_el2);
 }
 
 static void gt_virt_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
                                uint64_t value)
 {
-    gt_tval_write(env, ri, GTIMER_VIRT, value);
+    do_tval_write(env, GTIMER_VIRT, value, env->cp15.cntvoff_el2);
+}
+
+static uint64_t gt_virt_ctl_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return gt_ctl_read(env, GTIMER_VIRT);
 }
 
 static void gt_virt_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2617,7 +2635,7 @@ static uint64_t gt_virt_redir_ctl_read(CPUARMState *env,
                                        const ARMCPRegInfo *ri)
 {
     int timeridx = gt_virt_redir_timeridx(env);
-    return env->cp15.c14_timer[timeridx].ctl;
+    return gt_ctl_read(env, timeridx);
 }
 
 static void gt_virt_redir_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2649,6 +2667,11 @@ static void gt_hyp_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
     gt_tval_write(env, ri, GTIMER_HYP, value);
 }
 
+static uint64_t gt_hyp_ctl_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return gt_ctl_read(env, GTIMER_HYP);
+}
+
 static void gt_hyp_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
                               uint64_t value)
 {
@@ -2677,6 +2700,11 @@ static void gt_sec_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
     gt_tval_write(env, ri, GTIMER_SEC, value);
 }
 
+static uint64_t gt_sec_ctl_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return gt_ctl_read(env, GTIMER_SEC);
+}
+
 static void gt_sec_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
                               uint64_t value)
 {
@@ -2703,6 +2731,11 @@ static void gt_hv_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
                              uint64_t value)
 {
     gt_tval_write(env, ri, GTIMER_HYPVIRT, value);
+}
+
+static uint64_t gt_hv_ctl_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return gt_ctl_read(env, GTIMER_HYPVIRT);
 }
 
 static void gt_hv_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2783,7 +2816,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_ptimer_access,
       .fieldoffset = offsetoflow32(CPUARMState,
                                    cp15.c14_timer[GTIMER_PHYS].ctl),
-      .readfn = gt_phys_redir_ctl_read, .raw_readfn = raw_read,
+      .readfn = gt_phys_redir_ctl_read, .raw_readfn = gt_phys_ctl_read,
       .writefn = gt_phys_redir_ctl_write, .raw_writefn = raw_write,
     },
     { .name = "CNTP_CTL_S",
@@ -2793,6 +2826,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_ptimer_access,
       .fieldoffset = offsetoflow32(CPUARMState,
                                    cp15.c14_timer[GTIMER_SEC].ctl),
+      .readfn = gt_sec_ctl_read,
       .writefn = gt_sec_ctl_write, .raw_writefn = raw_write,
     },
     { .name = "CNTP_CTL_EL0", .state = ARM_CP_STATE_AA64,
@@ -2801,7 +2835,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_ptimer_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_PHYS].ctl),
       .resetvalue = 0,
-      .readfn = gt_phys_redir_ctl_read, .raw_readfn = raw_read,
+      .readfn = gt_phys_redir_ctl_read, .raw_readfn = gt_phys_ctl_read,
       .writefn = gt_phys_redir_ctl_write, .raw_writefn = raw_write,
     },
     { .name = "CNTV_CTL", .cp = 15, .crn = 14, .crm = 3, .opc1 = 0, .opc2 = 1,
@@ -2809,7 +2843,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_vtimer_access,
       .fieldoffset = offsetoflow32(CPUARMState,
                                    cp15.c14_timer[GTIMER_VIRT].ctl),
-      .readfn = gt_virt_redir_ctl_read, .raw_readfn = raw_read,
+      .readfn = gt_virt_redir_ctl_read, .raw_readfn = gt_virt_ctl_read,
       .writefn = gt_virt_redir_ctl_write, .raw_writefn = raw_write,
     },
     { .name = "CNTV_CTL_EL0", .state = ARM_CP_STATE_AA64,
@@ -2818,7 +2852,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_vtimer_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_VIRT].ctl),
       .resetvalue = 0,
-      .readfn = gt_virt_redir_ctl_read, .raw_readfn = raw_read,
+      .readfn = gt_virt_redir_ctl_read, .raw_readfn = gt_virt_ctl_read,
       .writefn = gt_virt_redir_ctl_write, .raw_writefn = raw_write,
     },
     /* TimerValue views: a 32 bit downcounting view of the underlying state */
@@ -2934,6 +2968,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_stimer_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_SEC].ctl),
       .resetvalue = 0,
+      .readfn = gt_sec_ctl_read,
       .writefn = gt_sec_ctl_write, .raw_writefn = raw_write,
     },
     { .name = "CNTPS_CVAL_EL1", .state = ARM_CP_STATE_AA64,
@@ -2943,8 +2978,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_SEC].cval),
       .writefn = gt_sec_cval_write, .raw_writefn = raw_write,
     },
-    REGINFO_SENTINEL
-};
+    REGINFO_SENTINEL};
 
 static CPAccessResult e2h_access(CPUARMState *env, const ARMCPRegInfo *ri,
                                  bool isread)
@@ -5251,6 +5285,7 @@ static const ARMCPRegInfo el2_cp_reginfo[] = {
       .access = PL2_RW,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_HYP].ctl),
       .resetvalue = 0,
+      .readfn = gt_hyp_ctl_read,
       .writefn = gt_hyp_ctl_write, .raw_writefn = raw_write },
     { .name = "HPFAR", .state = ARM_CP_STATE_AA32,
       .cp = 15, .opc1 = 4, .crn = 6, .crm = 0, .opc2 = 4,
@@ -6641,18 +6676,21 @@ static const ARMCPRegInfo vhe_reginfo[] = {
       .opc0 = 3, .opc1 = 4, .crn = 14, .crm = 3, .opc2 = 1,
       .access = PL2_RW,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_HYPVIRT].ctl),
+      .readfn = gt_hv_ctl_read,
       .writefn = gt_hv_ctl_write, .raw_writefn = raw_write },
     { .name = "CNTP_CTL_EL02", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 5, .crn = 14, .crm = 2, .opc2 = 1,
       .type = ARM_CP_IO | ARM_CP_ALIAS,
       .access = PL2_RW, .accessfn = e2h_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_PHYS].ctl),
+      .readfn = gt_phys_ctl_read,
       .writefn = gt_phys_ctl_write, .raw_writefn = raw_write },
     { .name = "CNTV_CTL_EL02", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 5, .crn = 14, .crm = 3, .opc2 = 1,
       .type = ARM_CP_IO | ARM_CP_ALIAS,
       .access = PL2_RW, .accessfn = e2h_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_VIRT].ctl),
+      .readfn = gt_virt_ctl_read,
       .writefn = gt_virt_ctl_write, .raw_writefn = raw_write },
     { .name = "CNTP_TVAL_EL02", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 5, .crn = 14, .crm = 2, .opc2 = 0,

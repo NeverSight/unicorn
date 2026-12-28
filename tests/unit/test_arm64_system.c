@@ -1570,6 +1570,172 @@ static void test_arm64_wfi_of_host(void)
     }
 }
 
+/* CNTHCTL_EL2 has a bit for the counter and one for the timer. */
+static void test_arm64_counter_of_el0(void)
+{
+    for (int bits = 0; bits < 4; bits++) {
+        const bool counter = bits & 1;
+        uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+        Taken taken;
+
+        write_sys(uc, SCR_EL3, ScrRW | ScrNS);
+        write_sys(uc, HCR_EL2, 1ULL << 31);
+        write_sys(uc, SYSREG(3, 0, 14, 1, 0), 0x201); /* CNTKCTL_EL1 */
+        write_sys(uc, SYSREG(3, 4, 14, 1, 0), bits);  /* CNTHCTL_EL2 */
+        write_reg(uc, UC_ARM64_REG_PSTATE, EL0t);
+        taken = RUN(uc, 0xd53be020); /* mrs x0, cntpct_el0 */
+        TEST_CHECK(taken.calls == !counter);
+        TEST_MSG("CNTHCTL_EL2 %d: %u exceptions", bits, taken.calls);
+        OK(uc_close(uc));
+    }
+}
+
+/* The generic timers: what a program writes is there, and a timer tells that
+ * its time has come. */
+enum {
+    CNTP_CTL_EL0 = SYSREG(3, 3, 14, 2, 1),
+    CNTP_CVAL_EL0 = SYSREG(3, 3, 14, 2, 2),
+    CNTV_CTL_EL0 = SYSREG(3, 3, 14, 3, 1),
+    CNTV_CVAL_EL0 = SYSREG(3, 3, 14, 3, 2),
+    CNTPCT_EL0 = SYSREG(3, 3, 14, 0, 1),
+    CNTVOFF_EL2 = SYSREG(3, 4, 14, 0, 3),
+    CNTHP_CVAL_EL2 = SYSREG(3, 4, 14, 2, 2),
+    CNTHV_CVAL_EL2 = SYSREG(3, 4, 14, 3, 2),
+    CNTPS_CVAL_EL1 = SYSREG(3, 7, 14, 2, 2),
+};
+
+static void test_arm64_timers(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t cval; /* the value to compare */
+        uint32_t ctl;  /* mrs x0 of the control register */
+        uint64_t pstate;
+        bool host; /* HCR_EL2.E2H */
+    } timers[] = {
+        {"CNTP", CNTP_CVAL_EL0, 0xd53be220, EL1h},
+        {"CNTV", CNTV_CVAL_EL0, 0xd53be320, EL1h},
+        {"CNTHP", CNTHP_CVAL_EL2, 0xd53ce220, EL2h},
+        {"CNTHV", CNTHV_CVAL_EL2, 0xd53ce320, EL2h, true},
+        {"CNTPS", CNTPS_CVAL_EL1, 0xd53fe220, EL3h},
+        {"CNTP of the host", CNTHP_CVAL_EL2, 0xd53be220, EL2h, true},
+        {"CNTV of the host", CNTHV_CVAL_EL2, 0xd53be320, EL2h, true},
+        {"CNTP_EL02", CNTP_CVAL_EL0, 0xd53de220, EL2h, true},
+        {"CNTV_EL02", CNTV_CVAL_EL0, 0xd53de320, EL2h, true},
+    };
+    static const struct {
+        uint64_t control, reached, not_yet; /* the control register then */
+    } controls[] = {{0, 0, 0}, {1, 5, 1}, {2, 2, 2}, {3, 7, 3}, {7, 7, 3}};
+
+    for (size_t t = 0; t < COUNT(timers); t++) {
+        for (size_t c = 0; c < COUNT(controls); c++) {
+            for (int reached = 0; reached < 2; reached++) {
+                /* msr CVAL, x1; msr CTL, x2; mrs x0, CTL; mrs x3, CVAL */
+                const uint32_t ctl = timers[t].ctl;
+                const uint64_t cval = reached ? 1 : UINT64_MAX;
+                uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+                uint64_t x0, x3;
+                Taken taken;
+
+                write_sys(uc, SCR_EL3, ScrRW | ScrNS | ScrHCE);
+                write_sys(uc, HCR_EL2,
+                          UINT64_C(1) << 31 | (uint64_t)timers[t].host << 34);
+                write_reg(uc, UC_ARM64_REG_PSTATE, timers[t].pstate);
+                write_reg(uc, UC_ARM64_REG_X1, cval);
+                write_reg(uc, UC_ARM64_REG_X2, controls[c].control);
+                taken = RUN(uc, (ctl ^ 0x200000) + 0x21, (ctl ^ 0x200000) + 2,
+                            ctl, ctl + 0x23);
+                x0 = read_reg(uc, UC_ARM64_REG_X0);
+                x3 = read_reg(uc, UC_ARM64_REG_X3);
+                TEST_CHECK_(!taken.calls && x3 == cval &&
+                                read_sys(uc, timers[t].cval) == cval &&
+                                x0 == (reached ? controls[c].reached
+                                               : controls[c].not_yet),
+                            "%s, control %d, reached %d", timers[t].name,
+                            (int)controls[c].control, reached);
+                TEST_MSG("%u exceptions, CTL %" PRIx64 ", CVAL %" PRIx64,
+                         taken.calls, x0, x3);
+                OK(uc_close(uc));
+            }
+        }
+    }
+}
+
+/* A program that waits for the time of a timer gets there. */
+static void test_arm64_timer_wait(void)
+{
+    static const uint32_t wait[] = {
+        0xd51be301, /* msr cntv_tval_el0, x1 */
+        0xd51be322, /* msr cntv_ctl_el0, x2 */
+        0xd53be320, /* mrs x0, cntv_ctl_el0 */
+        0x3617ffe0, /* tbz x0, #2, the one before */
+        0xd53be303, /* mrs x3, cntv_tval_el0 */
+    };
+    uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+    uint64_t pc, control, value;
+
+    write_reg(uc, UC_ARM64_REG_X1, 10000);
+    write_reg(uc, UC_ARM64_REG_X2, 1);
+    OK(uc_mem_write(uc, Code, wait, sizeof(wait)));
+    OK(uc_emu_start(uc, Code, Code + sizeof(wait), 20 * 1000000, 0));
+    pc = read_reg(uc, UC_ARM64_REG_PC);
+    control = read_reg(uc, UC_ARM64_REG_X0);
+    value = read_reg(uc, UC_ARM64_REG_X3);
+    TEST_CHECK(pc == Code + sizeof(wait) && control == 5 &&
+               (int32_t)value <= 0);
+    TEST_MSG("PC %" PRIx64 ", control %" PRIx64 ", value %" PRIx64, pc, control,
+             value);
+    OK(uc_close(uc));
+}
+
+/* CNTVOFF_EL2 moves the virtual timer of EL1, seen from anywhere but a host's
+ * own registers, and not the one of EL2. */
+static void test_arm64_timer_offset(void)
+{
+    enum { Offset = 0x12345678 };
+    static const struct {
+        const char *name;
+        uint32_t mrs; /* the 32 bits until the time comes, for x0 */
+        uint32_t cval;
+        uint64_t pstate;
+        bool host, moved;
+    } cases[] = {
+        {"CNTV_TVAL_EL0 at EL1", 0xd53be300, CNTV_CVAL_EL0, EL1h, false, true},
+        {"CNTV_TVAL_EL0 at EL2", 0xd53be300, CNTV_CVAL_EL0, EL2h, false, true},
+        {"CNTV_TVAL_EL0 of the host", 0xd53be300, CNTHV_CVAL_EL2, EL2h, true},
+        {"CNTHV_TVAL_EL2 at EL2", 0xd53ce300, CNTHV_CVAL_EL2, EL2h, true},
+        {"CNTHV_TVAL_EL2 without E2H", 0xd53ce300, CNTHV_CVAL_EL2, EL2h},
+        {"CNTHV_TVAL_EL2 at EL3", 0xd53ce300, CNTHV_CVAL_EL2, EL3h},
+        {"CNTV_TVAL_EL02 at EL2", 0xd53de300, CNTV_CVAL_EL0, EL2h, true, true},
+    };
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        for (int write = 0; write < 2; write++) {
+            uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+            uint32_t before, after, count, offset = cases[i].moved ? Offset : 0;
+            Taken taken;
+
+            write_sys(uc, SCR_EL3, ScrRW | ScrNS | ScrHCE);
+            write_sys(uc, HCR_EL2,
+                      UINT64_C(1) << 31 | (uint64_t)cases[i].host << 34);
+            write_sys(uc, CNTVOFF_EL2, Offset);
+            write_reg(uc, UC_ARM64_REG_PSTATE, cases[i].pstate);
+            write_reg(uc, UC_ARM64_REG_X0, 0);
+            before = (uint32_t)read_sys(uc, CNTPCT_EL0);
+            taken = RUN(uc, write ? cases[i].mrs ^ 0x200000 : cases[i].mrs);
+            after = (uint32_t)read_sys(uc, CNTPCT_EL0);
+            /* CVAL is 0 for the read, and the count of the write behind it */
+            count = write ? (uint32_t)read_sys(uc, cases[i].cval) + offset
+                          : offset - read_reg(uc, UC_ARM64_REG_X0);
+            TEST_CHECK_(!taken.calls && count - before <= after - before,
+                        "%s, write %d", cases[i].name, write);
+            TEST_MSG("%u exceptions, count %x of %x to %x", taken.calls, count,
+                     before, after);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -1606,4 +1772,8 @@ TEST_LIST = {
     {"test_arm64_sve_of_host", test_arm64_sve_of_host},
     {"test_arm64_lorid_trap", test_arm64_lorid_trap},
     {"test_arm64_wfi_of_host", test_arm64_wfi_of_host},
+    {"test_arm64_counter_of_el0", test_arm64_counter_of_el0},
+    {"test_arm64_timers", test_arm64_timers},
+    {"test_arm64_timer_wait", test_arm64_timer_wait},
+    {"test_arm64_timer_offset", test_arm64_timer_offset},
     {NULL, NULL}};
