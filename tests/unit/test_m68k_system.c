@@ -570,6 +570,64 @@ static void test_m68k_trace_and_other_exceptions(void)
     OK(uc_close(uc));
 }
 
+/* INTOUCH came with ISA_B and shares its word with a reserved form of CPUSHL,
+ * not with FRESTORE. WDDATA is for a user's program too. */
+static void test_m68k_coldfire_line_f(void)
+{
+    enum { Privilege = 8, LineF = 11 };
+    static const int models[] = {UC_CPU_M68K_M5206, UC_CPU_M68K_M5208,
+                                 UC_CPU_M68K_CFV4E};
+    static const struct {
+        const char *name;
+        uint8_t code[2];
+        uint8_t exception[3]; /* of each model for the supervisor */
+        uint8_t user;         /* and of the one that has it for a user */
+        int step;             /* of A3 */
+    } rows[] = {
+        {"intouch (%a3)", {0xf4, 0x2b}, {LineF, LineF, 0}, Privilege, 0},
+        {"cpushl %dc, (%a3)", {0xf4, 0x6b}, {0, 0, 0}, Privilege, 0},
+        {"cpushl %ic, (%a3)", {0xf4, 0xab}, {0, 0, 0}, Privilege, 0},
+        {"cpushl %bc, (%a3)", {0xf4, 0xeb}, {0, 0, 0}, Privilege, 0},
+        {"wddata.b (%a3)", {0xfb, 0x13}, {0, 0, 0}, 0, 0},
+        {"wddata.w (%a3)+", {0xfb, 0x5b}, {0, 0, 0}, 0, 2},
+        {"wddata.l -(%a3)", {0xfb, 0xa3}, {0, 0, 0}, 0, -4},
+        {"wddata.b %d3", {0xfb, 0x03}, {LineF, LineF, LineF}, LineF, 0},
+    };
+
+    for (size_t i = 0; i < COUNT(rows) * 3 * 2; i++) {
+        const size_t row = i / 6, model = i / 2 % 3;
+        const bool user = i & 1;
+        uint32_t want = rows[row].exception[model];
+        uc_engine *uc = open_model(models[model], rows[row].code, 2);
+        Taken taken = {0};
+        uint32_t a3;
+        uc_hook hook;
+
+        if (user) {
+            write_reg(uc, UC_M68K_REG_SR, 0);
+            want = want ? want : rows[row].user;
+        }
+        write_reg(uc, UC_M68K_REG_A3, Data + 0x80);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1,
+                       0));
+        OK(uc_emu_start(uc, Code, Code + 2, 0, 0));
+        a3 = read_reg(uc, UC_M68K_REG_A3);
+        TEST_CHECK(taken.calls == (want != 0) && taken.number[0] == want &&
+                   a3 == Data + 0x80 + (want ? 0 : rows[row].step));
+        TEST_MSG("model %d, user %d, %s: %u exceptions, the first %u, A3 %x",
+                 models[model], user, rows[row].name, taken.calls,
+                 taken.number[0], a3);
+
+        if (rows[row].code[0] == 0xfb && !want) {
+            /* The operand is fetched. */
+            write_reg(uc, UC_M68K_REG_A3, 0x1000);
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_emu_start(uc, Code, Code + 2, 0, 0));
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_m68k_move_to_sr_changes_stack", test_m68k_move_to_sr_changes_stack},
     {"test_m68k_macsr_to_ccr", test_m68k_macsr_to_ccr},
@@ -583,4 +641,5 @@ TEST_LIST = {
     {"test_m68k_trace_flow", test_m68k_trace_flow},
     {"test_m68k_trace_stop", test_m68k_trace_stop},
     {"test_m68k_trace_and_other_exceptions", test_m68k_trace_and_other_exceptions},
+    {"test_m68k_coldfire_line_f", test_m68k_coldfire_line_f},
     {NULL, NULL}};

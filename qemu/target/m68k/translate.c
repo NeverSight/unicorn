@@ -41,7 +41,8 @@
    leaves to software.
    Modified by NeverD contributors, 2026-12-27: a block goes on up to the end
    of its page; MOVE to SR from the stack that it changes; MOVE MACSR,CCR; the
-   FPU that PCR has off; the trace modes. */
+   FPU that PCR has off; the trace modes; ColdFire's INTOUCH, CPUSHL and
+   WDDATA. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -5368,9 +5369,18 @@ DISAS_INSN(ptest)
     tcg_temp_free(tcg_ctx, is_read);
 }
 
+/* The operand is fetched, and there is no debug module that would show it. */
 DISAS_INSN(wddata)
 {
-    gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const int mode = extract32(insn, 3, 3);
+    TCGv src;
+
+    if (mode < 2 || (mode == 7 && REG(insn, 0) > 1)) {
+        gen_invalid_operand(s);
+        return;
+    }
+    SRC_EA(env, src, insn_opsize(insn), 0, NULL);
 }
 
 DISAS_INSN(wdebug)
@@ -6985,8 +6995,10 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(fsave,     f300, ffc0, CF_FPU);
     INSN(frestore,  f340, ffc0, FPU);
     INSN(fsave,     f300, ffc0, FPU);
-    INSN(intouch,   f340, ffc0, CF_ISA_A);
-    INSN(cpushl,    f428, ff38, CF_ISA_A);
+    INSN(intouch, f428, fff8, CF_ISA_B);
+    INSN(cpushl, f468, fff8, CF_ISA_A); /* dc */
+    INSN(cpushl, f4a8, fff8, CF_ISA_A); /* ic */
+    INSN(cpushl, f4e8, fff8, CF_ISA_A); /* bc */
     INSN(cpush,     f420, ff20, M68040);
     INSN(cinv,      f400, ff20, M68040);
     INSN(pflush,    f500, ffe0, M68040);
