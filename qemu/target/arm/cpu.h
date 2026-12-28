@@ -27,7 +27,7 @@
    wildcards are made when they are looked up; arm_is_el2_enabled; SCTLR.A in
    the flags of a block; the MMU index of an AArch32 EL3 with PAN; the illegal
    execution state; the double lock and the claim tags; half precision of
-   AArch32; MSR of a program changes CPSR.E. */
+   AArch32; MSR of a program changes CPSR.E; the reset value of PMCR. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -887,6 +887,7 @@ struct ARMCPU {
         uint64_t id_aa64mmfr2;
         uint64_t id_aa64dfr0;
         uint64_t id_aa64dfr1;
+        uint64_t reset_pmcr_el0;
     } isar;
     uint32_t midr;
     uint32_t revidr;

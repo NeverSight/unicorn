@@ -22,7 +22,7 @@
    M-profile model chosen.
    Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line; no
    second reset without assertions; the reset values of SCTLR; no address
-   translation instructions with an MPU. */
+   translation instructions with an MPU; the counters of each model. */
 
 #include "cpu.h"
 #include "internals.h"
@@ -1534,6 +1534,7 @@ static void cortex_r5_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->id_pfr0 = 0x0131;
     cpu->id_pfr1 = 0x001;
     cpu->isar.id_dfr0 = 0x010400;
+    cpu->isar.reset_pmcr_el0 = 0x41151800;
     cpu->id_afr0 = 0x0;
     cpu->isar.id_mmfr0 = 0x0210030;
     cpu->isar.id_mmfr1 = 0x00000000;
@@ -1577,6 +1578,7 @@ static void cortex_a8_initfn(struct uc_struct *uc, CPUState *obj)
     set_feature(&cpu->env, ARM_FEATURE_THUMB2EE);
     set_feature(&cpu->env, ARM_FEATURE_DUMMY_C15_REGS);
     set_feature(&cpu->env, ARM_FEATURE_EL3);
+    set_feature(&cpu->env, ARM_FEATURE_PMU);
     cpu->midr = 0x410fc080;
     cpu->reset_fpsid = 0x410330c0;
     cpu->isar.mvfr0 = 0x11110222;
@@ -1597,6 +1599,7 @@ static void cortex_a8_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->isar.id_isar3 = 0x11112131;
     cpu->isar.id_isar4 = 0x00111142;
     cpu->isar.dbgdidr = 0x15141000;
+    cpu->isar.reset_pmcr_el0 = 0x41002000;
     cpu->clidr = (1 << 27) | (2 << 24) | 3;
     cpu->ccsidr[0] = 0xe007e01a; /* 16k L1 dcache. */
     cpu->ccsidr[1] = 0x2007e01a; /* 16k L1 icache. */
@@ -1651,6 +1654,7 @@ static void cortex_a9_initfn(struct uc_struct *uc, CPUState *obj)
      */
     set_feature(&cpu->env, ARM_FEATURE_V7MP);
     set_feature(&cpu->env, ARM_FEATURE_CBAR);
+    set_feature(&cpu->env, ARM_FEATURE_PMU);
     cpu->midr = 0x410fc090;
     cpu->reset_fpsid = 0x41033090;
     cpu->isar.mvfr0 = 0x11110222;
@@ -1671,6 +1675,7 @@ static void cortex_a9_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->isar.id_isar3 = 0x11112131;
     cpu->isar.id_isar4 = 0x00111142;
     cpu->isar.dbgdidr = 0x35141000;
+    cpu->isar.reset_pmcr_el0 = 0x41093000;
     cpu->clidr = (1 << 27) | (1 << 24) | 3;
     cpu->ccsidr[0] = 0xe00fe019; /* 16k L1 dcache. */
     cpu->ccsidr[1] = 0x200fe019; /* 16k L1 icache. */
@@ -1735,6 +1740,7 @@ static void cortex_a7_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->isar.id_isar3 = 0x11112131;
     cpu->isar.id_isar4 = 0x10011142;
     cpu->isar.dbgdidr = 0x3515f005;
+    cpu->isar.reset_pmcr_el0 = 0x41072000;
     cpu->clidr = 0x0a200023;
     cpu->ccsidr[0] = 0x701fe00a; /* 32K L1 dcache */
     cpu->ccsidr[1] = 0x201fe00a; /* 32K L1 icache */
@@ -1775,6 +1781,7 @@ static void cortex_a15_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->isar.id_isar3 = 0x11112131;
     cpu->isar.id_isar4 = 0x10011142;
     cpu->isar.dbgdidr = 0x3515f021;
+    cpu->isar.reset_pmcr_el0 = 0x410F3000;
     cpu->clidr = 0x0a200023;
     cpu->ccsidr[0] = 0x701fe00a; /* 32K L1 dcache */
     cpu->ccsidr[1] = 0x201fe00a; /* 32K L1 icache */

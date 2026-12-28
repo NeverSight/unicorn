@@ -25,7 +25,7 @@
    lengths.
    Modified by NeverD contributors, 2026-12-27: EL2 and EL1 are in AArch64
    state; a CPU starts a cache line; REVIDR of Cortex-A53; the page sizes of
-   the max model. */
+   the max model; the counters of each model. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -55,6 +55,7 @@ static void aarch64_a57_initfn(struct uc_struct *uc, CPUState *obj)
     set_feature(&cpu->env, ARM_FEATURE_EL2);
     set_feature(&cpu->env, ARM_FEATURE_EL3);
     set_feature(&cpu->env, ARM_FEATURE_PMU);
+    cpu->isar.reset_pmcr_el0 = 0x41013000;
     cpu->midr = 0x411fd070;
     cpu->revidr = 0x00000000;
     cpu->reset_fpsid = 0x41034070;
@@ -105,6 +106,7 @@ static void aarch64_a53_initfn(struct uc_struct *uc, CPUState *obj)
     set_feature(&cpu->env, ARM_FEATURE_EL2);
     set_feature(&cpu->env, ARM_FEATURE_EL3);
     set_feature(&cpu->env, ARM_FEATURE_PMU);
+    cpu->isar.reset_pmcr_el0 = 0x41033000;
     cpu->midr = 0x410fd034;
     cpu->revidr = 0x00000100;
     cpu->reset_fpsid = 0x41034070;
@@ -155,6 +157,7 @@ static void aarch64_a72_initfn(struct uc_struct *uc, CPUState *obj)
     set_feature(&cpu->env, ARM_FEATURE_EL2);
     set_feature(&cpu->env, ARM_FEATURE_EL3);
     set_feature(&cpu->env, ARM_FEATURE_PMU);
+    cpu->isar.reset_pmcr_el0 = 0x41023000;
     cpu->midr = 0x410fd083;
     cpu->revidr = 0x00000000;
     cpu->reset_fpsid = 0x41034080;

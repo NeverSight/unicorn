@@ -2,6 +2,7 @@
  * the Arm Architecture Reference Manuals, NeverD contributors, 2026-12-27.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
+#include <time.h>
 
 #define COUNT(array) (sizeof(array) / sizeof(*(array)))
 
@@ -1302,6 +1303,56 @@ static void test_arm_user_endianness(void)
     OK(uc_close(uc));
 }
 
+/* The performance monitors: how many counters a model has, and the cycle
+ * counter, whose cycles are those of the host's clock at 1 GHz. */
+static void test_arm_counters(void)
+{
+    enum {
+        PMCNTENSET = 0xee190f3c,
+        PMOVSR = 0xee190f7c,
+        PMCCNTR = 0xee190f1d,
+        CounterE = 1,
+    };
+    static const struct {
+        int model;
+        uint32_t control; /* PMCR after a reset */
+    } models[] = {
+        {UC_CPU_ARM_CORTEX_A8, 0x41002000}, {UC_CPU_ARM_CORTEX_A9, 0x41093000},
+        {UC_CPU_ARM_CORTEX_A7, 0x41072000}, {UC_CPU_ARM_CORTEX_A15, 0x410f3000},
+        {UC_CPU_ARM_CORTEX_R5, 0x41151800}, {UC_CPU_ARM_MAX, 0x410f3000},
+    };
+
+    for (size_t i = 0; i < COUNT(models); i++) {
+        const uint32_t counters = (1u << (models[i].control >> 11 & 31)) - 1;
+        uc_engine *uc = open_model(models[i].model, UC_MODE_ARM);
+        const uint32_t control = (uint32_t)read_cp(uc, PMCR);
+        const clock_t start = clock();
+        uint32_t cycles, enabled, flags, count;
+        Taken taken;
+
+        write_reg(uc, UC_ARM_REG_R0, CounterE);
+        write_reg(uc, UC_ARM_REG_R1, 0xffffffff);
+        /* mcr PMCR, r0; mcr PMCNTENSET, r1; mcr PMSWINC, r1; mrc r2,
+         * PMCNTENSET; mcr PMCCNTR, r1 */
+        taken =
+            ARM(uc, 0xee090f1c, 0xee091f3c, 0xee091f9c, 0xee192f3c, 0xee091f1d);
+        do {
+            cycles = (uint32_t)read_cp(uc, PMCCNTR) + 1;
+        } while (cycles < 1000 && clock() - start < 10 * CLOCKS_PER_SEC);
+        flags = (uint32_t)read_cp(uc, PMOVSR);
+        enabled = read_reg(uc, UC_ARM_REG_R2);
+        count = (uint32_t)read_cp(uc, PMEVCNTR0);
+        TEST_CHECK_(!taken.calls && control == models[i].control &&
+                        enabled == (0x80000000 | counters) && cycles >= 1000 &&
+                        flags == 0x80000000 && count == 1,
+                    "model %d", models[i].model);
+        TEST_MSG("%u exceptions at %x, PMCR %x, on %x, %u cycles, "
+                 "overflows %x, counted %x",
+                 taken.calls, taken.pc, control, enabled, cycles, flags, count);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -1328,4 +1379,5 @@ TEST_LIST = {
     {"test_arm_double_lock", test_arm_double_lock},
     {"test_arm_model_registers", test_arm_model_registers},
     {"test_arm_user_endianness", test_arm_user_endianness},
+    {"test_arm_counters", test_arm_counters},
     {NULL, NULL}};

@@ -15,7 +15,7 @@
    and SIF in AArch32 state; the walk of the long descriptors; the size of a
    page of two stages; what address translation instructions report; the
    illegal execution state; the registers of the debug architecture; the
-   identification registers of the models. */
+   identification registers of the models; the performance counters count. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -766,13 +766,13 @@ static const ARMCPRegInfo v6_cp_reginfo[] = {
 
 static inline uint32_t pmu_num_counters(CPUARMState *env)
 {
-  return (env->cp15.c9_pmcr & PMCRN_MASK) >> PMCRN_SHIFT;
+    return (env_archcpu(env)->isar.reset_pmcr_el0 & PMCRN_MASK) >> PMCRN_SHIFT;
 }
 
 /* Bits allowed to be set/cleared for PMCNTEN* and PMINTEN* */
 static inline uint64_t pmu_counter_mask(CPUARMState *env)
 {
-  return (1 << 31) | ((1 << pmu_num_counters(env)) - 1);
+    return (1ULL << 31) | ((1ULL << pmu_num_counters(env)) - 1);
 }
 
 typedef struct pm_event {
@@ -981,6 +981,18 @@ static CPAccessResult pmreg_access(CPUARMState *env, const ARMCPRegInfo *ri,
     return CP_ACCESS_OK;
 }
 
+static CPAccessResult pmreg_access_pmcr(CPUARMState *env,
+                                        const ARMCPRegInfo *ri, bool isread)
+{
+    CPAccessResult result = pmreg_access(env, ri, isread);
+
+    if (result == CP_ACCESS_OK && arm_current_el(env) < 2 &&
+        (env->cp15.mdcr_el2 & MDCR_TPMCR) && !arm_is_secure_below_el3(env)) {
+        return CP_ACCESS_TRAP_EL2;
+    }
+    return result;
+}
+
 static CPAccessResult pmreg_access_xevcntr(CPUARMState *env,
                                            const ARMCPRegInfo *ri,
                                            bool isread)
@@ -1064,16 +1076,13 @@ static bool pmu_counter_enabled(CPUARMState *env, uint8_t counter)
     }
     enabled = e && (env->cp15.c9_pmcnten & (1ULL << counter));
 
-    if (!secure) {
-        if (el == 2 && (counter < (hpmn & 0x7) || counter == 31)) {
-            prohibited = env->cp15.mdcr_el2 & MDCR_HPMD;
-        } else {
-            prohibited = false;
-        }
-    } else {
-        prohibited = arm_feature(env, ARM_FEATURE_EL3) &&
-           (env->cp15.mdcr_el3 & MDCR_SPME);
-    }
+    /*
+     * The secure state counts, whatever MDCR_EL3.SPME says: on cores before
+     * Armv8.2 the signal SPNIDEN permits it as well, and like the others it
+     * is taken to be high. See aa32_generate_debug_exceptions().
+     */
+    prohibited = el == 2 && (counter < hpmn || counter == 31) &&
+                 (env->cp15.mdcr_el2 & MDCR_HPMD);
 
     if (prohibited && counter == 31) {
         prohibited = env->cp15.c9_pmcr & PMCRDP;
@@ -1118,6 +1127,15 @@ static bool pmu_counter_enabled(CPUARMState *env, uint8_t counter)
 }
 
 /*
+ * PMCR.D has the cycle counter tick once every 64 cycles, unless PMCR.LC makes
+ * it a counter of 64 bits.
+ */
+static bool pmccntr_clockdiv_enabled(CPUARMState *env)
+{
+    return (env->cp15.c9_pmcr & (PMCRD | PMCRLC)) == PMCRD;
+}
+
+/*
  * Ensure c15_ccnt is the guest-visible count so that operations such as
  * enabling/disabling the counter or filtering, modifying the count itself,
  * etc. can be done logically. This is essentially a no-op if the counter is
@@ -1129,17 +1147,19 @@ static void pmccntr_op_start(CPUARMState *env)
 
     if (pmu_counter_enabled(env, 31)) {
         uint64_t eff_cycles = cycles;
-        if (env->cp15.c9_pmcr & PMCRD) {
+        if (pmccntr_clockdiv_enabled(env)) {
             /* Increment once every 64 processor clock cycles */
             eff_cycles /= 64;
         }
 
         uint64_t new_pmccntr = eff_cycles - env->cp15.c15_ccnt_delta;
 
-        uint64_t overflow_mask = env->cp15.c9_pmcr & PMCRLC ? \
-                                 1ull << 63 : 1ull << 31;
-        if (env->cp15.c15_ccnt & ~new_pmccntr & overflow_mask) {
-            env->cp15.c9_pmovsr |= (1 << 31);
+        /* Unicorn: no timer looks at the counter when it overflows, so more
+         * than half of its range can have gone by. */
+        if (env->cp15.c9_pmcr & PMCRLC
+                ? new_pmccntr < env->cp15.c15_ccnt
+                : new_pmccntr >> 32 != env->cp15.c15_ccnt >> 32) {
+            env->cp15.c9_pmovsr |= 1ULL << 31;
         }
 
         env->cp15.c15_ccnt = new_pmccntr;
@@ -1154,30 +1174,15 @@ static void pmccntr_op_start(CPUARMState *env)
  */
 static void pmccntr_op_finish(CPUARMState *env)
 {
-#if 0
+    /* Unicorn: no timer for the next overflow, there is no interrupt of it */
     if (pmu_counter_enabled(env, 31)) {
-        /* Calculate when the counter will next overflow */
-        uint64_t remaining_cycles = -env->cp15.c15_ccnt;
-        if (!(env->cp15.c9_pmcr & PMCRLC)) {
-            remaining_cycles = (uint32_t)remaining_cycles;
-        }
-        int64_t overflow_in = cycles_ns_per(remaining_cycles);
-
-        if (overflow_in > 0) {
-            int64_t overflow_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                overflow_in;
-            ARMCPU *cpu = env_archcpu(env);
-            timer_mod_anticipate_ns(cpu->pmu_timer, overflow_at);
-        }
-
         uint64_t prev_cycles = env->cp15.c15_ccnt_delta;
-        if (env->cp15.c9_pmcr & PMCRD) {
+        if (pmccntr_clockdiv_enabled(env)) {
             /* Increment once every 64 processor clock cycles */
             prev_cycles /= 64;
         }
         env->cp15.c15_ccnt_delta = prev_cycles - env->cp15.c15_ccnt;
     }
-#endif
 }
 
 static void pmevcntr_op_start(CPUARMState *env, uint8_t counter)
@@ -1191,37 +1196,22 @@ static void pmevcntr_op_start(CPUARMState *env, uint8_t counter)
     }
 
     if (pmu_counter_enabled(env, counter)) {
-        uint32_t new_pmevcntr = count - env->cp15.c14_pmevcntr_delta[counter];
+        uint64_t new_pmevcntr = count - env->cp15.c14_pmevcntr_delta[counter];
 
-        if (env->cp15.c14_pmevcntr[counter] & ~new_pmevcntr & INT32_MIN) {
+        if (new_pmevcntr >> 32) {
             env->cp15.c9_pmovsr |= (1ULL << counter);
         }
-        env->cp15.c14_pmevcntr[counter] = new_pmevcntr;
+        env->cp15.c14_pmevcntr[counter] = (uint32_t)new_pmevcntr;
     }
     env->cp15.c14_pmevcntr_delta[counter] = count;
 }
 
 static void pmevcntr_op_finish(CPUARMState *env, uint8_t counter)
 {
-#if 0
     if (pmu_counter_enabled(env, counter)) {
-        uint16_t event = env->cp15.c14_pmevtyper[counter] & PMXEVTYPER_EVTCOUNT;
-        uint16_t event_idx = supported_event_map[event];
-        uint64_t delta = UINT32_MAX -
-            (uint32_t)env->cp15.c14_pmevcntr[counter] + 1;
-        int64_t overflow_in = pm_events[event_idx].ns_per_count(delta);
-
-        if (overflow_in > 0) {
-            int64_t overflow_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                overflow_in;
-            ARMCPU *cpu = env_archcpu(env);
-            timer_mod_anticipate_ns(cpu->pmu_timer, overflow_at);
-        }
-
         env->cp15.c14_pmevcntr_delta[counter] -=
             env->cp15.c14_pmevcntr[counter];
     }
-#endif
 }
 
 void pmu_op_start(CPUARMState *env)
@@ -1242,14 +1232,25 @@ void pmu_op_finish(CPUARMState *env)
     }
 }
 
+/* Whether a counter is on, which no change of the exception level alters */
+static bool pmu_in_use(CPUARMState *env)
+{
+    return env->cp15.c9_pmcnten &&
+           ((env->cp15.c9_pmcr & PMCRE) || (env->cp15.mdcr_el2 & MDCR_HPME));
+}
+
 void pmu_pre_el_change(ARMCPU *cpu, void *ignored)
 {
-    pmu_op_start(&cpu->env);
+    if (pmu_in_use(&cpu->env)) {
+        pmu_op_start(&cpu->env);
+    }
 }
 
 void pmu_post_el_change(ARMCPU *cpu, void *ignored)
 {
-    pmu_op_finish(&cpu->env);
+    if (pmu_in_use(&cpu->env)) {
+        pmu_op_finish(&cpu->env);
+    }
 }
 
 void arm_pmu_timer_cb(void *opaque)
@@ -1294,8 +1295,22 @@ static void pmcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 static void pmcr_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
                           uint64_t value)
 {
+    pmu_op_start(env);
     env->cp15.c9_pmcr = (env->cp15.c9_pmcr & ~(uint64_t)PMCR_WRITEABLE_MASK) |
                         (value & PMCR_WRITEABLE_MASK);
+    pmu_op_finish(env);
+}
+
+static uint64_t pmcr_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    uint64_t pmcr = env->cp15.c9_pmcr;
+
+    /* EL2 has the levels below it see the counters that it leaves to them. */
+    if (arm_current_el(env) < 2 && arm_feature(env, ARM_FEATURE_EL2) &&
+        !arm_is_secure(env)) {
+        pmcr = deposit64(pmcr, PMCRN_SHIFT, 5, env->cp15.mdcr_el2 & MDCR_HPMN);
+    }
+    return pmcr;
 }
 
 static void pmswinc_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -1391,22 +1406,44 @@ static uint64_t pmccfiltr_read_a32(CPUARMState *env, const ARMCPRegInfo *ri)
 static void pmcntenset_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
+    pmu_op_start(env);
     value &= pmu_counter_mask(env);
     env->cp15.c9_pmcnten |= value;
+    pmu_op_finish(env);
 }
 
 static void pmcntenclr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                              uint64_t value)
 {
+    pmu_op_start(env);
     value &= pmu_counter_mask(env);
     env->cp15.c9_pmcnten &= ~value;
+    pmu_op_finish(env);
+}
+
+static void pmcnten_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
+                             uint64_t value)
+{
+    pmu_op_start(env);
+    env->cp15.c9_pmcnten = value & pmu_counter_mask(env);
+    pmu_op_finish(env);
+}
+
+/* An overflow is noted when the counters are looked at. */
+static uint64_t pmovsr_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    pmu_op_start(env);
+    pmu_op_finish(env);
+    return env->cp15.c9_pmovsr;
 }
 
 static void pmovsr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                          uint64_t value)
 {
+    pmu_op_start(env);
     value &= pmu_counter_mask(env);
     env->cp15.c9_pmovsr &= ~value;
+    pmu_op_finish(env);
 }
 
 static void pmovsset_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -1414,6 +1451,14 @@ static void pmovsset_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     value &= pmu_counter_mask(env);
     env->cp15.c9_pmovsr |= value;
+}
+
+static void pmovs_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
+                           uint64_t value)
+{
+    pmu_op_start(env);
+    env->cp15.c9_pmovsr = value & pmu_counter_mask(env);
+    pmu_op_finish(env);
 }
 
 static void pmevtyper_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -1474,29 +1519,6 @@ static void pmevtyper_writefn(CPUARMState *env, const ARMCPRegInfo *ri,
     pmevtyper_write(env, ri, value, counter);
 }
 
-static void pmevtyper_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
-                               uint64_t value)
-{
-    uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
-    env->cp15.c14_pmevtyper[counter] = value;
-
-    /*
-     * pmevtyper_rawwrite is called between a pair of pmu_op_start and
-     * pmu_op_finish calls when loading saved state for a migration. Because
-     * we're potentially updating the type of event here, the value written to
-     * c14_pmevcntr_delta by the preceeding pmu_op_start call may be for a
-     * different counter type. Therefore, we need to set this value to the
-     * current count for the counter type we're writing so that pmu_op_finish
-     * has the correct count for its calculation.
-     */
-    uint16_t event = value & PMXEVTYPER_EVTCOUNT;
-    if (event_supported(event)) {
-        uint16_t event_idx = supported_event_map[event];
-        env->cp15.c14_pmevcntr_delta[counter] =
-            pm_events[event_idx].get_count(env);
-    }
-}
-
 static uint64_t pmevtyper_readfn(CPUARMState *env, const ARMCPRegInfo *ri)
 {
     uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
@@ -1555,22 +1577,6 @@ static uint64_t pmevcntr_readfn(CPUARMState *env, const ARMCPRegInfo *ri)
 {
     uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
     return pmevcntr_read(env, ri, counter);
-}
-
-static void pmevcntr_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
-                             uint64_t value)
-{
-    uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
-    assert(counter < pmu_num_counters(env));
-    env->cp15.c14_pmevcntr[counter] = value;
-    pmevcntr_write(env, ri, value, counter);
-}
-
-static uint64_t pmevcntr_rawread(CPUARMState *env, const ARMCPRegInfo *ri)
-{
-    uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
-    assert(counter < pmu_num_counters(env));
-    return env->cp15.c14_pmevcntr[counter];
 }
 
 static void pmxevcntr_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -1763,12 +1769,12 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
       .fieldoffset = offsetoflow32(CPUARMState, cp15.c9_pmcnten),
       .writefn = pmcntenset_write,
       .accessfn = pmreg_access,
-      .raw_writefn = raw_write },
+      .raw_writefn = pmcnten_rawwrite },
     { .name = "PMCNTENSET_EL0", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 3, .crn = 9, .crm = 12, .opc2 = 1,
       .access = PL0_RW, .accessfn = pmreg_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c9_pmcnten), .resetvalue = 0,
-      .writefn = pmcntenset_write, .raw_writefn = raw_write },
+      .writefn = pmcntenset_write, .raw_writefn = pmcnten_rawwrite },
     { .name = "PMCNTENCLR", .cp = 15, .crn = 9, .crm = 12, .opc1 = 0, .opc2 = 2,
       .access = PL0_RW,
       .fieldoffset = offsetoflow32(CPUARMState, cp15.c9_pmcnten),
@@ -1784,16 +1790,16 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
     { .name = "PMOVSR", .cp = 15, .crn = 9, .crm = 12, .opc1 = 0, .opc2 = 3,
       .access = PL0_RW, .type = ARM_CP_IO,
       .fieldoffset = offsetoflow32(CPUARMState, cp15.c9_pmovsr),
-      .accessfn = pmreg_access,
+      .accessfn = pmreg_access, .readfn = pmovsr_read,
       .writefn = pmovsr_write,
-      .raw_writefn = raw_write },
+      .raw_writefn = pmovs_rawwrite },
     { .name = "PMOVSCLR_EL0", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 3, .crn = 9, .crm = 12, .opc2 = 3,
       .access = PL0_RW, .accessfn = pmreg_access,
       .type = ARM_CP_ALIAS | ARM_CP_IO,
       .fieldoffset = offsetof(CPUARMState, cp15.c9_pmovsr),
-      .writefn = pmovsr_write,
-      .raw_writefn = raw_write },
+      .readfn = pmovsr_read, .writefn = pmovsr_write,
+      .raw_writefn = pmovs_rawwrite },
     { .name = "PMSWINC", .cp = 15, .crn = 9, .crm = 12, .opc1 = 0, .opc2 = 4,
       .access = PL0_W, .accessfn = pmreg_access_swinc,
       .type = ARM_CP_NO_RAW | ARM_CP_IO,
@@ -1822,8 +1828,7 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
       .access = PL0_RW, .accessfn = pmreg_access_ccntr,
       .type = ARM_CP_IO,
       .fieldoffset = offsetof(CPUARMState, cp15.c15_ccnt),
-      .readfn = pmccntr_read, .writefn = pmccntr_write,
-      .raw_readfn = raw_read, .raw_writefn = raw_write, },
+      .readfn = pmccntr_read, .writefn = pmccntr_write, },
     { .name = "PMCCFILTR", .cp = 15, .opc1 = 0, .crn = 14, .crm = 15, .opc2 = 7,
       .writefn = pmccfiltr_write_a32, .readfn = pmccfiltr_read_a32,
       .access = PL0_RW, .accessfn = pmreg_access,
@@ -1831,7 +1836,7 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
       .resetvalue = 0, },
     { .name = "PMCCFILTR_EL0", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 3, .crn = 14, .crm = 15, .opc2 = 7,
-      .writefn = pmccfiltr_write, .raw_writefn = raw_write,
+      .writefn = pmccfiltr_write,
       .access = PL0_RW, .accessfn = pmreg_access,
       .type = ARM_CP_IO,
       .fieldoffset = offsetof(CPUARMState, cp15.pmccfiltr_el0),
@@ -2013,15 +2018,15 @@ static const ARMCPRegInfo pmovsset_cp_reginfo[] = {
       .access = PL0_RW, .accessfn = pmreg_access,
       .type = ARM_CP_ALIAS | ARM_CP_IO,
       .fieldoffset = offsetoflow32(CPUARMState, cp15.c9_pmovsr),
-      .writefn = pmovsset_write,
-      .raw_writefn = raw_write },
+      .readfn = pmovsr_read, .writefn = pmovsset_write,
+      .raw_writefn = pmovs_rawwrite },
     { .name = "PMOVSSET_EL0", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 3, .crn = 9, .crm = 14, .opc2 = 3,
       .access = PL0_RW, .accessfn = pmreg_access,
       .type = ARM_CP_ALIAS | ARM_CP_IO,
       .fieldoffset = offsetof(CPUARMState, cp15.c9_pmovsr),
-      .writefn = pmovsset_write,
-      .raw_writefn = raw_write },
+      .readfn = pmovsr_read, .writefn = pmovsset_write,
+      .raw_writefn = pmovs_rawwrite },
     REGINFO_SENTINEL
 };
 
@@ -4357,6 +4362,15 @@ static CPAccessResult fpexc32_access(CPUARMState *env, const ARMCPRegInfo *ri,
     return CP_ACCESS_OK;
 }
 
+static void mdcr_el2_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                           uint64_t value)
+{
+    /* Some bits of it switch counters. */
+    pmu_op_start(env);
+    env->cp15.mdcr_el2 = value;
+    pmu_op_finish(env);
+}
+
 static void sdcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                        uint64_t value)
 {
@@ -5230,15 +5244,6 @@ static const ARMCPRegInfo el2_cp_reginfo[] = {
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_HYP].ctl),
       .resetvalue = 0,
       .writefn = gt_hyp_ctl_write, .raw_writefn = raw_write },
-    /* The only field of MDCR_EL2 that has a defined architectural reset value
-     * is MDCR_EL2.HPMN which should reset to the value of PMCR_EL0.N; but we
-     * don't implement any PMU event counters, so using zero as a reset
-     * value for MDCR_EL2 is okay
-     */
-    { .name = "MDCR_EL2", .state = ARM_CP_STATE_BOTH,
-      .opc0 = 3, .opc1 = 4, .crn = 1, .crm = 1, .opc2 = 1,
-      .access = PL2_RW, .resetvalue = 0,
-      .fieldoffset = offsetof(CPUARMState, cp15.mdcr_el2), },
     { .name = "HPFAR", .state = ARM_CP_STATE_AA32,
       .cp = 15, .opc1 = 4, .crn = 6, .crm = 0, .opc2 = 4,
       .access = PL2_RW, .accessfn = access_el3_aa32ns,
@@ -6172,28 +6177,24 @@ static void define_debug_regs(ARMCPU *cpu)
 
 static void define_pmu_regs(ARMCPU *cpu)
 {
-    /*
-     * v7 performance monitor control register: same implementor
-     * field as main ID register, and we implement four counters in
-     * addition to the cycle count register.
-     */
-    unsigned int i, pmcrn = 4;
+    unsigned int i, pmcrn = pmu_num_counters(&cpu->env);
     ARMCPRegInfo pmcr = {
         .name = "PMCR", .cp = 15, .crn = 9, .crm = 12, .opc1 = 0, .opc2 = 0,
         .access = PL0_RW,
         .type = ARM_CP_IO | ARM_CP_ALIAS,
         .fieldoffset = offsetoflow32(CPUARMState, cp15.c9_pmcr),
-        .accessfn = pmreg_access, .writefn = pmcr_write,
+        .accessfn = pmreg_access_pmcr, .writefn = pmcr_write,
+        .readfn = pmcr_read, .raw_readfn = raw_read,
         .raw_writefn = pmcr_rawwrite,
     };
     ARMCPRegInfo pmcr64 = {
         .name = "PMCR_EL0", .state = ARM_CP_STATE_AA64,
         .opc0 = 3, .opc1 = 3, .crn = 9, .crm = 12, .opc2 = 0,
-        .access = PL0_RW, .accessfn = pmreg_access,
+        .access = PL0_RW, .accessfn = pmreg_access_pmcr,
         .type = ARM_CP_IO,
         .fieldoffset = offsetof(CPUARMState, cp15.c9_pmcr),
-        .resetvalue = (cpu->midr & 0xff000000) | (pmcrn << PMCRN_SHIFT) |
-                      PMCRLC,
+        .resetvalue = cpu->isar.reset_pmcr_el0,
+        .readfn = pmcr_read, .raw_readfn = raw_read,
         .writefn = pmcr_write, .raw_writefn = pmcr_rawwrite,
     };
     define_one_arm_cp_reg(cpu, &pmcr);
@@ -6204,14 +6205,12 @@ static void define_pmu_regs(ARMCPU *cpu)
               .crm = 8 | (3 & (i >> 3)), .opc1 = 0, .opc2 = i & 7,
               .access = PL0_RW, .type = ARM_CP_IO | ARM_CP_ALIAS,
               .readfn = pmevcntr_readfn, .writefn = pmevcntr_writefn,
-              .accessfn = pmreg_access },
+              .accessfn = pmreg_access_xevcntr },
             { .name = "PMEVCNTR_EL0", .state = ARM_CP_STATE_AA64,
               .opc0 = 3, .opc1 = 3, .crn = 14, .crm = 8 | (3 & (i >> 3)),
-              .opc2 = i & 7, .access = PL0_RW, .accessfn = pmreg_access,
-              .type = ARM_CP_IO,
-              .readfn = pmevcntr_readfn, .writefn = pmevcntr_writefn,
-              .raw_readfn = pmevcntr_rawread,
-              .raw_writefn = pmevcntr_rawwrite },
+              .opc2 = i & 7, .access = PL0_RW,
+              .accessfn = pmreg_access_xevcntr, .type = ARM_CP_IO,
+              .readfn = pmevcntr_readfn, .writefn = pmevcntr_writefn },
             { .name = "PMEVTYPER", .cp = 15, .crn = 14,
               .crm = 12 | (3 & (i >> 3)), .opc1 = 0, .opc2 = i & 7,
               .access = PL0_RW, .type = ARM_CP_IO | ARM_CP_ALIAS,
@@ -6221,8 +6220,7 @@ static void define_pmu_regs(ARMCPU *cpu)
               .opc0 = 3, .opc1 = 3, .crn = 14, .crm = 12 | (3 & (i >> 3)),
               .opc2 = i & 7, .access = PL0_RW, .accessfn = pmreg_access,
               .type = ARM_CP_IO,
-              .readfn = pmevtyper_readfn, .writefn = pmevtyper_writefn,
-              .raw_writefn = pmevtyper_rawwrite },
+              .readfn = pmevtyper_readfn, .writefn = pmevtyper_writefn },
             REGINFO_SENTINEL
         };
         define_arm_cp_regs(cpu, pmev_regs);
@@ -7079,6 +7077,15 @@ void register_cp_regs_for_features(ARMCPU *cpu)
             };
             define_one_arm_cp_reg(cpu, &rvbar);
         }
+        static const ARMCPRegInfo pmccntr64 = {
+            .name = "PMCCNTR", .state = ARM_CP_STATE_AA32,
+            .cp = 15, .crm = 9, .opc1 = 0,
+            .access = PL0_RW, .accessfn = pmreg_access_ccntr,
+            .type = ARM_CP_ALIAS | ARM_CP_IO | ARM_CP_64BIT,
+            .fieldoffset = offsetof(CPUARMState, cp15.c15_ccnt),
+            .readfn = pmccntr_read, .writefn = pmccntr_write,
+        };
+        define_one_arm_cp_reg(cpu, &pmccntr64);
         define_arm_cp_regs(cpu, v8_idregs);
         define_arm_cp_regs(cpu, v8_cp_reginfo);
         /* The rest of the identification registers of AArch32 is reserved, and
@@ -7117,6 +7124,17 @@ void register_cp_regs_for_features(ARMCPU *cpu)
               .fieldoffset = offsetof(CPUARMState, cp15.vmpidr_el2) },
             REGINFO_SENTINEL
         };
+        /* The only field of MDCR_EL2 that has a defined architectural reset
+         * value is HPMN, which is the number of event counters.
+         */
+        ARMCPRegInfo mdcr_el2 = {
+            .name = "MDCR_EL2", .state = ARM_CP_STATE_BOTH,
+            .opc0 = 3, .opc1 = 4, .crn = 1, .crm = 1, .opc2 = 1,
+            .access = PL2_RW, .resetvalue = pmu_num_counters(env),
+            .writefn = mdcr_el2_write,
+            .fieldoffset = offsetof(CPUARMState, cp15.mdcr_el2),
+        };
+        define_one_arm_cp_reg(cpu, &mdcr_el2);
         define_arm_cp_regs(cpu, vpidr_regs);
         define_arm_cp_regs(cpu, el2_cp_reginfo);
         if (arm_feature(env, ARM_FEATURE_V8)) {

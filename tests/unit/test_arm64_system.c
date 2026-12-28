@@ -2,6 +2,7 @@
  * after the Arm Architecture Reference Manual, NeverD contributors,
  * 2026-12-27. Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
+#include <time.h>
 
 #define COUNT(array) (sizeof(array) / sizeof(*(array)))
 
@@ -1217,6 +1218,264 @@ static void test_arm64_aarch32_half_precision(void)
     }
 }
 
+/* The performance monitors. The cycles are those of the host's clock, at 1 GHz:
+ * a test can say how many have gone by at least. */
+enum {
+    CounterE = 1,       /* PMCR.E, all counters on */
+    CounterD = 1 << 3,  /* PMCR.D, a tick for 64 cycles */
+    CounterLC = 1 << 6, /* PMCR.LC, a cycle counter of 64 bits */
+    HPME = 1 << 7,      /* MDCR_EL2 */
+    HPMD = 1 << 17,
+    TPMCR = 1 << 5,
+    PMCNTENSET_EL0 = SYSREG(3, 3, 9, 12, 1),
+    PMCNTENCLR_EL0 = SYSREG(3, 3, 9, 12, 2),
+    PMOVSCLR_EL0 = SYSREG(3, 3, 9, 12, 3),
+    PMCCNTR_EL0 = SYSREG(3, 3, 9, 13, 0),
+    PMUSERENR_EL0 = SYSREG(3, 3, 9, 14, 0),
+    PMEVTYPER0_EL0 = SYSREG(3, 3, 14, 12, 0),
+    PMEVCNTR3_EL0 = SYSREG(3, 3, 14, 8, 3),
+    MDCR_EL2 = SYSREG(3, 4, 1, 1, 1),
+    Cycles = 0x11, /* the number of the event */
+};
+
+static const uint64_t CycleCounter = UINT64_C(1) << 31;
+
+/* Reads a counter until it is so many cycles behind a value, or 10 s are
+ * over. */
+static uint64_t wait_for(uc_engine *uc, uint32_t reg, uint64_t from,
+                         uint64_t cycles)
+{
+    const clock_t start = clock();
+    uint64_t now;
+
+    do {
+        now = read_sys(uc, reg);
+    } while (now - from < cycles && clock() - start < 10 * CLOCKS_PER_SEC);
+    return now;
+}
+
+/* A counter goes on from what it has, whether it is looked at or not. */
+static void test_arm64_cycle_counter(void)
+{
+    const uint64_t start = UINT64_C(5) << 40;
+    uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+    uint64_t first, second, off, later;
+    Taken taken;
+
+    /* msr pmcr_el0, x1; msr pmcntenset_el0, x2; msr pmccntr_el0, x3;
+     * mrs x4, pmccntr_el0; mrs x5, pmccntr_el0; msr pmcntenclr_el0, x2;
+     * mrs x6, pmccntr_el0; mrs x7, pmccntr_el0 */
+    write_reg(uc, UC_ARM64_REG_X1, CounterE | CounterLC);
+    write_reg(uc, UC_ARM64_REG_X2, CycleCounter);
+    write_reg(uc, UC_ARM64_REG_X3, start);
+    taken = RUN(uc, 0xd51b9c01, 0xd51b9c22, 0xd51b9d03, 0xd53b9d04, 0xd53b9d05,
+                0xd51b9c42, 0xd53b9d06, 0xd53b9d07);
+    first = read_reg(uc, UC_ARM64_REG_X4);
+    second = read_reg(uc, UC_ARM64_REG_X5);
+    off = read_reg(uc, UC_ARM64_REG_X6);
+    later = read_reg(uc, UC_ARM64_REG_X7);
+    TEST_CHECK(!taken.calls && first >= start && second >= first &&
+               off >= second && later == off);
+    TEST_MSG("%u exceptions, from %" PRIx64 ": %" PRIx64 ", %" PRIx64
+             ", off %" PRIx64 ", %" PRIx64,
+             taken.calls, start, first, second, off, later);
+
+    /* the API writes and reads what a program does */
+    write_sys(uc, PMCCNTR_EL0, start);
+    TEST_CHECK(read_sys(uc, PMCCNTR_EL0) == start);
+    write_sys(uc, PMCNTENSET_EL0, CycleCounter);
+    TEST_CHECK(wait_for(uc, PMCCNTR_EL0, start, 100000) - start >= 100000);
+    OK(uc_close(uc));
+}
+
+/* PMCR.D counts a sixty-fourth of the cycles, unless PMCR.LC is set. The
+ * counter of events counts them all. */
+static void test_arm64_cycle_divider(void)
+{
+    for (int lc = 0; lc < 2; lc++) {
+        uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+        uint64_t before, cycles, after;
+
+        write_sys(uc, PMEVTYPER0_EL0, Cycles);
+        write_sys(uc, PMCNTENSET_EL0, CycleCounter | 1);
+        write_sys(uc, PMCR_EL0, CounterE | CounterD | (lc ? CounterLC : 0));
+        before = wait_for(uc, PMEVCNTR0_EL0, 0, 1000000);
+        cycles = read_sys(uc, PMCCNTR_EL0);
+        after = read_sys(uc, PMEVCNTR0_EL0);
+        TEST_CHECK(before >= 1000000 && after >= before);
+        TEST_CHECK(lc ? cycles >= before
+                      : cycles >= before / 64 - 1 && cycles < after / 2);
+        TEST_MSG("LC %d: %" PRIu64 " with %" PRIu64 " to %" PRIu64 " cycles",
+                 lc, cycles, before, after);
+        OK(uc_close(uc));
+    }
+}
+
+/* An overflow is one of 32 bits, or of 64 with PMCR.LC. */
+static void test_arm64_counter_overflow(void)
+{
+    static const struct {
+        uint32_t control;
+        uint64_t start;
+        bool overflow;
+    } cases[] = {
+        {CounterE, 0xffffff00, true},
+        {CounterE, 0x7fffff00, false},
+        {CounterE | CounterLC, 0xffffff00, false},
+        {CounterE | CounterLC, UINT64_C(0xffffffffffffff00), true},
+    };
+    uint64_t counter, flags;
+    uc_engine *uc;
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uint64_t before, now;
+
+        uc = open_model(UC_CPU_ARM64_A57);
+        write_sys(uc, PMCR_EL0, cases[i].control);
+        write_sys(uc, PMCCNTR_EL0, cases[i].start);
+        before = read_sys(uc, PMOVSCLR_EL0);
+        write_sys(uc, PMCNTENSET_EL0, CycleCounter);
+        now = wait_for(uc, PMCCNTR_EL0, cases[i].start, 0x200);
+        flags = read_sys(uc, PMOVSCLR_EL0);
+        TEST_CHECK_(!before && now - cases[i].start >= 0x200 &&
+                        flags == (cases[i].overflow ? CycleCounter : 0),
+                    "case %d", (int)i);
+        TEST_MSG("flags %" PRIx64 ", then %" PRIx64 " at %" PRIx64, before,
+                 flags, now);
+        OK(uc_close(uc));
+    }
+
+    /* A counter of an event has 32 bits: the software's, by two increments.
+     * msr pmswinc_el0, x1; msr pmswinc_el0, x1; mrs x0, pmovsset_el0 */
+    uc = open_model(UC_CPU_ARM64_A57);
+    write_sys(uc, PMCR_EL0, CounterE);
+    write_sys(uc, PMCNTENSET_EL0, 1);
+    write_sys(uc, PMEVCNTR0_EL0, 0xffffffff);
+    write_reg(uc, UC_ARM64_REG_X1, 1);
+    TEST_CHECK(!RUN(uc, 0xd51b9c81, 0xd51b9c81, 0xd53b9e60).calls);
+    counter = read_sys(uc, PMEVCNTR0_EL0);
+    flags = read_reg(uc, UC_ARM64_REG_X0);
+    TEST_CHECK(counter == 1 && flags == 1);
+    TEST_MSG("counter %" PRIx64 ", flags %" PRIx64, counter, flags);
+    OK(uc_close(uc));
+}
+
+/* The models have six counters. EL2 has as many of them as it wants for
+ * itself, and hides them from the levels below. */
+static void test_arm64_counters_of_el2(void)
+{
+    static const int models[] = {UC_CPU_ARM64_A57, UC_CPU_ARM64_A53,
+                                 UC_CPU_ARM64_A72, UC_CPU_ARM64_MAX};
+    static const uint32_t reset[] = {0x41013000, 0x41033000, 0x41023000,
+                                     0x41013000};
+    static const struct {
+        const char *name;
+        uint64_t mdcr, pstate;
+        uint64_t counters; /* PMCR.N as a program sees it */
+        uint32_t counted;  /* what a software increment of all changes */
+        bool trapped;
+    } cases[] = {
+        {"EL1, all", 6, EL1h, 6, 0x3f},
+        {"EL1, two", 2, EL1h, 2, 0x03},
+        {"EL1, four of EL2 on", 2 | HPME, EL1h, 2, 0x3f},
+        {"EL2, two", 2, EL2h, 6, 0x03},
+        {"EL2, off for EL2", 2 | HPME | HPMD, EL2h, 6, 0x3c},
+        {"EL1, PMCR trapped", 6 | TPMCR, EL1h, 0, 0, true},
+        {"EL2, PMCR trapped", 6 | TPMCR, EL2h, 6, 0x3f},
+    };
+    uc_engine *uc;
+
+    for (size_t i = 0; i < COUNT(models); i++) {
+        uint64_t pmcr, mdcr, on;
+        Taken taken;
+
+        uc = open_model(models[i]);
+        pmcr = read_sys(uc, PMCR_EL0);
+        mdcr = read_sys(uc, MDCR_EL2);
+        /* msr pmcntenset_el0, x1; mrs x0, pmcntenset_el0 */
+        write_reg(uc, UC_ARM64_REG_X1, UINT64_MAX);
+        taken = RUN(uc, 0xd51b9c21, 0xd53b9c20);
+        on = read_reg(uc, UC_ARM64_REG_X0);
+        TEST_CHECK_(!taken.calls && pmcr == reset[i] && mdcr == 6 &&
+                        on == (CycleCounter | 0x3f),
+                    "model %d", models[i]);
+        TEST_MSG("PMCR %" PRIx64 ", MDCR %" PRIx64 ", PMCNTENSET %" PRIx64,
+                 pmcr, mdcr, on);
+        OK(uc_close(uc));
+    }
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uint32_t counted = 0;
+        uint64_t n;
+        Taken taken;
+
+        uc = open_model(UC_CPU_ARM64_A57);
+        write_sys(uc, SCR_EL3, ScrRW | ScrNS | ScrHCE);
+        write_sys(uc, HCR_EL2, UINT64_C(1) << 31);
+        write_sys(uc, MDCR_EL2, cases[i].mdcr);
+        write_sys(uc, PMCR_EL0, CounterE);
+        write_sys(uc, PMCNTENSET_EL0, 0x3f);
+        for (int c = 0; c < 6; c++) { /* PMEVTYPER.NSH: count at EL2 as well */
+            write_sys(uc, PMEVTYPER0_EL0 + c, 1 << 27);
+        }
+        write_reg(uc, UC_ARM64_REG_PSTATE, cases[i].pstate);
+        write_reg(uc, UC_ARM64_REG_X1, 0x3f);
+        /* mrs x0, pmcr_el0; msr pmswinc_el0, x1 */
+        taken = RUN(uc, 0xd53b9c00, 0xd51b9c81);
+        n = read_reg(uc, UC_ARM64_REG_X0) >> 11 & 31;
+        for (int c = 0; c < 6; c++) {
+            counted |= (uint32_t)read_sys(uc, PMEVCNTR0_EL0 + c) << c;
+        }
+        TEST_CHECK_(taken.calls == cases[i].trapped && n == cases[i].counters &&
+                        counted == cases[i].counted,
+                    "%s", cases[i].name);
+        TEST_MSG("%u exceptions, %d counters, counted %x", taken.calls, (int)n,
+                 counted);
+        OK(uc_close(uc));
+    }
+}
+
+/* PMUSERENR.ER lets EL0 read a counter and not write it. */
+static void test_arm64_counters_of_el0(void)
+{
+    uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+    Taken taken;
+
+    write_sys(uc, PMUSERENR_EL0, 1 << 3);
+    write_sys(uc, PMEVCNTR3_EL0, 77);
+    write_reg(uc, UC_ARM64_REG_PSTATE, EL0t);
+    taken = RUN(uc, 0xd53be860); /* mrs x0, pmevcntr3_el0 */
+    TEST_CHECK(!taken.calls && read_reg(uc, UC_ARM64_REG_X0) == 77);
+    taken = RUN(uc, 0xd51be861); /* msr pmevcntr3_el0, x1 */
+    TEST_CHECK(taken.calls == 1 && read_sys(uc, PMEVCNTR3_EL0) == 77);
+    OK(uc_close(uc));
+}
+
+/* AArch32 state has a register of 64 bits for the cycle counter, since Armv8.
+ */
+static void test_arm64_cycle_counter_of_a32(void)
+{
+    const uint64_t start = UINT64_C(3) << 40;
+    uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+    uint64_t now;
+    Taken taken;
+
+    write_sys(uc, PMCR_EL0, CounterE | CounterLC);
+    write_sys(uc, PMCNTENSET_EL0, CycleCounter);
+    write_sys(uc, PMUSERENR_EL0, 1);
+    write_sys(uc, PMCCNTR_EL0, start);
+    write_sys(uc, SPSR_EL1, 0x10);
+    write_sys(uc, ELR_EL1, Code + 4);
+    write_reg(uc, UC_ARM64_REG_X2, Data);
+    /* eret; mrrc p15, 0, r0, r1, c9; strd r0, r1, [r2] */
+    taken = RUN(uc, 0xd69f03e0, 0xec510f09, 0xe1c200f0);
+    OK(uc_mem_read(uc, Data, &now, sizeof(now)));
+    TEST_CHECK(!taken.calls && now >= start &&
+               now <= read_sys(uc, PMCCNTR_EL0));
+    TEST_MSG("%u exceptions, %" PRIx64, taken.calls, now);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -1244,4 +1503,10 @@ TEST_LIST = {
     {"test_arm64_double_lock", test_arm64_double_lock},
     {"test_arm64_identification", test_arm64_identification},
     {"test_arm64_aarch32_half_precision", test_arm64_aarch32_half_precision},
+    {"test_arm64_cycle_counter", test_arm64_cycle_counter},
+    {"test_arm64_cycle_divider", test_arm64_cycle_divider},
+    {"test_arm64_counter_overflow", test_arm64_counter_overflow},
+    {"test_arm64_counters_of_el2", test_arm64_counters_of_el2},
+    {"test_arm64_counters_of_el0", test_arm64_counters_of_el0},
+    {"test_arm64_cycle_counter_of_a32", test_arm64_cycle_counter_of_a32},
     {NULL, NULL}};
