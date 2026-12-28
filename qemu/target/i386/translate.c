@@ -37,7 +37,7 @@
  * segment: 64-bit code has neither, linear addresses have 32 bits elsewhere,
  * and code ends at the limit; operands of 32 bits of MOV to CR and DR,
  * registers that do not exist, and WRMSR ends its block; the instructions that
- * CR4.UMIP keeps from programs.
+ * CR4.UMIP keeps from programs; 32-bit results are extended in place.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1037,6 +1037,13 @@ static inline void gen_op_st_rm_T0_A0(DisasContext *s, int idx, int d)
     if (d == OR_TMP0) {
         gen_op_st_v(s, idx, s->T0, s->A0);
     } else {
+#ifdef TARGET_X86_64
+        if (idx == MO_32) {
+            /* The flags are made of T0, too, and take 32 bits of it. */
+            tcg_gen_ext32u_tl(s->uc->tcg_ctx, s->T0, s->T0);
+            idx = MO_64;
+        }
+#endif
         gen_op_mov_reg_v(s, idx, d, s->T0);
     }
 }

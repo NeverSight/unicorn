@@ -8,6 +8,8 @@
  * Modified by NeverD contributors, 2026-12-26: the value of the store helpers.
  * Modified by NeverD contributors, 2026-12-27: how far the code is read; the
  * operands of x86_sse and x86_ld_vec; operations that change the CPU state.
+ * Modified by NeverD contributors, 2026-12-28: the last instruction that may
+ * as well have 32-bit operands.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -724,6 +726,16 @@ struct TCGContext {
     /* Tells which temporary holds a given register.
        It does not take into account fixed registers */
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
+
+    /* Hosts of 64 bits whose 32-bit instructions clear the upper half of the
+     * register that they write: the last instruction that ends at NARROW_END
+     * could be one of 32 bits as far as the lower half of NARROW_REG goes.
+     * NARROW_BIT of *NARROW_BYTE makes it one of 64 bits. NARROW_BYTE is NULL
+     * when it is one of 32 bits. */
+    tcg_insn_unit *narrow_end;
+    uint8_t *narrow_byte;
+    uint8_t narrow_bit;
+    uint8_t narrow_reg;
 
     /* qemu/accel/tcg/translate-all.c */
     TBContext tb_ctx;
