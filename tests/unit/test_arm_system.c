@@ -376,10 +376,169 @@ static void test_arm_barrier_in_it_block(void)
     }
 }
 
+/* The long encodings of Thumb transfer a single register too. */
+static void test_arm_blocks_of_one_register(void)
+{
+    static const struct {
+        uint16_t code;
+        bool store;
+        int32_t address, base; /* moves */
+    } cases[] = {
+        {0xe891, false, 0, 0},   /* ldm.w r1, {r0} */
+        {0xe8b1, false, 0, 4},   /* ldm.w r1!, {r0} */
+        {0xe911, false, -4, 0},  /* ldmdb.w r1, {r0} */
+        {0xe931, false, -4, -4}, /* ldmdb.w r1!, {r0} */
+        {0xe881, true, 0, 0},    /* stm.w r1, {r0} */
+        {0xe8a1, true, 0, 4},    /* stm.w r1!, {r0} */
+        {0xe901, true, -4, 0},   /* stmdb.w r1, {r0} */
+        {0xe921, true, -4, -4},  /* stmdb.w r1!, {r0} */
+    };
+
+    for (size_t i = 0; i < COUNT(cases) * 2; i++) {
+        const uint32_t address = Data + 0x100;
+        uc_engine *uc = i & 1
+                            ? open_model(UC_CPU_ARM_CORTEX_M3,
+                                         UC_MODE_THUMB | UC_MODE_MCLASS)
+                            : open_model(UC_CPU_ARM_CORTEX_A15, UC_MODE_THUMB);
+        uint32_t r0, r1, word = 0;
+        Taken taken;
+
+        write_word(uc, address + cases[i / 2].address, 0x11223344);
+        write_reg(uc, UC_ARM_REG_R0, 0x55667788);
+        write_reg(uc, UC_ARM_REG_R1, address);
+        taken = THUMB(uc, cases[i / 2].code, 1);
+        r0 = read_reg(uc, UC_ARM_REG_R0);
+        r1 = read_reg(uc, UC_ARM_REG_R1);
+        OK(uc_mem_read(uc, address + cases[i / 2].address, &word, 4));
+        TEST_CHECK(!taken.calls && r1 == address + cases[i / 2].base &&
+                   r0 == (cases[i / 2].store ? 0x55667788 : 0x11223344) &&
+                   word == r0);
+        TEST_MSG("%x: %u exceptions, r0 %x, r1 %x, memory %x",
+                 cases[i / 2].code, taken.calls, r0, r1, word);
+        OK(uc_close(uc));
+    }
+}
+
+/* Encodings that some models do not have */
+static void test_arm_absent_encodings(void)
+{
+    enum { A = UC_MODE_THUMB, M = UC_MODE_THUMB | UC_MODE_MCLASS };
+    static const struct {
+        int model;
+        int mode;
+        uint16_t code[2];
+        bool present;
+    } cases[] = {
+        /* Neon: vld1.8 {d0}, [r0]; vadd.i8 d0, d1, d2 */
+        {UC_CPU_ARM_CORTEX_M3, M, {0xf920, 0x070f}, false},
+        {UC_CPU_ARM_CORTEX_M4, M, {0xf920, 0x070f}, false},
+        {UC_CPU_ARM_CORTEX_M33, M, {0xf920, 0x070f}, false},
+        {UC_CPU_ARM_CORTEX_M33, M, {0xef01, 0x0802}, false},
+        {UC_CPU_ARM_CORTEX_R5F, A, {0xf920, 0x070f}, false},
+        {UC_CPU_ARM_CORTEX_R5F, A, {0xef01, 0x0802}, false},
+        {UC_CPU_ARM_CORTEX_A15, A, {0xf920, 0x070f}, true},
+        {UC_CPU_ARM_CORTEX_A15, A, {0xef01, 0x0802}, true},
+        /* blx to the next instruction */
+        {UC_CPU_ARM_CORTEX_M0, M, {0xf000, 0xe800}, false},
+        {UC_CPU_ARM_CORTEX_M3, M, {0xf000, 0xe800}, false},
+        {UC_CPU_ARM_CORTEX_M33, M, {0xf000, 0xe800}, false},
+        /* nop and sev */
+        {UC_CPU_ARM_926, A, {0xbf00, 0xbf40}, false},
+        {UC_CPU_ARM_1136, A, {0xbf00, 0xbf40}, false},
+        {UC_CPU_ARM_1176, A, {0xbf40, 0xbf00}, false},
+        {UC_CPU_ARM_CORTEX_A8, A, {0xbf00, 0xbf40}, true},
+        {UC_CPU_ARM_CORTEX_M0, M, {0xbf00, 0xbf40}, true},
+        {UC_CPU_ARM_CORTEX_M3, M, {0xbf00, 0xbf40}, true},
+        /* vmrs r0, fpexc, mvfr0, fpsid and fpscr; vmsr fpexc and fpscr, r0 */
+        {UC_CPU_ARM_CORTEX_M4, M, {0xeef8, 0x0a10}, false},
+        {UC_CPU_ARM_CORTEX_M4, M, {0xeef7, 0x0a10}, false},
+        {UC_CPU_ARM_CORTEX_M7, M, {0xeef0, 0x0a10}, false},
+        {UC_CPU_ARM_CORTEX_M33, M, {0xeee8, 0x0a10}, false},
+        {UC_CPU_ARM_CORTEX_M4, M, {0xeef1, 0x0a10}, true},
+        {UC_CPU_ARM_CORTEX_M4, M, {0xeee1, 0x0a10}, true},
+        {UC_CPU_ARM_CORTEX_A9, A, {0xeef8, 0x0a10}, true},
+        {UC_CPU_ARM_CORTEX_A9, A, {0xeef7, 0x0a10}, true},
+        {UC_CPU_ARM_CORTEX_A9, A, {0xeee8, 0x0a10}, true},
+    };
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uc_engine *uc = open_model(cases[i].model, (uc_mode)cases[i].mode);
+        const uint32_t lr = 0x12345678;
+        Taken taken;
+
+        if (cases[i].mode == A) {
+            write_reg(uc, UC_ARM_REG_C1_C0_2, 0xf00000);
+            write_reg(uc, UC_ARM_REG_FPEXC, 0x40000000);
+        }
+        write_reg(uc, UC_ARM_REG_R0, Data);
+        write_reg(uc, UC_ARM_REG_LR, lr);
+        taken = THUMB(uc, cases[i].code[0], cases[i].code[1]);
+        TEST_CHECK(taken.calls == !cases[i].present &&
+                   (cases[i].present ||
+                    (taken.number == Undefined && taken.pc == Code)) &&
+                   read_reg(uc, UC_ARM_REG_LR) == lr);
+        TEST_MSG("model %d, %x %x: %u exceptions, the first %u at %x",
+                 cases[i].model, cases[i].code[0], cases[i].code[1],
+                 taken.calls, taken.number, taken.pc);
+        OK(uc_close(uc));
+    }
+}
+
+/* What is WFI, WFE and YIELD since ARMv6K does nothing before it. */
+static void test_arm_hints_of_old_models(void)
+{
+    static const struct {
+        int model;
+        bool waits;
+    } models[] = {{UC_CPU_ARM_926, false},
+                  {UC_CPU_ARM_1136_R2, false},
+                  {UC_CPU_ARM_SA1110, false},
+                  {UC_CPU_ARM_1176, true},
+                  {UC_CPU_ARM_CORTEX_A15, true}};
+
+    for (size_t i = 0; i < COUNT(models) * 2; i++) {
+        const bool wfi = i & 1;
+        const bool goes_on = !wfi || !models[i / 2].waits;
+        uc_engine *uc = open_model(models[i / 2].model, UC_MODE_ARM);
+        uint32_t r0;
+        Taken taken;
+
+        write_reg(uc, UC_ARM_REG_R0, 0);
+        /* wfi or yield; mov r0, #1 */
+        taken = ARM(uc, wfi ? 0xe320f003 : 0xe320f001, 0xe3a00001);
+        r0 = read_reg(uc, UC_ARM_REG_R0);
+        TEST_CHECK(!taken.calls && r0 == goes_on);
+        TEST_MSG("model %d, %s: %u exceptions, r0 %x", models[i / 2].model,
+                 wfi ? "WFI" : "YIELD", taken.calls, r0);
+        OK(uc_close(uc));
+    }
+}
+
+/* The syndrome of BKPT tells the instruction's length. */
+static void test_arm_breakpoint_syndrome(void)
+{
+    for (int thumb = 0; thumb < 2; thumb++) {
+        uc_engine *uc = open_model(UC_CPU_ARM_CORTEX_A15,
+                                   thumb ? UC_MODE_THUMB : UC_MODE_ARM);
+        Taken taken = thumb ? THUMB(uc, 0xbe34) : ARM(uc, 0xe1200374);
+        const uint32_t syndrome = read_reg(uc, UC_ARM_REG_ESR);
+
+        TEST_CHECK(taken.calls == 1 &&
+                   syndrome == (thumb ? 0xe0000034 : 0xe2000034));
+        TEST_MSG("thumb %d: %u exceptions, syndrome %x", thumb, taken.calls,
+                 syndrome);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
     {"test_arm_smlad_saturation", test_arm_smlad_saturation},
     {"test_arm_fixed_point_rounding", test_arm_fixed_point_rounding},
     {"test_arm_barrier_in_it_block", test_arm_barrier_in_it_block},
+    {"test_arm_blocks_of_one_register", test_arm_blocks_of_one_register},
+    {"test_arm_absent_encodings", test_arm_absent_encodings},
+    {"test_arm_hints_of_old_models", test_arm_hints_of_old_models},
+    {"test_arm_breakpoint_syndrome", test_arm_breakpoint_syndrome},
     {NULL, NULL}};

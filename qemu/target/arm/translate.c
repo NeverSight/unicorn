@@ -32,7 +32,7 @@
    and STC of a coprocessor register are undefined.
    Modified by NeverD contributors, 2026-12-27: system registers are looked up
    by the CPU; the Q flag of SMLAD; VTBL beside SVE registers; ISB and SB in an
-   IT block. */
+   IT block; encodings that a core has or has not. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -8623,6 +8623,12 @@ DO_SMLAWX(SMLAWT, 1, 1)
  * MSR (immediate) and hints
  */
 
+/* Before ARMv6K the hints are writes of no byte of CPSR. */
+static bool has_hints(DisasContext *s)
+{
+    return ENABLE_ARCH_6K || arm_dc_feature(s, ARM_FEATURE_M);
+}
+
 static bool trans_YIELD(DisasContext *s, arg_YIELD *a)
 {
     /*
@@ -8631,7 +8637,7 @@ static bool trans_YIELD(DisasContext *s, arg_YIELD *a)
      * MTTCG we don't generate jumps to the helper as it won't affect the
      * scheduling of other vCPUs.
      */
-    if (!(tb_cflags(s->base.tb) & CF_PARALLEL)) {
+    if (has_hints(s) && !(tb_cflags(s->base.tb) & CF_PARALLEL)) {
         gen_set_pc_im(s, s->base.pc_next);
         s->base.is_jmp = DISAS_YIELD;
     }
@@ -8647,7 +8653,7 @@ static bool trans_WFE(DisasContext *s, arg_WFE *a)
      * which are *one* of many ways to wake the CPU from WFE, are not
      * implemented so we can't sleep like WFI does.
      */
-    if (!(tb_cflags(s->base.tb) & CF_PARALLEL)) {
+    if (has_hints(s) && !(tb_cflags(s->base.tb) & CF_PARALLEL)) {
         gen_set_pc_im(s, s->base.pc_next);
         s->base.is_jmp = DISAS_WFE;
     }
@@ -8657,8 +8663,10 @@ static bool trans_WFE(DisasContext *s, arg_WFE *a)
 static bool trans_WFI(DisasContext *s, arg_WFI *a)
 {
     /* For WFI, halt the vCPU until an IRQ. */
-    gen_set_pc_im(s, s->base.pc_next);
-    s->base.is_jmp = DISAS_WFI;
+    if (has_hints(s)) {
+        gen_set_pc_im(s, s->base.pc_next);
+        s->base.is_jmp = DISAS_WFI;
+    }
     return true;
 }
 
@@ -8934,7 +8942,7 @@ static bool trans_BKPT(DisasContext *s, arg_BKPT *a)
         (a->imm == 0xab)) {
         gen_exception_internal_insn(s, s->pc_curr, EXCP_SEMIHOST);
     } else {
-        gen_exception_bkpt_insn(s, syn_aa32_bkpt(a->imm, false));
+        gen_exception_bkpt_insn(s, syn_aa32_bkpt(a->imm, s->thumb));
     }
     return true;
 }
@@ -10491,7 +10499,7 @@ static void op_addr_block_post(DisasContext *s, arg_ldst_block *a,
     }
 }
 
-static bool op_stm(DisasContext *s, arg_ldst_block *a, int min_n)
+static bool op_stm(DisasContext *s, arg_ldst_block *a)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int i, j, n, list, mem_idx;
@@ -10509,7 +10517,9 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a, int min_n)
 
     list = a->list;
     n = ctpop16(list);
-    if (n < min_n || a->rn == 15) {
+    /* An empty list is UNPREDICTABLE. A list of one register is too in the
+     * long encodings of Thumb: processors transfer it, and programs do it. */
+    if (n < 1 || a->rn == 15) {
         unallocated_encoding(s);
         return true;
     }
@@ -10545,8 +10555,7 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a, int min_n)
 
 static bool trans_STM(DisasContext *s, arg_ldst_block *a)
 {
-    /* BitCount(list) < 1 is UNPREDICTABLE */
-    return op_stm(s, a, 1);
+    return op_stm(s, a);
 }
 
 static bool trans_STM_t32(DisasContext *s, arg_ldst_block *a)
@@ -10556,11 +10565,10 @@ static bool trans_STM_t32(DisasContext *s, arg_ldst_block *a)
         unallocated_encoding(s);
         return true;
     }
-    /* BitCount(list) < 2 is UNPREDICTABLE */
-    return op_stm(s, a, 2);
+    return op_stm(s, a);
 }
 
-static bool do_ldm(DisasContext *s, arg_ldst_block *a, int min_n)
+static bool do_ldm(DisasContext *s, arg_ldst_block *a)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int i, j, n, list, mem_idx;
@@ -10590,7 +10598,9 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a, int min_n)
 
     list = a->list;
     n = ctpop16(list);
-    if (n < min_n || a->rn == 15) {
+    /* An empty list is UNPREDICTABLE. A list of one register is too in the
+     * long encodings of Thumb: processors transfer it, and programs do it. */
+    if (n < 1 || a->rn == 15) {
         unallocated_encoding(s);
         return true;
     }
@@ -10667,8 +10677,7 @@ static bool trans_LDM_a32(DisasContext *s, arg_ldst_block *a)
         unallocated_encoding(s);
         return true;
     }
-    /* BitCount(list) < 1 is UNPREDICTABLE */
-    return do_ldm(s, a, 1);
+    return do_ldm(s, a);
 }
 
 static bool trans_LDM_t32(DisasContext *s, arg_ldst_block *a)
@@ -10678,16 +10687,14 @@ static bool trans_LDM_t32(DisasContext *s, arg_ldst_block *a)
         unallocated_encoding(s);
         return true;
     }
-    /* BitCount(list) < 2 is UNPREDICTABLE */
-    return do_ldm(s, a, 2);
+    return do_ldm(s, a);
 }
 
 static bool trans_LDM_t16(DisasContext *s, arg_ldst_block *a)
 {
     /* Writeback is conditional on the base register not being loaded.  */
     a->w = !(a->list & (1 << a->rn));
-    /* BitCount(list) < 1 is UNPREDICTABLE */
-    return do_ldm(s, a, 1);
+    return do_ldm(s, a);
 }
 
 /*
@@ -10728,8 +10735,9 @@ static bool trans_BLX_i(DisasContext *s, arg_BLX_i *a)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv_i32 tmp;
 
-    /* For A32, ARCH(5) is checked near the start of the uncond block. */
-    if (s->thumb && (a->imm & 2)) {
+    /* For A32, ARCH(5) is checked near the start of the uncond block. The M
+     * profile has no Arm state to go to. */
+    if (s->thumb && ((a->imm & 2) || arm_dc_feature(s, ARM_FEATURE_M))) {
         return false;
     }
     tcg_gen_movi_i32(tcg_ctx, tcg_ctx->cpu_R[14], s->base.pc_next | s->thumb);
@@ -11347,6 +11355,9 @@ static void disas_thumb2_insn(DisasContext *s, uint32_t insn)
                 goto illegal_op;
             }
         } else if (((insn >> 24) & 3) == 3) {
+            if (!arm_dc_feature(s, ARM_FEATURE_NEON)) {
+                goto illegal_op;
+            }
             /* Translate into the equivalent ARM encoding.  */
             insn = (insn & 0xe2ffffff) | ((insn & (1 << 28)) >> 4) | (1 << 28);
             if (disas_neon_data_insn(s, insn)) {
@@ -11365,7 +11376,8 @@ static void disas_thumb2_insn(DisasContext *s, uint32_t insn)
         break;
     case 12:
         if ((insn & 0x01100000) == 0x01000000) {
-            if (disas_neon_ls_insn(s, insn)) {
+            if (!arm_dc_feature(s, ARM_FEATURE_NEON) ||
+                disas_neon_ls_insn(s, insn)) {
                 goto illegal_op;
             }
             break;
@@ -11379,7 +11391,12 @@ static void disas_thumb2_insn(DisasContext *s, uint32_t insn)
 
 static void disas_thumb_insn(DisasContext *s, uint32_t insn)
 {
-    if (!disas_t16(s, insn)) {
+    /* The hints came with IT, whose encodings they share. */
+    const bool hint = (insn & 0xff0f) == 0xbf00;
+
+    if ((hint && !arm_dc_feature(s, ARM_FEATURE_THUMB2) &&
+         !arm_dc_feature(s, ARM_FEATURE_M)) ||
+        !disas_t16(s, insn)) {
         unallocated_encoding(s);
     }
 }

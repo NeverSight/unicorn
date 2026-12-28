@@ -26,7 +26,7 @@
  * Modified by NeverD contributors, 2026-12-25: where the hook of an
  * instruction leaves the run; the end of a run calls no WFI hook.
  * Modified by NeverD contributors, 2026-12-27: system registers are looked up
- * by the CPU; FCVTZS to halves. */
+ * by the CPU; FCVTZS to halves; scalar pairwise operations on halves. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -8262,7 +8262,7 @@ static void disas_simd_scalar_pairwise(DisasContext *s, uint32_t insn)
     case 0x2f: /* FMINP */
         /* FP op, size[0] is 32 or 64 bit*/
         if (!u) {
-            if (!dc_isar_feature(aa64_fp16, s)) {
+            if ((size & 1) || !dc_isar_feature(aa64_fp16, s)) {
                 unallocated_encoding(s);
                 return;
             } else {

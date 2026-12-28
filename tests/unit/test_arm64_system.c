@@ -500,6 +500,32 @@ static void test_arm64_aarch32_tables(void)
     }
 }
 
+/* The scalar pairwise operations on halves have one size. */
+static void test_arm64_half_pairs(void)
+{
+    /* fmaxnmp, faddp, fmaxp, fminnmp and fminp h0, v1.2h */
+    static const uint32_t codes[] = {0x5e30c820, 0x5e30d820, 0x5e30f820,
+                                     0x5eb0c820, 0x5eb0f820};
+    static const uint16_t results[] = {0x4000, 0x4200, 0x4000, 0x3c00, 0x3c00};
+
+    for (size_t i = 0; i < COUNT(codes) * 2; i++) {
+        const bool bad = i & 1;
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+        uint64_t d0;
+        Taken taken;
+
+        write_reg(uc, UC_ARM64_REG_D0, 0x55);
+        write_reg(uc, UC_ARM64_REG_D1, 0x40003c00); /* 1.0 and 2.0 */
+        taken = RUN(uc, codes[i / 2] | (uint32_t)bad << 22);
+        d0 = read_reg(uc, UC_ARM64_REG_D0);
+        TEST_CHECK(taken.calls == bad && (!bad || taken.number == Undefined) &&
+                   d0 == (bad ? 0x55 : results[i / 2]));
+        TEST_MSG("%x: %u exceptions, %" PRIx64,
+                 codes[i / 2] | (uint32_t)bad << 22, taken.calls, d0);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -512,4 +538,5 @@ TEST_LIST = {
     {"test_arm64_half_to_fixed_point", test_arm64_half_to_fixed_point},
     {"test_arm64_javascript_conversion", test_arm64_javascript_conversion},
     {"test_arm64_aarch32_tables", test_arm64_aarch32_tables},
+    {"test_arm64_half_pairs", test_arm64_half_pairs},
     {NULL, NULL}};

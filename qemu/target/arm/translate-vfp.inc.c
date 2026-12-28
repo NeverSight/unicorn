@@ -22,7 +22,8 @@
 /* Modified by NeverD contributors, 2026-12-22: alignment of VLDR, VSTR,
  * VLDM and VSTM.
  * Modified by NeverD contributors, 2026-12-27: conversions from fixed point
- * round to nearest. */
+ * round to nearest; the registers that VMRS and VMSR reach on the M
+ * profile. */
 
 /*
  * This file is intended to be included from translate.c; it uses
@@ -653,11 +654,12 @@ static bool trans_VMSR_VMRS(DisasContext *s, arg_VMSR_VMRS *a)
 
     if (arm_dc_feature(s, ARM_FEATURE_M)) {
         /*
-         * The only M-profile VFP vmrs/vmsr sysreg is FPSCR.
-         * Accesses to R15 are UNPREDICTABLE; we choose to undef.
-         * (FPSCR -> r15 is a special case which writes to the PSR flags.)
+         * The only M-profile VFP vmrs/vmsr sysreg is FPSCR: the others are in
+         * the memory of the System Control Space. A write from R15 is
+         * UNPREDICTABLE; we choose to undef. (FPSCR -> r15 is a special case
+         * which writes to the PSR flags.)
          */
-        if (a->rt == 15 && (!a->l || a->reg != ARM_VFP_FPSCR)) {
+        if (a->reg != ARM_VFP_FPSCR || (a->rt == 15 && !a->l)) {
             return false;
         }
     }
