@@ -215,6 +215,13 @@ static void test_m68k_stack_pointer_as_operand(void)
     }
 }
 
+/* With T1 or T0 there is a trace exception behind an instruction. */
+static void go_on_behind_a_trace(uc_engine *uc, uint32_t number, void *data)
+{
+    TEST_CHECK(number == 9);
+    TEST_MSG("exception %u", number);
+}
+
 /* The bits that a model has in SR, whichever way it is written, and the ones
  * of them that choose the stack. All of the high 11 were kept, so that a 68000
  * could change to a stack that it does not have, and a 68060 too. */
@@ -239,7 +246,10 @@ static void test_m68k_status_register_bits(void)
             uc_engine *uc = open_model(models[i].model);
             const uint32_t want = (sr | 0xfff) & models[i].bits;
             uint32_t read, used, a7;
+            uc_hook hook;
 
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, go_on_behind_a_trace, NULL,
+                           1, 0));
             OK(uc_mem_write(uc, Code, code, sizeof(code)));
             write_reg(uc, UC_M68K_REG_SR, 0x3000);
             write_reg(uc, UC_M68K_REG_A7, 0x3333);

@@ -26,7 +26,8 @@
    exception; m68k_words_are_aligned; the exception for integer instructions
    that the 68060 leaves to software. */
 /* Modified by NeverD contributors, 2026-12-27: a declaration for MSVC; the
-   state begins at a cache line; CACR, CAAR, BUSCR and PCR. */
+   state begins at a cache line; CACR, CAAR, BUSCR and PCR; the trace
+   modes. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -599,8 +600,12 @@ typedef M68kCPU ArchCPU;
 #define TB_FLAGS_MACSR          0x0f
 #define TB_FLAGS_MSR_S_BIT      13
 #define TB_FLAGS_MSR_S          (1 << TB_FLAGS_MSR_S_BIT)
-/* This is where SR has it. */
-#define TB_FLAGS_SR             TB_FLAGS_MSR_S
+#define TB_FLAGS_TRACE_FLOW_BIT 14 /* T0: when the flow changes */
+#define TB_FLAGS_TRACE_FLOW     (1 << TB_FLAGS_TRACE_FLOW_BIT)
+#define TB_FLAGS_TRACE_ANY_BIT  15 /* T1: behind every instruction */
+#define TB_FLAGS_TRACE_ANY      (1 << TB_FLAGS_TRACE_ANY_BIT)
+/* These are where SR has them. */
+#define TB_FLAGS_SR (TB_FLAGS_MSR_S | TB_FLAGS_TRACE_FLOW | TB_FLAGS_TRACE_ANY)
 #define TB_FLAGS_SFC_S_BIT      16
 #define TB_FLAGS_SFC_S          (1 << TB_FLAGS_SFC_S_BIT)
 #define TB_FLAGS_DFC_S_BIT      17

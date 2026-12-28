@@ -341,6 +341,235 @@ static void test_m68k_coldfire_base_registers(void)
     }
 }
 
+enum { Trace = 9, T1 = 0x8000, T0 = 0x4000 };
+
+/* The exceptions of a run, which the hook lets go on */
+static uc_err run_traced(uc_engine *uc, size_t length, Taken *taken)
+{
+    uc_hook hook;
+    uc_err err;
+
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, taken, 1, 0));
+    err = uc_emu_start(uc, Code, Code + length, 0, 200);
+    OK(uc_hook_del(uc, hook));
+    return err;
+}
+
+static bool traced_at(const Taken *taken, const uint8_t *offsets,
+                      unsigned count)
+{
+    bool right = taken->calls == count;
+
+    for (unsigned i = 0; right && i < count; i++) {
+        right = taken->number[i] == Trace && taken->pc[i] == Code + offsets[i];
+    }
+    return right;
+}
+
+/* The trace exception comes behind each instruction that began with T1 set,
+ * or, with T0, behind those that change the flow. PC is the next
+ * instruction. The hook takes the place of the handler: SR stays. */
+static void test_m68k_trace_program(void)
+{
+    static const uint8_t code[] = {
+        0x70, 0x01,             /* 00 moveq #1, %d0 */
+        0x60, 0x02,             /* 02 bra.s 06 */
+        0x4e, 0x75,             /* 04 rts */
+        0x61, 0x08,             /* 06 bsr.s 10 */
+        0x51, 0xc8, 0x00, 0x04, /* 08 dbf %d0, 0e */
+        0x4e, 0x75,             /* 0c rts */
+        0x60, 0x02,             /* 0e bra.s 12 */
+        0x4e, 0x75,             /* 10 rts */
+        0x46, 0xfc, 0x27, 0x00, /* 12 move.w #0x2700, %sr */
+        0x72, 0x02,             /* 16 moveq #2, %d1 */
+    };
+    static const uint8_t every[] = {0x02, 0x06, 0x10, 0x08, 0x0e, 0x12, 0x16};
+    static const struct {
+        int model;
+        bool flow;
+    } rows[] = {
+        {UC_CPU_M68K_M68000, false}, {UC_CPU_M68K_M68020, false},
+        {UC_CPU_M68K_M68030, false}, {UC_CPU_M68K_M68040, false},
+        {UC_CPU_M68K_M68060, false}, {UC_CPU_M68K_M68020, true},
+        {UC_CPU_M68K_M68030, true},  {UC_CPU_M68K_M68040, true},
+    };
+
+    for (size_t i = 0; i < 2 * COUNT(rows); i++) {
+        const bool counted = i % 2;
+        const bool flow = rows[i / 2].flow;
+        uc_engine *uc = open_model(rows[i / 2].model, code, sizeof(code));
+        const uint32_t sr = Supervisor | (flow ? T0 : T1);
+        Taken taken = {0};
+        uint32_t d1;
+
+        /* The same block without a trace before */
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        write_reg(uc, UC_M68K_REG_D1, 0);
+        write_reg(uc, UC_M68K_REG_SR, sr);
+        if (counted) {
+            uint32_t pc = Code;
+            uc_hook hook;
+
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, &taken, 1,
+                           0));
+            for (int step = 0; step < 8; step++) {
+                OK(uc_emu_start(uc, pc, Code + sizeof(code), 0, 1));
+                pc = read_reg(uc, UC_M68K_REG_PC);
+            }
+        } else {
+            OK(run_traced(uc, sizeof(code), &taken));
+        }
+        d1 = read_reg(uc, UC_M68K_REG_D1);
+        TEST_CHECK(d1 == 2 && traced_at(&taken, every + flow, 7 - flow));
+        TEST_MSG("model %d, SR %x, %s: %u exceptions, %u at %x, %u at %x, "
+                 "%u at %x; D1 %x",
+                 rows[i / 2].model, sr, counted ? "step by step" : "one run",
+                 taken.calls, taken.number[0], taken.pc[0], taken.number[1],
+                 taken.pc[1], taken.number[2], taken.pc[2], d1);
+        OK(uc_close(uc));
+    }
+}
+
+/* What a trace of the changes of flow tells of */
+static void test_m68k_trace_flow(void)
+{
+    static const struct {
+        const char *name;
+        uint8_t code[6];
+        uint8_t length;
+        uint8_t next; /* where the program goes on */
+        bool m68020, m68040;
+    } rows[] = {
+        {"moveq #1, %d1", {0x72, 0x01}, 2, 2, false, false},
+        {"bset #0, (%a0)", {0x08, 0xd0, 0, 0}, 4, 4, false, false},
+        {"move.w %d1, %ccr", {0x44, 0xc1}, 2, 2, false, false},
+        {"move.w %sr, %d1", {0x40, 0xc1}, 2, 2, false, false},
+        {"trapf", {0x51, 0xfc}, 2, 2, false, false},
+        {"beq.s not taken", {0x67, 0x02}, 2, 2, false, false},
+        {"bne.s taken", {0x66, 0x02}, 2, 4, true, true},
+        {"bne.w to the next", {0x66, 0x00, 0, 2}, 4, 4, true, true},
+        {"bra.w", {0x60, 0x00, 0, 4}, 4, 6, true, true},
+        {"bsr.s", {0x61, 0x02}, 2, 4, true, true},
+        {"dbf taken", {0x51, 0xc8, 0, 6}, 4, 8, true, true},
+        {"dbt not taken", {0x50, 0xc8, 0, 6}, 4, 4, false, false},
+        {"jmp (%a2)", {0x4e, 0xd2}, 2, 0x40, true, true},
+        {"jsr (%a2)", {0x4e, 0x92}, 2, 0x40, true, true},
+        {"rts", {0x4e, 0x75}, 2, 0x40, true, true},
+        {"rtd #4", {0x4e, 0x74, 0, 4}, 4, 0x40, true, true},
+        {"ori.w #0, %sr", {0x00, 0x7c, 0, 0}, 4, 4, true, true},
+        {"andi.w #-1, %sr", {0x02, 0x7c, 0xff, 0xff}, 4, 4, true, true},
+        {"eori.w #0, %sr", {0x0a, 0x7c, 0, 0}, 4, 4, true, true},
+        {"move.w %d1, %sr", {0x46, 0xc1}, 2, 2, true, true},
+        {"fadd.x %fp0, %fp1", {0xf2, 0x00, 0x00, 0xa2}, 4, 4, false, false},
+        {"fnop", {0xf2, 0x80, 0, 0}, 4, 4, false, false},
+        {"fbt taken", {0xf2, 0x8f, 0, 4}, 4, 6, true, true},
+        {"fdbf taken", {0xf2, 0x48, 0, 0, 0, 4}, 6, 8, true, true},
+        /* more of the 68040 */
+        {"fdbt not taken", {0xf2, 0x48, 0, 15, 0, 4}, 6, 6, false, true},
+        {"fmove.l %fpcr, %d0", {0xf2, 0x00, 0xb0, 0}, 4, 4, false, true},
+        {"fmovem.x %fp0, (%a0)", {0xf2, 0x10, 0xf0, 0x80}, 4, 4, false, true},
+        {"nop", {0x4e, 0x71}, 2, 2, false, true},
+        {"movec %vbr, %d1", {0x4e, 0x7a, 0x18, 0x01}, 4, 4, false, true},
+        {"move %usp, %a1", {0x4e, 0x69}, 2, 2, false, true},
+        {"moves.l (%a0), %d1", {0x0e, 0x90, 0x10, 0}, 4, 4, false, true},
+        {"cas.l %d1, %d2, (%a0)", {0x0e, 0xd0, 0, 0x81}, 4, 4, false, true},
+        {"cas2.l", {0x0e, 0xfc, 0x80, 0x40, 0x90, 0x80}, 6, 6, false, true},
+    };
+    static const int models[] = {UC_CPU_M68K_M68020, UC_CPU_M68K_M68030,
+                                 UC_CPU_M68K_M68040};
+
+    for (size_t i = 0; i < COUNT(rows) * COUNT(models) * 2; i++) {
+        const size_t row = i / 2 / COUNT(models);
+        const int model = models[i / 2 % COUNT(models)];
+        const bool every = i % 2;
+        const bool traced =
+            every ||
+            (model == UC_CPU_M68K_M68040 ? rows[row].m68040 : rows[row].m68020);
+        const uint32_t sr = Supervisor | (every ? T1 : T0);
+        uc_engine *uc = open_model(model, rows[row].code, rows[row].length);
+        Taken taken = {0};
+        uc_err err;
+
+        write_reg(uc, UC_M68K_REG_D0, 5);
+        write_reg(uc, UC_M68K_REG_D1, sr);
+        write_reg(uc, UC_M68K_REG_A0, Data);
+        write_reg(uc, UC_M68K_REG_A1, Data + 0x10);
+        write_reg(uc, UC_M68K_REG_A2, Code + 0x40);
+        write_long(uc, Stack + 0x100, Code + 0x40);
+        write_reg(uc, UC_M68K_REG_SR, sr);
+        err = run_traced(uc, rows[row].next, &taken);
+        TEST_CHECK(err == UC_ERR_OK &&
+                   traced_at(&taken, &rows[row].next, traced));
+        TEST_MSG("model %d, SR %x, %s: %s, %u exceptions, the first %u at %x",
+                 model, sr, rows[row].name, uc_strerror(err), taken.calls,
+                 taken.number[0], taken.pc[0]);
+        OK(uc_close(uc));
+    }
+}
+
+/* A STOP that is traced does not stop. On the 68040 T0 traces it too. */
+static void test_m68k_trace_stop(void)
+{
+    /* stop #0x2700; moveq #7, %d1 */
+    static const uint8_t code[] = {0x4e, 0x72, 0x27, 0x00, 0x72, 0x07};
+    static const uint8_t behind = 4;
+    static const struct {
+        int model;
+        uint32_t trace;
+        bool traced;
+    } rows[] = {
+        {UC_CPU_M68K_M68000, 0, false},  {UC_CPU_M68K_M68000, T1, true},
+        {UC_CPU_M68K_M68020, T0, false}, {UC_CPU_M68K_M68020, T1, true},
+        {UC_CPU_M68K_M68030, T0, false}, {UC_CPU_M68K_M68030, T1, true},
+        {UC_CPU_M68K_M68040, T0, true},  {UC_CPU_M68K_M68040, T1, true},
+        {UC_CPU_M68K_M68060, 0, false},  {UC_CPU_M68K_M68060, T1, true},
+    };
+
+    for (size_t i = 0; i < COUNT(rows); i++) {
+        uc_engine *uc = open_model(rows[i].model, code, sizeof(code));
+        Taken taken = {0};
+        uint32_t d1;
+
+        write_reg(uc, UC_M68K_REG_SR, Supervisor | rows[i].trace);
+        OK(run_traced(uc, sizeof(code), &taken));
+        d1 = read_reg(uc, UC_M68K_REG_D1);
+        TEST_CHECK(d1 == (rows[i].traced ? 7 : 0) &&
+                   traced_at(&taken, &behind, rows[i].traced));
+        TEST_MSG("model %d, trace %x: %u exceptions, the first %u at %x, D1 %x",
+                 rows[i].model, rows[i].trace, taken.calls, taken.number[0],
+                 taken.pc[0], d1);
+        OK(uc_close(uc));
+    }
+}
+
+/* An instruction that takes an exception of its own is not traced behind it,
+ * and without a hook the run ends with the first trace exception. */
+static void test_m68k_trace_and_other_exceptions(void)
+{
+    enum { Trap = 32, ZeroDivide = 5 };
+    /* trap #0; divu.w %d2, %d0; moveq #7, %d1 */
+    static const uint8_t code[] = {0x4e, 0x40, 0x80, 0xc2, 0x72, 0x07};
+    uc_engine *uc = open_model(UC_CPU_M68K_M68040, code, sizeof(code));
+    Taken taken = {0};
+
+    write_reg(uc, UC_M68K_REG_SR, Supervisor | T1);
+    OK(run_traced(uc, sizeof(code), &taken));
+    TEST_CHECK(taken.calls == 3 && taken.number[0] == Trap &&
+               taken.pc[0] == Code + 2 && taken.number[1] == ZeroDivide &&
+               taken.pc[1] == Code + 4 && taken.number[2] == Trace &&
+               taken.pc[2] == Code + 6);
+    TEST_MSG("%u exceptions: %u at %x, %u at %x, %u at %x", taken.calls,
+             taken.number[0], taken.pc[0], taken.number[1], taken.pc[1],
+             taken.number[2], taken.pc[2]);
+
+    write_reg(uc, UC_M68K_REG_D1, 0);
+    uc_assert_err(UC_ERR_EXCEPTION,
+                  uc_emu_start(uc, Code + 4, Code + 0x20, 0, 0));
+    TEST_CHECK(read_reg(uc, UC_M68K_REG_PC) == Code + 6);
+    TEST_CHECK(read_reg(uc, UC_M68K_REG_D1) == 7);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_m68k_move_to_sr_changes_stack", test_m68k_move_to_sr_changes_stack},
     {"test_m68k_macsr_to_ccr", test_m68k_macsr_to_ccr},
@@ -350,4 +579,8 @@ TEST_LIST = {
     {"test_m68k_floating_point_off", test_m68k_floating_point_off},
     {"test_m68k_vector_base", test_m68k_vector_base},
     {"test_m68k_coldfire_base_registers", test_m68k_coldfire_base_registers},
+    {"test_m68k_trace_program", test_m68k_trace_program},
+    {"test_m68k_trace_flow", test_m68k_trace_flow},
+    {"test_m68k_trace_stop", test_m68k_trace_stop},
+    {"test_m68k_trace_and_other_exceptions", test_m68k_trace_and_other_exceptions},
     {NULL, NULL}};

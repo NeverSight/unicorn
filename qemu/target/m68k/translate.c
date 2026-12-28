@@ -41,7 +41,7 @@
    leaves to software.
    Modified by NeverD contributors, 2026-12-27: a block goes on up to the end
    of its page; MOVE to SR from the stack that it changes; MOVE MACSR,CCR; the
-   FPU that PCR has off. */
+   FPU that PCR has off; the trace modes. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -150,6 +150,9 @@ typedef struct DisasContext {
     CCOp block_cc_op;
     int block_cc_op_synced;
     bool leaves_page;
+    /* The instruction ends in a trace exception, if it is not one of the
+     * branches that gen_jmp_tb decides for. */
+    bool traced;
 
     // Unicorn
     struct uc_struct *uc;
@@ -1668,10 +1671,12 @@ static inline bool use_goto_tb(DisasContext *s, uint32_t dest)
 }
 
 /* Generate a jump to an immediate address.  */
-static void gen_jmp_tb(DisasContext *s, int n, uint32_t dest)
+static void do_jmp_tb(DisasContext *s, int n, uint32_t dest, bool traced)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    if (unlikely(s->base.singlestep_enabled)) {
+    if (unlikely(traced)) {
+        gen_exception(s, dest, EXCP_TRACE);
+    } else if (unlikely(s->base.singlestep_enabled)) {
         gen_exception(s, dest, EXCP_DEBUG);
     } else if (use_goto_tb(s, dest)) {
         tcg_gen_goto_tb(tcg_ctx, n);
@@ -1682,6 +1687,19 @@ static void gen_jmp_tb(DisasContext *s, int n, uint32_t dest)
         tcg_gen_lookup_and_goto_ptr(tcg_ctx);
     }
     s->base.is_jmp = DISAS_NORETURN;
+}
+
+/* The way of a branch that is taken: a change of the flow */
+static void gen_jmp_tb(DisasContext *s, int n, uint32_t dest)
+{
+    do_jmp_tb(s, n, dest,
+              s->traced || (s->base.tb->flags & TB_FLAGS_TRACE_FLOW));
+}
+
+/* And the other one, to the next instruction */
+static void gen_next_tb(DisasContext *s, int n)
+{
+    do_jmp_tb(s, n, s->pc, s->traced);
 }
 
 DISAS_INSN(scc)
@@ -1746,7 +1764,7 @@ DISAS_INSN(dbcc)
     tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, tmp, -1, l1);
     gen_jmp_tb(s, 1, base + offset);
     gen_set_label(tcg_ctx, l1);
-    gen_jmp_tb(s, 0, s->pc);
+    gen_next_tb(s, 0);
 }
 
 DISAS_INSN(undef_mac)
@@ -3527,7 +3545,7 @@ DISAS_INSN(branch)
         gen_jmpcc(s, ((insn >> 8) & 0xf) ^ 1, l1);
         gen_jmp_tb(s, 1, base + offset);
         gen_set_label(tcg_ctx, l1);
-        gen_jmp_tb(s, 0, s->pc);
+        gen_next_tb(s, 0);
     } else {
         /* Unconditional branch.  */
         update_cc_op(s);
@@ -5213,6 +5231,11 @@ DISAS_INSN(stop)
     ext = read_im16(env, s);
 
     gen_set_sr_im(s, ext, 0);
+    if (s->traced) {
+        /* It does not stop. */
+        gen_exception(s, s->pc, EXCP_TRACE);
+        return;
+    }
     tcg_gen_movi_i32(tcg_ctx, tcg_ctx->cpu_halted, 1);
     gen_exception(s, s->pc, EXCP_HLT);
 }
@@ -5585,6 +5608,16 @@ static void gen_op_fmovem(CPUM68KState *env, DisasContext *s,
     tcg_temp_free(tcg_ctx, tmp);
 }
 
+/* FMOVEM, and FMOVE of the control registers, which is a form of it, see
+ * m68k_changes_flow */
+static void trace_as_flow_on_68040(DisasContext *s)
+{
+    if (s->base.tb->flags & TB_FLAGS_TRACE_FLOW &&
+        m68k_feature(s->env, M68K_FEATURE_M68040)) {
+        s->traced = true;
+    }
+}
+
 /*
  * ??? FP exceptions are not implemented.  Most exceptions are deferred until
  * immediately before the next FP instruction is executed.
@@ -5627,6 +5660,7 @@ DISAS_INSN(fpu)
         return;
     case 4: /* fmove to control register.  */
     case 5: /* fmove from control register.  */
+        trace_as_flow_on_68040(s);
         gen_op_fmove_fcr(env, s, insn, ext);
         return;
     case 6: /* fmovem */
@@ -5634,6 +5668,7 @@ DISAS_INSN(fpu)
         if ((ext & 0x1000) == 0 && !m68k_feature(s->env, M68K_FEATURE_FPU)) {
             goto undef;
         }
+        trace_as_flow_on_68040(s);
         gen_op_fmovem(env, s, insn, ext);
         return;
     }
@@ -6015,7 +6050,7 @@ DISAS_INSN(fbcc)
     l1 = gen_new_label(tcg_ctx);
     update_cc_op(s);
     gen_fjmpcc(s, insn & 0x3f, l1);
-    gen_jmp_tb(s, 0, s->pc);
+    gen_next_tb(s, 0);
     gen_set_label(tcg_ctx, l1);
     gen_jmp_tb(s, 1, base + offset);
 }
@@ -6059,7 +6094,7 @@ DISAS_INSN(fdbcc)
     tcg_temp_free(tcg_ctx, tmp);
     gen_jmp_tb(s, 1, base + offset);
     gen_set_label(tcg_ctx, done);
-    gen_jmp_tb(s, 0, s->pc);
+    gen_next_tb(s, 0);
 }
 
 /* FTRAPcc: the trap exception when the FPU condition holds, with no
@@ -6983,7 +7018,11 @@ static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->writeback_mask = 0;
     dc->align = m68k_words_are_aligned(env) ? MO_ALIGN_2 : MO_UNALN;
     dc->leaves_page = false;
+    dc->traced = false;
     init_release_array(dc);
+    if (dc->base.tb->flags & TB_FLAGS_TRACE_ANY) {
+        dc->base.max_insns = 1;
+    }
 }
 
 static void m68k_tr_tb_start(DisasContextBase *dcbase, CPUState *cpu)
@@ -7056,6 +7095,42 @@ static bool insn_can_access(uint16_t insn)
     }
 }
 
+/* The instructions that a trace of the changes of flow (T0) tells of besides
+ * the branches that are taken: those that have the processor fetch its next
+ * instructions again (MC68020UM 6.1.7, MC68030UM 8.1.7, MC68040UM 8.2.6). */
+static bool m68k_changes_flow(CPUM68KState *env, uint16_t insn)
+{
+    switch (insn) {
+    case 0x007c: /* ORI, ANDI and EORI to SR */
+    case 0x027c:
+    case 0x0a7c:
+    case 0x4e73: /* RTE */
+        return true;
+    }
+    if ((insn & 0xffc0) == 0x46c0) { /* MOVE to SR */
+        return true;
+    }
+
+    if (!m68k_feature(env, M68K_FEATURE_M68040)) {
+        return false;
+    }
+    switch (insn) {
+    case 0x0cfc: /* CAS2 */
+    case 0x0efc:
+    case 0x4e71: /* NOP */
+    case 0x4e72: /* STOP */
+    case 0x4e7a: /* MOVEC */
+    case 0x4e7b:
+        return true;
+    }
+    return ((insn & 0xf9c0) == 0x08c0 && (insn & 0x0600) != 0) /* CAS */ ||
+           (insn & 0xff00) == 0x0e00 /* MOVES */ ||
+           (insn & 0xfff0) == 0x4e60 /* MOVE USP */ ||
+           (insn & 0xfff8) == 0xf248 /* FDBcc, taken or not */ ||
+           (insn & 0xff80) == 0xf300 /* FSAVE, FRESTORE */ ||
+           (insn & 0xfe00) == 0xf400 /* CINV, CPUSH, PFLUSH, PTEST */;
+}
+
 static bool m68k_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
                                      const CPUBreakpoint *bp)
 {
@@ -7108,6 +7183,10 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     insn = read_im16(env, dc);
     dc->insn = insn;
+    /* T1 and T0 as they are when the instruction begins */
+    dc->traced = (dc->base.tb->flags & TB_FLAGS_TRACE_ANY) ||
+                 (unlikely(dc->base.tb->flags & TB_FLAGS_TRACE_FLOW) &&
+                  m68k_changes_flow(env, insn));
 
     /* The hook of an access reads and writes the condition codes as a code
      * hook does. What it writes holds from there on. */
@@ -7139,7 +7218,7 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     /* An instruction of another page begins a block, see read_im16. */
     if (dc->base.is_jmp == DISAS_NEXT &&
-        ((dc->pc ^ dc->base.pc_first) & TARGET_PAGE_MASK)) {
+        (((dc->pc ^ dc->base.pc_first) & TARGET_PAGE_MASK) || dc->traced)) {
         dc->base.is_jmp = DISAS_TOO_MANY;
     }
 }
@@ -7148,6 +7227,20 @@ static void m68k_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+
+    if (unlikely(dc->base.is_jmp == DISAS_JUMP &&
+                 dc->base.tb->flags & TB_FLAGS_TRACE_FLOW)) {
+        dc->traced = true; /* JMP, JSR and the returns */
+    }
+    if (unlikely(dc->traced && dc->base.is_jmp != DISAS_NORETURN)) {
+        /* PC, if the instruction has not written it, and the exception */
+        if (dc->base.is_jmp == DISAS_TOO_MANY) {
+            update_cc_op(dc);
+            tcg_gen_movi_i32(tcg_ctx, QREG_PC, dc->pc);
+        }
+        gen_raise_exception(tcg_ctx, EXCP_TRACE);
+        return;
+    }
 
     switch (dc->base.is_jmp) {
     case DISAS_NORETURN:
@@ -7158,7 +7251,7 @@ static void m68k_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
             tcg_gen_movi_i32(tcg_ctx, QREG_PC, dc->pc);
             gen_raise_exception(tcg_ctx, EXCP_DEBUG);
         } else {
-            gen_jmp_tb(dc, 0, dc->pc);
+            gen_next_tb(dc, 0);
         }
         break;
     case DISAS_JUMP:
