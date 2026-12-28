@@ -34,7 +34,8 @@
    into the next page begins a block; the condition codes of the I/O
    instructions; the registers of CDSG have even numbers.
    Modified by NeverD contributors, 2026-12-27: the access-register mode; the
-   condition code in what EXTRACT PSW stores; odd instruction addresses. */
+   condition code in what EXTRACT PSW stores; odd instruction addresses; the
+   short status word of LOAD PSW, and invalid ones. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -3306,14 +3307,15 @@ static DisasJumpType op_lpsw(DisasContext *s, DisasOps *o)
 
     per_breaking_event(s);
 
+    /* A short status word: bit 12 is the other way round, the address has 31
+     * bits and the addressing mode is in front of it. */
     t1 = tcg_temp_new_i64(tcg_ctx);
     t2 = tcg_temp_new_i64(tcg_ctx);
     tcg_gen_qemu_ld_i64(tcg_ctx, t1, o->in2, get_mem_index(s),
-                        MO_TEUL | MO_ALIGN_8);
-    tcg_gen_addi_i64(tcg_ctx, o->in2, o->in2, 4);
-    tcg_gen_qemu_ld32u(tcg_ctx, t2, o->in2, get_mem_index(s));
-    /* Convert the 32-bit PSW_MASK into the 64-bit PSW_MASK.  */
-    tcg_gen_shli_i64(tcg_ctx, t1, t1, 32);
+                        MO_TEQ | MO_ALIGN_8);
+    tcg_gen_andi_i64(tcg_ctx, t2, t1, PSW_MASK_SHORT_ADDR);
+    tcg_gen_andi_i64(tcg_ctx, t1, t1, PSW_MASK_SHORT_CTRL);
+    tcg_gen_xori_i64(tcg_ctx, t1, t1, PSW_MASK_SHORTPSW);
     gen_helper_load_psw(tcg_ctx, tcg_ctx->cpu_env, t1, t2);
     tcg_temp_free_i64(tcg_ctx, t1);
     tcg_temp_free_i64(tcg_ctx, t2);
@@ -4645,10 +4647,42 @@ static DisasJumpType op_sske(DisasContext *s, DisasOps *o)
     return DISAS_NEXT;
 }
 
+/* The system mask has just been set: an exception if that made the status word
+ * an invalid one. */
+static void gen_check_system_mask(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGLabel *valid = gen_new_label(tcg_ctx);
+    TCGv_i64 reserved = tcg_temp_new_i64(tcg_ctx);
+
+    tcg_gen_andi_i64(tcg_ctx, reserved, tcg_ctx->psw_mask, PSW_MASK_RESERVED);
+    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, reserved, 0, valid);
+    gen_program_exception(s, PGM_SPECIFICATION);
+    gen_set_label(tcg_ctx, valid);
+    tcg_temp_free_i64(tcg_ctx, reserved);
+}
+
 static DisasJumpType op_ssm(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    tcg_gen_deposit_i64(tcg_ctx, tcg_ctx->psw_mask, tcg_ctx->psw_mask, o->in2, 56, 8);
+    TCGLabel *allowed = gen_new_label(tcg_ctx);
+    TCGv_i64 t = tcg_temp_new_i64(tcg_ctx), addr;
+
+    /* what gets here is in the supervisor state */
+    tcg_gen_ld_i64(tcg_ctx, t, tcg_ctx->cpu_env,
+                   offsetof(CPUS390XState, cregs[0]));
+    tcg_gen_andi_i64(tcg_ctx, t, t, CR0_SSM_SUPPRESSION);
+    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, t, 0, allowed);
+    gen_program_exception(s, PGM_SPECIAL_OP);
+    gen_set_label(tcg_ctx, allowed);
+
+    addr = get_address(s, 0, get_field(s, b2), get_field(s, d2));
+    tcg_gen_qemu_ld8u(tcg_ctx, t, addr, get_mem_index(s));
+    tcg_gen_deposit_i64(tcg_ctx, tcg_ctx->psw_mask, tcg_ctx->psw_mask, t, 56,
+                        8);
+    tcg_temp_free_i64(tcg_ctx, addr);
+    tcg_temp_free_i64(tcg_ctx, t);
+    gen_check_system_mask(s);
     /* Exit to main loop to reevaluate s390_cpu_exec_interrupt.  */
     return DISAS_PC_STALE_NOCHAIN;
 }
@@ -4948,6 +4982,7 @@ static DisasJumpType op_stnosm(DisasContext *s, DisasOps *o)
                          (i2 << 56) | 0x00ffffffffffffffull);
     } else {
         tcg_gen_ori_i64(tcg_ctx, tcg_ctx->psw_mask, tcg_ctx->psw_mask, i2 << 56);
+        gen_check_system_mask(s);
     }
 
     /* Exit to main loop to reevaluate s390_cpu_exec_interrupt.  */

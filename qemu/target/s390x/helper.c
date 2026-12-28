@@ -5,6 +5,8 @@
  *  Copyright (c) 2011 Alexander Graf
  *  Modified by NeverD contributors, 2026-12-23: the names of the multiply
  *  condition codes.
+ *  Modified by NeverD contributors, 2026-12-27: status words that are not
+ *  valid.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -100,6 +102,25 @@ void s390_handle_wait(S390CPU *cpu)
 #endif
 }
 
+/* Whether a status word that is loaded raises an exception at once: a bit is
+ * set that has no meaning, or the address is too long for its mode. */
+static bool psw_is_invalid(uint64_t mask, uint64_t addr)
+{
+    if (mask & PSW_MASK_RESERVED) {
+        return true;
+    }
+    switch (mask & (PSW_MASK_64 | PSW_MASK_32)) {
+    case PSW_MASK_64 | PSW_MASK_32:
+        return false;
+    case PSW_MASK_32:
+        return addr > 0x7fffffff;
+    case 0:
+        return addr > 0xffffff;
+    default:
+        return true;
+    }
+}
+
 void load_psw(CPUS390XState *env, uint64_t mask, uint64_t addr)
 {
     uint64_t old_mask = env->psw.mask;
@@ -108,6 +129,12 @@ void load_psw(CPUS390XState *env, uint64_t mask, uint64_t addr)
     env->psw.mask = mask;
 
     env->cc_op = (mask >> 44) & 3;
+
+    if (psw_is_invalid(mask, addr)) {
+        env->int_pgm_ilen = 0;
+        trigger_pgm_exception(env, PGM_SPECIFICATION);
+        return;
+    }
 
     if ((old_mask ^ mask) & PSW_MASK_PER) {
         s390_cpu_recompute_watchpoints(env_cpu(env));
