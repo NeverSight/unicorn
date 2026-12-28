@@ -19,7 +19,8 @@
  *  Modified by NeverD contributors, 2026-12-27: the type of a physical
  *  address; the memory of an operand may go away while another one is
  *  accessed; AND, OR, EXCLUSIVE OR, MOVE NUMERICS and MOVE ZONES take 8
- *  bytes at a time, MOVE STRING all that there are.
+ *  bytes at a time, MOVE STRING all that there are; the condition-code
+ *  option of MOVE PAGE.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -954,11 +955,29 @@ uint64_t HELPER(clst)(CPUS390XState *env, uint64_t c, uint64_t s1, uint64_t s2)
 }
 
 /* move page */
-uint32_t HELPER(mvpg)(CPUS390XState *env, uint64_t r0, uint64_t r1, uint64_t r2)
+/* The registers of the operands, for the page-translation exception that one of
+ * them is about to raise. */
+static void mvpg_operands(CPUS390XState *env, uint32_t r1, uint32_t r2)
 {
+    CPUState *cs = env_cpu(env);
+
+#ifdef UNICORN_ARCH_POSTFIX
+    glue(stb_phys, UNICORN_ARCH_POSTFIX)
+#else
+    stb_phys
+#endif
+        (cs->uc, cs->as, env->psa + offsetof(LowCore, op_access_id),
+         r1 << 4 | r2);
+}
+
+uint32_t HELPER(mvpg)(CPUS390XState *env, uint64_t r0, uint32_t r1, uint32_t r2)
+{
+    const uint64_t src = get_address(env, r2) & TARGET_PAGE_MASK;
+    const uint64_t dest = get_address(env, r1) & TARGET_PAGE_MASK;
     const int mmu_idx = cpu_mmu_index(env, false);
     const bool f = extract64(r0, 11, 1);
     const bool s = extract64(r0, 10, 1);
+    const bool cc_option = extract64(r0, 8, 1);
     uintptr_t ra = GETPC();
     S390Access srca, desta;
 
@@ -966,18 +985,24 @@ uint32_t HELPER(mvpg)(CPUS390XState *env, uint64_t r0, uint64_t r1, uint64_t r2)
         tcg_s390_program_interrupt(env, PGM_SPECIFICATION, GETPC());
     }
 
-    r1 = wrap_address(env, r1 & TARGET_PAGE_MASK);
-    r2 = wrap_address(env, r2 & TARGET_PAGE_MASK);
-
     /*
-     * TODO:
-     * - Access key handling
-     * - CC-option with surpression of page-translation exceptions
-     * - Store r1/r2 register identifiers at real location 162
+     * TODO: Access key handling
      */
-    srca = access_prepare(env, r2, TARGET_PAGE_SIZE, MMU_DATA_LOAD, mmu_idx,
-                          ra);
-    desta = access_prepare(env, r1, TARGET_PAGE_SIZE, MMU_DATA_STORE, mmu_idx,
+    if (s390_page_is_invalid(env, src, MMU_DATA_LOAD, mmu_idx)) {
+        if (cc_option) {
+            return 2;
+        }
+        mvpg_operands(env, r1, r2);
+    }
+    srca =
+        access_prepare(env, src, TARGET_PAGE_SIZE, MMU_DATA_LOAD, mmu_idx, ra);
+    if (s390_page_is_invalid(env, dest, MMU_DATA_STORE, mmu_idx)) {
+        if (cc_option) {
+            return 1;
+        }
+        mvpg_operands(env, r1, r2);
+    }
+    desta = access_prepare(env, dest, TARGET_PAGE_SIZE, MMU_DATA_STORE, mmu_idx,
                            ra);
     access_memmove(env, &desta, &srca, ra);
     return 0; /* data moved */

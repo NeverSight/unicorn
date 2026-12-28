@@ -6,7 +6,8 @@
  *  Modified by NeverD contributors, 2026-12-23: unmapped addresses reach
  *  the memory layer instead of raising an addressing exception; MONITOR
  *  CALL.
- *  Modified by NeverD contributors, 2026-12-27: the access-register mode.
+ *  Modified by NeverD contributors, 2026-12-27: the access-register mode;
+ *  s390_page_is_invalid.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -208,6 +209,27 @@ bool s390_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     env->int_pgm_ilen = 2;
     trigger_pgm_exception(env, excp);
     cpu_loop_exit_restore(cs, retaddr);
+}
+
+/* Whether a data access to the page at ADDRESS would raise a page-translation
+ * exception. The callback of an engine with a virtual TLB raises none. */
+bool s390_page_is_invalid(CPUS390XState *env, vaddr address,
+                          MMUAccessType access_type, int mmu_idx)
+{
+    target_ulong raddr;
+    uint64_t tec;
+    int prot;
+
+    if (mmu_idx >= MMU_REAL_IDX ||
+        env_cpu(env)->cc->tlb_fill != s390_cpu_tlb_fill ||
+        tlb_vaddr_to_host(env, address, access_type, mmu_idx)) {
+        return false;
+    }
+    if (!(env->psw.mask & PSW_MASK_64)) {
+        address &= 0x7fffffff;
+    }
+    return mmu_translate(env, address, access_type, cpu_mmu_idx_to_asc(mmu_idx),
+                         &raddr, &prot, &tec) == PGM_PAGE_TRANS;
 }
 
 #if 0
