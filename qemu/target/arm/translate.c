@@ -32,7 +32,8 @@
    and STC of a coprocessor register are undefined.
    Modified by NeverD contributors, 2026-12-27: system registers are looked up
    by the CPU; the Q flag of SMLAD; VTBL beside SVE registers; ISB and SB in an
-   IT block; encodings that a core has or has not. */
+   IT block; encodings that a core has or has not; the low bits of the stack
+   pointers of the M profile. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -256,6 +257,9 @@ static void store_reg(DisasContext *s, int reg, TCGv_i32 var)
          */
         tcg_gen_andi_i32(tcg_ctx, var, var, s->thumb ? ~1 : ~3);
         s->base.is_jmp = DISAS_JUMP;
+    } else if (reg == 13 && arm_dc_feature(s, ARM_FEATURE_M)) {
+        /* For M-profile SP bits [1:0] are always zero */
+        tcg_gen_andi_i32(tcg_ctx, var, var, ~3);
     }
     tcg_gen_mov_i32(tcg_ctx, tcg_ctx->cpu_R[reg], var);
     tcg_temp_free_i32(tcg_ctx, var);

@@ -6,7 +6,9 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 /* Modified by NeverD contributors, 2026-12-22: exception return without an
- * NVIC. */
+ * NVIC.
+ * Modified by NeverD contributors, 2026-12-27: the low bits of the stack
+ * pointers; FAULTMASK and the frame of an exception return. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -1341,9 +1343,11 @@ static bool do_v7m_exception_exit(ARMCPU *cpu)
          * which security state's faultmask to clear. (v8M ARM ARM R_KBNF.)
          */
         if (arm_feature(env, ARM_FEATURE_M_SECURITY)) {
-            // if (armv7m_nvic_raw_execution_priority(env->nvic) >= 0) {
-            //     env->v7m.faultmask[exc_secure] = 0;
-            // }
+            /* There is no NVIC here to ask for the priority. HardFault is
+             * the only other exception with one below 0. */
+            if (env->v7m.exception != ARMV7M_EXCP_HARD) {
+                env->v7m.faultmask[exc_secure] = 0;
+            }
         } else {
             env->v7m.faultmask[M_REG_NS] = 0;
         }
@@ -1502,10 +1506,10 @@ static bool do_v7m_exception_exit(ARMCPU *cpu)
          * We use this limited C variable scope so we don't accidentally
          * use 'frame_sp_p' after we do something that makes it invalid.
          */
-        uint32_t *frame_sp_p = get_v7m_sp_ptr(env,
-                                              return_to_secure,
-                                              !return_to_handler,
-                                              return_to_sp_process);
+        bool spsel =
+            env->v7m.control[return_to_secure] & R_V7M_CONTROL_SPSEL_MASK;
+        uint32_t *frame_sp_p =
+            get_v7m_sp_ptr(env, return_to_secure, !return_to_handler, spsel);
         uint32_t frameptr = *frame_sp_p;
         bool pop_ok = true;
         ARMMMUIdx mmu_idx;
@@ -2351,13 +2355,13 @@ void HELPER(v7m_msr)(CPUARMState *env, uint32_t maskreg, uint32_t val)
             if (!env->v7m.secure) {
                 return;
             }
-            env->v7m.other_ss_msp = val;
+            env->v7m.other_ss_msp = val & ~3;
             return;
         case 0x89: /* PSP_NS */
             if (!env->v7m.secure) {
                 return;
             }
-            env->v7m.other_ss_psp = val;
+            env->v7m.other_ss_psp = val & ~3;
             return;
         case 0x8a: /* MSPLIM_NS */
             if (!env->v7m.secure) {
@@ -2425,6 +2429,7 @@ void HELPER(v7m_msr)(CPUARMState *env, uint32_t maskreg, uint32_t val)
             }
 
             limit = is_psp ? env->v7m.psplim[false] : env->v7m.msplim[false];
+            val &= ~3;
 
             if (val < limit) {
                 CPUState *cs = env_cpu(env);
@@ -2451,16 +2456,16 @@ void HELPER(v7m_msr)(CPUARMState *env, uint32_t maskreg, uint32_t val)
         switch (reg) {
             case 8: /* MSP */
                 if (v7m_using_psp(env)) {
-                    env->v7m.other_sp = val;
+                    env->v7m.other_sp = val & ~3;
                 } else {
-                    env->regs[13] = val;
+                    env->regs[13] = val & ~3;
                 }
                 break;
             case 9: /* PSP */
                 if (v7m_using_psp(env)) {
-                    env->regs[13] = val;
+                    env->regs[13] = val & ~3;
                 } else {
-                    env->v7m.other_sp = val;
+                    env->v7m.other_sp = val & ~3;
                 }
                 break;
             case 10: /* MSPLIM */

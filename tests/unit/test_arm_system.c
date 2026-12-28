@@ -531,6 +531,168 @@ static void test_arm_breakpoint_syndrome(void)
     }
 }
 
+/* A Cortex-M stack pointer is a multiple of 4: the low bits stay 0 whichever
+ * way it is written. */
+static void test_arm_m_stack_pointer_bits(void)
+{
+    static const struct {
+        uint16_t write[2], read[2];
+        bool secure; /* needs the security extension */
+    } cases[] = {
+        {{0x4685, 0xbf00}, {0x4669, 0xbf00}}, /* mov sp, r0; mov r1, sp */
+        {{0x44b5, 0xbf00}, {0x4669, 0xbf00}}, /* add sp, r6 */
+        {{0xf8d2, 0xd000}, {0x4669, 0xbf00}}, /* ldr.w sp, [r2] */
+        {{0xf380, 0x8808}, {0xf3ef, 0x8108}}, /* msr msp, r0; mrs r1, msp */
+        {{0xf380, 0x8809}, {0xf3ef, 0x8109}}, /* msr psp, r0; mrs r1, psp */
+        {{0xf380, 0x8888}, {0xf3ef, 0x8188}, true}, /* msr msp_ns, r0 */
+        {{0xf380, 0x8889}, {0xf3ef, 0x8189}, true}, /* msr psp_ns, r0 */
+        {{0xf380, 0x8898}, {0xf3ef, 0x8198}, true}, /* msr sp_ns, r0 */
+    };
+    static const int models[] = {UC_CPU_ARM_CORTEX_M0, UC_CPU_ARM_CORTEX_M4,
+                                 UC_CPU_ARM_CORTEX_M33};
+    static const int regs[] = {UC_ARM_REG_SP, UC_ARM_REG_MSP, UC_ARM_REG_PSP};
+
+    for (size_t i = 0; i < COUNT(cases) * COUNT(models); i++) {
+        const size_t n = i / COUNT(models);
+        const int model = models[i % COUNT(models)];
+        uc_engine *uc;
+        uint32_t r1;
+        Taken taken;
+
+        if ((cases[n].secure && model != UC_CPU_ARM_CORTEX_M33) ||
+            (cases[n].write[0] == 0xf8d2 && model == UC_CPU_ARM_CORTEX_M0)) {
+            continue;
+        }
+        uc = open_model(model, UC_MODE_THUMB | UC_MODE_MCLASS);
+        write_word(uc, Data + 0x10, Data + 0x103);
+        write_reg(uc, UC_ARM_REG_SP, Data + 0x100);
+        write_reg(uc, UC_ARM_REG_R0, Data + 0x103);
+        write_reg(uc, UC_ARM_REG_R2, Data + 0x10);
+        write_reg(uc, UC_ARM_REG_R6, 3);
+        taken = THUMB(uc, cases[n].write[0], cases[n].write[1],
+                      cases[n].read[0], cases[n].read[1]);
+        r1 = read_reg(uc, UC_ARM_REG_R1);
+        TEST_CHECK(!taken.calls && r1 == Data + 0x100);
+        TEST_MSG("model %d, %x %x: %u exceptions, %x", model, cases[n].write[0],
+                 cases[n].write[1], taken.calls, r1);
+        OK(uc_close(uc));
+    }
+    for (size_t i = 0; i < COUNT(regs) * COUNT(models); i++) {
+        uc_engine *uc = open_model(models[i % COUNT(models)],
+                                   UC_MODE_THUMB | UC_MODE_MCLASS);
+        uint32_t value;
+
+        write_reg(uc, regs[i / COUNT(models)], Data + 0x103);
+        value = read_reg(uc, regs[i / COUNT(models)]);
+        TEST_CHECK(value == Data + 0x100);
+        TEST_MSG("model %d, register %d: %x", models[i % COUNT(models)],
+                 regs[i / COUNT(models)], value);
+        OK(uc_close(uc));
+    }
+    {
+        /* Other profiles have all bits. */
+        uc_engine *uc = open_model(UC_CPU_ARM_CORTEX_R5, UC_MODE_THUMB);
+
+        write_reg(uc, UC_ARM_REG_R0, Data + 0x103);
+        THUMB(uc, 0x4685, 0x4669);
+        TEST_CHECK(read_reg(uc, UC_ARM_REG_R1) == Data + 0x103);
+        OK(uc_close(uc));
+    }
+}
+
+/* An exception return of the Cortex-M33 finds the frame on the stack that
+ * CONTROL of the state it returns to selects. EXC_RETURN.SPSEL is of the state
+ * that took the exception. */
+static void test_arm_m_return_between_states(void)
+{
+    static const struct {
+        uint32_t control, exc_return;
+        bool psp;
+    } cases[] = {{0, 0xfffffffd, true}, /* S and ES, and SPSEL */
+                 {0, 0xfffffff9, false},
+                 {0, 0xfffffffc, false}, /* S, but not ES */
+                 {2, 0xfffffff8, true}};
+    const uint32_t main_sp = Data + 0x800, process_sp = Data + 0xc00;
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uc_engine *uc =
+            open_model(UC_CPU_ARM_CORTEX_M33, UC_MODE_THUMB | UC_MODE_MCLASS);
+        uint32_t r0, r4;
+        Taken taken;
+
+        for (uint32_t psp = 0; psp < 2; psp++) {
+            const uint32_t stack = psp ? process_sp : main_sp;
+            /* The registers of the callee, below them the signature */
+            uint32_t frame[18] = {0xfefa125b, 0};
+
+            for (uint32_t n = 2; n < COUNT(frame); n++) {
+                frame[n] = 0x100 * (psp + 1) + n;
+            }
+            frame[16] = Code + 2;
+            frame[17] = 0x01000000;
+            if (cases[i].exc_return & 1) {
+                /* This return pops the registers of the caller alone. */
+                memmove(frame, frame + 10, 32);
+            }
+            OK(uc_mem_write(uc, stack, frame, sizeof(frame)));
+        }
+        write_reg(uc, UC_ARM_REG_MSP, main_sp);
+        write_reg(uc, UC_ARM_REG_PSP, process_sp);
+        write_reg(uc, UC_ARM_REG_CONTROL, cases[i].control);
+        write_reg(uc, UC_ARM_REG_R4, 0);
+        write_reg(uc, UC_ARM_REG_XPSR, 0x01000003);
+        write_reg(uc, UC_ARM_REG_LR, cases[i].exc_return);
+        taken = THUMB(uc, 0x4770, 0xbf00); /* bx lr; nop */
+        r0 = read_reg(uc, UC_ARM_REG_R0);
+        r4 = read_reg(uc, UC_ARM_REG_R4);
+        TEST_CHECK(!taken.calls && r0 == 0x100U * (cases[i].psp + 1) + 10 &&
+                   r4 == (cases[i].exc_return & 1
+                              ? 0
+                              : 0x100U * (cases[i].psp + 1) + 2));
+        TEST_MSG("CONTROL %x, EXC_RETURN %x: %u exceptions, the first %u, "
+                 "r0 %x, r4 %x",
+                 cases[i].control, cases[i].exc_return, taken.calls,
+                 taken.number, r0, r4);
+        OK(uc_close(uc));
+    }
+}
+
+/* A return from an exception clears FAULTMASK, but for NMI, and with the
+ * security extension HardFault. */
+static void test_arm_m_return_clears_faultmask(void)
+{
+    static const struct {
+        int model;
+        uint32_t exception;
+        bool stays;
+    } cases[] = {
+        {UC_CPU_ARM_CORTEX_M4, 2, true},   {UC_CPU_ARM_CORTEX_M4, 3, false},
+        {UC_CPU_ARM_CORTEX_M4, 11, false}, {UC_CPU_ARM_CORTEX_M33, 2, true},
+        {UC_CPU_ARM_CORTEX_M33, 3, true},  {UC_CPU_ARM_CORTEX_M33, 11, false}};
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        static const uint32_t frame[] = {1,  2, 3,        4,
+                                         12, 0, Code + 2, 0x01000000};
+        uc_engine *uc =
+            open_model(cases[i].model, UC_MODE_THUMB | UC_MODE_MCLASS);
+        uint32_t mask;
+        Taken taken;
+
+        OK(uc_mem_write(uc, Data + 0x800, frame, sizeof(frame)));
+        write_reg(uc, UC_ARM_REG_MSP, Data + 0x800);
+        write_reg(uc, UC_ARM_REG_FAULTMASK, 1);
+        write_reg(uc, UC_ARM_REG_XPSR, 0x01000000 | cases[i].exception);
+        write_reg(uc, UC_ARM_REG_LR, 0xfffffff9);
+        taken = THUMB(uc, 0x4770, 0xbf00); /* bx lr; nop */
+        mask = read_reg(uc, UC_ARM_REG_FAULTMASK);
+        TEST_CHECK(!taken.calls && read_reg(uc, UC_ARM_REG_R0) == 1 &&
+                   mask == cases[i].stays);
+        TEST_MSG("model %d, exception %u: %u exceptions, FAULTMASK %x",
+                 cases[i].model, cases[i].exception, taken.calls, mask);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -541,4 +703,7 @@ TEST_LIST = {
     {"test_arm_absent_encodings", test_arm_absent_encodings},
     {"test_arm_hints_of_old_models", test_arm_hints_of_old_models},
     {"test_arm_breakpoint_syndrome", test_arm_breakpoint_syndrome},
+    {"test_arm_m_stack_pointer_bits", test_arm_m_stack_pointer_bits},
+    {"test_arm_m_return_between_states", test_arm_m_return_between_states},
+    {"test_arm_m_return_clears_faultmask", test_arm_m_return_clears_faultmask},
     {NULL, NULL}};

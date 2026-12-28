@@ -13,7 +13,7 @@
  * debug registers.
  * Modified by NeverD contributors, 2026-12-27: what the TLB has of other
  * tables or regions goes when a context is restored; system registers are
- * looked up by the CPU. */
+ * looked up by the CPU; the low bits of the stack pointer of the M profile. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -635,6 +635,9 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         case UC_ARM_REG_R13:
             CHECK_REG_TYPE(uint32_t);
             env->regs[13] = *(uint32_t *)value;
+            if (arm_feature(env, ARM_FEATURE_M)) {
+                env->regs[13] &= ~3; /* These bits are always zero. */
+            }
             break;
         // case UC_ARM_REG_LR:
         case UC_ARM_REG_R14:

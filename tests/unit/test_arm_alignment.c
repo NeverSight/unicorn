@@ -78,15 +78,16 @@ static void check_faults(const Case *c, const char *what)
     TEST_MSG("%s", what);
 }
 
-static void test_arm_m3_multiple_and_doubleword(void)
+static void test_arm_thumb_multiple_and_doubleword(void)
 {
     const Case cases[] = {
         CASE(UC_CPU_ARM_CORTEX_M3, true, "\x80\xe8\xf0\x00", UC_ARM_REG_R0,
              ram + 1), /* stmia.w r0, {r4-r7} */
         CASE(UC_CPU_ARM_CORTEX_M3, true, "\x90\xe8\xf0\x00", UC_ARM_REG_R0,
              ram + 1), /* ldmia.w r0, {r4-r7} */
-        CASE(UC_CPU_ARM_CORTEX_M3, true, "\x30\xb4", UC_ARM_REG_SP,
-             ram + 0x102), /* push {r4, r5} */
+        /* push {r4, r5}, of a core whose SP can have the low bits */
+        CASE(UC_CPU_ARM_CORTEX_A15, true, "\x30\xb4", UC_ARM_REG_SP,
+             ram + 0x102),
         CASE(UC_CPU_ARM_CORTEX_M3, true, "\xd0\xe9\x00\x45", UC_ARM_REG_R0,
              ram + 2), /* ldrd r4, r5, [r0] */
     };
@@ -220,8 +221,8 @@ static void test_arm_doubleword_store_word_aligned(void)
     }
 }
 
-TEST_LIST = {{"test_arm_m3_multiple_and_doubleword",
-              test_arm_m3_multiple_and_doubleword},
+TEST_LIST = {{"test_arm_thumb_multiple_and_doubleword",
+              test_arm_thumb_multiple_and_doubleword},
              {"test_arm_a32_multiple_and_doubleword",
               test_arm_a32_multiple_and_doubleword},
              {"test_arm_vfp_load_store", test_arm_vfp_load_store},
