@@ -40,7 +40,7 @@
    one register; address errors; the integer instructions that the 68060
    leaves to software.
    Modified by NeverD contributors, 2026-12-27: a block goes on up to the end
-   of its page. */
+   of its page; MOVE to SR from the stack that it changes; MOVE MACSR,CCR. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -2471,9 +2471,13 @@ static void gen_set_sr_im(DisasContext *s, uint16_t val, int ccr_only)
 static void gen_set_sr(DisasContext *s, TCGv val, int ccr_only)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
     if (ccr_only) {
         gen_helper_set_ccr(tcg_ctx, tcg_ctx->cpu_env, val);
     } else {
+        /* A7 may become another stack pointer: the one that the operand is
+         * read with has its increment or decrement before. */
+        do_writebacks(s);
         gen_helper_set_sr(tcg_ctx, tcg_ctx->cpu_env, val);
     }
     set_cc_op(s, CC_OP_FLAGS);
@@ -6420,8 +6424,10 @@ DISAS_INSN(macsr_to_ccr)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv tmp = tcg_temp_new(tcg_ctx);
+
+    /* N, Z, V, and EV as the carry. X is cleared. */
     tcg_gen_andi_i32(tcg_ctx, tmp, QREG_MACSR, 0xf);
-    gen_helper_set_sr(tcg_ctx, tcg_ctx->cpu_env, tmp);
+    gen_helper_set_ccr(tcg_ctx, tcg_ctx->cpu_env, tmp);
     tcg_temp_free(tcg_ctx, tmp);
     set_cc_op(s, CC_OP_FLAGS);
 }
