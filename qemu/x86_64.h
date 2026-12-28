@@ -1881,7 +1881,6 @@
 #define helper_hlt helper_hlt_x86_64
 #define helper_monitor helper_monitor_x86_64
 #define helper_mwait helper_mwait_x86_64
-#define helper_pause helper_pause_x86_64
 #define helper_debug helper_debug_x86_64
 #define helper_rdpkru helper_rdpkru_x86_64
 #define helper_wrpkru helper_wrpkru_x86_64

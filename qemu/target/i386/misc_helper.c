@@ -13,7 +13,8 @@
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
  * code segment: EIP of a block; the values of CR0, CR3, CR4, EFER and other
  * MSRs that a processor refuses, and the entries that PAE paging loads with
- * CR3; CR4.UMIP keeps SGDT, SIDT, SLDT, SMSW and STR from programs.
+ * CR3; CR4.UMIP keeps SGDT, SIDT, SLDT, SMSW and STR from programs; PAUSE
+ * needs no helper, HLT ends the instruction.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -989,21 +990,12 @@ void helper_apx_wrmsr_imm(CPUX86State *env, uint32_t index, uint64_t value)
 }
 #endif
 
-static void do_pause(X86CPU *cpu)
-{
-    CPUState *cs = CPU(cpu);
-
-    /* Just let another CPU run.  */
-    cs->exception_index = EXCP_INTERRUPT;
-    cpu_loop_exit(cs);
-}
-
 static void do_hlt(X86CPU *cpu)
 {
     CPUState *cs = CPU(cpu);
     CPUX86State *env = &cpu->env;
 
-    env->hflags &= ~HF_INHIBIT_IRQ_MASK; /* needed if sti is just before */
+    cpu_x86_end_instruction(env);
     cs->halted = 1;
     cs->exception_index = EXCP_HLT;
     cpu_loop_exit(cs);
@@ -1047,16 +1039,6 @@ void helper_mwait(CPUX86State *env, int next_eip_addend)
     } else {
         do_hlt(cpu);
     }
-}
-
-void helper_pause(CPUX86State *env, int next_eip_addend)
-{
-    X86CPU *cpu = env_archcpu(env);
-
-    cpu_svm_check_intercept_param(env, SVM_EXIT_PAUSE, 0, GETPC());
-    env->eip += next_eip_addend;
-
-    do_pause(cpu);
 }
 
 void helper_debug(CPUX86State *env)

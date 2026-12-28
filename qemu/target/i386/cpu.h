@@ -20,7 +20,7 @@
  * code segment: cs_key and what is worked out from it; x86_seg_bounds_of;
  * names of flags of CR0 and CR4, and which addresses a register takes; the
  * masks of physical addresses that nobody uses are gone; what DR6 and DR7 hold
- * after a write.
+ * after a write; the end of an instruction that leaves its block.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3076,6 +3076,21 @@ void breakpoint_handler(CPUState *cs);
 void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0);
 void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3);
 void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4);
+/* The end of an instruction that does not come to the end of its block: what
+ * holds for one instruction is over, the resume flag and the delay that STI
+ * or a load of SS has begun. */
+static inline void cpu_x86_end_instruction(CPUX86State *env)
+{
+    /* A store of one byte of these words would hold up the load of the whole
+     * word that looks the next block up. */
+    if (unlikely(env->hflags & HF_INHIBIT_IRQ_MASK)) {
+        env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+    }
+    if (unlikely(env->eflags & RF_MASK)) {
+        env->eflags &= ~RF_MASK;
+    }
+}
+
 /* What a debug register holds after a write: some bits of DR6 and of DR7
  * read as 1 whatever is written, others as 0. */
 static inline target_ulong x86_dr_fixed_bits(int reg, target_ulong value)

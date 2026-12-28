@@ -40,7 +40,8 @@
  * CR4.UMIP keeps from programs; 32-bit results are extended in place;
  * CMPXCHG8B and CMPXCHG16B in generated code; instructions that read and write
  * back ask for the right to write first; the helpers of MOV to and from debug
- * registers check the privilege level.
+ * registers check the privilege level; RF lasts for one instruction, and for
+ * all of a repeated one; PAUSE is a NOP.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -221,7 +222,8 @@ typedef struct DisasContext {
     /* An MMX instruction switches the x87 unit to MMX once it is through:
      * see gen_sse. */
     bool mmx_enter;
-    /* The instruction brings an RF of its own, from the stack or a task. */
+    /* The instruction brings an RF of its own, from the stack or a task, or
+     * keeps it for the next element of a string. */
     bool loads_rf;
     TCGOp *insn_start_op; /* the instruction's restore data */
     CCOp insn_start_cc_op; /* the CC operation that data restores */
@@ -1029,15 +1031,19 @@ static void gen_x87_exc_resync(DisasContext *s)
     TCGLabel *same;
     TCGv_i32 flags;
 
-    if (s->tf || s->base.singlestep_enabled) {
+    if (s->tf || s->base.singlestep_enabled ||
+        (s->flags & HF_INHIBIT_IRQ_MASK)) {
         /* A single step ends the block at this instruction with its trap,
          * and the next block is looked up with the flags as they are by
-         * then. Leaving from here would take the trap with it. */
+         * then. Leaving from here would take the trap with it. Behind STI
+         * and a load of SS the block ends here, too. */
         return;
     }
-    if (tb_cflags(s->base.tb) & CF_UC_COUNT) {
+    if ((tb_cflags(s->base.tb) & CF_UC_COUNT) ||
+        ((s->flags & HF_RF_MASK) && s->base.num_insns == 1)) {
         /* A counted run is charged for the whole block when it begins, so
-         * the block has to end here. */
+         * the block has to end here. The end of a block also clears the
+         * resume flag. */
         s->base.is_jmp = DISAS_EOB_NEXT;
         return;
     }
@@ -2028,6 +2034,27 @@ static void gen_rep_a32_start(DisasContext *s, bool rsi, bool rdi)
     }
 }
 
+/* Goes back to a repeated string instruction for its next element. The resume
+ * flag lasts until the instruction ends, and a trap between two elements sets
+ * it: the breakpoint at the instruction holds for its beginning alone. */
+static void gen_rep_next(DisasContext *s, target_ulong cur_eip)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (s->tf) {
+        TCGv flags = tcg_temp_new(tcg_ctx);
+
+        tcg_gen_ld_tl(tcg_ctx, flags, tcg_ctx->cpu_env,
+                      offsetof(CPUX86State, eflags));
+        tcg_gen_ori_tl(tcg_ctx, flags, flags, RF_MASK);
+        tcg_gen_st_tl(tcg_ctx, flags, tcg_ctx->cpu_env,
+                      offsetof(CPUX86State, eflags));
+        tcg_temp_free(tcg_ctx, flags);
+    }
+    s->loads_rf = true;
+    gen_jmp(s, cur_eip);
+}
+
 /* same method as Valgrind : we generate jumps to current or next
    instruction */
 #define GEN_REPZ(op, rsi, rdi)                                                \
@@ -2044,7 +2071,7 @@ static inline void gen_repz_ ## op(DisasContext *s, MemOp ot,              \
        before rep string_insn */                                              \
     if (s->repz_opt)                                                          \
         gen_op_jz_ecx(s, s->aflag, l2);                                       \
-    gen_jmp(s, cur_eip);                                                      \
+    gen_rep_next(s, cur_eip);                                                 \
 }
 
 GEN_REPZ(movs, true, true)
@@ -2070,7 +2097,7 @@ static void gen_repz_port(DisasContext *s, MemOp ot, target_ulong cur_eip,
     if (s->repz_opt) {
         gen_op_jz_ecx(s, s->aflag, l2);
     }
-    gen_jmp(s, cur_eip);
+    gen_rep_next(s, cur_eip);
 }
 
 /*
@@ -2114,7 +2141,7 @@ static void gen_repz_compare(DisasContext *s, MemOp ot, target_ulong cur_eip,
      * when the count runs out. */
     tcg_gen_brcond_tl(tcg_ctx, nz ? TCG_COND_EQ : TCG_COND_NE, a, b, ended);
     gen_op_jz_ecx(s, s->aflag, ended);
-    gen_jmp(s, cur_eip);
+    gen_rep_next(s, cur_eip);
 
     /* The comparison that ended the instruction sets the flags. */
     gen_set_label(tcg_ctx, ended);
@@ -22700,10 +22727,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         /* With F3 this is PAUSE whatever REX.B says; otherwise REX.B makes
          * it xchg eax, r8d. */
         if (prefixes & PREFIX_REPZ) {
-            gen_update_cc_op(s);
-            gen_jmp_im(s, pc_start - s->cs_base);
-            gen_helper_pause(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, s->pc - pc_start));
-            s->base.is_jmp = DISAS_NORETURN;
+            /* there is no other processor to let run */
+            gen_svm_check_intercept(s, pc_start, SVM_EXIT_PAUSE);
             break;
         }
         if (REX_B(s)) {
@@ -24567,8 +24592,11 @@ static bool i386_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
 
-    /* If RF is set, suppress an internally generated breakpoint.  */
-    int flags = dc->base.tb->flags & HF_RF_MASK ? BP_GDB : BP_ANY;
+    /* If RF is set, suppress an internally generated breakpoint at the
+     * first instruction.  */
+    int flags = (dc->base.tb->flags & HF_RF_MASK) && dc->base.num_insns == 1
+                    ? BP_GDB
+                    : BP_ANY;
     if (bp->flags & flags) {
         gen_debug(dc, dc->base.pc_next - dc->cs_base);
         dc->base.is_jmp = DISAS_NORETURN;

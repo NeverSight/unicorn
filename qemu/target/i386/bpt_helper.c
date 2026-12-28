@@ -8,7 +8,8 @@
  *  through the register API keeps its breakpoint in step.
  *  Modified by NeverD contributors, 2026-12-28: the faults of MOV to and from
  *  debug registers in the order of the processor, DR7.GD, reserved bits,
- *  enabled breakpoints in DR6.
+ *  enabled breakpoints in DR6; breakpoints are linear addresses, RF holds one
+ *  back.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -227,6 +228,9 @@ void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7)
 
 static bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update)
 {
+    /* RF holds back the breakpoint at the next instruction. */
+    const bool resumes = env->eflags & RF_MASK;
+    const target_ulong at = x86_code_address(env);
     target_ulong dr6;
     int reg;
     bool hit_enabled = false;
@@ -238,7 +242,7 @@ static bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update)
 
         switch (hw_breakpoint_type(env->dr[7], reg)) {
         case DR7_TYPE_BP_INST:
-            if (env->dr[reg] == env->eip) {
+            if (env->dr[reg] == at && !resumes) {
                 bp_match = true;
             }
             break;
@@ -284,7 +288,7 @@ void breakpoint_handler(CPUState *cs)
         }
     } else {
         QTAILQ_FOREACH(bp, &cs->breakpoints, entry) {
-            if (bp->pc == env->eip) {
+            if (bp->pc == x86_code_address(env)) {
                 if (bp->flags & BP_CPU) {
                     check_hw_breakpoints(env, true);
                     raise_exception(env, EXCP01_DB);

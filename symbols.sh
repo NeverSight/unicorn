@@ -1896,7 +1896,6 @@ tb_page_code_free_range \
 helper_hlt \
 helper_monitor \
 helper_mwait \
-helper_pause \
 helper_debug \
 helper_rdpkru \
 helper_wrpkru \

@@ -7,7 +7,7 @@
  * are marked with TCG_CALL_MEMORY; INS as one helper.
  * Modified by NeverD contributors, 2026-12-28: the checks of a branch against
  * the limit of CS; helper_umip; no helpers for CMPXCHG8B and CMPXCHG16B but
- * those of parallel contexts. */
+ * those of parallel contexts; PAUSE needs no helper. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
@@ -108,7 +108,6 @@ DEF_HELPER_2(amx_tile_row, void, env, i32)
 DEF_HELPER_2(hlt, void, env, int)
 DEF_HELPER_2(monitor, void, env, tl)
 DEF_HELPER_2(mwait, void, env, int)
-DEF_HELPER_2(pause, void, env, int)
 DEF_HELPER_1(debug, void, env)
 DEF_HELPER_1(icebp, noreturn, env)
 DEF_HELPER_1(reset_rf, void, env)
