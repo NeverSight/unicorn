@@ -346,6 +346,42 @@ static void test_arm64_hstr(void)
     }
 }
 
+/* A pointer that is no address gets a signature that is wrong, by the bit
+ * below the top one: 54 with a tag and 62 without. */
+static void test_arm64_sign_bad_pointer(void)
+{
+    for (int i = 0; i < 4; i++) {
+        const bool tagged = i & 1, high = i & 2;
+        const uint64_t good = high ? 0xffffffffffff1000 : 0x1000;
+        const uint64_t bad = good ^ 1ULL << 48;
+        const int error = tagged ? 53 : 61; /* two bits, of AUTIA 01 */
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+        uint64_t x0, x2, x3, x4;
+        Taken taken;
+
+        write_sys(uc, SCR_EL3, ScrRW | ScrPauth);
+        write_sys(uc, SCTLR_EL1, read_sys(uc, SCTLR_EL1) | 1U << 31);
+        write_sys(uc, TCR_EL1, 0x190019 | (tagged ? 3ULL << 37 : 0));
+        write_reg(uc, UC_ARM64_REG_X0, good);
+        write_reg(uc, UC_ARM64_REG_X1, 0);
+        write_reg(uc, UC_ARM64_REG_X2, bad);
+        /* pacia x0, x1; pacia x2, x1; mov x3, x0; autia x3, x1; mov x4, x2;
+         * autia x4, x1 */
+        taken = RUN(uc, 0xdac10020, 0xdac10022, 0xaa0003e3, 0xdac11023,
+                    0xaa0203e4, 0xdac11024);
+        x0 = read_reg(uc, UC_ARM64_REG_X0);
+        x2 = read_reg(uc, UC_ARM64_REG_X2);
+        x3 = read_reg(uc, UC_ARM64_REG_X3);
+        x4 = read_reg(uc, UC_ARM64_REG_X4);
+        TEST_CHECK(!taken.calls && x3 == good && (x0 ^ x2) == 2ULL << error &&
+                   x4 == ((good & ~(3ULL << error)) | 1ULL << error));
+        TEST_MSG("tagged %d, high %d: signed %" PRIx64 " and %" PRIx64
+                 ", authenticated %" PRIx64 " and %" PRIx64,
+                 tagged, high, x0, x2, x3, x4);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -354,4 +390,5 @@ TEST_LIST = {
     {"test_arm64_vector_length", test_arm64_vector_length},
     {"test_arm64_hvc", test_arm64_hvc},
     {"test_arm64_hstr", test_arm64_hstr},
+    {"test_arm64_sign_bad_pointer", test_arm64_sign_bad_pointer},
     {NULL, NULL}};
