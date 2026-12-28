@@ -842,6 +842,148 @@ static void test_s390x_load_real_address(void)
     }
 }
 
+/* What the problem state may do, and with which access keys: bit 32 + N of
+ * control register 3 allows it key N. */
+static void test_s390x_problem_state(void)
+{
+    static const struct program Programs[] = {
+        /* SACF */
+        {.name = "SACF without DAT",
+         .length = 4,
+         .code = {0xb2, 0x79, 0x01, 0x00},
+         .exception = true},
+        {.name = "SACF, the secondary space",
+         .length = 4,
+         .code = {0xb2, 0x79, 0x01, 0x00},
+         .mask = DAT | PROBLEM | AMODE64,
+         .end_mask = DAT | PROBLEM | SPACE(2) | AMODE64},
+        {.name = "SACF, the home space",
+         .length = 4,
+         .code = {0xb2, 0x79, 0x03, 0x00},
+         .mask = DAT | AMODE64,
+         .end_mask = DAT | SPACE(3) | AMODE64},
+        {.name = "SACF, the home space in the problem state",
+         .length = 4,
+         .code = {0xb2, 0x79, 0x03, 0x00},
+         .mask = DAT | PROBLEM | AMODE64,
+         .exception = true},
+        {.name = "SACF, no space",
+         .length = 4,
+         .code = {0xb2, 0x79, 0x04, 0x00},
+         .mask = DAT | AMODE64,
+         .exception = true},
+        /* SPKA 0x50 */
+        {.name = "SPKA",
+         .length = 4,
+         .code = {0xb2, 0x0a, 0x00, 0x50},
+         .end_mask = KEY(5) | AMODE64},
+        {.name = "SPKA, a key of the program",
+         .length = 4,
+         .code = {0xb2, 0x0a, 0x00, 0x50},
+         .mask = PROBLEM | AMODE64,
+         .end_mask = PROBLEM | KEY(5) | AMODE64,
+         .cr3 = 0x04000000},
+        {.name = "SPKA, another key",
+         .length = 4,
+         .code = {0xb2, 0x0a, 0x00, 0x50},
+         .mask = PROBLEM | AMODE64,
+         .cr3 = 0xfbff0000u,
+         .exception = true},
+        /* MVCP 0(%r1,%r4),8(%r4),%r3 or MVCS, and LG %r2,0(%r4) */
+        {.name = "MVCP, a key of the program",
+         .length = 12,
+         .code = {0xda, 0x13, 0x40, 0x00, 0x40, 0x08, 0xe3, 0x20, 0x40, 0x00,
+                  0x00, 0x04},
+         .before = {0, 8, 0, 0x50},
+         .after = {0, 8, 0x1122334455667788, 0x50},
+         .data = {1, 2, 3, 4, 5, 6, 7, 8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+                  0x77, 0x88},
+         .mask = DAT | PROBLEM | AMODE64,
+         .cr0 = 0x04000000,
+         .cr3 = 0x04000000},
+        {.name = "MVCS, a key of the program",
+         .length = 12,
+         .code = {0xdb, 0x13, 0x40, 0x00, 0x40, 0x08, 0xe3, 0x20, 0x40, 0x00,
+                  0x00, 0x04},
+         .before = {0, 8, 0, 0x50},
+         .after = {0, 8, 0x1122334455667788, 0x50},
+         .data = {1, 2, 3, 4, 5, 6, 7, 8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+                  0x77, 0x88},
+         .mask = DAT | PROBLEM | AMODE64,
+         .cr0 = 0x04000000,
+         .cr3 = 0x04000000},
+        {.name = "MVCP, another key",
+         .length = 6,
+         .code = {0xda, 0x13, 0x40, 0x00, 0x40, 0x08},
+         .before = {0, 0, 0, 0x50},
+         .after = {0, 0, 0, 0x50},
+         .mask = DAT | PROBLEM | AMODE64,
+         .cr0 = 0x04000000,
+         .cr3 = 0xfbff0000u,
+         .exception = true},
+        {.name = "MVCP in the supervisor state",
+         .length = 6,
+         .code = {0xda, 0x13, 0x40, 0x00, 0x40, 0x08},
+         .before = {0, 8, 0, 0x50},
+         .after = {0, 8, 0, 0x50},
+         .mask = DAT | AMODE64,
+         .cr0 = 0x04000000},
+        /* TPROT 0(%r4),0 and PCKMO */
+        {.name = "TPROT",
+         .length = 6,
+         .code = {0xe5, 0x01, 0x40, 0x00, 0x00, 0x00},
+         .mask = PROBLEM | AMODE64,
+         .exception = true},
+        {.name = "PCKMO",
+         .length = 4,
+         .code = {0xb9, 0x28, 0x00, 0x00},
+         .mask = PROBLEM | AMODE64,
+         .exception = true},
+    };
+
+    RUN(Programs);
+}
+
+/* TEST PROTECTION only asks: no page has changed for it, and no translation
+ * exception is recorded. */
+static void test_s390x_test_protection(void)
+{
+    static const struct program Programs[] = {
+        /* SSKE %r0,%r2; TPROT 0(%r2),0; ISKE %r3,%r2 */
+        {.name = "the change bit",
+         .length = 14,
+         .code = {0xb2, 0x2b, 0x00, 0x02, 0xe5, 0x01, 0x20, 0x00, 0x00, 0x00,
+                  0xb2, 0x29, 0x00, 0x32},
+         .before = {0, 0, Spare, 0xff},
+         .after = {0, 0, Spare, 0}},
+        /* TPROT 0(%r2),0; LG %r1,0xa8 */
+        {.name = "no page",
+         .length = 12,
+         .code = {0xe5, 0x01, 0x20, 0x00, 0x00, 0x00, 0xe3, 0x10, 0x00, 0xa8,
+                  0x00, 0x04},
+         .before = {0, 1, Memory},
+         .after = {0, 0, Memory},
+         .cc = 3,
+         .mask = DAT | AMODE64},
+        {.name = "no memory",
+         .length = 6,
+         .code = {0xe5, 0x01, 0x20, 0x00, 0x00, 0x00},
+         .before = {0, 0, Memory},
+         .after = {0, 0, Memory},
+         .exception = true},
+        /* the first 512 bytes, with their protection on */
+        {.name = "low addresses",
+         .length = 6,
+         .code = {0xe5, 0x01, 0x20, 0x00, 0x00, 0x00},
+         .before = {0, 0, 0x100},
+         .after = {0, 0, 0x100},
+         .cc = 1,
+         .cr0 = 0x10000000},
+    };
+
+    RUN(Programs);
+}
+
 TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
              {"test_s390x_extract_psw", test_s390x_extract_psw},
              {"test_s390x_execute_operands", test_s390x_execute_operands},
@@ -855,4 +997,6 @@ TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
              {"test_s390x_prefix", test_s390x_prefix},
              {"test_s390x_storage_keys", test_s390x_storage_keys},
              {"test_s390x_load_real_address", test_s390x_load_real_address},
+             {"test_s390x_problem_state", test_s390x_problem_state},
+             {"test_s390x_test_protection", test_s390x_test_protection},
              {NULL, NULL}};

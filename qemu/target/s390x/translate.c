@@ -3758,7 +3758,9 @@ static DisasJumpType op_mvcp(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int r1 = get_field(s, l1);
-    gen_helper_mvcp(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, tcg_ctx->regs[r1], o->addr1, o->in2);
+    gen_helper_mvcp(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env,
+                    tcg_ctx->regs[r1], o->addr1, o->in2,
+                    tcg_ctx->regs[get_field(s, r3)]);
     set_cc_static(s);
     return DISAS_NEXT;
 }
@@ -3767,7 +3769,9 @@ static DisasJumpType op_mvcs(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int r1 = get_field(s, l1);
-    gen_helper_mvcs(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, tcg_ctx->regs[r1], o->addr1, o->in2);
+    gen_helper_mvcs(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env,
+                    tcg_ctx->regs[r1], o->addr1, o->in2,
+                    tcg_ctx->regs[get_field(s, r3)]);
     set_cc_static(s);
     return DISAS_NEXT;
 }
@@ -4641,6 +4645,10 @@ static DisasJumpType op_ectg(DisasContext *s, DisasOps *o)
 static DisasJumpType op_spka(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (s->base.tb->flags & FLAG_MASK_PSTATE) {
+        gen_helper_uc_s390x_check_key(tcg_ctx, tcg_ctx->cpu_env, o->in2);
+    }
     tcg_gen_shri_i64(tcg_ctx, o->in2, o->in2, 4);
     tcg_gen_deposit_i64(tcg_ctx, tcg_ctx->psw_mask, tcg_ctx->psw_mask, o->in2, PSW_SHIFT_KEY, 4);
     return DISAS_NEXT;

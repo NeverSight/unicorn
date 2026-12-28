@@ -384,18 +384,10 @@ static void mmu_handle_skey(uc_engine *uc, target_ulong addr, int rw, int *flags
     }
 }
 
-/**
- * Translate a virtual (logical) address into a physical (absolute) address.
- * @param vaddr  the virtual address
- * @param rw     0 = read, 1 = write, 2 = code fetch
- * @param asc    address space control (one of the PSW_ASC_* modes)
- * @param raddr  the translated address is stored to this pointer
- * @param flags  the PAGE_READ/WRITE/EXEC flags are stored to this pointer
- * @param exc    true = inject a program check if a fault occurred
- * @return       0 = success, != 0, the exception to raise
- */
-int mmu_translate(CPUS390XState *env, target_ulong vaddr, int rw, uint64_t asc,
-                  target_ulong *raddr, int *flags, uint64_t *tec)
+/* As mmu_translate(), but what the access does to the storage key is left. */
+static int mmu_translate_without_key(CPUS390XState *env, target_ulong vaddr,
+                                     int rw, uint64_t asc, target_ulong *raddr,
+                                     int *flags, uint64_t *tec)
 {
     hwaddr last;
     bool outside;
@@ -453,9 +445,46 @@ int mmu_translate(CPUS390XState *env, target_ulong vaddr, int rw, uint64_t asc,
 nodat:
     /* Convert real address -> absolute address */
     *raddr = mmu_real2abs(env, *raddr);
-
-    mmu_handle_skey(env->uc, *raddr, rw, flags);
     return 0;
+}
+
+/**
+ * Translate a virtual (logical) address into a physical (absolute) address.
+ * @param vaddr  the virtual address
+ * @param rw     0 = read, 1 = write, 2 = code fetch
+ * @param asc    address space control (one of the PSW_ASC_* modes)
+ * @param raddr  the translated address is stored to this pointer
+ * @param flags  the PAGE_READ/WRITE/EXEC flags are stored to this pointer
+ * @param exc    true = inject a program check if a fault occurred
+ * @return       0 = success, != 0, the exception to raise
+ */
+int mmu_translate(CPUS390XState *env, target_ulong vaddr, int rw, uint64_t asc,
+                  target_ulong *raddr, int *flags, uint64_t *tec)
+{
+    int r = mmu_translate_without_key(env, vaddr, rw, asc, raddr, flags, tec);
+
+    if (!r) {
+        mmu_handle_skey(env->uc, *raddr, rw, flags);
+    }
+    return r;
+}
+
+/**
+ * The exception that an access to a logical address would raise, or 0. The
+ * access is not made, and nothing records it.
+ */
+int mmu_probe_logical(CPUS390XState *env, target_ulong vaddr, int rw)
+{
+    target_ulong absolute;
+    uint64_t tec;
+    int flags;
+    int r = mmu_translate_without_key(
+        env, vaddr, rw, env->psw.mask & PSW_MASK_ASC, &absolute, &flags, &tec);
+
+    if (!r && !mmu_absolute_addr_valid(env, absolute)) {
+        r = PGM_ADDRESSING;
+    }
+    return r;
 }
 
 /**

@@ -65,7 +65,7 @@ static inline bool psw_key_valid(CPUS390XState *env, uint8_t psw_key)
 
     if (env->psw.mask & PSW_MASK_PSTATE) {
         /* PSW key has range 0..15, it is valid if the bit is 1 in the PKM */
-        return pkm & (0x80 >> psw_key);
+        return pkm & (0x8000 >> psw_key);
     }
     return true;
 }
@@ -2249,42 +2249,36 @@ uint32_t HELPER(testblock)(CPUS390XState *env, uint64_t real_addr)
 
 uint32_t HELPER(tprot)(CPUS390XState *env, uint64_t a1, uint64_t a2)
 {
-    S390CPU *cpu = env_archcpu(env);
-    CPUState *cs = env_cpu(env);
-
     /*
      * TODO: we currently don't handle all access protection types
      * (including access-list and key-controlled) as well as AR mode.
      */
-    if (!s390_cpu_virt_mem_check_write(cpu, a1, 0, 1)) {
+    int exc = mmu_probe_logical(env, a1, MMU_DATA_STORE);
+
+    if (!exc) {
         /* Fetching permitted; storing permitted */
         return 0;
     }
-
-    if (env->int_pgm_code == PGM_PROTECTION) {
-        /* retry if reading is possible */
-        cs->exception_index = -1;
-        if (!s390_cpu_virt_mem_check_read(cpu, a1, 0, 1)) {
+    if (exc == PGM_PROTECTION) {
+        exc = mmu_probe_logical(env, a1, MMU_DATA_LOAD);
+        if (!exc) {
             /* Fetching permitted; storing not permitted */
             return 1;
         }
     }
 
-    switch (env->int_pgm_code) {
+    switch (exc) {
     case PGM_PROTECTION:
         /* Fetching not permitted; storing not permitted */
-        cs->exception_index = -1;
         return 2;
     case PGM_ADDRESSING:
     case PGM_TRANS_SPEC:
         /* exceptions forwarded to the guest */
-        s390_cpu_virt_mem_handle_exc(cpu, GETPC());
-        return 0;
+        tcg_s390_program_interrupt(env, exc, GETPC());
+    default:
+        /* Translation not available */
+        return 3;
     }
-
-    /* Translation not available */
-    cs->exception_index = -1;
-    return 3;
 }
 
 /* insert storage key extended */
@@ -2365,7 +2359,22 @@ uint32_t HELPER(rrbe)(CPUS390XState *env, uint64_t r2)
     return re >> 1;
 }
 
-uint32_t HELPER(mvcs)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
+/* In the problem state an instruction may use the access key in bits 56 to 59
+ * of a register or an address only if the mask in control register 3 has it. */
+static void check_key(CPUS390XState *env, uint64_t key, uintptr_t ra)
+{
+    if (!psw_key_valid(env, (key >> 4) & 0xf)) {
+        tcg_s390_program_interrupt(env, PGM_PRIVILEGED, ra);
+    }
+}
+
+void HELPER(uc_s390x_check_key)(CPUS390XState *env, uint64_t key)
+{
+    check_key(env, key, GETPC());
+}
+
+uint32_t HELPER(mvcs)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2,
+                      uint64_t key)
 {
     const uint8_t psw_as = (env->psw.mask & PSW_MASK_ASC) >> PSW_SHIFT_ASC;
     S390Access srca, desta;
@@ -2379,6 +2388,7 @@ uint32_t HELPER(mvcs)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
         psw_as == AS_HOME || psw_as == AS_ACCREG) {
         s390_program_interrupt(env, PGM_SPECIAL_OP, ra);
     }
+    check_key(env, key, ra);
 
     l = wrap_length32(env, l);
     if (l > 256) {
@@ -2389,14 +2399,15 @@ uint32_t HELPER(mvcs)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
         return cc;
     }
 
-    /* TODO: Access key handling */
+    /* TODO: key-controlled protection */
     srca = access_prepare(env, a2, l, MMU_DATA_LOAD, MMU_PRIMARY_IDX, ra);
     desta = access_prepare(env, a1, l, MMU_DATA_STORE, MMU_SECONDARY_IDX, ra);
     access_memmove(env, &desta, &srca, ra);
     return cc;
 }
 
-uint32_t HELPER(mvcp)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
+uint32_t HELPER(mvcp)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2,
+                      uint64_t key)
 {
     const uint8_t psw_as = (env->psw.mask & PSW_MASK_ASC) >> PSW_SHIFT_ASC;
     S390Access srca, desta;
@@ -2410,6 +2421,7 @@ uint32_t HELPER(mvcp)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
         psw_as == AS_HOME || psw_as == AS_ACCREG) {
         s390_program_interrupt(env, PGM_SPECIAL_OP, ra);
     }
+    check_key(env, key, ra);
 
     l = wrap_length32(env, l);
     if (l > 256) {
@@ -2420,7 +2432,7 @@ uint32_t HELPER(mvcp)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
         return cc;
     }
 
-    /* TODO: Access key handling */
+    /* TODO: key-controlled protection */
     srca = access_prepare(env, a2, l, MMU_DATA_LOAD, MMU_SECONDARY_IDX, ra);
     desta = access_prepare(env, a1, l, MMU_DATA_STORE, MMU_PRIMARY_IDX, ra);
     access_memmove(env, &desta, &srca, ra);
