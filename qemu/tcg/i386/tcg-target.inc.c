@@ -9,7 +9,8 @@
  * Modified by NeverD contributors, 2026-12-27: x86_sse, x86_ld_vec and their
  * kin.
  * Modified by NeverD contributors, 2026-12-28: an instruction in front of a
- * zero extension computes in 32 bits instead.
+ * zero extension computes in 32 bits instead; SSE instructions whose
+ * destination has the place of a source.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1895,7 +1896,10 @@ static void tcg_out_sse_insn(TCGContext *s, int reg, TCGReg vec, int input,
     if (insn & X86_SSE_SRC3) {
         tcg_out_sse_load(s, other, src3);
     }
-    if (insn & X86_SSE_GROUP) {
+    if (insn & X86_SSE_TO_RM) {
+        tcg_out_sse_load(s, other, src2);
+        tcg_out_vex_modrm(s, opc, other, 0, reg);
+    } else if (insn & X86_SSE_GROUP) {
         tcg_out_sse_load(s, vec, src2);
         tcg_out_vex_modrm(s, opc, insn >> X86_SSE_GROUP_SHIFT & 7, vec, vec);
     } else if (insn & X86_SSE_SRC2_REG) {

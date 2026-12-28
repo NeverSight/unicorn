@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-28: VCVTPS2PH. */
 
 /*
  * An x86-64 host with AVX has the instructions of the guest. Translated code
@@ -289,6 +290,10 @@ static bool sse_host_0f3a(int b, unsigned *insn, const void **model)
         *insn |= X86_SSE_SRC1_ALL;
         *model = helper_roundsd_xmm;
         return true;
+    case 0x1d: /* vcvtps2ph */
+        *insn |= X86_SSE_TO_RM;
+        *model = helper_cvtps2ph;
+        return have_f16c;
     case 0x04: /* vpermilps */
     case 0x05: /* vpermilpd */
         *insn |= X86_SSE_QUIET;

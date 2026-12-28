@@ -371,6 +371,10 @@ static const Instruction Conversions[] = {
     {"cvtss2si", 2, 1, 0x2d, ToInt, Single, 0, Wide},
     {"cvtsd2si", 3, 1, 0x2d, ToInt, Double, 0, Wide},
     {"cvtph2ps", 1, 2, 0x13, One, Bytes, 0, Lanes | NoLegacy | F16c},
+    {"cvtps2ph", 1, 3, 0x1d, Back, Single, 256,
+     Lanes | NoLegacy | NoMemory | F16c},
+    {"cvtps2ph store", 1, 3, 0x1d, Store, Single, 256,
+     Lanes | NoLegacy | NoRegister | F16c},
 };
 
 static const Instruction Comparisons[] = {

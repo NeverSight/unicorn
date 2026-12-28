@@ -44,7 +44,8 @@
  * all of a repeated one; PAUSE is a NOP; refuse the prefixes that CLAC, STAC,
  * RDPKRU, WRPKRU, the fences and CLWB do not take; VEX and EVEX in 16-bit
  * protected mode; the width of descriptor table bases, FS and GS bases and far
- * pointers; SYSENTER and SYSEXIT in the compatibility mode of AMD models.
+ * pointers; SYSENTER and SYSEXIT in the compatibility mode of AMD models;
+ * VCVTPS2PH by the host.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -4232,6 +4233,45 @@ static inline void gen_op_zeroo(DisasContext *s, int d_offset)
 
 #include "sse-host.inc.c"
 
+/* The four floats at SRC become half-precision numbers in the lower half of
+ * the 128 bits at DST, whose upper half becomes zero. IMM is the immediate
+ * byte of VCVTPS2PH. */
+static void gen_cvtps2ph(DisasContext *s, int dst, int src, int imm)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i32 desc;
+
+    if (gen_sse_host(s, 0x1d | X86_SSE_0F3A, 1, dst, 0, src, imm)) {
+        return;
+    }
+    desc = tcg_const_i32(tcg_ctx, imm);
+    tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, dst);
+    tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, src);
+    gen_helper_cvtps2ph(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1, desc);
+    tcg_temp_free_i32(tcg_ctx, desc);
+}
+
+/* The lower halves of the 128 bits at LOW and at HIGH, side by side at DST. */
+static void gen_sse_join_halves(DisasContext *s, int dst, int low, int high)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i64 half;
+
+    if (gen_sse_host(s, 0x6c, 1, dst, low, high, 0)) { /* punpcklqdq */
+        return;
+    }
+    half = tcg_temp_new_i64(tcg_ctx);
+    tcg_gen_ld_i64(tcg_ctx, half, tcg_ctx->cpu_env,
+                   high + offsetof(ZMMReg, ZMM_Q(0)));
+    tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
+                   low + offsetof(ZMMReg, ZMM_Q(0)));
+    tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
+                   dst + offsetof(ZMMReg, ZMM_Q(0)));
+    tcg_gen_st_i64(tcg_ctx, half, tcg_ctx->cpu_env,
+                   dst + offsetof(ZMMReg, ZMM_Q(1)));
+    tcg_temp_free_i64(tcg_ctx, half);
+}
+
 /* Where an instruction with the destination REG has its first source: the
  * legacy forms work in place. */
 static int sse_src1_offset(DisasContext *s, int reg)
@@ -5948,18 +5988,15 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             }
             return true;
         case 0x1d: { /* vcvtps2ph (256-bit): ymm reg -> xmm/m128 */
-            /* 8 single-precision floats in the ymm reg source narrow to 8 packed
-             * halves in the xmm/m128 dst.  Convert each 128-bit lane with the
-             * existing cvtps2ph helper (low 4 floats -> low 4 halves, high 4
-             * floats -> high 4 halves) into xmm_t0, then combine the two 64-bit
-             * half-results into the 128-bit dst.  A register dst has its upper
-             * 128 bits zeroed per the AVX rule. */
+            /* 8 single-precision floats in the ymm reg source narrow to 8
+             * packed halves in the xmm/m128 dst.  Convert each 128-bit lane
+             * (low 4 floats -> low 4 halves, high 4 floats -> high 4 halves)
+             * into xmm_t0, then combine the two 64-bit half-results into the
+             * 128-bit dst.  A register dst has its upper 128 bits zeroed per
+             * the AVX rule. */
             int t0 = offsetof(CPUX86State, xmm_t0);
-            TCGv_i64 lo = tcg_temp_new_i64(tcg_ctx);
-            TCGv_i32 f16imm;
             if (b1 != 1 || s->vex_w || s->vex_v != 0 ||
                 !(s->cpuid_ext_features & CPUID_EXT_F16C)) {
-                tcg_temp_free_i64(tcg_ctx, lo);
                 return false;
             }
             if (mod != 3) {
@@ -5967,39 +6004,18 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_lea_modrm(env, s, modrm);
             }
             val = x86_ldub_code(env, s);
-            f16imm = tcg_const_i32(tcg_ctx, val);
-            tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, t0);
-            tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op1_offset);
-            gen_helper_cvtps2ph(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1,
-                                f16imm);
-            tcg_gen_ld_i64(tcg_ctx, lo, tcg_ctx->cpu_env,
-                           t0 + offsetof(ZMMReg, ZMM_Q(0)));
-            tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, t0);
-            tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env,
-                             op1_offset + YMM_HI_LANE_OFF);
-            gen_helper_cvtps2ph(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1,
-                                f16imm);
-            tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                           t0 + offsetof(ZMMReg, ZMM_Q(0)));
-            tcg_temp_free_i32(tcg_ctx, f16imm);
+            gen_cvtps2ph(s, t0, op1_offset, val);
+            gen_cvtps2ph(s, t0 + YMM_HI_LANE_OFF, op1_offset + YMM_HI_LANE_OFF,
+                         val);
             if (mod == 3) {
-                tcg_gen_st_i64(tcg_ctx, lo, tcg_ctx->cpu_env,
-                               offsetof(CPUX86State, xmm_regs[rm]) +
-                                   offsetof(ZMMReg, ZMM_Q(0)));
-                tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                               offsetof(CPUX86State, xmm_regs[rm]) +
-                                   offsetof(ZMMReg, ZMM_Q(1)));
+                gen_sse_join_halves(s, offsetof(CPUX86State, xmm_regs[rm]), t0,
+                                    t0 + YMM_HI_LANE_OFF);
                 gen_clear_ymmh(s, rm);
             } else {
                 gen_simd_exc_check(s);
-                gen_seg_check_A0(s, 16, true);
-                gen_check_code_write(s);
-                tcg_gen_qemu_st_i64(tcg_ctx, lo, s->A0, s->mem_index, MO_LEQ | MO_SPAN_2);
-                tcg_gen_addi_tl(tcg_ctx, s->A0, s->A0, 8);
-                gen_check_code_write(s);
-                tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
+                gen_sse_join_halves(s, t0, t0, t0 + YMM_HI_LANE_OFF);
+                gen_sto_env_A0(s, t0);
             }
-            tcg_temp_free_i64(tcg_ctx, lo);
             return true;
         }
         case 0x06: /* vperm2f128 (FP domain) */
@@ -9398,26 +9414,17 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
                             s->vex_v != 0) {
                             goto illegal_op;
                         }
-                        TCGv_i32 f16imm = tcg_const_i32(tcg_ctx, val);
-                        tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
-                                         offsetof(CPUX86State, xmm_t0));
-                        tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env,
-                                         offsetof(CPUX86State, xmm_regs[reg]));
-                        gen_helper_cvtps2ph(tcg_ctx, tcg_ctx->cpu_env, s->ptr0,
-                                            s->ptr1, f16imm);
-                        tcg_temp_free_i32(tcg_ctx, f16imm);
-                        tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                                       offsetof(CPUX86State, xmm_t0.ZMM_Q(0)));
+                        op2_offset = mod == 3
+                                         ? offsetof(CPUX86State, xmm_regs[rm])
+                                         : offsetof(CPUX86State, xmm_t0);
+                        gen_cvtps2ph(s, op2_offset,
+                                     offsetof(CPUX86State, xmm_regs[reg]), val);
                         if (mod == 3) {
-                            tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                                           offsetof(CPUX86State,
-                                                    xmm_regs[rm].ZMM_Q(0)));
-                            tcg_gen_movi_i64(tcg_ctx, s->tmp1_i64, 0);
-                            tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                                           offsetof(CPUX86State,
-                                                    xmm_regs[rm].ZMM_Q(1)));
                             gen_clear_ymmh(s, rm);
                         } else {
+                            tcg_gen_ld_i64(
+                                tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
+                                op2_offset + offsetof(ZMMReg, ZMM_Q(0)));
                             gen_simd_exc_check(s);
                             gen_check_code_write(s);
                             tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, SEG_A0_ST(s, MO_LEQ), s->mem_index, MO_LEQ);

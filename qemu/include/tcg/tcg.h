@@ -9,7 +9,8 @@
  * Modified by NeverD contributors, 2026-12-27: how far the code is read; the
  * operands of x86_sse and x86_ld_vec; operations that change the CPU state.
  * Modified by NeverD contributors, 2026-12-28: the last instruction that may
- * as well have 32-bit operands.
+ * as well have 32-bit operands; SSE instructions whose destination has the
+ * place of a source.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1252,6 +1253,9 @@ enum {
     X86_SSE_GROUP = 1 << 27,
     X86_SSE_GROUP_SHIFT = 28,
 };
+/* Its destination has the place of the second source in the encoding, and its
+ * one source that of the destination. */
+#define X86_SSE_TO_RM (1u << 31)
 
 /* Its operands: the offsets in the CPU state of the destination and of the
  * sources, 16 bits each; the size of the result in bytes, 0 for flags; and
