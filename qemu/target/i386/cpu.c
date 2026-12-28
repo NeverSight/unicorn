@@ -11,7 +11,7 @@
  * CPUID leaf 80000008H; the CPUID leaves that only the other vendor defines,
  * SYSCALL reported to 64-bit code alone on Intel models, leaves that do not
  * exist, and the second- and third-level cache and the topology in all leaves
- * that describe them..
+ * that describe them; a virtual interrupt waits for the task priority.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -5477,6 +5477,7 @@ int x86_cpu_pending_interrupt(CPUState *cs, int interrupt_request)
                       !(env->hflags & HF_INHIBIT_IRQ_MASK))))) {
             return CPU_INTERRUPT_HARD;
         } else if ((interrupt_request & CPU_INTERRUPT_VIRQ) &&
+                   env->v_intr_prio > env->v_intr_tpr &&
                    (env->eflags & IF_MASK) &&
                    !(env->hflags & HF_INHIBIT_IRQ_MASK)) {
             return CPU_INTERRUPT_VIRQ;

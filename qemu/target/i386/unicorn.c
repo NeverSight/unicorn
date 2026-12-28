@@ -18,7 +18,8 @@
  * Modified by NeverD contributors, 2026-12-27: release_common frees the TLB.
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
  * code segment: EIP of an address and the other way; reserved bits of debug
- * registers in a saved context. */
+ * registers in a saved context; CR8 of the register API holds back virtual
+ * interrupts, too. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -1401,7 +1402,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             if (*(uint64_t *)value & ~(uint64_t)0x0f) {
                 return UC_ERR_ARG;
             }
-            env->v_tpr = *(uint64_t *)value;
+            env->v_tpr = env->v_intr_tpr = *(uint64_t *)value;
             break;
         case UC_X86_REG_DR0:
         case UC_X86_REG_DR1:

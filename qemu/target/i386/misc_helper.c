@@ -14,7 +14,9 @@
  * code segment: EIP of a block; the values of CR0, CR3, CR4, EFER and other
  * MSRs that a processor refuses, and the entries that PAE paging loads with
  * CR3; CR4.UMIP keeps SGDT, SIDT, SLDT, SMSW and STR from programs; PAUSE
- * needs no helper, HLT ends the instruction.
+ * needs no helper, HLT ends the instruction; intercepts of control registers
+ * come behind the faults of the value; selective writes of CR0; VM_HSAVE_PA
+ * takes only the address of a page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -321,6 +323,12 @@ static void x86_write_cr0(CPUX86State *env, target_ulong value,
             cr0 &= ~CR0_PG_MASK;
         }
     }
+    /* The intercept of all writes comes first, then the one of writes that
+     * change a flag other than TS and MP. */
+    cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR0, 0, retaddr);
+    if ((cr0 ^ old_cr0) & ~(SVM_CR0_SELECTIVE_MASK | CR0_ET_MASK)) {
+        cpu_svm_check_intercept_param(env, SVM_EXIT_CR0_SEL_WRITE, 0, retaddr);
+    }
     if (((cr0 ^ old_cr0) & (CR0_PG_MASK | CR0_CD_MASK | CR0_NW_MASK)) &&
         (cr0 & CR0_PG_MASK) && (env->cr[4] & CR4_PAE_MASK) &&
         !(env->efer & MSR_EFER_LME) && !x86_pdptes_ok(env, env->cr[3])) {
@@ -341,12 +349,14 @@ static void x86_write_cr3(CPUX86State *env, target_ulong value,
         value &= ~(1ULL << 63);
     }
 #endif
-    if (env->cr[0] & CR0_PG_MASK) {
-        if (env->efer & MSR_EFER_LMA
-                ? value & ~MAKE_64BIT_MASK(0, env_archcpu(env)->phys_bits)
-                : (env->cr[4] & CR4_PAE_MASK) && !x86_pdptes_ok(env, value)) {
-            raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
-        }
+    if ((env->cr[0] & CR0_PG_MASK) && (env->efer & MSR_EFER_LMA) &&
+        (value & ~MAKE_64BIT_MASK(0, env_archcpu(env)->phys_bits))) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+    }
+    cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR3, 0, retaddr);
+    if ((env->cr[0] & CR0_PG_MASK) && !(env->efer & MSR_EFER_LMA) &&
+        (env->cr[4] & CR4_PAE_MASK) && !x86_pdptes_ok(env, value)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
     }
     cpu_x86_update_cr3(env, value);
 }
@@ -409,6 +419,7 @@ static void x86_write_cr4(CPUX86State *env, target_ulong value,
         (!long_mode || (env->cr[3] & 0xfff))) {
         goto refused;
     }
+    cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR4, 0, retaddr);
     if (paging && !long_mode && (value & CR4_PAE_MASK) &&
         (changed &
          (CR4_PAE_MASK | CR4_PGE_MASK | CR4_PSE_MASK | CR4_SMEP_MASK)) &&
@@ -421,9 +432,10 @@ refused:
     raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
 }
 
+/* An intercept of a virtual machine comes behind the faults that the value
+ * raises, but in front of those of the entries that PAE paging reads. */
 void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
 {
-    cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR0 + reg, 0, GETPC());
     switch (reg) {
     case 0:
         x86_write_cr0(env, t0, GETPC());
@@ -444,9 +456,12 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
         if (t0 & ~(target_ulong)0x0f) {
             raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
         }
-        env->v_tpr = t0 & 0x0f;
+        cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR8, 0, GETPC());
+        env->v_tpr = env->v_intr_tpr = t0 & 0x0f;
         break;
     default:
+        cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR0 + reg, 0,
+                                      GETPC());
         env->cr[reg] = t0;
         break;
     }
@@ -757,6 +772,8 @@ static bool x86_msr_value_ok(CPUX86State *env, uint32_t index, uint64_t val)
     case MSR_CSTAR:
 #endif
         return x86_cpu_canonical_value(env, val);
+    case MSR_VM_HSAVE_PA:
+        return x86_physical_page(env, val);
     default:
         return true;
     }

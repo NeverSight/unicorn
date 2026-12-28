@@ -21,7 +21,9 @@
  * names of flags of CR0 and CR4, and which addresses a register takes; the
  * masks of physical addresses that nobody uses are gone; what DR6 and DR7 hold
  * after a write; the end of an instruction that leaves its block; segments of
- * masked, gathered and state-image operands.
+ * masked, gathered and state-image operands; the priority of a virtual
+ * interrupt and the task priority that holds it back; physical addresses of
+ * pages.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2464,6 +2466,10 @@ typedef struct CPUX86State {
     uint64_t nested_cr3;
     uint32_t nested_pg_mode;
     uint8_t v_tpr;
+    /* Of a guest's virtual interrupt: its priority, 16 when it ignores the
+     * task priority, and the task priority that holds it back. */
+    uint8_t v_intr_prio;
+    uint8_t v_intr_tpr;
 
     uintptr_t retaddr;
 
@@ -3166,14 +3172,18 @@ static inline bool x86_canonical_value(CPUX86State *env, uint64_t value)
     return sext == 0 || sext == -1;
 }
 
-/* The same for the widest linear address that the processor has, whichever
- * paging is in use: what WRMSR and the loads of a system table or a system
- * segment check. */
+/* The width of the widest linear address that the processor has, whichever
+ * paging is in use. */
+static inline int x86_cpu_address_bits(CPUX86State *env)
+{
+    return (env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_LA57) ? 57 : 48;
+}
+
+/* The same for that address: what WRMSR and the loads of a system table or a
+ * system segment check. */
 static inline bool x86_cpu_canonical_value(CPUX86State *env, uint64_t value)
 {
-    int shift =
-        (env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_LA57) ? 56 : 47;
-    int64_t sext = (int64_t)value >> shift;
+    int64_t sext = (int64_t)value >> (x86_cpu_address_bits(env) - 1);
 
     return sext == 0 || sext == -1;
 }
@@ -3213,6 +3223,14 @@ typedef CPUX86State CPUArchState;
 typedef X86CPU ArchCPU;
 
 #include "exec/cpu-all.h"
+
+/* Whether a value is the physical address of a page: what AMD's processors
+ * ask of the addresses of a control block and of the host's save area. */
+static inline bool x86_physical_page(CPUX86State *env, uint64_t value)
+{
+    return !(value & 0xfff) && !(value >> env_archcpu(env)->phys_bits);
+}
+
 #include "svm.h"
 
 static inline void cpu_get_tb_cpu_state(CPUX86State *env, target_ulong *pc,

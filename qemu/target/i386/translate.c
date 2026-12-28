@@ -46,7 +46,8 @@
  * protected mode; the width of descriptor table bases, FS and GS bases and far
  * pointers; SYSENTER and SYSEXIT in the compatibility mode of AMD models;
  * VCVTPS2PH by the host; segments of masked, gathered and state-image
- * operands; MXCSR behind a VCVTPS2PH whose store faults.
+ * operands; MXCSR behind a VCVTPS2PH whose store faults; the intercepts of
+ * INVD and WBINVD, and the selective one of LMSW.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -23509,6 +23510,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 break;
             }
             gen_svm_check_intercept(s, pc_start, SVM_EXIT_WRITE_CR0);
+            /* whatever it writes */
+            gen_svm_check_intercept(s, pc_start, SVM_EXIT_CR0_SEL_WRITE);
             gen_ldst_modrm(env, s, modrm, MO_16, OR_TMP0, 0);
             gen_helper_lmsw(tcg_ctx, tcg_ctx->cpu_env, s->T0);
             gen_jmp_im(s, s->pc - s->cs_base);
@@ -23571,7 +23574,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         if (s->cpl != 0) {
             gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
         } else {
-            gen_svm_check_intercept(s, pc_start, (b & 2) ? SVM_EXIT_INVD : SVM_EXIT_WBINVD);
+            gen_svm_check_intercept(s, pc_start,
+                                    (b & 1) ? SVM_EXIT_WBINVD : SVM_EXIT_INVD);
             /* nothing to do */
         }
         break;

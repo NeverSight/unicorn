@@ -17,7 +17,9 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-28: VMRUN keeps the host's CR4.PSE
-   for the nested page tables; VMRUN arms the breakpoints of the guest. */
+   for the nested page tables; VMRUN arms the breakpoints of the guest; the
+   address of a control block is checked, bases of segments are sign-extended,
+   CR4 is loaded before CR0, and a virtual interrupt has its priority. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -26,6 +28,35 @@
 #include "exec/cpu_ldst.h"
 
 /* Secure Virtual Machine helpers */
+
+/*
+ * VMRUN, VMLOAD and VMSAVE take the physical address of a control block from
+ * as much of RAX as the instruction has address bits. An address that no page
+ * has raises #GP(0), in front of the intercept of the instruction.
+ */
+static target_ulong svm_control_block(CPUX86State *env, int aflag,
+                                      uintptr_t retaddr)
+{
+    target_ulong addr = env->regs[R_EAX];
+
+    if (aflag != 2) {
+        addr = aflag ? (uint32_t)addr : (uint16_t)addr;
+    }
+    if (!x86_physical_page(env, addr)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+    }
+    return addr;
+}
+
+/* The bases of segments that VMRUN and VMLOAD load get the sign of the
+ * highest bit that a linear address of the processor has. */
+static uint64_t svm_canonical_base(CPUX86State *env, uint64_t base)
+{
+    const int shift = 64 - x86_cpu_address_bits(env);
+
+    return (uint64_t)((int64_t)(base << shift) >> shift);
+}
+
 static inline void svm_save_seg(CPUX86State *env, hwaddr addr,
                                 const SegmentCache *sc)
 {
@@ -49,7 +80,8 @@ static inline void svm_load_seg(CPUX86State *env, hwaddr addr,
 
     sc->selector = x86_lduw_phys(cs,
                              addr + offsetof(struct vmcb_seg, selector));
-    sc->base = x86_ldq_phys(cs, addr + offsetof(struct vmcb_seg, base));
+    sc->base = svm_canonical_base(
+        env, x86_ldq_phys(cs, addr + offsetof(struct vmcb_seg, base)));
     sc->limit = x86_ldl_phys(cs, addr + offsetof(struct vmcb_seg, limit));
     flags = x86_lduw_phys(cs, addr + offsetof(struct vmcb_seg, attrib));
     sc->flags = ((flags & 0xff) << 8) | ((flags & 0x0f00) << 12);
@@ -73,13 +105,8 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
     uint32_t event_inj;
     uint32_t int_ctl;
 
+    addr = svm_control_block(env, aflag, GETPC());
     cpu_svm_check_intercept_param(env, SVM_EXIT_VMRUN, 0, GETPC());
-
-    if (aflag == 2) {
-        addr = env->regs[R_EAX];
-    } else {
-        addr = (uint32_t)env->regs[R_EAX];
-    }
 
     // qemu_log_mask(CPU_LOG_TB_IN_ASM, "vmrun! " TARGET_FMT_lx "\n", addr);
 
@@ -195,12 +222,14 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
     x86_stq_phys(cs,
              env->vm_vmcb + offsetof(struct vmcb, control.exit_info_2), 0);
 
-    cpu_x86_update_cr0(env, x86_ldq_phys(cs,
-                                     env->vm_vmcb + offsetof(struct vmcb,
-                                                             save.cr0)));
+    /* CR4 first: long mode does not start without its PAE, and the host may
+     * be in Unicorn's 64-bit mode, which has none. */
     cpu_x86_update_cr4(env, x86_ldq_phys(cs,
                                      env->vm_vmcb + offsetof(struct vmcb,
                                                              save.cr4)));
+    cpu_x86_update_cr0(env, x86_ldq_phys(cs,
+                                     env->vm_vmcb + offsetof(struct vmcb,
+                                                             save.cr0)));
     cpu_x86_update_cr3(env, x86_ldq_phys(cs,
                                      env->vm_vmcb + offsetof(struct vmcb,
                                                              save.cr3)));
@@ -208,6 +237,12 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
                           env->vm_vmcb + offsetof(struct vmcb, save.cr2));
     int_ctl = x86_ldl_phys(cs,
                        env->vm_vmcb + offsetof(struct vmcb, control.int_ctl));
+    /* A virtual interrupt waits for a task priority below its own, unless it
+     * ignores that priority. */
+    env->v_intr_tpr = int_ctl & V_TPR_MASK;
+    env->v_intr_prio = int_ctl & V_IGN_TPR_MASK
+                           ? 0x10
+                           : (int_ctl & V_INTR_PRIO_MASK) >> V_INTR_PRIO_SHIFT;
     env->hflags2 &= ~(HF2_HIF_MASK | HF2_VINTR_MASK);
     if (int_ctl & V_INTR_MASKING_MASK) {
         env->v_tpr = int_ctl & V_TPR_MASK;
@@ -329,15 +364,9 @@ void helper_vmmcall(CPUX86State *env)
 void helper_vmload(CPUX86State *env, int aflag)
 {
     CPUState *cs = env_cpu(env);
-    target_ulong addr;
+    target_ulong addr = svm_control_block(env, aflag, GETPC());
 
     cpu_svm_check_intercept_param(env, SVM_EXIT_VMLOAD, 0, GETPC());
-
-    if (aflag == 2) {
-        addr = env->regs[R_EAX];
-    } else {
-        addr = (uint32_t)env->regs[R_EAX];
-    }
 
     // qemu_log_mask(CPU_LOG_TB_IN_ASM, "vmload! " TARGET_FMT_lx
     //               "\nFS: %016" PRIx64 " | " TARGET_FMT_lx "\n",
@@ -351,8 +380,9 @@ void helper_vmload(CPUX86State *env, int aflag)
     svm_load_seg(env, addr + offsetof(struct vmcb, save.ldtr), &env->ldt);
 
 #ifdef TARGET_X86_64
-    env->kernelgsbase = x86_ldq_phys(cs, addr + offsetof(struct vmcb,
-                                                 save.kernel_gs_base));
+    env->kernelgsbase = svm_canonical_base(
+        env,
+        x86_ldq_phys(cs, addr + offsetof(struct vmcb, save.kernel_gs_base)));
     env->lstar = x86_ldq_phys(cs, addr + offsetof(struct vmcb, save.lstar));
     env->cstar = x86_ldq_phys(cs, addr + offsetof(struct vmcb, save.cstar));
     env->fmask = x86_ldq_phys(cs, addr + offsetof(struct vmcb, save.sfmask));
@@ -369,15 +399,9 @@ void helper_vmload(CPUX86State *env, int aflag)
 void helper_vmsave(CPUX86State *env, int aflag)
 {
     CPUState *cs = env_cpu(env);
-    target_ulong addr;
+    target_ulong addr = svm_control_block(env, aflag, GETPC());
 
     cpu_svm_check_intercept_param(env, SVM_EXIT_VMSAVE, 0, GETPC());
-
-    if (aflag == 2) {
-        addr = env->regs[R_EAX];
-    } else {
-        addr = (uint32_t)env->regs[R_EAX];
-    }
 
     // qemu_log_mask(CPU_LOG_TB_IN_ASM, "vmsave! " TARGET_FMT_lx
     //               "\nFS: %016" PRIx64 " | " TARGET_FMT_lx "\n",
@@ -612,7 +636,7 @@ void do_vmexit(CPUX86State *env, uint32_t exit_code, uint64_t exit_info_1)
     int_ctl = x86_ldl_phys(cs,
                        env->vm_vmcb + offsetof(struct vmcb, control.int_ctl));
     int_ctl &= ~(V_TPR_MASK | V_IRQ_MASK);
-    int_ctl |= env->v_tpr & V_TPR_MASK;
+    int_ctl |= env->v_intr_tpr & V_TPR_MASK;
     if (cs->interrupt_request & CPU_INTERRUPT_VIRQ) {
         int_ctl |= V_IRQ_MASK;
     }

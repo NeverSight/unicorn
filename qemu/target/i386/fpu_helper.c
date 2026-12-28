@@ -11,7 +11,8 @@
  *  instruction of the host that raised an exception; MPX in use.
  *  Modified by NeverD contributors, 2026-12-28: XSETBV without CR4.OSXSAVE is
  *  an invalid opcode at every level; segments of masked, gathered and
- *  state-image operands; MXCSR behind a VCVTPS2PH whose store faults.
+ *  state-image operands; MXCSR behind a VCVTPS2PH whose store faults; the
+ *  intercept of XSETBV.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3841,6 +3842,9 @@ void helper_xsetbv(CPUX86State *env, uint32_t ecx, uint64_t mask)
     if (!(env->cr[4] & CR4_OSXSAVE_MASK)) {
         raise_exception_ra(env, EXCP06_ILLOP, GETPC());
     }
+
+    /* This intercept comes in front of #GP. */
+    cpu_svm_check_intercept_param(env, SVM_EXIT_XSETBV, 0, GETPC());
 
     /* Only XCR0 is defined at present; the FPU may not be disabled.  */
     if ((env->hflags & HF_CPL_MASK) != 0 || ecx != 0 ||
