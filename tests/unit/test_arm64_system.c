@@ -1,0 +1,234 @@
+/* Original tests of what the ARM64 engine does at the exception levels 1 to 3,
+ * after the Arm Architecture Reference Manual, NeverD contributors,
+ * 2026-12-27. Licensed under the same terms as the Unicorn unit tests. */
+#include "unicorn_test.h"
+
+#define COUNT(array) (sizeof(array) / sizeof(*(array)))
+
+enum {
+    Code = 0x10000,
+    Data = 0x20000,
+    Tables = 0x30000,
+    Size = 0x10000, /* of each */
+    Undefined = 1,  /* the exceptions as hooks see them */
+    PrefetchAbort = 3,
+    DataAbort = 4,
+    Hvc = 11,
+    Illegal = 1 << 20, /* PSTATE.IL */
+    EL0t = 0x3c0,
+    EL1h = 0x3c5,
+    EL2h = 0x3c9,
+    EL3h = 0x3cd,
+};
+
+/* The system registers as MRS and MSR name them */
+#define SYSREG(op0, op1, crn, crm, op2)                                        \
+    ((op0) << 14 | (op1) << 11 | (crn) << 7 | (crm) << 3 | (op2))
+
+enum {
+    SCTLR_EL1 = SYSREG(3, 0, 1, 0, 0),
+    CPACR_EL1 = SYSREG(3, 0, 1, 0, 2),
+    ZCR_EL1 = SYSREG(3, 0, 1, 2, 0),
+    TTBR0_EL1 = SYSREG(3, 0, 2, 0, 0),
+    TCR_EL1 = SYSREG(3, 0, 2, 0, 2),
+    MAIR_EL1 = SYSREG(3, 0, 10, 2, 0),
+    SPSR_EL1 = SYSREG(3, 0, 4, 0, 0),
+    ELR_EL1 = SYSREG(3, 0, 4, 0, 1),
+    PAR_EL1 = SYSREG(3, 0, 7, 4, 0),
+    HCR_EL2 = SYSREG(3, 4, 1, 1, 0),
+    CPTR_EL2 = SYSREG(3, 4, 1, 1, 2),
+    HSTR_EL2 = SYSREG(3, 4, 1, 1, 3),
+    SCTLR_EL2 = SYSREG(3, 4, 1, 0, 0),
+    ZCR_EL2 = SYSREG(3, 4, 1, 2, 0),
+    TTBR0_EL2 = SYSREG(3, 4, 2, 0, 0),
+    TTBR1_EL2 = SYSREG(3, 4, 2, 0, 1),
+    TCR_EL2 = SYSREG(3, 4, 2, 0, 2),
+    VTTBR_EL2 = SYSREG(3, 4, 2, 1, 0),
+    VTCR_EL2 = SYSREG(3, 4, 2, 1, 2),
+    MAIR_EL2 = SYSREG(3, 4, 10, 2, 0),
+    SPSR_EL3 = SYSREG(3, 6, 4, 0, 0),
+    ELR_EL3 = SYSREG(3, 6, 4, 0, 1),
+    SCR_EL3 = SYSREG(3, 6, 1, 1, 0),
+    CPTR_EL3 = SYSREG(3, 6, 1, 1, 2),
+    ZCR_EL3 = SYSREG(3, 6, 1, 2, 0),
+    PMCR_EL0 = SYSREG(3, 3, 9, 12, 0),
+    PMEVCNTR0_EL0 = SYSREG(3, 3, 14, 8, 0),
+};
+
+/* The bits of SCR_EL3 */
+enum { ScrNS = 1, ScrHCE = 1 << 8, ScrRW = 1 << 10, ScrPauth = 3 << 16 };
+
+static uc_arm64_cp_reg name_sys(uint32_t reg, uint64_t value)
+{
+    uc_arm64_cp_reg name = {.op0 = reg >> 14,
+                            .op1 = reg >> 11 & 7,
+                            .crn = reg >> 7 & 15,
+                            .crm = reg >> 3 & 15,
+                            .op2 = reg & 7,
+                            .val = value};
+
+    return name;
+}
+
+static void write_sys(uc_engine *uc, uint32_t reg, uint64_t value)
+{
+    uc_arm64_cp_reg name = name_sys(reg, value);
+
+    OK(uc_reg_write(uc, UC_ARM64_REG_CP_REG, &name));
+}
+
+static uint64_t read_sys(uc_engine *uc, uint32_t reg)
+{
+    uc_arm64_cp_reg name = name_sys(reg, 0);
+
+    OK(uc_reg_read(uc, UC_ARM64_REG_CP_REG, &name));
+    return name.val;
+}
+
+static void write_reg(uc_engine *uc, int reg, uint64_t value)
+{
+    OK(uc_reg_write(uc, reg, &value));
+}
+
+static uint64_t read_reg(uc_engine *uc, int reg)
+{
+    uint64_t value = 0;
+
+    OK(uc_reg_read(uc, reg, &value));
+    return value;
+}
+
+static void write_quad(uc_engine *uc, uint64_t address, uint64_t value)
+{
+    OK(uc_mem_write(uc, address, &value, sizeof(value)));
+}
+
+static uc_engine *open_model(int model)
+{
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    OK(uc_ctl_set_cpu_model(uc, model));
+    OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Size, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_map(uc, Tables, Size, UC_PROT_READ | UC_PROT_WRITE));
+    return uc;
+}
+
+/* What a run ends with: the first exception, and where */
+typedef struct {
+    unsigned calls;
+    uint32_t number;
+    uint64_t pc;
+} Taken;
+
+static void stop_at_interrupt(uc_engine *uc, uint32_t number, void *data)
+{
+    Taken *taken = data;
+
+    if (!taken->calls++) {
+        taken->number = number;
+        taken->pc = read_reg(uc, UC_ARM64_REG_PC);
+    }
+    OK(uc_emu_stop(uc));
+}
+
+/* Runs instructions from Code to their end. */
+static Taken run(uc_engine *uc, const uint32_t *code, size_t count)
+{
+    Taken taken = {0};
+    uc_hook hook;
+
+    OK(uc_mem_write(uc, Code, code, count * 4));
+    OK(uc_ctl_remove_cache(uc, Code, Code + count * 4));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1, 0));
+    OK(uc_emu_start(uc, Code, Code + count * 4, 0, 0));
+    OK(uc_hook_del(uc, hook));
+    return taken;
+}
+
+#define RUN(uc, ...)                                                           \
+    run(uc, (const uint32_t[]){__VA_ARGS__},                                   \
+        sizeof((const uint32_t[]){__VA_ARGS__}) / 4)
+
+/* Hyp mode has the registers of the second stage, also below an EL3 that uses
+ * AArch64. */
+static void test_arm64_hyp_registers(void)
+{
+    static const int models[] = {UC_CPU_ARM64_A57, UC_CPU_ARM64_A53,
+                                 UC_CPU_ARM64_A72, UC_CPU_ARM64_MAX};
+
+    for (size_t i = 0; i < COUNT(models); i++) {
+        uc_engine *uc = open_model(models[i]);
+        uint64_t midr;
+        uint32_t vpidr = 0;
+        Taken taken;
+
+        midr = read_sys(uc, SYSREG(3, 0, 0, 0, 0));
+        write_reg(uc, UC_ARM64_REG_PSTATE, EL3h);
+        write_sys(uc, SCR_EL3, ScrNS);
+        write_sys(uc, SPSR_EL3, 0x1da);
+        write_sys(uc, ELR_EL3, Code + 4);
+        /* eret; mrc p15, 4, r0, c2, c1, 2 (VTCR); mrc p15, 4, r2, c0, c0, 0
+         * (VPIDR); mrc p15, 4, r0, c0, c0, 5 (VMPIDR); mrrc p15, 6, r0, r1, c2
+         * (VTTBR); mrc p15, 4, r0, c6, c0, 4 (HPFAR); mov r5, #0x20000;
+         * str r2, [r5] */
+        taken = RUN(uc, 0xd69f03e0, 0xee920f51, 0xee902f10, 0xee900fb0,
+                    0xec510f62, 0xee960f90, 0xe3a05802, 0xe5852000);
+        OK(uc_mem_read(uc, Data, &vpidr, sizeof(vpidr)));
+        TEST_CHECK(!taken.calls && vpidr == midr);
+        TEST_MSG("model %d: %u exceptions, VPIDR %x", models[i], taken.calls,
+                 vpidr);
+        OK(uc_close(uc));
+    }
+}
+
+/* The number of event counters is not a program's to choose, nor the API's. */
+static void test_arm64_number_of_counters(void)
+{
+    uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+    const uint64_t reset = read_sys(uc, PMCR_EL0);
+    uint64_t control, counter;
+
+    write_sys(uc, PMCR_EL0, 1);
+    control = read_sys(uc, PMCR_EL0);
+    write_sys(uc, PMEVCNTR0_EL0, 0x1234);
+    counter = read_sys(uc, PMEVCNTR0_EL0);
+    TEST_CHECK((reset & 0xf800) && control == ((reset & 0xffffff80) | 1) &&
+               counter == 0x1234);
+    TEST_MSG("PMCR_EL0 %" PRIx64 ", then %" PRIx64 ", a counter %" PRIx64,
+             reset, control, counter);
+    OK(uc_close(uc));
+}
+
+/* The same fault, of an EL1 that uses AArch32, for AT of EL2 */
+static void test_arm64_domain_fault_from_el2(void)
+{
+    enum { DACR32_EL2 = SYSREG(3, 4, 3, 0, 0) };
+    uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+    const uint32_t section = 0x00100c02;
+    uint64_t par;
+    Taken taken;
+
+    OK(uc_mem_write(uc, Tables + 4, &section, sizeof(section)));
+    write_sys(uc, SCR_EL3, ScrNS | ScrRW | ScrHCE);
+    write_sys(uc, HCR_EL2, 0);
+    write_sys(uc, DACR32_EL2, 0);
+    write_sys(uc, TTBR0_EL1, Tables);
+    write_sys(uc, TCR_EL1, 0);
+    write_sys(uc, SCTLR_EL1, read_sys(uc, SCTLR_EL1) | 1);
+    write_reg(uc, UC_ARM64_REG_PSTATE, EL2h);
+    write_reg(uc, UC_ARM64_REG_X0, 0x100000);
+    /* at s1e1r, x0; mrs x2, par_el1 */
+    taken = RUN(uc, 0xd5087800, 0xd5387402);
+    par = read_reg(uc, UC_ARM64_REG_X2);
+    TEST_CHECK(!taken.calls && (par & 0x7f) == 0x7b);
+    TEST_MSG("%u exceptions, PAR %" PRIx64, taken.calls, par);
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {
+    {"test_arm64_hyp_registers", test_arm64_hyp_registers},
+    {"test_arm64_number_of_counters", test_arm64_number_of_counters},
+    {"test_arm64_domain_fault_from_el2", test_arm64_domain_fault_from_el2},
+    {NULL, NULL}};

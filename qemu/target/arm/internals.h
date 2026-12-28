@@ -1,6 +1,8 @@
 /*
  * QEMU ARM CPU -- internal functions and types
  * Modified by NeverD contributors, 2026-12-19: unsigned syndrome encoding.
+ * Modified by NeverD contributors, 2026-12-27: domain faults in the long
+ * format.
  *
  * Copyright (c) 2014 Linaro Ltd
  *
@@ -708,6 +710,11 @@ static inline uint32_t arm_fi_to_lfsc(ARMMMUFaultInfo *fi)
         break;
     case ARMFault_Permission:
         fsc = (fi->level & 3) | (0x3 << 2);
+        break;
+    case ARMFault_Domain:
+        /* The short descriptors have domains. An address translation
+         * instruction can report their faults in this format. */
+        fsc = 0x3c | (fi->level & 3);
         break;
     case ARMFault_Translation:
         fsc = (fi->level & 3) | (0x1 << 2);

@@ -10,7 +10,8 @@
    CPU's value.
    Modified by NeverD contributors, 2026-12-27: subregions inside a page; TLBI
    by address with tags; addresses while EL1 has no MMU; registers of wildcards
-   are made when they are looked up. */
+   are made when they are looked up; registers of Hyp mode; the modes and PMCR
+   that the API writes. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -85,32 +86,15 @@ uint64_t read_raw_cp_reg(CPUARMState *env, const ARMCPRegInfo *ri)
     }
 }
 
-/*
- * Some registers are not accessible if EL3.NS=0 and EL3 is using AArch32 but
- * they are accessible when EL3 is using AArch64 regardless of EL3.NS.
- *
- * access_el3_aa32ns: Used to check AArch32 register views.
- * access_el3_aa32ns_aa64any: Used to check both AArch32/64 register views.
- */
+/* Some registers are not accessible from an EL3 that uses AArch32 while
+ * SCR.NS is 0. Hyp mode has them, whatever EL3 uses. */
 static CPAccessResult access_el3_aa32ns(CPUARMState *env,
                                         const ARMCPRegInfo *ri,
                                         bool isread)
 {
-    bool secure = arm_is_secure_below_el3(env);
-
-    assert(!arm_el_is_aa64(env, 3));
-    if (secure) {
+    if (!is_a64(env) && arm_current_el(env) == 3 &&
+        arm_is_secure_below_el3(env)) {
         return CP_ACCESS_TRAP_UNCATEGORIZED;
-    }
-    return CP_ACCESS_OK;
-}
-
-static CPAccessResult access_el3_aa32ns_aa64any(CPUARMState *env,
-                                                const ARMCPRegInfo *ri,
-                                                bool isread)
-{
-    if (!arm_el_is_aa64(env, 3)) {
-        return access_el3_aa32ns(env, ri, isread);
     }
     return CP_ACCESS_OK;
 }
@@ -1299,6 +1283,15 @@ static void pmcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     env->cp15.c9_pmcr |= (value & PMCR_WRITEABLE_MASK);
 
     pmu_op_finish(env);
+}
+
+/* The API changes the bits that a program can change, without what a program
+ * does with them. The number of counters is one of the others. */
+static void pmcr_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
+                          uint64_t value)
+{
+    env->cp15.c9_pmcr = (env->cp15.c9_pmcr & ~(uint64_t)PMCR_WRITEABLE_MASK) |
+                        (value & PMCR_WRITEABLE_MASK);
 }
 
 static void pmswinc_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -4734,7 +4727,7 @@ static const ARMCPRegInfo el3_no_el2_cp_reginfo[] = {
       .access = PL2_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
     { .name = "VTCR_EL2", .state = ARM_CP_STATE_BOTH,
       .opc0 = 3, .opc1 = 4, .crn = 2, .crm = 1, .opc2 = 2,
-      .access = PL2_RW, .accessfn = access_el3_aa32ns_aa64any,
+      .access = PL2_RW, .accessfn = access_el3_aa32ns,
       .type = ARM_CP_CONST, .resetvalue = 0 },
     { .name = "VTTBR", .state = ARM_CP_STATE_AA32,
       .cp = 15, .opc1 = 6, .crm = 2,
@@ -4782,7 +4775,7 @@ static const ARMCPRegInfo el3_no_el2_cp_reginfo[] = {
       .type = ARM_CP_CONST, .resetvalue = 0 },
     { .name = "HPFAR_EL2", .state = ARM_CP_STATE_BOTH,
       .opc0 = 3, .opc1 = 4, .crn = 6, .crm = 0, .opc2 = 4,
-      .access = PL2_RW, .accessfn = access_el3_aa32ns_aa64any,
+      .access = PL2_RW, .accessfn = access_el3_aa32ns,
       .type = ARM_CP_CONST, .resetvalue = 0 },
     { .name = "HSTR_EL2", .state = ARM_CP_STATE_BOTH,
       .opc0 = 3, .opc1 = 4, .crn = 1, .crm = 1, .opc2 = 3,
@@ -6082,7 +6075,7 @@ static void define_pmu_regs(ARMCPU *cpu)
         .type = ARM_CP_IO | ARM_CP_ALIAS,
         .fieldoffset = offsetoflow32(CPUARMState, cp15.c9_pmcr),
         .accessfn = pmreg_access, .writefn = pmcr_write,
-        .raw_writefn = raw_write,
+        .raw_writefn = pmcr_rawwrite,
     };
     ARMCPRegInfo pmcr64 = {
         .name = "PMCR_EL0", .state = ARM_CP_STATE_AA64,
@@ -6092,7 +6085,7 @@ static void define_pmu_regs(ARMCPU *cpu)
         .fieldoffset = offsetof(CPUARMState, cp15.c9_pmcr),
         .resetvalue = (cpu->midr & 0xff000000) | (pmcrn << PMCRN_SHIFT) |
                       PMCRLC,
-        .writefn = pmcr_write, .raw_writefn = raw_write,
+        .writefn = pmcr_write, .raw_writefn = pmcr_rawwrite,
     };
     define_one_arm_cp_reg(cpu, &pmcr);
     define_one_arm_cp_reg(cpu, &pmcr64);
@@ -7030,12 +7023,12 @@ void register_cp_regs_for_features(ARMCPU *cpu)
             ARMCPRegInfo vpidr_regs[] = {
                 { .name = "VPIDR_EL2", .state = ARM_CP_STATE_BOTH,
                   .opc0 = 3, .opc1 = 4, .crn = 0, .crm = 0, .opc2 = 0,
-                  .access = PL2_RW, .accessfn = access_el3_aa32ns_aa64any,
+                  .access = PL2_RW, .accessfn = access_el3_aa32ns,
                   .type = ARM_CP_CONST, .resetvalue = cpu->midr,
                   .fieldoffset = offsetof(CPUARMState, cp15.vpidr_el2) },
                 { .name = "VMPIDR_EL2", .state = ARM_CP_STATE_BOTH,
                   .opc0 = 3, .opc1 = 4, .crn = 0, .crm = 0, .opc2 = 5,
-                  .access = PL2_RW, .accessfn = access_el3_aa32ns_aa64any,
+                  .access = PL2_RW, .accessfn = access_el3_aa32ns,
                   .type = ARM_CP_NO_RAW,
                   .writefn = arm_cp_write_ignore, .readfn = mpidr_read },
                 REGINFO_SENTINEL
@@ -7956,6 +7949,26 @@ void arm_cp_reset_ignore(CPUARMState *env, const ARMCPRegInfo *opaque)
     /* Helper coprocessor reset function for do-nothing-on-reset registers */
 }
 
+static bool has_aa32_mode(CPUARMState *env, int mode)
+{
+    switch (mode) {
+    case ARM_CPU_MODE_USR:
+    case ARM_CPU_MODE_FIQ:
+    case ARM_CPU_MODE_IRQ:
+    case ARM_CPU_MODE_SVC:
+    case ARM_CPU_MODE_ABT:
+    case ARM_CPU_MODE_UND:
+    case ARM_CPU_MODE_SYS:
+        return true;
+    case ARM_CPU_MODE_HYP:
+        return arm_feature(env, ARM_FEATURE_EL2);
+    case ARM_CPU_MODE_MON:
+        return arm_feature(env, ARM_FEATURE_EL3);
+    default:
+        return false;
+    }
+}
+
 static int bad_mode_switch(CPUARMState *env, int mode, CPSRWriteType write_type)
 {
     /* Return true if it is not valid for us to switch to
@@ -8098,19 +8111,23 @@ void cpsr_write(CPUARMState *env, uint32_t val, uint32_t mask,
 
     if (write_type != CPSRWriteRaw &&
         ((env->uncached_cpsr ^ val) & mask & CPSR_M)) {
-        if ((env->uncached_cpsr & CPSR_M) == ARM_CPU_MODE_USR) {
+        if (write_type == CPSRWriteByUnicorn) {
+            /* uc_reg_write() enters every mode that the CPU has, from any
+             * other. With one that it has not the mode stays, and the rest
+             * of CPSR changes. */
+            if (has_aa32_mode(env, val & CPSR_M)) {
+                switch_mode(env, val & CPSR_M);
+            } else {
+                mask &= ~CPSR_M;
+            }
+        } else if ((env->uncached_cpsr & CPSR_M) == ARM_CPU_MODE_USR) {
             /* Note that we can only get here in USR mode if this is a
              * gdb stub write; for this case we follow the architectural
              * behaviour for guest writes in USR mode of ignoring an attempt
              * to switch mode. (Those are caught by translate.c for writes
              * triggered by guest instructions.)
              */
-            // Unicorn: No, it can also be uc_reg_write, let user switch registers banks.
-            if (write_type == CPSRWriteByUnicorn) {
-                switch_mode(env, val & CPSR_M);
-            } else {
-                mask &= ~CPSR_M;
-            }
+            mask &= ~CPSR_M;
         } else if (bad_mode_switch(env, val & CPSR_M, write_type)) {
             /* Attempt to switch to an invalid mode: this is UNPREDICTABLE in
              * v7, and has defined behaviour in v8:
