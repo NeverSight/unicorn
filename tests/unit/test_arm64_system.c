@@ -1091,6 +1091,94 @@ static void test_arm64_illegal_state(void)
     }
 }
 
+/* The registers of the debug architecture that nothing is behind read as zero,
+ * and the claim tags are the program's. */
+static void test_arm64_debug_registers(void)
+{
+    enum { Keep = 0x1234 };
+    static const struct {
+        const char *name;
+        uint32_t mrs;
+        uint64_t scr, pstate;
+        uint64_t written, read;
+        bool undefined;
+    } registers[] = {
+        {"MDCCSR_EL0", 0xd5330100, ScrRW, EL1h, 0, 0},
+        {"MDCCSR_EL0", 0xd5330100, ScrRW, EL0t, 0, 0},
+        {"S2_0_C0_C1_0", 0xd5300100, ScrRW, EL1h, 0, 0, true},
+        {"MDCCINT_EL1", 0xd5300200, ScrRW, EL1h, 5, 0},
+        {"OSDLR_EL1", 0xd5301380, ScrRW, EL1h, 3, 1},
+        {"DBGVCR32_EL2", 0xd5340700, ScrRW | ScrNS, EL2h, 5, 0},
+        {"OSDTRRX_EL1", 0xd5300040, ScrRW, EL1h, 5, 0},
+        {"OSDTRTX_EL1", 0xd5300340, ScrRW, EL1h, 5, 0},
+        {"DBGDTRTX_EL0", 0xd5330500, ScrRW, EL0t, 5, 0},
+        {"DBGDTR_EL0", 0xd5330400, ScrRW, EL0t, 5, 0},
+        {"OSECCR_EL1", 0xd5300640, ScrRW, EL1h, 5, 0},
+        {"DBGCLAIMSET_EL1", 0xd53078c0, ScrRW, EL1h, 0x35, 0xff},
+        {"DBGCLAIMCLR_EL1", 0xd53079c0, ScrRW, EL1h, 0x35, 0},
+    };
+    uc_engine *uc;
+    Taken taken;
+
+    for (size_t i = 0; i < COUNT(registers); i++) {
+        const bool read_only = registers[i].mrs == 0xd5330100;
+        uint64_t x0;
+
+        uc = open_model(UC_CPU_ARM64_A57);
+        write_sys(uc, SCR_EL3, registers[i].scr);
+        write_reg(uc, UC_ARM64_REG_PSTATE, registers[i].pstate);
+        write_reg(uc, UC_ARM64_REG_X0, Keep);
+        write_reg(uc, UC_ARM64_REG_X1, registers[i].written);
+        /* msr NAME, x1, or nop; mrs x0, NAME */
+        taken =
+            RUN(uc, read_only ? 0xd503201f : (registers[i].mrs ^ 0x200000) + 1,
+                registers[i].mrs);
+        x0 = read_reg(uc, UC_ARM64_REG_X0);
+        TEST_CHECK_(taken.calls == registers[i].undefined &&
+                        x0 ==
+                            (registers[i].undefined ? Keep : registers[i].read),
+                    "%s", registers[i].name);
+        TEST_MSG("%u exceptions, %" PRIx64, taken.calls, x0);
+        OK(uc_close(uc));
+    }
+
+    /* tags set and cleared: msr dbgclaimset_el1, x1; msr dbgclaimclr_el1, x2;
+     * mrs x0, dbgclaimclr_el1 */
+    uc = open_model(UC_CPU_ARM64_A57);
+    write_reg(uc, UC_ARM64_REG_X1, 0x1ff);
+    write_reg(uc, UC_ARM64_REG_X2, 0x35);
+    taken = RUN(uc, 0xd51078c1, 0xd51079c2, 0xd53079c0);
+    TEST_CHECK(!taken.calls && read_reg(uc, UC_ARM64_REG_X0) == 0xca);
+    OK(uc_close(uc));
+
+    /* MDSCR_EL1.TDCC keeps EL0 from the channel. */
+    uc = open_model(UC_CPU_ARM64_A57);
+    write_sys(uc, SYSREG(2, 0, 0, 2, 2), 1 << 12);
+    write_reg(uc, UC_ARM64_REG_PSTATE, EL0t);
+    taken = RUN(uc, 0xd5330100);
+    TEST_CHECK(taken.calls == 1 && taken.number == Undefined);
+    OK(uc_close(uc));
+}
+
+/* Single steps are debug exceptions, which the double lock holds back. */
+static void test_arm64_double_lock(void)
+{
+    for (int locked = 0; locked < 2; locked++) {
+        uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+        Taken taken;
+
+        /* MDSCR_EL1.KDE and SS, with PSTATE.D and PSTATE.SS clear */
+        write_reg(uc, UC_ARM64_REG_PSTATE, 0x1c5);
+        write_reg(uc, UC_ARM64_REG_X1, locked);
+        write_reg(uc, UC_ARM64_REG_X2, 0x2001);
+        /* msr osdlr_el1, x1; msr mdscr_el1, x2; nop; nop */
+        taken = RUN(uc, 0xd5101381, 0xd5100242, 0xd503201f, 0xd503201f);
+        TEST_CHECK(taken.calls == !locked);
+        TEST_MSG("locked %d: %u exceptions", locked, taken.calls);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -1114,4 +1202,6 @@ TEST_LIST = {
     {"test_arm64_par_attributes", test_arm64_par_attributes},
     {"test_arm64_translate_for_host", test_arm64_translate_for_host},
     {"test_arm64_illegal_state", test_arm64_illegal_state},
+    {"test_arm64_debug_registers", test_arm64_debug_registers},
+    {"test_arm64_double_lock", test_arm64_double_lock},
     {NULL, NULL}};

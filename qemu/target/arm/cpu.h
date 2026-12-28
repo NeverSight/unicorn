@@ -26,7 +26,7 @@
    TARGET_PROTECTS_SUBPAGES; the state begins at a cache line; registers of
    wildcards are made when they are looked up; arm_is_el2_enabled; SCTLR.A in
    the flags of a block; the MMU index of an AArch32 EL3 with PAN; the illegal
-   execution state. */
+   execution state; the double lock and the claim tags. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -474,6 +474,8 @@ typedef struct CPUARMState {
         uint64_t dbgwcr[16]; /* watchpoint control registers */
         uint64_t mdscr_el1;
         uint64_t oslsr_el1; /* OS Lock Status */
+        uint64_t osdlr_el1; /* OS Double Lock */
+        uint64_t dbgclaim; /* claim tags, which only programs give a meaning */
         uint64_t mdcr_el2;
         uint64_t mdcr_el3;
         /* Stores the architectural value of the counter *the last time it was
@@ -3153,6 +3155,9 @@ static inline bool aa32_generate_debug_exceptions(CPUARMState *env)
  */
 static inline bool arm_generate_debug_exceptions(CPUARMState *env)
 {
+    if (env->cp15.osdlr_el1 & 1) {
+        return false;
+    }
     if (env->aarch64) {
         return aa64_generate_debug_exceptions(env);
     } else {

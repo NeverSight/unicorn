@@ -1185,6 +1185,73 @@ static void test_arm_illegal_state(void)
     }
 }
 
+/* A register that a core has or has not, and what it reads as */
+typedef struct {
+    const char *name;
+    int model;
+    uint32_t code; /* mrc of R0, or mcr of it */
+    uint32_t cpsr;
+    uint32_t read;
+    bool undefined;
+} Register;
+
+static void check_registers(const Register *registers, size_t count)
+{
+    enum { Keep = 0x1234 };
+
+    for (size_t i = 0; i < count; i++) {
+        uc_engine *uc = open_model(registers[i].model, UC_MODE_ARM);
+        uint32_t r0;
+        Taken taken;
+
+        write_reg(uc, UC_ARM_REG_CPSR, registers[i].cpsr);
+        write_reg(uc, UC_ARM_REG_R0, Keep);
+        taken = ARM(uc, registers[i].code);
+        r0 = read_reg(uc, UC_ARM_REG_R0);
+        TEST_CHECK_(taken.calls == registers[i].undefined &&
+                        (!taken.calls || taken.number == Undefined) &&
+                        r0 ==
+                            (registers[i].undefined ? Keep : registers[i].read),
+                    "%s, %zu", registers[i].name, i);
+        TEST_MSG("%u exceptions, %08x", taken.calls, r0);
+        OK(uc_close(uc));
+    }
+}
+
+/* The registers of the debug architecture that nothing is behind */
+static void test_arm_debug_registers(void)
+{
+    static const Register registers[] = {
+        {"DBGDCCINT", UC_CPU_ARM_CORTEX_A15, 0xee100e12, Svc, 0},
+        {"DBGVCR", UC_CPU_ARM_CORTEX_A15, 0xee100e17, Svc, 0},
+        {"DBGOSDLR", UC_CPU_ARM_CORTEX_A15, 0xee110e93, Svc, 0},
+        {"DBGDTRRXint", UC_CPU_ARM_CORTEX_A15, 0xee100e15, Usr, 0},
+        {"DBGCLAIMSET", UC_CPU_ARM_CORTEX_A15, 0xee170ed8, Svc, 0xff},
+        {"DBGCLAIMCLR", UC_CPU_ARM_CORTEX_A15, 0xee170ed9, Svc, 0},
+        {"DBGDSCRint", UC_CPU_ARM_CORTEX_A15, 0xee100e11, Svc, 0},
+    };
+
+    check_registers(registers, COUNT(registers));
+}
+
+/* DBGOSDLR of the models that have the double lock, and of one without */
+static void test_arm_double_lock(void)
+{
+    for (int has = 0; has < 2; has++) {
+        uc_engine *uc = open_model(
+            has ? UC_CPU_ARM_CORTEX_A7 : UC_CPU_ARM_CORTEX_A8, UC_MODE_ARM);
+        Taken taken;
+
+        write_reg(uc, UC_ARM_REG_R0, 0x1234);
+        write_reg(uc, UC_ARM_REG_R1, 3);
+        /* mcr p14, 0, r1, c1, c3, 4; mrc p14, 0, r0, c1, c3, 4 */
+        taken = ARM(uc, 0xee011e93, 0xee110e93);
+        TEST_CHECK(!taken.calls &&
+                   read_reg(uc, UC_ARM_REG_R0) == (uint32_t)has);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -1207,4 +1274,6 @@ TEST_LIST = {
     {"test_arm_long_descriptors", test_arm_long_descriptors},
     {"test_arm_intermediate_address", test_arm_intermediate_address},
     {"test_arm_illegal_state", test_arm_illegal_state},
+    {"test_arm_debug_registers", test_arm_debug_registers},
+    {"test_arm_double_lock", test_arm_double_lock},
     {NULL, NULL}};
