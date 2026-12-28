@@ -8,7 +8,8 @@
  * Modified by NeverD contributors, 2026-12-28: INVPCID refuses a type before
  * it reads the descriptor; no helpers for CMPXCHG8B and CMPXCHG16B but those
  * of parallel contexts; CMPccXADD asks for the right to write first; masked
- * stores go to plain memory directly.
+ * stores go to plain memory directly; segments of masked, gathered and
+ * state-image operands.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -40,6 +41,7 @@
 #include "uc_priv.h"
 #include "approx_14.h"
 #include "approx_28.h"
+#include "segmented-operand.h"
 
 void x86_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
                                  MMUAccessType access_type, int mmu_idx,
@@ -4799,32 +4801,65 @@ static void apx_evex_check_memory_range(CPUX86State *env, uint64_t address,
     }
 }
 
-void helper_apx_evex_memory_check(CPUX86State *env, target_ulong address,
-                                  uint32_t mask_reg,
-                                  uint32_t active_elements,
-                                  uint32_t access_desc, uint32_t desc)
+/* The elements in memory that an EVEX instruction needs under its mask, a bit
+ * for each. */
+static uint64_t apx_evex_needed_elements(CPUX86State *env, uint32_t mask_reg,
+                                         uint32_t *active_elements,
+                                         uint32_t access_desc)
 {
     uint64_t mask = mask_reg ? env->opmask_regs[mask_reg] : UINT64_MAX;
     const uint32_t modulo_elements =
         access_desc >> APX_MEMORY_MODULO_ELEMENTS_SHIFT;
-    const uint32_t access_bytes =
-        access_desc & APX_MEMORY_ACCESS_BYTES_MASK;
-    const uintptr_t ra = GETPC();
 
-    if (active_elements < 64) {
-        mask &= (UINT64_C(1) << active_elements) - 1;
+    if (*active_elements < 64) {
+        mask &= (UINT64_C(1) << *active_elements) - 1;
     }
     if (modulo_elements) {
         uint64_t needed = 0;
 
-        for (uint32_t element = 0; element < active_elements; ++element) {
+        for (uint32_t element = 0; element < *active_elements; ++element) {
             if ((mask >> element) & 1) {
                 needed |= UINT64_C(1) << (element % modulo_elements);
             }
         }
         mask = needed;
-        active_elements = modulo_elements;
+        *active_elements = modulo_elements;
     }
+    return mask;
+}
+
+/* The same through a segment with bounds, outside 64-bit code: the segment has
+ * to allow the elements that the mask selects. */
+void helper_evex_segment_check(CPUX86State *env, target_ulong address,
+                               uint32_t mask_reg, uint32_t active_elements,
+                               uint32_t access_desc, uint32_t desc)
+{
+    X86Operand operand = x86_operand(env, address);
+    const uint32_t size = access_desc & APX_MEMORY_ACCESS_BYTES_MASK;
+    uint64_t mask =
+        apx_evex_needed_elements(env, mask_reg, &active_elements, access_desc);
+
+    operand.mask = 0xffffffff;
+    if (mask && (desc & APX_MEMORY_TUPLE)) {
+        mask = active_elements = 1;
+    }
+    for (uint32_t element = 0; element < active_elements; ++element) {
+        if (((mask >> element) & 1) &&
+            !x86_operand_allowed(env, &operand, element * size, size, false)) {
+            x86_operand_fault(env, &operand, GETPC());
+        }
+    }
+}
+
+void helper_apx_evex_memory_check(CPUX86State *env, target_ulong address,
+                                  uint32_t mask_reg, uint32_t active_elements,
+                                  uint32_t access_desc, uint32_t desc)
+{
+    const uint64_t mask =
+        apx_evex_needed_elements(env, mask_reg, &active_elements, access_desc);
+    const uint32_t access_bytes = access_desc & APX_MEMORY_ACCESS_BYTES_MASK;
+    const uintptr_t ra = GETPC();
+
     if (!mask) {
         return;
     }
@@ -4858,15 +4893,16 @@ void helper_apx_invpcid(CPUX86State *env, target_ulong address,
     uint64_t descriptor_low;
     uint64_t descriptor_address;
 
+    /* A type that there is not is refused before the descriptor is looked
+     * at, whatever its segment says. */
+    if (type > 3) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, ra);
+    }
+
     if (address > UINT64_MAX - 15 || !x86_canonical_address(env, address) ||
         !x86_canonical_address(env, address + 15)) {
         raise_exception_err_ra(
             env, (desc & APX_MEMORY_SS) ? EXCP0C_STACK : EXCP0D_GPF, 0, ra);
-    }
-
-    /* A type that there is not is refused before the descriptor is read. */
-    if (type > 3) {
-        raise_exception_err_ra(env, EXCP0D_GPF, 0, ra);
     }
 
     /* Both descriptor qwords are architecturally read before their contents
@@ -5000,14 +5036,6 @@ void helper_apx_movdir64b(CPUX86State *env, target_ulong source_address,
     x86_movdir64b(env, source_address, destination, fault_eip, GETPC());
 }
 
-/*
- * The stores of VMASKMOVPS, VMASKMOVPD, VPMASKMOVD and VPMASKMOVQ. DESC
- * holds the source register in bits 0-3, the mask register in bits 4-7,
- * the element size in bytes in bits 8-11 and the element count in bits
- * 12-15. Every element whose mask element has its sign bit set is checked
- * before any is written, so that a fault leaves memory as it was, as on
- * the processor.
- */
 /* CLFLUSH, CLFLUSHOPT and CLWB are subject to the permission checks and
  * faults of a byte load, as the SDM says and the processor does, but they
  * read nothing, so the memory hooks see no access. */
@@ -5020,6 +5048,37 @@ void helper_cache_line_check(CPUX86State *env, target_ulong address)
     }
 }
 
+/* VMASKMOV and VPMASKMOV through a segment with bounds. The segment has to
+ * allow the elements that the mask selects and no others; when it refuses one,
+ * nothing is loaded or stored. The elements are one operand, whose offsets do
+ * not wrap. DESC is that of the store, with bit 16 set for one. */
+void helper_vmaskmov_check(CPUX86State *env, target_ulong address,
+                           uint32_t desc)
+{
+    X86Operand operand = x86_operand(env, address);
+    const ZMMReg *mask = &env->xmm_regs[(desc >> 4) & 0xf];
+    const unsigned int size = (desc >> 8) & 0xf;
+    const unsigned int count = (desc >> 12) & 0xf;
+    const bool write = desc >> 16 & 1;
+
+    operand.mask = 0xffffffff;
+    for (unsigned int i = 0; i < count; i++) {
+        if ((size == 8 ? (int64_t)mask->ZMM_Q(i) < 0
+                       : (int32_t)mask->ZMM_L(i) < 0) &&
+            !x86_operand_allowed(env, &operand, i * size, size, write)) {
+            x86_operand_fault(env, &operand, GETPC());
+        }
+    }
+}
+
+/*
+ * The stores of VMASKMOVPS, VMASKMOVPD, VPMASKMOVD and VPMASKMOVQ. DESC
+ * holds the source register in bits 0-3, the mask register in bits 4-7,
+ * the element size in bytes in bits 8-11 and the element count in bits
+ * 12-15. Every element whose mask element has its sign bit set is checked
+ * before any is written, so that a fault leaves memory as it was, as on
+ * the processor.
+ */
 void helper_vmaskmov_store(CPUX86State *env, target_ulong address,
                            uint32_t desc, target_ulong fault_eip)
 {

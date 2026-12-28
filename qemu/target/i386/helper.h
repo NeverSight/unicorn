@@ -8,7 +8,7 @@
  * Modified by NeverD contributors, 2026-12-28: the checks of a branch against
  * the limit of CS; helper_umip; no helpers for CMPXCHG8B and CMPXCHG16B but
  * those of parallel contexts; PAUSE needs no helper; a check of the base that
- * LGDT and LIDT load. */
+ * LGDT and LIDT load; segments of masked operands. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
@@ -88,11 +88,13 @@ DEF_HELPER_FLAGS_3(apx_push2_pop2, TCG_CALL_MEMORY, void, env, i32, tl)
 DEF_HELPER_2(apx_push_pop_check, void, env, i32)
 DEF_HELPER_3(apx_memory_check, void, env, tl, i32)
 DEF_HELPER_6(apx_evex_memory_check, void, env, tl, i32, i32, i32, i32)
+DEF_HELPER_6(evex_segment_check, void, env, tl, i32, i32, i32, i32)
 DEF_HELPER_FLAGS_4(apx_invpcid, TCG_CALL_MEMORY, void, env, tl, i64, i32)
 DEF_HELPER_FLAGS_4(apx_enqueue, TCG_CALL_MEMORY, void, env, tl, tl, i32)
 DEF_HELPER_FLAGS_4(apx_movdir64b, TCG_CALL_MEMORY, void, env, tl, i32, tl)
 DEF_HELPER_FLAGS_4(movdir64b, TCG_CALL_MEMORY, void, env, tl, tl, tl)
 DEF_HELPER_FLAGS_4(vmaskmov_store, TCG_CALL_MEMORY, void, env, tl, i32, tl)
+DEF_HELPER_3(vmaskmov_check, void, env, tl, i32)
 DEF_HELPER_2(cache_line_check, void, env, tl)
 DEF_HELPER_5(vex_vnni, void, env, ptr, ptr, ptr, i32)
 DEF_HELPER_FLAGS_3(apx_cmpccxadd, TCG_CALL_MEMORY, void, env, tl, i32)

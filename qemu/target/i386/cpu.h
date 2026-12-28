@@ -20,7 +20,8 @@
  * code segment: cs_key and what is worked out from it; x86_seg_bounds_of;
  * names of flags of CR0 and CR4, and which addresses a register takes; the
  * masks of physical addresses that nobody uses are gone; what DR6 and DR7 hold
- * after a write; the end of an instruction that leaves its block.
+ * after a write; the end of an instruction that leaves its block; segments of
+ * masked, gathered and state-image operands.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2477,12 +2478,13 @@ typedef struct CPUX86State {
 
     /* Fields after this point are preserved across CPU reset. */
 
-    /* The operand of FNSTENV, FNSAVE, FLDENV or FRSTOR, left by translated
-     * code for the helper: its offset, and in x87_image_seg bit 0 when the
-     * operand goes through a segment with bounds, the segment register
-     * from bit 8, and bit 16 for 16-bit addresses. The helper takes it. */
-    target_ulong x87_image_ea;
-    uint32_t x87_image_seg;
+    /* An operand that translated code leaves to a helper to address and check
+     * part by part, see segmented-operand.h: its offset, and in operand_seg
+     * bit 0 when its segment has bounds or its offset wraps, the segment
+     * register from bit 8, and bit 16 for 16-bit addresses. The helper takes
+     * it. */
+    target_ulong operand_ea;
+    uint32_t operand_seg;
 
     /* processor features (e.g. for CPUID insn) */
     /* Minimum cpuid leaf 7 value */

@@ -1353,6 +1353,7 @@ if(UNICORN_HAS_X86)
         test_x86_control
         test_x86_page_tables
         test_x86_encodings
+        test_x86_segment_operands
     )
 endif()
 if(UNICORN_HAS_ARM)
