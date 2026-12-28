@@ -1272,6 +1272,18 @@ static DisasJumpType help_goto_direct(DisasContext *s, uint64_t dest)
     }
 }
 
+/* What a relative operand or branch is about */
+static uint64_t relative_address(const DisasContext *s, int64_t halfwords)
+{
+    const uint64_t address = s->base.pc_next + halfwords * 2;
+
+    if (s->base.tb->flags & FLAG_MASK_64) {
+        return address;
+    }
+    return address &
+           (s->base.tb->flags & FLAG_MASK_32 ? 0x7fffffff : 0x00ffffff);
+}
+
 /* What a relative operand or branch of the target of an EXECUTE is about. It
  * is counted from the address of the target, which the block, one for all
  * addresses that have the same instruction, does not know. */
@@ -1290,7 +1302,7 @@ static DisasJumpType help_branch(DisasContext *s, DisasCompare *c,
                                  bool is_imm, int imm, TCGv_i64 cdest)
 {
     DisasJumpType ret;
-    uint64_t dest = s->base.pc_next + (int64_t)imm * 2;
+    uint64_t dest = relative_address(s, imm);
     TCGLabel *lab;
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
@@ -1645,7 +1657,7 @@ static DisasJumpType op_basi(DisasContext *s, DisasOps *o)
         per_branch(s, false);
         return DISAS_PC_UPDATED;
     }
-    return help_goto_direct(s, s->base.pc_next + (int64_t)get_field(s, i2) * 2);
+    return help_goto_direct(s, relative_address(s, get_field(s, i2)));
 }
 
 static DisasJumpType op_bc(DisasContext *s, DisasOps *o)
@@ -5856,6 +5868,20 @@ static void wout_r1(DisasContext *s, DisasOps *o)
 }
 #define SPEC_wout_r1 0
 
+/* An address of 24 or 31 bits has zeros in front of it up to bit 32, and
+ * bits 0 to 31 of the register stay. */
+static void wout_r1_a(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (s->base.tb->flags & FLAG_MASK_64) {
+        store_reg(tcg_ctx, get_field(s, r1), o->out);
+    } else {
+        store_reg32_i64(tcg_ctx, get_field(s, r1), o->out);
+    }
+}
+#define SPEC_wout_r1_a 0
+
 static void wout_r1_8(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -6333,6 +6359,8 @@ static void in2_r2_nz(DisasContext *s, DisasOps *o)
     int r2 = get_field(s, r2);
     if (r2 != 0) {
         o->in2 = load_reg(tcg_ctx, r2);
+        /* All users branch there. */
+        gen_addi_and_wrap_i64(s, o->in2, o->in2, 0);
     }
 }
 #define SPEC_in2_r2_nz 0
@@ -6470,7 +6498,7 @@ static void in2_ri2(DisasContext *s, DisasOps *o)
         o->in2 = relative_to_ex_target(s, get_field(s, i2));
         return;
     }
-    o->in2 = tcg_const_i64(tcg_ctx, s->base.pc_next + (int64_t)get_field(s, i2) * 2);
+    o->in2 = tcg_const_i64(tcg_ctx, relative_address(s, get_field(s, i2)));
 }
 #define SPEC_in2_ri2 0
 

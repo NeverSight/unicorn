@@ -296,8 +296,87 @@ static void test_s390x_execute_relative(void)
     RUN(Programs);
 }
 
+/* Addresses of 24 and 31 bits: branches ignore what is in front of them, and
+ * the instructions that put one into a register leave bits 0 to 31 of it. */
+static void test_s390x_addressing_modes(void)
+{
+    static const struct program Programs[] = {
+        /* LA %r1,8(%r2); LAY %r3,-8(%r2) */
+        {.name = "LA and LAY, 31 bits",
+         .length = 10,
+         .code = {0x41, 0x10, 0x20, 0x08, 0xe3, 0x30, 0x2f, 0xf8, 0xff, 0x71},
+         .before = {0, UINT64_MAX, UINT64_C(0x8888888880003000),
+                    UINT64_C(0x9999999999999999)},
+         .after = {0, UINT64_C(0xffffffff00003008),
+                   UINT64_C(0x8888888880003000), UINT64_C(0x9999999900002ff8)},
+         .mask = AMODE31},
+        {.name = "LA and LAY, 24 bits",
+         .length = 10,
+         .code = {0x41, 0x10, 0x20, 0x08, 0xe3, 0x30, 0x2f, 0xf8, 0xff, 0x71},
+         .before = {0, UINT64_MAX, UINT64_C(0x8888888881003000),
+                    UINT64_C(0x9999999999999999)},
+         .after = {0, UINT64_C(0xffffffff00003008),
+                   UINT64_C(0x8888888881003000), UINT64_C(0x9999999900002ff8)},
+         .mask = CC(3),
+         .cc = 3},
+        {.name = "LA and LAY, 64 bits",
+         .length = 10,
+         .code = {0x41, 0x10, 0x20, 0x08, 0xe3, 0x30, 0x2f, 0xf8, 0xff, 0x71},
+         .before = {0, UINT64_MAX, UINT64_C(0x0888888880003000),
+                    UINT64_C(0x9999999999999999)},
+         .after = {0, UINT64_C(0x0888888880003008),
+                   UINT64_C(0x0888888880003000), UINT64_C(0x0888888880002ff8)}},
+        /* LAE %r1,8(%r2); LAEY %r3,-8(%r2) */
+        {.name = "LAE and LAEY, 31 bits",
+         .length = 10,
+         .code = {0x51, 0x10, 0x20, 0x08, 0xe3, 0x30, 0x2f, 0xf8, 0xff, 0x75},
+         .before = {0, UINT64_MAX, 0x3000, UINT64_C(0x9999999999999999)},
+         .after = {0, UINT64_C(0xffffffff00003008), 0x3000,
+                   UINT64_C(0x9999999900002ff8)},
+         .mask = AMODE31},
+        {.name = "LARL, 31 bits",
+         .length = 6,
+         .code = {0xc0, 0x10, 0x00, 0x00, 0x00, 0x80},
+         .before = {0, UINT64_MAX},
+         .after = {0, UINT64_C(0xffffffff00002100)},
+         .mask = AMODE31},
+        {.name = "BR, 31 bits",
+         .length = 2,
+         .code = {0x07, 0xf2},
+         .before = {0, 0, UINT64_C(0x8888888880000000) | Next},
+         .after = {0, 0, UINT64_C(0x8888888880000000) | Next},
+         .mask = AMODE31,
+         .end = Next},
+        {.name = "BASR, 24 bits",
+         .length = 2,
+         .code = {0x0d, 0x12},
+         .before = {0, UINT64_MAX, UINT64_C(0x8888888801000000) | Next},
+         .after = {0, UINT64_C(0xffffffff00002002),
+                   UINT64_C(0x8888888801000000) | Next},
+         .mask = CC(3),
+         .cc = 3,
+         .end = Next},
+        /* BRC and BRAS 0x2100 bytes back */
+        {.name = "BRC over zero, 31 bits",
+         .length = 4,
+         .code = {0xa7, 0xf4, 0xef, 0x80},
+         .mask = AMODE31,
+         .end = 0x7fffff00},
+        {.name = "BRAS over zero, 24 bits",
+         .length = 4,
+         .code = {0xa7, 0x15, 0xef, 0x80},
+         .after = {0, 0x2004},
+         .mask = CC(3),
+         .cc = 3,
+         .end = 0xffff00},
+    };
+
+    RUN(Programs);
+}
+
 TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
              {"test_s390x_extract_psw", test_s390x_extract_psw},
              {"test_s390x_execute_operands", test_s390x_execute_operands},
              {"test_s390x_execute_relative", test_s390x_execute_relative},
+             {"test_s390x_addressing_modes", test_s390x_addressing_modes},
              {NULL, NULL}};
