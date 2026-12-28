@@ -12,7 +12,7 @@
    by address with tags; addresses while EL1 has no MMU; registers of wildcards
    are made when they are looked up; registers of Hyp mode; the modes and PMCR
    that the API writes; the secure state has no EL2; SCTLR.A; PAN, WXN, UWXN
-   and SIF in AArch32 state. */
+   and SIF in AArch32 state; the walk of the long descriptors. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -37,11 +37,11 @@
 
 #define ARM_CPU_FREQ 1000000000 /* FIXME: 1 GHz, should be configurable */
 
-static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
+static bool get_phys_addr_lpae(CPUARMState *env, uint64_t address,
                                MMUAccessType access_type, ARMMMUIdx mmu_idx,
                                hwaddr *phys_ptr, MemTxAttrs *txattrs, int *prot,
-                               target_ulong *page_size_ptr,
-                               ARMMMUFaultInfo *fi, ARMCacheAttrs *cacheattrs);
+                               target_ulong *page_size_ptr, ARMMMUFaultInfo *fi,
+                               ARMCacheAttrs *cacheattrs);
 
 static void switch_mode(CPUARMState *env, int mode);
 static uint32_t regime_el(CPUARMState *env, ARMMMUIdx mmu_idx);
@@ -10080,16 +10080,22 @@ static ARMVAParameters aa32_va_parameters(CPUARMState *env, uint32_t va,
     };
 }
 
-static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
+/* Whether a table of a level can have a block instead of the next table: with
+ * pages of 4 KB at the levels 1 and 2, with others at level 2. */
+static bool block_desc_valid(int stride, int level)
+{
+    return level == 2 || (level == 1 && stride == 9);
+}
+
+static bool get_phys_addr_lpae(CPUARMState *env, uint64_t address,
                                MMUAccessType access_type, ARMMMUIdx mmu_idx,
                                hwaddr *phys_ptr, MemTxAttrs *txattrs, int *prot,
-                               target_ulong *page_size_ptr,
-                               ARMMMUFaultInfo *fi, ARMCacheAttrs *cacheattrs)
+                               target_ulong *page_size_ptr, ARMMMUFaultInfo *fi,
+                               ARMCacheAttrs *cacheattrs)
 {
     ARMCPU *cpu = env_archcpu(env);
     CPUState *cs = CPU(cpu);
     /* Read an LPAE long-descriptor translation table. */
-    ARMFaultType fault_type = ARMFault_Translation;
     uint32_t level;
     ARMVAParameters param;
     uint64_t ttbr;
@@ -10105,6 +10111,9 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
     uint64_t descaddrmask;
     bool aarch64 = arm_el_is_aa64(env, el);
     bool guarded = false;
+    /* The bits of an address that the CPU has. TCR.IPS may ask for fewer, which
+     * is not looked at. */
+    const int outputsize = aarch64 ? arm_pamax(cpu) : 40;
 
     /* TODO: This code does not support shareability levels. */
     if (aarch64) {
@@ -10130,16 +10139,15 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
      * validation to do here.
      */
     if (inputsize < addrsize) {
-        target_ulong top_bits = sextract64(address, inputsize,
-                                           addrsize - inputsize);
+        uint64_t top_bits =
+            sextract64(address, inputsize, addrsize - inputsize);
 #ifdef _MSC_VER
         if (param.select != (0 - top_bits)) {
 #else
         if (-top_bits != param.select) {
 #endif
             /* The gap between the two regions is a Translation fault */
-            fault_type = ARMFault_Translation;
-            goto do_fault;
+            goto do_translation_fault;
         }
     }
 
@@ -10168,7 +10176,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
         /* Translation table walk disabled => Translation fault on TLB miss
          * Note: This is always 0 on 64-bit EL2 and EL3.
          */
-        goto do_fault;
+        goto do_translation_fault;
     }
 
     if (mmu_idx != ARMMMUIdx_Stage2) {
@@ -10204,8 +10212,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
         ok = check_s2_mmu_setup(cpu, aarch64, startlevel,
                                 inputsize, stride);
         if (!ok) {
-            fault_type = ARMFault_Translation;
-            goto do_fault;
+            goto do_translation_fault;
         }
         level = startlevel;
     }
@@ -10221,13 +10228,18 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
      */
     descaddr &= ~indexmask;
 
-    /* The address field in the descriptor goes up to bit 39 for ARMv7
-     * but up to bit 47 for ARMv8, but we use the descaddrmask
-     * up to bit 39 for AArch32, because we don't need other bits in that case
-     * to construct next descriptor address (anyway they should be all zeroes).
+    /* The address field in the descriptor goes up to bit 39 for ARMv7 but up
+     * to bit 47 for ARMv8, where AArch32 has no use for the bits from 40 on:
+     * they are out of range like those that the CPU has not.
      */
-    descaddrmask = ((1ull << (aarch64 ? 48 : 40)) - 1) &
-                   ~indexmask_grainsize;
+    descaddrmask =
+        ((1ull << (arm_feature(env, ARM_FEATURE_V8) ? 48 : 40)) - 1) &
+        ~indexmask_grainsize;
+    if (arm_feature(env, ARM_FEATURE_V8) && descaddr >> outputsize) {
+        level = 0;
+        fi->type = ARMFault_AddressSize;
+        goto do_fault;
+    }
 
     /* Secure accesses start with the page table in secure memory and
      * can be downgraded to non-secure at any step. Non-secure accesses
@@ -10248,11 +10260,15 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
         }
 
         if (!(descriptor & 1) ||
-            (!(descriptor & 2) && (level == 3))) {
-            /* Invalid, or the Reserved level 3 encoding */
-            goto do_fault;
+            (!(descriptor & 2) && !block_desc_valid(stride, level))) {
+            /* Invalid, or a block where there is none */
+            goto do_translation_fault;
         }
         descaddr = descriptor & descaddrmask;
+        if (descaddr >> outputsize) {
+            fi->type = ARMFault_AddressSize;
+            goto do_fault;
+        }
 
         if ((descriptor & 2) && (level < 3)) {
             /* Table entry. The top five bits are attributes which may
@@ -10270,6 +10286,8 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
          * of bits we pull in from the vaddr varies.
          */
         page_size = (1ULL << ((stride * (4 - level)) + 3));
+        /* A block's descriptor has other fields below the block's address. */
+        descaddr &= ~(hwaddr)(page_size - 1);
         descaddr |= (address & (page_size - 1));
         /* Extract attributes from the descriptor */
         attrs = extract64(descriptor, 2, 10)
@@ -10297,9 +10315,9 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
     /* Here descaddr is the final physical address, and attributes
      * are all in attrs.
      */
-    fault_type = ARMFault_AccessFlag;
     if ((attrs & (1 << 8)) == 0) {
         /* Access flag */
+        fi->type = ARMFault_AccessFlag;
         goto do_fault;
     }
 
@@ -10317,8 +10335,8 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
             simple_ap_to_rw_prot_is_user(ap, false), ns, xn, pxn);
     }
 
-    fault_type = ARMFault_Permission;
     if (!(*prot & (1 << access_type))) {
+        fi->type = ARMFault_Permission;
         goto do_fault;
     }
 
@@ -10352,11 +10370,14 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
     *page_size_ptr = page_size;
     return false;
 
+do_translation_fault:
+    fi->type = ARMFault_Translation;
 do_fault:
-    fi->type = fault_type;
-    fi->level = level;
-    /* Tag the error as S2 for failed S1 PTW at S2 or ordinary S2.  */
-    fi->stage2 = fi->s1ptw || (mmu_idx == ARMMMUIdx_Stage2);
+    /* A fault of stage 2 on a table of stage 1 is described already. */
+    if (!fi->s1ptw) {
+        fi->level = level;
+        fi->stage2 = mmu_idx == ARMMMUIdx_Stage2;
+    }
     return true;
 }
 

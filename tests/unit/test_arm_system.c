@@ -1046,6 +1046,90 @@ static void test_arm_short_descriptor_execution(void)
     }
 }
 
+/* The descriptors of 64 bits: a block's other bits, the address bits that Armv8
+ * has not, and a table that is not there */
+static void test_arm_long_descriptors(void)
+{
+    for (int i = 0; i < 2; i++) {
+        const bool v8 = i;
+        uc_engine *uc = open_svc(v8 ? UC_CPU_ARM_MAX : UC_CPU_ARM_CORTEX_A15);
+        uint32_t syndrome;
+        Taken taken;
+
+        write_word(uc, Data, 0x1234);
+        translate_on(uc, true, 0x701, guest_read_cp(uc, SCTLR) | 1);
+        for (int bit = 11; bit < 48; bit++) {
+            const bool fault = bit >= 40 && v8;
+
+            if (bit >= 30 && bit < 40) {
+                continue;
+            }
+            write_word(uc, Tables + 8,
+                       0x701 | (bit < 30 && bit > 11 ? 1u << bit : 0));
+            write_word(uc, Tables + 12, bit < 40 ? 0 : 1u << (bit - 32));
+            write_reg(uc, UC_ARM_REG_R0, 0);
+            write_reg(uc, UC_ARM_REG_R4, 0);
+            write_reg(uc, UC_ARM_REG_R1, Alias + Data);
+            /* mcr p15, 0, r0, c8, c7, 0; ldr r4, [r1] */
+            taken = ARM(uc, 0xee080f17, 0xe5914000);
+            syndrome = read_reg(uc, UC_ARM_REG_ESR) & 0x3f;
+            TEST_CHECK(taken.calls == fault &&
+                       (fault ? taken.number == DataAbort && syndrome == 1
+                              : read_reg(uc, UC_ARM_REG_R4) == 0x1234));
+            TEST_MSG("Armv%d, bit %d: %u exceptions, the first %u, DFSC %x",
+                     7 + v8, bit, taken.calls, taken.number, syndrome);
+        }
+        write_word(uc, Tables + 8, 0x80000003);
+        write_word(uc, Tables + 12, 0);
+        write_reg(uc, UC_ARM_REG_R0, 0);
+        taken = ARM(uc, 0xee080f17, 0xe5914000);
+        syndrome = read_reg(uc, UC_ARM_REG_ESR) & 0x3f;
+        TEST_CHECK(taken.calls == 1 && taken.number == DataAbort &&
+                   syndrome == 0x16);
+        TEST_MSG("Armv%d, no table: %u exceptions, the first %u, DFSC %x",
+                 7 + v8, taken.calls, taken.number, syndrome);
+        OK(uc_close(uc));
+    }
+}
+
+/* What stage 1 gives to stage 2 has 40 bits. */
+static void test_arm_intermediate_address(void)
+{
+    static const int models[] = {UC_CPU_ARM_CORTEX_A7, UC_CPU_ARM_CORTEX_A15,
+                                 UC_CPU_ARM_MAX};
+
+    for (size_t i = 0; i < COUNT(models); i++) {
+        const uint32_t stage2 = Tables + 0x2000; /* for 40 bits */
+        uc_engine *uc = open_svc(models[i]);
+        uint32_t value;
+        Taken taken;
+
+        /* The GB from 4 GB on is the first memory again. */
+        write_word(uc, stage2, 0x7fd);
+        write_word(uc, stage2 + 4 * 8, 0x7fd);
+        write_word(uc, Data, 0x1234);
+        translate_on(uc, true, 0x701, guest_read_cp(uc, SCTLR));
+        write_word(uc, Tables + 12, 1); /* bits 32 to 63 of the entry */
+        write_reg(uc, UC_ARM_REG_CPSR, Hyp);
+        guest_write_cp(uc, VTCR, 0x80000058);
+        write_reg(uc, UC_ARM_REG_R0, stage2);
+        write_reg(uc, UC_ARM_REG_R1, 0);
+        taken = ARM(uc, 0xec410f62); /* mcrr p15, 6, r0, r1, c2 */
+        TEST_CHECK(!taken.calls);
+        guest_write_cp(uc, HCR, 1);
+        write_reg(uc, UC_ARM_REG_CPSR, Svc);
+        guest_write_cp(uc, SCTLR, guest_read_cp(uc, SCTLR) | 1);
+        write_reg(uc, UC_ARM_REG_R0, Alias + Data);
+        write_reg(uc, UC_ARM_REG_R4, 0);
+        taken = ARM(uc, 0xe5904000); /* ldr r4, [r0] */
+        value = read_reg(uc, UC_ARM_REG_R4);
+        TEST_CHECK(!taken.calls && value == 0x1234);
+        TEST_MSG("model %d: %u exceptions, the first %u, read %x", models[i],
+                 taken.calls, taken.number, value);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -1065,4 +1149,6 @@ TEST_LIST = {
     {"test_arm_translate_with_pan", test_arm_translate_with_pan},
     {"test_arm_short_descriptor_format", test_arm_short_descriptor_format},
     {"test_arm_short_descriptor_execution", test_arm_short_descriptor_execution},
+    {"test_arm_long_descriptors", test_arm_long_descriptors},
+    {"test_arm_intermediate_address", test_arm_intermediate_address},
     {NULL, NULL}};

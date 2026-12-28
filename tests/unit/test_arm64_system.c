@@ -713,6 +713,180 @@ static void test_arm64_big_endian_vectors(void)
     }
 }
 
+/* A walk through tables for 48 bits of address, whose first entries lead to
+ * the next table and at last to a page or a block */
+typedef struct {
+    uint8_t tg0, page, first; /* TCR.TG0, log2 of the size, the first level */
+} Granule;
+
+static const Granule granules[] = {{0, 12, 0}, {2, 14, 0}, {1, 16, 1}};
+
+enum { Walk = 0x100000, Descriptor = 0x701 /* a block that EL1 writes */ };
+
+/* The address bits that an entry of a level leaves to what follows */
+static int level_shift(const Granule *g, int level)
+{
+    return g->page + (3 - level) * (g->page - 3);
+}
+
+static uint64_t table_at(int level)
+{
+    return Walk + (uint64_t)level * 0x10000;
+}
+
+/* The engine is at EL3, whose own addresses are not translated. */
+static void start_walk(uc_engine *uc, const Granule *g)
+{
+    OK(uc_mem_map(uc, Walk, 0x80000, UC_PROT_READ | UC_PROT_WRITE));
+    write_reg(uc, UC_ARM64_REG_PSTATE, EL3h);
+    write_sys(uc, MAIR_EL1, 0xbb40440c0400ff);
+    write_sys(uc, TCR_EL1, 16 | (uint64_t)g->tg0 << 14);
+    write_sys(uc, TTBR0_EL1, table_at(g->first));
+    write_sys(uc, SCTLR_EL1, read_sys(uc, SCTLR_EL1) | 1);
+    for (int level = g->first; level < 3; level++) {
+        write_quad(uc, table_at(level), table_at(level + 1) | 3);
+    }
+}
+
+static uc_engine *open_walk(int model, const Granule *g)
+{
+    uc_engine *uc = open_model(model);
+
+    start_walk(uc, g);
+    return uc;
+}
+
+/* AT and the PAR that it leaves; at s1e1r, x0; mrs x2, par_el1 */
+static uint64_t translate(uc_engine *uc, uint32_t at, uint64_t address)
+{
+    Taken taken;
+
+    write_reg(uc, UC_ARM64_REG_X0, address);
+    taken = RUN(uc, at, 0xd5387402);
+    TEST_CHECK(!taken.calls);
+    TEST_MSG("%x of %" PRIx64 ": exception %u at %" PRIx64, at, address,
+             taken.number, taken.pc);
+    return read_reg(uc, UC_ARM64_REG_X2);
+}
+
+enum { AtS1E1R = 0xd5087800, ParAddress = 0x801 /* F and a bit that is 1 */ };
+
+/* Bits of a block's descriptor below the address of the block are no part of
+ * it. Levels that have no blocks refuse them. */
+static void test_arm64_block_descriptors(void)
+{
+    for (size_t i = 0; i < COUNT(granules) * 4; i++) {
+        const Granule *g = &granules[i / 4];
+        const int level = i & 3, shift = level_shift(g, level);
+        const bool block = level == 2 || (level == 1 && g->page == 12);
+        const uint64_t base = 0xa5500000000;
+        const uint64_t address =
+            0x123456789 & ((1ull << shift) - 1) & ~0xfffull;
+        uc_engine *uc;
+
+        if (level < g->first || level == 3) {
+            continue;
+        }
+        uc = open_walk(UC_CPU_ARM64_A57, g);
+        for (int bit = g->page - 1; bit < (block ? shift : g->page); bit++) {
+            const uint64_t extra = bit < g->page ? 0 : 1ull << bit;
+            const uint64_t want = block
+                                      ? base | address | 0xff00000000000b80
+                                      : ParAddress | (uint64_t)(4 + level) << 1;
+            uint64_t par;
+
+            write_quad(uc, table_at(level), base | extra | Descriptor);
+            par = translate(uc, AtS1E1R, address);
+            TEST_CHECK((block ? par | 0x200 : par) == want);
+            TEST_MSG("pages of %d bits, level %d, bit %d: PAR %016" PRIx64
+                     ", not %016" PRIx64,
+                     g->page, level, bit, par, want);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* An address with more bits than the CPU has is a fault of the level where it
+ * stands, and of level 0 in TTBR0. */
+static void test_arm64_physical_address_size(void)
+{
+    static const struct {
+        int model, bits;
+    } models[] = {{UC_CPU_ARM64_A53, 40},
+                  {UC_CPU_ARM64_A57, 44},
+                  {UC_CPU_ARM64_A72, 44},
+                  {UC_CPU_ARM64_MAX, 44}};
+
+    for (size_t i = 0; i < COUNT(models) * COUNT(granules) * 5; i++) {
+        const Granule *g = &granules[i / 5 % COUNT(granules)];
+        const int bits = models[i / 5 / COUNT(granules)].bits;
+        const int level = (int)(i % 5) - 1; /* -1 is TTBR0 */
+        uc_engine *uc;
+        uint64_t entry;
+
+        if (level >= 0 && level < g->first) {
+            continue;
+        }
+        uc = open_walk(models[i / 5 / COUNT(granules)].model, g);
+        entry = level < 0    ? table_at(g->first)
+                : level == 3 ? 0x80000000 | Descriptor | 2
+                             : table_at(level + 1) | 3;
+        for (int bit = bits; bit < 48; bit++) {
+            const uint64_t want = ParAddress | (uint64_t)(level < 0 ? 0 : level)
+                                                   << 1;
+            uint64_t par;
+
+            if (level < 0) {
+                write_sys(uc, TTBR0_EL1, entry | 1ull << bit);
+            } else {
+                write_quad(uc, table_at(level), entry | 1ull << bit);
+            }
+            par = translate(uc, AtS1E1R, 0);
+            TEST_CHECK(par == want);
+            TEST_MSG(
+                "model %d, pages of %d bits, level %d, bit %d: PAR %" PRIx64
+                ", not %" PRIx64,
+                models[i / 5 / COUNT(granules)].model, g->page, level, bit, par,
+                want);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* A table that is not there: the address translation instruction takes a data
+ * abort, and PAR stays. */
+static void test_arm64_absent_table(void)
+{
+    for (size_t i = 0; i < COUNT(granules) * 4; i++) {
+        const Granule *g = &granules[i / 4];
+        const int level = i & 3;
+        const uint64_t absent = 0x80000000;
+        uc_engine *uc;
+        uint64_t par;
+        Taken taken;
+
+        if (level < g->first) {
+            continue;
+        }
+        uc = open_walk(UC_CPU_ARM64_A57, g);
+        if (level == g->first) {
+            write_sys(uc, TTBR0_EL1, absent);
+        } else {
+            write_quad(uc, table_at(level - 1), absent | 3);
+        }
+        write_sys(uc, PAR_EL1, 0x5555);
+        write_reg(uc, UC_ARM64_REG_X0, 0);
+        taken = RUN(uc, AtS1E1R);
+        par = read_sys(uc, PAR_EL1);
+        TEST_CHECK(taken.calls == 1 && taken.number == DataAbort &&
+                   taken.pc == Code && par == 0x5555);
+        TEST_MSG("pages of %d bits, level %d: %u exceptions, the first %u at "
+                 "%" PRIx64 ", PAR %" PRIx64,
+                 g->page, level, taken.calls, taken.number, taken.pc, par);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -729,4 +903,7 @@ TEST_LIST = {
     {"test_arm64_pc_alignment", test_arm64_pc_alignment},
     {"test_arm64_alignment_check", test_arm64_alignment_check},
     {"test_arm64_big_endian_vectors", test_arm64_big_endian_vectors},
+    {"test_arm64_block_descriptors", test_arm64_block_descriptors},
+    {"test_arm64_physical_address_size", test_arm64_physical_address_size},
+    {"test_arm64_absent_table", test_arm64_absent_table},
     {NULL, NULL}};
