@@ -11,6 +11,8 @@
  * thread raises.
  * Modified by NeverD contributors, 2026-12-27: code in pages with several
  * protections; a flush of a page whatever its tag; tb_unlink_pages.
+ * Modified by NeverD contributors, 2026-12-28: every block has the same
+ * cluster.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -417,6 +419,8 @@ struct TranslationBlock {
 #endif
 #define CF_CLUSTER_MASK 0xff000000 /* Top 8 bits are cluster ID */
 #define CF_CLUSTER_SHIFT 24
+/* Every block has the same one: there is one CPU, and it is in no cluster. */
+#define CF_UC_CLUSTER ((uint32_t)UNASSIGNED_CLUSTER_INDEX << CF_CLUSTER_SHIFT)
 /* cflags' mask for hashing/comparison */
 #define CF_HASH_MASK   \
     (CF_COUNT_MASK | CF_LAST_IO | CF_USE_ICOUNT | CF_PARALLEL | \

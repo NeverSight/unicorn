@@ -20,6 +20,8 @@
  *  cache request leaves the function that fills the TLB in place.
  *  Modified by NeverD contributors, 2026-12-27: MSVC links blocks like others;
  *  the links to the blocks of a page that has been copied.
+ *  Modified by NeverD contributors, 2026-12-28: every block has the same
+ *  cluster.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1716,7 +1718,7 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
     tb = cpu->tb_jmp_cache[hash];
 
     cflags &= ~CF_CLUSTER_MASK;
-    cflags |= ((uint32_t)cpu->cluster_index) << CF_CLUSTER_SHIFT;
+    cflags |= CF_UC_CLUSTER;
 
     if (unlikely(!(tb &&
                    tb->pc == pc &&
@@ -2593,7 +2595,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     }
 
     cflags &= ~CF_CLUSTER_MASK;
-    cflags |= ((uint32_t)cpu->cluster_index) << CF_CLUSTER_SHIFT;
+    cflags |= CF_UC_CLUSTER;
 
     max_insns = cflags & CF_COUNT_MASK;
     if (max_insns == 0) {

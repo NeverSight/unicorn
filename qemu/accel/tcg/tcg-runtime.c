@@ -11,6 +11,8 @@
  * code asks; the code hooks of a delay slot.
  * Modified by NeverD contributors, 2026-12-26: a counted run ends in front of
  * the next block; an exit flag without a reason is not followed.
+ * Modified by NeverD contributors, 2026-12-28: the next block is looked up
+ * without a stack frame.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -159,9 +161,8 @@ uint64_t HELPER(ctpop_i64)(uint64_t arg)
     return ctpop64(arg);
 }
 
-/* Loops over many blocks spend much of their time here: at the start of a
- * cache line, wherever the code in front of it ends. */
-QEMU_ALIGNED(64) void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+/* For the end of a run, and for a block that the jump cache does not have. */
+static QEMU_NOINLINE void *lookup_tb_ptr(CPUArchState *env)
 {
     CPUState *cpu = env_cpu(env);
     TranslationBlock *tb;
@@ -180,6 +181,31 @@ QEMU_ALIGNED(64) void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, cflags);
     if (tb == NULL) {
         return uc->tcg_ctx->code_gen_epilogue;
+    }
+    return tb->tc.ptr;
+}
+
+/* Loops over many blocks spend much of their time here: at the start of a
+ * cache line, wherever the code in front of it ends, and with nothing but
+ * what nearly every jump needs, so that it takes no stack frame. */
+QEMU_ALIGNED(64) void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+{
+    uint32_t cflags = curr_cflags() | CF_UC_CLUSTER;
+    TranslationBlock *tb;
+    target_ulong cs_base, pc;
+    uint32_t flags;
+
+    if (unlikely(env->uc->emu_count)) {
+        if (uc_count_ends(env)) {
+            return lookup_tb_ptr(env);
+        }
+        cflags |= uc_count_cflags(env->uc);
+    }
+    cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
+    tb = tb_jmp_cache_get(env_cpu(env), tb_jmp_cache_hash_func(env->uc, pc), pc,
+                          cs_base, flags, cflags);
+    if (unlikely(!tb)) {
+        return lookup_tb_ptr(env);
     }
     return tb->tc.ptr;
 }
