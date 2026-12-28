@@ -303,10 +303,8 @@ static void test_m68k_fmovem_control_order(void)
     TEST_CHECK(fmovem_ctl(0xf218, 0x9400, in, regs, &a0, mem) == -1);
     TEST_CHECK(regs[0] == 0x20 && regs[2] == 0x0a000000 && a0 == 0x20018);
     TEST_MSG("fpcr %x fpiar %x a0 %x", regs[0], regs[2], a0);
-    /* invalid: a store through (%a0)+ or PC-relative, a load from -(%a0) */
-    TEST_CHECK(fmovem_ctl(0xf218, 0xb000, in, regs, &a0, mem) == 11);
+    /* invalid: a PC-relative store */
     TEST_CHECK(fmovem_ctl(0xf23a, 0xb000, in, regs, &a0, mem) == 11);
-    TEST_CHECK(fmovem_ctl(0xf220, 0x9000, in, regs, &a0, mem) == 11);
 }
 
 /* FPSR's accrued exception byte stayed as written: no instruction set

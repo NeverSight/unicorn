@@ -628,6 +628,238 @@ static void test_m68k_coldfire_line_f(void)
     }
 }
 
+/* FMOVE and FMOVEM of the control registers from immediate data, to (An)+ and
+ * from -(An), and which operands the models have. A list without a register
+ * moves FPIAR. */
+static void test_m68k_control_register_moves(void)
+{
+    enum { LineF = 11, At = Data + 0x20 };
+    static const struct {
+        const char *name;
+        uint8_t code[16];
+        uint8_t length;
+        bool m68040, coldfire;
+        uint32_t fpcr, fpsr, fpiar; /* what the 68040 has then */
+        int step;                   /* of A0 */
+    } rows[] = {
+        {"fmove.l #0x20, %fpcr",
+         {0xf2, 0x3c, 0x90, 0, 0, 0, 0, 0x20},
+         8,
+         true,
+         false,
+         0x20,
+         2,
+         3,
+         0},
+        {"fmove.l #0x05000008, %fpsr",
+         {0xf2, 0x3c, 0x88, 0, 5, 0, 0, 8},
+         8,
+         true,
+         false,
+         1,
+         0x05000008,
+         3,
+         0},
+        {"fmovem.l #0x20, #0x05000008, #0x12345678, %fpcr/%fpsr/%fpiar",
+         {0xf2, 0x3c, 0x9c, 0, 0, 0, 0, 0x20, 5, 0, 0, 8, 0x12, 0x34, 0x56,
+          0x78},
+         16,
+         true,
+         false,
+         0x20,
+         0x05000008,
+         0x12345678,
+         0},
+        {"fmove.l %fpcr, #...",
+         {0xf2, 0x3c, 0xb0, 0, 0, 0, 0, 0},
+         8,
+         false,
+         false,
+         0,
+         0,
+         0,
+         0},
+        {"fmove.l %fpiar, (%a0)+",
+         {0xf2, 0x18, 0xa4, 0},
+         4,
+         true,
+         true,
+         1,
+         2,
+         3,
+         4},
+        {"fmovem.l %fpcr/%fpsr, (%a0)+",
+         {0xf2, 0x18, 0xb8, 0},
+         4,
+         true,
+         false,
+         1,
+         2,
+         3,
+         8},
+        {"fmove.l -(%a0), %fpsr",
+         {0xf2, 0x20, 0x88, 0},
+         4,
+         true,
+         true,
+         1,
+         0x77000003,
+         3,
+         -4},
+        {"fmovem.l -(%a0), %fpcr/%fpiar",
+         {0xf2, 0x20, 0x94, 0},
+         4,
+         true,
+         false,
+         0x20,
+         2,
+         0x77000003,
+         -8},
+        {"fmovem.l %fpcr/%fpsr/%fpiar, -(%a0)",
+         {0xf2, 0x20, 0xbc, 0},
+         4,
+         true,
+         false,
+         1,
+         2,
+         3,
+         -12},
+        {"no register, (%a0)",
+         {0xf2, 0x10, 0x80, 0},
+         4,
+         true,
+         false,
+         1,
+         2,
+         0x44000004,
+         0},
+        {"no register, %d0",
+         {0xf2, 0x00, 0x80, 0},
+         4,
+         true,
+         false,
+         1,
+         2,
+         0x99,
+         0},
+        {"fmovem.l %d0, %fpcr/%fpsr",
+         {0xf2, 0x00, 0x98, 0},
+         4,
+         false,
+         false,
+         0,
+         0,
+         0,
+         0},
+        {"fmove.l %a1, %fpcr",
+         {0xf2, 0x09, 0x90, 0},
+         4,
+         false,
+         false,
+         0,
+         0,
+         0,
+         0},
+        {"fmove.l %a1, %fpiar",
+         {0xf2, 0x09, 0x84, 0},
+         4,
+         true,
+         true,
+         1,
+         2,
+         0x88,
+         0},
+        {"fmove.l 4(%a0), %fpcr",
+         {0xf2, 0x28, 0x90, 0, 0, 4},
+         6,
+         true,
+         true,
+         0x50,
+         2,
+         3,
+         0},
+        {"fmove.l 4(%a0,%d1.l), %fpcr",
+         {0xf2, 0x30, 0x90, 0, 0x18, 4},
+         6,
+         true,
+         false,
+         0x50,
+         2,
+         3,
+         0},
+        {"fmove.l %fpcr, 4(%pc)",
+         {0xf2, 0x3a, 0xb0, 0, 0, 4},
+         6,
+         false,
+         false,
+         0,
+         0,
+         0,
+         0},
+    };
+    static const uint32_t data[] = {0x11000001, 0x20,      0x77000003,
+                                    0x44000004, 0x50,      0x66000006,
+                                    0x77000007, 0x88000008};
+
+    for (size_t i = 0; i < COUNT(rows) * 2; i++) {
+        const size_t row = i / 2;
+        const bool coldfire = i & 1;
+        const bool valid = coldfire ? rows[row].coldfire : rows[row].m68040;
+        uc_engine *uc =
+            open_model(coldfire ? UC_CPU_M68K_CFV4E : UC_CPU_M68K_M68040,
+                       rows[row].code, rows[row].length);
+        uint32_t fpcr, fpsr, fpiar, a0, stored;
+        Taken taken = {0};
+        uc_hook hook;
+
+        for (size_t j = 0; j < COUNT(data); j++) {
+            write_long(uc, At - 12 + 4 * j, data[j]);
+        }
+        write_reg(uc, UC_M68K_REG_FPCR, 1);
+        write_reg(uc, UC_M68K_REG_FPSR, 2);
+        write_reg(uc, UC_M68K_REG_FPIAR, 3);
+        write_reg(uc, UC_M68K_REG_A0, At);
+        write_reg(uc, UC_M68K_REG_A1, 0x88);
+        write_reg(uc, UC_M68K_REG_D0, 0x99);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1,
+                       0));
+        OK(uc_emu_start(uc, Code, Code + rows[row].length, 0, 0));
+        fpcr = read_reg(uc, UC_M68K_REG_FPCR);
+        fpsr = read_reg(uc, UC_M68K_REG_FPSR);
+        fpiar = read_reg(uc, UC_M68K_REG_FPIAR);
+        a0 = read_reg(uc, UC_M68K_REG_A0);
+        if (!valid) {
+            TEST_CHECK(taken.calls == 1 && taken.number[0] == LineF &&
+                       taken.pc[0] == Code && fpcr == 1 && fpsr == 2 &&
+                       fpiar == 3 && a0 == At);
+        } else {
+            TEST_CHECK(taken.calls == 0 && fpcr == rows[row].fpcr &&
+                       fpsr == rows[row].fpsr && fpiar == rows[row].fpiar &&
+                       a0 == At + (uint32_t)rows[row].step);
+        }
+        TEST_MSG("coldfire %d, %s: %u exceptions, the first %u; FPCR %x, "
+                 "FPSR %x, FPIAR %x, A0 %x",
+                 coldfire, rows[row].name, taken.calls, taken.number[0], fpcr,
+                 fpsr, fpiar, a0);
+
+        if (valid && rows[row].code[2] >= 0xa0) {
+            /* a store: 1, 2 and 3 of the list in this order */
+            const uint8_t list = rows[row].code[2] >> 2 & 7;
+            uint32_t at = rows[row].step < 0 ? a0 : At;
+
+            for (int reg = 0; reg < 3; reg++) {
+                if (list & (4 >> reg)) {
+                    stored = read_long(uc, at);
+                    TEST_CHECK(stored == reg + 1u);
+                    TEST_MSG("%s: %x at %x", rows[row].name, stored, at);
+                    at += 4;
+                }
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_m68k_move_to_sr_changes_stack", test_m68k_move_to_sr_changes_stack},
     {"test_m68k_macsr_to_ccr", test_m68k_macsr_to_ccr},
@@ -642,4 +874,5 @@ TEST_LIST = {
     {"test_m68k_trace_stop", test_m68k_trace_stop},
     {"test_m68k_trace_and_other_exceptions", test_m68k_trace_and_other_exceptions},
     {"test_m68k_coldfire_line_f", test_m68k_coldfire_line_f},
+    {"test_m68k_control_register_moves", test_m68k_control_register_moves},
     {NULL, NULL}};

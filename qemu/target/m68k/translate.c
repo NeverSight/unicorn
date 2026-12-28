@@ -42,7 +42,7 @@
    Modified by NeverD contributors, 2026-12-27: a block goes on up to the end
    of its page; MOVE to SR from the stack that it changes; MOVE MACSR,CCR; the
    FPU that PCR has off; the trace modes; ColdFire's INTOUCH, CPUSHL and
-   WDDATA. */
+   WDDATA; FMOVE of the FPU control registers with every operand it has. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -5430,130 +5430,107 @@ static void gen_store_fcr(DisasContext *s, TCGv val, int reg)
     }
 }
 
-static void gen_qemu_store_fcr(DisasContext *s, TCGv addr, int reg)
-{
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    int index = IS_USER(s);
-    TCGv tmp;
-
-    tmp = tcg_temp_new(tcg_ctx);
-    gen_load_fcr(s, tmp, reg);
-    tcg_gen_qemu_st32(tcg_ctx, tmp, addr, index);
-    tcg_temp_free(tcg_ctx, tmp);
-}
-
-static void gen_qemu_load_fcr(DisasContext *s, TCGv addr, int reg)
-{
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    int index = IS_USER(s);
-    TCGv tmp;
-
-    tmp = tcg_temp_new(tcg_ctx);
-    tcg_gen_qemu_ld32u(tcg_ctx, tmp, addr, index);
-    gen_store_fcr(s, tmp, reg);
-    tcg_temp_free(tcg_ctx, tmp);
-}
-
-
+/*
+ * FMOVE and FMOVEM of the control registers. From the lowest address on they
+ * are in the order FPCR, FPSR, FPIAR, as they are in the immediate data of an
+ * instruction. With an empty list a 680x0 moves FPIAR. A ColdFire has no list
+ * but one register, and fewer addressing modes.
+ */
 static void gen_op_fmove_fcr(CPUM68KState *env, DisasContext *s,
                              uint32_t insn, uint32_t ext)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    int mask = (ext >> 10) & 7;
-    int is_write = (ext >> 13) & 1;
-    int mode = extract32(insn, 3, 3);
-    int i;
-    TCGv addr, tmp;
+    static const int order[] = {M68K_FPCR, M68K_FPSR, M68K_FPIAR};
+    const bool coldfire = !m68k_feature(s->env, M68K_FEATURE_M68000);
+    const bool store = extract32(ext, 13, 1);
+    const int mode = extract32(insn, 3, 3), reg0 = REG(insn, 0);
+    int list = extract32(ext, 10, 3);
+    TCGv addr, values[ARRAY_SIZE(order)];
+    int bytes;
+    bool valid;
 
-    switch (mode) {
-    case 0: /* Dn */
-        if (mask != M68K_FPIAR && mask != M68K_FPSR && mask != M68K_FPCR) {
-            gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
-            return;
-        }
-        if (is_write) {
-            gen_load_fcr(s, DREG(insn, 0), mask);
-        } else {
-            gen_store_fcr(s, DREG(insn, 0), mask);
-        }
-        return;
-    case 1: /* An, only with FPIAR */
-        if (mask != M68K_FPIAR) {
-            gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
-            return;
-        }
-        if (is_write) {
-            gen_load_fcr(s, AREG(insn, 0), mask);
-        } else {
-            gen_store_fcr(s, AREG(insn, 0), mask);
-        }
-        return;
-    default:
-        break;
+    if (!list && !coldfire) {
+        list = M68K_FPIAR;
     }
-
-    /* to memory, no (An)+ and nothing PC-relative; from memory, no -(An) */
-    if (is_write ? mode == 3 || (mode == 7 && (REG(insn, 0) == 2 ||
-                                               REG(insn, 0) == 3))
-                 : mode == 4) {
+    bytes = ctpop32(list) * 4;
+    if (mode == 0) { /* Dn */
+        valid = bytes == 4;
+    } else if (mode == 1) { /* An */
+        valid = list == M68K_FPIAR;
+    } else if (coldfire) {
+        valid = bytes == 4 && (mode < 6 || (mode == 7 && reg0 == 2 && !store));
+    } else {
+        /* to memory nothing PC-relative and no immediate data */
+        valid = mode != 7 || reg0 < (store ? 2 : 5);
+    }
+    if (!valid) {
         gen_invalid_operand(s);
         return;
     }
-    tmp = gen_lea(env, s, insn, OS_LONG);
-    if (IS_NULL_QREG(tmp)) {
-        gen_invalid_operand(s);
+
+    if (mode < 2) {
+        TCGv reg = mode ? AREG(insn, 0) : DREG(insn, 0);
+
+        if (store) {
+            gen_load_fcr(s, reg, list);
+        } else {
+            gen_store_fcr(s, reg, list);
+        }
+        return;
+    }
+    if (mode == 7 && reg0 == 4) {
+        for (int i = 0; i < ARRAY_SIZE(order); i++) {
+            if (list & order[i]) {
+                TCGv data = tcg_const_i32(tcg_ctx, read_im32(env, s));
+
+                gen_store_fcr(s, data, order[i]);
+                tcg_temp_free(tcg_ctx, data);
+            }
+        }
         return;
     }
 
     addr = tcg_temp_new(tcg_ctx);
-    tcg_gen_mov_i32(tcg_ctx, addr, tmp);
-
-    /*
-     * mask:
-     *
-     * 0b100 Floating-Point Control Register
-     * 0b010 Floating-Point Status Register
-     * 0b001 Floating-Point Instruction Address Register
-     *
-     */
-
-    /*
-     * The listed registers are in memory in the order FPCR, FPSR, FPIAR
-     * from the lowest address, as the programmer's reference manual gives
-     * them; -(An) stores them from the last, at the highest address.
-     */
-    if (is_write && mode == 4) {
-        for (i = 0; i < 3; i++) {
-            int reg = 1 << i; /* FPIAR, then FPSR, then FPCR */
-
-            if (mask & reg) {
-                gen_qemu_store_fcr(s, addr, reg);
-                if (mask & ~((reg << 1) - 1)) {
-                    tcg_gen_subi_i32(tcg_ctx, addr, addr, opsize_bytes(OS_LONG));
-                }
-            }
-        }
-        tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), addr);
+    if (mode == 4) {
+        tcg_gen_subi_i32(tcg_ctx, addr, AREG(insn, 0), bytes);
     } else {
-        for (i = 2; i >= 0; i--) {
-            int reg = 1 << i; /* FPCR, then FPSR, then FPIAR */
+        TCGv ea = gen_lea(env, s, insn, OS_LONG);
 
-            if (mask & reg) {
-                if (is_write) {
-                    gen_qemu_store_fcr(s, addr, reg);
-                } else {
-                    gen_qemu_load_fcr(s, addr, reg);
-                }
-                if ((mask & (reg - 1)) || mode == 3) {
-                    tcg_gen_addi_i32(tcg_ctx, addr, addr, opsize_bytes(OS_LONG));
-                }
-            }
+        if (IS_NULL_QREG(ea)) {
+            tcg_temp_free(tcg_ctx, addr);
+            gen_invalid_operand(s);
+            return;
         }
-        if (mode == 3) {
-            tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), addr);
+        tcg_gen_mov_i32(tcg_ctx, addr, ea);
+    }
+    for (int i = 0; i < ARRAY_SIZE(order); i++) {
+        if (!(list & order[i])) {
+            continue;
+        }
+        values[i] = tcg_temp_new(tcg_ctx);
+        if (store) {
+            gen_load_fcr(s, values[i], order[i]);
+            tcg_gen_qemu_st32(tcg_ctx, values[i], addr, IS_USER(s));
+        } else {
+            tcg_gen_qemu_ld32u(tcg_ctx, values[i], addr, IS_USER(s));
+        }
+        tcg_gen_addi_i32(tcg_ctx, addr, addr, 4);
+    }
+    for (int i = 0; i < ARRAY_SIZE(order); i++) {
+        if (list & order[i]) {
+            if (!store) {
+                /* All of them are there: no fault any more. */
+                gen_store_fcr(s, values[i], order[i]);
+            }
+            tcg_temp_free(tcg_ctx, values[i]);
         }
     }
-    tcg_temp_free_i32(tcg_ctx, addr);
+    if (mode == 3) {
+        tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), addr);
+    } else if (mode == 4) {
+        tcg_gen_subi_i32(tcg_ctx, AREG(insn, 0), addr, bytes);
+    }
+    tcg_temp_free(tcg_ctx, addr);
 }
 
 static void gen_op_fmovem(CPUM68KState *env, DisasContext *s,
