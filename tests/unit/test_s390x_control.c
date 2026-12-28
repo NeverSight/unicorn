@@ -984,6 +984,36 @@ static void test_s390x_test_protection(void)
     RUN(Programs);
 }
 
+/* A comparison without its second operand leaves the condition code of what was
+ * in front of it. */
+static void test_s390x_compare_fault(void)
+{
+    /* CGR %r1,%r2; CLC 0(LENGTH,%r4),0(%r3) */
+    static const uint8_t Program[] = {0xb9, 0x20, 0x00, 0x12, 0xd5,
+                                      0x00, 0x40, 0x00, 0x30, 0x00};
+    static const int Lengths[] = {1, 2, 3, 4, 8, 9};
+
+    for (unsigned I = 0; I < 3 * sizeof(Lengths) / sizeof(*Lengths); I++) {
+        const uint8_t Last = Lengths[I / 3] - 1;
+        const uint64_t R1 = I % 3, R2 = 1, R3 = Memory;
+        const int Expected = R1 < R2 ? 1 : R1 > R2 ? 2 : 0;
+        uc_engine *UC = start(Program, sizeof(Program));
+        uint64_t Mask;
+
+        OK(uc_mem_write(UC, Code + 5, &Last, 1));
+        OK(uc_reg_write(UC, UC_S390X_REG_R1, &R1));
+        OK(uc_reg_write(UC, UC_S390X_REG_R2, &R2));
+        OK(uc_reg_write(UC, UC_S390X_REG_R3, &R3));
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_emu_start(UC, Code, Code + sizeof(Program), 0, 0));
+        OK(uc_reg_read(UC, UC_S390X_REG_PSWM, &Mask));
+        TEST_CHECK((int)(Mask >> 44 & 3) == Expected);
+        TEST_MSG("%d bytes: condition code %d, not %d", Last + 1,
+                 (int)(Mask >> 44) & 3, Expected);
+        OK(uc_close(UC));
+    }
+}
+
 TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
              {"test_s390x_extract_psw", test_s390x_extract_psw},
              {"test_s390x_execute_operands", test_s390x_execute_operands},
@@ -999,4 +1029,5 @@ TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
              {"test_s390x_load_real_address", test_s390x_load_real_address},
              {"test_s390x_problem_state", test_s390x_problem_state},
              {"test_s390x_test_protection", test_s390x_test_protection},
+             {"test_s390x_compare_fault", test_s390x_compare_fault},
              {NULL, NULL}};

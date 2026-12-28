@@ -2163,24 +2163,22 @@ static DisasJumpType op_clc(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int l = get_field(s, l1);
+    TCGv_i64 first, second;
     TCGv_i32 vl;
+    MemOp memop;
 
     switch (l + 1) {
     case 1:
-        tcg_gen_qemu_ld8u(tcg_ctx, tcg_ctx->cc_src, o->addr1, get_mem_index(s));
-        tcg_gen_qemu_ld8u(tcg_ctx, tcg_ctx->cc_dst, o->in2, get_mem_index(s));
+        memop = MO_UB;
         break;
     case 2:
-        tcg_gen_qemu_ld16u(tcg_ctx, tcg_ctx->cc_src, o->addr1, get_mem_index(s));
-        tcg_gen_qemu_ld16u(tcg_ctx, tcg_ctx->cc_dst, o->in2, get_mem_index(s));
+        memop = MO_TEUW;
         break;
     case 4:
-        tcg_gen_qemu_ld32u(tcg_ctx, tcg_ctx->cc_src, o->addr1, get_mem_index(s));
-        tcg_gen_qemu_ld32u(tcg_ctx, tcg_ctx->cc_dst, o->in2, get_mem_index(s));
+        memop = MO_TEUL;
         break;
     case 8:
-        tcg_gen_qemu_ld64(tcg_ctx, tcg_ctx->cc_src, o->addr1, get_mem_index(s));
-        tcg_gen_qemu_ld64(tcg_ctx, tcg_ctx->cc_dst, o->in2, get_mem_index(s));
+        memop = MO_TEQ;
         break;
     default:
         vl = tcg_const_i32(tcg_ctx, l);
@@ -2189,7 +2187,16 @@ static DisasJumpType op_clc(DisasContext *s, DisasOps *o)
         set_cc_static(s);
         return DISAS_NEXT;
     }
-    gen_op_update2_cc_i64(s, CC_OP_LTUGTU_64, tcg_ctx->cc_src, tcg_ctx->cc_dst);
+
+    /* If there is no second operand, the condition code is still what it was,
+     * and may be computed from cc_src. */
+    first = tcg_temp_new_i64(tcg_ctx);
+    second = tcg_temp_new_i64(tcg_ctx);
+    tcg_gen_qemu_ld_i64(tcg_ctx, first, o->addr1, get_mem_index(s), memop);
+    tcg_gen_qemu_ld_i64(tcg_ctx, second, o->in2, get_mem_index(s), memop);
+    gen_op_update2_cc_i64(s, CC_OP_LTUGTU_64, first, second);
+    tcg_temp_free_i64(tcg_ctx, first);
+    tcg_temp_free_i64(tcg_ctx, second);
     return DISAS_NEXT;
 }
 
