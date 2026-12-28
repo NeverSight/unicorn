@@ -1,6 +1,9 @@
 /*
  *  x86 MPX helpers
  *
+ *  Modified by NeverD contributors, 2026-12-27: MPX in use is no part of the
+ *  block's key.
+ *
  *  Copyright (c) 2015 Red Hat, Inc.
  *
  * This library is free software; you can redistribute it and/or
@@ -133,6 +136,6 @@ void helper_bnd_jmp(CPUX86State *env)
 {
     if (!(env->hflags2 & HF2_MPX_PR_MASK)) {
         memset(env->bnd_regs, 0, sizeof(env->bnd_regs));
-        env->hflags &= ~HF_MPX_IU_MASK;
+        env->hflags2 &= ~HF2_MPX_IU_MASK;
     }
 }

@@ -3170,9 +3170,9 @@ static uint64_t get_xinuse(CPUX86State *env)
 
     /* For the most part, we don't track XINUSE.  We could calculate it
        here for all components, but it's probably less work to simply
-       indicate in use.  That said, the state of BNDREGS is important
-       enough to track in HFLAGS, so we might as well use that here.  */
-    if ((env->hflags & HF_MPX_IU_MASK) == 0) {
+       indicate in use.  That said, the state of BNDREGS is tracked in
+       HFLAGS2.  */
+    if ((env->hflags2 & HF2_MPX_IU_MASK) == 0) {
        inuse &= ~XSTATE_BNDREGS_MASK;
     }
     inuse = (inuse & ~explicitly_tracked) |
@@ -3684,10 +3684,10 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     if (rfbm & XSTATE_BNDREGS_MASK) {
         if (xstate_bv & XSTATE_BNDREGS_MASK) {
             do_xrstor_bndregs(env, ptr + XO(bndreg_state), ra);
-            env->hflags |= HF_MPX_IU_MASK;
+            env->hflags2 |= HF2_MPX_IU_MASK;
         } else {
             memset(env->bnd_regs, 0, sizeof(env->bnd_regs));
-            env->hflags &= ~HF_MPX_IU_MASK;
+            env->hflags2 &= ~HF2_MPX_IU_MASK;
         }
     }
     if (rfbm & XSTATE_BNDCSR_MASK) {

@@ -248,7 +248,6 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define HF_SMAP_SHIFT       23 /* CR4.SMAP */
 #define HF_IOBPT_SHIFT      24 /* an io breakpoint enabled */
 #define HF_MPX_EN_SHIFT     25 /* MPX Enabled (CR4+XCR0+BNDCFGx) */
-#define HF_MPX_IU_SHIFT     26 /* BND registers in-use */
 #define HF_AVX_EN_SHIFT     27 /* CR4.OSXSAVE and XCR0.SSE/YMM */
 #define HF_APX_EN_SHIFT     28 /* APX_F, CR4.OSXSAVE and XCR0[19] */
 #define HF_AVX512_EN_SHIFT  29 /* AVX-512F, CR4.OSXSAVE and full XCR0 state */
@@ -279,7 +278,6 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define HF_SMAP_MASK         (1 << HF_SMAP_SHIFT)
 #define HF_IOBPT_MASK        (1 << HF_IOBPT_SHIFT)
 #define HF_MPX_EN_MASK       (1 << HF_MPX_EN_SHIFT)
-#define HF_MPX_IU_MASK       (1 << HF_MPX_IU_SHIFT)
 #define HF_AVX_EN_MASK       (1 << HF_AVX_EN_SHIFT)
 #define HF_APX_EN_MASK       (1 << HF_APX_EN_SHIFT)
 #define HF_AVX512_EN_MASK    (1 << HF_AVX512_EN_SHIFT)
@@ -296,6 +294,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define HF2_MPX_PR_SHIFT         5 /* BNDCFGx.BNDPRESERVE */
 #define HF2_NPT_SHIFT            6 /* Nested Paging enabled */
 #define HF2_IGNNE_SHIFT          7 /* Ignore CR0.NE=0 */
+#define HF2_MPX_IU_SHIFT         8 /* BND registers in-use */
 
 #define HF2_GIF_MASK            (1 << HF2_GIF_SHIFT)
 #define HF2_HIF_MASK            (1 << HF2_HIF_SHIFT)
@@ -305,6 +304,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define HF2_MPX_PR_MASK         (1 << HF2_MPX_PR_SHIFT)
 #define HF2_NPT_MASK            (1 << HF2_NPT_SHIFT)
 #define HF2_IGNNE_MASK          (1 << HF2_IGNNE_SHIFT)
+#define HF2_MPX_IU_MASK         (1 << HF2_MPX_IU_SHIFT)
 
 #define CR0_PE_SHIFT 0
 #define CR0_MP_SHIFT 1

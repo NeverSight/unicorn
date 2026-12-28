@@ -937,8 +937,8 @@ scalar_code_mode(CPUState *cpu, CPUX86State *env, uint32_t forbidden)
     const uint32_t size =
         HF_CS32_MASK | (cpu->uc->mode == UC_MODE_64 ? HF_CS64_MASK : 0);
     const uint32_t flags = HF_CS32_MASK | HF_CS64_MASK | HF_INHIBIT_IRQ_MASK |
-                           HF_GUEST_MASK | HF_MPX_EN_MASK | HF_MPX_IU_MASK |
-                           HF_SMM_MASK | forbidden;
+                           HF_GUEST_MASK | HF_MPX_EN_MASK | HF_SMM_MASK |
+                           forbidden;
     return !(((env->hflags ^ size) & flags) | (env->hflags2 & HF2_NPT_MASK) |
              (env->eflags & (TF_MASK | RF_MASK | VM_MASK | AC_MASK)) |
              env->segs[R_CS].base | cpu->singlestep_enabled |

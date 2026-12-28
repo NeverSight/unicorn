@@ -3694,17 +3694,28 @@ static void gen_reset_hflag(DisasContext *s, uint32_t mask)
     }
 }
 
+/* BND registers are in use now. The translation does not depend on that. */
+static void gen_set_mpx_in_use(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i32 t = tcg_temp_new_i32(tcg_ctx);
+
+    tcg_gen_ld_i32(tcg_ctx, t, tcg_ctx->cpu_env,
+                   offsetof(CPUX86State, hflags2));
+    tcg_gen_ori_i32(tcg_ctx, t, t, HF2_MPX_IU_MASK);
+    tcg_gen_st_i32(tcg_ctx, t, tcg_ctx->cpu_env,
+                   offsetof(CPUX86State, hflags2));
+    tcg_temp_free_i32(tcg_ctx, t);
+}
+
 /* Clear BND registers during legacy branches.  */
 static void gen_bnd_jmp(DisasContext *s)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
-    /* Clear the registers only if BND prefix is missing, MPX is enabled,
-       and if the BNDREGs are known to be in use (non-zero) already.
+    /* Clear the registers only if BND prefix is missing and MPX is enabled.
        The helper itself will check BNDPRESERVE at runtime.  */
-    if ((s->prefix & PREFIX_REPNZ) == 0
-        && (s->flags & HF_MPX_EN_MASK) != 0
-        && (s->flags & HF_MPX_IU_MASK) != 0) {
+    if ((s->prefix & PREFIX_REPNZ) == 0 && (s->flags & HF_MPX_EN_MASK) != 0) {
         gen_helper_bnd_jmp(tcg_ctx, tcg_ctx->cpu_env);
     }
 }
@@ -23299,10 +23310,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     if (reg2 >= 4 || (prefixes & PREFIX_LOCK)) {
                         goto illegal_op;
                     }
-                    if (s->flags & HF_MPX_IU_MASK) {
-                        tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg], tcg_ctx->cpu_bndl[reg2]);
-                        tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg], tcg_ctx->cpu_bndu[reg2]);
-                    }
+                    /* Registers that are not in use are zero. */
+                    tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg],
+                                    tcg_ctx->cpu_bndl[reg2]);
+                    tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg],
+                                    tcg_ctx->cpu_bndu[reg2]);
                 } else {
                     gen_lea_modrm(env, s, modrm);
                     /* Both bounds are read before either is written, so a
@@ -23319,7 +23331,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg],
                                     s->tmp1_i64);
                     /* bnd registers are now in-use */
-                    gen_set_hflag(s, HF_MPX_IU_MASK);
+                    gen_set_mpx_in_use(s);
                 }
             } else if (mod != 3) {
                 /* bndldx */
@@ -23350,7 +23362,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     tcg_gen_ext32u_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg], tcg_ctx->cpu_bndu[reg]);
                     tcg_gen_shri_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg], tcg_ctx->cpu_bndu[reg], 32);
                 }
-                gen_set_hflag(s, HF_MPX_IU_MASK);
+                gen_set_mpx_in_use(s);
             }
         }
         gen_nop_modrm(env, s, modrm);
@@ -23386,7 +23398,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 }
                 tcg_gen_extu_tl_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg], s->A0);
                 /* bnd registers are now in-use */
-                gen_set_hflag(s, HF_MPX_IU_MASK);
+                gen_set_mpx_in_use(s);
                 break;
             } else if (prefixes & PREFIX_REPNZ) {
                 /* bndcn */
@@ -23406,10 +23418,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     if (reg2 >= 4 || (prefixes & PREFIX_LOCK)) {
                         goto illegal_op;
                     }
-                    if (s->flags & HF_MPX_IU_MASK) {
-                        tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg2], tcg_ctx->cpu_bndl[reg]);
-                        tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg2], tcg_ctx->cpu_bndu[reg]);
-                    }
+                    tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_bndl[reg2],
+                                    tcg_ctx->cpu_bndl[reg]);
+                    tcg_gen_mov_i64(tcg_ctx, tcg_ctx->cpu_bndu[reg2],
+                                    tcg_ctx->cpu_bndu[reg]);
                 } else {
                     gen_lea_modrm(env, s, modrm);
                     if (CODE64(s)) {
