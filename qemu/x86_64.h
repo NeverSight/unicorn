@@ -1854,9 +1854,7 @@
 #define helper_rcrq helper_rcrq_x86_64
 #define helper_cr4_testbit helper_cr4_testbit_x86_64
 #define helper_rdrand helper_rdrand_x86_64
-#define helper_cmpxchg8b_unlocked helper_cmpxchg8b_unlocked_x86_64
 #define helper_cmpxchg8b helper_cmpxchg8b_x86_64
-#define helper_cmpxchg16b_unlocked helper_cmpxchg16b_unlocked_x86_64
 #define helper_cmpxchg16b helper_cmpxchg16b_x86_64
 #define helper_boundw helper_boundw_x86_64
 #define helper_boundl helper_boundl_x86_64

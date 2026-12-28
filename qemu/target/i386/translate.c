@@ -37,7 +37,8 @@
  * segment: 64-bit code has neither, linear addresses have 32 bits elsewhere,
  * and code ends at the limit; operands of 32 bits of MOV to CR and DR,
  * registers that do not exist, and WRMSR ends its block; the instructions that
- * CR4.UMIP keeps from programs; 32-bit results are extended in place.
+ * CR4.UMIP keeps from programs; 32-bit results are extended in place;
+ * CMPXCHG8B and CMPXCHG16B in generated code.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -19025,6 +19026,62 @@ static void gen_trace_exit(TCGContext *ctx)
     gen_set_label(ctx, resume);
 }
 
+/* CMPXCHG8B, and CMPXCHG16B when WIDE. The store is made in any case, with
+ * what has been read when that is not the value asked for. It can fault, so
+ * the registers and the flags change after it. */
+static void gen_cmpxchg_pair(DisasContext *s, bool wide)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv *regs = tcg_ctx->cpu_regs;
+    TCGv lo = tcg_temp_new(tcg_ctx);
+    TCGv hi = tcg_temp_new(tcg_ctx);
+    TCGv val = tcg_temp_new(tcg_ctx);
+    TCGv differ = tcg_temp_new(tcg_ctx);
+    TCGv zero = tcg_const_tl(tcg_ctx, 0);
+
+    gen_check_code_write(s);
+    if (wide) {
+        TCGv second = tcg_temp_new(tcg_ctx);
+
+        tcg_gen_addi_tl(tcg_ctx, second, s->A0, 8);
+        tcg_gen_qemu_ld_tl(tcg_ctx, lo, s->A0, s->mem_index,
+                           MO_LEQ | MO_ALIGN_16);
+        tcg_gen_qemu_ld_tl(tcg_ctx, hi, second, s->mem_index, MO_LEQ);
+        tcg_gen_xor_tl(tcg_ctx, differ, lo, regs[R_EAX]);
+        tcg_gen_xor_tl(tcg_ctx, val, hi, regs[R_EDX]);
+        tcg_gen_or_tl(tcg_ctx, differ, differ, val);
+        tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, val, differ, zero, regs[R_EBX],
+                           lo);
+        tcg_gen_qemu_st_tl(tcg_ctx, val, s->A0, s->mem_index, MO_LEQ);
+        tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, val, differ, zero, regs[R_ECX],
+                           hi);
+        tcg_gen_qemu_st_tl(tcg_ctx, val, second, s->mem_index, MO_LEQ);
+        tcg_temp_free(tcg_ctx, second);
+    } else {
+        tcg_gen_qemu_ld_tl(tcg_ctx, lo, s->A0, s->mem_index, MO_LEQ);
+        tcg_gen_deposit_tl(tcg_ctx, val, regs[R_EAX], regs[R_EDX], 32, 32);
+        tcg_gen_xor_tl(tcg_ctx, differ, lo, val);
+        tcg_gen_deposit_tl(tcg_ctx, val, regs[R_EBX], regs[R_ECX], 32, 32);
+        tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, val, differ, zero, val, lo);
+        tcg_gen_qemu_st_tl(tcg_ctx, val, s->A0, s->mem_index, MO_LEQ);
+        tcg_gen_shri_tl(tcg_ctx, hi, lo, 32);
+        tcg_gen_ext32u_tl(tcg_ctx, lo, lo);
+    }
+    tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, regs[R_EAX], differ, zero,
+                       regs[R_EAX], lo);
+    tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, regs[R_EDX], differ, zero,
+                       regs[R_EDX], hi);
+    gen_compute_eflags(s);
+    tcg_gen_setcond_tl(tcg_ctx, TCG_COND_EQ, differ, differ, zero);
+    tcg_gen_deposit_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src,
+                       differ, ctz32(CC_Z), 1);
+    tcg_temp_free(tcg_ctx, zero);
+    tcg_temp_free(tcg_ctx, differ);
+    tcg_temp_free(tcg_ctx, val);
+    tcg_temp_free(tcg_ctx, hi);
+    tcg_temp_free(tcg_ctx, lo);
+}
+
 /* convert one instruction. s->base.is_jmp is set if the translation must
    be stopped. Return the next pc value */
 /* The VEX forms the processor accepts; see vex-forms.def. Masks are
@@ -20492,17 +20549,16 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     goto illegal_op;
                 }
                 gen_lea_modrm(env, s, modrm);
-                /* The helper reads all the flags to change one. */
-                gen_update_cc_op(s);
                 if ((s->prefix & PREFIX_LOCK) &&
                     (tb_cflags(s->base.tb) & CF_PARALLEL)) {
+                    /* The helper reads all the flags to change one. */
+                    gen_update_cc_op(s);
                     gen_check_code_write(s);
                     gen_helper_cmpxchg16b(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+                    set_cc_op(s, CC_OP_EFLAGS);
                 } else {
-                    gen_check_code_write(s);
-                    gen_helper_cmpxchg16b_unlocked(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+                    gen_cmpxchg_pair(s, true);
                 }
-                set_cc_op(s, CC_OP_EFLAGS);
                 break;
             }
 #endif        
@@ -20511,16 +20567,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
             gen_lea_modrm(env, s, modrm);
             gen_seg_check_A0(s, 8, true);
-            gen_update_cc_op(s);
             if ((s->prefix & PREFIX_LOCK) &&
                 (tb_cflags(s->base.tb) & CF_PARALLEL)) {
+                gen_update_cc_op(s);
                 gen_check_code_write(s);
                 gen_helper_cmpxchg8b(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+                set_cc_op(s, CC_OP_EFLAGS);
             } else {
-                gen_check_code_write(s);
-                gen_helper_cmpxchg8b_unlocked(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+                gen_cmpxchg_pair(s, false);
             }
-            set_cc_op(s, CC_OP_EFLAGS);
             break;
 
         case 7: /* RDSEED or RDPID */

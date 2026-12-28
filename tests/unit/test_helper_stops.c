@@ -39,7 +39,6 @@ static const struct row {
     X86("fnstenv (%rdi)", "\xd9\x37", 8),
     X86("fstpt (%rdi)", "\xdb\x3f", 8),
     X86("fldt (%rdi)", "\xdb\x2f", 8),
-    X86("cmpxchg8b (%rdi)", "\x0f\xc7\x0f", 0),
 #define PPC(name, bytes)                                                       \
     {name,         UC_ARCH_PPC, UC_MODE_PPC32 | UC_MODE_BIG_ENDIAN,            \
      -1,           CODE(bytes), CODE("\x38\xa5\0\1"),                          \

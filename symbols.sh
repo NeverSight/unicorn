@@ -1869,9 +1869,7 @@ helper_rclq \
 helper_rcrq \
 helper_cr4_testbit \
 helper_rdrand \
-helper_cmpxchg8b_unlocked \
 helper_cmpxchg8b \
-helper_cmpxchg16b_unlocked \
 helper_cmpxchg16b \
 helper_boundw \
 helper_boundl \

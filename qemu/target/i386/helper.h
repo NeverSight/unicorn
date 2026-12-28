@@ -6,7 +6,8 @@
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
  * are marked with TCG_CALL_MEMORY; INS as one helper.
  * Modified by NeverD contributors, 2026-12-28: the checks of a branch against
- * the limit of CS; helper_umip. */
+ * the limit of CS; helper_umip; no helpers for CMPXCHG8B and CMPXCHG16B but
+ * those of parallel contexts. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
@@ -128,10 +129,8 @@ DEF_HELPER_FLAGS_4(boundw, TCG_CALL_MEMORY, void, env, tl, tl, int)
 DEF_HELPER_FLAGS_4(boundl, TCG_CALL_MEMORY, void, env, tl, tl, int)
 DEF_HELPER_1(rsm, void, env)
 DEF_HELPER_2(into, void, env, int)
-DEF_HELPER_FLAGS_2(cmpxchg8b_unlocked, TCG_CALL_MEMORY, void, env, tl)
 DEF_HELPER_FLAGS_2(cmpxchg8b, TCG_CALL_MEMORY, void, env, tl)
 #ifdef TARGET_X86_64
-DEF_HELPER_FLAGS_2(cmpxchg16b_unlocked, TCG_CALL_MEMORY, void, env, tl)
 DEF_HELPER_FLAGS_2(cmpxchg16b, TCG_CALL_MEMORY, void, env, tl)
 #endif
 DEF_HELPER_1(single_step, void, env)
