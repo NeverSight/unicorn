@@ -9,6 +9,8 @@
  *  instruction.
  *  Modified by NeverD contributors, 2026-12-25: a store that fails inside a
  *  helper leaves from cputlb.c.
+ *  Modified by NeverD contributors, 2026-12-28: the walk of nested page tables
+ *  marks the last entry, too, and asks the host's CR4.PSE.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -244,6 +246,7 @@ static hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
     target_ulong pde_addr, pte_addr;
     uint32_t page_offset;
     int page_size;
+    bool is_dirty;
 
     if (likely(!(env->hflags2 & HF2_NPT_MASK))) {
         return gphys;
@@ -358,8 +361,8 @@ static hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
         }
         ptep = pde | PG_NX_MASK;
 
-        /* if PSE bit is set, then we use a 4MB page */
-        if ((pde & PG_PSE_MASK) && (env->cr[4] & CR4_PSE_MASK)) {
+        /* The host's CR4.PSE makes a 4MB page of it, not the guest's. */
+        if ((pde & PG_PSE_MASK) && (env->nested_pg_mode & SVM_NPT_PSE)) {
             page_size = 4096 * 1024;
             pte_addr = pde_addr;
 
@@ -403,12 +406,29 @@ static hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
         if (access_type == MMU_INST_FETCH) {
             goto do_fault_protect;
         }
-        *prot &= ~PAGE_EXEC;
+        if (prot) {
+            *prot &= ~PAGE_EXEC;
+        }
     }
+    /* The walk of the guest's own tables has no permissions to report. It
+     * counts as a write, which takes neither of the ways below. */
     if (!(ptep & PG_RW_MASK)) {
         if (access_type == MMU_DATA_STORE) {
             goto do_fault_protect;
         }
+        *prot &= ~PAGE_WRITE;
+    }
+
+    is_dirty = access_type == MMU_DATA_STORE && !(pte & PG_DIRTY_MASK);
+    if (!(pte & PG_ACCESSED_MASK) || is_dirty) {
+        pte |= PG_ACCESSED_MASK;
+        if (is_dirty) {
+            pte |= PG_DIRTY_MASK;
+        }
+        x86_stl_phys_notdirty(cs, pte_addr, pte);
+    }
+    if (!(pte & PG_DIRTY_MASK)) {
+        /* the first write comes here again and marks the entry dirty */
         *prot &= ~PAGE_WRITE;
     }
 

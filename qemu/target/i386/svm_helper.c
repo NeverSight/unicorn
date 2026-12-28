@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-28: VMRUN keeps the host's CR4.PSE
+   for the nested page tables. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -161,6 +163,9 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
         env->nested_pg_mode = 0;
         if (env->cr[4] & CR4_PAE_MASK) {
             env->nested_pg_mode |= SVM_NPT_PAE;
+        }
+        if (env->cr[4] & CR4_PSE_MASK) {
+            env->nested_pg_mode |= SVM_NPT_PSE;
         }
         if (env->hflags & HF_LMA_MASK) {
             env->nested_pg_mode |= SVM_NPT_LMA;
