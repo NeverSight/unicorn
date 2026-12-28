@@ -8,7 +8,10 @@
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
  * code segment: EIP of a block; UMIP and PCID are reported by the models that
  * have them; the width of physical addresses of models with PAE and without
- * CPUID leaf 80000008H.
+ * CPUID leaf 80000008H; the CPUID leaves that only the other vendor defines,
+ * SYSCALL reported to 64-bit code alone on Intel models, leaves that do not
+ * exist, and the second- and third-level cache and the topology in all leaves
+ * that describe them..
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -295,6 +298,18 @@ static uint32_t encode_cache_cpuid80000005(CPUCacheInfo *cache)
                           0 /* invalid value */)
 
 /*
+ * CPUID[0x80000006].ECX of an Intel processor: the second-level cache of leaf
+ * 4. The associativity has AMD's codes, and 7 sends the reader to leaf 4.
+ */
+static uint32_t encode_l2_cache_cpuid80000006_intel(const CPUCacheInfo *l2)
+{
+    const uint32_t ways = AMD_ENC_ASSOC(l2->associativity);
+
+    return ((l2->size / 1024) << 16) | ((ways ? ways : 7) << 12) |
+           l2->line_size;
+}
+
+/*
  * Encode cache info for CPUID[0x80000006].ECX and CPUID[0x80000006].EDX
  * @l3 can be NULL.
  */
@@ -500,7 +515,7 @@ static CPUCacheInfo legacy_l2_cache = {
     .no_invd_sharing = true,
 };
 
-/*FIXME: CPUID leaf 2 descriptor is inconsistent with CPUID leaf 4 */
+/* for the models that have CPUID leaf 2 but not leaf 4 */
 static CPUCacheInfo legacy_l2_cache_cpuid2 = {
     .type = UNIFIED_CACHE,
     .level = 2,
@@ -4317,11 +4332,21 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
     uint32_t limit;
     uint32_t signature[3];
     X86CPUTopoInfo topo_info;
+    /* The models that are not Intel's are AMD's, or Hygon's, which are of
+     * AMD's design. */
+    const bool intel = IS_INTEL_CPU(env);
 
     topo_info.nodes_per_pkg = env->nr_nodes;
     topo_info.dies_per_pkg = env->nr_dies;
     topo_info.cores_per_die = cs->nr_cores;
     topo_info.threads_per_core = cs->nr_threads;
+
+    /* Intel's processors from before the Pentium 4 have no extended leaves
+     * and take bit 31 for 0. */
+    if (intel && env->cpuid_xlevel < 0x80000000 && index >= 0x80000000 &&
+        index < 0xC0000000) {
+        index &= 0x7fffffff;
+    }
 
     /* Calculate & apply limits for different index ranges */
     if (index >= 0xC0000000) {
@@ -4335,6 +4360,11 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
     }
 
     if (index > limit) {
+        /* AMD's processors return zeros for a leaf that they do not have. */
+        if (!intel) {
+            *eax = *ebx = *ecx = *edx = 0;
+            return;
+        }
         /* Intel documentation states that invalid EAX input will
          * return the same information as EAX=cpuid_level
          * (Intel SDM Vol. 2A - Instruction Set Reference - CPUID)
@@ -4363,23 +4393,37 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             *edx |= CPUID_HT;
         }
         break;
-    case 2:
+    case 2: {
+        /* The second-level cache is that of leaf 4, for which no descriptor
+         * stands: software is sent there, if the model has that leaf. The
+         * models without it have no third level either. */
+        CPUCacheInfo *l2 = env->cpuid_level >= 4
+                               ? env->cache_info_cpuid4.l2_cache
+                               : env->cache_info_cpuid2.l2_cache;
+
         /* cache info: needed for Pentium Pro compatibility */
         if (cpu->cache_info_passthrough) {
             host_cpuid(index, 0, eax, ebx, ecx, edx);
             break;
         }
+        if (!intel) {
+            /* reserved on AMD's processors, as leaf 4 is */
+            *eax = *ebx = *ecx = *edx = 0;
+            break;
+        }
         *eax = 1; /* Number of CPUID[EAX=2] calls required */
         *ebx = 0;
-        if (!cpu->enable_l3_cache) {
+        if (!cpu->enable_l3_cache || env->cpuid_level < 4) {
             *ecx = 0;
         } else {
             *ecx = cpuid2_cache_descriptor(env->cache_info_cpuid2.l3_cache);
         }
-        *edx = (cpuid2_cache_descriptor(env->cache_info_cpuid2.l1d_cache) << 16) |
-               (cpuid2_cache_descriptor(env->cache_info_cpuid2.l1i_cache) <<  8) |
-               (cpuid2_cache_descriptor(env->cache_info_cpuid2.l2_cache));
+        *edx =
+            (cpuid2_cache_descriptor(env->cache_info_cpuid2.l1d_cache) << 16) |
+            (cpuid2_cache_descriptor(env->cache_info_cpuid2.l1i_cache) << 8) |
+            cpuid2_cache_descriptor(l2);
         break;
+    }
     case 4:
         /* cache info: needed for Core compatibility */
         if (cpu->cache_info_passthrough) {
@@ -4389,6 +4433,8 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             if ((*eax & 31) && cs->nr_cores > 1) {
                 *eax |= (cs->nr_cores - 1) << 26;
             }
+        } else if (!intel) {
+            *eax = *ebx = *ecx = *edx = 0;
         } else {
             *eax = 0;
             switch (count) {
@@ -4691,24 +4737,28 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
         break;
     case 0x80000000:
         *eax = env->cpuid_xlevel;
-        *ebx = env->cpuid_vendor1;
-        *edx = env->cpuid_vendor2;
-        *ecx = env->cpuid_vendor3;
+        /* The vendor's name stands here on AMD's processors only. */
+        *ebx = intel ? 0 : env->cpuid_vendor1;
+        *edx = intel ? 0 : env->cpuid_vendor2;
+        *ecx = intel ? 0 : env->cpuid_vendor3;
         break;
     case 0x80000001:
-        *eax = env->cpuid_version;
+        *eax = intel ? 0 : env->cpuid_version;
         *ebx = 0;
         *ecx = env->features[FEAT_8000_0001_ECX];
         *edx = env->features[FEAT_8000_0001_EDX];
+        /* Intel's processors have SYSCALL in 64-bit mode alone and report it
+         * there alone; compatibility mode does not count. */
+        if (intel && !(env->hflags & HF_CS64_MASK)) {
+            *edx &= ~CPUID_EXT2_SYSCALL;
+        }
 
         /* The Linux kernel checks for the CMPLegacy bit and
          * discards multiple thread information if it is set.
          * So don't set it here for Intel to make Linux guests happy.
          */
         if (cs->nr_cores * cs->nr_threads > 1) {
-            if (env->cpuid_vendor1 != CPUID_VENDOR_INTEL_1 ||
-                env->cpuid_vendor2 != CPUID_VENDOR_INTEL_2 ||
-                env->cpuid_vendor3 != CPUID_VENDOR_INTEL_3) {
+            if (!intel) {
                 *ecx |= 1 << 1;    /* CmpLegacy bit */
             }
         }
@@ -4727,6 +4777,11 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             host_cpuid(index, 0, eax, ebx, ecx, edx);
             break;
         }
+        if (intel) {
+            /* reserved: Intel describes the caches in leaves 2 and 4 */
+            *eax = *ebx = *ecx = *edx = 0;
+            break;
+        }
         *eax = (L1_DTLB_2M_ASSOC << 24) | (L1_DTLB_2M_ENTRIES << 16) | \
                (L1_ITLB_2M_ASSOC <<  8) | (L1_ITLB_2M_ENTRIES);
         *ebx = (L1_DTLB_4K_ASSOC << 24) | (L1_DTLB_4K_ENTRIES << 16) | \
@@ -4738,6 +4793,12 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
         /* cache info (L2 cache) */
         if (cpu->cache_info_passthrough) {
             host_cpuid(index, 0, eax, ebx, ecx, edx);
+            break;
+        }
+        if (intel) {
+            *eax = *ebx = *edx = 0;
+            *ecx = encode_l2_cache_cpuid80000006_intel(
+                env->cache_info_cpuid4.l2_cache);
             break;
         }
         *eax = (AMD_ENC_ASSOC(L2_DTLB_2M_ASSOC) << 28) | \
@@ -5535,6 +5596,10 @@ X86CPU *cpu_x86_init(struct uc_struct *uc)
     cpu->env.cpuid_level = UINT32_MAX;
     cpu->env.cpuid_xlevel = UINT32_MAX;
     cpu->env.cpuid_xlevel2 = UINT32_MAX;
+    /* the defaults of properties that Unicorn does not have */
+    cpu->enable_l3_cache = true;
+    cpu->enable_cpuid_0xb = true;
+    cpu->full_cpuid_auto_level = true;
 
     /* init CPUClass */
     cpu_class_init(uc, cc);

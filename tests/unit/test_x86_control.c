@@ -736,6 +736,139 @@ static void test_x86_umip_and_pcid_are_reported(void)
     }
 }
 
+/* ---- CPUID leaves that only one vendor defines ---- */
+
+typedef struct {
+    uint32_t eax, ebx, ecx, edx;
+} Leaf;
+
+static Leaf ask_cpuid(uc_engine *uc, int place, bool translated, uint32_t eax,
+                      uint32_t ecx)
+{
+    /* mov eax, EAX; mov ecx, ECX; cpuid; hlt */
+    uint8_t code[13] = {0xb8, 0, 0, 0, 0, 0xb9, 0, 0, 0, 0, 0x0f, 0xa2, 0xf4};
+    uint64_t address;
+    Leaf leaf;
+
+    memcpy(code + 1, &eax, 4);
+    memcpy(code + 6, &ecx, 4);
+    /* at level 3 the HLT raises #GP */
+    TEST_CHECK(run(uc, place, translated, code, sizeof(code), &address) ==
+               (place == LONG_LEVEL3 ? 13 : -1));
+    leaf.eax =
+        (uint32_t)read_general(uc, place, UC_X86_REG_RAX, UC_X86_REG_EAX);
+    leaf.ebx =
+        (uint32_t)read_general(uc, place, UC_X86_REG_RBX, UC_X86_REG_EBX);
+    leaf.ecx =
+        (uint32_t)read_general(uc, place, UC_X86_REG_RCX, UC_X86_REG_ECX);
+    leaf.edx =
+        (uint32_t)read_general(uc, place, UC_X86_REG_RDX, UC_X86_REG_EDX);
+    return leaf;
+}
+
+static void test_x86_cpuid_leaves_of_one_vendor(void)
+{
+    /* the bits of the four registers that must have the value */
+    static const struct {
+        const char *name;
+        uc_cpu_x86 model;
+        int place;
+        uint32_t eax, ecx;
+        Leaf mask, value;
+    } cases[] = {
+#define ALL {~0U, ~0U, ~0U, ~0U}
+        {"the largest leaf, Intel", UC_CPU_X86_HASWELL, LONG_MODE, 0x80000000,
+         0, ALL, {0x80000008, 0, 0, 0}},
+        {"the largest leaf, AMD", UC_CPU_X86_EPYC, LONG_MODE, 0x80000000, 0,
+         {0, ~0U, ~0U, ~0U}, {0, 0x68747541, 0x444d4163, 0x69746e65}},
+        {"the largest leaf, Hygon", UC_CPU_X86_DHYANA, LONG_MODE, 0x80000000, 0,
+         {0, ~0U, ~0U, ~0U}, {0, 0x6f677948, 0x656e6975, 0x6e65476e}},
+        /* Bit 31 of EAX is no part of the number on a Pentium III. */
+        {"no extended leaves, leaf 0", UC_CPU_X86_PENTIUM3, PROTECTED,
+         0x80000000, 0, ALL, {3, 0x756e6547, 0x6c65746e, 0x49656e69}},
+        {"no extended leaves, leaf 1", UC_CPU_X86_PENTIUM3, PROTECTED,
+         0x80000001, 0, {~0U, 0, 0, 0}, {0x673, 0, 0, 0}},
+        /* SYSCALL and the signature */
+        {"features in 64-bit code, Intel", UC_CPU_X86_HASWELL, LONG_MODE,
+         0x80000001, 0, {~0U, ~0U, 0, 0x20000800}, {0, 0, 0, 0x20000800}},
+        {"features at level 3, Intel", UC_CPU_X86_HASWELL, LONG_LEVEL3,
+         0x80000001, 0, {~0U, ~0U, 0, 0x20000800}, {0, 0, 0, 0x20000800}},
+        {"features in compatibility mode, Intel", UC_CPU_X86_HASWELL, COMPAT,
+         0x80000001, 0, {~0U, ~0U, 0, 0x20000800}, {0, 0, 0, 0x20000000}},
+        {"features in protected mode, Intel", UC_CPU_X86_HASWELL, PROTECTED,
+         0x80000001, 0, {~0U, ~0U, 0, 0x20000800}, {0, 0, 0, 0x20000000}},
+        {"features in 64-bit code, AMD", UC_CPU_X86_EPYC, LONG_MODE,
+         0x80000001, 0, {~0U, 0, 0, 0x20000800}, {0x800f12, 0, 0, 0x20000800}},
+        {"features in protected mode, AMD", UC_CPU_X86_EPYC, PROTECTED,
+         0x80000001, 0, {~0U, 0, 0, 0x20000800}, {0x800f12, 0, 0, 0x20000800}},
+        /* the caches */
+        {"caches in 80000005, Intel", UC_CPU_X86_HASWELL, LONG_MODE,
+         0x80000005, 0, ALL, {0, 0, 0, 0}},
+        {"caches in 80000005, AMD", UC_CPU_X86_EPYC, LONG_MODE, 0x80000005, 0,
+         ALL, {0x01ff01ff, 0x01ff01ff, 0x20080140, 0x40040140}},
+        {"caches in 80000006, Intel", UC_CPU_X86_HASWELL, LONG_MODE,
+         0x80000006, 0, ALL, {0, 0, 0x10008040, 0}},
+        {"caches in 80000006, AMD", UC_CPU_X86_EPYC, LONG_MODE, 0x80000006, 0,
+         {0, 0, ~0U, ~0U}, {0, 0, 0x02006140, 0x00408140}},
+        {"the third level, AMD", UC_CPU_X86_EPYC, LONG_MODE, 0x8000001d, 3, ALL,
+         {0x163, 0x3c0003f, 0x1fff, 0x6}},
+        {"leaf 2, Intel", UC_CPU_X86_HASWELL, LONG_MODE, 2, 0, ALL,
+         {1, 0, 0x4d, 0x2c30ff}},
+        {"leaf 2, without leaf 4", UC_CPU_X86_PENTIUM3, PROTECTED, 2, 0, ALL,
+         {1, 0, 0, 0x2c307d}},
+        {"leaf 2, AMD", UC_CPU_X86_EPYC, LONG_MODE, 2, 0, ALL, {0, 0, 0, 0}},
+        {"leaf 4, the second level, Intel", UC_CPU_X86_HASWELL, LONG_MODE, 4, 2,
+         ALL, {0x143, 0x3c0003f, 0xfff, 0x1}},
+        {"leaf 4, the third level, Intel", UC_CPU_X86_HASWELL, LONG_MODE, 4, 3,
+         ALL, {0x163, 0x3c0003f, 0x3fff, 0x6}},
+        {"leaf 4, AMD", UC_CPU_X86_EPYC, LONG_MODE, 4, 0, ALL, {0, 0, 0, 0}},
+        {"leaf 4, the second level, AMD", UC_CPU_X86_EPYC, LONG_MODE, 4, 2, ALL,
+         {0, 0, 0, 0}},
+        {"leaf 4, Hygon", UC_CPU_X86_DHYANA, LONG_MODE, 4, 0, ALL,
+         {0, 0, 0, 0}},
+        /* the topology: one processor with one thread */
+        {"leaf 11, threads", UC_CPU_X86_HASWELL, LONG_MODE, 11, 0, ALL,
+         {0, 1, 0x100, 0}},
+        {"leaf 11, cores", UC_CPU_X86_HASWELL, LONG_MODE, 11, 1, ALL,
+         {0, 1, 0x201, 0}},
+        {"leaf 11, no more levels", UC_CPU_X86_HASWELL, LONG_MODE, 11, 2, ALL,
+         {0, 0, 2, 0}},
+        /* A leaf that does not exist gives the last basic one (here that of
+         * XSAVE: components 0 to 2 in 832 bytes) or zeros. */
+        {"beyond the basic leaves, Intel", UC_CPU_X86_HASWELL, LONG_MODE,
+         0x1000, 0, {~0U, 0, ~0U, ~0U}, {7, 0, 832, 0}},
+        {"beyond the extended leaves, Intel", UC_CPU_X86_HASWELL, LONG_MODE,
+         0x80000009, 0, {~0U, 0, ~0U, ~0U}, {7, 0, 832, 0}},
+        {"beyond the basic leaves, AMD", UC_CPU_X86_EPYC, LONG_MODE, 0x1000, 0,
+         ALL, {0, 0, 0, 0}},
+        {"beyond the extended leaves, AMD", UC_CPU_X86_EPYC, LONG_MODE,
+         0x80000fff, 0, ALL, {0, 0, 0, 0}},
+        {"beyond the extended leaves, Hygon", UC_CPU_X86_DHYANA, LONG_MODE,
+         0x80000fff, 0, ALL, {0, 0, 0, 0}},
+#undef ALL
+    };
+    size_t i;
+    int translated;
+
+    for (i = 0; i < COUNT(cases); i++) {
+        for (translated = 0; translated < 2; translated++) {
+            uc_engine *uc = setup(cases[i].place, cases[i].model);
+            const Leaf got = ask_cpuid(uc, cases[i].place, translated != 0,
+                                       cases[i].eax, cases[i].ecx);
+            const Leaf mask = cases[i].mask, want = cases[i].value;
+
+            TEST_CHECK((got.eax & mask.eax) == want.eax &&
+                       (got.ebx & mask.ebx) == want.ebx &&
+                       (got.ecx & mask.ecx) == want.ecx &&
+                       (got.edx & mask.edx) == want.edx);
+            TEST_MSG("%s (%s): %08x %08x %08x %08x", cases[i].name,
+                     translated ? "translated" : "first run", got.eax, got.ebx,
+                     got.ecx, got.edx);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 /* The system can keep the addresses of its tables from programs. */
 static void test_x86_umip(void)
 {
@@ -1163,6 +1296,8 @@ TEST_LIST = {
     {"test_x86_cr4_pke_and_a_page_in_use", test_x86_cr4_pke_and_a_page_in_use},
     {"test_x86_umip_and_pcid_are_reported",
      test_x86_umip_and_pcid_are_reported},
+    {"test_x86_cpuid_leaves_of_one_vendor",
+     test_x86_cpuid_leaves_of_one_vendor},
     {"test_x86_umip", test_x86_umip},
     {"test_x86_pcide", test_x86_pcide},
     {"test_x86_invpcid", test_x86_invpcid},
