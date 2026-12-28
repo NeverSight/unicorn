@@ -21,6 +21,10 @@
 #define have_popcnt have_popcnt_m68k
 #define have_avx1 have_avx1_m68k
 #define have_avx2 have_avx2_m68k
+#define have_aes have_aes_m68k
+#define have_f16c have_f16c_m68k
+#define have_fma have_fma_m68k
+#define have_pclmul have_pclmul_m68k
 #define have_isa have_isa_m68k
 #define have_altivec have_altivec_m68k
 #define have_vsx have_vsx_m68k

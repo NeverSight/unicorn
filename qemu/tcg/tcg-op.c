@@ -5,6 +5,8 @@
  * Modified by NeverD contributors, 2026-12-19: guard exit checks.
  * Modified by NeverD contributors, 2026-12-25: a stop leaves in front of an
  * instruction that can start over, and waits for the end of any other.
+ * Modified by NeverD contributors, 2026-12-27: tcg_gen_x86_ld_vec and
+ * tcg_gen_x86_st_vec.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -3218,6 +3220,64 @@ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
     }
     check_stored(tcg_ctx);
 }
+
+#ifdef TARGET_I386
+/* Whether the block may move vectors between guest memory and the CPU state
+ * at once. Hooks and devices get them in parts of 8 bytes, with the questions
+ * behind each of them. */
+bool tcg_gen_x86_vec_whole(TCGContext *tcg_ctx)
+{
+    uc_engine *uc = tcg_ctx->uc;
+
+    if (!TCG_TARGET_HAS_x86_sse || (uc->hook_mask & UC_MEMORY_HOOKS) ||
+        uc->mapped_mmio_count) {
+        return false;
+    }
+    uc->unwatched_helpers = true;
+    return true;
+}
+
+static void gen_x86_vec(TCGContext *tcg_ctx, TCGOpcode opc, uint64_t vec,
+                        TCGv addr, TCGArg idx, MemOp memop)
+{
+    const bool late = unlikely(tcg_ctx->insn_changed);
+
+    if (late) {
+        gen_insn_state(tcg_ctx, UC_INSN_CHANGED);
+    }
+#if TARGET_LONG_BITS == 32
+    tcg_gen_op3(tcg_ctx, opc, tcgv_i32_arg(tcg_ctx, addr), vec,
+                make_memop_idx(memop, idx));
+#else
+    tcg_gen_op3(tcg_ctx, opc, tcgv_i64_arg(tcg_ctx, addr), vec,
+                make_memop_idx(memop, idx));
+#endif
+    if (late) {
+        gen_insn_state(tcg_ctx, UC_INSN_STARTS_OVER);
+    }
+}
+
+/* Loads the SIZE bytes at ADDR, which are 4, 8, 16 or 32, to the offset OFS
+ * of the CPU state, with zeros up to 16; and stores 16 or 32 from there.
+ * MEMOP is the access to their first 8 bytes. */
+void tcg_gen_x86_ld_vec(TCGContext *tcg_ctx, int ofs, int size, TCGv addr,
+                        TCGArg idx, MemOp memop)
+{
+    tcg_gen_req_mo(tcg_ctx, TCG_MO_LD_LD | TCG_MO_ST_LD);
+    gen_x86_vec(tcg_ctx, INDEX_op_x86_ld_vec, X86_VEC(ofs, size), addr, idx,
+                memop);
+    check_loaded(tcg_ctx);
+}
+
+void tcg_gen_x86_st_vec(TCGContext *tcg_ctx, int ofs, int size, TCGv addr,
+                        TCGArg idx, MemOp memop)
+{
+    tcg_gen_req_mo(tcg_ctx, TCG_MO_LD_ST | TCG_MO_ST_ST);
+    gen_x86_vec(tcg_ctx, INDEX_op_x86_st_vec, X86_VEC(ofs, size), addr, idx,
+                memop);
+    check_stored(tcg_ctx);
+}
+#endif
 
 static void tcg_gen_ext_i32(TCGContext *tcg_ctx, TCGv_i32 ret, TCGv_i32 val, MemOp opc)
 {

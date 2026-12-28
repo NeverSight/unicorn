@@ -3,6 +3,8 @@
  *
  * Copyright (c) 2018 Linaro, Inc.
  *
+ * Modified by NeverD contributors, 2026-12-27: tcg_gen_x86_sse and its kin.
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -272,6 +274,93 @@ void tcg_gen_dup16i_vec(TCGContext *tcg_ctx, TCGv_vec r, uint32_t a)
 {
     do_dupi_vec(tcg_ctx, r, MO_REG, dup_const(MO_16, a));
 }
+
+#ifdef TARGET_I386
+static uint64_t x86_sse_operands(unsigned insn, int dst, int src1, int src2,
+                                 int size)
+{
+    uint64_t operands = X86_SSE_OPERANDS(dst, src1, src2, size);
+
+    if (insn & X86_SSE_IMM || (insn & X86_SSE_SRC1_MASK) == X86_SSE_SRC1_DST) {
+        operands |= X86_SSE_WITH_IMM |
+                    (uint64_t)(insn >> X86_SSE_IMM_SHIFT & 0xff) << 56;
+    }
+    return operands;
+}
+
+/*
+ * The SSE instruction INSN (X86_SSE_*) on the CPU state at the offsets SRC1
+ * and SRC2, executed by the host; its result are 128 bits at DST. All of them
+ * are written by one store, and what is read later may not have been written
+ * by two: a load that does not lie in one store waits for it. The 256 bits of
+ * X86_SSE_SRC1_YMM are read and written by halves for this reason.
+ *
+ * MODEL is the helper that does the same, of the type X86SSEModel, or
+ * X86SSEModelImm for one with an immediate byte or with X86_SSE_SRC1_DST: it
+ * is for blocks whose MXCSR masks every exception, rounds to nearest and
+ * treats denormals as such. X86_SSE_QUIET needs none, and is for every block.
+ * All of this is only for hosts with TCG_TARGET_HAS_x86_sse.
+ */
+void tcg_gen_x86_sse(TCGContext *tcg_ctx, unsigned insn, int dst, int src1,
+                     int src2, const void *model)
+{
+    TCGv_i32 temp = tcg_temp_new_i32(tcg_ctx);
+    TCGv_vec vec = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
+
+    tcg_gen_op5(tcg_ctx, INDEX_op_x86_sse, tcgv_i32_arg(tcg_ctx, temp),
+                tcgv_vec_arg(tcg_ctx, vec),
+                x86_sse_operands(insn, dst, src1, src2, 16), insn,
+                (uintptr_t)model);
+    tcg_temp_free_vec(tcg_ctx, vec);
+    tcg_temp_free_i32(tcg_ctx, temp);
+}
+
+/* One whose second source is the integer VALUE, of 64 bits with X86_SSE_W.
+ * Its model finds it where a second source of 128 bits would be. */
+void tcg_gen_x86_sse_from(TCGContext *tcg_ctx, unsigned insn, int dst, int src1,
+                          TCGv_i64 value, const void *model)
+{
+    TCGv_i32 temp = tcg_temp_new_i32(tcg_ctx);
+    TCGv_vec vec = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
+
+    tcg_gen_op6(
+        tcg_ctx, INDEX_op_x86_sse_from, tcgv_i32_arg(tcg_ctx, temp),
+        tcgv_vec_arg(tcg_ctx, vec), tcgv_i64_arg(tcg_ctx, value),
+        x86_sse_operands(insn, dst, src1, offsetof(CPUX86State, sse_int), 16),
+        insn, (uintptr_t)model);
+    tcg_temp_free_vec(tcg_ctx, vec);
+    tcg_temp_free_i32(tcg_ctx, temp);
+}
+
+/* One that gives an integer, from the source at SRC: MODEL is of the type
+ * X86SSEModel32, whose result is extended with zeros, or X86SSEModel64 with
+ * X86_SSE_W. */
+void tcg_gen_x86_sse_int(TCGContext *tcg_ctx, TCGv_i64 ret, unsigned insn,
+                         int src, const void *model)
+{
+    TCGv_i32 temp = tcg_temp_new_i32(tcg_ctx);
+
+    tcg_gen_op5(tcg_ctx, INDEX_op_x86_sse_int, tcgv_i64_arg(tcg_ctx, ret),
+                tcgv_i32_arg(tcg_ctx, temp),
+                x86_sse_operands(insn, 0, 0, src, insn & X86_SSE_W ? 8 : 4),
+                insn, (uintptr_t)model);
+    tcg_temp_free_i32(tcg_ctx, temp);
+}
+
+/* One that compares two sources: RET becomes ZF, PF and CF at their places in
+ * EFLAGS, which the X86SSEModel MODEL writes into CC_SRC. */
+void tcg_gen_x86_sse_flags(TCGContext *tcg_ctx, TCGv_i32 ret, unsigned insn,
+                           int src1, int src2, const void *model)
+{
+    TCGv_i32 temp = tcg_temp_new_i32(tcg_ctx);
+
+    tcg_gen_op5(tcg_ctx, INDEX_op_x86_sse_flags, tcgv_i32_arg(tcg_ctx, ret),
+                tcgv_i32_arg(tcg_ctx, temp),
+                x86_sse_operands(insn, 0, src1, src2, 0), insn,
+                (uintptr_t)model);
+    tcg_temp_free_i32(tcg_ctx, temp);
+}
+#endif
 
 void tcg_gen_dup8i_vec(TCGContext *tcg_ctx, TCGv_vec r, uint32_t a)
 {

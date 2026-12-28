@@ -6,6 +6,8 @@
  * loops and short runs.
  * Modified by NeverD contributors, 2026-12-25: questions of translated code
  * are answered inline.
+ * Modified by NeverD contributors, 2026-12-27: x86_sse, x86_ld_vec and their
+ * kin.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -165,6 +167,10 @@ bool have_bmi1;
 bool have_popcnt;
 bool have_avx1;
 bool have_avx2;
+bool have_aes;
+bool have_f16c;
+bool have_fma;
+bool have_pclmul;
 
 #ifdef CONFIG_CPUID_H
 static bool have_movbe;
@@ -356,6 +362,7 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define OPC_JCC_long	(0x80 | P_EXT)	/* ... plus condition code */
 #define OPC_JCC_short	(0x70)		/* ... plus condition code */
 #define OPC_JMP_long	(0xe9)
+#define OPC_LAHF	(0x9f)
 #define OPC_JMP_short	(0xeb)
 #define OPC_LEA         (0x8d)
 #define OPC_LZCNT       (0xbd | P_EXT | P_SIMDF3)
@@ -375,6 +382,10 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define OPC_MOVDQU_VxWx (0x6f | P_EXT | P_SIMDF3)
 #define OPC_MOVDQU_WxVx (0x7f | P_EXT | P_SIMDF3)
 #define OPC_MOVQ_VqWq   (0x7e | P_EXT | P_SIMDF3)
+#define OPC_MOVSD_VqMq  (0x10 | P_EXT | P_SIMDF2)
+#define OPC_MOVSS_VdMd  (0x10 | P_EXT | P_SIMDF3)
+#define OPC_MOVUPS_VxWx (0x10 | P_EXT)
+#define OPC_MOVUPS_WxVx (0x11 | P_EXT)
 #define OPC_MOVQ_WqVq   (0xd6 | P_EXT | P_DATA16)
 #define OPC_MOVSBL	(0xbe | P_EXT)
 #define OPC_MOVSWL	(0xbf | P_EXT)
@@ -496,7 +507,10 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define OPC_VPSRAVD     (0x46 | P_EXT38 | P_DATA16)
 #define OPC_VPSRLVD     (0x45 | P_EXT38 | P_DATA16)
 #define OPC_VPSRLVQ     (0x45 | P_EXT38 | P_DATA16 | P_REXW)
+#define OPC_VSTMXCSR    (0xae | P_EXT) /* /3 */
 #define OPC_VZEROUPPER  (0x77 | P_EXT)
+#define OPC_VEXTRACTI128 (0x39 | P_EXT3A | P_DATA16 | P_VEXL)
+#define OPC_VINSERTI128 (0x38 | P_EXT3A | P_DATA16 | P_VEXL)
 #define OPC_XCHG_ax_r32	(0x90)
 
 #define OPC_GRP3_Eb	(0xf6 | P_REXB_RM)
@@ -1797,6 +1811,200 @@ static void tcg_out_question_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
     tcg_out_jmp(s, l->raddr);
 }
 
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+static void tcg_out_sse_load(TCGContext *s, int reg, intptr_t ofs)
+{
+    tcg_out_vex_modrm_offset(s, OPC_MOVUPS_VxWx, reg, 0, TCG_AREG0, ofs);
+}
+
+/* 256 bits by halves, as they were stored. */
+static void tcg_out_sse_load_ymm(TCGContext *s, int reg, intptr_t ofs)
+{
+    tcg_out_sse_load(s, reg, ofs);
+    tcg_out_vex_modrm_offset(s, OPC_VINSERTI128, reg, reg, TCG_AREG0, ofs + 16);
+    tcg_out8(s, 1);
+}
+
+/* The instruction itself, with its operands in the CPU state and its result
+ * in REG. VEC is a vector to work with, or REG. INPUT is the register of an
+ * integer that takes the place of the second source, or -1. */
+static void tcg_out_sse_insn(TCGContext *s, int reg, TCGReg vec, int input,
+                             uint64_t operands, unsigned insn, intptr_t src3)
+{
+    static const int prefixes[] = {0, P_DATA16, P_SIMDF3, P_SIMDF2};
+    const intptr_t dst = operands & 0xffff;
+    const intptr_t src1 = (operands >> 16) & 0xffff;
+    const intptr_t src2 = (operands >> 32) & 0xffff;
+    const int prefix = (insn & X86_SSE_PREFIX_MASK) >> X86_SSE_PREFIX_SHIFT;
+    const int opc = (insn & 0xff) | prefixes[prefix] |
+                    (insn & X86_SSE_0F38   ? P_EXT38
+                     : insn & X86_SSE_0F3A ? P_EXT3A
+                                           : P_EXT) |
+                    (insn & X86_SSE_W ? P_REXW : 0);
+    /* No vector is live here, see tcg_out_x86_sse. */
+    const TCGReg other = vec == TCG_REG_XMM0 ? TCG_REG_XMM1 : TCG_REG_XMM0;
+    int first = vec;
+
+    switch (insn & X86_SSE_SRC1_MASK) {
+    case X86_SSE_SRC1_NONE:
+        first = 0;
+        break;
+    case X86_SSE_SRC1_DST:
+        first = other;
+        tcg_out_sse_load(s, vec, dst);
+        tcg_out_sse_load(s, first, src1);
+        break;
+    case X86_SSE_SRC1_YMM:
+        tcg_out_sse_load_ymm(s, vec, src1);
+        tcg_out_sse_load_ymm(s, other, src2);
+        tcg_out_vex_modrm(s, opc | P_VEXL, reg, vec, other);
+        return;
+    default:
+        tcg_out_sse_load(s, vec, src1);
+        break;
+    }
+    if (insn & X86_SSE_SRC3) {
+        tcg_out_sse_load(s, other, src3);
+    }
+    if (insn & X86_SSE_GROUP) {
+        tcg_out_sse_load(s, vec, src2);
+        tcg_out_vex_modrm(s, opc, insn >> X86_SSE_GROUP_SHIFT & 7, vec, vec);
+    } else if (insn & X86_SSE_SRC2_REG) {
+        tcg_out_sse_load(s, other, src2);
+        tcg_out_vex_modrm(s, opc, reg, first, other);
+    } else if (input >= 0) {
+        tcg_out_vex_modrm(s, opc, reg, first, input);
+    } else {
+        tcg_out_vex_modrm_offset(s, opc, reg, first, TCG_AREG0, src2);
+    }
+    if (insn & X86_SSE_IMM) {
+        tcg_out8(s, insn >> X86_SSE_IMM_SHIFT);
+    } else if (insn & X86_SSE_SRC3) {
+        tcg_out8(s, LOWREGMASK(other) << 4);
+    }
+}
+
+/*
+ * An SSE instruction of the guest, executed by the host on the CPU state.
+ * The host raises the exceptions that the guest would. Only those are looked
+ * for that are news to the guest: the others of the host's sticky flags are
+ * left as they are, since loading MXCSR costs more than the instruction. The
+ * helper out of line finds out what the news are, from the operands as they
+ * were: nothing is stored before the check.
+ */
+static void tcg_out_x86_sse(TCGContext *s, TCGOpcode op, const TCGArg *args)
+{
+    const bool from = op == INDEX_op_x86_sse_from;
+    const uint64_t operands = args[2 + from];
+    const unsigned insn = args[3 + from];
+    const uintptr_t model = args[4 + from];
+    const int input = from ? (int)args[2] : -1;
+    TCGLabelQemuLdst *label;
+    TCGReg temp = args[1], vec = TCG_REG_XMM0;
+    int result = args[0];
+    int i;
+
+    if (op == INDEX_op_x86_sse || from) {
+        temp = args[0];
+        vec = args[1];
+        result = -1;
+    }
+    /* A vector is loaded, used and stored by the operations of one
+     * instruction, never kept across another. */
+    for (i = TCG_REG_XMM0; i <= TCG_REG_XMM15; i++) {
+        tcg_debug_assert(!s->reg_to_temp[i] || (result < 0 && i == vec));
+    }
+
+    tcg_out_sse_insn(s, op == INDEX_op_x86_sse_int ? result : vec, vec, input,
+                     operands, insn, model);
+    if (op == INDEX_op_x86_sse_flags) {
+        /* AH becomes SF, ZF, 0, AF, 0, PF, 1, CF; SF and AF are clear. */
+        tcg_debug_assert(result == TCG_REG_EAX);
+        tcg_out8(s, OPC_LAHF);
+        tcg_out_modrm(s, OPC_MOVZBL, TCG_REG_EAX, TCG_REG_ESP); /* AH */
+        tgen_arithi(s, ARITH_AND, TCG_REG_EAX, 0x45, 0);
+    }
+
+    label = NULL;
+    if (!(insn & X86_SSE_QUIET)) {
+        tcg_out_vex_modrm_offset(s, OPC_VSTMXCSR, 3, 0, TCG_AREG0,
+                                 offsetof(CPUX86State, sse_csr));
+        tcg_out_modrm_offset(s, OPC_MOVL_GvEv, temp, TCG_AREG0,
+                             offsetof(CPUX86State, sse_news));
+        tcg_out_modrm_offset(s, OPC_TESTL, temp, TCG_AREG0,
+                             offsetof(CPUX86State, sse_csr));
+        label = new_ldst_label(s);
+        label->sse_operands = operands;
+        label->sse_model = model;
+        label->sse_input = input;
+        label->sse_result = result;
+        label->sse_live = 0;
+        for (i = 0; i < 16; i++) {
+            if (i != temp && i != result && s->reg_to_temp[i] &&
+                tcg_regset_test_reg(s->tcg_target_call_clobber_regs, i)) {
+                tcg_regset_set_reg(label->sse_live, i);
+            }
+        }
+        tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
+        label->label_ptr[0] = s->code_ptr;
+        s->code_ptr += 4;
+    }
+    if (result < 0) {
+        tcg_out_vex_modrm_offset(s, OPC_MOVUPS_WxVx, vec, 0, TCG_AREG0,
+                                 operands & 0xffff);
+    }
+    if ((insn & X86_SSE_SRC1_MASK) == X86_SSE_SRC1_YMM) {
+        tcg_out_vex_modrm_offset(s, OPC_VEXTRACTI128, vec, 0, TCG_AREG0,
+                                 (operands & 0xffff) + 16);
+        tcg_out8(s, 1);
+        /* for the SSE code of helpers */
+        tcg_out_vex_opc(s, OPC_VZEROUPPER, 0, 0, 0, 0);
+    }
+    if (label) {
+        label->raddr = s->code_ptr;
+    }
+}
+
+static void tcg_out_sse_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+{
+    /* in the area for arguments on the stack, behind what a callee may use */
+    enum { Save = 32 };
+    int ofs = Save;
+    int i;
+
+    tcg_patch32(l->label_ptr[0], s->code_ptr - l->label_ptr[0] - 4);
+    for (i = 0; i < 16; i++) {
+        if (tcg_regset_test_reg(l->sse_live, i)) {
+            tcg_out_st(s, TCG_TYPE_I64, i, TCG_REG_CALL_STACK, ofs);
+            ofs += 8;
+        }
+    }
+    tcg_debug_assert(ofs <= TCG_STATIC_CALL_ARGS_SIZE);
+    if (l->sse_input >= 0) {
+        tcg_out_st(s, TCG_TYPE_I64, l->sse_input, TCG_AREG0,
+                   offsetof(CPUX86State, sse_int));
+    }
+    tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
+    tcg_out_movi(s, TCG_TYPE_I64, tcg_target_call_iarg_regs[1],
+                 l->sse_operands);
+    tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[2], l->sse_model);
+    tcg_out_branch(s, 1,
+                   l->sse_result < 0 ? (tcg_insn_unit *)x86_sse_news
+                                     : (tcg_insn_unit *)x86_sse_news_value);
+    if (l->sse_result >= 0) {
+        tcg_out_mov(s, TCG_TYPE_I64, l->sse_result, TCG_REG_EAX);
+    }
+    ofs = Save;
+    for (i = 0; i < 16; i++) {
+        if (tcg_regset_test_reg(l->sse_live, i)) {
+            tcg_out_ld(s, TCG_TYPE_I64, i, TCG_REG_CALL_STACK, ofs);
+            ofs += 8;
+        }
+    }
+    tcg_out_jmp(s, l->raddr);
+}
+#endif
+
 /* helper signature: helper_ret_ld_mmu(CPUState *env, target_ulong addr,
  *                                     int mmu_idx, uintptr_t ra)
  */
@@ -2214,6 +2422,84 @@ static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
         tcg_abort();
     }
 }
+
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+/* A vector of 4 to 32 bytes, between guest memory and the CPU state. There it
+ * is written by stores of 16 bytes, the first with zeros behind the others,
+ * as tcg_gen_x86_sse wants it. The registers are free: this is an operation
+ * that clobbers what calls do. */
+static void tcg_out_x86_vec(TCGContext *s, const TCGArg *args, bool is_ld)
+{
+    const TCGMemOpIdx oi = args[2];
+    const intptr_t ofs = X86_VEC_OFS(args[1]);
+    const int size = X86_VEC_SIZE(args[1]);
+    const int load = size == 4   ? OPC_MOVSS_VdMd
+                     : size == 8 ? OPC_MOVSD_VqMq
+                                 : OPC_MOVUPS_VxWx;
+    tcg_insn_unit *label_ptr[2];
+    TCGLabelQemuLdst *label;
+    int i;
+
+    tcg_out_tlb_load(s, args[0], 0, get_mmuidx(oi), get_memop(oi), label_ptr,
+                     is_ld ? offsetof(CPUTLBEntry, addr_read)
+                           : offsetof(CPUTLBEntry, addr_write));
+    for (i = 0; i < size; i += 16) {
+        if (is_ld) {
+            tcg_out_vex_modrm_offset(s, load, TCG_REG_XMM0 + i / 16, 0,
+                                     TCG_REG_L1, i);
+        } else {
+            tcg_out_sse_load(s, TCG_REG_XMM0 + i / 16, ofs + i);
+        }
+    }
+    for (i = 0; i < size; i += 16) {
+        tcg_out_vex_modrm_offset(s, OPC_MOVUPS_WxVx, TCG_REG_XMM0 + i / 16, 0,
+                                 is_ld ? TCG_AREG0 : TCG_REG_L1,
+                                 is_ld ? ofs + i : i);
+    }
+
+    label = new_ldst_label(s);
+    label->is_ld = is_ld;
+    label->oi = oi;
+    label->vec = args[1];
+    label->raddr = s->code_ptr;
+    label->label_ptr[0] = label_ptr[0];
+}
+
+/* The operand of a scalar is loaded as an integer. */
+static void tcg_out_x86_vec_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+{
+    const bool scalar = X86_VEC_SIZE(l->vec) < 16;
+    void *helper = l->is_ld ? x86_ld_vec_slow : x86_st_vec_slow;
+    int arg = 2;
+
+    tcg_patch32(l->label_ptr[0], s->code_ptr - l->label_ptr[0] - 4);
+    tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
+    /* The second argument is already loaded with the address.  */
+    if (scalar) {
+        tcg_debug_assert(l->is_ld);
+        helper = qemu_ld_helpers[get_memop(l->oi) & (MO_BSWAP | MO_SIZE)];
+    } else {
+        tcg_out_movi(s, TCG_TYPE_I64, tcg_target_call_iarg_regs[arg++], l->vec);
+    }
+    tcg_out_movi(s, TCG_TYPE_I32, tcg_target_call_iarg_regs[arg++], l->oi);
+    if (arg < ARRAY_SIZE(tcg_target_call_iarg_regs)) {
+        tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[arg],
+                     (uintptr_t)l->raddr);
+    } else {
+        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_RAX, (uintptr_t)l->raddr);
+        tcg_out_st(s, TCG_TYPE_PTR, TCG_REG_RAX, TCG_REG_ESP,
+                   TCG_TARGET_CALL_STACK_OFFSET);
+    }
+    tcg_out_call(s, helper);
+    if (scalar) {
+        tcg_out_vex_modrm(s, OPC_MOVD_VyEy + P_REXW, TCG_REG_XMM0, 0,
+                          TCG_REG_RAX);
+        tcg_out_vex_modrm_offset(s, OPC_MOVUPS_WxVx, TCG_REG_XMM0, 0, TCG_AREG0,
+                                 X86_VEC_OFS(l->vec));
+    }
+    tcg_out_jmp(s, l->raddr);
+}
+#endif
 
 /* XXX: qemu_ld and qemu_st could be modified to clobber only EDX and
    EAX. It will be useful once fixed registers globals are less
@@ -2780,6 +3066,18 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
     case INDEX_op_mb:
         tcg_out_mb(s, a0);
         break;
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+    case INDEX_op_x86_sse:
+    case INDEX_op_x86_sse_from:
+    case INDEX_op_x86_sse_int:
+    case INDEX_op_x86_sse_flags:
+        tcg_out_x86_sse(s, opc, args);
+        break;
+    case INDEX_op_x86_ld_vec:
+    case INDEX_op_x86_st_vec:
+        tcg_out_x86_vec(s, args, opc == INDEX_op_x86_ld_vec);
+        break;
+#endif
     case INDEX_op_mov_i32:  /* Always emitted via tcg_out_mov.  */
     case INDEX_op_mov_i64:
     case INDEX_op_movi_i32: /* Always emitted via tcg_out_movi.  */
@@ -3105,10 +3403,29 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
     static const TCGTargetOpDef x_x_x_x
         = { .args_ct_str = { "x", "x", "x", "x" } };
     static const TCGTargetOpDef x_r = { .args_ct_str = { "x", "r" } };
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+    static const TCGTargetOpDef a_r = { .args_ct_str = { "a", "r" } };
+    static const TCGTargetOpDef r_x = { .args_ct_str = { "r", "x" } };
+    static const TCGTargetOpDef er_x_r = { .args_ct_str = { "&r", "x", "r" } };
+    static const TCGTargetOpDef L = { .args_ct_str = { "L" } };
+#endif
 
     switch (op) {
     case INDEX_op_goto_ptr:
         return &r;
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+    case INDEX_op_x86_sse:
+        return &r_x;
+    case INDEX_op_x86_sse_from:
+        return &er_x_r;
+    case INDEX_op_x86_sse_int:
+        return &r_r;
+    case INDEX_op_x86_sse_flags:
+        return &a_r;
+    case INDEX_op_x86_ld_vec:
+    case INDEX_op_x86_st_vec:
+        return &L;
+#endif
 
     case INDEX_op_ld8u_i32:
     case INDEX_op_ld8u_i64:
@@ -3935,6 +4252,10 @@ static void tcg_target_detect_features(void)
             if ((xcrl & 6) == 6) {
                 have_avx1 = (c & bit_AVX) != 0;
                 have_avx2 = (b7 & bit_AVX2) != 0;
+                have_aes = have_avx1 && (c & bit_AES);
+                have_f16c = have_avx1 && (c & bit_F16C);
+                have_fma = have_avx1 && (c & bit_FMA);
+                have_pclmul = have_avx1 && (c & bit_PCLMUL);
             }
         }
     }

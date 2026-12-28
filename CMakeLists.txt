@@ -434,6 +434,12 @@ else()
     foreach(target IN LISTS qemu_targets)
         unicorn_generate_config_header("${target}/config-target")
     endforeach()
+    if(UNICORN_TARGET_ARCH STREQUAL "i386" AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+        # The x87 rounds a result twice: to its own 64 bits, then to those of
+        # the type. Arithmetic that the host does for the guest needs SSE2.
+        # Callers need not have aligned the stack for that.
+        list(APPEND UNICORN_CFLAGS -msse2 -mfpmath=sse -mstackrealign)
+    endif()
     add_compile_options(
         ${UNICORN_CFLAGS}
         # QEMU's configure requires wrapping signed arithmetic and shifts.
@@ -1332,6 +1338,8 @@ if(UNICORN_HAS_X86)
         test_x86_cmpxchg_flags
         test_x86_resume_flag
         test_x86_operand_sizes
+        test_x86_sse_host
+        test_x86_vector_memory
         test_x86_null_selectors
         test_x86_segment_limits
         test_x86_segment_write_requests
@@ -1444,6 +1452,7 @@ list(APPEND UNICORN_TEST_FILE
     test_code_page_end
     test_device_unmap
     test_division_overflow
+    test_host_float_modes
     test_operand_taken_away
     test_snapshot_stores
     test_callback_flags

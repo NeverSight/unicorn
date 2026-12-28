@@ -32,6 +32,10 @@ have_bmi1 \
 have_popcnt \
 have_avx1 \
 have_avx2 \
+have_aes \
+have_f16c \
+have_fma \
+have_pclmul \
 have_isa \
 have_altivec \
 have_vsx \

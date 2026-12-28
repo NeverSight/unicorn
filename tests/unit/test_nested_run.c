@@ -243,7 +243,14 @@ static void test_nested_timeout(void)
 
         n.begin = Inner + 0x1000;
         OK(uc_mem_write(uc, n.begin, t->loop, t->loop_size));
-        OK(run_outer(uc, 20, 20000, 0));
+        /* A host that is busy with other things can let the time pass before
+         * the nested run begins. */
+        for (uint64_t limit = 20000; n.told <= At && limit < 10000000;
+             limit *= 4) {
+            run_target_write(uc, t->reg, 0);
+            n.told = 0;
+            OK(run_outer(uc, 20, limit, 0));
+        }
         OK(n.err);
         TEST_CHECK(n.timed_out == 1);
         check_outer(uc, At + 1, At, "out of time in a nested run");

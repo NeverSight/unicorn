@@ -1,4 +1,5 @@
-/* Original VEX upper-bit regression, NeverD contributors, 2026-12-21.
+/* Original VEX upper-bit regression, NeverD contributors, 2026-12-21,
+ * 2026-12-27.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 #include <string.h>
@@ -73,5 +74,58 @@ static void VexClearsWhatItWrites(void)
     TEST_CASE(NULL);
 }
 
+/* VZEROUPPER and VZEROALL clear the registers that the code can name: in 32-bit
+ * code of a 64-bit system registers 8 to 15 keep what they have. */
+static void CompatibilityCodeClearsEight(void)
+{
+    static const uint64_t Table[] = {0, 0x00cf9a000000ffffull /* 32 bits */};
+    /* push 8; push Code + 0x100; retfq */
+    static const uint8_t Enter[] = {0x6a, 0x08, 0x68, 0x00, 0x11,
+                                    0x00, 0x00, 0x48, 0xcb};
+    static const uint8_t Clear[2][3] = {{0xc5, 0xf8, 0x77}, {0xc5, 0xfc, 0x77}};
+    static const int Models[] = {UC_CPU_X86_HASWELL, UC_CPU_X86_APX};
+
+    for (int Case = 0; Case < 4; Case++) {
+        const bool All = Case & 1;
+        const int Size = Case & 2 ? 64 : 32;
+        uint64_t Rsp = Data + 0x800, Ones[8], Value[8];
+        uc_x86_mmr Gdtr = {0, Data, sizeof(Table) - 1, 0};
+        uc_engine *UC = NULL;
+
+        TEST_CASE(All ? "vzeroall" : "vzeroupper");
+        memset(Ones, 0xff, sizeof(Ones));
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
+        OK(uc_ctl_set_cpu_model(UC, Models[Case >> 1]));
+        OK(uc_mem_map(UC, Code, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(UC, Data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+        OK(uc_mem_write(UC, Data, Table, sizeof(Table)));
+        OK(uc_mem_write(UC, Code, Enter, sizeof(Enter)));
+        OK(uc_mem_write(UC, Code + 0x100, Clear[All], sizeof(Clear[All])));
+        OK(uc_reg_write(UC, UC_X86_REG_GDTR, &Gdtr));
+        OK(uc_reg_write(UC, UC_X86_REG_RSP, &Rsp));
+        for (int R = 0; R < 16; R++) {
+            OK(uc_reg_write(
+                UC, (Size == 64 ? UC_X86_REG_ZMM0 : UC_X86_REG_YMM0) + R,
+                Ones));
+        }
+        OK(uc_emu_start(UC, Code, Code + 0x100 + sizeof(Clear[All]), 0, 0));
+        for (int R = 0; R < 16; R++) {
+            const int Kept = R >= 8 ? Size / 8 : All ? 0 : 2;
+
+            OK(uc_reg_read(UC,
+                           (Size == 64 ? UC_X86_REG_ZMM0 : UC_X86_REG_YMM0) + R,
+                           Value));
+            for (int I = 0; I < Size / 8; I++) {
+                TEST_CHECK(Value[I] == (I < Kept ? UINT64_MAX : 0));
+                TEST_MSG("register %d, bits from %d: %" PRIx64, R, I * 64,
+                         Value[I]);
+            }
+        }
+        OK(uc_close(UC));
+    }
+    TEST_CASE(NULL);
+}
+
 TEST_LIST = {{"VexClearsWhatItWrites", VexClearsWhatItWrites},
+             {"CompatibilityCodeClearsEight", CompatibilityCodeClearsEight},
              {NULL, NULL}};

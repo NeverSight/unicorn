@@ -14,7 +14,8 @@
  * engine begins with.
  * Modified by NeverD contributors, 2026-12-27: what the interpreter finds in
  * the victim table; what host loops know of the memory they go through; the
- * state begins at a cache line.
+ * state begins at a cache line; MXCSR for SSE instructions that the host
+ * executes; MPX in use is no part of the block's key.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -248,7 +249,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define HF_SMAP_SHIFT       23 /* CR4.SMAP */
 #define HF_IOBPT_SHIFT      24 /* an io breakpoint enabled */
 #define HF_MPX_EN_SHIFT     25 /* MPX Enabled (CR4+XCR0+BNDCFGx) */
-#define HF_MPX_IU_SHIFT     26 /* BND registers in-use */
+#define HF_MXCSR_SHIFT      26 /* MXCSR rounds not to nearest, DAZ or FZ */
 #define HF_AVX_EN_SHIFT     27 /* CR4.OSXSAVE and XCR0.SSE/YMM */
 #define HF_APX_EN_SHIFT     28 /* APX_F, CR4.OSXSAVE and XCR0[19] */
 #define HF_AVX512_EN_SHIFT  29 /* AVX-512F, CR4.OSXSAVE and full XCR0 state */
@@ -279,7 +280,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define HF_SMAP_MASK         (1 << HF_SMAP_SHIFT)
 #define HF_IOBPT_MASK        (1 << HF_IOBPT_SHIFT)
 #define HF_MPX_EN_MASK       (1 << HF_MPX_EN_SHIFT)
-#define HF_MPX_IU_MASK       (1 << HF_MPX_IU_SHIFT)
+#define HF_MXCSR_MASK        (1 << HF_MXCSR_SHIFT)
 #define HF_AVX_EN_MASK       (1 << HF_AVX_EN_SHIFT)
 #define HF_APX_EN_MASK       (1 << HF_APX_EN_SHIFT)
 #define HF_AVX512_EN_MASK    (1 << HF_AVX512_EN_SHIFT)
@@ -296,6 +297,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define HF2_MPX_PR_SHIFT         5 /* BNDCFGx.BNDPRESERVE */
 #define HF2_NPT_SHIFT            6 /* Nested Paging enabled */
 #define HF2_IGNNE_SHIFT          7 /* Ignore CR0.NE=0 */
+#define HF2_MPX_IU_SHIFT         8 /* BND registers in-use */
 
 #define HF2_GIF_MASK            (1 << HF2_GIF_SHIFT)
 #define HF2_HIF_MASK            (1 << HF2_HIF_SHIFT)
@@ -305,6 +307,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define HF2_MPX_PR_MASK         (1 << HF2_MPX_PR_SHIFT)
 #define HF2_NPT_MASK            (1 << HF2_NPT_SHIFT)
 #define HF2_IGNNE_MASK          (1 << HF2_IGNNE_SHIFT)
+#define HF2_MPX_IU_MASK         (1 << HF2_MPX_IU_SHIFT)
 
 #define CR0_PE_SHIFT 0
 #define CR0_MP_SHIFT 1
@@ -2337,8 +2340,19 @@ typedef struct CPUX86State {
     float_status mmx_status; /* for 3DNow! float ops */
     float_status sse_status;
     uint32_t mxcsr;
-    ZMMReg xmm_regs[CPU_NB_REGS == 8 ? 8 : 32];
-    ZMMReg xmm_t0;
+    /*
+     * The host has executed an SSE instruction of the guest, and x86_sse_news
+     * does it instead if one of these bits is set in the host's MXCSR: a flag
+     * that MXCSR does not have yet, or a mode, which a callback can change.
+     * While MXCSR has a mode itself, for which the block may not have been
+     * translated, a mask is among them. The host's MXCSR has it always.
+     */
+    uint32_t sse_news;
+    uint32_t sse_csr; /* the host's MXCSR behind such an instruction */
+    uint64_t sse_int; /* the integer that one converts */
+    /* Translated code moves 128 bits of them at once. */
+    ZMMReg QEMU_ALIGN(16, xmm_regs[CPU_NB_REGS == 8 ? 8 : 32]);
+    ZMMReg QEMU_ALIGN(16, xmm_t0);
     MMXReg mmx_t0;
 
     /*
@@ -3170,8 +3184,30 @@ static inline bool cpu_vmx_maybe_enabled(CPUX86State *env)
            ((env->cr[4] & CR4_VMXE_MASK) || (env->hflags & HF_SMM_MASK));
 }
 
+/* cputlb.c: what translated code calls for a vector in memory */
+void x86_ld_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
+                     uint32_t oi, uintptr_t ra);
+void x86_st_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
+                     uint32_t oi, uintptr_t ra);
+
 /* fpu_helper.c */
 void update_fp_status(CPUX86State *env);
+/* MXCSR after a reset, and the host's while translated code runs */
+#define X86_MXCSR_RESET 0x1f80
+
+/*
+ * The helpers of SSE instructions. One reads and writes D, or it writes the
+ * flags of a comparison into CC_SRC. One with an immediate byte finds behind D
+ * what the destination holds.
+ */
+typedef void X86SSEModel(CPUX86State *env, ZMMReg *d, ZMMReg *s);
+typedef void X86SSEModelImm(CPUX86State *env, ZMMReg *d, ZMMReg *s,
+                            uint32_t imm);
+typedef int32_t X86SSEModel32(CPUX86State *env, ZMMReg *s);
+typedef int64_t X86SSEModel64(CPUX86State *env, ZMMReg *s);
+void x86_sse_news(CPUX86State *env, uint64_t operands, const void *model);
+uint64_t x86_sse_news_value(CPUX86State *env, uint64_t operands,
+                            const void *model);
 void update_mxcsr_status(CPUX86State *env);
 void update_mxcsr_from_sse_status(CPUX86State *env);
 void x86_raise_simd_exceptions(CPUX86State *env, uint32_t raised,

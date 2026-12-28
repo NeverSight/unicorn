@@ -21,7 +21,8 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
-/* Modified by NeverD contributors, 2026-12-25: TCG_TARGET_HAS_QUESTIONS. */
+/* Modified by NeverD contributors, 2026-12-25: TCG_TARGET_HAS_QUESTIONS.
+ * Modified by NeverD contributors, 2026-12-27: TCG_TARGET_HAS_x86_sse. */
 
 #ifndef I386_TCG_TARGET_H
 #define I386_TCG_TARGET_H
@@ -104,6 +105,11 @@ extern bool have_bmi1;
 extern bool have_popcnt;
 extern bool have_avx1;
 extern bool have_avx2;
+/* the VEX forms of these, for x86_sse */
+extern bool have_aes;
+extern bool have_f16c;
+extern bool have_fma;
+extern bool have_pclmul;
 
 /* optional instructions */
 #define TCG_TARGET_HAS_div2_i32         1
@@ -236,6 +242,11 @@ static inline void tb_target_set_jmp_target(uintptr_t tc_ptr,
 #if TCG_TARGET_REG_BITS == 64
 /* tcg_out_question */
 #define TCG_TARGET_HAS_QUESTIONS
+#ifdef TARGET_I386
+/* An SSE instruction of an x86 guest is one of the host, in its VEX form. */
+#define TCG_TARGET_HAS_x86_sse          have_avx1
+#define TCG_TARGET_SSE_SLOW_PATH
+#endif
 #endif
 #define TCG_TARGET_NEED_POOL_LABELS
 
