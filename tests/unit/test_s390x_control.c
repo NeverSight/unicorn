@@ -571,6 +571,31 @@ static void test_s390x_invalid_psw(void)
     RUN(Programs);
 }
 
+/* A status word with the wait bit: no instruction runs until there is an
+ * interruption, and here is none. */
+static void test_s390x_wait(void)
+{
+    static const struct program Programs[] = {
+        {.name = "LPSWE",
+         .length = 4,
+         .code = {0xb2, 0xb2, 0x40, 0x00},
+         .data = {0, 0x02, 0, 0x01, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20,
+                  0x40},
+         .end_mask = UINT64_C(0x0002000000000000) | AMODE64,
+         .end = Next,
+         .until = Next + 2},
+        {.name = "LPSW",
+         .length = 4,
+         .code = {0x82, 0x00, 0x40, 0x00},
+         .data = {0, 0x0a, 0, 0, 0x80, 0, 0x20, 0x40},
+         .end_mask = UINT64_C(0x0002000000000000) | AMODE31,
+         .end = Next,
+         .until = Next + 2},
+    };
+
+    RUN(Programs);
+}
+
 TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
              {"test_s390x_extract_psw", test_s390x_extract_psw},
              {"test_s390x_execute_operands", test_s390x_execute_operands},
@@ -579,4 +604,5 @@ TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
              {"test_s390x_long_operands", test_s390x_long_operands},
              {"test_s390x_load_psw", test_s390x_load_psw},
              {"test_s390x_invalid_psw", test_s390x_invalid_psw},
+             {"test_s390x_wait", test_s390x_wait},
              {NULL, NULL}};

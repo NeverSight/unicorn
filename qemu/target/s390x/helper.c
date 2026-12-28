@@ -6,7 +6,7 @@
  *  Modified by NeverD contributors, 2026-12-23: the names of the multiply
  *  condition codes.
  *  Modified by NeverD contributors, 2026-12-27: status words that are not
- *  valid.
+ *  valid; the wait state.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -88,6 +88,9 @@ static inline bool is_special_wait_psw(uint64_t psw_addr)
 
 void s390_handle_wait(S390CPU *cpu)
 {
+    // Unicorn: nothing interrupts the wait, the run ends.
+    CPU(cpu)->halted = 1;
+    CPU(cpu)->exception_index = EXCP_HLT;
 #if 0
     CPUState *cs = CPU(cpu);
 
