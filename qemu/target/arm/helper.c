@@ -13,7 +13,8 @@
    are made when they are looked up; registers of Hyp mode; the modes and PMCR
    that the API writes; the secure state has no EL2; SCTLR.A; PAN, WXN, UWXN
    and SIF in AArch32 state; the walk of the long descriptors; the size of a
-   page of two stages; what address translation instructions report. */
+   page of two stages; what address translation instructions report; the
+   illegal execution state. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -11839,6 +11840,9 @@ static uint32_t rebuild_hflags_a32(CPUARMState *env, int fp_el,
     if (arm_sctlr(env, arm_current_el(env)) & SCTLR_A) {
         FIELD_DP32(flags, TBFLAG_ANY, ALIGN_MEM, 1, flags);
     }
+    if ((env->uncached_cpsr & CPSR_IL) && arm_feature(env, ARM_FEATURE_V8)) {
+        FIELD_DP32(flags, TBFLAG_ANY, PSTATE_IL, 1, flags);
+    }
 
     if (arm_el_is_aa64(env, 1)) {
         FIELD_DP32(flags, TBFLAG_A32, VFPEN, 1, flags);
@@ -11892,6 +11896,9 @@ static uint32_t rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
 
     if (sctlr & SCTLR_A) {
         FIELD_DP32(flags, TBFLAG_ANY, ALIGN_MEM, 1, flags);
+    }
+    if (env->pstate & PSTATE_IL) {
+        FIELD_DP32(flags, TBFLAG_ANY, PSTATE_IL, 1, flags);
     }
 
     if (arm_cpu_data_is_big_endian_a64(el, sctlr)) {

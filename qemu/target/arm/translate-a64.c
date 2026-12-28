@@ -27,7 +27,7 @@
  * instruction leaves the run; the end of a run calls no WFI hook.
  * Modified by NeverD contributors, 2026-12-27: system registers are looked up
  * by the CPU; FCVTZS to halves; scalar pairwise operations on halves; a
- * misaligned PC; SCTLR.A. */
+ * misaligned PC; SCTLR.A; the illegal execution state. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -14755,6 +14755,13 @@ static void disas_a64_insn(CPUARMState *env, DisasContext *s)
 
     s->fp_access_checked = false;
 
+    if (unlikely(s->pstate_il)) {
+        /* In front of the exceptions of the instruction itself */
+        gen_exception_insn(s, s->pc_curr, EXCP_UDEF, syn_illegalstate(),
+                           default_exception_el(s));
+        return;
+    }
+
     if (dc_isar_feature(aa64_bti, s)) {
         if (s->base.num_insns == 1) {
             /*
@@ -14864,6 +14871,7 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->sctlr_b = 0;
     dc->be_data = FIELD_EX32(tb_flags, TBFLAG_ANY, BE_DATA) ? MO_BE : MO_LE;
     dc->align_mem = FIELD_EX32(tb_flags, TBFLAG_ANY, ALIGN_MEM);
+    dc->pstate_il = FIELD_EX32(tb_flags, TBFLAG_ANY, PSTATE_IL);
     dc->condexec_mask = 0;
     dc->condexec_cond = 0;
     core_mmu_idx = FIELD_EX32(tb_flags, TBFLAG_ANY, MMUIDX);

@@ -1,5 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-27: system registers are looked up
-   by the CPU; SCTLR.A. */
+   by the CPU; SCTLR.A; the illegal execution state. */
 #ifndef TARGET_ARM_TRANSLATE_H
 #define TARGET_ARM_TRANSLATE_H
 
@@ -28,6 +28,7 @@ typedef struct DisasContext {
     int sctlr_b;
     MemOp be_data;
     bool align_mem; /* SCTLR.A asks for aligned loads and stores */
+    bool pstate_il; /* the illegal execution state */
     int user;
     ARMMMUIdx mmu_idx; /* MMU index to use for normal loads/stores */
     uint8_t tbii;      /* TBI1|TBI0 for insns */

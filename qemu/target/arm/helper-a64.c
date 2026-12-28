@@ -17,7 +17,8 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-25: DC ZVA reports each byte once;
- * a pair that has stored its first half is completed. */
+ * a pair that has stored its first half is completed.
+ * Modified by NeverD contributors, 2026-12-27: an illegal exception return. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -1076,6 +1077,7 @@ illegal_return:
     if (!arm_singlestep_active(env)) {
         env->pstate &= ~PSTATE_SS;
     }
+    helper_rebuild_hflags_a64(env, cur_el);
     qemu_log_mask(LOG_GUEST_ERROR, "Illegal exception return at EL%d: "
                   "resuming execution at 0x%" PRIx64 "\n", cur_el, env->pc);
 }

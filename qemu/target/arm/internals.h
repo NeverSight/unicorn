@@ -3,7 +3,7 @@
  * Modified by NeverD contributors, 2026-12-19: unsigned syndrome encoding.
  * Modified by NeverD contributors, 2026-12-27: domain faults in the long
  * format; the syndrome of a misaligned PC; the MMU index of an AArch32 EL3
- * with PAN.
+ * with PAN; the syndrome of the illegal execution state.
  *
  * Copyright (c) 2014 Linaro Ltd
  *
@@ -328,6 +328,11 @@ static inline uint32_t syn_get_ec(uint32_t syn)
 static inline uint32_t syn_uncategorized(void)
 {
     return (EC_UNCATEGORIZED << ARM_EL_EC_SHIFT) | ARM_EL_IL;
+}
+
+static inline uint32_t syn_illegalstate(void)
+{
+    return ((uint32_t)EC_ILLEGALSTATE << ARM_EL_EC_SHIFT) | ARM_EL_IL;
 }
 
 static inline uint32_t syn_pcalignment(void)

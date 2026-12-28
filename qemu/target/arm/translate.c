@@ -34,7 +34,7 @@
    by the CPU; the Q flag of SMLAD; VTBL beside SVE registers; ISB and SB in an
    IT block; encodings that a core has or has not; the low bits of the stack
    pointers of the M profile; a misaligned PC; SCTLR.A; the MMU index of an
-   AArch32 EL3 with PAN. */
+   AArch32 EL3 with PAN; the illegal execution state. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -11144,6 +11144,12 @@ static void disas_arm_insn(DisasContext *s, unsigned int insn)
         check_exit_request(tcg_ctx);
     }
 
+    if (unlikely(s->pstate_il)) {
+        gen_exception_insn(s, s->pc_curr, EXCP_UDEF, syn_illegalstate(),
+                           default_exception_el(s));
+        return;
+    }
+
     if (cond == 0xf) {
         /* In ARMv3 and v4 the NV condition is UNPREDICTABLE; we
          * choose to UNDEF. In ARMv5 and above the space is used
@@ -11449,6 +11455,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     dc->thumb = FIELD_EX32(tb_flags, TBFLAG_AM32, THUMB);
     dc->be_data = FIELD_EX32(tb_flags, TBFLAG_ANY, BE_DATA) ? MO_BE : MO_LE;
     dc->align_mem = FIELD_EX32(tb_flags, TBFLAG_ANY, ALIGN_MEM);
+    dc->pstate_il = FIELD_EX32(tb_flags, TBFLAG_ANY, PSTATE_IL);
     condexec = FIELD_EX32(tb_flags, TBFLAG_AM32, CONDEXEC);
     dc->condexec_mask = (condexec & 0xf) << 1;
     dc->condexec_cond = condexec >> 4;
@@ -11800,7 +11807,8 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     }
     dc->insn = insn;
 
-    if (dc->condexec_mask && !thumb_insn_is_unconditional(dc, insn)) {
+    if (dc->condexec_mask && !thumb_insn_is_unconditional(dc, insn) &&
+        !dc->pstate_il) {
         uint32_t cond = dc->condexec_cond;
 
         /*
@@ -11811,7 +11819,7 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
             arm_skip_unless(dc, cond);
         }
     }
-    
+
     // Unicorn: trace this instruction on request
     insn_size = is_16bit ? 2 : 4;
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, dc->base.pc_next - insn_size)) {
@@ -11834,7 +11842,10 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     }
 
     tcg_ctx->pc_start = dc->base.pc_next - insn_size;
-    if (is_16bit) {
+    if (unlikely(dc->pstate_il)) {
+        gen_exception_insn(dc, dc->pc_curr, EXCP_UDEF, syn_illegalstate(),
+                           default_exception_el(dc));
+    } else if (is_16bit) {
         disas_thumb_insn(dc, insn);
     } else {
         disas_thumb2_insn(dc, insn);

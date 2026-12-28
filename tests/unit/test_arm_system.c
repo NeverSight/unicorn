@@ -1130,6 +1130,61 @@ static void test_arm_intermediate_address(void)
     }
 }
 
+/* A mode that there is not, or CPSR.IL, leads an Armv8 processor to the illegal
+ * execution state, in which each instruction is undefined, also one that its
+ * condition skips. */
+static void test_arm_illegal_state(void)
+{
+    enum { Illegal = 1 << 20, Eq = 0x0400, T = 0x20 }; /* IT for one more */
+    static const uint32_t states[] = {Svc, Usr, Svc | T, Svc | T | Eq};
+
+    for (size_t i = 0; i < COUNT(states) * 4; i++) {
+        const bool v8 = i & 1, illegal = i & 2;
+        const uint32_t cpsr = states[i / 4];
+        uc_engine *uc = open_model(v8 ? UC_CPU_ARM_MAX : UC_CPU_ARM_CORTEX_A15,
+                                   UC_MODE_ARM);
+        const bool fault = v8 && illegal;
+        Taken taken;
+
+        write_reg(uc, UC_ARM_REG_CPSR, cpsr | (illegal ? Illegal : 0));
+        /* mov r0, r0, or movs r0, #1 and nop */
+        taken = cpsr & T ? THUMB(uc, 0x2001, 0xbf00) : ARM(uc, 0xe1a00000);
+        TEST_CHECK(taken.calls == fault &&
+                   (!fault || (taken.number == Undefined && taken.pc == Code)));
+        TEST_MSG("Armv%d, CPSR %x, IL %d: %u exceptions, the first %u at %x",
+                 7 + v8, cpsr, illegal, taken.calls, taken.number, taken.pc);
+        OK(uc_close(uc));
+    }
+
+    for (int i = 0; i < 4; i++) {
+        const bool returns = i & 1, legal = i & 2;
+        uc_engine *uc = open_model(UC_CPU_ARM_MAX, UC_MODE_ARM);
+        const uint32_t at = returns ? Code + 0x20 : Code + 4;
+        Taken taken;
+        uint32_t mode;
+
+        /* msr cpsr_c, #0x1e or #0x10, or movs pc, lr; mov r0, r0 */
+        write_reg(uc, UC_ARM_REG_CPSR, Svc);
+        write_reg(uc, UC_ARM_REG_SPSR, legal ? Usr : 0x1de);
+        write_reg(uc, UC_ARM_REG_LR, at);
+        for (uint32_t n = 0; n < 0x40; n += 4) {
+            write_word(uc, Code + n, 0xe1a00000);
+        }
+        write_word(uc, Code,
+                   returns ? 0xe1b0f00e
+                   : legal ? 0xe321f010
+                           : 0xe321f01e);
+        taken = run_to(uc, false, Code + 0x30);
+        mode = read_reg(uc, UC_ARM_REG_CPSR) & 0x1f;
+        TEST_CHECK(mode == (legal ? 0x10 : 0x13) && taken.calls == !legal &&
+                   (legal || (taken.number == Undefined && taken.pc == at)));
+        TEST_MSG("%s, legal %d: mode %x, %u exceptions, the first %u at %x",
+                 returns ? "movs pc, lr" : "msr cpsr_c", legal, mode,
+                 taken.calls, taken.number, taken.pc);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -1151,4 +1206,5 @@ TEST_LIST = {
     {"test_arm_short_descriptor_execution", test_arm_short_descriptor_execution},
     {"test_arm_long_descriptors", test_arm_long_descriptors},
     {"test_arm_intermediate_address", test_arm_intermediate_address},
+    {"test_arm_illegal_state", test_arm_illegal_state},
     {NULL, NULL}};

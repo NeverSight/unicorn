@@ -1033,6 +1033,64 @@ static void test_arm64_translate_for_host(void)
     }
 }
 
+/* An exception return to a state that there is not, or with SPSR.IL, leads to
+ * the illegal execution state, in which each instruction is an exception. */
+static void test_arm64_illegal_state(void)
+{
+    static const struct {
+        uint32_t spsr;
+        uint32_t pstate; /* the state behind the return */
+    } cases[] = {
+        {EL2h, EL1h | Illegal},
+        {EL3h, EL1h | Illegal},
+        {EL1h | 2, EL1h | Illegal},
+        {EL0t | 1, EL1h | Illegal},
+        {0x3d3, EL1h | Illegal}, /* a mode of AArch32 */
+        {EL1h | Illegal, EL1h | Illegal},
+        {EL0t | Illegal, EL0t | Illegal},
+        {EL1h, EL1h},
+        {EL0t, EL0t},
+    };
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        const uint64_t target = Code + 0x40;
+        const bool illegal = cases[i].pstate & Illegal;
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+        uint32_t pstate;
+        uc_hook hook;
+
+        for (int n = 0; n < 32; n++) {
+            OK(uc_mem_write(uc, Code + n * 4, "\x1f\x20\x03\xd5", 4));
+        }
+        OK(uc_mem_write(uc, Code, "\xe0\x03\x9f\xd6", 4)); /* eret */
+        write_sys(uc, SPSR_EL1, cases[i].spsr);
+        write_sys(uc, ELR_EL1, target);
+        for (int round = 0; round < 3; round++) {
+            Taken taken = {0};
+            const bool fault = illegal && round < 2;
+
+            /* The state stays until something else sets PSTATE. */
+            if (round == 2) {
+                write_reg(uc, UC_ARM64_REG_PSTATE, EL1h);
+            }
+            OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken,
+                           1, 0));
+            OK(uc_emu_start(uc, round ? target : Code, Code + 0x80, 0, 0));
+            OK(uc_hook_del(uc, hook));
+            pstate = (uint32_t)read_reg(uc, UC_ARM64_REG_PSTATE) & 0x1003df;
+            TEST_CHECK(
+                taken.calls == fault &&
+                (!fault || (taken.number == Undefined && taken.pc == target)));
+            TEST_CHECK(round == 2 || pstate == cases[i].pstate);
+            TEST_MSG("SPSR %x, round %d: %u exceptions, the first %u at "
+                     "%" PRIx64 ", PSTATE %x",
+                     cases[i].spsr, round, taken.calls, taken.number, taken.pc,
+                     pstate);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -1055,4 +1113,5 @@ TEST_LIST = {
     {"test_arm64_invalidate_block_over_pages", test_arm64_invalidate_block_over_pages},
     {"test_arm64_par_attributes", test_arm64_par_attributes},
     {"test_arm64_translate_for_host", test_arm64_translate_for_host},
+    {"test_arm64_illegal_state", test_arm64_illegal_state},
     {NULL, NULL}};
