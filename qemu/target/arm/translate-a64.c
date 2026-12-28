@@ -27,7 +27,8 @@
  * instruction leaves the run; the end of a run calls no WFI hook.
  * Modified by NeverD contributors, 2026-12-27: system registers are looked up
  * by the CPU; FCVTZS to halves; scalar pairwise operations on halves; a
- * misaligned PC; SCTLR.A; the illegal execution state. */
+ * misaligned PC; SCTLR.A; the illegal execution state; the parts of a Z
+ * register above a V register that is written. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -3861,6 +3862,7 @@ static void disas_ldst_single_struct(DisasContext *s, uint32_t insn)
             if (is_load) {
                 do_vec_ld(s, rt, index, clean_addr, scale,
                           align_memop(s, s->be_data));
+                clear_vec_high(s, true, rt);
             } else {
                 do_vec_st(s, rt, index, clean_addr, scale,
                           align_memop(s, s->be_data));
@@ -10772,6 +10774,7 @@ static void handle_vec_simd_wshli(DisasContext *s, bool is_q, bool is_u,
         tcg_gen_shli_i64(tcg_ctx, tcg_rd, tcg_rd, shift);
         write_vec_element(s, tcg_rd, rd, i, size + 1);
     }
+    clear_vec_high(s, true, rd);
 }
 
 /* SHRN/RSHRN - Shift right with narrowing (and potential rounding) */
@@ -11143,6 +11146,7 @@ static void handle_3rd_widening(DisasContext *s, int is_q, int is_u, int size,
 
     write_vec_element(s, tcg_res[0], rd, 0, MO_64);
     write_vec_element(s, tcg_res[1], rd, 1, MO_64);
+    clear_vec_high(s, true, rd);
     tcg_temp_free_i64(tcg_ctx, tcg_res[0]);
     tcg_temp_free_i64(tcg_ctx, tcg_res[1]);
 }
@@ -11181,6 +11185,7 @@ static void handle_3rd_wide(DisasContext *s, int is_q, int is_u, int size,
         write_vec_element(s, tcg_res[pass], rd, pass, MO_64);
         tcg_temp_free_i64(tcg_ctx, tcg_res[pass]);
     }
+    clear_vec_high(s, true, rd);
 }
 
 static void do_narrow_round_high_u32(TCGContext *tcg_ctx, TCGv_i32 res, TCGv_i64 in)
@@ -11462,6 +11467,7 @@ static void handle_simd_3same_pair(DisasContext *s, int is_q, int u, int opcode,
             write_vec_element(s, tcg_res[pass], rd, pass, MO_64);
             tcg_temp_free_i64(tcg_ctx, tcg_res[pass]);
         }
+        clear_vec_high(s, true, rd);
     } else {
         int maxpass = is_q ? 4 : 2;
         TCGv_i32 tcg_res[4];
@@ -12396,6 +12402,7 @@ static void handle_2misc_widening(DisasContext *s, int opcode, bool is_q,
         tcg_temp_free_ptr(tcg_ctx, fpst);
         tcg_temp_free_i32(tcg_ctx, ahp);
     }
+    clear_vec_high(s, true, rd);
 }
 
 static void handle_rev(DisasContext *s, int opcode, bool u,
@@ -12463,6 +12470,7 @@ static void handle_rev(DisasContext *s, int opcode, bool u,
         }
         write_vec_element(s, tcg_rd, rd, 0, MO_64);
         write_vec_element(s, tcg_rd_hi, rd, 1, MO_64);
+        clear_vec_high(s, true, rd);
 
         tcg_temp_free_i64(tcg_ctx, tcg_rd_hi);
         tcg_temp_free_i64(tcg_ctx, tcg_rd);
@@ -12541,6 +12549,7 @@ static void handle_2misc_pairwise(DisasContext *s, int opcode, bool u,
         write_vec_element(s, tcg_res[pass], rd, pass, MO_64);
         tcg_temp_free_i64(tcg_ctx, tcg_res[pass]);
     }
+    clear_vec_high(s, true, rd);
 }
 
 static void handle_shll(DisasContext *s, bool is_q, int size, int rn, int rd)
@@ -12572,6 +12581,7 @@ static void handle_shll(DisasContext *s, bool is_q, int size, int rn, int rd)
         write_vec_element(s, tcg_res[pass], rd, pass, MO_64);
         tcg_temp_free_i64(tcg_ctx, tcg_res[pass]);
     }
+    clear_vec_high(s, true, rd);
 }
 
 /* AdvSIMD two reg misc
@@ -14040,6 +14050,7 @@ static void disas_simd_indexed(DisasContext *s, uint32_t insn)
             write_vec_element(s, tcg_res[pass], rd, pass, MO_64);
             tcg_temp_free_i64(tcg_ctx, tcg_res[pass]);
         }
+        clear_vec_high(s, true, rd);
     }
 
     if (fpst) {
@@ -14101,6 +14112,7 @@ static void disas_crypto_aes(DisasContext *s, uint32_t insn)
     tcg_decrypt = tcg_const_i32(tcg_ctx, decrypt);
 
     genfn(tcg_ctx, tcg_rd_ptr, tcg_rn_ptr, tcg_decrypt);
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_ptr(tcg_ctx, tcg_rd_ptr);
     tcg_temp_free_ptr(tcg_ctx, tcg_rn_ptr);
@@ -14177,6 +14189,7 @@ static void disas_crypto_three_reg_sha(DisasContext *s, uint32_t insn)
                                     tcg_rm_ptr, tcg_opcode);
         tcg_temp_free_i32(tcg_ctx, tcg_opcode);
     }
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_ptr(tcg_ctx, tcg_rd_ptr);
     tcg_temp_free_ptr(tcg_ctx, tcg_rn_ptr);
@@ -14236,6 +14249,7 @@ static void disas_crypto_two_reg_sha(DisasContext *s, uint32_t insn)
     tcg_rn_ptr = vec_full_reg_ptr(s, rn);
 
     genfn(tcg_ctx, tcg_rd_ptr, tcg_rn_ptr);
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_ptr(tcg_ctx, tcg_rd_ptr);
     tcg_temp_free_ptr(tcg_ctx, tcg_rn_ptr);
@@ -14344,6 +14358,7 @@ static void disas_crypto_three_reg_sha512(DisasContext *s, uint32_t insn)
         tcg_temp_free_i64(tcg_ctx, tcg_res[0]);
         tcg_temp_free_i64(tcg_ctx, tcg_res[1]);
     }
+    clear_vec_high(s, true, rd);
 }
 
 /* Crypto two-reg SHA512
@@ -14389,6 +14404,7 @@ static void disas_crypto_two_reg_sha512(DisasContext *s, uint32_t insn)
     tcg_rn_ptr = vec_full_reg_ptr(s, rn);
 
     genfn(tcg_ctx, tcg_rd_ptr, tcg_rn_ptr);
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_ptr(tcg_ctx, tcg_rd_ptr);
     tcg_temp_free_ptr(tcg_ctx, tcg_rn_ptr);
@@ -14493,6 +14509,7 @@ static void disas_crypto_four_reg(DisasContext *s, uint32_t insn)
         tcg_temp_free_i32(tcg_ctx, tcg_res);
         tcg_temp_free_i32(tcg_ctx, tcg_zero);
     }
+    clear_vec_high(s, true, rd);
 }
 
 /* Crypto XAR
@@ -14534,6 +14551,7 @@ static void disas_crypto_xar(DisasContext *s, uint32_t insn)
     }
     write_vec_element(s, tcg_res[0], rd, 0, MO_64);
     write_vec_element(s, tcg_res[1], rd, 1, MO_64);
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_i64(tcg_ctx, tcg_op1);
     tcg_temp_free_i64(tcg_ctx, tcg_op2);
@@ -14575,6 +14593,7 @@ static void disas_crypto_three_reg_imm2(DisasContext *s, uint32_t insn)
 
     gen_helper_crypto_sm3tt(tcg_ctx, tcg_rd_ptr, tcg_rn_ptr, tcg_rm_ptr, tcg_imm2,
                             tcg_opcode);
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_ptr(tcg_ctx, tcg_rd_ptr);
     tcg_temp_free_ptr(tcg_ctx, tcg_rn_ptr);

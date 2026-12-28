@@ -17,7 +17,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-27: ASRD of 64-bit elements with
- * MSVC. */
+ * MSVC; permutations of predicates whose length is no multiple of 64 bits. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -1988,11 +1988,11 @@ void HELPER(sve_zip_p)(void *vd, void *vn, void *vm, uint32_t pred_desc)
             high = oprsz >> 1;
         }
 
-        if ((high & 3) == 0) {
+        if ((oprsz & 7) == 0) {
             uint32_t *n = vn, *m = vm;
             high >>= 2;
 
-            for (i = 0; i < DIV_ROUND_UP(oprsz, 8); i++) {
+            for (i = 0; i < oprsz / 8; i++) {
                 uint64_t nn = n[H4(high + i)];
                 uint64_t mm = m[H4(high + i)];
 
@@ -2045,11 +2045,14 @@ void HELPER(sve_uzp_p)(void *vd, void *vn, void *vm, uint32_t pred_desc)
             d[i] = l + (h << 32);
         }
 
-        /* For VL which is not a power of 2, the results from M do not
+        /* For VL which is not a multiple of 512, the results from M do not
            align nicely with the uint64_t for D.  Put the aligned results
-           from M into TMP_M and then copy it into place afterward.  */
+           from M into TMP_M and then copy it into place afterward.
+           The second word of the last pair is zero or partly in use. */
         if (oprsz & 15) {
-            d[i] = compress_bits(n[2 * i] >> odd, esz);
+            l = compress_bits(n[2 * i + 0] >> odd, esz);
+            h = compress_bits(n[2 * i + 1] >> odd, esz);
+            d[i] = l + (h << 32);
 
             for (i = 0; i < oprsz_16; i++) {
                 l = m[2 * i + 0];
@@ -2058,7 +2061,9 @@ void HELPER(sve_uzp_p)(void *vd, void *vn, void *vm, uint32_t pred_desc)
                 h = compress_bits(h >> odd, esz);
                 tmp_m.p[i] = l + (h << 32);
             }
-            tmp_m.p[i] = compress_bits(m[2 * i] >> odd, esz);
+            l = compress_bits(m[2 * i + 0] >> odd, esz);
+            h = compress_bits(m[2 * i + 1] >> odd, esz);
+            tmp_m.p[i] = l + (h << 32);
 
             swap_memmove((char *)vd + oprsz / 2, &tmp_m, oprsz / 2);
         } else {
@@ -2179,11 +2184,11 @@ void HELPER(sve_punpk_p)(void *vd, void *vn, uint32_t pred_desc)
             high = oprsz >> 1;
         }
 
-        if ((high & 3) == 0) {
+        if ((oprsz & 7) == 0) {
             uint32_t *n = vn;
             high >>= 2;
 
-            for (i = 0; i < DIV_ROUND_UP(oprsz, 8); i++) {
+            for (i = 0; i < oprsz / 8; i++) {
                 uint64_t nn = n[H4(high + i)];
                 d[i] = expand_bits(nn, 0);
             }

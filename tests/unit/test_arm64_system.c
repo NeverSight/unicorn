@@ -1736,6 +1736,174 @@ static void test_arm64_timer_offset(void)
     }
 }
 
+/* Vectors of `quads` times 128 bits for EL1 */
+static uc_engine *open_sve(int quads)
+{
+    uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+
+    write_sys(uc, CPTR_EL3, 1 << 8);
+    write_sys(uc, CPACR_EL1, 0x330000);
+    write_sys(uc, ZCR_EL3, quads - 1);
+    write_sys(uc, ZCR_EL2, quads - 1);
+    write_sys(uc, ZCR_EL1, quads - 1);
+    write_reg(uc, UC_ARM64_REG_X1, Data);
+    write_reg(uc, UC_ARM64_REG_X2, Data + 0x1000);
+    return uc;
+}
+
+/* An instruction that writes a V register clears what the Z register has above
+ * its 128 bits. */
+static void test_arm64_upper_parts(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t code; /* writes V0 */
+    } cases[] = {
+        {"sshll", 0x0f08a420},     {"ushll2", 0x6f23a420},
+        {"smull", 0x0e62c020},     {"sqdmlal", 0x0ea29020},
+        {"uabal2", 0x6e225020},    {"saddw", 0x0e221020},
+        {"fcvtl.2d", 0x0e617820},  {"fcvtl.4s", 0x0e217820},
+        {"saddlp", 0x4e202820},    {"uadalp", 0x6ea06820},
+        {"shll", 0x2e213820},      {"addp.2d", 0x4ee2bc20},
+        {"fmaxp.2d", 0x6e62f420},  {"rev64.4s", 0x4ea00820},
+        {"rev32.8h", 0x6e600820},  {"ld1.b", 0x0d400c40},
+        {"ld4.d", 0x4d60a440},     {"aese", 0x4e284820},
+        {"aesimc", 0x4e287820},    {"sha1c", 0x5e020020},
+        {"sha1h", 0x5e280820},     {"sha1su1", 0x5e281820},
+        {"sha256h", 0x5e024020},   {"sha256su0", 0x5e282820},
+        {"sha512h", 0xce628020},   {"sha512su0", 0xcec08020},
+        {"rax1", 0xce628c20},      {"sm3partw1", 0xce62c020},
+        {"sm4e", 0xcec08420},      {"eor3", 0xce020c20},
+        {"sm3ss1", 0xce420c20},    {"xar", 0xce821420},
+        {"sm3tt1a", 0xce429020},   {"smlal by element", 0x0f422020},
+        {"sqdmull.s", 0x5f42b020},
+    };
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uint8_t vector[256];
+        uc_engine *uc = open_sve(16);
+        unsigned stays = 0;
+        Taken taken;
+
+        /* dup z0.b, #-1; the instruction; str z0, [x1] */
+        taken = RUN(uc, 0x2538dfe0, cases[i].code, 0xe5804020);
+        OK(uc_mem_read(uc, Data, vector, sizeof(vector)));
+        for (size_t n = 16; n < sizeof(vector); n++) {
+            stays += vector[n] != 0;
+        }
+        TEST_CHECK_(!taken.calls && !stays, "%s", cases[i].name);
+        TEST_MSG("%u exceptions, %u bytes stay", taken.calls, stays);
+        OK(uc_close(uc));
+    }
+}
+
+/* The n-th group of 1 << size bits of a predicate */
+static unsigned group(const uint8_t *predicate, int size, int n)
+{
+    int bit = n << size;
+
+    return predicate[bit / 8] >> bit % 8 & ((1 << (1 << size)) - 1);
+}
+
+static void set_group(uint8_t *predicate, int size, int n, unsigned value)
+{
+    int bit = n << size;
+
+    predicate[bit / 8] |= (uint8_t)(value << bit % 8);
+}
+
+/* Permutations of predicates, for every length of the vectors: the result has
+ * no bits beyond the length either, which longer vectors would show. */
+static void test_arm64_predicate_permutations(void)
+{
+    enum { Zip1, Zip2, Uzp1, Uzp2, Trn1, Trn2, Rev, PunpkLo, PunpkHi, Count };
+    static const uint32_t codes[Count] = {
+        0x05224020, 0x05224420, 0x05224820, 0x05224c20, 0x05225020,
+        0x05225420, 0x05344020, 0x05304020, 0x05314020,
+    };
+    uint64_t random = 88172645463325252;
+
+    for (int quads = 1; quads <= 16; quads++) {
+        uc_engine *uc = open_sve(quads);
+        const int bytes = quads * 2;
+
+        for (int i = 0; i < Count * 4; i++) {
+            const int op = i / 4, size = i % 4, high = op & 1;
+            const int count = bytes * 8 >> size;
+            uint8_t source[2][32] = {{0}}, want[32] = {0}, have[32];
+            Taken taken;
+
+            if (op >= PunpkLo && size) {
+                continue;
+            }
+            for (int n = 0; n < bytes * 2; n++) {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                source[n / bytes][n % bytes] = (uint8_t)(random >> 32);
+            }
+            for (int n = 0; n < count; n++) {
+                const int half = count / 2;
+
+                switch (op) {
+                case Zip1:
+                case Zip2:
+                    set_group(want, size, n,
+                              group(source[n & 1], size, n / 2 + high * half));
+                    break;
+                case Uzp1:
+                case Uzp2:
+                    set_group(
+                        want, size, n,
+                        group(source[n >= half], size, n % half * 2 + high));
+                    break;
+                case Trn1:
+                case Trn2:
+                    set_group(want, size, n,
+                              group(source[n & 1], size, (n & ~1) + high));
+                    break;
+                case Rev:
+                    set_group(want, size, n,
+                              group(source[0], size, count - 1 - n));
+                    break;
+                default:
+                    if (n < half) {
+                        set_group(
+                            want, 1, n,
+                            group(source[0], 0, n + (op == PunpkHi) * half));
+                    }
+                    break;
+                }
+            }
+            OK(uc_mem_write(uc, Data + 0x1000, source[0], bytes));
+            OK(uc_mem_write(uc, Data + 0x1000 + bytes, source[1], bytes));
+            write_sys(uc, ZCR_EL1, quads - 1);
+            /* ldr p1, [x2]; ldr p2, [x2, #1, mul vl]; the instruction */
+            taken = RUN(uc, 0x85800041, 0x85800442,
+                        codes[op] | (uint32_t)size << 22);
+            TEST_CHECK(!taken.calls);
+            write_sys(uc, ZCR_EL3, 15);
+            write_sys(uc, ZCR_EL2, 15);
+            write_sys(uc, ZCR_EL1, 15);
+            taken = RUN(uc, 0xe5800020); /* str p0, [x1] */
+            OK(uc_mem_read(uc, Data, have, sizeof(have)));
+            TEST_CHECK_(!taken.calls && !memcmp(have, want, sizeof(want)),
+                        "operation %d, size %d, %d bits", op, size,
+                        quads * 128);
+            for (int n = 0; n < 32; n += 8) {
+                uint64_t a, b;
+
+                memcpy(&a, want + n, 8);
+                memcpy(&b, have + n, 8);
+                TEST_MSG("%d: %016" PRIx64 ", have %016" PRIx64, n, a, b);
+            }
+            write_sys(uc, ZCR_EL3, quads - 1);
+            write_sys(uc, ZCR_EL2, quads - 1);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -1776,4 +1944,6 @@ TEST_LIST = {
     {"test_arm64_timers", test_arm64_timers},
     {"test_arm64_timer_wait", test_arm64_timer_wait},
     {"test_arm64_timer_offset", test_arm64_timer_offset},
+    {"test_arm64_upper_parts", test_arm64_upper_parts},
+    {"test_arm64_predicate_permutations", test_arm64_predicate_permutations},
     {NULL, NULL}};
