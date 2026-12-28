@@ -24,7 +24,7 @@
  *  page whatever the tag of its address; accesses that two pages of plain RAM
  *  share; tables that grow between flushes; the rest of an access whose device
  *  has gone; C helpers do not write to the pages of a snapshot; a short way to
- *  devices.
+ *  devices; the vectors of x86 at once.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -62,6 +62,9 @@
 #include "exec/uc_live_state.h"
 #ifdef TARGET_I386
 #include "scalar.h"
+#endif
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+#include <emmintrin.h>
 #endif
 
 #include <glib_compat.h>
@@ -3792,30 +3795,126 @@ bool x86_probe_read(CPUArchState *env, target_ulong addr, size_t size,
  * comes here, longer: by four instructions when it was inlined, and by a
  * twentieth of its time on an E-core, in a build by Clang, when it was
  * called. */
-static inline QEMU_ALWAYS_INLINE bool
-store_beside_code(CPUArchState *env, target_ulong addr, uint64_t val,
-                  TCGMemOpIdx oi, MemOp op)
+static inline QEMU_ALWAYS_INLINE void *host_beside_code(CPUArchState *env,
+                                                        target_ulong addr,
+                                                        TCGMemOpIdx oi,
+                                                        unsigned size)
 {
     struct uc_struct *uc = env->uc;
     const uintptr_t mmu_idx = get_mmuidx(oi);
     const CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
-    const unsigned size = memop_size(op);
     const unsigned a_bits = get_alignment_bits(get_memop(oi));
 
     if (tlb_addr_write(entry) != ((addr & TARGET_PAGE_MASK) | TLB_NOTDIRTY) ||
         (addr & ((1u << a_bits) - 1)) || uc->snapshot_level ||
         uc->host_alias_pairs) {
-        return false;
+        return NULL;
     }
     const uintptr_t index = tlb_index(env, mmu_idx, addr);
     const ram_addr_t ram_addr =
         addr + env_tlb(env)->d[mmu_idx].iotlb[index].addr;
     if (!tb_page_write_misses_code(uc, ram_addr, size)) {
+        return NULL;
+    }
+    return (void *)((uintptr_t)addr + entry->addend);
+}
+
+static inline QEMU_ALWAYS_INLINE bool
+store_beside_code(CPUArchState *env, target_ulong addr, uint64_t val,
+                  TCGMemOpIdx oi, MemOp op)
+{
+    void *host = host_beside_code(env, addr, oi, memop_size(op));
+
+    if (!host) {
         return false;
     }
-    store_memop((void *)((uintptr_t)addr + entry->addend), val, op);
+    store_memop(host, val, op);
     return true;
 }
+
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+/* A vector of SIZE bytes, 16 or 32, in pieces of 16 as the CPU state has it. */
+static inline void copy_vec(char *to, const char *from, unsigned size)
+{
+    memcpy(to, from, 16);
+    if (size == 32) {
+        memcpy(to + 16, from + 16, 16);
+    }
+}
+
+/* What is left of a vector in one of two pages: N bytes, fewer than 32. */
+static inline void store_vec_part(char *host, const char *vector, unsigned n)
+{
+    unsigned size;
+
+    for (size = 16; size; size >>= 1) {
+        if (n & size) {
+            memcpy(host, vector, size);
+            host += size;
+            vector += size;
+        }
+    }
+}
+
+/* A vector that goes on in the next page. */
+static QEMU_NOINLINE bool st_vec_across(CPUArchState *env, target_ulong addr,
+                                        const char *vector, uint32_t oi,
+                                        unsigned size)
+{
+    const unsigned first = TARGET_PAGE_SIZE - (addr & ~TARGET_PAGE_MASK);
+    const target_ulong next = addr + first;
+    uintptr_t addends[2];
+
+    if (!plain_pages(env, addr, oi, size, true, addends)) {
+        return false;
+    }
+    store_vec_part((char *)((uintptr_t)addr + addends[0]), vector, first);
+    store_vec_part((char *)((uintptr_t)next + addends[1]), vector + first,
+                   size - first);
+    return true;
+}
+
+/* The 8 bytes at AT of a vector whose first FIRST bytes are at HOST and the
+ * others at REST. */
+static inline uint64_t ld_vec_word(const char *host, const char *rest,
+                                   unsigned first, unsigned at)
+{
+    unsigned bits;
+
+    if (at + 8 <= first) {
+        return ldq_he_p(host + at);
+    }
+    if (at >= first) {
+        return ldq_he_p(rest + at - first);
+    }
+    bits = (first - at) * 8;
+    return ldq_he_p(host + first - 8) >> (64 - bits) | ldq_he_p(rest) << bits;
+}
+
+static QEMU_NOINLINE bool ld_vec_across(CPUArchState *env, target_ulong addr,
+                                        char *vector, uint32_t oi,
+                                        unsigned size)
+{
+    const unsigned first = TARGET_PAGE_SIZE - (addr & ~TARGET_PAGE_MASK);
+    const target_ulong next = addr + first;
+    const char *host, *rest;
+    uintptr_t addends[2];
+    unsigned i;
+
+    if (!plain_pages(env, addr, oi, size, false, addends)) {
+        return false;
+    }
+    host = (const char *)((uintptr_t)addr + addends[0]);
+    rest = (const char *)((uintptr_t)next + addends[1]);
+    for (i = 0; i < size; i += 16) {
+        /* one store, see tcg_gen_x86_sse */
+        _mm_storeu_si128((__m128i *)(vector + i),
+                         _mm_set_epi64x(ld_vec_word(host, rest, first, i + 8),
+                                        ld_vec_word(host, rest, first, i)));
+    }
+    return true;
+}
+#endif
 
 static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
                                             target_ulong addr, uint64_t val,
@@ -4235,6 +4334,96 @@ void helper_be_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
 {
     store_helper(env, addr, val, oi, retaddr, MO_BEQ);
 }
+
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+/* The first access of the parts of a vector, OI, looks at the whole width of
+ * the operand: one that faults on its second page has read and written
+ * nothing. */
+static QEMU_NOINLINE void ld_vec_parts(CPUX86State *env, target_ulong addr,
+                                       uint64_t vec, uint32_t oi, uintptr_t ra)
+{
+    const unsigned size = X86_VEC_SIZE(vec);
+    const TCGMemOpIdx next = make_memop_idx(MO_LEQ, get_mmuidx(oi));
+    uint64_t value[4];
+    unsigned i;
+
+    for (i = 0; i < size / 8; i++) {
+        value[i] = helper_le_ldq_mmu(env, addr + i * 8, i ? next : oi, ra);
+    }
+    memcpy((char *)env + X86_VEC_OFS(vec), value, size);
+}
+
+static QEMU_NOINLINE void st_vec_parts(CPUX86State *env, target_ulong addr,
+                                       uint64_t vec, uint32_t oi, uintptr_t ra)
+{
+    const unsigned size = X86_VEC_SIZE(vec);
+    const TCGMemOpIdx next = make_memop_idx(MO_LEQ, get_mmuidx(oi));
+    uint64_t value[4];
+    unsigned i;
+
+    memcpy(value, (char *)env + X86_VEC_OFS(vec), size);
+    for (i = 0; i < size / 8; i++) {
+        helper_le_stq_mmu(env, addr + i * 8, value[i], i ? next : oi, ra);
+    }
+}
+
+/*
+ * What tcg_gen_x86_ld_vec and tcg_gen_x86_st_vec do where the TLB does not have
+ * the page, or not for all of the vector VEC of 16 or 32 bytes: they move it at
+ * once, too, if it is in plain RAM for the access and on no code, and in parts
+ * otherwise.
+ */
+void x86_ld_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
+                     uint32_t oi, uintptr_t ra)
+{
+    const unsigned size = X86_VEC_SIZE(vec);
+    char *vector = (char *)env + X86_VEC_OFS(vec);
+
+    if (addr & ((1u << get_alignment_bits(get_memop(oi))) - 1)) {
+        /* It must not be there. */
+    } else if (unlikely(leaves_page(env->uc, addr, size))) {
+        if (ld_vec_across(env, addr, vector, oi, size)) {
+            return;
+        }
+    } else {
+        const char *host = host_of_access(env, addr, oi, MO_LEQ, MMU_DATA_LOAD,
+                                          offsetof(CPUTLBEntry, addr_read), ra);
+
+        if (host) {
+            copy_vec(vector, host, size);
+            return;
+        }
+    }
+    ld_vec_parts(env, addr, vec, oi, ra);
+}
+
+void x86_st_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
+                     uint32_t oi, uintptr_t ra)
+{
+    const unsigned size = X86_VEC_SIZE(vec);
+    const char *vector = (const char *)env + X86_VEC_OFS(vec);
+
+    if (addr & ((1u << get_alignment_bits(get_memop(oi))) - 1)) {
+        /* It must not be there. */
+    } else if (unlikely(leaves_page(env->uc, addr, size))) {
+        if (st_vec_across(env, addr, vector, oi, size)) {
+            return;
+        }
+    } else {
+        char *host = host_beside_code(env, addr, oi, size);
+
+        if (!host) {
+            host = host_of_access(env, addr, oi, MO_LEQ, MMU_DATA_STORE,
+                                  offsetof(CPUTLBEntry, addr_write), ra);
+        }
+        if (host) {
+            copy_vec(host, vector, size);
+            return;
+        }
+    }
+    st_vec_parts(env, addr, vec, oi, ra);
+}
+#endif
 
 /*
  * Store Helpers for cpu_ldst.h

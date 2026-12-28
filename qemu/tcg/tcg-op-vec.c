@@ -289,28 +289,49 @@ static uint64_t x86_sse_operands(unsigned insn, int dst, int src1, int src2,
 }
 
 /*
- * The SSE instruction INSN (X86_SSE_*) on the CPU state at the offsets DST,
- * SRC1 and SRC2, of which it writes SIZE bytes, executed by the host. This is
- * for blocks whose MXCSR masks every exception, rounds to nearest and treats
- * denormals as such, while TCG_TARGET_HAS_x86_sse. MODEL is the helper that
- * does the same, of the type X86SSEModel, or X86SSEModelImm for one with an
- * immediate byte.
+ * The SSE instruction INSN (X86_SSE_*) on the CPU state at the offsets SRC1
+ * and SRC2, executed by the host; its result are 128 bits at DST. All of them
+ * are written by one store, and what is read later may not have been written
+ * by two: a load that does not lie in one store waits for it.
+ *
+ * MODEL is the helper that does the same, of the type X86SSEModel, or
+ * X86SSEModelImm for one with an immediate byte: it is for blocks whose MXCSR
+ * masks every exception, rounds to nearest and treats denormals as such.
+ * X86_SSE_QUIET needs none, and is for every block. All of this is only for
+ * hosts with TCG_TARGET_HAS_x86_sse.
  */
 void tcg_gen_x86_sse(TCGContext *tcg_ctx, unsigned insn, int dst, int src1,
-                     int src2, int size, const void *model)
+                     int src2, const void *model)
 {
     TCGv_i32 temp = tcg_temp_new_i32(tcg_ctx);
     TCGv_vec vec = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
 
     tcg_gen_op5(tcg_ctx, INDEX_op_x86_sse, tcgv_i32_arg(tcg_ctx, temp),
                 tcgv_vec_arg(tcg_ctx, vec),
-                x86_sse_operands(insn, dst, src1, src2, size), insn,
+                x86_sse_operands(insn, dst, src1, src2, 16), insn,
                 (uintptr_t)model);
     tcg_temp_free_vec(tcg_ctx, vec);
     tcg_temp_free_i32(tcg_ctx, temp);
 }
 
-/* One that converts the scalar at SRC to an integer: MODEL is of the type
+/* One whose second source is the integer VALUE, of 64 bits with X86_SSE_W.
+ * Its model finds it where a second source of 128 bits would be. */
+void tcg_gen_x86_sse_from(TCGContext *tcg_ctx, unsigned insn, int dst, int src1,
+                          TCGv_i64 value, const void *model)
+{
+    TCGv_i32 temp = tcg_temp_new_i32(tcg_ctx);
+    TCGv_vec vec = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
+
+    tcg_gen_op6(
+        tcg_ctx, INDEX_op_x86_sse_from, tcgv_i32_arg(tcg_ctx, temp),
+        tcgv_vec_arg(tcg_ctx, vec), tcgv_i64_arg(tcg_ctx, value),
+        x86_sse_operands(insn, dst, src1, offsetof(CPUX86State, sse_int), 16),
+        insn, (uintptr_t)model);
+    tcg_temp_free_vec(tcg_ctx, vec);
+    tcg_temp_free_i32(tcg_ctx, temp);
+}
+
+/* One that gives an integer, from the source at SRC: MODEL is of the type
  * X86SSEModel32, whose result is extended with zeros, or X86SSEModel64 with
  * X86_SSE_W. */
 void tcg_gen_x86_sse_int(TCGContext *tcg_ctx, TCGv_i64 ret, unsigned insn,
@@ -325,7 +346,7 @@ void tcg_gen_x86_sse_int(TCGContext *tcg_ctx, TCGv_i64 ret, unsigned insn,
     tcg_temp_free_i32(tcg_ctx, temp);
 }
 
-/* One that compares two scalars: RET becomes ZF, PF and CF at their places in
+/* One that compares two sources: RET becomes ZF, PF and CF at their places in
  * EFLAGS, which the X86SSEModel MODEL writes into CC_SRC. */
 void tcg_gen_x86_sse_flags(TCGContext *tcg_ctx, TCGv_i32 ret, unsigned insn,
                            int src1, int src2, const void *model)

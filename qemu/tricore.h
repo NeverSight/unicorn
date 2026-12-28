@@ -21,6 +21,10 @@
 #define have_popcnt have_popcnt_tricore
 #define have_avx1 have_avx1_tricore
 #define have_avx2 have_avx2_tricore
+#define have_aes have_aes_tricore
+#define have_f16c have_f16c_tricore
+#define have_fma have_fma_tricore
+#define have_pclmul have_pclmul_tricore
 #define have_isa have_isa_tricore
 #define have_altivec have_altivec_tricore
 #define have_vsx have_vsx_tricore

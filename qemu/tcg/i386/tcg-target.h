@@ -105,6 +105,11 @@ extern bool have_bmi1;
 extern bool have_popcnt;
 extern bool have_avx1;
 extern bool have_avx2;
+/* the VEX forms of these, for x86_sse */
+extern bool have_aes;
+extern bool have_f16c;
+extern bool have_fma;
+extern bool have_pclmul;
 
 /* optional instructions */
 #define TCG_TARGET_HAS_div2_i32         1

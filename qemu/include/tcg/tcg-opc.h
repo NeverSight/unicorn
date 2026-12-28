@@ -55,9 +55,12 @@ DEF(br, 0, 0, 1, TCG_OPF_BB_END)
 DEF(mb, 0, 0, 1, 0)
 
 /* An SSE instruction of the host, see tcg_gen_x86_sse: one that writes to the
- * CPU state, one that gives an integer, and a comparison that gives flags.
- * The other outputs are registers to work with. */
+ * CPU state, one that does so from an integer, one that gives an integer, and
+ * a comparison that gives flags. The other outputs are registers to work
+ * with. */
 DEF(x86_sse, 2, 0, 3, TCG_OPF_STATE | IMPL(TCG_TARGET_MAYBE_x86_sse))
+DEF(x86_sse_from, 2, 1, 3,
+    TCG_OPF_STATE | TCG_OPF_64BIT | IMPL(TCG_TARGET_MAYBE_x86_sse))
 DEF(x86_sse_int, 2, 0, 3,
     TCG_OPF_STATE | TCG_OPF_64BIT | IMPL(TCG_TARGET_MAYBE_x86_sse))
 DEF(x86_sse_flags, 2, 0, 3, TCG_OPF_STATE | IMPL(TCG_TARGET_MAYBE_x86_sse))
@@ -236,6 +239,14 @@ DEF(exit_tb, 0, 0, 1, TCG_OPF_BB_EXIT | TCG_OPF_BB_END)
 DEF(goto_tb, 0, 0, 1, TCG_OPF_BB_EXIT | TCG_OPF_BB_END)
 DEF(goto_ptr, 0, 1, 0,
     TCG_OPF_BB_EXIT | TCG_OPF_BB_END | IMPL(TCG_TARGET_HAS_goto_ptr))
+
+/* From guest memory to a vector in the CPU state, and back. */
+DEF(x86_ld_vec, 0, TLADDR_ARGS, 2,
+    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_STATE |
+    IMPL(TCG_TARGET_MAYBE_x86_sse))
+DEF(x86_st_vec, 0, TLADDR_ARGS, 2,
+    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_STATE |
+    IMPL(TCG_TARGET_MAYBE_x86_sse))
 
 DEF(qemu_ld_i32, 1, TLADDR_ARGS, 1,
     TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS)

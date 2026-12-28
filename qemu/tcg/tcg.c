@@ -1336,7 +1336,10 @@ bool tcg_op_supported(TCGOpcode op)
         return TCG_TARGET_HAS_goto_ptr;
 
     case INDEX_op_x86_sse:
+    case INDEX_op_x86_sse_from:
     case INDEX_op_x86_sse_int:
+    case INDEX_op_x86_ld_vec:
+    case INDEX_op_x86_st_vec:
     case INDEX_op_x86_sse_flags:
         return TCG_TARGET_HAS_x86_sse;
 

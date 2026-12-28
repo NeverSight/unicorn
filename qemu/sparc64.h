@@ -21,6 +21,10 @@
 #define have_popcnt have_popcnt_sparc64
 #define have_avx1 have_avx1_sparc64
 #define have_avx2 have_avx2_sparc64
+#define have_aes have_aes_sparc64
+#define have_f16c have_f16c_sparc64
+#define have_fma have_fma_sparc64
+#define have_pclmul have_pclmul_sparc64
 #define have_isa have_isa_sparc64
 #define have_altivec have_altivec_sparc64
 #define have_vsx have_vsx_sparc64

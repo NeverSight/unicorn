@@ -21,6 +21,10 @@
 #define have_popcnt have_popcnt_mips
 #define have_avx1 have_avx1_mips
 #define have_avx2 have_avx2_mips
+#define have_aes have_aes_mips
+#define have_f16c have_f16c_mips
+#define have_fma have_fma_mips
+#define have_pclmul have_pclmul_mips
 #define have_isa have_isa_mips
 #define have_altivec have_altivec_mips
 #define have_vsx have_vsx_mips

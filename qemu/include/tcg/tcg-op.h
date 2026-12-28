@@ -5,6 +5,8 @@
  * Modified by NeverD contributors, 2026-12-19: bounded opcode observers.
  * Modified by NeverD contributors, 2026-12-25: the code hooks of a delay
  * slot, and a stop that an opcode hook asks for.
+ * Modified by NeverD contributors, 2026-12-27: tcg_gen_x86_sse, tcg_gen_x86_vec
+ * and their kin.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -962,6 +964,11 @@ void tcg_gen_lookup_and_goto_ptr(TCGContext *tcg_ctx);
 void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32, TCGv, TCGArg, MemOp);
 void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32, TCGv, TCGArg, MemOp);
 void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64, TCGv, TCGArg, MemOp);
+bool tcg_gen_x86_vec_whole(TCGContext *tcg_ctx);
+void tcg_gen_x86_ld_vec(TCGContext *tcg_ctx, int ofs, int size, TCGv addr,
+                        TCGArg idx, MemOp memop);
+void tcg_gen_x86_st_vec(TCGContext *tcg_ctx, int ofs, int size, TCGv addr,
+                        TCGArg idx, MemOp memop);
 void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64, TCGv, TCGArg, MemOp);
 
 static inline void tcg_gen_qemu_ld8u(TCGContext *tcg_ctx, TCGv ret, TCGv addr, int mem_index)
@@ -1067,7 +1074,9 @@ void tcg_gen_dup_i64_vec(TCGContext *tcg_ctx, unsigned vece, TCGv_vec, TCGv_i64)
 void tcg_gen_dup_mem_vec(TCGContext *tcg_ctx, unsigned vece, TCGv_vec, TCGv_ptr, tcg_target_long);
 #ifdef TARGET_I386
 void tcg_gen_x86_sse(TCGContext *tcg_ctx, unsigned insn, int dst, int src1,
-                     int src2, int size, const void *model);
+                     int src2, const void *model);
+void tcg_gen_x86_sse_from(TCGContext *tcg_ctx, unsigned insn, int dst, int src1,
+                          TCGv_i64 value, const void *model);
 void tcg_gen_x86_sse_int(TCGContext *tcg_ctx, TCGv_i64 ret, unsigned insn,
                          int src, const void *model);
 void tcg_gen_x86_sse_flags(TCGContext *tcg_ctx, TCGv_i32 ret, unsigned insn,

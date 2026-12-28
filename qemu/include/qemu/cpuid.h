@@ -2,6 +2,8 @@
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
+ *
+ * Modified by NeverD contributors, 2026-12-27: PCLMULQDQ, FMA, AES and F16C.
  */
 
 #ifndef QEMU_CPUID_H
@@ -34,6 +36,18 @@
 /* Leaf 1, %ecx */
 #ifndef bit_SSE4_1
 #define bit_SSE4_1      (1 << 19)
+#endif
+#ifndef bit_PCLMUL
+#define bit_PCLMUL      (1 << 1)
+#endif
+#ifndef bit_FMA
+#define bit_FMA         (1 << 12)
+#endif
+#ifndef bit_AES
+#define bit_AES         (1 << 25)
+#endif
+#ifndef bit_F16C
+#define bit_F16C        (1 << 29)
 #endif
 #ifndef bit_MOVBE
 #define bit_MOVBE       (1 << 22)

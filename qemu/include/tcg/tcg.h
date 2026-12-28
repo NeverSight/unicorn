@@ -6,7 +6,8 @@
  * bounds and blocks a code fetch abandons.
  * Modified by NeverD contributors, 2026-12-25: tcg_code_reset_to, tcg_suspend.
  * Modified by NeverD contributors, 2026-12-26: the value of the store helpers.
- * Modified by NeverD contributors, 2026-12-27: how far the code is read.
+ * Modified by NeverD contributors, 2026-12-27: how far the code is read; the
+ * operands of x86_sse and x86_ld_vec; operations that change the CPU state.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1209,23 +1210,32 @@ enum {
  * byte is its opcode. */
 enum {
     X86_SSE_PREFIX_SHIFT = 8, /* 0 for none, 1 for 66, 2 for F3, 3 for F2 */
+    X86_SSE_66 = 1 << X86_SSE_PREFIX_SHIFT,
+    X86_SSE_F3 = 2 << X86_SSE_PREFIX_SHIFT,
+    X86_SSE_F2 = 3 << X86_SSE_PREFIX_SHIFT,
     X86_SSE_PREFIX_MASK = 3 << X86_SSE_PREFIX_SHIFT,
-    X86_SSE_0F3A = 1 << 10,  /* the opcode is behind 0F 3A, not 0F */
-    X86_SSE_W = 1 << 11,     /* its integer has 64 bits */
-    X86_SSE_IMM = 1 << 12,   /* it ends with the byte at X86_SSE_IMM_SHIFT */
-    X86_SSE_QUIET = 1 << 13, /* it raises no exception */
+    X86_SSE_0F38 = 1 << 10,   /* the opcode is behind 0F 38, not 0F, */
+    X86_SSE_0F3A = 1 << 11,   /* or behind 0F 3A */
+    X86_SSE_W = 1 << 12,      /* its integer has 64 bits */
+    X86_SSE_IMM = 1 << 13,    /* it ends with the byte at X86_SSE_IMM_SHIFT */
+    X86_SSE_QUIET = 1 << 14,  /* it raises no exception and needs no model */
     X86_SSE_IMM_SHIFT = 16,
+    /* It has a third source: its offset takes the place of MODEL, so this is
+     * for X86_SSE_QUIET. */
+    X86_SSE_SRC3 = 1 << 15,
     /* What it takes from the first source: nothing, not even as an operand;
-     * nothing that is stored; its lower 64 bits; all of it. */
+     * all of it; or all of it and of the destination. */
     X86_SSE_SRC1_SHIFT = 24,
     X86_SSE_SRC1_NONE = 0 << X86_SSE_SRC1_SHIFT,
-    X86_SSE_SRC1_ANY = 1 << X86_SSE_SRC1_SHIFT,
-    X86_SSE_SRC1_64 = 2 << X86_SSE_SRC1_SHIFT,
-    X86_SSE_SRC1_ALL = 3 << X86_SSE_SRC1_SHIFT,
+    X86_SSE_SRC1_ALL = 1 << X86_SSE_SRC1_SHIFT,
+    X86_SSE_SRC1_DST = 2 << X86_SSE_SRC1_SHIFT,
     X86_SSE_SRC1_MASK = 3 << X86_SSE_SRC1_SHIFT,
-    /* a source of 128 bits that perhaps no single store wrote */
-    X86_SSE_SRC1_HALVES = 1 << 26,
-    X86_SSE_SRC2_HALVES = 1 << 27,
+    /* It takes its second source from a register only. */
+    X86_SSE_SRC2_REG = 1 << 26,
+    /* That is its one source, and three more bits of the opcode take the
+     * place of a register: they are at X86_SSE_GROUP_SHIFT. */
+    X86_SSE_GROUP = 1 << 27,
+    X86_SSE_GROUP_SHIFT = 28,
 };
 
 /* Its operands: the offsets in the CPU state of the destination and of the
@@ -1235,6 +1245,12 @@ enum {
     ((uint64_t)(dst) | (uint64_t)(src1) << 16 | (uint64_t)(src2) << 32 |      \
      (uint64_t)(size) << 48)
 #define X86_SSE_WITH_IMM (1ULL << 55)
+
+/* The vector that tcg_gen_x86_ld_vec and tcg_gen_x86_st_vec move: its offset
+ * in the CPU state and the bytes of it that are in memory. */
+#define X86_VEC(ofs, size) ((uint64_t)(ofs) | (uint64_t)(size) << 32)
+#define X86_VEC_OFS(vec) ((uint32_t)(vec))
+#define X86_VEC_SIZE(vec) ((unsigned)((vec) >> 32))
 
 typedef struct TCGOpDef {
     const char *name;

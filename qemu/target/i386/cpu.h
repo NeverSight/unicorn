@@ -2350,8 +2350,9 @@ typedef struct CPUX86State {
     uint32_t sse_news;
     uint32_t sse_csr; /* the host's MXCSR behind such an instruction */
     uint64_t sse_int; /* the integer that one converts */
-    ZMMReg xmm_regs[CPU_NB_REGS == 8 ? 8 : 32];
-    ZMMReg xmm_t0;
+    /* Translated code moves 128 bits of them at once. */
+    ZMMReg QEMU_ALIGN(16, xmm_regs[CPU_NB_REGS == 8 ? 8 : 32]);
+    ZMMReg QEMU_ALIGN(16, xmm_t0);
     MMXReg mmx_t0;
 
     /*
@@ -3182,6 +3183,12 @@ static inline bool cpu_vmx_maybe_enabled(CPUX86State *env)
     return cpu_has_vmx(env) &&
            ((env->cr[4] & CR4_VMXE_MASK) || (env->hflags & HF_SMM_MASK));
 }
+
+/* cputlb.c: what translated code calls for a vector in memory */
+void x86_ld_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
+                     uint32_t oi, uintptr_t ra);
+void x86_st_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
+                     uint32_t oi, uintptr_t ra);
 
 /* fpu_helper.c */
 void update_fp_status(CPUX86State *env);
