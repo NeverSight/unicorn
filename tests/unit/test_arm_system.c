@@ -834,6 +834,218 @@ static void test_arm_alignment_check(void)
     }
 }
 
+/* An engine in a privileged mode; it starts in the non-secure state. */
+static uc_engine *open_svc(int model)
+{
+    uc_engine *uc = open_model(model, UC_MODE_ARM);
+
+    write_reg(uc, UC_ARM_REG_CPSR, Svc);
+    return uc;
+}
+
+/* Writes a coprocessor register as the guest does, in its state. */
+static void guest_write_cp(uc_engine *uc, uint32_t mrc, uint32_t value)
+{
+    Taken taken;
+
+    write_reg(uc, UC_ARM_REG_R0, value);
+    taken = ARM(uc, mrc & ~(1u << 20));
+    TEST_CHECK(!taken.calls);
+    TEST_MSG("%x: exception %u", mrc, taken.number);
+}
+
+/* The tests map the first memory again at Alias. What they use of it there is
+ * Shared, which holds code or data. */
+enum { Alias = 0x40000000, Shared = Code + 0x8000 };
+
+/* Translation with one mapping of the memory for privileged code, and with an
+ * entry of the test for the addresses from Alias on */
+static void translate_on(uc_engine *uc, bool lpae, uint32_t entry,
+                         uint32_t sctlr)
+{
+    if (lpae) {
+        write_word(uc, Tables, 0x701);
+        write_word(uc, Tables + 8, entry);
+        guest_write_cp(uc, MAIR0, 0xff);
+        guest_write_cp(uc, TTBCR, 0x80000000);
+    } else {
+        write_word(uc, Tables, 0x402);
+        write_word(uc, Tables + (Alias >> 18), entry);
+        guest_write_cp(uc, DACR, 1);
+        guest_write_cp(uc, TTBCR, 0);
+    }
+    guest_write_cp(uc, TTBR0, Tables);
+    guest_write_cp(uc, SCTLR, sctlr);
+}
+
+static uint32_t guest_read_cp(uc_engine *uc, uint32_t mrc)
+{
+    TEST_CHECK(!ARM(uc, mrc).calls);
+    return read_reg(uc, UC_ARM_REG_R0);
+}
+
+/* CPSR.PAN takes user memory away from the loads and stores of privileged
+ * code, but not from its LDRT and STRT, nor from its branches. */
+static void test_arm_privileged_access_never(void)
+{
+    static const struct {
+        uint32_t code;
+        bool data;
+        const char *name;
+    } cases[] = {{0xe5904000, true, "ldr"},
+                 {0xe5804000, true, "str"},
+                 {0xe4b04000, false, "ldrt"},
+                 {0xe4a04000, false, "strt"},
+                 {0xe12fff30, false, "blx"}};
+
+    for (size_t i = 0; i < COUNT(cases) * 16; i++) {
+        const bool pan = i & 1, user = i & 2, lpae = i & 4, nonsecure = i & 8;
+        const bool privileged =
+            cases[i / 16].data || cases[i / 16].code >> 24 == 0xe1;
+        const bool fault = user ? pan && cases[i / 16].data : !privileged;
+        uc_engine *uc = open_svc(UC_CPU_ARM_MAX);
+        Taken taken;
+
+        write_word(uc, Shared, 0xe12fff1e); /* bx lr */
+        write_cp(uc, SCR, nonsecure);
+        translate_on(uc, lpae,
+                     lpae   ? user ? 0x741 : 0x701
+                     : user ? 0xc02
+                            : 0x402,
+                     guest_read_cp(uc, SCTLR) | 1);
+        write_reg(uc, UC_ARM_REG_CPSR, Svc | (uint32_t)pan << 22);
+        write_reg(uc, UC_ARM_REG_R0, Alias + Shared);
+        write_reg(uc, UC_ARM_REG_R4, 0xe12fff1e);
+        taken = ARM(uc, cases[i / 16].code);
+        TEST_CHECK(taken.calls == fault &&
+                   (!fault || (taken.number == DataAbort && taken.pc == Code)));
+        TEST_MSG("%s, PAN %d, user memory %d, long descriptors %d, NS %d: %u "
+                 "exceptions, the first %u at %x",
+                 cases[i / 16].name, pan, user, lpae, nonsecure, taken.calls,
+                 taken.number, taken.pc);
+        OK(uc_close(uc));
+    }
+}
+
+/* The two address translations that heed CPSR.PAN; mcr p15, 0, r0, c7, c8, 0
+ * and c7, c9, 0, each with mrrc p15, 0, r2, r3, c7 */
+static void test_arm_translate_with_pan(void)
+{
+    for (int i = 0; i < 8; i++) {
+        const bool pan = i & 1, heeds = i & 2, nonsecure = i & 4;
+        uc_engine *uc = open_svc(UC_CPU_ARM_MAX);
+        const uint32_t want = pan && heeds ? 0x81b : Data;
+        uint32_t par;
+        Taken taken;
+
+        write_cp(uc, SCR, nonsecure);
+        translate_on(uc, true, 0x741, guest_read_cp(uc, SCTLR) | 1);
+        write_reg(uc, UC_ARM_REG_CPSR, Svc | (uint32_t)pan << 22);
+        write_reg(uc, UC_ARM_REG_R0, Alias + Data);
+        taken = ARM(uc, heeds ? 0xee070f19 : 0xee070f18, 0xec532f07);
+        par = read_reg(uc, UC_ARM_REG_R2);
+        TEST_CHECK(!taken.calls && (par & 1 ? par : par & 0xfffff000) == want);
+        TEST_MSG("PAN %d, c%d, NS %d: %u exceptions, PAR %x", pan, 8 + heeds,
+                 nonsecure, taken.calls, par);
+        OK(uc_close(uc));
+    }
+}
+
+/* SCTLR bit 23 chooses the format of the short descriptors on Armv6 alone. A
+ * small page has one set of permissions in the later one, and one for each
+ * quarter in the older. */
+static void test_arm_short_descriptor_format(void)
+{
+    static const struct {
+        int model;
+        bool chooses;
+    } models[] = {{UC_CPU_ARM_1136, true},       {UC_CPU_ARM_1176, true},
+                  {UC_CPU_ARM_CORTEX_A7, false}, {UC_CPU_ARM_CORTEX_A8, false},
+                  {UC_CPU_ARM_CORTEX_A9, false}, {UC_CPU_ARM_CORTEX_A15, false},
+                  {UC_CPU_ARM_MAX, false}};
+
+    for (size_t i = 0; i < COUNT(models) * 2; i++) {
+        const bool xp = i & 1;
+        uc_engine *uc = open_svc(models[i / 2].model);
+
+        /* The page at Alias is that at Data, for everybody. */
+        write_word(uc, Tables + 0x4000, Data | 0x32);
+        translate_on(uc, false, (Tables + 0x4000) | 1,
+                     (guest_read_cp(uc, SCTLR) & ~(1u << 23)) |
+                         (uint32_t)xp << 23 | 1);
+        for (uint32_t offset = 0; offset < 0x1000; offset += 0x400) {
+            const bool fault = models[i / 2].chooses && !xp && offset;
+            Taken taken;
+
+            write_reg(uc, UC_ARM_REG_R0, Alias + offset);
+            taken = ARM(uc, 0xe5904000); /* ldr r4, [r0] */
+            TEST_CHECK(taken.calls == fault);
+            TEST_MSG("model %d, bit 23 %d, offset %x: %u exceptions, the first "
+                     "%u",
+                     models[i / 2].model, xp, offset, taken.calls,
+                     taken.number);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* Which sections code is fetched from: SCTLR.WXN and UWXN, SCR.SIF and XN */
+static void test_arm_short_descriptor_execution(void)
+{
+    enum { WXN = 1 << 19, UWXN = 1 << 20, SIF = 1 << 9 };
+    static const struct {
+        int model;
+        uint32_t entry, sctlr, scr, cpsr;
+        bool fetched;
+    } cases[] = {
+        {UC_CPU_ARM_CORTEX_A15, 0x0c02, 0, 1, Svc, true},
+        {UC_CPU_ARM_CORTEX_A15, 0x0c12, 0, 1, Svc, false}, /* XN */
+        {UC_CPU_ARM_CORTEX_A15, 0x0c03, 0, 1, Svc, false}, /* PXN */
+        {UC_CPU_ARM_CORTEX_A15, 0x0c03, 0, 1, Usr, true},
+        {UC_CPU_ARM_CORTEX_A15, 0x0402, 0, 1, Usr, false},
+        {UC_CPU_ARM_CORTEX_A15, 0x0c02, WXN, 1, Svc, false},
+        {UC_CPU_ARM_CORTEX_A15, 0x0c02, WXN, 1, Usr, false},
+        {UC_CPU_ARM_CORTEX_A15, 0x0802, WXN, 1, Svc, false},
+        {UC_CPU_ARM_CORTEX_A15, 0x0802, WXN, 1, Usr, true},
+        {UC_CPU_ARM_CORTEX_A15, 0x8c02, WXN, 1, Svc, true},
+        {UC_CPU_ARM_CORTEX_A15, 0x0c02, UWXN, 1, Svc, false},
+        {UC_CPU_ARM_CORTEX_A15, 0x0c02, UWXN, 1, Usr, true},
+        {UC_CPU_ARM_CORTEX_A15, 0x0802, UWXN, 1, Svc, true},
+        {UC_CPU_ARM_CORTEX_A15, 0x80c02, 0, 0, Svc, true}, /* NS */
+        {UC_CPU_ARM_CORTEX_A15, 0x80c02, 0, SIF, Svc, false},
+        {UC_CPU_ARM_CORTEX_A15, 0x0c02, 0, SIF, Svc, true},
+        {UC_CPU_ARM_1176, 0x0c02, 1 << 23, 1, Svc, true},
+        {UC_CPU_ARM_1176, 0x0c12, 1 << 23, 1, Svc, false},
+    };
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uc_engine *uc = open_svc(cases[i].model);
+        Taken taken = {0};
+        uint32_t sctlr;
+        uc_hook hook;
+
+        write_cp(uc, SCR, cases[i].scr);
+        sctlr = guest_read_cp(uc, SCTLR);
+        translate_on(uc, false, cases[i].entry, sctlr | 1);
+        /* With SCTLR.WXN no code runs in memory that can be written. */
+        write_word(uc, Tables, 0x8402);
+        guest_write_cp(uc, SCTLR, sctlr | 1 | cases[i].sctlr);
+        write_word(uc, Shared, 0xe1a00000); /* mov r0, r0 */
+        write_reg(uc, UC_ARM_REG_CPSR, cases[i].cpsr);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1,
+                       0));
+        OK(uc_emu_start(uc, Alias + Shared, Alias + Shared + 4, 0, 0));
+        TEST_CHECK(taken.calls == !cases[i].fetched &&
+                   (!taken.calls || (taken.number == PrefetchAbort &&
+                                     taken.pc == Alias + Shared)));
+        TEST_MSG("model %d, section %x, SCTLR %x, SCR %x, CPSR %x: %u "
+                 "exceptions, the first %u at %x",
+                 cases[i].model, cases[i].entry, cases[i].sctlr, cases[i].scr,
+                 cases[i].cpsr, taken.calls, taken.number, taken.pc);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -849,4 +1061,8 @@ TEST_LIST = {
     {"test_arm_m_return_clears_faultmask", test_arm_m_return_clears_faultmask},
     {"test_arm_pc_alignment", test_arm_pc_alignment},
     {"test_arm_alignment_check", test_arm_alignment_check},
+    {"test_arm_privileged_access_never", test_arm_privileged_access_never},
+    {"test_arm_translate_with_pan", test_arm_translate_with_pan},
+    {"test_arm_short_descriptor_format", test_arm_short_descriptor_format},
+    {"test_arm_short_descriptor_execution", test_arm_short_descriptor_execution},
     {NULL, NULL}};

@@ -11,7 +11,8 @@
    Modified by NeverD contributors, 2026-12-27: subregions inside a page; TLBI
    by address with tags; addresses while EL1 has no MMU; registers of wildcards
    are made when they are looked up; registers of Hyp mode; the modes and PMCR
-   that the API writes; the secure state has no EL2; SCTLR.A. */
+   that the API writes; the secure state has no EL2; SCTLR.A; PAN, WXN, UWXN
+   and SIF in AArch32 state. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -3144,7 +3145,9 @@ static void ats_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
         /* stage 1 current state PL1: ATS1CPR, ATS1CPW, ATS1CPRP, ATS1CPWP */
         switch (el) {
         case 3:
-            mmu_idx = ARMMMUIdx_SE3;
+            mmu_idx = ri->crm == 9 && (env->uncached_cpsr & CPSR_PAN)
+                          ? ARMMMUIdx_SE3_PAN
+                          : ARMMMUIdx_SE3;
             break;
         case 2:
             g_assert(!secure);  /* TODO: ARMv8.4-SecEL2 */
@@ -9055,6 +9058,7 @@ static uint32_t regime_el(CPUARMState *env, ARMMMUIdx mmu_idx)
     case ARMMMUIdx_E2:
         return 2;
     case ARMMMUIdx_SE3:
+    case ARMMMUIdx_SE3_PAN:
         return 3;
     case ARMMMUIdx_SE10_0:
         return arm_el_is_aa64(env, 3) ? 1 : 3;
@@ -9240,12 +9244,11 @@ static inline bool regime_is_user(CPUARMState *env, ARMMMUIdx mmu_idx)
  * @mmu_idx:     MMU index indicating required translation regime
  * @ap:          The 3-bit access permissions (AP[2:0])
  * @domain_prot: The 2-bit domain access permissions
+ * @is_user:     TRUE if accessing from PL0
  */
-static inline int ap_to_rw_prot(CPUARMState *env, ARMMMUIdx mmu_idx,
-                                int ap, int domain_prot)
+static int ap_to_rw_prot(CPUARMState *env, ARMMMUIdx mmu_idx, int ap,
+                         int domain_prot, bool is_user)
 {
-    bool is_user = regime_is_user(env, mmu_idx);
-
     if (domain_prot == 3) {
         return PAGE_READ | PAGE_WRITE;
     }
@@ -9350,35 +9353,31 @@ static int get_S2prot(CPUARMState *env, int s2ap, int xn)
  * @env:     CPUARMState
  * @mmu_idx: MMU index indicating required translation regime
  * @is_aa64: TRUE if AArch64
- * @ap:      The 2-bit simple AP (AP[2:1])
+ * @user_rw: PAGE_READ and PAGE_WRITE of PL0
+ * @prot_rw: PAGE_READ and PAGE_WRITE of the regime's privileged code
  * @ns:      NS (non-secure) bit
  * @xn:      XN (execute-never) bit
  * @pxn:     PXN (privileged execute-never) bit
  */
 static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
-                      int ap, int ns, int xn, int pxn)
+                      int user_rw, int prot_rw, int ns, int xn, int pxn)
 {
     bool is_user = regime_is_user(env, mmu_idx);
-    int prot_rw, user_rw;
+    int data_rw;
     bool have_wxn;
     int wxn = 0;
 
     assert(mmu_idx != ARMMMUIdx_Stage2);
 
-    user_rw = simple_ap_to_rw_prot_is_user(ap, true);
     if (is_user) {
         prot_rw = user_rw;
-    } else {
-        if (user_rw && regime_is_pan(env, mmu_idx)) {
-            /* PAN forbids data accesses but doesn't affect insn fetch */
-            prot_rw = 0;
-        } else {
-            prot_rw = simple_ap_to_rw_prot_is_user(ap, false);
-        }
     }
+    /* PAN forbids data accesses. Instructions are fetched as if it were
+     * clear, so that prot_rw stays for the rules of execution. */
+    data_rw = !is_user && user_rw && regime_is_pan(env, mmu_idx) ? 0 : prot_rw;
 
     if (ns && arm_is_secure(env) && (env->cp15.scr_el3 & SCR_SIF)) {
-        return prot_rw;
+        return data_rw;
     }
 
     /* TODO have_wxn should be replaced with
@@ -9396,7 +9395,7 @@ static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
         if (regime_has_2_ranges(mmu_idx) && !is_user) {
             xn = pxn || (user_rw & PAGE_WRITE);
         }
-    } else if (arm_feature(env, ARM_FEATURE_V7)) {
+    } else {
         switch (regime_el(env, mmu_idx)) {
         case 1:
         case 3:
@@ -9414,14 +9413,12 @@ static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
         case 2:
             break;
         }
-    } else {
-        xn = wxn = 0;
     }
 
     if (xn || (wxn && (prot_rw & PAGE_WRITE))) {
-        return prot_rw;
+        return data_rw;
     }
-    return prot_rw | PAGE_EXEC;
+    return data_rw | PAGE_EXEC;
 }
 
 static bool get_level1_table_address(CPUARMState *env, ARMMMUIdx mmu_idx,
@@ -9675,7 +9672,8 @@ static bool get_phys_addr_v5(CPUARMState *env, uint32_t address,
             abort();
         }
     }
-    *prot = ap_to_rw_prot(env, mmu_idx, ap, domain_prot);
+    *prot = ap_to_rw_prot(env, mmu_idx, ap, domain_prot,
+                          regime_is_user(env, mmu_idx));
     *prot |= *prot ? PAGE_EXEC : 0;
     if (!(*prot & (1 << access_type))) {
         /* Access permission fault.  */
@@ -9798,13 +9796,7 @@ static bool get_phys_addr_v6(CPUARMState *env, uint32_t address,
     if (domain_prot == 3) {
         *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
     } else {
-        if (pxn && !regime_is_user(env, mmu_idx)) {
-            xn = 1;
-        }
-        if (xn && access_type == MMU_INST_FETCH) {
-            fi->type = ARMFault_Permission;
-            goto do_fault;
-        }
+        int user_rw, prot_rw;
 
         if (arm_feature(env, ARM_FEATURE_V6K) &&
                 (regime_sctlr(env, mmu_idx) & SCTLR_AFE)) {
@@ -9814,13 +9806,13 @@ static bool get_phys_addr_v6(CPUARMState *env, uint32_t address,
                 fi->type = ARMFault_AccessFlag;
                 goto do_fault;
             }
-            *prot = simple_ap_to_rw_prot(env, mmu_idx, ap >> 1);
+            user_rw = simple_ap_to_rw_prot_is_user(ap >> 1, true);
+            prot_rw = simple_ap_to_rw_prot_is_user(ap >> 1, false);
         } else {
-            *prot = ap_to_rw_prot(env, mmu_idx, ap, domain_prot);
+            user_rw = ap_to_rw_prot(env, mmu_idx, ap, domain_prot, true);
+            prot_rw = ap_to_rw_prot(env, mmu_idx, ap, domain_prot, false);
         }
-        if (*prot && !xn) {
-            *prot |= PAGE_EXEC;
-        }
+        *prot = get_S1prot(env, mmu_idx, false, user_rw, prot_rw, ns, xn, pxn);
         if (!(*prot & (1 << access_type))) {
             /* Access permission fault.  */
             fi->type = ARMFault_Permission;
@@ -10320,7 +10312,9 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
     } else {
         ns = extract32(attrs, 3, 1);
         pxn = extract32(attrs, 11, 1);
-        *prot = get_S1prot(env, mmu_idx, aarch64, ap, ns, xn, pxn);
+        *prot = get_S1prot(
+            env, mmu_idx, aarch64, simple_ap_to_rw_prot_is_user(ap, true),
+            simple_ap_to_rw_prot_is_user(ap, false), ns, xn, pxn);
     }
 
     fault_type = ARMFault_Permission;
@@ -11312,7 +11306,8 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
         return get_phys_addr_lpae(env, address, access_type, mmu_idx,
                                   phys_ptr, attrs, prot, page_size,
                                   fi, cacheattrs);
-    } else if (regime_sctlr(env, mmu_idx) & SCTLR_XP) {
+    } else if (arm_feature(env, ARM_FEATURE_V7) ||
+               (regime_sctlr(env, mmu_idx) & SCTLR_XP)) {
         return get_phys_addr_v6(env, address, access_type, mmu_idx,
                                 phys_ptr, attrs, prot, page_size, fi);
     } else {
@@ -11641,12 +11636,19 @@ int arm_mmu_idx_to_el(ARMMMUIdx mmu_idx)
     case ARMMMUIdx_E20_2_PAN:
         return 2;
     case ARMMMUIdx_SE3:
+    case ARMMMUIdx_SE3_PAN:
         return 3;
     default:
         g_assert_not_reached();
         // never reach here
         return 0;
     }
+}
+
+static bool arm_pan_enabled(CPUARMState *env)
+{
+    return is_a64(env) ? env->pstate & PSTATE_PAN
+                       : env->uncached_cpsr & CPSR_PAN;
 }
 
 ARMMMUIdx arm_mmu_idx_el(CPUARMState *env, int el)
@@ -11668,12 +11670,12 @@ ARMMMUIdx arm_mmu_idx_el(CPUARMState *env, int el)
         return ARMMMUIdx_E10_0;
     case 1:
         if (arm_is_secure_below_el3(env)) {
-            if (env->pstate & PSTATE_PAN) {
+            if (arm_pan_enabled(env)) {
                 return ARMMMUIdx_SE10_1_PAN;
             }
             return ARMMMUIdx_SE10_1;
         }
-        if (env->pstate & PSTATE_PAN) {
+        if (arm_pan_enabled(env)) {
             return ARMMMUIdx_E10_1_PAN;
         }
         return ARMMMUIdx_E10_1;
@@ -11681,13 +11683,16 @@ ARMMMUIdx arm_mmu_idx_el(CPUARMState *env, int el)
         /* TODO: ARMv8.4-SecEL2 */
         /* Note that TGE does not apply at EL2.  */
         if ((env->cp15.hcr_el2 & HCR_E2H) && arm_el_is_aa64(env, 2)) {
-            if (env->pstate & PSTATE_PAN) {
+            if (arm_pan_enabled(env)) {
                 return ARMMMUIdx_E20_2_PAN;
             }
             return ARMMMUIdx_E20_2;
         }
         return ARMMMUIdx_E2;
     case 3:
+        if (!arm_el_is_aa64(env, 3) && arm_pan_enabled(env)) {
+            return ARMMMUIdx_SE3_PAN;
+        }
         return ARMMMUIdx_SE3;
     default:
         g_assert_not_reached();

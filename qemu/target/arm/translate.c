@@ -33,7 +33,8 @@
    Modified by NeverD contributors, 2026-12-27: system registers are looked up
    by the CPU; the Q flag of SMLAD; VTBL beside SVE registers; ISB and SB in an
    IT block; encodings that a core has or has not; the low bits of the stack
-   pointers of the M profile; a misaligned PC; SCTLR.A. */
+   pointers of the M profile; a misaligned PC; SCTLR.A; the MMU index of an
+   AArch32 EL3 with PAN. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -159,6 +160,7 @@ static inline int get_a32_user_mem_index(DisasContext *s)
     case ARMMMUIdx_E10_1_PAN:
         return arm_to_core_mmu_idx(ARMMMUIdx_E10_0);
     case ARMMMUIdx_SE3:
+    case ARMMMUIdx_SE3_PAN:
     case ARMMMUIdx_SE10_0:
     case ARMMMUIdx_SE10_1:
     case ARMMMUIdx_SE10_1_PAN:

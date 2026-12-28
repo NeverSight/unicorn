@@ -2,7 +2,8 @@
  * QEMU ARM CPU -- internal functions and types
  * Modified by NeverD contributors, 2026-12-19: unsigned syndrome encoding.
  * Modified by NeverD contributors, 2026-12-27: domain faults in the long
- * format; the syndrome of a misaligned PC.
+ * format; the syndrome of a misaligned PC; the MMU index of an AArch32 EL3
+ * with PAN.
  *
  * Copyright (c) 2014 Linaro Ltd
  *
@@ -900,6 +901,7 @@ static inline bool regime_is_secure(CPUARMState *env, ARMMMUIdx mmu_idx)
     case ARMMMUIdx_MUser:
         return false;
     case ARMMMUIdx_SE3:
+    case ARMMMUIdx_SE3_PAN:
     case ARMMMUIdx_SE10_0:
     case ARMMMUIdx_SE10_1:
     case ARMMMUIdx_SE10_1_PAN:
@@ -922,6 +924,7 @@ static inline bool regime_is_pan(CPUARMState *env, ARMMMUIdx mmu_idx)
     case ARMMMUIdx_E10_1_PAN:
     case ARMMMUIdx_E20_2_PAN:
     case ARMMMUIdx_SE10_1_PAN:
+    case ARMMMUIdx_SE3_PAN:
         return true;
     default:
         return false;

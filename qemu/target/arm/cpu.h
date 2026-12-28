@@ -25,7 +25,7 @@
    and the alignment of the vector registers for MSVC;
    TARGET_PROTECTS_SUBPAGES; the state begins at a cache line; registers of
    wildcards are made when they are looked up; arm_is_el2_enabled; SCTLR.A in
-   the flags of a block. */
+   the flags of a block; the MMU index of an AArch32 EL3 with PAN. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -2972,8 +2972,9 @@ typedef enum ARMMMUIdx {
     ARMMMUIdx_SE10_1     = 8 | ARM_MMU_IDX_A,
     ARMMMUIdx_SE10_1_PAN = 9 | ARM_MMU_IDX_A,
     ARMMMUIdx_SE3        = 10 | ARM_MMU_IDX_A,
+    ARMMMUIdx_SE3_PAN    = 11 | ARM_MMU_IDX_A, /* of an EL3 with AArch32 */
 
-    ARMMMUIdx_Stage2     = 11 | ARM_MMU_IDX_A,
+    ARMMMUIdx_Stage2     = 12 | ARM_MMU_IDX_A,
 
     /*
      * These are not allocated TLBs and are used only for AT system
@@ -3015,6 +3016,7 @@ typedef enum ARMMMUIdxBit {
     TO_CORE_BIT(SE10_1),
     TO_CORE_BIT(SE10_1_PAN),
     TO_CORE_BIT(SE3),
+    TO_CORE_BIT(SE3_PAN),
     TO_CORE_BIT(Stage2),
 
     TO_CORE_BIT(MUser),
