@@ -1462,7 +1462,7 @@
 #define helper_rebuild_hflags_a32_newel helper_rebuild_hflags_a32_newel_arm
 #define helper_rebuild_hflags_a32 helper_rebuild_hflags_a32_arm
 #define helper_rebuild_hflags_a64 helper_rebuild_hflags_a64_arm
-#define cpu_get_tb_cpu_state cpu_get_tb_cpu_state_arm
+#define arm_tb_flags arm_tb_flags_arm
 #define helper_iwmmxt_maddsq helper_iwmmxt_maddsq_arm
 #define helper_iwmmxt_madduq helper_iwmmxt_madduq_arm
 #define helper_iwmmxt_sadb helper_iwmmxt_sadb_arm

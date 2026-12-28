@@ -28,7 +28,9 @@
    the flags of a block; the MMU index of an AArch32 EL3 with PAN; the illegal
    execution state; the double lock and the claim tags; half precision of
    AArch32; MSR of a program changes CPSR.E; the reset value of PMCR; traps to
-   Monitor mode and those of HSTR. */
+   Monitor mode and those of HSTR.
+   Modified by NeverD contributors, 2026-12-28: the state of a block is worked
+   out in place. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -3343,8 +3345,8 @@ static inline bool bswap_code(bool sctlr_b)
     return sctlr_b;
 }
 
-void cpu_get_tb_cpu_state(CPUARMState *env, target_ulong *pc,
-                          target_ulong *cs_base, uint32_t *flags);
+/* The flags that blocks are known by: what is cached, and what is not. */
+uint32_t arm_tb_flags(CPUARMState *env);
 
 enum {
     QEMU_PSCI_CONDUIT_DISABLED = 0,
@@ -3889,5 +3891,39 @@ static inline bool isar_feature_any_ccidx(const ARMISARegisters *id)
  * Forward to the above feature tests given an ARMCPU pointer.
  */
 #define cpu_isar_feature(name, cpu) isar_feature_##name(&cpu->isar)
+
+/* Every jump that is not linked asks for this. What a software step, the M
+ * profile and XScale add to the flags is left to arm_tb_flags. */
+static inline void cpu_get_tb_cpu_state(CPUARMState *env, target_ulong *pc,
+                                        target_ulong *cs_base, uint32_t *pflags)
+{
+    uint32_t flags = env->hflags;
+
+    *cs_base = 0;
+    if (FIELD_EX32(flags, TBFLAG_ANY, AARCH64_STATE)) {
+        *pc = env->pc;
+        if (env->btype && cpu_isar_feature(aa64_bti, env_archcpu(env))) {
+            FIELD_DP32(flags, TBFLAG_A64, BTYPE, env->btype, flags);
+        }
+    } else {
+        *pc = env->regs[15];
+        if (unlikely(env->features &
+                     (1ULL << ARM_FEATURE_M | 1ULL << ARM_FEATURE_XSCALE))) {
+            *pflags = arm_tb_flags(env);
+            return;
+        }
+        FIELD_DP32(flags, TBFLAG_A32, VECLEN, env->vfp.vec_len, flags);
+        FIELD_DP32(flags, TBFLAG_A32, VECSTRIDE, env->vfp.vec_stride, flags);
+        /* FPEXC.EN */
+        flags |= (env->vfp.xregs[ARM_VFP_FPEXC] >> 30 & 1)
+                 << R_TBFLAG_A32_VFPEN_SHIFT;
+        FIELD_DP32(flags, TBFLAG_AM32, THUMB, env->thumb, flags);
+        FIELD_DP32(flags, TBFLAG_AM32, CONDEXEC, env->condexec_bits, flags);
+    }
+    if (unlikely(FIELD_EX32(flags, TBFLAG_ANY, SS_ACTIVE))) {
+        flags = arm_tb_flags(env);
+    }
+    *pflags = flags;
+}
 
 #endif

@@ -1597,6 +1597,109 @@ static void test_arm_invalidate_section_of_code(void)
     }
 }
 
+/* A routine that is called in two states has a block for each. A block is
+ * looked up by what is in the state, and not by its address alone. */
+static void test_arm_blocks_of_two_states(void)
+{
+    enum {
+        CPACR = 0xee110f50,
+        Routine = Code + 0x800,
+        One = 0x3f800000, /* 1.0 */
+        Three = 0x40400000,
+        T32 = 0x400001f3 /* SVC mode in T32 state, Z */
+    };
+    static const struct {
+        const char *name;
+        uint32_t r0, r1;
+        uint32_t routine[3];
+        uint32_t code[8];
+        uint32_t first, second; /* what the calls leave */
+        bool undefined;         /* the second one */
+    } cases[] = {
+        /* vadd.f32 s8, s16, s24; bx lr - vmsr fpscr, r0; blx r4; vmov r2, s9;
+         * vmsr fpscr, r1; blx r4; vmov r3, s9 */
+        {"the length of a vector",
+         0,
+         0x10000,
+         {0xee384a0c, 0xe12fff1e},
+         {0xeee10a10, 0xe12fff34, 0xee142a90, 0xeee11a10, 0xe12fff34,
+          0xee143a90},
+         0,
+         Three},
+        /* vmsr fpexc, r0; blx r4; vmov r2, s8; vmsr fpexc, r1; blx r4 */
+        {"FPEXC.EN",
+         0x40000000,
+         0,
+         {0xee384a0c, 0xe12fff1e},
+         {0xeee80a10, 0xe12fff34, 0xee142a10, 0xeee81a10, 0xe12fff34},
+         Three,
+         0,
+         true},
+        /* In T32 state bx lr. In A32 state mov r4, #0x1c00000; mov r5, #7;
+         * bx lr - blx r6; mov r2, r5; blx r4; mov r3, r5 */
+        {"the instruction set",
+         0,
+         0,
+         {0xe3a04770, 0xe3a05007, 0xe12fff1e},
+         {0xe12fff36, 0xe1a02005, 0xe12fff34, 0xe1a03005},
+         0,
+         7},
+        /* movs r5, #7; bx lr - add lr, pc, #0; rfeia r3!; mov r2, r5;
+         * mov r5, #0; add lr, pc, #0; rfeia r3; mov r3, r5 */
+        {"an IT block",
+         0,
+         0,
+         {0x47702507},
+         {0xe28fe000, 0xf8b30a00, 0xe1a02005, 0xe3a05000, 0xe28fe000,
+          0xf8930a00, 0xe1a03005},
+         7,
+         0},
+    };
+    /* what RFE loads: the second time movs is in an IT block of NE */
+    static const uint32_t returns[] = {Routine, T32, Routine, T32 | 0x1800};
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uc_engine *uc = open_model(UC_CPU_ARM_CORTEX_A8, UC_MODE_ARM);
+        size_t count = 0;
+        uint32_t r2, r3;
+        Taken taken;
+
+        write_cp(uc, CPACR, 0xf00000);
+        write_reg(uc, UC_ARM_REG_FPEXC, 0x40000000);
+        for (int s = 0; s < 32; s++) {
+            /* 1.0 in s16 to s23, 2.0 in s24 to s31 */
+            write_reg(uc, UC_ARM_REG_S0 + s,
+                      s < 16   ? 0
+                      : s < 24 ? One
+                               : 0x40000000);
+        }
+        write_reg(uc, UC_ARM_REG_R0, cases[i].r0);
+        write_reg(uc, UC_ARM_REG_R1, cases[i].r1);
+        write_reg(uc, UC_ARM_REG_R3, Data);
+        write_reg(uc, UC_ARM_REG_R4, Routine);
+        write_reg(uc, UC_ARM_REG_R6, Routine | 1);
+        OK(uc_mem_write(uc, Data, returns, sizeof(returns)));
+        OK(uc_mem_write(uc, Routine, cases[i].routine,
+                        sizeof(cases[i].routine)));
+        while (count < COUNT(cases[i].code) && cases[i].code[count]) {
+            count++;
+        }
+        taken = run_arm(uc, cases[i].code, count);
+        r2 = read_reg(uc, UC_ARM_REG_R2);
+        r3 = read_reg(uc, UC_ARM_REG_R3);
+        if (cases[i].undefined) {
+            TEST_CHECK(taken.calls == 1 && taken.number == Undefined &&
+                       taken.pc == Routine && r2 == cases[i].first);
+        } else {
+            TEST_CHECK(!taken.calls && r2 == cases[i].first &&
+                       r3 == cases[i].second);
+        }
+        TEST_MSG("%s: %u exceptions, the first %u at %x, r2 %x, r3 %x",
+                 cases[i].name, taken.calls, taken.number, taken.pc, r2, r3);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -1630,4 +1733,5 @@ TEST_LIST = {
     {"test_arm_wfi_traps", test_arm_wfi_traps},
     {"test_arm_hyp_fault_syndrome", test_arm_hyp_fault_syndrome},
     {"test_arm_invalidate_section_of_code", test_arm_invalidate_section_of_code},
+    {"test_arm_blocks_of_two_states", test_arm_blocks_of_two_states},
     {NULL, NULL}};

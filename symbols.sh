@@ -10,6 +10,7 @@
 # helper_rdpgpr and helper_wrpgpr; helper_rte and m68k_active_stack.
 # Modified by NeverD contributors, 2026-12-27: the RISC-V PMP functions;
 # uc_code_in_parts, uc_code_goes_on and tlb_flush_page_bits_by_mmuidx.
+# Modified by NeverD contributors, 2026-12-28: arm_tb_flags.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -2085,7 +2086,7 @@ helper_rebuild_hflags_m32 \
 helper_rebuild_hflags_a32_newel \
 helper_rebuild_hflags_a32 \
 helper_rebuild_hflags_a64 \
-cpu_get_tb_cpu_state \
+arm_tb_flags \
 helper_iwmmxt_maddsq \
 helper_iwmmxt_madduq \
 helper_iwmmxt_sadb \
@@ -2879,7 +2880,7 @@ helper_rebuild_hflags_m32 \
 helper_rebuild_hflags_a32_newel \
 helper_rebuild_hflags_a32 \
 helper_rebuild_hflags_a64 \
-cpu_get_tb_cpu_state \
+arm_tb_flags \
 aarch64_sve_narrow_vq \
 aarch64_sve_change_el \
 helper_iwmmxt_maddsq \
