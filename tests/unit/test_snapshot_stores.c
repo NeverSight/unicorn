@@ -114,6 +114,26 @@ static const struct store stores[] = {
       {UC_SPARC_REG_O2, 0}, {UC_SPARC_REG_O3, Data + 0x100}}},
     {"fxsave [rsi]", UC_ARCH_X86, UC_MODE_64, -1, 3, "\x0f\xae\x06",
      {{UC_X86_REG_RSI, Data + 0x100}}},
+    /* A load puts the page into the TLB, the first store makes the copy, and
+     * the second one goes there. */
+    {"mov eax, [rsi]; vpcmpeqd ymm1, ymm1, ymm1; vmaskmovps [rsi], ymm1, ymm1; "
+     "and [rsi+64]",
+     UC_ARCH_X86, UC_MODE_64, -1, 17,
+     "\x8b\x06\xc5\xf5\x76\xc9\xc4\xe2\x75\x2e\x0e"
+     "\xc4\xe2\x75\x2e\x4e\x40",
+     {{UC_X86_REG_RSI, Data + 0x100}}},
+    {"mov eax, [rdi]; pcmpeqd xmm1, xmm1; maskmovdqu xmm1, xmm1; add edi, 64; "
+     "maskmovdqu",
+     UC_ARCH_X86, UC_MODE_64, -1, 17,
+     "\x8b\x07\x66\x0f\x76\xc9\x66\x0f\xf7\xc9"
+     "\x83\xc7\x40\x66\x0f\xf7\xc9",
+     {{UC_X86_REG_RDI, Data + 0x100}}},
+    {"mov eax, [rsi]; pcmpeqd xmm1, xmm1; vcvtps2ph [rsi], xmm1, 0; "
+     "and [rsi+64]",
+     UC_ARCH_X86, UC_MODE_64, -1, 19,
+     "\x8b\x06\x66\x0f\x76\xc9\xc4\xe3\x79\x1d\x0e\x00"
+     "\xc4\xe3\x79\x1d\x4e\x40\x00",
+     {{UC_X86_REG_RSI, Data + 0x100}}},
     {"vmrun", UC_ARCH_X86, UC_MODE_64, UC_CPU_X86_EPYC, 3, "\x0f\x01\xd8",
      {{UC_X86_REG_RAX, Data + 0x1000}}, permit_svm, UC_ERR_EXCEPTION},
 };

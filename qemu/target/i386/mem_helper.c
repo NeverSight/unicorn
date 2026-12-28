@@ -7,7 +7,8 @@
  * before it reads the port.
  * Modified by NeverD contributors, 2026-12-28: INVPCID refuses a type before
  * it reads the descriptor; no helpers for CMPXCHG8B and CMPXCHG16B but those
- * of parallel contexts; CMPccXADD asks for the right to write first.
+ * of parallel contexts; CMPccXADD asks for the right to write first; masked
+ * stores go to plain memory directly.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -5027,8 +5028,21 @@ void helper_vmaskmov_store(CPUX86State *env, target_ulong address,
     const unsigned int size = (desc >> 8) & 0xf;
     const unsigned int count = (desc >> 12) & 0xf;
     const uintptr_t ra = GETPC();
+    uint8_t *host = x86_plain_store_host(env, address, size * count);
     int first = -1, last = -1;
 
+    if (likely(host)) {
+        for (unsigned int i = 0; i < count; i++) {
+            if (size == 8) {
+                if ((int64_t)mask->ZMM_Q(i) < 0) {
+                    stq_le_p(host + 8 * i, source->ZMM_Q(i));
+                }
+            } else if ((int32_t)mask->ZMM_L(i) < 0) {
+                stl_le_p(host + 4 * i, source->ZMM_L(i));
+            }
+        }
+        return;
+    }
     /* The processor checks the first byte of the first active element,
      * then the last byte of the last one, and reports the first of those
      * that faults. */

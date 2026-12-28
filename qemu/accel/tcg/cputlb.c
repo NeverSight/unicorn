@@ -28,7 +28,8 @@
  *  flushed.
  *  Modified by NeverD contributors, 2026-12-28: loads and stores that two
  *  pages share take the bytes of a page at once; a load that a store at the
- *  same address follows has its pages looked up for the store.
+ *  same address follows has its pages looked up for the store; probes of plain
+ *  memory, and where a store may go directly.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3909,26 +3910,68 @@ static QEMU_NOINLINE bool access_preflight(CPUArchState *env,
 }
 
 #ifdef TARGET_X86_64
+/* Whether SIZE bytes at ADDR lie in one or two pages that are plain RAM for the
+ * access, see plain_pages: a probe of them has nothing to ask. */
+static inline QEMU_ALWAYS_INLINE bool
+x86_plain_operand(CPUArchState *env, target_ulong addr, size_t size,
+                  uintptr_t mmu_idx, bool write)
+{
+    uintptr_t addends[2];
+
+    return size <= TARGET_PAGE_SIZE &&
+           plain_pages(env, addr, make_memop_idx(MO_8, mmu_idx), size, write,
+                       addends);
+}
+
+/* Where a store of the SIZE bytes at ADDR may go directly: they lie in one page
+ * of plain RAM. NULL when somebody is to be asked or told, or code is to be
+ * dropped. */
+void *x86_plain_store_host(CPUArchState *env, target_ulong addr, size_t size)
+{
+    const CPUTLBEntry *entry = tlb_entry(env, cpu_mmu_index(env, false), addr);
+
+    if (unlikely(tlb_addr_write(entry) != (addr & TARGET_PAGE_MASK) ||
+                 (addr & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - size)) {
+        return NULL;
+    }
+    return (void *)((uintptr_t)addr + entry->addend);
+}
+
 /* Validate a complete x86 vector-store element before any lane is committed. */
 bool x86_evex_store_preflight(CPUArchState *env, target_ulong addr, size_t size,
                               uint64_t val, uintptr_t retaddr)
 {
-    return access_preflight(env, addr, size, val, cpu_mmu_index(env, false),
-                            retaddr, MMU_DATA_STORE, true);
+    const uintptr_t mmu_idx = cpu_mmu_index(env, false);
+
+    if (likely(x86_plain_operand(env, addr, size, mmu_idx, true))) {
+        return true;
+    }
+    return access_preflight(env, addr, size, val, mmu_idx, retaddr,
+                            MMU_DATA_STORE, true);
 }
 
 bool x86_probe_write(CPUArchState *env, target_ulong addr, size_t size,
                      uintptr_t retaddr)
 {
-    return access_preflight(env, addr, size, 0, cpu_mmu_index(env, false),
-                            retaddr, MMU_DATA_STORE, false);
+    const uintptr_t mmu_idx = cpu_mmu_index(env, false);
+
+    if (likely(x86_plain_operand(env, addr, size, mmu_idx, true))) {
+        return true;
+    }
+    return access_preflight(env, addr, size, 0, mmu_idx, retaddr,
+                            MMU_DATA_STORE, false);
 }
 
 bool x86_probe_read(CPUArchState *env, target_ulong addr, size_t size,
                     uintptr_t retaddr)
 {
-    return access_preflight(env, addr, size, 0, cpu_mmu_index(env, false),
-                            retaddr, MMU_DATA_LOAD, false);
+    const uintptr_t mmu_idx = cpu_mmu_index(env, false);
+
+    if (likely(x86_plain_operand(env, addr, size, mmu_idx, false))) {
+        return true;
+    }
+    return access_preflight(env, addr, size, 0, mmu_idx, retaddr, MMU_DATA_LOAD,
+                            false);
 }
 #endif
 

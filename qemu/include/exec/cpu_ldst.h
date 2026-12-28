@@ -2,6 +2,7 @@
  *  Software MMU support
  *  Modified by NeverD contributors, 2026-12-27: tlb_vaddr_to_paddr gives the
  *  whole physical address.
+ *  Modified by NeverD contributors, 2026-12-28: x86_plain_store_host.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -93,6 +94,9 @@ bool x86_probe_write(CPUArchState *env, abi_ptr ptr, size_t size,
                      uintptr_t retaddr);
 bool x86_probe_read(CPUArchState *env, abi_ptr ptr, size_t size,
                     uintptr_t retaddr);
+/* The host address for a store of SIZE bytes to one page of plain RAM, or
+ * NULL. */
+void *x86_plain_store_host(CPUArchState *env, abi_ptr ptr, size_t size);
 bool x86_evex_store_preflight(CPUArchState *env, abi_ptr ptr, size_t size,
                               uint64_t val, uintptr_t retaddr);
 #endif

@@ -5,7 +5,7 @@
  *  Modified by NeverD contributors, 2026-12-19: defined packed products.
  *  Modified by NeverD contributors, 2026-12-28: EXTRQ and INSERTQ take six
  *  bits of a length and an index, and INSERTQ keeps the destination around the
- *  field.
+ *  field; masked stores go to plain memory directly.
  *  Copyright (c) 2008 Intel Corporation  <andrew.zaborowski@intel.com>
  *
  * This library is free software; you can redistribute it and/or
@@ -487,8 +487,21 @@ void glue(helper_maskmov, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 {
     const int size = 8 << SHIFT;
     const uintptr_t ra = GETPC();
+    uint8_t *host = x86_plain_store_host(env, a0, size);
     int i;
 
+    if (likely(host)) {
+        for (i = 0; i <= SHIFT; i++) {
+            uint64_t left = s->Q(i) & 0x8080808080808080ULL;
+
+            for (; left; left &= left - 1) {
+                const int byte = 8 * i + (ctz64(left) >> 3);
+
+                host[byte] = d->B(byte);
+            }
+        }
+        return;
+    }
     /* The processor checks the whole operand, whatever the mask selects,
      * and writes nothing when any of it faults. The P-cores check the
      * upper eight bytes of a 16-byte operand first. */
