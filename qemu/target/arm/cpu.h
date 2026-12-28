@@ -24,7 +24,7 @@
    Modified by NeverD contributors, 2026-12-27: the fields of the ID registers
    and the alignment of the vector registers for MSVC;
    TARGET_PROTECTS_SUBPAGES; the state begins at a cache line; registers of
-   wildcards are made when they are looked up. */
+   wildcards are made when they are looked up; arm_is_el2_enabled. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -2038,6 +2038,13 @@ static inline bool arm_is_el3_or_mon(CPUARMState *env)
         }
     }
     return false;
+}
+
+/* Whether there is an EL2 above the current EL1 or EL0: the secure state has
+ * none. */
+static inline bool arm_is_el2_enabled(CPUARMState *env)
+{
+    return arm_feature(env, ARM_FEATURE_EL2) && !arm_is_secure_below_el3(env);
 }
 
 /* Return true if the processor is in secure state */

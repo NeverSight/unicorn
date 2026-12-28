@@ -20,7 +20,8 @@
    cannot detect. */
 /* Modified by NeverD contributors, 2026-12-25: a WFI hook sees the state of
    its instruction, and can skip it, stop the run or give it a new PC;
-   uc_end_run. */
+   uc_end_run.
+   Modified by NeverD contributors, 2026-12-27: HVC in the secure state. */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "cpu.h"
@@ -706,6 +707,7 @@ void HELPER(access_check_cp_reg)(CPUARMState *env, void *rip, uint32_t syndrome,
      * to sysregs non accessible at EL0 to have UNDEF-ed already.
      */
     if (!is_a64(env) && arm_current_el(env) < 2 && ri->cp == 15 &&
+        arm_is_el2_enabled(env) &&
         (arm_hcr_el2_eff(env) & (HCR_E2H | HCR_TGE)) != (HCR_E2H | HCR_TGE)) {
         uint32_t mask = 1 << ri->crn;
 
@@ -830,8 +832,7 @@ void HELPER(pre_hvc)(CPUARMState *env)
 {
     ARMCPU *cpu = env_archcpu(env);
     int cur_el = arm_current_el(env);
-    /* FIXME: Use actual secure state.  */
-    bool secure = false;
+    bool secure = arm_is_secure_below_el3(env);
     bool undef;
 
     if (arm_is_psci_call(cpu, EXCP_HVC)) {

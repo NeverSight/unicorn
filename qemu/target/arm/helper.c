@@ -11,7 +11,7 @@
    Modified by NeverD contributors, 2026-12-27: subregions inside a page; TLBI
    by address with tags; addresses while EL1 has no MMU; registers of wildcards
    are made when they are looked up; registers of Hyp mode; the modes and PMCR
-   that the API writes. */
+   that the API writes; the secure state has no EL2. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -5682,7 +5682,7 @@ uint32_t sve_zcr_len_for_el(CPUARMState *env, int el)
     if (el <= 1) {
         zcr_len = MIN(zcr_len, 0xf & (uint32_t)env->vfp.zcr_el[1]);
     }
-    if (el <= 2 && arm_feature(env, ARM_FEATURE_EL2)) {
+    if (el <= 2 && arm_is_el2_enabled(env)) {
         zcr_len = MIN(zcr_len, 0xf & (uint32_t)env->vfp.zcr_el[2]);
     }
     if (arm_feature(env, ARM_FEATURE_EL3)) {
@@ -6241,8 +6241,7 @@ static CPAccessResult access_pauth(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     int el = arm_current_el(env);
 
-    if (el < 2 &&
-        arm_feature(env, ARM_FEATURE_EL2) &&
+    if (el < 2 && arm_is_el2_enabled(env) &&
         !(arm_hcr_el2_eff(env) & HCR_APK)) {
         return CP_ACCESS_TRAP_EL2;
     }
@@ -11778,6 +11777,7 @@ static uint32_t rebuild_hflags_a32(CPUARMState *env, int fp_el,
     }
 
     if (arm_current_el(env) < 2 && env->cp15.hstr_el2 &&
+        arm_is_el2_enabled(env) &&
         (arm_hcr_el2_eff(env) & (HCR_E2H | HCR_TGE)) != (HCR_E2H | HCR_TGE)) {
         FIELD_DP32(flags, TBFLAG_A32, HSTR_ACTIVE, 1, flags);
     }

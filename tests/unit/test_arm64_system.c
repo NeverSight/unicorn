@@ -227,8 +227,131 @@ static void test_arm64_domain_fault_from_el2(void)
     OK(uc_close(uc));
 }
 
+/* In the secure state, which the engine starts in, there is no EL2 that could
+ * trap the keys of pointer authentication and its instructions. */
+static void test_arm64_pointer_keys(void)
+{
+    static const struct {
+        uint64_t scr, hcr;
+        bool traps;
+    } states[] = {
+        {ScrRW, 0, true}, /* EL3 traps. */
+        {ScrRW | ScrPauth, 0, false},
+        {ScrRW | ScrPauth | ScrNS, 1ULL << 31, true}, /* EL2 traps. */
+        {ScrRW | ScrPauth | ScrNS, 1ULL << 31 | 3ULL << 40, false},
+    };
+    /* msr APIAKeyLo_EL1, x2; mrs x3, APIAKeyLo_EL1; pacia x0, x1;
+     * mov x4, x0; autia x0, x1 */
+    static const uint32_t code[] = {0xd5182102, 0xd5382103, 0xdac10020,
+                                    0xaa0003e4, 0xdac11020};
+
+    for (size_t i = 0; i < COUNT(states) * 2; i++) {
+        const bool key = i & 1; /* the key registers or the instructions */
+        const bool traps = states[i / 2].traps;
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+        uint64_t x0, x3, x4;
+        Taken taken;
+
+        write_sys(uc, SCR_EL3, states[i / 2].scr);
+        write_sys(uc, HCR_EL2, states[i / 2].hcr);
+        write_sys(uc, SCTLR_EL1, read_sys(uc, SCTLR_EL1) | 1U << 31);
+        write_reg(uc, UC_ARM64_REG_X0, 0x1000);
+        write_reg(uc, UC_ARM64_REG_X1, 0x55);
+        write_reg(uc, UC_ARM64_REG_X2, 0x123456789abcdef0);
+        taken = key ? run(uc, code, 2) : run(uc, code + 2, 3);
+        x0 = read_reg(uc, UC_ARM64_REG_X0);
+        x3 = read_reg(uc, UC_ARM64_REG_X3);
+        x4 = read_reg(uc, UC_ARM64_REG_X4);
+        TEST_CHECK(taken.calls == traps &&
+                   (!traps || taken.number == Undefined) && x0 == 0x1000);
+        TEST_CHECK(traps || (key ? x3 == 0x123456789abcdef0
+                                 : x4 != 0x1000 && (x4 & 0xffff) == 0x1000));
+        TEST_MSG("SCR_EL3 %" PRIx64 ", HCR_EL2 %" PRIx64
+                 ": %u exceptions, x0 %" PRIx64 ", x3 %" PRIx64 ", x4 %" PRIx64,
+                 states[i / 2].scr, states[i / 2].hcr, taken.calls, x0, x3, x4);
+        OK(uc_close(uc));
+    }
+}
+
+/* ZCR_EL2 limits the vectors where there is an EL2. */
+static void test_arm64_vector_length(void)
+{
+    for (int ns = 0; ns < 2; ns++) {
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+        const uint64_t want = ns ? 64 : 256;
+        uint64_t x0;
+        Taken taken;
+
+        write_sys(uc, SCR_EL3, ScrRW | ns);
+        write_sys(uc, CPTR_EL3, 0x100);
+        write_sys(uc, CPACR_EL1, 0x330000);
+        write_sys(uc, ZCR_EL1, 15);
+        write_sys(uc, ZCR_EL2, 3);
+        write_sys(uc, ZCR_EL3, 15);
+        taken = RUN(uc, 0x04bf5020); /* rdvl x0, #1 */
+        x0 = read_reg(uc, UC_ARM64_REG_X0);
+        TEST_CHECK(!taken.calls && x0 == want);
+        TEST_MSG("NS %d: %u exceptions, %d bytes", ns, taken.calls, (int)x0);
+        OK(uc_close(uc));
+    }
+}
+
+/* HVC calls EL2, and is undefined where there is none. */
+static void test_arm64_hvc(void)
+{
+    static const struct {
+        uint64_t scr, pstate;
+        uint32_t number;
+    } states[] = {{ScrRW, EL1h, Undefined},
+                  {ScrRW | ScrHCE, EL1h, Undefined},
+                  {ScrRW | ScrNS, EL1h, Undefined},
+                  {ScrRW | ScrNS | ScrHCE, EL1h, Hvc},
+                  {ScrRW | ScrNS | ScrHCE, EL2h, Hvc},
+                  {ScrRW | ScrHCE, EL3h, Hvc}};
+
+    for (size_t i = 0; i < COUNT(states); i++) {
+        uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+        Taken taken;
+
+        write_sys(uc, SCR_EL3, states[i].scr);
+        write_reg(uc, UC_ARM64_REG_PSTATE, states[i].pstate);
+        taken = RUN(uc, 0xd4000002); /* hvc #0 */
+        TEST_CHECK(taken.calls == 1 && taken.number == states[i].number);
+        TEST_MSG("SCR_EL3 %" PRIx64 ", PSTATE %" PRIx64
+                 ": %u exceptions, the first %u",
+                 states[i].scr, states[i].pstate, taken.calls, taken.number);
+        OK(uc_close(uc));
+    }
+}
+
+/* HSTR_EL2 traps the coprocessor registers of a non-secure AArch32 system. */
+static void test_arm64_hstr(void)
+{
+    for (int ns = 0; ns < 2; ns++) {
+        uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+        Taken taken;
+
+        write_reg(uc, UC_ARM64_REG_PSTATE, EL3h);
+        write_sys(uc, HSTR_EL2, 1 << 5);
+        write_sys(uc, SCR_EL3, ns);
+        write_sys(uc, SPSR_EL3, 0x1d3);
+        write_sys(uc, ELR_EL3, Code + 4);
+        /* eret; mrc p15, 0, r0, c5, c0, 0 */
+        taken = RUN(uc, 0xd69f03e0, 0xee150f10);
+        TEST_CHECK(taken.calls == (unsigned)ns &&
+                   taken.number == (ns ? Undefined : 0));
+        TEST_MSG("NS %d: %u exceptions, the first %u", ns, taken.calls,
+                 taken.number);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
     {"test_arm64_domain_fault_from_el2", test_arm64_domain_fault_from_el2},
+    {"test_arm64_pointer_keys", test_arm64_pointer_keys},
+    {"test_arm64_vector_length", test_arm64_vector_length},
+    {"test_arm64_hvc", test_arm64_hvc},
+    {"test_arm64_hstr", test_arm64_hstr},
     {NULL, NULL}};
