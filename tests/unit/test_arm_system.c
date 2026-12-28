@@ -1626,6 +1626,15 @@ static void test_arm_blocks_of_two_states(void)
           0xee143a90},
          0,
          Three},
+        /* the same with s10 for s9 */
+        {"its stride",
+         0x10000,
+         0x310000,
+         {0xee384a0c, 0xe12fff1e},
+         {0xeee10a10, 0xe12fff34, 0xee152a10, 0xeee11a10, 0xe12fff34,
+          0xee153a10},
+         0,
+         Three},
         /* vmsr fpexc, r0; blx r4; vmov r2, s8; vmsr fpexc, r1; blx r4 */
         {"FPEXC.EN",
          0x40000000,

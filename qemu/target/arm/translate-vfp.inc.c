@@ -23,7 +23,9 @@
  * VLDM and VSTM.
  * Modified by NeverD contributors, 2026-12-27: conversions from fixed point
  * round to nearest; the registers that VMRS and VMSR reach on the M
- * profile. */
+ * profile.
+ * Modified by NeverD contributors, 2026-12-28: the stride of short vectors of
+ * single precision. */
 
 /*
  * This file is intended to be included from translate.c; it uses
@@ -1260,7 +1262,7 @@ static bool do_vfp_3op_sp(DisasContext *s, VFPGen3OpSPFn *fn,
             /* scalar */
             veclen = 0;
         } else {
-            delta_d = s->vec_stride + 1;
+            delta_d = (s->vec_stride >> 1) + 1;
 
             if (vfp_sreg_is_scalar(vm)) {
                 /* mixed scalar/vector */
@@ -1420,7 +1422,7 @@ static bool do_vfp_2op_sp(DisasContext *s, VFPGen2OpSPFn *fn, int vd, int vm)
             /* scalar */
             veclen = 0;
         } else {
-            delta_d = s->vec_stride + 1;
+            delta_d = (s->vec_stride >> 1) + 1;
 
             if (vfp_sreg_is_scalar(vm)) {
                 /* mixed scalar/vector */
@@ -2003,7 +2005,7 @@ static bool trans_VMOV_imm_sp(DisasContext *s, arg_VMOV_imm_sp *a)
             /* scalar */
             veclen = 0;
         } else {
-            delta_d = s->vec_stride + 1;
+            delta_d = (s->vec_stride >> 1) + 1;
         }
     }
 
