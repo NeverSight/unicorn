@@ -4,6 +4,8 @@
  * results after rounding; round double operands once to single precision,
  * for PowerPC only; the m68k scale of the extended exponent field 0; the
  * quotient of floatx80_modrem for exponent differences of 64 and more.
+ * Modified by NeverD contributors, 2026-12-27: no host arithmetic in more bits
+ * than the type has.
  *
  * The code in this source file is derived from release 2a of the SoftFloat
  * IEC/IEEE Floating-point Arithmetic Package. Those parts of the code (and
@@ -87,6 +89,7 @@ this code that are retained.
  * target-dependent and needs the TARGET_* macros.
  */
 #include "qemu/osdep.h"
+#include <float.h>
 #include <math.h>
 #include "qemu/bitops.h"
 #include "fpu/softfloat.h"
@@ -223,8 +226,11 @@ GEN_INPUT_FLUSH3(float64_input_flush3, float64)
  * Some targets clear the FP flags before most FP operations. This prevents
  * the use of hardfloat, since hardfloat relies on the inexact flag being
  * already set.
+ * A host that computes in more bits than the type has, like the x87, rounds
+ * its results twice.
  */
-#if defined(TARGET_PPC) || defined(__FAST_MATH__)
+#if defined(TARGET_PPC) || defined(__FAST_MATH__) || FLT_EVAL_METHOD == 2 ||   \
+    FLT_EVAL_METHOD < 0
 # if defined(__FAST_MATH__)
 #  warning disabling hardfloat due to -ffast-math: hardfloat requires an exact \
     IEEE implementation
