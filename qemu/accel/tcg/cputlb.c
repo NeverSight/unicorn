@@ -22,7 +22,9 @@
  *  space, mapped by the hook of an access; the whole physical address of a
  *  translation; pages whose parts have protections of their own; a flush of a
  *  page whatever the tag of its address; accesses that two pages of plain RAM
- *  share; tables that grow between flushes.
+ *  share; tables that grow between flushes; the rest of an access whose device
+ *  has gone; C helpers do not write to the pages of a snapshot; a short way to
+ *  devices.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1228,7 +1230,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
                 write_address |= TLB_FORCE_SLOW;
             } else if (((section->mr->perms & UC_PROT_EXEC) ||
                         section->mr->ram_block->host_aliases ||
-                        section->mr->priority < cpu->uc->snapshot_level) &&
+                        uc_snapshot_holds(cpu->uc, section->mr)) &&
                        cpu_physical_memory_is_clean(iotlb)) {
                 write_address |= TLB_NOTDIRTY;
             }
@@ -1248,13 +1250,11 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     }
 
     read_address = address;
-    if (is_ram) {
-        if (!(section->mr->perms & UC_PROT_READ)) {
-            read_address |= TLB_FORCE_SLOW;
-        }
-        if (!(section->mr->perms & UC_PROT_WRITE)) {
-            write_address |= TLB_FORCE_SLOW;
-        }
+    if (!(section->mr->perms & UC_PROT_READ)) {
+        read_address |= TLB_FORCE_SLOW;
+    }
+    if (!(section->mr->perms & UC_PROT_WRITE)) {
+        write_address |= TLB_FORCE_SLOW;
     }
 
     wp_flags = cpu_watchpoint_address_matches(cpu, vaddr_page,
@@ -1639,9 +1639,11 @@ static inline void device_accessed(CPUState *cpu)
     }
 }
 
-static uint64_t io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
-                         int mmu_idx, target_ulong addr, uintptr_t retaddr,
-                         MMUAccessType access_type, MemOp op)
+/* HALF: whether only the first 4 bytes of 8 were read, see MEMTX_HALF. */
+static inline QEMU_ALWAYS_INLINE uint64_t
+io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry, int mmu_idx,
+         target_ulong addr, uintptr_t retaddr, MMUAccessType access_type,
+         MemOp op, bool *half)
 {
     CPUState *cpu = env_cpu(env);
     struct uc_struct *uc = cpu->uc;
@@ -1675,12 +1677,14 @@ static uint64_t io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
 #endif
     }
 
+    *half = r & MEMTX_HALF;
     return val;
 }
 
-static void io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
-                      int mmu_idx, uint64_t val, target_ulong addr,
-                      uintptr_t retaddr, MemOp op)
+/* Returns whether only the first 4 bytes of 8 were written. */
+static inline QEMU_ALWAYS_INLINE bool
+io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry, int mmu_idx,
+          uint64_t val, target_ulong addr, uintptr_t retaddr, MemOp op)
 {
     CPUState *cpu = env_cpu(env);
     struct uc_struct *uc = env->uc;
@@ -1713,6 +1717,7 @@ static void io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry,
                                retaddr);
 #endif
     }
+    return r & MEMTX_HALF;
 }
 
 static inline target_ulong tlb_read_ofs(const CPUTLBEntry *entry, size_t ofs)
@@ -1934,7 +1939,7 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
 
     /* Only this translation was checked. Other MMU modes can map this
      * virtual address to unrelated RAM. Preserve independent slow tags. */
-    if (mr && mr->priority >= cpu->uc->snapshot_level) {
+    if (mr && !uc_snapshot_holds(cpu->uc, mr)) {
         tlbe->addr_write &= ~TLB_NOTDIRTY;
     }
 }
@@ -2026,6 +2031,12 @@ void *probe_access(CPUArchState *env, target_ulong addr, int size,
 
         /* Handle clean RAM pages.  */
         if (tlb_addr & TLB_NOTDIRTY) {
+            /* Unicorn: the first store to a page that a snapshot holds makes
+             * a copy of it, which the store helpers see to. */
+            if (uc_snapshot_holds(
+                    env->uc, env->uc->memory_mapping(env->uc, entry->paddr))) {
+                return NULL;
+            }
             notdirty_write(env_cpu(env), addr, size, iotlbentry, retaddr, entry);
         }
     }
@@ -2197,6 +2208,15 @@ atomic_mmu_lookup(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
         goto stop_the_world;
     }
 
+    if (unlikely(tlb_addr & TLB_NOTDIRTY) &&
+        uc_snapshot_holds(env->uc,
+                          env->uc->memory_mapping(env->uc, tlbe->paddr))) {
+        access_preflight(env, addr, 1 << s_bits, 0, mmu_idx, retaddr,
+                         MMU_DATA_STORE, true);
+        index = tlb_index(env, mmu_idx, addr);
+        tlbe = tlb_entry(env, mmu_idx, addr);
+        tlb_addr = tlb_addr_write(tlbe);
+    }
     hostaddr = (void *)((uintptr_t)addr + tlbe->addend);
 
     if (unlikely(tlb_addr & TLB_NOTDIRTY)) {
@@ -2298,6 +2318,114 @@ typedef struct MemoryNotification {
 } MemoryNotification;
 
 static inline void store_memop(void *haddr, uint64_t val, MemOp op);
+
+static uint64_t full_ldl_code(CPUArchState *env, target_ulong addr,
+                              TCGMemOpIdx oi, uintptr_t retaddr);
+
+/* A device is asked for 4 bytes at a time. Its callback may take memory away,
+ * the device as well. The other half of an access of 8 bytes, at ADDR, goes to
+ * what is there now: these are accesses of their own, except that nobody is
+ * told of them. */
+static inline TCGMemOpIdx half_of(TCGMemOpIdx oi)
+{
+    const MemOp op = get_memop(oi) & ~(MO_SIZE | MO_AMASK | MO_SPAN_MASK);
+
+    return make_memop_idx(op | MO_32 | MO_UNALN, get_mmuidx(oi));
+}
+
+static uint64_t load_other_half(CPUArchState *env, target_ulong addr,
+                                TCGMemOpIdx oi, uintptr_t retaddr, MemOp op,
+                                bool code_read)
+{
+    struct uc_struct *uc = env->uc;
+    const int old_size = uc->size_recur_mem;
+    uint64_t half;
+
+    uc->size_recur_mem = 8;
+    if (code_read) {
+        half = full_ldl_code(env, addr, half_of(oi), retaddr);
+    } else if (memop_big_endian(op)) {
+        half = helper_be_ldul_mmu(env, addr, half_of(oi), retaddr);
+    } else {
+        half = helper_le_ldul_mmu(env, addr, half_of(oi), retaddr);
+    }
+    uc->size_recur_mem = old_size;
+    return half;
+}
+
+static void store_other_half(CPUArchState *env, target_ulong addr,
+                             uint32_t half, TCGMemOpIdx oi, uintptr_t retaddr,
+                             MemOp op)
+{
+    struct uc_struct *uc = env->uc;
+    const int old_size = uc->size_recur_mem;
+
+    uc->size_recur_mem = 8;
+    if (memop_big_endian(op)) {
+        helper_be_stl_mmu(env, addr, half, half_of(oi), retaddr);
+    } else {
+        helper_le_stl_mmu(env, addr, half, half_of(oi), retaddr);
+    }
+    uc->size_recur_mem = old_size;
+}
+
+/* Whether an access goes to a device and nobody else is told of it: that its
+ * page is one of a device is all that the tag says, so it may be accessed this
+ * way. Hooks on devices are not in the tags. A device takes accesses at
+ * multiples of their size. */
+static inline QEMU_ALWAYS_INLINE bool device_alone(CPUArchState *env,
+                                                   target_ulong addr,
+                                                   TCGMemOpIdx oi, MemOp op,
+                                                   bool write)
+{
+    struct uc_struct *uc = env->uc;
+    const CPUTLBEntry *entry = tlb_entry(env, get_mmuidx(oi), addr);
+    const target_ulong tag = write ? tlb_addr_write(entry) : entry->addr_read;
+
+    if ((tag ^ TLB_MMIO) != (addr & TARGET_PAGE_MASK) ||
+        (addr & (memop_size(op) - 1))) {
+        return false;
+    }
+    if (write) {
+        return !HOOK_EXISTS(uc, UC_HOOK_MEM_WRITE) || uc->size_recur_mem;
+    }
+    return (!HOOK_EXISTS(uc, UC_HOOK_MEM_READ) &&
+            !HOOK_EXISTS(uc, UC_HOOK_MEM_READ_AFTER)) ||
+           uc->size_recur_mem;
+}
+
+static QEMU_NOINLINE uint64_t load_from_device(CPUArchState *env,
+                                               target_ulong addr,
+                                               TCGMemOpIdx oi,
+                                               uintptr_t retaddr, MemOp op)
+{
+    const uintptr_t mmu_idx = get_mmuidx(oi);
+    CPUIOTLBEntry *iotlb =
+        &env_tlb(env)->d[mmu_idx].iotlb[tlb_index(env, mmu_idx, addr)];
+    bool half;
+    uint64_t val =
+        io_readx(env, iotlb, mmu_idx, addr, retaddr, MMU_DATA_LOAD, op, &half);
+
+    if (unlikely(half)) {
+        val = deposit64(val, memop_big_endian(op) ? 0 : 32, 32,
+                        load_other_half(env, addr + 4, oi, retaddr, op, false));
+    }
+    return val;
+}
+
+static QEMU_NOINLINE void store_to_device(CPUArchState *env, target_ulong addr,
+                                          uint64_t val, TCGMemOpIdx oi,
+                                          uintptr_t retaddr, MemOp op)
+{
+    const uintptr_t mmu_idx = get_mmuidx(oi);
+    CPUIOTLBEntry *iotlb =
+        &env_tlb(env)->d[mmu_idx].iotlb[tlb_index(env, mmu_idx, addr)];
+
+    if (unlikely(io_writex(env, iotlb, mmu_idx, val, addr, retaddr, op))) {
+        store_other_half(env, addr + 4, memop_big_endian(op) ? val : val >> 32,
+                         oi, retaddr, op);
+    }
+}
 
 /* Keep resident data accesses out of the fault, split and device handlers.
  * If the callback changed the mapping, retry there with the notification
@@ -2917,8 +3045,16 @@ static QEMU_NOINLINE uint64_t load_helper_rest(
 
         /* Handle I/O access.  */
         if (likely(tlb_addr & TLB_MMIO)) {
-            res = io_readx(env, iotlbentry, mmu_idx, addr, retaddr,
-                            access_type, op ^ (need_swap * MO_BSWAP));
+            const MemOp page_op = op ^ (need_swap * MO_BSWAP);
+            bool half;
+
+            res = io_readx(env, iotlbentry, mmu_idx, addr, retaddr, access_type,
+                           page_op, &half);
+            if (unlikely(half)) {
+                res = deposit64(
+                    res, memop_big_endian(page_op) ? 0 : 32, 32,
+                    load_other_half(env, addr + 4, oi, retaddr, op, code_read));
+            }
             goto _out;
         }
 
@@ -3002,6 +3138,9 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
 
         if (host) {
             return load_memop(host, op);
+        }
+        if (device_alone(env, addr, oi, op, false)) {
+            return load_from_device(env, addr, oi, retaddr, op);
         }
         filled = true;
     }
@@ -3553,8 +3692,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
         }
     }
 
-    if (prepare_write && uc->snapshot_level && mr->ram &&
-        mr->priority < uc->snapshot_level) {
+    if (prepare_write && uc_snapshot_holds(uc, mr)) {
         mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
         if (!mr) {
             access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);
@@ -3815,7 +3953,7 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
         }
     }
 
-    if (uc->snapshot_level && mr->ram && mr->priority < uc->snapshot_level) {
+    if (uc_snapshot_holds(uc, mr)) {
         mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
         if (!mr) {
             access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);
@@ -3874,8 +4012,14 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
 
         /* Handle I/O access.  */
         if (tlb_addr & TLB_MMIO) {
-            io_writex(env, iotlbentry, mmu_idx, val, addr, retaddr,
-                      op ^ (need_swap * MO_BSWAP));
+            const MemOp page_op = op ^ (need_swap * MO_BSWAP);
+
+            if (unlikely(io_writex(env, iotlbentry, mmu_idx, val, addr, retaddr,
+                                   page_op))) {
+                store_other_half(env, addr + 4,
+                                 memop_big_endian(page_op) ? val : val >> 32,
+                                 oi, retaddr, op);
+            }
             return;
         }
 
@@ -4020,6 +4164,10 @@ store_helper_slow(CPUArchState *env, target_ulong addr, uint64_t val,
 
         if (host) {
             store_memop(host, val, op);
+            return;
+        }
+        if (device_alone(env, addr, oi, op, true)) {
+            store_to_device(env, addr, val, oi, retaddr, op);
             return;
         }
         filled = true;

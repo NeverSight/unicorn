@@ -6,7 +6,8 @@
  * callback stops it, what a failed access leaves, and runs that a callback
  * starts. */
 /* Modified by NeverD contributors, 2026-12-27: what the query of the mode
- * tells; contexts of other engines, and what needs a flush of the TLB. */
+ * tells; contexts of other engines, and what needs a flush of the TLB; devices
+ * that their callbacks unmap. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -1330,6 +1331,11 @@ uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
  @write_cb: function for handling writes to this MMIO region.
  @user_data_write: user-defined data. This will be passed to @write_cb function
  in its last argument @user_data
+
+ A callback may unmap the region it is called for, or map other memory there.
+ The region is not called any more then. An access of 8 bytes makes two calls of
+ 4 bytes: its second half goes to the memory that is there now.
+
  @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
    for detailed error).
  */

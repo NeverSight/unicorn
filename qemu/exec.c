@@ -10,6 +10,9 @@
  *  a direct lookup of the section.
  *  Modified by NeverD contributors, 2026-12-25: the pairs of blocks that
  *  share host storage are counted; ram_page_or_null.
+ *  Modified by NeverD contributors, 2026-12-27: a device that the host reads
+ *  or writes may change the map of memory; no store goes to a page that a
+ *  snapshot holds.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -508,6 +511,33 @@ MemoryRegion *flatview_translate(struct uc_struct *uc, FlatView *fv, hwaddr addr
     mr = section.mr;
 
     return mr;
+}
+
+MemoryRegion *address_space_translate_store(AddressSpace *as, hwaddr addr,
+                                            hwaddr *xlat, hwaddr *plen,
+                                            MemTxAttrs attrs)
+{
+    struct uc_struct *uc = as->uc;
+    const hwaddr len = *plen;
+    MemoryRegion *mr = flatview_translate(uc, address_space_to_flatview(as),
+                                          addr, xlat, plen, true, attrs);
+
+    if (likely(!uc_snapshot_holds(uc, mr))) {
+        return mr;
+    }
+    if (!memory_cow(uc, mr, addr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE)) {
+        /* The store is not made. A run ends here. */
+        uc->invalid_addr = addr;
+        uc->invalid_error = UC_ERR_NOMEM;
+        if (uc->nested_level > 0 && !uc->cpu->stopped) {
+            cpu_exit(uc->cpu);
+            cpu_loop_exit(uc->cpu);
+        }
+        return &uc->io_mem_unassigned;
+    }
+    *plen = len;
+    return flatview_translate(uc, address_space_to_flatview(as), addr, xlat,
+                              plen, true, attrs);
 }
 
 /* Kept out of find_memory_mapping, which then needs no frame: the two
@@ -1625,10 +1655,6 @@ void cpu_check_watchpoint(CPUState *cpu, vaddr addr, vaddr len,
 {
 }
 
-static MemTxResult flatview_read(struct uc_struct *uc, FlatView *fv, hwaddr addr,
-                                 MemTxAttrs attrs, void *buf, hwaddr len);
-static MemTxResult flatview_write(struct uc_struct *, FlatView *fv, hwaddr addr, MemTxAttrs attrs,
-                                  const void *buf, hwaddr len);
 static bool flatview_access_valid(struct uc_struct *uc, FlatView *fv, hwaddr addr, hwaddr len,
                                   bool is_write, MemTxAttrs attrs);
 
@@ -1643,7 +1669,8 @@ static MemTxResult subpage_read(struct uc_struct *uc, void *opaque, hwaddr addr,
     printf("%s: subpage %p len %u addr " TARGET_FMT_plx "\n", __func__,
            subpage, len, addr);
 #endif
-    res = flatview_read(uc, subpage->fv, addr + subpage->base, attrs, buf, len);
+    res = address_space_read_full(&uc->address_space_memory,
+                                  addr + subpage->base, attrs, buf, len);
     if (res) {
         return res;
     }
@@ -1663,7 +1690,8 @@ static MemTxResult subpage_write(struct uc_struct *uc, void *opaque, hwaddr addr
            __func__, subpage, len, addr, value);
 #endif
     stn_p(buf, len, value);
-    return flatview_write(uc, subpage->fv, addr + subpage->base, attrs, buf, len);
+    return address_space_write(&uc->address_space_memory, addr + subpage->base,
+                               attrs, buf, len);
 }
 
 static bool subpage_accepts(struct uc_struct *uc, void *opaque, hwaddr addr,
@@ -1930,14 +1958,14 @@ static void invalidate_host_write(struct uc_struct *uc, MemoryRegion *mr,
     mmap_unlock();
 }
 
-/* Called within RCU critical section.  */
-static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, hwaddr addr,
-                                           MemTxAttrs attrs,
-                                           const void *ptr,
-                                           hwaddr len, hwaddr addr1,
-                                           hwaddr l, MemoryRegion *mr,
-                                           bool host_write)
+/* A device's callback may change the map of memory, so the part of an access
+ * that is left goes to what is there then. */
+static MemTxResult
+address_space_write_continue(AddressSpace *as, hwaddr addr, MemTxAttrs attrs,
+                             const void *ptr, hwaddr len, hwaddr addr1,
+                             hwaddr l, MemoryRegion *mr, bool host_write)
 {
+    struct uc_struct *uc = as->uc;
     uint8_t *ram_ptr;
     uint64_t val;
     MemTxResult result = MEMTX_OK;
@@ -1957,7 +1985,7 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
                                                    size_memop(l), attrs);
         } else {
             /* RAM case */
-            ram_ptr = qemu_ram_ptr_length(fv->root->uc, mr->ram_block, addr1, &l, false);
+            ram_ptr = qemu_ram_ptr_length(uc, mr->ram_block, addr1, &l, false);
             memcpy(ram_ptr, buf, l);
             invalidate_host_write(uc, mr, (uintptr_t)ram_ptr, l);
         }
@@ -1975,7 +2003,7 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
         }
 
         l = len;
-        mr = flatview_translate(uc, fv, addr, &addr1, &l, true, attrs);
+        mr = address_space_translate(as, addr, &addr1, &l, true, attrs);
     }
 
     return result;
@@ -1987,43 +2015,25 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
 static bool write_mapped_memory(AddressSpace *as, MemoryRegion *mr,
                                 hwaddr addr, const uint8_t *buf, hwaddr len)
 {
-    struct uc_struct *uc = as->uc;
-    FlatView *fv = address_space_to_flatview(as);
     MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
     hwaddr offset, l = len;
 
-    if (mr->ram && mr->container == as->root && !uc->snapshot_level) {
+    if (mr->ram && mr->container == as->root && !as->uc->snapshot_level) {
         offset = addr - mr->addr;
     } else {
-        mr = flatview_translate(uc, fv, addr, &offset, &l, true, attrs);
+        mr = address_space_translate(as, addr, &offset, &l, true, attrs);
     }
-    return flatview_write_continue(uc, fv, addr, attrs, buf, len,
-                                   offset, l, mr, true) == MEMTX_OK;
-}
-
-/* Called from RCU critical section.  */
-static MemTxResult flatview_write(struct uc_struct *uc, FlatView *fv, hwaddr addr, MemTxAttrs attrs,
-                                  const void *buf, hwaddr len)
-{
-    hwaddr l;
-    hwaddr addr1;
-    MemoryRegion *mr;
-    MemTxResult result = MEMTX_OK;
-
-    l = len;
-    mr = flatview_translate(uc, fv, addr, &addr1, &l, true, attrs);
-    result = flatview_write_continue(uc, fv, addr, attrs, buf, len,
-                                     addr1, l, mr, false);
-
-    return result;
+    return address_space_write_continue(as, addr, attrs, buf, len, offset, l,
+                                        mr, true) == MEMTX_OK;
 }
 
 /* Called within RCU critical section.  */
-MemTxResult flatview_read_continue(struct uc_struct *uc, FlatView *fv, hwaddr addr,
-                                   MemTxAttrs attrs, void *ptr,
-                                   hwaddr len, hwaddr addr1, hwaddr l,
-                                   MemoryRegion *mr)
+MemTxResult address_space_read_continue(AddressSpace *as, hwaddr addr,
+                                        MemTxAttrs attrs, void *ptr, hwaddr len,
+                                        hwaddr addr1, hwaddr l,
+                                        MemoryRegion *mr)
 {
+    struct uc_struct *uc = as->uc;
     uint8_t *ram_ptr;
     uint64_t val;
     MemTxResult result = MEMTX_OK;
@@ -2040,7 +2050,7 @@ MemTxResult flatview_read_continue(struct uc_struct *uc, FlatView *fv, hwaddr ad
             stn_he_p(buf, l, val);
         } else {
             /* RAM case */
-            ram_ptr = qemu_ram_ptr_length(fv->root->uc, mr->ram_block, addr1, &l, false);
+            ram_ptr = qemu_ram_ptr_length(uc, mr->ram_block, addr1, &l, false);
             memcpy(buf, ram_ptr, l);
         }
 
@@ -2057,53 +2067,38 @@ MemTxResult flatview_read_continue(struct uc_struct *uc, FlatView *fv, hwaddr ad
         }
 
         l = len;
-        mr = flatview_translate(uc, fv, addr, &addr1, &l, false, attrs);
+        mr = address_space_translate(as, addr, &addr1, &l, false, attrs);
     }
 
     return result;
-}
-
-/* Called from RCU critical section.  */
-static MemTxResult flatview_read(struct uc_struct *uc, FlatView *fv, hwaddr addr,
-                                 MemTxAttrs attrs, void *buf, hwaddr len)
-{
-    hwaddr l;
-    hwaddr addr1;
-    MemoryRegion *mr;
-
-    l = len;
-    mr = flatview_translate(uc, fv, addr, &addr1, &l, false, attrs);
-    return flatview_read_continue(uc, fv, addr, attrs, buf, len,
-                                  addr1, l, mr);
 }
 
 MemTxResult address_space_read_full(AddressSpace *as, hwaddr addr,
                                     MemTxAttrs attrs, void *buf, hwaddr len)
 {
-    MemTxResult result = MEMTX_OK;
-    FlatView *fv;
+    hwaddr addr1, l = len;
+    MemoryRegion *mr;
 
-    if (len > 0) {
-        fv = address_space_to_flatview(as);
-        result = flatview_read(as->uc, fv, addr, attrs, buf, len);
+    if (!len) {
+        return MEMTX_OK;
     }
-
-    return result;
+    mr = address_space_translate(as, addr, &addr1, &l, false, attrs);
+    return address_space_read_continue(as, addr, attrs, buf, len, addr1, l, mr);
 }
 
 MemTxResult address_space_write(AddressSpace *as, hwaddr addr,
                                 MemTxAttrs attrs,
                                 const void *buf, hwaddr len)
 {
-    MemTxResult result = MEMTX_OK;
-    FlatView *fv;
+    hwaddr addr1, l = len;
+    MemoryRegion *mr;
 
-    if (len > 0) {
-        fv = address_space_to_flatview(as);
-        result = flatview_write(as->uc, fv, addr, attrs, buf, len);
+    if (!len) {
+        return MEMTX_OK;
     }
-
-    return result;
+    mr = address_space_translate(as, addr, &addr1, &l, true, attrs);
+    return address_space_write_continue(as, addr, attrs, buf, len, addr1, l, mr,
+                                        false);
 }
 
 MemTxResult address_space_rw(AddressSpace *as, hwaddr addr, MemTxAttrs attrs,
@@ -2285,8 +2280,8 @@ void *address_space_map(AddressSpace *as,
     }
 
     l = len;
+    mr = address_space_translate(as, addr, &xlat, &l, is_write, attrs);
     fv = address_space_to_flatview(as);
-    mr = flatview_translate(uc, fv, addr, &xlat, &l, is_write, attrs);
 
     if (!memory_access_is_direct(mr, is_write)) {
         /* Avoid unbounded allocations */
@@ -2297,12 +2292,12 @@ void *address_space_map(AddressSpace *as,
 
         mr->uc->bounce.mr = mr;
         if (!is_write) {
-            flatview_read(as->uc, fv, addr, MEMTXATTRS_UNSPECIFIED,
-                               mr->uc->bounce.buffer, l);
+            address_space_read_full(as, addr, MEMTXATTRS_UNSPECIFIED,
+                                    uc->bounce.buffer, l);
         }
 
         *plen = l;
-        return mr->uc->bounce.buffer;
+        return uc->bounce.buffer;
     }
 
 

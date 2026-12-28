@@ -106,7 +106,7 @@ iotlb_to_section \
 address_space_dispatch_new \
 address_space_dispatch_free \
 address_space_dispatch_clear \
-flatview_read_continue \
+address_space_read_continue \
 address_space_read_full \
 address_space_write \
 address_space_rw \
@@ -1305,6 +1305,8 @@ tb_cleanup \
 tb_flush \
 tb_phys_invalidate \
 tb_gen_code \
+tb_unlink_pages \
+address_space_translate_store \
 tlb_flush_page_bits_by_mmuidx \
 uc_code_in_parts \
 uc_code_goes_on \

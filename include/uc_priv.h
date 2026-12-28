@@ -13,7 +13,8 @@
    Modified by NeverD contributors, 2026-12-26: whether a counted run has
    executed its last instruction; the range of a hook in one comparison.
    Modified by NeverD contributors, 2026-12-27: where the CPU state lies, in an
-   engine and in a context. */
+   engine and in a context; the count of the regions that were taken away; what
+   a snapshot holds. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -530,6 +531,9 @@ struct uc_struct {
     void *seh_closure;
 #endif
     GArray *unmapped_regions;
+    /* Counts the regions of memory that were taken away. The callback of a
+     * device can do that in the middle of an access. */
+    unsigned removed_regions;
     int32_t snapshot_level;
     uint64_t nested; // the nested level of all exposed API
     bool thread_executable_entry;
@@ -608,6 +612,15 @@ struct uc_struct {
      * The first of either drops the blocks. */
     bool unwatched_helpers;
 };
+
+/* Whether MR is RAM that a snapshot holds. Its bytes stay as they are: the
+ * first store to one of its pages makes a copy, which takes the place of the
+ * page in the map, and the store goes there. */
+static inline bool uc_snapshot_holds(const struct uc_struct *uc,
+                                     const MemoryRegion *mr)
+{
+    return mr->priority < uc->snapshot_level && mr->ram;
+}
 
 /* The epoch of a change that uc_ctl_flush_tb has to know of. The blocks keep
  * theirs in 32 bits. At the end of the range the epoch stays and every block

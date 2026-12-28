@@ -21,7 +21,7 @@
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-27: AArch64 batch reads; the mode
  * that a target tells; contexts that do not fit the CPU, and where their data
- * lies. */
+ * lies; what a snapshot holds is asked in one place. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -1071,8 +1071,7 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
     mr = check_mem_area(uc, address, size);
     while (size && mr) {
         uint64_t len = memory_region_len(uc, mr, address, size);
-        if (uc->snapshot_level && mr->ram &&
-            mr->priority < uc->snapshot_level) {
+        if (uc_snapshot_holds(uc, mr)) {
             uint64_t align = uc->target_page_align;
             mr = uc->memory_cow(uc, mr, address & ~align,
                                 (len + (address & align) + align) & ~align);

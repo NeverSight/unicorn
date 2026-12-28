@@ -19,7 +19,8 @@
 /* Modified by NeverD contributors, 2026-12-25: LMW, LSWI, LSWX and LSCBX are
  * completed once they have loaded a register.
  * Modified by NeverD contributors, 2026-12-27: two pages without a pointer are
- * not contiguous. */
+ * not contiguous, and the first may go away when the second one is looked up.
+ */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -66,6 +67,8 @@ static void *probe_contiguous(CPUPPCState *env, target_ulong addr, uint32_t nb,
 {
     char *host1, *host2;
     uint32_t nb_pg1, nb_pg2;
+    const target_ulong first = addr;
+    size_t changes;
 
 #ifdef _MSC_VER
     nb_pg1 = 0 - (addr | TARGET_PAGE_MASK);
@@ -80,8 +83,19 @@ static void *probe_contiguous(CPUPPCState *env, target_ulong addr, uint32_t nb,
     /* The operation spans two pages.  */
     nb_pg2 = nb - nb_pg1;
     host1 = probe_access(env, addr, nb_pg1, access_type, mmu_idx, raddr);
+    changes = env_tlb(env)->c.changes;
     addr = addr_add(env, addr, nb_pg1);
     host2 = probe_access(env, addr, nb_pg2, access_type, mmu_idx, raddr);
+
+    /* Unicorn: a callback that brings the second page in can take the memory
+     * of the first one away. */
+    if (unlikely(changes != env_tlb(env)->c.changes)) {
+        changes = env_tlb(env)->c.changes;
+        host1 = tlb_vaddr_to_host(env, first, access_type, mmu_idx);
+        if (changes != env_tlb(env)->c.changes) {
+            return NULL;
+        }
+    }
 
     /* If the two host pages are contiguous, optimize.  */
     if (host1 && host2 == host1 + nb_pg1) {

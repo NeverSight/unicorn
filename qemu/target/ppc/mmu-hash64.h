@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-27: where R and C are. */
 #ifndef MMU_HASH64_H
 #define MMU_HASH64_H
 
@@ -63,6 +64,9 @@ void ppc_hash64_filter_pagesizes(PowerPCCPU *cpu,
 #define HPTES_PER_GROUP         8
 #define HASH_PTE_SIZE_64        16
 #define HASH_PTEG_SIZE_64       (HASH_PTE_SIZE_64 * HPTES_PER_GROUP)
+/* The bytes of an entry that the bits R and C are in */
+#define HPTE64_R_BYTE           (HASH_PTE_SIZE_64 - 2)
+#define HPTE64_C_BYTE           (HASH_PTE_SIZE_64 - 1)
 
 #define HPTE64_V_SSIZE          SLB_VSID_B
 #define HPTE64_V_SSIZE_256M     SLB_VSID_B_256M

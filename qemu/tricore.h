@@ -95,7 +95,7 @@
 #define address_space_dispatch_new address_space_dispatch_new_tricore
 #define address_space_dispatch_free address_space_dispatch_free_tricore
 #define address_space_dispatch_clear address_space_dispatch_clear_tricore
-#define flatview_read_continue flatview_read_continue_tricore
+#define address_space_read_continue address_space_read_continue_tricore
 #define address_space_read_full address_space_read_full_tricore
 #define address_space_write address_space_write_tricore
 #define address_space_rw address_space_rw_tricore
@@ -1294,6 +1294,8 @@
 #define tb_flush tb_flush_tricore
 #define tb_phys_invalidate tb_phys_invalidate_tricore
 #define tb_gen_code tb_gen_code_tricore
+#define tb_unlink_pages tb_unlink_pages_tricore
+#define address_space_translate_store address_space_translate_store_tricore
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_tricore
 #define uc_code_in_parts uc_code_in_parts_tricore
 #define uc_code_goes_on uc_code_goes_on_tricore

@@ -17,7 +17,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-27: slbfee. on Windows. */
+/* Modified by NeverD contributors, 2026-12-27: slbfee. on Windows; the byte of
+ * the referenced bit. */
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "cpu.h"
@@ -785,7 +786,7 @@ static void ppc_hash64_set_dsi(CPUState *cs, uint64_t dar, uint64_t dsisr)
 
 static void ppc_hash64_set_r(PowerPCCPU *cpu, hwaddr ptex, uint64_t pte1)
 {
-    hwaddr base, offset = ptex * HASH_PTE_SIZE_64 + 16;
+    hwaddr base, offset = ptex * HASH_PTE_SIZE_64 + HPTE64_R_BYTE;
 
 #if 0
     if (cpu->vhyp) {
@@ -808,7 +809,7 @@ static void ppc_hash64_set_r(PowerPCCPU *cpu, hwaddr ptex, uint64_t pte1)
 
 static void ppc_hash64_set_c(PowerPCCPU *cpu, hwaddr ptex, uint64_t pte1)
 {
-    hwaddr base, offset = ptex * HASH_PTE_SIZE_64 + 15;
+    hwaddr base, offset = ptex * HASH_PTE_SIZE_64 + HPTE64_C_BYTE;
 
 #if 0
     if (cpu->vhyp) {

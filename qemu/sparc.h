@@ -95,7 +95,7 @@
 #define address_space_dispatch_new address_space_dispatch_new_sparc
 #define address_space_dispatch_free address_space_dispatch_free_sparc
 #define address_space_dispatch_clear address_space_dispatch_clear_sparc
-#define flatview_read_continue flatview_read_continue_sparc
+#define address_space_read_continue address_space_read_continue_sparc
 #define address_space_read_full address_space_read_full_sparc
 #define address_space_write address_space_write_sparc
 #define address_space_rw address_space_rw_sparc
@@ -1294,6 +1294,8 @@
 #define tb_flush tb_flush_sparc
 #define tb_phys_invalidate tb_phys_invalidate_sparc
 #define tb_gen_code tb_gen_code_sparc
+#define tb_unlink_pages tb_unlink_pages_sparc
+#define address_space_translate_store address_space_translate_store_sparc
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_sparc
 #define uc_code_in_parts uc_code_in_parts_sparc
 #define uc_code_goes_on uc_code_goes_on_sparc

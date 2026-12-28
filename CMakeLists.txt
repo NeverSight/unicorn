@@ -1414,6 +1414,7 @@ if (UNICORN_HAS_S390X)
     list(APPEND UNICORN_TEST_FILE test_s390x_execute)
     list(APPEND UNICORN_TEST_FILE test_s390x_io_answers)
     list(APPEND UNICORN_TEST_FILE test_s390x_overlapping_moves)
+    list(APPEND UNICORN_TEST_FILE test_s390x_storage_operands)
     list(APPEND UNICORN_TEST_FILE test_s390x_translate)
 endif()
 if (UNICORN_HAS_TRICORE)
@@ -1441,7 +1442,10 @@ list(APPEND UNICORN_TEST_FILE
     test_arm_run_end_wfi
     test_cache_request
     test_code_page_end
+    test_device_unmap
     test_division_overflow
+    test_operand_taken_away
+    test_snapshot_stores
     test_callback_flags
     test_callback_registers
     test_delay_slots

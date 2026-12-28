@@ -18,7 +18,8 @@
  *  Modified by NeverD contributors, 2026-12-26: a counted run charges each
  *  attempt at an instruction that faults, and a retry of its own once; a
  *  cache request leaves the function that fills the TLB in place.
- *  Modified by NeverD contributors, 2026-12-27: MSVC links blocks like others.
+ *  Modified by NeverD contributors, 2026-12-27: MSVC links blocks like others;
+ *  the links to the blocks of a page that has been copied.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2109,6 +2110,29 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
         /* No need to clear the list entry; setting the dest ptr is enough */
     }
     dest->jmp_list_head = (uintptr_t)NULL;
+}
+
+/* The blocks stay, since they are right again when a restore brings the pages
+ * back. The TLB flush of the copy has cleared the jump cache. */
+void tb_unlink_pages(struct uc_struct *uc, tb_page_addr_t start,
+                     tb_page_addr_t end)
+{
+    const bool locked = tb_exec_is_locked(uc);
+
+    tb_exec_unlock(uc);
+    for (; start < end; start += TARGET_PAGE_SIZE) {
+        const PageDesc *p = page_find(uc, start >> TARGET_PAGE_BITS);
+        TranslationBlock *tb;
+        int n;
+
+        if (!p) {
+            continue;
+        }
+        PAGE_FOR_EACH_TB(p, tb, n) {
+            tb_jmp_unlink(tb);
+        }
+    }
+    tb_exec_change(uc, locked);
 }
 
 #ifdef TARGET_I386

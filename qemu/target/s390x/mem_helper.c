@@ -13,7 +13,9 @@
  *  hold after a move does not depend on hooks; COMPARE AND SWAP AND STORE
  *  stores a byte at any address.
  *  Modified by NeverD contributors, 2026-12-27: the type of a physical
- *  address.
+ *  address; the memory of an operand may go away while another one is
+ *  accessed; AND, OR, EXCLUSIVE OR, MOVE NUMERICS and MOVE ZONES take 8
+ *  bytes at a time, MOVE STRING all that there are.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -124,8 +126,19 @@ typedef struct S390Access {
     target_ulong vaddr2;
     char *haddr1;
     char *haddr2;
+    /*
+     * Unicorn: the host addresses hold as long as nothing leaves the TLB. The
+     * access to one operand can take the memory of another one away: the
+     * callback of a device or of a hook unmaps it, or it is the page of a
+     * snapshot, which gets a copy when it is written to.
+     */
+    size_t changes;
     uint16_t size1;
     uint16_t size2;
+    MMUAccessType type;
+    /* Every operand of the instruction is one piece of the memory of the
+     * host, this one from haddr1 on. No access calls anybody then. */
+    bool settled;
     /*
      * If we can't access the host page directly, we'll have to do I/O access
      * via ld/st helpers. These are internal details, so we store the
@@ -146,12 +159,14 @@ static S390Access access_prepare(CPUS390XState *env, vaddr vaddr, int size,
     S390Access access = {
         .vaddr1 = vaddr,
         .size1 = MIN(size, -(vaddr | TARGET_PAGE_MASK)),
+        .type = access_type,
         .mmu_idx = mmu_idx,
     };
 
     g_assert(size > 0 && size <= 4096);
     access.haddr1 = probe_access(env, access.vaddr1, access.size1, access_type,
                                  mmu_idx, ra);
+    access.changes = env_tlb(env)->c.changes;
 
     if (unlikely(access.size1 != size)) {
         /* The access crosses page boundaries. */
@@ -161,6 +176,70 @@ static S390Access access_prepare(CPUS390XState *env, vaddr vaddr, int size,
                                      access_type, mmu_idx, ra);
     }
     return access;
+}
+
+static QEMU_NOINLINE void access_look_up(CPUS390XState *env, S390Access *access)
+{
+    int i;
+
+    /* The second page can push the first one out, but not every time. */
+    for (i = 0; i < 3; i++) {
+        access->changes = env_tlb(env)->c.changes;
+        access->haddr1 = tlb_vaddr_to_host(env, access->vaddr1, access->type,
+                                           access->mmu_idx);
+        if (access->size2) {
+            access->haddr2 = tlb_vaddr_to_host(env, access->vaddr2,
+                                               access->type, access->mmu_idx);
+        }
+        if (likely(access->changes == env_tlb(env)->c.changes)) {
+            return;
+        }
+    }
+    access->haddr1 = NULL;
+    access->haddr2 = NULL;
+}
+
+/* Called before a host address is used. */
+static inline void access_refresh(CPUS390XState *env, S390Access *access)
+{
+    if (unlikely(access->changes != env_tlb(env)->c.changes)) {
+        access_look_up(env, access);
+    }
+}
+
+static inline bool access_in_one_piece(const S390Access *access)
+{
+    return access->haddr1 &&
+           (!access->size2 || access->haddr2 == access->haddr1 + access->size1);
+}
+
+/* Called when all of the operands have been prepared, OTHER may be NULL. */
+static bool access_settle(CPUS390XState *env, S390Access *desta,
+                          S390Access *srca, S390Access *other)
+{
+    size_t changes;
+    int i;
+
+    /* The look-up of one can have moved another one. */
+    for (i = 0; i < 2; i++) {
+        access_refresh(env, desta);
+        access_refresh(env, srca);
+        if (other) {
+            access_refresh(env, other);
+        }
+    }
+    changes = env_tlb(env)->c.changes;
+    if (desta->changes != changes || !access_in_one_piece(desta) ||
+        srca->changes != changes || !access_in_one_piece(srca) ||
+        (other && (other->changes != changes || !access_in_one_piece(other)))) {
+        return false;
+    }
+    desta->settled = true;
+    srca->settled = true;
+    if (other) {
+        other->settled = true;
+    }
+    return true;
 }
 
 /* Helper to handle memset on a single page. */
@@ -194,12 +273,13 @@ static void do_access_memset(CPUS390XState *env, vaddr vaddr, char *haddr,
 static void access_memset(CPUS390XState *env, S390Access *desta,
                           uint8_t byte, uintptr_t ra)
 {
-
+    access_refresh(env, desta);
     do_access_memset(env, desta->vaddr1, desta->haddr1, byte, desta->size1,
                      desta->mmu_idx, ra);
     if (likely(!desta->size2)) {
         return;
     }
+    access_refresh(env, desta);
     do_access_memset(env, desta->vaddr2, desta->haddr2, byte, desta->size2,
                      desta->mmu_idx, ra);
 }
@@ -225,6 +305,10 @@ static uint8_t do_access_get_byte(CPUS390XState *env, vaddr vaddr, char **haddr,
 static uint8_t access_get_byte(CPUS390XState *env, S390Access *access,
                                int offset, uintptr_t ra)
 {
+    if (likely(access->settled)) {
+        return ldub_p(access->haddr1 + offset);
+    }
+    access_refresh(env, access);
     if (offset < access->size1) {
         return do_access_get_byte(env, access->vaddr1, &access->haddr1,
                                   offset, access->mmu_idx, ra);
@@ -256,6 +340,11 @@ static void do_access_set_byte(CPUS390XState *env, vaddr vaddr, char **haddr,
 static void access_set_byte(CPUS390XState *env, S390Access *access,
                             int offset, uint8_t byte, uintptr_t ra)
 {
+    if (likely(access->settled)) {
+        stb_p(access->haddr1 + offset, byte);
+        return;
+    }
+    access_refresh(env, access);
     if (offset < access->size1) {
         do_access_set_byte(env, access->vaddr1, &access->haddr1, offset, byte,
                            access->mmu_idx, ra);
@@ -275,11 +364,19 @@ static void access_memmove(CPUS390XState *env, S390Access *desta,
                            S390Access *srca, uintptr_t ra)
 {
     const int len = desta->size1 + desta->size2;
-    const bool host = desta->haddr1 && (!desta->size2 || desta->haddr2) &&
-                      srca->haddr1 && (!srca->size2 || srca->haddr2);
+    bool host;
     int diff, i;
 
     g_assert(len == srca->size1 + srca->size2);
+
+    /* Of two operands that take turns to push each other out, the bytes go one
+     * by one. */
+    access_refresh(env, desta);
+    access_refresh(env, srca);
+    access_refresh(env, desta);
+    host = desta->changes == srca->changes && desta->haddr1 &&
+           (!desta->size2 || desta->haddr2) && srca->haddr1 &&
+           (!srca->size2 || srca->haddr2);
 
     if (unlikely(!host || desta->size2 || srca->size2) &&
         is_destructive_overlap(env, desta->vaddr1, srca->vaddr1, len)) {
@@ -338,32 +435,91 @@ static int mmu_idx_from_as(uint8_t as)
     }
 }
 
-/* and on array */
-static uint32_t do_helper_nc(CPUS390XState *env, uint32_t l, uint64_t dest,
-                             uint64_t src, uintptr_t ra)
+/*
+ * Unicorn: the instructions whose first operand becomes, byte for byte, what
+ * its bytes and those of the second operand make.
+ */
+typedef enum {
+    COMBINE_AND,
+    COMBINE_OR,
+    COMBINE_XOR,
+    COMBINE_NUMERICS,
+    COMBINE_ZONES,
+} S390Combine;
+
+static inline QEMU_ALWAYS_INLINE uint64_t combine(S390Combine how, uint64_t x,
+                                                  uint64_t y)
+{
+    const uint64_t numerics = 0x0f0f0f0f0f0f0f0fULL;
+
+    switch (how) {
+    case COMBINE_AND:
+        return x & y;
+    case COMBINE_OR:
+        return x | y;
+    case COMBINE_XOR:
+        return x ^ y;
+    case COMBINE_NUMERICS:
+        return (x & ~numerics) | (y & numerics);
+    default:
+        return (x & numerics) | (y & ~numerics);
+    }
+}
+
+/* Returns whether the result has a bit that is set. */
+static inline QEMU_ALWAYS_INLINE bool do_combine(CPUS390XState *env,
+                                                 S390Combine how, uint32_t l,
+                                                 uint64_t dest, uint64_t src,
+                                                 uintptr_t ra)
 {
     const int mmu_idx = cpu_mmu_index(env, false);
     S390Access srca1, srca2, desta;
-    uint32_t i;
-    uint8_t c = 0;
+    uint64_t any = 0;
+    uint32_t i = 0;
 
     HELPER_LOG("%s l %d dest %" PRIx64 " src %" PRIx64 "\n",
                __func__, l, dest, src);
 
-    /* NC always processes one more byte than specified - maximum is 256 */
+    /* One more byte than specified is processed - maximum is 256 */
     l++;
 
     srca1 = access_prepare(env, src, l, MMU_DATA_LOAD, mmu_idx, ra);
     srca2 = access_prepare(env, dest, l, MMU_DATA_LOAD, mmu_idx, ra);
     desta = access_prepare(env, dest, l, MMU_DATA_STORE, mmu_idx, ra);
-    for (i = 0; i < l; i++) {
-        const uint8_t x = access_get_byte(env, &srca1, i, ra) &
-                          access_get_byte(env, &srca2, i, ra);
 
-        c |= x;
+    /* xor with itself is the same as memset(0) */
+    if (how == COMBINE_XOR && src == dest) {
+        access_memset(env, &desta, 0, ra);
+        return false;
+    }
+
+    /* A byte of the source can be one that has been stored just before. */
+    if (access_settle(env, &desta, &srca1, &srca2) &&
+        (desta.haddr1 == srca1.haddr1 ||
+         (uintptr_t)desta.haddr1 - (uintptr_t)srca1.haddr1 >= 8)) {
+        for (; i + 8 <= l; i += 8) {
+            const uint64_t x = combine(how, ldq_he_p(desta.haddr1 + i),
+                                       ldq_he_p(srca1.haddr1 + i));
+
+            any |= x;
+            stq_he_p(desta.haddr1 + i, x);
+        }
+    }
+    for (; i < l; i++) {
+        const uint8_t y = access_get_byte(env, &srca1, i, ra);
+        const uint8_t x = combine(how, access_get_byte(env, &srca2, i, ra), y);
+
+        any |= x;
         access_set_byte(env, &desta, i, x, ra);
     }
-    return c != 0;
+    return any != 0;
+}
+
+/* and on array */
+static uint32_t do_helper_nc(CPUS390XState *env, uint32_t l, uint64_t dest,
+                             uint64_t src, uintptr_t ra)
+{
+    return do_combine(env, COMBINE_AND, l, dest, src, ra);
 }
 
 uint32_t HELPER(nc)(CPUS390XState *env, uint32_t l, uint64_t dest,
@@ -376,35 +532,7 @@ uint32_t HELPER(nc)(CPUS390XState *env, uint32_t l, uint64_t dest,
 static uint32_t do_helper_xc(CPUS390XState *env, uint32_t l, uint64_t dest,
                              uint64_t src, uintptr_t ra)
 {
-    const int mmu_idx = cpu_mmu_index(env, false);
-    S390Access srca1, srca2, desta;
-    uint32_t i;
-    uint8_t c = 0;
-
-    HELPER_LOG("%s l %d dest %" PRIx64 " src %" PRIx64 "\n",
-               __func__, l, dest, src);
-
-    /* XC always processes one more byte than specified - maximum is 256 */
-    l++;
-
-    srca1 = access_prepare(env, src, l, MMU_DATA_LOAD, mmu_idx, ra);
-    srca2 = access_prepare(env, dest, l, MMU_DATA_LOAD, mmu_idx, ra);
-    desta = access_prepare(env, dest, l, MMU_DATA_STORE, mmu_idx, ra);
-
-    /* xor with itself is the same as memset(0) */
-    if (src == dest) {
-        access_memset(env, &desta, 0, ra);
-        return 0;
-    }
-
-    for (i = 0; i < l; i++) {
-        const uint8_t x = access_get_byte(env, &srca1, i, ra) ^
-                          access_get_byte(env, &srca2, i, ra);
-
-        c |= x;
-        access_set_byte(env, &desta, i, x, ra);
-    }
-    return c != 0;
+    return do_combine(env, COMBINE_XOR, l, dest, src, ra);
 }
 
 uint32_t HELPER(xc)(CPUS390XState *env, uint32_t l, uint64_t dest,
@@ -417,28 +545,7 @@ uint32_t HELPER(xc)(CPUS390XState *env, uint32_t l, uint64_t dest,
 static uint32_t do_helper_oc(CPUS390XState *env, uint32_t l, uint64_t dest,
                              uint64_t src, uintptr_t ra)
 {
-    const int mmu_idx = cpu_mmu_index(env, false);
-    S390Access srca1, srca2, desta;
-    uint32_t i;
-    uint8_t c = 0;
-
-    HELPER_LOG("%s l %d dest %" PRIx64 " src %" PRIx64 "\n",
-               __func__, l, dest, src);
-
-    /* OC always processes one more byte than specified - maximum is 256 */
-    l++;
-
-    srca1 = access_prepare(env, src, l, MMU_DATA_LOAD, mmu_idx, ra);
-    srca2 = access_prepare(env, dest, l, MMU_DATA_LOAD, mmu_idx, ra);
-    desta = access_prepare(env, dest, l, MMU_DATA_STORE, mmu_idx, ra);
-    for (i = 0; i < l; i++) {
-        const uint8_t x = access_get_byte(env, &srca1, i, ra) |
-                          access_get_byte(env, &srca2, i, ra);
-
-        c |= x;
-        access_set_byte(env, &desta, i, x, ra);
-    }
-    return c != 0;
+    return do_combine(env, COMBINE_OR, l, dest, src, ra);
 }
 
 uint32_t HELPER(oc)(CPUS390XState *env, uint32_t l, uint64_t dest,
@@ -474,6 +581,7 @@ static uint32_t do_helper_mvc(CPUS390XState *env, uint32_t l, uint64_t dest,
     } else if (!is_destructive_overlap(env, dest, src, l)) {
         access_memmove(env, &desta, &srca, ra);
     } else {
+        access_settle(env, &desta, &srca, NULL);
         for (i = 0; i < l; i++) {
             uint8_t byte = access_get_byte(env, &srca, i, ra);
 
@@ -503,6 +611,7 @@ void HELPER(mvcin)(CPUS390XState *env, uint32_t l, uint64_t dest, uint64_t src)
     src = wrap_address(env, src - l + 1);
     srca = access_prepare(env, src, l, MMU_DATA_LOAD, mmu_idx, ra);
     desta = access_prepare(env, dest, l, MMU_DATA_STORE, mmu_idx, ra);
+    access_settle(env, &desta, &srca, NULL);
     for (i = 0; i < l; i++) {
         const uint8_t x = access_get_byte(env, &srca, l - i - 1, ra);
 
@@ -524,6 +633,7 @@ void HELPER(mvcrl)(CPUS390XState *env, uint64_t l, uint64_t dest, uint64_t src)
 
     srca = access_prepare(env, src, l, MMU_DATA_LOAD, mmu_idx, ra);
     desta = access_prepare(env, dest, l, MMU_DATA_STORE, mmu_idx, ra);
+    access_settle(env, &desta, &srca, NULL);
 
     for (i = l - 1; i >= 0; i--) {
         uint8_t byte = access_get_byte(env, &srca, i, ra);
@@ -535,23 +645,7 @@ void HELPER(mvcrl)(CPUS390XState *env, uint64_t l, uint64_t dest, uint64_t src)
 /* move numerics  */
 void HELPER(mvn)(CPUS390XState *env, uint32_t l, uint64_t dest, uint64_t src)
 {
-    const int mmu_idx = cpu_mmu_index(env, false);
-    S390Access srca1, srca2, desta;
-    uintptr_t ra = GETPC();
-    int i;
-
-    /* MVN always copies one more byte than specified - maximum is 256 */
-    l++;
-
-    srca1 = access_prepare(env, src, l, MMU_DATA_LOAD, mmu_idx, ra);
-    srca2 = access_prepare(env, dest, l, MMU_DATA_LOAD, mmu_idx, ra);
-    desta = access_prepare(env, dest, l, MMU_DATA_STORE, mmu_idx, ra);
-    for (i = 0; i < l; i++) {
-        const uint8_t x = (access_get_byte(env, &srca1, i, ra) & 0x0f) |
-                          (access_get_byte(env, &srca2, i, ra) & 0xf0);
-
-        access_set_byte(env, &desta, i, x, ra);
-    }
+    do_combine(env, COMBINE_NUMERICS, l, dest, src, GETPC());
 }
 
 /* move with offset  */
@@ -571,6 +665,7 @@ void HELPER(mvo)(CPUS390XState *env, uint32_t l, uint64_t dest, uint64_t src)
 
     /* Handle rightmost byte */
     byte_dest = cpu_ldub_data_ra(env, dest + len_dest - 1, ra);
+    access_settle(env, &desta, &srca, NULL);
     byte_src = access_get_byte(env, &srca, len_src - 1, ra);
     byte_dest = (byte_dest & 0x0f) | (byte_src << 4);
     access_set_byte(env, &desta, len_dest - 1, byte_dest, ra);
@@ -591,23 +686,7 @@ void HELPER(mvo)(CPUS390XState *env, uint32_t l, uint64_t dest, uint64_t src)
 /* move zones  */
 void HELPER(mvz)(CPUS390XState *env, uint32_t l, uint64_t dest, uint64_t src)
 {
-    const int mmu_idx = cpu_mmu_index(env, false);
-    S390Access srca1, srca2, desta;
-    uintptr_t ra = GETPC();
-    int i;
-
-    /* MVZ always copies one more byte than specified - maximum is 256 */
-    l++;
-
-    srca1 = access_prepare(env, src, l, MMU_DATA_LOAD, mmu_idx, ra);
-    srca2 = access_prepare(env, dest, l, MMU_DATA_LOAD, mmu_idx, ra);
-    desta = access_prepare(env, dest, l, MMU_DATA_STORE, mmu_idx, ra);
-    for (i = 0; i < l; i++) {
-        const uint8_t x = (access_get_byte(env, &srca1, i, ra) & 0xf0) |
-                          (access_get_byte(env, &srca2, i, ra) & 0x0f);
-
-        access_set_byte(env, &desta, i, x, ra);
-    }
+    do_combine(env, COMBINE_ZONES, l, dest, src, GETPC());
 }
 
 /* compare unsigned byte arrays */
@@ -930,6 +1009,21 @@ uint32_t HELPER(mvst)(CPUS390XState *env, uint32_t r1, uint32_t r2)
      */
     srca = access_prepare(env, s, len, MMU_DATA_LOAD, mmu_idx, ra);
     desta = access_prepare(env, d, len, MMU_DATA_STORE, mmu_idx, ra);
+    if (access_settle(env, &desta, &srca, NULL)) {
+        const char *last = memchr(srca.haddr1, c, len);
+        const size_t size = last ? last - srca.haddr1 + 1 : len;
+
+        if ((uintptr_t)desta.haddr1 - (uintptr_t)srca.haddr1 >= size &&
+            (uintptr_t)srca.haddr1 - (uintptr_t)desta.haddr1 >= size) {
+            memcpy(desta.haddr1, srca.haddr1, size);
+            set_address_zero(env, r1, last ? d + size - 1 : d + len);
+            if (last) {
+                return 1;
+            }
+            set_address_zero(env, r2, s + len);
+            return 3;
+        }
+    }
     for (i = 0; i < len; i++) {
         const uint8_t v = access_get_byte(env, &srca, i, ra);
 

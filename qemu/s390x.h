@@ -95,7 +95,7 @@
 #define address_space_dispatch_new address_space_dispatch_new_s390x
 #define address_space_dispatch_free address_space_dispatch_free_s390x
 #define address_space_dispatch_clear address_space_dispatch_clear_s390x
-#define flatview_read_continue flatview_read_continue_s390x
+#define address_space_read_continue address_space_read_continue_s390x
 #define address_space_read_full address_space_read_full_s390x
 #define address_space_write address_space_write_s390x
 #define address_space_rw address_space_rw_s390x
@@ -1294,6 +1294,8 @@
 #define tb_flush tb_flush_s390x
 #define tb_phys_invalidate tb_phys_invalidate_s390x
 #define tb_gen_code tb_gen_code_s390x
+#define tb_unlink_pages tb_unlink_pages_s390x
+#define address_space_translate_store address_space_translate_store_s390x
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_s390x
 #define uc_code_in_parts uc_code_in_parts_s390x
 #define uc_code_goes_on uc_code_goes_on_s390x

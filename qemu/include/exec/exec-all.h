@@ -10,7 +10,7 @@
  * Modified by NeverD contributors, 2026-12-26: the exit flag that another
  * thread raises.
  * Modified by NeverD contributors, 2026-12-27: code in pages with several
- * protections; a flush of a page whatever its tag.
+ * protections; a flush of a page whatever its tag; tb_unlink_pages.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -651,6 +651,11 @@ bool uc_code_goes_on(CPUArchState *env, target_ulong pc);
 #endif
 
 void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length);
+
+/* Unicorn: a copy has taken the place of these pages, which a snapshot holds.
+ * No block goes on to one of their blocks without a look-up any more. */
+void tb_unlink_pages(struct uc_struct *uc, tb_page_addr_t start,
+                     tb_page_addr_t end);
 
 /* exec.c */
 void tb_flush_jmp_cache(CPUState *cpu, target_ulong addr);
