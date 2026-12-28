@@ -509,6 +509,8 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define OPC_VPSRLVQ     (0x45 | P_EXT38 | P_DATA16 | P_REXW)
 #define OPC_VSTMXCSR    (0xae | P_EXT) /* /3 */
 #define OPC_VZEROUPPER  (0x77 | P_EXT)
+#define OPC_VEXTRACTI128 (0x39 | P_EXT3A | P_DATA16 | P_VEXL)
+#define OPC_VINSERTI128 (0x38 | P_EXT3A | P_DATA16 | P_VEXL)
 #define OPC_XCHG_ax_r32	(0x90)
 
 #define OPC_GRP3_Eb	(0xf6 | P_REXB_RM)
@@ -1815,6 +1817,14 @@ static void tcg_out_sse_load(TCGContext *s, int reg, intptr_t ofs)
     tcg_out_vex_modrm_offset(s, OPC_MOVUPS_VxWx, reg, 0, TCG_AREG0, ofs);
 }
 
+/* 256 bits by halves, as they were stored. */
+static void tcg_out_sse_load_ymm(TCGContext *s, int reg, intptr_t ofs)
+{
+    tcg_out_sse_load(s, reg, ofs);
+    tcg_out_vex_modrm_offset(s, OPC_VINSERTI128, reg, reg, TCG_AREG0, ofs + 16);
+    tcg_out8(s, 1);
+}
+
 /* The instruction itself, with its operands in the CPU state and its result
  * in REG. VEC is a vector to work with, or REG. INPUT is the register of an
  * integer that takes the place of the second source, or -1. */
@@ -1844,6 +1854,11 @@ static void tcg_out_sse_insn(TCGContext *s, int reg, TCGReg vec, int input,
         tcg_out_sse_load(s, vec, dst);
         tcg_out_sse_load(s, first, src1);
         break;
+    case X86_SSE_SRC1_YMM:
+        tcg_out_sse_load_ymm(s, vec, src1);
+        tcg_out_sse_load_ymm(s, other, src2);
+        tcg_out_vex_modrm(s, opc | P_VEXL, reg, vec, other);
+        return;
     default:
         tcg_out_sse_load(s, vec, src1);
         break;
@@ -1937,6 +1952,13 @@ static void tcg_out_x86_sse(TCGContext *s, TCGOpcode op, const TCGArg *args)
     if (result < 0) {
         tcg_out_vex_modrm_offset(s, OPC_MOVUPS_WxVx, vec, 0, TCG_AREG0,
                                  operands & 0xffff);
+    }
+    if ((insn & X86_SSE_SRC1_MASK) == X86_SSE_SRC1_YMM) {
+        tcg_out_vex_modrm_offset(s, OPC_VEXTRACTI128, vec, 0, TCG_AREG0,
+                                 (operands & 0xffff) + 16);
+        tcg_out8(s, 1);
+        /* for the SSE code of helpers */
+        tcg_out_vex_opc(s, OPC_VZEROUPPER, 0, 0, 0, 0);
     }
     if (label) {
         label->raddr = s->code_ptr;

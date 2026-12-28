@@ -1224,11 +1224,14 @@ enum {
      * for X86_SSE_QUIET. */
     X86_SSE_SRC3 = 1 << 15,
     /* What it takes from the first source: nothing, not even as an operand;
-     * all of it; or all of it and of the destination. */
+     * all of it; or all of it and of the destination, and then the byte at
+     * X86_SSE_IMM_SHIFT is for its model. With X86_SSE_SRC1_YMM the sources
+     * and the destination have 256 bits. */
     X86_SSE_SRC1_SHIFT = 24,
     X86_SSE_SRC1_NONE = 0 << X86_SSE_SRC1_SHIFT,
     X86_SSE_SRC1_ALL = 1 << X86_SSE_SRC1_SHIFT,
     X86_SSE_SRC1_DST = 2 << X86_SSE_SRC1_SHIFT,
+    X86_SSE_SRC1_YMM = 3 << X86_SSE_SRC1_SHIFT,
     X86_SSE_SRC1_MASK = 3 << X86_SSE_SRC1_SHIFT,
     /* It takes its second source from a register only. */
     X86_SSE_SRC2_REG = 1 << 26,

@@ -26,6 +26,17 @@
  * Registers are read and written by 128 bits, so that a load finds its data
  * in the one store that wrote them; a YMM register is two of these halves.
  */
+
+/* How the fused multiply-addition with the opcode B behind 0F 38 takes its
+ * signs, for its helper: bit 0 negates the addend and bit 1 the product, 4
+ * alternates subtraction and addition, 5 addition and subtraction. */
+static int x86_fma_variant(int b)
+{
+    const int low = b & 0xf;
+
+    return low < 8 ? low - 2 : (low - 8) >> 1;
+}
+
 #ifdef TCG_TARGET_SSE_SLOW_PATH
 
 /* The conversions of integers, as the others are. */
@@ -47,6 +58,50 @@ static void sse_model_cvtsq2ss(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 static void sse_model_cvtsq2sd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
     helper_cvtsq2sd(env, d, s->ZMM_Q(0));
+}
+
+/* The fused multiply-additions: OP is the opcode, and the destination is a
+ * source as well. */
+static void sse_model_fma(CPUX86State *env, ZMMReg *d, ZMMReg *s, uint32_t op,
+                          void (*fma)(CPUX86State *, ZMMReg *, ZMMReg *,
+                                      ZMMReg *, ZMMReg *, int))
+{
+    const int variant = x86_fma_variant(op);
+    ZMMReg result;
+
+    memcpy(&result, &d[1], 16);
+    switch (op & 0xf0) {
+    case 0x90: /* 132 */
+        fma(env, &result, &d[1], s, &d[0], variant);
+        break;
+    case 0xa0: /* 213 */
+        fma(env, &result, &d[0], &d[1], s, variant);
+        break;
+    default: /* 231 */
+        fma(env, &result, &d[0], s, &d[1], variant);
+        break;
+    }
+    memcpy(&d[0], &result, 16);
+}
+
+static void sse_model_fmaps(CPUX86State *env, ZMMReg *d, ZMMReg *s, uint32_t op)
+{
+    sse_model_fma(env, d, s, op, helper_fma_ps);
+}
+
+static void sse_model_fmapd(CPUX86State *env, ZMMReg *d, ZMMReg *s, uint32_t op)
+{
+    sse_model_fma(env, d, s, op, helper_fma_pd);
+}
+
+static void sse_model_fmass(CPUX86State *env, ZMMReg *d, ZMMReg *s, uint32_t op)
+{
+    sse_model_fma(env, d, s, op, helper_fma_ss);
+}
+
+static void sse_model_fmasd(CPUX86State *env, ZMMReg *d, ZMMReg *s, uint32_t op)
+{
+    sse_model_fma(env, d, s, op, helper_fma_sd);
 }
 
 /* Whether the host may do floating-point arithmetic for this block: MXCSR
@@ -318,13 +373,54 @@ static bool gen_sse_host(DisasContext *s, unsigned op, int b1, int dst,
     return true;
 }
 
-/* The same on both halves of YMM registers, each half on its own. */
+/*
+ * The same on YMM registers, each half on its own: IMM_HIGH is the immediate
+ * byte for the upper one, and STEP how far its second source is from the
+ * other's. That is 16, or less where the instruction extends the elements of
+ * a narrower source, or 0 where both take the same. The upper half comes
+ * first, so that DST can be this source.
+ */
 static bool gen_sse_host_ymm(DisasContext *s, unsigned op, int b1, int dst,
-                             int src1, int src2, int imm)
+                             int src1, int src2, int step, int imm,
+                             int imm_high)
 {
-    return gen_sse_host(s, op, b1, dst, src1, src2, imm) &&
-           gen_sse_host(s, op, b1, dst + YMM_HI_LANE_OFF,
-                        src1 + YMM_HI_LANE_OFF, src2 + YMM_HI_LANE_OFF, imm);
+    return gen_sse_host(s, op, b1, dst + YMM_HI_LANE_OFF,
+                        src1 + YMM_HI_LANE_OFF, src2 + step, imm_high) &&
+           gen_sse_host(s, op, b1, dst, src1, src2, imm);
+}
+
+/* VPERMPS (B 0x16) and VPERMD (0x36): the elements of the 256 bits at DATA
+ * that the ones at INDEX choose. */
+static bool gen_sse_host_permute(DisasContext *s, int b, int dst, int index,
+                                 int data)
+{
+    if (!TCG_TARGET_HAS_x86_sse || !have_avx2) {
+        return false;
+    }
+    tcg_gen_x86_sse(s->uc->tcg_ctx,
+                    b | X86_SSE_66 | X86_SSE_0F38 | X86_SSE_QUIET |
+                        X86_SSE_SRC1_YMM,
+                    dst, index, data, NULL);
+    return true;
+}
+
+/* A fused multiply-addition with the opcode B behind 66 0F 38. */
+static bool gen_sse_host_fma(DisasContext *s, int b, bool is_double, int dst,
+                             int src1, int src2)
+{
+    static X86SSEModelImm *const models[][2] = {
+        {sse_model_fmaps, sse_model_fmass}, {sse_model_fmapd, sse_model_fmasd}};
+    const bool scalar = (b & 0xf) >= 8 && b & 1;
+
+    if (!have_fma || !sse_host_floats(s)) {
+        return false;
+    }
+    tcg_gen_x86_sse(s->uc->tcg_ctx,
+                    b | X86_SSE_66 | X86_SSE_0F38 |
+                        (is_double ? X86_SSE_W : 0) | X86_SSE_SRC1_DST |
+                        (unsigned)b << X86_SSE_IMM_SHIFT,
+                    dst, src1, src2, models[is_double][scalar]);
+    return true;
 }
 
 /* An instruction behind 0F that only moves bits, with the prefix B1: the
@@ -377,8 +473,8 @@ static bool gen_sse_host_blendv(DisasContext *s, int b, int dst, int src1,
     return true;
 }
 
-/* COMISS, UCOMISS (B 0x2f and 0x2e; COMISD, UCOMISD with B1), and PTEST: sets
- * CC_SRC, for CC_OP_EFLAGS. */
+/* COMISS, UCOMISS (B 0x2f and 0x2e; COMISD, UCOMISD with B1), PTEST, VTESTPS
+ * and VTESTPD: sets CC_SRC, for CC_OP_EFLAGS. */
 static bool gen_sse_host_flags(DisasContext *s, unsigned op, int b1, int src1,
                                int src2)
 {
@@ -505,7 +601,20 @@ static bool gen_sse_host(DisasContext *s, unsigned op, int b1, int dst,
 }
 
 static bool gen_sse_host_ymm(DisasContext *s, unsigned op, int b1, int dst,
-                             int src1, int src2, int imm)
+                             int src1, int src2, int step, int imm,
+                             int imm_high)
+{
+    return false;
+}
+
+static bool gen_sse_host_permute(DisasContext *s, int b, int dst, int index,
+                                 int data)
+{
+    return false;
+}
+
+static bool gen_sse_host_fma(DisasContext *s, int b, bool is_double, int dst,
+                             int src1, int src2)
 {
     return false;
 }

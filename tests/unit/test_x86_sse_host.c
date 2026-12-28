@@ -56,19 +56,25 @@ enum {
     NoRegister = 1 << 1,
     NoLegacy = 1 << 2,
     NoVex = 1 << 3,
-    Lanes = 1 << 4,  /* AVX has a form of 256 bits, */
-    Lanes2 = 1 << 5, /* or AVX2 */
-    Wide = 1 << 6,   /* another one with REX.W or VEX.W */
-    Avx = 1 << 7,
-    Avx2 = 1 << 8,
-    Sse3 = 1 << 9,
-    Ssse3 = 1 << 10,
-    Sse41 = 1 << 11,
-    Sse42 = 1 << 12,
-    Aes = 1 << 13,
-    Clmul = 1 << 14,
-    F16c = 1 << 15,
-    Processor = -Avx & 0xffff
+    Lanes = 1 << 4,    /* AVX has a form of 256 bits, */
+    Lanes2 = 1 << 5,   /* or AVX2, */
+    OnlyLong = 1 << 6, /* and none of 128 */
+    Wide = 1 << 7,     /* another one with REX.W or VEX.W, */
+    OnlyWide = 1 << 8, /* or it always has VEX.W */
+    AnyNan = 1 << 9,   /* it gives one of several NaNs */
+    Avx = 1 << 10,
+    Avx2 = 1 << 11,
+    Sse3 = 1 << 12,
+    Ssse3 = 1 << 13,
+    Sse41 = 1 << 14,
+    Sse42 = 1 << 15,
+    Aes = 1 << 16,
+    Clmul = 1 << 17,
+    F16c = 1 << 18,
+    Fma = 1 << 19,
+    Vaes = 1 << 20,
+    Vclmul = 1 << 21,
+    Processor = (1 << 22) - Avx
 };
 
 /* What the host's processor has of that. */
@@ -76,9 +82,9 @@ static int host_features(void)
 {
     static const struct {
         int Bit, Feature;
-    } First[] = {{0, Sse3},   {1, Clmul}, {9, Ssse3}, {19, Sse41},
+    } First[] = {{0, Sse3},   {1, Clmul}, {9, Ssse3}, {19, Sse41}, {12, Fma},
                  {20, Sse42}, {25, Aes},  {28, Avx},  {29, F16c}};
-    unsigned Ecx = 0, Ebx = 0;
+    unsigned Ecx = 0, Ebx = 0, Third = 0;
     int Features = 0;
     bool Ymm = false;
 #ifdef _MSC_VER
@@ -88,6 +94,7 @@ static int host_features(void)
     Ecx = Registers[2];
     __cpuidex(Registers, 7, 0);
     Ebx = Registers[1];
+    Third = Registers[2];
     if (Ecx >> 27 & 1) {
         Ymm = (_xgetbv(0) & 6) == 6;
     }
@@ -96,7 +103,7 @@ static int host_features(void)
 
     /* __cpuid is a function of two arguments behind MinGW's intrin.h. */
     __get_cpuid(1, &Eax, &Ebx, &Ecx, &Edx);
-    __get_cpuid_count(7, 0, &Eax, &Ebx, &Low, &Edx);
+    __get_cpuid_count(7, 0, &Eax, &Ebx, &Third, &Edx);
     if (Ecx >> 27 & 1) {
         __asm__(".byte 0x0f, 0x01, 0xd0" : "=a"(Low), "=d"(High) : "c"(0));
         Ymm = (Low & 6) == 6;
@@ -110,8 +117,15 @@ static int host_features(void)
     if (Ebx >> 5 & 1) {
         Features |= Avx2;
     }
+    if (Third >> 9 & 1) {
+        Features |= Vaes;
+    }
+    if (Third >> 10 & 1) {
+        Features |= Vclmul;
+    }
     /* The system has to keep the YMM registers. */
-    return Ymm ? Features : Features & ~(Avx | Avx2 | F16c);
+    return Ymm ? Features
+               : Features & ~(Avx | Avx2 | F16c | Fma | Vaes | Vclmul);
 }
 
 static uint64_t Seed;
@@ -335,6 +349,8 @@ static const Instruction Arithmetic[] = {
     {"hsubps", 3, 1, 0x7d, Two, Single, 0, Lanes | Sse3},
     {"addsubpd", 1, 1, 0xd0, Two, Double, 0, Lanes | Sse3},
     {"addsubps", 3, 1, 0xd0, Two, Single, 0, Lanes | Sse3},
+    {"dpps", 1, 3, 0x40, Two, Single, 256, Lanes | AnyNan | Sse41},
+    {"dppd", 1, 3, 0x41, Two, Double, 256, AnyNan | Sse41},
 };
 
 static const Instruction Conversions[] = {
@@ -605,6 +621,131 @@ static const Instruction Moves[] = {
     {"pmovmskb", 1, 1, 0xd7, ToInt, Bytes, 0, NoMemory | Lanes2},
 };
 
+/* The destination is a source as well. */
+static const Instruction Fused[] = {
+    {"vfmaddsub132ps", 1, 2, 0x96, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmaddsub132pd", 1, 2, 0x96, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmsubadd132ps", 1, 2, 0x97, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmsubadd132pd", 1, 2, 0x97, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmadd132ps", 1, 2, 0x98, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmadd132pd", 1, 2, 0x98, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmadd132ss", 1, 2, 0x99, Two, Single, 0, NoLegacy | Fma},
+    {"vfmadd132sd", 1, 2, 0x99, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+    {"vfmsub132ps", 1, 2, 0x9a, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmsub132pd", 1, 2, 0x9a, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmsub132ss", 1, 2, 0x9b, Two, Single, 0, NoLegacy | Fma},
+    {"vfmsub132sd", 1, 2, 0x9b, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+    {"vfnmadd132ps", 1, 2, 0x9c, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfnmadd132pd", 1, 2, 0x9c, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfnmadd132ss", 1, 2, 0x9d, Two, Single, 0, NoLegacy | Fma},
+    {"vfnmadd132sd", 1, 2, 0x9d, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+    {"vfnmsub132ps", 1, 2, 0x9e, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfnmsub132pd", 1, 2, 0x9e, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfnmsub132ss", 1, 2, 0x9f, Two, Single, 0, NoLegacy | Fma},
+    {"vfnmsub132sd", 1, 2, 0x9f, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+    {"vfmaddsub213ps", 1, 2, 0xa6, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmaddsub213pd", 1, 2, 0xa6, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmsubadd213ps", 1, 2, 0xa7, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmsubadd213pd", 1, 2, 0xa7, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmadd213ps", 1, 2, 0xa8, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmadd213pd", 1, 2, 0xa8, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmadd213ss", 1, 2, 0xa9, Two, Single, 0, NoLegacy | Fma},
+    {"vfmadd213sd", 1, 2, 0xa9, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+    {"vfmsub213ps", 1, 2, 0xaa, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmsub213pd", 1, 2, 0xaa, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmsub213ss", 1, 2, 0xab, Two, Single, 0, NoLegacy | Fma},
+    {"vfmsub213sd", 1, 2, 0xab, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+    {"vfnmadd213ps", 1, 2, 0xac, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfnmadd213pd", 1, 2, 0xac, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfnmadd213ss", 1, 2, 0xad, Two, Single, 0, NoLegacy | Fma},
+    {"vfnmadd213sd", 1, 2, 0xad, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+    {"vfnmsub213ps", 1, 2, 0xae, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfnmsub213pd", 1, 2, 0xae, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfnmsub213ss", 1, 2, 0xaf, Two, Single, 0, NoLegacy | Fma},
+    {"vfnmsub213sd", 1, 2, 0xaf, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+    {"vfmaddsub231ps", 1, 2, 0xb6, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmaddsub231pd", 1, 2, 0xb6, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmsubadd231ps", 1, 2, 0xb7, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmsubadd231pd", 1, 2, 0xb7, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmadd231ps", 1, 2, 0xb8, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmadd231pd", 1, 2, 0xb8, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmadd231ss", 1, 2, 0xb9, Two, Single, 0, NoLegacy | Fma},
+    {"vfmadd231sd", 1, 2, 0xb9, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+    {"vfmsub231ps", 1, 2, 0xba, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfmsub231pd", 1, 2, 0xba, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfmsub231ss", 1, 2, 0xbb, Two, Single, 0, NoLegacy | Fma},
+    {"vfmsub231sd", 1, 2, 0xbb, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+    {"vfnmadd231ps", 1, 2, 0xbc, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfnmadd231pd", 1, 2, 0xbc, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfnmadd231ss", 1, 2, 0xbd, Two, Single, 0, NoLegacy | Fma},
+    {"vfnmadd231sd", 1, 2, 0xbd, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+    {"vfnmsub231ps", 1, 2, 0xbe, Two, Single, 0, NoLegacy | Fma | Lanes},
+    {"vfnmsub231pd", 1, 2, 0xbe, Two, Double, 0,
+     NoLegacy | Fma | Lanes | OnlyWide},
+    {"vfnmsub231ss", 1, 2, 0xbf, Two, Single, 0, NoLegacy | Fma},
+    {"vfnmsub231sd", 1, 2, 0xbf, Two, Double, 0, NoLegacy | Fma | OnlyWide},
+};
+
+static const Instruction Lanes256[] = {
+    {"vpermq", 1, 3, 0x00, One, Bytes, 256,
+     NoLegacy | OnlyLong | OnlyWide | Lanes2 | Avx2},
+    {"vpermpd", 1, 3, 0x01, One, Bytes, 256,
+     NoLegacy | OnlyLong | OnlyWide | Lanes2 | Avx2},
+    {"vperm2f128", 1, 3, 0x06, Two, Bytes, 256,
+     NoLegacy | OnlyLong | Lanes | Avx},
+    {"vperm2i128", 1, 3, 0x46, Two, Bytes, 256,
+     NoLegacy | OnlyLong | Lanes2 | Avx2},
+    {"vinsertf128", 1, 3, 0x18, Two, Bytes, 2,
+     NoLegacy | OnlyLong | Lanes | Avx},
+    {"vinserti128", 1, 3, 0x38, Two, Bytes, 2,
+     NoLegacy | OnlyLong | Lanes2 | Avx2},
+    {"vextractf128", 1, 3, 0x19, Back, Bytes, 2,
+     NoLegacy | OnlyLong | NoMemory | Lanes | Avx},
+    {"vextractf128 store", 1, 3, 0x19, Store, Bytes, 2,
+     NoLegacy | OnlyLong | NoRegister | Lanes | Avx},
+    {"vextracti128", 1, 3, 0x39, Back, Bytes, 2,
+     NoLegacy | OnlyLong | NoMemory | Lanes2 | Avx2},
+    {"vextracti128 store", 1, 3, 0x39, Store, Bytes, 2,
+     NoLegacy | OnlyLong | NoRegister | Lanes2 | Avx2},
+    {"vpermps", 1, 2, 0x16, Two, Bytes, 0, NoLegacy | OnlyLong | Lanes2 | Avx2},
+    {"vpermd", 1, 2, 0x36, Two, Bytes, 0, NoLegacy | OnlyLong | Lanes2 | Avx2},
+    {"vbroadcastsd", 1, 2, 0x19, One, Bytes, 0,
+     NoLegacy | OnlyLong | Lanes2 | Avx2},
+    {"vbroadcastf128", 1, 2, 0x1a, One, Bytes, 0,
+     NoLegacy | OnlyLong | NoRegister | Lanes | Avx},
+    {"vbroadcasti128", 1, 2, 0x5a, One, Bytes, 0,
+     NoLegacy | OnlyLong | NoRegister | Lanes2 | Avx2},
+    {"vtestps", 1, 2, 0x0e, Compare, Bytes, 0, NoLegacy | Lanes | Avx},
+    {"vtestpd", 1, 2, 0x0f, Compare, Bytes, 0, NoLegacy | Lanes | Avx},
+    {"vaesenc of 256 bits", 1, 2, 0xdc, Two, Bytes, 0,
+     NoLegacy | OnlyLong | Lanes | Vaes},
+    {"vaesenclast of 256 bits", 1, 2, 0xdd, Two, Bytes, 0,
+     NoLegacy | OnlyLong | Lanes | Vaes},
+    {"vaesdec of 256 bits", 1, 2, 0xde, Two, Bytes, 0,
+     NoLegacy | OnlyLong | Lanes | Vaes},
+    {"vaesdeclast of 256 bits", 1, 2, 0xdf, Two, Bytes, 0,
+     NoLegacy | OnlyLong | Lanes | Vaes},
+    {"vpclmulqdq of 256 bits", 1, 3, 0x44, Two, Bytes, 32,
+     NoLegacy | OnlyLong | Lanes | Vclmul},
+};
+
 typedef enum {
     Register, /* op xmm1, xmm2 */
     Memory,   /* op xmm1, [rdi + 0x40] or [rdi + 0x10] */
@@ -824,6 +965,7 @@ static uc_engine *open_engine(int Bits)
     uc_engine *UC;
 
     OK(uc_open(UC_ARCH_X86, Bits == 64 ? UC_MODE_64 : UC_MODE_32, &UC));
+    OK(uc_ctl_set_cpu_model(UC, UC_CPU_X86_RAPTORLAKE));
     OK(uc_mem_map(UC, Code, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(UC, Rows, RowsSize, UC_PROT_READ | UC_PROT_WRITE));
     OK(uc_mem_map(UC, Stack, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
@@ -852,9 +994,49 @@ static void run_in_engine(uc_engine *UC, const Loop *L, Row *Values,
 
 typedef enum {
     Gather, /* the flags of all rows gather in MXCSR */
+    Hooked, /* and a hook is told of the memory accesses */
     Fresh,  /* each row begins with other flags */
     Modes   /* and with other modes */
 } Kind;
+
+static void on_access(uc_engine *UC, uc_mem_type Type, uint64_t Address,
+                      int Size, int64_t Value, void *Accesses)
+{
+    ++*(uint64_t *)Accesses;
+}
+
+static bool is_nan32(uint32_t Value)
+{
+    return (Value & 0x7fffffff) > 0x7f800000;
+}
+
+static bool is_nan64(uint64_t Value)
+{
+    return (Value & INT64_MAX) > 0x7ff0000000000000;
+}
+
+/* Processors differ in which of several NaNs a dot product gives. */
+static void forget_nans(Row *H, Row *G, Element E)
+{
+    for (int I = 0; I < 12; I++) {
+        uint64_t *A = &H->R[I / 4][I % 4], *B = &G->R[I / 4][I % 4];
+
+        if (E == Double) {
+            if (is_nan64(*A) && is_nan64(*B)) {
+                *B = *A;
+            }
+            continue;
+        }
+        for (int Shift = 0; Shift < 64; Shift += 32) {
+            if (is_nan32((uint32_t)(*A >> Shift)) &&
+                is_nan32((uint32_t)(*B >> Shift))) {
+                const uint64_t Mask = (uint64_t)UINT32_MAX << Shift;
+
+                *B = (*B & ~Mask) | (*A & Mask);
+            }
+        }
+    }
+}
 
 static void show_vector(const char *What, const uint64_t Vector[4])
 {
@@ -887,9 +1069,9 @@ static bool compare_loop(uc_engine *UC, const Instruction *I, Form F,
         }
     }
     memcpy(Engine, Host, sizeof(Row) * Turns);
-    write_loop(&L, I, F, E, K != Gather, Ymm, 64);
+    write_loop(&L, I, F, E, K >= Fresh, Ymm, 64);
     run_on_host(&L, Host, Turns, 0x1f80, Ymm);
-    write_loop(&L, I, F, E, K != Gather, Ymm, Bits);
+    write_loop(&L, I, F, E, K >= Fresh, Ymm, Bits);
     run_in_engine(UC, &L, Engine, Turns, 0x1f80, Bits);
     for (int N = 0; N < Turns; N++) {
         Row *H = &Host[N], *G = &Engine[N];
@@ -898,6 +1080,9 @@ static bool compare_loop(uc_engine *UC, const Instruction *I, Form F,
         G->Flags &= Arithmetic_;
         if (Bits == 32) {
             H->IntegerOut = (uint32_t)H->IntegerOut;
+        }
+        if (I->Needs & AnyNan) {
+            forget_nans(H, G, I->Source);
         }
         if (!TEST_CHECK(memcmp(H, G, sizeof(*H)) == 0)) {
             TEST_MSG("%s, form %d, %d bits of an integer, %d of a vector, "
@@ -978,8 +1163,14 @@ static void compare_with_host(const Instruction *Table, size_t Size, Kind K,
     const int Features = host_features();
     const bool Ymm = Features & Avx;
     uc_engine *UC = open_engine(Bits);
+    uint64_t Accesses = 0;
+    uc_hook Hook;
 
     TEST_CHECK(sizeof(Row) == 0x100);
+    if (K == Hooked) {
+        OK(uc_hook_add(UC, &Hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                       (void *)on_access, &Accesses, 1, 0));
+    }
     Seed = 0x9e3779b97f4a7c15;
     open_host();
     for (size_t N = 0; N < Size && HostCode; N++) {
@@ -992,9 +1183,10 @@ static void compare_with_host(const Instruction *Table, size_t Size, Kind K,
             if (!has_form(I, (Form)F, Features)) {
                 continue;
             }
-            for (int J = 0; J <= (F >= Vex && Long); J++) {
+            for (int J = I->Needs & OnlyLong && Long; J <= (F >= Vex && Long);
+                 J++) {
                 for (int W = 0; W <= Wider; W++) {
-                    const Encoding E = {W != 0, J != 0, 0};
+                    const Encoding E = {W || I->Needs & OnlyWide, J != 0, 0};
 
                     compare_encodings(UC, I, (Form)F, E, K, Ymm, Bits);
                 }
@@ -1038,6 +1230,15 @@ COMPARISON_TEST(shuffles_32, Shuffles, Gather, 32)
 COMPARISON_TEST(moves, Moves, Gather, 64)
 COMPARISON_TEST(moves_modes, Moves, Modes, 64)
 COMPARISON_TEST(moves_32, Moves, Gather, 32)
+COMPARISON_TEST(moves_hooked, Moves, Hooked, 64)
+COMPARISON_TEST(fused, Fused, Gather, 64)
+COMPARISON_TEST(fused_flags, Fused, Fresh, 64)
+COMPARISON_TEST(fused_modes, Fused, Modes, 64)
+COMPARISON_TEST(fused_32, Fused, Gather, 32)
+COMPARISON_TEST(lanes, Lanes256, Gather, 64)
+COMPARISON_TEST(lanes_modes, Lanes256, Modes, 64)
+COMPARISON_TEST(lanes_32, Lanes256, Gather, 32)
+COMPARISON_TEST(lanes_hooked, Lanes256, Hooked, 64)
 
 /* mulsd xmm0, xmm1; addsd xmm0, xmm2 */
 static const uint8_t Pair[] = {0xf2, 0x0f, 0x59, 0xc1, 0xf2, 0x0f, 0x58, 0xc2};
@@ -1180,6 +1381,15 @@ TEST_LIST = {
     {"test_x86_sse_host_moves", test_x86_sse_host_moves},
     {"test_x86_sse_host_moves_modes", test_x86_sse_host_moves_modes},
     {"test_x86_sse_host_moves_32", test_x86_sse_host_moves_32},
+    {"test_x86_sse_host_moves_hooked", test_x86_sse_host_moves_hooked},
+    {"test_x86_sse_host_fused", test_x86_sse_host_fused},
+    {"test_x86_sse_host_fused_flags", test_x86_sse_host_fused_flags},
+    {"test_x86_sse_host_fused_modes", test_x86_sse_host_fused_modes},
+    {"test_x86_sse_host_fused_32", test_x86_sse_host_fused_32},
+    {"test_x86_sse_host_lanes", test_x86_sse_host_lanes},
+    {"test_x86_sse_host_lanes_modes", test_x86_sse_host_lanes_modes},
+    {"test_x86_sse_host_lanes_32", test_x86_sse_host_lanes_32},
+    {"test_x86_sse_host_lanes_hooked", test_x86_sse_host_lanes_hooked},
     {"test_x86_sse_host_program_state", test_x86_sse_host_program_state},
     {"test_x86_sse_host_mode_in_block", test_x86_sse_host_mode_in_block},
     {NULL, NULL}};

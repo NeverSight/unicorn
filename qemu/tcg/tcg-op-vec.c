@@ -281,7 +281,7 @@ static uint64_t x86_sse_operands(unsigned insn, int dst, int src1, int src2,
 {
     uint64_t operands = X86_SSE_OPERANDS(dst, src1, src2, size);
 
-    if (insn & X86_SSE_IMM) {
+    if (insn & X86_SSE_IMM || (insn & X86_SSE_SRC1_MASK) == X86_SSE_SRC1_DST) {
         operands |= X86_SSE_WITH_IMM |
                     (uint64_t)(insn >> X86_SSE_IMM_SHIFT & 0xff) << 56;
     }
@@ -292,13 +292,14 @@ static uint64_t x86_sse_operands(unsigned insn, int dst, int src1, int src2,
  * The SSE instruction INSN (X86_SSE_*) on the CPU state at the offsets SRC1
  * and SRC2, executed by the host; its result are 128 bits at DST. All of them
  * are written by one store, and what is read later may not have been written
- * by two: a load that does not lie in one store waits for it.
+ * by two: a load that does not lie in one store waits for it. The 256 bits of
+ * X86_SSE_SRC1_YMM are read and written by halves for this reason.
  *
  * MODEL is the helper that does the same, of the type X86SSEModel, or
- * X86SSEModelImm for one with an immediate byte: it is for blocks whose MXCSR
- * masks every exception, rounds to nearest and treats denormals as such.
- * X86_SSE_QUIET needs none, and is for every block. All of this is only for
- * hosts with TCG_TARGET_HAS_x86_sse.
+ * X86SSEModelImm for one with an immediate byte or with X86_SSE_SRC1_DST: it
+ * is for blocks whose MXCSR masks every exception, rounds to nearest and
+ * treats denormals as such. X86_SSE_QUIET needs none, and is for every block.
+ * All of this is only for hosts with TCG_TARGET_HAS_x86_sse.
  */
 void tcg_gen_x86_sse(TCGContext *tcg_ctx, unsigned insn, int dst, int src1,
                      int src2, const void *model)

@@ -4313,6 +4313,12 @@ static inline void gen_clear_ymmh(DisasContext *s, int reg)
     gen_op_zeroo(s, offsetof(CPUX86State, xmm_regs[reg]) + YMM_HI_LANE_OFF);
 }
 
+static inline void gen_clear_ymm(DisasContext *s, int reg)
+{
+    gen_op_zeroo(s, offsetof(CPUX86State, xmm_regs[reg]));
+    gen_clear_ymmh(s, reg);
+}
+
 /* How many registers VZEROUPPER and VZEROALL clear: code of 32 or 16 bits
  * leaves the ones alone that it cannot name. */
 static int vzero_registers(DisasContext *s)
@@ -4320,10 +4326,35 @@ static int vzero_registers(DisasContext *s)
     return CODE64(s) ? 16 : 8;
 }
 
-static inline void gen_clear_ymm(DisasContext *s, int reg)
+/* VZEROUPPER, or VZEROALL with ALL. */
+static void gen_vzero(DisasContext *s, bool all)
 {
-    gen_op_zeroo(s, offsetof(CPUX86State, xmm_regs[reg]));
-    gen_clear_ymmh(s, reg);
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_vec zero;
+    int reg;
+
+    if (!TCG_TARGET_HAS_v128) {
+        for (reg = 0; reg < vzero_registers(s); reg++) {
+            if (all) {
+                gen_clear_ymm(s, reg);
+            } else {
+                gen_clear_ymmh(s, reg);
+            }
+        }
+        return;
+    }
+    zero = tcg_temp_new_vec(tcg_ctx, TCG_TYPE_V128);
+    tcg_gen_dupi_vec(tcg_ctx, MO_64, zero, 0);
+    for (reg = 0; reg < vzero_registers(s); reg++) {
+        const int offset = offsetof(CPUX86State, xmm_regs[reg]);
+
+        if (all) {
+            tcg_gen_st_vec(tcg_ctx, zero, tcg_ctx->cpu_env, offset);
+        }
+        tcg_gen_st_vec(tcg_ctx, zero, tcg_ctx->cpu_env,
+                       offset + YMM_HI_LANE_OFF);
+    }
+    tcg_temp_free_vec(tcg_ctx, zero);
 }
 
 typedef void (*SSEFunc_i_ep)(TCGContext *s, TCGv_i32 val, TCGv_ptr env, TCGv_ptr reg);
@@ -4803,6 +4834,64 @@ static void gen_sse_epp_ymm(DisasContext *s, SSEFunc_0_epp fn,
     }
 }
 
+/* VPERMQ and VPERMPD: each of the four quadwords at DST is one of those at
+ * SRC, by two bits of IMM. */
+static bool gen_sse_permute_quads(DisasContext *s, int dst, int src, int imm)
+{
+    /* The lower half is written last where it is also a source. */
+    const int low = dst == src ? offsetof(CPUX86State, xmm_t0) + 32 : dst;
+
+    for (int half = 0; half < 2; half++) {
+        const int first = imm >> (4 * half) & 3;
+        const int second = imm >> (4 * half + 2) & 3;
+
+        /* shufpd */
+        if (!gen_sse_host(s, 0xc6, 1, half ? dst + YMM_HI_LANE_OFF : low,
+                          src + (first >> 1) * YMM_HI_LANE_OFF,
+                          src + (second >> 1) * YMM_HI_LANE_OFF,
+                          (first & 1) | (second & 1) << 1)) {
+            return false;
+        }
+    }
+    if (low != dst) {
+        gen_op_movo(s, dst, low);
+    }
+    return true;
+}
+
+/* VMOVMSKPS (B 0x50), VMOVMSKPD (with B1) and VPMOVMSKB (0xd7) of 256 bits:
+ * the upper half gives the bits from SHIFT. */
+static void gen_sse_mask_ymm(DisasContext *s, int b, int b1, int reg, int src,
+                             int shift)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i32 half[2];
+
+    for (int lane = 0; lane < 2; lane++) {
+        const int offset = src + lane * YMM_HI_LANE_OFF;
+
+        half[lane] = tcg_temp_new_i32(tcg_ctx);
+        if (gen_sse_host_mask(s, b, b1, s->tmp1_i64, offset)) {
+            tcg_gen_extrl_i64_i32(tcg_ctx, half[lane], s->tmp1_i64);
+            continue;
+        }
+        tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, offset);
+        if (b == 0xd7) {
+            gen_helper_pmovmskb_xmm(tcg_ctx, half[lane], tcg_ctx->cpu_env,
+                                    s->ptr0);
+        } else if (b1 == 1) {
+            gen_helper_movmskpd(tcg_ctx, half[lane], tcg_ctx->cpu_env, s->ptr0);
+        } else {
+            gen_helper_movmskps(tcg_ctx, half[lane], tcg_ctx->cpu_env, s->ptr0);
+        }
+    }
+    tcg_gen_shli_i32(tcg_ctx, half[1], half[1], shift);
+    tcg_gen_or_i32(tcg_ctx, half[0], half[0], half[1]);
+    tcg_gen_extu_i32_tl(tcg_ctx, tcg_ctx->cpu_regs[reg], half[0]);
+    tcg_temp_free_i32(tcg_ctx, half[0]);
+    tcg_temp_free_i32(tcg_ctx, half[1]);
+}
+
 /* 256-bit analogue of gen_sse_vex_merge_src1: preload the full 256-bit src1
  * (VEX.vvvv) into the destination so the in-place helper computes
  * dst = src1 OP src2, routing a register src2 through xmm_t0 first so an
@@ -5243,10 +5332,11 @@ static bool gen_vmaskmov(CPUX86State *env, DisasContext *s, int sub,
 /* The 256-bit test instructions reduce both 128-bit lanes into one ZF/CF
  * result.  The existing XMM helper emits exactly those two flags, so ANDing
  * the per-lane flag words implements the full-width reduction. */
-static void gen_vtest_ymm(CPUX86State *env, DisasContext *s, int modrm,
-                          int reg, int element_bits)
+static void gen_vtest_ymm(CPUX86State *env, DisasContext *s, int op, int modrm,
+                          int reg)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const int element_bits = op == 0x17 ? 0 : op == 0x0f ? 64 : 32;
     int mod = (modrm >> 6) & 3;
     int rm = (modrm & 7) | REX_B(s);
     int op1_offset = offsetof(CPUX86State, xmm_regs[reg]);
@@ -5259,24 +5349,24 @@ static void gen_vtest_ymm(CPUX86State *env, DisasContext *s, int modrm,
         gen_lea_modrm(env, s, modrm);
         gen_ldy_env_A0(s, op2_offset);
     }
-    tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
-    tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset);
-    if (element_bits) {
-        gen_helper_vtest(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1,
-                         tcg_const_i32(tcg_ctx, element_bits));
-    } else {
-        gen_helper_ptest_xmm(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
-    }
-    tcg_gen_mov_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_cc_src);
-    tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
-                     op1_offset + YMM_HI_LANE_OFF);
-    tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env,
-                     op2_offset + YMM_HI_LANE_OFF);
-    if (element_bits) {
-        gen_helper_vtest(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1,
-                         tcg_const_i32(tcg_ctx, element_bits));
-    } else {
-        gen_helper_ptest_xmm(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
+    for (int lane = 0; lane < 2; lane++) {
+        const int off = lane * YMM_HI_LANE_OFF;
+
+        if (lane) {
+            tcg_gen_mov_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_cc_src);
+        }
+        if (gen_sse_host_flags(s, op | X86_SSE_0F38, 1, op1_offset + off,
+                               op2_offset + off)) {
+            continue;
+        }
+        tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset + off);
+        tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset + off);
+        if (element_bits) {
+            gen_helper_vtest(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1,
+                             tcg_const_i32(tcg_ctx, element_bits));
+        } else {
+            gen_helper_ptest_xmm(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
+        }
     }
     tcg_gen_and_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src,
                    s->tmp0);
@@ -5456,6 +5546,11 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_ldy_env_A0(s, s2_off);
             }
             val = x86_ldub_code(env, s);
+            if (gen_sse_host_ymm(s, sub | X86_SSE_0F3A, b1, op1_offset,
+                                 sse_src1_offset(s, reg), s2_off,
+                                 YMM_HI_LANE_OFF, val, val)) {
+                return true;
+            }
             gen_sse_vex_merge_src1_ymm(s, reg, &s2_off);
             imm = tcg_const_i32(tcg_ctx, val);
             for (int lane = 0; lane < 2; lane++) {
@@ -5493,6 +5588,10 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_ldy_env_A0(s, s2_off);
             }
             val = x86_ldub_code(env, s);
+            if (gen_sse_host_ymm(s, sub | X86_SSE_0F3A, b1, op1_offset, s1_off,
+                                 s2_off, YMM_HI_LANE_OFF, val & 15, val >> 4)) {
+                return true;
+            }
             for (i = 0; i < 8; i++) {
                 int from = ((val >> i) & 1) ? s2_off : s1_off;
                 tcg_gen_ld_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
@@ -5523,6 +5622,10 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_ldy_env_A0(s, s2_off);
             }
             val = x86_ldub_code(env, s);
+            if (gen_sse_host_ymm(s, sub | X86_SSE_0F3A, b1, op1_offset, s1_off,
+                                 s2_off, YMM_HI_LANE_OFF, val, val)) {
+                return true;
+            }
             for (i = 0; i < 16; i++) {
                 int from = ((val >> (i & 7)) & 1) ? s2_off : s1_off;
                 tcg_gen_ld16u_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_env,
@@ -5549,6 +5652,11 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_ldy_env_A0(s, s2_off);
             }
             val = x86_ldub_code(env, s);
+            if (gen_sse_host_ymm(s, sub | X86_SSE_0F3A, b1, op1_offset, s1_off,
+                                 s2_off, YMM_HI_LANE_OFF, val & 3,
+                                 val >> 2 & 3)) {
+                return true;
+            }
             for (i = 0; i < 4; i++) {
                 int from = ((val >> i) & 1) ? s2_off : s1_off;
                 tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
@@ -5578,6 +5686,9 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_ldy_env_A0(s, s_off);
             }
             val = x86_ldub_code(env, s);
+            if (gen_sse_permute_quads(s, op1_offset, s_off, val)) {
+                return true;
+            }
             for (i = 0; i < 4; i++) {
                 q[i] = tcg_temp_new_i64(tcg_ctx);
                 tcg_gen_ld_i64(tcg_ctx, q[i], tcg_ctx->cpu_env,
@@ -5593,26 +5704,31 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
         }
         case 0x18: /* vinsertf128 */
         case 0x38: /* vinserti128 */
-            /* Read the 128-bit src into xmm_t0 BEFORE overwriting dst with src1
-             * (vvvv): a register src can alias dst (e.g. `vinserti128 $1,%xmm0,
-             * %ymm1,%ymm0`, where xmm0 is the low half of dst ymm0), so the
-             * src1 preload would otherwise clobber it. */
+        {
+            const int s1_off = offsetof(CPUX86State, xmm_regs[VEX_V(s)]);
+            int inserted, other;
+
             if (s->vex_w ||
                 (sub == 0x38 && !x86_avx2_enabled(s)))
                 return false;
-            if (mod == 3) {
-                gen_op_movo(s, offsetof(CPUX86State, xmm_t0),
-                            offsetof(CPUX86State, xmm_regs[rm]));
-            } else {
+            if (mod != 3) {
                 s->rip_offset = 1;
                 gen_lea_modrm(env, s, modrm);
-                gen_ldo_env_A0(s, offsetof(CPUX86State, xmm_t0));
             }
-            gen_op_movy(s, op1_offset, offsetof(CPUX86State, xmm_regs[VEX_V(s)]));
             val = x86_ldub_code(env, s);
-            gen_op_movo(s, op1_offset + (val & 1) * YMM_HI_LANE_OFF,
-                        offsetof(CPUX86State, xmm_t0));
+            inserted = (val & 1) * YMM_HI_LANE_OFF;
+            other = YMM_HI_LANE_OFF - inserted;
+            /* The inserted half comes first: its source can be the lower half
+             * of the destination, whose other half is that of vvvv. */
+            if (mod == 3) {
+                gen_op_movo(s, op1_offset + inserted,
+                            offsetof(CPUX86State, xmm_regs[rm]));
+            } else {
+                gen_ldo_env_A0(s, op1_offset + inserted);
+            }
+            gen_op_movo(s, op1_offset + other, s1_off + other);
             return true;
+        }
         case 0x19: /* vextractf128 */
         case 0x39: /* vextracti128 */
             if (s->vex_w ||
@@ -5690,10 +5806,10 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                       * block permute: pick each 128-bit dst lane from any of the
                       * four source lanes (src1=vvvv low/high, src2=rm/mem
                       * low/high) by imm8; imm bit (j*4+3) zeroes that lane. */
+            const int spare = offsetof(CPUX86State, xmm_t0) + 32;
             int s1_off = offsetof(CPUX86State, xmm_regs[VEX_V(s)]);
             int s2_off;
-            TCGv_i64 lane[8]; /* [0,1]=s1.lo [2,3]=s1.hi [4,5]=s2.lo [6,7]=s2.hi */
-            int j;
+            int from[2]; /* where each half comes from, -1 for zeros */
             if (s->vex_w ||
                 (sub == 0x46 && !x86_avx2_enabled(s)))
                 return false;
@@ -5706,34 +5822,27 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_ldy_env_A0(s, s2_off);
             }
             val = x86_ldub_code(env, s);
-            /* snapshot all four candidate lanes first (dst may alias a src). */
-            for (j = 0; j < 4; j++) {
-                lane[j] = tcg_temp_new_i64(tcg_ctx);
-                tcg_gen_ld_i64(tcg_ctx, lane[j], tcg_ctx->cpu_env,
-                               s1_off + offsetof(ZMMReg, ZMM_Q(j)));
+            for (int half = 0; half < 2; half++) {
+                const int control = val >> (4 * half);
+
+                from[half] = control & 8 ? -1
+                                         : (control & 2 ? s2_off : s1_off) +
+                                               (control & 1) * YMM_HI_LANE_OFF;
             }
-            for (j = 0; j < 4; j++) {
-                lane[4 + j] = tcg_temp_new_i64(tcg_ctx);
-                tcg_gen_ld_i64(tcg_ctx, lane[4 + j], tcg_ctx->cpu_env,
-                               s2_off + offsetof(ZMMReg, ZMM_Q(j)));
+            if (from[0] == op1_offset + YMM_HI_LANE_OFF) {
+                /* The upper half of the destination is written first. */
+                gen_op_movo(s, spare, from[0]);
+                from[0] = spare;
             }
-            for (j = 0; j < 2; j++) {
-                int q0 = op1_offset + offsetof(ZMMReg, ZMM_Q(2 * j));
-                int q1 = op1_offset + offsetof(ZMMReg, ZMM_Q(2 * j + 1));
-                if ((val >> (j * 4 + 3)) & 1) {
-                    TCGv_i64 z = tcg_const_i64(tcg_ctx, 0);
-                    tcg_gen_st_i64(tcg_ctx, z, tcg_ctx->cpu_env, q0);
-                    tcg_gen_st_i64(tcg_ctx, z, tcg_ctx->cpu_env, q1);
-                    tcg_temp_free_i64(tcg_ctx, z);
+            for (int half = 1; half >= 0; half--) {
+                const int to = op1_offset + half * YMM_HI_LANE_OFF;
+
+                if (from[half] < 0) {
+                    gen_op_zeroo(s, to);
                 } else {
-                    int sel = (val >> (j * 4)) & 3;
-                    tcg_gen_st_i64(tcg_ctx, lane[sel * 2], tcg_ctx->cpu_env, q0);
-                    tcg_gen_st_i64(tcg_ctx, lane[sel * 2 + 1], tcg_ctx->cpu_env,
-                                   q1);
+                    gen_op_movo(s, to, from[half]);
                 }
             }
-            for (j = 0; j < 8; j++)
-                tcg_temp_free_i64(tcg_ctx, lane[j]);
             return true;
         }
         case 0x08: /* vroundps (256): round 8 packed f32 by imm8 mode */
@@ -5754,6 +5863,10 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_ldy_env_A0(s, src_off);
             }
             val = x86_ldub_code(env, s);
+            if (gen_sse_host_ymm(s, sub | X86_SSE_0F3A, b1, op1_offset, 0,
+                                 src_off, YMM_HI_LANE_OFF, val, val)) {
+                return true;
+            }
             mode = tcg_const_i32(tcg_ctx, val);
             for (lane = 0; lane < 2; lane++) {
                 int off = lane * YMM_HI_LANE_OFF;
@@ -5794,6 +5907,13 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             }
             val = x86_ldub_code(env, s);
             moff = offsetof(CPUX86State, xmm_regs[x86_is4_reg(s, val)]);
+            if (gen_sse_host_blendv(s, sub, op1_offset, s1off, s2off, moff)) {
+                gen_sse_host_blendv(s, sub, op1_offset + YMM_HI_LANE_OFF,
+                                    s1off + YMM_HI_LANE_OFF,
+                                    s2off + YMM_HI_LANE_OFF,
+                                    moff + YMM_HI_LANE_OFF);
+                return true;
+            }
             if (esz == 8) {
                 TCGv_i64 m = tcg_temp_new_i64(tcg_ctx);
                 TCGv_i64 a = tcg_temp_new_i64(tcg_ctx);
@@ -5875,6 +5995,11 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_ldy_env_A0(s, src_off);
             }
             val = x86_ldub_code(env, s);
+            if (gen_sse_host_ymm(s, sub | X86_SSE_0F3A, b1, op1_offset, 0,
+                                 src_off, YMM_HI_LANE_OFF, val,
+                                 sub == 0x05 ? val >> 2 : val)) {
+                return true;
+            }
             for (int i = 0; i < 4; i++) {
                 q[i] = tcg_temp_new_i64(tcg_ctx);
                 tcg_gen_ld_i64(tcg_ctx, q[i], tcg_ctx->cpu_env,
@@ -5925,6 +6050,11 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_ldy_env_A0(s, s2_off);
             }
             val = x86_ldub_code(env, s);
+            if (gen_sse_host_ymm(s, sub | X86_SSE_0F3A, b1, op1_offset,
+                                 sse_src1_offset(s, reg), s2_off,
+                                 YMM_HI_LANE_OFF, val, val)) {
+                return true;
+            }
             gen_sse_vex_merge_src1_ymm(s, reg, &s2_off);
             for (lane = 0; lane < 2; lane++) {
                 int off = lane * YMM_HI_LANE_OFF;
@@ -5961,6 +6091,11 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_ldy_env_A0(s, s2_off);
             }
             val = x86_ldub_code(env, s);
+            if (gen_sse_host_ymm(s, sub | X86_SSE_0F3A, b1, op1_offset,
+                                 sse_src1_offset(s, reg), s2_off,
+                                 YMM_HI_LANE_OFF, val, val >> 3)) {
+                return true;
+            }
             gen_sse_vex_merge_src1_ymm(s, reg, &s2_off);
             for (lane = 0; lane < 2; lane++) {
                 int off = lane * YMM_HI_LANE_OFF;
@@ -6041,6 +6176,11 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_lea_modrm(env, s, modrm);
                 gen_ldy_env_A0(s, ctrl_off);
             }
+            if (gen_sse_host_ymm(s, sub | X86_SSE_0F38, b1, op1_offset,
+                                 data_off, ctrl_off, YMM_HI_LANE_OFF, 0, 0)) {
+                tcg_temp_free_ptr(tcg_ctx, ctrl);
+                return true;
+            }
             for (int lane = 0; lane < 2; lane++) {
                 int off = lane * YMM_HI_LANE_OFF;
                 tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
@@ -6086,6 +6226,11 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 cnt_off = offsetof(CPUX86State, xmm_t0);
                 gen_lea_modrm(env, s, modrm);
                 gen_ldy_env_A0(s, cnt_off);
+            }
+            if (gen_sse_host_ymm(s, sub | X86_SSE_0F38 | (is_q ? X86_SSE_W : 0),
+                                 b1, op1_offset, src_off, cnt_off,
+                                 YMM_HI_LANE_OFF, 0, 0)) {
+                return true;
             }
             if (is_q) {
                 TCGv_i64 v = tcg_temp_new_i64(tcg_ctx);
@@ -6168,6 +6313,9 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_lea_modrm(env, s, modrm);
                 gen_ldy_env_A0(s, data_off);
             }
+            if (gen_sse_host_permute(s, sub, op1_offset, idx_off, data_off)) {
+                return true;
+            }
             for (i = 0; i < 8; i++) {
                 d[i] = tcg_temp_new_i32(tcg_ctx);
                 tcg_gen_ld_i32(tcg_ctx, d[i], tcg_ctx->cpu_env,
@@ -6199,72 +6347,37 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
          * src element 0 across every dst lane.  No SSE helper exists. */
         if (sub == 0x18 || sub == 0x19 || sub == 0x1a || sub == 0x58 ||
             sub == 0x59 || sub == 0x5a || sub == 0x78 || sub == 0x79) {
-            int doff = op1_offset;
-            int soff = offsetof(CPUX86State, xmm_regs[rm]);
-            int bsz;
+            MemOp size = MO_64; /* vbroadcastsd */
             if (s->vex_w || s->vex_v != 0 ||
                 (sub >= 0x58 && !x86_avx2_enabled(s)) ||
                 ((sub == 0x18 || sub == 0x19) && mod == 3 &&
                  !x86_avx2_enabled(s)))
                 return false;
-            switch (sub) {
-            case 0x1a: case 0x5a: bsz = 16; break; /* broadcastf/i128 */
-            case 0x18: case 0x58: bsz = 4; break; /* vbroadcastss/vpbroadcastd */
-            case 0x19: case 0x59: bsz = 8; break; /* vbroadcastsd/vpbroadcastq */
-            case 0x78:            bsz = 1; break; /* vpbroadcastb */
-            default:              bsz = 2; break; /* vpbroadcastw (0x79) */
-            }
-            if (bsz == 16 && mod == 3)
-                return false;
-            if (mod != 3)
+            if (sub == 0x1a || sub == 0x5a) { /* vbroadcastf128, i128 */
+                if (mod == 3)
+                    return false;
                 gen_lea_modrm(env, s, modrm);
-            if (bsz == 16) {
-                int t0 = offsetof(CPUX86State, xmm_t0);
-                gen_ldo_env_A0(s, t0);
-                gen_op_movo(s, doff, t0);
-                gen_op_movo(s, doff + YMM_HI_LANE_OFF, t0);
-            } else if (bsz == 8) {
-                if (mod == 3)
-                    tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                                   soff + offsetof(ZMMReg, ZMM_Q(0)));
-                else
-                    tcg_gen_qemu_ld_i64(tcg_ctx, s->tmp1_i64, SEG_A0_LD(s, MO_LEQ), s->mem_index, MO_LEQ);
-                for (int i = 0; i < 4; i++)
-                    tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                                   doff + offsetof(ZMMReg, ZMM_Q(i)));
-            } else if (bsz == 4) {
-                if (mod == 3)
-                    tcg_gen_ld_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
-                                   soff + offsetof(ZMMReg, ZMM_L(0)));
-                else
-                    tcg_gen_qemu_ld_i32(tcg_ctx, s->tmp2_i32, SEG_A0_LD(s, MO_LEUL), s->mem_index, MO_LEUL);
-                /* pack {m,m} into a 64-bit value and splat via qword stores so
-                 * the dst==src register form cannot read a half-overwritten
-                 * lane mid-loop. */
-                tcg_gen_extu_i32_i64(tcg_ctx, s->tmp1_i64, s->tmp2_i32);
-                tcg_gen_deposit_i64(tcg_ctx, s->tmp1_i64, s->tmp1_i64,
-                                    s->tmp1_i64, 32, 32);
-                for (int i = 0; i < 4; i++)
-                    tcg_gen_st_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                                   doff + offsetof(ZMMReg, ZMM_Q(i)));
-            } else if (bsz == 2) {
-                if (mod == 3)
-                    tcg_gen_ld16u_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_env,
-                                     soff + offsetof(ZMMReg, ZMM_W(0)));
-                else
-                    tcg_gen_qemu_ld_tl(tcg_ctx, s->tmp0, SEG_A0_LD(s, MO_LEUW), s->mem_index, MO_LEUW);
-                for (int i = 0; i < 16; i++)
-                    tcg_gen_st16_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_env,
-                                    doff + offsetof(ZMMReg, ZMM_W(i)));
+                gen_ldo_env_A0(s, op1_offset);
+                gen_op_movo(s, op1_offset + YMM_HI_LANE_OFF, op1_offset);
+                return true;
+            }
+            x86_broadcast_size(sub, &size);
+            if (mod == 3) {
+                op2_offset = offsetof(CPUX86State, xmm_regs[rm]);
             } else {
-                if (mod == 3)
-                    tcg_gen_ld8u_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_env,
-                                    soff + offsetof(ZMMReg, ZMM_B(0)));
-                else
-                    tcg_gen_qemu_ld_tl(tcg_ctx, s->tmp0, SEG_A0_LD(s, MO_UB), s->mem_index, MO_UB);
-                for (int i = 0; i < 32; i++)
-                    tcg_gen_st8_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_env,
-                                   doff + offsetof(ZMMReg, ZMM_B(i)));
+                op2_offset = offsetof(CPUX86State, xmm_t0);
+                gen_lea_modrm(env, s, modrm);
+                gen_ld_scalar_env_A0(s, size, op2_offset);
+            }
+            /* The upper half comes first: the source can be in the lower. */
+            for (int half = 1; half >= 0; half--) {
+                const int to = op1_offset + half * YMM_HI_LANE_OFF;
+
+                /* VPBROADCASTQ is the VBROADCASTSD of an XMM register. */
+                if (!gen_sse_host(s, (sub == 0x19 ? 0x59 : sub) | X86_SSE_0F38,
+                                  1, to, 0, op2_offset, 0)) {
+                    tcg_gen_gvec_dup_mem(tcg_ctx, size, to, op2_offset, 16, 16);
+                }
             }
             return true;
         }
@@ -6295,20 +6408,22 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             default: return false;
             }
             if (mod == 3) {
-                gen_op_movo(s, t0, offsetof(CPUX86State, xmm_regs[rm]));
+                op2_offset = offsetof(CPUX86State, xmm_regs[rm]);
             } else {
                 /* The memory operand is what the two lanes consume. */
+                op2_offset = t0;
                 gen_lea_modrm(env, s, modrm);
                 if (step == 8) {
                     gen_ldo_env_A0(s, t0);
-                } else if (step == 4) {
-                    gen_ldq_env_A0(s, t0 + offsetof(ZMMReg, ZMM_Q(0)));
                 } else {
-                    gen_op_ld_v(s, MO_32, s->T0, s->A0);
-                    tcg_gen_st32_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                                    t0 + offsetof(ZMMReg, ZMM_L(0)));
+                    gen_ld_scalar_env_A0(s, step == 4 ? MO_64 : MO_32, t0);
                 }
             }
+            if (gen_sse_host_ymm(s, sub | X86_SSE_0F38, b1, op1_offset, 0,
+                                 op2_offset, step, 0, 0)) {
+                return true;
+            }
+            gen_op_movo(s, t0, op2_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, t0);
             fn(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
@@ -6333,8 +6448,7 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
         /* VPTEST ignores VEX.W; VTESTPS and VTESTPD require W0. */
         if ((sub == 0x17 || sub == 0x0e || sub == 0x0f) && b1 == 1 &&
             s->vex_v == 0 && (sub == 0x17 || !s->vex_w)) {
-            gen_vtest_ymm(env, s, modrm, reg,
-                          sub == 0x17 ? 0 : sub == 0x0f ? 64 : 32);
+            gen_vtest_ymm(env, s, sub, modrm, reg);
             return true;
         }
         /* FMA3 256-bit (0f38 98-9f/a8-af/b8-bf): no sse_op_table6 entry; reuse
@@ -6361,6 +6475,11 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             op2_offset = offsetof(CPUX86State, xmm_t0);
             gen_lea_modrm(env, s, modrm);
             gen_ldy_env_A0(s, op2_offset);
+        }
+        if (gen_sse_host_ymm(s, sub | X86_SSE_0F38, b1, op1_offset,
+                             sse_src1_offset(s, reg), op2_offset,
+                             YMM_HI_LANE_OFF, 0, 0)) {
+            return true;
         }
         if (sse_vex_3op_table6(sub))
             gen_sse_vex_merge_src1_ymm(s, reg, &op2_offset);
@@ -6430,60 +6549,23 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
     case 0x150: /* vmovmskpd (ymm): 4 sign bits (2 per 128-bit lane) */
     {
         /* dst is a GPR (reg), source is the ymm rm; movmsk has no memory form.
-         * Gather each 128-bit lane's sign mask with the 128-bit helper and
-         * concatenate, the high lane's bits above the low lane's (4 apart for
-         * ps, 2 for pd). */
-        int src = offsetof(CPUX86State, xmm_regs[rm]);
-        int shift = (b1 == 1) ? 2 : 4;
-        TCGv_i32 lo = tcg_temp_new_i32(tcg_ctx);
-        TCGv_i32 hi = tcg_temp_new_i32(tcg_ctx);
+         * Gather each 128-bit lane's sign mask and concatenate, the high
+         * lane's bits above the low lane's (4 apart for ps, 2 for pd). */
         if (s->vex_v != 0 || mod != 3) {
-            tcg_temp_free_i32(tcg_ctx, lo);
-            tcg_temp_free_i32(tcg_ctx, hi);
             return false;
         }
-        tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, src);
-        tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env,
-                         src + YMM_HI_LANE_OFF);
-        if (b1 == 1) {
-            gen_helper_movmskpd(tcg_ctx, lo, tcg_ctx->cpu_env, s->ptr0);
-            gen_helper_movmskpd(tcg_ctx, hi, tcg_ctx->cpu_env, s->ptr1);
-        } else {
-            gen_helper_movmskps(tcg_ctx, lo, tcg_ctx->cpu_env, s->ptr0);
-            gen_helper_movmskps(tcg_ctx, hi, tcg_ctx->cpu_env, s->ptr1);
-        }
-        tcg_gen_shli_i32(tcg_ctx, hi, hi, shift);
-        tcg_gen_or_i32(tcg_ctx, lo, lo, hi);
-        tcg_gen_extu_i32_tl(tcg_ctx, tcg_ctx->cpu_regs[reg], lo);
-        tcg_temp_free_i32(tcg_ctx, lo);
-        tcg_temp_free_i32(tcg_ctx, hi);
+        gen_sse_mask_ymm(s, b, b1, reg, offsetof(CPUX86State, xmm_regs[rm]),
+                         b1 == 1 ? 2 : 4);
         return true;
     }
     case 0x1d7: /* vpmovmskb (ymm): 32 sign bits (16 per 128-bit lane) */
-    {
-        /* dst is a GPR (reg), source is the ymm rm; pmovmskb has no memory
-         * form.  Gather each 128-bit lane's 16-bit byte mask with the 128-bit
-         * helper and concatenate, the high lane's 16 bits above the low's. */
-        int src = offsetof(CPUX86State, xmm_regs[rm]);
-        TCGv_i32 lo = tcg_temp_new_i32(tcg_ctx);
-        TCGv_i32 hi = tcg_temp_new_i32(tcg_ctx);
+        /* The same, 16 bits of each lane. */
         if (!x86_avx2_enabled(s) || s->vex_v != 0 || mod != 3) {
-            tcg_temp_free_i32(tcg_ctx, lo);
-            tcg_temp_free_i32(tcg_ctx, hi);
             return false;
         }
-        tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, src);
-        tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env,
-                         src + YMM_HI_LANE_OFF);
-        gen_helper_pmovmskb_xmm(tcg_ctx, lo, tcg_ctx->cpu_env, s->ptr0);
-        gen_helper_pmovmskb_xmm(tcg_ctx, hi, tcg_ctx->cpu_env, s->ptr1);
-        tcg_gen_shli_i32(tcg_ctx, hi, hi, 16);
-        tcg_gen_or_i32(tcg_ctx, lo, lo, hi);
-        tcg_gen_extu_i32_tl(tcg_ctx, tcg_ctx->cpu_regs[reg], lo);
-        tcg_temp_free_i32(tcg_ctx, lo);
-        tcg_temp_free_i32(tcg_ctx, hi);
+        gen_sse_mask_ymm(s, b, b1, reg, offsetof(CPUX86State, xmm_regs[rm]),
+                         16);
         return true;
-    }
     }
 
     if (b == 0x12 || b == 0x16) {
@@ -6495,18 +6577,23 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
          * cannot read a half-overwritten lane.  Other prefixes for 0F 12/16
          * (movlps/movhps/movlpd/movhpd) are 128-bit-only and not valid here. */
         int src_off;
-        if (s->vex_v != 0)
+        if (s->vex_v != 0 || !(b1 == 2 || (b == 0x12 && b1 == 3)))
             return false;
+        if (mod == 3) {
+            src_off = offsetof(CPUX86State, xmm_regs[rm]);
+        } else {
+            src_off = offsetof(CPUX86State, xmm_t0);
+            gen_lea_modrm(env, s, modrm);
+            gen_ldy_env_A0(s, src_off);
+        }
+        if (gen_sse_host_move(s, b, b1, op1_offset, -1, src_off)) {
+            gen_sse_host_move(s, b, b1, op1_offset + YMM_HI_LANE_OFF, -1,
+                              src_off + YMM_HI_LANE_OFF);
+            return true;
+        }
         if (b == 0x12 && b1 == 3) {     /* vmovddup */
             TCGv_i64 q0 = tcg_temp_new_i64(tcg_ctx);
             TCGv_i64 q2 = tcg_temp_new_i64(tcg_ctx);
-            if (mod == 3) {
-                src_off = offsetof(CPUX86State, xmm_regs[rm]);
-            } else {
-                src_off = offsetof(CPUX86State, xmm_t0);
-                gen_lea_modrm(env, s, modrm);
-                gen_ldy_env_A0(s, src_off);
-            }
             tcg_gen_ld_i64(tcg_ctx, q0, tcg_ctx->cpu_env,
                            src_off + offsetof(ZMMReg, ZMM_Q(0)));
             tcg_gen_ld_i64(tcg_ctx, q2, tcg_ctx->cpu_env,
@@ -6527,13 +6614,6 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             int odd = (b == 0x16) ? 1 : 0;
             TCGv_i32 d[4];
             int i;
-            if (mod == 3) {
-                src_off = offsetof(CPUX86State, xmm_regs[rm]);
-            } else {
-                src_off = offsetof(CPUX86State, xmm_t0);
-                gen_lea_modrm(env, s, modrm);
-                gen_ldy_env_A0(s, src_off);
-            }
             for (i = 0; i < 4; i++) {
                 d[i] = tcg_temp_new_i32(tcg_ctx);
                 tcg_gen_ld_i32(tcg_ctx, d[i], tcg_ctx->cpu_env,
@@ -6569,6 +6649,10 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             gen_ldy_env_A0(s, op2_offset);
         }
         val = x86_ldub_code(env, s);
+        if (gen_sse_host_ymm(s, b, b1, op1_offset, 0, op2_offset,
+                             YMM_HI_LANE_OFF, val, val)) {
+            return true;
+        }
         for (lane = 0; lane < 2; lane++) {
             int off = lane * YMM_HI_LANE_OFF;
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset + off);
@@ -6596,6 +6680,11 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             gen_ldy_env_A0(s, op2_offset);
         }
         val = x86_ldub_code(env, s);
+        if (gen_sse_host_ymm(s, b, b1, op1_offset, sse_src1_offset(s, reg),
+                             op2_offset, YMM_HI_LANE_OFF, val,
+                             b1 == 1 ? val >> 2 : val)) {
+            return true;
+        }
         gen_sse_vex_merge_src1_ymm(s, reg, &op2_offset);
         for (lane = 0; lane < 2; lane++) {
             int off = lane * YMM_HI_LANE_OFF;
@@ -6619,6 +6708,10 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
             gen_ldy_env_A0(s, op2_offset);
         }
         val = x86_ldub_code(env, s) & 0x1f;
+        if (gen_sse_host_ymm(s, b, b1, op1_offset, sse_src1_offset(s, reg),
+                             op2_offset, YMM_HI_LANE_OFF, val, val)) {
+            return true;
+        }
         gen_sse_vex_merge_src1_ymm(s, reg, &op2_offset);
         for (int lane = 0; lane < 2; lane++) {
             int off = lane * YMM_HI_LANE_OFF;
@@ -6645,6 +6738,13 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
         if (!fn || fn == SSE_SPECIAL)
             return false;
         val = x86_ldub_code(env, s);
+        if (gen_sse_host_shift(s, b, op_sel, dst_off,
+                               offsetof(CPUX86State, xmm_regs[rm]), val)) {
+            gen_sse_host_shift(
+                s, b, op_sel, dst_off + YMM_HI_LANE_OFF,
+                offsetof(CPUX86State, xmm_regs[rm]) + YMM_HI_LANE_OFF, val);
+            return true;
+        }
         tcg_gen_movi_tl(tcg_ctx, s->T0, val);
         tcg_gen_st32_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
                         t0 + offsetof(ZMMReg, ZMM_L(0)));
@@ -6672,9 +6772,18 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
         fn = sse_op_table1[b][b1];
         if (!fn || fn == SSE_SPECIAL)
             return false;
-        if (mod == 3)
-            gen_op_movo(s, t0, offsetof(CPUX86State, xmm_regs[rm]));
-        else { gen_lea_modrm(env, s, modrm); gen_ldo_env_A0(s, t0); }
+        if (mod == 3) {
+            op2_offset = offsetof(CPUX86State, xmm_regs[rm]);
+        } else {
+            op2_offset = t0;
+            gen_lea_modrm(env, s, modrm);
+            gen_ldo_env_A0(s, t0);
+        }
+        if (gen_sse_host_ymm(s, b, b1, op1_offset, sse_src1_offset(s, reg),
+                             op2_offset, 0, 0, 0)) {
+            return true;
+        }
+        gen_op_movo(s, t0, op2_offset);
         gen_op_movy(s, op1_offset, offsetof(CPUX86State, xmm_regs[VEX_V(s)]));
         tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
         tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, t0);
@@ -6710,8 +6819,9 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
         if (!cfn || cfn == SSE_SPECIAL)
             return false;
         if (mod == 3) {
-            gen_op_movy(s, t0, offsetof(CPUX86State, xmm_regs[rm]));
+            op2_offset = offsetof(CPUX86State, xmm_regs[rm]);
         } else {
+            op2_offset = t0;
             gen_lea_modrm(env, s, modrm);
             if (widen) {
                 gen_ldo_env_A0(s, t0);
@@ -6719,6 +6829,20 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_ldy_env_A0(s, t0);
             }
         }
+        if (widen) {
+            if (gen_sse_host_ymm(s, b, b1, op1_offset, 0, op2_offset, 8, 0,
+                                 0)) {
+                return true;
+            }
+        } else if (gen_sse_host(s, b, b1, t0 + YMM_HI_LANE_OFF, 0,
+                                op2_offset + YMM_HI_LANE_OFF, 0)) {
+            /* two halves of 64 bits, joined by movlhps */
+            gen_sse_host(s, b, b1, t0, 0, op2_offset, 0);
+            gen_sse_host_move(s, 0x16, 0, op1_offset, t0, t0 + YMM_HI_LANE_OFF);
+            gen_clear_ymmh(s, reg);
+            return true;
+        }
+        gen_op_movy(s, t0, op2_offset);
         if (widen) {
             /* dst high lane <- src elements 2,3 (low128 bytes 8..15). */
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
@@ -6775,6 +6899,10 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
         gen_lea_modrm(env, s, modrm);
         gen_ldy_env_A0(s, op2_offset);
     }
+    if (gen_sse_host_ymm(s, b, b1, op1_offset, sse_src1_offset(s, reg),
+                         op2_offset, YMM_HI_LANE_OFF, 0, 0)) {
+        return true;
+    }
     if (sse_vex_3op_table1(b))
         gen_sse_vex_merge_src1_ymm(s, reg, &op2_offset);
     gen_sse_epp_ymm(s, fn, op1_offset, op2_offset);
@@ -6808,21 +6936,9 @@ static bool gen_x86_fma(CPUX86State *env, DisasContext *s, int b, int modrm,
     bool is256 = (s->vex_l != 0) && !scalar;    /* packed YMM: two 128-bit lanes */
     int variant;
 
-    /* low nibble: 8/9 madd, a/b msub, c/d nmadd, e/f nmsub.  The helper turns
-     * this variant code into softfloat muladd negate flags (bit0=negate addend,
-     * bit1=negate product) so the float-status enum stays out of the decoder. */
-    if (!(s->cpuid_ext_features & CPUID_EXT_FMA))
+    if (!(s->cpuid_ext_features & CPUID_EXT_FMA) || lo < 6)
         return false;
-    switch (lo) {
-    case 0x6: variant = 4; break;                    /* maddsub */
-    case 0x7: variant = 5; break;                    /* msubadd */
-    case 0x8: case 0x9: variant = 0; break;     /* madd:  a*b + c */
-    case 0xa: case 0xb: variant = 1; break;     /* msub:  a*b - c */
-    case 0xc: case 0xd: variant = 2; break;     /* nmadd: -(a*b) + c */
-    case 0xe: case 0xf: variant = 3; break;     /* nmsub: -(a*b) - c */
-    default:
-        return false;
-    }
+    variant = x86_fma_variant(b);
 
     int op1 = offsetof(CPUX86State, xmm_regs[reg]);        /* dst, also a src */
     int op2 = offsetof(CPUX86State, xmm_regs[VEX_V(s)]);   /* vvvv */
@@ -6836,12 +6952,8 @@ static bool gen_x86_fma(CPUX86State *env, DisasContext *s, int b, int modrm,
             gen_ldy_env_A0(s, op3);
         } else if (!scalar) {
             gen_ldo_env_A0(s, op3);
-        } else if (is_d) {
-            gen_ldq_env_A0(s, op3 + offsetof(ZMMReg, ZMM_Q(0)));
         } else {
-            tcg_gen_qemu_ld_i32(tcg_ctx, s->tmp2_i32, SEG_A0_LD(s, MO_LEUL), s->mem_index, MO_LEUL);
-            tcg_gen_st_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_env,
-                           op3 + offsetof(ZMMReg, ZMM_L(0)));
+            gen_ld_scalar_env_A0(s, is_d ? MO_64 : MO_32, op3);
         }
     }
 
@@ -6852,6 +6964,16 @@ static bool gen_x86_fma(CPUX86State *env, DisasContext *s, int b, int modrm,
     case 0xb0: sa = op2; sb = op3; sc = op1; break;     /* 231 */
     default:
         return false;
+    }
+
+    if (gen_sse_host_fma(s, b, is_d, op1, op2, op3)) {
+        if (is256) {
+            gen_sse_host_fma(s, b, is_d, op1 + YMM_HI_LANE_OFF,
+                             op2 + YMM_HI_LANE_OFF, op3 + YMM_HI_LANE_OFF);
+        } else {
+            gen_clear_ymmh(s, reg);
+        }
+        return true;
     }
 
     TCGv_i32 fl = tcg_const_i32(tcg_ctx, variant);
@@ -7169,13 +7291,7 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
             if (s->vex_v != 0) {
                 goto illegal_op;
             }
-            for (reg = 0; reg < vzero_registers(s); reg++) {
-                if (s->vex_l) {
-                    gen_clear_ymm(s, reg);
-                } else {
-                    gen_clear_ymmh(s, reg);
-                }
-            }
+            gen_vzero(s, s->vex_l);
             return;
         }
         /* emms */
@@ -7942,12 +8058,13 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
                     gen_lea_modrm(env, s, modrm);
                     gen_ldo_env_A0(s, op2);
                 }
-                tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1);
-                tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2);
-                gen_helper_vtest(tcg_ctx, tcg_ctx->cpu_env, s->ptr0,
-                                 s->ptr1,
-                                 tcg_const_i32(tcg_ctx,
-                                               b == 0x0f ? 64 : 32));
+                if (!gen_sse_host_flags(s, b | X86_SSE_0F38, 1, op1, op2)) {
+                    tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1);
+                    tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2);
+                    gen_helper_vtest(
+                        tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1,
+                        tcg_const_i32(tcg_ctx, b == 0x0f ? 64 : 32));
+                }
                 set_cc_op(s, CC_OP_EFLAGS);
                 break;
             }

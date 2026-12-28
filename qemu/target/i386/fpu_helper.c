@@ -3986,19 +3986,19 @@ static void x86_sse_news_end(CPUX86State *env)
 void x86_sse_news(CPUX86State *env, uint64_t operands, const void *model)
 {
     char *const state = (char *)env;
-    ZMMReg d;
+    char *const dst = state + (operands & 0xffff);
+    ZMMReg *const s = (ZMMReg *)(state + ((operands >> 32) & 0xffff));
+    ZMMReg d[2];
 
     x86_sse_news_begin(env);
-    memcpy(&d, state + ((operands >> 16) & 0xffff), 16);
+    memcpy(&d[0], state + ((operands >> 16) & 0xffff), 16);
     if (operands & X86_SSE_WITH_IMM) {
-        ((X86SSEModelImm *)model)(
-            env, &d, (ZMMReg *)(state + ((operands >> 32) & 0xffff)),
-            operands >> 56);
+        memcpy(&d[1], dst, 16);
+        ((X86SSEModelImm *)model)(env, d, s, operands >> 56);
     } else {
-        ((X86SSEModel *)model)(
-            env, &d, (ZMMReg *)(state + ((operands >> 32) & 0xffff)));
+        ((X86SSEModel *)model)(env, d, s);
     }
-    memcpy(state + (operands & 0xffff), &d, (operands >> 48) & 0x7f);
+    memcpy(dst, &d[0], (operands >> 48) & 0x7f);
     x86_sse_news_end(env);
 }
 

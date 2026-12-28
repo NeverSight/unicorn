@@ -3197,7 +3197,9 @@ void update_fp_status(CPUX86State *env);
 
 /*
  * The helpers of SSE instructions. One reads and writes D, or it writes the
- * flags of a comparison into CC_SRC. */
+ * flags of a comparison into CC_SRC. One with an immediate byte finds behind D
+ * what the destination holds.
+ */
 typedef void X86SSEModel(CPUX86State *env, ZMMReg *d, ZMMReg *s);
 typedef void X86SSEModelImm(CPUX86State *env, ZMMReg *d, ZMMReg *s,
                             uint32_t imm);
