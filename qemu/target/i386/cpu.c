@@ -7,7 +7,8 @@
  * a CPU starts a cache line.
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
  * code segment: EIP of a block; UMIP and PCID are reported by the models that
- * have them.
+ * have them; the width of physical addresses of models with PAE and without
+ * CPUID leaf 80000008H.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -5296,6 +5297,10 @@ static void x86_cpu_realizefn(struct uc_struct *uc, CPUState *dev)
         }
 
         if (env->features[FEAT_1_EDX] & CPUID_PSE36) {
+            cpu->phys_bits = 36;
+        } else if ((env->features[FEAT_1_EDX] & CPUID_PAE) &&
+                   env->cpuid_xlevel < 0x80000008) {
+            /* what software goes by when no CPUID leaf states the width */
             cpu->phys_bits = 36;
         } else {
             cpu->phys_bits = 32;

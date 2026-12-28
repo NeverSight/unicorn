@@ -1351,6 +1351,7 @@ if(UNICORN_HAS_X86)
         test_x86_system
         test_x86_levels
         test_x86_control
+        test_x86_page_tables
     )
 endif()
 if(UNICORN_HAS_ARM)

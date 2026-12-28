@@ -38,7 +38,8 @@
  * and code ends at the limit; operands of 32 bits of MOV to CR and DR,
  * registers that do not exist, and WRMSR ends its block; the instructions that
  * CR4.UMIP keeps from programs; 32-bit results are extended in place;
- * CMPXCHG8B and CMPXCHG16B in generated code.
+ * CMPXCHG8B and CMPXCHG16B in generated code; instructions that read and write
+ * back ask for the right to write first.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -789,20 +790,26 @@ static void gen_seg_check_A0(DisasContext *s, int size, bool write)
     }
 }
 
-static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
+static inline void gen_op_ld_checked(DisasContext *s, int idx, TCGv t0, TCGv a0,
+                                     bool write)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
     if (unlikely(s->a0_seg >= 0)) {
         TCGv scratch = tcg_temp_new(tcg_ctx);
-        TCGv addr = gen_seg_checked(s, a0, 1 << (idx & MO_SIZE), false,
-                                    scratch);
+        TCGv addr =
+            gen_seg_checked(s, a0, 1 << (idx & MO_SIZE), write, scratch);
 
         tcg_gen_qemu_ld_tl(tcg_ctx, t0, addr, s->mem_index, idx | MO_LE);
         tcg_temp_free(tcg_ctx, scratch);
         return;
     }
     tcg_gen_qemu_ld_tl(tcg_ctx, t0, a0, s->mem_index, idx | MO_LE);
+}
+
+static inline void gen_op_ld_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
+{
+    gen_op_ld_checked(s, idx, t0, a0, false);
 }
 
 /* Before a waiting x87 instruction, while the control word unmasks an
@@ -843,6 +850,20 @@ static void gen_check_code_write(DisasContext *s)
     if (s->a0_code) {
         gen_helper_code_segment_write(s->uc->tcg_ctx, s->uc->tcg_ctx->cpu_env);
     }
+}
+
+/* An instruction that reads its operand and writes it back: the segment and
+ * the pages are checked for the store before anything is read, so that the
+ * store has nothing left to check but the page. */
+static inline void gen_op_ld_rmw(DisasContext *s, int idx, TCGv t0, TCGv a0)
+{
+    gen_check_code_write(s);
+    gen_op_ld_checked(s, idx | MO_RMW, t0, a0, true);
+}
+
+static inline void gen_op_st_rmw(DisasContext *s, int idx, TCGv t0, TCGv a0)
+{
+    tcg_gen_qemu_st_tl(s->uc->tcg_ctx, t0, a0, s->mem_index, idx | MO_LE);
 }
 
 static inline void gen_op_st_v(DisasContext *s, int idx, TCGv t0, TCGv a0)
@@ -1033,10 +1054,12 @@ static void gen_x87_exc_resync(DisasContext *s)
     gen_set_label(tcg_ctx, same);
 }
 
+/* the result of an instruction that has read its destination, see
+ * gen_op_ld_rmw */
 static inline void gen_op_st_rm_T0_A0(DisasContext *s, int idx, int d)
 {
     if (d == OR_TMP0) {
-        gen_op_st_v(s, idx, s->T0, s->A0);
+        gen_op_st_rmw(s, idx, s->T0, s->A0);
     } else {
 #ifdef TARGET_X86_64
         if (idx == MO_32) {
@@ -2253,8 +2276,10 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
 
     if (d != OR_TMP0) {
         gen_op_mov_v_reg(s1, ot, s1->T0, d);
-    } else if (!(s1->prefix & PREFIX_LOCK)) {
+    } else if (op == OP_CMPL) {
         gen_op_ld_v(s1, ot, s1->T0, s1->A0);
+    } else if (!(s1->prefix & PREFIX_LOCK)) {
+        gen_op_ld_rmw(s1, ot, s1->T0, s1->A0);
     }
     switch(op) {
     case OP_ADCL:
@@ -2262,7 +2287,9 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
         if (s1->prefix & PREFIX_LOCK) {
             tcg_gen_add_tl(tcg_ctx, s1->T0, s1->tmp4, s1->T1);
             gen_check_code_write(s1);
-            tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, SEG_A0_ST(s1, ot | MO_LE), s1->T0, s1->mem_index, ot | MO_LE);
+            tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0,
+                                        SEG_A0_ST(s1, ot | MO_LE), s1->T0,
+                                        s1->mem_index, ot | MO_LE | MO_RMW);
         } else {
             tcg_gen_add_tl(tcg_ctx, s1->T0, s1->T0, s1->T1);
             tcg_gen_add_tl(tcg_ctx, s1->T0, s1->T0, s1->tmp4);
@@ -2277,7 +2304,9 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
             tcg_gen_add_tl(tcg_ctx, s1->T0, s1->T1, s1->tmp4);
             tcg_gen_neg_tl(tcg_ctx, s1->T0, s1->T0);
             gen_check_code_write(s1);
-            tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, SEG_A0_ST(s1, ot | MO_LE), s1->T0, s1->mem_index, ot | MO_LE);
+            tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0,
+                                        SEG_A0_ST(s1, ot | MO_LE), s1->T0,
+                                        s1->mem_index, ot | MO_LE | MO_RMW);
         } else {
             tcg_gen_sub_tl(tcg_ctx, s1->T0, s1->T0, s1->T1);
             tcg_gen_sub_tl(tcg_ctx, s1->T0, s1->T0, s1->tmp4);
@@ -2289,7 +2318,9 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
     case OP_ADDL:
         if (s1->prefix & PREFIX_LOCK) {
             gen_check_code_write(s1);
-            tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, SEG_A0_ST(s1, ot | MO_LE), s1->T1, s1->mem_index, ot | MO_LE);
+            tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0,
+                                        SEG_A0_ST(s1, ot | MO_LE), s1->T1,
+                                        s1->mem_index, ot | MO_LE | MO_RMW);
         } else {
             tcg_gen_add_tl(tcg_ctx, s1->T0, s1->T0, s1->T1);
             gen_op_st_rm_T0_A0(s1, ot, d);
@@ -2301,7 +2332,9 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
         if (s1->prefix & PREFIX_LOCK) {
             tcg_gen_neg_tl(tcg_ctx, s1->T0, s1->T1);
             gen_check_code_write(s1);
-            tcg_gen_atomic_fetch_add_tl(tcg_ctx, s1->cc_srcT, SEG_A0_ST(s1, ot | MO_LE), s1->T0, s1->mem_index, ot | MO_LE);
+            tcg_gen_atomic_fetch_add_tl(tcg_ctx, s1->cc_srcT,
+                                        SEG_A0_ST(s1, ot | MO_LE), s1->T0,
+                                        s1->mem_index, ot | MO_LE | MO_RMW);
             tcg_gen_sub_tl(tcg_ctx, s1->T0, s1->cc_srcT, s1->T1);
         } else {
             tcg_gen_mov_tl(tcg_ctx, s1->cc_srcT, s1->T0);
@@ -2329,7 +2362,9 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
     case OP_ANDL:
         if (s1->prefix & PREFIX_LOCK) {
             gen_check_code_write(s1);
-            tcg_gen_atomic_and_fetch_tl(tcg_ctx, s1->T0, SEG_A0_ST(s1, ot | MO_LE), s1->T1, s1->mem_index, ot | MO_LE);
+            tcg_gen_atomic_and_fetch_tl(tcg_ctx, s1->T0,
+                                        SEG_A0_ST(s1, ot | MO_LE), s1->T1,
+                                        s1->mem_index, ot | MO_LE | MO_RMW);
         } else {
             tcg_gen_and_tl(tcg_ctx, s1->T0, s1->T0, s1->T1);
             gen_op_st_rm_T0_A0(s1, ot, d);
@@ -2340,7 +2375,9 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
     case OP_ORL:
         if (s1->prefix & PREFIX_LOCK) {
             gen_check_code_write(s1);
-            tcg_gen_atomic_or_fetch_tl(tcg_ctx, s1->T0, SEG_A0_ST(s1, ot | MO_LE), s1->T1, s1->mem_index, ot | MO_LE);
+            tcg_gen_atomic_or_fetch_tl(tcg_ctx, s1->T0,
+                                       SEG_A0_ST(s1, ot | MO_LE), s1->T1,
+                                       s1->mem_index, ot | MO_LE | MO_RMW);
         } else {
             tcg_gen_or_tl(tcg_ctx, s1->T0, s1->T0, s1->T1);
             gen_op_st_rm_T0_A0(s1, ot, d);
@@ -2351,7 +2388,9 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
     case OP_XORL:
         if (s1->prefix & PREFIX_LOCK) {
             gen_check_code_write(s1);
-            tcg_gen_atomic_xor_fetch_tl(tcg_ctx, s1->T0, SEG_A0_ST(s1, ot | MO_LE), s1->T1, s1->mem_index, ot | MO_LE);
+            tcg_gen_atomic_xor_fetch_tl(tcg_ctx, s1->T0,
+                                        SEG_A0_ST(s1, ot | MO_LE), s1->T1,
+                                        s1->mem_index, ot | MO_LE | MO_RMW);
         } else {
             tcg_gen_xor_tl(tcg_ctx, s1->T0, s1->T0, s1->T1);
             gen_op_st_rm_T0_A0(s1, ot, d);
@@ -2410,12 +2449,13 @@ static void gen_inc(DisasContext *s1, MemOp ot, int d, int c)
         }
         tcg_gen_movi_tl(tcg_ctx, s1->T0, c > 0 ? 1 : -1);
         gen_check_code_write(s1);
-        tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, SEG_A0_ST(s1, ot | MO_LE), s1->T0, s1->mem_index, ot | MO_LE);
+        tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, SEG_A0_ST(s1, ot | MO_LE),
+                                    s1->T0, s1->mem_index, ot | MO_LE | MO_RMW);
     } else {
         if (d != OR_TMP0) {
             gen_op_mov_v_reg(s1, ot, s1->T0, d);
         } else {
-            gen_op_ld_v(s1, ot, s1->T0, s1->A0);
+            gen_op_ld_rmw(s1, ot, s1->T0, s1->A0);
         }
         tcg_gen_addi_tl(tcg_ctx, s1->T0, s1->T0, (c > 0 ? 1 : -1));
         gen_op_st_rm_T0_A0(s1, ot, d);
@@ -2482,7 +2522,7 @@ static void gen_shift_rm_T1(DisasContext *s, MemOp ot, int op1,
 
     /* load */
     if (op1 == OR_TMP0) {
-        gen_op_ld_v(s, ot, s->T0, s->A0);
+        gen_op_ld_rmw(s, ot, s->T0, s->A0);
     } else {
         gen_op_mov_v_reg(s, ot, s->T0, op1);
     }
@@ -2519,7 +2559,7 @@ static void gen_shift_rm_im(DisasContext *s, MemOp ot, int op1, int op2,
 
     /* load */
     if (op1 == OR_TMP0)
-        gen_op_ld_v(s, ot, s->T0, s->A0);
+        gen_op_ld_rmw(s, ot, s->T0, s->A0);
     else
         gen_op_mov_v_reg(s, ot, s->T0, op1);
 
@@ -2560,7 +2600,7 @@ static void gen_rot_rm_T1(DisasContext *s, MemOp ot, int op1, int is_right)
 
     /* load */
     if (op1 == OR_TMP0) {
-        gen_op_ld_v(s, ot, s->T0, s->A0);
+        gen_op_ld_rmw(s, ot, s->T0, s->A0);
     } else {
         gen_op_mov_v_reg(s, ot, s->T0, op1);
     }
@@ -2647,7 +2687,7 @@ static void gen_rot_rm_im(DisasContext *s, MemOp ot, int op1, int op2,
 
     /* load */
     if (op1 == OR_TMP0) {
-        gen_op_ld_v(s, ot, s->T0, s->A0);
+        gen_op_ld_rmw(s, ot, s->T0, s->A0);
     } else {
         gen_op_mov_v_reg(s, ot, s->T0, op1);
     }
@@ -2726,7 +2766,7 @@ static void gen_rotc_rm_T1(DisasContext *s, MemOp ot, int op1,
      * lazy operands visible until a faulting memory write has committed. */
     bool save_src = op1 == OR_TMP0 && (cc_op_live[s->cc_op] & USES_CC_SRC);
     if (op1 == OR_TMP0) {
-        gen_op_ld_v(s, ot, s->T0, s->A0);
+        gen_op_ld_rmw(s, ot, s->T0, s->A0);
         if (save_src) {
             tcg_gen_mov_tl(tcg_ctx, s->tmp4, tcg_ctx->cpu_cc_src);
         }
@@ -2795,7 +2835,7 @@ static void gen_shiftd_rm_T1(DisasContext *s, MemOp ot, int op1,
 
     /* load */
     if (op1 == OR_TMP0) {
-        gen_op_ld_v(s, ot, s->T0, s->A0);
+        gen_op_ld_rmw(s, ot, s->T0, s->A0);
     } else {
         gen_op_mov_v_reg(s, ot, s->T0, op1);
     }
@@ -15760,6 +15800,16 @@ static void gen_rex2_load_memory(DisasContext *s, TCGv_i64 value, int width)
     tcg_gen_qemu_ld_i64(tcg_ctx, value, SEG_A0_LD(s, rex2_width_memop(width) | MO_LE), s->mem_index, rex2_width_memop(width) | MO_LE);
 }
 
+/* the same for an operand that the instruction writes back */
+static void gen_rex2_load_rmw(DisasContext *s, TCGv_i64 value, int width)
+{
+    const MemOp memop = rex2_width_memop(width) | MO_LE | MO_RMW;
+
+    gen_check_code_write(s);
+    tcg_gen_qemu_ld_i64(s->uc->tcg_ctx, value, SEG_A0_ST(s, memop),
+                        s->mem_index, memop);
+}
+
 static void gen_rex2_store_memory(DisasContext *s, TCGv_i64 value, int width)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -15842,7 +15892,7 @@ static APXEVEXDecodeResult gen_apx_evex_atomic(
     if (rao) {
         const int source = apx_evex_reg_field(p0, modrm);
         const int operation = p1 & 3;
-        const MemOp memop = rex2_width_memop(width) | MO_LE | MO_ALIGN;
+        const MemOp memop = rex2_width_memop(width) | MO_LE | MO_ALIGN | MO_RMW;
         TCGv_i64 value = tcg_temp_new_i64(tcg_ctx);
         TCGv_i64 old_value = tcg_temp_new_i64(tcg_ctx);
 
@@ -18661,7 +18711,11 @@ static void gen_rex2_binary_memory(DisasContext *s, REX2BinaryOp op, int reg,
     MemOp ot = rex2_width_memop(width);
 
     if (memory_is_destination) {
-        gen_rex2_load_memory(s, lhs, width);
+        if (op == REX2_BIN_CMP || op == REX2_BIN_TEST) {
+            gen_rex2_load_memory(s, lhs, width);
+        } else {
+            gen_rex2_load_rmw(s, lhs, width);
+        }
         gen_rex2_load_gpr(s, rhs, reg, width);
     } else {
         gen_rex2_load_gpr(s, lhs, reg, width);
@@ -19045,8 +19099,8 @@ static void gen_cmpxchg_pair(DisasContext *s, bool wide)
 
         tcg_gen_addi_tl(tcg_ctx, second, s->A0, 8);
         tcg_gen_qemu_ld_tl(tcg_ctx, lo, s->A0, s->mem_index,
-                           MO_LEQ | MO_ALIGN_16);
-        tcg_gen_qemu_ld_tl(tcg_ctx, hi, second, s->mem_index, MO_LEQ);
+                           MO_LEQ | MO_ALIGN_16 | MO_RMW);
+        tcg_gen_qemu_ld_tl(tcg_ctx, hi, second, s->mem_index, MO_LEQ | MO_RMW);
         tcg_gen_xor_tl(tcg_ctx, differ, lo, regs[R_EAX]);
         tcg_gen_xor_tl(tcg_ctx, val, hi, regs[R_EDX]);
         tcg_gen_or_tl(tcg_ctx, differ, differ, val);
@@ -19058,7 +19112,7 @@ static void gen_cmpxchg_pair(DisasContext *s, bool wide)
         tcg_gen_qemu_st_tl(tcg_ctx, val, second, s->mem_index, MO_LEQ);
         tcg_temp_free(tcg_ctx, second);
     } else {
-        tcg_gen_qemu_ld_tl(tcg_ctx, lo, s->A0, s->mem_index, MO_LEQ);
+        tcg_gen_qemu_ld_tl(tcg_ctx, lo, s->A0, s->mem_index, MO_LEQ | MO_RMW);
         tcg_gen_deposit_tl(tcg_ctx, val, regs[R_EAX], regs[R_EDX], 32, 32);
         tcg_gen_xor_tl(tcg_ctx, differ, lo, val);
         tcg_gen_deposit_tl(tcg_ctx, val, regs[R_EBX], regs[R_ECX], 32, 32);
@@ -19965,8 +20019,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
             gen_lea_modrm(env, s, modrm);
             /* For those below that handle locked memory, don't load here.  */
-            if (!(s->prefix & PREFIX_LOCK)
-                || op != 2) {
+            if (op == 3 || (op == 2 && !(s->prefix & PREFIX_LOCK))) {
+                gen_op_ld_rmw(s, ot, s->T0, s->A0);
+            } else if (op != 2) {
                 gen_op_ld_v(s, ot, s->T0, s->A0);
             }
         } else {
@@ -19988,11 +20043,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 }
                 tcg_gen_movi_tl(tcg_ctx, s->T0, ~0);
                 gen_check_code_write(s);
-                tcg_gen_atomic_xor_fetch_tl(tcg_ctx, s->T0, SEG_A0_ST(s, ot | MO_LE), s->T0, s->mem_index, ot | MO_LE);
+                tcg_gen_atomic_xor_fetch_tl(tcg_ctx, s->T0,
+                                            SEG_A0_ST(s, ot | MO_LE), s->T0,
+                                            s->mem_index, ot | MO_LE | MO_RMW);
             } else {
                 tcg_gen_not_tl(tcg_ctx, s->T0, s->T0);
                 if (mod != 3) {
-                    gen_op_st_v(s, ot, s->T0, s->A0);
+                    gen_op_st_rmw(s, ot, s->T0, s->A0);
                 } else {
                     gen_op_mov_reg_v(s, ot, rm, s->T0);
                 }
@@ -20021,8 +20078,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 tcg_gen_mov_tl(tcg_ctx, t2, t0);
                 tcg_gen_neg_tl(tcg_ctx, t1, t0);
                 gen_check_code_write(s);
-                tcg_gen_atomic_cmpxchg_tl(tcg_ctx, t0, a0, t0, t1,
-                                          s->mem_index, ot | MO_LE);
+                tcg_gen_atomic_cmpxchg_tl(tcg_ctx, t0, a0, t0, t1, s->mem_index,
+                                          ot | MO_LE | MO_RMW);
                 tcg_temp_free(tcg_ctx, t1);
                 tcg_gen_brcond_tl(tcg_ctx, TCG_COND_NE, t0, t2, label1);
 
@@ -20035,7 +20092,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             } else {
                 tcg_gen_neg_tl(tcg_ctx, s->T0, s->T0);
                 if (mod != 3) {
-                    gen_op_st_v(s, ot, s->T0, s->A0);
+                    gen_op_st_rmw(s, ot, s->T0, s->A0);
                 } else {
                     gen_op_mov_reg_v(s, ot, rm, s->T0);
                 }
@@ -20468,12 +20525,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_lea_modrm(env, s, modrm);
             if (s->prefix & PREFIX_LOCK) {
                 gen_check_code_write(s);
-                tcg_gen_atomic_fetch_add_tl(tcg_ctx, s->T1, SEG_A0_ST(s, ot | MO_LE), s->T0, s->mem_index, ot | MO_LE);
+                tcg_gen_atomic_fetch_add_tl(tcg_ctx, s->T1,
+                                            SEG_A0_ST(s, ot | MO_LE), s->T0,
+                                            s->mem_index, ot | MO_LE | MO_RMW);
                 tcg_gen_add_tl(tcg_ctx, s->T0, s->T0, s->T1);
             } else {
-                gen_op_ld_v(s, ot, s->T1, s->A0);
+                gen_op_ld_rmw(s, ot, s->T1, s->A0);
                 tcg_gen_add_tl(tcg_ctx, s->T0, s->T0, s->T1);
-                gen_op_st_v(s, ot, s->T0, s->A0);
+                gen_op_st_rmw(s, ot, s->T0, s->A0);
             }
             gen_op_mov_reg_v(s, ot, reg, s->T1);
         }
@@ -20502,7 +20561,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 }
                 gen_lea_modrm(env, s, modrm);
                 gen_check_code_write(s);
-                tcg_gen_atomic_cmpxchg_tl(tcg_ctx, oldv, SEG_A0_ST(s, ot | MO_LE), cmpv, newv, s->mem_index, ot | MO_LE);
+                tcg_gen_atomic_cmpxchg_tl(tcg_ctx, oldv,
+                                          SEG_A0_ST(s, ot | MO_LE), cmpv, newv,
+                                          s->mem_index, ot | MO_LE | MO_RMW);
             } else {
                 if (mod == 3) {
                     rm = (modrm & 7) | REX_B(s);
@@ -20513,14 +20574,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                                        cmpv, newv, dest);
                 } else {
                     gen_lea_modrm(env, s, modrm);
-                    gen_op_ld_v(s, ot, oldv, s->A0);
+                    gen_op_ld_rmw(s, ot, oldv, s->A0);
                     /* Perform an unconditional store cycle like physical cpu;
                        must be before changing accumulator to ensure
                        idempotency if the store faults and the instruction
                        is restarted */
                     tcg_gen_movcond_tl(tcg_ctx, TCG_COND_EQ, newv, oldv,
                                        cmpv, newv, oldv);
-                    gen_op_st_v(s, ot, newv, s->A0);
+                    gen_op_st_rmw(s, ot, newv, s->A0);
                 }
             }
             dest = gen_op_deposit_reg_v(s, ot, R_EAX, newv, oldv);
@@ -20995,7 +21056,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_op_mov_v_reg(s, ot, s->T0, reg);
             /* for xchg, lock is implicit */
             gen_check_code_write(s);
-            tcg_gen_atomic_xchg_tl(tcg_ctx, s->T1, SEG_A0_ST(s, ot | MO_LE), s->T0, s->mem_index, ot | MO_LE);
+            tcg_gen_atomic_xchg_tl(tcg_ctx, s->T1, SEG_A0_ST(s, ot | MO_LE),
+                                   s->T0, s->mem_index, ot | MO_LE | MO_RMW);
             gen_op_mov_reg_v(s, ot, reg, s->T1);
         }
         break;
@@ -22377,7 +22439,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             s->rip_offset = 1;
             gen_lea_modrm(env, s, modrm);
             if (!(s->prefix & PREFIX_LOCK)) {
-                gen_op_ld_v(s, ot, s->T0, s->A0);
+                if (op <= 4) {
+                    gen_op_ld_v(s, ot, s->T0, s->A0);
+                } else {
+                    gen_op_ld_rmw(s, ot, s->T0, s->A0);
+                }
             }
         } else {
             gen_op_mov_v_reg(s, ot, s->T0, rm);
@@ -22416,7 +22482,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tcg_gen_add_tl(tcg_ctx, s->A0, gen_lea_modrm_1(s, a), s->tmp0);
             gen_lea_v_seg(s, s->aflag, s->A0, a.def_seg, s->override);
             if (!(s->prefix & PREFIX_LOCK)) {
-                gen_op_ld_v(s, ot, s->T0, s->A0);
+                if (op == 0) {
+                    gen_op_ld_v(s, ot, s->T0, s->A0);
+                } else {
+                    gen_op_ld_rmw(s, ot, s->T0, s->A0);
+                }
             }
         } else {
             gen_op_mov_v_reg(s, ot, s->T0, rm);
@@ -22434,17 +22504,23 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 break;
             case 1: /* bts */
                 gen_check_code_write(s);
-                tcg_gen_atomic_fetch_or_tl(tcg_ctx, s->T0, SEG_A0_ST(s, ot | MO_LE), s->tmp0, s->mem_index, ot | MO_LE);
+                tcg_gen_atomic_fetch_or_tl(tcg_ctx, s->T0,
+                                           SEG_A0_ST(s, ot | MO_LE), s->tmp0,
+                                           s->mem_index, ot | MO_LE | MO_RMW);
                 break;
             case 2: /* btr */
                 tcg_gen_not_tl(tcg_ctx, s->tmp0, s->tmp0);
                 gen_check_code_write(s);
-                tcg_gen_atomic_fetch_and_tl(tcg_ctx, s->T0, SEG_A0_ST(s, ot | MO_LE), s->tmp0, s->mem_index, ot | MO_LE);
+                tcg_gen_atomic_fetch_and_tl(tcg_ctx, s->T0,
+                                            SEG_A0_ST(s, ot | MO_LE), s->tmp0,
+                                            s->mem_index, ot | MO_LE | MO_RMW);
                 break;
             default:
             case 3: /* btc */
                 gen_check_code_write(s);
-                tcg_gen_atomic_fetch_xor_tl(tcg_ctx, s->T0, SEG_A0_ST(s, ot | MO_LE), s->tmp0, s->mem_index, ot | MO_LE);
+                tcg_gen_atomic_fetch_xor_tl(tcg_ctx, s->T0,
+                                            SEG_A0_ST(s, ot | MO_LE), s->tmp0,
+                                            s->mem_index, ot | MO_LE | MO_RMW);
                 break;
             }
             tcg_gen_shr_tl(tcg_ctx, s->tmp4, s->T0, s->T1);
@@ -22467,7 +22543,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
             if (op != 0) {
                 if (mod != 3) {
-                    gen_op_st_v(s, ot, s->T0, s->A0);
+                    gen_op_st_rmw(s, ot, s->T0, s->A0);
                 } else {
                     gen_op_mov_reg_v(s, ot, rm, s->T0);
                 }

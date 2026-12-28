@@ -7,7 +7,7 @@
  * before it reads the port.
  * Modified by NeverD contributors, 2026-12-28: INVPCID refuses a type before
  * it reads the descriptor; no helpers for CMPXCHG8B and CMPXCHG16B but those
- * of parallel contexts.
+ * of parallel contexts; CMPccXADD asks for the right to write first.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -5136,8 +5136,8 @@ void helper_apx_cmpccxadd(CPUX86State *env, target_ulong address,
     if (!parallel) {
         uint64_t candidate;
 
-        old_value = qword ? cpu_ldq_data_ra(env, address, ra)
-                          : cpu_ldl_data_ra(env, address, ra);
+        old_value = cpu_ld_flagged_mmuidx_ra(
+            env, address, qword ? MO_TEQ : MO_TEUL, MO_RMW, mem_idx, ra);
         if (env->uc->invalid_error != UC_ERR_OK) {
             cpu_loop_exit(env_cpu(env));
         }

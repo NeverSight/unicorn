@@ -3,6 +3,7 @@
  *
  * Modified by NeverD contributors, 2026-12-27: the loads of
  * instructions that store where they load.
+ * Modified by NeverD contributors, 2026-12-28: what MO_RMW means for x86.
  *
  * Authors:
  *  Richard Henderson <rth@twiddle.net>
@@ -107,7 +108,9 @@ typedef enum MemOp {
     /*
      * MO_RMW marks the load of an instruction that goes on to store at the
      * same address. The fast path ignores it; the slow path hands it to the
-     * target, where RISC-V raises the exceptions of a store for it.
+     * target, where RISC-V raises the exceptions of a store for it. On x86
+     * the slow path looks the pages up for the store before anything is
+     * read.
      */
     MO_RMW = 1 << 10,
 

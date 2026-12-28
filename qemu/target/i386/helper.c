@@ -5,7 +5,7 @@
  *  Modified by NeverD contributors, 2026-12-19: retain lazy arithmetic flags.
  *  Modified by NeverD contributors, 2026-12-28: the base and the limit of the
  *  code segment: they count again behind long mode; a change of CR4.PKE
- *  flushes the TLB.
+ *  flushes the TLB; CR3 outside of long mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -273,8 +273,9 @@ hwaddr x86_cpu_get_phys_page_attrs_debug(CPUState *cs, vaddr addr,
             }
 
             if (la57) {
-                pml5e_addr = ((env->cr[3] & ~0xfff) +
-                        (((addr >> 48) & 0x1ff) << 3)) & a20_mask;
+                pml5e_addr = ((env->cr[3] & PG_ADDRESS_MASK) +
+                              (((addr >> 48) & 0x1ff) << 3)) &
+                             a20_mask;
                 pml5e = x86_ldq_phys(cs, pml5e_addr);
                 if (!(pml5e & PG_PRESENT_MASK)) {
                     return -1;
@@ -304,7 +305,8 @@ hwaddr x86_cpu_get_phys_page_attrs_debug(CPUState *cs, vaddr addr,
         } else
 #endif
         {
-            pdpe_addr = ((env->cr[3] & ~0x1f) + ((addr >> 27) & 0x18)) &
+            pdpe_addr =
+                (((uint32_t)env->cr[3] & ~0x1fU) + ((addr >> 27) & 0x18)) &
                 a20_mask;
             pdpe = x86_ldq_phys(cs, pdpe_addr);
             if (!(pdpe & PG_PRESENT_MASK))
@@ -335,7 +337,8 @@ hwaddr x86_cpu_get_phys_page_attrs_debug(CPUState *cs, vaddr addr,
         uint32_t pde;
 
         /* page directory entry */
-        pde_addr = ((env->cr[3] & ~0xfff) + ((addr >> 20) & 0xffc)) & a20_mask;
+        pde_addr = (((uint32_t)env->cr[3] & ~0xfffU) + ((addr >> 20) & 0xffc)) &
+                   a20_mask;
         pde = x86_ldl_phys(cs, pde_addr);
         if (!(pde & PG_PRESENT_MASK))
             return -1;

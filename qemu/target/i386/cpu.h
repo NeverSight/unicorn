@@ -18,7 +18,8 @@
  * executes; MPX in use is no part of the block's key.
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
  * code segment: cs_key and what is worked out from it; x86_seg_bounds_of;
- * names of flags of CR0 and CR4, and which addresses a register takes.
+ * names of flags of CR0 and CR4, and which addresses a register takes; the
+ * masks of physical addresses that nobody uses are gone.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -391,7 +392,6 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define PG_GLOBAL_MASK   (1 << PG_GLOBAL_BIT)
 #define PG_PSE_PAT_MASK  (1 << PG_PSE_PAT_BIT)
 #define PG_ADDRESS_MASK  0x000ffffffffff000LL
-#define PG_HI_RSVD_MASK  (PG_ADDRESS_MASK & ~PHYS_ADDR_MASK)
 #define PG_HI_USER_MASK  0x7ff0000000000000LL
 #define PG_PKRU_MASK     (15ULL << PG_PKRU_BIT)
 #define PG_NX_MASK       (1ULL << PG_NX_BIT)
@@ -3087,8 +3087,6 @@ uint64_t cpu_get_tsc(CPUX86State *env);
 # else
 # define TCG_PHYS_ADDR_BITS 36
 # endif
-
-#define PHYS_ADDR_MASK MAKE_64BIT_MASK(0, TCG_PHYS_ADDR_BITS)
 
 #define X86_CPU_TYPE_SUFFIX "-" TYPE_X86_CPU
 #define X86_CPU_TYPE_NAME(name) (name X86_CPU_TYPE_SUFFIX)
