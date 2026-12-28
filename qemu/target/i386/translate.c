@@ -41,7 +41,10 @@
  * CMPXCHG8B and CMPXCHG16B in generated code; instructions that read and write
  * back ask for the right to write first; the helpers of MOV to and from debug
  * registers check the privilege level; RF lasts for one instruction, and for
- * all of a repeated one; PAUSE is a NOP.
+ * all of a repeated one; PAUSE is a NOP; refuse the prefixes that CLAC, STAC,
+ * RDPKRU, WRPKRU, the fences and CLWB do not take; VEX and EVEX in 16-bit
+ * protected mode; the width of descriptor table bases, FS and GS bases and far
+ * pointers; SYSENTER and SYSEXIT in the compatibility mode of AMD models.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -97,6 +100,9 @@ enum {
 #define PREFIX_LOCK   0x04
 #define PREFIX_DATA   0x08
 #define PREFIX_ADR    0x10
+/* what an instruction without a mandatory prefix refuses when its page in the
+ * manual says so ("NP") */
+#define PREFIX_ANY (PREFIX_LOCK | PREFIX_DATA | PREFIX_REPZ | PREFIX_REPNZ)
 #define PREFIX_VEX    0x20
 
 #ifdef TARGET_X86_64
@@ -19088,6 +19094,27 @@ static MemOp near_branch_dflag(DisasContext *s, CPUX86State *env, MemOp dflag)
     return dflag;
 }
 
+/* The size of the offset in a far pointer in memory. AMD has none of 64 bits:
+ * with REX.W its processors load 32. */
+static MemOp far_offset_size(CPUX86State *env, MemOp dflag)
+{
+    return dflag == MO_64 && !IS_INTEL_CPU(env) ? MO_32 : dflag;
+}
+
+/* The base that LGDT and LIDT have read into T0: 24 bits of it with a 16-bit
+ * operand. 64-bit code knows no other size than its own, and the base has to
+ * be a canonical address. */
+static void gen_table_base(DisasContext *s, MemOp dflag)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (CODE64(s)) {
+        gen_helper_check_table_base(tcg_ctx, tcg_ctx->cpu_env, s->T0);
+    } else if (dflag == MO_16) {
+        tcg_gen_andi_tl(tcg_ctx, s->T0, s->T0, 0xffffff);
+    }
+}
+
 /* A code callback sees the current EIP and lazy flags before the
  * instruction starts. Unlike a fault inside a memory operation, a stop
  * here needs no recovery from a host PC. Return to dispatch with the
@@ -19686,7 +19713,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     case 0xc4: /* 3-byte VEX */
         /* VEX prefixes cannot be used except in 32-bit mode.
            Otherwise the instruction is LES or LDS.  */
-        if (s->code32 && !s->vm86) {
+        if (s->pe && !s->vm86) {
             static const int pp_prefix[4] = {
                 0, PREFIX_DATA, PREFIX_REPZ, PREFIX_REPNZ
             };
@@ -20290,7 +20317,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 /* operand size for jumps is 64 bit */
                 ot = MO_64;
             } else if (op == 3 || op == 5) {
-                ot = dflag != MO_16 ? MO_32 + (rex_w == 1) : MO_16;
+                ot = far_offset_size(env, dflag);
             } else if (op == 6) {
                 /* default push size is 64 bit */
                 ot = mo_pushpop(s, dflag);
@@ -21106,7 +21133,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
     case 0x1b5: /* lgs Gv */
         op = R_GS;
     do_lxx:
-        ot = dflag != MO_16 ? MO_32 : MO_16;
+        ot = far_offset_size(env, dflag);
         modrm = x86_ldub_code(env, s);
         reg = ((modrm >> 3) & 7) | rex_r;
         mod = (modrm >> 6) & 3;
@@ -22800,7 +22827,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             }
             break;
         }
-        if (s->code32 && !s->vm86) {
+        if (s->pe && !s->vm86) {
             /* Like VEX, EVEX is distinguished from BOUND in 32-bit mode by
              * the following byte's ModRM.mod-shaped top bits. */
             val = x86_ldub_code(env, s);
@@ -22999,8 +23026,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         gen_helper_rdpmc(tcg_ctx, tcg_ctx->cpu_env);
         break;
     case 0x134: /* sysenter */
-        /* For Intel SYSENTER is valid on 64-bit */
-        if (CODE64(s) && env->cpuid_vendor1 != CPUID_VENDOR_INTEL_1)
+        /* Only Intel's have it in long mode, 64-bit code or not */
+        if (s->lma && env->cpuid_vendor1 != CPUID_VENDOR_INTEL_1)
             goto illegal_op;
         if (!s->pe) {
             gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
@@ -23014,8 +23041,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         }
         break;
     case 0x135: /* sysexit */
-        /* For Intel SYSEXIT is valid on 64-bit */
-        if (CODE64(s) && env->cpuid_vendor1 != CPUID_VENDOR_INTEL_1)
+        /* Only Intel's have it in long mode, 64-bit code or not */
+        if (s->lma && env->cpuid_vendor1 != CPUID_VENDOR_INTEL_1)
             goto illegal_op;
         if (!s->pe) {
             gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
@@ -23149,11 +23176,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_lea_second(s, second, second_seg);
             tcg_temp_free(tcg_ctx, second);
             tcg_gen_ld_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, gdt.base));
-            /* Intel processors store the whole 32-bit base whatever the
-             * operand size; only LGDT and LIDT take 24 bits of it. */
-            if (dflag == MO_16 && !IS_INTEL_CPU(env)) {
-                tcg_gen_andi_tl(tcg_ctx, s->T0, s->T0, 0xffffff);
-            }
+            /* The whole base is stored whatever the operand size; only LGDT
+             * and LIDT take 24 bits of it. */
             gen_op_st_v(s, CODE64(s) + MO_32, s->T0, s->A0);
             break;
 
@@ -23180,8 +23204,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             break;
 
         case 0xca: /* clac */
-            if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_SMAP)
-                || s->cpl != 0) {
+            if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_SMAP) ||
+                s->cpl != 0 || (prefixes & PREFIX_ANY)) {
                 goto illegal_op;
             }
             gen_helper_clac(tcg_ctx, tcg_ctx->cpu_env);
@@ -23190,8 +23214,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             break;
 
         case 0xcb: /* stac */
-            if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_SMAP)
-                || s->cpl != 0) {
+            if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_SMAP) ||
+                s->cpl != 0 || (prefixes & PREFIX_ANY)) {
                 goto illegal_op;
             }
             gen_helper_stac(tcg_ctx, tcg_ctx->cpu_env);
@@ -23209,9 +23233,6 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_lea_second(s, second, second_seg);
             tcg_temp_free(tcg_ctx, second);
             tcg_gen_ld_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, idt.base));
-            if (dflag == MO_16 && !IS_INTEL_CPU(env)) {
-                tcg_gen_andi_tl(tcg_ctx, s->T0, s->T0, 0xffffff);
-            }
             gen_op_st_v(s, CODE64(s) + MO_32, s->T0, s->A0);
             break;
 
@@ -23358,9 +23379,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_lea_second(s, second, second_seg);
             tcg_temp_free(tcg_ctx, second);
             gen_op_ld_v(s, CODE64(s) + MO_32, s->T0, s->A0);
-            if (dflag == MO_16) {
-                tcg_gen_andi_tl(tcg_ctx, s->T0, s->T0, 0xffffff);
-            }
+            gen_table_base(s, dflag);
             tcg_gen_st_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, gdt.base));
             tcg_gen_st32_tl(tcg_ctx, s->T1, tcg_ctx->cpu_env, offsetof(CPUX86State, gdt.limit));
             break;
@@ -23377,9 +23396,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_lea_second(s, second, second_seg);
             tcg_temp_free(tcg_ctx, second);
             gen_op_ld_v(s, CODE64(s) + MO_32, s->T0, s->A0);
-            if (dflag == MO_16) {
-                tcg_gen_andi_tl(tcg_ctx, s->T0, s->T0, 0xffffff);
-            }
+            gen_table_base(s, dflag);
             tcg_gen_st_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, idt.base));
             tcg_gen_st32_tl(tcg_ctx, s->T1, tcg_ctx->cpu_env, offsetof(CPUX86State, idt.limit));
             break;
@@ -23395,7 +23412,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             gen_ldst_modrm(env, s, modrm, ot, OR_TMP0, 1);
             break;
         case 0xee: /* rdpkru */
-            if (prefixes & PREFIX_LOCK) {
+            if (prefixes & PREFIX_ANY) {
                 goto illegal_op;
             }
             tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_regs[R_ECX]);
@@ -23403,7 +23420,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tcg_gen_extr_i64_tl(tcg_ctx, tcg_ctx->cpu_regs[R_EAX], tcg_ctx->cpu_regs[R_EDX], s->tmp1_i64);
             break;
         case 0xef: /* wrpkru */
-            if (prefixes & PREFIX_LOCK) {
+            if (prefixes & PREFIX_ANY) {
                 goto illegal_op;
             }
             tcg_gen_concat_tl_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_regs[R_EAX],
@@ -24054,8 +24071,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 goto illegal_op;
             }
             if (prefixes & PREFIX_DATA) {
-                /* clwb */
-                if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_CLWB)) {
+                /* clwb; F2 and F3 take priority over 66 */
+                if ((prefixes & (PREFIX_REPZ | PREFIX_REPNZ)) ||
+                    !(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_CLWB)) {
                     goto illegal_op;
                 }
                 gen_lea_modrm(env, s, modrm);
@@ -24153,7 +24171,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     dst = treg, src = base;
                 }
 
-                if (s->dflag == MO_32) {
+                if (s->dflag != MO_64) {
                     tcg_gen_ext32u_tl(tcg_ctx, dst, src);
                 } else {
                     if (modrm & 0x10) {
@@ -24169,8 +24187,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         case 0xf8: /* sfence / pcommit */
             if (prefixes & PREFIX_DATA) {
                 /* pcommit */
-                if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_PCOMMIT)
-                    || (prefixes & PREFIX_LOCK)) {
+                if (!(s->cpuid_7_0_ebx_features & CPUID_7_0_EBX_PCOMMIT) ||
+                    (prefixes & PREFIX_ANY & ~PREFIX_DATA)) {
                     goto illegal_op;
                 }
                 break;
@@ -24183,8 +24201,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         case 0xfd: /* sfence */
         case 0xfe: /* sfence */
         case 0xff: /* sfence */
-            if (!(s->cpuid_features & CPUID_SSE)
-                || (prefixes & PREFIX_LOCK)) {
+            if (!(s->cpuid_features & CPUID_SSE) || (prefixes & PREFIX_ANY)) {
                 goto illegal_op;
             }
             tcg_gen_mb(tcg_ctx, TCG_MO_ST_ST | TCG_BAR_SC);
@@ -24197,8 +24214,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         case 0xed: /* lfence */
         case 0xee: /* lfence */
         case 0xef: /* lfence */
-            if (!(s->cpuid_features & CPUID_SSE)
-                || (prefixes & PREFIX_LOCK)) {
+            if (!(s->cpuid_features & CPUID_SSE) || (prefixes & PREFIX_ANY)) {
                 goto illegal_op;
             }
             tcg_gen_mb(tcg_ctx, TCG_MO_LD_LD | TCG_BAR_SC);
@@ -24211,8 +24227,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         case 0xf5: /* mfence */
         case 0xf6: /* mfence */
         case 0xf7: /* mfence */
-            if (!(s->cpuid_features & CPUID_SSE2)
-                || (prefixes & PREFIX_LOCK)) {
+            if (!(s->cpuid_features & CPUID_SSE2) || (prefixes & PREFIX_ANY)) {
                 goto illegal_op;
             }
             tcg_gen_mb(tcg_ctx, TCG_MO_ALL | TCG_BAR_SC);

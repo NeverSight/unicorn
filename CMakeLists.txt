@@ -1352,6 +1352,7 @@ if(UNICORN_HAS_X86)
         test_x86_levels
         test_x86_control
         test_x86_page_tables
+        test_x86_encodings
     )
 endif()
 if(UNICORN_HAS_ARM)
