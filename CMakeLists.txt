@@ -1350,6 +1350,7 @@ if(UNICORN_HAS_X86)
         test_x86_tasks
         test_x86_system
         test_x86_levels
+        test_x86_control
     )
 endif()
 if(UNICORN_HAS_ARM)

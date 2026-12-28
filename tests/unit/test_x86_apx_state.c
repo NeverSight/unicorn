@@ -19,7 +19,7 @@ static const uint64_t xsave_mapping_size = UINT64_C(0x2000);
 #define CR4_OSXSAVE_MASK (UINT64_C(1) << 18)
 #define ENQCMD_FEATURE_BIT (UINT32_C(1) << 29)
 #define IA32_PASID_MSR UINT32_C(0xd93)
-#define IA32_TSC_AUX_MSR UINT32_C(0xc0000103)
+#define IA32_KERNEL_GS_BASE_MSR UINT32_C(0xc0000102)
 #define EFLAGS_ARITHMETIC_MASK UINT32_C(0x8d5)
 #define EFLAGS_ZF UINT32_C(0x40)
 
@@ -458,12 +458,12 @@ static void test_x86_apx_and_legacy_enqueue_ram_semantics(void)
 static void test_x86_apx_msr_imm_semantics(void)
 {
     static const uint8_t code[] = {
-        /* wrmsrns 0xc0000103, r18 (W=0) */
-        0x62, 0xff, 0x7e, 0x08, 0xf6, 0xc2, 0x03, 0x01, 0x00, 0xc0,
-        /* rdmsr r17, 0xc0000103 (W=1; ignored R/R'/X bits) */
-        0x62, 0x3f, 0xff, 0x08, 0xf6, 0xc1, 0x03, 0x01, 0x00, 0xc0,
+        /* wrmsrns 0xc0000102, r18 (W=0) */
+        0x62, 0xff, 0x7e, 0x08, 0xf6, 0xc2, 0x02, 0x01, 0x00, 0xc0,
+        /* rdmsr r17, 0xc0000102 (W=1; ignored R/R'/X bits) */
+        0x62, 0x3f, 0xff, 0x08, 0xf6, 0xc1, 0x02, 0x01, 0x00, 0xc0,
     };
-    const uint64_t source = UINT64_C(0x8877665544332211);
+    const uint64_t source = UINT64_C(0xffff887766554433);
     const uint64_t destination_initial = UINT64_C(0x0123456789abcdef);
     const uint64_t rax_initial = UINT64_C(0x1111222233334444);
     const uint64_t rcx_initial = UINT64_C(0x5555666677778888);
@@ -475,7 +475,7 @@ static void test_x86_apx_msr_imm_semantics(void)
     uint64_t rdx = rdx_initial;
     uint64_t flags_before;
     uint64_t flags_after;
-    uc_x86_msr msr = {.rid = IA32_TSC_AUX_MSR};
+    uc_x86_msr msr = {.rid = IA32_KERNEL_GS_BASE_MSR};
     uc_engine *uc;
 
     setup_x86(&uc, UC_CPU_X86_APX, code, sizeof(code));

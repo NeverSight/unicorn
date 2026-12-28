@@ -9,6 +9,8 @@
  *  a part of its operand faults.
  *  Modified by NeverD contributors, 2026-12-27: what is left of an SSE
  *  instruction of the host that raised an exception; MPX in use.
+ *  Modified by NeverD contributors, 2026-12-28: XSETBV without CR4.OSXSAVE is
+ *  an invalid opcode at every level.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3816,7 +3818,8 @@ void helper_xsetbv(CPUX86State *env, uint32_t ecx, uint64_t mask)
     }
 
     /* Only XCR0 is defined at present; the FPU may not be disabled.  */
-    if (ecx != 0 || (mask & XSTATE_FP_MASK) == 0) {
+    if ((env->hflags & HF_CPL_MASK) != 0 || ecx != 0 ||
+        (mask & XSTATE_FP_MASK) == 0) {
         goto do_gpf;
     }
 

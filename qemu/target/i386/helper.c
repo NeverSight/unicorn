@@ -4,7 +4,8 @@
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-19: retain lazy arithmetic flags.
  *  Modified by NeverD contributors, 2026-12-28: the base and the limit of the
- *  code segment: they count again behind long mode.
+ *  code segment: they count again behind long mode; a change of CR4.PKE
+ *  flushes the TLB.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -186,8 +187,6 @@ void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0)
         ((new_cr0 << (HF_MP_SHIFT - 1)) & (HF_MP_MASK | HF_EM_MASK | HF_TS_MASK));
 }
 
-/* XXX: in legacy PAE mode, generate a GPF if reserved bits are set in
-   the PDPT */
 void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
 {
     env->cr[3] = new_cr3;
@@ -206,8 +205,8 @@ void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4)
     printf("CR4 update: %08x -> %08x\n", (uint32_t)env->cr[4], new_cr4);
 #endif
     if ((new_cr4 ^ env->cr[4]) &
-        (CR4_PGE_MASK | CR4_PAE_MASK | CR4_PSE_MASK |
-         CR4_SMEP_MASK | CR4_SMAP_MASK | CR4_LA57_MASK)) {
+        (CR4_PGE_MASK | CR4_PAE_MASK | CR4_PSE_MASK | CR4_SMEP_MASK |
+         CR4_SMAP_MASK | CR4_PKE_MASK | CR4_LA57_MASK)) {
         tlb_flush(env_cpu(env));
     }
 

@@ -17,7 +17,8 @@
  * state begins at a cache line; MXCSR for SSE instructions that the host
  * executes; MPX in use is no part of the block's key.
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
- * code segment: cs_key and what is worked out from it; x86_seg_bounds_of.
+ * code segment: cs_key and what is worked out from it; x86_seg_bounds_of;
+ * names of flags of CR0 and CR4, and which addresses a register takes.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -322,6 +323,8 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define CR0_NE_MASK  (1U << 5)
 #define CR0_WP_MASK  (1U << 16)
 #define CR0_AM_MASK  (1U << 18)
+#define CR0_NW_MASK  (1U << 29)
+#define CR0_CD_MASK  (1U << 30)
 #define CR0_PG_MASK  (1U << 31)
 
 #define CR4_VME_MASK  (1U << 0)
@@ -336,6 +339,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define CR4_OSFXSR_SHIFT 9
 #define CR4_OSFXSR_MASK (1U << CR4_OSFXSR_SHIFT)
 #define CR4_OSXMMEXCPT_MASK  (1U << 10)
+#define CR4_UMIP_MASK   (1U << 11)
 #define CR4_LA57_MASK   (1U << 12)
 #define CR4_VMXE_MASK   (1U << 13)
 #define CR4_SMXE_MASK   (1U << 14)
@@ -3110,11 +3114,23 @@ static inline int cpu_mmu_index(CPUX86State *env, bool ifetch)
 }
 
 /* Whether a value is an address in canonical form for the paging in use:
- * what a segment base, a system table base or a far branch target has to
+ * what a far branch target or the operand of WRFSBASE and WRGSBASE has to
  * be in long mode. */
 static inline bool x86_canonical_value(CPUX86State *env, uint64_t value)
 {
     int shift = (env->cr[4] & CR4_LA57_MASK) ? 56 : 47;
+    int64_t sext = (int64_t)value >> shift;
+
+    return sext == 0 || sext == -1;
+}
+
+/* The same for the widest linear address that the processor has, whichever
+ * paging is in use: what WRMSR and the loads of a system table or a system
+ * segment check. */
+static inline bool x86_cpu_canonical_value(CPUX86State *env, uint64_t value)
+{
+    int shift =
+        (env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_LA57) ? 56 : 47;
     int64_t sext = (int64_t)value >> shift;
 
     return sext == 0 || sext == -1;

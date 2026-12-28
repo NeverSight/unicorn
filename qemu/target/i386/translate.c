@@ -35,7 +35,8 @@
  * of EXTRQ and INSERTQ; the end of a 3DNow! instruction and of the second TEST
  * counts for an operand relative to RIP; the base and the limit of the code
  * segment: 64-bit code has neither, linear addresses have 32 bits elsewhere,
- * and code ends at the limit.
+ * and code ends at the limit; operands of 32 bits of MOV to CR and DR,
+ * registers that do not exist, and WRMSR ends its block.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -22798,6 +22799,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 gen_helper_wrmsr(tcg_ctx, tcg_ctx->cpu_env);
             }
             gen_insn_hook_exit(s);
+            if (!(b & 2)) {
+                /* EFER decides which instructions follow. */
+                gen_jmp_im(s, s->pc - s->cs_base);
+                gen_eob(s);
+            }
         }
         break;
     case 0x131: /* rdtsc */
@@ -23047,10 +23053,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                                  | PREFIX_REPZ | PREFIX_REPNZ))) {
                 goto illegal_op;
             }
-            if (s->cpl != 0) {
-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
-                break;
-            }
+            /* the helper looks at the level, behind CR4.OSXSAVE */
             tcg_gen_concat_tl_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_regs[R_EAX],
                                   tcg_ctx->cpu_regs[R_EDX]);
             tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, tcg_ctx->cpu_regs[R_ECX]);
@@ -23645,9 +23648,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         break;
     case 0x120: /* mov reg, crN */
     case 0x122: /* mov crN, reg */
-        if (s->cpl != 0) {
-            gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
-        } else {
+        {
             modrm = x86_ldub_code(env, s);
             /* Ignore the mod bits (assume (modrm&0xc0)==0xc0).
              * AMD documentation (24594.pdf) and testing of
@@ -23670,6 +23671,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             case 3:
             case 4:
             case 8:
+                if (s->cpl != 0) {
+                    gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
+                    break;
+                }
                 gen_update_cc_op(s);
                 gen_jmp_im(s, pc_start - s->cs_base);
                 if (b & 2) {
@@ -23677,6 +23682,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                         gen_io_start(tcg_ctx);
                     }
                     gen_op_mov_v_reg(s, ot, s->T0, rm);
+                    gen_extu(tcg_ctx, ot, s->T0);
                     gen_helper_write_crN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, reg),
                                          s->T0);
                     gen_jmp_im(s, s->pc - s->cs_base);
@@ -23699,9 +23705,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         break;
     case 0x121: /* mov reg, drN */
     case 0x123: /* mov drN, reg */
-        if (s->cpl != 0) {
-            gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
-        } else {
+        {
             modrm = x86_ldub_code(env, s);
             /* Ignore the mod bits (assume (modrm&0xc0)==0xc0).
              * AMD documentation (24594.pdf) and testing of
@@ -23717,9 +23721,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (reg >= 8) {
                 goto illegal_op;
             }
+            if (s->cpl != 0) {
+                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
+                break;
+            }
             if (b & 2) {
                 gen_svm_check_intercept(s, pc_start, SVM_EXIT_WRITE_DR0 + reg);
                 gen_op_mov_v_reg(s, ot, s->T0, rm);
+                gen_extu(tcg_ctx, ot, s->T0);
                 tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, reg);
                 gen_helper_set_dr(tcg_ctx, tcg_ctx->cpu_env, s->tmp2_i32, s->T0);
                 gen_jmp_im(s, s->pc - s->cs_base);

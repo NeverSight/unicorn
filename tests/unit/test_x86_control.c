@@ -1,0 +1,721 @@
+/* What x86 processors let a program write to the control registers and to the
+ * MSRs beside them. NeverD contributors, 2026-12-28. Licensed under the same
+ * terms as the Unicorn unit tests.
+ *
+ * The tables follow the Intel and AMD manuals. Each case runs twice: as the
+ * first run of its engine, which can interpret instructions, and with an exit
+ * address that the code does not reach, which has every instruction
+ * translated. */
+#include "unicorn_test.h"
+#include <string.h>
+
+#define GDT 0x500
+#define TSS 0x600
+#define CODE 0x5000  /* where a program starts, at level 0 */
+#define INNER 0x6000 /* where code of another mode or level starts */
+#define STACK 0x8000
+#define PML4 0x10000 /* 4-level tables that map the first GiB to itself */
+#define PDPT 0x14000 /* the same for PAE paging */
+#define PDPT2 0x14020
+#define SIZE 0x20000
+
+#define CODE0 0x08
+#define DATA0 0x10
+#define CODE0_32 0x18
+#define CODE3 0x23
+#define DATA3 0x2b
+#define TASK 0x30
+#define TABLE_SIZE 0x40
+
+#define EFER 0xc0000080U
+#define STAR 0xc0000081U
+#define LSTAR 0xc0000082U
+#define CSTAR 0xc0000083U
+#define FS_BASE 0xc0000100U
+#define TSC_AUX 0xc0000103U
+#define SYSENTER_CS 0x174U
+#define SYSENTER_ESP 0x175U
+#define SYSENTER_EIP 0x176U
+#define PAT 0x277U
+
+/* where a program runs */
+enum {
+    LONG_MODE,       /* 64-bit code with paging */
+    LONG_LEVEL3,     /* the same at level 3 */
+    COMPAT,          /* 32-bit code of a 64-bit system */
+    NO_PAGING,       /* 64-bit code as Unicorn starts it, without paging */
+    PROTECTED,       /* 32-bit code without paging */
+    ENTERING,        /* the same with all set for long mode but CR0.PG */
+    ENTERING_LEGACY, /* the same without CR4.PAE */
+    ENTERING_TSS16,  /* the same with a 16-bit task state segment */
+    PAE_PAGING,      /* 32-bit code with PAE paging */
+    REAL_MODE,
+};
+
+static void put_descriptor(uc_engine *uc, int selector, uint32_t base,
+                           uint32_t limit, uint8_t access, uint8_t flags)
+{
+    uint8_t d[8];
+
+    d[0] = (uint8_t)limit;
+    d[1] = (uint8_t)(limit >> 8);
+    d[2] = (uint8_t)base;
+    d[3] = (uint8_t)(base >> 8);
+    d[4] = (uint8_t)(base >> 16);
+    d[5] = access;
+    d[6] = (uint8_t)(flags << 4 | (limit >> 16 & 15));
+    d[7] = (uint8_t)(base >> 24);
+    OK(uc_mem_write(uc, GDT + (selector & ~7), d, sizeof(d)));
+}
+
+static void put_entry(uc_engine *uc, uint64_t address, uint64_t value)
+{
+    OK(uc_mem_write(uc, address, &value, sizeof(value)));
+}
+
+static void write_register(uc_engine *uc, int id, uint64_t value)
+{
+    OK(uc_reg_write(uc, id, &value));
+}
+
+static uint64_t read_register(uc_engine *uc, int id)
+{
+    uint64_t value = 0;
+
+    OK(uc_reg_read(uc, id, &value));
+    return value;
+}
+
+/* A register of a program, which an engine for 16-bit or 32-bit code knows by
+ * the name of its lower half. */
+static uint64_t read_general(uc_engine *uc, int place, int wide, int narrow)
+{
+    return read_register(uc, place <= NO_PAGING ? wide : narrow);
+}
+
+static void write_msr(uc_engine *uc, uint32_t index, uint64_t value)
+{
+    uc_x86_msr msr;
+
+    msr.rid = index;
+    msr.value = value;
+    OK(uc_reg_write(uc, UC_X86_REG_MSR, &msr));
+}
+
+static uint64_t read_msr(uc_engine *uc, uint32_t index)
+{
+    uc_x86_msr msr;
+
+    msr.rid = index;
+    msr.value = 0;
+    OK(uc_reg_read(uc, UC_X86_REG_MSR, &msr));
+    return msr.value;
+}
+
+static uc_engine *setup(int place, uc_cpu_x86 model)
+{
+    static const int data[] = {UC_X86_REG_SS, UC_X86_REG_DS, UC_X86_REG_ES};
+    const bool long_mode = place <= NO_PAGING;
+    const uint8_t code_flags = long_mode ? 0xa : 0xc;
+    const int tss = place == ENTERING_TSS16 ? 0x83 : 0x8b;
+    uint8_t halts[0x1000];
+    uc_x86_mmr table;
+    uc_engine *uc;
+    int i;
+
+    memset(halts, 0xf4, sizeof(halts));
+    OK(uc_open(UC_ARCH_X86,
+               long_mode            ? UC_MODE_64
+               : place == REAL_MODE ? UC_MODE_16
+                                    : UC_MODE_32,
+               &uc));
+    OK(uc_ctl_set_cpu_model(uc, model));
+    OK(uc_mem_map(uc, 0, SIZE, UC_PROT_ALL));
+    for (i = 0; i < SIZE / 0x1000; i++) {
+        OK(uc_mem_write(uc, i * 0x1000, halts, sizeof(halts)));
+    }
+    write_register(uc, long_mode ? UC_X86_REG_RSP : UC_X86_REG_ESP, STACK);
+    if (place == REAL_MODE) {
+        return uc;
+    }
+
+    put_descriptor(uc, CODE0, 0, 0xfffff, 0x9b, code_flags);
+    put_descriptor(uc, DATA0, 0, 0xfffff, 0x93, 0xc);
+    put_descriptor(uc, CODE0_32, 0, 0xfffff, 0x9b, 0xc);
+    put_descriptor(uc, CODE3, 0, 0xfffff, 0xfb, code_flags);
+    put_descriptor(uc, DATA3, 0, 0xfffff, 0xf3, 0xc);
+    put_descriptor(uc, TASK, TSS, 0x67, (uint8_t)tss, 0);
+    put_descriptor(uc, TASK + 8, 0, 0, 0, 0);
+    memset(&table, 0, sizeof(table));
+    table.base = GDT;
+    table.limit = TABLE_SIZE - 1;
+    OK(uc_reg_write(uc, UC_X86_REG_GDTR, &table));
+    table.selector = TASK;
+    table.base = TSS;
+    table.limit = 0x67;
+    table.flags = tss << 8;
+    OK(uc_reg_write(uc, UC_X86_REG_TR, &table));
+    write_register(uc, UC_X86_REG_CS, CODE0);
+    for (i = 0; i < 3; i++) {
+        write_register(uc, data[i], DATA0);
+    }
+
+    put_entry(uc, PML4, (PML4 + 0x1000) | 7);
+    put_entry(uc, PML4 + 0x1000, (PML4 + 0x2000) | 7);
+    for (i = 0; i < 4; i++) {
+        put_entry(uc, PDPT + 8 * i, i == 0 ? (PML4 + 0x3000) | 1 : 0);
+        put_entry(uc, PDPT2 + 8 * i, i == 0 ? (PML4 + 0x3000) | 1 : 0);
+    }
+    for (i = 0; i < 512; i++) {
+        /* for the system alone, but for the first page of 2 MiB */
+        const uint64_t entry = (uint64_t)i << 21 | 0xe3;
+
+        put_entry(uc, PML4 + 0x2000 + 8 * i,
+                  place == LONG_LEVEL3 ? entry | 4 : entry);
+        put_entry(uc, PML4 + 0x3000 + 8 * i, entry);
+    }
+    switch (place) {
+    case LONG_MODE:
+    case LONG_LEVEL3:
+    case COMPAT:
+        write_register(uc, UC_X86_REG_CR4, 0x20);
+        write_register(uc, UC_X86_REG_CR3, PML4);
+        write_register(uc, UC_X86_REG_CR0, 0x80000031);
+        break;
+    case ENTERING:
+    case ENTERING_LEGACY:
+    case ENTERING_TSS16:
+        write_msr(uc, EFER, 0x100);
+        write_register(uc, UC_X86_REG_CR4, place == ENTERING_LEGACY ? 0 : 0x20);
+        write_register(uc, UC_X86_REG_CR3, PML4);
+        write_register(uc, UC_X86_REG_CR0, 0x31);
+        break;
+    case PAE_PAGING:
+        write_register(uc, UC_X86_REG_CR4, 0x20);
+        write_register(uc, UC_X86_REG_CR3, PDPT);
+        write_register(uc, UC_X86_REG_CR0, 0x80000031);
+        break;
+    case PROTECTED:
+        write_register(uc, UC_X86_REG_CR4, 0);
+        write_register(uc, UC_X86_REG_CR0, 0x31);
+        break;
+    }
+    return uc;
+}
+
+static void on_interrupt(uc_engine *uc, uint32_t number, void *data)
+{
+    *(int *)data = (int)number;
+    OK(uc_emu_stop(uc));
+}
+
+/* Runs the code of a place up to its HLT. Returns the exception that it
+ * raises, or -1, and the address of the instruction that raised it. */
+static int run(uc_engine *uc, int place, bool translated, const uint8_t *code,
+               size_t length, uint64_t *address)
+{
+    /* push CODE0_32; push INNER; retfq */
+    static const uint8_t to_compat[] = {0x6a, CODE0_32, 0x68, 0,   0x60,
+                                        0,    0,        0x48, 0xcb};
+    /* push DATA3; push STACK; push CODE3; push INNER; retfq */
+    static const uint8_t to_level3[] = {0x6a, DATA3, 0x68,  0,    0x80, 0,
+                                        0,    0x6a,  CODE3, 0x68, 0,    0x60,
+                                        0,    0,     0x48,  0xcb};
+    uint64_t start = CODE, exits = 0x7ffffff0;
+    int number = -1;
+    uc_hook hook;
+    uc_err err;
+
+    if (place == COMPAT) {
+        OK(uc_mem_write(uc, CODE, to_compat, sizeof(to_compat)));
+        start = INNER;
+    } else if (place == LONG_LEVEL3) {
+        OK(uc_mem_write(uc, CODE, to_level3, sizeof(to_level3)));
+        start = INNER;
+    }
+    OK(uc_mem_write(uc, start, code, length));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, &number, 1, 0));
+    if (translated) {
+        OK(uc_ctl_exits_enable(uc));
+        OK(uc_ctl_set_exits(uc, &exits, 1));
+    }
+    err = uc_emu_start(uc, CODE, exits, 0, 0);
+    OK(uc_hook_del(uc, hook));
+    if (err == UC_ERR_INSN_INVALID) {
+        number = 6;
+    } else {
+        OK(err);
+    }
+    *address = read_general(uc, place, UC_X86_REG_RIP, UC_X86_REG_EIP) - start;
+    return number;
+}
+
+/* ---- one write ---- */
+
+typedef struct {
+    const char *name;
+    uc_cpu_x86 model;
+    int place;
+    uint32_t reg; /* 0, 3 or 4 for a control register, or the MSR */
+    uint64_t value;
+    bool refused; /* with #GP(0) at the instruction */
+    uint64_t result;
+} Write;
+
+/* The program: the value into (R|E)AX or EDX:EAX, the write, the same register
+ * into (R|E)BX or EDX:EAX, HLT. Returns the offset of the write. */
+static size_t write_program(const Write *w, uint8_t *code, size_t *length)
+{
+    const bool wide = w->place == LONG_MODE || w->place == NO_PAGING;
+    size_t n = 0, at;
+
+    if (w->reg <= 4) {
+        if (wide) {
+            code[n++] = 0x48;
+        } else if (w->place == REAL_MODE) {
+            code[n++] = 0x66;
+        }
+        code[n++] = 0xb8;
+        memcpy(code + n, &w->value, 8);
+        n += wide ? 8 : 4;
+        at = n;
+        code[n++] = 0x0f;
+        code[n++] = 0x22;
+        code[n++] = (uint8_t)(0xc0 | w->reg << 3);
+        code[n++] = 0x0f;
+        code[n++] = 0x20;
+        code[n++] = (uint8_t)(0xc3 | w->reg << 3);
+    } else {
+        const uint32_t high = (uint32_t)(w->value >> 32);
+
+        code[n++] = 0xb9;
+        memcpy(code + n, &w->reg, 4);
+        n += 4;
+        code[n++] = 0xb8;
+        memcpy(code + n, &w->value, 4);
+        n += 4;
+        code[n++] = 0xba;
+        memcpy(code + n, &high, 4);
+        n += 4;
+        at = n;
+        code[n++] = 0x0f;
+        code[n++] = 0x30;
+        code[n++] = 0x0f;
+        code[n++] = 0x32;
+    }
+    code[n++] = 0xf4;
+    *length = n;
+    return at;
+}
+
+static uint64_t register_value(uc_engine *uc, uint32_t reg)
+{
+    return reg <= 4 ? read_register(uc, UC_X86_REG_CR0 + reg)
+                    : read_msr(uc, reg);
+}
+
+static void check_writes(const Write *writes, size_t count)
+{
+    size_t i;
+    int translated;
+
+    for (i = 0; i < count; i++) {
+        const Write *w = &writes[i];
+
+        for (translated = 0; translated < 2; translated++) {
+            uc_engine *uc = setup(w->place, w->model);
+            const uint64_t before = register_value(uc, w->reg);
+            uint64_t address, result, after;
+            uint8_t code[40];
+            size_t length, at = write_program(w, code, &length);
+            int number =
+                run(uc, w->place, translated != 0, code, length, &address);
+
+            after = register_value(uc, w->reg);
+            if (w->refused) {
+                TEST_CHECK(number == 13 && address == at && after == before);
+            } else {
+                result = w->reg <= 4
+                             ? read_general(uc, w->place, UC_X86_REG_RBX,
+                                            UC_X86_REG_EBX)
+                             : read_general(uc, w->place, UC_X86_REG_RDX,
+                                            UC_X86_REG_EDX)
+                                       << 32 |
+                                   read_general(uc, w->place, UC_X86_REG_RAX,
+                                                UC_X86_REG_EAX);
+                TEST_CHECK(number == -1 && address == length &&
+                           result == w->result && after == w->result);
+            }
+            TEST_MSG("%s (%s): exception %d at +%d, the register went from "
+                     "%llx to %llx",
+                     w->name, translated ? "translated" : "first run", number,
+                     (int)address, (unsigned long long)before,
+                     (unsigned long long)after);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+#define COUNT(a) (sizeof(a) / sizeof(*(a)))
+#define INTEL UC_CPU_X86_RAPTORLAKE       /* 48-bit linear addresses */
+#define INTEL57 UC_CPU_X86_ICELAKE_SERVER /* 57-bit linear addresses */
+#define AMD UC_CPU_X86_EPYC_ROME
+
+static void test_x86_cr0_values(void)
+{
+    static const Write writes[] = {
+        {"CD", INTEL, LONG_MODE, 0, 0xc0000031, false, 0xc0000031},
+        {"CD and NW", INTEL, LONG_MODE, 0, 0xe0000031, false, 0xe0000031},
+        {"NW without CD", INTEL, LONG_MODE, 0, 0xa0000031, true, 0},
+        {"NW without CD", INTEL, PROTECTED, 0, 0x20000031, true, 0},
+        {"PG without PE", INTEL, LONG_MODE, 0, 0x80000030, true, 0},
+        {"PG without PE", INTEL, PROTECTED, 0, 0x80000030, true, 0},
+        {"no PG in 64-bit code", INTEL, LONG_MODE, 0, 0x31, true, 0},
+        {"no PG in 32-bit code", INTEL, COMPAT, 0, 0x31, false, 0x31},
+        {"reserved bits", INTEL, LONG_MODE, 0, 0x9ffaffd1, false, 0x80000011},
+        {"reserved bits", INTEL, PROTECTED, 0, 0x1ffaffd1, false, 0x11},
+        {"no ET", INTEL, LONG_MODE, 0, 0x80000021, false, 0x80000031},
+        {"bit 32", INTEL, LONG_MODE, 0, 0x180000031, true, 0},
+        {"bit 63", INTEL, LONG_MODE, 0, 0x8000000080000031, true, 0},
+        {"WP and AM", INTEL, LONG_MODE, 0, 0x80050033, false, 0x80050033},
+        /* into long mode */
+        {"PG", INTEL, ENTERING, 0, 0x80000031, false, 0x80000031},
+        {"PG", INTEL, ENTERING_LEGACY, 0, 0x80000031, true, 0},
+        {"PG", INTEL, ENTERING_TSS16, 0, 0x80000031, true, 0},
+        /* without paging PG has nothing to turn on, the others count */
+        {"PG", INTEL, NO_PAGING, 0, 0x80050033, false, 0x50033},
+        {"no PE", INTEL, NO_PAGING, 0, 0x30, true, 0},
+    };
+
+    check_writes(writes, COUNT(writes));
+}
+
+static void test_x86_cr3_values(void)
+{
+    static const Write writes[] = {
+        /* The low bits mean little, but they stay. */
+        {"low bits", INTEL, LONG_MODE, 3, 0x10fff, false, 0x10fff},
+        {"low bits", INTEL, PROTECTED, 3, 0xffffffff, false, 0xffffffff},
+        {"bit 40", INTEL, LONG_MODE, 3, 0x10000010000, true, 0},
+        {"bit 51", INTEL, LONG_MODE, 3, 0x8000000010000, true, 0},
+        {"bit 52", INTEL, LONG_MODE, 3, 0x10000000010000, true, 0},
+        {"bit 63", INTEL, LONG_MODE, 3, 0x8000000000010000, true, 0},
+        /* Without paging it is a number. */
+        {"any", INTEL, NO_PAGING, 3, 0x8000000000010000, false,
+         0x8000000000010000},
+    };
+
+    check_writes(writes, COUNT(writes));
+}
+
+static void test_x86_cr4_values(void)
+{
+    static const Write writes[] = {
+        {"all that there are", INTEL, LONG_MODE, 4, 0x7507fc, false, 0x7507fc},
+        {"bit 13", INTEL, LONG_MODE, 4, 0x2020, true, 0},
+        {"bit 14", INTEL, LONG_MODE, 4, 0x4020, true, 0},
+        {"bit 15", INTEL, LONG_MODE, 4, 0x8020, true, 0},
+        {"bit 15", INTEL, COMPAT, 4, 0x8020, true, 0},
+        {"bit 15", INTEL, PROTECTED, 4, 0x8000, true, 0},
+        {"bit 15", INTEL, REAL_MODE, 4, 0x8000, true, 0},
+        {"bit 19", INTEL, LONG_MODE, 4, 0x80020, true, 0},
+        {"bit 31", INTEL, LONG_MODE, 4, 0x80000020, true, 0},
+        {"bit 32", INTEL, LONG_MODE, 4, 0x100000020, true, 0},
+        {"bit 63", INTEL, LONG_MODE, 4, 0x8000000000000020, true, 0},
+        /* flags that a processor lacks */
+        {"LA57", INTEL, PROTECTED, 4, 0x1000, true, 0},
+        {"SMEP", UC_CPU_X86_CORE2DUO, LONG_MODE, 4, 0x100020, true, 0},
+        {"SMAP", UC_CPU_X86_CORE2DUO, LONG_MODE, 4, 0x200020, true, 0},
+        {"PKE", UC_CPU_X86_CORE2DUO, LONG_MODE, 4, 0x400020, true, 0},
+        {"FSGSBASE", UC_CPU_X86_CORE2DUO, LONG_MODE, 4, 0x10020, true, 0},
+        {"OSXSAVE", UC_CPU_X86_CORE2DUO, LONG_MODE, 4, 0x40020, true, 0},
+        {"OSFXSR", UC_CPU_X86_CORE2DUO, LONG_MODE, 4, 0x620, false, 0x620},
+        /* what long mode does not let go or change */
+        {"no PAE", INTEL, LONG_MODE, 4, 0, true, 0},
+        {"no PAE", INTEL, COMPAT, 4, 0, true, 0},
+        {"no PAE", INTEL, ENTERING, 4, 0, false, 0},
+        {"LA57", INTEL57, LONG_MODE, 4, 0x1020, true, 0},
+        {"LA57", INTEL57, PROTECTED, 4, 0x1000, false, 0x1000},
+    };
+
+    check_writes(writes, COUNT(writes));
+}
+
+static void test_x86_msr_values(void)
+{
+    static const Write writes[] = {
+        {"EFER.NXE and SCE", INTEL, LONG_MODE, EFER, 0xd01, false, 0xd01},
+        {"EFER bit 1", INTEL, LONG_MODE, EFER, 0x502, true, 0},
+        {"EFER bit 9", INTEL, LONG_MODE, EFER, 0x700, true, 0},
+        {"EFER bit 63", INTEL, LONG_MODE, EFER, 0x8000000000000500, true, 0},
+        {"EFER.SVME", INTEL, LONG_MODE, EFER, 0x1500, true, 0},
+        {"EFER.SVME", AMD, LONG_MODE, EFER, 0x1500, false, 0x1500},
+        {"EFER.FFXSR", INTEL, LONG_MODE, EFER, 0x4500, true, 0},
+        {"no EFER.LME", INTEL, LONG_MODE, EFER, 0x400, true, 0},
+        {"no EFER.LME", INTEL, COMPAT, EFER, 0x400, true, 0},
+        {"no EFER.LMA", INTEL, LONG_MODE, EFER, 0x100, false, 0x500},
+        {"no EFER.LMA", AMD, LONG_MODE, EFER, 0x100, true, 0},
+        {"EFER.LMA", AMD, PROTECTED, EFER, 0x500, true, 0},
+        {"EFER.LMA", INTEL, PROTECTED, EFER, 0x500, false, 0x100},
+        {"EFER.LME", INTEL, PAE_PAGING, EFER, 0x100, true, 0},
+        {"SYSENTER_CS", INTEL, LONG_MODE, SYSENTER_CS, 0x12345678, false,
+         0x12345678},
+        {"SYSENTER_ESP", INTEL, LONG_MODE, SYSENTER_ESP, 0x800000000000, true,
+         0},
+        {"SYSENTER_ESP", INTEL, PROTECTED, SYSENTER_ESP, 0x800000000000, true,
+         0},
+        {"SYSENTER_ESP", INTEL, LONG_MODE, SYSENTER_ESP, 0xffff800000000000,
+         false, 0xffff800000000000},
+        {"SYSENTER_EIP", INTEL, LONG_MODE, SYSENTER_EIP, 0x800000000000, true,
+         0},
+        {"LSTAR", INTEL, LONG_MODE, LSTAR, 0x800000000000, true, 0},
+        {"LSTAR", AMD, LONG_MODE, LSTAR, 0x800000000000, true, 0},
+        {"LSTAR", INTEL, LONG_MODE, LSTAR, 0x7fffffffffff, false,
+         0x7fffffffffff},
+        {"CSTAR", AMD, LONG_MODE, CSTAR, 0x800000000000, true, 0},
+        /* The processor's widest address counts, not the paging in use. */
+        {"LSTAR", INTEL57, LONG_MODE, LSTAR, 0x800000000000, false,
+         0x800000000000},
+        {"LSTAR", INTEL57, LONG_MODE, LSTAR, 0x100000000000000, true, 0},
+        {"FS_BASE", INTEL, LONG_MODE, FS_BASE, 0x800000000000, true, 0},
+        {"FS_BASE", INTEL57, LONG_MODE, FS_BASE, 0x800000000000, false,
+         0x800000000000},
+        {"PAT", INTEL, LONG_MODE, PAT, 0x0105040600070406, false,
+         0x0105040600070406},
+        {"PAT type 2", INTEL, LONG_MODE, PAT, 0x0007040600070402, true, 0},
+        {"PAT type 3", INTEL, LONG_MODE, PAT, 0x0307040600070406, true, 0},
+        {"PAT type 8", INTEL, LONG_MODE, PAT, 0x0807040600070406, true, 0},
+        {"TSC_AUX", INTEL, LONG_MODE, TSC_AUX, 0x80000005, false, 0x80000005},
+        {"TSC_AUX bit 32", INTEL, LONG_MODE, TSC_AUX, 0x100000005, true, 0},
+        {"TSC_AUX bit 32", AMD, LONG_MODE, TSC_AUX, 0x100000005, false, 5},
+    };
+
+    check_writes(writes, COUNT(writes));
+}
+
+/* ---- the four entries that PAE paging loads with CR3 ---- */
+
+static void test_x86_pae_directory_pointers(void)
+{
+    /* the last entry of a table, and whether a load of the table fails */
+    static const struct {
+        uint64_t entry;
+        bool refused;
+    } cases[] = {
+        {0x13001, false},
+        {0x13e19, false}, /* ignored bits */
+        {0x13003, true},
+        {0x13005, true},
+        {0x13021, true},
+        {0x13041, true},
+        {0x13081, true},
+        {0x13101, true},
+        {0x10000013001, true}, /* bit 40 */
+        {0x10000000013001, true},
+        {0x8000000000013001, true},
+        {0xfffffffffffffffe, false}, /* not present */
+    };
+    /* mov eax, PDPT2; mov cr3, eax; hlt */
+    static const uint8_t load[] = {0xb8, 0x20, 0x40, 0x01, 0x00,
+                                   0x0f, 0x22, 0xd8, 0xf4};
+    size_t i;
+    int translated;
+
+    for (i = 0; i < COUNT(cases); i++) {
+        for (translated = 0; translated < 2; translated++) {
+            uc_engine *uc = setup(PAE_PAGING, INTEL);
+            const uint64_t cr3 = cases[i].refused ? PDPT : PDPT2;
+            uint64_t address, after;
+            int number;
+
+            put_entry(uc, PDPT2 + 24, cases[i].entry);
+            number = run(uc, PAE_PAGING, translated != 0, load, sizeof(load),
+                         &address);
+            after = read_register(uc, UC_X86_REG_CR3);
+            TEST_CHECK(number == (cases[i].refused ? 13 : -1) && after == cr3);
+            TEST_MSG("%llx (%s): exception %d, CR3 is %llx",
+                     (unsigned long long)cases[i].entry,
+                     translated ? "translated" : "first run", number,
+                     (unsigned long long)after);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* A write to CR0 or CR4 that changes certain flags loads the entries again. */
+static void test_x86_pae_directory_pointers_again(void)
+{
+    static const struct {
+        uint8_t reg, bit;
+        bool loads;
+    } cases[] = {
+        {0, 30, true}, {4, 4, true},  {4, 7, true},
+        {4, 20, true}, {0, 3, false}, {0, 1, false},
+        {4, 2, false}, {4, 9, false}, {4, 21, false},
+    };
+    size_t i;
+    int translated;
+
+    for (i = 0; i < COUNT(cases); i++) {
+        for (translated = 0; translated < 2; translated++) {
+            uc_engine *uc = setup(PAE_PAGING, INTEL);
+            /* mov dword [PDPT + 24], 0x13003; mov eax, crN; bts eax, bit;
+             * mov crN, eax; hlt */
+            uint8_t code[] = {0xc7, 0x05, 0x18, 0x40, 0x01, 0x00, 0x03,
+                              0x30, 0x01, 0x00, 0x0f, 0x20, 0xc0, 0x0f,
+                              0xba, 0xe8, 0x00, 0x0f, 0x22, 0xc0, 0xf4};
+            uint64_t address;
+            int number;
+
+            code[12] = code[19] = (uint8_t)(0xc0 | cases[i].reg << 3);
+            code[16] = cases[i].bit;
+            number = run(uc, PAE_PAGING, translated != 0, code, sizeof(code),
+                         &address);
+            TEST_CHECK(number == (cases[i].loads ? 13 : -1) &&
+                       address == (cases[i].loads ? 17 : sizeof(code)));
+            TEST_MSG("CR%d bit %d (%s): exception %d at +%d", cases[i].reg,
+                     cases[i].bit, translated ? "translated" : "first run",
+                     number, (int)address);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* ---- the operand, the level and the block ---- */
+
+/* 32-bit code moves EAX, whatever the upper half of RAX holds. */
+static void test_x86_control_operand_of_32bit_code(void)
+{
+    /* mov cr3, eax; mov dr0, eax; mov rbx, dr0 in 32-bit code; hlt */
+    static const uint8_t code[] = {0x0f, 0x22, 0xd8, 0x0f, 0x23,
+                                   0xc0, 0x0f, 0x21, 0xc3, 0xf4};
+    int translated;
+
+    for (translated = 0; translated < 2; translated++) {
+        uc_engine *uc = setup(COMPAT, INTEL);
+        uint64_t address, cr3, dr0;
+        int number;
+
+        write_register(uc, UC_X86_REG_RAX, 0x7600000000 | PML4);
+        number = run(uc, COMPAT, translated != 0, code, sizeof(code), &address);
+        cr3 = read_register(uc, UC_X86_REG_CR3);
+        dr0 = read_register(uc, UC_X86_REG_DR0);
+        TEST_CHECK(number == -1 && cr3 == PML4 && dr0 == PML4);
+        TEST_MSG("exception %d, CR3 is %llx, DR0 %llx", number,
+                 (unsigned long long)cr3, (unsigned long long)dr0);
+        OK(uc_close(uc));
+    }
+}
+
+/* A register that there is not is an invalid opcode at level 3, too, and so is
+ * XSETBV while the system has not enabled it. */
+static void test_x86_control_faults_at_level3(void)
+{
+    static const struct {
+        const char *name;
+        uint8_t code[4];
+        int number;
+    } cases[] = {
+        {"mov rax, cr0", {0x0f, 0x20, 0xc0, 0x90}, 13},
+        {"mov rax, cr1", {0x0f, 0x20, 0xc8, 0x90}, 6},
+        {"mov cr7, rax", {0x0f, 0x22, 0xf8, 0x90}, 6},
+        {"mov rax, cr8", {0x44, 0x0f, 0x20, 0xc0}, 13},
+        {"mov rax, cr9", {0x44, 0x0f, 0x20, 0xc8}, 6},
+        {"mov rax, dr0", {0x0f, 0x21, 0xc0, 0x90}, 13},
+        {"mov rax, dr9", {0x44, 0x0f, 0x21, 0xc8}, 6},
+        {"xsetbv", {0x0f, 0x01, 0xd1, 0x90}, 6},
+    };
+    size_t i;
+    int translated;
+
+    for (i = 0; i < COUNT(cases); i++) {
+        for (translated = 0; translated < 2; translated++) {
+            uc_engine *uc = setup(LONG_LEVEL3, INTEL);
+            uint64_t address;
+            int number = run(uc, LONG_LEVEL3, translated != 0, cases[i].code,
+                             sizeof(cases[i].code), &address);
+
+            TEST_CHECK(number == cases[i].number && address == 0);
+            TEST_MSG("%s (%s): exception %d at +%d", cases[i].name,
+                     translated ? "translated" : "first run", number,
+                     (int)address);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* EFER decides whether the instruction behind WRMSR exists. */
+static void test_x86_wrmsr_enables_the_next_instruction(void)
+{
+    /* mov ecx, EFER; mov eax, 0x1500; mov edx, 0; wrmsr; stgi; hlt */
+    static const uint8_t code[] = {0xb9, 0x80, 0x00, 0x00, 0xc0, 0xb8, 0x00,
+                                   0x15, 0x00, 0x00, 0xba, 0x00, 0x00, 0x00,
+                                   0x00, 0x0f, 0x30, 0x0f, 0x01, 0xdc, 0xf4};
+    int translated;
+
+    for (translated = 0; translated < 2; translated++) {
+        uc_engine *uc = setup(LONG_MODE, AMD);
+        uint64_t address;
+        int number =
+            run(uc, LONG_MODE, translated != 0, code, sizeof(code), &address);
+
+        TEST_CHECK(number == -1 && address == sizeof(code));
+        TEST_MSG("%s: exception %d at +%d",
+                 translated ? "translated" : "first run", number, (int)address);
+        OK(uc_close(uc));
+    }
+}
+
+/* Protection keys count from the write of CR4.PKE on, also for a page that has
+ * just been used. */
+static void test_x86_cr4_pke_and_a_page_in_use(void)
+{
+    static const uint8_t code[] = {
+        0x31, 0xc9,                   /* xor ecx, ecx */
+        0x31, 0xd2,                   /* xor edx, edx */
+        0xb8, 0x04, 0x00, 0x00, 0x00, /* mov eax, 4 (no access by key 1) */
+        0x0f, 0x01, 0xef,             /* wrpkru */
+        0xb8, 0x20, 0x00, 0x00, 0x00, /* mov eax, PAE */
+        0x0f, 0x22, 0xe0,             /* mov cr4, rax */
+        0x8b, 0x1c, 0x25, 0x00, 0x00, 0x20, 0x00, /* mov ebx, [0x200000] */
+        0x0d, 0x00, 0x00, 0x40, 0x00,             /* or eax, PKE */
+        0x0f, 0x22, 0xe0,                         /* mov cr4, rax */
+        0x8b, 0x1c, 0x25, 0x00, 0x00, 0x20, 0x00, /* mov ebx, [0x200000] */
+        0xf4,
+    };
+    int translated;
+
+    for (translated = 0; translated < 2; translated++) {
+        uc_engine *uc = setup(LONG_MODE, INTEL);
+        uint64_t address;
+        int number;
+
+        OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
+        /* a page of the user with key 1 */
+        put_entry(uc, PML4 + 0x2008, 0x200000 | 0xe7 | 1ULL << 59);
+        write_register(uc, UC_X86_REG_CR4, 0x400020);
+        number =
+            run(uc, LONG_MODE, translated != 0, code, sizeof(code), &address);
+        TEST_CHECK(number == 14 && address == 35);
+        TEST_MSG("%s: exception %d at +%d",
+                 translated ? "translated" : "first run", number, (int)address);
+        OK(uc_close(uc));
+    }
+}
+
+TEST_LIST = {
+    {"test_x86_cr0_values", test_x86_cr0_values},
+    {"test_x86_cr3_values", test_x86_cr3_values},
+    {"test_x86_cr4_values", test_x86_cr4_values},
+    {"test_x86_msr_values", test_x86_msr_values},
+    {"test_x86_pae_directory_pointers", test_x86_pae_directory_pointers},
+    {"test_x86_pae_directory_pointers_again",
+     test_x86_pae_directory_pointers_again},
+    {"test_x86_control_operand_of_32bit_code",
+     test_x86_control_operand_of_32bit_code},
+    {"test_x86_control_faults_at_level3", test_x86_control_faults_at_level3},
+    {"test_x86_wrmsr_enables_the_next_instruction",
+     test_x86_wrmsr_enables_the_next_instruction},
+    {"test_x86_cr4_pke_and_a_page_in_use", test_x86_cr4_pke_and_a_page_in_use},
+    {NULL, NULL},
+};

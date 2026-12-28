@@ -35,7 +35,8 @@
  *  task; near branches, and far ones in real-address mode, beyond the limit of
  *  CS, and which fault of a CALL comes first; calls through gates push slot by
  *  slot and read parameters as the caller, a null SS keeps the level, and bit
- *  21 of a stack segment means nothing.
+ *  21 of a stack segment means nothing; LLDT and LTR check a base for the
+ *  widest linear address, and SYSEXIT looks at bits 15:2 of SYSENTER_CS.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1560,8 +1561,8 @@ void helper_lldt(CPUX86State *env, int selector)
             /* The descriptor's upper half holds no type, and the base is
              * a canonical address. */
             if (((e4 >> DESC_TYPE_SHIFT) & 0x1f) ||
-                !x86_canonical_value(env, get_seg_base(e1, e2) |
-                                     ((uint64_t)e3 << 32))) {
+                !x86_cpu_canonical_value(env, get_seg_base(e1, e2) |
+                                                  ((uint64_t)e3 << 32))) {
                 raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
             }
             load_seg_cache_raw_dt(&env->ldt, e1, e2);
@@ -1627,8 +1628,8 @@ void helper_ltr(CPUX86State *env, int selector)
             /* The upper half holds no type, and the base is a canonical
              * address. */
             if (((e4 >> DESC_TYPE_SHIFT) & 0xf) ||
-                !x86_canonical_value(env, get_seg_base(e1, e2) |
-                                     ((uint64_t)e3 << 32))) {
+                !x86_cpu_canonical_value(env, get_seg_base(e1, e2) |
+                                                  ((uint64_t)e3 << 32))) {
                 raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
             }
             load_seg_cache_raw_dt(&env->tr, e1, e2);
@@ -2872,7 +2873,7 @@ void helper_sysexit(CPUX86State *env, int dflag)
     int cpl;
 
     cpl = env->hflags & HF_CPL_MASK;
-    if (env->sysenter_cs == 0 || cpl != 0) {
+    if ((env->sysenter_cs & 0xfffc) == 0 || cpl != 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
     }
 #ifdef TARGET_X86_64
