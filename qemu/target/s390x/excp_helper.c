@@ -631,14 +631,19 @@ void s390x_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
     tcg_s390_program_interrupt(env, PGM_SPECIFICATION, retaddr);
 }
 
-void HELPER(uc_s390x_access_registers)(CPUS390XState *env)
+void QEMU_NORETURN s390_access_registers(CPUS390XState *env, uintptr_t ra)
 {
     CPUState *cs = env_cpu(env);
 
     env->uc->invalid_error = UC_ERR_EXCEPTION;
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
-    cpu_loop_exit_restore(cs, GETPC());
+    cpu_loop_exit_restore(cs, ra);
+}
+
+void HELPER(uc_s390x_access_registers)(CPUS390XState *env)
+{
+    s390_access_registers(env, GETPC());
 }
 
 void helper_uc_s390x_exit(CPUS390XState *env)

@@ -20,7 +20,8 @@
 /* Modified by NeverD contributors, 2026-12-25: SET CLOCK sets what STORE
  * CLOCK reads; STFL stores with an ordinary access.
  * Modified by NeverD contributors, 2026-12-26: TEST PENDING INTERRUPTION
- * finds none. */
+ * finds none.
+ * Modified by NeverD contributors, 2026-12-27: a prefix without memory. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -136,13 +137,17 @@ void HELPER(diag)(CPUS390XState *env, uint32_t r1, uint32_t r3, uint32_t num)
 /* Set Prefix */
 void HELPER(spx)(CPUS390XState *env, uint64_t a1)
 {
-    CPUState *cs = env_cpu(env);
-    uint32_t prefix = a1 & 0x7fffe000;
+    const uint32_t prefix = a1 & 0x7fffe000;
+
+    if (!mmu_absolute_addr_valid(env, prefix) ||
+        !mmu_absolute_addr_valid(env, prefix + TARGET_PAGE_SIZE)) {
+        tcg_s390_program_interrupt(env, PGM_ADDRESSING, GETPC());
+    }
 
     env->psa = prefix;
     HELPER_LOG("prefix: %#x\n", prefix);
-    tlb_flush_page(cs, 0);
-    tlb_flush_page(cs, TARGET_PAGE_SIZE);
+    /* What was at the old prefix, at the new one, and at zero moves. */
+    tlb_flush(env_cpu(env));
 }
 
 static void update_ckc_timer(CPUS390XState *env)

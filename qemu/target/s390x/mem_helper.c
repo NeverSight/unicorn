@@ -2288,20 +2288,26 @@ uint32_t HELPER(tprot)(CPUS390XState *env, uint64_t a1, uint64_t a2)
 }
 
 /* insert storage key extended */
+/* The number of the page whose storage key an instruction is about that has
+ * a real address. */
+static uint64_t storage_key_page(CPUS390XState *env, uint64_t address,
+                                 uintptr_t ra)
+{
+    address = mmu_real2abs(env, wrap_address(env, address));
+    if (!mmu_absolute_addr_valid(env, address)) {
+        tcg_s390_program_interrupt(env, PGM_ADDRESSING, ra);
+    }
+    return address / TARGET_PAGE_SIZE;
+}
+
 uint64_t HELPER(iske)(CPUS390XState *env, uint64_t r2)
 {
     S390SKeysState *ss = (S390SKeysState *)(&((S390CPU *)env->uc->cpu)->ss);
     S390SKeysClass *skeyclass = S390_SKEYS_GET_CLASS(ss);
-    uint64_t addr = wrap_address(env, r2);
+    const uint64_t page = storage_key_page(env, r2, GETPC());
     uint8_t key;
 
-#if 0
-    if (addr > ram_size) {
-        return 0;
-    }
-#endif
-
-    if (skeyclass->get_skeys(ss, addr / TARGET_PAGE_SIZE, 1, &key)) {
+    if (skeyclass->get_skeys(ss, page, 1, &key)) {
         return 0;
     }
     return key;
@@ -2312,17 +2318,10 @@ void HELPER(sske)(CPUS390XState *env, uint64_t r1, uint64_t r2)
 {
     S390SKeysState *ss = (S390SKeysState *)(&((S390CPU *)env->uc->cpu)->ss);
     S390SKeysClass *skeyclass = S390_SKEYS_GET_CLASS(ss);
-    uint64_t addr = wrap_address(env, r2);
-    uint8_t key;
+    const uint64_t page = storage_key_page(env, r2, GETPC());
+    uint8_t key = r1 & 0xfe; /* of seven bits */
 
-#if 0
-    if (addr > ram_size) {
-        return;
-    }
-#endif
-
-    key = (uint8_t) r1;
-    skeyclass->set_skeys(ss, addr / TARGET_PAGE_SIZE, 1, &key);
+    skeyclass->set_skeys(ss, page, 1, &key);
    /*
     * As we can only flush by virtual address and not all the entries
     * that point to a physical address we have to flush the whole TLB.
@@ -2335,22 +2334,17 @@ uint32_t HELPER(rrbe)(CPUS390XState *env, uint64_t r2)
 {
     S390SKeysState *ss = (S390SKeysState *)(&((S390CPU *)env->uc->cpu)->ss);
     S390SKeysClass *skeyclass = S390_SKEYS_GET_CLASS(ss);
+    const uint64_t page = storage_key_page(env, r2, GETPC());
     uint8_t re, key;
 
-#if 0
-    if (r2 > ram_size) {
-        return 0;
-    }
-#endif
-
-    if (skeyclass->get_skeys(ss, r2 / TARGET_PAGE_SIZE, 1, &key)) {
+    if (skeyclass->get_skeys(ss, page, 1, &key)) {
         return 0;
     }
 
     re = key & (SK_R | SK_C);
     key &= ~SK_R;
 
-    if (skeyclass->set_skeys(ss, r2 / TARGET_PAGE_SIZE, 1, &key)) {
+    if (skeyclass->set_skeys(ss, page, 1, &key)) {
         return 0;
     }
    /*
@@ -2537,28 +2531,47 @@ void HELPER(purge)(CPUS390XState *env)
 }
 
 /* load real address */
-uint64_t HELPER(lra)(CPUS390XState *env, uint64_t addr)
+uint64_t HELPER(lra)(CPUS390XState *env, uint64_t r1, uint64_t addr,
+                     uint32_t wide)
 {
-    uint64_t asc = env->psw.mask & PSW_MASK_ASC;
-    uint64_t ret, tec;
-    int flags, exc, cc;
+    const uint64_t asc = env->psw.mask & PSW_MASK_ASC;
+    const uint64_t unchanged = r1 & 0xffffffff00000000ull;
+    target_ulong real;
+    hwaddr entry;
+    bool outside;
+    int exc;
 
-    /* XXX incomplete - has more corner cases */
-    if (!(env->psw.mask & PSW_MASK_64) && (addr >> 32)) {
-        tcg_s390_program_interrupt(env, PGM_SPECIAL_OP, GETPC());
+    if (asc == PSW_ASC_ACCREG) {
+        s390_access_registers(env, GETPC());
     }
 
-    exc = mmu_translate(env, addr, 0, asc, &ret, &flags, &tec);
-    if (exc) {
-        cc = 3;
-        ret = exc | 0x80000000;
-    } else {
-        cc = 0;
-        ret |= addr & ~TARGET_PAGE_MASK;
+    exc = mmu_load_real_address(env, addr, asc, &real, &entry, &outside);
+    switch (exc) {
+    case 0:
+        if (!wide && real > INT32_MAX) {
+            tcg_s390_program_interrupt(env, PGM_SPECIAL_OP, GETPC());
+        }
+        env->cc_op = 0;
+        return wide ? real : unchanged | real;
+    case PGM_ADDRESSING:
+    case PGM_TRANS_SPEC:
+        tcg_s390_program_interrupt(env, exc, GETPC());
+    case PGM_SEGMENT_TRANS:
+    case PGM_PAGE_TRANS:
+        /* The address of the entry, one of 64 bits only if the entry is in
+         * its table; the exception's code if the entry is too far up. */
+        if (wide && !outside) {
+            env->cc_op = exc == PGM_SEGMENT_TRANS ? 1 : 2;
+            return entry;
+        }
+        if (entry <= INT32_MAX) {
+            env->cc_op = outside ? 3 : exc == PGM_SEGMENT_TRANS ? 1 : 2;
+            return unchanged | entry;
+        }
+        break;
     }
-
-    env->cc_op = cc;
-    return ret;
+    env->cc_op = 3;
+    return unchanged | 0x80000000 | exc;
 }
 
 /* load pair from quadword */

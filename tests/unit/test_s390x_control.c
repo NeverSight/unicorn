@@ -596,6 +596,252 @@ static void test_s390x_wait(void)
     RUN(Programs);
 }
 
+/* LURA, LURAG, STURA and STURG %r1,%r0: R0 has an address like any other
+ * register, one of a whole word */
+static void test_s390x_real_address(void)
+{
+    static const struct program Programs[] = {
+        {.name = "LURA",
+         .length = 4,
+         .code = {0xb2, 0x4b, 0x00, 0x10},
+         .before = {Data, UINT64_MAX},
+         .after = {Data, UINT64_C(0xffffffff01020304)},
+         .data = {1, 2, 3, 4, 5, 6, 7, 8}},
+        {.name = "LURAG",
+         .length = 4,
+         .code = {0xb9, 0x05, 0x00, 0x10},
+         .before = {Data, UINT64_MAX},
+         .after = {Data, UINT64_C(0x0102030405060708)},
+         .data = {1, 2, 3, 4, 5, 6, 7, 8}},
+        /* and LG %r2,0(%r4) */
+        {.name = "STURA",
+         .length = 10,
+         .code = {0xb2, 0x46, 0x00, 0x10, 0xe3, 0x20, 0x40, 0x00, 0x00, 0x04},
+         .before = {Data, UINT64_MAX},
+         .after = {Data, UINT64_MAX, UINT64_C(0xffffffff05060708)},
+         .data = {1, 2, 3, 4, 5, 6, 7, 8}},
+        {.name = "STURG",
+         .length = 10,
+         .code = {0xb9, 0x25, 0x00, 0x10, 0xe3, 0x20, 0x40, 0x00, 0x00, 0x04},
+         .before = {Data, UINT64_MAX},
+         .after = {Data, UINT64_MAX, UINT64_MAX},
+         .data = {1, 2, 3, 4, 5, 6, 7, 8}},
+        {.name = "LURA, half a word",
+         .length = 4,
+         .code = {0xb2, 0x4b, 0x00, 0x10},
+         .before = {Data + 2},
+         .after = {Data + 2},
+         .exception = true},
+        {.name = "LURAG, a word",
+         .length = 4,
+         .code = {0xb9, 0x05, 0x00, 0x10},
+         .before = {Data + 4},
+         .after = {Data + 4},
+         .exception = true},
+        {.name = "STURA, half a word",
+         .length = 4,
+         .code = {0xb2, 0x46, 0x00, 0x10},
+         .before = {Data + 2},
+         .after = {Data + 2},
+         .exception = true},
+        {.name = "STURG, a word",
+         .length = 4,
+         .code = {0xb9, 0x25, 0x00, 0x10},
+         .before = {Data + 4},
+         .after = {Data + 4},
+         .exception = true},
+    };
+
+    RUN(Programs);
+}
+
+/* SPX: the pages at zero and those at the prefix change places */
+static void test_s390x_prefix(void)
+{
+    static const struct program Programs[] = {
+        /* STG %r1,0(%r2); SPX 0(%r4); LG %r3,0(%r2); SPX 8(%r4);
+         * LG %r0,0(%r2) */
+        {.name = "a prefix and none again",
+         .length = 26,
+         .code = {0xe3, 0x10, 0x20, 0x00, 0x00, 0x24, 0xb2, 0x10, 0x40,
+                  0x00, 0xe3, 0x30, 0x20, 0x00, 0x00, 0x04, 0xb2, 0x10,
+                  0x40, 0x08, 0xe3, 0x00, 0x20, 0x00, 0x00, 0x04},
+         .before = {0, 0x1234, Spare, 7},
+         .after = {0x1234, 0x1234, Spare, 0},
+         .data = {0, 0, Spare >> 8}},
+        {.name = "a prefix without memory",
+         .length = 4,
+         .code = {0xb2, 0x10, 0x40, 0x00},
+         .data = {0, Memory >> 16},
+         .exception = true},
+    };
+
+    RUN(Programs);
+}
+
+/* SSKE %r1,%r2 and ISKE %r3,%r2 */
+static void test_s390x_storage_keys(void)
+{
+    static const struct program Programs[] = {
+        {.name = "a key has seven bits",
+         .length = 8,
+         .code = {0xb2, 0x2b, 0x00, 0x12, 0xb2, 0x29, 0x00, 0x32},
+         .before = {0, 0xff, Spare, 0x5555},
+         .after = {0, 0xff, Spare, 0x55fe}},
+        /* RRBE %r0,%r2 between them */
+        {.name = "an address of 31 bits",
+         .length = 12,
+         .code = {0xb2, 0x2b, 0x00, 0x12, 0xb2, 0x2a, 0x00, 0x02, 0xb2, 0x29,
+                  0x00, 0x32},
+         .before = {0, 0x06, UINT64_C(0xffffffff80000000) | Spare},
+         .after = {0, 0x06, UINT64_C(0xffffffff80000000) | Spare, 0x02},
+         .cc = 3,
+         .mask = AMODE31},
+        /* SPX 0(%r4); SSKE %r1,%r0; SPX 8(%r4); ISKE %r3,%r2 */
+        {.name = "real addresses",
+         .length = 16,
+         .code = {0xb2, 0x10, 0x40, 0x00, 0xb2, 0x2b, 0x00, 0x10, 0xb2, 0x10,
+                  0x40, 0x08, 0xb2, 0x29, 0x00, 0x32},
+         .before = {0, 0x16, Spare},
+         .after = {0, 0x16, Spare, 0x16},
+         .data = {0, 0, Spare >> 8}},
+        {.name = "ISKE without memory",
+         .length = 4,
+         .code = {0xb2, 0x29, 0x00, 0x32},
+         .before = {0, 0, Memory},
+         .after = {0, 0, Memory},
+         .exception = true},
+        {.name = "SSKE without memory",
+         .length = 4,
+         .code = {0xb2, 0x2b, 0x00, 0x12},
+         .before = {0, 0, Memory},
+         .after = {0, 0, Memory},
+         .exception = true},
+        {.name = "RRBE without memory",
+         .length = 4,
+         .code = {0xb2, 0x2a, 0x00, 0x02},
+         .before = {0, 0, Memory},
+         .after = {0, 0, Memory},
+         .exception = true},
+    };
+
+    RUN(Programs);
+}
+
+/* What LOAD REAL ADDRESS answers with, by the table at the end of its
+ * description: with DAT on or off, in the modes of 31 and 64 bits. */
+static void test_s390x_load_real_address(void)
+{
+    /* LRA %r1,0(%r2) and LRAG %r1,0(%r2) */
+    static const uint8_t Codes[2][6] = {{0xb1, 0x10, 0x20, 0x00},
+                                        {0xe3, 0x10, 0x20, 0x00, 0x00, 0x03}};
+    const uint64_t Far = UINT64_C(0x100000000), High = UINT64_C(5) << 32;
+    enum { Exception = -2 };
+    const struct {
+        const char *name;
+        uint64_t tables, address;
+        struct {
+            uint64_t result;
+            int cc;
+        } wide, narrow; /* LRAG, or 64 bits, and LRA with 31 */
+    } Cases[] = {
+        {"a page", Segments, 0x41123, {0x7123, 0}, {High | 0x7123, 0}},
+        {"a protected one", Segments, 0x43123, {0x9123, 0}, {High | 0x9123, 0}},
+        {"a real address behind 2 GB",
+         Segments,
+         0x42123,
+         {0x80000123u, 0},
+         {0, Exception}},
+        {"no page",
+         Segments,
+         0x50123,
+         {Table + 0x50 * 8, 2},
+         {High | (Table + 0x50 * 8), 2}},
+        {"no segment",
+         Segments,
+         0x500123,
+         {Segments + 5 * 8, 1},
+         {High | (Segments + 5 * 8), 1}},
+        {"no segment in the table",
+         Segments,
+         0x20000000,
+         {High | (Segments + 0x1000), 3},
+         {High | (Segments + 0x1000), 3}},
+        {"an entry with a bit set that must be zero",
+         Segments,
+         0x44123,
+         {0, Exception},
+         {0, Exception}},
+        {"a table without memory",
+         Segments,
+         0x600123,
+         {0, Exception},
+         {0, Exception}},
+        {"no segment, a table behind 2 GB",
+         Far,
+         0x100123,
+         {Far + 8, 1},
+         {High | 0x80000010u, 3}},
+        {"no segment in a table behind 2 GB",
+         Far,
+         0x20000000,
+         {High | 0x80000010u, 3},
+         {High | 0x80000010u, 3}},
+        {"no page, a table behind 2 GB",
+         Far,
+         0x200123,
+         {Far + 0x2000, 2},
+         {High | 0x80000011u, 3}},
+    };
+
+    /* LRA and LRAG in both modes with DAT on and off */
+    for (unsigned I = 0; I < 8 * sizeof(Cases) / sizeof(*Cases); I++) {
+        const bool Long = I & 1, Mode64 = I & 2, Dat = I & 4;
+        const bool Wide = Long || Mode64;
+        const uint64_t Expected =
+            Wide ? Cases[I / 8].wide.result : Cases[I / 8].narrow.result;
+        const int Expected_cc =
+            Wide ? Cases[I / 8].wide.cc : Cases[I / 8].narrow.cc;
+        const uint64_t Mask = (Mode64 ? AMODE64 : AMODE31) | (Dat ? DAT : 0) |
+                              CC(Expected_cc ^ 1);
+        const uint64_t R2 = Cases[I / 8].address, Before = High | 0x1234;
+        const uint64_t Tables = Cases[I / 8].tables;
+        const size_t Length = Long ? 6 : 4;
+        uc_engine *UC = start(Codes[Long], Length);
+        uint64_t R1 = Before, After;
+        uc_err Err;
+
+        write_word(UC, Table + 0x41 * 8, 0x7000);
+        write_word(UC, Table + 0x42 * 8, 0x80000000);
+        write_word(UC, Table + 0x43 * 8, 0x9200);
+        write_word(UC, Table + 0x44 * 8, 0x9800);
+        write_word(UC, Segments + 6 * 8, 0x1000000);
+        OK(uc_mem_map(UC, Far, 0x4000, UC_PROT_ALL));
+        write_word(UC, Far, Table);
+        write_word(UC, Far + 8, 0x20);
+        write_word(UC, Far + 16, Far + 0x2000);
+        write_word(UC, Far + 0x2000, 0x400);
+        OK(uc_reg_write(UC, UC_S390X_REG_CR1, &Tables));
+        OK(uc_reg_write(UC, UC_S390X_REG_R1, &R1));
+        OK(uc_reg_write(UC, UC_S390X_REG_R2, &R2));
+        OK(uc_reg_write(UC, UC_S390X_REG_PSWM, &Mask));
+        Err = uc_emu_start(UC, Code, Code + Length, 0, 0);
+        TEST_CHECK(Err ==
+                   (Expected_cc == Exception ? UC_ERR_EXCEPTION : UC_ERR_OK));
+        TEST_MSG("%s, %u: %s", Cases[I / 8].name, I % 8, uc_strerror(Err));
+        OK(uc_reg_read(UC, UC_S390X_REG_R1, &R1));
+        OK(uc_reg_read(UC, UC_S390X_REG_PSWM, &After));
+        if (Expected_cc == Exception) {
+            TEST_CHECK(R1 == Before && After == Mask);
+        } else {
+            TEST_CHECK(R1 == Expected && (After & CC(3)) == CC(Expected_cc));
+        }
+        TEST_MSG("%s, %u: %" PRIx64 ", condition code %d", Cases[I / 8].name,
+                 I % 8, R1, (int)(After >> 44) & 3);
+        OK(uc_close(UC));
+    }
+}
+
 TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
              {"test_s390x_extract_psw", test_s390x_extract_psw},
              {"test_s390x_execute_operands", test_s390x_execute_operands},
@@ -605,4 +851,8 @@ TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
              {"test_s390x_load_psw", test_s390x_load_psw},
              {"test_s390x_invalid_psw", test_s390x_invalid_psw},
              {"test_s390x_wait", test_s390x_wait},
+             {"test_s390x_real_address", test_s390x_real_address},
+             {"test_s390x_prefix", test_s390x_prefix},
+             {"test_s390x_storage_keys", test_s390x_storage_keys},
+             {"test_s390x_load_real_address", test_s390x_load_real_address},
              {NULL, NULL}};

@@ -3288,7 +3288,13 @@ static DisasJumpType op_lctlg(DisasContext *s, DisasOps *o)
 static DisasJumpType op_lra(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    gen_helper_lra(tcg_ctx, o->out, tcg_ctx->cpu_env, o->in2);
+    /* whether the result is one of 64 bits */
+    TCGv_i32 wide = tcg_const_i32(
+        tcg_ctx, s->insn->data || (s->base.tb->flags & FLAG_MASK_64));
+
+    gen_helper_lra(tcg_ctx, o->out, tcg_ctx->cpu_env,
+                   tcg_ctx->regs[get_field(s, r1)], o->in2, wide);
+    tcg_temp_free_i32(tcg_ctx, wide);
     set_cc_static(s);
     return DISAS_NEXT;
 }
@@ -3536,8 +3542,8 @@ static DisasJumpType op_lpq(DisasContext *s, DisasOps *o)
 static DisasJumpType op_lura(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    o->addr1 = get_address(s, 0, get_field(s, r2), 0);
-    tcg_gen_qemu_ld_tl(tcg_ctx, o->out, o->addr1, MMU_REAL_IDX, s->insn->data);
+    tcg_gen_qemu_ld_tl(tcg_ctx, o->out, o->in2, MMU_REAL_IDX,
+                       s->insn->data | MO_ALIGN);
     return DISAS_NEXT;
 }
 
@@ -4824,7 +4830,8 @@ static DisasJumpType op_spx(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_spx(tcg_ctx, tcg_ctx->cpu_env, o->in2);
-    return DISAS_NEXT;
+    /* The next instruction may be a different one. */
+    return DISAS_PC_STALE;
 }
 
 /* There are no subchannels, channel paths and PCI functions here, and the
@@ -4992,8 +4999,8 @@ static DisasJumpType op_stnosm(DisasContext *s, DisasOps *o)
 static DisasJumpType op_stura(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    o->addr1 = get_address(s, 0, get_field(s, r2), 0);
-    tcg_gen_qemu_st_tl(tcg_ctx, o->in1, o->addr1, MMU_REAL_IDX, s->insn->data);
+    tcg_gen_qemu_st_tl(tcg_ctx, o->in1, o->in2, MMU_REAL_IDX,
+                       s->insn->data | MO_ALIGN);
 
     if (s->base.tb->flags & FLAG_MASK_PER) {
         update_psw_addr(s);
