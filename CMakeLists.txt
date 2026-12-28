@@ -1305,6 +1305,7 @@ if(UNICORN_HAS_X86)
         test_x86_vector_load_faults
         test_x86_vector_store_faults
         test_x86_exit_reuse
+        test_x86_large_page
         test_x86_run_timer
         test_x86_real_mode_limits
         test_x86_rotate_flags
@@ -1352,7 +1353,7 @@ if(UNICORN_HAS_ARM)
     set(UNICORN_SAMPLE_FILE ${UNICORN_SAMPLE_FILE} sample_arm)
     target_link_libraries(arm-softmmu PRIVATE unicorn-common)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm test_arm_cp_regs test_arm_alignment test_arm_vcmla test_arm_be32_data test_arm_m_exception_return test_arm_neon_align test_arm_neon_decode test_arm_t32)
-    list(APPEND UNICORN_TEST_FILE test_arm_it_stops test_arm_mpu)
+    list(APPEND UNICORN_TEST_FILE test_arm_it_stops test_arm_mpu test_arm_system)
 endif()
 if(UNICORN_HAS_AARCH64)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_ARM64)
@@ -1361,7 +1362,8 @@ if(UNICORN_HAS_AARCH64)
     target_link_libraries(aarch64-softmmu PRIVATE unicorn-common)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm64 test_arm64_pauth_load test_arm64_state_writes test_arm64_fp16_decode test_arm64_sys_hook_skip test_arm64_acquire_release_align test_arm64_sbo_fields test_arm64_fp16_simd test_arm64_cssc)
     list(APPEND UNICORN_TEST_FILE test_arm64_sve_division)
-    list(APPEND UNICORN_TEST_FILE test_arm64_dc_zva test_arm64_el1)
+    list(APPEND UNICORN_TEST_FILE test_arm64_dc_zva test_arm64_el1
+         test_arm64_system)
 endif()
 if(UNICORN_HAS_M68K)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_M68K)

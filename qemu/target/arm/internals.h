@@ -1,6 +1,10 @@
 /*
  * QEMU ARM CPU -- internal functions and types
  * Modified by NeverD contributors, 2026-12-19: unsigned syndrome encoding.
+ * Modified by NeverD contributors, 2026-12-27: domain faults in the long
+ * format; the syndrome of a misaligned PC; the MMU index of an AArch32 EL3
+ * with PAN; the syndrome of the illegal execution state; the syndrome of a
+ * trapped BXJ.
  *
  * Copyright (c) 2014 Linaro Ltd
  *
@@ -271,6 +275,7 @@ enum arm_exception_class {
     EC_ADVSIMDFPACCESSTRAP    = 0x07,
     EC_FPIDTRAP               = 0x08,
     EC_PACTRAP                = 0x09,
+    EC_BXJTRAP                = 0x0a,
     EC_CP14RRTTRAP            = 0x0c,
     EC_BTITRAP                = 0x0d,
     EC_ILLEGALSTATE           = 0x0e,
@@ -325,6 +330,16 @@ static inline uint32_t syn_get_ec(uint32_t syn)
 static inline uint32_t syn_uncategorized(void)
 {
     return (EC_UNCATEGORIZED << ARM_EL_EC_SHIFT) | ARM_EL_IL;
+}
+
+static inline uint32_t syn_illegalstate(void)
+{
+    return ((uint32_t)EC_ILLEGALSTATE << ARM_EL_EC_SHIFT) | ARM_EL_IL;
+}
+
+static inline uint32_t syn_pcalignment(void)
+{
+    return ((uint32_t)EC_PCALIGNMENT << ARM_EL_EC_SHIFT) | ARM_EL_IL;
 }
 
 static inline uint32_t syn_aa64_svc(uint32_t imm16)
@@ -444,6 +459,12 @@ static inline uint32_t syn_sve_access_trap(void)
 static inline uint32_t syn_pactrap(void)
 {
     return EC_PACTRAP << ARM_EL_EC_SHIFT;
+}
+
+static inline uint32_t syn_bxjtrap(int cv, int cond, int rm)
+{
+    return (EC_BXJTRAP << ARM_EL_EC_SHIFT) | ARM_EL_IL | (cv << 24) |
+           (cond << 20) | rm;
 }
 
 static inline uint32_t syn_btitrap(int btype)
@@ -709,6 +730,11 @@ static inline uint32_t arm_fi_to_lfsc(ARMMMUFaultInfo *fi)
     case ARMFault_Permission:
         fsc = (fi->level & 3) | (0x3 << 2);
         break;
+    case ARMFault_Domain:
+        /* The short descriptors have domains. An address translation
+         * instruction can report their faults in this format. */
+        fsc = 0x3c | (fi->level & 3);
+        break;
     case ARMFault_Translation:
         fsc = (fi->level & 3) | (0x1 << 2);
         break;
@@ -888,6 +914,7 @@ static inline bool regime_is_secure(CPUARMState *env, ARMMMUIdx mmu_idx)
     case ARMMMUIdx_MUser:
         return false;
     case ARMMMUIdx_SE3:
+    case ARMMMUIdx_SE3_PAN:
     case ARMMMUIdx_SE10_0:
     case ARMMMUIdx_SE10_1:
     case ARMMMUIdx_SE10_1_PAN:
@@ -910,6 +937,7 @@ static inline bool regime_is_pan(CPUARMState *env, ARMMMUIdx mmu_idx)
     case ARMMMUIdx_E10_1_PAN:
     case ARMMMUIdx_E20_2_PAN:
     case ARMMMUIdx_SE10_1_PAN:
+    case ARMMMUIdx_SE3_PAN:
         return true;
     default:
         return false;

@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-27: system registers are looked up
+   by the CPU; SCTLR.A; the illegal execution state. */
 #ifndef TARGET_ARM_TRANSLATE_H
 #define TARGET_ARM_TRANSLATE_H
 
@@ -25,6 +27,8 @@ typedef struct DisasContext {
     int thumb;
     int sctlr_b;
     MemOp be_data;
+    bool align_mem; /* SCTLR.A asks for aligned loads and stores */
+    bool pstate_il; /* the illegal execution state */
     int user;
     ARMMMUIdx mmu_idx; /* MMU index to use for normal loads/stores */
     uint8_t tbii;      /* TBI1|TBI0 for insns */
@@ -52,7 +56,7 @@ typedef struct DisasContext {
     int current_el;
     /* Debug target exception level for single-step exceptions */
     int debug_target_el;
-    GHashTable *cp_regs;
+    ARMCPU *cpu;       /* whose system registers they are */
     uint64_t features; /* CPU features bits */
     /* Because unallocated encodings generate different exception syndrome
      * information from traps due to FP being disabled, we can't do a single
@@ -98,6 +102,13 @@ typedef struct DisasContext {
     // Unicorn
     struct uc_struct *uc;
 } DisasContext;
+
+/* The alignment of an access whose instruction asks for none: that of its size
+ * with SCTLR.A. */
+static inline MemOp align_memop(const DisasContext *s, MemOp memop)
+{
+    return s->align_mem && !(memop & MO_AMASK) ? memop | MO_ALIGN : memop;
+}
 
 typedef struct DisasCompare {
     TCGCond cond;

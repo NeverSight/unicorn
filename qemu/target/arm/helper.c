@@ -9,7 +9,14 @@
 /* Modified by NeverD contributors, 2026-12-23: ID_AA64ISAR2_EL1 reads the
    CPU's value.
    Modified by NeverD contributors, 2026-12-27: subregions inside a page; TLBI
-   by address with tags; addresses while EL1 has no MMU. */
+   by address with tags; addresses while EL1 has no MMU; registers of wildcards
+   are made when they are looked up; registers of Hyp mode; the modes and PMCR
+   that the API writes; the secure state has no EL2; SCTLR.A; PAN, WXN, UWXN
+   and SIF in AArch32 state; the walk of the long descriptors; the size of a
+   page of two stages; what address translation instructions report; the
+   illegal execution state; the registers of the debug architecture; the
+   identification registers of the models; the performance counters count; the
+   traps to EL2; the generic timers. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -34,11 +41,11 @@
 
 #define ARM_CPU_FREQ 1000000000 /* FIXME: 1 GHz, should be configurable */
 
-static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
+static bool get_phys_addr_lpae(CPUARMState *env, uint64_t address,
                                MMUAccessType access_type, ARMMMUIdx mmu_idx,
                                hwaddr *phys_ptr, MemTxAttrs *txattrs, int *prot,
-                               target_ulong *page_size_ptr,
-                               ARMMMUFaultInfo *fi, ARMCacheAttrs *cacheattrs);
+                               target_ulong *page_size_ptr, ARMMMUFaultInfo *fi,
+                               ARMCacheAttrs *cacheattrs);
 
 static void switch_mode(CPUARMState *env, int mode);
 static uint32_t regime_el(CPUARMState *env, ARMMMUIdx mmu_idx);
@@ -84,32 +91,15 @@ uint64_t read_raw_cp_reg(CPUARMState *env, const ARMCPRegInfo *ri)
     }
 }
 
-/*
- * Some registers are not accessible if EL3.NS=0 and EL3 is using AArch32 but
- * they are accessible when EL3 is using AArch64 regardless of EL3.NS.
- *
- * access_el3_aa32ns: Used to check AArch32 register views.
- * access_el3_aa32ns_aa64any: Used to check both AArch32/64 register views.
- */
+/* Some registers are not accessible from an EL3 that uses AArch32 while
+ * SCR.NS is 0. Hyp mode has them, whatever EL3 uses. */
 static CPAccessResult access_el3_aa32ns(CPUARMState *env,
                                         const ARMCPRegInfo *ri,
                                         bool isread)
 {
-    bool secure = arm_is_secure_below_el3(env);
-
-    assert(!arm_el_is_aa64(env, 3));
-    if (secure) {
+    if (!is_a64(env) && arm_current_el(env) == 3 &&
+        arm_is_secure_below_el3(env)) {
         return CP_ACCESS_TRAP_UNCATEGORIZED;
-    }
-    return CP_ACCESS_OK;
-}
-
-static CPAccessResult access_el3_aa32ns_aa64any(CPUARMState *env,
-                                                const ARMCPRegInfo *ri,
-                                                bool isread)
-{
-    if (!arm_el_is_aa64(env, 3)) {
-        return access_el3_aa32ns(env, ri, isread);
     }
     return CP_ACCESS_OK;
 }
@@ -777,13 +767,13 @@ static const ARMCPRegInfo v6_cp_reginfo[] = {
 
 static inline uint32_t pmu_num_counters(CPUARMState *env)
 {
-  return (env->cp15.c9_pmcr & PMCRN_MASK) >> PMCRN_SHIFT;
+    return (env_archcpu(env)->isar.reset_pmcr_el0 & PMCRN_MASK) >> PMCRN_SHIFT;
 }
 
 /* Bits allowed to be set/cleared for PMCNTEN* and PMINTEN* */
 static inline uint64_t pmu_counter_mask(CPUARMState *env)
 {
-  return (1 << 31) | ((1 << pmu_num_counters(env)) - 1);
+    return (1ULL << 31) | ((1ULL << pmu_num_counters(env)) - 1);
 }
 
 typedef struct pm_event {
@@ -992,6 +982,18 @@ static CPAccessResult pmreg_access(CPUARMState *env, const ARMCPRegInfo *ri,
     return CP_ACCESS_OK;
 }
 
+static CPAccessResult pmreg_access_pmcr(CPUARMState *env,
+                                        const ARMCPRegInfo *ri, bool isread)
+{
+    CPAccessResult result = pmreg_access(env, ri, isread);
+
+    if (result == CP_ACCESS_OK && arm_current_el(env) < 2 &&
+        (env->cp15.mdcr_el2 & MDCR_TPMCR) && !arm_is_secure_below_el3(env)) {
+        return CP_ACCESS_TRAP_EL2;
+    }
+    return result;
+}
+
 static CPAccessResult pmreg_access_xevcntr(CPUARMState *env,
                                            const ARMCPRegInfo *ri,
                                            bool isread)
@@ -1075,16 +1077,13 @@ static bool pmu_counter_enabled(CPUARMState *env, uint8_t counter)
     }
     enabled = e && (env->cp15.c9_pmcnten & (1ULL << counter));
 
-    if (!secure) {
-        if (el == 2 && (counter < (hpmn & 0x7) || counter == 31)) {
-            prohibited = env->cp15.mdcr_el2 & MDCR_HPMD;
-        } else {
-            prohibited = false;
-        }
-    } else {
-        prohibited = arm_feature(env, ARM_FEATURE_EL3) &&
-           (env->cp15.mdcr_el3 & MDCR_SPME);
-    }
+    /*
+     * The secure state counts, whatever MDCR_EL3.SPME says: on cores before
+     * Armv8.2 the signal SPNIDEN permits it as well, and like the others it
+     * is taken to be high. See aa32_generate_debug_exceptions().
+     */
+    prohibited = el == 2 && (counter < hpmn || counter == 31) &&
+                 (env->cp15.mdcr_el2 & MDCR_HPMD);
 
     if (prohibited && counter == 31) {
         prohibited = env->cp15.c9_pmcr & PMCRDP;
@@ -1129,6 +1128,15 @@ static bool pmu_counter_enabled(CPUARMState *env, uint8_t counter)
 }
 
 /*
+ * PMCR.D has the cycle counter tick once every 64 cycles, unless PMCR.LC makes
+ * it a counter of 64 bits.
+ */
+static bool pmccntr_clockdiv_enabled(CPUARMState *env)
+{
+    return (env->cp15.c9_pmcr & (PMCRD | PMCRLC)) == PMCRD;
+}
+
+/*
  * Ensure c15_ccnt is the guest-visible count so that operations such as
  * enabling/disabling the counter or filtering, modifying the count itself,
  * etc. can be done logically. This is essentially a no-op if the counter is
@@ -1140,17 +1148,19 @@ static void pmccntr_op_start(CPUARMState *env)
 
     if (pmu_counter_enabled(env, 31)) {
         uint64_t eff_cycles = cycles;
-        if (env->cp15.c9_pmcr & PMCRD) {
+        if (pmccntr_clockdiv_enabled(env)) {
             /* Increment once every 64 processor clock cycles */
             eff_cycles /= 64;
         }
 
         uint64_t new_pmccntr = eff_cycles - env->cp15.c15_ccnt_delta;
 
-        uint64_t overflow_mask = env->cp15.c9_pmcr & PMCRLC ? \
-                                 1ull << 63 : 1ull << 31;
-        if (env->cp15.c15_ccnt & ~new_pmccntr & overflow_mask) {
-            env->cp15.c9_pmovsr |= (1 << 31);
+        /* Unicorn: no timer looks at the counter when it overflows, so more
+         * than half of its range can have gone by. */
+        if (env->cp15.c9_pmcr & PMCRLC
+                ? new_pmccntr < env->cp15.c15_ccnt
+                : new_pmccntr >> 32 != env->cp15.c15_ccnt >> 32) {
+            env->cp15.c9_pmovsr |= 1ULL << 31;
         }
 
         env->cp15.c15_ccnt = new_pmccntr;
@@ -1165,30 +1175,15 @@ static void pmccntr_op_start(CPUARMState *env)
  */
 static void pmccntr_op_finish(CPUARMState *env)
 {
-#if 0
+    /* Unicorn: no timer for the next overflow, there is no interrupt of it */
     if (pmu_counter_enabled(env, 31)) {
-        /* Calculate when the counter will next overflow */
-        uint64_t remaining_cycles = -env->cp15.c15_ccnt;
-        if (!(env->cp15.c9_pmcr & PMCRLC)) {
-            remaining_cycles = (uint32_t)remaining_cycles;
-        }
-        int64_t overflow_in = cycles_ns_per(remaining_cycles);
-
-        if (overflow_in > 0) {
-            int64_t overflow_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                overflow_in;
-            ARMCPU *cpu = env_archcpu(env);
-            timer_mod_anticipate_ns(cpu->pmu_timer, overflow_at);
-        }
-
         uint64_t prev_cycles = env->cp15.c15_ccnt_delta;
-        if (env->cp15.c9_pmcr & PMCRD) {
+        if (pmccntr_clockdiv_enabled(env)) {
             /* Increment once every 64 processor clock cycles */
             prev_cycles /= 64;
         }
         env->cp15.c15_ccnt_delta = prev_cycles - env->cp15.c15_ccnt;
     }
-#endif
 }
 
 static void pmevcntr_op_start(CPUARMState *env, uint8_t counter)
@@ -1202,37 +1197,22 @@ static void pmevcntr_op_start(CPUARMState *env, uint8_t counter)
     }
 
     if (pmu_counter_enabled(env, counter)) {
-        uint32_t new_pmevcntr = count - env->cp15.c14_pmevcntr_delta[counter];
+        uint64_t new_pmevcntr = count - env->cp15.c14_pmevcntr_delta[counter];
 
-        if (env->cp15.c14_pmevcntr[counter] & ~new_pmevcntr & INT32_MIN) {
+        if (new_pmevcntr >> 32) {
             env->cp15.c9_pmovsr |= (1ULL << counter);
         }
-        env->cp15.c14_pmevcntr[counter] = new_pmevcntr;
+        env->cp15.c14_pmevcntr[counter] = (uint32_t)new_pmevcntr;
     }
     env->cp15.c14_pmevcntr_delta[counter] = count;
 }
 
 static void pmevcntr_op_finish(CPUARMState *env, uint8_t counter)
 {
-#if 0
     if (pmu_counter_enabled(env, counter)) {
-        uint16_t event = env->cp15.c14_pmevtyper[counter] & PMXEVTYPER_EVTCOUNT;
-        uint16_t event_idx = supported_event_map[event];
-        uint64_t delta = UINT32_MAX -
-            (uint32_t)env->cp15.c14_pmevcntr[counter] + 1;
-        int64_t overflow_in = pm_events[event_idx].ns_per_count(delta);
-
-        if (overflow_in > 0) {
-            int64_t overflow_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                overflow_in;
-            ARMCPU *cpu = env_archcpu(env);
-            timer_mod_anticipate_ns(cpu->pmu_timer, overflow_at);
-        }
-
         env->cp15.c14_pmevcntr_delta[counter] -=
             env->cp15.c14_pmevcntr[counter];
     }
-#endif
 }
 
 void pmu_op_start(CPUARMState *env)
@@ -1253,14 +1233,25 @@ void pmu_op_finish(CPUARMState *env)
     }
 }
 
+/* Whether a counter is on, which no change of the exception level alters */
+static bool pmu_in_use(CPUARMState *env)
+{
+    return env->cp15.c9_pmcnten &&
+           ((env->cp15.c9_pmcr & PMCRE) || (env->cp15.mdcr_el2 & MDCR_HPME));
+}
+
 void pmu_pre_el_change(ARMCPU *cpu, void *ignored)
 {
-    pmu_op_start(&cpu->env);
+    if (pmu_in_use(&cpu->env)) {
+        pmu_op_start(&cpu->env);
+    }
 }
 
 void pmu_post_el_change(ARMCPU *cpu, void *ignored)
 {
-    pmu_op_finish(&cpu->env);
+    if (pmu_in_use(&cpu->env)) {
+        pmu_op_finish(&cpu->env);
+    }
 }
 
 void arm_pmu_timer_cb(void *opaque)
@@ -1298,6 +1289,29 @@ static void pmcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     env->cp15.c9_pmcr |= (value & PMCR_WRITEABLE_MASK);
 
     pmu_op_finish(env);
+}
+
+/* The API changes the bits that a program can change, without what a program
+ * does with them. The number of counters is one of the others. */
+static void pmcr_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
+                          uint64_t value)
+{
+    pmu_op_start(env);
+    env->cp15.c9_pmcr = (env->cp15.c9_pmcr & ~(uint64_t)PMCR_WRITEABLE_MASK) |
+                        (value & PMCR_WRITEABLE_MASK);
+    pmu_op_finish(env);
+}
+
+static uint64_t pmcr_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    uint64_t pmcr = env->cp15.c9_pmcr;
+
+    /* EL2 has the levels below it see the counters that it leaves to them. */
+    if (arm_current_el(env) < 2 && arm_feature(env, ARM_FEATURE_EL2) &&
+        !arm_is_secure(env)) {
+        pmcr = deposit64(pmcr, PMCRN_SHIFT, 5, env->cp15.mdcr_el2 & MDCR_HPMN);
+    }
+    return pmcr;
 }
 
 static void pmswinc_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -1393,22 +1407,44 @@ static uint64_t pmccfiltr_read_a32(CPUARMState *env, const ARMCPRegInfo *ri)
 static void pmcntenset_write(CPUARMState *env, const ARMCPRegInfo *ri,
                             uint64_t value)
 {
+    pmu_op_start(env);
     value &= pmu_counter_mask(env);
     env->cp15.c9_pmcnten |= value;
+    pmu_op_finish(env);
 }
 
 static void pmcntenclr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                              uint64_t value)
 {
+    pmu_op_start(env);
     value &= pmu_counter_mask(env);
     env->cp15.c9_pmcnten &= ~value;
+    pmu_op_finish(env);
+}
+
+static void pmcnten_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
+                             uint64_t value)
+{
+    pmu_op_start(env);
+    env->cp15.c9_pmcnten = value & pmu_counter_mask(env);
+    pmu_op_finish(env);
+}
+
+/* An overflow is noted when the counters are looked at. */
+static uint64_t pmovsr_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    pmu_op_start(env);
+    pmu_op_finish(env);
+    return env->cp15.c9_pmovsr;
 }
 
 static void pmovsr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                          uint64_t value)
 {
+    pmu_op_start(env);
     value &= pmu_counter_mask(env);
     env->cp15.c9_pmovsr &= ~value;
+    pmu_op_finish(env);
 }
 
 static void pmovsset_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -1416,6 +1452,14 @@ static void pmovsset_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     value &= pmu_counter_mask(env);
     env->cp15.c9_pmovsr |= value;
+}
+
+static void pmovs_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
+                           uint64_t value)
+{
+    pmu_op_start(env);
+    env->cp15.c9_pmovsr = value & pmu_counter_mask(env);
+    pmu_op_finish(env);
 }
 
 static void pmevtyper_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -1476,29 +1520,6 @@ static void pmevtyper_writefn(CPUARMState *env, const ARMCPRegInfo *ri,
     pmevtyper_write(env, ri, value, counter);
 }
 
-static void pmevtyper_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
-                               uint64_t value)
-{
-    uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
-    env->cp15.c14_pmevtyper[counter] = value;
-
-    /*
-     * pmevtyper_rawwrite is called between a pair of pmu_op_start and
-     * pmu_op_finish calls when loading saved state for a migration. Because
-     * we're potentially updating the type of event here, the value written to
-     * c14_pmevcntr_delta by the preceeding pmu_op_start call may be for a
-     * different counter type. Therefore, we need to set this value to the
-     * current count for the counter type we're writing so that pmu_op_finish
-     * has the correct count for its calculation.
-     */
-    uint16_t event = value & PMXEVTYPER_EVTCOUNT;
-    if (event_supported(event)) {
-        uint16_t event_idx = supported_event_map[event];
-        env->cp15.c14_pmevcntr_delta[counter] =
-            pm_events[event_idx].get_count(env);
-    }
-}
-
 static uint64_t pmevtyper_readfn(CPUARMState *env, const ARMCPRegInfo *ri)
 {
     uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
@@ -1557,22 +1578,6 @@ static uint64_t pmevcntr_readfn(CPUARMState *env, const ARMCPRegInfo *ri)
 {
     uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
     return pmevcntr_read(env, ri, counter);
-}
-
-static void pmevcntr_rawwrite(CPUARMState *env, const ARMCPRegInfo *ri,
-                             uint64_t value)
-{
-    uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
-    assert(counter < pmu_num_counters(env));
-    env->cp15.c14_pmevcntr[counter] = value;
-    pmevcntr_write(env, ri, value, counter);
-}
-
-static uint64_t pmevcntr_rawread(CPUARMState *env, const ARMCPRegInfo *ri)
-{
-    uint8_t counter = ((ri->crm & 3) << 3) | (ri->opc2 & 7);
-    assert(counter < pmu_num_counters(env));
-    return env->cp15.c14_pmevcntr[counter];
 }
 
 static void pmxevcntr_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -1735,16 +1740,6 @@ static CPAccessResult access_aa64_tid1(CPUARMState *env, const ARMCPRegInfo *ri,
     return CP_ACCESS_OK;
 }
 
-static CPAccessResult access_aa32_tid1(CPUARMState *env, const ARMCPRegInfo *ri,
-                                       bool isread)
-{
-    if (arm_feature(env, ARM_FEATURE_V8)) {
-        return access_aa64_tid1(env, ri, isread);
-    }
-
-    return CP_ACCESS_OK;
-}
-
 static const ARMCPRegInfo v7_cp_reginfo[] = {
     /* the old v6 WFI, UNPREDICTABLE in v7 but we choose to NOP */
     { .name = "NOP", .cp = 15, .crn = 7, .crm = 0, .opc1 = 0, .opc2 = 4,
@@ -1765,12 +1760,12 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
       .fieldoffset = offsetoflow32(CPUARMState, cp15.c9_pmcnten),
       .writefn = pmcntenset_write,
       .accessfn = pmreg_access,
-      .raw_writefn = raw_write },
+      .raw_writefn = pmcnten_rawwrite },
     { .name = "PMCNTENSET_EL0", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 3, .crn = 9, .crm = 12, .opc2 = 1,
       .access = PL0_RW, .accessfn = pmreg_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c9_pmcnten), .resetvalue = 0,
-      .writefn = pmcntenset_write, .raw_writefn = raw_write },
+      .writefn = pmcntenset_write, .raw_writefn = pmcnten_rawwrite },
     { .name = "PMCNTENCLR", .cp = 15, .crn = 9, .crm = 12, .opc1 = 0, .opc2 = 2,
       .access = PL0_RW,
       .fieldoffset = offsetoflow32(CPUARMState, cp15.c9_pmcnten),
@@ -1786,16 +1781,16 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
     { .name = "PMOVSR", .cp = 15, .crn = 9, .crm = 12, .opc1 = 0, .opc2 = 3,
       .access = PL0_RW, .type = ARM_CP_IO,
       .fieldoffset = offsetoflow32(CPUARMState, cp15.c9_pmovsr),
-      .accessfn = pmreg_access,
+      .accessfn = pmreg_access, .readfn = pmovsr_read,
       .writefn = pmovsr_write,
-      .raw_writefn = raw_write },
+      .raw_writefn = pmovs_rawwrite },
     { .name = "PMOVSCLR_EL0", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 3, .crn = 9, .crm = 12, .opc2 = 3,
       .access = PL0_RW, .accessfn = pmreg_access,
       .type = ARM_CP_ALIAS | ARM_CP_IO,
       .fieldoffset = offsetof(CPUARMState, cp15.c9_pmovsr),
-      .writefn = pmovsr_write,
-      .raw_writefn = raw_write },
+      .readfn = pmovsr_read, .writefn = pmovsr_write,
+      .raw_writefn = pmovs_rawwrite },
     { .name = "PMSWINC", .cp = 15, .crn = 9, .crm = 12, .opc1 = 0, .opc2 = 4,
       .access = PL0_W, .accessfn = pmreg_access_swinc,
       .type = ARM_CP_NO_RAW | ARM_CP_IO,
@@ -1824,8 +1819,7 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
       .access = PL0_RW, .accessfn = pmreg_access_ccntr,
       .type = ARM_CP_IO,
       .fieldoffset = offsetof(CPUARMState, cp15.c15_ccnt),
-      .readfn = pmccntr_read, .writefn = pmccntr_write,
-      .raw_readfn = raw_read, .raw_writefn = raw_write, },
+      .readfn = pmccntr_read, .writefn = pmccntr_write, },
     { .name = "PMCCFILTR", .cp = 15, .opc1 = 0, .crn = 14, .crm = 15, .opc2 = 7,
       .writefn = pmccfiltr_write_a32, .readfn = pmccfiltr_read_a32,
       .access = PL0_RW, .accessfn = pmreg_access,
@@ -1833,7 +1827,7 @@ static const ARMCPRegInfo v7_cp_reginfo[] = {
       .resetvalue = 0, },
     { .name = "PMCCFILTR_EL0", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 3, .crn = 14, .crm = 15, .opc2 = 7,
-      .writefn = pmccfiltr_write, .raw_writefn = raw_write,
+      .writefn = pmccfiltr_write,
       .access = PL0_RW, .accessfn = pmreg_access,
       .type = ARM_CP_IO,
       .fieldoffset = offsetof(CPUARMState, cp15.pmccfiltr_el0),
@@ -2015,15 +2009,15 @@ static const ARMCPRegInfo pmovsset_cp_reginfo[] = {
       .access = PL0_RW, .accessfn = pmreg_access,
       .type = ARM_CP_ALIAS | ARM_CP_IO,
       .fieldoffset = offsetoflow32(CPUARMState, cp15.c9_pmovsr),
-      .writefn = pmovsset_write,
-      .raw_writefn = raw_write },
+      .readfn = pmovsr_read, .writefn = pmovsset_write,
+      .raw_writefn = pmovs_rawwrite },
     { .name = "PMOVSSET_EL0", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 3, .crn = 9, .crm = 14, .opc2 = 3,
       .access = PL0_RW, .accessfn = pmreg_access,
       .type = ARM_CP_ALIAS | ARM_CP_IO,
       .fieldoffset = offsetof(CPUARMState, cp15.c9_pmovsr),
-      .writefn = pmovsset_write,
-      .raw_writefn = raw_write },
+      .readfn = pmovsr_read, .writefn = pmovsset_write,
+      .raw_writefn = pmovs_rawwrite },
     REGINFO_SENTINEL
 };
 
@@ -2034,20 +2028,37 @@ static void teecr_write(CPUARMState *env, const ARMCPRegInfo *ri,
     env->teecr = value;
 }
 
+/* A bit of HSTR that traps registers of coprocessor 14 to EL2 */
+static CPAccessResult access_hstr(CPUARMState *env, uint32_t bit)
+{
+    if (arm_current_el(env) < 2 && !arm_is_secure_below_el3(env) &&
+        (env->cp15.hstr_el2 & bit)) {
+        return CP_ACCESS_TRAP_EL2;
+    }
+    return CP_ACCESS_OK;
+}
+
+/* HSTR.TTEE only exists in v7, and v8 has no ThumbEE. */
+static CPAccessResult teecr_access(CPUARMState *env, const ARMCPRegInfo *ri,
+                                   bool isread)
+{
+    return access_hstr(env, HSTR_TTEE);
+}
+
 static CPAccessResult teehbr_access(CPUARMState *env, const ARMCPRegInfo *ri,
                                     bool isread)
 {
     if (arm_current_el(env) == 0 && (env->teecr & 1)) {
         return CP_ACCESS_TRAP;
     }
-    return CP_ACCESS_OK;
+    return access_hstr(env, HSTR_TTEE);
 }
 
 static const ARMCPRegInfo t2ee_cp_reginfo[] = {
     { .name = "TEECR", .cp = 14, .crn = 0, .crm = 0, .opc1 = 6, .opc2 = 0,
       .access = PL1_RW, .fieldoffset = offsetof(CPUARMState, teecr),
       .resetvalue = 0,
-      .writefn = teecr_write },
+      .writefn = teecr_write, .accessfn = teecr_access },
     { .name = "TEEHBR", .cp = 14, .crn = 1, .crm = 0, .opc1 = 6, .opc2 = 0,
       .access = PL0_RW, .fieldoffset = offsetof(CPUARMState, teehbr),
       .accessfn = teehbr_access, .resetvalue = 0 },
@@ -2154,10 +2165,9 @@ static CPAccessResult gt_counter_access(CPUARMState *env, int timeridx,
                 return CP_ACCESS_TRAP_EL2;
             }
         } else {
-            /* If HCR_EL2.<E2H> == 0: check CNTHCTL_EL2.EL1PCEN. */
-            if (arm_feature(env, ARM_FEATURE_EL2) &&
-                timeridx == GTIMER_PHYS && !secure &&
-                !extract32(env->cp15.cnthctl_el2, 1, 1)) {
+            /* If HCR_EL2.<E2H> == 0: check CNTHCTL_EL2.EL1PCTEN. */
+            if (arm_feature(env, ARM_FEATURE_EL2) && timeridx == GTIMER_PHYS &&
+                !secure && !extract32(env->cp15.cnthctl_el2, 0, 1)) {
                 return CP_ACCESS_TRAP_EL2;
             }
         }
@@ -2379,11 +2389,22 @@ static void gt_cval_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           int timeridx,
                           uint64_t value)
 {
-#if 0
-    trace_arm_gt_cval_write(timeridx, value);
     env->cp15.c14_timer[timeridx].cval = value;
     gt_recalc_timer(env_archcpu(env), timeridx);
-#endif
+}
+
+static uint64_t do_tval_read(CPUARMState *env, int timeridx, uint64_t offset)
+{
+    return (uint32_t)(env->cp15.c14_timer[timeridx].cval -
+                      (gt_get_countervalue(env) - offset));
+}
+
+static void do_tval_write(CPUARMState *env, int timeridx, uint64_t value,
+                          uint64_t offset)
+{
+    env->cp15.c14_timer[timeridx].cval =
+        gt_get_countervalue(env) - offset + sextract64(value, 0, 32);
+    gt_recalc_timer(env_archcpu(env), timeridx);
 }
 
 static uint64_t gt_tval_read(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2393,13 +2414,11 @@ static uint64_t gt_tval_read(CPUARMState *env, const ARMCPRegInfo *ri,
 
     switch (timeridx) {
     case GTIMER_VIRT:
-    case GTIMER_HYPVIRT:
         offset = gt_virt_cnt_offset(env);
         break;
     }
 
-    return (uint32_t)(env->cp15.c14_timer[timeridx].cval -
-                      (gt_get_countervalue(env) - offset));
+    return do_tval_read(env, timeridx, offset);
 }
 
 static void gt_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2410,37 +2429,35 @@ static void gt_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
 
     switch (timeridx) {
     case GTIMER_VIRT:
-    case GTIMER_HYPVIRT:
         offset = gt_virt_cnt_offset(env);
         break;
     }
 
-    env->cp15.c14_timer[timeridx].cval = gt_get_countervalue(env) - offset +
-                                         sextract64(value, 0, 32);
-    gt_recalc_timer(env_archcpu(env), timeridx);
+    do_tval_write(env, timeridx, value, offset);
+}
+
+/*
+ * Unicorn: no timer of the host sets ISTATUS when the count reaches the value
+ * to compare, so it is found out when the register is read.
+ */
+static uint64_t gt_ctl_read(CPUARMState *env, int timeridx)
+{
+    const ARMGenericTimer *gt = &env->cp15.c14_timer[timeridx];
+    const uint64_t offset = timeridx == GTIMER_VIRT ? env->cp15.cntvoff_el2 : 0;
+    uint64_t ctl = gt->ctl & 3;
+
+    if ((ctl & 1) && gt_get_countervalue(env) - offset >= gt->cval) {
+        ctl |= 4;
+    }
+    return ctl;
 }
 
 static void gt_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
                          int timeridx,
                          uint64_t value)
 {
-#if 0
-    ARMCPU *cpu = env_archcpu(env);
-    uint32_t oldval = env->cp15.c14_timer[timeridx].ctl;
-
-    env->cp15.c14_timer[timeridx].ctl = deposit64(oldval, 0, 2, value);
-    if ((oldval ^ value) & 1) {
-        /* Enable toggled */
-        gt_recalc_timer(cpu, timeridx);
-    } else if ((oldval ^ value) & 2) {
-        /* IMASK toggled: don't need to recalculate,
-         * just set the interrupt line based on ISTATUS
-         */
-        int irqstate = (oldval & 4) && !(value & 2);
-
-        qemu_set_irq(cpu->gt_timer_outputs[timeridx], irqstate);
-    }
-#endif
+    env->cp15.c14_timer[timeridx].ctl = value & 3;
+    gt_recalc_timer(env_archcpu(env), timeridx);
 }
 
 static void gt_phys_timer_reset(CPUARMState *env, const ARMCPRegInfo *ri)
@@ -2463,6 +2480,11 @@ static void gt_phys_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
                                uint64_t value)
 {
     gt_tval_write(env, ri, GTIMER_PHYS, value);
+}
+
+static uint64_t gt_phys_ctl_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return gt_ctl_read(env, GTIMER_PHYS);
 }
 
 static void gt_phys_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2527,7 +2549,7 @@ static uint64_t gt_phys_redir_ctl_read(CPUARMState *env,
                                        const ARMCPRegInfo *ri)
 {
     int timeridx = gt_phys_redir_timeridx(env);
-    return env->cp15.c14_timer[timeridx].ctl;
+    return gt_ctl_read(env, timeridx);
 }
 
 static void gt_phys_redir_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2548,15 +2570,22 @@ static void gt_virt_cval_write(CPUARMState *env, const ARMCPRegInfo *ri,
     gt_cval_write(env, ri, GTIMER_VIRT, value);
 }
 
+/* CNTV_TVAL_EL02 has the offset of CNTVOFF_EL2 always, which CNTV_TVAL_EL0
+ * does without where EL2 is the host's. */
 static uint64_t gt_virt_tval_read(CPUARMState *env, const ARMCPRegInfo *ri)
 {
-    return gt_tval_read(env, ri, GTIMER_VIRT);
+    return do_tval_read(env, GTIMER_VIRT, env->cp15.cntvoff_el2);
 }
 
 static void gt_virt_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
                                uint64_t value)
 {
-    gt_tval_write(env, ri, GTIMER_VIRT, value);
+    do_tval_write(env, GTIMER_VIRT, value, env->cp15.cntvoff_el2);
+}
+
+static uint64_t gt_virt_ctl_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return gt_ctl_read(env, GTIMER_VIRT);
 }
 
 static void gt_virt_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2606,7 +2635,7 @@ static uint64_t gt_virt_redir_ctl_read(CPUARMState *env,
                                        const ARMCPRegInfo *ri)
 {
     int timeridx = gt_virt_redir_timeridx(env);
-    return env->cp15.c14_timer[timeridx].ctl;
+    return gt_ctl_read(env, timeridx);
 }
 
 static void gt_virt_redir_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2638,6 +2667,11 @@ static void gt_hyp_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
     gt_tval_write(env, ri, GTIMER_HYP, value);
 }
 
+static uint64_t gt_hyp_ctl_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return gt_ctl_read(env, GTIMER_HYP);
+}
+
 static void gt_hyp_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
                               uint64_t value)
 {
@@ -2666,6 +2700,11 @@ static void gt_sec_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
     gt_tval_write(env, ri, GTIMER_SEC, value);
 }
 
+static uint64_t gt_sec_ctl_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return gt_ctl_read(env, GTIMER_SEC);
+}
+
 static void gt_sec_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
                               uint64_t value)
 {
@@ -2692,6 +2731,11 @@ static void gt_hv_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
                              uint64_t value)
 {
     gt_tval_write(env, ri, GTIMER_HYPVIRT, value);
+}
+
+static uint64_t gt_hv_ctl_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return gt_ctl_read(env, GTIMER_HYPVIRT);
 }
 
 static void gt_hv_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -2772,7 +2816,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_ptimer_access,
       .fieldoffset = offsetoflow32(CPUARMState,
                                    cp15.c14_timer[GTIMER_PHYS].ctl),
-      .readfn = gt_phys_redir_ctl_read, .raw_readfn = raw_read,
+      .readfn = gt_phys_redir_ctl_read, .raw_readfn = gt_phys_ctl_read,
       .writefn = gt_phys_redir_ctl_write, .raw_writefn = raw_write,
     },
     { .name = "CNTP_CTL_S",
@@ -2782,6 +2826,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_ptimer_access,
       .fieldoffset = offsetoflow32(CPUARMState,
                                    cp15.c14_timer[GTIMER_SEC].ctl),
+      .readfn = gt_sec_ctl_read,
       .writefn = gt_sec_ctl_write, .raw_writefn = raw_write,
     },
     { .name = "CNTP_CTL_EL0", .state = ARM_CP_STATE_AA64,
@@ -2790,7 +2835,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_ptimer_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_PHYS].ctl),
       .resetvalue = 0,
-      .readfn = gt_phys_redir_ctl_read, .raw_readfn = raw_read,
+      .readfn = gt_phys_redir_ctl_read, .raw_readfn = gt_phys_ctl_read,
       .writefn = gt_phys_redir_ctl_write, .raw_writefn = raw_write,
     },
     { .name = "CNTV_CTL", .cp = 15, .crn = 14, .crm = 3, .opc1 = 0, .opc2 = 1,
@@ -2798,7 +2843,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_vtimer_access,
       .fieldoffset = offsetoflow32(CPUARMState,
                                    cp15.c14_timer[GTIMER_VIRT].ctl),
-      .readfn = gt_virt_redir_ctl_read, .raw_readfn = raw_read,
+      .readfn = gt_virt_redir_ctl_read, .raw_readfn = gt_virt_ctl_read,
       .writefn = gt_virt_redir_ctl_write, .raw_writefn = raw_write,
     },
     { .name = "CNTV_CTL_EL0", .state = ARM_CP_STATE_AA64,
@@ -2807,7 +2852,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_vtimer_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_VIRT].ctl),
       .resetvalue = 0,
-      .readfn = gt_virt_redir_ctl_read, .raw_readfn = raw_read,
+      .readfn = gt_virt_redir_ctl_read, .raw_readfn = gt_virt_ctl_read,
       .writefn = gt_virt_redir_ctl_write, .raw_writefn = raw_write,
     },
     /* TimerValue views: a 32 bit downcounting view of the underlying state */
@@ -2923,6 +2968,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .accessfn = gt_stimer_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_SEC].ctl),
       .resetvalue = 0,
+      .readfn = gt_sec_ctl_read,
       .writefn = gt_sec_ctl_write, .raw_writefn = raw_write,
     },
     { .name = "CNTPS_CVAL_EL1", .state = ARM_CP_STATE_AA64,
@@ -2932,8 +2978,7 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_SEC].cval),
       .writefn = gt_sec_cval_write, .raw_writefn = raw_write,
     },
-    REGINFO_SENTINEL
-};
+    REGINFO_SENTINEL};
 
 static CPAccessResult e2h_access(CPUARMState *env, const ARMCPRegInfo *ri,
                                  bool isread)
@@ -2974,6 +3019,16 @@ static CPAccessResult ats_access(CPUARMState *env, const ARMCPRegInfo *ri,
         }
     }
     return CP_ACCESS_OK;
+}
+
+/* PAR.SH: a device and memory without caches are outer shareable, whatever the
+ * descriptor says. */
+static uint64_t par_shareability(const ARMCacheAttrs *attrs)
+{
+    return !(attrs->attrs & 0xf0) || attrs->attrs == 0x44 ||
+                   attrs->attrs == 0x40
+               ? 2
+               : attrs->shareability;
 }
 
 static uint64_t do_ats_write(CPUARMState *env, uint64_t value,
@@ -3098,7 +3153,7 @@ static uint64_t do_ats_write(CPUARMState *env, uint64_t value,
                 par64 |= (1 << 9); /* NS */
             }
             par64 |= (uint64_t)cacheattrs.attrs << 56; /* ATTR */
-            par64 |= cacheattrs.shareability << 7; /* SH */
+            par64 |= par_shareability(&cacheattrs) << 7; /* SH */
         } else {
             uint32_t fsr = arm_fi_to_lfsc(&fi);
 
@@ -3150,7 +3205,9 @@ static void ats_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
         /* stage 1 current state PL1: ATS1CPR, ATS1CPW, ATS1CPRP, ATS1CPWP */
         switch (el) {
         case 3:
-            mmu_idx = ARMMMUIdx_SE3;
+            mmu_idx = ri->crm == 9 && (env->uncached_cpsr & CPSR_PAN)
+                          ? ARMMMUIdx_SE3_PAN
+                          : ARMMMUIdx_SE3;
             break;
         case 2:
             g_assert(!secure);  /* TODO: ARMv8.4-SecEL2 */
@@ -3229,20 +3286,26 @@ static void ats_write64(CPUARMState *env, const ARMCPRegInfo *ri,
     MMUAccessType access_type = ri->opc2 & 1 ? MMU_DATA_STORE : MMU_DATA_LOAD;
     ARMMMUIdx mmu_idx = 0;
     int secure = arm_is_secure_below_el3(env);
+    const uint64_t hcr = arm_hcr_el2_eff(env); /* 0 in the secure state */
+    /* Whether the regime of EL1&0 is that of a host at EL2 */
+    const bool host = (hcr & (HCR_E2H | HCR_TGE)) == (HCR_E2H | HCR_TGE);
 
     switch (ri->opc2 & 6) {
     case 0:
         switch (ri->opc1) {
         case 0: /* AT S1E1R, AT S1E1W, AT S1E1RP, AT S1E1WP */
             if (ri->crm == 9 && (env->pstate & PSTATE_PAN)) {
-                mmu_idx = (secure ? ARMMMUIdx_SE10_1_PAN
-                           : ARMMMUIdx_Stage1_E1_PAN);
+                mmu_idx = secure ? ARMMMUIdx_SE10_1_PAN
+                          : host ? ARMMMUIdx_E20_2_PAN
+                                 : ARMMMUIdx_Stage1_E1_PAN;
             } else {
-                mmu_idx = secure ? ARMMMUIdx_SE10_1 : ARMMMUIdx_Stage1_E1;
+                mmu_idx = secure ? ARMMMUIdx_SE10_1
+                          : host ? ARMMMUIdx_E20_2
+                                 : ARMMMUIdx_Stage1_E1;
             }
             break;
         case 4: /* AT S1E2R, AT S1E2W */
-            mmu_idx = ARMMMUIdx_E2;
+            mmu_idx = hcr & HCR_E2H ? ARMMMUIdx_E20_2 : ARMMMUIdx_E2;
             break;
         case 6: /* AT S1E3R, AT S1E3W */
             mmu_idx = ARMMMUIdx_SE3;
@@ -3253,13 +3316,19 @@ static void ats_write64(CPUARMState *env, const ARMCPRegInfo *ri,
         }
         break;
     case 2: /* AT S1E0R, AT S1E0W */
-        mmu_idx = secure ? ARMMMUIdx_SE10_0 : ARMMMUIdx_Stage1_E0;
+        mmu_idx = secure ? ARMMMUIdx_SE10_0
+                  : host ? ARMMMUIdx_E20_0
+                         : ARMMMUIdx_Stage1_E0;
         break;
     case 4: /* AT S12E1R, AT S12E1W */
-        mmu_idx = secure ? ARMMMUIdx_SE10_1 : ARMMMUIdx_E10_1;
+        mmu_idx = secure ? ARMMMUIdx_SE10_1
+                  : host ? ARMMMUIdx_E20_2
+                         : ARMMMUIdx_E10_1;
         break;
     case 6: /* AT S12E0R, AT S12E0W */
-        mmu_idx = secure ? ARMMMUIdx_SE10_0 : ARMMMUIdx_E10_0;
+        mmu_idx = secure ? ARMMMUIdx_SE10_0
+                  : host ? ARMMMUIdx_E20_0
+                         : ARMMMUIdx_E10_0;
         break;
     default:
         g_assert_not_reached();
@@ -4335,6 +4404,15 @@ static CPAccessResult fpexc32_access(CPUARMState *env, const ARMCPRegInfo *ri,
     return CP_ACCESS_OK;
 }
 
+static void mdcr_el2_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                           uint64_t value)
+{
+    /* Some bits of it switch counters. */
+    pmu_op_start(env);
+    env->cp15.mdcr_el2 = value;
+    pmu_op_finish(env);
+}
+
 static void sdcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                        uint64_t value)
 {
@@ -4733,7 +4811,7 @@ static const ARMCPRegInfo el3_no_el2_cp_reginfo[] = {
       .access = PL2_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
     { .name = "VTCR_EL2", .state = ARM_CP_STATE_BOTH,
       .opc0 = 3, .opc1 = 4, .crn = 2, .crm = 1, .opc2 = 2,
-      .access = PL2_RW, .accessfn = access_el3_aa32ns_aa64any,
+      .access = PL2_RW, .accessfn = access_el3_aa32ns,
       .type = ARM_CP_CONST, .resetvalue = 0 },
     { .name = "VTTBR", .state = ARM_CP_STATE_AA32,
       .cp = 15, .opc1 = 6, .crm = 2,
@@ -4781,7 +4859,7 @@ static const ARMCPRegInfo el3_no_el2_cp_reginfo[] = {
       .type = ARM_CP_CONST, .resetvalue = 0 },
     { .name = "HPFAR_EL2", .state = ARM_CP_STATE_BOTH,
       .opc0 = 3, .opc1 = 4, .crn = 6, .crm = 0, .opc2 = 4,
-      .access = PL2_RW, .accessfn = access_el3_aa32ns_aa64any,
+      .access = PL2_RW, .accessfn = access_el3_aa32ns,
       .type = ARM_CP_CONST, .resetvalue = 0 },
     { .name = "HSTR_EL2", .state = ARM_CP_STATE_BOTH,
       .opc0 = 3, .opc1 = 4, .crn = 1, .crm = 1, .opc2 = 3,
@@ -5207,16 +5285,8 @@ static const ARMCPRegInfo el2_cp_reginfo[] = {
       .access = PL2_RW,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_HYP].ctl),
       .resetvalue = 0,
+      .readfn = gt_hyp_ctl_read,
       .writefn = gt_hyp_ctl_write, .raw_writefn = raw_write },
-    /* The only field of MDCR_EL2 that has a defined architectural reset value
-     * is MDCR_EL2.HPMN which should reset to the value of PMCR_EL0.N; but we
-     * don't implement any PMU event counters, so using zero as a reset
-     * value for MDCR_EL2 is okay
-     */
-    { .name = "MDCR_EL2", .state = ARM_CP_STATE_BOTH,
-      .opc0 = 3, .opc1 = 4, .crn = 1, .crm = 1, .opc2 = 1,
-      .access = PL2_RW, .resetvalue = 0,
-      .fieldoffset = offsetof(CPUARMState, cp15.mdcr_el2), },
     { .name = "HPFAR", .state = ARM_CP_STATE_AA32,
       .cp = 15, .opc1 = 4, .crn = 6, .crm = 0, .opc2 = 4,
       .access = PL2_RW, .accessfn = access_el3_aa32ns,
@@ -5526,6 +5596,45 @@ static void oslar_write(CPUARMState *env, const ARMCPRegInfo *ri,
     env->cp15.oslsr_el1 = deposit32(env->cp15.oslsr_el1, 1, 1, oslock);
 }
 
+static void osdlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                        uint64_t value)
+{
+    /* The lock came with the debug architecture of Cortex-A7 and A15. */
+    if (arm_feature(env, ARM_FEATURE_V7VE)) {
+        env->cp15.osdlr_el1 = value & 1;
+        arm_rebuild_hflags(env);
+    }
+}
+
+/* The registers of the channel between a program and a debugger */
+static CPAccessResult access_tdcc(CPUARMState *env, const ARMCPRegInfo *ri,
+                                  bool isread)
+{
+    /* MDSCR_EL1.TDCC */
+    if (arm_current_el(env) == 0 && extract32(env->cp15.mdscr_el1, 12, 1)) {
+        return CP_ACCESS_TRAP;
+    }
+    return access_tda(env, ri, isread);
+}
+
+static void dbgclaimset_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                              uint64_t value)
+{
+    env->cp15.dbgclaim |= value & 0xff;
+}
+
+static uint64_t dbgclaimset_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    /* It tells which tags there are. */
+    return 0xff;
+}
+
+static void dbgclaimclr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                              uint64_t value)
+{
+    env->cp15.dbgclaim &= ~(value & 0xff);
+}
+
 static const ARMCPRegInfo debug_cp_reginfo[] = {
     /* DBGDRAR, DBGDSAR: always RAZ since we don't implement memory mapped
      * debug components. The AArch64 version of DBGDRAR is named MDRAR_EL1;
@@ -5549,14 +5658,55 @@ static const ARMCPRegInfo debug_cp_reginfo[] = {
       .access = PL1_RW, .accessfn = access_tda,
       .fieldoffset = offsetof(CPUARMState, cp15.mdscr_el1),
       .resetvalue = 0 },
-    /* MDCCSR_EL0, aka DBGDSCRint. This is a read-only mirror of MDSCR_EL1.
+    /* DBGDSCRint is a read-only mirror of MDSCR_EL1, for AArch32.
      * We don't implement the configurable EL0 access.
      */
-    { .name = "MDCCSR_EL0", .state = ARM_CP_STATE_BOTH,
-      .cp = 14, .opc0 = 2, .opc1 = 0, .crn = 0, .crm = 1, .opc2 = 0,
+    { .name = "DBGDSCRint", .state = ARM_CP_STATE_AA32,
+      .cp = 14, .opc1 = 0, .crn = 0, .crm = 1, .opc2 = 0,
       .type = ARM_CP_ALIAS,
       .access = PL1_R, .accessfn = access_tda,
       .fieldoffset = offsetof(CPUARMState, cp15.mdscr_el1), },
+    /* The Debug Communications Channel: no debugger is at its other end, so it
+     * holds nothing and takes everything. Its presence cannot be asked for.
+     */
+    { .name = "MDCCSR_EL0", .state = ARM_CP_STATE_AA64,
+      .opc0 = 2, .opc1 = 3, .crn = 0, .crm = 1, .opc2 = 0,
+      .access = PL0_R, .accessfn = access_tdcc,
+      .type = ARM_CP_CONST, .resetvalue = 0 },
+    { .name = "OSDTRRX_EL1", .state = ARM_CP_STATE_BOTH,
+      .cp = 14, .opc0 = 2, .opc1 = 0, .crn = 0, .crm = 0, .opc2 = 2,
+      .access = PL1_RW, .accessfn = access_tdcc,
+      .type = ARM_CP_CONST, .resetvalue = 0 },
+    { .name = "OSDTRTX_EL1", .state = ARM_CP_STATE_BOTH,
+      .cp = 14, .opc0 = 2, .opc1 = 0, .crn = 0, .crm = 3, .opc2 = 2,
+      .access = PL1_RW, .accessfn = access_tdcc,
+      .type = ARM_CP_CONST, .resetvalue = 0 },
+    /* DBGDTRRX when it is read */
+    { .name = "DBGDTRTX_EL0", .state = ARM_CP_STATE_AA64,
+      .opc0 = 2, .opc1 = 3, .crn = 0, .crm = 5, .opc2 = 0,
+      .access = PL0_RW, .accessfn = access_tdcc,
+      .type = ARM_CP_CONST, .resetvalue = 0 },
+    { .name = "DBGDTRTX", .state = ARM_CP_STATE_AA32,
+      .cp = 14, .opc1 = 0, .crn = 0, .crm = 5, .opc2 = 0,
+      .access = PL0_RW, .accessfn = access_tdcc,
+      .type = ARM_CP_CONST, .resetvalue = 0 },
+    { .name = "DBGDTR_EL0", .state = ARM_CP_STATE_AA64,
+      .opc0 = 2, .opc1 = 3, .crn = 0, .crm = 4, .opc2 = 0,
+      .access = PL0_RW, .accessfn = access_tdcc,
+      .type = ARM_CP_CONST, .resetvalue = 0 },
+    { .name = "OSECCR_EL1", .state = ARM_CP_STATE_BOTH,
+      .cp = 14, .opc0 = 2, .opc1 = 0, .crn = 0, .crm = 6, .opc2 = 2,
+      .access = PL1_RW, .accessfn = access_tda,
+      .type = ARM_CP_CONST, .resetvalue = 0 },
+    { .name = "DBGCLAIMSET_EL1", .state = ARM_CP_STATE_BOTH,
+      .cp = 14, .opc0 = 2, .opc1 = 0, .crn = 7, .crm = 8, .opc2 = 6,
+      .access = PL1_RW, .accessfn = access_tda, .type = ARM_CP_NO_RAW,
+      .writefn = dbgclaimset_write, .readfn = dbgclaimset_read },
+    { .name = "DBGCLAIMCLR_EL1", .state = ARM_CP_STATE_BOTH,
+      .cp = 14, .opc0 = 2, .opc1 = 0, .crn = 7, .crm = 9, .opc2 = 6,
+      .access = PL1_RW, .accessfn = access_tda,
+      .writefn = dbgclaimclr_write, .raw_writefn = raw_write,
+      .fieldoffset = offsetof(CPUARMState, cp15.dbgclaim) },
     { .name = "OSLAR_EL1", .state = ARM_CP_STATE_BOTH,
       .cp = 14, .opc0 = 2, .opc1 = 0, .crn = 1, .crm = 0, .opc2 = 4,
       .access = PL1_W, .type = ARM_CP_NO_RAW,
@@ -5567,33 +5717,34 @@ static const ARMCPRegInfo debug_cp_reginfo[] = {
       .access = PL1_R, .resetvalue = 10,
       .accessfn = access_tdosa,
       .fieldoffset = offsetof(CPUARMState, cp15.oslsr_el1) },
-    /* Dummy OSDLR_EL1: 32-bit Linux will read this */
+    /* 32-bit Linux will read this */
     { .name = "OSDLR_EL1", .state = ARM_CP_STATE_BOTH,
       .cp = 14, .opc0 = 2, .opc1 = 0, .crn = 1, .crm = 3, .opc2 = 4,
       .access = PL1_RW, .accessfn = access_tdosa,
-      .type = ARM_CP_NOP },
+      .writefn = osdlr_write, .resetvalue = 0,
+      .fieldoffset = offsetof(CPUARMState, cp15.osdlr_el1) },
     /* Dummy DBGVCR: Linux wants to clear this on startup, but we don't
      * implement vector catch debug events yet.
      */
     { .name = "DBGVCR",
       .cp = 14, .opc1 = 0, .crn = 0, .crm = 7, .opc2 = 0,
       .access = PL1_RW, .accessfn = access_tda,
-      .type = ARM_CP_NOP },
+      .type = ARM_CP_CONST, .resetvalue = 0 },
     /* Dummy DBGVCR32_EL2 (which is only for a 64-bit hypervisor
      * to save and restore a 32-bit guest's DBGVCR)
      */
     { .name = "DBGVCR32_EL2", .state = ARM_CP_STATE_AA64,
       .opc0 = 2, .opc1 = 4, .crn = 0, .crm = 7, .opc2 = 0,
       .access = PL2_RW, .accessfn = access_tda,
-      .type = ARM_CP_NOP },
+      .type = ARM_CP_CONST, .resetvalue = 0 },
     /* Dummy MDCCINT_EL1, since we don't implement the Debug Communications
      * Channel but Linux may try to access this register. The 32-bit
      * alias is DBGDCCINT.
      */
     { .name = "MDCCINT_EL1", .state = ARM_CP_STATE_BOTH,
       .cp = 14, .opc0 = 2, .opc1 = 0, .crn = 0, .crm = 2, .opc2 = 0,
-      .access = PL1_RW, .accessfn = access_tda,
-      .type = ARM_CP_NOP },
+      .access = PL1_RW, .accessfn = access_tdcc,
+      .type = ARM_CP_CONST, .resetvalue = 0 },
     REGINFO_SENTINEL
 };
 
@@ -5645,10 +5796,20 @@ int sve_exception_el(CPUARMState *env, int el)
         }
     }
 
-    /* CPTR_EL2.  Since TZ and TFP are positive,
-     * they will be zero when EL2 is not present.
-     */
-    if (el <= 2 && !arm_is_secure_below_el3(env)) {
+    /* CPTR_EL2 has the format of CPACR_EL1 when HCR_EL2.E2H is set. */
+    if (el <= 2 && arm_is_el2_enabled(env) && (hcr_el2 & HCR_E2H)) {
+        /* Of these the values 1 trap EL0 only, and only in the host's. */
+        const bool user = el == 0 && (hcr_el2 & HCR_TGE);
+        const uint32_t zen = extract32(env->cp15.cptr_el[2], 16, 2);
+        const uint32_t fpen = extract32(env->cp15.cptr_el[2], 20, 2);
+
+        if (!(zen & 1) || (zen == 1 && user)) {
+            return 2;
+        }
+        if (!(fpen & 1) || (fpen == 1 && user)) {
+            return 0;
+        }
+    } else if (el <= 2 && arm_is_el2_enabled(env)) {
         if (env->cp15.cptr_el[2] & CPTR_TZ) {
             return 2;
         }
@@ -5685,10 +5846,12 @@ uint32_t sve_zcr_len_for_el(CPUARMState *env, int el)
     ARMCPU *cpu = env_archcpu(env);
     uint32_t zcr_len = cpu->sve_max_vq - 1;
 
-    if (el <= 1) {
+    /* The host's EL0 belongs to EL2. */
+    if (el <= 1 &&
+        (arm_hcr_el2_eff(env) & (HCR_E2H | HCR_TGE)) != (HCR_E2H | HCR_TGE)) {
         zcr_len = MIN(zcr_len, 0xf & (uint32_t)env->vfp.zcr_el[1]);
     }
-    if (el <= 2 && arm_feature(env, ARM_FEATURE_EL2)) {
+    if (el <= 2 && arm_is_el2_enabled(env)) {
         zcr_len = MIN(zcr_len, 0xf & (uint32_t)env->vfp.zcr_el[2]);
     }
     if (arm_feature(env, ARM_FEATURE_EL3)) {
@@ -6069,68 +6232,53 @@ static void define_debug_regs(ARMCPU *cpu)
 
 static void define_pmu_regs(ARMCPU *cpu)
 {
-    /*
-     * v7 performance monitor control register: same implementor
-     * field as main ID register, and we implement four counters in
-     * addition to the cycle count register.
-     */
-    unsigned int i, pmcrn = 4;
+    unsigned int i, pmcrn = pmu_num_counters(&cpu->env);
     ARMCPRegInfo pmcr = {
         .name = "PMCR", .cp = 15, .crn = 9, .crm = 12, .opc1 = 0, .opc2 = 0,
         .access = PL0_RW,
         .type = ARM_CP_IO | ARM_CP_ALIAS,
         .fieldoffset = offsetoflow32(CPUARMState, cp15.c9_pmcr),
-        .accessfn = pmreg_access, .writefn = pmcr_write,
-        .raw_writefn = raw_write,
+        .accessfn = pmreg_access_pmcr, .writefn = pmcr_write,
+        .readfn = pmcr_read, .raw_readfn = raw_read,
+        .raw_writefn = pmcr_rawwrite,
     };
     ARMCPRegInfo pmcr64 = {
         .name = "PMCR_EL0", .state = ARM_CP_STATE_AA64,
         .opc0 = 3, .opc1 = 3, .crn = 9, .crm = 12, .opc2 = 0,
-        .access = PL0_RW, .accessfn = pmreg_access,
+        .access = PL0_RW, .accessfn = pmreg_access_pmcr,
         .type = ARM_CP_IO,
         .fieldoffset = offsetof(CPUARMState, cp15.c9_pmcr),
-        .resetvalue = (cpu->midr & 0xff000000) | (pmcrn << PMCRN_SHIFT) |
-                      PMCRLC,
-        .writefn = pmcr_write, .raw_writefn = raw_write,
+        .resetvalue = cpu->isar.reset_pmcr_el0,
+        .readfn = pmcr_read, .raw_readfn = raw_read,
+        .writefn = pmcr_write, .raw_writefn = pmcr_rawwrite,
     };
     define_one_arm_cp_reg(cpu, &pmcr);
     define_one_arm_cp_reg(cpu, &pmcr64);
     for (i = 0; i < pmcrn; i++) {
-        char *pmevcntr_name = g_strdup_printf("PMEVCNTR%d", i);
-        char *pmevcntr_el0_name = g_strdup_printf("PMEVCNTR%d_EL0", i);
-        char *pmevtyper_name = g_strdup_printf("PMEVTYPER%d", i);
-        char *pmevtyper_el0_name = g_strdup_printf("PMEVTYPER%d_EL0", i);
         ARMCPRegInfo pmev_regs[] = {
-            { .name = pmevcntr_name, .cp = 15, .crn = 14,
+            { .name = "PMEVCNTR", .cp = 15, .crn = 14,
               .crm = 8 | (3 & (i >> 3)), .opc1 = 0, .opc2 = i & 7,
               .access = PL0_RW, .type = ARM_CP_IO | ARM_CP_ALIAS,
               .readfn = pmevcntr_readfn, .writefn = pmevcntr_writefn,
-              .accessfn = pmreg_access },
-            { .name = pmevcntr_el0_name, .state = ARM_CP_STATE_AA64,
+              .accessfn = pmreg_access_xevcntr },
+            { .name = "PMEVCNTR_EL0", .state = ARM_CP_STATE_AA64,
               .opc0 = 3, .opc1 = 3, .crn = 14, .crm = 8 | (3 & (i >> 3)),
-              .opc2 = i & 7, .access = PL0_RW, .accessfn = pmreg_access,
-              .type = ARM_CP_IO,
-              .readfn = pmevcntr_readfn, .writefn = pmevcntr_writefn,
-              .raw_readfn = pmevcntr_rawread,
-              .raw_writefn = pmevcntr_rawwrite },
-            { .name = pmevtyper_name, .cp = 15, .crn = 14,
+              .opc2 = i & 7, .access = PL0_RW,
+              .accessfn = pmreg_access_xevcntr, .type = ARM_CP_IO,
+              .readfn = pmevcntr_readfn, .writefn = pmevcntr_writefn },
+            { .name = "PMEVTYPER", .cp = 15, .crn = 14,
               .crm = 12 | (3 & (i >> 3)), .opc1 = 0, .opc2 = i & 7,
               .access = PL0_RW, .type = ARM_CP_IO | ARM_CP_ALIAS,
               .readfn = pmevtyper_readfn, .writefn = pmevtyper_writefn,
               .accessfn = pmreg_access },
-            { .name = pmevtyper_el0_name, .state = ARM_CP_STATE_AA64,
+            { .name = "PMEVTYPER_EL0", .state = ARM_CP_STATE_AA64,
               .opc0 = 3, .opc1 = 3, .crn = 14, .crm = 12 | (3 & (i >> 3)),
               .opc2 = i & 7, .access = PL0_RW, .accessfn = pmreg_access,
               .type = ARM_CP_IO,
-              .readfn = pmevtyper_readfn, .writefn = pmevtyper_writefn,
-              .raw_writefn = pmevtyper_rawwrite },
+              .readfn = pmevtyper_readfn, .writefn = pmevtyper_writefn },
             REGINFO_SENTINEL
         };
         define_arm_cp_regs(cpu, pmev_regs);
-        g_free(pmevcntr_name);
-        g_free(pmevcntr_el0_name);
-        g_free(pmevtyper_name);
-        g_free(pmevtyper_el0_name);
     }
     if (cpu_isar_feature(aa32_pmu_8_1, cpu)) {
         ARMCPRegInfo v81_pmu_regs[] = {
@@ -6203,10 +6351,6 @@ static CPAccessResult access_lor_ns(CPUARMState *env)
 static CPAccessResult access_lorid(CPUARMState *env, const ARMCPRegInfo *ri,
                                    bool isread)
 {
-    if (arm_is_secure_below_el3(env)) {
-        /* Access ok in secure mode.  */
-        return CP_ACCESS_OK;
-    }
     return access_lor_ns(env);
 }
 
@@ -6255,8 +6399,7 @@ static CPAccessResult access_pauth(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     int el = arm_current_el(env);
 
-    if (el < 2 &&
-        arm_feature(env, ARM_FEATURE_EL2) &&
+    if (el < 2 && arm_is_el2_enabled(env) &&
         !(arm_hcr_el2_eff(env) & HCR_APK)) {
         return CP_ACCESS_TRAP_EL2;
     }
@@ -6463,8 +6606,9 @@ static CPAccessResult access_aa64_tid3(CPUARMState *env, const ARMCPRegInfo *ri,
     return CP_ACCESS_OK;
 }
 
-static CPAccessResult access_aa32_tid3(CPUARMState *env, const ARMCPRegInfo *ri,
-                                       bool isread)
+/* The registers that came with v8, which HCR.TID3 need not trap before */
+static CPAccessResult access_v8_tid3(CPUARMState *env, const ARMCPRegInfo *ri,
+                                     bool isread)
 {
     if (arm_feature(env, ARM_FEATURE_V8)) {
         return access_aa64_tid3(env, ri, isread);
@@ -6483,6 +6627,14 @@ static CPAccessResult access_jazelle(CPUARMState *env, const ARMCPRegInfo *ri,
     return CP_ACCESS_OK;
 }
 
+/* HSTR.TJDBX only exists in v7. */
+static CPAccessResult access_joscr_jmcr(CPUARMState *env,
+                                        const ARMCPRegInfo *ri, bool isread)
+{
+    return arm_feature(env, ARM_FEATURE_V8) ? CP_ACCESS_OK
+                                            : access_hstr(env, HSTR_TJDBX);
+}
+
 static const ARMCPRegInfo jazelle_regs[] = {
     { .name = "JIDR",
       .cp = 14, .crn = 0, .crm = 0, .opc1 = 7, .opc2 = 0,
@@ -6490,9 +6642,11 @@ static const ARMCPRegInfo jazelle_regs[] = {
       .type = ARM_CP_CONST, .resetvalue = 0 },
     { .name = "JOSCR",
       .cp = 14, .crn = 1, .crm = 0, .opc1 = 7, .opc2 = 0,
+      .accessfn = access_joscr_jmcr,
       .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
     { .name = "JMCR",
       .cp = 14, .crn = 2, .crm = 0, .opc1 = 7, .opc2 = 0,
+      .accessfn = access_joscr_jmcr,
       .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
     REGINFO_SENTINEL
 };
@@ -6522,18 +6676,21 @@ static const ARMCPRegInfo vhe_reginfo[] = {
       .opc0 = 3, .opc1 = 4, .crn = 14, .crm = 3, .opc2 = 1,
       .access = PL2_RW,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_HYPVIRT].ctl),
+      .readfn = gt_hv_ctl_read,
       .writefn = gt_hv_ctl_write, .raw_writefn = raw_write },
     { .name = "CNTP_CTL_EL02", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 5, .crn = 14, .crm = 2, .opc2 = 1,
       .type = ARM_CP_IO | ARM_CP_ALIAS,
       .access = PL2_RW, .accessfn = e2h_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_PHYS].ctl),
+      .readfn = gt_phys_ctl_read,
       .writefn = gt_phys_ctl_write, .raw_writefn = raw_write },
     { .name = "CNTV_CTL_EL02", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 5, .crn = 14, .crm = 3, .opc2 = 1,
       .type = ARM_CP_IO | ARM_CP_ALIAS,
       .access = PL2_RW, .accessfn = e2h_access,
       .fieldoffset = offsetof(CPUARMState, cp15.c14_timer[GTIMER_VIRT].ctl),
+      .readfn = gt_virt_ctl_read,
       .writefn = gt_virt_ctl_write, .raw_writefn = raw_write },
     { .name = "CNTP_TVAL_EL02", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 5, .crn = 14, .crm = 2, .opc2 = 0,
@@ -6628,7 +6785,7 @@ void register_cp_regs_for_features(ARMCPU *cpu)
             { .name = "ID_PFR0", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 1, .opc2 = 0,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->id_pfr0 },
             /* ID_PFR1 is not a plain ARM_CP_CONST because we don't know
              * the value of the GIC field until after we define these regs.
@@ -6636,78 +6793,78 @@ void register_cp_regs_for_features(ARMCPU *cpu)
             { .name = "ID_PFR1", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 1, .opc2 = 1,
               .access = PL1_R, .type = ARM_CP_NO_RAW,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .readfn = id_pfr1_read,
               .writefn = arm_cp_write_ignore },
             { .name = "ID_DFR0", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 1, .opc2 = 2,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->isar.id_dfr0 },
             { .name = "ID_AFR0", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 1, .opc2 = 3,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->id_afr0 },
             { .name = "ID_MMFR0", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 1, .opc2 = 4,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->isar.id_mmfr0 },
             { .name = "ID_MMFR1", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 1, .opc2 = 5,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->isar.id_mmfr1 },
             { .name = "ID_MMFR2", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 1, .opc2 = 6,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->isar.id_mmfr2 },
             { .name = "ID_MMFR3", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 1, .opc2 = 7,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->isar.id_mmfr3 },
             { .name = "ID_ISAR0", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 2, .opc2 = 0,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->isar.id_isar0 },
             { .name = "ID_ISAR1", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 2, .opc2 = 1,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->isar.id_isar1 },
             { .name = "ID_ISAR2", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 2, .opc2 = 2,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->isar.id_isar2 },
             { .name = "ID_ISAR3", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 2, .opc2 = 3,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->isar.id_isar3 },
             { .name = "ID_ISAR4", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 2, .opc2 = 4,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->isar.id_isar4 },
             { .name = "ID_ISAR5", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 2, .opc2 = 5,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_aa64_tid3,
               .resetvalue = cpu->isar.id_isar5 },
             { .name = "ID_MMFR4", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 2, .opc2 = 6,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_v8_tid3,
               .resetvalue = cpu->isar.id_mmfr4 },
             { .name = "ID_ISAR6", .state = ARM_CP_STATE_BOTH,
               .opc0 = 3, .opc1 = 0, .crn = 0, .crm = 2, .opc2 = 7,
               .access = PL1_R, .type = ARM_CP_CONST,
-              .accessfn = access_aa32_tid3,
+              .accessfn = access_v8_tid3,
               .resetvalue = cpu->isar.id_isar6 },
             REGINFO_SENTINEL
         };
@@ -6985,8 +7142,28 @@ void register_cp_regs_for_features(ARMCPU *cpu)
             };
             define_one_arm_cp_reg(cpu, &rvbar);
         }
+        static const ARMCPRegInfo pmccntr64 = {
+            .name = "PMCCNTR", .state = ARM_CP_STATE_AA32,
+            .cp = 15, .crm = 9, .opc1 = 0,
+            .access = PL0_RW, .accessfn = pmreg_access_ccntr,
+            .type = ARM_CP_ALIAS | ARM_CP_IO | ARM_CP_64BIT,
+            .fieldoffset = offsetof(CPUARMState, cp15.c15_ccnt),
+            .readfn = pmccntr_read, .writefn = pmccntr_write,
+        };
+        define_one_arm_cp_reg(cpu, &pmccntr64);
         define_arm_cp_regs(cpu, v8_idregs);
         define_arm_cp_regs(cpu, v8_cp_reginfo);
+        /* The rest of the identification registers of AArch32 is reserved, and
+         * reads as zero, too. */
+        for (int crm = 3; crm < 16; crm++) {
+            ARMCPRegInfo reserved = {
+                .name = "RES_0_C0", .state = ARM_CP_STATE_AA32,
+                .cp = 15, .opc1 = 0, .crn = 0, .crm = crm, .opc2 = CP_ANY,
+                .access = PL1_R, .type = ARM_CP_CONST,
+                .accessfn = access_aa64_tid3,
+                .resetvalue = 0 };
+            define_one_arm_cp_reg(cpu, &reserved);
+        }
     }
     if (arm_feature(env, ARM_FEATURE_EL2)) {
         uint64_t vmpidr_def = mpidr_read_val(env);
@@ -7012,6 +7189,17 @@ void register_cp_regs_for_features(ARMCPU *cpu)
               .fieldoffset = offsetof(CPUARMState, cp15.vmpidr_el2) },
             REGINFO_SENTINEL
         };
+        /* The only field of MDCR_EL2 that has a defined architectural reset
+         * value is HPMN, which is the number of event counters.
+         */
+        ARMCPRegInfo mdcr_el2 = {
+            .name = "MDCR_EL2", .state = ARM_CP_STATE_BOTH,
+            .opc0 = 3, .opc1 = 4, .crn = 1, .crm = 1, .opc2 = 1,
+            .access = PL2_RW, .resetvalue = pmu_num_counters(env),
+            .writefn = mdcr_el2_write,
+            .fieldoffset = offsetof(CPUARMState, cp15.mdcr_el2),
+        };
+        define_one_arm_cp_reg(cpu, &mdcr_el2);
         define_arm_cp_regs(cpu, vpidr_regs);
         define_arm_cp_regs(cpu, el2_cp_reginfo);
         if (arm_feature(env, ARM_FEATURE_V8)) {
@@ -7030,28 +7218,28 @@ void register_cp_regs_for_features(ARMCPU *cpu)
         /* If EL2 is missing but higher ELs are enabled, we need to
          * register the no_el2 reginfos.
          */
-        if (arm_feature(env, ARM_FEATURE_EL3)) {
+        if (arm_feature(env, ARM_FEATURE_EL3) &&
+            arm_feature(env, ARM_FEATURE_V8)) {
             /* When EL3 exists but not EL2, VPIDR and VMPIDR take the value
-             * of MIDR_EL1 and MPIDR_EL1.
+             * of MIDR_EL1 and MPIDR_EL1. Before Armv8 such a core has none of
+             * these registers.
              */
             ARMCPRegInfo vpidr_regs[] = {
                 { .name = "VPIDR_EL2", .state = ARM_CP_STATE_BOTH,
                   .opc0 = 3, .opc1 = 4, .crn = 0, .crm = 0, .opc2 = 0,
-                  .access = PL2_RW, .accessfn = access_el3_aa32ns_aa64any,
+                  .access = PL2_RW, .accessfn = access_el3_aa32ns,
                   .type = ARM_CP_CONST, .resetvalue = cpu->midr,
                   .fieldoffset = offsetof(CPUARMState, cp15.vpidr_el2) },
                 { .name = "VMPIDR_EL2", .state = ARM_CP_STATE_BOTH,
                   .opc0 = 3, .opc1 = 4, .crn = 0, .crm = 0, .opc2 = 5,
-                  .access = PL2_RW, .accessfn = access_el3_aa32ns_aa64any,
+                  .access = PL2_RW, .accessfn = access_el3_aa32ns,
                   .type = ARM_CP_NO_RAW,
                   .writefn = arm_cp_write_ignore, .readfn = mpidr_read },
                 REGINFO_SENTINEL
             };
             define_arm_cp_regs(cpu, vpidr_regs);
             define_arm_cp_regs(cpu, el3_no_el2_cp_reginfo);
-            if (arm_feature(env, ARM_FEATURE_V8)) {
-                define_arm_cp_regs(cpu, el3_no_el2_v8_cp_reginfo);
-            }
+            define_arm_cp_regs(cpu, el3_no_el2_v8_cp_reginfo);
         }
     }
     if (arm_feature(env, ARM_FEATURE_EL3)) {
@@ -7237,7 +7425,7 @@ void register_cp_regs_for_features(ARMCPU *cpu)
             { .name = "TCMTR",
               .cp = 15, .crn = 0, .crm = 0, .opc1 = 0, .opc2 = 2,
               .access = PL1_R,
-              .accessfn = access_aa32_tid1,
+              .accessfn = access_aa64_tid1,
               .type = ARM_CP_CONST, .resetvalue = 0 },
             REGINFO_SENTINEL
         };
@@ -7246,7 +7434,7 @@ void register_cp_regs_for_features(ARMCPU *cpu)
               .name = "TLBTR",
               .cp = 15, .crn = 0, .crm = 0, .opc1 = 0, .opc2 = 3,
               .access = PL1_R,
-              .accessfn = access_aa32_tid1,
+              .accessfn = access_aa64_tid1,
               .type = ARM_CP_CONST, .resetvalue = 0,
         };
         /* MPUIR is specific to PMSA V6+ */
@@ -7285,8 +7473,20 @@ void register_cp_regs_for_features(ARMCPU *cpu)
         } else {
             define_arm_cp_regs(cpu, id_pre_v8_midr_cp_reginfo);
         }
+        if (arm_feature(env, ARM_FEATURE_V7VE) &&
+            !arm_feature(env, ARM_FEATURE_V8)) {
+            /* Cortex-A7 and A15 have this one of the aliases of MIDR. */
+            ARMCPRegInfo revidr = {
+                .name = "REVIDR", .cp = 15, .crn = 0, .crm = 0,
+                .opc1 = 0, .opc2 = 6, .access = PL1_R,
+                .accessfn = access_aa64_tid1,
+                .type = ARM_CP_CONST, .resetvalue = cpu->revidr
+            };
+            define_one_arm_cp_reg(cpu, &revidr);
+        }
         define_arm_cp_regs(cpu, id_cp_reginfo);
-        if (!arm_feature(env, ARM_FEATURE_PMSA)) {
+        if (arm_feature(env, ARM_FEATURE_V6) &&
+            !arm_feature(env, ARM_FEATURE_PMSA)) {
             define_one_arm_cp_reg(cpu, &id_tlbtr_reginfo);
         } else if (arm_feature(env, ARM_FEATURE_V7)) {
             define_one_arm_cp_reg(cpu, &id_mpuir_reginfo);
@@ -7474,20 +7674,56 @@ void register_cp_regs_for_features(ARMCPU *cpu)
     }
 }
 
-static void add_cpreg_to_hashtable(ARMCPU *cpu, const ARMCPRegInfo *r,
-                                   void *opaque, int state, int secstate,
-                                   int crm, int opc1, int opc2,
-                                   const char *name)
+/* A copy of R that lives as long as the CPU, and the place for its key */
+static ARMCPRegInfo *new_cp_reg(ARMCPU *cpu, const ARMCPRegInfo *r,
+                                uint32_t **key)
+{
+    ARMCPRegBlock *b = cpu->cp_reg_blocks;
+
+    if (b == NULL || b->used == ARRAY_SIZE(b->regs)) {
+        b = g_new(ARMCPRegBlock, 1);
+        b->next = cpu->cp_reg_blocks;
+        b->used = 0;
+        cpu->cp_reg_blocks = b;
+    }
+    *key = &b->keys[b->used];
+    b->regs[b->used] = *r;
+    return &b->regs[b->used++];
+}
+
+#ifndef NDEBUG
+/* Overriding of an existing definition must be explicitly requested. */
+static void check_cp_reg_override(const ARMCPRegInfo *oldreg,
+                                  const ARMCPRegInfo *r)
+{
+    if (!((oldreg->type | r->type) & ARM_CP_OVERRIDE)) {
+        fprintf(stderr,
+                "Register redefined: cp=%d %d bit "
+                "crn=%d crm=%d opc1=%d opc2=%d, "
+                "was %s, now %s\n",
+                r->cp, r->type & ARM_CP_64BIT ? 64 : 32, r->crn, r->crm,
+                r->opc1, r->opc2, oldreg->name, r->name);
+        g_assert_not_reached();
+    }
+}
+#endif
+
+static ARMCPRegInfo *add_cpreg_to_hashtable(ARMCPU *cpu, const ARMCPRegInfo *r,
+                                            void *opaque, int state,
+                                            int secstate, int crm, int opc1,
+                                            int opc2)
 {
     /* Private utility function for define_one_arm_cp_reg_with_opaque():
      * add a single reginfo struct to the hash table.
      */
-    uint32_t *key = g_new(uint32_t, 1);
-    ARMCPRegInfo *r2 = g_memdup(r, sizeof(ARMCPRegInfo));
+    uint32_t *key;
+    ARMCPRegInfo *r2 = new_cp_reg(cpu, r, &key);
+#ifndef NDEBUG
+    const ARMCPRegInfo *oldreg;
+#endif
     int is64 = (r->type & ARM_CP_64BIT) ? 1 : 0;
     int ns = (secstate & ARM_CP_SECSTATE_NS) ? 1 : 0;
 
-    r2->name = g_strdup(name);
     /* Reset the secure state to the specific incoming state.  This is
      * necessary as the register may have been defined with both states.
      */
@@ -7590,24 +7826,118 @@ static void add_cpreg_to_hashtable(ARMCPU *cpu, const ARMCPRegInfo *r,
         // assert(!raw_accessors_invalid(r2));
     }
 
-    /* Overriding of an existing definition must be explicitly
-     * requested.
-     */
-    if (!(r->type & ARM_CP_OVERRIDE)) {
-        ARMCPRegInfo *oldreg;
-        oldreg = g_hash_table_lookup(cpu->cp_regs, key);
-        if (oldreg && !(oldreg->type & ARM_CP_OVERRIDE)) {
-            fprintf(stderr, "Register redefined: cp=%d %d bit "
-                    "crn=%d crm=%d opc1=%d opc2=%d, "
-                    "was %s, now %s\n", r2->cp, 32 + 32 * is64,
-                    r2->crn, r2->crm, r2->opc1, r2->opc2,
-                    oldreg->name, r2->name);
-            g_assert_not_reached();
-        }
+#ifndef NDEBUG
+    oldreg = g_hash_table_lookup(cpu->cp_regs, key);
+    if (oldreg != NULL) {
+        check_cp_reg_override(oldreg, r2);
     }
+#endif
     g_hash_table_insert(cpu->cp_regs, key, r2);
+    return r2;
 }
 
+/*
+ * The registers of R, which are the keys that differ from VALUE in the bits
+ * of ANY only: element 0 is for AArch32, element 1 for AArch64.
+ */
+static void get_cp_reg_keys(const ARMCPRegInfo *r, uint32_t value[2],
+                            uint32_t any[2])
+{
+    const int is64 = (r->type & ARM_CP_64BIT) ? 1 : 0;
+    const int any_crm = r->crm == CP_ANY ? 15 : 0;
+    const int any_opc1 = r->opc1 == CP_ANY ? 7 : 0;
+    const int any_opc2 = r->opc2 == CP_ANY ? 7 : 0;
+    const int crm = any_crm ? 0 : r->crm;
+    const int opc1 = any_opc1 ? 0 : r->opc1;
+    const int opc2 = any_opc2 ? 0 : r->opc2;
+
+    /* No key of that state, for a register that it does not have */
+    value[0] = CP_REG_AA64_MASK;
+    value[1] = 0;
+    any[0] = any[1] = 0;
+    if (r->state != ARM_CP_STATE_AA64) {
+        const int cp = r->state == ARM_CP_STATE_BOTH && !r->cp ? 15 : r->cp;
+
+        value[0] = ENCODE_CP_REG(cp, is64, 0, r->crn, crm, opc1, opc2);
+        any[0] = ENCODE_CP_REG(0, 0, 0, 0, any_crm, any_opc1, any_opc2);
+        if (r->secure == ARM_CP_SECSTATE_NS) {
+            value[0] |= CP_REG_NS_MASK;
+        } else if (r->secure != ARM_CP_SECSTATE_S) {
+            any[0] |= CP_REG_NS_MASK;
+        }
+    }
+    if (r->state != ARM_CP_STATE_AA32) {
+        const int cp = r->state == ARM_CP_STATE_BOTH || !r->cp
+                           ? CP_REG_ARM64_SYSREG_CP
+                           : r->cp;
+
+        value[1] = ENCODE_AA64_CP_REG(cp, r->crn, crm, r->opc0, opc1, opc2);
+        any[1] = ENCODE_AA64_CP_REG(0, 0, any_crm, 0, any_opc1, any_opc2) &
+                 ~CP_REG_AA64_MASK;
+    }
+}
+
+static bool wildcard_covers(const ARMCPRegWildcard *w, uint32_t key)
+{
+    const int aa64 = (key & CP_REG_AA64_MASK) != 0;
+
+    return (key & ~w->any[aa64]) == w->value[aa64];
+}
+
+/* Keeps a definition with wildcards. It replaces what was defined before. */
+static void add_cp_wildcard(ARMCPU *cpu, const ARMCPRegInfo *r, void *opaque)
+{
+    ARMCPRegWildcard *w = g_new(ARMCPRegWildcard, 1);
+    ARMCPRegBlock *b;
+    int i;
+
+    w->reg = *r;
+    if (opaque) {
+        w->reg.opaque = opaque;
+    }
+    get_cp_reg_keys(r, w->value, w->any);
+    for (b = cpu->cp_reg_blocks; b != NULL; b = b->next) {
+        for (i = 0; i < b->used; i++) {
+            if (wildcard_covers(w, b->keys[i])) {
+#ifndef NDEBUG
+                const ARMCPRegInfo *oldreg =
+                    g_hash_table_lookup(cpu->cp_regs, &b->keys[i]);
+
+                if (oldreg != NULL) {
+                    check_cp_reg_override(oldreg, r);
+                }
+#endif
+                g_hash_table_remove(cpu->cp_regs, &b->keys[i]);
+            }
+        }
+    }
+    w->older = cpu->cp_wildcards;
+    cpu->cp_wildcards = w;
+}
+
+/* Makes the register of KEY by the newest wildcard for it, if there is one. */
+static ARMCPRegInfo *add_cpreg_of_wildcard(ARMCPU *cpu, uint32_t key)
+{
+    const ARMCPRegWildcard *w = cpu->cp_wildcards;
+
+    while (w != NULL && !wildcard_covers(w, key)) {
+        w = w->older;
+    }
+    if (w == NULL) {
+        return NULL;
+    }
+    if (key & CP_REG_AA64_MASK) {
+        return add_cpreg_to_hashtable(
+            cpu, &w->reg, NULL, ARM_CP_STATE_AA64, ARM_CP_SECSTATE_NS,
+            extract32(key, CP_REG_ARM64_SYSREG_CRM_SHIFT, 4),
+            extract32(key, CP_REG_ARM64_SYSREG_OP1_SHIFT, 3),
+            extract32(key, CP_REG_ARM64_SYSREG_OP2_SHIFT, 3));
+    }
+    return add_cpreg_to_hashtable(
+        cpu, &w->reg, NULL, ARM_CP_STATE_AA32,
+        key & CP_REG_NS_MASK ? ARM_CP_SECSTATE_NS : ARM_CP_SECSTATE_S,
+        extract32(key, 7, 4), extract32(key, 3, 4), extract32(key, 0, 3));
+}
 
 void define_one_arm_cp_reg_with_opaque(ARMCPU *cpu,
                                        const ARMCPRegInfo *r, void *opaque)
@@ -7616,7 +7946,9 @@ void define_one_arm_cp_reg_with_opaque(ARMCPU *cpu,
      * We store these in a hashtable because typically
      * there are less than 150 registers in a space which
      * is 16*16*16*8*8 = 262144 in size.
-     * Wildcarding is supported for the crm, opc1 and opc2 fields.
+     * Wildcarding is supported for the crm, opc1 and opc2 fields. Only the
+     * first register of a wildcard is made here, which the reset needs; the
+     * others are made when they are looked up.
      * If a register is defined twice then the second definition is
      * used, so this can be used to define some generic registers and
      * then override them with implementation specific variations.
@@ -7635,13 +7967,11 @@ void define_one_arm_cp_reg_with_opaque(ARMCPU *cpu,
      * bits; the ARM_CP_64BIT* flag applies only to the AArch32 view of
      * the register, if any.
      */
-    int crm, opc1, opc2, state;
-    int crmmin = (r->crm == CP_ANY) ? 0 : r->crm;
-    int crmmax = (r->crm == CP_ANY) ? 15 : r->crm;
-    int opc1min = (r->opc1 == CP_ANY) ? 0 : r->opc1;
-    int opc1max = (r->opc1 == CP_ANY) ? 7 : r->opc1;
-    int opc2min = (r->opc2 == CP_ANY) ? 0 : r->opc2;
-    int opc2max = (r->opc2 == CP_ANY) ? 7 : r->opc2;
+    const int crm = (r->crm == CP_ANY) ? 0 : r->crm;
+    const int opc1 = (r->opc1 == CP_ANY) ? 0 : r->opc1;
+    const int opc2 = (r->opc2 == CP_ANY) ? 0 : r->opc2;
+    int state;
+
     /* 64 bit registers have only CRm and Opc1 fields */
     assert(!((r->type & ARM_CP_64BIT) && (r->opc2 || r->crn)));
     /* op0 only exists in the AArch64 encodings */
@@ -7710,47 +8040,53 @@ void define_one_arm_cp_reg_with_opaque(ARMCPU *cpu,
     }
     /* Bad type field probably means missing sentinel at end of reg list */
     assert(cptype_valid(r->type));
-    for (crm = crmmin; crm <= crmmax; crm++) {
-        for (opc1 = opc1min; opc1 <= opc1max; opc1++) {
-            for (opc2 = opc2min; opc2 <= opc2max; opc2++) {
-                for (state = ARM_CP_STATE_AA32;
-                     state <= ARM_CP_STATE_AA64; state++) {
-                    if (r->state != state && r->state != ARM_CP_STATE_BOTH) {
-                        continue;
-                    }
-                    if (state == ARM_CP_STATE_AA32) {
-                        /* Under AArch32 CP registers can be common
-                         * (same for secure and non-secure world) or banked.
-                         */
-                        char *name;
+#ifndef NDEBUG
+    {
+        uint32_t value[2], any[2];
+        const ARMCPRegWildcard *w;
+        int i;
 
-                        switch (r->secure) {
-                        case ARM_CP_SECSTATE_S:
-                        case ARM_CP_SECSTATE_NS:
-                            add_cpreg_to_hashtable(cpu, r, opaque, state,
-                                                   r->secure, crm, opc1, opc2,
-                                                   r->name);
-                            break;
-                        default:
-                            name = g_strdup_printf("%s_S", r->name);
-                            add_cpreg_to_hashtable(cpu, r, opaque, state,
-                                                   ARM_CP_SECSTATE_S,
-                                                   crm, opc1, opc2, name);
-                            g_free(name);
-                            add_cpreg_to_hashtable(cpu, r, opaque, state,
-                                                   ARM_CP_SECSTATE_NS,
-                                                   crm, opc1, opc2, r->name);
-                            break;
-                        }
-                    } else {
-                        /* AArch64 registers get mapped to non-secure instance
-                         * of AArch32 */
-                        add_cpreg_to_hashtable(cpu, r, opaque, state,
-                                               ARM_CP_SECSTATE_NS,
-                                               crm, opc1, opc2, r->name);
-                    }
+        get_cp_reg_keys(r, value, any);
+        for (w = cpu->cp_wildcards; w != NULL; w = w->older) {
+            for (i = 0; i < 2; i++) {
+                /* Not where neither of them has a register of that state. */
+                if (((value[i] & CP_REG_AA64_MASK) != 0) == i &&
+                    !((value[i] ^ w->value[i]) & ~(any[i] | w->any[i]))) {
+                    check_cp_reg_override(&w->reg, r);
                 }
             }
+        }
+    }
+#endif
+    if (r->crm == CP_ANY || r->opc1 == CP_ANY || r->opc2 == CP_ANY) {
+        add_cp_wildcard(cpu, r, opaque);
+    }
+    for (state = ARM_CP_STATE_AA32; state <= ARM_CP_STATE_AA64; state++) {
+        if (r->state != state && r->state != ARM_CP_STATE_BOTH) {
+            continue;
+        }
+        if (state == ARM_CP_STATE_AA32) {
+            /* Under AArch32 CP registers can be common
+             * (same for secure and non-secure world) or banked.
+             */
+            switch (r->secure) {
+            case ARM_CP_SECSTATE_S:
+            case ARM_CP_SECSTATE_NS:
+                add_cpreg_to_hashtable(cpu, r, opaque, state, r->secure, crm,
+                                       opc1, opc2);
+                break;
+            default:
+                add_cpreg_to_hashtable(cpu, r, opaque, state, ARM_CP_SECSTATE_S,
+                                       crm, opc1, opc2);
+                add_cpreg_to_hashtable(cpu, r, opaque, state,
+                                       ARM_CP_SECSTATE_NS, crm, opc1, opc2);
+                break;
+            }
+        } else {
+            /* AArch64 registers get mapped to non-secure instance
+             * of AArch32 */
+            add_cpreg_to_hashtable(cpu, r, opaque, state, ARM_CP_SECSTATE_NS,
+                                   crm, opc1, opc2);
         }
     }
 }
@@ -7803,9 +8139,11 @@ void modify_arm_cp_regs(ARMCPRegInfo *regs, const ARMCPRegUserSpaceInfo *mods)
     }
 }
 
-const ARMCPRegInfo *get_arm_cp_reginfo(GHashTable *cpregs, uint32_t encoded_cp)
+const ARMCPRegInfo *get_arm_cp_reginfo(ARMCPU *cpu, uint32_t encoded_cp)
 {
-    return g_hash_table_lookup(cpregs, &encoded_cp);
+    const ARMCPRegInfo *ri = g_hash_table_lookup(cpu->cp_regs, &encoded_cp);
+
+    return ri != NULL ? ri : add_cpreg_of_wildcard(cpu, encoded_cp);
 }
 
 void arm_cp_write_ignore(CPUARMState *env, const ARMCPRegInfo *ri,
@@ -7823,6 +8161,26 @@ uint64_t arm_cp_read_zero(CPUARMState *env, const ARMCPRegInfo *ri)
 void arm_cp_reset_ignore(CPUARMState *env, const ARMCPRegInfo *opaque)
 {
     /* Helper coprocessor reset function for do-nothing-on-reset registers */
+}
+
+static bool has_aa32_mode(CPUARMState *env, int mode)
+{
+    switch (mode) {
+    case ARM_CPU_MODE_USR:
+    case ARM_CPU_MODE_FIQ:
+    case ARM_CPU_MODE_IRQ:
+    case ARM_CPU_MODE_SVC:
+    case ARM_CPU_MODE_ABT:
+    case ARM_CPU_MODE_UND:
+    case ARM_CPU_MODE_SYS:
+        return true;
+    case ARM_CPU_MODE_HYP:
+        return arm_feature(env, ARM_FEATURE_EL2);
+    case ARM_CPU_MODE_MON:
+        return arm_feature(env, ARM_FEATURE_EL3);
+    default:
+        return false;
+    }
 }
 
 static int bad_mode_switch(CPUARMState *env, int mode, CPSRWriteType write_type)
@@ -7967,19 +8325,23 @@ void cpsr_write(CPUARMState *env, uint32_t val, uint32_t mask,
 
     if (write_type != CPSRWriteRaw &&
         ((env->uncached_cpsr ^ val) & mask & CPSR_M)) {
-        if ((env->uncached_cpsr & CPSR_M) == ARM_CPU_MODE_USR) {
+        if (write_type == CPSRWriteByUnicorn) {
+            /* uc_reg_write() enters every mode that the CPU has, from any
+             * other. With one that it has not the mode stays, and the rest
+             * of CPSR changes. */
+            if (has_aa32_mode(env, val & CPSR_M)) {
+                switch_mode(env, val & CPSR_M);
+            } else {
+                mask &= ~CPSR_M;
+            }
+        } else if ((env->uncached_cpsr & CPSR_M) == ARM_CPU_MODE_USR) {
             /* Note that we can only get here in USR mode if this is a
              * gdb stub write; for this case we follow the architectural
              * behaviour for guest writes in USR mode of ignoring an attempt
              * to switch mode. (Those are caught by translate.c for writes
              * triggered by guest instructions.)
              */
-            // Unicorn: No, it can also be uc_reg_write, let user switch registers banks.
-            if (write_type == CPSRWriteByUnicorn) {
-                switch_mode(env, val & CPSR_M);
-            } else {
-                mask &= ~CPSR_M;
-            }
+            mask &= ~CPSR_M;
         } else if (bad_mode_switch(env, val & CPSR_M, write_type)) {
             /* Attempt to switch to an invalid mode: this is UNPREDICTABLE in
              * v7, and has defined behaviour in v8:
@@ -8908,6 +9270,7 @@ static uint32_t regime_el(CPUARMState *env, ARMMMUIdx mmu_idx)
     case ARMMMUIdx_E2:
         return 2;
     case ARMMMUIdx_SE3:
+    case ARMMMUIdx_SE3_PAN:
         return 3;
     case ARMMMUIdx_SE10_0:
         return arm_el_is_aa64(env, 3) ? 1 : 3;
@@ -8937,10 +9300,9 @@ static uint32_t regime_el(CPUARMState *env, ARMMMUIdx mmu_idx)
 
 uint64_t arm_sctlr(CPUARMState *env, int el)
 {
-    /* Only EL0 needs to be adjusted for EL1&0 or EL2&0. */
+    /* Only EL0 needs to be adjusted for EL1&0, EL2&0 or EL3&0. */
     if (el == 0) {
-        ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, 0);
-        el = (mmu_idx == ARMMMUIdx_E20_0 ? 2 : 1);
+        el = regime_el(env, arm_mmu_idx_el(env, 0));
     }
     return env->cp15.sctlr_el[el];
 }
@@ -9093,12 +9455,11 @@ static inline bool regime_is_user(CPUARMState *env, ARMMMUIdx mmu_idx)
  * @mmu_idx:     MMU index indicating required translation regime
  * @ap:          The 3-bit access permissions (AP[2:0])
  * @domain_prot: The 2-bit domain access permissions
+ * @is_user:     TRUE if accessing from PL0
  */
-static inline int ap_to_rw_prot(CPUARMState *env, ARMMMUIdx mmu_idx,
-                                int ap, int domain_prot)
+static int ap_to_rw_prot(CPUARMState *env, ARMMMUIdx mmu_idx, int ap,
+                         int domain_prot, bool is_user)
 {
-    bool is_user = regime_is_user(env, mmu_idx);
-
     if (domain_prot == 3) {
         return PAGE_READ | PAGE_WRITE;
     }
@@ -9203,35 +9564,31 @@ static int get_S2prot(CPUARMState *env, int s2ap, int xn)
  * @env:     CPUARMState
  * @mmu_idx: MMU index indicating required translation regime
  * @is_aa64: TRUE if AArch64
- * @ap:      The 2-bit simple AP (AP[2:1])
+ * @user_rw: PAGE_READ and PAGE_WRITE of PL0
+ * @prot_rw: PAGE_READ and PAGE_WRITE of the regime's privileged code
  * @ns:      NS (non-secure) bit
  * @xn:      XN (execute-never) bit
  * @pxn:     PXN (privileged execute-never) bit
  */
 static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
-                      int ap, int ns, int xn, int pxn)
+                      int user_rw, int prot_rw, int ns, int xn, int pxn)
 {
     bool is_user = regime_is_user(env, mmu_idx);
-    int prot_rw, user_rw;
+    int data_rw;
     bool have_wxn;
     int wxn = 0;
 
     assert(mmu_idx != ARMMMUIdx_Stage2);
 
-    user_rw = simple_ap_to_rw_prot_is_user(ap, true);
     if (is_user) {
         prot_rw = user_rw;
-    } else {
-        if (user_rw && regime_is_pan(env, mmu_idx)) {
-            /* PAN forbids data accesses but doesn't affect insn fetch */
-            prot_rw = 0;
-        } else {
-            prot_rw = simple_ap_to_rw_prot_is_user(ap, false);
-        }
     }
+    /* PAN forbids data accesses. Instructions are fetched as if it were
+     * clear, so that prot_rw stays for the rules of execution. */
+    data_rw = !is_user && user_rw && regime_is_pan(env, mmu_idx) ? 0 : prot_rw;
 
     if (ns && arm_is_secure(env) && (env->cp15.scr_el3 & SCR_SIF)) {
-        return prot_rw;
+        return data_rw;
     }
 
     /* TODO have_wxn should be replaced with
@@ -9249,7 +9606,7 @@ static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
         if (regime_has_2_ranges(mmu_idx) && !is_user) {
             xn = pxn || (user_rw & PAGE_WRITE);
         }
-    } else if (arm_feature(env, ARM_FEATURE_V7)) {
+    } else {
         switch (regime_el(env, mmu_idx)) {
         case 1:
         case 3:
@@ -9267,14 +9624,12 @@ static int get_S1prot(CPUARMState *env, ARMMMUIdx mmu_idx, bool is_aa64,
         case 2:
             break;
         }
-    } else {
-        xn = wxn = 0;
     }
 
     if (xn || (wxn && (prot_rw & PAGE_WRITE))) {
-        return prot_rw;
+        return data_rw;
     }
-    return prot_rw | PAGE_EXEC;
+    return data_rw | PAGE_EXEC;
 }
 
 static bool get_level1_table_address(CPUARMState *env, ARMMMUIdx mmu_idx,
@@ -9528,7 +9883,8 @@ static bool get_phys_addr_v5(CPUARMState *env, uint32_t address,
             abort();
         }
     }
-    *prot = ap_to_rw_prot(env, mmu_idx, ap, domain_prot);
+    *prot = ap_to_rw_prot(env, mmu_idx, ap, domain_prot,
+                          regime_is_user(env, mmu_idx));
     *prot |= *prot ? PAGE_EXEC : 0;
     if (!(*prot & (1 << access_type))) {
         /* Access permission fault.  */
@@ -9651,13 +10007,7 @@ static bool get_phys_addr_v6(CPUARMState *env, uint32_t address,
     if (domain_prot == 3) {
         *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
     } else {
-        if (pxn && !regime_is_user(env, mmu_idx)) {
-            xn = 1;
-        }
-        if (xn && access_type == MMU_INST_FETCH) {
-            fi->type = ARMFault_Permission;
-            goto do_fault;
-        }
+        int user_rw, prot_rw;
 
         if (arm_feature(env, ARM_FEATURE_V6K) &&
                 (regime_sctlr(env, mmu_idx) & SCTLR_AFE)) {
@@ -9667,13 +10017,13 @@ static bool get_phys_addr_v6(CPUARMState *env, uint32_t address,
                 fi->type = ARMFault_AccessFlag;
                 goto do_fault;
             }
-            *prot = simple_ap_to_rw_prot(env, mmu_idx, ap >> 1);
+            user_rw = simple_ap_to_rw_prot_is_user(ap >> 1, true);
+            prot_rw = simple_ap_to_rw_prot_is_user(ap >> 1, false);
         } else {
-            *prot = ap_to_rw_prot(env, mmu_idx, ap, domain_prot);
+            user_rw = ap_to_rw_prot(env, mmu_idx, ap, domain_prot, true);
+            prot_rw = ap_to_rw_prot(env, mmu_idx, ap, domain_prot, false);
         }
-        if (*prot && !xn) {
-            *prot |= PAGE_EXEC;
-        }
+        *prot = get_S1prot(env, mmu_idx, false, user_rw, prot_rw, ns, xn, pxn);
         if (!(*prot & (1 << access_type))) {
             /* Access permission fault.  */
             fi->type = ARMFault_Permission;
@@ -9941,16 +10291,22 @@ static ARMVAParameters aa32_va_parameters(CPUARMState *env, uint32_t va,
     };
 }
 
-static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
+/* Whether a table of a level can have a block instead of the next table: with
+ * pages of 4 KB at the levels 1 and 2, with others at level 2. */
+static bool block_desc_valid(int stride, int level)
+{
+    return level == 2 || (level == 1 && stride == 9);
+}
+
+static bool get_phys_addr_lpae(CPUARMState *env, uint64_t address,
                                MMUAccessType access_type, ARMMMUIdx mmu_idx,
                                hwaddr *phys_ptr, MemTxAttrs *txattrs, int *prot,
-                               target_ulong *page_size_ptr,
-                               ARMMMUFaultInfo *fi, ARMCacheAttrs *cacheattrs)
+                               target_ulong *page_size_ptr, ARMMMUFaultInfo *fi,
+                               ARMCacheAttrs *cacheattrs)
 {
     ARMCPU *cpu = env_archcpu(env);
     CPUState *cs = CPU(cpu);
     /* Read an LPAE long-descriptor translation table. */
-    ARMFaultType fault_type = ARMFault_Translation;
     uint32_t level;
     ARMVAParameters param;
     uint64_t ttbr;
@@ -9966,6 +10322,9 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
     uint64_t descaddrmask;
     bool aarch64 = arm_el_is_aa64(env, el);
     bool guarded = false;
+    /* The bits of an address that the CPU has. TCR.IPS may ask for fewer, which
+     * is not looked at. */
+    const int outputsize = aarch64 ? arm_pamax(cpu) : 40;
 
     /* TODO: This code does not support shareability levels. */
     if (aarch64) {
@@ -9991,16 +10350,15 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
      * validation to do here.
      */
     if (inputsize < addrsize) {
-        target_ulong top_bits = sextract64(address, inputsize,
-                                           addrsize - inputsize);
+        uint64_t top_bits =
+            sextract64(address, inputsize, addrsize - inputsize);
 #ifdef _MSC_VER
         if (param.select != (0 - top_bits)) {
 #else
         if (-top_bits != param.select) {
 #endif
             /* The gap between the two regions is a Translation fault */
-            fault_type = ARMFault_Translation;
-            goto do_fault;
+            goto do_translation_fault;
         }
     }
 
@@ -10029,7 +10387,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
         /* Translation table walk disabled => Translation fault on TLB miss
          * Note: This is always 0 on 64-bit EL2 and EL3.
          */
-        goto do_fault;
+        goto do_translation_fault;
     }
 
     if (mmu_idx != ARMMMUIdx_Stage2) {
@@ -10065,8 +10423,7 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
         ok = check_s2_mmu_setup(cpu, aarch64, startlevel,
                                 inputsize, stride);
         if (!ok) {
-            fault_type = ARMFault_Translation;
-            goto do_fault;
+            goto do_translation_fault;
         }
         level = startlevel;
     }
@@ -10082,13 +10439,18 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
      */
     descaddr &= ~indexmask;
 
-    /* The address field in the descriptor goes up to bit 39 for ARMv7
-     * but up to bit 47 for ARMv8, but we use the descaddrmask
-     * up to bit 39 for AArch32, because we don't need other bits in that case
-     * to construct next descriptor address (anyway they should be all zeroes).
+    /* The address field in the descriptor goes up to bit 39 for ARMv7 but up
+     * to bit 47 for ARMv8, where AArch32 has no use for the bits from 40 on:
+     * they are out of range like those that the CPU has not.
      */
-    descaddrmask = ((1ull << (aarch64 ? 48 : 40)) - 1) &
-                   ~indexmask_grainsize;
+    descaddrmask =
+        ((1ull << (arm_feature(env, ARM_FEATURE_V8) ? 48 : 40)) - 1) &
+        ~indexmask_grainsize;
+    if (arm_feature(env, ARM_FEATURE_V8) && descaddr >> outputsize) {
+        level = 0;
+        fi->type = ARMFault_AddressSize;
+        goto do_fault;
+    }
 
     /* Secure accesses start with the page table in secure memory and
      * can be downgraded to non-secure at any step. Non-secure accesses
@@ -10109,11 +10471,15 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
         }
 
         if (!(descriptor & 1) ||
-            (!(descriptor & 2) && (level == 3))) {
-            /* Invalid, or the Reserved level 3 encoding */
-            goto do_fault;
+            (!(descriptor & 2) && !block_desc_valid(stride, level))) {
+            /* Invalid, or a block where there is none */
+            goto do_translation_fault;
         }
         descaddr = descriptor & descaddrmask;
+        if (descaddr >> outputsize) {
+            fi->type = ARMFault_AddressSize;
+            goto do_fault;
+        }
 
         if ((descriptor & 2) && (level < 3)) {
             /* Table entry. The top five bits are attributes which may
@@ -10131,6 +10497,8 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
          * of bits we pull in from the vaddr varies.
          */
         page_size = (1ULL << ((stride * (4 - level)) + 3));
+        /* A block's descriptor has other fields below the block's address. */
+        descaddr &= ~(hwaddr)(page_size - 1);
         descaddr |= (address & (page_size - 1));
         /* Extract attributes from the descriptor */
         attrs = extract64(descriptor, 2, 10)
@@ -10158,9 +10526,9 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
     /* Here descaddr is the final physical address, and attributes
      * are all in attrs.
      */
-    fault_type = ARMFault_AccessFlag;
     if ((attrs & (1 << 8)) == 0) {
         /* Access flag */
+        fi->type = ARMFault_AccessFlag;
         goto do_fault;
     }
 
@@ -10173,11 +10541,13 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
     } else {
         ns = extract32(attrs, 3, 1);
         pxn = extract32(attrs, 11, 1);
-        *prot = get_S1prot(env, mmu_idx, aarch64, ap, ns, xn, pxn);
+        *prot = get_S1prot(
+            env, mmu_idx, aarch64, simple_ap_to_rw_prot_is_user(ap, true),
+            simple_ap_to_rw_prot_is_user(ap, false), ns, xn, pxn);
     }
 
-    fault_type = ARMFault_Permission;
     if (!(*prot & (1 << access_type))) {
+        fi->type = ARMFault_Permission;
         goto do_fault;
     }
 
@@ -10211,11 +10581,14 @@ static bool get_phys_addr_lpae(CPUARMState *env, target_ulong address,
     *page_size_ptr = page_size;
     return false;
 
+do_translation_fault:
+    fi->type = ARMFault_Translation;
 do_fault:
-    fi->type = fault_type;
-    fi->level = level;
-    /* Tag the error as S2 for failed S1 PTW at S2 or ordinary S2.  */
-    fi->stage2 = fi->s1ptw || (mmu_idx == ARMMMUIdx_Stage2);
+    /* A fault of stage 2 on a table of stage 1 is described already. */
+    if (!fi->s1ptw) {
+        fi->level = level;
+        fi->stage2 = mmu_idx == ARMMMUIdx_Stage2;
+    }
     return true;
 }
 
@@ -11014,6 +11387,7 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
             hwaddr ipa;
             int s2_prot;
             int ret;
+            target_ulong s1_size;
             ARMCacheAttrs cacheattrs2 = { 0 };
 
             ret = get_phys_addr(env, address, access_type,
@@ -11027,11 +11401,16 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
             }
 
             /* S1 is done. Now do S2 translation.  */
+            s1_size = *page_size;
             ret = get_phys_addr_lpae(env, ipa, access_type, ARMMMUIdx_Stage2,
                                      phys_ptr, attrs, &s2_prot,
                                      page_size, fi,
                                      cacheattrs != NULL ? &cacheattrs2 : NULL);
             fi->s2addr = ipa;
+            /* An invalidation by address is for all that the larger maps. */
+            if (!ret && *page_size < s1_size) {
+                *page_size = s1_size;
+            }
             /* Combine the S1 and S2 perms.  */
             *prot &= s2_prot;
 
@@ -11155,6 +11534,15 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
                 }
             }
         }
+        if (cacheattrs != NULL) {
+            /* Data accesses are to a device, or with HCR.DC to normal memory
+             * with write-back caches that is not shared. */
+            const bool dc =
+                regime_el(env, mmu_idx) == 1 && (arm_hcr_el2_eff(env) & HCR_DC);
+
+            cacheattrs->attrs = dc ? 0xff : 0;
+            cacheattrs->shareability = 0;
+        }
         *phys_ptr = address;
         *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
         *page_size = TARGET_PAGE_SIZE;
@@ -11165,7 +11553,8 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
         return get_phys_addr_lpae(env, address, access_type, mmu_idx,
                                   phys_ptr, attrs, prot, page_size,
                                   fi, cacheattrs);
-    } else if (regime_sctlr(env, mmu_idx) & SCTLR_XP) {
+    } else if (arm_feature(env, ARM_FEATURE_V7) ||
+               (regime_sctlr(env, mmu_idx) & SCTLR_XP)) {
         return get_phys_addr_v6(env, address, access_type, mmu_idx,
                                 phys_ptr, attrs, prot, page_size, fi);
     } else {
@@ -11494,12 +11883,19 @@ int arm_mmu_idx_to_el(ARMMMUIdx mmu_idx)
     case ARMMMUIdx_E20_2_PAN:
         return 2;
     case ARMMMUIdx_SE3:
+    case ARMMMUIdx_SE3_PAN:
         return 3;
     default:
         g_assert_not_reached();
         // never reach here
         return 0;
     }
+}
+
+static bool arm_pan_enabled(CPUARMState *env)
+{
+    return is_a64(env) ? env->pstate & PSTATE_PAN
+                       : env->uncached_cpsr & CPSR_PAN;
 }
 
 ARMMMUIdx arm_mmu_idx_el(CPUARMState *env, int el)
@@ -11521,12 +11917,12 @@ ARMMMUIdx arm_mmu_idx_el(CPUARMState *env, int el)
         return ARMMMUIdx_E10_0;
     case 1:
         if (arm_is_secure_below_el3(env)) {
-            if (env->pstate & PSTATE_PAN) {
+            if (arm_pan_enabled(env)) {
                 return ARMMMUIdx_SE10_1_PAN;
             }
             return ARMMMUIdx_SE10_1;
         }
-        if (env->pstate & PSTATE_PAN) {
+        if (arm_pan_enabled(env)) {
             return ARMMMUIdx_E10_1_PAN;
         }
         return ARMMMUIdx_E10_1;
@@ -11534,13 +11930,16 @@ ARMMMUIdx arm_mmu_idx_el(CPUARMState *env, int el)
         /* TODO: ARMv8.4-SecEL2 */
         /* Note that TGE does not apply at EL2.  */
         if ((env->cp15.hcr_el2 & HCR_E2H) && arm_el_is_aa64(env, 2)) {
-            if (env->pstate & PSTATE_PAN) {
+            if (arm_pan_enabled(env)) {
                 return ARMMMUIdx_E20_2_PAN;
             }
             return ARMMMUIdx_E20_2;
         }
         return ARMMMUIdx_E2;
     case 3:
+        if (!arm_el_is_aa64(env, 3) && arm_pan_enabled(env)) {
+            return ARMMMUIdx_SE3_PAN;
+        }
         return ARMMMUIdx_SE3;
     default:
         g_assert_not_reached();
@@ -11625,11 +12024,19 @@ static uint32_t rebuild_hflags_a32(CPUARMState *env, int fp_el,
 {
     uint32_t flags = rebuild_hflags_aprofile(env);
 
+    if (arm_sctlr(env, arm_current_el(env)) & SCTLR_A) {
+        FIELD_DP32(flags, TBFLAG_ANY, ALIGN_MEM, 1, flags);
+    }
+    if ((env->uncached_cpsr & CPSR_IL) && arm_feature(env, ARM_FEATURE_V8)) {
+        FIELD_DP32(flags, TBFLAG_ANY, PSTATE_IL, 1, flags);
+    }
+
     if (arm_el_is_aa64(env, 1)) {
         FIELD_DP32(flags, TBFLAG_A32, VFPEN, 1, flags);
     }
 
     if (arm_current_el(env) < 2 && env->cp15.hstr_el2 &&
+        arm_is_el2_enabled(env) &&
         (arm_hcr_el2_eff(env) & (HCR_E2H | HCR_TGE)) != (HCR_E2H | HCR_TGE)) {
         FIELD_DP32(flags, TBFLAG_A32, HSTR_ACTIVE, 1, flags);
     }
@@ -11673,6 +12080,13 @@ static uint32_t rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
     }
 
     sctlr = regime_sctlr(env, stage1);
+
+    if (sctlr & SCTLR_A) {
+        FIELD_DP32(flags, TBFLAG_ANY, ALIGN_MEM, 1, flags);
+    }
+    if (env->pstate & PSTATE_IL) {
+        FIELD_DP32(flags, TBFLAG_ANY, PSTATE_IL, 1, flags);
+    }
 
     if (arm_cpu_data_is_big_endian_a64(el, sctlr)) {
         FIELD_DP32(flags, TBFLAG_ANY, BE_DATA, 1, flags);

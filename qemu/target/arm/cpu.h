@@ -23,7 +23,12 @@
    Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome.
    Modified by NeverD contributors, 2026-12-27: the fields of the ID registers
    and the alignment of the vector registers for MSVC;
-   TARGET_PROTECTS_SUBPAGES; the state begins at a cache line. */
+   TARGET_PROTECTS_SUBPAGES; the state begins at a cache line; registers of
+   wildcards are made when they are looked up; arm_is_el2_enabled; SCTLR.A in
+   the flags of a block; the MMU index of an AArch32 EL3 with PAN; the illegal
+   execution state; the double lock and the claim tags; half precision of
+   AArch32; MSR of a program changes CPSR.E; the reset value of PMCR; traps to
+   Monitor mode and those of HSTR. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -58,6 +63,7 @@ struct uc_struct;
 #define EXCP_LAZYFP         20   /* v7M fault during lazy FP stacking */
 #define EXCP_LSERR          21   /* v8M LSERR SecureFault */
 #define EXCP_UNALIGNED      22   /* v7M UNALIGNED UsageFault */
+#define EXCP_MON_TRAP       29   /* AArch32 trap to Monitor mode */
 /* NB: add new EXCP_ defines to the array in arm_log_exception() too */
 
 #define ARMV7M_EXCP_RESET   1
@@ -471,6 +477,8 @@ typedef struct CPUARMState {
         uint64_t dbgwcr[16]; /* watchpoint control registers */
         uint64_t mdscr_el1;
         uint64_t oslsr_el1; /* OS Lock Status */
+        uint64_t osdlr_el1; /* OS Double Lock */
+        uint64_t dbgclaim; /* claim tags, which only programs give a meaning */
         uint64_t mdcr_el2;
         uint64_t mdcr_el3;
         /* Stores the architectural value of the counter *the last time it was
@@ -740,6 +748,8 @@ struct ARMCPU {
 
     /* Coprocessor information */
     GHashTable *cp_regs;
+    struct ARMCPRegBlock *cp_reg_blocks; /* the memory of its registers */
+    struct ARMCPRegWildcard *cp_wildcards; /* the newest one first */
     /* For marshalling (mostly coprocessor) register state between the
      * kernel and QEMU (for KVM) and between two QEMUs (for migration),
      * we use these arrays.
@@ -879,6 +889,7 @@ struct ARMCPU {
         uint64_t id_aa64mmfr2;
         uint64_t id_aa64dfr0;
         uint64_t id_aa64dfr1;
+        uint64_t reset_pmcr_el0;
     } isar;
     uint32_t midr;
     uint32_t revidr;
@@ -1174,7 +1185,7 @@ void pmu_init(ARMCPU *cpu);
 #define CACHED_CPSR_BITS (CPSR_T | CPSR_AIF | CPSR_GE | CPSR_IT | CPSR_Q \
     | CPSR_NZCV)
 /* Bits writable in user mode.  */
-#define CPSR_USER (CPSR_NZCV | CPSR_Q | CPSR_GE)
+#define CPSR_USER (CPSR_NZCV | CPSR_Q | CPSR_GE | CPSR_E)
 /* Execution state bits.  MRS read as zero, MSR writes ignored.  */
 #define CPSR_EXEC (CPSR_T | CPSR_IT | CPSR_J | CPSR_IL)
 
@@ -1423,6 +1434,10 @@ static inline void xpsr_write(CPUARMState *env, uint32_t val, uint32_t mask)
 #define SCR_FIEN              (1U << 21)
 #define SCR_ENSCXT            (1U << 25)
 #define SCR_ATA               (1U << 26)
+
+/* The bits of HSTR that only v7 has, beside T0 to T15 */
+#define HSTR_TTEE             (1U << 16)
+#define HSTR_TJDBX            (1U << 17)
 
 /* Return the current FPSCR value.  */
 uint32_t vfp_get_fpscr(CPUARMState *env);
@@ -2035,6 +2050,13 @@ static inline bool arm_is_el3_or_mon(CPUARMState *env)
         }
     }
     return false;
+}
+
+/* Whether there is an EL2 above the current EL1 or EL0: the secure state has
+ * none. */
+static inline bool arm_is_el2_enabled(CPUARMState *env)
+{
+    return arm_feature(env, ARM_FEATURE_EL2) && !arm_is_secure_below_el3(env);
 }
 
 /* Return true if the processor is in secure state */
@@ -2700,7 +2722,44 @@ static inline void define_one_arm_cp_reg(ARMCPU *cpu, const ARMCPRegInfo *regs)
 {
     define_one_arm_cp_reg_with_opaque(cpu, regs, 0);
 }
-const ARMCPRegInfo *get_arm_cp_reginfo(GHashTable *cpregs, uint32_t encoded_cp);
+const ARMCPRegInfo *get_arm_cp_reginfo(ARMCPU *cpu, uint32_t encoded_cp);
+
+/* The memory of registers: a CPU has some hundred, as long as it lives. */
+typedef struct ARMCPRegBlock {
+    struct ARMCPRegBlock *next;
+    int used;
+    uint32_t keys[64];
+    ARMCPRegInfo regs[64];
+} ARMCPRegBlock;
+
+/*
+ * A definition with wildcards. It stands for up to 2048 registers, of which a
+ * program uses one or two, so they are made when they are looked up. Those
+ * are the keys that differ from VALUE in the bits of ANY only.
+ */
+typedef struct ARMCPRegWildcard {
+    struct ARMCPRegWildcard *older;
+    uint32_t value[2]; /* in AArch32 and AArch64 */
+    uint32_t any[2];
+    ARMCPRegInfo reg;
+} ARMCPRegWildcard;
+
+static inline void free_arm_cp_regs(ARMCPU *cpu)
+{
+    g_hash_table_destroy(cpu->cp_regs);
+    while (cpu->cp_reg_blocks != NULL) {
+        ARMCPRegBlock *next = cpu->cp_reg_blocks->next;
+
+        g_free(cpu->cp_reg_blocks);
+        cpu->cp_reg_blocks = next;
+    }
+    while (cpu->cp_wildcards != NULL) {
+        ARMCPRegWildcard *older = cpu->cp_wildcards->older;
+
+        g_free(cpu->cp_wildcards);
+        cpu->cp_wildcards = older;
+    }
+}
 
 /*
  * Definition of an ARM co-processor register as viewed from
@@ -2924,8 +2983,9 @@ typedef enum ARMMMUIdx {
     ARMMMUIdx_SE10_1     = 8 | ARM_MMU_IDX_A,
     ARMMMUIdx_SE10_1_PAN = 9 | ARM_MMU_IDX_A,
     ARMMMUIdx_SE3        = 10 | ARM_MMU_IDX_A,
+    ARMMMUIdx_SE3_PAN    = 11 | ARM_MMU_IDX_A, /* of an EL3 with AArch32 */
 
-    ARMMMUIdx_Stage2     = 11 | ARM_MMU_IDX_A,
+    ARMMMUIdx_Stage2     = 12 | ARM_MMU_IDX_A,
 
     /*
      * These are not allocated TLBs and are used only for AT system
@@ -2967,6 +3027,7 @@ typedef enum ARMMMUIdxBit {
     TO_CORE_BIT(SE10_1),
     TO_CORE_BIT(SE10_1_PAN),
     TO_CORE_BIT(SE3),
+    TO_CORE_BIT(SE3_PAN),
     TO_CORE_BIT(Stage2),
 
     TO_CORE_BIT(MUser),
@@ -3102,6 +3163,9 @@ static inline bool aa32_generate_debug_exceptions(CPUARMState *env)
  */
 static inline bool arm_generate_debug_exceptions(CPUARMState *env)
 {
+    if (env->cp15.osdlr_el1 & 1) {
+        return false;
+    }
     if (env->aarch64) {
         return aa64_generate_debug_exceptions(env);
     } else {
@@ -3175,7 +3239,7 @@ typedef ARMCPU ArchCPU;
  * We put flags which are shared between 32 and 64 bit mode at the top
  * of the word, and flags which apply to only one mode at the bottom.
  *
- *  31          20    18    14          9              0
+ *  31          18    17    14          9              0
  * +--------------+-----+-----+----------+--------------+
  * |              |     |   TBFLAG_A32   |              |
  * |              |     +-----+----------+  TBFLAG_AM32 |
@@ -3183,7 +3247,7 @@ typedef ARMCPU ArchCPU;
  * |              |         +-+----------+--------------|
  * |              |         |         TBFLAG_A64        |
  * +--------------+---------+---------------------------+
- *  31          20        15                           0
+ *  31          18        15                           0
  *
  * Unless otherwise noted, these bits are cached in env->hflags.
  */
@@ -3196,6 +3260,10 @@ FIELD(TBFLAG_ANY, MMUIDX, 24, 4)
 FIELD(TBFLAG_ANY, FPEXC_EL, 22, 2)
 /* For A-profile only, target EL for debug exceptions.  */
 FIELD(TBFLAG_ANY, DEBUG_TARGET_EL, 20, 2)
+/* SCTLR.A: loads and stores fault when they are not aligned to their size */
+FIELD(TBFLAG_ANY, ALIGN_MEM, 19, 1)
+/* The illegal execution state of Armv8: every instruction is an exception */
+FIELD(TBFLAG_ANY, PSTATE_IL, 18, 1)
 
 /*
  * Bit usage when in AArch32 state, both A- and M-profile.
@@ -3431,12 +3499,7 @@ static inline bool isar_feature_aa32_predinv(const ARMISARegisters *id)
 
 static inline bool isar_feature_aa32_fp16_arith(const ARMISARegisters *id)
 {
-    /*
-     * This is a placeholder for use by VCMA until the rest of
-     * the ARMv8.2-FP16 extension is implemented for aa32 mode.
-     * At which point we can properly set and check MVFR1.FPHP.
-     */
-    return FIELD_EX64(id->id_aa64pfr0, ID_AA64PFR0, FP) == 1;
+    return FIELD_EX32(id->mvfr1, MVFR1, FPHP) >= 3;
 }
 
 static inline bool isar_feature_aa32_vfp_simd(const ARMISARegisters *id)

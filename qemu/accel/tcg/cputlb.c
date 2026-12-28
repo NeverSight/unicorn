@@ -24,7 +24,8 @@
  *  page whatever the tag of its address; accesses that two pages of plain RAM
  *  share; tables that grow between flushes; the rest of an access whose device
  *  has gone; C helpers do not write to the pages of a snapshot; a short way to
- *  devices; the vectors of x86 at once.
+ *  devices; the vectors of x86 at once; blocks in a large page that is
+ *  flushed.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -666,7 +667,8 @@ static inline void tlb_flush_vtlb_page_locked(CPUArchState *env, int mmu_idx,
     }
 }
 
-static void tlb_flush_page_locked(CPUArchState *env, int midx,
+/* Returns whether that was a part of a large page, of which nothing stays. */
+static bool tlb_flush_page_locked(CPUArchState *env, int midx,
                                   target_ulong page)
 {
     target_ulong lp_addr = env_tlb(env)->d[midx].large_page_addr;
@@ -676,11 +678,26 @@ static void tlb_flush_page_locked(CPUArchState *env, int midx,
     /* Check if we need to flush due to large pages.  */
     if ((page & lp_mask) == lp_addr) {
         tlb_flush_one_mmuidx_locked(env, midx, get_clock_realtime());
+        return true;
+    }
+    if (tlb_flush_entry_locked(env->uc, tlb_entry(env, midx, page), page)) {
+        tlb_n_used_entries_dec(env, midx);
+    }
+    tlb_flush_vtlb_page_locked(env, midx, page);
+    return false;
+}
+
+/* Blocks are found by virtual address: those of all the pages that a flush
+ * has removed must be looked up again. */
+static void tlb_flush_jmp_cache(CPUState *cpu, target_ulong addr, bool large)
+{
+    if (large) {
+        cpu_tb_jmp_cache_clear(cpu);
+#ifdef TARGET_I386
+        x86_unlink_pages(cpu);
+#endif
     } else {
-        if (tlb_flush_entry_locked(env->uc, tlb_entry(env, midx, page), page)) {
-            tlb_n_used_entries_dec(env, midx);
-        }
-        tlb_flush_vtlb_page_locked(env, midx, page);
+        tb_flush_jmp_cache(cpu, addr);
     }
 }
 
@@ -698,15 +715,16 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
                                              uint16_t idxmap)
 {
     CPUArchState *env = cpu->env_ptr;
+    bool large = false;
     int mmu_idx;
 
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         if ((idxmap >> mmu_idx) & 1) {
-            tlb_flush_page_locked(env, mmu_idx, addr);
+            large |= tlb_flush_page_locked(env, mmu_idx, addr);
         }
     }
 
-    tb_flush_jmp_cache(cpu, addr);
+    tlb_flush_jmp_cache(cpu, addr, large);
 }
 
 /**
@@ -813,6 +831,7 @@ void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, target_ulong addr,
     CPUArchState *env = cpu->env_ptr;
     struct uc_struct *uc = cpu->uc;
     target_ulong mask, page;
+    bool large = false;
     int mmu_idx, k;
 
     if (bits >= TARGET_LONG_BITS) {
@@ -831,6 +850,7 @@ void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, target_ulong addr,
         /* The tag is no part of a page's place in the table. */
         if (((page ^ d->large_page_addr) & d->large_page_mask & mask) == 0) {
             tlb_flush_one_mmuidx_locked(env, mmu_idx, get_clock_realtime());
+            large = true;
             continue;
         }
         if (tlb_flush_entry_bits_locked(uc, tlb_entry(env, mmu_idx, page), page,
@@ -843,7 +863,7 @@ void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, target_ulong addr,
             }
         }
     }
-    tb_flush_jmp_cache(cpu, addr);
+    tlb_flush_jmp_cache(cpu, addr, large);
 }
 
 void tlb_flush_page_by_mmuidx_all_cpus(CPUState *src_cpu, target_ulong addr,

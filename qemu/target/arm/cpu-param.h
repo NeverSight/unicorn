@@ -4,6 +4,8 @@
  * Copyright (c) 2003 Fabrice Bellard
  * SPDX-License-Identifier: LGPL-2.0+
  */
+/* Modified by NeverD contributors, 2026-12-27: the MMU index of an AArch32 EL3
+   with PAN. */
 
 #ifndef ARM_CPU_PARAM_H
 #define ARM_CPU_PARAM_H 1
@@ -25,6 +27,6 @@
 # define TARGET_PAGE_BITS_VARY
 # define TARGET_PAGE_BITS_MIN  10
 
-#define NB_MMU_MODES 12
+#define NB_MMU_MODES 13
 
 #endif

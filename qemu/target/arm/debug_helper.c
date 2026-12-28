@@ -5,6 +5,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+/* Modified by NeverD contributors, 2026-12-27: a breakpoint waits for
+   exceptions that come before it. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "internals.h"
@@ -219,6 +221,7 @@ static bool check_watchpoints(ARMCPU *cpu)
 static bool check_breakpoints(ARMCPU *cpu)
 {
     CPUARMState *env = &cpu->env;
+    uint64_t pc = is_a64(env) ? env->pc : env->regs[15];
     int n;
 
     /*
@@ -227,6 +230,13 @@ static bool check_breakpoints(ARMCPU *cpu)
      */
     if (extract32(env->cp15.mdscr_el1, 15, 1) == 0
         || !arm_generate_debug_exceptions(env)) {
+        return false;
+    }
+
+    /* The exceptions of a pending step and of a PC that is not aligned come
+     * before that of a breakpoint. */
+    if ((arm_singlestep_active(env) && !(env->pstate & PSTATE_SS)) ||
+        ((is_a64(env) || !env->thumb) && (pc & 3))) {
         return false;
     }
 

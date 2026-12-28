@@ -20,7 +20,9 @@
 
 /* Modified by NeverD contributors, 2026-12-23: M-class mode keeps the
    M-profile model chosen.
-   Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line. */
+   Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line; no
+   second reset without assertions; the reset values of SCTLR; no address
+   translation instructions with an MPU; the counters of each model. */
 
 #include "cpu.h"
 #include "internals.h"
@@ -124,6 +126,7 @@ static void cp_reg_reset(gpointer key, gpointer value, gpointer opaque)
     }
 }
 
+#ifndef NDEBUG
 static void cp_reg_check_reset(gpointer key, gpointer value,  gpointer opaque)
 {
     /* Purely an assertion check: we've already done reset once,
@@ -132,24 +135,19 @@ static void cp_reg_check_reset(gpointer key, gpointer value,  gpointer opaque)
      * both try to reset the same state field but to different values.
      */
     ARMCPRegInfo *ri = value;
-#ifndef NDEBUG
     ARMCPU *cpu = opaque;
     uint64_t oldvalue, newvalue;
-#endif
 
     if (ri->type & (ARM_CP_SPECIAL | ARM_CP_ALIAS | ARM_CP_NO_RAW)) {
         return;
     }
 
-#ifndef NDEBUG
     oldvalue = read_raw_cp_reg(&cpu->env, ri);
-#endif
     cp_reg_reset(key, value, opaque);
-#ifndef NDEBUG
     newvalue = read_raw_cp_reg(&cpu->env, ri);
     assert(oldvalue == newvalue);
-#endif
 }
+#endif
 
 static void arm_cpu_reset(CPUState *dev)
 {
@@ -163,7 +161,9 @@ static void arm_cpu_reset(CPUState *dev)
     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
 
     g_hash_table_foreach(cpu->cp_regs, cp_reg_reset, cpu);
+#ifndef NDEBUG
     g_hash_table_foreach(cpu->cp_regs, cp_reg_check_reset, cpu);
+#endif
 
     env->vfp.xregs[ARM_VFP_FPSID] = cpu->reset_fpsid;
     env->vfp.xregs[ARM_VFP_MVFR0] = cpu->isar.mvfr0;
@@ -617,20 +617,6 @@ static uint64_t arm_cpu_mp_affinity(int idx, uint8_t clustersz)
     return (Aff1 << ARM_AFF1_SHIFT) | Aff0;
 }
 
-static void cpreg_hashtable_data_destroy(gpointer data)
-{
-    /*
-     * Destroy function for cpu->cp_regs hashtable data entries.
-     * We must free the name string because it was g_strdup()ed in
-     * add_cpreg_to_hashtable(). It's OK to cast away the 'const'
-     * from r->name because we know we definitely allocated it.
-     */
-    ARMCPRegInfo *r = data;
-
-    g_free((void *)r->name);
-    g_free(r);
-}
-
 void arm_cpu_initfn(struct uc_struct *uc, CPUState *obj)
 {
     ARMCPU *cpu = ARM_CPU(obj);
@@ -638,8 +624,7 @@ void arm_cpu_initfn(struct uc_struct *uc, CPUState *obj)
 
     env->uc = uc;
     cpu_set_cpustate_pointers(cpu);
-    cpu->cp_regs = g_hash_table_new_full(g_int_hash, g_int_equal,
-                                         g_free, cpreg_hashtable_data_destroy);
+    cpu->cp_regs = g_hash_table_new(g_int_hash, g_int_equal);
 
     QLIST_INIT(&cpu->pre_el_change_hooks);
     QLIST_INIT(&cpu->el_change_hooks);
@@ -962,7 +947,9 @@ void arm_cpu_realizefn(struct uc_struct *uc, CPUState *dev)
         set_feature(env, ARM_FEATURE_V7);
     }
     if (arm_feature(env, ARM_FEATURE_V7)) {
-        set_feature(env, ARM_FEATURE_VAPA);
+        if (!arm_feature(env, ARM_FEATURE_PMSA)) {
+            set_feature(env, ARM_FEATURE_VAPA);
+        }
         set_feature(env, ARM_FEATURE_THUMB2);
         set_feature(env, ARM_FEATURE_MPIDR);
         if (!arm_feature(env, ARM_FEATURE_M)) {
@@ -1192,7 +1179,7 @@ static void arm926_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->midr = 0x41069265;
     cpu->reset_fpsid = 0x41011090;
     cpu->ctr = 0x1dd20d2;
-    cpu->reset_sctlr = 0x00090078;
+    cpu->reset_sctlr = 0x00050078;
 
     /*
      * ARMv5 does not have the ID_ISAR registers, but we can still
@@ -1231,7 +1218,7 @@ static void arm1026_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->midr = 0x4106a262;
     cpu->reset_fpsid = 0x410110a0;
     cpu->ctr = 0x1dd20d2;
-    cpu->reset_sctlr = 0x00090078;
+    cpu->reset_sctlr = 0x00050078;
     cpu->reset_auxcr = 1;
 
     /*
@@ -1369,6 +1356,7 @@ static void arm11mpcore_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->isar.mvfr0 = 0x11111111;
     cpu->isar.mvfr1 = 0x00000000;
     cpu->ctr = 0x1d192992; /* 32K icache 32K dcache */
+    cpu->reset_sctlr = 0x00054078;
     cpu->id_pfr0 = 0x111;
     cpu->id_pfr1 = 0x1;
     cpu->isar.id_dfr0 = 0;
@@ -1546,6 +1534,7 @@ static void cortex_r5_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->id_pfr0 = 0x0131;
     cpu->id_pfr1 = 0x001;
     cpu->isar.id_dfr0 = 0x010400;
+    cpu->isar.reset_pmcr_el0 = 0x41151800;
     cpu->id_afr0 = 0x0;
     cpu->isar.id_mmfr0 = 0x0210030;
     cpu->isar.id_mmfr1 = 0x00000000;
@@ -1589,6 +1578,7 @@ static void cortex_a8_initfn(struct uc_struct *uc, CPUState *obj)
     set_feature(&cpu->env, ARM_FEATURE_THUMB2EE);
     set_feature(&cpu->env, ARM_FEATURE_DUMMY_C15_REGS);
     set_feature(&cpu->env, ARM_FEATURE_EL3);
+    set_feature(&cpu->env, ARM_FEATURE_PMU);
     cpu->midr = 0x410fc080;
     cpu->reset_fpsid = 0x410330c0;
     cpu->isar.mvfr0 = 0x11110222;
@@ -1609,6 +1599,7 @@ static void cortex_a8_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->isar.id_isar3 = 0x11112131;
     cpu->isar.id_isar4 = 0x00111142;
     cpu->isar.dbgdidr = 0x15141000;
+    cpu->isar.reset_pmcr_el0 = 0x41002000;
     cpu->clidr = (1 << 27) | (2 << 24) | 3;
     cpu->ccsidr[0] = 0xe007e01a; /* 16k L1 dcache. */
     cpu->ccsidr[1] = 0x2007e01a; /* 16k L1 icache. */
@@ -1663,6 +1654,7 @@ static void cortex_a9_initfn(struct uc_struct *uc, CPUState *obj)
      */
     set_feature(&cpu->env, ARM_FEATURE_V7MP);
     set_feature(&cpu->env, ARM_FEATURE_CBAR);
+    set_feature(&cpu->env, ARM_FEATURE_PMU);
     cpu->midr = 0x410fc090;
     cpu->reset_fpsid = 0x41033090;
     cpu->isar.mvfr0 = 0x11110222;
@@ -1683,6 +1675,7 @@ static void cortex_a9_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->isar.id_isar3 = 0x11112131;
     cpu->isar.id_isar4 = 0x00111142;
     cpu->isar.dbgdidr = 0x35141000;
+    cpu->isar.reset_pmcr_el0 = 0x41093000;
     cpu->clidr = (1 << 27) | (1 << 24) | 3;
     cpu->ccsidr[0] = 0xe00fe019; /* 16k L1 dcache. */
     cpu->ccsidr[1] = 0x200fe019; /* 16k L1 icache. */
@@ -1747,6 +1740,7 @@ static void cortex_a7_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->isar.id_isar3 = 0x11112131;
     cpu->isar.id_isar4 = 0x10011142;
     cpu->isar.dbgdidr = 0x3515f005;
+    cpu->isar.reset_pmcr_el0 = 0x41072000;
     cpu->clidr = 0x0a200023;
     cpu->ccsidr[0] = 0x701fe00a; /* 32K L1 dcache */
     cpu->ccsidr[1] = 0x201fe00a; /* 32K L1 icache */
@@ -1787,6 +1781,7 @@ static void cortex_a15_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->isar.id_isar3 = 0x11112131;
     cpu->isar.id_isar4 = 0x10011142;
     cpu->isar.dbgdidr = 0x3515f021;
+    cpu->isar.reset_pmcr_el0 = 0x410F3000;
     cpu->clidr = 0x0a200023;
     cpu->ccsidr[0] = 0x701fe00a; /* 32K L1 dcache */
     cpu->ccsidr[1] = 0x201fe00a; /* 32K L1 icache */

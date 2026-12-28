@@ -29,7 +29,13 @@
    last; a run can stop inside an IT block; the end of a run calls no WFI
    hook.
    Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome; LDC
-   and STC of a coprocessor register are undefined. */
+   and STC of a coprocessor register are undefined.
+   Modified by NeverD contributors, 2026-12-27: system registers are looked up
+   by the CPU; the Q flag of SMLAD; VTBL beside SVE registers; ISB and SB in an
+   IT block; encodings that a core has or has not; the low bits of the stack
+   pointers of the M profile; a misaligned PC; SCTLR.A; the MMU index of an
+   AArch32 EL3 with PAN; the illegal execution state; the traps of HSTR;
+   SPSR_hyp in Hyp mode. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -155,6 +161,7 @@ static inline int get_a32_user_mem_index(DisasContext *s)
     case ARMMMUIdx_E10_1_PAN:
         return arm_to_core_mmu_idx(ARMMMUIdx_E10_0);
     case ARMMMUIdx_SE3:
+    case ARMMMUIdx_SE3_PAN:
     case ARMMMUIdx_SE10_0:
     case ARMMMUIdx_SE10_1:
     case ARMMMUIdx_SE10_1_PAN:
@@ -253,6 +260,9 @@ static void store_reg(DisasContext *s, int reg, TCGv_i32 var)
          */
         tcg_gen_andi_i32(tcg_ctx, var, var, s->thumb ? ~1 : ~3);
         s->base.is_jmp = DISAS_JUMP;
+    } else if (reg == 13 && arm_dc_feature(s, ARM_FEATURE_M)) {
+        /* For M-profile SP bits [1:0] are always zero */
+        tcg_gen_andi_i32(tcg_ctx, var, var, ~3);
     }
     tcg_gen_mov_i32(tcg_ctx, tcg_ctx->cpu_R[reg], var);
     tcg_temp_free_i32(tcg_ctx, var);
@@ -976,6 +986,7 @@ static void gen_aa32_ld_i32(DisasContext *s, TCGv_i32 val, TCGv_i32 a32,
         !arm_dc_feature(s, ARM_FEATURE_M_MAIN)) {
         opc |= MO_ALIGN;
     }
+    opc = align_memop(s, opc);
 
     addr = gen_aa32_addr(s, a32, opc);
     tcg_gen_qemu_ld_i32(tcg_ctx, val, addr, index, opc);
@@ -992,6 +1003,7 @@ static void gen_aa32_st_i32(DisasContext *s, TCGv_i32 val, TCGv_i32 a32,
         !arm_dc_feature(s, ARM_FEATURE_M_MAIN)) {
         opc |= MO_ALIGN;
     }
+    opc = align_memop(s, opc);
 
     addr = gen_aa32_addr(s, a32, opc);
     tcg_gen_qemu_st_i32(tcg_ctx, val, addr, index, opc);
@@ -1036,7 +1048,7 @@ static void gen_aa32_ld_i64(DisasContext *s, TCGv_i64 val, TCGv_i32 a32,
 static inline void gen_aa32_ld64(DisasContext *s, TCGv_i64 val,
                                  TCGv_i32 a32, int index)
 {
-    gen_aa32_ld_i64(s, val, a32, index, MO_Q | s->be_data);
+    gen_aa32_ld_i64(s, val, a32, index, align_memop(s, MO_Q | s->be_data));
 }
 
 static void gen_aa32_st_i64(DisasContext *s, TCGv_i64 val, TCGv_i32 a32,
@@ -1062,7 +1074,7 @@ static void gen_aa32_st_i64(DisasContext *s, TCGv_i64 val, TCGv_i32 a32,
 static inline void gen_aa32_st64(DisasContext *s, TCGv_i64 val,
                                  TCGv_i32 a32, int index)
 {
-    gen_aa32_st_i64(s, val, a32, index, MO_Q | s->be_data);
+    gen_aa32_st_i64(s, val, a32, index, align_memop(s, MO_Q | s->be_data));
 }
 
 DO_GEN_LD(8u, MO_UB)
@@ -2984,13 +2996,14 @@ static bool msr_banked_access_decode(DisasContext *s, int r, int sysm, int rn,
         break;
     case ARM_CPU_MODE_HYP:
         /*
-         * SPSR_hyp and r13_hyp can only be accessed from Monitor mode
-         * (and so we can forbid accesses from EL2 or below). elr_hyp
-         * can be accessed also from Hyp mode, so forbid accesses from
-         * EL0 or EL1.
+         * r13_hyp can only be accessed from Monitor mode (and so we can
+         * forbid accesses from EL2 or below). elr_hyp can be accessed also
+         * from Hyp mode, so forbid accesses from EL0 or EL1. SPSR_hyp is
+         * UNPREDICTABLE there, but cores permit it and start-up code of
+         * Cortex-R52 has it.
          */
         if (!arm_dc_feature(s, ARM_FEATURE_EL2) || s->current_el < 2 ||
-            (s->current_el < 3 && *regno != 17)) {
+            (s->current_el < 3 && *regno != 16 && *regno != 17)) {
             goto undef;
         }
         break;
@@ -3367,7 +3380,7 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
     TCGv_i32 tmp;
     TCGv_i32 tmp2;
     TCGv_i64 tmp64;
-    MemOp align;
+    MemOp align, element;
 
     /* FIXME: this access check should not take precedence over UNDEF
      * for invalid encodings; we will generate incorrect syndrome information
@@ -3420,7 +3433,9 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
         }
         /* The align field asks for 64, 128 or 256 bits of the first
          * access. */
-        align = neon_align_op(((insn >> 4) & 3) ? ((insn >> 4) & 3) + 2 : 0);
+        element = s->align_mem ? neon_align_op(size) : 0;
+        align =
+            ((insn >> 4) & 3) ? neon_align_op(((insn >> 4) & 3) + 2) : element;
         /* Consecutive little-endian elements from a single register
          * can be promoted to a larger little-endian operation.
          */
@@ -3467,7 +3482,7 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
                                         endian | size | align);
                     }
                     /* Later accesses follow from the first. */
-                    align = 0;
+                    align = element;
                     tcg_gen_add_i32(tcg_ctx, addr, addr, tmp2);
                 }
             }
@@ -6982,9 +6997,10 @@ static int disas_neon_data_insn(DisasContext *s, uint32_t insn)
                     tcg_gen_movi_i32(tcg_ctx, tmp, 0);
                 }
                 tmp2 = neon_load_reg(tcg_ctx, rm, 0);
-                ptr1 = vfp_reg_ptr(tcg_ctx, true, rn);
+                tmp4 = tcg_const_i32(tcg_ctx, rn);
                 tmp5 = tcg_const_i32(tcg_ctx, n);
-                gen_helper_neon_tbl(tcg_ctx, tmp2, tmp2, tmp, ptr1, tmp5);
+                gen_helper_neon_tbl(tcg_ctx, tmp2, tcg_ctx->cpu_env, tmp2, tmp,
+                                    tmp4, tmp5);
                 tcg_temp_free_i32(tcg_ctx, tmp);
                 if (insn & (1 << 6)) {
                     tmp = neon_load_reg(tcg_ctx, rd, 1);
@@ -6993,9 +7009,10 @@ static int disas_neon_data_insn(DisasContext *s, uint32_t insn)
                     tcg_gen_movi_i32(tcg_ctx, tmp, 0);
                 }
                 tmp3 = neon_load_reg(tcg_ctx, rm, 1);
-                gen_helper_neon_tbl(tcg_ctx, tmp3, tmp3, tmp, ptr1, tmp5);
+                gen_helper_neon_tbl(tcg_ctx, tmp3, tcg_ctx->cpu_env, tmp3, tmp,
+                                    tmp4, tmp5);
                 tcg_temp_free_i32(tcg_ctx, tmp5);
-                tcg_temp_free_ptr(tcg_ctx, ptr1);
+                tcg_temp_free_i32(tcg_ctx, tmp4);
                 neon_store_reg(tcg_ctx, rd, 0, tmp2);
                 neon_store_reg(tcg_ctx, rd, 1, tmp3);
                 tcg_temp_free_i32(tcg_ctx, tmp);
@@ -7303,8 +7320,28 @@ static int disas_coproc_insn(DisasContext *s, uint32_t insn)
     isread = (insn >> 20) & 1;
     rt = (insn >> 12) & 0xf;
 
-    ri = get_arm_cp_reginfo(s->cp_regs,
-            ENCODE_CP_REG(cpnum, is64, s->ns, crn, crm, opc1, opc2));
+    ri = get_arm_cp_reginfo(
+        s->cpu, ENCODE_CP_REG(cpnum, is64, s->ns, crn, crm, opc1, opc2));
+    if (s->hstr_active && s->current_el == 1 && cpnum == 15 &&
+        !(ri && cp_access_ok(s->current_el, ri, isread))) {
+        /* The trap of HSTR_EL2 comes before the exception for a register that
+         * EL1 does not have. T4 and T14 are RES0. */
+        const uint32_t trap =
+            (1 << (is64 ? crm : crn)) & ~((1 << 4) | (1 << 14));
+        TCGv_i32 tcg_trap = tcg_const_i32(tcg_ctx, trap);
+        TCGv_i32 tcg_syn = tcg_const_i32(
+            tcg_ctx,
+            is64 ? syn_cp15_rrt_trap(1, 0xe, opc1, crm, rt, rt2, isread, false)
+                 : syn_cp15_rt_trap(1, 0xe, opc1, opc2, crn, crm, rt, isread,
+                                    false));
+
+        gen_set_condexec(s);
+        gen_set_pc_im(s, s->pc_curr);
+        gen_helper_check_hstr_trap(tcg_ctx, tcg_ctx->cpu_env, tcg_trap,
+                                   tcg_syn);
+        tcg_temp_free_i32(tcg_ctx, tcg_trap);
+        tcg_temp_free_i32(tcg_ctx, tcg_syn);
+    }
     if (ri) {
         bool need_exit_tb;
 
@@ -8618,6 +8655,12 @@ DO_SMLAWX(SMLAWT, 1, 1)
  * MSR (immediate) and hints
  */
 
+/* Before ARMv6K the hints are writes of no byte of CPSR. */
+static bool has_hints(DisasContext *s)
+{
+    return ENABLE_ARCH_6K || arm_dc_feature(s, ARM_FEATURE_M);
+}
+
 static bool trans_YIELD(DisasContext *s, arg_YIELD *a)
 {
     /*
@@ -8626,7 +8669,7 @@ static bool trans_YIELD(DisasContext *s, arg_YIELD *a)
      * MTTCG we don't generate jumps to the helper as it won't affect the
      * scheduling of other vCPUs.
      */
-    if (!(tb_cflags(s->base.tb) & CF_PARALLEL)) {
+    if (has_hints(s) && !(tb_cflags(s->base.tb) & CF_PARALLEL)) {
         gen_set_pc_im(s, s->base.pc_next);
         s->base.is_jmp = DISAS_YIELD;
     }
@@ -8642,7 +8685,7 @@ static bool trans_WFE(DisasContext *s, arg_WFE *a)
      * which are *one* of many ways to wake the CPU from WFE, are not
      * implemented so we can't sleep like WFI does.
      */
-    if (!(tb_cflags(s->base.tb) & CF_PARALLEL)) {
+    if (has_hints(s) && !(tb_cflags(s->base.tb) & CF_PARALLEL)) {
         gen_set_pc_im(s, s->base.pc_next);
         s->base.is_jmp = DISAS_WFE;
     }
@@ -8652,8 +8695,10 @@ static bool trans_WFE(DisasContext *s, arg_WFE *a)
 static bool trans_WFI(DisasContext *s, arg_WFI *a)
 {
     /* For WFI, halt the vCPU until an IRQ. */
-    gen_set_pc_im(s, s->base.pc_next);
-    s->base.is_jmp = DISAS_WFI;
+    if (has_hints(s)) {
+        gen_set_pc_im(s, s->base.pc_next);
+        s->base.is_jmp = DISAS_WFI;
+    }
     return true;
 }
 
@@ -8832,6 +8877,15 @@ static bool trans_BXJ(DisasContext *s, arg_BXJ *a)
     if (!ENABLE_ARCH_5J || arm_dc_feature(s, ARM_FEATURE_M)) {
         return false;
     }
+    if (!arm_dc_feature(s, ARM_FEATURE_V8) &&
+        arm_dc_feature(s, ARM_FEATURE_EL2) && s->current_el < 2 && s->ns) {
+        /* HSTR.TJDBX, which v8 does not have */
+        TCGContext *tcg_ctx = s->uc->tcg_ctx;
+        TCGv_i32 rm = tcg_const_i32(tcg_ctx, a->rm);
+
+        gen_helper_check_bxj_trap(tcg_ctx, tcg_ctx->cpu_env, rm);
+        tcg_temp_free_i32(tcg_ctx, rm);
+    }
     /* Trivial implementation equivalent to bx.  */
     gen_bx(s, load_reg(s, a->rm));
     return true;
@@ -8929,7 +8983,7 @@ static bool trans_BKPT(DisasContext *s, arg_BKPT *a)
         (a->imm == 0xab)) {
         gen_exception_internal_insn(s, s->pc_curr, EXCP_SEMIHOST);
     } else {
-        gen_exception_bkpt_insn(s, syn_aa32_bkpt(a->imm, false));
+        gen_exception_bkpt_insn(s, syn_aa32_bkpt(a->imm, s->thumb));
     }
     return true;
 }
@@ -10206,17 +10260,40 @@ static bool op_smlad(DisasContext *s, arg_rrrr *a, bool m_swap, bool sub)
     if (sub) {
         /* This subtraction cannot overflow. */
         tcg_gen_sub_i32(tcg_ctx, t1, t1, t2);
-    } else {
+    } else if (a->ra == 15) {
         /*
          * This addition cannot overflow 32 bits; however it may
          * overflow considered as a signed operation, in which case
          * we must set the Q flag.
          */
         gen_helper_add_setq(tcg_ctx, t1, tcg_ctx->cpu_env, t1, t2);
+    } else {
+        /* The products have the same sign when their sum overflows. The
+         * accumulator can take it back, so that Q tells of all three. */
+        TCGv_i64 sum = tcg_temp_new_i64(tcg_ctx);
+        TCGv_i64 term = tcg_temp_new_i64(tcg_ctx);
+        TCGv_i32 q, high;
+
+        tcg_gen_ext_i32_i64(tcg_ctx, sum, t1);
+        tcg_gen_ext_i32_i64(tcg_ctx, term, t2);
+        tcg_gen_add_i64(tcg_ctx, sum, sum, term);
+        high = load_reg(s, a->ra);
+        tcg_gen_ext_i32_i64(tcg_ctx, term, high);
+        tcg_gen_add_i64(tcg_ctx, sum, sum, term);
+        tcg_temp_free_i64(tcg_ctx, term);
+
+        tcg_gen_extr_i64_i32(tcg_ctx, t1, high, sum);
+        tcg_temp_free_i64(tcg_ctx, sum);
+        tcg_gen_sari_i32(tcg_ctx, t2, t1, 31);
+        tcg_gen_setcond_i32(tcg_ctx, TCG_COND_NE, high, high, t2);
+        q = load_cpu_field(tcg_ctx, QF);
+        tcg_gen_or_i32(tcg_ctx, q, q, high);
+        store_cpu_field(tcg_ctx, q, QF);
+        tcg_temp_free_i32(tcg_ctx, high);
     }
     tcg_temp_free_i32(tcg_ctx, t2);
 
-    if (a->ra != 15) {
+    if (sub && a->ra != 15) {
         t2 = load_reg(s, a->ra);
         gen_helper_add_setq(tcg_ctx, t1, tcg_ctx->cpu_env, t1, t2);
         tcg_temp_free_i32(tcg_ctx, t2);
@@ -10463,7 +10540,7 @@ static void op_addr_block_post(DisasContext *s, arg_ldst_block *a,
     }
 }
 
-static bool op_stm(DisasContext *s, arg_ldst_block *a, int min_n)
+static bool op_stm(DisasContext *s, arg_ldst_block *a)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int i, j, n, list, mem_idx;
@@ -10481,7 +10558,9 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a, int min_n)
 
     list = a->list;
     n = ctpop16(list);
-    if (n < min_n || a->rn == 15) {
+    /* An empty list is UNPREDICTABLE. A list of one register is too in the
+     * long encodings of Thumb: processors transfer it, and programs do it. */
+    if (n < 1 || a->rn == 15) {
         unallocated_encoding(s);
         return true;
     }
@@ -10517,8 +10596,7 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a, int min_n)
 
 static bool trans_STM(DisasContext *s, arg_ldst_block *a)
 {
-    /* BitCount(list) < 1 is UNPREDICTABLE */
-    return op_stm(s, a, 1);
+    return op_stm(s, a);
 }
 
 static bool trans_STM_t32(DisasContext *s, arg_ldst_block *a)
@@ -10528,11 +10606,10 @@ static bool trans_STM_t32(DisasContext *s, arg_ldst_block *a)
         unallocated_encoding(s);
         return true;
     }
-    /* BitCount(list) < 2 is UNPREDICTABLE */
-    return op_stm(s, a, 2);
+    return op_stm(s, a);
 }
 
-static bool do_ldm(DisasContext *s, arg_ldst_block *a, int min_n)
+static bool do_ldm(DisasContext *s, arg_ldst_block *a)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int i, j, n, list, mem_idx;
@@ -10562,7 +10639,9 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a, int min_n)
 
     list = a->list;
     n = ctpop16(list);
-    if (n < min_n || a->rn == 15) {
+    /* An empty list is UNPREDICTABLE. A list of one register is too in the
+     * long encodings of Thumb: processors transfer it, and programs do it. */
+    if (n < 1 || a->rn == 15) {
         unallocated_encoding(s);
         return true;
     }
@@ -10639,8 +10718,7 @@ static bool trans_LDM_a32(DisasContext *s, arg_ldst_block *a)
         unallocated_encoding(s);
         return true;
     }
-    /* BitCount(list) < 1 is UNPREDICTABLE */
-    return do_ldm(s, a, 1);
+    return do_ldm(s, a);
 }
 
 static bool trans_LDM_t32(DisasContext *s, arg_ldst_block *a)
@@ -10650,16 +10728,14 @@ static bool trans_LDM_t32(DisasContext *s, arg_ldst_block *a)
         unallocated_encoding(s);
         return true;
     }
-    /* BitCount(list) < 2 is UNPREDICTABLE */
-    return do_ldm(s, a, 2);
+    return do_ldm(s, a);
 }
 
 static bool trans_LDM_t16(DisasContext *s, arg_ldst_block *a)
 {
     /* Writeback is conditional on the base register not being loaded.  */
     a->w = !(a->list & (1 << a->rn));
-    /* BitCount(list) < 1 is UNPREDICTABLE */
-    return do_ldm(s, a, 1);
+    return do_ldm(s, a);
 }
 
 /*
@@ -10700,8 +10776,9 @@ static bool trans_BLX_i(DisasContext *s, arg_BLX_i *a)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv_i32 tmp;
 
-    /* For A32, ARCH(5) is checked near the start of the uncond block. */
-    if (s->thumb && (a->imm & 2)) {
+    /* For A32, ARCH(5) is checked near the start of the uncond block. The M
+     * profile has no Arm state to go to. */
+    if (s->thumb && ((a->imm & 2) || arm_dc_feature(s, ARM_FEATURE_M))) {
         return false;
     }
     tcg_gen_movi_i32(tcg_ctx, tcg_ctx->cpu_R[14], s->base.pc_next | s->thumb);
@@ -10985,7 +11062,7 @@ static bool trans_ISB(DisasContext *s, arg_ISB *a)
      * self-modifying code correctly and also to take
      * any pending interrupts immediately.
      */
-    gen_goto_tb(s, 0, s->base.pc_next);
+    s->base.is_jmp = DISAS_TOO_MANY;
     return true;
 }
 
@@ -11000,7 +11077,7 @@ static bool trans_SB(DisasContext *s, arg_SB *a)
      * for TCG; MB and end the TB instead.
      */
     tcg_gen_mb(tcg_ctx, TCG_MO_ALL | TCG_BAR_SC);
-    gen_goto_tb(s, 0, s->base.pc_next);
+    s->base.is_jmp = DISAS_TOO_MANY;
     return true;
 }
 
@@ -11096,6 +11173,12 @@ static void disas_arm_insn(DisasContext *s, unsigned int insn)
         gen_uc_tracecode(tcg_ctx, 4, UC_HOOK_CODE_IDX, s->uc, s->pc_curr);
         // the callback might want to stop emulation immediately
         check_exit_request(tcg_ctx);
+    }
+
+    if (unlikely(s->pstate_il)) {
+        gen_exception_insn(s, s->pc_curr, EXCP_UDEF, syn_illegalstate(),
+                           default_exception_el(s));
+        return;
     }
 
     if (cond == 0xf) {
@@ -11319,6 +11402,9 @@ static void disas_thumb2_insn(DisasContext *s, uint32_t insn)
                 goto illegal_op;
             }
         } else if (((insn >> 24) & 3) == 3) {
+            if (!arm_dc_feature(s, ARM_FEATURE_NEON)) {
+                goto illegal_op;
+            }
             /* Translate into the equivalent ARM encoding.  */
             insn = (insn & 0xe2ffffff) | ((insn & (1 << 28)) >> 4) | (1 << 28);
             if (disas_neon_data_insn(s, insn)) {
@@ -11337,7 +11423,8 @@ static void disas_thumb2_insn(DisasContext *s, uint32_t insn)
         break;
     case 12:
         if ((insn & 0x01100000) == 0x01000000) {
-            if (disas_neon_ls_insn(s, insn)) {
+            if (!arm_dc_feature(s, ARM_FEATURE_NEON) ||
+                disas_neon_ls_insn(s, insn)) {
                 goto illegal_op;
             }
             break;
@@ -11351,7 +11438,12 @@ static void disas_thumb2_insn(DisasContext *s, uint32_t insn)
 
 static void disas_thumb_insn(DisasContext *s, uint32_t insn)
 {
-    if (!disas_t16(s, insn)) {
+    /* The hints came with IT, whose encodings they share. */
+    const bool hint = (insn & 0xff0f) == 0xbf00;
+
+    if ((hint && !arm_dc_feature(s, ARM_FEATURE_THUMB2) &&
+         !arm_dc_feature(s, ARM_FEATURE_M)) ||
+        !disas_t16(s, insn)) {
         unallocated_encoding(s);
     }
 }
@@ -11393,6 +11485,8 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
                                !arm_el_is_aa64(env, 3);
     dc->thumb = FIELD_EX32(tb_flags, TBFLAG_AM32, THUMB);
     dc->be_data = FIELD_EX32(tb_flags, TBFLAG_ANY, BE_DATA) ? MO_BE : MO_LE;
+    dc->align_mem = FIELD_EX32(tb_flags, TBFLAG_ANY, ALIGN_MEM);
+    dc->pstate_il = FIELD_EX32(tb_flags, TBFLAG_ANY, PSTATE_IL);
     condexec = FIELD_EX32(tb_flags, TBFLAG_AM32, CONDEXEC);
     dc->condexec_mask = (condexec & 0xf) << 1;
     dc->condexec_cond = condexec >> 4;
@@ -11431,7 +11525,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
             dc->vec_stride = FIELD_EX32(tb_flags, TBFLAG_A32, VECSTRIDE);
         }
     }
-    dc->cp_regs = cpu->cp_regs;
+    dc->cpu = cpu;
     dc->features = env->features;
 
     /* Single step state. The code-generation logic here is:
@@ -11586,7 +11680,10 @@ static void arm_post_translate_insn(DisasContext *dc)
 {
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
 
-    if (dc->condjmp && !dc->base.is_jmp) {
+    /* A block that ends behind an instruction ends alike whether the
+     * condition held or not. */
+    if (dc->condjmp &&
+        (dc->base.is_jmp == DISAS_NEXT || dc->base.is_jmp == DISAS_TOO_MANY)) {
         gen_set_label(tcg_ctx, dc->condlabel);
         dc->condjmp = 0;
     }
@@ -11604,6 +11701,20 @@ static void gen_end_run(DisasContext *dc)
     dc->base.is_jmp = DISAS_NORETURN;
 }
 
+/* A branch can leave bit 1 in the PC, and a run can begin with it. (The cores
+ * without an ARM state say of any instruction that they have none.) */
+static void gen_misaligned_pc(DisasContext *dc)
+{
+    TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+    TCGv pc = tcg_const_tl(tcg_ctx, dc->base.pc_next);
+
+    gen_set_pc_im(dc, dc->base.pc_next);
+    gen_helper_exception_pc_alignment(tcg_ctx, tcg_ctx->cpu_env, pc);
+    tcg_temp_free(tcg_ctx, pc);
+    dc->base.is_jmp = DISAS_NORETURN;
+    dc->base.pc_next = QEMU_ALIGN_UP(dc->base.pc_next, 4);
+}
+
 static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -11617,6 +11728,9 @@ static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(dc->uc, dcbase->pc_next)) {
         gen_end_run(dc);
+    } else if (unlikely(dc->base.pc_next & 3) &&
+               !arm_dc_feature(dc, ARM_FEATURE_M)) {
+        gen_misaligned_pc(dc);
     } else {
         dc->pc_curr = dc->base.pc_next;
         insn = arm_ldl_code(env, dc->base.pc_next, dc->sctlr_b);
@@ -11724,7 +11838,8 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     }
     dc->insn = insn;
 
-    if (dc->condexec_mask && !thumb_insn_is_unconditional(dc, insn)) {
+    if (dc->condexec_mask && !thumb_insn_is_unconditional(dc, insn) &&
+        !dc->pstate_il) {
         uint32_t cond = dc->condexec_cond;
 
         /*
@@ -11735,7 +11850,7 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
             arm_skip_unless(dc, cond);
         }
     }
-    
+
     // Unicorn: trace this instruction on request
     insn_size = is_16bit ? 2 : 4;
     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, dc->base.pc_next - insn_size)) {
@@ -11758,7 +11873,10 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     }
 
     tcg_ctx->pc_start = dc->base.pc_next - insn_size;
-    if (is_16bit) {
+    if (unlikely(dc->pstate_il)) {
+        gen_exception_insn(dc, dc->pc_curr, EXCP_UDEF, syn_illegalstate(),
+                           default_exception_el(dc));
+    } else if (is_16bit) {
         disas_thumb_insn(dc, insn);
     } else {
         disas_thumb2_insn(dc, insn);

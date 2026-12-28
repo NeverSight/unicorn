@@ -24,7 +24,11 @@
  * immediate) and across-lanes encodings; the common short sequence
  * compression instructions.
  * Modified by NeverD contributors, 2026-12-25: where the hook of an
- * instruction leaves the run; the end of a run calls no WFI hook. */
+ * instruction leaves the run; the end of a run calls no WFI hook.
+ * Modified by NeverD contributors, 2026-12-27: system registers are looked up
+ * by the CPU; FCVTZS to halves; scalar pairwise operations on halves; a
+ * misaligned PC; SCTLR.A; the illegal execution state; the parts of a Z
+ * register above a V register that is written. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -873,7 +877,7 @@ static void do_gpr_st_memidx(DisasContext *s, TCGv_i64 source,
 
     g_assert(size <= 3);
     tcg_gen_qemu_st_i64(tcg_ctx, source, tcg_addr, memidx,
-                        s->be_data | memop);
+                        s->be_data | align_memop(s, memop));
 
     if (iss_valid) {
         uint32_t syn;
@@ -912,7 +916,7 @@ static void do_gpr_ld_memidx(DisasContext *s,
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int size = memop & MO_SIZE;
 
-    memop |= s->be_data;
+    memop = align_memop(s, memop) | s->be_data;
     g_assert(size <= 3);
 
     if (is_signed) {
@@ -951,6 +955,13 @@ static void do_gpr_ld(DisasContext *s,
                      iss_valid, iss_srt, iss_sf, iss_ar);
 }
 
+/* The first of the two accesses that are one of 16 bytes: it is at the lower
+ * address, so that nothing is transferred when the whole is not aligned. */
+static MemOp first_of_16_bytes(const DisasContext *s)
+{
+    return s->be_data | MO_Q | (s->align_mem ? MO_ALIGN_16 : 0);
+}
+
 /*
  * Store from FP register to memory
  */
@@ -959,19 +970,23 @@ static void do_fp_st(DisasContext *s, int srcidx, TCGv_i64 tcg_addr, int size)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     /* This writes the bottom N bits of a 128 bit wide vector to memory */
     TCGv_i64 tmp = tcg_temp_new_i64(tcg_ctx);
-    tcg_gen_ld_i64(tcg_ctx, tmp, tcg_ctx->cpu_env, fp_reg_offset(s, srcidx, MO_64));
+    const int lo = fp_reg_offset(s, srcidx, MO_64);
+
     if (size < 4) {
+        tcg_gen_ld_i64(tcg_ctx, tmp, tcg_ctx->cpu_env, lo);
         tcg_gen_qemu_st_i64(tcg_ctx, tmp, tcg_addr, get_mem_index(s),
-                            s->be_data + size);
+                            align_memop(s, s->be_data + size));
     } else {
-        bool be = s->be_data == MO_BE;
+        const bool be = s->be_data == MO_BE;
+        const int hi = fp_reg_hi_offset(s, srcidx);
         TCGv_i64 tcg_hiaddr = tcg_temp_new_i64(tcg_ctx);
 
+        tcg_gen_ld_i64(tcg_ctx, tmp, tcg_ctx->cpu_env, be ? hi : lo);
         tcg_gen_addi_i64(tcg_ctx, tcg_hiaddr, tcg_addr, 8);
-        tcg_gen_qemu_st_i64(tcg_ctx, tmp, be ? tcg_hiaddr : tcg_addr, get_mem_index(s),
-                            s->be_data | MO_Q);
-        tcg_gen_ld_i64(tcg_ctx, tmp, tcg_ctx->cpu_env, fp_reg_hi_offset(s, srcidx));
-        tcg_gen_qemu_st_i64(tcg_ctx, tmp, be ? tcg_addr : tcg_hiaddr, get_mem_index(s),
+        tcg_gen_qemu_st_i64(tcg_ctx, tmp, tcg_addr, get_mem_index(s),
+                            first_of_16_bytes(s));
+        tcg_gen_ld_i64(tcg_ctx, tmp, tcg_ctx->cpu_env, be ? lo : hi);
+        tcg_gen_qemu_st_i64(tcg_ctx, tmp, tcg_hiaddr, get_mem_index(s),
                             s->be_data | MO_Q);
         tcg_temp_free_i64(tcg_ctx, tcg_hiaddr);
     }
@@ -990,7 +1005,7 @@ static void do_fp_ld(DisasContext *s, int destidx, TCGv_i64 tcg_addr, int size)
     TCGv_i64 tmphi;
 
     if (size < 4) {
-        MemOp memop = s->be_data + size;
+        MemOp memop = align_memop(s, s->be_data + size);
         tmphi = tcg_const_i64(tcg_ctx, 0);
         tcg_gen_qemu_ld_i64(tcg_ctx, tmplo, tcg_addr, get_mem_index(s), memop);
     } else {
@@ -1001,10 +1016,10 @@ static void do_fp_ld(DisasContext *s, int destidx, TCGv_i64 tcg_addr, int size)
         tcg_hiaddr = tcg_temp_new_i64(tcg_ctx);
 
         tcg_gen_addi_i64(tcg_ctx, tcg_hiaddr, tcg_addr, 8);
-        tcg_gen_qemu_ld_i64(tcg_ctx, tmplo, be ? tcg_hiaddr : tcg_addr, get_mem_index(s),
-                            s->be_data | MO_Q);
-        tcg_gen_qemu_ld_i64(tcg_ctx, tmphi, be ? tcg_addr : tcg_hiaddr, get_mem_index(s),
-                            s->be_data | MO_Q);
+        tcg_gen_qemu_ld_i64(tcg_ctx, be ? tmphi : tmplo, tcg_addr,
+                            get_mem_index(s), first_of_16_bytes(s));
+        tcg_gen_qemu_ld_i64(tcg_ctx, be ? tmplo : tmphi, tcg_hiaddr,
+                            get_mem_index(s), s->be_data | MO_Q);
         tcg_temp_free_i64(tcg_ctx, tcg_hiaddr);
     }
 
@@ -1842,9 +1857,9 @@ static void handle_sys(DisasContext *s, uint32_t insn, bool isread,
         }
     }
 
-    ri = get_arm_cp_reginfo(s->cp_regs,
-                            ENCODE_AA64_CP_REG(CP_REG_ARM64_SYSREG_CP,
-                                               crn, crm, op0, op1, op2));
+    ri =
+        get_arm_cp_reginfo(s->cpu, ENCODE_AA64_CP_REG(CP_REG_ARM64_SYSREG_CP,
+                                                      crn, crm, op0, op1, op2));
 
     if (!ri) {
         /* Unknown register; this might be a guest error or a QEMU
@@ -3599,6 +3614,7 @@ static void disas_ldst_multiple_struct(DisasContext *s, uint32_t insn)
     bool is_q = extract32(insn, 30, 1);
     TCGv_i64 clean_addr, tcg_rn, tcg_ebytes;
     MemOp endian = s->be_data;
+    MemOp align = 0; /* of each access: that of an element with SCTLR.A */
 
     int ebytes;   /* bytes per element */
     int elements; /* elements per vector */
@@ -3673,6 +3689,9 @@ static void disas_ldst_multiple_struct(DisasContext *s, uint32_t insn)
     /* Consecutive little-endian elements from a single register
      * can be promoted to a larger little-endian operation.
      */
+    if (s->align_mem) {
+        align = (MemOp)(size << MO_ASHIFT);
+    }
     if (selem == 1 && endian == MO_LE) {
         size = 3;
     }
@@ -3690,9 +3709,9 @@ static void disas_ldst_multiple_struct(DisasContext *s, uint32_t insn)
             for (xs = 0; xs < selem; xs++) {
                 int tt = (rt + r + xs) % 32;
                 if (is_store) {
-                    do_vec_st(s, tt, e, clean_addr, size, endian);
+                    do_vec_st(s, tt, e, clean_addr, size, endian | align);
                 } else {
-                    do_vec_ld(s, tt, e, clean_addr, size, endian);
+                    do_vec_ld(s, tt, e, clean_addr, size, endian | align);
                 }
                 tcg_gen_add_i64(tcg_ctx, clean_addr, clean_addr, tcg_ebytes);
             }
@@ -3832,8 +3851,8 @@ static void disas_ldst_single_struct(DisasContext *s, uint32_t insn)
             /* Load and replicate to all elements */
             TCGv_i64 tcg_tmp = tcg_temp_new_i64(tcg_ctx);
 
-            tcg_gen_qemu_ld_i64(tcg_ctx, tcg_tmp, clean_addr,
-                                get_mem_index(s), s->be_data + scale);
+            tcg_gen_qemu_ld_i64(tcg_ctx, tcg_tmp, clean_addr, get_mem_index(s),
+                                align_memop(s, s->be_data + scale));
             tcg_gen_gvec_dup_i64(tcg_ctx, scale, vec_full_reg_offset(s, rt),
                                  (is_q + 1) * 8, vec_full_reg_size(s),
                                  tcg_tmp);
@@ -3841,9 +3860,12 @@ static void disas_ldst_single_struct(DisasContext *s, uint32_t insn)
         } else {
             /* Load/store one element per register */
             if (is_load) {
-                do_vec_ld(s, rt, index, clean_addr, scale, s->be_data);
+                do_vec_ld(s, rt, index, clean_addr, scale,
+                          align_memop(s, s->be_data));
+                clear_vec_high(s, true, rt);
             } else {
-                do_vec_st(s, rt, index, clean_addr, scale, s->be_data);
+                do_vec_st(s, rt, index, clean_addr, scale,
+                          align_memop(s, s->be_data));
             }
         }
         tcg_gen_add_i64(tcg_ctx, clean_addr, clean_addr, tcg_ebytes);
@@ -8260,7 +8282,7 @@ static void disas_simd_scalar_pairwise(DisasContext *s, uint32_t insn)
     case 0x2f: /* FMINP */
         /* FP op, size[0] is 32 or 64 bit*/
         if (!u) {
-            if (!dc_isar_feature(aa64_fp16, s)) {
+            if ((size & 1) || !dc_isar_feature(aa64_fp16, s)) {
                 unallocated_encoding(s);
                 return;
             } else {
@@ -9024,6 +9046,9 @@ static void handle_simd_shift_fpint_conv(DisasContext *s, bool is_scalar,
             read_vec_element_i32(s, tcg_op, rn, pass, size);
             fn(tcg_ctx, tcg_op, tcg_op, tcg_shift, tcg_fpstatus);
             if (is_scalar) {
+                if (size == MO_16 && !is_u) {
+                    tcg_gen_ext16u_i32(tcg_ctx, tcg_op, tcg_op);
+                }
                 write_fp_sreg(s, rd, tcg_op);
             } else {
                 write_vec_element_i32(s, tcg_op, rd, pass, size);
@@ -10749,6 +10774,7 @@ static void handle_vec_simd_wshli(DisasContext *s, bool is_q, bool is_u,
         tcg_gen_shli_i64(tcg_ctx, tcg_rd, tcg_rd, shift);
         write_vec_element(s, tcg_rd, rd, i, size + 1);
     }
+    clear_vec_high(s, true, rd);
 }
 
 /* SHRN/RSHRN - Shift right with narrowing (and potential rounding) */
@@ -11120,6 +11146,7 @@ static void handle_3rd_widening(DisasContext *s, int is_q, int is_u, int size,
 
     write_vec_element(s, tcg_res[0], rd, 0, MO_64);
     write_vec_element(s, tcg_res[1], rd, 1, MO_64);
+    clear_vec_high(s, true, rd);
     tcg_temp_free_i64(tcg_ctx, tcg_res[0]);
     tcg_temp_free_i64(tcg_ctx, tcg_res[1]);
 }
@@ -11158,6 +11185,7 @@ static void handle_3rd_wide(DisasContext *s, int is_q, int is_u, int size,
         write_vec_element(s, tcg_res[pass], rd, pass, MO_64);
         tcg_temp_free_i64(tcg_ctx, tcg_res[pass]);
     }
+    clear_vec_high(s, true, rd);
 }
 
 static void do_narrow_round_high_u32(TCGContext *tcg_ctx, TCGv_i32 res, TCGv_i64 in)
@@ -11439,6 +11467,7 @@ static void handle_simd_3same_pair(DisasContext *s, int is_q, int u, int opcode,
             write_vec_element(s, tcg_res[pass], rd, pass, MO_64);
             tcg_temp_free_i64(tcg_ctx, tcg_res[pass]);
         }
+        clear_vec_high(s, true, rd);
     } else {
         int maxpass = is_q ? 4 : 2;
         TCGv_i32 tcg_res[4];
@@ -12373,6 +12402,7 @@ static void handle_2misc_widening(DisasContext *s, int opcode, bool is_q,
         tcg_temp_free_ptr(tcg_ctx, fpst);
         tcg_temp_free_i32(tcg_ctx, ahp);
     }
+    clear_vec_high(s, true, rd);
 }
 
 static void handle_rev(DisasContext *s, int opcode, bool u,
@@ -12440,6 +12470,7 @@ static void handle_rev(DisasContext *s, int opcode, bool u,
         }
         write_vec_element(s, tcg_rd, rd, 0, MO_64);
         write_vec_element(s, tcg_rd_hi, rd, 1, MO_64);
+        clear_vec_high(s, true, rd);
 
         tcg_temp_free_i64(tcg_ctx, tcg_rd_hi);
         tcg_temp_free_i64(tcg_ctx, tcg_rd);
@@ -12518,6 +12549,7 @@ static void handle_2misc_pairwise(DisasContext *s, int opcode, bool u,
         write_vec_element(s, tcg_res[pass], rd, pass, MO_64);
         tcg_temp_free_i64(tcg_ctx, tcg_res[pass]);
     }
+    clear_vec_high(s, true, rd);
 }
 
 static void handle_shll(DisasContext *s, bool is_q, int size, int rn, int rd)
@@ -12549,6 +12581,7 @@ static void handle_shll(DisasContext *s, bool is_q, int size, int rn, int rd)
         write_vec_element(s, tcg_res[pass], rd, pass, MO_64);
         tcg_temp_free_i64(tcg_ctx, tcg_res[pass]);
     }
+    clear_vec_high(s, true, rd);
 }
 
 /* AdvSIMD two reg misc
@@ -14017,6 +14050,7 @@ static void disas_simd_indexed(DisasContext *s, uint32_t insn)
             write_vec_element(s, tcg_res[pass], rd, pass, MO_64);
             tcg_temp_free_i64(tcg_ctx, tcg_res[pass]);
         }
+        clear_vec_high(s, true, rd);
     }
 
     if (fpst) {
@@ -14078,6 +14112,7 @@ static void disas_crypto_aes(DisasContext *s, uint32_t insn)
     tcg_decrypt = tcg_const_i32(tcg_ctx, decrypt);
 
     genfn(tcg_ctx, tcg_rd_ptr, tcg_rn_ptr, tcg_decrypt);
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_ptr(tcg_ctx, tcg_rd_ptr);
     tcg_temp_free_ptr(tcg_ctx, tcg_rn_ptr);
@@ -14154,6 +14189,7 @@ static void disas_crypto_three_reg_sha(DisasContext *s, uint32_t insn)
                                     tcg_rm_ptr, tcg_opcode);
         tcg_temp_free_i32(tcg_ctx, tcg_opcode);
     }
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_ptr(tcg_ctx, tcg_rd_ptr);
     tcg_temp_free_ptr(tcg_ctx, tcg_rn_ptr);
@@ -14213,6 +14249,7 @@ static void disas_crypto_two_reg_sha(DisasContext *s, uint32_t insn)
     tcg_rn_ptr = vec_full_reg_ptr(s, rn);
 
     genfn(tcg_ctx, tcg_rd_ptr, tcg_rn_ptr);
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_ptr(tcg_ctx, tcg_rd_ptr);
     tcg_temp_free_ptr(tcg_ctx, tcg_rn_ptr);
@@ -14321,6 +14358,7 @@ static void disas_crypto_three_reg_sha512(DisasContext *s, uint32_t insn)
         tcg_temp_free_i64(tcg_ctx, tcg_res[0]);
         tcg_temp_free_i64(tcg_ctx, tcg_res[1]);
     }
+    clear_vec_high(s, true, rd);
 }
 
 /* Crypto two-reg SHA512
@@ -14366,6 +14404,7 @@ static void disas_crypto_two_reg_sha512(DisasContext *s, uint32_t insn)
     tcg_rn_ptr = vec_full_reg_ptr(s, rn);
 
     genfn(tcg_ctx, tcg_rd_ptr, tcg_rn_ptr);
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_ptr(tcg_ctx, tcg_rd_ptr);
     tcg_temp_free_ptr(tcg_ctx, tcg_rn_ptr);
@@ -14470,6 +14509,7 @@ static void disas_crypto_four_reg(DisasContext *s, uint32_t insn)
         tcg_temp_free_i32(tcg_ctx, tcg_res);
         tcg_temp_free_i32(tcg_ctx, tcg_zero);
     }
+    clear_vec_high(s, true, rd);
 }
 
 /* Crypto XAR
@@ -14511,6 +14551,7 @@ static void disas_crypto_xar(DisasContext *s, uint32_t insn)
     }
     write_vec_element(s, tcg_res[0], rd, 0, MO_64);
     write_vec_element(s, tcg_res[1], rd, 1, MO_64);
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_i64(tcg_ctx, tcg_op1);
     tcg_temp_free_i64(tcg_ctx, tcg_op2);
@@ -14552,6 +14593,7 @@ static void disas_crypto_three_reg_imm2(DisasContext *s, uint32_t insn)
 
     gen_helper_crypto_sm3tt(tcg_ctx, tcg_rd_ptr, tcg_rn_ptr, tcg_rm_ptr, tcg_imm2,
                             tcg_opcode);
+    clear_vec_high(s, true, rd);
 
     tcg_temp_free_ptr(tcg_ctx, tcg_rd_ptr);
     tcg_temp_free_ptr(tcg_ctx, tcg_rn_ptr);
@@ -14732,6 +14774,13 @@ static void disas_a64_insn(CPUARMState *env, DisasContext *s)
 
     s->fp_access_checked = false;
 
+    if (unlikely(s->pstate_il)) {
+        /* In front of the exceptions of the instruction itself */
+        gen_exception_insn(s, s->pc_curr, EXCP_UDEF, syn_illegalstate(),
+                           default_exception_el(s));
+        return;
+    }
+
     if (dc_isar_feature(aa64_bti, s)) {
         if (s->base.num_insns == 1) {
             /*
@@ -14840,6 +14889,8 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->thumb = 0;
     dc->sctlr_b = 0;
     dc->be_data = FIELD_EX32(tb_flags, TBFLAG_ANY, BE_DATA) ? MO_BE : MO_LE;
+    dc->align_mem = FIELD_EX32(tb_flags, TBFLAG_ANY, ALIGN_MEM);
+    dc->pstate_il = FIELD_EX32(tb_flags, TBFLAG_ANY, PSTATE_IL);
     dc->condexec_mask = 0;
     dc->condexec_cond = 0;
     core_mmu_idx = FIELD_EX32(tb_flags, TBFLAG_ANY, MMUIDX);
@@ -14857,7 +14908,7 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->unpriv = FIELD_EX32(tb_flags, TBFLAG_A64, UNPRIV);
     dc->vec_len = 0;
     dc->vec_stride = 0;
-    dc->cp_regs = arm_cpu->cp_regs;
+    dc->cpu = arm_cpu;
     dc->features = env->features;
 
     /* Single step state. The code-generation logic here is:
@@ -14934,6 +14985,19 @@ static bool aarch64_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
     return true;
 }
 
+/* A branch can leave low bits in the PC, and a run can begin with them. */
+static void gen_misaligned_pc(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv pc = tcg_const_tl(tcg_ctx, s->base.pc_next);
+
+    gen_a64_set_pc_im(tcg_ctx, s->base.pc_next);
+    gen_helper_exception_pc_alignment(tcg_ctx, tcg_ctx->cpu_env, pc);
+    tcg_temp_free(tcg_ctx, pc);
+    s->base.is_jmp = DISAS_NORETURN;
+    s->base.pc_next = QEMU_ALIGN_UP(s->base.pc_next, 4);
+}
+
 static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -14960,6 +15024,8 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
             assert(dc->base.num_insns == 1);
             gen_swstep_exception(dc, 0, 0);
             dc->base.is_jmp = DISAS_NORETURN;
+        } else if (unlikely(dc->base.pc_next & 3)) {
+            gen_misaligned_pc(dc);
         } else {
             disas_a64_insn(env, dc);
         }
