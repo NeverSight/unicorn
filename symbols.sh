@@ -2598,6 +2598,7 @@ helper_vfp_uqtod \
 helper_vfp_touqd \
 helper_vfp_shtos \
 helper_vfp_toshs_round_to_zero \
+helper_exception_pc_alignment \
 helper_vfp_shtos_round_to_nearest \
 helper_vfp_sltos_round_to_nearest \
 helper_vfp_uhtos_round_to_nearest \
@@ -4304,6 +4305,7 @@ helper_vfp_uqtod \
 helper_vfp_touqd \
 helper_vfp_shtos \
 helper_vfp_toshs_round_to_zero \
+helper_exception_pc_alignment \
 helper_vfp_shtos_round_to_nearest \
 helper_vfp_sltos_round_to_nearest \
 helper_vfp_uhtos_round_to_nearest \

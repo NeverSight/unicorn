@@ -2,7 +2,7 @@
  * QEMU ARM CPU -- internal functions and types
  * Modified by NeverD contributors, 2026-12-19: unsigned syndrome encoding.
  * Modified by NeverD contributors, 2026-12-27: domain faults in the long
- * format.
+ * format; the syndrome of a misaligned PC.
  *
  * Copyright (c) 2014 Linaro Ltd
  *
@@ -327,6 +327,11 @@ static inline uint32_t syn_get_ec(uint32_t syn)
 static inline uint32_t syn_uncategorized(void)
 {
     return (EC_UNCATEGORIZED << ARM_EL_EC_SHIFT) | ARM_EL_IL;
+}
+
+static inline uint32_t syn_pcalignment(void)
+{
+    return ((uint32_t)EC_PCALIGNMENT << ARM_EL_EC_SHIFT) | ARM_EL_IL;
 }
 
 static inline uint32_t syn_aa64_svc(uint32_t imm16)

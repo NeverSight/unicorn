@@ -33,7 +33,7 @@
    Modified by NeverD contributors, 2026-12-27: system registers are looked up
    by the CPU; the Q flag of SMLAD; VTBL beside SVE registers; ISB and SB in an
    IT block; encodings that a core has or has not; the low bits of the stack
-   pointers of the M profile. */
+   pointers of the M profile; a misaligned PC. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -11656,6 +11656,20 @@ static void gen_end_run(DisasContext *dc)
     dc->base.is_jmp = DISAS_NORETURN;
 }
 
+/* A branch can leave bit 1 in the PC, and a run can begin with it. (The cores
+ * without an ARM state say of any instruction that they have none.) */
+static void gen_misaligned_pc(DisasContext *dc)
+{
+    TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+    TCGv pc = tcg_const_tl(tcg_ctx, dc->base.pc_next);
+
+    gen_set_pc_im(dc, dc->base.pc_next);
+    gen_helper_exception_pc_alignment(tcg_ctx, tcg_ctx->cpu_env, pc);
+    tcg_temp_free(tcg_ctx, pc);
+    dc->base.is_jmp = DISAS_NORETURN;
+    dc->base.pc_next = QEMU_ALIGN_UP(dc->base.pc_next, 4);
+}
+
 static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -11669,6 +11683,9 @@ static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     // Unicorn: end address tells us to stop emulation
     if (uc_addr_is_exit(dc->uc, dcbase->pc_next)) {
         gen_end_run(dc);
+    } else if (unlikely(dc->base.pc_next & 3) &&
+               !arm_dc_feature(dc, ARM_FEATURE_M)) {
+        gen_misaligned_pc(dc);
     } else {
         dc->pc_curr = dc->base.pc_next;
         insn = arm_ldl_code(env, dc->base.pc_next, dc->sctlr_b);

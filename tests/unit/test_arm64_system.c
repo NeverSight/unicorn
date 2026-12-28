@@ -526,6 +526,45 @@ static void test_arm64_half_pairs(void)
     }
 }
 
+/* A PC with low bits is a fault at that address, whatever is there. */
+static void test_arm64_pc_alignment(void)
+{
+    static const struct {
+        uint32_t branch;
+        const char *name;
+    } cases[] = {{0xd61f0000, "br x0"},
+                 {0xd63f0000, "blr x0"},
+                 {0xd65f0000, "ret x0"},
+                 {0xd69f03e0, "eret"},
+                 {0, "start"}};
+
+    for (size_t i = 0; i < COUNT(cases) * 4; i++) {
+        const uint64_t target = Code + 0x20 + (i & 3);
+        const uint32_t branch = cases[i / 4].branch;
+        uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+        Taken taken = {0};
+        uc_hook hook;
+
+        for (int n = 0; n < 32; n++) {
+            OK(uc_mem_write(uc, Code + n * 4, "\x1f\x20\x03\xd5", 4));
+        }
+        OK(uc_mem_write(uc, Code, &branch, 4));
+        write_reg(uc, UC_ARM64_REG_X0, target);
+        write_sys(uc, ELR_EL1, target);
+        write_sys(uc, SPSR_EL1, EL1h);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1,
+                       0));
+        OK(uc_emu_start(uc, branch ? Code : target, Code + 0x40, 0, 0));
+        TEST_CHECK(taken.calls == !!(i & 3));
+        TEST_CHECK(!(i & 3) ||
+                   (taken.number == PrefetchAbort && taken.pc == target));
+        TEST_MSG("%s to %" PRIx64 ": %u exceptions, the first %u at %" PRIx64,
+                 cases[i / 4].name, target, taken.calls, taken.number,
+                 taken.pc);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -539,4 +578,5 @@ TEST_LIST = {
     {"test_arm64_javascript_conversion", test_arm64_javascript_conversion},
     {"test_arm64_aarch32_tables", test_arm64_aarch32_tables},
     {"test_arm64_half_pairs", test_arm64_half_pairs},
+    {"test_arm64_pc_alignment", test_arm64_pc_alignment},
     {NULL, NULL}};

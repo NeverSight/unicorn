@@ -6,11 +6,13 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome.
+ * Modified by NeverD contributors, 2026-12-27: a misaligned PC.
  */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "internals.h"
 #include "exec/exec-all.h"
+#include "exec/helper-proto.h"
 
 static inline uint32_t merge_syn_data_abort(uint32_t template_syn,
                                             unsigned int target_el,
@@ -51,6 +53,15 @@ static inline uint32_t merge_syn_data_abort(uint32_t template_syn,
     return syn;
 }
 
+/* Whether a fault status register that is written for a fault of this regime
+ * has the format of the long descriptors: its low 6 bits are the status code
+ * of a syndrome then. */
+static bool fsr_is_long(CPUARMState *env, int target_el, ARMMMUIdx mmu_idx)
+{
+    return target_el == 2 || arm_el_is_aa64(env, target_el) ||
+           arm_s1_regime_using_lpae_format(env, mmu_idx);
+}
+
 static void QEMU_NORETURN arm_deliver_fault(ARMCPU *cpu, vaddr addr,
                                             MMUAccessType access_type,
                                             int mmu_idx, ARMMMUFaultInfo *fi)
@@ -68,12 +79,7 @@ static void QEMU_NORETURN arm_deliver_fault(ARMCPU *cpu, vaddr addr,
     }
     same_el = (arm_current_el(env) == target_el);
 
-    if (target_el == 2 || arm_el_is_aa64(env, target_el) ||
-        arm_s1_regime_using_lpae_format(env, arm_mmu_idx)) {
-        /*
-         * LPAE format fault status register : bottom 6 bits are
-         * status code in the same form as needed for syndrome
-         */
+    if (fsr_is_long(env, target_el, arm_mmu_idx)) {
         fsr = arm_fi_to_lfsc(fi);
         fsc = extract32(fsr, 0, 6);
     } else {
@@ -105,6 +111,23 @@ static void QEMU_NORETURN arm_deliver_fault(ARMCPU *cpu, vaddr addr,
     env->exception.vaddress = addr;
     env->exception.fsr = fsr;
     raise_exception(env, exc, syn, target_el);
+}
+
+/* The PC has low bits that no instruction has: nothing is fetched there. The
+ * translator has written the PC. */
+void HELPER(exception_pc_alignment)(CPUARMState *env, target_ulong pc)
+{
+    ARMMMUFaultInfo fi = {0};
+    const int target_el = exception_target_el(env);
+    const ARMMMUIdx mmu_idx =
+        core_to_arm_mmu_idx(env, cpu_mmu_index(env, true));
+
+    fi.type = ARMFault_Alignment;
+    env->exception.vaddress = pc;
+    env->exception.fsr = fsr_is_long(env, target_el, mmu_idx)
+                             ? arm_fi_to_lfsc(&fi)
+                             : arm_fi_to_sfsc(&fi);
+    raise_exception(env, EXCP_PREFETCH_ABORT, syn_pcalignment(), target_el);
 }
 
 /* Raise a data fault alignment exception for the specified virtual address */

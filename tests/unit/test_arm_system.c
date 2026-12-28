@@ -693,6 +693,50 @@ static void test_arm_m_return_clears_faultmask(void)
     }
 }
 
+/* An Arm instruction is at a multiple of 4. */
+static void test_arm_pc_alignment(void)
+{
+    static const int models[] = {UC_CPU_ARM_926, UC_CPU_ARM_CORTEX_A15,
+                                 UC_CPU_ARM_CORTEX_R5};
+    static const uint32_t branches[] = {
+        0xe12fff10, /* bx r0 */
+        0xe12fff30, /* blx r0 */
+        0xe49df004, /* pop {pc} */
+        0xe89d8000, /* ldm sp, {pc} */
+        0,          /* the run begins there */
+    };
+
+    for (size_t i = 0; i < COUNT(models) * COUNT(branches) * 2; i++) {
+        const uint32_t branch = branches[i / 2 % COUNT(branches)];
+        const uint32_t target = Code + 0x20 + (i & 1) * 2;
+        uc_engine *uc =
+            open_model(models[i / 2 / COUNT(branches)], UC_MODE_ARM);
+        Taken taken = {0};
+        uint32_t syndrome;
+        uc_hook hook;
+
+        for (int n = 0; n < 32; n++) {
+            write_word(uc, Code + n * 4, 0xe1a00000); /* mov r0, r0 */
+        }
+        write_word(uc, Code, branch);
+        write_word(uc, Data, target);
+        write_reg(uc, UC_ARM_REG_R0, target);
+        write_reg(uc, UC_ARM_REG_SP, Data);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1,
+                       0));
+        OK(uc_emu_start(uc, branch ? Code : target, Code + 0x40, 0, 0));
+        syndrome = read_reg(uc, UC_ARM_REG_ESR);
+        TEST_CHECK(taken.calls == (i & 1));
+        TEST_CHECK(!(i & 1) || (taken.number == PrefetchAbort &&
+                                taken.pc == target && syndrome == 0x8a000000));
+        TEST_MSG("model %d, %x to %x: %u exceptions, the first %u at %x, "
+                 "syndrome %x",
+                 models[i / 2 / COUNT(branches)], branch, target, taken.calls,
+                 taken.number, taken.pc, syndrome);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -706,4 +750,5 @@ TEST_LIST = {
     {"test_arm_m_stack_pointer_bits", test_arm_m_stack_pointer_bits},
     {"test_arm_m_return_between_states", test_arm_m_return_between_states},
     {"test_arm_m_return_clears_faultmask", test_arm_m_return_clears_faultmask},
+    {"test_arm_pc_alignment", test_arm_pc_alignment},
     {NULL, NULL}};

@@ -1,7 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
  * are marked with TCG_CALL_MEMORY; uc_hooked_insn and uc_end_run.
  * Modified by NeverD contributors, 2026-12-27: conversions that round to
- * nearest. */
+ * nearest; exception_pc_alignment. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 
@@ -53,6 +53,7 @@ DEF_HELPER_FLAGS_3(sel_flags, TCG_CALL_NO_RWG_SE,
                    i32, i32, i32, i32)
 DEF_HELPER_2(exception_internal, void, env, i32)
 DEF_HELPER_4(exception_with_syndrome, void, env, i32, i32, i32)
+DEF_HELPER_2(exception_pc_alignment, void, env, tl)
 DEF_HELPER_2(exception_bkpt_insn, void, env, i32)
 DEF_HELPER_1(setend, void, env)
 DEF_HELPER_4(align_fault, noreturn, env, i32, i32, i32)

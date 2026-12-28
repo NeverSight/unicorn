@@ -26,7 +26,8 @@
  * Modified by NeverD contributors, 2026-12-25: where the hook of an
  * instruction leaves the run; the end of a run calls no WFI hook.
  * Modified by NeverD contributors, 2026-12-27: system registers are looked up
- * by the CPU; FCVTZS to halves; scalar pairwise operations on halves. */
+ * by the CPU; FCVTZS to halves; scalar pairwise operations on halves; a
+ * misaligned PC. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -14939,6 +14940,19 @@ static bool aarch64_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
     return true;
 }
 
+/* A branch can leave low bits in the PC, and a run can begin with them. */
+static void gen_misaligned_pc(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv pc = tcg_const_tl(tcg_ctx, s->base.pc_next);
+
+    gen_a64_set_pc_im(tcg_ctx, s->base.pc_next);
+    gen_helper_exception_pc_alignment(tcg_ctx, tcg_ctx->cpu_env, pc);
+    tcg_temp_free(tcg_ctx, pc);
+    s->base.is_jmp = DISAS_NORETURN;
+    s->base.pc_next = QEMU_ALIGN_UP(s->base.pc_next, 4);
+}
+
 static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -14965,6 +14979,8 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
             assert(dc->base.num_insns == 1);
             gen_swstep_exception(dc, 0, 0);
             dc->base.is_jmp = DISAS_NORETURN;
+        } else if (unlikely(dc->base.pc_next & 3)) {
+            gen_misaligned_pc(dc);
         } else {
             disas_a64_insn(env, dc);
         }
