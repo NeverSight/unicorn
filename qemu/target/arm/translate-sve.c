@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-27: SCTLR.A. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -4461,7 +4462,8 @@ static bool trans_UCVTF_dd(DisasContext *s, arg_rpr_esz *a)
  * The load should begin at the address Rn + IMM.
  */
 
-static void do_ldr(DisasContext *s, uint32_t vofs, int len, int rn, int imm)
+static void do_ldr(DisasContext *s, uint32_t vofs, int len, int rn, int imm,
+                   MemOp align)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int len_align = QEMU_ALIGN_DOWN(len, 8);
@@ -4479,15 +4481,16 @@ static void do_ldr(DisasContext *s, uint32_t vofs, int len, int rn, int imm)
      * a little-endian load for aarch64_be-linux-user out of line.
      *
      * Attempt to keep code expansion to a minimum by limiting the
-     * amount of unrolling done.
+     * amount of unrolling done. The first access checks the alignment.
      */
-    if (nparts <= 4) {
+    if (nparts <= 4 || align) {
         int i;
 
         for (i = 0; i < len_align; i += 8) {
             tcg_gen_addi_i64(tcg_ctx, addr, cpu_reg_sp(s, rn), imm + i);
-            tcg_gen_qemu_ld_i64(tcg_ctx, t0, addr, midx, MO_LEQ);
+            tcg_gen_qemu_ld_i64(tcg_ctx, t0, addr, midx, MO_LEQ | align);
             tcg_gen_st_i64(tcg_ctx, t0, tcg_ctx->cpu_env, vofs + i);
+            align = 0;
         }
     } else {
         TCGLabel *loop = gen_new_label(tcg_ctx);
@@ -4525,12 +4528,13 @@ static void do_ldr(DisasContext *s, uint32_t vofs, int len, int rn, int imm)
         case 2:
         case 4:
         case 8:
-            tcg_gen_qemu_ld_i64(tcg_ctx, t0, addr, midx, MO_LE | ctz32(len_remain));
+            tcg_gen_qemu_ld_i64(tcg_ctx, t0, addr, midx,
+                                MO_LE | ctz32(len_remain) | align);
             break;
 
         case 6:
             t1 = tcg_temp_new_i64(tcg_ctx);
-            tcg_gen_qemu_ld_i64(tcg_ctx, t0, addr, midx, MO_LEUL);
+            tcg_gen_qemu_ld_i64(tcg_ctx, t0, addr, midx, MO_LEUL | align);
             tcg_gen_addi_i64(tcg_ctx, addr, addr, 4);
             tcg_gen_qemu_ld_i64(tcg_ctx, t1, addr, midx, MO_LEUW);
             tcg_gen_deposit_i64(tcg_ctx, t0, t0, t1, 32, 32);
@@ -4547,7 +4551,8 @@ static void do_ldr(DisasContext *s, uint32_t vofs, int len, int rn, int imm)
 }
 
 /* Similarly for stores.  */
-static void do_str(DisasContext *s, uint32_t vofs, int len, int rn, int imm)
+static void do_str(DisasContext *s, uint32_t vofs, int len, int rn, int imm,
+                   MemOp align)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int len_align = QEMU_ALIGN_DOWN(len, 8);
@@ -4565,15 +4570,16 @@ static void do_str(DisasContext *s, uint32_t vofs, int len, int rn, int imm)
      * a little-endian store for aarch64_be-linux-user out of line.
      *
      * Attempt to keep code expansion to a minimum by limiting the
-     * amount of unrolling done.
+     * amount of unrolling done. The first access checks the alignment.
      */
-    if (nparts <= 4) {
+    if (nparts <= 4 || align) {
         int i;
 
         for (i = 0; i < len_align; i += 8) {
             tcg_gen_ld_i64(tcg_ctx, t0, tcg_ctx->cpu_env, vofs + i);
             tcg_gen_addi_i64(tcg_ctx, addr, cpu_reg_sp(s, rn), imm + i);
-            tcg_gen_qemu_st_i64(tcg_ctx, t0, addr, midx, MO_LEQ);
+            tcg_gen_qemu_st_i64(tcg_ctx, t0, addr, midx, MO_LEQ | align);
+            align = 0;
         }
     } else {
         TCGLabel *loop = gen_new_label(tcg_ctx);
@@ -4611,11 +4617,12 @@ static void do_str(DisasContext *s, uint32_t vofs, int len, int rn, int imm)
         case 2:
         case 4:
         case 8:
-            tcg_gen_qemu_st_i64(tcg_ctx, t0, addr, midx, MO_LE | ctz32(len_remain));
+            tcg_gen_qemu_st_i64(tcg_ctx, t0, addr, midx,
+                                MO_LE | ctz32(len_remain) | align);
             break;
 
         case 6:
-            tcg_gen_qemu_st_i64(tcg_ctx, t0, addr, midx, MO_LEUL);
+            tcg_gen_qemu_st_i64(tcg_ctx, t0, addr, midx, MO_LEUL | align);
             tcg_gen_addi_i64(tcg_ctx, addr, addr, 4);
             tcg_gen_shri_i64(tcg_ctx, t0, t0, 32);
             tcg_gen_qemu_st_i64(tcg_ctx, t0, addr, midx, MO_LEUW);
@@ -4634,7 +4641,8 @@ static bool trans_LDR_zri(DisasContext *s, arg_rri *a)
     if (sve_access_check(s)) {
         int size = vec_full_reg_size(s);
         int off = vec_full_reg_offset(s, a->rd);
-        do_ldr(s, off, size, a->rn, a->imm * size);
+        do_ldr(s, off, size, a->rn, a->imm * size,
+               s->align_mem ? MO_ALIGN_16 : 0);
     }
     return true;
 }
@@ -4644,7 +4652,8 @@ static bool trans_LDR_pri(DisasContext *s, arg_rri *a)
     if (sve_access_check(s)) {
         int size = pred_full_reg_size(s);
         int off = pred_full_reg_offset(s, a->rd);
-        do_ldr(s, off, size, a->rn, a->imm * size);
+        do_ldr(s, off, size, a->rn, a->imm * size,
+               s->align_mem ? MO_ALIGN_2 : 0);
     }
     return true;
 }
@@ -4654,7 +4663,8 @@ static bool trans_STR_zri(DisasContext *s, arg_rri *a)
     if (sve_access_check(s)) {
         int size = vec_full_reg_size(s);
         int off = vec_full_reg_offset(s, a->rd);
-        do_str(s, off, size, a->rn, a->imm * size);
+        do_str(s, off, size, a->rn, a->imm * size,
+               s->align_mem ? MO_ALIGN_16 : 0);
     }
     return true;
 }
@@ -4664,7 +4674,8 @@ static bool trans_STR_pri(DisasContext *s, arg_rri *a)
     if (sve_access_check(s)) {
         int size = pred_full_reg_size(s);
         int off = pred_full_reg_offset(s, a->rd);
-        do_str(s, off, size, a->rn, a->imm * size);
+        do_str(s, off, size, a->rn, a->imm * size,
+               s->align_mem ? MO_ALIGN_2 : 0);
     }
     return true;
 }
@@ -5051,7 +5062,7 @@ static bool trans_LD1R_zpri(DisasContext *s, arg_rpri_load *a)
     temp = tcg_temp_new_i64(tcg_ctx);
     tcg_gen_addi_i64(tcg_ctx, temp, cpu_reg_sp(s, a->rn), a->imm << msz);
     tcg_gen_qemu_ld_i64(tcg_ctx, temp, temp, get_mem_index(s),
-                        s->be_data | dtype_mop[a->dtype]);
+                        align_memop(s, s->be_data | dtype_mop[a->dtype]));
 
     /* Broadcast to *all* elements.  */
     tcg_gen_gvec_dup_i64(tcg_ctx, esz, vec_full_reg_offset(s, a->rd),

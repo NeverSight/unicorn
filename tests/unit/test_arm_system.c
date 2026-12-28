@@ -737,6 +737,103 @@ static void test_arm_pc_alignment(void)
     }
 }
 
+/* With SCTLR.A a load or store that is not aligned to its elements is a fault,
+ * and transfers nothing. Some check their address without it. */
+static void test_arm_alignment_check(void)
+{
+    static const struct {
+        uint32_t code;
+        uint8_t align, checked;
+        const char *name;
+    } cases[] = {
+        /* TABLE */
+        {0xe5d10000, 1, 1, "ldrb r0, [r1]"},
+        {0xe1d100b0, 1, 2, "ldrh r0, [r1]"},
+        {0xe1d100f0, 1, 2, "ldrsh r0, [r1]"},
+        {0xe5910000, 1, 4, "ldr r0, [r1]"},
+        {0xe4b10000, 1, 4, "ldrt r0, [r1]"},
+        {0xe5c10000, 1, 1, "strb r0, [r1]"},
+        {0xe1c100b0, 1, 2, "strh r0, [r1]"},
+        {0xe5810000, 1, 4, "str r0, [r1]"},
+        {0xe1c120d0, 4, 4, "ldrd r2, r3, [r1]"},
+        {0xe891000c, 4, 4, "ldm r1, {r2, r3}"},
+        {0xe881000c, 4, 4, "stm r1, {r2, r3}"},
+        {0xed910a00, 4, 4, "vldr s0, [r1]"},
+        {0xed910b00, 4, 4, "vldr d0, [r1]"},
+        {0xed810b00, 4, 4, "vstr d0, [r1]"},
+        {0xf421070f, 1, 1, "vld1.8 {d0}, [r1]"},
+        {0xf421074f, 1, 2, "vld1.16 {d0}, [r1]"},
+        {0xf421078f, 1, 4, "vld1.32 {d0}, [r1]"},
+        {0xf42107cf, 1, 8, "vld1.64 {d0}, [r1]"},
+        {0xf421071f, 8, 8, "vld1.8 {d0}, [r1:64]"},
+        {0xf421084f, 1, 2, "vld2.16 {d0, d1}, [r1]"},
+        {0xf401020f, 1, 1, "vst1.8 {d0-d3}, [r1]"},
+        {0xf4010a4f, 1, 2, "vst1.16 {d0, d1}, [r1]"},
+        {0xf4010aef, 16, 16, "vst1.64 {d0, d1}, [r1:128]"},
+        {0xf40102ff, 32, 32, "vst1.64 {d0-d3}, [r1:256]"},
+        {0xf401008f, 1, 4, "vst4.32 {d0, d1, d2, d3}, [r1]"},
+        {0xf4a1088f, 1, 4, "vld1.32 {d0[1]}, [r1]"},
+        {0xf4a1002f, 1, 1, "vld1.8 {d0[1]}, [r1]"},
+        {0xf481044f, 1, 2, "vst1.16 {d0[1]}, [r1]"},
+        {0xf481045f, 2, 2, "vst1.16 {d0[1]}, [r1:16]"},
+        {0xf4a10c8f, 1, 4, "vld1.32 {d0[]}, [r1]"},
+        {0xf4a10d1f, 2, 2, "vld2.8 {d0[], d1[]}, [r1:16]"},
+        /* END */
+    };
+
+    for (size_t i = 0; i < COUNT(cases) * 4; i++) {
+        const bool check = i & 1;
+        const uint32_t cpsr = i & 2 ? Svc : Usr;
+        const uint32_t align =
+            check ? cases[i / 4].checked : cases[i / 4].align;
+        uc_engine *uc = open_model(UC_CPU_ARM_CORTEX_A15, UC_MODE_ARM);
+
+        write_reg(uc, UC_ARM_REG_C1_C0_2, 0xf00000);
+        write_reg(uc, UC_ARM_REG_FPEXC, 0x40000000);
+        write_cp(uc, SCTLR, read_cp(uc, SCTLR) | (uint32_t)check << 1);
+        write_reg(uc, UC_ARM_REG_CPSR, cpsr);
+        for (uint32_t offset = 0; offset < 32; offset++) {
+            const bool fault = offset % align;
+            uint8_t before[96], after[96];
+            bool same = true;
+            Taken taken;
+
+            for (size_t n = 0; n < sizeof(before); n++) {
+                before[n] = (uint8_t)(n * 7 + 1);
+            }
+            OK(uc_mem_write(uc, Data, before, sizeof(before)));
+            for (int n = 0; n < 4; n++) {
+                const uint64_t d = 0x5555000000000000 + (unsigned)n;
+
+                OK(uc_reg_write(uc, UC_ARM_REG_D0 + n, &d));
+                write_reg(uc, UC_ARM_REG_R0 + n, 0x5555);
+            }
+            write_reg(uc, UC_ARM_REG_R1, Data + offset);
+            taken = ARM(uc, cases[i / 4].code);
+            OK(uc_mem_read(uc, Data, after, sizeof(after)));
+            for (int n = 0; n < 4; n++) {
+                uint64_t d = 0;
+
+                OK(uc_reg_read(uc, UC_ARM_REG_D0 + n, &d));
+                same &= d == 0x5555000000000000 + (unsigned)n;
+            }
+            same &= read_reg(uc, UC_ARM_REG_R0) == 0x5555 &&
+                    read_reg(uc, UC_ARM_REG_R1) == Data + offset &&
+                    read_reg(uc, UC_ARM_REG_R2) == 0x5555 &&
+                    read_reg(uc, UC_ARM_REG_R3) == 0x5555 &&
+                    !memcmp(before, after, sizeof(before));
+            TEST_CHECK(taken.calls == fault &&
+                       (!fault || (taken.number == DataAbort &&
+                                   taken.pc == Code && same)));
+            TEST_MSG("%s, check %d, CPSR %x, offset %u: %u exceptions, the "
+                     "first %u, unchanged %d",
+                     cases[i / 4].name, check, cpsr, offset, taken.calls,
+                     taken.number, same);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -751,4 +848,5 @@ TEST_LIST = {
     {"test_arm_m_return_between_states", test_arm_m_return_between_states},
     {"test_arm_m_return_clears_faultmask", test_arm_m_return_clears_faultmask},
     {"test_arm_pc_alignment", test_arm_pc_alignment},
+    {"test_arm_alignment_check", test_arm_alignment_check},
     {NULL, NULL}};

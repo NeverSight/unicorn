@@ -27,7 +27,7 @@
  * instruction leaves the run; the end of a run calls no WFI hook.
  * Modified by NeverD contributors, 2026-12-27: system registers are looked up
  * by the CPU; FCVTZS to halves; scalar pairwise operations on halves; a
- * misaligned PC. */
+ * misaligned PC; SCTLR.A. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -876,7 +876,7 @@ static void do_gpr_st_memidx(DisasContext *s, TCGv_i64 source,
 
     g_assert(size <= 3);
     tcg_gen_qemu_st_i64(tcg_ctx, source, tcg_addr, memidx,
-                        s->be_data | memop);
+                        s->be_data | align_memop(s, memop));
 
     if (iss_valid) {
         uint32_t syn;
@@ -915,7 +915,7 @@ static void do_gpr_ld_memidx(DisasContext *s,
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int size = memop & MO_SIZE;
 
-    memop |= s->be_data;
+    memop = align_memop(s, memop) | s->be_data;
     g_assert(size <= 3);
 
     if (is_signed) {
@@ -954,6 +954,13 @@ static void do_gpr_ld(DisasContext *s,
                      iss_valid, iss_srt, iss_sf, iss_ar);
 }
 
+/* The first of the two accesses that are one of 16 bytes: it is at the lower
+ * address, so that nothing is transferred when the whole is not aligned. */
+static MemOp first_of_16_bytes(const DisasContext *s)
+{
+    return s->be_data | MO_Q | (s->align_mem ? MO_ALIGN_16 : 0);
+}
+
 /*
  * Store from FP register to memory
  */
@@ -962,19 +969,23 @@ static void do_fp_st(DisasContext *s, int srcidx, TCGv_i64 tcg_addr, int size)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     /* This writes the bottom N bits of a 128 bit wide vector to memory */
     TCGv_i64 tmp = tcg_temp_new_i64(tcg_ctx);
-    tcg_gen_ld_i64(tcg_ctx, tmp, tcg_ctx->cpu_env, fp_reg_offset(s, srcidx, MO_64));
+    const int lo = fp_reg_offset(s, srcidx, MO_64);
+
     if (size < 4) {
+        tcg_gen_ld_i64(tcg_ctx, tmp, tcg_ctx->cpu_env, lo);
         tcg_gen_qemu_st_i64(tcg_ctx, tmp, tcg_addr, get_mem_index(s),
-                            s->be_data + size);
+                            align_memop(s, s->be_data + size));
     } else {
-        bool be = s->be_data == MO_BE;
+        const bool be = s->be_data == MO_BE;
+        const int hi = fp_reg_hi_offset(s, srcidx);
         TCGv_i64 tcg_hiaddr = tcg_temp_new_i64(tcg_ctx);
 
+        tcg_gen_ld_i64(tcg_ctx, tmp, tcg_ctx->cpu_env, be ? hi : lo);
         tcg_gen_addi_i64(tcg_ctx, tcg_hiaddr, tcg_addr, 8);
-        tcg_gen_qemu_st_i64(tcg_ctx, tmp, be ? tcg_hiaddr : tcg_addr, get_mem_index(s),
-                            s->be_data | MO_Q);
-        tcg_gen_ld_i64(tcg_ctx, tmp, tcg_ctx->cpu_env, fp_reg_hi_offset(s, srcidx));
-        tcg_gen_qemu_st_i64(tcg_ctx, tmp, be ? tcg_addr : tcg_hiaddr, get_mem_index(s),
+        tcg_gen_qemu_st_i64(tcg_ctx, tmp, tcg_addr, get_mem_index(s),
+                            first_of_16_bytes(s));
+        tcg_gen_ld_i64(tcg_ctx, tmp, tcg_ctx->cpu_env, be ? lo : hi);
+        tcg_gen_qemu_st_i64(tcg_ctx, tmp, tcg_hiaddr, get_mem_index(s),
                             s->be_data | MO_Q);
         tcg_temp_free_i64(tcg_ctx, tcg_hiaddr);
     }
@@ -993,7 +1004,7 @@ static void do_fp_ld(DisasContext *s, int destidx, TCGv_i64 tcg_addr, int size)
     TCGv_i64 tmphi;
 
     if (size < 4) {
-        MemOp memop = s->be_data + size;
+        MemOp memop = align_memop(s, s->be_data + size);
         tmphi = tcg_const_i64(tcg_ctx, 0);
         tcg_gen_qemu_ld_i64(tcg_ctx, tmplo, tcg_addr, get_mem_index(s), memop);
     } else {
@@ -1004,10 +1015,10 @@ static void do_fp_ld(DisasContext *s, int destidx, TCGv_i64 tcg_addr, int size)
         tcg_hiaddr = tcg_temp_new_i64(tcg_ctx);
 
         tcg_gen_addi_i64(tcg_ctx, tcg_hiaddr, tcg_addr, 8);
-        tcg_gen_qemu_ld_i64(tcg_ctx, tmplo, be ? tcg_hiaddr : tcg_addr, get_mem_index(s),
-                            s->be_data | MO_Q);
-        tcg_gen_qemu_ld_i64(tcg_ctx, tmphi, be ? tcg_addr : tcg_hiaddr, get_mem_index(s),
-                            s->be_data | MO_Q);
+        tcg_gen_qemu_ld_i64(tcg_ctx, be ? tmphi : tmplo, tcg_addr,
+                            get_mem_index(s), first_of_16_bytes(s));
+        tcg_gen_qemu_ld_i64(tcg_ctx, be ? tmplo : tmphi, tcg_hiaddr,
+                            get_mem_index(s), s->be_data | MO_Q);
         tcg_temp_free_i64(tcg_ctx, tcg_hiaddr);
     }
 
@@ -3602,6 +3613,7 @@ static void disas_ldst_multiple_struct(DisasContext *s, uint32_t insn)
     bool is_q = extract32(insn, 30, 1);
     TCGv_i64 clean_addr, tcg_rn, tcg_ebytes;
     MemOp endian = s->be_data;
+    MemOp align = 0; /* of each access: that of an element with SCTLR.A */
 
     int ebytes;   /* bytes per element */
     int elements; /* elements per vector */
@@ -3676,6 +3688,9 @@ static void disas_ldst_multiple_struct(DisasContext *s, uint32_t insn)
     /* Consecutive little-endian elements from a single register
      * can be promoted to a larger little-endian operation.
      */
+    if (s->align_mem) {
+        align = (MemOp)(size << MO_ASHIFT);
+    }
     if (selem == 1 && endian == MO_LE) {
         size = 3;
     }
@@ -3693,9 +3708,9 @@ static void disas_ldst_multiple_struct(DisasContext *s, uint32_t insn)
             for (xs = 0; xs < selem; xs++) {
                 int tt = (rt + r + xs) % 32;
                 if (is_store) {
-                    do_vec_st(s, tt, e, clean_addr, size, endian);
+                    do_vec_st(s, tt, e, clean_addr, size, endian | align);
                 } else {
-                    do_vec_ld(s, tt, e, clean_addr, size, endian);
+                    do_vec_ld(s, tt, e, clean_addr, size, endian | align);
                 }
                 tcg_gen_add_i64(tcg_ctx, clean_addr, clean_addr, tcg_ebytes);
             }
@@ -3835,8 +3850,8 @@ static void disas_ldst_single_struct(DisasContext *s, uint32_t insn)
             /* Load and replicate to all elements */
             TCGv_i64 tcg_tmp = tcg_temp_new_i64(tcg_ctx);
 
-            tcg_gen_qemu_ld_i64(tcg_ctx, tcg_tmp, clean_addr,
-                                get_mem_index(s), s->be_data + scale);
+            tcg_gen_qemu_ld_i64(tcg_ctx, tcg_tmp, clean_addr, get_mem_index(s),
+                                align_memop(s, s->be_data + scale));
             tcg_gen_gvec_dup_i64(tcg_ctx, scale, vec_full_reg_offset(s, rt),
                                  (is_q + 1) * 8, vec_full_reg_size(s),
                                  tcg_tmp);
@@ -3844,9 +3859,11 @@ static void disas_ldst_single_struct(DisasContext *s, uint32_t insn)
         } else {
             /* Load/store one element per register */
             if (is_load) {
-                do_vec_ld(s, rt, index, clean_addr, scale, s->be_data);
+                do_vec_ld(s, rt, index, clean_addr, scale,
+                          align_memop(s, s->be_data));
             } else {
-                do_vec_st(s, rt, index, clean_addr, scale, s->be_data);
+                do_vec_st(s, rt, index, clean_addr, scale,
+                          align_memop(s, s->be_data));
             }
         }
         tcg_gen_add_i64(tcg_ctx, clean_addr, clean_addr, tcg_ebytes);
@@ -14846,6 +14863,7 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->thumb = 0;
     dc->sctlr_b = 0;
     dc->be_data = FIELD_EX32(tb_flags, TBFLAG_ANY, BE_DATA) ? MO_BE : MO_LE;
+    dc->align_mem = FIELD_EX32(tb_flags, TBFLAG_ANY, ALIGN_MEM);
     dc->condexec_mask = 0;
     dc->condexec_cond = 0;
     core_mmu_idx = FIELD_EX32(tb_flags, TBFLAG_ANY, MMUIDX);

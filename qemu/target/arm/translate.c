@@ -33,7 +33,7 @@
    Modified by NeverD contributors, 2026-12-27: system registers are looked up
    by the CPU; the Q flag of SMLAD; VTBL beside SVE registers; ISB and SB in an
    IT block; encodings that a core has or has not; the low bits of the stack
-   pointers of the M profile; a misaligned PC. */
+   pointers of the M profile; a misaligned PC; SCTLR.A. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -983,6 +983,7 @@ static void gen_aa32_ld_i32(DisasContext *s, TCGv_i32 val, TCGv_i32 a32,
         !arm_dc_feature(s, ARM_FEATURE_M_MAIN)) {
         opc |= MO_ALIGN;
     }
+    opc = align_memop(s, opc);
 
     addr = gen_aa32_addr(s, a32, opc);
     tcg_gen_qemu_ld_i32(tcg_ctx, val, addr, index, opc);
@@ -999,6 +1000,7 @@ static void gen_aa32_st_i32(DisasContext *s, TCGv_i32 val, TCGv_i32 a32,
         !arm_dc_feature(s, ARM_FEATURE_M_MAIN)) {
         opc |= MO_ALIGN;
     }
+    opc = align_memop(s, opc);
 
     addr = gen_aa32_addr(s, a32, opc);
     tcg_gen_qemu_st_i32(tcg_ctx, val, addr, index, opc);
@@ -1043,7 +1045,7 @@ static void gen_aa32_ld_i64(DisasContext *s, TCGv_i64 val, TCGv_i32 a32,
 static inline void gen_aa32_ld64(DisasContext *s, TCGv_i64 val,
                                  TCGv_i32 a32, int index)
 {
-    gen_aa32_ld_i64(s, val, a32, index, MO_Q | s->be_data);
+    gen_aa32_ld_i64(s, val, a32, index, align_memop(s, MO_Q | s->be_data));
 }
 
 static void gen_aa32_st_i64(DisasContext *s, TCGv_i64 val, TCGv_i32 a32,
@@ -1069,7 +1071,7 @@ static void gen_aa32_st_i64(DisasContext *s, TCGv_i64 val, TCGv_i32 a32,
 static inline void gen_aa32_st64(DisasContext *s, TCGv_i64 val,
                                  TCGv_i32 a32, int index)
 {
-    gen_aa32_st_i64(s, val, a32, index, MO_Q | s->be_data);
+    gen_aa32_st_i64(s, val, a32, index, align_memop(s, MO_Q | s->be_data));
 }
 
 DO_GEN_LD(8u, MO_UB)
@@ -3374,7 +3376,7 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
     TCGv_i32 tmp;
     TCGv_i32 tmp2;
     TCGv_i64 tmp64;
-    MemOp align;
+    MemOp align, element;
 
     /* FIXME: this access check should not take precedence over UNDEF
      * for invalid encodings; we will generate incorrect syndrome information
@@ -3427,7 +3429,9 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
         }
         /* The align field asks for 64, 128 or 256 bits of the first
          * access. */
-        align = neon_align_op(((insn >> 4) & 3) ? ((insn >> 4) & 3) + 2 : 0);
+        element = s->align_mem ? neon_align_op(size) : 0;
+        align =
+            ((insn >> 4) & 3) ? neon_align_op(((insn >> 4) & 3) + 2) : element;
         /* Consecutive little-endian elements from a single register
          * can be promoted to a larger little-endian operation.
          */
@@ -3474,7 +3478,7 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
                                         endian | size | align);
                     }
                     /* Later accesses follow from the first. */
-                    align = 0;
+                    align = element;
                     tcg_gen_add_i32(tcg_ctx, addr, addr, tmp2);
                 }
             }
@@ -11442,6 +11446,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
                                !arm_el_is_aa64(env, 3);
     dc->thumb = FIELD_EX32(tb_flags, TBFLAG_AM32, THUMB);
     dc->be_data = FIELD_EX32(tb_flags, TBFLAG_ANY, BE_DATA) ? MO_BE : MO_LE;
+    dc->align_mem = FIELD_EX32(tb_flags, TBFLAG_ANY, ALIGN_MEM);
     condexec = FIELD_EX32(tb_flags, TBFLAG_AM32, CONDEXEC);
     dc->condexec_mask = (condexec & 0xf) << 1;
     dc->condexec_cond = condexec >> 4;

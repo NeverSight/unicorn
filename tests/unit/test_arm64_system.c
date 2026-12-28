@@ -565,6 +565,154 @@ static void test_arm64_pc_alignment(void)
     }
 }
 
+/* With SCTLR_EL1.A a load or store that is not aligned to its elements is a
+ * fault, and transfers nothing. */
+static void test_arm64_alignment_check(void)
+{
+    static const struct {
+        uint32_t code;
+        uint8_t align;
+        const char *name;
+    } cases[] = {
+        /* TABLE */
+        {0x39400020, 1, "ldrb w0, [x1]"},
+        {0x79400020, 2, "ldrh w0, [x1]"},
+        {0x79800020, 2, "ldrsh x0, [x1]"},
+        {0xb9400020, 4, "ldr w0, [x1]"},
+        {0xb9800020, 4, "ldrsw x0, [x1]"},
+        {0xf9400020, 8, "ldr x0, [x1]"},
+        {0xf8400820, 8, "ldtr x0, [x1]"},
+        {0xf87f6820, 8, "ldr x0, [x1, xzr]"},
+        {0x39000020, 1, "strb w0, [x1]"},
+        {0x79000020, 2, "strh w0, [x1]"},
+        {0xb9000020, 4, "str w0, [x1]"},
+        {0xf9000020, 8, "str x0, [x1]"},
+        {0x29400c22, 4, "ldp w2, w3, [x1]"},
+        {0xa9400c22, 8, "ldp x2, x3, [x1]"},
+        {0x29000c22, 4, "stp w2, w3, [x1]"},
+        {0xa9000c22, 8, "stp x2, x3, [x1]"},
+        {0x3d400020, 1, "ldr b0, [x1]"},
+        {0x7d400020, 2, "ldr h0, [x1]"},
+        {0xbd400020, 4, "ldr s0, [x1]"},
+        {0xfd400020, 8, "ldr d0, [x1]"},
+        {0x3dc00020, 16, "ldr q0, [x1]"},
+        {0x7d000020, 2, "str h0, [x1]"},
+        {0xfd000020, 8, "str d0, [x1]"},
+        {0x3d800020, 16, "str q0, [x1]"},
+        {0x6d400420, 8, "ldp d0, d1, [x1]"},
+        {0xad400420, 16, "ldp q0, q1, [x1]"},
+        {0x2d000420, 4, "stp s0, s1, [x1]"},
+        {0xad000420, 16, "stp q0, q1, [x1]"},
+        {0x4c407020, 1, "ld1 {v0.16b}, [x1]"},
+        {0x4c407420, 2, "ld1 {v0.8h}, [x1]"},
+        {0x4c407820, 4, "ld1 {v0.4s}, [x1]"},
+        {0x4c407c20, 8, "ld1 {v0.2d}, [x1]"},
+        {0x4c402020, 1, "ld1 {v0.16b-v3.16b}, [x1]"},
+        {0x4c408420, 2, "ld2 {v0.8h, v1.8h}, [x1]"},
+        {0x0c007020, 1, "st1 {v0.8b}, [x1]"},
+        {0x0c007420, 2, "st1 {v0.4h}, [x1]"},
+        {0x4c007c20, 8, "st1 {v0.2d}, [x1]"},
+        {0x4c000820, 4, "st4 {v0.4s-v3.4s}, [x1]"},
+        {0x0d409020, 4, "ld1 {v0.s}[1], [x1]"},
+        {0x0d400420, 1, "ld1 {v0.b}[1], [x1]"},
+        {0x0d004820, 2, "st1 {v0.h}[1], [x1]"},
+        {0x4d208420, 8, "st2 {v0.d, v1.d}[1], [x1]"},
+        {0x0d40c420, 2, "ld1r {v0.4h}, [x1]"},
+        {0x4d40ec20, 8, "ld3r {v0.2d-v2.2d}, [x1]"},
+        {0x85804020, 16, "ldr z0, [x1]"},
+        {0xe5804020, 16, "str z0, [x1]"},
+        {0x85800021, 2, "ldr p1, [x1]"},
+        {0xe5800021, 2, "str p1, [x1]"},
+        {0x8540c020, 4, "ld1rw {z0.s}, p0/z, [x1]"},
+        {0x8440c020, 1, "ld1rb {z0.s}, p0/z, [x1]"},
+        /* END */
+    };
+    static const int regs[] = {UC_ARM64_REG_Q0, UC_ARM64_REG_Q1,
+                               UC_ARM64_REG_Q2, UC_ARM64_REG_Q3};
+
+    for (size_t i = 0; i < COUNT(cases) * 4; i++) {
+        const bool check = i & 1;
+        const uint64_t pstate = i & 2 ? EL1h : EL0t;
+        const uint32_t code = cases[i / 4].code;
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+
+        write_sys(uc, CPACR_EL1, 0x330000);
+        write_sys(uc, CPTR_EL3, 0x100);
+        write_sys(uc, SCTLR_EL1,
+                  read_sys(uc, SCTLR_EL1) | (uint64_t)check << 1);
+        write_reg(uc, UC_ARM64_REG_PSTATE, pstate);
+        RUN(uc, 0x2598e3e0); /* ptrue p0.s */
+        for (uint64_t offset = 0; offset < 32; offset++) {
+            const bool fault = check && offset % cases[i / 4].align;
+            uint8_t before[96], after[96];
+            uint64_t vector[2], x0, x2;
+            bool same = true;
+            Taken taken;
+
+            for (size_t n = 0; n < sizeof(before); n++) {
+                before[n] = (uint8_t)(n * 7 + 1);
+            }
+            OK(uc_mem_write(uc, Data, before, sizeof(before)));
+            for (size_t n = 0; n < COUNT(regs); n++) {
+                vector[0] = vector[1] = 0x5555000000000000 + n;
+                OK(uc_reg_write(uc, regs[n], vector));
+            }
+            write_reg(uc, UC_ARM64_REG_X0, 0x5555);
+            write_reg(uc, UC_ARM64_REG_X1, Data + offset);
+            write_reg(uc, UC_ARM64_REG_X2, 0x6666);
+            taken = RUN(uc, code);
+            OK(uc_mem_read(uc, Data, after, sizeof(after)));
+            for (size_t n = 0; n < COUNT(regs); n++) {
+                OK(uc_reg_read(uc, regs[n], vector));
+                same &= vector[0] == 0x5555000000000000 + n &&
+                        vector[1] == vector[0];
+            }
+            x0 = read_reg(uc, UC_ARM64_REG_X0);
+            x2 = read_reg(uc, UC_ARM64_REG_X2);
+            same &= x0 == 0x5555 && x2 == 0x6666 &&
+                    !memcmp(before, after, sizeof(before));
+            TEST_CHECK(taken.calls == fault &&
+                       (!fault || (taken.number == DataAbort &&
+                                   taken.pc == Code && same)));
+            TEST_MSG("%s, check %d, PSTATE %x, offset %d: %u exceptions, the "
+                     "first %u, unchanged %d",
+                     cases[i / 4].name, check, (unsigned)pstate, (int)offset,
+                     taken.calls, taken.number, same);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* The halves of 16 bytes with big-endian data */
+static void test_arm64_big_endian_vectors(void)
+{
+    for (int check = 0; check < 2; check++) {
+        uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+        uint8_t bytes[32], copy[32] = {0};
+        uint64_t q0[2] = {0};
+        Taken taken;
+
+        for (size_t n = 0; n < sizeof(bytes); n++) {
+            bytes[n] = (uint8_t)n;
+        }
+        OK(uc_mem_write(uc, Data, bytes, sizeof(bytes)));
+        write_sys(uc, SCTLR_EL1,
+                  read_sys(uc, SCTLR_EL1) | 1 << 25 | (uint64_t)check << 1);
+        write_reg(uc, UC_ARM64_REG_X1, Data);
+        write_reg(uc, UC_ARM64_REG_X2, Data + 0x100);
+        /* ldp q0, q1, [x1]; stp q0, q1, [x2] */
+        taken = RUN(uc, 0xad400420, 0xad000440);
+        OK(uc_reg_read(uc, UC_ARM64_REG_Q0, q0));
+        OK(uc_mem_read(uc, Data + 0x100, copy, sizeof(copy)));
+        TEST_CHECK(!taken.calls && q0[0] == 0x08090a0b0c0d0e0f &&
+                   q0[1] == 0x0001020304050607 &&
+                   !memcmp(bytes, copy, sizeof(bytes)));
+        TEST_MSG("check %d: %u exceptions, q0 %016" PRIx64 "%016" PRIx64, check,
+                 taken.calls, q0[1], q0[0]);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -579,4 +727,6 @@ TEST_LIST = {
     {"test_arm64_aarch32_tables", test_arm64_aarch32_tables},
     {"test_arm64_half_pairs", test_arm64_half_pairs},
     {"test_arm64_pc_alignment", test_arm64_pc_alignment},
+    {"test_arm64_alignment_check", test_arm64_alignment_check},
+    {"test_arm64_big_endian_vectors", test_arm64_big_endian_vectors},
     {NULL, NULL}};

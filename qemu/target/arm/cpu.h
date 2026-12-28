@@ -24,7 +24,8 @@
    Modified by NeverD contributors, 2026-12-27: the fields of the ID registers
    and the alignment of the vector registers for MSVC;
    TARGET_PROTECTS_SUBPAGES; the state begins at a cache line; registers of
-   wildcards are made when they are looked up; arm_is_el2_enabled. */
+   wildcards are made when they are looked up; arm_is_el2_enabled; SCTLR.A in
+   the flags of a block. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -3222,7 +3223,7 @@ typedef ARMCPU ArchCPU;
  * We put flags which are shared between 32 and 64 bit mode at the top
  * of the word, and flags which apply to only one mode at the bottom.
  *
- *  31          20    18    14          9              0
+ *  31          19    18    14          9              0
  * +--------------+-----+-----+----------+--------------+
  * |              |     |   TBFLAG_A32   |              |
  * |              |     +-----+----------+  TBFLAG_AM32 |
@@ -3230,7 +3231,7 @@ typedef ARMCPU ArchCPU;
  * |              |         +-+----------+--------------|
  * |              |         |         TBFLAG_A64        |
  * +--------------+---------+---------------------------+
- *  31          20        15                           0
+ *  31          19        15                           0
  *
  * Unless otherwise noted, these bits are cached in env->hflags.
  */
@@ -3243,6 +3244,8 @@ FIELD(TBFLAG_ANY, MMUIDX, 24, 4)
 FIELD(TBFLAG_ANY, FPEXC_EL, 22, 2)
 /* For A-profile only, target EL for debug exceptions.  */
 FIELD(TBFLAG_ANY, DEBUG_TARGET_EL, 20, 2)
+/* SCTLR.A: loads and stores fault when they are not aligned to their size */
+FIELD(TBFLAG_ANY, ALIGN_MEM, 19, 1)
 
 /*
  * Bit usage when in AArch32 state, both A- and M-profile.

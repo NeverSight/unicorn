@@ -1,5 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-27: system registers are looked up
-   by the CPU. */
+   by the CPU; SCTLR.A. */
 #ifndef TARGET_ARM_TRANSLATE_H
 #define TARGET_ARM_TRANSLATE_H
 
@@ -27,6 +27,7 @@ typedef struct DisasContext {
     int thumb;
     int sctlr_b;
     MemOp be_data;
+    bool align_mem; /* SCTLR.A asks for aligned loads and stores */
     int user;
     ARMMMUIdx mmu_idx; /* MMU index to use for normal loads/stores */
     uint8_t tbii;      /* TBI1|TBI0 for insns */
@@ -100,6 +101,13 @@ typedef struct DisasContext {
     // Unicorn
     struct uc_struct *uc;
 } DisasContext;
+
+/* The alignment of an access whose instruction asks for none: that of its size
+ * with SCTLR.A. */
+static inline MemOp align_memop(const DisasContext *s, MemOp memop)
+{
+    return s->align_mem && !(memop & MO_AMASK) ? memop | MO_ALIGN : memop;
+}
 
 typedef struct DisasCompare {
     TCGCond cond;

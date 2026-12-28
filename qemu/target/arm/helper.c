@@ -11,7 +11,7 @@
    Modified by NeverD contributors, 2026-12-27: subregions inside a page; TLBI
    by address with tags; addresses while EL1 has no MMU; registers of wildcards
    are made when they are looked up; registers of Hyp mode; the modes and PMCR
-   that the API writes; the secure state has no EL2. */
+   that the API writes; the secure state has no EL2; SCTLR.A. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -11772,6 +11772,10 @@ static uint32_t rebuild_hflags_a32(CPUARMState *env, int fp_el,
 {
     uint32_t flags = rebuild_hflags_aprofile(env);
 
+    if (arm_sctlr(env, arm_current_el(env)) & SCTLR_A) {
+        FIELD_DP32(flags, TBFLAG_ANY, ALIGN_MEM, 1, flags);
+    }
+
     if (arm_el_is_aa64(env, 1)) {
         FIELD_DP32(flags, TBFLAG_A32, VFPEN, 1, flags);
     }
@@ -11821,6 +11825,10 @@ static uint32_t rebuild_hflags_a64(CPUARMState *env, int el, int fp_el,
     }
 
     sctlr = regime_sctlr(env, stage1);
+
+    if (sctlr & SCTLR_A) {
+        FIELD_DP32(flags, TBFLAG_ANY, ALIGN_MEM, 1, flags);
+    }
 
     if (arm_cpu_data_is_big_endian_a64(el, sctlr)) {
         FIELD_DP32(flags, TBFLAG_ANY, BE_DATA, 1, flags);
