@@ -1347,6 +1347,7 @@ if(UNICORN_HAS_X86)
         test_x86_string_ports
         test_x86_svm
         test_x86_amd_forms
+        test_x86_tasks
     )
 endif()
 if(UNICORN_HAS_ARM)

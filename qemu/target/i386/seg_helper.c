@@ -29,6 +29,10 @@
  *  engine that has loaded no segment yet.
  *  Modified by NeverD contributors, 2026-12-27: IRET to virtual-8086 mode
  *  loads RF, a far transfer clears it unless it switches the task.
+ *  Modified by NeverD contributors, 2026-12-28: a task is saved in the format
+ *  of its own TSS and before the next is read, a 16-bit TSS has its selectors
+ *  two bytes apart, and an exception behind the switch belongs to the new
+ *  task.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -119,6 +123,21 @@ static inline int load_segment_ra(CPUX86State *env, uint32_t *e1_ptr,
     *e1_ptr = cpu_ldl_kernel_ra(env, ptr, retaddr);
     *e2_ptr = cpu_ldl_kernel_ra(env, ptr + 4, retaddr);
     return 0;
+}
+
+/* A far transfer or a task switch marks the segments it loads accessed in
+ * their descriptor table, as the load of any other segment register does.
+ * A processor does so once the descriptor passes, before it checks the new
+ * instruction pointer against the limit. */
+static void mark_segment_accessed(CPUX86State *env, int selector, uint32_t *e2,
+                                  uintptr_t retaddr)
+{
+    if (!(*e2 & DESC_A_MASK)) {
+        const SegmentCache *dt = (selector & 0x4) ? &env->ldt : &env->gdt;
+
+        *e2 |= DESC_A_MASK;
+        cpu_stl_kernel_ra(env, dt->base + (selector & ~7) + 4, *e2, retaddr);
+    }
 }
 
 static inline int load_segment(CPUX86State *env, uint32_t *e1_ptr,
@@ -234,7 +253,8 @@ static void tss_load_seg(CPUX86State *env, int seg_reg, int selector, int cpl,
             if (!(e2 & DESC_CS_MASK)) {
                 raise_exception_err_ra(env, EXCP0A_TSS, selector & 0xfffc, retaddr);
             }
-            if (dpl != rpl) {
+            /* a conforming segment runs at the level of its selector */
+            if ((e2 & DESC_C_MASK) ? dpl > rpl : dpl != rpl) {
                 raise_exception_err_ra(env, EXCP0A_TSS, selector & 0xfffc, retaddr);
             }
         } else if (seg_reg == R_SS) {
@@ -258,8 +278,11 @@ static void tss_load_seg(CPUX86State *env, int seg_reg, int selector, int cpl,
             }
         }
         if (!(e2 & DESC_P_MASK)) {
-            raise_exception_err_ra(env, EXCP0B_NOSEG, selector & 0xfffc, retaddr);
+            raise_exception_err_ra(
+                env, seg_reg == R_SS ? EXCP0C_STACK : EXCP0B_NOSEG,
+                selector & 0xfffc, retaddr);
         }
+        mark_segment_accessed(env, selector, &e2, retaddr);
         cpu_x86_load_seg_cache(env, seg_reg, selector,
                                get_seg_base(e1, e2),
                                get_seg_limit(e1, e2),
@@ -321,7 +344,8 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
         }
         tss_selector = e1 >> 16;
         if (tss_selector & 4) {
-            raise_exception_err_ra(env, EXCP0A_TSS, tss_selector & 0xfffc, retaddr);
+            raise_exception_err_ra(env, EXCP0D_GPF, tss_selector & 0xfffc,
+                                   retaddr);
         }
         if (load_segment_ra(env, &e1, &e2, tss_selector, retaddr) != 0) {
             raise_exception_err_ra(env, EXCP0D_GPF, tss_selector & 0xfffc, retaddr);
@@ -357,40 +381,6 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
         old_tss_limit_max = 43;
     }
 
-    /* read all the registers from the new TSS */
-    if (type & 8) {
-        /* 32 bit */
-        new_cr3 = cpu_ldl_kernel_ra(env, tss_base + 0x1c, retaddr);
-        new_eip = cpu_ldl_kernel_ra(env, tss_base + 0x20, retaddr);
-        new_eflags = cpu_ldl_kernel_ra(env, tss_base + 0x24, retaddr);
-        for (i = 0; i < 8; i++) {
-            new_regs[i] = cpu_ldl_kernel_ra(env, tss_base + (0x28 + i * 4),
-                                            retaddr);
-        }
-        for (i = 0; i < 6; i++) {
-            new_segs[i] = cpu_lduw_kernel_ra(env, tss_base + (0x48 + i * 4),
-                                             retaddr);
-        }
-        new_ldt = cpu_lduw_kernel_ra(env, tss_base + 0x60, retaddr);
-        new_trap = cpu_lduw_kernel_ra(env, tss_base + 0x64, retaddr) & 1;
-    } else {
-        /* 16 bit */
-        new_cr3 = 0;
-        new_eip = cpu_lduw_kernel_ra(env, tss_base + 0x0e, retaddr);
-        new_eflags = cpu_lduw_kernel_ra(env, tss_base + 0x10, retaddr);
-        for (i = 0; i < 8; i++) {
-            new_regs[i] = cpu_lduw_kernel_ra(env, tss_base + (0x12 + i * 2),
-                                             retaddr) | 0xffff0000;
-        }
-        for (i = 0; i < 4; i++) {
-            new_segs[i] = cpu_lduw_kernel_ra(env, tss_base + (0x22 + i * 4),
-                                             retaddr);
-        }
-        new_ldt = cpu_lduw_kernel_ra(env, tss_base + 0x2a, retaddr);
-        new_segs[R_FS] = 0;
-        new_segs[R_GS] = 0;
-        new_trap = 0;
-    }
     /* NOTE: we must avoid memory exceptions during the task switch,
        so we make dummy accesses before */
     /* XXX: it can still fail in some cases, so a bigger hack is
@@ -400,6 +390,15 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
     v2 = cpu_ldub_kernel_ra(env, env->tr.base + old_tss_limit_max, retaddr);
     cpu_stb_kernel_ra(env, env->tr.base, v1, retaddr);
     cpu_stb_kernel_ra(env, env->tr.base + old_tss_limit_max, v2, retaddr);
+    cpu_ldub_kernel_ra(env, tss_base, retaddr);
+    cpu_ldub_kernel_ra(env, tss_base + tss_limit_max, retaddr);
+    if (source == SWITCH_TSS_CALL) {
+        /* the link to the old task is stored there */
+        for (i = 0; i < 2; i++) {
+            probe_access(env, tss_base + i, 1, MMU_DATA_STORE,
+                         cpu_mmu_index_kernel(env), retaddr);
+        }
+    }
 
     /* clear busy bit (it is restartable) */
     if (source == SWITCH_TSS_JMP || source == SWITCH_TSS_IRET) {
@@ -416,8 +415,8 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
         old_eflags &= ~NT_MASK;
     }
 
-    /* save the current state in the old TSS */
-    if (type & 8) {
+    /* save the current state in the old TSS, in the format of that TSS */
+    if (old_type & 8) {
         /* 32 bit */
         cpu_stl_kernel_ra(env, env->tr.base + 0x20, next_eip, retaddr);
         cpu_stl_kernel_ra(env, env->tr.base + 0x24, old_eflags, retaddr);
@@ -446,13 +445,47 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
         cpu_stw_kernel_ra(env, env->tr.base + (0x12 + 6 * 2), env->regs[R_ESI], retaddr);
         cpu_stw_kernel_ra(env, env->tr.base + (0x12 + 7 * 2), env->regs[R_EDI], retaddr);
         for (i = 0; i < 4; i++) {
-            cpu_stw_kernel_ra(env, env->tr.base + (0x22 + i * 4),
+            cpu_stw_kernel_ra(env, env->tr.base + (0x22 + i * 2),
                               env->segs[i].selector, retaddr);
         }
     }
 
-    /* now if an exception occurs, it will occurs in the next task
-       context */
+    /* read all the registers from the new TSS: a task that returns to itself
+     * finds what it has just saved */
+    if (type & 8) {
+        /* 32 bit */
+        new_cr3 = cpu_ldl_kernel_ra(env, tss_base + 0x1c, retaddr);
+        new_eip = cpu_ldl_kernel_ra(env, tss_base + 0x20, retaddr);
+        new_eflags = cpu_ldl_kernel_ra(env, tss_base + 0x24, retaddr);
+        for (i = 0; i < 8; i++) {
+            new_regs[i] =
+                cpu_ldl_kernel_ra(env, tss_base + (0x28 + i * 4), retaddr);
+        }
+        for (i = 0; i < 6; i++) {
+            new_segs[i] =
+                cpu_lduw_kernel_ra(env, tss_base + (0x48 + i * 4), retaddr);
+        }
+        new_ldt = cpu_lduw_kernel_ra(env, tss_base + 0x60, retaddr);
+        new_trap = cpu_lduw_kernel_ra(env, tss_base + 0x64, retaddr) & 1;
+    } else {
+        /* 16 bit */
+        new_cr3 = 0;
+        new_eip = cpu_lduw_kernel_ra(env, tss_base + 0x0e, retaddr);
+        new_eflags = cpu_lduw_kernel_ra(env, tss_base + 0x10, retaddr);
+        for (i = 0; i < 8; i++) {
+            new_regs[i] =
+                cpu_lduw_kernel_ra(env, tss_base + (0x12 + i * 2), retaddr) |
+                0xffff0000;
+        }
+        for (i = 0; i < 4; i++) {
+            new_segs[i] =
+                cpu_lduw_kernel_ra(env, tss_base + (0x22 + i * 2), retaddr);
+        }
+        new_ldt = cpu_lduw_kernel_ra(env, tss_base + 0x2a, retaddr);
+        new_segs[R_FS] = 0;
+        new_segs[R_GS] = 0;
+        new_trap = 0;
+    }
 
     if (source == SWITCH_TSS_CALL) {
         cpu_stw_kernel_ra(env, tss_base, env->tr.selector, retaddr);
@@ -470,8 +503,10 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
         cpu_stl_kernel_ra(env, ptr + 4, e2, retaddr);
     }
 
-    /* set the new CPU state */
-    /* from this point, any exception which occurs can give problems */
+    /* Set the new CPU state. From this point an exception belongs to the new
+     * task: it finds the registers of that task, its EIP among them, and not
+     * the instruction that switched. */
+    retaddr = 0;
     env->cr[0] |= CR0_TS_MASK;
     env->hflags |= HF_TS_MASK;
     env->tr.selector = tss_selector;
@@ -506,10 +541,18 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
             load_seg_vm(env, i, new_segs[i]);
         }
     } else {
-        /* first just selectors as the rest may trigger exceptions */
+        /* first just selectors as the rest may trigger exceptions; the
+         * privilege level is the one of CS already */
         for (i = 0; i < 6; i++) {
-            cpu_x86_load_seg_cache(env, i, new_segs[i], 0, 0, 0);
+            cpu_x86_load_seg_cache(
+                env, i, new_segs[i], 0, 0,
+                i == R_SS ? (new_segs[R_CS] & 3) << DESC_DPL_SHIFT : 0);
         }
+    }
+
+    /* reset local breakpoints */
+    if (env->dr[7] & DR7_LOCAL_BP_MASK) {
+        cpu_x86_update_dr7(env, env->dr[7] & ~DR7_LOCAL_BP_MASK);
     }
 
     env->ldt.selector = new_ldt & ~4;
@@ -555,11 +598,6 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
     if (new_eip > env->segs[R_CS].limit) {
         /* XXX: different exception if CALL? */
         raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
-    }
-
-    /* reset local breakpoints */
-    if (env->dr[7] & DR7_LOCAL_BP_MASK) {
-        cpu_x86_update_dr7(env, env->dr[7] & ~DR7_LOCAL_BP_MASK);
     }
 
     if (has_error_code) {
@@ -1759,22 +1797,6 @@ void helper_load_seg(CPUX86State *env, int seg_reg, int selector)
         qemu_log("load_seg: sel=0x%04x base=0x%08lx limit=0x%08lx flags=%08x\n",
                 selector, (unsigned long)sc->base, sc->limit, sc->flags);
 #endif
-    }
-}
-
-/* A far transfer marks the code segment it enters accessed in its
- * descriptor table, and the stack segment it changes to, as the load of
- * any other segment register does. A processor does so once the
- * descriptor passes, before it checks the new instruction pointer against
- * the limit. */
-static void mark_segment_accessed(CPUX86State *env, int selector, uint32_t *e2,
-                                  uintptr_t retaddr)
-{
-    if (!(*e2 & DESC_A_MASK)) {
-        const SegmentCache *dt = (selector & 0x4) ? &env->ldt : &env->gdt;
-
-        *e2 |= DESC_A_MASK;
-        cpu_stl_kernel_ra(env, dt->base + (selector & ~7) + 4, *e2, retaddr);
     }
 }
 
