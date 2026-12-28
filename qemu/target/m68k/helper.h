@@ -4,6 +4,7 @@
    are marked with TCG_CALL_MEMORY. */
 /* Modified by NeverD contributors, 2026-12-26: RTE; the length of divisions
    and of CHK. */
+/* Modified by NeverD contributors, 2026-12-27: FMOVE to bytes and words. */
 
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
@@ -35,6 +36,8 @@ DEF_HELPER_3(extf32, void, env, fp, f32)
 DEF_HELPER_3(extf64, void, env, fp, f64)
 DEF_HELPER_2(redf32, f32, env, fp)
 DEF_HELPER_2(redf64, f64, env, fp)
+DEF_HELPER_2(reds8, s32, env, fp)
+DEF_HELPER_2(reds16, s32, env, fp)
 DEF_HELPER_2(reds32, s32, env, fp)
 
 DEF_HELPER_3(fsround, void, env, fp, fp)

@@ -24,6 +24,8 @@
    to FINT, FINTRZ, FMOD and FREM;
    FPSR with the accrued exceptions; the quotient byte of FMOD and FREM;
    FETOXM1. */
+/* Modified by NeverD contributors, 2026-12-27: FMOVE to integers; FCMP of
+   operands that are equal, and of quiet NaNs. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -150,9 +152,46 @@ static floatx80 fp_round(floatx80 a, float_status *s)
     return floatx80_round(a, s);
 }
 
+/*
+ * FMOVE to an integer of this many bits. What does not fit becomes the largest
+ * integer of its sign. Of a NaN the 680x0 store the most significant bits of
+ * the mantissa, without its signaling, and a ColdFire stores ones.
+ */
+static int32_t fp_to_integer(CPUM68KState *env, const FPReg *val, int bits)
+{
+    const int32_t max = INT32_MAX >> (32 - bits);
+    const int flags = get_float_exception_flags(&env->fp_status);
+    floatx80 a = fp_in_int(val);
+    int32_t result;
+
+    if (floatx80_is_any_nan(a)) {
+        float_raise(float_flag_invalid, &env->fp_status);
+        if (m68k_feature(env, M68K_FEATURE_CF_FPU)) {
+            return -1;
+        }
+        return (int32_t)((val->d.low | 1ULL << 62) >> 32) >> (32 - bits);
+    }
+    result = floatx80_to_int32(a, &env->fp_status);
+    if (result > max || result < -max - 1) {
+        set_float_exception_flags(flags | float_flag_invalid, &env->fp_status);
+        result = result < 0 ? -max - 1 : max;
+    }
+    return result;
+}
+
+int32_t HELPER(reds8)(CPUM68KState *env, FPReg *val)
+{
+    return fp_to_integer(env, val, 8);
+}
+
+int32_t HELPER(reds16)(CPUM68KState *env, FPReg *val)
+{
+    return fp_to_integer(env, val, 16);
+}
+
 int32_t HELPER(reds32)(CPUM68KState *env, FPReg *val)
 {
-    return floatx80_to_int32(fp_in_int(val), &env->fp_status);
+    return fp_to_integer(env, val, 32);
 }
 
 float32 HELPER(redf32)(CPUM68KState *env, FPReg *val)
@@ -534,12 +573,51 @@ static int float_comp_to_cc(int float_compare)
     }
 }
 
+/* The condition codes of a comparison that needs a closer look: with a zero,
+ * an infinity, a NaN or a number that is not normalized */
+static uint32_t fcmp_special(CPUM68KState *env, FPReg *val0, FPReg *val1)
+{
+    const floatx80 src = fp_in(val0), dest = fp_in(val1);
+    const int relation = floatx80_compare_quiet(dest, src, &env->fp_status);
+    uint32_t cc = float_comp_to_cc(relation);
+    bool negative = false;
+
+    if (relation == float_relation_unordered) {
+        /* Only the 68040 tells the sign of the NaN. */
+        negative = m68k_feature(env, M68K_FEATURE_M68040) &&
+                   floatx80_is_neg(floatx80_is_any_nan(dest) ? dest : src);
+    } else if (floatx80_is_zero(dest) || floatx80_is_infinity(dest)) {
+        negative = floatx80_is_neg(dest) && relation == float_relation_equal;
+    }
+    return negative ? cc | FPSR_CC_N : cc;
+}
+
+/* A finite number with its integer bit: two of them compare by their bits. */
+static inline bool fp_is_plain(floatx80 a)
+{
+    return a.low >> 63 && (a.high & 0x7fff) != 0x7fff;
+}
+
 void HELPER(fcmp)(CPUM68KState *env, FPReg *val0, FPReg *val1)
 {
-    int float_compare;
+    const floatx80 src = val0->d, dest = val1->d;
+    const bool negative = dest.high >> 15;
+    uint32_t cc;
 
-    float_compare = floatx80_compare(fp_in(val1), fp_in(val0), &env->fp_status);
-    env->fpsr = (env->fpsr & ~FPSR_CC_MASK) | float_comp_to_cc(float_compare);
+    if (unlikely(!fp_is_plain(src) || !fp_is_plain(dest))) {
+        cc = fcmp_special(env, val0, val1);
+    } else if ((dest.high ^ src.high) >> 15) {
+        cc = negative ? FPSR_CC_N : 0;
+    } else if (dest.high == src.high && dest.low == src.low) {
+        cc = FPSR_CC_Z;
+    } else {
+        const bool nearer_to_zero = dest.high != src.high
+                                        ? dest.high < src.high
+                                        : dest.low < src.low;
+
+        cc = nearer_to_zero != negative ? FPSR_CC_N : 0;
+    }
+    env->fpsr = (env->fpsr & ~FPSR_CC_MASK) | cc;
 }
 
 void HELPER(ftst)(CPUM68KState *env, FPReg *val)

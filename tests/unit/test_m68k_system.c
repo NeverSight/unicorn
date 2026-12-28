@@ -860,6 +860,314 @@ static void test_m68k_control_register_moves(void)
     }
 }
 
+enum {
+    CcN = 0x08000000,
+    CcZ = 0x04000000,
+    CcI = 0x02000000,
+    CcA = 0x01000000,
+    CcAll = 0x0f000000,
+    Invalid = 0x80
+};
+
+static void write_fp(uc_engine *uc, int n, uint64_t mantissa, uint16_t exponent)
+{
+    uint8_t b[10];
+
+    for (int i = 0; i < 8; i++) {
+        b[i] = (uint8_t)(mantissa >> (8 * i));
+    }
+    b[8] = (uint8_t)exponent;
+    b[9] = (uint8_t)(exponent >> 8);
+    OK(uc_reg_write(uc, UC_M68K_REG_FP0 + n, b));
+}
+
+/* FMOVE of a floating-point register to an integer: what does not fit, what a
+ * NaN becomes, the part of a data register that it writes, and the condition
+ * codes, which stay. */
+static void test_m68k_fmove_to_integers(void)
+{
+    static const int models[] = {UC_CPU_M68K_M68020, UC_CPU_M68K_M68040,
+                                 UC_CPU_M68K_M68060, UC_CPU_M68K_CFV4E};
+    static const struct {
+        const char *name;
+        uint64_t mantissa;
+        uint16_t exponent;
+        uint32_t value[3]; /* as a byte, a word and a long word */
+        bool invalid[3];
+        uint32_t coldfire[3]; /* where it differs */
+    } rows[] = {
+        {"100", 0xc800000000000000, 0x4005, {0x64, 0x64, 0x64}, {0}, {0}},
+        {"-100",
+         0xc800000000000000,
+         0xc005,
+         {0x9c, 0xff9c, 0xffffff9c},
+         {0},
+         {0}},
+        {"127.5", 0xff00000000000000, 0x4005, {0x7f, 0x80, 0x80}, {true}, {0}},
+        {"-128.25",
+         0x8040000000000000,
+         0xc006,
+         {0x80, 0xff80, 0xffffff80},
+         {0},
+         {0}},
+        {"1000", 0xfa00000000000000, 0x4008, {0x7f, 0x3e8, 0x3e8}, {true}, {0}},
+        {"-1000",
+         0xfa00000000000000,
+         0xc008,
+         {0x80, 0xfc18, 0xfffffc18},
+         {true},
+         {0}},
+        {"1e5",
+         0xc350000000000000,
+         0x400f,
+         {0x7f, 0x7fff, 0x186a0},
+         {true, true},
+         {0}},
+        {"-3e9",
+         0xb2d05e0000000000,
+         0xc01e,
+         {0x80, 0x8000, 0x80000000},
+         {true, true, true},
+         {0}},
+        {"infinity",
+         0,
+         0x7fff,
+         {0x7f, 0x7fff, 0x7fffffff},
+         {true, true, true},
+         {0}},
+        {"-infinity",
+         0,
+         0xffff,
+         {0x80, 0x8000, 0x80000000},
+         {true, true, true},
+         {0}},
+        {"a NaN",
+         0xc123456789abcdef,
+         0x7fff,
+         {0xc1, 0xc123, 0xc1234567},
+         {true, true, true},
+         {0xff, 0xffff, 0xffffffff}},
+        {"a signaling NaN",
+         0x8123456789abcdef,
+         0xffff,
+         {0xc1, 0xc123, 0xc1234567},
+         {true, true, true},
+         {0xff, 0xffff, 0xffffffff}},
+    };
+    static const uint32_t mask[] = {0xff, 0xffff, 0xffffffff};
+    static const uint8_t format[] = {0x78, 0x70, 0x60};
+
+    for (size_t i = 0; i < COUNT(rows) * COUNT(models) * 3 * 2; i++) {
+        const int size = i % 3, model = models[i / 3 % 4];
+        const bool memory = i / 12 % 2;
+        const size_t row = i / 24;
+        /* fmove.b/.w/.l %fp0, %d1 or (%a0) */
+        const uint8_t code[] = {0xf2, memory ? 0x10 : 0x01, format[size], 0};
+        uc_engine *uc = open_model(model, code, sizeof(code));
+        const uint32_t before = 0x11223344;
+        uint32_t want = rows[row].value[size], got, fpsr;
+
+        if (model == UC_CPU_M68K_CFV4E && rows[row].coldfire[0]) {
+            want = rows[row].coldfire[size];
+        }
+        if (memory) {
+            const int shift = size == 0 ? 24 : size == 1 ? 16 : 0;
+
+            want = want << shift | (before & ~(mask[size] << shift));
+        } else {
+            want |= before & ~mask[size];
+        }
+        write_fp(uc, 0, rows[row].mantissa, rows[row].exponent);
+        write_reg(uc, UC_M68K_REG_FPSR, CcZ | CcA);
+        write_reg(uc, UC_M68K_REG_D1, before);
+        write_reg(uc, UC_M68K_REG_A0, Data);
+        write_long(uc, Data, before);
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        got = memory ? read_long(uc, Data) : read_reg(uc, UC_M68K_REG_D1);
+        fpsr = read_reg(uc, UC_M68K_REG_FPSR);
+        TEST_CHECK(got == want && (fpsr & CcAll) == (CcZ | CcA) &&
+                   !!(fpsr & Invalid) == rows[row].invalid[size]);
+        TEST_MSG("model %d, %s, size %d, %s: %x and FPSR %x, not %x", model,
+                 rows[row].name, size, memory ? "memory" : "register", got,
+                 fpsr, want);
+        OK(uc_close(uc));
+    }
+}
+
+/* A branch behind a compare and a store takes the way of the compare. */
+static void test_m68k_fmove_keeps_condition_codes(void)
+{
+    /* fcmp.x %fp1, %fp0; fmove %fp2, (%a0); fsgt %d0 */
+    uint8_t code[] = {0xf2, 0x00, 0x04, 0x38, 0xf2, 0x10,
+                      0x61, 0x00, 0xf2, 0x40, 0x00, 0x12};
+    static const uint8_t formats[] = {0x61, 0x65, 0x69, 0x75}; /* l s x d */
+
+    for (size_t i = 0; i < COUNT(formats); i++) {
+        uc_engine *uc;
+        uint32_t d0;
+
+        code[6] = formats[i];
+        uc = open_model(UC_CPU_M68K_M68040, code, sizeof(code));
+        write_fp(uc, 0, 0x8000000000000000, 0x4000); /* 2 > 1 */
+        write_fp(uc, 1, 0x8000000000000000, 0x3fff);
+        write_fp(uc, 2, 0x8000000000000000, 0xbfff); /* -1 is stored */
+        write_reg(uc, UC_M68K_REG_A0, Data);
+        write_reg(uc, UC_M68K_REG_D0, 0);
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        d0 = read_reg(uc, UC_M68K_REG_D0);
+        TEST_CHECK(d0 == 0xff);
+        TEST_MSG("format %x: %x", formats[i], d0);
+        OK(uc_close(uc));
+    }
+}
+
+/* FCMP: N of two operands that are equal, and quiet NaNs */
+static void test_m68k_fcmp_flags(void)
+{
+    static const uint8_t code[] = {0xf2, 0x00, 0x04, 0x38}; /* fcmp fp1, fp0 */
+    static const uint64_t one = 0x8000000000000000, quiet = 0xc000000000000000;
+    static const struct {
+        const char *name;
+        uint64_t dest_mantissa;
+        uint16_t dest_exponent, src_exponent;
+        uint64_t src_mantissa;
+        uint32_t cc, cc_68040;
+        bool invalid;
+    } rows[] = {
+        {"1, 1", one, 0x3fff, 0x3fff, one, CcZ, CcZ, false},
+        {"-1, -1", one, 0xbfff, 0xbfff, one, CcZ, CcZ, false},
+        {"-1, 1", one, 0xbfff, 0x3fff, one, CcN, CcN, false},
+        {"0, -0", 0, 0, 0x8000, 0, CcZ, CcZ, false},
+        {"-0, 0", 0, 0x8000, 0, 0, CcN | CcZ, CcN | CcZ, false},
+        {"-0, -1", 0, 0x8000, 0xbfff, one, 0, 0, false},
+        {"infinity, infinity", 0, 0x7fff, 0x7fff, 0, CcZ, CcZ, false},
+        {"-infinity, -infinity", 0, 0xffff, 0xffff, 0, CcN | CcZ, CcN | CcZ,
+         false},
+        {"-infinity, 1", 0, 0xffff, 0x3fff, one, CcN, CcN, false},
+        {"a NaN, 1", quiet, 0x7fff, 0x3fff, one, CcA, CcA, false},
+        {"-1, a NaN", one, 0xbfff, 0x7fff, quiet, CcA, CcA, false},
+        {"1, a negative NaN", one, 0x3fff, 0xffff, quiet, CcA, CcN | CcA,
+         false},
+        {"a signaling NaN, 1", one | 1, 0x7fff, 0x3fff, one, CcA, CcA, true},
+    };
+
+    for (size_t i = 0; i < COUNT(rows) * 2; i++) {
+        const size_t row = i / 2;
+        const int model = i & 1 ? UC_CPU_M68K_M68060 : UC_CPU_M68K_M68040;
+        const uint32_t cc = i & 1 ? rows[row].cc : rows[row].cc_68040;
+        uc_engine *uc = open_model(model, code, sizeof(code));
+        uint32_t fpsr;
+
+        write_fp(uc, 0, rows[row].dest_mantissa, rows[row].dest_exponent);
+        write_fp(uc, 1, rows[row].src_mantissa, rows[row].src_exponent);
+        write_reg(uc, UC_M68K_REG_FPSR, CcI);
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        fpsr = read_reg(uc, UC_M68K_REG_FPSR);
+        TEST_CHECK((fpsr & CcAll) == cc &&
+                   !!(fpsr & Invalid) == rows[row].invalid);
+        TEST_MSG("model %d, %s: FPSR %x", model, rows[row].name, fpsr);
+        OK(uc_close(uc));
+    }
+}
+
+/* The operands that the moves of the unit do not take, and those they do */
+static void test_m68k_fmove_operands(void)
+{
+    enum { LineF = 11, DataType = 55 };
+    static const struct {
+        const char *name;
+        uint8_t code[6];
+        uint8_t length;
+        uint8_t m68040, coldfire; /* the exception */
+        int step;                 /* of A0 or A7 */
+    } rows[] = {
+        {"fmove.p %fp0, (%a0){%d1}",
+         {0xf2, 0x10, 0x7c, 0x10},
+         4,
+         DataType,
+         DataType,
+         0},
+        {"fmove.p %fp0, %d0{%d1}",
+         {0xf2, 0x00, 0x7c, 0x10},
+         4,
+         LineF,
+         LineF,
+         0},
+        {"fmovecr #0, %fp0", {0xf2, 0x00, 0x5c, 0x00}, 4, 0, LineF, 0},
+        {"fmovecr with %d1", {0xf2, 0x01, 0x5c, 0x00}, 4, LineF, LineF, 0},
+        {"fmovem -(%a0), %fp0-%fp1",
+         {0xf2, 0x20, 0xd0, 0xc0},
+         4,
+         LineF,
+         LineF,
+         0},
+        {"fmovem %fp0-%fp1, (%a0)+",
+         {0xf2, 0x18, 0xf0, 0xc0},
+         4,
+         LineF,
+         LineF,
+         0},
+        {"fmovem %fp0-%fp1, 4(%pc)",
+         {0xf2, 0x3a, 0xf0, 0xc0, 0, 4},
+         6,
+         LineF,
+         LineF,
+         0},
+        {"fmovem 4(%pc), %fp0-%fp1",
+         {0xf2, 0x3a, 0xd0, 0xc0, 0, 4},
+         6,
+         0,
+         0,
+         0},
+        {"fmovem (%a0)+, %fp0-%fp1", {0xf2, 0x18, 0xd0, 0xc0}, 4, 0, LineF, 24},
+        {"fmovem %fp0-%fp1, -(%a0)",
+         {0xf2, 0x20, 0xe0, 0x03},
+         4,
+         0,
+         LineF,
+         -24},
+        {"fmovem (%a0), %fp0-%fp1", {0xf2, 0x10, 0xd0, 0xc0}, 4, 0, 0, 0},
+        {"fmovem (%a0), nothing", {0xf2, 0x10, 0xd0, 0x00}, 4, 0, LineF, 0},
+        {"fmove.b (%a7)+, %fp0", {0xf2, 0x1f, 0x58, 0x00}, 4, 0, 0, 2},
+        {"fmove.b (%a0)+, %fp0", {0xf2, 0x18, 0x58, 0x00}, 4, 0, 0, 1},
+        {"fmove.b %fp0, -(%a7)", {0xf2, 0x27, 0x78, 0x00}, 4, 0, 0, -2},
+    };
+
+    for (size_t i = 0; i < COUNT(rows) * 2; i++) {
+        const size_t row = i / 2;
+        const bool coldfire = i & 1;
+        const uint32_t want = coldfire ? rows[row].coldfire : rows[row].m68040;
+        const int reg = (rows[row].code[1] & 7) == 7 && rows[row].code[1] < 0x38
+                            ? UC_M68K_REG_A7
+                            : UC_M68K_REG_A0;
+        uc_engine *uc =
+            open_model(coldfire ? UC_CPU_M68K_CFV4E : UC_CPU_M68K_M68040,
+                       rows[row].code, rows[row].length);
+        int step = want ? 0 : rows[row].step;
+        Taken taken = {0};
+        uint32_t address;
+        uc_hook hook;
+
+        if (coldfire && reg == UC_M68K_REG_A7) {
+            step /= 2; /* A7 is a register like the others. */
+        }
+        write_reg(uc, UC_M68K_REG_A7, Data + 0x80);
+        write_reg(uc, UC_M68K_REG_A0, Data + 0x80);
+        write_reg(uc, UC_M68K_REG_D1, 0);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1,
+                       0));
+        OK(uc_emu_start(uc, Code, Code + rows[row].length, 0, 0));
+        address = read_reg(uc, reg);
+        TEST_CHECK(taken.calls == (want != 0) && taken.number[0] == want &&
+                   address == Data + 0x80 + (uint32_t)step);
+        TEST_MSG("coldfire %d, %s: %u exceptions, the first %u; the address "
+                 "register changed by %d",
+                 coldfire, rows[row].name, taken.calls, taken.number[0],
+                 (int)(address - Data - 0x80));
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_m68k_move_to_sr_changes_stack", test_m68k_move_to_sr_changes_stack},
     {"test_m68k_macsr_to_ccr", test_m68k_macsr_to_ccr},
@@ -875,4 +1183,8 @@ TEST_LIST = {
     {"test_m68k_trace_and_other_exceptions", test_m68k_trace_and_other_exceptions},
     {"test_m68k_coldfire_line_f", test_m68k_coldfire_line_f},
     {"test_m68k_control_register_moves", test_m68k_control_register_moves},
+    {"test_m68k_fmove_to_integers", test_m68k_fmove_to_integers},
+    {"test_m68k_fmove_keeps_condition_codes", test_m68k_fmove_keeps_condition_codes},
+    {"test_m68k_fcmp_flags", test_m68k_fcmp_flags},
+    {"test_m68k_fmove_operands", test_m68k_fmove_operands},
     {NULL, NULL}};

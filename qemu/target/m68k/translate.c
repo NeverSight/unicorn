@@ -42,7 +42,8 @@
    Modified by NeverD contributors, 2026-12-27: a block goes on up to the end
    of its page; MOVE to SR from the stack that it changes; MOVE MACSR,CCR; the
    FPU that PCR has off; the trace modes; ColdFire's INTOUCH, CPUSHL and
-   WDDATA; FMOVE of the FPU control registers with every operand it has. */
+   WDDATA; FMOVE of the FPU control registers with every operand it has; FMOVE
+   to integers and to memory, and the operands of FMOVEM. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -865,8 +866,7 @@ static inline int ext_opsize(int ext, int pos)
     case 5: return OS_DOUBLE;
     case 6: return OS_BYTE;
     default:
-        // g_assert_not_reached();
-        return 0;
+        return OS_PACKED; /* with the k-factor in a data register */
     }
 }
 
@@ -1211,11 +1211,11 @@ static void gen_store_fp(DisasContext *s, int opsize, TCGv addr, TCGv_ptr fp,
     tmp = tcg_temp_new(tcg_ctx);
     switch (opsize) {
     case OS_BYTE:
-        gen_helper_reds32(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
+        gen_helper_reds8(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
         tcg_gen_qemu_st8(tcg_ctx, tmp, addr, index);
         break;
     case OS_WORD:
-        gen_helper_reds32(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
+        gen_helper_reds16(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
         tcg_gen_qemu_st16(tcg_ctx, tmp, addr, index);
         break;
     case OS_LONG:
@@ -1287,6 +1287,16 @@ static int gen_ea_mode_fp(CPUM68KState *env, DisasContext *s, int mode,
             switch (opsize) {
             case OS_BYTE:
             case OS_WORD:
+                /* The rest of the register stays. */
+                tmp = tcg_temp_new(tcg_ctx);
+                if (opsize == OS_BYTE) {
+                    gen_helper_reds8(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
+                } else {
+                    gen_helper_reds16(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
+                }
+                gen_partset_reg(tcg_ctx, opsize, reg, tmp);
+                tcg_temp_free(tcg_ctx, tmp);
+                break;
             case OS_LONG:
                 gen_helper_reds32(tcg_ctx, reg, tcg_ctx->cpu_env, fp);
                 break;
@@ -1328,7 +1338,12 @@ static int gen_ea_mode_fp(CPUM68KState *env, DisasContext *s, int mode,
     case 3: /* Indirect postincrement.  */
         addr = tcg_ctx->cpu_aregs[reg0];
         gen_ldst_fp(s, opsize, addr, fp, what, index);
-        tcg_gen_addi_i32(tcg_ctx, addr, addr, opsize_bytes(opsize));
+        /* a byte on the stack of a 680x0 has a word */
+        tcg_gen_addi_i32(tcg_ctx, addr, addr,
+                         reg0 == 7 && opsize == OS_BYTE &&
+                                 m68k_feature(s->env, M68K_FEATURE_M68000)
+                             ? 2
+                             : opsize_bytes(opsize));
         return 0;
     case 4: /* Indirect predecrememnt.  */
         addr = gen_lea_mode(env, s, mode, reg0, opsize);
@@ -5541,11 +5556,25 @@ static void gen_op_fmovem(CPUM68KState *env, DisasContext *s,
     TCGv addr, tmp;
     int mode = (ext >> 11) & 0x3;
     int is_load = ((ext & 0x2000) == 0);
+    const int ea_mode = extract32(insn, 3, 3), reg0 = REG(insn, 0);
+    bool valid;
 
     if (m68k_feature(s->env, M68K_FEATURE_FPU)) {
         opsize = OS_EXTENDED;
+        /* from memory no -(An); to memory no (An)+ and nothing PC-relative */
+        valid =
+            is_load ? ea_mode != 4 : ea_mode != 3 && (ea_mode != 7 || reg0 < 2);
     } else {
-        opsize = OS_DOUBLE;  /* FIXME */
+        /* ColdFire: a list of registers that has one, at (An), (d16,An), and
+         * for a load at (d16,PC) */
+        opsize = OS_DOUBLE;
+        valid = (ext & 0x1f00) == 0x1000 && (ext & 0xff) &&
+                (ea_mode == 2 || ea_mode == 5 ||
+                 (ea_mode == 7 && reg0 == 2 && is_load));
+    }
+    if (!valid) {
+        gen_invalid_operand(s);
+        return;
     }
 
     addr = gen_lea(env, s, insn, opsize);
@@ -5625,8 +5654,11 @@ DISAS_INSN(fpu)
     case 1:
         goto undef;
     case 2:
-        if (insn == 0xf200 && (ext & 0xfc00) == 0x5c00) {
+        if ((ext & 0xfc00) == 0x5c00) {
             /* fmovecr */
+            if (insn != 0xf200 || !m68k_feature(s->env, M68K_FEATURE_FPU)) {
+                goto undef;
+            }
             TCGv rom_offset = tcg_const_i32(tcg_ctx, opmode);
             cpu_dest = gen_fp_ptr(tcg_ctx, REG(ext, 7));
             gen_helper_fconst(tcg_ctx, tcg_ctx->cpu_env, cpu_dest, rom_offset);
@@ -5642,7 +5674,7 @@ DISAS_INSN(fpu)
                       EA_STORE, IS_USER(s)) == -1) {
             gen_invalid_operand(s);
         }
-        gen_helper_ftst(tcg_ctx, tcg_ctx->cpu_env, cpu_src);
+        /* The condition codes stay. */
         tcg_temp_free_ptr(tcg_ctx, cpu_src);
         return;
     case 4: /* fmove to control register.  */
@@ -5652,9 +5684,6 @@ DISAS_INSN(fpu)
         return;
     case 6: /* fmovem */
     case 7:
-        if ((ext & 0x1000) == 0 && !m68k_feature(s->env, M68K_FEATURE_FPU)) {
-            goto undef;
-        }
         trace_as_flow_on_68040(s);
         gen_op_fmovem(env, s, insn, ext);
         return;
