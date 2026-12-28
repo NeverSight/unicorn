@@ -28,7 +28,8 @@
  *  Modified by NeverD contributors, 2026-12-26: a run ends before the next
  *  block is looked up; m68k RTE is no longer finished here; the exit flag
  *  and a stop from another thread; making a block; leaving at a run's end.
- *  Modified by NeverD contributors, 2026-12-27: MSVC links blocks like others.
+ *  Modified by NeverD contributors, 2026-12-27: MSVC links blocks like others;
+ *  a run in modes of the host's floating-point unit of its own.
  */
 
 #include "qemu/osdep.h"
@@ -42,6 +43,7 @@
 #include "exec/tb-lookup.h"
 #include "sysemu/cpus.h"
 #include "exec/uc_live_state.h"
+#include "fpu/host-modes.h"
 #include "uc_priv.h"
 
 /* -icount align implementation. */
@@ -696,6 +698,7 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
 QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
 {
     CPUClass *cc = CPU_GET_CLASS(cpu);
+    HostFloatModes host_modes;
     int ret;
     // SyncClocks sc = { 0 };
 
@@ -705,6 +708,7 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
 
     // rcu_read_lock();
 
+    host_modes = host_float_begin();
     cc->cpu_exec_enter(cpu);
     cpu_publish_run(cpu);
 
@@ -833,6 +837,7 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
     uc->cpu->tcg_exit_req = 0;
 
     cc->cpu_exec_exit(cpu);
+    host_float_end(host_modes);
     // rcu_read_unlock();
 
     return ret;

@@ -7,7 +7,7 @@
  * starts. */
 /* Modified by NeverD contributors, 2026-12-27: what the query of the mode
  * tells; contexts of other engines, and what needs a flush of the TLB; devices
- * that their callbacks unmap. */
+ * that their callbacks unmap; the floating-point modes of a run. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -1146,6 +1146,12 @@ uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
        the IT block that the instruction is in (Thumb). A run that begins
        elsewhere, or a PC written with another value, leaves that behind,
        except for an instruction further on in the same IT block.
+
+ NOTE: The guest's floating-point arithmetic does not depend on the modes of
+       the calling thread's own floating-point unit: rounding, flushing to
+       zero, and signals at exceptions. The thread is in the modes of a
+       program's start until the run ends, in callbacks as well, and has its
+       own back then. The unit's exception flags can be set behind a run.
 
  @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
    for detailed error).

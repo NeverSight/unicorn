@@ -1444,6 +1444,7 @@ list(APPEND UNICORN_TEST_FILE
     test_code_page_end
     test_device_unmap
     test_division_overflow
+    test_host_float_modes
     test_operand_taken_away
     test_snapshot_stores
     test_callback_flags
