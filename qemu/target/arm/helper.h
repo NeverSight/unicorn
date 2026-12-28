@@ -1,7 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
  * are marked with TCG_CALL_MEMORY; uc_hooked_insn and uc_end_run.
  * Modified by NeverD contributors, 2026-12-27: conversions that round to
- * nearest; exception_pc_alignment. */
+ * nearest; exception_pc_alignment; the traps of HSTR. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 
@@ -84,6 +84,8 @@ DEF_HELPER_FLAGS_2(v7m_vlldm, TCG_CALL_MEMORY, void, env, i32)
 
 DEF_HELPER_2(v8m_stackcheck, void, env, i32)
 
+DEF_HELPER_FLAGS_2(check_bxj_trap, TCG_CALL_NO_WG, void, env, i32)
+DEF_HELPER_3(check_hstr_trap, void, env, i32, i32)
 DEF_HELPER_4(access_check_cp_reg, void, env, ptr, i32, i32)
 DEF_HELPER_3(set_cp_reg, void, env, ptr, i32)
 DEF_HELPER_2(get_cp_reg, i32, env, ptr)

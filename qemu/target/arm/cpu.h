@@ -27,7 +27,8 @@
    wildcards are made when they are looked up; arm_is_el2_enabled; SCTLR.A in
    the flags of a block; the MMU index of an AArch32 EL3 with PAN; the illegal
    execution state; the double lock and the claim tags; half precision of
-   AArch32; MSR of a program changes CPSR.E; the reset value of PMCR. */
+   AArch32; MSR of a program changes CPSR.E; the reset value of PMCR; traps to
+   Monitor mode and those of HSTR. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -62,6 +63,7 @@ struct uc_struct;
 #define EXCP_LAZYFP         20   /* v7M fault during lazy FP stacking */
 #define EXCP_LSERR          21   /* v8M LSERR SecureFault */
 #define EXCP_UNALIGNED      22   /* v7M UNALIGNED UsageFault */
+#define EXCP_MON_TRAP       29   /* AArch32 trap to Monitor mode */
 /* NB: add new EXCP_ defines to the array in arm_log_exception() too */
 
 #define ARMV7M_EXCP_RESET   1
@@ -1432,6 +1434,10 @@ static inline void xpsr_write(CPUARMState *env, uint32_t val, uint32_t mask)
 #define SCR_FIEN              (1U << 21)
 #define SCR_ENSCXT            (1U << 25)
 #define SCR_ATA               (1U << 26)
+
+/* The bits of HSTR that only v7 has, beside T0 to T15 */
+#define HSTR_TTEE             (1U << 16)
+#define HSTR_TJDBX            (1U << 17)
 
 /* Return the current FPSCR value.  */
 uint32_t vfp_get_fpscr(CPUARMState *env);

@@ -34,7 +34,8 @@
    by the CPU; the Q flag of SMLAD; VTBL beside SVE registers; ISB and SB in an
    IT block; encodings that a core has or has not; the low bits of the stack
    pointers of the M profile; a misaligned PC; SCTLR.A; the MMU index of an
-   AArch32 EL3 with PAN; the illegal execution state. */
+   AArch32 EL3 with PAN; the illegal execution state; the traps of HSTR;
+   SPSR_hyp in Hyp mode. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -2995,13 +2996,14 @@ static bool msr_banked_access_decode(DisasContext *s, int r, int sysm, int rn,
         break;
     case ARM_CPU_MODE_HYP:
         /*
-         * SPSR_hyp and r13_hyp can only be accessed from Monitor mode
-         * (and so we can forbid accesses from EL2 or below). elr_hyp
-         * can be accessed also from Hyp mode, so forbid accesses from
-         * EL0 or EL1.
+         * r13_hyp can only be accessed from Monitor mode (and so we can
+         * forbid accesses from EL2 or below). elr_hyp can be accessed also
+         * from Hyp mode, so forbid accesses from EL0 or EL1. SPSR_hyp is
+         * UNPREDICTABLE there, but cores permit it and start-up code of
+         * Cortex-R52 has it.
          */
         if (!arm_dc_feature(s, ARM_FEATURE_EL2) || s->current_el < 2 ||
-            (s->current_el < 3 && *regno != 17)) {
+            (s->current_el < 3 && *regno != 16 && *regno != 17)) {
             goto undef;
         }
         break;
@@ -7320,6 +7322,26 @@ static int disas_coproc_insn(DisasContext *s, uint32_t insn)
 
     ri = get_arm_cp_reginfo(
         s->cpu, ENCODE_CP_REG(cpnum, is64, s->ns, crn, crm, opc1, opc2));
+    if (s->hstr_active && s->current_el == 1 && cpnum == 15 &&
+        !(ri && cp_access_ok(s->current_el, ri, isread))) {
+        /* The trap of HSTR_EL2 comes before the exception for a register that
+         * EL1 does not have. T4 and T14 are RES0. */
+        const uint32_t trap =
+            (1 << (is64 ? crm : crn)) & ~((1 << 4) | (1 << 14));
+        TCGv_i32 tcg_trap = tcg_const_i32(tcg_ctx, trap);
+        TCGv_i32 tcg_syn = tcg_const_i32(
+            tcg_ctx,
+            is64 ? syn_cp15_rrt_trap(1, 0xe, opc1, crm, rt, rt2, isread, false)
+                 : syn_cp15_rt_trap(1, 0xe, opc1, opc2, crn, crm, rt, isread,
+                                    false));
+
+        gen_set_condexec(s);
+        gen_set_pc_im(s, s->pc_curr);
+        gen_helper_check_hstr_trap(tcg_ctx, tcg_ctx->cpu_env, tcg_trap,
+                                   tcg_syn);
+        tcg_temp_free_i32(tcg_ctx, tcg_trap);
+        tcg_temp_free_i32(tcg_ctx, tcg_syn);
+    }
     if (ri) {
         bool need_exit_tb;
 
@@ -8854,6 +8876,15 @@ static bool trans_BXJ(DisasContext *s, arg_BXJ *a)
 {
     if (!ENABLE_ARCH_5J || arm_dc_feature(s, ARM_FEATURE_M)) {
         return false;
+    }
+    if (!arm_dc_feature(s, ARM_FEATURE_V8) &&
+        arm_dc_feature(s, ARM_FEATURE_EL2) && s->current_el < 2 && s->ns) {
+        /* HSTR.TJDBX, which v8 does not have */
+        TCGContext *tcg_ctx = s->uc->tcg_ctx;
+        TCGv_i32 rm = tcg_const_i32(tcg_ctx, a->rm);
+
+        gen_helper_check_bxj_trap(tcg_ctx, tcg_ctx->cpu_env, rm);
+        tcg_temp_free_i32(tcg_ctx, rm);
     }
     /* Trivial implementation equivalent to bx.  */
     gen_bx(s, load_reg(s, a->rm));

@@ -1476,6 +1476,100 @@ static void test_arm64_cycle_counter_of_a32(void)
     OK(uc_close(uc));
 }
 
+/* SVE belongs to EL2 where that is a host's: HCR_EL2.E2H gives CPTR_EL2 the
+ * fields of CPACR_EL1, and with TGE the EL0 of the host has neither the traps
+ * nor the vector length of EL1. */
+static void test_arm64_sve_of_host(void)
+{
+    enum { Zen1 = 1 << 16, Zen3 = 3 << 16, Fpen = 3 << 20, TZ = 1 << 8 };
+    const uint64_t rw = UINT64_C(1) << 31;
+    const uint64_t e2h = rw | UINT64_C(1) << 34;
+    const uint64_t host = e2h | 1 << 27;
+    const struct {
+        const char *name;
+        uint64_t hcr, cptr, pstate, length; /* length 0: trapped */
+    } cases[] = {
+        {"E2H, ZEN 0, EL2", host, Fpen, EL2h, 0},
+        {"E2H, ZEN 2, EL2", host, Fpen | 2 << 16, EL2h, 0},
+        {"E2H, ZEN 1, EL2", host, Fpen | Zen1, EL2h, 256},
+        {"E2H, ZEN 1, EL0", host, Fpen | Zen1, EL0t, 0},
+        {"E2H, ZEN 3, EL0", host, Fpen | Zen3, EL0t, 256},
+        {"E2H, ZEN 3 and TZ, EL2", host, Fpen | Zen3 | TZ, EL2h, 256},
+        {"E2H alone, ZEN 1, EL1", e2h, Fpen | Zen1, EL1h, 16},
+        {"E2H alone, ZEN 1, EL0", e2h, Fpen | Zen1, EL0t, 16},
+        {"E2H alone, ZEN 0, EL1", e2h, Fpen, EL1h, 0},
+        {"no E2H, EL2", rw, 0, EL2h, 256},
+        {"no E2H, EL1", rw, 0, EL1h, 16},
+        {"no E2H, TZ, EL1", rw, TZ, EL1h, 0},
+    };
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+        uint64_t length;
+        Taken taken;
+
+        write_sys(uc, SCR_EL3, ScrRW | ScrNS | ScrHCE);
+        write_sys(uc, CPTR_EL3, 1 << 8);
+        write_sys(uc, CPACR_EL1, 0x330000);
+        write_sys(uc, ZCR_EL3, 15);
+        write_sys(uc, ZCR_EL2, 15);
+        write_sys(uc, ZCR_EL1, 0);
+        write_sys(uc, HCR_EL2, cases[i].hcr);
+        write_sys(uc, CPTR_EL2, cases[i].cptr);
+        write_reg(uc, UC_ARM64_REG_PSTATE, cases[i].pstate);
+        taken = RUN(uc, 0x04bf5020); /* rdvl x0, #1 */
+        length = read_reg(uc, UC_ARM64_REG_X0);
+        TEST_CHECK_(taken.calls == !cases[i].length &&
+                        length == cases[i].length,
+                    "%s", cases[i].name);
+        TEST_MSG("%u exceptions, %d bytes", taken.calls, (int)length);
+        OK(uc_close(uc));
+    }
+}
+
+/* SCR_EL3.TLOR traps LORID_EL1 in both states. */
+static void test_arm64_lorid_trap(void)
+{
+    for (int secure = 0; secure < 2; secure++) {
+        for (int trapped = 0; trapped < 2; trapped++) {
+            uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+            Taken taken;
+
+            write_sys(uc, SCR_EL3,
+                      ScrRW | (secure ? 0 : ScrNS) | trapped << 14);
+            write_reg(uc, UC_ARM64_REG_PSTATE, EL1h);
+            taken = RUN(uc, 0xd538a4e0); /* mrs x0, lorid_el1 */
+            TEST_CHECK_(taken.calls == (unsigned)trapped, "secure %d, TLOR %d",
+                        secure, trapped);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* SCTLR_EL2 decides whether a host's EL0 may wait. */
+static void test_arm64_wfi_of_host(void)
+{
+    const uint64_t rw = UINT64_C(1) << 31;
+    const uint64_t host = rw | UINT64_C(1) << 34 | 1 << 27;
+
+    for (int i = 0; i < 4; i++) {
+        const bool by_el2 = i & 1, permitted = i & 2;
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+        Taken taken;
+
+        write_sys(uc, SCR_EL3, ScrRW | ScrNS | ScrHCE);
+        write_sys(uc, HCR_EL2, by_el2 ? host : rw);
+        write_sys(uc, SCTLR_EL1, permitted == by_el2 ? 0 : 1 << 16);
+        write_sys(uc, SCTLR_EL2, permitted == by_el2 ? 1 << 16 : 0);
+        write_reg(uc, UC_ARM64_REG_PSTATE, EL0t);
+        taken = RUN(uc, 0xd503207f); /* wfi */
+        TEST_CHECK_(taken.calls == !permitted, "EL2's %d, nTWI %d", by_el2,
+                    permitted);
+        TEST_MSG("%u exceptions", taken.calls);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -1509,4 +1603,7 @@ TEST_LIST = {
     {"test_arm64_counters_of_el2", test_arm64_counters_of_el2},
     {"test_arm64_counters_of_el0", test_arm64_counters_of_el0},
     {"test_arm64_cycle_counter_of_a32", test_arm64_cycle_counter_of_a32},
+    {"test_arm64_sve_of_host", test_arm64_sve_of_host},
+    {"test_arm64_lorid_trap", test_arm64_lorid_trap},
+    {"test_arm64_wfi_of_host", test_arm64_wfi_of_host},
     {NULL, NULL}};

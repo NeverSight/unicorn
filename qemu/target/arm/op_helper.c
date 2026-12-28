@@ -22,7 +22,7 @@
    its instruction, and can skip it, stop the run or give it a new PC;
    uc_end_run.
    Modified by NeverD contributors, 2026-12-27: HVC in the secure state; VTBL
-   beside SVE registers. */
+   beside SVE registers; the traps of WFI, HSTR and SPSR_hyp. */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "cpu.h"
@@ -251,10 +251,12 @@ void HELPER(align_fault)(CPUARMState *env, uint32_t addr, uint32_t is_store,
  * The function returns the target EL (1-3) if the instruction is to be trapped;
  * otherwise it returns 0 indicating it is not trapped.
  */
-static inline int check_wfx_trap(CPUARMState *env, bool is_wfe)
+static inline int check_wfx_trap(CPUARMState *env, bool is_wfe, uint32_t *excp)
 {
     int cur_el = arm_current_el(env);
     uint64_t mask;
+
+    *excp = EXCP_UDEF;
 
     if (arm_feature(env, ARM_FEATURE_M)) {
         /* M profile cores can never trap WFI/WFE. */
@@ -265,18 +267,9 @@ static inline int check_wfx_trap(CPUARMState *env, bool is_wfe)
      * WFx instructions being trapped to EL1. These trap bits don't exist in v7.
      */
     if (cur_el < 1 && arm_feature(env, ARM_FEATURE_V8)) {
-        int target_el;
-
         mask = is_wfe ? SCTLR_nTWE : SCTLR_nTWI;
-        if (arm_is_secure_below_el3(env) && !arm_el_is_aa64(env, 3)) {
-            /* Secure EL0 and Secure PL1 is at EL3 */
-            target_el = 3;
-        } else {
-            target_el = 1;
-        }
-
-        if (!(env->cp15.sctlr_el[target_el] & mask)) {
-            return target_el;
+        if (!(arm_sctlr(env, cur_el) & mask)) {
+            return exception_target_el(env);
         }
     }
 
@@ -291,10 +284,16 @@ static inline int check_wfx_trap(CPUARMState *env, bool is_wfe)
         }
     }
 
-    /* We are not trapping to EL1 or EL2; trap to EL3 if SCR_EL3 requires it */
-    if (cur_el < 3) {
+    /* We are not trapping to EL1 or EL2; trap to EL3 if SCR_EL3 requires it.
+     * Before v8 the bits do not exist. The secure PL1 is at EL3, too, but only
+     * Monitor mode is where the trap leads.
+     */
+    if (arm_feature(env, ARM_FEATURE_V8) && !arm_is_el3_or_mon(env)) {
         mask = (is_wfe) ? SCR_TWE : SCR_TWI;
         if (env->cp15.scr_el3 & mask) {
+            if (!arm_el_is_aa64(env, 3)) {
+                *excp = EXCP_MON_TRAP;
+            }
             return 3;
         }
     }
@@ -316,7 +315,8 @@ void HELPER(uc_end_run)(CPUARMState *env)
 void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
 {
     CPUState *cs = env_cpu(env);
-    int target_el = check_wfx_trap(env, false);
+    uint32_t excp;
+    int target_el = check_wfx_trap(env, false, &excp);
     uc_engine *uc = env->uc;
     struct hook * hook;
     bool skip_wfi = false;
@@ -383,7 +383,7 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
             env->regs[15] -= insn_len;
         }
 
-        raise_exception(env, EXCP_UDEF, syn_wfx(1, 0xe, 0, insn_len == 2),
+        raise_exception(env, excp, syn_wfx(1, 0xe, 0, insn_len == 2),
                         target_el);
     }
 
@@ -577,8 +577,9 @@ static void msr_mrs_banked_exc_checks(CPUARMState *env, uint32_t tgtmode,
      */
     int curmode = env->uncached_cpsr & CPSR_M;
 
-    if (regno == 17) {
-        /* ELR_Hyp: a special case because access from tgtmode is OK */
+    if (regno == 17 || (regno == 16 && tgtmode == ARM_CPU_MODE_HYP)) {
+        /* ELR_Hyp and SPSR_Hyp: special cases because access from tgtmode is
+         * OK */
         if (curmode != ARM_CPU_MODE_HYP && curmode != ARM_CPU_MODE_MON) {
             goto undef;
         }
@@ -613,7 +614,7 @@ static void msr_mrs_banked_exc_checks(CPUARMState *env, uint32_t tgtmode,
     }
 
     if (tgtmode == ARM_CPU_MODE_HYP) {
-        /* SPSR_Hyp, r13_hyp: accessible from Monitor mode only */
+        /* r13_hyp: accessible from Monitor mode only */
         if (curmode != ARM_CPU_MODE_MON) {
             goto undef;
         }
@@ -646,7 +647,12 @@ void HELPER(msr_banked)(CPUARMState *env, uint32_t value, uint32_t tgtmode,
     } else {
         switch (regno) {
             case 16: /* SPSRs */
-                env->banked_spsr[bank_number(tgtmode)] = value;
+                if (tgtmode == (env->uncached_cpsr & CPSR_M)) {
+                    /* Only happens for SPSR_Hyp access in Hyp mode */
+                    env->spsr = value;
+                } else {
+                    env->banked_spsr[bank_number(tgtmode)] = value;
+                }
                 break;
             case 17: /* ELR_Hyp */
                 env->elr_el[2] = value;
@@ -681,6 +687,10 @@ uint32_t HELPER(mrs_banked)(CPUARMState *env, uint32_t tgtmode, uint32_t regno)
     } else {
         switch (regno) {
             case 16: /* SPSRs */
+                if (tgtmode == (env->uncached_cpsr & CPSR_M)) {
+                    /* Only happens for SPSR_Hyp access in Hyp mode */
+                    return env->spsr;
+                }
                 return env->banked_spsr[bank_number(tgtmode)];
             case 17: /* ELR_Hyp */
                 return env->elr_el[2];
@@ -693,6 +703,25 @@ uint32_t HELPER(mrs_banked)(CPUARMState *env, uint32_t tgtmode, uint32_t regno)
                 // never reach here
                 return 0;
         }
+    }
+}
+
+void HELPER(check_hstr_trap)(CPUARMState *env, uint32_t mask, uint32_t syndrome)
+{
+    if (env->cp15.hstr_el2 & mask) {
+        raise_exception(env, EXCP_UDEF, syndrome, 2);
+    }
+}
+
+void HELPER(check_bxj_trap)(CPUARMState *env, uint32_t rm)
+{
+    if (env->cp15.hstr_el2 & HSTR_TJDBX) {
+        /*
+         * We know the condition code check passed, so take the IMPDEF
+         * choice to always report CV=1 COND 0xe
+         */
+        raise_exception_ra(env, EXCP_HYP_TRAP, syn_bxjtrap(1, 0xe, rm), 2,
+                           GETPC());
     }
 }
 

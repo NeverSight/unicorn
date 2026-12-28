@@ -1353,6 +1353,216 @@ static void test_arm_counters(void)
     }
 }
 
+/* What EL2 and EL3 trap */
+enum {
+    HSTR_REG = 0xee910f71, /* HSTR alone is a type of Windows */
+    PMUSERENR = 0xee190f1e,
+    HSCTLR = 0xee910f10,
+    Mon = 0x1d6,
+    MonitorTrap = 29,
+    TrapWFI = 1 << 12, /* SCR.TWI */
+};
+
+/* The class and the immediate part of a syndrome: 0 when an instruction is
+ * undefined, 3 and 5 for the coprocessors 15 and 14, 10 for BXJ */
+static uint32_t syndrome_class(uc_engine *uc)
+{
+    return read_reg(uc, UC_ARM_REG_ESR) >> 26;
+}
+
+/* HCR.TID1 and TID3 trap the registers that identify the processor, those that
+ * came with Armv8 only there. */
+static void test_arm_identification_traps(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t mrc, group;
+        bool v8;
+    } registers[] = {
+        {"TCMTR", 0xee100f50, 1},          {"TLBTR", 0xee100f70, 1},
+        {"REVIDR", 0xee100fd0, 1},         {"AIDR", 0xee300ff0, 1},
+        {"ID_PFR0", 0xee100f11, 3},        {"ID_PFR1", 0xee100f31, 3},
+        {"ID_DFR0", 0xee100f51, 3},        {"ID_AFR0", 0xee100f71, 3},
+        {"ID_MMFR0", 0xee100f91, 3},       {"ID_MMFR1", 0xee100fb1, 3},
+        {"ID_MMFR2", 0xee100fd1, 3},       {"ID_MMFR3", 0xee100ff1, 3},
+        {"ID_ISAR0", 0xee100f12, 3},       {"ID_ISAR5", 0xee100fb2, 3},
+        {"ID_MMFR4", 0xee100fd2, 3, true},
+    };
+    static const int models[] = {UC_CPU_ARM_CORTEX_A7, UC_CPU_ARM_CORTEX_A15,
+                                 UC_CPU_ARM_MAX};
+
+    for (size_t m = 0; m < COUNT(models); m++) {
+        for (size_t i = 0; i < COUNT(registers); i++) {
+            for (uint32_t group = 1; group <= 3; group += 2) {
+                const bool trapped =
+                    registers[i].group == group &&
+                    (!registers[i].v8 || models[m] == UC_CPU_ARM_MAX);
+                uc_engine *uc = open_model(models[m], UC_MODE_ARM);
+                uint32_t class = 0;
+                Taken taken;
+
+                write_cp(uc, HCR, 1 << (15 + group));
+                taken = ARM(uc, registers[i].mrc);
+                if (taken.calls) {
+                    class = syndrome_class(uc);
+                }
+                TEST_CHECK_(taken.calls == trapped &&
+                                class == (trapped ? 3u : 0u),
+                            "model %d, HCR.TID%u, %s", models[m], group,
+                            registers[i].name);
+                TEST_MSG("%u exceptions, class %u", taken.calls, class);
+                OK(uc_close(uc));
+            }
+        }
+    }
+}
+
+/* HSTR traps ThumbEE, Jazelle and BXJ on Armv7 only. Its traps of coprocessor
+ * 15 come before the exception for a register that EL1 has not. */
+static void test_arm_hstr_traps(void)
+{
+    enum { TTEE = 1 << 16, TJDBX = 1 << 17, All = 0xffff };
+    static const struct {
+        const char *name;
+        uint32_t code, mode, hstr;
+        uint32_t calls, number, class;
+        bool enabled; /* PMUSERENR.EN */
+        bool v8;
+    } cases[] = {
+        {"TEECR", 0xeed00e10, Svc, TTEE, 1, Undefined, 5},
+        {"TEECR", 0xeed00e10, Svc, TJDBX | All, 0},
+        {"TEEHBR", 0xeed10e10, Svc, TTEE, 1, Undefined, 5},
+        {"TEEHBR", 0xeed10e10, Usr, TTEE, 1, Undefined, 5},
+        {"TEEHBR", 0xeed10e10, Usr, TJDBX, 0},
+        {"JOSCR", 0xeef10e10, Svc, TJDBX, 1, Undefined, 5},
+        {"JOSCR", 0xeef10e10, Svc, TTEE, 0},
+        {"JMCR", 0xeef20e10, Svc, TJDBX, 1, Undefined, 5},
+        {"JMCR", 0xeef20e10, Svc, TJDBX, 0, 0, 0, false, true},
+        {"BXJ", 0xe12fff21, Svc, TJDBX, 1, 12, 10},
+        {"BXJ", 0xe12fff21, Usr, TJDBX, 1, 12, 10},
+        {"BXJ", 0xe12fff21, Hyp, TJDBX, 0},
+        {"BXJ", 0xe12fff21, Svc, TTEE, 0},
+        {"BXJ", 0xe12fff21, Svc, TJDBX, 0, 0, 0, false, true},
+        /* a register that does not exist */
+        {"c5, c2", 0xee150f12, Svc, 1 << 5, 1, Undefined, 3},
+        {"c5, c2", 0xee150f12, Svc, 1 << 6, 1, Undefined, 0},
+        {"c5, c2", 0xee150f12, Usr, 1 << 5, 1, Undefined, 0},
+        /* one that PMUSERENR gives to EL0 */
+        {"PMCR", 0xee190f1c, Usr, 1 << 9, 1, Undefined, 3, true},
+        {"PMCR", 0xee190f1c, Usr, 0, 0, 0, 0, true},
+        {"PMCR", 0xee190f1c, Svc, 1 << 9, 1, Undefined, 3},
+    };
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uc_engine *uc = open_model(
+            cases[i].v8 ? UC_CPU_ARM_MAX : UC_CPU_ARM_CORTEX_A15, UC_MODE_ARM);
+        uint32_t class = 0;
+        Taken taken;
+
+        write_cp(uc, HSTR_REG, cases[i].hstr);
+        write_cp(uc, PMUSERENR, cases[i].enabled);
+        write_reg(uc, UC_ARM_REG_CPSR, cases[i].mode);
+        write_reg(uc, UC_ARM_REG_R1, Code + 4);
+        taken = ARM(uc, cases[i].code);
+        if (taken.calls) {
+            class = syndrome_class(uc);
+        }
+        TEST_CHECK_(
+            taken.calls == cases[i].calls && taken.number == cases[i].number &&
+                class == cases[i].class && (!taken.calls || taken.pc == Code),
+            "case %d, %s", (int)i, cases[i].name);
+        TEST_MSG("%u exceptions, number %u, class %u, at %x", taken.calls,
+                 taken.number, class, taken.pc);
+        OK(uc_close(uc));
+    }
+}
+
+/* Hyp mode has its own SPSR under the name SPSR_hyp, too. */
+static void test_arm_spsr_hyp(void)
+{
+    uc_engine *uc = open_model(UC_CPU_ARM_CORTEX_A15, UC_MODE_ARM);
+    uint32_t r0, r2;
+    Taken taken;
+
+    write_reg(uc, UC_ARM_REG_CPSR, Hyp);
+    write_reg(uc, UC_ARM_REG_R1, Svc);
+    /* msr spsr_hyp, r1; mrs r0, spsr_hyp; mrs r2, spsr */
+    taken = ARM(uc, 0xe16ef301, 0xe14e0300, 0xe14f2000);
+    r0 = read_reg(uc, UC_ARM_REG_R0);
+    r2 = read_reg(uc, UC_ARM_REG_R2);
+    TEST_CHECK(!taken.calls && r0 == Svc && r2 == Svc);
+    TEST_MSG("%u exceptions, %x, %x", taken.calls, r0, r2);
+    OK(uc_close(uc));
+}
+
+/* WFI is trapped by SCR.TWI on Armv8, outside Monitor mode, and by the SCTLR of
+ * the state that EL0 runs in. */
+static void test_arm_wfi_traps(void)
+{
+    enum { DoNotTrap = 1 << 16 }; /* SCTLR.nTWI */
+    static const struct {
+        const char *name;
+        int model;
+        uint32_t scr, mode, sctlr, secure_sctlr;
+        uint32_t calls, number;
+    } cases[] = {
+        {"v7", UC_CPU_ARM_CORTEX_A15, 1 | TrapWFI, Svc, DoNotTrap, DoNotTrap,
+         0},
+        {"non-secure", UC_CPU_ARM_MAX, 1 | TrapWFI, Svc, DoNotTrap, DoNotTrap,
+         1, MonitorTrap},
+        {"secure", UC_CPU_ARM_MAX, TrapWFI, Svc, DoNotTrap, DoNotTrap, 1,
+         MonitorTrap},
+        {"monitor", UC_CPU_ARM_MAX, TrapWFI, Mon, DoNotTrap, DoNotTrap, 0},
+        {"secure user", UC_CPU_ARM_MAX, 0, Usr, 0, DoNotTrap, 0},
+        {"secure user", UC_CPU_ARM_MAX, 0, Usr, DoNotTrap, 0, 1, Undefined},
+        {"user", UC_CPU_ARM_MAX, 1, Usr, 0, DoNotTrap, 1, Undefined},
+        {"user", UC_CPU_ARM_MAX, 1, Usr, DoNotTrap, 0, 0},
+    };
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uc_engine *uc = open_model(cases[i].model, UC_MODE_ARM);
+        uc_arm_cp_reg secure = name_cp(SCTLR, cases[i].secure_sctlr);
+        Taken taken;
+
+        secure.sec = 1;
+        OK(uc_reg_write(uc, UC_ARM_REG_CP_REG, &secure));
+        write_cp(uc, SCTLR, cases[i].sctlr);
+        write_cp(uc, SCR, cases[i].scr);
+        write_reg(uc, UC_ARM_REG_CPSR, cases[i].mode);
+        taken = ARM(uc, 0xe320f003); /* wfi */
+        TEST_CHECK_(taken.calls == cases[i].calls &&
+                        taken.number == cases[i].number,
+                    "case %d, %s", (int)i, cases[i].name);
+        TEST_MSG("%u exceptions, number %u", taken.calls, taken.number);
+        OK(uc_close(uc));
+    }
+}
+
+/* A fault of the tables of Hyp mode has no syndrome of the instruction. */
+static void test_arm_hyp_fault_syndrome(void)
+{
+    uc_engine *uc = open_model(UC_CPU_ARM_CORTEX_A15, UC_MODE_ARM);
+    uc_arm_cp_reg httbr = {
+        .cp = 15, .is64 = 1, .opc1 = 4, .crm = 2, .val = Tables};
+    const uint64_t first = 0x741; /* a block of 1 GB at 0 */
+    uint32_t syndrome;
+    Taken taken;
+
+    OK(uc_mem_write(uc, Tables, &first, sizeof(first)));
+    OK(uc_reg_write(uc, UC_ARM_REG_CP_REG, &httbr));
+    write_reg(uc, UC_ARM_REG_CPSR, Hyp);
+    write_cp(uc, HSCTLR, 1);
+    write_reg(uc, UC_ARM_REG_R0, 0x40000000);
+    taken = ARM(uc, 0xe5901000); /* ldr r1, [r0] */
+    syndrome = read_reg(uc, UC_ARM_REG_ESR);
+    TEST_CHECK(taken.calls == 1 && taken.number == DataAbort &&
+               taken.pc == Code && syndrome >> 26 == 0x25 &&
+               !(syndrome & 1 << 24));
+    TEST_MSG("%u exceptions, number %u at %x, syndrome %x", taken.calls,
+             taken.number, taken.pc, syndrome);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -1380,4 +1590,9 @@ TEST_LIST = {
     {"test_arm_model_registers", test_arm_model_registers},
     {"test_arm_user_endianness", test_arm_user_endianness},
     {"test_arm_counters", test_arm_counters},
+    {"test_arm_identification_traps", test_arm_identification_traps},
+    {"test_arm_hstr_traps", test_arm_hstr_traps},
+    {"test_arm_spsr_hyp", test_arm_spsr_hyp},
+    {"test_arm_wfi_traps", test_arm_wfi_traps},
+    {"test_arm_hyp_fault_syndrome", test_arm_hyp_fault_syndrome},
     {NULL, NULL}};
