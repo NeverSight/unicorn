@@ -3,6 +3,8 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-19: retain lazy arithmetic flags.
+ *  Modified by NeverD contributors, 2026-12-28: the base and the limit of the
+ *  code segment: they count again behind long mode.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -169,6 +171,7 @@ void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0)
         env->efer &= ~MSR_EFER_LMA;
         env->hflags &= ~(HF_LMA_MASK | HF_CS64_MASK);
         env->eip &= 0xffffffff;
+        env->cs_key = x86_cs_key(env);
     }
 #endif
     env->cr[0] = new_cr0 | CR0_ET_MASK;

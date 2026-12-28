@@ -5,6 +5,8 @@
  * a new CPU leaves its jump cache for the first translating run to clear.
  * Modified by NeverD contributors, 2026-12-27: what a new CPU does not clear;
  * a CPU starts a cache line.
+ * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
+ * code segment: EIP of a block.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -5373,7 +5375,7 @@ static void x86_cpu_synchronize_from_tb(CPUState *cs, TranslationBlock *tb)
 {
     X86CPU *cpu = X86_CPU(cs);
 
-    cpu->env.eip = tb->pc - tb->cs_base;
+    cpu->env.eip = x86_code_offset(tb->pc, tb->cs_base);
 }
 
 int x86_cpu_pending_interrupt(CPUState *cs, int interrupt_request)

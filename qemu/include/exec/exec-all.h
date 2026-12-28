@@ -12,7 +12,7 @@
  * Modified by NeverD contributors, 2026-12-27: code in pages with several
  * protections; a flush of a page whatever its tag; tb_unlink_pages.
  * Modified by NeverD contributors, 2026-12-28: every block has the same
- * cluster.
+ * cluster; tb_next_page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -563,6 +563,21 @@ void tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, tb_page_addr_
  * of the blocks it is linked to is compared with memory, once per flush.
  * A block whose code has changed is dropped. */
 bool tb_check_code(struct uc_struct *uc, TranslationBlock *tb);
+/* The page that a block at PC with FLAGS goes on in. */
+static inline target_ulong tb_next_page(struct uc_struct *uc, target_ulong pc,
+                                        uint32_t flags)
+{
+    const target_ulong page = (pc & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
+
+#ifdef TARGET_I386
+    /* Outside 64-bit code linear addresses have 32 bits. */
+    if (!(flags & HF_CS64_MASK)) {
+        return (uint32_t)page;
+    }
+#endif
+    return page;
+}
+
 TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
                                    target_ulong cs_base, uint32_t flags,
                                    uint32_t cf_mask);

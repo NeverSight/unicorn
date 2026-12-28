@@ -10,7 +10,8 @@
  *  Modified by NeverD contributors, 2026-12-25: a store that fails inside a
  *  helper leaves from cputlb.c.
  *  Modified by NeverD contributors, 2026-12-28: the walk of nested page tables
- *  marks the last entry, too, and asks the host's CR4.PSE.
+ *  marks the last entry, too, and asks the host's CR4.PSE; the check of a near
+ *  branch against the limit of CS is with the segments.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -88,17 +89,6 @@ void helper_check_call_target(CPUX86State *env)
             probe_write(env, slot + first, 8 - first, mmu_idx, ra);
         }
         raise_exception_err_ra(env, EXCP0D_GPF, 0, ra);
-    }
-}
-
-/* A near branch in real-mode or virtual-8086 code to an offset beyond the
- * CS limit raises #GP(0) before it changes anything. The offset is in EIP;
- * a branch to an exit address stops the run instead. */
-void helper_check_branch_limit(CPUX86State *env)
-{
-    if (env->eip > env->segs[R_CS].limit &&
-        !uc_addr_is_exit(env->uc, env->segs[R_CS].base + env->eip)) {
-        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
     }
 }
 

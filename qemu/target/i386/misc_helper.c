@@ -10,6 +10,8 @@
  * canonical addresses; CR8 reads back and refuses its reserved bits.
  * Modified by NeverD contributors, 2026-12-25: every hook of an instruction
  * is called, also behind one that stops the run, and any can skip it.
+ * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
+ * code segment: EIP of a block.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -44,7 +46,7 @@ static QEMU_NOINLINE void x86_count_block_icount(CPUX86State *env,
 {
     uc_engine *uc = env->uc;
 
-    env->eip = tb->pc - tb->cs_base;
+    env->eip = x86_code_offset(tb->pc, tb->cs_base);
     uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, tb->pc,
                       tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0),
                       retaddr);
@@ -70,7 +72,7 @@ static inline QEMU_ALWAYS_INLINE void x86_count_block(CPUX86State *env,
         /* Do not charge the block if its observer stops or redirects
          * execution. A shorter retry must report its own byte length. */
         if (uc->hook_mask & UC_HOOK_BIT(BLOCK)) {
-            env->eip = tb->pc - tb->cs_base;
+            env->eip = x86_code_offset(tb->pc, tb->cs_base);
             uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, tb->pc, tb->size,
                               GETPC());
             if (cpu_loop_exit_requested(uc->cpu)) {
@@ -84,7 +86,7 @@ static inline QEMU_ALWAYS_INLINE void x86_count_block(CPUX86State *env,
         return;
     }
 
-    env->eip = tb->pc - tb->cs_base;
+    env->eip = x86_code_offset(tb->pc, tb->cs_base);
     if (!left) {
         uc->cpu->exception_index = EXCP_HLT;
         cpu_loop_exit(uc->cpu);

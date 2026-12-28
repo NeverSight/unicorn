@@ -15,7 +15,9 @@
  * target.
  * Modified by NeverD contributors, 2026-12-26: writes of the null selector
  * while the segments an engine begins with are in use.
- * Modified by NeverD contributors, 2026-12-27: release_common frees the TLB. */
+ * Modified by NeverD contributors, 2026-12-27: release_common frees the TLB.
+ * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
+ * code segment: EIP of an address and the other way. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -57,7 +59,7 @@ static void x86_set_pc(struct uc_struct *uc, uint64_t address)
         /* Less the CS base, which a CS selector from 0x8000 up had made
          * negative, as a signed 16-bit value, and which is not the
          * selector times 16 in a protected-mode or cached 16-bit segment. */
-        env->eip = address - env->segs[R_CS].base;
+        env->eip = x86_code_offset(address, env->cs_key);
     } else
         env->eip = address;
 }
@@ -65,8 +67,7 @@ static void x86_set_pc(struct uc_struct *uc, uint64_t address)
 static uint64_t x86_get_pc(struct uc_struct *uc)
 {
     if (uc->mode == UC_MODE_16) {
-        return X86_CPU(uc->cpu)->env.segs[R_CS].base +
-               ((CPUX86State *)uc->cpu->env_ptr)->eip;
+        return x86_code_address(uc->cpu->env_ptr);
     } else {
         return ((CPUX86State *)uc->cpu->env_ptr)->eip;
     }
@@ -108,6 +109,7 @@ static void flat_segments(CPUX86State *env, uint32_t code)
         memcpy(env->seg_bounds[seg], env->seg_bounds[R_ES],
                sizeof(env->seg_bounds[seg]));
     }
+    env->cs_key = x86_cs_key(env);
 }
 
 static void reg_reset(struct uc_struct *uc)

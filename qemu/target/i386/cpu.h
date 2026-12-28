@@ -16,6 +16,8 @@
  * the victim table; what host loops know of the memory they go through; the
  * state begins at a cache line; MXCSR for SSE instructions that the host
  * executes; MPX in use is no part of the block's key.
+ * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
+ * code segment: cs_key and what is worked out from it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2291,6 +2293,10 @@ typedef struct CPUX86State {
                         are known at translation time. */
     uint32_t hflags2; /* various other flags, see HF2_xxx constants. */
 
+    /* What blocks are known by of CS: see x86_cs_key. Here it is next to eip
+     * and hflags, which the look-up of a block reads with it. */
+    target_ulong cs_key;
+
     /* segments */
     SegmentCache segs[6]; /* selector values */
     /* What each segment register lets an access use: see X86SegBounds. */
@@ -2825,6 +2831,69 @@ static inline bool x86_segments_not_flat(CPUX86State *env)
     return false;
 }
 
+/*
+ * What CS says about the code that is fetched through it, in one word: the
+ * base in the lower half, and the complement of the limit in the upper one.
+ * It is 0 for a flat segment, and in 64-bit code, for which neither counts.
+ * The key of a block has this word as its cs_base.
+ */
+static inline target_ulong x86_cs_key(const CPUX86State *env)
+{
+    const SegmentCache *cs = &env->segs[R_CS];
+
+    if (env->hflags & HF_CS64_MASK) {
+        return 0;
+    }
+    return (uint32_t)cs->base | (uint64_t)~cs->limit << 32;
+}
+
+/* The last offset that code is fetched from. */
+static inline uint32_t x86_code_limit(target_ulong key)
+{
+    return ~(uint32_t)(key >> 32);
+}
+
+/* The offset in the code segment of the linear address PC. Outside 64-bit
+ * code both have 32 bits, and base and offset add up around the end. */
+static inline target_ulong x86_code_offset(target_ulong pc, target_ulong key)
+{
+    return key ? (uint32_t)(pc - key) : pc;
+}
+
+/* The linear address of the instruction pointer. */
+static inline target_ulong x86_code_address(const CPUX86State *env)
+{
+    const target_ulong key = env->cs_key;
+
+    if (unlikely(key)) {
+#ifdef __GNUC__
+        /* This keeps it a jump. With a conditional move the address of flat
+         * code would wait for the key at every look-up of a block. */
+        __asm__ volatile("");
+#endif
+        return (uint32_t)(key + env->eip);
+    }
+    return env->eip;
+}
+
+/* Whether the segment ends in front of PC, so that no code begins there. */
+static inline bool x86_code_ends(target_ulong pc, target_ulong key)
+{
+    return unlikely(key) && x86_code_offset(pc, key) > x86_code_limit(key);
+}
+
+/* A far transfer in real-address and virtual-8086 mode gives CS a new
+ * selector and base. The limit stays as it is. */
+static inline void x86_load_real_cs(CPUX86State *env, uint16_t selector)
+{
+    env->segs[R_CS].selector = selector;
+    env->segs[R_CS].base = selector << 4;
+    /* From the limit, and not from what the word has in its upper half: then
+     * the compiler would store the lower half alone, and the look-up of the
+     * next block, which reads the whole word, would wait for that store. */
+    env->cs_key = (uint64_t)~env->segs[R_CS].limit << 32 | selector << 4;
+}
+
 /* The flat data segment with which a 32-bit and a 64-bit engine begin, with
  * the null selector and no descriptor for it. */
 #define X86_FLAT_DATA_LIMIT 0xffffffffu
@@ -2867,6 +2936,7 @@ static inline void x86_load_seg_cache_state(CPUX86State *env, int seg_reg,
                 env->hflags = (env->hflags & ~(HF_CS32_MASK | HF_CS64_MASK)) |
                     new_hflags;
             }
+            env->cs_key = x86_cs_key(env);
         }
         if (seg_reg == R_SS) {
             int cpl = (flags >> DESC_DPL_SHIFT) & 3;
@@ -3084,8 +3154,8 @@ typedef X86CPU ArchCPU;
 static inline void cpu_get_tb_cpu_state(CPUX86State *env, target_ulong *pc,
                                         target_ulong *cs_base, uint32_t *flags)
 {
-    *cs_base = env->segs[R_CS].base;
-    *pc = *cs_base + env->eip;
+    *cs_base = env->cs_key;
+    *pc = x86_code_address(env);
     *flags = env->hflags |
         (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
 }

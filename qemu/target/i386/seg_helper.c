@@ -32,7 +32,8 @@
  *  Modified by NeverD contributors, 2026-12-28: a task is saved in the format
  *  of its own TSS and before the next is read, a 16-bit TSS has its selectors
  *  two bytes apart, and an exception behind the switch belongs to the new
- *  task.
+ *  task; near branches, and far ones in real-address mode, beyond the limit of
+ *  CS, and which fault of a CALL comes first.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1267,8 +1268,7 @@ static void do_interrupt_real(CPUX86State *env, int intno, int is_int,
     /* update processor state */
     env->regs[R_ESP] = (env->regs[R_ESP] & ~0xffff) | (esp & 0xffff);
     env->eip = offset;
-    env->segs[R_CS].selector = selector;
-    env->segs[R_CS].base = (selector << 4);
+    x86_load_real_cs(env, selector);
     env->eflags &= ~(IF_MASK | TF_MASK | AC_MASK | RF_MASK);
 }
 
@@ -1992,6 +1992,54 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
     env->eflags &= ~RF_MASK;
 }
 
+/* Whether a near branch, or a far one in real-address or virtual-8086 mode,
+ * which leaves the limit as it is, goes to an offset beyond it. That is
+ * #GP(0), with nothing changed. At an exit address the run ends instead. */
+static inline bool target_leaves_segment(CPUX86State *env, uint32_t base,
+                                         uint32_t eip)
+{
+    return unlikely(eip > env->segs[R_CS].limit) &&
+           !uc_addr_is_exit(env->uc, base + eip);
+}
+
+/* A near branch outside 64-bit code, whose target is in EIP. */
+void helper_check_branch_limit(CPUX86State *env)
+{
+    if (target_leaves_segment(env, env->cs_key, env->eip)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+}
+
+/* A near CALL that pushes SIZE bytes. As in 64-bit code, see
+ * helper_check_call_target, a fault of the stack comes first, and nothing
+ * is written. */
+void helper_check_call_limit(CPUX86State *env, uint32_t size)
+{
+    if (target_leaves_segment(env, env->cs_key, env->eip)) {
+        const int stack_idx = stack_index_current(env);
+        const uint32_t sp_mask = get_sp_mask(env->segs[R_SS].flags);
+        const uint32_t sp = (env->regs[R_ESP] - size) & sp_mask;
+        const uint32_t slot = env->segs[R_SS].base + sp;
+        const uint32_t first = MIN(size, -(slot | (uint32_t)TARGET_PAGE_MASK));
+
+        stack_limit_check(env, true, sp, size, true, GETPC());
+        probe_write(env, slot, first, stack_idx, GETPC());
+        if (first < size) {
+            probe_write(env, (uint32_t)(slot + first), size - first, stack_idx,
+                        GETPC());
+        }
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+}
+
+/* JMP and RET to another segment in real-address and virtual-8086 mode. */
+void helper_check_far_limit(CPUX86State *env, uint32_t selector, uint32_t eip)
+{
+    if (target_leaves_segment(env, (uint16_t)selector << 4, eip)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+}
+
 /* real mode call */
 void helper_lcall_real(CPUX86State *env, int new_cs, target_ulong new_eip1,
                        int shift, int next_eip)
@@ -2013,11 +2061,14 @@ void helper_lcall_real(CPUX86State *env, int new_cs, target_ulong new_eip1,
         PUSHW_RA(ssp, esp, esp_mask, env->segs[R_CS].selector, GETPC());
         PUSHW_RA(ssp, esp, esp_mask, next_eip, GETPC());
     }
+    /* A processor has written the return address when it finds this out. */
+    if (target_leaves_segment(env, new_cs << 4, new_eip)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
 
     SET_ESP(esp, esp_mask);
     env->eip = new_eip;
-    env->segs[R_CS].selector = new_cs;
-    env->segs[R_CS].base = (new_cs << 4);
+    x86_load_real_cs(env, new_cs);
 }
 
 /* protected mode call */
@@ -2386,9 +2437,11 @@ void helper_iret_real(CPUX86State *env, int shift)
         POPW_RA(ssp, sp, sp_mask, new_cs, GETPC());
         POPW_RA(ssp, sp, sp_mask, new_eflags, GETPC());
     }
+    if (target_leaves_segment(env, new_cs << 4, new_eip)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
     env->regs[R_ESP] = (env->regs[R_ESP] & ~sp_mask) | (sp & sp_mask);
-    env->segs[R_CS].selector = new_cs;
-    env->segs[R_CS].base = (new_cs << 4);
+    x86_load_real_cs(env, new_cs);
     env->eip = new_eip;
     if (env->eflags & VM_MASK) {
         eflags_mask = TF_MASK | AC_MASK | ID_MASK | IF_MASK | RF_MASK |

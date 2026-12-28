@@ -12,7 +12,7 @@
  * Modified by NeverD contributors, 2026-12-26: a counted run ends in front of
  * the next block; an exit flag without a reason is not followed.
  * Modified by NeverD contributors, 2026-12-28: the next block is looked up
- * without a stack frame.
+ * without a stack frame; EIP of an x86 block.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -324,7 +324,7 @@ static void ask_baked(CPUX86State *env, target_ulong exit, uintptr_t retaddr)
          * way here: without it the dispatch would run the block that
          * jumped a second time. */
         tcg_debug_assert(tb);
-        env->eip = tb->pc - tb->cs_base;
+        env->eip = x86_code_offset(tb->pc, tb->cs_base);
         tb_phys_invalidate(uc->tcg_ctx, tb, -1);
         cpu_loop_exit_noexc(uc->cpu);
     }

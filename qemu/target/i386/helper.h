@@ -4,7 +4,9 @@
 /* Modified by NeverD contributors, 2026-12-24: the check of a near CALL's target. */
 /* Modified by NeverD contributors, 2026-12-24: the check of a block with a run's end in it. */
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
- * are marked with TCG_CALL_MEMORY; INS as one helper. */
+ * are marked with TCG_CALL_MEMORY; INS as one helper.
+ * Modified by NeverD contributors, 2026-12-28: the checks of a branch against
+ * the limit of CS. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
@@ -113,6 +115,8 @@ DEF_HELPER_2(raise_exception, void, env, int)
 DEF_HELPER_1(check_branch_target, void, env)
 DEF_HELPER_FLAGS_1(check_call_target, TCG_CALL_MEMORY, void, env)
 DEF_HELPER_1(check_branch_limit, void, env)
+DEF_HELPER_FLAGS_2(check_call_limit, TCG_CALL_MEMORY, void, env, i32)
+DEF_HELPER_3(check_far_limit, void, env, i32, i32)
 DEF_HELPER_3(check_data_limit, void, env, tl, i32)
 DEF_HELPER_1(code_segment_write, noreturn, env)
 DEF_HELPER_1(cli, void, env)
