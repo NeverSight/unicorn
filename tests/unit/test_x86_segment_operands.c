@@ -821,6 +821,66 @@ static void test_x86_segment_image_order(void)
     check_image_order(1);
 }
 
+/* VCVTPS2PH to memory converts first: an exception that MXCSR does not mask
+ * comes in front of that of the segment. Otherwise the segment's leaves MXCSR
+ * and the memory as they were. */
+static void check_conversions(int translated)
+{
+    static const struct {
+        const char *name;
+        int bytes, length;
+        const char *code; /* ES:[ebx] */
+    } forms[] = {
+        {"vcvtps2ph [m], xmm1", 8, 7, "\x26\xc4\xe3\x79\x1d\x0b\x04"},
+        {"vcvtps2ph [m], ymm1", 16, 7, "\x26\xc4\xe3\x7d\x1d\x0b\x04"},
+    };
+    uint8_t filler[16], got[16];
+    uint32_t values[8];
+    Machine m;
+    int i, less, masked;
+
+    memset(filler, 0xee, sizeof(filler));
+    open_machine(&m, UC_CPU_X86_RAPTORLAKE, translated);
+    set_register(&m, UC_X86_REG_EBX, 0x40);
+    for (i = 0; i < 8; i++) {
+        values[i] = 0x7149f2ca; /* beyond the halves: overflow, inexact */
+    }
+    OK(uc_reg_write(m.uc, UC_X86_REG_YMM1, values));
+    for (i = 0; i < (int)(sizeof(forms) / sizeof(*forms)); i++) {
+        for (less = 0; less < 3; less++) {
+            for (masked = 0; masked < 2; masked++) {
+                const uint32_t before = masked ? 0x1f80 : 0;
+                const int refused = !masked ? 19 : less ? 13 : -1;
+                uint32_t after = 0;
+                int vector;
+
+                /* one byte less, or read-only */
+                load_segment(&m, UC_X86_REG_ES,
+                             less == 2 ? 0x1000 : 0x40 + forms[i].bytes - less,
+                             less == 2 ? READABLE : WRITABLE);
+                OK(uc_mem_write(m.uc, BASE + 0x40, filler, sizeof(filler)));
+                set_register(&m, UC_X86_REG_MXCSR, before);
+                vector = run(&m, forms[i].code, forms[i].length);
+                OK(uc_reg_read(m.uc, UC_X86_REG_MXCSR, &after));
+                TEST_CHECK(vector == refused);
+                TEST_CHECK(after == (refused == 13 ? before : before | 0x28));
+                TEST_MSG("%s, %d less, masked %d: %d, mxcsr %x", forms[i].name,
+                         less, masked, vector, after);
+                OK(uc_mem_read(m.uc, BASE + 0x40, got, sizeof(got)));
+                TEST_CHECK(!memcmp(got, filler, forms[i].bytes) ==
+                           (refused >= 0));
+            }
+        }
+    }
+    OK(uc_close(m.uc));
+}
+
+static void test_x86_segment_conversions(void)
+{
+    check_conversions(0);
+    check_conversions(1);
+}
+
 TEST_LIST = {
     {"test_x86_segment_masked_moves", test_x86_segment_masked_moves},
     {"test_x86_segment_masked_bytes", test_x86_segment_masked_bytes},
@@ -830,4 +890,5 @@ TEST_LIST = {
     {"test_x86_segment_stack_overrides", test_x86_segment_stack_overrides},
     {"test_x86_segment_other_operands", test_x86_segment_other_operands},
     {"test_x86_segment_image_order", test_x86_segment_image_order},
+    {"test_x86_segment_conversions", test_x86_segment_conversions},
     {NULL, NULL}};

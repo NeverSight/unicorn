@@ -9,7 +9,7 @@
  * it reads the descriptor; no helpers for CMPXCHG8B and CMPXCHG16B but those
  * of parallel contexts; CMPccXADD asks for the right to write first; masked
  * stores go to plain memory directly; segments of masked, gathered and
- * state-image operands.
+ * state-image operands; MXCSR behind an EVEX conversion whose store faults.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -4436,19 +4436,15 @@ void helper_evex_convert_store(CPUX86State *env, target_ulong address,
         }
     }
 
-    exception_flags = evex_fp_arith_softfloat_flags(
-        get_float_exception_flags(&status));
-    if (!sae && exception_flags) {
-        const uint32_t exception_masks = (env->mxcsr >> 7) & 0x3f;
-        const uint32_t unmasked = exception_flags & ~exception_masks;
-
+    exception_flags =
+        sae ? 0
+            : evex_fp_arith_softfloat_flags(get_float_exception_flags(&status));
+    if (exception_flags & ~(env->mxcsr >> 7) & 0x3f) {
         cpu_set_mxcsr(env, env->mxcsr | exception_flags);
-        if (unmasked) {
-            if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
-                raise_exception_ra(env, EXCP06_ILLOP, GETPC());
-            }
-            raise_exception_ra(env, EXCP13_XM, GETPC());
+        if (!(env->cr[4] & CR4_OSXMMEXCPT_MASK)) {
+            raise_exception_ra(env, EXCP06_ILLOP, ra);
         }
+        raise_exception_ra(env, EXCP13_XM, ra);
     }
 
     for (int element = 0; element < elements; ++element) {
@@ -4462,6 +4458,10 @@ void helper_evex_convert_store(CPUX86State *env, target_ulong address,
                 cpu_loop_exit(env_cpu(env));
             }
         }
+    }
+    /* A store that faults changes nothing, MXCSR included. */
+    if (exception_flags) {
+        cpu_set_mxcsr(env, env->mxcsr | exception_flags);
     }
     for (int element = 0; element < elements; ++element) {
         if ((mask >> element) & 1) {

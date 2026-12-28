@@ -11,7 +11,7 @@
  *  instruction of the host that raised an exception; MPX in use.
  *  Modified by NeverD contributors, 2026-12-28: XSETBV without CR4.OSXSAVE is
  *  an invalid opcode at every level; segments of masked, gathered and
- *  state-image operands.
+ *  state-image operands; MXCSR behind a VCVTPS2PH whose store faults.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -4111,7 +4111,7 @@ void helper_simd_exc_begin(CPUX86State *env, uint32_t reg, uint32_t rm)
 /* After the instruction computes, and before it stores to memory. The
  * processor makes the x87-to-MMX transition of an MMX operand even when
  * it raises #XM, so the x87 tags stay as they are. */
-void helper_simd_exc_end(CPUX86State *env)
+static void simd_exc_end(CPUX86State *env, uintptr_t ra)
 {
     const int flags = get_float_exception_flags(&env->sse_status);
     const uint32_t raised = sse_mxcsr_flags(env, flags);
@@ -4125,7 +4125,62 @@ void helper_simd_exc_end(CPUX86State *env)
     memcpy(env->regs, env->simd_undo.regs, sizeof(env->simd_undo.regs));
     env->cc_src = env->simd_undo.cc_src;
     set_float_exception_flags(0, &env->sse_status);
-    x86_raise_simd_exceptions(env, raised, GETPC());
+    x86_raise_simd_exceptions(env, raised, ra);
+}
+
+void helper_simd_exc_end(CPUX86State *env)
+{
+    simd_exc_end(env, GETPC());
+}
+
+/*
+ * VCVTPS2PH to memory. An exception that MXCSR unmasks comes in front of a
+ * fault of the store, as on the P-cores of an Intel Core i9-13900H; its
+ * E-cores report the fault. A store that faults leaves MXCSR as it was, as
+ * the manual says of every fault and as those E-cores do; the P-cores keep
+ * the flags of the conversion. DESC holds the source register, bit 4 for one
+ * of 256 bits, and the immediate from bit 8.
+ */
+void helper_vcvtps2ph_store(CPUX86State *env, target_ulong address,
+                            uint32_t desc)
+{
+    const ZMMReg *source = &env->xmm_regs[desc & 0xf];
+    const int halves = desc & 0x10 ? 2 : 1;
+    const int before = get_float_exception_flags(&env->sse_status);
+    const uintptr_t ra = GETPC();
+    ZMMReg half, result;
+    uint8_t *host;
+    int raised;
+    int i;
+
+    for (i = 0; i < halves; i++) {
+        half.ZMM_Q(0) = source->ZMM_Q(2 * i);
+        half.ZMM_Q(1) = source->ZMM_Q(2 * i + 1);
+        helper_cvtps2ph(env, &half, &half, desc >> 8);
+        result.ZMM_Q(i) = half.ZMM_Q(0);
+    }
+    if (env->hflags & HF_SIMD_EXC_MASK) {
+        simd_exc_end(env, ra);
+    }
+    host = x86_plain_store_host(env, address, 8 * halves);
+    if (likely(host)) {
+        for (i = 0; i < halves; i++) {
+            stq_le_p(host + 8 * i, result.ZMM_Q(i));
+        }
+        return;
+    }
+    raised = get_float_exception_flags(&env->sse_status);
+    set_float_exception_flags(before, &env->sse_status);
+    for (i = 0; i < halves; i++) {
+        if (!x86_evex_store_preflight(env, address + 8 * i, 8, result.ZMM_Q(i),
+                                      ra)) {
+            cpu_loop_exit_restore(env_cpu(env), ra);
+        }
+    }
+    set_float_exception_flags(raised, &env->sse_status);
+    for (i = 0; i < halves; i++) {
+        cpu_stq_data_ra(env, address + 8 * i, result.ZMM_Q(i), ra);
+    }
 }
 
 void helper_update_mxcsr(CPUX86State *env)

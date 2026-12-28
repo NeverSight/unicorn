@@ -46,7 +46,7 @@
  * protected mode; the width of descriptor table bases, FS and GS bases and far
  * pointers; SYSENTER and SYSEXIT in the compatibility mode of AMD models;
  * VCVTPS2PH by the host; segments of masked, gathered and state-image
- * operands.
+ * operands; MXCSR behind a VCVTPS2PH whose store faults.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -843,19 +843,6 @@ static void gen_x87_pending_check(DisasContext *s)
     gen_helper_x87_pending(tcg_ctx, tcg_ctx->cpu_env);
     gen_set_label(tcg_ctx, clear);
     tcg_temp_free_i32(tcg_ctx, status);
-}
-
-/* Before an SSE or AVX instruction stores its result to memory: while
- * MXCSR unmasks an exception, one the instruction raised stops it first.
- * When the store would also fault, the P-cores of the processor these
- * results come from raise #XM, as here, and its E-cores #PF. */
-static void gen_simd_exc_check(DisasContext *s)
-{
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-
-    if (s->flags & HF_SIMD_EXC_MASK) {
-        gen_helper_simd_exc_end(tcg_ctx, tcg_ctx->cpu_env);
-    }
 }
 
 /* Raises #GP(0) when the instruction is about to store through an address
@@ -4515,6 +4502,67 @@ static inline void gen_sto_env_A0_aligned(DisasContext *s, int offset)
     gen_st_parts_env_A0(s, offset, 2, MO_LEQ | MO_ALIGN_16);
 }
 
+/*
+ * VCVTPS2PH with its destination at A0. SOURCE is the register, with bit 4 set
+ * for 256 bits. The host converts and the result is stored as any vector is,
+ * unless an exception is news to MXCSR: MXCSR may take it only once the store
+ * has been made, and the helper does it all.
+ */
+static void gen_vcvtps2ph_store(DisasContext *s, int source, int imm)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const bool wide = source & 0x10;
+    const int from = offsetof(CPUX86State, xmm_regs[source & 0xf]);
+    const int to = offsetof(CPUX86State, xmm_t0);
+    TCGLabel *done = NULL;
+    TCGv_i32 desc;
+
+    gen_seg_check_A0(s, wide ? 16 : 8, true);
+    s->a0_seg = -1;
+    gen_check_code_write(s);
+    if (gen_sse_host_halves(s, to, from, imm)) {
+        TCGv address = tcg_temp_local_new(tcg_ctx);
+        TCGv_i64 news = tcg_temp_new_i64(tcg_ctx);
+        TCGLabel *helper;
+
+        tcg_gen_mov_tl(tcg_ctx, address, s->A0);
+        tcg_gen_ld_i64(tcg_ctx, news, tcg_ctx->cpu_env,
+                       to + offsetof(ZMMReg, ZMM_Q(1)));
+        if (wide) {
+            const int high = to + YMM_HI_LANE_OFF;
+
+            gen_sse_host_halves(s, high, from + YMM_HI_LANE_OFF, imm);
+            tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
+                           high + offsetof(ZMMReg, ZMM_Q(1)));
+            tcg_gen_or_i64(tcg_ctx, news, news, s->tmp1_i64);
+            gen_sse_join_halves(s, to, to, high);
+        }
+        helper = gen_new_label(tcg_ctx);
+        done = gen_new_label(tcg_ctx);
+        tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, news, 0, helper);
+        tcg_temp_free_i64(tcg_ctx, news);
+        tcg_gen_mov_tl(tcg_ctx, s->A0, address);
+        if (wide) {
+            gen_sto_env_A0(s, to);
+        } else {
+            tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
+                           to + offsetof(ZMMReg, ZMM_Q(0)));
+            tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, s->mem_index,
+                                MO_LEQ);
+        }
+        tcg_gen_br(tcg_ctx, done);
+        gen_set_label(tcg_ctx, helper);
+        tcg_gen_mov_tl(tcg_ctx, s->A0, address);
+        tcg_temp_free(tcg_ctx, address);
+    }
+    desc = tcg_const_i32(tcg_ctx, source | imm << 8);
+    gen_helper_vcvtps2ph_store(tcg_ctx, tcg_ctx->cpu_env, s->A0, desc);
+    tcg_temp_free_i32(tcg_ctx, desc);
+    if (done) {
+        gen_set_label(tcg_ctx, done);
+    }
+}
+
 static inline void gen_op_movq(DisasContext *s, int d_offset, int s_offset)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -6019,18 +6067,16 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 gen_lea_modrm(env, s, modrm);
             }
             val = x86_ldub_code(env, s);
+            if (mod != 3) {
+                gen_vcvtps2ph_store(s, reg | 0x10, val);
+                return true;
+            }
             gen_cvtps2ph(s, t0, op1_offset, val);
             gen_cvtps2ph(s, t0 + YMM_HI_LANE_OFF, op1_offset + YMM_HI_LANE_OFF,
                          val);
-            if (mod == 3) {
-                gen_sse_join_halves(s, offsetof(CPUX86State, xmm_regs[rm]), t0,
-                                    t0 + YMM_HI_LANE_OFF);
-                gen_clear_ymmh(s, rm);
-            } else {
-                gen_simd_exc_check(s);
-                gen_sse_join_halves(s, t0, t0, t0 + YMM_HI_LANE_OFF);
-                gen_sto_env_A0(s, t0);
-            }
+            gen_sse_join_halves(s, offsetof(CPUX86State, xmm_regs[rm]), t0,
+                                t0 + YMM_HI_LANE_OFF);
+            gen_clear_ymmh(s, rm);
             return true;
         }
         case 0x06: /* vperm2f128 (FP domain) */
@@ -9434,20 +9480,13 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
                             s->vex_v != 0) {
                             goto illegal_op;
                         }
-                        op2_offset = mod == 3
-                                         ? offsetof(CPUX86State, xmm_regs[rm])
-                                         : offsetof(CPUX86State, xmm_t0);
-                        gen_cvtps2ph(s, op2_offset,
-                                     offsetof(CPUX86State, xmm_regs[reg]), val);
                         if (mod == 3) {
+                            gen_cvtps2ph(s, offsetof(CPUX86State, xmm_regs[rm]),
+                                         offsetof(CPUX86State, xmm_regs[reg]),
+                                         val);
                             gen_clear_ymmh(s, rm);
                         } else {
-                            tcg_gen_ld_i64(
-                                tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
-                                op2_offset + offsetof(ZMMReg, ZMM_Q(0)));
-                            gen_simd_exc_check(s);
-                            gen_check_code_write(s);
-                            tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, SEG_A0_ST(s, MO_LEQ), s->mem_index, MO_LEQ);
+                            gen_vcvtps2ph_store(s, reg, val);
                         }
                     }
                     break;

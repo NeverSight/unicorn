@@ -8,7 +8,7 @@
  * Modified by NeverD contributors, 2026-12-28: the checks of a branch against
  * the limit of CS; helper_umip; no helpers for CMPXCHG8B and CMPXCHG16B but
  * those of parallel contexts; PAUSE needs no helper; a check of the base that
- * LGDT and LIDT load; segments of masked operands. */
+ * LGDT and LIDT load; segments of masked operands; the store of VCVTPS2PH. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
@@ -276,6 +276,7 @@ DEF_HELPER_FLAGS_2(pext, TCG_CALL_NO_RWG_SE, tl, tl, tl)
 /* MMX/SSE */
 
 DEF_HELPER_2(ldmxcsr, void, env, i32)
+DEF_HELPER_FLAGS_3(vcvtps2ph_store, TCG_CALL_MEMORY, void, env, tl, i32)
 DEF_HELPER_3(simd_exc_begin, void, env, i32, i32)
 DEF_HELPER_1(simd_exc_end, void, env)
 DEF_HELPER_1(update_mxcsr, void, env)

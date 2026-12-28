@@ -16,7 +16,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
-/* Modified by NeverD contributors, 2026-12-28: VCVTPS2PH. */
+/* Modified by NeverD contributors, 2026-12-28: VCVTPS2PH; MXCSR behind a
+   VCVTPS2PH whose store faults. */
 
 /*
  * An x86-64 host with AVX has the instructions of the guest. Translated code
@@ -103,6 +104,14 @@ static void sse_model_fmass(CPUX86State *env, ZMMReg *d, ZMMReg *s, uint32_t op)
 static void sse_model_fmasd(CPUX86State *env, ZMMReg *d, ZMMReg *s, uint32_t op)
 {
     sse_model_fma(env, d, s, op, helper_fma_sd);
+}
+
+/* Of VCVTPS2PH to memory, see gen_sse_host_halves: says that there are news,
+ * and leaves MXCSR alone. */
+static void sse_model_halves(CPUX86State *env, ZMMReg *d, ZMMReg *s,
+                             uint32_t imm)
+{
+    d->ZMM_Q(1) = 1;
 }
 
 /* Whether the host may do floating-point arithmetic for this block: MXCSR
@@ -378,6 +387,22 @@ static bool gen_sse_host(DisasContext *s, unsigned op, int b1, int dst,
     return true;
 }
 
+/* VCVTPS2PH of the 128 bits at SRC for a store that may fault: behind its
+ * result, the lower half of the 128 bits at DST, are zeros, or else it has
+ * raised an exception that MXCSR does not hold and is still to be done. */
+static bool gen_sse_host_halves(DisasContext *s, int dst, int src, int imm)
+{
+    if (!have_f16c || !sse_host_floats(s)) {
+        return false;
+    }
+    tcg_gen_x86_sse(s->uc->tcg_ctx,
+                    0x1d | X86_SSE_66 | X86_SSE_0F3A | X86_SSE_TO_RM |
+                        X86_SSE_IMM |
+                        (unsigned)(imm & 0xff) << X86_SSE_IMM_SHIFT,
+                    dst, 0, src, sse_model_halves);
+    return true;
+}
+
 /*
  * The same on YMM registers, each half on its own: IMM_HIGH is the immediate
  * byte for the upper one, and STEP how far its second source is from the
@@ -601,6 +626,11 @@ static bool gen_sse_host_pinsr(DisasContext *s, MemOp size, int index, int dst,
 
 static bool gen_sse_host(DisasContext *s, unsigned op, int b1, int dst,
                          int src1, int src2, int imm)
+{
+    return false;
+}
+
+static bool gen_sse_host_halves(DisasContext *s, int dst, int src, int imm)
 {
     return false;
 }
