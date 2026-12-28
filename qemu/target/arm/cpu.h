@@ -27,7 +27,7 @@
    wildcards are made when they are looked up; arm_is_el2_enabled; SCTLR.A in
    the flags of a block; the MMU index of an AArch32 EL3 with PAN; the illegal
    execution state; the double lock and the claim tags; half precision of
-   AArch32. */
+   AArch32; MSR of a program changes CPSR.E. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -1182,7 +1182,7 @@ void pmu_init(ARMCPU *cpu);
 #define CACHED_CPSR_BITS (CPSR_T | CPSR_AIF | CPSR_GE | CPSR_IT | CPSR_Q \
     | CPSR_NZCV)
 /* Bits writable in user mode.  */
-#define CPSR_USER (CPSR_NZCV | CPSR_Q | CPSR_GE)
+#define CPSR_USER (CPSR_NZCV | CPSR_Q | CPSR_GE | CPSR_E)
 /* Execution state bits.  MRS read as zero, MSR writes ignored.  */
 #define CPSR_EXEC (CPSR_T | CPSR_IT | CPSR_J | CPSR_IL)
 

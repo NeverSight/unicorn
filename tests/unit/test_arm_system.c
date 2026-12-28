@@ -1283,6 +1283,25 @@ static void test_arm_model_registers(void)
     check_registers(registers, COUNT(registers));
 }
 
+/* A program in User mode changes the order of the bytes. */
+static void test_arm_user_endianness(void)
+{
+    uc_engine *uc = open_model(UC_CPU_ARM_CORTEX_A15, UC_MODE_ARM);
+    uint32_t r1, cpsr;
+    Taken taken;
+
+    write_word(uc, Data, 0x44332211);
+    write_reg(uc, UC_ARM_REG_CPSR, Usr);
+    write_reg(uc, UC_ARM_REG_R0, 0x200);
+    write_reg(uc, UC_ARM_REG_R2, Data);
+    taken = ARM(uc, 0xe122f000, 0xe5921000); /* msr cpsr_x, r0; ldr r1, [r2] */
+    r1 = read_reg(uc, UC_ARM_REG_R1);
+    cpsr = read_reg(uc, UC_ARM_REG_CPSR);
+    TEST_CHECK(!taken.calls && r1 == 0x11223344 && cpsr == (Usr | 0x200));
+    TEST_MSG("%08x, CPSR %x", r1, cpsr);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -1308,4 +1327,5 @@ TEST_LIST = {
     {"test_arm_debug_registers", test_arm_debug_registers},
     {"test_arm_double_lock", test_arm_double_lock},
     {"test_arm_model_registers", test_arm_model_registers},
+    {"test_arm_user_endianness", test_arm_user_endianness},
     {NULL, NULL}};
