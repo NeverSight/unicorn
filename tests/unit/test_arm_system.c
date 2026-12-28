@@ -1563,6 +1563,40 @@ static void test_arm_hyp_fault_syndrome(void)
     OK(uc_close(uc));
 }
 
+/* After a section has got other memory, TLBIMVA of any address in it is enough
+ * for code at all of its addresses. */
+static void test_arm_invalidate_section_of_code(void)
+{
+    enum { Section = 0x400000, Other = 0x500000, Routine = 0x5000 };
+
+    for (int page = 0; page < 2; page++) {
+        uc_engine *uc = open_svc(UC_CPU_ARM_CORTEX_A15);
+        const uint32_t entry = Tables + (Alias >> 18);
+        /* mov r1, #n; bx lr */
+        static const uint32_t first[] = {0xe3a01001, 0xe12fff1e};
+        static const uint32_t second[] = {0xe3a01002, 0xe12fff1e};
+        uint32_t r1;
+        Taken taken;
+
+        OK(uc_mem_map(uc, Section, 0x200000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Section + Routine, first, sizeof(first)));
+        OK(uc_mem_write(uc, Other + Routine, second, sizeof(second)));
+        translate_on(uc, false, Section | 0x402, guest_read_cp(uc, SCTLR) | 1);
+        write_reg(uc, UC_ARM_REG_R0, Alias + Routine);
+        write_reg(uc, UC_ARM_REG_R2, Alias + page * Routine);
+        write_reg(uc, UC_ARM_REG_R3, Other | 0x402);
+        write_reg(uc, UC_ARM_REG_R4, entry);
+        /* blx r0; str r3, [r4]; dsb ish; tlbimva r2; dsb ish; isb; blx r0 */
+        taken = ARM(uc, 0xe12fff30, 0xe5843000, 0xf57ff04b, 0xee082f37,
+                    0xf57ff04b, 0xf57ff06f, 0xe12fff30);
+        r1 = read_reg(uc, UC_ARM_REG_R1);
+        TEST_CHECK_(!taken.calls && r1 == 2, "page %d", page);
+        TEST_MSG("%u exceptions, the first %u at %x, routine %u", taken.calls,
+                 taken.number, taken.pc, r1);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -1595,4 +1629,5 @@ TEST_LIST = {
     {"test_arm_spsr_hyp", test_arm_spsr_hyp},
     {"test_arm_wfi_traps", test_arm_wfi_traps},
     {"test_arm_hyp_fault_syndrome", test_arm_hyp_fault_syndrome},
+    {"test_arm_invalidate_section_of_code", test_arm_invalidate_section_of_code},
     {NULL, NULL}};

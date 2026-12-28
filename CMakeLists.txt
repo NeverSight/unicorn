@@ -1305,6 +1305,7 @@ if(UNICORN_HAS_X86)
         test_x86_vector_load_faults
         test_x86_vector_store_faults
         test_x86_exit_reuse
+        test_x86_large_page
         test_x86_run_timer
         test_x86_real_mode_limits
         test_x86_rotate_flags

@@ -1954,6 +1954,42 @@ static void test_arm64_pending_step(void)
     }
 }
 
+/* After a block of 2 MB has got other memory, TLBI by any address in it is
+ * enough for code at all of its addresses. */
+static void test_arm64_invalidate_block_of_code(void)
+{
+    enum { Block = 0x400000, Other = 0x600000, Routine = 0x5000 };
+
+    for (int page = 0; page < 2; page++) {
+        uc_engine *uc = open_walk(UC_CPU_ARM64_A57, &granules[0]);
+        const uint64_t entry = table_at(2) + 16;
+        /* mov w1, #n; ret */
+        static const uint32_t first[] = {0x52800021, 0xd65f03c0};
+        static const uint32_t second[] = {0x52800041, 0xd65f03c0};
+        uint64_t w1;
+        Taken taken;
+
+        OK(uc_mem_map(uc, Block, 0x400000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Block + Routine, first, sizeof(first)));
+        OK(uc_mem_write(uc, Other + Routine, second, sizeof(second)));
+        write_quad(uc, table_at(2), Descriptor);
+        write_quad(uc, entry, Block | Descriptor);
+        write_reg(uc, UC_ARM64_REG_PSTATE, EL1h);
+        write_reg(uc, UC_ARM64_REG_X0, Block + Routine);
+        write_reg(uc, UC_ARM64_REG_X2, (Block + page * Routine) >> 12);
+        write_reg(uc, UC_ARM64_REG_X3, Other | Descriptor);
+        write_reg(uc, UC_ARM64_REG_X4, entry);
+        /* blr x0; str x3, [x4]; dsb ish; tlbi vae1, x2; dsb ish; isb;
+         * blr x0 */
+        taken = RUN(uc, 0xd63f0000, 0xf9000083, 0xd5033b9f, 0xd5088722,
+                    0xd5033b9f, 0xd5033fdf, 0xd63f0000);
+        w1 = read_reg(uc, UC_ARM64_REG_X1);
+        TEST_CHECK_(!taken.calls && w1 == 2, "page %d", page);
+        TEST_MSG("%u exceptions, routine %d", taken.calls, (int)w1);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -1997,4 +2033,5 @@ TEST_LIST = {
     {"test_arm64_upper_parts", test_arm64_upper_parts},
     {"test_arm64_predicate_permutations", test_arm64_predicate_permutations},
     {"test_arm64_pending_step", test_arm64_pending_step},
+    {"test_arm64_invalidate_block_of_code", test_arm64_invalidate_block_of_code},
     {NULL, NULL}};
