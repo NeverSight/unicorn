@@ -8,7 +8,8 @@
  * Modified by NeverD contributors, 2026-12-26: writes of CPACR_EL1 and of the
  * debug registers.
  * Modified by NeverD contributors, 2026-12-27: AArch64 batch reads; what the
- * TLB has of other tables goes when the registers of a translation change. */
+ * TLB has of other tables goes when the registers of a translation change.
+ * Modified by NeverD contributors, 2026-12-28: live register batches. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -187,14 +188,12 @@ static bool arm64_context_refuses(unsigned int regid, bool write)
     }
 }
 
-static inline QEMU_ALWAYS_INLINE uc_err arm64_read_value(
-    CPUARMState *env, int mode, unsigned int regid, void *value, size_t *size)
+static inline QEMU_ALWAYS_INLINE uc_err arm64_read_value(CPUARMState *env,
+                                                         unsigned int regid,
+                                                         void *value,
+                                                         size_t *size)
 {
     uc_err ret = UC_ERR_ARG;
-
-    if ((mode & UC_MODE_CONTEXT_REGS) && arm64_context_refuses(regid, false)) {
-        return UC_ERR_ARG;
-    }
 
     if (regid >= UC_ARM64_REG_V0 && regid <= UC_ARM64_REG_V31) {
         regid += UC_ARM64_REG_Q0 - UC_ARM64_REG_V0;
@@ -337,20 +336,22 @@ DEFAULT_VISIBILITY
 uc_err reg_read(void *env, int mode, unsigned int regid, void *value,
                 size_t *size)
 {
-    return arm64_read_value(env, mode, regid, value, size);
+    if ((mode & UC_MODE_CONTEXT_REGS) && arm64_context_refuses(regid, false)) {
+        return UC_ERR_ARG;
+    }
+    return arm64_read_value(env, regid, value, size);
 }
 
-/* Keep scalar ordering and first-error semantics. The unsized batch has no
- * per-register capacity to check or publish. */
+/* Only live engines reach this batch. Saved contexts, including batches,
+ * go through reg_read above. Keep scalar order and stop at the first error. */
 uc_err arm64_read_batch(struct uc_struct *uc, const int *regs,
                         void *const *vals, int count)
 {
     CPUARMState *env = uc->cpu->env_ptr;
-    int mode = uc->mode;
 
     for (int i = 0; i < count; ++i) {
         size_t size = SIZE_MAX;
-        uc_err err = arm64_read_value(env, mode, regs[i], vals[i], &size);
+        uc_err err = arm64_read_value(env, regs[i], vals[i], &size);
         if (err) {
             return err;
         }
