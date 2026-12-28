@@ -1,5 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-19: match the public hook ABI. */
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
+/* Modified by NeverD contributors, 2026-12-28: live and saved batch reads. */
 #include "acutest.h"
 #include "unicorn/unicorn.h"
 #include "unicorn_test.h"
@@ -1138,16 +1139,42 @@ static void test_arm64_context_cp_reg(void)
     uc_engine *uc;
     uc_context *ctx;
     uc_arm64_cp_reg sctlr = {1, 0, 3, 0, 0, 0x1234};
+    uc_arm64_cp_reg nzcv = {4, 2, 3, 3, 0, 0};
+    uint32_t flags = 0x60000000;
+    uint64_t input = 0xfedcba9876543210ULL, first = 0, last = 0;
+    int regs[] = {UC_ARM64_REG_X0, UC_ARM64_REG_CP_REG, UC_ARM64_REG_X0};
+    void *values[] = {&first, &nzcv, &last};
+    size_t sizes[] = {sizeof(first), 0, sizeof(last)};
 
     OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X0, &input));
+    OK(uc_reg_write(uc, UC_ARM64_REG_NZCV, &flags));
     OK(uc_context_alloc(uc, &ctx));
     OK(uc_context_save(uc, ctx));
 
-    // There is no cp_regs table in a context to look the register up in, so
-    // this is handled like an unknown register.
-    uc_context_reg_read(ctx, UC_ARM64_REG_CP_REG, &sctlr);
+    // A live batch can look up a coprocessor register.
+    OK(uc_reg_read_batch(uc, regs, values, 3));
+    TEST_CHECK(first == input && nzcv.val == flags && last == input);
+
+    // A saved context has no cp_regs table. Reject before checking capacity
+    // or writing the current or any later result.
+    uc_assert_err(UC_ERR_ARG,
+                  uc_context_reg_read(ctx, UC_ARM64_REG_CP_REG, &sctlr));
+    uc_assert_err(UC_ERR_ARG, uc_context_reg_read2(ctx, UC_ARM64_REG_CP_REG,
+                                                   &sctlr, &sizes[1]));
     TEST_CHECK(sctlr.val == 0x1234);
-    uc_context_reg_write(ctx, UC_ARM64_REG_CP_REG, &sctlr);
+    TEST_CHECK(sizes[1] == 0);
+    uc_assert_err(UC_ERR_ARG,
+                  uc_context_reg_write(ctx, UC_ARM64_REG_CP_REG, &sctlr));
+
+    first = last = nzcv.val = 0;
+    uc_assert_err(UC_ERR_ARG, uc_context_reg_read_batch(ctx, regs, values, 3));
+    TEST_CHECK(first == input && nzcv.val == 0 && last == 0);
+    first = 0;
+    uc_assert_err(UC_ERR_ARG,
+                  uc_context_reg_read_batch2(ctx, regs, values, sizes, 3));
+    TEST_CHECK(first == input && nzcv.val == 0 && last == 0);
+    TEST_CHECK(sizes[1] == 0);
 
     OK(uc_context_free(ctx));
     OK(uc_close(uc));
