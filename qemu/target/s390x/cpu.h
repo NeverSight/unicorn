@@ -24,7 +24,8 @@
 /* Modified by NeverD contributors, 2026-12-25: the TOD clock.
    Modified by NeverD contributors, 2026-12-27: access_register_mode; the
    alignment of the vector registers for MSVC; the state begins at a cache
-   line. */
+   line; the reserved bits of a status word; the address of what EXECUTE
+   executes. */
 
 #ifndef S390X_CPU_H
 #define S390X_CPU_H
@@ -83,6 +84,7 @@ struct CPUS390XState {
     uint64_t cc_vr;
 
     uint64_t ex_value;
+    uint64_t ex_target; /* the address of that instruction */
 
     uint64_t __excp_addr;
     uint64_t psa;
@@ -289,6 +291,8 @@ struct S390CPU {
 #define PSW_MASK_RI             0x0000008000000000ULL
 #define PSW_MASK_64             0x0000000100000000ULL
 #define PSW_MASK_32             0x0000000080000000ULL
+/* what is always zero in a valid status word */
+#define PSW_MASK_RESERVED       0xb80800fe7fffffffULL
 #define PSW_MASK_SHORT_ADDR     0x000000007fffffffULL
 #define PSW_MASK_SHORT_CTRL     0xffffffff80000000ULL
 
@@ -325,6 +329,7 @@ struct S390CPU {
 #define FLAG_MASK_VECTOR        (PSW_MASK_UNUSED_3 >> FLAG_MASK_PSW_SHIFT)
 
 /* Control register 0 bits */
+#define CR0_SSM_SUPPRESSION     0x0000000040000000ULL
 #define CR0_LOWPROT             0x0000000010000000ULL
 #define CR0_SECONDARY           0x0000000004000000ULL
 #define CR0_EDAT                0x0000000000800000ULL

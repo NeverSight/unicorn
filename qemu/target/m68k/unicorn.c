@@ -7,7 +7,9 @@
 /* Modified by NeverD contributors, 2026-12-25: the stack pointer in use under
    its own name. */
 /* Modified by NeverD contributors, 2026-12-27: what the TLB has of other
-   tables goes when the registers of a translation change. */
+   tables goes when the registers of a translation change; VBR; CACR has the
+   bits of the model; the FPU is in use when one of its registers is
+   written. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -76,6 +78,10 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         case UC_M68K_REG_CR_DFC:
             CHECK_REG_TYPE(uint32_t);
             *(uint32_t *)value = env->dfc;
+            break;
+        case UC_M68K_REG_CR_VBR:
+            CHECK_REG_TYPE(uint32_t);
+            *(uint32_t *)value = env->vbr;
             break;
         case UC_M68K_REG_CR_CACR:
             CHECK_REG_TYPE(uint32_t);
@@ -170,6 +176,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         memcpy(&env->fregs[regid - UC_M68K_REG_FP0].l.lower, value, 8);
         memcpy(&env->fregs[regid - UC_M68K_REG_FP0].l.upper,
                (const char *)value + 8, 2);
+        env->tb_flags &= ~TB_FLAGS_FPU_NULL;
     } else {
         switch (regid) {
         default:
@@ -186,29 +193,21 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         case UC_M68K_REG_CR_SFC:
             CHECK_REG_TYPE(uint32_t);
             env->sfc = (*(uint32_t *)value) & 7;
+            cpu_m68k_update_tb_flags(env);
             break;
         case UC_M68K_REG_CR_DFC:
             CHECK_REG_TYPE(uint32_t);
             env->dfc = (*(uint32_t *)value) & 7;
+            cpu_m68k_update_tb_flags(env);
             break;
-        case UC_M68K_REG_CR_CACR: {
+        case UC_M68K_REG_CR_VBR:
             CHECK_REG_TYPE(uint32_t);
-            uint32_t val = *(uint32_t *)value;
-            if (m68k_feature(env, M68K_FEATURE_M68020)) {
-                env->cacr = val & 0x0000000f;
-            } else if (m68k_feature(env, M68K_FEATURE_M68030)) {
-                env->cacr = val & 0x00003f1f;
-            } else if (m68k_feature(env, M68K_FEATURE_M68040)) {
-                env->cacr = val & 0x80008000;
-            } else if (m68k_feature(env, M68K_FEATURE_M68060)) {
-                env->cacr = val & 0xf8e0e000;
-            } else if (m68k_feature(env, M68K_FEATURE_CF_ISA_A)) {
-                /* as MOVEC on ColdFire, where it was ignored */
-                env->cacr = val;
-            }
-            m68k_switch_sp(env);
+            env->vbr = *(uint32_t *)value;
             break;
-        }
+        case UC_M68K_REG_CR_CACR:
+            CHECK_REG_TYPE(uint32_t);
+            cpu_m68k_set_cacr(env, *(uint32_t *)value);
+            break;
         case UC_M68K_REG_CR_TC:
             CHECK_REG_TYPE(uint16_t);
             UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.tcr,
@@ -264,15 +263,18 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             /* as FMOVE to FPCR: the rounding mode and precision too */
             CHECK_REG_TYPE(uint32_t);
             cpu_m68k_set_fpcr(env, *(uint32_t *)value);
+            env->tb_flags &= ~TB_FLAGS_FPU_NULL;
             break;
         case UC_M68K_REG_FPSR:
             /* as FMOVE to FPSR: the accrued exceptions too */
             CHECK_REG_TYPE(uint32_t);
             cpu_m68k_set_fpsr(env, *(uint32_t *)value);
+            env->tb_flags &= ~TB_FLAGS_FPU_NULL;
             break;
         case UC_M68K_REG_FPIAR:
             CHECK_REG_TYPE(uint32_t);
             env->fpiar = *(uint32_t *)value;
+            env->tb_flags &= ~TB_FLAGS_FPU_NULL;
             break;
         }
     }

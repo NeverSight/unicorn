@@ -12,10 +12,15 @@
  *  Modified by NeverD contributors, 2026-12-26: what overlapping operands
  *  hold after a move does not depend on hooks; COMPARE AND SWAP AND STORE
  *  stores a byte at any address.
+ *  Modified by NeverD contributors, 2026-12-27: the operands and the address
+ *  of what EXECUTE executes; lengths of 32 bits; characters of three bytes;
+ *  translations of nothing; LOAD REAL ADDRESS; storage keys; the access keys
+ *  of the problem state; TEST PROTECTION.
  *  Modified by NeverD contributors, 2026-12-27: the type of a physical
  *  address; the memory of an operand may go away while another one is
  *  accessed; AND, OR, EXCLUSIVE OR, MOVE NUMERICS and MOVE ZONES take 8
- *  bytes at a time, MOVE STRING all that there are.
+ *  bytes at a time, MOVE STRING all that there are; the condition-code
+ *  option of MOVE PAGE.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -61,7 +66,7 @@ static inline bool psw_key_valid(CPUS390XState *env, uint8_t psw_key)
 
     if (env->psw.mask & PSW_MASK_PSTATE) {
         /* PSW key has range 0..15, it is valid if the bit is 1 in the PKM */
-        return pkm & (0x80 >> psw_key);
+        return pkm & (0x8000 >> psw_key);
     }
     return true;
 }
@@ -814,18 +819,9 @@ static inline uint64_t wrap_length32(CPUS390XState *env, uint64_t length)
     return length;
 }
 
-static inline uint64_t wrap_length31(CPUS390XState *env, uint64_t length)
-{
-    if (!(env->psw.mask & PSW_MASK_64)) {
-        /* 24-Bit and 31-Bit mode */
-        length &= 0x7fffffff;
-    }
-    return length;
-}
-
 static inline uint64_t get_length(CPUS390XState *env, int reg)
 {
-    return wrap_length31(env, env->regs[reg]);
+    return wrap_length32(env, env->regs[reg]);
 }
 
 static inline void set_length(CPUS390XState *env, int reg, uint64_t length)
@@ -923,6 +919,9 @@ uint64_t HELPER(clst)(CPUS390XState *env, uint64_t c, uint64_t s1, uint64_t s2)
     uintptr_t ra = GETPC();
     uint32_t len;
 
+    if (c & 0xffffff00u) {
+        tcg_s390_program_interrupt(env, PGM_SPECIFICATION, ra);
+    }
     c = c & 0xff;
     s1 = wrap_address(env, s1);
     s2 = wrap_address(env, s2);
@@ -956,11 +955,29 @@ uint64_t HELPER(clst)(CPUS390XState *env, uint64_t c, uint64_t s1, uint64_t s2)
 }
 
 /* move page */
-uint32_t HELPER(mvpg)(CPUS390XState *env, uint64_t r0, uint64_t r1, uint64_t r2)
+/* The registers of the operands, for the page-translation exception that one of
+ * them is about to raise. */
+static void mvpg_operands(CPUS390XState *env, uint32_t r1, uint32_t r2)
 {
+    CPUState *cs = env_cpu(env);
+
+#ifdef UNICORN_ARCH_POSTFIX
+    glue(stb_phys, UNICORN_ARCH_POSTFIX)
+#else
+    stb_phys
+#endif
+        (cs->uc, cs->as, env->psa + offsetof(LowCore, op_access_id),
+         r1 << 4 | r2);
+}
+
+uint32_t HELPER(mvpg)(CPUS390XState *env, uint64_t r0, uint32_t r1, uint32_t r2)
+{
+    const uint64_t src = get_address(env, r2) & TARGET_PAGE_MASK;
+    const uint64_t dest = get_address(env, r1) & TARGET_PAGE_MASK;
     const int mmu_idx = cpu_mmu_index(env, false);
     const bool f = extract64(r0, 11, 1);
     const bool s = extract64(r0, 10, 1);
+    const bool cc_option = extract64(r0, 8, 1);
     uintptr_t ra = GETPC();
     S390Access srca, desta;
 
@@ -968,18 +985,24 @@ uint32_t HELPER(mvpg)(CPUS390XState *env, uint64_t r0, uint64_t r1, uint64_t r2)
         tcg_s390_program_interrupt(env, PGM_SPECIFICATION, GETPC());
     }
 
-    r1 = wrap_address(env, r1 & TARGET_PAGE_MASK);
-    r2 = wrap_address(env, r2 & TARGET_PAGE_MASK);
-
     /*
-     * TODO:
-     * - Access key handling
-     * - CC-option with surpression of page-translation exceptions
-     * - Store r1/r2 register identifiers at real location 162
+     * TODO: Access key handling
      */
-    srca = access_prepare(env, r2, TARGET_PAGE_SIZE, MMU_DATA_LOAD, mmu_idx,
-                          ra);
-    desta = access_prepare(env, r1, TARGET_PAGE_SIZE, MMU_DATA_STORE, mmu_idx,
+    if (s390_page_is_invalid(env, src, MMU_DATA_LOAD, mmu_idx)) {
+        if (cc_option) {
+            return 2;
+        }
+        mvpg_operands(env, r1, r2);
+    }
+    srca =
+        access_prepare(env, src, TARGET_PAGE_SIZE, MMU_DATA_LOAD, mmu_idx, ra);
+    if (s390_page_is_invalid(env, dest, MMU_DATA_STORE, mmu_idx)) {
+        if (cc_option) {
+            return 1;
+        }
+        mvpg_operands(env, r1, r2);
+    }
+    desta = access_prepare(env, dest, TARGET_PAGE_SIZE, MMU_DATA_STORE, mmu_idx,
                            ra);
     access_memmove(env, &desta, &srca, ra);
     return 0; /* data moved */
@@ -1751,7 +1774,7 @@ void HELPER(tre)(CPUS390XState *env, uint32_t r1, uint32_t r2)
     const uint8_t end = env->regs[0] & 0xff;
     const uint64_t trans = get_address(env, r2);
     uint64_t array = get_address(env, r1);
-    uint64_t len = wrap_length32(env, env->regs[r1 + 1]);
+    uint64_t len = get_length(env, r1 + 1);
     uint32_t cc = 0;
     int i;
 
@@ -1841,7 +1864,7 @@ uint32_t HELPER(trXX)(CPUS390XState *env, uint32_t r1, uint32_t r2,
     uint64_t dst = get_address(env, r1);
     uint64_t len = get_length(env, r1 + 1);
     uint64_t src = get_address(env, r2);
-    uint32_t cc = 3;
+    uint32_t cc = 0;
     int i;
 
     /* The lower address bits of TBL are ignored.  For TROO, TROT, it's
@@ -1857,10 +1880,17 @@ uint32_t HELPER(trXX)(CPUS390XState *env, uint32_t r1, uint32_t r2,
 
     /* Lest we fail to service interrupts in a timely manner, */
     /* limit the amount of work we're willing to do.   */
-    for (i = 0; i < 0x2000; i++) {
-        uint16_t sval = cpu_ldusize_data_ra(env, src, ssize, ra);
-        uint64_t tble = tbl + (sval * dsize);
-        uint16_t dval = cpu_ldusize_data_ra(env, tble, dsize, ra);
+    for (i = 0; len != 0; i++) {
+        uint16_t sval, dval;
+        uint64_t tble;
+
+        if (i == 0x2000) {
+            cc = 3;
+            break;
+        }
+        sval = cpu_ldusize_data_ra(env, src, ssize, ra);
+        tble = tbl + (sval * dsize);
+        dval = cpu_ldusize_data_ra(env, tble, dsize, ra);
         if (dval == tst) {
             cc = 1;
             break;
@@ -1870,11 +1900,6 @@ uint32_t HELPER(trXX)(CPUS390XState *env, uint32_t r1, uint32_t r2,
         len -= ssize;
         src += ssize;
         dst += dsize;
-
-        if (len == 0) {
-            cc = 0;
-            break;
-        }
     }
 
     set_address(env, r1, dst);
@@ -2249,59 +2274,59 @@ uint32_t HELPER(testblock)(CPUS390XState *env, uint64_t real_addr)
 
 uint32_t HELPER(tprot)(CPUS390XState *env, uint64_t a1, uint64_t a2)
 {
-    S390CPU *cpu = env_archcpu(env);
-    CPUState *cs = env_cpu(env);
-
     /*
      * TODO: we currently don't handle all access protection types
      * (including access-list and key-controlled) as well as AR mode.
      */
-    if (!s390_cpu_virt_mem_check_write(cpu, a1, 0, 1)) {
+    int exc = mmu_probe_logical(env, a1, MMU_DATA_STORE);
+
+    if (!exc) {
         /* Fetching permitted; storing permitted */
         return 0;
     }
-
-    if (env->int_pgm_code == PGM_PROTECTION) {
-        /* retry if reading is possible */
-        cs->exception_index = -1;
-        if (!s390_cpu_virt_mem_check_read(cpu, a1, 0, 1)) {
+    if (exc == PGM_PROTECTION) {
+        exc = mmu_probe_logical(env, a1, MMU_DATA_LOAD);
+        if (!exc) {
             /* Fetching permitted; storing not permitted */
             return 1;
         }
     }
 
-    switch (env->int_pgm_code) {
+    switch (exc) {
     case PGM_PROTECTION:
         /* Fetching not permitted; storing not permitted */
-        cs->exception_index = -1;
         return 2;
     case PGM_ADDRESSING:
     case PGM_TRANS_SPEC:
         /* exceptions forwarded to the guest */
-        s390_cpu_virt_mem_handle_exc(cpu, GETPC());
-        return 0;
+        tcg_s390_program_interrupt(env, exc, GETPC());
+    default:
+        /* Translation not available */
+        return 3;
     }
-
-    /* Translation not available */
-    cs->exception_index = -1;
-    return 3;
 }
 
 /* insert storage key extended */
+/* The number of the page whose storage key an instruction is about that has
+ * a real address. */
+static uint64_t storage_key_page(CPUS390XState *env, uint64_t address,
+                                 uintptr_t ra)
+{
+    address = mmu_real2abs(env, wrap_address(env, address));
+    if (!mmu_absolute_addr_valid(env, address)) {
+        tcg_s390_program_interrupt(env, PGM_ADDRESSING, ra);
+    }
+    return address / TARGET_PAGE_SIZE;
+}
+
 uint64_t HELPER(iske)(CPUS390XState *env, uint64_t r2)
 {
     S390SKeysState *ss = (S390SKeysState *)(&((S390CPU *)env->uc->cpu)->ss);
     S390SKeysClass *skeyclass = S390_SKEYS_GET_CLASS(ss);
-    uint64_t addr = wrap_address(env, r2);
+    const uint64_t page = storage_key_page(env, r2, GETPC());
     uint8_t key;
 
-#if 0
-    if (addr > ram_size) {
-        return 0;
-    }
-#endif
-
-    if (skeyclass->get_skeys(ss, addr / TARGET_PAGE_SIZE, 1, &key)) {
+    if (skeyclass->get_skeys(ss, page, 1, &key)) {
         return 0;
     }
     return key;
@@ -2312,17 +2337,10 @@ void HELPER(sske)(CPUS390XState *env, uint64_t r1, uint64_t r2)
 {
     S390SKeysState *ss = (S390SKeysState *)(&((S390CPU *)env->uc->cpu)->ss);
     S390SKeysClass *skeyclass = S390_SKEYS_GET_CLASS(ss);
-    uint64_t addr = wrap_address(env, r2);
-    uint8_t key;
+    const uint64_t page = storage_key_page(env, r2, GETPC());
+    uint8_t key = r1 & 0xfe; /* of seven bits */
 
-#if 0
-    if (addr > ram_size) {
-        return;
-    }
-#endif
-
-    key = (uint8_t) r1;
-    skeyclass->set_skeys(ss, addr / TARGET_PAGE_SIZE, 1, &key);
+    skeyclass->set_skeys(ss, page, 1, &key);
    /*
     * As we can only flush by virtual address and not all the entries
     * that point to a physical address we have to flush the whole TLB.
@@ -2335,22 +2353,17 @@ uint32_t HELPER(rrbe)(CPUS390XState *env, uint64_t r2)
 {
     S390SKeysState *ss = (S390SKeysState *)(&((S390CPU *)env->uc->cpu)->ss);
     S390SKeysClass *skeyclass = S390_SKEYS_GET_CLASS(ss);
+    const uint64_t page = storage_key_page(env, r2, GETPC());
     uint8_t re, key;
 
-#if 0
-    if (r2 > ram_size) {
-        return 0;
-    }
-#endif
-
-    if (skeyclass->get_skeys(ss, r2 / TARGET_PAGE_SIZE, 1, &key)) {
+    if (skeyclass->get_skeys(ss, page, 1, &key)) {
         return 0;
     }
 
     re = key & (SK_R | SK_C);
     key &= ~SK_R;
 
-    if (skeyclass->set_skeys(ss, r2 / TARGET_PAGE_SIZE, 1, &key)) {
+    if (skeyclass->set_skeys(ss, page, 1, &key)) {
         return 0;
     }
    /*
@@ -2371,7 +2384,22 @@ uint32_t HELPER(rrbe)(CPUS390XState *env, uint64_t r2)
     return re >> 1;
 }
 
-uint32_t HELPER(mvcs)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
+/* In the problem state an instruction may use the access key in bits 56 to 59
+ * of a register or an address only if the mask in control register 3 has it. */
+static void check_key(CPUS390XState *env, uint64_t key, uintptr_t ra)
+{
+    if (!psw_key_valid(env, (key >> 4) & 0xf)) {
+        tcg_s390_program_interrupt(env, PGM_PRIVILEGED, ra);
+    }
+}
+
+void HELPER(uc_s390x_check_key)(CPUS390XState *env, uint64_t key)
+{
+    check_key(env, key, GETPC());
+}
+
+uint32_t HELPER(mvcs)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2,
+                      uint64_t key)
 {
     const uint8_t psw_as = (env->psw.mask & PSW_MASK_ASC) >> PSW_SHIFT_ASC;
     S390Access srca, desta;
@@ -2385,6 +2413,7 @@ uint32_t HELPER(mvcs)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
         psw_as == AS_HOME || psw_as == AS_ACCREG) {
         s390_program_interrupt(env, PGM_SPECIAL_OP, ra);
     }
+    check_key(env, key, ra);
 
     l = wrap_length32(env, l);
     if (l > 256) {
@@ -2395,14 +2424,15 @@ uint32_t HELPER(mvcs)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
         return cc;
     }
 
-    /* TODO: Access key handling */
+    /* TODO: key-controlled protection */
     srca = access_prepare(env, a2, l, MMU_DATA_LOAD, MMU_PRIMARY_IDX, ra);
     desta = access_prepare(env, a1, l, MMU_DATA_STORE, MMU_SECONDARY_IDX, ra);
     access_memmove(env, &desta, &srca, ra);
     return cc;
 }
 
-uint32_t HELPER(mvcp)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
+uint32_t HELPER(mvcp)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2,
+                      uint64_t key)
 {
     const uint8_t psw_as = (env->psw.mask & PSW_MASK_ASC) >> PSW_SHIFT_ASC;
     S390Access srca, desta;
@@ -2416,6 +2446,7 @@ uint32_t HELPER(mvcp)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
         psw_as == AS_HOME || psw_as == AS_ACCREG) {
         s390_program_interrupt(env, PGM_SPECIAL_OP, ra);
     }
+    check_key(env, key, ra);
 
     l = wrap_length32(env, l);
     if (l > 256) {
@@ -2426,7 +2457,7 @@ uint32_t HELPER(mvcp)(CPUS390XState *env, uint64_t l, uint64_t a1, uint64_t a2)
         return cc;
     }
 
-    /* TODO: Access key handling */
+    /* TODO: key-controlled protection */
     srca = access_prepare(env, a2, l, MMU_DATA_LOAD, MMU_SECONDARY_IDX, ra);
     desta = access_prepare(env, a1, l, MMU_DATA_STORE, MMU_PRIMARY_IDX, ra);
     access_memmove(env, &desta, &srca, ra);
@@ -2537,28 +2568,47 @@ void HELPER(purge)(CPUS390XState *env)
 }
 
 /* load real address */
-uint64_t HELPER(lra)(CPUS390XState *env, uint64_t addr)
+uint64_t HELPER(lra)(CPUS390XState *env, uint64_t r1, uint64_t addr,
+                     uint32_t wide)
 {
-    uint64_t asc = env->psw.mask & PSW_MASK_ASC;
-    uint64_t ret, tec;
-    int flags, exc, cc;
+    const uint64_t asc = env->psw.mask & PSW_MASK_ASC;
+    const uint64_t unchanged = r1 & 0xffffffff00000000ull;
+    target_ulong real;
+    hwaddr entry;
+    bool outside;
+    int exc;
 
-    /* XXX incomplete - has more corner cases */
-    if (!(env->psw.mask & PSW_MASK_64) && (addr >> 32)) {
-        tcg_s390_program_interrupt(env, PGM_SPECIAL_OP, GETPC());
+    if (asc == PSW_ASC_ACCREG) {
+        s390_access_registers(env, GETPC());
     }
 
-    exc = mmu_translate(env, addr, 0, asc, &ret, &flags, &tec);
-    if (exc) {
-        cc = 3;
-        ret = exc | 0x80000000;
-    } else {
-        cc = 0;
-        ret |= addr & ~TARGET_PAGE_MASK;
+    exc = mmu_load_real_address(env, addr, asc, &real, &entry, &outside);
+    switch (exc) {
+    case 0:
+        if (!wide && real > INT32_MAX) {
+            tcg_s390_program_interrupt(env, PGM_SPECIAL_OP, GETPC());
+        }
+        env->cc_op = 0;
+        return wide ? real : unchanged | real;
+    case PGM_ADDRESSING:
+    case PGM_TRANS_SPEC:
+        tcg_s390_program_interrupt(env, exc, GETPC());
+    case PGM_SEGMENT_TRANS:
+    case PGM_PAGE_TRANS:
+        /* The address of the entry, one of 64 bits only if the entry is in
+         * its table; the exception's code if the entry is too far up. */
+        if (wide && !outside) {
+            env->cc_op = exc == PGM_SEGMENT_TRANS ? 1 : 2;
+            return entry;
+        }
+        if (entry <= INT32_MAX) {
+            env->cc_op = outside ? 3 : exc == PGM_SEGMENT_TRANS ? 1 : 2;
+            return unchanged | entry;
+        }
+        break;
     }
-
-    env->cc_op = cc;
-    return ret;
+    env->cc_op = 3;
+    return unchanged | 0x80000000 | exc;
 }
 
 /* load pair from quadword */
@@ -2640,8 +2690,16 @@ void HELPER(stpq_parallel)(CPUS390XState *env, uint64_t addr,
 */
 void HELPER(ex)(CPUS390XState *env, uint32_t ilen, uint64_t r1, uint64_t addr)
 {
-    uint64_t insn = cpu_lduw_code(env, addr);
-    uint8_t opc = insn >> 8;
+    uint64_t insn;
+    uint8_t opc;
+
+    /* EXECUTE RELATIVE LONG cannot have an odd address. */
+    if (addr & 1) {
+        tcg_s390_program_interrupt(env, PGM_SPECIFICATION, GETPC());
+    }
+
+    insn = cpu_lduw_code(env, addr);
+    opc = insn >> 8;
 
     /* Or in the contents of R1[56:63].  */
     insn |= r1 & 0xff;
@@ -2683,8 +2741,8 @@ void HELPER(ex)(CPUS390XState *env, uint32_t ilen, uint64_t r1, uint64_t addr)
             uint32_t d1 = extract64(insn, 32, 12);
             uint32_t b2 = extract64(insn, 28, 4);
             uint32_t d2 = extract64(insn, 16, 12);
-            uint64_t a1 = wrap_address(env, env->regs[b1] + d1);
-            uint64_t a2 = wrap_address(env, env->regs[b2] + d2);
+            uint64_t a1 = wrap_address(env, (b1 ? env->regs[b1] : 0) + d1);
+            uint64_t a2 = wrap_address(env, (b2 ? env->regs[b2] : 0) + d2);
 
             env->cc_op = helper(env, l, a1, a2, 0);
             env->psw.addr += ilen;
@@ -2702,6 +2760,7 @@ void HELPER(ex)(CPUS390XState *env, uint32_t ilen, uint64_t r1, uint64_t addr)
        that ex_value is non-zero, which flags that we are in a state
        that requires such execution.  */
     env->ex_value = insn | ilen;
+    env->ex_target = addr;
 }
 
 uint32_t HELPER(mvcos)(CPUS390XState *env, uint64_t dest, uint64_t src,
@@ -2849,7 +2908,7 @@ static int decode_utf8(CPUS390XState *env, uint64_t addr, uint64_t ilen,
         if (enh_check
             && ((s1 & 0xc0) != 0x80
                 || (s2 & 0xc0) != 0x80
-                || c < 0x1000
+                || c < 0x800
                 || (c >= 0xd800 && c <= 0xdfff))) {
             return 2;
         }

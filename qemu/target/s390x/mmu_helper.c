@@ -14,6 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  */
+/* Modified by NeverD contributors, 2026-12-27: translations for LOAD REAL
+ * ADDRESS and TEST PROTECTION, which access nothing. */
 
 #include "qemu/osdep.h"
 //#include "exec/address-spaces.h"
@@ -40,6 +42,22 @@ static void trigger_access_exception(CPUS390XState *env, uint32_t type,
 #endif
     }
     trigger_pgm_exception(env, type);
+}
+
+/* The tables of an address space that has its own: not of the one that the
+ * access registers choose. */
+static uint64_t asce_of_space(const CPUS390XState *env, uint64_t asc)
+{
+    switch (asc) {
+    case PSW_ASC_PRIMARY:
+        return env->cregs[1];
+    case PSW_ASC_SECONDARY:
+        return env->cregs[7];
+    case PSW_ASC_HOME:
+        return env->cregs[13];
+    default:
+        g_assert_not_reached();
+    }
 }
 
 /* check whether the address would be proteted by Low-Address Protection */
@@ -87,6 +105,14 @@ target_ulong mmu_real2abs(CPUS390XState *env, target_ulong raddr)
     return raddr;
 }
 
+/* Whether there is memory, or a device, at the page of an absolute address. */
+bool mmu_absolute_addr_valid(CPUS390XState *env, target_ulong addr)
+{
+    return address_space_access_valid(env_cpu(env)->as, addr & TARGET_PAGE_MASK,
+                                      TARGET_PAGE_SIZE, false,
+                                      MEMTXATTRS_UNSPECIFIED);
+}
+
 static inline bool read_table_entry(CPUS390XState *env, hwaddr gaddr,
                                     uint64_t *entry)
 {
@@ -108,9 +134,12 @@ static inline bool read_table_entry(CPUS390XState *env, hwaddr gaddr,
     return true;
 }
 
+/* A translation that ends with a segment or page translation exception does so
+ * at the entry with the address in *LAST, which may be behind its table: then
+ * *OUTSIDE is set. */
 static int mmu_translate_asce(CPUS390XState *env, target_ulong vaddr,
                               uint64_t asc, uint64_t asce, target_ulong *raddr,
-                              int *flags, int rw)
+                              int *flags, int rw, hwaddr *last, bool *outside)
 {
     const bool edat1 = (env->cregs[0] & CR0_EDAT) &&
                        s390_has_feat(env->uc, S390_FEAT_EDAT);
@@ -122,6 +151,7 @@ static int mmu_translate_asce(CPUS390XState *env, target_ulong vaddr,
     hwaddr gaddr = asce & ASCE_ORIGIN;
     uint64_t entry;
 
+    *outside = false;
     if (asce & ASCE_REAL_SPACE) {
         /* direct mapping */
         *raddr = vaddr;
@@ -158,10 +188,12 @@ static int mmu_translate_asce(CPUS390XState *env, target_ulong vaddr,
             VADDR_REGION3_TX(vaddr)) {
             return PGM_ASCE_TYPE;
         }
+        gaddr += VADDR_SEGMENT_TX(vaddr) * 8;
         if (VADDR_SEGMENT_TL(vaddr) > asce_tl) {
+            *last = gaddr;
+            *outside = true;
             return PGM_SEGMENT_TRANS;
         }
-        gaddr += VADDR_SEGMENT_TX(vaddr) * 8;
         break;
     }
 
@@ -228,17 +260,20 @@ static int mmu_translate_asce(CPUS390XState *env, target_ulong vaddr,
                      (vaddr & ~REGION3_ENTRY_RFAA);
             return 0;
         }
+        gaddr = (entry & REGION_ENTRY_ORIGIN) + VADDR_SEGMENT_TX(vaddr) * 8;
         if (VADDR_SEGMENT_TL(vaddr) < (entry & REGION_ENTRY_TF) >> 6 ||
             VADDR_SEGMENT_TL(vaddr) > (entry & REGION_ENTRY_TL)) {
+            *last = gaddr;
+            *outside = true;
             return PGM_SEGMENT_TRANS;
         }
-        gaddr = (entry & REGION_ENTRY_ORIGIN) + VADDR_SEGMENT_TX(vaddr) * 8;
         /* fall through */
     case ASCE_TYPE_SEGMENT:
         if (!read_table_entry(env, gaddr, &entry)) {
             return PGM_ADDRESSING;
         }
         if (entry & SEGMENT_ENTRY_I) {
+            *last = gaddr;
             return PGM_SEGMENT_TRANS;
         }
         if ((entry & SEGMENT_ENTRY_TT) != SEGMENT_ENTRY_TT_SEGMENT) {
@@ -266,6 +301,7 @@ static int mmu_translate_asce(CPUS390XState *env, target_ulong vaddr,
         return PGM_ADDRESSING;
     }
     if (entry & PAGE_ENTRY_I) {
+        *last = gaddr;
         return PGM_PAGE_TRANS;
     }
     if (entry & PAGE_ENTRY_0) {
@@ -348,20 +384,13 @@ static void mmu_handle_skey(uc_engine *uc, target_ulong addr, int rw, int *flags
     }
 }
 
-/**
- * Translate a virtual (logical) address into a physical (absolute) address.
- * @param vaddr  the virtual address
- * @param rw     0 = read, 1 = write, 2 = code fetch
- * @param asc    address space control (one of the PSW_ASC_* modes)
- * @param raddr  the translated address is stored to this pointer
- * @param flags  the PAGE_READ/WRITE/EXEC flags are stored to this pointer
- * @param exc    true = inject a program check if a fault occurred
- * @return       0 = success, != 0, the exception to raise
- */
-int mmu_translate(CPUS390XState *env, target_ulong vaddr, int rw, uint64_t asc,
-                  target_ulong *raddr, int *flags, uint64_t *tec)
+/* As mmu_translate(), but what the access does to the storage key is left. */
+static int mmu_translate_without_key(CPUS390XState *env, target_ulong vaddr,
+                                     int rw, uint64_t asc, target_ulong *raddr,
+                                     int *flags, uint64_t *tec)
 {
-    uint64_t asce;
+    hwaddr last;
+    bool outside;
     int r;
 
     *tec = (vaddr & TARGET_PAGE_MASK) | (asc >> 46) |
@@ -392,24 +421,9 @@ int mmu_translate(CPUS390XState *env, target_ulong vaddr, int rw, uint64_t asc,
         goto nodat;
     }
 
-    switch (asc) {
-    case PSW_ASC_PRIMARY:
-        asce = env->cregs[1];
-        break;
-    case PSW_ASC_HOME:
-        asce = env->cregs[13];
-        break;
-    case PSW_ASC_SECONDARY:
-        asce = env->cregs[7];
-        break;
-    case PSW_ASC_ACCREG:
-    default:
-        // hw_error("guest switched to unknown asc mode\n");
-        break;
-    }
-
     /* perform the DAT translation */
-    r = mmu_translate_asce(env, vaddr, asc, asce, raddr, flags, rw);
+    r = mmu_translate_asce(env, vaddr, asc, asce_of_space(env, asc), raddr,
+                           flags, rw, &last, &outside);
     if (unlikely(r)) {
         return r;
     }
@@ -431,9 +445,70 @@ int mmu_translate(CPUS390XState *env, target_ulong vaddr, int rw, uint64_t asc,
 nodat:
     /* Convert real address -> absolute address */
     *raddr = mmu_real2abs(env, *raddr);
-
-    mmu_handle_skey(env->uc, *raddr, rw, flags);
     return 0;
+}
+
+/**
+ * Translate a virtual (logical) address into a physical (absolute) address.
+ * @param vaddr  the virtual address
+ * @param rw     0 = read, 1 = write, 2 = code fetch
+ * @param asc    address space control (one of the PSW_ASC_* modes)
+ * @param raddr  the translated address is stored to this pointer
+ * @param flags  the PAGE_READ/WRITE/EXEC flags are stored to this pointer
+ * @param exc    true = inject a program check if a fault occurred
+ * @return       0 = success, != 0, the exception to raise
+ */
+int mmu_translate(CPUS390XState *env, target_ulong vaddr, int rw, uint64_t asc,
+                  target_ulong *raddr, int *flags, uint64_t *tec)
+{
+    int r = mmu_translate_without_key(env, vaddr, rw, asc, raddr, flags, tec);
+
+    if (!r) {
+        mmu_handle_skey(env->uc, *raddr, rw, flags);
+    }
+    return r;
+}
+
+/**
+ * The exception that an access to a logical address would raise, or 0. The
+ * access is not made, and nothing records it.
+ */
+int mmu_probe_logical(CPUS390XState *env, target_ulong vaddr, int rw)
+{
+    target_ulong absolute;
+    uint64_t tec;
+    int flags;
+    int r = mmu_translate_without_key(
+        env, vaddr, rw, env->psw.mask & PSW_MASK_ASC, &absolute, &flags, &tec);
+
+    if (!r && !mmu_absolute_addr_valid(env, absolute)) {
+        r = PGM_ADDRESSING;
+    }
+    return r;
+}
+
+/**
+ * What LOAD REAL ADDRESS asks for: the real address of a virtual one, DAT or
+ * not. Nothing is accessed there, so neither protection nor the storage key
+ * matter.
+ * @param real    the real address
+ * @param last    where the entry is that a segment or page translation
+ *                exception is about
+ * @param outside whether that entry is not in its table
+ * @return        0 = success, != 0, the exception
+ */
+int mmu_load_real_address(CPUS390XState *env, target_ulong vaddr, uint64_t asc,
+                          target_ulong *real, hwaddr *last, bool *outside)
+{
+    int flags = 0;
+    int r = mmu_translate_asce(env, vaddr & TARGET_PAGE_MASK, asc,
+                               asce_of_space(env, asc), real, &flags,
+                               MMU_DATA_LOAD, last, outside);
+
+    if (!r) {
+        *real |= vaddr & ~TARGET_PAGE_MASK;
+    }
+    return r;
 }
 
 /**

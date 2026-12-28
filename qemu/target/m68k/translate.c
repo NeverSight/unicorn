@@ -40,7 +40,11 @@
    one register; address errors; the integer instructions that the 68060
    leaves to software.
    Modified by NeverD contributors, 2026-12-27: a block goes on up to the end
-   of its page. */
+   of its page; MOVE to SR from the stack that it changes; MOVE MACSR,CCR; the
+   FPU that PCR has off; the trace modes; ColdFire's INTOUCH, CPUSHL and
+   WDDATA; FMOVE of the FPU control registers with every operand it has; FMOVE
+   to integers and to memory, and the operands of FMOVEM; FSAVE and FRESTORE
+   of every model. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -149,6 +153,11 @@ typedef struct DisasContext {
     CCOp block_cc_op;
     int block_cc_op_synced;
     bool leaves_page;
+    /* The instruction ends in a trace exception, if it is not one of the
+     * branches that gen_jmp_tb decides for. */
+    bool traced;
+    /* It is the first to use the FPU, see disas_fpu_not_idle. */
+    bool uses_fpu;
 
     // Unicorn
     struct uc_struct *uc;
@@ -860,8 +869,7 @@ static inline int ext_opsize(int ext, int pos)
     case 5: return OS_DOUBLE;
     case 6: return OS_BYTE;
     default:
-        // g_assert_not_reached();
-        return 0;
+        return OS_PACKED; /* with the k-factor in a data register */
     }
 }
 
@@ -1206,11 +1214,11 @@ static void gen_store_fp(DisasContext *s, int opsize, TCGv addr, TCGv_ptr fp,
     tmp = tcg_temp_new(tcg_ctx);
     switch (opsize) {
     case OS_BYTE:
-        gen_helper_reds32(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
+        gen_helper_reds8(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
         tcg_gen_qemu_st8(tcg_ctx, tmp, addr, index);
         break;
     case OS_WORD:
-        gen_helper_reds32(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
+        gen_helper_reds16(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
         tcg_gen_qemu_st16(tcg_ctx, tmp, addr, index);
         break;
     case OS_LONG:
@@ -1282,6 +1290,16 @@ static int gen_ea_mode_fp(CPUM68KState *env, DisasContext *s, int mode,
             switch (opsize) {
             case OS_BYTE:
             case OS_WORD:
+                /* The rest of the register stays. */
+                tmp = tcg_temp_new(tcg_ctx);
+                if (opsize == OS_BYTE) {
+                    gen_helper_reds8(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
+                } else {
+                    gen_helper_reds16(tcg_ctx, tmp, tcg_ctx->cpu_env, fp);
+                }
+                gen_partset_reg(tcg_ctx, opsize, reg, tmp);
+                tcg_temp_free(tcg_ctx, tmp);
+                break;
             case OS_LONG:
                 gen_helper_reds32(tcg_ctx, reg, tcg_ctx->cpu_env, fp);
                 break;
@@ -1323,7 +1341,12 @@ static int gen_ea_mode_fp(CPUM68KState *env, DisasContext *s, int mode,
     case 3: /* Indirect postincrement.  */
         addr = tcg_ctx->cpu_aregs[reg0];
         gen_ldst_fp(s, opsize, addr, fp, what, index);
-        tcg_gen_addi_i32(tcg_ctx, addr, addr, opsize_bytes(opsize));
+        /* a byte on the stack of a 680x0 has a word */
+        tcg_gen_addi_i32(tcg_ctx, addr, addr,
+                         reg0 == 7 && opsize == OS_BYTE &&
+                                 m68k_feature(s->env, M68K_FEATURE_M68000)
+                             ? 2
+                             : opsize_bytes(opsize));
         return 0;
     case 4: /* Indirect predecrememnt.  */
         addr = gen_lea_mode(env, s, mode, reg0, opsize);
@@ -1667,10 +1690,12 @@ static inline bool use_goto_tb(DisasContext *s, uint32_t dest)
 }
 
 /* Generate a jump to an immediate address.  */
-static void gen_jmp_tb(DisasContext *s, int n, uint32_t dest)
+static void do_jmp_tb(DisasContext *s, int n, uint32_t dest, bool traced)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    if (unlikely(s->base.singlestep_enabled)) {
+    if (unlikely(traced)) {
+        gen_exception(s, dest, EXCP_TRACE);
+    } else if (unlikely(s->base.singlestep_enabled)) {
         gen_exception(s, dest, EXCP_DEBUG);
     } else if (use_goto_tb(s, dest)) {
         tcg_gen_goto_tb(tcg_ctx, n);
@@ -1681,6 +1706,19 @@ static void gen_jmp_tb(DisasContext *s, int n, uint32_t dest)
         tcg_gen_lookup_and_goto_ptr(tcg_ctx);
     }
     s->base.is_jmp = DISAS_NORETURN;
+}
+
+/* The way of a branch that is taken: a change of the flow */
+static void gen_jmp_tb(DisasContext *s, int n, uint32_t dest)
+{
+    do_jmp_tb(s, n, dest,
+              s->traced || (s->base.tb->flags & TB_FLAGS_TRACE_FLOW));
+}
+
+/* And the other one, to the next instruction */
+static void gen_next_tb(DisasContext *s, int n)
+{
+    do_jmp_tb(s, n, s->pc, s->traced);
 }
 
 DISAS_INSN(scc)
@@ -1745,7 +1783,7 @@ DISAS_INSN(dbcc)
     tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, tmp, -1, l1);
     gen_jmp_tb(s, 1, base + offset);
     gen_set_label(tcg_ctx, l1);
-    gen_jmp_tb(s, 0, s->pc);
+    gen_next_tb(s, 0);
 }
 
 DISAS_INSN(undef_mac)
@@ -2471,9 +2509,13 @@ static void gen_set_sr_im(DisasContext *s, uint16_t val, int ccr_only)
 static void gen_set_sr(DisasContext *s, TCGv val, int ccr_only)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
     if (ccr_only) {
         gen_helper_set_ccr(tcg_ctx, tcg_ctx->cpu_env, val);
     } else {
+        /* A7 may become another stack pointer: the one that the operand is
+         * read with has its increment or decrement before. */
+        do_writebacks(s);
         gen_helper_set_sr(tcg_ctx, tcg_ctx->cpu_env, val);
     }
     set_cc_op(s, CC_OP_FLAGS);
@@ -3522,7 +3564,7 @@ DISAS_INSN(branch)
         gen_jmpcc(s, ((insn >> 8) & 0xf) ^ 1, l1);
         gen_jmp_tb(s, 1, base + offset);
         gen_set_label(tcg_ctx, l1);
-        gen_jmp_tb(s, 0, s->pc);
+        gen_next_tb(s, 0);
     } else {
         /* Unconditional branch.  */
         update_cc_op(s);
@@ -5208,6 +5250,11 @@ DISAS_INSN(stop)
     ext = read_im16(env, s);
 
     gen_set_sr_im(s, ext, 0);
+    if (s->traced) {
+        /* It does not stop. */
+        gen_exception(s, s->pc, EXCP_TRACE);
+        return;
+    }
     tcg_gen_movi_i32(tcg_ctx, tcg_ctx->cpu_halted, 1);
     gen_exception(s, s->pc, EXCP_HLT);
 }
@@ -5340,9 +5387,18 @@ DISAS_INSN(ptest)
     tcg_temp_free(tcg_ctx, is_read);
 }
 
+/* The operand is fetched, and there is no debug module that would show it. */
 DISAS_INSN(wddata)
 {
-    gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const int mode = extract32(insn, 3, 3);
+    TCGv src;
+
+    if (mode < 2 || (mode == 7 && REG(insn, 0) > 1)) {
+        gen_invalid_operand(s);
+        return;
+    }
+    SRC_EA(env, src, insn_opsize(insn), 0, NULL);
 }
 
 DISAS_INSN(wdebug)
@@ -5392,130 +5448,107 @@ static void gen_store_fcr(DisasContext *s, TCGv val, int reg)
     }
 }
 
-static void gen_qemu_store_fcr(DisasContext *s, TCGv addr, int reg)
-{
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    int index = IS_USER(s);
-    TCGv tmp;
-
-    tmp = tcg_temp_new(tcg_ctx);
-    gen_load_fcr(s, tmp, reg);
-    tcg_gen_qemu_st32(tcg_ctx, tmp, addr, index);
-    tcg_temp_free(tcg_ctx, tmp);
-}
-
-static void gen_qemu_load_fcr(DisasContext *s, TCGv addr, int reg)
-{
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    int index = IS_USER(s);
-    TCGv tmp;
-
-    tmp = tcg_temp_new(tcg_ctx);
-    tcg_gen_qemu_ld32u(tcg_ctx, tmp, addr, index);
-    gen_store_fcr(s, tmp, reg);
-    tcg_temp_free(tcg_ctx, tmp);
-}
-
-
+/*
+ * FMOVE and FMOVEM of the control registers. From the lowest address on they
+ * are in the order FPCR, FPSR, FPIAR, as they are in the immediate data of an
+ * instruction. With an empty list a 680x0 moves FPIAR. A ColdFire has no list
+ * but one register, and fewer addressing modes.
+ */
 static void gen_op_fmove_fcr(CPUM68KState *env, DisasContext *s,
                              uint32_t insn, uint32_t ext)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    int mask = (ext >> 10) & 7;
-    int is_write = (ext >> 13) & 1;
-    int mode = extract32(insn, 3, 3);
-    int i;
-    TCGv addr, tmp;
+    static const int order[] = {M68K_FPCR, M68K_FPSR, M68K_FPIAR};
+    const bool coldfire = !m68k_feature(s->env, M68K_FEATURE_M68000);
+    const bool store = extract32(ext, 13, 1);
+    const int mode = extract32(insn, 3, 3), reg0 = REG(insn, 0);
+    int list = extract32(ext, 10, 3);
+    TCGv addr, values[ARRAY_SIZE(order)];
+    int bytes;
+    bool valid;
 
-    switch (mode) {
-    case 0: /* Dn */
-        if (mask != M68K_FPIAR && mask != M68K_FPSR && mask != M68K_FPCR) {
-            gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
-            return;
-        }
-        if (is_write) {
-            gen_load_fcr(s, DREG(insn, 0), mask);
-        } else {
-            gen_store_fcr(s, DREG(insn, 0), mask);
-        }
-        return;
-    case 1: /* An, only with FPIAR */
-        if (mask != M68K_FPIAR) {
-            gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
-            return;
-        }
-        if (is_write) {
-            gen_load_fcr(s, AREG(insn, 0), mask);
-        } else {
-            gen_store_fcr(s, AREG(insn, 0), mask);
-        }
-        return;
-    default:
-        break;
+    if (!list && !coldfire) {
+        list = M68K_FPIAR;
     }
-
-    /* to memory, no (An)+ and nothing PC-relative; from memory, no -(An) */
-    if (is_write ? mode == 3 || (mode == 7 && (REG(insn, 0) == 2 ||
-                                               REG(insn, 0) == 3))
-                 : mode == 4) {
+    bytes = ctpop32(list) * 4;
+    if (mode == 0) { /* Dn */
+        valid = bytes == 4;
+    } else if (mode == 1) { /* An */
+        valid = list == M68K_FPIAR;
+    } else if (coldfire) {
+        valid = bytes == 4 && (mode < 6 || (mode == 7 && reg0 == 2 && !store));
+    } else {
+        /* to memory nothing PC-relative and no immediate data */
+        valid = mode != 7 || reg0 < (store ? 2 : 5);
+    }
+    if (!valid) {
         gen_invalid_operand(s);
         return;
     }
-    tmp = gen_lea(env, s, insn, OS_LONG);
-    if (IS_NULL_QREG(tmp)) {
-        gen_invalid_operand(s);
+
+    if (mode < 2) {
+        TCGv reg = mode ? AREG(insn, 0) : DREG(insn, 0);
+
+        if (store) {
+            gen_load_fcr(s, reg, list);
+        } else {
+            gen_store_fcr(s, reg, list);
+        }
+        return;
+    }
+    if (mode == 7 && reg0 == 4) {
+        for (int i = 0; i < ARRAY_SIZE(order); i++) {
+            if (list & order[i]) {
+                TCGv data = tcg_const_i32(tcg_ctx, read_im32(env, s));
+
+                gen_store_fcr(s, data, order[i]);
+                tcg_temp_free(tcg_ctx, data);
+            }
+        }
         return;
     }
 
     addr = tcg_temp_new(tcg_ctx);
-    tcg_gen_mov_i32(tcg_ctx, addr, tmp);
-
-    /*
-     * mask:
-     *
-     * 0b100 Floating-Point Control Register
-     * 0b010 Floating-Point Status Register
-     * 0b001 Floating-Point Instruction Address Register
-     *
-     */
-
-    /*
-     * The listed registers are in memory in the order FPCR, FPSR, FPIAR
-     * from the lowest address, as the programmer's reference manual gives
-     * them; -(An) stores them from the last, at the highest address.
-     */
-    if (is_write && mode == 4) {
-        for (i = 0; i < 3; i++) {
-            int reg = 1 << i; /* FPIAR, then FPSR, then FPCR */
-
-            if (mask & reg) {
-                gen_qemu_store_fcr(s, addr, reg);
-                if (mask & ~((reg << 1) - 1)) {
-                    tcg_gen_subi_i32(tcg_ctx, addr, addr, opsize_bytes(OS_LONG));
-                }
-            }
-        }
-        tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), addr);
+    if (mode == 4) {
+        tcg_gen_subi_i32(tcg_ctx, addr, AREG(insn, 0), bytes);
     } else {
-        for (i = 2; i >= 0; i--) {
-            int reg = 1 << i; /* FPCR, then FPSR, then FPIAR */
+        TCGv ea = gen_lea(env, s, insn, OS_LONG);
 
-            if (mask & reg) {
-                if (is_write) {
-                    gen_qemu_store_fcr(s, addr, reg);
-                } else {
-                    gen_qemu_load_fcr(s, addr, reg);
-                }
-                if ((mask & (reg - 1)) || mode == 3) {
-                    tcg_gen_addi_i32(tcg_ctx, addr, addr, opsize_bytes(OS_LONG));
-                }
-            }
+        if (IS_NULL_QREG(ea)) {
+            tcg_temp_free(tcg_ctx, addr);
+            gen_invalid_operand(s);
+            return;
         }
-        if (mode == 3) {
-            tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), addr);
+        tcg_gen_mov_i32(tcg_ctx, addr, ea);
+    }
+    for (int i = 0; i < ARRAY_SIZE(order); i++) {
+        if (!(list & order[i])) {
+            continue;
+        }
+        values[i] = tcg_temp_new(tcg_ctx);
+        if (store) {
+            gen_load_fcr(s, values[i], order[i]);
+            tcg_gen_qemu_st32(tcg_ctx, values[i], addr, IS_USER(s));
+        } else {
+            tcg_gen_qemu_ld32u(tcg_ctx, values[i], addr, IS_USER(s));
+        }
+        tcg_gen_addi_i32(tcg_ctx, addr, addr, 4);
+    }
+    for (int i = 0; i < ARRAY_SIZE(order); i++) {
+        if (list & order[i]) {
+            if (!store) {
+                /* All of them are there: no fault any more. */
+                gen_store_fcr(s, values[i], order[i]);
+            }
+            tcg_temp_free(tcg_ctx, values[i]);
         }
     }
-    tcg_temp_free_i32(tcg_ctx, addr);
+    if (mode == 3) {
+        tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), addr);
+    } else if (mode == 4) {
+        tcg_gen_subi_i32(tcg_ctx, AREG(insn, 0), addr, bytes);
+    }
+    tcg_temp_free(tcg_ctx, addr);
 }
 
 static void gen_op_fmovem(CPUM68KState *env, DisasContext *s,
@@ -5526,11 +5559,25 @@ static void gen_op_fmovem(CPUM68KState *env, DisasContext *s,
     TCGv addr, tmp;
     int mode = (ext >> 11) & 0x3;
     int is_load = ((ext & 0x2000) == 0);
+    const int ea_mode = extract32(insn, 3, 3), reg0 = REG(insn, 0);
+    bool valid;
 
     if (m68k_feature(s->env, M68K_FEATURE_FPU)) {
         opsize = OS_EXTENDED;
+        /* from memory no -(An); to memory no (An)+ and nothing PC-relative */
+        valid =
+            is_load ? ea_mode != 4 : ea_mode != 3 && (ea_mode != 7 || reg0 < 2);
     } else {
-        opsize = OS_DOUBLE;  /* FIXME */
+        /* ColdFire: a list of registers that has one, at (An), (d16,An), and
+         * for a load at (d16,PC) */
+        opsize = OS_DOUBLE;
+        valid = (ext & 0x1f00) == 0x1000 && (ext & 0xff) &&
+                (ea_mode == 2 || ea_mode == 5 ||
+                 (ea_mode == 7 && reg0 == 2 && is_load));
+    }
+    if (!valid) {
+        gen_invalid_operand(s);
+        return;
     }
 
     addr = gen_lea(env, s, insn, opsize);
@@ -5580,6 +5627,16 @@ static void gen_op_fmovem(CPUM68KState *env, DisasContext *s,
     tcg_temp_free(tcg_ctx, tmp);
 }
 
+/* FMOVEM, and FMOVE of the control registers, which is a form of it, see
+ * m68k_changes_flow */
+static void trace_as_flow_on_68040(DisasContext *s)
+{
+    if (s->base.tb->flags & TB_FLAGS_TRACE_FLOW &&
+        m68k_feature(s->env, M68K_FEATURE_M68040)) {
+        s->traced = true;
+    }
+}
+
 /*
  * ??? FP exceptions are not implemented.  Most exceptions are deferred until
  * immediately before the next FP instruction is executed.
@@ -5594,14 +5651,23 @@ DISAS_INSN(fpu)
 
     ext = read_im16(env, s);
     opmode = ext & 0x7f;
+    if (!m68k_feature(s->env, M68K_FEATURE_M68000) &&
+        (ext & 0xa000) == 0xa000) {
+        /* A ColdFire does not count FMOVEM to memory and FMOVE from a
+         * control register, see disas_fpu_not_idle. */
+        s->uses_fpu = false;
+    }
     switch ((ext >> 13) & 7) {
     case 0:
         break;
     case 1:
         goto undef;
     case 2:
-        if (insn == 0xf200 && (ext & 0xfc00) == 0x5c00) {
+        if ((ext & 0xfc00) == 0x5c00) {
             /* fmovecr */
+            if (insn != 0xf200 || !m68k_feature(s->env, M68K_FEATURE_FPU)) {
+                goto undef;
+            }
             TCGv rom_offset = tcg_const_i32(tcg_ctx, opmode);
             cpu_dest = gen_fp_ptr(tcg_ctx, REG(ext, 7));
             gen_helper_fconst(tcg_ctx, tcg_ctx->cpu_env, cpu_dest, rom_offset);
@@ -5617,18 +5683,17 @@ DISAS_INSN(fpu)
                       EA_STORE, IS_USER(s)) == -1) {
             gen_invalid_operand(s);
         }
-        gen_helper_ftst(tcg_ctx, tcg_ctx->cpu_env, cpu_src);
+        /* The condition codes stay. */
         tcg_temp_free_ptr(tcg_ctx, cpu_src);
         return;
     case 4: /* fmove to control register.  */
     case 5: /* fmove from control register.  */
+        trace_as_flow_on_68040(s);
         gen_op_fmove_fcr(env, s, insn, ext);
         return;
     case 6: /* fmovem */
     case 7:
-        if ((ext & 0x1000) == 0 && !m68k_feature(s->env, M68K_FEATURE_FPU)) {
-            goto undef;
-        }
+        trace_as_flow_on_68040(s);
         gen_op_fmovem(env, s, insn, ext);
         return;
     }
@@ -6010,7 +6075,7 @@ DISAS_INSN(fbcc)
     l1 = gen_new_label(tcg_ctx);
     update_cc_op(s);
     gen_fjmpcc(s, insn & 0x3f, l1);
-    gen_jmp_tb(s, 0, s->pc);
+    gen_next_tb(s, 0);
     gen_set_label(tcg_ctx, l1);
     gen_jmp_tb(s, 1, base + offset);
 }
@@ -6054,7 +6119,7 @@ DISAS_INSN(fdbcc)
     tcg_temp_free(tcg_ctx, tmp);
     gen_jmp_tb(s, 1, base + offset);
     gen_set_label(tcg_ctx, done);
-    gen_jmp_tb(s, 0, s->pc);
+    gen_next_tb(s, 0);
 }
 
 /* FTRAPcc: the trap exception when the FPU condition holds, with no
@@ -6114,38 +6179,122 @@ DISAS_INSN(fscc)
     tcg_temp_free(tcg_ctx, tmp);
 }
 
+/* The address of a state frame. FSAVE takes -(An) and the modes that name
+ * memory that can be written, FRESTORE (An)+ and those of the control
+ * instructions. A ColdFire has (An), (d16,An), and FRESTORE (d16,PC). */
+static TCGv gen_fpu_frame_lea(CPUM68KState *env, DisasContext *s, uint16_t insn,
+                              bool save)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const int mode = extract32(insn, 3, 3), reg0 = REG(insn, 0);
+    bool allowed;
+
+    if (!m68k_feature(s->env, M68K_FEATURE_M68000)) {
+        allowed = mode == 2 || mode == 5 || (mode == 7 && reg0 == 2 && !save);
+    } else if (mode == (save ? 4 : 3)) {
+        return AREG(insn, 0);
+    } else {
+        allowed = mode != 7 || reg0 < 2 || !save;
+    }
+    return allowed ? gen_lea(env, s, insn, OS_UNSIZED) : tcg_ctx->NULL_QREG;
+}
+
 DISAS_INSN(frestore)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv addr;
+    TCGv addr, end;
 
     if (IS_USER(s)) {
         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
         return;
     }
-    if (m68k_feature(s->env, M68K_FEATURE_M68040)) {
-        SRC_EA(env, addr, OS_LONG, 0, NULL);
-        /* FIXME: check the state frame */
-    } else {
-        disas_undef(env, s, insn);
+    addr = gen_fpu_frame_lea(env, s, insn, false);
+    if (IS_NULL_QREG(addr)) {
+        gen_invalid_operand(s);
+        return;
     }
+    end = tcg_temp_new(tcg_ctx);
+    gen_helper_frestore(tcg_ctx, end, tcg_ctx->cpu_env, addr);
+    if (extract32(insn, 3, 3) == 3) {
+        tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), end);
+    }
+    tcg_temp_free(tcg_ctx, end);
+    /* TB_FLAGS_FPU */
+    gen_exit_tb(s);
 }
 
 DISAS_INSN(fsave)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const bool below = extract32(insn, 3, 3) == 4;
+    TCGv addr, start;
+
     if (IS_USER(s)) {
         gen_exception(s, s->base.pc_next, EXCP_PRIVILEGE);
         return;
     }
+    addr = gen_fpu_frame_lea(env, s, insn, true);
+    if (IS_NULL_QREG(addr)) {
+        gen_invalid_operand(s);
+        return;
+    }
+    start = tcg_const_i32(tcg_ctx, below);
+    gen_helper_fsave(tcg_ctx, start, tcg_ctx->cpu_env, addr, start);
+    if (below) {
+        tcg_gen_mov_i32(tcg_ctx, AREG(insn, 0), start);
+    }
+    tcg_temp_free(tcg_ctx, start);
+    gen_exit_tb(s);
+}
 
-    if (m68k_feature(s->env, M68K_FEATURE_M68040)) {
-        /* always write IDLE */
-        TCGv idle = tcg_const_i32(tcg_ctx, 0x41000000);
-        DEST_EA(env, insn, OS_LONG, idle, NULL);
-        tcg_temp_free(tcg_ctx, idle);
-    } else {
-        disas_undef(env, s, insn);
+/* An instruction has used the FPU after a null frame. */
+static void gen_fpu_in_use(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv flags = tcg_temp_new(tcg_ctx);
+
+    tcg_gen_ld_i32(tcg_ctx, flags, tcg_ctx->cpu_env,
+                   offsetof(CPUM68KState, tb_flags));
+    tcg_gen_andi_i32(tcg_ctx, flags, flags, ~TB_FLAGS_FPU_NULL);
+    tcg_gen_st_i32(tcg_ctx, flags, tcg_ctx->cpu_env,
+                   offsetof(CPUM68KState, tb_flags));
+    tcg_temp_free(tcg_ctx, flags);
+}
+
+/* An instruction that finds the FPU not just idle, see TB_FLAGS_FPU */
+static void disas_fpu_not_idle(CPUM68KState *env, DisasContext *s,
+                               uint16_t insn)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const uint32_t flags = s->base.tb->flags;
+    const bool frame = (insn & 0xff80) == 0xf300; /* FSAVE, FRESTORE */
+    const bool conditional = (insn & 0xffc0) != 0xf200;
+
+    if (flags & TB_FLAGS_FPU_OFF) {
+        disas_undef_fpu(env, s, insn);
+        return;
+    }
+    if (flags & TB_FLAGS_FPU_PENDING && !frame) {
+        update_cc_op(s);
+        tcg_gen_movi_i32(tcg_ctx, QREG_PC, s->base.pc_next);
+        gen_helper_raise_fpu_pending(tcg_ctx, tcg_ctx->cpu_env);
+        s->base.is_jmp = DISAS_NORETURN;
+        return;
+    }
+
+    /* The first instruction behind a null frame, but the conditional ones do
+     * not count on the 68040. */
+    s->uses_fpu = flags & TB_FLAGS_FPU_NULL && !frame &&
+                  !(conditional && m68k_feature(env, M68K_FEATURE_M68040));
+    if (s->uses_fpu && conditional) {
+        gen_fpu_in_use(s); /* before it leaves the block */
+    }
+    ((disas_proc)env->opcode_table[insn])(env, s, insn);
+    if (s->uses_fpu && s->base.is_jmp == DISAS_NEXT) {
+        if (!conditional) {
+            gen_fpu_in_use(s); /* when it has no fault */
+        }
+        s->base.is_jmp = DISAS_TOO_MANY;
     }
 }
 
@@ -6420,8 +6569,10 @@ DISAS_INSN(macsr_to_ccr)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv tmp = tcg_temp_new(tcg_ctx);
+
+    /* N, Z, V, and EV as the carry. X is cleared. */
     tcg_gen_andi_i32(tcg_ctx, tmp, QREG_MACSR, 0xf);
-    gen_helper_set_sr(tcg_ctx, tcg_ctx->cpu_env, tmp);
+    gen_helper_set_ccr(tcg_ctx, tcg_ctx->cpu_env, tmp);
     tcg_temp_free(tcg_ctx, tmp);
     set_cc_op(s, CC_OP_FLAGS);
 }
@@ -6943,8 +7094,10 @@ void register_m68k_insns (CPUM68KState *env)
     INSN(fsave,     f300, ffc0, CF_FPU);
     INSN(frestore,  f340, ffc0, FPU);
     INSN(fsave,     f300, ffc0, FPU);
-    INSN(intouch,   f340, ffc0, CF_ISA_A);
-    INSN(cpushl,    f428, ff38, CF_ISA_A);
+    INSN(intouch, f428, fff8, CF_ISA_B);
+    INSN(cpushl, f468, fff8, CF_ISA_A); /* dc */
+    INSN(cpushl, f4a8, fff8, CF_ISA_A); /* ic */
+    INSN(cpushl, f4e8, fff8, CF_ISA_A); /* bc */
     INSN(cpush,     f420, ff20, M68040);
     INSN(cinv,      f400, ff20, M68040);
     INSN(pflush,    f500, ffe0, M68040);
@@ -6976,7 +7129,12 @@ static void m68k_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->writeback_mask = 0;
     dc->align = m68k_words_are_aligned(env) ? MO_ALIGN_2 : MO_UNALN;
     dc->leaves_page = false;
+    dc->traced = false;
+    dc->uses_fpu = false;
     init_release_array(dc);
+    if (dc->base.tb->flags & TB_FLAGS_TRACE_ANY) {
+        dc->base.max_insns = 1;
+    }
 }
 
 static void m68k_tr_tb_start(DisasContextBase *dcbase, CPUState *cpu)
@@ -7049,6 +7207,42 @@ static bool insn_can_access(uint16_t insn)
     }
 }
 
+/* The instructions that a trace of the changes of flow (T0) tells of besides
+ * the branches that are taken: those that have the processor fetch its next
+ * instructions again (MC68020UM 6.1.7, MC68030UM 8.1.7, MC68040UM 8.2.6). */
+static bool m68k_changes_flow(CPUM68KState *env, uint16_t insn)
+{
+    switch (insn) {
+    case 0x007c: /* ORI, ANDI and EORI to SR */
+    case 0x027c:
+    case 0x0a7c:
+    case 0x4e73: /* RTE */
+        return true;
+    }
+    if ((insn & 0xffc0) == 0x46c0) { /* MOVE to SR */
+        return true;
+    }
+
+    if (!m68k_feature(env, M68K_FEATURE_M68040)) {
+        return false;
+    }
+    switch (insn) {
+    case 0x0cfc: /* CAS2 */
+    case 0x0efc:
+    case 0x4e71: /* NOP */
+    case 0x4e72: /* STOP */
+    case 0x4e7a: /* MOVEC */
+    case 0x4e7b:
+        return true;
+    }
+    return ((insn & 0xf9c0) == 0x08c0 && (insn & 0x0600) != 0) /* CAS */ ||
+           (insn & 0xff00) == 0x0e00 /* MOVES */ ||
+           (insn & 0xfff0) == 0x4e60 /* MOVE USP */ ||
+           (insn & 0xfff8) == 0xf248 /* FDBcc, taken or not */ ||
+           (insn & 0xff80) == 0xf300 /* FSAVE, FRESTORE */ ||
+           (insn & 0xfe00) == 0xf400 /* CINV, CPUSH, PFLUSH, PTEST */;
+}
+
 static bool m68k_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
                                      const CPUBreakpoint *bp)
 {
@@ -7101,6 +7295,10 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     insn = read_im16(env, dc);
     dc->insn = insn;
+    /* T1 and T0 as they are when the instruction begins */
+    dc->traced = (dc->base.tb->flags & TB_FLAGS_TRACE_ANY) ||
+                 (unlikely(dc->base.tb->flags & TB_FLAGS_TRACE_FLOW) &&
+                  m68k_changes_flow(env, insn));
 
     /* The hook of an access reads and writes the condition codes as a code
      * hook does. What it writes holds from there on. */
@@ -7111,7 +7309,12 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         tcg_set_insn_start_param(dc->insn_start_op, 1, CC_OP_DYNAMIC);
     }
 
-    ((disas_proc)env->opcode_table[insn])(env, dc, insn);
+    if (unlikely(dc->base.tb->flags & TB_FLAGS_FPU) &&
+        (insn & 0xfe00) == 0xf200) {
+        disas_fpu_not_idle(env, dc, insn);
+    } else {
+        ((disas_proc)env->opcode_table[insn])(env, dc, insn);
+    }
     do_writebacks(dc);
     do_release(dc);
 
@@ -7126,7 +7329,7 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     /* An instruction of another page begins a block, see read_im16. */
     if (dc->base.is_jmp == DISAS_NEXT &&
-        ((dc->pc ^ dc->base.pc_first) & TARGET_PAGE_MASK)) {
+        (((dc->pc ^ dc->base.pc_first) & TARGET_PAGE_MASK) || dc->traced)) {
         dc->base.is_jmp = DISAS_TOO_MANY;
     }
 }
@@ -7135,6 +7338,20 @@ static void m68k_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+
+    if (unlikely(dc->base.is_jmp == DISAS_JUMP &&
+                 dc->base.tb->flags & TB_FLAGS_TRACE_FLOW)) {
+        dc->traced = true; /* JMP, JSR and the returns */
+    }
+    if (unlikely(dc->traced && dc->base.is_jmp != DISAS_NORETURN)) {
+        /* PC, if the instruction has not written it, and the exception */
+        if (dc->base.is_jmp == DISAS_TOO_MANY) {
+            update_cc_op(dc);
+            tcg_gen_movi_i32(tcg_ctx, QREG_PC, dc->pc);
+        }
+        gen_raise_exception(tcg_ctx, EXCP_TRACE);
+        return;
+    }
 
     switch (dc->base.is_jmp) {
     case DISAS_NORETURN:
@@ -7145,7 +7362,7 @@ static void m68k_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
             tcg_gen_movi_i32(tcg_ctx, QREG_PC, dc->pc);
             gen_raise_exception(tcg_ctx, EXCP_DEBUG);
         } else {
-            gen_jmp_tb(dc, 0, dc->pc);
+            gen_next_tb(dc, 0);
         }
         break;
     case DISAS_JUMP:

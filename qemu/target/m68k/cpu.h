@@ -26,7 +26,8 @@
    exception; m68k_words_are_aligned; the exception for integer instructions
    that the 68060 leaves to software. */
 /* Modified by NeverD contributors, 2026-12-27: a declaration for MSVC; the
-   state begins at a cache line. */
+   state begins at a cache line; CACR, CAAR, BUSCR and PCR; the trace modes;
+   the states of the FPU. */
 
 #ifndef M68K_CPU_H
 #define M68K_CPU_H
@@ -96,6 +97,7 @@ typedef struct CPUM68KState {
     uint32_t aregs[8];
     uint32_t pc;
     uint32_t sr;
+    uint32_t tb_flags; /* the key of a block but for TB_FLAGS_MACSR */
 
     /* SSP and USP.  The current_sp is stored in aregs[7], the other here.  */
     int current_sp;
@@ -144,6 +146,10 @@ typedef struct CPUM68KState {
     uint32_t mbar;
     uint32_t rambar0;
     uint32_t cacr;
+    uint32_t caar;  /* 68020 and 68030 */
+    uint32_t buscr; /* 68060 */
+    uint32_t pcr;   /* 68060: the bits that a program can write */
+    uint32_t fpu_frame[3]; /* that TB_FLAGS_FPU_PENDING is about */
     uint32_t sfc;
     uint32_t dfc;
 
@@ -200,9 +206,11 @@ uint32_t cpu_m68k_get_ccr(CPUM68KState *env);
 void cpu_m68k_set_ccr(CPUM68KState *env, uint32_t);
 uint32_t cpu_m68k_get_sr(CPUM68KState *env);
 void cpu_m68k_set_sr(CPUM68KState *env, uint32_t);
+void cpu_m68k_set_cacr(CPUM68KState *env, uint32_t val);
 void cpu_m68k_set_fpcr(CPUM68KState *env, uint32_t val);
 uint32_t cpu_m68k_get_fpsr(CPUM68KState *env);
 void cpu_m68k_set_fpsr(CPUM68KState *env, uint32_t val);
+void cpu_m68k_reset_fpu(CPUM68KState *env);
 
 
 /*
@@ -416,6 +424,15 @@ static inline uint32_t *m68k_stack_pointer(CPUM68KState *env, int which)
 #define M68K_CR_URP      0x806
 #define M68K_CR_SRP      0x807
 
+/* MC68060 */
+#define M68K_CR_BUSCR    0x008
+#define M68K_CR_PCR      0x808
+
+#define M68K_PCR_ID      0x04300000 /* an MC68060 of the first revision */
+#define M68K_PCR_EDEBUG  0x00000080
+#define M68K_PCR_DFP     0x00000002 /* no floating-point unit */
+#define M68K_PCR_ESS     0x00000001
+
 /* MC68EC040 */
 #define M68K_CR_IACR0    0x004
 #define M68K_CR_IACR1    0x005
@@ -585,22 +602,47 @@ typedef M68kCPU ArchCPU;
 #define TB_FLAGS_MACSR          0x0f
 #define TB_FLAGS_MSR_S_BIT      13
 #define TB_FLAGS_MSR_S          (1 << TB_FLAGS_MSR_S_BIT)
-#define TB_FLAGS_SFC_S_BIT      14
+#define TB_FLAGS_TRACE_FLOW_BIT 14 /* T0: when the flow changes */
+#define TB_FLAGS_TRACE_FLOW     (1 << TB_FLAGS_TRACE_FLOW_BIT)
+#define TB_FLAGS_TRACE_ANY_BIT  15 /* T1: behind every instruction */
+#define TB_FLAGS_TRACE_ANY      (1 << TB_FLAGS_TRACE_ANY_BIT)
+/* These are where SR has them. */
+#define TB_FLAGS_SR (TB_FLAGS_MSR_S | TB_FLAGS_TRACE_FLOW | TB_FLAGS_TRACE_ANY)
+#define TB_FLAGS_SFC_S_BIT      16
 #define TB_FLAGS_SFC_S          (1 << TB_FLAGS_SFC_S_BIT)
-#define TB_FLAGS_DFC_S_BIT      15
+#define TB_FLAGS_DFC_S_BIT      17
 #define TB_FLAGS_DFC_S          (1 << TB_FLAGS_DFC_S_BIT)
+#define TB_FLAGS_FPU_OFF_BIT    18
+#define TB_FLAGS_FPU_OFF        (1 << TB_FLAGS_FPU_OFF_BIT)
+/* No instruction has used the FPU since FRESTORE of a null frame. */
+#define TB_FLAGS_FPU_NULL_BIT   19
+#define TB_FLAGS_FPU_NULL       (1 << TB_FLAGS_FPU_NULL_BIT)
+/* FRESTORE has left an exception for the next instruction (68060). */
+#define TB_FLAGS_FPU_PENDING_BIT 20
+#define TB_FLAGS_FPU_PENDING    (1 << TB_FLAGS_FPU_PENDING_BIT)
+#define TB_FLAGS_FPU \
+    (TB_FLAGS_FPU_OFF | TB_FLAGS_FPU_NULL | TB_FLAGS_FPU_PENDING)
+
+/* To be called when SR, SFC or DFC has changed */
+static inline void cpu_m68k_update_tb_flags(CPUM68KState *env)
+{
+    const uint32_t from_registers =
+        TB_FLAGS_SR | TB_FLAGS_SFC_S | TB_FLAGS_DFC_S;
+    uint32_t flags = env->sr & TB_FLAGS_SR;
+
+    if (env->sr & SR_S) {
+        flags |= (env->sfc << (TB_FLAGS_SFC_S_BIT - 2)) & TB_FLAGS_SFC_S;
+        flags |= (env->dfc << (TB_FLAGS_DFC_S_BIT - 2)) & TB_FLAGS_DFC_S;
+    }
+    env->tb_flags = (env->tb_flags & ~from_registers) | flags;
+}
 
 static inline void cpu_get_tb_cpu_state(CPUM68KState *env, target_ulong *pc,
                                         target_ulong *cs_base, uint32_t *flags)
 {
     *pc = env->pc;
     *cs_base = 0;
-    *flags = (env->macsr >> 4) & TB_FLAGS_MACSR;
-    if (env->sr & SR_S) {
-        *flags |= TB_FLAGS_MSR_S;
-        *flags |= (env->sfc << (TB_FLAGS_SFC_S_BIT - 2)) & TB_FLAGS_SFC_S;
-        *flags |= (env->dfc << (TB_FLAGS_DFC_S_BIT - 2)) & TB_FLAGS_DFC_S;
-    }
+    *flags = ((env->macsr >> 4) & TB_FLAGS_MACSR) | env->tb_flags;
 }
 
 // M68kCPU *cpu_m68k_init(struct uc_struct *uc, const char *cpu_model);

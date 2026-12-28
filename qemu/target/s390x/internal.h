@@ -4,6 +4,7 @@
  * Copyright (c) 2009 Ulrich Hecht
  * Modified by NeverD contributors, 2026-12-23: s390_set_fpc; the condition
  * codes of the multiplies that check overflow.
+ * Modified by NeverD contributors, 2026-12-27: what mmu_helper.c offers.
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
@@ -254,6 +255,8 @@ bool s390_cpu_exec_interrupt(CPUState *cpu, int int_req);
 bool s390_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                        MMUAccessType access_type, int mmu_idx,
                        bool probe, uintptr_t retaddr);
+bool s390_page_is_invalid(CPUS390XState *env, vaddr address,
+                          MMUAccessType access_type, int mmu_idx);
 void s390x_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
                                    MMUAccessType access_type,
                                    int mmu_idx, uintptr_t retaddr);
@@ -347,6 +350,10 @@ void probe_write_access(CPUS390XState *env, uint64_t addr, uint64_t len,
 
 
 /* mmu_helper.c */
+int mmu_load_real_address(CPUS390XState *env, target_ulong vaddr, uint64_t asc,
+                          target_ulong *real, hwaddr *last, bool *outside);
+bool mmu_absolute_addr_valid(CPUS390XState *env, target_ulong addr);
+int mmu_probe_logical(CPUS390XState *env, target_ulong vaddr, int rw);
 int mmu_translate(CPUS390XState *env, target_ulong vaddr, int rw, uint64_t asc,
                   target_ulong *raddr, int *flags, uint64_t *tec);
 int mmu_translate_real(CPUS390XState *env, target_ulong raddr, int rw,

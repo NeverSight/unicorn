@@ -33,7 +33,9 @@
    Modified by NeverD contributors, 2026-12-26: an instruction that crosses
    into the next page begins a block; the condition codes of the I/O
    instructions; the registers of CDSG have even numbers.
-   Modified by NeverD contributors, 2026-12-27: the access-register mode. */
+   Modified by NeverD contributors, 2026-12-27: the access-register mode; the
+   condition code in what EXTRACT PSW stores; odd instruction addresses; the
+   short status word of LOAD PSW, and invalid ones. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -1271,11 +1273,37 @@ static DisasJumpType help_goto_direct(DisasContext *s, uint64_t dest)
     }
 }
 
+/* What a relative operand or branch is about */
+static uint64_t relative_address(const DisasContext *s, int64_t halfwords)
+{
+    const uint64_t address = s->base.pc_next + halfwords * 2;
+
+    if (s->base.tb->flags & FLAG_MASK_64) {
+        return address;
+    }
+    return address &
+           (s->base.tb->flags & FLAG_MASK_32 ? 0x7fffffff : 0x00ffffff);
+}
+
+/* What a relative operand or branch of the target of an EXECUTE is about. It
+ * is counted from the address of the target, which the block, one for all
+ * addresses that have the same instruction, does not know. */
+static TCGv_i64 relative_to_ex_target(DisasContext *s, int64_t halfwords)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i64 address = tcg_temp_new_i64(tcg_ctx);
+
+    tcg_gen_ld_i64(tcg_ctx, address, tcg_ctx->cpu_env,
+                   offsetof(CPUS390XState, ex_target));
+    gen_addi_and_wrap_i64(s, address, address, halfwords * 2);
+    return address;
+}
+
 static DisasJumpType help_branch(DisasContext *s, DisasCompare *c,
                                  bool is_imm, int imm, TCGv_i64 cdest)
 {
     DisasJumpType ret;
-    uint64_t dest = s->base.pc_next + (int64_t)imm * 2;
+    uint64_t dest = relative_address(s, imm);
     TCGLabel *lab;
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
@@ -1283,6 +1311,10 @@ static DisasJumpType help_branch(DisasContext *s, DisasCompare *c,
     if (c->cond == TCG_COND_NEVER) {
         ret = DISAS_NEXT;
         goto egress;
+    }
+    if (is_imm && unlikely(s->ex_value)) {
+        cdest = relative_to_ex_target(s, imm);
+        is_imm = false;
     }
     if (is_imm) {
         if (dest == s->pc_tmp) {
@@ -1620,7 +1652,13 @@ static DisasJumpType op_basi(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     pc_to_link_info(tcg_ctx, o->out, s, s->pc_tmp);
-    return help_goto_direct(s, s->base.pc_next + (int64_t)get_field(s, i2) * 2);
+    if (unlikely(s->ex_value)) {
+        tcg_gen_mov_i64(tcg_ctx, tcg_ctx->psw_addr,
+                        relative_to_ex_target(s, get_field(s, i2)));
+        per_branch(s, false);
+        return DISAS_PC_UPDATED;
+    }
+    return help_goto_direct(s, relative_address(s, get_field(s, i2)));
 }
 
 static DisasJumpType op_bc(DisasContext *s, DisasOps *o)
@@ -2125,24 +2163,22 @@ static DisasJumpType op_clc(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int l = get_field(s, l1);
+    TCGv_i64 first, second;
     TCGv_i32 vl;
+    MemOp memop;
 
     switch (l + 1) {
     case 1:
-        tcg_gen_qemu_ld8u(tcg_ctx, tcg_ctx->cc_src, o->addr1, get_mem_index(s));
-        tcg_gen_qemu_ld8u(tcg_ctx, tcg_ctx->cc_dst, o->in2, get_mem_index(s));
+        memop = MO_UB;
         break;
     case 2:
-        tcg_gen_qemu_ld16u(tcg_ctx, tcg_ctx->cc_src, o->addr1, get_mem_index(s));
-        tcg_gen_qemu_ld16u(tcg_ctx, tcg_ctx->cc_dst, o->in2, get_mem_index(s));
+        memop = MO_TEUW;
         break;
     case 4:
-        tcg_gen_qemu_ld32u(tcg_ctx, tcg_ctx->cc_src, o->addr1, get_mem_index(s));
-        tcg_gen_qemu_ld32u(tcg_ctx, tcg_ctx->cc_dst, o->in2, get_mem_index(s));
+        memop = MO_TEUL;
         break;
     case 8:
-        tcg_gen_qemu_ld64(tcg_ctx, tcg_ctx->cc_src, o->addr1, get_mem_index(s));
-        tcg_gen_qemu_ld64(tcg_ctx, tcg_ctx->cc_dst, o->in2, get_mem_index(s));
+        memop = MO_TEQ;
         break;
     default:
         vl = tcg_const_i32(tcg_ctx, l);
@@ -2151,7 +2187,16 @@ static DisasJumpType op_clc(DisasContext *s, DisasOps *o)
         set_cc_static(s);
         return DISAS_NEXT;
     }
-    gen_op_update2_cc_i64(s, CC_OP_LTUGTU_64, tcg_ctx->cc_src, tcg_ctx->cc_dst);
+
+    /* If there is no second operand, the condition code is still what it was,
+     * and may be computed from cc_src. */
+    first = tcg_temp_new_i64(tcg_ctx);
+    second = tcg_temp_new_i64(tcg_ctx);
+    tcg_gen_qemu_ld_i64(tcg_ctx, first, o->addr1, get_mem_index(s), memop);
+    tcg_gen_qemu_ld_i64(tcg_ctx, second, o->in2, get_mem_index(s), memop);
+    gen_op_update2_cc_i64(s, CC_OP_LTUGTU_64, first, second);
+    tcg_temp_free_i64(tcg_ctx, first);
+    tcg_temp_free_i64(tcg_ctx, second);
     return DISAS_NEXT;
 }
 
@@ -2597,11 +2642,16 @@ static DisasJumpType op_epsw(DisasContext *s, DisasOps *o)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int r1 = get_field(s, r1);
     int r2 = get_field(s, r2);
-    TCGv_i64 t = tcg_temp_new_i64(tcg_ctx);
+    TCGv_i64 t = tcg_temp_new_i64(tcg_ctx), cc;
 
     /* Note the "subsequently" in the PoO, which implies a defined result
        if r1 == r2.  Thus we cannot defer these writes to an output hook.  */
+    gen_op_calc_cc(s);
+    cc = tcg_temp_new_i64(tcg_ctx);
+    tcg_gen_extu_i32_i64(tcg_ctx, cc, tcg_ctx->cc_op);
     tcg_gen_shri_i64(tcg_ctx, t, tcg_ctx->psw_mask, 32);
+    tcg_gen_deposit_i64(tcg_ctx, t, t, cc, 12, 2);
+    tcg_temp_free_i64(tcg_ctx, cc);
     store_reg32_i64(tcg_ctx, r1, t);
     if (r2 != 0) {
         store_reg32_i64(tcg_ctx, r2, tcg_ctx->psw_mask);
@@ -3245,7 +3295,13 @@ static DisasJumpType op_lctlg(DisasContext *s, DisasOps *o)
 static DisasJumpType op_lra(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    gen_helper_lra(tcg_ctx, o->out, tcg_ctx->cpu_env, o->in2);
+    /* whether the result is one of 64 bits */
+    TCGv_i32 wide = tcg_const_i32(
+        tcg_ctx, s->insn->data || (s->base.tb->flags & FLAG_MASK_64));
+
+    gen_helper_lra(tcg_ctx, o->out, tcg_ctx->cpu_env,
+                   tcg_ctx->regs[get_field(s, r1)], o->in2, wide);
+    tcg_temp_free_i32(tcg_ctx, wide);
     set_cc_static(s);
     return DISAS_NEXT;
 }
@@ -3264,14 +3320,15 @@ static DisasJumpType op_lpsw(DisasContext *s, DisasOps *o)
 
     per_breaking_event(s);
 
+    /* A short status word: bit 12 is the other way round, the address has 31
+     * bits and the addressing mode is in front of it. */
     t1 = tcg_temp_new_i64(tcg_ctx);
     t2 = tcg_temp_new_i64(tcg_ctx);
     tcg_gen_qemu_ld_i64(tcg_ctx, t1, o->in2, get_mem_index(s),
-                        MO_TEUL | MO_ALIGN_8);
-    tcg_gen_addi_i64(tcg_ctx, o->in2, o->in2, 4);
-    tcg_gen_qemu_ld32u(tcg_ctx, t2, o->in2, get_mem_index(s));
-    /* Convert the 32-bit PSW_MASK into the 64-bit PSW_MASK.  */
-    tcg_gen_shli_i64(tcg_ctx, t1, t1, 32);
+                        MO_TEQ | MO_ALIGN_8);
+    tcg_gen_andi_i64(tcg_ctx, t2, t1, PSW_MASK_SHORT_ADDR);
+    tcg_gen_andi_i64(tcg_ctx, t1, t1, PSW_MASK_SHORT_CTRL);
+    tcg_gen_xori_i64(tcg_ctx, t1, t1, PSW_MASK_SHORTPSW);
     gen_helper_load_psw(tcg_ctx, tcg_ctx->cpu_env, t1, t2);
     tcg_temp_free_i64(tcg_ctx, t1);
     tcg_temp_free_i64(tcg_ctx, t2);
@@ -3492,8 +3549,8 @@ static DisasJumpType op_lpq(DisasContext *s, DisasOps *o)
 static DisasJumpType op_lura(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    o->addr1 = get_address(s, 0, get_field(s, r2), 0);
-    tcg_gen_qemu_ld_tl(tcg_ctx, o->out, o->addr1, MMU_REAL_IDX, s->insn->data);
+    tcg_gen_qemu_ld_tl(tcg_ctx, o->out, o->in2, MMU_REAL_IDX,
+                       s->insn->data | MO_ALIGN);
     return DISAS_NEXT;
 }
 
@@ -3708,7 +3765,9 @@ static DisasJumpType op_mvcp(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int r1 = get_field(s, l1);
-    gen_helper_mvcp(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, tcg_ctx->regs[r1], o->addr1, o->in2);
+    gen_helper_mvcp(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env,
+                    tcg_ctx->regs[r1], o->addr1, o->in2,
+                    tcg_ctx->regs[get_field(s, r3)]);
     set_cc_static(s);
     return DISAS_NEXT;
 }
@@ -3717,7 +3776,9 @@ static DisasJumpType op_mvcs(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     int r1 = get_field(s, l1);
-    gen_helper_mvcs(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, tcg_ctx->regs[r1], o->addr1, o->in2);
+    gen_helper_mvcs(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env,
+                    tcg_ctx->regs[r1], o->addr1, o->in2,
+                    tcg_ctx->regs[get_field(s, r3)]);
     set_cc_static(s);
     return DISAS_NEXT;
 }
@@ -3743,7 +3804,13 @@ static DisasJumpType op_mvo(DisasContext *s, DisasOps *o)
 static DisasJumpType op_mvpg(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    gen_helper_mvpg(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, tcg_ctx->regs[0], o->in1, o->in2);
+    TCGv_i32 r1 = tcg_const_i32(tcg_ctx, get_field(s, r1));
+    TCGv_i32 r2 = tcg_const_i32(tcg_ctx, get_field(s, r2));
+
+    gen_helper_mvpg(tcg_ctx, tcg_ctx->cc_op, tcg_ctx->cpu_env, tcg_ctx->regs[0],
+                    r1, r2);
+    tcg_temp_free_i32(tcg_ctx, r1);
+    tcg_temp_free_i32(tcg_ctx, r2);
     set_cc_static(s);
     return DISAS_NEXT;
 }
@@ -4591,6 +4658,10 @@ static DisasJumpType op_ectg(DisasContext *s, DisasOps *o)
 static DisasJumpType op_spka(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (s->base.tb->flags & FLAG_MASK_PSTATE) {
+        gen_helper_uc_s390x_check_key(tcg_ctx, tcg_ctx->cpu_env, o->in2);
+    }
     tcg_gen_shri_i64(tcg_ctx, o->in2, o->in2, 4);
     tcg_gen_deposit_i64(tcg_ctx, tcg_ctx->psw_mask, tcg_ctx->psw_mask, o->in2, PSW_SHIFT_KEY, 4);
     return DISAS_NEXT;
@@ -4603,10 +4674,42 @@ static DisasJumpType op_sske(DisasContext *s, DisasOps *o)
     return DISAS_NEXT;
 }
 
+/* The system mask has just been set: an exception if that made the status word
+ * an invalid one. */
+static void gen_check_system_mask(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGLabel *valid = gen_new_label(tcg_ctx);
+    TCGv_i64 reserved = tcg_temp_new_i64(tcg_ctx);
+
+    tcg_gen_andi_i64(tcg_ctx, reserved, tcg_ctx->psw_mask, PSW_MASK_RESERVED);
+    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, reserved, 0, valid);
+    gen_program_exception(s, PGM_SPECIFICATION);
+    gen_set_label(tcg_ctx, valid);
+    tcg_temp_free_i64(tcg_ctx, reserved);
+}
+
 static DisasJumpType op_ssm(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    tcg_gen_deposit_i64(tcg_ctx, tcg_ctx->psw_mask, tcg_ctx->psw_mask, o->in2, 56, 8);
+    TCGLabel *allowed = gen_new_label(tcg_ctx);
+    TCGv_i64 t = tcg_temp_new_i64(tcg_ctx), addr;
+
+    /* what gets here is in the supervisor state */
+    tcg_gen_ld_i64(tcg_ctx, t, tcg_ctx->cpu_env,
+                   offsetof(CPUS390XState, cregs[0]));
+    tcg_gen_andi_i64(tcg_ctx, t, t, CR0_SSM_SUPPRESSION);
+    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, t, 0, allowed);
+    gen_program_exception(s, PGM_SPECIAL_OP);
+    gen_set_label(tcg_ctx, allowed);
+
+    addr = get_address(s, 0, get_field(s, b2), get_field(s, d2));
+    tcg_gen_qemu_ld8u(tcg_ctx, t, addr, get_mem_index(s));
+    tcg_gen_deposit_i64(tcg_ctx, tcg_ctx->psw_mask, tcg_ctx->psw_mask, t, 56,
+                        8);
+    tcg_temp_free_i64(tcg_ctx, addr);
+    tcg_temp_free_i64(tcg_ctx, t);
+    gen_check_system_mask(s);
     /* Exit to main loop to reevaluate s390_cpu_exec_interrupt.  */
     return DISAS_PC_STALE_NOCHAIN;
 }
@@ -4748,7 +4851,8 @@ static DisasJumpType op_spx(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     gen_helper_spx(tcg_ctx, tcg_ctx->cpu_env, o->in2);
-    return DISAS_NEXT;
+    /* The next instruction may be a different one. */
+    return DISAS_PC_STALE;
 }
 
 /* There are no subchannels, channel paths and PCI functions here, and the
@@ -4906,6 +5010,7 @@ static DisasJumpType op_stnosm(DisasContext *s, DisasOps *o)
                          (i2 << 56) | 0x00ffffffffffffffull);
     } else {
         tcg_gen_ori_i64(tcg_ctx, tcg_ctx->psw_mask, tcg_ctx->psw_mask, i2 << 56);
+        gen_check_system_mask(s);
     }
 
     /* Exit to main loop to reevaluate s390_cpu_exec_interrupt.  */
@@ -4915,8 +5020,8 @@ static DisasJumpType op_stnosm(DisasContext *s, DisasOps *o)
 static DisasJumpType op_stura(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    o->addr1 = get_address(s, 0, get_field(s, r2), 0);
-    tcg_gen_qemu_st_tl(tcg_ctx, o->in1, o->addr1, MMU_REAL_IDX, s->insn->data);
+    tcg_gen_qemu_st_tl(tcg_ctx, o->in1, o->in2, MMU_REAL_IDX,
+                       s->insn->data | MO_ALIGN);
 
     if (s->base.tb->flags & FLAG_MASK_PER) {
         update_psw_addr(s);
@@ -5826,6 +5931,20 @@ static void wout_r1(DisasContext *s, DisasOps *o)
 }
 #define SPEC_wout_r1 0
 
+/* An address of 24 or 31 bits has zeros in front of it up to bit 32, and
+ * bits 0 to 31 of the register stay. */
+static void wout_r1_a(DisasContext *s, DisasOps *o)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (s->base.tb->flags & FLAG_MASK_64) {
+        store_reg(tcg_ctx, get_field(s, r1), o->out);
+    } else {
+        store_reg32_i64(tcg_ctx, get_field(s, r1), o->out);
+    }
+}
+#define SPEC_wout_r1_a 0
+
 static void wout_r1_8(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
@@ -6303,6 +6422,8 @@ static void in2_r2_nz(DisasContext *s, DisasOps *o)
     int r2 = get_field(s, r2);
     if (r2 != 0) {
         o->in2 = load_reg(tcg_ctx, r2);
+        /* All users branch there. */
+        gen_addi_and_wrap_i64(s, o->in2, o->in2, 0);
     }
 }
 #define SPEC_in2_r2_nz 0
@@ -6435,7 +6556,12 @@ static void in2_a2(DisasContext *s, DisasOps *o)
 static void in2_ri2(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    o->in2 = tcg_const_i64(tcg_ctx, s->base.pc_next + (int64_t)get_field(s, i2) * 2);
+
+    if (unlikely(s->ex_value)) {
+        o->in2 = relative_to_ex_target(s, get_field(s, i2));
+        return;
+    }
+    o->in2 = tcg_const_i64(tcg_ctx, relative_address(s, get_field(s, i2)));
 }
 #define SPEC_in2_ri2 0
 
@@ -7018,6 +7144,18 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
     const DisasInsn *insn;
     DisasJumpType ret = DISAS_NEXT;
     DisasOps o = { 0 };
+
+    /* A branch to an odd address is complete: there, before anything is
+     * fetched, is the exception. */
+    if (unlikely(s->base.pc_next & 1) && !s->ex_value) {
+        s->ilen = 2;
+        s->pc_tmp = s->base.pc_next + s->ilen;
+        tcg_gen_insn_start(tcg_ctx, s->base.pc_next, s->cc_op, s->ilen);
+        s->insn_start = tcg_last_op(tcg_ctx);
+        uc_insn_start(tcg_ctx);
+        gen_program_exception(s, PGM_SPECIFICATION);
+        return DISAS_NORETURN;
+    }
 
     /* Search for the insn in the table.  */
     insn = extract_insn(env, s);
