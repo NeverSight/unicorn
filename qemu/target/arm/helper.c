@@ -13,7 +13,7 @@
    are made when they are looked up; registers of Hyp mode; the modes and PMCR
    that the API writes; the secure state has no EL2; SCTLR.A; PAN, WXN, UWXN
    and SIF in AArch32 state; the walk of the long descriptors; the size of a
-   page of two stages. */
+   page of two stages; what address translation instructions report. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -2972,6 +2972,16 @@ static CPAccessResult ats_access(CPUARMState *env, const ARMCPRegInfo *ri,
     return CP_ACCESS_OK;
 }
 
+/* PAR.SH: a device and memory without caches are outer shareable, whatever the
+ * descriptor says. */
+static uint64_t par_shareability(const ARMCacheAttrs *attrs)
+{
+    return !(attrs->attrs & 0xf0) || attrs->attrs == 0x44 ||
+                   attrs->attrs == 0x40
+               ? 2
+               : attrs->shareability;
+}
+
 static uint64_t do_ats_write(CPUARMState *env, uint64_t value,
                              MMUAccessType access_type, ARMMMUIdx mmu_idx)
 {
@@ -3094,7 +3104,7 @@ static uint64_t do_ats_write(CPUARMState *env, uint64_t value,
                 par64 |= (1 << 9); /* NS */
             }
             par64 |= (uint64_t)cacheattrs.attrs << 56; /* ATTR */
-            par64 |= cacheattrs.shareability << 7; /* SH */
+            par64 |= par_shareability(&cacheattrs) << 7; /* SH */
         } else {
             uint32_t fsr = arm_fi_to_lfsc(&fi);
 
@@ -3227,20 +3237,26 @@ static void ats_write64(CPUARMState *env, const ARMCPRegInfo *ri,
     MMUAccessType access_type = ri->opc2 & 1 ? MMU_DATA_STORE : MMU_DATA_LOAD;
     ARMMMUIdx mmu_idx = 0;
     int secure = arm_is_secure_below_el3(env);
+    const uint64_t hcr = arm_hcr_el2_eff(env); /* 0 in the secure state */
+    /* Whether the regime of EL1&0 is that of a host at EL2 */
+    const bool host = (hcr & (HCR_E2H | HCR_TGE)) == (HCR_E2H | HCR_TGE);
 
     switch (ri->opc2 & 6) {
     case 0:
         switch (ri->opc1) {
         case 0: /* AT S1E1R, AT S1E1W, AT S1E1RP, AT S1E1WP */
             if (ri->crm == 9 && (env->pstate & PSTATE_PAN)) {
-                mmu_idx = (secure ? ARMMMUIdx_SE10_1_PAN
-                           : ARMMMUIdx_Stage1_E1_PAN);
+                mmu_idx = secure ? ARMMMUIdx_SE10_1_PAN
+                          : host ? ARMMMUIdx_E20_2_PAN
+                                 : ARMMMUIdx_Stage1_E1_PAN;
             } else {
-                mmu_idx = secure ? ARMMMUIdx_SE10_1 : ARMMMUIdx_Stage1_E1;
+                mmu_idx = secure ? ARMMMUIdx_SE10_1
+                          : host ? ARMMMUIdx_E20_2
+                                 : ARMMMUIdx_Stage1_E1;
             }
             break;
         case 4: /* AT S1E2R, AT S1E2W */
-            mmu_idx = ARMMMUIdx_E2;
+            mmu_idx = hcr & HCR_E2H ? ARMMMUIdx_E20_2 : ARMMMUIdx_E2;
             break;
         case 6: /* AT S1E3R, AT S1E3W */
             mmu_idx = ARMMMUIdx_SE3;
@@ -3251,13 +3267,19 @@ static void ats_write64(CPUARMState *env, const ARMCPRegInfo *ri,
         }
         break;
     case 2: /* AT S1E0R, AT S1E0W */
-        mmu_idx = secure ? ARMMMUIdx_SE10_0 : ARMMMUIdx_Stage1_E0;
+        mmu_idx = secure ? ARMMMUIdx_SE10_0
+                  : host ? ARMMMUIdx_E20_0
+                         : ARMMMUIdx_Stage1_E0;
         break;
     case 4: /* AT S12E1R, AT S12E1W */
-        mmu_idx = secure ? ARMMMUIdx_SE10_1 : ARMMMUIdx_E10_1;
+        mmu_idx = secure ? ARMMMUIdx_SE10_1
+                  : host ? ARMMMUIdx_E20_2
+                         : ARMMMUIdx_E10_1;
         break;
     case 6: /* AT S12E0R, AT S12E0W */
-        mmu_idx = secure ? ARMMMUIdx_SE10_0 : ARMMMUIdx_E10_0;
+        mmu_idx = secure ? ARMMMUIdx_SE10_0
+                  : host ? ARMMMUIdx_E20_0
+                         : ARMMMUIdx_E10_0;
         break;
     default:
         g_assert_not_reached();
@@ -11323,6 +11345,15 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
                     address = extract64(address, 0, 52);
                 }
             }
+        }
+        if (cacheattrs != NULL) {
+            /* Data accesses are to a device, or with HCR.DC to normal memory
+             * with write-back caches that is not shared. */
+            const bool dc =
+                regime_el(env, mmu_idx) == 1 && (arm_hcr_el2_eff(env) & HCR_DC);
+
+            cacheattrs->attrs = dc ? 0xff : 0;
+            cacheattrs->shareability = 0;
         }
         *phys_ptr = address;
         *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;

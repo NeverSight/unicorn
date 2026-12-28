@@ -942,6 +942,97 @@ static void test_arm64_invalidate_block_over_pages(void)
     OK(uc_close(uc));
 }
 
+/* What PAR says of the memory: devices and memory without caches are outer
+ * shareable. */
+static void test_arm64_par_attributes(void)
+{
+    static const uint8_t attributes[] = {0xff, 0x00, 0x04, 0x0c,
+                                         0x44, 0x40, 0xbb, 0x00};
+    static const uint8_t shared[] = {0, 1, 1, 1, 1, 1, 0, 1};
+    uc_engine *uc = open_walk(UC_CPU_ARM64_MAX, &granules[0]);
+    uint64_t par;
+
+    for (int i = 0; i < 8 * 4; i++) {
+        const int index = i >> 2, sh = i & 3;
+        const uint64_t want = (uint64_t)attributes[index] << 56 | 0x80000800 |
+                              (uint64_t)(shared[index] ? 2 : sh) << 7;
+
+        write_quad(uc, table_at(3),
+                   0x80000403 | (uint64_t)index << 2 | (uint64_t)sh << 8);
+        par = translate(uc, AtS1E1R, 0);
+        TEST_CHECK(par == want);
+        TEST_MSG("attribute %02x, SH %d: PAR %" PRIx64 ", not %" PRIx64,
+                 attributes[index], sh, par, want);
+    }
+    /* Without translation, and with HCR_EL2.DC in the non-secure state */
+    write_sys(uc, SCTLR_EL1, read_sys(uc, SCTLR_EL1) & ~1ull);
+    par = translate(uc, AtS1E1R, 0x123000);
+    TEST_CHECK(par == 0x123900);
+    TEST_MSG("without translation: PAR %" PRIx64, par);
+    write_sys(uc, SCR_EL3, ScrNS | ScrRW);
+    write_sys(uc, HCR_EL2, 1ull << 31 | 1 << 12);
+    par = translate(uc, AtS1E1R, 0x123000);
+    TEST_CHECK(par == 0xff00000000123a00);
+    TEST_MSG("with HCR_EL2.DC: PAR %" PRIx64, par);
+    OK(uc_close(uc));
+}
+
+/* With HCR_EL2.E2H and TGE the instructions for EL1 and EL0 are about the
+ * regime of EL2 and EL0. */
+static void test_arm64_translate_for_host(void)
+{
+    static const struct {
+        uint32_t code;
+        const char *name;
+    } cases[] = {{0xd5087800, "s1e1r"},  {0xd5087840, "s1e0r"},
+                 {0xd50c7880, "s12e1r"}, {0xd50c78c0, "s12e0r"},
+                 {0xd50c7800, "s1e2r"},  {0xd5087900, "s1e1rp"}};
+
+    for (size_t i = 0; i < COUNT(cases) * 8; i++) {
+        const bool e2h = i & 1, tge = i & 2, pan = i & 4;
+        const uint32_t at = cases[i / 8].code;
+        const bool el2 = at == 0xd50c7800 || (e2h && tge);
+        /* With TGE alone nothing is translated for EL1 and EL0. */
+        const bool flat = at != 0xd50c7800 && tge && !e2h;
+        const bool denied = at == 0xd5087900 && pan && !flat;
+        const uint64_t high = 0xffff000000000000;
+        uc_engine *uc = open_walk(UC_CPU_ARM64_MAX, &granules[0]);
+        uint64_t par, want = flat     ? 0
+                             : denied ? 0x81f
+                             : el2    ? 0x90000000
+                                      : 0x80000000;
+
+        /* Of EL1 the page is at 0x80000000, of EL2 at 0x90000000. */
+        write_quad(uc, table_at(3), 0x80000743);
+        write_quad(uc, table_at(7), 0x90000743);
+        for (int level = 4; level < 7; level++) {
+            write_quad(uc, table_at(level), table_at(level + 1) | 3);
+        }
+        write_sys(uc, SCR_EL3, ScrNS | ScrRW);
+        write_sys(uc, HCR_EL2,
+                  1ull << 31 | (uint64_t)e2h << 34 | (uint64_t)tge << 27);
+        write_sys(uc, TTBR0_EL2, table_at(4));
+        write_sys(uc, TTBR1_EL2, table_at(4));
+        write_sys(uc, TCR_EL2, 2ull << 30 | 16 << 16 | 16);
+        write_sys(uc, SCTLR_EL2, read_sys(uc, SCTLR_EL2) | 1);
+        write_reg(uc, UC_ARM64_REG_PSTATE, EL3h | (uint32_t)pan << 22);
+        par = translate(uc, at, 0);
+        if (!denied) {
+            par &= 0xfffffffff001;
+        }
+        TEST_CHECK(par == want);
+        TEST_MSG("at %s, E2H %d, TGE %d, PAN %d: PAR %" PRIx64 ", not %" PRIx64,
+                 cases[i / 8].name, e2h, tge, pan, par, want);
+        if (el2 && e2h && !denied) {
+            par = translate(uc, at, high) & 0xfffffffff001;
+            TEST_CHECK(par == want);
+            TEST_MSG("at %s, a high address: PAR %" PRIx64 ", not %" PRIx64,
+                     cases[i / 8].name, par, want);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -962,4 +1053,6 @@ TEST_LIST = {
     {"test_arm64_physical_address_size", test_arm64_physical_address_size},
     {"test_arm64_absent_table", test_arm64_absent_table},
     {"test_arm64_invalidate_block_over_pages", test_arm64_invalidate_block_over_pages},
+    {"test_arm64_par_attributes", test_arm64_par_attributes},
+    {"test_arm64_translate_for_host", test_arm64_translate_for_host},
     {NULL, NULL}};
