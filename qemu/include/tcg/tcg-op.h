@@ -1065,6 +1065,14 @@ void tcg_gen_mov_vec(TCGContext *tcg_ctx, TCGv_vec, TCGv_vec);
 void tcg_gen_dup_i32_vec(TCGContext *tcg_ctx, unsigned vece, TCGv_vec, TCGv_i32);
 void tcg_gen_dup_i64_vec(TCGContext *tcg_ctx, unsigned vece, TCGv_vec, TCGv_i64);
 void tcg_gen_dup_mem_vec(TCGContext *tcg_ctx, unsigned vece, TCGv_vec, TCGv_ptr, tcg_target_long);
+#ifdef TARGET_I386
+void tcg_gen_x86_sse(TCGContext *tcg_ctx, unsigned insn, int dst, int src1,
+                     int src2, int size, const void *model);
+void tcg_gen_x86_sse_int(TCGContext *tcg_ctx, TCGv_i64 ret, unsigned insn,
+                         int src, const void *model);
+void tcg_gen_x86_sse_flags(TCGContext *tcg_ctx, TCGv_i32 ret, unsigned insn,
+                           int src1, int src2, const void *model);
+#endif
 void tcg_gen_dup8i_vec(TCGContext *tcg_ctx, TCGv_vec, uint32_t);
 void tcg_gen_dup16i_vec(TCGContext *tcg_ctx, TCGv_vec, uint32_t);
 void tcg_gen_dup32i_vec(TCGContext *tcg_ctx, TCGv_vec, uint32_t);

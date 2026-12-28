@@ -1338,6 +1338,7 @@ if(UNICORN_HAS_X86)
         test_x86_cmpxchg_flags
         test_x86_resume_flag
         test_x86_operand_sizes
+        test_x86_sse_host
         test_x86_null_selectors
         test_x86_segment_limits
         test_x86_segment_write_requests

@@ -204,6 +204,13 @@ typedef uint64_t TCGRegSet;
 #ifndef TCG_TARGET_HAS_v128
 #define TCG_TARGET_HAS_v128             0
 #endif
+#ifndef TCG_TARGET_HAS_x86_sse
+#define TCG_TARGET_HAS_x86_sse          0
+#define TCG_TARGET_MAYBE_x86_sse        0
+#else
+/* TCG_TARGET_HAS_x86_sse asks the processor, this is a constant */
+#define TCG_TARGET_MAYBE_x86_sse        1
+#endif
 #ifndef TCG_TARGET_HAS_v256
 #define TCG_TARGET_HAS_v256             0
 #endif
@@ -1193,7 +1200,41 @@ enum {
     TCG_OPF_NOT_PRESENT  = 0x20,
     /* Instruction operands are vectors.  */
     TCG_OPF_VECTOR       = 0x40,
+    /* Instruction writes to the CPU state beside the globals: it cannot be
+       removed if its outputs are not used.  */
+    TCG_OPF_STATE        = 0x80,
 };
+
+/* The SSE instruction that tcg_gen_x86_sse has the host execute. The lowest
+ * byte is its opcode. */
+enum {
+    X86_SSE_PREFIX_SHIFT = 8, /* 0 for none, 1 for 66, 2 for F3, 3 for F2 */
+    X86_SSE_PREFIX_MASK = 3 << X86_SSE_PREFIX_SHIFT,
+    X86_SSE_0F3A = 1 << 10,  /* the opcode is behind 0F 3A, not 0F */
+    X86_SSE_W = 1 << 11,     /* its integer has 64 bits */
+    X86_SSE_IMM = 1 << 12,   /* it ends with the byte at X86_SSE_IMM_SHIFT */
+    X86_SSE_QUIET = 1 << 13, /* it raises no exception */
+    X86_SSE_IMM_SHIFT = 16,
+    /* What it takes from the first source: nothing, not even as an operand;
+     * nothing that is stored; its lower 64 bits; all of it. */
+    X86_SSE_SRC1_SHIFT = 24,
+    X86_SSE_SRC1_NONE = 0 << X86_SSE_SRC1_SHIFT,
+    X86_SSE_SRC1_ANY = 1 << X86_SSE_SRC1_SHIFT,
+    X86_SSE_SRC1_64 = 2 << X86_SSE_SRC1_SHIFT,
+    X86_SSE_SRC1_ALL = 3 << X86_SSE_SRC1_SHIFT,
+    X86_SSE_SRC1_MASK = 3 << X86_SSE_SRC1_SHIFT,
+    /* a source of 128 bits that perhaps no single store wrote */
+    X86_SSE_SRC1_HALVES = 1 << 26,
+    X86_SSE_SRC2_HALVES = 1 << 27,
+};
+
+/* Its operands: the offsets in the CPU state of the destination and of the
+ * sources, 16 bits each; the size of the result in bytes, 0 for flags; and
+ * the immediate byte, above X86_SSE_WITH_IMM. */
+#define X86_SSE_OPERANDS(dst, src1, src2, size)                               \
+    ((uint64_t)(dst) | (uint64_t)(src1) << 16 | (uint64_t)(src2) << 32 |      \
+     (uint64_t)(size) << 48)
+#define X86_SSE_WITH_IMM (1ULL << 55)
 
 typedef struct TCGOpDef {
     const char *name;

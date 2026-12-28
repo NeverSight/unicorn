@@ -4,6 +4,8 @@
  * Copyright (c) 2008 Fabrice Bellard
  *
  * Modified by NeverD contributors, 2026-12-25: reload_globals.
+ * Modified by NeverD contributors, 2026-12-27: x86_sse, x86_ld_vec and their
+ * kin.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -51,6 +53,14 @@ DEF(br, 0, 0, 1, TCG_OPF_BB_END)
 #endif
 
 DEF(mb, 0, 0, 1, 0)
+
+/* An SSE instruction of the host, see tcg_gen_x86_sse: one that writes to the
+ * CPU state, one that gives an integer, and a comparison that gives flags.
+ * The other outputs are registers to work with. */
+DEF(x86_sse, 2, 0, 3, TCG_OPF_STATE | IMPL(TCG_TARGET_MAYBE_x86_sse))
+DEF(x86_sse_int, 2, 0, 3,
+    TCG_OPF_STATE | TCG_OPF_64BIT | IMPL(TCG_TARGET_MAYBE_x86_sse))
+DEF(x86_sse_flags, 2, 0, 3, TCG_OPF_STATE | IMPL(TCG_TARGET_MAYBE_x86_sse))
 
 DEF(mov_i32, 1, 1, 0, TCG_OPF_NOT_PRESENT)
 DEF(movi_i32, 1, 0, 1, TCG_OPF_NOT_PRESENT)

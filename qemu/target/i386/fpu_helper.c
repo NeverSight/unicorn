@@ -7,6 +7,8 @@
  *  and FRSTOR address and check their image part by part, FXSAVE and
  *  FXRSTOR theirs cell by cell. FSTP of an 80-bit value writes nothing when
  *  a part of its operand faults.
+ *  Modified by NeverD contributors, 2026-12-27: what is left of an SSE
+ *  instruction of the host that raised an exception; MPX in use.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -31,6 +33,10 @@
 #include "exec/cpu_ldst.h"
 #include "fpu/softfloat.h"
 #include "x87-transcendental.h"
+#include "tcg/tcg.h"
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+#include <xmmintrin.h>
+#endif
 
 #define FPU_RC_MASK         0xc00
 #define FPU_RC_NEAR         0x000
@@ -3857,6 +3863,7 @@ void helper_xsetbv(CPUX86State *env, uint32_t ecx, uint64_t mask)
 /* XXX: optimize by storing fptt and fptags in the static cpu state */
 
 #define SSE_DAZ             0x0040
+#define SSE_IM              0x0080
 #define SSE_OM              0x0400
 #define SSE_UM              0x0800
 #define SSE_RC_MASK         0x6000
@@ -3865,6 +3872,7 @@ void helper_xsetbv(CPUX86State *env, uint32_t ecx, uint64_t mask)
 #define SSE_RC_UP           0x4000
 #define SSE_RC_CHOP         0x6000
 #define SSE_FZ              0x8000
+#define SSE_MODES           (SSE_RC_MASK | SSE_DAZ | SSE_FZ)
 
 void update_mxcsr_status(CPUX86State *env)
 {
@@ -3915,6 +3923,13 @@ void update_mxcsr_status(CPUX86State *env)
     } else {
         env->hflags &= ~HF_SIMD_EXC_MASK;
     }
+    env->sse_news = SSE_MODES | (~mxcsr & 0x3f);
+    if (mxcsr & SSE_MODES) {
+        env->hflags |= HF_MXCSR_MASK;
+        env->sse_news |= SSE_IM;
+    } else {
+        env->hflags &= ~HF_MXCSR_MASK;
+    }
 }
 
 /* The MXCSR flags SoftFloat's SSE flags stand for. */
@@ -3944,7 +3959,78 @@ void update_mxcsr_from_sse_status(CPUX86State *env)
 {
     env->mxcsr |=
         sse_mxcsr_flags(env, get_float_exception_flags(&env->sse_status));
+    env->sse_news &= ~(env->mxcsr & 0x3f);
 }
+
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+static void x86_sse_news_begin(CPUX86State *env)
+{
+    if (env->sse_csr & SSE_MODES) {
+        _mm_setcsr(X86_MXCSR_RESET);
+    }
+}
+
+static void x86_sse_news_end(CPUX86State *env)
+{
+    update_mxcsr_from_sse_status(env);
+    if (_mm_getcsr() & env->sse_news) {
+        _mm_setcsr(X86_MXCSR_RESET);
+    }
+}
+
+/*
+ * Does an instruction that translated code let the host execute, and whose
+ * result it has not stored: by the host's flags it raised an exception that
+ * MXCSR does not hold, or they are old; or a callback changed a mode.
+ */
+void x86_sse_news(CPUX86State *env, uint64_t operands, const void *model)
+{
+    char *const state = (char *)env;
+    ZMMReg d;
+
+    x86_sse_news_begin(env);
+    memcpy(&d, state + ((operands >> 16) & 0xffff), 16);
+    if (operands & X86_SSE_WITH_IMM) {
+        ((X86SSEModelImm *)model)(
+            env, &d, (ZMMReg *)(state + ((operands >> 32) & 0xffff)),
+            operands >> 56);
+    } else {
+        ((X86SSEModel *)model)(
+            env, &d, (ZMMReg *)(state + ((operands >> 32) & 0xffff)));
+    }
+    memcpy(state + (operands & 0xffff), &d, (operands >> 48) & 0x7f);
+    x86_sse_news_end(env);
+}
+
+/* The same for one that gives an integer, or flags. */
+uint64_t x86_sse_news_value(CPUX86State *env, uint64_t operands,
+                            const void *model)
+{
+    char *const state = (char *)env;
+    ZMMReg *const s = (ZMMReg *)(state + ((operands >> 32) & 0xffff));
+    /* Translated code may hold a newer value of it in a register. */
+    const target_ulong cc_src = env->cc_src;
+    uint64_t value;
+
+    x86_sse_news_begin(env);
+    switch ((operands >> 48) & 0x7f) {
+    case 4:
+        value = (uint32_t)((X86SSEModel32 *)model)(env, s);
+        break;
+    case 8:
+        value = ((X86SSEModel64 *)model)(env, s);
+        break;
+    default:
+        ((X86SSEModel *)model)(
+            env, (ZMMReg *)(state + ((operands >> 16) & 0xffff)), s);
+        value = env->cc_src;
+        env->cc_src = cc_src;
+        break;
+    }
+    x86_sse_news_end(env);
+    return value;
+}
+#endif
 
 /*
  * Records in MXCSR the exceptions, given as MXCSR flags, that an SSE, AVX

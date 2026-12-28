@@ -20,7 +20,8 @@
  * THE SOFTWARE.
  */
 /* Modified by NeverD contributors, 2026-12-25: the slow paths of questions,
- * tcg_out_question. */
+ * tcg_out_question.
+ * Modified by NeverD contributors, 2026-12-27: those of x86_sse. */
 
 typedef struct TCGLabelQemuLdst {
     bool question;          /* not an access: OI is what to ask uc_ask */
@@ -33,6 +34,12 @@ typedef struct TCGLabelQemuLdst {
     TCGReg datahi_reg;      /* reg index for high word to be loaded or stored */
     tcg_insn_unit *raddr;   /* gen code addr of the next IR of qemu_ld/st IR */
     tcg_insn_unit *label_ptr[2]; /* label pointers to be updated */
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+    uintptr_t sse_model;    /* not an access: the model of an x86_sse, */
+    uint64_t sse_operands;  /* its operands, */
+    int sse_result;         /* the register of its result, or -1, */
+    TCGRegSet sse_live;     /* and the registers its call has to keep */
+#endif
     QSIMPLEQ_ENTRY(TCGLabelQemuLdst) next;
 } TCGLabelQemuLdst;
 
@@ -46,6 +53,9 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
 #ifdef TCG_TARGET_HAS_QUESTIONS
 static void tcg_out_question_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
 #endif
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+static void tcg_out_sse_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
+#endif
 
 static int tcg_out_ldst_finalize(TCGContext *s)
 {
@@ -56,6 +66,11 @@ static int tcg_out_ldst_finalize(TCGContext *s)
 #ifdef TCG_TARGET_HAS_QUESTIONS
         if (lb->question) {
             tcg_out_question_slow_path(s, lb);
+        } else
+#endif
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+        if (lb->sse_model) {
+            tcg_out_sse_slow_path(s, lb);
         } else
 #endif
         if (lb->is_ld
@@ -84,6 +99,9 @@ static inline TCGLabelQemuLdst *new_ldst_label(TCGContext *s)
     TCGLabelQemuLdst *l = tcg_malloc(s, sizeof(*l));
 
     l->question = false;
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+    l->sse_model = 0;
+#endif
     QSIMPLEQ_INSERT_TAIL(&s->ldst_labels, l, next);
 
     return l;

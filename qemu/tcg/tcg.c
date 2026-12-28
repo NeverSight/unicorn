@@ -5,6 +5,8 @@
  * Modified by NeverD contributors, 2026-12-19: cache recovery data and emit TB prefixes.
  * Modified by NeverD contributors, 2026-12-25: take back a part of the code
  * buffer; set a translation aside.
+ * Modified by NeverD contributors, 2026-12-27: operations that change the CPU
+ * state.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1332,6 +1334,11 @@ bool tcg_op_supported(TCGOpcode op)
 
     case INDEX_op_goto_ptr:
         return TCG_TARGET_HAS_goto_ptr;
+
+    case INDEX_op_x86_sse:
+    case INDEX_op_x86_sse_int:
+    case INDEX_op_x86_sse_flags:
+        return TCG_TARGET_HAS_x86_sse;
 
     case INDEX_op_mov_i32:
     case INDEX_op_movi_i32:
@@ -2735,7 +2742,8 @@ static void liveness_pass_1(TCGContext *s)
             /* Test if the operation can be removed because all
                its outputs are dead. We assume that nb_oargs == 0
                implies side effects */
-            if (!(def->flags & TCG_OPF_SIDE_EFFECTS) && nb_oargs != 0) {
+            if (!(def->flags & (TCG_OPF_SIDE_EFFECTS | TCG_OPF_STATE)) &&
+                nb_oargs != 0) {
                 for (i = 0; i < nb_oargs; i++) {
                     if (arg_temp(op->args[i])->state != TS_DEAD) {
                         goto do_not_remove;

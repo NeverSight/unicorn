@@ -4621,6 +4621,212 @@ static void gen_sse_vex_merge_src1(DisasContext *s, int reg, int *op2_offset)
     gen_op_movo(s, dst_offset, offsetof(CPUX86State, xmm_regs[VEX_V(s)]));
 }
 
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+/* The conversions of integers as the others are. */
+static void sse_model_cvtsi2ss(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+{
+    helper_cvtsi2ss(env, d, s->ZMM_L(0));
+}
+
+static void sse_model_cvtsi2sd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+{
+    helper_cvtsi2sd(env, d, s->ZMM_L(0));
+}
+
+static void sse_model_cvtsq2ss(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+{
+    helper_cvtsq2ss(env, d, s->ZMM_Q(0));
+}
+
+static void sse_model_cvtsq2sd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+{
+    helper_cvtsq2sd(env, d, s->ZMM_Q(0));
+}
+
+/* Whether the host may execute SSE instructions of this block. */
+static bool sse_native(DisasContext *s)
+{
+    return TCG_TARGET_HAS_x86_sse &&
+           !(s->flags & (HF_SIMD_EXC_MASK | HF_MXCSR_MASK));
+}
+#endif
+
+/*
+ * Lets the host execute the SSE instruction B of table 1 with the prefix B1,
+ * unless it cannot or is none that computes: then it returns false. REG is
+ * the destination, the operand at SRC2 is where its helper would get it, and
+ * VEX's first source still in its register. IMM is the predicate of a
+ * comparison.
+ */
+static bool gen_sse_native(DisasContext *s, int b, int b1, int reg, int src2,
+                           int imm)
+{
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+#define SSE_NATIVE(op) {helper_ ## op ## ps, helper_ ## op ## pd, \
+                        helper_ ## op ## ss, helper_ ## op ## sd}
+    static X86SSEModel *const models[][4] = {
+        [0x1] = SSE_NATIVE(sqrt),
+        [0x8] = SSE_NATIVE(add),
+        [0x9] = SSE_NATIVE(mul),
+        [0xa] = {helper_cvtps2pd, helper_cvtpd2ps, helper_cvtss2sd,
+                 helper_cvtsd2ss},
+        [0xb] = {helper_cvtdq2ps, helper_cvtps2dq, helper_cvttps2dq},
+        [0xc] = SSE_NATIVE(sub),
+        [0xd] = SSE_NATIVE(min),
+        [0xe] = SSE_NATIVE(div),
+        [0xf] = SSE_NATIVE(max),
+    };
+#undef SSE_NATIVE
+    static X86SSEModel *const doublewords[] = {
+        NULL, helper_cvttpd2dq, helper_cvtdq2pd, helper_cvtpd2dq
+    };
+    static X86SSEModelImm *const compares[] = {
+        helper_cmpps_predicate, helper_cmppd_predicate,
+        helper_cmpss_predicate, helper_cmpsd_predicate
+    };
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const int dst = offsetof(CPUX86State, xmm_regs[reg]);
+    const int src1 = s->prefix & PREFIX_VEX
+                         ? offsetof(CPUX86State, xmm_regs[VEX_V(s)])
+                         : dst;
+    const bool scalar = b1 >= 2 && b != 0x5b && b != 0xe6;
+    unsigned insn = b | b1 << X86_SSE_PREFIX_SHIFT;
+    const void *model = NULL;
+
+    if (!sse_native(s)) {
+        return false;
+    }
+    if (b == 0x2e || b == 0x2f) {
+        static X86SSEModel *const comparisons[][2] = {
+            {helper_ucomiss, helper_ucomisd}, {helper_comiss, helper_comisd}
+        };
+
+        tcg_gen_x86_sse_flags(tcg_ctx, s->tmp2_i32, insn | X86_SSE_SRC1_64,
+                              dst, src2, comparisons[b & 1][b1]);
+        tcg_gen_extu_i32_tl(tcg_ctx, tcg_ctx->cpu_cc_src, s->tmp2_i32);
+        return true;
+    }
+    if (b == 0xc2) {
+        model = compares[b1];
+        insn |= X86_SSE_IMM | (unsigned)imm << X86_SSE_IMM_SHIFT;
+    } else if (b == 0xe6) {
+        model = doublewords[b1];
+    } else if ((b & 0xf0) == 0x50 && (b & 0xf) < ARRAY_SIZE(models)) {
+        model = models[b & 0xf][b1];
+    }
+    if (!model) {
+        return false;
+    }
+
+    if (scalar) {
+        /* Of a double all 64 bits are written, of a single 32. */
+        const bool single = (b1 == 2) != (b == 0x5a);
+        const bool alone = b == 0x51 || b == 0x5a;
+
+        insn |= alone && !single ? X86_SSE_SRC1_ANY : X86_SSE_SRC1_64;
+        tcg_gen_x86_sse(tcg_ctx, insn, dst, src1, src2, 8, model);
+        if (src1 != dst) {
+            gen_op_movq(s, dst + 8, src1 + 8);
+        }
+        return true;
+    }
+    switch (b) {
+    case 0x51:
+    case 0x5b:
+        insn |= X86_SSE_SRC1_NONE | X86_SSE_SRC2_HALVES;
+        break;
+    case 0x5a:
+    case 0xe6:
+        /* CVTPS2PD and CVTDQ2PD read 64 bits. */
+        insn |= X86_SSE_SRC1_NONE;
+        if (model != helper_cvtps2pd && model != helper_cvtdq2pd) {
+            insn |= X86_SSE_SRC2_HALVES;
+        }
+        break;
+    default:
+        insn |= X86_SSE_SRC1_ALL | X86_SSE_SRC1_HALVES | X86_SSE_SRC2_HALVES;
+        break;
+    }
+    if (model == helper_cvtdq2pd) {
+        insn |= X86_SSE_QUIET;
+    }
+    tcg_gen_x86_sse(tcg_ctx, insn, dst, src1, src2, 16, model);
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* CVTSI2SS and CVTSI2SD of the 32 or 64 bits in T0: false for the helper. */
+static bool gen_sse_native_from_int(DisasContext *s, bool is_double, MemOp ot,
+                                    int reg)
+{
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+    static X86SSEModel *const models[][2] = {
+        {sse_model_cvtsi2ss, sse_model_cvtsq2ss},
+        {sse_model_cvtsi2sd, sse_model_cvtsq2sd}
+    };
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const int dst = offsetof(CPUX86State, xmm_regs[reg]);
+    const int src1 = s->prefix & PREFIX_VEX
+                         ? offsetof(CPUX86State, xmm_regs[VEX_V(s)])
+                         : dst;
+    unsigned insn = 0x2a | (is_double ? 3 : 2) << X86_SSE_PREFIX_SHIFT |
+                    (ot == MO_64 ? X86_SSE_W : 0) |
+                    (is_double ? X86_SSE_SRC1_ANY : X86_SSE_SRC1_64);
+
+    if (!sse_native(s)) {
+        return false;
+    }
+    if (is_double && ot != MO_64) {
+        insn |= X86_SSE_QUIET;
+    }
+    tcg_gen_st_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
+                  offsetof(CPUX86State, sse_int));
+    tcg_gen_x86_sse(tcg_ctx, insn, dst, src1, offsetof(CPUX86State, sse_int),
+                    8, models[is_double][ot == MO_64]);
+    if (src1 != dst) {
+        gen_op_movq(s, dst + 8, src1 + 8);
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* CVTSS2SI, CVTSD2SI (B 0x2d) and those that truncate (0x2c), of the scalar
+ * at SRC, into T0: false for the helper. */
+static bool gen_sse_native_to_int(DisasContext *s, int b, bool is_double,
+                                  MemOp ot, int src)
+{
+#ifdef TCG_TARGET_SSE_SLOW_PATH
+    static X86SSEModel32 *const models32[][2] = {
+        {helper_cvttss2si, helper_cvtss2si},
+        {helper_cvttsd2si, helper_cvtsd2si}
+    };
+    static X86SSEModel64 *const models64[][2] = {
+        {helper_cvttss2sq, helper_cvtss2sq},
+        {helper_cvttsd2sq, helper_cvtsd2sq}
+    };
+    const unsigned insn = b | (is_double ? 3 : 2) << X86_SSE_PREFIX_SHIFT |
+                          X86_SSE_SRC1_NONE;
+
+    if (!sse_native(s)) {
+        return false;
+    }
+    if (ot == MO_64) {
+        tcg_gen_x86_sse_int(s->uc->tcg_ctx, s->T0, insn | X86_SSE_W, src,
+                            models64[is_double][b & 1]);
+    } else {
+        tcg_gen_x86_sse_int(s->uc->tcg_ctx, s->T0, insn, src,
+                            models32[is_double][b & 1]);
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 /* One-byte SSE opcodes (sse_op_table1) whose VEX form takes vvvv as src1.
  * comiss/ucomiss (2e/2f) read dst as a pure source and pshufd (70) is
  * 2-operand, so both are excluded; scalar forms (sqrt/cvt) carry src1 into the
@@ -7759,6 +7965,12 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
             ot = mo_64_32(s->dflag);
             gen_ldst_modrm(env, s, modrm, ot, OR_TMP0, 0);
             op1_offset = offsetof(CPUX86State,xmm_regs[reg]);
+            if (gen_sse_native_from_int(s, (b >> 8) & 1, ot, reg)) {
+                if (s->prefix & PREFIX_VEX) {
+                    gen_clear_ymmh(s, reg);
+                }
+                break;
+            }
             if (s->prefix & PREFIX_VEX) {
                 /* The rest of the low 128 bits comes from VEX.vvvv. */
                 gen_op_movo(s, op1_offset,
@@ -7839,6 +8051,11 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
             } else {
                 rm = (modrm & 7) | REX_B(s);
                 op2_offset = offsetof(CPUX86State,xmm_regs[rm]);
+            }
+            if (gen_sse_native_to_int(s, b & 0xff, (b >> 8) & 1, ot,
+                                      op2_offset)) {
+                gen_op_mov_reg_v(s, ot, reg, s->T0);
+                break;
             }
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op2_offset);
             if (ot == MO_32) {
@@ -9453,6 +9670,20 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
             op2_offset = offsetof(CPUX86State,fpregs[rm & 7].mmx);
         }
     }
+    val = 0;
+    if (b == 0xc2) {
+        /* compare insns: the processor ignores the predicate bits above the
+         * three legacy or five VEX ones. */
+        val = x86_ldub_code(env, s) & ((s->prefix & PREFIX_VEX) ? 0x1f : 0x07);
+    }
+    if (is_xmm && gen_sse_native(s, b, b1, reg, op2_offset, val)) {
+        if (b == 0x2e || b == 0x2f) {
+            set_cc_op(s, CC_OP_EFLAGS);
+        } else if (s->prefix & PREFIX_VEX) {
+            gen_clear_ymmh(s, reg);
+        }
+        return;
+    }
     if ((s->prefix & PREFIX_VEX) && is_xmm && sse_vex_3op_table1(b)) {
         gen_sse_vex_merge_src1(s, reg, &op2_offset);
     }
@@ -9480,10 +9711,6 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
             sse_fn_ppi(tcg_ctx, s->ptr0, s->ptr1, tcg_const_i32(tcg_ctx, val));
             break;
         case 0xc2:
-            /* compare insns: the processor ignores the predicate bits
-             * above the three legacy or five VEX ones. */
-            val = x86_ldub_code(env, s) &
-                  ((s->prefix & PREFIX_VEX) ? 0x1f : 0x07);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env, op1_offset);
             tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env, op2_offset);
             gen_sse_compare(s, b1, s->ptr0, s->ptr1, val);
