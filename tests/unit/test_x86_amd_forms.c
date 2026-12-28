@@ -111,6 +111,55 @@ static void test_x86_bit_fields_undefined(void)
     }
 }
 
+static void on_read(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
+                    int64_t value, void *data)
+{
+    *(uint64_t *)data = address;
+}
+
+/* An address relative to RIP counts from the end of the instruction, behind
+ * the byte that names a 3DNow! operation and behind the immediate operand of
+ * TEST, which has two encodings. */
+static void test_x86_rip_relative_ends(void)
+{
+    static const struct {
+        const char *name, *code;
+        size_t size;
+    } cases[] = {
+        {"pfadd mm0, [rip + 0xff8]", "\x0f\x0f\x05\xf8\x0f\0\0\x9e", 8},
+        {"test byte [rip + 0xff9], 0x80", "\xf6\x05\xf9\x0f\0\0\x80", 7},
+        {"test byte [rip + 0xff9], 0x80, second form",
+         "\xf6\x0d\xf9\x0f\0\0\x80", 7},
+        {"test word [rip + 0xff7], 0x80, second form",
+         "\x66\xf7\x0d\xf7\x0f\0\0\x80\0", 9},
+        {"test dword [rip + 0xff6], 0x80, second form",
+         "\xf7\x0d\xf6\x0f\0\0\x80\0\0\0", 10},
+        {"test qword [rip + 0xff5], 0x80, second form",
+         "\x48\xf7\x0d\xf5\x0f\0\0\x80\0\0\0", 11},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uint64_t value = 0x80;
+        uint64_t seen = 0;
+        uint32_t flags = 0;
+        uc_engine *uc = open_code(UC_MODE_64, UC_CPU_X86_PHENOM, cases[i].code,
+                                  cases[i].size);
+        uc_hook hook;
+
+        OK(uc_mem_write(uc, Data, &value, sizeof(value)));
+        OK(uc_emu_start(uc, Code, Code + cases[i].size, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
+        TEST_CHECK(i == 0 || !(flags & 0x40));
+        TEST_MSG("%s: not the value at 0x2000", cases[i].name);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, on_read, &seen, 1, 0));
+        OK(uc_emu_start(uc, Code, Code + cases[i].size, 0, 0));
+        TEST_CHECK(seen == Data);
+        TEST_MSG("%s: reads %llx", cases[i].name, (unsigned long long)seen);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_x86_bit_fields", test_x86_bit_fields},
              {"test_x86_bit_fields_undefined", test_x86_bit_fields_undefined},
+             {"test_x86_rip_relative_ends", test_x86_rip_relative_ends},
              {NULL, NULL}};

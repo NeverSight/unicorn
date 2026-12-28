@@ -32,7 +32,8 @@
  * vectors that are loaded and stored at once; VZEROUPPER and VZEROALL outside
  * 64-bit code.
  * Modified by NeverD contributors, 2026-12-28: the registers and the encodings
- * of EXTRQ and INSERTQ.
+ * of EXTRQ and INSERTQ; the end of a 3DNow! instruction and of the second TEST
+ * counts for an operand relative to RIP.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -9393,6 +9394,7 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
         case 0x70: /* pshufx insn */
         case 0xc6: /* pshufx insn */
         case 0xc2: /* compare insns */
+        case 0x0f: /* 3DNow!: its operation */
             s->rip_offset = 1;
             break;
         default:
@@ -19775,7 +19777,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         rm = (modrm & 7) | REX_B(s);
         op = (modrm >> 3) & 7;
         if (mod != 3) {
-            if (op == 0) {
+            if (op <= 1) { /* TEST has two encodings */
                 s->rip_offset = insn_const_size(ot);
             }
             gen_lea_modrm(env, s, modrm);
