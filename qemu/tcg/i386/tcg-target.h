@@ -22,7 +22,8 @@
  * THE SOFTWARE.
  */
 /* Modified by NeverD contributors, 2026-12-25: TCG_TARGET_HAS_QUESTIONS.
- * Modified by NeverD contributors, 2026-12-27: TCG_TARGET_HAS_x86_sse. */
+ * Modified by NeverD contributors, 2026-12-27: TCG_TARGET_HAS_x86_sse.
+ * Modified by NeverD contributors, 2026-12-28: no 64-bit SHRD. */
 
 #ifndef I386_TCG_TARGET_H
 #define I386_TCG_TARGET_H
@@ -172,7 +173,10 @@ extern bool have_pclmul;
 #define TCG_TARGET_HAS_deposit_i64      1
 #define TCG_TARGET_HAS_extract_i64      1
 #define TCG_TARGET_HAS_sextract_i64     0
-#define TCG_TARGET_HAS_extract2_i64     1
+/* There is SHRD, but with 64 bits the smaller cores of Intel's hybrid
+ * processors take many times as long for it as for two shifts and an OR, and
+ * the larger ones a cycle more. */
+#define TCG_TARGET_HAS_extract2_i64     0
 #define TCG_TARGET_HAS_movcond_i64      1
 #define TCG_TARGET_HAS_add2_i64         1
 #define TCG_TARGET_HAS_sub2_i64         1
