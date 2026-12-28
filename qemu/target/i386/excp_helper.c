@@ -13,7 +13,7 @@
  *  marks the last entry, too, and asks the host's CR4.PSE; the check of a near
  *  branch against the limit of CS is with the segments; reserved bits of
  *  page-table entries by the width of physical addresses, the accessed bit of
- *  a 1 GB page, and CR3 outside of long mode.
+ *  a 1 GB page, and CR3 outside of long mode; a debug exception clears DR7.GD.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -167,6 +167,11 @@ static void QEMU_NORETURN raise_interrupt2(CPUX86State *env, int intno,
     CPUState *cs = env_cpu(env);
 
     if (!is_int) {
+        if (intno == EXCP01_DB) {
+            /* The handler may use the debug registers. A nested system sees
+             * the flag cleared, too, when it takes the exception. */
+            env->dr[7] &= ~(target_ulong)DR7_GD;
+        }
         cpu_svm_check_intercept_param(env, SVM_EXIT_EXCP_BASE + intno,
                                       error_code, retaddr);
         intno = check_exception(env, intno, &error_code, retaddr);
@@ -218,6 +223,7 @@ void QEMU_NORETURN helper_icebp(CPUX86State *env)
     /* Complete the preceding instruction boundary just like gen_eob(). */
     env->hflags &= ~HF_INHIBIT_IRQ_MASK;
     env->eflags &= ~HF_RF_MASK;
+    env->dr[7] &= ~(target_ulong)DR7_GD;
 
     /* ICEBP has its own SVM intercept.  Enter #DB directly so the generic
      * exception path cannot issue a second SVM exception intercept. */

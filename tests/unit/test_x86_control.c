@@ -922,6 +922,231 @@ static void test_x86_invpcid(void)
     }
 }
 
+/* ---- debug registers ---- */
+
+/* What DR6 and DR7 hold, whatever is written, and what they refuse. DR4 and
+ * DR5 are the same registers as long as CR4.DE is 0. */
+static void test_x86_debug_register_values(void)
+{
+    static const struct {
+        const char *name;
+        uc_cpu_x86 model;
+        int place, reg;
+        uint64_t value;
+        bool refused; /* with #GP(0) at the instruction */
+        uint64_t result;
+    } cases[] = {
+        {"DR6, no bit", INTEL, LONG_MODE, 6, 0, false, 0xffff0ff0},
+        {"DR6, all bits", INTEL, LONG_MODE, 6, 0xffffffff, false, 0xffffefff},
+        {"DR6, bit 32", INTEL, LONG_MODE, 6, 1ULL << 32, true, 0},
+        {"DR6, bit 63", INTEL, LONG_MODE, 6, 1ULL << 63, true, 0},
+        {"DR7, no bit", INTEL, LONG_MODE, 7, 0, false, 0x400},
+        {"DR7, but GD", INTEL, LONG_MODE, 7, 0xffffdf00, false, 0xffff0f00},
+        {"DR7, but GD, AMD", AMD, LONG_MODE, 7, 0xffffdf00, false, 0xffff0700},
+        {"DR7, bit 32", INTEL, LONG_MODE, 7, 1ULL << 32, true, 0},
+        {"DR7, bit 63, AMD", AMD, LONG_MODE, 7, 1ULL << 63, true, 0},
+        {"DR4", INTEL, PROTECTED, 4, 0xffffffff, false, 0xffffefff},
+        {"DR5", INTEL, PROTECTED, 5, 0xffffdf00, false, 0xffff0f00},
+        {"DR4, bit 32", INTEL, LONG_MODE, 4, 1ULL << 32, true, 0},
+        {"DR5, bit 32", INTEL, LONG_MODE, 5, 1ULL << 32, true, 0},
+        {"DR3, any address", INTEL, LONG_MODE, 3, 1ULL << 47, false,
+         1ULL << 47},
+    };
+    size_t i;
+    int translated;
+
+    for (i = 0; i < COUNT(cases); i++) {
+        const bool wide = cases[i].place == LONG_MODE;
+        const int reg = cases[i].reg;
+        const int id = UC_X86_REG_DR0 + (reg == 4 || reg == 5 ? reg + 2 : reg);
+        uint8_t code[20];
+        size_t n = 0, at;
+
+        /* mov (r|e)ax, value; mov drN, (r|e)ax; mov (r|e)bx, drN; hlt */
+        if (wide) {
+            code[n++] = 0x48;
+        }
+        code[n++] = 0xb8;
+        memcpy(code + n, &cases[i].value, 8);
+        n += wide ? 8 : 4;
+        at = n;
+        code[n++] = 0x0f;
+        code[n++] = 0x23;
+        code[n++] = (uint8_t)(0xc0 | reg << 3);
+        code[n++] = 0x0f;
+        code[n++] = 0x21;
+        code[n++] = (uint8_t)(0xc3 | reg << 3);
+        code[n++] = 0xf4;
+        for (translated = 0; translated < 2; translated++) {
+            uc_engine *uc = setup(cases[i].place, cases[i].model);
+            const uint64_t before = read_register(uc, id);
+            uint64_t address, after, result;
+            uc_context *context;
+            int number =
+                run(uc, cases[i].place, translated != 0, code, n, &address);
+
+            after = read_register(uc, id);
+            result = read_general(uc, cases[i].place, UC_X86_REG_RBX,
+                                  UC_X86_REG_EBX);
+            if (cases[i].refused) {
+                TEST_CHECK(number == 13 && address == at && after == before);
+            } else {
+                TEST_CHECK(number == -1 && address == n &&
+                           result == cases[i].result &&
+                           after == cases[i].result);
+            }
+            TEST_MSG("%s (%s): exception %d at +%d, reads %llx, the register "
+                     "is %llx",
+                     cases[i].name, translated ? "translated" : "first run",
+                     number, (int)address, (unsigned long long)result,
+                     (unsigned long long)after);
+
+            /* written from outside */
+            write_register(uc, id, cases[i].value);
+            after = read_register(uc, id);
+            TEST_CHECK(cases[i].refused || after == cases[i].result);
+            TEST_MSG("%s, by the API: %llx", cases[i].name,
+                     (unsigned long long)after);
+
+            /* and into a saved state, which then goes in */
+            write_register(uc, id, 0);
+            OK(uc_context_alloc(uc, &context));
+            OK(uc_context_save(uc, context));
+            OK(uc_context_reg_write(context, id, &cases[i].value));
+            OK(uc_context_restore(uc, context));
+            after = read_register(uc, id);
+            TEST_CHECK(cases[i].refused || after == cases[i].result);
+            TEST_MSG("%s, by a context: %llx", cases[i].name,
+                     (unsigned long long)after);
+            OK(uc_context_free(context));
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* The order of the faults of a MOV to or from a debug register. The general
+ * detect fault of DR7.GD comes before the one for the privilege level and
+ * before that for the value; #UD comes before all of them. */
+static void test_x86_debug_register_faults(void)
+{
+    static const struct {
+        const char *name;
+        uint8_t code[4];
+        int place;
+        bool extensions; /* CR4.DE */
+        bool detect;     /* DR7.GD */
+        int number;
+    } cases[] = {
+        {"mov rax, dr0", {0x0f, 0x21, 0xc0}, LONG_MODE, false, true, 1},
+        {"mov dr0, rax", {0x0f, 0x23, 0xc0}, LONG_MODE, false, true, 1},
+        {"mov rax, dr7", {0x0f, 0x21, 0xf8}, LONG_MODE, true, true, 1},
+        {"mov dr7, rax", {0x0f, 0x23, 0xf8}, LONG_MODE, false, true, 1},
+        {"mov dr7, rax", {0x0f, 0x23, 0xf8}, LONG_MODE, false, false, 13},
+        {"mov rax, dr4", {0x0f, 0x21, 0xe0}, LONG_MODE, false, true, 1},
+        {"mov rax, dr4", {0x0f, 0x21, 0xe0}, LONG_MODE, true, true, 6},
+        {"mov dr5, rax", {0x0f, 0x23, 0xe8}, LONG_MODE, true, false, 6},
+        {"lock dr0", {0xf0, 0x0f, 0x21, 0xc0}, LONG_MODE, false, true, 6},
+        {"mov rax, dr8", {0x44, 0x0f, 0x21, 0xc0}, LONG_MODE, false, true, 6},
+        {"mov eax, dr0", {0x0f, 0x21, 0xc0}, PROTECTED, false, true, 1},
+        {"mov eax, dr0", {0x0f, 0x21, 0xc0}, REAL_MODE, false, true, 1},
+        {"mov rax, dr0", {0x0f, 0x21, 0xc0}, LONG_LEVEL3, false, false, 13},
+        {"mov rax, dr0", {0x0f, 0x21, 0xc0}, LONG_LEVEL3, false, true, 1},
+        {"mov dr7, rax", {0x0f, 0x23, 0xf8}, LONG_LEVEL3, false, true, 1},
+        {"mov rax, dr4", {0x0f, 0x21, 0xe0}, LONG_LEVEL3, false, false, 13},
+        {"mov rax, dr4", {0x0f, 0x21, 0xe0}, LONG_LEVEL3, true, false, 6},
+        {"mov dr5, rax", {0x0f, 0x23, 0xe8}, LONG_LEVEL3, true, true, 6},
+    };
+    size_t i;
+    int translated;
+
+    for (i = 0; i < COUNT(cases); i++) {
+        const int place = cases[i].place;
+        const bool wide = place <= LONG_LEVEL3;
+        const uint64_t dr7 = cases[i].detect ? 0x2400 : 0x400;
+        /* a value that DR7 refuses */
+        const uint64_t rax = wide ? 1ULL << 40 : 0x55;
+
+        for (translated = 0; translated < 2; translated++) {
+            uc_engine *uc = setup(place, INTEL);
+            uint64_t address, dr6_after, dr7_after, rax_after;
+            int number;
+
+            if (cases[i].extensions) {
+                write_register(uc, UC_X86_REG_CR4, 0x28);
+            }
+            write_register(uc, UC_X86_REG_DR6, 0xffff4fff);
+            write_register(uc, UC_X86_REG_DR7, dr7);
+            write_register(uc, wide ? UC_X86_REG_RAX : UC_X86_REG_EAX, rax);
+            number = run(uc, place, translated != 0, cases[i].code,
+                         sizeof(cases[i].code), &address);
+            dr6_after = read_register(uc, UC_X86_REG_DR6);
+            dr7_after = read_register(uc, UC_X86_REG_DR7);
+            rax_after = read_general(uc, place, UC_X86_REG_RAX, UC_X86_REG_EAX);
+            /* the fault of DR7.GD says so in DR6, where it clears the bits of
+             * the breakpoints, and lets its handler use the registers */
+            TEST_CHECK(number == cases[i].number && address == 0 &&
+                       rax_after == rax &&
+                       dr6_after == (number == 1 ? 0xffff6ff0 : 0xffff4fff) &&
+                       dr7_after == (number == 1 ? 0x400 : dr7));
+            TEST_MSG("%s at place %d, DE %d, GD %d (%s): exception %d at +%d, "
+                     "DR6 %llx, DR7 %llx",
+                     cases[i].name, place, cases[i].extensions, cases[i].detect,
+                     translated ? "translated" : "first run", number,
+                     (int)address, (unsigned long long)dr6_after,
+                     (unsigned long long)dr7_after);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* Each #DB lets its handler use the debug registers, INT 1 does not. DR6
+ * names the breakpoints that are enabled. */
+static void test_x86_debug_exceptions(void)
+{
+    static const struct {
+        const char *name;
+        uint8_t code[2];
+        uint32_t flags, dr7;
+        int number;
+        uint64_t address, dr6_after, dr7_after;
+    } cases[] = {
+        {"a single step", {0x90, 0x90}, 0x102, 0x2400, 1, 1, 0xffff4ff0, 0x400},
+        {"two breakpoints", {0x90, 0x90}, 2, 0x2424, 1, 1, 0xffff0ff6, 0x424},
+        {"int1", {0xf1, 0x90}, 2, 0x2400, 1, 1, 0xffff0ff0, 0x400},
+        {"int 1", {0xcd, 0x01}, 2, 0x2400, 1, 2, 0xffff0ff0, 0x2400},
+        {"int3", {0xcc, 0x90}, 2, 0x2400, 3, 1, 0xffff0ff0, 0x2400},
+    };
+    size_t i;
+    int k, translated;
+
+    for (i = 0; i < COUNT(cases); i++) {
+        for (translated = 0; translated < 2; translated++) {
+            uc_engine *uc = setup(LONG_MODE, INTEL);
+            uint64_t address, dr6, dr7;
+            int number;
+
+            /* all four at the second byte */
+            for (k = 0; k < 4; k++) {
+                write_register(uc, UC_X86_REG_DR0 + k, CODE + 1);
+            }
+            write_register(uc, UC_X86_REG_DR7, cases[i].dr7);
+            write_register(uc, UC_X86_REG_EFLAGS, cases[i].flags);
+            number = run(uc, LONG_MODE, translated != 0, cases[i].code,
+                         sizeof(cases[i].code), &address);
+            dr6 = read_register(uc, UC_X86_REG_DR6);
+            dr7 = read_register(uc, UC_X86_REG_DR7);
+            TEST_CHECK(number == cases[i].number &&
+                       address == cases[i].address &&
+                       dr6 == cases[i].dr6_after && dr7 == cases[i].dr7_after);
+            TEST_MSG("%s (%s): exception %d at +%d, DR6 %llx, DR7 %llx",
+                     cases[i].name, translated ? "translated" : "first run",
+                     number, (int)address, (unsigned long long)dr6,
+                     (unsigned long long)dr7);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {
     {"test_x86_cr0_values", test_x86_cr0_values},
     {"test_x86_cr3_values", test_x86_cr3_values},
@@ -941,5 +1166,8 @@ TEST_LIST = {
     {"test_x86_umip", test_x86_umip},
     {"test_x86_pcide", test_x86_pcide},
     {"test_x86_invpcid", test_x86_invpcid},
+    {"test_x86_debug_register_values", test_x86_debug_register_values},
+    {"test_x86_debug_register_faults", test_x86_debug_register_faults},
+    {"test_x86_debug_exceptions", test_x86_debug_exceptions},
     {NULL, NULL},
 };

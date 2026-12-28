@@ -19,7 +19,8 @@
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
  * code segment: cs_key and what is worked out from it; x86_seg_bounds_of;
  * names of flags of CR0 and CR4, and which addresses a register takes; the
- * masks of physical addresses that nobody uses are gone.
+ * masks of physical addresses that nobody uses are gone; what DR6 and DR7 hold
+ * after a write.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -355,11 +356,14 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define DR6_BS          (1 << 14)
 #define DR6_BT          (1 << 15)
 #define DR6_FIXED_1     0xffff0ff0
+#define DR6_FIXED_0     0x00001000
 
 #define DR7_GD          (1 << 13)
 #define DR7_TYPE_SHIFT  16
 #define DR7_LEN_SHIFT   18
 #define DR7_FIXED_1     0x00000400
+#define DR7_FIXED_0     0x0000d000
+#define DR7_RTM         (1 << 11)
 #define DR7_GLOBAL_BP_MASK   0xaa
 #define DR7_LOCAL_BP_MASK    0x55
 #define DR7_MAX_BP           4
@@ -3072,6 +3076,29 @@ void breakpoint_handler(CPUState *cs);
 void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0);
 void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3);
 void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4);
+/* What a debug register holds after a write: some bits of DR6 and of DR7
+ * read as 1 whatever is written, others as 0. */
+static inline target_ulong x86_dr_fixed_bits(int reg, target_ulong value)
+{
+    switch (reg) {
+    case 6:
+        return ((uint32_t)value | DR6_FIXED_1) & ~DR6_FIXED_0;
+    case 7:
+        return ((uint32_t)value | DR7_FIXED_1) & ~DR7_FIXED_0;
+    default:
+        return value;
+    }
+}
+/* Bit 11 of DR7 reads as 0, too, on AMD's processors; Intel's hold it, also
+ * those without RTM. Not for the state of a context, which has no model. */
+static inline target_ulong x86_dr_value(CPUX86State *env, int reg,
+                                        target_ulong value)
+{
+    if (reg == 7 && !IS_INTEL_CPU(env)) {
+        value &= ~DR7_RTM;
+    }
+    return x86_dr_fixed_bits(reg, value);
+}
 void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7);
 void cpu_x86_drop_breakpoints(CPUX86State *env);
 void cpu_x86_arm_breakpoints(CPUX86State *env);

@@ -17,7 +17,8 @@
  * while the segments an engine begins with are in use.
  * Modified by NeverD contributors, 2026-12-27: release_common frees the TLB.
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
- * code segment: EIP of an address and the other way. */
+ * code segment: EIP of an address and the other way; reserved bits of debug
+ * registers in a saved context. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -1651,14 +1652,16 @@ static uc_err x86_context_write(CPUX86State *env, int mode, unsigned int regid,
     case UC_X86_REG_DR5:
     case UC_X86_REG_DR6:
     case UC_X86_REG_DR7:
-        /* stored: a context has no breakpoints, and the restore arms what
-         * DR7 enables */
+        /* stored: a context has no breakpoints and no model, and the restore
+         * arms what DR7 enables and clears the bit that the model lacks */
         if (mode == UC_MODE_64) {
             CHECK_REG_TYPE(uint64_t);
-            env->dr[regid - UC_X86_REG_DR0] = ldq_he_p(value);
+            env->dr[regid - UC_X86_REG_DR0] =
+                x86_dr_fixed_bits(regid - UC_X86_REG_DR0, ldq_he_p(value));
         } else {
             CHECK_REG_TYPE(uint32_t);
-            env->dr[regid - UC_X86_REG_DR0] = ldl_he_p(value);
+            env->dr[regid - UC_X86_REG_DR0] =
+                x86_dr_fixed_bits(regid - UC_X86_REG_DR0, ldl_he_p(value));
         }
         return ret;
     case UC_X86_REG_CS:
@@ -1927,6 +1930,7 @@ static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
         memset(env->xtiledata, 0, sizeof(env->xtiledata));
     }
     x86_context_copy(env, saved, context->context_size);
+    env->dr[7] = x86_dr_value(env, 7, env->dr[7]);
     if (unlikely(carries || (env->dr[7] & 0xff))) {
         cpu_x86_arm_breakpoints(env);
     }

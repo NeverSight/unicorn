@@ -6,6 +6,9 @@
  *  what STI has held back. A context restore takes the breakpoints of the
  *  debug registers down and arms them again, and a debug register written
  *  through the register API keeps its breakpoint in step.
+ *  Modified by NeverD contributors, 2026-12-28: the faults of MOV to and from
+ *  debug registers in the order of the processor, DR7.GD, reserved bits,
+ *  enabled breakpoints in DR6.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -174,7 +177,7 @@ void cpu_x86_write_dr(CPUX86State *env, int reg, target_ulong value)
         cpu_x86_update_dr7(env, value);
         break;
     default:
-        env->dr[reg] = value;
+        env->dr[reg] = x86_dr_value(env, reg, value);
         break;
     }
 }
@@ -185,7 +188,7 @@ void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7)
     int iobpt = 0;
     int i;
 
-    new_dr7 |= DR7_FIXED_1;
+    new_dr7 = x86_dr_value(env, 7, new_dr7);
 
     /* If nothing is changing except the global/local enable bits,
        then we can make the change more efficient.  */
@@ -249,11 +252,11 @@ static bool check_hw_breakpoints(CPUX86State *env, bool force_dr6_update)
         case DR7_TYPE_IO_RW:
             break;
         }
-        if (bp_match || wp_match) {
+        /* Those that are not enabled may be reported, too, says Intel's
+         * manual. AMD's does not allow it, and Intel's processors do not. */
+        if ((bp_match || wp_match) && hw_breakpoint_enabled(env->dr[7], reg)) {
             dr6 |= 1ULL << reg;
-            if (hw_breakpoint_enabled(env->dr[7], reg)) {
-                hit_enabled = true;
-            }
+            hit_enabled = true;
         }
     }
 
@@ -310,58 +313,45 @@ void helper_rechecking_single_step(CPUX86State *env)
     }
 }
 
+/* What refuses a MOV to or from a debug register at any privilege level, in
+ * the order of the processor: #UD for DR4 and DR5 with CR4.DE, then #DB for
+ * all of them with DR7.GD, then #GP outside of level 0. Without CR4.DE DR4
+ * and DR5 are DR6 and DR7: returns the register that is meant. */
+static int x86_check_dr(CPUX86State *env, int reg, uintptr_t retaddr)
+{
+    if (reg == 4 || reg == 5) {
+        if (env->cr[4] & CR4_DE_MASK) {
+            raise_exception_ra(env, EXCP06_ILLOP, retaddr);
+        }
+        reg += 2;
+    }
+    if (env->dr[7] & DR7_GD) {
+        env->dr[6] = (env->dr[6] & ~0xf) | DR6_BD;
+        raise_exception_ra(env, EXCP01_DB, retaddr);
+    }
+    if (env->hflags & HF_CPL_MASK) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+    }
+    return reg;
+}
+
 void helper_set_dr(CPUX86State *env, int reg, target_ulong t0)
 {
-    switch (reg) {
-    case 0: case 1: case 2: case 3:
-        if (hw_breakpoint_enabled(env->dr[7], reg)
-            && hw_breakpoint_type(env->dr[7], reg) != DR7_TYPE_IO_RW) {
-            hw_breakpoint_remove(env, reg);
-            env->dr[reg] = t0;
-            hw_breakpoint_insert(env, reg);
-        } else {
-            env->dr[reg] = t0;
-        }
-        return;
-    case 4:
-        if (env->cr[4] & CR4_DE_MASK) {
-            break;
-        }
-        /* fallthru */
-    case 6:
-        env->dr[6] = t0 | DR6_FIXED_1;
-        return;
-    case 5:
-        if (env->cr[4] & CR4_DE_MASK) {
-            break;
-        }
-        /* fallthru */
-    case 7:
-        cpu_x86_update_dr7(env, t0);
-        return;
+    const int meant = x86_check_dr(env, reg, GETPC());
+
+    if (meant >= 6 && (uint64_t)t0 >> 32) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
     }
-    raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
+    cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_DR0 + reg, 0, GETPC());
+    cpu_x86_write_dr(env, meant, t0);
 }
 
 target_ulong helper_get_dr(CPUX86State *env, int reg)
 {
-    switch (reg) {
-    case 0: case 1: case 2: case 3: case 6: case 7:
-        return env->dr[reg];
-    case 4:
-        if (env->cr[4] & CR4_DE_MASK) {
-            break;
-        } else {
-            return env->dr[6];
-        }
-    case 5:
-        if (env->cr[4] & CR4_DE_MASK) {
-            break;
-        } else {
-            return env->dr[7];
-        }
-    }
-    raise_exception_err_ra(env, EXCP06_ILLOP, 0, GETPC());
+    const int meant = x86_check_dr(env, reg, GETPC());
+
+    cpu_svm_check_intercept_param(env, SVM_EXIT_READ_DR0 + reg, 0, GETPC());
+    return env->dr[meant];
 }
 
 /* Check if Port I/O is trapped by a breakpoint.  */

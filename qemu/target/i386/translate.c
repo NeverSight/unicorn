@@ -39,7 +39,8 @@
  * registers that do not exist, and WRMSR ends its block; the instructions that
  * CR4.UMIP keeps from programs; 32-bit results are extended in place;
  * CMPXCHG8B and CMPXCHG16B in generated code; instructions that read and write
- * back ask for the right to write first.
+ * back ask for the right to write first; the helpers of MOV to and from debug
+ * registers check the privilege level.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -23875,12 +23876,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (reg >= 8) {
                 goto illegal_op;
             }
-            if (s->cpl != 0) {
-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
-                break;
-            }
+            /* The helpers check the privilege level, too: other faults come
+             * before the one for it. */
             if (b & 2) {
-                gen_svm_check_intercept(s, pc_start, SVM_EXIT_WRITE_DR0 + reg);
                 gen_op_mov_v_reg(s, ot, s->T0, rm);
                 gen_extu(tcg_ctx, ot, s->T0);
                 tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, reg);
@@ -23888,7 +23886,6 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                 gen_jmp_im(s, s->pc - s->cs_base);
                 gen_eob(s);
             } else {
-                gen_svm_check_intercept(s, pc_start, SVM_EXIT_READ_DR0 + reg);
                 tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, reg);
                 gen_helper_get_dr(tcg_ctx, s->T0, tcg_ctx->cpu_env, s->tmp2_i32);
                 gen_op_mov_reg_v(s, ot, rm, s->T0);

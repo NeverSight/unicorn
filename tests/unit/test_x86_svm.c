@@ -187,6 +187,72 @@ static void test_x86_nested_large_page(void)
     OK(uc_close(uc));
 }
 
+/* A guest starts with the breakpoints of its own DR7, not with those that the
+ * host has enabled. */
+static void test_x86_nested_breakpoints(void)
+{
+    static const char code[] = "\x90\x90\xf4"; /* nop; nop; hlt */
+    const guest_state g = {0, 0x11, 0, 0, 0xc9b};
+
+    for (int guest = 0; guest < 2; guest++) {
+        uc_engine *uc = open_host(UC_MODE_32, 0, &g, code, sizeof(code) - 1);
+        int number = -1;
+        uint64_t pc;
+        uc_hook hook;
+
+        set_reg(uc, UC_X86_REG_DR0, Guest + 1);
+        set_reg(uc, UC_X86_REG_DR7, guest ? 0x400 : 0x401);
+        put(uc, Control + 0x560, guest ? 0x401 : 0x400, 8);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, &number, 1, 0));
+        OK(uc_emu_start(uc, Host, 0, 0, 0));
+        pc = get_reg(uc, UC_X86_REG_EIP);
+        TEST_CHECK(number == (guest ? 1 : -1) && pc == Guest + (guest ? 1 : 3));
+        TEST_MSG("enabled by the %s: interrupt %x at +%d",
+                 guest ? "guest" : "host", number, (int)(pc - Guest));
+        OK(uc_close(uc));
+    }
+}
+
+/* The faults of a MOV to a debug register come before its intercept. */
+static void test_x86_intercepted_debug_register(void)
+{
+    static const char code[] = "\x0f\x23\xf8\xf4"; /* mov dr7, rax; hlt */
+    static const struct {
+        uint64_t rax, dr7;
+        int number;
+    } cases[] = {
+        {0, 0x400, 0x137},       /* the exit for a write of DR7 */
+        {1ULL << 32, 0x400, 13}, /* #GP(0) */
+        {0, 0x2400, 1},          /* #DB for DR7.GD */
+    };
+    const guest_state g = {LongMode, 0x80000011, Tables, 0x20, 0xa9b};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uc_engine *uc =
+            open_host(UC_MODE_64, LongMode, &g, code, sizeof(code) - 1);
+        int number = -1;
+        uint64_t pc;
+        uc_hook hook;
+
+        put(uc, Control + 6, 1 << 7, 2);
+        put(uc, Control + 0x560, cases[i].dr7, 8);
+        put(uc, Control + 0x5f8, cases[i].rax, 8);
+        put(uc, Tables, (Tables + 0x1000) | 7, 8);
+        put(uc, Tables + 0x1000, 0x87, 8); /* a page of 1 GB */
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, &number, 1, 0));
+        OK(uc_emu_start(uc, Host, 0, 0, 0));
+        pc = get_reg(uc, UC_X86_REG_RIP);
+        TEST_CHECK(number == cases[i].number && pc == Guest);
+        TEST_MSG("rax %llx, DR7 %llx: interrupt %x at +%d",
+                 (unsigned long long)cases[i].rax,
+                 (unsigned long long)cases[i].dr7, number, (int)(pc - Guest));
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_x86_nested_tables", test_x86_nested_tables},
              {"test_x86_nested_large_page", test_x86_nested_large_page},
+             {"test_x86_nested_breakpoints", test_x86_nested_breakpoints},
+             {"test_x86_intercepted_debug_register",
+              test_x86_intercepted_debug_register},
              {NULL, NULL}};

@@ -17,7 +17,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-28: VMRUN keeps the host's CR4.PSE
-   for the nested page tables. */
+   for the nested page tables; VMRUN arms the breakpoints of the guest. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -242,8 +242,9 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
                                 env->vm_vmcb + offsetof(struct vmcb, save.rsp));
     env->regs[R_EAX] = x86_ldq_phys(cs,
                                 env->vm_vmcb + offsetof(struct vmcb, save.rax));
-    env->dr[7] = x86_ldq_phys(cs,
-                          env->vm_vmcb + offsetof(struct vmcb, save.dr7));
+    /* with the breakpoints that it enables */
+    cpu_x86_update_dr7(
+        env, x86_ldq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.dr7)));
     env->dr[6] = x86_ldq_phys(cs,
                           env->vm_vmcb + offsetof(struct vmcb, save.dr6));
 
