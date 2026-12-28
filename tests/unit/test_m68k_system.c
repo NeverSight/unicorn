@@ -151,8 +151,203 @@ static void test_m68k_cas2_one_register(void)
     }
 }
 
+typedef struct Taken {
+    unsigned calls;
+    uint32_t number[16], pc[16];
+} Taken;
+
+static void on_interrupt(uc_engine *uc, uint32_t number, void *user_data)
+{
+    Taken *taken = user_data;
+
+    if (taken->calls < COUNT(taken->number)) {
+        taken->number[taken->calls] = number;
+        taken->pc[taken->calls] = read_reg(uc, UC_M68K_REG_PC);
+    }
+    taken->calls++;
+}
+
+static void stop_at_interrupt(uc_engine *uc, uint32_t number, void *user_data)
+{
+    on_interrupt(uc, number, user_data);
+    OK(uc_emu_stop(uc));
+}
+
+/* MOVEC knows the registers of its model. Every other code is an illegal
+ * instruction, in both directions. */
+static void test_m68k_control_registers_of_models(void)
+{
+    enum { IllegalInstruction = 4 };
+    static const struct {
+        int model;
+        uint32_t low, high; /* a bit for each of 000-008 and 800-808 */
+    } rows[] = {
+        /* SFC, DFC, CACR; USP, VBR, CAAR, MSP, ISP */
+        {UC_CPU_M68K_M68020, 0x007, 0x01f},
+        {UC_CPU_M68K_M68030, 0x007, 0x01f},
+        /* and TC, ITT0, ITT1, DTT0, DTT1; no CAAR; MMUSR, URP, SRP */
+        {UC_CPU_M68K_M68040, 0x0ff, 0x0fb},
+        /* and BUSCR; no MSP, ISP and MMUSR; PCR */
+        {UC_CPU_M68K_M68060, 0x1ff, 0x1c3},
+    };
+
+    for (size_t i = 0; i < COUNT(rows) * 2 * 2 * 9; i++) {
+        const size_t row = i / 36;
+        const bool high = i / 18 % 2, to = i / 9 % 2;
+        const int reg = i % 9;
+        const bool there = (high ? rows[row].high : rows[row].low) >> reg & 1;
+        /* movec %d1, reg or reg, %d1 */
+        const uint8_t code[] = {0x4e, 0x7a + to, high ? 0x18 : 0x10, reg};
+        uc_engine *uc = open_model(rows[row].model, code, sizeof(code));
+        Taken taken = {0};
+        uc_hook hook;
+
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1,
+                       0));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        TEST_CHECK(taken.calls == (there ? 0 : 1) &&
+                   (there || (taken.number[0] == IllegalInstruction &&
+                              taken.pc[0] == Code)));
+        TEST_MSG("model %d, movec %s %x: %u exceptions, the first %u at %x",
+                 rows[row].model, to ? "to" : "from", (high ? 0x800 : 0) + reg,
+                 taken.calls, taken.number[0], taken.pc[0]);
+        OK(uc_close(uc));
+    }
+}
+
+/* What a control register keeps of a value. The bits of CACR that clear the
+ * caches are read as zeros. */
+static void test_m68k_control_register_bits(void)
+{
+    static const struct {
+        int model;
+        uint16_t reg;
+        uint32_t value, kept;
+    } rows[] = {
+        {UC_CPU_M68K_M68020, 0x002, 0xffffffff, 0x00000003},
+        {UC_CPU_M68K_M68030, 0x002, 0xffffffff, 0x00003313},
+        {UC_CPU_M68K_M68040, 0x002, 0xffffffff, 0x80008000},
+        {UC_CPU_M68K_M68060, 0x002, 0xffffffff, 0xf880e000},
+        {UC_CPU_M68K_M68020, 0x802, 0x12345678, 0x12345678},
+        {UC_CPU_M68K_M68030, 0x802, 0x12345678, 0x12345678},
+        {UC_CPU_M68K_M68060, 0x008, 0xffffffff, 0xf0000000},
+        {UC_CPU_M68K_M68060, 0x808, 0x00000000, 0x04300000},
+        {UC_CPU_M68K_M68060, 0x808, 0xffffffff, 0x04300083},
+    };
+
+    for (size_t i = 0; i < COUNT(rows); i++) {
+        /* movec %d1, reg; movec reg, %d2 */
+        const uint8_t code[] = {
+            0x4e, 0x7b, 0x10 | rows[i].reg >> 8, rows[i].reg & 0xff,
+            0x4e, 0x7a, 0x20 | rows[i].reg >> 8, rows[i].reg & 0xff};
+        uc_engine *uc = open_model(rows[i].model, code, sizeof(code));
+        uint32_t d2;
+
+        write_reg(uc, UC_M68K_REG_D1, rows[i].value);
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        d2 = read_reg(uc, UC_M68K_REG_D2);
+        TEST_CHECK(d2 == rows[i].kept);
+        TEST_MSG("model %d, register %x: %x of %x", rows[i].model, rows[i].reg,
+                 d2, rows[i].value);
+        if (rows[i].reg == 0x002) {
+            write_reg(uc, UC_M68K_REG_CR_CACR, 0);
+            write_reg(uc, UC_M68K_REG_CR_CACR, rows[i].value);
+            TEST_CHECK(read_reg(uc, UC_M68K_REG_CR_CACR) == rows[i].kept);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* DFP of the 68060's PCR switches the floating-point unit off: its
+ * instructions are line F exceptions. */
+static void test_m68k_floating_point_off(void)
+{
+    enum { LineF = 11 };
+    static const struct {
+        const char *name;
+        uint8_t code[4];
+        int length;
+    } rows[] = {
+        {"fmove.x %fp0, %fp1", {0xf2, 0x00, 0x00, 0x80}, 4},
+        {"fnop", {0xf2, 0x80, 0x00, 0x00}, 4},
+    };
+
+    for (size_t i = 0; i < 2 * COUNT(rows); i++) {
+        const bool off = i % 2;
+        const int length = rows[i / 2].length;
+        uint8_t code[8] = {0x4e, 0x7b, 0x18, 0x08}; /* movec %d1, %pcr */
+        Taken taken = {0};
+        uc_engine *uc;
+        uc_hook hook;
+
+        memcpy(code + 4, rows[i / 2].code, length);
+        uc = open_model(UC_CPU_M68K_M68060, code, sizeof(code));
+        write_reg(uc, UC_M68K_REG_A0, Data);
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1,
+                       0));
+        /* on, and then on or off: the same code is right for both */
+        write_reg(uc, UC_M68K_REG_D1, 0);
+        OK(uc_emu_start(uc, Code, Code + 4 + length, 0, 0));
+        TEST_CHECK(taken.calls == 0);
+        write_reg(uc, UC_M68K_REG_D1, off ? 2 : 0);
+        OK(uc_emu_start(uc, Code, Code + 4 + length, 0, 0));
+        TEST_CHECK(taken.calls == off && (!off || (taken.number[0] == LineF &&
+                                                   taken.pc[0] == Code + 4)));
+        TEST_MSG("%s, FPU %s: %u exceptions, the first %u at %x",
+                 rows[i / 2].name, off ? "off" : "on", taken.calls,
+                 taken.number[0], taken.pc[0]);
+        OK(uc_close(uc));
+    }
+}
+
+/* The vector base register has a name in the API, which knew nothing of it. */
+static void test_m68k_vector_base(void)
+{
+    /* movec %vbr, %d2; movec %d1, %vbr */
+    static const uint8_t code[] = {0x4e, 0x7a, 0x28, 0x01,
+                                   0x4e, 0x7b, 0x18, 0x01};
+    uc_engine *uc = open_model(UC_CPU_M68K_M68040, code, sizeof(code));
+
+    write_reg(uc, UC_M68K_REG_CR_VBR, 0x1234);
+    write_reg(uc, UC_M68K_REG_D1, 0x5678);
+    TEST_CHECK(read_reg(uc, UC_M68K_REG_CR_VBR) == 0x1234);
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+    TEST_CHECK(read_reg(uc, UC_M68K_REG_D2) == 0x1234);
+    TEST_CHECK(read_reg(uc, UC_M68K_REG_CR_VBR) == 0x5678);
+    OK(uc_close(uc));
+}
+
+/* The start-up code of a ColdFire says where its memories and peripherals
+ * are, with registers that can only be written. */
+static void test_m68k_coldfire_base_registers(void)
+{
+    static const int models[] = {UC_CPU_M68K_M5206, UC_CPU_M68K_M5208,
+                                 UC_CPU_M68K_CFV4E, UC_CPU_M68K_ANY};
+    static const uint8_t regs[] = {0x00, 0x01, 0x04, 0x05, 0x0d, 0x0e, 0x0f};
+
+    for (size_t i = 0; i < COUNT(models) * COUNT(regs); i++) {
+        /* movec %d1, reg; moveq #7, %d0 */
+        const uint8_t code[] = {0x4e, 0x7b, 0x1c, regs[i % COUNT(regs)],
+                                0x70, 0x07};
+        uc_engine *uc = open_model(models[i / COUNT(regs)], code, sizeof(code));
+        uc_err err;
+
+        write_reg(uc, UC_M68K_REG_D1, 0x20000001);
+        err = uc_emu_start(uc, Code, Code + sizeof(code), 0, 0);
+        TEST_CHECK(err == UC_ERR_OK && read_reg(uc, UC_M68K_REG_D0) == 7);
+        TEST_MSG("model %d, register c%02x: %s", models[i / COUNT(regs)],
+                 code[3], uc_strerror(err));
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_m68k_move_to_sr_changes_stack", test_m68k_move_to_sr_changes_stack},
     {"test_m68k_macsr_to_ccr", test_m68k_macsr_to_ccr},
     {"test_m68k_cas2_one_register", test_m68k_cas2_one_register},
+    {"test_m68k_control_registers_of_models", test_m68k_control_registers_of_models},
+    {"test_m68k_control_register_bits", test_m68k_control_register_bits},
+    {"test_m68k_floating_point_off", test_m68k_floating_point_off},
+    {"test_m68k_vector_base", test_m68k_vector_base},
+    {"test_m68k_coldfire_base_registers", test_m68k_coldfire_base_registers},
     {NULL, NULL}};

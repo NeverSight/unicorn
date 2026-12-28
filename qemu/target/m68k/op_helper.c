@@ -203,6 +203,7 @@ static void cf_interrupt_all(CPUM68KState *env, int is_hw)
         env->sr = (env->sr & ~SR_I) | (env->pending_level << SR_I_SHIFT);
         env->sr &= ~SR_M;
     }
+    cpu_m68k_update_tb_flags(env);
     m68k_switch_sp(env);
     sp = env->aregs[7];
     fmt |= (sp & 3) << 28;

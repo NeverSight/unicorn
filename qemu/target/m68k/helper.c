@@ -23,7 +23,8 @@
    modelled is an illegal instruction; m68k_active_stack; the bits of SR
    that a model has. */
 /* Modified by NeverD contributors, 2026-12-27: the table search, the
-   transparent registers and PTEST after the manual of the 68040. */
+   transparent registers and PTEST after the manual of the 68040; the control
+   registers that MOVEC has on each model. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -47,8 +48,7 @@ void HELPER(cf_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
 {
     switch (reg) {
     case M68K_CR_CACR:
-        env->cacr = val;
-        m68k_switch_sp(env);
+        cpu_m68k_set_cacr(env, val);
         break;
     case M68K_CR_ACR0:
     case M68K_CR_ACR1:
@@ -59,10 +59,76 @@ void HELPER(cf_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
     case M68K_CR_VBR:
         env->vbr = val;
         break;
+    case M68K_CR_ROMBAR0:
+    case M68K_CR_ROMBAR1:
+    case M68K_CR_RAMBAR0:
+    case M68K_CR_RAMBAR1:
+    case M68K_CR_EDRAMBAR:
+    case M68K_CR_SECMBAR:
+    case M68K_CR_MBAR:
+        /* Where the memories and the peripherals of the chip are: here the
+         * one that runs the program maps them. The registers cannot be
+         * read. */
+        break;
     /* TODO: Implement control registers.  */
     default:
         no_control_register(env, GETPC());
     }
+}
+
+/* The cache control register, without the bits that clear something and are
+ * read as zeros. */
+void cpu_m68k_set_cacr(CPUM68KState *env, uint32_t val)
+{
+    if (m68k_feature(env, M68K_FEATURE_M68020)) {
+        val &= 0x00000003;
+    } else if (m68k_feature(env, M68K_FEATURE_M68030)) {
+        val &= 0x00003313;
+    } else if (m68k_feature(env, M68K_FEATURE_M68040)) {
+        val &= 0x80008000;
+    } else if (m68k_feature(env, M68K_FEATURE_M68060)) {
+        val &= 0xf880e000;
+    } else if (!m68k_feature(env, M68K_FEATURE_CF_ISA_A)) {
+        return; /* the 68000 has none */
+    }
+    env->cacr = val;
+    m68k_switch_sp(env);
+}
+
+/* Whether MOVEC of a 680x0 knows the control register. Every other code is an
+ * illegal instruction (M68000PRM and, for the 68060, MC68060UM). */
+static bool m68k_has_control_register(CPUM68KState *env, uint32_t reg)
+{
+    const bool is_060 = m68k_feature(env, M68K_FEATURE_M68060);
+    const bool is_040_060 = is_060 || m68k_feature(env, M68K_FEATURE_M68040);
+
+    switch (reg) {
+    case M68K_CR_SFC:
+    case M68K_CR_DFC:
+    case M68K_CR_USP:
+    case M68K_CR_VBR:
+    case M68K_CR_CACR:
+        return true;
+    case M68K_CR_CAAR:
+        return !is_040_060;
+    case M68K_CR_MSP:
+    case M68K_CR_ISP:
+        return !is_060;
+    case M68K_CR_MMUSR:
+        return is_040_060 && !is_060;
+    case M68K_CR_TC:
+    case M68K_CR_ITT0:
+    case M68K_CR_ITT1:
+    case M68K_CR_DTT0:
+    case M68K_CR_DTT1:
+    case M68K_CR_URP:
+    case M68K_CR_SRP:
+        return is_040_060;
+    case M68K_CR_BUSCR:
+    case M68K_CR_PCR:
+        return is_060;
+    }
+    return false;
 }
 
 /*
@@ -88,29 +154,30 @@ static uint32_t root_mask(CPUM68KState *env)
 
 void HELPER(m68k_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
 {
+    if (!m68k_has_control_register(env, reg)) {
+        no_control_register(env, GETPC());
+    }
+
     switch (reg) {
     /* MC680[1234]0 */
     case M68K_CR_SFC:
         env->sfc = val & 7;
+        cpu_m68k_update_tb_flags(env);
         return;
     case M68K_CR_DFC:
         env->dfc = val & 7;
+        cpu_m68k_update_tb_flags(env);
         return;
     case M68K_CR_VBR:
         env->vbr = val;
         return;
     /* MC680[2346]0 */
     case M68K_CR_CACR:
-        if (m68k_feature(env, M68K_FEATURE_M68020)) {
-            env->cacr = val & 0x0000000f;
-        } else if (m68k_feature(env, M68K_FEATURE_M68030)) {
-            env->cacr = val & 0x00003f1f;
-        } else if (m68k_feature(env, M68K_FEATURE_M68040)) {
-            env->cacr = val & 0x80008000;
-        } else if (m68k_feature(env, M68K_FEATURE_M68060)) {
-            env->cacr = val & 0xf8e0e000;
-        }
-        m68k_switch_sp(env);
+        cpu_m68k_set_cacr(env, val);
+        return;
+    /* MC680[23]0 */
+    case M68K_CR_CAAR:
+        env->caar = val;
         return;
     /* MC680[34]0 */
     case M68K_CR_TC:
@@ -151,12 +218,28 @@ void HELPER(m68k_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
     case M68K_CR_DTT1:
         set_translation_reg(env, &env->mmu.ttr[M68K_DTTR1], val & TTR_MASK);
         return;
+    /* MC68060 */
+    case M68K_CR_BUSCR:
+        env->buscr = val & 0xf0000000;
+        return;
+    case M68K_CR_PCR:
+        env->pcr = val & (M68K_PCR_EDEBUG | M68K_PCR_DFP | M68K_PCR_ESS);
+        if (val & M68K_PCR_DFP) {
+            env->tb_flags |= TB_FLAGS_FPU_OFF;
+        } else {
+            env->tb_flags &= ~TB_FLAGS_FPU_OFF;
+        }
+        return;
     }
-    no_control_register(env, GETPC());
+    g_assert_not_reached();
 }
 
 uint32_t HELPER(m68k_movec_from)(CPUM68KState *env, uint32_t reg)
 {
+    if (!m68k_has_control_register(env, reg)) {
+        no_control_register(env, GETPC());
+    }
+
     switch (reg) {
     /* MC680[1234]0 */
     case M68K_CR_SFC:
@@ -168,6 +251,9 @@ uint32_t HELPER(m68k_movec_from)(CPUM68KState *env, uint32_t reg)
     /* MC680[234]0 */
     case M68K_CR_CACR:
         return env->cacr;
+    /* MC680[23]0 */
+    case M68K_CR_CAAR:
+        return env->caar;
     /* MC680[34]0 */
     case M68K_CR_TC:
         return env->mmu.tcr;
@@ -192,8 +278,13 @@ uint32_t HELPER(m68k_movec_from)(CPUM68KState *env, uint32_t reg)
         return env->mmu.ttr[M68K_DTTR0];
     case M68K_CR_DTT1:
         return env->mmu.ttr[M68K_DTTR1];
+    /* MC68060 */
+    case M68K_CR_BUSCR:
+        return env->buscr;
+    case M68K_CR_PCR:
+        return env->pcr | M68K_PCR_ID;
     }
-    no_control_register(env, GETPC());
+    g_assert_not_reached();
 }
 
 void HELPER(set_macsr)(CPUM68KState *env, uint32_t val)
@@ -606,6 +697,7 @@ static uint32_t sr_system_bits(CPUM68KState *env)
 void cpu_m68k_set_sr(CPUM68KState *env, uint32_t sr)
 {
     env->sr = sr & sr_system_bits(env);
+    cpu_m68k_update_tb_flags(env);
     cpu_m68k_set_ccr(env, sr);
     m68k_switch_sp(env);
 }

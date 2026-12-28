@@ -40,7 +40,8 @@
    one register; address errors; the integer instructions that the 68060
    leaves to software.
    Modified by NeverD contributors, 2026-12-27: a block goes on up to the end
-   of its page; MOVE to SR from the stack that it changes; MOVE MACSR,CCR. */
+   of its page; MOVE to SR from the stack that it changes; MOVE MACSR,CCR; the
+   FPU that PCR has off. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -7117,7 +7118,13 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         tcg_set_insn_start_param(dc->insn_start_op, 1, CC_OP_DYNAMIC);
     }
 
-    ((disas_proc)env->opcode_table[insn])(env, dc, insn);
+    if (unlikely(dc->base.tb->flags & TB_FLAGS_FPU_OFF) &&
+        (insn & 0xfe00) == 0xf200) {
+        /* An instruction of the floating-point unit, which PCR has off */
+        disas_undef_fpu(env, dc, insn);
+    } else {
+        ((disas_proc)env->opcode_table[insn])(env, dc, insn);
+    }
     do_writebacks(dc);
     do_release(dc);
 
