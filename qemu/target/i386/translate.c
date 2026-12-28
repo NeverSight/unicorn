@@ -31,6 +31,8 @@
  * as the processor reads them; SSE instructions that the host executes, and
  * vectors that are loaded and stored at once; VZEROUPPER and VZEROALL outside
  * 64-bit code.
+ * Modified by NeverD contributors, 2026-12-28: the registers and the encodings
+ * of EXTRQ and INSERTQ.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -7233,9 +7235,12 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
     }
 #endif
     sse_fn_epp = sse_op_table1[b][b1];
-    /* EXTRQ and INSERTQ are AMD SSE4a; Intel processors raise #UD. */
-    if (!sse_fn_epp || ((b == 0x78 || b == 0x79) &&
-                        !(s->cpuid_ext3_features & CPUID_EXT3_SSE4A))) {
+    /* EXTRQ and INSERTQ are AMD SSE4a; Intel processors raise #UD. They have
+     * no memory operand and no VEX form. */
+    if (!sse_fn_epp ||
+        ((b == 0x78 || b == 0x79) &&
+         (!(s->cpuid_ext3_features & CPUID_EXT3_SSE4A) ||
+          (s->prefix & PREFIX_VEX) || x86_peek_code(env, s, s->pc) < 0xc0))) {
         goto unknown_op;
     }
     if ((b <= 0x5f && b >= 0x10) || b == 0xc6 || b == 0xc2) {
@@ -7553,20 +7558,28 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
             {
                 int bit_index, field_length;
 
-                if (b1 == 1 && reg != 0)
+                /* The register of EXTRQ is the r/m one; reg belongs to its
+                 * opcode. INSERTQ takes its field from the r/m one. */
+                if (b1 == 1 && (modrm & 0x38)) {
                     goto illegal_op;
+                }
+                rm = (modrm & 7) | REX_B(s);
                 field_length = x86_ldub_code(env, s) & 0x3F;
                 bit_index = x86_ldub_code(env, s) & 0x3F;
                 tcg_gen_addi_ptr(tcg_ctx, s->ptr0, tcg_ctx->cpu_env,
-                    offsetof(CPUX86State,xmm_regs[reg]));
-                if (b1 == 1)
+                                 offsetof(CPUX86State, xmm_regs[rm]));
+                if (b1 == 1) {
                     gen_helper_extrq_i(tcg_ctx, tcg_ctx->cpu_env, s->ptr0,
                                        tcg_const_i32(tcg_ctx, bit_index),
                                        tcg_const_i32(tcg_ctx, field_length));
-                else
-                    gen_helper_insertq_i(tcg_ctx, tcg_ctx->cpu_env, s->ptr0,
+                } else {
+                    tcg_gen_addi_ptr(tcg_ctx, s->ptr1, tcg_ctx->cpu_env,
+                                     offsetof(CPUX86State, xmm_regs[reg]));
+                    gen_helper_insertq_i(tcg_ctx, tcg_ctx->cpu_env, s->ptr1,
+                                         s->ptr0,
                                          tcg_const_i32(tcg_ctx, bit_index),
                                          tcg_const_i32(tcg_ctx, field_length));
+                }
             }
             break;
         case 0x7e: /* movd ea, mm */
