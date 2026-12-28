@@ -1904,6 +1904,56 @@ static void test_arm64_predicate_permutations(void)
     }
 }
 
+/* A step that is pending comes before a breakpoint, and MSR DAIFClr switches
+ * steps on at once. */
+static void test_arm64_pending_step(void)
+{
+    enum {
+        MDSCR_EL1 = SYSREG(2, 0, 0, 2, 2),
+        DBGBVR0_EL1 = SYSREG(2, 0, 0, 0, 4),
+        DBGBCR0_EL1 = SYSREG(2, 0, 0, 0, 5),
+        SS = 1, /* of MDSCR */
+        KDE = 1 << 13,
+        MDE = 1 << 15,
+        StepOnce = 1 << 21, /* PSTATE.SS */
+        D = 1 << 9,
+        Breakpoint = 0x1e3, /* for EL1, all four bytes */
+    };
+    static const struct {
+        uint32_t mdscr, pstate, breakpoint;
+        uint32_t number, offset; /* the exception and its PC; number 0: none */
+    } cases[] = {
+        /* msr daifclr, #8; nop; nop */
+        {SS | KDE, EL1h, 0, Undefined, 4},
+        {KDE, EL1h, 0, 0, 0},
+        {SS, EL1h, 0, 0, 0},
+        {SS | KDE, EL1h & ~D, 0, Undefined, 0},
+        {SS | KDE, (EL1h & ~D) | StepOnce, 0, Undefined, 4},
+        /* with a breakpoint at the first instruction */
+        {KDE | MDE, EL1h & ~D, Breakpoint, PrefetchAbort, 0},
+        {SS | KDE | MDE, EL1h & ~D, Breakpoint, Undefined, 0},
+        {SS | KDE | MDE, (EL1h & ~D) | StepOnce, Breakpoint, PrefetchAbort, 0},
+    };
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uc_engine *uc = open_model(UC_CPU_ARM64_A57);
+        Taken taken;
+
+        write_sys(uc, MDSCR_EL1, cases[i].mdscr);
+        write_sys(uc, DBGBVR0_EL1, Code);
+        write_sys(uc, DBGBCR0_EL1, cases[i].breakpoint);
+        write_reg(uc, UC_ARM64_REG_PSTATE, cases[i].pstate);
+        taken = RUN(uc, 0xd50348ff, 0xd503201f, 0xd503201f);
+        TEST_CHECK_(cases[i].number ? taken.number == cases[i].number &&
+                                          taken.pc == Code + cases[i].offset
+                                    : !taken.calls,
+                    "case %d", (int)i);
+        TEST_MSG("%u exceptions, the first %u at %" PRIx64, taken.calls,
+                 taken.number, taken.pc);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -1946,4 +1996,5 @@ TEST_LIST = {
     {"test_arm64_timer_offset", test_arm64_timer_offset},
     {"test_arm64_upper_parts", test_arm64_upper_parts},
     {"test_arm64_predicate_permutations", test_arm64_predicate_permutations},
+    {"test_arm64_pending_step", test_arm64_pending_step},
     {NULL, NULL}};

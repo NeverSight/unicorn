@@ -18,7 +18,8 @@
  */
 /* Modified by NeverD contributors, 2026-12-25: DC ZVA reports each byte once;
  * a pair that has stored its first half is completed.
- * Modified by NeverD contributors, 2026-12-27: an illegal exception return. */
+ * Modified by NeverD contributors, 2026-12-27: an illegal exception return; a
+ * step that MSR DAIFClr permits. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -86,13 +87,23 @@ static void daif_check(CPUARMState *env, uint32_t op,
 void HELPER(msr_i_daifset)(CPUARMState *env, uint32_t imm)
 {
     daif_check(env, 0x1e, imm, GETPC());
+    const uint32_t old = env->daif;
+
     env->daif |= (imm << 6) & PSTATE_DAIF;
+    if ((env->daif ^ old) & PSTATE_D) {
+        arm_rebuild_hflags(env); /* The single steps depend on it. */
+    }
 }
 
 void HELPER(msr_i_daifclear)(CPUARMState *env, uint32_t imm)
 {
     daif_check(env, 0x1f, imm, GETPC());
+    const uint32_t old = env->daif;
+
     env->daif &= ~((imm << 6) & PSTATE_DAIF);
+    if ((env->daif ^ old) & PSTATE_D) {
+        arm_rebuild_hflags(env);
+    }
 }
 
 /* Convert a softfloat float_relation_ (as returned by
