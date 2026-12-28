@@ -29,6 +29,15 @@
  *  engine that has loaded no segment yet.
  *  Modified by NeverD contributors, 2026-12-27: IRET to virtual-8086 mode
  *  loads RF, a far transfer clears it unless it switches the task.
+ *  Modified by NeverD contributors, 2026-12-28: a task is saved in the format
+ *  of its own TSS and before the next is read, a 16-bit TSS has its selectors
+ *  two bytes apart, and an exception behind the switch belongs to the new
+ *  task; near branches, and far ones in real-address mode, beyond the limit of
+ *  CS, and which fault of a CALL comes first; calls through gates push slot by
+ *  slot and read parameters as the caller, a null SS keeps the level, and bit
+ *  21 of a stack segment means nothing; LLDT and LTR check a base for the
+ *  widest linear address, and SYSEXIT looks at bits 15:2 of SYSENTER_CS; a
+ *  virtual interrupt is delivered only when its priority allows it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -121,6 +130,21 @@ static inline int load_segment_ra(CPUX86State *env, uint32_t *e1_ptr,
     return 0;
 }
 
+/* A far transfer or a task switch marks the segments it loads accessed in
+ * their descriptor table, as the load of any other segment register does.
+ * A processor does so once the descriptor passes, before it checks the new
+ * instruction pointer against the limit. */
+static void mark_segment_accessed(CPUX86State *env, int selector, uint32_t *e2,
+                                  uintptr_t retaddr)
+{
+    if (!(*e2 & DESC_A_MASK)) {
+        const SegmentCache *dt = (selector & 0x4) ? &env->ldt : &env->gdt;
+
+        *e2 |= DESC_A_MASK;
+        cpu_stl_kernel_ra(env, dt->base + (selector & ~7) + 4, *e2, retaddr);
+    }
+}
+
 static inline int load_segment(CPUX86State *env, uint32_t *e1_ptr,
                                uint32_t *e2_ptr, int selector)
 {
@@ -203,7 +227,9 @@ static inline void get_ss_esp_from_tss(CPUX86State *env, uint32_t *ss_ptr,
         raise_exception_err_ra(env, EXCP0A_TSS, env->tr.selector & 0xfffc, retaddr);
     }
     index = (dpl * 4 + 2) << shift;
-    if (index + (4 << shift) - 1 > env->tr.limit) {
+    /* The stack pointer and the two bytes of the selector have to lie in the
+     * TSS; those that follow the selector need not. */
+    if (index + (shift ? 5 : 3) > env->tr.limit) {
         raise_exception_err_ra(env, EXCP0A_TSS, env->tr.selector & 0xfffc, retaddr);
     }
     if (shift == 0) {
@@ -234,7 +260,8 @@ static void tss_load_seg(CPUX86State *env, int seg_reg, int selector, int cpl,
             if (!(e2 & DESC_CS_MASK)) {
                 raise_exception_err_ra(env, EXCP0A_TSS, selector & 0xfffc, retaddr);
             }
-            if (dpl != rpl) {
+            /* a conforming segment runs at the level of its selector */
+            if ((e2 & DESC_C_MASK) ? dpl > rpl : dpl != rpl) {
                 raise_exception_err_ra(env, EXCP0A_TSS, selector & 0xfffc, retaddr);
             }
         } else if (seg_reg == R_SS) {
@@ -258,8 +285,11 @@ static void tss_load_seg(CPUX86State *env, int seg_reg, int selector, int cpl,
             }
         }
         if (!(e2 & DESC_P_MASK)) {
-            raise_exception_err_ra(env, EXCP0B_NOSEG, selector & 0xfffc, retaddr);
+            raise_exception_err_ra(
+                env, seg_reg == R_SS ? EXCP0C_STACK : EXCP0B_NOSEG,
+                selector & 0xfffc, retaddr);
         }
+        mark_segment_accessed(env, selector, &e2, retaddr);
         cpu_x86_load_seg_cache(env, seg_reg, selector,
                                get_seg_base(e1, e2),
                                get_seg_limit(e1, e2),
@@ -321,7 +351,8 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
         }
         tss_selector = e1 >> 16;
         if (tss_selector & 4) {
-            raise_exception_err_ra(env, EXCP0A_TSS, tss_selector & 0xfffc, retaddr);
+            raise_exception_err_ra(env, EXCP0D_GPF, tss_selector & 0xfffc,
+                                   retaddr);
         }
         if (load_segment_ra(env, &e1, &e2, tss_selector, retaddr) != 0) {
             raise_exception_err_ra(env, EXCP0D_GPF, tss_selector & 0xfffc, retaddr);
@@ -357,40 +388,6 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
         old_tss_limit_max = 43;
     }
 
-    /* read all the registers from the new TSS */
-    if (type & 8) {
-        /* 32 bit */
-        new_cr3 = cpu_ldl_kernel_ra(env, tss_base + 0x1c, retaddr);
-        new_eip = cpu_ldl_kernel_ra(env, tss_base + 0x20, retaddr);
-        new_eflags = cpu_ldl_kernel_ra(env, tss_base + 0x24, retaddr);
-        for (i = 0; i < 8; i++) {
-            new_regs[i] = cpu_ldl_kernel_ra(env, tss_base + (0x28 + i * 4),
-                                            retaddr);
-        }
-        for (i = 0; i < 6; i++) {
-            new_segs[i] = cpu_lduw_kernel_ra(env, tss_base + (0x48 + i * 4),
-                                             retaddr);
-        }
-        new_ldt = cpu_lduw_kernel_ra(env, tss_base + 0x60, retaddr);
-        new_trap = cpu_lduw_kernel_ra(env, tss_base + 0x64, retaddr) & 1;
-    } else {
-        /* 16 bit */
-        new_cr3 = 0;
-        new_eip = cpu_lduw_kernel_ra(env, tss_base + 0x0e, retaddr);
-        new_eflags = cpu_lduw_kernel_ra(env, tss_base + 0x10, retaddr);
-        for (i = 0; i < 8; i++) {
-            new_regs[i] = cpu_lduw_kernel_ra(env, tss_base + (0x12 + i * 2),
-                                             retaddr) | 0xffff0000;
-        }
-        for (i = 0; i < 4; i++) {
-            new_segs[i] = cpu_lduw_kernel_ra(env, tss_base + (0x22 + i * 4),
-                                             retaddr);
-        }
-        new_ldt = cpu_lduw_kernel_ra(env, tss_base + 0x2a, retaddr);
-        new_segs[R_FS] = 0;
-        new_segs[R_GS] = 0;
-        new_trap = 0;
-    }
     /* NOTE: we must avoid memory exceptions during the task switch,
        so we make dummy accesses before */
     /* XXX: it can still fail in some cases, so a bigger hack is
@@ -400,6 +397,15 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
     v2 = cpu_ldub_kernel_ra(env, env->tr.base + old_tss_limit_max, retaddr);
     cpu_stb_kernel_ra(env, env->tr.base, v1, retaddr);
     cpu_stb_kernel_ra(env, env->tr.base + old_tss_limit_max, v2, retaddr);
+    cpu_ldub_kernel_ra(env, tss_base, retaddr);
+    cpu_ldub_kernel_ra(env, tss_base + tss_limit_max, retaddr);
+    if (source == SWITCH_TSS_CALL) {
+        /* the link to the old task is stored there */
+        for (i = 0; i < 2; i++) {
+            probe_access(env, tss_base + i, 1, MMU_DATA_STORE,
+                         cpu_mmu_index_kernel(env), retaddr);
+        }
+    }
 
     /* clear busy bit (it is restartable) */
     if (source == SWITCH_TSS_JMP || source == SWITCH_TSS_IRET) {
@@ -416,8 +422,8 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
         old_eflags &= ~NT_MASK;
     }
 
-    /* save the current state in the old TSS */
-    if (type & 8) {
+    /* save the current state in the old TSS, in the format of that TSS */
+    if (old_type & 8) {
         /* 32 bit */
         cpu_stl_kernel_ra(env, env->tr.base + 0x20, next_eip, retaddr);
         cpu_stl_kernel_ra(env, env->tr.base + 0x24, old_eflags, retaddr);
@@ -446,13 +452,47 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
         cpu_stw_kernel_ra(env, env->tr.base + (0x12 + 6 * 2), env->regs[R_ESI], retaddr);
         cpu_stw_kernel_ra(env, env->tr.base + (0x12 + 7 * 2), env->regs[R_EDI], retaddr);
         for (i = 0; i < 4; i++) {
-            cpu_stw_kernel_ra(env, env->tr.base + (0x22 + i * 4),
+            cpu_stw_kernel_ra(env, env->tr.base + (0x22 + i * 2),
                               env->segs[i].selector, retaddr);
         }
     }
 
-    /* now if an exception occurs, it will occurs in the next task
-       context */
+    /* read all the registers from the new TSS: a task that returns to itself
+     * finds what it has just saved */
+    if (type & 8) {
+        /* 32 bit */
+        new_cr3 = cpu_ldl_kernel_ra(env, tss_base + 0x1c, retaddr);
+        new_eip = cpu_ldl_kernel_ra(env, tss_base + 0x20, retaddr);
+        new_eflags = cpu_ldl_kernel_ra(env, tss_base + 0x24, retaddr);
+        for (i = 0; i < 8; i++) {
+            new_regs[i] =
+                cpu_ldl_kernel_ra(env, tss_base + (0x28 + i * 4), retaddr);
+        }
+        for (i = 0; i < 6; i++) {
+            new_segs[i] =
+                cpu_lduw_kernel_ra(env, tss_base + (0x48 + i * 4), retaddr);
+        }
+        new_ldt = cpu_lduw_kernel_ra(env, tss_base + 0x60, retaddr);
+        new_trap = cpu_lduw_kernel_ra(env, tss_base + 0x64, retaddr) & 1;
+    } else {
+        /* 16 bit */
+        new_cr3 = 0;
+        new_eip = cpu_lduw_kernel_ra(env, tss_base + 0x0e, retaddr);
+        new_eflags = cpu_lduw_kernel_ra(env, tss_base + 0x10, retaddr);
+        for (i = 0; i < 8; i++) {
+            new_regs[i] =
+                cpu_lduw_kernel_ra(env, tss_base + (0x12 + i * 2), retaddr) |
+                0xffff0000;
+        }
+        for (i = 0; i < 4; i++) {
+            new_segs[i] =
+                cpu_lduw_kernel_ra(env, tss_base + (0x22 + i * 2), retaddr);
+        }
+        new_ldt = cpu_lduw_kernel_ra(env, tss_base + 0x2a, retaddr);
+        new_segs[R_FS] = 0;
+        new_segs[R_GS] = 0;
+        new_trap = 0;
+    }
 
     if (source == SWITCH_TSS_CALL) {
         cpu_stw_kernel_ra(env, tss_base, env->tr.selector, retaddr);
@@ -470,8 +510,10 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
         cpu_stl_kernel_ra(env, ptr + 4, e2, retaddr);
     }
 
-    /* set the new CPU state */
-    /* from this point, any exception which occurs can give problems */
+    /* Set the new CPU state. From this point an exception belongs to the new
+     * task: it finds the registers of that task, its EIP among them, and not
+     * the instruction that switched. */
+    retaddr = 0;
     env->cr[0] |= CR0_TS_MASK;
     env->hflags |= HF_TS_MASK;
     env->tr.selector = tss_selector;
@@ -506,10 +548,18 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
             load_seg_vm(env, i, new_segs[i]);
         }
     } else {
-        /* first just selectors as the rest may trigger exceptions */
+        /* first just selectors as the rest may trigger exceptions; the
+         * privilege level is the one of CS already */
         for (i = 0; i < 6; i++) {
-            cpu_x86_load_seg_cache(env, i, new_segs[i], 0, 0, 0);
+            cpu_x86_load_seg_cache(
+                env, i, new_segs[i], 0, 0,
+                i == R_SS ? (new_segs[R_CS] & 3) << DESC_DPL_SHIFT : 0);
         }
+    }
+
+    /* reset local breakpoints */
+    if (env->dr[7] & DR7_LOCAL_BP_MASK) {
+        cpu_x86_update_dr7(env, env->dr[7] & ~DR7_LOCAL_BP_MASK);
     }
 
     env->ldt.selector = new_ldt & ~4;
@@ -557,11 +607,6 @@ static void switch_tss_ra(CPUX86State *env, int tss_selector,
         raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
     }
 
-    /* reset local breakpoints */
-    if (env->dr[7] & DR7_LOCAL_BP_MASK) {
-        cpu_x86_update_dr7(env, env->dr[7] & ~DR7_LOCAL_BP_MASK);
-    }
-
     if (has_error_code) {
         uint32_t sp_mask;
         uint32_t esp;
@@ -594,13 +639,11 @@ static void switch_tss(CPUX86State *env, int tss_selector,
                   has_error_code, error_code, 0);
 }
 
+/* The bits of the stack pointer that a stack segment with this descriptor
+ * uses, in code that is not 64-bit code. Bit 21 of the descriptor, which
+ * makes a code segment one of 64-bit code, means nothing here. */
 static inline unsigned int get_sp_mask(unsigned int e2)
 {
-#ifdef TARGET_X86_64
-    if (e2 & DESC_L_MASK) {
-        return 0;
-    } else
-#endif
     if (e2 & DESC_B_MASK) {
         return 0xffffffff;
     } else {
@@ -681,6 +724,47 @@ static inline void stack_limit_check(CPUX86State *env, bool limits,
 static inline int stack_index_inner(CPUX86State *env)
 {
     return cpu_mmu_index_kernel(env);
+}
+
+/* The stack on which a call through a gate of 16 or 32 bits pushes. */
+typedef struct GateStack {
+    uint32_t base;
+    uint32_t mask; /* the bits of the stack pointer that count */
+    int size;      /* of a slot */
+    int mmu_idx;
+    uint32_t error_code; /* of the fault of a slot without room */
+    X86SegBounds bounds;
+} GateStack;
+
+/* Pushes one slot. A processor goes from slot to slot: those in front of one
+ * that has no room or no page are written. */
+static uint32_t gate_push(CPUX86State *env, const GateStack *stack, uint32_t sp,
+                          uint32_t val, uintptr_t ra)
+{
+    uint32_t offset;
+
+    sp -= stack->size;
+    offset = sp & stack->mask;
+    if (!x86_seg_bounds_allow(&stack->bounds, offset, stack->size)) {
+        raise_exception_err_ra(env, EXCP0C_STACK, stack->error_code, ra);
+    }
+    stack_store(env, stack->base + offset, val,
+                stack->size == 4 ? MO_TEUL : MO_TEUW, stack->mmu_idx, ra);
+    return sp;
+}
+
+/* Parameter n of a call through a gate, in slots above the stack pointer of
+ * the caller. It is the caller that reads it: its level and the limits of its
+ * stack segment decide whether it may. */
+static uint32_t gate_parameter(CPUX86State *env, int n, int size, uintptr_t ra)
+{
+    const uint32_t offset =
+        (env->regs[R_ESP] + n * size) & get_sp_mask(env->segs[R_SS].flags);
+
+    stack_limit_check(env, true, offset, size, false, ra);
+    return stack_load(env, (uint32_t)(env->segs[R_SS].base + offset),
+                      size == 4 ? MO_TEUL : MO_TEUW, stack_index_current(env),
+                      ra);
 }
 
 /* A stack slot in 64-bit code is at RSP, whatever the operand size and
@@ -947,7 +1031,8 @@ static void do_interrupt_protected(CPUX86State *env, int intno, int is_int,
 #define PUSHQ(sp, val) PUSHQ_RA(sp, val, 0)
 #define POPQ(sp, val) POPQ_RA(sp, val, 0)
 
-static inline target_ulong get_rsp_from_tss(CPUX86State *env, int level)
+static inline target_ulong get_rsp_from_tss(CPUX86State *env, int level,
+                                            uintptr_t retaddr)
 {
     int index;
 
@@ -957,13 +1042,15 @@ static inline target_ulong get_rsp_from_tss(CPUX86State *env, int level)
 #endif
 
     if (!(env->tr.flags & DESC_P_MASK)) {
-        raise_exception_err(env, EXCP0A_TSS, env->tr.selector & 0xfffc);
+        raise_exception_err_ra(env, EXCP0A_TSS, env->tr.selector & 0xfffc,
+                               retaddr);
     }
     index = 8 * level + 4;
     if ((index + 7) > env->tr.limit) {
-        raise_exception_err(env, EXCP0A_TSS, env->tr.selector & 0xfffc);
+        raise_exception_err_ra(env, EXCP0A_TSS, env->tr.selector & 0xfffc,
+                               retaddr);
     }
-    return cpu_ldq_kernel(env, env->tr.base + index);
+    return cpu_ldq_kernel_ra(env, env->tr.base + index, retaddr);
 }
 
 /* 64 bit interrupt */
@@ -1045,7 +1132,7 @@ static void do_interrupt64(CPUX86State *env, int intno, int is_int,
     if (dpl < cpl || ist != 0) {
         /* to inner privilege */
         new_stack = 1;
-        esp = get_rsp_from_tss(env, ist != 0 ? ist + 3 : dpl);
+        esp = get_rsp_from_tss(env, ist != 0 ? ist + 3 : dpl, 0);
         ss = 0;
     } else {
         /* to same privilege */
@@ -1229,8 +1316,7 @@ static void do_interrupt_real(CPUX86State *env, int intno, int is_int,
     /* update processor state */
     env->regs[R_ESP] = (env->regs[R_ESP] & ~0xffff) | (esp & 0xffff);
     env->eip = offset;
-    env->segs[R_CS].selector = selector;
-    env->segs[R_CS].base = (selector << 4);
+    x86_load_real_cs(env, selector);
     env->eflags &= ~(IF_MASK | TF_MASK | AC_MASK | RF_MASK);
 }
 
@@ -1412,7 +1498,6 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
         do_interrupt_x86_hardirq(env, intno, 1);
         break;
     case CPU_INTERRUPT_VIRQ:
-        /* FIXME: this should respect TPR */
         cpu_svm_check_intercept_param(env, SVM_EXIT_VINTR, 0, 0);
         intno = x86_ldl_phys(cs, env->vm_vmcb
                              + offsetof(struct vmcb, control.int_vector));
@@ -1476,8 +1561,8 @@ void helper_lldt(CPUX86State *env, int selector)
             /* The descriptor's upper half holds no type, and the base is
              * a canonical address. */
             if (((e4 >> DESC_TYPE_SHIFT) & 0x1f) ||
-                !x86_canonical_value(env, get_seg_base(e1, e2) |
-                                     ((uint64_t)e3 << 32))) {
+                !x86_cpu_canonical_value(env, get_seg_base(e1, e2) |
+                                                  ((uint64_t)e3 << 32))) {
                 raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
             }
             load_seg_cache_raw_dt(&env->ldt, e1, e2);
@@ -1543,8 +1628,8 @@ void helper_ltr(CPUX86State *env, int selector)
             /* The upper half holds no type, and the base is a canonical
              * address. */
             if (((e4 >> DESC_TYPE_SHIFT) & 0xf) ||
-                !x86_canonical_value(env, get_seg_base(e1, e2) |
-                                     ((uint64_t)e3 << 32))) {
+                !x86_cpu_canonical_value(env, get_seg_base(e1, e2) |
+                                                  ((uint64_t)e3 << 32))) {
                 raise_exception_err_ra(env, EXCP0D_GPF, selector & 0xfffc, GETPC());
             }
             load_seg_cache_raw_dt(&env->tr, e1, e2);
@@ -1679,11 +1764,16 @@ void helper_load_seg(CPUX86State *env, int seg_reg, int selector)
     selector &= 0xffff;
     cpl = env->hflags & HF_CPL_MASK;
     if ((selector & 0xfffc) == 0) {
+        /* The level the processor runs at is kept with SS, whose segment may
+         * be unusable but has it all the same. */
+        const uint32_t ss_level = seg_reg == R_SS ? cpl << DESC_DPL_SHIFT : 0;
+
         /* null selector case */
         if ((seg_reg != R_SS || (selector & 3) == cpl) &&
             null_selector_is_flat(env)) {
             cpu_x86_load_seg_cache(env, seg_reg, selector, 0,
-                                   X86_FLAT_DATA_LIMIT, X86_FLAT_DATA_FLAGS);
+                                   X86_FLAT_DATA_LIMIT,
+                                   X86_FLAT_DATA_FLAGS | ss_level);
             return;
         }
         if (seg_reg == R_SS
@@ -1694,7 +1784,7 @@ void helper_load_seg(CPUX86State *env, int seg_reg, int selector)
             ) {
             raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
         }
-        cpu_x86_load_seg_cache(env, seg_reg, selector, 0, 0, 0);
+        cpu_x86_load_seg_cache(env, seg_reg, selector, 0, 0, ss_level);
     } else {
 
         if (selector & 0x4) {
@@ -1759,22 +1849,6 @@ void helper_load_seg(CPUX86State *env, int seg_reg, int selector)
         qemu_log("load_seg: sel=0x%04x base=0x%08lx limit=0x%08lx flags=%08x\n",
                 selector, (unsigned long)sc->base, sc->limit, sc->flags);
 #endif
-    }
-}
-
-/* A far transfer marks the code segment it enters accessed in its
- * descriptor table, and the stack segment it changes to, as the load of
- * any other segment register does. A processor does so once the
- * descriptor passes, before it checks the new instruction pointer against
- * the limit. */
-static void mark_segment_accessed(CPUX86State *env, int selector, uint32_t *e2,
-                                  uintptr_t retaddr)
-{
-    if (!(*e2 & DESC_A_MASK)) {
-        const SegmentCache *dt = (selector & 0x4) ? &env->ldt : &env->gdt;
-
-        *e2 |= DESC_A_MASK;
-        cpu_stl_kernel_ra(env, dt->base + (selector & ~7) + 4, *e2, retaddr);
     }
 }
 
@@ -1948,7 +2022,8 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
             }
 #endif
             if (!(e2 & DESC_P_MASK)) {
-                raise_exception_err_ra(env, EXCP0D_GPF, gate_cs & 0xfffc, GETPC());
+                raise_exception_err_ra(env, EXCP0B_NOSEG, gate_cs & 0xfffc,
+                                       GETPC());
             }
             mark_segment_accessed(env, gate_cs, &e2, GETPC());
             limit = get_seg_limit(e1, e2);
@@ -1968,6 +2043,54 @@ void helper_ljmp_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
     }
     /* As behind any instruction. Only a new task brings an RF. */
     env->eflags &= ~RF_MASK;
+}
+
+/* Whether a near branch, or a far one in real-address or virtual-8086 mode,
+ * which leaves the limit as it is, goes to an offset beyond it. That is
+ * #GP(0), with nothing changed. At an exit address the run ends instead. */
+static inline bool target_leaves_segment(CPUX86State *env, uint32_t base,
+                                         uint32_t eip)
+{
+    return unlikely(eip > env->segs[R_CS].limit) &&
+           !uc_addr_is_exit(env->uc, base + eip);
+}
+
+/* A near branch outside 64-bit code, whose target is in EIP. */
+void helper_check_branch_limit(CPUX86State *env)
+{
+    if (target_leaves_segment(env, env->cs_key, env->eip)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+}
+
+/* A near CALL that pushes SIZE bytes. As in 64-bit code, see
+ * helper_check_call_target, a fault of the stack comes first, and nothing
+ * is written. */
+void helper_check_call_limit(CPUX86State *env, uint32_t size)
+{
+    if (target_leaves_segment(env, env->cs_key, env->eip)) {
+        const int stack_idx = stack_index_current(env);
+        const uint32_t sp_mask = get_sp_mask(env->segs[R_SS].flags);
+        const uint32_t sp = (env->regs[R_ESP] - size) & sp_mask;
+        const uint32_t slot = env->segs[R_SS].base + sp;
+        const uint32_t first = MIN(size, -(slot | (uint32_t)TARGET_PAGE_MASK));
+
+        stack_limit_check(env, true, sp, size, true, GETPC());
+        probe_write(env, slot, first, stack_idx, GETPC());
+        if (first < size) {
+            probe_write(env, (uint32_t)(slot + first), size - first, stack_idx,
+                        GETPC());
+        }
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
+}
+
+/* JMP and RET to another segment in real-address and virtual-8086 mode. */
+void helper_check_far_limit(CPUX86State *env, uint32_t selector, uint32_t eip)
+{
+    if (target_leaves_segment(env, (uint16_t)selector << 4, eip)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
 }
 
 /* real mode call */
@@ -1991,11 +2114,14 @@ void helper_lcall_real(CPUX86State *env, int new_cs, target_ulong new_eip1,
         PUSHW_RA(ssp, esp, esp_mask, env->segs[R_CS].selector, GETPC());
         PUSHW_RA(ssp, esp, esp_mask, next_eip, GETPC());
     }
+    /* A processor has written the return address when it finds this out. */
+    if (target_leaves_segment(env, new_cs << 4, new_eip)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
 
     SET_ESP(esp, esp_mask);
     env->eip = new_eip;
-    env->segs[R_CS].selector = new_cs;
-    env->segs[R_CS].base = (new_cs << 4);
+    x86_load_real_cs(env, new_cs);
 }
 
 /* protected mode call */
@@ -2003,12 +2129,13 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                             int shift, target_ulong next_eip)
 {
     int stack_idx = stack_index_current(env);
-    bool stack_limits = true;
+    const bool stack_limits = true;
     int new_stack, i;
     uint32_t e1, e2, cpl, dpl, rpl, selector, param_count;
     uint32_t ss = 0, ss_e1 = 0, ss_e2 = 0, type, ss_dpl;
-    uint32_t val, limit, old_sp_mask;
-    target_ulong ssp, old_ssp, offset, sp, sp_mask;
+    uint32_t val, limit;
+    target_ulong ssp, offset, sp, sp_mask;
+    X86SegBounds bounds[X86_SEG_BOUNDS];
     bool was_64 = (env->hflags & HF_CS64_MASK) != 0;
 
     LOG_PCALL("lcall %04x:" TARGET_FMT_lx " s=%d\n", new_cs, new_eip, shift);
@@ -2144,7 +2271,10 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         }
         selector = e1 >> 16;
         param_count = e2 & 0x1f;
-        offset = (e2 & 0xffff0000) | (e1 & 0x0000ffff);
+        offset = e1 & 0xffff;
+        if (type == 12) {
+            offset |= e2 & 0xffff0000;
+        }
 #ifdef TARGET_X86_64
         if (env->efer & MSR_EFER_LMA) {
             /* load the upper 8 bytes of the 64-bit call gate */
@@ -2190,26 +2320,35 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         }
         mark_segment_accessed(env, selector, &e2, GETPC());
 
-        if (!(e2 & DESC_C_MASK) && dpl < cpl) {
-            /* to inner privilege */
+        new_stack = !(e2 & DESC_C_MASK) && dpl < cpl;
 #ifdef TARGET_X86_64
-            if (shift == 2) {
-                sp = get_rsp_from_tss(env, dpl);
+        if (shift == 2) {
+            /* A 64-bit gate pushes at RSP and leaves the whole of it. It
+             * has no parameters. */
+            sp = env->regs[R_ESP];
+            sp_mask = -1;
+            if (new_stack) {
+                sp = get_rsp_from_tss(env, dpl, GETPC());
                 ss = dpl;  /* SS = NULL selector with RPL = new CPL */
-                new_stack = 1;
-                sp_mask = 0;
-                ssp = 0;  /* SS base is always zero in IA-32e mode */
-                LOG_PCALL("new ss:rsp=%04x:%016llx env->regs[R_ESP]="
-                          TARGET_FMT_lx "\n", ss, sp, env->regs[R_ESP]);
-            } else
+                stack_idx = stack_index_inner(env);
+                PUSHQ_RA(sp, env->segs[R_SS].selector, GETPC());
+                PUSHQ_RA(sp, env->regs[R_ESP], GETPC());
+            }
+            PUSHQ_RA(sp, env->segs[R_CS].selector, GETPC());
+            PUSHQ_RA(sp, next_eip, GETPC());
+        } else
 #endif
-            {
-                uint32_t sp32;
+        {
+            GateStack stack;
+            uint32_t sp32 = env->regs[R_ESP];
+
+            stack.size = shift ? 4 : 2;
+            if (new_stack) {
+                /* to inner privilege */
                 get_ss_esp_from_tss(env, &ss, &sp32, dpl, GETPC());
                 LOG_PCALL("new ss:esp=%04x:%08x param_count=%d env->regs[R_ESP]="
                           TARGET_FMT_lx "\n", ss, sp32, param_count,
                           env->regs[R_ESP]);
-                sp = sp32;
                 if ((ss & 0xfffc) == 0) {
                     raise_exception_err_ra(env, EXCP0A_TSS, ss & 0xfffc, GETPC());
                 }
@@ -2229,76 +2368,37 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
                     raise_exception_err_ra(env, EXCP0A_TSS, ss & 0xfffc, GETPC());
                 }
                 if (!(ss_e2 & DESC_P_MASK)) {
-                    raise_exception_err_ra(env, EXCP0A_TSS, ss & 0xfffc, GETPC());
+                    raise_exception_err_ra(env, EXCP0C_STACK, ss & 0xfffc,
+                                           GETPC());
                 }
                 mark_segment_accessed(env, ss, &ss_e2, GETPC());
+                x86_seg_bounds_of(bounds, get_seg_limit(ss_e1, ss_e2), ss_e2);
 
-                sp_mask = get_sp_mask(ss_e2);
-                ssp = get_seg_base(ss_e1, ss_e2);
-            }
-
-            /* push_size = ((param_count * 2) + 8) << shift; */
-
-            /* from here on the pushes go to the inner level's stack */
-            stack_idx = stack_index_inner(env);
-            stack_limits = false;
-            old_sp_mask = get_sp_mask(env->segs[R_SS].flags);
-            old_ssp = env->segs[R_SS].base;
-#ifdef TARGET_X86_64
-            if (shift == 2) {
-                /* XXX: verify if new stack address is canonical */
-                PUSHQ_RA(sp, env->segs[R_SS].selector, GETPC());
-                PUSHQ_RA(sp, env->regs[R_ESP], GETPC());
-                /* parameters aren't supported for 64-bit call gates */
-            } else
-#endif
-            if (shift == 1) {
-                PUSHL_RA(ssp, sp, sp_mask, env->segs[R_SS].selector, GETPC());
-                PUSHL_RA(ssp, sp, sp_mask, env->regs[R_ESP], GETPC());
+                stack.base = get_seg_base(ss_e1, ss_e2);
+                stack.mask = get_sp_mask(ss_e2);
+                stack.mmu_idx = stack_index_inner(env);
+                stack.error_code = ss & 0xfffc;
+                stack.bounds = bounds[X86_SEG_WRITE];
+                sp32 = gate_push(env, &stack, sp32, env->segs[R_SS].selector,
+                                 GETPC());
+                sp32 = gate_push(env, &stack, sp32, env->regs[R_ESP], GETPC());
                 for (i = param_count - 1; i >= 0; i--) {
-                    val = cpu_ldl_kernel_ra(env, old_ssp +
-                                            ((env->regs[R_ESP] + i * 4) &
-                                             old_sp_mask), GETPC());
-                    PUSHL_RA(ssp, sp, sp_mask, val, GETPC());
+                    val = gate_parameter(env, i, stack.size, GETPC());
+                    sp32 = gate_push(env, &stack, sp32, val, GETPC());
                 }
             } else {
-                PUSHW_RA(ssp, sp, sp_mask, env->segs[R_SS].selector, GETPC());
-                PUSHW_RA(ssp, sp, sp_mask, env->regs[R_ESP], GETPC());
-                for (i = param_count - 1; i >= 0; i--) {
-                    val = cpu_lduw_kernel_ra(env, old_ssp +
-                                             ((env->regs[R_ESP] + i * 2) &
-                                              old_sp_mask), GETPC());
-                    PUSHW_RA(ssp, sp, sp_mask, val, GETPC());
-                }
+                /* to same privilege */
+                stack.base = env->segs[R_SS].base;
+                stack.mask = get_sp_mask(env->segs[R_SS].flags);
+                stack.mmu_idx = stack_idx;
+                stack.error_code = 0;
+                stack.bounds = env->seg_bounds[R_SS][X86_SEG_WRITE];
             }
-            new_stack = 1;
-        } else {
-            /* to same privilege */
-            sp = env->regs[R_ESP];
-            sp_mask = get_sp_mask(env->segs[R_SS].flags);
-#ifdef TARGET_X86_64
-            /* A 64-bit gate pushes at RSP and leaves the whole of it. */
-            if (shift == 2) {
-                sp_mask = -1;
-            }
-#endif
-            ssp = env->segs[R_SS].base;
-            /* push_size = (4 << shift); */
-            new_stack = 0;
-        }
-
-#ifdef TARGET_X86_64
-        if (shift == 2) {
-            PUSHQ_RA(sp, env->segs[R_CS].selector, GETPC());
-            PUSHQ_RA(sp, next_eip, GETPC());
-        } else
-#endif
-        if (shift == 1) {
-            PUSHL_RA(ssp, sp, sp_mask, env->segs[R_CS].selector, GETPC());
-            PUSHL_RA(ssp, sp, sp_mask, next_eip, GETPC());
-        } else {
-            PUSHW_RA(ssp, sp, sp_mask, env->segs[R_CS].selector, GETPC());
-            PUSHW_RA(ssp, sp, sp_mask, next_eip, GETPC());
+            sp32 =
+                gate_push(env, &stack, sp32, env->segs[R_CS].selector, GETPC());
+            sp32 = gate_push(env, &stack, sp32, next_eip, GETPC());
+            sp = sp32;
+            sp_mask = stack.mask;
         }
 
         /* The gate's offset has to lie in the segment it leads to. A
@@ -2315,15 +2415,15 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
         if (new_stack) {
 #ifdef TARGET_X86_64
             if (shift == 2) {
-                cpu_x86_load_seg_cache(env, R_SS, ss, 0, 0, 0);
+                cpu_x86_load_seg_cache(env, R_SS, ss, 0, 0,
+                                       dpl << DESC_DPL_SHIFT);
             } else
 #endif
             {
                 ss = (ss & ~3) | dpl;
                 cpu_x86_load_seg_cache(env, R_SS, ss,
-                                       ssp,
-                                       get_seg_limit(ss_e1, ss_e2),
-                                       ss_e2);
+                                       get_seg_base(ss_e1, ss_e2),
+                                       get_seg_limit(ss_e1, ss_e2), ss_e2);
             }
         }
 
@@ -2349,7 +2449,8 @@ void helper_iret_real(CPUX86State *env, int shift)
     target_ulong ssp;
     int eflags_mask;
 
-    sp_mask = 0xffff; /* XXXX: use SS segment size? */
+    /* A stack segment that protected mode has left can be a 32-bit one. */
+    sp_mask = get_sp_mask(env->segs[R_SS].flags);
     sp = env->regs[R_ESP];
     ssp = env->segs[R_SS].base;
     if (shift == 1) {
@@ -2364,9 +2465,11 @@ void helper_iret_real(CPUX86State *env, int shift)
         POPW_RA(ssp, sp, sp_mask, new_cs, GETPC());
         POPW_RA(ssp, sp, sp_mask, new_eflags, GETPC());
     }
+    if (target_leaves_segment(env, new_cs << 4, new_eip)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
     env->regs[R_ESP] = (env->regs[R_ESP] & ~sp_mask) | (sp & sp_mask);
-    env->segs[R_CS].selector = new_cs;
-    env->segs[R_CS].base = (new_cs << 4);
+    x86_load_real_cs(env, new_cs);
     env->eip = new_eip;
     if (env->eflags & VM_MASK) {
         eflags_mask = TF_MASK | AC_MASK | ID_MASK | IF_MASK | RF_MASK |
@@ -2434,7 +2537,7 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
     const bool stack_limits = true;
     uint32_t new_cs, new_eflags, new_ss;
     uint32_t new_es, new_ds, new_fs, new_gs;
-    uint32_t e1, e2, ss_e1, ss_e2;
+    uint32_t e1, e2, ss_e1 = 0, ss_e2 = 0;
     int cpl, dpl, rpl, eflags_mask, iopl;
     target_ulong ssp, sp, new_eip, new_esp, sp_mask;
     bool eip_outside, null_ss = false;
@@ -2477,10 +2580,10 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
             FRAME_PEEKL(ssp, sp, sp_mask, 0, new_eip, retaddr);
             new_cs &= 0xffff;
             sp += is_iret ? 12 : 8;
-            /* Long mode has no virtual-8086 mode to return to: VM in
-             * the frame means nothing there. */
+            /* Only level 0 returns to virtual-8086 mode, and long mode has
+             * none to return to: VM in the frame means nothing there. */
             if (is_iret && (new_eflags & VM_MASK) &&
-                !(env->hflags & HF_LMA_MASK)) {
+                (env->hflags & (HF_LMA_MASK | HF_CPL_MASK)) == 0) {
                 goto return_to_vm86;
             }
         } else {
@@ -2588,7 +2691,6 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
             if ((env->hflags & HF_LMA_MASK) && (e2 & DESC_L_MASK) &&
                 rpl != 3 && (new_ss & 3) == rpl) {
                 null_ss = true;
-                ss_e2 = DESC_B_MASK; /* XXX: should not be needed? */
             } else
 #endif
             {
@@ -2620,11 +2722,10 @@ static inline void helper_ret_protected(CPUX86State *env, int shift,
             raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
         }
         if (null_ss) {
-            cpu_x86_load_seg_cache(env, R_SS, new_ss,
-                                   0, 0xffffffff,
-                                   DESC_G_MASK | DESC_B_MASK | DESC_P_MASK |
-                                   DESC_S_MASK | (rpl << DESC_DPL_SHIFT) |
-                                   DESC_W_MASK | DESC_A_MASK);
+            /* An unusable segment, which has the level all the same. 64-bit
+             * code does not look at it. */
+            cpu_x86_load_seg_cache(env, R_SS, new_ss, 0, 0,
+                                   rpl << DESC_DPL_SHIFT);
         } else {
             cpu_x86_load_seg_cache(env, R_SS, new_ss,
                                    get_seg_base(ss_e1, ss_e2),
@@ -2772,7 +2873,7 @@ void helper_sysexit(CPUX86State *env, int dflag)
     int cpl;
 
     cpl = env->hflags & HF_CPL_MASK;
-    if (env->sysenter_cs == 0 || cpl != 0) {
+    if ((env->sysenter_cs & 0xfffc) == 0 || cpl != 0) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
     }
 #ifdef TARGET_X86_64

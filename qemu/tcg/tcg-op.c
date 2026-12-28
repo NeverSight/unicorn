@@ -7,6 +7,8 @@
  * instruction that can start over, and waits for the end of any other.
  * Modified by NeverD contributors, 2026-12-27: tcg_gen_x86_ld_vec and
  * tcg_gen_x86_st_vec.
+ * Modified by NeverD contributors, 2026-12-28: fields at one end of a 64-bit
+ * register without SHRD.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -2108,6 +2110,28 @@ void tcg_gen_deposit_i64(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv_i64 arg1, TCGv_
             tcg_gen_rotli_i64(tcg_ctx, ret, ret, len);
             goto done;
         }
+#elif TCG_TARGET_REG_BITS == 64
+        /* without the masks of more than 32 bits, which are constants that a
+         * host has to load */
+        if (ofs == 0 && len >= 32) {
+            /* what differs in the field */
+            tcg_gen_xor_i64(tcg_ctx, t1, arg1, arg2);
+            if (len == 32) {
+                tcg_gen_ext32u_i64(tcg_ctx, t1, t1);
+            } else {
+                tcg_gen_shli_i64(tcg_ctx, t1, t1, 64 - len);
+                tcg_gen_shri_i64(tcg_ctx, t1, t1, 64 - len);
+            }
+            tcg_gen_xor_i64(tcg_ctx, ret, arg1, t1);
+            goto done;
+        }
+        if (ofs > 32 && ofs + len == 64) {
+            tcg_gen_shli_i64(tcg_ctx, t1, arg2, ofs);
+            tcg_gen_shli_i64(tcg_ctx, ret, arg1, len);
+            tcg_gen_shri_i64(tcg_ctx, ret, ret, len);
+            tcg_gen_or_i64(tcg_ctx, ret, ret, t1);
+            goto done;
+        }
 #endif
 
     mask = (1ull << len) - 1;
@@ -2119,7 +2143,7 @@ void tcg_gen_deposit_i64(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv_i64 arg1, TCGv_
     }
     tcg_gen_andi_i64(tcg_ctx, ret, arg1, ~(mask << ofs));
     tcg_gen_or_i64(tcg_ctx, ret, ret, t1);
-#if TCG_TARGET_HAS_extract2_i64
+#if TCG_TARGET_REG_BITS == 64
  done:
 #endif
     tcg_temp_free_i64(tcg_ctx, t1);
@@ -2441,8 +2465,11 @@ void tcg_gen_extract2_i64(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv_i64 al, TCGv_i
         tcg_gen_op4i_i64(tcg_ctx, INDEX_op_extract2_i64, ret, al, ah, ofs);
 #else
         TCGv_i64 t0 = tcg_temp_new_i64(tcg_ctx);
+        TCGv_i64 t1 = tcg_temp_new_i64(tcg_ctx);
         tcg_gen_shri_i64(tcg_ctx, t0, al, ofs);
-        tcg_gen_deposit_i64(tcg_ctx, ret, t0, ah, 64 - ofs, ofs);
+        tcg_gen_shli_i64(tcg_ctx, t1, ah, 64 - ofs);
+        tcg_gen_or_i64(tcg_ctx, ret, t0, t1);
+        tcg_temp_free_i64(tcg_ctx, t1);
         tcg_temp_free_i64(tcg_ctx, t0);
 #endif
     }

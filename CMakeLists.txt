@@ -1345,6 +1345,15 @@ if(UNICORN_HAS_X86)
         test_x86_segment_limits
         test_x86_segment_write_requests
         test_x86_string_ports
+        test_x86_svm
+        test_x86_amd_forms
+        test_x86_tasks
+        test_x86_system
+        test_x86_levels
+        test_x86_control
+        test_x86_page_tables
+        test_x86_encodings
+        test_x86_segment_operands
     )
 endif()
 if(UNICORN_HAS_ARM)
@@ -1362,8 +1371,8 @@ if(UNICORN_HAS_AARCH64)
     target_link_libraries(aarch64-softmmu PRIVATE unicorn-common)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_arm64 test_arm64_pauth_load test_arm64_state_writes test_arm64_fp16_decode test_arm64_sys_hook_skip test_arm64_acquire_release_align test_arm64_sbo_fields test_arm64_fp16_simd test_arm64_cssc)
     list(APPEND UNICORN_TEST_FILE test_arm64_sve_division)
-    list(APPEND UNICORN_TEST_FILE test_arm64_dc_zva test_arm64_el1
-         test_arm64_system)
+    list(APPEND UNICORN_TEST_FILE test_arm64_bitfields test_arm64_dc_zva
+        test_arm64_el1 test_arm64_system)
 endif()
 if(UNICORN_HAS_M68K)
     set(UNICORN_COMPILE_OPTIONS ${UNICORN_COMPILE_OPTIONS} -DUNICORN_HAS_M68K)

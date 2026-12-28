@@ -10,6 +10,13 @@
  * canonical addresses; CR8 reads back and refuses its reserved bits.
  * Modified by NeverD contributors, 2026-12-25: every hook of an instruction
  * is called, also behind one that stops the run, and any can skip it.
+ * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
+ * code segment: EIP of a block; the values of CR0, CR3, CR4, EFER and other
+ * MSRs that a processor refuses, and the entries that PAE paging loads with
+ * CR3; CR4.UMIP keeps SGDT, SIDT, SLDT, SMSW and STR from programs; PAUSE
+ * needs no helper, HLT ends the instruction; intercepts of control registers
+ * come behind the faults of the value; selective writes of CR0; VM_HSAVE_PA
+ * takes only the address of a page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -44,7 +51,7 @@ static QEMU_NOINLINE void x86_count_block_icount(CPUX86State *env,
 {
     uc_engine *uc = env->uc;
 
-    env->eip = tb->pc - tb->cs_base;
+    env->eip = x86_code_offset(tb->pc, tb->cs_base);
     uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, tb->pc,
                       tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0),
                       retaddr);
@@ -70,7 +77,7 @@ static inline QEMU_ALWAYS_INLINE void x86_count_block(CPUX86State *env,
         /* Do not charge the block if its observer stops or redirects
          * execution. A shorter retry must report its own byte length. */
         if (uc->hook_mask & UC_HOOK_BIT(BLOCK)) {
-            env->eip = tb->pc - tb->cs_base;
+            env->eip = x86_code_offset(tb->pc, tb->cs_base);
             uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, tb->pc, tb->size,
                               GETPC());
             if (cpu_loop_exit_requested(uc->cpu)) {
@@ -84,7 +91,7 @@ static inline QEMU_ALWAYS_INLINE void x86_count_block(CPUX86State *env,
         return;
     }
 
-    env->eip = tb->pc - tb->cs_base;
+    env->eip = x86_code_offset(tb->pc, tb->cs_base);
     if (!left) {
         uc->cpu->exception_index = EXCP_HLT;
         cpu_loop_exit(uc->cpu);
@@ -240,18 +247,204 @@ target_ulong helper_read_crN(CPUX86State *env, int reg)
     return val;
 }
 
+/*
+ * What follows are the writes of a program to CR0, CR3 and CR4: a value that
+ * the processor refuses raises #GP(0) and changes nothing. The register API
+ * writes through cpu_x86_update_cr*() alone, which take any value.
+ */
+
+/*
+ * With PAE paging outside long mode the processor reads the four entries of
+ * the page-directory-pointer table when CR3 is loaded, and when CR0 or CR4
+ * changes in a flag that paging depends on. An entry that is present must
+ * have no reserved bit set. Here every walk of the tables reads its entry
+ * again, which leaves the check. Nested paging reads them at the walk, too.
+ */
+static bool x86_pdptes_ok(CPUX86State *env, target_ulong cr3)
+{
+    const uint64_t reserved =
+        PG_HI_USER_MASK | PG_NX_MASK | 0x1e6 |
+        (PG_ADDRESS_MASK & ~MAKE_64BIT_MASK(0, env_archcpu(env)->phys_bits));
+    const hwaddr table = (uint32_t)cr3 & ~0x1fU;
+    int i;
+
+    if (env->hflags2 & HF2_NPT_MASK) {
+        return true;
+    }
+    for (i = 0; i < 4; i++) {
+        const uint64_t entry =
+            x86_ldq_phys(env_cpu(env), (table + 8 * i) & x86_get_a20_mask(env));
+
+        if ((entry & PG_PRESENT_MASK) && (entry & reserved)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void x86_write_cr0(CPUX86State *env, target_ulong value,
+                          uintptr_t retaddr)
+{
+    const uint32_t old_cr0 = env->cr[0];
+    /* A reserved bit is ignored below bit 32, and refused above. */
+    uint32_t cr0 =
+        value & (CR0_PE_MASK | CR0_MP_MASK | CR0_EM_MASK | CR0_TS_MASK |
+                 CR0_ET_MASK | CR0_NE_MASK | CR0_WP_MASK | CR0_AM_MASK |
+                 CR0_NW_MASK | CR0_CD_MASK | CR0_PG_MASK);
+
+    if (value != (uint32_t)value ||
+        (cr0 & (CR0_PG_MASK | CR0_PE_MASK)) == CR0_PG_MASK ||
+        (cr0 & (CR0_NW_MASK | CR0_CD_MASK)) == CR0_NW_MASK) {
+        goto refused;
+    }
+    /* 64-bit code can leave neither paging nor protected mode. */
+    if ((env->hflags & HF_CS64_MASK) &&
+        (!(cr0 & CR0_PE_MASK) || (old_cr0 & ~cr0 & CR0_PG_MASK))) {
+        goto refused;
+    }
+    if ((old_cr0 & ~cr0 & CR0_PG_MASK) && (env->cr[4] & CR4_PCIDE_MASK)) {
+        goto refused;
+    }
+    if ((cr0 & ~old_cr0 & CR0_PG_MASK) && (env->efer & MSR_EFER_LME)) {
+        const bool pae = env->cr[4] & CR4_PAE_MASK;
+
+        if (!(env->efer & MSR_EFER_LMA)) {
+            /* This starts long mode. */
+            const int tss = (env->tr.flags >> DESC_TYPE_SHIFT) & 15;
+
+            if (!pae || (env->segs[R_CS].flags & DESC_L_MASK) || tss == 1 ||
+                tss == 3) {
+                goto refused;
+            }
+        } else if (!pae) {
+            /* Unicorn runs 64-bit code without paging, too. A program that
+             * takes paging for granted writes PG as it would find it on a
+             * processor, but there are no tables: paging stays off. */
+            cr0 &= ~CR0_PG_MASK;
+        }
+    }
+    /* The intercept of all writes comes first, then the one of writes that
+     * change a flag other than TS and MP. */
+    cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR0, 0, retaddr);
+    if ((cr0 ^ old_cr0) & ~(SVM_CR0_SELECTIVE_MASK | CR0_ET_MASK)) {
+        cpu_svm_check_intercept_param(env, SVM_EXIT_CR0_SEL_WRITE, 0, retaddr);
+    }
+    if (((cr0 ^ old_cr0) & (CR0_PG_MASK | CR0_CD_MASK | CR0_NW_MASK)) &&
+        (cr0 & CR0_PG_MASK) && (env->cr[4] & CR4_PAE_MASK) &&
+        !(env->efer & MSR_EFER_LME) && !x86_pdptes_ok(env, env->cr[3])) {
+        goto refused;
+    }
+    cpu_x86_update_cr0(env, cr0);
+    return;
+refused:
+    raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+}
+
+static void x86_write_cr3(CPUX86State *env, target_ulong value,
+                          uintptr_t retaddr)
+{
+#ifdef TARGET_X86_64
+    if (env->cr[4] & CR4_PCIDE_MASK) {
+        /* It says whether the entries of the new PCID stay in the TLB. */
+        value &= ~(1ULL << 63);
+    }
+#endif
+    if ((env->cr[0] & CR0_PG_MASK) && (env->efer & MSR_EFER_LMA) &&
+        (value & ~MAKE_64BIT_MASK(0, env_archcpu(env)->phys_bits))) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+    }
+    cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR3, 0, retaddr);
+    if ((env->cr[0] & CR0_PG_MASK) && !(env->efer & MSR_EFER_LMA) &&
+        (env->cr[4] & CR4_PAE_MASK) && !x86_pdptes_ok(env, value)) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+    }
+    cpu_x86_update_cr3(env, value);
+}
+
+/* The flags of CR4 that this processor has: CPUID tells of each, but for
+ * PCE. */
+static uint32_t x86_cr4_flags(CPUX86State *env)
+{
+    static const struct {
+        uint32_t flags;
+        FeatureWord word;
+        uint32_t feature;
+    } table[] = {
+        {CR4_VME_MASK | CR4_PVI_MASK, FEAT_1_EDX, CPUID_VME},
+        {CR4_TSD_MASK, FEAT_1_EDX, CPUID_TSC},
+        {CR4_DE_MASK, FEAT_1_EDX, CPUID_DE},
+        {CR4_PSE_MASK, FEAT_1_EDX, CPUID_PSE},
+        {CR4_PAE_MASK, FEAT_1_EDX, CPUID_PAE},
+        {CR4_MCE_MASK, FEAT_1_EDX, CPUID_MCE},
+        {CR4_PGE_MASK, FEAT_1_EDX, CPUID_PGE},
+        {CR4_OSFXSR_MASK, FEAT_1_EDX, CPUID_FXSR},
+        {CR4_OSXMMEXCPT_MASK, FEAT_1_EDX, CPUID_SSE},
+        {CR4_UMIP_MASK, FEAT_7_0_ECX, CPUID_7_0_ECX_UMIP},
+        {CR4_LA57_MASK, FEAT_7_0_ECX, CPUID_7_0_ECX_LA57},
+        {CR4_FSGSBASE_MASK, FEAT_7_0_EBX, CPUID_7_0_EBX_FSGSBASE},
+        {CR4_PCIDE_MASK, FEAT_1_ECX, CPUID_EXT_PCID},
+        {CR4_OSXSAVE_MASK, FEAT_1_ECX, CPUID_EXT_XSAVE},
+        {CR4_SMEP_MASK, FEAT_7_0_EBX, CPUID_7_0_EBX_SMEP},
+        {CR4_SMAP_MASK, FEAT_7_0_EBX, CPUID_7_0_EBX_SMAP},
+        {CR4_PKE_MASK, FEAT_7_0_ECX, CPUID_7_0_ECX_PKU},
+    };
+    uint32_t flags = CR4_PCE_MASK;
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(table); i++) {
+        if (env->features[table[i].word] & table[i].feature) {
+            flags |= table[i].flags;
+        }
+    }
+    return flags;
+}
+
+static void x86_write_cr4(CPUX86State *env, target_ulong value,
+                          uintptr_t retaddr)
+{
+    const target_ulong old_cr4 = env->cr[4];
+    const target_ulong changed = value ^ old_cr4;
+    const bool paging = env->cr[0] & CR0_PG_MASK;
+    const bool long_mode = env->efer & MSR_EFER_LMA;
+
+    /* A flag that the processor does not have. (One that the register API
+     * has set may stay.) */
+    if (changed & value & ~(target_ulong)x86_cr4_flags(env)) {
+        goto refused;
+    }
+    if (paging && long_mode && (changed & (CR4_PAE_MASK | CR4_LA57_MASK))) {
+        goto refused;
+    }
+    if ((changed & value & CR4_PCIDE_MASK) &&
+        (!long_mode || (env->cr[3] & 0xfff))) {
+        goto refused;
+    }
+    cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR4, 0, retaddr);
+    if (paging && !long_mode && (value & CR4_PAE_MASK) &&
+        (changed &
+         (CR4_PAE_MASK | CR4_PGE_MASK | CR4_PSE_MASK | CR4_SMEP_MASK)) &&
+        !x86_pdptes_ok(env, env->cr[3])) {
+        goto refused;
+    }
+    cpu_x86_update_cr4(env, value);
+    return;
+refused:
+    raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
+}
+
+/* An intercept of a virtual machine comes behind the faults that the value
+ * raises, but in front of those of the entries that PAE paging reads. */
 void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
 {
-    cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR0 + reg, 0, GETPC());
     switch (reg) {
     case 0:
-        cpu_x86_update_cr0(env, (uint32_t)t0);
+        x86_write_cr0(env, t0, GETPC());
         break;
     case 3:
-        cpu_x86_update_cr3(env, t0);
+        x86_write_cr3(env, t0, GETPC());
         break;
     case 4:
-        cpu_x86_update_cr4(env, (uint32_t)t0);
+        x86_write_cr4(env, t0, GETPC());
         break;
     case 8:
 #if 0
@@ -263,9 +456,12 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
         if (t0 & ~(target_ulong)0x0f) {
             raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
         }
-        env->v_tpr = t0 & 0x0f;
+        cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR8, 0, GETPC());
+        env->v_tpr = env->v_intr_tpr = t0 & 0x0f;
         break;
     default:
+        cpu_svm_check_intercept_param(env, SVM_EXIT_WRITE_CR0 + reg, 0,
+                                      GETPC());
         env->cr[reg] = t0;
         break;
     }
@@ -275,8 +471,17 @@ void helper_lmsw(CPUX86State *env, target_ulong t0)
 {
     /* only 4 lower bits of CR0 are modified. PE cannot be set to zero
        if already set to one. */
-    t0 = (env->cr[0] & ~0xe) | (t0 & 0xf);
-    helper_write_crN(env, 0, t0);
+    cpu_x86_update_cr0(env, (env->cr[0] & ~0xe) | (t0 & 0xf));
+}
+
+/* Before SGDT, SIDT, SLDT, SMSW and STR above level 0, on a processor that
+ * can keep them from programs. The state that names a block has no room for
+ * CR4.UMIP. */
+void helper_umip(CPUX86State *env)
+{
+    if (env->cr[4] & CR4_UMIP_MASK) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
 }
 
 void helper_invlpg(CPUX86State *env, target_ulong addr)
@@ -343,7 +548,7 @@ static bool x86_msr_write_ok(CPUX86State *env, uint32_t index, uint64_t val)
 {
     switch (index) {
     case MSR_IA32_SYSENTER_CS:
-        env->sysenter_cs = val & 0xffff;
+        env->sysenter_cs = val;
         break;
     case MSR_IA32_SYSENTER_ESP:
         env->sysenter_esp = val;
@@ -402,19 +607,19 @@ static bool x86_msr_write_ok(CPUX86State *env, uint32_t index, uint64_t val)
         break;
     /* A base outside the canonical form is refused. */
     case MSR_FSBASE:
-        if (!x86_canonical_value(env, val)) {
+        if (!x86_cpu_canonical_value(env, val)) {
             return false;
         }
         env->segs[R_FS].base = val;
         break;
     case MSR_GSBASE:
-        if (!x86_canonical_value(env, val)) {
+        if (!x86_cpu_canonical_value(env, val)) {
             return false;
         }
         env->segs[R_GS].base = val;
         break;
     case MSR_KERNELGSBASE:
-        if (!x86_canonical_value(env, val)) {
+        if (!x86_cpu_canonical_value(env, val)) {
             return false;
         }
         env->kernelgsbase = val;
@@ -470,7 +675,7 @@ static bool x86_msr_write_ok(CPUX86State *env, uint32_t index, uint64_t val)
         }
         break;
     case MSR_TSC_AUX:
-        env->tsc_aux = val;
+        env->tsc_aux = (uint32_t)val;
         break;
     case MSR_IA32_MISC_ENABLE:
         env->msr_ia32_misc_enable = val;
@@ -504,10 +709,81 @@ static bool x86_msr_write_ok(CPUX86State *env, uint32_t index, uint64_t val)
     return true;
 }
 
+/* The flags of EFER that this processor has. */
+static uint64_t x86_efer_flags(CPUX86State *env)
+{
+    const uint32_t edx = env->features[FEAT_8000_0001_EDX];
+    uint64_t flags = 0;
+
+    if (edx & CPUID_EXT2_SYSCALL) {
+        flags |= MSR_EFER_SCE;
+    }
+    if (edx & CPUID_EXT2_LM) {
+        flags |= MSR_EFER_LME | MSR_EFER_LMA;
+    }
+    if (edx & CPUID_EXT2_NX) {
+        flags |= MSR_EFER_NXE;
+    }
+    if (edx & CPUID_EXT2_FFXSR) {
+        flags |= MSR_EFER_FFXSR;
+    }
+    if (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_SVM) {
+        flags |= MSR_EFER_SVME;
+    }
+    return flags;
+}
+
+/* Whether a program may write a value to an MSR: the processor refuses
+ * reserved bits, memory types that do not exist and addresses outside the
+ * canonical form. The register API may write any value to these. */
+static bool x86_msr_value_ok(CPUX86State *env, uint32_t index, uint64_t val)
+{
+    int i;
+
+    switch (index) {
+    case MSR_EFER:
+        if (val & ~x86_efer_flags(env)) {
+            return false;
+        }
+        /* LMA only reports. An Intel processor ignores what is written to
+         * it, and an AMD processor takes nothing but its value. */
+        if (((val ^ env->efer) & MSR_EFER_LMA) && !IS_INTEL_CPU(env)) {
+            return false;
+        }
+        /* Paging does not go on in another mode. */
+        return !((val ^ env->efer) & MSR_EFER_LME) ||
+               !((env->cr[0] & CR0_PG_MASK) || (env->efer & MSR_EFER_LMA));
+    case MSR_PAT:
+        for (i = 0; i < 64; i += 8) {
+            const uint8_t type = val >> i;
+
+            if (type > 7 || type == 2 || type == 3) {
+                return false;
+            }
+        }
+        return true;
+    case MSR_TSC_AUX:
+        /* 32 bits; an AMD processor ignores the others. */
+        return !IS_INTEL_CPU(env) || val <= UINT32_MAX;
+    case MSR_IA32_SYSENTER_ESP:
+    case MSR_IA32_SYSENTER_EIP:
+#ifdef TARGET_X86_64
+    case MSR_LSTAR:
+    case MSR_CSTAR:
+#endif
+        return x86_cpu_canonical_value(env, val);
+    case MSR_VM_HSAVE_PA:
+        return x86_physical_page(env, val);
+    default:
+        return true;
+    }
+}
+
 static void x86_msr_write(CPUX86State *env, uint32_t index, uint64_t val,
                           uintptr_t retaddr)
 {
-    if (!x86_msr_write_ok(env, index, val)) {
+    if (!x86_msr_value_ok(env, index, val) ||
+        !x86_msr_write_ok(env, index, val)) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
     }
 }
@@ -731,21 +1007,12 @@ void helper_apx_wrmsr_imm(CPUX86State *env, uint32_t index, uint64_t value)
 }
 #endif
 
-static void do_pause(X86CPU *cpu)
-{
-    CPUState *cs = CPU(cpu);
-
-    /* Just let another CPU run.  */
-    cs->exception_index = EXCP_INTERRUPT;
-    cpu_loop_exit(cs);
-}
-
 static void do_hlt(X86CPU *cpu)
 {
     CPUState *cs = CPU(cpu);
     CPUX86State *env = &cpu->env;
 
-    env->hflags &= ~HF_INHIBIT_IRQ_MASK; /* needed if sti is just before */
+    cpu_x86_end_instruction(env);
     cs->halted = 1;
     cs->exception_index = EXCP_HLT;
     cpu_loop_exit(cs);
@@ -789,16 +1056,6 @@ void helper_mwait(CPUX86State *env, int next_eip_addend)
     } else {
         do_hlt(cpu);
     }
-}
-
-void helper_pause(CPUX86State *env, int next_eip_addend)
-{
-    X86CPU *cpu = env_archcpu(env);
-
-    cpu_svm_check_intercept_param(env, SVM_EXIT_PAUSE, 0, GETPC());
-    env->eip += next_eip_addend;
-
-    do_pause(cpu);
 }
 
 void helper_debug(CPUX86State *env)

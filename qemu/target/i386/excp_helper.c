@@ -9,6 +9,12 @@
  *  instruction.
  *  Modified by NeverD contributors, 2026-12-25: a store that fails inside a
  *  helper leaves from cputlb.c.
+ *  Modified by NeverD contributors, 2026-12-28: the walk of nested page tables
+ *  marks the last entry, too, and asks the host's CR4.PSE; the check of a near
+ *  branch against the limit of CS is with the segments; reserved bits of
+ *  page-table entries by the width of physical addresses, the accessed bit of
+ *  a 1 GB page, and CR3 outside of long mode; a debug exception clears DR7.GD;
+ *  INT n ends the instruction, RF with it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -89,17 +95,6 @@ void helper_check_call_target(CPUX86State *env)
     }
 }
 
-/* A near branch in real-mode or virtual-8086 code to an offset beyond the
- * CS limit raises #GP(0) before it changes anything. The offset is in EIP;
- * a branch to an exit address stops the run instead. */
-void helper_check_branch_limit(CPUX86State *env)
-{
-    if (env->eip > env->segs[R_CS].limit &&
-        !uc_addr_is_exit(env->uc, env->segs[R_CS].base + env->eip)) {
-        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
-    }
-}
-
 /* An access in real-mode or virtual-8086 code through an offset beyond its
  * segment's limit raises #SS(0) through SS and #GP(0) otherwise. */
 void helper_check_data_limit(CPUX86State *env, target_ulong offset,
@@ -173,11 +168,17 @@ static void QEMU_NORETURN raise_interrupt2(CPUX86State *env, int intno,
     CPUState *cs = env_cpu(env);
 
     if (!is_int) {
+        if (intno == EXCP01_DB) {
+            /* The handler may use the debug registers. A nested system sees
+             * the flag cleared, too, when it takes the exception. */
+            env->dr[7] &= ~(target_ulong)DR7_GD;
+        }
         cpu_svm_check_intercept_param(env, SVM_EXIT_EXCP_BASE + intno,
                                       error_code, retaddr);
         intno = check_exception(env, intno, &error_code, retaddr);
     } else {
         cpu_svm_check_intercept_param(env, SVM_EXIT_SWINT, 0, retaddr);
+        cpu_x86_end_instruction(env);
     }
 
     cs->exception_index = intno;
@@ -221,9 +222,8 @@ void QEMU_NORETURN helper_icebp(CPUX86State *env)
 {
     CPUState *cs = env_cpu(env);
 
-    /* Complete the preceding instruction boundary just like gen_eob(). */
-    env->hflags &= ~HF_INHIBIT_IRQ_MASK;
-    env->eflags &= ~HF_RF_MASK;
+    cpu_x86_end_instruction(env);
+    env->dr[7] &= ~(target_ulong)DR7_GD;
 
     /* ICEBP has its own SVM intercept.  Enter #DB directly so the generic
      * exception path cannot issue a second SVM exception intercept. */
@@ -234,16 +234,37 @@ void QEMU_NORETURN helper_icebp(CPUX86State *env)
     cpu_loop_exit(cs);
 }
 
+/* The bits of an entry of 64 bits that would be address bits above those of
+ * the processor. */
+static uint64_t x86_reserved_address_bits(CPUX86State *env)
+{
+    return PG_ADDRESS_MASK & ~MAKE_64BIT_MASK(0, env_archcpu(env)->phys_bits);
+}
+
+/* The same in the entry of a page of 4 MiB with 32-bit paging: with PSE-36
+ * its bits 20:13 hold bits 39:32 of the address, as far as the processor has
+ * them, and bit 21 is reserved. Without PSE-36 all of them are. */
+static uint64_t x86_reserved_4m_bits(CPUX86State *env)
+{
+    int bits = 32;
+
+    if (env->features[FEAT_1_EDX] & CPUID_PSE36) {
+        bits = MAX(32, MIN(40, (int)env_archcpu(env)->phys_bits));
+    }
+    return MAKE_64BIT_MASK(bits - 19, 41 - bits);
+}
+
 static hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
                         int *prot)
 {
     CPUX86State *env = &X86_CPU(cs)->env;
-    uint64_t rsvd_mask = PG_HI_RSVD_MASK;
+    uint64_t rsvd_mask = x86_reserved_address_bits(env);
     uint64_t ptep, pte;
     uint64_t exit_info_1 = 0;
     target_ulong pde_addr, pte_addr;
     uint32_t page_offset;
     int page_size;
+    bool is_dirty;
 
     if (likely(!(env->hflags2 & HF2_NPT_MASK))) {
         return gphys;
@@ -289,16 +310,16 @@ static hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
                 goto do_fault_rsvd;
             }
             ptep &= pdpe ^ PG_NX_MASK;
-            if (!(pdpe & PG_ACCESSED_MASK)) {
-                pdpe |= PG_ACCESSED_MASK;
-                x86_stl_phys_notdirty(cs, pdpe_addr, pdpe);
-            }
             if (pdpe & PG_PSE_MASK) {
                 /* 1 GB page */
                 page_size = 1024 * 1024 * 1024;
                 pte_addr = pdpe_addr;
                 pte = pdpe;
                 goto do_check_protect;
+            }
+            if (!(pdpe & PG_ACCESSED_MASK)) {
+                pdpe |= PG_ACCESSED_MASK;
+                x86_stl_phys_notdirty(cs, pdpe_addr, pdpe);
             }
         } else
 #endif
@@ -358,16 +379,15 @@ static hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
         }
         ptep = pde | PG_NX_MASK;
 
-        /* if PSE bit is set, then we use a 4MB page */
-        if ((pde & PG_PSE_MASK) && (env->cr[4] & CR4_PSE_MASK)) {
+        /* The host's CR4.PSE makes a 4MB page of it, not the guest's. */
+        if ((pde & PG_PSE_MASK) && (env->nested_pg_mode & SVM_NPT_PSE)) {
             page_size = 4096 * 1024;
             pte_addr = pde_addr;
 
-            /* Bits 20-13 provide bits 39-32 of the address, bit 21 is reserved.
-             * Leave bits 20-13 in place for setting accessed/dirty bits below.
-             */
+            /* Bits 20-13 provide bits 39-32 of the address. Leave them in
+             * place for setting accessed/dirty bits below. */
             pte = pde | ((pde & 0x1fe000LL) << (32 - 13));
-            rsvd_mask = 0x200000;
+            rsvd_mask = x86_reserved_4m_bits(env);
             goto do_check_protect_pse36;
         }
 
@@ -403,12 +423,29 @@ static hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
         if (access_type == MMU_INST_FETCH) {
             goto do_fault_protect;
         }
-        *prot &= ~PAGE_EXEC;
+        if (prot) {
+            *prot &= ~PAGE_EXEC;
+        }
     }
+    /* The walk of the guest's own tables has no permissions to report. It
+     * counts as a write, which takes neither of the ways below. */
     if (!(ptep & PG_RW_MASK)) {
         if (access_type == MMU_DATA_STORE) {
             goto do_fault_protect;
         }
+        *prot &= ~PAGE_WRITE;
+    }
+
+    is_dirty = access_type == MMU_DATA_STORE && !(pte & PG_DIRTY_MASK);
+    if (!(pte & PG_ACCESSED_MASK) || is_dirty) {
+        pte |= PG_ACCESSED_MASK;
+        if (is_dirty) {
+            pte |= PG_DIRTY_MASK;
+        }
+        x86_stl_phys_notdirty(cs, pte_addr, pte);
+    }
+    if (!(pte & PG_DIRTY_MASK)) {
+        /* the first write comes here again and marks the entry dirty */
         *prot &= ~PAGE_WRITE;
     }
 
@@ -487,7 +524,7 @@ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
     int error_code = 0;
     int is_dirty, prot, page_size, is_write, is_user;
     hwaddr paddr;
-    uint64_t rsvd_mask = PG_HI_RSVD_MASK;
+    uint64_t rsvd_mask = x86_reserved_address_bits(env);
     uint32_t page_offset;
     target_ulong vaddr;
 
@@ -557,8 +594,9 @@ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
             }
 
             if (la57) {
-                pml5e_addr = ((env->cr[3] & ~0xfff) +
-                        (((addr >> 48) & 0x1ff) << 3)) & a20_mask;
+                pml5e_addr = ((env->cr[3] & PG_ADDRESS_MASK) +
+                              (((addr >> 48) & 0x1ff) << 3)) &
+                             a20_mask;
                 pml5e_addr = get_hphys(cs, pml5e_addr, MMU_DATA_STORE, NULL);
                 pml5e = x86_ldq_phys(cs, pml5e_addr);
                 if (!(pml5e & PG_PRESENT_MASK)) {
@@ -603,10 +641,6 @@ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
                 goto do_fault_rsvd;
             }
             ptep &= pdpe ^ PG_NX_MASK;
-            if (!(pdpe & PG_ACCESSED_MASK)) {
-                pdpe |= PG_ACCESSED_MASK;
-                x86_stl_phys_notdirty(cs, pdpe_addr, pdpe);
-            }
             if (pdpe & PG_PSE_MASK) {
                 /* 1 GB page */
                 page_size = 1024 * 1024 * 1024;
@@ -614,11 +648,16 @@ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
                 pte = pdpe;
                 goto do_check_protect;
             }
+            if (!(pdpe & PG_ACCESSED_MASK)) {
+                pdpe |= PG_ACCESSED_MASK;
+                x86_stl_phys_notdirty(cs, pdpe_addr, pdpe);
+            }
         } else
 #endif
         {
             /* XXX: load them when cr3 is loaded ? */
-            pdpe_addr = ((env->cr[3] & ~0x1f) + ((addr >> 27) & 0x18)) &
+            pdpe_addr =
+                (((uint32_t)env->cr[3] & ~0x1fU) + ((addr >> 27) & 0x18)) &
                 a20_mask;
             pdpe_addr = get_hphys(cs, pdpe_addr, MMU_DATA_STORE, false);
             pdpe = x86_ldq_phys(cs, pdpe_addr);
@@ -672,8 +711,8 @@ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
         uint32_t pde;
 
         /* page directory entry */
-        pde_addr = ((env->cr[3] & ~0xfff) + ((addr >> 20) & 0xffc)) &
-            a20_mask;
+        pde_addr = (((uint32_t)env->cr[3] & ~0xfffU) + ((addr >> 20) & 0xffc)) &
+                   a20_mask;
         pde_addr = get_hphys(cs, pde_addr, MMU_DATA_STORE, NULL);
         pde = x86_ldl_phys(cs, pde_addr);
         if (!(pde & PG_PRESENT_MASK)) {
@@ -686,11 +725,10 @@ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
             page_size = 4096 * 1024;
             pte_addr = pde_addr;
 
-            /* Bits 20-13 provide bits 39-32 of the address, bit 21 is reserved.
-             * Leave bits 20-13 in place for setting accessed/dirty bits below.
-             */
+            /* Bits 20-13 provide bits 39-32 of the address. Leave them in
+             * place for setting accessed/dirty bits below. */
             pte = pde | ((pde & 0x1fe000LL) << (32 - 13));
-            rsvd_mask = 0x200000;
+            rsvd_mask = x86_reserved_4m_bits(env);
             goto do_check_protect_pse36;
         }
 

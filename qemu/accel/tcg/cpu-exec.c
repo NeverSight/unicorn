@@ -30,6 +30,8 @@
  *  and a stop from another thread; making a block; leaving at a run's end.
  *  Modified by NeverD contributors, 2026-12-27: MSVC links blocks like others;
  *  a run in modes of the host's floating-point unit of its own.
+ *  Modified by NeverD contributors, 2026-12-28: x86 code ends at the limit of
+ *  its segment.
  */
 
 #include "qemu/osdep.h"
@@ -156,7 +158,7 @@ static bool tb_lookup_cmp(struct uc_struct *uc, const void *p, const void *d)
             tb_page_addr_t phys_page2;
             target_ulong virt_page2;
 
-            virt_page2 = (desc->pc & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
+            virt_page2 = tb_next_page(uc, desc->pc, desc->flags);
             phys_page2 = get_page_addr_code(desc->env, virt_page2);
             if (tb->page_addr[1] == phys_page2) {
                 return true;
@@ -182,6 +184,14 @@ TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
     desc.cf_mask = cf_mask;
     desc.trace_vcpu_dstate = *cpu->trace_dstate;
     desc.pc = pc;
+#ifdef TARGET_I386
+    /* Behind the end of its segment there is no code, whatever the memory
+     * holds, or whether there is any. This is the way to every block that
+     * is not known to the jump cache, or a new one. */
+    if (x86_code_ends(pc, cs_base)) {
+        raise_exception_err(desc.env, EXCP0D_GPF, 0);
+    }
+#endif
     phys_pc = get_page_addr_code(desc.env, pc);
     if (phys_pc == -1) {
         return NULL;
@@ -805,7 +815,7 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
              * block, which would ask at its start. */
             if (!uc->use_exits) {
                 CPUX86State *env = cpu->env_ptr;
-                if (uc_run_ends(uc, env->segs[R_CS].base + env->eip)) {
+                if (uc_run_ends(uc, x86_code_address(env))) {
                     cpu->exception_index = EXCP_HLT;
                     break;
                 }

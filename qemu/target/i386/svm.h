@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-28: SVM_NPT_PSE; the exit code of
+   XSETBV; MP is bit 1 of CR0. */
 #ifndef SVM_H
 #define SVM_H
 
@@ -126,17 +128,19 @@
 /* only included in documentation, maybe wrong */
 #define SVM_EXIT_MONITOR	0x08a
 #define SVM_EXIT_MWAIT		0x08b
+#define SVM_EXIT_XSETBV		0x08d
 #define SVM_EXIT_NPF  		0x400
 
 #define SVM_EXIT_ERR		-1
 
-#define SVM_CR0_SELECTIVE_MASK (1 << 3 | 1) /* TS and MP */
+#define SVM_CR0_SELECTIVE_MASK (1 << 3 | 1 << 1) /* TS and MP */
 
 #define SVM_NPT_ENABLED     (1 << 0)
 
 #define SVM_NPT_PAE         (1 << 0)
 #define SVM_NPT_LMA         (1 << 1)
 #define SVM_NPT_NXE         (1 << 2)
+#define SVM_NPT_PSE         (1 << 3)
 
 #define SVM_NPTEXIT_P       (1ULL << 0)
 #define SVM_NPTEXIT_RW      (1ULL << 1)

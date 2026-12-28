@@ -155,7 +155,118 @@ static void StoresWithWriteHook(void) { run_stores(0, true, false); }
 
 static void StoresToLazyPage(void) { run_stores(0, false, true); }
 
+static void on_exception(uc_engine *UC, uint32_t Vector, void *Seen)
+{
+    *(uint32_t *)Seen = Vector;
+    OK(uc_emu_stop(UC));
+}
+
+/* A VCVTPS2PH that cannot store leaves MXCSR as it was, as the manual says of
+ * every fault and as the E-cores of an Intel Core i9-13900H do it (the P-cores
+ * keep the flags); when the page is there, the same instruction raises them.
+ * An exception that MXCSR does not mask is raised in front of the fault of the
+ * store, as on the P-cores, and it is in MXCSR. */
+static void ConversionsThatFaultKeepTheFlags(void)
+{
+    static const struct {
+        const char *Name;
+        uint8_t Bytes[8];
+        size_t Size, Width;
+    } Forms[] = {
+        {"vcvtps2ph [rdi], xmm1, 4", {0xc4, 0xe3, 0x79, 0x1d, 0x0f, 4}, 6, 8},
+        {"vcvtps2ph [rdi], ymm1, 4", {0xc4, 0xe3, 0x7d, 0x1d, 0x0f, 4}, 6, 16},
+        {"vcvtps2ph [rdi], zmm1, 4",
+         {0x62, 0xf3, 0x7d, 0x48, 0x1d, 0x0f, 4},
+         7,
+         32},
+    };
+    static const struct {
+        const char *Name;
+        uint32_t Value, Raised;
+    } Values[] = {
+        {"exact", 0x3f800000, 0},
+        {"inexact", 0x3dcccccd, 0x20},
+        {"overflow", 0x7149f2ca, 0x28},
+        {"underflow", 0x33012345, 0x30},
+        {"a signaling NaN", 0x7f800001, 0x01},
+    };
+
+    for (size_t F = 0; F < sizeof(Forms) / sizeof(Forms[0]); F++) {
+        for (size_t V = 0; V < sizeof(Values) / sizeof(Values[0]); V++) {
+            /* Which flags are set before: none, all, the ones to come. */
+            for (int Before = 0; Before < 3; Before++) {
+                for (int Unmasked = 0; Unmasked < 2; Unmasked++) {
+                    const uint32_t Flags = Before == 0   ? 0
+                                           : Before == 1 ? 0x3f
+                                                         : Values[V].Raised;
+                    const uint32_t Old = Flags | (Unmasked ? 0 : 0x1f80);
+                    const uint32_t New = Old | Values[V].Raised;
+                    const bool Traps = Unmasked && Values[V].Raised;
+                    const uint8_t Fill[32] = {0};
+                    uint64_t Rdi = Data + 0x1000 - 4, Xcr0 = 0xe7;
+                    struct Watch W = {0, 0, false};
+                    uint32_t Vector = UINT32_MAX, Mxcsr = 0;
+                    uint32_t Zmm[16];
+                    uint8_t First[4], Zero[4] = {0};
+                    uc_hook Unmapped, Exception;
+                    uc_engine *UC = NULL;
+                    uc_err Err;
+
+                    TEST_CASE_("%s, %s, flags %x, unmasked %d", Forms[F].Name,
+                               Values[V].Name, Flags, Unmasked);
+                    for (int E = 0; E < 16; E++) {
+                        Zmm[E] = Values[V].Value;
+                    }
+                    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
+                    OK(uc_ctl_set_cpu_model(UC, UC_CPU_X86_ICELAKE_SERVER));
+                    OK(uc_mem_map(UC, Code, 0x1000, UC_PROT_ALL));
+                    OK(uc_mem_map(UC, Data, 0x1000,
+                                  UC_PROT_READ | UC_PROT_WRITE));
+                    OK(uc_mem_write(UC, Code, Forms[F].Bytes, Forms[F].Size));
+                    OK(uc_reg_write(UC, UC_X86_REG_XCR0, &Xcr0));
+                    OK(uc_reg_write(UC, UC_X86_REG_ZMM1, Zmm));
+                    OK(uc_reg_write(UC, UC_X86_REG_RDI, &Rdi));
+                    OK(uc_reg_write(UC, UC_X86_REG_MXCSR, &Old));
+                    OK(uc_hook_add(UC, &Unmapped, UC_HOOK_MEM_WRITE_UNMAPPED,
+                                   on_unmapped, &W, 1, 0));
+                    OK(uc_hook_add(UC, &Exception, UC_HOOK_INTR, on_exception,
+                                   &Vector, 1, 0));
+                    Err = uc_emu_start(UC, Code, Code + Forms[F].Size, 0, 0);
+                    OK(uc_reg_read(UC, UC_X86_REG_MXCSR, &Mxcsr));
+                    TEST_CHECK(Err ==
+                               (Traps ? UC_ERR_OK : UC_ERR_WRITE_UNMAPPED));
+                    TEST_CHECK(Vector == (Traps ? 19 : UINT32_MAX));
+                    TEST_CHECK(Mxcsr == (Traps ? New : Old));
+                    TEST_MSG("without the page: error %d, vector %d, %x", Err,
+                             (int)Vector, Mxcsr);
+                    OK(uc_mem_read(UC, Data + 0xffc, First, sizeof(First)));
+                    TEST_CHECK(memcmp(First, Zero, sizeof(First)) == 0);
+
+                    /* and with the page */
+                    OK(uc_mem_map(UC, Data + 0x1000, 0x1000,
+                                  UC_PROT_READ | UC_PROT_WRITE));
+                    OK(uc_mem_write(UC, Data + 0x1000, Fill, sizeof(Fill)));
+                    OK(uc_reg_write(UC, UC_X86_REG_MXCSR, &Old));
+                    Vector = UINT32_MAX;
+                    OK(uc_emu_start(UC, Code, Code + Forms[F].Size, 0, 0));
+                    OK(uc_reg_read(UC, UC_X86_REG_MXCSR, &Mxcsr));
+                    TEST_CHECK(Vector == (Traps ? 19 : UINT32_MAX));
+                    TEST_CHECK(Mxcsr == New);
+                    TEST_MSG("with the page: vector %d, %x", (int)Vector,
+                             Mxcsr);
+                    OK(uc_mem_read(UC, Data + 0xffc, First, sizeof(First)));
+                    TEST_CHECK(!memcmp(First, Zero, sizeof(First)) == Traps);
+                    OK(uc_close(UC));
+                }
+            }
+        }
+    }
+    TEST_CASE(NULL);
+}
+
 TEST_LIST = {{"StoresToMissingPage", StoresToMissingPage},
+             {"ConversionsThatFaultKeepTheFlags",
+              ConversionsThatFaultKeepTheFlags},
              {"StoresToReadOnlyPage", StoresToReadOnlyPage},
              {"StoresWithWriteHook", StoresWithWriteHook},
              {"StoresToLazyPage", StoresToLazyPage},

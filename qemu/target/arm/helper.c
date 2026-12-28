@@ -16,7 +16,8 @@
    page of two stages; what address translation instructions report; the
    illegal execution state; the registers of the debug architecture; the
    identification registers of the models; the performance counters count; the
-   traps to EL2; the generic timers. */
+   traps to EL2; the generic timers.
+   Modified by NeverD contributors, 2026-12-28: arm_tb_flags. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -12222,24 +12223,19 @@ static inline void assert_hflags_rebuild_correctly(CPUARMState *env)
 #endif
 }
 
-void cpu_get_tb_cpu_state(CPUARMState *env, target_ulong *pc,
-                          target_ulong *cs_base, uint32_t *pflags)
+uint32_t arm_tb_flags(CPUARMState *env)
 {
     uint32_t flags = env->hflags;
     uint32_t pstate_for_ss;
 
-    *cs_base = 0;
     assert_hflags_rebuild_correctly(env);
 
     if (FIELD_EX32(flags, TBFLAG_ANY, AARCH64_STATE)) {
-        *pc = env->pc;
         if (cpu_isar_feature(aa64_bti, env_archcpu(env))) {
             FIELD_DP32(flags, TBFLAG_A64, BTYPE, env->btype, flags);
         }
         pstate_for_ss = env->pstate;
     } else {
-        *pc = env->regs[15];
-
         if (arm_feature(env, ARM_FEATURE_M)) {
             if (arm_feature(env, ARM_FEATURE_M_SECURITY) &&
                 FIELD_EX32(env->v7m.fpccr[M_REG_S], V7M_FPCCR, S)
@@ -12301,7 +12297,7 @@ void cpu_get_tb_cpu_state(CPUARMState *env, target_ulong *pc,
         FIELD_DP32(flags, TBFLAG_ANY, PSTATE_SS, 1, flags);
     }
 
-    *pflags = flags;
+    return flags;
 }
 
 #ifdef TARGET_AARCH64

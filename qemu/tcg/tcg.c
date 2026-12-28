@@ -7,6 +7,8 @@
  * buffer; set a translation aside.
  * Modified by NeverD contributors, 2026-12-27: operations that change the CPU
  * state.
+ * Modified by NeverD contributors, 2026-12-28: an extension stays in the
+ * register of its operand.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1043,6 +1045,7 @@ void tcg_func_start(TCGContext *s)
 
     s->nb_ops = 0;
     s->nb_labels = 0;
+    s->narrow_end = NULL;
 #ifdef TARGET_I386
     s->x86_cond_exit = NULL;
 #endif
@@ -3722,8 +3725,19 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
                                     i_allocated_regs | o_allocated_regs,
                                     op->output_pref[k], ts->indirect_base);
             } else {
-                reg = tcg_reg_alloc(s, arg_ct->u.regs, o_allocated_regs,
-                                    op->output_pref[k], ts->indirect_base);
+                TCGRegSet pref = op->output_pref[k];
+
+                /* A register that is only extended had better stay the same:
+                 * the instruction in front may do that, see NARROW_END. */
+                if ((op->opc == INDEX_op_ext32u_i64 ||
+                     op->opc == INDEX_op_extu_i32_i64) &&
+                    IS_DEAD_ARG(1) && !const_args[1] &&
+                    (!pref || tcg_regset_test_reg(pref, new_args[1]))) {
+                    pref = 0;
+                    tcg_regset_set_reg(pref, new_args[1]);
+                }
+                reg = tcg_reg_alloc(s, arg_ct->u.regs, o_allocated_regs, pref,
+                                    ts->indirect_base);
             }
             tcg_regset_set_reg(o_allocated_regs, reg);
             if (ts->val_type == TEMP_VAL_REG) {
@@ -4037,6 +4051,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
         case INDEX_op_set_label:
             tcg_reg_alloc_bb_end(s, s->reserved_regs);
             tcg_out_label(s, arg_label(op->args[0]), s->code_ptr);
+            s->narrow_end = NULL;
             break;
         case INDEX_op_call:
             tcg_reg_alloc_call(s, op);

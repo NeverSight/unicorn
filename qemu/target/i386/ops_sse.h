@@ -3,6 +3,10 @@
  *
  *  Copyright (c) 2005 Fabrice Bellard
  *  Modified by NeverD contributors, 2026-12-19: defined packed products.
+ *  Modified by NeverD contributors, 2026-12-28: EXTRQ and INSERTQ take six
+ *  bits of a length and an index, and INSERTQ keeps the destination around the
+ *  field; masked stores go to plain memory directly; segments of masked
+ *  operands.
  *  Copyright (c) 2008 Intel Corporation  <andrew.zaborowski@intel.com>
  *
  * This library is free software; you can redistribute it and/or
@@ -482,20 +486,44 @@ void glue(helper_psadbw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 void glue(helper_maskmov, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
                                   target_ulong a0)
 {
+    const X86Operand operand = x86_operand(env, a0);
     const int size = 8 << SHIFT;
     const uintptr_t ra = GETPC();
+    target_ulong at[1 + SHIFT];
+    uint8_t *host =
+        operand.seg < 0 ? x86_plain_store_host(env, a0, size) : NULL;
     int i;
 
+    if (likely(host)) {
+        for (i = 0; i <= SHIFT; i++) {
+            uint64_t left = s->Q(i) & 0x8080808080808080ULL;
+
+            for (; left; left &= left - 1) {
+                const int byte = 8 * i + (ctz64(left) >> 3);
+
+                host[byte] = d->B(byte);
+            }
+        }
+        return;
+    }
     /* The processor checks the whole operand, whatever the mask selects,
      * and writes nothing when any of it faults. The P-cores check the
-     * upper eight bytes of a 16-byte operand first. */
-    if ((size > 8 && !x86_probe_write(env, a0 + 8, size - 8, ra)) ||
-        !x86_probe_write(env, a0, 8, ra)) {
-        cpu_loop_exit_restore(env_cpu(env), ra);
+     * upper eight bytes of a 16-byte operand first. These wrap with the
+     * address size on their own. */
+    for (i = SHIFT; i >= 0; i--) {
+        if (!x86_operand_allowed(env, &operand, 8 * i, 8, true)) {
+            x86_operand_fault(env, &operand, ra);
+        }
+        at[i] = x86_operand_part(env, &operand, 8 * i);
+    }
+    for (i = SHIFT; i >= 0; i--) {
+        if (!x86_probe_write(env, at[i], 8, ra)) {
+            cpu_loop_exit_restore(env_cpu(env), ra);
+        }
     }
     for (i = 0; i < size; i++) {
         if (s->B(i) & 0x80) {
-            cpu_stb_data_ra(env, a0 + i, d->B(i), GETPC());
+            cpu_stb_data_ra(env, at[i >> 3] + (i & 7), d->B(i), ra);
         }
     }
 }
@@ -1375,6 +1403,8 @@ void helper_rcpss(CPUX86State *env, ZMMReg *d, ZMMReg *s)
     d->ZMM_L(0) = x86_rcp_estimate(s->ZMM_L(0));
 }
 
+/* The length of the field and the place of its lowest bit have six bits
+ * each. A length of 0 is one of 64. */
 static inline uint64_t helper_extrq(uint64_t src, int shift, int len)
 {
     uint64_t mask;
@@ -1389,7 +1419,7 @@ static inline uint64_t helper_extrq(uint64_t src, int shift, int len)
 
 void helper_extrq_r(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    d->ZMM_Q(0) = helper_extrq(d->ZMM_Q(0), s->ZMM_B(1), s->ZMM_B(0));
+    d->ZMM_Q(0) = helper_extrq(d->ZMM_Q(0), s->ZMM_B(1) & 63, s->ZMM_B(0) & 63);
 }
 
 void helper_extrq_i(CPUX86State *env, ZMMReg *d, int index, int length)
@@ -1397,7 +1427,8 @@ void helper_extrq_i(CPUX86State *env, ZMMReg *d, int index, int length)
     d->ZMM_Q(0) = helper_extrq(d->ZMM_Q(0), index, length);
 }
 
-static inline uint64_t helper_insertq(uint64_t src, int shift, int len)
+static inline uint64_t helper_insertq(uint64_t dest, uint64_t src, int shift,
+                                      int len)
 {
     uint64_t mask;
 
@@ -1406,17 +1437,19 @@ static inline uint64_t helper_insertq(uint64_t src, int shift, int len)
     } else {
         mask = (1ULL << len) - 1;
     }
-    return (src & ~(mask << shift)) | ((src & mask) << shift);
+    return (dest & ~(mask << shift)) | ((src & mask) << shift);
 }
 
 void helper_insertq_r(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    d->ZMM_Q(0) = helper_insertq(s->ZMM_Q(0), s->ZMM_B(9), s->ZMM_B(8));
+    d->ZMM_Q(0) = helper_insertq(d->ZMM_Q(0), s->ZMM_Q(0), s->ZMM_B(9) & 63,
+                                 s->ZMM_B(8) & 63);
 }
 
-void helper_insertq_i(CPUX86State *env, ZMMReg *d, int index, int length)
+void helper_insertq_i(CPUX86State *env, ZMMReg *d, ZMMReg *s, int index,
+                      int length)
 {
-    d->ZMM_Q(0) = helper_insertq(d->ZMM_Q(0), index, length);
+    d->ZMM_Q(0) = helper_insertq(d->ZMM_Q(0), s->ZMM_Q(0), index, length);
 }
 
 void helper_haddps(CPUX86State *env, ZMMReg *d, ZMMReg *s)

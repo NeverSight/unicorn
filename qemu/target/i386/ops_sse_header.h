@@ -17,7 +17,9 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
- * are marked with TCG_CALL_MEMORY. */
+ * are marked with TCG_CALL_MEMORY.
+ * Modified by NeverD contributors, 2026-12-28: INSERTQ with immediate operands
+ * has a source register. */
 #if SHIFT == 0
 #define Reg MMXReg
 #define SUFFIX _mmx
@@ -215,7 +217,7 @@ DEF_HELPER_3(rcpss, void, env, ZMMReg, ZMMReg)
 DEF_HELPER_3(extrq_r, void, env, ZMMReg, ZMMReg)
 DEF_HELPER_4(extrq_i, void, env, ZMMReg, int, int)
 DEF_HELPER_3(insertq_r, void, env, ZMMReg, ZMMReg)
-DEF_HELPER_4(insertq_i, void, env, ZMMReg, int, int)
+DEF_HELPER_5(insertq_i, void, env, ZMMReg, ZMMReg, int, int)
 DEF_HELPER_3(haddps, void, env, ZMMReg, ZMMReg)
 DEF_HELPER_3(haddpd, void, env, ZMMReg, ZMMReg)
 DEF_HELPER_3(hsubps, void, env, ZMMReg, ZMMReg)

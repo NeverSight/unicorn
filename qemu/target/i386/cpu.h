@@ -16,6 +16,14 @@
  * the victim table; what host loops know of the memory they go through; the
  * state begins at a cache line; MXCSR for SSE instructions that the host
  * executes; MPX in use is no part of the block's key.
+ * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
+ * code segment: cs_key and what is worked out from it; x86_seg_bounds_of;
+ * names of flags of CR0 and CR4, and which addresses a register takes; the
+ * masks of physical addresses that nobody uses are gone; what DR6 and DR7 hold
+ * after a write; the end of an instruction that leaves its block; segments of
+ * masked, gathered and state-image operands; the priority of a virtual
+ * interrupt and the task priority that holds it back; physical addresses of
+ * pages.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -320,6 +328,8 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define CR0_NE_MASK  (1U << 5)
 #define CR0_WP_MASK  (1U << 16)
 #define CR0_AM_MASK  (1U << 18)
+#define CR0_NW_MASK  (1U << 29)
+#define CR0_CD_MASK  (1U << 30)
 #define CR0_PG_MASK  (1U << 31)
 
 #define CR4_VME_MASK  (1U << 0)
@@ -334,6 +344,7 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define CR4_OSFXSR_SHIFT 9
 #define CR4_OSFXSR_MASK (1U << CR4_OSFXSR_SHIFT)
 #define CR4_OSXMMEXCPT_MASK  (1U << 10)
+#define CR4_UMIP_MASK   (1U << 11)
 #define CR4_LA57_MASK   (1U << 12)
 #define CR4_VMXE_MASK   (1U << 13)
 #define CR4_SMXE_MASK   (1U << 14)
@@ -348,11 +359,14 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define DR6_BS          (1 << 14)
 #define DR6_BT          (1 << 15)
 #define DR6_FIXED_1     0xffff0ff0
+#define DR6_FIXED_0     0x00001000
 
 #define DR7_GD          (1 << 13)
 #define DR7_TYPE_SHIFT  16
 #define DR7_LEN_SHIFT   18
 #define DR7_FIXED_1     0x00000400
+#define DR7_FIXED_0     0x0000d000
+#define DR7_RTM         (1 << 11)
 #define DR7_GLOBAL_BP_MASK   0xaa
 #define DR7_LOCAL_BP_MASK    0x55
 #define DR7_MAX_BP           4
@@ -385,7 +399,6 @@ static inline bool x86_condition_holds(uint32_t condition, uint32_t flags)
 #define PG_GLOBAL_MASK   (1 << PG_GLOBAL_BIT)
 #define PG_PSE_PAT_MASK  (1 << PG_PSE_PAT_BIT)
 #define PG_ADDRESS_MASK  0x000ffffffffff000LL
-#define PG_HI_RSVD_MASK  (PG_ADDRESS_MASK & ~PHYS_ADDR_MASK)
 #define PG_HI_USER_MASK  0x7ff0000000000000LL
 #define PG_PKRU_MASK     (15ULL << PG_PKRU_BIT)
 #define PG_NX_MASK       (1ULL << PG_NX_BIT)
@@ -2291,6 +2304,10 @@ typedef struct CPUX86State {
                         are known at translation time. */
     uint32_t hflags2; /* various other flags, see HF2_xxx constants. */
 
+    /* What blocks are known by of CS: see x86_cs_key. Here it is next to eip
+     * and hflags, which the look-up of a block reads with it. */
+    target_ulong cs_key;
+
     /* segments */
     SegmentCache segs[6]; /* selector values */
     /* What each segment register lets an access use: see X86SegBounds. */
@@ -2449,6 +2466,10 @@ typedef struct CPUX86State {
     uint64_t nested_cr3;
     uint32_t nested_pg_mode;
     uint8_t v_tpr;
+    /* Of a guest's virtual interrupt: its priority, 16 when it ignores the
+     * task priority, and the task priority that holds it back. */
+    uint8_t v_intr_prio;
+    uint8_t v_intr_tpr;
 
     uintptr_t retaddr;
 
@@ -2463,12 +2484,13 @@ typedef struct CPUX86State {
 
     /* Fields after this point are preserved across CPU reset. */
 
-    /* The operand of FNSTENV, FNSAVE, FLDENV or FRSTOR, left by translated
-     * code for the helper: its offset, and in x87_image_seg bit 0 when the
-     * operand goes through a segment with bounds, the segment register
-     * from bit 8, and bit 16 for 16-bit addresses. The helper takes it. */
-    target_ulong x87_image_ea;
-    uint32_t x87_image_seg;
+    /* An operand that translated code leaves to a helper to address and check
+     * part by part, see segmented-operand.h: its offset, and in operand_seg
+     * bit 0 when its segment has bounds or its offset wraps, the segment
+     * register from bit 8, and bit 16 for 16-bit addresses. The helper takes
+     * it. */
+    target_ulong operand_ea;
+    uint32_t operand_seg;
 
     /* processor features (e.g. for CPUID insn) */
     /* Minimum cpuid leaf 7 value */
@@ -2762,13 +2784,12 @@ static inline void x86_seg_bounds_set(X86SegBounds *bounds, bool allowed,
     }
 }
 
-/* Works out the bounds of a segment register from its cache. */
-static inline void x86_seg_bounds_update(CPUX86State *env, int seg_reg)
+/* Works out the bounds of a segment from the limit and the flags of its
+ * cache. */
+static inline void x86_seg_bounds_of(X86SegBounds bounds[X86_SEG_BOUNDS],
+                                     uint32_t limit, uint32_t flags)
 {
-    const SegmentCache *sc = &env->segs[seg_reg];
-    X86SegBounds *bounds = env->seg_bounds[seg_reg];
-    const uint32_t flags = sc->flags;
-    uint64_t lo = 0, hi = sc->limit;
+    uint64_t lo = 0, hi = limit;
     bool read, write;
 
     if (!(flags & DESC_P_MASK)) {
@@ -2781,7 +2802,7 @@ static inline void x86_seg_bounds_update(CPUX86State *env, int seg_reg)
         read = true;
         write = (flags & DESC_W_MASK) != 0;
         if (flags & DESC_E_MASK) {
-            lo = (uint64_t)sc->limit + 1;
+            lo = (uint64_t)limit + 1;
             hi = (flags & DESC_B_MASK) ? 0xffffffffu : 0xffffu;
         }
     }
@@ -2796,8 +2817,15 @@ static inline void x86_seg_bounds_update(CPUX86State *env, int seg_reg)
     if (read && lo == 0) {
         bounds[X86_SEG_REAL] = bounds[X86_SEG_READ];
     } else {
-        x86_seg_bounds_set(&bounds[X86_SEG_REAL], true, 0, sc->limit);
+        x86_seg_bounds_set(&bounds[X86_SEG_REAL], true, 0, limit);
     }
+}
+
+/* Works out the bounds of a segment register from its cache. */
+static inline void x86_seg_bounds_update(CPUX86State *env, int seg_reg)
+{
+    x86_seg_bounds_of(env->seg_bounds[seg_reg], env->segs[seg_reg].limit,
+                      env->segs[seg_reg].flags);
 }
 
 /* Whether protected-mode code must treat DS, ES or SS as more than nothing:
@@ -2823,6 +2851,69 @@ static inline bool x86_segments_not_flat(CPUX86State *env)
         }
     }
     return false;
+}
+
+/*
+ * What CS says about the code that is fetched through it, in one word: the
+ * base in the lower half, and the complement of the limit in the upper one.
+ * It is 0 for a flat segment, and in 64-bit code, for which neither counts.
+ * The key of a block has this word as its cs_base.
+ */
+static inline target_ulong x86_cs_key(const CPUX86State *env)
+{
+    const SegmentCache *cs = &env->segs[R_CS];
+
+    if (env->hflags & HF_CS64_MASK) {
+        return 0;
+    }
+    return (uint32_t)cs->base | (uint64_t)~cs->limit << 32;
+}
+
+/* The last offset that code is fetched from. */
+static inline uint32_t x86_code_limit(target_ulong key)
+{
+    return ~(uint32_t)(key >> 32);
+}
+
+/* The offset in the code segment of the linear address PC. Outside 64-bit
+ * code both have 32 bits, and base and offset add up around the end. */
+static inline target_ulong x86_code_offset(target_ulong pc, target_ulong key)
+{
+    return key ? (uint32_t)(pc - key) : pc;
+}
+
+/* The linear address of the instruction pointer. */
+static inline target_ulong x86_code_address(const CPUX86State *env)
+{
+    const target_ulong key = env->cs_key;
+
+    if (unlikely(key)) {
+#ifdef __GNUC__
+        /* This keeps it a jump. With a conditional move the address of flat
+         * code would wait for the key at every look-up of a block. */
+        __asm__ volatile("");
+#endif
+        return (uint32_t)(key + env->eip);
+    }
+    return env->eip;
+}
+
+/* Whether the segment ends in front of PC, so that no code begins there. */
+static inline bool x86_code_ends(target_ulong pc, target_ulong key)
+{
+    return unlikely(key) && x86_code_offset(pc, key) > x86_code_limit(key);
+}
+
+/* A far transfer in real-address and virtual-8086 mode gives CS a new
+ * selector and base. The limit stays as it is. */
+static inline void x86_load_real_cs(CPUX86State *env, uint16_t selector)
+{
+    env->segs[R_CS].selector = selector;
+    env->segs[R_CS].base = selector << 4;
+    /* From the limit, and not from what the word has in its upper half: then
+     * the compiler would store the lower half alone, and the look-up of the
+     * next block, which reads the whole word, would wait for that store. */
+    env->cs_key = (uint64_t)~env->segs[R_CS].limit << 32 | selector << 4;
 }
 
 /* The flat data segment with which a 32-bit and a 64-bit engine begin, with
@@ -2867,6 +2958,7 @@ static inline void x86_load_seg_cache_state(CPUX86State *env, int seg_reg,
                 env->hflags = (env->hflags & ~(HF_CS32_MASK | HF_CS64_MASK)) |
                     new_hflags;
             }
+            env->cs_key = x86_cs_key(env);
         }
         if (seg_reg == R_SS) {
             int cpl = (flags >> DESC_DPL_SHIFT) & 3;
@@ -2992,6 +3084,44 @@ void breakpoint_handler(CPUState *cs);
 void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0);
 void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3);
 void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4);
+/* The end of an instruction that does not come to the end of its block: what
+ * holds for one instruction is over, the resume flag and the delay that STI
+ * or a load of SS has begun. */
+static inline void cpu_x86_end_instruction(CPUX86State *env)
+{
+    /* A store of one byte of these words would hold up the load of the whole
+     * word that looks the next block up. */
+    if (unlikely(env->hflags & HF_INHIBIT_IRQ_MASK)) {
+        env->hflags &= ~HF_INHIBIT_IRQ_MASK;
+    }
+    if (unlikely(env->eflags & RF_MASK)) {
+        env->eflags &= ~RF_MASK;
+    }
+}
+
+/* What a debug register holds after a write: some bits of DR6 and of DR7
+ * read as 1 whatever is written, others as 0. */
+static inline target_ulong x86_dr_fixed_bits(int reg, target_ulong value)
+{
+    switch (reg) {
+    case 6:
+        return ((uint32_t)value | DR6_FIXED_1) & ~DR6_FIXED_0;
+    case 7:
+        return ((uint32_t)value | DR7_FIXED_1) & ~DR7_FIXED_0;
+    default:
+        return value;
+    }
+}
+/* Bit 11 of DR7 reads as 0, too, on AMD's processors; Intel's hold it, also
+ * those without RTM. Not for the state of a context, which has no model. */
+static inline target_ulong x86_dr_value(CPUX86State *env, int reg,
+                                        target_ulong value)
+{
+    if (reg == 7 && !IS_INTEL_CPU(env)) {
+        value &= ~DR7_RTM;
+    }
+    return x86_dr_fixed_bits(reg, value);
+}
 void cpu_x86_update_dr7(CPUX86State *env, uint32_t new_dr7);
 void cpu_x86_drop_breakpoints(CPUX86State *env);
 void cpu_x86_arm_breakpoints(CPUX86State *env);
@@ -3007,8 +3137,6 @@ uint64_t cpu_get_tsc(CPUX86State *env);
 # else
 # define TCG_PHYS_ADDR_BITS 36
 # endif
-
-#define PHYS_ADDR_MASK MAKE_64BIT_MASK(0, TCG_PHYS_ADDR_BITS)
 
 #define X86_CPU_TYPE_SUFFIX "-" TYPE_X86_CPU
 #define X86_CPU_TYPE_NAME(name) (name X86_CPU_TYPE_SUFFIX)
@@ -3034,12 +3162,28 @@ static inline int cpu_mmu_index(CPUX86State *env, bool ifetch)
 }
 
 /* Whether a value is an address in canonical form for the paging in use:
- * what a segment base, a system table base or a far branch target has to
+ * what a far branch target or the operand of WRFSBASE and WRGSBASE has to
  * be in long mode. */
 static inline bool x86_canonical_value(CPUX86State *env, uint64_t value)
 {
     int shift = (env->cr[4] & CR4_LA57_MASK) ? 56 : 47;
     int64_t sext = (int64_t)value >> shift;
+
+    return sext == 0 || sext == -1;
+}
+
+/* The width of the widest linear address that the processor has, whichever
+ * paging is in use. */
+static inline int x86_cpu_address_bits(CPUX86State *env)
+{
+    return (env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_LA57) ? 57 : 48;
+}
+
+/* The same for that address: what WRMSR and the loads of a system table or a
+ * system segment check. */
+static inline bool x86_cpu_canonical_value(CPUX86State *env, uint64_t value)
+{
+    int64_t sext = (int64_t)value >> (x86_cpu_address_bits(env) - 1);
 
     return sext == 0 || sext == -1;
 }
@@ -3079,13 +3223,21 @@ typedef CPUX86State CPUArchState;
 typedef X86CPU ArchCPU;
 
 #include "exec/cpu-all.h"
+
+/* Whether a value is the physical address of a page: what AMD's processors
+ * ask of the addresses of a control block and of the host's save area. */
+static inline bool x86_physical_page(CPUX86State *env, uint64_t value)
+{
+    return !(value & 0xfff) && !(value >> env_archcpu(env)->phys_bits);
+}
+
 #include "svm.h"
 
 static inline void cpu_get_tb_cpu_state(CPUX86State *env, target_ulong *pc,
                                         target_ulong *cs_base, uint32_t *flags)
 {
-    *cs_base = env->segs[R_CS].base;
-    *pc = *cs_base + env->eip;
+    *cs_base = env->cs_key;
+    *pc = x86_code_address(env);
     *flags = env->hflags |
         (env->eflags & (IOPL_MASK | TF_MASK | RF_MASK | VM_MASK | AC_MASK));
 }

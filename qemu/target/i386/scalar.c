@@ -2,6 +2,8 @@
  * First-pass execution of scalar x86 instructions.
  * Copyright (c) 2026 NeverD contributors
  */
+/* Modified by NeverD contributors, 2026-12-28: only code of a flat segment is
+   interpreted. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
@@ -941,7 +943,7 @@ scalar_code_mode(CPUState *cpu, CPUX86State *env, uint32_t forbidden)
                            forbidden;
     return !(((env->hflags ^ size) & flags) | (env->hflags2 & HF2_NPT_MASK) |
              (env->eflags & (TF_MASK | RF_MASK | VM_MASK | AC_MASK)) |
-             env->segs[R_CS].base | cpu->singlestep_enabled |
+             env->cs_key | cpu->singlestep_enabled |
              (uintptr_t)QTAILQ_FIRST(&cpu->breakpoints) |
              (uintptr_t)QTAILQ_FIRST(&cpu->watchpoints));
 }

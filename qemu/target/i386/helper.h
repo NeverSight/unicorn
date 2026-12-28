@@ -4,7 +4,11 @@
 /* Modified by NeverD contributors, 2026-12-24: the check of a near CALL's target. */
 /* Modified by NeverD contributors, 2026-12-24: the check of a block with a run's end in it. */
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
- * are marked with TCG_CALL_MEMORY; INS as one helper. */
+ * are marked with TCG_CALL_MEMORY; INS as one helper.
+ * Modified by NeverD contributors, 2026-12-28: the checks of a branch against
+ * the limit of CS; helper_umip; no helpers for CMPXCHG8B and CMPXCHG16B but
+ * those of parallel contexts; PAUSE needs no helper; a check of the base that
+ * LGDT and LIDT load; segments of masked operands; the store of VCVTPS2PH. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
@@ -33,6 +37,7 @@ DEF_HELPER_2(idivq_EAX, void, env, tl)
 DEF_HELPER_FLAGS_2(cr4_testbit, TCG_CALL_NO_WG, void, env, i32)
 #ifdef TARGET_X86_64
 DEF_HELPER_FLAGS_2(check_segment_base, TCG_CALL_NO_WG, void, env, tl)
+DEF_HELPER_FLAGS_2(check_table_base, TCG_CALL_NO_WG, void, env, tl)
 #endif
 
 DEF_HELPER_FLAGS_2(bndck, TCG_CALL_NO_WG, void, env, i32)
@@ -66,6 +71,7 @@ DEF_HELPER_FLAGS_3(lret_protected, TCG_CALL_MEMORY, void, env, int, int)
 DEF_HELPER_2(read_crN, tl, env, int)
 DEF_HELPER_3(write_crN, void, env, int, tl)
 DEF_HELPER_2(lmsw, void, env, tl)
+DEF_HELPER_FLAGS_1(umip, TCG_CALL_NO_WG, void, env)
 DEF_HELPER_1(clts, void, env)
 DEF_HELPER_FLAGS_3(set_dr, TCG_CALL_NO_WG, void, env, int, tl)
 DEF_HELPER_FLAGS_2(get_dr, TCG_CALL_NO_WG, tl, env, int)
@@ -82,11 +88,13 @@ DEF_HELPER_FLAGS_3(apx_push2_pop2, TCG_CALL_MEMORY, void, env, i32, tl)
 DEF_HELPER_2(apx_push_pop_check, void, env, i32)
 DEF_HELPER_3(apx_memory_check, void, env, tl, i32)
 DEF_HELPER_6(apx_evex_memory_check, void, env, tl, i32, i32, i32, i32)
+DEF_HELPER_6(evex_segment_check, void, env, tl, i32, i32, i32, i32)
 DEF_HELPER_FLAGS_4(apx_invpcid, TCG_CALL_MEMORY, void, env, tl, i64, i32)
 DEF_HELPER_FLAGS_4(apx_enqueue, TCG_CALL_MEMORY, void, env, tl, tl, i32)
 DEF_HELPER_FLAGS_4(apx_movdir64b, TCG_CALL_MEMORY, void, env, tl, i32, tl)
 DEF_HELPER_FLAGS_4(movdir64b, TCG_CALL_MEMORY, void, env, tl, tl, tl)
 DEF_HELPER_FLAGS_4(vmaskmov_store, TCG_CALL_MEMORY, void, env, tl, i32, tl)
+DEF_HELPER_3(vmaskmov_check, void, env, tl, i32)
 DEF_HELPER_2(cache_line_check, void, env, tl)
 DEF_HELPER_5(vex_vnni, void, env, ptr, ptr, ptr, i32)
 DEF_HELPER_FLAGS_3(apx_cmpccxadd, TCG_CALL_MEMORY, void, env, tl, i32)
@@ -104,7 +112,6 @@ DEF_HELPER_2(amx_tile_row, void, env, i32)
 DEF_HELPER_2(hlt, void, env, int)
 DEF_HELPER_2(monitor, void, env, tl)
 DEF_HELPER_2(mwait, void, env, int)
-DEF_HELPER_2(pause, void, env, int)
 DEF_HELPER_1(debug, void, env)
 DEF_HELPER_1(icebp, noreturn, env)
 DEF_HELPER_1(reset_rf, void, env)
@@ -113,6 +120,8 @@ DEF_HELPER_2(raise_exception, void, env, int)
 DEF_HELPER_1(check_branch_target, void, env)
 DEF_HELPER_FLAGS_1(check_call_target, TCG_CALL_MEMORY, void, env)
 DEF_HELPER_1(check_branch_limit, void, env)
+DEF_HELPER_FLAGS_2(check_call_limit, TCG_CALL_MEMORY, void, env, i32)
+DEF_HELPER_3(check_far_limit, void, env, i32, i32)
 DEF_HELPER_3(check_data_limit, void, env, tl, i32)
 DEF_HELPER_1(code_segment_write, noreturn, env)
 DEF_HELPER_1(cli, void, env)
@@ -123,10 +132,8 @@ DEF_HELPER_FLAGS_4(boundw, TCG_CALL_MEMORY, void, env, tl, tl, int)
 DEF_HELPER_FLAGS_4(boundl, TCG_CALL_MEMORY, void, env, tl, tl, int)
 DEF_HELPER_1(rsm, void, env)
 DEF_HELPER_2(into, void, env, int)
-DEF_HELPER_FLAGS_2(cmpxchg8b_unlocked, TCG_CALL_MEMORY, void, env, tl)
 DEF_HELPER_FLAGS_2(cmpxchg8b, TCG_CALL_MEMORY, void, env, tl)
 #ifdef TARGET_X86_64
-DEF_HELPER_FLAGS_2(cmpxchg16b_unlocked, TCG_CALL_MEMORY, void, env, tl)
 DEF_HELPER_FLAGS_2(cmpxchg16b, TCG_CALL_MEMORY, void, env, tl)
 #endif
 DEF_HELPER_1(single_step, void, env)
@@ -269,6 +276,7 @@ DEF_HELPER_FLAGS_2(pext, TCG_CALL_NO_RWG_SE, tl, tl, tl)
 /* MMX/SSE */
 
 DEF_HELPER_2(ldmxcsr, void, env, i32)
+DEF_HELPER_FLAGS_3(vcvtps2ph_store, TCG_CALL_MEMORY, void, env, tl, i32)
 DEF_HELPER_3(simd_exc_begin, void, env, i32, i32)
 DEF_HELPER_1(simd_exc_end, void, env)
 DEF_HELPER_1(update_mxcsr, void, env)

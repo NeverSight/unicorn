@@ -21,6 +21,8 @@ static const struct program programs[] = {
     {"mov ebx, [rsi]; nop", CODE(2, "\x8b\x1e\x90")},
     {"cpuid; nop", CODE(2, "\x0f\xa2\x90")},
     {"jmp +0; nop", CODE(2, "\xeb\0\x90")},
+    {"pause; nop", CODE(2, "\xf3\x90\x90")},
+    {"fldcw [rsi]; nop", CODE(2, "\xd9\x2e\x90")},
 };
 
 enum { Runs, Hooked, Stopped, Steps, Ways };
@@ -239,6 +241,197 @@ static void test_x86_resume_flag_loaded(void)
     }
 }
 
+/*
+ * What an instruction leaves at its end, and what a trap or a fault finds
+ * between two elements of a string: the exception that comes, its EIP, and RF
+ * and DR6 then. The expectations are what a processor does under KVM.
+ */
+enum { Trap = 0x100, Overflow = 0x800, None = 0xff, Step = 0x4000 };
+
+static const struct ending {
+    const char *name;
+    unsigned first; /* not used */
+    unsigned size;
+    const char *code;
+    uint32_t flags;
+    unsigned breakpoint; /* the offset of one, or None */
+    int number;          /* -1: the program comes to its HLT */
+    unsigned at;
+    bool resume;     /* RF is set by then */
+    uint32_t status; /* DR6: the breakpoint, the single step */
+    uint32_t left;   /* ECX, which is 3 at the start */
+} endings[] = {
+    {"int 31", CODE(2, "\xcd\x1f"), Resume, None, 31, 2, false, 0, 3},
+    {"int3", CODE(1, "\xcc"), Resume, None, 3, 1, false, 0, 3},
+    {"into", CODE(1, "\xce"), Resume | Overflow, None, 4, 1, false, 0, 3},
+    {"int 1", CODE(2, "\xcd\1"), Resume, None, 1, 2, false, 0, 3},
+    {"int1", CODE(1, "\xf1"), Resume, None, 1, 1, false, 0, 3},
+    {"hlt", CODE(1, "\xf4"), Resume, None, -1, 1, false, 0, 3},
+    {"pause", CODE(2, "\xf3\x90\x90\xf4"), Resume, None, -1, 4, false, 0, 3},
+    {"pause, a step", CODE(2, "\xf3\x90\x90\xf4"), Trap, None, 1, 2, false,
+     Step, 3},
+    {"pause behind a load of SS, a step", CODE(2, "\x8e\xd0\xf3\x90\x90\xf4"),
+     Trap, None, 1, 4, false, Step, 3},
+    {"nop, a breakpoint behind it", CODE(1, "\x90\x90\xf4"), Resume, 1, 1, 1,
+     false, 1, 3},
+    {"two nops, a breakpoint behind them", CODE(1, "\x90\x90\xf4"), Resume, 2,
+     1, 2, false, 1, 3},
+    {"nop, a breakpoint at it", CODE(1, "\x90\x90\xf4"), Resume, 0, -1, 3,
+     false, 0, 3},
+    {"pause, a breakpoint behind it", CODE(2, "\xf3\x90\x90\xf4"), Resume, 2, 1,
+     2, false, 1, 3},
+    {"fldcw, a breakpoint behind it", CODE(3, "\xd9\x6e\x40\x90\xf4"), Resume,
+     3, 1, 3, false, 1, 3},
+    {"rep movsb, a breakpoint behind it", CODE(2, "\xf3\xa4\x90\xf4"), Resume,
+     2, 1, 2, false, 1, 0},
+    {"rep movsb, a breakpoint at it", CODE(2, "\xf3\xa4\x90\xf4"), Resume, 0,
+     -1, 4, false, 0, 0},
+    {"rep lodsb, a breakpoint at it", CODE(2, "\xf3\xac\x90\xf4"), Resume, 0,
+     -1, 4, false, 0, 0},
+    {"repe scasb, a breakpoint at it", CODE(2, "\xf3\xae\x90\xf4"), Resume, 0,
+     -1, 4, false, 0, 0},
+    {"rep outsb, a breakpoint at it", CODE(2, "\xf3\x6e\x90\xf4"), Resume, 0,
+     -1, 4, false, 0, 0},
+    {"rep movsb, a step", CODE(2, "\xf3\xa4\x90\xf4"), Trap, None, 1, 0, true,
+     Step, 2},
+    {"rep movsb, a step and a breakpoint at it", CODE(2, "\xf3\xa4\x90\xf4"),
+     Trap | Resume, 0, 1, 0, true, Step, 2},
+    {"nop, a step and a breakpoint behind it", CODE(1, "\x90\x90\xf4"), Trap, 1,
+     1, 1, false, Step | 1, 3},
+};
+
+static void on_write_port(uc_engine *uc, uint32_t port, int size,
+                          uint32_t value, void *user_data)
+{
+}
+
+static void test_x86_resume_flag_behind(void)
+{
+    const size_t count = sizeof(endings) / sizeof(endings[0]);
+    uint64_t unreachable = 0xfff00;
+
+    for (size_t i = 0; i < count * 4; i++) {
+        const struct ending *e = &endings[i / 4];
+        const uint32_t flags = 2 | e->flags, data = Data, repeats = 3;
+        const uint32_t at = Code + e->breakpoint, armed = 0x401;
+        uint32_t number = UINT32_MAX, pc = 0, end = 0, status = 0, left = 0;
+        uc_engine *uc;
+        uc_hook hook;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Size, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, e->code, e->size));
+        if (i & 1) {
+            /* translated from the first run on */
+            OK(uc_ctl_exits_enable(uc));
+            OK(uc_ctl_set_exits(uc, &unreachable, 1));
+        }
+        if (i & 2) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_nothing, NULL, 1, 0));
+        }
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_exception, &number, 1, 0));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INSN, on_write_port, NULL, 1, 0,
+                       UC_X86_INS_OUT));
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &data));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &data));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &repeats));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        if (e->breakpoint != None) {
+            OK(uc_reg_write(uc, UC_X86_REG_DR0, &at));
+            OK(uc_reg_write(uc, UC_X86_REG_DR7, &armed));
+        }
+        OK(uc_emu_start(uc, Code, 0, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EIP, &pc));
+        OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &end));
+        OK(uc_reg_read(uc, UC_X86_REG_DR6, &status));
+        OK(uc_reg_read(uc, UC_X86_REG_ECX, &left));
+        TEST_CHECK((int32_t)number == e->number && pc == Code + e->at &&
+                   !(end & Resume) == !e->resume &&
+                   (status & 0xe00f) == e->status && left == e->left);
+        TEST_MSG("%s%s%s: exception %d at +%x, flags %x, DR6 %x, ECX %u",
+                 e->name, i & 1 ? ", translated" : "",
+                 i & 2 ? ", a code hook" : "", (int)number, pc - Code, end,
+                 status, left);
+        OK(uc_close(uc));
+    }
+}
+
+/* A string instruction that a missing page interrupts has not ended. */
+static void test_x86_resume_flag_held(void)
+{
+    uint64_t unreachable = 0xfff00;
+
+    for (unsigned i = 0; i < 2; i++) {
+        const uint32_t flags = 2 | Resume, from = Data, repeats = 3;
+        const uint32_t to = Data + Size - 1;
+        uint32_t end = 0, left = 0;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Size, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, "\xf3\xa4\xf4", 3)); /* rep movsb */
+        if (i) {
+            OK(uc_ctl_exits_enable(uc));
+            OK(uc_ctl_set_exits(uc, &unreachable, 1));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &from));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &to));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &repeats));
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+        uc_assert_err(UC_ERR_WRITE_UNMAPPED, uc_emu_start(uc, Code, 0, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &end));
+        OK(uc_reg_read(uc, UC_X86_REG_ECX, &left));
+        TEST_CHECK(end & Resume && left == 2);
+        TEST_MSG("%s: flags %x, ECX %u", i ? "translated" : "a first run", end,
+                 left);
+        OK(uc_close(uc));
+    }
+}
+
+/* Breakpoints are linear addresses, whatever the base of the code segment. */
+static void test_x86_breakpoint_segment_base(void)
+{
+    uint64_t unreachable = 0xfff00;
+
+    for (unsigned i = 0; i < 2 * 3; i++) {
+        /* the breakpoint is at the offset, one behind the start, and at the
+         * address that equals the offset, where there is no instruction */
+        const uint16_t segment = Code >> 4;
+        const uint32_t at = i / 2 == 2 ? 1 : Code + i / 2, armed = 0x401;
+        const bool hit = i / 2 != 2;
+        uint32_t number = 0, status = 0;
+        uint16_t ip = 0;
+        uc_engine *uc;
+        uc_hook hook;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_16, &uc));
+        OK(uc_mem_map(uc, 0, 0x20000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, "\x90\x90\xf4", 3));
+        if (i & 1) {
+            OK(uc_ctl_exits_enable(uc));
+            OK(uc_ctl_set_exits(uc, &unreachable, 1));
+        }
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_exception, &number, 1, 0));
+        OK(uc_reg_write(uc, UC_X86_REG_CS, &segment));
+        OK(uc_reg_write(uc, UC_X86_REG_DR0, &at));
+        OK(uc_reg_write(uc, UC_X86_REG_DR7, &armed));
+        OK(uc_emu_start(uc, Code, 0, 10 * UC_SECOND_SCALE, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_IP, &ip));
+        OK(uc_reg_read(uc, UC_X86_REG_DR6, &status));
+        TEST_CHECK(number == hit && ip == (hit ? i / 2 : 3) &&
+                   (status & 0xe00f) == hit);
+        TEST_MSG("breakpoint at %x%s: exception %u at %x, DR6 %x", at,
+                 i & 1 ? ", translated" : "", number, ip, status);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_x86_resume_flag_ends", test_x86_resume_flag_ends},
              {"test_x86_resume_flag_loaded", test_x86_resume_flag_loaded},
+             {"test_x86_resume_flag_behind", test_x86_resume_flag_behind},
+             {"test_x86_resume_flag_held", test_x86_resume_flag_held},
+             {"test_x86_breakpoint_segment_base",
+              test_x86_breakpoint_segment_base},
              {NULL, NULL}};

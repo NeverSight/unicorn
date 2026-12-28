@@ -89,7 +89,7 @@ static uc_engine *open_rte(size_t model, uint32_t stack_at)
     OK(uc_mem_write(uc, code_start, "\x4e\x73", 2));
     OK(uc_mem_write(uc, return_pc, code, 4));
     OK(uc_mem_write(uc, 0x3000, other, 4));
-    if (stack_at + rte_models[model].len <= 0x10000) {
+    if (stack_at <= 0x10000 - rte_models[model].len) {
         OK(uc_mem_write(uc, stack_at, rte_models[model].frame,
                         rte_models[model].len));
     }

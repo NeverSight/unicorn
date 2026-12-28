@@ -9,6 +9,10 @@
  *  a part of its operand faults.
  *  Modified by NeverD contributors, 2026-12-27: what is left of an SSE
  *  instruction of the host that raised an exception; MPX in use.
+ *  Modified by NeverD contributors, 2026-12-28: XSETBV without CR4.OSXSAVE is
+ *  an invalid opcode at every level; segments of masked, gathered and
+ *  state-image operands; MXCSR behind a VCVTPS2PH whose store faults; the
+ *  intercept of XSETBV.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -32,6 +36,7 @@
 #include "exec/exec-all.h"
 #include "exec/cpu_ldst.h"
 #include "fpu/softfloat.h"
+#include "segmented-operand.h"
 #include "x87-transcendental.h"
 #include "tcg/tcg.h"
 #ifdef TCG_TARGET_SSE_SLOW_PATH
@@ -1479,14 +1484,14 @@ static void fbst_segment_check(CPUX86State *env, uint32_t operand, uint32_t ea,
 
 void helper_fbst_ST0(CPUX86State *env, target_ulong ptr)
 {
-    const uint32_t operand = env->x87_image_seg;
-    const uint32_t ea = env->x87_image_ea;
+    const uint32_t operand = env->operand_seg;
+    const uint32_t ea = env->operand_ea;
     int v;
     target_ulong mem_ref, mem_end;
     int64_t val;
     bool rounded_up, negative;
 
-    env->x87_image_seg = 0;
+    env->operand_seg = 0;
     if (x87_empty(env, 0)) {
         /* the store first: when it faults the status word stays as it was */
         if (env->fpuc & FPUC_IM) {
@@ -2532,61 +2537,10 @@ static void x87_environment_fields(CPUX86State *env, int data32,
 /*
  * FNSTENV, FNSAVE, FLDENV and FRSTOR address their image in parts: seven
  * words or doublewords, then for the two larger ones eight registers of ten
- * bytes. Through a segment with bounds the offset of each part wraps with
- * the address size and each part is checked where it lies: an image that
- * runs over 64 KiB through 16-bit addresses goes on at offset 0, and faults
- * only when one of its parts lies across the limit. Translated code leaves
- * the operand's offset and segment in the CPU state; without them the image
- * is one run of bytes from its linear address.
+ * bytes. Through a segment with bounds each part is checked where it lies: an
+ * image that runs over 64 KiB through 16-bit addresses goes on at offset 0,
+ * and faults only when one of its parts lies across the limit.
  */
-typedef struct X87Image {
-    target_ulong ptr;
-    uint32_t ea;
-    uint32_t mask;
-    int seg;
-} X87Image;
-
-static X87Image x87_image(CPUX86State *env, target_ulong ptr)
-{
-    X87Image image = {ptr, 0, 0, -1};
-    const uint32_t operand = env->x87_image_seg;
-
-    if (operand & 1) {
-        image.seg = (operand >> 8) & 7;
-        image.mask = (operand & 0x10000) ? 0xffff : 0xffffffff;
-        image.ea = (uint32_t)env->x87_image_ea;
-    }
-    env->x87_image_seg = 0;
-    return image;
-}
-
-static target_ulong x87_image_part(CPUX86State *env, const X87Image *image,
-                                   unsigned offset)
-{
-    if (image->seg < 0) {
-        return image->ptr + offset;
-    }
-    return (uint32_t)(env->segs[image->seg].base +
-                      ((image->ea + offset) & image->mask));
-}
-
-/* Whether a part of the image lies within its segment. */
-static bool x87_image_part_allowed(CPUX86State *env, const X87Image *image,
-                                   unsigned offset, unsigned size, bool write)
-{
-    const int kind = (!(env->cr[0] & CR0_PE_MASK) || (env->eflags & VM_MASK))
-                   ? X86_SEG_REAL : write ? X86_SEG_WRITE : X86_SEG_READ;
-
-    return x86_seg_bounds_allow(&env->seg_bounds[image->seg][kind],
-                                (image->ea + offset) & image->mask, size);
-}
-
-static void QEMU_NORETURN x87_image_fault(CPUX86State *env,
-                                          const X87Image *image, uintptr_t ra)
-{
-    raise_exception_err_ra(env, image->seg == R_SS ? EXCP0C_STACK
-                                                   : EXCP0D_GPF, 0, ra);
-}
 
 /* The parts of an image: seven words or doublewords, then the registers. */
 static unsigned x87_image_part_offset(int data32, int part, unsigned *size)
@@ -2601,68 +2555,68 @@ static unsigned x87_image_part_offset(int data32, int part, unsigned *size)
     return 7 * unit + (part - 7) * 10;
 }
 
+/* The segment has to allow a part, then its page. */
+static void x87_image_check_part(CPUX86State *env, const X86Operand *image,
+                                 unsigned offset, unsigned size, bool write,
+                                 uintptr_t ra)
+{
+    if (!x86_operand_allowed(env, image, offset, size, write)) {
+        x86_operand_fault(env, image, ra);
+    }
+    if (!(write ? x86_probe_write : x86_probe_read)(
+            env, x86_operand_part(env, image, offset), size, ra)) {
+        cpu_loop_exit_restore(env_cpu(env), ra);
+    }
+}
+
 /*
- * Before a store or a load part by part. The memory of every part the
- * instruction will reach is tried first, so that a page fault leaves
+ * Before a store or a load part by part. The first part is tried and then the
+ * last byte of the image, so that one that runs past the limit stores nothing;
+ * one that wraps to the start of the segment ends within it. The memory of
+ * every part the instruction will reach follows, so that a page fault leaves
  * nothing stored. A part that lies across the limit is another matter: a
  * processor finds it only when it gets there, with the parts in front of
  * it stored, so for a store the trying stops at that part and the store
  * raises the fault when it arrives. A load has nothing to undo and faults
  * here.
  */
-static void x87_image_check_parts(CPUX86State *env, const X87Image *image,
+static void x87_image_check_parts(CPUX86State *env, const X86Operand *image,
                                   int data32, bool registers, bool write,
                                   uintptr_t ra)
 {
     const int parts = registers ? 15 : 7;
+    unsigned size;
+    unsigned offset = x87_image_part_offset(data32, parts - 1, &size);
     int i;
 
-    if (write) {
-        /* A store tries the last byte of its image before it writes
-         * anything: an image that runs past the limit stores nothing. One
-         * that wraps to the start of the segment ends within it. */
-        unsigned size;
-        const unsigned last =
-            x87_image_part_offset(data32, parts - 1, &size) + size - 1;
-
-        if (!x87_image_part_allowed(env, image, last, 1, true)) {
-            x87_image_fault(env, image, ra);
-        }
-    }
-    for (i = 0; i < parts; i++) {
-        unsigned size;
-        const unsigned offset = x87_image_part_offset(data32, i, &size);
-
-        if (!x87_image_part_allowed(env, image, offset, size, write)) {
-            if (!write) {
-                x87_image_fault(env, image, ra);
-            }
+    x87_image_check_part(env, image, 0, 2 << data32, write, ra);
+    x87_image_check_part(env, image, offset + size - 1, 1, write, ra);
+    for (i = 1; i < parts; i++) {
+        offset = x87_image_part_offset(data32, i, &size);
+        if (write && !x86_operand_allowed(env, image, offset, size, true)) {
             return;
         }
-        if (!(write ? x86_probe_write : x86_probe_read)(
-                env, x87_image_part(env, image, offset), size, ra)) {
-            cpu_loop_exit_restore(env_cpu(env), ra);
-        }
+        x87_image_check_part(env, image, offset, size, write, ra);
     }
 }
 
 /* Where a part of a store goes: the fault of a part across the limit comes
  * here, after the parts in front of it. */
 static target_ulong x87_image_store_part(CPUX86State *env,
-                                         const X87Image *image, int data32,
+                                         const X86Operand *image, int data32,
                                          int part, uintptr_t ra)
 {
     unsigned size;
     const unsigned offset = x87_image_part_offset(data32, part, &size);
 
     if (image->seg >= 0 &&
-        !x87_image_part_allowed(env, image, offset, size, true)) {
-        x87_image_fault(env, image, ra);
+        !x86_operand_allowed(env, image, offset, size, true)) {
+        x86_operand_fault(env, image, ra);
     }
-    return x87_image_part(env, image, offset);
+    return x86_operand_part(env, image, offset);
 }
 
-static void do_fstenv(CPUX86State *env, const X87Image *image, int data32,
+static void do_fstenv(CPUX86State *env, const X86Operand *image, int data32,
                       uintptr_t retaddr)
 {
     uint32_t field[7];
@@ -2710,7 +2664,7 @@ static void check_state_area(CPUX86State *env, target_ulong ptr, size_t size,
 
 void helper_fstenv(CPUX86State *env, target_ulong ptr, int data32)
 {
-    const X87Image image = x87_image(env, ptr);
+    const X86Operand image = x86_operand(env, ptr);
 
     if (image.seg >= 0) {
         x87_image_check_parts(env, &image, data32, false, true, GETPC());
@@ -2748,14 +2702,16 @@ typedef struct X87Environment {
     uint32_t field[7];
 } X87Environment;
 
-static void read_x87_environment(CPUX86State *env, const X87Image *at,
+static void read_x87_environment(CPUX86State *env, const X86Operand *at,
                                  int data32, X87Environment *image,
                                  uintptr_t retaddr)
 {
     for (int i = 0; i < 7; i++) {
-        image->field[i] = data32
-            ? cpu_ldl_data_ra(env, x87_image_part(env, at, 4 * i), retaddr)
-            : cpu_lduw_data_ra(env, x87_image_part(env, at, 2 * i), retaddr);
+        image->field[i] =
+            data32 ? cpu_ldl_data_ra(env, x86_operand_part(env, at, 4 * i),
+                                     retaddr)
+                   : cpu_lduw_data_ra(env, x86_operand_part(env, at, 2 * i),
+                                      retaddr);
     }
 }
 
@@ -2795,7 +2751,7 @@ static void load_x87_environment(CPUX86State *env, int data32,
     env->fpds = image->field[6] & 0xffff;
 }
 
-static void do_fldenv(CPUX86State *env, const X87Image *at, int data32,
+static void do_fldenv(CPUX86State *env, const X86Operand *at, int data32,
                       uintptr_t retaddr)
 {
     X87Environment image;
@@ -2806,7 +2762,7 @@ static void do_fldenv(CPUX86State *env, const X87Image *at, int data32,
 
 void helper_fldenv(CPUX86State *env, target_ulong ptr, int data32)
 {
-    const X87Image at = x87_image(env, ptr);
+    const X86Operand at = x86_operand(env, ptr);
 
     if (at.seg >= 0) {
         x87_image_check_parts(env, &at, data32, false, false, GETPC());
@@ -2819,7 +2775,7 @@ void helper_fldenv(CPUX86State *env, target_ulong ptr, int data32)
 
 void helper_fsave(CPUX86State *env, target_ulong ptr, int data32)
 {
-    const X87Image image = x87_image(env, ptr);
+    const X86Operand image = x86_operand(env, ptr);
     floatx80 tmp;
     int i;
 
@@ -2843,7 +2799,7 @@ void helper_fsave(CPUX86State *env, target_ulong ptr, int data32)
 
 void helper_frstor(CPUX86State *env, target_ulong ptr, int data32)
 {
-    const X87Image at = x87_image(env, ptr);
+    const X86Operand at = x86_operand(env, ptr);
     X87Environment image;
     floatx80 regs[8];
     int i;
@@ -2857,10 +2813,8 @@ void helper_frstor(CPUX86State *env, target_ulong ptr, int data32)
     }
     read_x87_environment(env, &at, data32, &image, GETPC());
     for (i = 0; i < 8; i++) {
-        regs[i] = helper_fldt(env,
-                              x87_image_part(env, &at,
-                                             (14 << data32) + 10 * i),
-                              GETPC());
+        regs[i] = helper_fldt(
+            env, x86_operand_part(env, &at, (14 << data32) + 10 * i), GETPC());
     }
     load_x87_environment(env, data32, &image);
     for (i = 0; i < 8; i++) {
@@ -2870,13 +2824,13 @@ void helper_frstor(CPUX86State *env, target_ulong ptr, int data32)
 
 #define XO(X)  offsetof(X86XSaveArea, X)
 
-/* The legacy area of FXSAVE and XSAVE, addressed through an image: every
- * field lies within one of its 16-byte cells, and the offset of each cell
- * wraps with the address size as the parts of an x87 image do. */
-#define LEGACY(area, field) x87_image_part(env, area, XO(legacy.field))
+/* The areas of FXSAVE and XSAVE are addressed in parts as an x87 image is:
+ * every field of the legacy area lies within one of its 16-byte cells, and the
+ * offset of each cell wraps with the address size. The components behind it
+ * follow a register or eight bytes at a time. */
+#define LEGACY(area, field) x86_operand_part(env, area, XO(legacy.field))
 
-static void do_xsave_fpu(CPUX86State *env, const X87Image *area,
-                         uintptr_t ra)
+static void do_xsave_fpu(CPUX86State *env, const X86Operand *area, uintptr_t ra)
 {
     int fpus, fptag, i;
     target_ulong addr;
@@ -2899,14 +2853,14 @@ static void do_xsave_fpu(CPUX86State *env, const X87Image *area,
     for (i = 0; i < 8; i++) {
         floatx80 tmp = ST(i);
 
-        addr = x87_image_part(env, area, XO(legacy.fpregs) + 16 * i);
+        addr = x86_operand_part(env, area, XO(legacy.fpregs) + 16 * i);
         helper_fstt(env, tmp, addr, ra);
         cpu_stl_data_ra(env, addr + 10, 0, ra);
         cpu_stw_data_ra(env, addr + 14, 0, ra);
     }
 }
 
-static void do_xsave_mxcsr(CPUX86State *env, const X87Image *area,
+static void do_xsave_mxcsr(CPUX86State *env, const X86Operand *area,
                            uintptr_t ra)
 {
     update_mxcsr_from_sse_status(env);
@@ -2914,8 +2868,7 @@ static void do_xsave_mxcsr(CPUX86State *env, const X87Image *area,
     cpu_stl_data_ra(env, LEGACY(area, mxcsr_mask), 0x0000ffff, ra);
 }
 
-static void do_xsave_sse(CPUX86State *env, const X87Image *area,
-                         uintptr_t ra)
+static void do_xsave_sse(CPUX86State *env, const X86Operand *area, uintptr_t ra)
 {
     int i, nb_xmm_regs;
     target_ulong addr;
@@ -2927,13 +2880,14 @@ static void do_xsave_sse(CPUX86State *env, const X87Image *area,
     }
 
     for (i = 0; i < nb_xmm_regs; i++) {
-        addr = x87_image_part(env, area, XO(legacy.xmm_regs) + 16 * i);
+        addr = x86_operand_part(env, area, XO(legacy.xmm_regs) + 16 * i);
         cpu_stq_data_ra(env, addr, env->xmm_regs[i].ZMM_Q(0), ra);
         cpu_stq_data_ra(env, addr + 8, env->xmm_regs[i].ZMM_Q(1), ra);
     }
 }
 
-static void do_xsave_ymmh(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xsave_ymmh(CPUX86State *env, const X86Operand *area,
+                          unsigned offset, uintptr_t ra)
 {
     int i, nb_xmm_regs;
 
@@ -2943,120 +2897,190 @@ static void do_xsave_ymmh(CPUX86State *env, target_ulong ptr, uintptr_t ra)
         nb_xmm_regs = 8;
     }
 
-    for (i = 0; i < nb_xmm_regs; i++, ptr += 16) {
-        cpu_stq_data_ra(env, ptr, env->xmm_regs[i].ZMM_Q(2), ra);
-        cpu_stq_data_ra(env, ptr + 8, env->xmm_regs[i].ZMM_Q(3), ra);
+    for (i = 0; i < nb_xmm_regs; i++, offset += 16) {
+        const target_ulong at = x86_operand_part(env, area, offset);
+
+        cpu_stq_data_ra(env, at, env->xmm_regs[i].ZMM_Q(2), ra);
+        cpu_stq_data_ra(env, at + 8, env->xmm_regs[i].ZMM_Q(3), ra);
     }
 }
 
-static void do_xsave_bndregs(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xsave_bndregs(CPUX86State *env, const X86Operand *area,
+                             unsigned offset, uintptr_t ra)
 {
-    target_ulong addr = ptr + offsetof(XSaveBNDREG, bnd_regs);
     int i;
 
-    for (i = 0; i < 4; i++, addr += 16) {
-        cpu_stq_data_ra(env, addr, env->bnd_regs[i].lb, ra);
-        cpu_stq_data_ra(env, addr + 8, env->bnd_regs[i].ub, ra);
+    offset += offsetof(XSaveBNDREG, bnd_regs);
+    for (i = 0; i < 4; i++, offset += 16) {
+        const target_ulong at = x86_operand_part(env, area, offset);
+
+        cpu_stq_data_ra(env, at, env->bnd_regs[i].lb, ra);
+        cpu_stq_data_ra(env, at + 8, env->bnd_regs[i].ub, ra);
     }
 }
 
-static void do_xsave_bndcsr(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xsave_bndcsr(CPUX86State *env, const X86Operand *area,
+                            unsigned offset, uintptr_t ra)
 {
-    cpu_stq_data_ra(env, ptr + offsetof(XSaveBNDCSR, bndcsr.cfgu),
+    cpu_stq_data_ra(env,
+                    x86_operand_part(
+                        env, area, offset + offsetof(XSaveBNDCSR, bndcsr.cfgu)),
                     env->bndcs_regs.cfgu, ra);
-    cpu_stq_data_ra(env, ptr + offsetof(XSaveBNDCSR, bndcsr.sts),
-                    env->bndcs_regs.sts, ra);
+    cpu_stq_data_ra(
+        env,
+        x86_operand_part(env, area, offset + offsetof(XSaveBNDCSR, bndcsr.sts)),
+        env->bndcs_regs.sts, ra);
 }
 
-static void do_xsave_opmask(CPUX86State *env, target_ulong ptr,
-                            uintptr_t ra)
+static void do_xsave_opmask(CPUX86State *env, const X86Operand *area,
+                            unsigned offset, uintptr_t ra)
 {
     int i;
 
-    for (i = 0; i < NB_OPMASK_REGS; i++, ptr += 8) {
-        cpu_stq_data_ra(env, ptr, env->opmask_regs[i], ra);
+    for (i = 0; i < NB_OPMASK_REGS; i++, offset += 8) {
+        cpu_stq_data_ra(env, x86_operand_part(env, area, offset),
+                        env->opmask_regs[i], ra);
     }
 }
 
-static void do_xsave_zmm_hi256(CPUX86State *env, target_ulong ptr,
-                               uintptr_t ra)
+static void do_xsave_zmm_hi256(CPUX86State *env, const X86Operand *area,
+                               unsigned offset, uintptr_t ra)
 {
     int i, qword;
 
 #ifdef TARGET_X86_64
     for (i = 0; i < 16; i++) {
-        for (qword = 4; qword < 8; qword++, ptr += 8) {
-            cpu_stq_data_ra(env, ptr, env->xmm_regs[i].ZMM_Q(qword), ra);
+        for (qword = 4; qword < 8; qword++, offset += 8) {
+            cpu_stq_data_ra(env, x86_operand_part(env, area, offset),
+                            env->xmm_regs[i].ZMM_Q(qword), ra);
         }
     }
 #else
     for (i = 0; i < 16; i++) {
-        for (qword = 4; qword < 8; qword++, ptr += 8) {
+        for (qword = 4; qword < 8; qword++, offset += 8) {
             uint64_t value = i < CPU_NB_REGS
                                  ? env->xmm_regs[i].ZMM_Q(qword)
                                  : 0;
 
-            cpu_stq_data_ra(env, ptr, value, ra);
+            cpu_stq_data_ra(env, x86_operand_part(env, area, offset), value,
+                            ra);
         }
     }
 #endif
 }
 
-static void do_xsave_hi16_zmm(CPUX86State *env, target_ulong ptr,
-                              uintptr_t ra)
+static void do_xsave_hi16_zmm(CPUX86State *env, const X86Operand *area,
+                              unsigned offset, uintptr_t ra)
 {
     int i, qword;
 
     for (i = 16; i < 32; i++) {
-        for (qword = 0; qword < 8; qword++, ptr += 8) {
+        for (qword = 0; qword < 8; qword++, offset += 8) {
 #ifdef TARGET_X86_64
             uint64_t value = env->xmm_regs[i].ZMM_Q(qword);
 #else
             uint64_t value = 0;
 #endif
 
-            cpu_stq_data_ra(env, ptr, value, ra);
+            cpu_stq_data_ra(env, x86_operand_part(env, area, offset), value,
+                            ra);
         }
     }
 }
 
-static void do_xsave_bytes(CPUX86State *env, target_ulong ptr,
-                           const uint8_t *state, size_t size, uintptr_t ra)
+static void do_xsave_bytes(CPUX86State *env, const X86Operand *area,
+                           unsigned offset, const uint8_t *state, size_t size,
+                           uintptr_t ra)
 {
-    size_t offset;
+    size_t i;
 
-    for (offset = 0; offset < size; offset += 8) {
-        cpu_stq_data_ra(env, ptr + offset, ldq_le_p(state + offset), ra);
+    for (i = 0; i < size; i += 8) {
+        cpu_stq_data_ra(env, x86_operand_part(env, area, offset + i),
+                        ldq_le_p(state + i), ra);
     }
 }
 
-static void do_xsave_xtilecfg(CPUX86State *env, target_ulong ptr,
-                              uintptr_t ra)
+static void do_xsave_xtilecfg(CPUX86State *env, const X86Operand *area,
+                              unsigned offset, uintptr_t ra)
 {
-    do_xsave_bytes(env, ptr, env->xtilecfg, sizeof(env->xtilecfg), ra);
+    do_xsave_bytes(env, area, offset, env->xtilecfg, sizeof(env->xtilecfg), ra);
 }
 
-static void do_xsave_xtiledata(CPUX86State *env, target_ulong ptr,
-                               uintptr_t ra)
+static void do_xsave_xtiledata(CPUX86State *env, const X86Operand *area,
+                               unsigned offset, uintptr_t ra)
 {
-    do_xsave_bytes(env, ptr, &env->xtiledata[0][0],
+    do_xsave_bytes(env, area, offset, &env->xtiledata[0][0],
                    sizeof(env->xtiledata), ra);
 }
 
-static void do_xsave_apx(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xsave_apx(CPUX86State *env, const X86Operand *area,
+                         unsigned offset, uintptr_t ra)
 {
 #ifdef TARGET_X86_64
     int i;
 
-    for (i = 0; i < 16; i++, ptr += 8) {
-        cpu_stq_data_ra(env, ptr, env->apx_regs[i], ra);
+    for (i = 0; i < 16; i++, offset += 8) {
+        cpu_stq_data_ra(env, x86_operand_part(env, area, offset),
+                        env->apx_regs[i], ra);
     }
 #endif
 }
 
-static void do_xsave_pkru(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xsave_pkru(CPUX86State *env, const X86Operand *area,
+                          unsigned offset, uintptr_t ra)
 {
-    cpu_stq_data_ra(env, ptr, env->pkru, ra);
+    cpu_stq_data_ra(env, x86_operand_part(env, area, offset), env->pkru, ra);
+}
+
+/* An area of FXSAVE, XSAVE or their counterparts that is not aligned is
+ * #GP(0). The processor has checked four bytes of it against the segment
+ * before, which through SS is another exception. */
+static void check_area_alignment(CPUX86State *env, const X86Operand *area,
+                                 unsigned alignment, bool write, uintptr_t ra)
+{
+    if (!x86_operand_allowed(env, area, 0, 4, write)) {
+        x86_operand_fault(env, area, ra);
+    }
+    if (area->ptr & (alignment - 1)) {
+        raise_exception_ra(env, EXCP0D_GPF, ra);
+    }
+}
+
+/* The segment has to allow the area as a whole. Its offset wraps with the
+ * address size: each cell of 16 bytes is checked where it lies. */
+static void check_area_bounds(CPUX86State *env, const X86Operand *area,
+                              unsigned size, bool write, uintptr_t ra)
+{
+    unsigned offset;
+
+    if (area->seg < 0) {
+        return;
+    }
+    for (offset = 0; offset < size; offset += 16) {
+        if (!x86_operand_allowed(env, area, offset, MIN(16, size - offset),
+                                 write)) {
+            x86_operand_fault(env, area, ra);
+        }
+    }
+}
+
+/* Tries the memory of a part of an area. */
+static bool probe_area(CPUX86State *env, const X86Operand *area,
+                       unsigned offset, unsigned size, bool write, uintptr_t ra)
+{
+    X86AreaProbe *probe = write ? x86_probe_write : x86_probe_read;
+    const unsigned end = offset + size;
+
+    if (area->seg < 0) {
+        return probe(env, area->ptr + offset, size, ra);
+    }
+    for (; offset < end; offset += 8) {
+        if (!probe(env, x86_operand_part(env, area, offset),
+                   MIN(8, end - offset), ra)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /*
@@ -3066,39 +3090,22 @@ static void do_xsave_pkru(CPUX86State *env, target_ulong ptr, uintptr_t ra)
  * The last byte is tried first, then every cell, so that nothing is stored
  * or loaded when one of them is out of reach.
  */
-static void check_fx_image(CPUX86State *env, const X87Image *area, bool write,
+static void check_fx_image(CPUX86State *env, const X86Operand *area, bool write,
                            uintptr_t ra)
 {
-    X86AreaProbe *probe = write ? x86_probe_write : x86_probe_read;
-    int i;
-
-    if (!x87_image_part_allowed(env, area, 511, 1, write)) {
-        x87_image_fault(env, area, ra);
-    }
-    for (i = 0; i < 32; i++) {
-        if (!x87_image_part_allowed(env, area, 16 * i, 16, write)) {
-            x87_image_fault(env, area, ra);
-        }
-    }
-    if (!probe(env, x87_image_part(env, area, 511), 1, ra)) {
+    check_area_bounds(env, area, 512, write, ra);
+    if (!probe_area(env, area, 511, 1, write, ra) ||
+        !probe_area(env, area, 0, 512, write, ra)) {
         cpu_loop_exit_restore(env_cpu(env), ra);
-    }
-    for (i = 0; i < 32; i++) {
-        if (!probe(env, x87_image_part(env, area, 16 * i), 16, ra)) {
-            cpu_loop_exit_restore(env_cpu(env), ra);
-        }
     }
 }
 
 void helper_fxsave(CPUX86State *env, target_ulong ptr)
 {
-    const X87Image area = x87_image(env, ptr);
+    const X86Operand area = x86_operand(env, ptr);
     uintptr_t ra = GETPC();
 
-    /* The operand must be 16 byte aligned */
-    if (ptr & 0xf) {
-        raise_exception_ra(env, EXCP0D_GPF, ra);
-    }
+    check_area_alignment(env, &area, 16, true, ra);
     /* All 512 bytes, though the last 48 are not written. */
     if (area.seg >= 0) {
         check_fx_image(env, &area, true, ra);
@@ -3130,35 +3137,36 @@ void helper_fxsave(CPUX86State *env, target_ulong ptr)
  * requested features RFBM span first, and then, in address order, the parts
  * it writes or reads: the x87 state, MXCSR, which goes with SSE or AVX, the
  * XMM registers, the XSTATE_BV field a save updates, and the components
- * after the header, those in PARTS.
+ * after the header, those in PARTS. The segment has to allow all that RFBM
+ * spans, whatever is written or read of it.
  */
-static void check_xsave_area(CPUX86State *env, target_ulong ptr,
+static void check_xsave_area(CPUX86State *env, const X86Operand *area,
                              uint64_t rfbm, uint64_t parts, bool write,
                              uintptr_t ra)
 {
-    X86AreaProbe *probe = write ? x86_probe_write : x86_probe_read;
-    const size_t end = MAX(xsave_area_size(rfbm), XO(avx_state));
+    const unsigned end = MAX(xsave_area_size(rfbm), XO(avx_state));
     uint32_t offset, size;
     bool ok;
     int i;
 
-    ok = probe(env, ptr + end - 1, 1, ra);
+    check_area_bounds(env, area, end, write, ra);
+    ok = probe_area(env, area, end - 1, 1, write, ra);
     if (ok && (parts & XSTATE_FP_MASK)) {
-        ok = probe(env, ptr, XO(legacy.xmm_regs), ra);
+        ok = probe_area(env, area, 0, XO(legacy.xmm_regs), write, ra);
     }
     if (ok && (rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK))) {
-        ok = probe(env, ptr + XO(legacy.mxcsr), write ? 8 : 4, ra);
+        ok = probe_area(env, area, XO(legacy.mxcsr), write ? 8 : 4, write, ra);
     }
     if (ok && (parts & XSTATE_SSE_MASK)) {
-        ok = probe(env, ptr + XO(legacy.xmm_regs),
-                   sizeof(((X86LegacyXSaveArea *)0)->xmm_regs), ra);
+        ok = probe_area(env, area, XO(legacy.xmm_regs),
+                        sizeof(((X86LegacyXSaveArea *)0)->xmm_regs), write, ra);
     }
     if (ok && write) {
-        ok = probe(env, ptr + XO(header.xstate_bv), 8, ra);
+        ok = probe_area(env, area, XO(header.xstate_bv), 8, write, ra);
     }
     for (i = XSTATE_YMM_BIT; ok && i < 64; i++) {
         if (((parts >> i) & 1) && x86_xsave_component_area(i, &offset, &size)) {
-            ok = probe(env, ptr + offset, size, ra);
+            ok = probe_area(env, area, offset, size, write, ra);
         }
     }
     if (!ok) {
@@ -3189,8 +3197,7 @@ static uint64_t get_xinuse(CPUX86State *env)
 static void do_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
                      uint64_t inuse, uint64_t opt, uintptr_t ra)
 {
-    /* the XSAVE area is one run of bytes from its linear address */
-    const X87Image area = {ptr, 0, 0, -1};
+    const X86Operand area = x86_operand(env, ptr);
     uint64_t old_bv, new_bv;
 
     /* The OS must have enabled XSAVE.  */
@@ -3198,15 +3205,12 @@ static void do_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
         raise_exception_ra(env, EXCP06_ILLOP, ra);
     }
 
-    /* The operand must be 64 byte aligned.  */
-    if (ptr & 63) {
-        raise_exception_ra(env, EXCP0D_GPF, ra);
-    }
+    check_area_alignment(env, &area, 64, true, ra);
 
     /* Never save anything not enabled by XCR0.  */
     rfbm &= env->xcr0;
     opt &= rfbm;
-    check_xsave_area(env, ptr, rfbm, rfbm, true, ra);
+    check_xsave_area(env, &area, rfbm, rfbm, true, ra);
 
     if (opt & XSTATE_FP_MASK) {
         do_xsave_fpu(env, &area, ra);
@@ -3220,40 +3224,42 @@ static void do_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm,
         do_xsave_sse(env, &area, ra);
     }
     if (opt & XSTATE_YMM_MASK) {
-        do_xsave_ymmh(env, ptr + XO(avx_state), ra);
+        do_xsave_ymmh(env, &area, XO(avx_state), ra);
     }
     if (opt & XSTATE_BNDREGS_MASK) {
-        do_xsave_bndregs(env, ptr + XO(bndreg_state), ra);
+        do_xsave_bndregs(env, &area, XO(bndreg_state), ra);
     }
     if (opt & XSTATE_BNDCSR_MASK) {
-        do_xsave_bndcsr(env, ptr + XO(bndcsr_state), ra);
+        do_xsave_bndcsr(env, &area, XO(bndcsr_state), ra);
     }
     if (opt & XSTATE_OPMASK_MASK) {
-        do_xsave_opmask(env, ptr + XO(opmask_state), ra);
+        do_xsave_opmask(env, &area, XO(opmask_state), ra);
     }
     if (opt & XSTATE_ZMM_Hi256_MASK) {
-        do_xsave_zmm_hi256(env, ptr + XO(zmm_hi256_state), ra);
+        do_xsave_zmm_hi256(env, &area, XO(zmm_hi256_state), ra);
     }
     if (opt & XSTATE_Hi16_ZMM_MASK) {
-        do_xsave_hi16_zmm(env, ptr + XO(hi16_zmm_state), ra);
+        do_xsave_hi16_zmm(env, &area, XO(hi16_zmm_state), ra);
     }
     if (opt & XSTATE_APX_MASK) {
-        do_xsave_apx(env, ptr + XO(apx_state), ra);
+        do_xsave_apx(env, &area, XO(apx_state), ra);
     }
     if (opt & XSTATE_PKRU_MASK) {
-        do_xsave_pkru(env, ptr + XO(pkru_state), ra);
+        do_xsave_pkru(env, &area, XO(pkru_state), ra);
     }
     if (opt & XSTATE_XTILE_CFG_MASK) {
-        do_xsave_xtilecfg(env, ptr + XO(xtilecfg_state), ra);
+        do_xsave_xtilecfg(env, &area, XO(xtilecfg_state), ra);
     }
     if (opt & XSTATE_XTILE_DATA_MASK) {
-        do_xsave_xtiledata(env, ptr + XO(xtiledata_state), ra);
+        do_xsave_xtiledata(env, &area, XO(xtiledata_state), ra);
     }
 
     /* Update the XSTATE_BV field.  */
-    old_bv = cpu_ldq_data_ra(env, ptr + XO(header.xstate_bv), ra);
+    old_bv = cpu_ldq_data_ra(
+        env, x86_operand_part(env, &area, XO(header.xstate_bv)), ra);
     new_bv = (old_bv & ~rfbm) | (inuse & rfbm);
-    cpu_stq_data_ra(env, ptr + XO(header.xstate_bv), new_bv, ra);
+    cpu_stq_data_ra(env, x86_operand_part(env, &area, XO(header.xstate_bv)),
+                    new_bv, ra);
 }
 
 void helper_xsave(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
@@ -3267,7 +3273,7 @@ void helper_xsaveopt(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     do_xsave(env, ptr, rfbm, inuse, inuse, GETPC());
 }
 
-static void do_xrstor_fpu(CPUX86State *env, const X87Image *area,
+static void do_xrstor_fpu(CPUX86State *env, const X86Operand *area,
                           uintptr_t ra)
 {
     int i, fpuc, fpus, fptag;
@@ -3291,13 +3297,13 @@ static void do_xrstor_fpu(CPUX86State *env, const X87Image *area,
     for (i = 0; i < 8; i++) {
         floatx80 tmp;
 
-        addr = x87_image_part(env, area, XO(legacy.fpregs) + 16 * i);
+        addr = x86_operand_part(env, area, XO(legacy.fpregs) + 16 * i);
         tmp = helper_fldt(env, addr, ra);
         ST(i) = tmp;
     }
 }
 
-static uint32_t load_xrstor_mxcsr(CPUX86State *env, const X87Image *area,
+static uint32_t load_xrstor_mxcsr(CPUX86State *env, const X86Operand *area,
                                   uintptr_t ra)
 {
     uint32_t mxcsr = cpu_ldl_data_ra(env, LEGACY(area, mxcsr), ra);
@@ -3308,7 +3314,7 @@ static uint32_t load_xrstor_mxcsr(CPUX86State *env, const X87Image *area,
     return mxcsr;
 }
 
-static void do_xrstor_sse(CPUX86State *env, const X87Image *area,
+static void do_xrstor_sse(CPUX86State *env, const X86Operand *area,
                           uintptr_t ra)
 {
     int i, nb_xmm_regs;
@@ -3321,13 +3327,14 @@ static void do_xrstor_sse(CPUX86State *env, const X87Image *area,
     }
 
     for (i = 0; i < nb_xmm_regs; i++) {
-        addr = x87_image_part(env, area, XO(legacy.xmm_regs) + 16 * i);
+        addr = x86_operand_part(env, area, XO(legacy.xmm_regs) + 16 * i);
         env->xmm_regs[i].ZMM_Q(0) = cpu_ldq_data_ra(env, addr, ra);
         env->xmm_regs[i].ZMM_Q(1) = cpu_ldq_data_ra(env, addr + 8, ra);
     }
 }
 
-static void do_xrstor_ymmh(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xrstor_ymmh(CPUX86State *env, const X86Operand *area,
+                           unsigned offset, uintptr_t ra)
 {
     int i, nb_xmm_regs;
 
@@ -3337,9 +3344,11 @@ static void do_xrstor_ymmh(CPUX86State *env, target_ulong ptr, uintptr_t ra)
         nb_xmm_regs = 8;
     }
 
-    for (i = 0; i < nb_xmm_regs; i++, ptr += 16) {
-        env->xmm_regs[i].ZMM_Q(2) = cpu_ldq_data_ra(env, ptr, ra);
-        env->xmm_regs[i].ZMM_Q(3) = cpu_ldq_data_ra(env, ptr + 8, ra);
+    for (i = 0; i < nb_xmm_regs; i++, offset += 16) {
+        const target_ulong at = x86_operand_part(env, area, offset);
+
+        env->xmm_regs[i].ZMM_Q(2) = cpu_ldq_data_ra(env, at, ra);
+        env->xmm_regs[i].ZMM_Q(3) = cpu_ldq_data_ra(env, at + 8, ra);
     }
 }
 
@@ -3375,33 +3384,43 @@ static void do_clear_ymmh(CPUX86State *env)
     }
 }
 
-static void do_xrstor_bndregs(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xrstor_bndregs(CPUX86State *env, const X86Operand *area,
+                              unsigned offset, uintptr_t ra)
 {
-    target_ulong addr = ptr + offsetof(XSaveBNDREG, bnd_regs);
     int i;
 
-    for (i = 0; i < 4; i++, addr += 16) {
-        env->bnd_regs[i].lb = cpu_ldq_data_ra(env, addr, ra);
-        env->bnd_regs[i].ub = cpu_ldq_data_ra(env, addr + 8, ra);
+    offset += offsetof(XSaveBNDREG, bnd_regs);
+    for (i = 0; i < 4; i++, offset += 16) {
+        const target_ulong at = x86_operand_part(env, area, offset);
+
+        env->bnd_regs[i].lb = cpu_ldq_data_ra(env, at, ra);
+        env->bnd_regs[i].ub = cpu_ldq_data_ra(env, at + 8, ra);
     }
 }
 
-static void do_xrstor_bndcsr(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xrstor_bndcsr(CPUX86State *env, const X86Operand *area,
+                             unsigned offset, uintptr_t ra)
 {
     /* FIXME: Extend highest implemented bit of linear address.  */
-    env->bndcs_regs.cfgu
-        = cpu_ldq_data_ra(env, ptr + offsetof(XSaveBNDCSR, bndcsr.cfgu), ra);
-    env->bndcs_regs.sts
-        = cpu_ldq_data_ra(env, ptr + offsetof(XSaveBNDCSR, bndcsr.sts), ra);
+    env->bndcs_regs.cfgu = cpu_ldq_data_ra(
+        env,
+        x86_operand_part(env, area,
+                         offset + offsetof(XSaveBNDCSR, bndcsr.cfgu)),
+        ra);
+    env->bndcs_regs.sts = cpu_ldq_data_ra(
+        env,
+        x86_operand_part(env, area, offset + offsetof(XSaveBNDCSR, bndcsr.sts)),
+        ra);
 }
 
-static void do_xrstor_opmask(CPUX86State *env, target_ulong ptr,
-                             uintptr_t ra)
+static void do_xrstor_opmask(CPUX86State *env, const X86Operand *area,
+                             unsigned offset, uintptr_t ra)
 {
     int i;
 
-    for (i = 0; i < NB_OPMASK_REGS; i++, ptr += 8) {
-        env->opmask_regs[i] = cpu_ldq_data_ra(env, ptr, ra);
+    for (i = 0; i < NB_OPMASK_REGS; i++, offset += 8) {
+        env->opmask_regs[i] =
+            cpu_ldq_data_ra(env, x86_operand_part(env, area, offset), ra);
     }
 }
 
@@ -3410,8 +3429,8 @@ static void do_clear_opmask(CPUX86State *env)
     memset(env->opmask_regs, 0, sizeof(env->opmask_regs));
 }
 
-static void do_xrstor_zmm_hi256(CPUX86State *env, target_ulong ptr,
-                                uintptr_t ra)
+static void do_xrstor_zmm_hi256(CPUX86State *env, const X86Operand *area,
+                                unsigned offset, uintptr_t ra)
 {
     int i, qword;
 #ifdef TARGET_X86_64
@@ -3421,8 +3440,9 @@ static void do_xrstor_zmm_hi256(CPUX86State *env, target_ulong ptr,
 #endif
 
     for (i = 0; i < count; i++) {
-        for (qword = 4; qword < 8; qword++, ptr += 8) {
-            env->xmm_regs[i].ZMM_Q(qword) = cpu_ldq_data_ra(env, ptr, ra);
+        for (qword = 4; qword < 8; qword++, offset += 8) {
+            env->xmm_regs[i].ZMM_Q(qword) =
+                cpu_ldq_data_ra(env, x86_operand_part(env, area, offset), ra);
         }
     }
 }
@@ -3443,20 +3463,22 @@ static void do_clear_zmm_hi256(CPUX86State *env)
     }
 }
 
-static void do_xrstor_hi16_zmm(CPUX86State *env, target_ulong ptr,
-                               uintptr_t ra)
+static void do_xrstor_hi16_zmm(CPUX86State *env, const X86Operand *area,
+                               unsigned offset, uintptr_t ra)
 {
 #ifdef TARGET_X86_64
     int i, qword;
 
     for (i = 16; i < 32; i++) {
-        for (qword = 0; qword < 8; qword++, ptr += 8) {
-            env->xmm_regs[i].ZMM_Q(qword) = cpu_ldq_data_ra(env, ptr, ra);
+        for (qword = 0; qword < 8; qword++, offset += 8) {
+            env->xmm_regs[i].ZMM_Q(qword) =
+                cpu_ldq_data_ra(env, x86_operand_part(env, area, offset), ra);
         }
     }
 #else
     (void)env;
-    (void)ptr;
+    (void)area;
+    (void)offset;
     (void)ra;
 #endif
 }
@@ -3470,13 +3492,16 @@ static void do_clear_hi16_zmm(CPUX86State *env)
 #endif
 }
 
-static void do_xrstor_bytes(CPUX86State *env, target_ulong ptr,
-                            uint8_t *state, size_t size, uintptr_t ra)
+static void do_xrstor_bytes(CPUX86State *env, const X86Operand *area,
+                            unsigned offset, uint8_t *state, size_t size,
+                            uintptr_t ra)
 {
-    size_t offset;
+    size_t i;
 
-    for (offset = 0; offset < size; offset += 8) {
-        stq_le_p(state + offset, cpu_ldq_data_ra(env, ptr + offset, ra));
+    for (i = 0; i < size; i += 8) {
+        stq_le_p(
+            state + i,
+            cpu_ldq_data_ra(env, x86_operand_part(env, area, offset + i), ra));
     }
 }
 
@@ -3515,12 +3540,12 @@ static bool xrstor_xtilecfg_palette1_valid(const uint8_t config[64])
     return true;
 }
 
-static void do_xrstor_xtilecfg(CPUX86State *env, target_ulong ptr,
-                               uintptr_t ra)
+static void do_xrstor_xtilecfg(CPUX86State *env, const X86Operand *area,
+                               unsigned offset, uintptr_t ra)
 {
     uint8_t config[64];
 
-    do_xrstor_bytes(env, ptr, config, sizeof(config), ra);
+    do_xrstor_bytes(env, area, offset, config, sizeof(config), ra);
     if (xrstor_xtilecfg_palette1_valid(config)) {
         memcpy(env->xtilecfg, config, sizeof(env->xtilecfg));
     } else {
@@ -3529,10 +3554,10 @@ static void do_xrstor_xtilecfg(CPUX86State *env, target_ulong ptr,
     }
 }
 
-static void do_xrstor_xtiledata(CPUX86State *env, target_ulong ptr,
-                                uintptr_t ra)
+static void do_xrstor_xtiledata(CPUX86State *env, const X86Operand *area,
+                                unsigned offset, uintptr_t ra)
 {
-    do_xrstor_bytes(env, ptr, &env->xtiledata[0][0],
+    do_xrstor_bytes(env, area, offset, &env->xtiledata[0][0],
                     sizeof(env->xtiledata), ra);
 }
 
@@ -3546,13 +3571,15 @@ static void do_clear_xtiledata(CPUX86State *env)
     memset(env->xtiledata, 0, sizeof(env->xtiledata));
 }
 
-static void do_xrstor_apx(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xrstor_apx(CPUX86State *env, const X86Operand *area,
+                          unsigned offset, uintptr_t ra)
 {
 #ifdef TARGET_X86_64
     int i;
 
-    for (i = 0; i < 16; i++, ptr += 8) {
-        env->apx_regs[i] = cpu_ldq_data_ra(env, ptr, ra);
+    for (i = 0; i < 16; i++, offset += 8) {
+        env->apx_regs[i] =
+            cpu_ldq_data_ra(env, x86_operand_part(env, area, offset), ra);
     }
 #endif
 }
@@ -3564,22 +3591,20 @@ static void do_clear_apx(CPUX86State *env)
 #endif
 }
 
-static void do_xrstor_pkru(CPUX86State *env, target_ulong ptr, uintptr_t ra)
+static void do_xrstor_pkru(CPUX86State *env, const X86Operand *area,
+                           unsigned offset, uintptr_t ra)
 {
-    env->pkru = cpu_ldq_data_ra(env, ptr, ra);
+    env->pkru = cpu_ldq_data_ra(env, x86_operand_part(env, area, offset), ra);
 }
 
 void helper_fxrstor(CPUX86State *env, target_ulong ptr)
 {
-    const X87Image area = x87_image(env, ptr);
+    const X86Operand area = x86_operand(env, ptr);
     uintptr_t ra = GETPC();
     uint32_t mxcsr = 0;
     bool restore_mxcsr;
 
-    /* The operand must be 16 byte aligned */
-    if (ptr & 0xf) {
-        raise_exception_ra(env, EXCP0D_GPF, ra);
-    }
+    check_area_alignment(env, &area, 16, false, ra);
     /* A fault on any of the 512 bytes, the 48 unread ones at the end
      * included, comes before the MXCSR check and leaves the state alone. */
     if (area.seg >= 0) {
@@ -3612,7 +3637,7 @@ void helper_fxrstor(CPUX86State *env, target_ulong ptr)
 
 void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
 {
-    const X87Image area = {ptr, 0, 0, -1};
+    const X86Operand area = x86_operand(env, ptr);
     uintptr_t ra = GETPC();
     uint64_t xstate_bv, xcomp_bv, reserve0;
     uint32_t mxcsr = 0;
@@ -3624,15 +3649,18 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
         raise_exception_ra(env, EXCP06_ILLOP, ra);
     }
 
-    /* The operand must be 64 byte aligned.  */
-    if (ptr & 63) {
-        raise_exception_ra(env, EXCP0D_GPF, ra);
-    }
+    check_area_alignment(env, &area, 64, false, ra);
+    /* The legacy area and the header, then what the header says; the E-cores
+     * check the components behind it later, as here, the P-cores with it. */
+    check_area_bounds(env, &area, XO(avx_state), false, ra);
 
     /* The processor reads XCOMP_BV first.  */
-    xcomp_bv = cpu_ldq_data_ra(env, ptr + XO(header.xcomp_bv), ra);
-    xstate_bv = cpu_ldq_data_ra(env, ptr + XO(header.xstate_bv), ra);
-    reserve0 = cpu_ldq_data_ra(env, ptr + XO(header.reserve0), ra);
+    xcomp_bv = cpu_ldq_data_ra(
+        env, x86_operand_part(env, &area, XO(header.xcomp_bv)), ra);
+    xstate_bv = cpu_ldq_data_ra(
+        env, x86_operand_part(env, &area, XO(header.xstate_bv)), ra);
+    reserve0 = cpu_ldq_data_ra(
+        env, x86_operand_part(env, &area, XO(header.reserve0)), ra);
 
     if ((int64_t)xcomp_bv < 0) {
         /* FIXME: Compact form.  */
@@ -3655,7 +3683,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
 
     /* A fault comes before a bad MXCSR, and both before any state is
        restored.  */
-    check_xsave_area(env, ptr, rfbm, rfbm & xstate_bv, false, ra);
+    check_xsave_area(env, &area, rfbm, rfbm & xstate_bv, false, ra);
     if (rfbm & (XSTATE_SSE_MASK | XSTATE_YMM_MASK)) {
         mxcsr = load_xrstor_mxcsr(env, &area, ra);
     }
@@ -3682,14 +3710,14 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     }
     if (rfbm & XSTATE_YMM_MASK) {
         if (xstate_bv & XSTATE_YMM_MASK) {
-            do_xrstor_ymmh(env, ptr + XO(avx_state), ra);
+            do_xrstor_ymmh(env, &area, XO(avx_state), ra);
         } else {
             do_clear_ymmh(env);
         }
     }
     if (rfbm & XSTATE_BNDREGS_MASK) {
         if (xstate_bv & XSTATE_BNDREGS_MASK) {
-            do_xrstor_bndregs(env, ptr + XO(bndreg_state), ra);
+            do_xrstor_bndregs(env, &area, XO(bndreg_state), ra);
             env->hflags2 |= HF2_MPX_IU_MASK;
         } else {
             memset(env->bnd_regs, 0, sizeof(env->bnd_regs));
@@ -3698,7 +3726,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     }
     if (rfbm & XSTATE_BNDCSR_MASK) {
         if (xstate_bv & XSTATE_BNDCSR_MASK) {
-            do_xrstor_bndcsr(env, ptr + XO(bndcsr_state), ra);
+            do_xrstor_bndcsr(env, &area, XO(bndcsr_state), ra);
         } else {
             memset(&env->bndcs_regs, 0, sizeof(env->bndcs_regs));
         }
@@ -3706,7 +3734,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     }
     if (rfbm & XSTATE_OPMASK_MASK) {
         if (xstate_bv & XSTATE_OPMASK_MASK) {
-            do_xrstor_opmask(env, ptr + XO(opmask_state), ra);
+            do_xrstor_opmask(env, &area, XO(opmask_state), ra);
             env->xstate_bv |= XSTATE_OPMASK_MASK;
         } else {
             do_clear_opmask(env);
@@ -3715,7 +3743,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     }
     if (rfbm & XSTATE_ZMM_Hi256_MASK) {
         if (xstate_bv & XSTATE_ZMM_Hi256_MASK) {
-            do_xrstor_zmm_hi256(env, ptr + XO(zmm_hi256_state), ra);
+            do_xrstor_zmm_hi256(env, &area, XO(zmm_hi256_state), ra);
             env->xstate_bv |= XSTATE_ZMM_Hi256_MASK;
         } else {
             do_clear_zmm_hi256(env);
@@ -3724,7 +3752,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     }
     if (rfbm & XSTATE_Hi16_ZMM_MASK) {
         if (xstate_bv & XSTATE_Hi16_ZMM_MASK) {
-            do_xrstor_hi16_zmm(env, ptr + XO(hi16_zmm_state), ra);
+            do_xrstor_hi16_zmm(env, &area, XO(hi16_zmm_state), ra);
             env->xstate_bv |= XSTATE_Hi16_ZMM_MASK;
         } else {
             do_clear_hi16_zmm(env);
@@ -3733,7 +3761,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     }
     if (rfbm & XSTATE_APX_MASK) {
         if (xstate_bv & XSTATE_APX_MASK) {
-            do_xrstor_apx(env, ptr + XO(apx_state), ra);
+            do_xrstor_apx(env, &area, XO(apx_state), ra);
             env->xstate_bv |= XSTATE_APX_MASK;
         } else {
             do_clear_apx(env);
@@ -3743,7 +3771,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     if (rfbm & XSTATE_PKRU_MASK) {
         uint64_t old_pkru = env->pkru;
         if (xstate_bv & XSTATE_PKRU_MASK) {
-            do_xrstor_pkru(env, ptr + XO(pkru_state), ra);
+            do_xrstor_pkru(env, &area, XO(pkru_state), ra);
         } else {
             env->pkru = 0;
         }
@@ -3754,7 +3782,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     }
     if (rfbm & XSTATE_XTILE_CFG_MASK) {
         if (xstate_bv & XSTATE_XTILE_CFG_MASK) {
-            do_xrstor_xtilecfg(env, ptr + XO(xtilecfg_state), ra);
+            do_xrstor_xtilecfg(env, &area, XO(xtilecfg_state), ra);
             if (env->xtilecfg[0] == 0) {
                 /* XRSTOR initializes an unsupported or palette-zero
                  * configuration instead of faulting.  Keep XINUSE in sync
@@ -3770,7 +3798,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
     }
     if (rfbm & XSTATE_XTILE_DATA_MASK) {
         if (xstate_bv & XSTATE_XTILE_DATA_MASK) {
-            do_xrstor_xtiledata(env, ptr + XO(xtiledata_state), ra);
+            do_xrstor_xtiledata(env, &area, XO(xtiledata_state), ra);
             env->xstate_bv |= XSTATE_XTILE_DATA_MASK;
         } else {
             do_clear_xtiledata(env);
@@ -3815,8 +3843,12 @@ void helper_xsetbv(CPUX86State *env, uint32_t ecx, uint64_t mask)
         raise_exception_ra(env, EXCP06_ILLOP, GETPC());
     }
 
+    /* This intercept comes in front of #GP. */
+    cpu_svm_check_intercept_param(env, SVM_EXIT_XSETBV, 0, GETPC());
+
     /* Only XCR0 is defined at present; the FPU may not be disabled.  */
-    if (ecx != 0 || (mask & XSTATE_FP_MASK) == 0) {
+    if ((env->hflags & HF_CPL_MASK) != 0 || ecx != 0 ||
+        (mask & XSTATE_FP_MASK) == 0) {
         goto do_gpf;
     }
 
@@ -4083,7 +4115,7 @@ void helper_simd_exc_begin(CPUX86State *env, uint32_t reg, uint32_t rm)
 /* After the instruction computes, and before it stores to memory. The
  * processor makes the x87-to-MMX transition of an MMX operand even when
  * it raises #XM, so the x87 tags stay as they are. */
-void helper_simd_exc_end(CPUX86State *env)
+static void simd_exc_end(CPUX86State *env, uintptr_t ra)
 {
     const int flags = get_float_exception_flags(&env->sse_status);
     const uint32_t raised = sse_mxcsr_flags(env, flags);
@@ -4097,7 +4129,62 @@ void helper_simd_exc_end(CPUX86State *env)
     memcpy(env->regs, env->simd_undo.regs, sizeof(env->simd_undo.regs));
     env->cc_src = env->simd_undo.cc_src;
     set_float_exception_flags(0, &env->sse_status);
-    x86_raise_simd_exceptions(env, raised, GETPC());
+    x86_raise_simd_exceptions(env, raised, ra);
+}
+
+void helper_simd_exc_end(CPUX86State *env)
+{
+    simd_exc_end(env, GETPC());
+}
+
+/*
+ * VCVTPS2PH to memory. An exception that MXCSR unmasks comes in front of a
+ * fault of the store, as on the P-cores of an Intel Core i9-13900H; its
+ * E-cores report the fault. A store that faults leaves MXCSR as it was, as
+ * the manual says of every fault and as those E-cores do; the P-cores keep
+ * the flags of the conversion. DESC holds the source register, bit 4 for one
+ * of 256 bits, and the immediate from bit 8.
+ */
+void helper_vcvtps2ph_store(CPUX86State *env, target_ulong address,
+                            uint32_t desc)
+{
+    const ZMMReg *source = &env->xmm_regs[desc & 0xf];
+    const int halves = desc & 0x10 ? 2 : 1;
+    const int before = get_float_exception_flags(&env->sse_status);
+    const uintptr_t ra = GETPC();
+    ZMMReg half, result;
+    uint8_t *host;
+    int raised;
+    int i;
+
+    for (i = 0; i < halves; i++) {
+        half.ZMM_Q(0) = source->ZMM_Q(2 * i);
+        half.ZMM_Q(1) = source->ZMM_Q(2 * i + 1);
+        helper_cvtps2ph(env, &half, &half, desc >> 8);
+        result.ZMM_Q(i) = half.ZMM_Q(0);
+    }
+    if (env->hflags & HF_SIMD_EXC_MASK) {
+        simd_exc_end(env, ra);
+    }
+    host = x86_plain_store_host(env, address, 8 * halves);
+    if (likely(host)) {
+        for (i = 0; i < halves; i++) {
+            stq_le_p(host + 8 * i, result.ZMM_Q(i));
+        }
+        return;
+    }
+    raised = get_float_exception_flags(&env->sse_status);
+    set_float_exception_flags(before, &env->sse_status);
+    for (i = 0; i < halves; i++) {
+        if (!x86_evex_store_preflight(env, address + 8 * i, 8, result.ZMM_Q(i),
+                                      ra)) {
+            cpu_loop_exit_restore(env_cpu(env), ra);
+        }
+    }
+    set_float_exception_flags(raised, &env->sse_status);
+    for (i = 0; i < halves; i++) {
+        cpu_stq_data_ra(env, address + 8 * i, result.ZMM_Q(i), ra);
+    }
 }
 
 void helper_update_mxcsr(CPUX86State *env)

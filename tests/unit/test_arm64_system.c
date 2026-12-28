@@ -1990,6 +1990,38 @@ static void test_arm64_invalidate_block_of_code(void)
     }
 }
 
+/* In a guarded page a routine that is no target of BLR can be called by BL,
+ * which the state of its block tells apart. */
+static void test_arm64_blocks_of_two_states(void)
+{
+    enum { Block = 0x400000, Routine = Block + 0x5000 };
+    /* mov w1, #1; ret */
+    static const uint32_t routine[] = {0x52800021, 0xd65f03c0};
+
+    for (int guarded = 0; guarded < 2; guarded++) {
+        uc_engine *uc = open_walk(UC_CPU_ARM64_MAX, &granules[0]);
+        Taken taken;
+        uint64_t w1;
+
+        OK(uc_mem_map(uc, Block, 0x200000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Routine, routine, sizeof(routine)));
+        write_quad(uc, table_at(2), Descriptor);
+        write_quad(uc, table_at(2) + 16,
+                   (uint64_t)guarded << 50 | Block | Descriptor);
+        write_reg(uc, UC_ARM64_REG_PSTATE, EL1h);
+        write_reg(uc, UC_ARM64_REG_X0, Routine);
+        taken = RUN(uc, 0x940fd400 /* bl Routine */, 0xd63f0000 /* blr x0 */);
+        w1 = read_reg(uc, UC_ARM64_REG_X1);
+        TEST_CHECK(
+            w1 == 1 && taken.calls == (unsigned)guarded &&
+            (!guarded || (taken.number == Undefined && taken.pc == Routine)));
+        TEST_MSG("%s page: %u exceptions, the first %u at %" PRIx64 ", w1 %d",
+                 guarded ? "guarded" : "other", taken.calls, taken.number,
+                 taken.pc, (int)w1);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -2034,4 +2066,5 @@ TEST_LIST = {
     {"test_arm64_predicate_permutations", test_arm64_predicate_permutations},
     {"test_arm64_pending_step", test_arm64_pending_step},
     {"test_arm64_invalidate_block_of_code", test_arm64_invalidate_block_of_code},
+    {"test_arm64_blocks_of_two_states", test_arm64_blocks_of_two_states},
     {NULL, NULL}};

@@ -8,6 +8,9 @@
  * are answered inline.
  * Modified by NeverD contributors, 2026-12-27: x86_sse, x86_ld_vec and their
  * kin.
+ * Modified by NeverD contributors, 2026-12-28: an instruction in front of a
+ * zero extension computes in 32 bits instead; SSE instructions whose
+ * destination has the place of a source.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -857,8 +860,27 @@ static inline void tgen_arithr(TCGContext *s, int subop, int dest, int src)
     tcg_out_modrm(s, OPC_ARITH_GvEv + (subop << 3) + ext, dest, src);
 }
 
+/* The instruction at START, the last one, computes REG. With 32-bit operands
+ * the lower half would be the same and the upper one zero. */
+static inline void tcg_out_narrowable(TCGContext *s, tcg_insn_unit *start,
+                                      TCGReg reg)
+{
+#if TCG_TARGET_REG_BITS == 64
+    /* the last byte of a VEX prefix of three, or a REX prefix with W */
+    const bool vex = *start == 0xc4;
+    tcg_insn_unit *byte = start + (vex ? 2 : 0);
+    const bool wide = vex ? *byte & 0x80 : (*byte & 0xf8) == 0x48;
+
+    s->narrow_end = s->code_ptr;
+    s->narrow_reg = reg;
+    s->narrow_byte = wide ? byte : NULL;
+    s->narrow_bit = vex ? 0x80 : 8;
+#endif
+}
+
 static bool tcg_out_mov(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg)
 {
+    tcg_insn_unit *start = s->code_ptr;
     int rexw = 0;
 
     if (arg == ret) {
@@ -872,6 +894,7 @@ static bool tcg_out_mov(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg)
         if (ret < 16) {
             if (arg < 16) {
                 tcg_out_modrm(s, OPC_MOVL_GvEv + rexw, ret, arg);
+                tcg_out_narrowable(s, start, ret);
             } else {
                 tcg_out_vex_modrm(s, OPC_MOVD_EyVy + rexw, arg, 0, ret);
             }
@@ -1095,10 +1118,13 @@ static inline void tcg_out_pop(TCGContext *s, int reg)
 static void tcg_out_ld(TCGContext *s, TCGType type, TCGReg ret,
                        TCGReg arg1, intptr_t arg2)
 {
+    tcg_insn_unit *start = s->code_ptr;
+
     switch (type) {
     case TCG_TYPE_I32:
         if (ret < 16) {
             tcg_out_modrm_offset(s, OPC_MOVL_GvEv, ret, arg1, arg2);
+            tcg_out_narrowable(s, start, ret);
         } else {
             tcg_out_vex_modrm_offset(s, OPC_MOVD_VyEy, ret, 0, arg1, arg2);
         }
@@ -1106,6 +1132,7 @@ static void tcg_out_ld(TCGContext *s, TCGType type, TCGReg ret,
     case TCG_TYPE_I64:
         if (ret < 16) {
             tcg_out_modrm_offset(s, OPC_MOVL_GvEv | P_REXW, ret, arg1, arg2);
+            tcg_out_narrowable(s, start, ret);
             break;
         }
         /* FALLTHRU */
@@ -1589,7 +1616,10 @@ static void tcg_out_cmov(TCGContext *s, TCGCond cond, int rexw,
                          TCGReg dest, TCGReg v1)
 {
     if (have_cmov) {
+        tcg_insn_unit *start = s->code_ptr;
+
         tcg_out_modrm(s, OPC_CMOVCC | tcg_cond_to_jcc[cond] | rexw, dest, v1);
+        tcg_out_narrowable(s, start, dest);
     } else {
         TCGLabel *over = gen_new_label(s);
         tcg_out_jxx(s, tcg_cond_to_jcc[tcg_invert_cond(cond)], over, 1);
@@ -1866,7 +1896,10 @@ static void tcg_out_sse_insn(TCGContext *s, int reg, TCGReg vec, int input,
     if (insn & X86_SSE_SRC3) {
         tcg_out_sse_load(s, other, src3);
     }
-    if (insn & X86_SSE_GROUP) {
+    if (insn & X86_SSE_TO_RM) {
+        tcg_out_sse_load(s, other, src2);
+        tcg_out_vex_modrm(s, opc, other, 0, reg);
+    } else if (insn & X86_SSE_GROUP) {
         tcg_out_sse_load(s, vec, src2);
         tcg_out_vex_modrm(s, opc, insn >> X86_SSE_GROUP_SHIFT & 7, vec, vec);
     } else if (insn & X86_SSE_SRC2_REG) {
@@ -2646,6 +2679,7 @@ static void tcg_out_qemu_st(TCGContext *s, const TCGArg *args, bool is64)
 static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
                               const TCGArg *args, const int *const_args)
 {
+    tcg_insn_unit *start = s->code_ptr;
     TCGArg a0, a1, a2;
     int c, const_a2, vexop, rexw = 0;
 
@@ -2761,10 +2795,12 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
                 /* Watch out for dest = src + dest, since we've removed
                    the matching constraint on the add.  */
                 tgen_arithr(s, ARITH_ADD + rexw, a0, a1);
+                tcg_out_narrowable(s, start, a0);
                 break;
             }
 
             tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, a1, a2, 0, c3);
+            tcg_out_narrowable(s, start, a0);
             break;
         }
         c = ARITH_ADD;
@@ -2787,6 +2823,7 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         } else {
             tgen_arithr(s, c + rexw, a0, a2);
         }
+        tcg_out_narrowable(s, start, a0);
         break;
 
     OP_32_64(andc):
@@ -2795,6 +2832,7 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
             tgen_arithi(s, ARITH_AND + rexw, a0, ~a2, 0);
         } else {
             tcg_out_vex_modrm(s, OPC_ANDN + rexw, a0, a2, a1);
+            tcg_out_narrowable(s, start, a0);
         }
         break;
 
@@ -2812,6 +2850,7 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         } else {
             tcg_out_modrm(s, OPC_IMUL_GvEv + rexw, a0, a2);
         }
+        tcg_out_narrowable(s, start, a0);
         break;
 
     OP_32_64(div2):
@@ -2831,6 +2870,7 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
                 /* shl $n,a1,a0 -> lea 0(,a1,n),a0 */
                 tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, -1, a1, a2, 0);
             }
+            tcg_out_narrowable(s, start, a0);
             break;
         }
         c = SHIFT_SHL;
@@ -2861,7 +2901,12 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         /* FALLTHRU */
     gen_shift:
         if (const_a2) {
+            start = s->code_ptr;
             tcg_out_shifti(s, c + rexw, a0, a2);
+            /* not a count that 32-bit operands reduce */
+            if (!rexw || (c == SHIFT_SHL && a2 < 32)) {
+                tcg_out_narrowable(s, start, a0);
+            }
         } else {
             tcg_out_modrm(s, OPC_SHIFT_cl + rexw, c, a0);
         }
@@ -2896,9 +2941,11 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
 
     OP_32_64(neg):
         tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_NEG, a0);
+        tcg_out_narrowable(s, start, a0);
         break;
     OP_32_64(not):
         tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_NOT, a0);
+        tcg_out_narrowable(s, start, a0);
         break;
 
     OP_32_64(ext8s):
@@ -2997,7 +3044,17 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
     case INDEX_op_extu_i32_i64:
     case INDEX_op_ext32u_i64:
     case INDEX_op_extrl_i64_i32:
+        if (a0 == a1 && s->narrow_end == s->code_ptr && s->narrow_reg == a0) {
+            /* The instruction in front does it. Its 64-bit result is in no
+             * other place: that would have taken another instruction. */
+            if (s->narrow_byte) {
+                *s->narrow_byte &= ~s->narrow_bit;
+                s->narrow_byte = NULL;
+            }
+            break;
+        }
         tcg_out_ext32u(s, a0, a1);
+        tcg_out_narrowable(s, start, a0);
         break;
     case INDEX_op_ext_i32_i64:
     case INDEX_op_ext32s_i64:

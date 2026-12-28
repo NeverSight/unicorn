@@ -20,6 +20,9 @@
  *  cache request leaves the function that fills the TLB in place.
  *  Modified by NeverD contributors, 2026-12-27: MSVC links blocks like others;
  *  the links to the blocks of a page that has been copied.
+ *  Modified by NeverD contributors, 2026-12-28: every block has the same
+ *  cluster; the second page of an x86 block, and requests behind the limit of
+ *  its segment.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1644,10 +1647,16 @@ static QEMU_NOINLINE uc_err make_requested_tb(struct uc_struct *uc,
 
 /* Whether a lookup of the code at PC finds its page without a fault or a
  * hook. */
-static bool code_page_known(CPUArchState *env, target_ulong pc)
+static bool code_page_known(CPUArchState *env, target_ulong pc,
+                            target_ulong cs_base)
 {
     const uintptr_t mmu_idx = cpu_mmu_index(env, true);
 
+#if defined(TARGET_I386)
+    if (x86_code_ends(pc, cs_base)) {
+        return false;
+    }
+#endif
     return tlb_hit(env->uc, tlb_entry(env, mmu_idx, pc)->addr_code, pc);
 }
 
@@ -1716,7 +1725,7 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
     tb = cpu->tb_jmp_cache[hash];
 
     cflags &= ~CF_CLUSTER_MASK;
-    cflags |= ((uint32_t)cpu->cluster_index) << CF_CLUSTER_SHIFT;
+    cflags |= CF_UC_CLUSTER;
 
     if (unlikely(!(tb &&
                    tb->pc == pc &&
@@ -1725,8 +1734,9 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
                    tb->trace_vcpu_dstate == *cpu->trace_dstate &&
                    (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cflags))) {
 
-        tb = code_page_known(env, pc)
-                 ? tb_htable_lookup(cpu, pc, cs_base, flags, cflags) : NULL;
+        tb = code_page_known(env, pc, cs_base)
+                 ? tb_htable_lookup(cpu, pc, cs_base, flags, cflags)
+                 : NULL;
         cpu_tb_jmp_cache_set(cpu, hash, tb);
     }
     tb = requested_tb(uc, tb);
@@ -2593,7 +2603,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     }
 
     cflags &= ~CF_CLUSTER_MASK;
-    cflags |= ((uint32_t)cpu->cluster_index) << CF_CLUSTER_SHIFT;
+    cflags |= CF_UC_CLUSTER;
 
     max_insns = cflags & CF_COUNT_MASK;
     if (max_insns == 0) {
@@ -2780,7 +2790,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
             tcg_ctx->halt_at_page_start = true;
         }
     } else if ((pc & TARGET_PAGE_MASK) != virt_page2) {
-        phys_page2 = get_page_addr_code(env, virt_page2);
+        phys_page2 = get_page_addr_code(env, tb_next_page(cpu->uc, pc, flags));
     }
 
     /*
