@@ -31,7 +31,7 @@
    Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome; LDC
    and STC of a coprocessor register are undefined.
    Modified by NeverD contributors, 2026-12-27: system registers are looked up
-   by the CPU. */
+   by the CPU; the Q flag of SMLAD; VTBL beside SVE registers. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -6984,9 +6984,10 @@ static int disas_neon_data_insn(DisasContext *s, uint32_t insn)
                     tcg_gen_movi_i32(tcg_ctx, tmp, 0);
                 }
                 tmp2 = neon_load_reg(tcg_ctx, rm, 0);
-                ptr1 = vfp_reg_ptr(tcg_ctx, true, rn);
+                tmp4 = tcg_const_i32(tcg_ctx, rn);
                 tmp5 = tcg_const_i32(tcg_ctx, n);
-                gen_helper_neon_tbl(tcg_ctx, tmp2, tmp2, tmp, ptr1, tmp5);
+                gen_helper_neon_tbl(tcg_ctx, tmp2, tcg_ctx->cpu_env, tmp2, tmp,
+                                    tmp4, tmp5);
                 tcg_temp_free_i32(tcg_ctx, tmp);
                 if (insn & (1 << 6)) {
                     tmp = neon_load_reg(tcg_ctx, rd, 1);
@@ -6995,9 +6996,10 @@ static int disas_neon_data_insn(DisasContext *s, uint32_t insn)
                     tcg_gen_movi_i32(tcg_ctx, tmp, 0);
                 }
                 tmp3 = neon_load_reg(tcg_ctx, rm, 1);
-                gen_helper_neon_tbl(tcg_ctx, tmp3, tmp3, tmp, ptr1, tmp5);
+                gen_helper_neon_tbl(tcg_ctx, tmp3, tcg_ctx->cpu_env, tmp3, tmp,
+                                    tmp4, tmp5);
                 tcg_temp_free_i32(tcg_ctx, tmp5);
-                tcg_temp_free_ptr(tcg_ctx, ptr1);
+                tcg_temp_free_i32(tcg_ctx, tmp4);
                 neon_store_reg(tcg_ctx, rd, 0, tmp2);
                 neon_store_reg(tcg_ctx, rd, 1, tmp3);
                 tcg_temp_free_i32(tcg_ctx, tmp);
@@ -10208,17 +10210,40 @@ static bool op_smlad(DisasContext *s, arg_rrrr *a, bool m_swap, bool sub)
     if (sub) {
         /* This subtraction cannot overflow. */
         tcg_gen_sub_i32(tcg_ctx, t1, t1, t2);
-    } else {
+    } else if (a->ra == 15) {
         /*
          * This addition cannot overflow 32 bits; however it may
          * overflow considered as a signed operation, in which case
          * we must set the Q flag.
          */
         gen_helper_add_setq(tcg_ctx, t1, tcg_ctx->cpu_env, t1, t2);
+    } else {
+        /* The products have the same sign when their sum overflows. The
+         * accumulator can take it back, so that Q tells of all three. */
+        TCGv_i64 sum = tcg_temp_new_i64(tcg_ctx);
+        TCGv_i64 term = tcg_temp_new_i64(tcg_ctx);
+        TCGv_i32 q, high;
+
+        tcg_gen_ext_i32_i64(tcg_ctx, sum, t1);
+        tcg_gen_ext_i32_i64(tcg_ctx, term, t2);
+        tcg_gen_add_i64(tcg_ctx, sum, sum, term);
+        high = load_reg(s, a->ra);
+        tcg_gen_ext_i32_i64(tcg_ctx, term, high);
+        tcg_gen_add_i64(tcg_ctx, sum, sum, term);
+        tcg_temp_free_i64(tcg_ctx, term);
+
+        tcg_gen_extr_i64_i32(tcg_ctx, t1, high, sum);
+        tcg_temp_free_i64(tcg_ctx, sum);
+        tcg_gen_sari_i32(tcg_ctx, t2, t1, 31);
+        tcg_gen_setcond_i32(tcg_ctx, TCG_COND_NE, high, high, t2);
+        q = load_cpu_field(tcg_ctx, QF);
+        tcg_gen_or_i32(tcg_ctx, q, q, high);
+        store_cpu_field(tcg_ctx, q, QF);
+        tcg_temp_free_i32(tcg_ctx, high);
     }
     tcg_temp_free_i32(tcg_ctx, t2);
 
-    if (a->ra != 15) {
+    if (sub && a->ra != 15) {
         t2 = load_reg(s, a->ra);
         gen_helper_add_setq(tcg_ctx, t1, tcg_ctx->cpu_env, t1, t2);
         tcg_temp_free_i32(tcg_ctx, t2);

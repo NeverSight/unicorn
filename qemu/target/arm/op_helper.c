@@ -21,7 +21,8 @@
 /* Modified by NeverD contributors, 2026-12-25: a WFI hook sees the state of
    its instruction, and can skip it, stop the run or give it a new PC;
    uc_end_run.
-   Modified by NeverD contributors, 2026-12-27: HVC in the secure state. */
+   Modified by NeverD contributors, 2026-12-27: HVC in the secure state; VTBL
+   beside SVE registers. */
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "cpu.h"
@@ -74,17 +75,19 @@ void raise_exception_ra(CPUARMState *env, uint32_t excp, uint32_t syndrome,
     cpu_loop_exit_restore(cs, ra);
 }
 
-uint32_t HELPER(neon_tbl)(uint32_t ireg, uint32_t def, void *vn,
-                          uint32_t maxindex)
+/* The table begins at a D register. Two registers follow each other in the
+ * CPU state, but the next pair has a distance when there is SVE. */
+uint32_t HELPER(neon_tbl)(CPUARMState *env, uint32_t ireg, uint32_t def,
+                          uint32_t first, uint32_t maxindex)
 {
     uint32_t val, shift;
-    uint64_t *table = vn;
 
     val = 0;
     for (shift = 0; shift < 32; shift += 8) {
         uint32_t index = (ireg >> shift) & 0xff;
         if (index < maxindex) {
-            uint32_t tmp = (table[index >> 3] >> ((index & 7) << 3)) & 0xff;
+            uint64_t entry = *aa32_vfp_dreg(env, first + (index >> 3));
+            uint32_t tmp = (entry >> ((index & 7) << 3)) & 0xff;
             val |= tmp << shift;
         } else {
             val |= def & (0xff << shift);

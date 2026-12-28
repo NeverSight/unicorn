@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-27: conversions of AArch32 round to
+   nearest; FJCVTZS of a denormal that is flushed. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -362,6 +364,23 @@ float##fsz HELPER(vfp_##name##to##p)(uint##isz##_t  x, uint32_t shift, \
 { return itype##_to_##float##fsz##_scalbn(x, -shift, fpstp); }
 #endif
 
+/* The conversions of AArch32 to floating point round to nearest, whatever
+ * the mode of FPSCR is. */
+#define VFP_CONV_FIX_FLOAT_NEAREST(name, p, fsz, isz, itype)                  \
+float##fsz HELPER(vfp_##name##to##p##_round_to_nearest)(uint##isz##_t x,      \
+                                                        uint32_t shift,       \
+                                                        void *fpstp)          \
+{                                                                             \
+    float_status *status = fpstp;                                             \
+    const int mode = get_float_rounding_mode(status);                         \
+    float##fsz result;                                                        \
+                                                                              \
+    set_float_rounding_mode(float_round_nearest_even, status);                \
+    result = itype##_to_##float##fsz##_scalbn(x, 0 - shift, status);          \
+    set_float_rounding_mode(mode, status);                                    \
+    return result;                                                            \
+}
+
 #define VFP_CONV_FLOAT_FIX_ROUND(name, p, fsz, isz, itype, ROUND, suff)   \
 uint##isz##_t HELPER(vfp_to##name##p##suff)(float##fsz x, uint32_t shift, \
                                             void *fpst)                   \
@@ -375,6 +394,7 @@ uint##isz##_t HELPER(vfp_to##name##p##suff)(float##fsz x, uint32_t shift, \
 
 #define VFP_CONV_FIX(name, p, fsz, isz, itype)                   \
 VFP_CONV_FIX_FLOAT(name, p, fsz, isz, itype)                     \
+VFP_CONV_FIX_FLOAT_NEAREST(name, p, fsz, isz, itype)             \
 VFP_CONV_FLOAT_FIX_ROUND(name, p, fsz, isz, itype,               \
                          float_round_to_zero, _round_to_zero)    \
 VFP_CONV_FLOAT_FIX_ROUND(name, p, fsz, isz, itype,               \
@@ -400,6 +420,7 @@ VFP_CONV_FIX_A64(uq, s, 32, 64, uint64)
 
 #undef VFP_CONV_FIX
 #undef VFP_CONV_FIX_FLOAT
+#undef VFP_CONV_FIX_FLOAT_NEAREST
 #undef VFP_CONV_FLOAT_FIX_ROUND
 #undef VFP_CONV_FIX_A64
 
@@ -1168,8 +1189,8 @@ uint64_t HELPER(fjcvtzs)(float64 value, void *vstatus)
                 float_raise(float_flag_input_denormal, status);
             } else {
                 float_raise(float_flag_inexact, status);
-                inexact = 1;
             }
+            inexact = 1;
         }
         frac = 0;
     } else if (exp == 0x7ff) {

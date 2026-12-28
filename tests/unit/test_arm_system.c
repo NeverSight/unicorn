@@ -237,7 +237,107 @@ static void test_arm_cpsr_modes(void)
     }
 }
 
+/* SMLAD sets Q when the sum of both products and the accumulator overflows,
+ * not for the products alone. */
+static void test_arm_smlad_saturation(void)
+{
+    static const struct {
+        uint32_t code, thumb, r1, r2, r3, r0;
+        bool q;
+    } cases[] = {
+        /* smlad r0, r1, r2, r3 */
+        {0xe7003211, 0xfb213002, 0x80008000, 0x80008000, 0xffffffff, 0x7fffffff,
+         false},
+        {0xe7003211, 0xfb213002, 0x80008000, 0x80008000, 0, 0x80000000, true},
+        {0xe7003211, 0xfb213002, 0x80008000, 0x80008000, 0x80000000, 0, false},
+        {0xe7003211, 0xfb213002, 0x00010001, 0x00010001, 0x7fffffff, 0x80000001,
+         true},
+        {0xe7003211, 0xfb213002, 0x00010001, 0x00010001, 0x7ffffffd, 0x7fffffff,
+         false},
+        {0xe7003211, 0xfb213002, 0x00010001, 0xffffffff, 0x80000001, 0x7fffffff,
+         true},
+        /* smladx r0, r1, r2, r3 */
+        {0xe7003231, 0xfb213012, 0x80008000, 0x80008000, 0xffffffff, 0x7fffffff,
+         false},
+        {0xe7003231, 0xfb213012, 0x00020003, 0x00050007, 1, 0x1e, false},
+        /* smuad r0, r1, r2 */
+        {0xe700f211, 0xfb21f002, 0x80008000, 0x80008000, 0, 0x80000000, true},
+        /* smlsd r0, r1, r2, r3 */
+        {0xe7003251, 0xfb413002, 0x00018000, 0x00018000, 0x7fffffff, 0xbffffffe,
+         true},
+        {0xe7003251, 0xfb413002, 0x80008000, 0x80008000, 0x7fffffff, 0x7fffffff,
+         false},
+    };
+
+    for (size_t i = 0; i < COUNT(cases) * 4; i++) {
+        const bool thumb = i & 1, sticky = i & 2;
+        const size_t n = i / 4;
+        uc_engine *uc = open_model(UC_CPU_ARM_CORTEX_A15, UC_MODE_ARM);
+        uint32_t r0, q;
+        Taken taken;
+
+        write_reg(uc, UC_ARM_REG_CPSR, Svc | (uint32_t)sticky << 27);
+        write_reg(uc, UC_ARM_REG_R1, cases[n].r1);
+        write_reg(uc, UC_ARM_REG_R2, cases[n].r2);
+        write_reg(uc, UC_ARM_REG_R3, cases[n].r3);
+        taken = thumb ? THUMB(uc, (uint16_t)(cases[n].thumb >> 16),
+                              (uint16_t)cases[n].thumb)
+                      : ARM(uc, cases[n].code);
+        r0 = read_reg(uc, UC_ARM_REG_R0);
+        q = read_reg(uc, UC_ARM_REG_CPSR) >> 27 & 1;
+        TEST_CHECK(!taken.calls && r0 == cases[n].r0 &&
+                   q == (cases[n].q || sticky));
+        TEST_MSG("%x of %x, %x, %x, thumb %d, Q before %d: %x, Q %u",
+                 cases[n].code, cases[n].r1, cases[n].r2, cases[n].r3, thumb,
+                 sticky, r0, q);
+        OK(uc_close(uc));
+    }
+}
+
+/* The conversions from fixed point round to nearest in every mode, and those
+ * to fixed point to zero. */
+static void test_arm_fixed_point_rounding(void)
+{
+    static const struct {
+        uint32_t code, source, want;
+    } cases[] = {
+        {0xeeba0aef, 0x7fffffff, 0x4e800000}, /* vcvt.f32.s32 s0, s0, #1 */
+        {0xeeba0aef, 0x01000001, 0x4b000000},
+        {0xeeba0aef, 0x01000003, 0x4b000002},
+        {0xeeba0aef, 0xfefffffd, 0xcb000002},
+        {0xeebb0aef, 0xffffffff, 0x4f000000}, /* vcvt.f32.u32 s0, s0, #1 */
+        {0xeebb0aef, 0x02000002, 0x4b800000},
+        {0xeeba0a67, 0xffff8001, 0xc67ffe00}, /* vcvt.f32.s16 s0, s0, #1 */
+        {0xeebe0aef, 0x3fc00000, 0x00000003}, /* vcvt.s32.f32 s0, s0, #1 */
+        {0xeebe0aef, 0x3fe00000, 0x00000003},
+        {0xeebe0aef, 0xbfe00000, 0xfffffffd},
+    };
+
+    for (size_t i = 0; i < COUNT(cases) * 4; i++) {
+        const uint32_t mode = (uint32_t)(i & 3) << 22;
+        uc_engine *uc = open_model(UC_CPU_ARM_CORTEX_A15, UC_MODE_ARM);
+        uint32_t s0, fpscr;
+        Taken taken;
+
+        write_reg(uc, UC_ARM_REG_C1_C0_2, 0xf00000);
+        write_reg(uc, UC_ARM_REG_FPEXC, 0x40000000);
+        write_reg(uc, UC_ARM_REG_FPSCR, mode);
+        write_reg(uc, UC_ARM_REG_S0, cases[i / 4].source);
+        taken = ARM(uc, cases[i / 4].code);
+        s0 = read_reg(uc, UC_ARM_REG_S0);
+        fpscr = read_reg(uc, UC_ARM_REG_FPSCR);
+        TEST_CHECK(!taken.calls && s0 == cases[i / 4].want &&
+                   (fpscr & 0xc00000) == mode);
+        TEST_MSG("%x of %x, mode %x: %x instead of %x, FPSCR %x",
+                 cases[i / 4].code, cases[i / 4].source, mode, s0,
+                 cases[i / 4].want, fpscr);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
+    {"test_arm_smlad_saturation", test_arm_smlad_saturation},
+    {"test_arm_fixed_point_rounding", test_arm_fixed_point_rounding},
     {NULL, NULL}};

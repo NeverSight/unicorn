@@ -382,6 +382,124 @@ static void test_arm64_sign_bad_pointer(void)
     }
 }
 
+/* FCVTZS to a half clears the rest of the register. */
+static void test_arm64_half_to_fixed_point(void)
+{
+    static const struct {
+        uint32_t code;
+        uint16_t source;
+        uint64_t want;
+    } cases[] = {
+        {0x5f18fc01, 0xbc00, 0xff00}, /* fcvtzs h1, h0, #8: -1.0 */
+        {0x5f18fc01, 0x3c00, 0x0100},
+        {0x5f18fc01, 0xfbff, 0x8000}, /* the greatest negative number */
+        {0x7f18fc01, 0x3c00, 0x0100}, /* fcvtzu h1, h0, #8 */
+        {0x7f18fc01, 0xbc00, 0},
+    };
+
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+        const uint64_t source = cases[i].source;
+        uint64_t before[2] = {~0ULL, ~0ULL}, after[2] = {1, 1};
+        Taken taken;
+
+        OK(uc_reg_write(uc, UC_ARM64_REG_Q1, before));
+        write_reg(uc, UC_ARM64_REG_D0, source);
+        taken = RUN(uc, cases[i].code);
+        OK(uc_reg_read(uc, UC_ARM64_REG_Q1, after));
+        TEST_CHECK(!taken.calls && after[0] == cases[i].want && !after[1]);
+        TEST_MSG("%x of %x: %" PRIx64 "_%016" PRIx64, cases[i].code,
+                 cases[i].source, after[1], after[0]);
+        OK(uc_close(uc));
+    }
+}
+
+/* FJCVTZS sets Z for an exact result alone. A denormal is not exact, also when
+ * it counts as zero. */
+static void test_arm64_javascript_conversion(void)
+{
+    static const struct {
+        uint64_t source;
+        uint32_t want;
+        bool exact;
+    } cases[] = {{0, 0, true},
+                 {0x8000000000000000, 0, false},
+                 {1, 0, false},
+                 {0x8000000000000001, 0, false},
+                 {0x3ff0000000000000, 1, true},
+                 {0x3ff8000000000000, 1, false}};
+
+    for (size_t i = 0; i < COUNT(cases) * 2; i++) {
+        const bool flush = i & 1;
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+        uint64_t x0, flags;
+        Taken taken;
+
+        write_reg(uc, UC_ARM64_REG_FPCR, (uint64_t)flush << 24);
+        write_reg(uc, UC_ARM64_REG_D0, cases[i / 2].source);
+        taken = RUN(uc, 0x1e7e0000); /* fjcvtzs w0, d0 */
+        x0 = read_reg(uc, UC_ARM64_REG_X0);
+        flags = read_reg(uc, UC_ARM64_REG_NZCV) >> 28;
+        TEST_CHECK(!taken.calls && x0 == cases[i / 2].want &&
+                   flags == (cases[i / 2].exact ? 4 : 0));
+        TEST_MSG("%" PRIx64 ", flush %d: %" PRIx64 ", flags %x",
+                 cases[i / 2].source, flush, x0, (unsigned)flags);
+        OK(uc_close(uc));
+    }
+}
+
+/* The registers of a table of VTBL follow each other in AArch32 state. */
+static void test_arm64_aarch32_tables(void)
+{
+    const uint64_t indexes = 0x1f17100f08070020, before = 0x1122334455667788;
+
+    for (int i = 0; i < 16; i++) {
+        const int first = i & 3, count = (i >> 2 & 3) + 1;
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+        uint64_t d[2], want[2] = {0, 0}, after[2];
+        Taken taken;
+
+        /* Byte n of D0 to D7 is 0x80 + n. */
+        for (int v = 0; v < 4; v++) {
+            for (int n = 0; n < 2; n++) {
+                d[n] = 0x0706050403020100 +
+                       0x0101010101010101 * (unsigned)(0x80 + v * 16 + n * 8);
+            }
+            OK(uc_reg_write(uc, UC_ARM64_REG_Q0 + v, d));
+        }
+        /* D16 and D17 are the results, D18 has the indexes. */
+        d[0] = d[1] = before;
+        OK(uc_reg_write(uc, UC_ARM64_REG_Q8, d));
+        d[0] = indexes;
+        OK(uc_reg_write(uc, UC_ARM64_REG_Q9, d));
+        for (int n = 0; n < 8; n++) {
+            const unsigned index = indexes >> n * 8 & 0xff;
+            const uint64_t byte = 0x80 + (unsigned)first * 8 + index;
+
+            if (index < (unsigned)count * 8) {
+                want[0] |= byte << n * 8;
+                want[1] |= byte << n * 8;
+            } else {
+                want[1] |= before & 0xffULL << n * 8;
+            }
+        }
+        write_sys(uc, CPACR_EL1, 0x300000);
+        write_sys(uc, SPSR_EL1, 0x10);
+        write_sys(uc, ELR_EL1, Code + 4);
+        /* eret; vtbl.8 d16, {...}, d18; vtbx.8 d17, {...}, d18 */
+        taken = RUN(
+            uc, 0xd69f03e0,
+            0xf3f00822 | (uint32_t)first << 16 | (uint32_t)(count - 1) << 8,
+            0xf3f01862 | (uint32_t)first << 16 | (uint32_t)(count - 1) << 8);
+        OK(uc_reg_read(uc, UC_ARM64_REG_Q8, after));
+        TEST_CHECK(!taken.calls && after[0] == want[0] && after[1] == want[1]);
+        TEST_MSG("%d registers from d%d: %016" PRIx64 " and %016" PRIx64
+                 " instead of %016" PRIx64 " and %016" PRIx64,
+                 count, first, after[0], after[1], want[0], want[1]);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -391,4 +509,7 @@ TEST_LIST = {
     {"test_arm64_hvc", test_arm64_hvc},
     {"test_arm64_hstr", test_arm64_hstr},
     {"test_arm64_sign_bad_pointer", test_arm64_sign_bad_pointer},
+    {"test_arm64_half_to_fixed_point", test_arm64_half_to_fixed_point},
+    {"test_arm64_javascript_conversion", test_arm64_javascript_conversion},
+    {"test_arm64_aarch32_tables", test_arm64_aarch32_tables},
     {NULL, NULL}};

@@ -26,7 +26,7 @@
  * Modified by NeverD contributors, 2026-12-25: where the hook of an
  * instruction leaves the run; the end of a run calls no WFI hook.
  * Modified by NeverD contributors, 2026-12-27: system registers are looked up
- * by the CPU. */
+ * by the CPU; FCVTZS to halves. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -9026,6 +9026,9 @@ static void handle_simd_shift_fpint_conv(DisasContext *s, bool is_scalar,
             read_vec_element_i32(s, tcg_op, rn, pass, size);
             fn(tcg_ctx, tcg_op, tcg_op, tcg_shift, tcg_fpstatus);
             if (is_scalar) {
+                if (size == MO_16 && !is_u) {
+                    tcg_gen_ext16u_i32(tcg_ctx, tcg_op, tcg_op);
+                }
                 write_fp_sreg(s, rd, tcg_op);
             } else {
                 write_vec_element_i32(s, tcg_op, rd, pass, size);
