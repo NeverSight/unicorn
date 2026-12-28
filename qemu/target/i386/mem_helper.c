@@ -5,6 +5,8 @@
  * bound, and compares with the lower one before it reads the upper one.
  * Modified by NeverD contributors, 2026-12-25: INS checks its destination
  * before it reads the port.
+ * Modified by NeverD contributors, 2026-12-28: INVPCID refuses a type before
+ * it reads the descriptor.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -4860,13 +4862,18 @@ void helper_apx_invpcid(CPUX86State *env, target_ulong address,
             env, (desc & APX_MEMORY_SS) ? EXCP0C_STACK : EXCP0D_GPF, 0, ra);
     }
 
+    /* A type that there is not is refused before the descriptor is read. */
+    if (type > 3) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, ra);
+    }
+
     /* Both descriptor qwords are architecturally read before their contents
      * are validated.  Keeping that order preserves a page fault on the high
      * qword even when the low qword will later cause #GP(0). */
     descriptor_low = cpu_ldq_data_ra(env, address, ra);
     descriptor_address = cpu_ldq_data_ra(env, address + 8, ra);
 
-    if (type > 3 || (descriptor_low & ~UINT64_C(0xfff)) != 0 ||
+    if ((descriptor_low & ~UINT64_C(0xfff)) != 0 ||
         (!(env->cr[4] & CR4_PCIDE_MASK) && type <= 1 && descriptor_low != 0) ||
         (type == 0 && !x86_canonical_address(env, descriptor_address))) {
         raise_exception_err_ra(env, EXCP0D_GPF, 0, ra);

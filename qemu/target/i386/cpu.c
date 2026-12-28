@@ -6,7 +6,8 @@
  * Modified by NeverD contributors, 2026-12-27: what a new CPU does not clear;
  * a CPU starts a cache line.
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
- * code segment: EIP of a block.
+ * code segment: EIP of a block; UMIP and PCID are reported by the models that
+ * have them.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -624,13 +625,14 @@ static CPUCacheInfo legacy_l3_cache = {
           CPUID_EXT_SSE41 | CPUID_EXT_SSE42 | CPUID_EXT_POPCNT | \
           CPUID_EXT_XSAVE | /* CPUID_EXT_OSXSAVE is dynamic */   \
           CPUID_EXT_MOVBE | CPUID_EXT_AES | CPUID_EXT_HYPERVISOR | \
+          CPUID_EXT_PCID | \
           CPUID_EXT_RDRAND | CPUID_EXT_F16C | CPUID_EXT_AVX | CPUID_EXT_FMA)
           /* F16C (VCVTPH2PS/VCVTPS2PH) is emulated, so it is advertised and the
              SSE-op-table F16C gate passes.
              missing:
           CPUID_EXT_DTES64, CPUID_EXT_DSCPL, CPUID_EXT_VMX, CPUID_EXT_SMX,
           CPUID_EXT_EST, CPUID_EXT_TM2, CPUID_EXT_CID,
-          CPUID_EXT_XTPR, CPUID_EXT_PDCM, CPUID_EXT_PCID, CPUID_EXT_DCA,
+          CPUID_EXT_XTPR, CPUID_EXT_PDCM, CPUID_EXT_DCA,
           CPUID_EXT_X2APIC, CPUID_EXT_TSC_DEADLINE_TIMER */
 
 #ifdef TARGET_X86_64
@@ -669,6 +671,7 @@ static CPUCacheInfo legacy_l3_cache = {
            * emulated.  CPUID_7_0_EBX_HLE and CPUID_7_0_EBX_RTM are also
            * unavailable. */
 #define TCG_7_0_ECX_FEATURES (CPUID_7_0_ECX_PKU | CPUID_7_0_ECX_GFNI | \
+          CPUID_7_0_ECX_UMIP | \
           CPUID_7_0_ECX_VAES | \
           CPUID_7_0_ECX_VPCLMULQDQ | CPUID_7_0_ECX_RDPID | \
           CPUID_7_0_ECX_MOVDIRI | CPUID_7_0_ECX_MOVDIR64B | \

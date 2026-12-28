@@ -703,6 +703,225 @@ static void test_x86_cr4_pke_and_a_page_in_use(void)
     }
 }
 
+/* ---- CR4.UMIP and CR4.PCIDE ---- */
+
+static void test_x86_umip_and_pcid_are_reported(void)
+{
+    /* mov eax, 1; cpuid; mov esi, ecx; mov eax, 7; xor ecx, ecx; cpuid; hlt */
+    static const uint8_t code[] = {0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0xa2,
+                                   0x89, 0xce, 0xb8, 0x07, 0x00, 0x00, 0x00,
+                                   0x31, 0xc9, 0x0f, 0xa2, 0xf4};
+    static const struct {
+        uc_cpu_x86 model;
+        bool reported;
+    } models[] = {
+        {INTEL, true},
+        {INTEL57, true},
+        {UC_CPU_X86_CORE2DUO, false},
+    };
+    size_t i;
+
+    for (i = 0; i < COUNT(models); i++) {
+        uc_engine *uc = setup(LONG_MODE, models[i].model);
+        uint64_t address, pcid, umip;
+
+        TEST_CHECK(run(uc, LONG_MODE, false, code, sizeof(code), &address) ==
+                   -1);
+        pcid = read_register(uc, UC_X86_REG_RSI) >> 17 & 1;
+        umip = read_register(uc, UC_X86_REG_RCX) >> 2 & 1;
+        TEST_CHECK(pcid == models[i].reported && umip == models[i].reported);
+        TEST_MSG("model %d: PCID %d, UMIP %d", (int)models[i].model, (int)pcid,
+                 (int)umip);
+        OK(uc_close(uc));
+    }
+}
+
+/* The system can keep the addresses of its tables from programs. */
+static void test_x86_umip(void)
+{
+    static const struct {
+        const char *name;
+        uint8_t code[4];
+        bool kept; /* by CR4.UMIP */
+    } cases[] = {
+        {"sgdt [rdi]", {0x0f, 0x01, 0x07, 0x90}, true},
+        {"sidt [rdi]", {0x0f, 0x01, 0x0f, 0x90}, true},
+        {"sldt eax", {0x0f, 0x00, 0xc0, 0x90}, true},
+        {"sldt [rdi]", {0x0f, 0x00, 0x07, 0x90}, true},
+        {"str eax", {0x0f, 0x00, 0xc8, 0x90}, true},
+        {"smsw eax", {0x0f, 0x01, 0xe0, 0x90}, true},
+        {"smsw [rdi]", {0x0f, 0x01, 0x27, 0x90}, true},
+        {"verr ax", {0x0f, 0x00, 0xe0, 0x90}, false},
+    };
+    size_t i;
+    int place, flag, translated;
+
+    for (i = 0; i < COUNT(cases); i++) {
+        for (place = LONG_MODE; place <= LONG_LEVEL3; place++) {
+            for (flag = 0; flag < 2; flag++) {
+                const bool refused =
+                    place == LONG_LEVEL3 && flag && cases[i].kept;
+                uint8_t code[5];
+
+                memcpy(code, cases[i].code, 4);
+                /* HLT is not for level 3 */
+                code[4] = 0xf4;
+                for (translated = 0; translated < 2; translated++) {
+                    uc_engine *uc = setup(place, INTEL);
+                    uint64_t address, want;
+                    int number;
+
+                    write_register(uc, UC_X86_REG_CR4, flag ? 0x820 : 0x20);
+                    write_register(uc, UC_X86_REG_RDI, 0x7000);
+                    number = run(uc, place, translated != 0, code, sizeof(code),
+                                 &address);
+                    want = refused ? 0 : place == LONG_MODE ? 5 : 4;
+                    TEST_CHECK(number == (place == LONG_MODE ? -1 : 13) &&
+                               address == want);
+                    TEST_MSG("%s at level %d with UMIP %d (%s): exception %d "
+                             "at +%d",
+                             cases[i].name, place == LONG_MODE ? 0 : 3, flag,
+                             translated ? "translated" : "first run", number,
+                             (int)address);
+                    OK(uc_close(uc));
+                }
+            }
+        }
+    }
+}
+
+#define PROGRAM(...) {__VA_ARGS__}
+
+static void test_x86_pcide(void)
+{
+    static const Write writes[] = {
+        {"UMIP", INTEL, LONG_MODE, 4, 0x820, false, 0x820},
+        {"UMIP", UC_CPU_X86_CORE2DUO, LONG_MODE, 4, 0x820, true, 0},
+        {"PCIDE", INTEL, LONG_MODE, 4, 0x20020, false, 0x20020},
+        {"PCIDE", INTEL, COMPAT, 4, 0x20020, false, 0x20020},
+        {"PCIDE", INTEL, PROTECTED, 4, 0x20000, true, 0},
+        {"PCIDE", INTEL, NO_PAGING, 4, 0x20020, false, 0x20020},
+        {"PCIDE", UC_CPU_X86_CORE2DUO, LONG_MODE, 4, 0x20020, true, 0},
+    };
+    static const struct {
+        const char *name;
+        int place;
+        uint32_t cr3, cr4;
+        uint8_t code[20];
+        uint8_t length;
+        int8_t fault; /* the address of what raises #GP(0), or -1 */
+        uint32_t cr3_after;
+    } cases[] = {
+        /* mov rax, 1 << 63 | PML4 | 0x123; mov cr3, rax; hlt */
+        {"a load that keeps the TLB", LONG_MODE, PML4, 0x20020,
+         PROGRAM(0x48, 0xb8, 0x23, 0x01, 0x01, 0, 0, 0, 0, 0x80, 0x0f, 0x22,
+                 0xd8, 0xf4),
+         14, -1, PML4 | 0x123},
+        /* the same with bit 62 */
+        {"bit 62", LONG_MODE, PML4, 0x20020,
+         PROGRAM(0x48, 0xb8, 0x23, 0x01, 0x01, 0, 0, 0, 0, 0x40, 0x0f, 0x22,
+                 0xd8, 0xf4),
+         14, 10, PML4},
+        /* mov rax, cr4; bts eax, 17; mov cr4, rax; hlt */
+        {"on with a PCID", LONG_MODE, PML4 | 8, 0x20,
+         PROGRAM(0x0f, 0x20, 0xe0, 0x0f, 0xba, 0xe8, 0x11, 0x0f, 0x22, 0xe0,
+                 0xf4),
+         11, 7, PML4 | 8},
+        /* mov rax, cr4; btr eax, 17; mov cr4, rax; hlt */
+        {"off with a PCID", LONG_MODE, PML4 | 8, 0x20020,
+         PROGRAM(0x0f, 0x20, 0xe0, 0x0f, 0xba, 0xf0, 0x11, 0x0f, 0x22, 0xe0,
+                 0xf4),
+         11, -1, PML4 | 8},
+        /* mov eax, cr0; btr eax, 31; mov cr0, eax; hlt */
+        {"no paging", COMPAT, PML4, 0x20020,
+         PROGRAM(0x0f, 0x20, 0xc0, 0x0f, 0xba, 0xf0, 0x1f, 0x0f, 0x22, 0xc0,
+                 0xf4),
+         11, 7, PML4},
+    };
+    size_t i;
+    int translated;
+
+    check_writes(writes, COUNT(writes));
+    for (i = 0; i < COUNT(cases); i++) {
+        for (translated = 0; translated < 2; translated++) {
+            uc_engine *uc = setup(cases[i].place, INTEL);
+            const int fault = cases[i].fault;
+            uint64_t address, cr3;
+            int number;
+
+            write_register(uc, UC_X86_REG_CR3, cases[i].cr3);
+            write_register(uc, UC_X86_REG_CR4, cases[i].cr4);
+            number = run(uc, cases[i].place, translated != 0, cases[i].code,
+                         cases[i].length, &address);
+            cr3 = read_register(uc, UC_X86_REG_CR3);
+            TEST_CHECK(number == (fault < 0 ? -1 : 13) &&
+                       address ==
+                           (uint64_t)(fault < 0 ? cases[i].length : fault) &&
+                       cr3 == cases[i].cr3_after);
+            TEST_MSG("%s (%s): exception %d at +%d, CR3 is %llx", cases[i].name,
+                     translated ? "translated" : "first run", number,
+                     (int)address, (unsigned long long)cr3);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+static void test_x86_invpcid(void)
+{
+    static const uint64_t bad = 0x800000000000; /* not canonical */
+    const struct {
+        uint64_t type, low, high;
+        uint32_t cr4, at; /* where the descriptor is */
+        int number;
+    } cases[] = {
+        {0, 0, 0x5000, 0x20, 0x7000, -1},
+        {1, 0, bad, 0x20, 0x7000, -1},
+        {2, 0xfff, bad, 0x20, 0x7000, -1},
+        {3, 0xfff, bad, 0x20, 0x7000, -1},
+        {4, 0, 0, 0x20, 0x7000, 13},
+        {1ULL << 32, 0, 0, 0x20, 0x7000, 13},
+        {0, 0, bad, 0x20, 0x7000, 13},
+        {0, 5, 0, 0x20, 0x7000, 13},
+        {1, 5, 0, 0x20, 0x7000, 13},
+        {0, 5, 0x5000, 0x20020, 0x7000, -1},
+        {1, 5, 0, 0x20020, 0x7000, -1},
+        {2, 0x1000, 0, 0x20, 0x7000, 13},
+        /* a page that is not there, looked at only for a type that is */
+        {3, 0, 0, 0x20, 0x40000000, 14},
+        {4, 0, 0, 0x20, 0x40000000, 13},
+    };
+    /* invpcid rax, [rdi]; hlt */
+    static const uint8_t code[] = {0x66, 0x0f, 0x38, 0x82, 0x07, 0xf4};
+    size_t i;
+    int translated;
+
+    for (i = 0; i < COUNT(cases); i++) {
+        for (translated = 0; translated < 2; translated++) {
+            uc_engine *uc = setup(LONG_MODE, INTEL);
+            uint64_t address;
+            int number;
+
+            write_register(uc, UC_X86_REG_CR4, cases[i].cr4);
+            write_register(uc, UC_X86_REG_RAX, cases[i].type);
+            write_register(uc, UC_X86_REG_RDI, cases[i].at);
+            put_entry(uc, 0x7000, cases[i].low);
+            put_entry(uc, 0x7008, cases[i].high);
+            number = run(uc, LONG_MODE, translated != 0, code, sizeof(code),
+                         &address);
+            TEST_CHECK(number == cases[i].number &&
+                       address == (number < 0 ? sizeof(code) : 0));
+            TEST_MSG("type %llx, descriptor %llx %llx, CR4 %x (%s): "
+                     "exception %d at +%d",
+                     (unsigned long long)cases[i].type,
+                     (unsigned long long)cases[i].low,
+                     (unsigned long long)cases[i].high, cases[i].cr4,
+                     translated ? "translated" : "first run", number,
+                     (int)address);
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {
     {"test_x86_cr0_values", test_x86_cr0_values},
     {"test_x86_cr3_values", test_x86_cr3_values},
@@ -717,5 +936,10 @@ TEST_LIST = {
     {"test_x86_wrmsr_enables_the_next_instruction",
      test_x86_wrmsr_enables_the_next_instruction},
     {"test_x86_cr4_pke_and_a_page_in_use", test_x86_cr4_pke_and_a_page_in_use},
+    {"test_x86_umip_and_pcid_are_reported",
+     test_x86_umip_and_pcid_are_reported},
+    {"test_x86_umip", test_x86_umip},
+    {"test_x86_pcide", test_x86_pcide},
+    {"test_x86_invpcid", test_x86_invpcid},
     {NULL, NULL},
 };

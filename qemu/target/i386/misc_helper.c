@@ -13,7 +13,7 @@
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
  * code segment: EIP of a block; the values of CR0, CR3, CR4, EFER and other
  * MSRs that a processor refuses, and the entries that PAE paging loads with
- * CR3.
+ * CR3; CR4.UMIP keeps SGDT, SIDT, SLDT, SMSW and STR from programs.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -456,6 +456,16 @@ void helper_lmsw(CPUX86State *env, target_ulong t0)
     /* only 4 lower bits of CR0 are modified. PE cannot be set to zero
        if already set to one. */
     cpu_x86_update_cr0(env, (env->cr[0] & ~0xe) | (t0 & 0xf));
+}
+
+/* Before SGDT, SIDT, SLDT, SMSW and STR above level 0, on a processor that
+ * can keep them from programs. The state that names a block has no room for
+ * CR4.UMIP. */
+void helper_umip(CPUX86State *env)
+{
+    if (env->cr[4] & CR4_UMIP_MASK) {
+        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+    }
 }
 
 void helper_invlpg(CPUX86State *env, target_ulong addr)

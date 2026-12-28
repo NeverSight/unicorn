@@ -36,7 +36,8 @@
  * counts for an operand relative to RIP; the base and the limit of the code
  * segment: 64-bit code has neither, linear addresses have 32 bits elsewhere,
  * and code ends at the limit; operands of 32 bits of MOV to CR and DR,
- * registers that do not exist, and WRMSR ends its block.
+ * registers that do not exist, and WRMSR ends its block; the instructions that
+ * CR4.UMIP keeps from programs.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1882,6 +1883,16 @@ static void gen_insn_hook_exit(DisasContext *s)
     gen_helper_x86_check_insn(ctx, ctx->cpu_env, next);
     tcg_temp_free(ctx, next);
     set_cc_op(s, CC_OP_DYNAMIC);
+}
+
+/* The system can keep SGDT, SIDT, SLDT, SMSW and STR for itself. */
+static void gen_umip_check(DisasContext *s)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (s->cpl != 0 && (s->cpuid_7_0_ecx_features & CPUID_7_0_ECX_UMIP)) {
+        gen_helper_umip(tcg_ctx, tcg_ctx->cpu_env);
+    }
 }
 
 static void gen_bpt_io(DisasContext *s, TCGv_i32 t_port, int ot)
@@ -22901,6 +22912,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         case 0: /* sldt */
             if (!s->pe || s->vm86)
                 goto illegal_op;
+            gen_umip_check(s);
             gen_svm_check_intercept(s, pc_start, SVM_EXIT_LDTR_READ);
             tcg_gen_ld32u_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
                              offsetof(CPUX86State, ldt.selector));
@@ -22922,6 +22934,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         case 1: /* str */
             if (!s->pe || s->vm86)
                 goto illegal_op;
+            gen_umip_check(s);
             gen_svm_check_intercept(s, pc_start, SVM_EXIT_TR_READ);
             tcg_gen_ld32u_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
                              offsetof(CPUX86State, tr.selector));
@@ -22962,6 +22975,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         modrm = x86_ldub_code(env, s);
         switch (modrm) {
         CASE_MODRM_MEM_OP(0): /* sgdt */
+            gen_umip_check(s);
             gen_svm_check_intercept(s, pc_start, SVM_EXIT_GDTR_READ);
             second = tcg_temp_new(tcg_ctx);
             second_seg = gen_lea_modrm_two(env, s, modrm, second, 2);
@@ -23022,6 +23036,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             break;
 
         CASE_MODRM_MEM_OP(1): /* sidt */
+            gen_umip_check(s);
             gen_svm_check_intercept(s, pc_start, SVM_EXIT_IDTR_READ);
             second = tcg_temp_new(tcg_ctx);
             second_seg = gen_lea_modrm_two(env, s, modrm, second, 2);
@@ -23206,6 +23221,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             break;
 
         CASE_MODRM_OP(4): /* smsw */
+            gen_umip_check(s);
             gen_svm_check_intercept(s, pc_start, SVM_EXIT_READ_CR0);
             tcg_gen_ld_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, offsetof(CPUX86State, cr[0]));
             /* 16 bits to memory; a register takes CR0 at the operand

@@ -6,7 +6,7 @@
 /* Modified by NeverD contributors, 2026-12-25: the helpers that access memory
  * are marked with TCG_CALL_MEMORY; INS as one helper.
  * Modified by NeverD contributors, 2026-12-28: the checks of a branch against
- * the limit of CS. */
+ * the limit of CS; helper_umip. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
@@ -68,6 +68,7 @@ DEF_HELPER_FLAGS_3(lret_protected, TCG_CALL_MEMORY, void, env, int, int)
 DEF_HELPER_2(read_crN, tl, env, int)
 DEF_HELPER_3(write_crN, void, env, int, tl)
 DEF_HELPER_2(lmsw, void, env, tl)
+DEF_HELPER_FLAGS_1(umip, TCG_CALL_NO_WG, void, env)
 DEF_HELPER_1(clts, void, env)
 DEF_HELPER_FLAGS_3(set_dr, TCG_CALL_NO_WG, void, env, int, tl)
 DEF_HELPER_FLAGS_2(get_dr, TCG_CALL_NO_WG, tl, env, int)
