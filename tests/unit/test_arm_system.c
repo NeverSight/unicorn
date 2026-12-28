@@ -335,9 +335,51 @@ static void test_arm_fixed_point_rounding(void)
     }
 }
 
+/* A barrier in an IT block does not end the IT block. */
+static void test_arm_barrier_in_it_block(void)
+{
+    static const struct {
+        int model;
+        uc_mode mode;
+        bool sb;
+    } models[] = {
+        {UC_CPU_ARM_CORTEX_A15, UC_MODE_THUMB, false},
+        {UC_CPU_ARM_MAX, UC_MODE_THUMB, false},
+        {UC_CPU_ARM_MAX, UC_MODE_THUMB, true},
+        {UC_CPU_ARM_CORTEX_M3, UC_MODE_THUMB | UC_MODE_MCLASS, false},
+        {UC_CPU_ARM_CORTEX_M33, UC_MODE_THUMB | UC_MODE_MCLASS, false}};
+
+    for (size_t i = 0; i < COUNT(models) * 2; i++) {
+        const bool zero = i & 1;
+        uc_engine *uc = open_model(models[i / 2].model, models[i / 2].mode);
+        uint32_t r1, r2, r3, flags;
+        Taken taken;
+
+        write_reg(uc, UC_ARM_REG_R1, 0x55);
+        write_reg(uc, UC_ARM_REG_R3, 0xffffffff);
+        /* movs r0, #!zero; ittee eq; isbeq or sbeq; addeq r3, #1;
+         * movne r1, #1; addne r1, #2; mrs r4, apsr; movs r2, #1 */
+        taken = THUMB(uc, (uint16_t)(0x2000 | !zero), 0xbf07, 0xf3bf,
+                      models[i / 2].sb ? 0x8f70 : 0x8f6f, 0x3301, 0x2101,
+                      0x3102, 0xf3ef, 0x8400, 0x2201);
+        r1 = read_reg(uc, UC_ARM_REG_R1);
+        r2 = read_reg(uc, UC_ARM_REG_R2);
+        r3 = read_reg(uc, UC_ARM_REG_R3);
+        flags = read_reg(uc, UC_ARM_REG_R4) >> 28;
+        TEST_CHECK(!taken.calls && r1 == (zero ? 0x55 : 3) && r2 == 1 &&
+                   r3 == (zero ? 0 : 0xffffffff) && flags == (zero ? 4 : 0));
+        TEST_MSG("model %d, %s, Z %d: %u exceptions, r1 %x, r2 %x, r3 %x, "
+                 "flags %x",
+                 models[i / 2].model, models[i / 2].sb ? "SB" : "ISB", zero,
+                 taken.calls, r1, r2, r3, flags);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
     {"test_arm_smlad_saturation", test_arm_smlad_saturation},
     {"test_arm_fixed_point_rounding", test_arm_fixed_point_rounding},
+    {"test_arm_barrier_in_it_block", test_arm_barrier_in_it_block},
     {NULL, NULL}};

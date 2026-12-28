@@ -31,7 +31,8 @@
    Modified by NeverD contributors, 2026-12-26: exception.insn_syndrome; LDC
    and STC of a coprocessor register are undefined.
    Modified by NeverD contributors, 2026-12-27: system registers are looked up
-   by the CPU; the Q flag of SMLAD; VTBL beside SVE registers. */
+   by the CPU; the Q flag of SMLAD; VTBL beside SVE registers; ISB and SB in an
+   IT block. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -11012,7 +11013,7 @@ static bool trans_ISB(DisasContext *s, arg_ISB *a)
      * self-modifying code correctly and also to take
      * any pending interrupts immediately.
      */
-    gen_goto_tb(s, 0, s->base.pc_next);
+    s->base.is_jmp = DISAS_TOO_MANY;
     return true;
 }
 
@@ -11027,7 +11028,7 @@ static bool trans_SB(DisasContext *s, arg_SB *a)
      * for TCG; MB and end the TB instead.
      */
     tcg_gen_mb(tcg_ctx, TCG_MO_ALL | TCG_BAR_SC);
-    gen_goto_tb(s, 0, s->base.pc_next);
+    s->base.is_jmp = DISAS_TOO_MANY;
     return true;
 }
 
@@ -11613,7 +11614,10 @@ static void arm_post_translate_insn(DisasContext *dc)
 {
     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
 
-    if (dc->condjmp && !dc->base.is_jmp) {
+    /* A block that ends behind an instruction ends alike whether the
+     * condition held or not. */
+    if (dc->condjmp &&
+        (dc->base.is_jmp == DISAS_NEXT || dc->base.is_jmp == DISAS_TOO_MANY)) {
         gen_set_label(tcg_ctx, dc->condlabel);
         dc->condjmp = 0;
     }
