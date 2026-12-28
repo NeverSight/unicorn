@@ -5,7 +5,7 @@
  * for PowerPC only; the m68k scale of the extended exponent field 0; the
  * quotient of floatx80_modrem for exponent differences of 64 and more.
  * Modified by NeverD contributors, 2026-12-27: no host arithmetic in more bits
- * than the type has.
+ * than the type has; fused multiply-add by an instruction of the host only.
  *
  * The code in this source file is derived from release 2a of the SoftFloat
  * IEC/IEEE Floating-point Arithmetic Package. Those parts of the code (and
@@ -92,6 +92,7 @@ this code that are retained.
 #include <float.h>
 #include <math.h>
 #include "qemu/bitops.h"
+#include "fpu/host-fma.h"
 #include "fpu/softfloat.h"
 
 /* We only need stdlib for abort() */
@@ -1690,7 +1691,7 @@ soft_f64_muladd(float64 a, float64 b, float64 c, int flags,
         round_canonical(pr, status, &float64_params), flags));
 }
 
-static bool force_soft_fma;
+static bool use_host_fma;
 
 float32 QEMU_FLATTEN
 float32_muladd(float32 xa, float32 xb, float32 xc, int flags, float_status *s)
@@ -1713,7 +1714,7 @@ float32_muladd(float32 xa, float32 xb, float32 xc, int flags, float_status *s)
         goto soft;
     }
 
-    if (unlikely(force_soft_fma)) {
+    if (unlikely(!use_host_fma)) {
         goto soft;
     }
 
@@ -1744,7 +1745,7 @@ float32_muladd(float32 xa, float32 xb, float32 xc, int flags, float_status *s)
             uc.h = -uc.h;
         }
 
-        ur.h = fmaf(ua.h, ub.h, uc.h);
+        ur.h = host_fmaf(ua.h, ub.h, uc.h);
 
         if (unlikely(f32_is_inf(ur))) {
             s->float_exception_flags |= float_flag_overflow;
@@ -1784,7 +1785,7 @@ float64_muladd(float64 xa, float64 xb, float64 xc, int flags, float_status *s)
         goto soft;
     }
 
-    if (unlikely(force_soft_fma)) {
+    if (unlikely(!use_host_fma)) {
         goto soft;
     }
 
@@ -1815,7 +1816,7 @@ float64_muladd(float64 xa, float64 xb, float64 xc, int flags, float_status *s)
             uc.h = -uc.h;
         }
 
-        ur.h = fma(ua.h, ub.h, uc.h);
+        ur.h = host_fma(ua.h, ub.h, uc.h);
 
         if (unlikely(f64_is_inf(ur))) {
             s->float_exception_flags |= float_flag_overflow;
@@ -8469,21 +8470,5 @@ float128 float128_scalbn(float128 a, int n, float_status *status)
 
 void softfloat_init(void)
 {
-    union_float64 ua, ub, uc, ur;
-
-    if (QEMU_NO_HARDFLOAT) {
-        return;
-    }
-    /*
-     * Test that the host's FMA is not obviously broken. For example,
-     * glibc < 2.23 can perform an incorrect FMA on certain hosts; see
-     *   https://sourceware.org/bugzilla/show_bug.cgi?id=13304
-     */
-    ua.s = 0x0020000000000001ULL;
-    ub.s = 0x3ca0000000000000ULL;
-    uc.s = 0x0020000000000000ULL;
-    ur.h = fma(ua.h, ub.h, uc.h);
-    if (ur.s != 0x0020000000000001ULL) {
-        force_soft_fma = true;
-    }
+    use_host_fma = !QEMU_NO_HARDFLOAT && host_has_fma();
 }

@@ -340,7 +340,138 @@ static void test_signals_of_caller(void)
 #endif
 }
 
+/* The engine's own arithmetic computes while no inexact result has been noted,
+ * the host's behind one. A guest sees no difference. That holds for a fused
+ * multiply-add, too, which C libraries need not round once. */
+struct fused {
+    uint64_t a, b, c, result;
+    uint32_t a32, b32, c32, result32;
+};
+
+enum { Fused = 0x40000, FusedSize = 0x20000, FusedCount = 2048 };
+
+/* a number whose exponent is within RANGE of that of 1 */
+static uint64_t fused_operand(uint64_t *state, int fraction, int bias,
+                              int range)
+{
+    uint64_t exponent, sign;
+
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    exponent = bias - range + (*state >> 32) % (2 * range + 1);
+    sign = *state >> 63;
+    return (sign << (fraction == 52 ? 63 : 31)) | (exponent << fraction) |
+           (*state * UINT64_C(0x2545f4914f6cdd1d) >> (64 - fraction));
+}
+
+static void test_fused_by_host(void)
+{
+    /* The loops write their third argument to the exception flags, and compute
+     * RESULT and RESULT32 of a record. The second argument counts. */
+    static const uint32_t arm64[] = {
+        0xd51b4422, /* msr fpsr, x2 */
+        0x6d400400, /* ldp d0, d1, [x0] */
+        0xfd400802, /* ldr d2, [x0, #16] */
+        0x1f410803, /* fmadd d3, d0, d1, d2 */
+        0xfd000c03, /* str d3, [x0, #24] */
+        0xd51b4422, /* msr fpsr, x2 */
+        0x2d440400, /* ldp s0, s1, [x0, #32] */
+        0xbd402802, /* ldr s2, [x0, #40] */
+        0x1f010803, /* fmadd s3, s0, s1, s2 */
+        0xbd002c03, /* str s3, [x0, #44] */
+        0x9100c000, /* add x0, x0, #48 */
+        0xf1000421, /* subs x1, x1, #1 */
+        0x54fffe81, /* b.ne the first */
+    };
+    static const uint32_t riscv64[] = {
+        0x00161073, /* fsflags a2 */
+        0x00053507, /* fld fa0, 0(a0) */
+        0x00853587, /* fld fa1, 8(a0) */
+        0x01053607, /* fld fa2, 16(a0) */
+        0x62b576c3, /* fmadd.d fa3, fa0, fa1, fa2 */
+        0x00d53c27, /* fsd fa3, 24(a0) */
+        0x00161073, /* fsflags a2 */
+        0x02052507, /* flw fa0, 32(a0) */
+        0x02452587, /* flw fa1, 36(a0) */
+        0x02852607, /* flw fa2, 40(a0) */
+        0x60b576c3, /* fmadd.s fa3, fa0, fa1, fa2 */
+        0x02d52627, /* fsw fa3, 44(a0) */
+        0x03050513, /* addi a0, a0, 48 */
+        0xfff58593, /* addi a1, a1, -1 */
+        0xfc0594e3, /* bnez a1, the first */
+    };
+    static const struct {
+        const char *name; /* in targets */
+        const uint32_t *code;
+        size_t size;
+        int registers[3];
+        uint64_t inexact;
+    } loops[] = {
+        {"arm64",
+         arm64,
+         sizeof(arm64),
+         {UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2},
+         0x10},
+        {"riscv64",
+         riscv64,
+         sizeof(riscv64),
+         {UC_RISCV_REG_X10, UC_RISCV_REG_X11, UC_RISCV_REG_X12},
+         1},
+    };
+    static struct fused records[2][FusedCount];
+    uint64_t state = 20261227;
+
+    for (int i = 0; i < FusedCount; i++) {
+        struct fused *r = &records[0][i];
+
+        r->a = fused_operand(&state, 52, 1023, 20);
+        r->b = fused_operand(&state, 52, 1023, 20);
+        r->c = fused_operand(&state, 52, 1023, 45);
+        r->a32 = (uint32_t)fused_operand(&state, 23, 127, 12);
+        r->b32 = (uint32_t)fused_operand(&state, 23, 127, 12);
+        r->c32 = (uint32_t)fused_operand(&state, 23, 127, 30);
+    }
+    for (size_t l = 0; l < LENGTH(loops); l++) {
+        const struct target *t = targets;
+        int wrong = 0, wrong32 = 0;
+        uc_engine *uc;
+
+        while (strcmp(t->name, loops[l].name)) {
+            t++;
+        }
+        if (!uc_arch_supported(t->arch)) {
+            continue;
+        }
+        uc = open_target(t);
+        OK(uc_mem_map(uc, Fused, FusedSize, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, loops[l].code, loops[l].size));
+        memcpy(records[1], records[0], sizeof(records[1]));
+        for (int by_host = 0; by_host < 2; by_host++) {
+            const uint64_t values[3] = {Fused, FusedCount,
+                                        by_host ? loops[l].inexact : 0};
+
+            for (int i = 0; i < 3; i++) {
+                OK(uc_reg_write(uc, loops[l].registers[i], &values[i]));
+            }
+            OK(uc_mem_write(uc, Fused, records[by_host], sizeof(records[0])));
+            OK(uc_emu_start(uc, Code, Code + loops[l].size, 0, 0));
+            OK(uc_mem_read(uc, Fused, records[by_host], sizeof(records[0])));
+        }
+        for (int i = 0; i < FusedCount; i++) {
+            wrong += records[0][i].result != records[1][i].result;
+            wrong32 += records[0][i].result32 != records[1][i].result32;
+        }
+        TEST_CHECK_(wrong == 0, "%s, double precision", t->name);
+        TEST_MSG("%d of %d differ", wrong, FusedCount);
+        TEST_CHECK_(wrong32 == 0, "%s, single precision", t->name);
+        TEST_MSG("%d of %d differ", wrong32, FusedCount);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_rounding_of_caller", test_rounding_of_caller},
+             {"test_fused_by_host", test_fused_by_host},
              {"test_modes_behind_error", test_modes_behind_error},
              {"test_modes_in_callback", test_modes_in_callback},
              {"test_signals_of_caller", test_signals_of_caller},
