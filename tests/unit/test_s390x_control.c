@@ -374,9 +374,78 @@ static void test_s390x_addressing_modes(void)
     RUN(Programs);
 }
 
+/* Long operands: how long they are, and what is a character */
+static void test_s390x_long_operands(void)
+{
+    static const struct program Programs[] = {
+        /* CU12 %r0,%r2,1; LLGH %r0,8(%r4): U+0905 */
+        {.name = "CU12, a character of three bytes",
+         .length = 10,
+         .code = {0xb2, 0xa7, 0x10, 0x02, 0xe3, 0x00, 0x40, 0x08, 0x00, 0x91},
+         .before = {Data + 8, 8, Data, 3},
+         .after = {0x0905, 6, Data + 3, 0},
+         .data = {0xe0, 0xa4, 0x85}},
+        {.name = "CU12, one of two bytes in three",
+         .length = 4,
+         .code = {0xb2, 0xa7, 0x10, 0x02},
+         .before = {Data + 8, 8, Data, 3},
+         .after = {Data + 8, 8, Data, 3},
+         .cc = 2,
+         .data = {0xe0, 0x9f, 0xbf}},
+        /* CU14 %r0,%r2,1; LLGF %r0,8(%r4): U+0800 */
+        {.name = "CU14, a character of three bytes",
+         .length = 10,
+         .code = {0xb9, 0xb0, 0x10, 0x02, 0xe3, 0x00, 0x40, 0x08, 0x00, 0x16},
+         .before = {Data + 8, 8, Data, 3},
+         .after = {0x0800, 4, Data + 3, 0},
+         .data = {0xe0, 0xa0, 0x80}},
+        /* CU41 %r0,%r2 */
+        {.name = "CU41, a length of 32 bits",
+         .length = 4,
+         .code = {0xb9, 0xb2, 0x00, 0x02},
+         .before = {Data + 8, 1, Data, UINT64_C(0x5555555580000008)},
+         .after = {Data + 9, 0, Data + 4, UINT64_C(0x5555555580000004)},
+         .cc = 1,
+         .data = {0, 0, 0, 0x41, 0, 0, 0, 0x42},
+         .mask = AMODE31},
+        /* CLST %r1,%r2: of register 0, bits 32 to 55 must be zero */
+        {.name = "CLST",
+         .length = 4,
+         .code = {0xb2, 0x5d, 0x00, 0x12},
+         .before = {UINT64_C(0x5555555500000000), Data, Data + 4},
+         .after = {UINT64_C(0x5555555500000000), Data, Data + 4},
+         .data = {1, 2, 3, 0, 1, 2, 3, 0}},
+        {.name = "CLST, more than a character",
+         .length = 4,
+         .code = {0xb2, 0x5d, 0x00, 0x12},
+         .before = {0x100, Data, Data + 4},
+         .after = {0x100, Data, Data + 4},
+         .data = {1, 2, 3, 0, 1, 2, 3, 0},
+         .exception = true},
+        /* TROO %r2,%r4; LG %r1,8(%r4) or -1(%r2) */
+        {.name = "TROO, nothing",
+         .length = 10,
+         .code = {0xb9, 0x93, 0x00, 0x24, 0xe3, 0x10, 0x40, 0x08, 0x00, 0x04},
+         .before = {0xff, Data, Data + 8, 0},
+         .after = {0xff, UINT64_C(0x1112131415161718), Data + 8, 0},
+         .data = {1, 2, 3, 4, 5, 6, 7, 8, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
+                  0x17, 0x18}},
+        {.name = "TROO, a byte",
+         .length = 10,
+         .code = {0xb9, 0x93, 0x00, 0x24, 0xe3, 0x10, 0x2f, 0xff, 0xff, 0x04},
+         .before = {0xff, Data, Data + 8, 1},
+         .after = {0xff, UINT64_C(0x0212131415161718), Data + 9, 0},
+         .data = {1, 2, 3, 4, 5, 6, 7, 8, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
+                  0x17, 0x18}},
+    };
+
+    RUN(Programs);
+}
+
 TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
              {"test_s390x_extract_psw", test_s390x_extract_psw},
              {"test_s390x_execute_operands", test_s390x_execute_operands},
              {"test_s390x_execute_relative", test_s390x_execute_relative},
              {"test_s390x_addressing_modes", test_s390x_addressing_modes},
+             {"test_s390x_long_operands", test_s390x_long_operands},
              {NULL, NULL}};

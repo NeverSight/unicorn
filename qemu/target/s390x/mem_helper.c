@@ -818,18 +818,9 @@ static inline uint64_t wrap_length32(CPUS390XState *env, uint64_t length)
     return length;
 }
 
-static inline uint64_t wrap_length31(CPUS390XState *env, uint64_t length)
-{
-    if (!(env->psw.mask & PSW_MASK_64)) {
-        /* 24-Bit and 31-Bit mode */
-        length &= 0x7fffffff;
-    }
-    return length;
-}
-
 static inline uint64_t get_length(CPUS390XState *env, int reg)
 {
-    return wrap_length31(env, env->regs[reg]);
+    return wrap_length32(env, env->regs[reg]);
 }
 
 static inline void set_length(CPUS390XState *env, int reg, uint64_t length)
@@ -927,6 +918,9 @@ uint64_t HELPER(clst)(CPUS390XState *env, uint64_t c, uint64_t s1, uint64_t s2)
     uintptr_t ra = GETPC();
     uint32_t len;
 
+    if (c & 0xffffff00u) {
+        tcg_s390_program_interrupt(env, PGM_SPECIFICATION, ra);
+    }
     c = c & 0xff;
     s1 = wrap_address(env, s1);
     s2 = wrap_address(env, s2);
@@ -1755,7 +1749,7 @@ void HELPER(tre)(CPUS390XState *env, uint32_t r1, uint32_t r2)
     const uint8_t end = env->regs[0] & 0xff;
     const uint64_t trans = get_address(env, r2);
     uint64_t array = get_address(env, r1);
-    uint64_t len = wrap_length32(env, env->regs[r1 + 1]);
+    uint64_t len = get_length(env, r1 + 1);
     uint32_t cc = 0;
     int i;
 
@@ -1845,7 +1839,7 @@ uint32_t HELPER(trXX)(CPUS390XState *env, uint32_t r1, uint32_t r2,
     uint64_t dst = get_address(env, r1);
     uint64_t len = get_length(env, r1 + 1);
     uint64_t src = get_address(env, r2);
-    uint32_t cc = 3;
+    uint32_t cc = 0;
     int i;
 
     /* The lower address bits of TBL are ignored.  For TROO, TROT, it's
@@ -1861,10 +1855,17 @@ uint32_t HELPER(trXX)(CPUS390XState *env, uint32_t r1, uint32_t r2,
 
     /* Lest we fail to service interrupts in a timely manner, */
     /* limit the amount of work we're willing to do.   */
-    for (i = 0; i < 0x2000; i++) {
-        uint16_t sval = cpu_ldusize_data_ra(env, src, ssize, ra);
-        uint64_t tble = tbl + (sval * dsize);
-        uint16_t dval = cpu_ldusize_data_ra(env, tble, dsize, ra);
+    for (i = 0; len != 0; i++) {
+        uint16_t sval, dval;
+        uint64_t tble;
+
+        if (i == 0x2000) {
+            cc = 3;
+            break;
+        }
+        sval = cpu_ldusize_data_ra(env, src, ssize, ra);
+        tble = tbl + (sval * dsize);
+        dval = cpu_ldusize_data_ra(env, tble, dsize, ra);
         if (dval == tst) {
             cc = 1;
             break;
@@ -1874,11 +1875,6 @@ uint32_t HELPER(trXX)(CPUS390XState *env, uint32_t r1, uint32_t r2,
         len -= ssize;
         src += ssize;
         dst += dsize;
-
-        if (len == 0) {
-            cc = 0;
-            break;
-        }
     }
 
     set_address(env, r1, dst);
@@ -2862,7 +2858,7 @@ static int decode_utf8(CPUS390XState *env, uint64_t addr, uint64_t ilen,
         if (enh_check
             && ((s1 & 0xc0) != 0x80
                 || (s2 & 0xc0) != 0x80
-                || c < 0x1000
+                || c < 0x800
                 || (c >= 0xd800 && c <= 0xdfff))) {
             return 2;
         }
