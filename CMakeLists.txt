@@ -1349,6 +1349,7 @@ if(UNICORN_HAS_X86)
         test_x86_amd_forms
         test_x86_tasks
         test_x86_system
+        test_x86_levels
     )
 endif()
 if(UNICORN_HAS_ARM)

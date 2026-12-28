@@ -17,7 +17,7 @@
  * state begins at a cache line; MXCSR for SSE instructions that the host
  * executes; MPX in use is no part of the block's key.
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
- * code segment: cs_key and what is worked out from it.
+ * code segment: cs_key and what is worked out from it; x86_seg_bounds_of.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2768,13 +2768,12 @@ static inline void x86_seg_bounds_set(X86SegBounds *bounds, bool allowed,
     }
 }
 
-/* Works out the bounds of a segment register from its cache. */
-static inline void x86_seg_bounds_update(CPUX86State *env, int seg_reg)
+/* Works out the bounds of a segment from the limit and the flags of its
+ * cache. */
+static inline void x86_seg_bounds_of(X86SegBounds bounds[X86_SEG_BOUNDS],
+                                     uint32_t limit, uint32_t flags)
 {
-    const SegmentCache *sc = &env->segs[seg_reg];
-    X86SegBounds *bounds = env->seg_bounds[seg_reg];
-    const uint32_t flags = sc->flags;
-    uint64_t lo = 0, hi = sc->limit;
+    uint64_t lo = 0, hi = limit;
     bool read, write;
 
     if (!(flags & DESC_P_MASK)) {
@@ -2787,7 +2786,7 @@ static inline void x86_seg_bounds_update(CPUX86State *env, int seg_reg)
         read = true;
         write = (flags & DESC_W_MASK) != 0;
         if (flags & DESC_E_MASK) {
-            lo = (uint64_t)sc->limit + 1;
+            lo = (uint64_t)limit + 1;
             hi = (flags & DESC_B_MASK) ? 0xffffffffu : 0xffffu;
         }
     }
@@ -2802,8 +2801,15 @@ static inline void x86_seg_bounds_update(CPUX86State *env, int seg_reg)
     if (read && lo == 0) {
         bounds[X86_SEG_REAL] = bounds[X86_SEG_READ];
     } else {
-        x86_seg_bounds_set(&bounds[X86_SEG_REAL], true, 0, sc->limit);
+        x86_seg_bounds_set(&bounds[X86_SEG_REAL], true, 0, limit);
     }
+}
+
+/* Works out the bounds of a segment register from its cache. */
+static inline void x86_seg_bounds_update(CPUX86State *env, int seg_reg)
+{
+    x86_seg_bounds_of(env->seg_bounds[seg_reg], env->segs[seg_reg].limit,
+                      env->segs[seg_reg].flags);
 }
 
 /* Whether protected-mode code must treat DS, ES or SS as more than nothing:
