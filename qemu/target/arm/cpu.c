@@ -21,7 +21,8 @@
 /* Modified by NeverD contributors, 2026-12-23: M-class mode keeps the
    M-profile model chosen.
    Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line; no
-   second reset without assertions. */
+   second reset without assertions; the reset values of SCTLR; no address
+   translation instructions with an MPU. */
 
 #include "cpu.h"
 #include "internals.h"
@@ -946,7 +947,9 @@ void arm_cpu_realizefn(struct uc_struct *uc, CPUState *dev)
         set_feature(env, ARM_FEATURE_V7);
     }
     if (arm_feature(env, ARM_FEATURE_V7)) {
-        set_feature(env, ARM_FEATURE_VAPA);
+        if (!arm_feature(env, ARM_FEATURE_PMSA)) {
+            set_feature(env, ARM_FEATURE_VAPA);
+        }
         set_feature(env, ARM_FEATURE_THUMB2);
         set_feature(env, ARM_FEATURE_MPIDR);
         if (!arm_feature(env, ARM_FEATURE_M)) {
@@ -1176,7 +1179,7 @@ static void arm926_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->midr = 0x41069265;
     cpu->reset_fpsid = 0x41011090;
     cpu->ctr = 0x1dd20d2;
-    cpu->reset_sctlr = 0x00090078;
+    cpu->reset_sctlr = 0x00050078;
 
     /*
      * ARMv5 does not have the ID_ISAR registers, but we can still
@@ -1215,7 +1218,7 @@ static void arm1026_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->midr = 0x4106a262;
     cpu->reset_fpsid = 0x410110a0;
     cpu->ctr = 0x1dd20d2;
-    cpu->reset_sctlr = 0x00090078;
+    cpu->reset_sctlr = 0x00050078;
     cpu->reset_auxcr = 1;
 
     /*
@@ -1353,6 +1356,7 @@ static void arm11mpcore_initfn(struct uc_struct *uc, CPUState *obj)
     cpu->isar.mvfr0 = 0x11111111;
     cpu->isar.mvfr1 = 0x00000000;
     cpu->ctr = 0x1d192992; /* 32K icache 32K dcache */
+    cpu->reset_sctlr = 0x00054078;
     cpu->id_pfr0 = 0x111;
     cpu->id_pfr1 = 0x1;
     cpu->isar.id_dfr0 = 0;

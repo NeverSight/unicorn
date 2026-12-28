@@ -14,7 +14,8 @@
    that the API writes; the secure state has no EL2; SCTLR.A; PAN, WXN, UWXN
    and SIF in AArch32 state; the walk of the long descriptors; the size of a
    page of two stages; what address translation instructions report; the
-   illegal execution state; the registers of the debug architecture. */
+   illegal execution state; the registers of the debug architecture; the
+   identification registers of the models. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -7080,6 +7081,17 @@ void register_cp_regs_for_features(ARMCPU *cpu)
         }
         define_arm_cp_regs(cpu, v8_idregs);
         define_arm_cp_regs(cpu, v8_cp_reginfo);
+        /* The rest of the identification registers of AArch32 is reserved, and
+         * reads as zero, too. */
+        for (int crm = 3; crm < 16; crm++) {
+            ARMCPRegInfo reserved = {
+                .name = "RES_0_C0", .state = ARM_CP_STATE_AA32,
+                .cp = 15, .opc1 = 0, .crn = 0, .crm = crm, .opc2 = CP_ANY,
+                .access = PL1_R, .type = ARM_CP_CONST,
+                .accessfn = access_aa32_tid3,
+                .resetvalue = 0 };
+            define_one_arm_cp_reg(cpu, &reserved);
+        }
     }
     if (arm_feature(env, ARM_FEATURE_EL2)) {
         uint64_t vmpidr_def = mpidr_read_val(env);
@@ -7123,9 +7135,11 @@ void register_cp_regs_for_features(ARMCPU *cpu)
         /* If EL2 is missing but higher ELs are enabled, we need to
          * register the no_el2 reginfos.
          */
-        if (arm_feature(env, ARM_FEATURE_EL3)) {
+        if (arm_feature(env, ARM_FEATURE_EL3) &&
+            arm_feature(env, ARM_FEATURE_V8)) {
             /* When EL3 exists but not EL2, VPIDR and VMPIDR take the value
-             * of MIDR_EL1 and MPIDR_EL1.
+             * of MIDR_EL1 and MPIDR_EL1. Before Armv8 such a core has none of
+             * these registers.
              */
             ARMCPRegInfo vpidr_regs[] = {
                 { .name = "VPIDR_EL2", .state = ARM_CP_STATE_BOTH,
@@ -7142,9 +7156,7 @@ void register_cp_regs_for_features(ARMCPU *cpu)
             };
             define_arm_cp_regs(cpu, vpidr_regs);
             define_arm_cp_regs(cpu, el3_no_el2_cp_reginfo);
-            if (arm_feature(env, ARM_FEATURE_V8)) {
-                define_arm_cp_regs(cpu, el3_no_el2_v8_cp_reginfo);
-            }
+            define_arm_cp_regs(cpu, el3_no_el2_v8_cp_reginfo);
         }
     }
     if (arm_feature(env, ARM_FEATURE_EL3)) {
@@ -7378,8 +7390,20 @@ void register_cp_regs_for_features(ARMCPU *cpu)
         } else {
             define_arm_cp_regs(cpu, id_pre_v8_midr_cp_reginfo);
         }
+        if (arm_feature(env, ARM_FEATURE_V7VE) &&
+            !arm_feature(env, ARM_FEATURE_V8)) {
+            /* Cortex-A7 and A15 have this one of the aliases of MIDR. */
+            ARMCPRegInfo revidr = {
+                .name = "REVIDR", .cp = 15, .crn = 0, .crm = 0,
+                .opc1 = 0, .opc2 = 6, .access = PL1_R,
+                .accessfn = access_aa32_tid1,
+                .type = ARM_CP_CONST, .resetvalue = cpu->revidr
+            };
+            define_one_arm_cp_reg(cpu, &revidr);
+        }
         define_arm_cp_regs(cpu, id_cp_reginfo);
-        if (!arm_feature(env, ARM_FEATURE_PMSA)) {
+        if (arm_feature(env, ARM_FEATURE_V6) &&
+            !arm_feature(env, ARM_FEATURE_PMSA)) {
             define_one_arm_cp_reg(cpu, &id_tlbtr_reginfo);
         } else if (arm_feature(env, ARM_FEATURE_V7)) {
             define_one_arm_cp_reg(cpu, &id_mpuir_reginfo);

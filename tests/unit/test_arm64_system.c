@@ -1179,6 +1179,44 @@ static void test_arm64_double_lock(void)
     }
 }
 
+/* What tells a program about the processor */
+static void test_arm64_identification(void)
+{
+    uc_engine *uc = open_model(UC_CPU_ARM64_A53);
+    Taken taken = RUN(uc, 0xd53800c0); /* mrs x0, revidr_el1 */
+
+    TEST_CHECK(!taken.calls && read_reg(uc, UC_ARM64_REG_X0) == 0x100);
+    OK(uc_close(uc));
+
+    /* mrs x0, id_aa64mmfr0_el1: pages of 4 KB, 16 KB and 64 KB */
+    uc = open_model(UC_CPU_ARM64_MAX);
+    taken = RUN(uc, 0xd5380700);
+    TEST_CHECK(!taken.calls &&
+               (read_reg(uc, UC_ARM64_REG_X0) >> 20 & 0xfff) == 1);
+    TEST_MSG("%" PRIx64, read_reg(uc, UC_ARM64_REG_X0));
+    OK(uc_close(uc));
+}
+
+/* Half precision in AArch32 state is more than its conversions, which is what
+ * MVFR1 tells of. */
+static void test_arm64_aarch32_half_precision(void)
+{
+    /* vcadd.f32 and vcadd.f16 d0, d1, d2, #90 */
+    static const uint32_t codes[] = {0xfc910802, 0xfc810802};
+
+    for (int half = 0; half < 2; half++) {
+        uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+        Taken taken;
+
+        write_sys(uc, CPACR_EL1, 0x300000);
+        write_sys(uc, SPSR_EL1, 0x10);
+        write_sys(uc, ELR_EL1, Code + 4);
+        taken = RUN(uc, 0xd69f03e0, codes[half]); /* eret; vcadd */
+        TEST_CHECK(taken.calls == half);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
@@ -1204,4 +1242,6 @@ TEST_LIST = {
     {"test_arm64_illegal_state", test_arm64_illegal_state},
     {"test_arm64_debug_registers", test_arm64_debug_registers},
     {"test_arm64_double_lock", test_arm64_double_lock},
+    {"test_arm64_identification", test_arm64_identification},
+    {"test_arm64_aarch32_half_precision", test_arm64_aarch32_half_precision},
     {NULL, NULL}};

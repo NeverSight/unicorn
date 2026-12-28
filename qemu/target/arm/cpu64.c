@@ -24,7 +24,8 @@
    Modified by NeverD contributors, 2026-12-26: the max model has vector
    lengths.
    Modified by NeverD contributors, 2026-12-27: EL2 and EL1 are in AArch64
-   state; a CPU starts a cache line. */
+   state; a CPU starts a cache line; REVIDR of Cortex-A53; the page sizes of
+   the max model. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -105,7 +106,7 @@ static void aarch64_a53_initfn(struct uc_struct *uc, CPUState *obj)
     set_feature(&cpu->env, ARM_FEATURE_EL3);
     set_feature(&cpu->env, ARM_FEATURE_PMU);
     cpu->midr = 0x410fd034;
-    cpu->revidr = 0x00000000;
+    cpu->revidr = 0x00000100;
     cpu->reset_fpsid = 0x41034070;
     cpu->isar.mvfr0 = 0x10110222;
     cpu->isar.mvfr1 = 0x12111111;
@@ -271,6 +272,10 @@ static void aarch64_max_initfn(struct uc_struct *uc, CPUState *obj)
     t = cpu->isar.id_aa64pfr1;
     FIELD_DP64(t, ID_AA64PFR1, BT, 1, t);
     cpu->isar.id_aa64pfr1 = t;
+
+    t = cpu->isar.id_aa64mmfr0;
+    FIELD_DP64(t, ID_AA64MMFR0, TGRAN16, 1, t); /* pages of 16 KB */
+    cpu->isar.id_aa64mmfr0 = t;
 
     t = cpu->isar.id_aa64mmfr1;
     FIELD_DP64(t, ID_AA64MMFR1, HPDS, 1, t); /* HPD */

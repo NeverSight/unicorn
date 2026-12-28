@@ -26,7 +26,8 @@
    TARGET_PROTECTS_SUBPAGES; the state begins at a cache line; registers of
    wildcards are made when they are looked up; arm_is_el2_enabled; SCTLR.A in
    the flags of a block; the MMU index of an AArch32 EL3 with PAN; the illegal
-   execution state; the double lock and the claim tags. */
+   execution state; the double lock and the claim tags; half precision of
+   AArch32. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -3491,12 +3492,7 @@ static inline bool isar_feature_aa32_predinv(const ARMISARegisters *id)
 
 static inline bool isar_feature_aa32_fp16_arith(const ARMISARegisters *id)
 {
-    /*
-     * This is a placeholder for use by VCMA until the rest of
-     * the ARMv8.2-FP16 extension is implemented for aa32 mode.
-     * At which point we can properly set and check MVFR1.FPHP.
-     */
-    return FIELD_EX64(id->id_aa64pfr0, ID_AA64PFR0, FP) == 1;
+    return FIELD_EX32(id->mvfr1, MVFR1, FPHP) >= 3;
 }
 
 static inline bool isar_feature_aa32_vfp_simd(const ARMISARegisters *id)

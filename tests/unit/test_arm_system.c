@@ -1252,6 +1252,37 @@ static void test_arm_double_lock(void)
     }
 }
 
+/* The registers that identify a model, and those that it has none of */
+static void test_arm_model_registers(void)
+{
+    enum { Mon = 0x1d6 };
+    static const Register registers[] = {
+        /* reserved identification registers of Armv8 */
+        {"c0, c3, 0", UC_CPU_ARM_MAX, 0xee100f13, Svc, 0},
+        {"c0, c15, 7", UC_CPU_ARM_MAX, 0xee100fff, Svc, 0},
+        {"c0, c3, 0", UC_CPU_ARM_CORTEX_A15, 0xee100f13, Svc, 0},
+        /* TLBTR came with Armv6. */
+        {"TLBTR", UC_CPU_ARM_926, 0xee100f70, Svc, 0x41069265},
+        {"TLBTR", UC_CPU_ARM_CORTEX_A15, 0xee100f70, Svc, 0},
+        /* The older cores read the MIDR there. */
+        {"REVIDR", UC_CPU_ARM_CORTEX_A7, 0xee100fd0, Svc, 0},
+        {"REVIDR", UC_CPU_ARM_CORTEX_A15, 0xee100fd0, Svc, 0},
+        {"REVIDR", UC_CPU_ARM_CORTEX_A8, 0xee100fd0, Svc, 0x410fc080},
+        /* no translation, so no result of one */
+        {"PAR", UC_CPU_ARM_CORTEX_R5, 0xee170f14, Svc, 0, true},
+        {"PAR", UC_CPU_ARM_CORTEX_A8, 0xee170f14, Svc, 0},
+        /* registers of a mode that the core has not */
+        {"HCR", UC_CPU_ARM_CORTEX_A9, 0xee910f11, Mon, 0, true},
+        {"HCR", UC_CPU_ARM_CORTEX_A15, 0xee910f11, Mon, 0},
+        /* after a reset */
+        {"SCTLR", UC_CPU_ARM_926, 0xee110f10, Svc, 0x00050078},
+        {"SCTLR", UC_CPU_ARM_1026, 0xee110f10, Svc, 0x00050078},
+        {"SCTLR", UC_CPU_ARM_11MPCORE, 0xee110f10, Svc, 0x00054078},
+    };
+
+    check_registers(registers, COUNT(registers));
+}
+
 TEST_LIST = {
     {"test_arm_domain_fault_from_hyp", test_arm_domain_fault_from_hyp},
     {"test_arm_cpsr_modes", test_arm_cpsr_modes},
@@ -1276,4 +1307,5 @@ TEST_LIST = {
     {"test_arm_illegal_state", test_arm_illegal_state},
     {"test_arm_debug_registers", test_arm_debug_registers},
     {"test_arm_double_lock", test_arm_double_lock},
+    {"test_arm_model_registers", test_arm_model_registers},
     {NULL, NULL}};
