@@ -12,6 +12,10 @@
  *  Modified by NeverD contributors, 2026-12-26: what overlapping operands
  *  hold after a move does not depend on hooks; COMPARE AND SWAP AND STORE
  *  stores a byte at any address.
+ *  Modified by NeverD contributors, 2026-12-27: the operands and the address
+ *  of what EXECUTE executes; lengths of 32 bits; characters of three bytes;
+ *  translations of nothing; LOAD REAL ADDRESS; storage keys; the access keys
+ *  of the problem state; TEST PROTECTION.
  *  Modified by NeverD contributors, 2026-12-27: the type of a physical
  *  address; the memory of an operand may go away while another one is
  *  accessed; AND, OR, EXCLUSIVE OR, MOVE NUMERICS and MOVE ZONES take 8
@@ -2640,8 +2644,16 @@ void HELPER(stpq_parallel)(CPUS390XState *env, uint64_t addr,
 */
 void HELPER(ex)(CPUS390XState *env, uint32_t ilen, uint64_t r1, uint64_t addr)
 {
-    uint64_t insn = cpu_lduw_code(env, addr);
-    uint8_t opc = insn >> 8;
+    uint64_t insn;
+    uint8_t opc;
+
+    /* EXECUTE RELATIVE LONG cannot have an odd address. */
+    if (addr & 1) {
+        tcg_s390_program_interrupt(env, PGM_SPECIFICATION, GETPC());
+    }
+
+    insn = cpu_lduw_code(env, addr);
+    opc = insn >> 8;
 
     /* Or in the contents of R1[56:63].  */
     insn |= r1 & 0xff;
@@ -2683,8 +2695,8 @@ void HELPER(ex)(CPUS390XState *env, uint32_t ilen, uint64_t r1, uint64_t addr)
             uint32_t d1 = extract64(insn, 32, 12);
             uint32_t b2 = extract64(insn, 28, 4);
             uint32_t d2 = extract64(insn, 16, 12);
-            uint64_t a1 = wrap_address(env, env->regs[b1] + d1);
-            uint64_t a2 = wrap_address(env, env->regs[b2] + d2);
+            uint64_t a1 = wrap_address(env, (b1 ? env->regs[b1] : 0) + d1);
+            uint64_t a2 = wrap_address(env, (b2 ? env->regs[b2] : 0) + d2);
 
             env->cc_op = helper(env, l, a1, a2, 0);
             env->psw.addr += ilen;
@@ -2702,6 +2714,7 @@ void HELPER(ex)(CPUS390XState *env, uint32_t ilen, uint64_t r1, uint64_t addr)
        that ex_value is non-zero, which flags that we are in a state
        that requires such execution.  */
     env->ex_value = insn | ilen;
+    env->ex_target = addr;
 }
 
 uint32_t HELPER(mvcos)(CPUS390XState *env, uint64_t dest, uint64_t src,

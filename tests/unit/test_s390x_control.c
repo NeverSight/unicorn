@@ -204,6 +204,100 @@ static void test_s390x_extract_psw(void)
     RUN(Programs);
 }
 
+/* What EXECUTE makes of base registers and addresses, and instructions at odd
+ * addresses, which there are none of. */
+static void test_s390x_execute_operands(void)
+{
+    static const struct program Programs[] = {
+        /* EX %r0,0(%r4): MVC 0x900(8),8(%r4), and LG %r1,0x900 */
+        {.name = "a first operand without a base",
+         .length = 10,
+         .code = {0x44, 0x00, 0x40, 0x00, 0xe3, 0x10, 0x09, 0x00, 0x00, 0x04},
+         .before = {0x100},
+         .after = {0x100, UINT64_C(0x1122334455667788)},
+         .data = {0xd2, 0x07, 0x09, 0x00, 0x40, 0x08, 0, 0, 0x11, 0x22, 0x33,
+                  0x44, 0x55, 0x66, 0x77, 0x88}},
+        /* EX %r0,0(%r4): MVC 8(8,%r4),0x900, and LG %r1,8(%r4) */
+        {.name = "a second operand without a base",
+         .length = 10,
+         .code = {0x44, 0x00, 0x40, 0x00, 0xe3, 0x10, 0x40, 0x08, 0x00, 0x04},
+         .before = {Data - 0x900},
+         .after = {Data - 0x900},
+         .data = {0xd2, 0x07, 0x40, 0x08, 0x09, 0x00, 0, 0, 0x11, 0x22}},
+        /* EX %r0,1(%r4) */
+        {.name = "a target at an odd address",
+         .length = 4,
+         .code = {0x44, 0x00, 0x40, 0x01},
+         .data = {0x00, 0x07, 0x07, 0x07, 0x07},
+         .end = Code,
+         .exception = true},
+        /* BR %r2 */
+        {.name = "a branch to an odd address",
+         .length = 2,
+         .code = {0x07, 0xf2},
+         .before = {0, 0, Data + 1},
+         .after = {0, 0, Data + 1},
+         .data = {0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07},
+         .end = Data + 1,
+         .until = Data + 5,
+         .exception = true},
+    };
+
+    RUN(Programs);
+}
+
+/* EX %r0,0(%r4) of what is counted from the address of the instruction: that
+ * of the target, not of the EXECUTE. */
+static void test_s390x_execute_relative(void)
+{
+    static const struct program Programs[] = {
+        {.name = "BRC",
+         .length = 4,
+         .code = {0x44, 0x00, 0x40, 0x00},
+         .data = {0xa7, 0xf4, 0x00, 0x08},
+         .end = Data + 16},
+        {.name = "BRC, not taken",
+         .length = 4,
+         .code = {0x44, 0x00, 0x40, 0x00},
+         .data = {0xa7, 0x74, 0x00, 0x08}},
+        {.name = "BRAS",
+         .length = 4,
+         .code = {0x44, 0x00, 0x40, 0x00},
+         .after = {0, Code + 4},
+         .data = {0xa7, 0x15, 0x00, 0x08},
+         .end = Data + 16},
+        {.name = "BRCT",
+         .length = 4,
+         .code = {0x44, 0x00, 0x40, 0x00},
+         .before = {0, 5},
+         .after = {0, 4},
+         .data = {0xa7, 0x16, 0x00, 0x08},
+         .end = Data + 16},
+        {.name = "CGIJ",
+         .length = 4,
+         .code = {0x44, 0x00, 0x40, 0x00},
+         .before = {0, 5},
+         .after = {0, 5},
+         .data = {0xec, 0x18, 0x00, 0x08, 0x05, 0x7c},
+         .end = Data + 16},
+        {.name = "LARL",
+         .length = 4,
+         .code = {0x44, 0x00, 0x40, 0x00},
+         .after = {0, Data - 2},
+         .data = {0xc0, 0x10, 0xff, 0xff, 0xff, 0xff}},
+        {.name = "LGRL",
+         .length = 4,
+         .code = {0x44, 0x00, 0x40, 0x00},
+         .after = {0, UINT64_C(0x1122334455667788)},
+         .data = {0xc4, 0x18, 0, 0, 0, 4, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x55,
+                  0x66, 0x77, 0x88}},
+    };
+
+    RUN(Programs);
+}
+
 TEST_LIST = {{"test_s390x_overflow", test_s390x_overflow},
              {"test_s390x_extract_psw", test_s390x_extract_psw},
+             {"test_s390x_execute_operands", test_s390x_execute_operands},
+             {"test_s390x_execute_relative", test_s390x_execute_relative},
              {NULL, NULL}};

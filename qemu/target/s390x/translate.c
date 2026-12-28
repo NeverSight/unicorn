@@ -34,7 +34,7 @@
    into the next page begins a block; the condition codes of the I/O
    instructions; the registers of CDSG have even numbers.
    Modified by NeverD contributors, 2026-12-27: the access-register mode; the
-   condition code in what EXTRACT PSW stores. */
+   condition code in what EXTRACT PSW stores; odd instruction addresses. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -1272,6 +1272,20 @@ static DisasJumpType help_goto_direct(DisasContext *s, uint64_t dest)
     }
 }
 
+/* What a relative operand or branch of the target of an EXECUTE is about. It
+ * is counted from the address of the target, which the block, one for all
+ * addresses that have the same instruction, does not know. */
+static TCGv_i64 relative_to_ex_target(DisasContext *s, int64_t halfwords)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv_i64 address = tcg_temp_new_i64(tcg_ctx);
+
+    tcg_gen_ld_i64(tcg_ctx, address, tcg_ctx->cpu_env,
+                   offsetof(CPUS390XState, ex_target));
+    gen_addi_and_wrap_i64(s, address, address, halfwords * 2);
+    return address;
+}
+
 static DisasJumpType help_branch(DisasContext *s, DisasCompare *c,
                                  bool is_imm, int imm, TCGv_i64 cdest)
 {
@@ -1284,6 +1298,10 @@ static DisasJumpType help_branch(DisasContext *s, DisasCompare *c,
     if (c->cond == TCG_COND_NEVER) {
         ret = DISAS_NEXT;
         goto egress;
+    }
+    if (is_imm && unlikely(s->ex_value)) {
+        cdest = relative_to_ex_target(s, imm);
+        is_imm = false;
     }
     if (is_imm) {
         if (dest == s->pc_tmp) {
@@ -1621,6 +1639,12 @@ static DisasJumpType op_basi(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     pc_to_link_info(tcg_ctx, o->out, s, s->pc_tmp);
+    if (unlikely(s->ex_value)) {
+        tcg_gen_mov_i64(tcg_ctx, tcg_ctx->psw_addr,
+                        relative_to_ex_target(s, get_field(s, i2)));
+        per_branch(s, false);
+        return DISAS_PC_UPDATED;
+    }
     return help_goto_direct(s, s->base.pc_next + (int64_t)get_field(s, i2) * 2);
 }
 
@@ -6441,6 +6465,11 @@ static void in2_a2(DisasContext *s, DisasOps *o)
 static void in2_ri2(DisasContext *s, DisasOps *o)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    if (unlikely(s->ex_value)) {
+        o->in2 = relative_to_ex_target(s, get_field(s, i2));
+        return;
+    }
     o->in2 = tcg_const_i64(tcg_ctx, s->base.pc_next + (int64_t)get_field(s, i2) * 2);
 }
 #define SPEC_in2_ri2 0
@@ -7024,6 +7053,18 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
     const DisasInsn *insn;
     DisasJumpType ret = DISAS_NEXT;
     DisasOps o = { 0 };
+
+    /* A branch to an odd address is complete: there, before anything is
+     * fetched, is the exception. */
+    if (unlikely(s->base.pc_next & 1) && !s->ex_value) {
+        s->ilen = 2;
+        s->pc_tmp = s->base.pc_next + s->ilen;
+        tcg_gen_insn_start(tcg_ctx, s->base.pc_next, s->cc_op, s->ilen);
+        s->insn_start = tcg_last_op(tcg_ctx);
+        uc_insn_start(tcg_ctx);
+        gen_program_exception(s, PGM_SPECIFICATION);
+        return DISAS_NORETURN;
+    }
 
     /* Search for the insn in the table.  */
     insn = extract_insn(env, s);
