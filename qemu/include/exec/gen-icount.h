@@ -1,6 +1,8 @@
 /* Modified by NeverD contributors, 2026-12-19: x86 block entry checks. */
 /* Modified by NeverD contributors, 2026-12-25: the checks at the start of a
- * block, on every target. */
+ * block, on every target.
+ * Modified by NeverD contributors, 2026-12-29: the question at the start of a
+ * block is one operation. */
 #ifndef GEN_ICOUNT_H
 #define GEN_ICOUNT_H
 
@@ -80,7 +82,15 @@ static inline void gen_tb_end(TCGContext *tcg_ctx, TranslationBlock *tb, int num
         tcg_set_insn_param(tcg_ctx->icount_start_insn, 1, num_insns);
     }
 
-    tcg_gen_exit_tb(tcg_ctx, tb, TB_EXIT_REQUESTED);
+    /* Nothing comes here behind an exit. */
+    switch (tcg_last_op(tcg_ctx)->opc) {
+    case INDEX_op_exit_tb:
+    case INDEX_op_goto_ptr:
+        break;
+    default:
+        tcg_gen_exit_tb(tcg_ctx, tb, TB_EXIT_REQUESTED);
+        break;
+    }
 }
 
 #endif

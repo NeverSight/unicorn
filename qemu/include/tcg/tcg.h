@@ -16,7 +16,8 @@
  * which block it leaves; the blocks that were dropped while they ran; the page
  * of code that is open; what a slow path stores and loads; x86_br_same; exits
  * from the middle of a block; what a loop keeps in registers, and the next use
- * of a value; the result of INC and DEC on top of other flags.
+ * of a value; the result of INC and DEC on top of other flags; the registers
+ * that hold something.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -543,9 +544,13 @@ typedef struct TCGTemp {
     unsigned int temp_allocated:1;
     /* It is in const_globals. */
     unsigned int const_listed:1;
+
     /* The next operation that reads or writes it, by the number of those from
        there to the end of the block, or 0. */
-    unsigned int next_use:16;
+    uint32_t next_use;
+    /* For liveness_pass_1: how many of the operations that take registers away
+       its preferences know of, see la_crossed(). */
+    uint32_t crossed;
 
     tcg_target_long val;
     struct TCGTemp *mem_base;
@@ -589,18 +594,18 @@ typedef struct TCGOp {
     /* Lifetime data of the operands.  */
     unsigned life   : 16;       /* 32 */
 
-    /* Next and previous opcodes.  */
-    QTAILQ_ENTRY(TCGOp) link;
-
-    /* Arguments for the opcode.  */
-    TCGArg args[MAX_OPC_PARAM];
-
     /* Register preferences for the output(s).  */
     TCGRegSet output_pref[2];
 
     /* What becomes of next_use of its operands. A call has more of them, for
        which nothing is known. */
     uint16_t next_use[6];
+
+    /* Next and previous opcodes.  */
+    QTAILQ_ENTRY(TCGOp) link;
+
+    /* Arguments for the opcode.  */
+    TCGArg args[MAX_OPC_PARAM];
 } TCGOp;
 
 #define TCGOP_CALLI(X)    (X)->param1
@@ -855,6 +860,19 @@ struct TCGContext {
     /* Tells which temporary holds a given register.
        It does not take into account fixed registers */
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
+    TCGRegSet held_regs; /* those of them that are not NULL */
+
+    /* tcg_optimize() has seen something that no path leads to. */
+    bool has_unreachable;
+
+    /* liveness_pass_1: the calls and accesses behind the present operation,
+     * and the numbers of the last ones in the order of the pass. */
+    uint32_t nb_crossed, crossed_call, crossed_access;
+    /* Globals written since the last access in that order, which nothing may
+     * read behind it. NB_WRITTEN is larger than the list if it has not taken
+     * all of them. */
+    unsigned nb_written;
+    uint16_t written[32];
 
     /* Hosts of 64 bits whose 32-bit instructions clear the upper half of the
      * register that they write: the last instruction that ends at NARROW_END

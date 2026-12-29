@@ -8,7 +8,8 @@
  * access may have written to a global is not assumed to be known.
  * Modified by NeverD contributors, 2026-12-29: a list of the globals about
  * which something is known; what is known of registers of the guest ends at an
- * access; a branch out of a block forgets nothing.
+ * access; a branch out of a block forgets nothing; whether a block has
+ * operations that nothing reaches.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -643,6 +644,10 @@ void tcg_optimize(TCGContext *s)
 {
     TCGOp *op, *op_next, *prev_mb = NULL;
     OptKnown known;
+    /* No way leads from the last operation to this one, but perhaps one to
+     * this label. */
+    bool ended = false;
+    const TCGLabel *branch = NULL;
 
     /* Array VALS has an element for each temp.
        If this temp holds a constant then its value is kept in VALS' element.
@@ -653,6 +658,7 @@ void tcg_optimize(TCGContext *s)
     known.infos = tcg_malloc(s, sizeof(struct tcg_temp_info) * s->nb_temps);
     known.block = OPT_FIRST_BLOCK;
     known.nb_globals = 0;
+    s->has_unreachable = false;
 
     QTAILQ_FOREACH_SAFE(op, &s->ops, link, op_next) {
         tcg_target_ulong mask, partmask, affected;
@@ -663,9 +669,19 @@ void tcg_optimize(TCGContext *s)
 
         /* Most operations are these, and all that follows has nothing else
          * to say about them. */
-        switch (opc) {
-        case INDEX_op_insn_start:
+        if (opc == INDEX_op_insn_start) {
             continue;
+        }
+        if (unlikely(ended)) {
+            ended = false;
+            /* It may be all that branches to the label behind it. */
+            if (opc != INDEX_op_set_label ||
+                arg_label(op->args[0]) == branch) {
+                s->has_unreachable = true;
+            }
+            branch = NULL;
+        }
+        switch (opc) {
         case INDEX_op_discard:
             init_arg_info(&known, op->args[0]);
             reset_temp(op->args[0]);
@@ -717,12 +733,23 @@ void tcg_optimize(TCGContext *s)
 
         mask = -1;
         switch (opc) {
-        case INDEX_op_call:
-        case INDEX_op_reload_globals:
         case INDEX_op_set_label:
-        case INDEX_op_goto_tb:
+            if (arg_label(op->args[0])->refs == 0) {
+                s->has_unreachable = true;
+            }
+            goto known_operands;
+        case INDEX_op_br:
+            branch = arg_label(op->args[0]);
+            /* fall through */
         case INDEX_op_exit_tb:
         case INDEX_op_goto_ptr:
+            ended = true;
+            goto known_operands;
+        case INDEX_op_call:
+            ended = op->args[nb_oargs + nb_iargs + 1] & TCG_CALL_NO_RETURN;
+            goto known_operands;
+        case INDEX_op_reload_globals:
+        case INDEX_op_goto_tb:
         CASE_OP_32_64(ld):
         CASE_OP_32_64(st):
         CASE_OP_32_64(qemu_st):
@@ -1324,6 +1351,7 @@ void tcg_optimize(TCGContext *s)
             if (tmp != 2) {
                 if (tmp) {
                     forget_temps(&known);
+                    s->has_unreachable = true;
                     op->opc = INDEX_op_br;
                     op->args[0] = op->args[3];
                 } else {
@@ -1407,6 +1435,7 @@ void tcg_optimize(TCGContext *s)
                 if (tmp) {
             do_brcond_true:
                     forget_temps(&known);
+                    s->has_unreachable = true;
                     op->opc = INDEX_op_br;
                     op->args[0] = op->args[5];
                 } else {

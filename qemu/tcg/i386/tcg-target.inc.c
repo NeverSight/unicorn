@@ -15,7 +15,8 @@
  * Modified by NeverD contributors, 2026-12-29: slow paths store and load the
  * registers of the guest; a branch that compares its target with a word of the
  * block, and is linked itself; exits from the middle of a block; the ends of a
- * loop; no zero extension follows a MOVZX.
+ * loop; no zero extension follows a MOVZX; loads and stores of the CPU state
+ * are written at once.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -600,6 +601,16 @@ static void tcg_out_opc(TCGContext *s, int opc, int r, int rm, int x)
 {
     int rex;
 
+    if (likely((opc & ~(P_REXW | 0xff)) == 0)) {
+        rex = (opc & P_REXW ? 8 : 0) | (r & 8) >> 1 | (x & 8) >> 2 |
+              (rm & 8) >> 3;
+        if (rex) {
+            tcg_out8(s, (uint8_t)(rex | 0x40));
+        }
+        tcg_out8(s, opc);
+        return;
+    }
+
     if (opc & P_GS) {
         tcg_out8(s, 0x65);
     }
@@ -828,11 +839,40 @@ static void tcg_out_vex_modrm_sib_offset(TCGContext *s, int opc, int r, int v,
     tcg_out_sib_offset(s, r, rm, index, shift, offset);
 }
 
+/* Loads and stores of the CPU state have nearly all this form: a one-byte
+ * opcode, perhaps with REX, and a base that needs no SIB byte. They are
+ * written in one piece, which can reach behind the instruction. */
+static void tcg_out_plain_offset(TCGContext *s, int opc, int r, int rm,
+                                 intptr_t offset)
+{
+    const unsigned rex = 0x40 | (opc & P_REXW ? 8 : 0) | (r & 8) >> 1 |
+                         (rm & 8) >> 3;
+    const unsigned skip = rex == 0x40;
+    unsigned mod = 0x80, len = 7;
+    uint64_t insn;
+
+    if (offset == (int8_t)offset) {
+        mod = offset == 0 && LOWREGMASK(rm) != TCG_REG_EBP ? 0 : 0x40;
+        len = mod ? 4 : 3;
+    }
+    insn = rex | (opc & 0xff) << 8 |
+           (mod | LOWREGMASK(r) << 3 | LOWREGMASK(rm)) << 16 |
+           (uint64_t)(uint32_t)offset << 24;
+    insn >>= skip * 8;
+    memcpy(s->code_ptr, &insn, sizeof(insn));
+    s->code_ptr += len - skip;
+}
+
 /* A simplification of the above with no index or shift.  */
 static inline void tcg_out_modrm_offset(TCGContext *s, int opc, int r,
                                         int rm, intptr_t offset)
 {
-    tcg_out_modrm_sib_offset(s, opc, r, rm, -1, 0, offset);
+    if ((opc & ~(P_REXW | 0xff)) == 0 && rm >= 0 &&
+        LOWREGMASK(rm) != TCG_REG_ESP) {
+        tcg_out_plain_offset(s, opc, r, rm, offset);
+    } else {
+        tcg_out_modrm_sib_offset(s, opc, r, rm, -1, 0, offset);
+    }
 }
 
 static inline void tcg_out_vex_modrm_offset(TCGContext *s, int opc, int r,
