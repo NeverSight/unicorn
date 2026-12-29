@@ -2712,9 +2712,9 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
     case INDEX_op_goto_tb:
         if (s->tb_jmp_insn_offset) {
 #ifdef TCG_TARGET_HAS_TB_PREFIX
-            /* The guarded prefix and canonical path both commit EIP
-             * before chaining. Reuse the prefix jump (one opcode byte
-             * before the aligned displacement) and its reset stub. */
+            /* The guarded prefix has the jump of this exit, one opcode byte
+             * before the aligned displacement. What stands behind it, for as
+             * long as it is not linked, is right for both of them. */
             if (a0 == 0 && s->tb_jmp_reset_offset[0] != TB_JMP_RESET_OFFSET_INVALID) {
                 tcg_out_branch(s, 0,
                                s->code_buf + s->tb_jmp_insn_offset[a0] - 1);

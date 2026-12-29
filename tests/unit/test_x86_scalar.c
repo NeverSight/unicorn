@@ -5357,6 +5357,85 @@ static void test_indirect_register_loop(void)
     }
 }
 
+/* A block of register operations that ends with a register jump has a guarded
+ * form in front of it, and both leave by one jump. Take away what that one is
+ * linked to, and let the next run begin with something that the guard refuses:
+ * other flags than those that INC found last time, a list of exits, or an end
+ * on the other side of the block. */
+static void test_indirect_unlinked(void)
+{
+    enum {
+        Low = Code + 0x40,
+        Source = Code + 0x100,
+        Near = Code + 0x200,
+        High = Code + 0x300,
+        Turns = 200,
+        Rewrite = 0,
+        Remove,
+        Flush,
+        Losses,
+        Flags = 0,
+        List,
+        Side,
+        Guards
+    };
+    static const uint8_t bodies[][2] = {{0xff, 0xc3}, {0x01, 0xf3}};
+
+    for (unsigned c = 0; c < 2 * 2 * 2 * Guards * Losses; ++c) {
+        const bool wide = c & 1, add = c & 2;
+        const uint32_t target = c & 4 ? Data : Near;
+        const unsigned guard = c / 8 % Guards, loss = c / 8 / Guards;
+        const int ip = wide ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+        uint32_t step = add ? 3 : 1;
+        uc_engine *uc;
+
+        TEST_CASE_("%d bits, body %u, target 0x%x, guard %u, loss %u",
+                   wide ? 64 : 32, add, target, guard, loss);
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Source, bodies[add], 2));
+        OK(uc_mem_write(uc, Source + 2, "\xff\xe0", 2)); /* jmp eax */
+        for (unsigned run = 0; run < 4; ++run) {
+            const uint64_t end = guard == Side && run & 1 ? Low : High;
+            uint32_t eax = target, ebx = 0, ecx = Turns, edx = end;
+
+            if (run == 0 || loss == Rewrite) {
+                /* sub ecx, 1 or dec ecx / jne Source / jmp edx */
+                uint8_t code[] = {0x83, 0xe9, 1, 0x0f, 0x85, 0,
+                                  0,    0,    0, 0xff, 0xe2};
+                const unsigned skip = run & 1;
+                const uint32_t back = Source - (target + 9 - skip);
+
+                if (skip) {
+                    code[1] = 0xff;
+                    code[2] = 0xc9;
+                }
+                memcpy(code + 5, &back, sizeof(back));
+                OK(uc_mem_write(uc, target, code + skip, sizeof(code) - skip));
+            } else if (loss == Remove) {
+                OK(uc_ctl_remove_cache(uc, target, target + 1));
+            } else {
+                OK(uc_ctl_flush_tlb(uc));
+            }
+            if (guard == List && run == 1) {
+                OK(uc_ctl_exits_enable(uc));
+                OK(uc_ctl_set_exits(uc, (uint64_t *)&end, 1));
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+            OK(uc_reg_write(uc, UC_X86_REG_EBX, &ebx));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+            OK(uc_reg_write(uc, UC_X86_REG_EDX, &edx));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &step));
+            OK(uc_emu_start(uc, Source, end, 0, 0));
+            TEST_CHECK(read_reg(uc, ip, wide) == end);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_EBX, false) == Turns * step);
+            TEST_CHECK(read_reg(uc, UC_X86_REG_ECX, false) == 0);
+        }
+        OK(uc_close(uc));
+    }
+}
+
 static void test_indirect_long_register_block(void)
 {
     /* DEC R8, jump over padding, then enough MOVABS instructions to
@@ -6385,6 +6464,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"forward_countdown_fault", test_forward_countdown_fault},
              {"countdown_sums", test_countdown_sums},
              {"indirect_register_loop", test_indirect_register_loop},
+             {"indirect_unlinked", test_indirect_unlinked},
              {"indirect_long_register_block", test_indirect_long_register_block},
              {"indirect_call_operand", test_indirect_call_operand},
              {"indirect_carry", test_indirect_carry},
