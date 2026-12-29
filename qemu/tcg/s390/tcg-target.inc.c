@@ -1,6 +1,7 @@
 /*
  * Tiny Code Generator for QEMU
  * Modified by NeverD contributors, 2026-12-19: per-page observer checks.
+ * Modified by NeverD contributors, 2026-12-28: operands of several parts.
  *
  * Copyright (c) 2009 Ulrich Hecht <uli@suse.de>
  * Copyright (c) 2009 Alexander Graf <agraf@suse.de>
@@ -1551,7 +1552,7 @@ static TCGReg tcg_out_tlb_read(TCGContext *s, TCGReg addr_reg, MemOp opc,
 #ifdef TARGET_ARM
     struct uc_struct *uc = s->uc;
 #endif
-    unsigned s_bits = opc & MO_SIZE;
+    unsigned s_bits = memop_span_bits(opc);
     unsigned a_bits = get_alignment_bits(opc);
     unsigned s_mask = (1 << s_bits) - 1;
     unsigned a_mask = (1 << a_bits) - 1;

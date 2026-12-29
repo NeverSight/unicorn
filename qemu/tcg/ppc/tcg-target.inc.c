@@ -1,6 +1,7 @@
 /*
  * Tiny Code Generator for QEMU
  * Modified by NeverD contributors, 2026-12-19: per-page observer checks.
+ * Modified by NeverD contributors, 2026-12-28: operands of several parts.
  *
  * Copyright (c) 2008 Fabrice Bellard
  *
@@ -1896,7 +1897,7 @@ static TCGReg tcg_out_tlb_read(TCGContext *s, MemOp opc,
     int fast_off = TLB_MASK_TABLE_OFS(mem_index);
     int mask_off = fast_off + offsetof(CPUTLBDescFast, mask);
     int table_off = fast_off + offsetof(CPUTLBDescFast, table);
-    unsigned s_bits = opc & MO_SIZE;
+    unsigned s_bits = memop_span_bits(opc);
     unsigned a_bits = get_alignment_bits(opc);
 
     /* Load tlb_mask[mmu_idx] and tlb_table[mmu_idx].  */

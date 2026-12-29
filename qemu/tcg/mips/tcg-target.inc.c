@@ -23,6 +23,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
+/* Modified by NeverD contributors, 2026-12-28: operands of several parts. */
 
 #ifdef HOST_WORDS_BIGENDIAN
 # define MIPS_BE  1
@@ -1219,7 +1220,7 @@ static void tcg_out_tlb_load(TCGContext *s, TCGReg base, TCGReg addrl,
     struct uc_struct *uc = s->uc;
 #endif
     MemOp opc = get_memop(oi);
-    unsigned s_bits = opc & MO_SIZE;
+    unsigned s_bits = memop_span_bits(opc);
     unsigned a_bits = get_alignment_bits(opc);
     int mem_index = get_mmuidx(oi);
     int fast_off = TLB_MASK_TABLE_OFS(mem_index);

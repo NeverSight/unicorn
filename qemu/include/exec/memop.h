@@ -3,7 +3,8 @@
  *
  * Modified by NeverD contributors, 2026-12-27: the loads of
  * instructions that store where they load.
- * Modified by NeverD contributors, 2026-12-28: what MO_RMW means for x86.
+ * Modified by NeverD contributors, 2026-12-28: what MO_RMW means for x86;
+ * every backend knows MO_SPAN.
  *
  * Authors:
  *  Richard Henderson <rth@twiddle.net>
@@ -92,12 +93,10 @@ typedef enum MemOp {
     /*
      * MO_SPAN_* marks the first part of a wider operand that the target
      * loads or stores in parts: the operand covers 1 << memop_span_bits()
-     * bytes from this part's address. The inline fast path of a backend
-     * that knows the marks checks that the whole operand stays on one page;
-     * the x86 slow path checks each page the operand reaches before this
-     * part is accessed, so a fault leaves memory unchanged and reports
-     * nothing to the memory hooks. A backend that ignores the marks makes
-     * the same accesses whenever every page is accessible.
+     * bytes from this part's address. The inline fast path checks that the
+     * whole operand stays on one page; the x86 slow path checks each page the
+     * operand reaches before this part is accessed, so a fault leaves memory
+     * unchanged and reports nothing to the memory hooks.
      */
     MO_SPAN_SHIFT = 8,
     MO_SPAN_MASK = 3 << MO_SPAN_SHIFT,
