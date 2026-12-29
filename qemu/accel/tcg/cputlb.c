@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: canonical page crossings. */
 /* Modified by NeverD contributors, 2026-12-29: retain callback flags on faults. */
 /*
  *  Common CPU TLB handling
@@ -3764,11 +3765,18 @@ static bool QEMU_NOINLINE x86_access_pages_ok(CPUArchState *env,
     CPUTLBEntry *entry;
     target_ulong tlb_addr;
     HookSync sync = {0};
+    CPUState *cpu = env_cpu(env);
 
-    env_cpu(env)->tlb_fill_memop = mop;
-    /* The first check covers the whole operand, so that an operand that
-     * leaves the canonical form faults for that before either page is
-     * looked at, as on the processor. */
+    cpu->tlb_fill_memop = mop;
+    /* A cached translation for the first page says nothing about the last
+     * byte of the operand. Let the CPU raise #GP or #SS before checking the
+     * permissions of that page, just as on a miss. A virtual TLB supplies
+     * its own translations. */
+    if (unlikely(!x86_canonical_value(env, last)) &&
+        (env->hflags & HF_LMA_MASK) &&
+        cpu->cc->tlb_fill == cpu->cc->tlb_fill_cpu) {
+        tlb_fill(cpu, addr, last - addr + 1, access, mmu_idx, retaddr);
+    }
     return validate_page(env, addr, last - addr + 1, val, mmu_idx, retaddr,
                          &sync, access, false, &index, &entry, &tlb_addr) &&
            validate_page(env, page2, last - page2 + 1,

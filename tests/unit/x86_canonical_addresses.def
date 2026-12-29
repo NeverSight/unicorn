@@ -20,4 +20,6 @@ UC_X86_CANONICAL_CASE(LoadHighBit, 0x8000000000000000, 0x48, 0x8b, 0x03)
 UC_X86_CANONICAL_TEST(GenericEntry)
 UC_X86_CANONICAL_TEST(ResidentEntry)
 UC_X86_CANONICAL_TEST(ExitAddressFetch)
+/* Modified by NeverD contributors, 2026-12-29: cached page crossings. */
+UC_X86_CANONICAL_TEST(CrossesCanonicalLimit)
 #endif
