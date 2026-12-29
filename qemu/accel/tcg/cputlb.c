@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: check code before device writes. */
 /* Modified by NeverD contributors, 2026-12-29: canonical page crossings. */
 /* Modified by NeverD contributors, 2026-12-29: retain callback flags on faults. */
 /*
@@ -4860,6 +4861,16 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
                                  BP_MEM_WRITE, retaddr);
         }
 
+#ifdef TARGET_I386
+        /* A device may be followed by code on the next page. If this
+         * store must restart, do it before the first device write. */
+        if ((tlb_addr & TLB_MMIO) && (tlb_addr2 & TLB_NOTDIRTY)) {
+            CPUIOTLBEntry *iotlb2 = &env_tlb(env)->d[mmu_idx].iotlb[index2];
+
+            notdirty_write(env_cpu(env), page2, size2, iotlb2, retaddr,
+                           entry2, mmu_idx);
+        }
+#endif
         /*
          * XXX: not efficient, but simple.
          * This loop must go in the forward direction to avoid issues

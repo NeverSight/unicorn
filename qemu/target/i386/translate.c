@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: record the next exit check. */
 /* Modified by NeverD contributors, 2026-12-29: a device callback can write
  * the flags in the middle of a translated block. */
 /*
@@ -243,7 +244,7 @@ typedef struct DisasContext {
      * keeps it for the next element of a string. */
     bool loads_rf;
     TCGOp *insn_start_op; /* the instruction's restore data */
-    CCOp insn_start_cc_op; /* the CC operation that data restores */
+    unsigned insn_start_flags; /* lazy operation and restore flags */
     CCOp insn_cc_op;      /* cc_op and cc_op_dirty when it began */
     bool insn_cc_op_dirty;
     /* The same in front of what its hooks need: where a block ends that the
@@ -3384,6 +3385,14 @@ static bool x86_stack_operand(DisasContext *s, int def_seg)
     return s->override >= 0 ? s->override == R_SS : def_seg == R_SS;
 }
 
+static void note_insn_flag(DisasContext *s, unsigned flag)
+{
+    if (s->insn_start_op) {
+        s->insn_start_flags |= flag;
+        tcg_set_insn_start_param(s->insn_start_op, 1, s->insn_start_flags);
+    }
+}
+
 /*
  * Record in the instruction's restore data that its memory operand goes
  * through SS, so a 64-bit address outside the canonical form, or elsewhere
@@ -3394,9 +3403,8 @@ static bool x86_stack_operand(DisasContext *s, int def_seg)
 static void gen_note_operand_segment(DisasContext *s, int def_seg)
 {
     QEMU_BUILD_BUG_ON(CC_OP_NB > X86_INSN_CC_OP_MASK + 1);
-    if (s->insn_start_op && x86_stack_operand(s, def_seg)) {
-        tcg_set_insn_start_param(s->insn_start_op, 1,
-                                 s->insn_start_cc_op | X86_INSN_STACK_OPERAND);
+    if (x86_stack_operand(s, def_seg)) {
+        note_insn_flag(s, X86_INSN_STACK_OPERAND);
     }
 }
 
@@ -4125,10 +4133,7 @@ static void gen_enter(DisasContext *s, int esp_addend, int level)
     /* the slot at the final stack pointer has to lie within SS as well;
      * every access of the instruction is to the stack */
     gen_seg_check_A0(s, size, true);
-    if (s->insn_start_op) {
-        tcg_set_insn_start_param(s->insn_start_op, 1,
-                                 s->insn_start_cc_op | X86_INSN_STACK_OPERAND);
-    }
+    note_insn_flag(s, X86_INSN_STACK_OPERAND);
 #ifdef TARGET_X86_64
     tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, size);
     gen_helper_enter_probe(tcg_ctx, tcg_ctx->cpu_env, s->A0, s->tmp2_i32);
@@ -19943,7 +19948,7 @@ static void gen_watched_flags(DisasContext *s)
     gen_update_cc_op(s);
     set_cc_op(s, CC_OP_DYNAMIC);
     tcg_set_insn_start_param(s->insn_start_op, 1, CC_OP_DYNAMIC);
-    s->insn_start_cc_op = CC_OP_DYNAMIC;
+    s->insn_start_flags = CC_OP_DYNAMIC;
     s->insn_ops = tcg_last_op(s->uc->tcg_ctx);
     s->insn_cc_op = CC_OP_DYNAMIC;
     s->insn_cc_op_dirty = false;
@@ -25021,13 +25026,15 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
             : dc->cc_op;
     /* uc_insn_start may add the check for a stop. It comes in front of what
      * stores the lazy flags for a hook, and restores them the same way. */
-    if (tcg_ctx->stop_check &&
-        (dc->watched || restore_cc_op == CC_OP_DYNAMIC)) {
-        gen_update_cc_op(dc);
+    if (tcg_ctx->stop_check) {
+        note_insn_flag(dc, X86_INSN_CHECK_AFTER);
+        if (dc->watched || restore_cc_op == CC_OP_DYNAMIC) {
+            gen_update_cc_op(dc);
+        }
     }
     tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, restore_cc_op);
     dc->insn_start_op = tcg_last_op(tcg_ctx);
-    dc->insn_start_cc_op = restore_cc_op;
+    dc->insn_start_flags = restore_cc_op;
 }
 
 static bool i386_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,

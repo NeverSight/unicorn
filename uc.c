@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: preserve a pending code change. */
 /* Modified by NeverD contributors, 2026-12-29: a device callback can write
  * the flags in the middle of a translated block. */
 /* Unicorn Emulator Engine */
@@ -1397,6 +1398,7 @@ struct suspended_run {
     bool stop;
     bool timed_out;
     bool interpreting;
+    uintptr_t smc_end;
     uint8_t insn_state;
     uint8_t helper_changed;
     uint32_t last_tb_offset;
@@ -1423,6 +1425,7 @@ static void suspend_run(uc_engine *uc, struct suspended_run *run, bool timed)
     }
     run->timed_out = uc->timed_out;
     run->interpreting = uc->interpreting;
+    run->smc_end = uc_smc_pending(uc) ? uc->smc_end : 0;
     uc->interpreting = false;
     run->insn_state = uc->cpu->uc_insn_state;
     run->helper_changed = uc->cpu->uc_helper_changed;
@@ -1466,7 +1469,11 @@ static void resume_run(uc_engine *uc, const struct suspended_run *run,
         }
         run_timer_unlock(t);
     }
-    if (uc->stop_request) {
+    if (run->smc_end) {
+        uc->smc_end = run->smc_end;
+        uc->quit_request = true;
+    }
+    if (uc->stop_request || run->smc_end) {
         break_translation_loop(uc);
     }
     if (timed && run->deadline) {

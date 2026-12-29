@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: mark stores with an exit check. */
 /*
  * i386 virtual CPU header
  *
@@ -1457,11 +1458,12 @@ typedef struct {
 #define MAX_GP_COUNTERS    (MSR_IA32_PERF_STATUS - MSR_P6_EVNTSEL0)
 
 #define TARGET_INSN_START_EXTRA_WORDS 1
-/* The extra restore word holds the CC operation to restore, within
- * X86_INSN_CC_OP_MASK, and X86_INSN_STACK_OPERAND when the instruction's
- * memory operand is addressed through SS. */
+/* The extra restore word records the CC operation, whether the memory
+ * operand goes through SS, and whether there is an exit check before
+ * the next instruction. */
 #define X86_INSN_CC_OP_MASK 0xff
 #define X86_INSN_STACK_OPERAND 0x100
+#define X86_INSN_CHECK_AFTER 0x200
 
 #define NB_OPMASK_REGS 8
 

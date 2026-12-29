@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: require a single notification. */
 /* Independently authored regressions for committed RAM write observations. */
 #include "unicorn_test.h"
 
@@ -57,8 +58,10 @@ static void run_store(const uint8_t *code, size_t length, uint64_t destination,
         OK(uc_mem_read(uc, destination, &actual, 4));
         TEST_CHECK(actual == initial);
     }
-    if (destination < Data && prehook)
-        TEST_CHECK(o.before == 2); /* Precise SMC retries before committing. */
+    if (destination < Data) {
+        TEST_CHECK(o.before == (prehook ? 1 : 0));
+        TEST_CHECK(pc == Code + length);
+    }
     OK(uc_close(uc));
 }
 

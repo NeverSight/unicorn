@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: finish observable code stores. */
 /* Modified by NeverD contributors, 2026-12-29: a device callback can write
  * the flags in the middle of a translated block. */
 /*
@@ -3105,6 +3106,17 @@ static void check_stored(TCGContext *tcg_ctx)
     } else if (!tcg_keeps_registers(tcg_ctx)) {
         check_exit_request(tcg_ctx);
     }
+#ifdef TARGET_I386
+    /* Invalidation may have to wait for the instruction boundary to
+     * avoid repeating a hook or a device write. This does not change
+     * where a user stop can interrupt a plain multi-part store. */
+    if (tcg_ctx->insn_changed || tcg_ctx->uc->mapped_mmio_count ||
+        (tcg_ctx->uc->hook_mask & (UC_BLOCK_OBSERVERS |
+                                   UC_HOOK_BIT(MEM_WRITE) |
+                                   UC_HOOK_BIT(MEM_WRITE_AFTER)))) {
+        tcg_ctx->stop_check = true;
+    }
+#endif
 }
 
 /* Behind tcg_gen_insn_start: a check that leaves here has the PC and the

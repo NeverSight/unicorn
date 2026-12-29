@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: remember the pending code change. */
 /* Modified by NeverD contributors, 2026-12-29: a device callback can write
  * the flags in the middle of a translated block. */
 /* Unicorn Emulator Engine */
@@ -465,7 +466,7 @@ struct uc_struct {
     bool stop_request;   // request to immediately stop emulation - for
                          // uc_emu_stop()
     bool quit_request;   // request to quit the current TB, but continue to
-                         // emulate - for a new PC
+                         // emulate - for a new PC or changed code
     bool fetch_request;  // request to fetch the instruction again before it
                          // is executed - for uc_mem_protect() and the like
     bool timed_out;      // emulation timed out, that can retrieve via
@@ -619,6 +620,9 @@ struct uc_struct {
     /* Some blocks still assume that no hook or device can write flags
      * during an access or interrupt a helper. */
     bool unwatched_blocks;
+    /* With quit_request and no change of PC, the end of the host code
+     * for the instruction that is changing its own block. */
+    uintptr_t smc_end;
 };
 
 /* Whether MR is RAM that a snapshot holds. Its bytes stay as they are: the
@@ -826,6 +830,13 @@ static inline uint32_t uc_requests(const uc_engine *uc)
 static inline bool uc_stop_or_fetch(const uc_engine *uc)
 {
     return uc->stop_request | uc->fetch_request;
+}
+
+/* A guest store invalidated its own block and still has work to do. A
+ * redirect from a callback takes precedence over reaching the next PC. */
+static inline bool uc_smc_pending(const uc_engine *uc)
+{
+    return uc->quit_request && !uc->skip_sync_pc_on_exit;
 }
 
 /* Whether the instruction is to be fetched again before the run goes on. It

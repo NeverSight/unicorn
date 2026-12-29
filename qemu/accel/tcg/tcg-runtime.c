@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: exit after the store completes. */
 /*
  * Tiny Code Generator for QEMU
  *
@@ -273,6 +274,13 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
                                     uint32_t in_delay_slot, uintptr_t retaddr)
 {
     uc_callback_returns(uc);
+#ifdef TARGET_I386
+    if (uc_smc_pending(uc) && !uc->stop_request && retaddr < uc->smc_end) {
+        /* An ordinary store checks for a stop before advancing the PC.
+         * Retranslation waits for the next instruction. */
+        return;
+    }
+#endif
     if (check_exit_address && !new_pc_waits(uc) && uc_addr_is_exit(uc, pc)) {
         TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
 
@@ -292,7 +300,9 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
         in_delay_slot = uc_mid_sequence(uc->cpu->env_ptr);
     }
 #endif
-    if (uc_fetch_waits(uc) && !in_delay_slot) {
+    /* A block that exits for a code change will fetch the next instruction
+     * at dispatch. A fetch here would consume its exit request. */
+    if (uc_fetch_waits(uc) && !in_delay_slot && !uc->quit_request) {
         uc_fetch_again(uc, retaddr,
                        check_exit_address ? UC_FETCH_BLOCK : UC_FETCH_INSN);
         if (uc_fetch_waits(uc)) {

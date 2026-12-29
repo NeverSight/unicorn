@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: stores in the active block. */
 /* Original live code write regression, NeverD contributors, 2026-12-22, of an
  * invalid instruction that is repaired, 2026-12-27, and of a block that is
  * dropped and then writes over itself, 2026-12-28.
@@ -412,7 +413,318 @@ static void test_dropped_block_changes_itself(void)
     }
 }
 
+/* Only the low byte changes. The high end of the unaligned operand is
+ * part of the running block, so a restart after writing the low byte
+ * would add a second time. */
+typedef struct {
+    unsigned reads, writes, after_reads, after_writes;
+} access_counts;
+
+static void count_access(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                         int64_t value, void *opaque)
+{
+    access_counts *counts = opaque;
+
+    switch (type) {
+    case UC_MEM_READ:
+        counts->reads++;
+        break;
+    case UC_MEM_WRITE:
+        counts->writes++;
+        break;
+    case UC_MEM_READ_AFTER:
+        counts->after_reads++;
+        break;
+    case UC_MEM_WRITE_AFTER:
+        counts->after_writes++;
+        break;
+    default:
+        TEST_CHECK(false);
+        break;
+    }
+}
+
+static void test_store_into_own_block(void)
+{
+    /* nop; add qword ptr [rdi],1; nop */
+    static const uint8_t code[] = {0x90, 0x48, 0x83, 0x07, 1, 0x90};
+
+    for (unsigned n = 0; n < 32; n++) {
+        bool cross = n & 1, watch = n & 2, counted = n & 4;
+        bool snapshot = n & 8, alias = n & 16;
+        const uint64_t begin = Own + (cross ? 0x1000 : PageOffset);
+        const uint64_t dest = begin - 3 + (alias ? Data - Own : 0);
+        const uint8_t initial[] = {0x33, 0x44, 0x55};
+        uint8_t *buffer = calloc(2, 0x1000);
+        uint8_t got[sizeof(initial) + sizeof(code)];
+        uc_context *context = NULL;
+        access_counts counts = {0};
+        uc_engine *uc;
+        uc_hook hook;
+        uint64_t pc;
+
+        TEST_ASSERT(buffer != NULL);
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map_ptr(uc, Own, 0x2000, UC_PROT_ALL, buffer));
+        if (alias) {
+            OK(uc_mem_map_ptr(uc, Data, 0x2000, UC_PROT_READ | UC_PROT_WRITE,
+                              buffer));
+        }
+        OK(uc_mem_write(uc, begin - 3, initial, sizeof(initial)));
+        OK(uc_mem_write(uc, begin, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &dest));
+        if (watch) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE |
+                                         UC_HOOK_MEM_READ_AFTER |
+                                         UC_HOOK_MEM_WRITE_AFTER,
+                           count_access, &counts, dest, dest + 7));
+        }
+        if (snapshot) {
+            OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_CPU |
+                                           UC_CTL_CONTEXT_MEMORY));
+            OK(uc_context_alloc(uc, &context));
+            OK(uc_context_save(uc, context));
+        }
+
+        OK(uc_emu_start(uc, begin, begin + sizeof(code), 0, counted ? 3 : 0));
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &pc));
+        OK(uc_mem_read(uc, dest, got, sizeof(got)));
+        TEST_CHECK(got[0] == initial[0] + 1 &&
+                   memcmp(got + 1, initial + 1, sizeof(initial) - 1) == 0 &&
+                   memcmp(got + sizeof(initial), code, sizeof(code)) == 0 &&
+                   pc == begin + sizeof(code));
+        TEST_MSG("case %u, first byte %x, PC %llx", n, (unsigned)got[0],
+                 (unsigned long long)pc);
+        TEST_CHECK(counts.reads == watch && counts.writes == watch &&
+                   counts.after_reads == watch && counts.after_writes == watch);
+        TEST_MSG("case %u, reads %u/%u, writes %u/%u", n, counts.reads,
+                 counts.after_reads, counts.writes, counts.after_writes);
+
+        if (snapshot) {
+            OK(uc_context_restore(uc, context));
+            OK(uc_mem_read(uc, dest, got, sizeof(initial)));
+            TEST_CHECK(memcmp(got, initial, sizeof(initial)) == 0);
+            OK(uc_context_free(context));
+        }
+        OK(uc_close(uc));
+        free(buffer);
+    }
+}
+
+/* The low bytes go to a device, the high bytes to the executing page.
+ * A retry of the store must not send the low bytes twice. */
+static void device_bytes(uc_engine *uc, uint64_t offset, unsigned size,
+                         uint64_t value, void *opaque)
+{
+    unsigned *bytes = opaque;
+
+    *bytes += size;
+}
+
+static void test_device_before_code(void)
+{
+    static const struct {
+        unsigned width, length;
+        uint8_t insn[4];
+    } stores[] = {
+        {4, 2, {0x89, 7}},             /* mov [rdi],eax */
+        {8, 3, {0x48, 0x89, 7}},       /* mov [rdi],rax */
+        {16, 4, {0xf3, 0x0f, 0x7f, 7}} /* movdqu [rdi],xmm0 */
+    };
+    const uint64_t rax = 0x9090909090909090ULL;
+    uint8_t nops[16];
+
+    memset(nops, 0x90, sizeof(nops));
+    for (unsigned i = 0; i < sizeof(stores) / sizeof(stores[0]); i++) {
+        const uint64_t end = Own + 1 + stores[i].length + 1;
+
+        for (unsigned n = 1; n < stores[i].width; n++) {
+            const uint64_t dest = Own - n;
+            uint8_t got[sizeof(nops)];
+            unsigned bytes = 0;
+            uc_engine *uc;
+            uint64_t pc;
+
+            OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+            OK(uc_mem_map(uc, Own, 0x1000, UC_PROT_ALL));
+            OK(uc_mmio_map(uc, Own - 0x1000, 0x1000, NULL, NULL, device_bytes,
+                           &bytes));
+            OK(uc_mem_write(uc, Own, nops, sizeof(nops)));
+            OK(uc_mem_write(uc, Own + 1, stores[i].insn, stores[i].length));
+            OK(uc_reg_write(uc, UC_X86_REG_RDI, &dest));
+            OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+            OK(uc_reg_write(uc, UC_X86_REG_XMM0, nops));
+            OK(uc_emu_start(uc, Own, end, 0, n & 1 ? 3 : 0));
+            OK(uc_reg_read(uc, UC_X86_REG_RIP, &pc));
+            OK(uc_mem_read(uc, Own, got, sizeof(got)));
+            TEST_CHECK(bytes == n && pc == end &&
+                       memcmp(got, nops, stores[i].width - n) == 0);
+            TEST_MSG("width %u, split %u, sent %u, PC %llx", stores[i].width,
+                     n, bytes, (unsigned long long)pc);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+static void count_committed(uc_engine *uc, uc_mem_type type, uint64_t at,
+                            int size, int64_t value, void *opaque)
+{
+    unsigned *bytes = opaque;
+
+    TEST_CHECK(type == UC_MEM_WRITE_AFTER);
+    TEST_CHECK(at == Own - 8 + *bytes);
+    *bytes += size;
+}
+
+/* The first half of MOVDQU reaches ordinary RAM. Only the second half
+ * invalidates the running block. No pre-store hook is installed. */
+static void test_after_hook_before_code(void)
+{
+    /* nop; movdqu [rdi],xmm0; nop */
+    const uint8_t code[] = {0x90, 0xf3, 0x0f, 0x7f, 7, 0x90};
+    const uint64_t dest = Own - 8;
+    uint8_t nops[16], got[16];
+
+    memset(nops, 0x90, sizeof(nops));
+    for (unsigned count = 0; count <= 3; count += 3) {
+        unsigned bytes = 0;
+        uint64_t pc;
+        uc_engine *uc;
+        uc_hook hook;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Own - 0x1000, 0x2000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Own, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &dest));
+        OK(uc_reg_write(uc, UC_X86_REG_XMM0, nops));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE_AFTER, count_committed,
+                       &bytes, 1, 0));
+        OK(uc_emu_start(uc, Own, Own + sizeof(code), 0, count));
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &pc));
+        OK(uc_mem_read(uc, dest, got, sizeof(got)));
+        TEST_CHECK(pc == Own + sizeof(code));
+        TEST_CHECK(bytes == sizeof(nops));
+        TEST_CHECK(!memcmp(got, nops, sizeof(got)));
+        TEST_MSG("count %u, reported %u bytes", count, bytes);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_cmpxchg_into_own_block(void)
+{
+    /* nop; cmpxchg16b [rdi]; nop; nop; nop. A retry after storing RBX
+     * would turn a successful exchange into a failed comparison. */
+    const uint8_t code[] = {0x90, 0x48, 0x0f, 0xc7, 0x0f, 0x90, 0x90, 0x90};
+    const uint64_t dest = Own + PageOffset;
+    const uint64_t high = 0x9090900fc70f4890ULL;
+    const uint64_t rbx = 0x5555555555555555ULL, rcx = 0x9090909090909090ULL;
+    uint8_t got[16], expected[16] = {0};
+    uint64_t pc, flags, rax = 0;
+    uc_engine *uc;
+
+    memset(expected, 0x55, 8);
+    memset(expected + 8, 0x90, 8);
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Own, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, dest + 8, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &dest));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+    OK(uc_reg_write(uc, UC_X86_REG_RDX, &high));
+    OK(uc_reg_write(uc, UC_X86_REG_RBX, &rbx));
+    OK(uc_reg_write(uc, UC_X86_REG_RCX, &rcx));
+    OK(uc_emu_start(uc, dest + 8, dest + 16, 0, 5));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &pc));
+    OK(uc_reg_read(uc, UC_X86_REG_RFLAGS, &flags));
+    OK(uc_reg_read(uc, UC_X86_REG_RAX, &rax));
+    OK(uc_mem_read(uc, dest, got, sizeof(got)));
+    TEST_CHECK(pc == dest + 16 && (flags & 0x40) && rax == 0);
+    TEST_CHECK(memcmp(got, expected, sizeof(got)) == 0);
+    OK(uc_close(uc));
+}
+
+/* The immediate of the next instruction changes during this one. A callback
+ * starts a nested run or revokes execute permission before the next fetch. */
+typedef struct {
+    bool nested, revoke, stop;
+    unsigned writes, fetches;
+} next_write;
+
+static void after_change(uc_engine *uc, uc_mem_type type, uint64_t at,
+                         int size, int64_t value, void *opaque)
+{
+    next_write *w = opaque;
+
+    ++w->writes;
+    if (w->nested) {
+        OK(uc_emu_start(uc, Inner, Inner + 2, 0, 0));
+    }
+    if (w->revoke) {
+        OK(uc_mem_protect(uc, Own, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+    }
+    if (w->stop) {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+static bool allow_next(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                       int64_t value, void *opaque)
+{
+    next_write *w = opaque;
+
+    ++w->fetches;
+    OK(uc_mem_protect(uc, Own, 0x1000, UC_PROT_ALL));
+    return true;
+}
+
+static void test_changed_successor(void)
+{
+    /* nop; inc byte ptr [rdi]; mov eax,7; nop */
+    static const uint8_t code[] = {0x90, 0xfe, 7, 0xb8, 7, 0, 0, 0, 0x90};
+    static const unsigned limits[] = {0, 2, 3, 4, 5};
+    const uint64_t target = Own + 4, end = Own + sizeof(code);
+
+    for (unsigned n = 0; n < 40; n++) {
+        const unsigned count = limits[n / 8];
+        next_write w = {!!(n & 1), !!(n & 2), !!(n & 4)};
+        const uint64_t expect = (w.stop || count == 2) ? Own + 3
+                                : count == 3 ? Own + 8 : end;
+        uint64_t pc, result;
+        uc_engine *uc;
+        uc_hook writes, fetches;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Own, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Inner, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Own, code, sizeof(code)));
+        OK(uc_mem_write(uc, Inner, "\x90\x90", 2));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &target));
+        OK(uc_hook_add(uc, &writes, UC_HOOK_MEM_WRITE_AFTER, after_change, &w,
+                       target, target));
+        OK(uc_hook_add(uc, &fetches, UC_HOOK_MEM_FETCH_PROT, allow_next, &w,
+                       1, 0));
+        OK(uc_emu_start(uc, Own, end, 0, count));
+        OK(uc_reg_read(uc, UC_X86_REG_RIP, &pc));
+        OK(uc_reg_read(uc, UC_X86_REG_RAX, &result));
+        TEST_CHECK(pc == expect && result == (expect == Own + 3 ? 0 : 8));
+        TEST_MSG("case %u, PC %llx, RAX %llu", n, (unsigned long long)pc,
+                 (unsigned long long)result);
+        if (pc != end) {
+            OK(uc_emu_start(uc, pc, end, 0, 0));
+        }
+        OK(uc_reg_read(uc, UC_X86_REG_RAX, &result));
+        TEST_CHECK(result == 8 && w.writes == 1 && w.fetches == w.revoke);
+        TEST_MSG("case %u, RAX %llu, writes %u, fetches %u", n,
+                 (unsigned long long)result, w.writes, w.fetches);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
+    {"test_device_before_code", test_device_before_code},
+    {"test_after_hook_before_code", test_after_hook_before_code},
+    {"test_cmpxchg_into_own_block", test_cmpxchg_into_own_block},
+    {"test_changed_successor", test_changed_successor},
+    {"test_store_into_own_block", test_store_into_own_block},
     {"test_dropped_block_changes_itself", test_dropped_block_changes_itself},
     {"test_invalid_instruction_repaired", test_invalid_instruction_repaired},
     {"test_live_write_from_interrupt_hook_16",

@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: avoid replaying a code store. */
 /* Modified by NeverD contributors, 2026-12-29: a device callback can write
  * the flags in the middle of a translated block. */
 /*
@@ -328,8 +329,8 @@ static int encode_search(struct uc_struct *uc, TranslationBlock *tb, uint8_t *bl
 
 /* Return the guest instruction containing this generated return
  * address. A redirect only needs its index, not a state restore. */
-static int tb_search_insn(const TranslationBlock *tb, uintptr_t searched_pc,
-                          target_ulong *data)
+static int tb_find_insn_end(const TranslationBlock *tb, uintptr_t searched_pc,
+                            target_ulong *data, uintptr_t *end)
 {
     uintptr_t host_pc = (uintptr_t)tb->tc.ptr;
     uint8_t *p = (uint8_t *)tb->tc.ptr + tb->tc.size;
@@ -349,10 +350,20 @@ static int tb_search_insn(const TranslationBlock *tb, uintptr_t searched_pc,
         }
         host_pc += decode_sleb128(&p);
         if (host_pc > searched_pc) {
+            if (end) {
+                /* Compare against unadjusted return addresses later. */
+                *end = host_pc + GETPC_ADJ;
+            }
             return i;
         }
     }
     return -1;
+}
+
+static int tb_search_insn(const TranslationBlock *tb, uintptr_t searched_pc,
+                          target_ulong *data)
+{
+    return tb_find_insn_end(tb, searched_pc, data, NULL);
 }
 
 #ifdef TCG_TARGET_HAS_RECENT_PAGES
@@ -860,6 +871,14 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
          * instruction i. The attempt at it counts, as with a count hook, or
          * a run would not end whose callback lets a fault be repeated. */
         cpu->uc->emu_counter -= num_insns - i - 1;
+#ifdef TARGET_I386
+        /* A store leaving at its successor's exit check has not
+         * attempted that successor yet. */
+        if (uc_smc_pending(cpu->uc) && searched_pc >= cpu->uc->smc_end &&
+            !cpu->uc->invalid_error) {
+            cpu->uc->emu_counter--;
+        }
+#endif
     }
     if (!reset_icount && !(tb_cflags(tb) & (CF_NOCACHE | CF_INVALID))) {
         uintptr_t retaddr = searched_pc;
@@ -3611,6 +3630,33 @@ void tb_part_left(uintptr_t left, uc_tb *told)
 }
 
 #ifdef TARGET_HAS_PRECISE_SMC
+/* The last instruction already leaves the block. For earlier stores that
+ * cannot safely be repeated, the translator has put an exit check before
+ * the next instruction. Dispatch there, after all parts of this store.
+ * Other stores can still restart in a one-instruction block. */
+static bool finish_code_store(CPUState *cpu, TranslationBlock *tb, uintptr_t pc)
+{
+#ifdef TARGET_I386
+    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
+    uintptr_t end;
+    int i = tb_find_insn_end(tb, pc, data, &end);
+
+    if (i < 0) {
+        return false;
+    }
+    if (i + 1 == tb->icount) {
+        return true;
+    }
+    if (data[1] & X86_INSN_CHECK_AFTER) {
+        cpu->uc->smc_end = end;
+        cpu->uc->quit_request = true;
+        cpu_exit(cpu);
+        return true;
+    }
+#endif
+    return false;
+}
+
 /* Whether the code that is running, which called from RETADDR, has bytes from
  * FROM to TO, counted from the start of its block. A block that goes on behind
  * conditional jumps is several for this: a change in what the others have is
@@ -3737,14 +3783,8 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
                 (tb_cflags(current_tb) & CF_COUNT_MASK) != 1 &&
                 (!tb->nb_side_exits ||
                  tb_part_runs(tb, retaddr, start - tb_first,
-                              end - tb_first))) {
-                /*
-                 * If we are modifying the current TB, we must stop
-                 * its execution. We could be more precise by checking
-                 * that the modification is after the current PC, but it
-                 * would require a specialized function to partially
-                 * restore the CPU state.
-                 */
+                              end - tb_first)) &&
+                !finish_code_store(cpu, current_tb, retaddr)) {
                 current_tb_modified = true;
                 restore_state_to_retry(cpu, current_tb, retaddr);
                 cpu_get_tb_cpu_state(env, &current_pc, &current_cs_base,

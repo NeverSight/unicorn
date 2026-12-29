@@ -14,7 +14,8 @@
    their page. */
 /* Modified by NeverD contributors, 2026-12-26: accesses that reach into the
    only page known.
-   Modified by NeverD contributors, 2026-12-29: the tiles of a new engine. */
+   Modified by NeverD contributors, 2026-12-29: the tiles of a new engine
+   and one notification per self-modifying store. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -10584,16 +10585,17 @@ static void test_x86_smc_add(void)
     OK(uc_close(uc));
 }
 
+/* Four guest stores. Invalidating a translation must not repeat any. */
+static const uint64_t smc_writes[] = {0x1030, 0x1010, 0x1018, 0x1029};
+
 static void test_x86_smc_mem_hook_callback(uc_engine *uc, uc_mem_type t,
                                            uint64_t addr, int size,
                                            int64_t value, void *user_data)
 {
-    uint64_t write_addresses[] = {0x1030, 0x1010, 0x1010, 0x1018,
-                                  0x1018, 0x1029, 0x1029};
     unsigned int *i = user_data;
 
-    TEST_CHECK(*i < (sizeof(write_addresses) / sizeof(write_addresses[0])));
-    TEST_CHECK(write_addresses[*i] == addr);
+    TEST_ASSERT(*i < sizeof(smc_writes) / sizeof(smc_writes[0]));
+    TEST_CHECK(smc_writes[*i] == addr);
     (*i)++;
 }
 
@@ -10602,7 +10604,7 @@ static void test_x86_smc_mem_hook(void)
     uc_engine *uc;
     uc_hook hook;
     uint64_t stack_base = 0x20000;
-    uint64_t r_rsp;
+    uint64_t r_rsp, rax = 0;
     unsigned int i = 0;
     /*
      * mov qword ptr [rip+0x29], rax
@@ -10623,7 +10625,11 @@ static void test_x86_smc_mem_hook(void)
     OK(uc_mem_map(uc, stack_base, 0x2000, UC_PROT_ALL));
     r_rsp = stack_base + 0x1800;
     OK(uc_reg_write(uc, UC_X86_REG_RSP, &r_rsp));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
     OK(uc_emu_start(uc, code_start, -1, 0, 0));
+    TEST_CHECK(i == sizeof(smc_writes) / sizeof(smc_writes[0]));
+    OK(uc_reg_read(uc, UC_X86_REG_RAX, &rax));
+    TEST_CHECK(rax == 2 * 0x12345678);
 
     OK(uc_close(uc));
 }
