@@ -1486,6 +1486,7 @@ list(APPEND UNICORN_TEST_FILE
     test_hook_ranges
     test_nested_run
     test_nested_state
+    test_new_edges
     test_restart
     test_run_end_blocks
     test_stop_threads

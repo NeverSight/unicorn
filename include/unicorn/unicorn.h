@@ -9,7 +9,7 @@
  * tells; contexts of other engines, and what needs a flush of the TLB; devices
  * that their callbacks unmap; the floating-point modes of a run.
  * Modified by NeverD contributors, 2026-12-29: in what order snapshots can be
- * restored. */
+ * restored; which block a new edge comes from. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -314,8 +314,10 @@ typedef struct uc_tb {
 /*
   Callback function for new edges between translation blocks.
 
-  @cur_tb: Current TB which is to be generated.
-  @prev_tb: The previous TB.
+  @cur_tb: Newly generated translation block.
+  @prev_tb: Last translation block entered before @cur_tb was generated.
+            This can be a block from a previous call to uc_emu_start(),
+            even if the hook was installed between calls.
 */
 typedef void (*uc_hook_edge_gen_t)(uc_engine *uc, uc_tb *cur_tb, uc_tb *prev_tb,
                                    void *user_data);

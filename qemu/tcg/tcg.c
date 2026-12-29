@@ -9,6 +9,8 @@
  * state.
  * Modified by NeverD contributors, 2026-12-28: an extension stays in the
  * register of its operand.
+ * Modified by NeverD contributors, 2026-12-29: the block that a new edge comes
+ * from.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -485,7 +487,7 @@ static inline bool tcg_region_initial_alloc__locked(TCGContext *s)
 void tcg_region_reset_all(TCGContext *tcg_ctx)
 {
     /* Return addresses and TB storage can both be reused after a flush. */
-    tcg_ctx->uc->last_tb = NULL;
+    tcg_ctx->uc->cpu->last_tb_offset = 0;
     tcg_ctx->halt_at_page_start = false;
     tcg_ctx->x86_last_code_byte = 0;
     memset(tcg_ctx->restore_cache, 0, sizeof(tcg_ctx->restore_cache));
@@ -509,7 +511,7 @@ void tcg_region_reset_all(TCGContext *tcg_ctx)
  * there from every other table. */
 void tcg_code_reset_to(TCGContext *tcg_ctx, void *ptr)
 {
-    tcg_ctx->uc->last_tb = NULL;
+    tcg_ctx->uc->cpu->last_tb_offset = 0;
     memset(tcg_ctx->restore_cache, 0, sizeof(tcg_ctx->restore_cache));
 #ifdef TARGET_I386
     for (TranslationBlock **next = &tcg_ctx->x86_page_targets; *next;) {

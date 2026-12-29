@@ -25,7 +25,7 @@
  * Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
  * page; ends of a run that a callback sets; regions that are unmapped between
  * two snapshots; snapshots whose memory is gone; the state of the thread
- * behind each way out of a context. */
+ * behind each way out of a context; the block that a new edge comes from. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -1396,6 +1396,7 @@ struct suspended_run {
     bool interpreting;
     uint8_t insn_state;
     uint8_t helper_changed;
+    uint32_t last_tb_offset;
 };
 
 /* Before a run in a callback. It has a timeout of its own if TIMED, and
@@ -1422,6 +1423,7 @@ static void suspend_run(uc_engine *uc, struct suspended_run *run, bool timed)
     uc->interpreting = false;
     run->insn_state = uc->cpu->uc_insn_state;
     run->helper_changed = uc->cpu->uc_helper_changed;
+    run->last_tb_offset = uc->cpu->last_tb_offset;
     uc->cpu->uc_insn_state = UC_INSN_STARTS_OVER;
     reset_run(uc);
     if (t) {
@@ -1448,6 +1450,7 @@ static void resume_run(uc_engine *uc, const struct suspended_run *run,
     uc->interpreting = run->interpreting;
     uc->cpu->uc_insn_state = run->insn_state;
     uc->cpu->uc_helper_changed = run->helper_changed;
+    uc->cpu->last_tb_offset = run->last_tb_offset;
     uc->nested_timed_out = uc->timed_out;
     if (timed) {
         uc->timeout = run->timeout;

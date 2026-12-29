@@ -11,6 +11,8 @@
  * Modified by NeverD contributors, 2026-12-28: the last instruction that may
  * as well have 32-bit operands; SSE instructions whose destination has the
  * place of a source.
+ * Modified by NeverD contributors, 2026-12-29: an exit without a link says
+ * which block it leaves.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1028,6 +1030,21 @@ static inline bool tcg_op_buf_full(TCGContext *tcg_ctx)
 /* user-mode: mmap_lock must be held for tcg_malloc_internal. */
 void *tcg_malloc_internal(TCGContext *s, int size);
 void tcg_pool_reset(TCGContext *s);
+/* An engine's code buffer has a 32-bit size. Encode a TB pointer
+ * with its exit tag as a single immediate, reserving zero for no TB. */
+static inline uint32_t tcg_tb_offset(const TCGContext *s, uintptr_t tagged)
+{
+    uintptr_t offset = tagged - (uintptr_t)s->region.start;
+
+    tcg_debug_assert(offset < UINT32_MAX);
+    return (uint32_t)offset + 1;
+}
+
+static inline uintptr_t tcg_tb_from_offset(const TCGContext *s, uint32_t offset)
+{
+    return offset ? (uintptr_t)s->region.start + offset - 1 : 0;
+}
+
 TranslationBlock *tcg_tb_alloc(TCGContext *s);
 #ifdef TARGET_I386
 bool x86_init_codegen(TCGContext *s);
@@ -1459,17 +1476,15 @@ static inline unsigned get_mmuidx(TCGMemOpIdx oi)
  *        TB index (0 or 1). That is, we left the TB via (the equivalent
  *        of) "goto_tb <index>". The main loop uses this to determine
  *        how to link the TB just executed to the next.
- *  2:    we are using instruction counting code generation, and we
- *        did not start executing this TB because the instruction counter
- *        would hit zero midway through it. In this case the pointer
- *        returned is the TB we were about to execute, and the caller must
- *        arrange to execute the remaining count of instructions.
+ *  2:    the TB has run to an end behind which nothing is to be linked, that
+ *        is, tcg_gen_exit_tb() has been given no TB. The main loop wants to
+ *        know only which one ran last.
  *  3:    we stopped because the CPU's exit_request flag was set
  *        (usually meaning that there is an interrupt that needs to be
  *        handled). The pointer returned is the TB we were about to execute
  *        when we noticed the pending exit request.
  *
- * If the bottom two bits indicate an exit-via-index then the CPU
+ * If the bottom two bits are not TB_EXIT_REQUESTED then the CPU
  * state is correctly synchronised and ready for execution of the next
  * TB (and in particular the guest PC is the address to execute next).
  * Otherwise, we gave up on execution of this TB before it started, and
@@ -1486,6 +1501,7 @@ static inline unsigned get_mmuidx(TCGMemOpIdx oi)
 #define TB_EXIT_IDX0      0
 #define TB_EXIT_IDX1      1
 #define TB_EXIT_IDXMAX    1
+#define TB_EXIT_UNLINKED  2
 #define TB_EXIT_REQUESTED 3
 
 #ifdef HAVE_TCG_QEMU_TB_EXEC

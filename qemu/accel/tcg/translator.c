@@ -11,6 +11,8 @@
  * Modified by NeverD contributors, 2026-12-27: a block covers what the decoder
  * has judged its last instruction by, and ends in front of code that a part of
  * its page forbids.
+ * Modified by NeverD contributors, 2026-12-29: blocks write themselves down
+ * for hooks of new edges.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -96,6 +98,20 @@ static inline bool finishes_instruction(const TranslationBlock *tb)
 #else
     return false;
 #endif
+}
+
+/* A block can leave by longjmp even before the first edge hook is
+ * installed. Record each entry after the stop checks. The code buffer
+ * has a 32-bit size, so one store of an immediate suffices on x86. */
+static inline void gen_note_tb(TCGContext *tcg_ctx, TranslationBlock *tb)
+{
+    uint32_t offset = tcg_tb_offset(tcg_ctx, (uintptr_t)tb);
+    TCGv_i32 note = tcg_const_i32(tcg_ctx, offset);
+
+    tcg_gen_st_i32(tcg_ctx, note, tcg_ctx->cpu_env,
+                   offsetof(ArchCPU, parent_obj.last_tb_offset) -
+                   offsetof(ArchCPU, env));
+    tcg_temp_free_i32(tcg_ctx, note);
 }
 
 void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
@@ -210,6 +226,7 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     } else {
         gen_tb_start(tcg_ctx, db->tb);
     }
+    gen_note_tb(tcg_ctx, tb);
     // tcg_dump_ops(tcg_ctx, false, "tb start");
 
     ops->tb_start(db, cpu);

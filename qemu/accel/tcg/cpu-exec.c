@@ -32,6 +32,8 @@
  *  a run in modes of the host's floating-point unit of its own.
  *  Modified by NeverD contributors, 2026-12-28: x86 code ends at the limit of
  *  its segment.
+ *  Modified by NeverD contributors, 2026-12-29: the block that a new edge
+ *  comes from.
  */
 
 #include "qemu/osdep.h"
@@ -99,7 +101,7 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
     tb_exit = ret & TB_EXIT_MASK;
     // trace_exec_tb_exit(last_tb, tb_exit);
 
-    if (tb_exit > TB_EXIT_IDX1) {
+    if (tb_exit == TB_EXIT_REQUESTED) {
         /* We didn't start executing this TB (eg because the instruction
          * counter hit zero); we must restore the guest PC to the address
          * of the start of the TB.
@@ -289,9 +291,17 @@ static QEMU_NOINLINE TranslationBlock *tb_make(CPUState *cpu, target_ulong pc,
     TranslationBlock *tb;
     uc_tb cur_tb, prev_tb;
     uc_engine *uc = cpu->uc;
+    const uintptr_t left =
+        tcg_tb_from_offset(uc->tcg_ctx, cpu->last_tb_offset);
     struct list_item *cur;
     struct hook *hook;
 
+    /* The new block may get the memory of that one. */
+    if (left) {
+        const TranslationBlock *prev = (const void *)(left & ~TB_EXIT_MASK);
+
+        UC_TB_COPY(&prev_tb, prev);
+    }
     mmap_lock();
     tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask, false);
     mmap_unlock();
@@ -305,9 +315,8 @@ static QEMU_NOINLINE TranslationBlock *tb_make(CPUState *cpu, target_ulong pc,
     /* We add the TB in the virtual pc hash table for the fast lookup */
     cpu_tb_jmp_cache_set(cpu, tb_jmp_cache_hash_func(cpu->uc, pc), tb);
 
-    if (uc->last_tb) {
+    if (left) {
         UC_TB_COPY(&cur_tb, tb);
-        UC_TB_COPY(&prev_tb, uc->last_tb);
         for (cur = uc->hook[UC_HOOK_EDGE_GENERATED_IDX].head;
              cur != NULL && (hook = (struct hook *)cur->data);
              cur = cur->next) {
@@ -681,15 +690,22 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
                                     TranslationBlock **last_tb, int *tb_exit)
 {
+    struct uc_struct *uc = cpu->uc;
     uintptr_t ret;
 
     // trace_exec_tb(tb, tb->pc);
     ret = cpu_tb_exec(cpu, tb);
-    cpu->uc->last_tb = tb; // Trace the last tb we executed.
-    tb = (TranslationBlock *)(ret & ~TB_EXIT_MASK);
     *tb_exit = ret & TB_EXIT_MASK;
     if (*tb_exit != TB_EXIT_REQUESTED) {
-        *last_tb = tb;
+        /* A nonzero return carries the exit number of the last linked
+         * block. An indirect jump may return zero. Keep its entry record
+         * in that case, as for a nonlocal exit. */
+        if (ret) {
+            cpu->last_tb_offset = tcg_tb_offset(uc->tcg_ctx, ret);
+        }
+        *last_tb = *tb_exit == TB_EXIT_UNLINKED
+                       ? NULL
+                       : (TranslationBlock *)(ret & ~TB_EXIT_MASK);
         return;
     }
 

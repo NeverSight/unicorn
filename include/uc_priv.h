@@ -16,7 +16,8 @@
    engine and in a context; the count of the regions that were taken away; what
    a snapshot holds.
    Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
-   page; the numbers of the memory snapshots; contexts hold the state only. */
+   page; the numbers of the memory snapshots; contexts hold the state only; the
+   block that a new edge comes from. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -516,8 +517,6 @@ struct uc_struct {
     bool block_budget;
 
     sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
-
-    struct TranslationBlock *last_tb; // The real last tb we executed.
 
     FlatView *empty_view; // Static function variable moved from flatviews_init
 

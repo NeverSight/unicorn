@@ -4171,7 +4171,8 @@ static void gen_near_indirect(DisasContext *s, unsigned register_jump)
 static void gen_near_return(DisasContext *s)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    const TranslationBlock *caller = s->uc->last_tb;
+    uintptr_t previous = tcg_tb_from_offset(tcg_ctx, s->uc->cpu->last_tb_offset);
+    const TranslationBlock *caller = (const void *)(previous & ~TB_EXIT_MASK);
 
     gen_op_jmp_v(tcg_ctx, s->T0);
     gen_bnd_jmp(s);

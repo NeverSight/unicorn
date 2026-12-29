@@ -9,6 +9,8 @@
  * tcg_gen_x86_st_vec.
  * Modified by NeverD contributors, 2026-12-28: fields at one end of a 64-bit
  * register without SHRD.
+ * Modified by NeverD contributors, 2026-12-29: an exit without a link says
+ * which block it leaves.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -2768,7 +2770,8 @@ void tcg_gen_exit_tb(TCGContext *tcg_ctx, TranslationBlock *tb, unsigned idx)
     uintptr_t val = (uintptr_t)tb + idx;
 
     if (tb == NULL) {
-        tcg_debug_assert(idx == 0);
+        tcg_debug_assert(idx == 0 && tcg_ctx->uc_pending_tb);
+        val = (uintptr_t)tcg_ctx->uc_pending_tb | TB_EXIT_UNLINKED;
     } else if (idx <= TB_EXIT_IDXMAX) {
 #ifdef CONFIG_DEBUG_TCG
         /* This is an exit following a goto_tb.  Verify that we have
