@@ -16,7 +16,7 @@
    engine and in a context; the count of the regions that were taken away; what
    a snapshot holds.
    Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
-   page; the numbers of the memory snapshots. */
+   page; the numbers of the memory snapshots; contexts hold the state only. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -679,8 +679,9 @@ struct uc_context {
     FlatView *fv;         // The current flatview of the memory
     uint64_t snapshot;    // the number of the memory snapshot
     unsigned owner;       // and that of the engine that has it
+    bool cleared;         // whether a save has cleared what it leaves out
     char unused[UC_CPU_STATE_ALIGNMENT - 2 * sizeof(void *) - 5 * sizeof(int) -
-                sizeof(uint64_t)];
+                sizeof(uint64_t) - sizeof(bool)];
     // The saved CPU state. Register readers treat this as the CPU's own state
     // type, whose 16-byte aligned fields an x86 compiler reads with aligned
     // vector operands, so the header must not leave it misaligned.

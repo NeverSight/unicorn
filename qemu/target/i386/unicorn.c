@@ -19,7 +19,9 @@
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
  * code segment: EIP of an address and the other way; reserved bits of debug
  * registers in a saved context; CR8 of the register API holds back virtual
- * interrupts, too. */
+ * interrupts, too.
+ * Modified by NeverD contributors, 2026-12-29: tiles that a context leaves
+ * out. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -1891,8 +1893,15 @@ static inline void x86_context_copy(CPUX86State *to, const CPUX86State *from,
 
 static uc_err x86_context_save(struct uc_struct *uc, uc_context *context)
 {
-    x86_context_copy((CPUX86State *)context->data, uc->cpu->env_ptr,
-                     context->context_size);
+    CPUX86State *saved = (CPUX86State *)context->data;
+
+    /* A context can be written to a file. Tiles that are left out must not
+     * show what was in this memory before. */
+    if (!context->cleared || (saved->xstate_bv & XSTATE_XTILE_DATA_MASK)) {
+        memset(saved->xtiledata, 0, sizeof(saved->xtiledata));
+        context->cleared = true;
+    }
+    x86_context_copy(saved, uc->cpu->env_ptr, context->context_size);
     return UC_ERR_OK;
 }
 

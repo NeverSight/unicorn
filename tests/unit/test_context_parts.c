@@ -314,6 +314,94 @@ static void test_context_of_the_same_memory(void)
     OK(uc_close(uc));
 }
 
+/* What a program has had in its memory before does not get into a context,
+ * which it may write to a file: two of the same state are the same. */
+static void test_context_holds_the_state_only(void)
+{
+    enum { Blocks = 8 };
+    static const struct {
+        uc_arch arch;
+        uc_mode mode;
+    } cpus[] = {{UC_ARCH_X86, UC_MODE_64},
+                {UC_ARCH_ARM64, UC_MODE_ARM},
+                {UC_ARCH_ARM, UC_MODE_ARM},
+                {UC_ARCH_ARM, UC_MODE_MCLASS},
+                {UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN},
+                {UC_ARCH_RISCV, UC_MODE_RISCV64},
+                {UC_ARCH_PPC, UC_MODE_PPC32 | UC_MODE_BIG_ENDIAN},
+                {UC_ARCH_SPARC, UC_MODE_SPARC32 | UC_MODE_BIG_ENDIAN},
+                {UC_ARCH_S390X, UC_MODE_BIG_ENDIAN},
+                {UC_ARCH_M68K, UC_MODE_BIG_ENDIAN},
+                {UC_ARCH_TRICORE, UC_MODE_LITTLE_ENDIAN}};
+    uc_context *context[2];
+    unsigned i, k, turn;
+    uc_engine *uc;
+
+    for (i = 0; i < sizeof(cpus) / sizeof(cpus[0]); i++) {
+        void *old[Blocks];
+        size_t size, differs = 0;
+
+        if (!uc_arch_supported(cpus[i].arch)) {
+            continue;
+        }
+        TEST_CASE_("engine %u", i);
+        OK(uc_open(cpus[i].arch, cpus[i].mode, &uc));
+        size = uc_context_size(uc);
+        for (turn = 0; turn < 2; turn++) {
+            for (k = 0; k < Blocks; k++) {
+                old[k] = malloc(size);
+                TEST_ASSERT(old[k] != NULL);
+                memset(old[k], turn ? 0xc3 : 0x3c, size);
+            }
+            for (k = 0; k < Blocks; k++) {
+                free(old[k]);
+            }
+            OK(uc_context_alloc(uc, &context[turn]));
+            OK(uc_context_save(uc, context[turn]));
+        }
+        for (k = 0; k < size; k++) {
+            differs += ((uint8_t *)context[0])[k] != ((uint8_t *)context[1])[k];
+        }
+        TEST_CHECK(differs == 0);
+        TEST_MSG("%u bytes of %u differ", (unsigned)differs, (unsigned)size);
+        OK(uc_context_free(context[0]));
+        OK(uc_context_free(context[1]));
+        OK(uc_close(uc));
+    }
+}
+
+/* The tiles of an earlier save do not stay in a context either. */
+static void test_context_without_tiles(void)
+{
+    uc_context *empty, *context;
+    uint8_t tile[1024];
+    uc_engine *uc;
+    size_t size;
+
+    if (!uc_arch_supported(UC_ARCH_X86)) {
+        return;
+    }
+    memset(tile, 0x5a, sizeof(tile));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    size = uc_context_size(uc);
+    OK(uc_context_alloc(uc, &empty));
+    OK(uc_context_save(uc, empty));
+    OK(uc_context_alloc(uc, &context));
+    OK(uc_reg_write(uc, UC_X86_REG_TMM3, tile));
+    OK(uc_context_save(uc, context));
+    TEST_CHECK(memcmp(context, empty, size) != 0);
+    OK(uc_context_restore(uc, empty));
+    OK(uc_context_save(uc, context));
+    TEST_CHECK(memcmp(context, empty, size) == 0);
+    OK(uc_context_reg_write(context, UC_X86_REG_TMM3, tile));
+    TEST_CHECK(memcmp(context, empty, size) != 0);
+    OK(uc_context_save(uc, context));
+    TEST_CHECK(memcmp(context, empty, size) == 0);
+    OK(uc_context_free(context));
+    OK(uc_context_free(empty));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_context_without_memory", test_context_without_memory},
     {"test_context_never_saved", test_context_never_saved},
@@ -323,4 +411,6 @@ TEST_LIST = {
     {"test_context_of_a_later_snapshot", test_context_of_a_later_snapshot},
     {"test_context_of_a_closed_engine", test_context_of_a_closed_engine},
     {"test_context_of_the_same_memory", test_context_of_the_same_memory},
+    {"test_context_holds_the_state_only", test_context_holds_the_state_only},
+    {"test_context_without_tiles", test_context_without_tiles},
     {NULL, NULL}};
