@@ -1,7 +1,8 @@
 /* Original tests of the condition codes that callbacks see and write, NeverD
  * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
  * tests. */
-/* Modified by NeverD contributors, 2026-12-29: refused memory accesses. */
+/* Modified by NeverD contributors, 2026-12-29: refused memory accesses and
+ * flags written by device callbacks. */
 #include "unicorn_test.h"
 
 /* The condition codes of one instruction are in use behind another one, which
@@ -60,7 +61,7 @@ static struct {
     int flags, result;
     uint64_t others, seen;
     unsigned calls, fetches;
-    bool takes_code;
+    bool takes_code, stop;
     int pc;
     uint64_t at, next; /* the instruction with the callback, and its end */
     uint64_t nested_end;
@@ -93,6 +94,9 @@ static void act(uc_engine *uc)
     }
     if (c.action != Nothing) {
         OK(uc_reg_write(uc, c.flags, &flags));
+    }
+    if (c.stop) {
+        OK(uc_emu_stop(uc));
     }
     if (c.takes_code) {
         OK(uc_mem_protect(uc, Code, 2 * Size, UC_PROT_READ));
@@ -230,7 +234,7 @@ static bool on_tlb(uc_engine *uc, uint64_t at, uc_mem_type type,
 }
 
 /* The callbacks of an access. */
-enum { Accessed, Unmapped, Filled, Kinds };
+enum { Accessed, Unmapped, Filled, Mmio, Kinds };
 
 static const struct {
     const char *name;
@@ -243,6 +247,7 @@ static const struct {
      UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED,
      (void *)on_failure},
     {"TLB fills", Virtual, UC_HOOK_TLB_FILL, (void *)on_tlb},
+    {"device accesses", Device, 0, NULL},
 };
 
 static void check_row(const struct row *row, unsigned kind, enum action action,
@@ -281,8 +286,12 @@ static void check_row(const struct row *row, unsigned kind, enum action action,
     if (kind == Filled) {
         OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
     }
-    OK(uc_hook_add(uc, &hook, kinds[kind].type, kinds[kind].callback, NULL, 1,
-                   0));
+    if (kind == Mmio) {
+        OK(uc_mmio_map(uc, Device, Size, device_read, NULL, device_write, NULL));
+    } else {
+        OK(uc_hook_add(uc, &hook, kinds[kind].type, kinds[kind].callback, NULL,
+                       1, 0));
+    }
     OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, on_fetch, NULL, 1, 0));
     OK(uc_emu_start(uc, Code, variant & Counted ? end + row->set.size : end, 0,
                     variant & Counted ? count : 0));
@@ -468,9 +477,6 @@ static void test_callback_x86_flags(void)
         const uint64_t expected = x86_result(use, flags ^ others);
         uint64_t result;
 
-        if (action >= WriteOther && !row->type) {
-            continue; /* a device's callback changes no flags */
-        }
         memset(&c, 0, sizeof(c));
         c.flags = UC_X86_REG_EFLAGS;
         c.pc = UC_X86_REG_RIP;
@@ -490,9 +496,12 @@ static void test_callback_x86_flags(void)
     }
 }
 
-/* A refused access leaves the CPU at the memory instruction. The callback
- * has replaced the arithmetic flags since the CPU was synchronized. */
-enum fault_kind { Missing, Protected, TlbRefused, TlbDenied, FaultKinds };
+/* A refused access or an explicit stop leaves the CPU at the memory
+ * instruction unless the callback changes the PC. In either case it has
+ * replaced the flags since the CPU was synchronized. */
+enum fault_kind {
+    Missing, Protected, TlbRefused, TlbDenied, DeviceStop, FaultKinds
+};
 
 static bool refuse(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
                    int64_t value, void *user_data)
@@ -523,6 +532,7 @@ static void test_x86_flags_after_fault(void)
         {UC_ERR_READ_PROT, UC_ERR_WRITE_PROT},
         {UC_ERR_MMU_READ, UC_ERR_MMU_WRITE},
         {UC_ERR_MMU_READ, UC_ERR_MMU_WRITE},
+        {UC_ERR_OK, UC_ERR_OK},
     };
 
     if (!uc_arch_supported(UC_ARCH_X86)) {
@@ -552,7 +562,14 @@ static void test_x86_flags_after_fault(void)
         OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
         OK(uc_mem_write(uc, Code, code, sizeof(code)));
         OK(uc_reg_write(uc, UC_X86_REG_RDI, &data));
-        if (kind == TlbRefused || kind == TlbDenied) {
+        if (kind == DeviceStop) {
+            uc_tb tb;
+            /* Translate before the first device is mapped. */
+            c.stop = true;
+            OK(uc_ctl_request_cache(uc, (uint64_t)Code, &tb));
+            OK(uc_mmio_map(uc, Data, Size, device_read, NULL, device_write,
+                           NULL));
+        } else if (kind == TlbRefused || kind == TlbDenied) {
             OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
             OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, refuse_fill, &kind,
                            1, 0));

@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-29: a device callback can write
+ * the flags in the middle of a translated block. */
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
@@ -614,14 +616,9 @@ struct uc_struct {
     struct uc_requested_fill *requested_fill;
     /* Whether the run a callback started last ran out of time. */
     bool nested_timed_out;
-    /* A translator that keeps track of flags on its own, and not in the CPU
-     * state, has made blocks while there was no memory hook to change them.
-     * The first such hook drops the blocks. */
-    bool unwatched_flags;
-    /* Blocks call C helpers that access memory, and do not ask behind them
-     * what a callback has asked for: there was no memory hook, and no device.
-     * The first of either drops the blocks. */
-    bool unwatched_helpers;
+    /* Some blocks still assume that no hook or device can write flags
+     * during an access or interrupt a helper. */
+    bool unwatched_blocks;
 };
 
 /* Whether MR is RAM that a snapshot holds. Its bytes stay as they are: the
@@ -746,6 +743,12 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
 #define UC_MEMORY_HOOKS                                                        \
     (UC_HOOK_BIT(MEM_READ) | UC_HOOK_BIT(MEM_WRITE) |                          \
      UC_HOOK_BIT(MEM_READ_AFTER) | UC_HOOK_BIT(MEM_WRITE_AFTER))
+
+/* A successful access may call back without leaving the current block. */
+static inline bool uc_has_memory_callbacks(const uc_engine *uc)
+{
+    return (uc->hook_mask & UC_MEMORY_HOOKS) || uc->mapped_mmio_count;
+}
 
 static inline bool uc_x86_trace_eligible(const uc_engine *uc)
 {

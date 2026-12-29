@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-29: a device callback can write
+ * the flags in the middle of a translated block. */
 /*
  *  i386 translation
  *
@@ -248,7 +250,7 @@ typedef struct DisasContext {
      * instruction does not fit into. */
     CCOp block_cc_op;
     bool block_cc_op_dirty;
-    bool watched;         /* memory hooks exist: gen_watched_flags */
+    bool watched;         /* accesses may call back: gen_watched_flags */
     int ss32;   /* 32 bit stack segment */
     CCOp cc_op;  /* current CC operation */
     bool cc_op_dirty;
@@ -19931,9 +19933,9 @@ static bool insn_can_access(DisasContext *s, CPUX86State *env, int b)
     return (modrm >> 6) != 3;
 }
 
-/* A memory hook is called in the middle of an instruction and may write
- * the flags. The code behind the access knows them by the last operation
- * it generated and would not see that. While there are such hooks, an
+/* A memory hook or device callback can write the flags in the middle of
+ * an instruction. Code that knows the last operation it generated would
+ * miss the change. When an access can call back, an
  * instruction that can access memory therefore stores the operation before
  * it begins, and takes it from the CPU state from there on. */
 static void gen_watched_flags(DisasContext *s)
@@ -24907,7 +24909,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->cc_op = CC_OP_DYNAMIC;
     dc->insn_ops = NULL;
     dc->cc_op_dirty = false;
-    dc->watched = dc->uc->hook_mask & UC_MEMORY_HOOKS;
+    dc->watched = uc_has_memory_callbacks(dc->uc);
     dc->cs_base = dc->base.tb->pc - x86_code_offset(dc->base.tb->pc, cs_key);
     dc->cs_limit = x86_code_limit(cs_key);
     dc->popl_esp_hack = 0;

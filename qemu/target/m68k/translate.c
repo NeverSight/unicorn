@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-29: a device callback can write
+ * the flags in the middle of a translated block. */
 /*
  *  m68k translation
  *
@@ -7302,7 +7304,7 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 
     /* The hook of an access reads and writes the condition codes as a code
      * hook does. What it writes holds from there on. */
-    if (unlikely(uc->hook_mask & UC_MEMORY_HOOKS) &&
+    if (unlikely(uc_has_memory_callbacks(uc)) &&
         dc->cc_op != CC_OP_DYNAMIC && insn_can_access(insn)) {
         update_cc_op(dc);
         dc->cc_op = CC_OP_DYNAMIC;

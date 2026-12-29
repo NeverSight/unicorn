@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-29: a device callback can write
+ * the flags in the middle of a translated block. */
 /*
  *  Host code generation
  *
@@ -3290,8 +3292,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     note_translator_state(cpu->uc);
 #if defined(TARGET_I386) || defined(TARGET_M68K) || defined(TARGET_S390X) ||  \
     defined(TARGET_SPARC)
-    if (!(cpu->uc->hook_mask & UC_MEMORY_HOOKS)) {
-        cpu->uc->unwatched_flags = true;
+    if (!uc_has_memory_callbacks(cpu->uc)) {
+        cpu->uc->unwatched_blocks = true;
     }
 #endif
     assert_memory_lock();

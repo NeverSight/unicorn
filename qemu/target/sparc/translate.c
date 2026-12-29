@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-29: a device callback can write
+ * the flags in the middle of a translated block. */
 /*
    SPARC translation
 
@@ -5658,7 +5660,7 @@ static void disas_sparc_insn(DisasContext * dc, unsigned int insn)
 
             /* Unicorn: the hook of an access may write the condition codes.
              * Their operands and the operation are in the CPU state. */
-            if (unlikely(dc->uc->hook_mask & UC_MEMORY_HOOKS)) {
+            if (unlikely(uc_has_memory_callbacks(dc->uc))) {
                 dc->cc_op = CC_OP_DYNAMIC;
             }
 

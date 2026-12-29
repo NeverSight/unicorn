@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-29: a device callback can write
+ * the flags in the middle of a translated block. */
 /*
  *  S/390 translation
  *
@@ -7172,7 +7174,7 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
     bool hooked = !s->ex_value &&
                   HOOK_EXISTS_BOUNDED(s->uc, UC_HOOK_CODE, s->base.pc_next);
     /* So does the hook of an access. What it writes holds from there on. */
-    if (hooked || (unlikely(s->uc->hook_mask & UC_MEMORY_HOOKS) && insn &&
+    if (hooked || (unlikely(uc_has_memory_callbacks(s->uc)) && insn &&
                    insn_can_access(insn))) {
         update_cc_op(s);
         s->cc_op = CC_OP_DYNAMIC;

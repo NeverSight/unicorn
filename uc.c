@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-29: a device callback can write
+ * the flags in the middle of a translated block. */
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified by NeverD contributors, 2026-12-22: x86 execution, observers,
@@ -2024,6 +2026,18 @@ static bool reserve_mapped_blocks(uc_engine *uc, unsigned extra)
     return true;
 }
 
+/* The first memory hook or device invalidates code made on the assumption
+ * that no callback can run during a successful access. */
+static void drop_unwatched_blocks(uc_engine *uc)
+{
+    const struct hook everywhere = {.begin = 1};
+
+    if (uc->unwatched_blocks) {
+        uc->unwatched_blocks = false;
+        uc->invalidate_trace(uc, &everywhere);
+    }
+}
+
 // common setup/error checking shared between uc_mem_map and uc_mem_map_ptr
 static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
 {
@@ -2043,6 +2057,7 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
     uc->mapped_block_count++;
     if (!block->ram) {
         uc->mapped_mmio_count++;
+        drop_unwatched_blocks(uc);
     }
 
     return UC_ERR_OK;
@@ -2132,19 +2147,6 @@ uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
     return res;
 }
 
-/* Drops the blocks that were made while nothing could call back in the middle
- * of their instructions. DROP says so for more than the calls of helpers. */
-static void drop_unwatched_blocks(uc_engine *uc, bool drop)
-{
-    const struct hook everywhere = {.begin = 1};
-
-    if (drop || uc->unwatched_helpers) {
-        uc->unwatched_flags = false;
-        uc->unwatched_helpers = false;
-        uc->invalidate_trace(uc, &everywhere);
-    }
-}
-
 UNICORN_EXPORT
 uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
                    uc_cb_mmio_read_t read_cb, void *user_data_read,
@@ -2164,9 +2166,6 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
     // (or lack thereof) will determine the permissions used.
     res = mem_map(uc, uc->memory_map_io(uc, address, size, read_cb, write_cb,
                                         user_data_read, user_data_write));
-    if (res == UC_ERR_OK) {
-        drop_unwatched_blocks(uc, false);
-    }
     restore_jit_state(uc);
     return res;
 }
@@ -2717,7 +2716,7 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     } else {
         refresh_memory_hooks(uc, type);
         if (uc->hook_mask & UC_MEMORY_HOOKS) {
-            drop_unwatched_blocks(uc, uc->unwatched_flags);
+            drop_unwatched_blocks(uc);
         }
         /* The internal x86 instruction counter has a dedicated TB key. */
         if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT |
