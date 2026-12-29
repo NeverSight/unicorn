@@ -6,7 +6,8 @@
  *  Modified by NeverD contributors, 2026-12-25: restore_cached_opc is always
  *  inlined; whether a write is known to miss the code of its page.
  *  Modified by NeverD contributors, 2026-12-29: identify the part of an
- *  extended block interrupted by a memory access.
+ *  extended block interrupted by a memory access and query translated
+ *  pages.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -87,10 +88,11 @@ void x86_refund_redirect(CPUState *cpu, uintptr_t host_pc);
 struct page_collection *page_collection_lock(struct uc_struct *uc, tb_page_addr_t start,
                                              tb_page_addr_t end);
 void page_collection_unlock(struct page_collection *set);
-/* False only if the page has no translated code to protect. */
 const uint8_t *ram_page_or_null(struct uc_struct *uc, ram_addr_t addr);
+bool tb_page_has_code(struct uc_struct *uc, tb_page_addr_t addr);
 bool tb_page_write_misses_code(struct uc_struct *uc, tb_page_addr_t start,
                                unsigned len);
+/* False only if the page has no translated code to protect. */
 bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
                                   tb_page_addr_t start, int len,
                                   uintptr_t retaddr);

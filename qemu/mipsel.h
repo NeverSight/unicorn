@@ -1317,6 +1317,7 @@
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_mipsel
 #define tb_invalidate_phys_range tb_invalidate_phys_range_mipsel
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_mipsel
+#define tb_page_has_code tb_page_has_code_mipsel
 #define tb_page_write_misses_code tb_page_write_misses_code_mipsel
 #define tb_check_code tb_check_code_mipsel
 #define tb_part_left tb_part_left_mipsel

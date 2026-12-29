@@ -15,7 +15,7 @@
 # Modified by NeverD contributors, 2026-12-29: tb_forget_dropped;
 # translator_open_page; tlb_page_alone and tlb_place_counted;
 # tcg_gen_side_exit and tb_part_left; tcg_gen_loop_head and
-# tcg_gen_loop_back; helper_cc_compute_z.
+# tcg_gen_loop_back; helper_cc_compute_z; tb_page_has_code.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -1334,6 +1334,7 @@ tb_exec_unlock \
 tb_invalidate_phys_page_range \
 tb_invalidate_phys_range \
 tb_invalidate_phys_page_fast \
+tb_page_has_code \
 tb_page_write_misses_code \
 tb_check_code \
 tb_part_left \

@@ -1317,6 +1317,7 @@
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_m68k
 #define tb_invalidate_phys_range tb_invalidate_phys_range_m68k
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_m68k
+#define tb_page_has_code tb_page_has_code_m68k
 #define tb_page_write_misses_code tb_page_write_misses_code_m68k
 #define tb_check_code tb_check_code_m68k
 #define tb_part_left tb_part_left_m68k

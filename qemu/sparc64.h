@@ -1317,6 +1317,7 @@
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_sparc64
 #define tb_invalidate_phys_range tb_invalidate_phys_range_sparc64
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_sparc64
+#define tb_page_has_code tb_page_has_code_sparc64
 #define tb_page_write_misses_code tb_page_write_misses_code_sparc64
 #define tb_check_code tb_check_code_sparc64
 #define tb_part_left tb_part_left_sparc64

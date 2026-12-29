@@ -1,5 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-29: canonical page crossings, stores
- * into code, and callback flags on faults and first device accesses. */
+ * into code, and callback flags on faults and first device accesses.
+ * Check for translated code before trapping a first write. */
 /*
  *  Common CPU TLB handling
  *
@@ -1556,6 +1557,20 @@ static void tlb_make_room(CPUArchState *env, int mmu_idx, target_ulong page)
     }
 }
 
+/* A page can be executable without holding translated code. The first
+ * translation protects existing entries. Keep trapping writes to aliases,
+ * snapshots and ranges that cover two backing pages. */
+static inline bool first_write_needs_check(uc_engine *uc,
+                                           const MemoryRegion *mr,
+                                           ram_addr_t addr)
+{
+    if (mr->ram_block->host_aliases || uc_snapshot_holds(uc, mr)) {
+        return true;
+    }
+    return (mr->perms & UC_PROT_EXEC) &&
+           ((addr & (TARGET_PAGE_SIZE - 1)) || tb_page_has_code(uc, addr));
+}
+
 /* Add a new TLB entry. At most one entry for a given virtual address
  * is permitted. Only a single TARGET_PAGE_SIZE region is mapped, the
  * supplied size is only used by tlb_flush_page.
@@ -1624,14 +1639,10 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     write_address = address;
     if (is_ram) {
         iotlb = memory_region_get_ram_addr(section->mr) + xlat;
-        /* Only potentially executable or copy-on-write RAM needs a
-         * first-write trap. Observer tags are applied separately. */
         if (prot & PAGE_WRITE) {
             if (section->readonly) {
                 write_address |= TLB_FORCE_SLOW;
-            } else if (((section->mr->perms & UC_PROT_EXEC) ||
-                        section->mr->ram_block->host_aliases ||
-                        uc_snapshot_holds(cpu->uc, section->mr)) &&
+            } else if (first_write_needs_check(cpu->uc, section->mr, iotlb) &&
                        cpu_physical_memory_is_clean(iotlb)) {
                 write_address |= TLB_NOTDIRTY;
             }

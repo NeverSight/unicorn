@@ -622,6 +622,53 @@ static void test_x86_code_on_a_page_of_stores(void)
     OK(uc_close(e.uc));
 }
 
+/* The data TLB can be filled before the first translation or refilled
+ * while that translation is still cached. The very first guest store
+ * must invalidate it in either order. */
+static void test_x86_first_store_to_code(void)
+{
+    const uint64_t value = 0x12345678;
+    const uint64_t page = 0x202000;
+    unsigned i;
+
+    if (!uc_arch_supported(UC_ARCH_X86)) {
+        return;
+    }
+    for (i = 0; i < 4; ++i) {
+        const bool warm = i & 1;
+        const bool request = i & 2;
+        uint64_t load, store;
+        Engine e;
+
+        x86_open(&e);
+        load = x86_code(&e, "\x8b\x07", 2);  /* mov eax, [rdi] */
+        store = x86_code(&e, "\x89\x0f", 2); /* mov [rdi], ecx */
+        OK(uc_mem_map(e.uc, page, Size, UC_PROT_ALL));
+        e.next = page;
+        x86_code(&e, "\xb8\x00\x00\x00\x00", 5); /* mov eax, 0 */
+
+        if (warm) {
+            TEST_CHECK(x86_run(&e, load, UC_X86_REG_RDI, page + 1) == 0);
+        }
+        if (request) {
+            uc_tb tb;
+
+            OK(uc_ctl_request_cache(e.uc, page, &tb));
+        } else {
+            TEST_CHECK(x86_run(&e, page, UC_X86_REG_RDI, 0) == 0);
+        }
+        if (!warm) {
+            OK(uc_ctl_flush_tlb(e.uc));
+        }
+        OK(uc_reg_write(e.uc, UC_X86_REG_RCX, &value));
+        x86_run(&e, store, UC_X86_REG_RDI, page + 1);
+        TEST_CHECK(x86_run(&e, page, UC_X86_REG_RDI, 0) == value);
+        TEST_MSG("warm %u, cache request %u", (unsigned)warm,
+                 (unsigned)request);
+        OK(uc_close(e.uc));
+    }
+}
+
 enum {
     Tables = 0x200000,
     Table = Tables + 0x3000, /* of the first 2 MB */
@@ -1784,6 +1831,7 @@ TEST_LIST = {
     {"test_walks", test_walks},
     {"test_neighbours_in_a_snapshot", test_neighbours_in_a_snapshot},
     {"test_x86_code_on_a_page_of_stores", test_x86_code_on_a_page_of_stores},
+    {"test_x86_first_store_to_code", test_x86_first_store_to_code},
     {"test_x86_page_tables", test_x86_page_tables},
     {"test_x86_neighbours_that_come", test_x86_neighbours_that_come},
     {"test_x86_pages_that_come_back", test_x86_pages_that_come_back},

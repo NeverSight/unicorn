@@ -1,5 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-29: stores into the executing block
- * and flags written by newly installed memory callbacks. */
+ * and flags written by newly installed memory callbacks. Check for code on
+ * a data TLB fill. */
 /*
  *  Host code generation
  *
@@ -1019,6 +1020,15 @@ static PageDesc *page_find_alloc(struct uc_struct *uc, tb_page_addr_t index, int
 static inline PageDesc *page_find(struct uc_struct *uc, tb_page_addr_t index)
 {
     return page_find_alloc(uc, index, 0);
+}
+
+/* A data TLB fill may precede the first translation of this page.
+ * tb_page_add() protects all its existing translations at that point. */
+bool tb_page_has_code(struct uc_struct *uc, tb_page_addr_t addr)
+{
+    const PageDesc *p = page_find(uc, addr >> TARGET_PAGE_BITS);
+
+    return p && p->first_tb;
 }
 
 #ifdef TARGET_HAS_PRECISE_SMC
