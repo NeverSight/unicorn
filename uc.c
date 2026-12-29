@@ -23,7 +23,7 @@
  * that a target tells; contexts that do not fit the CPU, and where their data
  * lies; what a snapshot holds is asked in one place.
  * Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
- * page. */
+ * page; ends of a run that a callback sets. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -297,14 +297,20 @@ static gboolean uc_drop_exit_iter(gpointer key, gpointer val, gpointer data)
     return false;
 }
 
-/* Drops the blocks kept for the exits uc_ctl set, which end at them:
- * before that set changes or stops applying. */
-static void uc_drop_kept_ctl_exits(uc_engine *uc)
+/* Drops the blocks that halt where a run ends, or pass it: in front of a change
+ * of the exits that uc_ctl sets, of which some may have been kept for the next
+ * run, and behind it. That is for a callback, whose run goes on with the
+ * blocks that it has. */
+static void uc_drop_exits(uc_engine *uc)
 {
-    if (uc->ctl_exits_kept) {
-        uc->ctl_exits_kept = false;
+    if (!uc->use_exits) {
+        for (int level = 0; level < uc->nested_level; level++) {
+            uc->invalidate_exit(uc, uc->exits[level]);
+        }
+    } else if (uc->ctl_exits_kept || uc->nested_level) {
         g_tree_foreach(uc->ctl_exits, uc_drop_exit_iter, uc);
     }
+    uc->ctl_exits_kept = false;
 }
 
 static gint uc_exits_cmp(gconstpointer a, gconstpointer b, gpointer user_data)
@@ -1710,10 +1716,8 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
     }
 
     // If UC_CTL_UC_USE_EXITS is set, then the @until param won't have any
-    // effect. This is designed for the backward compatibility.
-    if (!uc->use_exits) {
-        uc->exits[uc->nested_level - 1] = until;
-    }
+    // effect, unless a callback of the run takes that back.
+    uc->exits[uc->nested_level - 1] = until;
 
     if (timeout) {
         // microseconds -> nanoseconds; a larger timeout never expires
@@ -3395,16 +3399,16 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
     case UC_CTL_UC_USE_EXITS: {
         if (rw == UC_CTL_IO_WRITE) {
             int use_exits = va_arg(args, int);
-            if (uc->ctl_exits_kept) {
-                save_jit_state(uc);
-                uc_drop_kept_ctl_exits(uc);
-                restore_jit_state(uc);
-            }
+
+            save_jit_state(uc);
+            uc_drop_exits(uc);
             /* Re-enabling starts from an empty exit list. */
             if (!use_exits && uc->ctl_exits != NULL) {
                 g_tree_remove_all(uc->ctl_exits);
             }
             uc->use_exits = use_exits != 0;
+            uc_drop_exits(uc);
+            restore_jit_state(uc);
             if (uc->publish_run) {
                 uc->publish_run(uc);
             }
@@ -3453,12 +3457,13 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
             uint64_t *exits = va_arg(args, uint64_t *);
             size_t cnt = va_arg(args, size_t);
 
-            uc_drop_kept_ctl_exits(uc);
+            uc_drop_exits(uc);
             g_tree_remove_all(uc->ctl_exits);
 
             for (size_t i = 0; i < cnt; i++) {
                 uc_add_exit(uc, exits[i]);
             }
+            uc_drop_exits(uc);
         } else {
             err = UC_ERR_ARG;
         }
