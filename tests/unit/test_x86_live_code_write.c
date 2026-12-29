@@ -1,5 +1,6 @@
-/* Original live code write regression, NeverD contributors, 2026-12-22, and of
- * an invalid instruction that is repaired, 2026-12-27.
+/* Original live code write regression, NeverD contributors, 2026-12-22, of an
+ * invalid instruction that is repaired, 2026-12-27, and of a block that is
+ * dropped and then writes over itself, 2026-12-28.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
 
@@ -266,7 +267,153 @@ static void test_invalid_instruction_repaired(void)
     }
 }
 
+/* A callback drops the block that runs. The block goes on, and writes over an
+ * instruction of its own: that one is executed as it is by then. */
+enum {
+    Own = 0x5000, /* two pages */
+    Data = 0x9000,
+    Device = 0x10000,
+    Inner = 0x18000,
+    PageOffset = 0x800,
+    Runs = 16,
+    Early = 1, /* the runs in which a callback drops the block: at once, and */
+    Late = 14, /* when stores have asked for the page's code many times */
+};
+
+/* What the callback does. */
+enum { Removes, WritesBehind, RemovesAndRuns, Ways };
+
+typedef struct {
+    int way;
+    bool drops;
+    uint64_t begin;
+} dropped;
+
+/* inc byte [edi + 40h]; jmp; mov [esi + 40h], al; jmp; inc byte [edi + 41h]:
+ * accesses next to those of the block that waits. */
+static const char inner[] = "\xfe\x47\x40\xeb\x00\x88\x46\x40"
+                            "\xeb\x00\xfe\x47\x41";
+
+static void drop(uc_engine *uc, dropped *d)
+{
+    const uint8_t value = 0x44;
+
+    if (!d->drops) {
+        return;
+    }
+    d->drops = false;
+    if (d->way == WritesBehind) {
+        OK(uc_mem_write(uc, d->begin + 7, &value, 1));
+        return;
+    }
+    OK(uc_ctl_remove_cache(uc, d->begin, d->begin + 1));
+    if (d->way == RemovesAndRuns) {
+        OK(uc_emu_start(uc, Inner, Inner + sizeof(inner) - 1, 0, 0));
+    }
+}
+
+static void on_dropping_store(uc_engine *uc, uc_mem_type type, uint64_t address,
+                              int size, int64_t value, void *user_data)
+{
+    drop(uc, user_data);
+}
+
+static uint64_t device_read(uc_engine *uc, uint64_t offset, unsigned size,
+                            void *user_data)
+{
+    return 0;
+}
+
+static void device_write(uc_engine *uc, uint64_t offset, unsigned size,
+                         uint64_t value, void *user_data)
+{
+    drop(uc, user_data);
+}
+
+static void run_dropped(uc_mode mode, int way, bool device, bool crosses,
+                        bool snapshot)
+{
+    /* mov [edi], eax; mov [esi], cl; mov bl, 11h; mov bh, 33h */
+    static const uint8_t code[] = {0x89, 0x07, 0x88, 0x0e,
+                                   0xb3, 0x11, 0xb7, 0x33};
+    /* The first instruction can begin in the page in front of the others. */
+    const uint64_t begin = Own + (crosses ? 0x1000 - 1 : 0x100);
+    const uint32_t edi = device ? Device : Data, eax = 1;
+    dropped d = {way, false, begin};
+    uc_context *context = NULL;
+    uc_engine *uc;
+    uc_hook hook;
+
+    OK(uc_open(UC_ARCH_X86, mode, &uc));
+    if (snapshot) {
+        OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_CPU | UC_CTL_CONTEXT_MEMORY));
+        OK(uc_context_alloc(uc, &context));
+    }
+    OK(uc_mem_map(uc, Own, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_map(uc, Inner, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Inner, inner, sizeof(inner) - 1));
+    /* While there is a device all code is translated, from the first run. */
+    OK(uc_mmio_map(uc, Device, 0x1000, device_read, NULL, device_write, &d));
+    if (!device) {
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, on_dropping_store, &d,
+                       Data, Data + 3));
+    }
+    for (unsigned i = 0; i < Runs; i++) {
+        const bool changes = i == Early || i == Late;
+        /* The immediate of the next instruction, or of the one behind it, or
+         * a byte of the same page. */
+        const unsigned at = !changes ? PageOffset : i == Early ? 5 : 7;
+        const uint32_t page = Own + (crosses ? 0x1000 : 0);
+        const uint32_t esi = (at == PageOffset ? page : (uint32_t)begin) + at;
+        const uint32_t ecx = 0x60 + i;
+        uint32_t bl = 0x11, bh = 0x33, ebx = 0;
+
+        OK(uc_mem_write(uc, begin, code, sizeof(code)));
+        if (snapshot) {
+            OK(uc_context_save(uc, context));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+        OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+        OK(uc_reg_write(uc, UC_X86_REG_EDI, &edi));
+        OK(uc_reg_write(uc, UC_X86_REG_ESI, &esi));
+        d.drops = changes;
+        OK(uc_emu_start(uc, begin, begin + sizeof(code), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_EBX, &ebx));
+        if (changes) {
+            /* What the callback has written holds from the next block on: the
+             * one that is dropped ends where it writes over itself. */
+            bh = way == WritesBehind ? 0x44 : bh;
+            bl = at == 5 ? ecx : bl;
+            bh = at == 7 ? ecx : bh;
+        }
+        TEST_CHECK((ebx & 0xffff) == (bh << 8 | bl));
+        TEST_MSG("%d bits, way %d%s%s%s, run %u: BX %04x, not %02x%02x",
+                 mode == UC_MODE_64 ? 64 : 32, way, device ? ", device" : "",
+                 crosses ? ", two pages" : "", snapshot ? ", snapshot" : "", i,
+                 ebx & 0xffff, bh, bl);
+        if (snapshot) {
+            OK(uc_context_restore(uc, context));
+        }
+    }
+    if (snapshot) {
+        OK(uc_context_free(context));
+    }
+    OK(uc_close(uc));
+}
+
+static void test_dropped_block_changes_itself(void)
+{
+    for (int i = 0; i < 16; i++) {
+        for (int way = 0; way < Ways; way++) {
+            run_dropped(i & 1 ? UC_MODE_64 : UC_MODE_32, way, i & 2, i & 4,
+                        i & 8);
+        }
+    }
+}
+
 TEST_LIST = {
+    {"test_dropped_block_changes_itself", test_dropped_block_changes_itself},
     {"test_invalid_instruction_repaired", test_invalid_instruction_repaired},
     {"test_live_write_from_interrupt_hook_16",
      test_live_write_from_interrupt_hook_16},

@@ -10,7 +10,7 @@
  * Modified by NeverD contributors, 2026-12-28: an extension stays in the
  * register of its operand.
  * Modified by NeverD contributors, 2026-12-29: the block that a new edge comes
- * from.
+ * from; what a run inside a translation leaves.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -566,6 +566,8 @@ void tcg_resume(TCGContext *s, TCGContext *outer)
     outer->halt_at_page_start = s->halt_at_page_start;
     outer->x86_last_code_byte = s->x86_last_code_byte;
     outer->x86_page_targets = s->x86_page_targets;
+    outer->dropped = s->dropped;
+    outer->dropped_go = s->dropped_go;
     outer->custom_helper_infos = s->custom_helper_infos;
     outer->region = s->region;
     outer->tree = s->tree;

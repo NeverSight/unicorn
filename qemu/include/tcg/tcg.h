@@ -12,7 +12,7 @@
  * as well have 32-bit operands; SSE instructions whose destination has the
  * place of a source.
  * Modified by NeverD contributors, 2026-12-29: an exit without a link says
- * which block it leaves.
+ * which block it leaves; the blocks that were dropped while they ran.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -692,6 +692,11 @@ struct TCGContext {
     void *code_gen_highwater;
 
     size_t tb_phys_invalidate_count;
+    /* The blocks that have been dropped, but may still run: they are on the
+     * lists of their pages. Chained by jmp_list_next[0]. */
+    TranslationBlock *dropped;
+    /* Some of them may be left by now: tb_forget_dropped() */
+    bool dropped_go;
 
     /* Track which vCPU triggers events */
     CPUState *cpu;                      /* *_trans */

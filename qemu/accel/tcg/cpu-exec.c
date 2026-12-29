@@ -33,7 +33,7 @@
  *  Modified by NeverD contributors, 2026-12-28: x86 code ends at the limit of
  *  its segment.
  *  Modified by NeverD contributors, 2026-12-29: the block that a new edge
- *  comes from.
+ *  comes from; blocks that were dropped while they ran.
  */
 
 #include "qemu/osdep.h"
@@ -843,6 +843,11 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
              * that lived across the sigsetjmp above made every short run
              * slower. */
             cpu_tb_jmp_cache_ready(cpu);
+#ifdef TARGET_HAS_PRECISE_SMC
+            if (unlikely(uc->tcg_ctx->dropped_go)) {
+                tb_forget_dropped(uc, NULL);
+            }
+#endif
             tb = tb_find(cpu, last_tb, tb_exit, cflags);
             if (!tb) {
                 /* A siglongjmp takes longer than the rest of a short run. */

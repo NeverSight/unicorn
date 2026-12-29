@@ -24,7 +24,7 @@
  *  cluster; the second page of an x86 block, and requests behind the limit of
  *  its segment.
  *  Modified by NeverD contributors, 2026-12-29: blocks that run go over to the
- *  copy of their page.
+ *  copy of their page; a block that is dropped while it runs.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1946,6 +1946,10 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
 #ifdef TARGET_I386
     cpu->uc->tcg_ctx->x86_page_targets = NULL;
 #endif
+#ifdef TARGET_HAS_PRECISE_SMC
+    cpu->uc->tcg_ctx->dropped = NULL;
+    cpu->uc->tcg_ctx->dropped_go = false;
+#endif
     tcg_region_reset_all(cpu->uc->tcg_ctx);
     cpu->uc->tb_copies_used = 0;
     /* No block survives to be given back. */
@@ -2026,6 +2030,9 @@ static bool tb_flush_nested(struct uc_struct *uc)
         }
         tcg_tb_remove(s, tb);
     }
+#ifdef TARGET_HAS_PRECISE_SMC
+    tb_forget_dropped(uc, NULL);
+#endif
     g_free(behind.blocks);
     cpu_tb_jmp_cache_clear(uc->cpu);
     tcg_code_reset_to(s, behind.mark);
@@ -2105,6 +2112,17 @@ static inline void tb_reset_jump(TranslationBlock *tb, int n)
     tb_set_jmp_target(tb, n, addr);
 }
 
+/* The jump N out of TB leads to a lookup of the next block again. */
+static inline void tb_unlink_exit(TranslationBlock *tb, int n)
+{
+    tb_reset_jump(tb, n);
+#ifdef TARGET_I386
+    if (!n) {
+        tb->x86_dispatch_ready = false;
+    }
+#endif
+}
+
 /* remove any jumps to the TB */
 static inline void tb_jmp_unlink(TranslationBlock *dest)
 {
@@ -2112,12 +2130,7 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
     int n;
 
     TB_FOR_EACH_JMP(dest, tb, n) {
-        tb_reset_jump(tb, n);
-#ifdef TARGET_I386
-        if (!n) {
-            tb->x86_dispatch_ready = false;
-        }
-#endif
+        tb_unlink_exit(tb, n);
         atomic_and(&tb->jmp_dest[n], (uintptr_t)NULL | 1);
         /* No need to clear the list entry; setting the dest ptr is enough */
     }
@@ -2135,11 +2148,11 @@ static void tb_move_pages(struct uc_struct *uc, TranslationBlock *tb,
                           tb_page_addr_t to)
 {
     struct qht *table = &uc->tcg_ctx->tb_ctx.htable;
-    const bool hashed = !(tb_cflags(tb) & CF_NOCACHE);
+    const bool hashed = !(tb_cflags(tb) & (CF_NOCACHE | CF_INVALID));
     bool moves[2];
     unsigned n;
 
-    if (tb_cflags(tb) & CF_INVALID) {
+    if ((tb_cflags(tb) & CF_INVALID) && (tb_cflags(tb) & CF_NOCACHE)) {
         return;
     }
     for (n = 0; n < 2; n++) {
@@ -2244,6 +2257,17 @@ void x86_unlink_pages(CPUState *cpu)
 }
 #endif
 
+/* Takes TB off the lists of the blocks that its pages have. */
+static void tb_leave_pages(struct uc_struct *uc, TranslationBlock *tb)
+{
+    for (int n = 0; n < 2 && tb->page_addr[n] != -1; n++) {
+        PageDesc *p = page_find(uc, tb->page_addr[n] >> TARGET_PAGE_BITS);
+
+        tb_page_remove(p, tb);
+        invalidate_page_bitmap(p);
+    }
+}
+
 /*
  * In user-mode, call with mmap_lock held.
  * In !user-mode, if @rm_from_page_list is set, call with the TB's pages'
@@ -2253,10 +2277,16 @@ static void do_tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, boo
 {
     CPUState *cpu = tcg_ctx->uc->cpu;
     struct uc_struct *uc = tcg_ctx->uc;
-    PageDesc *p;
     uint32_t h;
     tb_page_addr_t phys_pc;
     bool code_gen_locked;
+#ifdef TARGET_HAS_PRECISE_SMC
+    /* A block of one instruction has nothing behind its store. */
+    const bool may_run = rm_from_page_list && uc->nested_level &&
+                         !(tb_cflags(tb) & CF_NOCACHE);
+#else
+    const bool may_run = false;
+#endif
 
     assert_memory_lock();
     code_gen_locked = tb_exec_is_locked(uc);
@@ -2276,15 +2306,8 @@ static void do_tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, boo
     }
 
     /* remove the TB from the page list */
-    if (rm_from_page_list) {
-        p = page_find(tcg_ctx->uc, tb->page_addr[0] >> TARGET_PAGE_BITS);
-        tb_page_remove(p, tb);
-        invalidate_page_bitmap(p);
-        if (tb->page_addr[1] != -1) {
-            p = page_find(tcg_ctx->uc, tb->page_addr[1] >> TARGET_PAGE_BITS);
-            tb_page_remove(p, tb);
-            invalidate_page_bitmap(p);
-        }
+    if (rm_from_page_list && !may_run) {
+        tb_leave_pages(uc, tb);
     }
 
     /* remove the TB from the hash list */
@@ -2294,14 +2317,30 @@ static void do_tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, boo
     }
 
     /* suppress this TB from the two jump lists */
-    tb_remove_from_jmp_list(tb, 0);
-    tb_remove_from_jmp_list(tb, 1);
+    for (unsigned n = 0; n < 2; n++) {
+        /* TB can be the block that runs, and a callback has dropped it, or
+         * the engine for reasons of its own. Then it goes on to its end, and
+         * the block behind it can be dropped as well before that, or even
+         * lose its place in the buffer. Nobody would tell TB. */
+        if (uc->nested_level && (tb->jmp_dest[n] & ~(uintptr_t)1)) {
+            tb_unlink_exit(tb, n);
+        }
+        tb_remove_from_jmp_list(tb, n);
+    }
 
     /* suppress any remaining jumps to this TB */
     tb_jmp_unlink(tb);
 
     tcg_ctx->tb_phys_invalidate_count = tcg_ctx->tb_phys_invalidate_count + 1;
 
+    if (may_run) {
+        /* If TB goes on, it may write over its own next instructions: that
+         * is found by the lists of its pages. */
+        tb->jmp_list_next[0] = (uintptr_t)tcg_ctx->dropped;
+        tcg_ctx->dropped = tb;
+        tcg_ctx->dropped_go = true;
+        uc->code_page_desc = NULL;
+    }
     tb_exec_change(uc, code_gen_locked);
 }
 
@@ -2309,6 +2348,31 @@ static void tb_phys_invalidate__locked(TCGContext *tcg_ctx, TranslationBlock *tb
 {
     do_tb_phys_invalidate(tcg_ctx, tb, true);
 }
+
+#ifdef TARGET_HAS_PRECISE_SMC
+/* Takes the dropped blocks that no run can be in off the lists of their pages.
+ * RUNNING is the one that runs, or NULL. The runs around this one may go on
+ * with those that are older than it. */
+void tb_forget_dropped(struct uc_struct *uc, const TranslationBlock *running)
+{
+    TCGContext *s = uc->tcg_ctx;
+    const void *mark = uc->nested_level > 1 ? uc->nested_code : NULL;
+    TranslationBlock *tb = s->dropped, *next;
+
+    s->dropped = NULL;
+    s->dropped_go = false;
+    for (; tb; tb = next) {
+        next = (TranslationBlock *)tb->jmp_list_next[0];
+        if (tb != running && (const void *)tb >= mark) {
+            tb_leave_pages(uc, tb);
+        } else {
+            s->dropped_go |= tb == running;
+            tb->jmp_list_next[0] = (uintptr_t)s->dropped;
+            s->dropped = tb;
+        }
+    }
+}
+#endif
 
 /* invalidate one TB
  *
@@ -2988,6 +3052,10 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
                                      &current_flags);
             }
 #endif /* TARGET_HAS_PRECISE_SMC */
+            if (tb_cflags(tb) & CF_INVALID) {
+                /* It has been dropped before, and may still run. */
+                continue;
+            }
             tb_phys_invalidate__locked(uc->tcg_ctx, tb);
         }
     }
@@ -3086,6 +3154,12 @@ tb_invalidate_phys_page_slow(struct uc_struct *uc,
 
     assert_memory_lock();
 
+#ifdef TARGET_HAS_PRECISE_SMC
+    if (unlikely(uc->tcg_ctx->dropped_go) && (retaddr || uc->interpreting)) {
+        tb_forget_dropped(
+            uc, retaddr ? tcg_tb_lookup(uc->tcg_ctx, retaddr) : NULL);
+    }
+#endif
     p = page_find(uc, index);
     if (!p) {
         return false;
@@ -3093,6 +3167,12 @@ tb_invalidate_phys_page_slow(struct uc_struct *uc,
     /* A descriptor lives until tb_cleanup. */
     uc->code_page_index = index;
     uc->code_page_desc = p;
+#ifdef TARGET_HAS_PRECISE_SMC
+    if (unlikely(uc->tcg_ctx->dropped_go)) {
+        /* The next store has to come here as well. */
+        uc->code_page_desc = NULL;
+    }
+#endif
     if (!p->first_tb) {
         return false;
     }

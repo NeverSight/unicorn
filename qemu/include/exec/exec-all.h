@@ -14,7 +14,7 @@
  * Modified by NeverD contributors, 2026-12-28: every block has the same
  * cluster; tb_next_page.
  * Modified by NeverD contributors, 2026-12-29: blocks that run go over to the
- * copy of their page.
+ * copy of their page; tb_forget_dropped.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -558,6 +558,7 @@ void tb_invalidate_phys_addr(AddressSpace *as, hwaddr addr, MemTxAttrs attrs);
 #ifdef TARGET_I386
 bool tb_page_code_free_range(struct uc_struct *uc, tb_page_addr_t addr,
                              unsigned *first, unsigned *end);
+void tb_forget_dropped(struct uc_struct *uc, const TranslationBlock *running);
 #endif
 void tb_flush(CPUState *cpu);
 void tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, tb_page_addr_t page_addr);

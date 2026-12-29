@@ -751,6 +751,167 @@ static void test_fetch_of_the_next_block(void)
     }
 }
 
+/* A jump to itself, and the callback of its hook, which changes it or asks to
+ * be told of blocks. That holds from the next turn on. */
+enum { Turns = 100, TooMany = Turns + 200 };
+
+typedef struct Loop {
+    const struct run_target *t;
+    int way;
+    unsigned turns, blocks;
+} Loop;
+
+enum { WrittenOver, WithBlockHook, WithStop, LoopWays };
+
+static void on_loop_block(uc_engine *uc, uint64_t address, uint32_t size,
+                          void *user_data)
+{
+    ((Loop *)user_data)->blocks++;
+}
+
+static void on_turn(uc_engine *uc, uint64_t address, uint32_t size,
+                    void *user_data)
+{
+    Loop *loop = user_data;
+    uc_hook hook;
+
+    if (++loop->turns == TooMany) {
+        OK(uc_emu_stop(uc));
+    }
+    if (loop->turns != Turns) {
+        return;
+    }
+    switch (loop->way) {
+    case WrittenOver:
+        run_target_fill(loop->t, uc, Code,
+                        (loop->t->loop_size + loop->t->size - 1) /
+                            loop->t->size);
+        break;
+    case WithBlockHook:
+        OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, on_loop_block, loop, 1, 0));
+        break;
+    case WithStop:
+        OK(uc_emu_stop(uc));
+        break;
+    }
+}
+
+static void test_a_loop_that_runs(void)
+{
+    FOREACH_RUN_TARGET(t)
+    {
+        Loop loop = {t};
+
+        for (loop.way = 0; loop.way < LoopWays; loop.way++) {
+            uc_engine *uc;
+            uc_hook hook;
+
+            TEST_CASE_("%s, way %d", t->name, loop.way);
+            loop.turns = loop.blocks = 0;
+            OK(uc_open(t->arch, t->mode, &uc));
+            OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+            run_target_fill(t, uc, Code, 8);
+            OK(uc_mem_write(uc, Code, t->loop, t->loop_size));
+            run_target_write(uc, t->reg, 0);
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_turn, &loop, Code,
+                           Code));
+            OK(uc_emu_start(uc, Code | t->isa_bit, Code + 8 * t->size, 0, 0));
+            if (loop.way == WrittenOver) {
+                /* This turn is the last one. The hook is told of the new
+                 * instruction, too. */
+                TEST_CHECK(loop.turns == Turns + 1);
+                TEST_CHECK(run_target_read(uc, t->pc) == Code + 8 * t->size);
+                TEST_CHECK(run_target_read(uc, t->reg) >= 6);
+            } else if (loop.way == WithBlockHook) {
+                TEST_CHECK(loop.turns == TooMany);
+                TEST_CHECK(loop.blocks == TooMany - Turns);
+            } else {
+                TEST_CHECK(loop.turns == Turns);
+                TEST_CHECK(run_target_read(uc, t->pc) == Code);
+            }
+            TEST_MSG("%u turns, %u blocks, at %" PRIx64, loop.turns,
+                     loop.blocks, run_target_read(uc, t->pc));
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* A row of instructions makes more than one block, and the first one leads to
+ * the second. A callback in the first one writes over both: the first one goes
+ * on to its end and finds the new code there, a jump to itself. */
+enum { Row = 1000, Calls = 3 };
+
+typedef struct Pair {
+    const struct run_target *t;
+    uint64_t second;
+    bool armed;
+    unsigned told;
+} Pair;
+
+static void on_pair(uc_engine *uc, uint64_t address, uint32_t size,
+                    void *user_data)
+{
+    static uint8_t code[4 * Row];
+    Pair *pair = user_data;
+    const struct run_target *t = pair->t;
+
+    if (!pair->armed) {
+        return;
+    }
+    if (address != Code) {
+        if (++pair->told == Calls) {
+            OK(uc_emu_stop(uc));
+        }
+        return;
+    }
+    OK(uc_mem_read(uc, Code, code, Row * t->size));
+    memcpy(code + (pair->second - Code), t->loop, t->loop_size);
+    OK(uc_mem_write(uc, Code, code, Row * t->size));
+}
+
+static void test_blocks_that_change_together(void)
+{
+    FOREACH_RUN_TARGET(t)
+    {
+        const uint64_t end = Code + Row * t->size;
+        Pair pair = {t};
+        uc_engine *uc;
+        uc_hook hook;
+        uc_tb block;
+        uint64_t pc, reg;
+
+        TEST_CASE_("%s", t->name);
+        OK(uc_open(t->arch, t->mode, &uc));
+        OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+        run_target_fill(t, uc, Code, Row);
+        /* Runs with exits are translated from their first one. */
+        OK(uc_ctl_exits_enable(uc));
+        OK(uc_ctl_set_exits(uc, &end, 1));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_pair, &pair, Code, Code));
+        OK(uc_ctl_request_cache(uc, Code | t->isa_bit, &block));
+        TEST_CHECK(block.size < Row * t->size);
+        pair.second = Code + block.size;
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_pair, &pair, pair.second,
+                       pair.second));
+        /* The first one is the newer one, which a write to both drops first. */
+        OK(uc_ctl_remove_cache(uc, Code, end));
+        OK(uc_emu_start(uc, pair.second | t->isa_bit, 0, 0, 0));
+        OK(uc_emu_start(uc, Code | t->isa_bit, 0, 0, 0));
+        OK(uc_emu_start(uc, Code | t->isa_bit, 0, 0, 0));
+        run_target_write(uc, t->reg, 0);
+        pair.armed = true;
+        OK(uc_emu_start(uc, Code | t->isa_bit, 0, 0, 0));
+        pc = run_target_read(uc, t->pc);
+        reg = run_target_read(uc, t->reg);
+        TEST_CHECK(pair.told == Calls && pc == pair.second &&
+                   (reg & 0xffff) == block.size / t->size);
+        TEST_MSG("%u turns of the new block, at %" PRIx64 " and not %" PRIx64
+                 ", %u instructions",
+                 pair.told, pc, pair.second, (unsigned)reg);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_by_each_callback", test_by_each_callback},
     {"test_by_restored_memory", test_by_restored_memory},
@@ -758,5 +919,7 @@ TEST_LIST = {
     {"test_in_delay_slot", test_in_delay_slot},
     {"test_by_the_hook_of_the_fetch", test_by_the_hook_of_the_fetch},
     {"test_fetch_of_the_next_block", test_fetch_of_the_next_block},
+    {"test_a_loop_that_runs", test_a_loop_that_runs},
+    {"test_blocks_that_change_together", test_blocks_that_change_together},
     {NULL, NULL},
 };
