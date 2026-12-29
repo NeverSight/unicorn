@@ -24,7 +24,8 @@
  * lies; what a snapshot holds is asked in one place.
  * Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
  * page; ends of a run that a callback sets; regions that are unmapped between
- * two snapshots; snapshots whose memory is gone. */
+ * two snapshots; snapshots whose memory is gone; the state of the thread
+ * behind each way out of a context. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -2947,6 +2948,7 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
             context->fv = g_malloc0(sizeof(*context->fv));
         }
         if (!context->fv) {
+            restore_jit_state(uc);
             return UC_ERR_NOMEM;
         }
         if (!uc->flatview_copy(uc, context->fv,
@@ -3271,6 +3273,7 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
         g_array_set_size(uc->snapshots, uc->snapshot_level);
         if (!uc->flatview_copy(uc, uc->address_space_memory.current_map,
                                context->fv, true)) {
+            restore_jit_state(uc);
             return UC_ERR_NOMEM;
         }
         ret = uc_restore_latest_snapshot(uc);
@@ -3312,6 +3315,7 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
         restore_jit_state(uc);
         return ret;
     }
+    restore_jit_state(uc);
     return UC_ERR_OK;
 }
 
