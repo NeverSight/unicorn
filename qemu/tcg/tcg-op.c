@@ -10,7 +10,7 @@
  * Modified by NeverD contributors, 2026-12-28: fields at one end of a 64-bit
  * register without SHRD.
  * Modified by NeverD contributors, 2026-12-29: an exit without a link says
- * which block it leaves.
+ * which block it leaves; a question behind a helper.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -2865,10 +2865,25 @@ static void gen_insn_state(TCGContext *tcg_ctx, unsigned state)
     tcg_temp_free_i32(tcg_ctx, value);
 }
 
+/* The access, and what its slow path asks: see check_loaded. */
+static TCGMemOpIdx access_idx(TCGContext *tcg_ctx, MemOp memop, TCGArg idx,
+                              bool store)
+{
+    TCGMemOpIdx oi = make_memop_idx(memop, idx);
+
+    if (tcg_keeps_registers(tcg_ctx) && !tcg_ctx->insn_changed &&
+        !(store && tcg_ctx->insn_loads)) {
+        oi |= (1 + (tcg_ctx->in_delay_slot ? UC_ASK_SLOT : UC_ASK_STOP))
+              << UC_OI_ASK_SHIFT;
+    }
+    return oi;
+}
+
 static void gen_ldst_i32(TCGContext *tcg_ctx, TCGOpcode opc, TCGv_i32 val, TCGv addr,
                          MemOp memop, TCGArg idx)
 {
-    TCGMemOpIdx oi = make_memop_idx(memop, idx);
+    TCGMemOpIdx oi =
+        access_idx(tcg_ctx, memop, idx, opc == INDEX_op_qemu_st_i32);
     /* CAS2, or CMPXCHG16B: a second access behind the first store. */
     const bool late = unlikely(tcg_ctx->insn_changed);
 
@@ -2892,7 +2907,8 @@ static void gen_ldst_i32(TCGContext *tcg_ctx, TCGOpcode opc, TCGv_i32 val, TCGv 
 static void gen_ldst_i64(TCGContext *tcg_ctx, TCGOpcode opc, TCGv_i64 val, TCGv addr,
                          MemOp memop, TCGArg idx)
 {
-    TCGMemOpIdx oi = make_memop_idx(memop, idx);
+    TCGMemOpIdx oi =
+        access_idx(tcg_ctx, memop, idx, opc == INDEX_op_qemu_st_i64);
     /* CAS2, or CMPXCHG16B: a second access behind the first store. */
     const bool late = unlikely(tcg_ctx->insn_changed);
 
@@ -2925,7 +2941,9 @@ static void gen_ldst_i64(TCGContext *tcg_ctx, TCGOpcode opc, TCGv_i64 val, TCGv 
 static void defer_stop(TCGContext *tcg_ctx)
 {
     tcg_ctx->stop_check = true;
-    tcg_emit_op(tcg_ctx, INDEX_op_reload_globals);
+    if (!tcg_keeps_registers(tcg_ctx)) {
+        tcg_emit_op(tcg_ctx, INDEX_op_reload_globals);
+    }
 }
 
 /* Unicorn: leaves if a callback of the access or hook in front of this asked
@@ -2951,12 +2969,13 @@ void uc_insn_changes(TCGContext *tcg_ctx)
 
 /* Whether a load from ADDR into TS replaces a register that the instruction
  * has read, its base as a rule. The register is written behind the check that
- * follows the load then: what starts over there computes its address again. */
+ * follows the load then: what starts over there computes its address again.
+ * A slow path that asks does so before the load writes any register. */
 static bool load_replaces(TCGContext *tcg_ctx, const TCGTemp *ts, TCGv addr)
 {
     const TCGOp *op;
 
-    if (!ts->temp_global) {
+    if (!ts->temp_global || tcg_keeps_registers(tcg_ctx)) {
         return false;
     }
 #if TARGET_LONG_BITS == 32
@@ -3011,13 +3030,16 @@ void uc_helper_accesses(TCGContext *tcg_ctx, bool begins)
  * the PC it left. Behind a read the instruction has done nothing yet: it
  * starts over. So does one that has only written, and writes the same again.
  * One that has read what it writes would add, exchange or compare a second
- * time. It is completed, and the next instruction, or block, asks for it. */
+ * time. It is completed, and the next instruction, or block, asks for it.
+ *
+ * Where registers are kept over an access, its slow path does both: access_idx
+ * tells it what to ask. */
 static void check_loaded(TCGContext *tcg_ctx)
 {
     tcg_ctx->insn_loads = true;
     if (tcg_ctx->insn_changed) {
         defer_stop(tcg_ctx);
-    } else {
+    } else if (!tcg_keeps_registers(tcg_ctx)) {
         check_exit_request(tcg_ctx);
     }
 }
@@ -3027,7 +3049,7 @@ static void check_stored(TCGContext *tcg_ctx)
     if (tcg_ctx->insn_loads) {
         tcg_ctx->insn_changed = true;
         defer_stop(tcg_ctx);
-    } else {
+    } else if (!tcg_keeps_registers(tcg_ctx)) {
         check_exit_request(tcg_ctx);
     }
 }
@@ -3270,17 +3292,17 @@ bool tcg_gen_x86_vec_whole(TCGContext *tcg_ctx)
 static void gen_x86_vec(TCGContext *tcg_ctx, TCGOpcode opc, uint64_t vec,
                         TCGv addr, TCGArg idx, MemOp memop)
 {
+    const TCGMemOpIdx oi =
+        access_idx(tcg_ctx, memop, idx, opc == INDEX_op_x86_st_vec);
     const bool late = unlikely(tcg_ctx->insn_changed);
 
     if (late) {
         gen_insn_state(tcg_ctx, UC_INSN_CHANGED);
     }
 #if TARGET_LONG_BITS == 32
-    tcg_gen_op3(tcg_ctx, opc, tcgv_i32_arg(tcg_ctx, addr), vec,
-                make_memop_idx(memop, idx));
+    tcg_gen_op3(tcg_ctx, opc, tcgv_i32_arg(tcg_ctx, addr), vec, oi);
 #else
-    tcg_gen_op3(tcg_ctx, opc, tcgv_i64_arg(tcg_ctx, addr), vec,
-                make_memop_idx(memop, idx));
+    tcg_gen_op3(tcg_ctx, opc, tcgv_i64_arg(tcg_ctx, addr), vec, oi);
 #endif
     if (late) {
         gen_insn_state(tcg_ctx, UC_INSN_STARTS_OVER);

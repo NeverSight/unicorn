@@ -12,6 +12,8 @@
  * zero extension computes in 32 bits instead; SSE instructions whose
  * destination has the place of a source; accesses ask for the page that they
  * have found lately before they ask the table.
+ * Modified by NeverD contributors, 2026-12-29: slow paths store and load the
+ * registers of the guest.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -144,6 +146,9 @@ static const int tcg_target_call_oarg_regs[] = {
 #if TCG_TARGET_REG_BITS == 64
 # define TCG_REG_L0 tcg_target_call_iarg_regs[0]
 # define TCG_REG_L1 tcg_target_call_iarg_regs[1]
+/* Where a slow path keeps registers over its call: in the area for arguments
+ * on the stack, behind what the callee may use and a fifth argument. */
+# define TCG_SLOW_PATH_SAVE (TCG_TARGET_CALL_STACK_OFFSET + 8)
 #else
 # define TCG_REG_L0 TCG_REG_EAX
 # define TCG_REG_L1 TCG_REG_EDX
@@ -1828,19 +1833,78 @@ static void tcg_out_direct_jump(TCGContext *s, unsigned idx)
 #endif
 #endif
 
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+/* In front of the call of a slow path: what the CPU state does not have of the
+ * guest's registers, and what the call would lose. L0 is free. */
+static void tcg_out_slow_path_stores(TCGContext *s, const TCGSlowPath *path)
+{
+    const TCGSlowConst *value;
+    int i, ofs = TCG_SLOW_PATH_SAVE;
+
+    for (i = 0; i < path->nb_stores; i++) {
+        const TCGTemp *ts = &s->temps[path->store[i].temp];
+
+        tcg_out_st(s, ts->type, path->store[i].reg, ts->mem_base->reg,
+                   ts->mem_offset);
+    }
+    for (i = 0; i < TCG_TARGET_NB_REGS / 2; i++) {
+        if (tcg_regset_test_reg(path->save, i)) {
+            tcg_out_st(s, TCG_TYPE_I64, i, TCG_REG_CALL_STACK, ofs);
+            ofs += 8;
+        }
+    }
+    tcg_debug_assert(ofs <= TCG_STATIC_CALL_ARGS_SIZE);
+    for (value = path->consts; value; value = value->next) {
+        const TCGTemp *ts = value->ts;
+
+        if (!tcg_out_sti(s, ts->type, value->val, ts->mem_base->reg,
+                         ts->mem_offset)) {
+            tcg_out_movi(s, ts->type, TCG_REG_L0, value->val);
+            tcg_out_st(s, ts->type, TCG_REG_L0, ts->mem_base->reg,
+                       ts->mem_offset);
+        }
+    }
+}
+
+/* Behind the call: a callback can have written the registers of the guest. */
+static void tcg_out_slow_path_loads(TCGContext *s, const TCGSlowPath *path)
+{
+    int i, ofs = TCG_SLOW_PATH_SAVE;
+
+    for (i = 0; i < path->nb_loads; i++) {
+        const TCGTemp *ts = &s->temps[path->load[i].temp];
+
+        tcg_out_ld(s, ts->type, path->load[i].reg, ts->mem_base->reg,
+                   ts->mem_offset);
+    }
+    for (i = 0; i < TCG_TARGET_NB_REGS / 2; i++) {
+        if (tcg_regset_test_reg(path->save, i)) {
+            tcg_out_ld(s, TCG_TYPE_I64, i, TCG_REG_CALL_STACK, ofs);
+            ofs += 8;
+        }
+    }
+}
+
 /* The PC, if the question has one, is in place. */
 static void tcg_out_question_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
 {
     for (int i = 0; i < 2 && l->label_ptr[i]; i++) {
         tcg_patch32(l->label_ptr[i], s->code_ptr - l->label_ptr[i] - 4);
     }
+    if (l->path) {
+        tcg_out_slow_path_stores(s, l->path);
+    }
     tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
     tcg_out_movi(s, TCG_TYPE_I32, tcg_target_call_iarg_regs[2], l->oi);
     tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[3],
                  (uintptr_t)l->raddr);
     tcg_out_branch(s, 1, (tcg_insn_unit *)uc_ask);
+    if (l->path) {
+        tcg_out_slow_path_loads(s, l->path);
+    }
     tcg_out_jmp(s, l->raddr);
 }
+#endif
 
 #ifdef TCG_TARGET_SSE_SLOW_PATH
 static void tcg_out_sse_load(TCGContext *s, int reg, intptr_t ofs)
@@ -2573,8 +2637,9 @@ static void tcg_out_slow_path_start(TCGContext *s, TCGLabelQemuLdst *l,
                                     bool data)
 {
     const TCGType ttype = TARGET_LONG_BITS == 64 ? TCG_TYPE_I64 : TCG_TYPE_I32;
-    const TCGRegSet used =
-        1u << l->addrlo_reg | (data ? 1u << l->datalo_reg : 0);
+    const TCGRegSet used = 1u << l->addrlo_reg |
+                           (data ? 1u << l->datalo_reg : 0) |
+                           (l->path ? l->path->used : 0);
     const TCGRegSet taken =
         1u << TCG_REG_RAX | 1u << TCG_REG_R10 | 1u << TCG_REG_R11;
 
@@ -2587,19 +2652,21 @@ static void tcg_out_slow_path_start(TCGContext *s, TCGLabelQemuLdst *l,
         tcg_out32(s, l->counted + 4 - s->code_ptr - 4);
     }
     tcg_patch32(l->label_ptr[0], s->code_ptr - l->label_ptr[0] - 4);
-    if (l->found == NULL) {
-        return;
-    }
-    tcg_out_mov(s, ttype, TCG_REG_L1, l->addrlo_reg);
-    tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_L0, l->place);
-    tcg_out_branch(s, 1,
-                   tcg_find_page(s, !l->is_ld, (used & taken) != 0));
-    /* tlb_place_missed() looks for the block at the end of this jump */
-    tcg_out_opc(s, OPC_JCC_long + JCC_JE, 0, 0, 0);
-    tcg_out32(s, l->found - s->code_ptr - 4);
-    if (l->label_ptr[1]) {
-        tcg_patch32(l->label_ptr[1], s->code_ptr - l->label_ptr[1] - 4);
+    if (l->found) {
         tcg_out_mov(s, ttype, TCG_REG_L1, l->addrlo_reg);
+        tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_L0, l->place);
+        tcg_out_branch(s, 1,
+                       tcg_find_page(s, !l->is_ld, (used & taken) != 0));
+        /* tlb_place_missed() looks for the block at the end of this jump */
+        tcg_out_opc(s, OPC_JCC_long + JCC_JE, 0, 0, 0);
+        tcg_out32(s, l->found - s->code_ptr - 4);
+        if (l->label_ptr[1]) {
+            tcg_patch32(l->label_ptr[1], s->code_ptr - l->label_ptr[1] - 4);
+            tcg_out_mov(s, ttype, TCG_REG_L1, l->addrlo_reg);
+        }
+    }
+    if (l->path) {
+        tcg_out_slow_path_stores(s, l->path);
     }
 }
 #endif
@@ -2739,6 +2806,11 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
     default:
         tcg_abort();
     }
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    if (l->path) {
+        tcg_out_slow_path_loads(s, l->path);
+    }
+#endif
 
     /* Jump to the code corresponding to next IR of qemu_st */
     tcg_out_jmp(s, l->raddr);
@@ -2818,6 +2890,11 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
      * address in its last argument. A real call keeps the host return
      * predictor balanced when the store or a callback returns. */
     tcg_out_call(s, qemu_st_helpers[opc & (MO_BSWAP | MO_SIZE)]);
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    if (l->path) {
+        tcg_out_slow_path_loads(s, l->path);
+    }
+#endif
     tcg_out_jmp(s, l->raddr);
     return true;
 }
@@ -3003,6 +3080,9 @@ static void tcg_out_x86_vec_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
                           TCG_REG_RAX);
         tcg_out_vex_modrm_offset(s, OPC_MOVUPS_WxVx, TCG_REG_XMM0, 0, TCG_AREG0,
                                  X86_VEC_OFS(l->vec));
+    }
+    if (l->path) {
+        tcg_out_slow_path_loads(s, l->path);
     }
     tcg_out_jmp(s, l->raddr);
 }
@@ -3330,15 +3410,10 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         break;
 
     OP_32_64(shl):
-        /* For small constant 3-operand shift, use LEA.  */
-        if (const_a2 && a0 != a1 && (a2 - 1) < 3) {
-            if (a2 - 1 == 0) {
-                /* shl $1,a1,a0 -> lea (a1,a1),a0 */
-                tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, a1, a1, 0, 0);
-            } else {
-                /* shl $n,a1,a0 -> lea 0(,a1,n),a0 */
-                tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, -1, a1, a2, 0);
-            }
+        /* shl $1,a1,a0 -> lea (a1,a1),a0. A LEA with a scale and no base takes
+         * two cycles; a move, which costs none, and a shift take one. */
+        if (const_a2 && a0 != a1 && a2 == 1) {
+            tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, a1, a1, 0, 0);
             tcg_out_narrowable(s, start, a0);
             break;
         }
@@ -3360,13 +3435,11 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         c = SHIFT_ROR;
         goto gen_shift;
     gen_shift_maybe_vex:
-        if (have_bmi2) {
-            if (!const_a2) {
-                tcg_out_vex_modrm(s, vexop + rexw, a0, a2, a1);
-                break;
-            }
-            tcg_out_mov(s, rexw ? TCG_TYPE_I64 : TCG_TYPE_I32, a0, a1);
+        if (have_bmi2 && !const_a2) {
+            tcg_out_vex_modrm(s, vexop + rexw, a0, a2, a1);
+            break;
         }
+        tcg_out_mov(s, rexw ? TCG_TYPE_I64 : TCG_TYPE_I32, a0, a1);
         /* FALLTHRU */
     gen_shift:
         if (const_a2) {
@@ -4827,6 +4900,11 @@ static void tcg_target_init(TCGContext *s)
         s->tcg_target_available_regs[TCG_TYPE_V256] = ALL_VECTOR_REGS;
     }
 
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    s->access_regs = ALL_VECTOR_REGS;
+    tcg_regset_set_reg(s->access_regs, TCG_REG_L0);
+    tcg_regset_set_reg(s->access_regs, TCG_REG_L1);
+#endif
     s->tcg_target_call_clobber_regs = ALL_VECTOR_REGS;
     tcg_regset_set_reg(s->tcg_target_call_clobber_regs, TCG_REG_EAX);
     tcg_regset_set_reg(s->tcg_target_call_clobber_regs, TCG_REG_EDX);

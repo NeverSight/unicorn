@@ -7,7 +7,8 @@
  * Modified by NeverD contributors, 2026-12-25: what a callback of a memory
  * access may have written to a global is not assumed to be known.
  * Modified by NeverD contributors, 2026-12-29: a list of the globals about
- * which something is known.
+ * which something is known; what is known of registers of the guest ends at an
+ * access.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1551,6 +1552,18 @@ void tcg_optimize(TCGContext *s)
         case INDEX_op_reload_globals:
             reset_globals(&known);
             break;
+
+        case INDEX_op_qemu_ld_i32:
+        case INDEX_op_qemu_ld_i64:
+        case INDEX_op_qemu_st_i32:
+        case INDEX_op_qemu_st_i64:
+        case INDEX_op_x86_ld_vec:
+        case INDEX_op_x86_st_vec:
+            /* A callback of the access may write registers. */
+            if (tcg_keeps_registers(s)) {
+                reset_globals(&known);
+            }
+            goto do_default;
 
         default:
         do_default:

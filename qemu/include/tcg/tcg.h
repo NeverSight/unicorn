@@ -14,7 +14,7 @@
  * page up.
  * Modified by NeverD contributors, 2026-12-29: an exit without a link says
  * which block it leaves; the blocks that were dropped while they ran; the page
- * of code that is open.
+ * of code that is open; what a slow path stores and loads.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -532,6 +532,8 @@ typedef struct TCGTemp {
        dead at the end of basic blocks.  */
     unsigned int temp_local:1;
     unsigned int temp_allocated:1;
+    /* It is in const_globals. */
+    unsigned int const_listed:1;
 
     tcg_target_long val;
     struct TCGTemp *mem_base;
@@ -644,6 +646,33 @@ typedef struct TCGRestoreEntry {
     target_ulong data[TARGET_INSN_START_WORDS];
 } TCGRestoreEntry;
 
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+/*
+ * What the slow path of an access, or of a question, does with the registers
+ * of the host. On the fast path nobody looks at those of the guest: they stay
+ * where they are, also when the CPU state has older values of them. The slow
+ * path can fault or call back. In front of its call it stores what the CPU
+ * state does not have, and behind it loads what is read later, which a
+ * callback can have written.
+ */
+typedef struct TCGSlowConst {
+    TCGTemp *ts;
+    tcg_target_ulong val;
+    struct TCGSlowConst *next;
+} TCGSlowConst;
+
+typedef struct TCGSlowPath {
+    TCGRegSet used; /* what the fast path still needs, but for operands */
+    TCGRegSet save; /* values that are not the guest's and a call would lose */
+    uint8_t nb_stores, nb_loads;
+    struct {
+        uint8_t reg;
+        uint16_t temp; /* a global */
+    } store[TCG_TARGET_NB_REGS / 2], load[TCG_TARGET_NB_REGS / 2];
+    TCGSlowConst *consts; /* globals that are stored, too */
+} TCGSlowPath;
+#endif
+
 struct TCGContext {
     uint8_t *pool_cur, *pool_end;
     TCGPool *pool_first, *pool_current, *pool_first_large;
@@ -652,6 +681,16 @@ struct TCGContext {
     int nb_temps;
     int nb_indirects;
     int nb_ops;
+
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    /* What the slow path of the access in work does with the registers. */
+    TCGSlowPath *slow_path;
+    /* The registers that an access works with, besides its operands. */
+    TCGRegSet access_regs;
+    /* The globals that may be constants of which the CPU state does not
+     * know. */
+    int nb_const_globals;
+#endif
 
     /* goto_tb support */
     tcg_insn_unit *code_buf;
@@ -750,6 +789,9 @@ struct TCGContext {
     /* Scratch arrays filled before use. See tcg_context_init. */
     TCGTemp temps[TCG_MAX_TEMPS]; /* globals first, temps after */
     uint16_t gen_insn_end_off[TCG_MAX_INSNS];
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    uint16_t const_globals[TCG_MAX_TEMPS]; /* nb_const_globals of them */
+#endif
     target_ulong gen_insn_data[TCG_MAX_INSNS][TARGET_INSN_START_WORDS];
 
     QTAILQ_HEAD(, TCGOp) ops, free_ops;
@@ -1480,6 +1522,11 @@ static inline MemOp get_memop(TCGMemOpIdx oi)
     return oi >> 4;
 }
 
+/* Above both stands what the slow path of a load or a store asks behind the
+ * access: 0 for nothing, or 1 + UC_ASK_STOP or UC_ASK_SLOT. */
+#define UC_OI_ASK_SHIFT 16
+#define UC_OI_ACCESS ((1U << UC_OI_ASK_SHIFT) - 1)
+
 /**
  * get_mmuidx
  * @oi: combined op/idx parameter
@@ -1767,6 +1814,19 @@ static inline const TCGOpcode *tcg_swap_vecop_list(const TCGOpcode *n)
 bool tcg_can_emit_vecop_list(TCGContext *tcg_ctx, const TCGOpcode *, TCGType, unsigned);
 
 void check_exit_request(TCGContext *tcg_ctx);
+
+/* Whether the registers of the guest stay in those of the host over accesses
+ * to memory. What a fault or a callback needs of them, and the question
+ * behind the callback, is all in the slow path of the access then. Globals
+ * that are reached through another one are not kept. */
+static inline bool tcg_keeps_registers(const TCGContext *s)
+{
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    return s->nb_indirects == 0;
+#else
+    return false;
+#endif
+}
 void uc_insn_start(TCGContext *tcg_ctx);
 void uc_insn_changes(TCGContext *tcg_ctx);
 void uc_helper_accesses(TCGContext *tcg_ctx, bool begins);

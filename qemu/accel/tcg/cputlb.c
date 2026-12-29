@@ -34,7 +34,7 @@
  *  Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
  *  page; slow accesses look into the table first; the host's memory of a page
  *  of code for the translators; the runs of pages that lie side by side in the
- *  host's memory, too.
+ *  host's memory, too; the slow paths ask whether the run stops.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3365,6 +3365,7 @@ static LoadAcross QEMU_NOINLINE load_across(CPUArchState *env,
     const unsigned span = memop_size(op);
 #endif
 
+    oi &= UC_OI_ACCESS;
     if (load_plain_pages(env, addr, oi, span, op, &res.val)) {
         return res;
     }
@@ -3380,6 +3381,7 @@ static bool QEMU_NOINLINE store_across(CPUArchState *env, target_ulong addr,
                                        uint64_t val, TCGMemOpIdx oi,
                                        uintptr_t retaddr, MemOp op)
 {
+    oi &= UC_OI_ACCESS;
 #ifdef TARGET_X86_64
     if (store_plain_pages(env, addr, val, oi,
                           1u << memop_span_bits(get_memop(oi)), op)) {
@@ -3677,6 +3679,7 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
 {
     bool filled = false; /* The table has the entry of this access. */
 
+    oi &= UC_OI_ACCESS;
     if (code_read || (addr & ((1u << get_alignment_bits(get_memop(oi))) - 1))) {
         /* neither of these */
     } else if (unlikely(leaves_page(env->uc, addr, memop_size(op)))) {
@@ -3816,6 +3819,20 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
  * We don't bother with this widened value for SOFTMMU_CODE_ACCESS.
  */
 
+/* Behind an access of generated code, whose slow path has only this: whether
+ * a callback has asked for a stop. OI says how to ask, or not to ask here.
+ * What is inlined into the helpers uses the rest of it only, and what is not
+ * takes this part away: with two kinds of OI the compiler has one register
+ * more to save around every hook. */
+static inline QEMU_ALWAYS_INLINE void
+ask_behind_access(CPUArchState *env, TCGMemOpIdx oi, uintptr_t retaddr)
+{
+    if (unlikely(cpu_loop_exit_requested(env_cpu(env))) &&
+        oi >> UC_OI_ASK_SHIFT) {
+        uc_ask(env, 0, (oi >> UC_OI_ASK_SHIFT) - 1, retaddr);
+    }
+}
+
 static inline QEMU_ALWAYS_INLINE uint64_t
 full_ldub_mmu(CPUArchState *env, target_ulong addr,
                               TCGMemOpIdx oi, uintptr_t retaddr)
@@ -3826,7 +3843,10 @@ full_ldub_mmu(CPUArchState *env, target_ulong addr,
 tcg_target_ulong helper_ret_ldub_mmu(CPUArchState *env, target_ulong addr,
                                      TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return full_ldub_mmu(env, addr, oi, retaddr);
+    const uint64_t val = full_ldub_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
 }
 
 static inline QEMU_ALWAYS_INLINE uint64_t
@@ -3840,7 +3860,10 @@ full_le_lduw_mmu(CPUArchState *env, target_ulong addr,
 tcg_target_ulong helper_le_lduw_mmu(CPUArchState *env, target_ulong addr,
                                     TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return full_le_lduw_mmu(env, addr, oi, retaddr);
+    const uint64_t val = full_le_lduw_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
 }
 
 static inline QEMU_ALWAYS_INLINE uint64_t
@@ -3854,7 +3877,10 @@ full_be_lduw_mmu(CPUArchState *env, target_ulong addr,
 tcg_target_ulong helper_be_lduw_mmu(CPUArchState *env, target_ulong addr,
                                     TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return full_be_lduw_mmu(env, addr, oi, retaddr);
+    const uint64_t val = full_be_lduw_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
 }
 
 static inline QEMU_ALWAYS_INLINE uint64_t
@@ -3868,7 +3894,10 @@ full_le_ldul_mmu(CPUArchState *env, target_ulong addr,
 tcg_target_ulong helper_le_ldul_mmu(CPUArchState *env, target_ulong addr,
                                     TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return full_le_ldul_mmu(env, addr, oi, retaddr);
+    const uint64_t val = full_le_ldul_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
 }
 
 static inline QEMU_ALWAYS_INLINE uint64_t
@@ -3882,21 +3911,44 @@ full_be_ldul_mmu(CPUArchState *env, target_ulong addr,
 tcg_target_ulong helper_be_ldul_mmu(CPUArchState *env, target_ulong addr,
                                     TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return full_be_ldul_mmu(env, addr, oi, retaddr);
+    const uint64_t val = full_be_ldul_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
+}
+
+static inline QEMU_ALWAYS_INLINE uint64_t
+full_le_ldq_mmu(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+                uintptr_t retaddr)
+{
+    return load_helper(env, addr, oi, retaddr, MO_LEQ, false,
+                       full_le_ldq_mmu);
 }
 
 uint64_t helper_le_ldq_mmu(CPUArchState *env, target_ulong addr,
                            TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return load_helper(env, addr, oi, retaddr, MO_LEQ, false,
-                       helper_le_ldq_mmu);
+    const uint64_t val = full_le_ldq_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
+}
+
+static inline QEMU_ALWAYS_INLINE uint64_t
+full_be_ldq_mmu(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+                uintptr_t retaddr)
+{
+    return load_helper(env, addr, oi, retaddr, MO_BEQ, false,
+                       full_be_ldq_mmu);
 }
 
 uint64_t helper_be_ldq_mmu(CPUArchState *env, target_ulong addr,
                            TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return load_helper(env, addr, oi, retaddr, MO_BEQ, false,
-                       helper_be_ldq_mmu);
+    const uint64_t val = full_be_ldq_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
 }
 
 /*
@@ -4854,6 +4906,7 @@ store_helper_slow(CPUArchState *env, target_ulong addr, uint64_t val,
         !(addr & ((1u << get_alignment_bits(get_memop(oi))) - 1));
     bool filled = false; /* The table has the entry of this access. */
 
+    oi &= UC_OI_ACCESS;
     if (unlikely(leaves_page(env->uc, addr, memop_size(op)))) {
 #ifndef TARGET_X86_64 /* It has asked, see x86_access_reaches_page. */
         if (aligned && store_across(env, addr, val, oi, retaddr, op)) {
@@ -4902,42 +4955,49 @@ void helper_ret_stb_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                         TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_UB);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_le_stw_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_LEUW);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_be_stw_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_BEUW);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_le_stl_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_LEUL);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_be_stl_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_BEUL);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_le_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_LEQ);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_be_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_BEQ);
+    ask_behind_access(env, oi, retaddr);
 }
 
 #ifdef TCG_TARGET_SSE_SLOW_PATH
@@ -4978,8 +5038,9 @@ static QEMU_NOINLINE void st_vec_parts(CPUX86State *env, target_ulong addr,
  * once, too, if it is in plain RAM for the access and on no code, and in parts
  * otherwise.
  */
-void x86_ld_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
-                     uint32_t oi, uintptr_t ra)
+static inline QEMU_ALWAYS_INLINE void
+ld_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec, uint32_t oi,
+            uintptr_t ra)
 {
     const unsigned size = X86_VEC_SIZE(vec);
     char *vector = (char *)env + X86_VEC_OFS(vec);
@@ -5002,8 +5063,16 @@ void x86_ld_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
     ld_vec_parts(env, addr, vec, oi, ra);
 }
 
-void x86_st_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
+void x86_ld_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
                      uint32_t oi, uintptr_t ra)
+{
+    ld_vec_slow(env, addr, vec, oi & UC_OI_ACCESS, ra);
+    ask_behind_access(env, oi, ra);
+}
+
+static inline QEMU_ALWAYS_INLINE void
+st_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec, uint32_t oi,
+            uintptr_t ra)
 {
     const unsigned size = X86_VEC_SIZE(vec);
     const char *vector = (const char *)env + X86_VEC_OFS(vec);
@@ -5027,6 +5096,13 @@ void x86_st_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
         }
     }
     st_vec_parts(env, addr, vec, oi, ra);
+}
+
+void x86_st_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
+                     uint32_t oi, uintptr_t ra)
+{
+    st_vec_slow(env, addr, vec, oi & UC_OI_ACCESS, ra);
+    ask_behind_access(env, oi, ra);
 }
 #endif
 
