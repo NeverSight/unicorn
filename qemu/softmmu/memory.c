@@ -12,7 +12,7 @@
  * own callback; no block stays linked to one of a page that has been copied; a
  * short way to the callbacks of a device.
  * Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
- * page.
+ * page; whether the memory map has changed.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -1257,6 +1257,7 @@ static void memory_region_commit_replacement(MemoryRegion *mr,
         fv = address_space_to_flatview(as);
 
     if (mr->uc->memory_region_update_pending) {
+        mr->uc->memory_changed = true;
         MEMORY_LISTENER_CALL_GLOBAL(mr->uc, begin, Forward);
 
         bool updated = fv && flatview_update(fv, mr, removed);

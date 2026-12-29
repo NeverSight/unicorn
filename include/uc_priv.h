@@ -16,7 +16,7 @@
    engine and in a context; the count of the regions that were taken away; what
    a snapshot holds.
    Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
-   page. */
+   page; the numbers of the memory snapshots. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -537,6 +537,15 @@ struct uc_struct {
      * device can do that in the middle of an access. */
     unsigned removed_regions;
     int32_t snapshot_level;
+    GArray *snapshots; /* for each level up to that one the number of its
+                          snapshot, a uint64_t */
+    uint64_t last_snapshot;
+    /* An engine that is opened later can get the memory of this one, but not
+     * its number. */
+    unsigned number;
+    /* The memory map has changed since the last snapshot was saved or
+     * restored. A store to a page that it holds changes it, too. */
+    bool memory_changed;
     uint64_t nested; // the nested level of all exposed API
     bool thread_executable_entry;
     bool current_executable;
@@ -668,7 +677,10 @@ struct uc_context {
     int snapshot_level;   // the memory snapshot level to restore
     int content;          // the UC_CTL_CONTEXT_* parts saved in this context
     FlatView *fv;         // The current flatview of the memory
-    char unused[UC_CPU_STATE_ALIGNMENT - 2 * sizeof(void *) - 4 * sizeof(int)];
+    uint64_t snapshot;    // the number of the memory snapshot
+    unsigned owner;       // and that of the engine that has it
+    char unused[UC_CPU_STATE_ALIGNMENT - 2 * sizeof(void *) - 5 * sizeof(int) -
+                sizeof(uint64_t)];
     // The saved CPU state. Register readers treat this as the CPU's own state
     // type, whose 16-byte aligned fields an x86 compiler reads with aligned
     // vector operands, so the header must not leave it misaligned.

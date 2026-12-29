@@ -24,7 +24,7 @@
  * lies; what a snapshot holds is asked in one place.
  * Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
  * page; ends of a run that a callback sets; regions that are unmapped between
- * two snapshots. */
+ * two snapshots; snapshots whose memory is gone. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -362,6 +362,7 @@ static uc_err uc_init_engine(uc_engine *uc)
     uc->context_content = UC_CTL_CONTEXT_CPU;
 
     uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
+    uc->snapshots = g_array_new(false, false, sizeof(uint64_t));
 
     /* Another thread that sees this uses the CPU, to stop a run. */
     smp_wmb();
@@ -369,6 +370,8 @@ static uc_err uc_init_engine(uc_engine *uc)
 
     return UC_ERR_OK;
 }
+
+static unsigned engines_opened;
 
 UNICORN_EXPORT
 uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
@@ -394,6 +397,7 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
         uc->errnum = UC_ERR_OK;
         uc->arch = arch;
         uc->mode = mode;
+        uc->number = atomic_inc_fetch(&engines_opened);
         uc->block_budget =
             arch == UC_ARCH_X86 && (mode == UC_MODE_32 || mode == UC_MODE_64);
         uc->reg_read = default_reg_read;
@@ -610,6 +614,7 @@ uc_err uc_close(uc_engine *uc)
         g_free(mr);
     }
     g_array_free(uc->unmapped_regions, true);
+    g_array_free(uc->snapshots, true);
 
     // Thread relateds.
     if (uc->qemu_thread_data) {
@@ -2949,11 +2954,21 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
             restore_jit_state(uc);
             return UC_ERR_NOMEM;
         }
-        ret = uc_snapshot(uc);
-        if (ret != UC_ERR_OK) {
-            restore_jit_state(uc);
-            return ret;
+        /* Contexts with the same memory share a snapshot, and can be restored
+         * in any order. */
+        if (uc->snapshots->len == 0 || uc->memory_changed) {
+            ret = uc_snapshot(uc);
+            if (ret != UC_ERR_OK) {
+                restore_jit_state(uc);
+                return ret;
+            }
+            uc->last_snapshot++;
+            g_array_append_val(uc->snapshots, uc->last_snapshot);
+            uc->memory_changed = false;
         }
+        context->owner = uc->number;
+        context->snapshot = g_array_index(uc->snapshots, uint64_t,
+                                          uc->snapshots->len - 1);
         uc->tcg_flush_tlb(uc);
         context->content |= UC_CTL_CONTEXT_MEMORY;
     }
@@ -3217,6 +3232,16 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
     return UC_ERR_OK;
 }
 
+/* Whether UC still has the memory that CONTEXT saved: a restore of an older
+ * snapshot takes it away. */
+static bool snapshot_is_there(const uc_engine *uc, const uc_context *context)
+{
+    const unsigned at = context->snapshot_level - 1;
+
+    return context->owner == uc->number && at < uc->snapshots->len &&
+           g_array_index(uc->snapshots, uint64_t, at) == context->snapshot;
+}
+
 UNICORN_EXPORT
 uc_err uc_context_restore(uc_engine *uc, uc_context *context)
 {
@@ -3238,7 +3263,12 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
         return UC_ERR_ARG;
     }
     if (uc->context_content & UC_CTL_CONTEXT_MEMORY) {
+        if (!snapshot_is_there(uc, context)) {
+            restore_jit_state(uc);
+            return UC_ERR_ARG;
+        }
         uc->snapshot_level = context->snapshot_level;
+        g_array_set_size(uc->snapshots, uc->snapshot_level);
         if (!uc->flatview_copy(uc, uc->address_space_memory.current_map,
                                context->fv, true)) {
             return UC_ERR_NOMEM;
@@ -3250,6 +3280,7 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
             return ret;
         }
         uc_snapshot(uc);
+        uc->memory_changed = false;
         /* RAM allocation hints describe the live block list. Restoring
          * them from a snapshot could reintroduce an obsolete tail. */
         uc->tcg_flush_tlb(uc);
