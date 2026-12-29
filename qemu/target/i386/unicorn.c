@@ -21,7 +21,7 @@
  * registers in a saved context; CR8 of the register API holds back virtual
  * interrupts, too.
  * Modified by NeverD contributors, 2026-12-29: tiles that a context leaves
- * out; tiles that are not in use. */
+ * out; initialize their bytes in a context only when needed. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -1865,13 +1865,10 @@ static int x86_cpus_init(struct uc_struct *uc, const char *cpu_model)
     return 0;
 }
 
-/* A raw register restore bypasses the CR setters. A stale code or data
- * translation is observable even when the next PC is unchanged. Keep
- * cached entries for restores within the same address space. */
-/* A context leaves out tiles that are not in use, see
- * x86_clear_unused_tiles(): they are 8 KiB of a state of 14. */
+/* Inactive AMX tiles occupy eight KiB. Skip that range unless a saved
+ * context still needs its initial zeroes. */
 static inline void x86_context_copy(CPUX86State *to, const CPUX86State *from,
-                                    size_t size)
+                                    size_t size, bool clear_tiles)
 {
     const size_t tiles = offsetof(CPUX86State, xtiledata);
     const size_t after = tiles + sizeof(from->xtiledata);
@@ -1880,7 +1877,12 @@ static inline void x86_context_copy(CPUX86State *to, const CPUX86State *from,
         memcpy(to, from, size);
         return;
     }
-    memcpy(to, from, tiles);
+    /* For the fixed-size prefix, let libc choose the copy routine.
+     * GCC inlines a slower rep movsq for memcpy on some x86 hosts. */
+    memmove(to, from, tiles);
+    if (clear_tiles) {
+        memset(to->xtiledata, 0, sizeof(to->xtiledata));
+    }
     memcpy((char *)to + after, (const char *)from + after, size - after);
 }
 
@@ -1888,16 +1890,20 @@ static uc_err x86_context_save(struct uc_struct *uc, uc_context *context)
 {
     CPUX86State *saved = (CPUX86State *)context->data;
 
-    /* A context can be written to a file. Tiles that are left out must not
-     * show what was in this memory before. */
-    if (!context->cleared || (saved->xstate_bv & XSTATE_XTILE_DATA_MASK)) {
-        memset(saved->xtiledata, 0, sizeof(saved->xtiledata));
-        context->cleared = true;
-    }
-    x86_context_copy(saved, uc->cpu->env_ptr, context->context_size);
+    /* A serialized image must not carry stale data from the allocator
+     * or a previous save. A live tile image overwrites the full area. */
+    bool clear_tiles = !context->cleared ||
+                       (saved->xstate_bv & XSTATE_XTILE_DATA_MASK);
+
+    x86_context_copy(saved, uc->cpu->env_ptr, context->context_size,
+                     clear_tiles);
+    context->cleared = true;
     return UC_ERR_OK;
 }
 
+/* A raw register restore bypasses the CR setters. A stale code or data
+ * translation is observable even when the next PC is unchanged. Keep
+ * cached entries for restores within the same address space. */
 static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
 {
     CPUX86State *env = uc->cpu->env_ptr;
@@ -1927,7 +1933,7 @@ static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
     if (unlikely(was_armed)) {
         cpu_x86_drop_breakpoints(env);
     }
-    x86_context_copy(env, saved, context->context_size);
+    x86_context_copy(env, saved, context->context_size, false);
     if (unlikely(env->xstate_bv & XSTATE_XTILE_CFG_MASK)) {
         x86_clear_unused_tiles(env);
     }

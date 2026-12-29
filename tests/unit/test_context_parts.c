@@ -1,5 +1,7 @@
 /* Original context content regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
+/* Modified by NeverD contributors, 2026-12-29: compare new and reused AMX
+ * contexts after each save. */
 #include "unicorn_test.h"
 
 /* uc_context_restore restores the parts UC_CTL_CONTEXT_MODE selects, and
@@ -373,8 +375,8 @@ static void test_context_holds_the_state_only(void)
 /* The tiles of an earlier save do not stay in a context either. */
 static void test_context_without_tiles(void)
 {
-    uc_context *empty, *context;
-    uint8_t tile[1024];
+    uc_context *empty, *context, *reused;
+    uint8_t tile[1024], readback[1024];
     uc_engine *uc;
     size_t size;
 
@@ -387,10 +389,27 @@ static void test_context_without_tiles(void)
     OK(uc_context_alloc(uc, &empty));
     OK(uc_context_save(uc, empty));
     OK(uc_context_alloc(uc, &context));
+    OK(uc_context_alloc(uc, &reused));
+    OK(uc_context_save(uc, reused));
     OK(uc_reg_write(uc, UC_X86_REG_TMM3, tile));
+
+    /* Saving live tiles into a new context or a used one must produce
+     * the same image, including the other seven tiles. */
     OK(uc_context_save(uc, context));
+    OK(uc_context_save(uc, reused));
     TEST_CHECK(memcmp(context, empty, size) != 0);
+    TEST_CHECK(memcmp(context, reused, size) == 0);
+    OK(uc_context_reg_read(context, UC_X86_REG_TMM3, readback));
+    TEST_CHECK(memcmp(readback, tile, sizeof(tile)) == 0);
+    OK(uc_context_reg_write(reused, UC_X86_REG_TMM7, tile));
+    TEST_CHECK(memcmp(context, reused, size) != 0);
+    OK(uc_context_save(uc, reused));
+    TEST_CHECK(memcmp(context, reused, size) == 0);
+
     OK(uc_context_restore(uc, empty));
+    OK(uc_context_save(uc, reused));
+    TEST_CHECK(memcmp(reused, empty, size) == 0);
+    OK(uc_context_free(reused));
     OK(uc_context_save(uc, context));
     TEST_CHECK(memcmp(context, empty, size) == 0);
     OK(uc_context_reg_write(context, UC_X86_REG_TMM3, tile));
