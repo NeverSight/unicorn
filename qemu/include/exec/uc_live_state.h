@@ -3,6 +3,8 @@
  * Include after the target's cpu.h.
  * Copyright (c) 2026 NeverD contributors
  */
+/* Modified by NeverD contributors, 2026-12-29: the result of INC and DEC on
+   top of other flags. */
 #ifndef UC_LIVE_STATE_H
 #define UC_LIVE_STATE_H
 
@@ -155,7 +157,7 @@ static inline void uc_block_state(CPUArchState *env,
 
 typedef struct UCLazyFlags {
 #if defined(TARGET_I386)
-    target_ulong dst, src, src2;
+    target_ulong dst, src, src2, inc;
     uint32_t op;
 #elif defined(TARGET_SPARC)
     target_ulong dst, src, src2;
@@ -176,7 +178,8 @@ typedef struct UCLazyFlags {
 #ifdef UC_HAS_LAZY_FLAGS
 #if defined(TARGET_I386)
 #define UC_LAZY_FLAGS(X)                                                       \
-    X(dst, cc_dst) X(src, cc_src) X(src2, cc_src2) X(op, cc_op)
+    X(dst, cc_dst) X(src, cc_src) X(src2, cc_src2) X(inc, cc_inc)              \
+    X(op, cc_op)
 #elif defined(TARGET_SPARC64)
 #define UC_LAZY_FLAGS(X)                                                       \
     X(dst, cc_dst) X(src, cc_src) X(src2, cc_src2) X(op, cc_op) X(psr, psr)    \

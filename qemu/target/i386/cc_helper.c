@@ -5,6 +5,8 @@
  *  Modified by NeverD contributors, 2026-12-24: PUSHF stores its image
  *  without RF and VM; an operation's flags with a carry of their own.
  *  Modified by NeverD contributors, 2026-12-25: uc_lazy_flags_value.
+ *  Modified by NeverD contributors, 2026-12-29: the flags of CMP, IMUL and
+ *  rotates, and those of INC and DEC on top of others.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -23,6 +25,7 @@
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
+#include "qemu/host-utils.h"
 
 const uint8_t parity_table[256] = {
     CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
@@ -97,29 +100,81 @@ static target_ulong compute_all_adcox(target_ulong dst, target_ulong src1,
     return (src1 & ~(CC_C | CC_O)) | (dst * CC_C) | (src2 * CC_O);
 }
 
-/* The flags of an operation whose carry is held in CC_SRC2. Out of line:
+/* Whether the product of two numbers with a sign needs more bits than they
+ * have. */
+static bool imul_overflows(target_ulong src1, target_ulong src2, int op)
+{
+    uint64_t low, high;
+    int64_t product;
+
+    switch (op) {
+    case CC_OP_IMULW:
+        product = (int64_t)(int16_t)src1 * (int16_t)src2;
+        return product != (int16_t)product;
+    case CC_OP_IMULL:
+        product = (int64_t)(int32_t)src1 * (int32_t)src2;
+        return product != (int32_t)product;
+    default:
+        muls64(&low, &high, (int64_t)src1, (int64_t)src2);
+        return high != ((int64_t)low < 0 ? UINT64_MAX : 0);
+    }
+}
+
+/* The flags of an operation that has something in CC_SRC2. Out of line:
  * called from within the function below it would cost every other
  * operation a stack frame. */
-static QEMU_NOINLINE target_ulong cc_compute_all_carry(target_ulong dst,
-                                                       target_ulong src1,
-                                                       target_ulong src2,
-                                                       int op)
+static QEMU_NOINLINE target_ulong cc_compute_all_src2(target_ulong dst,
+                                                      target_ulong src1,
+                                                      target_ulong src2,
+                                                      target_ulong inc, int op)
 {
+    if (op > X86_CC_OP_MASK) {
+        /* an INC or DEC behind it, which has left its C alone */
+        return helper_cc_compute_all(
+            inc, helper_cc_compute_c(dst, src1, src2, op), 0, 0,
+            op >> X86_CC_OP_INC_SHIFT);
+    }
+    if (op & CC_OP_ROTATE) {
+        return (helper_cc_compute_all(dst, src1, 0, 0, op & ~CC_OP_ROTATE) &
+                ~(target_ulong)(CC_C | CC_O)) |
+               ((src2 >> 1) & CC_C) | (((src2 + 1) & 2) ? CC_O : 0);
+    }
     if (op & CC_OP_CARRY) {
-        return (helper_cc_compute_all(dst, src1, 0, op & ~CC_OP_CARRY) &
+        return (helper_cc_compute_all(dst, src1, 0, 0, op & ~CC_OP_CARRY) &
                 ~(target_ulong)CC_C) | (src2 & CC_C);
+    }
+    if (op >= CC_OP_IMULB && op <= CC_OP_IMULQ) {
+        return helper_cc_compute_all(dst, 0, 0, 0,
+                                     op - CC_OP_IMULB + CC_OP_LOGICB) |
+               (imul_overflows(src1, src2, op) ? CC_C | CC_O : 0);
+    }
+    return 0;
+}
+
+/* The same for the carry alone. */
+static QEMU_NOINLINE target_ulong cc_compute_c_src2(target_ulong src1,
+                                                    target_ulong src2, int op)
+{
+    if (op & CC_OP_ROTATE) {
+        return (src2 >> 1) & CC_C;
+    }
+    if (op & CC_OP_CARRY) {
+        return src2 & CC_C;
+    }
+    if (op >= CC_OP_IMULB && op <= CC_OP_IMULQ) {
+        return imul_overflows(src1, src2, op);
     }
     return 0;
 }
 
 target_ulong helper_cc_compute_all(target_ulong dst, target_ulong src1,
-                                   target_ulong src2, int op)
+                                   target_ulong src2, target_ulong inc, int op)
 {
     switch (op) {
     default:
         /* an operation with a carry of its own, or what should never
          * happen */
-        return cc_compute_all_carry(dst, src1, src2, op);
+        return cc_compute_all_src2(dst, src1, src2, inc, op);
 
     case CC_OP_EFLAGS:
         return src1;
@@ -155,6 +210,13 @@ target_ulong helper_cc_compute_all(target_ulong dst, target_ulong src1,
         return compute_all_subw(dst, src1);
     case CC_OP_SUBL:
         return compute_all_subl(dst, src1);
+
+    case CC_OP_CMPB:
+        return compute_all_subb(dst - src1, src1);
+    case CC_OP_CMPW:
+        return compute_all_subw(dst - src1, src1);
+    case CC_OP_CMPL:
+        return compute_all_subl(dst - src1, src1);
 
     case CC_OP_SBBB:
         return compute_all_sbbb(dst, src1, src2);
@@ -221,6 +283,8 @@ target_ulong helper_cc_compute_all(target_ulong dst, target_ulong src1,
         return compute_all_adcq(dst, src1, src2);
     case CC_OP_SUBQ:
         return compute_all_subq(dst, src1);
+    case CC_OP_CMPQ:
+        return compute_all_subq(dst - src1, src1);
     case CC_OP_SBBQ:
         return compute_all_sbbq(dst, src1, src2);
     case CC_OP_LOGICQ:
@@ -244,18 +308,38 @@ uint64_t uc_lazy_flags_value(CPUX86State *env)
     return cpu_cc_compute_all(env, CC_OP);
 }
 
+/* Z alone, which most of the jumps ask for: not zero if it is set */
+target_ulong helper_cc_compute_z(target_ulong dst, target_ulong src1,
+                                 target_ulong inc, int op)
+{
+    if (op > X86_CC_OP_MASK) {
+        /* that of an INC or DEC behind it */
+        op >>= X86_CC_OP_INC_SHIFT;
+        dst = inc;
+    }
+    op &= ~(CC_OP_CARRY | CC_OP_ROTATE);
+    if (op >= CC_OP_CMPB && op <= CC_OP_CMPQ) {
+        dst -= src1;
+    } else if (op < CC_OP_MULB || (op > CC_OP_BMILGQ && op < CC_OP_IMULB)) {
+        return helper_cc_compute_all(dst, src1, 0, 0, op) & CC_Z;
+    }
+    return dst << (TARGET_LONG_BITS - (8 << ((op - CC_OP_ADDB) & 3))) == 0;
+}
+
 uint32_t cpu_cc_compute_all(CPUX86State *env, int op)
 {
-    return (uint32_t)helper_cc_compute_all(CC_DST, CC_SRC, CC_SRC2, op);
+    return (uint32_t)helper_cc_compute_all(CC_DST, CC_SRC, CC_SRC2,
+                                           env->cc_inc, op);
 }
 
 target_ulong helper_cc_compute_c(target_ulong dst, target_ulong src1,
                                  target_ulong src2, int op)
 {
+    op &= X86_CC_OP_MASK;
     switch (op) {
     default:
         /* an operation with C from CC_SRC2, or what should never happen */
-        return op & CC_OP_CARRY ? src2 & CC_C : 0;
+        return cc_compute_c_src2(src1, src2, op);
     case CC_OP_LOGICB:
     case CC_OP_LOGICW:
     case CC_OP_LOGICL:
@@ -313,6 +397,13 @@ target_ulong helper_cc_compute_c(target_ulong dst, target_ulong src1,
     case CC_OP_SUBL:
         return compute_c_subl(dst, src1);
 
+    case CC_OP_CMPB:
+        return (uint8_t)dst < (uint8_t)src1;
+    case CC_OP_CMPW:
+        return (uint16_t)dst < (uint16_t)src1;
+    case CC_OP_CMPL:
+        return (uint32_t)dst < (uint32_t)src1;
+
     case CC_OP_SBBB:
         return compute_c_sbbb(dst, src1, src2);
     case CC_OP_SBBW:
@@ -341,6 +432,8 @@ target_ulong helper_cc_compute_c(target_ulong dst, target_ulong src1,
         return compute_c_adcq(dst, src1, src2);
     case CC_OP_SUBQ:
         return compute_c_subq(dst, src1);
+    case CC_OP_CMPQ:
+        return dst < src1;
     case CC_OP_SBBQ:
         return compute_c_sbbq(dst, src1, src2);
     case CC_OP_SHLQ:

@@ -51,7 +51,8 @@
  * Modified by NeverD contributors, 2026-12-29: returns are linked to where
  * they went first, and indirect branches to other pages; blocks go on behind a
  * branch that leads forward; loops of one block, and blocks that go on behind
- * a branch that leads back.
+ * a branch that leads back; conditions are comparisons, and flags of CMP,
+ * IMUL, rotates, INC and DEC are worked out when they are needed.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -373,11 +374,12 @@ enum {
     USES_CC_SRC  = 2,
     USES_CC_SRC2 = 4,
     USES_CC_SRCT = 8,
+    USES_CC_INC  = 16,
 };
 
 /* Bit set if the global variable is live after setting CC_OP to X.  */
 static const uint8_t cc_op_live[CC_OP_NB] = {
-    [CC_OP_DYNAMIC] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2,
+    [CC_OP_DYNAMIC] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2 | USES_CC_INC,
     [CC_OP_EFLAGS] = USES_CC_SRC,
 
     [CC_OP_MULB] = USES_CC_DST | USES_CC_SRC,
@@ -441,25 +443,49 @@ static const uint8_t cc_op_live[CC_OP_NB] = {
     [CC_OP_CLR] = 0,
     [CC_OP_POPCNT] = USES_CC_SRC,
 
-    /* an operation's flags with C from CC_SRC2 */
-#define CARRY_LIVE(op) \
-    [CC_OP_CARRY | (op)] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2
-#define CARRY_LIVE4(family)                                              \
-    CARRY_LIVE(family##B), CARRY_LIVE(family##W), CARRY_LIVE(family##L), \
-    CARRY_LIVE(family##Q)
-    CARRY_LIVE4(CC_OP_MUL),
-    CARRY_LIVE4(CC_OP_ADD),
-    CARRY_LIVE4(CC_OP_SUB),
-    CARRY_LIVE4(CC_OP_LOGIC),
-    CARRY_LIVE4(CC_OP_INC),
-    CARRY_LIVE4(CC_OP_DEC),
-    CARRY_LIVE4(CC_OP_SHL),
-    CARRY_LIVE4(CC_OP_SAR),
-#undef CARRY_LIVE4
-#undef CARRY_LIVE
+    [CC_OP_CMPB] = USES_CC_DST | USES_CC_SRC,
+    [CC_OP_CMPW] = USES_CC_DST | USES_CC_SRC,
+    [CC_OP_CMPL] = USES_CC_DST | USES_CC_SRC,
+    [CC_OP_CMPQ] = USES_CC_DST | USES_CC_SRC,
+
+    [CC_OP_IMULB] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2,
+    [CC_OP_IMULW] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2,
+    [CC_OP_IMULL] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2,
+    [CC_OP_IMULQ] = USES_CC_DST | USES_CC_SRC | USES_CC_SRC2,
+
+    /* an operation's flags with C, or C and O, from CC_SRC2 */
+#define SRC2_LIVE(op, uses)                             \
+    [CC_OP_CARRY | (op)] = (uses) | USES_CC_SRC2,       \
+    [CC_OP_ROTATE | (op)] = (uses) | USES_CC_SRC2
+#define SRC2_LIVE4(family, uses)                              \
+    SRC2_LIVE(family##B, uses), SRC2_LIVE(family##W, uses),   \
+    SRC2_LIVE(family##L, uses), SRC2_LIVE(family##Q, uses)
+    SRC2_LIVE4(CC_OP_MUL, USES_CC_DST | USES_CC_SRC),
+    SRC2_LIVE4(CC_OP_ADD, USES_CC_DST | USES_CC_SRC),
+    SRC2_LIVE4(CC_OP_SUB, USES_CC_DST | USES_CC_SRC),
+    SRC2_LIVE4(CC_OP_LOGIC, USES_CC_DST),
+    SRC2_LIVE4(CC_OP_INC, USES_CC_DST | USES_CC_SRC),
+    SRC2_LIVE4(CC_OP_DEC, USES_CC_DST | USES_CC_SRC),
+    SRC2_LIVE4(CC_OP_SHL, USES_CC_DST | USES_CC_SRC),
+    SRC2_LIVE4(CC_OP_SAR, USES_CC_DST | USES_CC_SRC),
+    SRC2_LIVE4(CC_OP_CMP, USES_CC_DST | USES_CC_SRC),
+    [CC_OP_ROTATE | CC_OP_EFLAGS] = USES_CC_SRC | USES_CC_SRC2,
+#undef SRC2_LIVE4
+#undef SRC2_LIVE
 };
 
 static inline void gen_jmp_im(DisasContext *s, target_ulong pc);
+
+/* What the flags are is in cc_op of the CPU state, not known here. */
+static bool cc_op_at_run_time(CCOp op)
+{
+    return op == CC_OP_DYNAMIC || (op & CC_OP_KEEPS_C);
+}
+
+static int cc_op_uses(CCOp op)
+{
+    return cc_op_live[op & CC_OP_KEEPS_C ? CC_OP_DYNAMIC : op];
+}
 
 static void set_cc_op(DisasContext *s, CCOp op)
 {
@@ -475,7 +501,7 @@ static void set_cc_op(DisasContext *s, CCOp op)
     }
 
     /* Discard CC computation that will no longer be used.  */
-    dead = cc_op_live[s->cc_op] & ~cc_op_live[op];
+    dead = cc_op_uses(s->cc_op) & ~cc_op_uses(op);
     if (dead & USES_CC_DST) {
         tcg_gen_discard_tl(tcg_ctx, cpu_cc_dst);
     }
@@ -488,6 +514,9 @@ static void set_cc_op(DisasContext *s, CCOp op)
     if (dead & USES_CC_SRCT) {
         tcg_gen_discard_tl(tcg_ctx, s->cc_srcT);
     }
+    if (dead & USES_CC_INC) {
+        tcg_gen_discard_tl(tcg_ctx, tcg_ctx->cpu_cc_inc);
+    }
 
     if (op == CC_OP_DYNAMIC) {
         /* The DYNAMIC setting is translator only, and should never be
@@ -495,7 +524,7 @@ static void set_cc_op(DisasContext *s, CCOp op)
         s->cc_op_dirty = false;
     } else {
         /* Discard any computed CC_OP value (see shifts).  */
-        if (s->cc_op == CC_OP_DYNAMIC) {
+        if (cc_op_at_run_time(s->cc_op)) {
             tcg_gen_discard_i32(tcg_ctx, cpu_cc_op);
         }
         s->cc_op_dirty = true;
@@ -1399,6 +1428,7 @@ static void gen_mov_eflags(DisasContext *s, TCGv reg)
     TCGv dst = tcg_ctx->cpu_cc_dst;
     TCGv src1 = tcg_ctx->cpu_cc_src;
     TCGv src2 = tcg_ctx->cpu_cc_src2;
+    TCGv inc = tcg_ctx->cpu_cc_inc;
     bool free_cc_op = false;
     int live, dead;
 
@@ -1411,8 +1441,8 @@ static void gen_mov_eflags(DisasContext *s, TCGv reg)
         return;
     }
 
-    live = cc_op_live[s->cc_op] & ~USES_CC_SRCT;
-    dead = live ^ (USES_CC_DST | USES_CC_SRC | USES_CC_SRC2);
+    live = cc_op_uses(s->cc_op) & ~USES_CC_SRCT;
+    dead = live ^ cc_op_uses(CC_OP_DYNAMIC);
     if (dead) {
         zero = tcg_const_tl(tcg_ctx, 0);
         if (dead & USES_CC_DST) {
@@ -1424,15 +1454,18 @@ static void gen_mov_eflags(DisasContext *s, TCGv reg)
         if (dead & USES_CC_SRC2) {
             src2 = zero;
         }
+        if (dead & USES_CC_INC) {
+            inc = zero;
+        }
     }
 
-    if (s->cc_op == CC_OP_DYNAMIC) {
+    if (cc_op_at_run_time(s->cc_op)) {
         cc_op = tcg_ctx->cpu_cc_op;
     } else {
         cc_op = tcg_const_i32(tcg_ctx, s->cc_op);
         free_cc_op = true;
     }
-    gen_helper_cc_compute_all(tcg_ctx, reg, dst, src1, src2, cc_op);
+    gen_helper_cc_compute_all(tcg_ctx, reg, dst, src1, src2, inc, cc_op);
     if (free_cc_op) {
         tcg_temp_free_i32(tcg_ctx, cc_op);
     }
@@ -1464,9 +1497,12 @@ static void gen_compute_eflags(DisasContext *s)
  * which the operations this is done for do not use.
  */
 /* Whether an operation's lazy state can take a carry of its own: one of
- * CC_OP_MULB to CC_OP_SARQ that leaves CC_SRC2 free. */
+ * CC_OP_MULB to CC_OP_SARQ that leaves CC_SRC2 free, or a comparison. */
 static inline bool cc_op_takes_carry(CCOp op)
 {
+    if (op >= CC_OP_CMPB && op <= CC_OP_CMPQ) {
+        return true;
+    }
     if (op < CC_OP_MULB || op > CC_OP_SARQ) {
         return false;
     }
@@ -1492,6 +1528,234 @@ static void gen_set_carry_keep_flags(DisasContext *s, TCGv carry)
     }
 }
 
+/* A condition as a comparison of two values of SIZE, which can have anything
+ * in the bits above that. Without REG2 it is one with IMM. */
+typedef struct CCCompare {
+    TCGCond cond;
+    MemOp size;
+    TCGv reg;
+    TCGv reg2;
+    target_long imm;
+} CCCompare;
+
+/* A hook is told of the subtractions that this instruction is made of. They
+ * have to be the ones that it knows, whatever could do without them. */
+static bool subtractions_are_told(DisasContext *s)
+{
+    struct uc_struct *uc = s->uc;
+
+    return HOOK_EXISTS_BOUNDED(uc, UC_HOOK_TCG_OPCODE, s->pc_start);
+}
+
+/* RET is less than zero, as a number of the size of the operands, if
+ * LEFT - RIGHT = RESULT is too much for that size. */
+static void gen_sub_overflow(DisasContext *s, TCGv ret, TCGv left, TCGv right,
+                             TCGv result)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    tcg_gen_xor_tl(tcg_ctx, s->tmp0, left, right);
+    tcg_gen_xor_tl(tcg_ctx, ret, left, result);
+    tcg_gen_and_tl(tcg_ctx, ret, ret, s->tmp0);
+}
+
+/* Most conditions are comparisons, of the operands or of the result with a
+ * number: there is no need to work out flags for them. Returns false for the
+ * others. Uses TMP, which can be CC_SRC when the condition is JCC_B, and
+ * tmp0. */
+static bool gen_compare_cc(DisasContext *s, int jcc_op, TCGv tmp, CCCompare *c)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv dst = tcg_ctx->cpu_cc_dst;
+    TCGv src = tcg_ctx->cpu_cc_src;
+    CCOp op = s->cc_op & ~(CC_OP_CARRY | CC_OP_ROTATE);
+    TCGv left;
+
+    if (op & CC_OP_KEEPS_C) {
+        op &= ~CC_OP_KEEPS_C;
+        dst = tcg_ctx->cpu_cc_inc;
+    }
+    if (op < CC_OP_MULB || (op > CC_OP_BMILGQ && op < CC_OP_CMPB)) {
+        return false;
+    }
+    if ((s->cc_op & CC_OP_CARRY) && (jcc_op == JCC_B || jcc_op == JCC_BE)) {
+        return false;
+    }
+    if ((s->cc_op & CC_OP_ROTATE) && jcc_op != JCC_Z && jcc_op != JCC_S) {
+        return false;
+    }
+
+    *c = (CCCompare) { .size = (op - CC_OP_ADDB) & 3, .reg = dst };
+    switch (op - c->size) {
+    case CC_OP_CMPB:
+        /* The operands are still there. */
+        if (jcc_op == JCC_P) {
+            return false;
+        }
+        if (jcc_op == JCC_S || jcc_op == JCC_O) {
+            if (subtractions_are_told(s)) {
+                return false;
+            }
+            tcg_gen_sub_tl(tcg_ctx, tmp, dst, src);
+            if (jcc_op == JCC_O) {
+                gen_sub_overflow(s, tmp, dst, src, tmp);
+            }
+            c->cond = TCG_COND_LT;
+            c->reg = tmp;
+            return true;
+        }
+        left = dst;
+        goto compare;
+
+    case CC_OP_SUBB:
+        if (jcc_op == JCC_Z || jcc_op == JCC_S) {
+            break;
+        }
+        if (jcc_op == JCC_P) {
+            return false;
+        }
+        left = s->cc_srcT;
+        if (s->cc_op != op) {
+            tcg_gen_add_tl(tcg_ctx, tmp, dst, src);
+            left = tmp;
+        }
+        if (jcc_op == JCC_O) {
+            gen_sub_overflow(s, tmp, left, src, dst);
+            c->cond = TCG_COND_LT;
+            c->reg = tmp;
+            return true;
+        }
+    compare:
+        c->cond = jcc_op == JCC_Z    ? TCG_COND_EQ
+                  : jcc_op == JCC_B  ? TCG_COND_LTU
+                  : jcc_op == JCC_BE ? TCG_COND_LEU
+                  : jcc_op == JCC_L  ? TCG_COND_LT
+                                     : TCG_COND_LE;
+        c->reg = left;
+        c->reg2 = src;
+        return true;
+
+    case CC_OP_ADDB:
+        switch (jcc_op) {
+        case JCC_B:
+            c->cond = TCG_COND_LTU;
+            c->reg2 = src;
+            return true;
+        case JCC_O:
+        case JCC_L:
+        case JCC_LE:
+            /* An overflow makes a sum that has not the sign that its two
+             * operands have in common. */
+            if (subtractions_are_told(s)) {
+                return false;
+            }
+            tcg_gen_sub_tl(tcg_ctx, tmp, dst, src);
+            tcg_gen_xor_tl(tcg_ctx, tmp, tmp, dst);
+            tcg_gen_xor_tl(tcg_ctx, s->tmp0, src, dst);
+            tcg_gen_and_tl(tcg_ctx, tmp, tmp, s->tmp0);
+            if (jcc_op != JCC_O) {
+                tcg_gen_xor_tl(tcg_ctx, tmp, tmp, dst);
+            }
+            if (jcc_op == JCC_LE) {
+                /* the highest bit of this is that of zero alone */
+                tcg_gen_addi_tl(tcg_ctx, s->tmp0, dst, -1);
+                tcg_gen_andc_tl(tcg_ctx, s->tmp0, s->tmp0, dst);
+                tcg_gen_or_tl(tcg_ctx, tmp, tmp, s->tmp0);
+            }
+            c->cond = TCG_COND_LT;
+            c->reg = tmp;
+            return true;
+        }
+        break;
+
+    case CC_OP_INCB:
+    case CC_OP_DECB:
+        if (jcc_op == JCC_O) {
+            /* the one number that this can lead to */
+            const uint64_t lowest = UINT64_MAX << ((8 << c->size) - 1);
+
+            c->cond = TCG_COND_EQ;
+            c->imm = op - c->size == CC_OP_INCB ? lowest : ~lowest;
+            return true;
+        }
+        if (jcc_op == JCC_L || jcc_op == JCC_LE) {
+            /* The value in front of it says what the result would be if it
+             * had all the bits that it needs. */
+            c->reg = tmp;
+            if (op - c->size == CC_OP_INCB) {
+                tcg_gen_addi_tl(tcg_ctx, tmp, dst, -1);
+                c->cond = TCG_COND_LT;
+                c->imm = jcc_op == JCC_L ? -1 : 0;
+            } else {
+                tcg_gen_addi_tl(tcg_ctx, tmp, dst, 1);
+                c->cond = TCG_COND_LE;
+                c->imm = jcc_op == JCC_L ? 0 : 1;
+            }
+            return true;
+        }
+        break;
+
+    case CC_OP_SHLB:
+        if (jcc_op == JCC_B) {
+            c->cond = TCG_COND_LT;
+            c->reg = src;
+            return true;
+        }
+        break;
+
+    case CC_OP_BMILGB:
+        if (jcc_op == JCC_B) {
+            c->cond = TCG_COND_EQ;
+            c->reg = src;
+            return true;
+        }
+        if (jcc_op == JCC_L || jcc_op == JCC_LE) {
+            c->cond = jcc_op == JCC_L ? TCG_COND_LT : TCG_COND_LE;
+            return true;
+        }
+        break;
+
+    case CC_OP_LOGICB:
+        /* neither a carry nor an overflow */
+        if (jcc_op == JCC_BE || jcc_op == JCC_L || jcc_op == JCC_LE) {
+            c->cond = jcc_op == JCC_BE  ? TCG_COND_EQ
+                      : jcc_op == JCC_L ? TCG_COND_LT
+                                        : TCG_COND_LE;
+            return true;
+        }
+        break;
+
+    case CC_OP_IMULB:
+        if (jcc_op == JCC_O || jcc_op == JCC_B) {
+            /* The whole product is not what the lower part of it says. */
+            TCGv src2 = tcg_ctx->cpu_cc_src2;
+
+            c->cond = TCG_COND_NE;
+            c->reg = tmp;
+            c->reg2 = s->tmp0;
+            if (8 << c->size == TARGET_LONG_BITS) {
+                tcg_gen_muls2_tl(tcg_ctx, tmp, s->tmp0, src, src2);
+                tcg_gen_sari_tl(tcg_ctx, tmp, tmp, TARGET_LONG_BITS - 1);
+            } else {
+                gen_ext_tl(tcg_ctx, s->tmp0, src2, c->size, true);
+                gen_ext_tl(tcg_ctx, tmp, src, c->size, true);
+                tcg_gen_mul_tl(tcg_ctx, tmp, tmp, s->tmp0);
+                gen_ext_tl(tcg_ctx, s->tmp0, tmp, c->size, true);
+                c->size = TARGET_LONG_BITS == 64 ? MO_64 : MO_32;
+            }
+            return true;
+        }
+        break;
+    }
+
+    /* CC_DST is the result of all of these. */
+    if (jcc_op == JCC_Z || jcc_op == JCC_S) {
+        c->cond = jcc_op == JCC_Z ? TCG_COND_EQ : TCG_COND_LT;
+        return true;
+    }
+    return false;
+}
+
 typedef struct CCPrepare {
     TCGCond cond;
     TCGv reg;
@@ -1500,46 +1764,27 @@ typedef struct CCPrepare {
     target_ulong mask;
     bool use_reg2;
     bool no_setcond;
+    bool half; /* a comparison of 32 bits, whatever is in the others */
 } CCPrepare;
+
+/* A register of 64 bits as an operand of 32: on the hosts that this is for
+ * their instructions take the lower half of it as it is. */
+#define CC_COMPARES_HALVES                                  \
+    (TARGET_LONG_BITS == 64 && TCG_TARGET_REG_BITS == 64 && \
+     !TCG_TARGET_HAS_extrl_i64_i32)
+#define CC_HALF(reg) ((TCGv_i32)(reg))
 
 /* compute eflags.C to reg */
 static CCPrepare gen_prepare_eflags_c(DisasContext *s, TCGv reg)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    TCGv t0, t1;
-    int size, shift;
 
-    if (s->cc_op & CC_OP_CARRY) {
-        /* CC_SRC2 & 1 */
+    if (s->cc_op & (CC_OP_CARRY | CC_OP_ROTATE)) {
         return (CCPrepare) { .cond = TCG_COND_NE,
-                             .reg = tcg_ctx->cpu_cc_src2, .mask = CC_C };
+                             .reg = tcg_ctx->cpu_cc_src2,
+                             .mask = s->cc_op & CC_OP_CARRY ? 1 : 2 };
     }
     switch (s->cc_op) {
-    case CC_OP_SUBB:
-    case CC_OP_SUBW:
-    case CC_OP_SUBL:
-    case CC_OP_SUBQ:
-        /* (DATA_TYPE)CC_SRCT < (DATA_TYPE)CC_SRC */
-        size = s->cc_op - CC_OP_SUBB;
-        t1 = gen_ext_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_cc_src, size, false);
-        /* If no temporary was used, be careful not to alias t1 and t0.  */
-        t0 = t1 == tcg_ctx->cpu_cc_src ? s->tmp0 : reg;
-        tcg_gen_mov_tl(tcg_ctx, t0, s->cc_srcT);
-        gen_extu(tcg_ctx, size, t0);
-        goto add_sub;
-
-    case CC_OP_ADDB:
-    case CC_OP_ADDW:
-    case CC_OP_ADDL:
-    case CC_OP_ADDQ:
-        /* (DATA_TYPE)CC_DST < (DATA_TYPE)CC_SRC */
-        size = s->cc_op - CC_OP_ADDB;
-        t1 = gen_ext_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_cc_src, size, false);
-        t0 = gen_ext_tl(tcg_ctx, reg, tcg_ctx->cpu_cc_dst, size, false);
-    add_sub:
-        return (CCPrepare) { .cond = TCG_COND_LTU, .reg = t0,
-                             .reg2 = t1, .mask = -1, .use_reg2 = true };
-
     case CC_OP_LOGICB:
     case CC_OP_LOGICW:
     case CC_OP_LOGICL:
@@ -1560,30 +1805,12 @@ static CCPrepare gen_prepare_eflags_c(DisasContext *s, TCGv reg)
         return (CCPrepare) { .cond = TCG_COND_NE, .reg = tcg_ctx->cpu_cc_src,
                              .mask = -1, .no_setcond = true };
 
-    case CC_OP_SHLB:
-    case CC_OP_SHLW:
-    case CC_OP_SHLL:
-    case CC_OP_SHLQ:
-        /* (CC_SRC >> (DATA_BITS - 1)) & 1 */
-        size = s->cc_op - CC_OP_SHLB;
-        shift = (8 << size) - 1;
-        return (CCPrepare) { .cond = TCG_COND_NE, .reg = tcg_ctx->cpu_cc_src,
-                             .mask = (target_ulong)1 << shift };
-
     case CC_OP_MULB:
     case CC_OP_MULW:
     case CC_OP_MULL:
     case CC_OP_MULQ:
         return (CCPrepare) { .cond = TCG_COND_NE,
                              .reg = tcg_ctx->cpu_cc_src, .mask = -1 };
-
-    case CC_OP_BMILGB:
-    case CC_OP_BMILGW:
-    case CC_OP_BMILGL:
-    case CC_OP_BMILGQ:
-        size = s->cc_op - CC_OP_BMILGB;
-        t0 = gen_ext_tl(tcg_ctx, reg, tcg_ctx->cpu_cc_src, size, false);
-        return (CCPrepare) { .cond = TCG_COND_EQ, .reg = t0, .mask = -1 };
 
     case CC_OP_ADCX:
     case CC_OP_ADCOX:
@@ -1610,52 +1837,35 @@ static CCPrepare gen_prepare_eflags_c(DisasContext *s, TCGv reg)
     }
 }
 
-/* compute eflags.P to reg */
-static CCPrepare gen_prepare_eflags_p(DisasContext *s, TCGv reg)
-{
-    gen_mov_eflags(s, reg);
-    return (CCPrepare) { .cond = TCG_COND_NE, .reg = reg,
-                         .mask = CC_P };
-}
-
-/* compute eflags.S to reg */
-static CCPrepare gen_prepare_eflags_s(DisasContext *s, TCGv reg)
-{
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-
-    switch (s->cc_op) {
-    case CC_OP_DYNAMIC:
-        gen_mov_eflags(s, reg);
-        return (CCPrepare) { .cond = TCG_COND_NE, .reg = reg,
-                             .mask = CC_S };
-    case CC_OP_EFLAGS:
-    case CC_OP_ADCX:
-    case CC_OP_ADOX:
-    case CC_OP_ADCOX:
-        return (CCPrepare) { .cond = TCG_COND_NE, .reg = tcg_ctx->cpu_cc_src,
-                             .mask = CC_S };
-    case CC_OP_CLR:
-    case CC_OP_POPCNT:
-        return (CCPrepare) { .cond = TCG_COND_NEVER, .mask = -1 };
-    default:
-        {
-            MemOp size = (s->cc_op - CC_OP_ADDB) & 3;
-            TCGv t0 = gen_ext_tl(tcg_ctx, reg, tcg_ctx->cpu_cc_dst, size, true);
-            return (CCPrepare) { .cond = TCG_COND_LT, .reg = t0, .mask = -1 };
-        }
-    }
-}
-
 /* compute eflags.O to reg */
 static CCPrepare gen_prepare_eflags_o(DisasContext *s, TCGv reg)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
-    switch (s->cc_op) {
+    if (s->cc_op & CC_OP_ROTATE) {
+        /* whether the two lowest bits of CC_SRC2 differ */
+        tcg_gen_addi_tl(tcg_ctx, reg, tcg_ctx->cpu_cc_src2, 1);
+        return (CCPrepare) { .cond = TCG_COND_NE, .reg = reg, .mask = 2 };
+    }
+    switch (s->cc_op & ~CC_OP_CARRY) {
     case CC_OP_ADOX:
     case CC_OP_ADCOX:
         return (CCPrepare) { .cond = TCG_COND_NE, .reg = tcg_ctx->cpu_cc_src2,
                              .mask = -1, .no_setcond = true };
+    case CC_OP_MULB:
+    case CC_OP_MULW:
+    case CC_OP_MULL:
+    case CC_OP_MULQ:
+        return (CCPrepare) { .cond = TCG_COND_NE,
+                             .reg = tcg_ctx->cpu_cc_src, .mask = -1 };
+    case CC_OP_LOGICB:
+    case CC_OP_LOGICW:
+    case CC_OP_LOGICL:
+    case CC_OP_LOGICQ:
+    case CC_OP_BMILGB:
+    case CC_OP_BMILGW:
+    case CC_OP_BMILGL:
+    case CC_OP_BMILGQ:
     case CC_OP_CLR:
     case CC_OP_POPCNT:
         return (CCPrepare) { .cond = TCG_COND_NEVER, .mask = -1 };
@@ -1666,127 +1876,104 @@ static CCPrepare gen_prepare_eflags_o(DisasContext *s, TCGv reg)
     }
 }
 
-/* compute eflags.Z to reg */
-static CCPrepare gen_prepare_eflags_z(DisasContext *s, TCGv reg)
+/* S or Z, FLAG, to reg, where they are not a comparison of the result */
+static CCPrepare gen_prepare_eflags_sz(DisasContext *s, TCGv reg, int flag)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
 
-    switch (s->cc_op) {
+    switch (s->cc_op & ~CC_OP_ROTATE) {
     case CC_OP_DYNAMIC:
-        gen_mov_eflags(s, reg);
-        return (CCPrepare) { .cond = TCG_COND_NE, .reg = reg,
-                             .mask = CC_Z };
+        if (flag == CC_S) {
+            break;
+        }
+        gen_helper_cc_compute_z(tcg_ctx, reg, tcg_ctx->cpu_cc_dst,
+                                tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_inc,
+                                tcg_ctx->cpu_cc_op);
+        return (CCPrepare) { .cond = TCG_COND_NE, .reg = reg, .mask = -1 };
     case CC_OP_EFLAGS:
     case CC_OP_ADCX:
     case CC_OP_ADOX:
     case CC_OP_ADCOX:
         return (CCPrepare) { .cond = TCG_COND_NE, .reg = tcg_ctx->cpu_cc_src,
-                             .mask = CC_Z };
+                             .mask = flag };
     case CC_OP_CLR:
-        return (CCPrepare) { .cond = TCG_COND_ALWAYS, .mask = -1 };
+        return (CCPrepare) {
+            .cond = flag == CC_Z ? TCG_COND_ALWAYS : TCG_COND_NEVER,
+            .mask = -1
+        };
     case CC_OP_POPCNT:
+        if (flag == CC_S) {
+            return (CCPrepare) { .cond = TCG_COND_NEVER, .mask = -1 };
+        }
         return (CCPrepare) { .cond = TCG_COND_EQ, .reg = tcg_ctx->cpu_cc_src,
                              .mask = -1 };
+    }
+    gen_mov_eflags(s, reg);
+    return (CCPrepare) { .cond = TCG_COND_NE, .reg = reg, .mask = flag };
+}
+
+/* The conditions that gen_compare_cc() leaves. */
+static CCPrepare gen_prepare_flag(DisasContext *s, int jcc_op, TCGv reg)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+
+    switch (jcc_op) {
+    case JCC_O:
+        return gen_prepare_eflags_o(s, reg);
+    case JCC_B:
+        return gen_prepare_eflags_c(s, reg);
+    case JCC_Z:
+        return gen_prepare_eflags_sz(s, reg, CC_Z);
+    case JCC_S:
+        return gen_prepare_eflags_sz(s, reg, CC_S);
+    case JCC_BE:
+        gen_mov_eflags(s, reg);
+        return (CCPrepare) { .cond = TCG_COND_NE, .reg = reg,
+                             .mask = CC_Z | CC_C };
+    case JCC_P:
+        gen_mov_eflags(s, reg);
+        return (CCPrepare) { .cond = TCG_COND_NE, .reg = reg, .mask = CC_P };
     default:
-        {
-            MemOp size = (s->cc_op - CC_OP_ADDB) & 3;
-            TCGv t0 = gen_ext_tl(tcg_ctx, reg, tcg_ctx->cpu_cc_dst, size, false);
-            return (CCPrepare) { .cond = TCG_COND_EQ, .reg = t0, .mask = -1 };
-        }
+        gen_mov_eflags(s, s->tmp4);
+        tcg_gen_shri_tl(tcg_ctx, reg, s->tmp4, 4); /* CC_O -> CC_S */
+        tcg_gen_xor_tl(tcg_ctx, reg, reg, s->tmp4);
+        return (CCPrepare) { .cond = TCG_COND_NE, .reg = reg,
+                             .mask = jcc_op == JCC_L ? CC_S : CC_S | CC_Z };
     }
 }
 
 /* perform a conditional store into register 'reg' according to jump opcode
-   value 'b'. In the fast case, T0 is guaranted not to be used. */
-static CCPrepare gen_prepare_cc(DisasContext *s, int b, TCGv reg)
+   value 'b'. In the fast case, T0 is guaranted not to be used. The caller
+   says with HALF that it can compare 32 bits of longer registers. */
+static CCPrepare gen_prepare_cc(DisasContext *s, int b, TCGv reg, bool half)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    int inv, jcc_op, cond;
-    MemOp size;
+    const int jcc_op = (b >> 1) & 7;
+    CCCompare c;
     CCPrepare cc;
-    TCGv t0;
 
-    inv = b & 1;
-    jcc_op = (b >> 1) & 7;
+    if (!gen_compare_cc(s, jcc_op, reg, &c)) {
+        cc = gen_prepare_flag(s, jcc_op, reg);
+    } else {
+        const bool sign = c.cond == TCG_COND_LT || c.cond == TCG_COND_LE;
 
-    switch (s->cc_op) {
-    case CC_OP_SUBB:
-    case CC_OP_SUBW:
-    case CC_OP_SUBL:
-    case CC_OP_SUBQ:
-        /* We optimize relational operators for the cmp/jcc case.  */
-        size = s->cc_op - CC_OP_SUBB;
-        switch (jcc_op) {
-        case JCC_BE:
-            tcg_gen_mov_tl(tcg_ctx, s->tmp4, s->cc_srcT);
-            gen_extu(tcg_ctx, size, s->tmp4);
-            t0 = gen_ext_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_cc_src, size, false);
-            cc = (CCPrepare) { .cond = TCG_COND_LEU, .reg = s->tmp4,
-                               .reg2 = t0, .mask = -1, .use_reg2 = true };
-            break;
-
-        case JCC_L:
-            cond = TCG_COND_LT;
-            goto fast_jcc_l;
-        case JCC_LE:
-            cond = TCG_COND_LE;
-        fast_jcc_l:
-            tcg_gen_mov_tl(tcg_ctx, s->tmp4, s->cc_srcT);
-            gen_exts(tcg_ctx, size, s->tmp4);
-            t0 = gen_ext_tl(tcg_ctx, s->tmp0, tcg_ctx->cpu_cc_src, size, true);
-            cc = (CCPrepare) { .cond = cond, .reg = s->tmp4,
-                               .reg2 = t0, .mask = -1, .use_reg2 = true };
-            break;
-
-        default:
-            goto slow_jcc;
+        cc = (CCPrepare) { .cond = c.cond, .imm = c.imm, .mask = -1,
+                           .use_reg2 = c.reg2 != NULL };
+        if (half && CC_COMPARES_HALVES && c.size == MO_32) {
+            cc.half = true;
+            cc.reg = c.reg;
+            cc.reg2 = c.reg2;
+        } else {
+            if (c.reg2) {
+                /* This one first: REG can be where it is. */
+                cc.reg2 = gen_ext_tl(tcg_ctx, s->tmp0, c.reg2, c.size, sign);
+            } else if (!sign && 8 << c.size < TARGET_LONG_BITS) {
+                cc.imm &= ((target_ulong)1 << (8 << c.size)) - 1;
+            }
+            cc.reg = gen_ext_tl(tcg_ctx, reg, c.reg, c.size, sign);
         }
-        break;
-
-    default:
-    slow_jcc:
-        /* This actually generates good code for JC, JZ and JS.  */
-        switch (jcc_op) {
-        case JCC_O:
-            cc = gen_prepare_eflags_o(s, reg);
-            break;
-        case JCC_B:
-            cc = gen_prepare_eflags_c(s, reg);
-            break;
-        case JCC_Z:
-            cc = gen_prepare_eflags_z(s, reg);
-            break;
-        case JCC_BE:
-            gen_mov_eflags(s, reg);
-            cc = (CCPrepare) { .cond = TCG_COND_NE, .reg = reg,
-                               .mask = CC_Z | CC_C };
-            break;
-        case JCC_S:
-            cc = gen_prepare_eflags_s(s, reg);
-            break;
-        case JCC_P:
-            cc = gen_prepare_eflags_p(s, reg);
-            break;
-        case JCC_L:
-            gen_mov_eflags(s, s->tmp4);
-            tcg_gen_shri_tl(tcg_ctx, reg, s->tmp4, 4); /* CC_O -> CC_S */
-            tcg_gen_xor_tl(tcg_ctx, reg, reg, s->tmp4);
-            cc = (CCPrepare) { .cond = TCG_COND_NE, .reg = reg,
-                               .mask = CC_S };
-            break;
-        default:
-        case JCC_LE:
-            gen_mov_eflags(s, s->tmp4);
-            tcg_gen_shri_tl(tcg_ctx, reg, s->tmp4, 4); /* CC_O -> CC_S */
-            tcg_gen_xor_tl(tcg_ctx, reg, reg, s->tmp4);
-            cc = (CCPrepare) { .cond = TCG_COND_NE, .reg = reg,
-                               .mask = CC_S | CC_Z };
-            break;
-        }
-        break;
     }
-
-    if (inv) {
+    if (b & 1) {
         cc.cond = tcg_invert_cond(cc.cond);
     }
     return cc;
@@ -1795,7 +1982,7 @@ static CCPrepare gen_prepare_cc(DisasContext *s, int b, TCGv reg)
 static void gen_setcc1(DisasContext *s, int b, TCGv reg)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    CCPrepare cc = gen_prepare_cc(s, b, reg);
+    CCPrepare cc = gen_prepare_cc(s, b, reg, true);
 
     if (cc.no_setcond) {
         if (cc.cond == TCG_COND_EQ) {
@@ -1803,6 +1990,18 @@ static void gen_setcc1(DisasContext *s, int b, TCGv reg)
         } else {
             tcg_gen_mov_tl(tcg_ctx, reg, cc.reg);
         }
+        return;
+    }
+
+    if (cc.half) {
+        if (cc.use_reg2) {
+            tcg_gen_setcond_i32(tcg_ctx, cc.cond, s->tmp2_i32, CC_HALF(cc.reg),
+                                CC_HALF(cc.reg2));
+        } else {
+            tcg_gen_setcondi_i32(tcg_ctx, cc.cond, s->tmp2_i32,
+                                 CC_HALF(cc.reg), cc.imm);
+        }
+        tcg_gen_extu_i32_tl(tcg_ctx, reg, s->tmp2_i32);
         return;
     }
 
@@ -1828,22 +2027,38 @@ static inline void gen_compute_eflags_c(DisasContext *s, TCGv reg)
     gen_setcc1(s, JCC_B << 1, reg);
 }
 
+static void gen_branch_cc(DisasContext *s, const CCPrepare *cc, TCGLabel *l1)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    TCGv reg = cc->reg;
+
+    if (cc->half) {
+        if (cc->use_reg2) {
+            tcg_gen_brcond_i32(tcg_ctx, cc->cond, CC_HALF(reg),
+                               CC_HALF(cc->reg2), l1);
+        } else {
+            tcg_gen_brcondi_i32(tcg_ctx, cc->cond, CC_HALF(reg), cc->imm, l1);
+        }
+        return;
+    }
+    if (cc->mask != -1) {
+        tcg_gen_andi_tl(tcg_ctx, s->T0, reg, cc->mask);
+        reg = s->T0;
+    }
+    if (cc->use_reg2) {
+        tcg_gen_brcond_tl(tcg_ctx, cc->cond, reg, cc->reg2, l1);
+    } else {
+        tcg_gen_brcondi_tl(tcg_ctx, cc->cond, reg, cc->imm, l1);
+    }
+}
+
 /* generate a conditional jump to label 'l1' according to jump opcode
    value 'b'. In the fast case, T0 is guaranted not to be used. */
 static inline void gen_jcc1_noeob(DisasContext *s, int b, TCGLabel *l1)
 {
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    CCPrepare cc = gen_prepare_cc(s, b, s->T0);
+    CCPrepare cc = gen_prepare_cc(s, b, s->T0, true);
 
-    if (cc.mask != -1) {
-        tcg_gen_andi_tl(tcg_ctx, s->T0, cc.reg, cc.mask);
-        cc.reg = s->T0;
-    }
-    if (cc.use_reg2) {
-        tcg_gen_brcond_tl(tcg_ctx, cc.cond, cc.reg, cc.reg2, l1);
-    } else {
-        tcg_gen_brcondi_tl(tcg_ctx, cc.cond, cc.reg, cc.imm, l1);
-    }
+    gen_branch_cc(s, &cc, l1);
 }
 
 /* Generate a conditional jump to label 'l1' according to jump opcode
@@ -1855,17 +2070,15 @@ static inline void gen_jcc1(DisasContext *s, int b, TCGLabel *l1)
     CCPrepare cc;
 
     gen_update_cc_op(s);
-    cc = gen_prepare_cc(s, b, s->T0);
-    if (cc.mask != -1) {
-        tcg_gen_andi_tl(tcg_ctx, s->T0, cc.reg, cc.mask);
+    cc = gen_prepare_cc(s, b, s->T0, true);
+    if (cc.reg == s->cc_srcT) {
+        /* What is still there behind a branch has to be in memory in front of
+         * it: this one ends here. */
+        tcg_gen_mov_tl(tcg_ctx, s->T0, cc.reg);
         cc.reg = s->T0;
     }
     set_cc_op(s, CC_OP_DYNAMIC);
-    if (cc.use_reg2) {
-        tcg_gen_brcond_tl(tcg_ctx, cc.cond, cc.reg, cc.reg2, l1);
-    } else {
-        tcg_gen_brcondi_tl(tcg_ctx, cc.cond, cc.reg, cc.imm, l1);
-    }
+    gen_branch_cc(s, &cc, l1);
 }
 
 /* XXX: does not work with gdbstub "ice" single step - not a
@@ -2439,10 +2652,16 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
         break;
     case OP_CMPL:
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src, s1->T1);
+        if (!subtractions_are_told(s1)) {
+            /* Few ask for more than which of the two is the greater one. */
+            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s1->T0);
+            set_cc_op(s1, CC_OP_CMPB + ot);
+            break;
+        }
+
         tcg_gen_mov_tl(tcg_ctx, s1->cc_srcT, s1->T0);
         tcg_gen_sub_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s1->T0, s1->T1);
-
-        if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_TCG_OPCODE, s1->pc_start)) {
+        {
             struct hook *hook;
             HOOK_FOREACH_VAR_DECLARE;
             HOOK_FOREACH(uc, hook, UC_HOOK_TCG_OPCODE) {
@@ -2464,21 +2683,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
 static void gen_inc(DisasContext *s1, MemOp ot, int d, int c)
 {
     TCGContext *tcg_ctx = s1->uc->tcg_ctx;
-    bool dynamic_reg = s1->cc_op == CC_OP_DYNAMIC && d != OR_TMP0 &&
-                       !(s1->prefix & PREFIX_LOCK);
-
-    /* INC and DEC already keep the incoming carry in CC_SRC. Test
-     * the live tag before loading the register operand, so no temporary
-     * crosses the branch. Memory forms must still fault before changing
-     * any of the lazy flags. */
-    if (dynamic_reg) {
-        TCGLabel *ready = gen_new_label(tcg_ctx);
-        tcg_gen_subi_i32(tcg_ctx, s1->tmp2_i32, tcg_ctx->cpu_cc_op, CC_OP_INCB);
-        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_LEU, s1->tmp2_i32,
-                            CC_OP_DECQ - CC_OP_INCB, ready);
-        gen_compute_eflags_c(s1, tcg_ctx->cpu_cc_src);
-        gen_set_label(tcg_ctx, ready);
-    }
+    const CCOp op = (c > 0 ? CC_OP_INCB : CC_OP_DECB) + ot;
 
     if (s1->prefix & PREFIX_LOCK) {
         if (d != OR_TMP0) {
@@ -2500,11 +2705,27 @@ static void gen_inc(DisasContext *s1, MemOp ot, int d, int c)
         gen_op_st_rm_T0_A0(s1, ot, d);
     }
 
-    if (!dynamic_reg) {
+    if (!cc_op_at_run_time(s1->cc_op)) {
         gen_compute_eflags_c(s1, tcg_ctx->cpu_cc_src);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s1->T0);
+        set_cc_op(s1, op);
+        return;
     }
-    tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s1->T0);
-    set_cc_op(s1, (c > 0 ? CC_OP_INCB : CC_OP_DECB) + ot);
+
+    /* To work out C would take a call, and hardly anybody asks for it: a
+     * loop that begins with this one compares something before it ends. So
+     * the flags in front of it stay, and these ones go on top of them. */
+    tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_inc, s1->T0);
+    if (s1->cc_op == CC_OP_DYNAMIC) {
+        tcg_gen_ext8u_i32(tcg_ctx, tcg_ctx->cpu_cc_op, tcg_ctx->cpu_cc_op);
+        tcg_gen_ori_i32(tcg_ctx, tcg_ctx->cpu_cc_op, tcg_ctx->cpu_cc_op,
+                        op << X86_CC_OP_INC_SHIFT);
+    } else if (s1->cc_op != (op | CC_OP_KEEPS_C)) {
+        tcg_gen_xori_i32(tcg_ctx, tcg_ctx->cpu_cc_op, tcg_ctx->cpu_cc_op,
+                         ((s1->cc_op ^ op) & X86_CC_OP_MASK)
+                             << X86_CC_OP_INC_SHIFT);
+    }
+    s1->cc_op = op | CC_OP_KEEPS_C;
 }
 
 static void gen_shift_flags(DisasContext *s, MemOp ot, TCGv result,
@@ -2518,13 +2739,13 @@ static void gen_shift_flags(DisasContext *s, MemOp ot, TCGv result,
        variable must be dead, store unconditionally.  Otherwise we'll
        need to not disrupt the current contents.  */
     z_tl = tcg_const_tl(tcg_ctx, 0);
-    if (cc_op_live[s->cc_op] & USES_CC_DST) {
+    if (cc_op_uses(s->cc_op) & USES_CC_DST) {
         tcg_gen_movcond_tl(tcg_ctx, TCG_COND_NE, tcg_ctx->cpu_cc_dst, count, z_tl,
                            result, tcg_ctx->cpu_cc_dst);
     } else {
         tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, result);
     }
-    if (cc_op_live[s->cc_op] & USES_CC_SRC) {
+    if (cc_op_uses(s->cc_op) & USES_CC_SRC) {
         tcg_gen_movcond_tl(tcg_ctx, TCG_COND_NE, tcg_ctx->cpu_cc_src, count, z_tl,
                            shm1, tcg_ctx->cpu_cc_src);
     } else {
@@ -2534,7 +2755,7 @@ static void gen_shift_flags(DisasContext *s, MemOp ot, TCGv result,
 
     /* Get the two potential CC_OP values into temporaries.  */
     tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, (is_right ? CC_OP_SARB : CC_OP_SHLB) + ot);
-    if (s->cc_op == CC_OP_DYNAMIC) {
+    if (cc_op_at_run_time(s->cc_op)) {
         oldop = tcg_ctx->cpu_cc_op;
     } else {
         tcg_gen_movi_i32(tcg_ctx, s->tmp3_i32, s->cc_op);
@@ -2631,11 +2852,56 @@ static void gen_shift_rm_im(DisasContext *s, MemOp ot, int op1, int op2,
     }
 }
 
+/* A rotation is going to replace C and O. Leaves the other flags where the
+ * state returned finds them: it only wants the two in CC_SRC2, as
+ * gen_rotated_flags() has them. */
+static CCOp gen_rotate_cc_op(DisasContext *s)
+{
+    const CCOp op = s->cc_op & ~(CC_OP_CARRY | CC_OP_ROTATE);
+
+    if (op >= CC_OP_IMULB && op <= CC_OP_IMULQ) {
+        /* Without C and O a product has the flags of a logical result. */
+        return CC_OP_ROTATE | (op - CC_OP_IMULB + CC_OP_LOGICB);
+    }
+    if (op >= CC_OP_MULB && op <= CC_OP_MULQ) {
+        return CC_OP_ROTATE | (op - CC_OP_MULB + CC_OP_LOGICB);
+    }
+    if (op == CC_OP_EFLAGS || cc_op_takes_carry(op)) {
+        return CC_OP_ROTATE | op;
+    }
+    gen_compute_eflags(s);
+    return CC_OP_ROTATE | CC_OP_EFLAGS;
+}
+
+/* RET is for CC_SRC2, behind a rotation that has left its result in T0: what
+ * was rotated out, which is C, is at the other end of it, and O is whether the
+ * two highest bits of the result differ, or for ROL its highest bit and C. */
+static void gen_rotated_flags(DisasContext *s, TCGv ret, MemOp ot,
+                              bool is_right)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const int bits = 8 << ot;
+
+    if (is_right) {
+        tcg_gen_shri_tl(tcg_ctx, ret, s->T0, bits - 2);
+    } else if (bits == TARGET_LONG_BITS) {
+        tcg_gen_rotli_tl(tcg_ctx, ret, s->T0, 1);
+    } else if (ot == MO_32) {
+        tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
+        tcg_gen_rotli_i32(tcg_ctx, s->tmp2_i32, s->tmp2_i32, 1);
+        tcg_gen_extu_i32_tl(tcg_ctx, ret, s->tmp2_i32);
+    } else {
+        tcg_gen_shri_tl(tcg_ctx, ret, s->T0, bits - 1);
+        tcg_gen_deposit_tl(tcg_ctx, ret, ret, s->T0, 1, 1);
+    }
+}
+
 static void gen_rot_rm_T1(DisasContext *s, MemOp ot, int op1, int is_right)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     target_ulong mask = (ot == MO_64 ? 0x3f : 0x1f);
-    TCGv_i32 t0, t1;
+    TCGv_i32 oldop, newop;
+    TCGv zero;
 
     /* load */
     if (op1 == OR_TMP0) {
@@ -2681,37 +2947,25 @@ static void gen_rot_rm_T1(DisasContext *s, MemOp ot, int op1, int is_right)
     /* store */
     gen_op_st_rm_T0_A0(s, ot, op1);
 
-    /* We'll need the flags computed into CC_SRC.  */
-    gen_compute_eflags(s);
-
-    /* The value that was "rotated out" is now present at the other end
-       of the word.  Compute C into CC_DST and O into CC_SRC2.  Note that
-       since we've computed the flags into CC_SRC, these variables are
-       currently dead.  */
-    if (is_right) {
-        tcg_gen_shri_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, s->T0, mask - 1);
-        tcg_gen_shri_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s->T0, mask);
-        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, tcg_ctx->cpu_cc_dst, 1);
+    /* A count of zero changes no flag: then CC_SRC2 stays, unless nobody
+     * wants it, and so does the operation that the flags are of. */
+    newop = tcg_const_i32(tcg_ctx, gen_rotate_cc_op(s));
+    oldop = tcg_const_i32(tcg_ctx, s->cc_op);
+    if (cc_op_uses(s->cc_op) & USES_CC_SRC2) {
+        zero = tcg_const_tl(tcg_ctx, 0);
+        gen_rotated_flags(s, s->tmp0, ot, is_right);
+        tcg_gen_movcond_tl(tcg_ctx, TCG_COND_NE, tcg_ctx->cpu_cc_src2, s->T1,
+                           zero, s->tmp0, tcg_ctx->cpu_cc_src2);
+        tcg_temp_free(tcg_ctx, zero);
     } else {
-        tcg_gen_shri_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, s->T0, mask);
-        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s->T0, 1);
+        gen_rotated_flags(s, tcg_ctx->cpu_cc_src2, ot, is_right);
     }
-    tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, tcg_ctx->cpu_cc_src2, 1);
-    tcg_gen_xor_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, tcg_ctx->cpu_cc_src2, tcg_ctx->cpu_cc_dst);
-
-    /* Now conditionally store the new CC_OP value.  If the shift count
-       is 0 we keep the CC_OP_EFLAGS setting so that only CC_SRC is live.
-       Otherwise reuse CC_OP_ADCOX which have the C and O flags split out
-       exactly as we computed above.  */
-    t0 = tcg_const_i32(tcg_ctx, 0);
-    t1 = tcg_temp_new_i32(tcg_ctx);
-    tcg_gen_trunc_tl_i32(tcg_ctx, t1, s->T1);
-    tcg_gen_movi_i32(tcg_ctx, s->tmp2_i32, CC_OP_ADCOX);
-    tcg_gen_movi_i32(tcg_ctx, s->tmp3_i32, CC_OP_EFLAGS);
-    tcg_gen_movcond_i32(tcg_ctx, TCG_COND_NE, tcg_ctx->cpu_cc_op, t1, t0,
-                        s->tmp2_i32, s->tmp3_i32);
-    tcg_temp_free_i32(tcg_ctx, t0);
-    tcg_temp_free_i32(tcg_ctx, t1);
+    tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T1);
+    tcg_gen_movi_i32(tcg_ctx, s->tmp3_i32, 0);
+    tcg_gen_movcond_i32(tcg_ctx, TCG_COND_NE, tcg_ctx->cpu_cc_op, s->tmp2_i32,
+                        s->tmp3_i32, newop, oldop);
+    tcg_temp_free_i32(tcg_ctx, newop);
+    tcg_temp_free_i32(tcg_ctx, oldop);
 
     /* The CC_OP value is no longer predictable.  */ 
     set_cc_op(s, CC_OP_DYNAMIC);
@@ -2774,24 +3028,10 @@ static void gen_rot_rm_im(DisasContext *s, MemOp ot, int op1, int op2,
     gen_op_st_rm_T0_A0(s, ot, op1);
 
     if (op2 != 0) {
-        /* Compute the flags into CC_SRC.  */
-        gen_compute_eflags(s);
+        const CCOp op = gen_rotate_cc_op(s);
 
-        /* The value that was "rotated out" is now present at the other end
-           of the word.  Compute C into CC_DST and O into CC_SRC2.  Note that
-           since we've computed the flags into CC_SRC, these variables are
-           currently dead.  */
-        if (is_right) {
-            tcg_gen_shri_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, s->T0, mask - 1);
-            tcg_gen_shri_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s->T0, mask);
-            tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, tcg_ctx->cpu_cc_dst, 1);
-        } else {
-            tcg_gen_shri_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, s->T0, mask);
-            tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s->T0, 1);
-        }
-        tcg_gen_andi_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, tcg_ctx->cpu_cc_src2, 1);
-        tcg_gen_xor_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, tcg_ctx->cpu_cc_src2, tcg_ctx->cpu_cc_dst);
-        set_cc_op(s, CC_OP_ADCOX);
+        gen_rotated_flags(s, tcg_ctx->cpu_cc_src2, ot, is_right);
+        set_cc_op(s, op);
     }
 }
 
@@ -2803,7 +3043,7 @@ static void gen_rotc_rm_T1(DisasContext *s, MemOp ot, int op1,
 
     /* The helpers use CC_SRC as an input and output. Keep the original
      * lazy operands visible until a faulting memory write has committed. */
-    bool save_src = op1 == OR_TMP0 && (cc_op_live[s->cc_op] & USES_CC_SRC);
+    bool save_src = op1 == OR_TMP0 && (cc_op_uses(s->cc_op) & USES_CC_SRC);
     if (op1 == OR_TMP0) {
         gen_op_ld_rmw(s, ot, s->T0, s->A0);
         if (save_src) {
@@ -3487,6 +3727,8 @@ static bool gen_side_exit(DisasContext *s, int b, target_ulong val,
     const target_ulong pc = wrap_address(s, s->cs_base + val);
     const int jcc_op = (b >> 1) & 7;
     TCGv reg, reg2 = NULL;
+    target_long imm;
+    CCCompare c;
     TCGCond cond;
     MemOp size;
 
@@ -3495,33 +3737,20 @@ static bool gen_side_exit(DisasContext *s, int b, target_ulong val,
         return false;
     }
 
-    size = (s->cc_op - CC_OP_ADDB) & 3;
-    reg = tcg_ctx->cpu_cc_dst;
-    if (jcc_op == JCC_Z && s->cc_op >= CC_OP_ADDB && s->cc_op <= CC_OP_SARQ) {
-        cond = TCG_COND_EQ;
-    } else if (jcc_op == JCC_S && s->cc_op >= CC_OP_ADDB &&
-               s->cc_op <= CC_OP_SARQ) {
-        cond = TCG_COND_LT;
-    } else if (s->cc_op >= CC_OP_SUBB && s->cc_op <= CC_OP_SUBQ &&
-               jcc_op != JCC_O && jcc_op != JCC_P) {
-        cond = jcc_op == JCC_B    ? TCG_COND_LTU
-               : jcc_op == JCC_BE ? TCG_COND_LEU
-               : jcc_op == JCC_L  ? TCG_COND_LT
-                                  : TCG_COND_LE;
-        reg = s->cc_srcT;
-        reg2 = tcg_ctx->cpu_cc_src;
-    } else if (s->cc_op >= CC_OP_ADDB && s->cc_op <= CC_OP_ADDQ &&
-               jcc_op == JCC_B) {
-        cond = TCG_COND_LTU;
-        reg2 = tcg_ctx->cpu_cc_src;
-    } else if (s->cc_op >= CC_OP_LOGICB && s->cc_op <= CC_OP_LOGICQ &&
-               (jcc_op == JCC_BE || jcc_op == JCC_L || jcc_op == JCC_LE)) {
-        /* neither a carry nor an overflow */
-        cond = jcc_op == JCC_BE  ? TCG_COND_EQ
-               : jcc_op == JCC_L ? TCG_COND_LT
-                                 : TCG_COND_LE;
+    if (gen_compare_cc(s, jcc_op, s->T0, &c)) {
+        cond = c.cond;
+        size = c.size;
+        reg = c.reg;
+        reg2 = c.reg2;
+        imm = c.imm;
+        if (size < MO_64) {
+            /* the form that an instruction can have */
+            const int above = TARGET_LONG_BITS - (8 << size);
+
+            imm = (target_long)((target_ulong)imm << above) >> above;
+        }
     } else {
-        CCPrepare cc = gen_prepare_cc(s, b & ~1, s->T0);
+        CCPrepare cc = gen_prepare_flag(s, jcc_op, s->T0);
 
         cond = cc.cond;
         if (cond == TCG_COND_NEVER || cond == TCG_COND_ALWAYS) {
@@ -3534,14 +3763,13 @@ static bool gen_side_exit(DisasContext *s, int b, target_ulong val,
         }
         if (cc.use_reg2) {
             reg2 = cc.reg2;
-        } else if (cc.imm) {
-            reg2 = tcg_const_tl(tcg_ctx, cc.imm);
         }
+        imm = cc.imm;
         size = TARGET_LONG_BITS == 64 ? MO_64 : MO_32;
     }
     gen_update_cc_op(s);
     if (!reg2) {
-        reg2 = tcg_const_tl(tcg_ctx, 0);
+        reg2 = tcg_const_tl(tcg_ctx, imm);
     }
     if (b & 1) {
         cond = tcg_invert_cond(cond);
@@ -3621,7 +3849,21 @@ static void gen_cmovcc1(CPUX86State *env, DisasContext *s, MemOp ot, int b,
 
     gen_ldst_modrm(env, s, modrm, ot, OR_TMP0, 0);
 
-    cc = gen_prepare_cc(s, b, s->T1);
+    cc = gen_prepare_cc(s, b, s->T1, ot != MO_64);
+    if (cc.half) {
+        TCGv_i32 value = cc.use_reg2 ? CC_HALF(cc.reg2)
+                                     : tcg_const_i32(tcg_ctx, cc.imm);
+
+        tcg_gen_movcond_i32(tcg_ctx, cc.cond, s->tmp2_i32, CC_HALF(cc.reg),
+                            value, CC_HALF(s->T0),
+                            CC_HALF(tcg_ctx->cpu_regs[reg]));
+        tcg_gen_extu_i32_tl(tcg_ctx, s->T0, s->tmp2_i32);
+        gen_op_mov_reg_v(s, ot, reg, s->T0);
+        if (!cc.use_reg2) {
+            tcg_temp_free_i32(tcg_ctx, value);
+        }
+        return;
+    }
     if (cc.mask != -1) {
         TCGv t0 = tcg_temp_new(tcg_ctx);
         tcg_gen_andi_tl(tcg_ctx, t0, cc.reg, cc.mask);
@@ -16323,7 +16565,7 @@ static void gen_apx_conditional_flags(DisasContext *s, TCGv_i64 left,
         tcg_gen_sub_i64(tcg_ctx, result, left, right);
     }
     gen_helper_cc_compute_all(
-        tcg_ctx, true_flags, result, test ? zero : right, zero,
+        tcg_ctx, true_flags, result, test ? zero : right, zero, zero,
         tcg_const_i32(tcg_ctx,
                       (test ? CC_OP_LOGICB : CC_OP_SUBB) + ot));
     tcg_gen_movcond_i64(tcg_ctx, TCG_COND_NE, tcg_ctx->cpu_cc_src,
@@ -20712,38 +20954,21 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         } else {
             gen_op_mov_v_reg(s, ot, s->T1, reg);
         }
-        switch (ot) {
-#ifdef TARGET_X86_64
-        case MO_64:
-            tcg_gen_muls2_i64(tcg_ctx, tcg_ctx->cpu_regs[reg], s->T1, s->T0, s->T1);
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, tcg_ctx->cpu_regs[reg]);
-            tcg_gen_sari_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_dst, 63);
-            tcg_gen_sub_tl(tcg_ctx, tcg_ctx->cpu_cc_src, tcg_ctx->cpu_cc_src, s->T1);
-            break;
-#endif
-        case MO_32:
+        /* The upper half of the product is for C and O alone, and few ask
+         * for them: they can be worked out from the two factors. */
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src, s->T0);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_src2, s->T1);
+        if (ot == MO_64) {
+            tcg_gen_mul_tl(tcg_ctx, s->T0, s->T0, s->T1);
+        } else {
             tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp2_i32, s->T0);
             tcg_gen_trunc_tl_i32(tcg_ctx, s->tmp3_i32, s->T1);
-            tcg_gen_muls2_i32(tcg_ctx, s->tmp2_i32, s->tmp3_i32,
-                              s->tmp2_i32, s->tmp3_i32);
-            tcg_gen_extu_i32_tl(tcg_ctx, tcg_ctx->cpu_regs[reg], s->tmp2_i32);
-            tcg_gen_sari_i32(tcg_ctx, s->tmp2_i32, s->tmp2_i32, 31);
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, tcg_ctx->cpu_regs[reg]);
-            tcg_gen_sub_i32(tcg_ctx, s->tmp2_i32, s->tmp2_i32, s->tmp3_i32);
-            tcg_gen_extu_i32_tl(tcg_ctx, tcg_ctx->cpu_cc_src, s->tmp2_i32);
-            break;
-        default:
-            tcg_gen_ext16s_tl(tcg_ctx, s->T0, s->T0);
-            tcg_gen_ext16s_tl(tcg_ctx, s->T1, s->T1);
-            /* XXX: use 32 bit mul which could be faster */
-            tcg_gen_mul_tl(tcg_ctx, s->T0, s->T0, s->T1);
-            tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s->T0);
-            tcg_gen_ext16s_tl(tcg_ctx, s->tmp0, s->T0);
-            tcg_gen_sub_tl(tcg_ctx, tcg_ctx->cpu_cc_src, s->T0, s->tmp0);
-            gen_op_mov_reg_v(s, ot, reg, s->T0);
-            break;
+            tcg_gen_mul_i32(tcg_ctx, s->tmp2_i32, s->tmp2_i32, s->tmp3_i32);
+            tcg_gen_extu_i32_tl(tcg_ctx, s->T0, s->tmp2_i32);
         }
-        set_cc_op(s, CC_OP_MULB + ot);
+        gen_op_mov_reg_v(s, ot, reg, s->T0);
+        tcg_gen_mov_tl(tcg_ctx, tcg_ctx->cpu_cc_dst, s->T0);
+        set_cc_op(s, CC_OP_IMULB + ot);
         break;
     case 0x1c0:
     case 0x1c1: /* xadd Ev, Gv */
@@ -24632,6 +24857,8 @@ void tcg_x86_init(struct uc_struct *uc)
                                     "cc_src");
     tcg_ctx->cpu_cc_src2 = tcg_global_mem_new(tcg_ctx, tcg_ctx->cpu_env, offsetof(CPUX86State, cc_src2),
                                      "cc_src2");
+    tcg_ctx->cpu_cc_inc = tcg_global_mem_new(
+        tcg_ctx, tcg_ctx->cpu_env, offsetof(CPUX86State, cc_inc), "cc_inc");
 
     for (i = 0; i < CPU_NB_REGS; ++i) {
         tcg_ctx->cpu_regs[i] = tcg_global_mem_new(tcg_ctx, tcg_ctx->cpu_env,
@@ -24786,7 +25013,8 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
      * replacement made by the code hook itself. Unobserved instructions still
      * need their ordinary lazy-operation snapshot. */
     const CCOp restore_cc_op =
-        HOOK_EXISTS_BOUNDED(dc->uc, UC_HOOK_CODE, dc->base.pc_next)
+        cc_op_at_run_time(dc->cc_op) ||
+                HOOK_EXISTS_BOUNDED(dc->uc, UC_HOOK_CODE, dc->base.pc_next)
             ? CC_OP_DYNAMIC
             : dc->cc_op;
     /* uc_insn_start may add the check for a stop. It comes in front of what

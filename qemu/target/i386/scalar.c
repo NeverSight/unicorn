@@ -3448,6 +3448,16 @@ static bool scalar_loop_stride(X86ScalarLoop *loop, bool code64)
     return true;
 }
 
+/* The flags of an INC or DEC on top of others: like those of one that knows C,
+ * and has it in CC_SRC. */
+void x86_settle_flags(CPUX86State *env)
+{
+    env->cc_src = helper_cc_compute_c(env->cc_dst, env->cc_src, env->cc_src2,
+                                      env->cc_op);
+    env->cc_dst = env->cc_inc;
+    env->cc_op >>= X86_CC_OP_INC_SHIFT;
+}
+
 /* Decode exactly the register operations and terminal jump selected by
  * the regular translator. A direct jump may lead to a shared dispatcher. */
 bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
@@ -3564,10 +3574,13 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
              * its carry if a later INC/DEC produces the live flags. */
             link->write_source = link->last_binary != link->last_flags ||
                                  kind == SC_ADD || kind == SC_SUB;
+        } else if (env->cc_op > X86_CC_OP_MASK) {
+            link->input_cc = env->cc_op >> X86_CC_OP_INC_SHIFT;
         } else if (env->cc_op >= CC_OP_INCB && env->cc_op <= CC_OP_DECQ) {
             link->input_cc = env->cc_op;
         } else if (env->cc_op == CC_OP_ADDL || env->cc_op == CC_OP_ADDQ ||
                    env->cc_op == CC_OP_SUBL || env->cc_op == CC_OP_SUBQ ||
+                   env->cc_op == CC_OP_CMPL || env->cc_op == CC_OP_CMPQ ||
                    env->cc_op == CC_OP_LOGICL || env->cc_op == CC_OP_LOGICQ) {
             link->input_cc = env->cc_op;
             link->write_source = true;

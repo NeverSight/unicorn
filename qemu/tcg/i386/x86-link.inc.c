@@ -3,16 +3,17 @@
  * Copyright (c) 2026 NeverD contributors
  */
 /* Materialize only the live carry bit for a following INC or DEC.
- * An ADD carried iff the result is below its addend. Reversing a SUB
- * with ADD sets CF exactly when the original subtraction borrowed. */
+ * An ADD carried iff the result is below its addend, and a comparison still
+ * has both of its operands. Reversing a SUB with ADD sets CF exactly when the
+ * original subtraction borrowed. */
 static void tcg_out_link_carry(TCGContext *s, CCOp cc)
 {
     if (cc == CC_OP_LOGICL || cc == CC_OP_LOGICQ) {
         tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_RDX, 0);
         return;
     }
-    bool wide = cc == CC_OP_ADDQ || cc == CC_OP_SUBQ;
-    int op = cc == CC_OP_ADDL || cc == CC_OP_ADDQ ? ARITH_CMP : ARITH_ADD;
+    bool wide = cc == CC_OP_ADDQ || cc == CC_OP_SUBQ || cc == CC_OP_CMPQ;
+    int op = cc == CC_OP_SUBL || cc == CC_OP_SUBQ ? ARITH_ADD : ARITH_CMP;
     tcg_out_ld(s, wide ? TCG_TYPE_I64 : TCG_TYPE_I32, TCG_REG_RDX, TCG_AREG0,
                offsetof(CPUX86State, cc_dst));
     tcg_out_modrm_offset(s, OPC_ARITH_GvEv | (op << 3) | (wide ? P_REXW : 0),
@@ -36,7 +37,7 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
     TCGReg regs[CPU_NB_REGS];
     unsigned assigned = 0;
     TCGReg cc = TCG_REG_RDX;
-    TCGLabel *normal;
+    TCGLabel *normal, *settle = NULL, *settled = NULL;
     unsigned used, body;
     bool compact;
     unsigned slot = !!tb->x86_dispatch_reg;
@@ -54,21 +55,25 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
      * 9 bytes for the CC tag test, 3 for a saved result, 9 for the
      * target test, 7 for CC_DST, 8 for the aligned jump, twice 7 for
      * EIP, 10 for the TB pointer and 6 for the return branch. Writing a
-     * different CC tag needs a further 10 bytes. */
+     * different CC tag needs a further 10 bytes. Settling the flags takes 7
+     * for the test, 6 for a branch, 3 and 13 for the call, and 5 for the way
+     * back. */
     enum {
-        MaxOp = 10, MaxGpr = 4, MaxTail = 9 + 3 + 9 + 7 + 8 + 14 + 10 + 6
+        MaxOp = 10, MaxGpr = 4, MaxTail = 9 + 3 + 9 + 7 + 8 + 14 + 10 + 6,
+        MaxSettle = 7 + 6 + 3 + 13 + 5
     };
     /* MSVC C does not fold an array subscript inside offsetof here. */
     QEMU_BUILD_BUG_ON(offsetof(CPUX86State, regs) +
                       (CPU_NB_REGS - 1) * sizeof(((CPUX86State *)0)->regs[0]) >
                       INT8_MAX);
-    QEMU_BUILD_BUG_ON(CC_OP_DECQ > INT8_MAX);
+    QEMU_BUILD_BUG_ON(CC_OP_CMPQ > INT8_MAX);
     QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS * MaxOp +
                       2 * ARRAY_SIZE(available) * MaxGpr + 192 > TCG_HIGHWATER);
     body = link.count * MaxOp +
            (ctpop32(link.read) + ctpop32(link.written)) * MaxGpr;
     compact = !slot && !link.write_source &&
-              body + MaxTail + (link.input_cc != link.cc ? 10 : 0) <= INT8_MAX;
+              body + MaxTail + (link.input_cc != link.cc ? 10 : 0) +
+                  (link.input_cc != CC_OP_DYNAMIC ? MaxSettle : 0) <= INT8_MAX;
     normal = gen_new_label(s);
     /* One comparison rejects a pending exit request and any run in which
      * guarded exits are unsafe: nesting, an exit list or an observer. */
@@ -128,7 +133,14 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
         tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0,
                              offsetof(CPUX86State, cc_op));
         tcg_out8(s, link.input_cc);
-        tcg_out_jxx(s, JCC_JNE, normal, compact);
+        if (link.input_cc >= CC_OP_INCB && link.input_cc <= CC_OP_DECQ) {
+            settle = gen_new_label(s);
+            settled = gen_new_label(s);
+            tcg_out_jxx(s, JCC_JNE, settle, 0);
+            tcg_out_label(s, settled, s->code_ptr);
+        } else {
+            tcg_out_jxx(s, JCC_JNE, normal, compact);
+        }
         if (link.write_source) {
             tcg_out_link_carry(s, link.input_cc);
         }
@@ -227,6 +239,18 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
         tcg_out8(s, 0);
         tcg_out_jxx(s, JCC_JNE, normal, 0);
         tcg_out_jxx(s, JCC_JMP, match, 0);
+    }
+    if (settle) {
+        /* It can be the same operation behind flags that its block did not
+         * know, which the blocks of a ring would hand on for ever. */
+        tcg_out_label(s, settle, s->code_ptr);
+        tcg_out_modrm_offset(s, OPC_ARITH_EbIb, ARITH_CMP, TCG_AREG0,
+                             offsetof(CPUX86State, cc_op) + 1);
+        tcg_out8(s, link.input_cc);
+        tcg_out_jxx(s, JCC_JNE, normal, 0);
+        tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
+        tcg_out_call(s, (tcg_insn_unit *)x86_settle_flags);
+        tcg_out_jxx(s, JCC_JMP, settled, 0);
     }
     tcg_out_label(s, normal, s->code_ptr);
     return true;

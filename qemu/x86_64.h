@@ -1359,6 +1359,7 @@
 #define helper_cc_compute_all helper_cc_compute_all_x86_64
 #define cpu_cc_compute_all cpu_cc_compute_all_x86_64
 #define helper_cc_compute_c helper_cc_compute_c_x86_64
+#define helper_cc_compute_z helper_cc_compute_z_x86_64
 #define helper_write_eflags helper_write_eflags_x86_64
 #define helper_read_eflags helper_read_eflags_x86_64
 #define helper_clts helper_clts_x86_64

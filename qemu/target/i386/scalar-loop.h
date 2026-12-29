@@ -125,6 +125,7 @@ typedef struct X86RegisterLink {
 
 bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
                             X86RegisterLink *link);
+void x86_settle_flags(CPUX86State *env);
 
 /* Some instructions of a block, or behind it */
 typedef struct X86CodePart {

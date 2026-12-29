@@ -15,7 +15,7 @@
 # Modified by NeverD contributors, 2026-12-29: tb_forget_dropped;
 # translator_open_page; tlb_page_alone and tlb_place_counted;
 # tcg_gen_side_exit and tb_part_left; tcg_gen_loop_head and
-# tcg_gen_loop_back.
+# tcg_gen_loop_back; helper_cc_compute_z.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -1379,6 +1379,7 @@ helper_bpt_io \
 helper_cc_compute_all \
 cpu_cc_compute_all \
 helper_cc_compute_c \
+helper_cc_compute_z \
 helper_write_eflags \
 helper_read_eflags \
 helper_clts \

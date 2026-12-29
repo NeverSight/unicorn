@@ -15,7 +15,7 @@
  * Modified by NeverD contributors, 2026-12-29: slow paths store and load the
  * registers of the guest; a branch that compares its target with a word of the
  * block, and is linked itself; exits from the middle of a block; the ends of a
- * loop.
+ * loop; no zero extension follows a MOVZX.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1261,9 +1261,12 @@ static inline void tcg_out_rolw_8(TCGContext *s, int reg)
 
 static inline void tcg_out_ext8u(TCGContext *s, int dest, int src)
 {
+    tcg_insn_unit *start = s->code_ptr;
+
     /* movzbl */
     tcg_debug_assert(src < 4 || TCG_TARGET_REG_BITS == 64);
     tcg_out_modrm(s, OPC_MOVZBL + P_REXB_RM, dest, src);
+    tcg_out_narrowable(s, start, dest);
 }
 
 static void tcg_out_ext8s(TCGContext *s, int dest, int src, int rexw)
@@ -1275,8 +1278,11 @@ static void tcg_out_ext8s(TCGContext *s, int dest, int src, int rexw)
 
 static inline void tcg_out_ext16u(TCGContext *s, int dest, int src)
 {
+    tcg_insn_unit *start = s->code_ptr;
+
     /* movzwl */
     tcg_out_modrm(s, OPC_MOVZWL, dest, src);
+    tcg_out_narrowable(s, start, dest);
 }
 
 static inline void tcg_out_ext16s(TCGContext *s, int dest, int src, int rexw)

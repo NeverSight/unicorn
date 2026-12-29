@@ -24,7 +24,8 @@
  * masked, gathered and state-image operands; the priority of a virtual
  * interrupt and the task priority that holds it back; physical addresses of
  * pages.
- * Modified by NeverD contributors, 2026-12-29: tiles that are not in use.
+ * Modified by NeverD contributors, 2026-12-29: tiles that are not in use; lazy
+ * flags of CMP, IMUL, rotates, INC and DEC.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1254,15 +1255,46 @@ typedef enum {
     CC_OP_CLR, /* Z set, all other flags clear.  */
     CC_OP_POPCNT, /* Z via CC_SRC, all other flags clear.  */
 
+    /* A comparison: the flags of CC_DST - CC_SRC, which nobody has worked
+     * out. Like those of the operations above, the sizes of this and the
+     * next lie four apart from CC_OP_ADDB. */
+    CC_OP_CMPB = CC_OP_ADDB + 48,
+    CC_OP_CMPW,
+    CC_OP_CMPL,
+    CC_OP_CMPQ,
+
+    CC_OP_IMULB, /* CC_DST = res; C, O = (it is not CC_SRC * CC_SRC2,
+                    all three as numbers with a sign) */
+    CC_OP_IMULW,
+    CC_OP_IMULL,
+    CC_OP_IMULQ,
+
     /* Set in one of CC_OP_MULB to CC_OP_SARQ, apart from the ADC and SBB
-     * ones: the flags of that operation, but C is the lowest bit of
-     * CC_SRC2. For an instruction that sets C and leaves the other flags
-     * as they were, such as a bit test, behind an operation whose flags
-     * are still to be worked out. */
+     * ones, or in a comparison: the flags of that operation, but C is the
+     * lowest bit of CC_SRC2. For an instruction that sets C and leaves the
+     * other flags as they were, such as a bit test, behind an operation
+     * whose flags are still to be worked out. */
     CC_OP_CARRY = 0x40,
 
-    CC_OP_NB = CC_OP_CARRY + CC_OP_SARQ + 1,
+    /* The same for a rotation, which sets C and O: C is the second bit of
+     * CC_SRC2, and O is set if that is not the same as the lowest one. This
+     * one can also be set in CC_OP_EFLAGS. */
+    CC_OP_ROTATE = 0x80,
+
+    CC_OP_NB = CC_OP_ROTATE + CC_OP_CMPQ + 1,
+
+    /* Known to the translator only, set in one of CC_OP_INCB to CC_OP_DECQ:
+     * that operation behind flags of which it knows no more than that the
+     * CPU state says what they are. They stay where they are, for C is still
+     * theirs. The other flags are those of CC_INC, the result. The CPU state
+     * has the operation above theirs: see X86_CC_OP_INC_SHIFT. */
+    CC_OP_KEEPS_C = 0x100,
 } CCOp;
+
+/* cc_op of the CPU state is one of these, and may have a CC_OP_INCB to
+ * CC_OP_DECQ in its second byte. */
+#define X86_CC_OP_MASK 0xff
+#define X86_CC_OP_INC_SHIFT 8
 
 typedef struct SegmentCache {
     uint32_t selector;
@@ -1428,8 +1460,8 @@ typedef struct {
 /* The extra restore word holds the CC operation to restore, within
  * X86_INSN_CC_OP_MASK, and X86_INSN_STACK_OPERAND when the instruction's
  * memory operand is addressed through SS. */
-#define X86_INSN_CC_OP_MASK 0x7f
-#define X86_INSN_STACK_OPERAND 0x80
+#define X86_INSN_CC_OP_MASK 0xff
+#define X86_INSN_STACK_OPERAND 0x100
 
 #define NB_OPMASK_REGS 8
 
@@ -2308,6 +2340,8 @@ typedef struct CPUX86State {
     /* What blocks are known by of CS: see x86_cs_key. Here it is next to eip
      * and hflags, which the look-up of a block reads with it. */
     target_ulong cs_key;
+
+    target_ulong cc_inc; /* see CC_OP_KEEPS_C */
 
     /* segments */
     SegmentCache segs[6]; /* selector values */

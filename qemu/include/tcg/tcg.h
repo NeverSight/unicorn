@@ -16,7 +16,7 @@
  * which block it leaves; the blocks that were dropped while they ran; the page
  * of code that is open; what a slow path stores and loads; x86_br_same; exits
  * from the middle of a block; what a loop keeps in registers, and the next use
- * of a value.
+ * of a value; the result of INC and DEC on top of other flags.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -899,7 +899,7 @@ struct TCGContext {
     struct uc_struct *uc;
 
     /* qemu/target/i386/translate.c: global register indexes */
-    TCGv cpu_cc_dst, cpu_cc_src, cpu_cc_src2;
+    TCGv cpu_cc_dst, cpu_cc_src, cpu_cc_src2, cpu_cc_inc;
     TCGv_i32 cpu_cc_op;
     TCGv cpu_regs[56]; // 16 GRP for x64
     /* only x86 need cpu_seg_base[]. */
