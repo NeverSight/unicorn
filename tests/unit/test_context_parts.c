@@ -94,8 +94,71 @@ static void test_context_with_both_parts(void)
     OK(uc_close(uc));
 }
 
+static void check_word(uc_engine *uc, uint64_t address, uint32_t expected)
+{
+    uint32_t word = 0;
+
+    OK(uc_mem_read(uc, address, &word, 4));
+    TEST_CHECK(word == expected);
+    TEST_MSG("%#x at %#x, expected %#x", word, (unsigned)address, expected);
+}
+
+/* A region that is unmapped behind the first of several snapshots stays out
+ * when a later one is restored, as often as that may be, and comes back with
+ * the first. */
+static void test_context_unmapped_between_snapshots(void)
+{
+    enum { Snapshots = 4 };
+    uc_engine *uc = open_engine();
+    uc_context *first, *later[Snapshots];
+    uint32_t word = 0x11111111, other = 0x22222222;
+    int i, turn;
+
+    OK(uc_mem_write(uc, PAGE, &word, 4));
+    OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_CPU | UC_CTL_CONTEXT_MEMORY));
+    OK(uc_context_alloc(uc, &first));
+    OK(uc_context_save(uc, first));
+    OK(uc_mem_unmap(uc, PAGE, PAGE));
+    for (i = 0; i < Snapshots; i++) {
+        OK(uc_context_alloc(uc, &later[i]));
+        OK(uc_context_save(uc, later[i]));
+        OK(uc_mem_map(uc, (i + 4) * PAGE, PAGE, UC_PROT_ALL));
+        OK(uc_mem_write(uc, (i + 4) * PAGE, &other, 4));
+    }
+    for (i = Snapshots - 1; i >= 0; i--) {
+        for (turn = 0; turn < 2; turn++) {
+            /* another region in the place of the one that is out */
+            OK(uc_mem_map(uc, PAGE, PAGE, UC_PROT_ALL));
+            OK(uc_mem_write(uc, PAGE, &other, 4));
+            OK(uc_context_restore(uc, later[i]));
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_mem_read(uc, PAGE, &word, 4));
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_mem_read(uc, (i + 4) * PAGE, &word, 4));
+            if (i > 0) {
+                check_word(uc, (i + 3) * PAGE, 0x22222222);
+            }
+        }
+    }
+    for (turn = 0; turn < 2; turn++) {
+        OK(uc_context_restore(uc, first));
+        check_word(uc, PAGE, 0x11111111);
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_mem_read(uc, 4 * PAGE, &word, 4));
+        OK(uc_mem_write(uc, PAGE, &other, 4));
+        check_word(uc, PAGE, 0x22222222);
+    }
+    for (i = 0; i < Snapshots; i++) {
+        OK(uc_context_free(later[i]));
+    }
+    OK(uc_context_free(first));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_context_without_memory", test_context_without_memory},
     {"test_context_never_saved", test_context_never_saved},
     {"test_context_with_both_parts", test_context_with_both_parts},
+    {"test_context_unmapped_between_snapshots",
+     test_context_unmapped_between_snapshots},
     {NULL, NULL}};

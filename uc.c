@@ -23,7 +23,8 @@
  * that a target tells; contexts that do not fit the CPU, and where their data
  * lies; what a snapshot holds is asked in one place.
  * Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
- * page; ends of a run that a callback sets. */
+ * page; ends of a run that a callback sets; regions that are unmapped between
+ * two snapshots. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -3840,9 +3841,9 @@ static uc_err uc_restore_latest_snapshot(struct uc_struct *uc)
         if (!initial_mr) {
             initial_mr = mr;
         }
-        /* same dirty hack as in memory_moveout see qemu/softmmu/memory.c */
+        /* same dirty hack as in memory_moveout see qemu/softmmu/memory.c:
+         * a region that stays out keeps its level, for an older snapshot */
         level = (intptr_t)mr->container;
-        mr->container = NULL;
 
         if (level < uc->snapshot_level) {
             break;
@@ -3850,6 +3851,7 @@ static uc_err uc_restore_latest_snapshot(struct uc_struct *uc)
         if (memory_overlap(uc, mr->addr, int128_get64(mr->size))) {
             return UC_ERR_MAP;
         }
+        mr->container = NULL;
         /* Free the copies while the region is out of the memory map, which
          * moving it in rebuilds: a map with a copy in it would keep a
          * pointer to it. */
