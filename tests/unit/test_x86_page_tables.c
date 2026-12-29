@@ -587,6 +587,80 @@ static void test_x86_read_modify_write_of_read_only_segment(void)
     }
 }
 
+typedef struct {
+    int faults;
+    uint32_t number;
+} Handler;
+
+/* Shows the next page at WINDOW, writable, and goes on behind the store. */
+static void on_store_fault(uc_engine *uc, uint32_t number, void *data)
+{
+    Handler *h = data;
+
+    h->number = number;
+    if (h->faults++) {
+        OK(uc_emu_stop(uc));
+        return;
+    }
+    write32(uc, LAST, (DATA + 0x1000) | P | W | U);
+    write_register(uc, UC_X86_REG_EIP, read_register(uc, UC_X86_REG_EIP) + 2);
+}
+
+/* A page fault takes away what the processor knew of its page. So a handler
+ * that shows another page there needs no INVLPG, neither for loads nor for
+ * code, and whether the instruction is executed again or not. */
+static void test_x86_page_fault_forgets_the_page(void)
+{
+    /* what uses WINDOW; mov esi, eax; mov [ebx], ecx; the same again; hlt */
+    static const char *const code[] = {
+        "\x8b\x03\x89\xc6\x89\x0b\x8b\x03\xf4",  /* mov eax, [ebx] */
+        "\xff\xd3\x89\xc6\x89\x0b\xff\xd3\xf4"}; /* call ebx */
+    /* mov eax, VALUE; ret, or data */
+    static const uint8_t page[] = {0xb8, 0, 0x55, 0, 0, 0xc3};
+    unsigned kind, translated, pae, i;
+
+    for (i = 0; i < 8; i++) {
+        uint32_t first, second, expected[2];
+        uint64_t exit = SIZE - 1;
+        Handler h = {0, 0};
+        uc_engine *uc;
+        uc_hook hook;
+
+        kind = i & 1;
+        translated = i >> 1 & 1;
+        pae = i >> 2 & 1;
+        uc = setup(UC_CPU_X86_QEMU64, pae != 0);
+        for (first = 0; first < 2; first++) {
+            uint8_t bytes[sizeof(page)];
+
+            memcpy(bytes, page, sizeof(page));
+            bytes[1] = 0x11 * (first + 1);
+            OK(uc_mem_write(uc, DATA + first * 0x1000, bytes, sizeof(bytes)));
+            memcpy(&expected[first], bytes + kind, 4);
+        }
+        write32(uc, LAST, DATA | P);
+        OK(uc_mem_write(uc, CODE, code[kind], 9));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, (void *)on_store_fault, &h, 1,
+                       0));
+        if (translated) {
+            OK(uc_ctl_exits_enable(uc));
+            OK(uc_ctl_set_exits(uc, &exit, 1));
+        }
+        write_register(uc, UC_X86_REG_EBX, WINDOW);
+        OK(uc_emu_start(uc, CODE, CODE + 8, 0, 0));
+        first = read_register(uc, UC_X86_REG_ESI);
+        second = read_register(uc, UC_X86_REG_EAX);
+        TEST_CHECK(h.faults == 1 && h.number == 14 && first == expected[0] &&
+                   second == expected[1]);
+        TEST_MSG("%s, %s, %s: %d faults, the last %u; %#x and %#x, expected "
+                 "%#x and %#x",
+                 kind ? "code" : "loads", translated ? "translated" : "first",
+                 pae ? "PAE" : "32-bit paging", h.faults, h.number, first,
+                 second, expected[0], expected[1]);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_x86_reserved_bits_of_page_tables",
      test_x86_reserved_bits_of_page_tables},
@@ -599,5 +673,7 @@ TEST_LIST = {
      test_x86_read_modify_write_of_read_only_page},
     {"test_x86_read_modify_write_of_read_only_segment",
      test_x86_read_modify_write_of_read_only_segment},
+    {"test_x86_page_fault_forgets_the_page",
+     test_x86_page_fault_forgets_the_page},
     {NULL, NULL},
 };
