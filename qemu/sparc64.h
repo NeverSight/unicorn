@@ -1303,6 +1303,8 @@
 #define tlb_place_missed tlb_place_missed_sparc64
 #define tlb_place_counted tlb_place_counted_sparc64
 #define tcg_gen_side_exit tcg_gen_side_exit_sparc64
+#define tcg_gen_loop_head tcg_gen_loop_head_sparc64
+#define tcg_gen_loop_back tcg_gen_loop_back_sparc64
 #define tlb_page_alone tlb_page_alone_sparc64
 #define tlb_places_free tlb_places_free_sparc64
 #define tb_unlink_pages tb_unlink_pages_sparc64

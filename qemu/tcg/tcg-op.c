@@ -11,7 +11,7 @@
  * register without SHRD.
  * Modified by NeverD contributors, 2026-12-29: an exit without a link says
  * which block it leaves; a question behind a helper; exits from the middle of
- * a block.
+ * a block; the ends of a loop.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -2813,6 +2813,32 @@ void tcg_gen_side_exit(TCGContext *tcg_ctx, TranslationBlock *tb, TCGCond cond,
 #else
     g_assert_not_reached();
 #endif
+}
+
+void tcg_gen_loop_head(TCGContext *tcg_ctx)
+{
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    if (tcg_side_exits_left(tcg_ctx)) {
+        tcg_ctx->loop.head = tcg_emit_op(tcg_ctx, INDEX_op_loop_head);
+    }
+#endif
+}
+
+bool tcg_gen_loop_back(TCGContext *tcg_ctx)
+{
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    if (tcg_ctx->loop.head && !tcg_ctx->loop.back &&
+        tcg_side_exits_left(tcg_ctx)) {
+        const unsigned n = tcg_ctx->nb_side_exits++;
+
+        tcg_ctx->side_exits[n].jmp_reset_offset = 0;
+        tcg_ctx->side_exits[n].next_offset = 0;
+        tcg_ctx->loop.exit = n;
+        tcg_ctx->loop.back = tcg_emit_op(tcg_ctx, INDEX_op_loop_back);
+        return true;
+    }
+#endif
+    return false;
 }
 
 void tcg_gen_goto_tb(TCGContext *tcg_ctx, unsigned idx)

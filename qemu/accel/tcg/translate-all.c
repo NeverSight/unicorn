@@ -27,7 +27,7 @@
  *  copy of their page; a block that is dropped while it runs; whether a hook
  *  is told of all accesses, and blocks whose accesses change their way;
  *  indirect branches that are linked; blocks with exits from the middle, their
- *  parts, and pages whose code the program changes.
+ *  parts, and pages whose code the program changes; a jump into a loop.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3509,6 +3509,18 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
             tb_reset_jump(tb, TB_EXIT_SIDE + n);
         }
     }
+
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    if (tcg_ctx->loop.start) {
+        /* The jump of a loop to its next turn is one to the block itself,
+         * until the block is dropped. */
+        const unsigned n = TB_EXIT_SIDE + tcg_ctx->loop.exit;
+
+        *tb_jmp_dest(tb, n) = (uintptr_t)tb;
+        tb->jmp_list_head = (uintptr_t)tb | n;
+        tb_set_jmp_target(tb, n, (uintptr_t)tcg_ctx->loop.start);
+    }
+#endif
 
     /* check next page if needed. A block without bytes has none, and the
      * guest may have nothing in front of its page: to look there would raise

@@ -14,7 +14,8 @@
  * have found lately before they ask the table.
  * Modified by NeverD contributors, 2026-12-29: slow paths store and load the
  * registers of the guest; a branch that compares its target with a word of the
- * block, and is linked itself; exits from the middle of a block.
+ * block, and is linked itself; exits from the middle of a block; the ends of a
+ * loop.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1989,6 +1990,21 @@ static void tcg_out_side_exit_path(TCGContext *s, TCGLabelQemuLdst *l)
     tcg_patch8(next, s->code_ptr - next - 1);
     tcg_out_side_exit_pc(s, l->next_pc);
     tcg_out_jmp(s, s->code_gen_epilogue);
+}
+
+/* A turn of a loop has left everything where the next one wants it: on to that,
+ * unless the word is set that the block's entry looks at. */
+static void tcg_out_loop_back(TCGContext *s, unsigned n)
+{
+    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0,
+                         (int)offsetof(ArchCPU, neg.icount_decr.u32) -
+                             (int)offsetof(ArchCPU, env));
+    tcg_out8(s, 0);
+    tcg_out_align_jump(s, 2);
+    tcg_out_opc(s, OPC_JCC_long + JCC_JE, 0, 0, 0);
+    s->side_exits[n].jmp_insn_offset = tcg_current_code_size(s);
+    s->code_ptr += 4;
+    s->side_exits[n].jmp_reset_offset = tcg_current_code_size(s);
 }
 
 /* The PC, if the question has one, is in place. */

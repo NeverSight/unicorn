@@ -15,7 +15,8 @@
  * Modified by NeverD contributors, 2026-12-29: an exit without a link says
  * which block it leaves; the blocks that were dropped while they ran; the page
  * of code that is open; what a slow path stores and loads; x86_br_same; exits
- * from the middle of a block.
+ * from the middle of a block; what a loop keeps in registers, and the next use
+ * of a value.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -542,6 +543,9 @@ typedef struct TCGTemp {
     unsigned int temp_allocated:1;
     /* It is in const_globals. */
     unsigned int const_listed:1;
+    /* The next operation that reads or writes it, by the number of those from
+       there to the end of the block, or 0. */
+    unsigned int next_use:16;
 
     tcg_target_long val;
     struct TCGTemp *mem_base;
@@ -593,6 +597,10 @@ typedef struct TCGOp {
 
     /* Register preferences for the output(s).  */
     TCGRegSet output_pref[2];
+
+    /* What becomes of next_use of its operands. A call has more of them, for
+       which nothing is known. */
+    uint16_t next_use[6];
 } TCGOp;
 
 #define TCGOP_CALLI(X)    (X)->param1
@@ -663,6 +671,10 @@ typedef struct TCGRestoreEntry {
  * state does not have, and behind it loads what is read later, which a
  * callback can have written.
  */
+/* How many of the guest's registers a loop keeps from turn to turn: the others
+ * of the host are for what happens in between. */
+#define TCG_LOOP_REGS 9
+
 typedef struct TCGSlowConst {
     TCGTemp *ts;
     tcg_target_ulong val;
@@ -687,6 +699,7 @@ struct TCGContext {
     int nb_labels;
     int nb_globals;
     int nb_temps;
+    unsigned nb_ops_left; /* see TCGTemp.next_use */
     int nb_indirects;
     int nb_ops;
 
@@ -718,6 +731,24 @@ struct TCGContext {
         uint32_t jmp_reset_offset;
         uint32_t next_offset;
     } side_exits[TB_SIDE_EXITS];
+    /* The loop that the block is: see tcg_gen_loop_head(). */
+    struct {
+        TCGOp *head;
+        TCGOp *back;
+        bool by_entry;        /* each turn begins at the block's entry */
+        tcg_insn_unit *start; /* where it does otherwise, */
+        unsigned exit;        /* and the number of the jump there */
+        unsigned nb_kept;
+        struct {
+            uint16_t temp;
+            uint8_t reg;
+            bool written;
+        } kept[TCG_LOOP_REGS];
+        /* Those that each turn writes before anything can look at them. The
+         * next turn does not want them, only the way out of the loop does. */
+        unsigned nb_fresh;
+        uint16_t *fresh;
+    } loop;
 #endif
 
     /* goto_tb support */

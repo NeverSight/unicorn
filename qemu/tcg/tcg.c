@@ -12,7 +12,8 @@
  * of.
  * Modified by NeverD contributors, 2026-12-29: the block that a new edge comes
  * from; what a run inside a translation leaves; registers of the guest stay in
- * registers over an access; x86_br_same; exits from the middle of a block.
+ * registers over an access; x86_br_same; exits from the middle of a block;
+ * loops that keep registers, and the choice of the register that is given up.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1067,6 +1068,10 @@ void tcg_func_start(TCGContext *s)
 #endif
 #ifdef TCG_TARGET_KEEPS_REGISTERS
     s->nb_side_exits = 0;
+    s->loop.head = s->loop.back = NULL;
+    s->loop.start = NULL;
+    s->loop.nb_kept = 0;
+    s->loop.nb_fresh = 0;
 #endif
 
     QTAILQ_INIT(&s->ops);
@@ -2642,6 +2647,160 @@ static void la_slow_path(TCGContext *s, TCGOp *op, int ng, int nt)
 }
 #endif
 
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+/* What a loop does with a global. */
+#define LOOP_READS  1
+#define LOOP_WRITES 2
+#define LOOP_FRESH  4 /* and nothing could look at it before */
+
+/* Chooses the globals that stay in registers from one turn of the loop to the
+ * next, and which registers: the first are the ones that no call changes. */
+static void tcg_loop_plan(TCGContext *s)
+{
+    static const uint8_t rank[] = {LOOP_READS | LOOP_WRITES, LOOP_READS,
+                                   LOOP_WRITES};
+    uint8_t *use = tcg_malloc(s, s->nb_globals);
+    uint16_t *found = tcg_malloc(s, s->nb_globals * sizeof(*found));
+    const TCGRegSet avoid = s->reserved_regs | s->access_regs |
+                            1u << TCG_REG_EAX | 1u << TCG_REG_ECX |
+                            1u << TCG_REG_EDX;
+    unsigned nb_found = 0, n = 0, i, j;
+    bool seen = false; /* by something that finds the globals in memory */
+    const TCGOp *op;
+
+    memset(use, 0, s->nb_globals);
+    for (op = QTAILQ_NEXT(s->loop.head, link); op != s->loop.back;
+         op = QTAILQ_NEXT(op, link)) {
+        const TCGOpDef *def = &s->tcg_op_defs[op->opc];
+        unsigned nb_oargs = def->nb_oargs, nb_iargs = def->nb_iargs;
+
+        if (op->opc == INDEX_op_call) {
+            unsigned flags;
+
+            nb_oargs = TCGOP_CALLO(op);
+            nb_iargs = TCGOP_CALLI(op);
+            flags = op->args[nb_oargs + nb_iargs + 1];
+            if (is_question(op) || !(flags & TCG_CALL_NO_READ_GLOBALS)) {
+                seen = true;
+            }
+            if (!is_question(op) && !(flags & (TCG_CALL_NO_WRITE_GLOBALS |
+                                               TCG_CALL_NO_READ_GLOBALS))) {
+                /* It works with those that the CPU state has. */
+                s->loop.nb_fresh = 0;
+                return;
+            }
+        } else if (op->opc == INDEX_op_discard) {
+            const TCGTemp *ts = arg_temp(op->args[0]);
+            const unsigned k = temp_idx(s, (TCGTemp *)ts);
+
+            if (ts->temp_global && !use[k] && !seen) {
+                use[k] = LOOP_FRESH;
+                found[nb_found++] = k;
+            }
+            continue;
+        } else if (op->opc == INDEX_op_reload_globals ||
+                   (def->flags & TCG_OPF_BB_END)) {
+            return;
+        } else if (is_access(op->opc) || (def->flags & TCG_OPF_SIDE_EFFECTS)) {
+            seen = true;
+        }
+        /* the operands that it reads, then those that it writes */
+        for (i = 0; i < nb_iargs + nb_oargs; i++) {
+            const bool writes = i >= nb_iargs;
+            const TCGTemp *ts =
+                arg_temp(op->args[writes ? i - nb_iargs : i + nb_oargs]);
+            unsigned k;
+
+            if (!ts || !ts->temp_global || ts->fixed_reg ||
+                ts->type > TCG_TYPE_I64) {
+                continue;
+            }
+            k = temp_idx(s, (TCGTemp *)ts);
+            if (!use[k]) {
+                found[nb_found++] = k;
+                if (writes && !seen) {
+                    use[k] = LOOP_FRESH;
+                }
+            }
+            if (writes) {
+                use[k] |= LOOP_WRITES;
+            } else if (!(use[k] & LOOP_WRITES)) {
+                use[k] |= LOOP_READS;
+            }
+        }
+    }
+    for (i = 0; i < ARRAY_SIZE(tcg_target_reg_alloc_order) &&
+                n < ARRAY_SIZE(s->loop.kept);
+         i++) {
+        const TCGReg reg = tcg_target_reg_alloc_order[i];
+
+        if (reg < TCG_TARGET_NB_REGS / 2 && !tcg_regset_test_reg(avoid, reg)) {
+            s->loop.kept[n++].reg = reg;
+        }
+    }
+    s->loop.fresh = tcg_malloc(s, nb_found * sizeof(*s->loop.fresh));
+    for (j = 0; j < nb_found; j++) {
+        if (use[found[j]] == (LOOP_FRESH | LOOP_WRITES)) {
+            s->loop.fresh[s->loop.nb_fresh++] = found[j];
+        }
+    }
+    for (i = 0; i < ARRAY_SIZE(rank); i++) {
+        for (j = 0; j < nb_found && s->loop.nb_kept < n; j++) {
+            if (use[found[j]] == rank[i]) {
+                s->loop.kept[s->loop.nb_kept].temp = found[j];
+                s->loop.kept[s->loop.nb_kept++].written =
+                    rank[i] & LOOP_WRITES;
+            }
+        }
+    }
+}
+
+/* liveness analysis: a turn of the loop ends. The next one wants some of the
+ * globals in registers, and the others in the CPU state. */
+static void la_loop_back(TCGContext *s, int ng, int nt, unsigned position)
+{
+    TCGRegSet homes = 0;
+
+    la_func_end(s, ng, nt);
+    for (unsigned i = 0; i < s->loop.nb_kept; i++) {
+        TCGTemp *ts = &s->temps[s->loop.kept[i].temp];
+
+        ts->state = 0;
+        ts->next_use = position;
+        *la_temp_pref(ts) = (TCGRegSet)1 << s->loop.kept[i].reg;
+        homes |= *la_temp_pref(ts);
+    }
+    for (unsigned i = 0; i < s->loop.nb_fresh; i++) {
+        TCGTemp *ts = &s->temps[s->loop.fresh[i]];
+
+        ts->state = 0;
+        ts->next_use = position;
+        *la_temp_pref(ts) = s->tcg_target_available_regs[ts->type] & ~homes;
+    }
+}
+#endif
+
+/* liveness analysis: the operation OP at POSITION works with its operands, and
+ * learns when somebody does so again. */
+static inline void la_next_uses(TCGOp *op, int nb_args, unsigned position)
+{
+    const int n = MIN(nb_args, ARRAY_SIZE(op->next_use));
+    int i;
+
+    for (i = 0; i < n; i++) {
+        const TCGTemp *ts = arg_temp(op->args[i]);
+
+        op->next_use[i] = ts ? ts->next_use : 0;
+    }
+    for (i = 0; i < nb_args; i++) {
+        TCGTemp *ts = arg_temp(op->args[i]);
+
+        if (ts) {
+            ts->next_use = position;
+        }
+    }
+}
+
 /* Liveness analysis : update the opc_arg_life array to tell if a
    given input arguments is dead. Instructions updating dead
    temporaries are removed. */
@@ -2651,11 +2810,13 @@ static void liveness_pass_1(TCGContext *s)
     int nb_temps = s->nb_temps;
     TCGOp *op, *op_prev;
     TCGRegSet *prefs;
+    unsigned position = 0;
     int i;
 
     prefs = tcg_malloc(s, sizeof(TCGRegSet) * nb_temps);
     for (i = 0; i < nb_temps; ++i) {
         s->temps[i].state_ptr = prefs + i;
+        s->temps[i].next_use = 0;
     }
 
     /* ??? Should be redundant with the exit_tb that ends the TB.  */
@@ -2670,6 +2831,7 @@ static void liveness_pass_1(TCGContext *s)
         TCGOpcode opc = op->opc;
         const TCGOpDef *def = tcg_constrained_op(s, opc);
 
+        position++;
         switch (opc) {
         case INDEX_op_call:
             {
@@ -2691,6 +2853,7 @@ static void liveness_pass_1(TCGContext *s)
                     goto do_remove;
                 }
             do_not_remove_call:
+                la_next_uses(op, nb_oargs + nb_iargs, position);
 
                 /* Output args are dead.  */
                 for (i = 0; i < nb_oargs; i++) {
@@ -2768,11 +2931,20 @@ static void liveness_pass_1(TCGContext *s)
             /* mark the temporary as dead */
             ts = arg_temp(op->args[0]);
             ts->state = TS_DEAD;
+            ts->next_use = position;
             la_reset_pref(s, ts);
             break;
         case INDEX_op_reload_globals:
             la_global_kill(s, nb_globals);
             break;
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+        case INDEX_op_loop_head:
+            la_func_end(s, nb_globals, nb_temps);
+            break;
+        case INDEX_op_loop_back:
+            la_loop_back(s, nb_globals, nb_temps, position);
+            break;
+#endif
 
         case INDEX_op_add2_i32:
             opc_new = INDEX_op_add_i32;
@@ -2873,9 +3045,11 @@ static void liveness_pass_1(TCGContext *s)
 
         do_remove:
             tcg_op_remove(s, op);
+            position--;
             break;
 
         do_not_remove:
+            la_next_uses(op, nb_oargs + nb_iargs, position);
             for (i = 0; i < nb_oargs; i++) {
                 ts = arg_temp(op->args[i]);
 
@@ -2968,6 +3142,7 @@ static void liveness_pass_1(TCGContext *s)
         }
         op->life = arg_life;
     }
+    s->nb_ops_left = position + 1;
 }
 
 /* Liveness analysis: Convert indirect regs to direct temporaries.  */
@@ -3232,6 +3407,14 @@ static void temp_free_or_dead(TCGContext *s, TCGTemp *ts, int free_or_dead)
                     ? TEMP_VAL_MEM : TEMP_VAL_DEAD);
 }
 
+/* The operation OP is done with its operand TS, the one with the number I. */
+static inline void temp_used(TCGTemp *ts, const TCGOp *op, int i)
+{
+    if (i < ARRAY_SIZE(op->next_use)) {
+        ts->next_use = op->next_use[i];
+    }
+}
+
 /* Mark a temporary as dead.  */
 static inline void temp_dead(TCGContext *s, TCGTemp *ts)
 {
@@ -3294,6 +3477,20 @@ static void tcg_reg_free(TCGContext *s, TCGReg reg, TCGRegSet allocated_regs)
     }
 }
 
+/* What speaks for taking its register from TS: that it is long until the next
+ * operation wants it there, and that the memory has the value already. One that
+ * is not wanted again has to be stored some time anyway. */
+static inline unsigned temp_distance(const TCGContext *s, const TCGTemp *ts)
+{
+    unsigned distance = 1u << 16;
+
+    if (ts->next_use) {
+        /* For some operands of a call the next use is the call itself. */
+        distance = s->nb_ops_left - MIN(s->nb_ops_left, ts->next_use);
+    }
+    return ts->mem_coherent ? 2 * distance + 1 : distance;
+}
+
 /**
  * tcg_reg_alloc:
  * @required_regs: Set of registers in which we must allocate.
@@ -3344,23 +3541,32 @@ static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
     }
 
     /* We must spill something.  */
-    for (j = f; j < 2; j++) {
-        TCGRegSet set = reg_ct[j];
+    if (reg_ct[1]) {
+        TCGRegSet set = reg_ct[1];
+        TCGReg best = tcg_regset_first(set);
+        unsigned most = 0;
 
-        if (tcg_regset_single(set)) {
-            /* One register in the set.  */
-            TCGReg reg = tcg_regset_first(set);
-            tcg_reg_free(s, reg, allocated_regs);
-            return reg;
-        } else {
-            for (i = 0; i < n; i++) {
-                TCGReg reg = order[i];
-                if (tcg_regset_test_reg(set, reg)) {
-                    tcg_reg_free(s, reg, allocated_regs);
-                    return reg;
-                }
+        for (; set; set &= set - 1) {
+            const TCGReg reg = tcg_regset_first(set);
+            unsigned distance;
+
+            if (!s->reg_to_temp[reg]) {
+                /* Not in the order above: Win64 wants to have its vector
+                 * registers back from xmm6 on. */
+                continue;
+            }
+            distance = temp_distance(s, s->reg_to_temp[reg]);
+            if (tcg_regset_test_reg(preferred_regs, reg)) {
+                /* It saves a copy later. */
+                distance += distance / 4 + 2;
+            }
+            if (distance > most) {
+                most = distance;
+                best = reg;
             }
         }
+        tcg_reg_free(s, best, allocated_regs);
+        return best;
     }
 
     tcg_abort();
@@ -3534,6 +3740,7 @@ static void tcg_reg_alloc_movi(TCGContext *s, const TCGOp *op)
     TCGTemp *ots = arg_temp(op->args[0]);
     tcg_target_ulong val = op->args[1];
 
+    temp_used(ots, op, 0);
     tcg_reg_alloc_do_movi(s, ots, val, op->life, op->output_pref[0]);
 }
 
@@ -3555,6 +3762,8 @@ static void tcg_reg_alloc_mov(TCGContext *s, const TCGOp *op)
     /* ENV should not be modified.  */
     tcg_debug_assert(!ots->fixed_reg);
     ots->state++;
+    temp_used(ts, op, 1);
+    temp_used(ots, op, 0);
 
     /* Note that otype != itype for no-op truncation.  */
     otype = ots->type;
@@ -3653,6 +3862,8 @@ static void tcg_reg_alloc_dup(TCGContext *s, const TCGOp *op)
 
     /* ENV should not be modified.  */
     tcg_debug_assert(!ots->fixed_reg);
+    temp_used(its, op, 1);
+    temp_used(ots, op, 0);
 
     itype = its->type;
     vece = TCGOP_VECE(op);
@@ -3982,6 +4193,131 @@ static void tcg_slow_path_loads(TCGContext *s, int output)
 }
 #endif
 
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+/* The first turn of a loop finds in registers what every other one does. */
+static void tcg_reg_alloc_loop_head(TCGContext *s)
+{
+    for (unsigned i = 0; i < s->loop.nb_kept; i++) {
+        TCGTemp *ts = &s->temps[s->loop.kept[i].temp];
+        const TCGReg reg = s->loop.kept[i].reg;
+
+        tcg_debug_assert(!s->reg_to_temp[reg]);
+        tcg_out_ld(s, ts->type, reg, ts->mem_base->reg, ts->mem_offset);
+        ts->reg = reg;
+        ts->val_type = TEMP_VAL_REG;
+        /* the CPU state has it in the first turn only */
+        ts->mem_coherent = !s->loop.kept[i].written;
+        s->reg_to_temp[reg] = ts;
+    }
+    /* Nothing behind it may change the last load, which runs once. */
+    s->narrow_end = NULL;
+    s->loop.start = s->code_ptr;
+}
+
+/* Brings what a turn of the loop leaves to where it has found it. */
+static void tcg_loop_arrange(TCGContext *s)
+{
+    const TCGRegSet all = s->tcg_target_available_regs[TCG_TYPE_REG];
+    TCGRegSet homes = 0;
+    unsigned i, left;
+    bool moved;
+
+    for (i = 0; i < s->loop.nb_kept; i++) {
+        tcg_regset_set_reg(homes, s->loop.kept[i].reg);
+    }
+    for (i = 0; i < s->loop.nb_fresh; i++) {
+        TCGTemp *ts = &s->temps[s->loop.fresh[i]];
+
+        if (ts->val_type == TEMP_VAL_REG &&
+            tcg_regset_test_reg(homes, ts->reg)) {
+            /* The way out of the loop still wants it. */
+            const TCGReg to =
+                tcg_reg_alloc(s, all & ~homes, s->reserved_regs, 0, false);
+
+            tcg_out_mov(s, ts->type, to, ts->reg);
+            s->reg_to_temp[ts->reg] = NULL;
+            s->reg_to_temp[to] = ts;
+            ts->reg = to;
+        }
+    }
+    do {
+        moved = false;
+        for (i = left = 0; i < s->loop.nb_kept; i++) {
+            TCGTemp *ts = &s->temps[s->loop.kept[i].temp];
+            const TCGReg reg = s->loop.kept[i].reg;
+
+            if (ts->val_type != TEMP_VAL_REG || ts->reg == reg) {
+                continue;
+            }
+            if (s->reg_to_temp[reg]) {
+                left++;
+                continue;
+            }
+            tcg_out_mov(s, ts->type, reg, ts->reg);
+            s->reg_to_temp[ts->reg] = NULL;
+            s->reg_to_temp[reg] = ts;
+            ts->reg = reg;
+            moved = true;
+        }
+        if (left && !moved) {
+            /* They are in each other's way. */
+            for (i = 0;; i++) {
+                TCGTemp *ts = &s->temps[s->loop.kept[i].temp];
+
+                if (ts->val_type == TEMP_VAL_REG &&
+                    ts->reg != s->loop.kept[i].reg) {
+                    const TCGReg to =
+                        tcg_reg_alloc(s, all, s->reserved_regs, 0, false);
+
+                    tcg_out_mov(s, ts->type, to, ts->reg);
+                    s->reg_to_temp[ts->reg] = NULL;
+                    s->reg_to_temp[to] = ts;
+                    ts->reg = to;
+                    break;
+                }
+            }
+        }
+    } while (left);
+    for (i = 0; i < s->loop.nb_kept; i++) {
+        TCGTemp *ts = &s->temps[s->loop.kept[i].temp];
+        const TCGReg reg = s->loop.kept[i].reg;
+
+        if (ts->val_type == TEMP_VAL_CONST) {
+            tcg_out_movi(s, ts->type, reg, ts->val);
+        } else if (ts->val_type == TEMP_VAL_MEM) {
+            tcg_out_ld(s, ts->type, reg, ts->mem_base->reg, ts->mem_offset);
+        }
+    }
+}
+
+static void tcg_reg_alloc_loop_back(TCGContext *s)
+{
+    if (s->loop.start) {
+        tcg_loop_arrange(s);
+        tcg_out_loop_back(s, s->loop.exit);
+    }
+    for (unsigned i = 0; i < s->loop.nb_kept; i++) {
+        TCGTemp *ts = &s->temps[s->loop.kept[i].temp];
+
+        if (s->loop.start) {
+            const TCGReg reg = s->loop.kept[i].reg;
+
+            if (s->loop.kept[i].written) {
+                tcg_out_st(s, ts->type, reg, ts->mem_base->reg, ts->mem_offset);
+            }
+            s->reg_to_temp[reg] = NULL;
+            ts->val_type = TEMP_VAL_MEM;
+            ts->mem_coherent = 1;
+        } else {
+            temp_sync(s, ts, s->reserved_regs, 0, -1);
+        }
+    }
+    for (unsigned i = 0; i < s->loop.nb_fresh; i++) {
+        temp_sync(s, &s->temps[s->loop.fresh[i]], s->reserved_regs, 0, -1);
+    }
+}
+#endif
+
 static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 {
 #ifdef TCG_TARGET_KEEPS_REGISTERS
@@ -4099,8 +4435,10 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 
     /* mark dead temporaries and free the associated registers */
     for (i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
+        ts = arg_temp(op->args[i]);
+        temp_used(ts, op, i);
         if (IS_DEAD_ARG(i)) {
-            temp_dead(s, arg_temp(op->args[i]));
+            temp_dead(s, ts);
         }
     }
 
@@ -4168,6 +4506,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
                 s->reg_to_temp[ts->reg] = NULL;
             }
             ts->state++;
+            temp_used(ts, op, i);
             ts->val_type = TEMP_VAL_REG;
             ts->reg = reg;
             /*
@@ -4344,8 +4683,12 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
     
     /* mark dead temporaries and free the associated registers */
     for (i = nb_oargs; i < nb_iargs + nb_oargs; i++) {
+        ts = arg_temp(op->args[i]);
+        if (ts) {
+            temp_used(ts, op, i);
+        }
         if (IS_DEAD_ARG(i)) {
-            temp_dead(s, arg_temp(op->args[i]));
+            temp_dead(s, ts);
         }
     }
     
@@ -4382,6 +4725,7 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
             s->reg_to_temp[ts->reg] = NULL;
         }
         ts->state++;
+        temp_used(ts, op, i);
         ts->val_type = TEMP_VAL_REG;
         ts->reg = reg;
         ts->mem_coherent = 0;
@@ -4433,6 +4777,13 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
     //tcg_dump_ops(s, false, "after opt1:");
     reachable_code_pass(s);
     //tcg_dump_ops(s, false, "after opt2:");
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    if (s->loop.back) {
+        tcg_loop_plan(s);
+    } else if (s->loop.head) {
+        tcg_op_remove(s, s->loop.head);
+    }
+#endif
     liveness_pass_1(s);
     //tcg_dump_ops(s, false, "after opt3:");
     if (s->nb_indirects > 0) {
@@ -4468,10 +4819,15 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
         return -1;
     }
 #endif
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    /* A prefix wants to be asked in front of each turn. */
+    s->loop.by_entry = s->code_ptr != s->code_buf;
+#endif
     num_insns = -1;
     QTAILQ_FOREACH(op, &s->ops, link) {
         TCGOpcode opc = op->opc;
 
+        s->nb_ops_left--;
         switch (opc) {
         case INDEX_op_mov_i32:
         case INDEX_op_mov_i64:
@@ -4513,6 +4869,16 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
         case INDEX_op_reload_globals:
             save_globals(s, s->reserved_regs);
             break;
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+        case INDEX_op_loop_head:
+            if (!s->loop.by_entry) {
+                tcg_reg_alloc_loop_head(s);
+            }
+            break;
+        case INDEX_op_loop_back:
+            tcg_reg_alloc_loop_back(s);
+            break;
+#endif
         case INDEX_op_set_label:
             tcg_reg_alloc_bb_end(s, s->reserved_regs);
             tcg_out_label(s, arg_label(op->args[0]), s->code_ptr);

@@ -1303,6 +1303,8 @@
 #define tlb_place_missed tlb_place_missed_ppc
 #define tlb_place_counted tlb_place_counted_ppc
 #define tcg_gen_side_exit tcg_gen_side_exit_ppc
+#define tcg_gen_loop_head tcg_gen_loop_head_ppc
+#define tcg_gen_loop_back tcg_gen_loop_back_ppc
 #define tlb_page_alone tlb_page_alone_ppc
 #define tlb_places_free tlb_places_free_ppc
 #define tb_unlink_pages tb_unlink_pages_ppc

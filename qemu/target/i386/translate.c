@@ -50,7 +50,8 @@
  * INVD and WBINVD, and the selective one of LMSW.
  * Modified by NeverD contributors, 2026-12-29: returns are linked to where
  * they went first, and indirect branches to other pages; blocks go on behind a
- * branch that leads forward.
+ * branch that leads forward; loops of one block, and blocks that go on behind
+ * a branch that leads back.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3467,12 +3468,20 @@ static inline void gen_goto_tb(DisasContext *s, int tb_num, target_ulong eip)
     }
 }
 
-/* A jump to VAL if the condition B holds, out of a block that goes on behind
- * it. The registers of the guest stay in those of the host, and the CPU state
- * gets them only on the way out: so do the flags, which the block will set
- * again. Returns false where the block has to end. */
+/* Whether a jump to EIP leads back to where the block begins, which then is a
+ * loop, and can be one jump and an exit in front of it. */
+static bool begins_loop(DisasContext *s, target_ulong eip)
+{
+    return s->goes_on && tcg_side_exits_left(s->uc->tcg_ctx) >= 2 &&
+           wrap_address(s, s->cs_base + eip) == s->base.pc_first;
+}
+
+/* A jump to VAL if the condition B holds, out of a block that goes on without
+ * it, at NEXT. The registers of the guest stay in those of the host, and the
+ * CPU state gets them only on the way out: so do the flags, which the block
+ * will set again. Returns false where the block has to end. */
 static bool gen_side_exit(DisasContext *s, int b, target_ulong val,
-                          target_ulong next_eip)
+                          target_ulong next)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     const target_ulong pc = wrap_address(s, s->cs_base + val);
@@ -3481,8 +3490,8 @@ static bool gen_side_exit(DisasContext *s, int b, target_ulong val,
     TCGCond cond;
     MemOp size;
 
-    if (!s->goes_on || !tcg_side_exits_left(tcg_ctx) || val <= next_eip ||
-        !use_goto_tb(s, pc) || branch_leaves_segment(s, val)) {
+    if (!s->goes_on || !tcg_side_exits_left(tcg_ctx) || !use_goto_tb(s, pc) ||
+        branch_leaves_segment(s, val)) {
         return false;
     }
 
@@ -3542,8 +3551,7 @@ static bool gen_side_exit(DisasContext *s, int b, target_ulong val,
         tcg_ctx->x86_first_size = s->pc - s->base.pc_first;
     }
     tcg_ctx->side_exit_pc = offsetof(CPUX86State, eip);
-    tcg_gen_side_exit(tcg_ctx, s->base.tb, cond, size, reg, reg2, val,
-                      next_eip);
+    tcg_gen_side_exit(tcg_ctx, s->base.tb, cond, size, reg, reg2, val, next);
     return true;
 }
 
@@ -3565,7 +3573,16 @@ static inline void gen_jcc(DisasContext *s, int b,
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGLabel *l1, *l2;
 
-    if (!loop_follows(s, b) && gen_side_exit(s, b, val, next_eip)) {
+    if (begins_loop(s, val) && gen_side_exit(s, b ^ 1, next_eip, val)) {
+        tcg_gen_loop_back(tcg_ctx);
+        gen_goto_tb(s, 1, val);
+        return;
+    }
+    /* A jump back into the block itself ends it: what it leads to then is a
+     * block of its own, and a loop. */
+    if ((val > next_eip ||
+         wrap_address(s, s->cs_base + val) < s->base.pc_first) &&
+        !loop_follows(s, b) && gen_side_exit(s, b, val, next_eip)) {
         return;
     }
     if (s->jmp_opt) {
@@ -4076,6 +4093,12 @@ static void gen_jmp(DisasContext *s, target_ulong eip)
 
 static void gen_relative_jump(DisasContext *s, target_ulong eip)
 {
+    if (begins_loop(s, eip)) {
+        gen_update_cc_op(s);
+        tcg_gen_loop_back(s->uc->tcg_ctx);
+        gen_goto_tb(s, 0, eip);
+        return;
+    }
 #ifdef X86_SHORT_NATIVE
     if (s->base.num_insns > 1 && s->jmp_opt && !s->cs_base &&
         !(s->flags & (HF_RF_MASK | HF_MPX_EN_MASK)) &&
@@ -24737,6 +24760,9 @@ static void i386_tr_tb_start(DisasContextBase *db, CPUState *cpu)
             gen_helper_x86_count_block(tcg_ctx, tcg_ctx->cpu_env, tb);
         }
         tcg_temp_free_ptr(tcg_ctx, tb);
+    }
+    if (container_of(db, DisasContext, base)->goes_on) {
+        tcg_gen_loop_head(cpu->uc->tcg_ctx);
     }
 }
 

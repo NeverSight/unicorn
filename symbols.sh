@@ -14,7 +14,8 @@
 # tlb_place_missed and tlb_places_free.
 # Modified by NeverD contributors, 2026-12-29: tb_forget_dropped;
 # translator_open_page; tlb_page_alone and tlb_place_counted;
-# tcg_gen_side_exit and tb_part_left.
+# tcg_gen_side_exit and tb_part_left; tcg_gen_loop_head and
+# tcg_gen_loop_back.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -1319,6 +1320,8 @@ tlb_place_for \
 tlb_place_missed \
 tlb_place_counted \
 tcg_gen_side_exit \
+tcg_gen_loop_head \
+tcg_gen_loop_back \
 tlb_page_alone \
 tlb_places_free \
 tb_unlink_pages \
