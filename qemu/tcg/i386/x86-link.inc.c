@@ -52,11 +52,11 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
     /* MOVABS is the longest accepted operation. GPR loads/stores
      * use RBP + disp8. From the first short forward branch allow
      * 9 bytes for the CC tag test, 3 for a saved result, 9 for the
-     * target test, 7 for CC_DST, 8 for the aligned jump, 7 for EIP,
-     * 10 for the TB pointer and 6 for the return branch. Writing a
+     * target test, 7 for CC_DST, 8 for the aligned jump, twice 7 for
+     * EIP, 10 for the TB pointer and 6 for the return branch. Writing a
      * different CC tag needs a further 10 bytes. */
     enum {
-        MaxOp = 10, MaxGpr = 4, MaxTail = 9 + 3 + 9 + 7 + 8 + 7 + 10 + 6
+        MaxOp = 10, MaxGpr = 4, MaxTail = 9 + 3 + 9 + 7 + 8 + 14 + 10 + 6
     };
     QEMU_BUILD_BUG_ON(offsetof(CPUX86State, regs[CPU_NB_REGS - 1]) > INT8_MAX);
     QEMU_BUILD_BUG_ON(CC_OP_DECQ > INT8_MAX);
@@ -201,8 +201,18 @@ static bool tcg_out_register_link(TCGContext *s, TranslationBlock *tb)
      * reset path returns to the loop, which looks the target up. */
     tcg_out_direct_jump(s, slot);
     set_jmp_reset_offset(s, slot);
-    tcg_out_st(s, TCG_TYPE_I64, regs[link.target], TCG_AREG0,
-               offsetof(CPUX86State, eip));
+    if (slot) {
+        tcg_out_st(s, TCG_TYPE_I64, regs[link.target], TCG_AREG0,
+                   offsetof(CPUX86State, eip));
+    } else {
+        /* The block behind this prefix leaves by the same jump, and has
+         * something else in that register. Either has compared the target
+         * with this word. */
+        tcg_out_modrm_offset(s, OPC_MOVL_GvEv | P_REXW, TCG_REG_RAX, -1,
+                             (intptr_t)&tb->x86_linked_pc);
+        tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_AREG0,
+                   offsetof(CPUX86State, eip));
+    }
     tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_RAX, (uintptr_t)tb | slot);
     tcg_out_branch(s, 0, s->tb_ret_addr);
     if (miss) {
