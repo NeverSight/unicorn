@@ -31,7 +31,7 @@
  *  same address follows has its pages looked up for the store; probes of plain
  *  memory, and where a store may go directly.
  *  Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
- *  page.
+ *  page; slow accesses look into the table first.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1388,7 +1388,9 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     }
 
     te->hook_slow = 0;
-    set_hook_tags(cpu->uc, te);
+    if (cpu->uc->hook_mask & UC_MEMORY_HOOKS) {
+        set_hook_tags(cpu->uc, te);
+    }
 
     if (!(prot & (PAGE_READ | PAGE_WRITE | PAGE_EXEC))) {
         /* No access will find it. Only the one under way looks at it, for
@@ -2842,24 +2844,29 @@ host_of_access(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi, MemOp op,
                MMUAccessType access, size_t tag_ofs, uintptr_t retaddr)
 {
     struct uc_struct *uc = env->uc;
-    CPUTLBDesc *desc = &env_tlb(env)->d[get_mmuidx(oi)];
-    const uint64_t slots = tlb_victim_slots(uc, desc, addr);
-    const CPUTLBEntry *entry;
-    target_ulong tag;
+    const uintptr_t mmu_idx = get_mmuidx(oi);
+    const CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
+    target_ulong tag = tlb_read_ofs(entry, tag_ofs);
 
-    if (slots) {
-        void *host = host_of_victim(
-            env, addr, desc, &env_tlb(env)->f[get_mmuidx(oi)], tag_ofs, slots);
-
-        if (host) {
-            return host;
-        }
-    }
-    entry = tlb_entry(env, get_mmuidx(oi), addr);
-    tag = tlb_read_ofs(entry, tag_ofs);
+    /* Every access to a device comes here, and finds its page. */
     if (!tlb_hit(uc, tag, addr)) {
-        return host_of_fill(env, addr, oi, memop_size(op), access, tag_ofs,
-                            retaddr);
+        CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
+        const uint64_t slots = tlb_victim_slots(uc, desc, addr);
+
+        if (slots) {
+            void *host = host_of_victim(
+                env, addr, desc, &env_tlb(env)->f[mmu_idx], tag_ofs, slots);
+
+            if (host) {
+                return host;
+            }
+            entry = tlb_entry(env, mmu_idx, addr);
+            tag = tlb_read_ofs(entry, tag_ofs);
+        }
+        if (!slots || !tlb_hit(uc, tag, addr)) {
+            return host_of_fill(env, addr, oi, memop_size(op), access, tag_ofs,
+                                retaddr);
+        }
     }
     return tag == (addr & TARGET_PAGE_MASK)
                ? (void *)((uintptr_t)addr + entry->addend)
