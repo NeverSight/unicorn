@@ -13,6 +13,8 @@
  *  Modified by NeverD contributors, 2026-12-27: a device that the host reads
  *  or writes may change the map of memory; no store goes to a page that a
  *  snapshot holds.
+ *  Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
+ *  page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -525,7 +527,7 @@ MemoryRegion *address_space_translate_store(AddressSpace *as, hwaddr addr,
     if (likely(!uc_snapshot_holds(uc, mr))) {
         return mr;
     }
-    if (!memory_cow(uc, mr, addr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE)) {
+    if (!memory_cow(uc, mr, addr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE, 0)) {
         /* The store is not made. A run ends here. */
         uc->invalid_addr = addr;
         uc->invalid_error = UC_ERR_NOMEM;

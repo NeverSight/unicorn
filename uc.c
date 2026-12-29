@@ -21,7 +21,9 @@
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-27: AArch64 batch reads; the mode
  * that a target tells; contexts that do not fit the CPU, and where their data
- * lies; what a snapshot holds is asked in one place. */
+ * lies; what a snapshot holds is asked in one place.
+ * Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
+ * page. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -1074,7 +1076,7 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
         if (uc_snapshot_holds(uc, mr)) {
             uint64_t align = uc->target_page_align;
             mr = uc->memory_cow(uc, mr, address & ~align,
-                                (len + (address & align) + align) & ~align);
+                                (len + (address & align) + align) & ~align, 0);
             if (!mr) {
                 restore_jit_state(uc);
                 return UC_ERR_NOMEM;

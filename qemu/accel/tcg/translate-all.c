@@ -23,6 +23,8 @@
  *  Modified by NeverD contributors, 2026-12-28: every block has the same
  *  cluster; the second page of an x86 block, and requests behind the limit of
  *  its segment.
+ *  Modified by NeverD contributors, 2026-12-29: blocks that run go over to the
+ *  copy of their page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2122,16 +2124,77 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
     dest->jmp_list_head = (uintptr_t)NULL;
 }
 
+#ifdef TARGET_HAS_PRECISE_SMC
+static void tb_page_add(struct uc_struct *uc, PageDesc *p, TranslationBlock *tb,
+                        unsigned int n, tb_page_addr_t page_addr);
+
+/* Makes TB a block of the copy at TO of the pages it has been made from, those
+ * of them that lie between START and END. */
+static void tb_move_pages(struct uc_struct *uc, TranslationBlock *tb,
+                          tb_page_addr_t start, tb_page_addr_t end,
+                          tb_page_addr_t to)
+{
+    struct qht *table = &uc->tcg_ctx->tb_ctx.htable;
+    const bool hashed = !(tb_cflags(tb) & CF_NOCACHE);
+    bool moves[2];
+    unsigned n;
+
+    if (tb_cflags(tb) & CF_INVALID) {
+        return;
+    }
+    for (n = 0; n < 2; n++) {
+        moves[n] = tb->page_addr[n] >= start && tb->page_addr[n] < end;
+    }
+    if (moves[0] && hashed) {
+        qht_remove(table, tb, tb->hash);
+    }
+    /* Both can be the same page. */
+    for (n = 0; n < 2; n++) {
+        if (moves[n]) {
+            PageDesc *p = page_find(uc, tb->page_addr[n] >> TARGET_PAGE_BITS);
+
+            tb_page_remove(p, tb);
+            invalidate_page_bitmap(p);
+        }
+    }
+    for (n = 0; n < 2; n++) {
+        if (moves[n]) {
+            const tb_page_addr_t page = tb->page_addr[n] - start + to;
+
+            tb_page_add(uc, page_find_alloc(uc, page >> TARGET_PAGE_BITS, 1),
+                        tb, n, page);
+        }
+    }
+    if (moves[0] && hashed) {
+        void *existing = NULL;
+
+        tb->hash = tb_hash_func(
+            tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK), tb->pc, tb->flags,
+            tb_cflags(tb) & CF_HASH_MASK, tb->trace_vcpu_dstate);
+        qht_insert(uc, table, tb, tb->hash, &existing);
+    }
+}
+#endif
+
 /* The blocks stay, since they are right again when a restore brings the pages
  * back. The TLB flush of the copy has cleared the jump cache. */
 void tb_unlink_pages(struct uc_struct *uc, tb_page_addr_t start,
-                     tb_page_addr_t end)
+                     tb_page_addr_t end, tb_page_addr_t to, uintptr_t retaddr)
 {
     const bool locked = tb_exec_is_locked(uc);
+    tb_page_addr_t page;
+#ifdef TARGET_HAS_PRECISE_SMC
+    /* But a block that runs, or waits for a callback, goes on on the copy. What
+     * is written there, now or by a later store of its own, can be the rest of
+     * it. Nobody knows which ones wait: then all of the page go over. */
+    TranslationBlock *running =
+        retaddr ? tcg_tb_lookup(uc->tcg_ctx, retaddr) : NULL;
+    const bool waits = uc->nested_level > (retaddr || uc->interpreting);
+#endif
 
     tb_exec_unlock(uc);
-    for (; start < end; start += TARGET_PAGE_SIZE) {
-        const PageDesc *p = page_find(uc, start >> TARGET_PAGE_BITS);
+    for (page = start; page < end; page += TARGET_PAGE_SIZE) {
+        const PageDesc *p = page_find(uc, page >> TARGET_PAGE_BITS);
         TranslationBlock *tb;
         int n;
 
@@ -2141,7 +2204,18 @@ void tb_unlink_pages(struct uc_struct *uc, tb_page_addr_t start,
         PAGE_FOR_EACH_TB(p, tb, n) {
             tb_jmp_unlink(tb);
         }
+#ifdef TARGET_HAS_PRECISE_SMC
+        while (waits && p->first_tb) {
+            tb = (TranslationBlock *)(p->first_tb & ~(uintptr_t)1);
+            tb_move_pages(uc, tb, start, end, to);
+        }
+#endif
     }
+#ifdef TARGET_HAS_PRECISE_SMC
+    if (running) {
+        tb_move_pages(uc, running, start, end, to);
+    }
+#endif
     tb_exec_change(uc, locked);
 }
 
@@ -2405,8 +2479,8 @@ bool tb_page_code_free_range(struct uc_struct *uc, tb_page_addr_t addr,
  * Called with mmap_lock held for user-mode emulation.
  * Called with @p->lock held in !user-mode.
  */
-static inline void tb_page_add(struct uc_struct *uc, PageDesc *p, TranslationBlock *tb,
-                               unsigned int n, tb_page_addr_t page_addr)
+static void tb_page_add(struct uc_struct *uc, PageDesc *p, TranslationBlock *tb,
+                        unsigned int n, tb_page_addr_t page_addr)
 {
     bool page_already_protected;
 

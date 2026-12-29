@@ -30,6 +30,8 @@
  *  pages share take the bytes of a page at once; a load that a store at the
  *  same address follows has its pages looked up for the store; probes of plain
  *  memory, and where a store may go directly.
+ *  Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
+ *  page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3848,7 +3850,8 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
     }
 
     if (prepare_write && uc_snapshot_holds(uc, mr)) {
-        mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
+        mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE,
+                        retaddr);
         if (!mr) {
             access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);
             return false;
@@ -4247,7 +4250,8 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
     }
 
     if (uc_snapshot_holds(uc, mr)) {
-        mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
+        mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE,
+                        retaddr);
         if (!mr) {
             access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);
             return;

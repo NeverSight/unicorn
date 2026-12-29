@@ -14,7 +14,9 @@
    executed its last instruction; the range of a hook in one comparison.
    Modified by NeverD contributors, 2026-12-27: where the CPU state lies, in an
    engine and in a context; the count of the regions that were taken away; what
-   a snapshot holds. */
+   a snapshot holds.
+   Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
+   page. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -106,7 +108,7 @@ typedef bool (*uc_virtual_to_physical_t)(struct uc_struct *uc, vaddr addr,
 
 typedef MemoryRegion *(*uc_mem_cow_t)(struct uc_struct *uc,
                                       MemoryRegion *current, hwaddr begin,
-                                      size_t size);
+                                      size_t size, uintptr_t retaddr);
 
 typedef void (*uc_args_void_t)(void *);
 
