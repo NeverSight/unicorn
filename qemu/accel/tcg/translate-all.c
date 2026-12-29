@@ -1,6 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-29: avoid replaying a code store. */
-/* Modified by NeverD contributors, 2026-12-29: a device callback can write
- * the flags in the middle of a translated block. */
+/* Modified by NeverD contributors, 2026-12-29: stores into the executing block
+ * and flags written by newly installed memory callbacks. */
 /*
  *  Host code generation
  *
@@ -1872,7 +1871,14 @@ static void uc_tb_recheck(struct uc_struct *uc)
     if (!uc->nested_level &&
         (made_again || tcg_code_size(s) > UC_KEPT_CODE_MAX ||
          uc->tb_epoch == UINT32_MAX)) {
+        struct hook *hook;
+        HOOK_FOREACH_VAR_DECLARE;
+
         uc_tb_flush(uc);
+        /* All surviving code hooks predate the new blocks. */
+        HOOK_FOREACH(uc, hook, UC_HOOK_CODE) {
+            hook->code_epoch = 0;
+        }
         uc->tb_epoch = uc->tb_flush_epoch = uc->tb_state_epoch = 0;
         return;
     }
@@ -3309,12 +3315,6 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     const uint32_t api_epoch = cpu->uc->api_epoch;
 
     note_translator_state(cpu->uc);
-#if defined(TARGET_I386) || defined(TARGET_M68K) || defined(TARGET_S390X) ||  \
-    defined(TARGET_SPARC)
-    if (!uc_has_memory_callbacks(cpu->uc)) {
-        cpu->uc->unwatched_blocks = true;
-    }
-#endif
     assert_memory_lock();
 #ifdef HAVE_PTHREAD_JIT_PROTECT
     tb_exec_unlock(cpu->uc);
@@ -3399,6 +3399,10 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tb->cs_base = cs_base;
     tb->flags = flags;
     tb->cflags = cflags;
+#ifdef UC_HAS_LAZY_FLAGS
+    tb->unwatched = !uc_has_memory_callbacks(cpu->uc);
+    cpu->uc->unwatched_blocks |= tb->unwatched;
+#endif
     tb->trace_vcpu_dstate = *cpu->trace_dstate;
     tcg_ctx->tb_cflags = cflags;
  tb_overflow:

@@ -1,6 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-29: preserve a pending code change. */
-/* Modified by NeverD contributors, 2026-12-29: a device callback can write
- * the flags in the middle of a translated block. */
+/* Modified by NeverD contributors, 2026-12-29: preserve code changes across nested
+ * runs and track new memory callbacks in a running block. */
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified by NeverD contributors, 2026-12-22: x86 execution, observers,
@@ -1911,6 +1910,7 @@ QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
     }
 
     uc->nested_level = 0;
+    uc->callbacks_added = false;
     uc->emulation_done = true;
     if (uc->hooks_to_del.head) {
         clear_deleted_hooks(uc);
@@ -2041,6 +2041,7 @@ static void drop_unwatched_blocks(uc_engine *uc)
 
     if (uc->unwatched_blocks) {
         uc->unwatched_blocks = false;
+        uc->callbacks_added = uc->nested_level != 0;
         uc->invalidate_trace(uc, &everywhere);
     }
 }
@@ -2610,6 +2611,9 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     hook->first = begin > end ? 0 : begin;
     hook->span = begin > end ? UINT64_MAX : end - begin;
     hook->type = type;
+    if (type & UC_HOOK_CODE) {
+        hook->code_epoch = uc->tb_epoch;
+    }
     hook->callback = callback;
     hook->user_data = user_data;
     hook->refs = 0;

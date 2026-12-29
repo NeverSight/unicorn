@@ -2,7 +2,7 @@
  * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
  * tests. */
 /* Modified by NeverD contributors, 2026-12-29: refused memory accesses and
- * flags written by device callbacks. */
+ * flags written by devices and hooks installed during an access. */
 #include "unicorn_test.h"
 
 /* The condition codes of one instruction are in use behind another one, which
@@ -187,6 +187,32 @@ static void device_write(uc_engine *uc, uint64_t at, unsigned size,
     act(uc);
 }
 
+/* Installing the first device can happen inside the very access that
+ * will call it. Its callback must see and replace flags on that attempt. */
+static bool map_device(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                       int64_t value, void *user_data)
+{
+    OK(uc_mmio_map(uc, Hole, Size, device_read, NULL, device_write, NULL));
+    return true;
+}
+
+static bool map_on_fill(uc_engine *uc, uint64_t at, uc_mem_type type,
+                        uc_tlb_entry *result, void *user_data)
+{
+    result->paddr = at;
+    result->perms = UC_PROT_ALL;
+    if (at == Hole) {
+        OK(uc_mmio_map(uc, Hole, Size, device_read, NULL, device_write, NULL));
+    }
+    return true;
+}
+
+static void map_at_start(uc_engine *uc, uint64_t pc, uint32_t size,
+                         void *user_data)
+{
+    OK(uc_mmio_map(uc, Hole, Size, device_read, NULL, device_write, NULL));
+}
+
 static uint32_t on_in(uc_engine *uc, uint32_t port, int size, void *user_data)
 {
     act(uc);
@@ -234,7 +260,7 @@ static bool on_tlb(uc_engine *uc, uint64_t at, uc_mem_type type,
 }
 
 /* The callbacks of an access. */
-enum { Accessed, Unmapped, Filled, Mmio, Kinds };
+enum { Accessed, Unmapped, Filled, Mmio, OnFault, OnFill, Kinds };
 
 static const struct {
     const char *name;
@@ -248,6 +274,11 @@ static const struct {
      (void *)on_failure},
     {"TLB fills", Virtual, UC_HOOK_TLB_FILL, (void *)on_tlb},
     {"device accesses", Device, 0, NULL},
+    {"device mapped on a fault", Hole,
+     UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED,
+     (void *)map_device},
+    {"device mapped on a TLB fill", Hole, UC_HOOK_TLB_FILL,
+     (void *)map_on_fill},
 };
 
 static void check_row(const struct row *row, unsigned kind, enum action action,
@@ -283,7 +314,7 @@ static void check_row(const struct row *row, unsigned kind, enum action action,
     c.pc = row->pc;
     c.next = use;
     c.nested_end = Nest + row->nested.size;
-    if (kind == Filled) {
+    if (kind == Filled || kind == OnFill) {
         OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
     }
     if (kind == Mmio) {
@@ -332,6 +363,18 @@ static const struct x86_row x86_rows[] = {
     {CODE("device read", "\x8b\x37"), Device, 0, 0, NULL},
     {CODE("device write", "\x89\x37"), Device, 0, 0, NULL},
     {CODE("fxsave to a device", "\x0f\xae\7"), Device, 0, 0, NULL},
+    {CODE("device read on a fault", "\x8b\x37"), Hole,
+     UC_HOOK_MEM_READ_UNMAPPED, 0, (void *)map_device},
+    {CODE("device write on a fault", "\x89\x37"), Hole,
+     UC_HOOK_MEM_WRITE_UNMAPPED, 0, (void *)map_device},
+    {CODE("device read on a TLB fill", "\x8b\x37"), Hole, UC_HOOK_TLB_FILL, 0,
+     (void *)map_on_fill},
+    {CODE("device write on a TLB fill", "\x89\x37"), Hole, UC_HOOK_TLB_FILL, 0,
+     (void *)map_on_fill},
+    {CODE("device read after a block hook", "\x8b\x37"), Hole, UC_HOOK_BLOCK, 0,
+     (void *)map_at_start},
+    {CODE("device write after a code hook", "\x89\x37"), Hole, UC_HOOK_CODE, 0,
+     (void *)map_at_start},
     {CODE("unmapped read", "\x8b\x37"), Hole, UC_HOOK_MEM_READ_UNMAPPED, 0,
      (void *)on_failure},
     {CODE("unmapped write", "\x89\x37"), Hole, UC_HOOK_MEM_WRITE_UNMAPPED, 0,
@@ -432,7 +475,10 @@ static uint64_t x86_run(const struct x86_row *row, unsigned set, unsigned use,
         if (row->type == UC_HOOK_TLB_FILL) {
             OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
         }
-        if (row->type) {
+        if (row->callback == (void *)map_at_start) {
+            OK(uc_hook_add(uc, &hook, row->type, row->callback, NULL, Code,
+                           Code));
+        } else if (row->type) {
             OK(uc_hook_add(uc, &hook, row->type, row->callback, NULL, 1, 0,
                            row->insn));
         }
@@ -593,7 +639,110 @@ static void test_x86_flags_after_fault(void)
     }
 }
 
+typedef struct {
+    bool after, set_flags, late;
+    unsigned repairs, instructions, writes, late_calls;
+} install_state;
+
+static void count_store(uc_engine *uc, uint64_t address, uint32_t size,
+                        void *user_data)
+{
+    unsigned *calls = user_data;
+
+    ++*calls;
+}
+
+static void installed_write(uc_engine *uc, uc_mem_type type, uint64_t at,
+                            int size, int64_t value, void *user_data)
+{
+    install_state *s = user_data;
+    const uint64_t flags = 0xd7;
+    uint8_t byte;
+
+    ++s->writes;
+    OK(uc_mem_read(uc, Hole, &byte, 1));
+    TEST_CHECK(byte == (s->after ? 0x55 : 0));
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+}
+
+static bool repair_store(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                         int64_t value, void *user_data)
+{
+    install_state *s = user_data;
+    const uint64_t flags = 0x43;
+    uc_hook hook;
+
+    ++s->repairs;
+    if (type == UC_MEM_WRITE_PROT) {
+        OK(uc_mem_protect(uc, Hole, Size, UC_PROT_ALL));
+    } else {
+        OK(uc_mem_map(uc, Hole, Size, UC_PROT_ALL));
+    }
+    if (s->set_flags) {
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+    }
+    if (s->late) {
+        /* This code hook was not in the block that called us. */
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, count_store, &s->late_calls,
+                       Code + 3, Code + 3));
+    }
+    OK(uc_hook_add(uc, &hook,
+                   s->after ? UC_HOOK_MEM_WRITE_AFTER : UC_HOOK_MEM_WRITE,
+                   installed_write, s, Hole, Hole));
+    return true;
+}
+
+/* A fault handler adds the first memory observer. The new hook must see
+ * the write once, including when a code hook has seen its instruction. */
+static void test_x86_install_during_store(void)
+{
+    /* add edx,1; mov [rdi],esi; setc al; nop */
+    static const uint8_t code[] = {0x83, 0xc2, 1,    0x89, 0x37,
+                                   0x0f, 0x92, 0xc0, 0x90};
+    const uint64_t where = Hole, value = 0x55;
+
+    if (!uc_arch_supported(UC_ARCH_X86)) {
+        return;
+    }
+    for (unsigned i = 0; i < 64; i++) {
+        install_state state = {!!(i & 1), !!(i & 2), !!(i & 32)};
+        bool traced = i & 4, mapped = i & 8, counted = i & 16;
+        uc_engine *uc;
+        uc_hook hook;
+        uint8_t byte;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        if (mapped) {
+            OK(uc_mem_map(uc, Hole, Size, UC_PROT_READ));
+        }
+        if (traced) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, count_store,
+                           &state.instructions, Code + 3, Code + 3));
+        }
+        OK(uc_hook_add(uc, &hook,
+                       UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_WRITE_PROT,
+                       repair_store, &state, Hole, Hole));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &where));
+        OK(uc_reg_write(uc, UC_X86_REG_RSI, &value));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, counted ? 4 : 0));
+        OK(uc_mem_read(uc, Hole, &byte, 1));
+        TEST_CHECK(state.repairs == 1 && state.instructions == traced &&
+                   state.writes == 1 && state.late_calls <= 1 && byte == value);
+        TEST_MSG("case %u, repairs %u, code hooks %u, writes %u, byte %x", i,
+                 state.repairs, state.instructions, state.writes,
+                 (unsigned)byte);
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RIP) == Code + sizeof(code) &&
+                   read_reg(uc, UC_X86_REG_RAX) == 1 &&
+                   (read_reg(uc, UC_X86_REG_EFLAGS) & Status) == 0xd5);
+        TEST_MSG("case %u", i);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_callback_condition_codes", test_callback_condition_codes},
              {"test_callback_x86_flags", test_callback_x86_flags},
              {"test_x86_flags_after_fault", test_x86_flags_after_fault},
+             {"test_x86_install_during_store", test_x86_install_during_store},
              {NULL, NULL}};

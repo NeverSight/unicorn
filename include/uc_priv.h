@@ -1,6 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-29: remember the pending code change. */
-/* Modified by NeverD contributors, 2026-12-29: a device callback can write
- * the flags in the middle of a translated block. */
+/* Modified by NeverD contributors, 2026-12-29: pending code changes and memory
+ * callbacks installed in a running block. */
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
@@ -248,6 +247,7 @@ struct hook {
     uint64_t first, span;
     void *callback;      // a uc_cb_* type
     void *user_data;
+    uint32_t code_epoch; // when the code hook became visible to translation
 };
 
 // Emit a call to this inline hook.
@@ -459,7 +459,10 @@ struct uc_struct {
     size_t emu_counter; // current counter of uc_emu_start()
     size_t emu_count;   // save counter of uc_emu_start()
 
-    int size_recur_mem; // size for mem access when in a recursive call
+    /* Ordinary observed RAM checks these together. Recursion splits
+     * accesses of at most eight bytes. */
+    uint16_t size_recur_mem;
+    uint16_t callbacks_added; /* An unwatched block may still be running. */
 
     /* What a callback can ask of the run, side by side for one load
      * (uc_requests). */
@@ -748,10 +751,13 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
     (UC_HOOK_BIT(MEM_READ) | UC_HOOK_BIT(MEM_WRITE) |                          \
      UC_HOOK_BIT(MEM_READ_AFTER) | UC_HOOK_BIT(MEM_WRITE_AFTER))
 
-/* A successful access may call back without leaving the current block. */
+/* A successful access may call back without leaving the current block.
+ * At epoch saturation new blocks cannot be ordered against new code
+ * hooks. Translate them for callbacks until the next full recheck. */
 static inline bool uc_has_memory_callbacks(const uc_engine *uc)
 {
-    return (uc->hook_mask & UC_MEMORY_HOOKS) || uc->mapped_mmio_count;
+    return (uc->hook_mask & UC_MEMORY_HOOKS) || uc->mapped_mmio_count ||
+           uc->tb_epoch == UINT32_MAX;
 }
 
 static inline bool uc_x86_trace_eligible(const uc_engine *uc)

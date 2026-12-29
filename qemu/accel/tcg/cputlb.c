@@ -1,6 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-29: check code before device writes. */
-/* Modified by NeverD contributors, 2026-12-29: canonical page crossings. */
-/* Modified by NeverD contributors, 2026-12-29: retain callback flags on faults. */
+/* Modified by NeverD contributors, 2026-12-29: canonical page crossings, stores
+ * into code, and callback flags on faults and first device accesses. */
 /*
  *  Common CPU TLB handling
  *
@@ -1876,6 +1875,19 @@ hook_sync(uc_engine *uc, CPUArchState *env, uintptr_t retaddr, HookSync *sync,
     }
 }
 
+/* A new observer invalidates the calling block, which can still be
+ * running. Check before the access, even for an after hook. */
+static inline void first_observer(uc_engine *uc, uintptr_t retaddr,
+                                  bool restored)
+{
+#ifdef UC_HAS_LAZY_FLAGS
+    if (unlikely(uc->callbacks_added) && retaddr &&
+        !uc->skip_sync_pc_on_exit && uc_has_memory_callbacks(uc)) {
+        leave_to_begin_again(uc, retaddr, restored);
+    }
+#endif
+}
+
 /* A hook gave the run a new PC: leave the block now, as the generated
  * code's exit check would, before the access or the block writes anything
  * over the state the hook set. */
@@ -1897,21 +1909,52 @@ QEMU_NORETURN QEMU_NOINLINE void leave_for_new_pc(uc_engine *uc,
     cpu_loop_exit(uc->cpu);
 }
 
-/* The code of the block would not see the flags that a callback has written.
- * The instruction begins again, in a block that starts with them. It has done
- * nothing yet, and counts once. With a new PC from the callback it does not
- * begin again, and has been counted. */
-QEMU_NORETURN QEMU_NOINLINE void leave_to_begin_again(uc_engine *uc,
-                                                      uintptr_t retaddr)
+/* A callback installed a memory observer or replaced the flags. A block
+ * translated for such callbacks already takes its flags from the CPU.
+ * A code hook on this instruction has the same effect. Neither needs
+ * a restart, which would repeat the hook.
+ *
+ * Otherwise begin at this instruction with the new flags and count it
+ * once. A caller that has already restored the state for an address
+ * fault or TLB fill must not restore over the callback's changes. */
+QEMU_NOINLINE void leave_to_begin_again(uc_engine *uc, uintptr_t retaddr,
+                                        bool restored)
 {
-#ifdef TARGET_I386
     const TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
-    const bool charged = uc->count_hook || (tb_cflags(tb) & CF_UC_COUNT);
-#else
-    const bool charged = true;
-#endif
+    bool charged = true;
 
-    if (uc->emu_count && charged && !uc->skip_sync_pc_on_exit) {
+    if (!tb || uc->skip_sync_pc_on_exit) {
+        return;
+    }
+#ifdef UC_HAS_LAZY_FLAGS
+    if (tb->unwatched) {
+        struct hook *hook;
+        HOOK_FOREACH_VAR_DECLARE;
+
+        if (!restored) {
+            cpu_restore_state(uc->cpu, retaddr, false);
+        }
+        /* A code hook installed by this callback was not in the
+         * translation. Its presence alone cannot make flags dynamic. */
+        HOOK_FOREACH(uc, hook, UC_HOOK_CODE) {
+            if (hook->code_epoch <= tb->made_at &&
+                HOOK_BOUND_CHECK(hook, uc->get_pc(uc))) {
+                return;
+            }
+        }
+    }
+    /* A nested run can still return to an unwatched block. */
+    if (uc->nested_level == 1) {
+        uc->callbacks_added = false;
+    }
+    if (!tb->unwatched) {
+        return;
+    }
+#endif
+#ifdef TARGET_I386
+    charged = uc->count_hook || (tb_cflags(tb) & CF_UC_COUNT);
+#endif
+    if (uc->emu_count && charged) {
         uc->emu_counter--;
     }
     leave_for_new_pc(uc, retaddr);
@@ -2040,7 +2083,9 @@ static QEMU_NOINLINE bool event_handled(uc_engine *uc, uc_hook_idx index,
     if (handled) {
         uc->invalid_error = UC_ERR_OK;
         if (uc_lazy_flags_resume(env, &flags) && retaddr) {
-            leave_to_begin_again(uc, retaddr);
+            leave_to_begin_again(uc, retaddr, true);
+        } else {
+            first_observer(uc, retaddr, true);
         }
         hook_resume(uc, env, sync, false, retaddr);
     }
@@ -2070,18 +2115,16 @@ io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry, int mmu_idx,
     uint64_t val;
     MemTxResult r;
     HookSync sync = {false};
-    UCLazyFlags flags;
 
     section = iotlb_to_section(cpu, iotlbentry->addr, iotlbentry->attrs);
     mr = section->mr;
     mr_offset = (iotlbentry->addr & TARGET_PAGE_MASK) + addr;
     cpu->mem_io_pc = retaddr;
 
+    first_observer(uc, retaddr, false);
     hook_sync(uc, env, retaddr, &sync, true);
-    uc_lazy_flags_save(env, &flags);
     r = memory_region_dispatch_read(uc, mr, mr_offset, &val, op, iotlbentry->attrs);
     device_accessed(cpu);
-    uc_lazy_flags_resume(env, &flags);
     hook_resume(uc, env, &sync, true, retaddr);
     if (r != MEMTX_OK) {
 #if 0
@@ -2110,18 +2153,16 @@ io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry, int mmu_idx,
     MemoryRegion *mr;
     MemTxResult r;
     HookSync sync = {false};
-    UCLazyFlags flags;
 
     section = iotlb_to_section(cpu, iotlbentry->addr, iotlbentry->attrs);
     mr = section->mr;
     mr_offset = (iotlbentry->addr & TARGET_PAGE_MASK) + addr;
     cpu->mem_io_pc = retaddr;
 
+    first_observer(uc, retaddr, false);
     hook_sync(uc, env, retaddr, &sync, true);
-    uc_lazy_flags_save(env, &flags);
     r = memory_region_dispatch_write(uc, mr, mr_offset, val, op, iotlbentry->attrs);
     device_accessed(cpu);
-    uc_lazy_flags_resume(env, &flags);
     hook_resume(uc, env, &sync, true, retaddr);
     if (r != MEMTX_OK) {
 #if 0
@@ -2732,6 +2773,23 @@ notify_memory(uc_engine *uc, uc_hook_idx index, uc_mem_type type, hwaddr addr,
     return called;
 }
 
+/* A split access reports only its full width. A newly added observer
+ * must check the running block before a read or write can commit. */
+static inline bool observer_check_needed(const uc_engine *uc)
+{
+#ifdef UC_HAS_LAZY_FLAGS
+    uint32_t pending;
+
+    QEMU_BUILD_BUG_ON(offsetof(uc_engine, callbacks_added) !=
+                      offsetof(uc_engine, size_recur_mem) + sizeof(uint16_t));
+    memcpy(&pending, (const char *)uc + offsetof(uc_engine, size_recur_mem),
+           sizeof(pending));
+    return pending != 0;
+#else
+    return uc->size_recur_mem != 0;
+#endif
+}
+
 /* A hook-only tag is a checked RAM translation. Keep permissions,
  * watchpoints, code traps, split accesses and devices on the slow path. */
 static inline bool observed_ram(uc_engine *uc, const CPUTLBEntry *entry,
@@ -2894,7 +2952,7 @@ access_observed_ram(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     hwaddr paddr;
     void *host;
 
-    if (uc->size_recur_mem || (write && uc->snapshot_level) ||
+    if (observer_check_needed(uc) || (write && uc->snapshot_level) ||
         ((mop & (MO_AMASK | MO_RMW)) &&
          !observed_as_asked(env, entry, addr, mop, write)) ||
         !observed_ram(uc, entry, addr, size, access)) {
@@ -3511,6 +3569,7 @@ static QEMU_NOINLINE uint64_t load_helper_rest(
     /* Report a split read only once. A callback may replace the TLB or
      * change permissions. Recheck the live tag before using the addend. */
     if (!code_read && !uc->size_recur_mem && !read_hook_called) {
+        first_observer(uc, retaddr, sync.done);
         read_hook_called = notify_memory(uc, UC_HOOK_MEM_READ_IDX, UC_MEM_READ,
                                          paddr, size, 0, retaddr, &sync);
         if (read_hook_called) {
@@ -4599,6 +4658,7 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
     MemoryRegion *mr;
     HookSync sync = state.sync;
     bool write_hook_called = state.called;
+    bool repaired = false;
 
     env_cpu(env)->tlb_fill_memop = get_memop(oi);
     /* Handle CPU specific unaligned behaviour */
@@ -4620,8 +4680,10 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
     }
     tlb_addr &= ~TLB_INVALID_MASK; /* The entry is good for this access. */
 
+observe_write:
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
     if (!uc->size_recur_mem && !write_hook_called) {
+        first_observer(uc, retaddr, sync.done);
         write_hook_called = notify_memory(uc, UC_HOOK_MEM_WRITE_IDX,
                                           UC_MEM_WRITE, paddr, size, val,
                                           retaddr, &sync);
@@ -4681,6 +4743,7 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
                 access_fails(uc, UC_ERR_MAP, paddr, retaddr, &sync);
                 return;
             }
+            repaired = true;
         }
     }
 
@@ -4710,10 +4773,18 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
                 access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr, &sync);
                 return;
             }
+            repaired = true;
         } else {
             access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr, &sync);
             return;
         }
+    }
+
+    /* A handler may have installed the first matching write hook while
+     * repairing the mapping. Use the ordinary pre-store check. */
+    if (repaired && !write_hook_called && !uc->size_recur_mem &&
+        HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE, paddr)) {
+        goto observe_write;
     }
 
     if (uc_snapshot_holds(uc, mr)) {

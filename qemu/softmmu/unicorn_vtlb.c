@@ -1,4 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-29: retain callback flags on faults. */
+/* Modified by NeverD contributors, 2026-12-29: callback flags on faults and
+ * successful fills that install memory observers. */
 /* Modified by NeverD contributors, 2026-12-22: live state around TLB fill
  * callbacks. */
 /* Modified by NeverD contributors, 2026-12-25: a stop or a new PC from a TLB
@@ -145,7 +146,7 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
         }
         tlb_set_page(cs, address & TARGET_PAGE_MASK, e.paddr & TARGET_PAGE_MASK, perms_to_prot(e.perms), mmu_idx, TARGET_PAGE_SIZE);
         if (again) {
-            leave_to_begin_again(uc, retaddr);
+            leave_to_begin_again(uc, retaddr, true);
         }
         if (handled) {
             /* Without RETADDR it is the look-up of the next block, or an

@@ -4,7 +4,7 @@
  * Copyright (c) 2026 NeverD contributors
  */
 /* Modified by NeverD contributors, 2026-12-29: the result of INC and DEC on
-   top of other flags. */
+ * top of other flags and conditional restart after a callback. */
 #ifndef UC_LIVE_STATE_H
 #define UC_LIVE_STATE_H
 
@@ -148,8 +148,8 @@ static inline void uc_block_state(CPUArchState *env,
  * to. A callback that writes the flags, be it the ones it has read, or that
  * starts a run and puts the registers back, leaves other operands for the
  * same flags. The block gets its own again. Memory hooks do not need this:
- * the code around an access that has some takes the flags from the CPU
- * state (UC_MEMORY_HOOKS). */
+ * code translated with memory hooks or devices takes the flags from
+ * the CPU state (uc_has_memory_callbacks). */
 #if defined(TARGET_I386) || defined(TARGET_SPARC) ||                          \
     defined(TARGET_S390X) || defined(TARGET_M68K)
 #define UC_HAS_LAZY_FLAGS 1
@@ -205,8 +205,9 @@ bool uc_lazy_flags_changed(CPUArchState *env, const UCLazyFlags *flags);
 
 /* Leave the block that called for the PC in the CPU state. */
 QEMU_NORETURN void leave_for_new_pc(uc_engine *uc, uintptr_t retaddr);
-/* The same for the instruction itself, with the flags that a callback wrote. */
-QEMU_NORETURN void leave_to_begin_again(uc_engine *uc, uintptr_t retaddr);
+/* Restart before an access if the block cannot see the callback's flags.
+ * RESTORED means that the fault or TLB handler already has guest state. */
+void leave_to_begin_again(uc_engine *uc, uintptr_t retaddr, bool restored);
 /* Behind the callbacks of an access, with the state in front of the
  * instruction restored: leaves if one of them gave the run a new PC, or
  * stopped it where MAY_STOP allows that and the instruction can start over. */
@@ -246,8 +247,8 @@ static inline void uc_lazy_flags_save(CPUArchState *env, UCLazyFlags *flags)
 #endif
 }
 
-/* When the callback has returned. True if the flags are others now, which
- * the block will not notice before it ends. */
+/* True when the callback changed the flags. The caller checks whether
+ * this block can see them before resuming the access. */
 static inline bool uc_lazy_flags_resume(CPUArchState *env,
                                         const UCLazyFlags *flags)
 {

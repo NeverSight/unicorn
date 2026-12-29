@@ -2,6 +2,7 @@
  * internal execution defines for qemu
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-29: memory callbacks at translation.
  * Modified by NeverD contributors, 2026-12-19: identify counted and exit-dependent TBs.
  * Modified by NeverD contributors, 2026-12-24: the bytes of a page that hold
  * no translated code; x86 blocks that check the run's end they hold.
@@ -517,6 +518,9 @@ struct TranslationBlock {
     uint8_t x86_link_budget;
 #define X86_LINK_BUDGET 64
     bool x86_page_target;
+#endif
+    bool unwatched; /* Compiled without callbacks on successful accesses. */
+#ifdef TARGET_I386
     TranslationBlock *x86_page_next;
 #endif
 };
