@@ -1299,6 +1299,11 @@
 #define tb_flush tb_flush_tricore
 #define tb_phys_invalidate tb_phys_invalidate_tricore
 #define tb_gen_code tb_gen_code_tricore
+#define tlb_place_for tlb_place_for_tricore
+#define tlb_place_missed tlb_place_missed_tricore
+#define tlb_place_counted tlb_place_counted_tricore
+#define tlb_page_alone tlb_page_alone_tricore
+#define tlb_places_free tlb_places_free_tricore
 #define tb_unlink_pages tb_unlink_pages_tricore
 #define address_space_translate_store address_space_translate_store_tricore
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_tricore

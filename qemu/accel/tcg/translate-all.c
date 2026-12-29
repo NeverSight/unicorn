@@ -22,9 +22,10 @@
  *  the links to the blocks of a page that has been copied.
  *  Modified by NeverD contributors, 2026-12-28: every block has the same
  *  cluster; the second page of an x86 block, and requests behind the limit of
- *  its segment.
+ *  its segment; which access of generated code remembers its page where.
  *  Modified by NeverD contributors, 2026-12-29: blocks that run go over to the
- *  copy of their page; a block that is dropped while it runs.
+ *  copy of their page; a block that is dropped while it runs; whether a hook
+ *  is told of all accesses, and blocks whose accesses change their way.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -331,6 +332,450 @@ static int tb_search_insn(const TranslationBlock *tb, uintptr_t searched_pc,
     }
     return -1;
 }
+
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+/*
+ * Which access asks which place for its page (CPUTLBPlace). The accesses that
+ * begin with the same registers share one: they mostly stay in the memory that
+ * these point to. A block for which that is wrong changes over. The places
+ * report when they have missed PLACE_PART times, and after PLACE_REPORTS of
+ * these the misses have cost as much as a translation: then the block that has
+ * sent the last one is translated again, and leaves all those places that have
+ * reported from it lately.
+ *
+ *  - Its accesses there get places of their own, one for those that begin with
+ *    the same address. The registers may point to several things in turn, each
+ *    of which stays where it is. The turns are counted at the new places.
+ *  - Those that find other pages again and again, as in a hash table, ask the
+ *    table at once, and so do those of a device or of a page that somebody
+ *    watches: no place ever has it. The others stay where they are, and after
+ *    PLACE_COUNTED turns the counting ends: the block is translated again.
+ *
+ * All of this is about speed only; an instruction is known by its address.
+ */
+#define PLACES_SHARED 40
+#define PLACE_PART 512   /* misses of a place until it reports them */
+#define PLACE_TRIAL 128  /* the same for one whose turns are counted */
+#define PLACE_REPORTS 8  /* so many cost as much as a translation */
+#define PLACE_PATIENCE (PLACE_PART * PLACE_REPORTS)
+#define PLACE_TURNS 12   /* a miss in fewer turns is worse than the table */
+#define PLACE_COUNTED (1 << 16) /* to count these costs as much as a translation
+                                 */
+#define PLACE_MARKS 512  /* at first; this has to be a power of two */
+#define PLACE_MARKS_MOST 16384
+
+enum {
+    PLACE_FREE,
+    PLACE_SHARED,
+    PLACE_TRIED, /* its turns are counted */
+    PLACE_KEPT,
+    PLACE_LEFT, /* free, as soon as the block has been translated again */
+};
+
+typedef struct TLBPlaceMark {
+    uint64_t pc;
+    uint32_t place; /* its offset, or TLB_PLACE_NONE for the table */
+    uint8_t rows;   /* 1 + bank and direction; 0: this mark is free */
+} TLBPlaceMark;
+
+typedef struct TLBPlaceRow {
+    uint32_t key[PLACES_SHARED];
+    uint8_t place_of_key[PLACES_SHARED];
+    uint32_t patience[TLB_PLACES];
+    uint8_t state[TLB_PLACES];
+    uint8_t trials[TLB_PLACES];
+    uint8_t keys, used, next;
+} TLBPlaceRow;
+
+struct TLBPlaceUse {
+    TLBPlaceRow row[TLB_PLACE_BANKS][2];
+    TLBPlaceMark *mark; /* made for the first change */
+    unsigned banks, marks, most_marks;
+    /* The last reports: the block, and the offset of the place */
+    struct {
+        uint64_t pc;
+        uint32_t place;
+    } report[PLACE_REPORTS * 2];
+    unsigned reports, next_report;
+    /* The block that is translated again. Its accesses at a place FROM that it
+     * leaves are told apart by the value that their registers have. */
+    struct {
+        uint64_t pc, size;
+        unsigned groups;
+        struct {
+            uint32_t from, value, place;
+        } group[16];
+    } change;
+};
+
+static TLBPlaceMark *place_mark(struct TLBPlaceUse *use, uint64_t pc,
+                                unsigned rows)
+{
+    unsigned i = ((uint32_t)(pc ^ pc >> 32) * 2654435761U >> 16) &
+                 (use->most_marks - 1);
+
+    QEMU_BUILD_BUG_ON(PLACE_MARKS_MOST > 1 << 16);
+    while (use->mark[i].rows &&
+           (use->mark[i].pc != pc || use->mark[i].rows != rows)) {
+        i = (i + 1) & (use->most_marks - 1);
+    }
+    return &use->mark[i];
+}
+
+/* Room for more marks. A quarter of it always stays free. */
+static void place_marks_grow(struct TLBPlaceUse *use)
+{
+    TLBPlaceMark *const old = use->mark;
+    const unsigned n = use->most_marks;
+    unsigned i;
+
+    use->most_marks = n ? n * 2 : PLACE_MARKS;
+    use->mark = g_new0(TLBPlaceMark, use->most_marks);
+    for (i = 0; i < n; i++) {
+        if (old[i].rows) {
+            *place_mark(use, old[i].pc, old[i].rows) = old[i];
+        }
+    }
+    g_free(old);
+}
+
+/* The number of the place at offset AT in its row */
+static unsigned place_number(uint32_t at)
+{
+    return at % sizeof(CPUTLBPlaces) / sizeof(CPUTLBPlace) % TLB_PLACES;
+}
+
+/* How many misses the place N waits for */
+static void place_waits(CPUArchState *env, int bank, bool store, unsigned n,
+                        uint32_t misses)
+{
+    CPUTLBPlace *place = &env_tlb(env)->places[bank].place[store][n];
+
+    env->uc->tcg_ctx->place_use->row[bank][store].patience[n] = misses;
+    place->left = misses;
+    place->turns = PLACE_COUNTED;
+}
+
+/* A place that nobody has: its offset. Without one the places of single
+ * blocks are given to another one as well, in turns. */
+static uint32_t place_take(CPUArchState *env, int mmu_idx, bool store,
+                           uint8_t state)
+{
+    CPUTLB *tlb = env_tlb(env);
+    CPUTLBRuns *runs = &tlb->runs[mmu_idx];
+    const int bank = runs->bank - 1;
+    CPUTLBPlace *place = tlb->places[bank].place[store];
+    TLBPlaceRow *row = &env->uc->tcg_ctx->place_use->row[bank][store];
+    unsigned n, i;
+
+    for (n = 0; n < row->used && row->state[n] != PLACE_FREE; n++) {}
+    if (n == TLB_PLACES) {
+        for (i = 0; i < TLB_PLACES; i++) {
+            n = row->next++ % TLB_PLACES;
+            if (row->state[n] != PLACE_SHARED) {
+                break;
+            }
+        }
+    } else if (n == row->used) {
+        row->used++;
+        if (n == runs->used[store]) {
+            runs->used[store]++;
+            memset(&place[n], 0, sizeof(*place));
+            place[n].behind = 7;
+            place[n].alone = place[n].armed = 1;
+        }
+    }
+    row->state[n] = state;
+    row->trials[n] = 0;
+    place_waits(env, bank, store, n,
+                state == PLACE_SHARED ? PLACE_PART : PLACE_TRIAL);
+    return (char *)&place[n] - (char *)tlb->places;
+}
+
+/* The block is translated again: where its access goes that was at the place
+ * AT. The address begins with the VALUE-th content of its registers. */
+static uint32_t place_again(CPUArchState *env, int mmu_idx, bool store,
+                            uint32_t at, uint32_t value)
+{
+    struct TLBPlaceUse *use = env->uc->tcg_ctx->place_use;
+    const int bank = at / sizeof(CPUTLBPlaces);
+    TLBPlaceRow *row = &use->row[bank][store];
+    const unsigned n = place_number(at);
+    const CPUTLBPlace *place = &env_tlb(env)->places[bank].place[store][n];
+    const uint32_t misses = row->patience[n] - place->left;
+    unsigned i;
+
+    switch (row->state[n]) {
+    case PLACE_TRIED:
+        if ((PLACE_COUNTED - place->turns) / PLACE_TURNS >=
+            MAX(misses, PLACE_TRIAL)) {
+            row->state[n] = PLACE_KEPT;
+            place_waits(env, bank, store, n, PLACE_PATIENCE << 4);
+            return at;
+        }
+        if (misses < PLACE_TRIAL) {
+            return at;
+        }
+        row->state[n] = PLACE_LEFT;
+        /* fall through */
+    case PLACE_LEFT:
+        return TLB_PLACE_NONE;
+    case PLACE_KEPT:
+        return at;
+    default:
+        for (i = 0; use->report[i].place != at ||
+                    use->report[i].pc != use->change.pc; i++) {
+            if (i == ARRAY_SIZE(use->report) - 1) {
+                return at; /* It is the right one here, or not a bad one. */
+            }
+        }
+        for (i = 0; i < use->change.groups; i++) {
+            if (use->change.group[i].from == at &&
+                use->change.group[i].value == value) {
+                return use->change.group[i].place;
+            }
+        }
+        if (i < ARRAY_SIZE(use->change.group)) {
+            use->change.group[i].from = at;
+            use->change.group[i].value = value;
+            at = place_take(env, mmu_idx, store, PLACE_TRIED);
+            use->change.group[i].place = at;
+            use->change.groups++;
+        }
+        return at;
+    }
+}
+
+/* Whether a hook is told of all loads, or of all stores: then no page is one
+ * that a place can have. */
+static bool all_are_told(const struct uc_struct *uc, bool store)
+{
+    const struct list_item *item[2];
+    int i;
+
+    if (!(uc->hook_mask & UC_MEMORY_HOOKS)) {
+        return false;
+    }
+    item[0] = uc->hook[store ? UC_HOOK_MEM_WRITE_IDX
+                             : UC_HOOK_MEM_READ_IDX].head;
+    item[1] = uc->hook[store ? UC_HOOK_MEM_WRITE_AFTER_IDX
+                             : UC_HOOK_MEM_READ_AFTER_IDX].head;
+    for (i = 0; i < 2; i++) {
+        for (; item[i]; item[i] = item[i]->next) {
+            const struct hook *hook = item[i]->data;
+
+            if (!hook->to_delete && hook->span == UINT64_MAX) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/*
+ * The place that an access of generated code asks for its page: the offset
+ * from the first one, or TLB_PLACE_NONE if it asks the table at once. KEY
+ * stands for the registers that the address is made of, VALUE for what they
+ * hold, PC is the address of the instruction. The access has BEHIND bytes
+ * behind its first one. *COUNTS: it counts its turns.
+ */
+uint32_t tlb_place_for(CPUArchState *env, int mmu_idx, bool store,
+                       uint32_t behind, uint32_t key, uint32_t value,
+                       uint64_t pc, bool *counts)
+{
+    CPUTLB *tlb = env_tlb(env);
+    TCGContext *s = env->uc->tcg_ctx;
+    struct TLBPlaceUse *use = s->place_use;
+    TLBPlaceMark *mark = NULL;
+    CPUTLBPlace *place;
+    TLBPlaceRow *row;
+    unsigned i, rows;
+    uint32_t at;
+    int bank;
+
+    *counts = false;
+    if (s->told[store]) {
+        return TLB_PLACE_NONE;
+    }
+    if (use == NULL) {
+        use = s->place_use = g_new0(struct TLBPlaceUse, 1);
+    }
+    if (tlb->runs[mmu_idx].bank == 0) {
+        if (use->banks == TLB_PLACE_BANKS) {
+            return TLB_PLACE_NONE;
+        }
+        tlb->runs[mmu_idx].bank = TLB_PLACE_BANKS - use->banks++;
+    }
+    bank = tlb->runs[mmu_idx].bank - 1;
+    row = &use->row[bank][store];
+    rows = 1 + bank * 2 + store;
+
+    if (use->mark) {
+        mark = place_mark(use, pc, rows);
+    }
+    if (mark && mark->rows) {
+        at = mark->place;
+    } else {
+        for (i = 0; i < row->keys && row->key[i] != key; i++) {}
+        if (i == PLACES_SHARED) {
+            i = (key ^ key >> 12) % PLACES_SHARED;
+        } else if (i == row->keys) {
+            row->key[i] = key;
+            row->place_of_key[i] =
+                place_number(place_take(env, mmu_idx, store, PLACE_SHARED));
+            row->keys++;
+        }
+        at = (char *)&tlb->places[bank].place[store][row->place_of_key[i]] -
+             (char *)tlb->places;
+    }
+    if (pc - use->change.pc < use->change.size && at != TLB_PLACE_NONE &&
+        (mark->rows || use->marks < use->most_marks * 3 / 4)) {
+        const uint32_t now = place_again(env, mmu_idx, store, at, value);
+
+        if (now != at) {
+            use->marks += mark->rows == 0;
+            mark->pc = pc;
+            mark->rows = rows;
+            mark->place = at = now;
+        }
+    }
+    if (at != TLB_PLACE_NONE) {
+        place = &tlb->places[bank].place[store][place_number(at)];
+        if (place->behind < behind) {
+            /* The older code that asks here can go on to do so. */
+            place->behind = behind;
+            place->room = 0;
+        }
+        *counts = row->state[place_number(at)] == PLACE_TRIED;
+    }
+    return at;
+}
+
+/* The accesses of TB get other places, see place_again(). */
+static void place_change(TCGContext *s, TranslationBlock *tb)
+{
+    struct TLBPlaceUse *use = s->place_use;
+    unsigned i, j;
+
+    if (use->marks >= use->most_marks / 2 &&
+        use->most_marks < PLACE_MARKS_MOST) {
+        place_marks_grow(use);
+    }
+    if (use->marks >= use->most_marks * 3 / 4) {
+        return;
+    }
+    for (i = 0; i < TLB_PLACE_BANKS * 2; i++) {
+        TLBPlaceRow *r = &use->row[i / 2][i % 2];
+
+        for (j = 0; j < r->used; j++) {
+            if (r->state[j] == PLACE_LEFT) {
+                r->state[j] = PLACE_FREE;
+            }
+        }
+    }
+    use->change.pc = tb->pc;
+    use->change.size = tb->size;
+    use->change.groups = 0;
+    tb_phys_invalidate(s, tb, -1);
+}
+
+/* Hooks would be told of a block that is translated again. */
+static bool places_may_change(const struct uc_struct *uc)
+{
+    return !(uc->hook_mask &
+             (UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE)));
+}
+
+/* Generated code has counted PLACE_COUNTED turns at a place. FROM[4] is the
+ * return address of its call, in front of the jump back into the block. */
+void tlb_place_counted(CPUArchState *env, uint32_t at, const uintptr_t *from)
+{
+    TCGContext *s = env->uc->tcg_ctx;
+    const uintptr_t back = from[4] + 5 + ldl_he_p((void *)(from[4] + 1));
+    TranslationBlock *tb = tcg_tb_lookup(s, back);
+
+    if (tb && !(tb_cflags(tb) & CF_INVALID) && places_may_change(env->uc)) {
+        place_change(s, tb);
+    }
+}
+
+/* Generated code has missed many a page at the place at offset AT, or has met
+ * pages there that are not plain. FROM is the return address of its call on
+ * the stack, in front of the jump back into the block; or that of
+ * tcg_out_find_page_saved(), and the other behind the three registers that it
+ * has saved. */
+void tlb_place_missed(CPUArchState *env, uint32_t at, const uintptr_t *from)
+{
+    struct uc_struct *uc = env->uc;
+    TCGContext *s = uc->tcg_ctx;
+    struct TLBPlaceUse *use = s->place_use;
+    const unsigned n = place_number(at);
+    const int bank = at / sizeof(CPUTLBPlaces);
+    const bool store =
+        at % sizeof(CPUTLBPlaces) >= offsetof(CPUTLBPlaces, place[1]);
+    TLBPlaceRow *row = &use->row[bank][store];
+    CPUTLBPlace *place = &env_tlb(env)->places[bank].place[store][n];
+    const uint32_t misses = row->patience[n];
+    const bool saved = from[0] - (uintptr_t)s->find_page[store][1] < 32;
+    const uintptr_t retaddr = from[saved ? 4 : 0];
+    const uintptr_t found = retaddr + 6 + ldl_he_p((void *)(retaddr + 2));
+    TranslationBlock *tb = tcg_tb_lookup(s, found);
+    bool bad = false;
+    unsigned i;
+
+    if (tb == NULL || !places_may_change(uc)) {
+        place_waits(env, bank, store, n, PLACE_PATIENCE);
+        return;
+    }
+    if (row->state[n] == PLACE_KEPT) {
+        /* It was right to give them this place, but times change. */
+        row->state[n] = PLACE_TRIED;
+        place_waits(env, bank, store, n, PLACE_TRIAL);
+    } else if (row->state[n] != PLACE_TRIED) {
+        bad = true;
+        place_waits(env, bank, store, n, PLACE_PART);
+    } else if ((PLACE_COUNTED - place->turns) / PLACE_TURNS < misses) {
+        bad = true;
+        row->patience[n] += PLACE_TRIAL;
+        place->left = PLACE_TRIAL;
+    } else {
+        row->trials[n] = MIN(row->trials[n] + 1, 15);
+        place_waits(env, bank, store, n, PLACE_PATIENCE << row->trials[n]);
+        if (row->trials[n] == 1) {
+            /* The counting costs less than a translation so far. */
+            return;
+        }
+        row->state[n] = PLACE_KEPT;
+    }
+    if (bad) {
+        i = use->next_report++ % ARRAY_SIZE(use->report);
+        use->report[i].pc = tb->pc;
+        use->report[i].place = at;
+    }
+    if ((tb_cflags(tb) & CF_INVALID) ||
+        (bad && ++use->reports < PLACE_REPORTS)) {
+        return;
+    }
+    use->reports = 0;
+    place_change(s, tb);
+}
+
+void tlb_places_free(TCGContext *s)
+{
+    if (s->place_use) {
+        g_free(s->place_use->mark);
+        g_free(s->place_use);
+    }
+}
+
+/* The block at PC has been translated. */
+static void place_change_ends(TCGContext *s, uint64_t pc)
+{
+    if (s->place_use && s->place_use->change.pc == pc) {
+        s->place_use->change.size = 0;
+    }
+}
+#endif
 
 #ifdef TARGET_I386
 /* Whether the instruction at host_pc addresses its memory operand through
@@ -1954,6 +2399,17 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
     cpu->uc->tb_copies_used = 0;
     /* No block survives to be given back. */
     cpu->uc->tcg_ctx->uc_pending_tb = NULL;
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    /* The places can be given out anew. The MMU modes keep their banks. */
+    if (cpu->uc->tcg_ctx->place_use) {
+        struct TLBPlaceUse *use = cpu->uc->tcg_ctx->place_use;
+        const unsigned banks = use->banks;
+
+        g_free(use->mark);
+        memset(use, 0, sizeof(*use));
+        use->banks = banks;
+    }
+#endif
     /* XXX: flush processor icache at this point if cache flush is
        expensive */
     cpu->uc->tcg_ctx->tb_ctx.tb_flush_count = cpu->uc->tcg_ctx->tb_ctx.tb_flush_count + 1;
@@ -2831,6 +3287,10 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tcg_ctx->cpu = env_cpu(env);
     UC_TRACE_START(UC_TRACE_TB_TRANS);
     tcg_ctx->uc_pending_tb = tb;
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    tcg_ctx->told[0] = all_are_told(cpu->uc, false);
+    tcg_ctx->told[1] = all_are_told(cpu->uc, true);
+#endif
     gen_intermediate_code(cpu, tb, max_insns);
     tcg_ctx->uc_pending_tb = NULL;
     if (unlikely(tcg_ctx->code_gen_ptr != gen_code_buf)) {
@@ -2898,6 +3358,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         goto buffer_overflow;
     }
     tb->tc.size = gen_code_size;
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    place_change_ends(tcg_ctx, tb->pc);
+#endif
 
     tcg_ctx->code_gen_ptr = (void *)
         ROUND_UP((uintptr_t)gen_code_buf + gen_code_size + search_size,

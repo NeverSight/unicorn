@@ -1299,6 +1299,11 @@
 #define tb_flush tb_flush_x86_64
 #define tb_phys_invalidate tb_phys_invalidate_x86_64
 #define tb_gen_code tb_gen_code_x86_64
+#define tlb_place_for tlb_place_for_x86_64
+#define tlb_place_missed tlb_place_missed_x86_64
+#define tlb_place_counted tlb_place_counted_x86_64
+#define tlb_page_alone tlb_page_alone_x86_64
+#define tlb_places_free tlb_places_free_x86_64
 #define tb_unlink_pages tb_unlink_pages_x86_64
 #define address_space_translate_store address_space_translate_store_x86_64
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_x86_64

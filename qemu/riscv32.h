@@ -1299,6 +1299,11 @@
 #define tb_flush tb_flush_riscv32
 #define tb_phys_invalidate tb_phys_invalidate_riscv32
 #define tb_gen_code tb_gen_code_riscv32
+#define tlb_place_for tlb_place_for_riscv32
+#define tlb_place_missed tlb_place_missed_riscv32
+#define tlb_place_counted tlb_place_counted_riscv32
+#define tlb_page_alone tlb_page_alone_riscv32
+#define tlb_places_free tlb_places_free_riscv32
 #define tb_unlink_pages tb_unlink_pages_riscv32
 #define address_space_translate_store address_space_translate_store_riscv32
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_riscv32

@@ -8,7 +8,8 @@
  * Modified by NeverD contributors, 2026-12-27: operations that change the CPU
  * state.
  * Modified by NeverD contributors, 2026-12-28: an extension stays in the
- * register of its operand.
+ * register of its operand; the registers that the address of an access is made
+ * of.
  * Modified by NeverD contributors, 2026-12-29: the block that a new edge comes
  * from; what a run inside a translation leaves.
  *
@@ -571,6 +572,9 @@ void tcg_resume(TCGContext *s, TCGContext *outer)
     outer->custom_helper_infos = s->custom_helper_infos;
     outer->region = s->region;
     outer->tree = s->tree;
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    outer->place_use = s->place_use;
+#endif
     *s = *outer;
     g_free(outer);
 }
@@ -1049,6 +1053,9 @@ void tcg_func_start(TCGContext *s)
 
     s->nb_ops = 0;
     s->nb_labels = 0;
+#if defined(TARGET_I386) && defined(TCG_TARGET_HAS_RECENT_PAGES)
+    s->x86_loop_bytes = 0;
+#endif
     s->narrow_end = NULL;
 #ifdef TARGET_I386
     s->x86_cond_exit = NULL;
@@ -1800,6 +1807,7 @@ static void tcg_reg_alloc_start(TCGContext *s)
     for (i = 0, n = s->nb_globals; i < n; i++) {
         ts = &s->temps[i];
         ts->val_type = (ts->fixed_reg ? TEMP_VAL_REG : TEMP_VAL_MEM);
+        ts->state = 0; /* from here on: how often it has been written */
     }
     for (n = s->nb_temps; i < n; i++) {
         ts = &s->temps[i];
@@ -3355,6 +3363,7 @@ static void tcg_reg_alloc_do_movi(TCGContext *s, TCGTemp *ots,
     if (ots->val_type == TEMP_VAL_REG) {
         s->reg_to_temp[ots->reg] = NULL;
     }
+    ots->state++;
     ots->val_type = TEMP_VAL_CONST;
     ots->val = val;
     ots->mem_coherent = 0;
@@ -3390,6 +3399,7 @@ static void tcg_reg_alloc_mov(TCGContext *s, const TCGOp *op)
 
     /* ENV should not be modified.  */
     tcg_debug_assert(!ots->fixed_reg);
+    ots->state++;
 
     /* Note that otype != itype for no-op truncation.  */
     otype = ots->type;
@@ -3583,6 +3593,105 @@ static void tcg_reg_alloc_dup(TCGContext *s, const TCGOp *op)
     }
 }
 
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+/* The register, that is global, that TS holds, counted from 1, or 0. The last
+ * temporaries are those of the registers that are reached by a pointer. */
+static unsigned tcg_address_root(TCGContext *s, TCGTemp *ts)
+{
+    const unsigned t = temp_idx(s, ts);
+    const unsigned direct = s->nb_temps - s->nb_indirects;
+
+    if (t < s->nb_globals) {
+        return t + 1;
+    }
+    return t < direct ? 0 : s->nb_globals + t - direct + 1;
+}
+
+/* What the address of the access OP is made of: the registers, that is
+ * globals, of which it is the sum, two at most, or the page of a constant.
+ * Displacements do not count, nor what a register is multiplied with. The
+ * accesses of a block with the same address_value as well begin with the same
+ * address: their registers have not been written in between. */
+static uint32_t tcg_address_key(TCGContext *s, const TCGOp *op, TCGArg address)
+{
+    TCGArg want[4] = {address};
+    unsigned root[2] = {0, 0};
+    unsigned wanted = 1, roots = 0, left, i;
+    uint32_t page = 0;
+
+    s->address_value = 0;
+    i = tcg_address_root(s, arg_temp(address));
+    if (i) {
+        s->address_value = arg_temp(address)->state;
+        return i;
+    }
+    for (left = 24; wanted && left; left--) {
+        TCGArg from[2];
+        unsigned n = 0;
+
+        op = QTAILQ_PREV(op, link);
+        if (op == NULL) {
+            break;
+        }
+        switch (op->opc) {
+        case INDEX_op_movi_i32:
+        case INDEX_op_movi_i64:
+            page = (op->args[1] >> 12) & 0x7fff;
+            break;
+        case INDEX_op_add_i32:
+        case INDEX_op_add_i64:
+        case INDEX_op_sub_i32:
+        case INDEX_op_sub_i64:
+            from[n++] = op->args[2];
+            /* fall through */
+        case INDEX_op_mov_i32:
+        case INDEX_op_mov_i64:
+        case INDEX_op_ext32u_i64:
+        case INDEX_op_ext32s_i64:
+        case INDEX_op_ext_i32_i64:
+        case INDEX_op_extu_i32_i64:
+        case INDEX_op_extrl_i64_i32:
+        case INDEX_op_shl_i32:
+        case INDEX_op_shl_i64:
+        case INDEX_op_and_i32:
+        case INDEX_op_and_i64:
+            from[n++] = op->args[1];
+            break;
+        case INDEX_op_call:
+        case INDEX_op_insn_start:
+            continue;
+        default:
+            if (tcg_constrained_op(s, op->opc)->nb_oargs == 0) {
+                continue;
+            }
+            break;
+        }
+        for (i = 0; i < wanted && want[i] != op->args[0]; i++) {}
+        if (i == wanted) {
+            continue;
+        }
+        want[i] = want[--wanted];
+        while (n--) {
+            TCGTemp *ts = arg_temp(from[n]);
+
+            i = tcg_address_root(s, ts);
+            if (!i) {
+                if (wanted < ARRAY_SIZE(want)) {
+                    want[wanted++] = from[n];
+                }
+            } else if (roots < 2) {
+                root[roots++] = i;
+                s->address_value += ts->state;
+            }
+        }
+    }
+    if (roots == 0) {
+        return 1U << 31 | page;
+    }
+    return MAX(root[0], root[1]) << 12 | MIN(root[0], root[1]);
+}
+#endif
+
 static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 {
     const TCGLifeData arg_life = op->life;
@@ -3747,6 +3856,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
             if (ts->val_type == TEMP_VAL_REG) {
                 s->reg_to_temp[ts->reg] = NULL;
             }
+            ts->state++;
             ts->val_type = TEMP_VAL_REG;
             ts->reg = reg;
             /*
@@ -3764,6 +3874,22 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
         tcg_out_vec_op(s, op->opc, TCGOP_VECL(op), TCGOP_VECE(op),
                        new_args, const_args);
     } else {
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+        switch (op->opc) {
+        case INDEX_op_qemu_ld_i32:
+        case INDEX_op_qemu_ld_i64:
+        case INDEX_op_qemu_st_i32:
+        case INDEX_op_qemu_st_i64:
+            s->address_key = tcg_address_key(s, op, op->args[1]);
+            break;
+        case INDEX_op_x86_ld_vec:
+        case INDEX_op_x86_st_vec:
+            s->address_key = tcg_address_key(s, op, op->args[0]);
+            break;
+        default:
+            break;
+        }
+#endif
         tcg_out_op(s, op->opc, new_args, const_args);
     }
 
@@ -3924,6 +4050,7 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
         if (ts->val_type == TEMP_VAL_REG) {
             s->reg_to_temp[ts->reg] = NULL;
         }
+        ts->state++;
         ts->val_type = TEMP_VAL_REG;
         ts->reg = reg;
         ts->mem_coherent = 0;
@@ -4045,6 +4172,9 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
 #endif
                 s->gen_insn_data[num_insns][i] = a;
             }
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+            s->address_pc = s->gen_insn_data[num_insns][0];
+#endif
             break;
         case INDEX_op_discard:
             temp_dead(s, arg_temp(op->args[0]));

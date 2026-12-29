@@ -1299,6 +1299,11 @@
 #define tb_flush tb_flush_m68k
 #define tb_phys_invalidate tb_phys_invalidate_m68k
 #define tb_gen_code tb_gen_code_m68k
+#define tlb_place_for tlb_place_for_m68k
+#define tlb_place_missed tlb_place_missed_m68k
+#define tlb_place_counted tlb_place_counted_m68k
+#define tlb_page_alone tlb_page_alone_m68k
+#define tlb_places_free tlb_places_free_m68k
 #define tb_unlink_pages tb_unlink_pages_m68k
 #define address_space_translate_store address_space_translate_store_m68k
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_m68k

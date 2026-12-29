@@ -4,7 +4,8 @@
  * back. */
 /* Modified by NeverD contributors, 2026-12-27: the address of a fetch; pages
  * that no store has reached; whole physical addresses; the registers that a
- * translation depends on; the tables of the TLB go in one place. */
+ * translation depends on; the tables of the TLB go in one place.
+ * Modified by NeverD contributors, 2026-12-28: free the use of the places. */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 #ifndef UNICORN_COMMON_H
 #define UNICORN_COMMON_H
@@ -193,6 +194,9 @@ static void release_common(void *t)
         g_hash_table_destroy(s->custom_helper_infos);
     }
     g_free(s->indirect_reg_alloc_order);
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    tlb_places_free(s);
+#endif
     if (s->one_entry) {
         g_free((void *)s->one_entry->symfile_addr);
         g_free(s->one_entry);

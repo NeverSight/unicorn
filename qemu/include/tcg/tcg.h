@@ -10,7 +10,8 @@
  * operands of x86_sse and x86_ld_vec; operations that change the CPU state.
  * Modified by NeverD contributors, 2026-12-28: the last instruction that may
  * as well have 32-bit operands; SSE instructions whose destination has the
- * place of a source.
+ * place of a source; what an address is made of, and the code that looks a
+ * page up.
  * Modified by NeverD contributors, 2026-12-29: an exit without a link says
  * which block it leaves; the blocks that were dropped while they ran; the page
  * of code that is open.
@@ -701,6 +702,28 @@ struct TCGContext {
 
     /* Track which vCPU triggers events */
     CPUState *cpu;                      /* *_trans */
+
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    /* The registers that the address of the access in work is made of, and
+     * the address of its instruction: tlb_place_for(). */
+    uint32_t address_key;
+    uint32_t address_value;
+    uint64_t address_pc;
+    /* the code that puts a page into its place: [1] for stores; [1] with
+     * registers to save. The first block that asks for one makes it, in the
+     * room that there is for that behind the epilogue. */
+    tcg_insn_unit *find_page[2][2];
+    tcg_insn_unit *place_counted;
+    tcg_insn_unit *find_page_room;
+#ifdef TARGET_I386
+    /* The bytes of guest code at the start of the block that are a loop of the host's */
+    unsigned x86_loop_bytes;
+#endif
+    struct TLBPlaceUse *place_use;
+    /* A hook is told of all loads, [1]: of all stores. None of them goes on at
+     * once. */
+    bool told[2];
+#endif
 
     /* These structures are private to tcg-target.inc.c.  */
 #ifdef TCG_TARGET_NEED_LDST_LABELS

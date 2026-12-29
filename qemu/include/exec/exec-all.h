@@ -12,9 +12,9 @@
  * Modified by NeverD contributors, 2026-12-27: code in pages with several
  * protections; a flush of a page whatever its tag; tb_unlink_pages.
  * Modified by NeverD contributors, 2026-12-28: every block has the same
- * cluster; tb_next_page.
+ * cluster; tb_next_page; tlb_place_for, tlb_place_missed, tlb_places_free.
  * Modified by NeverD contributors, 2026-12-29: blocks that run go over to the
- * copy of their page; tb_forget_dropped.
+ * copy of their page; tb_forget_dropped; tlb_page_alone and tlb_place_counted.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -682,6 +682,15 @@ void tb_unlink_pages(struct uc_struct *uc, tb_page_addr_t start,
 
 /* exec.c */
 void tb_flush_jmp_cache(CPUState *cpu, target_ulong addr);
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+uint32_t tlb_place_for(CPUArchState *env, int mmu_idx, bool store,
+                       uint32_t behind, uint32_t key, uint32_t value,
+                       uint64_t pc, bool *counts);
+void tlb_place_missed(CPUArchState *env, uint32_t at, const uintptr_t *from);
+void tlb_place_counted(CPUArchState *env, uint32_t at, const uintptr_t *from);
+void tlb_page_alone(CPUArchState *env, uint32_t at, uint32_t mmu_idx);
+void tlb_places_free(TCGContext *s);
+#endif
 #ifdef TARGET_I386
 void x86_unlink_pages(CPUState *cpu);
 #endif

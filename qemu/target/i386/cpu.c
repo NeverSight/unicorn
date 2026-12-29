@@ -11,7 +11,8 @@
  * CPUID leaf 80000008H; the CPUID leaves that only the other vendor defines,
  * SYSCALL reported to 64-bit code alone on Intel models, leaves that do not
  * exist, and the second- and third-level cache and the topology in all leaves
- * that describe them; a virtual interrupt waits for the task priority.
+ * that describe them; a virtual interrupt waits for the task priority; the
+ * places for pages of a new CPU are not cleared.
  * Modified by NeverD contributors, 2026-12-29: a new CPU leaves its tiles as
  * they are.
  *
@@ -5581,7 +5582,14 @@ X86CPU *cpu_x86_init(struct uc_struct *uc)
     /* All of it but the jump cache, which the first translating run clears,
      * the tiles, see x86_clear_unused_tiles(), and what is known of loops,
      * which their translation clears. */
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    /* The places for pages are filled before anything reads them. */
+    cpu_zero_new(CPU(cpu), offsetof(X86CPU, neg.tlb.places));
+    memset((char *)cpu + offsetof(X86CPU, neg.tlb.runs), 0,
+           tiles - offsetof(X86CPU, neg.tlb.runs));
+#else
     cpu_zero_new(CPU(cpu), tiles);
+#endif
     memset((char *)cpu + behind_tiles, 0,
            offsetof(X86CPU, loops) - behind_tiles);
 
