@@ -1890,6 +1890,7 @@ QEMU_NORETURN QEMU_NOINLINE void leave_for_new_pc(uc_engine *uc,
     }
 #endif
     uc->skip_sync_pc_on_exit = false;
+    tb_note_exit(uc->cpu, retaddr);
     cpu_loop_exit(uc->cpu);
 }
 
@@ -1959,6 +1960,7 @@ QEMU_NOINLINE void leave_at_hook(uc_engine *uc, CPUArchState *env,
             tb_exec_unlock(uc);
         }
         uc->cpu->tcg_exit_req = 0;
+        tb_note_exit(uc->cpu, retaddr);
         cpu_loop_exit(uc->cpu);
     }
 }
@@ -1998,6 +2000,7 @@ static QEMU_NOINLINE void access_fails(uc_engine *uc, uc_err error,
         cpu_exit(uc->cpu);
         if (uc->skip_sync_pc_on_exit) {
             uc->skip_sync_pc_on_exit = false;
+            tb_note_exit(uc->cpu, retaddr);
             retaddr = 0;
         }
         cpu_loop_exit_restore(uc->cpu, retaddr);

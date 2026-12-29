@@ -2197,7 +2197,6 @@ static bool x86_loop_allowed(CPUX86State *env, const TranslationBlock *tb)
            uc->active_hook_entries == data_hooks && !uc->mapped_mmio_count &&
            !uc->snapshot_level && !uc->stop_request &&
            !cpu->interrupt_request && !cpu_loop_exit_requested(cpu) &&
-           !tb_covers_code(tb, uc->exits[0]) &&
            !((env->hflags ^ tb->flags) & HF_CS64_MASK) && scalar_mode(cpu, env);
 }
 
@@ -2365,6 +2364,7 @@ uintptr_t x86_loop_enter(CPUX86State *env, const TranslationBlock *tb,
     uintptr_t ptr = 1; /* for a loop that does not access memory */
 
     if (!x86_loop_allowed(env, tb) ||
+        tb_covers_code(tb, env->uc->exits[0]) ||
         ((access & X86_LOOP_CMOV) &&
          !(env->features[FEAT_1_EDX] & CPUID_CMOV)) ||
         ((access & X86_LOOP_SSE2) && !loop_sse2_enabled(env))) {
@@ -3463,7 +3463,7 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
         tb->icount - 1 > X86_LOOP_MAX_INSNS || tb->size > available ||
         tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - tb->size ||
         tb->cs_base || (tb_cflags(tb) & ~CF_CLUSTER_MASK) ||
-        !x86_loop_allowed(env, tb)) {
+        tb_covers_code(tb, cpu->uc->exits[0]) || !x86_loop_allowed(env, tb)) {
         return false;
     }
     code = scalar_cached_code(env, tb->pc, cpu_mmu_index(env, true), false);
@@ -3807,35 +3807,37 @@ static bool loop_flagless_flags(X86ScalarLoop *loop)
 /* Recognize a complete, single-page counter loop. The canonical TB
  * remains the fallback for every rejected entry. */
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
-                   X86ScalarLoop *loop)
+                   const X86CodePart *part, X86ScalarLoop *loop)
 {
     CPUX86State *env = cpu->env_ptr;
     bool code64 = (tb->flags & HF_CS64_MASK) != 0;
-    unsigned n = tb->icount, offset = 0, span = 0;
-    unsigned available = TARGET_PAGE_SIZE - (tb->pc & ~TARGET_PAGE_MASK);
+    const target_ulong pc = part->pc;
+    const unsigned size = part->size;
+    unsigned n = part->insns, offset = 0, span = 0;
+    unsigned available = TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK);
     bool call = false, flagless = false;
     const uint8_t *code;
     X86ScalarInsn *counter, *branch;
 
-    if (!n || (n == 1 && tb->size != 5) || n > X86_LOOP_MAX_INSNS ||
-        !tb->size || tb->cs_base || tb->size > available ||
-        tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - tb->size ||
-        !x86_loop_allowed(env, tb)) {
+    if (!n || (n == 1 && size != 5) || n > X86_LOOP_MAX_INSNS || !size ||
+        tb->cs_base || size > available ||
+        pc > (code64 ? UINT64_MAX : UINT32_MAX) - size ||
+        cpu->uc->exits[0] - pc < size || !x86_loop_allowed(env, tb)) {
         return false;
     }
-    code = scalar_cached_code(env, tb->pc, cpu_mmu_index(env, true), false);
+    code = scalar_cached_code(env, pc, cpu_mmu_index(env, true), false);
     if (!code) {
         return false;
     }
     for (unsigned i = 0; i < n; ++i) {
-        if (i + 1 == n && tb->size - offset == 5 && code[offset] == 0xe8) {
+        if (i + 1 == n && size - offset == 5 && code[offset] == 0xe8) {
             call = true;
             n = i;
-            offset = tb->size;
+            offset = size;
             break;
         }
         if (i + 1 == n && i && n < X86_LOOP_MAX_INSNS &&
-            tb->size - offset == 2 && code[offset] == 0xe2) {
+            size - offset == 2 && code[offset] == 0xe2) {
             /* LOOP: the count register goes down by one with no flag
              * written, and the branch is taken until it is zero. The
              * instruction becomes a decrement and a branch here, and the
@@ -3849,17 +3851,17 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             };
             flagless = true;
             n = i + 2;
-            offset = tb->size;
+            offset = size;
             break;
         }
-        int size = decode_loop_body_op(code + offset, tb->size - offset,
-                                       code64, &loop->ops[i]);
-        if (size <= 0) {
+        int length = decode_loop_body_op(code + offset, size - offset, code64,
+                                         &loop->ops[i]);
+        if (length <= 0) {
             return false;
         }
-        offset += size;
+        offset += length;
     }
-    if (offset != tb->size) {
+    if (offset != size) {
         return false;
     }
     loop->extent = offset;
@@ -3881,7 +3883,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
             (last->value < available - offset || last->value + offset == 0) &&
             (loop->ops[n - 2].op == SC_DEC || loop->ops[n - 2].op == SC_SUB)) {
             bool self = last->value + offset == 0;
-            if (scalar_countdown_run(loop, n, code, available, code64, tb->pc)) {
+            if (scalar_countdown_run(loop, n, code, available, code64, pc)) {
                 return true;
             }
             /* Following a forward branch reused the instruction buffer.
@@ -3902,7 +3904,7 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
     /* Invalidation and live stop checks include the entire callee while
      * the public TB size and instruction count still end at the CALL. */
     loop->extent = MAX(span, loop->extent);
-    if (tb->pc > (code64 ? UINT64_MAX : UINT32_MAX) - loop->extent) {
+    if (pc > (code64 ? UINT64_MAX : UINT32_MAX) - loop->extent) {
         return false;
     }
     /* Each decoded operation costs one instruction. A balanced leaf
@@ -4182,4 +4184,40 @@ bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
         loop->access &= ~X86_LOOP_KEEP_CARRY;
     }
     return true;
+}
+
+/* Whether the loop that begins right behind HEAD goes through HEAD at the end
+ * of each turn, and is one that the host can make. */
+bool x86_plan_head(CPUState *cpu, const TranslationBlock *tb,
+                   const X86CodePart *head)
+{
+    CPUX86State *env = cpu->env_ptr;
+    const bool code64 = (tb->flags & HF_CS64_MASK) != 0;
+    X86CodePart body = {head->pc + head->size, 0, 0};
+    const unsigned available =
+        TARGET_PAGE_SIZE - (body.pc & ~TARGET_PAGE_MASK);
+    X86ScalarLoop loop;
+    const uint8_t *code;
+    int length;
+
+    if ((head->pc ^ body.pc) & TARGET_PAGE_MASK) {
+        return false;
+    }
+    code = scalar_cached_code(env, body.pc, cpu_mmu_index(env, true), false);
+    if (!code) {
+        return false;
+    }
+    do {
+        if (body.insns == X86_LOOP_MAX_INSNS || body.size >= available) {
+            return false;
+        }
+        length = decode_loop_op(code + body.size, available - body.size, code64,
+                                &loop.ops[0]);
+        if (length <= 0) {
+            return false;
+        }
+        body.size += length;
+        body.insns++;
+    } while (loop.ops[0].op != SC_JCC);
+    return x86_plan_loop(cpu, tb, &body, &loop) && loop.before == head->size;
 }

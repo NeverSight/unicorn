@@ -10,7 +10,8 @@
  * Modified by NeverD contributors, 2026-12-28: fields at one end of a 64-bit
  * register without SHRD.
  * Modified by NeverD contributors, 2026-12-29: an exit without a link says
- * which block it leaves; a question behind a helper.
+ * which block it leaves; a question behind a helper; exits from the middle of
+ * a block.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -2788,6 +2789,30 @@ void tcg_gen_exit_tb(TCGContext *tcg_ctx, TranslationBlock *tb, unsigned idx)
     }
 
     tcg_gen_op1i(tcg_ctx, INDEX_op_exit_tb, val);
+}
+
+void tcg_gen_side_exit(TCGContext *tcg_ctx, TranslationBlock *tb, TCGCond cond,
+                       MemOp size, TCGv a, TCGv b, target_ulong pc,
+                       target_ulong next_pc)
+{
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    const unsigned n = tcg_ctx->nb_side_exits++;
+
+    tcg_debug_assert(tcg_keeps_registers(tcg_ctx) && n < TB_SIDE_EXITS);
+    /* until the code of it is there */
+    tcg_ctx->side_exits[n].jmp_reset_offset = 0;
+    tcg_ctx->side_exits[n].next_offset = 0;
+    tcg_gen_op6(tcg_ctx, INDEX_op_side_exit,
+#if TARGET_LONG_BITS == 32
+                tcgv_i32_arg(tcg_ctx, a), tcgv_i32_arg(tcg_ctx, b),
+#else
+                tcgv_i64_arg(tcg_ctx, a), tcgv_i64_arg(tcg_ctx, b),
+#endif
+                SIDE_EXIT(cond, size), pc,
+                (uintptr_t)tb + TB_EXIT_SIDE + n, next_pc);
+#else
+    g_assert_not_reached();
+#endif
 }
 
 void tcg_gen_goto_tb(TCGContext *tcg_ctx, unsigned idx)

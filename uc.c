@@ -25,7 +25,8 @@
  * Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
  * page; ends of a run that a callback sets; regions that are unmapped between
  * two snapshots; snapshots whose memory is gone; the state of the thread
- * behind each way out of a context; the block that a new edge comes from. */
+ * behind each way out of a context; the block that a new edge comes from; a
+ * hook of edges drops the blocks that go on behind a branch. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -2719,7 +2720,8 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
             drop_unwatched_blocks(uc, uc->unwatched_flags);
         }
         /* The internal x86 instruction counter has a dedicated TB key. */
-        if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT)) &&
+        if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT |
+                     UC_HOOK_EDGE_GENERATED)) &&
             !(uc->hook_insert && uc->arch == UC_ARCH_X86)) {
             uc->invalidate_trace(uc, hook);
         }

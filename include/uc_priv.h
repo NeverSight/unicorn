@@ -17,7 +17,8 @@
    a snapshot holds.
    Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
    page; the numbers of the memory snapshots; contexts hold the state only; the
-   block that a new edge comes from. */
+   block that a new edge comes from; hooks that are told of blocks or of what
+   is in them. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -734,6 +735,12 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
 #define UC_END_OBSERVERS                                                       \
     (UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |                   \
      UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))
+
+/* The hooks that are told of blocks, or of what is in them: for them a block
+ * ends at each branch. */
+#define UC_BLOCK_OBSERVERS                                                     \
+    (UC_HOOK_BIT(CODE) | UC_HOOK_BIT(BLOCK) | UC_HOOK_BIT(BLOCK_ICOUNT) |      \
+     UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE))
 
 /* The hooks that are called for an access, in the middle of a block. */
 #define UC_MEMORY_HOOKS                                                        \

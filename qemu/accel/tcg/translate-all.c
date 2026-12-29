@@ -26,7 +26,8 @@
  *  Modified by NeverD contributors, 2026-12-29: blocks that run go over to the
  *  copy of their page; a block that is dropped while it runs; whether a hook
  *  is told of all accesses, and blocks whose accesses change their way;
- *  indirect branches that are linked.
+ *  indirect branches that are linked; blocks with exits from the middle, their
+ *  parts, and pages whose code the program changes.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -108,7 +109,21 @@ typedef struct PageDesc {
        of lookups we do to a given page to use a bitmap */
     unsigned long *code_bitmap;
     unsigned int code_write_count;
+#ifdef TARGET_HAS_PRECISE_SMC
+    /* The stores of the guest that dropped blocks, each soon behind the one
+     * before, and where the buffer of the code was at the last of them. */
+    unsigned int code_changes;
+    uintptr_t code_changed_at;
+#endif
 } PageDesc;
+
+#ifdef TARGET_HAS_PRECISE_SMC
+/* So many changes of its code make a page one whose code changes. Two that
+ * are further apart, in bytes of generated code, have nothing to do with each
+ * other. */
+#define CODE_CHANGES_MANY 4
+#define CODE_CHANGES_NEAR (16 * KiB)
+#endif
 
 /**
  * struct page_entry - page descriptor entry
@@ -163,8 +178,12 @@ struct page_collection {
 #define PAGE_FOR_EACH_TB(pagedesc, tb, n)                       \
     TB_FOR_EACH_TAGGED((pagedesc)->first_tb, tb, n, page_next)
 
+/* The jumps to a block: here a tag is the number of an exit. */
 #define TB_FOR_EACH_JMP(head_tb, tb, n)                                 \
-    TB_FOR_EACH_TAGGED((head_tb)->jmp_list_head, tb, n, jmp_list_next)
+    for (uintptr_t next_jmp = (head_tb)->jmp_list_head;                 \
+         n = next_jmp & TB_EXIT_MASK,                                   \
+         tb = (TranslationBlock *)(next_jmp & ~(uintptr_t)TB_EXIT_MASK); \
+         next_jmp = *tb_jmp_list_next(tb, n))
 
 /* In system mode we want L1_MAP to be based on ram offsets,
    while in user mode we want it to be based on virtual addresses.  */
@@ -826,6 +845,9 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
     if (i < 0) {
         return -1;
     }
+    if (reset_icount) {
+        tb_note_exit(cpu, searched_pc);
+    }
     if (reset_icount && (tb_cflags(tb) & CF_USE_ICOUNT)) {
         /* Reset the cycle counter to the start of the block
            and shift if to the number of actually executed instructions */
@@ -978,6 +1000,32 @@ static inline PageDesc *page_find(struct uc_struct *uc, tb_page_addr_t index)
 {
     return page_find_alloc(uc, index, 0);
 }
+
+#ifdef TARGET_HAS_PRECISE_SMC
+/* A store of the guest has dropped a block that has code on the page P. */
+static void page_code_changed(struct uc_struct *uc, PageDesc *p)
+{
+    const uintptr_t now = (uintptr_t)uc->tcg_ctx->code_gen_ptr;
+
+    if (now - p->code_changed_at > CODE_CHANGES_NEAR) {
+        p->code_changes = 0;
+    }
+    p->code_changes++;
+    p->code_changed_at = now;
+}
+
+/* Whether the guest changes the code on the page of ADDR again and again. The
+ * blocks that it runs meanwhile end at their first branch: the longer ones
+ * have more that can change, and take longer to make again. */
+static bool page_code_changes(struct uc_struct *uc, tb_page_addr_t addr)
+{
+    const PageDesc *p = page_find(uc, addr >> TARGET_PAGE_BITS);
+
+    return p && p->code_changes >= CODE_CHANGES_MANY &&
+           (uintptr_t)uc->tcg_ctx->code_gen_ptr - p->code_changed_at <=
+               CODE_CHANGES_NEAR;
+}
+#endif
 
 static void page_lock_pair(struct uc_struct *uc, PageDesc **ret_p1, tb_page_addr_t phys1,
                            PageDesc **ret_p2, tb_page_addr_t phys2, int alloc);
@@ -1935,6 +1983,16 @@ struct trace_change {
     const struct hook *hook;
 };
 
+/* Whether HOOK is told of new blocks and of nothing else that is in the code
+ * of a block. Only those that go on behind a branch are in its way: they have
+ * others in them, which it would never hear of. */
+static inline bool new_blocks_only(const struct hook *hook)
+{
+    return (hook->type & UC_HOOK_EDGE_GENERATED) &&
+           !(hook->type & (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT |
+                           UC_HOOK_TCG_OPCODE));
+}
+
 /* Invalidation unlinks chains and removes the TB from the page and jump
  * tables. The host-PC tree itself stays intact until a flush. */
 static gboolean invalidate_trace_tb(gpointer key, gpointer value, gpointer data)
@@ -1947,12 +2005,16 @@ static gboolean invalidate_trace_tb(gpointer key, gpointer value, gpointer data)
     if (tb_cflags(tb) & (CF_INVALID | CF_NOCACHE)) {
         return false;
     }
+    if (new_blocks_only(hook) && !tb->nb_side_exits) {
+        return false;
+    }
     /* A code observer may start inside the TB. Subtract in guest width
      * so the final byte of an interval cannot overflow the comparison. */
     target_ulong first = tb->pc - tb_code_before(tb);
     if (hook->begin > hook->end ||
         (tb->pc >= hook->begin && tb->pc <= hook->end) ||
-        ((hook->type & (UC_HOOK_CODE | UC_HOOK_TCG_OPCODE)) &&
+        ((tb->nb_side_exits ||
+          (hook->type & (UC_HOOK_CODE | UC_HOOK_TCG_OPCODE))) &&
          (tb_covers_code(tb, hook->begin) ||
           (first >= hook->begin && first <= hook->end)))) {
         tb_phys_invalidate(change->tcg, tb, -1);
@@ -1968,7 +2030,8 @@ static void uc_invalidate_trace(struct uc_struct *uc, const struct hook *hook)
     if (!tcg_nb_tbs(change.tcg)) {
         return;
     }
-    if (!uc->nested_level && hook->begin > hook->end) {
+    if (!uc->nested_level && hook->begin > hook->end &&
+        !new_blocks_only(hook)) {
         uc_tb_flush(uc);
         return;
     }
@@ -1995,6 +2058,11 @@ static void uc_invalidate_exit(struct uc_struct *uc, uint64_t exit_pc)
 static TranslationBlock *requested_tb(struct uc_struct *uc,
                                       TranslationBlock *tb)
 {
+    if (tb && tb->nb_side_exits) {
+        /* The size that is asked for ends at the first branch. */
+        tb_phys_invalidate(uc->tcg_ctx, tb, -1);
+        return NULL;
+    }
 #ifdef UC_X86_BAKED_EXIT_CHECK
     if (tb && (tb_cflags(tb) & CF_UC_EXIT)) {
         /* It has the halt of some run in it, and no run is under way. */
@@ -2528,14 +2596,14 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
     uintptr_t *pprev;
     int n;
 
-    /* mark the LSB of jmp_dest[] so that no further jumps can be inserted */
-    ptr = atomic_or_fetch(&orig->jmp_dest[n_orig], 1);
+    /* mark the LSB of jmp_dest so that no further jumps can be inserted */
+    ptr = atomic_or_fetch(tb_jmp_dest(orig, n_orig), 1);
     dest = (TranslationBlock *)(ptr & ~1);
     if (dest == NULL) {
         return;
     }
 
-    ptr_locked = orig->jmp_dest[n_orig];
+    ptr_locked = *tb_jmp_dest(orig, n_orig);
     if (ptr_locked != ptr) {
         /*
          * The only possibility is that the jump was unlinked via
@@ -2552,11 +2620,11 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
     pprev = &dest->jmp_list_head;
     TB_FOR_EACH_JMP(dest, tb, n) {
         if (tb == orig && n == n_orig) {
-            *pprev = tb->jmp_list_next[n];
-            /* no need to set orig->jmp_dest[n]; setting the LSB was enough */
+            *pprev = *tb_jmp_list_next(tb, n);
+            /* no need to set orig's jmp_dest; setting the LSB was enough */
             return;
         }
-        pprev = &tb->jmp_list_next[n];
+        pprev = tb_jmp_list_next(tb, n);
     }
     g_assert_not_reached();
 }
@@ -2565,7 +2633,10 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
    another TB */
 static inline void tb_reset_jump(TranslationBlock *tb, int n)
 {
-    uintptr_t addr = (uintptr_t)((char *)tb->tc.ptr + tb->jmp_reset_offset[n]);
+    const uint32_t offset =
+        n < TB_EXIT_SIDE ? tb->jmp_reset_offset[n]
+                         : tb->side_exits[n - TB_EXIT_SIDE].jmp_reset_offset;
+    uintptr_t addr = (uintptr_t)((char *)tb->tc.ptr + offset);
     tb_set_jmp_target(tb, n, addr);
 }
 
@@ -2588,7 +2659,7 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
 
     TB_FOR_EACH_JMP(dest, tb, n) {
         tb_unlink_exit(tb, n);
-        atomic_and(&tb->jmp_dest[n], (uintptr_t)NULL | 1);
+        atomic_and(tb_jmp_dest(tb, n), (uintptr_t)NULL | 1);
         /* No need to clear the list entry; setting the dest ptr is enough */
     }
     dest->jmp_list_head = (uintptr_t)NULL;
@@ -2773,17 +2844,27 @@ static void do_tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, boo
         cpu->tb_jmp_cache[h] = NULL;
     }
 
-    /* suppress this TB from the two jump lists */
-    for (unsigned n = 0; n < 2; n++) {
+    /* suppress this TB from the jump lists of its exits */
+    for (unsigned n = 0; n < TB_EXIT_SIDE + tb->nb_side_exits; n++) {
         /* TB can be the block that runs, and a callback has dropped it, or
          * the engine for reasons of its own. Then it goes on to its end, and
          * the block behind it can be dropped as well before that, or even
          * lose its place in the buffer. Nobody would tell TB. */
-        if (uc->nested_level && (tb->jmp_dest[n] & ~(uintptr_t)1)) {
+        if (uc->nested_level && (*tb_jmp_dest(tb, n) & ~(uintptr_t)1)) {
             tb_unlink_exit(tb, n);
         }
         tb_remove_from_jmp_list(tb, n);
     }
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    /* Without exits in its middle such a block would end at its next branch:
+     * there it is left. */
+    for (unsigned n = 0; uc->nested_level && n < tb->nb_side_exits; n++) {
+        if (tb->side_exits[n].next_offset) {
+            tb_target_leave_at((uintptr_t)tb->tc.ptr +
+                               tb->side_exits[n].next_offset);
+        }
+    }
+#endif
 
     /* suppress any remaining jumps to this TB */
     tb_jmp_unlink(tb);
@@ -2895,11 +2976,12 @@ bool tb_check_code(struct uc_struct *uc, TranslationBlock *tb)
         tb_phys_invalidate(uc->tcg_ctx, tb, -1);
     }
     while (n) {
-        const TranslationBlock *from = todo[--n];
+        TranslationBlock *from = todo[--n];
 
-        for (unsigned exit = 0; exit < 2; ++exit) {
+        for (unsigned exit = 0; exit < TB_EXIT_SIDE + from->nb_side_exits;
+             ++exit) {
             TranslationBlock *to =
-                (TranslationBlock *)(from->jmp_dest[exit] & ~(uintptr_t)1);
+                (TranslationBlock *)(*tb_jmp_dest(from, exit) & ~(uintptr_t)1);
 
             if (!to || to->checked_at >= uc->tb_flush_epoch) {
                 continue;
@@ -3160,6 +3242,32 @@ static void tb_save_code(struct uc_struct *uc, TranslationBlock *tb,
     tb->code_copy = copy - uc->tb_copies + 1;
 }
 
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+/* Puts the exits in the middle of a block behind its search data, which takes
+ * SIZE bytes at DATA. Returns how many bytes both take, or -1. */
+static int tb_save_side_exits(const TCGContext *s, TranslationBlock *tb,
+                              uint8_t *data, int size)
+{
+    TBSideExit *exits =
+        (TBSideExit *)ROUND_UP((uintptr_t)data + size, sizeof(uintptr_t));
+    const unsigned n = s->nb_side_exits;
+
+    if (unlikely((void *)(exits + n) > s->code_gen_highwater)) {
+        return -1;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        exits[i].jmp_list_next = 0;
+        exits[i].jmp_dest = 0;
+        exits[i].jmp_insn_offset = s->side_exits[i].jmp_insn_offset;
+        exits[i].jmp_reset_offset = s->side_exits[i].jmp_reset_offset;
+        exits[i].next_offset = s->side_exits[i].next_offset;
+    }
+    tb->side_exits = exits;
+    tb->nb_side_exits = n;
+    return (uint8_t *)(exits + n) - data;
+}
+#endif
+
 /* Called with mmap_lock held for user mode emulation.  */
 TranslationBlock *tb_gen_code(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
@@ -3293,6 +3401,10 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tcg_ctx->told[0] = all_are_told(cpu->uc, false);
     tcg_ctx->told[1] = all_are_told(cpu->uc, true);
 #endif
+#ifdef TARGET_HAS_PRECISE_SMC
+    tcg_ctx->code_changes =
+        phys_pc != -1 && page_code_changes(cpu->uc, phys_pc);
+#endif
     gen_intermediate_code(cpu, tb, max_insns);
     tcg_ctx->uc_pending_tb = NULL;
     if (unlikely(tcg_ctx->code_gen_ptr != gen_code_buf)) {
@@ -3359,6 +3471,16 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     if (unlikely(search_size < 0)) {
         goto buffer_overflow;
     }
+    tb->nb_side_exits = 0;
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    if (tcg_ctx->nb_side_exits) {
+        search_size = tb_save_side_exits(
+            tcg_ctx, tb, (uint8_t *)gen_code_buf + gen_code_size, search_size);
+        if (unlikely(search_size < 0)) {
+            goto buffer_overflow;
+        }
+    }
+#endif
     tb->tc.size = gen_code_size;
 #ifdef TCG_TARGET_HAS_RECENT_PAGES
     place_change_ends(tcg_ctx, tb->pc);
@@ -3381,6 +3503,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     }
     if (tb->jmp_reset_offset[1] != TB_JMP_RESET_OFFSET_INVALID) {
         tb_reset_jump(tb, 1);
+    }
+    for (unsigned n = 0; n < tb->nb_side_exits; n++) {
+        if (tb->side_exits[n].jmp_reset_offset) {
+            tb_reset_jump(tb, TB_EXIT_SIDE + n);
+        }
     }
 
     /* check next page if needed. A block without bytes has none, and the
@@ -3427,6 +3554,90 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     return tb;
 }
 
+void tb_part_left(uintptr_t left, uc_tb *told)
+{
+    const TranslationBlock *tb = (const void *)(left & ~TB_EXIT_MASK);
+    const unsigned exit = (left & TB_EXIT_MASK) - TB_EXIT_SIDE;
+    uint8_t *p = (uint8_t *)tb->tc.ptr + tb->tc.size;
+    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
+    target_ulong begin = tb->pc;
+    uintptr_t end = 0;
+    unsigned first = 0, n = 0, i;
+    bool jumps = false, found = false;
+
+    for (i = 0; tb->nb_side_exits && i < tb->icount; i++) {
+        for (int j = 0; j < TARGET_INSN_START_WORDS; j++) {
+            data[j] += decode_sleb128(&p);
+        }
+        end += decode_sleb128(&p);
+        if (found) {
+            told->size = data[0] - begin;
+            break;
+        }
+        if (jumps) {
+            begin = data[0];
+            first = i;
+            jumps = false;
+        }
+        while (n < tb->nb_side_exits && tb->side_exits[n].next_offset <= end) {
+            /* 0: that one has been left out, or it is a loop's way back. */
+            if (tb->side_exits[n].next_offset) {
+                jumps = true;
+                found |= n == exit;
+            }
+            n++;
+        }
+    }
+    if (!found) {
+        i = tb->icount;
+        told->size = tb->size - (begin - tb->pc);
+    }
+    told->pc = begin;
+    told->icount = i - first;
+}
+
+#ifdef TARGET_HAS_PRECISE_SMC
+/* Whether the code that is running, which called from RETADDR, has bytes from
+ * FROM to TO, counted from the start of its block. A block that goes on behind
+ * conditional jumps is several for this: a change in what the others have is
+ * none for the instruction behind the store, and the block, which is dropped,
+ * is left at its next branch. */
+static bool tb_part_runs(const TranslationBlock *tb, uintptr_t retaddr,
+                         target_long from, target_long to)
+{
+    const uintptr_t at = retaddr - GETPC_ADJ - (uintptr_t)tb->tc.ptr;
+    uint8_t *p = (uint8_t *)tb->tc.ptr + tb->tc.size;
+    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
+    target_long begin = 0;
+    uintptr_t end = 0;
+    unsigned n = 0;
+    bool runs = false, jumps = false;
+
+    for (int i = 0; i < tb->icount && n <= tb->nb_side_exits; i++) {
+        for (int j = 0; j < TARGET_INSN_START_WORDS; j++) {
+            data[j] += decode_sleb128(&p);
+        }
+        end += decode_sleb128(&p);
+        if (jumps) {
+            const target_long next = data[0] - tb->pc;
+
+            if (runs) {
+                return from < next && to > begin;
+            }
+            begin = next;
+            jumps = false;
+        }
+        runs |= end > at;
+        while (n < tb->nb_side_exits && tb->side_exits[n].next_offset <= end) {
+            /* 0: that one has been left out, or it is a loop's way back. */
+            jumps |= tb->side_exits[n].next_offset != 0;
+            n++;
+        }
+    }
+    return to > begin;
+}
+#endif
+
 /*
  * @p must be non-NULL.
  * user-mode: call with mmap_lock held.
@@ -3450,6 +3661,7 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
     target_ulong current_pc = 0;
     target_ulong current_cs_base = 0;
     uint32_t current_flags = 0;
+    bool code_changed = false;
 #endif /* TARGET_HAS_PRECISE_SMC */
 
     assert_page_locked(p);
@@ -3464,6 +3676,8 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
     /* XXX: see if in some cases it could be faster to invalidate all
        the code */
     PAGE_FOR_EACH_TB(p, tb, n) {
+        tb_page_addr_t tb_first;
+
         assert_page_locked(p);
 #ifdef TARGET_I386
         /* Invalidation at exit_pc - 1 is conservative. A block that ends
@@ -3487,11 +3701,14 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
         if (n == 0) {
             /* NOTE: tb_end may be after the end of the page, but
                it is not a problem */
-            tb_start = tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK);
-            tb_end = tb_start + tb_code_span(tb);
-            tb_start -= tb_code_before(tb);
+            tb_first = tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK);
+            tb_end = tb_first + tb_code_span(tb);
+            tb_start = tb_first - tb_code_before(tb);
         } else {
             tb_start = tb->page_addr[1];
+            /* where the block would begin if its pages were side by side */
+            tb_first = tb_start - TARGET_PAGE_SIZE +
+                       (tb->pc & ~TARGET_PAGE_MASK);
             tb_end = tb_start + ((tb->pc + tb_code_span(tb)) & ~TARGET_PAGE_MASK);
         }
         // Unicorn: We may indeed generate a TB without any instruction which breaks qemu assumption.
@@ -3503,7 +3720,10 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
                 current_tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
             }
             if (current_tb == tb &&
-                (tb_cflags(current_tb) & CF_COUNT_MASK) != 1) {
+                (tb_cflags(current_tb) & CF_COUNT_MASK) != 1 &&
+                (!tb->nb_side_exits ||
+                 tb_part_runs(tb, retaddr, start - tb_first,
+                              end - tb_first))) {
                 /*
                  * If we are modifying the current TB, we must stop
                  * its execution. We could be more precise by checking
@@ -3522,6 +3742,9 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
                 continue;
             }
             tb_phys_invalidate__locked(uc->tcg_ctx, tb);
+#ifdef TARGET_HAS_PRECISE_SMC
+            code_changed = retaddr != 0;
+#endif
         }
     }
 
@@ -3532,6 +3755,9 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
     }
 
 #ifdef TARGET_HAS_PRECISE_SMC
+    if (code_changed) {
+        page_code_changed(uc, p);
+    }
     if (current_tb_modified) {
         page_collection_unlock(pages);
         /* Force execution of one insn next time.  */

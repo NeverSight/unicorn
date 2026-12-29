@@ -26,7 +26,7 @@
  * Modified by NeverD contributors, 2026-12-28: no 64-bit SHRD; accesses
  * remember their pages.
  * Modified by NeverD contributors, 2026-12-29: registers stay over an access;
- * x86_br_same. */
+ * x86_br_same; exits from the middle of a block. */
 
 #ifndef I386_TCG_TARGET_H
 #define I386_TCG_TARGET_H
@@ -232,6 +232,16 @@ static inline void tb_target_set_jmp_target(uintptr_t tc_ptr,
     /* no need to flush icache explicitly */
 }
 
+/* A block goes on at AT, right behind a conditional jump with an offset of 32
+ * bits: from now on it is left there where that does not jump, too. */
+static inline void tb_target_leave_at(uintptr_t at)
+{
+    const int32_t offset = *(int32_t *)(at - 4) - 5;
+
+    *(uint8_t *)at = 0xe9; /* jmp */
+    *(int32_t *)(at + 1) = offset;
+}
+
 /* This defines the natural memory order supported by this
  * architecture before guarantees made by various barrier
  * instructions.
@@ -253,6 +263,8 @@ static inline void tb_target_set_jmp_target(uintptr_t tc_ptr,
 #define TCG_TARGET_HAS_RECENT_PAGES
 /* The slow path of an access stores and loads the registers of the guest. */
 #define TCG_TARGET_KEEPS_REGISTERS
+/* A block can have exits in its middle. */
+#define TCG_TARGET_HAS_side_exit 1
 #ifdef TARGET_I386
 /* A comparison with a word of the block, and one jump to where it is linked. */
 #define TCG_TARGET_HAS_x86_br_same 1

@@ -13,7 +13,8 @@
 # Modified by NeverD contributors, 2026-12-28: arm_tb_flags; tlb_place_for,
 # tlb_place_missed and tlb_places_free.
 # Modified by NeverD contributors, 2026-12-29: tb_forget_dropped;
-# translator_open_page; tlb_page_alone and tlb_place_counted.
+# translator_open_page; tlb_page_alone and tlb_place_counted;
+# tcg_gen_side_exit and tb_part_left.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -1317,6 +1318,7 @@ tb_gen_code \
 tlb_place_for \
 tlb_place_missed \
 tlb_place_counted \
+tcg_gen_side_exit \
 tlb_page_alone \
 tlb_places_free \
 tb_unlink_pages \
@@ -1331,6 +1333,7 @@ tb_invalidate_phys_range \
 tb_invalidate_phys_page_fast \
 tb_page_write_misses_code \
 tb_check_code \
+tb_part_left \
 ram_page_or_null \
 tb_check_watchpoint \
 tb_flush_jmp_cache \

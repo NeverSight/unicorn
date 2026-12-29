@@ -518,6 +518,7 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     const int decr = (int)offsetof(ArchCPU, neg.icount_decr.u32) -
                      (int)offsetof(ArchCPU, env);
     TCGReg regs[CPU_NB_REGS], vectors[CPU_NB_REGS];
+    X86CodePart part = {tb->pc, tb->icount, tb->size};
     X86ScalarLoop loop;
     unsigned assigned = 0, nvec = 0;
 
@@ -530,7 +531,11 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
         tcg_out_register_link(s, tb)) {
         return;
     }
-    if (!x86_plan_loop(s->uc->cpu, tb, &loop)) {
+    if (s->x86_first_size) {
+        part.insns = s->x86_first_insns;
+        part.size = s->x86_first_size;
+    }
+    if (!x86_plan_loop(s->uc->cpu, tb, &part, &loop)) {
         return;
     }
     if (loop.run.steps) {
@@ -573,10 +578,8 @@ static void tcg_out_tb_prefix(TCGContext *s, TranslationBlock *tb)
     }
     /* The accounting IMUL uses a signed byte, including CALL and RET. */
     QEMU_BUILD_BUG_ON(X86_LOOP_MAX_INSNS + 2 > INT8_MAX);
-#ifdef TCG_TARGET_HAS_RECENT_PAGES
-    s->x86_loop_bytes = tb->size;
-#endif
-    tb->x86_loop_size = loop.extent;
+    s->x86_loop_bytes = part.size;
+    tb->x86_loop_size = MAX(loop.extent, tb->size);
     tb->x86_loop_before = loop.before;
     tb->x86_loop_icount = counted ? loop.icount : 0;
     const X86ScalarInsn *latch = &loop.ops[loop.body];

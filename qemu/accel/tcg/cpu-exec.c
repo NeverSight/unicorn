@@ -34,7 +34,8 @@
  *  its segment.
  *  Modified by NeverD contributors, 2026-12-29: the block that a new edge
  *  comes from; blocks that were dropped while they ran; indirect branches ask
- *  for links only so often.
+ *  for links only so often; exits from the middle of a block, and which part
+ *  of it was left.
  */
 
 #include "qemu/osdep.h"
@@ -214,7 +215,9 @@ TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
 void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
 {
     if (TCG_TARGET_HAS_direct_jump) {
-        uintptr_t offset = tb->jmp_target_arg[n];
+        uintptr_t offset =
+            n < TB_EXIT_SIDE ? tb->jmp_target_arg[n]
+                             : tb->side_exits[n - TB_EXIT_SIDE].jmp_insn_offset;
         uintptr_t tc_ptr = (uintptr_t)tb->tc.ptr;
         tb_target_set_jmp_target(tc_ptr, tc_ptr + offset, addr);
     } else {
@@ -266,14 +269,15 @@ static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
     }
 #endif
 
-    assert(n < ARRAY_SIZE(tb->jmp_list_next));
+    assert(n < TB_EXIT_SIDE + tb->nb_side_exits);
 
     /* make sure the destination TB is valid */
     if (tb_next->cflags & CF_INVALID) {
         goto out_unlock_next;
     }
     /* Atomically claim the jump destination slot only if it was NULL */
-    old = atomic_cmpxchg(&tb->jmp_dest[n], (uintptr_t)NULL, (uintptr_t)tb_next);
+    old = atomic_cmpxchg(tb_jmp_dest(tb, n), (uintptr_t)NULL,
+                         (uintptr_t)tb_next);
     if (old) {
         goto out_unlock_next;
     }
@@ -286,7 +290,7 @@ static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
         tb->x86_dispatch_ready = tb_next->icount == 1 &&
             tb_next->x86_register_jump == tb->x86_dispatch_reg &&
             !(tb_cflags(tb_next) & ~CF_CLUSTER_MASK);
-    } else if (!n || tb->x86_dispatch_reg) {
+    } else if (!n || (n == 1 && tb->x86_dispatch_reg)) {
         tb->x86_linked_pc = tb_next->pc;
     }
     /* Every flush of the TLB takes such a link away. */
@@ -304,7 +308,7 @@ static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
     tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
 
     /* add in TB jmp list */
-    tb->jmp_list_next[n] = tb_next->jmp_list_head;
+    *tb_jmp_list_next(tb, n) = tb_next->jmp_list_head;
     tb_next->jmp_list_head = (uintptr_t)tb | n;
 
     return;
@@ -329,9 +333,7 @@ static QEMU_NOINLINE TranslationBlock *tb_make(CPUState *cpu, target_ulong pc,
 
     /* The new block may get the memory of that one. */
     if (left) {
-        const TranslationBlock *prev = (const void *)(left & ~TB_EXIT_MASK);
-
-        UC_TB_COPY(&prev_tb, prev);
+        tb_part_left(left, &prev_tb);
     }
     mmap_lock();
     tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask, false);

@@ -1302,6 +1302,7 @@
 #define tlb_place_for tlb_place_for_tricore
 #define tlb_place_missed tlb_place_missed_tricore
 #define tlb_place_counted tlb_place_counted_tricore
+#define tcg_gen_side_exit tcg_gen_side_exit_tricore
 #define tlb_page_alone tlb_page_alone_tricore
 #define tlb_places_free tlb_places_free_tricore
 #define tb_unlink_pages tb_unlink_pages_tricore
@@ -1316,6 +1317,7 @@
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_tricore
 #define tb_page_write_misses_code tb_page_write_misses_code_tricore
 #define tb_check_code tb_check_code_tricore
+#define tb_part_left tb_part_left_tricore
 #define ram_page_or_null ram_page_or_null_tricore
 #define tb_check_watchpoint tb_check_watchpoint_tricore
 #define tb_flush_jmp_cache tb_flush_jmp_cache_tricore

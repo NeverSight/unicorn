@@ -14,7 +14,8 @@
  * page up.
  * Modified by NeverD contributors, 2026-12-29: an exit without a link says
  * which block it leaves; the blocks that were dropped while they ran; the page
- * of code that is open; what a slow path stores and loads; x86_br_same.
+ * of code that is open; what a slow path stores and loads; x86_br_same; exits
+ * from the middle of a block.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -209,6 +210,10 @@ typedef uint64_t TCGRegSet;
 #ifndef TCG_TARGET_HAS_x86_br_same
 #define TCG_TARGET_HAS_x86_br_same 0
 #endif
+#ifndef TCG_TARGET_HAS_side_exit
+#define TCG_TARGET_HAS_side_exit 0
+#endif
+
 #ifndef TCG_TARGET_HAS_v64
 #define TCG_TARGET_HAS_v64              0
 #endif
@@ -695,6 +700,26 @@ struct TCGContext {
     int nb_const_globals;
 #endif
 
+    /* The block that is being translated up to its first conditional jump, if
+     * it goes on behind that: how many instructions, and bytes. */
+    unsigned x86_first_insns, x86_first_size;
+    /* The bytes of guest code at its start that are a loop of the host's */
+    unsigned x86_loop_bytes;
+    /* Where the CPU state has the PC, for exits from the middle of a block. */
+    intptr_t side_exit_pc;
+    /* The guest changes the code on the page of the block that is being
+     * translated again and again. */
+    bool code_changes;
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    /* The exits in the middle of the block that is being translated. */
+    unsigned nb_side_exits;
+    struct {
+        uint32_t jmp_insn_offset;
+        uint32_t jmp_reset_offset;
+        uint32_t next_offset;
+    } side_exits[TB_SIDE_EXITS];
+#endif
+
     /* goto_tb support */
     tcg_insn_unit *code_buf;
     uint16_t *tb_jmp_reset_offset; /* tb->jmp_reset_offset */
@@ -757,10 +782,6 @@ struct TCGContext {
     tcg_insn_unit *find_page[2][2];
     tcg_insn_unit *place_counted;
     tcg_insn_unit *find_page_room;
-#ifdef TARGET_I386
-    /* The bytes of guest code at the start of the block that are a loop of the host's */
-    unsigned x86_loop_bytes;
-#endif
     struct TLBPlaceUse *place_use;
     /* A hook is told of all loads, [1]: of all stores. None of them goes on at
      * once. */
@@ -1088,6 +1109,11 @@ static inline void tcg_set_insn_start_param(TCGOp *op, int arg, target_ulong v)
     tcg_set_insn_param(op, arg * 2 + 1, v >> 32);
 #endif
 }
+
+/* How a side_exit compares its operands, and how many of their lower bits. */
+#define SIDE_EXIT(cond, size) ((cond) | (size) << 8)
+#define SIDE_EXIT_COND(X)     ((TCGCond)((X) & 0xff))
+#define SIDE_EXIT_SIZE(X)     ((MemOp)((X) >> 8))
 
 /* The last op that was emitted.  */
 static inline TCGOp *tcg_last_op(TCGContext *tcg_ctx)
@@ -1557,22 +1583,26 @@ static inline unsigned get_mmuidx(TCGMemOpIdx oi)
  *
  * Return: The return value is the value passed to the corresponding
  * tcg_gen_exit_tb() at translation time of the last TB attempted to execute.
- * The value is either zero or a 4-byte aligned pointer to that TB combined
- * with additional information in its two least significant bits. The
+ * The value is either zero or a 16-byte aligned pointer to that TB combined
+ * with additional information in its four least significant bits. The
  * additional information is encoded as follows:
- *  0, 1: the link between this TB and the next is via the specified
- *        TB index (0 or 1). That is, we left the TB via (the equivalent
- *        of) "goto_tb <index>". The main loop uses this to determine
- *        how to link the TB just executed to the next.
- *  2:    the TB has run to an end behind which nothing is to be linked, that
+ *  0 ... TB_EXIT_IDXMAX:
+ *        the link between this TB and the next is via the specified
+ *        TB index: 0 or 1 at its end, the others in its middle. That is,
+ *        we left the TB via (the equivalent of) "goto_tb <index>". The
+ *        main loop uses this to determine how to link the TB just executed
+ *        to the next.
+ *  TB_EXIT_UNLINKED:
+ *        the TB has run to an end behind which nothing is to be linked, that
  *        is, tcg_gen_exit_tb() has been given no TB. The main loop wants to
  *        know only which one ran last.
- *  3:    we stopped because the CPU's exit_request flag was set
+ *  TB_EXIT_REQUESTED:
+ *        we stopped because the CPU's exit_request flag was set
  *        (usually meaning that there is an interrupt that needs to be
  *        handled). The pointer returned is the TB we were about to execute
  *        when we noticed the pending exit request.
  *
- * If the bottom two bits are not TB_EXIT_REQUESTED then the CPU
+ * If the bottom four bits are not TB_EXIT_REQUESTED then the CPU
  * state is correctly synchronised and ready for execution of the next
  * TB (and in particular the guest PC is the address to execute next).
  * Otherwise, we gave up on execution of this TB before it started, and
@@ -1585,13 +1615,6 @@ static inline unsigned get_mmuidx(TCGMemOpIdx oi)
  * to this default (which just calls the prologue.code emitted by
  * tcg_target_qemu_prologue()).
  */
-#define TB_EXIT_MASK      3
-#define TB_EXIT_IDX0      0
-#define TB_EXIT_IDX1      1
-#define TB_EXIT_IDXMAX    1
-#define TB_EXIT_UNLINKED  2
-#define TB_EXIT_REQUESTED 3
-
 #ifdef HAVE_TCG_QEMU_TB_EXEC
 uintptr_t tcg_qemu_tb_exec(CPUArchState *env, uint8_t *tb_ptr);
 #else
@@ -1829,6 +1852,16 @@ static inline bool tcg_keeps_registers(const TCGContext *s)
     return s->nb_indirects == 0;
 #else
     return false;
+#endif
+}
+
+/* How many more exits the middle of this block can have. */
+static inline unsigned tcg_side_exits_left(const TCGContext *s)
+{
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    return tcg_keeps_registers(s) ? TB_SIDE_EXITS - s->nb_side_exits : 0;
+#else
+    return 0;
 #endif
 }
 void uc_insn_start(TCGContext *tcg_ctx);

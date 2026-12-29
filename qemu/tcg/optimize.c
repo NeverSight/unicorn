@@ -8,7 +8,7 @@
  * access may have written to a global is not assumed to be known.
  * Modified by NeverD contributors, 2026-12-29: a list of the globals about
  * which something is known; what is known of registers of the guest ends at an
- * access.
+ * access; a branch out of a block forgets nothing.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -748,6 +748,13 @@ void tcg_optimize(TCGContext *s)
         CASE_OP_32_64(brcond):
             if (swap_commutative(-1, &op->args[0], &op->args[1])) {
                 op->args[2] = tcg_swap_cond(op->args[2]);
+            }
+            break;
+        case INDEX_op_side_exit:
+            if (swap_commutative(-1, &op->args[0], &op->args[1])) {
+                op->args[2] =
+                    SIDE_EXIT(tcg_swap_cond(SIDE_EXIT_COND(op->args[2])),
+                              SIDE_EXIT_SIZE(op->args[2]));
             }
             break;
         CASE_OP_32_64(setcond):

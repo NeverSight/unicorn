@@ -126,8 +126,18 @@ typedef struct X86RegisterLink {
 bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
                             X86RegisterLink *link);
 
+/* Some instructions of a block, or behind it */
+typedef struct X86CodePart {
+    target_ulong pc;
+    unsigned insns, size;
+} X86CodePart;
+
+/* The loop that begins with PART, which is all of the block or goes up to its
+ * first conditional jump. */
 bool x86_plan_loop(CPUState *cpu, const TranslationBlock *tb,
-                   X86ScalarLoop *loop);
+                   const X86CodePart *part, X86ScalarLoop *loop);
+bool x86_plan_head(CPUState *cpu, const TranslationBlock *tb,
+                   const X86CodePart *head);
 /* Loops that have the same one forget each other's. */
 static inline unsigned x86_loop_record(const TranslationBlock *tb)
 {

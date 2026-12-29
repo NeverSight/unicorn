@@ -15,7 +15,7 @@
  * cluster; tb_next_page; tlb_place_for, tlb_place_missed, tlb_places_free.
  * Modified by NeverD contributors, 2026-12-29: blocks that run go over to the
  * copy of their page; tb_forget_dropped; tlb_page_alone and tlb_place_counted;
- * indirect branches that are linked.
+ * indirect branches that are linked; the exits of a block, and its parts.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -394,6 +394,18 @@ struct tb_tc {
     size_t size;
 };
 
+/* A jump out of the middle of a block: a conditional branch behind which the
+ * block goes on. The fields are those of the two exits at its end. */
+typedef struct TBSideExit {
+    uintptr_t jmp_list_next;
+    uintptr_t jmp_dest;
+    uint32_t jmp_insn_offset;
+    uint32_t jmp_reset_offset;
+    /* Where the block goes on, right behind the conditional jump that leads
+     * out of it; 0 for the jump of a loop to its next turn. */
+    uint32_t next_offset;
+} TBSideExit;
+
 struct TranslationBlock {
     target_ulong pc;   /* simulated PC corresponding to this block (EIP + CS base) */
     target_ulong cs_base; /* CS base for this block */
@@ -479,6 +491,9 @@ struct TranslationBlock {
     uintptr_t jmp_list_head;
     uintptr_t jmp_list_next[2];
     uintptr_t jmp_dest[2];
+    /* The exits in the middle of the block, whose numbers begin with
+     * TB_EXIT_SIDE: behind its code. Few blocks have any. */
+    TBSideExit *side_exits;
     uint32_t hash;  // unicorn needs this hash to remove this TB from QHT cache
     /* For uc_ctl_flush_tb, which keeps a block whose code is unchanged: the
      * guest bytes the block was made from, as one more than their place in
@@ -489,6 +504,7 @@ struct TranslationBlock {
     uint32_t code_copy;
     uint32_t made_at;
     uint32_t checked_at;
+    uint8_t nb_side_exits;
 #ifdef TARGET_I386
     /* Register indices plus one. Exit zero owns the direct dependency
      * on a dispatcher. Exit one caches that dispatcher's dynamic target. */
@@ -504,6 +520,21 @@ struct TranslationBlock {
     TranslationBlock *x86_page_next;
 #endif
 };
+
+/* The fields of the exit N of a block, wherever they are. */
+static inline uintptr_t *tb_jmp_list_next(TranslationBlock *tb, unsigned n)
+{
+    return likely(n < TB_EXIT_SIDE)
+               ? &tb->jmp_list_next[n]
+               : &tb->side_exits[n - TB_EXIT_SIDE].jmp_list_next;
+}
+
+static inline uintptr_t *tb_jmp_dest(TranslationBlock *tb, unsigned n)
+{
+    return likely(n < TB_EXIT_SIDE)
+               ? &tb->jmp_dest[n]
+               : &tb->side_exits[n - TB_EXIT_SIDE].jmp_dest;
+}
 
 /* TB has not run: the CPU is where it begins. A linked jump to it does not
  * write the PC, nor what else the block is known by. */
@@ -572,6 +603,10 @@ void tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, tb_page_addr_
  * of the blocks it is linked to is compared with memory, once per flush.
  * A block whose code has changed is dropped. */
 bool tb_check_code(struct uc_struct *uc, TranslationBlock *tb);
+/* What hooks are told of the block that LEFT names, with the number of the
+ * exit that was taken. Of one that goes on behind conditional jumps, which
+ * is from before there were hooks, it is the part that was left. */
+void tb_part_left(uintptr_t left, uc_tb *told);
 /* The page that a block at PC with FLAGS goes on in. */
 static inline target_ulong tb_next_page(struct uc_struct *uc, target_ulong pc,
                                         uint32_t flags)

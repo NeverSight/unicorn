@@ -14,7 +14,7 @@
  * have found lately before they ask the table.
  * Modified by NeverD contributors, 2026-12-29: slow paths store and load the
  * registers of the guest; a branch that compares its target with a word of the
- * block, and is linked itself.
+ * block, and is linked itself; exits from the middle of a block.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -497,6 +497,7 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define OPC_SHLX        (0xf7 | P_EXT38 | P_DATA16)
 #define OPC_SHRX        (0xf7 | P_EXT38 | P_SIMDF2)
 #define OPC_SHRD_Ib     (0xac | P_EXT)
+#define OPC_TESTB	(0x84)
 #define OPC_TESTL	(0x85)
 #define OPC_TZCNT       (0xbc | P_EXT | P_SIMDF3)
 #define OPC_UD2         (0x0b | P_EXT)
@@ -1884,6 +1885,110 @@ static void tcg_out_slow_path_loads(TCGContext *s, const TCGSlowPath *path)
             ofs += 8;
         }
     }
+}
+
+/* Compares the lower bits of A and B, 8 << SIZE of them. */
+static void tcg_out_cmp_part(TCGContext *s, TCGArg a, TCGArg b, int const_b,
+                             MemOp size)
+{
+    const int regs = P_REXB_R | P_REXB_RM;
+
+    switch (size) {
+    case MO_8:
+        if (!const_b) {
+            tcg_out_modrm(s, OPC_CMP_GvEv - 1 + regs, a, b);
+        } else if ((uint8_t)b == 0) {
+            tcg_out_modrm(s, OPC_TESTB + regs, a, a);
+        } else {
+            tcg_out_modrm(s, OPC_ARITH_EbIb + P_REXB_RM, ARITH_CMP, a);
+            tcg_out8(s, b);
+        }
+        break;
+    case MO_16:
+        if (!const_b) {
+            tcg_out_modrm(s, OPC_CMP_GvEv + P_DATA16, a, b);
+        } else if ((uint16_t)b == 0) {
+            tcg_out_modrm(s, OPC_TESTL + P_DATA16, a, a);
+        } else if ((int16_t)b == (int8_t)b) {
+            tcg_out_modrm(s, OPC_ARITH_EvIb + P_DATA16, ARITH_CMP, a);
+            tcg_out8(s, b);
+        } else {
+            tcg_out_modrm(s, OPC_ARITH_EvIz + P_DATA16, ARITH_CMP, a);
+            tcg_out16(s, b);
+        }
+        break;
+    default:
+        tcg_out_cmp(s, a, const_b && size == MO_32 ? (int32_t)b : b, const_b,
+                    size == MO_64 ? P_REXW : 0);
+        break;
+    }
+}
+
+/* A jump out of the middle of the block. Where there is nothing to store on
+ * its way, it leads to the next block itself. */
+static void tcg_out_side_exit(TCGContext *s, const TCGArg *args,
+                              const int *const_args)
+{
+    const TCGSlowPath *path = s->slow_path;
+    TCGLabelQemuLdst *label = new_ldst_label(s);
+
+    label->side_exit = args[4];
+    label->pc = args[3];
+    label->next_pc = args[5];
+    tcg_out_cmp_part(s, args[0], args[1], const_args[1],
+                     SIDE_EXIT_SIZE(args[2]));
+    if (!path->nb_stores && !path->consts) {
+        tcg_out_align_jump(s, 2);
+    }
+    tcg_out_opc(s, OPC_JCC_long + tcg_cond_to_jcc[SIDE_EXIT_COND(args[2])], 0,
+                0, 0);
+    label->label_ptr[0] = s->code_ptr;
+    s->code_ptr += 4;
+    s->side_exits[(args[4] & TB_EXIT_MASK) - TB_EXIT_SIDE].next_offset =
+        tcg_current_code_size(s);
+}
+
+static void tcg_out_side_exit_pc(TCGContext *s, uint64_t pc)
+{
+    const TCGType type =
+        TARGET_LONG_BITS == 64 ? TCG_TYPE_I64 : TCG_TYPE_I32;
+
+    if (!tcg_out_sti(s, type, pc, TCG_AREG0, s->side_exit_pc)) {
+        tcg_out_movi(s, type, TCG_REG_L0, pc);
+        tcg_out_st(s, type, TCG_REG_L0, TCG_AREG0, s->side_exit_pc);
+    }
+}
+
+/* The flags of the host are still those of the comparison when it comes to the
+ * jump back to the main loop: nothing that stores changes them. */
+static void tcg_out_side_exit_path(TCGContext *s, TCGLabelQemuLdst *l)
+{
+    const unsigned n = (l->side_exit & TB_EXIT_MASK) - TB_EXIT_SIDE;
+    const int jcc = l->label_ptr[0][-1] & 15;
+    tcg_insn_unit *next;
+
+    if (l->path->nb_stores || l->path->consts) {
+        tcg_patch32(l->label_ptr[0], s->code_ptr - l->label_ptr[0] - 4);
+        tcg_out_slow_path_stores(s, l->path);
+        tcg_out_align_jump(s, 1);
+        tcg_out8(s, OPC_JMP_long);
+        s->side_exits[n].jmp_insn_offset = tcg_current_code_size(s);
+        s->code_ptr += 4;
+    } else {
+        s->side_exits[n].jmp_insn_offset =
+            tcg_ptr_byte_diff(l->label_ptr[0], s->code_buf);
+    }
+    /* As long as it is not linked. */
+    s->side_exits[n].jmp_reset_offset = tcg_current_code_size(s);
+    tcg_out8(s, OPC_JCC_short + (jcc ^ 1));
+    next = s->code_ptr++;
+    tcg_out_side_exit_pc(s, l->pc);
+    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_EAX, l->side_exit);
+    tcg_out_jmp(s, s->tb_ret_addr);
+    /* The block has been dropped (tb_target_leave_at): it does not go on. */
+    tcg_patch8(next, s->code_ptr - next - 1);
+    tcg_out_side_exit_pc(s, l->next_pc);
+    tcg_out_jmp(s, s->code_gen_epilogue);
 }
 
 /* The PC, if the question has one, is in place. */
@@ -3288,6 +3393,11 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         tcg_out_jxx(s, JCC_JE, arg_label(a2), 0);
         break;
 #endif
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    case INDEX_op_side_exit:
+        tcg_out_side_exit(s, args, const_args);
+        break;
+#endif
     case INDEX_op_goto_ptr:
         /* jmp to the given host address (could be epilogue) */
         tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, a0);
@@ -4109,6 +4219,9 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
 
     case INDEX_op_brcond_i32:
     case INDEX_op_brcond_i64:
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    case INDEX_op_side_exit:
+#endif
         return &r_re;
 
     case INDEX_op_bswap16_i32:

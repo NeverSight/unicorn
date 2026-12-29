@@ -1302,6 +1302,7 @@
 #define tlb_place_for tlb_place_for_mips64
 #define tlb_place_missed tlb_place_missed_mips64
 #define tlb_place_counted tlb_place_counted_mips64
+#define tcg_gen_side_exit tcg_gen_side_exit_mips64
 #define tlb_page_alone tlb_page_alone_mips64
 #define tlb_places_free tlb_places_free_mips64
 #define tb_unlink_pages tb_unlink_pages_mips64
@@ -1316,6 +1317,7 @@
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_mips64
 #define tb_page_write_misses_code tb_page_write_misses_code_mips64
 #define tb_check_code tb_check_code_mips64
+#define tb_part_left tb_part_left_mips64
 #define ram_page_or_null ram_page_or_null_mips64
 #define tb_check_watchpoint tb_check_watchpoint_mips64
 #define tb_flush_jmp_cache tb_flush_jmp_cache_mips64

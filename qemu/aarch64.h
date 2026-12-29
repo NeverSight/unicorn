@@ -1302,6 +1302,7 @@
 #define tlb_place_for tlb_place_for_aarch64
 #define tlb_place_missed tlb_place_missed_aarch64
 #define tlb_place_counted tlb_place_counted_aarch64
+#define tcg_gen_side_exit tcg_gen_side_exit_aarch64
 #define tlb_page_alone tlb_page_alone_aarch64
 #define tlb_places_free tlb_places_free_aarch64
 #define tb_unlink_pages tb_unlink_pages_aarch64
@@ -1316,6 +1317,7 @@
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_aarch64
 #define tb_page_write_misses_code tb_page_write_misses_code_aarch64
 #define tb_check_code tb_check_code_aarch64
+#define tb_part_left tb_part_left_aarch64
 #define ram_page_or_null ram_page_or_null_aarch64
 #define tb_check_watchpoint tb_check_watchpoint_aarch64
 #define tb_flush_jmp_cache tb_flush_jmp_cache_aarch64

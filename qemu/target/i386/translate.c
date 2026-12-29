@@ -49,7 +49,8 @@
  * operands; MXCSR behind a VCVTPS2PH whose store faults; the intercepts of
  * INVD and WBINVD, and the selective one of LMSW.
  * Modified by NeverD contributors, 2026-12-29: returns are linked to where
- * they went first, and indirect branches to other pages.
+ * they went first, and indirect branches to other pages; blocks go on behind a
+ * branch that leads forward.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -80,6 +81,7 @@
 
 #include "unicorn/platform.h"
 #include "uc_priv.h"
+#include "scalar-loop.h"
 
 /* NeverD modification, 2026-10-04: retain the register-form EVEX U bit.
  * APX reuses it as X4 only for memory operands; AVX10.2 is not modeled. */
@@ -258,6 +260,7 @@ typedef struct DisasContext {
     int iopl;
     int tf;     /* TF cpu flag */
     int jmp_opt; /* use direct block chaining for direct jumps */
+    bool goes_on; /* behind conditional jumps, which leave its middle */
     int repz_opt; /* optimize jumps within repz instructions */
     int mem_index; /* select memory access functions */
     uint64_t flags; /* all execution flags */
@@ -310,6 +313,7 @@ static void gen_jmp(DisasContext *s, target_ulong eip);
 static void gen_jmp_tb(DisasContext *s, target_ulong eip, int tb_num);
 static void gen_check_branch_limit_im(DisasContext *s, target_ulong eip,
                                       int slot);
+static bool branch_leaves_segment(DisasContext *s, target_ulong eip);
 static void gen_op(DisasContext *s, int op, MemOp ot, int d);
 
 /* i386 arith/logic operations */
@@ -3463,12 +3467,107 @@ static inline void gen_goto_tb(DisasContext *s, int tb_num, target_ulong eip)
     }
 }
 
+/* A jump to VAL if the condition B holds, out of a block that goes on behind
+ * it. The registers of the guest stay in those of the host, and the CPU state
+ * gets them only on the way out: so do the flags, which the block will set
+ * again. Returns false where the block has to end. */
+static bool gen_side_exit(DisasContext *s, int b, target_ulong val,
+                          target_ulong next_eip)
+{
+    TCGContext *tcg_ctx = s->uc->tcg_ctx;
+    const target_ulong pc = wrap_address(s, s->cs_base + val);
+    const int jcc_op = (b >> 1) & 7;
+    TCGv reg, reg2 = NULL;
+    TCGCond cond;
+    MemOp size;
+
+    if (!s->goes_on || !tcg_side_exits_left(tcg_ctx) || val <= next_eip ||
+        !use_goto_tb(s, pc) || branch_leaves_segment(s, val)) {
+        return false;
+    }
+
+    size = (s->cc_op - CC_OP_ADDB) & 3;
+    reg = tcg_ctx->cpu_cc_dst;
+    if (jcc_op == JCC_Z && s->cc_op >= CC_OP_ADDB && s->cc_op <= CC_OP_SARQ) {
+        cond = TCG_COND_EQ;
+    } else if (jcc_op == JCC_S && s->cc_op >= CC_OP_ADDB &&
+               s->cc_op <= CC_OP_SARQ) {
+        cond = TCG_COND_LT;
+    } else if (s->cc_op >= CC_OP_SUBB && s->cc_op <= CC_OP_SUBQ &&
+               jcc_op != JCC_O && jcc_op != JCC_P) {
+        cond = jcc_op == JCC_B    ? TCG_COND_LTU
+               : jcc_op == JCC_BE ? TCG_COND_LEU
+               : jcc_op == JCC_L  ? TCG_COND_LT
+                                  : TCG_COND_LE;
+        reg = s->cc_srcT;
+        reg2 = tcg_ctx->cpu_cc_src;
+    } else if (s->cc_op >= CC_OP_ADDB && s->cc_op <= CC_OP_ADDQ &&
+               jcc_op == JCC_B) {
+        cond = TCG_COND_LTU;
+        reg2 = tcg_ctx->cpu_cc_src;
+    } else if (s->cc_op >= CC_OP_LOGICB && s->cc_op <= CC_OP_LOGICQ &&
+               (jcc_op == JCC_BE || jcc_op == JCC_L || jcc_op == JCC_LE)) {
+        /* neither a carry nor an overflow */
+        cond = jcc_op == JCC_BE  ? TCG_COND_EQ
+               : jcc_op == JCC_L ? TCG_COND_LT
+                                 : TCG_COND_LE;
+    } else {
+        CCPrepare cc = gen_prepare_cc(s, b & ~1, s->T0);
+
+        cond = cc.cond;
+        if (cond == TCG_COND_NEVER || cond == TCG_COND_ALWAYS) {
+            return false;
+        }
+        reg = cc.reg;
+        if (cc.mask != -1) {
+            tcg_gen_andi_tl(tcg_ctx, s->T0, cc.reg, cc.mask);
+            reg = s->T0;
+        }
+        if (cc.use_reg2) {
+            reg2 = cc.reg2;
+        } else if (cc.imm) {
+            reg2 = tcg_const_tl(tcg_ctx, cc.imm);
+        }
+        size = TARGET_LONG_BITS == 64 ? MO_64 : MO_32;
+    }
+    gen_update_cc_op(s);
+    if (!reg2) {
+        reg2 = tcg_const_tl(tcg_ctx, 0);
+    }
+    if (b & 1) {
+        cond = tcg_invert_cond(cond);
+    }
+    if (!tcg_ctx->x86_first_size) {
+        tcg_ctx->x86_first_insns = s->base.num_insns;
+        tcg_ctx->x86_first_size = s->pc - s->base.pc_first;
+    }
+    tcg_ctx->side_exit_pc = offsetof(CPUX86State, eip);
+    tcg_gen_side_exit(tcg_ctx, s->base.tb, cond, size, reg, reg2, val,
+                      next_eip);
+    return true;
+}
+
+/* The host can make a loop that comes back to its head at the end of each turn,
+ * but as one that begins with its body: there the block of the head ends. */
+static bool loop_follows(DisasContext *s, int b)
+{
+    const X86CodePart head = {s->base.pc_first, s->base.num_insns,
+                              s->pc - s->base.pc_first};
+
+    return s->goes_on && (b & 15) == JCC_Z << 1 &&
+           !s->uc->tcg_ctx->x86_first_size &&
+           x86_plan_head(s->uc->cpu, s->base.tb, &head);
+}
+
 static inline void gen_jcc(DisasContext *s, int b,
                            target_ulong val, target_ulong next_eip)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGLabel *l1, *l2;
 
+    if (!loop_follows(s, b) && gen_side_exit(s, b, val, next_eip)) {
+        return;
+    }
     if (s->jmp_opt) {
         l1 = gen_new_label(tcg_ctx);
         if (use_goto_tb(s, wrap_address(s, s->cs_base + val))) {
@@ -4025,7 +4124,7 @@ static void gen_check_branch_target(DisasContext *s)
 }
 
 /* Whether a near branch to a known offset goes beyond the CS limit. */
-static inline bool branch_leaves_segment(DisasContext *s, target_ulong eip)
+static bool branch_leaves_segment(DisasContext *s, target_ulong eip)
 {
     return !CODE64(s) && eip > s->cs_limit;
 }
@@ -24587,6 +24686,12 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
      * RF and to the inhibited interrupts. */
     dc->jmp_opt = !(dc->tf || dc->base.singlestep_enabled ||
                     (flags & (HF_INHIBIT_IRQ_MASK | HF_RF_MASK)));
+    /* Whoever is told of blocks is told of each. */
+    dc->goes_on =
+        dc->jmp_opt && !dc->uc->requested_fill &&
+        !(dc->uc->hook_mask & UC_BLOCK_OBSERVERS) &&
+        !dc->uc->tcg_ctx->code_changes &&
+        !(tb_cflags(dc->base.tb) & ~(CF_CLUSTER_MASK | CF_PARALLEL));
     /* Do not optimize repz jumps at all in icount mode, because
        rep movsS instructions are execured with different paths
        in !repz_opt and repz_opt modes. The first one was used

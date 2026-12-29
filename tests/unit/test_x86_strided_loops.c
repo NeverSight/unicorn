@@ -478,7 +478,97 @@ static void test_rings(void)
     check_rings(false);
 }
 
+/* The translation of a loop can go on with the code behind it. The loop runs by
+ * itself then, but the rest is not less a part of the block, which runs as it
+ * was written where there is a list of exits. */
+static void test_code_behind_a_loop(void)
+{
+    static const struct {
+        unsigned size, entry;
+        const char *bytes;
+    } loops[] = {
+        /* dec ecx; jnz */
+        {4, 0, "\xff\xc9\x75\xfc"},
+        /* add eax, ecx; dec ecx; jnz */
+        {6, 0, "\x01\xc8\xff\xc9\x75\xfa"},
+        /* add eax, [edi or rdi]; add edi, esi; dec ecx; jnz */
+        {8, 0, "\x03\x07\x01\xf7\xff\xc9\x75\xf8"},
+        /* mov [edi or rdi], ecx; add edi, esi; sub ecx, 1; jnz */
+        {9, 0, "\x89\x0f\x01\xf7\x83\xe9\x01\x75\xf7"},
+        /* 1: dec ecx; jnz 2f; jmp 4f; 2: dec ecx; jnz 3f; jz 4f;
+         * 3: dec ecx; jnz 1b; 4: and the turns begin at 2, whose block goes
+         * on to the end. */
+        {16, 6,
+         "\xff\xc9\x75\x02\xeb\x0a\xff\xc9\x75\x02\x74\x04\xff\xc9\x75\xf0"},
+    };
+    /* mov edx, number; jnz + 5, which is not taken; mov ebx, number */
+    static const uint8_t rest[] = {0xba, 0, 0, 0, 0, 0x75, 0x05,
+                                   0xbb, 0, 0, 0, 0};
+    /* What the library does by itself at the start of a run ends here:
+     * fnop; jmp to the loop. */
+    enum { First = 1, Second = 8, Start = 0x80, Jump = 7 };
+    unsigned wide, i, round, run;
+
+    for (wide = 0; wide < 2; wide++) {
+        const int *names = wide ? registers : registers32;
+        const int rbx = wide ? UC_X86_REG_RBX : UC_X86_REG_EBX;
+        struct side side;
+
+        open_side(&side, wide, false);
+        for (i = 0; i < LENGTH(loops); i++) {
+            const uint64_t begin = Code + i * Loop_space;
+            const uint64_t behind = begin + loops[i].size;
+            uint64_t end = behind + sizeof(rest);
+            const uint32_t back = loops[i].entry - (Start + Jump);
+            uint8_t start[Jump] = {0xd9, 0xd0, 0xe9};
+            uint32_t numbers[2] = {0, 0};
+
+            memcpy(start + 3, &back, 4);
+            OK(uc_mem_write(side.uc, begin + Start, start, sizeof(start)));
+            OK(uc_mem_write(side.uc, begin, loops[i].bytes, loops[i].size));
+            OK(uc_mem_write(side.uc, behind, rest, sizeof(rest)));
+            for (round = 0; round < 6; round++) {
+                const unsigned which = round % 2;
+
+                /* The block has been there for a while. */
+                numbers[which] = 1 + round;
+                OK(uc_mem_write(side.uc, behind + (which ? Second : First),
+                                &numbers[which], 4));
+                for (run = 0; run < 12; run++) {
+                    uint64_t count = 2 + run / 2 * 39, data = Data, step = 4;
+                    uint64_t rdx = 0, value = 0;
+
+                    OK(uc_reg_write(side.uc, names[Rcx], &count));
+                    OK(uc_reg_write(side.uc, names[Rdi], &data));
+                    OK(uc_reg_write(side.uc, names[Rsi], &step));
+                    if (run % 2) {
+                        OK(uc_ctl_exits_enable(side.uc));
+                        OK(uc_ctl_set_exits(side.uc, &end, 1));
+                    }
+                    OK(uc_emu_start(side.uc, begin + Start, end, 0, 0));
+                    if (run % 2) {
+                        OK(uc_ctl_exits_disable(side.uc));
+                    }
+                    OK(uc_reg_read(side.uc, names[Rcx], &count));
+                    OK(uc_reg_read(side.uc, names[Rdx], &rdx));
+                    OK(uc_reg_read(side.uc, rbx, &value));
+                    if (!TEST_CHECK(count == 0 && rdx == numbers[0] &&
+                                    value == numbers[1])) {
+                        TEST_MSG("%u bits, loop %u, round %u: %u and %u, not "
+                                 "%u and %u",
+                                 wide ? 64 : 32, i, round, (unsigned)rdx,
+                                 (unsigned)value, numbers[0], numbers[1]);
+                        break;
+                    }
+                }
+            }
+        }
+        close_side(&side);
+    }
+}
+
 TEST_LIST = {{"test_whole_loops", test_whole_loops},
+             {"test_code_behind_a_loop", test_code_behind_a_loop},
              {"test_counted_loops", test_counted_loops},
              {"test_stopped_loops", test_stopped_loops},
              {"test_rows", test_rows},

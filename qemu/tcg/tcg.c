@@ -12,7 +12,7 @@
  * of.
  * Modified by NeverD contributors, 2026-12-29: the block that a new edge comes
  * from; what a run inside a translation leaves; registers of the guest stay in
- * registers over an access; x86_br_same.
+ * registers over an access; x86_br_same; exits from the middle of a block.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1054,17 +1054,19 @@ void tcg_func_start(TCGContext *s)
 
     s->nb_ops = 0;
     s->nb_labels = 0;
-#if defined(TARGET_I386) && defined(TCG_TARGET_HAS_RECENT_PAGES)
-    s->x86_loop_bytes = 0;
-#endif
     s->narrow_end = NULL;
 #ifdef TARGET_I386
     s->x86_cond_exit = NULL;
+    s->x86_first_insns = s->x86_first_size = 0;
+    s->x86_loop_bytes = 0;
 #endif
     s->current_frame_offset = s->frame_start;
 
 #ifdef CONFIG_DEBUG_TCG
     s->goto_tb_issue_mask = 0;
+#endif
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    s->nb_side_exits = 0;
 #endif
 
     QTAILQ_INIT(&s->ops);
@@ -1352,6 +1354,9 @@ bool tcg_op_supported(TCGOpcode op)
 
     case INDEX_op_x86_br_same:
         return TCG_TARGET_HAS_x86_br_same;
+
+    case INDEX_op_side_exit:
+        return TCG_TARGET_HAS_side_exit;
 
     case INDEX_op_x86_sse:
     case INDEX_op_x86_sse_from:
@@ -2587,12 +2592,11 @@ static inline bool is_question(const TCGOp *op)
            func == (uintptr_t)HELPER(check_slot);
 }
 
-/* liveness analysis: an access, or a question, with a slow path that stores
- * and loads the globals. Their values have to be somewhere until then, also
- * those that are written before they are read again. */
-static void la_slow_path(TCGContext *s, TCGOp *op, int ng, int nt)
+/* liveness analysis: an operation that stores the globals on a path of its
+ * own. Their values have to be somewhere until then, also those that are
+ * written before they are read again. */
+static void la_dying(TCGContext *s, TCGOp *op, int ng)
 {
-    const TCGRegSet mask = ~s->access_regs;
     uint16_t dying[TCG_MAX_TEMPS];
     int i, n = 0;
 
@@ -2613,6 +2617,16 @@ static void la_slow_path(TCGContext *s, TCGOp *op, int ng, int nt)
         memcpy(list + 1, dying, n * sizeof(*list));
         TCGOP_DYING(op) = (uintptr_t)list;
     }
+}
+
+/* liveness analysis: an access, or a question, with a slow path that stores
+ * and loads the globals. */
+static void la_slow_path(TCGContext *s, TCGOp *op, int ng, int nt)
+{
+    const TCGRegSet mask = ~s->access_regs;
+    int i;
+
+    la_dying(s, op, ng);
     for (i = 0; i < nt; i++) {
         TCGTemp *ts = &s->temps[i];
 
@@ -2887,6 +2901,8 @@ static void liveness_pass_1(TCGContext *s)
 #ifdef TCG_TARGET_KEEPS_REGISTERS
             } else if (is_access(opc) && tcg_keeps_registers(s)) {
                 la_slow_path(s, op, nb_globals, nb_temps);
+            } else if (opc == INDEX_op_side_exit) {
+                la_dying(s, op, nb_globals);
 #endif
             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
                 la_global_sync(s, nb_globals);
@@ -3832,6 +3848,67 @@ static uint32_t tcg_address_key(TCGContext *s, const TCGOp *op, TCGArg address)
 #endif
 
 #ifdef TCG_TARGET_KEEPS_REGISTERS
+static TCGSlowPath *tcg_slow_path_begin(TCGContext *s)
+{
+    TCGSlowPath *path = tcg_malloc(s, sizeof(*path));
+
+    path->used = path->save = 0;
+    path->nb_stores = path->nb_loads = 0;
+    path->consts = NULL;
+    s->slow_path = path;
+    return path;
+}
+
+/* PATH stores the constant that the global TS is, if the CPU state does not
+ * have it. */
+static void tcg_slow_path_const(TCGContext *s, TCGSlowPath *path, TCGTemp *ts)
+{
+    if (!ts->mem_coherent) {
+        TCGSlowConst *value = tcg_malloc(s, sizeof(*value));
+
+        value->ts = ts;
+        value->val = ts->val;
+        value->next = path->consts;
+        path->consts = value;
+    }
+}
+
+/* PATH stores the registers that the CPU state does not have. */
+static void tcg_slow_path_registers(TCGContext *s, TCGSlowPath *path)
+{
+    for (TCGReg reg = 0; reg < ARRAY_SIZE(path->store); reg++) {
+        const TCGTemp *ts = s->reg_to_temp[reg];
+
+        if (ts && ts->temp_global && !ts->mem_coherent) {
+            path->store[path->nb_stores].reg = reg;
+            path->store[path->nb_stores++].temp = temp_idx(s, (TCGTemp *)ts);
+            tcg_regset_set_reg(path->used, reg);
+        }
+    }
+}
+
+/* What the jump OP out of the middle of a block stores on its way. The block
+ * goes on with the registers as they are, but for the globals that nothing
+ * reads any more. */
+static void tcg_side_exit_stores(TCGContext *s, const TCGOp *op)
+{
+    const uint16_t *dying = (const uint16_t *)(uintptr_t)TCGOP_DYING(op);
+    TCGSlowPath *path = tcg_slow_path_begin(s);
+    int i;
+
+    for (i = 0; i < s->nb_const_globals; i++) {
+        TCGTemp *ts = &s->temps[s->const_globals[i]];
+
+        if (ts->val_type == TEMP_VAL_CONST) {
+            tcg_slow_path_const(s, path, ts);
+        }
+    }
+    tcg_slow_path_registers(s, path);
+    for (i = 1; dying && i <= dying[0]; i++) {
+        temp_dead(s, &s->temps[dying[i]]);
+    }
+}
+
 /* The first half of what a slow path has to know, in front of the operation OP:
  * what it stores. FREE are the registers that OP itself works with, and TAKEN
  * those that its operands are in. The globals that nothing reads behind OP
@@ -3841,30 +3918,17 @@ static void tcg_slow_path_stores(TCGContext *s, const TCGOp *op, TCGRegSet free,
 {
     const uint16_t *dying = (const uint16_t *)(uintptr_t)TCGOP_DYING(op);
     const TCGRegSet avoid = taken | free;
-    TCGSlowPath *path = tcg_malloc(s, sizeof(*path));
+    TCGSlowPath *path = tcg_slow_path_begin(s);
     const int n = dying ? dying[0] : 0;
     TCGTemp *ts;
-    TCGReg reg;
     int i;
-
-    path->used = path->save = 0;
-    path->nb_stores = path->nb_loads = 0;
-    path->consts = NULL;
-    s->slow_path = path;
 
     /* Constants are globals like others for a callback: from here on a
      * register or the CPU state has them. */
     for (i = 1; i <= n && s->nb_const_globals; i++) {
         ts = &s->temps[dying[i]];
         if (ts->val_type == TEMP_VAL_CONST) {
-            if (!ts->mem_coherent) {
-                TCGSlowConst *value = tcg_malloc(s, sizeof(*value));
-
-                value->ts = ts;
-                value->val = ts->val;
-                value->next = path->consts;
-                path->consts = value;
-            }
+            tcg_slow_path_const(s, path, ts);
             temp_dead(s, ts);
         }
     }
@@ -3888,14 +3952,7 @@ static void tcg_slow_path_stores(TCGContext *s, const TCGOp *op, TCGRegSet free,
         tcg_reg_empty(s, ctz32(free), avoid);
     }
 
-    for (reg = 0; reg < ARRAY_SIZE(path->store); reg++) {
-        ts = s->reg_to_temp[reg];
-        if (ts && ts->temp_global && !ts->mem_coherent) {
-            path->store[path->nb_stores].reg = reg;
-            path->store[path->nb_stores++].temp = temp_idx(s, ts);
-            tcg_regset_set_reg(path->used, reg);
-        }
-    }
+    tcg_slow_path_registers(s, path);
     for (i = 1; i <= n; i++) {
         temp_dead(s, &s->temps[dying[i]]);
     }
@@ -4035,6 +4092,8 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 #ifdef TCG_TARGET_KEEPS_REGISTERS
     if (keeps) {
         tcg_slow_path_stores(s, op, s->access_regs, i_allocated_regs);
+    } else if (op->opc == INDEX_op_side_exit) {
+        tcg_side_exit_stores(s, op);
     }
 #endif
 
@@ -4062,8 +4121,8 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
             }
         }
 #ifdef TCG_TARGET_KEEPS_REGISTERS
-        if (keeps) {
-            /* its slow path stores them */
+        if (keeps || op->opc == INDEX_op_side_exit) {
+            /* a path of its own stores them */
         } else
 #endif
         if (def->flags & TCG_OPF_SIDE_EFFECTS) {
