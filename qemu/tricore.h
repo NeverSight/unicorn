@@ -21,6 +21,7 @@
 #define have_popcnt have_popcnt_tricore
 #define have_avx1 have_avx1_tricore
 #define have_avx2 have_avx2_tricore
+#define translator_open_page translator_open_page_tricore
 #define have_aes have_aes_tricore
 #define have_f16c have_f16c_tricore
 #define have_fma have_fma_tricore

@@ -912,6 +912,36 @@ static void test_blocks_that_change_together(void)
     }
 }
 
+/* Memory that must not be executed is refused each time, also when its page
+ * is in the TLB. */
+static void test_refused_again(void)
+{
+    FOREACH_RUN_TARGET(t)
+    {
+        uc_engine *uc;
+        int i;
+
+        TEST_CASE_("%s", t->name);
+        OK(uc_open(t->arch, t->mode, &uc));
+        OK(uc_mem_map(uc, Code, Size, UC_PROT_READ | UC_PROT_WRITE));
+        run_target_fill(t, uc, Code, 8);
+        for (i = 0; i < 4; i++) {
+            const uc_err err =
+                uc_emu_start(uc, Code | t->isa_bit, Code + 4 * t->size, 0, 0);
+
+            TEST_CHECK(err == (i < 3 ? UC_ERR_FETCH_PROT : UC_ERR_OK));
+            TEST_CHECK(run_target_read(uc, t->pc) ==
+                       Code + (i < 3 ? 0 : 4 * t->size));
+            TEST_MSG("run %d: %s, at %" PRIx64, i, uc_strerror(err),
+                     run_target_read(uc, t->pc));
+            if (i == 2) {
+                OK(uc_mem_protect(uc, Code, Size, UC_PROT_ALL));
+            }
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_by_each_callback", test_by_each_callback},
     {"test_by_restored_memory", test_by_restored_memory},
@@ -921,5 +951,6 @@ TEST_LIST = {
     {"test_fetch_of_the_next_block", test_fetch_of_the_next_block},
     {"test_a_loop_that_runs", test_a_loop_that_runs},
     {"test_blocks_that_change_together", test_blocks_that_change_together},
+    {"test_refused_again", test_refused_again},
     {NULL, NULL},
 };

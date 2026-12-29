@@ -21,6 +21,7 @@
 #define have_popcnt have_popcnt_mips64el
 #define have_avx1 have_avx1_mips64el
 #define have_avx2 have_avx2_mips64el
+#define translator_open_page translator_open_page_mips64el
 #define have_aes have_aes_mips64el
 #define have_f16c have_f16c_mips64el
 #define have_fma have_fma_mips64el

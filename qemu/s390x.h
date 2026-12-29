@@ -21,6 +21,7 @@
 #define have_popcnt have_popcnt_s390x
 #define have_avx1 have_avx1_s390x
 #define have_avx2 have_avx2_s390x
+#define translator_open_page translator_open_page_s390x
 #define have_aes have_aes_s390x
 #define have_f16c have_f16c_s390x
 #define have_fma have_fma_s390x

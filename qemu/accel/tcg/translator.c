@@ -12,7 +12,7 @@
  * has judged its last instruction by, and ends in front of code that a part of
  * its page forbids.
  * Modified by NeverD contributors, 2026-12-29: blocks write themselves down
- * for hooks of new edges.
+ * for hooks of new edges; a page of code is opened once.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -135,6 +135,10 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
 #ifdef UC_X86_BAKED_EXIT_CHECK
     TCGOp *baked_prev, *baked_last;
 #endif
+
+    /* What the last translation knew of its page, which a fault can have
+     * ended, holds no more. */
+    tcg_ctx->code_page.size = 0;
 
     /* Initialize DisasContext */
     db->tb = tb;

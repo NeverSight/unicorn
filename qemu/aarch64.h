@@ -21,6 +21,7 @@
 #define have_popcnt have_popcnt_aarch64
 #define have_avx1 have_avx1_aarch64
 #define have_avx2 have_avx2_aarch64
+#define translator_open_page translator_open_page_aarch64
 #define have_aes have_aes_aarch64
 #define have_f16c have_f16c_aarch64
 #define have_fma have_fma_aarch64

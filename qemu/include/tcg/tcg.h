@@ -12,7 +12,8 @@
  * as well have 32-bit operands; SSE instructions whose destination has the
  * place of a source.
  * Modified by NeverD contributors, 2026-12-29: an exit without a link says
- * which block it leaves; the blocks that were dropped while they ran.
+ * which block it leaves; the blocks that were dropped while they ran; the page
+ * of code that is open.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -876,6 +877,14 @@ struct TCGContext {
     /* End of the code that the translator has read for the block, which is
      * behind the code that it has taken where it looks ahead. */
     uint64_t code_read;
+
+    /* The page that the translator reads code from, while there is nothing
+     * to ask about it: see translator_open_page(). SIZE is 0 without one. */
+    struct {
+        const uint8_t *host;
+        uint64_t addr;
+        uint32_t size;
+    } code_page;
 
     // target/s390x/translate.c
     TCGv_i64 psw_addr;

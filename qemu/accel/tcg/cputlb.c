@@ -31,7 +31,8 @@
  *  same address follows has its pages looked up for the store; probes of plain
  *  memory, and where a store may go directly.
  *  Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
- *  page; slow accesses look into the table first.
+ *  page; slow accesses look into the table first; the host's memory of a page
+ *  of code for the translators.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -4831,6 +4832,20 @@ uint64_t cpu_ldq_code(CPUArchState *env, abi_ptr addr)
 {
     TCGMemOpIdx oi = make_memop_idx(MO_TEQ, cpu_mmu_index(env, true));
     return full_ldq_code(env, addr, oi, 0);
+}
+
+void translator_open_page(CPUArchState *env, target_ulong pc)
+{
+    struct uc_struct *uc = env->uc;
+    TCGContext *s = uc->tcg_ctx;
+    const target_ulong page = pc & TARGET_PAGE_MASK;
+    const CPUTLBEntry *entry = tlb_entry(env, cpu_mmu_index(env, true), pc);
+
+    if (entry->addr_code == page) {
+        s->code_page.host = (const uint8_t *)((uintptr_t)page + entry->addend);
+        s->code_page.addr = page;
+        s->code_page.size = TARGET_PAGE_SIZE;
+    }
 }
 
 /* As a translator does with the part of an instruction in one page. */

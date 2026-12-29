@@ -11,7 +11,8 @@
 # Modified by NeverD contributors, 2026-12-27: the RISC-V PMP functions;
 # uc_code_in_parts, uc_code_goes_on and tlb_flush_page_bits_by_mmuidx.
 # Modified by NeverD contributors, 2026-12-28: arm_tb_flags.
-# Modified by NeverD contributors, 2026-12-29: tb_forget_dropped.
+# Modified by NeverD contributors, 2026-12-29: tb_forget_dropped;
+# translator_open_page.
 
 CMD_PATH=$(realpath $0)
 SOURCE_DIR=$(dirname ${CMD_PATH})
@@ -34,6 +35,7 @@ have_bmi1 \
 have_popcnt \
 have_avx1 \
 have_avx2 \
+translator_open_page \
 have_aes \
 have_f16c \
 have_fma \

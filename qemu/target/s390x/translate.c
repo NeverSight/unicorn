@@ -35,7 +35,9 @@
    instructions; the registers of CDSG have even numbers.
    Modified by NeverD contributors, 2026-12-27: the access-register mode; the
    condition code in what EXTRACT PSW stores; odd instruction addresses; the
-   short status word of LOAD PSW, and invalid ones. */
+   short status word of LOAD PSW, and invalid ones.
+   Modified by NeverD contributors, 2026-12-29: code is read by the
+   translator's functions. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -404,12 +406,12 @@ static void update_cc_op(DisasContext *s)
 
 static inline uint64_t ld_code2(CPUS390XState *env, uint64_t pc)
 {
-    return (uint64_t)cpu_lduw_code(env, pc);
+    return translator_lduw(env->uc->tcg_ctx, env, pc);
 }
 
 static inline uint64_t ld_code4(CPUS390XState *env, uint64_t pc)
 {
-    return (uint64_t)(uint32_t)cpu_ldl_code(env, pc);
+    return translator_ldl(env->uc->tcg_ctx, env, pc);
 }
 
 static int get_mem_index(DisasContext *s)

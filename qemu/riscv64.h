@@ -21,6 +21,7 @@
 #define have_popcnt have_popcnt_riscv64
 #define have_avx1 have_avx1_riscv64
 #define have_avx2 have_avx2_riscv64
+#define translator_open_page translator_open_page_riscv64
 #define have_aes have_aes_riscv64
 #define have_f16c have_f16c_riscv64
 #define have_fma have_fma_riscv64
