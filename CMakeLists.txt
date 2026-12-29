@@ -1453,7 +1453,10 @@ if (UNICORN_HAS_TRICORE)
 endif()
 
 # Extra tests
-set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_mem)
+# Modified by NeverD contributors, 2026-12-29: test_mem uses these two guests.
+if(UNICORN_HAS_X86 OR UNICORN_HAS_AARCH64)
+    list(APPEND UNICORN_TEST_FILE test_mem)
+endif()
 set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_ctl)
 if (UNICORN_HAS_ARM AND UNICORN_HAS_AARCH64 AND UNICORN_HAS_MIPS AND UNICORN_HAS_RISCV)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_exit_reuse)

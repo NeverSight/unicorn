@@ -1,7 +1,9 @@
+/* Modified by NeverD contributors, 2026-12-29: select tests by guest ISA. */
 /* Modified by NeverD contributors, 2026-12-23: snapshot restores, unmaps and
    copied regions; split MMIO regions. */
 #include "unicorn_test.h"
 
+#ifdef UNICORN_HAS_X86
 static void test_map_correct(void)
 {
     uc_engine *uc;
@@ -883,6 +885,7 @@ static void test_close_mixed_regions(void)
     }
     free(data);
 }
+#endif
 
 static void parts_increment(size_t idx, char parts[3])
 {
@@ -969,6 +972,7 @@ static void test_mem_read_and_write_large_memory_block(void)
     OK(uc_close(uc));
 }
 
+#ifdef UNICORN_HAS_X86
 static bool test_v2p_tlb_fill(uc_engine *uc, uint64_t addr, uc_mem_type type,
                                uc_tlb_entry *result, void *user_data)               
 {
@@ -1264,8 +1268,11 @@ static void test_mem_protect_add_exec_mem_write(void)
 
     OK(uc_close(uc));
 }
+#endif
 
-TEST_LIST = {{"test_map_correct", test_map_correct},
+TEST_LIST = {
+#ifdef UNICORN_HAS_X86
+             {"test_map_correct", test_map_correct},
              {"test_mmio_split_keeps_perms", test_mmio_split_keeps_perms},
              {"test_snapshot_copied_block_order", test_snapshot_copied_block_order},
              {"test_snapshot_restore_frees_copies_first",
@@ -1294,8 +1301,10 @@ TEST_LIST = {{"test_map_correct", test_map_correct},
              {"test_context_snapshot", test_context_snapshot},
              {"test_snapshot_unmap", test_snapshot_unmap},
              {"test_close_mixed_regions", test_close_mixed_regions},
+#endif
              {"test_mem_read_and_write_large_memory_block",
               test_mem_read_and_write_large_memory_block},
+#ifdef UNICORN_HAS_X86
              {"test_virtual_to_physical", test_virtual_to_physical},
              {"test_virtual_write", test_virtual_write},
              {"test_mem_addr_size_wraparound", test_mem_addr_size_wraparound},
@@ -1306,4 +1315,5 @@ TEST_LIST = {{"test_map_correct", test_map_correct},
               test_mem_protect_add_exec_fetch_prot},
              {"test_mem_protect_add_exec_mem_write",
               test_mem_protect_add_exec_mem_write},
+#endif
              {NULL, NULL}};

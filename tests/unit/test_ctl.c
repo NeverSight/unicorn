@@ -1,9 +1,11 @@
+/* Modified by NeverD contributors, 2026-12-29: select tests by guest ISA. */
 /* Modified by NeverD contributors, 2026-12-24: the exits uc_ctl sets across
    runs, changes of the set, writes and runs from a hook. */
 #include "unicorn_test.h"
 #include <time.h>
 #include <string.h>
 
+#ifdef UNICORN_HAS_X86
 // We have to copy this for Android.
 #ifdef _WIN32
 
@@ -756,6 +758,7 @@ static void test_uc_ctl_tb_cache_at_zero(void)
 
     OK(uc_close(uc));
 }
+#endif
 
 // Test requires UC_ARCH_ARM.
 #ifdef UNICORN_HAS_ARM
@@ -859,6 +862,7 @@ static void test_uc_ctl_arm_cpu(void)
 }
 #endif
 
+#ifdef UNICORN_HAS_X86
 /* Modified by NeverD contributors, 2026-12-19: match uc_cb_hookcode_t. */
 static void test_uc_hook_cached_cb(uc_engine *uc, uint64_t addr, uint32_t size,
                                    void *user_data)
@@ -1220,6 +1224,7 @@ static void test_unmapped_end(void)
     OK(uc_emu_start(uc, code_start, 1, 0, 0));
     OK(uc_close(uc));
 }
+#endif
 
 /* uc_ctl_flush_tb promises that the next run executes the code that memory
  * holds, whoever wrote it. It keeps the blocks whose code is unchanged and
@@ -1391,6 +1396,7 @@ static void test_uc_ctl_flush_tb_host_writes(void)
     }
 }
 
+#ifdef UNICORN_HAS_X86
 /* x86 loops that run as host loops depend on more than their own bytes: a
  * loop entered behind its first instruction on the bytes in front of it,
  * and one that calls a leaf on the leaf's. */
@@ -1519,6 +1525,7 @@ static void test_uc_ctl_flush_tb_rotated_loop(void)
         free(storage);
     }
 }
+#endif
 
 /* Some blocks depend on more than their code: whether MFC0 from UserLocal
  * is one of the instructions of a MIPS CPU is a bit of Config3, which the
@@ -1641,6 +1648,7 @@ static void test_uc_ctl_flush_tb_hooks(void)
     }
 }
 
+#ifdef UNICORN_HAS_X86
 /* More code than a flush keeps, run in pieces, each piece twice with a flush
  * in front and a block of it changed: what is dropped and what is kept
  * makes no difference to the results. */
@@ -1748,6 +1756,7 @@ static void test_uc_ctl_flush_tb_changed_while_made(void)
         free(storage);
     }
 }
+#endif
 
 /* Bytes that are no instruction are replaced by one. The block that raises
  * the exception depends on them as any other block does on its code. */
@@ -1795,12 +1804,15 @@ static void test_uc_ctl_flush_tb_illegal_code(void)
 TEST_LIST = {{"test_uc_ctl_flush_tb_host_writes", test_uc_ctl_flush_tb_host_writes},
              {"test_uc_ctl_flush_tb_illegal_code",
               test_uc_ctl_flush_tb_illegal_code},
+#ifdef UNICORN_HAS_X86
              {"test_uc_ctl_flush_tb_host_loops", test_uc_ctl_flush_tb_host_loops},
              {"test_uc_ctl_flush_tb_rotated_loop",
               test_uc_ctl_flush_tb_rotated_loop},
+#endif
              {"test_uc_ctl_flush_tb_translator_state",
               test_uc_ctl_flush_tb_translator_state},
              {"test_uc_ctl_flush_tb_hooks", test_uc_ctl_flush_tb_hooks},
+#ifdef UNICORN_HAS_X86
              {"test_uc_ctl_flush_tb_much_code", test_uc_ctl_flush_tb_much_code},
              {"test_uc_ctl_flush_tb_changed_while_made",
               test_uc_ctl_flush_tb_changed_while_made},
@@ -1822,6 +1834,7 @@ TEST_LIST = {{"test_uc_ctl_flush_tb_host_writes", test_uc_ctl_flush_tb_host_writ
     {"test_uc_invalid_hook_types", test_uc_invalid_hook_types},
     {"test_uc_ctl_exits_boundaries", test_uc_ctl_exits_boundaries},
     {"test_uc_ctl_tb_cache_at_zero", test_uc_ctl_tb_cache_at_zero},
+#endif
 #ifdef UNICORN_HAS_ARM
     {"test_uc_ctl_change_page_size", test_uc_ctl_change_page_size},
     {"test_uc_ctl_invalid_page_size", test_uc_ctl_invalid_page_size},
@@ -1830,6 +1843,7 @@ TEST_LIST = {{"test_uc_ctl_flush_tb_host_writes", test_uc_ctl_flush_tb_host_writ
 #ifdef UNICORN_HAS_ARM64
     {"test_uc_ctl_change_page_size_arm64", test_uc_ctl_change_page_size_arm64},
 #endif
+#ifdef UNICORN_HAS_X86
     {"test_uc_hook_cached_uaf", test_uc_hook_cached_uaf},
     {"test_uc_emu_stop_set_ip", test_uc_emu_stop_set_ip},
     {"test_uc_set_ip_write_apis", test_uc_set_ip_write_apis},
@@ -1839,4 +1853,5 @@ TEST_LIST = {{"test_uc_ctl_flush_tb_host_writes", test_uc_ctl_flush_tb_host_writ
     {"test_add_block_hook", test_add_block_hook},
     {"test_add_block_icount_hook", test_add_block_icount_hook},
     {"test_unmapped_end", test_unmapped_end},
+#endif
     {NULL, NULL}};
