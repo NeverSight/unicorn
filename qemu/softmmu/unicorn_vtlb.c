@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: retain callback flags on faults. */
 /* Modified by NeverD contributors, 2026-12-22: live state around TLB fill
  * callbacks. */
 /* Modified by NeverD contributors, 2026-12-25: a stop or a new PC from a TLB
@@ -11,9 +12,9 @@
 
 #include <stdio.h>
 
-/* A PC that a callback has written stays. */
+/* Record the failed translation before leaving the current block. */
 static void raise_mmu_exception(CPUState *cs, target_ulong address,
-                                int rw, uintptr_t retaddr)
+                                int rw, uintptr_t retaddr, bool synced)
 {
     switch (rw) {
     case MMU_DATA_LOAD:
@@ -29,12 +30,7 @@ static void raise_mmu_exception(CPUState *cs, target_ulong address,
         cs->uc->invalid_error = UC_ERR_MMU_READ;
     }
     cs->uc->invalid_addr = address;
-    cpu_exit(cs->uc->cpu);
-    if (cs->uc->skip_sync_pc_on_exit) {
-        cs->uc->skip_sync_pc_on_exit = false;
-        retaddr = 0;
-    }
-    cpu_loop_exit_restore(cs, retaddr);
+    uc_exit_failed_access(cs->uc, retaddr, synced);
 }
 
 static uc_mem_type rw_to_mem_type(int rw)
@@ -168,6 +164,6 @@ tlb_miss:
     if (probe) {
         return false;
     }
-    raise_mmu_exception(cs, address, rw, retaddr);
+    raise_mmu_exception(cs, address, rw, retaddr, handled && retaddr);
     return false;
 }

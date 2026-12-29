@@ -213,6 +213,28 @@ QEMU_NORETURN void leave_to_begin_again(uc_engine *uc, uintptr_t retaddr);
 void leave_at_hook(uc_engine *uc, CPUArchState *env, bool may_stop,
                    uintptr_t retaddr);
 
+/* Modified by NeverD contributors, 2026-12-29: retain callback flags on faults. */
+/* The caller has recorded the fault. A callback can replace both the PC
+ * and the flags. Once the instruction has been restored, restoring its
+ * lazy operation a second time would interpret the new flags as operands
+ * of the old operation. Account for the exit without rewriting them.
+ * Targets with live state still need to restore that state on a fault. */
+static inline QEMU_NORETURN void uc_exit_failed_access(uc_engine *uc,
+                                                       uintptr_t retaddr,
+                                                       bool synced)
+{
+    bool keep = uc->skip_sync_pc_on_exit;
+
+#ifdef UC_HAS_LAZY_FLAGS
+    keep |= synced;
+#endif
+    cpu_exit(uc->cpu);
+    if (keep) {
+        leave_for_new_pc(uc, retaddr);
+    }
+    cpu_loop_exit_restore(uc->cpu, retaddr);
+}
+
 /* After the state has been synchronized for a callback. */
 static inline void uc_lazy_flags_save(CPUArchState *env, UCLazyFlags *flags)
 {

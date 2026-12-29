@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-29: retain callback flags on faults. */
 /*
  *  Common CPU TLB handling
  *
@@ -1992,18 +1993,13 @@ hook_resume(uc_engine *uc, CPUArchState *env, const HookSync *sync,
  * access. A PC that a callback has written stays. Outside a run, where the
  * API writes a segment register, the caller looks at the error. */
 static QEMU_NOINLINE void access_fails(uc_engine *uc, uc_err error,
-                                       hwaddr addr, uintptr_t retaddr)
+                                       hwaddr addr, uintptr_t retaddr,
+                                       const HookSync *sync)
 {
     uc->invalid_addr = addr;
     uc->invalid_error = error;
     if (uc->nested_level > 0 && !uc->cpu->stopped) {
-        cpu_exit(uc->cpu);
-        if (uc->skip_sync_pc_on_exit) {
-            uc->skip_sync_pc_on_exit = false;
-            tb_note_exit(uc->cpu, retaddr);
-            retaddr = 0;
-        }
-        cpu_loop_exit_restore(uc->cpu, retaddr);
+        uc_exit_failed_access(uc, retaddr, sync->done);
     }
 }
 
@@ -3501,11 +3497,11 @@ static QEMU_NOINLINE uint64_t load_helper_rest(
             paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
             mr = uc->memory_mapping(uc, paddr);
             if (mr == NULL) {
-                access_fails(uc, UC_ERR_MAP, paddr, retaddr);
+                access_fails(uc, UC_ERR_MAP, paddr, retaddr, &sync);
                 return 0;
             }
         } else {
-            access_fails(uc, error_code, paddr, retaddr);
+            access_fails(uc, error_code, paddr, retaddr, &sync);
             return 0;
         }
     }
@@ -3544,7 +3540,7 @@ static QEMU_NOINLINE uint64_t load_helper_rest(
                     goto retry_read;
                 }
             } else {
-                access_fails(uc, UC_ERR_READ_PROT, paddr, retaddr);
+                access_fails(uc, UC_ERR_READ_PROT, paddr, retaddr, &sync);
                 return 0;
             }
         }
@@ -3561,7 +3557,7 @@ static QEMU_NOINLINE uint64_t load_helper_rest(
                     goto retry_read;
                 }
             } else {
-                access_fails(uc, UC_ERR_FETCH_PROT, paddr, retaddr);
+                access_fails(uc, UC_ERR_FETCH_PROT, paddr, retaddr, &sync);
                 return 0;
             }
         }
@@ -4258,7 +4254,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
     if (mr == NULL) {
         if (!event_handled(uc, unmapped_hook, unmapped_type, paddr, size, val,
                            retaddr, sync)) {
-            access_fails(uc, unmapped_error, paddr, retaddr);
+            access_fails(uc, unmapped_error, paddr, retaddr, sync);
             return false;
         }
 
@@ -4278,7 +4274,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
         paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
         mr = uc->memory_mapping(uc, paddr);
         if (mr == NULL) {
-            access_fails(uc, UC_ERR_MAP, paddr, retaddr);
+            access_fails(uc, UC_ERR_MAP, paddr, retaddr, sync);
             return false;
         }
     }
@@ -4286,7 +4282,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
     if (!(mr->perms & perm)) {
         if (!event_handled(uc, prot_hook, prot_type, paddr, size, val,
                            retaddr, sync)) {
-            access_fails(uc, prot_error, paddr, retaddr);
+            access_fails(uc, prot_error, paddr, retaddr, sync);
             return false;
         }
 
@@ -4306,7 +4302,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
         paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
         mr = uc->memory_mapping(uc, paddr);
         if (mr == NULL || !(mr->perms & perm)) {
-            access_fails(uc, prot_error, paddr, retaddr);
+            access_fails(uc, prot_error, paddr, retaddr, sync);
             return false;
         }
     }
@@ -4315,7 +4311,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
         mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE,
                         retaddr);
         if (!mr) {
-            access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);
+            access_fails(uc, UC_ERR_NOMEM, paddr, retaddr, sync);
             return false;
         }
         tlb_fill(env_cpu(env), addr, size, access, mmu_idx, retaddr);
@@ -4653,7 +4649,7 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
         if (!event_handled(uc, UC_HOOK_MEM_WRITE_UNMAPPED_IDX,
                            UC_MEM_WRITE_UNMAPPED, paddr, size, val, retaddr,
                            &sync)) {
-            access_fails(uc, UC_ERR_WRITE_UNMAPPED, paddr, retaddr);
+            access_fails(uc, UC_ERR_WRITE_UNMAPPED, paddr, retaddr, &sync);
             return;
         } else {
             /* As for a load. */
@@ -4673,7 +4669,7 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
             paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
             mr = uc->memory_mapping(uc, paddr);
             if (mr == NULL) {
-                access_fails(uc, UC_ERR_MAP, paddr, retaddr);
+                access_fails(uc, UC_ERR_MAP, paddr, retaddr, &sync);
                 return;
             }
         }
@@ -4702,11 +4698,11 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
             paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
             mr = uc->memory_mapping(uc, paddr);
             if (mr == NULL || !(mr->perms & UC_PROT_WRITE)) {
-                access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr);
+                access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr, &sync);
                 return;
             }
         } else {
-            access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr);
+            access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr, &sync);
             return;
         }
     }
@@ -4715,7 +4711,7 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
         mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE,
                         retaddr);
         if (!mr) {
-            access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);
+            access_fails(uc, UC_ERR_NOMEM, paddr, retaddr, &sync);
             return;
         }
         /* refill tlb after CoW */

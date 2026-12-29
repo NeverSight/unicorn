@@ -1,6 +1,7 @@
 /* Original tests of the condition codes that callbacks see and write, NeverD
  * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
  * tests. */
+/* Modified by NeverD contributors, 2026-12-29: refused memory accesses. */
 #include "unicorn_test.h"
 
 /* The condition codes of one instruction are in use behind another one, which
@@ -409,7 +410,9 @@ static uint64_t x86_run(const struct x86_row *row, unsigned set, unsigned use,
     OK(uc_mem_map(uc, Code, 2 * Size, UC_PROT_ALL));
     OK(uc_mem_map(uc, Data, Size, UC_PROT_ALL));
     OK(uc_mem_map(uc, ReadOnly, Size, UC_PROT_READ));
-    OK(uc_mmio_map(uc, Device, Size, device_read, NULL, device_write, NULL));
+    if (row && row->rdi == Device) {
+        OK(uc_mmio_map(uc, Device, Size, device_read, NULL, device_write, NULL));
+    }
     OK(uc_mem_write(uc, end, x86_sets[set].bytes, x86_sets[set].size));
     end += x86_sets[set].size;
     if (row) {
@@ -487,6 +490,93 @@ static void test_callback_x86_flags(void)
     }
 }
 
+/* A refused access leaves the CPU at the memory instruction. The callback
+ * has replaced the arithmetic flags since the CPU was synchronized. */
+enum fault_kind { Missing, Protected, TlbRefused, TlbDenied, FaultKinds };
+
+static bool refuse(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                   int64_t value, void *user_data)
+{
+    act(uc);
+    return false;
+}
+
+static bool refuse_fill(uc_engine *uc, uint64_t at, uc_mem_type type,
+                        uc_tlb_entry *result, void *user_data)
+{
+    const enum fault_kind *kind = user_data;
+
+    result->paddr = at;
+    result->perms = UC_PROT_ALL;
+    if (at != Data) {
+        return true;
+    }
+    act(uc);
+    result->perms = UC_PROT_NONE;
+    return *kind == TlbDenied;
+}
+
+static void test_x86_flags_after_fault(void)
+{
+    static const uc_err errors[][2] = {
+        {UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED},
+        {UC_ERR_READ_PROT, UC_ERR_WRITE_PROT},
+        {UC_ERR_MMU_READ, UC_ERR_MMU_WRITE},
+        {UC_ERR_MMU_READ, UC_ERR_MMU_WRITE},
+    };
+
+    if (!uc_arch_supported(UC_ARCH_X86)) {
+        return;
+    }
+    for (unsigned i = 0; i < FaultKinds * 2 * 2 * 2; i++) {
+        enum fault_kind kind = i % FaultKinds;
+        bool store = (i / FaultKinds) & 1;
+        bool counted = (i / FaultKinds) & 2;
+        bool redirect = (i / FaultKinds) & 4;
+        /* sub eax,eax; mov esi,[edi] or mov [edi],esi; nop */
+        uint8_t code[] = {0x29, 0xc0, store ? 0x89 : 0x8b, 0x37, 0x90};
+        const uint64_t data = Data;
+        uc_engine *uc;
+        uc_hook hook;
+        uc_err error;
+        uint64_t flags, pc;
+
+        memset(&c, 0, sizeof(c));
+        c.flags = UC_X86_REG_EFLAGS;
+        c.pc = UC_X86_REG_RIP;
+        c.result = UC_X86_REG_RAX;
+        c.others = Status;
+        c.action = redirect ? SkipsInsn : WriteOther;
+        c.next = Code + 4;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &data));
+        if (kind == TlbRefused || kind == TlbDenied) {
+            OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, refuse_fill, &kind,
+                           1, 0));
+        } else {
+            if (kind == Protected) {
+                OK(uc_mem_map(uc, Data, Size, UC_PROT_NONE));
+            }
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_INVALID, refuse, NULL, 1, 0));
+        }
+        error = uc_emu_start(uc, Code, Code + sizeof(code), 0, counted ? 4 : 0);
+        flags = read_reg(uc, c.flags);
+        pc = read_reg(uc, c.pc);
+        TEST_CHECK(error == errors[kind][store] && c.calls == 1 &&
+                   (c.seen & Status) == (Zero | 4) &&
+                   ((flags ^ c.seen) & Status) == Status &&
+                   pc == (redirect ? c.next : Code + 2));
+        TEST_MSG("case %u, error %u, %u callbacks, flags %x -> %x, PC %x", i,
+                 (unsigned)error, c.calls, (unsigned)c.seen, (unsigned)flags,
+                 (unsigned)pc);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_callback_condition_codes", test_callback_condition_codes},
              {"test_callback_x86_flags", test_callback_x86_flags},
+             {"test_x86_flags_after_fault", test_x86_flags_after_fault},
              {NULL, NULL}};
