@@ -21,7 +21,7 @@
  * registers in a saved context; CR8 of the register API holds back virtual
  * interrupts, too.
  * Modified by NeverD contributors, 2026-12-29: tiles that a context leaves
- * out. */
+ * out; tiles that are not in use. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -1107,6 +1107,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         if (x86_tilecfg_is_init_state(env->xtilecfg)) {
             env->xstate_bv &= ~XSTATE_XTILE_CFG_MASK;
         } else {
+            x86_clear_unused_tiles(env);
             env->xstate_bv |= XSTATE_XTILE_CFG_MASK;
         }
         return ret;
@@ -1119,11 +1120,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
     case UC_X86_REG_TMM6:
     case UC_X86_REG_TMM7:
         CHECK_REG_TYPE(uint8_t[1024]);
-        if (!(env->xstate_bv & XSTATE_XTILE_DATA_MASK)) {
-            /* the first tile written: in a context the others may hold
-             * what an earlier save left there */
-            memset(env->xtiledata, 0, sizeof(env->xtiledata));
-        }
+        x86_clear_unused_tiles(env); /* the others are empty */
         memcpy(env->xtiledata[regid - UC_X86_REG_TMM0], value, 1024);
         env->xstate_bv |= XSTATE_XTILE_DATA_MASK;
         return ret;
@@ -1871,12 +1868,8 @@ static int x86_cpus_init(struct uc_struct *uc, const char *cpu_model)
 /* A raw register restore bypasses the CR setters. A stale code or data
  * translation is observable even when the next PC is unchanged. Keep
  * cached entries for restores within the same address space. */
-/*
- * The eight AMX tiles are 8 KiB of a state of 14, and almost no guest
- * touches them. While XINUSE says the tile data is in its initial state it
- * is all zeroes, and a context leaves it out: a save does not copy it, and
- * a restore clears the engine's tiles only when they were in use.
- */
+/* A context leaves out tiles that are not in use, see
+ * x86_clear_unused_tiles(): they are 8 KiB of a state of 14. */
 static inline void x86_context_copy(CPUX86State *to, const CPUX86State *from,
                                     size_t size)
 {
@@ -1934,12 +1927,10 @@ static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
     if (unlikely(was_armed)) {
         cpu_x86_drop_breakpoints(env);
     }
-    if (unlikely(env->xstate_bv & XSTATE_XTILE_DATA_MASK) &&
-        !(saved->xstate_bv & XSTATE_XTILE_DATA_MASK)) {
-        /* tiles in use here, and none in the state that goes in */
-        memset(env->xtiledata, 0, sizeof(env->xtiledata));
-    }
     x86_context_copy(env, saved, context->context_size);
+    if (unlikely(env->xstate_bv & XSTATE_XTILE_CFG_MASK)) {
+        x86_clear_unused_tiles(env);
+    }
     env->dr[7] = x86_dr_value(env, 7, env->dr[7]);
     if (unlikely(carries || (env->dr[7] & 0xff))) {
         cpu_x86_arm_breakpoints(env);

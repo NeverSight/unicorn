@@ -13,7 +13,8 @@
    and the loop instructions against a model; stores beside the code of
    their page. */
 /* Modified by NeverD contributors, 2026-12-26: accesses that reach into the
-   only page known. */
+   only page known.
+   Modified by NeverD contributors, 2026-12-29: the tiles of a new engine. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -21801,6 +21802,98 @@ static void test_x86_amx_config_state_and_control(void)
     OK(uc_close(uc));
 }
 
+/* The tiles of a new engine are empty, whatever its memory held before: in the
+ * image that XSAVE makes, and for instructions once tiles are configured, by
+ * XRSTOR, by the program that has the engine, or by a context. */
+static void test_x86_tiles_of_a_new_engine(void)
+{
+    enum { Saved, Restored, Written, Context, Ways };
+    static const uint8_t xsave[] = {0x0f, 0xae, 0x23};  /* xsave [rbx] */
+    static const uint8_t xrstor[] = {0x0f, 0xae, 0x2b}; /* xrstor [rbx] */
+    static const uint8_t tilestored[] = {
+        0xc4, 0xe2, 0x7a, 0x4b, 0x14, 0x0f, /* tilestored [rdi+rcx],tmm2 */
+    };
+    const uint64_t xsave_pc = code_start;
+    const uint64_t xrstor_pc = code_start + 0x10;
+    const uint64_t tilestored_pc = code_start + 0x20;
+    const uint64_t image = 0x200000, rows = image + 0x3000, stride = 32;
+    uint8_t config[64] = {0};
+    uint8_t tile[1024], got[8192];
+    uc_context *configured;
+    uc_engine *uc;
+    int way, i;
+
+    config[0] = 1;
+    config[16 + 2 * 2] = 16; /* three rows of sixteen bytes */
+    config[48 + 2] = 3;
+    memset(tile, 0x5a, sizeof(tile));
+    test_x86_amx_setup_cpu(&uc, xsave, sizeof(xsave));
+    OK(uc_reg_write(uc, UC_X86_REG_TILECFG, config));
+    OK(uc_context_alloc(uc, &configured));
+    OK(uc_context_save(uc, configured));
+    OK(uc_close(uc));
+
+    for (way = 0; way < Ways; way++) {
+        uint64_t rfbm = way == Saved ? TEST_X86_XSTATE_XTILE_DATA
+                                     : TEST_X86_XSTATE_XTILE_CFG;
+        uint64_t rdx = 0;
+
+        /* The next engine most likely gets the memory of this one. */
+        test_x86_amx_setup_cpu(&uc, xsave, sizeof(xsave));
+        OK(uc_mem_map(uc, image, 0x4000, UC_PROT_ALL));
+        for (i = 0; i < 8; i++) {
+            OK(uc_reg_write(uc, UC_X86_REG_TMM0 + i, tile));
+        }
+        OK(uc_close(uc));
+
+        test_x86_amx_setup_cpu(&uc, xsave, sizeof(xsave));
+        OK(uc_mem_map(uc, image, 0x4000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, xrstor_pc, xrstor, sizeof(xrstor)));
+        OK(uc_mem_write(uc, tilestored_pc, tilestored, sizeof(tilestored)));
+        if (way == Context) {
+            OK(uc_context_restore(uc, configured));
+        }
+        OK(uc_reg_write(uc, UC_X86_REG_RAX, &rfbm));
+        OK(uc_reg_write(uc, UC_X86_REG_RDX, &rdx));
+        OK(uc_reg_write(uc, UC_X86_REG_RBX, &image));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &rows));
+        OK(uc_reg_write(uc, UC_X86_REG_RCX, &stride));
+        if (way == Saved) {
+            memset(got, 0xa5, sizeof(got));
+            OK(uc_mem_write(uc, image + 0xb00, got, sizeof(got)));
+            OK(uc_emu_start(uc, xsave_pc, xsave_pc + sizeof(xsave), 0, 0));
+            OK(uc_mem_read(uc, image + 0xb00, got, sizeof(got)));
+            TEST_CHECK(got[0] == 0 && !memcmp(got, got + 1, sizeof(got) - 1));
+            TEST_MSG("tiles in the image: %02x %02x", got[0], got[8191]);
+            OK(uc_close(uc));
+            continue;
+        }
+        if (way == Restored) {
+            const uint8_t in_use = TEST_X86_XSTATE_XTILE_CFG >> 16;
+
+            OK(uc_mem_write(uc, image + 512 + 2, &in_use, 1));
+            OK(uc_mem_write(uc, image + 0xac0, config, sizeof(config)));
+            OK(uc_emu_start(uc, xrstor_pc, xrstor_pc + sizeof(xrstor), 0, 0));
+        } else if (way == Written) {
+            OK(uc_reg_write(uc, UC_X86_REG_TILECFG, config));
+        }
+        OK(uc_mem_write(uc, rows, tile, 0x100));
+        OK(uc_emu_start(uc, tilestored_pc, tilestored_pc + sizeof(tilestored),
+                        0, 0));
+        OK(uc_mem_read(uc, rows, got, 0x100));
+        for (i = 0; i < 0x100; i++) {
+            const bool stored = i < 3 * 32 && i % 32 < 16;
+
+            if (!TEST_CHECK(got[i] == (stored ? 0 : 0x5a))) {
+                TEST_MSG("way %d, byte %d: %02x", way, i, got[i]);
+                break;
+            }
+        }
+        OK(uc_close(uc));
+    }
+    OK(uc_context_free(configured));
+}
+
 static void test_x86_amx_vex_ignored_extension_bits(void)
 {
     enum {
@@ -23971,6 +24064,7 @@ TEST_LIST = {
      test_x86_apx_evex_full_width_canonical_ranges},
     {"test_x86_amx_config_state_and_control",
      test_x86_amx_config_state_and_control},
+    {"test_x86_tiles_of_a_new_engine", test_x86_tiles_of_a_new_engine},
     {"test_x86_amx_vex_ignored_extension_bits",
      test_x86_amx_vex_ignored_extension_bits},
     {"test_x86_amx_tile_transfer_restart_and_invalid",

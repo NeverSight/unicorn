@@ -24,6 +24,7 @@
  * masked, gathered and state-image operands; the priority of a virtual
  * interrupt and the task priority that holds it back; physical addresses of
  * pages.
+ * Modified by NeverD contributors, 2026-12-29: tiles that are not in use.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -2741,6 +2742,18 @@ void x86_cpu_get_memory_mapping(CPUState *cpu, MemoryMappingList *list);
 
 hwaddr x86_cpu_get_phys_page_attrs_debug(CPUState *cpu, vaddr addr,
                                          MemTxAttrs *attrs);
+
+/* The eight AMX tiles are 8 KiB, and almost no guest touches them. While
+ * XINUSE says that they are in their initial state nobody looks at what is in
+ * XTILEDATA: a new engine has not even cleared it, and a context leaves it
+ * out. This comes before the tiles are configured, which lets instructions
+ * read them, and before an image of them is stored. */
+static inline void x86_clear_unused_tiles(CPUX86State *env)
+{
+    if (!(env->xstate_bv & XSTATE_XTILE_DATA_MASK)) {
+        memset(env->xtiledata, 0, sizeof(env->xtiledata));
+    }
+}
 
 static inline void x86_prepare_exec_flags(CPUX86State *env)
 {

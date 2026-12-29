@@ -12,6 +12,8 @@
  * SYSCALL reported to 64-bit code alone on Intel models, leaves that do not
  * exist, and the second- and third-level cache and the topology in all leaves
  * that describe them; a virtual interrupt waits for the task priority.
+ * Modified by NeverD contributors, 2026-12-29: a new CPU leaves its tiles as
+ * they are.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -4929,9 +4931,10 @@ static void x86_cpu_reset(CPUState *dev)
 
     xcc->parent_reset(s);
 
-    /* cpu_x86_init zeroes the CPU before configuring the model. Nothing
-     * populates the vector and tile files until the engine is live. A
-     * subsequent architectural reset must clear all of them again. */
+    /* cpu_x86_init zeroes the CPU before configuring the model, all but the
+     * tiles, see x86_clear_unused_tiles(). Nothing populates the vector file
+     * until the engine is live. A subsequent architectural reset must clear
+     * all of them again. */
     if (dev->uc->init_done) {
         memset(env, 0, offsetof(CPUX86State, end_reset_fields));
     } else {
@@ -5563,6 +5566,8 @@ static void x86_cpu_common_class_init(struct uc_struct *uc, CPUClass *oc, void *
 
 X86CPU *cpu_x86_init(struct uc_struct *uc)
 {
+    const size_t tiles = offsetof(X86CPU, env.xtiledata);
+    const size_t behind_tiles = tiles + sizeof_field(X86CPU, env.xtiledata);
     X86CPU *cpu;
     CPUState *cs;
     CPUClass *cc;
@@ -5574,8 +5579,11 @@ X86CPU *cpu_x86_init(struct uc_struct *uc)
         return NULL;
     }
     /* All of it but the jump cache, which the first translating run clears,
-     * and what is known of loops, which their translation does. */
-    cpu_zero_new(CPU(cpu), offsetof(X86CPU, loops));
+     * the tiles, see x86_clear_unused_tiles(), and what is known of loops,
+     * which their translation clears. */
+    cpu_zero_new(CPU(cpu), tiles);
+    memset((char *)cpu + behind_tiles, 0,
+           offsetof(X86CPU, loops) - behind_tiles);
 
     if (uc->cpu_model == INT_MAX) {
 #ifdef TARGET_X86_64
