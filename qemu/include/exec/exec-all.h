@@ -14,7 +14,8 @@
  * Modified by NeverD contributors, 2026-12-28: every block has the same
  * cluster; tb_next_page; tlb_place_for, tlb_place_missed, tlb_places_free.
  * Modified by NeverD contributors, 2026-12-29: blocks that run go over to the
- * copy of their page; tb_forget_dropped; tlb_page_alone and tlb_place_counted.
+ * copy of their page; tb_forget_dropped; tlb_page_alone and tlb_place_counted;
+ * indirect branches that are linked.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -494,6 +495,11 @@ struct TranslationBlock {
     uint8_t x86_register_jump;
     uint8_t x86_dispatch_reg;
     bool x86_dispatch_ready;
+    /* Exit zero is an indirect branch that is linked to where it went first,
+     * and what it may still spend on that. */
+    bool x86_learned_exit;
+    uint8_t x86_link_budget;
+#define X86_LINK_BUDGET 64
     bool x86_page_target;
     TranslationBlock *x86_page_next;
 #endif

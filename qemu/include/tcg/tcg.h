@@ -14,7 +14,7 @@
  * page up.
  * Modified by NeverD contributors, 2026-12-29: an exit without a link says
  * which block it leaves; the blocks that were dropped while they ran; the page
- * of code that is open; what a slow path stores and loads.
+ * of code that is open; what a slow path stores and loads; x86_br_same.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -205,6 +205,9 @@ typedef uint64_t TCGRegSet;
 #define TCG_TARGET_HAS_cmpsel_vec       0
 #else
 #define TCG_TARGET_MAYBE_vec            1
+#endif
+#ifndef TCG_TARGET_HAS_x86_br_same
+#define TCG_TARGET_HAS_x86_br_same 0
 #endif
 #ifndef TCG_TARGET_HAS_v64
 #define TCG_TARGET_HAS_v64              0
@@ -818,7 +821,8 @@ struct TCGContext {
     bool halt_at_page_start;
     /* Upper bound on x86 exits that can intersect a cached block. */
     uint64_t x86_last_code_byte;
-    /* Same-page taken edge of the current x86 conditional branch. */
+    /* Where the one conditional jump at the end of an x86 block leads to that
+     * can itself be linked. */
     TCGLabel *x86_cond_exit;
     /* Targets of address-space-dependent x86 jump patches. */
     TranslationBlock *x86_page_targets;

@@ -25,7 +25,8 @@
  *  its segment; which access of generated code remembers its page where.
  *  Modified by NeverD contributors, 2026-12-29: blocks that run go over to the
  *  copy of their page; a block that is dropped while it runs; whether a hook
- *  is told of all accesses, and blocks whose accesses change their way.
+ *  is told of all accesses, and blocks whose accesses change their way;
+ *  indirect branches that are linked.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3277,6 +3278,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tb->x86_loop_icount = 0;
     tb->x86_loop_before = 0;
     tb->x86_register_jump = 0;
+    tb->x86_learned_exit = false;
     tb->x86_dispatch_reg = 0;
     tcg_ctx->x86_dispatch_pc = 0;
     tb->x86_dispatch_ready = false;

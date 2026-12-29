@@ -12,7 +12,7 @@
  * of.
  * Modified by NeverD contributors, 2026-12-29: the block that a new edge comes
  * from; what a run inside a translation leaves; registers of the guest stay in
- * registers over an access.
+ * registers over an access; x86_br_same.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1349,6 +1349,9 @@ bool tcg_op_supported(TCGOpcode op)
 
     case INDEX_op_goto_ptr:
         return TCG_TARGET_HAS_goto_ptr;
+
+    case INDEX_op_x86_br_same:
+        return TCG_TARGET_HAS_x86_br_same;
 
     case INDEX_op_x86_sse:
     case INDEX_op_x86_sse_from:

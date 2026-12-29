@@ -48,6 +48,8 @@
  * VCVTPS2PH by the host; segments of masked, gathered and state-image
  * operands; MXCSR behind a VCVTPS2PH whose store faults; the intercepts of
  * INVD and WBINVD, and the selective one of LMSW.
+ * Modified by NeverD contributors, 2026-12-29: returns are linked to where
+ * they went first, and indirect branches to other pages.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -4109,10 +4111,30 @@ static void gen_check_target_in_T0(DisasContext *s)
     gen_check_target_in_T0_of(s, false);
 }
 
-/* A near indirect branch often keeps the same target. Compare the
- * actual full-width PC on every execution, and let the ordinary direct
- * link machinery own patching and invalidation. In flat memory a register
- * jump can also learn a target on another page. */
+/* To MATCH if the PC in T0 is the one that exit zero is linked to. */
+static void gen_br_learned(DisasContext *s, TCGLabel *match)
+{
+    TCGContext *ctx = s->uc->tcg_ctx;
+    target_ulong *learned = &s->base.tb->x86_linked_pc;
+#if TCG_TARGET_HAS_x86_br_same
+    match->refs++;
+    ctx->x86_cond_exit = match;
+    tcg_gen_op3(ctx, INDEX_op_x86_br_same, tcgv_i64_arg(ctx, s->T0),
+                (uintptr_t)learned, label_arg(match));
+#else
+    TCGv_ptr word = tcg_const_ptr(ctx, learned);
+
+    tcg_gen_ld_tl(ctx, s->tmp0, word, 0);
+    tcg_temp_free_ptr(ctx, word);
+    tcg_gen_brcond_tl(ctx, TCG_COND_EQ, s->T0, s->tmp0, match);
+#endif
+}
+
+/* A near indirect branch or return often keeps the same target. Learn the
+ * first one, compare the actual full-width PC on every execution, and let the
+ * ordinary direct link machinery own patching and invalidation. In flat
+ * memory the target can be on another page. A branch that has asked for links
+ * in vain does not ask for ever: see tb_link_refused. */
 static void gen_near_indirect(DisasContext *s, unsigned register_jump)
 {
     TCGContext *ctx = s->uc->tcg_ctx;
@@ -4123,74 +4145,35 @@ static void gen_near_indirect(DisasContext *s, unsigned register_jump)
     if (s->jmp_opt && !s->cs_base && !s->uc->active_hook_entries &&
         !(s->flags & (HF_RF_MASK | HF_MPX_EN_MASK)) &&
         !(tb_cflags(tb) & ~CF_CLUSTER_MASK)) {
-        TCGLabel *miss = gen_new_label(ctx);
-        TCGLabel *indirect = gen_new_label(ctx);
-        TCGv_ptr source;
+        TCGLabel *match = gen_new_label(ctx);
+        TCGv_ptr source, next;
 
         gen_update_cc_op(s);
         set_cc_op(s, CC_OP_DYNAMIC);
         tb->x86_linked_pc = tb->pc;
         tb->x86_register_jump = register_jump;
-        source = tcg_const_ptr(ctx, tb);
-        tcg_gen_ld_tl(ctx, s->tmp0, source,
-                      offsetof(TranslationBlock, x86_linked_pc));
-        tcg_temp_free_ptr(ctx, source);
-        tcg_gen_brcond_tl(ctx, TCG_COND_NE, s->T0, s->tmp0, miss);
-        tcg_gen_goto_tb(ctx, 0);
-        tcg_gen_exit_tb(ctx, tb, 0);
-
-        gen_set_label(ctx, miss);
+        tb->x86_learned_exit = true;
+        tb->x86_link_budget = X86_LINK_BUDGET;
+        gen_br_learned(s, match);
         /* A predicted target has run before, so it is canonical. */
         if (!s->near_branch_checked) {
             gen_check_branch_target(s);
         }
         source = tcg_const_ptr(ctx, tb);
-        tcg_gen_ld_ptr(ctx, s->ptr0, source,
-                       offsetof(TranslationBlock, jmp_dest));
+        next = tcg_temp_new_ptr(ctx);
+        gen_helper_x86_lookup_or_link(ctx, next, ctx->cpu_env, source);
+        tcg_gen_op1i(ctx, INDEX_op_goto_ptr, tcgv_ptr_arg(ctx, next));
+        tcg_temp_free_ptr(ctx, next);
         tcg_temp_free_ptr(ctx, source);
-        tcg_gen_brcondi_ptr(ctx, TCG_COND_NE, s->ptr0, 0, indirect);
-        if (!register_jump || !x86_can_link_pages(s->uc->cpu)) {
-            tcg_gen_ld_tl(ctx, s->tmp0, ctx->cpu_env,
-                          offsetof(CPUX86State, eip));
-            tcg_gen_andi_tl(ctx, s->tmp0, s->tmp0, TARGET_PAGE_MASK);
-            tcg_gen_brcondi_tl(ctx, TCG_COND_NE, s->tmp0,
-                              tb->pc & TARGET_PAGE_MASK, indirect);
-        }
+
+        gen_set_label(ctx, match);
+        tcg_gen_goto_tb(ctx, 0);
         tcg_gen_exit_tb(ctx, tb, 0);
-        gen_set_label(ctx, indirect);
-    } else if (!s->near_branch_checked) {
-        gen_check_branch_target(s);
+        s->base.is_jmp = DISAS_NORETURN;
+        return;
     }
-    gen_jr(s, s->T0);
-}
-
-/* A leaf often returns to the fallthrough of the block that brought us
- * here. This is a translation-time hint only. Always load the real stack
- * word, commit the stack adjustment and compare the actual return PC.
- * A hit uses TCG's normal same-page chaining and invalidation machinery. */
-static void gen_near_return(DisasContext *s)
-{
-    TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    uintptr_t previous = tcg_tb_from_offset(tcg_ctx, s->uc->cpu->last_tb_offset);
-    const TranslationBlock *caller = (const void *)(previous & ~TB_EXIT_MASK);
-
-    gen_op_jmp_v(tcg_ctx, s->T0);
-    gen_bnd_jmp(s);
-    if (caller && s->jmp_opt && !s->cs_base && !s->uc->active_hook_entries &&
-        !(s->flags & (HF_RF_MASK | HF_MPX_EN_MASK)) &&
-        !(tb_cflags(s->base.tb) & ~CF_CLUSTER_MASK) &&
-        !(tb_cflags(caller) & (CF_INVALID | CF_NOCACHE))) {
-        target_ulong hint = caller->pc + caller->size;
-        if (use_goto_tb(s, hint)) {
-            TCGLabel *indirect = gen_new_label(tcg_ctx);
-
-            gen_update_cc_op(s);
-            set_cc_op(s, CC_OP_DYNAMIC);
-            tcg_gen_brcondi_tl(tcg_ctx, TCG_COND_NE, s->T0, hint, indirect);
-            tcg_gen_goto_tb(tcg_ctx, 0);
-            tcg_gen_exit_tb(tcg_ctx, s->base.tb, 0);
-            gen_set_label(tcg_ctx, indirect);
-        }
+    if (!s->near_branch_checked) {
+        gen_check_branch_target(s);
     }
     gen_jr(s, s->T0);
 }
@@ -22186,7 +22169,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         gen_check_branch_limit_in_T0(s, dflag, 0);
         gen_stack_update(s, val + (1 << ot));
         /* Note that gen_pop_T0 uses a zero-extending load.  */
-        gen_near_return(s);
+        gen_near_indirect(s, 0);
         break;
     case 0xc3: /* ret */
         dflag = near_branch_dflag(s, env, dflag);
@@ -22195,7 +22178,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         gen_check_branch_limit_in_T0(s, dflag, 0);
         gen_pop_update(s, ot);
         /* Note that gen_pop_T0 uses a zero-extending load.  */
-        gen_near_return(s);
+        gen_near_indirect(s, 0);
         break;
     case 0xca: /* lret im */
         val = x86_lduw_code(env, s);

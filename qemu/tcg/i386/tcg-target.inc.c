@@ -13,7 +13,8 @@
  * destination has the place of a source; accesses ask for the page that they
  * have found lately before they ask the table.
  * Modified by NeverD contributors, 2026-12-29: slow paths store and load the
- * registers of the guest.
+ * registers of the guest; a branch that compares its target with a word of the
+ * block, and is linked itself.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1810,7 +1811,7 @@ static void tcg_out_direct_jump(TCGContext *s, unsigned idx)
      * its own displacement can be the patch site. The following EIP
      * store and exit_tb remain the ordinary unlinked continuation. */
     TCGLabel *l = s->x86_cond_exit;
-    if (idx == 1 && l && l->has_value && l->u.value_ptr == s->code_ptr) {
+    if (l && l->has_value && l->u.value_ptr == s->code_ptr) {
         TCGRelocation *r = QSIMPLEQ_FIRST(&l->relocs);
         if (r && !QSIMPLEQ_NEXT(r, next) && r->type == R_386_PC32 &&
             r->addend == -4 && !((uintptr_t)r->ptr & 3)) {
@@ -3278,6 +3279,15 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         }
         set_jmp_reset_offset(s, a0);
         break;
+#if TCG_TARGET_HAS_x86_br_same
+    case INDEX_op_x86_br_same:
+        /* The jump is aligned to be patched. What that takes goes in front of
+         * the comparison, of seven bytes, which then is one with the jump. */
+        tcg_out_align_jump(s, 7 + 2);
+        tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, a0, -1, a1);
+        tcg_out_jxx(s, JCC_JE, arg_label(a2), 0);
+        break;
+#endif
     case INDEX_op_goto_ptr:
         /* jmp to the given host address (could be epilogue) */
         tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, a0);
@@ -4011,6 +4021,9 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
 
     switch (op) {
     case INDEX_op_goto_ptr:
+#if TCG_TARGET_HAS_x86_br_same
+    case INDEX_op_x86_br_same:
+#endif
         return &r;
 #ifdef TCG_TARGET_SSE_SLOW_PATH
     case INDEX_op_x86_sse:

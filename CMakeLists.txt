@@ -1329,6 +1329,8 @@ if(UNICORN_HAS_X86)
         test_x86_block_icount
         test_strerror
         test_x86_live_code_write
+        test_x86_page_links
+        test_x86_rings
         test_context_parts
         test_x86_mmio_code
         test_x86_loop_targets

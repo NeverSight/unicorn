@@ -6,6 +6,7 @@
  * Modified by NeverD contributors, 2026-12-25: reload_globals.
  * Modified by NeverD contributors, 2026-12-27: x86_sse, x86_ld_vec and their
  * kin.
+ * Modified by NeverD contributors, 2026-12-29: x86_br_same.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -235,6 +236,9 @@ DEF(mulsh_i64, 1, 2, 0, IMPL64 | IMPL(TCG_TARGET_HAS_mulsh_i64))
 /* QEMU specific */
 DEF(insn_start, 0, 0, TLADDR_ARGS * TARGET_INSN_START_WORDS,
     TCG_OPF_NOT_PRESENT)
+/* x86: to a label, if the register has the value of a word near the code */
+DEF(x86_br_same, 0, 1, 2,
+    TCG_OPF_BB_END | TCG_OPF_64BIT | IMPL(TCG_TARGET_HAS_x86_br_same))
 DEF(exit_tb, 0, 0, 1, TCG_OPF_BB_EXIT | TCG_OPF_BB_END)
 DEF(goto_tb, 0, 0, 1, TCG_OPF_BB_EXIT | TCG_OPF_BB_END)
 DEF(goto_ptr, 0, 1, 0,

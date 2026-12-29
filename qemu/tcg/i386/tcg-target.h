@@ -25,8 +25,8 @@
  * Modified by NeverD contributors, 2026-12-27: TCG_TARGET_HAS_x86_sse.
  * Modified by NeverD contributors, 2026-12-28: no 64-bit SHRD; accesses
  * remember their pages.
- * Modified by NeverD contributors, 2026-12-29: registers stay over an
- * access. */
+ * Modified by NeverD contributors, 2026-12-29: registers stay over an access;
+ * x86_br_same. */
 
 #ifndef I386_TCG_TARGET_H
 #define I386_TCG_TARGET_H
@@ -254,6 +254,8 @@ static inline void tb_target_set_jmp_target(uintptr_t tc_ptr,
 /* The slow path of an access stores and loads the registers of the guest. */
 #define TCG_TARGET_KEEPS_REGISTERS
 #ifdef TARGET_I386
+/* A comparison with a word of the block, and one jump to where it is linked. */
+#define TCG_TARGET_HAS_x86_br_same 1
 /* An SSE instruction of an x86 guest is one of the host, in its VEX form. */
 #define TCG_TARGET_HAS_x86_sse          have_avx1
 #define TCG_TARGET_SSE_SLOW_PATH

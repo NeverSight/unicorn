@@ -33,7 +33,8 @@
  *  Modified by NeverD contributors, 2026-12-28: x86 code ends at the limit of
  *  its segment.
  *  Modified by NeverD contributors, 2026-12-29: the block that a new edge
- *  comes from; blocks that were dropped while they ran.
+ *  comes from; blocks that were dropped while they ran; indirect branches ask
+ *  for links only so often.
  */
 
 #include "qemu/osdep.h"
@@ -221,20 +222,46 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
     }
 }
 
+/* The indirect branch at the end of TB has asked for a link that cannot be
+ * made. That takes longer than to look the next block up, and with its budget
+ * used up the branch does nothing else any more: no target matches then, but
+ * the block itself. */
+static inline void tb_link_refused(TranslationBlock *tb, int n)
+{
+#ifdef TARGET_I386
+    enum { Price = 8 };
+
+    if (n || !tb->x86_learned_exit) {
+        return;
+    }
+    if (tb->x86_link_budget > Price) {
+        tb->x86_link_budget -= Price;
+        return;
+    }
+    tb->x86_link_budget = 0;
+    tb->x86_linked_pc = tb->pc;
+    atomic_or(&tb->jmp_dest[0], 1);
+#endif
+}
+
 static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
                                TranslationBlock *tb_next)
 {
     uintptr_t old;
 #ifdef TARGET_I386
-    bool cross = (tb->x86_register_jump || tb->x86_dispatch_reg) &&
-                 ((tb->pc ^ tb_next->pc) & TARGET_PAGE_MASK);
+    /* Direct jumps do not leave the pages of the block. */
+    const bool learned = !n && tb->x86_learned_exit;
+    const bool cross = (learned || (n <= 1 && tb->x86_dispatch_reg)) &&
+                       ((tb->pc ^ tb_next->pc) & TARGET_PAGE_MASK);
 
     /* A block can outlive the address space in which it was translated.
      * Check again at installation. tb_find already excludes a destination
      * that spans pages or implements a short budget tail. */
     if (cross && (tb->page_addr[1] != -1 ||
                   (tb_cflags(tb_next) & (CF_NOCACHE | CF_UC_EXIT)) ||
+                  (learned && !tb->x86_link_budget) ||
                   !x86_can_link_pages(cpu))) {
+        tb_link_refused(tb, n);
         return;
     }
 #endif
@@ -261,6 +288,10 @@ static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
             !(tb_cflags(tb_next) & ~CF_CLUSTER_MASK);
     } else if (!n || tb->x86_dispatch_reg) {
         tb->x86_linked_pc = tb_next->pc;
+    }
+    /* Every flush of the TLB takes such a link away. */
+    if (learned && cross && !tb->x86_register_jump) {
+        tb->x86_link_budget--;
     }
     if (cross && !tb_next->x86_page_target) {
         TCGContext *s = cpu->uc->tcg_ctx;
@@ -364,6 +395,9 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
      * enough allowance for the entire block. */
     if (tb->page_addr[1] != -1 ||
         ((cf_mask & CF_UC_COUNT) && (tb_cflags(tb) & CF_COUNT_MASK))) {
+        if (last_tb) {
+            tb_link_refused(last_tb, tb_exit);
+        }
         last_tb = NULL;
     }
     /* See if we can patch the calling TB. */
