@@ -23,6 +23,8 @@
    a load through a twin ASI that reaches the helper traps.
    Modified by NeverD contributors, 2026-12-26: ASI_P is none of SPARC V8,
    and block copies and fills have one form each. */
+/* Modified by NeverD contributors, 2026-12-30: honor UltraSPARC III
+   nonfaulting load traps and use the checked translation exactly once. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -1227,24 +1229,47 @@ uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
     case ASI_SNFL:
         {
             TCGMemOpIdx oi;
+            bool cpu_tlb = cs->cc->tlb_fill == cs->cc->tlb_fill_cpu;
+            bool little = (asi & 8) != 0;
             int idx = (env->pstate & PS_PRIV
                        ? (asi & 1 ? MMU_KERNEL_SECONDARY_IDX : MMU_KERNEL_IDX)
                        : (asi & 1 ? MMU_USER_SECONDARY_IDX : MMU_USER_IDX));
 
             if (cpu_mmu_index(env, false) == MMU_PHYS_IDX) {
-                /* The D-MMU is disabled: there is no translation to miss,
-                   and the load reads memory as any other load does. */
+                /* UltraSPARC III, implementation dependency 117. The
+                 * disabled D-MMU implies TTE.E=1. A virtual TLB replaces
+                 * the CPU's translation and has no such attribute. */
+                if (cpu_tlb && (SPARC_CPU_CLASS(cs->cc)->cpu_def->features &
+                                CPU_FEATURE_DMMU_DISABLED_E)) {
+                    uint64_t sfsr = SFSR_NF_BIT | SFSR_FT_NF_E_BIT | SFSR_E_BIT |
+                                    ((uint64_t)asi << SFSR_ASI_SHIFT);
+                    uint64_t context = env->dmmu.mmu_primary_context;
+
+                    if (asi & 1) {
+                        sfsr |= SFSR_CT_SECONDARY;
+                        context = env->dmmu.mmu_secondary_context;
+                    }
+                    sparc64_record_data_fault(env, addr, context, sfsr);
+                    cpu_raise_exception_ra(env, TT_DFAULT, GETPC());
+                }
                 idx = MMU_PHYS_IDX;
-#ifdef _MSC_VER
-            } else if (cpu_get_phys_page_nofault(env, addr, idx) == 0xffffffffffffffffULL) {
-#else
-            } else if (cpu_get_phys_page_nofault(env, addr, idx) == -1ULL) {
-#endif
+            } else if (cpu_tlb) {
+                MemTxAttrs attrs = { 0 };
+                hwaddr page = cpu_get_phys_page_nofault(env, addr, idx, asi,
+                                                        &attrs);
+
+                if (page == HWADDR_MAX) {
 #ifdef DEBUG_ASI
-                dump_asi("read ", last_addr, asi, size, ret);
+                    dump_asi("read ", last_addr, asi, size, ret);
 #endif
-                /* exception_index is set in get_physical_address_data. */
-                cpu_raise_exception_ra(env, cs->exception_index, GETPC());
+                    cpu_raise_exception_ra(env, cs->exception_index, GETPC());
+                }
+                /* Use the checked translation. A second walk as an ordinary
+                 * load would reject an NFO page. Caching it as an ordinary
+                 * translation would let a later load bypass that check. */
+                addr = page | (addr & ~TARGET_PAGE_MASK);
+                little ^= attrs.byte_swap;
+                idx = MMU_PHYS_IDX;
             }
             oi = make_memop_idx(memop, idx);
             switch (size) {
@@ -1252,21 +1277,21 @@ uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
                 ret = helper_ret_ldub_mmu(env, addr, oi, GETPC());
                 break;
             case 2:
-                if (asi & 8) {
+                if (little) {
                     ret = helper_le_lduw_mmu(env, addr, oi, GETPC());
                 } else {
                     ret = helper_be_lduw_mmu(env, addr, oi, GETPC());
                 }
                 break;
             case 4:
-                if (asi & 8) {
+                if (little) {
                     ret = helper_le_ldul_mmu(env, addr, oi, GETPC());
                 } else {
                     ret = helper_be_ldul_mmu(env, addr, oi, GETPC());
                 }
                 break;
             case 8:
-                if (asi & 8) {
+                if (little) {
                     ret = helper_le_ldq_mmu(env, addr, oi, GETPC());
                 } else {
                     ret = helper_be_ldq_mmu(env, addr, oi, GETPC());

@@ -1,6 +1,8 @@
 /* Modified by NeverD contributors, 2026-12-23: cpu_put_fsr. */
 /* Modified by NeverD contributors, 2026-12-27: a declaration for MSVC; the
    state begins at a cache line. */
+/* Modified by NeverD contributors, 2026-12-30: share D-MMU fault reporting
+   with nonfaulting loads on UltraSPARC III. */
 #ifndef SPARC_CPU_H
 #define SPARC_CPU_H
 
@@ -288,6 +290,7 @@ struct sparc_def_t {
 #define CPU_FEATURE_CACHE_CTRL   (1 << 16)
 #define CPU_FEATURE_POWERDOWN    (1 << 17)
 #define CPU_FEATURE_CASA         (1 << 18)
+#define CPU_FEATURE_DMMU_DISABLED_E (1 << 19) /* TTE.E with D-MMU off */
 
 #ifndef TARGET_SPARC64
 #define CPU_DEFAULT_FEATURES (CPU_FEATURE_FLOAT | CPU_FEATURE_SWAP |  \
@@ -365,6 +368,7 @@ enum {
 #define SFSR_FT_ATOMIC_BIT  (1ULL <<  9)   /* atomic op on noncacheable area */
 #define SFSR_FT_NF_E_BIT    (1ULL <<  8)   /* NF access on side effect area */
 #define SFSR_FT_PRIV_BIT    (1ULL <<  7)   /* privilege violation */
+#define SFSR_E_BIT          (1ULL <<  6)   /* side-effect access */
 #define SFSR_PR_BIT         (1ULL <<  3)   /* privilege mode */
 #define SFSR_WRITE_BIT      (1ULL <<  2)   /* write access mode */
 #define SFSR_OW_BIT         (1ULL <<  1)   /* status overwritten */
@@ -639,6 +643,22 @@ static inline int compare_masked(uint64_t x, uint64_t y, uint64_t mask)
 #define MMU_CONTEXT_BITS 13
 #define MMU_CONTEXT_MASK ((1 << MMU_CONTEXT_BITS) - 1)
 
+static inline void sparc64_record_data_fault(CPUSPARCState *env,
+                                             target_ulong address,
+                                             uint64_t context, uint64_t sfsr)
+{
+    if (env->dmmu.sfsr & SFSR_VALID_BIT) {
+        sfsr |= SFSR_OW_BIT;
+    }
+    if (env->pstate & PS_PRIV) {
+        sfsr |= SFSR_PR_BIT;
+    }
+    env->dmmu.sfsr = sfsr | SFSR_VALID_BIT;
+    env->dmmu.sfar = address;
+    env->dmmu.tag_access = (address & ~(uint64_t)MMU_CONTEXT_MASK) |
+                           (context & MMU_CONTEXT_MASK);
+}
+
 static inline int tlb_compare_context(const SparcTLBEntry *tlb,
                                       uint64_t context)
 {
@@ -656,7 +676,7 @@ void sparc_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
                                      MemTxResult response, uintptr_t retaddr);
 #if defined(TARGET_SPARC64)
 hwaddr cpu_get_phys_page_nofault(CPUSPARCState *env, target_ulong addr,
-                                           int mmu_idx);
+                                 int mmu_idx, int asi, MemTxAttrs *attrs);
 #endif
 
 int cpu_sparc_signal_handler(int host_signum, void *pinfo, void *puc);
