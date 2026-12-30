@@ -17,7 +17,8 @@
    illegal execution state; the registers of the debug architecture; the
    identification registers of the models; the performance counters count; the
    traps to EL2; the generic timers.
-   Modified by NeverD contributors, 2026-12-28: arm_tb_flags. */
+   Modified by NeverD contributors, 2026-12-28: arm_tb_flags.
+   Modified by NeverD contributors, 2026-12-30: AArch32 translation controls. */
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -3526,10 +3527,22 @@ static const ARMCPRegInfo pmsav5_cp_reginfo[] = {
     REGINFO_SENTINEL
 };
 
+/* TTBCR and HTCR name the low word of raw_tcr. Access the whole TCR
+ * from the start of the bank, as for the full-width AArch64 views. */
+static TCR *vmsa_tcr_bank(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    uint8_t *field = raw_ptr(env, ri);
+
+    if (!cpreg_field_is_64bit(ri)) {
+        field -= offsetoflow32(TCR, raw_tcr);
+    }
+    return (TCR *)field;
+}
+
 static void vmsa_ttbcr_raw_write(CPUARMState *env, const ARMCPRegInfo *ri,
                                  uint64_t value)
 {
-    TCR *tcr = raw_ptr(env, ri);
+    TCR *tcr = vmsa_tcr_bank(env, ri);
     int maskshift = extract32(value, 0, 3);
 
     if (!arm_feature(env, ARM_FEATURE_V8)) {
@@ -3563,7 +3576,7 @@ static void vmsa_ttbcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                              uint64_t value)
 {
     ARMCPU *cpu = env_archcpu(env);
-    TCR *tcr = raw_ptr(env, ri);
+    TCR *tcr = vmsa_tcr_bank(env, ri);
 
     if (arm_feature(env, ARM_FEATURE_LPAE)) {
         /* With LPAE the TTBCR could result in a change of ASID
@@ -3578,7 +3591,7 @@ static void vmsa_ttbcr_write(CPUARMState *env, const ARMCPRegInfo *ri,
 
 static void vmsa_ttbcr_reset(CPUARMState *env, const ARMCPRegInfo *ri)
 {
-    TCR *tcr = raw_ptr(env, ri);
+    TCR *tcr = vmsa_tcr_bank(env, ri);
 
     /* Reset both the TCR as well as the masks corresponding to the bank of
      * the TCR being reset.
@@ -3592,7 +3605,7 @@ static void vmsa_tcr_el12_write(CPUARMState *env, const ARMCPRegInfo *ri,
                                uint64_t value)
 {
     ARMCPU *cpu = env_archcpu(env);
-    TCR *tcr = raw_ptr(env, ri);
+    TCR *tcr = vmsa_tcr_bank(env, ri);
 
     /* For AArch64 the A1 bit could result in a change of ASID, so TLB flush. */
     tlb_flush(CPU(cpu));
@@ -5149,7 +5162,7 @@ static const ARMCPRegInfo el2_cp_reginfo[] = {
       .cp = 15, .opc1 = 4, .crn = 2, .crm = 1, .opc2 = 2,
       .type = ARM_CP_ALIAS,
       .access = PL2_RW, .accessfn = access_el3_aa32ns,
-      .fieldoffset = offsetof(CPUARMState, cp15.vtcr_el2) },
+      .fieldoffset = offsetoflow32(CPUARMState, cp15.vtcr_el2) },
     { .name = "VTCR_EL2", .state = ARM_CP_STATE_AA64,
       .opc0 = 3, .opc1 = 4, .crn = 2, .crm = 1, .opc2 = 2,
       .access = PL2_RW,
