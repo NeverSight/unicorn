@@ -1,4 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-30: SPARC32 start address. */
+/* Modified by NeverD contributors, 2026-12-30: SPARC32 start address and
+ * restoration of replaced memory mappings. */
 /* Modified by NeverD contributors, 2026-12-29: preserve code changes across nested
  * runs and track new memory callbacks in a running block. Share requests
  * to refetch code. */
@@ -3863,31 +3864,36 @@ static uc_err uc_restore_latest_snapshot(struct uc_struct *uc)
      * would keep a pointer to it. */
     QTAILQ_FOREACH(subregion, &uc->system_memory->subregions, subregions_link)
     {
-        uc->memory_filter_subregions(subregion, uc->snapshot_level);
+        /* A newer container still needs its original block for unmap. */
+        if (subregion->priority < uc->snapshot_level) {
+            uc->memory_filter_subregions(subregion, uc->snapshot_level);
+        }
     }
     QTAILQ_FOREACH_SAFE(subregion, &uc->system_memory->subregions,
                         subregions_link, subregion_next)
     {
-        if (subregion->priority >= uc->snapshot_level ||
-            (!subregion->terminates && QTAILQ_EMPTY(&subregion->subregions))) {
+        if (subregion->priority >= uc->snapshot_level) {
             uc->memory_unmap(uc, subregion);
         }
     }
 
     for (size_t i = uc->unmapped_regions->len; i-- > 0;) {
         mr = g_array_index(uc->unmapped_regions, MemoryRegion *, i);
-        // same dirty hack as in memory_moveout see qemu/softmmu/memory.c:
-        // the region mapped first has the smallest priority, and is last
-        initial_mr = QTAILQ_LAST(&mr->subregions);
-        if (!initial_mr) {
-            initial_mr = mr;
-        }
         /* same dirty hack as in memory_moveout see qemu/softmmu/memory.c:
          * a region that stays out keeps its level, for an older snapshot */
         level = (intptr_t)mr->container;
 
         if (level < uc->snapshot_level) {
             break;
+        }
+        /* A mapping created and then removed between snapshots has no
+         * place in the older map. Its address may already be in use. */
+        if (mr->priority >= uc->snapshot_level) {
+            mr->container = NULL;
+            mr->destructor(mr);
+            g_free(mr);
+            g_array_remove_range(uc->unmapped_regions, i, 1);
+            continue;
         }
         if (memory_overlap(uc, mr->addr, int128_get64(mr->size))) {
             return UC_ERR_MAP;
@@ -3897,16 +3903,10 @@ static uc_err uc_restore_latest_snapshot(struct uc_struct *uc)
          * moving it in rebuilds: a map with a copy in it would keep a
          * pointer to it. */
         uc->memory_filter_subregions(mr, uc->snapshot_level);
-        if (initial_mr != mr && QTAILQ_EMPTY(&mr->subregions)) {
-            /* everything in the container was newer than the snapshot, and
-             * is freed: the container goes, with no block to map */
-            mr->destructor(mr);
-            g_free(mr);
-            g_array_remove_range(uc->unmapped_regions, i, 1);
-            continue;
-        }
+        /* The original block has the lowest priority and comes last. */
+        initial_mr = QTAILQ_LAST(&mr->subregions);
         uc->memory_movein(uc, mr);
-        mem_map(uc, initial_mr);
+        mem_map(uc, initial_mr ? initial_mr : mr);
         g_array_remove_range(uc->unmapped_regions, i, 1);
     }
     uc->snapshot_level--;

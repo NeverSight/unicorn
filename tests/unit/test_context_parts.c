@@ -2,6 +2,8 @@
  * Licensed under the same terms as the Unicorn unit tests. */
 /* Modified by NeverD contributors, 2026-12-29: compare new and reused AMX
  * contexts after each save. */
+/* Modified by NeverD contributors, 2026-12-30: restore a replaced mapping
+ * after a second snapshot, with and without a copy. */
 #include "unicorn_test.h"
 
 /* uc_context_restore restores the parts UC_CTL_CONTEXT_MODE selects, and
@@ -160,6 +162,55 @@ static void test_context_unmapped_between_snapshots(void)
 static void write_word(uc_engine *uc, uint64_t address, uint32_t word)
 {
     OK(uc_mem_write(uc, address, &word, 4));
+}
+
+/* The newer mapping can be in the map or waiting for a restore. Neither
+ * its original RAM nor a private copy belongs to the older snapshot. */
+static void test_context_replaced_mapping(void)
+{
+    int copy, unmap;
+
+    for (copy = 0; copy < 2; copy++) {
+        for (unmap = 0; unmap < 2; unmap++) {
+            uc_engine *uc = open_engine();
+            uc_context *first, *second;
+            uc_mem_region *regions = NULL;
+            uint32_t count = 0, word;
+
+            TEST_CASE_("copy %d, unmap %d", copy, unmap);
+            OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY));
+            OK(uc_context_alloc(uc, &first));
+            OK(uc_context_alloc(uc, &second));
+            write_word(uc, PAGE, 1);
+            OK(uc_context_save(uc, first));
+            OK(uc_mem_unmap(uc, PAGE, PAGE));
+            OK(uc_mem_map(uc, PAGE, 3 * PAGE, UC_PROT_ALL));
+            write_word(uc, PAGE, 2);
+            OK(uc_context_save(uc, second));
+            if (copy) {
+                write_word(uc, 2 * PAGE, 3);
+            }
+            if (unmap) {
+                OK(uc_mem_unmap(uc, PAGE, 3 * PAGE));
+            }
+            OK(uc_context_restore(uc, first));
+            OK(uc_mem_regions(uc, &regions, &count));
+            TEST_CHECK(count == 1);
+            if (count == 1) {
+                TEST_CHECK(regions[0].begin == PAGE);
+                TEST_CHECK(regions[0].end == 2 * PAGE - 1);
+            }
+            OK(uc_free(regions));
+            check_word(uc, PAGE, 1);
+            uc_assert_err(UC_ERR_READ_UNMAPPED,
+                          uc_mem_read(uc, 2 * PAGE, &word, sizeof(word)));
+            OK(uc_mem_map(uc, 2 * PAGE, PAGE, UC_PROT_ALL));
+            uc_assert_err(UC_ERR_ARG, uc_context_restore(uc, second));
+            OK(uc_context_free(second));
+            OK(uc_context_free(first));
+            OK(uc_close(uc));
+        }
+    }
 }
 
 /* To restore a memory snapshot takes away the memory of those that were saved
@@ -428,6 +479,7 @@ TEST_LIST = {
     {"test_context_unmapped_between_snapshots",
      test_context_unmapped_between_snapshots},
     {"test_context_of_a_later_snapshot", test_context_of_a_later_snapshot},
+    {"test_context_replaced_mapping", test_context_replaced_mapping},
     {"test_context_of_a_closed_engine", test_context_of_a_closed_engine},
     {"test_context_of_the_same_memory", test_context_of_the_same_memory},
     {"test_context_holds_the_state_only", test_context_holds_the_state_only},
