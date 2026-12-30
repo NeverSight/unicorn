@@ -58,7 +58,7 @@ static bool alias_page(uc_engine *uc, uint64_t page, uc_mem_type type,
 
 /* A provider installed after the first access must see the next one.
  * Exercise both a repeated access and a change of direction on that page. */
-static void test_late_data_provider(void)
+static void check_data_provider(bool another_page)
 {
     const uc_prot perms[] = {UC_PROT_READ, UC_PROT_WRITE};
     for (unsigned first = 0; first < 2; ++first) {
@@ -71,6 +71,11 @@ static void test_late_data_provider(void)
             OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
             OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
             OK(uc_mem_map(uc, Alias, Page, UC_PROT_ALL));
+            if (another_page) {
+                uc_hook other;
+                OK(uc_hook_add(uc, &other, UC_HOOK_TLB_FILL, alias_page, &fills,
+                               Alias + Page, Alias + 2 * Page - 1));
+            }
             OK(uc_vmem_translate(uc, Alias + 7, perms[first], &phys));
             TEST_CHECK(phys == Alias + 7);
             OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, alias_page, &fills,
@@ -78,9 +83,20 @@ static void test_late_data_provider(void)
             OK(uc_vmem_translate(uc, Alias + 9, perms[next], &phys));
             TEST_CHECK(phys == Data + 9);
             TEST_CHECK(fills == 1);
+
+            OK(uc_hook_del(uc, hook));
+            OK(uc_vmem_translate(uc, Alias + 11, perms[next], &phys));
+            TEST_CHECK(phys == Alias + 11);
+            TEST_CHECK(fills == 1);
             OK(uc_close(uc));
         }
     }
+}
+
+static void test_late_data_provider(void)
+{
+    check_data_provider(false);
+    check_data_provider(true);
 }
 
 /* A cached identity mapping does not grant access to the underlying RAM. */
