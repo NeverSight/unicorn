@@ -27,7 +27,8 @@
  * remember their pages.
  * Modified by NeverD contributors, 2026-12-29: registers stay over an access;
  * x86_br_same; exits from the middle of a block.
- * Modified by NeverD contributors, 2026-12-30: TCG_TARGET_HAS_x86_lea. */
+ * Modified by NeverD contributors, 2026-12-30: TCG_TARGET_HAS_x86_lea and
+ * unaligned displacements at conditional exits. */
 
 #ifndef I386_TCG_TARGET_H
 #define I386_TCG_TARGET_H
@@ -237,10 +238,14 @@ static inline void tb_target_set_jmp_target(uintptr_t tc_ptr,
  * bits: from now on it is left there where that does not jump, too. */
 static inline void tb_target_leave_at(uintptr_t at)
 {
-    const int32_t offset = *(int32_t *)(at - 4) - 5;
+    uint32_t offset;
 
+    /* Neither displacement has a fixed alignment. The new jump ends
+     * five bytes later and must reach the same target. */
+    memcpy(&offset, (const void *)(at - 4), sizeof(offset));
+    offset -= 5;
     *(uint8_t *)at = 0xe9; /* jmp */
-    *(int32_t *)(at + 1) = offset;
+    memcpy((void *)(at + 1), &offset, sizeof(offset));
 }
 
 /* This defines the natural memory order supported by this
