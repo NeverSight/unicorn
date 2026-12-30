@@ -15,6 +15,8 @@
  * registers over an access; x86_br_same; exits from the middle of a block;
  * loops that keep registers, and the choice of the register that is given up;
  * sets of the registers in use, and preferences that catch up.
+ * Modified by NeverD contributors, 2026-12-30: include both inputs of an
+ * x86 LEA in the address key.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -4046,6 +4048,9 @@ static uint32_t tcg_address_key(TCGContext *s, const TCGOp *op, TCGArg address)
         case INDEX_op_add_i64:
         case INDEX_op_sub_i32:
         case INDEX_op_sub_i64:
+#ifdef TCG_TARGET_HAS_x86_lea
+        case INDEX_op_x86_lea_i64:
+#endif
             from[n++] = op->args[2];
             /* fall through */
         case INDEX_op_mov_i32:

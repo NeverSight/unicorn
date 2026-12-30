@@ -17,6 +17,8 @@
  * block, and is linked itself; exits from the middle of a block; the ends of a
  * loop; no zero extension follows a MOVZX; loads and stores of the CPU state
  * are written at once.
+ * Modified by NeverD contributors, 2026-12-30: emit a single LEA for an
+ * indexed address.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -3516,6 +3518,13 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         }
         break;
 
+#ifdef TCG_TARGET_HAS_x86_lea
+    case INDEX_op_x86_lea_i64:
+        tcg_out_modrm_sib_offset(s, OPC_LEA + P_REXW, a0, a1, a2,
+                                 args[3], (int32_t)args[4]);
+        tcg_out_narrowable(s, start, a0);
+        break;
+#endif
     OP_32_64(add):
         /* For 3-operand addition, use LEA.  */
         if (a0 != a1) {
@@ -4236,6 +4245,14 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
     case INDEX_op_st_i64:
         return &re_r;
 
+#ifdef TCG_TARGET_HAS_x86_lea
+    case INDEX_op_x86_lea_i64:
+        {
+            static const TCGTargetOpDef lea
+                = { .args_ct_str = { "r", "r", "r" } };
+            return &lea;
+        }
+#endif
     case INDEX_op_add_i32:
     case INDEX_op_add_i64:
         return &r_r_re;

@@ -26,7 +26,8 @@
  * Modified by NeverD contributors, 2026-12-28: no 64-bit SHRD; accesses
  * remember their pages.
  * Modified by NeverD contributors, 2026-12-29: registers stay over an access;
- * x86_br_same; exits from the middle of a block. */
+ * x86_br_same; exits from the middle of a block.
+ * Modified by NeverD contributors, 2026-12-30: TCG_TARGET_HAS_x86_lea. */
 
 #ifndef I386_TCG_TARGET_H
 #define I386_TCG_TARGET_H
@@ -265,6 +266,9 @@ static inline void tb_target_leave_at(uintptr_t at)
 #define TCG_TARGET_KEEPS_REGISTERS
 /* A block can have exits in its middle. */
 #define TCG_TARGET_HAS_side_exit 1
+#ifdef TARGET_X86_64
+#define TCG_TARGET_HAS_x86_lea 1
+#endif
 #ifdef TARGET_I386
 /* A comparison with a word of the block, and one jump to where it is linked. */
 #define TCG_TARGET_HAS_x86_br_same 1

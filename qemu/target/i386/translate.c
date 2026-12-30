@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30: indexed addresses on
+ * x86-64 hosts. */
 /* Modified by NeverD contributors, 2026-12-29: record the next exit
  * check after stores and instruction or block callbacks. */
 /* Modified by NeverD contributors, 2026-12-29: a device callback can write
@@ -3548,6 +3550,17 @@ static TCGv gen_lea_modrm_1(DisasContext *s, AddressParts a)
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
     TCGv ea = NULL;
 
+#ifdef TCG_TARGET_HAS_x86_lea
+    /* Only form the offset here. The caller still applies the address
+     * size and segment rules of the guest. */
+    if (a.index >= 0 && a.base >= 0 && (a.scale || a.disp) &&
+        a.disp == (int32_t)a.disp) {
+        tcg_gen_op5ii_i64(tcg_ctx, INDEX_op_x86_lea_i64, s->A0,
+                          tcg_ctx->cpu_regs[a.base], tcg_ctx->cpu_regs[a.index],
+                          a.scale, a.disp);
+        return s->A0;
+    }
+#endif
     if (a.index >= 0) {
         if (a.scale == 0) {
             ea = tcg_ctx->cpu_regs[a.index];

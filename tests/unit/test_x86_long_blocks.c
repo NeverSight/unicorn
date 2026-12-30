@@ -5,6 +5,7 @@
  * its immediate changes in the read callback. */
 /* Modified by NeverD contributors, 2026-12-29: faults in nested loops. */
 /* Modified by NeverD contributors, 2026-12-30: partial register writes. */
+/* Modified by NeverD contributors, 2026-12-30: indexed addresses. */
 #include "unicorn_test.h"
 
 /* While a hook is told of blocks, every jump ends one. Without such a hook the
@@ -558,6 +559,49 @@ static void test_partial_register_writes(void)
         TEST_CHECK(rdx == 255 + 256 * below);
         TEST_CHECK(rsi == (uint16_t)rcx);
     }
+    OK(uc_close(e.uc));
+}
+
+/* LEA keeps the full 64-bit address. Only the two memory operands
+ * wrap at 32 bits. The first LEA also reuses its index as the result. */
+static void test_indexed_addresses(void)
+{
+    static const uint8_t code[] = {
+        0x4f, 0x8d, 0xa4, 0xe5, 0,    0xff,
+        0xff, 0xff,                         /* lea r12,[r13+r12*8-256] */
+        0x31, 0xc0,                         /* xor eax, eax */
+        0x49, 0x8d, 0x54, 0x8c, 0x80,       /* lea rdx,[r12+rcx*4-128] */
+        0x67, 0x41, 0x03, 0x44, 0x8c, 0x80, /* add eax,[r12d+ecx*4-128] */
+        0x67, 0x41, 0x89, 0x84, 0x8c, 0x80,
+        1,    0,    0, /* [r12d+ecx*4+384] = eax */
+        0xff, 0xc9,    /* dec ecx */
+        0x75, 0xe8,    /* jnz to second LEA */
+    };
+    static const uint8_t input[][4] = {{9}, {7}, {5}, {3}};
+    static const uint8_t expected[][4] = {{24}, {15}, {8}, {3}};
+    const uint64_t base = UINT64_C(0x100000000) + Data;
+    const uint64_t r13 = base + 128 + 256 + 8;
+    const uint64_t index = UINT64_MAX;
+    const uint64_t count = sizeof(input) / sizeof(*input);
+    uint64_t r12, rdx, rax;
+    uint8_t sums[sizeof(expected)];
+    Engine e;
+
+    open_engine(&e, true, false, false);
+    OK(uc_mem_write(e.uc, Code, code, sizeof(code)));
+    OK(uc_mem_write(e.uc, Data + 4, input, sizeof(input)));
+    OK(uc_reg_write(e.uc, UC_X86_REG_R13, &r13));
+    OK(uc_reg_write(e.uc, UC_X86_REG_R12, &index));
+    OK(uc_reg_write(e.uc, UC_X86_REG_RCX, &count));
+    OK(uc_emu_start(e.uc, Code, Code + sizeof(code), 0, 0));
+    OK(uc_reg_read(e.uc, UC_X86_REG_R12, &r12));
+    OK(uc_reg_read(e.uc, UC_X86_REG_RDX, &rdx));
+    OK(uc_reg_read(e.uc, UC_X86_REG_RAX, &rax));
+    OK(uc_mem_read(e.uc, Data + 512 + 4, sums, sizeof(sums)));
+    TEST_CHECK(r12 == base + 128);
+    TEST_CHECK(rdx == base + 4);
+    TEST_CHECK(rax == 24);
+    TEST_CHECK(memcmp(sums, expected, sizeof(sums)) == 0);
     OK(uc_close(e.uc));
 }
 
@@ -1419,6 +1463,7 @@ TEST_LIST = {
     {"test_random_programs", test_random_programs},
     {"test_loops_that_clear_upper_halves", test_loops_that_clear_upper_halves},
     {"test_partial_register_writes", test_partial_register_writes},
+    {"test_indexed_addresses", test_indexed_addresses},
     {"test_many_ways_out", test_many_ways_out},
     {"test_hooks_added_later", test_hooks_added_later},
     {"test_inner_loop_carry", test_inner_loop_carry},
