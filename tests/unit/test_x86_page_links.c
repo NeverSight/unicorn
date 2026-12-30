@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * encode branch and arithmetic operands. */
 /* Calls, returns and jumps that lead from one page to another, and what can
  * change between two of them. */
 #include "unicorn_test.h"
@@ -82,13 +84,19 @@ typedef struct Loop {
     uint64_t page, frame; /* what a page fault changes */
 } Loop;
 
+static void store32(uint8_t *p, uint32_t value)
+{
+    value = LEINT32(value);
+    memcpy(p, &value, sizeof(value));
+}
+
 static void write_second(Loop *l, unsigned step)
 {
     /* adc edx, STEP; dec ecx; jnz START */
     uint8_t code[] = {0x83, 0xd2, step, 0xff, 0xc9, 0x0f, 0x85, 0, 0, 0, 0};
     const int32_t back = l->start - (Second + sizeof(code));
 
-    memcpy(code + 7, &back, 4);
+    store32(code + 7, back);
     OK(uc_mem_write(l->uc, Second, code, sizeof(code)));
     l->end = Second + sizeof(code);
 }
@@ -106,8 +114,8 @@ static void write_callee(Loop *l, unsigned step)
 static void open_loop(Loop *l, bool wide, int call, int back)
 {
     const uint8_t compare[] = {0x83, 0xf9, CallCarry}; /* cmp ecx, x */
-    const uint64_t callee = Callee;
-    const int32_t away = Callee - Second;
+    const uint64_t callee = LEINT64(Callee);
+    const uint32_t away = LEINT32(Callee - Second);
     const uint64_t at = Second - calls[call].size;
 
     memset(l, 0, sizeof(*l));
@@ -571,7 +579,7 @@ static void write_function(Program *p, int i)
     int size = 0, n;
 
     code[size++] = 0x05; /* add eax, imm32 */
-    memcpy(code + size, &f->add, 4);
+    store32(code + size, f->add);
     size += 4;
     for (n = 0; n < 3; n++) {
         const int to = n < 2 ? f->calls[n] : f->tail;
@@ -588,14 +596,14 @@ static void write_function(Program *p, int i)
         target = p->f[to].at;
         if (f->by & 1 << n) {
             code[size++] = 0xbb; /* mov ebx, target; call or jmp rbx */
-            memcpy(code + size, &target, 4);
+            store32(code + size, target);
             size += 4;
             code[size++] = 0xff;
             code[size++] = n == 2 ? 0xe3 : 0xd3;
         } else {
             target -= f->at + size + 5;
             code[size++] = n == 2 ? 0xe9 : 0xe8;
-            memcpy(code + size, &target, 4);
+            store32(code + size, target);
             size += 4;
         }
         if (n < 2) {
@@ -656,7 +664,7 @@ static void make_program(Program *p, bool wide)
         write_function(p, i);
     }
     away = p->f[0].at - (MainCode + 5);
-    memcpy(code + 1, &away, 4);
+    store32(code + 1, away);
     OK(uc_mem_write(p->uc, MainCode, code, sizeof(code)));
 }
 

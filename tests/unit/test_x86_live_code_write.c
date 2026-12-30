@@ -1,10 +1,11 @@
+/* Modified by NeverD contributors, 2026-12-30: read EIP at its width. */
 /* Modified by NeverD contributors, 2026-12-29: guest stores and callback
  * edits in the active block. */
 /* Original live code write regression, NeverD contributors, 2026-12-22, of an
  * invalid instruction that is repaired, 2026-12-27, and of a block that is
  * dropped and then writes over itself, 2026-12-28.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 /* uc_mem_write from a callback during a run changes code that has already
  * been translated. A later instruction sees the new bytes without
@@ -46,8 +47,7 @@ static void run_loader(uc_mode mode, const uint8_t *loader, size_t loader_size,
     OK(uc_mem_write(uc, RELOCATED, relocated, relocated_size));
     OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, &r, 1, 0));
     OK(uc_emu_start(uc, LOADER, 0xffff, 0, 0));
-    OK(uc_reg_read(uc, mode == UC_MODE_64 ? UC_X86_REG_RIP : UC_X86_REG_EIP,
-                   &pc));
+    pc = read_word(uc, mode == UC_MODE_64 ? UC_X86_REG_RIP : UC_X86_REG_EIP);
     if (mode == UC_MODE_16) {
         pc &= 0xffff;
     }

@@ -1,8 +1,10 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * encode ring operands in guest order. */
 /* Rings of short blocks of register operations that end with register jumps.
  * Such a block has a guarded form in front of it, and learns where it leads
  * to. Random rings, whose code changes while they run and in between, against
  * an engine that is told of every instruction. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 /* A block moves the address of one that comes later, or of the first one, into
  * its target register, works with the other registers, and jumps there: by
@@ -54,6 +56,7 @@ static int other_register(int one, int two)
 
 static uint8_t *put_dword(uint8_t *p, uint32_t value)
 {
+    value = LEINT32(value);
     memcpy(p, &value, 4);
     return p + 4;
 }
@@ -221,12 +224,12 @@ static void run_ring(uc_engine *uc, const Ring *ring, const State *in,
     int i;
 
     for (i = 0; i < 6; i++) {
-        OK(uc_reg_write(uc, name[i], &in->registers[i]));
+        write_word(uc, name[i], in->registers[i], ring->wide);
     }
     OK(uc_emu_start(uc, in->registers[6], ring->at[RingEnd], 0, 0));
     memset(out, 0, sizeof(*out));
     for (i = 0; i < 8; i++) {
-        OK(uc_reg_read(uc, name[i], &out->registers[i]));
+        out->registers[i] = read_word(uc, name[i]);
     }
     OK(uc_mem_read(uc, Area, out->memory, sizeof(out->memory)));
 }

@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * x86 memory byte order and selector widths. */
 /* The page tables of x86: reserved bits, accessed bits, and instructions that
  * read an operand and write it back. NeverD contributors, 2026-12-28.
  * Licensed under the same terms as the Unicorn unit tests.
@@ -38,6 +40,7 @@ typedef struct {
 
 static void write32(uc_engine *uc, uint64_t address, uint32_t value)
 {
+    value = LEINT32(value);
     OK(uc_mem_write(uc, address, &value, sizeof(value)));
 }
 
@@ -46,7 +49,12 @@ static uint32_t read32(uc_engine *uc, uint64_t address)
     uint32_t value;
 
     OK(uc_mem_read(uc, address, &value, sizeof(value)));
-    return value;
+    return LEINT32(value);
+}
+
+static void write_selector(uc_engine *uc, int id, uint16_t value)
+{
+    OK(uc_reg_write(uc, id, &value));
 }
 
 static void write_register(uc_engine *uc, int id, uint32_t value)
@@ -91,9 +99,9 @@ static uc_engine *setup(uc_cpu_x86 model, bool pae)
     table.base = GDT;
     table.limit = 0x1f;
     OK(uc_reg_write(uc, UC_X86_REG_GDTR, &table));
-    write_register(uc, UC_X86_REG_CS, CODE0);
+    write_selector(uc, UC_X86_REG_CS, CODE0);
     for (i = 0; i < 3; i++) {
-        write_register(uc, data[i], DATA0);
+        write_selector(uc, data[i], DATA0);
     }
     write_register(uc, UC_X86_REG_ESP, STACK);
 
@@ -563,7 +571,7 @@ static void test_x86_read_modify_write_of_read_only_segment(void)
             uc_engine *uc = setup(UC_CPU_X86_QEMU64, false);
             Result r;
 
-            write_register(uc, UC_X86_REG_DS, READ_ONLY);
+            write_selector(uc, UC_X86_REG_DS, READ_ONLY);
             r = run_insn(uc, &insns[i], WINDOW, 0, 0, translated != 0, true);
             TEST_CHECK(r.number == 13 && r.address == 0 && r.cr2 == 0);
             TEST_MSG("%s (%s): exception %d, CR2 is %x", insns[i].name,
@@ -576,7 +584,7 @@ static void test_x86_read_modify_write_of_read_only_segment(void)
             uc_engine *uc = setup(UC_CPU_X86_QEMU64, false);
             Result r;
 
-            write_register(uc, UC_X86_REG_DS, READ_ONLY);
+            write_selector(uc, UC_X86_REG_DS, READ_ONLY);
             r = run_insn(uc, &reading[i], WINDOW, P, 0, translated != 0, true);
             TEST_CHECK(r.number == -1 && r.reads == 1);
             TEST_MSG("%s (%s): exception %d, %d reads", reading[i].name,
@@ -637,6 +645,7 @@ static void test_x86_page_fault_forgets_the_page(void)
             bytes[1] = 0x11 * (first + 1);
             OK(uc_mem_write(uc, DATA + first * 0x1000, bytes, sizeof(bytes)));
             memcpy(&expected[first], bytes + kind, 4);
+            expected[first] = LEINT32(expected[first]);
         }
         write32(uc, LAST, DATA | P);
         OK(uc_mem_write(uc, CODE, code[kind], 9));

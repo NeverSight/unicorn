@@ -1,4 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-30: vector lane order on both host byte orders. */
+/* Modified by NeverD contributors, 2026-12-30:
+ * vector lane order on both host byte orders. */
 /* Original tests of vectors in memory, NeverD contributors, 2026-12-27.
  * Licensed under the same terms as the Unicorn unit tests.
  *
@@ -6,7 +7,7 @@
  * an engine that may move a vector at once and by one whose memory hooks get
  * it in parts. What has to happen follows from the map of the pages, and from
  * the same instruction in the middle of a page. */
-#include "unicorn_test.h"
+#include "test_word.h"
 #include <string.h>
 
 #define LENGTH(a) (sizeof(a) / sizeof((a)[0]))
@@ -126,9 +127,9 @@ static const struct form Forms[] = {
 };
 
 struct state {
-    uint8_t ymm[4][32];
-    uint64_t rax, rdi, pc, flags;
-    uint32_t mxcsr;
+    uint64_t ymm[4][4];
+    uint64_t rax, rdi, pc;
+    uint32_t flags, mxcsr;
 };
 
 static uint64_t Seed;
@@ -157,8 +158,8 @@ static void write_state(uc_engine *UC, uc_mode Mode, struct state *S)
     for (int I = 0; I < 4; I++) {
         OK(uc_reg_write(UC, UC_X86_REG_YMM0 + I, S->ymm[I]));
     }
-    OK(uc_reg_write(UC, Wide ? UC_X86_REG_RAX : UC_X86_REG_EAX, &S->rax));
-    OK(uc_reg_write(UC, Wide ? UC_X86_REG_RDI : UC_X86_REG_EDI, &S->rdi));
+    write_word(UC, Wide ? UC_X86_REG_RAX : UC_X86_REG_EAX, S->rax, Wide);
+    write_word(UC, Wide ? UC_X86_REG_RDI : UC_X86_REG_EDI, S->rdi, Wide);
     OK(uc_reg_write(UC, UC_X86_REG_EFLAGS, &S->flags));
     OK(uc_reg_write(UC, UC_X86_REG_MXCSR, &S->mxcsr));
 }
@@ -171,9 +172,9 @@ static void read_state(uc_engine *UC, uc_mode Mode, struct state *S)
     for (int I = 0; I < 4; I++) {
         OK(uc_reg_read(UC, UC_X86_REG_YMM0 + I, S->ymm[I]));
     }
-    OK(uc_reg_read(UC, Wide ? UC_X86_REG_RAX : UC_X86_REG_EAX, &S->rax));
-    OK(uc_reg_read(UC, Wide ? UC_X86_REG_RDI : UC_X86_REG_EDI, &S->rdi));
-    OK(uc_reg_read(UC, Wide ? UC_X86_REG_RIP : UC_X86_REG_EIP, &S->pc));
+    S->rax = read_word(UC, Wide ? UC_X86_REG_RAX : UC_X86_REG_EAX);
+    S->rdi = read_word(UC, Wide ? UC_X86_REG_RDI : UC_X86_REG_EDI);
+    S->pc = read_word(UC, Wide ? UC_X86_REG_RIP : UC_X86_REG_EIP);
     OK(uc_reg_read(UC, UC_X86_REG_EFLAGS, &S->flags));
     OK(uc_reg_read(UC, UC_X86_REG_MXCSR, &S->mxcsr));
 }
@@ -676,10 +677,10 @@ static void test_x86_vector_own_code(void)
         } while (!(F->flags & Store));
         random_state(&State);
         /* INC RBX has three bytes, so words of four with a NOP. */
-        for (unsigned I = 0; I < sizeof(State.ymm); I += 4) {
-            static const uint8_t Inc[] = {0x48, 0xff, 0xc3, 0x90};
-
-            memcpy((uint8_t *)State.ymm + I, Inc, 4);
+        for (unsigned I = 0; I < LENGTH(State.ymm); I++) {
+            for (unsigned J = 0; J < LENGTH(State.ymm[I]); J++) {
+                State.ymm[I][J] = UINT64_C(0x90c3ff4890c3ff48);
+            }
         }
         memset(Bytes, 0x90, sizeof(Bytes));
         memcpy(Bytes, F->bytes, F->length);

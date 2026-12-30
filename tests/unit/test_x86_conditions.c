@@ -1,8 +1,9 @@
 /* Modified by NeverD contributors, 2026-12-30: overflow after INC. */
+/* Modified by NeverD contributors, 2026-12-30: EFLAGS width and jump byte order. */
 /* Original tests of the conditions of x86 behind the instructions that set
  * flags, NeverD contributors, 2026-12-28. Licensed under the same terms as the
  * Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 /* Every condition behind every kind of instruction, asked by SETcc, Jcc and
  * CMOVcc, next to the instruction or in another block, and with instructions in
@@ -391,7 +392,7 @@ static void make_stub(Stub *s, uint64_t at, int op, int log, int count, int cc,
             break;
         }
     }
-    distance = End - (uint32_t)(at + s->size + 5);
+    distance = LEINT32(End - (uint32_t)(at + s->size + 5));
     put_byte(s, 0xe9);
     put(s, (const char *)&distance, 4);
 }
@@ -429,13 +430,12 @@ static void check_stub(uc_engine *uc, uint64_t at, int op, int log, int count,
     o = outcome_of(op, bits, in[0], op >= Shift && op < ShiftByCL ? count : b,
                    (unsigned)in[8]);
     for (i = 0; i < 9; i++) {
-        OK(uc_reg_write(uc, names[i], &in[i]));
+        write_word(uc, names[i], in[i], names[i] != UC_X86_REG_EFLAGS);
     }
     OK(uc_reg_write(uc, UC_X86_REG_RSP, &stack));
     OK(uc_emu_start(uc, at, until, 0, 0));
     for (i = 0; i < 9; i++) {
-        reg[i] = 0;
-        OK(uc_reg_read(uc, names[i], &reg[i]));
+        reg[i] = read_word(uc, names[i]);
     }
     if (op != Cmp && op != Test) {
         TEST_CHECK((reg[0] & mask) == o.result);

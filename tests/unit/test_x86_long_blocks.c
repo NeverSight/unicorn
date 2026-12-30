@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * match register and memory widths. */
 /* Original tests of x86 code that is translated beyond conditional jumps, and
  * of loops, NeverD contributors, 2026-12-28. Licensed under the same terms as
  * the Unicorn unit tests. */
@@ -6,7 +8,7 @@
 /* Modified by NeverD contributors, 2026-12-29: faults in nested loops. */
 /* Modified by NeverD contributors, 2026-12-30: partial register writes. */
 /* Modified by NeverD contributors, 2026-12-30: indexed addresses. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 /* While a hook is told of blocks, every jump ends one. Without such a hook the
  * translation goes on behind conditional jumps, and a loop can stay in it for
@@ -68,16 +70,13 @@ static void on_access(uc_engine *uc, uc_mem_type type, uint64_t address,
     add_to_sum(e, address << 8 | size << 4 | type);
     add_to_sum(e, type == UC_MEM_WRITE ? value : 0);
     for (i = 0; i < 4; i++) {
-        reg = 0;
-        OK(uc_reg_read(uc, regs[i], &reg));
+        reg = read_word(uc, regs[i]);
         add_to_sum(e, reg);
     }
-    reg = 0;
-    OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &reg));
-    add_to_sum(e, reg);
+    add_to_sum(e, read_word(uc, UC_X86_REG_EFLAGS));
     if (e->meddles && e->accesses % 5 == 0) {
         reg = e->sum & 0xffff;
-        OK(uc_reg_write(uc, regs[e->accesses % 4], &reg));
+        write_word(uc, regs[e->accesses % 4], reg, e->wide);
     }
     if (e->stops && e->accesses % 7 == 0) {
         OK(uc_emu_stop(uc));
@@ -349,16 +348,14 @@ static void check_program(Engine *e, const Program *p, uint64_t start,
             e[k].sum = number;
             OK(uc_mem_write(e[k].uc, Data, data, Size));
             for (i = 0; i < count - 2; i++) {
-                OK(uc_reg_write(e[k].uc, regs[i], &value[i]));
+                write_word(e[k].uc, regs[i], value[i], p->wide);
             }
-            reg[k][0] = 0x202;
-            OK(uc_reg_write(e[k].uc, UC_X86_REG_EFLAGS, &reg[k][0]));
+            write_word(e[k].uc, UC_X86_REG_EFLAGS, 0x202, false);
             err[k] = uc_emu_start(e[k].uc, start, End, 0, 0);
             while (e[k].stops && err[k] == UC_ERR_OK) {
                 /* where it was stopped, on it goes */
-                uint64_t at = 0;
+                uint64_t at = read_word(e[k].uc, regs[count - 2]);
 
-                OK(uc_reg_read(e[k].uc, regs[count - 2], &at));
                 if (at == End) {
                     break;
                 }
@@ -367,7 +364,7 @@ static void check_program(Engine *e, const Program *p, uint64_t start,
             }
             memset(reg[k], 0, sizeof(reg[k]));
             for (i = 0; i < count; i++) {
-                OK(uc_reg_read(e[k].uc, regs[i], &reg[k][i]));
+                reg[k][i] = read_word(e[k].uc, regs[i]);
             }
             OK(uc_mem_read(e[k].uc, Data, got[k], Size));
         }
@@ -609,7 +606,7 @@ static void test_indexed_addresses(void)
 static void test_many_ways_out(void)
 {
     enum { Ways = 60, Out = Code + 0x800, Way = 0x10 };
-    uint64_t flags = 0;
+    uint32_t flags = 0;
     int turn, way;
     Engine e;
 
@@ -617,8 +614,8 @@ static void test_many_ways_out(void)
     for (way = 0; way < Ways; way++) {
         const uint64_t at = Code + 9 * way, out = Out + Way * way;
         uint8_t code[10] = {0x83, 0xf9, way, 0x0f, 0x84};
-        const uint32_t distance = out - (at + 9);
-        uint32_t back = End - (out + 10);
+        const uint32_t distance = LEINT32(out - (at + 9));
+        uint32_t back = LEINT32(End - (out + 10));
 
         /* cmp ecx, way; je out */
         memcpy(code + 5, &distance, 4);
@@ -655,7 +652,7 @@ static void put_branches(uc_engine *uc)
     static const uint8_t code[] = "\x83\xf9\x05\x72\x0f\xff\xc0\x83\xf9\x09"
                                   "\x73\x08\xba\x55\x00\x00\x00\x83\xc0\x02"
                                   "\xe9";
-    const uint32_t distance = End - (Leave + 5);
+    const uint32_t distance = LEINT32(End - (Leave + 5));
 
     OK(uc_mem_write(uc, Code, code, sizeof(code) - 1));
     OK(uc_mem_write(uc, Leave + 1, &distance, 4));
@@ -880,7 +877,7 @@ static void test_code_behind_a_jump_changes(void)
     static const uint8_t jumps[] = "\x83\xf9\x05\x72\x0a\xba\x33\x00\x00\x00"
                                    "\xe9\x00\x00\x00\x00\xba\x44\x00\x00\x00"
                                    "\xe9";
-    const uint32_t distance = End - (Code + 0x100 + 17);
+    const uint32_t distance = LEINT32(End - (Code + 0x100 + 17));
     uint64_t rdi, rdx = 0;
     Engine e;
     int i, k;
@@ -908,7 +905,7 @@ static void test_code_behind_a_jump_changes(void)
      * where a jump goes to */
     OK(uc_mem_write(e.uc, Code + 0x200, jumps, sizeof(jumps) - 1));
     for (i = 0; i < 2; i++) {
-        const uint32_t to_end = End - (Code + 0x200 + 15 + 10 * i);
+        const uint32_t to_end = LEINT32(End - (Code + 0x200 + 15 + 10 * i));
 
         OK(uc_mem_write(e.uc, Code + 0x200 + 11 + 10 * i, &to_end, 4));
     }
@@ -993,7 +990,7 @@ static void test_stores_into_parts(void)
         const bool wide = i & 1, list = i & 2, hooked = i & 4;
         const unsigned loop = i >> 3, size = loops[loop].size;
         const unsigned stores = loops[loop].stores;
-        const uint32_t distance = End - (Code + size + 4);
+        const uint32_t distance = LEINT32(End - (Code + size + 4));
         const uint32_t esi = Code + 1, edi = Code + loops[loop].second;
         unsigned told = 0;
         uc_hook hook;
@@ -1056,7 +1053,8 @@ static void test_a_loop_dropped_in_its_turn(void)
 
     for (unsigned i = 0; i < 2; i++) {
         const uint32_t edx = 0x55, other = 0x1234567;
-        uint32_t distance = End - (Loop + sizeof(loop) - 1 + 4);
+        const uint32_t data = LEINT32(other);
+        uint32_t distance = LEINT32(End - (Loop + sizeof(loop) - 1 + 4));
         unsigned told = 0;
         uc_engine *uc;
         uc_hook hook;
@@ -1067,8 +1065,8 @@ static void test_a_loop_dropped_in_its_turn(void)
         OK(uc_mem_map(uc, End, 0x1000, UC_PROT_ALL));
         OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, on_turn_of_loop, &told,
                        Data, Data + 3));
-        OK(uc_mem_write(uc, Data + 4, &other, 4));
-        OK(uc_mem_write(uc, Data + 0x804, &other, 4));
+        OK(uc_mem_write(uc, Data + 4, &data, 4));
+        OK(uc_mem_write(uc, Data + 0x804, &data, 4));
         OK(uc_mem_write(uc, Loop, loop, sizeof(loop) - 1));
         OK(uc_mem_write(uc, Loop + sizeof(loop) - 1, &distance, 4));
         OK(uc_reg_write(uc, UC_X86_REG_EDX, &edx));
@@ -1085,11 +1083,11 @@ static void test_a_loop_dropped_in_its_turn(void)
             second = size + 4;
             memcpy(code + size + 8, "\x01\xd0\xe9", 3);
             size += 10;
-            distance = size - 8;
+            distance = LEINT32(size - 8);
             memcpy(code + 4, &distance, 4);
-            distance = size - (second + 4);
+            distance = LEINT32(size - (second + 4));
             memcpy(code + second, &distance, 4);
-            distance = End - (Code + size + 5);
+            distance = LEINT32(End - (Code + size + 5));
             memcpy(code + size + 1, &distance, 4);
             OK(uc_mem_write(uc, Code, code, size + 5));
             OK(uc_reg_write(uc, UC_X86_REG_ECX, &turns));
@@ -1112,6 +1110,7 @@ static void test_a_loop_dropped_in_its_turn(void)
                 OK(uc_reg_read(uc, UC_X86_REG_EBX, &ebx));
                 OK(uc_reg_read(uc, UC_X86_REG_ECX, &ecx));
                 OK(uc_mem_read(uc, edi, &sum, 4));
+                sum = LEINT32(sum);
                 TEST_CHECK(told == watched * Turns && ecx == 0 &&
                            sum == Turns * n && ebx == (1 ^ edx ^ other));
                 TEST_MSG("%d bits, %u, %u: %u turns told, %u left, sum %u, %x",
@@ -1127,7 +1126,7 @@ enum { PF = 4, ZF = 0x40, SF = 0x80 };
 /* These flags of an instruction whose result is VALUE */
 static void check_flags(uc_engine *uc, uint32_t value)
 {
-    uint64_t flags = 0;
+    uint32_t flags = 0;
     unsigned right = PF, i;
 
     for (i = 0; i < 8; i++) {
@@ -1201,7 +1200,7 @@ static void test_a_loop_and_its_callback(void)
 {
     /* 1: mov eax, [rdi]; add ebx, 1; dec ecx; jne 1b; jmp End */
     static const uint8_t code[] = "\x8b\x07\x83\xc3\x01\xff\xc9\x75\xf7\xe9";
-    const uint32_t distance = End - (Code + 14);
+    const uint32_t distance = LEINT32(End - (Code + 14));
     const uint64_t zero = 0, rdi = Data;
     Change c;
     int i;
@@ -1321,7 +1320,7 @@ static void test_what_a_callback_changes_behind_a_branch(void)
 
     b.page = memory + 0x1000 - (uintptr_t)memory % 0x1000;
     for (i = 0; i < 4 * WaysBehind; i++) {
-        const uint32_t distance = End - (Code + loops[i % 2].size + 4);
+        const uint32_t distance = LEINT32(End - (Code + loops[i % 2].size + 4));
         uint64_t rbx = 0, rcx = 0, rip = 0;
         uc_context *context;
         uc_hook hook;
@@ -1428,33 +1427,33 @@ static void test_loop_and_a_timer(void)
 
     for (i = 0; i < 8; i++) {
         const bool plain = i / 2 % 2 == 0;
-        uint64_t rax = 0, rbx = 0, rdx = 0, rip = 0, time = 20000;
-        uint32_t turns;
+        uint64_t time = 20000;
+        uint32_t eax = 0, ebx = 0, edx = 0, eip = 0, turns;
         Engine e;
 
         open_engine(&e, i % 2, false, i > 3);
         OK(uc_mem_write(e.uc, Code, plain ? code : other,
                         plain ? sizeof(code) - 1 : sizeof(other) - 1));
-        OK(uc_reg_write(e.uc, UC_X86_REG_EAX, &rax));
-        OK(uc_reg_write(e.uc, UC_X86_REG_EBX, &rbx));
-        OK(uc_reg_write(e.uc, UC_X86_REG_EDX, &rdx));
+        OK(uc_reg_write(e.uc, UC_X86_REG_EAX, &eax));
+        OK(uc_reg_write(e.uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_write(e.uc, UC_X86_REG_EDX, &edx));
         /* A slow host may need more than that for the first turn. */
-        for (; rax == 0 && time < 10000000; time *= 4) {
+        for (; eax == 0 && time < 10000000; time *= 4) {
             OK(uc_emu_start(e.uc, Code, End, time, 0));
-            OK(uc_reg_read(e.uc, UC_X86_REG_EAX, &rax));
+            OK(uc_reg_read(e.uc, UC_X86_REG_EAX, &eax));
         }
-        OK(uc_reg_read(e.uc, UC_X86_REG_EBX, &rbx));
-        OK(uc_reg_read(e.uc, UC_X86_REG_EDX, &rdx));
-        OK(uc_reg_read(e.uc, UC_X86_REG_EIP, &rip));
+        OK(uc_reg_read(e.uc, UC_X86_REG_EBX, &ebx));
+        OK(uc_reg_read(e.uc, UC_X86_REG_EDX, &edx));
+        OK(uc_reg_read(e.uc, UC_X86_REG_EIP, &eip));
         /* at the start of a turn, or behind the jump in the middle */
-        turns = (uint32_t)rax - (!plain && rip == Code + 6);
-        TEST_CHECK(turns > 0 && (uint32_t)rbx == turns);
-        TEST_CHECK((uint32_t)rdx ==
+        turns = eax - (!plain && eip == Code + 6);
+        TEST_CHECK(turns > 0 && ebx == turns);
+        TEST_CHECK(edx ==
                    (uint32_t)((uint64_t)turns * (turns + 1ull) / 2));
-        TEST_CHECK(rip == Code || (!plain && rip == Code + 6));
-        TEST_MSG("%u turns, %u, %x, at %x", turns, (unsigned)rbx, (unsigned)rdx,
-                 (unsigned)rip);
-        check_flags(e.uc, rip == Code ? rbx : rax);
+        TEST_CHECK(eip == Code || (!plain && eip == Code + 6));
+        TEST_MSG("%u turns, %u, %x, at %x", turns, (unsigned)ebx, (unsigned)edx,
+                 (unsigned)eip);
+        check_flags(e.uc, eip == Code ? ebx : eax);
         OK(uc_close(e.uc));
     }
 }

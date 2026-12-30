@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * check x86 stores in guest byte order. */
 /* Modified by NeverD contributors, 2026-12-29: require a single notification. */
 /* Independently authored regressions for committed RAM write observations. */
 #include "unicorn_test.h"
@@ -23,24 +25,25 @@ static void observe(uc_engine *uc, uc_mem_type type, uint64_t address,
     TEST_CHECK(address == o->address);
     TEST_CHECK(size == o->size);
     TEST_CHECK((uint64_t)value == o->value);
-    uint64_t actual = 0;
-    OK(uc_mem_read(uc, address, &actual, size));
-    TEST_CHECK(actual == o->value);
+    uint32_t actual = 0;
+    OK(uc_mem_read(uc, address, &actual, sizeof(actual)));
+    TEST_CHECK(LEINT32(actual) == o->value);
 }
 
 static void run_store(const uint8_t *code, size_t length, uint64_t destination,
-                      uint64_t initial, uint64_t value, bool prehook,
+                      uint32_t initial, uint64_t value, bool prehook,
                       unsigned protection, uc_err expected)
 {
     uc_engine *uc;
     uc_hook hook;
+    const uint32_t before = LEINT32(initial);
     struct Observation o = {0, 0, destination, value, 4};
     OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
     OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
     OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_ALL));
     OK(uc_mem_write(uc, Code, code, length));
     if (destination >= Data)
-        OK(uc_mem_write(uc, destination, &initial, 4));
+        OK(uc_mem_write(uc, destination, &before, sizeof(before)));
     if (protection != UC_PROT_ALL)
         OK(uc_mem_protect(uc, Data + Page, Page, protection));
     OK(uc_reg_write(uc, UC_X86_REG_RDI, &destination));
@@ -54,9 +57,9 @@ static void run_store(const uint8_t *code, size_t length, uint64_t destination,
     TEST_MSG("pre-store callbacks: %u, committed callbacks: %u, PC: %llx", o.before,
              o.after, (unsigned long long)pc);
     if (expected != UC_ERR_OK) {
-        uint64_t actual = 0;
-        OK(uc_mem_read(uc, destination, &actual, 4));
-        TEST_CHECK(actual == initial);
+        uint32_t actual = 0;
+        OK(uc_mem_read(uc, destination, &actual, sizeof(actual)));
+        TEST_CHECK(actual == before);
     }
     if (destination < Data) {
         TEST_CHECK(o.before == (prehook ? 1 : 0));
