@@ -7,7 +7,8 @@
  * the CPU state begins at a cache line.
  * Modified by NeverD contributors, 2026-12-28: the pages that accesses of
  * generated code have found lately.
- * Modified by NeverD contributors, 2026-12-29: runs of pages.
+ * Modified by NeverD contributors, 2026-12-29: runs of pages and the
+ * bytes scanned during TLB flushes.
  *
  * Copyright (c) 2003 Fabrice Bellard
  *
@@ -182,8 +183,8 @@ typedef struct CPUTLBDesc {
      */
     target_ulong large_page_addr;
     target_ulong large_page_mask;
-    /* host time (in ns) at the beginning of the time window */
-    int64_t window_begin_ns;
+    /* Bytes of slot marks scanned during consecutive sparse flushes. */
+    uint64_t window_scan_bytes;
     /* maximum number of entries observed in the window */
     size_t window_max_entries;
     /* what is in use, in the table and in the victim table */

@@ -1,9 +1,8 @@
 /* Original tests of programs that use more pages than the TLB has slots for at
  * first, and of pages that share a slot, NeverD contributors, 2026-12-27.
- * Modified by NeverD contributors, 2026-12-29: grouped TLB slots.
+ * Modified by NeverD contributors, 2026-12-29: grouped TLB slots and resizing.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "access_targets.h"
-#include <time.h>
 
 enum {
     Near = 0x100000,   /* pages in a row */
@@ -198,38 +197,60 @@ static void test_flush_grouped_slots(void)
     }
 }
 
-/* A TLB of 64 slots, which is what a flush leaves of one of which little has
- * been used for a tenth of a second. */
+/* Ten pages, 64 pages apart, fit in the expanded table. After enough
+ * sparse flushes they compete for one slot and the eight victim entries.
+ * Walk them twice to tell these cases apart by their refill counts. */
+static unsigned count_refills(uc_engine *uc, const struct access *a,
+                              size_t distance, unsigned count)
+{
+    unsigned fills = 0;
+    uc_hook hook;
+
+    OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, on_fill, &fills, First,
+                   First + count * distance));
+    for (unsigned i = 0; i < 2 * count; ++i) {
+        OK(run(uc, a, false, First + (i % count) * distance));
+    }
+    OK(uc_hook_del(uc, hook));
+    return fills;
+}
+
 static void test_small_tlb(void)
 {
-    uc_engine *engines[LENGTH(accesses)] = {NULL};
-    clock_t end;
+    enum { Expanded = 640, Stride = 64, Competing = 10, Flushes = 512 };
 
     FOREACH_ACCESS(a)
     {
         uc_engine *uc;
+        size_t page_size;
+        unsigned fills;
 
         if (a > accesses && a->arch == a[-1].arch) {
-            continue; /* One of each: they are open at the same time. */
-        }
-        uc = open_with_pages(a, true);
-        engines[a - accesses] = uc;
-        OK(run(uc, a, false, Near));
-        OK(run(uc, a, false, Near + Size));
-    }
-    end = clock() + CLOCKS_PER_SEC / 8;
-    while (clock() < end) {}
-    FOREACH_ACCESS(a)
-    {
-        uc_engine *uc = engines[a - accesses];
-        size_t page_size;
-
-        if (!uc) {
             continue;
         }
-        OK(uc_ctl_flush_tlb(uc));
+        uc = open_with_pages(a, true);
         OK(uc_query(uc, UC_QUERY_PAGE_SIZE, &page_size));
-        share_slots(uc, a, 64 * (uint64_t)page_size);
+        for (unsigned i = 0; i < Expanded; ++i) {
+            OK(run(uc, a, false, First + i * page_size));
+        }
+        OK(uc_ctl_flush_tlb(uc));
+        fills = count_refills(uc, a, Stride * page_size, Competing);
+        TEST_CHECK(fills == Competing);
+        TEST_MSG("%s, expanded table, %u translations", a->name, fills);
+
+        /* At most 64 bytes per entry and one bit per slot. After 512
+         * flushes the scans have covered the size of the table. */
+        OK(uc_ctl_flush_tlb(uc));
+        for (unsigned i = 0; i < Flushes; ++i) {
+            OK(run(uc, a, false, Near));
+            OK(run(uc, a, false, Near + Size));
+            OK(uc_ctl_flush_tlb(uc));
+        }
+        fills = count_refills(uc, a, Stride * page_size, Competing);
+        TEST_CHECK(fills == 2 * Competing);
+        TEST_MSG("%s, reduced table, %u translations", a->name, fills);
+        OK(uc_ctl_flush_tlb(uc));
+        share_slots(uc, a, Stride * page_size);
         OK(uc_close(uc));
     }
 }

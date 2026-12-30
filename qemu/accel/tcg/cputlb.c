@@ -1,7 +1,8 @@
 /* Modified by NeverD contributors, 2026-12-29: canonical page crossings, stores
  * into code, and callback flags on faults and first device accesses.
  * Check for translated code before trapping a first write. Clear the
- * marked TLB slots in a single pass. */
+ * marked TLB slots in a single pass. Size the table by the work of
+ * flushing it. */
 /*
  *  Common CPU TLB handling
  *
@@ -233,101 +234,56 @@ static void tlb_clear_used(CPUTLBDesc *desc, CPUTLBDescFast *fast)
     }
 }
 
-static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
-                             size_t max_entries)
+static void tlb_window_reset(CPUTLBDesc *desc)
 {
-    desc->window_begin_ns = ns;
-    desc->window_max_entries = max_entries;
+    desc->window_scan_bytes = 0;
+    desc->window_max_entries = 0;
 }
 
-/**
- * tlb_mmu_resize_locked() - perform TLB resize bookkeeping; resize if necessary
- * @desc: The CPUTLBDesc portion of the TLB
- * @fast: The CPUTLBDescFast portion of the same TLB
+/* Size the table according to guest activity. Using host time can make
+ * a pause change which guest accesses call a TLB fill hook. Grow after a
+ * busy flush. Before shrinking, wait until the scans in tlb_clear_used()
+ * have covered as many bytes as initializing the table again would cost.
  *
- * Called with tlb_lock_held.
- *
- * We have two main constraints when resizing a TLB: (1) this is done
- * on a TLB flush only, which means we do not control how
- * frequently the resizing can occur (what a program needs that does not
- * flush its TLB, tlb_make_room sees); (2) we don't have access to the guest's
- * future scheduling decisions, and therefore have to decide the magnitude of
- * the resize based on past observations.
- *
- * In general, a memory-hungry process can benefit greatly from an appropriately
- * sized TLB, since a guest TLB miss is very expensive. This doesn't mean that
- * we just have to make the TLB as large as possible; while an oversized TLB
- * results in minimal TLB miss rates, it also takes longer to be flushed
- * (flushes can be _very_ frequent), and the reduced locality can also hurt
- * performance.
- *
- * To achieve near-optimal performance for all kinds of workloads, we:
- *
- * 1. Aggressively increase the size of the TLB when the use rate of the
- * TLB being flushed is high, since it is likely that in the near future this
- * memory-hungry process will execute again, and its memory hungriness will
- * probably be similar.
- *
- * 2. Slowly reduce the size of the TLB as the use rate declines over a
- * reasonably large time window. The rationale is that if in such a time window
- * we have not observed a high TLB use rate, it is likely that we won't observe
- * it in the near future. In that case, once a time window expires we downsize
- * the TLB to match the maximum use rate observed in the window.
- *
- * 3. Try to keep the maximum use rate in a time window in the 30-70% range,
- * since in that range performance is likely near-optimal. Recall that the TLB
- * is direct mapped, so we want the use rate to be low (or at least not too
- * high), since otherwise we are likely to have a significant amount of
- * conflict misses.
- */
-static void tlb_mmu_resize_locked(struct uc_struct *uc, CPUTLBDesc *desc, CPUTLBDescFast *fast,
-                                  int64_t now)
+ * Even a sparse working set can need its current slots to keep pages
+ * apart. A conflict starts a new observation window. */
+static void tlb_mmu_resize_locked(struct uc_struct *uc, CPUTLBDesc *desc,
+                                  CPUTLBDescFast *fast)
 {
-    size_t old_size = tlb_n_entries(fast);
-    size_t rate;
-    size_t new_size = old_size;
-    int64_t window_len_ms = 100;
-    int64_t window_len_ns = window_len_ms * 1000 * 1000;
-    bool window_expired = now > desc->window_begin_ns + window_len_ns;
+    enum { TLB_LOW_USE = 30, TLB_HIGH_USE = 70 };
+    const size_t old_size = tlb_n_entries(fast);
+    const size_t minimum = (size_t)1 << CPU_TLB_DYN_MIN_BITS;
+    const size_t used = desc->n_used_entries;
+    const size_t rate = used * 100 / old_size;
+    size_t new_size;
     void *storage;
 
-    if (desc->n_used_entries > desc->window_max_entries) {
-        desc->window_max_entries = desc->n_used_entries;
-    }
-    rate = desc->window_max_entries * 100 / old_size;
-
-    if (rate > 70) {
+    if (rate > TLB_HIGH_USE) {
         new_size = MIN(old_size << 1, 1ULL << CPU_TLB_DYN_MAX_BITS);
-    } else if (rate < 30 && window_expired) {
-        size_t ceil = pow2ceil(desc->window_max_entries);
-        size_t expected_rate = desc->window_max_entries * 100 / ceil;
-
-        /*
-         * Avoid undersizing when the max number of entries seen is just below
-         * a pow2. For instance, if max_entries == 1025, the expected use rate
-         * would be 1025/2048==50%. However, if max_entries == 1023, we'd get
-         * 1023/1024==99.9% use rate, so we'd likely end up doubling the size
-         * later. Thus, make sure that the expected use rate remains below 70%.
-         * (and since we double the size, that means the lowest rate we'd
-         * expect to get is 35%, which is still in the 30-70% range where
-         * we consider that the size is appropriate.)
-         */
-        if (expected_rate > 70) {
-            ceil *= 2;
+    } else if (old_size <= minimum) {
+        return;
+    } else if (rate >= TLB_LOW_USE || desc->n_evicted || desc->n_victim_hits) {
+        tlb_window_reset(desc);
+        return;
+    } else {
+        desc->window_max_entries = MAX(desc->window_max_entries, used);
+        desc->window_scan_bytes += tlb_marks_size(old_size);
+        if (desc->window_scan_bytes < sizeof_tlb(fast)) {
+            return;
         }
-        new_size = MAX(ceil, 1 << CPU_TLB_DYN_MIN_BITS);
+
+        /* Leave room above the peak to avoid growing back immediately. */
+        new_size = MAX(minimum, pow2ceil(desc->window_max_entries));
+        if (desc->window_max_entries * 100 / new_size > TLB_HIGH_USE) {
+            new_size *= 2;
+        }
     }
-
+    tlb_window_reset(desc);
     if (new_size == old_size) {
-        if (window_expired) {
-            tlb_window_reset(desc, now, desc->n_used_entries);
-        }
         return;
     }
-
     g_free(desc->storage);
 
-    tlb_window_reset(desc, now, 0);
     /* desc->n_used_entries is cleared by the caller */
 
     /*
@@ -717,8 +673,7 @@ static inline void tlb_forget_stores(CPUArchState *env, int mmu_idx,
 #endif
 }
 
-static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx,
-                                        int64_t now)
+static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx)
 {
     CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
     CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
@@ -727,16 +682,16 @@ static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx,
     tlb_forget_places(env, mmu_idx);
     /* The initial table has no useful occupancy history yet. */
     if (tlb_n_entries(fast) > TLB_INITIAL_ENTRIES) {
-        tlb_mmu_resize_locked(env->uc, desc, fast, now);
+        tlb_mmu_resize_locked(env->uc, desc, fast);
     }
     tlb_mmu_flush_locked(desc, fast);
 }
 
-static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
+static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast)
 {
     size_t n_entries = 1 << CPU_TLB_DYN_DEFAULT_BITS;
 
-    tlb_window_reset(desc, now, 0);
+    tlb_window_reset(desc);
     desc->n_used_entries = 0;
 #ifdef TARGET_I386
     /* Reserve normal capacity, but initialize only the first slots until
@@ -769,7 +724,6 @@ static void refresh_tlb_hooks(struct uc_struct *uc);
 void tlb_init(CPUState *cpu)
 {
     CPUArchState *env = cpu->env_ptr;
-    int64_t now = get_clock_realtime();
     int i;
 
     cpu->uc->refresh_tlb_hooks = refresh_tlb_hooks;
@@ -777,7 +731,7 @@ void tlb_init(CPUState *cpu)
     env_tlb(env)->c.dirty = 0;
 
     for (i = 0; i < NB_MMU_MODES; i++) {
-        tlb_mmu_init(&env_tlb(env)->d[i], &env_tlb(env)->f[i], now);
+        tlb_mmu_init(&env_tlb(env)->d[i], &env_tlb(env)->f[i]);
     }
 }
 
@@ -808,18 +762,15 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
     CPUArchState *env = cpu->env_ptr;
     uint16_t asked = data.host_int;
     uint16_t all_dirty, work, to_clean;
-    int64_t now;
 
     all_dirty = env_tlb(env)->c.dirty;
     to_clean = asked & all_dirty;
-    /* Only resizing an active TLB needs a window timestamp. */
-    now = to_clean ? get_clock_realtime() : 0;
     all_dirty &= ~to_clean;
     env_tlb(env)->c.dirty = all_dirty;
 
     for (work = to_clean; work != 0; work &= work - 1) {
         int mmu_idx = ctz32(work);
-        tlb_flush_one_mmuidx_locked(env, mmu_idx, now);
+        tlb_flush_one_mmuidx_locked(env, mmu_idx);
     }
 
     /* Memory setup can flush several times before any code has been
@@ -1058,7 +1009,7 @@ static bool tlb_flush_page_locked(CPUArchState *env, int midx,
     env_tlb(env)->c.changes++;
     /* Check if we need to flush due to large pages.  */
     if ((page & lp_mask) == lp_addr) {
-        tlb_flush_one_mmuidx_locked(env, midx, get_clock_realtime());
+        tlb_flush_one_mmuidx_locked(env, midx);
         return true;
     }
     if (tlb_hit_page_anyprot(env->uc, entry, page)) {
@@ -1235,7 +1186,7 @@ void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, target_ulong addr,
         tlb_forget_places(env, mmu_idx);
         /* The tag is no part of a page's place in the table. */
         if (((page ^ d->large_page_addr) & d->large_page_mask & mask) == 0) {
-            tlb_flush_one_mmuidx_locked(env, mmu_idx, get_clock_realtime());
+            tlb_flush_one_mmuidx_locked(env, mmu_idx);
             large = true;
             continue;
         }
@@ -1501,6 +1452,7 @@ static void tlb_grow(CPUArchState *env, int mmu_idx, size_t n)
         desc->n_evicted = 0; /* The program goes on with what there is. */
         return;
     }
+    tlb_window_reset(desc);
     fast->mask = (n - 1) << CPU_TLB_ENTRY_BITS;
     tlb_set_storage(desc, fast, storage, n);
     memset(fast->table, -1, sizeof_tlb(fast));
