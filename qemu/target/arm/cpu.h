@@ -31,7 +31,8 @@
    Monitor mode and those of HSTR.
    Modified by NeverD contributors, 2026-12-28: the state of a block is worked
    out in place.
-   Modified by NeverD contributors, 2026-12-30: CNTHCTL register width. */
+   Modified by NeverD contributors, 2026-12-30: CNTHCTL register width
+   and the FPCR and FPSR views of FPSCR. */
 
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
@@ -39,6 +40,7 @@
 #include "hw/registerfields.h"
 #include "cpu-qom.h"
 #include "exec/cpu-defs.h"
+#include "fpu/softfloat-helpers.h"
 
 struct uc_struct;
 
@@ -1442,12 +1444,22 @@ static inline void xpsr_write(CPUARMState *env, uint32_t val, uint32_t mask)
 #define HSTR_TTEE             (1U << 16)
 #define HSTR_TJDBX            (1U << 17)
 
+/* VFP system registers.  */
+#define ARM_VFP_FPSID   0
+#define ARM_VFP_FPSCR   1
+#define ARM_VFP_MVFR2   5
+#define ARM_VFP_MVFR1   6
+#define ARM_VFP_MVFR0   7
+#define ARM_VFP_FPEXC   8
+#define ARM_VFP_FPINST  9
+#define ARM_VFP_FPINST2 10
+
 /* Return the current FPSCR value.  */
 uint32_t vfp_get_fpscr(CPUARMState *env);
 void vfp_set_fpscr(CPUARMState *env, uint32_t val);
 
 /* FPCR, Floating Point Control Register
- * FPSR, Floating Poiht Status Register
+ * FPSR, Floating Point Status Register
  *
  * For A64 the FPSCR is split into two logically distinct registers,
  * FPCR and FPSR. However since they still use non-overlapping bits
@@ -1467,20 +1479,67 @@ void vfp_set_fpscr(CPUARMState *env, uint32_t val);
 #define FPCR_DN     (1 << 25)   /* Default NaN enable bit */
 #define FPCR_QC     (1 << 27)   /* Cumulative saturation bit */
 
+/* The exception flags and cumulative saturation contribute only to
+ * FPSR. Neither reading FPCR nor replacing FPSR needs to collect them. */
+static inline uint32_t vfp_fpscr_fields(const CPUARMState *env)
+{
+    return env->vfp.xregs[ARM_VFP_FPSCR]
+           | (env->vfp.vec_len << 16)
+           | (env->vfp.vec_stride << 20);
+}
+
+/* Convert host exception flags to VFP form.  */
+static inline int vfp_exceptbits_from_host(int host_bits)
+{
+    return ((host_bits & float_flag_invalid) ? 1 : 0)
+           | ((host_bits & float_flag_divbyzero) ? 2 : 0)
+           | ((host_bits & float_flag_overflow) ? 4 : 0)
+           | ((host_bits & (float_flag_underflow | float_flag_output_denormal))
+              ? 8 : 0)
+           | ((host_bits & float_flag_inexact) ? 0x10 : 0)
+           | ((host_bits & float_flag_input_denormal) ? 0x80 : 0);
+}
+
+static inline uint32_t vfp_get_fpscr_from_host(CPUARMState *env)
+{
+    uint32_t i;
+
+    i = get_float_exception_flags(&env->vfp.fp_status);
+    i |= get_float_exception_flags(&env->vfp.standard_fp_status);
+    /* FZ16 does not generate an input denormal exception.  */
+    i |= (get_float_exception_flags(&env->vfp.fp_status_f16)
+          & ~float_flag_input_denormal);
+    return vfp_exceptbits_from_host(i);
+}
+
+static inline uint32_t vfp_full_fpscr(CPUARMState *env)
+{
+    uint32_t i, fpscr;
+
+    fpscr = vfp_fpscr_fields(env);
+    fpscr |= vfp_get_fpscr_from_host(env);
+
+    i = env->vfp.qc[0] | env->vfp.qc[1] | env->vfp.qc[2] | env->vfp.qc[3];
+    fpscr |= i ? FPCR_QC : 0;
+
+    return fpscr;
+}
+
 static inline uint32_t vfp_get_fpsr(CPUARMState *env)
 {
-    return vfp_get_fpscr(env) & FPSR_MASK;
+    return vfp_full_fpscr(env) & FPSR_MASK;
 }
 
 static inline void vfp_set_fpsr(CPUARMState *env, uint32_t val)
 {
-    uint32_t new_fpscr = (vfp_get_fpscr(env) & ~FPSR_MASK) | (val & FPSR_MASK);
+    uint32_t new_fpscr = (vfp_fpscr_fields(env) & ~FPSR_MASK)
+                         | (val & FPSR_MASK);
     vfp_set_fpscr(env, new_fpscr);
 }
 
 static inline uint32_t vfp_get_fpcr(CPUARMState *env)
 {
-    return vfp_get_fpscr(env) & FPCR_MASK;
+    return vfp_fpscr_fields(env) & FPCR_MASK;
 }
 
 static inline void vfp_set_fpcr(CPUARMState *env, uint32_t val)
@@ -1500,16 +1559,6 @@ enum arm_cpu_mode {
   ARM_CPU_MODE_UND = 0x1b,
   ARM_CPU_MODE_SYS = 0x1f
 };
-
-/* VFP system registers.  */
-#define ARM_VFP_FPSID   0
-#define ARM_VFP_FPSCR   1
-#define ARM_VFP_MVFR2   5
-#define ARM_VFP_MVFR1   6
-#define ARM_VFP_MVFR0   7
-#define ARM_VFP_FPEXC   8
-#define ARM_VFP_FPINST  9
-#define ARM_VFP_FPINST2 10
 
 /* iwMMXt coprocessor control registers.  */
 #define ARM_IWMMXT_wCID  0

@@ -2,7 +2,7 @@
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 /* Modified by NeverD contributors, 2026-12-28: live and saved batch reads. */
 /* Modified by NeverD contributors, 2026-12-30: packed register buffers and
- * ordered batch transfers. */
+ * ordered batch transfers, FP control and status. */
 #include "acutest.h"
 #include "unicorn/unicorn.h"
 #include "unicorn_test.h"
@@ -1053,6 +1053,45 @@ static void test_arm64_atomic_minmax(void)
     }
 }
 
+/* Guest instructions can set exception flags and saturation independently.
+ * Replacing one half of FPSCR must preserve the other half. */
+static void test_arm64_fp_control_and_status(void)
+{
+    static const char code[] = {
+        0x02, 0x18, 0x21, 0x1e, /* fdiv s2, s0, s1 */
+        0x64, 0x0c, 0x23, 0x4e, /* sqadd v4.16b, v3.16b, v3.16b */
+        0x08, 0x44, 0x3b, 0xd5, /* mrs x8, fpcr */
+        0x29, 0x44, 0x3b, 0xd5, /* mrs x9, fpsr */
+    };
+    const uint64_t q3[] = {0, UINT64_C(0x7f00000000000000)};
+    const uint32_t one = 0x3f800000, zero = 0;
+    uint32_t control = (1u << 22) | (1u << 19);
+    uint32_t status = 0xa0000000, pending = 0, after = 0;
+    uint64_t x8 = 0, x9 = 0;
+    uc_engine *uc;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code),
+                    UC_CPU_ARM64_MAX);
+    OK(uc_reg_write(uc, UC_ARM64_REG_S0, &one));
+    OK(uc_reg_write(uc, UC_ARM64_REG_S1, &zero));
+    OK(uc_reg_write(uc, UC_ARM64_REG_Q3, q3));
+    OK(uc_reg_write(uc, UC_ARM64_REG_FPSR, &status));
+    OK(uc_emu_start(uc, code_start, code_start + 8, 0, 0));
+    OK(uc_reg_write(uc, UC_ARM64_REG_FPCR, &control));
+    OK(uc_reg_read(uc, UC_ARM64_REG_FPSR, &pending));
+    TEST_CHECK(pending == (status | 0x08000002)); /* QC and DZC */
+
+    status = 0x50000001;
+    OK(uc_reg_write(uc, UC_ARM64_REG_FPSR, &status));
+    OK(uc_reg_read(uc, UC_ARM64_REG_FPCR, &after));
+    TEST_CHECK(after == control);
+    OK(uc_emu_start(uc, code_start + 8, code_start + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X8, &x8));
+    OK(uc_reg_read(uc, UC_ARM64_REG_X9, &x9));
+    TEST_CHECK(x8 == control && x9 == status);
+    OK(uc_close(uc));
+}
+
 // FPCR and FPSR are computed from the saved CPU state, including fields that an
 // x86 compiler reads with aligned vector operands.
 static void test_arm64_context_reads_fp_status(void)
@@ -1357,6 +1396,8 @@ TEST_LIST = {{"test_arm64_context_regs", test_arm64_context_regs},
              {"test_arm64_pc_guarantee", test_arm64_pc_guarantee},
              {"test_arm64_pauth_vanilla", test_arm64_pauth_vanilla},
              {"test_arm64_pauth_ctl", test_arm64_pauth_ctl},
+             {"test_arm64_fp_control_and_status",
+              test_arm64_fp_control_and_status},
              {"test_arm64_context_reads_fp_status",
               test_arm64_context_reads_fp_status},
              {"test_arm64_context", test_arm64_context},
