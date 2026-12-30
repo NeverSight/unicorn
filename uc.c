@@ -32,6 +32,8 @@
  * two snapshots; snapshots whose memory is gone; the state of the thread
  * behind each way out of a context; the block that a new edge comes from; a
  * hook of edges drops the blocks that go on behind a branch. */
+/* Modified by NeverD contributors, 2026-12-30: retire identity mappings
+ * when a virtual TLB provider is installed. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -1517,6 +1519,12 @@ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
 static void adjust_hook_entries(uc_engine *uc, int index, int delta)
 {
     QEMU_BUILD_BUG_ON(UC_HOOK_MAX > 32);
+    /* A page filled without a provider may cover both loads and stores.
+     * The first virtual provider can give either a different mapping. */
+    if (index == UC_HOOK_TLB_FILL_IDX && !uc->hooks_count[index] &&
+        uc->cpu->cc->tlb_fill != uc->cpu->cc->tlb_fill_cpu) {
+        uc->tcg_flush_tlb(uc);
+    }
     uc->hooks_count[index] += delta;
     if (uc->hooks_count[index]) {
         uc->hook_mask |= 1u << index;

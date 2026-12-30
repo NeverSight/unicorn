@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
+ * Modified by NeverD contributors, 2026-12-30: identity data translations.
  * Data hooks must match the current physical page even for cached code.
  */
 #include "unicorn_test.h"
@@ -53,6 +54,62 @@ static bool alias_page(uc_engine *uc, uint64_t page, uc_mem_type type,
     entry->paddr = page >= Alias ? page - Alias + Data : page;
     entry->perms = UC_PROT_ALL;
     return true;
+}
+
+/* A provider installed after the first access must see the next one.
+ * Exercise both a repeated access and a change of direction on that page. */
+static void test_late_data_provider(void)
+{
+    const uc_prot perms[] = {UC_PROT_READ, UC_PROT_WRITE};
+    for (unsigned first = 0; first < 2; ++first) {
+        for (unsigned next = 0; next < 2; ++next) {
+            uc_engine *uc;
+            uc_hook hook;
+            unsigned fills = 0;
+            uint64_t phys = 0;
+            OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+            OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+            OK(uc_mem_map(uc, Data, Page, UC_PROT_ALL));
+            OK(uc_mem_map(uc, Alias, Page, UC_PROT_ALL));
+            OK(uc_vmem_translate(uc, Alias + 7, perms[first], &phys));
+            TEST_CHECK(phys == Alias + 7);
+            OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, alias_page, &fills,
+                           Alias, Alias + Page - 1));
+            OK(uc_vmem_translate(uc, Alias + 9, perms[next], &phys));
+            TEST_CHECK(phys == Data + 9);
+            TEST_CHECK(fills == 1);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+/* A cached identity mapping does not grant access to the underlying RAM. */
+static void test_identity_data_permissions(void)
+{
+    /* mov al,[rdi] / mov [rdi],cl */
+    const uint8_t code[] = {0x8a, 0x07, 0x88, 0x0f};
+    for (unsigned write = 0; write < 2; ++write) {
+        uc_engine *uc;
+        uint64_t ptr = Data + Page - 1;
+        uint8_t value = 7, replacement = 9;
+        uint64_t allowed = write ? Code + 2 : Code;
+        uint64_t denied = write ? Code : Code + 2;
+        uc_err fault = write ? UC_ERR_READ_PROT : UC_ERR_WRITE_PROT;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Data, Page, write ? UC_PROT_WRITE : UC_PROT_READ));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_mem_write(uc, ptr, &value, sizeof(value)));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &ptr));
+        OK(uc_reg_write(uc, UC_X86_REG_CL, &replacement));
+        OK(uc_emu_start(uc, allowed, allowed + 2, 0, 0));
+        uc_assert_err(fault, uc_emu_start(uc, denied, denied + 2, 0, 0));
+        OK(uc_mem_read(uc, ptr, &value, sizeof(value)));
+        TEST_CHECK(value == (write ? replacement : 7));
+        OK(uc_close(uc));
+    }
 }
 
 /* Reuse one virtual PC with different physical pages. The page used
@@ -946,6 +1003,8 @@ TEST_LIST = {{"single_range_bounds", test_single_range_bounds},
              {"snapshot_device_write", test_snapshot_device_write},
              {"executable_transition", test_executable_transition},
              {"access_state_after_flush", test_access_state_after_flush},
+             {"late_data_provider", test_late_data_provider},
+             {"identity_data_permissions", test_identity_data_permissions},
              {"first_translation", test_first_translation},
              {"mixed_ram_offsets", test_mixed_ram_offsets},
              {"tlb_flush_across_code_pages", test_tlb_flush_across_code_pages},
