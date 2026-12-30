@@ -145,7 +145,11 @@ Starting from 2.0.2, Unicorn will emulate the MMU depending on the emulated arch
 
 Therefore, if you still prefer the previous `paddr = vaddr` simple mapping, we have a simple experimental MMU implementation that can be switched on by: `uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL)`. With this mode, you could also add a `UC_HOOK_TLB_FILL` hook to manage the TLB. When a virtual address is not cached, the hook will be called. Besides, users are allowed to flush the tlb with `uc_ctl_flush_tlb`.
 
-In theory, `UC_TLB_VIRTUAL` will achieve better performance as it skips all MMU details, though not benchmarked.
+With no fill hooks, the virtual TLB can reuse the same identity translation for
+reads and writes. The physical mapping still controls each permission.
+Registering or removing a `UC_HOOK_TLB_FILL` hook clears the entries already in
+the virtual TLB. If you change the mapping data used by an existing hook, call
+`uc_ctl_flush_tlb` before using the new mappings.
 
 ## Something is wrong - I would like to dig deeper
 

@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30: share identity translations
+ * between loads and stores. */
 /* Modified by NeverD contributors, 2026-12-29: callback flags on faults and
  * fills that install memory observers or replace code. */
 /* Modified by NeverD contributors, 2026-12-22: live state around TLB fill
@@ -107,10 +109,16 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
         e.paddr = address & TARGET_PAGE_MASK;
         switch (rw) {
         case MMU_DATA_LOAD:
-            e.perms = UC_PROT_READ;
-            break;
         case MMU_DATA_STORE:
-            e.perms = UC_PROT_WRITE;
+            /* Without a provider the address is the same in both directions.
+             * tlb_set_page still checks each permission on the physical page.
+             * With any provider keep the single-access fallback, as a later
+             * access on this page may be in its range. */
+            if (uc->hook_mask & UC_HOOK_BIT(TLB_FILL)) {
+                e.perms = rw == MMU_DATA_LOAD ? UC_PROT_READ : UC_PROT_WRITE;
+            } else {
+                e.perms = UC_PROT_READ | UC_PROT_WRITE;
+            }
             break;
         case MMU_INST_FETCH:
             e.perms = UC_PROT_EXEC;
