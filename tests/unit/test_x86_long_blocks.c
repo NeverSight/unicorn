@@ -1,6 +1,8 @@
 /* Original tests of x86 code that is translated beyond conditional jumps, and
  * of loops, NeverD contributors, 2026-12-28. Licensed under the same terms as
  * the Unicorn unit tests. */
+/* Modified by NeverD contributors, 2026-12-29: check the first ADD after
+ * its immediate changes in the read callback. */
 #include "unicorn_test.h"
 
 /* While a hook is told of blocks, every jump ends one. Without such a hook the
@@ -1013,7 +1015,11 @@ static void on_turn(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
     OK(uc_reg_read(uc, UC_X86_REG_RBX, &rbx));
     OK(uc_reg_read(uc, UC_X86_REG_RCX, &rcx));
     TEST_CHECK(rcx == 1001 - c->e.accesses);
-    TEST_CHECK(c->e.accesses > 100 || rbx == c->e.accesses - 1);
+    if (c->e.accesses <= 100) {
+        TEST_CHECK(rbx == c->e.accesses - 1);
+    } else if (c->way == WriteCode && c->e.accesses == 101) {
+        TEST_CHECK(rbx == 101);
+    }
     TEST_MSG("access %u: %" PRIu64 " and %" PRIu64, c->e.accesses, rbx, rcx);
     if (c->e.accesses != 100) {
         return;
@@ -1035,8 +1041,8 @@ static void on_turn(uc_engine *uc, uc_mem_type type, uint64_t address, int size,
     }
 }
 
-/* What a callback does to the loop that it is called from holds from the next
- * turn on. */
+/* The read on turn 100 changes the ADD that follows it. There are
+ * 99 additions of one and 901 additions of two. */
 static void test_a_loop_and_its_callback(void)
 {
     /* 1: mov eax, [rdi]; add ebx, 1; dec ecx; jne 1b; jmp End */
@@ -1062,7 +1068,7 @@ static void test_a_loop_and_its_callback(void)
         run(&c.e, Code, 1000);
         OK(uc_reg_read(c.e.uc, UC_X86_REG_RBX, &rbx));
         TEST_CHECK(c.e.accesses == 1000);
-        TEST_CHECK(c.way == WriteCode        ? rbx == 1900
+        TEST_CHECK(c.way == WriteCode        ? rbx == 1901
                    : c.way == WriteRegisters ? rbx == 5000 + 901
                                              : rbx == 1000);
         /* and the block that jumps to the exit */

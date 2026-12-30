@@ -1,5 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-29: callback flags on faults and
- * successful fills that install memory observers. */
+ * fills that install memory observers or replace code. */
 /* Modified by NeverD contributors, 2026-12-22: live state around TLB fill
  * callbacks. */
 /* Modified by NeverD contributors, 2026-12-25: a stop or a new PC from a TLB
@@ -137,12 +137,12 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
     }
 
     if (ret) {
-        const bool again =
+        bool again =
             handled && uc_lazy_flags_resume(env, &flags) && retaddr;
 
         if (handled && retaddr && uc_fetch_waits(uc)) {
             /* First, for it may drop the entry that is made here. */
-            leave_at_hook(uc, env, true, retaddr);
+            again |= leave_at_hook(uc, env, true, retaddr);
         }
         tlb_set_page(cs, address & TARGET_PAGE_MASK, e.paddr & TARGET_PAGE_MASK, perms_to_prot(e.perms), mmu_idx, TARGET_PAGE_SIZE);
         if (again) {

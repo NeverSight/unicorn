@@ -1,5 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-29: pending code changes and memory
- * callbacks installed in a running block. */
+ * callbacks installed in a running block. Share requests to refetch code. */
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
@@ -133,6 +133,7 @@ typedef uint64_t (*uc_get_pc_t)(struct uc_struct *);
 enum uc_fetched {
     UC_FETCH_INSN,  /* the instruction at RETADDR */
     UC_FETCH_BLOCK, /* the first one of the block, which is not charged yet */
+    UC_FETCH_NEXT,  /* the successor, already in the CPU state */
     UC_FETCH_STATE, /* the one that the CPU has the state of. The flags of it
                      * may be what a callback wrote. */
 };
@@ -577,8 +578,7 @@ struct uc_struct {
     /* The callback has written what outer.block_state holds since that run
      * ended: ARM's CPSR, with the IT state and the instruction set. */
     bool outer_state_written;
-    /* A callback of this run, or of one within it, has taken memory away
-     * that can hold code: see take_code in uc.c. */
+    /* A callback or a nested run may have changed code. See uc_take_code. */
     bool code_taken;
     /* The first-pass interpreter runs an instruction: the CPU state is that
      * of the instruction during its accesses, which have no code address to
@@ -810,6 +810,18 @@ static inline uc_err break_translation_loop(uc_engine *uc)
     return UC_ERR_OK;
 }
 
+/* Recheck the instruction when its callback returns. Only the CPU
+ * knows its address, and the callback can still restore the mapping.
+ * Suspended runs do the same when their callbacks return. */
+static inline void uc_take_code(uc_engine *uc)
+{
+    if (uc->nested_level) {
+        uc->code_taken = true;
+        uc->fetch_request = true;
+        break_translation_loop(uc);
+    }
+}
+
 /* The instruction a callback was called for, if the CPU is not there: a run
  * that the callback started has moved it. */
 static inline const struct uc_outer_code *uc_outer_insn(const uc_engine *uc)
@@ -838,11 +850,17 @@ static inline bool uc_stop_or_fetch(const uc_engine *uc)
     return uc->stop_request | uc->fetch_request;
 }
 
-/* A guest store invalidated its own block and still has work to do. A
+/* The running instruction invalidated its block and has work left. A
  * redirect from a callback takes precedence over reaching the next PC. */
 static inline bool uc_smc_pending(const uc_engine *uc)
 {
     return uc->quit_request && !uc->skip_sync_pc_on_exit;
+}
+
+/* An explicit stop still applies at its ordinary interruption point. */
+static inline bool uc_smc_waits(const uc_engine *uc)
+{
+    return uc_smc_pending(uc) && !uc->stop_request;
 }
 
 /* Whether the instruction is to be fetched again before the run goes on. It

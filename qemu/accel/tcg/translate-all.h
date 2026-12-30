@@ -7,7 +7,7 @@
  *  inlined; whether a write is known to miss the code of its page.
  *  Modified by NeverD contributors, 2026-12-29: identify the part of an
  *  extended block interrupted by a memory access and query translated
- *  pages.
+ *  pages. Check the running block after a callback.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -84,6 +84,8 @@ restore_cached_opc(TCGContext *s, CPUArchState *env, uintptr_t pc)
 /* translate-all.c */
 #ifdef TARGET_I386
 void x86_refund_redirect(CPUState *cpu, uintptr_t host_pc);
+bool x86_retry_changed_code(CPUState *cpu, const TranslationBlock *tb,
+                            uintptr_t host_pc, bool completed);
 #endif
 struct page_collection *page_collection_lock(struct uc_struct *uc, tb_page_addr_t start,
                                              tb_page_addr_t end);

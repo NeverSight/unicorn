@@ -2,7 +2,7 @@
  * into code, and callback flags on faults and first device accesses.
  * Check for translated code before trapping a first write. Clear the
  * marked TLB slots in a single pass. Size the table by the work of
- * flushing it. */
+ * flushing it. Recheck code after memory callbacks. */
 /*
  *  Common CPU TLB handling
  *
@@ -1950,15 +1950,20 @@ static QEMU_NOINLINE bool stop_leaves(uc_engine *uc, CPUArchState *env,
            !uc_mid_sequence(env);
 }
 
-QEMU_NOINLINE void leave_at_hook(uc_engine *uc, CPUArchState *env,
+static bool fetch_in_block(uc_engine *uc, uintptr_t retaddr,
+                           enum uc_fetched what);
+
+QEMU_NOINLINE bool leave_at_hook(uc_engine *uc, CPUArchState *env,
                                  bool may_stop, uintptr_t retaddr)
 {
+    bool retry = false;
+
     if (uc->cpu->uc_insn_state == UC_INSN_COMPLETES) {
-        return;
+        return false;
     }
     if (!cpu_loop_exit_requested(uc->cpu)) {
         if (!uc->stop_request) {
-            return;
+            return false;
         }
         /* Another thread has set the request, and not yet raised the flag
          * that ends the run: leaving without it would come back for the
@@ -1970,9 +1975,18 @@ QEMU_NOINLINE void leave_at_hook(uc_engine *uc, CPUArchState *env,
     }
     /* Not at the look-up of a block, which is a fetch itself. */
     if (uc_fetch_waits(uc) && (retaddr || uc->interpreting) &&
-        uc->cpu->uc_insn_state != UC_INSN_FETCHED &&
-        stop_leaves(uc, env, may_stop)) {
-        uc_fetch_again(uc, retaddr, UC_FETCH_STATE);
+        uc->cpu->uc_insn_state != UC_INSN_FETCHED) {
+        if (stop_leaves(uc, env, may_stop)) {
+            retry = fetch_in_block(uc, retaddr, UC_FETCH_STATE);
+#ifdef TARGET_I386
+        } else {
+            /* An observed access cannot be repeated. Leave at the
+             * next instruction if the callback changed its code. */
+            x86_retry_changed_code(uc->cpu,
+                                   tcg_tb_lookup(uc->tcg_ctx, retaddr),
+                                   retaddr, false);
+#endif
+        }
     }
     if (uc->stop_request && stop_leaves(uc, env, may_stop)) {
         if (uc->nested_level == 1) {
@@ -1982,6 +1996,7 @@ QEMU_NOINLINE void leave_at_hook(uc_engine *uc, CPUArchState *env,
         tb_note_exit(uc->cpu, retaddr);
         cpu_loop_exit(uc->cpu);
     }
+    return retry;
 }
 
 /* Call when the access continues after its hooks. It does not when a hook
@@ -1993,10 +2008,12 @@ static inline QEMU_ALWAYS_INLINE void
 hook_resume(uc_engine *uc, CPUArchState *env, const HookSync *sync,
             bool access_done, uintptr_t retaddr)
 {
-    if (unlikely(uc_requests(uc))) {
+    if (unlikely(uc_requests(uc)) &&
         leave_at_hook(uc, env,
                       !access_done && (sync->done || uc->interpreting),
-                      retaddr);
+                      retaddr)) {
+        /* Only a repair before an unobserved access can ask for this. */
+        leave_to_begin_again(uc, retaddr, sync->done);
     }
 #ifdef UC_HAS_LIVE_STATE
     if (sync->done) {
@@ -5446,9 +5463,12 @@ static QEMU_NOINLINE bool fetch_again_caught(uc_engine *uc)
  *
  * What the callbacks of this fetch take away is for the next instruction. A
  * hook that lets one page at a time be executed would not get past one that
- * crosses into the next page. */
-bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
-                    enum uc_fetched what)
+ * crosses into the next page.
+ *
+ * True requests a retry after an access fault or a TLB fill. The other
+ * callers finish their instruction before dispatching changed code. */
+static bool fetch_in_block(uc_engine *uc, uintptr_t retaddr,
+                           enum uc_fetched what)
 {
     CPUState *cpu = uc->cpu;
     CPUArchState *env = cpu->env_ptr;
@@ -5460,13 +5480,9 @@ bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
     bool crosses;
 #ifdef TARGET_I386
     const size_t counter = uc->emu_counter;
-
-    if (retaddr == UC_NO_CATCH) {
-        return fetch_again_caught(uc);
-    }
 #endif
     end_fetch_request(uc);
-    if (what != UC_FETCH_STATE) {
+    if (what == UC_FETCH_INSN || what == UC_FETCH_BLOCK) {
         hook_sync(uc, env, retaddr, &sync, false);
     }
     cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
@@ -5497,5 +5513,21 @@ bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
         uc_live_state_load(env, &sync.code);
     }
 #endif
+#ifdef TARGET_I386
+    return x86_retry_changed_code(cpu, tb, retaddr, what == UC_FETCH_NEXT);
+#else
+    return false;
+#endif
+}
+
+bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
+                    enum uc_fetched what)
+{
+#ifdef TARGET_I386
+    if (retaddr == UC_NO_CATCH) {
+        return fetch_again_caught(uc);
+    }
+#endif
+    fetch_in_block(uc, retaddr, what);
     return true;
 }

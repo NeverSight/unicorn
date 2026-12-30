@@ -1,5 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-29: preserve code changes across nested
- * runs and track new memory callbacks in a running block. */
+ * runs and track new memory callbacks in a running block. Share requests
+ * to refetch code. */
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified by NeverD contributors, 2026-12-22: x86 execution, observers,
@@ -1771,20 +1772,6 @@ static struct uc_outer_code outer_code(uc_engine *uc)
     return outer;
 }
 
-/* A callback has taken memory away, or the right to execute it, and the run
- * may be about to execute an instruction there. The run finds out when the
- * callback has returned, by fetching the instruction again: only the CPU
- * knows its address, and until then the callback can give the memory back.
- * The runs around this one do the same when their callback returns. */
-static void take_code(uc_engine *uc)
-{
-    if (uc->nested_level) {
-        uc->code_taken = true;
-        uc->fetch_request = true;
-        break_translation_loop(uc);
-    }
-}
-
 /* A callback that has started a run returns. The run around it goes on
  * where it was, unless the callback has written a PC since. */
 void uc_resume_outer(uc_engine *uc)
@@ -1812,7 +1799,7 @@ void uc_resume_outer(uc_engine *uc)
         cpu->icount_decr_ptr->u16.high = -1;
     }
     if (uc->code_taken) {
-        take_code(uc);
+        uc_take_code(uc);
     }
 }
 
@@ -2408,7 +2395,7 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
     }
 
     if (remove_exec) {
-        take_code(uc);
+        uc_take_code(uc);
     }
 
     /* TLB entries cache the fast-path read/write/execute permissions.  Flush
@@ -2492,7 +2479,7 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
 
     if (uc->snapshot_level > 0) {
         uc_err res = uc_mem_unmap_snapshot(uc, address, size, NULL);
-        take_code(uc);
+        uc_take_code(uc);
         restore_jit_state(uc);
         return res;
     }
@@ -2525,7 +2512,7 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
         count += len;
         addr += len;
     }
-    take_code(uc);
+    uc_take_code(uc);
 
     restore_jit_state(uc);
     return err;
@@ -3292,7 +3279,7 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
             return UC_ERR_NOMEM;
         }
         ret = uc_restore_latest_snapshot(uc);
-        take_code(uc);
+        uc_take_code(uc);
         if (ret != UC_ERR_OK) {
             restore_jit_state(uc);
             return ret;

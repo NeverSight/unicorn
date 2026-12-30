@@ -1,4 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-29: stores in the active block. */
+/* Modified by NeverD contributors, 2026-12-29: guest stores and callback
+ * edits in the active block. */
 /* Original live code write regression, NeverD contributors, 2026-12-22, of an
  * invalid instruction that is repaired, 2026-12-27, and of a block that is
  * dropped and then writes over itself, 2026-12-28.
@@ -6,8 +7,8 @@
 #include "unicorn_test.h"
 
 /* uc_mem_write from a callback during a run changes code that has already
- * been translated: the next block that starts there runs the new bytes,
- * as on the processor, without uc_ctl_remove_cache. */
+ * been translated. A later instruction sees the new bytes without
+ * uc_ctl_remove_cache, even within the same block. */
 #define LOADER 0x7c00
 #define RELOCATED 0x0600
 
@@ -382,8 +383,8 @@ static void run_dropped(uc_mode mode, int way, bool device, bool crosses,
         OK(uc_emu_start(uc, begin, begin + sizeof(code), 0, 0));
         OK(uc_reg_read(uc, UC_X86_REG_EBX, &ebx));
         if (changes) {
-            /* What the callback has written holds from the next block on: the
-             * one that is dropped ends where it writes over itself. */
+            /* The callback changes BH's immediate. A later guest store
+             * may overwrite that change or replace BL's immediate. */
             bh = way == WritesBehind ? 0x44 : bh;
             bl = at == 5 ? ecx : bl;
             bh = at == 7 ? ecx : bh;
@@ -719,7 +720,208 @@ static void test_changed_successor(void)
     }
 }
 
+/* The running instruction has already been reported. Finish it once and
+ * take the next instruction from the new code, including in a counted TB. */
+enum edit_from {
+    CodeHook,
+    BlockHook,
+    CountHook,
+    ReadHook,
+    AfterStore,
+    DeviceHook,
+    MissingPage,
+    PageFill,
+    NestedStore,
+    RestorePage,
+    RemapPage,
+    InsnHook,
+    EditCount
+};
+
+typedef struct {
+    enum edit_from from;
+    unsigned calls;
+    uc_context *saved;
+} edit;
+
+static void edit_next(uc_engine *uc, edit *e)
+{
+    const uint8_t two = 2;
+
+    if (++e->calls != 1) {
+        OK(uc_emu_stop(uc));
+        return;
+    }
+    if (e->from == NestedStore) {
+        OK(uc_emu_start(uc, Inner, Inner + 3, 0, 0));
+    } else if (e->from == RestorePage) {
+        OK(uc_context_restore(uc, e->saved));
+    } else if (e->from == RemapPage) {
+        uint8_t replacement[9];
+
+        OK(uc_mem_read(uc, Own, replacement, sizeof(replacement)));
+        OK(uc_mem_unmap(uc, Own, 0x1000));
+        OK(uc_mem_map(uc, Own, 0x1000, UC_PROT_ALL));
+        replacement[3] = two;
+        OK(uc_mem_write(uc, Own, replacement, sizeof(replacement)));
+    } else {
+        OK(uc_mem_write(uc, Own + 3, &two, 1));
+    }
+}
+
+static void edit_trace(uc_engine *uc, uint64_t at, uint32_t size, void *data)
+{
+    edit_next(uc, data);
+}
+
+static int edit_cpuid(uc_engine *uc, void *data)
+{
+    edit_next(uc, data);
+    return 1;
+}
+
+static void edit_access(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                        int64_t value, void *data)
+{
+    edit_next(uc, data);
+}
+
+static uint64_t edit_device(uc_engine *uc, uint64_t offset, unsigned size,
+                            void *data)
+{
+    edit_next(uc, data);
+    return 7;
+}
+
+static void map_data(uc_engine *uc)
+{
+    const uint8_t seven = 7;
+
+    OK(uc_mem_map(uc, Data, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Data, &seven, 1));
+}
+
+static bool edit_missing(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                         int64_t value, void *data)
+{
+    edit_next(uc, data);
+    map_data(uc);
+    return true;
+}
+
+static bool edit_fill(uc_engine *uc, uint64_t at, uc_mem_type type,
+                      uc_tlb_entry *entry, void *data)
+{
+    entry->paddr = at;
+    entry->perms = UC_PROT_ALL;
+    if (at == Data) {
+        edit_next(uc, data);
+    }
+    return true;
+}
+
+static void run_edit(enum edit_from from, unsigned count)
+{
+    /* mov eax,[rdi] (or mov [rdi],eax or cpuid); mov ecx,1; inc edx */
+    uint8_t code[] = {0x8b, 7, 0xb9, 1, 0, 0, 0, 0xff, 0xc2};
+    const uint64_t end = Own + sizeof(code), rdi = Data, initial = Own + 3;
+    const uint64_t expect = count == 1 ? Own + 2 : count == 2 ? Own + 7 : end;
+    const uint64_t zero = 0;
+    edit e = {from, 0, NULL};
+    uint64_t pc, a, c, d;
+    uc_engine *uc;
+    uc_hook hook;
+
+    TEST_CASE_("callback %u, count %u", (unsigned)from, count);
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    if (from == PageFill) {
+        OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+    }
+    if (from == InsnHook) {
+        code[0] = 0x0f;
+        code[1] = 0xa2;
+    } else if (from == AfterStore) {
+        code[0] = 0x89;
+    }
+    OK(uc_mem_map(uc, Own, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Own, code, sizeof(code)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &rdi));
+    if (from == DeviceHook) {
+        OK(uc_mmio_map(uc, Data, 0x1000, edit_device, &e, NULL, NULL));
+    } else if (from != MissingPage) {
+        map_data(uc);
+    }
+    if (from == PageFill) {
+        /* Install the handler after the translation is warm. A retry
+         * must use its entry without asking for the page a second time. */
+        OK(uc_emu_start(uc, Own, end, 0, count));
+        OK(uc_ctl_flush_tlb(uc));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, edit_fill, &e, 1, 0));
+    } else if (from == MissingPage) {
+        OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ_UNMAPPED, edit_missing, &e,
+                       Data, Data));
+    } else if (from == InsnHook) {
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INSN, edit_cpuid, &e, Own, Own,
+                       UC_X86_INS_CPUID));
+    } else if (from <= CountHook) {
+        const int type = from == CodeHook    ? UC_HOOK_CODE
+                         : from == BlockHook ? UC_HOOK_BLOCK
+                                             : UC_HOOK_BLOCK_ICOUNT;
+        OK(uc_hook_add(uc, &hook, type, edit_trace, &e, Own, Own));
+    } else if (from != DeviceHook) {
+        const int type =
+            from == AfterStore ? UC_HOOK_MEM_WRITE_AFTER : UC_HOOK_MEM_READ;
+        OK(uc_hook_add(uc, &hook, type, edit_access, &e, Data, Data));
+    }
+    if (from == NestedStore) {
+        /* mov byte ptr [rax],2 */
+        OK(uc_mem_map(uc, Inner, 0x1000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Inner, "\xc6\x00\x02", 3));
+    } else if (from == RestorePage) {
+        const uint8_t two = 2;
+        OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_MEMORY));
+        OK(uc_context_alloc(uc, &e.saved));
+        OK(uc_mem_write(uc, Own + 3, &two, 1));
+        OK(uc_context_save(uc, e.saved));
+        OK(uc_mem_write(uc, Own + 3, code + 3, 1));
+    }
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &initial));
+    OK(uc_reg_write(uc, UC_X86_REG_RCX, &zero));
+    OK(uc_reg_write(uc, UC_X86_REG_RDX, &zero));
+    OK(uc_emu_start(uc, Own, end, 0, count));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &pc));
+    OK(uc_reg_read(uc, UC_X86_REG_RAX, &a));
+    OK(uc_reg_read(uc, UC_X86_REG_RCX, &c));
+    OK(uc_reg_read(uc, UC_X86_REG_RDX, &d));
+    TEST_CHECK(pc == expect && e.calls == 1);
+    TEST_CHECK(a == (from == AfterStore || from == InsnHook ? initial : 7));
+    TEST_CHECK(c == (count == 1 ? 0 : 2) && d == (expect == end));
+    TEST_MSG("PC %llx, RAX %llu, RCX %llu, RDX %llu, %u calls",
+             (unsigned long long)pc, (unsigned long long)a,
+             (unsigned long long)c, (unsigned long long)d, e.calls);
+    if (from == AfterStore) {
+        uint32_t value;
+
+        OK(uc_mem_read(uc, Data, &value, sizeof(value)));
+        TEST_CHECK(LEINT32(value) == initial);
+    }
+    if (e.saved) {
+        OK(uc_context_free(e.saved));
+    }
+    OK(uc_close(uc));
+}
+
+static void test_edit_next_instruction(void)
+{
+    for (unsigned from = 0; from < EditCount; ++from) {
+        for (unsigned count = 0; count <= 4; ++count) {
+            run_edit((enum edit_from)from, count);
+        }
+    }
+}
+
 TEST_LIST = {
+    {"test_edit_next_instruction", test_edit_next_instruction},
     {"test_device_before_code", test_device_before_code},
     {"test_after_hook_before_code", test_after_hook_before_code},
     {"test_cmpxchg_into_own_block", test_cmpxchg_into_own_block},

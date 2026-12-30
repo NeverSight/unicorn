@@ -1,4 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-29: record the next exit check. */
+/* Modified by NeverD contributors, 2026-12-29: record the next exit
+ * check after stores and instruction or block callbacks. */
 /* Modified by NeverD contributors, 2026-12-29: a device callback can write
  * the flags in the middle of a translated block. */
 /*
@@ -20011,6 +20012,14 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         /* A callback may replace both the flags and their lazy operation.
          * Subsequent users must consult the live tag until the next writer. */
         set_cc_op(s, CC_OP_DYNAMIC);
+    }
+
+    /* The callback may have replaced the next instruction. */
+    if (insn_hook ||
+        (s->base.num_insns == 1 &&
+         (HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_BLOCK, pc_start) ||
+          HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_BLOCK_ICOUNT, pc_start)))) {
+        tcg_ctx->stop_check = true;
     }
 
     /* Where the instruction's own ops begin, for gen_illegal_opcode. */

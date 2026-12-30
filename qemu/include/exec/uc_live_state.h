@@ -4,7 +4,8 @@
  * Copyright (c) 2026 NeverD contributors
  */
 /* Modified by NeverD contributors, 2026-12-29: the result of INC and DEC on
- * top of other flags and conditional restart after a callback. */
+ * top of other flags, conditional restart after a callback and retry
+ * after a mapping repair. */
 #ifndef UC_LIVE_STATE_H
 #define UC_LIVE_STATE_H
 
@@ -210,8 +211,9 @@ QEMU_NORETURN void leave_for_new_pc(uc_engine *uc, uintptr_t retaddr);
 void leave_to_begin_again(uc_engine *uc, uintptr_t retaddr, bool restored);
 /* Behind the callbacks of an access, with the state in front of the
  * instruction restored: leaves if one of them gave the run a new PC, or
- * stopped it where MAY_STOP allows that and the instruction can start over. */
-void leave_at_hook(uc_engine *uc, CPUArchState *env, bool may_stop,
+ * stopped it where MAY_STOP allows that and the instruction can start over.
+ * True requests a retry after the caller has finished repairing a mapping. */
+bool leave_at_hook(uc_engine *uc, CPUArchState *env, bool may_stop,
                    uintptr_t retaddr);
 
 /* Modified by NeverD contributors, 2026-12-29: retain callback flags on faults. */

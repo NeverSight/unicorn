@@ -13,8 +13,8 @@
  *  Modified by NeverD contributors, 2026-12-27: a device that the host reads
  *  or writes may change the map of memory; no store goes to a page that a
  *  snapshot holds.
- *  Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
- *  page.
+ *  Modified by NeverD contributors, 2026-12-29: snapshot copies and the
+ *  visibility of host edits to running code.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1927,8 +1927,8 @@ static bool prepare_mmio_access(MemoryRegion *mr)
 
 /* A host edit can affect reusable translations, even through a
  * non-executable alias. Use RAM offsets, never a guest virtual lookup.
- * An edit from a callback during a run takes effect at the next block
- * that starts; the block in progress keeps its translation. */
+ * On x86 the running instruction can finish, then dispatch sees the
+ * new bytes even when the next instruction was in the same block. */
 static void invalidate_host_write(struct uc_struct *uc, MemoryRegion *mr,
                                   uintptr_t host, ram_addr_t size)
 {

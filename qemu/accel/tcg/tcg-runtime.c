@@ -1,4 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-29: exit after the store completes. */
+/* Modified by NeverD contributors, 2026-12-29: exit at the instruction
+ * boundary after guest stores or callbacks that change code. */
 /*
  * Tiny Code Generator for QEMU
  *
@@ -274,13 +275,6 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
                                     uint32_t in_delay_slot, uintptr_t retaddr)
 {
     uc_callback_returns(uc);
-#ifdef TARGET_I386
-    if (uc_smc_pending(uc) && !uc->stop_request && retaddr < uc->smc_end) {
-        /* An ordinary store checks for a stop before advancing the PC.
-         * Retranslation waits for the next instruction. */
-        return;
-    }
-#endif
     if (check_exit_address && !new_pc_waits(uc) && uc_addr_is_exit(uc, pc)) {
         TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
 
@@ -311,6 +305,13 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
             return;
         }
     }
+#ifdef TARGET_I386
+    if (uc_smc_waits(uc) && retaddr < uc->smc_end) {
+        /* A store or its callback changed code. The instruction still
+         * has work to do before advancing the PC. */
+        return;
+    }
+#endif
     /* A stop waits out a delay slot, but a callback's new PC, with the
      * state the callback set, takes effect at once. */
     if (cpu_loop_exit_requested(uc->cpu) &&
@@ -375,7 +376,7 @@ static void ask_insn(CPUX86State *env, target_ulong next, uintptr_t retaddr)
     if (uc_fetch_waits(uc)) {
         env->eip = next;
         env->eflags &= ~RF_MASK;
-        uc_fetch_again(uc, retaddr, UC_FETCH_STATE);
+        uc_fetch_again(uc, retaddr, UC_FETCH_NEXT);
         if (uc_fetch_waits(uc)) {
             return;
         }
@@ -501,7 +502,7 @@ uint32_t HELPER(x86_leave_trace)(CPUArchState *env)
         uc_fetch_again(uc, GETPC(), UC_FETCH_INSN);
     }
     if (!cpu_loop_exit_requested(uc->cpu) || uc_fetch_waits(uc) ||
-        cpu_exit_flag_is_late(uc->cpu)) {
+        uc_smc_waits(uc) || cpu_exit_flag_is_late(uc->cpu)) {
         return false;
     }
     uc->skip_sync_pc_on_exit = false;

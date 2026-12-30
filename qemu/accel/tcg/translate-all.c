@@ -1,6 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-29: stores into the executing block
  * and flags written by newly installed memory callbacks. Check for code on
- * a data TLB fill. */
+ * a data TLB fill and for edits to the running block after callbacks. */
 /*
  *  Host code generation
  *
@@ -2964,10 +2964,8 @@ void tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, tb_page_addr_
     }
 }
 
-/* Whether the bytes TB was made from are the ones in memory, and the hooks
- * and the state its translator looked at the ones there are. */
-static bool tb_code_is_current(struct uc_struct *uc,
-                               const TranslationBlock *tb)
+/* A hook change alone does not change the bytes of the running block. */
+static bool tb_bytes_match(struct uc_struct *uc, const TranslationBlock *tb)
 {
     const unsigned before = tb_code_before(tb);
     const unsigned len = before + tb_code_span(tb);
@@ -2975,7 +2973,7 @@ static bool tb_code_is_current(struct uc_struct *uc,
     const unsigned first = MIN(len, TARGET_PAGE_SIZE - offset);
     const uint8_t *copy, *page;
 
-    if (!tb->code_copy || tb->made_at < uc->tb_state_epoch) {
+    if (!tb->code_copy) {
         return false;
     }
     copy = uc->tb_copies + tb->code_copy - 1;
@@ -2989,6 +2987,13 @@ static bool tb_code_is_current(struct uc_struct *uc,
         return page && !memcmp(page, copy + first, len - first);
     }
     return true;
+}
+
+/* Reuse also requires the state and hooks the translator saw. */
+static bool tb_code_is_current(struct uc_struct *uc,
+                               const TranslationBlock *tb)
+{
+    return tb->made_at >= uc->tb_state_epoch && tb_bytes_match(uc, tb);
 }
 
 /* A block that is known to hold the code in memory is linked to such
@@ -3648,7 +3653,8 @@ void tb_part_left(uintptr_t left, uc_tb *told)
  * cannot safely be repeated, the translator has put an exit check before
  * the next instruction. Dispatch there, after all parts of this store.
  * Other stores can still restart in a one-instruction block. */
-static bool finish_code_store(CPUState *cpu, TranslationBlock *tb, uintptr_t pc)
+static bool finish_code_store(CPUState *cpu, const TranslationBlock *tb,
+                              uintptr_t pc)
 {
 #ifdef TARGET_I386
     target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
@@ -3670,6 +3676,38 @@ static bool finish_code_store(CPUState *cpu, TranslationBlock *tb, uintptr_t pc)
 #endif
     return false;
 }
+
+#ifdef TARGET_I386
+/* After a callback, finish the reported instruction once. An unobserved
+ * access can instead restart after the mapping is repaired, without a
+ * check on every successful load or store. */
+bool x86_retry_changed_code(CPUState *cpu, const TranslationBlock *tb,
+                            uintptr_t host_pc, bool completed)
+{
+    struct uc_struct *uc = cpu->uc;
+
+    if (!tb || !host_pc || uc->skip_sync_pc_on_exit || uc->interpreting ||
+        uc->stop_request) {
+        return false;
+    }
+    if (uc_smc_pending(uc)) {
+        /* A second fetch can consume the first exit request. */
+        cpu_exit(cpu);
+        return false;
+    }
+    if (tb_bytes_match(uc, tb)) {
+        return false;
+    }
+    if (completed) {
+        /* The instruction hook has supplied its result and advanced
+         * the PC. Dispatch directly from its own exit check. */
+        uc->quit_request = true;
+        cpu_exit(cpu);
+        return false;
+    }
+    return !finish_code_store(cpu, tb, host_pc) && tb->unwatched;
+}
+#endif
 
 /* Whether the code that is running, which called from RETADDR, has bytes from
  * FROM to TO, counted from the start of its block. A block that goes on behind
@@ -3788,6 +3826,18 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
         // Unicorn: We may indeed generate a TB without any instruction which breaks qemu assumption.
         if ( (!(tb_end <= start || tb_start >= end)) || (tb_start == tb_end) ) {
 #ifdef TARGET_HAS_PRECISE_SMC
+#ifdef TARGET_I386
+            /* A nested guest store may also change a suspended block.
+             * A host write has no return address. Check the running
+             * block when its callback returns, after all the edits. */
+            if (!exit_pc && uc->nested_level > 1) {
+                uc->code_taken = true;
+            }
+            if (!retaddr && !exit_pc && uc->nested_level &&
+                !uc->fetch_request && !tb_bytes_match(uc, tb)) {
+                uc_take_code(uc);
+            }
+#endif
             if (current_tb_not_found) {
                 current_tb_not_found = false;
                 /* now we have a real cpu fault */

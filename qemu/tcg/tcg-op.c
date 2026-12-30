@@ -1,4 +1,5 @@
-/* Modified by NeverD contributors, 2026-12-29: finish observable code stores. */
+/* Modified by NeverD contributors, 2026-12-29: finish observable stores
+ * and check for code changes after memory callbacks. */
 /* Modified by NeverD contributors, 2026-12-29: a device callback can write
  * the flags in the middle of a translated block. */
 /*
@@ -3090,6 +3091,11 @@ void uc_helper_accesses(TCGContext *tcg_ctx, bool begins)
  * tells it what to ask. */
 static void check_loaded(TCGContext *tcg_ctx)
 {
+#ifdef TARGET_I386
+    if (uc_has_memory_callbacks(tcg_ctx->uc)) {
+        tcg_ctx->stop_check = true;
+    }
+#endif
     tcg_ctx->insn_loads = true;
     if (tcg_ctx->insn_changed) {
         defer_stop(tcg_ctx);
@@ -3110,10 +3116,8 @@ static void check_stored(TCGContext *tcg_ctx)
     /* Invalidation may have to wait for the instruction boundary to
      * avoid repeating a hook or a device write. This does not change
      * where a user stop can interrupt a plain multi-part store. */
-    if (tcg_ctx->insn_changed || tcg_ctx->uc->mapped_mmio_count ||
-        (tcg_ctx->uc->hook_mask & (UC_BLOCK_OBSERVERS |
-                                   UC_HOOK_BIT(MEM_WRITE) |
-                                   UC_HOOK_BIT(MEM_WRITE_AFTER)))) {
+    if (tcg_ctx->insn_changed || uc_has_memory_callbacks(tcg_ctx->uc) ||
+        (tcg_ctx->uc->hook_mask & UC_BLOCK_OBSERVERS)) {
         tcg_ctx->stop_check = true;
     }
 #endif
