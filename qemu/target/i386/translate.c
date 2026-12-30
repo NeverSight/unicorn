@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: XMM element offsets. */
 /* Modified by NeverD contributors, 2026-12-30: indexed addresses on
  * x86-64 hosts. */
 /* Modified by NeverD contributors, 2026-12-29: record the next exit
@@ -4703,7 +4704,6 @@ static void gen_sse_insert(DisasContext *s, MemOp size, int index, int offset,
                            int src1, TCGv_i64 value)
 {
     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-    const int element = offset + (index << size);
 
     if (gen_sse_host_pinsr(s, size, index, offset, src1, value)) {
         return;
@@ -4711,16 +4711,20 @@ static void gen_sse_insert(DisasContext *s, MemOp size, int index, int offset,
     gen_op_movo(s, offset, src1);
     switch (size) {
     case MO_8:
-        tcg_gen_st8_i64(tcg_ctx, value, tcg_ctx->cpu_env, element);
+        tcg_gen_st8_i64(tcg_ctx, value, tcg_ctx->cpu_env,
+                        offset + offsetof(ZMMReg, ZMM_B(index)));
         break;
     case MO_16:
-        tcg_gen_st16_i64(tcg_ctx, value, tcg_ctx->cpu_env, element);
+        tcg_gen_st16_i64(tcg_ctx, value, tcg_ctx->cpu_env,
+                         offset + offsetof(ZMMReg, ZMM_W(index)));
         break;
     case MO_32:
-        tcg_gen_st32_i64(tcg_ctx, value, tcg_ctx->cpu_env, element);
+        tcg_gen_st32_i64(tcg_ctx, value, tcg_ctx->cpu_env,
+                         offset + offsetof(ZMMReg, ZMM_L(index)));
         break;
     default:
-        tcg_gen_st_i64(tcg_ctx, value, tcg_ctx->cpu_env, element);
+        tcg_gen_st_i64(tcg_ctx, value, tcg_ctx->cpu_env,
+                       offset + offsetof(ZMMReg, ZMM_Q(index)));
         break;
     }
 }
@@ -4748,7 +4752,8 @@ static void gen_sse_merge_scalar(DisasContext *s, MemOp size, int offset,
         gen_sse_merge_half(s, 0, offset, src1, src2);
     } else if (!gen_sse_host(s, 0x21 | X86_SSE_0F3A, 1, offset, src1, src2,
                              0)) { /* insertps */
-        tcg_gen_ld32u_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env, src2);
+        tcg_gen_ld32u_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
+                          src2 + offsetof(ZMMReg, ZMM_L(0)));
         gen_sse_insert(s, MO_32, 0, offset, src1, s->tmp1_i64);
     }
 }
@@ -9882,6 +9887,7 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
                     } else {
                         op2_offset = offsetof(CPUX86State, xmm_t0);
                         gen_ld_scalar_env_A0(s, MO_32, op2_offset);
+                        op2_offset += offsetof(ZMMReg, ZMM_L(0));
                     }
                     if (!gen_sse_host(s, b | X86_SSE_0F3A, b1, op1_offset,
                                       sse_src1_offset(s, reg), op2_offset,

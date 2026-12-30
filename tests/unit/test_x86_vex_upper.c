@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: x86 descriptor byte order. */
 /* Original VEX upper-bit regression, NeverD contributors, 2026-12-21,
  * 2026-12-27.
  * Licensed under the same terms as the Unicorn unit tests. */
@@ -78,7 +79,8 @@ static void VexClearsWhatItWrites(void)
  * code of a 64-bit system registers 8 to 15 keep what they have. */
 static void CompatibilityCodeClearsEight(void)
 {
-    static const uint64_t Table[] = {0, 0x00cf9a000000ffffull /* 32 bits */};
+    /* A 32-bit code descriptor. */
+    static const uint64_t Table[] = {0, LEINT64(0x00cf9a000000ffffull)};
     /* push 8; push Code + 0x100; retfq */
     static const uint8_t Enter[] = {0x6a, 0x08, 0x68, 0x00, 0x11,
                                     0x00, 0x00, 0x48, 0xcb};

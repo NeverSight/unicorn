@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-30: document vector lane order. */
 /* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
 /* Modified by NeverD contributors, 2026-12-23: the 16-bit PC from the CS base;
    MSR accesses that fault are an invalid argument; flag writes keep only the
@@ -410,8 +411,8 @@ static inline unsigned vector_view(int mode, unsigned regid, unsigned *index)
     return 0;
 }
 
-/* The public buffer contains host-endian qwords in low-to-high order.
- * ZMM_Q also handles hosts with reversed internal lane numbering. */
+/* Both the register and the public buffer contain host-endian qwords
+ * in low-to-high order. The public buffer may be unaligned. */
 static inline void read_vector(const ZMMReg *reg, void *value, unsigned lanes)
 {
     for (unsigned i = 0; i < lanes; ++i) {

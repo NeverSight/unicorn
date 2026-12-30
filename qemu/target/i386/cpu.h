@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: ZMM lane order. */
 /* Modified by NeverD contributors, 2026-12-29: mark stores with an exit check. */
 /*
  * i386 virtual CPU header
@@ -1408,13 +1409,16 @@ typedef struct BNDCSReg {
 #define BNDCFG_BNDPRESERVE  2ULL
 #define BNDCFG_BDIR_MASK    TARGET_PAGE_MASK
 
+/* The translator moves consecutive qwords at increasing offsets and
+ * addresses the low XMM and YMM lanes from the start of a ZMM register.
+ * Only the elements within a host qword change order on big-endian hosts. */
+#define ZMM_Q(n) _q_ZMMReg[n]
+#define ZMM_D(n) _d_ZMMReg[n]
 #ifdef HOST_WORDS_BIGENDIAN
-#define ZMM_B(n) _b_ZMMReg[63 - (n)]
-#define ZMM_W(n) _w_ZMMReg[31 - (n)]
-#define ZMM_L(n) _l_ZMMReg[15 - (n)]
-#define ZMM_S(n) _s_ZMMReg[15 - (n)]
-#define ZMM_Q(n) _q_ZMMReg[7 - (n)]
-#define ZMM_D(n) _d_ZMMReg[7 - (n)]
+#define ZMM_B(n) _b_ZMMReg[(n) ^ 7]
+#define ZMM_W(n) _w_ZMMReg[(n) ^ 3]
+#define ZMM_L(n) _l_ZMMReg[(n) ^ 1]
+#define ZMM_S(n) _s_ZMMReg[(n) ^ 1]
 
 #define MMX_B(n) _b_MMXReg[7 - (n)]
 #define MMX_W(n) _w_MMXReg[3 - (n)]
@@ -1425,8 +1429,6 @@ typedef struct BNDCSReg {
 #define ZMM_W(n) _w_ZMMReg[n]
 #define ZMM_L(n) _l_ZMMReg[n]
 #define ZMM_S(n) _s_ZMMReg[n]
-#define ZMM_Q(n) _q_ZMMReg[n]
-#define ZMM_D(n) _d_ZMMReg[n]
 
 #define MMX_B(n) _b_MMXReg[n]
 #define MMX_W(n) _w_MMXReg[n]

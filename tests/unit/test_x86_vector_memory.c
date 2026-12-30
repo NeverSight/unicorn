@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: vector lane order on both host byte orders. */
 /* Original tests of vectors in memory, NeverD contributors, 2026-12-27.
  * Licensed under the same terms as the Unicorn unit tests.
  *
@@ -830,7 +831,129 @@ static void test_x86_vector_snapshot(void)
     OK(uc_close(UC));
 }
 
-TEST_LIST = {{"test_x86_vector_places_64", test_x86_vector_places_64},
+/* The API takes host-order qwords, low lane first. Guest memory is always
+ * little endian. Check the lanes as well as a store back to memory so two
+ * reversed moves cannot hide each other. */
+static void test_x86_vector_order(void)
+{
+    static const struct {
+        uint8_t code[8];
+        unsigned length, lanes;
+        bool keep_high;
+    } moves[] = {
+        /* movups xmm0,[rdi]; movups [rsi],xmm0 */
+        {{0x0f, 0x10, 0x07, 0x0f, 0x11, 0x06}, 6, 2, true},
+        /* vmovups xmm0,[rdi]; vmovups [rsi],xmm0 */
+        {{0xc5, 0xf8, 0x10, 7, 0xc5, 0xf8, 0x11, 6}, 8, 2, false},
+        /* vmovups ymm0,[rdi]; vmovups [rsi],ymm0 */
+        {{0xc5, 0xfc, 0x10, 7, 0xc5, 0xfc, 0x11, 6}, 8, 4, false},
+    };
+    const uint64_t initial[] = {17, 23, 31, 47};
+    const uint64_t guard[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const uint64_t src = Data + Page - 7, dst = Data + 9;
+    uint8_t bytes[32];
+    uc_engine *uc;
+
+    for (unsigned i = 0; i < sizeof(bytes); i++) {
+        bytes[i] = i + 1;
+    }
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_X86_HASWELL));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, 2 * Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, src, bytes, sizeof(bytes)));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &src));
+    OK(uc_reg_write(uc, UC_X86_REG_RSI, &dst));
+    for (unsigned i = 0; i < LENGTH(moves); i++) {
+        const uint64_t at = Code + i * Slot;
+        uint64_t value[4], neighbor[8];
+        uint8_t stored[32] = {0};
+
+        TEST_CASE_("move %u", i);
+        OK(uc_mem_write(uc, at, moves[i].code, moves[i].length));
+        OK(uc_mem_write(uc, dst, stored, sizeof(stored)));
+        OK(uc_reg_write(uc, UC_X86_REG_YMM0, initial));
+        OK(uc_reg_write(uc, UC_X86_REG_ZMM1, guard));
+        OK(uc_emu_start(uc, at, at + moves[i].length, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_YMM0, value));
+        OK(uc_reg_read(uc, UC_X86_REG_ZMM1, neighbor));
+        OK(uc_mem_read(uc, dst, stored, sizeof(stored)));
+        TEST_CHECK(memcmp(neighbor, guard, sizeof(guard)) == 0);
+        for (unsigned j = 0; j < LENGTH(value); j++) {
+            uint64_t want = 0;
+
+            if (j < moves[i].lanes) {
+                memcpy(&want, bytes + 8 * j, 8);
+                want = LEINT64(want);
+            } else if (moves[i].keep_high) {
+                want = initial[j];
+            }
+            TEST_CHECK(value[j] == want);
+            TEST_MSG("lane %u got %llx, expected %llx", j,
+                     (unsigned long long)value[j], (unsigned long long)want);
+        }
+        for (unsigned j = 0; j < sizeof(stored); j++) {
+            TEST_CHECK(stored[j] == (j < 8 * moves[i].lanes ? bytes[j] : 0));
+        }
+    }
+    OK(uc_close(uc));
+}
+
+/* Insert into both qwords of XMM0, leaving all other elements intact. */
+static void test_x86_vector_elements(void)
+{
+    static const uint64_t initial[] = {0x1112131415161718, 0xb1b2b3b4b5b6b7b8};
+    static const uint64_t src[] = {0xc1c2c3c4c5c6c7c8, 0xd1d2d3d4d5d6d7d8};
+    static const uint8_t bytes[] = {1, 2, 3, 4};
+    static const struct {
+        const char *name;
+        uint8_t code[7];
+        unsigned length, changed;
+        uint64_t want;
+    } cases[] = {
+        {"pinsrb 11", {0x66, 0x0f, 0x3a, 0x20, 0xc0, 11}, 6, 1,
+         0xb1b2b3b411b6b7b8},
+        {"pinsrw 4", {0x66, 0x0f, 0xc4, 0xc0, 4}, 5, 1, 0xb1b2b3b4b5b60011},
+        {"pinsrd 1", {0x66, 0x0f, 0x3a, 0x22, 0xc0, 1}, 6, 0,
+         0xeeff001115161718},
+        {"pinsrq 0", {0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc0, 0}, 7, 0,
+         0xaabbccddeeff0011},
+        {"insertps xmm2", {0x66, 0x0f, 0x3a, 0x21, 0xc2, 0x90}, 6, 0,
+         0xd5d6d7d815161718},
+        {"insertps [rdi]", {0x66, 0x0f, 0x3a, 0x21, 0x07, 0x30}, 6, 1,
+         0x04030201b5b6b7b8},
+    };
+    const uint64_t rax = 0xaabbccddeeff0011, rdi = Data;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_X86_HASWELL));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, Data, bytes, sizeof(bytes)));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
+    OK(uc_reg_write(uc, UC_X86_REG_RDI, &rdi));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM2, src));
+    for (unsigned i = 0; i < LENGTH(cases); i++) {
+        const uint64_t at = Code + i * Slot;
+        const unsigned j = cases[i].changed;
+        uint64_t value[2];
+
+        TEST_CASE(cases[i].name);
+        OK(uc_mem_write(uc, at, cases[i].code, cases[i].length));
+        OK(uc_reg_write(uc, UC_X86_REG_XMM0, initial));
+        OK(uc_emu_start(uc, at, at + cases[i].length, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_XMM0, value));
+        TEST_CHECK(value[j] == cases[i].want && value[1 - j] == initial[1 - j]);
+        TEST_MSG("%llx %llx", (unsigned long long)value[0],
+                 (unsigned long long)value[1]);
+    }
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"test_x86_vector_order", test_x86_vector_order},
+             {"test_x86_vector_elements", test_x86_vector_elements},
+             {"test_x86_vector_places_64", test_x86_vector_places_64},
              {"test_x86_vector_places_32", test_x86_vector_places_32},
              {"test_x86_vector_device", test_x86_vector_device},
              {"test_x86_vector_hook_later", test_x86_vector_hook_later},
