@@ -1,7 +1,9 @@
+/* Modified by NeverD contributors, 2026-12-30: distinguish register widths
+   from the byte order of x86 memory. */
 /* Modified by NeverD contributors, 2026-12-29: select tests by guest ISA. */
 /* Modified by NeverD contributors, 2026-12-24: the exits uc_ctl sets across
    runs, changes of the set, writes and runs from a hook. */
-#include "unicorn_test.h"
+#include "test_word.h"
 #include <time.h>
 #include <string.h>
 
@@ -646,7 +648,8 @@ static void test_uc_ctl_close_translated_page(void)
                    1, 0));
     OK(uc_emu_start(uc, 0x1000, 0x1000 + sizeof(code), 0, 0));
     OK(uc_mem_read(uc, 0x1800, &stored, sizeof(stored)));
-    TEST_CHECK(calls == 65 && stored == 1);
+    TEST_CHECK(calls == 65);
+    TEST_CHECK(LEINT32(stored) == 1);
     OK(uc_close(uc));
 }
 
@@ -1311,13 +1314,13 @@ static const chain_target chain_targets[] = {
 static uint32_t chain_run(uc_engine *uc, const chain_target *target,
                           uint64_t start, uint64_t end)
 {
-    uint64_t value = 0;
+    /* Even in 64-bit mode the x86 and AArch64 chains use EAX and W0. */
+    const bool wide =
+        target->arch == UC_ARCH_RISCV && target->mode == UC_MODE_RISCV64;
 
-    OK(uc_reg_write(uc, target->reg, &value));
+    write_word(uc, target->reg, 0, wide);
     OK(uc_emu_start(uc, start, end, 0, 0));
-    value = 0;
-    OK(uc_reg_read(uc, target->reg, &value));
-    return (uint32_t)value;
+    return (uint32_t)read_word(uc, target->reg);
 }
 
 /* A chain of a hundred blocks, each linked to the next. It lies on one page,
@@ -1433,8 +1436,8 @@ static void test_uc_ctl_flush_tb_host_loops(void)
             OK(uc_mem_map(uc, 0x200000, 0x1000, UC_PROT_ALL));
             for (unsigned i = 0; i < 12; ++i) {
                 const uint8_t imm = (uint8_t)(1 + i / 2);
-                uint64_t ebx = 0, edi = 0x200000, esp = 0x200800;
-                uint64_t ecx = 100 + i;
+                uint32_t ebx = 0, edi = 0x200000, esp = 0x200800;
+                uint32_t ecx = 100 + i;
                 const uint64_t end = ChainBase + 0x100 + loops[l].size;
 
                 storage[0x100 + loops[l].imm_at] = imm;
@@ -1446,11 +1449,9 @@ static void test_uc_ctl_flush_tb_host_loops(void)
                 OK(uc_emu_start(uc, ChainBase + 0x100, end, 0, 0));
                 ebx = 0;
                 OK(uc_reg_read(uc, UC_X86_REG_EBX, &ebx));
-                TEST_CHECK((uint32_t)ebx ==
-                           (100 + i) * imm * loops[l].per_trip +
-                               loops[l].extra);
-                TEST_MSG("mode %u loop %u run %u: %u", mode, l, i,
-                         (uint32_t)ebx);
+                TEST_CHECK(ebx == (100 + i) * imm * loops[l].per_trip +
+                                      loops[l].extra);
+                TEST_MSG("mode %u loop %u run %u: %u", mode, l, i, ebx);
             }
             OK(uc_close(uc));
             free(storage);
