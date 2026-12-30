@@ -952,7 +952,68 @@ static void test_x86_vector_elements(void)
     OK(uc_close(uc));
 }
 
+/* The low element can be a register operand or a scalar loaded to a
+ * temporary. The source can also be the low half of the destination. */
+static void test_x86_vector_broadcast(void)
+{
+    static const struct {
+        uint8_t opcode, width;
+        uint64_t repeated;
+    } cases[] = {
+        {0x78, 1, UINT64_C(0x0101010101010101)}, /* vpbroadcastb */
+        {0x79, 2, UINT64_C(0x0201020102010201)}, /* vpbroadcastw */
+        {0x58, 4, UINT64_C(0x0403020104030201)}, /* vpbroadcastd */
+        {0x59, 8, UINT64_C(0x0807060504030201)}, /* vpbroadcastq */
+        {0x18, 4, UINT64_C(0x0403020104030201)}, /* vbroadcastss */
+        {0x19, 8, UINT64_C(0x0807060504030201)}, /* vbroadcastsd */
+    };
+    const uint8_t bytes[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const uint64_t initial[] = {UINT64_C(0x0807060504030201), 9, 10, 11};
+    const uint64_t other[] = {21, 22, 23, 24};
+    uint64_t at = Code;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_X86_HASWELL));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_map(uc, Data, Page, UC_PROT_READ | UC_PROT_WRITE));
+    for (unsigned i = 0; i < LENGTH(cases); i++) {
+        /* A load wider than the source would read an unmapped page. */
+        const uint64_t end = Data + Page - cases[i].width;
+
+        OK(uc_mem_write(uc, end, bytes, cases[i].width));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &end));
+        for (unsigned k = 0; k < 4; k++) {
+            const bool wide = k & 1, memory = k & 2;
+            const uint8_t code[] = {0xc4, 0xe2, wide ? 0x7d : 0x79,
+                                    cases[i].opcode, memory ? 0x07 : 0xc0};
+            uint64_t value[4];
+
+            if (!wide && cases[i].opcode == 0x19) {
+                continue; /* VBROADCASTSD requires a 256-bit destination. */
+            }
+            TEST_CASE_("opcode %x, %s, %s", cases[i].opcode,
+                       wide ? "YMM" : "XMM", memory ? "memory" : "register");
+            OK(uc_mem_write(uc, at, code, sizeof(code)));
+            OK(uc_reg_write(uc, UC_X86_REG_YMM0, memory ? other : initial));
+            OK(uc_emu_start(uc, at, at + sizeof(code), 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_YMM0, value));
+            for (unsigned j = 0; j < LENGTH(value); j++) {
+                const uint64_t want = wide || j < 2 ? cases[i].repeated : 0;
+
+                TEST_CHECK(value[j] == want);
+                TEST_MSG("qword %u got %llx, expected %llx", j,
+                         (unsigned long long)value[j],
+                         (unsigned long long)want);
+            }
+            at += Slot;
+        }
+    }
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_x86_vector_order", test_x86_vector_order},
+             {"test_x86_vector_broadcast", test_x86_vector_broadcast},
              {"test_x86_vector_elements", test_x86_vector_elements},
              {"test_x86_vector_places_64", test_x86_vector_places_64},
              {"test_x86_vector_places_32", test_x86_vector_places_32},

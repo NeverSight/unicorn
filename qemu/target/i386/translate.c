@@ -1,4 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-30: XMM element offsets. */
+/* Modified by NeverD contributors, 2026-12-30: broadcast sources. */
 /* Modified by NeverD contributors, 2026-12-30: indexed addresses on
  * x86-64 hosts. */
 /* Modified by NeverD contributors, 2026-12-29: record the next exit
@@ -5480,6 +5481,33 @@ static bool x86_broadcast_size(int b, MemOp *size)
     }
 }
 
+/* Broadcast element zero to one 128-bit lane. The generic operation
+ * loads at a byte offset within the first host qword. */
+static void gen_sse_broadcast(DisasContext *s, int opcode, MemOp size,
+                              int dst, int src)
+{
+    if (gen_sse_host(s, opcode | X86_SSE_0F38, 1, dst, 0, src, 0)) {
+        return;
+    }
+    switch (size) {
+    case MO_8:
+        src += offsetof(ZMMReg, ZMM_B(0));
+        break;
+    case MO_16:
+        src += offsetof(ZMMReg, ZMM_W(0));
+        break;
+    case MO_32:
+        src += offsetof(ZMMReg, ZMM_L(0));
+        break;
+    case MO_64:
+        src += offsetof(ZMMReg, ZMM_Q(0));
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    tcg_gen_gvec_dup_mem(s->uc->tcg_ctx, size, dst, src, 16, 16);
+}
+
 /* 0f3a opcodes (sse_op_table7) whose VEX form takes vvvv as src1.  roundps/pd
  * (08/09) are 2-operand and pcmp*str (60-63) read dst as a source; roundss/sd
  * (0a/0b) are scalar and carry src1 into the upper lanes. */
@@ -7029,10 +7057,8 @@ static bool gen_sse_256(CPUX86State *env, DisasContext *s, int b, int b1,
                 const int to = op1_offset + half * YMM_HI_LANE_OFF;
 
                 /* VPBROADCASTQ is the VBROADCASTSD of an XMM register. */
-                if (!gen_sse_host(s, (sub == 0x19 ? 0x59 : sub) | X86_SSE_0F38,
-                                  1, to, 0, op2_offset, 0)) {
-                    tcg_gen_gvec_dup_mem(tcg_ctx, size, to, op2_offset, 16, 16);
-                }
+                gen_sse_broadcast(s, sub == 0x19 ? 0x59 : sub, size, to,
+                                  op2_offset);
             }
             return true;
         }
@@ -8994,11 +9020,7 @@ static void gen_sse_insn(CPUX86State *env, DisasContext *s, int b,
                 } else {
                     op2_offset = offsetof(CPUX86State, xmm_regs[rm | REX_B(s)]);
                 }
-                if (!gen_sse_host(s, b | X86_SSE_0F38, 1, op1_offset, 0,
-                                  op2_offset, 0)) {
-                    tcg_gen_gvec_dup_mem(tcg_ctx, ot, op1_offset, op2_offset,
-                                         16, 16);
-                }
+                gen_sse_broadcast(s, b, ot, op1_offset, op2_offset);
                 gen_clear_ymmh(s, reg);
                 break;
             }
