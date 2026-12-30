@@ -1,7 +1,8 @@
 /* Original tests of registers that memory callbacks write, NeverD
  * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
  * tests. */
-/* Modified by NeverD contributors, 2026-12-30: partially written batches. */
+/* Modified by NeverD contributors, 2026-12-30: partially written batches
+ * and native register widths in memory callbacks. */
 #include "run_targets.h"
 
 /* A register that a memory callback writes holds for the code behind the
@@ -97,22 +98,25 @@ static const struct program programs[] = {
 
 static struct {
     int written;
+    bool wide;
     unsigned calls;
 } c;
 
 static void on_access(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
                       int64_t value, void *user_data)
 {
-    const uint64_t written = Written;
+    const uint64_t wide = Written;
+    const uint32_t low = Written;
 
     if (c.calls++ == 0) {
-        OK(uc_reg_write(uc, c.written, &written));
+        OK(uc_reg_write(uc, c.written, c.wide ? (const void *)&wide
+                                              : (const void *)&low));
     }
 }
 
 static uc_engine *open_program(const struct program *p)
 {
-    const uint64_t old = 5;
+    const bool wide = wide_words(p->arch, p->mode);
     uc_engine *uc;
 
     OK(uc_open(p->arch, p->mode, &uc));
@@ -125,27 +129,28 @@ static uc_engine *open_program(const struct program *p)
     for (unsigned i = 0; i < 2 && p->base[i]; i++) {
         const uint64_t data = Data + 0x800 + 0x1000 * i;
 
-        OK(uc_reg_write(uc, p->base[i], &data));
+        write_word(uc, p->base[i], data, wide);
     }
-    OK(uc_reg_write(uc, p->written, &old));
+    write_word(uc, p->written, 5, wide);
     return uc;
 }
 
 static void check(const struct program *p, int type)
 {
-    uint64_t written = 0, copy = 0;
+    uint64_t written, copy;
     uc_engine *uc = open_program(p);
     uc_hook hook;
 
     c.written = p->written;
+    c.wide = wide_words(p->arch, p->mode);
     c.calls = 0;
     OK(uc_hook_add(uc, &hook, type, on_access, NULL, 1, 0));
     OK(uc_emu_start(uc, Code, Code + p->size, 0, 0));
-    OK(uc_reg_read(uc, p->written, &written));
-    OK(uc_reg_read(uc, p->copy, &copy));
+    written = read_word(uc, p->written);
+    copy = read_word(uc, p->copy);
     OK(uc_close(uc));
     if (c.calls) {
-        TEST_CHECK((uint32_t)written == Written && (uint32_t)copy == Written);
+        TEST_CHECK(written == Written && copy == Written);
         TEST_MSG("%s, the callback of a %s: the register is %llx, its copy "
                  "%llx",
                  p->name, type == UC_HOOK_MEM_READ ? "read" : "write",
