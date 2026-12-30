@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: SPARC32 start address. */
 /* Modified by NeverD contributors, 2026-12-29: preserve code changes across nested
  * runs and track new memory callbacks in a running block. Share requests
  * to refetch code. */
@@ -1659,8 +1660,11 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
 #endif
 #ifdef UNICORN_HAS_SPARC
     case UC_ARCH_SPARC:
-        // TODO: Sparc/Sparc64
-        uc_reg_write(uc, UC_SPARC_REG_PC, &begin);
+        if (uc->mode & UC_MODE_SPARC64) {
+            uc_reg_write(uc, UC_SPARC_REG_PC, &begin);
+        } else {
+            uc_reg_write(uc, UC_SPARC_REG_PC, &begin_pc32);
+        }
         break;
 #endif
 #ifdef UNICORN_HAS_PPC
