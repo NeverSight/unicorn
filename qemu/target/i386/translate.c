@@ -64,6 +64,7 @@
  * IMUL, rotates, INC and DEC are worked out when they are needed.
  * Modified by NeverD contributors, 2026-12-29: translate the fall-through
  * of branches into the middle of the current block.
+ * Modified by NeverD contributors, 2026-12-30: RDPID on big-endian hosts.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -21193,8 +21194,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                     goto illegal_op;
                 }
                 rm = (modrm & 7) | REX_B(s);
-                tcg_gen_ld32u_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env,
-                                  offsetof(CPUX86State, tsc_aux));
+                /* Load the whole host field. Its first four bytes need
+                 * not be the low half that RDPID writes. */
+                tcg_gen_ld_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env,
+                               offsetof(CPUX86State, tsc_aux));
+                tcg_gen_trunc_i64_tl(tcg_ctx, s->T0, s->tmp1_i64);
                 gen_op_mov_reg_v(s, MO_32, rm, s->T0);
                 break;
             }

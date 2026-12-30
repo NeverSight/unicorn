@@ -16,6 +16,8 @@
    only page known.
    Modified by NeverD contributors, 2026-12-29: the tiles of a new engine
    and one notification per self-modifying store. */
+/* Modified by NeverD contributors, 2026-12-30: check the live TSC_AUX
+   value read by RDPID in both guest modes. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -20323,16 +20325,35 @@ static void test_x86_rdpid_reads_tsc_aux_and_checks_cpuid(void)
         .rid = UINT32_C(0xc0000103),
         .value = UINT64_C(0x1122334455667788),
     };
+    uc_x86_msr stored = {.rid = tsc_aux.rid};
     uint64_t rax = UINT64_MAX;
+    uint32_t eax = 0;
     uc_engine *uc;
 
     uc_common_setup_cpu(&uc, UC_MODE_64, UC_CPU_X86_ICELAKE_CLIENT, code,
                         sizeof(code));
     OK(uc_reg_write(uc, UC_X86_REG_MSR, &tsc_aux));
+    OK(uc_reg_read(uc, UC_X86_REG_MSR, &stored));
+    TEST_CHECK(stored.value == UINT64_C(0x55667788));
     OK(uc_reg_write(uc, UC_X86_REG_RAX, &rax));
     OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
     OK(uc_reg_read(uc, UC_X86_REG_RAX, &rax));
     TEST_CHECK(rax == UINT64_C(0x55667788));
+
+    /* The same translation reads the current value, zero-extended. */
+    tsc_aux.value = UINT32_C(0x80000001);
+    OK(uc_reg_write(uc, UC_X86_REG_MSR, &tsc_aux));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_RAX, &rax));
+    TEST_CHECK(rax == UINT64_C(0x80000001));
+    OK(uc_close(uc));
+
+    uc_common_setup_cpu(&uc, UC_MODE_32, UC_CPU_X86_ICELAKE_CLIENT, code,
+                        sizeof(code));
+    OK(uc_reg_write(uc, UC_X86_REG_MSR, &tsc_aux));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
+    OK(uc_reg_read(uc, UC_X86_REG_EAX, &eax));
+    TEST_CHECK(eax == UINT32_C(0x80000001));
     OK(uc_close(uc));
 
     uc_common_setup_cpu(&uc, UC_MODE_64, UC_CPU_X86_IVYBRIDGE, code,
