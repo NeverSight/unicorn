@@ -1,7 +1,8 @@
 /* Original AArch64 common short sequence compression test, NeverD
  * contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 static const uint64_t code_start = 0x10000;
 static int undef_count;
@@ -25,7 +26,7 @@ static uint64_t run(int model, uint32_t insn, uint64_t x1, uint64_t x2)
     OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
     OK(uc_ctl_set_cpu_model(uc, model));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, sizeof(insn)));
+    arm_write_le32(uc, code_start, insn);
     OK(uc_reg_write(uc, UC_ARM64_REG_X0, &x0));
     OK(uc_reg_write(uc, UC_ARM64_REG_X1, &x1));
     OK(uc_reg_write(uc, UC_ARM64_REG_X2, &x2));

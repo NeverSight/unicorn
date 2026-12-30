@@ -1,6 +1,7 @@
 /* Original ARM NEON alignment regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 /* A NEON element or structure load or store with an alignment qualifier,
  * such as [r1:128], takes an Alignment fault when the address is not
@@ -19,7 +20,7 @@ static uc_err run_word(uint32_t insn, uint32_t r1)
     OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_A15));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(uc, data_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, sizeof(insn)));
+    arm_write_le32(uc, code_start, insn);
     OK(uc_reg_write(uc, UC_ARM_REG_C1_C0_2, &cpacr));
     OK(uc_reg_write(uc, UC_ARM_REG_FPEXC, &fpexc));
     OK(uc_reg_write(uc, UC_ARM_REG_R1, &r1));

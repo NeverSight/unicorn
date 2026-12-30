@@ -1,6 +1,7 @@
 /* Original ARM M-profile exception return regression, NeverD contributors,
  * 2026-12-22. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 /* A handler returns by branching to an EXC_RETURN value, which pops the
  * exception frame. That never happened: the run reported the branch as
@@ -18,7 +19,7 @@ static void write_frame(uc_engine *uc, uint32_t sp, uint32_t xpsr)
 {
     uint32_t frame[8] = {1, 2, 3, 4, 12, 0x08000201, (uint32_t)thread, xpsr};
 
-    OK(uc_mem_write(uc, sp, frame, sizeof(frame)));
+    arm_write_words(uc, sp, frame, sizeof(frame) / sizeof(*frame));
 }
 
 static uint32_t reg(uc_engine *uc, int id)

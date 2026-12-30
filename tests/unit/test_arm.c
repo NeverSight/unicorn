@@ -1,5 +1,6 @@
 /* Modified by NeverD contributors, 2026-12-19: match the public hook ABI. */
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -1287,9 +1288,11 @@ static void test_arm_context_regs(void)
  */
 static void test_arm_cp_reg_wildcards(void)
 {
-#define MCR(rt, op1, crn, crm, op2)                                            \
+#define CP_WORD(rt, op1, crn, crm, op2)                                        \
     (0xee000f10u | (op1) << 21 | (crn) << 16 | (rt) << 12 | (op2) << 5 | (crm))
-#define MRC(rt, op1, crn, crm, op2) (MCR(rt, op1, crn, crm, op2) | 1u << 20)
+#define MCR(rt, op1, crn, crm, op2) LEINT32(CP_WORD(rt, op1, crn, crm, op2))
+#define MRC(rt, op1, crn, crm, op2)                                            \
+    LEINT32(CP_WORD(rt, op1, crn, crm, op2) | 1u << 20)
     /* DACR has any op1, CRm and op2. */
     const uint32_t dacr[] = {MCR(0, 5, 3, 9, 6), MRC(1, 0, 3, 0, 0),
                              MRC(2, 2, 3, 1, 7)};
@@ -1303,6 +1306,7 @@ static void test_arm_cp_reg_wildcards(void)
     /* Its cache operations replace those that do nothing: they clear IMAX. */
     const uint32_t imax[] = {MCR(0, 0, 15, 2, 0), MCR(0, 0, 7, 5, 3),
                              MRC(1, 0, 15, 2, 0)};
+#undef CP_WORD
 #undef MCR
 #undef MRC
     const struct {

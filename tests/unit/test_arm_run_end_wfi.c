@@ -1,6 +1,7 @@
 /* Original tests of WFI hooks at the end of a run, NeverD contributors,
  * 2026-12-25. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: PC and counter widths. */
+#include "test_arm_values.h"
 
 /* The place where a run ends is not a WFI. Hooks of WFI used to be told of
  * one there. */
@@ -60,8 +61,8 @@ static void test_run_end_is_no_wfi(void)
         hooked.calls = 0;
         hooked.answer = i % 2;
         OK(uc_emu_start(uc, Code | (uint64_t)row->isa_bit, end, 0, 0));
-        OK(uc_reg_read(uc, row->pc, &pc));
-        OK(uc_reg_read(uc, row->counter, &count));
+        pc = arm_read_gpr(uc, row->arch, row->pc);
+        count = arm_read_gpr(uc, row->arch, row->counter);
         TEST_CHECK(hooked.calls == 0 && pc == end && count == Count);
         TEST_MSG("%s, answer %d: %u calls, PC +%llx, %llu instructions",
                  row->name, hooked.answer, hooked.calls,

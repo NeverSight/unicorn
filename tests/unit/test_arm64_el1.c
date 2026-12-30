@@ -2,7 +2,8 @@
  * exceptions, translation tables of every granule and size, and tags of
  * pointers, NeverD contributors, 2026-12-27. Licensed under the same terms as
  * the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: descriptors and PSTATE. */
+#include "test_arm_values.h"
 
 enum {
     Code = 0x10000,
@@ -58,13 +59,13 @@ static uint64_t read_reg(uc_engine *uc, int reg)
     return value;
 }
 
-static uc_engine *open_with_code(const void *code, size_t size)
+static uc_engine *open_with_code(const uint32_t *code, size_t count)
 {
     uc_engine *uc;
 
     OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
     OK(uc_mem_map(uc, Code, CodeSize, UC_PROT_ALL));
-    OK(uc_mem_write(uc, Code, code, size));
+    arm_write_words(uc, Code, code, count);
     return uc;
 }
 
@@ -88,8 +89,9 @@ static void test_exception_return(void)
 
     for (unsigned i = 0; i < sizeof(returns) / sizeof(*returns); i++) {
         const uint64_t expected = returns[i].state & ~(uint64_t)(1 << 21);
-        uc_engine *uc = open_with_code(code, sizeof(code));
-        uint64_t stack, state;
+        uc_engine *uc = open_with_code(code, sizeof(code) / sizeof(*code));
+        uint64_t stack;
+        uint32_t state = 0;
 
         write_reg(uc, UC_ARM64_REG_SP, Stack);
         write_reg(uc, UC_ARM64_REG_X0, returns[i].state);
@@ -97,10 +99,10 @@ static void test_exception_return(void)
         write_reg(uc, UC_ARM64_REG_X2, UserStack);
         OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
         stack = read_reg(uc, UC_ARM64_REG_X3);
-        state = read_reg(uc, UC_ARM64_REG_PSTATE);
+        OK(uc_reg_read(uc, UC_ARM64_REG_PSTATE, &state));
         TEST_CHECK(stack == returns[i].stack && state == expected);
         TEST_MSG("%" PRIx64 ": the state %" PRIx64 ", the stack at %" PRIx64,
-                 returns[i].state, state, stack);
+                 returns[i].state, (uint64_t)state, stack);
         OK(uc_close(uc));
     }
 }
@@ -151,13 +153,13 @@ static uint64_t descriptor_of(struct space *s, uint64_t address, unsigned leaf)
         if (level == leaf) {
             return at;
         }
-        OK(uc_mem_read(s->uc, at, &next_table, 8));
+        next_table = arm_read_le64(s->uc, at);
         if ((next_table & 3) == 1) {
             return 0;
         }
         if (!(next_table & 1)) {
             next_table = new_table(s) | 3;
-            OK(uc_mem_write(s->uc, at, &next_table, 8));
+            arm_write_le64(s->uc, at, next_table);
         }
         table = next_table & ~(uint64_t)3;
     }
@@ -169,7 +171,7 @@ static bool is_free(struct space *s, uint64_t address, unsigned leaf)
     uint64_t entry = 1;
 
     if (at) {
-        OK(uc_mem_read(s->uc, at, &entry, 8));
+        entry = arm_read_le64(s->uc, at);
     }
     return !(entry & 1);
 }
@@ -181,7 +183,7 @@ static void map(struct space *s, uint64_t address, uint64_t physical,
     /* accessed, and a page or a block */
     const uint64_t entry = (physical & ~inside) | 0x401 | (leaf == 3 ? 2 : 0);
 
-    OK(uc_mem_write(s->uc, descriptor_of(s, address, leaf), &entry, 8));
+    arm_write_le64(s->uc, descriptor_of(s, address, leaf), entry);
 }
 
 /* tags: which halves ignore the top byte of an address */
@@ -255,7 +257,7 @@ static void test_tables(void)
 {
     /* ldr w1, [x2]; tlbi vae1, x3 */
     static const uint32_t code[] = {0xb9400041, 0xd5088723};
-    uc_engine *uc = open_with_code(code, sizeof(code));
+    uc_engine *uc = open_with_code(code, sizeof(code) / sizeof(*code));
 
     unsigned checked = 0;
 
@@ -291,7 +293,7 @@ static void test_tables(void)
                 OK(uc_mem_map(uc, places[k] & ~(uint64_t)(DataSize - 1),
                               DataSize, UC_PROT_ALL));
                 words[k] = next() | 1;
-                OK(uc_mem_write(uc, places[k], &words[k], 4));
+                arm_write_le32(uc, places[k], words[k]);
             }
             map(&s, address, places[0], leaf);
             /* The entries of the round before have gone with its registers;
@@ -338,13 +340,13 @@ static void test_tags_without_mmu(void)
                                       0x7f000000000000, 0xffff800000000000,
                                       0xffffffffffff0000};
     static const uint32_t code[] = {0xb9400041}; /* ldr w1, [x2] */
-    uc_engine *uc = open_with_code(code, sizeof(code));
+    uc_engine *uc = open_with_code(code, sizeof(code) / sizeof(*code));
 
     for (unsigned i = 0; i < sizeof(places) / sizeof(*places); i++) {
         const uint32_t expected = 0x11111111 * (i + 1);
 
         OK(uc_mem_map(uc, places[i], 0x1000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, places[i] + 0x10, &expected, 4));
+        arm_write_le32(uc, places[i] + 0x10, expected);
     }
     for (unsigned round = 0; round < 8; round++) {
         /* The second time without a change of the register */
@@ -398,21 +400,21 @@ static void test_permissions(void)
     static const uint32_t code[] = {0xb9400041, 0xb9000041};
     static const uint32_t nop = 0xd503201f;
     enum { Target = 0x40000000, Physical = 0x3000000, PrefetchAbort = 3 };
-    uc_engine *uc = open_with_code(code, sizeof(code));
+    uc_engine *uc = open_with_code(code, sizeof(code) / sizeof(*code));
     uint64_t of_code, of_table, of_page, table, entry;
     struct space s;
 
     OK(uc_mem_map(uc, Pool, PoolSize, UC_PROT_ALL));
     OK(uc_mem_map(uc, Physical, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, Physical, &nop, 4));
+    arm_write_le32(uc, Physical, nop);
     open_space(&s, uc, 12, 39, 0);
     /* Both levels may execute a page that both may read only. */
     of_code = descriptor_of(&s, Code, 3);
     entry = Code | 0x4c3;
-    OK(uc_mem_write(uc, of_code, &entry, 8));
+    arm_write_le64(uc, of_code, entry);
     of_page = descriptor_of(&s, Target, 3);
     of_table = descriptor_of(&s, Target, 2);
-    OK(uc_mem_read(uc, of_table, &table, 8));
+    table = arm_read_le64(uc, of_table);
 
     for (unsigned kind = 0; kind < 256; kind++) {
         const unsigned access = kind & 3, below = kind >> 2 & 3;
@@ -423,9 +425,9 @@ static void test_permissions(void)
 
         entry = Physical | 0x403 | access << 6 | (uint64_t)pxn << 53 |
                 (uint64_t)uxn << 54;
-        OK(uc_mem_write(uc, of_page, &entry, 8));
+        arm_write_le64(uc, of_page, entry);
         entry = table | (uint64_t)below << 61 | never << 59;
-        OK(uc_mem_write(uc, of_table, &entry, 8));
+        arm_write_le64(uc, of_table, entry);
         OK(uc_ctl_flush_tlb(uc));
         for (unsigned way = 0; way < 4; way++) {
             const bool level = way & 1, wxn = way & 2;
@@ -436,12 +438,13 @@ static void test_permissions(void)
                         : uxn || (never & 2)) &&
                 !(wxn && store);
             uc_arm64_cp_reg control = {.op0 = 3, .crn = 1};
+            uint32_t state = level ? 0x3c5 : 0x3c0;
             int raised[3];
 
             OK(uc_reg_read(uc, UC_ARM64_REG_CP_REG, &control));
             write_sysreg(uc, 1, 0,
                          (control.val & ~(1ULL << 19)) | (uint64_t)wxn << 19);
-            write_reg(uc, UC_ARM64_REG_PSTATE, level ? 0x3c5 : 0x3c0);
+            OK(uc_reg_write(uc, UC_ARM64_REG_PSTATE, &state));
             write_reg(uc, UC_ARM64_REG_X1, nop);
             write_reg(uc, UC_ARM64_REG_X2, Target);
             raised[0] = step(uc, Code);

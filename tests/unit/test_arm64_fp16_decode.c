@@ -1,6 +1,7 @@
 /* Original AArch64 FP16 decode regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 /* The FP16 three-same and two-register miscellaneous classes have
  * unallocated encodings. Translating one reached an assertion and aborted
@@ -18,7 +19,7 @@ static uc_err run_word(uint32_t insn)
     OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
     OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_MAX));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, sizeof(insn)));
+    arm_write_le32(uc, code_start, insn);
     err = uc_emu_start(uc, code_start, code_start + 4, 0, 0);
     if (err != UC_ERR_OK) {
         OK(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));

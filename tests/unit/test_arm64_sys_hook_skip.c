@@ -1,6 +1,7 @@
 /* Original AArch64 system register hook regression, NeverD contributors,
  * 2026-12-22. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 /* A UC_HOOK_INSN callback that returns true skips the system register
  * access. For a register the CPU does not define, the skip went nowhere:
@@ -27,7 +28,7 @@ static int run_skipped(uint32_t insn, int ins, uc_err *err)
 
     OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, code, sizeof(code)));
+    arm_write_words(uc, code_start, code, sizeof(code) / sizeof(*code));
     OK(uc_hook_add(uc, &hook, UC_HOOK_INSN, (void *)skip_access, &calls, 1, 0,
                    ins));
     /* The count only keeps a failure from hanging the test. */

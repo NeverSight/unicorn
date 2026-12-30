@@ -1,6 +1,7 @@
 /* Original AArch64 should-be-one field regression, NeverD contributors,
  * 2026-12-23. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 static const uint64_t code_start = 0x10000;
 static const uint64_t data_start = 0x20000;
@@ -25,7 +26,7 @@ static int undefined(uint32_t insn)
     OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(uc, data_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, sizeof(insn)));
+    arm_write_le32(uc, code_start, insn);
     OK(uc_reg_write(uc, UC_ARM64_REG_X1, &x1));
     OK(uc_reg_write(uc, UC_ARM64_REG_X2, &x2));
     OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
