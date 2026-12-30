@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-29: callback flags on faults and
+ * fills that install memory observers or replace code. */
 /* Modified by NeverD contributors, 2026-12-22: live state around TLB fill
  * callbacks. */
 /* Modified by NeverD contributors, 2026-12-25: a stop or a new PC from a TLB
@@ -11,9 +13,9 @@
 
 #include <stdio.h>
 
-/* A PC that a callback has written stays. */
+/* Record the failed translation before leaving the current block. */
 static void raise_mmu_exception(CPUState *cs, target_ulong address,
-                                int rw, uintptr_t retaddr)
+                                int rw, uintptr_t retaddr, bool synced)
 {
     switch (rw) {
     case MMU_DATA_LOAD:
@@ -29,12 +31,7 @@ static void raise_mmu_exception(CPUState *cs, target_ulong address,
         cs->uc->invalid_error = UC_ERR_MMU_READ;
     }
     cs->uc->invalid_addr = address;
-    cpu_exit(cs->uc->cpu);
-    if (cs->uc->skip_sync_pc_on_exit) {
-        cs->uc->skip_sync_pc_on_exit = false;
-        retaddr = 0;
-    }
-    cpu_loop_exit_restore(cs, retaddr);
+    uc_exit_failed_access(cs->uc, retaddr, synced);
 }
 
 static uc_mem_type rw_to_mem_type(int rw)
@@ -140,16 +137,16 @@ bool unicorn_fill_tlb(CPUState *cs, vaddr address, int size,
     }
 
     if (ret) {
-        const bool again =
+        bool again =
             handled && uc_lazy_flags_resume(env, &flags) && retaddr;
 
         if (handled && retaddr && uc_fetch_waits(uc)) {
             /* First, for it may drop the entry that is made here. */
-            leave_at_hook(uc, env, true, retaddr);
+            again |= leave_at_hook(uc, env, true, retaddr);
         }
         tlb_set_page(cs, address & TARGET_PAGE_MASK, e.paddr & TARGET_PAGE_MASK, perms_to_prot(e.perms), mmu_idx, TARGET_PAGE_SIZE);
         if (again) {
-            leave_to_begin_again(uc, retaddr);
+            leave_to_begin_again(uc, retaddr, true);
         }
         if (handled) {
             /* Without RETADDR it is the look-up of the next block, or an
@@ -168,6 +165,6 @@ tlb_miss:
     if (probe) {
         return false;
     }
-    raise_mmu_exception(cs, address, rw, retaddr);
+    raise_mmu_exception(cs, address, rw, retaddr, handled && retaddr);
     return false;
 }

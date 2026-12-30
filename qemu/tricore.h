@@ -21,6 +21,7 @@
 #define have_popcnt have_popcnt_tricore
 #define have_avx1 have_avx1_tricore
 #define have_avx2 have_avx2_tricore
+#define translator_open_page translator_open_page_tricore
 #define have_aes have_aes_tricore
 #define have_f16c have_f16c_tricore
 #define have_fma have_fma_tricore
@@ -1298,6 +1299,14 @@
 #define tb_flush tb_flush_tricore
 #define tb_phys_invalidate tb_phys_invalidate_tricore
 #define tb_gen_code tb_gen_code_tricore
+#define tlb_place_for tlb_place_for_tricore
+#define tlb_place_missed tlb_place_missed_tricore
+#define tlb_place_counted tlb_place_counted_tricore
+#define tcg_gen_side_exit tcg_gen_side_exit_tricore
+#define tcg_gen_loop_head tcg_gen_loop_head_tricore
+#define tcg_gen_loop_back tcg_gen_loop_back_tricore
+#define tlb_page_alone tlb_page_alone_tricore
+#define tlb_places_free tlb_places_free_tricore
 #define tb_unlink_pages tb_unlink_pages_tricore
 #define address_space_translate_store address_space_translate_store_tricore
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_tricore
@@ -1308,8 +1317,10 @@
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_tricore
 #define tb_invalidate_phys_range tb_invalidate_phys_range_tricore
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_tricore
+#define tb_page_has_code tb_page_has_code_tricore
 #define tb_page_write_misses_code tb_page_write_misses_code_tricore
 #define tb_check_code tb_check_code_tricore
+#define tb_part_left tb_part_left_tricore
 #define ram_page_or_null ram_page_or_null_tricore
 #define tb_check_watchpoint tb_check_watchpoint_tricore
 #define tb_flush_jmp_cache tb_flush_jmp_cache_tricore

@@ -21,6 +21,7 @@
 #define have_popcnt have_popcnt_mips
 #define have_avx1 have_avx1_mips
 #define have_avx2 have_avx2_mips
+#define translator_open_page translator_open_page_mips
 #define have_aes have_aes_mips
 #define have_f16c have_f16c_mips
 #define have_fma have_fma_mips
@@ -1298,6 +1299,14 @@
 #define tb_flush tb_flush_mips
 #define tb_phys_invalidate tb_phys_invalidate_mips
 #define tb_gen_code tb_gen_code_mips
+#define tlb_place_for tlb_place_for_mips
+#define tlb_place_missed tlb_place_missed_mips
+#define tlb_place_counted tlb_place_counted_mips
+#define tcg_gen_side_exit tcg_gen_side_exit_mips
+#define tcg_gen_loop_head tcg_gen_loop_head_mips
+#define tcg_gen_loop_back tcg_gen_loop_back_mips
+#define tlb_page_alone tlb_page_alone_mips
+#define tlb_places_free tlb_places_free_mips
 #define tb_unlink_pages tb_unlink_pages_mips
 #define address_space_translate_store address_space_translate_store_mips
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_mips
@@ -1308,8 +1317,10 @@
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_mips
 #define tb_invalidate_phys_range tb_invalidate_phys_range_mips
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_mips
+#define tb_page_has_code tb_page_has_code_mips
 #define tb_page_write_misses_code tb_page_write_misses_code_mips
 #define tb_check_code tb_check_code_mips
+#define tb_part_left tb_part_left_mips
 #define ram_page_or_null ram_page_or_null_mips
 #define tb_check_watchpoint tb_check_watchpoint_mips
 #define tb_flush_jmp_cache tb_flush_jmp_cache_mips

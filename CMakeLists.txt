@@ -1263,6 +1263,7 @@ if(UNICORN_HAS_X86)
         test_x86_vex_forms
         test_x86_vex_scalar
         test_x86_compare_predicates
+        test_x86_conditions
         test_x86_vex_control
         test_x86_vex_moves
         test_x86_helper_store_faults
@@ -1329,6 +1330,9 @@ if(UNICORN_HAS_X86)
         test_x86_block_icount
         test_strerror
         test_x86_live_code_write
+        test_x86_long_blocks
+        test_x86_page_links
+        test_x86_rings
         test_context_parts
         test_x86_mmio_code
         test_x86_loop_targets
@@ -1449,7 +1453,10 @@ if (UNICORN_HAS_TRICORE)
 endif()
 
 # Extra tests
-set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_mem)
+# Modified by NeverD contributors, 2026-12-29: test_mem uses these two guests.
+if(UNICORN_HAS_X86 OR UNICORN_HAS_AARCH64)
+    list(APPEND UNICORN_TEST_FILE test_mem)
+endif()
 set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_ctl)
 if (UNICORN_HAS_ARM AND UNICORN_HAS_AARCH64 AND UNICORN_HAS_MIPS AND UNICORN_HAS_RISCV)
     set(UNICORN_TEST_FILE ${UNICORN_TEST_FILE} test_exit_reuse)
@@ -1481,11 +1488,13 @@ list(APPEND UNICORN_TEST_FILE
     test_page_crossing
     test_two_pages
     test_tlb_size
+    test_recent_pages
     test_code_taken
     test_count_end
     test_hook_ranges
     test_nested_run
     test_nested_state
+    test_new_edges
     test_restart
     test_run_end_blocks
     test_stop_threads

@@ -1,3 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: SPARC32 start address and
+ * restoration of replaced memory mappings. */
+/* Modified by NeverD contributors, 2026-12-29: preserve code changes across nested
+ * runs and track new memory callbacks in a running block. Share requests
+ * to refetch code. */
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified by NeverD contributors, 2026-12-22: x86 execution, observers,
@@ -21,7 +26,12 @@
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-27: AArch64 batch reads; the mode
  * that a target tells; contexts that do not fit the CPU, and where their data
- * lies; what a snapshot holds is asked in one place. */
+ * lies; what a snapshot holds is asked in one place.
+ * Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
+ * page; ends of a run that a callback sets; regions that are unmapped between
+ * two snapshots; snapshots whose memory is gone; the state of the thread
+ * behind each way out of a context; the block that a new edge comes from; a
+ * hook of edges drops the blocks that go on behind a branch. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -295,14 +305,20 @@ static gboolean uc_drop_exit_iter(gpointer key, gpointer val, gpointer data)
     return false;
 }
 
-/* Drops the blocks kept for the exits uc_ctl set, which end at them:
- * before that set changes or stops applying. */
-static void uc_drop_kept_ctl_exits(uc_engine *uc)
+/* Drops the blocks that halt where a run ends, or pass it: in front of a change
+ * of the exits that uc_ctl sets, of which some may have been kept for the next
+ * run, and behind it. That is for a callback, whose run goes on with the
+ * blocks that it has. */
+static void uc_drop_exits(uc_engine *uc)
 {
-    if (uc->ctl_exits_kept) {
-        uc->ctl_exits_kept = false;
+    if (!uc->use_exits) {
+        for (int level = 0; level < uc->nested_level; level++) {
+            uc->invalidate_exit(uc, uc->exits[level]);
+        }
+    } else if (uc->ctl_exits_kept || uc->nested_level) {
         g_tree_foreach(uc->ctl_exits, uc_drop_exit_iter, uc);
     }
+    uc->ctl_exits_kept = false;
 }
 
 static gint uc_exits_cmp(gconstpointer a, gconstpointer b, gpointer user_data)
@@ -353,6 +369,7 @@ static uc_err uc_init_engine(uc_engine *uc)
     uc->context_content = UC_CTL_CONTEXT_CPU;
 
     uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
+    uc->snapshots = g_array_new(false, false, sizeof(uint64_t));
 
     /* Another thread that sees this uses the CPU, to stop a run. */
     smp_wmb();
@@ -360,6 +377,8 @@ static uc_err uc_init_engine(uc_engine *uc)
 
     return UC_ERR_OK;
 }
+
+static unsigned engines_opened;
 
 UNICORN_EXPORT
 uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
@@ -385,6 +404,7 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
         uc->errnum = UC_ERR_OK;
         uc->arch = arch;
         uc->mode = mode;
+        uc->number = atomic_inc_fetch(&engines_opened);
         uc->block_budget =
             arch == UC_ARCH_X86 && (mode == UC_MODE_32 || mode == UC_MODE_64);
         uc->reg_read = default_reg_read;
@@ -601,6 +621,7 @@ uc_err uc_close(uc_engine *uc)
         g_free(mr);
     }
     g_array_free(uc->unmapped_regions, true);
+    g_array_free(uc->snapshots, true);
 
     // Thread relateds.
     if (uc->qemu_thread_data) {
@@ -1074,7 +1095,7 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
         if (uc_snapshot_holds(uc, mr)) {
             uint64_t align = uc->target_page_align;
             mr = uc->memory_cow(uc, mr, address & ~align,
-                                (len + (address & align) + align) & ~align);
+                                (len + (address & align) + align) & ~align, 0);
             if (!mr) {
                 restore_jit_state(uc);
                 return UC_ERR_NOMEM;
@@ -1379,8 +1400,10 @@ struct suspended_run {
     bool stop;
     bool timed_out;
     bool interpreting;
+    uintptr_t smc_end;
     uint8_t insn_state;
     uint8_t helper_changed;
+    uint32_t last_tb_offset;
 };
 
 /* Before a run in a callback. It has a timeout of its own if TIMED, and
@@ -1404,9 +1427,11 @@ static void suspend_run(uc_engine *uc, struct suspended_run *run, bool timed)
     }
     run->timed_out = uc->timed_out;
     run->interpreting = uc->interpreting;
+    run->smc_end = uc_smc_pending(uc) ? uc->smc_end : 0;
     uc->interpreting = false;
     run->insn_state = uc->cpu->uc_insn_state;
     run->helper_changed = uc->cpu->uc_helper_changed;
+    run->last_tb_offset = uc->cpu->last_tb_offset;
     uc->cpu->uc_insn_state = UC_INSN_STARTS_OVER;
     reset_run(uc);
     if (t) {
@@ -1433,6 +1458,7 @@ static void resume_run(uc_engine *uc, const struct suspended_run *run,
     uc->interpreting = run->interpreting;
     uc->cpu->uc_insn_state = run->insn_state;
     uc->cpu->uc_helper_changed = run->helper_changed;
+    uc->cpu->last_tb_offset = run->last_tb_offset;
     uc->nested_timed_out = uc->timed_out;
     if (timed) {
         uc->timeout = run->timeout;
@@ -1445,7 +1471,11 @@ static void resume_run(uc_engine *uc, const struct suspended_run *run,
         }
         run_timer_unlock(t);
     }
-    if (uc->stop_request) {
+    if (run->smc_end) {
+        uc->smc_end = run->smc_end;
+        uc->quit_request = true;
+    }
+    if (uc->stop_request || run->smc_end) {
         break_translation_loop(uc);
     }
     if (timed && run->deadline) {
@@ -1631,8 +1661,11 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
 #endif
 #ifdef UNICORN_HAS_SPARC
     case UC_ARCH_SPARC:
-        // TODO: Sparc/Sparc64
-        uc_reg_write(uc, UC_SPARC_REG_PC, &begin);
+        if (uc->mode & UC_MODE_SPARC64) {
+            uc_reg_write(uc, UC_SPARC_REG_PC, &begin);
+        } else {
+            uc_reg_write(uc, UC_SPARC_REG_PC, &begin_pc32);
+        }
         break;
 #endif
 #ifdef UNICORN_HAS_PPC
@@ -1708,10 +1741,8 @@ static QEMU_NOINLINE uc_err start_vm(uc_engine *uc, uint64_t begin,
     }
 
     // If UC_CTL_UC_USE_EXITS is set, then the @until param won't have any
-    // effect. This is designed for the backward compatibility.
-    if (!uc->use_exits) {
-        uc->exits[uc->nested_level - 1] = until;
-    }
+    // effect, unless a callback of the run takes that back.
+    uc->exits[uc->nested_level - 1] = until;
 
     if (timeout) {
         // microseconds -> nanoseconds; a larger timeout never expires
@@ -1746,20 +1777,6 @@ static struct uc_outer_code outer_code(uc_engine *uc)
     return outer;
 }
 
-/* A callback has taken memory away, or the right to execute it, and the run
- * may be about to execute an instruction there. The run finds out when the
- * callback has returned, by fetching the instruction again: only the CPU
- * knows its address, and until then the callback can give the memory back.
- * The runs around this one do the same when their callback returns. */
-static void take_code(uc_engine *uc)
-{
-    if (uc->nested_level) {
-        uc->code_taken = true;
-        uc->fetch_request = true;
-        break_translation_loop(uc);
-    }
-}
-
 /* A callback that has started a run returns. The run around it goes on
  * where it was, unless the callback has written a PC since. */
 void uc_resume_outer(uc_engine *uc)
@@ -1787,7 +1804,7 @@ void uc_resume_outer(uc_engine *uc)
         cpu->icount_decr_ptr->u16.high = -1;
     }
     if (uc->code_taken) {
-        take_code(uc);
+        uc_take_code(uc);
     }
 }
 
@@ -1885,6 +1902,7 @@ QEMU_ALIGNED(64) uc_err uc_emu_start(uc_engine *uc, uint64_t begin,
     }
 
     uc->nested_level = 0;
+    uc->callbacks_added = false;
     uc->emulation_done = true;
     if (uc->hooks_to_del.head) {
         clear_deleted_hooks(uc);
@@ -2007,6 +2025,19 @@ static bool reserve_mapped_blocks(uc_engine *uc, unsigned extra)
     return true;
 }
 
+/* The first memory hook or device invalidates code made on the assumption
+ * that no callback can run during a successful access. */
+static void drop_unwatched_blocks(uc_engine *uc)
+{
+    const struct hook everywhere = {.begin = 1};
+
+    if (uc->unwatched_blocks) {
+        uc->unwatched_blocks = false;
+        uc->callbacks_added = uc->nested_level != 0;
+        uc->invalidate_trace(uc, &everywhere);
+    }
+}
+
 // common setup/error checking shared between uc_mem_map and uc_mem_map_ptr
 static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
 {
@@ -2026,6 +2057,7 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
     uc->mapped_block_count++;
     if (!block->ram) {
         uc->mapped_mmio_count++;
+        drop_unwatched_blocks(uc);
     }
 
     return UC_ERR_OK;
@@ -2115,19 +2147,6 @@ uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
     return res;
 }
 
-/* Drops the blocks that were made while nothing could call back in the middle
- * of their instructions. DROP says so for more than the calls of helpers. */
-static void drop_unwatched_blocks(uc_engine *uc, bool drop)
-{
-    const struct hook everywhere = {.begin = 1};
-
-    if (drop || uc->unwatched_helpers) {
-        uc->unwatched_flags = false;
-        uc->unwatched_helpers = false;
-        uc->invalidate_trace(uc, &everywhere);
-    }
-}
-
 UNICORN_EXPORT
 uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
                    uc_cb_mmio_read_t read_cb, void *user_data_read,
@@ -2147,9 +2166,6 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
     // (or lack thereof) will determine the permissions used.
     res = mem_map(uc, uc->memory_map_io(uc, address, size, read_cb, write_cb,
                                         user_data_read, user_data_write));
-    if (res == UC_ERR_OK) {
-        drop_unwatched_blocks(uc, false);
-    }
     restore_jit_state(uc);
     return res;
 }
@@ -2384,7 +2400,7 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
     }
 
     if (remove_exec) {
-        take_code(uc);
+        uc_take_code(uc);
     }
 
     /* TLB entries cache the fast-path read/write/execute permissions.  Flush
@@ -2468,7 +2484,7 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
 
     if (uc->snapshot_level > 0) {
         uc_err res = uc_mem_unmap_snapshot(uc, address, size, NULL);
-        take_code(uc);
+        uc_take_code(uc);
         restore_jit_state(uc);
         return res;
     }
@@ -2501,7 +2517,7 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
         count += len;
         addr += len;
     }
-    take_code(uc);
+    uc_take_code(uc);
 
     restore_jit_state(uc);
     return err;
@@ -2587,6 +2603,9 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     hook->first = begin > end ? 0 : begin;
     hook->span = begin > end ? UINT64_MAX : end - begin;
     hook->type = type;
+    if (type & UC_HOOK_CODE) {
+        hook->code_epoch = uc->tb_epoch;
+    }
     hook->callback = callback;
     hook->user_data = user_data;
     hook->refs = 0;
@@ -2700,10 +2719,11 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
     } else {
         refresh_memory_hooks(uc, type);
         if (uc->hook_mask & UC_MEMORY_HOOKS) {
-            drop_unwatched_blocks(uc, uc->unwatched_flags);
+            drop_unwatched_blocks(uc);
         }
         /* The internal x86 instruction counter has a dedicated TB key. */
-        if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT)) &&
+        if ((type & (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT |
+                     UC_HOOK_EDGE_GENERATED)) &&
             !(uc->hook_insert && uc->arch == UC_ARCH_X86)) {
             uc->invalidate_trace(uc, hook);
         }
@@ -2935,6 +2955,7 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
             context->fv = g_malloc0(sizeof(*context->fv));
         }
         if (!context->fv) {
+            restore_jit_state(uc);
             return UC_ERR_NOMEM;
         }
         if (!uc->flatview_copy(uc, context->fv,
@@ -2942,11 +2963,21 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
             restore_jit_state(uc);
             return UC_ERR_NOMEM;
         }
-        ret = uc_snapshot(uc);
-        if (ret != UC_ERR_OK) {
-            restore_jit_state(uc);
-            return ret;
+        /* Contexts with the same memory share a snapshot, and can be restored
+         * in any order. */
+        if (uc->snapshots->len == 0 || uc->memory_changed) {
+            ret = uc_snapshot(uc);
+            if (ret != UC_ERR_OK) {
+                restore_jit_state(uc);
+                return ret;
+            }
+            uc->last_snapshot++;
+            g_array_append_val(uc->snapshots, uc->last_snapshot);
+            uc->memory_changed = false;
         }
+        context->owner = uc->number;
+        context->snapshot = g_array_index(uc->snapshots, uint64_t,
+                                          uc->snapshots->len - 1);
         uc->tcg_flush_tlb(uc);
         context->content |= UC_CTL_CONTEXT_MEMORY;
     }
@@ -3210,6 +3241,16 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
     return UC_ERR_OK;
 }
 
+/* Whether UC still has the memory that CONTEXT saved: a restore of an older
+ * snapshot takes it away. */
+static bool snapshot_is_there(const uc_engine *uc, const uc_context *context)
+{
+    const unsigned at = context->snapshot_level - 1;
+
+    return context->owner == uc->number && at < uc->snapshots->len &&
+           g_array_index(uc->snapshots, uint64_t, at) == context->snapshot;
+}
+
 UNICORN_EXPORT
 uc_err uc_context_restore(uc_engine *uc, uc_context *context)
 {
@@ -3231,18 +3272,25 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
         return UC_ERR_ARG;
     }
     if (uc->context_content & UC_CTL_CONTEXT_MEMORY) {
+        if (!snapshot_is_there(uc, context)) {
+            restore_jit_state(uc);
+            return UC_ERR_ARG;
+        }
         uc->snapshot_level = context->snapshot_level;
+        g_array_set_size(uc->snapshots, uc->snapshot_level);
         if (!uc->flatview_copy(uc, uc->address_space_memory.current_map,
                                context->fv, true)) {
+            restore_jit_state(uc);
             return UC_ERR_NOMEM;
         }
         ret = uc_restore_latest_snapshot(uc);
-        take_code(uc);
+        uc_take_code(uc);
         if (ret != UC_ERR_OK) {
             restore_jit_state(uc);
             return ret;
         }
         uc_snapshot(uc);
+        uc->memory_changed = false;
         /* RAM allocation hints describe the live block list. Restoring
          * them from a snapshot could reintroduce an obsolete tail. */
         uc->tcg_flush_tlb(uc);
@@ -3274,6 +3322,7 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
         restore_jit_state(uc);
         return ret;
     }
+    restore_jit_state(uc);
     return UC_ERR_OK;
 }
 
@@ -3393,16 +3442,16 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
     case UC_CTL_UC_USE_EXITS: {
         if (rw == UC_CTL_IO_WRITE) {
             int use_exits = va_arg(args, int);
-            if (uc->ctl_exits_kept) {
-                save_jit_state(uc);
-                uc_drop_kept_ctl_exits(uc);
-                restore_jit_state(uc);
-            }
+
+            save_jit_state(uc);
+            uc_drop_exits(uc);
             /* Re-enabling starts from an empty exit list. */
             if (!use_exits && uc->ctl_exits != NULL) {
                 g_tree_remove_all(uc->ctl_exits);
             }
             uc->use_exits = use_exits != 0;
+            uc_drop_exits(uc);
+            restore_jit_state(uc);
             if (uc->publish_run) {
                 uc->publish_run(uc);
             }
@@ -3451,12 +3500,13 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
             uint64_t *exits = va_arg(args, uint64_t *);
             size_t cnt = va_arg(args, size_t);
 
-            uc_drop_kept_ctl_exits(uc);
+            uc_drop_exits(uc);
             g_tree_remove_all(uc->ctl_exits);
 
             for (size_t i = 0; i < cnt; i++) {
                 uc_add_exit(uc, exits[i]);
             }
+            uc_drop_exits(uc);
         } else {
             err = UC_ERR_ARG;
         }
@@ -3814,49 +3864,49 @@ static uc_err uc_restore_latest_snapshot(struct uc_struct *uc)
      * would keep a pointer to it. */
     QTAILQ_FOREACH(subregion, &uc->system_memory->subregions, subregions_link)
     {
-        uc->memory_filter_subregions(subregion, uc->snapshot_level);
+        /* A newer container still needs its original block for unmap. */
+        if (subregion->priority < uc->snapshot_level) {
+            uc->memory_filter_subregions(subregion, uc->snapshot_level);
+        }
     }
     QTAILQ_FOREACH_SAFE(subregion, &uc->system_memory->subregions,
                         subregions_link, subregion_next)
     {
-        if (subregion->priority >= uc->snapshot_level ||
-            (!subregion->terminates && QTAILQ_EMPTY(&subregion->subregions))) {
+        if (subregion->priority >= uc->snapshot_level) {
             uc->memory_unmap(uc, subregion);
         }
     }
 
     for (size_t i = uc->unmapped_regions->len; i-- > 0;) {
         mr = g_array_index(uc->unmapped_regions, MemoryRegion *, i);
-        // same dirty hack as in memory_moveout see qemu/softmmu/memory.c:
-        // the region mapped first has the smallest priority, and is last
-        initial_mr = QTAILQ_LAST(&mr->subregions);
-        if (!initial_mr) {
-            initial_mr = mr;
-        }
-        /* same dirty hack as in memory_moveout see qemu/softmmu/memory.c */
+        /* same dirty hack as in memory_moveout see qemu/softmmu/memory.c:
+         * a region that stays out keeps its level, for an older snapshot */
         level = (intptr_t)mr->container;
-        mr->container = NULL;
 
         if (level < uc->snapshot_level) {
             break;
         }
-        if (memory_overlap(uc, mr->addr, int128_get64(mr->size))) {
-            return UC_ERR_MAP;
-        }
-        /* Free the copies while the region is out of the memory map, which
-         * moving it in rebuilds: a map with a copy in it would keep a
-         * pointer to it. */
-        uc->memory_filter_subregions(mr, uc->snapshot_level);
-        if (initial_mr != mr && QTAILQ_EMPTY(&mr->subregions)) {
-            /* everything in the container was newer than the snapshot, and
-             * is freed: the container goes, with no block to map */
+        /* A mapping created and then removed between snapshots has no
+         * place in the older map. Its address may already be in use. */
+        if (mr->priority >= uc->snapshot_level) {
+            mr->container = NULL;
             mr->destructor(mr);
             g_free(mr);
             g_array_remove_range(uc->unmapped_regions, i, 1);
             continue;
         }
+        if (memory_overlap(uc, mr->addr, int128_get64(mr->size))) {
+            return UC_ERR_MAP;
+        }
+        mr->container = NULL;
+        /* Free the copies while the region is out of the memory map, which
+         * moving it in rebuilds: a map with a copy in it would keep a
+         * pointer to it. */
+        uc->memory_filter_subregions(mr, uc->snapshot_level);
+        /* The original block has the lowest priority and comes last. */
+        initial_mr = QTAILQ_LAST(&mr->subregions);
         uc->memory_movein(uc, mr);
-        mem_map(uc, initial_mr);
+        mem_map(uc, initial_mr ? initial_mr : mr);
         g_array_remove_range(uc->unmapped_regions, i, 1);
     }
     uc->snapshot_level--;

@@ -21,7 +21,9 @@
 /* Modified by NeverD contributors, 2026-12-25: SYSCALL traps; the base
    register is written behind the access. */
 /* Modified by NeverD contributors, 2026-12-26: traps as the architecture manual
-   describes them. */
+   describes them.
+   Modified by NeverD contributors, 2026-12-29: code is read by the
+   translator's functions. */
 
 /*
    Modified for Unicorn Engine by Eric Poole <eric.poole@aptiv.com>, 2022
@@ -9820,7 +9822,8 @@ static bool insn_crosses_page(CPUTriCoreState *env, DisasContext *ctx)
      * 4 bytes from the page boundary, so we cross the page if the first
      * 16 bits indicate that this is a 32 bit insn.
      */
-    uint16_t insn = cpu_lduw_code(env, ctx->base.pc_next);
+    uint16_t insn =
+        translator_lduw(ctx->uc->tcg_ctx, env, ctx->base.pc_next);
 
     return !tricore_insn_is_16bit(insn);
 }
@@ -9878,7 +9881,7 @@ static void tricore_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     if (uc_addr_is_exit(uc, ctx->base.pc_next)) {
         ctx->base.is_jmp = DISAS_UC_EXIT;
     } else {
-        insn_lo = cpu_lduw_code(env, ctx->base.pc_next);
+        insn_lo = translator_lduw(tcg_ctx, env, ctx->base.pc_next);
         is_16bit = tricore_insn_is_16bit(insn_lo);
 
         insn_size = is_16bit ? 2 : 4;
@@ -9899,7 +9902,8 @@ static void tricore_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
             ctx->pc_succ_insn = ctx->base.pc_next + 2;
             decode_16Bit_opc(ctx);
         } else {
-            uint32_t insn_hi = cpu_lduw_code(env, ctx->base.pc_next + 2);
+            uint32_t insn_hi =
+                translator_lduw(tcg_ctx, env, ctx->base.pc_next + 2);
             ctx->opcode = insn_hi << 16 | insn_lo;
             ctx->pc_succ_insn = ctx->base.pc_next + 4;
             decode_32Bit_opc(ctx);

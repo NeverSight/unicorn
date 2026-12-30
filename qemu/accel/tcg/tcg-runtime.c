@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-29: exit at the instruction
+ * boundary after guest stores or callbacks that change code. */
 /*
  * Tiny Code Generator for QEMU
  *
@@ -13,6 +15,8 @@
  * the next block; an exit flag without a reason is not followed.
  * Modified by NeverD contributors, 2026-12-28: the next block is looked up
  * without a stack frame; EIP of an x86 block.
+ * Modified by NeverD contributors, 2026-12-29: request links for indirect
+ * branches on x86.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -185,10 +189,9 @@ static QEMU_NOINLINE void *lookup_tb_ptr(CPUArchState *env)
     return tb->tc.ptr;
 }
 
-/* Loops over many blocks spend much of their time here: at the start of a
- * cache line, wherever the code in front of it ends, and with nothing but
+/* Loops over many blocks spend much of their time here: with nothing but
  * what nearly every jump needs, so that it takes no stack frame. */
-QEMU_ALIGNED(64) void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+static inline QEMU_ALWAYS_INLINE void *lookup_next_block(CPUArchState *env)
 {
     uint32_t cflags = curr_cflags() | CF_UC_CLUSTER;
     TranslationBlock *tb;
@@ -209,6 +212,29 @@ QEMU_ALIGNED(64) void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     }
     return tb->tc.ptr;
 }
+
+/* At the start of a cache line, wherever the code in front of it ends. */
+QEMU_ALIGNED(64) void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+{
+    return lookup_next_block(env);
+}
+
+#ifdef TARGET_I386
+/* The branch at the end of the block SOURCE goes elsewhere than last time.
+ * As long as it has no link it leaves by exit zero, which asks for one, and
+ * which can store the PC once more from the word that names the target. */
+QEMU_ALIGNED(64) void *HELPER(x86_lookup_or_link)(CPUArchState *env,
+                                                  void *source)
+{
+    TranslationBlock *tb = source;
+
+    if (unlikely(!tb->jmp_dest[0])) {
+        tb->x86_linked_pc = env->eip;
+        return (char *)tb->tc.ptr + tb->jmp_reset_offset[0];
+    }
+    return lookup_next_block(env);
+}
+#endif
 
 void HELPER(exit_atomic)(CPUArchState *env)
 {
@@ -268,7 +294,9 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
         in_delay_slot = uc_mid_sequence(uc->cpu->env_ptr);
     }
 #endif
-    if (uc_fetch_waits(uc) && !in_delay_slot) {
+    /* A block that exits for a code change will fetch the next instruction
+     * at dispatch. A fetch here would consume its exit request. */
+    if (uc_fetch_waits(uc) && !in_delay_slot && !uc->quit_request) {
         uc_fetch_again(uc, retaddr,
                        check_exit_address ? UC_FETCH_BLOCK : UC_FETCH_INSN);
         if (uc_fetch_waits(uc)) {
@@ -277,6 +305,13 @@ static QEMU_NOINLINE void leave_run(uc_engine *uc, target_ulong pc,
             return;
         }
     }
+#ifdef TARGET_I386
+    if (uc_smc_waits(uc) && retaddr < uc->smc_end) {
+        /* A store or its callback changed code. The instruction still
+         * has work to do before advancing the PC. */
+        return;
+    }
+#endif
     /* A stop waits out a delay slot, but a callback's new PC, with the
      * state the callback set, takes effect at once. */
     if (cpu_loop_exit_requested(uc->cpu) &&
@@ -341,7 +376,7 @@ static void ask_insn(CPUX86State *env, target_ulong next, uintptr_t retaddr)
     if (uc_fetch_waits(uc)) {
         env->eip = next;
         env->eflags &= ~RF_MASK;
-        uc_fetch_again(uc, retaddr, UC_FETCH_STATE);
+        uc_fetch_again(uc, retaddr, UC_FETCH_NEXT);
         if (uc_fetch_waits(uc)) {
             return;
         }
@@ -467,7 +502,7 @@ uint32_t HELPER(x86_leave_trace)(CPUArchState *env)
         uc_fetch_again(uc, GETPC(), UC_FETCH_INSN);
     }
     if (!cpu_loop_exit_requested(uc->cpu) || uc_fetch_waits(uc) ||
-        cpu_exit_flag_is_late(uc->cpu)) {
+        uc_smc_waits(uc) || cpu_exit_flag_is_late(uc->cpu)) {
         return false;
     }
     uc->skip_sync_pc_on_exit = false;

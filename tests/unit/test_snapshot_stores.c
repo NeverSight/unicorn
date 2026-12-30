@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * match the guest register width. */
 /* Original tests of the memory that a context has kept while the program goes
  * on, NeverD contributors, 2026-12-27. Licensed under the same terms as the
  * Unicorn unit tests. */
@@ -200,7 +202,8 @@ static void run_store(uc_engine *uc, const struct store *s)
     }
     for (unsigned i = 0; i < Registers; i++) {
         if (s->registers[i].reg) {
-            OK(uc_reg_write(uc, s->registers[i].reg, &s->registers[i].value));
+            write_word(uc, s->registers[i].reg, s->registers[i].value,
+                       wide_words(s->arch, s->mode));
         }
     }
     err = uc_emu_start(uc, Code, Code + s->size, 0, 0);
@@ -406,8 +409,170 @@ static void test_program_changes_next_block(void)
     }
 }
 
+/* The first store to the page of the block that runs makes the copy, and the
+ * block goes on on the copy. It is this store that changes an instruction
+ * behind it in the same block, or the one that follows. */
+static void test_program_changes_running_block(void)
+{
+    /* mov [edi], al; mov [esi], cl; mov dl, 11h; mov dh, 22h */
+    static const char code[] = "\x88\x07\x88\x0e\xb2\x11\xb6\x22";
+    enum { Dl = Code + 5, Dh = Code + 7, OnPage = Code + 0x100 };
+    static const uint32_t targets[][2] = {
+        {Dl, OnPage}, {OnPage, Dh}, {OnPage, Dl}, {Dl, Dh}, {Dh, Data}};
+    static const int regs[] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDI,
+                               UC_X86_REG_ESI};
+    const uint64_t end = Code + sizeof(code) - 1;
+
+    if (!uc_arch_supported(UC_ARCH_X86)) {
+        return;
+    }
+    for (unsigned mode = 0; mode < 2; mode++) {
+        uc_context *context;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, mode ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_CPU | UC_CTL_CONTEXT_MEMORY));
+        OK(uc_mem_map(uc, Data, Size, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code) - 1));
+        /* Runs with exits are translated from their first one. */
+        OK(uc_ctl_exits_enable(uc));
+        OK(uc_ctl_set_exits(uc, &end, 1));
+        OK(uc_context_alloc(uc, &context));
+        for (unsigned i = 0; i < 4 * LENGTH(targets); i++) {
+            /* Every other run leaves the code as it is. */
+            const bool changes = i & 1;
+            const uint32_t *to = targets[i / 2 % LENGTH(targets)];
+            const uint32_t values[] = {0x40 + i, 0x80 + i,
+                                       changes ? to[0] : Data,
+                                       changes ? to[1] : Data + 1};
+            uint32_t dl = 0x11, dh = 0x22, edx = 0;
+
+            for (unsigned k = 0; k < 2; k++) {
+                dl = values[2 + k] == Dl ? values[k] : dl;
+                dh = values[2 + k] == Dh ? values[k] : dh;
+            }
+            for (unsigned k = 0; k < LENGTH(regs); k++) {
+                OK(uc_reg_write(uc, regs[k], &values[k]));
+            }
+            OK(uc_context_save(uc, context));
+            OK(uc_emu_start(uc, Code, 0, 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_EDX, &edx));
+            TEST_CHECK((edx & 0xff) == dl && (edx >> 8 & 0xff) == dh);
+            TEST_MSG("%u bits, run %u, stores to %x and %x: %x, not %x",
+                     mode ? 64 : 32, i, values[2], values[3], edx & 0xffff,
+                     dh << 8 | dl);
+            OK(uc_context_restore(uc, context));
+        }
+        OK(uc_context_free(context));
+        OK(uc_close(uc));
+    }
+}
+
+/* As before, but the copy is made by a callback of the first store: it writes
+ * to the page, or starts a run that does. */
+enum { Device = 0x40000, Nested = Data + 0x2000, Turns = 4 };
+
+struct copier {
+    bool copies, runs;
+};
+
+static void copy_page(uc_engine *uc, struct copier *c)
+{
+    const uint8_t byte = 0x77;
+
+    if (!c->copies) {
+        return;
+    }
+    c->copies = false;
+    if (c->runs) {
+        OK(uc_emu_start(uc, Nested, 0, 0, 0));
+    } else {
+        OK(uc_mem_write(uc, Code + 0x200, &byte, 1));
+    }
+}
+
+static void on_first_store(uc_engine *uc, uc_mem_type type, uint64_t address,
+                           int size, int64_t value, void *user_data)
+{
+    copy_page(uc, user_data);
+}
+
+static void on_device(uc_engine *uc, uint64_t offset, unsigned size,
+                      uint64_t value, void *user_data)
+{
+    copy_page(uc, user_data);
+}
+
+static void test_callback_copies_page_of_running_block(void)
+{
+    /* mov [edi], al; mov [esi], cl; mov dl, 11h; mov dh, 22h */
+    static const char code[] = "\x88\x07\x88\x0e\xb2\x11\xb6\x22";
+    static const char nested[] = "\x88\x46\x40"; /* mov [esi + 40h], al */
+    const uint64_t ends[] = {Code + sizeof(code) - 1,
+                             Nested + sizeof(nested) - 1};
+
+    if (!uc_arch_supported(UC_ARCH_X86)) {
+        return;
+    }
+    for (unsigned i = 0; i < 16; i++) {
+        const bool wide = i & 1, device = i & 4;
+        const unsigned at = i & 8 ? 7 : 5; /* what the second store changes */
+        struct copier c = {false, i & 2};
+        uc_context *context;
+        uc_engine *uc;
+        uc_hook hook;
+
+        OK(uc_open(UC_ARCH_X86, wide ? UC_MODE_64 : UC_MODE_32, &uc));
+        OK(uc_ctl_context_mode(uc, UC_CTL_CONTEXT_CPU | UC_CTL_CONTEXT_MEMORY));
+        OK(uc_mem_map(uc, Data, Size, UC_PROT_ALL));
+        OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code) - 1));
+        OK(uc_mem_write(uc, Nested, nested, sizeof(nested) - 1));
+        OK(uc_mmio_map(uc, Device, Size, NULL, NULL, on_device, &c));
+        if (!device) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, on_first_store, &c,
+                           Data, Data));
+        }
+        OK(uc_ctl_exits_enable(uc));
+        OK(uc_ctl_set_exits(uc, ends, LENGTH(ends)));
+        OK(uc_context_alloc(uc, &context));
+        for (unsigned k = 0; k < Turns; k++) {
+            /* Every other run leaves the code as it is. */
+            const bool changes = k & 1;
+            const uint32_t eax = 0x40 + k, ecx = 0x80 + k,
+                           edi = device ? Device : Data,
+                           esi = changes ? Code + at : Code + 0x100;
+            uint32_t dl = 0x11, dh = 0x22, edx = 0;
+
+            if (changes) {
+                *(at == 5 ? &dl : &dh) = ecx;
+            }
+            OK(uc_reg_write(uc, UC_X86_REG_EAX, &eax));
+            OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
+            OK(uc_reg_write(uc, UC_X86_REG_EDI, &edi));
+            OK(uc_reg_write(uc, UC_X86_REG_ESI, &esi));
+            OK(uc_context_save(uc, context));
+            c.copies = changes;
+            OK(uc_emu_start(uc, Code, 0, 0, 0));
+            OK(uc_reg_read(uc, UC_X86_REG_EDX, &edx));
+            TEST_CHECK((edx & 0xff) == dl && (edx >> 8 & 0xff) == dh);
+            TEST_MSG("%u bits, a %s%s, run %u, store to +%u: %x, not %x",
+                     wide ? 64 : 32, device ? "device" : "hook",
+                     c.runs ? " with a run" : "", k, at, edx & 0xffff,
+                     dh << 8 | dl);
+            OK(uc_context_restore(uc, context));
+        }
+        OK(uc_context_free(context));
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
     {"test_stores_stay_out_of_context", test_stores_stay_out_of_context},
     {"test_blocks_of_copied_page", test_blocks_of_copied_page},
     {"test_program_changes_next_block", test_program_changes_next_block},
+    {"test_program_changes_running_block", test_program_changes_running_block},
+    {"test_callback_copies_page_of_running_block",
+     test_callback_copies_page_of_running_block},
     {NULL, NULL}};

@@ -1,3 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-29: canonical page crossings, stores
+ * into code, and callback flags on faults and first device accesses.
+ * Check for translated code before trapping a first write. Clear the
+ * marked TLB slots in a single pass. Size the table by the work of
+ * flushing it. Recheck code after memory callbacks. */
 /*
  *  Common CPU TLB handling
  *
@@ -29,7 +34,12 @@
  *  Modified by NeverD contributors, 2026-12-28: loads and stores that two
  *  pages share take the bytes of a page at once; a load that a store at the
  *  same address follows has its pages looked up for the store; probes of plain
- *  memory, and where a store may go directly.
+ *  memory, and where a store may go directly; what drops the pages that
+ *  generated code remembers.
+ *  Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
+ *  page; slow accesses look into the table first; the host's memory of a page
+ *  of code for the translators; the runs of pages that lie side by side in the
+ *  host's memory, too; the slow paths ask whether the run stops.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -196,120 +206,84 @@ static void tlb_clear_used(CPUTLBDesc *desc, CPUTLBDescFast *fast)
 {
     const size_t n = tlb_n_entries(fast);
     const unsigned shift = tlb_mark_shift(n);
-    size_t slot, n_slots;
+    const size_t span = (size_t)1 << shift;
+    const size_t words = tlb_marks_size(n) / sizeof(*desc->used);
+    size_t i;
 
-    for (slot = 0; slot < n; slot += (size_t)64 << shift) {
-        uint64_t *marks = &desc->used[slot >> shift >> 6];
+    /* A mark stands for SPAN adjacent slots. Clear dense groups in one
+     * operation and visit only the set bits in the others. */
+    for (i = 0; i < words; ++i) {
+        uint64_t marks = desc->used[i];
+        const size_t slot = i * 64 * span;
 
-        /* Many of them are cleared faster together. */
-        if (ctpop64(*marks) > 16) {
-            memset(&fast->table[slot], -1,
-                   MIN(n - slot, (size_t)64 << shift) * sizeof(CPUTLBEntry));
-            *marks = 0;
+        if (!marks) {
+            continue;
         }
+        desc->used[i] = 0;
+        if (ctpop64(marks) > 16) {
+            memset(&fast->table[slot], -1,
+                   MIN(n - slot, 64 * span) * sizeof(CPUTLBEntry));
+            continue;
+        }
+        do {
+            const size_t at = slot + ctz64(marks) * span;
+
+            memset(&fast->table[at], -1, span * sizeof(CPUTLBEntry));
+            marks &= marks - 1;
+        } while (marks);
     }
-    for (slot = 0; (n_slots = tlb_next_used(desc, fast, &slot)) != 0;
-         slot += n_slots) {
-        memset(&fast->table[slot], -1, n_slots * sizeof(CPUTLBEntry));
-    }
-    memset(desc->used, 0, tlb_marks_size(n));
 }
 
-static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
-                             size_t max_entries)
+static void tlb_window_reset(CPUTLBDesc *desc)
 {
-    desc->window_begin_ns = ns;
-    desc->window_max_entries = max_entries;
+    desc->window_scan_bytes = 0;
+    desc->window_max_entries = 0;
 }
 
-/**
- * tlb_mmu_resize_locked() - perform TLB resize bookkeeping; resize if necessary
- * @desc: The CPUTLBDesc portion of the TLB
- * @fast: The CPUTLBDescFast portion of the same TLB
+/* Size the table according to guest activity. Using host time can make
+ * a pause change which guest accesses call a TLB fill hook. Grow after a
+ * busy flush. Before shrinking, wait until the scans in tlb_clear_used()
+ * have covered as many bytes as initializing the table again would cost.
  *
- * Called with tlb_lock_held.
- *
- * We have two main constraints when resizing a TLB: (1) this is done
- * on a TLB flush only, which means we do not control how
- * frequently the resizing can occur (what a program needs that does not
- * flush its TLB, tlb_make_room sees); (2) we don't have access to the guest's
- * future scheduling decisions, and therefore have to decide the magnitude of
- * the resize based on past observations.
- *
- * In general, a memory-hungry process can benefit greatly from an appropriately
- * sized TLB, since a guest TLB miss is very expensive. This doesn't mean that
- * we just have to make the TLB as large as possible; while an oversized TLB
- * results in minimal TLB miss rates, it also takes longer to be flushed
- * (flushes can be _very_ frequent), and the reduced locality can also hurt
- * performance.
- *
- * To achieve near-optimal performance for all kinds of workloads, we:
- *
- * 1. Aggressively increase the size of the TLB when the use rate of the
- * TLB being flushed is high, since it is likely that in the near future this
- * memory-hungry process will execute again, and its memory hungriness will
- * probably be similar.
- *
- * 2. Slowly reduce the size of the TLB as the use rate declines over a
- * reasonably large time window. The rationale is that if in such a time window
- * we have not observed a high TLB use rate, it is likely that we won't observe
- * it in the near future. In that case, once a time window expires we downsize
- * the TLB to match the maximum use rate observed in the window.
- *
- * 3. Try to keep the maximum use rate in a time window in the 30-70% range,
- * since in that range performance is likely near-optimal. Recall that the TLB
- * is direct mapped, so we want the use rate to be low (or at least not too
- * high), since otherwise we are likely to have a significant amount of
- * conflict misses.
- */
-static void tlb_mmu_resize_locked(struct uc_struct *uc, CPUTLBDesc *desc, CPUTLBDescFast *fast,
-                                  int64_t now)
+ * Even a sparse working set can need its current slots to keep pages
+ * apart. A conflict starts a new observation window. */
+static void tlb_mmu_resize_locked(struct uc_struct *uc, CPUTLBDesc *desc,
+                                  CPUTLBDescFast *fast)
 {
-    size_t old_size = tlb_n_entries(fast);
-    size_t rate;
-    size_t new_size = old_size;
-    int64_t window_len_ms = 100;
-    int64_t window_len_ns = window_len_ms * 1000 * 1000;
-    bool window_expired = now > desc->window_begin_ns + window_len_ns;
+    enum { TLB_LOW_USE = 30, TLB_HIGH_USE = 70 };
+    const size_t old_size = tlb_n_entries(fast);
+    const size_t minimum = (size_t)1 << CPU_TLB_DYN_MIN_BITS;
+    const size_t used = desc->n_used_entries;
+    const size_t rate = used * 100 / old_size;
+    size_t new_size;
     void *storage;
 
-    if (desc->n_used_entries > desc->window_max_entries) {
-        desc->window_max_entries = desc->n_used_entries;
-    }
-    rate = desc->window_max_entries * 100 / old_size;
-
-    if (rate > 70) {
+    if (rate > TLB_HIGH_USE) {
         new_size = MIN(old_size << 1, 1ULL << CPU_TLB_DYN_MAX_BITS);
-    } else if (rate < 30 && window_expired) {
-        size_t ceil = pow2ceil(desc->window_max_entries);
-        size_t expected_rate = desc->window_max_entries * 100 / ceil;
-
-        /*
-         * Avoid undersizing when the max number of entries seen is just below
-         * a pow2. For instance, if max_entries == 1025, the expected use rate
-         * would be 1025/2048==50%. However, if max_entries == 1023, we'd get
-         * 1023/1024==99.9% use rate, so we'd likely end up doubling the size
-         * later. Thus, make sure that the expected use rate remains below 70%.
-         * (and since we double the size, that means the lowest rate we'd
-         * expect to get is 35%, which is still in the 30-70% range where
-         * we consider that the size is appropriate.)
-         */
-        if (expected_rate > 70) {
-            ceil *= 2;
+    } else if (old_size <= minimum) {
+        return;
+    } else if (rate >= TLB_LOW_USE || desc->n_evicted || desc->n_victim_hits) {
+        tlb_window_reset(desc);
+        return;
+    } else {
+        desc->window_max_entries = MAX(desc->window_max_entries, used);
+        desc->window_scan_bytes += tlb_marks_size(old_size);
+        if (desc->window_scan_bytes < sizeof_tlb(fast)) {
+            return;
         }
-        new_size = MAX(ceil, 1 << CPU_TLB_DYN_MIN_BITS);
+
+        /* Leave room above the peak to avoid growing back immediately. */
+        new_size = MAX(minimum, pow2ceil(desc->window_max_entries));
+        if (desc->window_max_entries * 100 / new_size > TLB_HIGH_USE) {
+            new_size *= 2;
+        }
     }
-
+    tlb_window_reset(desc);
     if (new_size == old_size) {
-        if (window_expired) {
-            tlb_window_reset(desc, now, desc->n_used_entries);
-        }
         return;
     }
-
     g_free(desc->storage);
 
-    tlb_window_reset(desc, now, 0);
     /* desc->n_used_entries is cleared by the caller */
 
     /*
@@ -347,25 +321,377 @@ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
     }
 }
 
-static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx,
-                                        int64_t now)
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+#define RUN_STEPS 16      /* pages on each side that the first look can add */
+#define RUN_LOOKS 4       /* looks with twice as many each time */
+#define RUN_PATIENCE 1024 /* misses between two of them, at most */
+#define WALK_PATIENCE 64  /* new pages that none of the walks takes */
+
+/* Whether an access goes to PAGE at once, and by this addend. */
+static inline bool tlb_goes_to(const CPUTLBEntry *entry, bool store,
+                               target_ulong page, uint64_t addend)
+{
+    return (store ? tlb_addr_write(entry) : entry->addr_read) == page &&
+           entry->addend == addend;
+}
+
+/* Puts OTHER into RUN if nothing is missing between the two. */
+static bool run_takes(CPUTLBRun *run, const CPUTLBRun *other)
+{
+    const uint64_t first = MIN(run->start, other->start);
+    const uint64_t last = MAX(run->start + run->bytes - 1,
+                              other->start + other->bytes - 1);
+
+    if (other->bytes == 0 || other->addend != run->addend ||
+        last - first >= run->bytes + other->bytes) {
+        return false;
+    }
+    run->start = first;
+    run->bytes = last - first + 1;
+    return true;
+}
+
+/* LENGTH bytes from the address FROM on leave the run, and those pages that
+ * lie behind them or, if these are more, in front of them. */
+static bool run_loses(struct uc_struct *uc, CPUTLBRun *run, uint64_t from,
+                      uint64_t length)
+{
+    const uint64_t at = from - run->start;
+    uint64_t front, back;
+
+    if (at >= run->bytes && -at >= length) {
+        return false;
+    }
+    front = at < run->bytes ? at & (int64_t)TARGET_PAGE_MASK : 0;
+    back = (run->bytes - MIN(run->bytes, at + length)) &
+           (int64_t)TARGET_PAGE_MASK;
+    if (front < back) {
+        run->start += run->bytes - back;
+        front = back;
+    }
+    run->bytes = front;
+    return true;
+}
+
+/* A place has lost pages. They often come back, and then it is time to look
+ * for a run again: at once, or if it holds none at the second one of them. */
+static void place_starts(CPUTLBPlace *place)
+{
+    place->alone = place->room ? 1 : 2;
+    place->armed = 1;
+}
+
+/* The LENGTH bytes from FROM on, an address of the guest or if HOST is true one
+ * of the host, are no such memory any more. Or they are the page that has got
+ * the entry NOW: then nothing changes for those who go there just like it. */
+static void tlb_forget_run(CPUArchState *env, int mmu_idx, bool store,
+                           uint64_t from, uint64_t length, bool host,
+                           const CPUTLBEntry *now)
+{
+    CPUTLBRuns *runs = &env_tlb(env)->runs[mmu_idx];
+    CPUTLBPlace *place = env_tlb(env)->places[runs->bank - 1].place[store];
+    CPUTLBRun *run = runs->run[store], held;
+    int i;
+
+    for (i = 0; i < TLB_RUNS; i++, run++) {
+        if (run->bytes &&
+            !(now && tlb_goes_to(now, store, from, run->addend))) {
+            run_loses(env->uc, run, host ? from - run->addend : from, length);
+        }
+    }
+    for (i = 0; i < runs->used[store]; i++, place++) {
+        /* It holds whole pages, and ROOM is not a whole page less: this is all
+         * that has to be asked for a page. */
+        if (!host && from - place->start >= place->room) {
+            continue;
+        }
+        if (place->room &&
+            !(now && tlb_goes_to(now, store, from, place->addend))) {
+            held.start = place->start;
+            held.bytes = place->room + place->behind;
+            if (run_loses(env->uc, &held, host ? from - place->addend : from,
+                          length)) {
+                place->start = held.start;
+                place->room = held.bytes ? held.bytes - place->behind : 0;
+                place_starts(place);
+            }
+        }
+    }
+}
+
+/* The page behind the run, or the one in front of it, if it belongs to it */
+static bool run_takes_page(CPUArchState *env, int mmu_idx, bool store,
+                           CPUTLBRun *run, bool front, bool *fresh)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = env->uc;
+#endif
+    const target_ulong page =
+        front ? run->start - TARGET_PAGE_SIZE : run->start + run->bytes;
+    CPUTLBEntry *entry = tlb_entry(env, mmu_idx, page);
+
+    /* No run goes on from the last address to the first one. */
+    if ((front ? (target_ulong)run->start : page) == 0 ||
+        !tlb_goes_to(entry, store, page, run->addend)) {
+        return false;
+    }
+    if (front) {
+        run->start = page;
+    }
+    run->bytes += TARGET_PAGE_SIZE;
+    if (!(entry->in_run & 1 << store)) {
+        entry->in_run |= 1 << store;
+        *fresh = true;
+    }
+    return true;
+}
+
+/* The pages between the run and the next one behind it, or in front of it, that
+ * goes to the same part of the host's memory */
+static uint64_t run_gap(const CPUTLBRun *known, const CPUTLBRun *run,
+                        bool front, struct uc_struct *uc)
+{
+    uint64_t gap = UINT64_MAX;
+    int i;
+
+    for (i = 0; i < TLB_RUNS; i++, known++) {
+        if (known->bytes && known->addend == run->addend) {
+            gap = MIN(gap, front ? run->start - known->start - known->bytes
+                                 : known->start - run->start - run->bytes);
+        }
+    }
+    return gap / TARGET_PAGE_SIZE;
+}
+
+/* The place at offset AT has gone on to a page next to its own ones. */
+static void tlb_place_walks(CPUTLBWalks *walks, bool store, uint32_t at)
+{
+    const uint32_t mark = at % sizeof(CPUTLBPlaces) / sizeof(CPUTLBPlace) %
+                              TLB_PLACES + 1;
+    uint32_t others;
+
+    walks->in_vain = 0;
+    for (others = walks->last[store]; others; others >>= 8) {
+        if ((others & 0xff) == mark) {
+            return;
+        }
+    }
+    walks->last[store] = walks->last[store] << 8 | mark;
+}
+
+/* Generated code has found a page in the table that is in none of the runs, and
+ * has put it into the place at offset AT. It may belong to one, though. */
+void tlb_page_alone(CPUArchState *env, uint32_t at, uint32_t mmu_idx)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = env->uc;
+#endif
+    const bool store =
+        at % sizeof(CPUTLBPlaces) >= offsetof(CPUTLBPlaces, place[1]);
+    CPUTLBPlace *place = (void *)((char *)env_tlb(env)->places + at);
+    CPUTLBRuns *runs = &env_tlb(env)->runs[mmu_idx];
+    CPUTLBRun *known = runs->run[store];
+    CPUTLBRun run = {place->start, TARGET_PAGE_SIZE, place->addend};
+    const unsigned reach = RUN_STEPS << runs->looks[store];
+    const uint32_t number = place->start >> TARGET_PAGE_BITS;
+    /* one page with each miss since the last look, or less */
+    const bool close_by = number - place->looked + place->armed <=
+                          place->armed * 2;
+    unsigned steps[2] = {reach, reach};
+    bool fresh = false, more;
+    uint64_t gap;
+    int i;
+
+    if (runs->looks[store] < RUN_LOOKS) {
+        runs->looks[store]++;
+    }
+    do {
+        more = false;
+        for (i = 0; i < TLB_RUNS; i++) {
+            if (run_takes(&run, &known[i])) {
+                known[i].bytes = 0;
+                more = true;
+            }
+        }
+        for (i = 0; i < 2; i++) {
+            for (gap = run_gap(known, &run, i, env->uc);
+                 gap && steps[i] &&
+                 run_takes_page(env, mmu_idx, store, &run, i, &fresh); gap--) {
+                steps[i]--;
+                more = true;
+            }
+        }
+    } while (more);
+
+    /* Pages that lie far apart, or more runs in turn than there is room for:
+     * less and less of that. */
+    place->armed = fresh && close_by ? 1 : MIN(place->armed * 2, RUN_PATIENCE);
+    place->alone = place->armed;
+    place->looked = number;
+    if (run.bytes == TARGET_PAGE_SIZE) {
+        return;
+    }
+    place->start = run.start;
+    place->room = run.bytes - place->behind;
+    tlb_place_walks(&env_tlb(env)->walks[mmu_idx], store, at);
+    for (i = 0; i < TLB_RUNS && known[i].bytes; i++) {}
+    if (i == TLB_RUNS) {
+        i = runs->next[store];
+        runs->next[store] = (i + 1) % TLB_RUNS;
+    }
+    known[i] = run;
+}
+
+/* PAGE has got the entry NOW. As programs that go through memory ask for one
+ * new page after the other, a place that holds the pages in front of it or
+ * behind it takes it as well, if it has gone on like that before. The list of
+ * the runs does not know that yet. */
+static void tlb_page_comes(CPUArchState *env, int mmu_idx, target_ulong page,
+                           CPUTLBEntry *now)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = env->uc;
+#endif
+    CPUTLBRuns *runs = &env_tlb(env)->runs[mmu_idx];
+    CPUTLBWalks *walks = &env_tlb(env)->walks[mmu_idx];
+    CPUTLBPlace *place = env_tlb(env)->places[runs->bank - 1].place[0];
+    const uint64_t size = TARGET_PAGE_SIZE;
+    uint32_t last;
+    int store;
+
+    /* Nothing goes on from the last address to the first one. */
+    if ((uint64_t)page + size <= size) {
+        return;
+    }
+    walks->in_vain++;
+    for (store = 0; store < 2; store++, place += TLB_PLACES) {
+        if ((store ? tlb_addr_write(now) : now->addr_read) != page) {
+            continue;
+        }
+        for (last = walks->last[store]; last; last >>= 8) {
+            CPUTLBPlace *walk = &place[(last & 0xff) - 1];
+            const uint64_t at = page - walk->start;
+
+            if ((at == walk->room + walk->behind || at == -size) &&
+                walk->addend == now->addend && walk->room) {
+                walk->start = MIN(walk->start, page);
+                walk->room += size;
+                walks->in_vain = 0;
+                now->taken |= 1 << store;
+            }
+        }
+    }
+    if (walks->in_vain == WALK_PATIENCE) {
+        memset(walks, 0, sizeof(*walks));
+    }
+}
+#endif
+
+/* All entries of the table go or can have got another meaning, and with them
+ * what generated code has found there. */
+static void tlb_forget_places(CPUArchState *env, int mmu_idx)
+{
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    CPUTLBRuns *runs = &env_tlb(env)->runs[mmu_idx];
+    int store, i;
+
+    if (runs->held == 0) {
+        return;
+    }
+    runs->held = 0;
+    memset(runs->looks, 0, sizeof(runs->looks));
+    memset(runs->run, 0, sizeof(runs->run));
+    for (store = 0; store < 2; store++) {
+        CPUTLBPlace *place = env_tlb(env)->places[runs->bank - 1].place[store];
+
+        for (i = 0; i < runs->used[store]; i++, place++) {
+            if (place->room) {
+                place->room = 0;
+                place_starts(place);
+            }
+        }
+    }
+#endif
+}
+
+/* The same for the entry of one page, and for those of the HOLDERS who have it:
+ * bit 0 is about loads, bit 1 about stores. NOW is its new one, or NULL. */
+static inline void tlb_forget_page(CPUArchState *env, int mmu_idx,
+                                   target_ulong page, unsigned holders,
+                                   const CPUTLBEntry *now)
+{
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+#ifdef TARGET_ARM
+    struct uc_struct *uc = env->uc;
+#endif
+
+    if (env_tlb(env)->runs[mmu_idx].held == 0) {
+        return;
+    }
+    if (holders & 1) {
+        tlb_forget_run(env, mmu_idx, false, page, TARGET_PAGE_SIZE, false, now);
+    }
+    if (holders & 2) {
+        tlb_forget_run(env, mmu_idx, true, page, TARGET_PAGE_SIZE, false, now);
+    }
+#endif
+}
+
+/* Who may hold pages that had the slot of ENTRY before */
+static inline unsigned tlb_holds_others(const CPUTLBEntry *entry)
+{
+    return entry->others == UINT8_MAX ? 0 : entry->others;
+}
+
+/* PAGE has got the entry NOW, and those are its HOLDERS from before. */
+static inline void tlb_page_enters(CPUArchState *env, int mmu_idx,
+                                   target_ulong page, CPUTLBEntry *now,
+                                   unsigned holders)
+{
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    const CPUTLB *tlb = env_tlb(env);
+
+    if (tlb->runs[mmu_idx].held) {
+        if (holders) {
+            tlb_forget_page(env, mmu_idx, page, holders, now);
+        }
+        if (tlb->walks[mmu_idx].last[0] | tlb->walks[mmu_idx].last[1]) {
+            tlb_page_comes(env, mmu_idx, page, now);
+        }
+    }
+#endif
+}
+
+/* The same for stores to memory of the host that has to be watched now. */
+static inline void tlb_forget_stores(CPUArchState *env, int mmu_idx,
+                                     uintptr_t start, uintptr_t length)
+{
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    if (env_tlb(env)->runs[mmu_idx].held) {
+        tlb_forget_run(env, mmu_idx, true, start, length, true, NULL);
+    }
+#endif
+}
+
+static void tlb_flush_one_mmuidx_locked(CPUArchState *env, int mmu_idx)
 {
     CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
     CPUTLBDescFast *fast = &env_tlb(env)->f[mmu_idx];
 
     env_tlb(env)->c.changes++;
+    tlb_forget_places(env, mmu_idx);
     /* The initial table has no useful occupancy history yet. */
     if (tlb_n_entries(fast) > TLB_INITIAL_ENTRIES) {
-        tlb_mmu_resize_locked(env->uc, desc, fast, now);
+        tlb_mmu_resize_locked(env->uc, desc, fast);
     }
     tlb_mmu_flush_locked(desc, fast);
 }
 
-static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
+static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast)
 {
     size_t n_entries = 1 << CPU_TLB_DYN_DEFAULT_BITS;
 
-    tlb_window_reset(desc, now, 0);
+    tlb_window_reset(desc);
     desc->n_used_entries = 0;
 #ifdef TARGET_I386
     /* Reserve normal capacity, but initialize only the first slots until
@@ -398,7 +724,6 @@ static void refresh_tlb_hooks(struct uc_struct *uc);
 void tlb_init(CPUState *cpu)
 {
     CPUArchState *env = cpu->env_ptr;
-    int64_t now = get_clock_realtime();
     int i;
 
     cpu->uc->refresh_tlb_hooks = refresh_tlb_hooks;
@@ -406,7 +731,7 @@ void tlb_init(CPUState *cpu)
     env_tlb(env)->c.dirty = 0;
 
     for (i = 0; i < NB_MMU_MODES; i++) {
-        tlb_mmu_init(&env_tlb(env)->d[i], &env_tlb(env)->f[i], now);
+        tlb_mmu_init(&env_tlb(env)->d[i], &env_tlb(env)->f[i]);
     }
 }
 
@@ -437,18 +762,15 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
     CPUArchState *env = cpu->env_ptr;
     uint16_t asked = data.host_int;
     uint16_t all_dirty, work, to_clean;
-    int64_t now;
 
     all_dirty = env_tlb(env)->c.dirty;
     to_clean = asked & all_dirty;
-    /* Only resizing an active TLB needs a window timestamp. */
-    now = to_clean ? get_clock_realtime() : 0;
     all_dirty &= ~to_clean;
     env_tlb(env)->c.dirty = all_dirty;
 
     for (work = to_clean; work != 0; work &= work - 1) {
         int mmu_idx = ctz32(work);
-        tlb_flush_one_mmuidx_locked(env, mmu_idx, now);
+        tlb_flush_one_mmuidx_locked(env, mmu_idx);
     }
 
     /* Memory setup can flush several times before any code has been
@@ -594,6 +916,7 @@ static void refresh_tlb_hooks(struct uc_struct *uc)
         CPUTLBDescFast *fast = &tlb->f[idx];
         size_t slot, n, i;
 
+        tlb_forget_places(env, idx);
         for (slot = 0; (n = tlb_next_used(&tlb->d[idx], fast, &slot)) != 0;
              slot += n) {
             for (i = slot; i < slot + n; ++i) {
@@ -616,7 +939,10 @@ static inline bool tlb_flush_entry_locked(struct uc_struct *uc, CPUTLBEntry *tlb
                                           target_ulong page)
 {
     if (tlb_hit_page_anyprot(uc, tlb_entry, page)) {
+        const uint8_t others = tlb_entry->others;
+
         memset(tlb_entry, -1, sizeof(*tlb_entry));
+        tlb_entry->others = others;
         return true;
     }
     return false;
@@ -677,14 +1003,22 @@ static bool tlb_flush_page_locked(CPUArchState *env, int midx,
 {
     target_ulong lp_addr = env_tlb(env)->d[midx].large_page_addr;
     target_ulong lp_mask = env_tlb(env)->d[midx].large_page_mask;
+    CPUTLBEntry *entry = tlb_entry(env, midx, page);
+    unsigned holders = tlb_holds_others(entry);
 
     env_tlb(env)->c.changes++;
     /* Check if we need to flush due to large pages.  */
     if ((page & lp_mask) == lp_addr) {
-        tlb_flush_one_mmuidx_locked(env, midx, get_clock_realtime());
+        tlb_flush_one_mmuidx_locked(env, midx);
         return true;
     }
-    if (tlb_flush_entry_locked(env->uc, tlb_entry(env, midx, page), page)) {
+    if (tlb_hit_page_anyprot(env->uc, entry, page)) {
+        holders |= entry->taken | entry->in_run;
+    }
+    if (holders) {
+        tlb_forget_page(env, midx, page, holders, NULL);
+    }
+    if (tlb_flush_entry_locked(env->uc, entry, page)) {
         tlb_n_used_entries_dec(env, midx);
     }
     tlb_flush_vtlb_page_locked(env, midx, page);
@@ -720,12 +1054,10 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
 {
     CPUArchState *env = cpu->env_ptr;
     bool large = false;
-    int mmu_idx;
 
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        if ((idxmap >> mmu_idx) & 1) {
-            large |= tlb_flush_page_locked(env, mmu_idx, addr);
-        }
+    /* A mode that has got no page since all of it was flushed has none. */
+    for (idxmap &= env_tlb(env)->c.dirty; idxmap; idxmap &= idxmap - 1) {
+        large |= tlb_flush_page_locked(env, ctz32(idxmap), addr);
     }
 
     tlb_flush_jmp_cache(cpu, addr, large);
@@ -851,9 +1183,10 @@ void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, target_ulong addr,
         if (!((idxmap >> mmu_idx) & 1)) {
             continue;
         }
+        tlb_forget_places(env, mmu_idx);
         /* The tag is no part of a page's place in the table. */
         if (((page ^ d->large_page_addr) & d->large_page_mask & mask) == 0) {
-            tlb_flush_one_mmuidx_locked(env, mmu_idx, get_clock_realtime());
+            tlb_flush_one_mmuidx_locked(env, mmu_idx);
             large = true;
             continue;
         }
@@ -1026,6 +1359,7 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
         CPUTLBDescFast *fast = &tlb->f[idx];
         size_t slot, n, i;
 
+        tlb_forget_stores(env, idx, start, length);
         for (slot = 0; (n = tlb_next_used(&tlb->d[idx], fast, &slot)) != 0;
              slot += n) {
             for (i = slot; i < slot + n; ++i) {
@@ -1118,6 +1452,7 @@ static void tlb_grow(CPUArchState *env, int mmu_idx, size_t n)
         desc->n_evicted = 0; /* The program goes on with what there is. */
         return;
     }
+    tlb_window_reset(desc);
     fast->mask = (n - 1) << CPU_TLB_ENTRY_BITS;
     tlb_set_storage(desc, fast, storage, n);
     memset(fast->table, -1, sizeof_tlb(fast));
@@ -1136,6 +1471,8 @@ static void tlb_grow(CPUArchState *env, int mmu_idx, size_t n)
     desc->n_evicted = 0;
     desc->n_victim_hits = 0;
     desc->n_peeks = 0;
+    /* Pages without an entry may find an empty slot now. */
+    tlb_forget_places(env, mmu_idx);
 }
 
 /* Lets the table grow until PAGE has a slot of its own and the page that has
@@ -1180,6 +1517,20 @@ static void tlb_make_room(CPUArchState *env, int mmu_idx, target_ulong page)
     } else {
         tlb_part_pages(env, mmu_idx, page, 4 * desc->n_evicted);
     }
+}
+
+/* A page can be executable without holding translated code. The first
+ * translation protects existing entries. Keep trapping writes to aliases,
+ * snapshots and ranges that cover two backing pages. */
+static inline bool first_write_needs_check(uc_engine *uc,
+                                           const MemoryRegion *mr,
+                                           ram_addr_t addr)
+{
+    if (mr->ram_block->host_aliases || uc_snapshot_holds(uc, mr)) {
+        return true;
+    }
+    return (mr->perms & UC_PROT_EXEC) &&
+           ((addr & (TARGET_PAGE_SIZE - 1)) || tb_page_has_code(uc, addr));
 }
 
 /* Add a new TLB entry. At most one entry for a given virtual address
@@ -1250,14 +1601,10 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     write_address = address;
     if (is_ram) {
         iotlb = memory_region_get_ram_addr(section->mr) + xlat;
-        /* Only potentially executable or copy-on-write RAM needs a
-         * first-write trap. Observer tags are applied separately. */
         if (prot & PAGE_WRITE) {
             if (section->readonly) {
                 write_address |= TLB_FORCE_SLOW;
-            } else if (((section->mr->perms & UC_PROT_EXEC) ||
-                        section->mr->ram_block->host_aliases ||
-                        uc_snapshot_holds(cpu->uc, section->mr)) &&
+            } else if (first_write_needs_check(cpu->uc, section->mr, iotlb) &&
                        cpu_physical_memory_is_clean(iotlb)) {
                 write_address |= TLB_NOTDIRTY;
             }
@@ -1301,6 +1648,12 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     /* Make sure there's no cached translation for the new page.  */
     tlb_flush_vtlb_page_locked(env, mmu_idx, vaddr_page);
 
+    /* Who has taken the page from its entry, who holds others that had this
+     * slot, and who may hold the page: here for one whose entry is there and
+     * changes. */
+    unsigned taken = te->taken | te->in_run, others = tlb_holds_others(te);
+    unsigned holders = taken | others;
+
     /*
      * Only evict the old entry to the victim tlb if it's for a
      * different page; otherwise just overwrite the stale data. That is
@@ -1311,6 +1664,8 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
         tlb_make_room(env, mmu_idx, vaddr_page);
         index = tlb_index(env, mmu_idx, vaddr_page);
         te = tlb_entry(env, mmu_idx, vaddr_page);
+        taken = 0;
+        holders = others = tlb_holds_others(te);
         if (!tlb_entry_is_empty(te)) {
             unsigned vidx = desc->vindex % CPU_VTLB_SIZE;
             CPUTLBEntry *tv = &desc->vtable[vidx];
@@ -1324,9 +1679,12 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
             tlb_note_victim(env->uc, desc, vidx, te);
             copy_tlb_helper_locked(tv, te);
             desc->viotlb[vidx] = desc->iotlb[index];
+            others |= te->taken | te->in_run;
         }
     }
     if (tlb_entry_is_empty(te)) {
+        taken = 0;
+        holders = others;
         tlb_n_used_entries_inc(env, mmu_idx);
         tlb_mark_slot(desc, &tlb->f[mmu_idx], index);
     } else {
@@ -1386,7 +1744,13 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     }
 
     te->hook_slow = 0;
-    set_hook_tags(cpu->uc, te);
+    te->in_run = 0;
+    te->taken = taken;
+    te->others = others;
+    if (cpu->uc->hook_mask & UC_MEMORY_HOOKS) {
+        set_hook_tags(cpu->uc, te);
+    }
+    tlb_page_enters(env, mmu_idx, vaddr_page, te, holders);
 
     if (!(prot & (PAGE_READ | PAGE_WRITE | PAGE_EXEC))) {
         /* No access will find it. Only the one under way looks at it, for
@@ -1484,6 +1848,19 @@ hook_sync(uc_engine *uc, CPUArchState *env, uintptr_t retaddr, HookSync *sync,
     }
 }
 
+/* A new observer invalidates the calling block, which can still be
+ * running. Check before the access, even for an after hook. */
+static inline void first_observer(uc_engine *uc, uintptr_t retaddr,
+                                  bool restored)
+{
+#ifdef UC_HAS_LAZY_FLAGS
+    if (unlikely(uc->callbacks_added) && retaddr &&
+        !uc->skip_sync_pc_on_exit && uc_has_memory_callbacks(uc)) {
+        leave_to_begin_again(uc, retaddr, restored);
+    }
+#endif
+}
+
 /* A hook gave the run a new PC: leave the block now, as the generated
  * code's exit check would, before the access or the block writes anything
  * over the state the hook set. */
@@ -1501,24 +1878,56 @@ QEMU_NORETURN QEMU_NOINLINE void leave_for_new_pc(uc_engine *uc,
     }
 #endif
     uc->skip_sync_pc_on_exit = false;
+    tb_note_exit(uc->cpu, retaddr);
     cpu_loop_exit(uc->cpu);
 }
 
-/* The code of the block would not see the flags that a callback has written.
- * The instruction begins again, in a block that starts with them. It has done
- * nothing yet, and counts once. With a new PC from the callback it does not
- * begin again, and has been counted. */
-QEMU_NORETURN QEMU_NOINLINE void leave_to_begin_again(uc_engine *uc,
-                                                      uintptr_t retaddr)
+/* A callback installed a memory observer or replaced the flags. A block
+ * translated for such callbacks already takes its flags from the CPU.
+ * A code hook on this instruction has the same effect. Neither needs
+ * a restart, which would repeat the hook.
+ *
+ * Otherwise begin at this instruction with the new flags and count it
+ * once. A caller that has already restored the state for an address
+ * fault or TLB fill must not restore over the callback's changes. */
+QEMU_NOINLINE void leave_to_begin_again(uc_engine *uc, uintptr_t retaddr,
+                                        bool restored)
 {
-#ifdef TARGET_I386
     const TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
-    const bool charged = uc->count_hook || (tb_cflags(tb) & CF_UC_COUNT);
-#else
-    const bool charged = true;
-#endif
+    bool charged = true;
 
-    if (uc->emu_count && charged && !uc->skip_sync_pc_on_exit) {
+    if (!tb || uc->skip_sync_pc_on_exit) {
+        return;
+    }
+#ifdef UC_HAS_LAZY_FLAGS
+    if (tb->unwatched) {
+        struct hook *hook;
+        HOOK_FOREACH_VAR_DECLARE;
+
+        if (!restored) {
+            cpu_restore_state(uc->cpu, retaddr, false);
+        }
+        /* A code hook installed by this callback was not in the
+         * translation. Its presence alone cannot make flags dynamic. */
+        HOOK_FOREACH(uc, hook, UC_HOOK_CODE) {
+            if (hook->code_epoch <= tb->made_at &&
+                HOOK_BOUND_CHECK(hook, uc->get_pc(uc))) {
+                return;
+            }
+        }
+    }
+    /* A nested run can still return to an unwatched block. */
+    if (uc->nested_level == 1) {
+        uc->callbacks_added = false;
+    }
+    if (!tb->unwatched) {
+        return;
+    }
+#endif
+#ifdef TARGET_I386
+    charged = uc->count_hook || (tb_cflags(tb) & CF_UC_COUNT);
+#endif
+    if (uc->emu_count && charged) {
         uc->emu_counter--;
     }
     leave_for_new_pc(uc, retaddr);
@@ -1541,15 +1950,20 @@ static QEMU_NOINLINE bool stop_leaves(uc_engine *uc, CPUArchState *env,
            !uc_mid_sequence(env);
 }
 
-QEMU_NOINLINE void leave_at_hook(uc_engine *uc, CPUArchState *env,
+static bool fetch_in_block(uc_engine *uc, uintptr_t retaddr,
+                           enum uc_fetched what);
+
+QEMU_NOINLINE bool leave_at_hook(uc_engine *uc, CPUArchState *env,
                                  bool may_stop, uintptr_t retaddr)
 {
+    bool retry = false;
+
     if (uc->cpu->uc_insn_state == UC_INSN_COMPLETES) {
-        return;
+        return false;
     }
     if (!cpu_loop_exit_requested(uc->cpu)) {
         if (!uc->stop_request) {
-            return;
+            return false;
         }
         /* Another thread has set the request, and not yet raised the flag
          * that ends the run: leaving without it would come back for the
@@ -1561,17 +1975,28 @@ QEMU_NOINLINE void leave_at_hook(uc_engine *uc, CPUArchState *env,
     }
     /* Not at the look-up of a block, which is a fetch itself. */
     if (uc_fetch_waits(uc) && (retaddr || uc->interpreting) &&
-        uc->cpu->uc_insn_state != UC_INSN_FETCHED &&
-        stop_leaves(uc, env, may_stop)) {
-        uc_fetch_again(uc, retaddr, UC_FETCH_STATE);
+        uc->cpu->uc_insn_state != UC_INSN_FETCHED) {
+        if (stop_leaves(uc, env, may_stop)) {
+            retry = fetch_in_block(uc, retaddr, UC_FETCH_STATE);
+#ifdef TARGET_I386
+        } else {
+            /* An observed access cannot be repeated. Leave at the
+             * next instruction if the callback changed its code. */
+            x86_retry_changed_code(uc->cpu,
+                                   tcg_tb_lookup(uc->tcg_ctx, retaddr),
+                                   retaddr, false);
+#endif
+        }
     }
     if (uc->stop_request && stop_leaves(uc, env, may_stop)) {
         if (uc->nested_level == 1) {
             tb_exec_unlock(uc);
         }
         uc->cpu->tcg_exit_req = 0;
+        tb_note_exit(uc->cpu, retaddr);
         cpu_loop_exit(uc->cpu);
     }
+    return retry;
 }
 
 /* Call when the access continues after its hooks. It does not when a hook
@@ -1583,10 +2008,12 @@ static inline QEMU_ALWAYS_INLINE void
 hook_resume(uc_engine *uc, CPUArchState *env, const HookSync *sync,
             bool access_done, uintptr_t retaddr)
 {
-    if (unlikely(uc_requests(uc))) {
+    if (unlikely(uc_requests(uc)) &&
         leave_at_hook(uc, env,
                       !access_done && (sync->done || uc->interpreting),
-                      retaddr);
+                      retaddr)) {
+        /* Only a repair before an unobserved access can ask for this. */
+        leave_to_begin_again(uc, retaddr, sync->done);
     }
 #ifdef UC_HAS_LIVE_STATE
     if (sync->done) {
@@ -1601,17 +2028,13 @@ hook_resume(uc_engine *uc, CPUArchState *env, const HookSync *sync,
  * access. A PC that a callback has written stays. Outside a run, where the
  * API writes a segment register, the caller looks at the error. */
 static QEMU_NOINLINE void access_fails(uc_engine *uc, uc_err error,
-                                       hwaddr addr, uintptr_t retaddr)
+                                       hwaddr addr, uintptr_t retaddr,
+                                       const HookSync *sync)
 {
     uc->invalid_addr = addr;
     uc->invalid_error = error;
     if (uc->nested_level > 0 && !uc->cpu->stopped) {
-        cpu_exit(uc->cpu);
-        if (uc->skip_sync_pc_on_exit) {
-            uc->skip_sync_pc_on_exit = false;
-            retaddr = 0;
-        }
-        cpu_loop_exit_restore(uc->cpu, retaddr);
+        uc_exit_failed_access(uc, retaddr, sync->done);
     }
 }
 
@@ -1650,7 +2073,9 @@ static QEMU_NOINLINE bool event_handled(uc_engine *uc, uc_hook_idx index,
     if (handled) {
         uc->invalid_error = UC_ERR_OK;
         if (uc_lazy_flags_resume(env, &flags) && retaddr) {
-            leave_to_begin_again(uc, retaddr);
+            leave_to_begin_again(uc, retaddr, true);
+        } else {
+            first_observer(uc, retaddr, true);
         }
         hook_resume(uc, env, sync, false, retaddr);
     }
@@ -1680,18 +2105,16 @@ io_readx(CPUArchState *env, CPUIOTLBEntry *iotlbentry, int mmu_idx,
     uint64_t val;
     MemTxResult r;
     HookSync sync = {false};
-    UCLazyFlags flags;
 
     section = iotlb_to_section(cpu, iotlbentry->addr, iotlbentry->attrs);
     mr = section->mr;
     mr_offset = (iotlbentry->addr & TARGET_PAGE_MASK) + addr;
     cpu->mem_io_pc = retaddr;
 
+    first_observer(uc, retaddr, false);
     hook_sync(uc, env, retaddr, &sync, true);
-    uc_lazy_flags_save(env, &flags);
     r = memory_region_dispatch_read(uc, mr, mr_offset, &val, op, iotlbentry->attrs);
     device_accessed(cpu);
-    uc_lazy_flags_resume(env, &flags);
     hook_resume(uc, env, &sync, true, retaddr);
     if (r != MEMTX_OK) {
 #if 0
@@ -1720,18 +2143,16 @@ io_writex(CPUArchState *env, CPUIOTLBEntry *iotlbentry, int mmu_idx,
     MemoryRegion *mr;
     MemTxResult r;
     HookSync sync = {false};
-    UCLazyFlags flags;
 
     section = iotlb_to_section(cpu, iotlbentry->addr, iotlbentry->attrs);
     mr = section->mr;
     mr_offset = (iotlbentry->addr & TARGET_PAGE_MASK) + addr;
     cpu->mem_io_pc = retaddr;
 
+    first_observer(uc, retaddr, false);
     hook_sync(uc, env, retaddr, &sync, true);
-    uc_lazy_flags_save(env, &flags);
     r = memory_region_dispatch_write(uc, mr, mr_offset, val, op, iotlbentry->attrs);
     device_accessed(cpu);
-    uc_lazy_flags_resume(env, &flags);
     hook_resume(uc, env, &sync, true, retaddr);
     if (r != MEMTX_OK) {
 #if 0
@@ -1770,9 +2191,12 @@ static inline void tlb_swap_victim(struct uc_struct *uc, CPUTLBDesc *desc,
                                    size_t vidx)
 {
     CPUTLBEntry *entry = &fast->table[index], *victim = &desc->vtable[vidx];
+    unsigned others = tlb_holds_others(entry);
 
     if (tlb_entry_is_empty(entry)) {
         tlb_mark_slot(desc, fast, index);
+    } else {
+        others |= entry->taken | entry->in_run;
     }
     tlb_note_victim(uc, desc, vidx, entry);
     TLB_SWAP(target_ulong, entry->addr_read, victim->addr_read);
@@ -1782,6 +2206,9 @@ static inline void tlb_swap_victim(struct uc_struct *uc, CPUTLBDesc *desc,
     TLB_SWAP(uintptr_t, entry->addend, victim->addend);
     TLB_SWAP(uint8_t, entry->hook_slow, victim->hook_slow);
     TLB_SWAP(CPUIOTLBEntry, desc->iotlb[index], desc->viotlb[vidx]);
+    /* These are about all pages that have had the slot, and so about both. */
+    entry->others = others;
+    entry->taken = entry->in_run = 0;
 }
 
 /* The slot of the victim table, one of SLOTS, that has PAGE for the kind of
@@ -1942,7 +2369,7 @@ static void invalidate_host_aliases(struct uc_struct *uc, RAMBlock *source,
 
 static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
                            CPUIOTLBEntry *iotlbentry, uintptr_t retaddr,
-                           CPUTLBEntry *tlbe)
+                           CPUTLBEntry *tlbe, int mmu_idx)
 {
 #ifdef TARGET_ARM
     struct uc_struct *uc = cpu->uc;
@@ -1968,6 +2395,13 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
      * virtual address to unrelated RAM. Preserve independent slow tags. */
     if (mr && !uc_snapshot_holds(cpu->uc, mr)) {
         tlbe->addr_write &= ~TLB_NOTDIRTY;
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+        CPUArchState *env = cpu->env_ptr;
+
+        if (env_tlb(env)->runs[mmu_idx].held) {
+            tlb_page_comes(env, mmu_idx, mem_vaddr & TARGET_PAGE_MASK, tlbe);
+        }
+#endif
     }
 }
 
@@ -2064,7 +2498,8 @@ void *probe_access(CPUArchState *env, target_ulong addr, int size,
                     env->uc, env->uc->memory_mapping(env->uc, entry->paddr))) {
                 return NULL;
             }
-            notdirty_write(env_cpu(env), addr, size, iotlbentry, retaddr, entry);
+            notdirty_write(env_cpu(env), addr, size, iotlbentry, retaddr, entry,
+                           mmu_idx);
         }
     }
 
@@ -2248,7 +2683,8 @@ atomic_mmu_lookup(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
 
     if (unlikely(tlb_addr & TLB_NOTDIRTY)) {
         notdirty_write(env_cpu(env), addr, 1 << s_bits,
-                       &env_tlb(env)->d[mmu_idx].iotlb[index], retaddr, tlbe);
+                       &env_tlb(env)->d[mmu_idx].iotlb[index], retaddr, tlbe,
+                       mmu_idx);
     }
 
     return hostaddr;
@@ -2325,6 +2761,23 @@ notify_memory(uc_engine *uc, uc_hook_idx index, uc_mem_type type, hwaddr addr,
         hook_resume(uc, uc->cpu->env_ptr, sync, done, retaddr);
     }
     return called;
+}
+
+/* A split access reports only its full width. A newly added observer
+ * must check the running block before a read or write can commit. */
+static inline bool observer_check_needed(const uc_engine *uc)
+{
+#ifdef UC_HAS_LAZY_FLAGS
+    uint32_t pending;
+
+    QEMU_BUILD_BUG_ON(offsetof(uc_engine, callbacks_added) !=
+                      offsetof(uc_engine, size_recur_mem) + sizeof(uint16_t));
+    memcpy(&pending, (const char *)uc + offsetof(uc_engine, size_recur_mem),
+           sizeof(pending));
+    return pending != 0;
+#else
+    return uc->size_recur_mem != 0;
+#endif
 }
 
 /* A hook-only tag is a checked RAM translation. Keep permissions,
@@ -2489,7 +2942,7 @@ access_observed_ram(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
     hwaddr paddr;
     void *host;
 
-    if (uc->size_recur_mem || (write && uc->snapshot_level) ||
+    if (observer_check_needed(uc) || (write && uc->snapshot_level) ||
         ((mop & (MO_AMASK | MO_RMW)) &&
          !observed_as_asked(env, entry, addr, mop, write)) ||
         !observed_ram(uc, entry, addr, size, access)) {
@@ -2840,24 +3293,29 @@ host_of_access(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi, MemOp op,
                MMUAccessType access, size_t tag_ofs, uintptr_t retaddr)
 {
     struct uc_struct *uc = env->uc;
-    CPUTLBDesc *desc = &env_tlb(env)->d[get_mmuidx(oi)];
-    const uint64_t slots = tlb_victim_slots(uc, desc, addr);
-    const CPUTLBEntry *entry;
-    target_ulong tag;
+    const uintptr_t mmu_idx = get_mmuidx(oi);
+    const CPUTLBEntry *entry = tlb_entry(env, mmu_idx, addr);
+    target_ulong tag = tlb_read_ofs(entry, tag_ofs);
 
-    if (slots) {
-        void *host = host_of_victim(
-            env, addr, desc, &env_tlb(env)->f[get_mmuidx(oi)], tag_ofs, slots);
-
-        if (host) {
-            return host;
-        }
-    }
-    entry = tlb_entry(env, get_mmuidx(oi), addr);
-    tag = tlb_read_ofs(entry, tag_ofs);
+    /* Every access to a device comes here, and finds its page. */
     if (!tlb_hit(uc, tag, addr)) {
-        return host_of_fill(env, addr, oi, memop_size(op), access, tag_ofs,
-                            retaddr);
+        CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
+        const uint64_t slots = tlb_victim_slots(uc, desc, addr);
+
+        if (slots) {
+            void *host = host_of_victim(
+                env, addr, desc, &env_tlb(env)->f[mmu_idx], tag_ofs, slots);
+
+            if (host) {
+                return host;
+            }
+            entry = tlb_entry(env, mmu_idx, addr);
+            tag = tlb_read_ofs(entry, tag_ofs);
+        }
+        if (!slots || !tlb_hit(uc, tag, addr)) {
+            return host_of_fill(env, addr, oi, memop_size(op), access, tag_ofs,
+                                retaddr);
+        }
     }
     return tag == (addr & TARGET_PAGE_MASK)
                ? (void *)((uintptr_t)addr + entry->addend)
@@ -2956,6 +3414,7 @@ static LoadAcross QEMU_NOINLINE load_across(CPUArchState *env,
     const unsigned span = memop_size(op);
 #endif
 
+    oi &= UC_OI_ACCESS;
     if (load_plain_pages(env, addr, oi, span, op, &res.val)) {
         return res;
     }
@@ -2971,6 +3430,7 @@ static bool QEMU_NOINLINE store_across(CPUArchState *env, target_ulong addr,
                                        uint64_t val, TCGMemOpIdx oi,
                                        uintptr_t retaddr, MemOp op)
 {
+    oi &= UC_OI_ACCESS;
 #ifdef TARGET_X86_64
     if (store_plain_pages(env, addr, val, oi,
                           1u << memop_span_bits(get_memop(oi)), op)) {
@@ -3087,11 +3547,11 @@ static QEMU_NOINLINE uint64_t load_helper_rest(
             paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
             mr = uc->memory_mapping(uc, paddr);
             if (mr == NULL) {
-                access_fails(uc, UC_ERR_MAP, paddr, retaddr);
+                access_fails(uc, UC_ERR_MAP, paddr, retaddr, &sync);
                 return 0;
             }
         } else {
-            access_fails(uc, error_code, paddr, retaddr);
+            access_fails(uc, error_code, paddr, retaddr, &sync);
             return 0;
         }
     }
@@ -3099,6 +3559,7 @@ static QEMU_NOINLINE uint64_t load_helper_rest(
     /* Report a split read only once. A callback may replace the TLB or
      * change permissions. Recheck the live tag before using the addend. */
     if (!code_read && !uc->size_recur_mem && !read_hook_called) {
+        first_observer(uc, retaddr, sync.done);
         read_hook_called = notify_memory(uc, UC_HOOK_MEM_READ_IDX, UC_MEM_READ,
                                          paddr, size, 0, retaddr, &sync);
         if (read_hook_called) {
@@ -3130,7 +3591,7 @@ static QEMU_NOINLINE uint64_t load_helper_rest(
                     goto retry_read;
                 }
             } else {
-                access_fails(uc, UC_ERR_READ_PROT, paddr, retaddr);
+                access_fails(uc, UC_ERR_READ_PROT, paddr, retaddr, &sync);
                 return 0;
             }
         }
@@ -3147,7 +3608,7 @@ static QEMU_NOINLINE uint64_t load_helper_rest(
                     goto retry_read;
                 }
             } else {
-                access_fails(uc, UC_ERR_FETCH_PROT, paddr, retaddr);
+                access_fails(uc, UC_ERR_FETCH_PROT, paddr, retaddr, &sync);
                 return 0;
             }
         }
@@ -3268,6 +3729,7 @@ load_helper_slow(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
 {
     bool filled = false; /* The table has the entry of this access. */
 
+    oi &= UC_OI_ACCESS;
     if (code_read || (addr & ((1u << get_alignment_bits(get_memop(oi))) - 1))) {
         /* neither of these */
     } else if (unlikely(leaves_page(env->uc, addr, memop_size(op)))) {
@@ -3353,11 +3815,18 @@ static bool QEMU_NOINLINE x86_access_pages_ok(CPUArchState *env,
     CPUTLBEntry *entry;
     target_ulong tlb_addr;
     HookSync sync = {0};
+    CPUState *cpu = env_cpu(env);
 
-    env_cpu(env)->tlb_fill_memop = mop;
-    /* The first check covers the whole operand, so that an operand that
-     * leaves the canonical form faults for that before either page is
-     * looked at, as on the processor. */
+    cpu->tlb_fill_memop = mop;
+    /* A cached translation for the first page says nothing about the last
+     * byte of the operand. Let the CPU raise #GP or #SS before checking the
+     * permissions of that page, just as on a miss. A virtual TLB supplies
+     * its own translations. */
+    if (unlikely(!x86_canonical_value(env, last)) &&
+        (env->hflags & HF_LMA_MASK) &&
+        cpu->cc->tlb_fill == cpu->cc->tlb_fill_cpu) {
+        tlb_fill(cpu, addr, last - addr + 1, access, mmu_idx, retaddr);
+    }
     return validate_page(env, addr, last - addr + 1, val, mmu_idx, retaddr,
                          &sync, access, false, &index, &entry, &tlb_addr) &&
            validate_page(env, page2, last - page2 + 1,
@@ -3407,6 +3876,20 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
  * We don't bother with this widened value for SOFTMMU_CODE_ACCESS.
  */
 
+/* Behind an access of generated code, whose slow path has only this: whether
+ * a callback has asked for a stop. OI says how to ask, or not to ask here.
+ * What is inlined into the helpers uses the rest of it only, and what is not
+ * takes this part away: with two kinds of OI the compiler has one register
+ * more to save around every hook. */
+static inline QEMU_ALWAYS_INLINE void
+ask_behind_access(CPUArchState *env, TCGMemOpIdx oi, uintptr_t retaddr)
+{
+    if (unlikely(cpu_loop_exit_requested(env_cpu(env))) &&
+        oi >> UC_OI_ASK_SHIFT) {
+        uc_ask(env, 0, (oi >> UC_OI_ASK_SHIFT) - 1, retaddr);
+    }
+}
+
 static inline QEMU_ALWAYS_INLINE uint64_t
 full_ldub_mmu(CPUArchState *env, target_ulong addr,
                               TCGMemOpIdx oi, uintptr_t retaddr)
@@ -3417,7 +3900,10 @@ full_ldub_mmu(CPUArchState *env, target_ulong addr,
 tcg_target_ulong helper_ret_ldub_mmu(CPUArchState *env, target_ulong addr,
                                      TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return full_ldub_mmu(env, addr, oi, retaddr);
+    const uint64_t val = full_ldub_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
 }
 
 static inline QEMU_ALWAYS_INLINE uint64_t
@@ -3431,7 +3917,10 @@ full_le_lduw_mmu(CPUArchState *env, target_ulong addr,
 tcg_target_ulong helper_le_lduw_mmu(CPUArchState *env, target_ulong addr,
                                     TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return full_le_lduw_mmu(env, addr, oi, retaddr);
+    const uint64_t val = full_le_lduw_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
 }
 
 static inline QEMU_ALWAYS_INLINE uint64_t
@@ -3445,7 +3934,10 @@ full_be_lduw_mmu(CPUArchState *env, target_ulong addr,
 tcg_target_ulong helper_be_lduw_mmu(CPUArchState *env, target_ulong addr,
                                     TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return full_be_lduw_mmu(env, addr, oi, retaddr);
+    const uint64_t val = full_be_lduw_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
 }
 
 static inline QEMU_ALWAYS_INLINE uint64_t
@@ -3459,7 +3951,10 @@ full_le_ldul_mmu(CPUArchState *env, target_ulong addr,
 tcg_target_ulong helper_le_ldul_mmu(CPUArchState *env, target_ulong addr,
                                     TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return full_le_ldul_mmu(env, addr, oi, retaddr);
+    const uint64_t val = full_le_ldul_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
 }
 
 static inline QEMU_ALWAYS_INLINE uint64_t
@@ -3473,21 +3968,44 @@ full_be_ldul_mmu(CPUArchState *env, target_ulong addr,
 tcg_target_ulong helper_be_ldul_mmu(CPUArchState *env, target_ulong addr,
                                     TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return full_be_ldul_mmu(env, addr, oi, retaddr);
+    const uint64_t val = full_be_ldul_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
+}
+
+static inline QEMU_ALWAYS_INLINE uint64_t
+full_le_ldq_mmu(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+                uintptr_t retaddr)
+{
+    return load_helper(env, addr, oi, retaddr, MO_LEQ, false,
+                       full_le_ldq_mmu);
 }
 
 uint64_t helper_le_ldq_mmu(CPUArchState *env, target_ulong addr,
                            TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return load_helper(env, addr, oi, retaddr, MO_LEQ, false,
-                       helper_le_ldq_mmu);
+    const uint64_t val = full_le_ldq_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
+}
+
+static inline QEMU_ALWAYS_INLINE uint64_t
+full_be_ldq_mmu(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+                uintptr_t retaddr)
+{
+    return load_helper(env, addr, oi, retaddr, MO_BEQ, false,
+                       full_be_ldq_mmu);
 }
 
 uint64_t helper_be_ldq_mmu(CPUArchState *env, target_ulong addr,
                            TCGMemOpIdx oi, uintptr_t retaddr)
 {
-    return load_helper(env, addr, oi, retaddr, MO_BEQ, false,
-                       helper_be_ldq_mmu);
+    const uint64_t val = full_be_ldq_mmu(env, addr, oi, retaddr);
+
+    ask_behind_access(env, oi, retaddr);
+    return val;
 }
 
 /*
@@ -3794,7 +4312,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
     if (mr == NULL) {
         if (!event_handled(uc, unmapped_hook, unmapped_type, paddr, size, val,
                            retaddr, sync)) {
-            access_fails(uc, unmapped_error, paddr, retaddr);
+            access_fails(uc, unmapped_error, paddr, retaddr, sync);
             return false;
         }
 
@@ -3814,7 +4332,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
         paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
         mr = uc->memory_mapping(uc, paddr);
         if (mr == NULL) {
-            access_fails(uc, UC_ERR_MAP, paddr, retaddr);
+            access_fails(uc, UC_ERR_MAP, paddr, retaddr, sync);
             return false;
         }
     }
@@ -3822,7 +4340,7 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
     if (!(mr->perms & perm)) {
         if (!event_handled(uc, prot_hook, prot_type, paddr, size, val,
                            retaddr, sync)) {
-            access_fails(uc, prot_error, paddr, retaddr);
+            access_fails(uc, prot_error, paddr, retaddr, sync);
             return false;
         }
 
@@ -3842,15 +4360,16 @@ static bool validate_page(CPUArchState *env, target_ulong addr, size_t size,
         paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
         mr = uc->memory_mapping(uc, paddr);
         if (mr == NULL || !(mr->perms & perm)) {
-            access_fails(uc, prot_error, paddr, retaddr);
+            access_fails(uc, prot_error, paddr, retaddr, sync);
             return false;
         }
     }
 
     if (prepare_write && uc_snapshot_holds(uc, mr)) {
-        mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
+        mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE,
+                        retaddr);
         if (!mr) {
-            access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);
+            access_fails(uc, UC_ERR_NOMEM, paddr, retaddr, sync);
             return false;
         }
         tlb_fill(env_cpu(env), addr, size, access, mmu_idx, retaddr);
@@ -4129,6 +4648,7 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
     MemoryRegion *mr;
     HookSync sync = state.sync;
     bool write_hook_called = state.called;
+    bool repaired = false;
 
     env_cpu(env)->tlb_fill_memop = get_memop(oi);
     /* Handle CPU specific unaligned behaviour */
@@ -4150,8 +4670,10 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
     }
     tlb_addr &= ~TLB_INVALID_MASK; /* The entry is good for this access. */
 
+observe_write:
     paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
     if (!uc->size_recur_mem && !write_hook_called) {
+        first_observer(uc, retaddr, sync.done);
         write_hook_called = notify_memory(uc, UC_HOOK_MEM_WRITE_IDX,
                                           UC_MEM_WRITE, paddr, size, val,
                                           retaddr, &sync);
@@ -4188,7 +4710,7 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
         if (!event_handled(uc, UC_HOOK_MEM_WRITE_UNMAPPED_IDX,
                            UC_MEM_WRITE_UNMAPPED, paddr, size, val, retaddr,
                            &sync)) {
-            access_fails(uc, UC_ERR_WRITE_UNMAPPED, paddr, retaddr);
+            access_fails(uc, UC_ERR_WRITE_UNMAPPED, paddr, retaddr, &sync);
             return;
         } else {
             /* As for a load. */
@@ -4208,9 +4730,10 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
             paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
             mr = uc->memory_mapping(uc, paddr);
             if (mr == NULL) {
-                access_fails(uc, UC_ERR_MAP, paddr, retaddr);
+                access_fails(uc, UC_ERR_MAP, paddr, retaddr, &sync);
                 return;
             }
+            repaired = true;
         }
     }
 
@@ -4237,19 +4760,28 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
             paddr = entry->paddr | (addr & ~TARGET_PAGE_MASK);
             mr = uc->memory_mapping(uc, paddr);
             if (mr == NULL || !(mr->perms & UC_PROT_WRITE)) {
-                access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr);
+                access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr, &sync);
                 return;
             }
+            repaired = true;
         } else {
-            access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr);
+            access_fails(uc, UC_ERR_WRITE_PROT, paddr, retaddr, &sync);
             return;
         }
     }
 
+    /* A handler may have installed the first matching write hook while
+     * repairing the mapping. Use the ordinary pre-store check. */
+    if (repaired && !write_hook_called && !uc->size_recur_mem &&
+        HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE, paddr)) {
+        goto observe_write;
+    }
+
     if (uc_snapshot_holds(uc, mr)) {
-        mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE);
+        mr = memory_cow(uc, mr, paddr & TARGET_PAGE_MASK, TARGET_PAGE_SIZE,
+                        retaddr);
         if (!mr) {
-            access_fails(uc, UC_ERR_NOMEM, paddr, retaddr);
+            access_fails(uc, UC_ERR_NOMEM, paddr, retaddr, &sync);
             return;
         }
         /* refill tlb after CoW */
@@ -4324,7 +4856,7 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
         /* Handle clean RAM pages.  */
         if (tlb_addr & TLB_NOTDIRTY) {
             notdirty_write(env_cpu(env), addr, size, iotlbentry, retaddr,
-                           entry);
+                           entry, mmu_idx);
         }
 
         haddr = (void *)((uintptr_t)addr + entry->addend);
@@ -4390,6 +4922,16 @@ static QEMU_NOINLINE void store_helper_rest(CPUArchState *env,
                                  BP_MEM_WRITE, retaddr);
         }
 
+#ifdef TARGET_I386
+        /* A device may be followed by code on the next page. If this
+         * store must restart, do it before the first device write. */
+        if ((tlb_addr & TLB_MMIO) && (tlb_addr2 & TLB_NOTDIRTY)) {
+            CPUIOTLBEntry *iotlb2 = &env_tlb(env)->d[mmu_idx].iotlb[index2];
+
+            notdirty_write(env_cpu(env), page2, size2, iotlb2, retaddr,
+                           entry2, mmu_idx);
+        }
+#endif
         /*
          * XXX: not efficient, but simple.
          * This loop must go in the forward direction to avoid issues
@@ -4443,6 +4985,7 @@ store_helper_slow(CPUArchState *env, target_ulong addr, uint64_t val,
         !(addr & ((1u << get_alignment_bits(get_memop(oi))) - 1));
     bool filled = false; /* The table has the entry of this access. */
 
+    oi &= UC_OI_ACCESS;
     if (unlikely(leaves_page(env->uc, addr, memop_size(op)))) {
 #ifndef TARGET_X86_64 /* It has asked, see x86_access_reaches_page. */
         if (aligned && store_across(env, addr, val, oi, retaddr, op)) {
@@ -4491,42 +5034,49 @@ void helper_ret_stb_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                         TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_UB);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_le_stw_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_LEUW);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_be_stw_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_BEUW);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_le_stl_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_LEUL);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_be_stl_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_BEUL);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_le_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_LEQ);
+    ask_behind_access(env, oi, retaddr);
 }
 
 void helper_be_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
                        TCGMemOpIdx oi, uintptr_t retaddr)
 {
     store_helper(env, addr, val, oi, retaddr, MO_BEQ);
+    ask_behind_access(env, oi, retaddr);
 }
 
 #ifdef TCG_TARGET_SSE_SLOW_PATH
@@ -4567,8 +5117,9 @@ static QEMU_NOINLINE void st_vec_parts(CPUX86State *env, target_ulong addr,
  * once, too, if it is in plain RAM for the access and on no code, and in parts
  * otherwise.
  */
-void x86_ld_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
-                     uint32_t oi, uintptr_t ra)
+static inline QEMU_ALWAYS_INLINE void
+ld_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec, uint32_t oi,
+            uintptr_t ra)
 {
     const unsigned size = X86_VEC_SIZE(vec);
     char *vector = (char *)env + X86_VEC_OFS(vec);
@@ -4591,8 +5142,16 @@ void x86_ld_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
     ld_vec_parts(env, addr, vec, oi, ra);
 }
 
-void x86_st_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
+void x86_ld_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
                      uint32_t oi, uintptr_t ra)
+{
+    ld_vec_slow(env, addr, vec, oi & UC_OI_ACCESS, ra);
+    ask_behind_access(env, oi, ra);
+}
+
+static inline QEMU_ALWAYS_INLINE void
+st_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec, uint32_t oi,
+            uintptr_t ra)
 {
     const unsigned size = X86_VEC_SIZE(vec);
     const char *vector = (const char *)env + X86_VEC_OFS(vec);
@@ -4616,6 +5175,13 @@ void x86_st_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
         }
     }
     st_vec_parts(env, addr, vec, oi, ra);
+}
+
+void x86_st_vec_slow(CPUX86State *env, target_ulong addr, uint64_t vec,
+                     uint32_t oi, uintptr_t ra)
+{
+    st_vec_slow(env, addr, vec, oi & UC_OI_ACCESS, ra);
+    ask_behind_access(env, oi, ra);
 }
 #endif
 
@@ -4822,6 +5388,20 @@ uint64_t cpu_ldq_code(CPUArchState *env, abi_ptr addr)
     return full_ldq_code(env, addr, oi, 0);
 }
 
+void translator_open_page(CPUArchState *env, target_ulong pc)
+{
+    struct uc_struct *uc = env->uc;
+    TCGContext *s = uc->tcg_ctx;
+    const target_ulong page = pc & TARGET_PAGE_MASK;
+    const CPUTLBEntry *entry = tlb_entry(env, cpu_mmu_index(env, true), pc);
+
+    if (entry->addr_code == page) {
+        s->code_page.host = (const uint8_t *)((uintptr_t)page + entry->addend);
+        s->code_page.addr = page;
+        s->code_page.size = TARGET_PAGE_SIZE;
+    }
+}
+
 /* As a translator does with the part of an instruction in one page. */
 static void fetch_insn_part(CPUArchState *env, target_ulong addr)
 {
@@ -4883,9 +5463,12 @@ static QEMU_NOINLINE bool fetch_again_caught(uc_engine *uc)
  *
  * What the callbacks of this fetch take away is for the next instruction. A
  * hook that lets one page at a time be executed would not get past one that
- * crosses into the next page. */
-bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
-                    enum uc_fetched what)
+ * crosses into the next page.
+ *
+ * True requests a retry after an access fault or a TLB fill. The other
+ * callers finish their instruction before dispatching changed code. */
+static bool fetch_in_block(uc_engine *uc, uintptr_t retaddr,
+                           enum uc_fetched what)
 {
     CPUState *cpu = uc->cpu;
     CPUArchState *env = cpu->env_ptr;
@@ -4897,13 +5480,9 @@ bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
     bool crosses;
 #ifdef TARGET_I386
     const size_t counter = uc->emu_counter;
-
-    if (retaddr == UC_NO_CATCH) {
-        return fetch_again_caught(uc);
-    }
 #endif
     end_fetch_request(uc);
-    if (what != UC_FETCH_STATE) {
+    if (what == UC_FETCH_INSN || what == UC_FETCH_BLOCK) {
         hook_sync(uc, env, retaddr, &sync, false);
     }
     cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
@@ -4934,5 +5513,21 @@ bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
         uc_live_state_load(env, &sync.code);
     }
 #endif
+#ifdef TARGET_I386
+    return x86_retry_changed_code(cpu, tb, retaddr, what == UC_FETCH_NEXT);
+#else
+    return false;
+#endif
+}
+
+bool uc_fetch_again(struct uc_struct *uc, uintptr_t retaddr,
+                    enum uc_fetched what)
+{
+#ifdef TARGET_I386
+    if (retaddr == UC_NO_CATCH) {
+        return fetch_again_caught(uc);
+    }
+#endif
+    fetch_in_block(uc, retaddr, what);
     return true;
 }

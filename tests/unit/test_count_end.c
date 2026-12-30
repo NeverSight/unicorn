@@ -276,8 +276,116 @@ static void test_blocks_entered(void)
     }
 }
 
+/* A row of instructions makes several blocks: the callbacks of the first
+ * instruction of all change where the run ends. A block that has been
+ * translated passes the new end, or halts at the old one. */
+enum { Row = 1100, Early = 8, Late = 700 };
+
+typedef struct Ends {
+    const struct run_target *t;
+    int way;
+    bool armed;
+    unsigned beyond; /* the end that uc_emu_start is given */
+} Ends;
+
+enum { ListChanges, ListBegins, ListEnds, ListForNextRun, EndWays };
+
+static uint64_t row_pc(const struct run_target *t, unsigned instruction)
+{
+    return Code + (uint64_t)instruction * t->size;
+}
+
+static void set_exit(uc_engine *uc, const struct run_target *t,
+                     unsigned instruction)
+{
+    const uint64_t address = row_pc(t, instruction);
+
+    OK(uc_ctl_set_exits(uc, &address, 1));
+}
+
+static void on_row(uc_engine *uc, uint64_t address, uint32_t size,
+                   void *user_data)
+{
+    Ends *ends = user_data;
+
+    if (address != Code) {
+        ends->beyond++;
+        OK(uc_emu_stop(uc));
+    } else if (ends->armed) {
+        switch (ends->way) {
+        case ListBegins:
+            OK(uc_ctl_exits_enable(uc));
+            /* fall through */
+        case ListChanges:
+            set_exit(uc, ends->t, Late);
+            break;
+        case ListEnds:
+            OK(uc_ctl_exits_disable(uc));
+            break;
+        case ListForNextRun:
+            set_exit(uc, ends->t, Early);
+            break;
+        }
+    }
+}
+
+static void test_ends_set_in_callback(void)
+{
+    FOREACH_RUN_TARGET(t)
+    {
+        static const unsigned expected[] = {Late, Late, Row, Early};
+        Ends ends = {t};
+
+        for (ends.way = 0; ends.way < EndWays; ends.way++) {
+            uint64_t reg, pc;
+            uc_engine *uc;
+            uc_hook hook;
+
+            TEST_CASE_("%s, way %d", t->name, ends.way);
+            OK(uc_open(t->arch, t->mode, &uc));
+            OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+            run_target_fill(t, uc, Code, Row);
+            /* where a run goes that misses its end */
+            OK(uc_mem_write(uc, row_pc(t, Row), t->loop, t->loop_size));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_row, &ends, Code, Code));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_row, &ends,
+                           row_pc(t, Row), row_pc(t, Row)));
+            if (ends.way != ListBegins) {
+                OK(uc_ctl_exits_enable(uc));
+                set_exit(uc, t, ends.way == ListEnds ? Late : Row);
+            }
+            ends.armed = false;
+            for (int run = 0; run < 100; run++) {
+                OK(uc_emu_start(uc, Code | t->isa_bit, row_pc(t, Row), 0, 0));
+            }
+            for (int run = 0; run < 3; run++) {
+                /* The callback of this run changes the end, which holds for
+                 * it, or for the next one if it is so early. */
+                ends.armed = run == 0;
+                ends.beyond = 0;
+                run_target_write(uc, t->reg, 0);
+                OK(uc_emu_start(uc, Code | t->isa_bit, row_pc(t, Row), 0, 0));
+                if (run == 0 && ends.way == ListForNextRun) {
+                    continue;
+                }
+                reg = run_target_read(uc, t->reg);
+                pc = run_target_read(uc, t->pc);
+                TEST_CHECK(pc == row_pc(t, expected[ends.way]) &&
+                           (reg & 0xffff) == expected[ends.way] &&
+                           !ends.beyond);
+                TEST_MSG("run %d: %u instructions and not %u, at %llx, %u told "
+                         "behind the end",
+                         run, (unsigned)reg, expected[ends.way],
+                         (unsigned long long)pc, ends.beyond);
+            }
+            OK(uc_close(uc));
+        }
+    }
+}
+
 TEST_LIST = {{"test_nothing_behind", test_nothing_behind},
              {"test_end_not_mapped", test_end_not_mapped},
              {"test_end_not_translated", test_end_not_translated},
              {"test_blocks_entered", test_blocks_entered},
+             {"test_ends_set_in_callback", test_ends_set_in_callback},
              {NULL, NULL}};

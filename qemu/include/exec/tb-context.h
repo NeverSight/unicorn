@@ -1,6 +1,7 @@
 /*
  * Modified by NeverD contributors, 2026-12-19: size the initial block cache on demand.
  * Internal structs that QEMU exports to TCG
+ * Modified by NeverD contributors, 2026-12-29: the exits of a block.
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *
@@ -29,6 +30,16 @@
 #define CODE_GEN_HTABLE_INITIAL  (1 << 8)
 #define CODE_GEN_HTABLE_BITS     15
 #define CODE_GEN_HTABLE_SIZE     (1 << CODE_GEN_HTABLE_BITS)
+
+/* The exits of a block: see tcg_qemu_tb_exec. */
+#define TB_EXIT_MASK      15
+#define TB_EXIT_IDX0      0
+#define TB_EXIT_IDX1      1
+#define TB_EXIT_SIDE      2 /* the first in the middle of a block */
+#define TB_SIDE_EXITS     12
+#define TB_EXIT_IDXMAX    (TB_EXIT_SIDE + TB_SIDE_EXITS - 1)
+#define TB_EXIT_UNLINKED  14
+#define TB_EXIT_REQUESTED 15
 
 typedef struct TranslationBlock TranslationBlock;
 typedef struct TBContext TBContext;

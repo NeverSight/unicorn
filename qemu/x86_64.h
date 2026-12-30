@@ -21,6 +21,7 @@
 #define have_popcnt have_popcnt_x86_64
 #define have_avx1 have_avx1_x86_64
 #define have_avx2 have_avx2_x86_64
+#define translator_open_page translator_open_page_x86_64
 #define have_aes have_aes_x86_64
 #define have_f16c have_f16c_x86_64
 #define have_fma have_fma_x86_64
@@ -1298,6 +1299,14 @@
 #define tb_flush tb_flush_x86_64
 #define tb_phys_invalidate tb_phys_invalidate_x86_64
 #define tb_gen_code tb_gen_code_x86_64
+#define tlb_place_for tlb_place_for_x86_64
+#define tlb_place_missed tlb_place_missed_x86_64
+#define tlb_place_counted tlb_place_counted_x86_64
+#define tcg_gen_side_exit tcg_gen_side_exit_x86_64
+#define tcg_gen_loop_head tcg_gen_loop_head_x86_64
+#define tcg_gen_loop_back tcg_gen_loop_back_x86_64
+#define tlb_page_alone tlb_page_alone_x86_64
+#define tlb_places_free tlb_places_free_x86_64
 #define tb_unlink_pages tb_unlink_pages_x86_64
 #define address_space_translate_store address_space_translate_store_x86_64
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_x86_64
@@ -1308,8 +1317,10 @@
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_x86_64
 #define tb_invalidate_phys_range tb_invalidate_phys_range_x86_64
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_x86_64
+#define tb_page_has_code tb_page_has_code_x86_64
 #define tb_page_write_misses_code tb_page_write_misses_code_x86_64
 #define tb_check_code tb_check_code_x86_64
+#define tb_part_left tb_part_left_x86_64
 #define ram_page_or_null ram_page_or_null_x86_64
 #define tb_check_watchpoint tb_check_watchpoint_x86_64
 #define tb_flush_jmp_cache tb_flush_jmp_cache_x86_64
@@ -1349,6 +1360,7 @@
 #define helper_cc_compute_all helper_cc_compute_all_x86_64
 #define cpu_cc_compute_all cpu_cc_compute_all_x86_64
 #define helper_cc_compute_c helper_cc_compute_c_x86_64
+#define helper_cc_compute_z helper_cc_compute_z_x86_64
 #define helper_write_eflags helper_write_eflags_x86_64
 #define helper_read_eflags helper_read_eflags_x86_64
 #define helper_clts helper_clts_x86_64
@@ -1878,6 +1890,7 @@
 #define x86_api_msr_read x86_api_msr_read_x86_64
 #define x86_api_msr_write x86_api_msr_write_x86_64
 #define tb_page_code_free_range tb_page_code_free_range_x86_64
+#define tb_forget_dropped tb_forget_dropped_x86_64
 #define helper_hlt helper_hlt_x86_64
 #define helper_monitor helper_monitor_x86_64
 #define helper_mwait helper_mwait_x86_64

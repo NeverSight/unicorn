@@ -92,6 +92,8 @@ static uc_engine *open_target(const struct run_target *t)
     n.begin = Inner;
     n.length = 10;
     OK(uc_open(t->arch, t->mode, &uc));
+    /* A size that is set when there is a buffer comes too late. */
+    OK(uc_ctl_set_tcg_buffer_size(uc, 1024 * 1024));
     OK(uc_mem_map(uc, Outer, 2 * Region, UC_PROT_ALL));
     run_target_fill(t, uc, Outer, 32);
     run_target_fill(t, uc, Inner, 32);
@@ -322,7 +324,6 @@ static void test_nested_code_buffer(void)
             uint32_t value, again;
 
             uc = open_target(t);
-            OK(uc_ctl_set_tcg_buffer_size(uc, 1024 * 1024));
             run_target_fill(t, uc, Inner + 0x1000, 0x3000 / t->size);
             if (deeper) {
                 OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_deeper, &calls,
@@ -331,7 +332,9 @@ static void test_nested_code_buffer(void)
                 n.instead = many_runs_deeper;
             }
             OK(run_outer(uc, 20, 0, 0));
-            OK(n.err);
+            /* A run can give up what it has made itself. If the ones before it
+             * have filled the buffer, it ends with an error of its own. */
+            TEST_CHECK(n.err == UC_ERR_OK || n.err == UC_ERR_NOMEM);
             TEST_CHECK(n.told == 20);
             TEST_MSG("%s, %d: %u instructions told", t->name, deeper, n.told);
             /* The blocks that were there before still are right. */
@@ -343,6 +346,89 @@ static void test_nested_code_buffer(void)
             TEST_MSG("%s: %u instructions", t->name, again - value);
             OK(uc_close(uc));
         }
+    }
+}
+
+/* The first block of the outer code goes on to a second one, which the run of
+ * the callback has made. That run then drops the first block, and translates
+ * more than the buffer holds: the second one is given up, and others are where
+ * it was. */
+enum { Row = 1000, Passes = 16, Device = 0x20000 };
+
+static uint64_t second;
+static unsigned passes;
+
+static void on_second(uc_engine *uc, uint64_t address, uint32_t size,
+                      void *user_data)
+{
+    if (n.depth) {
+        OK(uc_ctl_remove_cache(uc, Outer, second));
+        run_target_write(uc, n.t->pc, Inner | (uint64_t)n.t->isa_bit);
+    }
+}
+
+/* At the last instruction of the nested run's own code. */
+static void on_last(uc_engine *uc, uint64_t address, uint32_t size,
+                    void *user_data)
+{
+    if (n.depth && ++passes < Passes) {
+        OK(uc_ctl_remove_cache(uc, Inner, Inner + Region));
+        run_target_write(uc, n.t->pc, Inner | (uint64_t)n.t->isa_bit);
+    } else {
+        OK(uc_emu_stop(uc));
+    }
+}
+
+static void run_and_drop(uc_engine *uc)
+{
+    const uint64_t value = run_target_read(uc, n.t->reg);
+
+    OK(uc_ctl_remove_cache(uc, second, second + 1));
+    n.err = run_outer(uc, Row, 0, 0);
+    run_target_write(uc, n.t->reg, value);
+}
+
+static void test_dropped_block_goes_on(void)
+{
+    FOREACH_RUN_TARGET(t)
+    {
+        const unsigned last = Region / t->size - 1;
+        uc_engine *uc = open_target(t);
+        uc_hook hook;
+        uc_tb block;
+        uint64_t pc;
+        uint32_t value;
+
+        /* With a device, x86 code is translated from the first run on. */
+        OK(uc_mmio_map(uc, Device, Region, NULL, NULL, NULL, NULL));
+        run_target_fill(t, uc, Outer, Row);
+        run_target_fill(t, uc, Inner, last + 1);
+        OK(uc_ctl_request_cache(uc, Outer | t->isa_bit, &block));
+        TEST_CHECK(block.size > At * t->size && block.size < Row * t->size);
+        second = Outer + block.size;
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_second, NULL, second,
+                       second));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, on_last, NULL, inner_pc(last),
+                       inner_pc(last)));
+        for (int run = 0; run < 4; run++) {
+            /* The first two only make the blocks. */
+            n.instead = run_and_drop;
+            n.told = run < 2 ? At + 1 : 0;
+            passes = 0;
+            run_target_write(uc, t->reg, 0);
+            OK(run_outer(uc, Row, 0, 0));
+            value = (uint32_t)run_target_read(uc, t->reg);
+            pc = run_target_read(uc, t->pc);
+            if (run < 2) {
+                continue;
+            }
+            OK(n.err);
+            TEST_CHECK(passes == Passes);
+            TEST_CHECK(n.told == Row && value == Row && pc == outer_pc(Row));
+            TEST_MSG("%s, run %d: %u instructions told, register %u, PC %llx",
+                     t->name, run, n.told, value, (unsigned long long)pc);
+        }
+        OK(uc_close(uc));
     }
 }
 
@@ -573,6 +659,7 @@ TEST_LIST = {
     {"test_nested_error", test_nested_error},
     {"test_nested_timeout", test_nested_timeout},
     {"test_nested_code_buffer", test_nested_code_buffer},
+    {"test_dropped_block_goes_on", test_dropped_block_goes_on},
     {"test_flush_in_callback", test_flush_in_callback},
     {"test_request_in_callback", test_request_in_callback},
     {"test_run_in_fetch_hook", test_run_in_fetch_hook},

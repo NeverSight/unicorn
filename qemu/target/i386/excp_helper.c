@@ -15,6 +15,7 @@
  *  page-table entries by the width of physical addresses, the accessed bit of
  *  a 1 GB page, and CR3 outside of long mode; a debug exception clears DR7.GD;
  *  INT n ends the instruction, RF with it.
+ *  Modified by NeverD contributors, 2026-12-29: a page fault flushes its page.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -873,6 +874,11 @@ bool x86_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
     if (handle_mmu_fault(cs, addr, size, access_type, mmu_idx)) {
         if (probe)
 	    return false;
+        /* The fault takes away what the CPU knew of the page. A handler may
+         * show another page there and go on without INVLPG, also behind the
+         * instruction (Intel SDM volume 3, "Operations that Invalidate TLBs
+         * and Paging-Structure Caches"). */
+        tlb_flush_page(cs, addr);
         /* FIXME: On error in get_hphys we have already jumped out.  */
         raise_exception_err_ra(env, cs->exception_index,
                                env->error_code, retaddr);

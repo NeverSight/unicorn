@@ -8,17 +8,21 @@
  * Modified by NeverD contributors, 2026-12-28: the checks of a branch against
  * the limit of CS; helper_umip; no helpers for CMPXCHG8B and CMPXCHG16B but
  * those of parallel contexts; PAUSE needs no helper; a check of the base that
- * LGDT and LIDT load; segments of masked operands; the store of VCVTPS2PH. */
+ * LGDT and LIDT load; segments of masked operands; the store of VCVTPS2PH.
+ * Modified by NeverD contributors, 2026-12-29: x86_lookup_or_link;
+ * cc_compute_all takes the result of INC and DEC. */
 DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
 DEF_HELPER_2(x86_count_block, void, env, ptr)
 DEF_HELPER_2(x86_count_block_icount, void, env, ptr)
 DEF_HELPER_2(x86_check_baked_exit, void, env, tl)
 DEF_HELPER_1(x86_leave_trace, i32, env)
+DEF_HELPER_FLAGS_2(x86_lookup_or_link, TCG_CALL_NO_WG_SE, ptr, env, ptr)
 DEF_HELPER_2(x86_check_insn, void, env, tl)
 DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
 
-DEF_HELPER_FLAGS_4(cc_compute_all, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, int)
+DEF_HELPER_FLAGS_5(cc_compute_all, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, tl, int)
 DEF_HELPER_FLAGS_4(cc_compute_c, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, int)
+DEF_HELPER_FLAGS_4(cc_compute_z, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, int)
 
 DEF_HELPER_3(write_eflags, void, env, tl, i32)
 DEF_HELPER_1(read_eflags, tl, env)

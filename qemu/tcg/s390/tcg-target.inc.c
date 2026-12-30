@@ -1,6 +1,8 @@
 /*
  * Tiny Code Generator for QEMU
+ * Modified by NeverD contributors, 2026-12-30: compare immediate extension.
  * Modified by NeverD contributors, 2026-12-19: per-page observer checks.
+ * Modified by NeverD contributors, 2026-12-28: operands of several parts.
  *
  * Copyright (c) 2009 Ulrich Hecht <uli@suse.de>
  * Copyright (c) 2009 Alexander Graf <agraf@suse.de>
@@ -1097,7 +1099,10 @@ static int tgen_cmp(TCGContext *s, TCGType type, TCGCond c, TCGReg r1,
                 op = (is_unsigned ? RIL_CLFI : RIL_CFI);
                 tcg_out_insn_RIL(s, op, r1, c2);
                 goto exit;
-            } else if (c2 == (is_unsigned ? (uint32_t)c2 : (int32_t)c2)) {
+            } else if (is_unsigned ? c2 == (uint32_t)c2
+                                   : c2 == (TCGArg)(int32_t)c2) {
+                /* CLGFI zero-extends its immediate and CGFI sign-extends it.
+                 * A common 32-bit type for the two casts would lose the sign. */
                 op = (is_unsigned ? RIL_CLGFI : RIL_CGFI);
                 tcg_out_insn_RIL(s, op, r1, c2);
                 goto exit;
@@ -1551,7 +1556,7 @@ static TCGReg tcg_out_tlb_read(TCGContext *s, TCGReg addr_reg, MemOp opc,
 #ifdef TARGET_ARM
     struct uc_struct *uc = s->uc;
 #endif
-    unsigned s_bits = opc & MO_SIZE;
+    unsigned s_bits = memop_span_bits(opc);
     unsigned a_bits = get_alignment_bits(opc);
     unsigned s_mask = (1 << s_bits) - 1;
     unsigned a_mask = (1 << a_bits) - 1;

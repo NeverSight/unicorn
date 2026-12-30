@@ -11,6 +11,10 @@
  * Modified by NeverD contributors, 2026-12-27: a device may be unmapped by its
  * own callback; no block stays linked to one of a page that has been copied; a
  * short way to the callbacks of a device.
+ * Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
+ * page; whether the memory map has changed.
+ * Modified by NeverD contributors, 2026-12-30: keep the age of a mapping
+ * across copies, retire the original block and copy empty maps.
  *
  * Authors:
  *  Avi Kivity <avi@redhat.com>
@@ -102,10 +106,14 @@ static void make_contained(struct uc_struct *uc, MemoryRegion *current)
     container->destructor = memory_region_destructor_container;
     memory_region_del_subregion(uc->system_memory, current);
     memory_region_add_subregion_overlap(container, 0, current, current->priority);
-    memory_region_add_subregion(uc->system_memory, addr, container);
+    /* Restoring a snapshot older than the original mapping removes the
+     * whole container, including the original block in mapped_blocks. */
+    memory_region_add_subregion_overlap(uc->system_memory, addr, container,
+                                        current->priority);
 }
 
-MemoryRegion *memory_cow(struct uc_struct *uc, MemoryRegion *current, hwaddr begin, size_t size)
+MemoryRegion *memory_cow(struct uc_struct *uc, MemoryRegion *current,
+                         hwaddr begin, size_t size, uintptr_t retaddr)
 {
     hwaddr addr;
     hwaddr offset;
@@ -133,7 +141,8 @@ MemoryRegion *memory_cow(struct uc_struct *uc, MemoryRegion *current, hwaddr beg
     /* Code is looked up by its address in RAM, and finds the copy from now
      * on. Blocks that have been linked to each other look nothing up. */
     current_offset += memory_region_get_ram_addr(current);
-    tb_unlink_pages(uc, current_offset, current_offset + size);
+    tb_unlink_pages(uc, current_offset, current_offset + size,
+                    memory_region_get_ram_addr(ram), retaddr);
 
     if (uc->cpu) {
         for (addr = ram->addr; (int64_t)(ram->end - addr) > 0; addr += uc->target_page_size) {
@@ -245,9 +254,14 @@ void memory_region_filter_subregions(MemoryRegion *mr, int32_t level)
     }
 }
 
-static void memory_region_remove_mapped_block(struct uc_struct *uc, MemoryRegion *mr, bool free)
+static void memory_region_remove_mapped_block(struct uc_struct *uc, MemoryRegion *mr)
 {
     size_t i;
+    /* Copies are ordered by decreasing priority. Only the original block
+     * at the end of the list has an entry in mapped_blocks. */
+    if (!QTAILQ_EMPTY(&mr->subregions)) {
+        mr = QTAILQ_LAST(&mr->subregions);
+    }
     for (i = 0; i < uc->mapped_block_count; i++) {
         if (uc->mapped_blocks[i] == mr) {
             uc->mapped_block_count--;
@@ -256,10 +270,6 @@ static void memory_region_remove_mapped_block(struct uc_struct *uc, MemoryRegion
             }
             //shift remainder of array down over deleted pointer
             memmove(&uc->mapped_blocks[i], &uc->mapped_blocks[i + 1], sizeof(MemoryRegion*) * (uc->mapped_block_count - i));
-            if (free) {
-                mr->destructor(mr);
-                g_free(mr);
-            }
             break;
         }
     }
@@ -291,23 +301,12 @@ static void invalidate_region_code(MemoryRegion *mr)
 
 void memory_moveout(struct uc_struct *uc, MemoryRegion *mr)
 {
-    /* A bit dirty, but it works.
-     * In case of CoW the region mapped first was moved into a container,
-     * which holds it and its copies. It is the one stored in mapped_blocks,
-     * and the one with the smallest priority: the last subregion, as they
-     * are sorted from the highest priority. The first is a copy.
-     */
     memory_region_transaction_begin();
-    MemoryRegion *mr_block = QTAILQ_LAST(&mr->subregions);
-
-    if (!mr_block) {
-        mr_block = mr;
-    }
 
     invalidate_region_code(mr);
     memory_region_del_subregion(uc->system_memory, mr);
     g_array_append_val(uc->unmapped_regions, mr);
-    memory_region_remove_mapped_block(uc, mr_block, false);
+    memory_region_remove_mapped_block(uc, mr);
     uc->memory_region_update_pending = true;
     memory_region_transaction_commit(uc->system_memory, NULL);
     /* dirty hack to save the snapshot level */
@@ -381,7 +380,9 @@ fail:
 void memory_unmap(struct uc_struct *uc, MemoryRegion *mr)
 {
     memory_region_del_subregion(uc->system_memory, mr);
-    memory_region_remove_mapped_block(uc, mr, true);
+    memory_region_remove_mapped_block(uc, mr);
+    mr->destructor(mr);
+    g_free(mr);
 }
 
 /* Only called at final release, after both address spaces have dropped
@@ -1021,17 +1022,19 @@ static void flatviews_init(struct uc_struct *uc)
 
 bool flatview_copy(struct uc_struct *uc, FlatView *dst, FlatView *src, bool update_dispatcher)
 {
-    if (!dst->ranges || !dst->nr_allocated || dst->nr_allocated < src->nr) {
-        if (dst->ranges && dst->nr_allocated) {
-            free(dst->ranges);
-        }
-        dst->ranges = calloc(src->nr_allocated, sizeof(*dst->ranges));
-        if (!dst->ranges) {
+    if (dst->nr_allocated < src->nr) {
+        FlatRange *ranges = calloc(src->nr_allocated, sizeof(*ranges));
+
+        if (!ranges) {
             return false;
         }
+        free(dst->ranges);
+        dst->ranges = ranges;
         dst->nr_allocated = src->nr_allocated;
     }
-    memcpy(dst->ranges, src->ranges, src->nr*sizeof(*dst->ranges));
+    if (src->nr) {
+        memcpy(dst->ranges, src->ranges, src->nr * sizeof(*dst->ranges));
+    }
     dst->nr = src->nr;
     if (!update_dispatcher) {
         return true;
@@ -1253,6 +1256,7 @@ static void memory_region_commit_replacement(MemoryRegion *mr,
         fv = address_space_to_flatview(as);
 
     if (mr->uc->memory_region_update_pending) {
+        mr->uc->memory_changed = true;
         MEMORY_LISTENER_CALL_GLOBAL(mr->uc, begin, Forward);
 
         bool updated = fv && flatview_update(fv, mr, removed);

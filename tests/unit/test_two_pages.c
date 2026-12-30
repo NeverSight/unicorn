@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * use the width of the incremented register. */
 /* Original tests of loads and stores that two pages share, NeverD
  * contributors, 2026-12-27. Licensed under the same terms as the Unicorn unit
  * tests. */
@@ -324,10 +326,9 @@ static void check_code(size_t program, const struct access *a, bool exits)
         memcpy(bytes + a->size - in_second, adds == 1 ? one : two, in_second);
         put_value(uc, a, bytes);
         OK(run(uc, a, true, Second + in_second - a->size));
-        value = 0;
-        OK(uc_reg_write(uc, programs[program].reg, &value));
+        write_word(uc, programs[program].reg, 0, wide_words(a->arch, a->mode));
         OK(uc_emu_start(uc, Second, Second + size, 0, 0));
-        OK(uc_reg_read(uc, programs[program].reg, &value));
+        value = read_word(uc, programs[program].reg);
         if (!TEST_CHECK(value == (uint64_t)adds)) {
             TEST_MSG("%s, %s, round %d: the code that it stored adds %llu, "
                      "not %d",

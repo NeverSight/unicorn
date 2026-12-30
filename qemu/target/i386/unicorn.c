@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-30: document vector lane order. */
 /* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
 /* Modified by NeverD contributors, 2026-12-23: the 16-bit PC from the CS base;
    MSR accesses that fault are an invalid argument; flag writes keep only the
@@ -19,7 +20,9 @@
  * Modified by NeverD contributors, 2026-12-28: the base and the limit of the
  * code segment: EIP of an address and the other way; reserved bits of debug
  * registers in a saved context; CR8 of the register API holds back virtual
- * interrupts, too. */
+ * interrupts, too.
+ * Modified by NeverD contributors, 2026-12-29: tiles that a context leaves
+ * out; initialize their bytes in a context only when needed. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -408,8 +411,8 @@ static inline unsigned vector_view(int mode, unsigned regid, unsigned *index)
     return 0;
 }
 
-/* The public buffer contains host-endian qwords in low-to-high order.
- * ZMM_Q also handles hosts with reversed internal lane numbering. */
+/* Both the register and the public buffer contain host-endian qwords
+ * in low-to-high order. The public buffer may be unaligned. */
 static inline void read_vector(const ZMMReg *reg, void *value, unsigned lanes)
 {
     for (unsigned i = 0; i < lanes; ++i) {
@@ -1105,6 +1108,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         if (x86_tilecfg_is_init_state(env->xtilecfg)) {
             env->xstate_bv &= ~XSTATE_XTILE_CFG_MASK;
         } else {
+            x86_clear_unused_tiles(env);
             env->xstate_bv |= XSTATE_XTILE_CFG_MASK;
         }
         return ret;
@@ -1117,11 +1121,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
     case UC_X86_REG_TMM6:
     case UC_X86_REG_TMM7:
         CHECK_REG_TYPE(uint8_t[1024]);
-        if (!(env->xstate_bv & XSTATE_XTILE_DATA_MASK)) {
-            /* the first tile written: in a context the others may hold
-             * what an earlier save left there */
-            memset(env->xtiledata, 0, sizeof(env->xtiledata));
-        }
+        x86_clear_unused_tiles(env); /* the others are empty */
         memcpy(env->xtiledata[regid - UC_X86_REG_TMM0], value, 1024);
         env->xstate_bv |= XSTATE_XTILE_DATA_MASK;
         return ret;
@@ -1866,17 +1866,10 @@ static int x86_cpus_init(struct uc_struct *uc, const char *cpu_model)
     return 0;
 }
 
-/* A raw register restore bypasses the CR setters. A stale code or data
- * translation is observable even when the next PC is unchanged. Keep
- * cached entries for restores within the same address space. */
-/*
- * The eight AMX tiles are 8 KiB of a state of 14, and almost no guest
- * touches them. While XINUSE says the tile data is in its initial state it
- * is all zeroes, and a context leaves it out: a save does not copy it, and
- * a restore clears the engine's tiles only when they were in use.
- */
+/* Inactive AMX tiles occupy eight KiB. Skip that range unless a saved
+ * context still needs its initial zeroes. */
 static inline void x86_context_copy(CPUX86State *to, const CPUX86State *from,
-                                    size_t size)
+                                    size_t size, bool clear_tiles)
 {
     const size_t tiles = offsetof(CPUX86State, xtiledata);
     const size_t after = tiles + sizeof(from->xtiledata);
@@ -1885,17 +1878,33 @@ static inline void x86_context_copy(CPUX86State *to, const CPUX86State *from,
         memcpy(to, from, size);
         return;
     }
-    memcpy(to, from, tiles);
+    /* For the fixed-size prefix, let libc choose the copy routine.
+     * GCC inlines a slower rep movsq for memcpy on some x86 hosts. */
+    memmove(to, from, tiles);
+    if (clear_tiles) {
+        memset(to->xtiledata, 0, sizeof(to->xtiledata));
+    }
     memcpy((char *)to + after, (const char *)from + after, size - after);
 }
 
 static uc_err x86_context_save(struct uc_struct *uc, uc_context *context)
 {
-    x86_context_copy((CPUX86State *)context->data, uc->cpu->env_ptr,
-                     context->context_size);
+    CPUX86State *saved = (CPUX86State *)context->data;
+
+    /* A serialized image must not carry stale data from the allocator
+     * or a previous save. A live tile image overwrites the full area. */
+    bool clear_tiles = !context->cleared ||
+                       (saved->xstate_bv & XSTATE_XTILE_DATA_MASK);
+
+    x86_context_copy(saved, uc->cpu->env_ptr, context->context_size,
+                     clear_tiles);
+    context->cleared = true;
     return UC_ERR_OK;
 }
 
+/* A raw register restore bypasses the CR setters. A stale code or data
+ * translation is observable even when the next PC is unchanged. Keep
+ * cached entries for restores within the same address space. */
 static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
 {
     CPUX86State *env = uc->cpu->env_ptr;
@@ -1925,12 +1934,10 @@ static uc_err x86_context_restore(struct uc_struct *uc, uc_context *context)
     if (unlikely(was_armed)) {
         cpu_x86_drop_breakpoints(env);
     }
-    if (unlikely(env->xstate_bv & XSTATE_XTILE_DATA_MASK) &&
-        !(saved->xstate_bv & XSTATE_XTILE_DATA_MASK)) {
-        /* tiles in use here, and none in the state that goes in */
-        memset(env->xtiledata, 0, sizeof(env->xtiledata));
+    x86_context_copy(env, saved, context->context_size, false);
+    if (unlikely(env->xstate_bv & XSTATE_XTILE_CFG_MASK)) {
+        x86_clear_unused_tiles(env);
     }
-    x86_context_copy(env, saved, context->context_size);
     env->dr[7] = x86_dr_value(env, 7, env->dr[7]);
     if (unlikely(carries || (env->dr[7] & 0xff))) {
         cpu_x86_arm_breakpoints(env);

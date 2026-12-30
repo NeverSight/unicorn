@@ -2,6 +2,8 @@
  * Generic intermediate code generation.
  * Modified by NeverD contributors, 2026-12-27: how far the code is read;
  * instructions that a block leaves to the next one.
+ * Modified by NeverD contributors, 2026-12-29: code is read from the host's
+ * memory.
  *
  * Copyright (C) 2016-2017 Lluís Vilanova <vilanova@ac.upc.edu>
  *
@@ -178,11 +180,34 @@ static inline void translator_leave_insn(TCGContext *tcg_ctx,
  * the relevant information at translation time.
  */
 
-#define GEN_TRANSLATOR_LD(fullname, type, load_fn, swap_fn)             \
+/**
+ * translator_open_page
+ * @env: CPU state
+ * @pc: Address that code has just been loaded from
+ *
+ * Further loads of the block from this page take the bytes as they are in
+ * host memory, if a load would do no more than that: the TLB has the page
+ * without a mark, as devices and memory that must not be executed have one. A
+ * load from another page can call back, and a callback can change all that, so
+ * the page is closed in front of it.
+ */
+void translator_open_page(CPUArchState *env, target_ulong pc);
+
+#define GEN_TRANSLATOR_LD(fullname, type, load_fn, swap_fn, host_fn)    \
     static inline type                                                  \
     fullname ## _swap(TCGContext *tcg_ctx, CPUArchState *env, abi_ptr pc, bool do_swap)      \
     {                                                                   \
-        type ret = load_fn(env, pc);                                    \
+        const uint64_t at = (uint64_t)pc - tcg_ctx->code_page.addr;     \
+        type ret;                                                       \
+                                                                        \
+        if (likely(at < tcg_ctx->code_page.size &&                      \
+                   at + sizeof(type) <= tcg_ctx->code_page.size)) {     \
+            ret = host_fn(tcg_ctx->code_page.host + at);                \
+        } else {                                                        \
+            tcg_ctx->code_page.size = 0;                                \
+            ret = load_fn(env, pc);                                     \
+            translator_open_page(env, pc);                              \
+        }                                                               \
         tcg_ctx->code_read = MAX(tcg_ctx->code_read,                    \
                                  (uint64_t)pc + sizeof(type));          \
         if (do_swap) {                                                  \
@@ -196,11 +221,12 @@ static inline void translator_leave_insn(TCGContext *tcg_ctx,
         return fullname ## _swap(tcg_ctx, env, pc, false);                       \
     }
 
-GEN_TRANSLATOR_LD(translator_ldub, uint8_t, cpu_ldub_code, /* no swap */)
-GEN_TRANSLATOR_LD(translator_ldsw, int16_t, cpu_ldsw_code, bswap16)
-GEN_TRANSLATOR_LD(translator_lduw, uint16_t, cpu_lduw_code, bswap16)
-GEN_TRANSLATOR_LD(translator_ldl, uint32_t, cpu_ldl_code, bswap32)
-GEN_TRANSLATOR_LD(translator_ldq, uint64_t, cpu_ldq_code, bswap64)
+GEN_TRANSLATOR_LD(translator_ldub, uint8_t, cpu_ldub_code, /* no swap */,
+                  ldub_p)
+GEN_TRANSLATOR_LD(translator_ldsw, int16_t, cpu_ldsw_code, bswap16, ldsw_p)
+GEN_TRANSLATOR_LD(translator_lduw, uint16_t, cpu_lduw_code, bswap16, lduw_p)
+GEN_TRANSLATOR_LD(translator_ldl, uint32_t, cpu_ldl_code, bswap32, ldl_p)
+GEN_TRANSLATOR_LD(translator_ldq, uint64_t, cpu_ldq_code, bswap64, ldq_p)
 #undef GEN_TRANSLATOR_LD
 
 #endif  /* EXEC__TRANSLATOR_H */

@@ -95,16 +95,28 @@ This is intended as python [signal module](https://docs.python.org/3.10/library/
 
 A workaround is to start emulation in another thread.
 
-## Editing an instruction doesn't take effect/Hooks added during emulation are not called.
+## When does a change to translated code take effect?
 
-Unicorn is a fork of QEMU and inherits most QEMU internal mechanisms, one of which is called TB chaining. In short, every block (in most cases, a `basic block`) is translated, executed and __cached__. Therefore, any operation on cached addresses won't immediately take effect without a call to `uc_ctl_remove_cache`. Check a more detailed discussion here: [#1561](https://github.com/unicorn-engine/unicorn/issues/1561)
+Unicorn caches translated blocks. A write through `uc_mem_write`
+invalidates cached translations of the affected RAM, including writes
+through another mapping of the same host storage.
 
-Note, this doesn't mean you have to care about Self Modifying Code because the read/write happens within emulation (TB execution) and QEMU would handle such special cases. For technical details, refer to the [QEMU paper](https://www.usenix.org/legacy/event/usenix05/tech/freenix/full_papers/bellard/bellard.pdf).
+On x86, a callback can replace a later instruction in the block that
+is running. For example, a memory read hook on a load can change the
+immediate of the following ADD. The load finishes once and the ADD
+uses the new immediate. A stop or an explicit change of the program
+counter still takes effect at its usual point.
 
-TLDR: To ensure any modification to an address will take effect:
+To replace the instruction at the current PC in a code hook, write the
+new bytes and set the PC back to that address with `uc_reg_write`.
+Execution restarts there within `uc_emu_start`, so the hook can run
+again. Guard the edit so it only happens once.
 
-1. Call `uc_ctl_remove_cache` on the target address.
-2. Call `uc_reg_write` to write current PC to the PC register, if the modification happens during emulation. It restarts emulation (but doesn't quit `uc_emu_start`) on current address to re-translate the block.
+When changing a host buffer directly, use `uc_ctl_remove_cache` for
+the affected range. If the running block must see the edit immediately,
+set the PC to the instruction where execution should resume. See the
+[discussion of cached blocks and hooks](https://github.com/unicorn-engine/unicorn/issues/1561)
+and the [QEMU paper](https://www.usenix.org/legacy/event/usenix05/tech/freenix/full_papers/bellard/bellard.pdf).
 
 ## How to emulate interrupts (or ticks) with Unicorn?
 

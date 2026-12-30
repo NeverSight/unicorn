@@ -13,6 +13,7 @@
  *  an invalid opcode at every level; segments of masked, gathered and
  *  state-image operands; MXCSR behind a VCVTPS2PH whose store faults; the
  *  intercept of XSETBV.
+ *  Modified by NeverD contributors, 2026-12-29: tiles that are not in use.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3009,6 +3010,7 @@ static void do_xsave_xtilecfg(CPUX86State *env, const X86Operand *area,
 static void do_xsave_xtiledata(CPUX86State *env, const X86Operand *area,
                                unsigned offset, uintptr_t ra)
 {
+    x86_clear_unused_tiles(env);
     do_xsave_bytes(env, area, offset, &env->xtiledata[0][0],
                    sizeof(env->xtiledata), ra);
 }
@@ -3547,6 +3549,7 @@ static void do_xrstor_xtilecfg(CPUX86State *env, const X86Operand *area,
 
     do_xrstor_bytes(env, area, offset, config, sizeof(config), ra);
     if (xrstor_xtilecfg_palette1_valid(config)) {
+        x86_clear_unused_tiles(env);
         memcpy(env->xtilecfg, config, sizeof(env->xtilecfg));
     } else {
         /* Palette zero and unsupported/invalid palettes restore init state. */

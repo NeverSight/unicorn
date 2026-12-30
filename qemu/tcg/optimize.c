@@ -6,6 +6,12 @@
  *
  * Modified by NeverD contributors, 2026-12-25: what a callback of a memory
  * access may have written to a global is not assumed to be known.
+ * Modified by NeverD contributors, 2026-12-29: a list of the globals about
+ * which something is known; what is known of registers of the guest ends at an
+ * access; a branch out of a block forgets nothing; whether a block has
+ * operations that nothing reaches.
+ * Modified by NeverD contributors, 2026-12-30: copy the low field of a
+ * deposit when both inputs fit.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -91,27 +97,50 @@ static void reset_temp(TCGArg arg)
     reset_ts(arg_temp(arg));
 }
 
-/* Initialize and activate a temporary.  */
-static void init_ts_info(TCGContext *tcg_ctx, struct tcg_temp_info *infos,
-                         TCGTempSet *temps_used, TCGTemp *ts)
-{
-    size_t idx = temp_idx(tcg_ctx, ts);
-    if (!test_bit(idx, temps_used->l)) {
-        struct tcg_temp_info *ti = &infos[idx];
+/* The temporaries of which something can be known. */
+typedef struct OptKnown {
+    TCGContext *s;
+    struct tcg_temp_info *infos;
+    /* TCGTemp.state of each of them: the number of the basic block, counted
+     * from OPT_FIRST_BLOCK. The passes behind this one leave smaller numbers
+     * there, and a new temporary has 0. */
+    uintptr_t block;
+    /* The globals among them. */
+    unsigned nb_globals;
+    uint16_t globals[TCG_MAX_TEMPS];
+} OptKnown;
 
+#define OPT_FIRST_BLOCK (1u << 16)
+
+/* A basic block begins: nothing is known of any temporary. */
+static inline void forget_temps(OptKnown *known)
+{
+    known->block++;
+    known->nb_globals = 0;
+}
+
+/* Initialize and activate a temporary.  */
+static inline void init_ts_info(OptKnown *known, TCGTemp *ts)
+{
+    if (ts->state != known->block) {
+        const size_t idx = temp_idx(known->s, ts);
+        struct tcg_temp_info *ti = &known->infos[idx];
+
+        ts->state = known->block;
         ts->state_ptr = ti;
         ti->next_copy = ts;
         ti->prev_copy = ts;
         ti->is_const = false;
         ti->mask = -1;
-        set_bit(idx, temps_used->l);
+        if (ts->temp_global) {
+            known->globals[known->nb_globals++] = idx;
+        }
     }
 }
 
-static void init_arg_info(TCGContext *tcg_ctx, struct tcg_temp_info *infos,
-                          TCGTempSet *temps_used, TCGArg arg)
+static inline void init_arg_info(OptKnown *known, TCGArg arg)
 {
-    init_ts_info(tcg_ctx, infos, temps_used, arg_temp(arg));
+    init_ts_info(known, arg_temp(arg));
 }
 
 static TCGTemp *find_better_copy(TCGContext *s, TCGTemp *ts)
@@ -602,33 +631,36 @@ static bool swap_commutative2(TCGArg *p1, TCGArg *p2)
 }
 
 /* Forget what is known of the globals. */
-static void reset_globals(TCGContext *s, const TCGTempSet *temps_used,
-                          int nb_globals)
+static void reset_globals(OptKnown *known)
 {
-    for (int i = 0; i < nb_globals; i++) {
-        if (test_bit(i, temps_used->l)) {
-            reset_ts(&s->temps[i]);
-        }
+    while (known->nb_globals) {
+        TCGTemp *ts = &known->s->temps[known->globals[--known->nb_globals]];
+
+        reset_ts(ts);
+        ts->state = 0;
     }
 }
 
 /* Propagate constants and copies, fold constant expressions. */
 void tcg_optimize(TCGContext *s)
 {
-    int nb_temps, nb_globals;
     TCGOp *op, *op_next, *prev_mb = NULL;
-    struct tcg_temp_info *infos;
-    TCGTempSet temps_used;
+    OptKnown known;
+    /* No way leads from the last operation to this one, but perhaps one to
+     * this label. */
+    bool ended = false;
+    const TCGLabel *branch = NULL;
 
     /* Array VALS has an element for each temp.
        If this temp holds a constant then its value is kept in VALS' element.
        If this temp is a copy of other ones then the other copies are
        available through the doubly linked circular list. */
 
-    nb_temps = s->nb_temps;
-    nb_globals = s->nb_globals;
-    bitmap_zero(temps_used.l, nb_temps);
-    infos = tcg_malloc(s, sizeof(struct tcg_temp_info) * nb_temps);
+    known.s = s;
+    known.infos = tcg_malloc(s, sizeof(struct tcg_temp_info) * s->nb_temps);
+    known.block = OPT_FIRST_BLOCK;
+    known.nb_globals = 0;
+    s->has_unreachable = false;
 
     QTAILQ_FOREACH_SAFE(op, &s->ops, link, op_next) {
         tcg_target_ulong mask, partmask, affected;
@@ -636,6 +668,43 @@ void tcg_optimize(TCGContext *s)
         TCGArg tmp;
         TCGOpcode opc = op->opc;
         const TCGOpDef *def = &s->tcg_op_defs[opc];
+
+        /* Most operations are these, and all that follows has nothing else
+         * to say about them. */
+        if (opc == INDEX_op_insn_start) {
+            continue;
+        }
+        if (unlikely(ended)) {
+            ended = false;
+            /* It may be all that branches to the label behind it. */
+            if (opc != INDEX_op_set_label ||
+                arg_label(op->args[0]) == branch) {
+                s->has_unreachable = true;
+            }
+            branch = NULL;
+        }
+        switch (opc) {
+        case INDEX_op_discard:
+            init_arg_info(&known, op->args[0]);
+            reset_temp(op->args[0]);
+            continue;
+        CASE_OP_32_64_VEC(mov):
+            init_arg_info(&known, op->args[0]);
+            init_arg_info(&known, op->args[1]);
+            if (ts_is_copy(arg_temp(op->args[1]))) {
+                op->args[1] =
+                    temp_arg(find_better_copy(s, arg_temp(op->args[1])));
+            }
+            tcg_opt_gen_mov(s, op, op->args[0], op->args[1]);
+            continue;
+        CASE_OP_32_64(movi):
+        case INDEX_op_dupi_vec:
+            init_arg_info(&known, op->args[0]);
+            tcg_opt_gen_movi(s, op, op->args[0], op->args[1]);
+            continue;
+        default:
+            break;
+        }
 
         /* Count the arguments, and initialize the temps that are
            going to be used */
@@ -645,14 +714,14 @@ void tcg_optimize(TCGContext *s)
             for (i = 0; i < nb_oargs + nb_iargs; i++) {
                 TCGTemp *ts = arg_temp(op->args[i]);
                 if (ts) {
-                    init_ts_info(s, infos, &temps_used, ts);
+                    init_ts_info(&known, ts);
                 }
             }
         } else {
             nb_oargs = def->nb_oargs;
             nb_iargs = def->nb_iargs;
             for (i = 0; i < nb_oargs + nb_iargs; i++) {
-                init_arg_info(s, infos, &temps_used, op->args[i]);
+                init_arg_info(&known, op->args[i]);
             }
         }
 
@@ -662,6 +731,33 @@ void tcg_optimize(TCGContext *s)
             if (ts && ts_is_copy(ts)) {
                 op->args[i] = temp_arg(find_better_copy(s, ts));
             }
+        }
+
+        mask = -1;
+        switch (opc) {
+        case INDEX_op_set_label:
+            if (arg_label(op->args[0])->refs == 0) {
+                s->has_unreachable = true;
+            }
+            goto known_operands;
+        case INDEX_op_br:
+            branch = arg_label(op->args[0]);
+            /* fall through */
+        case INDEX_op_exit_tb:
+        case INDEX_op_goto_ptr:
+            ended = true;
+            goto known_operands;
+        case INDEX_op_call:
+            ended = op->args[nb_oargs + nb_iargs + 1] & TCG_CALL_NO_RETURN;
+            goto known_operands;
+        case INDEX_op_reload_globals:
+        case INDEX_op_goto_tb:
+        CASE_OP_32_64(ld):
+        CASE_OP_32_64(st):
+        CASE_OP_32_64(qemu_st):
+            goto known_operands;
+        default:
+            break;
         }
 
         /* For commutative operations make constant second argument */
@@ -681,6 +777,13 @@ void tcg_optimize(TCGContext *s)
         CASE_OP_32_64(brcond):
             if (swap_commutative(-1, &op->args[0], &op->args[1])) {
                 op->args[2] = tcg_swap_cond(op->args[2]);
+            }
+            break;
+        case INDEX_op_side_exit:
+            if (swap_commutative(-1, &op->args[0], &op->args[1])) {
+                op->args[2] =
+                    SIDE_EXIT(tcg_swap_cond(SIDE_EXIT_COND(op->args[2])),
+                              SIDE_EXIT_SIZE(op->args[2]));
             }
             break;
         CASE_OP_32_64(setcond):
@@ -866,7 +969,6 @@ void tcg_optimize(TCGContext *s)
 
         /* Simplify using known-zero bits. Currently only ops with a single
            output argument is supported. */
-        mask = -1;
         affected = -1;
         switch (opc) {
         CASE_OP_32_64(ext8s):
@@ -972,6 +1074,21 @@ void tcg_optimize(TCGContext *s)
             break;
 
         CASE_OP_32_64(deposit):
+            /* The low field replaces the entire value if the base has
+             * nothing to preserve above it and the source fits. Ignore
+             * the unspecified upper half of an i32 input. */
+            if (op->args[3] == 0) {
+                uint64_t high = ~MAKE_64BIT_MASK(0, op->args[4]);
+
+                if (opc == INDEX_op_deposit_i32) {
+                    high &= UINT32_MAX;
+                }
+                if (!((arg_info(op->args[1])->mask |
+                       arg_info(op->args[2])->mask) & high)) {
+                    tcg_opt_gen_mov(s, op, op->args[0], op->args[2]);
+                    continue;
+                }
+            }
             mask = deposit64(arg_info(op->args[1])->mask,
                              op->args[3], op->args[4],
                              arg_info(op->args[2])->mask);
@@ -1111,18 +1228,11 @@ void tcg_optimize(TCGContext *s)
             break;
         }
 
+    known_operands:
         /* Propagate constants through copy operations and do constant
            folding.  Constants will be substituted to arguments by register
            allocator where needed and possible.  Also detect copies. */
         switch (opc) {
-        CASE_OP_32_64_VEC(mov):
-            tcg_opt_gen_mov(s, op, op->args[0], op->args[1]);
-            break;
-        CASE_OP_32_64(movi):
-        case INDEX_op_dupi_vec:
-            tcg_opt_gen_movi(s, op, op->args[0], op->args[1]);
-            break;
-
         case INDEX_op_dup_vec:
             if (arg_is_const(op->args[1])) {
                 tmp = arg_info(op->args[1])->val;
@@ -1257,7 +1367,8 @@ void tcg_optimize(TCGContext *s)
                                            op->args[1], op->args[2]);
             if (tmp != 2) {
                 if (tmp) {
-                    bitmap_zero(temps_used.l, nb_temps);
+                    forget_temps(&known);
+                    s->has_unreachable = true;
                     op->opc = INDEX_op_br;
                     op->args[0] = op->args[3];
                 } else {
@@ -1340,7 +1451,8 @@ void tcg_optimize(TCGContext *s)
             if (tmp != 2) {
                 if (tmp) {
             do_brcond_true:
-                    bitmap_zero(temps_used.l, nb_temps);
+                    forget_temps(&known);
+                    s->has_unreachable = true;
                     op->opc = INDEX_op_br;
                     op->args[0] = op->args[5];
                 } else {
@@ -1356,7 +1468,7 @@ void tcg_optimize(TCGContext *s)
                 /* Simplify LT/GE comparisons vs zero to a single compare
                    vs the high word of the input.  */
             do_brcond_high:
-                bitmap_zero(temps_used.l, nb_temps);
+                forget_temps(&known);
                 op->opc = INDEX_op_brcond_i32;
                 op->args[0] = op->args[1];
                 op->args[1] = op->args[3];
@@ -1382,7 +1494,7 @@ void tcg_optimize(TCGContext *s)
                     goto do_default;
                 }
             do_brcond_low:
-                bitmap_zero(temps_used.l, nb_temps);
+                forget_temps(&known);
                 op->opc = INDEX_op_brcond_i32;
                 op->args[1] = op->args[2];
                 op->args[2] = op->args[4];
@@ -1486,13 +1598,25 @@ void tcg_optimize(TCGContext *s)
         case INDEX_op_call:
             if (!(op->args[nb_oargs + nb_iargs + 1]
                   & (TCG_CALL_NO_READ_GLOBALS | TCG_CALL_NO_WRITE_GLOBALS))) {
-                reset_globals(s, &temps_used, nb_globals);
+                reset_globals(&known);
             }
             goto do_reset_output;
 
         case INDEX_op_reload_globals:
-            reset_globals(s, &temps_used, nb_globals);
+            reset_globals(&known);
             break;
+
+        case INDEX_op_qemu_ld_i32:
+        case INDEX_op_qemu_ld_i64:
+        case INDEX_op_qemu_st_i32:
+        case INDEX_op_qemu_st_i64:
+        case INDEX_op_x86_ld_vec:
+        case INDEX_op_x86_st_vec:
+            /* A callback of the access may write registers. */
+            if (tcg_keeps_registers(s)) {
+                reset_globals(&known);
+            }
+            goto do_default;
 
         default:
         do_default:
@@ -1502,7 +1626,7 @@ void tcg_optimize(TCGContext *s)
                block, otherwise we only trash the output args.  "mask" is
                the non-zero bits mask for the first output arg.  */
             if (def->flags & TCG_OPF_BB_END) {
-                bitmap_zero(temps_used.l, nb_temps);
+                forget_temps(&known);
             } else {
         do_reset_output:
                 for (i = 0; i < nb_oargs; i++) {

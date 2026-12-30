@@ -11,6 +11,8 @@
  * where the blocks of the runs around it end.
  * Modified by NeverD contributors, 2026-12-26: what a run that has ended
  * leaves for a stop from another thread.
+ * Modified by NeverD contributors, 2026-12-29: the blocks that wait while
+ * another run goes on.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -381,6 +383,7 @@ static QEMU_NOINLINE void vm_start_nested(struct uc_struct *uc)
     resume_all_vcpus(uc);
     uc->nested_code = outer;
     tcg_resume(uc->tcg_ctx, translation);
+    uc->tcg_ctx->dropped_go = uc->tcg_ctx->dropped != NULL;
     /* What ended this run, a halt or an exception, does not end the one
      * around it, whose own exception a callback may be called for. */
     uc->cpu->halted = 0;

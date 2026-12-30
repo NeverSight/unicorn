@@ -7,7 +7,9 @@
  * starts. */
 /* Modified by NeverD contributors, 2026-12-27: what the query of the mode
  * tells; contexts of other engines, and what needs a flush of the TLB; devices
- * that their callbacks unmap; the floating-point modes of a run. */
+ * that their callbacks unmap; the floating-point modes of a run.
+ * Modified by NeverD contributors, 2026-12-29: in what order snapshots can be
+ * restored; which block a new edge comes from. */
 /* This file is released under LGPL2.
    See COPYING.LGPL2 in root directory for more details
 */
@@ -312,8 +314,10 @@ typedef struct uc_tb {
 /*
   Callback function for new edges between translation blocks.
 
-  @cur_tb: Current TB which is to be generated.
-  @prev_tb: The previous TB.
+  @cur_tb: Newly generated translation block.
+  @prev_tb: Last translation block entered before @cur_tb was generated.
+            This can be a block from a previous call to uc_emu_start(),
+            even if the hook was installed between calls.
 */
 typedef void (*uc_hook_edge_gen_t)(uc_engine *uc, uc_tb *cur_tb, uc_tb *prev_tb,
                                    void *user_data);
@@ -1260,12 +1264,14 @@ uc_err uc_hook_set_user_data(uc_engine *uc, uc_hook hh, void *user_data);
 
 /*
  Variables to control which state should be stored in the context.
- Defaults to UC_CTL_CONTEXT_CPU. The options are used in a bitfield
- so to enable more then one content the binary or of the required
- contents can be use.
- The UC_CTL_CONTEXT_MEMORY stores some pointers to internal allocated
- memory. Therefor it's not possible to use this context with another
- unicorn object.
+ Defaults to UC_CTL_CONTEXT_CPU. Combine the options with bitwise OR
+ to save or restore both CPU state and memory.
+
+ A memory snapshot belongs to the engine that saved it. Restoring a
+ snapshot discards later versions of memory. Contexts that refer to a
+ discarded version must be saved again before their memory can be
+ restored. Contexts saved without an intervening memory change share one
+ snapshot and may be restored in any order.
 */
 
 typedef enum uc_context_content {
@@ -1594,9 +1600,10 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
  @context: handle returned by uc_context_alloc that has been used with
  uc_context_save
 
- @return UC_ERR_OK on success; UC_ERR_ARG if the context does not fit the CPU
-   of @uc, which keeps its state; or other value on failure (refer to uc_err
-   enum for detailed error).
+ @return UC_ERR_OK on success. UC_ERR_ARG leaves @uc unchanged if the
+   context is incompatible with the CPU or the requested memory snapshot
+   belongs to another engine or has been discarded (see UC_CTL_CONTEXT_MEMORY).
+   For other errors, see uc_err.
 */
 UNICORN_EXPORT
 uc_err uc_context_restore(uc_engine *uc, uc_context *context);

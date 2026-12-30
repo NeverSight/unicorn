@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * results and page table byte order. */
 /* Original tests of the block that a cache request gives, NeverD contributors,
  * 2026-12-25. Licensed under the same terms as the Unicorn unit tests. */
 #include "run_targets.h"
@@ -207,7 +209,7 @@ static void test_cache_request_at_pending_state(void)
         FOREACH_RUN_TARGET(t)
         {
             const uint64_t data = Data;
-            uint64_t size, result = 0;
+            uint64_t size, result;
             uc_engine *uc;
             uc_hook hook;
 
@@ -236,7 +238,7 @@ static void test_cache_request_at_pending_state(void)
             }
             OK(uc_emu_start(uc, Code | t->isa_bit, Code + p->size, 0, 0));
             check(t->name, p->name, &c.tb, size);
-            OK(uc_reg_read(uc, p->result, &result));
+            result = run_target_read(uc, p->result);
             TEST_CHECK(result == p->expected);
             TEST_MSG("%s, %s: the run goes on to %u, not %u", t->name, p->name,
                      (unsigned)result, (unsigned)p->expected);
@@ -471,7 +473,8 @@ static void test_cache_request_keeps_what_hooks_did(void)
         return;
     }
     for (int way = 0; way < 4; way++) {
-        const uint32_t directory = Table | 3, cr0 = 0x80000011, cr3 = Directory;
+        const uint32_t directory = LEINT32(Table | 3);
+        const uint32_t cr0 = 0x80000011, cr3 = Directory;
         const uint32_t fault = 0x1234;
         uint32_t table[16], eax, cr2;
         uint8_t routine[8], byte;
@@ -482,7 +485,7 @@ static void test_cache_request_keeps_what_hooks_did(void)
         uc_tb tb;
 
         for (int i = 0; i < 16; i++) {
-            table[i] = i * 0x1000 == Second ? 0 : i * 0x1000 | 3;
+            table[i] = i * 0x1000 == Second ? 0 : LEINT32(i * 0x1000 | 3);
         }
         memset(routine, 0x40, sizeof(routine)); /* inc eax */
         OK(uc_open(UC_ARCH_X86, UC_MODE_32, &uc));

@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * use guest code order and register widths. */
 /* Original tests of loops that go through memory in steps, NeverD contributors,
  * 2026-12-27. Licensed under the same terms as the Unicorn unit tests.
  *
@@ -5,7 +7,7 @@
  * a window of pages, and by its translated block where that would not pay. Here
  * each loop is made by two engines: one of them has a hook for each instruction
  * and does neither. Whatever a run ends with has to be the same in both. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 #define LENGTH(array) (sizeof(array) / sizeof((array)[0]))
 
@@ -147,9 +149,8 @@ static void close_side(struct side *side)
 static void set(struct side *sides, bool code64, int which, uint64_t value)
 {
     for (int i = 0; i < 2; i++) {
-        OK(uc_reg_write(sides[i].uc,
-                        code64 ? registers[which] : registers32[which],
-                        &value));
+        write_word(sides[i].uc, code64 ? registers[which] : registers32[which],
+                   value, code64);
     }
 }
 
@@ -158,11 +159,10 @@ static bool agree(struct side *sides, bool code64, uint64_t values[7],
                   uint64_t first, uint64_t last)
 {
     for (int i = 0; i < 7; i++) {
-        uint64_t value = 0, single = 0;
         const int id = code64 ? registers[i] : registers32[i];
+        const uint64_t value = read_word(sides[0].uc, id);
+        const uint64_t single = read_word(sides[1].uc, id);
 
-        OK(uc_reg_read(sides[0].uc, id, &value));
-        OK(uc_reg_read(sides[1].uc, id, &single));
         values[i] = value;
         if (value != single) {
             return false;
@@ -349,7 +349,7 @@ static void test_rows(void)
         open_side(&sides[i], true, i == 1);
         OK(uc_mem_write(sides[i].uc, Code, code, sizeof(code) - 1));
         for (unsigned at = 0; at < 64 * 0x5000; at += 4) {
-            const uint32_t value = at * 0x9e3779b1u;
+            const uint32_t value = LEINT32(at * 0x9e3779b1u);
 
             OK(uc_mem_write(sides[i].uc, Data + at, &value, sizeof(value)));
         }
@@ -400,6 +400,7 @@ static void test_code_beside_the_window(void)
     uc_engine *uc;
 
     memcpy(&word, ones, sizeof(word));
+    word = LEINT64(word);
     OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
     OK(uc_mem_map(uc, Code, 0x4000, UC_PROT_ALL));
     OK(uc_mem_write(uc, Code, store, sizeof(store) - 1));
@@ -478,7 +479,98 @@ static void test_rings(void)
     check_rings(false);
 }
 
+/* The translation of a loop can go on with the code behind it. The loop runs by
+ * itself then, but the rest is not less a part of the block, which runs as it
+ * was written where there is a list of exits. */
+static void test_code_behind_a_loop(void)
+{
+    static const struct {
+        unsigned size, entry;
+        const char *bytes;
+    } loops[] = {
+        /* dec ecx; jnz */
+        {4, 0, "\xff\xc9\x75\xfc"},
+        /* add eax, ecx; dec ecx; jnz */
+        {6, 0, "\x01\xc8\xff\xc9\x75\xfa"},
+        /* add eax, [edi or rdi]; add edi, esi; dec ecx; jnz */
+        {8, 0, "\x03\x07\x01\xf7\xff\xc9\x75\xf8"},
+        /* mov [edi or rdi], ecx; add edi, esi; sub ecx, 1; jnz */
+        {9, 0, "\x89\x0f\x01\xf7\x83\xe9\x01\x75\xf7"},
+        /* 1: dec ecx; jnz 2f; jmp 4f; 2: dec ecx; jnz 3f; jz 4f;
+         * 3: dec ecx; jnz 1b; 4: and the turns begin at 2, whose block goes
+         * on to the end. */
+        {16, 6,
+         "\xff\xc9\x75\x02\xeb\x0a\xff\xc9\x75\x02\x74\x04\xff\xc9\x75\xf0"},
+    };
+    /* mov edx, number; jnz + 5, which is not taken; mov ebx, number */
+    static const uint8_t rest[] = {0xba, 0, 0, 0, 0, 0x75, 0x05,
+                                   0xbb, 0, 0, 0, 0};
+    /* What the library does by itself at the start of a run ends here:
+     * fnop; jmp to the loop. */
+    enum { First = 1, Second = 8, Start = 0x80, Jump = 7 };
+    unsigned wide, i, round, run;
+
+    for (wide = 0; wide < 2; wide++) {
+        const int *names = wide ? registers : registers32;
+        const int rbx = wide ? UC_X86_REG_RBX : UC_X86_REG_EBX;
+        struct side side;
+
+        open_side(&side, wide, false);
+        for (i = 0; i < LENGTH(loops); i++) {
+            const uint64_t begin = Code + i * Loop_space;
+            const uint64_t behind = begin + loops[i].size;
+            uint64_t end = behind + sizeof(rest);
+            const uint32_t back = LEINT32(loops[i].entry - (Start + Jump));
+            uint8_t start[Jump] = {0xd9, 0xd0, 0xe9};
+            uint32_t numbers[2] = {0, 0};
+
+            memcpy(start + 3, &back, 4);
+            OK(uc_mem_write(side.uc, begin + Start, start, sizeof(start)));
+            OK(uc_mem_write(side.uc, begin, loops[i].bytes, loops[i].size));
+            OK(uc_mem_write(side.uc, behind, rest, sizeof(rest)));
+            for (round = 0; round < 6; round++) {
+                const unsigned which = round % 2;
+
+                /* The block has been there for a while. */
+                const uint32_t imm = LEINT32(1 + round);
+                numbers[which] = 1 + round;
+                OK(uc_mem_write(side.uc, behind + (which ? Second : First),
+                                &imm, sizeof(imm)));
+                for (run = 0; run < 12; run++) {
+                    uint64_t count = 2 + run / 2 * 39;
+                    uint64_t rdx = 0, value = 0;
+
+                    write_word(side.uc, names[Rcx], count, wide);
+                    write_word(side.uc, names[Rdi], Data, wide);
+                    write_word(side.uc, names[Rsi], 4, wide);
+                    if (run % 2) {
+                        OK(uc_ctl_exits_enable(side.uc));
+                        OK(uc_ctl_set_exits(side.uc, &end, 1));
+                    }
+                    OK(uc_emu_start(side.uc, begin + Start, end, 0, 0));
+                    if (run % 2) {
+                        OK(uc_ctl_exits_disable(side.uc));
+                    }
+                    count = read_word(side.uc, names[Rcx]);
+                    rdx = read_word(side.uc, names[Rdx]);
+                    value = read_word(side.uc, rbx);
+                    if (!TEST_CHECK(count == 0 && rdx == numbers[0] &&
+                                    value == numbers[1])) {
+                        TEST_MSG("%u bits, loop %u, round %u: %u and %u, not "
+                                 "%u and %u",
+                                 wide ? 64 : 32, i, round, (unsigned)rdx,
+                                 (unsigned)value, numbers[0], numbers[1]);
+                        break;
+                    }
+                }
+            }
+        }
+        close_side(&side);
+    }
+}
+
 TEST_LIST = {{"test_whole_loops", test_whole_loops},
+             {"test_code_behind_a_loop", test_code_behind_a_loop},
              {"test_counted_loops", test_counted_loops},
              {"test_stopped_loops", test_stopped_loops},
              {"test_rows", test_rows},

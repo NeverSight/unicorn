@@ -1,6 +1,7 @@
 /*
  * Initial TCG Implementation for aarch64
  * Modified by NeverD contributors, 2026-12-19: per-page observer checks.
+ * Modified by NeverD contributors, 2026-12-28: operands of several parts.
  *
  * Copyright (c) 2013 Huawei Technologies Duesseldorf GmbH
  * Written by Claudio Fontana
@@ -1666,7 +1667,7 @@ static void tcg_out_tlb_read(TCGContext *s, TCGReg addr_reg, MemOp opc,
     struct uc_struct *uc = s->uc;
 #endif
     unsigned a_bits = get_alignment_bits(opc);
-    unsigned s_bits = opc & MO_SIZE;
+    unsigned s_bits = memop_span_bits(opc);
     unsigned a_mask = (1u << a_bits) - 1;
     unsigned s_mask = (1u << s_bits) - 1;
     TCGReg x3;

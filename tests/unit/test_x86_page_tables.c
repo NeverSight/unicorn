@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * x86 memory byte order and selector widths. */
 /* The page tables of x86: reserved bits, accessed bits, and instructions that
  * read an operand and write it back. NeverD contributors, 2026-12-28.
  * Licensed under the same terms as the Unicorn unit tests.
@@ -38,6 +40,7 @@ typedef struct {
 
 static void write32(uc_engine *uc, uint64_t address, uint32_t value)
 {
+    value = LEINT32(value);
     OK(uc_mem_write(uc, address, &value, sizeof(value)));
 }
 
@@ -46,7 +49,12 @@ static uint32_t read32(uc_engine *uc, uint64_t address)
     uint32_t value;
 
     OK(uc_mem_read(uc, address, &value, sizeof(value)));
-    return value;
+    return LEINT32(value);
+}
+
+static void write_selector(uc_engine *uc, int id, uint16_t value)
+{
+    OK(uc_reg_write(uc, id, &value));
 }
 
 static void write_register(uc_engine *uc, int id, uint32_t value)
@@ -91,9 +99,9 @@ static uc_engine *setup(uc_cpu_x86 model, bool pae)
     table.base = GDT;
     table.limit = 0x1f;
     OK(uc_reg_write(uc, UC_X86_REG_GDTR, &table));
-    write_register(uc, UC_X86_REG_CS, CODE0);
+    write_selector(uc, UC_X86_REG_CS, CODE0);
     for (i = 0; i < 3; i++) {
-        write_register(uc, data[i], DATA0);
+        write_selector(uc, data[i], DATA0);
     }
     write_register(uc, UC_X86_REG_ESP, STACK);
 
@@ -563,7 +571,7 @@ static void test_x86_read_modify_write_of_read_only_segment(void)
             uc_engine *uc = setup(UC_CPU_X86_QEMU64, false);
             Result r;
 
-            write_register(uc, UC_X86_REG_DS, READ_ONLY);
+            write_selector(uc, UC_X86_REG_DS, READ_ONLY);
             r = run_insn(uc, &insns[i], WINDOW, 0, 0, translated != 0, true);
             TEST_CHECK(r.number == 13 && r.address == 0 && r.cr2 == 0);
             TEST_MSG("%s (%s): exception %d, CR2 is %x", insns[i].name,
@@ -576,7 +584,7 @@ static void test_x86_read_modify_write_of_read_only_segment(void)
             uc_engine *uc = setup(UC_CPU_X86_QEMU64, false);
             Result r;
 
-            write_register(uc, UC_X86_REG_DS, READ_ONLY);
+            write_selector(uc, UC_X86_REG_DS, READ_ONLY);
             r = run_insn(uc, &reading[i], WINDOW, P, 0, translated != 0, true);
             TEST_CHECK(r.number == -1 && r.reads == 1);
             TEST_MSG("%s (%s): exception %d, %d reads", reading[i].name,
@@ -584,6 +592,81 @@ static void test_x86_read_modify_write_of_read_only_segment(void)
                      r.reads);
             OK(uc_close(uc));
         }
+    }
+}
+
+typedef struct {
+    int faults;
+    uint32_t number;
+} Handler;
+
+/* Shows the next page at WINDOW, writable, and goes on behind the store. */
+static void on_store_fault(uc_engine *uc, uint32_t number, void *data)
+{
+    Handler *h = data;
+
+    h->number = number;
+    if (h->faults++) {
+        OK(uc_emu_stop(uc));
+        return;
+    }
+    write32(uc, LAST, (DATA + 0x1000) | P | W | U);
+    write_register(uc, UC_X86_REG_EIP, read_register(uc, UC_X86_REG_EIP) + 2);
+}
+
+/* A page fault takes away what the processor knew of its page. So a handler
+ * that shows another page there needs no INVLPG, neither for loads nor for
+ * code, and whether the instruction is executed again or not. */
+static void test_x86_page_fault_forgets_the_page(void)
+{
+    /* what uses WINDOW; mov esi, eax; mov [ebx], ecx; the same again; hlt */
+    static const char *const code[] = {
+        "\x8b\x03\x89\xc6\x89\x0b\x8b\x03\xf4",  /* mov eax, [ebx] */
+        "\xff\xd3\x89\xc6\x89\x0b\xff\xd3\xf4"}; /* call ebx */
+    /* mov eax, VALUE; ret, or data */
+    static const uint8_t page[] = {0xb8, 0, 0x55, 0, 0, 0xc3};
+    unsigned kind, translated, pae, i;
+
+    for (i = 0; i < 8; i++) {
+        uint32_t first, second, expected[2];
+        uint64_t exit = SIZE - 1;
+        Handler h = {0, 0};
+        uc_engine *uc;
+        uc_hook hook;
+
+        kind = i & 1;
+        translated = i >> 1 & 1;
+        pae = i >> 2 & 1;
+        uc = setup(UC_CPU_X86_QEMU64, pae != 0);
+        for (first = 0; first < 2; first++) {
+            uint8_t bytes[sizeof(page)];
+
+            memcpy(bytes, page, sizeof(page));
+            bytes[1] = 0x11 * (first + 1);
+            OK(uc_mem_write(uc, DATA + first * 0x1000, bytes, sizeof(bytes)));
+            memcpy(&expected[first], bytes + kind, 4);
+            expected[first] = LEINT32(expected[first]);
+        }
+        write32(uc, LAST, DATA | P);
+        OK(uc_mem_write(uc, CODE, code[kind], 9));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, (void *)on_store_fault, &h, 1,
+                       0));
+        if (translated) {
+            OK(uc_ctl_exits_enable(uc));
+            OK(uc_ctl_set_exits(uc, &exit, 1));
+        }
+        write_register(uc, UC_X86_REG_EBX, WINDOW);
+        OK(uc_emu_start(uc, CODE, CODE + 8, 0, 0));
+        first = read_register(uc, UC_X86_REG_ESI);
+        second = read_register(uc, UC_X86_REG_EAX);
+        TEST_CHECK(h.faults == 1 && h.number == 14 && first == expected[0] &&
+                   second == expected[1]);
+        TEST_MSG("%s, %s, %s: %d faults, the last %u; %#x and %#x, expected "
+                 "%#x and %#x",
+                 kind ? "code" : "loads", translated ? "translated" : "first",
+                 pae ? "PAE" : "32-bit paging", h.faults, h.number, first,
+                 second, expected[0], expected[1]);
+        OK(uc_close(uc));
     }
 }
 
@@ -599,5 +682,7 @@ TEST_LIST = {
      test_x86_read_modify_write_of_read_only_page},
     {"test_x86_read_modify_write_of_read_only_segment",
      test_x86_read_modify_write_of_read_only_segment},
+    {"test_x86_page_fault_forgets_the_page",
+     test_x86_page_fault_forgets_the_page},
     {NULL, NULL},
 };

@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * use the target width for addresses. */
 /* Original tests of callbacks at the look-up of the next block, NeverD
  * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
  * tests. */
@@ -559,11 +561,11 @@ static void test_refused_access(void)
             run_target_fill(t, uc, Next, Before);
             OK(uc_mem_write(uc, access, accesses[row].insn, 4));
             run_target_fill(t, uc, access + 4, After);
-            OK(uc_reg_write(uc, accesses[row].address, &elsewhere));
+            run_target_write(uc, accesses[row].address, elsewhere);
             for (int k = 0; k < (warm ? 200 : 0); k++) {
                 OK(uc_emu_start(uc, Next, access + 4 + After * t->size, 0, 0));
             }
-            OK(uc_reg_write(uc, accesses[row].address, &data));
+            run_target_write(uc, accesses[row].address, data);
             run_target_write(uc, t->reg, 0);
             l.calls = 0;
             err = uc_emu_start(uc, Next, access + 4 + After * t->size, 0, 0);

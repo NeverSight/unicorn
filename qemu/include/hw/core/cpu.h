@@ -5,6 +5,8 @@
  * run first needs it.
  * Modified by NeverD contributors, 2026-12-25: whether the instruction that
  * runs can start over.
+ * Modified by NeverD contributors, 2026-12-29: record the previous block
+ * as a code buffer offset for new edge callbacks.
  *
  * Copyright (c) 2012 SUSE LINUX Products GmbH
  *
@@ -292,6 +294,9 @@ struct CPUState {
 
     CPUAddressSpace *cpu_ases;
     int num_ases;
+    /* Last TB entered, including its exit number if known. See
+     * tcg_tb_offset(). Cleared when the code buffer is recycled. */
+    uint32_t last_tb_offset;
     AddressSpace *as;
     MemoryRegion *memory;
 

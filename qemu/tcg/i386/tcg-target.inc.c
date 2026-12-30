@@ -10,7 +10,15 @@
  * kin.
  * Modified by NeverD contributors, 2026-12-28: an instruction in front of a
  * zero extension computes in 32 bits instead; SSE instructions whose
- * destination has the place of a source.
+ * destination has the place of a source; accesses ask for the page that they
+ * have found lately before they ask the table.
+ * Modified by NeverD contributors, 2026-12-29: slow paths store and load the
+ * registers of the guest; a branch that compares its target with a word of the
+ * block, and is linked itself; exits from the middle of a block; the ends of a
+ * loop; no zero extension follows a MOVZX; loads and stores of the CPU state
+ * are written at once.
+ * Modified by NeverD contributors, 2026-12-30: emit a single LEA for an
+ * indexed address.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -143,6 +151,9 @@ static const int tcg_target_call_oarg_regs[] = {
 #if TCG_TARGET_REG_BITS == 64
 # define TCG_REG_L0 tcg_target_call_iarg_regs[0]
 # define TCG_REG_L1 tcg_target_call_iarg_regs[1]
+/* Where a slow path keeps registers over its call: in the area for arguments
+ * on the stack, behind what the callee may use and a fifth argument. */
+# define TCG_SLOW_PATH_SAVE (TCG_TARGET_CALL_STACK_OFFSET + 8)
 #else
 # define TCG_REG_L0 TCG_REG_EAX
 # define TCG_REG_L1 TCG_REG_EDX
@@ -490,6 +501,7 @@ static inline int tcg_target_const_match(tcg_target_long val, TCGType type,
 #define OPC_SHLX        (0xf7 | P_EXT38 | P_DATA16)
 #define OPC_SHRX        (0xf7 | P_EXT38 | P_SIMDF2)
 #define OPC_SHRD_Ib     (0xac | P_EXT)
+#define OPC_TESTB	(0x84)
 #define OPC_TESTL	(0x85)
 #define OPC_TZCNT       (0xbc | P_EXT | P_SIMDF3)
 #define OPC_UD2         (0x0b | P_EXT)
@@ -590,6 +602,16 @@ static const uint8_t tcg_cond_to_jcc[] = {
 static void tcg_out_opc(TCGContext *s, int opc, int r, int rm, int x)
 {
     int rex;
+
+    if (likely((opc & ~(P_REXW | 0xff)) == 0)) {
+        rex = (opc & P_REXW ? 8 : 0) | (r & 8) >> 1 | (x & 8) >> 2 |
+              (rm & 8) >> 3;
+        if (rex) {
+            tcg_out8(s, (uint8_t)(rex | 0x40));
+        }
+        tcg_out8(s, opc);
+        return;
+    }
 
     if (opc & P_GS) {
         tcg_out8(s, 0x65);
@@ -819,11 +841,40 @@ static void tcg_out_vex_modrm_sib_offset(TCGContext *s, int opc, int r, int v,
     tcg_out_sib_offset(s, r, rm, index, shift, offset);
 }
 
+/* Loads and stores of the CPU state have nearly all this form: a one-byte
+ * opcode, perhaps with REX, and a base that needs no SIB byte. They are
+ * written in one piece, which can reach behind the instruction. */
+static void tcg_out_plain_offset(TCGContext *s, int opc, int r, int rm,
+                                 intptr_t offset)
+{
+    const unsigned rex = 0x40 | (opc & P_REXW ? 8 : 0) | (r & 8) >> 1 |
+                         (rm & 8) >> 3;
+    const unsigned skip = rex == 0x40;
+    unsigned mod = 0x80, len = 7;
+    uint64_t insn;
+
+    if (offset == (int8_t)offset) {
+        mod = offset == 0 && LOWREGMASK(rm) != TCG_REG_EBP ? 0 : 0x40;
+        len = mod ? 4 : 3;
+    }
+    insn = rex | (opc & 0xff) << 8 |
+           (mod | LOWREGMASK(r) << 3 | LOWREGMASK(rm)) << 16 |
+           (uint64_t)(uint32_t)offset << 24;
+    insn >>= skip * 8;
+    memcpy(s->code_ptr, &insn, sizeof(insn));
+    s->code_ptr += len - skip;
+}
+
 /* A simplification of the above with no index or shift.  */
 static inline void tcg_out_modrm_offset(TCGContext *s, int opc, int r,
                                         int rm, intptr_t offset)
 {
-    tcg_out_modrm_sib_offset(s, opc, r, rm, -1, 0, offset);
+    if ((opc & ~(P_REXW | 0xff)) == 0 && rm >= 0 &&
+        LOWREGMASK(rm) != TCG_REG_ESP) {
+        tcg_out_plain_offset(s, opc, r, rm, offset);
+    } else {
+        tcg_out_modrm_sib_offset(s, opc, r, rm, -1, 0, offset);
+    }
 }
 
 static inline void tcg_out_vex_modrm_offset(TCGContext *s, int opc, int r,
@@ -1252,9 +1303,12 @@ static inline void tcg_out_rolw_8(TCGContext *s, int reg)
 
 static inline void tcg_out_ext8u(TCGContext *s, int dest, int src)
 {
+    tcg_insn_unit *start = s->code_ptr;
+
     /* movzbl */
     tcg_debug_assert(src < 4 || TCG_TARGET_REG_BITS == 64);
     tcg_out_modrm(s, OPC_MOVZBL + P_REXB_RM, dest, src);
+    tcg_out_narrowable(s, start, dest);
 }
 
 static void tcg_out_ext8s(TCGContext *s, int dest, int src, int rexw)
@@ -1266,8 +1320,11 @@ static void tcg_out_ext8s(TCGContext *s, int dest, int src, int rexw)
 
 static inline void tcg_out_ext16u(TCGContext *s, int dest, int src)
 {
+    tcg_insn_unit *start = s->code_ptr;
+
     /* movzwl */
     tcg_out_modrm(s, OPC_MOVZWL, dest, src);
+    tcg_out_narrowable(s, start, dest);
 }
 
 static inline void tcg_out_ext16s(TCGContext *s, int dest, int src, int rexw)
@@ -1804,7 +1861,7 @@ static void tcg_out_direct_jump(TCGContext *s, unsigned idx)
      * its own displacement can be the patch site. The following EIP
      * store and exit_tb remain the ordinary unlinked continuation. */
     TCGLabel *l = s->x86_cond_exit;
-    if (idx == 1 && l && l->has_value && l->u.value_ptr == s->code_ptr) {
+    if (l && l->has_value && l->u.value_ptr == s->code_ptr) {
         TCGRelocation *r = QSIMPLEQ_FIRST(&l->relocs);
         if (r && !QSIMPLEQ_NEXT(r, next) && r->type == R_386_PC32 &&
             r->addend == -4 && !((uintptr_t)r->ptr & 3)) {
@@ -1827,19 +1884,197 @@ static void tcg_out_direct_jump(TCGContext *s, unsigned idx)
 #endif
 #endif
 
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+/* In front of the call of a slow path: what the CPU state does not have of the
+ * guest's registers, and what the call would lose. L0 is free. */
+static void tcg_out_slow_path_stores(TCGContext *s, const TCGSlowPath *path)
+{
+    const TCGSlowConst *value;
+    int i, ofs = TCG_SLOW_PATH_SAVE;
+
+    for (i = 0; i < path->nb_stores; i++) {
+        const TCGTemp *ts = &s->temps[path->store[i].temp];
+
+        tcg_out_st(s, ts->type, path->store[i].reg, ts->mem_base->reg,
+                   ts->mem_offset);
+    }
+    for (i = 0; i < TCG_TARGET_NB_REGS / 2; i++) {
+        if (tcg_regset_test_reg(path->save, i)) {
+            tcg_out_st(s, TCG_TYPE_I64, i, TCG_REG_CALL_STACK, ofs);
+            ofs += 8;
+        }
+    }
+    tcg_debug_assert(ofs <= TCG_STATIC_CALL_ARGS_SIZE);
+    for (value = path->consts; value; value = value->next) {
+        const TCGTemp *ts = value->ts;
+
+        if (!tcg_out_sti(s, ts->type, value->val, ts->mem_base->reg,
+                         ts->mem_offset)) {
+            tcg_out_movi(s, ts->type, TCG_REG_L0, value->val);
+            tcg_out_st(s, ts->type, TCG_REG_L0, ts->mem_base->reg,
+                       ts->mem_offset);
+        }
+    }
+}
+
+/* Behind the call: a callback can have written the registers of the guest. */
+static void tcg_out_slow_path_loads(TCGContext *s, const TCGSlowPath *path)
+{
+    int i, ofs = TCG_SLOW_PATH_SAVE;
+
+    for (i = 0; i < path->nb_loads; i++) {
+        const TCGTemp *ts = &s->temps[path->load[i].temp];
+
+        tcg_out_ld(s, ts->type, path->load[i].reg, ts->mem_base->reg,
+                   ts->mem_offset);
+    }
+    for (i = 0; i < TCG_TARGET_NB_REGS / 2; i++) {
+        if (tcg_regset_test_reg(path->save, i)) {
+            tcg_out_ld(s, TCG_TYPE_I64, i, TCG_REG_CALL_STACK, ofs);
+            ofs += 8;
+        }
+    }
+}
+
+/* Compares the lower bits of A and B, 8 << SIZE of them. */
+static void tcg_out_cmp_part(TCGContext *s, TCGArg a, TCGArg b, int const_b,
+                             MemOp size)
+{
+    const int regs = P_REXB_R | P_REXB_RM;
+
+    switch (size) {
+    case MO_8:
+        if (!const_b) {
+            tcg_out_modrm(s, OPC_CMP_GvEv - 1 + regs, a, b);
+        } else if ((uint8_t)b == 0) {
+            tcg_out_modrm(s, OPC_TESTB + regs, a, a);
+        } else {
+            tcg_out_modrm(s, OPC_ARITH_EbIb + P_REXB_RM, ARITH_CMP, a);
+            tcg_out8(s, b);
+        }
+        break;
+    case MO_16:
+        if (!const_b) {
+            tcg_out_modrm(s, OPC_CMP_GvEv + P_DATA16, a, b);
+        } else if ((uint16_t)b == 0) {
+            tcg_out_modrm(s, OPC_TESTL + P_DATA16, a, a);
+        } else if ((int16_t)b == (int8_t)b) {
+            tcg_out_modrm(s, OPC_ARITH_EvIb + P_DATA16, ARITH_CMP, a);
+            tcg_out8(s, b);
+        } else {
+            tcg_out_modrm(s, OPC_ARITH_EvIz + P_DATA16, ARITH_CMP, a);
+            tcg_out16(s, b);
+        }
+        break;
+    default:
+        tcg_out_cmp(s, a, const_b && size == MO_32 ? (int32_t)b : b, const_b,
+                    size == MO_64 ? P_REXW : 0);
+        break;
+    }
+}
+
+/* A jump out of the middle of the block. Where there is nothing to store on
+ * its way, it leads to the next block itself. */
+static void tcg_out_side_exit(TCGContext *s, const TCGArg *args,
+                              const int *const_args)
+{
+    const TCGSlowPath *path = s->slow_path;
+    TCGLabelQemuLdst *label = new_ldst_label(s);
+
+    label->side_exit = args[4];
+    label->pc = args[3];
+    label->next_pc = args[5];
+    tcg_out_cmp_part(s, args[0], args[1], const_args[1],
+                     SIDE_EXIT_SIZE(args[2]));
+    if (!path->nb_stores && !path->consts) {
+        tcg_out_align_jump(s, 2);
+    }
+    tcg_out_opc(s, OPC_JCC_long + tcg_cond_to_jcc[SIDE_EXIT_COND(args[2])], 0,
+                0, 0);
+    label->label_ptr[0] = s->code_ptr;
+    s->code_ptr += 4;
+    s->side_exits[(args[4] & TB_EXIT_MASK) - TB_EXIT_SIDE].next_offset =
+        tcg_current_code_size(s);
+}
+
+static void tcg_out_side_exit_pc(TCGContext *s, uint64_t pc)
+{
+    const TCGType type =
+        TARGET_LONG_BITS == 64 ? TCG_TYPE_I64 : TCG_TYPE_I32;
+
+    if (!tcg_out_sti(s, type, pc, TCG_AREG0, s->side_exit_pc)) {
+        tcg_out_movi(s, type, TCG_REG_L0, pc);
+        tcg_out_st(s, type, TCG_REG_L0, TCG_AREG0, s->side_exit_pc);
+    }
+}
+
+/* The flags of the host are still those of the comparison when it comes to the
+ * jump back to the main loop: nothing that stores changes them. */
+static void tcg_out_side_exit_path(TCGContext *s, TCGLabelQemuLdst *l)
+{
+    const unsigned n = (l->side_exit & TB_EXIT_MASK) - TB_EXIT_SIDE;
+    const int jcc = l->label_ptr[0][-1] & 15;
+    tcg_insn_unit *next;
+
+    if (l->path->nb_stores || l->path->consts) {
+        tcg_patch32(l->label_ptr[0], s->code_ptr - l->label_ptr[0] - 4);
+        tcg_out_slow_path_stores(s, l->path);
+        tcg_out_align_jump(s, 1);
+        tcg_out8(s, OPC_JMP_long);
+        s->side_exits[n].jmp_insn_offset = tcg_current_code_size(s);
+        s->code_ptr += 4;
+    } else {
+        s->side_exits[n].jmp_insn_offset =
+            tcg_ptr_byte_diff(l->label_ptr[0], s->code_buf);
+    }
+    /* As long as it is not linked. */
+    s->side_exits[n].jmp_reset_offset = tcg_current_code_size(s);
+    tcg_out8(s, OPC_JCC_short + (jcc ^ 1));
+    next = s->code_ptr++;
+    tcg_out_side_exit_pc(s, l->pc);
+    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_EAX, l->side_exit);
+    tcg_out_jmp(s, s->tb_ret_addr);
+    /* The block has been dropped (tb_target_leave_at): it does not go on. */
+    tcg_patch8(next, s->code_ptr - next - 1);
+    tcg_out_side_exit_pc(s, l->next_pc);
+    tcg_out_jmp(s, s->code_gen_epilogue);
+}
+
+/* A turn of a loop has left everything where the next one wants it: on to that,
+ * unless the word is set that the block's entry looks at. */
+static void tcg_out_loop_back(TCGContext *s, unsigned n)
+{
+    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0,
+                         (int)offsetof(ArchCPU, neg.icount_decr.u32) -
+                             (int)offsetof(ArchCPU, env));
+    tcg_out8(s, 0);
+    tcg_out_align_jump(s, 2);
+    tcg_out_opc(s, OPC_JCC_long + JCC_JE, 0, 0, 0);
+    s->side_exits[n].jmp_insn_offset = tcg_current_code_size(s);
+    s->code_ptr += 4;
+    s->side_exits[n].jmp_reset_offset = tcg_current_code_size(s);
+}
+
 /* The PC, if the question has one, is in place. */
 static void tcg_out_question_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
 {
     for (int i = 0; i < 2 && l->label_ptr[i]; i++) {
         tcg_patch32(l->label_ptr[i], s->code_ptr - l->label_ptr[i] - 4);
     }
+    if (l->path) {
+        tcg_out_slow_path_stores(s, l->path);
+    }
     tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
     tcg_out_movi(s, TCG_TYPE_I32, tcg_target_call_iarg_regs[2], l->oi);
     tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[3],
                  (uintptr_t)l->raddr);
     tcg_out_branch(s, 1, (tcg_insn_unit *)uc_ask);
+    if (l->path) {
+        tcg_out_slow_path_loads(s, l->path);
+    }
     tcg_out_jmp(s, l->raddr);
 }
+#endif
 
 #ifdef TCG_TARGET_SSE_SLOW_PATH
 static void tcg_out_sse_load(TCGContext *s, int reg, intptr_t ofs)
@@ -2171,16 +2406,471 @@ static inline void tcg_out_tlb_load(TCGContext *s, TCGReg addrlo, TCGReg addrhi,
                          offsetof(CPUTLBEntry, addend));
 }
 
+/* Where the operand of an access is, and what its slow path has to know. */
+typedef struct X86HostAccess {
+    TCGReg base;
+    int index; /* a register, or -1 */
+    tcg_insn_unit *label_ptr[2];
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    uint32_t place;
+    tcg_insn_unit *found, *counted;
+#endif
+} X86HostAccess;
+
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+/* What a slow path tells find_page: the offset of the place, the offset of
+ * the MMU mode's CPUTLBDescFast, the bytes behind the first one. */
+#define FIND_PAGE(AT, IDX, MORE)                                               \
+    ((uint32_t)(AT) | (uint32_t)(IDX) * (int)sizeof(CPUTLBDescFast) << 16 |    \
+     (uint32_t)(MORE) << 24)
+
+/* The address of an access to the host's by means of its place, see
+ * CPUTLBPlace. Returns false when it has none. */
+static bool tcg_out_ask_place(TCGContext *s, TCGReg addr, TCGMemOpIdx oi,
+                              bool store, bool index_ok, X86HostAccess *host)
+{
+    const TCGType ttype = TARGET_LONG_BITS == 64 ? TCG_TYPE_I64 : TCG_TYPE_I32;
+    CPUArchState *env = (CPUArchState *)s->uc->cpu->env_ptr;
+    const MemOp opc = get_memop(oi);
+    const int mem_index = get_mmuidx(oi);
+    const unsigned a_mask = (1 << get_alignment_bits(opc)) - 1;
+    const unsigned behind = (1 << memop_span_bits(opc)) - 1;
+    /* The wide accesses have places of their own, with less room. */
+    const uint32_t key = s->address_key | (behind > 7 ? behind + 1 : 0) << 24;
+    bool counts;
+    uint32_t at;
+    int place;
+
+#ifdef TARGET_I386
+    /* The host makes the turns of the loop around it, but for one on each page
+     * that has no entry yet. No place would know that page. */
+    if (s->address_pc - s->gen_insn_data[0][0] < s->x86_loop_bytes) {
+        return false;
+    }
+#endif
+    at = tlb_place_for(env, mem_index, store, behind, key, s->address_value,
+                       s->address_pc, &counts);
+    if (at == TLB_PLACE_NONE) {
+        return false;
+    }
+    place = TLB_PLACE_OFS + (int)at;
+
+    if (counts) {
+        tcg_out_modrm_offset(s, OPC_GRP5, EXT5_DEC_Ev, TCG_AREG0,
+                             place + (int)offsetof(CPUTLBPlace, turns));
+        tcg_out_opc(s, OPC_JCC_long + JCC_JE, 0, 0, 0);
+        host->counted = s->code_ptr;
+        s->code_ptr += 4;
+    }
+    if (a_mask) {
+        tcg_out_modrm(s, OPC_GRP3_Ev, EXT3_TEST, addr);
+        tcg_out32(s, a_mask);
+        tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
+        host->label_ptr[1] = s->code_ptr;
+        s->code_ptr += 4;
+    }
+    tcg_out_mov(s, ttype, TCG_REG_L0, addr);
+    tcg_out_modrm_offset(s, OPC_ARITH_GvEv + (ARITH_SUB << 3) + P_REXW,
+                         TCG_REG_L0, TCG_AREG0,
+                         place + (int)offsetof(CPUTLBPlace, start));
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv + P_REXW, TCG_REG_L0, TCG_AREG0,
+                         place + (int)offsetof(CPUTLBPlace, room));
+    tcg_out_opc(s, OPC_JCC_long + JCC_JAE, 0, 0, 0);
+    host->label_ptr[0] = s->code_ptr;
+    s->code_ptr += 4;
+    host->place = FIND_PAGE(at, mem_index, behind);
+    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_L1, TCG_AREG0,
+               place + (int)offsetof(CPUTLBPlace, addend));
+    host->found = s->code_ptr;
+
+    host->base = TCG_REG_L1;
+    host->index = addr;
+    if (TARGET_LONG_BITS == 32) {
+        /* the upper half of the register can hold anything */
+        tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_L0, addr);
+        host->index = TCG_REG_L0;
+    }
+    if (!index_ok) {
+        tgen_arithr(s, ARITH_ADD + P_REXW, TCG_REG_L1, host->index);
+        host->index = -1;
+    }
+    return true;
+}
+
+#define FIND_PAGE_BYTES 1024 /* for the code below, and as many for stores */
+#define PLACE_COUNTED_BYTES 256
+
+/* A call from find_page. All registers stay as they are, but for RAX, R10 and
+ * R11: the first argument is the CPU state, the second one is that of the call
+ * of find_page, the third one THIRD or if that is negative the address of the
+ * return address on the stack. */
+static void tcg_out_find_page_call(TCGContext *s, tcg_insn_unit *func,
+                                   int third)
+{
+#ifdef _WIN64
+    const int shadow = 32;
+#else
+    const int shadow = 0;
+#endif
+    const TCGRegSet scratch =
+        1u << TCG_REG_RAX | 1u << TCG_REG_R10 | 1u << TCG_REG_R11;
+    const TCGRegSet saved =
+        s->tcg_target_call_clobber_regs & 0xffff & ~scratch;
+    int i, pushed = ctpop32(saved);
+    const int pad = shadow + (pushed % 2 ? 0 : 8);
+    /* from here, and from anywhere in the room for this code */
+    const intptr_t disp = tcg_pcrel_diff(s, func);
+    const intptr_t disp2 = disp - 2 * FIND_PAGE_BYTES - PLACE_COUNTED_BYTES;
+
+    for (i = 0; i < 16; i++) {
+        if (tcg_regset_test_reg(saved, i)) {
+            tcg_out_push(s, i);
+        }
+    }
+    if (pad) {
+        tcg_out_addi(s, TCG_REG_RSP, -pad);
+    }
+    /* L0 and L1 are the first two of these */
+    if (third < 0) {
+        tcg_out_modrm_offset(s, OPC_LEA + P_REXW, tcg_target_call_iarg_regs[2],
+                             TCG_REG_RSP, pad + 8 * pushed);
+    } else {
+        tcg_out_mov(s, TCG_TYPE_I32, tcg_target_call_iarg_regs[2], third);
+    }
+    tcg_out_ext16u(s, tcg_target_call_iarg_regs[1], TCG_REG_L0);
+    tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
+    if (disp == (int32_t)disp && disp2 == (int32_t)disp2) {
+        tcg_out_branch(s, 1, func);
+    } else {
+        /* not by the pool of constants, which belongs to a block */
+        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_RAX, (uintptr_t)func);
+        tcg_out_modrm(s, OPC_GRP5, EXT5_CALLN_Ev, TCG_REG_RAX);
+    }
+    if (pad) {
+        tcg_out_addi(s, TCG_REG_RSP, pad);
+    }
+    for (i = 15; i >= 0; i--) {
+        if (tcg_regset_test_reg(saved, i)) {
+            tcg_out_pop(s, i);
+        }
+    }
+}
+
+/*
+ * The page was not in its place: ask the list of runs and then the table, as
+ * every access without a place does, and put there what they say. L0 is a
+ * FIND_PAGE and L1 the address. With an answer the flags say E and L1 is the
+ * addend. Otherwise they say NE and L1 is still the address. The other
+ * registers stay as they are, but for RAX, R10 and R11.
+ */
+static tcg_insn_unit *tcg_out_find_page(TCGContext *s, bool store)
+{
+#ifdef TARGET_ARM
+    struct uc_struct *uc = s->uc;
+#endif
+    const int trexw = TARGET_LONG_BITS == 64 ? P_REXW : 0;
+    const TCGReg what = TCG_REG_L0, addr = TCG_REG_L1;
+    const TCGReg page = TCG_REG_RAX, tmp = TCG_REG_R10, mode = TCG_REG_R11;
+    const int run = TLB_RUNS_OFS + (int)offsetof(CPUTLBRuns, run[store]);
+    const int run_start = run + (int)offsetof(CPUTLBRun, start);
+    const int run_bytes = run + (int)offsetof(CPUTLBRun, bytes);
+    const int run_addend = run + (int)offsetof(CPUTLBRun, addend);
+    const int held = TLB_RUNS_OFS + (int)offsetof(CPUTLBRuns, held);
+    const int place_start = TLB_PLACE_OFS + (int)offsetof(CPUTLBPlace, start);
+    const int place_room = TLB_PLACE_OFS + (int)offsetof(CPUTLBPlace, room);
+    const int place_addend = TLB_PLACE_OFS + (int)offsetof(CPUTLBPlace, addend);
+    const int place_behind = TLB_PLACE_OFS + (int)offsetof(CPUTLBPlace, behind);
+    const int place_left = TLB_PLACE_OFS + (int)offsetof(CPUTLBPlace, left);
+    const int place_alone = TLB_PLACE_OFS + (int)offsetof(CPUTLBPlace, alone);
+    tcg_insn_unit *start = s->code_ptr, *found[TLB_RUNS], *table;
+    tcg_insn_unit *out[2], *over, *count, *look, *look2, *done, *alone, *back;
+    int i;
+
+    QEMU_BUILD_BUG_ON(sizeof(CPUTLBPlaces) * TLB_PLACE_BANKS > 1 << 16);
+    QEMU_BUILD_BUG_ON(sizeof(CPUTLBDescFast) * NB_MMU_MODES > 256);
+    QEMU_BUILD_BUG_ON(sizeof(CPUTLBRuns) != 16 * sizeof(CPUTLBDescFast));
+
+    tcg_out_mov(s, TCG_TYPE_I32, mode, what);
+    tcg_out_shifti(s, SHIFT_SHR, mode, 16);
+    tcg_out_ext8u(s, mode, mode);
+
+    /* the runs of the MMU mode */
+    tcg_out_mov(s, TCG_TYPE_I32, tmp, mode);
+    tcg_out_shifti(s, SHIFT_SHL, tmp, 4);
+    tgen_arithr(s, ARITH_ADD + P_REXW, tmp, TCG_AREG0);
+    for (i = 0; i < TLB_RUNS; i++) {
+        const int at = i * sizeof(CPUTLBRun);
+
+        tcg_out_mov(s, TCG_TYPE_I64, page, addr);
+        tcg_out_modrm_offset(s, OPC_ARITH_GvEv + (ARITH_SUB << 3) + P_REXW,
+                             page, tmp, run_start + at);
+        tcg_out_modrm_offset(s, OPC_CMP_GvEv + P_REXW, page, tmp,
+                             run_bytes + at);
+        tcg_out_opc(s, OPC_JCC_long + JCC_JB, 0, 0, 0);
+        found[i] = s->code_ptr;
+        s->code_ptr += 4;
+    }
+    tcg_out8(s, OPC_JMP_long);
+    table = s->code_ptr;
+    s->code_ptr += 4;
+
+    /* One has it, and the address begins at PAGE there. */
+    for (i = TLB_RUNS - 1; i > 0; i--) {
+        tcg_patch32(found[i], s->code_ptr - found[i] - 4);
+        tgen_arithi(s, ARITH_ADD + P_REXW, tmp, sizeof(CPUTLBRun), 0);
+    }
+    tcg_patch32(found[0], s->code_ptr - found[0] - 4);
+    tcg_out_mov(s, TCG_TYPE_I32, mode, what);
+    tcg_out_shifti(s, SHIFT_SHR, mode, 24);
+    tgen_arithr(s, ARITH_ADD + P_REXW, page, mode);
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv + P_REXW, page, tmp, run_bytes);
+    tcg_out_opc(s, OPC_JCC_long + JCC_JAE, 0, 0, 0);
+    over = s->code_ptr;
+    s->code_ptr += 4;
+    tcg_out_ext16u(s, what, what);
+    tcg_out_ld(s, TCG_TYPE_I64, page, tmp, run_start);
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, page, TCG_AREG0, what,
+                             0, place_start);
+    tcg_out_ld(s, TCG_TYPE_I64, page, tmp, run_bytes);
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv, mode, TCG_AREG0, what, 0,
+                             place_behind);
+    tgen_arithr(s, ARITH_SUB + P_REXW, page, mode);
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, page, TCG_AREG0, what,
+                             0, place_room);
+    tcg_out_ld(s, TCG_TYPE_I64, addr, tmp, run_addend);
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, addr, TCG_AREG0, what,
+                             0, place_addend);
+    count = s->code_ptr;
+    tcg_out_modrm_sib_offset(s, OPC_GRP5, EXT5_DEC_Ev, TCG_AREG0, what, 0,
+                             place_left);
+    tcg_out_opc(s, OPC_JCC_long + JCC_JE, 0, 0, 0);
+    look = s->code_ptr;
+    s->code_ptr += 4;
+    done = s->code_ptr;
+    tgen_arithr(s, ARITH_XOR, what, what);
+    tcg_out_opc(s, OPC_RET, 0, 0, 0);
+
+    /* The table answers for one page only. */
+    tcg_patch32(table, s->code_ptr - table - 4);
+    tcg_out_mov(s, TCG_TYPE_I32, page, what);
+    tcg_out_shifti(s, SHIFT_SHR, page, 24);
+    tgen_arithr(s, ARITH_ADD + P_REXW, page, addr);
+    tgen_arithr(s, ARITH_XOR + P_REXW, page, addr);
+    tcg_out_modrm(s, OPC_GRP3_Ev + P_REXW, EXT3_TEST, page);
+    tcg_out32(s, (uint32_t)TARGET_PAGE_MASK);
+    tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
+    out[0] = s->code_ptr;
+    s->code_ptr += 4;
+    tcg_out_mov(s, TCG_TYPE_I64, tmp, addr);
+    tcg_out_shifti(s, SHIFT_SHR + P_REXW, tmp,
+                   TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
+    tcg_out_modrm_sib_offset(s, OPC_AND_GvEv + P_REXW, tmp, TCG_AREG0, mode, 0,
+                             TLB_MASK_TABLE_OFS(0) +
+                                 (int)offsetof(CPUTLBDescFast, mask));
+    tcg_out_modrm_sib_offset(s, OPC_ADD_GvEv + P_REXW, tmp, TCG_AREG0, mode, 0,
+                             TLB_MASK_TABLE_OFS(0) +
+                                 (int)offsetof(CPUTLBDescFast, table));
+    tcg_out_mov(s, TCG_TYPE_I64, page, addr);
+    tcg_out_modrm(s, OPC_ARITH_EvIz + P_REXW, ARITH_AND, page);
+    tcg_out32(s, (uint32_t)TARGET_PAGE_MASK);
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv + trexw, page, tmp,
+                         store ? offsetof(CPUTLBEntry, addr_write)
+                               : offsetof(CPUTLBEntry, addr_read));
+    tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
+    out[1] = s->code_ptr;
+    s->code_ptr += 4;
+
+    /* it is plain: into the place */
+    tcg_out_modrm_offset(s, OPC_ARITH_EbIb, ARITH_OR, tmp,
+                         offsetof(CPUTLBEntry, taken));
+    tcg_out8(s, 1 << store);
+    tcg_out_ld(s, TCG_TYPE_I64, addr, tmp, offsetof(CPUTLBEntry, addend));
+    tcg_out_ext16u(s, tmp, what);
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, page, TCG_AREG0, tmp, 0,
+                             place_start);
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, addr, TCG_AREG0, tmp, 0,
+                             place_addend);
+    tcg_out_movi(s, TCG_TYPE_I32, page, TARGET_PAGE_SIZE);
+    tcg_out_modrm_sib_offset(s, OPC_ARITH_GvEv + (ARITH_SUB << 3), page,
+                             TCG_AREG0, tmp, 0, place_behind);
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, page, TCG_AREG0, tmp, 0,
+                             place_room);
+    tcg_out_shifti(s, SHIFT_SHL, mode, 4);
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, page, TCG_AREG0, mode,
+                             0, held);
+    tcg_out_ext16u(s, what, what);
+    tcg_out_modrm_sib_offset(s, OPC_GRP5, EXT5_DEC_Ev, TCG_AREG0, what, 0,
+                             place_alone);
+    tcg_out_opc(s, OPC_JCC_long + JCC_JE, 0, 0, 0);
+    alone = s->code_ptr;
+    s->code_ptr += 4;
+    back = s->code_ptr;
+    tcg_out_jmp(s, count);
+
+    /* The access goes beyond the end of the run, or the page is not plain. The
+     * table would have said so at once: this is a miss as well. */
+    tcg_patch32(over, s->code_ptr - over - 4);
+    tcg_patch32(out[0], s->code_ptr - out[0] - 4);
+    tcg_patch32(out[1], s->code_ptr - out[1] - 4);
+    tcg_out_ext16u(s, page, what);
+    tcg_out_modrm_sib_offset(s, OPC_GRP5, EXT5_DEC_Ev, TCG_AREG0, page, 0,
+                             place_left);
+    tcg_out_opc(s, OPC_JCC_long + JCC_JE, 0, 0, 0);
+    look2 = s->code_ptr;
+    s->code_ptr += 4;
+    tcg_out_opc(s, OPC_RET, 0, 0, 0);
+
+    /* Is it the first page of a run? */
+    tcg_patch32(alone, s->code_ptr - alone - 4);
+    tcg_out_shifti(s, SHIFT_SHR, mode, 8);
+    tcg_out_find_page_call(s, (tcg_insn_unit *)(uintptr_t)tlb_page_alone, mode);
+    tcg_out_jmp(s, back);
+
+    /* Many misses here: is it the right place? */
+    tcg_patch32(look, s->code_ptr - look - 4);
+    tcg_out_find_page_call(s, (tcg_insn_unit *)(uintptr_t)tlb_place_missed, -1);
+    tcg_out_jmp(s, done);
+    tcg_patch32(look2, s->code_ptr - look2 - 4);
+    tcg_out_find_page_call(s, (tcg_insn_unit *)(uintptr_t)tlb_place_missed, -1);
+    tcg_out_modrm(s, OPC_TESTL + P_REXW, TCG_REG_RSP, TCG_REG_RSP);
+    tcg_out_opc(s, OPC_RET, 0, 0, 0);
+    return start;
+}
+
+/* The same for an access that needs RAX, R10 or R11 again */
+static tcg_insn_unit *tcg_out_find_page_saved(TCGContext *s, bool store)
+{
+    tcg_insn_unit *start = s->code_ptr;
+
+    tcg_out_push(s, TCG_REG_RAX);
+    tcg_out_push(s, TCG_REG_R10);
+    tcg_out_push(s, TCG_REG_R11);
+    tcg_out_branch(s, 1, s->find_page[store][0]);
+    tcg_out_pop(s, TCG_REG_R11);
+    tcg_out_pop(s, TCG_REG_R10);
+    tcg_out_pop(s, TCG_REG_RAX);
+    tcg_out_opc(s, OPC_RET, 0, 0, 0);
+    return start;
+}
+
+/* An access whose place counts its turns has counted the last one: all
+ * registers stay as they are but for L0, which is a FIND_PAGE. */
+static tcg_insn_unit *tcg_out_place_counted(TCGContext *s)
+{
+    tcg_insn_unit *start = s->code_ptr;
+
+    tcg_out_push(s, TCG_REG_RAX);
+    tcg_out_push(s, TCG_REG_R10);
+    tcg_out_push(s, TCG_REG_R11);
+    tcg_out_push(s, TCG_REG_RAX); /* for the alignment of the stack */
+    tcg_out_find_page_call(s, (tcg_insn_unit *)(uintptr_t)tlb_place_counted,
+                           -1);
+    tcg_out_pop(s, TCG_REG_RAX);
+    tcg_out_pop(s, TCG_REG_R11);
+    tcg_out_pop(s, TCG_REG_R10);
+    tcg_out_pop(s, TCG_REG_RAX);
+    tcg_out_opc(s, OPC_RET, 0, 0, 0);
+    return start;
+}
+
+/* Many an engine runs so little that it has no use for these. */
+static tcg_insn_unit *tcg_find_page(TCGContext *s, bool store, bool saved)
+{
+    tcg_insn_unit *const code_ptr = s->code_ptr;
+
+    if (s->find_page[store][saved] == NULL) {
+        s->code_ptr = s->find_page_room + store * FIND_PAGE_BYTES;
+        s->find_page[store][0] = tcg_out_find_page(s, store);
+        s->find_page[store][1] = tcg_out_find_page_saved(s, store);
+        g_assert(s->code_ptr - s->find_page[store][0] <= FIND_PAGE_BYTES);
+        s->code_ptr = code_ptr;
+    }
+    return s->find_page[store][saved];
+}
+
+static tcg_insn_unit *tcg_place_counted(TCGContext *s)
+{
+    tcg_insn_unit *const code_ptr = s->code_ptr;
+
+    if (s->place_counted == NULL) {
+        s->code_ptr = s->find_page_room + 2 * FIND_PAGE_BYTES;
+        s->place_counted = tcg_out_place_counted(s);
+        g_assert(s->code_ptr - s->place_counted <= PLACE_COUNTED_BYTES);
+        s->code_ptr = code_ptr;
+    }
+    return s->place_counted;
+}
+
+/* The start of a slow path. With an answer the access goes on behind its
+ * question, otherwise L1 is the address for the helper. */
+static void tcg_out_slow_path_start(TCGContext *s, TCGLabelQemuLdst *l,
+                                    bool data)
+{
+    const TCGType ttype = TARGET_LONG_BITS == 64 ? TCG_TYPE_I64 : TCG_TYPE_I32;
+    const TCGRegSet used = 1u << l->addrlo_reg |
+                           (data ? 1u << l->datalo_reg : 0) |
+                           (l->path ? l->path->used : 0);
+    const TCGRegSet taken =
+        1u << TCG_REG_RAX | 1u << TCG_REG_R10 | 1u << TCG_REG_R11;
+
+    if (l->counted) {
+        tcg_patch32(l->counted, s->code_ptr - l->counted - 4);
+        tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_L0, l->place);
+        tcg_out_branch(s, 1, tcg_place_counted(s));
+        /* tlb_place_counted() looks for the block at the end of this jump */
+        tcg_out8(s, OPC_JMP_long);
+        tcg_out32(s, l->counted + 4 - s->code_ptr - 4);
+    }
+    tcg_patch32(l->label_ptr[0], s->code_ptr - l->label_ptr[0] - 4);
+    if (l->found) {
+        tcg_out_mov(s, ttype, TCG_REG_L1, l->addrlo_reg);
+        tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_L0, l->place);
+        tcg_out_branch(s, 1,
+                       tcg_find_page(s, !l->is_ld, (used & taken) != 0));
+        /* tlb_place_missed() looks for the block at the end of this jump */
+        tcg_out_opc(s, OPC_JCC_long + JCC_JE, 0, 0, 0);
+        tcg_out32(s, l->found - s->code_ptr - 4);
+        if (l->label_ptr[1]) {
+            tcg_patch32(l->label_ptr[1], s->code_ptr - l->label_ptr[1] - 4);
+            tcg_out_mov(s, ttype, TCG_REG_L1, l->addrlo_reg);
+        }
+    }
+    if (l->path) {
+        tcg_out_slow_path_stores(s, l->path);
+    }
+}
+#endif
+
+/* The address of an access to the host's: in HOST, whose jumps go to the slow
+ * path. INDEX_OK: the access can add an index of its own. */
+static void tcg_out_host_access(TCGContext *s, TCGReg addrlo, TCGReg addrhi,
+                                TCGMemOpIdx oi, bool store, bool index_ok,
+                                X86HostAccess *host)
+{
+    host->label_ptr[1] = NULL;
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    host->found = host->counted = NULL;
+    host->place = 0;
+    if (tcg_out_ask_place(s, addrlo, oi, store, index_ok, host)) {
+        return;
+    }
+#endif
+    tcg_out_tlb_load(s, addrlo, addrhi, get_mmuidx(oi), get_memop(oi),
+                     host->label_ptr,
+                     store ? offsetof(CPUTLBEntry, addr_write)
+                           : offsetof(CPUTLBEntry, addr_read));
+    host->base = TCG_REG_L1;
+    host->index = -1;
+}
+
 /*
  * Record the context of a call to the out of line helper code for the slow path
  * for a load or store, so that we can later generate the correct helper code
  */
 static void add_qemu_ldst_label(TCGContext *s, bool is_ld, bool is_64,
-                                TCGMemOpIdx oi,
-                                TCGReg datalo, TCGReg datahi,
+                                TCGMemOpIdx oi, TCGReg datalo, TCGReg datahi,
                                 TCGReg addrlo, TCGReg addrhi,
-                                tcg_insn_unit *raddr,
-                                tcg_insn_unit **label_ptr)
+                                tcg_insn_unit *raddr, const X86HostAccess *host)
 {
     TCGLabelQemuLdst *label = new_ldst_label(s);
 
@@ -2192,10 +2882,13 @@ static void add_qemu_ldst_label(TCGContext *s, bool is_ld, bool is_64,
     label->addrlo_reg = addrlo;
     label->addrhi_reg = addrhi;
     label->raddr = raddr;
-    label->label_ptr[0] = label_ptr[0];
-    if (TARGET_LONG_BITS > TCG_TARGET_REG_BITS) {
-        label->label_ptr[1] = label_ptr[1];
-    }
+    label->label_ptr[0] = host->label_ptr[0];
+    label->label_ptr[1] = host->label_ptr[1];
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    label->place = host->place;
+    label->found = host->found;
+    label->counted = host->counted;
+#endif
 }
 
 /*
@@ -2206,14 +2899,20 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
     TCGMemOpIdx oi = l->oi;
     MemOp opc = get_memop(oi);
     TCGReg data_reg;
+#ifndef TCG_TARGET_HAS_RECENT_PAGES
     tcg_insn_unit **label_ptr = &l->label_ptr[0];
+#endif
     int rexw = (l->type == TCG_TYPE_I64 ? P_REXW : 0);
 
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    tcg_out_slow_path_start(s, l, !l->is_ld);
+#else
     /* resolve label address */
     tcg_patch32(label_ptr[0], s->code_ptr - label_ptr[0] - 4);
     if (TARGET_LONG_BITS > TCG_TARGET_REG_BITS) {
         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
     }
+#endif
 
     if (TCG_TARGET_REG_BITS == 32) {
         int ofs = 0;
@@ -2277,6 +2976,11 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
     default:
         tcg_abort();
     }
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    if (l->path) {
+        tcg_out_slow_path_loads(s, l->path);
+    }
+#endif
 
     /* Jump to the code corresponding to next IR of qemu_st */
     tcg_out_jmp(s, l->raddr);
@@ -2291,14 +2995,20 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
     TCGMemOpIdx oi = l->oi;
     MemOp opc = get_memop(oi);
     MemOp s_bits = opc & MO_SIZE;
+#ifndef TCG_TARGET_HAS_RECENT_PAGES
     tcg_insn_unit **label_ptr = &l->label_ptr[0];
+#endif
     TCGReg retaddr;
 
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    tcg_out_slow_path_start(s, l, !l->is_ld);
+#else
     /* resolve label address */
     tcg_patch32(label_ptr[0], s->code_ptr - label_ptr[0] - 4);
     if (TARGET_LONG_BITS > TCG_TARGET_REG_BITS) {
         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
     }
+#endif
 
     if (TCG_TARGET_REG_BITS == 32) {
         int ofs = 0;
@@ -2350,6 +3060,11 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
      * address in its last argument. A real call keeps the host return
      * predictor balanced when the store or a callback returns. */
     tcg_out_call(s, qemu_st_helpers[opc & (MO_BSWAP | MO_SIZE)]);
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    if (l->path) {
+        tcg_out_slow_path_loads(s, l->path);
+    }
+#endif
     tcg_out_jmp(s, l->raddr);
     return true;
 }
@@ -2469,25 +3184,24 @@ static void tcg_out_x86_vec(TCGContext *s, const TCGArg *args, bool is_ld)
     const int load = size == 4   ? OPC_MOVSS_VdMd
                      : size == 8 ? OPC_MOVSD_VqMq
                                  : OPC_MOVUPS_VxWx;
-    tcg_insn_unit *label_ptr[2];
+    X86HostAccess host;
     TCGLabelQemuLdst *label;
     int i;
 
-    tcg_out_tlb_load(s, args[0], 0, get_mmuidx(oi), get_memop(oi), label_ptr,
-                     is_ld ? offsetof(CPUTLBEntry, addr_read)
-                           : offsetof(CPUTLBEntry, addr_write));
+    tcg_out_host_access(s, args[0], 0, oi, !is_ld, size <= 16, &host);
     for (i = 0; i < size; i += 16) {
         if (is_ld) {
-            tcg_out_vex_modrm_offset(s, load, TCG_REG_XMM0 + i / 16, 0,
-                                     TCG_REG_L1, i);
+            tcg_out_vex_modrm_sib_offset(s, load, TCG_REG_XMM0 + i / 16, 0,
+                                         host.base, host.index, 0, i);
         } else {
             tcg_out_sse_load(s, TCG_REG_XMM0 + i / 16, ofs + i);
         }
     }
     for (i = 0; i < size; i += 16) {
-        tcg_out_vex_modrm_offset(s, OPC_MOVUPS_WxVx, TCG_REG_XMM0 + i / 16, 0,
-                                 is_ld ? TCG_AREG0 : TCG_REG_L1,
-                                 is_ld ? ofs + i : i);
+        tcg_out_vex_modrm_sib_offset(s, OPC_MOVUPS_WxVx, TCG_REG_XMM0 + i / 16,
+                                     0, is_ld ? TCG_AREG0 : host.base,
+                                     is_ld ? -1 : host.index, 0,
+                                     is_ld ? ofs + i : i);
     }
 
     label = new_ldst_label(s);
@@ -2495,7 +3209,14 @@ static void tcg_out_x86_vec(TCGContext *s, const TCGArg *args, bool is_ld)
     label->oi = oi;
     label->vec = args[1];
     label->raddr = s->code_ptr;
-    label->label_ptr[0] = label_ptr[0];
+    label->addrlo_reg = args[0];
+    label->label_ptr[0] = host.label_ptr[0];
+    label->label_ptr[1] = host.label_ptr[1];
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    label->place = host.place;
+    label->found = host.found;
+    label->counted = host.counted;
+#endif
 }
 
 /* The operand of a scalar is loaded as an integer. */
@@ -2505,7 +3226,7 @@ static void tcg_out_x86_vec_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
     void *helper = l->is_ld ? x86_ld_vec_slow : x86_st_vec_slow;
     int arg = 2;
 
-    tcg_patch32(l->label_ptr[0], s->code_ptr - l->label_ptr[0] - 4);
+    tcg_out_slow_path_start(s, l, false);
     tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
     /* The second argument is already loaded with the address.  */
     if (scalar) {
@@ -2530,6 +3251,9 @@ static void tcg_out_x86_vec_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
         tcg_out_vex_modrm_offset(s, OPC_MOVUPS_WxVx, TCG_REG_XMM0, 0, TCG_AREG0,
                                  X86_VEC_OFS(l->vec));
     }
+    if (l->path) {
+        tcg_out_slow_path_loads(s, l->path);
+    }
     tcg_out_jmp(s, l->raddr);
 }
 #endif
@@ -2543,8 +3267,7 @@ static void tcg_out_qemu_ld(TCGContext *s, const TCGArg *args, bool is64)
     TCGReg addrhi QEMU_UNUSED_VAR;
     TCGMemOpIdx oi;
     MemOp opc;
-    int mem_index;
-    tcg_insn_unit *label_ptr[2];
+    X86HostAccess host;
 
     datalo = *args++;
     datahi = (TCG_TARGET_REG_BITS == 32 && is64 ? *args++ : 0);
@@ -2553,17 +3276,15 @@ static void tcg_out_qemu_ld(TCGContext *s, const TCGArg *args, bool is64)
     oi = *args++;
     opc = get_memop(oi);
 
-    mem_index = get_mmuidx(oi);
-
-    tcg_out_tlb_load(s, addrlo, addrhi, mem_index, opc,
-                     label_ptr, offsetof(CPUTLBEntry, addr_read));
+    tcg_out_host_access(s, addrlo, addrhi, oi, false, true, &host);
 
     /* TLB Hit.  */
-    tcg_out_qemu_ld_direct(s, datalo, datahi, TCG_REG_L1, -1, 0, 0, is64, opc);
+    tcg_out_qemu_ld_direct(s, datalo, datahi, host.base, host.index, 0, 0, is64,
+                           opc);
 
     /* Record the current context of a load into ldst label */
     add_qemu_ldst_label(s, true, is64, oi, datalo, datahi, addrlo, addrhi,
-                        s->code_ptr, label_ptr);
+                        s->code_ptr, &host);
 }
 
 static void tcg_out_qemu_st_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
@@ -2653,8 +3374,7 @@ static void tcg_out_qemu_st(TCGContext *s, const TCGArg *args, bool is64)
     TCGReg addrhi QEMU_UNUSED_VAR;
     TCGMemOpIdx oi;
     MemOp opc;
-    int mem_index;
-    tcg_insn_unit *label_ptr[2];
+    X86HostAccess host;
 
     datalo = *args++;
     datahi = (TCG_TARGET_REG_BITS == 32 && is64 ? *args++ : 0);
@@ -2663,17 +3383,16 @@ static void tcg_out_qemu_st(TCGContext *s, const TCGArg *args, bool is64)
     oi = *args++;
     opc = get_memop(oi);
 
-    mem_index = get_mmuidx(oi);
-
-    tcg_out_tlb_load(s, addrlo, addrhi, mem_index, opc,
-                     label_ptr, offsetof(CPUTLBEntry, addr_write));
+    /* A store that swaps bytes can need L0, where an index might be. */
+    tcg_out_host_access(s, addrlo, addrhi, oi, true,
+                        have_movbe || !(opc & MO_BSWAP), &host);
 
     /* TLB Hit.  */
-    tcg_out_qemu_st_direct(s, datalo, datahi, TCG_REG_L1, -1, 0, 0, opc);
+    tcg_out_qemu_st_direct(s, datalo, datahi, host.base, host.index, 0, 0, opc);
 
     /* Record the current context of a store into ldst label */
     add_qemu_ldst_label(s, false, is64, oi, datalo, datahi, addrlo, addrhi,
-                        s->code_ptr, label_ptr);
+                        s->code_ptr, &host);
 }
 
 static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
@@ -2729,6 +3448,20 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         }
         set_jmp_reset_offset(s, a0);
         break;
+#if TCG_TARGET_HAS_x86_br_same
+    case INDEX_op_x86_br_same:
+        /* The jump is aligned to be patched. What that takes goes in front of
+         * the comparison, of seven bytes, which then is one with the jump. */
+        tcg_out_align_jump(s, 7 + 2);
+        tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, a0, -1, a1);
+        tcg_out_jxx(s, JCC_JE, arg_label(a2), 0);
+        break;
+#endif
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    case INDEX_op_side_exit:
+        tcg_out_side_exit(s, args, const_args);
+        break;
+#endif
     case INDEX_op_goto_ptr:
         /* jmp to the given host address (could be epilogue) */
         tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, a0);
@@ -2785,6 +3518,13 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         }
         break;
 
+#ifdef TCG_TARGET_HAS_x86_lea
+    case INDEX_op_x86_lea_i64:
+        tcg_out_modrm_sib_offset(s, OPC_LEA + P_REXW, a0, a1, a2,
+                                 args[3], (int32_t)args[4]);
+        tcg_out_narrowable(s, start, a0);
+        break;
+#endif
     OP_32_64(add):
         /* For 3-operand addition, use LEA.  */
         if (a0 != a1) {
@@ -2861,15 +3601,10 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         break;
 
     OP_32_64(shl):
-        /* For small constant 3-operand shift, use LEA.  */
-        if (const_a2 && a0 != a1 && (a2 - 1) < 3) {
-            if (a2 - 1 == 0) {
-                /* shl $1,a1,a0 -> lea (a1,a1),a0 */
-                tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, a1, a1, 0, 0);
-            } else {
-                /* shl $n,a1,a0 -> lea 0(,a1,n),a0 */
-                tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, -1, a1, a2, 0);
-            }
+        /* shl $1,a1,a0 -> lea (a1,a1),a0. A LEA with a scale and no base takes
+         * two cycles; a move, which costs none, and a shift take one. */
+        if (const_a2 && a0 != a1 && a2 == 1) {
+            tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, a1, a1, 0, 0);
             tcg_out_narrowable(s, start, a0);
             break;
         }
@@ -2891,13 +3626,11 @@ static inline void tcg_out_op(TCGContext *s, TCGOpcode opc,
         c = SHIFT_ROR;
         goto gen_shift;
     gen_shift_maybe_vex:
-        if (have_bmi2) {
-            if (!const_a2) {
-                tcg_out_vex_modrm(s, vexop + rexw, a0, a2, a1);
-                break;
-            }
-            tcg_out_mov(s, rexw ? TCG_TYPE_I64 : TCG_TYPE_I32, a0, a1);
+        if (have_bmi2 && !const_a2) {
+            tcg_out_vex_modrm(s, vexop + rexw, a0, a2, a1);
+            break;
         }
+        tcg_out_mov(s, rexw ? TCG_TYPE_I64 : TCG_TYPE_I32, a0, a1);
         /* FALLTHRU */
     gen_shift:
         if (const_a2) {
@@ -3469,6 +4202,9 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
 
     switch (op) {
     case INDEX_op_goto_ptr:
+#if TCG_TARGET_HAS_x86_br_same
+    case INDEX_op_x86_br_same:
+#endif
         return &r;
 #ifdef TCG_TARGET_SSE_SLOW_PATH
     case INDEX_op_x86_sse:
@@ -3509,6 +4245,14 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
     case INDEX_op_st_i64:
         return &re_r;
 
+#ifdef TCG_TARGET_HAS_x86_lea
+    case INDEX_op_x86_lea_i64:
+        {
+            static const TCGTargetOpDef lea
+                = { .args_ct_str = { "r", "r", "r" } };
+            return &lea;
+        }
+#endif
     case INDEX_op_add_i32:
     case INDEX_op_add_i64:
         return &r_r_re;
@@ -3554,6 +4298,9 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
 
     case INDEX_op_brcond_i32:
     case INDEX_op_brcond_i64:
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    case INDEX_op_side_exit:
+#endif
         return &r_re;
 
     case INDEX_op_bswap16_i32:
@@ -4235,6 +4982,11 @@ static void tcg_target_qemu_prologue(TCGContext *s)
         tcg_out_pop(s, tcg_target_callee_save_regs[i]);
     }
     tcg_out_opc(s, OPC_RET, 0, 0, 0);
+
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    s->find_page_room = s->code_ptr;
+    s->code_ptr += 2 * FIND_PAGE_BYTES + PLACE_COUNTED_BYTES;
+#endif
 }
 
 static void tcg_out_nop_fill(tcg_insn_unit *p, int count)
@@ -4353,6 +5105,11 @@ static void tcg_target_init(TCGContext *s)
         s->tcg_target_available_regs[TCG_TYPE_V256] = ALL_VECTOR_REGS;
     }
 
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    s->access_regs = ALL_VECTOR_REGS;
+    tcg_regset_set_reg(s->access_regs, TCG_REG_L0);
+    tcg_regset_set_reg(s->access_regs, TCG_REG_L1);
+#endif
     s->tcg_target_call_clobber_regs = ALL_VECTOR_REGS;
     tcg_regset_set_reg(s->tcg_target_call_clobber_regs, TCG_REG_EAX);
     tcg_regset_set_reg(s->tcg_target_call_clobber_regs, TCG_REG_EDX);

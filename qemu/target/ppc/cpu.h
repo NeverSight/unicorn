@@ -8,6 +8,8 @@
  *  of the CPU beside the flags of a block.
  *  Modified by NeverD contributors, 2026-12-27: the alignment of the vector
  *  registers for MSVC; the state begins at a cache line.
+ *  Modified by NeverD contributors, 2026-12-29: the callbacks of the special
+ *  registers are no part of a context.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1013,7 +1015,6 @@ struct CPUPPCState {
 
     /* Other registers */
     target_ulong spr[1024]; /* special purpose registers */
-    ppc_spr_t spr_cb[1024];
     /* Vector status and control register, minus VSCR_SAT */
     uint32_t vscr;
     /* VSX registers (including FP and AVR) */
@@ -1109,6 +1110,10 @@ struct CPUPPCState {
 
     /* Unicorn engine */
     struct uc_struct *uc;
+
+    /* What the model does at an access to a special purpose register. Nothing
+     * changes it later, and a context ends in front of it. */
+    ppc_spr_t spr_cb[1024];
 };
 
 /* The host's vector loads and stores fault where they are not aligned. */

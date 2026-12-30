@@ -1,5 +1,6 @@
 /* Original canonical-address regression, NeverD contributors, 2026-12-21.
  * Licensed under the same terms as the Unicorn unit tests. */
+/* Modified by NeverD contributors, 2026-12-29: cached page crossings. */
 #include "unicorn_test.h"
 
 #define UC_X86_CANONICAL_VALUE(Name, Value) static const uint64_t Name = Value;
@@ -50,7 +51,7 @@ static void run_cases(uint64_t Limit) {
     TEST_CHECK(PC == Code);
     OK(uc_close(UC));
   }
-  TEST_CASE(NULL);
+  TEST_CASE("");
 }
 
 static void GenericEntry(void) { run_cases(Timeout); }
@@ -90,7 +91,56 @@ static void ExitAddressFetch(void) {
     TEST_CHECK(PC == SentinelExit);
     OK(uc_close(UC));
   }
-  TEST_CASE(NULL);
+  TEST_CASE("");
+}
+
+/* A translation cached by a permitted byte access does not make the next
+ * address canonical. The processor must check the entire operand before
+ * reporting a protection fault on the first page. */
+static void CrossesCanonicalLimit(void) {
+  for (unsigned I = 0; I < 32; ++I) {
+    const bool Warm = I & 1;
+    const bool Store = I & 2;
+    const bool Stack = I & 4;
+    const bool FiveLevel = I & 8;
+    const bool Counted = I & 16;
+    const uint64_t Boundary = UINT64_C(1) << (FiveLevel ? 56 : 47);
+    const uint64_t Address = Boundary - 3;
+    /* The flat mapping keeps 52 physical address bits, also with LA57. */
+    const uint64_t FirstPage = (Boundary - PageBytes) &
+                               ((UINT64_C(1) << 52) - 1);
+    /* mov al,[rbx] or mov [rbx],al. Then a qword through RBX or RBP. */
+    const uint8_t Bytes[] = {Store ? 0x8a : 0x88, 0x03, 0x48,
+                             Store ? 0x89 : 0x8b, Stack ? 0x45 : 0x03, 0};
+    const uint64_t End = Code + sizeof(Bytes) - !Stack;
+    uc_engine *UC;
+    uc_hook Hook;
+    uint32_t Vector = UINT32_MAX;
+    uint64_t PC = 0;
+    uc_err Error;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
+    if (FiveLevel) {
+      uint64_t CR4 = 0;
+      OK(uc_reg_read(UC, UC_X86_REG_CR4, &CR4));
+      CR4 |= 1u << 12;
+      OK(uc_reg_write(UC, UC_X86_REG_CR4, &CR4));
+    }
+    OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
+    OK(uc_mem_map(UC, FirstPage, PageBytes,
+                  Store ? UC_PROT_READ : UC_PROT_WRITE));
+    OK(uc_mem_write(UC, Code, Bytes, sizeof(Bytes)));
+    OK(uc_reg_write(UC, UC_X86_REG_RBX, &Address));
+    OK(uc_reg_write(UC, UC_X86_REG_RBP, &Address));
+    OK(uc_hook_add(UC, &Hook, UC_HOOK_INTR, record_vector, &Vector, 1, 0));
+    Error = uc_emu_start(UC, Warm ? Code : Code + 2, End, 0, Counted ? 3 : 0);
+    OK(uc_reg_read(UC, UC_X86_REG_RIP, &PC));
+    TEST_CHECK(Error == UC_ERR_OK && Vector == (Stack ? 12 : GeneralProtection)
+               && PC == Code + 2);
+    TEST_MSG("case %u, error %u, vector %u, PC %llx", I, (unsigned)Error,
+             Vector, (unsigned long long)PC);
+    OK(uc_close(UC));
+  }
 }
 
 TEST_LIST = {

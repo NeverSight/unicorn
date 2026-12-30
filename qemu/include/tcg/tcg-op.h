@@ -7,6 +7,8 @@
  * slot, and a stop that an opcode hook asks for.
  * Modified by NeverD contributors, 2026-12-27: tcg_gen_x86_sse, tcg_gen_x86_vec
  * and their kin.
+ * Modified by NeverD contributors, 2026-12-29: tcg_gen_side_exit;
+ * tcg_gen_loop_head and tcg_gen_loop_back.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -902,6 +904,41 @@ static inline void tcg_gen_insn_start(TCGContext *tcg_ctx, target_ulong pc, targ
 #else
 # error "Unhandled number of operands to insn_start"
 #endif
+
+/**
+ * tcg_gen_side_exit() - leave the block in its middle
+ * @tb: The TranslationBlock from which we are exiting
+ * @cond: when
+ * @size: of the operands: MO_8 ... MO_64 for their lower 8 ... 64 bits
+ * @pc: what the CPU state then has at tcg_ctx->side_exit_pc
+ * @next_pc: the same where @cond does not hold
+ *
+ * The block goes on behind the operation, where @cond does not hold. The jump
+ * is linked to the block at @pc like those at the end of a block, and so has
+ * to lead to the page that this one begins in. A block that is dropped while
+ * it runs is left there both ways. Only if tcg_side_exits_left().
+ */
+void tcg_gen_side_exit(TCGContext *tcg_ctx, TranslationBlock *tb, TCGCond cond,
+                       MemOp size, TCGv a, TCGv b, target_ulong pc,
+                       target_ulong next_pc);
+
+/**
+ * tcg_gen_loop_head() - the block may turn out to be a loop
+ *
+ * In front of its first instruction. Without a tcg_gen_loop_back() it stands
+ * for nothing.
+ */
+void tcg_gen_loop_head(TCGContext *tcg_ctx);
+
+/**
+ * tcg_gen_loop_back() - jump back to where the block begins
+ *
+ * The next turn finds the registers of the guest in those of the host. What is
+ * behind the operation runs when somebody asks for a stop, and leads to the
+ * entry of the block, with all registers in the CPU state. Returns false
+ * where the block cannot have such a jump.
+ */
+bool tcg_gen_loop_back(TCGContext *tcg_ctx);
 
 /**
  * tcg_gen_exit_tb() - output exit_tb TCG operation

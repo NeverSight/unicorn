@@ -3,6 +3,9 @@
  * Include after the target's cpu.h.
  * Copyright (c) 2026 NeverD contributors
  */
+/* Modified by NeverD contributors, 2026-12-29: the result of INC and DEC on
+ * top of other flags, conditional restart after a callback and retry
+ * after a mapping repair. */
 #ifndef UC_LIVE_STATE_H
 #define UC_LIVE_STATE_H
 
@@ -146,8 +149,8 @@ static inline void uc_block_state(CPUArchState *env,
  * to. A callback that writes the flags, be it the ones it has read, or that
  * starts a run and puts the registers back, leaves other operands for the
  * same flags. The block gets its own again. Memory hooks do not need this:
- * the code around an access that has some takes the flags from the CPU
- * state (UC_MEMORY_HOOKS). */
+ * code translated with memory hooks or devices takes the flags from
+ * the CPU state (uc_has_memory_callbacks). */
 #if defined(TARGET_I386) || defined(TARGET_SPARC) ||                          \
     defined(TARGET_S390X) || defined(TARGET_M68K)
 #define UC_HAS_LAZY_FLAGS 1
@@ -155,7 +158,7 @@ static inline void uc_block_state(CPUArchState *env,
 
 typedef struct UCLazyFlags {
 #if defined(TARGET_I386)
-    target_ulong dst, src, src2;
+    target_ulong dst, src, src2, inc;
     uint32_t op;
 #elif defined(TARGET_SPARC)
     target_ulong dst, src, src2;
@@ -176,7 +179,8 @@ typedef struct UCLazyFlags {
 #ifdef UC_HAS_LAZY_FLAGS
 #if defined(TARGET_I386)
 #define UC_LAZY_FLAGS(X)                                                       \
-    X(dst, cc_dst) X(src, cc_src) X(src2, cc_src2) X(op, cc_op)
+    X(dst, cc_dst) X(src, cc_src) X(src2, cc_src2) X(inc, cc_inc)              \
+    X(op, cc_op)
 #elif defined(TARGET_SPARC64)
 #define UC_LAZY_FLAGS(X)                                                       \
     X(dst, cc_dst) X(src, cc_src) X(src2, cc_src2) X(op, cc_op) X(psr, psr)    \
@@ -202,13 +206,37 @@ bool uc_lazy_flags_changed(CPUArchState *env, const UCLazyFlags *flags);
 
 /* Leave the block that called for the PC in the CPU state. */
 QEMU_NORETURN void leave_for_new_pc(uc_engine *uc, uintptr_t retaddr);
-/* The same for the instruction itself, with the flags that a callback wrote. */
-QEMU_NORETURN void leave_to_begin_again(uc_engine *uc, uintptr_t retaddr);
+/* Restart before an access if the block cannot see the callback's flags.
+ * RESTORED means that the fault or TLB handler already has guest state. */
+void leave_to_begin_again(uc_engine *uc, uintptr_t retaddr, bool restored);
 /* Behind the callbacks of an access, with the state in front of the
  * instruction restored: leaves if one of them gave the run a new PC, or
- * stopped it where MAY_STOP allows that and the instruction can start over. */
-void leave_at_hook(uc_engine *uc, CPUArchState *env, bool may_stop,
+ * stopped it where MAY_STOP allows that and the instruction can start over.
+ * True requests a retry after the caller has finished repairing a mapping. */
+bool leave_at_hook(uc_engine *uc, CPUArchState *env, bool may_stop,
                    uintptr_t retaddr);
+
+/* Modified by NeverD contributors, 2026-12-29: retain callback flags on faults. */
+/* The caller has recorded the fault. A callback can replace both the PC
+ * and the flags. Once the instruction has been restored, restoring its
+ * lazy operation a second time would interpret the new flags as operands
+ * of the old operation. Account for the exit without rewriting them.
+ * Targets with live state still need to restore that state on a fault. */
+static inline QEMU_NORETURN void uc_exit_failed_access(uc_engine *uc,
+                                                       uintptr_t retaddr,
+                                                       bool synced)
+{
+    bool keep = uc->skip_sync_pc_on_exit;
+
+#ifdef UC_HAS_LAZY_FLAGS
+    keep |= synced;
+#endif
+    cpu_exit(uc->cpu);
+    if (keep) {
+        leave_for_new_pc(uc, retaddr);
+    }
+    cpu_loop_exit_restore(uc->cpu, retaddr);
+}
 
 /* After the state has been synchronized for a callback. */
 static inline void uc_lazy_flags_save(CPUArchState *env, UCLazyFlags *flags)
@@ -221,8 +249,8 @@ static inline void uc_lazy_flags_save(CPUArchState *env, UCLazyFlags *flags)
 #endif
 }
 
-/* When the callback has returned. True if the flags are others now, which
- * the block will not notice before it ends. */
+/* True when the callback changed the flags. The caller checks whether
+ * this block can see them before resuming the access. */
 static inline bool uc_lazy_flags_resume(CPUArchState *env,
                                         const UCLazyFlags *flags)
 {

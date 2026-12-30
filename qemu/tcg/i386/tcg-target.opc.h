@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2019 Linaro
+ * Modified by NeverD contributors, 2026-12-30: x86_lea_i64.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -19,7 +20,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  *
- * Target-specific opcodes for host vector expansion.  These will be
+ * The vector opcodes are for host vector expansion.  These will be
  * emitted by tcg_expand_vec_op.  For those familiar with GCC internals,
  * consider these to be UNSPEC with names.
  */
@@ -33,3 +34,8 @@ DEF(x86_psrldq_vec, 1, 1, 1, IMPLVEC)
 DEF(x86_vperm2i128_vec, 1, 2, 1, IMPLVEC)
 DEF(x86_punpckl_vec, 1, 2, 0, IMPLVEC)
 DEF(x86_punpckh_vec, 1, 2, 0, IMPLVEC)
+
+#ifdef TCG_TARGET_HAS_x86_lea
+/* base + (index << scale) + displacement */
+DEF(x86_lea_i64, 1, 2, 2, TCG_OPF_64BIT)
+#endif

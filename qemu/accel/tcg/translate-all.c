@@ -1,3 +1,6 @@
+/* Modified by NeverD contributors, 2026-12-29: stores into the executing block
+ * and flags written by newly installed memory callbacks. Check for code on
+ * a data TLB fill and for edits to the running block after callbacks. */
 /*
  *  Host code generation
  *
@@ -22,7 +25,12 @@
  *  the links to the blocks of a page that has been copied.
  *  Modified by NeverD contributors, 2026-12-28: every block has the same
  *  cluster; the second page of an x86 block, and requests behind the limit of
- *  its segment.
+ *  its segment; which access of generated code remembers its page where.
+ *  Modified by NeverD contributors, 2026-12-29: blocks that run go over to the
+ *  copy of their page; a block that is dropped while it runs; whether a hook
+ *  is told of all accesses, and blocks whose accesses change their way;
+ *  indirect branches that are linked; blocks with exits from the middle, their
+ *  parts, and pages whose code the program changes; a jump into a loop.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -104,7 +112,21 @@ typedef struct PageDesc {
        of lookups we do to a given page to use a bitmap */
     unsigned long *code_bitmap;
     unsigned int code_write_count;
+#ifdef TARGET_HAS_PRECISE_SMC
+    /* The stores of the guest that dropped blocks, each soon behind the one
+     * before, and where the buffer of the code was at the last of them. */
+    unsigned int code_changes;
+    uintptr_t code_changed_at;
+#endif
 } PageDesc;
+
+#ifdef TARGET_HAS_PRECISE_SMC
+/* So many changes of its code make a page one whose code changes. Two that
+ * are further apart, in bytes of generated code, have nothing to do with each
+ * other. */
+#define CODE_CHANGES_MANY 4
+#define CODE_CHANGES_NEAR (16 * KiB)
+#endif
 
 /**
  * struct page_entry - page descriptor entry
@@ -159,8 +181,12 @@ struct page_collection {
 #define PAGE_FOR_EACH_TB(pagedesc, tb, n)                       \
     TB_FOR_EACH_TAGGED((pagedesc)->first_tb, tb, n, page_next)
 
+/* The jumps to a block: here a tag is the number of an exit. */
 #define TB_FOR_EACH_JMP(head_tb, tb, n)                                 \
-    TB_FOR_EACH_TAGGED((head_tb)->jmp_list_head, tb, n, jmp_list_next)
+    for (uintptr_t next_jmp = (head_tb)->jmp_list_head;                 \
+         n = next_jmp & TB_EXIT_MASK,                                   \
+         tb = (TranslationBlock *)(next_jmp & ~(uintptr_t)TB_EXIT_MASK); \
+         next_jmp = *tb_jmp_list_next(tb, n))
 
 /* In system mode we want L1_MAP to be based on ram offsets,
    while in user mode we want it to be based on virtual addresses.  */
@@ -303,8 +329,8 @@ static int encode_search(struct uc_struct *uc, TranslationBlock *tb, uint8_t *bl
 
 /* Return the guest instruction containing this generated return
  * address. A redirect only needs its index, not a state restore. */
-static int tb_search_insn(const TranslationBlock *tb, uintptr_t searched_pc,
-                          target_ulong *data)
+static int tb_find_insn_end(const TranslationBlock *tb, uintptr_t searched_pc,
+                            target_ulong *data, uintptr_t *end)
 {
     uintptr_t host_pc = (uintptr_t)tb->tc.ptr;
     uint8_t *p = (uint8_t *)tb->tc.ptr + tb->tc.size;
@@ -324,11 +350,465 @@ static int tb_search_insn(const TranslationBlock *tb, uintptr_t searched_pc,
         }
         host_pc += decode_sleb128(&p);
         if (host_pc > searched_pc) {
+            if (end) {
+                /* Compare against unadjusted return addresses later. */
+                *end = host_pc + GETPC_ADJ;
+            }
             return i;
         }
     }
     return -1;
 }
+
+static int tb_search_insn(const TranslationBlock *tb, uintptr_t searched_pc,
+                          target_ulong *data)
+{
+    return tb_find_insn_end(tb, searched_pc, data, NULL);
+}
+
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+/*
+ * Which access asks which place for its page (CPUTLBPlace). The accesses that
+ * begin with the same registers share one: they mostly stay in the memory that
+ * these point to. A block for which that is wrong changes over. The places
+ * report when they have missed PLACE_PART times, and after PLACE_REPORTS of
+ * these the misses have cost as much as a translation: then the block that has
+ * sent the last one is translated again, and leaves all those places that have
+ * reported from it lately.
+ *
+ *  - Its accesses there get places of their own, one for those that begin with
+ *    the same address. The registers may point to several things in turn, each
+ *    of which stays where it is. The turns are counted at the new places.
+ *  - Those that find other pages again and again, as in a hash table, ask the
+ *    table at once, and so do those of a device or of a page that somebody
+ *    watches: no place ever has it. The others stay where they are, and after
+ *    PLACE_COUNTED turns the counting ends: the block is translated again.
+ *
+ * All of this is about speed only; an instruction is known by its address.
+ */
+#define PLACES_SHARED 40
+#define PLACE_PART 512   /* misses of a place until it reports them */
+#define PLACE_TRIAL 128  /* the same for one whose turns are counted */
+#define PLACE_REPORTS 8  /* so many cost as much as a translation */
+#define PLACE_PATIENCE (PLACE_PART * PLACE_REPORTS)
+#define PLACE_TURNS 12   /* a miss in fewer turns is worse than the table */
+#define PLACE_COUNTED (1 << 16) /* to count these costs as much as a translation
+                                 */
+#define PLACE_MARKS 512  /* at first; this has to be a power of two */
+#define PLACE_MARKS_MOST 16384
+
+enum {
+    PLACE_FREE,
+    PLACE_SHARED,
+    PLACE_TRIED, /* its turns are counted */
+    PLACE_KEPT,
+    PLACE_LEFT, /* free, as soon as the block has been translated again */
+};
+
+typedef struct TLBPlaceMark {
+    uint64_t pc;
+    uint32_t place; /* its offset, or TLB_PLACE_NONE for the table */
+    uint8_t rows;   /* 1 + bank and direction; 0: this mark is free */
+} TLBPlaceMark;
+
+typedef struct TLBPlaceRow {
+    uint32_t key[PLACES_SHARED];
+    uint8_t place_of_key[PLACES_SHARED];
+    uint32_t patience[TLB_PLACES];
+    uint8_t state[TLB_PLACES];
+    uint8_t trials[TLB_PLACES];
+    uint8_t keys, used, next;
+} TLBPlaceRow;
+
+struct TLBPlaceUse {
+    TLBPlaceRow row[TLB_PLACE_BANKS][2];
+    TLBPlaceMark *mark; /* made for the first change */
+    unsigned banks, marks, most_marks;
+    /* The last reports: the block, and the offset of the place */
+    struct {
+        uint64_t pc;
+        uint32_t place;
+    } report[PLACE_REPORTS * 2];
+    unsigned reports, next_report;
+    /* The block that is translated again. Its accesses at a place FROM that it
+     * leaves are told apart by the value that their registers have. */
+    struct {
+        uint64_t pc, size;
+        unsigned groups;
+        struct {
+            uint32_t from, value, place;
+        } group[16];
+    } change;
+};
+
+static TLBPlaceMark *place_mark(struct TLBPlaceUse *use, uint64_t pc,
+                                unsigned rows)
+{
+    unsigned i = ((uint32_t)(pc ^ pc >> 32) * 2654435761U >> 16) &
+                 (use->most_marks - 1);
+
+    QEMU_BUILD_BUG_ON(PLACE_MARKS_MOST > 1 << 16);
+    while (use->mark[i].rows &&
+           (use->mark[i].pc != pc || use->mark[i].rows != rows)) {
+        i = (i + 1) & (use->most_marks - 1);
+    }
+    return &use->mark[i];
+}
+
+/* Room for more marks. A quarter of it always stays free. */
+static void place_marks_grow(struct TLBPlaceUse *use)
+{
+    TLBPlaceMark *const old = use->mark;
+    const unsigned n = use->most_marks;
+    unsigned i;
+
+    use->most_marks = n ? n * 2 : PLACE_MARKS;
+    use->mark = g_new0(TLBPlaceMark, use->most_marks);
+    for (i = 0; i < n; i++) {
+        if (old[i].rows) {
+            *place_mark(use, old[i].pc, old[i].rows) = old[i];
+        }
+    }
+    g_free(old);
+}
+
+/* The number of the place at offset AT in its row */
+static unsigned place_number(uint32_t at)
+{
+    return at % sizeof(CPUTLBPlaces) / sizeof(CPUTLBPlace) % TLB_PLACES;
+}
+
+/* How many misses the place N waits for */
+static void place_waits(CPUArchState *env, int bank, bool store, unsigned n,
+                        uint32_t misses)
+{
+    CPUTLBPlace *place = &env_tlb(env)->places[bank].place[store][n];
+
+    env->uc->tcg_ctx->place_use->row[bank][store].patience[n] = misses;
+    place->left = misses;
+    place->turns = PLACE_COUNTED;
+}
+
+/* A place that nobody has: its offset. Without one the places of single
+ * blocks are given to another one as well, in turns. */
+static uint32_t place_take(CPUArchState *env, int mmu_idx, bool store,
+                           uint8_t state)
+{
+    CPUTLB *tlb = env_tlb(env);
+    CPUTLBRuns *runs = &tlb->runs[mmu_idx];
+    const int bank = runs->bank - 1;
+    CPUTLBPlace *place = tlb->places[bank].place[store];
+    TLBPlaceRow *row = &env->uc->tcg_ctx->place_use->row[bank][store];
+    unsigned n, i;
+
+    for (n = 0; n < row->used && row->state[n] != PLACE_FREE; n++) {}
+    if (n == TLB_PLACES) {
+        for (i = 0; i < TLB_PLACES; i++) {
+            n = row->next++ % TLB_PLACES;
+            if (row->state[n] != PLACE_SHARED) {
+                break;
+            }
+        }
+    } else if (n == row->used) {
+        row->used++;
+        if (n == runs->used[store]) {
+            runs->used[store]++;
+            memset(&place[n], 0, sizeof(*place));
+            place[n].behind = 7;
+            place[n].alone = place[n].armed = 1;
+        }
+    }
+    row->state[n] = state;
+    row->trials[n] = 0;
+    place_waits(env, bank, store, n,
+                state == PLACE_SHARED ? PLACE_PART : PLACE_TRIAL);
+    return (char *)&place[n] - (char *)tlb->places;
+}
+
+/* The block is translated again: where its access goes that was at the place
+ * AT. The address begins with the VALUE-th content of its registers. */
+static uint32_t place_again(CPUArchState *env, int mmu_idx, bool store,
+                            uint32_t at, uint32_t value)
+{
+    struct TLBPlaceUse *use = env->uc->tcg_ctx->place_use;
+    const int bank = at / sizeof(CPUTLBPlaces);
+    TLBPlaceRow *row = &use->row[bank][store];
+    const unsigned n = place_number(at);
+    const CPUTLBPlace *place = &env_tlb(env)->places[bank].place[store][n];
+    const uint32_t misses = row->patience[n] - place->left;
+    unsigned i;
+
+    switch (row->state[n]) {
+    case PLACE_TRIED:
+        if ((PLACE_COUNTED - place->turns) / PLACE_TURNS >=
+            MAX(misses, PLACE_TRIAL)) {
+            row->state[n] = PLACE_KEPT;
+            place_waits(env, bank, store, n, PLACE_PATIENCE << 4);
+            return at;
+        }
+        if (misses < PLACE_TRIAL) {
+            return at;
+        }
+        row->state[n] = PLACE_LEFT;
+        /* fall through */
+    case PLACE_LEFT:
+        return TLB_PLACE_NONE;
+    case PLACE_KEPT:
+        return at;
+    default:
+        for (i = 0; use->report[i].place != at ||
+                    use->report[i].pc != use->change.pc; i++) {
+            if (i == ARRAY_SIZE(use->report) - 1) {
+                return at; /* It is the right one here, or not a bad one. */
+            }
+        }
+        for (i = 0; i < use->change.groups; i++) {
+            if (use->change.group[i].from == at &&
+                use->change.group[i].value == value) {
+                return use->change.group[i].place;
+            }
+        }
+        if (i < ARRAY_SIZE(use->change.group)) {
+            use->change.group[i].from = at;
+            use->change.group[i].value = value;
+            at = place_take(env, mmu_idx, store, PLACE_TRIED);
+            use->change.group[i].place = at;
+            use->change.groups++;
+        }
+        return at;
+    }
+}
+
+/* Whether a hook is told of all loads, or of all stores: then no page is one
+ * that a place can have. */
+static bool all_are_told(const struct uc_struct *uc, bool store)
+{
+    const struct list_item *item[2];
+    int i;
+
+    if (!(uc->hook_mask & UC_MEMORY_HOOKS)) {
+        return false;
+    }
+    item[0] = uc->hook[store ? UC_HOOK_MEM_WRITE_IDX
+                             : UC_HOOK_MEM_READ_IDX].head;
+    item[1] = uc->hook[store ? UC_HOOK_MEM_WRITE_AFTER_IDX
+                             : UC_HOOK_MEM_READ_AFTER_IDX].head;
+    for (i = 0; i < 2; i++) {
+        for (; item[i]; item[i] = item[i]->next) {
+            const struct hook *hook = item[i]->data;
+
+            if (!hook->to_delete && hook->span == UINT64_MAX) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/*
+ * The place that an access of generated code asks for its page: the offset
+ * from the first one, or TLB_PLACE_NONE if it asks the table at once. KEY
+ * stands for the registers that the address is made of, VALUE for what they
+ * hold, PC is the address of the instruction. The access has BEHIND bytes
+ * behind its first one. *COUNTS: it counts its turns.
+ */
+uint32_t tlb_place_for(CPUArchState *env, int mmu_idx, bool store,
+                       uint32_t behind, uint32_t key, uint32_t value,
+                       uint64_t pc, bool *counts)
+{
+    CPUTLB *tlb = env_tlb(env);
+    TCGContext *s = env->uc->tcg_ctx;
+    struct TLBPlaceUse *use = s->place_use;
+    TLBPlaceMark *mark = NULL;
+    CPUTLBPlace *place;
+    TLBPlaceRow *row;
+    unsigned i, rows;
+    uint32_t at;
+    int bank;
+
+    *counts = false;
+    if (s->told[store]) {
+        return TLB_PLACE_NONE;
+    }
+    if (use == NULL) {
+        use = s->place_use = g_new0(struct TLBPlaceUse, 1);
+    }
+    if (tlb->runs[mmu_idx].bank == 0) {
+        if (use->banks == TLB_PLACE_BANKS) {
+            return TLB_PLACE_NONE;
+        }
+        tlb->runs[mmu_idx].bank = TLB_PLACE_BANKS - use->banks++;
+    }
+    bank = tlb->runs[mmu_idx].bank - 1;
+    row = &use->row[bank][store];
+    rows = 1 + bank * 2 + store;
+
+    if (use->mark) {
+        mark = place_mark(use, pc, rows);
+    }
+    if (mark && mark->rows) {
+        at = mark->place;
+    } else {
+        for (i = 0; i < row->keys && row->key[i] != key; i++) {}
+        if (i == PLACES_SHARED) {
+            i = (key ^ key >> 12) % PLACES_SHARED;
+        } else if (i == row->keys) {
+            row->key[i] = key;
+            row->place_of_key[i] =
+                place_number(place_take(env, mmu_idx, store, PLACE_SHARED));
+            row->keys++;
+        }
+        at = (char *)&tlb->places[bank].place[store][row->place_of_key[i]] -
+             (char *)tlb->places;
+    }
+    if (pc - use->change.pc < use->change.size && at != TLB_PLACE_NONE &&
+        (mark->rows || use->marks < use->most_marks * 3 / 4)) {
+        const uint32_t now = place_again(env, mmu_idx, store, at, value);
+
+        if (now != at) {
+            use->marks += mark->rows == 0;
+            mark->pc = pc;
+            mark->rows = rows;
+            mark->place = at = now;
+        }
+    }
+    if (at != TLB_PLACE_NONE) {
+        place = &tlb->places[bank].place[store][place_number(at)];
+        if (place->behind < behind) {
+            /* The older code that asks here can go on to do so. */
+            place->behind = behind;
+            place->room = 0;
+        }
+        *counts = row->state[place_number(at)] == PLACE_TRIED;
+    }
+    return at;
+}
+
+/* The accesses of TB get other places, see place_again(). */
+static void place_change(TCGContext *s, TranslationBlock *tb)
+{
+    struct TLBPlaceUse *use = s->place_use;
+    unsigned i, j;
+
+    if (use->marks >= use->most_marks / 2 &&
+        use->most_marks < PLACE_MARKS_MOST) {
+        place_marks_grow(use);
+    }
+    if (use->marks >= use->most_marks * 3 / 4) {
+        return;
+    }
+    for (i = 0; i < TLB_PLACE_BANKS * 2; i++) {
+        TLBPlaceRow *r = &use->row[i / 2][i % 2];
+
+        for (j = 0; j < r->used; j++) {
+            if (r->state[j] == PLACE_LEFT) {
+                r->state[j] = PLACE_FREE;
+            }
+        }
+    }
+    use->change.pc = tb->pc;
+    use->change.size = tb->size;
+    use->change.groups = 0;
+    tb_phys_invalidate(s, tb, -1);
+}
+
+/* Hooks would be told of a block that is translated again. */
+static bool places_may_change(const struct uc_struct *uc)
+{
+    return !(uc->hook_mask &
+             (UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE)));
+}
+
+/* Generated code has counted PLACE_COUNTED turns at a place. FROM[4] is the
+ * return address of its call, in front of the jump back into the block. */
+void tlb_place_counted(CPUArchState *env, uint32_t at, const uintptr_t *from)
+{
+    TCGContext *s = env->uc->tcg_ctx;
+    const uintptr_t back = from[4] + 5 + ldl_he_p((void *)(from[4] + 1));
+    TranslationBlock *tb = tcg_tb_lookup(s, back);
+
+    if (tb && !(tb_cflags(tb) & CF_INVALID) && places_may_change(env->uc)) {
+        place_change(s, tb);
+    }
+}
+
+/* Generated code has missed many a page at the place at offset AT, or has met
+ * pages there that are not plain. FROM is the return address of its call on
+ * the stack, in front of the jump back into the block; or that of
+ * tcg_out_find_page_saved(), and the other behind the three registers that it
+ * has saved. */
+void tlb_place_missed(CPUArchState *env, uint32_t at, const uintptr_t *from)
+{
+    struct uc_struct *uc = env->uc;
+    TCGContext *s = uc->tcg_ctx;
+    struct TLBPlaceUse *use = s->place_use;
+    const unsigned n = place_number(at);
+    const int bank = at / sizeof(CPUTLBPlaces);
+    const bool store =
+        at % sizeof(CPUTLBPlaces) >= offsetof(CPUTLBPlaces, place[1]);
+    TLBPlaceRow *row = &use->row[bank][store];
+    CPUTLBPlace *place = &env_tlb(env)->places[bank].place[store][n];
+    const uint32_t misses = row->patience[n];
+    const bool saved = from[0] - (uintptr_t)s->find_page[store][1] < 32;
+    const uintptr_t retaddr = from[saved ? 4 : 0];
+    const uintptr_t found = retaddr + 6 + ldl_he_p((void *)(retaddr + 2));
+    TranslationBlock *tb = tcg_tb_lookup(s, found);
+    bool bad = false;
+    unsigned i;
+
+    if (tb == NULL || !places_may_change(uc)) {
+        place_waits(env, bank, store, n, PLACE_PATIENCE);
+        return;
+    }
+    if (row->state[n] == PLACE_KEPT) {
+        /* It was right to give them this place, but times change. */
+        row->state[n] = PLACE_TRIED;
+        place_waits(env, bank, store, n, PLACE_TRIAL);
+    } else if (row->state[n] != PLACE_TRIED) {
+        bad = true;
+        place_waits(env, bank, store, n, PLACE_PART);
+    } else if ((PLACE_COUNTED - place->turns) / PLACE_TURNS < misses) {
+        bad = true;
+        row->patience[n] += PLACE_TRIAL;
+        place->left = PLACE_TRIAL;
+    } else {
+        row->trials[n] = MIN(row->trials[n] + 1, 15);
+        place_waits(env, bank, store, n, PLACE_PATIENCE << row->trials[n]);
+        if (row->trials[n] == 1) {
+            /* The counting costs less than a translation so far. */
+            return;
+        }
+        row->state[n] = PLACE_KEPT;
+    }
+    if (bad) {
+        i = use->next_report++ % ARRAY_SIZE(use->report);
+        use->report[i].pc = tb->pc;
+        use->report[i].place = at;
+    }
+    if ((tb_cflags(tb) & CF_INVALID) ||
+        (bad && ++use->reports < PLACE_REPORTS)) {
+        return;
+    }
+    use->reports = 0;
+    place_change(s, tb);
+}
+
+void tlb_places_free(TCGContext *s)
+{
+    if (s->place_use) {
+        g_free(s->place_use->mark);
+        g_free(s->place_use);
+    }
+}
+
+/* The block at PC has been translated. */
+static void place_change_ends(TCGContext *s, uint64_t pc)
+{
+    if (s->place_use && s->place_use->change.pc == pc) {
+        s->place_use->change.size = 0;
+    }
+}
+#endif
 
 #ifdef TARGET_I386
 /* Whether the instruction at host_pc addresses its memory operand through
@@ -378,6 +858,9 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
     if (i < 0) {
         return -1;
     }
+    if (reset_icount) {
+        tb_note_exit(cpu, searched_pc);
+    }
     if (reset_icount && (tb_cflags(tb) & CF_USE_ICOUNT)) {
         /* Reset the cycle counter to the start of the block
            and shift if to the number of actually executed instructions */
@@ -388,6 +871,14 @@ static int cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
          * instruction i. The attempt at it counts, as with a count hook, or
          * a run would not end whose callback lets a fault be repeated. */
         cpu->uc->emu_counter -= num_insns - i - 1;
+#ifdef TARGET_I386
+        /* A store leaving at its successor's exit check has not
+         * attempted that successor yet. */
+        if (uc_smc_pending(cpu->uc) && searched_pc >= cpu->uc->smc_end &&
+            !cpu->uc->invalid_error) {
+            cpu->uc->emu_counter--;
+        }
+#endif
     }
     if (!reset_icount && !(tb_cflags(tb) & (CF_NOCACHE | CF_INVALID))) {
         uintptr_t retaddr = searched_pc;
@@ -530,6 +1021,41 @@ static inline PageDesc *page_find(struct uc_struct *uc, tb_page_addr_t index)
 {
     return page_find_alloc(uc, index, 0);
 }
+
+/* A data TLB fill may precede the first translation of this page.
+ * tb_page_add() protects all its existing translations at that point. */
+bool tb_page_has_code(struct uc_struct *uc, tb_page_addr_t addr)
+{
+    const PageDesc *p = page_find(uc, addr >> TARGET_PAGE_BITS);
+
+    return p && p->first_tb;
+}
+
+#ifdef TARGET_HAS_PRECISE_SMC
+/* A store of the guest has dropped a block that has code on the page P. */
+static void page_code_changed(struct uc_struct *uc, PageDesc *p)
+{
+    const uintptr_t now = (uintptr_t)uc->tcg_ctx->code_gen_ptr;
+
+    if (now - p->code_changed_at > CODE_CHANGES_NEAR) {
+        p->code_changes = 0;
+    }
+    p->code_changes++;
+    p->code_changed_at = now;
+}
+
+/* Whether the guest changes the code on the page of ADDR again and again. The
+ * blocks that it runs meanwhile end at their first branch: the longer ones
+ * have more that can change, and take longer to make again. */
+static bool page_code_changes(struct uc_struct *uc, tb_page_addr_t addr)
+{
+    const PageDesc *p = page_find(uc, addr >> TARGET_PAGE_BITS);
+
+    return p && p->code_changes >= CODE_CHANGES_MANY &&
+           (uintptr_t)uc->tcg_ctx->code_gen_ptr - p->code_changed_at <=
+               CODE_CHANGES_NEAR;
+}
+#endif
 
 static void page_lock_pair(struct uc_struct *uc, PageDesc **ret_p1, tb_page_addr_t phys1,
                            PageDesc **ret_p2, tb_page_addr_t phys2, int alloc);
@@ -1355,7 +1881,14 @@ static void uc_tb_recheck(struct uc_struct *uc)
     if (!uc->nested_level &&
         (made_again || tcg_code_size(s) > UC_KEPT_CODE_MAX ||
          uc->tb_epoch == UINT32_MAX)) {
+        struct hook *hook;
+        HOOK_FOREACH_VAR_DECLARE;
+
         uc_tb_flush(uc);
+        /* All surviving code hooks predate the new blocks. */
+        HOOK_FOREACH(uc, hook, UC_HOOK_CODE) {
+            hook->code_epoch = 0;
+        }
         uc->tb_epoch = uc->tb_flush_epoch = uc->tb_state_epoch = 0;
         return;
     }
@@ -1487,6 +2020,16 @@ struct trace_change {
     const struct hook *hook;
 };
 
+/* Whether HOOK is told of new blocks and of nothing else that is in the code
+ * of a block. Only those that go on behind a branch are in its way: they have
+ * others in them, which it would never hear of. */
+static inline bool new_blocks_only(const struct hook *hook)
+{
+    return (hook->type & UC_HOOK_EDGE_GENERATED) &&
+           !(hook->type & (UC_HOOK_CODE | UC_HOOK_BLOCK | UC_HOOK_BLOCK_ICOUNT |
+                           UC_HOOK_TCG_OPCODE));
+}
+
 /* Invalidation unlinks chains and removes the TB from the page and jump
  * tables. The host-PC tree itself stays intact until a flush. */
 static gboolean invalidate_trace_tb(gpointer key, gpointer value, gpointer data)
@@ -1499,12 +2042,16 @@ static gboolean invalidate_trace_tb(gpointer key, gpointer value, gpointer data)
     if (tb_cflags(tb) & (CF_INVALID | CF_NOCACHE)) {
         return false;
     }
+    if (new_blocks_only(hook) && !tb->nb_side_exits) {
+        return false;
+    }
     /* A code observer may start inside the TB. Subtract in guest width
      * so the final byte of an interval cannot overflow the comparison. */
     target_ulong first = tb->pc - tb_code_before(tb);
     if (hook->begin > hook->end ||
         (tb->pc >= hook->begin && tb->pc <= hook->end) ||
-        ((hook->type & (UC_HOOK_CODE | UC_HOOK_TCG_OPCODE)) &&
+        ((tb->nb_side_exits ||
+          (hook->type & (UC_HOOK_CODE | UC_HOOK_TCG_OPCODE))) &&
          (tb_covers_code(tb, hook->begin) ||
           (first >= hook->begin && first <= hook->end)))) {
         tb_phys_invalidate(change->tcg, tb, -1);
@@ -1520,7 +2067,8 @@ static void uc_invalidate_trace(struct uc_struct *uc, const struct hook *hook)
     if (!tcg_nb_tbs(change.tcg)) {
         return;
     }
-    if (!uc->nested_level && hook->begin > hook->end) {
+    if (!uc->nested_level && hook->begin > hook->end &&
+        !new_blocks_only(hook)) {
         uc_tb_flush(uc);
         return;
     }
@@ -1547,6 +2095,11 @@ static void uc_invalidate_exit(struct uc_struct *uc, uint64_t exit_pc)
 static TranslationBlock *requested_tb(struct uc_struct *uc,
                                       TranslationBlock *tb)
 {
+    if (tb && tb->nb_side_exits) {
+        /* The size that is asked for ends at the first branch. */
+        tb_phys_invalidate(uc->tcg_ctx, tb, -1);
+        return NULL;
+    }
 #ifdef UC_X86_BAKED_EXIT_CHECK
     if (tb && (tb_cflags(tb) & CF_UC_EXIT)) {
         /* It has the halt of some run in it, and no run is under way. */
@@ -1944,10 +2497,25 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
 #ifdef TARGET_I386
     cpu->uc->tcg_ctx->x86_page_targets = NULL;
 #endif
+#ifdef TARGET_HAS_PRECISE_SMC
+    cpu->uc->tcg_ctx->dropped = NULL;
+    cpu->uc->tcg_ctx->dropped_go = false;
+#endif
     tcg_region_reset_all(cpu->uc->tcg_ctx);
     cpu->uc->tb_copies_used = 0;
     /* No block survives to be given back. */
     cpu->uc->tcg_ctx->uc_pending_tb = NULL;
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    /* The places can be given out anew. The MMU modes keep their banks. */
+    if (cpu->uc->tcg_ctx->place_use) {
+        struct TLBPlaceUse *use = cpu->uc->tcg_ctx->place_use;
+        const unsigned banks = use->banks;
+
+        g_free(use->mark);
+        memset(use, 0, sizeof(*use));
+        use->banks = banks;
+    }
+#endif
     /* XXX: flush processor icache at this point if cache flush is
        expensive */
     cpu->uc->tcg_ctx->tb_ctx.tb_flush_count = cpu->uc->tcg_ctx->tb_ctx.tb_flush_count + 1;
@@ -2024,6 +2592,9 @@ static bool tb_flush_nested(struct uc_struct *uc)
         }
         tcg_tb_remove(s, tb);
     }
+#ifdef TARGET_HAS_PRECISE_SMC
+    tb_forget_dropped(uc, NULL);
+#endif
     g_free(behind.blocks);
     cpu_tb_jmp_cache_clear(uc->cpu);
     tcg_code_reset_to(s, behind.mark);
@@ -2062,14 +2633,14 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
     uintptr_t *pprev;
     int n;
 
-    /* mark the LSB of jmp_dest[] so that no further jumps can be inserted */
-    ptr = atomic_or_fetch(&orig->jmp_dest[n_orig], 1);
+    /* mark the LSB of jmp_dest so that no further jumps can be inserted */
+    ptr = atomic_or_fetch(tb_jmp_dest(orig, n_orig), 1);
     dest = (TranslationBlock *)(ptr & ~1);
     if (dest == NULL) {
         return;
     }
 
-    ptr_locked = orig->jmp_dest[n_orig];
+    ptr_locked = *tb_jmp_dest(orig, n_orig);
     if (ptr_locked != ptr) {
         /*
          * The only possibility is that the jump was unlinked via
@@ -2086,11 +2657,11 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
     pprev = &dest->jmp_list_head;
     TB_FOR_EACH_JMP(dest, tb, n) {
         if (tb == orig && n == n_orig) {
-            *pprev = tb->jmp_list_next[n];
-            /* no need to set orig->jmp_dest[n]; setting the LSB was enough */
+            *pprev = *tb_jmp_list_next(tb, n);
+            /* no need to set orig's jmp_dest; setting the LSB was enough */
             return;
         }
-        pprev = &tb->jmp_list_next[n];
+        pprev = tb_jmp_list_next(tb, n);
     }
     g_assert_not_reached();
 }
@@ -2099,8 +2670,22 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
    another TB */
 static inline void tb_reset_jump(TranslationBlock *tb, int n)
 {
-    uintptr_t addr = (uintptr_t)((char *)tb->tc.ptr + tb->jmp_reset_offset[n]);
+    const uint32_t offset =
+        n < TB_EXIT_SIDE ? tb->jmp_reset_offset[n]
+                         : tb->side_exits[n - TB_EXIT_SIDE].jmp_reset_offset;
+    uintptr_t addr = (uintptr_t)((char *)tb->tc.ptr + offset);
     tb_set_jmp_target(tb, n, addr);
+}
+
+/* The jump N out of TB leads to a lookup of the next block again. */
+static inline void tb_unlink_exit(TranslationBlock *tb, int n)
+{
+    tb_reset_jump(tb, n);
+#ifdef TARGET_I386
+    if (!n) {
+        tb->x86_dispatch_ready = false;
+    }
+#endif
 }
 
 /* remove any jumps to the TB */
@@ -2110,28 +2695,84 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
     int n;
 
     TB_FOR_EACH_JMP(dest, tb, n) {
-        tb_reset_jump(tb, n);
-#ifdef TARGET_I386
-        if (!n) {
-            tb->x86_dispatch_ready = false;
-        }
-#endif
-        atomic_and(&tb->jmp_dest[n], (uintptr_t)NULL | 1);
+        tb_unlink_exit(tb, n);
+        atomic_and(tb_jmp_dest(tb, n), (uintptr_t)NULL | 1);
         /* No need to clear the list entry; setting the dest ptr is enough */
     }
     dest->jmp_list_head = (uintptr_t)NULL;
 }
 
+#ifdef TARGET_HAS_PRECISE_SMC
+static void tb_page_add(struct uc_struct *uc, PageDesc *p, TranslationBlock *tb,
+                        unsigned int n, tb_page_addr_t page_addr);
+
+/* Makes TB a block of the copy at TO of the pages it has been made from, those
+ * of them that lie between START and END. */
+static void tb_move_pages(struct uc_struct *uc, TranslationBlock *tb,
+                          tb_page_addr_t start, tb_page_addr_t end,
+                          tb_page_addr_t to)
+{
+    struct qht *table = &uc->tcg_ctx->tb_ctx.htable;
+    const bool hashed = !(tb_cflags(tb) & (CF_NOCACHE | CF_INVALID));
+    bool moves[2];
+    unsigned n;
+
+    if ((tb_cflags(tb) & CF_INVALID) && (tb_cflags(tb) & CF_NOCACHE)) {
+        return;
+    }
+    for (n = 0; n < 2; n++) {
+        moves[n] = tb->page_addr[n] >= start && tb->page_addr[n] < end;
+    }
+    if (moves[0] && hashed) {
+        qht_remove(table, tb, tb->hash);
+    }
+    /* Both can be the same page. */
+    for (n = 0; n < 2; n++) {
+        if (moves[n]) {
+            PageDesc *p = page_find(uc, tb->page_addr[n] >> TARGET_PAGE_BITS);
+
+            tb_page_remove(p, tb);
+            invalidate_page_bitmap(p);
+        }
+    }
+    for (n = 0; n < 2; n++) {
+        if (moves[n]) {
+            const tb_page_addr_t page = tb->page_addr[n] - start + to;
+
+            tb_page_add(uc, page_find_alloc(uc, page >> TARGET_PAGE_BITS, 1),
+                        tb, n, page);
+        }
+    }
+    if (moves[0] && hashed) {
+        void *existing = NULL;
+
+        tb->hash = tb_hash_func(
+            tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK), tb->pc, tb->flags,
+            tb_cflags(tb) & CF_HASH_MASK, tb->trace_vcpu_dstate);
+        qht_insert(uc, table, tb, tb->hash, &existing);
+    }
+}
+#endif
+
 /* The blocks stay, since they are right again when a restore brings the pages
  * back. The TLB flush of the copy has cleared the jump cache. */
 void tb_unlink_pages(struct uc_struct *uc, tb_page_addr_t start,
-                     tb_page_addr_t end)
+                     tb_page_addr_t end, tb_page_addr_t to, uintptr_t retaddr)
 {
     const bool locked = tb_exec_is_locked(uc);
+    tb_page_addr_t page;
+#ifdef TARGET_HAS_PRECISE_SMC
+    /* But a block that runs, or waits for a callback, goes on on the copy. What
+     * is written there, now or by a later store of its own, can be the rest of
+     * it. Nobody knows which ones wait: then all of the page go over. */
+    TranslationBlock *running =
+        retaddr ? tcg_tb_lookup(uc->tcg_ctx, retaddr) : NULL;
+    const bool waits = uc->nested_level > (retaddr || uc->interpreting);
+#endif
 
     tb_exec_unlock(uc);
-    for (; start < end; start += TARGET_PAGE_SIZE) {
-        const PageDesc *p = page_find(uc, start >> TARGET_PAGE_BITS);
+    for (page = start; page < end; page += TARGET_PAGE_SIZE) {
+        const PageDesc *p = page_find(uc, page >> TARGET_PAGE_BITS);
         TranslationBlock *tb;
         int n;
 
@@ -2141,7 +2782,18 @@ void tb_unlink_pages(struct uc_struct *uc, tb_page_addr_t start,
         PAGE_FOR_EACH_TB(p, tb, n) {
             tb_jmp_unlink(tb);
         }
+#ifdef TARGET_HAS_PRECISE_SMC
+        while (waits && p->first_tb) {
+            tb = (TranslationBlock *)(p->first_tb & ~(uintptr_t)1);
+            tb_move_pages(uc, tb, start, end, to);
+        }
+#endif
     }
+#ifdef TARGET_HAS_PRECISE_SMC
+    if (running) {
+        tb_move_pages(uc, running, start, end, to);
+    }
+#endif
     tb_exec_change(uc, locked);
 }
 
@@ -2170,6 +2822,17 @@ void x86_unlink_pages(CPUState *cpu)
 }
 #endif
 
+/* Takes TB off the lists of the blocks that its pages have. */
+static void tb_leave_pages(struct uc_struct *uc, TranslationBlock *tb)
+{
+    for (int n = 0; n < 2 && tb->page_addr[n] != -1; n++) {
+        PageDesc *p = page_find(uc, tb->page_addr[n] >> TARGET_PAGE_BITS);
+
+        tb_page_remove(p, tb);
+        invalidate_page_bitmap(p);
+    }
+}
+
 /*
  * In user-mode, call with mmap_lock held.
  * In !user-mode, if @rm_from_page_list is set, call with the TB's pages'
@@ -2179,10 +2842,16 @@ static void do_tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, boo
 {
     CPUState *cpu = tcg_ctx->uc->cpu;
     struct uc_struct *uc = tcg_ctx->uc;
-    PageDesc *p;
     uint32_t h;
     tb_page_addr_t phys_pc;
     bool code_gen_locked;
+#ifdef TARGET_HAS_PRECISE_SMC
+    /* A block of one instruction has nothing behind its store. */
+    const bool may_run = rm_from_page_list && uc->nested_level &&
+                         !(tb_cflags(tb) & CF_NOCACHE);
+#else
+    const bool may_run = false;
+#endif
 
     assert_memory_lock();
     code_gen_locked = tb_exec_is_locked(uc);
@@ -2202,15 +2871,8 @@ static void do_tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, boo
     }
 
     /* remove the TB from the page list */
-    if (rm_from_page_list) {
-        p = page_find(tcg_ctx->uc, tb->page_addr[0] >> TARGET_PAGE_BITS);
-        tb_page_remove(p, tb);
-        invalidate_page_bitmap(p);
-        if (tb->page_addr[1] != -1) {
-            p = page_find(tcg_ctx->uc, tb->page_addr[1] >> TARGET_PAGE_BITS);
-            tb_page_remove(p, tb);
-            invalidate_page_bitmap(p);
-        }
+    if (rm_from_page_list && !may_run) {
+        tb_leave_pages(uc, tb);
     }
 
     /* remove the TB from the hash list */
@@ -2219,15 +2881,41 @@ static void do_tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, boo
         cpu->tb_jmp_cache[h] = NULL;
     }
 
-    /* suppress this TB from the two jump lists */
-    tb_remove_from_jmp_list(tb, 0);
-    tb_remove_from_jmp_list(tb, 1);
+    /* suppress this TB from the jump lists of its exits */
+    for (unsigned n = 0; n < TB_EXIT_SIDE + tb->nb_side_exits; n++) {
+        /* TB can be the block that runs, and a callback has dropped it, or
+         * the engine for reasons of its own. Then it goes on to its end, and
+         * the block behind it can be dropped as well before that, or even
+         * lose its place in the buffer. Nobody would tell TB. */
+        if (uc->nested_level && (*tb_jmp_dest(tb, n) & ~(uintptr_t)1)) {
+            tb_unlink_exit(tb, n);
+        }
+        tb_remove_from_jmp_list(tb, n);
+    }
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    /* Without exits in its middle such a block would end at its next branch:
+     * there it is left. */
+    for (unsigned n = 0; uc->nested_level && n < tb->nb_side_exits; n++) {
+        if (tb->side_exits[n].next_offset) {
+            tb_target_leave_at((uintptr_t)tb->tc.ptr +
+                               tb->side_exits[n].next_offset);
+        }
+    }
+#endif
 
     /* suppress any remaining jumps to this TB */
     tb_jmp_unlink(tb);
 
     tcg_ctx->tb_phys_invalidate_count = tcg_ctx->tb_phys_invalidate_count + 1;
 
+    if (may_run) {
+        /* If TB goes on, it may write over its own next instructions: that
+         * is found by the lists of its pages. */
+        tb->jmp_list_next[0] = (uintptr_t)tcg_ctx->dropped;
+        tcg_ctx->dropped = tb;
+        tcg_ctx->dropped_go = true;
+        uc->code_page_desc = NULL;
+    }
     tb_exec_change(uc, code_gen_locked);
 }
 
@@ -2235,6 +2923,31 @@ static void tb_phys_invalidate__locked(TCGContext *tcg_ctx, TranslationBlock *tb
 {
     do_tb_phys_invalidate(tcg_ctx, tb, true);
 }
+
+#ifdef TARGET_HAS_PRECISE_SMC
+/* Takes the dropped blocks that no run can be in off the lists of their pages.
+ * RUNNING is the one that runs, or NULL. The runs around this one may go on
+ * with those that are older than it. */
+void tb_forget_dropped(struct uc_struct *uc, const TranslationBlock *running)
+{
+    TCGContext *s = uc->tcg_ctx;
+    const void *mark = uc->nested_level > 1 ? uc->nested_code : NULL;
+    TranslationBlock *tb = s->dropped, *next;
+
+    s->dropped = NULL;
+    s->dropped_go = false;
+    for (; tb; tb = next) {
+        next = (TranslationBlock *)tb->jmp_list_next[0];
+        if (tb != running && (const void *)tb >= mark) {
+            tb_leave_pages(uc, tb);
+        } else {
+            s->dropped_go |= tb == running;
+            tb->jmp_list_next[0] = (uintptr_t)s->dropped;
+            s->dropped = tb;
+        }
+    }
+}
+#endif
 
 /* invalidate one TB
  *
@@ -2251,10 +2964,8 @@ void tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, tb_page_addr_
     }
 }
 
-/* Whether the bytes TB was made from are the ones in memory, and the hooks
- * and the state its translator looked at the ones there are. */
-static bool tb_code_is_current(struct uc_struct *uc,
-                               const TranslationBlock *tb)
+/* A hook change alone does not change the bytes of the running block. */
+static bool tb_bytes_match(struct uc_struct *uc, const TranslationBlock *tb)
 {
     const unsigned before = tb_code_before(tb);
     const unsigned len = before + tb_code_span(tb);
@@ -2262,7 +2973,7 @@ static bool tb_code_is_current(struct uc_struct *uc,
     const unsigned first = MIN(len, TARGET_PAGE_SIZE - offset);
     const uint8_t *copy, *page;
 
-    if (!tb->code_copy || tb->made_at < uc->tb_state_epoch) {
+    if (!tb->code_copy) {
         return false;
     }
     copy = uc->tb_copies + tb->code_copy - 1;
@@ -2276,6 +2987,13 @@ static bool tb_code_is_current(struct uc_struct *uc,
         return page && !memcmp(page, copy + first, len - first);
     }
     return true;
+}
+
+/* Reuse also requires the state and hooks the translator saw. */
+static bool tb_code_is_current(struct uc_struct *uc,
+                               const TranslationBlock *tb)
+{
+    return tb->made_at >= uc->tb_state_epoch && tb_bytes_match(uc, tb);
 }
 
 /* A block that is known to hold the code in memory is linked to such
@@ -2300,11 +3018,12 @@ bool tb_check_code(struct uc_struct *uc, TranslationBlock *tb)
         tb_phys_invalidate(uc->tcg_ctx, tb, -1);
     }
     while (n) {
-        const TranslationBlock *from = todo[--n];
+        TranslationBlock *from = todo[--n];
 
-        for (unsigned exit = 0; exit < 2; ++exit) {
+        for (unsigned exit = 0; exit < TB_EXIT_SIDE + from->nb_side_exits;
+             ++exit) {
             TranslationBlock *to =
-                (TranslationBlock *)(from->jmp_dest[exit] & ~(uintptr_t)1);
+                (TranslationBlock *)(*tb_jmp_dest(from, exit) & ~(uintptr_t)1);
 
             if (!to || to->checked_at >= uc->tb_flush_epoch) {
                 continue;
@@ -2405,8 +3124,8 @@ bool tb_page_code_free_range(struct uc_struct *uc, tb_page_addr_t addr,
  * Called with mmap_lock held for user-mode emulation.
  * Called with @p->lock held in !user-mode.
  */
-static inline void tb_page_add(struct uc_struct *uc, PageDesc *p, TranslationBlock *tb,
-                               unsigned int n, tb_page_addr_t page_addr)
+static void tb_page_add(struct uc_struct *uc, PageDesc *p, TranslationBlock *tb,
+                        unsigned int n, tb_page_addr_t page_addr)
 {
     bool page_already_protected;
 
@@ -2565,6 +3284,32 @@ static void tb_save_code(struct uc_struct *uc, TranslationBlock *tb,
     tb->code_copy = copy - uc->tb_copies + 1;
 }
 
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+/* Puts the exits in the middle of a block behind its search data, which takes
+ * SIZE bytes at DATA. Returns how many bytes both take, or -1. */
+static int tb_save_side_exits(const TCGContext *s, TranslationBlock *tb,
+                              uint8_t *data, int size)
+{
+    TBSideExit *exits =
+        (TBSideExit *)ROUND_UP((uintptr_t)data + size, sizeof(uintptr_t));
+    const unsigned n = s->nb_side_exits;
+
+    if (unlikely((void *)(exits + n) > s->code_gen_highwater)) {
+        return -1;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        exits[i].jmp_list_next = 0;
+        exits[i].jmp_dest = 0;
+        exits[i].jmp_insn_offset = s->side_exits[i].jmp_insn_offset;
+        exits[i].jmp_reset_offset = s->side_exits[i].jmp_reset_offset;
+        exits[i].next_offset = s->side_exits[i].next_offset;
+    }
+    tb->side_exits = exits;
+    tb->nb_side_exits = n;
+    return (uint8_t *)(exits + n) - data;
+}
+#endif
+
 /* Called with mmap_lock held for user mode emulation.  */
 TranslationBlock *tb_gen_code(CPUState *cpu,
                               target_ulong pc, target_ulong cs_base,
@@ -2585,12 +3330,6 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     const uint32_t api_epoch = cpu->uc->api_epoch;
 
     note_translator_state(cpu->uc);
-#if defined(TARGET_I386) || defined(TARGET_M68K) || defined(TARGET_S390X) ||  \
-    defined(TARGET_SPARC)
-    if (!(cpu->uc->hook_mask & UC_MEMORY_HOOKS)) {
-        cpu->uc->unwatched_flags = true;
-    }
-#endif
     assert_memory_lock();
 #ifdef HAVE_PTHREAD_JIT_PROTECT
     tb_exec_unlock(cpu->uc);
@@ -2675,6 +3414,10 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tb->cs_base = cs_base;
     tb->flags = flags;
     tb->cflags = cflags;
+#ifdef UC_HAS_LAZY_FLAGS
+    tb->unwatched = !uc_has_memory_callbacks(cpu->uc);
+    cpu->uc->unwatched_blocks |= tb->unwatched;
+#endif
     tb->trace_vcpu_dstate = *cpu->trace_dstate;
     tcg_ctx->tb_cflags = cflags;
  tb_overflow:
@@ -2683,6 +3426,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tb->x86_loop_icount = 0;
     tb->x86_loop_before = 0;
     tb->x86_register_jump = 0;
+    tb->x86_learned_exit = false;
     tb->x86_dispatch_reg = 0;
     tcg_ctx->x86_dispatch_pc = 0;
     tb->x86_dispatch_ready = false;
@@ -2693,6 +3437,14 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     tcg_ctx->cpu = env_cpu(env);
     UC_TRACE_START(UC_TRACE_TB_TRANS);
     tcg_ctx->uc_pending_tb = tb;
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    tcg_ctx->told[0] = all_are_told(cpu->uc, false);
+    tcg_ctx->told[1] = all_are_told(cpu->uc, true);
+#endif
+#ifdef TARGET_HAS_PRECISE_SMC
+    tcg_ctx->code_changes =
+        phys_pc != -1 && page_code_changes(cpu->uc, phys_pc);
+#endif
     gen_intermediate_code(cpu, tb, max_insns);
     tcg_ctx->uc_pending_tb = NULL;
     if (unlikely(tcg_ctx->code_gen_ptr != gen_code_buf)) {
@@ -2759,7 +3511,20 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     if (unlikely(search_size < 0)) {
         goto buffer_overflow;
     }
+    tb->nb_side_exits = 0;
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    if (tcg_ctx->nb_side_exits) {
+        search_size = tb_save_side_exits(
+            tcg_ctx, tb, (uint8_t *)gen_code_buf + gen_code_size, search_size);
+        if (unlikely(search_size < 0)) {
+            goto buffer_overflow;
+        }
+    }
+#endif
     tb->tc.size = gen_code_size;
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    place_change_ends(tcg_ctx, tb->pc);
+#endif
 
     tcg_ctx->code_gen_ptr = (void *)
         ROUND_UP((uintptr_t)gen_code_buf + gen_code_size + search_size,
@@ -2779,6 +3544,23 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     if (tb->jmp_reset_offset[1] != TB_JMP_RESET_OFFSET_INVALID) {
         tb_reset_jump(tb, 1);
     }
+    for (unsigned n = 0; n < tb->nb_side_exits; n++) {
+        if (tb->side_exits[n].jmp_reset_offset) {
+            tb_reset_jump(tb, TB_EXIT_SIDE + n);
+        }
+    }
+
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    if (tcg_ctx->loop.start) {
+        /* The jump of a loop to its next turn is one to the block itself,
+         * until the block is dropped. */
+        const unsigned n = TB_EXIT_SIDE + tcg_ctx->loop.exit;
+
+        *tb_jmp_dest(tb, n) = (uintptr_t)tb;
+        tb->jmp_list_head = (uintptr_t)tb | n;
+        tb_set_jmp_target(tb, n, (uintptr_t)tcg_ctx->loop.start);
+    }
+#endif
 
     /* check next page if needed. A block without bytes has none, and the
      * guest may have nothing in front of its page: to look there would raise
@@ -2824,6 +3606,150 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
     return tb;
 }
 
+void tb_part_left(uintptr_t left, uc_tb *told)
+{
+    const TranslationBlock *tb = (const void *)(left & ~TB_EXIT_MASK);
+    const unsigned exit = (left & TB_EXIT_MASK) - TB_EXIT_SIDE;
+    uint8_t *p = (uint8_t *)tb->tc.ptr + tb->tc.size;
+    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
+    target_ulong begin = tb->pc;
+    uintptr_t end = 0;
+    unsigned first = 0, n = 0, i;
+    bool jumps = false, found = false;
+
+    for (i = 0; tb->nb_side_exits && i < tb->icount; i++) {
+        for (int j = 0; j < TARGET_INSN_START_WORDS; j++) {
+            data[j] += decode_sleb128(&p);
+        }
+        end += decode_sleb128(&p);
+        if (found) {
+            told->size = data[0] - begin;
+            break;
+        }
+        if (jumps) {
+            begin = data[0];
+            first = i;
+            jumps = false;
+        }
+        while (n < tb->nb_side_exits && tb->side_exits[n].next_offset <= end) {
+            /* 0: that one has been left out, or it is a loop's way back. */
+            if (tb->side_exits[n].next_offset) {
+                jumps = true;
+                found |= n == exit;
+            }
+            n++;
+        }
+    }
+    if (!found) {
+        i = tb->icount;
+        told->size = tb->size - (begin - tb->pc);
+    }
+    told->pc = begin;
+    told->icount = i - first;
+}
+
+#ifdef TARGET_HAS_PRECISE_SMC
+/* The last instruction already leaves the block. For earlier stores that
+ * cannot safely be repeated, the translator has put an exit check before
+ * the next instruction. Dispatch there, after all parts of this store.
+ * Other stores can still restart in a one-instruction block. */
+static bool finish_code_store(CPUState *cpu, const TranslationBlock *tb,
+                              uintptr_t pc)
+{
+#ifdef TARGET_I386
+    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
+    uintptr_t end;
+    int i = tb_find_insn_end(tb, pc, data, &end);
+
+    if (i < 0) {
+        return false;
+    }
+    if (i + 1 == tb->icount) {
+        return true;
+    }
+    if (data[1] & X86_INSN_CHECK_AFTER) {
+        cpu->uc->smc_end = end;
+        cpu->uc->quit_request = true;
+        cpu_exit(cpu);
+        return true;
+    }
+#endif
+    return false;
+}
+
+#ifdef TARGET_I386
+/* After a callback, finish the reported instruction once. An unobserved
+ * access can instead restart after the mapping is repaired, without a
+ * check on every successful load or store. */
+bool x86_retry_changed_code(CPUState *cpu, const TranslationBlock *tb,
+                            uintptr_t host_pc, bool completed)
+{
+    struct uc_struct *uc = cpu->uc;
+
+    if (!tb || !host_pc || uc->skip_sync_pc_on_exit || uc->interpreting ||
+        uc->stop_request) {
+        return false;
+    }
+    if (uc_smc_pending(uc)) {
+        /* A second fetch can consume the first exit request. */
+        cpu_exit(cpu);
+        return false;
+    }
+    if (tb_bytes_match(uc, tb)) {
+        return false;
+    }
+    if (completed) {
+        /* The instruction hook has supplied its result and advanced
+         * the PC. Dispatch directly from its own exit check. */
+        uc->quit_request = true;
+        cpu_exit(cpu);
+        return false;
+    }
+    return !finish_code_store(cpu, tb, host_pc) && tb->unwatched;
+}
+#endif
+
+/* Whether the code that is running, which called from RETADDR, has bytes from
+ * FROM to TO, counted from the start of its block. A block that goes on behind
+ * conditional jumps is several for this: a change in what the others have is
+ * none for the instruction behind the store, and the block, which is dropped,
+ * is left at its next branch. */
+static bool tb_part_runs(const TranslationBlock *tb, uintptr_t retaddr,
+                         target_long from, target_long to)
+{
+    const uintptr_t at = retaddr - GETPC_ADJ - (uintptr_t)tb->tc.ptr;
+    uint8_t *p = (uint8_t *)tb->tc.ptr + tb->tc.size;
+    target_ulong data[TARGET_INSN_START_WORDS] = { tb->pc };
+    target_long begin = 0;
+    uintptr_t end = 0;
+    unsigned n = 0;
+    bool runs = false, jumps = false;
+
+    for (int i = 0; i < tb->icount && n <= tb->nb_side_exits; i++) {
+        for (int j = 0; j < TARGET_INSN_START_WORDS; j++) {
+            data[j] += decode_sleb128(&p);
+        }
+        end += decode_sleb128(&p);
+        if (jumps) {
+            const target_long next = data[0] - tb->pc;
+
+            if (runs) {
+                return from < next && to > begin;
+            }
+            begin = next;
+            jumps = false;
+        }
+        runs |= end > at;
+        while (n < tb->nb_side_exits && tb->side_exits[n].next_offset <= end) {
+            /* 0: that one has been left out, or it is a loop's way back. */
+            jumps |= tb->side_exits[n].next_offset != 0;
+            n++;
+        }
+    }
+    return to > begin;
+}
+#endif
+
 /*
  * @p must be non-NULL.
  * user-mode: call with mmap_lock held.
@@ -2847,6 +3773,7 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
     target_ulong current_pc = 0;
     target_ulong current_cs_base = 0;
     uint32_t current_flags = 0;
+    bool code_changed = false;
 #endif /* TARGET_HAS_PRECISE_SMC */
 
     assert_page_locked(p);
@@ -2861,6 +3788,8 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
     /* XXX: see if in some cases it could be faster to invalidate all
        the code */
     PAGE_FOR_EACH_TB(p, tb, n) {
+        tb_page_addr_t tb_first;
+
         assert_page_locked(p);
 #ifdef TARGET_I386
         /* Invalidation at exit_pc - 1 is conservative. A block that ends
@@ -2884,37 +3813,56 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
         if (n == 0) {
             /* NOTE: tb_end may be after the end of the page, but
                it is not a problem */
-            tb_start = tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK);
-            tb_end = tb_start + tb_code_span(tb);
-            tb_start -= tb_code_before(tb);
+            tb_first = tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK);
+            tb_end = tb_first + tb_code_span(tb);
+            tb_start = tb_first - tb_code_before(tb);
         } else {
             tb_start = tb->page_addr[1];
+            /* where the block would begin if its pages were side by side */
+            tb_first = tb_start - TARGET_PAGE_SIZE +
+                       (tb->pc & ~TARGET_PAGE_MASK);
             tb_end = tb_start + ((tb->pc + tb_code_span(tb)) & ~TARGET_PAGE_MASK);
         }
         // Unicorn: We may indeed generate a TB without any instruction which breaks qemu assumption.
         if ( (!(tb_end <= start || tb_start >= end)) || (tb_start == tb_end) ) {
 #ifdef TARGET_HAS_PRECISE_SMC
+#ifdef TARGET_I386
+            /* A nested guest store may also change a suspended block.
+             * A host write has no return address. Check the running
+             * block when its callback returns, after all the edits. */
+            if (!exit_pc && uc->nested_level > 1) {
+                uc->code_taken = true;
+            }
+            if (!retaddr && !exit_pc && uc->nested_level &&
+                !uc->fetch_request && !tb_bytes_match(uc, tb)) {
+                uc_take_code(uc);
+            }
+#endif
             if (current_tb_not_found) {
                 current_tb_not_found = false;
                 /* now we have a real cpu fault */
                 current_tb = tcg_tb_lookup(uc->tcg_ctx, retaddr);
             }
             if (current_tb == tb &&
-                (tb_cflags(current_tb) & CF_COUNT_MASK) != 1) {
-                /*
-                 * If we are modifying the current TB, we must stop
-                 * its execution. We could be more precise by checking
-                 * that the modification is after the current PC, but it
-                 * would require a specialized function to partially
-                 * restore the CPU state.
-                 */
+                (tb_cflags(current_tb) & CF_COUNT_MASK) != 1 &&
+                (!tb->nb_side_exits ||
+                 tb_part_runs(tb, retaddr, start - tb_first,
+                              end - tb_first)) &&
+                !finish_code_store(cpu, current_tb, retaddr)) {
                 current_tb_modified = true;
                 restore_state_to_retry(cpu, current_tb, retaddr);
                 cpu_get_tb_cpu_state(env, &current_pc, &current_cs_base,
                                      &current_flags);
             }
 #endif /* TARGET_HAS_PRECISE_SMC */
+            if (tb_cflags(tb) & CF_INVALID) {
+                /* It has been dropped before, and may still run. */
+                continue;
+            }
             tb_phys_invalidate__locked(uc->tcg_ctx, tb);
+#ifdef TARGET_HAS_PRECISE_SMC
+            code_changed = retaddr != 0;
+#endif
         }
     }
 
@@ -2925,6 +3873,9 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
     }
 
 #ifdef TARGET_HAS_PRECISE_SMC
+    if (code_changed) {
+        page_code_changed(uc, p);
+    }
     if (current_tb_modified) {
         page_collection_unlock(pages);
         /* Force execution of one insn next time.  */
@@ -3012,6 +3963,12 @@ tb_invalidate_phys_page_slow(struct uc_struct *uc,
 
     assert_memory_lock();
 
+#ifdef TARGET_HAS_PRECISE_SMC
+    if (unlikely(uc->tcg_ctx->dropped_go) && (retaddr || uc->interpreting)) {
+        tb_forget_dropped(
+            uc, retaddr ? tcg_tb_lookup(uc->tcg_ctx, retaddr) : NULL);
+    }
+#endif
     p = page_find(uc, index);
     if (!p) {
         return false;
@@ -3019,6 +3976,12 @@ tb_invalidate_phys_page_slow(struct uc_struct *uc,
     /* A descriptor lives until tb_cleanup. */
     uc->code_page_index = index;
     uc->code_page_desc = p;
+#ifdef TARGET_HAS_PRECISE_SMC
+    if (unlikely(uc->tcg_ctx->dropped_go)) {
+        /* The next store has to come here as well. */
+        uc->code_page_desc = NULL;
+    }
+#endif
     if (!p->first_tb) {
         return false;
     }

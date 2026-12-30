@@ -23,7 +23,12 @@
  */
 /* Modified by NeverD contributors, 2026-12-25: TCG_TARGET_HAS_QUESTIONS.
  * Modified by NeverD contributors, 2026-12-27: TCG_TARGET_HAS_x86_sse.
- * Modified by NeverD contributors, 2026-12-28: no 64-bit SHRD. */
+ * Modified by NeverD contributors, 2026-12-28: no 64-bit SHRD; accesses
+ * remember their pages.
+ * Modified by NeverD contributors, 2026-12-29: registers stay over an access;
+ * x86_br_same; exits from the middle of a block.
+ * Modified by NeverD contributors, 2026-12-30: TCG_TARGET_HAS_x86_lea and
+ * unaligned displacements at conditional exits. */
 
 #ifndef I386_TCG_TARGET_H
 #define I386_TCG_TARGET_H
@@ -229,6 +234,20 @@ static inline void tb_target_set_jmp_target(uintptr_t tc_ptr,
     /* no need to flush icache explicitly */
 }
 
+/* A block goes on at AT, right behind a conditional jump with an offset of 32
+ * bits: from now on it is left there where that does not jump, too. */
+static inline void tb_target_leave_at(uintptr_t at)
+{
+    uint32_t offset;
+
+    /* Neither displacement has a fixed alignment. The new jump ends
+     * five bytes later and must reach the same target. */
+    memcpy(&offset, (const void *)(at - 4), sizeof(offset));
+    offset -= 5;
+    *(uint8_t *)at = 0xe9; /* jmp */
+    memcpy((void *)(at + 1), &offset, sizeof(offset));
+}
+
 /* This defines the natural memory order supported by this
  * architecture before guarantees made by various barrier
  * instructions.
@@ -246,7 +265,18 @@ static inline void tb_target_set_jmp_target(uintptr_t tc_ptr,
 #if TCG_TARGET_REG_BITS == 64
 /* tcg_out_question */
 #define TCG_TARGET_HAS_QUESTIONS
+/* Accesses ask their CPUTLBPlace before the tables. */
+#define TCG_TARGET_HAS_RECENT_PAGES
+/* The slow path of an access stores and loads the registers of the guest. */
+#define TCG_TARGET_KEEPS_REGISTERS
+/* A block can have exits in its middle. */
+#define TCG_TARGET_HAS_side_exit 1
+#ifdef TARGET_X86_64
+#define TCG_TARGET_HAS_x86_lea 1
+#endif
 #ifdef TARGET_I386
+/* A comparison with a word of the block, and one jump to where it is linked. */
+#define TCG_TARGET_HAS_x86_br_same 1
 /* An SSE instruction of an x86 guest is one of the host, in its VEX form. */
 #define TCG_TARGET_HAS_x86_sse          have_avx1
 #define TCG_TARGET_SSE_SLOW_PATH

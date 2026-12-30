@@ -21,6 +21,7 @@
 #define have_popcnt have_popcnt_ppc
 #define have_avx1 have_avx1_ppc
 #define have_avx2 have_avx2_ppc
+#define translator_open_page translator_open_page_ppc
 #define have_aes have_aes_ppc
 #define have_f16c have_f16c_ppc
 #define have_fma have_fma_ppc
@@ -1298,6 +1299,14 @@
 #define tb_flush tb_flush_ppc
 #define tb_phys_invalidate tb_phys_invalidate_ppc
 #define tb_gen_code tb_gen_code_ppc
+#define tlb_place_for tlb_place_for_ppc
+#define tlb_place_missed tlb_place_missed_ppc
+#define tlb_place_counted tlb_place_counted_ppc
+#define tcg_gen_side_exit tcg_gen_side_exit_ppc
+#define tcg_gen_loop_head tcg_gen_loop_head_ppc
+#define tcg_gen_loop_back tcg_gen_loop_back_ppc
+#define tlb_page_alone tlb_page_alone_ppc
+#define tlb_places_free tlb_places_free_ppc
 #define tb_unlink_pages tb_unlink_pages_ppc
 #define address_space_translate_store address_space_translate_store_ppc
 #define tlb_flush_page_bits_by_mmuidx tlb_flush_page_bits_by_mmuidx_ppc
@@ -1308,8 +1317,10 @@
 #define tb_invalidate_phys_page_range tb_invalidate_phys_page_range_ppc
 #define tb_invalidate_phys_range tb_invalidate_phys_range_ppc
 #define tb_invalidate_phys_page_fast tb_invalidate_phys_page_fast_ppc
+#define tb_page_has_code tb_page_has_code_ppc
 #define tb_page_write_misses_code tb_page_write_misses_code_ppc
 #define tb_check_code tb_check_code_ppc
+#define tb_part_left tb_part_left_ppc
 #define ram_page_or_null ram_page_or_null_ppc
 #define tb_check_watchpoint tb_check_watchpoint_ppc
 #define tb_flush_jmp_cache tb_flush_jmp_cache_ppc

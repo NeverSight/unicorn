@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-29: pending code changes and memory
+ * callbacks installed in a running block. Share requests to refetch code. */
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
@@ -14,7 +16,11 @@
    executed its last instruction; the range of a hook in one comparison.
    Modified by NeverD contributors, 2026-12-27: where the CPU state lies, in an
    engine and in a context; the count of the regions that were taken away; what
-   a snapshot holds. */
+   a snapshot holds.
+   Modified by NeverD contributors, 2026-12-29: who asks for the copy of a
+   page; the numbers of the memory snapshots; contexts hold the state only; the
+   block that a new edge comes from; hooks that are told of blocks or of what
+   is in them. */
 
 #ifndef UC_PRIV_H
 #define UC_PRIV_H
@@ -106,7 +112,7 @@ typedef bool (*uc_virtual_to_physical_t)(struct uc_struct *uc, vaddr addr,
 
 typedef MemoryRegion *(*uc_mem_cow_t)(struct uc_struct *uc,
                                       MemoryRegion *current, hwaddr begin,
-                                      size_t size);
+                                      size_t size, uintptr_t retaddr);
 
 typedef void (*uc_args_void_t)(void *);
 
@@ -127,6 +133,7 @@ typedef uint64_t (*uc_get_pc_t)(struct uc_struct *);
 enum uc_fetched {
     UC_FETCH_INSN,  /* the instruction at RETADDR */
     UC_FETCH_BLOCK, /* the first one of the block, which is not charged yet */
+    UC_FETCH_NEXT,  /* the successor, already in the CPU state */
     UC_FETCH_STATE, /* the one that the CPU has the state of. The flags of it
                      * may be what a callback wrote. */
 };
@@ -241,6 +248,7 @@ struct hook {
     uint64_t first, span;
     void *callback;      // a uc_cb_* type
     void *user_data;
+    uint32_t code_epoch; // when the code hook became visible to translation
 };
 
 // Emit a call to this inline hook.
@@ -452,14 +460,17 @@ struct uc_struct {
     size_t emu_counter; // current counter of uc_emu_start()
     size_t emu_count;   // save counter of uc_emu_start()
 
-    int size_recur_mem; // size for mem access when in a recursive call
+    /* Ordinary observed RAM checks these together. Recursion splits
+     * accesses of at most eight bytes. */
+    uint16_t size_recur_mem;
+    uint16_t callbacks_added; /* An unwatched block may still be running. */
 
     /* What a callback can ask of the run, side by side for one load
      * (uc_requests). */
     bool stop_request;   // request to immediately stop emulation - for
                          // uc_emu_stop()
     bool quit_request;   // request to quit the current TB, but continue to
-                         // emulate - for a new PC
+                         // emulate - for a new PC or changed code
     bool fetch_request;  // request to fetch the instruction again before it
                          // is executed - for uc_mem_protect() and the like
     bool timed_out;      // emulation timed out, that can retrieve via
@@ -515,8 +526,6 @@ struct uc_struct {
 
     sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
 
-    struct TranslationBlock *last_tb; // The real last tb we executed.
-
     FlatView *empty_view; // Static function variable moved from flatviews_init
 
     uint32_t tcg_buffer_size; // The buffer size we are going to use
@@ -535,6 +544,15 @@ struct uc_struct {
      * device can do that in the middle of an access. */
     unsigned removed_regions;
     int32_t snapshot_level;
+    GArray *snapshots; /* for each level up to that one the number of its
+                          snapshot, a uint64_t */
+    uint64_t last_snapshot;
+    /* An engine that is opened later can get the memory of this one, but not
+     * its number. */
+    unsigned number;
+    /* The memory map has changed since the last snapshot was saved or
+     * restored. A store to a page that it holds changes it, too. */
+    bool memory_changed;
     uint64_t nested; // the nested level of all exposed API
     bool thread_executable_entry;
     bool current_executable;
@@ -560,8 +578,7 @@ struct uc_struct {
     /* The callback has written what outer.block_state holds since that run
      * ended: ARM's CPSR, with the IT state and the instruction set. */
     bool outer_state_written;
-    /* A callback of this run, or of one within it, has taken memory away
-     * that can hold code: see take_code in uc.c. */
+    /* A callback or a nested run may have changed code. See uc_take_code. */
     bool code_taken;
     /* The first-pass interpreter runs an instruction: the CPU state is that
      * of the instruction during its accesses, which have no code address to
@@ -603,14 +620,12 @@ struct uc_struct {
     struct uc_requested_fill *requested_fill;
     /* Whether the run a callback started last ran out of time. */
     bool nested_timed_out;
-    /* A translator that keeps track of flags on its own, and not in the CPU
-     * state, has made blocks while there was no memory hook to change them.
-     * The first such hook drops the blocks. */
-    bool unwatched_flags;
-    /* Blocks call C helpers that access memory, and do not ask behind them
-     * what a callback has asked for: there was no memory hook, and no device.
-     * The first of either drops the blocks. */
-    bool unwatched_helpers;
+    /* Some blocks still assume that no hook or device can write flags
+     * during an access or interrupt a helper. */
+    bool unwatched_blocks;
+    /* With quit_request and no change of PC, the end of the host code
+     * for the instruction that is changing its own block. */
+    uintptr_t smc_end;
 };
 
 /* Whether MR is RAM that a snapshot holds. Its bytes stay as they are: the
@@ -666,7 +681,11 @@ struct uc_context {
     int snapshot_level;   // the memory snapshot level to restore
     int content;          // the UC_CTL_CONTEXT_* parts saved in this context
     FlatView *fv;         // The current flatview of the memory
-    char unused[UC_CPU_STATE_ALIGNMENT - 2 * sizeof(void *) - 4 * sizeof(int)];
+    uint64_t snapshot;    // the number of the memory snapshot
+    unsigned owner;       // and that of the engine that has it
+    bool cleared;         // whether a save has cleared what it leaves out
+    char unused[UC_CPU_STATE_ALIGNMENT - 2 * sizeof(void *) - 5 * sizeof(int) -
+                sizeof(uint64_t) - sizeof(bool)];
     // The saved CPU state. Register readers treat this as the CPU's own state
     // type, whose 16-byte aligned fields an x86 compiler reads with aligned
     // vector operands, so the header must not leave it misaligned.
@@ -721,10 +740,25 @@ static inline bool uc_use_bounded_step(const uc_engine *uc)
     (UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE) |                   \
      UC_HOOK_BIT(TLB_FILL) | UC_HOOK_BIT(MEM_FETCH))
 
+/* The hooks that are told of blocks, or of what is in them: for them a block
+ * ends at each branch. */
+#define UC_BLOCK_OBSERVERS                                                     \
+    (UC_HOOK_BIT(CODE) | UC_HOOK_BIT(BLOCK) | UC_HOOK_BIT(BLOCK_ICOUNT) |      \
+     UC_HOOK_BIT(EDGE_GENERATED) | UC_HOOK_BIT(TCG_OPCODE))
+
 /* The hooks that are called for an access, in the middle of a block. */
 #define UC_MEMORY_HOOKS                                                        \
     (UC_HOOK_BIT(MEM_READ) | UC_HOOK_BIT(MEM_WRITE) |                          \
      UC_HOOK_BIT(MEM_READ_AFTER) | UC_HOOK_BIT(MEM_WRITE_AFTER))
+
+/* A successful access may call back without leaving the current block.
+ * At epoch saturation new blocks cannot be ordered against new code
+ * hooks. Translate them for callbacks until the next full recheck. */
+static inline bool uc_has_memory_callbacks(const uc_engine *uc)
+{
+    return (uc->hook_mask & UC_MEMORY_HOOKS) || uc->mapped_mmio_count ||
+           uc->tb_epoch == UINT32_MAX;
+}
 
 static inline bool uc_x86_trace_eligible(const uc_engine *uc)
 {
@@ -776,6 +810,18 @@ static inline uc_err break_translation_loop(uc_engine *uc)
     return UC_ERR_OK;
 }
 
+/* Recheck the instruction when its callback returns. Only the CPU
+ * knows its address, and the callback can still restore the mapping.
+ * Suspended runs do the same when their callbacks return. */
+static inline void uc_take_code(uc_engine *uc)
+{
+    if (uc->nested_level) {
+        uc->code_taken = true;
+        uc->fetch_request = true;
+        break_translation_loop(uc);
+    }
+}
+
 /* The instruction a callback was called for, if the CPU is not there: a run
  * that the callback started has moved it. */
 static inline const struct uc_outer_code *uc_outer_insn(const uc_engine *uc)
@@ -802,6 +848,19 @@ static inline uint32_t uc_requests(const uc_engine *uc)
 static inline bool uc_stop_or_fetch(const uc_engine *uc)
 {
     return uc->stop_request | uc->fetch_request;
+}
+
+/* The running instruction invalidated its block and has work left. A
+ * redirect from a callback takes precedence over reaching the next PC. */
+static inline bool uc_smc_pending(const uc_engine *uc)
+{
+    return uc->quit_request && !uc->skip_sync_pc_on_exit;
+}
+
+/* An explicit stop still applies at its ordinary interruption point. */
+static inline bool uc_smc_waits(const uc_engine *uc)
+{
+    return uc_smc_pending(uc) && !uc->stop_request;
 }
 
 /* Whether the instruction is to be fetched again before the run goes on. It

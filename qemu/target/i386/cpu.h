@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30: ZMM lane order. */
+/* Modified by NeverD contributors, 2026-12-29: mark stores with an exit check. */
 /*
  * i386 virtual CPU header
  *
@@ -24,6 +26,8 @@
  * masked, gathered and state-image operands; the priority of a virtual
  * interrupt and the task priority that holds it back; physical addresses of
  * pages.
+ * Modified by NeverD contributors, 2026-12-29: tiles that are not in use; lazy
+ * flags of CMP, IMUL, rotates, INC and DEC.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -1253,15 +1257,46 @@ typedef enum {
     CC_OP_CLR, /* Z set, all other flags clear.  */
     CC_OP_POPCNT, /* Z via CC_SRC, all other flags clear.  */
 
+    /* A comparison: the flags of CC_DST - CC_SRC, which nobody has worked
+     * out. Like those of the operations above, the sizes of this and the
+     * next lie four apart from CC_OP_ADDB. */
+    CC_OP_CMPB = CC_OP_ADDB + 48,
+    CC_OP_CMPW,
+    CC_OP_CMPL,
+    CC_OP_CMPQ,
+
+    CC_OP_IMULB, /* CC_DST = res; C, O = (it is not CC_SRC * CC_SRC2,
+                    all three as numbers with a sign) */
+    CC_OP_IMULW,
+    CC_OP_IMULL,
+    CC_OP_IMULQ,
+
     /* Set in one of CC_OP_MULB to CC_OP_SARQ, apart from the ADC and SBB
-     * ones: the flags of that operation, but C is the lowest bit of
-     * CC_SRC2. For an instruction that sets C and leaves the other flags
-     * as they were, such as a bit test, behind an operation whose flags
-     * are still to be worked out. */
+     * ones, or in a comparison: the flags of that operation, but C is the
+     * lowest bit of CC_SRC2. For an instruction that sets C and leaves the
+     * other flags as they were, such as a bit test, behind an operation
+     * whose flags are still to be worked out. */
     CC_OP_CARRY = 0x40,
 
-    CC_OP_NB = CC_OP_CARRY + CC_OP_SARQ + 1,
+    /* The same for a rotation, which sets C and O: C is the second bit of
+     * CC_SRC2, and O is set if that is not the same as the lowest one. This
+     * one can also be set in CC_OP_EFLAGS. */
+    CC_OP_ROTATE = 0x80,
+
+    CC_OP_NB = CC_OP_ROTATE + CC_OP_CMPQ + 1,
+
+    /* Known to the translator only, set in one of CC_OP_INCB to CC_OP_DECQ:
+     * that operation behind flags of which it knows no more than that the
+     * CPU state says what they are. They stay where they are, for C is still
+     * theirs. The other flags are those of CC_INC, the result. The CPU state
+     * has the operation above theirs: see X86_CC_OP_INC_SHIFT. */
+    CC_OP_KEEPS_C = 0x100,
 } CCOp;
+
+/* cc_op of the CPU state is one of these, and may have a CC_OP_INCB to
+ * CC_OP_DECQ in its second byte. */
+#define X86_CC_OP_MASK 0xff
+#define X86_CC_OP_INC_SHIFT 8
 
 typedef struct SegmentCache {
     uint32_t selector;
@@ -1374,13 +1409,16 @@ typedef struct BNDCSReg {
 #define BNDCFG_BNDPRESERVE  2ULL
 #define BNDCFG_BDIR_MASK    TARGET_PAGE_MASK
 
+/* The translator moves consecutive qwords at increasing offsets and
+ * addresses the low XMM and YMM lanes from the start of a ZMM register.
+ * Only the elements within a host qword change order on big-endian hosts. */
+#define ZMM_Q(n) _q_ZMMReg[n]
+#define ZMM_D(n) _d_ZMMReg[n]
 #ifdef HOST_WORDS_BIGENDIAN
-#define ZMM_B(n) _b_ZMMReg[63 - (n)]
-#define ZMM_W(n) _w_ZMMReg[31 - (n)]
-#define ZMM_L(n) _l_ZMMReg[15 - (n)]
-#define ZMM_S(n) _s_ZMMReg[15 - (n)]
-#define ZMM_Q(n) _q_ZMMReg[7 - (n)]
-#define ZMM_D(n) _d_ZMMReg[7 - (n)]
+#define ZMM_B(n) _b_ZMMReg[(n) ^ 7]
+#define ZMM_W(n) _w_ZMMReg[(n) ^ 3]
+#define ZMM_L(n) _l_ZMMReg[(n) ^ 1]
+#define ZMM_S(n) _s_ZMMReg[(n) ^ 1]
 
 #define MMX_B(n) _b_MMXReg[7 - (n)]
 #define MMX_W(n) _w_MMXReg[3 - (n)]
@@ -1391,8 +1429,6 @@ typedef struct BNDCSReg {
 #define ZMM_W(n) _w_ZMMReg[n]
 #define ZMM_L(n) _l_ZMMReg[n]
 #define ZMM_S(n) _s_ZMMReg[n]
-#define ZMM_Q(n) _q_ZMMReg[n]
-#define ZMM_D(n) _d_ZMMReg[n]
 
 #define MMX_B(n) _b_MMXReg[n]
 #define MMX_W(n) _w_MMXReg[n]
@@ -1424,11 +1460,12 @@ typedef struct {
 #define MAX_GP_COUNTERS    (MSR_IA32_PERF_STATUS - MSR_P6_EVNTSEL0)
 
 #define TARGET_INSN_START_EXTRA_WORDS 1
-/* The extra restore word holds the CC operation to restore, within
- * X86_INSN_CC_OP_MASK, and X86_INSN_STACK_OPERAND when the instruction's
- * memory operand is addressed through SS. */
-#define X86_INSN_CC_OP_MASK 0x7f
-#define X86_INSN_STACK_OPERAND 0x80
+/* The extra restore word records the CC operation, whether the memory
+ * operand goes through SS, and whether there is an exit check before
+ * the next instruction. */
+#define X86_INSN_CC_OP_MASK 0xff
+#define X86_INSN_STACK_OPERAND 0x100
+#define X86_INSN_CHECK_AFTER 0x200
 
 #define NB_OPMASK_REGS 8
 
@@ -2308,6 +2345,8 @@ typedef struct CPUX86State {
      * and hflags, which the look-up of a block reads with it. */
     target_ulong cs_key;
 
+    target_ulong cc_inc; /* see CC_OP_KEEPS_C */
+
     /* segments */
     SegmentCache segs[6]; /* selector values */
     /* What each segment register lets an access use: see X86SegBounds. */
@@ -2741,6 +2780,18 @@ void x86_cpu_get_memory_mapping(CPUState *cpu, MemoryMappingList *list);
 
 hwaddr x86_cpu_get_phys_page_attrs_debug(CPUState *cpu, vaddr addr,
                                          MemTxAttrs *attrs);
+
+/* The eight AMX tiles are 8 KiB, and almost no guest touches them. While
+ * XINUSE says that they are in their initial state nobody looks at what is in
+ * XTILEDATA: a new engine has not even cleared it, and a context leaves it
+ * out. This comes before the tiles are configured, which lets instructions
+ * read them, and before an image of them is stored. */
+static inline void x86_clear_unused_tiles(CPUX86State *env)
+{
+    if (!(env->xstate_bv & XSTATE_XTILE_DATA_MASK)) {
+        memset(env->xtiledata, 0, sizeof(env->xtiledata));
+    }
+}
 
 static inline void x86_prepare_exec_flags(CPUX86State *env)
 {

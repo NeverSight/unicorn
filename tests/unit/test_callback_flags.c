@@ -1,7 +1,10 @@
+/* Modified by NeverD contributors, 2026-12-30: use host register widths. */
 /* Original tests of the condition codes that callbacks see and write, NeverD
  * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
  * tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-29: refused memory accesses and
+ * flags written by devices and hooks installed during an access. */
+#include "test_word.h"
 
 /* The condition codes of one instruction are in use behind another one, which
  * calls a callback and leaves them alone. The callback sees them, and what it
@@ -59,19 +62,11 @@ static struct {
     int flags, result;
     uint64_t others, seen;
     unsigned calls, fetches;
-    bool takes_code;
+    bool takes_code, stop, wide, wide_flags;
     int pc;
     uint64_t at, next; /* the instruction with the callback, and its end */
     uint64_t nested_end;
 } c;
-
-static uint64_t read_reg(uc_engine *uc, int reg)
-{
-    uint64_t value = 0;
-
-    OK(uc_reg_read(uc, reg, &value));
-    return value;
-}
 
 static void act(uc_engine *uc)
 {
@@ -80,24 +75,27 @@ static void act(uc_engine *uc)
     if (c.calls++) {
         return;
     }
-    flags = read_reg(uc, c.flags);
-    result = read_reg(uc, c.result);
+    flags = read_word(uc, c.flags);
+    result = read_word(uc, c.result);
     c.seen = flags;
     if (c.action == NestedRun) {
         OK(uc_emu_start(uc, Nest, c.nested_end, 0, 0));
-        OK(uc_reg_write(uc, c.result, &result));
+        write_word(uc, c.result, result, c.wide);
     }
     if (c.action >= WriteOther) {
         flags ^= c.others;
     }
     if (c.action != Nothing) {
-        OK(uc_reg_write(uc, c.flags, &flags));
+        write_word(uc, c.flags, flags, c.wide_flags);
+    }
+    if (c.stop) {
+        OK(uc_emu_stop(uc));
     }
     if (c.takes_code) {
         OK(uc_mem_protect(uc, Code, 2 * Size, UC_PROT_READ));
     }
     if (c.action == SkipsInsn) {
-        OK(uc_reg_write(uc, c.pc, &c.next));
+        write_word(uc, c.pc, c.next, c.wide);
     }
 }
 
@@ -182,6 +180,32 @@ static void device_write(uc_engine *uc, uint64_t at, unsigned size,
     act(uc);
 }
 
+/* Installing the first device can happen inside the very access that
+ * will call it. Its callback must see and replace flags on that attempt. */
+static bool map_device(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                       int64_t value, void *user_data)
+{
+    OK(uc_mmio_map(uc, Hole, Size, device_read, NULL, device_write, NULL));
+    return true;
+}
+
+static bool map_on_fill(uc_engine *uc, uint64_t at, uc_mem_type type,
+                        uc_tlb_entry *result, void *user_data)
+{
+    result->paddr = at;
+    result->perms = UC_PROT_ALL;
+    if (at == Hole) {
+        OK(uc_mmio_map(uc, Hole, Size, device_read, NULL, device_write, NULL));
+    }
+    return true;
+}
+
+static void map_at_start(uc_engine *uc, uint64_t pc, uint32_t size,
+                         void *user_data)
+{
+    OK(uc_mmio_map(uc, Hole, Size, device_read, NULL, device_write, NULL));
+}
+
 static uint32_t on_in(uc_engine *uc, uint32_t port, int size, void *user_data)
 {
     act(uc);
@@ -229,7 +253,7 @@ static bool on_tlb(uc_engine *uc, uint64_t at, uc_mem_type type,
 }
 
 /* The callbacks of an access. */
-enum { Accessed, Unmapped, Filled, Kinds };
+enum { Accessed, Unmapped, Filled, Mmio, OnFault, OnFill, Kinds };
 
 static const struct {
     const char *name;
@@ -242,6 +266,12 @@ static const struct {
      UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED,
      (void *)on_failure},
     {"TLB fills", Virtual, UC_HOOK_TLB_FILL, (void *)on_tlb},
+    {"device accesses", Device, 0, NULL},
+    {"device mapped on a fault", Hole,
+     UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED,
+     (void *)map_device},
+    {"device mapped on a TLB fill", Hole, UC_HOOK_TLB_FILL,
+     (void *)map_on_fill},
 };
 
 static void check_row(const struct row *row, unsigned kind, enum action action,
@@ -266,9 +296,11 @@ static void check_row(const struct row *row, unsigned kind, enum action action,
     /* Behind the end is an instruction that the count keeps a run from. */
     OK(uc_mem_write(uc, end, row->set.bytes, row->set.size));
     OK(uc_mem_write(uc, Nest, row->nested.bytes, row->nested.size));
-    OK(uc_reg_write(uc, row->base, &kinds[kind].data));
-    OK(uc_reg_write(uc, row->result, &zero));
     memset(&c, 0, sizeof(c));
+    c.wide = wide_words(row->arch, row->mode);
+    c.wide_flags = row->arch == UC_ARCH_S390X;
+    write_word(uc, row->base, kinds[kind].data, c.wide);
+    write_word(uc, row->result, zero, c.wide);
     c.flags = row->flags;
     c.result = row->result;
     c.others = row->others;
@@ -277,16 +309,20 @@ static void check_row(const struct row *row, unsigned kind, enum action action,
     c.pc = row->pc;
     c.next = use;
     c.nested_end = Nest + row->nested.size;
-    if (kind == Filled) {
+    if (kind == Filled || kind == OnFill) {
         OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
     }
-    OK(uc_hook_add(uc, &hook, kinds[kind].type, kinds[kind].callback, NULL, 1,
-                   0));
+    if (kind == Mmio) {
+        OK(uc_mmio_map(uc, Device, Size, device_read, NULL, device_write, NULL));
+    } else {
+        OK(uc_hook_add(uc, &hook, kinds[kind].type, kinds[kind].callback, NULL,
+                       1, 0));
+    }
     OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, on_fetch, NULL, 1, 0));
     OK(uc_emu_start(uc, Code, variant & Counted ? end + row->set.size : end, 0,
                     variant & Counted ? count : 0));
-    result = read_reg(uc, row->result);
-    pc = read_reg(uc, row->pc);
+    result = read_word(uc, row->result);
+    pc = read_word(uc, row->pc);
     TEST_CHECK(c.calls == 1 && result == expected && pc == end &&
                c.fetches == c.takes_code);
     TEST_MSG("%s, the callback of %s %s%s: %u calls, %u fetches, result %u, "
@@ -322,6 +358,18 @@ static const struct x86_row x86_rows[] = {
     {CODE("device read", "\x8b\x37"), Device, 0, 0, NULL},
     {CODE("device write", "\x89\x37"), Device, 0, 0, NULL},
     {CODE("fxsave to a device", "\x0f\xae\7"), Device, 0, 0, NULL},
+    {CODE("device read on a fault", "\x8b\x37"), Hole,
+     UC_HOOK_MEM_READ_UNMAPPED, 0, (void *)map_device},
+    {CODE("device write on a fault", "\x89\x37"), Hole,
+     UC_HOOK_MEM_WRITE_UNMAPPED, 0, (void *)map_device},
+    {CODE("device read on a TLB fill", "\x8b\x37"), Hole, UC_HOOK_TLB_FILL, 0,
+     (void *)map_on_fill},
+    {CODE("device write on a TLB fill", "\x89\x37"), Hole, UC_HOOK_TLB_FILL, 0,
+     (void *)map_on_fill},
+    {CODE("device read after a block hook", "\x8b\x37"), Hole, UC_HOOK_BLOCK, 0,
+     (void *)map_at_start},
+    {CODE("device write after a code hook", "\x89\x37"), Hole, UC_HOOK_CODE, 0,
+     (void *)map_at_start},
     {CODE("unmapped read", "\x8b\x37"), Hole, UC_HOOK_MEM_READ_UNMAPPED, 0,
      (void *)on_failure},
     {CODE("unmapped write", "\x89\x37"), Hole, UC_HOOK_MEM_WRITE_UNMAPPED, 0,
@@ -409,7 +457,9 @@ static uint64_t x86_run(const struct x86_row *row, unsigned set, unsigned use,
     OK(uc_mem_map(uc, Code, 2 * Size, UC_PROT_ALL));
     OK(uc_mem_map(uc, Data, Size, UC_PROT_ALL));
     OK(uc_mem_map(uc, ReadOnly, Size, UC_PROT_READ));
-    OK(uc_mmio_map(uc, Device, Size, device_read, NULL, device_write, NULL));
+    if (row && row->rdi == Device) {
+        OK(uc_mmio_map(uc, Device, Size, device_read, NULL, device_write, NULL));
+    }
     OK(uc_mem_write(uc, end, x86_sets[set].bytes, x86_sets[set].size));
     end += x86_sets[set].size;
     if (row) {
@@ -420,7 +470,10 @@ static uint64_t x86_run(const struct x86_row *row, unsigned set, unsigned use,
         if (row->type == UC_HOOK_TLB_FILL) {
             OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
         }
-        if (row->type) {
+        if (row->callback == (void *)map_at_start) {
+            OK(uc_hook_add(uc, &hook, row->type, row->callback, NULL, Code,
+                           Code));
+        } else if (row->type) {
             OK(uc_hook_add(uc, &hook, row->type, row->callback, NULL, 1, 0,
                            row->insn));
         }
@@ -433,13 +486,14 @@ static uint64_t x86_run(const struct x86_row *row, unsigned set, unsigned use,
     OK(uc_mem_write(uc, Nest, "\x31\xc0\x83\xe8\1", 5));
     c.nested_end = Nest + 5;
     for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
-        OK(uc_reg_write(uc, regs[i].reg, &regs[i].value));
+        write_word(uc, regs[i].reg, regs[i].value,
+                   regs[i].reg != UC_X86_REG_EFLAGS);
     }
     OK(uc_reg_write(uc, UC_X86_REG_RDI, &rdi));
     OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, on_fetch, NULL, 1, 0));
     OK(uc_emu_start(uc, Code, counted ? end + 1 : end, 0, count));
-    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP) == end);
-    result = read_reg(uc, UC_X86_REG_RDX);
+    TEST_CHECK(read_word(uc, UC_X86_REG_RIP) == end);
+    result = read_word(uc, UC_X86_REG_RDX);
     OK(uc_close(uc));
     return use == 0 ? result & Status : result;
 }
@@ -465,10 +519,8 @@ static void test_callback_x86_flags(void)
         const uint64_t expected = x86_result(use, flags ^ others);
         uint64_t result;
 
-        if (action >= WriteOther && !row->type) {
-            continue; /* a device's callback changes no flags */
-        }
         memset(&c, 0, sizeof(c));
+        c.wide = true;
         c.flags = UC_X86_REG_EFLAGS;
         c.pc = UC_X86_REG_RIP;
         c.result = UC_X86_REG_RAX;
@@ -487,6 +539,208 @@ static void test_callback_x86_flags(void)
     }
 }
 
+/* A refused access or an explicit stop leaves the CPU at the memory
+ * instruction unless the callback changes the PC. In either case it has
+ * replaced the flags since the CPU was synchronized. */
+enum fault_kind {
+    Missing, Protected, TlbRefused, TlbDenied, DeviceStop, FaultKinds
+};
+
+static bool refuse(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                   int64_t value, void *user_data)
+{
+    act(uc);
+    return false;
+}
+
+static bool refuse_fill(uc_engine *uc, uint64_t at, uc_mem_type type,
+                        uc_tlb_entry *result, void *user_data)
+{
+    const enum fault_kind *kind = user_data;
+
+    result->paddr = at;
+    result->perms = UC_PROT_ALL;
+    if (at != Data) {
+        return true;
+    }
+    act(uc);
+    result->perms = UC_PROT_NONE;
+    return *kind == TlbDenied;
+}
+
+static void test_x86_flags_after_fault(void)
+{
+    static const uc_err errors[][2] = {
+        {UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED},
+        {UC_ERR_READ_PROT, UC_ERR_WRITE_PROT},
+        {UC_ERR_MMU_READ, UC_ERR_MMU_WRITE},
+        {UC_ERR_MMU_READ, UC_ERR_MMU_WRITE},
+        {UC_ERR_OK, UC_ERR_OK},
+    };
+
+    if (!uc_arch_supported(UC_ARCH_X86)) {
+        return;
+    }
+    for (unsigned i = 0; i < FaultKinds * 2 * 2 * 2; i++) {
+        enum fault_kind kind = i % FaultKinds;
+        bool store = (i / FaultKinds) & 1;
+        bool counted = (i / FaultKinds) & 2;
+        bool redirect = (i / FaultKinds) & 4;
+        /* sub eax,eax; mov esi,[edi] or mov [edi],esi; nop */
+        uint8_t code[] = {0x29, 0xc0, store ? 0x89 : 0x8b, 0x37, 0x90};
+        const uint64_t data = Data;
+        uc_engine *uc;
+        uc_hook hook;
+        uc_err error;
+        uint64_t flags, pc;
+
+        memset(&c, 0, sizeof(c));
+        c.wide = true;
+        c.flags = UC_X86_REG_EFLAGS;
+        c.pc = UC_X86_REG_RIP;
+        c.result = UC_X86_REG_RAX;
+        c.others = Status;
+        c.action = redirect ? SkipsInsn : WriteOther;
+        c.next = Code + 4;
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &data));
+        if (kind == DeviceStop) {
+            uc_tb tb;
+            /* Translate before the first device is mapped. */
+            c.stop = true;
+            OK(uc_ctl_request_cache(uc, (uint64_t)Code, &tb));
+            OK(uc_mmio_map(uc, Data, Size, device_read, NULL, device_write,
+                           NULL));
+        } else if (kind == TlbRefused || kind == TlbDenied) {
+            OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+            OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, refuse_fill, &kind,
+                           1, 0));
+        } else {
+            if (kind == Protected) {
+                OK(uc_mem_map(uc, Data, Size, UC_PROT_NONE));
+            }
+            OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_INVALID, refuse, NULL, 1, 0));
+        }
+        error = uc_emu_start(uc, Code, Code + sizeof(code), 0, counted ? 4 : 0);
+        flags = read_word(uc, c.flags);
+        pc = read_word(uc, c.pc);
+        TEST_CHECK(error == errors[kind][store] && c.calls == 1 &&
+                   (c.seen & Status) == (Zero | 4) &&
+                   ((flags ^ c.seen) & Status) == Status &&
+                   pc == (redirect ? c.next : Code + 2));
+        TEST_MSG("case %u, error %u, %u callbacks, flags %x -> %x, PC %x", i,
+                 (unsigned)error, c.calls, (unsigned)c.seen, (unsigned)flags,
+                 (unsigned)pc);
+        OK(uc_close(uc));
+    }
+}
+
+typedef struct {
+    bool after, set_flags, late;
+    unsigned repairs, instructions, writes, late_calls;
+} install_state;
+
+static void count_store(uc_engine *uc, uint64_t address, uint32_t size,
+                        void *user_data)
+{
+    unsigned *calls = user_data;
+
+    ++*calls;
+}
+
+static void installed_write(uc_engine *uc, uc_mem_type type, uint64_t at,
+                            int size, int64_t value, void *user_data)
+{
+    install_state *s = user_data;
+    const uint32_t flags = 0xd7;
+    uint8_t byte;
+
+    ++s->writes;
+    OK(uc_mem_read(uc, Hole, &byte, 1));
+    TEST_CHECK(byte == (s->after ? 0x55 : 0));
+    OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+}
+
+static bool repair_store(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
+                         int64_t value, void *user_data)
+{
+    install_state *s = user_data;
+    const uint32_t flags = 0x43;
+    uc_hook hook;
+
+    ++s->repairs;
+    if (type == UC_MEM_WRITE_PROT) {
+        OK(uc_mem_protect(uc, Hole, Size, UC_PROT_ALL));
+    } else {
+        OK(uc_mem_map(uc, Hole, Size, UC_PROT_ALL));
+    }
+    if (s->set_flags) {
+        OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
+    }
+    if (s->late) {
+        /* This code hook was not in the block that called us. */
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, count_store, &s->late_calls,
+                       Code + 3, Code + 3));
+    }
+    OK(uc_hook_add(uc, &hook,
+                   s->after ? UC_HOOK_MEM_WRITE_AFTER : UC_HOOK_MEM_WRITE,
+                   installed_write, s, Hole, Hole));
+    return true;
+}
+
+/* A fault handler adds the first memory observer. The new hook must see
+ * the write once, including when a code hook has seen its instruction. */
+static void test_x86_install_during_store(void)
+{
+    /* add edx,1; mov [rdi],esi; setc al; nop */
+    static const uint8_t code[] = {0x83, 0xc2, 1,    0x89, 0x37,
+                                   0x0f, 0x92, 0xc0, 0x90};
+    const uint64_t where = Hole, value = 0x55;
+
+    if (!uc_arch_supported(UC_ARCH_X86)) {
+        return;
+    }
+    for (unsigned i = 0; i < 64; i++) {
+        install_state state = {!!(i & 1), !!(i & 2), !!(i & 32)};
+        bool traced = i & 4, mapped = i & 8, counted = i & 16;
+        uc_engine *uc;
+        uc_hook hook;
+        uint8_t byte;
+
+        OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+        OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        if (mapped) {
+            OK(uc_mem_map(uc, Hole, Size, UC_PROT_READ));
+        }
+        if (traced) {
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, count_store,
+                           &state.instructions, Code + 3, Code + 3));
+        }
+        OK(uc_hook_add(uc, &hook,
+                       UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_WRITE_PROT,
+                       repair_store, &state, Hole, Hole));
+        OK(uc_reg_write(uc, UC_X86_REG_RDI, &where));
+        OK(uc_reg_write(uc, UC_X86_REG_RSI, &value));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, counted ? 4 : 0));
+        OK(uc_mem_read(uc, Hole, &byte, 1));
+        TEST_CHECK(state.repairs == 1 && state.instructions == traced &&
+                   state.writes == 1 && state.late_calls <= 1 && byte == value);
+        TEST_MSG("case %u, repairs %u, code hooks %u, writes %u, byte %x", i,
+                 state.repairs, state.instructions, state.writes,
+                 (unsigned)byte);
+        TEST_CHECK(read_word(uc, UC_X86_REG_RIP) == Code + sizeof(code) &&
+                   read_word(uc, UC_X86_REG_RAX) == 1 &&
+                   (read_word(uc, UC_X86_REG_EFLAGS) & Status) == 0xd5);
+        TEST_MSG("case %u", i);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {{"test_callback_condition_codes", test_callback_condition_codes},
              {"test_callback_x86_flags", test_callback_x86_flags},
+             {"test_x86_flags_after_fault", test_x86_flags_after_fault},
+             {"test_x86_install_during_store", test_x86_install_during_store},
              {NULL, NULL}};

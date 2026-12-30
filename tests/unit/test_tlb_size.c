@@ -1,8 +1,9 @@
+/* Modified by NeverD contributors, 2026-12-30: use guest register widths. */
 /* Original tests of programs that use more pages than the TLB has slots for at
  * first, and of pages that share a slot, NeverD contributors, 2026-12-27.
+ * Modified by NeverD contributors, 2026-12-29: grouped TLB slots and resizing.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "access_targets.h"
-#include <time.h>
 
 enum {
     Near = 0x100000,   /* pages in a row */
@@ -155,38 +156,102 @@ static void test_pages_of_one_slot(void)
     }
 }
 
-/* A TLB of 64 slots, which is what a flush leaves of one of which little has
- * been used for a tenth of a second. */
-static void test_small_tlb(void)
+/* Once the table grows beyond 4,096 entries, one mark can cover several
+ * slots. Fill a dense group and both ends of sparse groups. A flush must
+ * force a new translation for every page, even for a pair sharing a mark. */
+static void test_flush_grouped_slots(void)
 {
-    uc_engine *engines[LENGTH(accesses)] = {NULL};
-    clock_t end;
+    enum { Base = 0x2000000, Pages = 8192, Warm = 5000, Dense = 64 };
+    static const unsigned sparse[] = {0, 1, 126, 127, 128, 129, 8190, 8191};
 
     FOREACH_ACCESS(a)
     {
         uc_engine *uc;
-
-        if (a > accesses && a->arch == a[-1].arch) {
-            continue; /* One of each: they are open at the same time. */
-        }
-        uc = open_with_pages(a, true);
-        engines[a - accesses] = uc;
-        OK(run(uc, a, false, Near));
-        OK(run(uc, a, false, Near + Size));
-    }
-    end = clock() + CLOCKS_PER_SEC / 8;
-    while (clock() < end) {}
-    FOREACH_ACCESS(a)
-    {
-        uc_engine *uc = engines[a - accesses];
+        uc_hook hook;
+        unsigned fills = 0;
         size_t page_size;
 
-        if (!uc) {
+        if (a > accesses && a->arch == a[-1].arch) {
             continue;
         }
-        OK(uc_ctl_flush_tlb(uc));
+        uc = open_with_pages(a, true);
         OK(uc_query(uc, UC_QUERY_PAGE_SIZE, &page_size));
-        share_slots(uc, a, 64 * (uint64_t)page_size);
+        OK(uc_mem_map(uc, Base, Pages * page_size, UC_PROT_ALL));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, on_fill, &fills, Base,
+                       Base + Pages * page_size - 1));
+        for (unsigned i = 0; i < Warm; ++i) {
+            OK(run(uc, a, false, Base + i * page_size));
+        }
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            OK(uc_ctl_flush_tlb(uc));
+            fills = 0;
+            for (unsigned i = 0; i < LENGTH(sparse); ++i) {
+                OK(run(uc, a, false, Base + sparse[i] * page_size));
+            }
+            for (unsigned i = 0; i < Dense; ++i) {
+                OK(run(uc, a, false, Base + (256 + i) * page_size));
+            }
+            TEST_CHECK(fills == LENGTH(sparse) + Dense);
+            TEST_MSG("%s, pass %u, %u translations", a->name, pass, fills);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+/* Ten pages, 64 pages apart, fit in the expanded table. After enough
+ * sparse flushes they compete for one slot and the eight victim entries.
+ * Walk them twice to tell these cases apart by their refill counts. */
+static unsigned count_refills(uc_engine *uc, const struct access *a,
+                              size_t distance, unsigned count)
+{
+    unsigned fills = 0;
+    uc_hook hook;
+
+    OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, on_fill, &fills, First,
+                   First + count * distance));
+    for (unsigned i = 0; i < 2 * count; ++i) {
+        OK(run(uc, a, false, First + (i % count) * distance));
+    }
+    OK(uc_hook_del(uc, hook));
+    return fills;
+}
+
+static void test_small_tlb(void)
+{
+    enum { Expanded = 640, Stride = 64, Competing = 10, Flushes = 512 };
+
+    FOREACH_ACCESS(a)
+    {
+        uc_engine *uc;
+        size_t page_size;
+        unsigned fills;
+
+        if (a > accesses && a->arch == a[-1].arch) {
+            continue;
+        }
+        uc = open_with_pages(a, true);
+        OK(uc_query(uc, UC_QUERY_PAGE_SIZE, &page_size));
+        for (unsigned i = 0; i < Expanded; ++i) {
+            OK(run(uc, a, false, First + i * page_size));
+        }
+        OK(uc_ctl_flush_tlb(uc));
+        fills = count_refills(uc, a, Stride * page_size, Competing);
+        TEST_CHECK(fills == Competing);
+        TEST_MSG("%s, expanded table, %u translations", a->name, fills);
+
+        /* At most 64 bytes per entry and one bit per slot. After 512
+         * flushes the scans have covered the size of the table. */
+        OK(uc_ctl_flush_tlb(uc));
+        for (unsigned i = 0; i < Flushes; ++i) {
+            OK(run(uc, a, false, Near));
+            OK(run(uc, a, false, Near + Size));
+            OK(uc_ctl_flush_tlb(uc));
+        }
+        fills = count_refills(uc, a, Stride * page_size, Competing);
+        TEST_CHECK(fills == 2 * Competing);
+        TEST_MSG("%s, reduced table, %u translations", a->name, fills);
+        OK(uc_ctl_flush_tlb(uc));
+        share_slots(uc, a, Stride * page_size);
         OK(uc_close(uc));
     }
 }
@@ -265,7 +330,7 @@ static void test_flushed_page(void)
         for (unsigned turn = 0; turn < 4; turn++) {
             /* The first one has lost its slot in turn 0 only. */
             fills = 0;
-            OK(uc_reg_write(uc, a->address, &value));
+            write_word(uc, a->address, value, wide_words(a->arch, a->mode));
             OK(uc_emu_start(uc, Code + 0x200, Code + 0x200 + flushes[f].size, 0,
                             0));
             OK(run(uc, a, false, other));
@@ -411,12 +476,10 @@ static const struct {
 static uint64_t added(uc_engine *uc, const struct access *a, unsigned page)
 {
     const uint64_t begin = page_address(page);
-    uint64_t value = 0;
 
-    OK(uc_reg_write(uc, a->value, &value));
+    write_word(uc, a->value, 0, wide_words(a->arch, a->mode));
     OK(uc_emu_start(uc, begin, begin + a->size, 0, 0));
-    OK(uc_reg_read(uc, a->value, &value));
-    return value;
+    return read_word(uc, a->value);
 }
 
 /* x86 translates what runs once if it has a list of exits, and keeps it as long
@@ -585,6 +648,7 @@ static void test_short_runs(void)
 
 TEST_LIST = {{"test_pages_stay", test_pages_stay},
              {"test_pages_of_one_slot", test_pages_of_one_slot},
+             {"test_flush_grouped_slots", test_flush_grouped_slots},
              {"test_small_tlb", test_small_tlb},
              {"test_copied_page", test_copied_page},
              {"test_flushed_page", test_flushed_page},

@@ -10,7 +10,14 @@
  * operands of x86_sse and x86_ld_vec; operations that change the CPU state.
  * Modified by NeverD contributors, 2026-12-28: the last instruction that may
  * as well have 32-bit operands; SSE instructions whose destination has the
- * place of a source.
+ * place of a source; what an address is made of, and the code that looks a
+ * page up.
+ * Modified by NeverD contributors, 2026-12-29: an exit without a link says
+ * which block it leaves; the blocks that were dropped while they ran; the page
+ * of code that is open; what a slow path stores and loads; x86_br_same; exits
+ * from the middle of a block; what a loop keeps in registers, and the next use
+ * of a value; the result of INC and DEC on top of other flags; the registers
+ * that hold something.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -202,6 +209,13 @@ typedef uint64_t TCGRegSet;
 #else
 #define TCG_TARGET_MAYBE_vec            1
 #endif
+#ifndef TCG_TARGET_HAS_x86_br_same
+#define TCG_TARGET_HAS_x86_br_same 0
+#endif
+#ifndef TCG_TARGET_HAS_side_exit
+#define TCG_TARGET_HAS_side_exit 0
+#endif
+
 #ifndef TCG_TARGET_HAS_v64
 #define TCG_TARGET_HAS_v64              0
 #endif
@@ -528,6 +542,15 @@ typedef struct TCGTemp {
        dead at the end of basic blocks.  */
     unsigned int temp_local:1;
     unsigned int temp_allocated:1;
+    /* It is in const_globals. */
+    unsigned int const_listed:1;
+
+    /* The next operation that reads or writes it, by the number of those from
+       there to the end of the block, or 0. */
+    uint32_t next_use;
+    /* For liveness_pass_1: how many of the operations that take registers away
+       its preferences know of, see la_crossed(). */
+    uint32_t crossed;
 
     tcg_target_long val;
     struct TCGTemp *mem_base;
@@ -571,14 +594,18 @@ typedef struct TCGOp {
     /* Lifetime data of the operands.  */
     unsigned life   : 16;       /* 32 */
 
+    /* Register preferences for the output(s).  */
+    TCGRegSet output_pref[2];
+
+    /* What becomes of next_use of its operands. A call has more of them, for
+       which nothing is known. */
+    uint16_t next_use[6];
+
     /* Next and previous opcodes.  */
     QTAILQ_ENTRY(TCGOp) link;
 
     /* Arguments for the opcode.  */
     TCGArg args[MAX_OPC_PARAM];
-
-    /* Register preferences for the output(s).  */
-    TCGRegSet output_pref[2];
 } TCGOp;
 
 #define TCGOP_CALLI(X)    (X)->param1
@@ -640,14 +667,94 @@ typedef struct TCGRestoreEntry {
     target_ulong data[TARGET_INSN_START_WORDS];
 } TCGRestoreEntry;
 
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+/*
+ * What the slow path of an access, or of a question, does with the registers
+ * of the host. On the fast path nobody looks at those of the guest: they stay
+ * where they are, also when the CPU state has older values of them. The slow
+ * path can fault or call back. In front of its call it stores what the CPU
+ * state does not have, and behind it loads what is read later, which a
+ * callback can have written.
+ */
+/* How many of the guest's registers a loop keeps from turn to turn: the others
+ * of the host are for what happens in between. */
+#define TCG_LOOP_REGS 9
+
+typedef struct TCGSlowConst {
+    TCGTemp *ts;
+    tcg_target_ulong val;
+    struct TCGSlowConst *next;
+} TCGSlowConst;
+
+typedef struct TCGSlowPath {
+    TCGRegSet used; /* what the fast path still needs, but for operands */
+    TCGRegSet save; /* values that are not the guest's and a call would lose */
+    uint8_t nb_stores, nb_loads;
+    struct {
+        uint8_t reg;
+        uint16_t temp; /* a global */
+    } store[TCG_TARGET_NB_REGS / 2], load[TCG_TARGET_NB_REGS / 2];
+    TCGSlowConst *consts; /* globals that are stored, too */
+} TCGSlowPath;
+#endif
+
 struct TCGContext {
     uint8_t *pool_cur, *pool_end;
     TCGPool *pool_first, *pool_current, *pool_first_large;
     int nb_labels;
     int nb_globals;
     int nb_temps;
+    unsigned nb_ops_left; /* see TCGTemp.next_use */
     int nb_indirects;
     int nb_ops;
+
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    /* What the slow path of the access in work does with the registers. */
+    TCGSlowPath *slow_path;
+    /* The registers that an access works with, besides its operands. */
+    TCGRegSet access_regs;
+    /* The globals that may be constants of which the CPU state does not
+     * know. */
+    int nb_const_globals;
+#endif
+
+    /* The block that is being translated up to its first conditional jump, if
+     * it goes on behind that: how many instructions, and bytes. */
+    unsigned x86_first_insns, x86_first_size;
+    /* The bytes of guest code at its start that are a loop of the host's */
+    unsigned x86_loop_bytes;
+    /* Where the CPU state has the PC, for exits from the middle of a block. */
+    intptr_t side_exit_pc;
+    /* The guest changes the code on the page of the block that is being
+     * translated again and again. */
+    bool code_changes;
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    /* The exits in the middle of the block that is being translated. */
+    unsigned nb_side_exits;
+    struct {
+        uint32_t jmp_insn_offset;
+        uint32_t jmp_reset_offset;
+        uint32_t next_offset;
+    } side_exits[TB_SIDE_EXITS];
+    /* The loop that the block is: see tcg_gen_loop_head(). */
+    struct {
+        TCGOp *head;
+        TCGOp *back;
+        bool by_entry;        /* each turn begins at the block's entry */
+        tcg_insn_unit *start; /* where it does otherwise, */
+        unsigned exit;        /* and the number of the jump there */
+        unsigned nb_kept;
+        struct {
+            uint16_t temp;
+            uint8_t reg;
+            bool written;
+        } kept[TCG_LOOP_REGS];
+        /* Those that each turn writes before anything can look at them. The
+         * next turn does not want them, only the way out of the loop does. */
+        unsigned nb_fresh;
+        uint16_t *fresh;
+    } loop;
+#endif
 
     /* goto_tb support */
     tcg_insn_unit *code_buf;
@@ -690,9 +797,32 @@ struct TCGContext {
     void *code_gen_highwater;
 
     size_t tb_phys_invalidate_count;
+    /* The blocks that have been dropped, but may still run: they are on the
+     * lists of their pages. Chained by jmp_list_next[0]. */
+    TranslationBlock *dropped;
+    /* Some of them may be left by now: tb_forget_dropped() */
+    bool dropped_go;
 
     /* Track which vCPU triggers events */
     CPUState *cpu;                      /* *_trans */
+
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    /* The registers that the address of the access in work is made of, and
+     * the address of its instruction: tlb_place_for(). */
+    uint32_t address_key;
+    uint32_t address_value;
+    uint64_t address_pc;
+    /* the code that puts a page into its place: [1] for stores; [1] with
+     * registers to save. The first block that asks for one makes it, in the
+     * room that there is for that behind the epilogue. */
+    tcg_insn_unit *find_page[2][2];
+    tcg_insn_unit *place_counted;
+    tcg_insn_unit *find_page_room;
+    struct TLBPlaceUse *place_use;
+    /* A hook is told of all loads, [1]: of all stores. None of them goes on at
+     * once. */
+    bool told[2];
+#endif
 
     /* These structures are private to tcg-target.inc.c.  */
 #ifdef TCG_TARGET_NEED_LDST_LABELS
@@ -719,6 +849,9 @@ struct TCGContext {
     /* Scratch arrays filled before use. See tcg_context_init. */
     TCGTemp temps[TCG_MAX_TEMPS]; /* globals first, temps after */
     uint16_t gen_insn_end_off[TCG_MAX_INSNS];
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    uint16_t const_globals[TCG_MAX_TEMPS]; /* nb_const_globals of them */
+#endif
     target_ulong gen_insn_data[TCG_MAX_INSNS][TARGET_INSN_START_WORDS];
 
     QTAILQ_HEAD(, TCGOp) ops, free_ops;
@@ -727,6 +860,19 @@ struct TCGContext {
     /* Tells which temporary holds a given register.
        It does not take into account fixed registers */
     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
+    TCGRegSet held_regs; /* those of them that are not NULL */
+
+    /* tcg_optimize() has seen something that no path leads to. */
+    bool has_unreachable;
+
+    /* liveness_pass_1: the calls and accesses behind the present operation,
+     * and the numbers of the last ones in the order of the pass. */
+    uint32_t nb_crossed, crossed_call, crossed_access;
+    /* Globals written since the last access in that order, which nothing may
+     * read behind it. NB_WRITTEN is larger than the list if it has not taken
+     * all of them. */
+    unsigned nb_written;
+    uint16_t written[32];
 
     /* Hosts of 64 bits whose 32-bit instructions clear the upper half of the
      * register that they write: the last instruction that ends at NARROW_END
@@ -745,7 +891,8 @@ struct TCGContext {
     bool halt_at_page_start;
     /* Upper bound on x86 exits that can intersect a cached block. */
     uint64_t x86_last_code_byte;
-    /* Same-page taken edge of the current x86 conditional branch. */
+    /* Where the one conditional jump at the end of an x86 block leads to that
+     * can itself be linked. */
     TCGLabel *x86_cond_exit;
     /* Targets of address-space-dependent x86 jump patches. */
     TranslationBlock *x86_page_targets;
@@ -770,7 +917,7 @@ struct TCGContext {
     struct uc_struct *uc;
 
     /* qemu/target/i386/translate.c: global register indexes */
-    TCGv cpu_cc_dst, cpu_cc_src, cpu_cc_src2;
+    TCGv cpu_cc_dst, cpu_cc_src, cpu_cc_src2, cpu_cc_inc;
     TCGv_i32 cpu_cc_op;
     TCGv cpu_regs[56]; // 16 GRP for x64
     /* only x86 need cpu_seg_base[]. */
@@ -869,6 +1016,14 @@ struct TCGContext {
     /* End of the code that the translator has read for the block, which is
      * behind the code that it has taken where it looks ahead. */
     uint64_t code_read;
+
+    /* The page that the translator reads code from, while there is nothing
+     * to ask about it: see translator_open_page(). SIZE is 0 without one. */
+    struct {
+        const uint8_t *host;
+        uint64_t addr;
+        uint32_t size;
+    } code_page;
 
     // target/s390x/translate.c
     TCGv_i64 psw_addr;
@@ -1004,6 +1159,11 @@ static inline void tcg_set_insn_start_param(TCGOp *op, int arg, target_ulong v)
 #endif
 }
 
+/* How a side_exit compares its operands, and how many of their lower bits. */
+#define SIDE_EXIT(cond, size) ((cond) | (size) << 8)
+#define SIDE_EXIT_COND(X)     ((TCGCond)((X) & 0xff))
+#define SIDE_EXIT_SIZE(X)     ((MemOp)((X) >> 8))
+
 /* The last op that was emitted.  */
 static inline TCGOp *tcg_last_op(TCGContext *tcg_ctx)
 {
@@ -1028,6 +1188,21 @@ static inline bool tcg_op_buf_full(TCGContext *tcg_ctx)
 /* user-mode: mmap_lock must be held for tcg_malloc_internal. */
 void *tcg_malloc_internal(TCGContext *s, int size);
 void tcg_pool_reset(TCGContext *s);
+/* An engine's code buffer has a 32-bit size. Encode a TB pointer
+ * with its exit tag as a single immediate, reserving zero for no TB. */
+static inline uint32_t tcg_tb_offset(const TCGContext *s, uintptr_t tagged)
+{
+    uintptr_t offset = tagged - (uintptr_t)s->region.start;
+
+    tcg_debug_assert(offset < UINT32_MAX);
+    return (uint32_t)offset + 1;
+}
+
+static inline uintptr_t tcg_tb_from_offset(const TCGContext *s, uint32_t offset)
+{
+    return offset ? (uintptr_t)s->region.start + offset - 1 : 0;
+}
+
 TranslationBlock *tcg_tb_alloc(TCGContext *s);
 #ifdef TARGET_I386
 bool x86_init_codegen(TCGContext *s);
@@ -1426,6 +1601,11 @@ static inline MemOp get_memop(TCGMemOpIdx oi)
     return oi >> 4;
 }
 
+/* Above both stands what the slow path of a load or a store asks behind the
+ * access: 0 for nothing, or 1 + UC_ASK_STOP or UC_ASK_SLOT. */
+#define UC_OI_ASK_SHIFT 16
+#define UC_OI_ACCESS ((1U << UC_OI_ASK_SHIFT) - 1)
+
 /**
  * get_mmuidx
  * @oi: combined op/idx parameter
@@ -1452,24 +1632,26 @@ static inline unsigned get_mmuidx(TCGMemOpIdx oi)
  *
  * Return: The return value is the value passed to the corresponding
  * tcg_gen_exit_tb() at translation time of the last TB attempted to execute.
- * The value is either zero or a 4-byte aligned pointer to that TB combined
- * with additional information in its two least significant bits. The
+ * The value is either zero or a 16-byte aligned pointer to that TB combined
+ * with additional information in its four least significant bits. The
  * additional information is encoded as follows:
- *  0, 1: the link between this TB and the next is via the specified
- *        TB index (0 or 1). That is, we left the TB via (the equivalent
- *        of) "goto_tb <index>". The main loop uses this to determine
- *        how to link the TB just executed to the next.
- *  2:    we are using instruction counting code generation, and we
- *        did not start executing this TB because the instruction counter
- *        would hit zero midway through it. In this case the pointer
- *        returned is the TB we were about to execute, and the caller must
- *        arrange to execute the remaining count of instructions.
- *  3:    we stopped because the CPU's exit_request flag was set
+ *  0 ... TB_EXIT_IDXMAX:
+ *        the link between this TB and the next is via the specified
+ *        TB index: 0 or 1 at its end, the others in its middle. That is,
+ *        we left the TB via (the equivalent of) "goto_tb <index>". The
+ *        main loop uses this to determine how to link the TB just executed
+ *        to the next.
+ *  TB_EXIT_UNLINKED:
+ *        the TB has run to an end behind which nothing is to be linked, that
+ *        is, tcg_gen_exit_tb() has been given no TB. The main loop wants to
+ *        know only which one ran last.
+ *  TB_EXIT_REQUESTED:
+ *        we stopped because the CPU's exit_request flag was set
  *        (usually meaning that there is an interrupt that needs to be
  *        handled). The pointer returned is the TB we were about to execute
  *        when we noticed the pending exit request.
  *
- * If the bottom two bits indicate an exit-via-index then the CPU
+ * If the bottom four bits are not TB_EXIT_REQUESTED then the CPU
  * state is correctly synchronised and ready for execution of the next
  * TB (and in particular the guest PC is the address to execute next).
  * Otherwise, we gave up on execution of this TB before it started, and
@@ -1482,12 +1664,6 @@ static inline unsigned get_mmuidx(TCGMemOpIdx oi)
  * to this default (which just calls the prologue.code emitted by
  * tcg_target_qemu_prologue()).
  */
-#define TB_EXIT_MASK      3
-#define TB_EXIT_IDX0      0
-#define TB_EXIT_IDX1      1
-#define TB_EXIT_IDXMAX    1
-#define TB_EXIT_REQUESTED 3
-
 #ifdef HAVE_TCG_QEMU_TB_EXEC
 uintptr_t tcg_qemu_tb_exec(CPUArchState *env, uint8_t *tb_ptr);
 #else
@@ -1714,6 +1890,29 @@ static inline const TCGOpcode *tcg_swap_vecop_list(const TCGOpcode *n)
 bool tcg_can_emit_vecop_list(TCGContext *tcg_ctx, const TCGOpcode *, TCGType, unsigned);
 
 void check_exit_request(TCGContext *tcg_ctx);
+
+/* Whether the registers of the guest stay in those of the host over accesses
+ * to memory. What a fault or a callback needs of them, and the question
+ * behind the callback, is all in the slow path of the access then. Globals
+ * that are reached through another one are not kept. */
+static inline bool tcg_keeps_registers(const TCGContext *s)
+{
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    return s->nb_indirects == 0;
+#else
+    return false;
+#endif
+}
+
+/* How many more exits the middle of this block can have. */
+static inline unsigned tcg_side_exits_left(const TCGContext *s)
+{
+#ifdef TCG_TARGET_KEEPS_REGISTERS
+    return tcg_keeps_registers(s) ? TB_SIDE_EXITS - s->nb_side_exits : 0;
+#else
+    return 0;
+#endif
+}
 void uc_insn_start(TCGContext *tcg_ctx);
 void uc_insn_changes(TCGContext *tcg_ctx);
 void uc_helper_accesses(TCGContext *tcg_ctx, bool begins);

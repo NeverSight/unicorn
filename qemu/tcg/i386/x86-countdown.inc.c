@@ -78,7 +78,7 @@ static void tcg_out_countdown_run(TCGContext *s, TranslationBlock *tb,
     /* Each update uses at most MOVABS, two IMULs, two ADDs and
      * a store. Include the entry guard and both flag calculations. */
     QEMU_BUILD_BUG_ON(40 * CPU_NB_REGS + 352 > TCG_HIGHWATER);
-    tb->x86_loop_size = loop->extent;
+    tb->x86_loop_size = MAX(loop->extent, tb->size);
     tcg_out_loop_guard(s, tb, NULL, keep ? X86_LOOP_KEEP_CARRY : 0,
                        -1, false, normal);
     tcg_out_ld(s, w ? TCG_TYPE_I64 : TCG_TYPE_I32, count, TCG_AREG0,

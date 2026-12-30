@@ -2,6 +2,7 @@
  * internal execution defines for qemu
  *
  *  Copyright (c) 2003 Fabrice Bellard
+ * Modified by NeverD contributors, 2026-12-29: memory callbacks at translation.
  * Modified by NeverD contributors, 2026-12-19: identify counted and exit-dependent TBs.
  * Modified by NeverD contributors, 2026-12-24: the bytes of a page that hold
  * no translated code; x86 blocks that check the run's end they hold.
@@ -12,7 +13,10 @@
  * Modified by NeverD contributors, 2026-12-27: code in pages with several
  * protections; a flush of a page whatever its tag; tb_unlink_pages.
  * Modified by NeverD contributors, 2026-12-28: every block has the same
- * cluster; tb_next_page.
+ * cluster; tb_next_page; tlb_place_for, tlb_place_missed, tlb_places_free.
+ * Modified by NeverD contributors, 2026-12-29: blocks that run go over to the
+ * copy of their page; tb_forget_dropped; tlb_page_alone and tlb_place_counted;
+ * indirect branches that are linked; the exits of a block, and its parts.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -391,6 +395,18 @@ struct tb_tc {
     size_t size;
 };
 
+/* A jump out of the middle of a block: a conditional branch behind which the
+ * block goes on. The fields are those of the two exits at its end. */
+typedef struct TBSideExit {
+    uintptr_t jmp_list_next;
+    uintptr_t jmp_dest;
+    uint32_t jmp_insn_offset;
+    uint32_t jmp_reset_offset;
+    /* Where the block goes on, right behind the conditional jump that leads
+     * out of it; 0 for the jump of a loop to its next turn. */
+    uint32_t next_offset;
+} TBSideExit;
+
 struct TranslationBlock {
     target_ulong pc;   /* simulated PC corresponding to this block (EIP + CS base) */
     target_ulong cs_base; /* CS base for this block */
@@ -476,6 +492,9 @@ struct TranslationBlock {
     uintptr_t jmp_list_head;
     uintptr_t jmp_list_next[2];
     uintptr_t jmp_dest[2];
+    /* The exits in the middle of the block, whose numbers begin with
+     * TB_EXIT_SIDE: behind its code. Few blocks have any. */
+    TBSideExit *side_exits;
     uint32_t hash;  // unicorn needs this hash to remove this TB from QHT cache
     /* For uc_ctl_flush_tb, which keeps a block whose code is unchanged: the
      * guest bytes the block was made from, as one more than their place in
@@ -486,16 +505,40 @@ struct TranslationBlock {
     uint32_t code_copy;
     uint32_t made_at;
     uint32_t checked_at;
+    uint8_t nb_side_exits;
 #ifdef TARGET_I386
     /* Register indices plus one. Exit zero owns the direct dependency
      * on a dispatcher. Exit one caches that dispatcher's dynamic target. */
     uint8_t x86_register_jump;
     uint8_t x86_dispatch_reg;
     bool x86_dispatch_ready;
+    /* Exit zero is an indirect branch that is linked to where it went first,
+     * and what it may still spend on that. */
+    bool x86_learned_exit;
+    uint8_t x86_link_budget;
+#define X86_LINK_BUDGET 64
     bool x86_page_target;
+#endif
+    bool unwatched; /* Compiled without callbacks on successful accesses. */
+#ifdef TARGET_I386
     TranslationBlock *x86_page_next;
 #endif
 };
+
+/* The fields of the exit N of a block, wherever they are. */
+static inline uintptr_t *tb_jmp_list_next(TranslationBlock *tb, unsigned n)
+{
+    return likely(n < TB_EXIT_SIDE)
+               ? &tb->jmp_list_next[n]
+               : &tb->side_exits[n - TB_EXIT_SIDE].jmp_list_next;
+}
+
+static inline uintptr_t *tb_jmp_dest(TranslationBlock *tb, unsigned n)
+{
+    return likely(n < TB_EXIT_SIDE)
+               ? &tb->jmp_dest[n]
+               : &tb->side_exits[n - TB_EXIT_SIDE].jmp_dest;
+}
 
 /* TB has not run: the CPU is where it begins. A linked jump to it does not
  * write the PC, nor what else the block is known by. */
@@ -556,6 +599,7 @@ void tb_invalidate_phys_addr(AddressSpace *as, hwaddr addr, MemTxAttrs attrs);
 #ifdef TARGET_I386
 bool tb_page_code_free_range(struct uc_struct *uc, tb_page_addr_t addr,
                              unsigned *first, unsigned *end);
+void tb_forget_dropped(struct uc_struct *uc, const TranslationBlock *running);
 #endif
 void tb_flush(CPUState *cpu);
 void tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, tb_page_addr_t page_addr);
@@ -563,6 +607,10 @@ void tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, tb_page_addr_
  * of the blocks it is linked to is compared with memory, once per flush.
  * A block whose code has changed is dropped. */
 bool tb_check_code(struct uc_struct *uc, TranslationBlock *tb);
+/* What hooks are told of the block that LEFT names, with the number of the
+ * exit that was taken. Of one that goes on behind conditional jumps, which
+ * is from before there were hooks, it is the part that was left. */
+void tb_part_left(uintptr_t left, uc_tb *told);
 /* The page that a block at PC with FLAGS goes on in. */
 static inline target_ulong tb_next_page(struct uc_struct *uc, target_ulong pc,
                                         uint32_t flags)
@@ -671,13 +719,23 @@ bool uc_code_goes_on(CPUArchState *env, target_ulong pc);
 
 void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length);
 
-/* Unicorn: a copy has taken the place of these pages, which a snapshot holds.
- * No block goes on to one of their blocks without a look-up any more. */
+/* Unicorn: a copy at TO has taken the place of these pages, which a snapshot
+ * holds. No block goes on to one of their blocks without a look-up any more.
+ * RETADDR is that of the store of the guest behind it, or 0. */
 void tb_unlink_pages(struct uc_struct *uc, tb_page_addr_t start,
-                     tb_page_addr_t end);
+                     tb_page_addr_t end, tb_page_addr_t to, uintptr_t retaddr);
 
 /* exec.c */
 void tb_flush_jmp_cache(CPUState *cpu, target_ulong addr);
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+uint32_t tlb_place_for(CPUArchState *env, int mmu_idx, bool store,
+                       uint32_t behind, uint32_t key, uint32_t value,
+                       uint64_t pc, bool *counts);
+void tlb_place_missed(CPUArchState *env, uint32_t at, const uintptr_t *from);
+void tlb_place_counted(CPUArchState *env, uint32_t at, const uintptr_t *from);
+void tlb_page_alone(CPUArchState *env, uint32_t at, uint32_t mmu_idx);
+void tlb_places_free(TCGContext *s);
+#endif
 #ifdef TARGET_I386
 void x86_unlink_pages(CPUState *cpu);
 #endif

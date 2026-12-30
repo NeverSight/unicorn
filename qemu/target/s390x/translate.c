@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-29: a device callback can write
+ * the flags in the middle of a translated block. */
 /*
  *  S/390 translation
  *
@@ -35,7 +37,9 @@
    instructions; the registers of CDSG have even numbers.
    Modified by NeverD contributors, 2026-12-27: the access-register mode; the
    condition code in what EXTRACT PSW stores; odd instruction addresses; the
-   short status word of LOAD PSW, and invalid ones. */
+   short status word of LOAD PSW, and invalid ones.
+   Modified by NeverD contributors, 2026-12-29: code is read by the
+   translator's functions. */
 
 /* #define DEBUG_INLINE_BRANCHES */
 #define S390X_DEBUG_DISAS
@@ -404,12 +408,12 @@ static void update_cc_op(DisasContext *s)
 
 static inline uint64_t ld_code2(CPUS390XState *env, uint64_t pc)
 {
-    return (uint64_t)cpu_lduw_code(env, pc);
+    return translator_lduw(env->uc->tcg_ctx, env, pc);
 }
 
 static inline uint64_t ld_code4(CPUS390XState *env, uint64_t pc)
 {
-    return (uint64_t)(uint32_t)cpu_ldl_code(env, pc);
+    return translator_ldl(env->uc->tcg_ctx, env, pc);
 }
 
 static int get_mem_index(DisasContext *s)
@@ -7170,7 +7174,7 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
     bool hooked = !s->ex_value &&
                   HOOK_EXISTS_BOUNDED(s->uc, UC_HOOK_CODE, s->base.pc_next);
     /* So does the hook of an access. What it writes holds from there on. */
-    if (hooked || (unlikely(s->uc->hook_mask & UC_MEMORY_HOOKS) && insn &&
+    if (hooked || (unlikely(uc_has_memory_callbacks(s->uc)) && insn &&
                    insn_can_access(insn))) {
         update_cc_op(s);
         s->cc_op = CC_OP_DYNAMIC;

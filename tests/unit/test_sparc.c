@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: entry addresses of both widths. */
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 #include "unicorn_test.h"
 
@@ -56,7 +57,41 @@ static void test_sparc_context_windows(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"test_sparc_context_windows", test_sparc_context_windows},
+/* The low word of a 32-bit entry address need not be the first word
+ * of the uint64_t passed to uc_emu_start. Keep the high word for V9. */
+static void test_start_pc(void)
+{
+    static const uint8_t add[] = {0x90, 0x02, 0x20, 0x01}; /* add %o0,1,%o0 */
+
+    for (int wide = 0; wide <= 1; wide++) {
+        const int mode = wide ? UC_MODE_SPARC64 : UC_MODE_SPARC32;
+        const uint64_t base = wide ? UINT64_C(0x100012000) : 0x12000;
+        const uint64_t entry = base + 0x40;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_SPARC, mode | UC_MODE_BIG_ENDIAN, &uc));
+        OK(uc_mem_map(uc, base, 0x2000, UC_PROT_ALL));
+        OK(uc_mem_write(uc, entry, add, sizeof(add)));
+        OK(uc_emu_start(uc, entry, entry + sizeof(add), 0, 0));
+        if (wide) {
+            uint64_t pc = 0, result = 0;
+
+            OK(uc_reg_read(uc, UC_SPARC_REG_PC, &pc));
+            OK(uc_reg_read(uc, UC_SPARC_REG_O0, &result));
+            TEST_CHECK(pc == entry + sizeof(add) && result == 1);
+        } else {
+            uint32_t pc = 0, result = 0;
+
+            OK(uc_reg_read(uc, UC_SPARC_REG_PC, &pc));
+            OK(uc_reg_read(uc, UC_SPARC_REG_O0, &result));
+            TEST_CHECK(pc == entry + sizeof(add) && result == 1);
+        }
+        OK(uc_close(uc));
+    }
+}
+
+TEST_LIST = {{"test_start_pc", test_start_pc},
+             {"test_sparc_context_windows", test_sparc_context_windows},
              
         {"test_virtual_read", test_virtual_read},
         {NULL, NULL}

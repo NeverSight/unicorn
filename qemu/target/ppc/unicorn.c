@@ -5,7 +5,9 @@
    flags; AltiVec and VSX registers; contexts without the SPR callbacks; no
    FPSCR writes to a context.
    Modified by NeverD contributors, 2026-12-27: a context brings registers
-   only; the timers of an engine end with it. */
+   only; the timers of an engine end with it.
+   Modified by NeverD contributors, 2026-12-29: the callbacks of the special
+   registers are no part of a context. */
 
 #include "qemu/osdep.h"
 #include "hw/ppc/ppc.h"
@@ -325,26 +327,6 @@ static int ppc_cpus_init(struct uc_struct *uc, const char *cpu_model)
     return 0;
 }
 
-/*
- * A context leaves out spr_cb, the model's SPR access callbacks, names and
- * reset values: the CPU's creation sets them once, and they are most of the
- * CPU state. The context keeps its layout, so registers read from it as
- * before.
- */
-#define PPC_CONTEXT_SKIP offsetof(CPUPPCState, spr_cb)
-#define PPC_CONTEXT_RESUME \
-    (PPC_CONTEXT_SKIP + sizeof(((CPUPPCState *)0)->spr_cb))
-
-static uc_err ppc_context_save(struct uc_struct *uc, uc_context *context)
-{
-    const char *env = uc->cpu->env_ptr;
-
-    memcpy(context->data, env, PPC_CONTEXT_SKIP);
-    memcpy(context->data + PPC_CONTEXT_RESUME, env + PPC_CONTEXT_RESUME,
-           context->context_size - PPC_CONTEXT_RESUME);
-    return UC_ERR_OK;
-}
-
 /* Whether the entries of the TLB of one state hold for the other. */
 static bool same_translation(const CPUPPCState *a, const CPUPPCState *b)
 {
@@ -395,9 +377,7 @@ static uc_err ppc_context_restore(struct uc_struct *uc, uc_context *context)
         return UC_ERR_ARG;
     }
     flush = env->tlb_need_flush || !same_translation(env, saved);
-    memcpy(env, context->data, PPC_CONTEXT_SKIP);
-    memcpy((char *)env + PPC_CONTEXT_RESUME, context->data + PPC_CONTEXT_RESUME,
-           context->context_size - PPC_CONTEXT_RESUME);
+    memcpy(env, context->data, context->context_size);
     env->tlb = tlb;
     env->last_way = last_way;
     env->tb_env = tb_env;
@@ -431,7 +411,6 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = ppc_get_pc;
     uc->cpus_init = ppc_cpus_init;
     uc->cpu_context_size = offsetof(CPUPPCState, uc);
-    uc->context_save = ppc_context_save;
     uc->context_restore = ppc_context_restore;
     uc_common_init(uc);
 }

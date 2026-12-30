@@ -5,6 +5,10 @@
  * target.
  * Modified by NeverD contributors, 2026-12-27: what the TLB marks and counts;
  * the CPU state begins at a cache line.
+ * Modified by NeverD contributors, 2026-12-28: the pages that accesses of
+ * generated code have found lately.
+ * Modified by NeverD contributors, 2026-12-29: runs of pages and the
+ * bytes scanned during TLB flushes.
  *
  * Copyright (c) 2003 Fabrice Bellard
  *
@@ -129,6 +133,16 @@ typedef struct CPUTLBEntry {
             /* PAGE_READ/WRITE bits for TLB_FORCE_SLOW added by observers,
              * independent of permissions and code write protection. */
             uint8_t hook_slow;
+            /* Who holds the page that this entry is of: bit 0 is about loads
+             * and bit 1 about stores, in all three. tlb_page_alone() has found
+             * it as a neighbour of another one; */
+            uint8_t in_run;
+            /* a place has taken it from here. */
+            uint8_t taken;
+            /* Who may still hold pages that had this slot of the table before.
+             * It stays with the slot, also when a flush of one page empties
+             * that. All ones: nobody, since all entries went. */
+            uint8_t others;
         };
         /* padding to get a power of two size */
         uint8_t dummy[1 << CPU_TLB_ENTRY_BITS];
@@ -169,8 +183,8 @@ typedef struct CPUTLBDesc {
      */
     target_ulong large_page_addr;
     target_ulong large_page_mask;
-    /* host time (in ns) at the beginning of the time window */
-    int64_t window_begin_ns;
+    /* Bytes of slot marks scanned during consecutive sparse flushes. */
+    uint64_t window_scan_bytes;
     /* maximum number of entries observed in the window */
     size_t window_max_entries;
     /* what is in use, in the table and in the victim table */
@@ -210,6 +224,73 @@ typedef struct CPUTLBDescFast {
     CPUTLBEntry *table;
 } CPUTLBDescFast QEMU_ALIGNED(2 * sizeof(void *));
 
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+/*
+ * Pages that accesses of generated code have found in the table lately. Each
+ * access has its place and asks there first: that takes a subtraction and a
+ * comparison, and what it loads from there does not depend on the address.
+ * Accesses whose addresses are made of the same registers share a place, see
+ * tlb_place_for().
+ *
+ * A place holds a page to which an entry of the table let such an access go at
+ * once: plain RAM that nobody watches. When its neighbours are such pages too,
+ * and are its neighbours in the host's memory, it holds the whole run of them.
+ * The runs that were found last are in a list, where all places of the MMU mode
+ * look for them. A page may stay when another one takes its entry, but not when
+ * the entry would have to go or to change for the page itself:
+ * tlb_forget_places(), tlb_forget_page().
+ */
+#define TLB_PLACES 64 /* for loads, and as many for stores */
+/* how many MMU modes have places */
+#define TLB_PLACE_BANKS (NB_MMU_MODES < 4 ? NB_MMU_MODES : 4)
+#define TLB_PLACE_NONE UINT32_MAX
+#define TLB_RUNS 5 /* for loads, and as many for stores */
+
+typedef struct CPUTLBRun {
+    uint64_t start;
+    uint64_t bytes;  /* of all its pages; 0: there are none */
+    uint64_t addend; /* from an address on them to the host's */
+} CPUTLBRun;
+
+typedef struct CPUTLBPlace {
+    uint64_t start;
+    uint64_t room; /* the bytes that an access can begin with: all but the
+                      last BEHIND ones; 0: it holds nothing */
+    uint64_t addend;
+    uint32_t behind; /* how many bytes the widest access that asks here has
+                        behind its first one, or 7 */
+    uint32_t left;   /* misses until tlb_place_missed() looks at the place */
+    uint32_t turns;  /* accesses until tlb_place_counted() ends the counting,
+                        where they are counted */
+    uint32_t alone;  /* misses on pages that are in no run until
+                        tlb_page_alone() looks at their neighbours */
+    uint32_t armed;  /* what that began with */
+    uint32_t looked; /* the number of the page where it was last */
+} CPUTLBPlace;
+
+/* The first index is 1 for stores, here and below. */
+typedef struct CPUTLBPlaces {
+    CPUTLBPlace place[2][TLB_PLACES];
+} CPUTLBPlaces;
+
+/* What an MMU mode has of all this */
+typedef struct CPUTLBRuns {
+    CPUTLBRun run[2][TLB_RUNS];
+    uint64_t held;   /* 0: none of its runs and places holds anything */
+    uint8_t bank;    /* where its places are, counted from 1; 0: nowhere */
+    uint8_t used[2]; /* how many of them were ever in use */
+    uint8_t next[2]; /* the run that has to go for a new one */
+    uint8_t looks[2]; /* for neighbours: each one goes further, up to a limit */
+} CPUTLBRuns;
+
+/* The places of an MMU mode that have gone on to a page next to theirs last:
+ * tlb_page_comes() */
+typedef struct CPUTLBWalks {
+    uint32_t last[2]; /* four of them: in a byte the number + 1 of each */
+    uint32_t in_vain; /* pages that have come since one of them took one */
+} CPUTLBWalks;
+#endif
+
 /*
  * Data elements that are shared between all MMU modes.
  */
@@ -243,6 +324,13 @@ typedef struct CPUTLBCommon {
  */
 
 typedef struct CPUTLB {
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+    /* The banks are given out from the last one on: nothing ever touches the
+     * memory of the others. */
+    CPUTLBPlaces places[TLB_PLACE_BANKS];
+    CPUTLBRuns runs[NB_MMU_MODES];
+    CPUTLBWalks walks[NB_MMU_MODES];
+#endif
     CPUTLBCommon c;
     CPUTLBDesc d[NB_MMU_MODES];
     CPUTLBDescFast f[NB_MMU_MODES];
@@ -251,6 +339,13 @@ typedef struct CPUTLB {
 /* This will be used by TCG backends to compute offsets.  */
 #define TLB_MASK_TABLE_OFS(IDX) \
     ((int)offsetof(ArchCPU, neg.tlb.f[IDX]) - (int)offsetof(ArchCPU, env))
+
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
+#define TLB_PLACE_OFS                                                          \
+    ((int)offsetof(ArchCPU, neg.tlb.places) - (int)offsetof(ArchCPU, env))
+#define TLB_RUNS_OFS                                                           \
+    ((int)offsetof(ArchCPU, neg.tlb.runs) - (int)offsetof(ArchCPU, env))
+#endif
 
 /*
  * This structure must be placed in ArchCPU immediately

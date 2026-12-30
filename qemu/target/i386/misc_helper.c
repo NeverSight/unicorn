@@ -17,6 +17,8 @@
  * needs no helper, HLT ends the instruction; intercepts of control registers
  * come behind the faults of the value; selective writes of CR0; VM_HSAVE_PA
  * takes only the address of a page.
+ * Modified by NeverD contributors, 2026-12-29: respect pending code changes
+ * in counted block callbacks.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -55,7 +57,7 @@ static QEMU_NOINLINE void x86_count_block_icount(CPUX86State *env,
     uc_dispatch_trace(uc, UC_HOOK_BLOCK_ICOUNT_IDX, tb->pc,
                       tb->icount - ((tb_cflags(tb) & CF_UC_EXIT) != 0),
                       retaddr);
-    if (cpu_loop_exit_requested(uc->cpu)) {
+    if (cpu_loop_exit_requested(uc->cpu) && !uc_smc_waits(uc)) {
         helper_check_stop(env);
     }
 }
@@ -80,7 +82,7 @@ static inline QEMU_ALWAYS_INLINE void x86_count_block(CPUX86State *env,
             env->eip = x86_code_offset(tb->pc, tb->cs_base);
             uc_dispatch_trace(uc, UC_HOOK_BLOCK_IDX, tb->pc, tb->size,
                               GETPC());
-            if (cpu_loop_exit_requested(uc->cpu)) {
+            if (cpu_loop_exit_requested(uc->cpu) && !uc_smc_waits(uc)) {
                 helper_check_stop(env);
             }
         }

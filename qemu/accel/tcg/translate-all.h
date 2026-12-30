@@ -5,6 +5,9 @@
  *  Modified by NeverD contributors, 2026-12-19: cached callback state.
  *  Modified by NeverD contributors, 2026-12-25: restore_cached_opc is always
  *  inlined; whether a write is known to miss the code of its page.
+ *  Modified by NeverD contributors, 2026-12-29: identify the part of an
+ *  extended block interrupted by a memory access and query translated
+ *  pages. Check the running block after a callback.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -24,6 +27,32 @@
 
 #include "exec/exec-all.h"
 #include "tcg/tcg.h"
+
+/* A nonlocal exit can interrupt an extended TB before its last part.
+ * The first branch beyond the interrupted instruction identifies the
+ * part to report as the predecessor of the next generated block. */
+static inline void tb_note_exit(CPUState *cpu, uintptr_t retaddr)
+{
+#ifdef TARGET_I386
+    TCGContext *s = cpu->uc->tcg_ctx;
+    uintptr_t left = tcg_tb_from_offset(s, cpu->last_tb_offset);
+    TranslationBlock *tb = (void *)(left & ~TB_EXIT_MASK);
+    uintptr_t at;
+    unsigned i;
+
+    if (!tb || !retaddr || !tb->nb_side_exits) {
+        return;
+    }
+    at = retaddr - GETPC_ADJ - (uintptr_t)tb->tc.ptr;
+    for (i = 0; i < tb->nb_side_exits; i++) {
+        if (at < tb->side_exits[i].next_offset) {
+            cpu->last_tb_offset =
+                tcg_tb_offset(s, (uintptr_t)tb | (TB_EXIT_SIDE + i));
+            return;
+        }
+    }
+#endif
+}
 
 /* Keep two adjacent entries per set. A load and a store in a tight loop
  * can have identical hashes after a small change to generated code. */
@@ -55,14 +84,17 @@ restore_cached_opc(TCGContext *s, CPUArchState *env, uintptr_t pc)
 /* translate-all.c */
 #ifdef TARGET_I386
 void x86_refund_redirect(CPUState *cpu, uintptr_t host_pc);
+bool x86_retry_changed_code(CPUState *cpu, const TranslationBlock *tb,
+                            uintptr_t host_pc, bool completed);
 #endif
 struct page_collection *page_collection_lock(struct uc_struct *uc, tb_page_addr_t start,
                                              tb_page_addr_t end);
 void page_collection_unlock(struct page_collection *set);
-/* False only if the page has no translated code to protect. */
 const uint8_t *ram_page_or_null(struct uc_struct *uc, ram_addr_t addr);
+bool tb_page_has_code(struct uc_struct *uc, tb_page_addr_t addr);
 bool tb_page_write_misses_code(struct uc_struct *uc, tb_page_addr_t start,
                                unsigned len);
+/* False only if the page has no translated code to protect. */
 bool tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
                                   tb_page_addr_t start, int len,
                                   uintptr_t retaddr);

@@ -32,6 +32,10 @@
  *  a run in modes of the host's floating-point unit of its own.
  *  Modified by NeverD contributors, 2026-12-28: x86 code ends at the limit of
  *  its segment.
+ *  Modified by NeverD contributors, 2026-12-29: the block that a new edge
+ *  comes from; blocks that were dropped while they ran; indirect branches ask
+ *  for links only so often; exits from the middle of a block, and which part
+ *  of it was left.
  */
 
 #include "qemu/osdep.h"
@@ -99,7 +103,7 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
     tb_exit = ret & TB_EXIT_MASK;
     // trace_exec_tb_exit(last_tb, tb_exit);
 
-    if (tb_exit > TB_EXIT_IDX1) {
+    if (tb_exit == TB_EXIT_REQUESTED) {
         /* We didn't start executing this TB (eg because the instruction
          * counter hit zero); we must restore the guest PC to the address
          * of the start of the TB.
@@ -211,7 +215,9 @@ TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
 void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
 {
     if (TCG_TARGET_HAS_direct_jump) {
-        uintptr_t offset = tb->jmp_target_arg[n];
+        uintptr_t offset =
+            n < TB_EXIT_SIDE ? tb->jmp_target_arg[n]
+                             : tb->side_exits[n - TB_EXIT_SIDE].jmp_insn_offset;
         uintptr_t tc_ptr = (uintptr_t)tb->tc.ptr;
         tb_target_set_jmp_target(tc_ptr, tc_ptr + offset, addr);
     } else {
@@ -219,32 +225,59 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
     }
 }
 
+/* The indirect branch at the end of TB has asked for a link that cannot be
+ * made. That takes longer than to look the next block up, and with its budget
+ * used up the branch does nothing else any more: no target matches then, but
+ * the block itself. */
+static inline void tb_link_refused(TranslationBlock *tb, int n)
+{
+#ifdef TARGET_I386
+    enum { Price = 8 };
+
+    if (n || !tb->x86_learned_exit) {
+        return;
+    }
+    if (tb->x86_link_budget > Price) {
+        tb->x86_link_budget -= Price;
+        return;
+    }
+    tb->x86_link_budget = 0;
+    tb->x86_linked_pc = tb->pc;
+    atomic_or(&tb->jmp_dest[0], 1);
+#endif
+}
+
 static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
                                TranslationBlock *tb_next)
 {
     uintptr_t old;
 #ifdef TARGET_I386
-    bool cross = (tb->x86_register_jump || tb->x86_dispatch_reg) &&
-                 ((tb->pc ^ tb_next->pc) & TARGET_PAGE_MASK);
+    /* Direct jumps do not leave the pages of the block. */
+    const bool learned = !n && tb->x86_learned_exit;
+    const bool cross = (learned || (n <= 1 && tb->x86_dispatch_reg)) &&
+                       ((tb->pc ^ tb_next->pc) & TARGET_PAGE_MASK);
 
     /* A block can outlive the address space in which it was translated.
      * Check again at installation. tb_find already excludes a destination
      * that spans pages or implements a short budget tail. */
     if (cross && (tb->page_addr[1] != -1 ||
                   (tb_cflags(tb_next) & (CF_NOCACHE | CF_UC_EXIT)) ||
+                  (learned && !tb->x86_link_budget) ||
                   !x86_can_link_pages(cpu))) {
+        tb_link_refused(tb, n);
         return;
     }
 #endif
 
-    assert(n < ARRAY_SIZE(tb->jmp_list_next));
+    assert(n < TB_EXIT_SIDE + tb->nb_side_exits);
 
     /* make sure the destination TB is valid */
     if (tb_next->cflags & CF_INVALID) {
         goto out_unlock_next;
     }
     /* Atomically claim the jump destination slot only if it was NULL */
-    old = atomic_cmpxchg(&tb->jmp_dest[n], (uintptr_t)NULL, (uintptr_t)tb_next);
+    old = atomic_cmpxchg(tb_jmp_dest(tb, n), (uintptr_t)NULL,
+                         (uintptr_t)tb_next);
     if (old) {
         goto out_unlock_next;
     }
@@ -257,8 +290,12 @@ static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
         tb->x86_dispatch_ready = tb_next->icount == 1 &&
             tb_next->x86_register_jump == tb->x86_dispatch_reg &&
             !(tb_cflags(tb_next) & ~CF_CLUSTER_MASK);
-    } else if (!n || tb->x86_dispatch_reg) {
+    } else if (!n || (n == 1 && tb->x86_dispatch_reg)) {
         tb->x86_linked_pc = tb_next->pc;
+    }
+    /* Every flush of the TLB takes such a link away. */
+    if (learned && cross && !tb->x86_register_jump) {
+        tb->x86_link_budget--;
     }
     if (cross && !tb_next->x86_page_target) {
         TCGContext *s = cpu->uc->tcg_ctx;
@@ -271,7 +308,7 @@ static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
     tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
 
     /* add in TB jmp list */
-    tb->jmp_list_next[n] = tb_next->jmp_list_head;
+    *tb_jmp_list_next(tb, n) = tb_next->jmp_list_head;
     tb_next->jmp_list_head = (uintptr_t)tb | n;
 
     return;
@@ -289,9 +326,15 @@ static QEMU_NOINLINE TranslationBlock *tb_make(CPUState *cpu, target_ulong pc,
     TranslationBlock *tb;
     uc_tb cur_tb, prev_tb;
     uc_engine *uc = cpu->uc;
+    const uintptr_t left =
+        tcg_tb_from_offset(uc->tcg_ctx, cpu->last_tb_offset);
     struct list_item *cur;
     struct hook *hook;
 
+    /* The new block may get the memory of that one. */
+    if (left) {
+        tb_part_left(left, &prev_tb);
+    }
     mmap_lock();
     tb = tb_gen_code(cpu, pc, cs_base, flags, cf_mask, false);
     mmap_unlock();
@@ -305,9 +348,8 @@ static QEMU_NOINLINE TranslationBlock *tb_make(CPUState *cpu, target_ulong pc,
     /* We add the TB in the virtual pc hash table for the fast lookup */
     cpu_tb_jmp_cache_set(cpu, tb_jmp_cache_hash_func(cpu->uc, pc), tb);
 
-    if (uc->last_tb) {
+    if (left) {
         UC_TB_COPY(&cur_tb, tb);
-        UC_TB_COPY(&prev_tb, uc->last_tb);
         for (cur = uc->hook[UC_HOOK_EDGE_GENERATED_IDX].head;
              cur != NULL && (hook = (struct hook *)cur->data);
              cur = cur->next) {
@@ -355,6 +397,9 @@ static inline TranslationBlock *tb_find(CPUState *cpu,
      * enough allowance for the entire block. */
     if (tb->page_addr[1] != -1 ||
         ((cf_mask & CF_UC_COUNT) && (tb_cflags(tb) & CF_COUNT_MASK))) {
+        if (last_tb) {
+            tb_link_refused(last_tb, tb_exit);
+        }
         last_tb = NULL;
     }
     /* See if we can patch the calling TB. */
@@ -681,15 +726,22 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
                                     TranslationBlock **last_tb, int *tb_exit)
 {
+    struct uc_struct *uc = cpu->uc;
     uintptr_t ret;
 
     // trace_exec_tb(tb, tb->pc);
     ret = cpu_tb_exec(cpu, tb);
-    cpu->uc->last_tb = tb; // Trace the last tb we executed.
-    tb = (TranslationBlock *)(ret & ~TB_EXIT_MASK);
     *tb_exit = ret & TB_EXIT_MASK;
     if (*tb_exit != TB_EXIT_REQUESTED) {
-        *last_tb = tb;
+        /* A nonzero return carries the exit number of the last linked
+         * block. An indirect jump may return zero. Keep its entry record
+         * in that case, as for a nonlocal exit. */
+        if (ret) {
+            cpu->last_tb_offset = tcg_tb_offset(uc->tcg_ctx, ret);
+        }
+        *last_tb = *tb_exit == TB_EXIT_UNLINKED
+                       ? NULL
+                       : (TranslationBlock *)(ret & ~TB_EXIT_MASK);
         return;
     }
 
@@ -827,6 +879,11 @@ QEMU_ALIGNED(64) int cpu_exec(struct uc_struct *uc, CPUState *cpu)
              * that lived across the sigsetjmp above made every short run
              * slower. */
             cpu_tb_jmp_cache_ready(cpu);
+#ifdef TARGET_HAS_PRECISE_SMC
+            if (unlikely(uc->tcg_ctx->dropped_go)) {
+                tb_forget_dropped(uc, NULL);
+            }
+#endif
             tb = tb_find(cpu, last_tb, tb_exit, cflags);
             if (!tb) {
                 /* A siglongjmp takes longer than the rest of a short run. */
