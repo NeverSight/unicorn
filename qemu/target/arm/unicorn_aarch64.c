@@ -12,7 +12,8 @@
  * Modified by NeverD contributors, 2026-12-28: live register batches.
  * Modified by NeverD contributors, 2026-12-27: system registers are looked up
  * by the CPU.
- * Modified by NeverD contributors, 2026-12-30: packed register values. */
+ * Modified by NeverD contributors, 2026-12-30: packed register values and
+ * live AArch64 register writes. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -214,6 +215,16 @@ static bool arm64_context_refuses(unsigned int regid, bool write)
     }
 }
 
+/* Q and V name the same vectors. Subtract in unsigned arithmetic so
+ * every other register gives an index outside the vector range. */
+static inline unsigned int arm64_vector_index(unsigned int regid)
+{
+    unsigned int q = regid - UC_ARM64_REG_Q0;
+
+    return q <= UC_ARM64_REG_Q31 - UC_ARM64_REG_Q0 ? q
+                                                   : regid - UC_ARM64_REG_V0;
+}
+
 /* Callers may pack register values at any byte offset. Use host byte order
  * for each scalar and keep both halves of a vector in register order. */
 static inline QEMU_ALWAYS_INLINE uc_err arm64_read_value(CPUARMState *env,
@@ -229,13 +240,16 @@ static inline QEMU_ALWAYS_INLINE uc_err arm64_read_value(CPUARMState *env,
     if (regid >= UC_ARM64_REG_X0 && regid <= UC_ARM64_REG_X28) {
         CHECK_REG_TYPE(uint64_t);
         stq_he_p(value, env->xregs[regid - UC_ARM64_REG_X0]);
-    } else if (regid >= UC_ARM64_REG_W0 && regid <= UC_ARM64_REG_W30) {
-        CHECK_REG_TYPE(uint32_t);
-        stl_he_p(value, READ_DWORD(env->xregs[regid - UC_ARM64_REG_W0]));
     } else if (regid >= UC_ARM64_REG_Q0 && regid <= UC_ARM64_REG_Q31) {
         CHECK_REG_TYPE(float64[2]);
         memcpy(value, env->vfp.zregs[regid - UC_ARM64_REG_Q0].d,
                sizeof(float64[2]));
+    } else if (regid == UC_ARM64_REG_X29 || regid == UC_ARM64_REG_X30) {
+        CHECK_REG_TYPE(uint64_t);
+        stq_he_p(value, env->xregs[regid == UC_ARM64_REG_X29 ? 29 : 30]);
+    } else if (regid >= UC_ARM64_REG_W0 && regid <= UC_ARM64_REG_W30) {
+        CHECK_REG_TYPE(uint32_t);
+        stl_he_p(value, READ_DWORD(env->xregs[regid - UC_ARM64_REG_W0]));
     } else if (regid >= UC_ARM64_REG_D0 && regid <= UC_ARM64_REG_D31) {
         CHECK_REG_TYPE(float64);
         stq_he_p(value, env->vfp.zregs[regid - UC_ARM64_REG_D0].d[0]);
@@ -285,14 +299,6 @@ static inline QEMU_ALWAYS_INLINE uc_err arm64_read_value(CPUARMState *env,
         case UC_ARM64_REG_TPIDR_EL1:
             CHECK_REG_TYPE(uint64_t);
             stq_he_p(value, env->cp15.tpidr_el[1]);
-            break;
-        case UC_ARM64_REG_X29:
-            CHECK_REG_TYPE(uint64_t);
-            stq_he_p(value, env->xregs[29]);
-            break;
-        case UC_ARM64_REG_X30:
-            CHECK_REG_TYPE(uint64_t);
-            stq_he_p(value, env->xregs[30]);
             break;
         case UC_ARM64_REG_PC:
             CHECK_REG_TYPE(uint64_t);
@@ -384,11 +390,10 @@ uc_err arm64_read_batch(struct uc_struct *uc, const int *regs,
     return UC_ERR_OK;
 }
 
-DEFAULT_VISIBILITY
-uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
-                 size_t *size, int *setpc)
+static inline QEMU_ALWAYS_INLINE uc_err
+arm64_write_value(CPUARMState *env, int mode, unsigned int regid,
+                  const void *value, size_t *size, int *setpc)
 {
-    CPUARMState *env = _env;
     uc_err ret = UC_ERR_ARG;
     bool in_context = mode & UC_MODE_CONTEXT_REGS;
 
@@ -396,19 +401,19 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         return UC_ERR_ARG;
     }
 
-    if (regid >= UC_ARM64_REG_V0 && regid <= UC_ARM64_REG_V31) {
-        regid += UC_ARM64_REG_Q0 - UC_ARM64_REG_V0;
-    }
     if (regid >= UC_ARM64_REG_X0 && regid <= UC_ARM64_REG_X28) {
         CHECK_REG_TYPE(uint64_t);
         env->xregs[regid - UC_ARM64_REG_X0] = ldq_he_p(value);
+        return ret;
+    }
+
+    unsigned int index = arm64_vector_index(regid);
+    if (index <= UC_ARM64_REG_Q31 - UC_ARM64_REG_Q0) {
+        CHECK_REG_TYPE(float64[2]);
+        memcpy(env->vfp.zregs[index].d, value, sizeof(float64[2]));
     } else if (regid >= UC_ARM64_REG_W0 && regid <= UC_ARM64_REG_W30) {
         CHECK_REG_TYPE(uint32_t);
         WRITE_DWORD(env->xregs[regid - UC_ARM64_REG_W0], ldl_he_p(value));
-    } else if (regid >= UC_ARM64_REG_Q0 && regid <= UC_ARM64_REG_Q31) {
-        CHECK_REG_TYPE(float64[2]);
-        memcpy(env->vfp.zregs[regid - UC_ARM64_REG_Q0].d, value,
-               sizeof(float64[2]));
     } else if (regid >= UC_ARM64_REG_D0 && regid <= UC_ARM64_REG_D31) {
         CHECK_REG_TYPE(float64);
         env->vfp.zregs[regid - UC_ARM64_REG_D0].d[0] = ldq_he_p(value);
@@ -544,6 +549,58 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
 
     CHECK_RET_DEPRECATE(ret, regid);
     return ret;
+}
+
+DEFAULT_VISIBILITY
+uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+                 size_t *size, int *setpc)
+{
+    return arm64_write_value(_env, mode, regid, value, size, setpc);
+}
+
+/* Saved contexts use reg_write. Live batches can skip context checks
+ * but must keep the scalar side effects, ordering and size checks. */
+uc_err arm64_write_batch(struct uc_struct *uc, const int *regs,
+                         void *const *vals, int count, int *setpc)
+{
+    CPUARMState *env = uc->cpu->env_ptr;
+    int mode = uc->mode & ~UC_MODE_CONTEXT_REGS;
+
+    for (int i = 0; i < count; ++i) {
+        size_t size = SIZE_MAX;
+        uc_err err = arm64_write_value(env, mode, regs[i], vals[i], &size,
+                                       setpc);
+        if (err) {
+            return err;
+        }
+    }
+    return UC_ERR_OK;
+}
+
+uc_err arm64_write_batch2(struct uc_struct *uc, const int *regs,
+                          const void *const *vals, size_t *sizes, int count,
+                          int *setpc)
+{
+    CPUARMState *env = uc->cpu->env_ptr;
+    int mode = uc->mode & ~UC_MODE_CONTEXT_REGS;
+
+    for (int i = 0; i < count; ++i) {
+        uc_err err = arm64_write_value(env, mode, regs[i], vals[i], sizes + i,
+                                       setpc);
+        if (err) {
+            return err;
+        }
+    }
+    return UC_ERR_OK;
+}
+
+uc_err arm64_write_reg(struct uc_struct *uc, unsigned int regid,
+                       const void *value, int *setpc)
+{
+    size_t size = SIZE_MAX;
+
+    return arm64_write_value(uc->cpu->env_ptr, uc->mode & ~UC_MODE_CONTEXT_REGS,
+                             regid, value, &size, setpc);
 }
 
 static int arm64_cpus_init(struct uc_struct *uc, const char *cpu_model)
