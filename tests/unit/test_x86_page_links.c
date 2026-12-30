@@ -1,5 +1,5 @@
 /* Modified by NeverD contributors, 2026-12-30:
- * encode branch and arithmetic operands. */
+ * encode branch and arithmetic operands and reserve the call displacement. */
 /* Calls, returns and jumps that lead from one page to another, and what can
  * change between two of them. */
 #include "unicorn_test.h"
@@ -29,7 +29,7 @@ enum { CallCarry = 50, BackCarry = 100 };
 static const struct {
     int size;
     const char *code;
-} calls[] = {{5, "\xe8"}, {2, "\xff\xd3"}, {2, "\xff\x16"}},
+} calls[] = {{5, "\xe8\0\0\0\0"}, {2, "\xff\xd3"}, {2, "\xff\x16"}},
   returns[] = {{1, "\xc3"}, {3, "\xc2\x00\x00"}, {3, "\x5f\xff\xe7"}};
 
 enum { Calls = 3, Returns = 3 };
