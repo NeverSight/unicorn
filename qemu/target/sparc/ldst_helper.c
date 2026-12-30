@@ -23,6 +23,8 @@
    a load through a twin ASI that reaches the helper traps.
    Modified by NeverD contributors, 2026-12-26: ASI_P is none of SPARC V8,
    and block copies and fills have one form each. */
+/* Modified by NeverD contributors, 2026-12-30: honor UltraSPARC III
+   nonfaulting load traps with the D-MMU off. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -1232,8 +1234,23 @@ uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
                        : (asi & 1 ? MMU_USER_SECONDARY_IDX : MMU_USER_IDX));
 
             if (cpu_mmu_index(env, false) == MMU_PHYS_IDX) {
-                /* The D-MMU is disabled: there is no translation to miss,
-                   and the load reads memory as any other load does. */
+                /* UltraSPARC III, implementation dependency 117. The
+                 * disabled D-MMU implies TTE.E=1. A virtual TLB replaces
+                 * the CPU's translation and has no such attribute. */
+                if ((SPARC_CPU_CLASS(cs->cc)->cpu_def->features &
+                     CPU_FEATURE_DMMU_DISABLED_E) &&
+                    cs->cc->tlb_fill == cs->cc->tlb_fill_cpu) {
+                    uint64_t sfsr = SFSR_NF_BIT | SFSR_FT_NF_E_BIT | SFSR_E_BIT |
+                                    ((uint64_t)asi << SFSR_ASI_SHIFT);
+                    uint64_t context = env->dmmu.mmu_primary_context;
+
+                    if (asi & 1) {
+                        sfsr |= SFSR_CT_SECONDARY;
+                        context = env->dmmu.mmu_secondary_context;
+                    }
+                    sparc64_record_data_fault(env, addr, context, sfsr);
+                    cpu_raise_exception_ra(env, TT_DFAULT, GETPC());
+                }
                 idx = MMU_PHYS_IDX;
 #ifdef _MSC_VER
             } else if (cpu_get_phys_page_nofault(env, addr, idx) == 0xffffffffffffffffULL) {

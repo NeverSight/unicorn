@@ -1,6 +1,8 @@
 /* Original SPARC V9 decoding, ASI and VIS regression tests, NeverD
  * contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
+/* Modified by NeverD contributors, 2026-12-30: check UltraSPARC III
+ * nonfaulting loads with the data MMU disabled. */
 #include "unicorn_test.h"
 
 static const uint64_t code_start = 0x10000;
@@ -116,6 +118,100 @@ static void test_sparc64_asi_accesses(void)
     o0 = 0x40000;
     OK(uc_reg_write(uc, UC_SPARC_REG_O0, &o0));
     TEST_CHECK(uc_emu_start(uc, code_start, code_start + 4, 0, 0) == UC_ERR_READ_UNMAPPED);
+    OK(uc_close(uc));
+}
+
+/* The last instruction of the test is ldxa [%o0] ASI_DMMU, %o1. */
+static uint64_t read_dmmu(uc_engine *uc, uint64_t pc, uint64_t offset)
+{
+    uint64_t value = 0;
+
+    OK(uc_reg_write(uc, UC_SPARC_REG_O0, &offset));
+    OK(uc_emu_start(uc, pc, pc + 4, 0, 0));
+    OK(uc_reg_read(uc, UC_SPARC_REG_O1, &value));
+    return value;
+}
+
+static void count_data_reads(uc_engine *uc, uc_mem_type type, uint64_t address,
+                             int size, int64_t value, void *user_data)
+{
+    unsigned *reads = user_data;
+
+    ++*reads;
+}
+
+/* UltraSPARC III, implementation dependency 117. A nonfaulting load with
+ * the D-MMU disabled traps even on mapped RAM. The application-provided
+ * virtual TLB still reads that RAM. Exercise both on the same engine. */
+static void test_sparc64_nonfaulting_disabled_dmmu(void)
+{
+    static const uint8_t code[] = {
+        0xd2, 0xda, 0x10, 0x40, /* ldxa [%o0] ASI_PNF, %o1 */
+        0xd2, 0xda, 0x10, 0x60, /* ldxa [%o0] ASI_SNF, %o1 */
+        0xd2, 0xda, 0x11, 0x40, /* ldxa [%o0] ASI_PNFL, %o1 */
+        0xd2, 0xda, 0x11, 0x60, /* ldxa [%o0] ASI_SNFL, %o1 */
+        0xd2, 0xda, 0x0b, 0x00, /* ldxa [%o0] ASI_DMMU, %o1 */
+    };
+    static const uint8_t bytes[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const uint64_t address = data_start + 0x128;
+    const uint64_t read_pc = code_start + sizeof(code) - 4;
+    const uint64_t priv = 4;
+    uint32_t trap = 0;
+    unsigned reads = 0;
+    uc_engine *uc;
+    uc_hook hook, read_hook;
+
+    OK(uc_open(UC_ARCH_SPARC, UC_MODE_SPARC64 | UC_MODE_BIG_ENDIAN, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_SPARC64_SUN_ULTRASPARC_III));
+    OK(uc_mem_map(uc, code_start, 0x2000, UC_PROT_ALL));
+    OK(uc_mem_map(uc, data_start, 0x2000, UC_PROT_READ | UC_PROT_WRITE));
+    OK(uc_mem_write(uc, code_start, code, sizeof(code)));
+    OK(uc_mem_write(uc, address, bytes, sizeof(bytes)));
+    OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, hook_trap, &trap, 1, 0));
+    OK(uc_hook_add(uc, &read_hook, UC_HOOK_MEM_READ, count_data_reads, &reads,
+                   address, address + sizeof(bytes) - 1));
+
+    for (unsigned i = 0; i < 8; ++i) {
+        const uint64_t pc = code_start + 4 * (i % 4);
+        const uint64_t pstate = i < 4 ? 0 : priv;
+        const uint64_t asi = (i & 2 ? 0x8a : 0x82) + (i & 1);
+        /* NF, ASI, FT=2, E, context, PR, OW and FV (JPS1 table F-12). */
+        const uint64_t status = (1ULL << 24) | (asi << 16) | (2 << 7) |
+                                (1 << 6) | ((i & 1) << 4) | (pstate << 1) |
+                                (i ? 2 : 0) | 1;
+        uint64_t value = 0x5555, stopped = 0;
+
+        TEST_CASE_("ASI 0x%x, PSTATE 0x%x", (unsigned)asi, (unsigned)pstate);
+        trap = 0;
+        reads = 0;
+        OK(uc_ctl_tlb_mode(uc, UC_TLB_CPU));
+        OK(uc_reg_write(uc, UC_SPARC_REG_PSTATE, &pstate));
+        OK(uc_reg_write(uc, UC_SPARC_REG_O0, &address));
+        OK(uc_reg_write(uc, UC_SPARC_REG_O1, &value));
+        OK(uc_emu_start(uc, pc, pc + 4, 0, 0));
+        TEST_CHECK(trap == 0x30);
+        TEST_CHECK(reads == 0);
+        OK(uc_reg_read(uc, UC_SPARC_REG_PC, &stopped));
+        TEST_CHECK(stopped == pc);
+        OK(uc_reg_read(uc, UC_SPARC_REG_O1, &value));
+        TEST_CHECK(value == 0x5555);
+
+        OK(uc_reg_write(uc, UC_SPARC_REG_PSTATE, &priv));
+        TEST_CHECK(read_dmmu(uc, read_pc, 0x18) == status);
+        TEST_CHECK(read_dmmu(uc, read_pc, 0x20) == address);
+        TEST_CHECK((read_dmmu(uc, read_pc, 0x30) & ~0x1fffULL) == data_start);
+
+        trap = 0;
+        OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
+        OK(uc_reg_write(uc, UC_SPARC_REG_PSTATE, &pstate));
+        OK(uc_reg_write(uc, UC_SPARC_REG_O0, &address));
+        OK(uc_emu_start(uc, pc, pc + 4, 0, 0));
+        TEST_CHECK(trap == 0);
+        TEST_CHECK(reads == 1);
+        OK(uc_reg_read(uc, UC_SPARC_REG_O1, &value));
+        TEST_CHECK(value ==
+                   (asi & 8 ? 0x0807060504030201ULL : 0x0102030405060708ULL));
+    }
     OK(uc_close(uc));
 }
 
@@ -275,6 +371,8 @@ static void test_sparc64_sll_all_bits(void)
 
 TEST_LIST = {{"test_sparc64_reserved_fields", test_sparc64_reserved_fields},
              {"test_sparc64_asi_accesses", test_sparc64_asi_accesses},
+             {"test_sparc64_nonfaulting_disabled_dmmu",
+              test_sparc64_nonfaulting_disabled_dmmu},
              {"test_sparc64_fp_twin_asi_loads", test_sparc64_fp_twin_asi_loads},
              {"test_sparc64_vis_partitioned", test_sparc64_vis_partitioned},
              {"test_sparc64_vis_edge", test_sparc64_vis_edge},

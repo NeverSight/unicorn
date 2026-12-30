@@ -17,6 +17,8 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-27: a CPU starts a cache line. */
+/* Modified by NeverD contributors, 2026-12-30: UltraSPARC III treats
+   accesses with the D-MMU disabled as having side effects. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -170,7 +172,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_version = mmu_us_12,
         .nwindows = 8,
         .maxtl = 5,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_DMMU_DISABLED_E,
     },
     {
         .name = "Sun UltraSparc III Cu",
