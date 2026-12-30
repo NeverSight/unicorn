@@ -1,6 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-29: canonical page crossings, stores
  * into code, and callback flags on faults and first device accesses.
- * Check for translated code before trapping a first write. */
+ * Check for translated code before trapping a first write. Clear the
+ * marked TLB slots in a single pass. */
 /*
  *  Common CPU TLB handling
  *
@@ -204,23 +205,32 @@ static void tlb_clear_used(CPUTLBDesc *desc, CPUTLBDescFast *fast)
 {
     const size_t n = tlb_n_entries(fast);
     const unsigned shift = tlb_mark_shift(n);
-    size_t slot, n_slots;
+    const size_t span = (size_t)1 << shift;
+    const size_t words = tlb_marks_size(n) / sizeof(*desc->used);
+    size_t i;
 
-    for (slot = 0; slot < n; slot += (size_t)64 << shift) {
-        uint64_t *marks = &desc->used[slot >> shift >> 6];
+    /* A mark stands for SPAN adjacent slots. Clear dense groups in one
+     * operation and visit only the set bits in the others. */
+    for (i = 0; i < words; ++i) {
+        uint64_t marks = desc->used[i];
+        const size_t slot = i * 64 * span;
 
-        /* Many of them are cleared faster together. */
-        if (ctpop64(*marks) > 16) {
-            memset(&fast->table[slot], -1,
-                   MIN(n - slot, (size_t)64 << shift) * sizeof(CPUTLBEntry));
-            *marks = 0;
+        if (!marks) {
+            continue;
         }
+        desc->used[i] = 0;
+        if (ctpop64(marks) > 16) {
+            memset(&fast->table[slot], -1,
+                   MIN(n - slot, 64 * span) * sizeof(CPUTLBEntry));
+            continue;
+        }
+        do {
+            const size_t at = slot + ctz64(marks) * span;
+
+            memset(&fast->table[at], -1, span * sizeof(CPUTLBEntry));
+            marks &= marks - 1;
+        } while (marks);
     }
-    for (slot = 0; (n_slots = tlb_next_used(desc, fast, &slot)) != 0;
-         slot += n_slots) {
-        memset(&fast->table[slot], -1, n_slots * sizeof(CPUTLBEntry));
-    }
-    memset(desc->used, 0, tlb_marks_size(n));
 }
 
 static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,

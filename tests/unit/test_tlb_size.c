@@ -1,5 +1,6 @@
 /* Original tests of programs that use more pages than the TLB has slots for at
  * first, and of pages that share a slot, NeverD contributors, 2026-12-27.
+ * Modified by NeverD contributors, 2026-12-29: grouped TLB slots.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "access_targets.h"
 #include <time.h>
@@ -151,6 +152,48 @@ static void test_pages_of_one_slot(void)
 
         OK(uc_mem_map(uc, First + 2 * distance, Slots * Size, UC_PROT_ALL));
         share_slots(uc, a, distance);
+        OK(uc_close(uc));
+    }
+}
+
+/* Once the table grows beyond 4,096 entries, one mark can cover several
+ * slots. Fill a dense group and both ends of sparse groups. A flush must
+ * force a new translation for every page, even for a pair sharing a mark. */
+static void test_flush_grouped_slots(void)
+{
+    enum { Base = 0x2000000, Pages = 8192, Warm = 5000, Dense = 64 };
+    static const unsigned sparse[] = {0, 1, 126, 127, 128, 129, 8190, 8191};
+
+    FOREACH_ACCESS(a)
+    {
+        uc_engine *uc;
+        uc_hook hook;
+        unsigned fills = 0;
+        size_t page_size;
+
+        if (a > accesses && a->arch == a[-1].arch) {
+            continue;
+        }
+        uc = open_with_pages(a, true);
+        OK(uc_query(uc, UC_QUERY_PAGE_SIZE, &page_size));
+        OK(uc_mem_map(uc, Base, Pages * page_size, UC_PROT_ALL));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_TLB_FILL, on_fill, &fills, Base,
+                       Base + Pages * page_size - 1));
+        for (unsigned i = 0; i < Warm; ++i) {
+            OK(run(uc, a, false, Base + i * page_size));
+        }
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            OK(uc_ctl_flush_tlb(uc));
+            fills = 0;
+            for (unsigned i = 0; i < LENGTH(sparse); ++i) {
+                OK(run(uc, a, false, Base + sparse[i] * page_size));
+            }
+            for (unsigned i = 0; i < Dense; ++i) {
+                OK(run(uc, a, false, Base + (256 + i) * page_size));
+            }
+            TEST_CHECK(fills == LENGTH(sparse) + Dense);
+            TEST_MSG("%s, pass %u, %u translations", a->name, pass, fills);
+        }
         OK(uc_close(uc));
     }
 }
@@ -585,6 +628,7 @@ static void test_short_runs(void)
 
 TEST_LIST = {{"test_pages_stay", test_pages_stay},
              {"test_pages_of_one_slot", test_pages_of_one_slot},
+             {"test_flush_grouped_slots", test_flush_grouped_slots},
              {"test_small_tlb", test_small_tlb},
              {"test_copied_page", test_copied_page},
              {"test_flushed_page", test_flushed_page},
