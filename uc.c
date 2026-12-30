@@ -36,6 +36,7 @@
  * when virtual TLB providers change. */
 /* Modified by NeverD contributors, 2026-12-30: honor PC changes in the
  * successful prefix of a register batch. */
+/* Modified by NeverD contributors, 2026-12-30: live AArch64 register writes. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -734,6 +735,12 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
         return finish_batch_write(uc, setpc, err);
     }
 #endif
+#ifdef UNICORN_HAS_ARM64
+    if (uc->arch == UC_ARCH_ARM64) {
+        err = arm64_write_batch(uc, regs, vals, count, &setpc);
+        return finish_batch_write(uc, setpc, err);
+    }
+#endif
     reg_write_t reg_write = uc->reg_write;
     void *env = uc->cpu->env_ptr;
     int mode = uc->mode;
@@ -787,6 +794,12 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
     uc_err err = UC_ERR_OK;
     int i;
 
+#ifdef UNICORN_HAS_ARM64
+    if (uc->arch == UC_ARCH_ARM64) {
+        err = arm64_write_batch2(uc, regs, vals, sizes, count, &setpc);
+        return finish_batch_write(uc, setpc, err);
+    }
+#endif
     for (i = 0; i < count; i++) {
         unsigned int regid = regs[i];
         const void *value = vals[i];
@@ -798,8 +811,8 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
     return finish_batch_write(uc, setpc, err);
 }
 
-/* Keep the addressable size argument off the stack of the direct
- * x86 register paths. Other architectures retain the sized dispatch. */
+/* Keep the addressable size argument off the stack of the direct register
+ * paths. Other architectures retain the sized dispatch. */
 static QEMU_NOINLINE uc_err
 generic_read_reg(uc_engine *uc, int regid, void *value)
 {
@@ -840,6 +853,11 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
 #ifdef UNICORN_HAS_X86
     if (uc->arch == UC_ARCH_X86) {
         err = x86_write_reg(uc, regid, value, &setpc);
+    } else
+#endif
+#ifdef UNICORN_HAS_ARM64
+    if (uc->arch == UC_ARCH_ARM64) {
+        err = arm64_write_reg(uc, regid, value, &setpc);
     } else
 #endif
     {

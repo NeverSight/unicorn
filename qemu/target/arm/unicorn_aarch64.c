@@ -11,7 +11,9 @@
  * TLB has of other tables goes when the registers of a translation change.
  * Modified by NeverD contributors, 2026-12-28: live register batches.
  * Modified by NeverD contributors, 2026-12-27: system registers are looked up
- * by the CPU. */
+ * by the CPU.
+ * Modified by NeverD contributors, 2026-12-30: packed register values and
+ * live AArch64 register writes. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -172,6 +174,29 @@ static uc_err write_cp_reg(CPUARMState *env, uc_arm64_cp_reg *cp)
     return UC_ERR_OK;
 }
 
+/* Limit the aligned copy of the system register descriptor to CP accesses.
+ * A read replaces only the value, preserving selectors and padding. */
+static QEMU_NOINLINE uc_err read_cp_buffer(CPUARMState *env, void *value)
+{
+    uc_arm64_cp_reg cp;
+    uc_err ret;
+
+    memcpy(&cp, value, sizeof(cp));
+    ret = read_cp_reg(env, &cp);
+    if (ret == UC_ERR_OK) {
+        stq_he_p((uint8_t *)value + offsetof(uc_arm64_cp_reg, val), cp.val);
+    }
+    return ret;
+}
+
+static QEMU_NOINLINE uc_err write_cp_buffer(CPUARMState *env, const void *value)
+{
+    uc_arm64_cp_reg cp;
+
+    memcpy(&cp, value, sizeof(cp));
+    return write_cp_reg(env, &cp);
+}
+
 /* A context holds the CPU state alone, without the CPU's ID registers and
  * coprocessor table. In it, the FPCR and FPSR writes, whose helper reads the
  * ID registers, and the coprocessor registers, which reads look up too, are
@@ -190,6 +215,18 @@ static bool arm64_context_refuses(unsigned int regid, bool write)
     }
 }
 
+/* Q and V name the same vectors. Subtract in unsigned arithmetic so
+ * every other register gives an index outside the vector range. */
+static inline unsigned int arm64_vector_index(unsigned int regid)
+{
+    unsigned int q = regid - UC_ARM64_REG_Q0;
+
+    return q <= UC_ARM64_REG_Q31 - UC_ARM64_REG_Q0 ? q
+                                                   : regid - UC_ARM64_REG_V0;
+}
+
+/* Callers may pack register values at any byte offset. Use host byte order
+ * for each scalar and keep both halves of a vector in register order. */
 static inline QEMU_ALWAYS_INLINE uc_err arm64_read_value(CPUARMState *env,
                                                          unsigned int regid,
                                                          void *value,
@@ -202,130 +239,122 @@ static inline QEMU_ALWAYS_INLINE uc_err arm64_read_value(CPUARMState *env,
     }
     if (regid >= UC_ARM64_REG_X0 && regid <= UC_ARM64_REG_X28) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->xregs[regid - UC_ARM64_REG_X0];
+        stq_he_p(value, env->xregs[regid - UC_ARM64_REG_X0]);
+    } else if (regid >= UC_ARM64_REG_Q0 && regid <= UC_ARM64_REG_Q31) {
+        CHECK_REG_TYPE(float64[2]);
+        memcpy(value, env->vfp.zregs[regid - UC_ARM64_REG_Q0].d,
+               sizeof(float64[2]));
+    } else if (regid == UC_ARM64_REG_X29 || regid == UC_ARM64_REG_X30) {
+        CHECK_REG_TYPE(uint64_t);
+        stq_he_p(value, env->xregs[regid == UC_ARM64_REG_X29 ? 29 : 30]);
     } else if (regid >= UC_ARM64_REG_W0 && regid <= UC_ARM64_REG_W30) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = READ_DWORD(env->xregs[regid - UC_ARM64_REG_W0]);
-    } else if (regid >= UC_ARM64_REG_Q0 && regid <= UC_ARM64_REG_Q31) { // FIXME
-        CHECK_REG_TYPE(float64[2]);
-        float64 *dst = (float64 *)value;
-        uint32_t reg_index = regid - UC_ARM64_REG_Q0;
-        dst[0] = env->vfp.zregs[reg_index].d[0];
-        dst[1] = env->vfp.zregs[reg_index].d[1];
+        stl_he_p(value, READ_DWORD(env->xregs[regid - UC_ARM64_REG_W0]));
     } else if (regid >= UC_ARM64_REG_D0 && regid <= UC_ARM64_REG_D31) {
         CHECK_REG_TYPE(float64);
-        *(float64 *)value = env->vfp.zregs[regid - UC_ARM64_REG_D0].d[0];
+        stq_he_p(value, env->vfp.zregs[regid - UC_ARM64_REG_D0].d[0]);
     } else if (regid >= UC_ARM64_REG_S0 && regid <= UC_ARM64_REG_S31) {
         CHECK_REG_TYPE(int32_t);
-        *(int32_t *)value =
-            READ_DWORD(env->vfp.zregs[regid - UC_ARM64_REG_S0].d[0]);
+        stl_he_p(value,
+                 READ_DWORD(env->vfp.zregs[regid - UC_ARM64_REG_S0].d[0]));
     } else if (regid >= UC_ARM64_REG_H0 && regid <= UC_ARM64_REG_H31) {
         CHECK_REG_TYPE(int16_t);
-        *(int16_t *)value =
-            READ_WORD(env->vfp.zregs[regid - UC_ARM64_REG_H0].d[0]);
+        stw_he_p(value,
+                 READ_WORD(env->vfp.zregs[regid - UC_ARM64_REG_H0].d[0]));
     } else if (regid >= UC_ARM64_REG_B0 && regid <= UC_ARM64_REG_B31) {
         CHECK_REG_TYPE(int8_t);
-        *(int8_t *)value =
-            READ_BYTE_L(env->vfp.zregs[regid - UC_ARM64_REG_B0].d[0]);
+        stb_p(value, READ_BYTE_L(env->vfp.zregs[regid - UC_ARM64_REG_B0].d[0]));
     } else if (regid >= UC_ARM64_REG_ELR_EL0 && regid <= UC_ARM64_REG_ELR_EL3) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->elr_el[regid - UC_ARM64_REG_ELR_EL0];
+        stq_he_p(value, env->elr_el[regid - UC_ARM64_REG_ELR_EL0]);
     } else if (regid >= UC_ARM64_REG_SP_EL0 && regid <= UC_ARM64_REG_SP_EL3) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->sp_el[regid - UC_ARM64_REG_SP_EL0];
+        stq_he_p(value, env->sp_el[regid - UC_ARM64_REG_SP_EL0]);
     } else if (regid >= UC_ARM64_REG_ESR_EL0 && regid <= UC_ARM64_REG_ESR_EL3) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->cp15.esr_el[regid - UC_ARM64_REG_ESR_EL0];
+        stq_he_p(value, env->cp15.esr_el[regid - UC_ARM64_REG_ESR_EL0]);
     } else if (regid >= UC_ARM64_REG_FAR_EL0 && regid <= UC_ARM64_REG_FAR_EL3) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->cp15.far_el[regid - UC_ARM64_REG_FAR_EL0];
+        stq_he_p(value, env->cp15.far_el[regid - UC_ARM64_REG_FAR_EL0]);
     } else if (regid >= UC_ARM64_REG_VBAR_EL0 &&
                regid <= UC_ARM64_REG_VBAR_EL3) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->cp15.vbar_el[regid - UC_ARM64_REG_VBAR_EL0];
+        stq_he_p(value, env->cp15.vbar_el[regid - UC_ARM64_REG_VBAR_EL0]);
     } else {
         switch (regid) {
         default:
             break;
         case UC_ARM64_REG_CPACR_EL1:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->cp15.cpacr_el1;
+            stl_he_p(value, env->cp15.cpacr_el1);
             break;
         case UC_ARM64_REG_TPIDR_EL0:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->cp15.tpidr_el[0];
+            stq_he_p(value, env->cp15.tpidr_el[0]);
             break;
         case UC_ARM64_REG_TPIDRRO_EL0:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->cp15.tpidrro_el[0];
+            stq_he_p(value, env->cp15.tpidrro_el[0]);
             break;
         case UC_ARM64_REG_TPIDR_EL1:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->cp15.tpidr_el[1];
-            break;
-        case UC_ARM64_REG_X29:
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->xregs[29];
-            break;
-        case UC_ARM64_REG_X30:
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->xregs[30];
+            stq_he_p(value, env->cp15.tpidr_el[1]);
             break;
         case UC_ARM64_REG_PC:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->pc;
+            stq_he_p(value, env->pc);
             break;
         case UC_ARM64_REG_WSP:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = READ_DWORD(env->xregs[31]);
+            stl_he_p(value, READ_DWORD(env->xregs[31]));
             break;
         case UC_ARM64_REG_SP:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->xregs[31];
+            stq_he_p(value, env->xregs[31]);
             break;
         case UC_ARM64_REG_NZCV:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = cpsr_read(env) & CPSR_NZCV;
+            stl_he_p(value, cpsr_read(env) & CPSR_NZCV);
             break;
         case UC_ARM64_REG_PSTATE:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = pstate_read(env);
+            stl_he_p(value, pstate_read(env));
             break;
         case UC_ARM64_REG_TTBR0_EL1:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->cp15.ttbr0_el[1];
+            stq_he_p(value, env->cp15.ttbr0_el[1]);
             break;
         case UC_ARM64_REG_TTBR1_EL1:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->cp15.ttbr1_el[1];
+            stq_he_p(value, env->cp15.ttbr1_el[1]);
             break;
         case UC_ARM64_REG_PAR_EL1:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->cp15.par_el[1];
+            stq_he_p(value, env->cp15.par_el[1]);
             break;
         case UC_ARM64_REG_MAIR_EL1:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->cp15.mair_el[1];
+            stq_he_p(value, env->cp15.mair_el[1]);
             break;
         case UC_ARM64_REG_CP_REG:
             CHECK_REG_TYPE(uc_arm64_cp_reg);
-            ret = read_cp_reg(env, (uc_arm64_cp_reg *)value);
+            ret = read_cp_buffer(env, value);
             break;
         case UC_ARM64_REG_FPCR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = vfp_get_fpcr(env);
+            stl_he_p(value, vfp_get_fpcr(env));
             break;
         case UC_ARM64_REG_FPSR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = vfp_get_fpsr(env);
+            stl_he_p(value, vfp_get_fpsr(env));
             break;
         case UC_ARM64_REG_XZR:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = 0;
+            stq_he_p(value, 0);
             break;
         case UC_ARM64_REG_WZR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = 0;
+            stl_he_p(value, 0);
             break;
         }
     }
@@ -361,11 +390,10 @@ uc_err arm64_read_batch(struct uc_struct *uc, const int *regs,
     return UC_ERR_OK;
 }
 
-DEFAULT_VISIBILITY
-uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
-                 size_t *size, int *setpc)
+static inline QEMU_ALWAYS_INLINE uc_err
+arm64_write_value(CPUARMState *env, int mode, unsigned int regid,
+                  const void *value, size_t *size, int *setpc)
 {
-    CPUARMState *env = _env;
     uc_err ret = UC_ERR_ARG;
     bool in_context = mode & UC_MODE_CONTEXT_REGS;
 
@@ -373,59 +401,57 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         return UC_ERR_ARG;
     }
 
-    if (regid >= UC_ARM64_REG_V0 && regid <= UC_ARM64_REG_V31) {
-        regid += UC_ARM64_REG_Q0 - UC_ARM64_REG_V0;
-    }
     if (regid >= UC_ARM64_REG_X0 && regid <= UC_ARM64_REG_X28) {
         CHECK_REG_TYPE(uint64_t);
-        env->xregs[regid - UC_ARM64_REG_X0] = *(uint64_t *)value;
+        env->xregs[regid - UC_ARM64_REG_X0] = ldq_he_p(value);
+        return ret;
+    }
+
+    unsigned int index = arm64_vector_index(regid);
+    if (index <= UC_ARM64_REG_Q31 - UC_ARM64_REG_Q0) {
+        CHECK_REG_TYPE(float64[2]);
+        memcpy(env->vfp.zregs[index].d, value, sizeof(float64[2]));
     } else if (regid >= UC_ARM64_REG_W0 && regid <= UC_ARM64_REG_W30) {
         CHECK_REG_TYPE(uint32_t);
-        WRITE_DWORD(env->xregs[regid - UC_ARM64_REG_W0], *(uint32_t *)value);
-    } else if (regid >= UC_ARM64_REG_Q0 && regid <= UC_ARM64_REG_Q31) {
-        CHECK_REG_TYPE(float64[2]);
-        float64 *src = (float64 *)value;
-        uint32_t reg_index = regid - UC_ARM64_REG_Q0;
-        env->vfp.zregs[reg_index].d[0] = src[0];
-        env->vfp.zregs[reg_index].d[1] = src[1];
+        WRITE_DWORD(env->xregs[regid - UC_ARM64_REG_W0], ldl_he_p(value));
     } else if (regid >= UC_ARM64_REG_D0 && regid <= UC_ARM64_REG_D31) {
         CHECK_REG_TYPE(float64);
-        env->vfp.zregs[regid - UC_ARM64_REG_D0].d[0] = *(float64 *)value;
+        env->vfp.zregs[regid - UC_ARM64_REG_D0].d[0] = ldq_he_p(value);
     } else if (regid >= UC_ARM64_REG_S0 && regid <= UC_ARM64_REG_S31) {
         CHECK_REG_TYPE(int32_t);
         WRITE_DWORD(env->vfp.zregs[regid - UC_ARM64_REG_S0].d[0],
-                    *(int32_t *)value);
+                    ldl_he_p(value));
     } else if (regid >= UC_ARM64_REG_H0 && regid <= UC_ARM64_REG_H31) {
         CHECK_REG_TYPE(int16_t);
         WRITE_WORD(env->vfp.zregs[regid - UC_ARM64_REG_H0].d[0],
-                   *(int16_t *)value);
+                   lduw_he_p(value));
     } else if (regid >= UC_ARM64_REG_B0 && regid <= UC_ARM64_REG_B31) {
         CHECK_REG_TYPE(int8_t);
         WRITE_BYTE_L(env->vfp.zregs[regid - UC_ARM64_REG_B0].d[0],
-                     *(int8_t *)value);
+                     ldub_p(value));
     } else if (regid >= UC_ARM64_REG_ELR_EL0 && regid <= UC_ARM64_REG_ELR_EL3) {
         CHECK_REG_TYPE(uint64_t);
-        env->elr_el[regid - UC_ARM64_REG_ELR_EL0] = *(uint64_t *)value;
+        env->elr_el[regid - UC_ARM64_REG_ELR_EL0] = ldq_he_p(value);
     } else if (regid >= UC_ARM64_REG_SP_EL0 && regid <= UC_ARM64_REG_SP_EL3) {
         CHECK_REG_TYPE(uint64_t);
-        env->sp_el[regid - UC_ARM64_REG_SP_EL0] = *(uint64_t *)value;
+        env->sp_el[regid - UC_ARM64_REG_SP_EL0] = ldq_he_p(value);
     } else if (regid >= UC_ARM64_REG_ESR_EL0 && regid <= UC_ARM64_REG_ESR_EL3) {
         CHECK_REG_TYPE(uint64_t);
-        env->cp15.esr_el[regid - UC_ARM64_REG_ESR_EL0] = *(uint64_t *)value;
+        env->cp15.esr_el[regid - UC_ARM64_REG_ESR_EL0] = ldq_he_p(value);
     } else if (regid >= UC_ARM64_REG_FAR_EL0 && regid <= UC_ARM64_REG_FAR_EL3) {
         CHECK_REG_TYPE(uint64_t);
-        env->cp15.far_el[regid - UC_ARM64_REG_FAR_EL0] = *(uint64_t *)value;
+        env->cp15.far_el[regid - UC_ARM64_REG_FAR_EL0] = ldq_he_p(value);
     } else if (regid >= UC_ARM64_REG_VBAR_EL0 &&
                regid <= UC_ARM64_REG_VBAR_EL3) {
         CHECK_REG_TYPE(uint64_t);
-        env->cp15.vbar_el[regid - UC_ARM64_REG_VBAR_EL0] = *(uint64_t *)value;
+        env->cp15.vbar_el[regid - UC_ARM64_REG_VBAR_EL0] = ldq_he_p(value);
     } else {
         switch (regid) {
         default:
             break;
         case UC_ARM64_REG_CPACR_EL1:
             CHECK_REG_TYPE(uint32_t);
-            env->cp15.cpacr_el1 = *(uint32_t *)value;
+            env->cp15.cpacr_el1 = ldl_he_p(value);
             /* Whether SVE instructions trap is cached. */
             if (!in_context) {
                 arm_rebuild_hflags(env);
@@ -433,44 +459,44 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_ARM64_REG_TPIDR_EL0:
             CHECK_REG_TYPE(uint64_t);
-            env->cp15.tpidr_el[0] = *(uint64_t *)value;
+            env->cp15.tpidr_el[0] = ldq_he_p(value);
             break;
         case UC_ARM64_REG_TPIDRRO_EL0:
             CHECK_REG_TYPE(uint64_t);
-            env->cp15.tpidrro_el[0] = *(uint64_t *)value;
+            env->cp15.tpidrro_el[0] = ldq_he_p(value);
             break;
         case UC_ARM64_REG_TPIDR_EL1:
             CHECK_REG_TYPE(uint64_t);
-            env->cp15.tpidr_el[1] = *(uint64_t *)value;
+            env->cp15.tpidr_el[1] = ldq_he_p(value);
             break;
         case UC_ARM64_REG_X29:
             CHECK_REG_TYPE(uint64_t);
-            env->xregs[29] = *(uint64_t *)value;
+            env->xregs[29] = ldq_he_p(value);
             break;
         case UC_ARM64_REG_X30:
             CHECK_REG_TYPE(uint64_t);
-            env->xregs[30] = *(uint64_t *)value;
+            env->xregs[30] = ldq_he_p(value);
             break;
         case UC_ARM64_REG_PC:
             CHECK_REG_TYPE(uint64_t);
-            env->pc = *(uint64_t *)value;
+            env->pc = ldq_he_p(value);
             *setpc = 1;
             break;
         case UC_ARM64_REG_WSP:
             CHECK_REG_TYPE(uint32_t);
-            WRITE_DWORD(env->xregs[31], (*(uint32_t *)value));
+            WRITE_DWORD(env->xregs[31], ldl_he_p(value));
             break;
         case UC_ARM64_REG_SP:
             CHECK_REG_TYPE(uint64_t);
-            env->xregs[31] = *(uint64_t *)value;
+            env->xregs[31] = ldq_he_p(value);
             break;
         case UC_ARM64_REG_NZCV:
             CHECK_REG_TYPE(uint32_t);
-            cpsr_write(env, *(uint32_t *)value, CPSR_NZCV, CPSRWriteRaw);
+            cpsr_write(env, ldl_he_p(value), CPSR_NZCV, CPSRWriteRaw);
             break;
         case UC_ARM64_REG_PSTATE:
             CHECK_REG_TYPE(uint32_t);
-            pstate_write(env, *(uint32_t *)value);
+            pstate_write(env, ldl_he_p(value));
             /* The exception level and stack selection are cached. */
             if (!in_context) {
                 arm_rebuild_hflags(env);
@@ -479,36 +505,36 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         case UC_ARM64_REG_TTBR0_EL1:
             CHECK_REG_TYPE(uint64_t);
             UC_WRITE_TRANSLATION_REG(env, mode, env->cp15.ttbr0_el[1],
-                                     *(uint64_t *)value);
+                                     ldq_he_p(value));
             break;
         case UC_ARM64_REG_TTBR1_EL1:
             CHECK_REG_TYPE(uint64_t);
             UC_WRITE_TRANSLATION_REG(env, mode, env->cp15.ttbr1_el[1],
-                                     *(uint64_t *)value);
+                                     ldq_he_p(value));
             break;
         case UC_ARM64_REG_PAR_EL1:
             CHECK_REG_TYPE(uint64_t);
-            env->cp15.par_el[1] = *(uint64_t *)value;
+            env->cp15.par_el[1] = ldq_he_p(value);
             break;
         case UC_ARM64_REG_MAIR_EL1:
             CHECK_REG_TYPE(uint64_t);
             UC_WRITE_TRANSLATION_REG(env, mode, env->cp15.mair_el[1],
-                                     *(uint64_t *)value);
+                                     ldq_he_p(value));
             break;
         case UC_ARM64_REG_CP_REG:
             CHECK_REG_TYPE(uc_arm64_cp_reg);
-            ret = write_cp_reg(env, (uc_arm64_cp_reg *)value);
+            ret = write_cp_buffer(env, value);
             if (ret == UC_ERR_OK) {
                 arm_rebuild_hflags(env);
             }
             break;
         case UC_ARM64_REG_FPCR:
             CHECK_REG_TYPE(uint32_t);
-            vfp_set_fpcr(env, *(uint32_t *)value);
+            vfp_set_fpcr(env, ldl_he_p(value));
             break;
         case UC_ARM64_REG_FPSR:
             CHECK_REG_TYPE(uint32_t);
-            vfp_set_fpsr(env, *(uint32_t *)value);
+            vfp_set_fpsr(env, ldl_he_p(value));
             break;
         case UC_ARM64_REG_XZR:
             CHECK_REG_TYPE(uint64_t);
@@ -523,6 +549,58 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
 
     CHECK_RET_DEPRECATE(ret, regid);
     return ret;
+}
+
+DEFAULT_VISIBILITY
+uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+                 size_t *size, int *setpc)
+{
+    return arm64_write_value(_env, mode, regid, value, size, setpc);
+}
+
+/* Saved contexts use reg_write. Live batches can skip context checks
+ * but must keep the scalar side effects, ordering and size checks. */
+uc_err arm64_write_batch(struct uc_struct *uc, const int *regs,
+                         void *const *vals, int count, int *setpc)
+{
+    CPUARMState *env = uc->cpu->env_ptr;
+    int mode = uc->mode & ~UC_MODE_CONTEXT_REGS;
+
+    for (int i = 0; i < count; ++i) {
+        size_t size = SIZE_MAX;
+        uc_err err = arm64_write_value(env, mode, regs[i], vals[i], &size,
+                                       setpc);
+        if (err) {
+            return err;
+        }
+    }
+    return UC_ERR_OK;
+}
+
+uc_err arm64_write_batch2(struct uc_struct *uc, const int *regs,
+                          const void *const *vals, size_t *sizes, int count,
+                          int *setpc)
+{
+    CPUARMState *env = uc->cpu->env_ptr;
+    int mode = uc->mode & ~UC_MODE_CONTEXT_REGS;
+
+    for (int i = 0; i < count; ++i) {
+        uc_err err = arm64_write_value(env, mode, regs[i], vals[i], sizes + i,
+                                       setpc);
+        if (err) {
+            return err;
+        }
+    }
+    return UC_ERR_OK;
+}
+
+uc_err arm64_write_reg(struct uc_struct *uc, unsigned int regid,
+                       const void *value, int *setpc)
+{
+    size_t size = SIZE_MAX;
+
+    return arm64_write_value(uc->cpu->env_ptr, uc->mode & ~UC_MODE_CONTEXT_REGS,
+                             regid, value, &size, setpc);
 }
 
 static int arm64_cpus_init(struct uc_struct *uc, const char *cpu_model)
