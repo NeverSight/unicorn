@@ -215,8 +215,7 @@ static void test_sparc64_nonfaulting_disabled_dmmu(void)
     OK(uc_close(uc));
 }
 
-/* Set the D-MMU tag, insert the TTE and enable the D-MMU with three
- * privileged stores. The next load uses the secondary context. */
+/* Write a register using the privileged stxa at pc. */
 static void store_asi(uc_engine *uc, uint64_t pc, uint64_t offset,
                       uint64_t value)
 {
@@ -289,6 +288,7 @@ static void test_sparc64_nonfaulting_tte(void)
             TEST_CHECK(trap == 0x30);
             TEST_CHECK(reads == 1);
             TEST_CHECK(((read_dmmu(uc, read_pc, 0x18) >> 7) & 0x1f) == 0x10);
+            TEST_CHECK(read_dmmu(uc, read_pc, 0x20) == address);
         } else {
             TEST_CHECK(trap == 0x30);
             TEST_CHECK(reads == 0);

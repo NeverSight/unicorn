@@ -19,7 +19,8 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-30: share D-MMU fault
-   reporting and check nonfaulting loads using their actual ASI. */
+   reporting, keep the fault offset and check nonfaulting loads using
+   their actual ASI. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
@@ -694,20 +695,18 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
 {
     SPARCCPU *cpu = SPARC_CPU(cs);
     CPUSPARCState *env = &cpu->env;
-    target_ulong vaddr;
     hwaddr paddr;
     target_ulong page_size;
     MemTxAttrs attrs = { 0 };
     int error_code = 0, prot, access_index;
 
-    address &= TARGET_PAGE_MASK;
+    /* D-SFAR records the full virtual address. On success the TLB
+     * installation already aligns both addresses to page boundaries. */
     error_code = get_physical_address(env, &paddr, &prot, &access_index, &attrs,
                                       address, access_type,
                                       mmu_idx, &page_size);
     if (likely(error_code == 0)) {
-        vaddr = address;
-
-        tlb_set_page_with_attrs(cs, vaddr, paddr, attrs, prot, mmu_idx,
+        tlb_set_page_with_attrs(cs, address, paddr, attrs, prot, mmu_idx,
                                 page_size);
         return true;
     }
