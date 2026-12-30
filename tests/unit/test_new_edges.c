@@ -1,7 +1,9 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * GDT byte order and guest register widths. */
 /* Check the predecessor reported to UC_HOOK_EDGE_GENERATED. Most
  * programs write a block number into a register for the callback to
  * compare with the address, size and instruction count it receives. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 enum {
     Code = 0x100000,
@@ -359,7 +361,7 @@ static void test_x86_edges_of_random_programs(void)
         const int time = i % Times;
         const uint32_t nothing = ~0u;
         uint8_t before[Blocks] = {0}, marks[Blocks];
-        const uint64_t segments[2] = {0, 0x00209b0000000000};
+        const uint64_t segments[2] = {0, LEINT64(0x00209b0000000000)};
         const uc_x86_mmr gdtr = {0, Segments, sizeof(segments) - 1, 0};
         uc_hook interrupts, pages, fills;
         int missing = 0;
@@ -590,15 +592,16 @@ enum { Base = 0x10000, Turns = 300, Rare = 100, Away = 200, None = 99 };
 static uint64_t get(uc_engine *uc, int which)
 {
     const uc_arch arch = run.program->arch;
-    uint64_t value = 0;
+    const uint64_t value = read_word(uc, run.program->regs[which]);
 
-    OK(uc_reg_read(uc, run.program->regs[which], &value));
     return arch == UC_ARCH_ARM64 && which != Goal ? (uint32_t)value : value;
 }
 
 static void put(uc_engine *uc, int which, uint64_t value)
 {
-    OK(uc_reg_write(uc, run.program->regs[which], &value));
+    const struct program *p = run.program;
+
+    write_word(uc, p->regs[which], value, wide_words(p->arch, p->mode));
 }
 
 static int number_at(uint64_t address)

@@ -1,10 +1,11 @@
+/* Modified by NeverD contributors, 2026-12-30: use host register widths. */
 /* Targets for tests of what the runs of all of them have in common, NeverD
  * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
  * tests. */
 #ifndef UNICORN_RUN_TARGETS_H
 #define UNICORN_RUN_TARGETS_H
 
-#include "unicorn_test.h"
+#include "test_word.h"
 
 struct run_target {
     const char *name;
@@ -69,15 +70,16 @@ static const struct run_target run_targets[] = {
 
 static inline uint64_t run_target_read(uc_engine *uc, int reg)
 {
-    uint64_t value = 0;
-
-    OK(uc_reg_read(uc, reg, &value));
-    return value;
+    return read_word(uc, reg);
 }
 
 static inline void run_target_write(uc_engine *uc, int reg, uint64_t value)
 {
-    OK(uc_reg_write(uc, reg, &value));
+    size_t arch, mode;
+
+    OK(uc_query(uc, UC_QUERY_ARCH, &arch));
+    OK(uc_query(uc, UC_QUERY_MODE, &mode));
+    write_word(uc, reg, value, wide_words((uc_arch)arch, (int)mode));
 }
 
 /* COUNT of the instructions at ADDRESS. */

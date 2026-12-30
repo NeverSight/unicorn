@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * register widths and x86 call targets. */
 /* Original tests of callbacks that take away the code that runs, NeverD
  * contributors, 2026-12-26. Licensed under the same terms as the Unicorn unit
  * tests. */
@@ -347,7 +349,6 @@ static void check(int kind, bool warm)
     const uc_err expected = !refused          ? UC_ERR_OK
                             : c.way == Unmaps ? UC_ERR_FETCH_UNMAPPED
                                               : UC_ERR_FETCH_PROT;
-    const uint64_t data = Data;
     const uint64_t stop = Elsewhere + After * t->size;
     uint64_t pc, value;
     uc_engine *uc;
@@ -366,7 +367,7 @@ static void check(int kind, bool warm)
     run_target_fill(t, uc, Nested, 1);
     run_target_fill(t, uc, Elsewhere, Total);
     if (c.callback != InsnHook) {
-        OK(uc_reg_write(uc, c.load->address, &data));
+        write_word(uc, c.load->address, Data, wide_words(t->arch, t->mode));
     }
     add_hooks(uc);
     if (kind == Whole) {
@@ -540,8 +541,8 @@ static void test_behind_a_call(void)
 
     FOREACH_RUN_TARGET(t)
     {
-        const uint64_t stack = Stack;
-        const uint64_t target = Target;
+        const uint32_t stack = Stack;
+        const uint64_t target = LEINT64(Target);
 
         if (t->arch != UC_ARCH_X86) {
             continue;
@@ -564,7 +565,7 @@ static void test_behind_a_call(void)
                 uc, Code, t->mode == UC_MODE_16 ? "\xff\x14" : "\xff\x16", 2));
             run_target_fill(t, uc, Target, Total);
             OK(uc_mem_write(uc, Data, &target, t->mode)); /* 2, 4 or 8 */
-            OK(uc_reg_write(uc, load->address, &(uint64_t){Data}));
+            write_word(uc, load->address, Data, t->mode == UC_MODE_64);
             OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE_AFTER, on_read, NULL, 1,
                            0));
             OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, on_fetch, NULL, 1,

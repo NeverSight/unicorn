@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: use guest register widths. */
 /* Original tests of programs that use more pages than the TLB has slots for at
  * first, and of pages that share a slot, NeverD contributors, 2026-12-27.
  * Modified by NeverD contributors, 2026-12-29: grouped TLB slots and resizing.
@@ -329,7 +330,7 @@ static void test_flushed_page(void)
         for (unsigned turn = 0; turn < 4; turn++) {
             /* The first one has lost its slot in turn 0 only. */
             fills = 0;
-            OK(uc_reg_write(uc, a->address, &value));
+            write_word(uc, a->address, value, wide_words(a->arch, a->mode));
             OK(uc_emu_start(uc, Code + 0x200, Code + 0x200 + flushes[f].size, 0,
                             0));
             OK(run(uc, a, false, other));
@@ -475,12 +476,10 @@ static const struct {
 static uint64_t added(uc_engine *uc, const struct access *a, unsigned page)
 {
     const uint64_t begin = page_address(page);
-    uint64_t value = 0;
 
-    OK(uc_reg_write(uc, a->value, &value));
+    write_word(uc, a->value, 0, wide_words(a->arch, a->mode));
     OK(uc_emu_start(uc, begin, begin + a->size, 0, 0));
-    OK(uc_reg_read(uc, a->value, &value));
-    return value;
+    return read_word(uc, a->value);
 }
 
 /* x86 translates what runs once if it has a list of exits, and keeps it as long

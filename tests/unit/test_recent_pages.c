@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * encode x86 and ARM memory in guest byte order. */
 /* Generated code remembers for its accesses on which page they were last, and
  * goes there without a look into the address cache. What it remembers must not
  * outlive the translation, the rights, the memory or the hooks of a page. */
@@ -591,6 +593,7 @@ static uint64_t x86_run(const Engine *e, uint64_t code, int reg, uint64_t value)
 static void test_x86_code_on_a_page_of_stores(void)
 {
     const uint64_t page = 0x202000;
+    const uint32_t jump = LEINT32((uint32_t)(Code + Size - 1 - (page + 10)));
     uint64_t store, value, both;
     Engine e;
 
@@ -602,8 +605,7 @@ static void test_x86_code_on_a_page_of_stores(void)
     OK(uc_mem_map(e.uc, page - 0x2000, 0x6000, UC_PROT_ALL));
     /* mov eax, 0; jmp Code + Size - 1 */
     OK(uc_mem_write(e.uc, page, "\xb8\x00\x00\x00\x00\xe9", 6));
-    value = Code + Size - 1 - (page + 10);
-    OK(uc_mem_write(e.uc, page + 6, &value, 4));
+    OK(uc_mem_write(e.uc, page + 6, &jump, sizeof(jump)));
     for (value = 1; value < 8; value++) {
         OK(uc_reg_write(e.uc, UC_X86_REG_RCX, &value));
         x86_run(&e, store, UC_X86_REG_RDI, page + 0x800);
@@ -678,6 +680,7 @@ enum {
 
 static void set_page(uc_engine *uc, uint64_t page, uint64_t entry)
 {
+    entry = LEINT64(entry);
     OK(uc_mem_write(uc, Table + (page >> 12) * 8, &entry, 8));
 }
 
@@ -689,7 +692,7 @@ static void x86_paging(Engine *e)
 
     OK(uc_mem_map(e->uc, Tables, 0x4000, UC_PROT_READ | UC_PROT_WRITE));
     for (i = 0; i < 3; i++) {
-        entry = (Tables + 0x1000 * (i + 1)) | 7;
+        entry = LEINT64((Tables + 0x1000 * (i + 1)) | 7);
         OK(uc_mem_write(e->uc, Tables + 0x1000 * i, &entry, 8));
     }
     for (i = 0; i < 0x200; i++) {
@@ -732,10 +735,10 @@ static void test_x86_page_tables(void)
     for (round = 1; round < 4 * Ways; round++) {
         const uint64_t first = round % 2 ? Two : One;
         const uint64_t second = round % 2 ? One : Two;
-        uint32_t bytes = 0x100 + round;
+        uint32_t bytes = LEINT32(0x100 + round);
 
         OK(uc_mem_write(e.uc, first, &bytes, 4));
-        bytes = 0x200 + round;
+        bytes = LEINT32(0x200 + round);
         OK(uc_mem_write(e.uc, second, &bytes, 4));
         /* the first page, read only; the last round has used the other one */
         set_page(e.uc, page, first | (flags & ~2));
@@ -771,7 +774,7 @@ static void test_x86_page_tables(void)
         OK(uc_reg_write(e.uc, UC_X86_REG_RCX, &value));
         x86_run(&e, store, UC_X86_REG_RDI, page);
         OK(uc_mem_read(e.uc, second, &bytes, 4));
-        TEST_CHECK(bytes == 0x300 + round);
+        TEST_CHECK(LEINT32(bytes) == 0x300 + round);
         for (i = 0; i < 3; i++) {
             TEST_CHECK(x86_run(&e, load, UC_X86_REG_RDI, page) ==
                        0x300 + round);
@@ -781,10 +784,10 @@ static void test_x86_page_tables(void)
         TEST_CHECK(x86_run(&e, load, UC_X86_REG_RDI, page) == 0x100 + round);
         x86_run(&e, store, UC_X86_REG_RDI, page);
         OK(uc_mem_read(e.uc, first, &bytes, 4));
-        TEST_CHECK(bytes == 0x300 + round);
+        TEST_CHECK(LEINT32(bytes) == 0x300 + round);
         /* once more, when another page has taken its slot */
         set_page(e.uc, away, One | flags);
-        bytes = 0x400 + round;
+        bytes = LEINT32(0x400 + round);
         OK(uc_mem_write(e.uc, second, &bytes, 4));
         for (i = 0; i < 3; i++) {
             x86_run(&e, store, UC_X86_REG_RDI, page);
@@ -797,7 +800,7 @@ static void test_x86_page_tables(void)
         TEST_CHECK(x86_run(&e, load, UC_X86_REG_RDI, page) == 0x400 + round);
         x86_run(&e, store, UC_X86_REG_RDI, page);
         OK(uc_mem_read(e.uc, second, &bytes, 4));
-        TEST_CHECK(bytes == 0x300 + round);
+        TEST_CHECK(LEINT32(bytes) == 0x300 + round);
         /* This is what the flush of the next round has to end. */
         TEST_CHECK(x86_run(&e, load, UC_X86_REG_RDI, page) == 0x300 + round);
     }
@@ -881,7 +884,7 @@ static void test_x86_pages_that_come_back(void)
     /* What the tables map is there again and again at this distance. */
     const uint64_t again = 0x200000, page = 0x8000;
     const uint64_t flags = 0x7; /* present, writable, user */
-    const uint64_t table = Table | flags;
+    const uint64_t table = LEINT64(Table | flags);
     uint64_t load, load2, store, whole, value;
     int round, i;
     Engine e;
@@ -904,10 +907,10 @@ static void test_x86_pages_that_come_back(void)
     }
 
     for (round = 0; round < 4 * Ways; round++) {
-        uint32_t bytes = 0x100 + round;
+        uint32_t bytes = LEINT32(0x100 + round);
 
         OK(uc_mem_write(e.uc, First, &bytes, 4));
-        bytes = 0x200 + round;
+        bytes = LEINT32(0x200 + round);
         OK(uc_mem_write(e.uc, Second, &bytes, 4));
         set_page(e.uc, page, First | flags);
         OK(uc_ctl_flush_tlb(e.uc));
@@ -975,10 +978,10 @@ static void test_x86_pages_that_come_back(void)
         OK(uc_reg_write(e.uc, UC_X86_REG_RCX, &value));
         x86_run(&e, store, UC_X86_REG_RDI, page);
         OK(uc_mem_read(e.uc, Second, &bytes, 4));
-        TEST_CHECK(bytes == 0x300 + round);
+        TEST_CHECK(LEINT32(bytes) == 0x300 + round);
         TEST_MSG("round %d: an old translation for a store", round);
         OK(uc_mem_read(e.uc, First, &bytes, 4));
-        TEST_CHECK(bytes == 0x100 + round);
+        TEST_CHECK(LEINT32(bytes) == 0x100 + round);
     }
     OK(uc_close(e.uc));
 }
@@ -1086,10 +1089,10 @@ static void test_x86_rows_that_change(void)
 
             page = First + n * 0x1000;
             for (i = 0; i < 8; i++) {
-                uint32_t number = 0x100 + i;
+                uint32_t number = LEINT32(0x100 + i);
 
                 OK(uc_mem_write(e.uc, Row + i * 0x1000, &number, 4));
-                number = 0x200 + i;
+                number = LEINT32(0x200 + i);
                 OK(uc_mem_write(e.uc, Elsewhere + i * 0x1000, &number, 4));
                 set_page(e.uc, First + i * 0x1000,
                          (Row + i * 0x1000) | (way == Refill ? 5 : 7));
@@ -1113,15 +1116,18 @@ static void test_x86_rows_that_change(void)
                 set_page(e.uc, page, (Elsewhere + n * 0x1000) | 7);
                 x86_run(&e, store, UC_X86_REG_RDI, page + 0x900);
                 break;
-            case Written:
+            case Written: {
                 /* mov eax, 0x100; jmp Code + Size - 1 */
-                value = 0x100;
-                memcpy(code + 1, &value, 4);
-                value = Code + Size - 1 - (page + 10);
-                memcpy(code + 6, &value, 4);
+                const uint32_t imm = LEINT32(0x100);
+                const uint32_t jump =
+                    LEINT32((uint32_t)(Code + Size - 1 - (page + 10)));
+
+                memcpy(code + 1, &imm, 4);
+                memcpy(code + 6, &jump, 4);
                 OK(uc_mem_write(e.uc, Row + n * 0x1000, code, sizeof(code)));
                 TEST_CHECK(x86_run(&e, page, UC_X86_REG_RDI, 0) == 0x100);
                 break;
+            }
             }
             for (i = from; i < to; i++) {
                 value = x86_run(&e, use, UC_X86_REG_RDI, First + i * 0x1000);
@@ -1160,7 +1166,7 @@ static void test_x86_many_registers(void)
     OK(uc_mem_map(e.uc, Code, 0x10000, UC_PROT_ALL));
     OK(uc_mem_map(e.uc, 0, Code, UC_PROT_READ));
     for (i = 0; i < Code / 4; i++) {
-        const uint32_t word = i;
+        const uint32_t word = LEINT32(i);
 
         OK(uc_mem_write(e.uc, 4 * i, &word, 4));
     }
@@ -1222,6 +1228,8 @@ static void test_x86_wide_among_narrow(void)
     for (i = 0; i < 16; i++) {
         *host(address + i) = ((uint8_t *)want)[i] = random_byte();
     }
+    want[0] = LEINT64(want[0]);
+    want[1] = LEINT64(want[1]);
     for (i = 0; i < 2 * count * count; i++) {
         /* mov rax, [base + index + 4] or movups xmm0, [base + index + 4] */
         const int b = numbers[i / count % count], x = numbers[i % count];
@@ -1297,7 +1305,7 @@ static void test_x86_compare_and_exchange(void)
     }
     x86_open(&e);
     for (i = 0; i < LENGTH(all); i++) {
-        want[i] = i * 0x9e3779b97f4a7c15;
+        want[i] = LEINT64(i * UINT64_C(0x9e3779b97f4a7c15));
     }
     OK(uc_mem_map(e.uc, At, 0x20000, UC_PROT_READ | UC_PROT_WRITE));
     OK(uc_mem_write(e.uc, At, want, sizeof(want)));
@@ -1319,18 +1327,21 @@ static void test_x86_compare_and_exchange(void)
             rsi = rsi * r8 + r9;
             at = (uint8_t *)want + (rsi >> 47 & 0xfff8);
             memcpy(&old, at, 8);
+            old = LEINT64(old);
             rdx = rsi >> 33 & 1;
             rax = old + rdx;
             carry = rax < old;
             if (rax == old) {
-                memcpy(at, &rcx, 8);
+                const uint64_t bytes = LEINT64(rcx);
+                memcpy(at, &bytes, 8);
             } else {
                 rax = old;
             }
             rcx += rax + 3;
             memcpy(&old, at + 4, 8);
+            old = LEINT64(old);
             if (old == (rdx << 32 | (uint32_t)rax)) {
-                const uint64_t new = rcx << 32 | left;
+                const uint64_t new = LEINT64(rcx << 32 | left);
 
                 memcpy(at + 4, &new, 8);
             } else {
@@ -1396,14 +1407,16 @@ static void test_x86_register_of_several_things(void)
     x86_open(&e);
     for (i = 0; i < LENGTH(all); i++) {
         want[i] = i * 0x9e3779b97f4a7c15;
+        all[i] = LEINT64(want[i]);
     }
     for (i = 1; i <= Turns; i++) {
-        table[0][i] = Far + i * 7 % FarPages * 0x1000 + i % 50 * 8;
-        table[1][i] = Far + i / 40 % FarPages * 0x1000 + 0x400 + i % 30 * 8;
+        table[0][i] = LEINT64(Far + i * 7 % FarPages * 0x1000 + i % 50 * 8);
+        table[1][i] =
+            LEINT64(Far + i / 40 % FarPages * 0x1000 + 0x400 + i % 30 * 8);
     }
     OK(uc_mem_map(e.uc, Table, End - Table, UC_PROT_READ | UC_PROT_WRITE));
     OK(uc_mem_write(e.uc, Table, table, sizeof(table)));
-    OK(uc_mem_write(e.uc, Near, want, sizeof(want)));
+    OK(uc_mem_write(e.uc, Near, all, sizeof(all)));
     OK(uc_mem_write(e.uc, Code, loop, sizeof(loop) - 1));
     OK(uc_ctl_set_exits(e.uc, exits, 1));
     for (round = 0; round < 12; round++) {
@@ -1411,13 +1424,13 @@ static void test_x86_register_of_several_things(void)
         uint64_t r8 = round, sum = round;
 
         for (i = Turns; i > 0; i--) {
-            uint64_t *o = want + (table[0][i] - Near) / 8;
+            uint64_t *o = want + (LEINT64(table[0][i]) - Near) / 8;
 
             sum = (sum + o[0]) ^ o[1];
             o[2] = sum;
             x[0]++;
             sum += x[1];
-            o = want + (table[1][i] - Near) / 8;
+            o = want + (LEINT64(table[1][i]) - Near) / 8;
             sum += o[3];
             o[4] += sum;
             sum += y[5];
@@ -1434,6 +1447,9 @@ static void test_x86_register_of_several_things(void)
         TEST_MSG("round %d", round);
     }
     OK(uc_mem_read(e.uc, Near, all, sizeof(all)));
+    for (i = 0; i < LENGTH(all); i++) {
+        all[i] = LEINT64(all[i]);
+    }
     TEST_CHECK(memcmp(all, want, sizeof(all)) == 0);
     OK(uc_close(e.uc));
 }
@@ -1490,8 +1506,8 @@ static void test_x86_all_registers_in_use(void)
         want[i / LENGTH(got)][i % LENGTH(got)] = i * 0x9e3779b97f4a7c15;
     }
     for (i = 0; i <= Turns; i++) {
-        table[0][i] = Data + i * 7 % 300 * 8;
-        table[1][i] = Data + Distance + i % 500 * 8;
+        table[0][i] = LEINT64(Data + i * 7 % 300 * 8);
+        table[1][i] = LEINT64(Data + Distance + i % 500 * 8);
     }
     for (i = 0; i < Regs; i++) {
         r[i] = i * 0x0123456789abcdef;
@@ -1502,7 +1518,10 @@ static void test_x86_all_registers_in_use(void)
     for (i = 0; i < Things; i++) {
         OK(uc_mem_map(e.uc, Data + i * Distance, 0x1000,
                       UC_PROT_READ | UC_PROT_WRITE));
-        OK(uc_mem_write(e.uc, Data + i * Distance, want[i], sizeof(want[i])));
+        for (int j = 0; j < LENGTH(got); j++) {
+            got[j] = LEINT64(want[i][j]);
+        }
+        OK(uc_mem_write(e.uc, Data + i * Distance, got, sizeof(got)));
     }
     OK(uc_mem_write(e.uc, Code, loop, sizeof(loop) - 1));
     OK(uc_ctl_set_exits(e.uc, exits, 1));
@@ -1550,6 +1569,9 @@ static void test_x86_all_registers_in_use(void)
     }
     for (i = 0; i < Things; i++) {
         OK(uc_mem_read(e.uc, Data + i * Distance, got, sizeof(got)));
+        for (int j = 0; j < LENGTH(got); j++) {
+            got[j] = LEINT64(got[j]);
+        }
         TEST_CHECK(memcmp(got, want[i], sizeof(got)) == 0);
     }
     OK(uc_close(e.uc));
@@ -1628,7 +1650,8 @@ static void test_x86_accesses_without_a_place(void)
             OK(uc_mmio_map(e.uc, CellDevice, 0x1000, on_device_load, &c,
                            on_device_store, &c));
         } else {
-            OK(uc_mem_write(e.uc, rsi, &first, 4));
+            const uint32_t bytes = LEINT32(first);
+            OK(uc_mem_write(e.uc, rsi, &bytes, 4));
         }
         if (kind == 1) {
             OK(uc_hook_add(e.uc, &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
@@ -1647,6 +1670,8 @@ static void test_x86_accesses_without_a_place(void)
         } else {
             OK(uc_mem_read(e.uc, rsi, &now[0], 4));
             OK(uc_mem_read(e.uc, rdi, &now[1], 4));
+            now[0] = LEINT32(now[0]);
+            now[1] = LEINT32(now[1]);
         }
         TEST_CHECK(eax == sum && now[0] == value && now[1] == sum);
         TEST_MSG("%s: %x, not %x; in memory %x and %x, not %x and %x",
@@ -1696,15 +1721,15 @@ static void test_x86_many_accesses_that_change(void)
         n += 2;
     }
     memcpy(code + n, "\x48\xff\xc9\x0f\x85", 5); /* dec rcx; jnz Program */
-    distance = 0 - (uint32_t)(n + 9);
+    distance = LEINT32(0 - (uint32_t)(n + 9));
     memcpy(code + n + 5, &distance, 4);
     code[n + 9] = 0xe9; /* jmp to the end of the run */
-    distance = end - (Program + (uint32_t)n + 14);
+    distance = LEINT32(end - (Program + (uint32_t)n + 14));
     memcpy(code + n + 10, &distance, 4);
     OK(uc_mem_map(e.uc, Program, 0x8000, UC_PROT_READ | UC_PROT_EXEC));
     OK(uc_mem_write(e.uc, Program, code, sizeof(code)));
     for (i = 0; i < WordPages * 0x400; i++) {
-        words[i] = (uint32_t)i * 2654435761U;
+        words[i] = LEINT32((uint32_t)i * 2654435761U);
     }
     for (i = 0; i < WordPages; i++) {
         OK(uc_mem_map_ptr(e.uc, Words + i * 0x1000, 0x1000, UC_PROT_READ,
@@ -1715,7 +1740,7 @@ static void test_x86_many_accesses_that_change(void)
         rbx = rbx * 0x5851f42d + 1;
         /* the pages in the opposite order, and the words in them not */
         k = (int)(rbx >> 40 & (WordPages * 0x1000 - 4)) / 4;
-        sum += words[k ^ (WordPages - 1) * 0x400];
+        sum += LEINT32(words[k ^ (WordPages - 1) * 0x400]);
     }
     rbx = 1;
     OK(uc_reg_write(e.uc, UC_X86_REG_RAX, &rax));
@@ -1788,8 +1813,9 @@ static void test_arm_places_of_a_run_in_a_fetch(void)
 {
     /* Sections of 1 MB for all code, but for one that only the supervisor may
      * read */
-    uint32_t table[0x1000] = {0xc02, Supervisor | 0x402, 0x200c02, 0x300c02};
-    static const uint32_t load = 0xe5910000; /* ldr r0, [r1] */
+    const uint32_t table[0x1000] = {LEINT32(0xc02), LEINT32(Supervisor | 0x402),
+                                    LEINT32(0x200c02), LEINT32(0x300c02)};
+    const uint32_t load = LEINT32(0xe5910000); /* ldr r0, [r1] */
     const uint32_t address = Supervisor, cpsr = 0x1d3;
     uc_arm_cp_reg sctlr = {.cp = 15, .crn = 1};
     uc_engine *uc;

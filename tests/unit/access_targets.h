@@ -1,10 +1,12 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * guest byte order and register widths. */
 /* Loads and stores for tests of what the memory accesses of all targets have in
  * common, NeverD contributors, 2026-12-27. Licensed under the same terms as the
  * Unicorn unit tests. */
 #ifndef UNICORN_ACCESS_TARGETS_H
 #define UNICORN_ACCESS_TARGETS_H
 
-#include "unicorn_test.h"
+#include "test_word.h"
 
 #define LENGTH(array) (sizeof(array) / sizeof((array)[0]))
 
@@ -177,6 +179,8 @@ static inline void put_value(uc_engine *uc, const struct access *a,
         uint64_t whole[2]; /* aligned */
 
         memcpy(whole, bytes, 16);
+        whole[0] = LEINT64(whole[0]);
+        whole[1] = LEINT64(whole[1]);
         OK(uc_reg_write(uc, a->value, whole));
         return;
     }
@@ -184,7 +188,7 @@ static inline void put_value(uc_engine *uc, const struct access *a,
         value |= (uint64_t)bytes[i]
                  << 8 * (a->big_endian ? a->size - 1 - i : i);
     }
-    OK(uc_reg_write(uc, a->value, &value));
+    write_word(uc, a->value, value, wide_words(a->arch, a->mode));
 }
 
 static inline void get_value(uc_engine *uc, const struct access *a,
@@ -196,10 +200,12 @@ static inline void get_value(uc_engine *uc, const struct access *a,
         uint64_t whole[2];
 
         OK(uc_reg_read(uc, a->value, whole));
+        whole[0] = LEINT64(whole[0]);
+        whole[1] = LEINT64(whole[1]);
         memcpy(bytes, whole, 16);
         return;
     }
-    OK(uc_reg_read(uc, a->value, &value));
+    value = read_word(uc, a->value);
     for (unsigned i = 0; i < a->size; i++) {
         bytes[i] = value >> 8 * (a->big_endian ? a->size - 1 - i : i);
     }
@@ -210,7 +216,7 @@ static inline uc_err run(uc_engine *uc, const struct access *a, bool store,
 {
     const uint64_t begin = Code + (store ? 0x100 : 0);
 
-    OK(uc_reg_write(uc, a->address, &address));
+    write_word(uc, a->address, address, wide_words(a->arch, a->mode));
     return uc_emu_start(uc, begin,
                         begin + (store ? a->store_size : a->load_size), 0, 0);
 }

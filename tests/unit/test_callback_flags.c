@@ -1,9 +1,10 @@
+/* Modified by NeverD contributors, 2026-12-30: use host register widths. */
 /* Original tests of the condition codes that callbacks see and write, NeverD
  * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
  * tests. */
 /* Modified by NeverD contributors, 2026-12-29: refused memory accesses and
  * flags written by devices and hooks installed during an access. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 /* The condition codes of one instruction are in use behind another one, which
  * calls a callback and leaves them alone. The callback sees them, and what it
@@ -61,19 +62,11 @@ static struct {
     int flags, result;
     uint64_t others, seen;
     unsigned calls, fetches;
-    bool takes_code, stop;
+    bool takes_code, stop, wide, wide_flags;
     int pc;
     uint64_t at, next; /* the instruction with the callback, and its end */
     uint64_t nested_end;
 } c;
-
-static uint64_t read_reg(uc_engine *uc, int reg)
-{
-    uint64_t value = 0;
-
-    OK(uc_reg_read(uc, reg, &value));
-    return value;
-}
 
 static void act(uc_engine *uc)
 {
@@ -82,18 +75,18 @@ static void act(uc_engine *uc)
     if (c.calls++) {
         return;
     }
-    flags = read_reg(uc, c.flags);
-    result = read_reg(uc, c.result);
+    flags = read_word(uc, c.flags);
+    result = read_word(uc, c.result);
     c.seen = flags;
     if (c.action == NestedRun) {
         OK(uc_emu_start(uc, Nest, c.nested_end, 0, 0));
-        OK(uc_reg_write(uc, c.result, &result));
+        write_word(uc, c.result, result, c.wide);
     }
     if (c.action >= WriteOther) {
         flags ^= c.others;
     }
     if (c.action != Nothing) {
-        OK(uc_reg_write(uc, c.flags, &flags));
+        write_word(uc, c.flags, flags, c.wide_flags);
     }
     if (c.stop) {
         OK(uc_emu_stop(uc));
@@ -102,7 +95,7 @@ static void act(uc_engine *uc)
         OK(uc_mem_protect(uc, Code, 2 * Size, UC_PROT_READ));
     }
     if (c.action == SkipsInsn) {
-        OK(uc_reg_write(uc, c.pc, &c.next));
+        write_word(uc, c.pc, c.next, c.wide);
     }
 }
 
@@ -303,9 +296,11 @@ static void check_row(const struct row *row, unsigned kind, enum action action,
     /* Behind the end is an instruction that the count keeps a run from. */
     OK(uc_mem_write(uc, end, row->set.bytes, row->set.size));
     OK(uc_mem_write(uc, Nest, row->nested.bytes, row->nested.size));
-    OK(uc_reg_write(uc, row->base, &kinds[kind].data));
-    OK(uc_reg_write(uc, row->result, &zero));
     memset(&c, 0, sizeof(c));
+    c.wide = wide_words(row->arch, row->mode);
+    c.wide_flags = row->arch == UC_ARCH_S390X;
+    write_word(uc, row->base, kinds[kind].data, c.wide);
+    write_word(uc, row->result, zero, c.wide);
     c.flags = row->flags;
     c.result = row->result;
     c.others = row->others;
@@ -326,8 +321,8 @@ static void check_row(const struct row *row, unsigned kind, enum action action,
     OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, on_fetch, NULL, 1, 0));
     OK(uc_emu_start(uc, Code, variant & Counted ? end + row->set.size : end, 0,
                     variant & Counted ? count : 0));
-    result = read_reg(uc, row->result);
-    pc = read_reg(uc, row->pc);
+    result = read_word(uc, row->result);
+    pc = read_word(uc, row->pc);
     TEST_CHECK(c.calls == 1 && result == expected && pc == end &&
                c.fetches == c.takes_code);
     TEST_MSG("%s, the callback of %s %s%s: %u calls, %u fetches, result %u, "
@@ -491,13 +486,14 @@ static uint64_t x86_run(const struct x86_row *row, unsigned set, unsigned use,
     OK(uc_mem_write(uc, Nest, "\x31\xc0\x83\xe8\1", 5));
     c.nested_end = Nest + 5;
     for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
-        OK(uc_reg_write(uc, regs[i].reg, &regs[i].value));
+        write_word(uc, regs[i].reg, regs[i].value,
+                   regs[i].reg != UC_X86_REG_EFLAGS);
     }
     OK(uc_reg_write(uc, UC_X86_REG_RDI, &rdi));
     OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_FETCH_PROT, on_fetch, NULL, 1, 0));
     OK(uc_emu_start(uc, Code, counted ? end + 1 : end, 0, count));
-    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP) == end);
-    result = read_reg(uc, UC_X86_REG_RDX);
+    TEST_CHECK(read_word(uc, UC_X86_REG_RIP) == end);
+    result = read_word(uc, UC_X86_REG_RDX);
     OK(uc_close(uc));
     return use == 0 ? result & Status : result;
 }
@@ -524,6 +520,7 @@ static void test_callback_x86_flags(void)
         uint64_t result;
 
         memset(&c, 0, sizeof(c));
+        c.wide = true;
         c.flags = UC_X86_REG_EFLAGS;
         c.pc = UC_X86_REG_RIP;
         c.result = UC_X86_REG_RAX;
@@ -598,6 +595,7 @@ static void test_x86_flags_after_fault(void)
         uint64_t flags, pc;
 
         memset(&c, 0, sizeof(c));
+        c.wide = true;
         c.flags = UC_X86_REG_EFLAGS;
         c.pc = UC_X86_REG_RIP;
         c.result = UC_X86_REG_RAX;
@@ -626,8 +624,8 @@ static void test_x86_flags_after_fault(void)
             OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_INVALID, refuse, NULL, 1, 0));
         }
         error = uc_emu_start(uc, Code, Code + sizeof(code), 0, counted ? 4 : 0);
-        flags = read_reg(uc, c.flags);
-        pc = read_reg(uc, c.pc);
+        flags = read_word(uc, c.flags);
+        pc = read_word(uc, c.pc);
         TEST_CHECK(error == errors[kind][store] && c.calls == 1 &&
                    (c.seen & Status) == (Zero | 4) &&
                    ((flags ^ c.seen) & Status) == Status &&
@@ -656,7 +654,7 @@ static void installed_write(uc_engine *uc, uc_mem_type type, uint64_t at,
                             int size, int64_t value, void *user_data)
 {
     install_state *s = user_data;
-    const uint64_t flags = 0xd7;
+    const uint32_t flags = 0xd7;
     uint8_t byte;
 
     ++s->writes;
@@ -669,7 +667,7 @@ static bool repair_store(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
                          int64_t value, void *user_data)
 {
     install_state *s = user_data;
-    const uint64_t flags = 0x43;
+    const uint32_t flags = 0x43;
     uc_hook hook;
 
     ++s->repairs;
@@ -733,9 +731,9 @@ static void test_x86_install_during_store(void)
         TEST_MSG("case %u, repairs %u, code hooks %u, writes %u, byte %x", i,
                  state.repairs, state.instructions, state.writes,
                  (unsigned)byte);
-        TEST_CHECK(read_reg(uc, UC_X86_REG_RIP) == Code + sizeof(code) &&
-                   read_reg(uc, UC_X86_REG_RAX) == 1 &&
-                   (read_reg(uc, UC_X86_REG_EFLAGS) & Status) == 0xd5);
+        TEST_CHECK(read_word(uc, UC_X86_REG_RIP) == Code + sizeof(code) &&
+                   read_word(uc, UC_X86_REG_RAX) == 1 &&
+                   (read_word(uc, UC_X86_REG_EFLAGS) & Status) == 0xd5);
         TEST_MSG("case %u", i);
         OK(uc_close(uc));
     }

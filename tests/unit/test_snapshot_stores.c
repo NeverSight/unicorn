@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-30:
+ * match the guest register width. */
 /* Original tests of the memory that a context has kept while the program goes
  * on, NeverD contributors, 2026-12-27. Licensed under the same terms as the
  * Unicorn unit tests. */
@@ -200,7 +202,8 @@ static void run_store(uc_engine *uc, const struct store *s)
     }
     for (unsigned i = 0; i < Registers; i++) {
         if (s->registers[i].reg) {
-            OK(uc_reg_write(uc, s->registers[i].reg, &s->registers[i].value));
+            write_word(uc, s->registers[i].reg, s->registers[i].value,
+                       wide_words(s->arch, s->mode));
         }
     }
     err = uc_emu_start(uc, Code, Code + s->size, 0, 0);
