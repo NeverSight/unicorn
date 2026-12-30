@@ -1,9 +1,11 @@
 /* Modified by NeverD contributors, 2026-12-19: match the public hook ABI. */
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 /* Modified by NeverD contributors, 2026-12-28: live and saved batch reads. */
+/* Modified by NeverD contributors, 2026-12-30: packed register values. */
 #include "acutest.h"
 #include "unicorn/unicorn.h"
 #include "unicorn_test.h"
+#include <stddef.h>
 #include <stdbool.h>
 #include <limits.h>
 #include <stdint.h>
@@ -1134,6 +1136,45 @@ static void test_arm64_context_hw_breakpoint(void)
     OK(uc_close(uc));
 }
 
+/* Values embedded in a byte buffer have no alignment guarantee. Keep
+ * surrounding bytes and the selector fields of a system register intact. */
+static void test_arm64_register_buffers(void)
+{
+    uc_engine *uc;
+    uc_arm64_cp_reg nzcv = {4, 2, 3, 3, 0, 0xa0000000};
+    uint64_t x = 0x0123456789abcdefULL;
+    uint32_t w = 0xc0ffee01;
+    uint64_t q[2] = {0x8877665544332211ULL, 0xff00abba01020304ULL};
+    uint16_t h = 0xabcd;
+    int regs[] = {UC_ARM64_REG_X3, UC_ARM64_REG_W4, UC_ARM64_REG_Q5,
+                  UC_ARM64_REG_H6, UC_ARM64_REG_CP_REG};
+    const void *data[] = {&x, &w, q, &h, &nzcv};
+    size_t sizes[] = {sizeof(x), sizeof(w), sizeof(q), sizeof(h),
+                      sizeof(nzcv)};
+    enum { Count = sizeof(regs) / sizeof(regs[0]) };
+    union buffer {
+        uint64_t align;
+        unsigned char bytes[sizeof(nzcv) + 2];
+    } in[Count], out[Count];
+    void *src[Count], *dst[Count];
+
+    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    memset(in, 0x55, sizeof(in));
+    memset(out, 0x55, sizeof(out));
+    for (int i = 0; i < Count; i++) {
+        src[i] = in[i].bytes + 1;
+        dst[i] = out[i].bytes + 1;
+        memcpy(src[i], data[i], sizes[i]);
+        memset(dst[i], 0, sizes[i]);
+    }
+    memcpy(dst[Count - 1], &nzcv, offsetof(uc_arm64_cp_reg, val));
+    OK(uc_reg_write_batch(uc, regs, src, Count));
+    regs[2] = UC_ARM64_REG_V5;
+    OK(uc_reg_read_batch(uc, regs, dst, Count));
+    TEST_CHECK(!memcmp(in, out, sizeof(in)));
+    OK(uc_close(uc));
+}
+
 static void test_arm64_context_cp_reg(void)
 {
     uc_engine *uc;
@@ -1240,5 +1281,6 @@ TEST_LIST = {{"test_arm64_context_regs", test_arm64_context_regs},
              {"test_arm64_context", test_arm64_context},
              {"test_arm64_context_hw_breakpoint",
               test_arm64_context_hw_breakpoint},
+             {"test_arm64_register_buffers", test_arm64_register_buffers},
              {"test_arm64_context_cp_reg", test_arm64_context_cp_reg},
              {NULL, NULL}};
