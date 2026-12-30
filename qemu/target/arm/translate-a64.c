@@ -28,7 +28,9 @@
  * Modified by NeverD contributors, 2026-12-27: system registers are looked up
  * by the CPU; FCVTZS to halves; scalar pairwise operations on halves; a
  * misaligned PC; SCTLR.A; the illegal execution state; the parts of a Z
- * register above a V register that is written. */
+ * register above a V register that is written.
+ * Modified by NeverD contributors, 2026-12-30: rounding mode after
+ * converting a floating-point value to fixed point. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -9060,9 +9062,9 @@ static void handle_simd_shift_fpint_conv(DisasContext *s, bool is_scalar,
         }
     }
 
-    tcg_temp_free_ptr(tcg_ctx, tcg_fpstatus);
     tcg_temp_free_i32(tcg_ctx, tcg_shift);
     gen_helper_set_rmode(tcg_ctx, tcg_rmode, tcg_rmode, tcg_fpstatus);
+    tcg_temp_free_ptr(tcg_ctx, tcg_fpstatus);
     tcg_temp_free_i32(tcg_ctx, tcg_rmode);
 }
 

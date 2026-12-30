@@ -6,7 +6,8 @@
  *
  * Created by NeverD contributors, 2026-12-27.
  */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 enum {
     Page = 0x1000,
@@ -68,7 +69,7 @@ static void on_exception(uc_engine *uc, uint32_t intno, void *user_data)
 
 static void put_word(Core *c, uint32_t address, uint32_t value)
 {
-    OK(uc_mem_write(c->uc, address, &value, 4));
+    arm_write_le32(c->uc, address, value);
 }
 
 static int run(Core *c, uint32_t mode, uint32_t begin, uint32_t end,
@@ -266,8 +267,11 @@ static void test_random_accesses(void)
                 OK(uc_close(c.uc));
                 return;
             }
-            TEST_CHECK(after == (store && permitted ? value & mask : before));
-            TEST_CHECK(loaded == (store || !permitted ? value : before));
+            /* Short reads occupied the first bytes of each zeroed word. */
+            TEST_CHECK(LEINT32(after) ==
+                       (store && permitted ? value & mask : LEINT32(before)));
+            TEST_CHECK(loaded ==
+                       (store || !permitted ? value : LEINT32(before)));
             OK(uc_mem_write(c.uc, address, &before, size));
         }
     }
@@ -280,7 +284,7 @@ static void test_random_code(void)
 {
     /* nops, one of them of four bytes, and svc #0 behind them */
     enum { Length = 0x80, SupervisorCall = 2 };
-    static const uint16_t svc = 0xdf00, nop = 0xbf00;
+    static const uint8_t svc[] = {0x00, 0xdf}, nop[] = {0x00, 0xbf};
     static const uint32_t wide_nop = 0x8000f3af, nops = 0xbf00bf00;
     Core c;
 
@@ -297,7 +301,7 @@ static void test_random_code(void)
             int expected = PrefetchAbort, exception;
 
             put_word(&c, wide, wide_nop);
-            OK(uc_mem_write(c.uc, last, &svc, 2));
+            OK(uc_mem_write(c.uc, last, svc, sizeof(svc)));
             while (rights(&c, end, end == wide ? 4 : 2, user) & Execute) {
                 end += end == wide ? 4 : 2;
                 if (end == last + 2) {
@@ -308,7 +312,7 @@ static void test_random_code(void)
             exception = run(&c, (user ? User : Supervisor) | Thumb, begin,
                             Data + DataSize, 0);
             OK(uc_reg_read(c.uc, UC_ARM_REG_PC, &pc));
-            OK(uc_mem_write(c.uc, last, &nop, 2));
+            OK(uc_mem_write(c.uc, last, nop, sizeof(nop)));
             put_word(&c, wide, nops);
             if (!TEST_CHECK(pc == end && exception == expected)) {
                 TEST_MSG("round %u: code of the %s from %x ends at %x with "

@@ -1,7 +1,8 @@
 /* Original tests of what the ARM64 engine does at the exception levels 1 to 3,
  * after the Arm Architecture Reference Manual, NeverD contributors,
  * 2026-12-27. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: bytes and register widths. */
+#include "test_arm_values.h"
 #include <time.h>
 
 #define COUNT(array) (sizeof(array) / sizeof(*(array)))
@@ -99,9 +100,14 @@ static uint64_t read_reg(uc_engine *uc, int reg)
     return value;
 }
 
+static void write_pstate(uc_engine *uc, uint32_t state)
+{
+    OK(uc_reg_write(uc, UC_ARM64_REG_PSTATE, &state));
+}
+
 static void write_quad(uc_engine *uc, uint64_t address, uint64_t value)
 {
-    OK(uc_mem_write(uc, address, &value, sizeof(value)));
+    arm_write_le64(uc, address, value);
 }
 
 static uc_engine *open_model(int model)
@@ -140,7 +146,7 @@ static Taken run(uc_engine *uc, const uint32_t *code, size_t count)
     Taken taken = {0};
     uc_hook hook;
 
-    OK(uc_mem_write(uc, Code, code, count * 4));
+    arm_write_words(uc, Code, code, count);
     OK(uc_ctl_remove_cache(uc, Code, Code + count * 4));
     OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken, 1, 0));
     OK(uc_emu_start(uc, Code, Code + count * 4, 0, 0));
@@ -166,7 +172,7 @@ static void test_arm64_hyp_registers(void)
         Taken taken;
 
         midr = read_sys(uc, SYSREG(3, 0, 0, 0, 0));
-        write_reg(uc, UC_ARM64_REG_PSTATE, EL3h);
+        write_pstate(uc, EL3h);
         write_sys(uc, SCR_EL3, ScrNS);
         write_sys(uc, SPSR_EL3, 0x1da);
         write_sys(uc, ELR_EL3, Code + 4);
@@ -177,11 +183,75 @@ static void test_arm64_hyp_registers(void)
         taken = RUN(uc, 0xd69f03e0, 0xee920f51, 0xee902f10, 0xee900fb0,
                     0xec510f62, 0xee960f90, 0xe3a05802, 0xe5852000);
         OK(uc_mem_read(uc, Data, &vpidr, sizeof(vpidr)));
+        vpidr = LEINT32(vpidr);
         TEST_CHECK(!taken.calls && vpidr == midr);
         TEST_MSG("model %d: %u exceptions, VPIDR %x", models[i], taken.calls,
                  vpidr);
         OK(uc_close(uc));
     }
+}
+
+/* The AArch32 views of the translation controls name the low words. */
+static void test_arm64_hyp_translation_controls(void)
+{
+    uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+    uint64_t tcr, htcr, vtcr;
+    Taken taken;
+
+    write_pstate(uc, EL3h);
+    write_sys(uc, SCR_EL3, ScrNS);
+    write_sys(uc, SPSR_EL3, 0x1da);
+    write_sys(uc, ELR_EL3, Code + 4);
+    write_sys(uc, TCR_EL1, UINT64_C(1) << 37);
+    /* Return to Hyp. Write TTBCR, VTCR and HTCR with MCR. */
+    taken = RUN(uc, 0xd69f03e0, 0xe3a00102, 0xee020f50, 0xe3a00058,
+                0xee820f51, 0xe3a00001, 0xee820f50);
+    tcr = read_sys(uc, TCR_EL1);
+    htcr = read_sys(uc, TCR_EL2);
+    vtcr = read_sys(uc, VTCR_EL2);
+    TEST_CHECK(!taken.calls && tcr == (UINT64_C(1) << 37 | 0x80000000) &&
+               htcr == 1 && vtcr == 0x58);
+    TEST_MSG("%u exceptions, TCR_EL1 %" PRIx64 ", TCR_EL2 %" PRIx64
+             ", VTCR_EL2 %" PRIx64, taken.calls, tcr, htcr, vtcr);
+    OK(uc_close(uc));
+}
+
+/* FCVTZS and FCVTZU round towards zero. FRINTI on the same source must
+ * still use the rounding mode selected in FPCR. Scaling the input by 256
+ * gives 320.5. The conversion must produce 320 and FRINTI must give 2. */
+static void test_arm64_fixed_point_rounding(void)
+{
+    static const struct {
+        uint32_t convert, round;
+        uint64_t source, fixed, rounded;
+    } cases[] = {
+        {0x5f18fc01, 0x1ee7c002, 0x3d02, 320, 0x4000}, /* H */
+        {0x5f38fc01, 0x1e27c002, 0x3fa04000, 320, 0x40000000}, /* S */
+        {0x7f78fc01, 0x1e67c002, UINT64_C(0x3ff4080000000000), 320,
+         UINT64_C(0x4000000000000000)}, /* D */
+        {0x6f18fc01, 0x6ef99802, UINT64_C(0x3d023d023d023d02),
+         UINT64_C(0x0140014001400140), UINT64_C(0x4000400040004000)}, /* 8H */
+    };
+    uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
+    uint32_t fpcr = 1u << 22; /* round towards positive infinity */
+
+    OK(uc_reg_write(uc, UC_ARM64_REG_FPCR, &fpcr));
+    for (size_t i = 0; i < COUNT(cases); i++) {
+        uint64_t fixed, rounded;
+        Taken taken;
+
+        write_reg(uc, UC_ARM64_REG_D0, cases[i].source);
+        write_reg(uc, UC_ARM64_REG_D1, 0);
+        write_reg(uc, UC_ARM64_REG_D2, 0);
+        taken = RUN(uc, cases[i].convert, cases[i].round);
+        fixed = read_reg(uc, UC_ARM64_REG_D1);
+        rounded = read_reg(uc, UC_ARM64_REG_D2);
+        TEST_CHECK(!taken.calls && fixed == cases[i].fixed &&
+                   rounded == cases[i].rounded);
+        TEST_MSG("%x gave %" PRIx64 ", FRINTI gave %" PRIx64,
+                 cases[i].convert, fixed, rounded);
+    }
+    OK(uc_close(uc));
 }
 
 /* The number of event counters is not a program's to choose, nor the API's. */
@@ -211,14 +281,14 @@ static void test_arm64_domain_fault_from_el2(void)
     uint64_t par;
     Taken taken;
 
-    OK(uc_mem_write(uc, Tables + 4, &section, sizeof(section)));
+    arm_write_le32(uc, Tables + 4, section);
     write_sys(uc, SCR_EL3, ScrNS | ScrRW | ScrHCE);
     write_sys(uc, HCR_EL2, 0);
     write_sys(uc, DACR32_EL2, 0);
     write_sys(uc, TTBR0_EL1, Tables);
     write_sys(uc, TCR_EL1, 0);
     write_sys(uc, SCTLR_EL1, read_sys(uc, SCTLR_EL1) | 1);
-    write_reg(uc, UC_ARM64_REG_PSTATE, EL2h);
+    write_pstate(uc, EL2h);
     write_reg(uc, UC_ARM64_REG_X0, 0x100000);
     /* at s1e1r, x0; mrs x2, par_el1 */
     taken = RUN(uc, 0xd5087800, 0xd5387402);
@@ -315,7 +385,7 @@ static void test_arm64_hvc(void)
         Taken taken;
 
         write_sys(uc, SCR_EL3, states[i].scr);
-        write_reg(uc, UC_ARM64_REG_PSTATE, states[i].pstate);
+        write_pstate(uc, states[i].pstate);
         taken = RUN(uc, 0xd4000002); /* hvc #0 */
         TEST_CHECK(taken.calls == 1 && taken.number == states[i].number);
         TEST_MSG("SCR_EL3 %" PRIx64 ", PSTATE %" PRIx64
@@ -332,7 +402,7 @@ static void test_arm64_hstr(void)
         uc_engine *uc = open_model(UC_CPU_ARM64_A57);
         Taken taken;
 
-        write_reg(uc, UC_ARM64_REG_PSTATE, EL3h);
+        write_pstate(uc, EL3h);
         write_sys(uc, HSTR_EL2, 1 << 5);
         write_sys(uc, SCR_EL3, ns);
         write_sys(uc, SPSR_EL3, 0x1d3);
@@ -433,14 +503,16 @@ static void test_arm64_javascript_conversion(void)
     for (size_t i = 0; i < COUNT(cases) * 2; i++) {
         const bool flush = i & 1;
         uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
-        uint64_t x0, flags;
+        uint32_t fpcr = (uint32_t)flush << 24, flags = 0;
+        uint64_t x0;
         Taken taken;
 
-        write_reg(uc, UC_ARM64_REG_FPCR, (uint64_t)flush << 24);
+        OK(uc_reg_write(uc, UC_ARM64_REG_FPCR, &fpcr));
         write_reg(uc, UC_ARM64_REG_D0, cases[i / 2].source);
         taken = RUN(uc, 0x1e7e0000); /* fjcvtzs w0, d0 */
         x0 = read_reg(uc, UC_ARM64_REG_X0);
-        flags = read_reg(uc, UC_ARM64_REG_NZCV) >> 28;
+        OK(uc_reg_read(uc, UC_ARM64_REG_NZCV, &flags));
+        flags >>= 28;
         TEST_CHECK(!taken.calls && x0 == cases[i / 2].want &&
                    flags == (cases[i / 2].exact ? 4 : 0));
         TEST_MSG("%" PRIx64 ", flush %d: %" PRIx64 ", flags %x",
@@ -463,8 +535,10 @@ static void test_arm64_aarch32_tables(void)
         /* Byte n of D0 to D7 is 0x80 + n. */
         for (int v = 0; v < 4; v++) {
             for (int n = 0; n < 2; n++) {
-                d[n] = 0x0706050403020100 +
-                       0x0101010101010101 * (unsigned)(0x80 + v * 16 + n * 8);
+                unsigned byte = 0x80 + v * 16 + n * 8;
+
+                d[n] = UINT64_C(0x0706050403020100) +
+                       UINT64_C(0x0101010101010101) * byte;
             }
             OK(uc_reg_write(uc, UC_ARM64_REG_Q0 + v, d));
         }
@@ -549,7 +623,7 @@ static void test_arm64_pc_alignment(void)
         for (int n = 0; n < 32; n++) {
             OK(uc_mem_write(uc, Code + n * 4, "\x1f\x20\x03\xd5", 4));
         }
-        OK(uc_mem_write(uc, Code, &branch, 4));
+        arm_write_le32(uc, Code, branch);
         write_reg(uc, UC_ARM64_REG_X0, target);
         write_sys(uc, ELR_EL1, target);
         write_sys(uc, SPSR_EL1, EL1h);
@@ -641,7 +715,7 @@ static void test_arm64_alignment_check(void)
         write_sys(uc, CPTR_EL3, 0x100);
         write_sys(uc, SCTLR_EL1,
                   read_sys(uc, SCTLR_EL1) | (uint64_t)check << 1);
-        write_reg(uc, UC_ARM64_REG_PSTATE, pstate);
+        write_pstate(uc, pstate);
         RUN(uc, 0x2598e3e0); /* ptrue p0.s */
         for (uint64_t offset = 0; offset < 32; offset++) {
             const bool fault = check && offset % cases[i / 4].align;
@@ -739,7 +813,7 @@ static uint64_t table_at(int level)
 static void start_walk(uc_engine *uc, const Granule *g)
 {
     OK(uc_mem_map(uc, Walk, 0x80000, UC_PROT_READ | UC_PROT_WRITE));
-    write_reg(uc, UC_ARM64_REG_PSTATE, EL3h);
+    write_pstate(uc, EL3h);
     write_sys(uc, MAIR_EL1, 0xbb40440c0400ff);
     write_sys(uc, TCR_EL1, 16 | (uint64_t)g->tg0 << 14);
     write_sys(uc, TTBR0_EL1, table_at(g->first));
@@ -925,7 +999,7 @@ static void test_arm64_invalidate_block_over_pages(void)
     write_sys(uc, VTTBR_EL2, table_at(4));
     write_sys(uc, SCR_EL3, ScrNS | ScrRW);
     write_sys(uc, HCR_EL2, 1ull << 31 | 1);
-    write_reg(uc, UC_ARM64_REG_PSTATE, EL1h);
+    write_pstate(uc, EL1h);
     write_reg(uc, UC_ARM64_REG_X0, page);
     write_reg(uc, UC_ARM64_REG_X1, block | 0x200000 | Descriptor);
     write_reg(uc, UC_ARM64_REG_X4, table_at(2) + 8);
@@ -1016,7 +1090,7 @@ static void test_arm64_translate_for_host(void)
         write_sys(uc, TTBR1_EL2, table_at(4));
         write_sys(uc, TCR_EL2, 2ull << 30 | 16 << 16 | 16);
         write_sys(uc, SCTLR_EL2, read_sys(uc, SCTLR_EL2) | 1);
-        write_reg(uc, UC_ARM64_REG_PSTATE, EL3h | (uint32_t)pan << 22);
+        write_pstate(uc, EL3h | (uint32_t)pan << 22);
         par = translate(uc, at, 0);
         if (!denied) {
             par &= 0xfffffffff001;
@@ -1057,7 +1131,7 @@ static void test_arm64_illegal_state(void)
         const uint64_t target = Code + 0x40;
         const bool illegal = cases[i].pstate & Illegal;
         uc_engine *uc = open_model(UC_CPU_ARM64_MAX);
-        uint32_t pstate;
+        uint32_t pstate = 0;
         uc_hook hook;
 
         for (int n = 0; n < 32; n++) {
@@ -1072,13 +1146,14 @@ static void test_arm64_illegal_state(void)
 
             /* The state stays until something else sets PSTATE. */
             if (round == 2) {
-                write_reg(uc, UC_ARM64_REG_PSTATE, EL1h);
+                write_pstate(uc, EL1h);
             }
             OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, stop_at_interrupt, &taken,
                            1, 0));
             OK(uc_emu_start(uc, round ? target : Code, Code + 0x80, 0, 0));
             OK(uc_hook_del(uc, hook));
-            pstate = (uint32_t)read_reg(uc, UC_ARM64_REG_PSTATE) & 0x1003df;
+            OK(uc_reg_read(uc, UC_ARM64_REG_PSTATE, &pstate));
+            pstate &= 0x1003df;
             TEST_CHECK(
                 taken.calls == fault &&
                 (!fault || (taken.number == Undefined && taken.pc == target)));
@@ -1127,7 +1202,7 @@ static void test_arm64_debug_registers(void)
 
         uc = open_model(UC_CPU_ARM64_A57);
         write_sys(uc, SCR_EL3, registers[i].scr);
-        write_reg(uc, UC_ARM64_REG_PSTATE, registers[i].pstate);
+        write_pstate(uc, registers[i].pstate);
         write_reg(uc, UC_ARM64_REG_X0, Keep);
         write_reg(uc, UC_ARM64_REG_X1, registers[i].written);
         /* msr NAME, x1, or nop; mrs x0, NAME */
@@ -1155,7 +1230,7 @@ static void test_arm64_debug_registers(void)
     /* MDSCR_EL1.TDCC keeps EL0 from the channel. */
     uc = open_model(UC_CPU_ARM64_A57);
     write_sys(uc, SYSREG(2, 0, 0, 2, 2), 1 << 12);
-    write_reg(uc, UC_ARM64_REG_PSTATE, EL0t);
+    write_pstate(uc, EL0t);
     taken = RUN(uc, 0xd5330100);
     TEST_CHECK(taken.calls == 1 && taken.number == Undefined);
     OK(uc_close(uc));
@@ -1169,7 +1244,7 @@ static void test_arm64_double_lock(void)
         Taken taken;
 
         /* MDSCR_EL1.KDE and SS, with PSTATE.D and PSTATE.SS clear */
-        write_reg(uc, UC_ARM64_REG_PSTATE, 0x1c5);
+        write_pstate(uc, 0x1c5);
         write_reg(uc, UC_ARM64_REG_X1, locked);
         write_reg(uc, UC_ARM64_REG_X2, 0x2001);
         /* msr osdlr_el1, x1; msr mdscr_el1, x2; nop; nop */
@@ -1418,7 +1493,7 @@ static void test_arm64_counters_of_el2(void)
         for (int c = 0; c < 6; c++) { /* PMEVTYPER.NSH: count at EL2 as well */
             write_sys(uc, PMEVTYPER0_EL0 + c, 1 << 27);
         }
-        write_reg(uc, UC_ARM64_REG_PSTATE, cases[i].pstate);
+        write_pstate(uc, cases[i].pstate);
         write_reg(uc, UC_ARM64_REG_X1, 0x3f);
         /* mrs x0, pmcr_el0; msr pmswinc_el0, x1 */
         taken = RUN(uc, 0xd53b9c00, 0xd51b9c81);
@@ -1443,7 +1518,7 @@ static void test_arm64_counters_of_el0(void)
 
     write_sys(uc, PMUSERENR_EL0, 1 << 3);
     write_sys(uc, PMEVCNTR3_EL0, 77);
-    write_reg(uc, UC_ARM64_REG_PSTATE, EL0t);
+    write_pstate(uc, EL0t);
     taken = RUN(uc, 0xd53be860); /* mrs x0, pmevcntr3_el0 */
     TEST_CHECK(!taken.calls && read_reg(uc, UC_ARM64_REG_X0) == 77);
     taken = RUN(uc, 0xd51be861); /* msr pmevcntr3_el0, x1 */
@@ -1469,7 +1544,7 @@ static void test_arm64_cycle_counter_of_a32(void)
     write_reg(uc, UC_ARM64_REG_X2, Data);
     /* eret; mrrc p15, 0, r0, r1, c9; strd r0, r1, [r2] */
     taken = RUN(uc, 0xd69f03e0, 0xec510f09, 0xe1c200f0);
-    OK(uc_mem_read(uc, Data, &now, sizeof(now)));
+    now = arm_read_le64(uc, Data);
     TEST_CHECK(!taken.calls && now >= start &&
                now <= read_sys(uc, PMCCNTR_EL0));
     TEST_MSG("%u exceptions, %" PRIx64, taken.calls, now);
@@ -1516,7 +1591,7 @@ static void test_arm64_sve_of_host(void)
         write_sys(uc, ZCR_EL1, 0);
         write_sys(uc, HCR_EL2, cases[i].hcr);
         write_sys(uc, CPTR_EL2, cases[i].cptr);
-        write_reg(uc, UC_ARM64_REG_PSTATE, cases[i].pstate);
+        write_pstate(uc, cases[i].pstate);
         taken = RUN(uc, 0x04bf5020); /* rdvl x0, #1 */
         length = read_reg(uc, UC_ARM64_REG_X0);
         TEST_CHECK_(taken.calls == !cases[i].length &&
@@ -1537,7 +1612,7 @@ static void test_arm64_lorid_trap(void)
 
             write_sys(uc, SCR_EL3,
                       ScrRW | (secure ? 0 : ScrNS) | trapped << 14);
-            write_reg(uc, UC_ARM64_REG_PSTATE, EL1h);
+            write_pstate(uc, EL1h);
             taken = RUN(uc, 0xd538a4e0); /* mrs x0, lorid_el1 */
             TEST_CHECK_(taken.calls == (unsigned)trapped, "secure %d, TLOR %d",
                         secure, trapped);
@@ -1561,7 +1636,7 @@ static void test_arm64_wfi_of_host(void)
         write_sys(uc, HCR_EL2, by_el2 ? host : rw);
         write_sys(uc, SCTLR_EL1, permitted == by_el2 ? 0 : 1 << 16);
         write_sys(uc, SCTLR_EL2, permitted == by_el2 ? 1 << 16 : 0);
-        write_reg(uc, UC_ARM64_REG_PSTATE, EL0t);
+        write_pstate(uc, EL0t);
         taken = RUN(uc, 0xd503207f); /* wfi */
         TEST_CHECK_(taken.calls == !permitted, "EL2's %d, nTWI %d", by_el2,
                     permitted);
@@ -1582,7 +1657,7 @@ static void test_arm64_counter_of_el0(void)
         write_sys(uc, HCR_EL2, 1ULL << 31);
         write_sys(uc, SYSREG(3, 0, 14, 1, 0), 0x201); /* CNTKCTL_EL1 */
         write_sys(uc, SYSREG(3, 4, 14, 1, 0), bits);  /* CNTHCTL_EL2 */
-        write_reg(uc, UC_ARM64_REG_PSTATE, EL0t);
+        write_pstate(uc, EL0t);
         taken = RUN(uc, 0xd53be020); /* mrs x0, cntpct_el0 */
         TEST_CHECK(taken.calls == !counter);
         TEST_MSG("CNTHCTL_EL2 %d: %u exceptions", bits, taken.calls);
@@ -1640,7 +1715,7 @@ static void test_arm64_timers(void)
                 write_sys(uc, SCR_EL3, ScrRW | ScrNS | ScrHCE);
                 write_sys(uc, HCR_EL2,
                           UINT64_C(1) << 31 | (uint64_t)timers[t].host << 34);
-                write_reg(uc, UC_ARM64_REG_PSTATE, timers[t].pstate);
+                write_pstate(uc, timers[t].pstate);
                 write_reg(uc, UC_ARM64_REG_X1, cval);
                 write_reg(uc, UC_ARM64_REG_X2, controls[c].control);
                 taken = RUN(uc, (ctl ^ 0x200000) + 0x21, (ctl ^ 0x200000) + 2,
@@ -1676,7 +1751,7 @@ static void test_arm64_timer_wait(void)
 
     write_reg(uc, UC_ARM64_REG_X1, 10000);
     write_reg(uc, UC_ARM64_REG_X2, 1);
-    OK(uc_mem_write(uc, Code, wait, sizeof(wait)));
+    arm_write_words(uc, Code, wait, COUNT(wait));
     OK(uc_emu_start(uc, Code, Code + sizeof(wait), 20 * 1000000, 0));
     pc = read_reg(uc, UC_ARM64_REG_PC);
     control = read_reg(uc, UC_ARM64_REG_X0);
@@ -1719,7 +1794,7 @@ static void test_arm64_timer_offset(void)
             write_sys(uc, HCR_EL2,
                       UINT64_C(1) << 31 | (uint64_t)cases[i].host << 34);
             write_sys(uc, CNTVOFF_EL2, Offset);
-            write_reg(uc, UC_ARM64_REG_PSTATE, cases[i].pstate);
+            write_pstate(uc, cases[i].pstate);
             write_reg(uc, UC_ARM64_REG_X0, 0);
             before = (uint32_t)read_sys(uc, CNTPCT_EL0);
             taken = RUN(uc, write ? cases[i].mrs ^ 0x200000 : cases[i].mrs);
@@ -1942,7 +2017,7 @@ static void test_arm64_pending_step(void)
         write_sys(uc, MDSCR_EL1, cases[i].mdscr);
         write_sys(uc, DBGBVR0_EL1, Code);
         write_sys(uc, DBGBCR0_EL1, cases[i].breakpoint);
-        write_reg(uc, UC_ARM64_REG_PSTATE, cases[i].pstate);
+        write_pstate(uc, cases[i].pstate);
         taken = RUN(uc, 0xd50348ff, 0xd503201f, 0xd503201f);
         TEST_CHECK_(cases[i].number ? taken.number == cases[i].number &&
                                           taken.pc == Code + cases[i].offset
@@ -1970,11 +2045,11 @@ static void test_arm64_invalidate_block_of_code(void)
         Taken taken;
 
         OK(uc_mem_map(uc, Block, 0x400000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, Block + Routine, first, sizeof(first)));
-        OK(uc_mem_write(uc, Other + Routine, second, sizeof(second)));
+        arm_write_words(uc, Block + Routine, first, COUNT(first));
+        arm_write_words(uc, Other + Routine, second, COUNT(second));
         write_quad(uc, table_at(2), Descriptor);
         write_quad(uc, entry, Block | Descriptor);
-        write_reg(uc, UC_ARM64_REG_PSTATE, EL1h);
+        write_pstate(uc, EL1h);
         write_reg(uc, UC_ARM64_REG_X0, Block + Routine);
         write_reg(uc, UC_ARM64_REG_X2, (Block + page * Routine) >> 12);
         write_reg(uc, UC_ARM64_REG_X3, Other | Descriptor);
@@ -2004,11 +2079,11 @@ static void test_arm64_blocks_of_two_states(void)
         uint64_t w1;
 
         OK(uc_mem_map(uc, Block, 0x200000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, Routine, routine, sizeof(routine)));
+        arm_write_words(uc, Routine, routine, COUNT(routine));
         write_quad(uc, table_at(2), Descriptor);
         write_quad(uc, table_at(2) + 16,
                    (uint64_t)guarded << 50 | Block | Descriptor);
-        write_reg(uc, UC_ARM64_REG_PSTATE, EL1h);
+        write_pstate(uc, EL1h);
         write_reg(uc, UC_ARM64_REG_X0, Routine);
         taken = RUN(uc, 0x940fd400 /* bl Routine */, 0xd63f0000 /* blr x0 */);
         w1 = read_reg(uc, UC_ARM64_REG_X1);
@@ -2024,6 +2099,9 @@ static void test_arm64_blocks_of_two_states(void)
 
 TEST_LIST = {
     {"test_arm64_hyp_registers", test_arm64_hyp_registers},
+    {"test_arm64_hyp_translation_controls",
+     test_arm64_hyp_translation_controls},
+    {"test_arm64_fixed_point_rounding", test_arm64_fixed_point_rounding},
     {"test_arm64_number_of_counters", test_arm64_number_of_counters},
     {"test_arm64_domain_fault_from_el2", test_arm64_domain_fault_from_el2},
     {"test_arm64_pointer_keys", test_arm64_pointer_keys},

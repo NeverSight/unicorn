@@ -1,6 +1,7 @@
 /* Original ARM NEON decoding regression, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 static const uint64_t code_start = 0x10000;
 static int undef_count;
@@ -28,7 +29,7 @@ static int undefined(uint32_t insn)
     OK(uc_reg_write(uc, UC_ARM_REG_C1_C0_2, &cpacr));
     OK(uc_reg_write(uc, UC_ARM_REG_FPEXC, &fpexc));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, sizeof(insn)));
+    arm_write_le32(uc, code_start, insn);
     OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
     undef_count = 0;
     /* An undefined instruction ends the run with UC_ERR_INSN_INVALID. */

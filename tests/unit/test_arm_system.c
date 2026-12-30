@@ -1,7 +1,8 @@
 /* Original tests of what the ARM engine does in the privileged modes, after
  * the Arm Architecture Reference Manuals, NeverD contributors, 2026-12-27.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 #include <time.h>
 
 #define COUNT(array) (sizeof(array) / sizeof(*(array)))
@@ -75,7 +76,7 @@ static uint32_t read_reg(uc_engine *uc, int reg)
 
 static void write_word(uc_engine *uc, uint64_t address, uint32_t value)
 {
-    OK(uc_mem_write(uc, address, &value, sizeof(value)));
+    arm_write_le32(uc, address, value);
 }
 
 static uc_engine *open_model(int model, uc_mode mode)
@@ -131,14 +132,14 @@ static Taken run_to(uc_engine *uc, bool thumb, uint32_t end)
 
 static Taken run_arm(uc_engine *uc, const uint32_t *code, size_t count)
 {
-    OK(uc_mem_write(uc, Code, code, count * 4));
+    arm_write_words(uc, Code, code, count);
     OK(uc_ctl_remove_cache(uc, Code, Code + count * 4));
     return run_to(uc, false, Code + (uint32_t)count * 4);
 }
 
 static Taken run_thumb(uc_engine *uc, const uint16_t *code, size_t count)
 {
-    OK(uc_mem_write(uc, Code, code, count * 2));
+    arm_write_halfwords(uc, Code, code, count);
     OK(uc_ctl_remove_cache(uc, Code, Code + count * 2));
     return run_to(uc, true, Code + (uint32_t)count * 2);
 }
@@ -411,6 +412,7 @@ static void test_arm_blocks_of_one_register(void)
         r0 = read_reg(uc, UC_ARM_REG_R0);
         r1 = read_reg(uc, UC_ARM_REG_R1);
         OK(uc_mem_read(uc, address + cases[i / 2].address, &word, 4));
+        word = LEINT32(word);
         TEST_CHECK(!taken.calls && r1 == address + cases[i / 2].base &&
                    r0 == (cases[i / 2].store ? 0x55667788 : 0x11223344) &&
                    word == r0);
@@ -635,7 +637,7 @@ static void test_arm_m_return_between_states(void)
                 /* This return pops the registers of the caller alone. */
                 memmove(frame, frame + 10, 32);
             }
-            OK(uc_mem_write(uc, stack, frame, sizeof(frame)));
+            arm_write_words(uc, stack, frame, COUNT(frame));
         }
         write_reg(uc, UC_ARM_REG_MSP, main_sp);
         write_reg(uc, UC_ARM_REG_PSP, process_sp);
@@ -679,7 +681,7 @@ static void test_arm_m_return_clears_faultmask(void)
         uint32_t mask;
         Taken taken;
 
-        OK(uc_mem_write(uc, Data + 0x800, frame, sizeof(frame)));
+        arm_write_words(uc, Data + 0x800, frame, COUNT(frame));
         write_reg(uc, UC_ARM_REG_MSP, Data + 0x800);
         write_reg(uc, UC_ARM_REG_FAULTMASK, 1);
         write_reg(uc, UC_ARM_REG_XPSR, 0x01000000 | cases[i].exception);
@@ -1548,7 +1550,7 @@ static void test_arm_hyp_fault_syndrome(void)
     uint32_t syndrome;
     Taken taken;
 
-    OK(uc_mem_write(uc, Tables, &first, sizeof(first)));
+    arm_write_le64(uc, Tables, first);
     OK(uc_reg_write(uc, UC_ARM_REG_CP_REG, &httbr));
     write_reg(uc, UC_ARM_REG_CPSR, Hyp);
     write_cp(uc, HSCTLR, 1);
@@ -1579,8 +1581,8 @@ static void test_arm_invalidate_section_of_code(void)
         Taken taken;
 
         OK(uc_mem_map(uc, Section, 0x200000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, Section + Routine, first, sizeof(first)));
-        OK(uc_mem_write(uc, Other + Routine, second, sizeof(second)));
+        arm_write_words(uc, Section + Routine, first, COUNT(first));
+        arm_write_words(uc, Other + Routine, second, COUNT(second));
         translate_on(uc, false, Section | 0x402, guest_read_cp(uc, SCTLR) | 1);
         write_reg(uc, UC_ARM_REG_R0, Alias + Routine);
         write_reg(uc, UC_ARM_REG_R2, Alias + page * Routine);
@@ -1687,9 +1689,8 @@ static void test_arm_blocks_of_two_states(void)
         write_reg(uc, UC_ARM_REG_R3, Data);
         write_reg(uc, UC_ARM_REG_R4, Routine);
         write_reg(uc, UC_ARM_REG_R6, Routine | 1);
-        OK(uc_mem_write(uc, Data, returns, sizeof(returns)));
-        OK(uc_mem_write(uc, Routine, cases[i].routine,
-                        sizeof(cases[i].routine)));
+        arm_write_words(uc, Data, returns, COUNT(returns));
+        arm_write_words(uc, Routine, cases[i].routine, COUNT(cases[i].routine));
         while (count < COUNT(cases[i].code) && cases[i].code[count]) {
             count++;
         }

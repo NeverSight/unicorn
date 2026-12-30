@@ -1,5 +1,6 @@
 /* Original ARM alignment regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
 #include "unicorn_test.h"
 
 /* LDM, STM, PUSH, POP, LDRD, STRD, the acquire and release loads and
@@ -214,8 +215,8 @@ static void test_arm_doubleword_store_word_aligned(void)
             TEST_MSG("%s, hooked %d", stores[i].name, hooked);
             /* vstr stores d0; the others store d0 and d1 */
             OK(uc_mem_read(uc, at, got, i == 0 ? 8 : 16));
-            TEST_CHECK(got[0] == d[0]);
-            TEST_CHECK(i == 0 || got[1] == d[1]);
+            TEST_CHECK(LEINT64(got[0]) == d[0]);
+            TEST_CHECK(i == 0 || LEINT64(got[1]) == d[1]);
             OK(uc_close(uc));
         }
     }

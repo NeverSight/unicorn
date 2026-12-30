@@ -2,7 +2,8 @@
  * Licensed under the same terms as the Unicorn unit tests. */
 /* Modified by NeverD contributors, 2026-12-26: breakpoints of the API. */
 /* Modified by NeverD contributors, 2026-12-27: ordered register reads. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: bytes and register widths. */
+#include "test_arm_values.h"
 
 /* A PSTATE write changes the exception level, which translated code takes
  * from cached state. The cache was not rebuilt, so code kept running at
@@ -11,7 +12,7 @@
 static const uint64_t code_start = 0x10000;
 
 /* mrs x0, CurrentEL */
-static const uint32_t mrs_x0_currentel = 0xd5384240u;
+static const uint32_t mrs_x0_currentel = LEINT32(0xd5384240u);
 
 #define PSTATE_DAIF 0x3c0u
 #define PSTATE_EL0T 0x0u
@@ -214,8 +215,7 @@ static void on_breakpoint(uc_engine *uc, uint32_t number, void *user_data)
 
     calls->count++;
     calls->number = number;
-    calls->pc = 0;
-    OK(uc_reg_read(uc, calls->row->pc, &calls->pc));
+    calls->pc = arm_read_gpr(uc, calls->row->arch, calls->row->pc);
     write_debug(uc, calls->row, 0, 5, 0);
     if (calls->count > 3) {
         OK(uc_emu_stop(uc));
@@ -233,7 +233,7 @@ static void test_arm_api_arms_breakpoint(void)
         /* It is there, or never enabled, or taken away again. */
         for (unsigned way = 0; way < 3; way++) {
             struct breakpoint_calls calls = {row, 0, 0, 0};
-            uint64_t counter = 0, zero = 0, state = 0;
+            uint64_t counter, zero = 0;
             uc_engine *uc;
             uc_hook hook;
 
@@ -251,8 +251,10 @@ static void test_arm_api_arms_breakpoint(void)
             /* MDSCR.MDE and KDE, and PSTATE.D for AArch64 */
             write_debug(uc, row, 2, 2, 0xa000);
             if (row->arch == UC_ARCH_ARM64) {
+                uint32_t state = 0;
+
                 OK(uc_reg_read(uc, UC_ARM64_REG_PSTATE, &state));
-                state &= ~0x200ull;
+                state &= ~0x200u;
                 OK(uc_reg_write(uc, UC_ARM64_REG_PSTATE, &state));
             }
             write_debug(uc, row, 0, 4, at);
@@ -267,8 +269,8 @@ static void test_arm_api_arms_breakpoint(void)
                 calls.count = 0;
                 OK(uc_reg_write(uc, row->counter, &zero));
                 OK(uc_emu_start(uc, code_start, code_start + 4 * Count, 0, 0));
-                OK(uc_reg_read(uc, row->counter, &counter));
-                TEST_CHECK((uint32_t)counter == Count && calls.count == armed &&
+                counter = arm_read_gpr(uc, row->arch, row->counter);
+                TEST_CHECK(counter == Count && calls.count == armed &&
                            (!armed ||
                             (calls.pc == at && calls.number == PrefetchAbort)));
                 TEST_MSG("%s, way %u, run %u: %u instructions, %u exceptions, "

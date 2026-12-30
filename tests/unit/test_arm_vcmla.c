@@ -1,6 +1,7 @@
 /* Original ARM indexed VCMLA regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 /* VCMLA by element with a D register destination (Q=0) wrote a whole
  * 128-bit segment: it also overwrote the next D register. The F16 form
@@ -18,7 +19,7 @@ static void run_vcmla(bool thumb, uint32_t insn, uint64_t d[32])
     OK(uc_open(UC_ARCH_ARM, thumb ? UC_MODE_THUMB : UC_MODE_ARM, &uc));
     OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_MAX));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, sizeof(insn)));
+    arm_write_le32(uc, code_start, insn);
     OK(uc_reg_write(uc, UC_ARM_REG_C1_C0_2, &cpacr));
     OK(uc_reg_write(uc, UC_ARM_REG_FPEXC, &fpexc));
     OK(uc_reg_write(uc, UC_ARM_REG_FPSCR, &fpscr));

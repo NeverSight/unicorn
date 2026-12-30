@@ -1,6 +1,7 @@
 /* Original AArch64 LDRAA/LDRAB regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 /* LDRAA and LDRAB authenticate their base address with a modifier of zero.
  * They used SP instead, so a pointer signed with a zero modifier failed to
@@ -45,7 +46,7 @@ static uc_engine *open_pauth(void)
     OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_MAX));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(uc, data_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, data_start + 0x100, &data_value, sizeof(data_value)));
+    arm_write_le64(uc, data_start + 0x100, data_value);
     /* NS, RW and API; API; EnDA and EnDB */
     cp_write(uc, scr_el3, 1ULL | (1ULL << 10) | (1ULL << 17), true);
     cp_write(uc, hcr_el2, 1ULL << 41, true);
@@ -67,7 +68,7 @@ static uc_err sign_and_load(uint32_t sign, uint32_t load, uint64_t sp,
     uc_err err;
 
     *x1 = 0;
-    OK(uc_mem_write(uc, code_start, code, sizeof(code)));
+    arm_write_words(uc, code_start, code, sizeof(code) / sizeof(*code));
     OK(uc_reg_write(uc, UC_ARM64_REG_X0, &addr));
     OK(uc_reg_write(uc, UC_ARM64_REG_SP, &sp));
     err = uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0);

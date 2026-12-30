@@ -1,7 +1,8 @@
 /* Original AArch64 acquire and release alignment regression, NeverD
  * contributors, 2026-12-22. Licensed under the same terms as the Unicorn
  * unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 /* Without FEAT_LSE2, which no model of this fork has, load-acquire and
  * store-release need an address aligned to the access size; otherwise
@@ -22,8 +23,8 @@ static uc_err run_word(uint32_t insn, uint64_t x1, uint64_t *x0, uint64_t *pc)
     OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_MAX));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(uc, data_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, sizeof(insn)));
-    OK(uc_mem_write(uc, data_start, &data, sizeof(data)));
+    arm_write_le32(uc, code_start, insn);
+    arm_write_le64(uc, data_start, data);
     OK(uc_reg_write(uc, UC_ARM64_REG_X0, x0));
     OK(uc_reg_write(uc, UC_ARM64_REG_X1, &x1));
     err = uc_emu_start(uc, code_start, code_start + 4, 0, 0);

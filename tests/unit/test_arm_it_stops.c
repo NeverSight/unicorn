@@ -1,7 +1,8 @@
 /* Original tests of runs that end, begin and are redirected inside Thumb IT
  * blocks, NeverD contributors, 2026-12-25. Licensed under the same terms as
  * the Unicorn unit tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 /* The condition of an instruction in an IT block is part of the CPU's state,
  * so a run can end in front of each of them and go on there. A stop used to
@@ -99,8 +100,8 @@ static uc_engine *machine(bool hooked)
     }
     OK(uc_open(UC_ARCH_ARM, UC_MODE_THUMB, &uc));
     OK(uc_mem_map(uc, Code, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, Code, p.code, sizeof(p.code)));
-    OK(uc_mem_write(uc, Far, more, sizeof(more)));
+    arm_write_halfwords(uc, Code, p.code, Max);
+    arm_write_halfwords(uc, Far, more, sizeof(more) / sizeof(*more));
     OK(uc_reg_write(uc, UC_ARM_REG_R0, &zero));
     OK(uc_reg_write(uc, UC_ARM_REG_R1, &data));
     if (hooked) {
@@ -357,7 +358,7 @@ static void test_arm_it_timeout(void)
 
     make_program(0, false);
     uc = machine(true);
-    OK(uc_mem_write(uc, Code, loop, sizeof(loop)));
+    arm_write_halfwords(uc, Code, loop, sizeof(loop) / sizeof(*loop));
     OK(uc_emu_start(uc, Code | 1, Far, 2000, count));
     OK(uc_query(uc, UC_QUERY_TIMEOUT, &timed_out));
     TEST_CHECK(timed_out == 1 && h.told < count);

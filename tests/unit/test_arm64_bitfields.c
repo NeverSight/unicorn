@@ -4,7 +4,8 @@
  *
  * The emulator has a way of its own for fields that begin at bit 0, for those
  * that end at the last bit and for those between them. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+#include "test_arm_values.h"
 
 #define CODE 0x100000
 #define DATA 0x200000
@@ -56,12 +57,15 @@ static void run(uc_engine *uc, const uint32_t *code, size_t count,
 {
     uint64_t x3 = DATA;
 
-    OK(uc_mem_write(uc, CODE, code, count * 4));
+    arm_write_words(uc, CODE, code, count);
     OK(uc_reg_write(uc, UC_ARM64_REG_X0, &operand[0]));
     OK(uc_reg_write(uc, UC_ARM64_REG_X1, &operand[1]));
     OK(uc_reg_write(uc, UC_ARM64_REG_X3, &x3));
     OK(uc_emu_start(uc, CODE, CODE + count * 4, 0, 0));
     OK(uc_mem_read(uc, DATA, results, cases * 8));
+    for (size_t i = 0; i < cases; i++) {
+        results[i] = LEINT64(results[i]);
+    }
 }
 
 static void test_arm64_bfm(void)
