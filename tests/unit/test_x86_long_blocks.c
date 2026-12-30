@@ -3,6 +3,7 @@
  * the Unicorn unit tests. */
 /* Modified by NeverD contributors, 2026-12-29: check the first ADD after
  * its immediate changes in the read callback. */
+/* Modified by NeverD contributors, 2026-12-29: faults in nested loops. */
 #include "unicorn_test.h"
 
 /* While a hook is told of blocks, every jump ends one. Without such a hook the
@@ -663,6 +664,74 @@ static void test_hooks_added_later(void)
     OK(uc_close(e.uc));
 }
 
+/* A branch back to the inner ADC can be a side exit, with the rest of
+ * the outer loop still in the block. In both loops DEC preserves CF.
+ * Fault after one or three words, then consume that carry exactly once. */
+static void check_inner_loop(bool wide, uint32_t inner, uint32_t done)
+{
+    static const uint8_t code[] = {
+        0x89, 0xd1,             /* outer: mov ecx, edx */
+        0x13, 0x07,             /* inner: adc eax, [edi] */
+        0x8d, 0x7f, 0x04,       /* lea edi, [edi + 4] */
+        0xff, 0xc9, 0x75, 0xf7, /* dec ecx; jnz inner */
+        0xff, 0xce, 0x75, 0xf1, /* dec esi; jnz outer */
+        0xf4                    /* hlt */
+    };
+    const uint32_t words[] = {UINT32_MAX, LEINT32(1), LEINT32(0xfffffffeu),
+                              0, UINT32_MAX, LEINT32(1)};
+    const uint64_t end = Code + sizeof(code) - 1;
+    uint32_t outer = sizeof(words) / sizeof(words[0]) / inner;
+    uint32_t addr = Data + Size - done * sizeof(words[0]);
+    uint32_t sum = 1, flags = 2, pc = 0, count = 0;
+    Engine e;
+
+    TEST_CASE_("x86-%u, inner count %u, after %u words",
+               wide ? 64 : 32, inner, done);
+    open_engine(&e, wide, false, false);
+    OK(uc_mem_write(e.uc, Code, code, sizeof(code)));
+    OK(uc_mem_write(e.uc, addr, words, done * sizeof(words[0])));
+    OK(uc_reg_write(e.uc, UC_X86_REG_EAX, &sum));
+    OK(uc_reg_write(e.uc, UC_X86_REG_EFLAGS, &flags));
+    OK(uc_reg_write(e.uc, UC_X86_REG_EDX, &inner));
+    OK(uc_reg_write(e.uc, UC_X86_REG_ESI, &outer));
+    OK(uc_reg_write(e.uc, UC_X86_REG_EDI, &addr));
+
+    uc_assert_err(UC_ERR_READ_UNMAPPED,
+                  uc_emu_start(e.uc, Code, end, 0, 0));
+    OK(uc_reg_read(e.uc, UC_X86_REG_EIP, &pc));
+    OK(uc_reg_read(e.uc, UC_X86_REG_EAX, &sum));
+    OK(uc_reg_read(e.uc, UC_X86_REG_EFLAGS, &flags));
+    TEST_CHECK(pc == Code + 2);
+    TEST_CHECK(sum == 0);
+    TEST_CHECK(flags & 1);
+    OK(uc_reg_read(e.uc, UC_X86_REG_ECX, &count));
+    TEST_CHECK(count == inner - done % inner);
+    OK(uc_reg_read(e.uc, UC_X86_REG_ESI, &count));
+    TEST_CHECK(count == outer - done / inner);
+    OK(uc_reg_read(e.uc, UC_X86_REG_EDI, &addr));
+    TEST_CHECK(addr == Data + Size);
+
+    OK(uc_mem_map(e.uc, Data + Size, Size, UC_PROT_READ));
+    OK(uc_mem_write(e.uc, Data + Size, words + done,
+                    sizeof(words) - done * sizeof(words[0])));
+    OK(uc_emu_start(e.uc, pc, end, 0, 0));
+    OK(uc_reg_read(e.uc, UC_X86_REG_EAX, &sum));
+    OK(uc_reg_read(e.uc, UC_X86_REG_EFLAGS, &flags));
+    TEST_CHECK(sum == 2);
+    TEST_CHECK(!(flags & 1));
+    OK(uc_close(e.uc));
+}
+
+static void test_inner_loop_carry(void)
+{
+    for (unsigned wide = 0; wide <= 1; wide++) {
+        check_inner_loop(wide, 1, 1);
+        check_inner_loop(wide, 1, 3);
+        check_inner_loop(wide, 3, 1);
+        check_inner_loop(wide, 3, 3);
+    }
+}
+
 /* Ends of a run that lie in the middle of what has been translated */
 static void test_ends_in_the_middle(void)
 {
@@ -1310,6 +1379,7 @@ TEST_LIST = {
     {"test_loops_that_clear_upper_halves", test_loops_that_clear_upper_halves},
     {"test_many_ways_out", test_many_ways_out},
     {"test_hooks_added_later", test_hooks_added_later},
+    {"test_inner_loop_carry", test_inner_loop_carry},
     {"test_ends_in_the_middle", test_ends_in_the_middle},
     {"test_code_behind_a_jump_changes", test_code_behind_a_jump_changes},
     {"test_stores_into_parts", test_stores_into_parts},

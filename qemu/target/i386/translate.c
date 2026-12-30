@@ -57,6 +57,8 @@
  * branch that leads forward; loops of one block, and blocks that go on behind
  * a branch that leads back; conditions are comparisons, and flags of CMP,
  * IMUL, rotates, INC and DEC are worked out when they are needed.
+ * Modified by NeverD contributors, 2026-12-29: translate the fall-through
+ * of branches into the middle of the current block.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -3817,10 +3819,10 @@ static inline void gen_jcc(DisasContext *s, int b,
         gen_goto_tb(s, 1, val);
         return;
     }
-    /* A jump back into the block itself ends it: what it leads to then is a
-     * block of its own, and a loop. */
-    if ((val > next_eip ||
-         wrap_address(s, s->cs_base + val) < s->base.pc_first) &&
+    /* A taken branch back into this block still starts a block of its
+     * own. Keep translating its fall-through as for a forward branch. */
+    if (val != next_eip &&
+        wrap_address(s, s->cs_base + val) != s->base.pc_first &&
         !loop_follows(s, b) && gen_side_exit(s, b, val, next_eip)) {
         return;
     }
