@@ -676,7 +676,7 @@ void sparc_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
                                      MemTxResult response, uintptr_t retaddr);
 #if defined(TARGET_SPARC64)
 hwaddr cpu_get_phys_page_nofault(CPUSPARCState *env, target_ulong addr,
-                                           int mmu_idx);
+                                 int mmu_idx, int asi, MemTxAttrs *attrs);
 #endif
 
 int cpu_sparc_signal_handler(int host_signum, void *pinfo, void *puc);

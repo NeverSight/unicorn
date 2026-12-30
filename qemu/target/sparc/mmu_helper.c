@@ -19,7 +19,7 @@
  */
 
 /* Modified by NeverD contributors, 2026-12-30: share D-MMU fault
-   reporting with nonfaulting loads that bypass translation. */
+   reporting and check nonfaulting loads using their actual ASI. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
@@ -471,7 +471,8 @@ static inline int ultrasparc_tag_match(SparcTLBEntry *tlb,
 
 static int get_physical_address_data(CPUSPARCState *env, hwaddr *physical,
                                      int *prot, MemTxAttrs *attrs,
-                                     target_ulong address, int rw, int mmu_idx)
+                                     target_ulong address, int rw, int mmu_idx,
+                                     int nofault_asi)
 {
     CPUState *cs = env_cpu(env);
     unsigned int i;
@@ -506,8 +507,8 @@ static int get_physical_address_data(CPUSPARCState *env, hwaddr *physical,
 
     if (rw == 1) {
         sfsr |= SFSR_WRITE_BIT;
-    } else if (rw == 4) {
-        sfsr |= SFSR_NF_BIT;
+    } else if (nofault_asi) {
+        sfsr |= SFSR_NF_BIT | ((uint64_t)nofault_asi << SFSR_ASI_SHIFT);
     }
 
     for (i = 0; i < 64; i++) {
@@ -525,10 +526,10 @@ static int get_physical_address_data(CPUSPARCState *env, hwaddr *physical,
                 do_fault = 1;
                 sfsr |= SFSR_FT_PRIV_BIT; /* privilege violation */
             }
-            if (rw == 4) {
+            if (nofault_asi) {
                 if (TTE_IS_SIDEEFFECT(env->dtlb[i].tte)) {
                     do_fault = 1;
-                    sfsr |= SFSR_FT_NF_E_BIT;
+                    sfsr |= SFSR_FT_NF_E_BIT | SFSR_E_BIT;
                 }
             } else {
                 if (TTE_IS_NFO(env->dtlb[i].tte)) {
@@ -556,7 +557,7 @@ static int get_physical_address_data(CPUSPARCState *env, hwaddr *physical,
                 return 0;
             }
 
-            /* FIXME: ASI field in SFSR must be set */
+            /* FIXME: Record the ASI for other access types too. */
             sparc64_record_data_fault(env, address, context, sfsr);
             return 1;
         }
@@ -682,7 +683,7 @@ static int get_physical_address(CPUSPARCState *env, hwaddr *physical,
                                          mmu_idx);
     } else {
         return get_physical_address_data(env, physical, prot, attrs, address,
-                                         rw, mmu_idx);
+                                         rw, mmu_idx, 0);
     }
 }
 
@@ -731,12 +732,14 @@ static int cpu_sparc_get_phys_page(CPUSPARCState *env, hwaddr *phys,
 
 #if defined(TARGET_SPARC64)
 hwaddr cpu_get_phys_page_nofault(CPUSPARCState *env, target_ulong addr,
-                                           int mmu_idx)
+                                 int mmu_idx, int asi, MemTxAttrs *attrs)
 {
     hwaddr phys_addr;
+    int prot;
 
-    if (cpu_sparc_get_phys_page(env, &phys_addr, addr, 4, mmu_idx) != 0) {
-        return -1;
+    if (get_physical_address_data(env, &phys_addr, &prot, attrs, addr,
+                                  MMU_DATA_LOAD, mmu_idx, asi)) {
+        return HWADDR_MAX;
     }
     return phys_addr;
 }
