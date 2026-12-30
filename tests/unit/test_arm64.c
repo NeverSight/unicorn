@@ -1,7 +1,8 @@
 /* Modified by NeverD contributors, 2026-12-19: match the public hook ABI. */
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 /* Modified by NeverD contributors, 2026-12-28: live and saved batch reads. */
-/* Modified by NeverD contributors, 2026-12-30: packed and batched registers. */
+/* Modified by NeverD contributors, 2026-12-30: packed register buffers and
+ * ordered batch transfers. */
 #include "acutest.h"
 #include "unicorn/unicorn.h"
 #include "unicorn_test.h"
@@ -1224,6 +1225,37 @@ static void test_arm64_batch_writes(void)
     OK(uc_close(uc));
 }
 
+/* Keep program order across register classes, including repeated outputs
+ * and a caller that reuses a later register ID as an output slot. */
+static void test_arm64_batch_reads(void)
+{
+    uc_engine *uc;
+    uint32_t next = UC_ARM64_REG_X28, w = 0;
+    uint64_t x = 0xabcdef0112345678ULL, last = 0;
+    uint64_t v[2] = {0x123456789abcdef0ULL, 0xffeeddccbbaa9988ULL};
+    uint64_t q[2] = {0x1020304050607080ULL, 0x0102030405060708ULL};
+    uint64_t got[2] = {0}, a[2] = {0}, b[2] = {0};
+    uint64_t alias[2] = {0};
+    int regs[] = {UC_ARM64_REG_W28, UC_ARM64_REG_W0, UC_ARM64_REG_Q0,
+                  UC_ARM64_REG_X0,  UC_ARM64_REG_V0, UC_ARM64_REG_V31,
+                  UC_ARM64_REG_Q31, UC_ARM64_REG_Q0, UC_ARM64_REG_X29};
+    void *out[] = {&w, &regs[2], got, &last, a, b, alias, alias, &last};
+
+    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    OK(uc_reg_write(uc, UC_ARM64_REG_W0, &next));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X28, &x));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X29, &x));
+    OK(uc_reg_write(uc, UC_ARM64_REG_Q0, q));
+    OK(uc_reg_write(uc, UC_ARM64_REG_V31, v));
+    OK(uc_reg_read_batch(uc, regs, out, sizeof(regs) / sizeof(regs[0])));
+    TEST_CHECK(w == (uint32_t)x && regs[2] == UC_ARM64_REG_X28);
+    TEST_CHECK(got[0] == x && got[1] == 0);
+    TEST_CHECK(!memcmp(a, q, sizeof(q)) && !memcmp(b, v, sizeof(v)));
+    TEST_CHECK(!memcmp(alias, q, sizeof(q)));
+    TEST_CHECK(last == x);
+    OK(uc_close(uc));
+}
+
 static void test_arm64_context_cp_reg(void)
 {
     uc_engine *uc;
@@ -1331,6 +1363,7 @@ TEST_LIST = {{"test_arm64_context_regs", test_arm64_context_regs},
              {"test_arm64_context_hw_breakpoint",
               test_arm64_context_hw_breakpoint},
              {"test_arm64_register_buffers", test_arm64_register_buffers},
+             {"test_arm64_batch_reads", test_arm64_batch_reads},
              {"test_arm64_batch_writes", test_arm64_batch_writes},
              {"test_arm64_context_cp_reg", test_arm64_context_cp_reg},
              {NULL, NULL}};

@@ -13,7 +13,7 @@
  * Modified by NeverD contributors, 2026-12-27: system registers are looked up
  * by the CPU.
  * Modified by NeverD contributors, 2026-12-30: packed register values and
- * live AArch64 register writes. */
+ * live AArch64 register writes and reads. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -379,15 +379,54 @@ uc_err arm64_read_batch(struct uc_struct *uc, const int *regs,
                         void *const *vals, int count)
 {
     CPUARMState *env = uc->cpu->env_ptr;
+    int i = 0;
 
-    for (int i = 0; i < count; ++i) {
-        size_t size = SIZE_MAX;
-        uc_err err = arm64_read_value(env, regs[i], vals[i], &size);
-        if (err) {
-            return err;
-        }
+    if (count <= 0) {
+        return UC_ERR_OK;
     }
-    return UC_ERR_OK;
+    for (;;) {
+        unsigned int regid = regs[i];
+
+        /* Constant bounds let the compiler specialize the scalar reader
+         * for each register class. Fetch the next ID only after storing
+         * this result, since the caller can overlap the two buffers. */
+#define READ_NEXT()                                                          \
+        do {                                                                 \
+            size_t size = SIZE_MAX;                                          \
+            uc_err err = arm64_read_value(env, regid, vals[i], &size);       \
+            if (err) {                                                       \
+                return err;                                                  \
+            }                                                                \
+            if (++i == count) {                                              \
+                return UC_ERR_OK;                                            \
+            }                                                                \
+            regid = regs[i];                                                 \
+        } while (0)
+#define READ_RUN(first, last)                                                \
+        if (regid >= (first) && regid <= (last)) {                           \
+            do {                                                             \
+                READ_NEXT();                                                 \
+            } while (regid >= (first) && regid <= (last));                   \
+            continue;                                                        \
+        }
+
+        /* After a run of X registers, fall through to the next class.
+         * X29 and X30 have separate IDs and use the general case. */
+        while (regid >= UC_ARM64_REG_X0 && regid <= UC_ARM64_REG_X28) {
+            READ_NEXT();
+        }
+        READ_RUN(UC_ARM64_REG_Q0, UC_ARM64_REG_Q31)
+        READ_RUN(UC_ARM64_REG_V0, UC_ARM64_REG_V31)
+        READ_RUN(UC_ARM64_REG_W0, UC_ARM64_REG_W30)
+        READ_RUN(UC_ARM64_REG_D0, UC_ARM64_REG_D31)
+        READ_RUN(UC_ARM64_REG_S0, UC_ARM64_REG_S31)
+        READ_RUN(UC_ARM64_REG_H0, UC_ARM64_REG_H31)
+        READ_RUN(UC_ARM64_REG_B0, UC_ARM64_REG_B31)
+
+        READ_NEXT();
+#undef READ_RUN
+#undef READ_NEXT
+    }
 }
 
 static inline QEMU_ALWAYS_INLINE uc_err
