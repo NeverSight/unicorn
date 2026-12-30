@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: overflow after INC. */
 /* Original tests of the conditions of x86 behind the instructions that set
  * flags, NeverD contributors, 2026-12-28. Licensed under the same terms as the
  * Unicorn unit tests. */
@@ -540,7 +541,51 @@ static void test_conditions_in_first_runs(void)
     check_all(FirstRuns);
 }
 
+/* INC sets OF precisely when its 32-bit result is 0x80000000. A 64-bit
+ * conditional move can compare that zero-extended result directly. */
+static void test_cmov_after_inc(void)
+{
+    static const uint8_t code[] = {
+        0xff, 0xc3,             /* inc ebx */
+        0x4d, 0x0f, 0x40, 0xd3, /* cmovo r10, r11 */
+        0x4d, 0x0f, 0x41, 0xe3, /* cmovno r12, r11 */
+        0x0f, 0x90, 0xc0,       /* seto al */
+    };
+    static const uint32_t before[] = {0x7ffffffe, 0x7fffffff, 0x80000000,
+                                      0xffffffff};
+    const uint64_t old = UINT64_C(0x123456789abcdef0);
+    const uint64_t src = UINT64_C(0xfedcba9876543210);
+    const uint64_t exits[] = {Code + sizeof(code)};
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    OK(uc_ctl_exits_enable(uc));
+    OK(uc_ctl_set_exits(uc, exits, 1));
+    OK(uc_reg_write(uc, UC_X86_REG_R11, &src));
+    for (unsigned i = 0; i < sizeof(before) / sizeof(before[0]); i++) {
+        const bool overflow = before[i] == 0x7fffffff;
+        uint64_t yes, no;
+        uint8_t flag;
+
+        TEST_CASE_("inc 0x%x", (unsigned)before[i]);
+        OK(uc_reg_write(uc, UC_X86_REG_EBX, &before[i]));
+        OK(uc_reg_write(uc, UC_X86_REG_R10, &old));
+        OK(uc_reg_write(uc, UC_X86_REG_R12, &old));
+        OK(uc_emu_start(uc, Code, 0, 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_R10, &yes));
+        OK(uc_reg_read(uc, UC_X86_REG_R12, &no));
+        OK(uc_reg_read(uc, UC_X86_REG_AL, &flag));
+        TEST_CHECK(flag == overflow);
+        TEST_CHECK(yes == (overflow ? src : old));
+        TEST_CHECK(no == (overflow ? old : src));
+    }
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
+    {"test_cmov_after_inc", test_cmov_after_inc},
     {"test_conditions_in_translated_code", test_conditions_in_translated_code},
     {"test_conditions_behind_a_hook", test_conditions_behind_a_hook},
     {"test_conditions_in_first_runs", test_conditions_in_first_runs},
