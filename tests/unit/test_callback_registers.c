@@ -1,7 +1,9 @@
 /* Original tests of registers that memory callbacks write, NeverD
  * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
  * tests. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: partially written batches
+ * and native register widths in memory callbacks. */
+#include "run_targets.h"
 
 /* A register that a memory callback writes holds for the code behind the
  * access, also when the access is made by a helper and the translator has the
@@ -96,22 +98,25 @@ static const struct program programs[] = {
 
 static struct {
     int written;
+    bool wide;
     unsigned calls;
 } c;
 
 static void on_access(uc_engine *uc, uc_mem_type type, uint64_t at, int size,
                       int64_t value, void *user_data)
 {
-    const uint64_t written = Written;
+    const uint64_t wide = Written;
+    const uint32_t low = Written;
 
     if (c.calls++ == 0) {
-        OK(uc_reg_write(uc, c.written, &written));
+        OK(uc_reg_write(uc, c.written, c.wide ? (const void *)&wide
+                                              : (const void *)&low));
     }
 }
 
 static uc_engine *open_program(const struct program *p)
 {
-    const uint64_t old = 5;
+    const bool wide = wide_words(p->arch, p->mode);
     uc_engine *uc;
 
     OK(uc_open(p->arch, p->mode, &uc));
@@ -124,27 +129,28 @@ static uc_engine *open_program(const struct program *p)
     for (unsigned i = 0; i < 2 && p->base[i]; i++) {
         const uint64_t data = Data + 0x800 + 0x1000 * i;
 
-        OK(uc_reg_write(uc, p->base[i], &data));
+        write_word(uc, p->base[i], data, wide);
     }
-    OK(uc_reg_write(uc, p->written, &old));
+    write_word(uc, p->written, 5, wide);
     return uc;
 }
 
 static void check(const struct program *p, int type)
 {
-    uint64_t written = 0, copy = 0;
+    uint64_t written, copy;
     uc_engine *uc = open_program(p);
     uc_hook hook;
 
     c.written = p->written;
+    c.wide = wide_words(p->arch, p->mode);
     c.calls = 0;
     OK(uc_hook_add(uc, &hook, type, on_access, NULL, 1, 0));
     OK(uc_emu_start(uc, Code, Code + p->size, 0, 0));
-    OK(uc_reg_read(uc, p->written, &written));
-    OK(uc_reg_read(uc, p->copy, &copy));
+    written = read_word(uc, p->written);
+    copy = read_word(uc, p->copy);
     OK(uc_close(uc));
     if (c.calls) {
-        TEST_CHECK((uint32_t)written == Written && (uint32_t)copy == Written);
+        TEST_CHECK(written == Written && copy == Written);
         TEST_MSG("%s, the callback of a %s: the register is %llx, its copy "
                  "%llx",
                  p->name, type == UC_HOOK_MEM_READ ? "read" : "write",
@@ -219,6 +225,76 @@ static void test_idle_callback(void)
     }
 }
 
-TEST_LIST = {{"test_callback_register_writes", test_callback_register_writes},
+/* A register batch commits its successful prefix. A callback that writes
+ * the PC there must leave the current instruction even when a later write
+ * fails. A failure on the PC itself must let the instruction run. */
+enum batch_failure { SmallPC, SmallNext, InvalidNext };
+struct redirect {
+    const struct run_target *t;
+    enum batch_failure failure;
+};
+
+static void redirect_before_error(uc_engine *uc, uint64_t address,
+                                  uint32_t size, void *opaque)
+{
+    const struct redirect *r = opaque;
+    const struct run_target *t = r->t;
+    const bool wide = wide_words(t->arch, t->mode);
+    uint64_t pc = (address + 2 * t->size) | t->isa_bit;
+    uint32_t low = pc;
+    void *target = wide ? (void *)&pc : (void *)&low;
+    uint64_t invalid = UINT64_MAX;
+    uint32_t invalid_low = UINT32_MAX;
+    int regs[] = {t->pc, t->reg, t->reg};
+
+    if (r->failure == InvalidNext) {
+        /* CR8 is four bits. A RISC-V PC cannot be odd. */
+        regs[1] = t->arch == UC_ARCH_X86 ? UC_X86_REG_CR8 : t->pc;
+        void *values[] = {target, wide ? (void *)&invalid : (void *)&invalid_low,
+                          target};
+        uc_assert_err(UC_ERR_ARG, uc_reg_write_batch(uc, regs, values, 3));
+    } else {
+        const void *values[] = {target, target, target};
+        size_t width = wide ? sizeof(pc) : sizeof(low);
+        size_t sizes[] = {width, width, width};
+        sizes[r->failure == SmallPC ? 0 : 1] = 0;
+        uc_assert_err(UC_ERR_OVERFLOW,
+                      uc_reg_write_batch2(uc, regs, values, sizes, 3));
+    }
+}
+
+static void test_partial_batch_redirect(void)
+{
+    enum { Begin = 0x4000, Instructions = 5 };
+    FOREACH_RUN_TARGET(t)
+    {
+        for (unsigned i = SmallPC; i <= InvalidNext; i++) {
+            struct redirect r = {t, (enum batch_failure)i};
+            uc_engine *uc;
+            uc_hook hook;
+
+            if (i == InvalidNext && t->arch != UC_ARCH_RISCV &&
+                !(t->arch == UC_ARCH_X86 && t->mode == UC_MODE_64)) {
+                continue;
+            }
+            TEST_CASE(t->name);
+            OK(uc_open(t->arch, t->mode, &uc));
+            OK(uc_mem_map(uc, Begin, Size, UC_PROT_ALL));
+            run_target_fill(t, uc, Begin, Instructions);
+            run_target_write(uc, t->reg, Written);
+            OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, redirect_before_error, &r,
+                           Begin, Begin));
+            OK(uc_emu_start(uc, Begin | t->isa_bit,
+                            Begin + Instructions * t->size, 0, 0));
+            TEST_CHECK(run_target_read(uc, t->reg) ==
+                       Written + Instructions - (i == SmallPC ? 0 : 2));
+            TEST_MSG("batch failure %u", i);
+            OK(uc_close(uc));
+        }
+    }
+}
+
+TEST_LIST = {{"test_partial_batch_redirect", test_partial_batch_redirect},
+             {"test_callback_register_writes", test_callback_register_writes},
              {"test_idle_callback", test_idle_callback},
              {NULL, NULL}};

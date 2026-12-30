@@ -34,6 +34,8 @@
  * hook of edges drops the blocks that go on behind a branch. */
 /* Modified by NeverD contributors, 2026-12-30: retire cached mappings
  * when virtual TLB providers change. */
+/* Modified by NeverD contributors, 2026-12-30: honor PC changes in the
+ * successful prefix of a register batch. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -708,20 +710,28 @@ static inline void request_pc_change(uc_engine *uc)
     break_translation_loop(uc);
 }
 
+/* A failed batch keeps the writes before the first error, including a
+ * new PC. Let the execution loop see that PC when the callback returns. */
+static inline uc_err finish_batch_write(uc_engine *uc, int setpc, uc_err err)
+{
+    if (setpc) {
+        request_pc_change(uc);
+    }
+    restore_jit_state(uc);
+    return err;
+}
+
 UNICORN_EXPORT
 uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
                           int count)
 {
     UC_INIT(uc);
     int setpc = 0;
+    uc_err err = UC_ERR_OK;
 #ifdef UNICORN_HAS_X86
     if (uc->arch == UC_ARCH_X86) {
-        uc_err err = x86_write_batch(uc, regs, vals, count, &setpc);
-        if (!err && setpc) {
-            request_pc_change(uc);
-        }
-        restore_jit_state(uc);
-        return err;
+        err = x86_write_batch(uc, regs, vals, count, &setpc);
+        return finish_batch_write(uc, setpc, err);
     }
 #endif
     reg_write_t reg_write = uc->reg_write;
@@ -733,18 +743,12 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
         unsigned int regid = regs[i];
         const void *value = vals[i];
         size_t size = (size_t)-1;
-        uc_err err = reg_write(env, mode, regid, value, &size, &setpc);
+        err = reg_write(env, mode, regid, value, &size, &setpc);
         if (err) {
-            restore_jit_state(uc);
-            return err;
+            break;
         }
     }
-    if (setpc) {
-        request_pc_change(uc);
-    }
-
-    restore_jit_state(uc);
-    return UC_ERR_OK;
+    return finish_batch_write(uc, setpc, err);
 }
 
 UNICORN_EXPORT
@@ -780,23 +784,18 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
     void *env = uc->cpu->env_ptr;
     int mode = uc->mode;
     int setpc = 0;
+    uc_err err = UC_ERR_OK;
     int i;
 
     for (i = 0; i < count; i++) {
         unsigned int regid = regs[i];
         const void *value = vals[i];
-        uc_err err = reg_write(env, mode, regid, value, sizes + i, &setpc);
+        err = reg_write(env, mode, regid, value, sizes + i, &setpc);
         if (err) {
-            restore_jit_state(uc);
-            return err;
+            break;
         }
     }
-    if (setpc) {
-        request_pc_change(uc);
-    }
-
-    restore_jit_state(uc);
-    return UC_ERR_OK;
+    return finish_batch_write(uc, setpc, err);
 }
 
 /* Keep the addressable size argument off the stack of the direct
