@@ -4,6 +4,7 @@
 /* Modified by NeverD contributors, 2026-12-29: check the first ADD after
  * its immediate changes in the read callback. */
 /* Modified by NeverD contributors, 2026-12-29: faults in nested loops. */
+/* Modified by NeverD contributors, 2026-12-30: partial register writes. */
 #include "unicorn_test.h"
 
 /* While a hook is told of blocks, every jump ends one. Without such a hook the
@@ -516,6 +517,46 @@ static void test_loops_that_clear_upper_halves(void)
                      " and not %" PRIx64,
                      a, 1 + two, turns, got[0], x[0]);
         }
+    }
+    OK(uc_close(e.uc));
+}
+
+/* Only AL replaces the whole register with the result of SETB. BL has
+ * bits above it to preserve, DH has bits below it, and the write to SI
+ * must discard the high bits of the source. */
+static void test_partial_register_writes(void)
+{
+    static const uint8_t code[] = {
+        0x31, 0xc0,             /* xor eax, eax */
+        0xbb, 0,    1,    0, 0, /* mov ebx, 256 */
+        0xba, 0xff, 0,    0, 0, /* mov edx, 255 */
+        0x31, 0xf6,             /* xor esi, esi */
+        0x83, 0xf9, 0x10,       /* cmp ecx, 16 */
+        0x0f, 0x92, 0xc0,       /* setb al */
+        0x0f, 0x92, 0xc3,       /* setb bl */
+        0x0f, 0x92, 0xc6,       /* setb dh */
+        0x66, 0x89, 0xce,       /* mov si, cx */
+    };
+    Engine e;
+    int i;
+
+    open_engine(&e, true, false, false);
+    OK(uc_mem_write(e.uc, Code, code, sizeof(code)));
+    for (i = 15; i <= 16; i++) {
+        const uint64_t rcx = UINT64_C(0x123400000000) + i;
+        const uint64_t below = i < 16;
+        uint64_t rax, rbx, rdx, rsi;
+
+        OK(uc_reg_write(e.uc, UC_X86_REG_RCX, &rcx));
+        OK(uc_emu_start(e.uc, Code, Code + sizeof(code), 0, 0));
+        OK(uc_reg_read(e.uc, UC_X86_REG_RAX, &rax));
+        OK(uc_reg_read(e.uc, UC_X86_REG_RBX, &rbx));
+        OK(uc_reg_read(e.uc, UC_X86_REG_RDX, &rdx));
+        OK(uc_reg_read(e.uc, UC_X86_REG_RSI, &rsi));
+        TEST_CHECK(rax == below);
+        TEST_CHECK(rbx == 256 + below);
+        TEST_CHECK(rdx == 255 + 256 * below);
+        TEST_CHECK(rsi == (uint16_t)rcx);
     }
     OK(uc_close(e.uc));
 }
@@ -1377,6 +1418,7 @@ static void test_loop_and_a_timer(void)
 TEST_LIST = {
     {"test_random_programs", test_random_programs},
     {"test_loops_that_clear_upper_halves", test_loops_that_clear_upper_halves},
+    {"test_partial_register_writes", test_partial_register_writes},
     {"test_many_ways_out", test_many_ways_out},
     {"test_hooks_added_later", test_hooks_added_later},
     {"test_inner_loop_carry", test_inner_loop_carry},

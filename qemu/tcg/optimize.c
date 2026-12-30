@@ -10,6 +10,8 @@
  * which something is known; what is known of registers of the guest ends at an
  * access; a branch out of a block forgets nothing; whether a block has
  * operations that nothing reaches.
+ * Modified by NeverD contributors, 2026-12-30: copy the low field of a
+ * deposit when both inputs fit.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -1072,6 +1074,21 @@ void tcg_optimize(TCGContext *s)
             break;
 
         CASE_OP_32_64(deposit):
+            /* The low field replaces the entire value if the base has
+             * nothing to preserve above it and the source fits. Ignore
+             * the unspecified upper half of an i32 input. */
+            if (op->args[3] == 0) {
+                uint64_t high = ~MAKE_64BIT_MASK(0, op->args[4]);
+
+                if (opc == INDEX_op_deposit_i32) {
+                    high &= UINT32_MAX;
+                }
+                if (!((arg_info(op->args[1])->mask |
+                       arg_info(op->args[2])->mask) & high)) {
+                    tcg_opt_gen_mov(s, op, op->args[0], op->args[2]);
+                    continue;
+                }
+            }
             mask = deposit64(arg_info(op->args[1])->mask,
                              op->args[3], op->args[4],
                              arg_info(op->args[2])->mask);
