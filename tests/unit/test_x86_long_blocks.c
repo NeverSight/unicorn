@@ -8,6 +8,7 @@
 /* Modified by NeverD contributors, 2026-12-29: faults in nested loops. */
 /* Modified by NeverD contributors, 2026-12-30: partial register writes. */
 /* Modified by NeverD contributors, 2026-12-30: indexed addresses. */
+/* Modified by NeverD contributors, 2026-12-30: shared loop exits. */
 #include "test_word.h"
 
 /* While a hook is told of blocks, every jump ends one. Without such a hook the
@@ -814,6 +815,62 @@ static void test_inner_loop_carry(void)
     }
 }
 
+/* The branch around the loop and the last turn reach the same ADC.
+ * The loop adds -3 plus carry. DEC preserves carry, which clears on
+ * the fifth iteration. TEST clears it on the path around the loop. */
+static void test_loop_join(void)
+{
+    static const uint8_t code[] = {
+        0x85, 0xc9,             /* test ecx, ecx */
+        0x74, 0x07,             /* jz done */
+        0xf9,                   /* stc */
+        0x13, 0x07,             /* loop: adc eax, [edi] */
+        0xff, 0xc9, 0x75, 0xfa, /* dec ecx; jnz loop */
+        0x83, 0xd0, 0x07,       /* done: adc eax, 7 */
+        0xf4                    /* hlt */
+    };
+    static const struct {
+        uint32_t count;
+        uint32_t sum_with_carry;
+    } runs[] = {
+        {1, 8}, {0, 9}, {3, 4}, {0, 9}, {5, UINT32_MAX}, {0, 9}, {1, 8},
+    };
+    const uint64_t end = Code + sizeof(code) - 1;
+    const uint32_t word = LEINT32(0xfffffffdu);
+
+    for (unsigned wide = 0; wide <= 1; wide++) {
+        Engine e;
+        uint8_t addend = 7;
+
+        open_engine(&e, wide, false, false);
+        OK(uc_mem_write(e.uc, Code, code, sizeof(code)));
+        OK(uc_mem_write(e.uc, Data, &word, sizeof(word)));
+        for (unsigned i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+            uint32_t sum = 9, left = runs[i].count, flags = 0, pc = 0;
+            uint32_t address = left ? Data : Data + Size;
+
+            TEST_CASE_("x86-%u, run %u", wide ? 64 : 32, i);
+            if (i == 2) {
+                addend = 11;
+                OK(uc_mem_write(e.uc, end - 1, &addend, 1));
+            }
+            OK(uc_reg_write(e.uc, UC_X86_REG_EAX, &sum));
+            OK(uc_reg_write(e.uc, UC_X86_REG_ECX, &left));
+            OK(uc_reg_write(e.uc, UC_X86_REG_EDI, &address));
+            OK(uc_emu_start(e.uc, Code, end, 0, 0));
+            OK(uc_reg_read(e.uc, UC_X86_REG_EAX, &sum));
+            OK(uc_reg_read(e.uc, UC_X86_REG_ECX, &left));
+            OK(uc_reg_read(e.uc, UC_X86_REG_EFLAGS, &flags));
+            OK(uc_reg_read(e.uc, UC_X86_REG_EIP, &pc));
+            TEST_CHECK(pc == end);
+            TEST_CHECK(sum == addend + runs[i].sum_with_carry);
+            TEST_CHECK((flags & 1) == (sum < addend));
+            TEST_CHECK(left == 0);
+        }
+        OK(uc_close(e.uc));
+    }
+}
+
 /* Ends of a run that lie in the middle of what has been translated */
 static void test_ends_in_the_middle(void)
 {
@@ -1466,6 +1523,7 @@ TEST_LIST = {
     {"test_many_ways_out", test_many_ways_out},
     {"test_hooks_added_later", test_hooks_added_later},
     {"test_inner_loop_carry", test_inner_loop_carry},
+    {"test_loop_join", test_loop_join},
     {"test_ends_in_the_middle", test_ends_in_the_middle},
     {"test_code_behind_a_jump_changes", test_code_behind_a_jump_changes},
     {"test_stores_into_parts", test_stores_into_parts},

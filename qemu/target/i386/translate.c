@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: share loop exits. */
 /* Modified by NeverD contributors, 2026-12-30: XMM element offsets. */
 /* Modified by NeverD contributors, 2026-12-30: broadcast sources. */
 /* Modified by NeverD contributors, 2026-12-30: indexed addresses on
@@ -273,6 +274,8 @@ typedef struct DisasContext {
     int tf;     /* TF cpu flag */
     int jmp_opt; /* use direct block chaining for direct jumps */
     bool goes_on; /* behind conditional jumps, which leave its middle */
+    unsigned last_exit; /* instructions through the last side exit */
+    target_ulong forward_eip; /* target of the last forward side exit */
     int repz_opt; /* optimize jumps within repz instructions */
     int mem_index; /* select memory access functions */
     uint64_t flags; /* all execution flags */
@@ -3823,6 +3826,27 @@ static bool loop_follows(DisasContext *s, int b)
            x86_plan_head(s->uc->cpu, s->base.tb, &head);
 }
 
+static bool follow_jcc(const DisasContext *s, target_ulong val,
+                       target_ulong next_eip)
+{
+    const target_ulong pc = wrap_address(s, s->cs_base + val);
+
+    if (val == next_eip || pc == s->base.pc_first) {
+        return false;
+    }
+    if (val > next_eip || pc < s->base.pc_first) {
+        return true;
+    }
+
+    /* The branch goes back into the middle of this block. If the last
+     * forward branch skips the loop, both paths can use the same block
+     * at the join. Otherwise follow the fall-through of short loops.
+     * Budget for two copies of the current basic block, since another
+     * iteration can translate the loop body again at its own entry. */
+    return next_eip != s->forward_eip &&
+           s->base.num_insns - s->last_exit <= X86_LOOP_MAX_INSNS / 2;
+}
+
 static inline void gen_jcc(DisasContext *s, int b,
                            target_ulong val, target_ulong next_eip)
 {
@@ -3834,11 +3858,12 @@ static inline void gen_jcc(DisasContext *s, int b,
         gen_goto_tb(s, 1, val);
         return;
     }
-    /* A taken branch back into this block still starts a block of its
-     * own. Keep translating its fall-through as for a forward branch. */
-    if (val != next_eip &&
-        wrap_address(s, s->cs_base + val) != s->base.pc_first &&
-        !loop_follows(s, b) && gen_side_exit(s, b, val, next_eip)) {
+    if (follow_jcc(s, val, next_eip) && !loop_follows(s, b) &&
+        gen_side_exit(s, b, val, next_eip)) {
+        s->last_exit = s->base.num_insns;
+        if (val > next_eip) {
+            s->forward_eip = val;
+        }
         return;
     }
     if (s->jmp_opt) {
@@ -24995,6 +25020,8 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
      * RF and to the inhibited interrupts. */
     dc->jmp_opt = !(dc->tf || dc->base.singlestep_enabled ||
                     (flags & (HF_INHIBIT_IRQ_MASK | HF_RF_MASK)));
+    dc->last_exit = 0;
+    dc->forward_eip = 0;
     /* Whoever is told of blocks is told of each. */
     dc->goes_on =
         dc->jmp_opt && !dc->uc->requested_fill &&
