@@ -5,6 +5,7 @@
 /* Modified by NeverD contributors, 2026-12-31: portable scalar inputs. */
 /* Modified by NeverD contributors, 2026-12-31: MMX views and batch ordering. */
 /* Modified by NeverD contributors, 2026-12-31: batch size ordering. */
+/* Modified by NeverD contributors, 2026-12-31: ordered vector and dword batches. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -1560,6 +1561,68 @@ static void test_batch_qword_ids(void)
     TEST_CHECK(!memcmp(ids + 1, next, sizeof(next)));
     TEST_CHECK(!memcmp(result, expected, sizeof(result)));
     TEST_CHECK(base == fs);
+    OK(uc_close(uc));
+}
+
+/* An XMM read replaces the next four IDs. The first replacement is
+ * an x87 read whose ten bytes change the following IDs again. */
+static void test_batch_vector_ids(void)
+{
+    int ids[] = {UC_X86_REG_XMM0, UC_X86_REG_XMM1, UC_X86_REG_XMM2,
+                 UC_X86_REG_XMM3, UC_X86_REG_XMM4, -1};
+    const int first[] = {UC_X86_REG_FP0, UC_X86_REG_FP1,
+                         UC_X86_REG_FP2, UC_X86_REG_FP3};
+    const int second[] = {UC_X86_REG_XMM15, UC_X86_REG_FP7, UC_X86_REG_FP3};
+    const uint64_t xmm[] = {UINT64_C(0x0123456789abcdef), UINT64_MAX};
+    const uint8_t fp[2][10] = {{1, 3, 5, 7, 9}, {2, 4, 6, 8, 10}};
+    uint8_t out[3][18];
+    void *values[] = {ids + 1, ids + 2, out[0] + 1, out[1] + 1, out[2] + 1};
+    uc_engine *uc;
+
+    TEST_ASSERT(sizeof(first) == sizeof(xmm));
+    memset(out, 0xa5, sizeof(out));
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM0, first));
+    OK(uc_reg_write(uc, UC_X86_REG_FP0, second));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM15, xmm));
+    OK(uc_reg_write(uc, UC_X86_REG_FP7, fp[0]));
+    OK(uc_reg_write(uc, UC_X86_REG_FP3, fp[1]));
+    OK(uc_reg_read_batch(uc, ids, values, 5));
+    TEST_CHECK(ids[1] == UC_X86_REG_FP0);
+    TEST_CHECK(ids[5] == -1);
+    TEST_CHECK(!memcmp(ids + 2, second, sizeof(second)));
+    TEST_CHECK(!memcmp(out[0] + 1, xmm, sizeof(xmm)));
+    TEST_CHECK(out[0][0] == 0xa5 && out[0][17] == 0xa5);
+    for (unsigned i = 1; i < 3; ++i) {
+        TEST_CHECK(!memcmp(out[i] + 1, fp[i - 1], sizeof(fp[0])));
+        TEST_CHECK(out[i][0] == 0xa5 && out[i][11] == 0xa5);
+    }
+    OK(uc_close(uc));
+}
+
+/* Dword register API writes preserve the high halves both before and
+ * after a full-width transfer. Include an extended register as well. */
+static void test_batch_long_dwords(void)
+{
+    const int ids[] = {UC_X86_REG_EAX, UC_X86_REG_R15D,
+                       UC_X86_REG_RBX, UC_X86_REG_EBX};
+    uint64_t a = UINT64_C(0xabcd0123456789ef);
+    uint64_t b = UINT64_C(0xcdef0123456789ab);
+    uint64_t r15 = UINT64_C(0x123456789abcdef0);
+    uint32_t da = 0x98765432, db = 0x0123abcd, d15 = 0x89abcdef;
+    void *values[] = {&da, &d15, &b, &db};
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_reg_write(uc, UC_X86_REG_RAX, &a));
+    OK(uc_reg_write(uc, UC_X86_REG_R15, &r15));
+    OK(uc_reg_write_batch(uc, ids, values, 4));
+    OK(uc_reg_read(uc, UC_X86_REG_RAX, &a));
+    OK(uc_reg_read(uc, UC_X86_REG_RBX, &b));
+    OK(uc_reg_read(uc, UC_X86_REG_R15, &r15));
+    TEST_CHECK(a == UINT64_C(0xabcd012398765432));
+    TEST_CHECK(b == UINT64_C(0xcdef01230123abcd));
+    TEST_CHECK(r15 == UINT64_C(0x1234567889abcdef));
     OK(uc_close(uc));
 }
 
@@ -6728,6 +6791,8 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"mmx_context", test_mmx_context},
              {"batch_fp_state", test_batch_fp_state},
              {"batch_qword_ids", test_batch_qword_ids},
+             {"batch_vector_ids", test_batch_vector_ids},
+             {"batch_long_dwords", test_batch_long_dwords},
              {"batch_order", test_batch_order},
              {"batch_dword_ids", test_batch_dword_ids},
              {"batch_capacity_order", test_batch_capacity_order},

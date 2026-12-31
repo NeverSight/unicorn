@@ -1,4 +1,6 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-31: long-mode GPR batches
+ * and PC writes. */
 /* Modified by NeverD contributors, 2026-12-31: physical x87 transfers and
  * checked x86 batches. */
 /* Modified by NeverD contributors, 2026-12-31: share x86 register
@@ -1531,11 +1533,6 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             CHECK_REG_TYPE(uint64_t);
             cpu_x86_write_dr(env, regid - UC_X86_REG_DR0, ldq_he_p(value));
             break;
-        case UC_X86_REG_RIP:
-            CHECK_REG_TYPE(uint64_t);
-            env->eip = ldq_he_p(value);
-            *setpc = 1;
-            break;
         case UC_X86_REG_EIP:
             CHECK_REG_TYPE(uint32_t);
             env->eip = (uint32_t)ldl_he_p(value);
@@ -1665,6 +1662,14 @@ x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
         cpu_load_eflags(env, ldl_he_p(value) & X86_EFLAGS_DEFINED, -1);
         return ret;
 #ifdef TARGET_X86_64
+    case UC_X86_REG_RIP:
+        if (mode == UC_MODE_64) {
+            CHECK_REG_TYPE(uint64_t);
+            env->eip = ldq_he_p(value);
+            *setpc = 1;
+            return ret;
+        }
+        break;
     case UC_X86_REG_RFLAGS:
         if (mode == UC_MODE_64) {
             CHECK_REG_TYPE(uint64_t);
@@ -1843,18 +1848,7 @@ x86_batch_field(CPUX86State *env, unsigned id, void *value, bool write)
         return x86_transfer_fp(env, id, value, value, &capacity, write) ==
                UC_ERR_OK;
     }
-    const X86GprView *view = gpr_view(UC_MODE_64, id);
-
-    if (view && view->bytes == sizeof(uint32_t)) {
-        /* A dword API write preserves the high half of the register. */
-        if (write) {
-            WRITE_DWORD(env->regs[view->index], (uint32_t)ldl_he_p(value));
-        } else {
-            stl_he_p(value, env->regs[view->index]);
-        }
-        return true;
-    }
-    if (view) {
+    if (gpr_view(UC_MODE_64, id)) {
         return false;
     }
     size_t size = SIZE_MAX;
@@ -1873,7 +1867,25 @@ x86_batch(CPUX86State *env, int mode, const int *regs, void *const *vals,
 {
 #ifdef TARGET_X86_64
     if (mode == UC_MODE_64) {
-        /* Consume one ID at a time. A read can replace the next ID. */
+        /* Consume leading dword and qword runs one ID at a time.
+         * A read can replace the next ID. Later aliases go through the
+         * ordinary register path in the same order. */
+        while (count > 0) {
+            const X86GprView *view = gpr_view(UC_MODE_64, *regs);
+
+            if (!view || view->bytes != sizeof(uint32_t)) {
+                break;
+            }
+            /* A dword API write preserves the high half of the register. */
+            if (write) {
+                WRITE_DWORD(env->regs[view->index], (uint32_t)ldl_he_p(*vals));
+            } else {
+                stl_he_p(*vals, env->regs[view->index]);
+            }
+            ++regs;
+            ++vals;
+            --count;
+        }
         while (count > 0) {
             const X86GprView *view = gpr_view(UC_MODE_64, *regs);
 
