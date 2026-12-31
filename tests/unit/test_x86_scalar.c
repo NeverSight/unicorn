@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Exercise the same scalar programs with and without instrumentation.
  */
+/* Modified by NeverD contributors, 2026-12-30: overlapping batch IDs. */
 #include "unicorn_test.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -1444,6 +1445,47 @@ static void test_batch_order(void)
         TEST_CHECK(!memcmp(expected, actual, sizeof(actual)));
         OK(uc_close(batch));
         OK(uc_close(one));
+    }
+}
+
+/* Dword reads can change later IDs, including the width of the next
+ * transfer. Consume each ID only once the previous output is stored. */
+static void test_batch_dword_ids(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const int regs[] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX,
+                        UC_X86_REG_EBX, UC_X86_REG_ESI};
+    const int dl = UC_X86_REG_DL;
+    uint32_t a = UC_X86_REG_ECX, c = UC_X86_REG_DL, d = 0x8bcd1234;
+    uint32_t b = UC_X86_REG_EDX, si = 0xfedcba98;
+    void *src[] = {&a, &c, &d, &b, &si};
+    enum { Count = sizeof(regs) / sizeof(regs[0]) };
+
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        uc_engine *uc;
+        int ids[] = {UC_X86_REG_EAX, UC_X86_REG_EBX, UC_X86_REG_EDX,
+                     UC_X86_REG_EBX, UC_X86_REG_ESI};
+        uint8_t out[6], expected[6];
+        uint32_t full = 0, last = 0;
+        uint8_t low = 0xa5;
+        void *part = &low;
+        void *dst[] = {&ids[1], &ids[3], &full, out + 1, &last};
+
+        memset(out, 0x55, sizeof(out));
+        memcpy(expected, out, sizeof(expected));
+        expected[1] = (uint8_t)d;
+        OK(uc_open(UC_ARCH_X86, modes[i], &uc));
+        OK(uc_reg_write_batch(uc, regs, src, Count));
+        OK(uc_reg_read_batch(uc, ids, dst, Count));
+        TEST_CHECK(ids[1] == UC_X86_REG_ECX && ids[3] == UC_X86_REG_DL);
+        TEST_CHECK(full == d && last == si);
+        TEST_CHECK(!memcmp(out, expected, sizeof(out)));
+
+        /* A one-register batch still respects the selected view. */
+        OK(uc_reg_write_batch(uc, &dl, &part, 1));
+        OK(uc_reg_read_batch(uc, &regs[2], &dst[2], 1));
+        TEST_CHECK(full == ((d & ~0xffu) | low));
+        OK(uc_close(uc));
     }
 }
 
@@ -6488,6 +6530,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"packed_controls", test_packed_controls},
              {"fp_views", test_fp_views},
              {"batch_order", test_batch_order},
+             {"batch_dword_ids", test_batch_dword_ids},
              {"register_batches", test_register_batches},
              {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},

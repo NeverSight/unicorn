@@ -1,6 +1,6 @@
 /* Unicorn Emulator Engine */
-/* Modified by NeverD contributors, 2026-12-30: vector lane order and
- * zero-extension of 32-bit writes and packed register buffers. */
+/* Modified by NeverD contributors, 2026-12-30: vector lane order,
+ * zero-extension of 32-bit writes, packed register buffers and GPR batches. */
 /* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
 /* Modified by NeverD contributors, 2026-12-23: the 16-bit PC from the CS base;
    MSR accesses that fault are an invalid argument; flag writes keep only the
@@ -1791,24 +1791,59 @@ x86_batch(CPUX86State *env, int mode, const int *regs, void *const *vals,
     return UC_ERR_OK;
 }
 
+static inline QEMU_ALWAYS_INLINE uc_err
+x86_legacy_batch(struct uc_struct *uc, const int *regs,
+                 void *const *vals, int count, bool write, int *setpc)
+{
+    CPUX86State *env = uc->cpu->env_ptr;
+
+    /* Both legacy modes have the same dword GPRs. Handle a leading
+     * sequence directly, stopping at the first other view. A read may
+     * replace a later ID, so consume the IDs one at a time. */
+    if (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_16) {
+        while (count > 0) {
+            const X86GprView *view = gpr_view(UC_MODE_32, *regs);
+
+            if (!view || view->bytes != sizeof(uint32_t)) {
+                break;
+            }
+            if (write) {
+                env->regs[view->index] = (uint32_t)ldl_he_p(*vals);
+            } else {
+                stl_he_p(*vals, env->regs[view->index]);
+            }
+            ++regs;
+            ++vals;
+            --count;
+        }
+    }
+    return x86_batch(env, uc->mode, regs, vals, count, write, setpc);
+}
+
 uc_err x86_read_batch(struct uc_struct *uc, const int *regs,
                       void *const *vals, int count)
 {
     CPUX86State *env = uc->cpu->env_ptr;
+    if (unlikely(count == 1)) {
+        return x86_read_reg(uc, *regs, *vals);
+    }
     if (uc->mode == UC_MODE_64) {
         return x86_batch(env, UC_MODE_64, regs, vals, count, false, NULL);
     }
-    return x86_batch(env, uc->mode, regs, vals, count, false, NULL);
+    return x86_legacy_batch(uc, regs, vals, count, false, NULL);
 }
 
 uc_err x86_write_batch(struct uc_struct *uc, const int *regs,
                        void *const *vals, int count, int *setpc)
 {
     CPUX86State *env = uc->cpu->env_ptr;
+    if (unlikely(count == 1)) {
+        return x86_write_reg(uc, *regs, *vals, setpc);
+    }
     if (uc->mode == UC_MODE_64) {
         return x86_batch(env, UC_MODE_64, regs, vals, count, true, setpc);
     }
-    return x86_batch(env, uc->mode, regs, vals, count, true, setpc);
+    return x86_legacy_batch(uc, regs, vals, count, true, setpc);
 }
 
 static bool x86_stop_interrupt(struct uc_struct *uc, int intno)
