@@ -1,5 +1,6 @@
 /* Unicorn Emulator Engine */
-/* Modified by NeverD contributors, 2026-12-31: long-mode PC writes. */
+/* Modified by NeverD contributors, 2026-12-31: long-mode GPR batches
+ * and PC writes. */
 /* Modified by NeverD contributors, 2026-12-31: physical x87 transfers and
  * checked x86 batches. */
 /* Modified by NeverD contributors, 2026-12-31: share x86 register
@@ -1847,18 +1848,7 @@ x86_batch_field(CPUX86State *env, unsigned id, void *value, bool write)
         return x86_transfer_fp(env, id, value, value, &capacity, write) ==
                UC_ERR_OK;
     }
-    const X86GprView *view = gpr_view(UC_MODE_64, id);
-
-    if (view && view->bytes == sizeof(uint32_t)) {
-        /* A dword API write preserves the high half of the register. */
-        if (write) {
-            WRITE_DWORD(env->regs[view->index], (uint32_t)ldl_he_p(value));
-        } else {
-            stl_he_p(value, env->regs[view->index]);
-        }
-        return true;
-    }
-    if (view) {
+    if (gpr_view(UC_MODE_64, id)) {
         return false;
     }
     size_t size = SIZE_MAX;
@@ -1877,7 +1867,25 @@ x86_batch(CPUX86State *env, int mode, const int *regs, void *const *vals,
 {
 #ifdef TARGET_X86_64
     if (mode == UC_MODE_64) {
-        /* Consume one ID at a time. A read can replace the next ID. */
+        /* Consume leading dword and qword runs one ID at a time.
+         * A read can replace the next ID. Later aliases go through the
+         * ordinary register path in the same order. */
+        while (count > 0) {
+            const X86GprView *view = gpr_view(UC_MODE_64, *regs);
+
+            if (!view || view->bytes != sizeof(uint32_t)) {
+                break;
+            }
+            /* A dword API write preserves the high half of the register. */
+            if (write) {
+                WRITE_DWORD(env->regs[view->index], (uint32_t)ldl_he_p(*vals));
+            } else {
+                stl_he_p(*vals, env->regs[view->index]);
+            }
+            ++regs;
+            ++vals;
+            --count;
+        }
         while (count > 0) {
             const X86GprView *view = gpr_view(UC_MODE_64, *regs);
 
