@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-31: MMX register access. */
 /* Modified by NeverD contributors, 2026-12-30: vector lane order,
  * zero-extension of 32-bit writes, packed register buffers and GPR batches. */
 /* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
@@ -553,6 +554,17 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         } else {
             memset(value, 0, 1024);
         }
+        return ret;
+    case UC_X86_REG_MM0:
+    case UC_X86_REG_MM1:
+    case UC_X86_REG_MM2:
+    case UC_X86_REG_MM3:
+    case UC_X86_REG_MM4:
+    case UC_X86_REG_MM5:
+    case UC_X86_REG_MM6:
+    case UC_X86_REG_MM7:
+        CHECK_REG_TYPE(uint64_t);
+        stq_he_p(value, env->fpregs[regid - UC_X86_REG_MM0].d.low);
         return ret;
     case UC_X86_REG_ST0:
     case UC_X86_REG_ST1:
@@ -1142,6 +1154,19 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         x86_clear_unused_tiles(env); /* the others are empty */
         memcpy(env->xtiledata[regid - UC_X86_REG_TMM0], value, 1024);
         env->xstate_bv |= XSTATE_XTILE_DATA_MASK;
+        return ret;
+    case UC_X86_REG_MM0:
+    case UC_X86_REG_MM1:
+    case UC_X86_REG_MM2:
+    case UC_X86_REG_MM3:
+    case UC_X86_REG_MM4:
+    case UC_X86_REG_MM5:
+    case UC_X86_REG_MM6:
+    case UC_X86_REG_MM7:
+        CHECK_REG_TYPE(uint64_t);
+        /* Raw MMn access changes only the physical significand. Guest
+         * MMX instructions also update the exponent and x87 state. */
+        env->fpregs[regid - UC_X86_REG_MM0].d.low = ldq_he_p(value);
         return ret;
     case UC_X86_REG_ST0:
     case UC_X86_REG_ST1:
