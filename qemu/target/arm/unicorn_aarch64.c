@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-31: live register batches. */
 /* Modified by NeverD contributors, 2026-12-31: AArch64 register reads. */
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
@@ -376,71 +377,6 @@ uc_err reg_read(void *env, int mode, unsigned int regid, void *value,
     return arm64_read_value(env, regid, value, size);
 }
 
-/* Only live engines reach these batches. Saved contexts, including
- * batches, go through reg_read above. A transfer can change the next
- * register ID or capacity, so fetch both in scalar order. */
-static inline QEMU_ALWAYS_INLINE uc_err
-arm64_read_fields(struct uc_struct *uc, const int *regs, void *const *vals,
-                  size_t *sizes, int count, bool checked)
-{
-    CPUARMState *env = uc->cpu->env_ptr;
-    int i = 0;
-
-    if (count <= 0) {
-        return UC_ERR_OK;
-    }
-    for (;;) {
-        unsigned int regid = regs[i];
-
-        /* Constant bounds let the compiler specialize the scalar reader
-         * for each register class. Fetch the next ID only after storing
-         * this result, since the caller can overlap the two buffers. */
-#define READ_NEXT()                                                          \
-        do {                                                                 \
-            size_t size = SIZE_MAX;                                          \
-            size_t *limit = checked ? sizes + i : &size;                     \
-            uc_err err = arm64_read_value(env, regid, vals[i], limit);       \
-            if (err) {                                                       \
-                return err;                                                  \
-            }                                                                \
-            if (++i == count) {                                              \
-                return UC_ERR_OK;                                            \
-            }                                                                \
-            regid = regs[i];                                                 \
-        } while (0)
-#define READ_RUN(first, last)                                                \
-        if (regid >= (first) && regid <= (last)) {                           \
-            do {                                                             \
-                READ_NEXT();                                                 \
-            } while (regid >= (first) && regid <= (last));                   \
-            continue;                                                        \
-        }
-
-        /* After a run of X registers, fall through to the next class.
-         * X29 and X30 have separate IDs and use the general case. */
-        while (regid >= UC_ARM64_REG_X0 && regid <= UC_ARM64_REG_X28) {
-            READ_NEXT();
-        }
-        READ_RUN(UC_ARM64_REG_Q0, UC_ARM64_REG_Q31)
-        READ_RUN(UC_ARM64_REG_V0, UC_ARM64_REG_V31)
-        READ_RUN(UC_ARM64_REG_W0, UC_ARM64_REG_W30)
-        READ_RUN(UC_ARM64_REG_D0, UC_ARM64_REG_D31)
-        READ_RUN(UC_ARM64_REG_S0, UC_ARM64_REG_S31)
-        READ_RUN(UC_ARM64_REG_H0, UC_ARM64_REG_H31)
-        READ_RUN(UC_ARM64_REG_B0, UC_ARM64_REG_B31)
-
-        READ_NEXT();
-#undef READ_RUN
-#undef READ_NEXT
-    }
-}
-
-uc_err arm64_read_batch(struct uc_struct *uc, const int *regs,
-                        void *const *vals, int count)
-{
-    return arm64_read_fields(uc, regs, vals, NULL, count, false);
-}
-
 static inline QEMU_ALWAYS_INLINE uc_err
 arm64_write_value(CPUARMState *env, int mode, unsigned int regid,
                   const void *value, size_t *size, int *setpc)
@@ -609,40 +545,94 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     return arm64_write_value(_env, mode, regid, value, size, setpc);
 }
 
-/* Saved contexts use reg_write. Live batches can skip context checks
- * but must keep the scalar side effects, ordering and size checks. */
-uc_err arm64_write_batch(struct uc_struct *uc, const int *regs,
-                         void *const *vals, int count, int *setpc)
+/* Saved contexts go through reg_read and reg_write. For live batches
+ * the caller fixes the direction and size policy once. Keep the scalar
+ * accessors responsible for widths, byte order and side effects. */
+static inline QEMU_ALWAYS_INLINE uc_err
+arm64_batch(struct uc_struct *uc, const int *regs, void *const *vals,
+            const void *const *src, size_t *sizes, int count, bool checked,
+            bool write, int *setpc)
 {
     CPUARMState *env = uc->cpu->env_ptr;
     int mode = uc->mode & ~UC_MODE_CONTEXT_REGS;
+    size_t i = 0;
 
-    for (int i = 0; i < count; ++i) {
-        size_t size = SIZE_MAX;
-        uc_err err = arm64_write_value(env, mode, regs[i], vals[i], &size,
-                                       setpc);
-        if (err) {
-            return err;
-        }
+    if (count <= 0) {
+        return UC_ERR_OK;
+    }
+    while (i < (size_t)count) {
+        unsigned int regid = regs[i];
+
+        /* A result can replace a later ID or capacity. A write may
+         * read its input from the size array. Advance only on success. */
+#define NEXT_FIELD()                                                         \
+    do {                                                                     \
+        size_t size = SIZE_MAX;                                              \
+        size_t *limit = checked ? sizes + i : &size;                         \
+        uc_err err;                                                          \
+        if (write) {                                                         \
+            const void *value = checked ? src[i] : vals[i];                  \
+            err = arm64_write_value(env, mode, regid, value, limit, setpc);  \
+        } else {                                                             \
+            err = arm64_read_value(env, regid, vals[i], limit);              \
+        }                                                                    \
+        if (err) {                                                           \
+            return err;                                                      \
+        }                                                                    \
+        ++i;                                                                 \
+    } while (0)
+
+        /* Recheck the class against each new ID. Constant bounds let the
+         * compiler specialize the inlined scalar accessor within a run. */
+#define TRANSFER_RUN(match)                                                  \
+    if (match) {                                                             \
+        do {                                                                 \
+            NEXT_FIELD();                                                    \
+            if (i >= (size_t)count) {                                        \
+                break;                                                       \
+            }                                                                \
+            regid = regs[i];                                                 \
+        } while (match);                                                     \
+        continue;                                                            \
+    }
+
+        TRANSFER_RUN(regid >= UC_ARM64_REG_X0 && regid <= UC_ARM64_REG_X28)
+        TRANSFER_RUN(regid >= UC_ARM64_REG_Q0 && regid <= UC_ARM64_REG_Q31)
+        TRANSFER_RUN(regid >= UC_ARM64_REG_V0 && regid <= UC_ARM64_REG_V31)
+        TRANSFER_RUN(regid >= UC_ARM64_REG_W0 && regid <= UC_ARM64_REG_W30)
+        TRANSFER_RUN(regid >= UC_ARM64_REG_D0 && regid <= UC_ARM64_REG_D31)
+        TRANSFER_RUN(regid >= UC_ARM64_REG_S0 && regid <= UC_ARM64_REG_S31)
+        TRANSFER_RUN(regid >= UC_ARM64_REG_H0 && regid <= UC_ARM64_REG_H31)
+        TRANSFER_RUN(regid >= UC_ARM64_REG_B0 && regid <= UC_ARM64_REG_B31)
+
+        /* X29, X30 and the control registers lie outside the banks above.
+         * The scalar accessor also diagnoses unknown IDs in this range. */
+        TRANSFER_RUN(regid < UC_ARM64_REG_B0 || regid > UC_ARM64_REG_V31)
+
+        NEXT_FIELD();
+#undef TRANSFER_RUN
+#undef NEXT_FIELD
     }
     return UC_ERR_OK;
+}
+
+uc_err arm64_read_batch(struct uc_struct *uc, const int *regs,
+                        void *const *vals, int count)
+{
+    return arm64_batch(uc, regs, vals, NULL, NULL, count, false, false, NULL);
+}
+
+uc_err arm64_write_batch(struct uc_struct *uc, const int *regs,
+                         void *const *vals, int count, int *setpc)
+{
+    return arm64_batch(uc, regs, vals, NULL, NULL, count, false, true, setpc);
 }
 
 uc_err arm64_write_batch2(struct uc_struct *uc, const int *regs,
                           const void *const *vals, size_t *sizes, int count,
                           int *setpc)
 {
-    CPUARMState *env = uc->cpu->env_ptr;
-    int mode = uc->mode & ~UC_MODE_CONTEXT_REGS;
-
-    for (int i = 0; i < count; ++i) {
-        uc_err err = arm64_write_value(env, mode, regs[i], vals[i], sizes + i,
-                                       setpc);
-        if (err) {
-            return err;
-        }
-    }
-    return UC_ERR_OK;
+    return arm64_batch(uc, regs, NULL, vals, sizes, count, true, true, setpc);
 }
 
 uc_err arm64_write_reg(struct uc_struct *uc, unsigned int regid,
@@ -664,7 +654,7 @@ uc_err arm64_read_reg(struct uc_struct *uc, unsigned int regid, void *value)
 uc_err arm64_read_batch2(struct uc_struct *uc, const int *regs,
                          void *const *vals, size_t *sizes, int count)
 {
-    return arm64_read_fields(uc, regs, vals, sizes, count, true);
+    return arm64_batch(uc, regs, vals, NULL, sizes, count, true, false, NULL);
 }
 
 static int arm64_cpus_init(struct uc_struct *uc, const char *cpu_model)
