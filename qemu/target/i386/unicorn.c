@@ -1809,20 +1809,11 @@ uc_err x86_write_reg(struct uc_struct *uc, unsigned regid, const void *value,
 }
 
 #ifdef TARGET_X86_64
-/* Fully overwritten register views common in long-mode state transfers.
+/* Common fields in long-mode state transfers after the GPR prefix.
  * High vector registers also update XSTATE_BV and take the general path. */
 static inline QEMU_ALWAYS_INLINE bool
 x86_batch_field(CPUX86State *env, unsigned id, void *value, bool write)
 {
-    const X86GprView *view = gpr_view(UC_MODE_64, id);
-    if (view && view->bytes == sizeof(uint64_t)) {
-        if (write) {
-            env->regs[view->index] = ldq_he_p(value);
-        } else {
-            stq_he_p(value, env->regs[view->index]);
-        }
-        return true;
-    }
     unsigned index = id - UC_X86_REG_XMM0;
     if (index <= UC_X86_REG_XMM15 - UC_X86_REG_XMM0) {
         if (write) {
@@ -1841,7 +1832,25 @@ x86_batch_field(CPUX86State *env, unsigned id, void *value, bool write)
         }
         return true;
     }
-    return false;
+    const X86GprView *view = gpr_view(UC_MODE_64, id);
+
+    if (view && view->bytes == sizeof(uint32_t)) {
+        /* A dword API write preserves the high half of the register. */
+        if (write) {
+            WRITE_DWORD(env->regs[view->index], (uint32_t)ldl_he_p(value));
+        } else {
+            stl_he_p(value, env->regs[view->index]);
+        }
+        return true;
+    }
+    if (view) {
+        return false;
+    }
+    size_t size = SIZE_MAX;
+
+    return (write ? x86_write_state(env, UC_MODE_64, id, value, &size)
+                  : x86_read_state(env, UC_MODE_64, id, value, &size)) ==
+           UC_ERR_OK;
 }
 #endif
 
@@ -1851,6 +1860,26 @@ static inline QEMU_ALWAYS_INLINE uc_err
 x86_batch(CPUX86State *env, int mode, const int *regs, void *const *vals,
           int count, bool write, int *setpc)
 {
+#ifdef TARGET_X86_64
+    if (mode == UC_MODE_64) {
+        /* Consume one ID at a time. A read can replace the next ID. */
+        while (count > 0) {
+            const X86GprView *view = gpr_view(UC_MODE_64, *regs);
+
+            if (!view || view->bytes != sizeof(uint64_t)) {
+                break;
+            }
+            if (write) {
+                env->regs[view->index] = ldq_he_p(*vals);
+            } else {
+                stq_he_p(*vals, env->regs[view->index]);
+            }
+            ++regs;
+            ++vals;
+            --count;
+        }
+    }
+#endif
     for (int i = 0; i < count; ++i) {
 #ifdef TARGET_X86_64
         if (mode == UC_MODE_64 &&
@@ -1873,11 +1902,12 @@ x86_legacy_batch(struct uc_struct *uc, const int *regs,
                  void *const *vals, int count, bool write, int *setpc)
 {
     CPUX86State *env = uc->cpu->env_ptr;
+    int mode = uc->mode;
 
     /* Both legacy modes have the same dword GPRs. Handle a leading
      * sequence directly, stopping at the first other view. A read may
      * replace a later ID, so consume the IDs one at a time. */
-    if (uc->mode == UC_MODE_32 || uc->mode == UC_MODE_16) {
+    if (mode == UC_MODE_32 || mode == UC_MODE_16) {
         while (count > 0) {
             const X86GprView *view = gpr_view(UC_MODE_32, *regs);
 
@@ -1894,7 +1924,7 @@ x86_legacy_batch(struct uc_struct *uc, const int *regs,
             --count;
         }
     }
-    return x86_batch(env, uc->mode, regs, vals, count, write, setpc);
+    return x86_batch(env, mode, regs, vals, count, write, setpc);
 }
 
 uc_err x86_read_batch(struct uc_struct *uc, const int *regs,
