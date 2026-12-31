@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-30: packed XLEN and FP buffers. */
 /* Modified by NeverD contributors, 2026-12-30: hardwired zero registers. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
@@ -187,16 +188,12 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     } else if (regid >= UC_RISCV_REG_F0 &&
                regid <= UC_RISCV_REG_F31) { // "ft0".."ft31"
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->fpr[regid - UC_RISCV_REG_F0];
+        stq_he_p(value, env->fpr[regid - UC_RISCV_REG_F0]);
     } else if (regid >= UC_RISCV_REG_USTATUS &&
                regid < UC_RISCV_REG_USTATUS + csrno_count) {
         target_ulong val = 0;
         int csrno = csrno_map[regid - UC_RISCV_REG_USTATUS];
-#ifdef TARGET_RISCV64
-        CHECK_REG_TYPE(uint64_t);
-#else
-        CHECK_REG_TYPE(uint32_t);
-#endif
+        CHECK_REG_TYPE(target_ulong);
         /* The API accesses CSRs as a debugger does, at any privilege
          * level. A failed access left val unset and reported success. */
         if (csr_access(env, in_context, csrno, &val, -1, 0) < 0) {
@@ -205,39 +202,27 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             }
             ret = UC_ERR_ARG;
         } else {
-#ifdef TARGET_RISCV64
-            *(uint64_t *)value = (uint64_t)val;
-#else
-            *(uint32_t *)value = (uint32_t)val;
-#endif
+            uc_store_reg_word(value, val);
         }
     } else {
         switch (regid) {
         default:
             break;
         case UC_RISCV_REG_PC:
-#ifdef TARGET_RISCV64
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->pc;
-#else
-            CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->pc;
-#endif
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, env->pc);
             break;
-        case UC_RISCV_REG_PRIV:;
+        case UC_RISCV_REG_PRIV: {
             target_ulong priv_value;
+
             ret = reg_read_priv(env, &priv_value);
             if (ret != UC_ERR_OK) {
                 return ret;
             }
-#ifdef TARGET_RISCV64
-            CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = priv_value;
-#else
-            CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = priv_value;
-#endif
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, priv_value);
             break;
+        }
         }
     }
 
@@ -259,30 +244,19 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     } else if (regid >= UC_RISCV_REG_F0 &&
                regid <= UC_RISCV_REG_F31) { // "ft0".."ft31"
         CHECK_REG_TYPE(uint64_t);
-        env->fpr[regid - UC_RISCV_REG_F0] = *(uint64_t *)value;
+        env->fpr[regid - UC_RISCV_REG_F0] = ldq_he_p(value);
     } else if (regid >= UC_RISCV_REG_USTATUS &&
                regid < UC_RISCV_REG_USTATUS + csrno_count) {
         target_ulong val, now;
         int csrno = csrno_map[regid - UC_RISCV_REG_USTATUS];
-#ifdef TARGET_RISCV64
-        CHECK_REG_TYPE(uint64_t);
-        if (csr_access(env, in_context, csrno, &val, *(uint64_t *)value,
+        CHECK_REG_TYPE(target_ulong);
+        if (csr_access(env, in_context, csrno, &val, uc_load_reg_word(value),
                        -1) < 0) {
             if (in_context) {
                 return UC_ERR_ARG; /* not a deprecated register */
             }
             ret = UC_ERR_ARG;
         }
-#else
-        CHECK_REG_TYPE(uint32_t);
-        if (csr_access(env, in_context, csrno, &val, *(uint32_t *)value,
-                       -1) < 0) {
-            if (in_context) {
-                return UC_ERR_ARG; /* not a deprecated register */
-            }
-            ret = UC_ERR_ARG;
-        }
-#endif
         /* A program would follow a change with a fence. */
         if (!in_context && ret == UC_ERR_OK &&
             (csrno == CSR_SATP || csrno == CSR_VSATP || csrno == CSR_HGATP) &&
@@ -293,33 +267,22 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         switch (regid) {
         default:
             break;
-        case UC_RISCV_REG_PC:
-#ifdef TARGET_RISCV64
-            CHECK_REG_TYPE(uint64_t);
-            if (*(uint64_t *)value & 1) {
+        case UC_RISCV_REG_PC: {
+            target_ulong pc;
+
+            CHECK_REG_TYPE(target_ulong);
+            pc = uc_load_reg_word(value);
+            if (pc & 1) {
                 return UC_ERR_ARG;
             }
-            env->pc = *(uint64_t *)value;
-#else
-            CHECK_REG_TYPE(uint32_t);
-            if (*(uint32_t *)value & 1) {
-                return UC_ERR_ARG;
-            }
-            env->pc = *(uint32_t *)value;
-#endif
+            env->pc = pc;
             *setpc = 1;
             break;
+        }
         case UC_RISCV_REG_PRIV:
-#ifdef TARGET_RISCV64
-            CHECK_REG_TYPE(uint64_t);
-            uint64_t val;
-            val = *(uint64_t *)value;
-#else
-            CHECK_REG_TYPE(uint32_t);
-            uint32_t val;
-            val = *(uint32_t *)value;
-#endif
-            ret = reg_write_priv(env, (target_ulong)val);
+            CHECK_REG_TYPE(target_ulong);
+            ret = reg_write_priv(env, uc_load_reg_word(value));
+            break;
         }
     }
 
