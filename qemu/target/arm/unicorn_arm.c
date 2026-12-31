@@ -573,6 +573,38 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     return arm_read_value(env, regid, value, size);
 }
 
+/* Only live engines use these loops. Context batches still check each
+ * register in reg_read and reg_write. Read each ID after the preceding
+ * transfer because an output can alias a later ID. */
+uc_err arm_read_batch(struct uc_struct *uc, const int *regs,
+                      void *const *vals, int count)
+{
+    CPUARMState *env = uc->cpu->env_ptr;
+
+    for (int i = 0; i < count; ++i) {
+        size_t size = SIZE_MAX;
+        uc_err err = arm_read_value(env, regs[i], vals[i], &size);
+        if (err) {
+            return err;
+        }
+    }
+    return UC_ERR_OK;
+}
+
+uc_err arm_read_batch2(struct uc_struct *uc, const int *regs,
+                       void *const *vals, size_t *sizes, int count)
+{
+    CPUARMState *env = uc->cpu->env_ptr;
+
+    for (int i = 0; i < count; ++i) {
+        uc_err err = arm_read_value(env, regs[i], vals[i], sizes + i);
+        if (err) {
+            return err;
+        }
+    }
+    return UC_ERR_OK;
+}
+
 /* ldl_he_p returns int. A word written to wider storage must not
  * sign-extend into the adjacent lane or the high half of a register. */
 static inline uint32_t arm_reg_word(const void *value)
@@ -827,6 +859,39 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     }
 
     return arm_write_value(env, in_context, regid, value, size, setpc);
+}
+
+/* Keep setpc for the whole batch, even when a later write fails. */
+uc_err arm_write_batch(struct uc_struct *uc, const int *regs,
+                       void *const *vals, int count, int *setpc)
+{
+    CPUARMState *env = uc->cpu->env_ptr;
+
+    for (int i = 0; i < count; ++i) {
+        size_t size = SIZE_MAX;
+        uc_err err = arm_write_value(env, false, regs[i], vals[i],
+                                     &size, setpc);
+        if (err) {
+            return err;
+        }
+    }
+    return UC_ERR_OK;
+}
+
+uc_err arm_write_batch2(struct uc_struct *uc, const int *regs,
+                        const void *const *vals, size_t *sizes, int count,
+                        int *setpc)
+{
+    CPUARMState *env = uc->cpu->env_ptr;
+
+    for (int i = 0; i < count; ++i) {
+        uc_err err = arm_write_value(env, false, regs[i], vals[i],
+                                     sizes + i, setpc);
+        if (err) {
+            return err;
+        }
+    }
+    return UC_ERR_OK;
 }
 
 static bool arm_stop_interrupt(struct uc_struct *uc, int intno)
