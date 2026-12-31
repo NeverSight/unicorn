@@ -1,6 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-19: match the public hook ABI. */
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 /* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
+/* Modified by NeverD contributors, 2026-12-30: packed register buffers. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -1383,6 +1384,51 @@ static void test_arm_cp_reg_wildcards(void)
     }
 }
 
+/* Packed S and D writes update only their lanes of Q4. In particular,
+ * the high bit of S16 must not spread into S17. */
+static void test_arm_register_buffers(void)
+{
+    uc_engine *uc;
+    uint32_t word = 0xf1234567, low = 0x8badf00d;
+    uint64_t q[2] = {0x12345678abcdef01ULL, 0x543210fedcba9876ULL};
+    uint64_t high = 0x87654321fedcba98ULL;
+    int regs[] = {UC_ARM_REG_R7, UC_ARM_REG_Q4, UC_ARM_REG_S16, UC_ARM_REG_D9};
+    enum { Count = sizeof(regs) / sizeof(regs[0]) };
+    const size_t sizes[] = {sizeof(word), sizeof(q), sizeof(low), sizeof(high)};
+    union {
+        uint64_t align;
+        unsigned char bytes[sizeof(q) + 2];
+    } buf;
+    unsigned char *p = buf.bytes + 1;
+    const void *values[] = {&word, q, &low, &high};
+    unsigned char expected[sizeof(buf.bytes)];
+
+    OK(uc_open(UC_ARCH_ARM, UC_MODE_ARM, &uc));
+    for (int i = 0; i < Count; i++) {
+        size_t size = sizeof(buf.bytes) - 1;
+
+        memset(buf.bytes, 0x55, sizeof(buf.bytes));
+        memcpy(p, values[i], sizes[i]);
+        memcpy(expected, buf.bytes, sizeof(expected));
+        OK(uc_reg_write2(uc, regs[i], p, &size));
+        TEST_CHECK(size == sizes[i]);
+        TEST_CHECK(!memcmp(buf.bytes, expected, sizeof(expected)));
+    }
+    q[0] = 0x123456788badf00dULL;
+    q[1] = high;
+    for (int i = 0; i < Count; i++) {
+        size_t size = sizeof(buf.bytes) - 1;
+
+        memset(buf.bytes, 0xaa, sizeof(buf.bytes));
+        memcpy(expected, buf.bytes, sizeof(expected));
+        memcpy(expected + 1, values[i], sizes[i]);
+        OK(uc_reg_read2(uc, regs[i], p, &size));
+        TEST_CHECK(size == sizes[i]);
+        TEST_CHECK(!memcmp(buf.bytes, expected, sizeof(expected)));
+    }
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm_context_regs", test_arm_context_regs},
              {"test_arm_nop", test_arm_nop},
              {"test_arm_thumb_sub", test_arm_thumb_sub},
@@ -1422,4 +1468,5 @@ TEST_LIST = {{"test_arm_context_regs", test_arm_context_regs},
              {"test_arm_context_hw_breakpoint", test_arm_context_hw_breakpoint},
              {"test_arm_context_cp_reg", test_arm_context_cp_reg},
              {"test_arm_cp_reg_wildcards", test_arm_cp_reg_wildcards},
+             {"test_arm_register_buffers", test_arm_register_buffers},
              {NULL, NULL}};
