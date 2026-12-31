@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * transfer implicit operands and EFLAGS at their register widths. */
 /* Original implicit AH and explicit REX regressions, 2026-10-05.
  * NeverD contributors; licensed under the Unicorn unit-test terms. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 #define UC_STATUS_VALUE(Name, Value) enum { Name = Value };
 #define UC_STATUS_WIDE_VALUE(Name, Value) static const uint64_t Name = Value;
@@ -33,6 +35,29 @@ static const struct Mode Modes[] = {
 #undef UC_STATUS_MODE
 };
 
+static void write_operand(uc_engine *Engine, const struct Mode *Mode, int Reg,
+                          uint64_t Value)
+{
+    if (Mode->Kind == UC_MODE_16) {
+        uint16_t Low = (uint16_t)Value;
+
+        OK(uc_reg_write(Engine, Reg, &Low));
+    } else {
+        write_word(Engine, Reg, Value, Mode->Kind == UC_MODE_64);
+    }
+}
+
+static uint64_t read_operand(uc_engine *Engine, const struct Mode *Mode, int Reg)
+{
+    if (Mode->Kind == UC_MODE_16) {
+        uint16_t Low = 0;
+
+        OK(uc_reg_read(Engine, Reg, &Low));
+        return Low;
+    }
+    return read_word(Engine, Reg);
+}
+
 static void implicitAH(void)
 {
     const uint8_t Opcodes[] = {LAHF, SAHF};
@@ -57,17 +82,17 @@ static void implicitAH(void)
                         ((SeedAX & ~AHMask) | ((uint64_t)Input << AHShift)) &
                         Mode->Mask;
                     uint64_t SP = SeedSP & Mode->Mask;
-                    uint64_t InputFlags = (Input & 1) ? Flags : Reserved;
-                    OK(uc_reg_write(Engine, Mode->AX, &AX));
-                    OK(uc_reg_write(Engine, Mode->SP, &SP));
+                    uint32_t InputFlags = (Input & 1) ? Flags : Reserved;
+                    write_operand(Engine, Mode, Mode->AX, AX);
+                    write_operand(Engine, Mode, Mode->SP, SP);
                     OK(uc_reg_write(Engine, UC_X86_REG_EFLAGS, &InputFlags));
                     OK(uc_emu_start(Engine, Code, Code + Length, 0,
                                     OneInstruction));
-                    uint64_t ObservedAX = 0, ObservedSP = 0, ObservedPC = 0;
-                    uint64_t ObservedFlags = 0;
-                    OK(uc_reg_read(Engine, Mode->AX, &ObservedAX));
-                    OK(uc_reg_read(Engine, Mode->SP, &ObservedSP));
-                    OK(uc_reg_read(Engine, Mode->PC, &ObservedPC));
+                    uint64_t ObservedAX, ObservedSP, ObservedPC;
+                    uint32_t ObservedFlags = 0;
+                    ObservedAX = read_operand(Engine, Mode, Mode->AX);
+                    ObservedSP = read_operand(Engine, Mode, Mode->SP);
+                    ObservedPC = read_operand(Engine, Mode, Mode->PC);
                     OK(uc_reg_read(Engine, UC_X86_REG_EFLAGS, &ObservedFlags));
                     const uint64_t ExpectedAX =
                         Opcodes[O] == LAHF
@@ -156,7 +181,7 @@ static void unsupportedLongModeFeature(void)
 static void lockedStatusInstructions(void)
 {
     const uint8_t Opcodes[] = {LAHF, SAHF, CMC, CLC, STC};
-    const uint64_t FlagInputs[] = {Reserved, Flags};
+    const uint32_t FlagInputs[] = {Reserved, Flags};
     for (size_t M = 0; M < sizeof(Modes) / sizeof(Modes[0]); ++M) {
         const struct Mode *Mode = &Modes[M];
         uc_engine *Engine = NULL;
@@ -183,9 +208,10 @@ static void lockedStatusInstructions(void)
                          F < sizeof(FlagInputs) / sizeof(FlagInputs[0]); ++F) {
                         uint64_t AX = SeedAX & Mode->Mask;
                         uint64_t SP = SeedSP & Mode->Mask;
-                        uint64_t PC = 0, ObservedFlags = 0;
-                        OK(uc_reg_write(Engine, Mode->AX, &AX));
-                        OK(uc_reg_write(Engine, Mode->SP, &SP));
+                        uint64_t PC;
+                        uint32_t ObservedFlags = 0;
+                        write_operand(Engine, Mode, Mode->AX, AX);
+                        write_operand(Engine, Mode, Mode->SP, SP);
                         OK(uc_reg_write(Engine, UC_X86_REG_EFLAGS,
                                         &FlagInputs[F]));
                         TEST_CHECK(uc_emu_start(Engine, Code, Code + Length, 0,
@@ -193,9 +219,9 @@ static void lockedStatusInstructions(void)
                                    UC_ERR_INSN_INVALID);
                         TEST_MSG(CaseContext, Mode->Kind, P, Opcodes[O],
                                  (unsigned)FlagInputs[F]);
-                        OK(uc_reg_read(Engine, Mode->AX, &AX));
-                        OK(uc_reg_read(Engine, Mode->SP, &SP));
-                        OK(uc_reg_read(Engine, Mode->PC, &PC));
+                        AX = read_operand(Engine, Mode, Mode->AX);
+                        SP = read_operand(Engine, Mode, Mode->SP);
+                        PC = read_operand(Engine, Mode, Mode->PC);
                         OK(uc_reg_read(Engine, UC_X86_REG_EFLAGS,
                                        &ObservedFlags));
                         TEST_CHECK(AX == (SeedAX & Mode->Mask));

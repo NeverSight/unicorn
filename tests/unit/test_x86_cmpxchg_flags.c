@@ -1,6 +1,9 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * size the register operands and encode both RAM and device images. */
 /* Original CMPXCHG8B and CMPXCHG16B tests, NeverD contributors,
  * 2026-12-25. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
+#include "test_word.h"
 
 /* CMPXCHG8B and CMPXCHG16B set ZF and leave the other flags alone. The helper
  * computes them all from the last instruction that set them, and used to take
@@ -34,9 +37,10 @@ static void test_x86_cmpxchg_flags(void)
     static const uint32_t operands[][2] = {
         {1, 2}, {2, 1},    {0x80000000, 1}, {0x7fffffff, 0xffffffff},
         {5, 5}, {0x10, 1}, {0, 0x80000000}};
-    const uint64_t armed = 0x402;
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const bool wide = cases[i].mode == UC_MODE_64;
+        const size_t half = cases[i].size / 2;
         uc_engine *uc;
 
         OK(uc_open(UC_ARCH_X86, cases[i].mode, &uc));
@@ -47,17 +51,15 @@ static void test_x86_cmpxchg_flags(void)
         OK(uc_mem_write(uc, Before, before, sizeof(before)));
         /* A breakpoint that is armed keeps cold code out of the interpreter,
          * which stores the flags of each instruction. */
-        OK(uc_reg_write(uc, UC_X86_REG_DR7, &armed));
+        write_word(uc, UC_X86_REG_DR7, 0x402, wide);
         for (unsigned k = 0; k < 16 * 7; k++) {
             const bool equal = k & 1;
             const uint8_t memory[16] = {1, 2, 3, 4, 5, 6, 7, 8};
             uint32_t ecx = operands[k / 16][0], ebp = operands[k / 16][1];
             uint32_t flags = 0, expected = 0, esi = Data;
-            uint64_t low = 0, high = 0;
+            uint64_t low = load_x86_le(memory, half) + !equal;
+            uint64_t high = load_x86_le(memory + half, half);
 
-            memcpy(&low, memory, cases[i].size / 2);
-            memcpy(&high, memory + cases[i].size / 2, cases[i].size / 2);
-            low += !equal;
             OK(uc_mem_write(uc, Data, memory, sizeof(memory)));
             OK(uc_reg_write(uc, UC_X86_REG_ESI, &esi));
             OK(uc_reg_write(uc, UC_X86_REG_EBP, &ebp));
@@ -68,14 +70,8 @@ static void test_x86_cmpxchg_flags(void)
             expected = (expected & ~ZF) | (equal ? ZF : 0);
             OK(uc_emu_start(uc, Before + (k & 2), Before + (k & 2) + 2, 0, 0));
             OK(uc_reg_write(uc, UC_X86_REG_ECX, &ecx));
-            OK(uc_reg_write(uc,
-                            cases[i].mode == UC_MODE_64 ? UC_X86_REG_RAX
-                                                        : UC_X86_REG_EAX,
-                            &low));
-            OK(uc_reg_write(uc,
-                            cases[i].mode == UC_MODE_64 ? UC_X86_REG_RDX
-                                                        : UC_X86_REG_EDX,
-                            &high));
+            write_word(uc, wide ? UC_X86_REG_RAX : UC_X86_REG_EAX, low, wide);
+            write_word(uc, wide ? UC_X86_REG_RDX : UC_X86_REG_EDX, high, wide);
             OK(uc_emu_start(uc, Code, Code + cases[i].length, 0, 0));
             OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
             TEST_CHECK(flags == expected);
@@ -172,7 +168,7 @@ static void test_x86_cmpxchg_pairs(void)
         OK(uc_mem_map(uc, Code, 0x1000, UC_PROT_ALL));
         OK(uc_mem_map(uc, Data, 0x1000, UC_PROT_ALL));
         OK(uc_mem_write(uc, Code, code[wide], sizeof(code[wide])));
-        OK(uc_mem_write(uc, Data, old, sizeof(old)));
+        OK(WRITE_VALUES(uc, Data, old, sizeof(old)));
         for (k = 0; k < 4; k++) {
             OK(uc_reg_write(uc, ids[k], &in[k]));
         }
@@ -190,7 +186,7 @@ static void test_x86_cmpxchg_pairs(void)
         for (k = 0; k < 4; k++) {
             OK(uc_reg_read(uc, ids[k], &out[k]));
         }
-        OK(uc_mem_read(uc, Data, memory, sizeof(memory)));
+        OK(READ_VALUES(uc, Data, memory, sizeof(memory)));
         TEST_CHECK(a.interrupt == -1 && !memcmp(out, wanted, sizeof(out)) &&
                    !memcmp(memory, stored, sizeof(memory)));
         TEST_MSG("%d: %llx %llx %llx %llx, memory %llx %llx", i,
@@ -229,7 +225,7 @@ static void test_x86_cmpxchg_pairs(void)
 /* The two halves of the operand, in memory or in a device, and the access at
  * which the run is stopped. */
 typedef struct {
-    uint64_t half[2];
+    uint64_t half[2]; /* little-endian device image */
     int count, stop_at;
 } Stopped;
 
@@ -255,7 +251,7 @@ static uint64_t device_read(uc_engine *uc, uint64_t offset, unsigned size,
 
     count_access(uc, s);
     if (offset + size <= sizeof(s->half)) {
-        memcpy(&value, (const char *)s->half + offset, size);
+        value = load_x86_le((const uint8_t *)s->half + offset, size);
     }
     return value;
 }
@@ -267,7 +263,7 @@ static void device_write(uc_engine *uc, uint64_t offset, unsigned size,
 
     count_access(uc, s);
     if (offset + size <= sizeof(s->half)) {
-        memcpy((char *)s->half + offset, &value, size);
+        store_x86_le((uint8_t *)s->half + offset, size, value);
     }
 }
 
@@ -299,7 +295,7 @@ static void test_x86_cmpxchg_pairs_stopped(void)
             uint64_t rax = old[0], rdx = old[1], rbx = new[0], rcx = new[1];
             uint64_t rsi = at, exits = 0x7ffffff0, pc, first[2], memory[2];
             uint64_t wanted[2] = {new[0], new[1]};
-            Stopped s = {{old[0], old[1]}, 0, stop};
+            Stopped s = {{LEINT64(old[0]), LEINT64(old[1])}, 0, stop};
             uc_engine *uc;
             uc_hook hook;
             uint32_t flags = 0;
@@ -323,7 +319,7 @@ static void test_x86_cmpxchg_pairs_stopped(void)
             OK(uc_mem_map(uc, Data, 0x1000, UC_PROT_ALL));
             OK(uc_mem_write(uc, Code, insns[insn].code, insns[insn].size));
             OK(uc_mem_write(uc, Code + insns[insn].size, &hlt, 1));
-            OK(uc_mem_write(uc, Data, old, sizeof(old)));
+            OK(WRITE_VALUES(uc, Data, old, sizeof(old)));
             if (device) {
                 OK(uc_mmio_map(uc, at, 0x1000, device_read, &s, device_write,
                                &s));
@@ -343,7 +339,8 @@ static void test_x86_cmpxchg_pairs_stopped(void)
             OK(uc_emu_start(uc, Code, translated ? exits : behind, 0, 0));
             OK(uc_reg_read(uc, UC_X86_REG_RIP, &pc));
             OK(uc_mem_read(uc, Data, memory, sizeof(memory)));
-            memcpy(first, device ? s.half : memory, sizeof(first));
+            copy_x86_groups(first, device ? s.half : memory, sizeof(first),
+                            sizeof(first[0]), 1);
             TEST_CHECK(pc == Code ? stop < half + !device &&
                                         !memcmp(first, old, sizeof(old))
                                   : pc == Code + insns[insn].size &&
@@ -356,7 +353,8 @@ static void test_x86_cmpxchg_pairs_stopped(void)
             OK(uc_emu_start(uc, pc, translated ? exits : behind, 0, 0));
             OK(uc_reg_read(uc, UC_X86_REG_EFLAGS, &flags));
             OK(uc_mem_read(uc, Data, memory, sizeof(memory)));
-            memcpy(first, device ? s.half : memory, sizeof(first));
+            copy_x86_groups(first, device ? s.half : memory, sizeof(first),
+                            sizeof(first[0]), 1);
             TEST_CHECK(!memcmp(first, wanted, sizeof(wanted)) &&
                        (flags >> 6 & 1) == equal);
             TEST_MSG("%d, stop at %d: flags %x, %llx %llx in the end", i, stop,
