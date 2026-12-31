@@ -39,6 +39,7 @@
 /* Modified by NeverD contributors, 2026-12-30: honor PC changes in the
  * successful prefix of a register batch. */
 /* Modified by NeverD contributors, 2026-12-30: live AArch64 register writes. */
+/* Modified by NeverD contributors, 2026-12-31: ARM register batches. */
 
 #include "unicorn/unicorn.h"
 #if defined(UNICORN_HAS_OSXKERNEL)
@@ -682,6 +683,13 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
         return err;
     }
 #endif
+#ifdef UNICORN_HAS_ARM
+    if (uc->arch == UC_ARCH_ARM) {
+        uc_err err = arm_read_batch(uc, regs, vals, count);
+        restore_jit_state(uc);
+        return err;
+    }
+#endif
     reg_read_t reg_read = uc->reg_read;
     void *env = uc->cpu->env_ptr;
     int mode = uc->mode;
@@ -743,6 +751,12 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
         return finish_batch_write(uc, setpc, err);
     }
 #endif
+#ifdef UNICORN_HAS_ARM
+    if (uc->arch == UC_ARCH_ARM) {
+        err = arm_write_batch(uc, regs, vals, count, &setpc);
+        return finish_batch_write(uc, setpc, err);
+    }
+#endif
     reg_write_t reg_write = uc->reg_write;
     void *env = uc->cpu->env_ptr;
     int mode = uc->mode;
@@ -765,6 +779,13 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
                           size_t *sizes, int count)
 {
     UC_INIT_READ(uc);
+#ifdef UNICORN_HAS_ARM
+    if (uc->arch == UC_ARCH_ARM) {
+        uc_err err = arm_read_batch2(uc, regs, vals, sizes, count);
+        restore_jit_state(uc);
+        return err;
+    }
+#endif
     reg_read_t reg_read = uc->reg_read;
     void *env = uc->cpu->env_ptr;
     int mode = uc->mode;
@@ -799,6 +820,12 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
 #ifdef UNICORN_HAS_ARM64
     if (uc->arch == UC_ARCH_ARM64) {
         err = arm64_write_batch2(uc, regs, vals, sizes, count, &setpc);
+        return finish_batch_write(uc, setpc, err);
+    }
+#endif
+#ifdef UNICORN_HAS_ARM
+    if (uc->arch == UC_ARCH_ARM) {
+        err = arm_write_batch2(uc, regs, vals, sizes, count, &setpc);
         return finish_batch_write(uc, setpc, err);
     }
 #endif
