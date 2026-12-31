@@ -15,6 +15,8 @@
  * Modified by NeverD contributors, 2026-12-30: packed register values and
  * live AArch64 register writes and reads, including CPACR_EL1 width. */
 
+/* Modified by NeverD contributors, 2026-12-31:
+ * skip unused SVE state in repeated context transfers. */
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
 #include "sysemu/cpus.h"
@@ -725,9 +727,34 @@ static size_t arm64_context_size(struct uc_struct *uc)
     return sizeof(CPUARMState);
 }
 
+/* Before any SVE code or state has reached the CPU, only the low
+ * 128 bits of each Z register can hold data. The first save still
+ * initializes the whole image, including predicates and upper lanes. */
+static inline void arm64_context_copy(CPUARMState *to, const CPUARMState *from,
+                                      bool narrow)
+{
+    const size_t after = offsetof(CPUARMState, vfp.qc);
+
+    if (!narrow) {
+        memcpy(to, from, CONTEXT_COPYSIZE);
+        return;
+    }
+    /* Let libc choose the copy routine for the fixed-size prefix. */
+    memmove(to, from, offsetof(CPUARMState, vfp.zregs));
+    for (size_t i = 0; i < ARRAY_SIZE(from->vfp.zregs); i++) {
+        memcpy(&to->vfp.zregs[i], &from->vfp.zregs[i], 16);
+    }
+    memcpy((char *)to + after, (const char *)from + after,
+           CONTEXT_COPYSIZE - after);
+}
+
 static uc_err arm64_context_save(struct uc_struct *uc, uc_context *context)
 {
-    memcpy(context->data, uc->cpu->env_ptr, CONTEXT_COPYSIZE);
+    ARMCPU *cpu = ARM_CPU(uc->cpu);
+
+    arm64_context_copy((CPUARMState *)context->data, &cpu->env,
+                       context->cleared && !cpu->sve_state_used);
+    context->cleared = !cpu->sve_state_used;
     memset(context->data + CONTEXT_COPYSIZE, 0,
            sizeof(CPUARMState) - CONTEXT_COPYSIZE);
     return UC_ERR_OK;
@@ -735,11 +762,18 @@ static uc_err arm64_context_save(struct uc_struct *uc, uc_context *context)
 
 static uc_err arm64_context_restore(struct uc_struct *uc, uc_context *context)
 {
-    CPUARMState *env = uc->cpu->env_ptr;
+    ARMCPU *cpu = ARM_CPU(uc->cpu);
+    CPUARMState *env = &cpu->env;
     const bool same =
         uc_arm_same_translation(env, (const CPUARMState *)context->data);
 
-    memcpy(env, context->data, CONTEXT_COPYSIZE);
+    /* An image from another CPU can carry SVE state even if this CPU
+     * has never translated an SVE instruction. */
+    if (!context->cleared) {
+        cpu->sve_state_used = true;
+    }
+    arm64_context_copy(env, (const CPUARMState *)context->data,
+                       !cpu->sve_state_used);
     if (!same) {
         tlb_flush(uc->cpu);
     }
@@ -747,7 +781,7 @@ static uc_err arm64_context_restore(struct uc_struct *uc, uc_context *context)
     // The restored debug registers may enable different hardware breakpoints
     // than the ones currently inserted, so rebuild them like QEMU does after
     // loading a VM state.
-    hw_breakpoint_update_all(ARM_CPU(uc->cpu));
+    hw_breakpoint_update_all(cpu);
     /* for context register writes, which leave the hflags */
     arm_rebuild_hflags(env);
     return UC_ERR_OK;

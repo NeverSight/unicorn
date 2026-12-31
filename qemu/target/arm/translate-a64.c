@@ -31,6 +31,8 @@
  * register above a V register that is written.
  * Modified by NeverD contributors, 2026-12-30: rounding mode after
  * converting a floating-point value to fixed point. */
+/* Modified by NeverD contributors, 2026-12-31:
+ * account for SVE state when translating a block. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -14826,6 +14828,8 @@ static void disas_a64_insn(CPUARMState *env, DisasContext *s)
         unallocated_encoding(s);
         break;
     case 0x2:
+        /* A cached block can run after any number of context restores. */
+        s->cpu->sve_state_used = true;
         if (!dc_isar_feature(aa64_sve, s) || !disas_sve(s, insn)) {
             unallocated_encoding(s);
         }
