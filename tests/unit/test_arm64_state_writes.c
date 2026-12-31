@@ -1,6 +1,7 @@
 /* Original AArch64 state write regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
 /* Modified by NeverD contributors, 2026-12-26: breakpoints of the API. */
+/* Modified by NeverD contributors, 2026-12-31: restored breakpoints. */
 /* Modified by NeverD contributors, 2026-12-27: ordered register reads. */
 /* Modified by NeverD contributors, 2026-12-30: bytes and register widths. */
 #include "test_arm_values.h"
@@ -207,7 +208,17 @@ struct breakpoint_calls {
     unsigned count;
     uint32_t number;
     uint64_t pc;
+    unsigned slot;
+    unsigned blocks;
 };
+
+static void on_debug_block(uc_engine *uc, uint64_t pc, uint32_t size,
+                           void *user_data)
+{
+    struct breakpoint_calls *calls = user_data;
+
+    calls->blocks++;
+}
 
 static void on_breakpoint(uc_engine *uc, uint32_t number, void *user_data)
 {
@@ -216,7 +227,7 @@ static void on_breakpoint(uc_engine *uc, uint32_t number, void *user_data)
     calls->count++;
     calls->number = number;
     calls->pc = arm_read_gpr(uc, calls->row->arch, calls->row->pc);
-    write_debug(uc, calls->row, 0, 5, 0);
+    write_debug(uc, calls->row, calls->slot, 5, 0);
     if (calls->count > 3) {
         OK(uc_emu_stop(uc));
     }
@@ -225,14 +236,19 @@ static void on_breakpoint(uc_engine *uc, uint32_t number, void *user_data)
 static void test_arm_api_arms_breakpoint(void)
 {
     enum { Count = 6, At = 3, PrefetchAbort = 3, Stop = 0x1e6 };
+    enum { DirectOn, DirectOff, DirectClear, RestoreOn, RestoreOff, Ways };
 
     for (size_t i = 0; i < 2; i++) {
         const struct debug_registers *row = &debug_registers[i];
         const uint32_t at = (uint32_t)code_start + 4 * At;
 
-        /* It is there, or never enabled, or taken away again. */
-        for (unsigned way = 0; way < 3; way++) {
-            struct breakpoint_calls calls = {row, 0, 0, 0};
+        /* Direct writes to slot zero, then restore slot one both ways. */
+        for (unsigned way = 0; way < Ways; way++) {
+            const bool restore = way == RestoreOn || way == RestoreOff;
+            const unsigned slot = restore ? 1 : 0;
+            const bool armed = way == DirectOn || way == RestoreOn;
+            unsigned first_blocks = 0;
+            struct breakpoint_calls calls = {.row = row, .slot = slot};
             uint64_t counter, zero = 0;
             uc_engine *uc;
             uc_hook hook;
@@ -248,6 +264,10 @@ static void test_arm_api_arms_breakpoint(void)
             OK(uc_reg_write(uc, row->counter, &zero));
             OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_breakpoint, &calls, 1,
                            0));
+            if (way == RestoreOff) {
+                OK(uc_hook_add(uc, &hook, UC_HOOK_BLOCK, on_debug_block, &calls,
+                               1, 0));
+            }
             /* MDSCR.MDE and KDE, and PSTATE.D for AArch64 */
             write_debug(uc, row, 2, 2, 0xa000);
             if (row->arch == UC_ARCH_ARM64) {
@@ -257,16 +277,26 @@ static void test_arm_api_arms_breakpoint(void)
                 state &= ~0x200u;
                 OK(uc_reg_write(uc, UC_ARM64_REG_PSTATE, &state));
             }
-            write_debug(uc, row, 0, 4, at);
-            write_debug(uc, row, 0, 5, Stop | (way != 1));
-            if (way == 2) {
-                write_debug(uc, row, 0, 5, Stop);
+            write_debug(uc, row, slot, 4, at);
+            if (restore) {
+                uc_context *ctx;
+
+                OK(uc_context_alloc(uc, &ctx));
+                write_debug(uc, row, slot, 5, armed ? Stop | 1 : 0);
+                OK(uc_context_save(uc, ctx));
+                write_debug(uc, row, slot, 5, armed ? 0 : Stop | 1);
+                OK(uc_context_restore(uc, ctx));
+                OK(uc_context_free(ctx));
+            } else {
+                write_debug(uc, row, slot, 5, Stop | (way != DirectOff));
+                if (way == DirectClear) {
+                    write_debug(uc, row, slot, 5, Stop);
+                }
             }
             /* Blocks that are there already are made anew as well. */
             for (unsigned again = 0; again < 2; again++) {
-                const bool armed = way == 0;
-
                 calls.count = 0;
+                calls.blocks = 0;
                 OK(uc_reg_write(uc, row->counter, &zero));
                 OK(uc_emu_start(uc, code_start, code_start + 4 * Count, 0, 0));
                 counter = arm_read_gpr(uc, row->arch, row->counter);
@@ -277,7 +307,17 @@ static void test_arm_api_arms_breakpoint(void)
                          "the last is %u at %llx",
                          row->name, way, again, (unsigned)counter, calls.count,
                          calls.number, (unsigned long long)calls.pc);
-                write_debug(uc, row, 0, 5, Stop | armed);
+                /* A stale breakpoint still splits the first run even
+                 * if the restored control suppresses its exception.
+                 * The direct write below disables it for the next run. */
+                if (!again) {
+                    first_blocks = calls.blocks;
+                } else if (way == RestoreOff) {
+                    TEST_CHECK(first_blocks == calls.blocks);
+                    TEST_MSG("%s: %u blocks after restore, %u after write",
+                             row->name, first_blocks, calls.blocks);
+                }
+                write_debug(uc, row, slot, 5, Stop | armed);
             }
             OK(uc_close(uc));
         }

@@ -34,6 +34,8 @@
    Modified by NeverD contributors, 2026-12-30: CNTHCTL register width
    and the FPCR and FPSR views of FPSCR. */
 
+/* Modified by NeverD contributors, 2026-12-31:
+ * record possible SVE state outside the saved CPU image. */
 #ifndef ARM_CPU_H
 #define ARM_CPU_H
 
@@ -940,6 +942,12 @@ struct ARMCPU {
 
     /* Used to synchronize KVM and QEMU in-kernel device levels */
     uint8_t device_irq_level;
+
+#ifdef TARGET_AARCH64
+    /* Once an SVE instruction has been translated, even an older context
+     * can resume at it. Restoring a context must never clear this flag. */
+    bool sve_state_used;
+#endif
 
     /* Used to set the maximum vector length the cpu will support.  */
     uint32_t sve_max_vq;

@@ -2,6 +2,7 @@
  * after the Arm Architecture Reference Manual, NeverD contributors,
  * 2026-12-27. Licensed under the same terms as the Unicorn unit tests. */
 /* Modified by NeverD contributors, 2026-12-30: bytes and register widths. */
+/* Modified by NeverD contributors, 2026-12-31: SVE context transfers. */
 #include "test_arm_values.h"
 #include <time.h>
 
@@ -1826,6 +1827,80 @@ static uc_engine *open_sve(int quads)
     return uc;
 }
 
+/* Store all of Z31 and P15, including the bits outside the register API. */
+static void check_sve_context(uc_engine *uc, uint8_t low, uint8_t upper)
+{
+    uint8_t z[256], p[32];
+    Taken taken;
+
+    memset(z, 0x55, sizeof(z));
+    memset(p, 0x55, sizeof(p));
+    OK(uc_mem_write(uc, Data, z, sizeof(z)));
+    OK(uc_mem_write(uc, Data + 0x1000, p, sizeof(p)));
+    /* str z31, [x1]; str p15, [x2] */
+    taken = RUN(uc, 0xe580403f, 0xe580004f);
+    TEST_ASSERT(!taken.calls);
+    OK(uc_mem_read(uc, Data, z, sizeof(z)));
+    OK(uc_mem_read(uc, Data + 0x1000, p, sizeof(p)));
+    for (size_t i = 0; i < sizeof(z); i++) {
+        TEST_ASSERT_(z[i] == (i < 16 ? low : upper), "Z31 byte %zu", i);
+    }
+    for (size_t i = 0; i < sizeof(p); i++) {
+        TEST_ASSERT_(p[i] == upper, "P15 byte %zu", i);
+    }
+}
+
+static void test_arm64_sve_context_reuse(void)
+{
+    uc_engine *a = open_sve(16);
+    uc_engine *b = open_sve(16);
+    uc_engine *c = open_sve(16);
+    uc_context *image, *copy;
+    uint64_t q[2];
+    const uint32_t fill[] = {0x2538dfff, 0x2518e3ef};
+    uint64_t saved[2];
+
+    /* Only B executes SVE instructions before the first transfer. */
+    OK(uc_context_alloc(a, &image));
+    OK(uc_context_alloc(a, &copy));
+    OK(uc_context_save(a, image));
+    OK(uc_context_save(a, copy));
+    memset(q, 0xaa, sizeof(q));
+    OK(uc_reg_write(a, UC_ARM64_REG_Q31, q));
+    OK(uc_context_save(a, image));
+    OK(uc_context_restore(c, image));
+    OK(uc_reg_read(c, UC_ARM64_REG_Q31, saved));
+    TEST_CHECK(!memcmp(saved, q, sizeof(q)));
+
+    /* Translate once, restore an earlier state, then run the block again.
+     * dup z31.b, #-1; ptrue p15.b */
+    arm_write_words(b, Code, fill, COUNT(fill));
+    OK(uc_emu_start(b, Code, Code + sizeof(fill), 0, 0));
+    OK(uc_context_restore(b, copy));
+    OK(uc_emu_start(b, Code, Code + sizeof(fill), 0, 0));
+
+    /* A used bank must overwrite an empty one, even on a CPU that
+     * has never translated an SVE instruction. */
+    OK(uc_context_save(b, image));
+    OK(uc_context_restore(c, image));
+    OK(uc_context_save(c, copy));
+    memset(q, 0x33, sizeof(q));
+    OK(uc_context_reg_write(copy, UC_ARM64_REG_Q31, q));
+    OK(uc_context_restore(b, copy));
+    check_sve_context(b, 0x33, 0xff);
+    check_sve_context(c, 0xff, 0xff);
+
+    /* Reusing the image in the opposite direction clears both banks. */
+    OK(uc_context_save(a, image));
+    OK(uc_context_restore(c, image));
+    check_sve_context(c, 0xaa, 0);
+    OK(uc_context_free(copy));
+    OK(uc_context_free(image));
+    OK(uc_close(c));
+    OK(uc_close(b));
+    OK(uc_close(a));
+}
+
 /* An instruction that writes a V register clears what the Z register has above
  * its 128 bits. */
 static void test_arm64_upper_parts(void)
@@ -2140,6 +2215,7 @@ TEST_LIST = {
     {"test_arm64_timers", test_arm64_timers},
     {"test_arm64_timer_wait", test_arm64_timer_wait},
     {"test_arm64_timer_offset", test_arm64_timer_offset},
+    {"test_arm64_sve_context_reuse", test_arm64_sve_context_reuse},
     {"test_arm64_upper_parts", test_arm64_upper_parts},
     {"test_arm64_predicate_permutations", test_arm64_predicate_permutations},
     {"test_arm64_pending_step", test_arm64_pending_step},
