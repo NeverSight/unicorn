@@ -18,6 +18,8 @@
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
+/* Modified by NeverD contributors, 2026-12-31:
+ * account for writes to inactive thread contexts. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -386,7 +388,7 @@ void sync_c0_status(CPUMIPSState *env, CPUMIPSState *cpu, int tc)
     if (tc == cpu->current_tc) {
         tcst = &cpu->active_tc.CP0_TCStatus;
     } else {
-        tcst = &cpu->tcs[tc].CP0_TCStatus;
+        tcst = &mips_writable_tc(cpu, tc)->CP0_TCStatus;
     }
 
     *tcst &= ~mask;

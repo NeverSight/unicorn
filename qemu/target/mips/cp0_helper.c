@@ -21,6 +21,8 @@
  */
 /* Modified by NeverD contributors, 2026-12-26: RDPGPR and WRPGPR. */
 
+/* Modified by NeverD contributors, 2026-12-31:
+ * account for writes to inactive thread contexts. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "internal.h"
@@ -199,7 +201,7 @@ static void sync_c0_entryhi(CPUMIPSState *cpu, int tc)
     if (tc == cpu->current_tc) {
         tcst = &cpu->active_tc.CP0_TCStatus;
     } else {
-        tcst = &cpu->tcs[tc].CP0_TCStatus;
+        tcst = &mips_writable_tc(cpu, tc)->CP0_TCStatus;
     }
 
     *tcst &= ~cpu->CP0_EntryHi_ASID_mask;
@@ -699,7 +701,7 @@ void helper_mttc0_tcstatus(CPUMIPSState *env, target_ulong arg1)
     if (other_tc == other->current_tc) {
         other->active_tc.CP0_TCStatus = arg1;
     } else {
-        other->tcs[other_tc].CP0_TCStatus = arg1;
+        mips_writable_tc(other, other_tc)->CP0_TCStatus = arg1;
     }
     sync_c0_tcstatus(other, other_tc, arg1);
 }
@@ -731,7 +733,7 @@ void helper_mttc0_tcbind(CPUMIPSState *env, target_ulong arg1)
         other->active_tc.CP0_TCBind = newval;
     } else {
         newval = (other->tcs[other_tc].CP0_TCBind & ~mask) | (arg1 & mask);
-        other->tcs[other_tc].CP0_TCBind = newval;
+        mips_writable_tc(other, other_tc)->CP0_TCBind = newval;
     }
 }
 
@@ -756,8 +758,10 @@ void helper_mttc0_tcrestart(CPUMIPSState *env, target_ulong arg1)
         other->lladdr = 0;
         /* MIPS16 not implemented. */
     } else {
-        other->tcs[other_tc].PC = arg1;
-        other->tcs[other_tc].CP0_TCStatus &= ~(1 << CP0TCSt_TDS);
+        TCState *tc = mips_writable_tc(other, other_tc);
+
+        tc->PC = arg1;
+        tc->CP0_TCStatus &= ~(1 << CP0TCSt_TDS);
         other->CP0_LLAddr = 0;
         other->lladdr = 0;
         /* MIPS16 not implemented. */
@@ -789,7 +793,7 @@ void helper_mttc0_tchalt(CPUMIPSState *env, target_ulong arg1)
     if (other_tc == other->current_tc) {
         other->active_tc.CP0_TCHalt = arg1;
     } else {
-        other->tcs[other_tc].CP0_TCHalt = arg1;
+        mips_writable_tc(other, other_tc)->CP0_TCHalt = arg1;
     }
 
     if (arg1 & 1) {
@@ -812,7 +816,7 @@ void helper_mttc0_tccontext(CPUMIPSState *env, target_ulong arg1)
     if (other_tc == other->current_tc) {
         other->active_tc.CP0_TCContext = arg1;
     } else {
-        other->tcs[other_tc].CP0_TCContext = arg1;
+        mips_writable_tc(other, other_tc)->CP0_TCContext = arg1;
     }
 }
 
@@ -829,7 +833,7 @@ void helper_mttc0_tcschedule(CPUMIPSState *env, target_ulong arg1)
     if (other_tc == other->current_tc) {
         other->active_tc.CP0_TCSchedule = arg1;
     } else {
-        other->tcs[other_tc].CP0_TCSchedule = arg1;
+        mips_writable_tc(other, other_tc)->CP0_TCSchedule = arg1;
     }
 }
 
@@ -846,7 +850,7 @@ void helper_mttc0_tcschefback(CPUMIPSState *env, target_ulong arg1)
     if (other_tc == other->current_tc) {
         other->active_tc.CP0_TCScheFBack = arg1;
     } else {
-        other->tcs[other_tc].CP0_TCScheFBack = arg1;
+        mips_writable_tc(other, other_tc)->CP0_TCScheFBack = arg1;
     }
 }
 
@@ -1237,7 +1241,8 @@ static target_ulong *previous_gpr(CPUMIPSState *env, uint32_t reg)
 {
     const unsigned set = (env->CP0_SRSCtl >> CP0SRSCtl_PSS) & 0xf;
 
-    return set ? &env->tcs[set].gpr[reg] : &env->active_tc.gpr[reg];
+    return set ? &mips_writable_tc(env, set)->gpr[reg]
+               : &env->active_tc.gpr[reg];
 }
 
 target_ulong helper_rdpgpr(CPUMIPSState *env, uint32_t reg)
@@ -1452,7 +1457,7 @@ void helper_mttc0_debug(CPUMIPSState *env, target_ulong arg1)
     if (other_tc == other->current_tc) {
         other->active_tc.CP0_Debug_tcstatus = val;
     } else {
-        other->tcs[other_tc].CP0_Debug_tcstatus = val;
+        mips_writable_tc(other, other_tc)->CP0_Debug_tcstatus = val;
     }
     other->CP0_Debug = (other->CP0_Debug &
                      ((1 << CP0DB_SSt) | (1 << CP0DB_Halt))) |
@@ -1577,7 +1582,7 @@ void helper_mttgpr(CPUMIPSState *env, target_ulong arg1, uint32_t sel)
     if (other_tc == other->current_tc) {
         other->active_tc.gpr[sel] = arg1;
     } else {
-        other->tcs[other_tc].gpr[sel] = arg1;
+        mips_writable_tc(other, other_tc)->gpr[sel] = arg1;
     }
 }
 
@@ -1589,7 +1594,7 @@ void helper_mttlo(CPUMIPSState *env, target_ulong arg1, uint32_t sel)
     if (other_tc == other->current_tc) {
         other->active_tc.LO[sel] = arg1;
     } else {
-        other->tcs[other_tc].LO[sel] = arg1;
+        mips_writable_tc(other, other_tc)->LO[sel] = arg1;
     }
 }
 
@@ -1601,7 +1606,7 @@ void helper_mtthi(CPUMIPSState *env, target_ulong arg1, uint32_t sel)
     if (other_tc == other->current_tc) {
         other->active_tc.HI[sel] = arg1;
     } else {
-        other->tcs[other_tc].HI[sel] = arg1;
+        mips_writable_tc(other, other_tc)->HI[sel] = arg1;
     }
 }
 
@@ -1613,7 +1618,7 @@ void helper_mttacx(CPUMIPSState *env, target_ulong arg1, uint32_t sel)
     if (other_tc == other->current_tc) {
         other->active_tc.ACX[sel] = arg1;
     } else {
-        other->tcs[other_tc].ACX[sel] = arg1;
+        mips_writable_tc(other, other_tc)->ACX[sel] = arg1;
     }
 }
 
@@ -1625,7 +1630,7 @@ void helper_mttdsp(CPUMIPSState *env, target_ulong arg1)
     if (other_tc == other->current_tc) {
         other->active_tc.DSPControl = arg1;
     } else {
-        other->tcs[other_tc].DSPControl = arg1;
+        mips_writable_tc(other, other_tc)->DSPControl = arg1;
     }
 }
 

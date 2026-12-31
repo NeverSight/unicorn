@@ -3,6 +3,8 @@
  * by the target of its branch; cpu_mips_end_syscall.
  * Modified by NeverD contributors, 2026-12-27: the state begins at a cache
  * line. */
+/* Modified by NeverD contributors, 2026-12-31:
+ * track when the inactive thread contexts are still zero. */
 #ifndef MIPS_CPU_H
 #define MIPS_CPU_H
 
@@ -530,7 +532,8 @@ struct CPUMIPSState {
     CPUMIPSFPUContext active_fpu;
 
     uint32_t current_tc;
-    uint32_t current_fpu;
+    /* Use the former current_fpu slot. There is only one FPU. */
+    bool tcs_zero;
 
     uint32_t SEGBITS;
     uint32_t PABITS;
@@ -1128,6 +1131,14 @@ struct CPUMIPSState {
     // Unicorn engine
     struct uc_struct *uc;
 };
+
+/* Inactive thread contexts also hold the shadow register sets. Invalidate
+ * the zero-state shortcut before exposing a writable reference to one. */
+static inline TCState *mips_writable_tc(CPUMIPSState *env, unsigned tc)
+{
+    env->tcs_zero = false;
+    return &env->tcs[tc];
+}
 
 /**
  * MIPSCPU:

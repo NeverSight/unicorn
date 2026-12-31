@@ -45,6 +45,8 @@
  * Modified by NeverD contributors, 2026-12-29: code is read by the
  * translator's functions. */
 
+/* Modified by NeverD contributors, 2026-12-31:
+ * record zeroed thread contexts at reset. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "internal.h"
@@ -31719,6 +31721,9 @@ void cpu_state_reset(CPUMIPSState *env)
             env->active_tc.CP0_TCStatus = (1 << CP0TCSt_A);
             env->tcs[0].CP0_TCStatus = (1 << CP0TCSt_A);
         }
+    } else {
+        /* Reset cleared the entire bank and no MT state was installed. */
+        env->tcs_zero = true;
     }
 
     if (env->CP0_Config1 & (1 << CP0C1_FP)) {
