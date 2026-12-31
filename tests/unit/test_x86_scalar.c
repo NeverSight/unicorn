@@ -2,7 +2,8 @@
  * Exercise the same scalar programs with and without instrumentation.
  */
 /* Modified by NeverD contributors, 2026-12-30: overlapping batch IDs. */
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-31: portable scalar inputs. */
+#include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
 
@@ -16,6 +17,13 @@ static uint64_t read_reg(uc_engine *uc, int reg, bool wide)
     uint32_t value = 0;
     OK(uc_reg_read(uc, reg, &value));
     return value;
+}
+
+static void write_reg(uc_engine *uc, int reg, uint64_t value, bool wide)
+{
+    const uint32_t low = (uint32_t)value;
+
+    OK(uc_reg_write(uc, reg, wide ? (const void *)&value : &low));
 }
 
 static void unreachable_block(uc_engine *uc, uint64_t pc, uint32_t size,
@@ -1725,8 +1733,8 @@ static void check_filter(const uint8_t *code, unsigned size, bool wide,
                 OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, count_access,
                                &writes[j], Output, Output + Page - 1));
             }
-            OK(uc_reg_write(uc, regs[0], &seed));
-            OK(uc_reg_write(uc, regs[1], &count));
+            write_reg(uc, regs[0], seed, wide);
+            write_reg(uc, regs[1], count, wide);
             OK(uc_reg_write(uc, UC_X86_REG_EDI, &ptr));
             OK(uc_reg_write(uc, UC_X86_REG_ESI, &end));
             OK(uc_reg_write(uc, UC_X86_REG_EBX, &base));
@@ -2659,7 +2667,7 @@ static void packed_loops(bool wide)
             OK(uc_ctl_flush_tb(cpu[i]));
             OK(uc_mem_write(cpu[i], Code, code, n));
             for (unsigned r = 0; r < regs; ++r)
-                OK(uc_reg_write(cpu[i], UC_X86_REG_YMM0 + r, initial[r]));
+                OK(WRITE_VECTOR(cpu[i], UC_X86_REG_YMM0 + r, initial[r]));
             OK(uc_reg_write(cpu[i], UC_X86_REG_ECX, &count));
             OK(uc_reg_write(cpu[i], UC_X86_REG_EFLAGS, &flags));
             OK(uc_emu_start(cpu[i], Code, Code + n, 0, 0));
@@ -2671,7 +2679,7 @@ static void packed_loops(bool wide)
         for (unsigned r = 0; r < regs; ++r) {
             uint32_t actual[2][8];
             for (unsigned i = 0; i < 2; ++i)
-                OK(uc_reg_read(cpu[i], UC_X86_REG_YMM0 + r, actual[i]));
+                OK(READ_VECTOR(cpu[i], UC_X86_REG_YMM0 + r, actual[i]));
             TEST_CHECK(!memcmp(actual[0], actual[1], sizeof(actual[0])));
             TEST_MSG("sample %u, ymm%u", sample, r);
             TEST_CHECK(!memcmp(&actual[0][4], &initial[r][4], 16));
@@ -4146,7 +4154,7 @@ static void test_loop_byte_forms(void)
                 sizes[k] = n;
                 OK(uc_mem_write(uc, heads[k], code, n));
             }
-            OK(uc_reg_write(uc, regs[Base], &buffer));
+            write_reg(uc, regs[Base], buffer, mode);
             for (unsigned pass = 0; pass < 2; ++pass) {
                 /* a page that can only be read, then one that can only be
                  * written, and a loop that either allows */
@@ -4154,7 +4162,7 @@ static void test_loop_byte_forms(void)
 
                 OK(uc_mem_protect(uc, Data + Page, Page,
                                   pass ? UC_PROT_WRITE : UC_PROT_READ));
-                OK(uc_reg_write(uc, regs[Counter], &zero));
+                write_reg(uc, regs[Counter], zero, mode);
                 OK(uc_emu_start(uc, heads[allowed],
                                 heads[allowed] + sizes[allowed], 0, 0));
                 TEST_CHECK(read_reg(uc, regs[Counter], mode) == Trips);
@@ -4167,7 +4175,7 @@ static void test_loop_byte_forms(void)
                         continue;
                     }
                     OK(uc_mem_read(uc, buffer, before, Trips));
-                    OK(uc_reg_write(uc, regs[Counter], &zero));
+                    write_reg(uc, regs[Counter], zero, mode);
                     uc_assert_err(pass ? UC_ERR_READ_PROT : UC_ERR_WRITE_PROT,
                                   uc_emu_start(uc, heads[k],
                                                heads[k] + sizes[k], 0, 0));
@@ -4333,10 +4341,10 @@ static void test_loop_code_page(void)
                 OK(uc_mem_protect(uc, Code + (guarded - 1) * Page, Page,
                                   UC_PROT_READ | UC_PROT_EXEC));
             }
-            OK(uc_reg_write(uc, regs[4][mode], &buffer));
-            OK(uc_reg_write(uc, regs[1][mode], &key));
-            OK(uc_reg_write(uc, regs[2][mode], &trips));
-            OK(uc_reg_write(uc, regs[0][mode], &zero));
+            write_reg(uc, regs[4][mode], buffer, mode);
+            write_reg(uc, regs[1][mode], key, mode);
+            write_reg(uc, regs[2][mode], trips, mode);
+            write_reg(uc, regs[0][mode], zero, mode);
             OK(uc_reg_write(uc, UC_X86_REG_EFLAGS, &flags));
             const uc_err ending = guarded ? UC_ERR_WRITE_PROT : UC_ERR_OK;
             uc_assert_err(ending, uc_emu_start(uc, loop, loop + size, 0, 0));
@@ -4405,10 +4413,10 @@ static void test_loop_code_page(void)
         OK(uc_mem_write(uc, Code, up, sizeof(up)));
         OK(uc_emu_start(uc, called, called + sizeof(function), 0, 0));
         TEST_CHECK(read_reg(uc, UC_X86_REG_EAX, false) == 0x44332211);
-        OK(uc_reg_write(uc, regs[4][mode], &buffer));
-        OK(uc_reg_write(uc, regs[1][mode], &key));
-        OK(uc_reg_write(uc, regs[2][mode], &trips));
-        OK(uc_reg_write(uc, regs[0][mode], &zero));
+        write_reg(uc, regs[4][mode], buffer, mode);
+        write_reg(uc, regs[1][mode], key, mode);
+        write_reg(uc, regs[2][mode], trips, mode);
+        write_reg(uc, regs[0][mode], zero, mode);
         OK(uc_emu_start(uc, Code, Code + sizeof(up), 0, 0));
         OK(uc_emu_start(uc, called, called + sizeof(function), 0, 0));
         /* clc; mov ecx, 0x45322310; xchg eax, ecx */
@@ -5453,7 +5461,7 @@ static void test_indirect_unlinked(void)
                     code[1] = 0xff;
                     code[2] = 0xc9;
                 }
-                memcpy(code + 5, &back, sizeof(back));
+                store_x86_le(code + 5, sizeof(back), back);
                 OK(uc_mem_write(uc, target, code + skip, sizeof(code) - skip));
             } else if (loss == Remove) {
                 OK(uc_ctl_remove_cache(uc, target, target + 1));
@@ -6165,8 +6173,8 @@ static void observed_plain_run(uc_mode mode, struct observed_run *run,
     OK(uc_mem_write(uc, Code, code, n));
     OK(uc_mem_write(uc, Code + 0x800, set_trap, sizeof(set_trap)));
     OK(uc_mem_write(uc, Data, image, sizeof(image)));
-    OK(uc_reg_write(uc, mode == UC_MODE_64 ? UC_X86_REG_RSP : UC_X86_REG_ESP,
-                    &stack));
+    write_reg(uc, mode == UC_MODE_64 ? UC_X86_REG_RSP : UC_X86_REG_ESP,
+              stack, mode == UC_MODE_64);
     if (mode == UC_MODE_64) {
         OK(uc_reg_write(uc, UC_X86_REG_RDI, &first));
         OK(uc_reg_write(uc, UC_X86_REG_RSI, &second));
@@ -6354,6 +6362,7 @@ static void test_observed_code_page_store(void)
         uc_err results[2];
 
         for (unsigned r = 0; r < 2; ++r) {
+            const bool wide = modes[m] == UC_MODE_64;
             const uint64_t base = aliased ? Alias : Target, d = 5;
             uint8_t *storage = calloc(1, Page);
             uint8_t bytes[16];
@@ -6378,12 +6387,8 @@ static void test_observed_code_page_store(void)
             }
             OK(uc_mem_write(uc, Code, bytes, sizeof(first) + 4));
             OK(uc_mem_write(uc, Target, second, sizeof(second)));
-            OK(uc_reg_write(uc, modes[m] == UC_MODE_64 ? UC_X86_REG_RDI
-                                                       : UC_X86_REG_EDI,
-                            &base));
-            OK(uc_reg_write(uc, modes[m] == UC_MODE_64 ? UC_X86_REG_RDX
-                                                       : UC_X86_REG_EDX,
-                            &d));
+            write_reg(uc, wide ? UC_X86_REG_RDI : UC_X86_REG_EDI, base, wide);
+            write_reg(uc, wide ? UC_X86_REG_RDX : UC_X86_REG_EDX, d, wide);
             OK(uc_hook_add(uc, &runs[r].self, UC_HOOK_CODE, observed_insn,
                            &runs[r], 1, 0));
             if (r) {
