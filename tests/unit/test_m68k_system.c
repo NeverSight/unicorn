@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-31: host-order FP register fields. */
 /* Original tests of the system state of the m68k models, NeverD contributors,
  * 2026-12-27. Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
@@ -869,15 +870,18 @@ enum {
     Invalid = 0x80
 };
 
+/* The register API takes two host-order fields with no padding. */
+static void pack_fp(uint8_t *b, uint64_t mantissa, uint16_t exponent)
+{
+    memcpy(b, &mantissa, sizeof(mantissa));
+    memcpy(b + sizeof(mantissa), &exponent, sizeof(exponent));
+}
+
 static void write_fp(uc_engine *uc, int n, uint64_t mantissa, uint16_t exponent)
 {
     uint8_t b[10];
 
-    for (int i = 0; i < 8; i++) {
-        b[i] = (uint8_t)(mantissa >> (8 * i));
-    }
-    b[8] = (uint8_t)exponent;
-    b[9] = (uint8_t)(exponent >> 8);
+    pack_fp(b, mantissa, exponent);
     OK(uc_reg_write(uc, UC_M68K_REG_FP0 + n, b));
 }
 
@@ -1215,9 +1219,9 @@ static void test_m68k_fsave(void)
     static const uint8_t save[] = {0xf3, 0x10};             /* fsave (%a0) */
     static const uint8_t move[] = {0xf2, 0x00, 0x00, 0x80}; /* fmove fp0,fp1 */
     static const uint8_t restore[] = {0xf3, 0x51};          /* frestore (%a1) */
-    static const uint8_t nan[] = {0xff, 0xff, 0xff, 0xff, 0xff,
-                                  0xff, 0xff, 0xff, 0xff, 0x7f};
+    uint8_t nan[10];
 
+    pack_fp(nan, UINT64_MAX, 0x7fff);
     for (size_t i = 0; i < COUNT(frames); i++) {
         uc_engine *uc = open_model(frames[i].model, save, sizeof(save));
         uint8_t fp0[10];
