@@ -4,6 +4,7 @@
 /* Modified by NeverD contributors, 2026-12-30: packed register buffers and
  * ordered batch transfers, FP control and status, CPACR_EL1 width. */
 /* Modified by NeverD contributors, 2026-12-31: SIMD constants and shifts. */
+/* Modified by NeverD contributors, 2026-12-31: signed RDM lanes. */
 #include "acutest.h"
 #include "unicorn/unicorn.h"
 #include "unicorn_test.h"
@@ -1443,6 +1444,41 @@ static void test_arm64_simd_shift_widths(void)
     OK(uc_close(uc));
 }
 
+/* MIN * MIN contributes one more than the largest signed lane. Adding
+ * it to -1 fits exactly. Subtracting it from -1 must saturate. */
+static void test_arm64_rdm_accumulator(void)
+{
+    static const char code[] =
+        "\x20\x84\x42\x6e"  // sqrdmlah v0.8h, v1.8h, v2.8h
+        "\x20\x8c\x42\x6e"  // sqrdmlsh v0.8h, v1.8h, v2.8h
+        "\x20\x84\x82\x6e"  // sqrdmlah v0.4s, v1.4s, v2.4s
+        "\x20\x8c\x82\x6e"; // sqrdmlsh v0.4s, v1.4s, v2.4s
+    const uint64_t min_lane[] = {UINT64_C(0x8000800080008000),
+                                 UINT64_C(0x8000000080000000)};
+    uc_engine *uc;
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_MAX);
+    for (unsigned i = 0; i < 4; ++i) {
+        uint64_t pc = code_start + 4 * i;
+        uint64_t sign = min_lane[i / 2];
+        uint64_t src[] = {sign, sign}, dst[] = {UINT64_MAX, UINT64_MAX};
+        uint64_t expected = i & 1 ? sign : ~sign;
+        uint32_t fpsr = 0;
+
+        OK(uc_reg_write(uc, UC_ARM64_REG_FPSR, &fpsr));
+        OK(uc_reg_write(uc, UC_ARM64_REG_Q0, dst));
+        OK(uc_reg_write(uc, UC_ARM64_REG_Q1, src));
+        OK(uc_reg_write(uc, UC_ARM64_REG_Q2, src));
+        OK(uc_emu_start(uc, pc, pc + 4, 0, 0));
+        OK(uc_reg_read(uc, UC_ARM64_REG_Q0, dst));
+        OK(uc_reg_read(uc, UC_ARM64_REG_FPSR, &fpsr));
+        TEST_CHECK(dst[0] == expected && dst[1] == expected);
+        TEST_CHECK(fpsr == (i & 1 ? 1u << 27 : 0));
+    }
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm64_context_regs", test_arm64_context_regs},
              {"test_arm64_until", test_arm64_until},
              {"test_arm64_simd_immediates", test_arm64_simd_immediates},
@@ -1482,4 +1518,5 @@ TEST_LIST = {{"test_arm64_context_regs", test_arm64_context_regs},
              {"test_arm64_batch_reads", test_arm64_batch_reads},
              {"test_arm64_batch_writes", test_arm64_batch_writes},
              {"test_arm64_context_cp_reg", test_arm64_context_cp_reg},
+             {"test_arm64_rdm_accumulator", test_arm64_rdm_accumulator},
              {NULL, NULL}};
