@@ -372,7 +372,11 @@ void tcg_gen_dup8i_vec(TCGContext *tcg_ctx, TCGv_vec r, uint32_t a)
 
 void tcg_gen_dupi_vec(TCGContext *tcg_ctx, unsigned vece, TCGv_vec r, uint64_t a)
 {
-    tcg_gen_dup64i_vec(tcg_ctx, r, dup_const(vece, a));
+    if (TCG_TARGET_REG_BITS == 32 && vece == MO_64) {
+        tcg_gen_dup64i_vec(tcg_ctx, r, a);
+    } else {
+        do_dupi_vec(tcg_ctx, r, MO_REG, dup_const(vece, a));
+    }
 }
 
 void tcg_gen_dup_i64_vec(TCGContext *tcg_ctx, unsigned vece, TCGv_vec r, TCGv_i64 a)
