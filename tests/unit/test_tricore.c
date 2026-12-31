@@ -1,4 +1,6 @@
+/* Modified by NeverD contributors, 2026-12-31: unaligned register buffers. */
 #include "unicorn_test.h"
+#include "test_register_buffer.h"
 
 const uint64_t code_start = 0x10000;
 const uint64_t code_len = 0x10000;
@@ -37,6 +39,20 @@ static void test_tricore_ld_bu_preinc(void)
     OK(uc_close(uc));
 }
 
+static void test_tricore_register_buffers(void)
+{
+    uc_engine *uc;
+    const uint32_t word = 0x81234567;
+
+    OK(uc_open(UC_ARCH_TRICORE, UC_MODE_LITTLE_ENDIAN, &uc));
+    check_register_buffer(uc, UC_TRICORE_REG_A10, &word, sizeof(word));
+    check_register_buffer(uc, UC_TRICORE_REG_A12, &word, sizeof(word));
+    check_register_buffer(uc, UC_TRICORE_REG_D15, &word, sizeof(word));
+    check_register_buffer(uc, UC_TRICORE_REG_PCXI, &word, sizeof(word));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
+    {"test_tricore_register_buffers", test_tricore_register_buffers},
     {"test_tricore_ld_bu_preinc", test_tricore_ld_bu_preinc},
     {NULL, NULL}};

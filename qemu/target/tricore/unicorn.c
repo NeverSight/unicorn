@@ -7,6 +7,7 @@
 */
 /* Modified by NeverD contributors, 2026-12-22: PSW access.
    Modified by NeverD contributors, 2026-12-27: release_common frees the TLB. */
+/* Modified by NeverD contributors, 2026-12-31: unaligned register buffers. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -48,95 +49,82 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     CPUTriCoreState *env = _env;
     uc_err ret = UC_ERR_ARG;
 
-    if (regid >= UC_TRICORE_REG_A0 && regid <= UC_TRICORE_REG_A9) {
+    if (regid >= UC_TRICORE_REG_A0 && regid <= UC_TRICORE_REG_A15) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = env->gpr_a[regid - UC_TRICORE_REG_A0];
-    } else if (regid >= UC_TRICORE_REG_A12 && regid <= UC_TRICORE_REG_A15) {
-        CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = env->gpr_a[regid - UC_TRICORE_REG_A0];
+        stl_he_p(value, env->gpr_a[regid - UC_TRICORE_REG_A0]);
     } else if (regid >= UC_TRICORE_REG_D0 && regid <= UC_TRICORE_REG_D15) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = env->gpr_d[regid - UC_TRICORE_REG_D0];
+        stl_he_p(value, env->gpr_d[regid - UC_TRICORE_REG_D0]);
     } else {
         switch (regid) {
-        // case UC_TRICORE_REG_SP:
-        case UC_TRICORE_REG_A10:
-            CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->gpr_a[10];
-            break;
-        // case UC_TRICORE_REG_LR:
-        case UC_TRICORE_REG_A11:
-            CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->gpr_a[11];
-            break;
         case UC_TRICORE_REG_PC:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->PC;
+            stl_he_p(value, env->PC);
             break;
         case UC_TRICORE_REG_PCXI:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->PCXI;
+            stl_he_p(value, env->PCXI);
             break;
         case UC_TRICORE_REG_PSW:
             CHECK_REG_TYPE(uint32_t);
             /* With the status flags, which translated code keeps apart. */
-            *(uint32_t *)value = psw_read(env);
+            stl_he_p(value, psw_read(env));
             break;
         case UC_TRICORE_REG_PSW_USB_C:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->PSW_USB_C;
+            stl_he_p(value, env->PSW_USB_C);
             break;
         case UC_TRICORE_REG_PSW_USB_V:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->PSW_USB_V;
+            stl_he_p(value, env->PSW_USB_V);
             break;
         case UC_TRICORE_REG_PSW_USB_SV:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->PSW_USB_SV;
+            stl_he_p(value, env->PSW_USB_SV);
             break;
         case UC_TRICORE_REG_PSW_USB_AV:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->PSW_USB_AV;
+            stl_he_p(value, env->PSW_USB_AV);
             break;
         case UC_TRICORE_REG_PSW_USB_SAV:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->PSW_USB_SAV;
+            stl_he_p(value, env->PSW_USB_SAV);
             break;
         case UC_TRICORE_REG_SYSCON:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->SYSCON;
+            stl_he_p(value, env->SYSCON);
             break;
         case UC_TRICORE_REG_CPU_ID:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->CPU_ID;
+            stl_he_p(value, env->CPU_ID);
             break;
         case UC_TRICORE_REG_BIV:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->BIV;
+            stl_he_p(value, env->BIV);
             break;
         case UC_TRICORE_REG_BTV:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->BTV;
+            stl_he_p(value, env->BTV);
             break;
         case UC_TRICORE_REG_ISP:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->ISP;
+            stl_he_p(value, env->ISP);
             break;
         case UC_TRICORE_REG_ICR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->ICR;
+            stl_he_p(value, env->ICR);
             break;
         case UC_TRICORE_REG_FCX:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->FCX;
+            stl_he_p(value, env->FCX);
             break;
         case UC_TRICORE_REG_LCX:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->LCX;
+            stl_he_p(value, env->LCX);
             break;
         case UC_TRICORE_REG_COMPAT:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->COMPAT;
+            stl_he_p(value, env->COMPAT);
             break;
         }
     }
@@ -152,96 +140,83 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     CPUTriCoreState *env = _env;
     uc_err ret = UC_ERR_ARG;
 
-    if (regid >= UC_TRICORE_REG_A0 && regid <= UC_TRICORE_REG_A9) {
+    if (regid >= UC_TRICORE_REG_A0 && regid <= UC_TRICORE_REG_A15) {
         CHECK_REG_TYPE(uint32_t);
-        env->gpr_a[regid - UC_TRICORE_REG_A0] = *(uint32_t *)value;
-    } else if (regid >= UC_TRICORE_REG_A12 && regid <= UC_TRICORE_REG_A15) {
-        CHECK_REG_TYPE(uint32_t);
-        env->gpr_a[regid - UC_TRICORE_REG_A0] = *(uint32_t *)value;
+        env->gpr_a[regid - UC_TRICORE_REG_A0] = ldl_he_p(value);
     } else if (regid >= UC_TRICORE_REG_D0 && regid <= UC_TRICORE_REG_D15) {
         CHECK_REG_TYPE(uint32_t);
-        env->gpr_d[regid - UC_TRICORE_REG_D0] = *(uint32_t *)value;
+        env->gpr_d[regid - UC_TRICORE_REG_D0] = ldl_he_p(value);
     } else {
         switch (regid) {
-        // case UC_TRICORE_REG_SP:
-        case UC_TRICORE_REG_A10:
-            CHECK_REG_TYPE(uint32_t);
-            env->gpr_a[10] = *(uint32_t *)value;
-            break;
-        // case UC_TRICORE_REG_LR:
-        case UC_TRICORE_REG_A11:
-            CHECK_REG_TYPE(uint32_t);
-            env->gpr_a[11] = *(uint32_t *)value;
-            break;
         case UC_TRICORE_REG_PC:
             CHECK_REG_TYPE(uint32_t);
-            env->PC = *(uint32_t *)value;
+            env->PC = ldl_he_p(value);
             *setpc = 1;
             break;
         case UC_TRICORE_REG_PCXI:
             CHECK_REG_TYPE(uint32_t);
-            env->PCXI = *(uint32_t *)value;
+            env->PCXI = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_PSW:
             CHECK_REG_TYPE(uint32_t);
             /* Also the status flags and the FPU rounding mode. */
-            psw_write(env, *(uint32_t *)value);
+            psw_write(env, ldl_he_p(value));
             break;
         case UC_TRICORE_REG_PSW_USB_C:
             CHECK_REG_TYPE(uint32_t);
-            env->PSW_USB_C = *(uint32_t *)value;
+            env->PSW_USB_C = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_PSW_USB_V:
             CHECK_REG_TYPE(uint32_t);
-            env->PSW_USB_V = *(uint32_t *)value;
+            env->PSW_USB_V = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_PSW_USB_SV:
             CHECK_REG_TYPE(uint32_t);
-            env->PSW_USB_SV = *(uint32_t *)value;
+            env->PSW_USB_SV = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_PSW_USB_AV:
             CHECK_REG_TYPE(uint32_t);
-            env->PSW_USB_AV = *(uint32_t *)value;
+            env->PSW_USB_AV = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_PSW_USB_SAV:
             CHECK_REG_TYPE(uint32_t);
-            env->PSW_USB_SAV = *(uint32_t *)value;
+            env->PSW_USB_SAV = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_SYSCON:
             CHECK_REG_TYPE(uint32_t);
-            env->SYSCON = *(uint32_t *)value;
+            env->SYSCON = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_CPU_ID:
             CHECK_REG_TYPE(uint32_t);
-            env->CPU_ID = *(uint32_t *)value;
+            env->CPU_ID = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_BIV:
             CHECK_REG_TYPE(uint32_t);
-            env->BIV = *(uint32_t *)value;
+            env->BIV = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_BTV:
             CHECK_REG_TYPE(uint32_t);
-            env->BTV = *(uint32_t *)value;
+            env->BTV = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_ISP:
             CHECK_REG_TYPE(uint32_t);
-            env->ISP = *(uint32_t *)value;
+            env->ISP = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_ICR:
             CHECK_REG_TYPE(uint32_t);
-            env->ICR = *(uint32_t *)value;
+            env->ICR = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_FCX:
             CHECK_REG_TYPE(uint32_t);
-            env->FCX = *(uint32_t *)value;
+            env->FCX = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_LCX:
             CHECK_REG_TYPE(uint32_t);
-            env->LCX = *(uint32_t *)value;
+            env->LCX = ldl_he_p(value);
             break;
         case UC_TRICORE_REG_COMPAT:
             CHECK_REG_TYPE(uint32_t);
-            env->COMPAT = *(uint32_t *)value;
+            env->COMPAT = ldl_he_p(value);
             break;
         }
     }

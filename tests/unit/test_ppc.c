@@ -1,5 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
+/* Modified by NeverD contributors, 2026-12-31: unaligned register buffers. */
 #include "unicorn_test.h"
+#include "test_register_buffer.h"
 
 const uint64_t code_start = 0x1000;
 const uint64_t code_len = 0x4000;
@@ -176,7 +178,35 @@ static void test_ppc_context_regs(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"test_ppc_context_regs", test_ppc_context_regs},
+static void test_ppc_register_buffers(void)
+{
+    const uint64_t pair[2] = {0x0102030405060708ULL, 0x8192a3b4c5d6e7f8ULL};
+    const uint32_t word = 0x81234567;
+
+    for (unsigned i = 0; i < 2; ++i) {
+        uc_engine *uc;
+        uint64_t high;
+
+        OK(uc_open(UC_ARCH_PPC, UC_MODE_BIG_ENDIAN |
+                                    (i ? UC_MODE_64 : UC_MODE_32), &uc));
+        if (i) {
+            check_register_buffer(uc, UC_PPC_REG_3, pair, sizeof(pair[0]));
+        } else {
+            check_register_buffer(uc, UC_PPC_REG_3, &word, sizeof(word));
+        }
+        check_register_buffer(uc, UC_PPC_REG_CR, &word, sizeof(word));
+        check_register_buffer(uc, UC_PPC_REG_V3, pair, sizeof(pair));
+        check_register_buffer(uc, UC_PPC_REG_VS9, pair, sizeof(pair));
+        /* The scalar view shares the high doubleword of VS9. */
+        OK(uc_reg_read(uc, UC_PPC_REG_FPR9, &high));
+        TEST_CHECK(high == pair[1]);
+        check_register_buffer(uc, UC_PPC_REG_FPR9, pair, sizeof(pair[0]));
+        OK(uc_close(uc));
+    }
+}
+
+TEST_LIST = {{"test_ppc_register_buffers", test_ppc_register_buffers},
+             {"test_ppc_context_regs", test_ppc_context_regs},
              {"test_ppc32_add", test_ppc32_add},
              {"test_ppc32_fadd", test_ppc32_fadd},
              {"test_ppc32_sc", test_ppc32_sc},
