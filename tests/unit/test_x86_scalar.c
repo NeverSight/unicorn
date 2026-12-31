@@ -1416,7 +1416,8 @@ static void test_fp_views(void)
 static void test_mmx_views(void)
 {
     const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
-    const uint16_t status = 3 << 11, empty = UINT16_MAX;
+    const unsigned top = 3;
+    const uint16_t status = top << 11, empty = UINT16_MAX;
     union {
         uint64_t align;
         uint8_t bytes[sizeof(uint64_t) + 2];
@@ -1458,6 +1459,30 @@ static void test_mmx_views(void)
             OK(uc_reg_read(uc, UC_X86_REG_FP0 + i, fp));
             TEST_CHECK(!memcmp(fp, &changed, sizeof(changed)));
             TEST_CHECK(!memcmp(fp + sizeof(changed), &exponent, sizeof(exponent)));
+
+            /* With TOP at three, ST5 wraps to physical FP0.
+             * MMn always names the physical significand. */
+            int st = UC_X86_REG_ST0 + ((i + 8 - top) & 7);
+            memset(fp, 0, sizeof(fp));
+            OK(uc_reg_read(uc, st, fp));
+            TEST_CHECK(!memcmp(fp, &changed, sizeof(changed)));
+            TEST_CHECK(!memcmp(fp + sizeof(changed), &exponent,
+                               sizeof(exponent)));
+
+            memcpy(fp, &initial, sizeof(initial));
+            OK(uc_reg_write(uc, st, fp));
+            OK(uc_reg_read(uc, id, value));
+            TEST_CHECK(!memcmp(value, &initial, sizeof(initial)));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[8] == 0xa5);
+
+            memcpy(value, &changed, sizeof(changed));
+            OK(uc_reg_write(uc, id, value));
+            memset(fp, 0, sizeof(fp));
+            size = sizeof(fp);
+            OK(uc_reg_read2(uc, UC_X86_REG_FP0 + i, fp, &size));
+            TEST_CHECK(!memcmp(fp, &changed, sizeof(changed)));
+            TEST_CHECK(!memcmp(fp + sizeof(changed), &exponent,
+                               sizeof(exponent)));
         }
         OK(uc_reg_read(uc, UC_X86_REG_FPSW, &word));
         TEST_CHECK(word == status);

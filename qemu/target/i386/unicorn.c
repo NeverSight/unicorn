@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-31: live x86 registers. */
 /* Modified by NeverD contributors, 2026-12-31: mixed-width GPR batches. */
 /* Modified by NeverD contributors, 2026-12-31: long-mode GPR batches
  * and PC writes. */
@@ -46,7 +47,8 @@
  * structure padding, even in unaligned buffers from packed contexts. */
 enum { X86_FP_BYTES = sizeof(uint64_t) + sizeof(uint16_t) };
 QEMU_BUILD_BUG_ON(offsetof(floatx80, high) != sizeof(uint64_t));
-#define FPST(n) (env->fpregs[(env->fpstt + (n)) & 7].d)
+#define FPST_INDEX(n) ((env->fpstt + (n)) & 7)
+#define FPST(n) (env->fpregs[FPST_INDEX(n)].d)
 
 #define X86_NON_CS_FLAGS (DESC_P_MASK | DESC_S_MASK | DESC_W_MASK | DESC_A_MASK)
 static void load_seg_16_helper(CPUX86State *env, int seg, uint32_t selector)
@@ -345,77 +347,85 @@ typedef struct X86GprView {
     bool long_only;
 } X86GprView;
 
+/* Generate both layouts from one list. The last two columns mark
+ * high-byte views and registers available only in long mode. */
+#define X86_GPR_VIEWS(X)                                                      \
+    X(RAX, R_EAX, 8, false, true)                                             \
+    X(EAX, R_EAX, 4, false, false)                                            \
+    X(AX, R_EAX, 2, false, false)                                             \
+    X(AL, R_EAX, 1, false, false)                                             \
+    X(AH, R_EAX, 1, true, false)                                              \
+    X(RCX, R_ECX, 8, false, true)                                             \
+    X(ECX, R_ECX, 4, false, false)                                            \
+    X(CX, R_ECX, 2, false, false)                                             \
+    X(CL, R_ECX, 1, false, false)                                             \
+    X(CH, R_ECX, 1, true, false)                                              \
+    X(RDX, R_EDX, 8, false, true)                                             \
+    X(EDX, R_EDX, 4, false, false)                                            \
+    X(DX, R_EDX, 2, false, false)                                             \
+    X(DL, R_EDX, 1, false, false)                                             \
+    X(DH, R_EDX, 1, true, false)                                              \
+    X(RBX, R_EBX, 8, false, true)                                             \
+    X(EBX, R_EBX, 4, false, false)                                            \
+    X(BX, R_EBX, 2, false, false)                                             \
+    X(BL, R_EBX, 1, false, false)                                             \
+    X(BH, R_EBX, 1, true, false)                                              \
+    X(RSP, R_ESP, 8, false, true)                                             \
+    X(ESP, R_ESP, 4, false, false)                                            \
+    X(SP, R_ESP, 2, false, false)                                             \
+    X(SPL, R_ESP, 1, false, true)                                             \
+    X(RBP, R_EBP, 8, false, true)                                             \
+    X(EBP, R_EBP, 4, false, false)                                            \
+    X(BP, R_EBP, 2, false, false)                                             \
+    X(BPL, R_EBP, 1, false, true)                                             \
+    X(RSI, R_ESI, 8, false, true)                                             \
+    X(ESI, R_ESI, 4, false, false)                                            \
+    X(SI, R_ESI, 2, false, false)                                             \
+    X(SIL, R_ESI, 1, false, true)                                             \
+    X(RDI, R_EDI, 8, false, true)                                             \
+    X(EDI, R_EDI, 4, false, false)                                            \
+    X(DI, R_EDI, 2, false, false)                                             \
+    X(DIL, R_EDI, 1, false, true)                                             \
+    X(R8, 8, 8, false, true)                                                  \
+    X(R8D, 8, 4, false, true)                                                 \
+    X(R8W, 8, 2, false, true)                                                 \
+    X(R8B, 8, 1, false, true)                                                 \
+    X(R9, 9, 8, false, true)                                                  \
+    X(R9D, 9, 4, false, true)                                                 \
+    X(R9W, 9, 2, false, true)                                                 \
+    X(R9B, 9, 1, false, true)                                                 \
+    X(R10, 10, 8, false, true)                                                \
+    X(R10D, 10, 4, false, true)                                               \
+    X(R10W, 10, 2, false, true)                                               \
+    X(R10B, 10, 1, false, true)                                               \
+    X(R11, 11, 8, false, true)                                                \
+    X(R11D, 11, 4, false, true)                                               \
+    X(R11W, 11, 2, false, true)                                               \
+    X(R11B, 11, 1, false, true)                                               \
+    X(R12, 12, 8, false, true)                                                \
+    X(R12D, 12, 4, false, true)                                               \
+    X(R12W, 12, 2, false, true)                                               \
+    X(R12B, 12, 1, false, true)                                               \
+    X(R13, 13, 8, false, true)                                                \
+    X(R13D, 13, 4, false, true)                                               \
+    X(R13W, 13, 2, false, true)                                               \
+    X(R13B, 13, 1, false, true)                                               \
+    X(R14, 14, 8, false, true)                                                \
+    X(R14D, 14, 4, false, true)                                               \
+    X(R14W, 14, 2, false, true)                                               \
+    X(R14B, 14, 1, false, true)                                               \
+    X(R15, 15, 8, false, true)                                                \
+    X(R15D, 15, 4, false, true)                                               \
+    X(R15W, 15, 2, false, true)                                               \
+    X(R15B, 15, 1, false, true)
+
 static inline const X86GprView *gpr_view(int mode, unsigned regid)
 {
     static const X86GprView views[] = {
-        [UC_X86_REG_RAX] = {R_EAX, 8, false, true},
-        [UC_X86_REG_EAX] = {R_EAX, 4, false, false},
-        [UC_X86_REG_AX] = {R_EAX, 2, false, false},
-        [UC_X86_REG_AL] = {R_EAX, 1, false, false},
-        [UC_X86_REG_AH] = {R_EAX, 1, true, false},
-        [UC_X86_REG_RCX] = {R_ECX, 8, false, true},
-        [UC_X86_REG_ECX] = {R_ECX, 4, false, false},
-        [UC_X86_REG_CX] = {R_ECX, 2, false, false},
-        [UC_X86_REG_CL] = {R_ECX, 1, false, false},
-        [UC_X86_REG_CH] = {R_ECX, 1, true, false},
-        [UC_X86_REG_RDX] = {R_EDX, 8, false, true},
-        [UC_X86_REG_EDX] = {R_EDX, 4, false, false},
-        [UC_X86_REG_DX] = {R_EDX, 2, false, false},
-        [UC_X86_REG_DL] = {R_EDX, 1, false, false},
-        [UC_X86_REG_DH] = {R_EDX, 1, true, false},
-        [UC_X86_REG_RBX] = {R_EBX, 8, false, true},
-        [UC_X86_REG_EBX] = {R_EBX, 4, false, false},
-        [UC_X86_REG_BX] = {R_EBX, 2, false, false},
-        [UC_X86_REG_BL] = {R_EBX, 1, false, false},
-        [UC_X86_REG_BH] = {R_EBX, 1, true, false},
-        [UC_X86_REG_RSP] = {R_ESP, 8, false, true},
-        [UC_X86_REG_ESP] = {R_ESP, 4, false, false},
-        [UC_X86_REG_SP] = {R_ESP, 2, false, false},
-        [UC_X86_REG_SPL] = {R_ESP, 1, false, true},
-        [UC_X86_REG_RBP] = {R_EBP, 8, false, true},
-        [UC_X86_REG_EBP] = {R_EBP, 4, false, false},
-        [UC_X86_REG_BP] = {R_EBP, 2, false, false},
-        [UC_X86_REG_BPL] = {R_EBP, 1, false, true},
-        [UC_X86_REG_RSI] = {R_ESI, 8, false, true},
-        [UC_X86_REG_ESI] = {R_ESI, 4, false, false},
-        [UC_X86_REG_SI] = {R_ESI, 2, false, false},
-        [UC_X86_REG_SIL] = {R_ESI, 1, false, true},
-        [UC_X86_REG_RDI] = {R_EDI, 8, false, true},
-        [UC_X86_REG_EDI] = {R_EDI, 4, false, false},
-        [UC_X86_REG_DI] = {R_EDI, 2, false, false},
-        [UC_X86_REG_DIL] = {R_EDI, 1, false, true},
-        [UC_X86_REG_R8] = {8, 8, false, true},
-        [UC_X86_REG_R8D] = {8, 4, false, true},
-        [UC_X86_REG_R8W] = {8, 2, false, true},
-        [UC_X86_REG_R8B] = {8, 1, false, true},
-        [UC_X86_REG_R9] = {9, 8, false, true},
-        [UC_X86_REG_R9D] = {9, 4, false, true},
-        [UC_X86_REG_R9W] = {9, 2, false, true},
-        [UC_X86_REG_R9B] = {9, 1, false, true},
-        [UC_X86_REG_R10] = {10, 8, false, true},
-        [UC_X86_REG_R10D] = {10, 4, false, true},
-        [UC_X86_REG_R10W] = {10, 2, false, true},
-        [UC_X86_REG_R10B] = {10, 1, false, true},
-        [UC_X86_REG_R11] = {11, 8, false, true},
-        [UC_X86_REG_R11D] = {11, 4, false, true},
-        [UC_X86_REG_R11W] = {11, 2, false, true},
-        [UC_X86_REG_R11B] = {11, 1, false, true},
-        [UC_X86_REG_R12] = {12, 8, false, true},
-        [UC_X86_REG_R12D] = {12, 4, false, true},
-        [UC_X86_REG_R12W] = {12, 2, false, true},
-        [UC_X86_REG_R12B] = {12, 1, false, true},
-        [UC_X86_REG_R13] = {13, 8, false, true},
-        [UC_X86_REG_R13D] = {13, 4, false, true},
-        [UC_X86_REG_R13W] = {13, 2, false, true},
-        [UC_X86_REG_R13B] = {13, 1, false, true},
-        [UC_X86_REG_R14] = {14, 8, false, true},
-        [UC_X86_REG_R14D] = {14, 4, false, true},
-        [UC_X86_REG_R14W] = {14, 2, false, true},
-        [UC_X86_REG_R14B] = {14, 1, false, true},
-        [UC_X86_REG_R15] = {15, 8, false, true},
-        [UC_X86_REG_R15D] = {15, 4, false, true},
-        [UC_X86_REG_R15W] = {15, 2, false, true},
-        [UC_X86_REG_R15B] = {15, 1, false, true},
+#define VIEW(id, n, width, high, ext)                                         \
+    [UC_X86_REG_##id] = {n, width, high, ext},
+        X86_GPR_VIEWS(VIEW)
+#undef VIEW
     };
     if (regid >= ARRAY_SIZE(views) || !views[regid].bytes) {
         return NULL;
@@ -429,6 +439,58 @@ static inline const X86GprView *gpr_view(int mode, unsigned regid)
     return !view->long_only && (mode == UC_MODE_32 || mode == UC_MODE_16)
                ? view : NULL;
 }
+
+/* Derive the unsized transfer layout here, where CPUX86State is
+ * complete. Dword and IP writes need a whole slot. The host's
+ * byte order determines where the smaller GPR views start. */
+#ifdef TARGET_X86_64
+QEMU_BUILD_BUG_ON(sizeof(((CPUX86State *)0)->regs[0]) != sizeof(uint64_t));
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, regs[15]) + sizeof(uint64_t) - 1 >
+                  UINT16_MAX);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, xmm_regs[15]) > UINT16_MAX);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, segs[R_GS].base) > UINT16_MAX);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, eip) > UINT16_MAX);
+QEMU_BUILD_BUG_ON(offsetof(CPUX86State, fpregs[7].d.low) > UINT16_MAX);
+#ifdef HOST_WORDS_BIGENDIAN
+#define GPR_PART(width, high) ((width) < 4 ? 8 - (width) - (high) : 0)
+#else
+#define GPR_PART(width, high) (high)
+#endif
+const X86LiveReg x86_live_regs[UC_X86_REG_ENDING] = {
+    [UC_X86_REG_RIP] = {offsetof(CPUX86State, eip), 8, 0},
+    [UC_X86_REG_EIP] = {offsetof(CPUX86State, eip), 4, 4},
+    [UC_X86_REG_IP] = {offsetof(CPUX86State, eip), 2, 2},
+#define SLOT(id, n, width, high, ext)                                         \
+    [UC_X86_REG_##id] = {offsetof(CPUX86State, regs[n]) +                     \
+                             GPR_PART(width, high),                           \
+                         width, ext ? 0 : width},
+    X86_GPR_VIEWS(SLOT)
+#undef SLOT
+#undef GPR_PART
+    [UC_X86_REG_FS_BASE] = {offsetof(CPUX86State, segs[R_FS].base), 8, 0},
+    [UC_X86_REG_GS_BASE] = {offsetof(CPUX86State, segs[R_GS].base), 8, 0},
+    /* MMn names the physical significand even when x87 TOP is nonzero. */
+#define MM_SLOT(i)                                                            \
+    [UC_X86_REG_MM0 + (i)] = {offsetof(CPUX86State, fpregs[i].d.low), 8, 8}
+    MM_SLOT(0), MM_SLOT(1), MM_SLOT(2), MM_SLOT(3),
+    MM_SLOT(4), MM_SLOT(5), MM_SLOT(6), MM_SLOT(7),
+#undef MM_SLOT
+    /* XMM and YMM expose consecutive host-endian qwords on either
+     * host. High vector registers and ZMM writes update XSTATE_BV,
+     * so they stay with the regular accessor. */
+#define LOW_VECTORS(i)                                                        \
+    [UC_X86_REG_XMM0 + (i)] = {offsetof(CPUX86State, xmm_regs[i]), 16,        \
+                                (i) < 8 ? 16 : 0},                            \
+    [UC_X86_REG_YMM0 + (i)] = {offsetof(CPUX86State, xmm_regs[i]), 32,        \
+                                (i) < 8 ? 32 : 0}
+    LOW_VECTORS(0), LOW_VECTORS(1), LOW_VECTORS(2), LOW_VECTORS(3),
+    LOW_VECTORS(4), LOW_VECTORS(5), LOW_VECTORS(6), LOW_VECTORS(7),
+    LOW_VECTORS(8), LOW_VECTORS(9), LOW_VECTORS(10), LOW_VECTORS(11),
+    LOW_VECTORS(12), LOW_VECTORS(13), LOW_VECTORS(14), LOW_VECTORS(15),
+#undef LOW_VECTORS
+};
+#endif
+#undef X86_GPR_VIEWS
 
 /* XMM, YMM and ZMM expose overlapping low lanes of the same register.
  * Only the first eight XMM/YMM views exist outside long mode. */
@@ -908,13 +970,21 @@ x86_transfer_fp(CPUX86State *env, unsigned id, void *dst, const void *src,
     return ret;
 }
 
+/* A live call can already have tried every direct view. Sized calls
+ * and saved contexts need the complete checks, including capacity. */
 static inline QEMU_ALWAYS_INLINE uc_err
 x86_read_value(CPUX86State *env, int mode, unsigned regid, void *value,
-               size_t *capacity)
+               size_t *capacity, bool direct_checked)
 {
     size_t unchecked = SIZE_MAX;
     size_t *size = capacity ? capacity : &unchecked;
     uc_err ret = UC_ERR_ARG;
+
+    /* IP and EIP still require the mode check on a table miss. */
+    if (direct_checked && regid != UC_X86_REG_IP &&
+        regid != UC_X86_REG_EIP) {
+        goto other_registers;
+    }
 
     /* PC reads dominate external stepping. Share each width across modes
      * and preserve the checked size contract of uc_reg_read2. */
@@ -973,6 +1043,7 @@ x86_read_value(CPUX86State *env, int mode, unsigned regid, void *value,
         return ret;
     }
 
+other_registers:
     switch (regid) {
     case UC_X86_REG_FLAGS:
         CHECK_REG_TYPE(uint16_t);
@@ -995,6 +1066,10 @@ x86_read_value(CPUX86State *env, int mode, unsigned regid, void *value,
         break;
     }
 
+    if (direct_checked &&
+        regid - UC_X86_REG_ST0 <= UC_X86_REG_ST7 - UC_X86_REG_ST0) {
+        regid = UC_X86_REG_FP0 + FPST_INDEX(regid - UC_X86_REG_ST0);
+    }
     if (regid - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
         return x86_transfer_fp(env, regid, value, NULL, size, false);
     }
@@ -1014,6 +1089,14 @@ x86_read_value(CPUX86State *env, int mode, unsigned regid, void *value,
         read_vector(&env->xmm_regs[index], value, 8);
         return ret;
     default:
+        /* Live calls can try the same state fields as batches without
+         * entering the large special-register handler. */
+        if (direct_checked) {
+            ret = x86_read_state(env, mode, regid, value, size);
+            if (ret != UC_ERR_ARG) {
+                return ret;
+            }
+        }
         return x86_read_special(env, mode, regid, value, capacity);
     }
 }
@@ -1032,12 +1115,13 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         }
         mode &= ~UC_MODE_CONTEXT_REGS;
     }
-    return x86_read_value(_env, mode, regid, value, size);
+    return x86_read_value(_env, mode, regid, value, size, false);
 }
 
 uc_err x86_read_reg(struct uc_struct *uc, unsigned regid, void *value)
 {
-    return x86_read_value(uc->cpu->env_ptr, uc->mode, regid, value, NULL);
+    return x86_read_value(uc->cpu->env_ptr, uc->mode, regid, value, NULL,
+                          false);
 }
 
 /* A segment register write in protected mode reads the descriptor from
@@ -1612,13 +1696,14 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
 
 static inline QEMU_ALWAYS_INLINE uc_err
 x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
-                size_t *capacity, int *setpc)
+                size_t *capacity, int *setpc, bool direct_checked)
 {
     size_t unchecked = SIZE_MAX;
     size_t *size = capacity ? capacity : &unchecked;
     uc_err ret = UC_ERR_ARG;
 
-    const X86GprView *view = gpr_view(mode, regid);
+    const X86GprView *view =
+        direct_checked ? NULL : gpr_view(mode, regid);
     if (view) {
         target_ulong *reg = &env->regs[view->index];
         switch (view->bytes) {
@@ -1683,6 +1768,10 @@ x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
         break;
     }
 
+    if (direct_checked &&
+        regid - UC_X86_REG_ST0 <= UC_X86_REG_ST7 - UC_X86_REG_ST0) {
+        regid = UC_X86_REG_FP0 + FPST_INDEX(regid - UC_X86_REG_ST0);
+    }
     if (regid - UC_X86_REG_FP0 <= UC_X86_REG_FP7 - UC_X86_REG_FP0) {
         return x86_transfer_fp(env, regid, NULL, value, size, true);
     }
@@ -1702,6 +1791,14 @@ x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
         write_vector(&env->xmm_regs[index], value, 8);
         break;
     default:
+        /* Live calls can try the same state fields as batches without
+         * entering the large special-register handler. */
+        if (direct_checked) {
+            ret = x86_write_state(env, mode, regid, value, size);
+            if (ret != UC_ERR_ARG) {
+                return ret;
+            }
+        }
         return x86_write_special(env, mode, regid, value, capacity, setpc);
     }
     if (index >= 16) {
@@ -1727,7 +1824,7 @@ static uc_err x86_context_write(CPUX86State *env, int mode, unsigned int regid,
 
     switch (regid) {
     default:
-        return x86_write_value(env, mode, regid, value, size, setpc);
+        return x86_write_value(env, mode, regid, value, size, setpc, false);
     case UC_X86_REG_CR0:
     case UC_X86_REG_CR4:
     case UC_X86_REG_MSR:
@@ -1787,7 +1884,7 @@ static uc_err x86_context_write(CPUX86State *env, int mode, unsigned int regid,
     }
     if (mode == UC_MODE_64 && seg != R_FS && seg != R_GS) {
         /* the selector alone */
-        return x86_write_value(env, mode, regid, value, size, setpc);
+        return x86_write_value(env, mode, regid, value, size, setpc, false);
     }
     CHECK_REG_TYPE(uint16_t);
     if (mode == UC_MODE_16 && seg != R_CS) {
@@ -1818,14 +1915,14 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         return x86_context_write(_env, mode & ~UC_MODE_CONTEXT_REGS, regid,
                                  value, size, setpc);
     }
-    return x86_write_value(_env, mode, regid, value, size, setpc);
+    return x86_write_value(_env, mode, regid, value, size, setpc, false);
 }
 
 uc_err x86_write_reg(struct uc_struct *uc, unsigned regid, const void *value,
                      int *setpc)
 {
     return x86_write_value(uc->cpu->env_ptr, uc->mode, regid, value, NULL,
-                           setpc);
+                           setpc, false);
 }
 
 #ifdef TARGET_X86_64
@@ -1912,8 +2009,9 @@ x86_batch(CPUX86State *env, int mode, const int *regs, void *const *vals,
         }
 #endif
         uc_err err = write ? x86_write_value(env, mode, regs[i], vals[i],
-                                             NULL, setpc)
-                           : x86_read_value(env, mode, regs[i], vals[i], NULL);
+                                             NULL, setpc, false)
+                           : x86_read_value(env, mode, regs[i], vals[i], NULL,
+                                            false);
         if (err) {
             return err;
         }
@@ -2091,8 +2189,8 @@ x86_checked_batch(struct uc_struct *uc, const int *regs, void *const *dst,
         }
 #endif
         ret = write ? x86_write_value(env, mode, id, src[i], sizes + i,
-                                      setpc)
-                    : x86_read_value(env, mode, id, dst[i], sizes + i);
+                                      setpc, false)
+                    : x86_read_value(env, mode, id, dst[i], sizes + i, false);
         if (ret) {
             break;
         }
@@ -2275,4 +2373,15 @@ void uc_init(struct uc_struct *uc)
     uc_common_init(uc);
 }
 
+uc_err x86_read_remaining(struct uc_struct *uc, unsigned regid, void *value)
+{
+    return x86_read_value(uc->cpu->env_ptr, uc->mode, regid, value, NULL, true);
+}
+
+uc_err x86_write_remaining(struct uc_struct *uc, unsigned regid,
+                           const void *value, int *setpc)
+{
+    return x86_write_value(uc->cpu->env_ptr, uc->mode, regid, value, NULL,
+                           setpc, true);
+}
 /* vim: set ts=4 sts=4 sw=4 et:  */

@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-31: live x86 registers. */
 /* Modified by NeverD contributors, 2026-12-31: AArch64 register reads. */
 /* Modified by NeverD contributors, 2026-12-31: checked x86 batches. */
 /* Modified by NeverD contributors, 2026-12-31: reuse the first checked
@@ -887,14 +888,32 @@ generic_read_reg(uc_engine *uc, int regid, void *value)
     return uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, &size);
 }
 
+/* The first call already needs initialization and a register callback.
+ * Use the sized API with no capacity limit, keeping the capacity
+ * off the initialized path. Each call enters and leaves JIT state once. */
+static QEMU_NOINLINE uc_err first_reg_read(uc_engine *uc, int regid,
+                                           void *value)
+{
+    size_t size = SIZE_MAX;
+    return uc_reg_read2(uc, regid, value, &size);
+}
+
 UNICORN_EXPORT
 uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
 {
+    if (unlikely(!uc->init_done)) {
+        return first_reg_read(uc, regid, value);
+    }
     UC_INIT_READ(uc);
     uc_err err;
 #ifdef UNICORN_HAS_X86
     if (uc->arch == UC_ARCH_X86) {
-        err = x86_read_reg(uc, regid, value);
+        if (likely(x86_live_register(uc->cpu->env_ptr, uc->mode, regid, value,
+                                     NULL, false))) {
+            err = UC_ERR_OK;
+        } else {
+            err = x86_read_remaining(uc, regid, value);
+        }
     } else
 #endif
 #ifdef UNICORN_HAS_ARM64
@@ -909,42 +928,62 @@ uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
     return err;
 }
 
-static QEMU_NOINLINE uc_err
-generic_write_reg(uc_engine *uc, int regid, const void *value, int *setpc)
+#ifdef UNICORN_HAS_X86
+static QEMU_NOINLINE uc_err write_x86_other(uc_engine *uc, int regid,
+                                            const void *value)
 {
-    size_t size = SIZE_MAX;
-    return uc->reg_write(uc->cpu->env_ptr, uc->mode, regid, value, &size, setpc);
+    int setpc = 0;
+    uc_err err = x86_write_remaining(uc, regid, value, &setpc);
+    return finish_batch_write(uc, !err && setpc, err);
 }
+#endif
 
-UNICORN_EXPORT
-uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+static QEMU_NOINLINE uc_err write_arch_reg(uc_engine *uc, int regid,
+                                           const void *value)
 {
-    UC_INIT(uc);
     int setpc = 0;
     uc_err err;
-#ifdef UNICORN_HAS_X86
-    if (uc->arch == UC_ARCH_X86) {
-        err = x86_write_reg(uc, regid, value, &setpc);
-    } else
-#endif
 #ifdef UNICORN_HAS_ARM64
     if (uc->arch == UC_ARCH_ARM64) {
         err = arm64_write_reg(uc, regid, value, &setpc);
     } else
 #endif
     {
-        err = generic_write_reg(uc, regid, value, &setpc);
+        size_t size = SIZE_MAX;
+        err = uc->reg_write(uc->cpu->env_ptr, uc->mode, regid, value, &size,
+                            &setpc);
     }
-    if (err) {
-        restore_jit_state(uc);
-        return err;
-    }
-    if (setpc) {
-        request_pc_change(uc);
-    }
+    return finish_batch_write(uc, !err && setpc, err);
+}
 
-    restore_jit_state(uc);
-    return UC_ERR_OK;
+static QEMU_NOINLINE uc_err first_reg_write(uc_engine *uc, int regid,
+                                            const void *value)
+{
+    size_t size = SIZE_MAX;
+    return uc_reg_write2(uc, regid, value, &size);
+}
+
+UNICORN_EXPORT
+uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+{
+    if (unlikely(!uc->init_done)) {
+        return first_reg_write(uc, regid, value);
+    }
+    UC_INIT(uc);
+#ifdef UNICORN_HAS_X86
+    if (uc->arch == UC_ARCH_X86) {
+        if (unlikely(!x86_live_register(uc->cpu->env_ptr, uc->mode, regid, NULL,
+                                        value, true))) {
+            return write_x86_other(uc, regid, value);
+        }
+        if (unlikely(x86_pc_register(regid))) {
+            request_pc_change(uc);
+        }
+        restore_jit_state(uc);
+        return UC_ERR_OK;
+    }
+#endif
+    return write_arch_reg(uc, regid, value);
 }
 
 UNICORN_EXPORT
