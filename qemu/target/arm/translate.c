@@ -36,6 +36,8 @@
    pointers of the M profile; a misaligned PC; SCTLR.A; the MMU index of an
    AArch32 EL3 with PAN; the illegal execution state; the traps of HSTR;
    SPSR_hyp in Hyp mode. */
+/* Modified by NeverD contributors, 2026-12-31: use D register bases for
+   NEON vectors and their elements on big-endian hosts. */
 #include "qemu/osdep.h"
 
 #include "cpu.h"
@@ -1211,10 +1213,10 @@ static inline long vfp_reg_offset(bool dp, unsigned reg)
     }
 }
 
-/* Return the offset of a 32-bit piece of a NEON register.
-   zero is the least significant end of the register.  */
-static inline long
-neon_reg_offset (int reg, int n)
+/* Word zero is the low word, which follows the high word on a big-endian
+ * host. Use vfp_reg_offset(true, reg) for the base of the whole D register.
+ */
+static inline long neon_word_offset(int reg, int n)
 {
     int sreg;
     sreg = reg * 2 + n;
@@ -1237,13 +1239,13 @@ neon_element_offset(int reg, int element, MemOp size)
         ofs ^= 8 - element_size;
     }
 #endif
-    return neon_reg_offset(reg, 0) + ofs;
+    return vfp_reg_offset(true, reg) + ofs;
 }
 
 static TCGv_i32 neon_load_reg(TCGContext *tcg_ctx, int reg, int pass)
 {
     TCGv_i32 tmp = tcg_temp_new_i32(tcg_ctx);
-    tcg_gen_ld_i32(tcg_ctx, tmp, tcg_ctx->cpu_env, neon_reg_offset(reg, pass));
+    tcg_gen_ld_i32(tcg_ctx, tmp, tcg_ctx->cpu_env, neon_word_offset(reg, pass));
     return tmp;
 }
 
@@ -1292,7 +1294,7 @@ static void neon_load_element64(TCGContext *tcg_ctx, TCGv_i64 var, int reg, int 
 
 static void neon_store_reg(TCGContext *tcg_ctx, int reg, int pass, TCGv_i32 var)
 {
-    tcg_gen_st_i32(tcg_ctx, var, tcg_ctx->cpu_env, neon_reg_offset(reg, pass));
+    tcg_gen_st_i32(tcg_ctx, var, tcg_ctx->cpu_env, neon_word_offset(reg, pass));
     tcg_temp_free_i32(tcg_ctx, var);
 }
 
@@ -3544,6 +3546,8 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
 
             tmp = tcg_temp_new_i32(tcg_ctx);
             for (reg = 0; reg < nregs; reg++) {
+                long dofs = vfp_reg_offset(true, rd);
+
                 gen_aa32_ld_i32(s, tmp, addr, get_mem_index(s),
                                 s->be_data | size | align);
                 align = 0;
@@ -3551,12 +3555,11 @@ static int disas_neon_ls_insn(DisasContext *s, uint32_t insn)
                     /* We cannot write 16 bytes at once because the
                      * destination is unaligned.
                      */
-                    tcg_gen_gvec_dup_i32(tcg_ctx, size, neon_reg_offset(rd, 0),
-                                         8, 8, tmp);
-                    tcg_gen_gvec_mov(tcg_ctx, 0, neon_reg_offset(rd + 1, 0),
-                                     neon_reg_offset(rd, 0), 8, 8);
+                    tcg_gen_gvec_dup_i32(tcg_ctx, size, dofs, 8, 8, tmp);
+                    tcg_gen_gvec_mov(tcg_ctx, 0, vfp_reg_offset(true, rd + 1),
+                                     dofs, 8, 8);
                 } else {
-                    tcg_gen_gvec_dup_i32(tcg_ctx, size, neon_reg_offset(rd, 0),
+                    tcg_gen_gvec_dup_i32(tcg_ctx, size, dofs,
                                          vec_size, vec_size, tmp);
                 }
                 tcg_gen_addi_i32(tcg_ctx, addr, addr, 1 << size);
@@ -5017,9 +5020,9 @@ static int disas_neon_data_insn(DisasContext *s, uint32_t insn)
     VFP_DREG_M(rm, insn);
     size = (insn >> 20) & 3;
     vec_size = q ? 16 : 8;
-    rd_ofs = neon_reg_offset(rd, 0);
-    rn_ofs = neon_reg_offset(rn, 0);
-    rm_ofs = neon_reg_offset(rm, 0);
+    rd_ofs = vfp_reg_offset(true, rd);
+    rn_ofs = vfp_reg_offset(true, rn);
+    rm_ofs = vfp_reg_offset(true, rm);
 
     if ((insn & (1 << 23)) == 0) {
         /* Three register same length.  */
@@ -5953,7 +5956,7 @@ static int disas_neon_data_insn(DisasContext *s, uint32_t insn)
                 imm = ~imm;
             }
 
-            reg_ofs = neon_reg_offset(rd, 0);
+            reg_ofs = vfp_reg_offset(true, rd);
             vec_size = q ? 16 : 8;
 
             if (op & 1 && op < 12) {
@@ -7034,7 +7037,7 @@ static int disas_neon_data_insn(DisasContext *s, uint32_t insn)
                     size = MO_32;
                     element = (insn >> 19) & 1;
                 }
-                tcg_gen_gvec_dup_mem(tcg_ctx, size, neon_reg_offset(rd, 0),
+                tcg_gen_gvec_dup_mem(tcg_ctx, size, vfp_reg_offset(true, rd),
                                      neon_element_offset(rm, element, size),
                                      q ? 16 : 8, q ? 16 : 8);
             } else {
