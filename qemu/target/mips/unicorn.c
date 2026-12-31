@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-30: hardwired zero registers. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-23: the DSP accumulators and
@@ -166,8 +167,8 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     uc_err ret = UC_ERR_ARG;
 
     if (regid >= UC_MIPS_REG_0 && regid <= UC_MIPS_REG_31) {
-        CHECK_REG_TYPE(mipsreg_t);
-        *(mipsreg_t *)value = env->active_tc.gpr[regid - UC_MIPS_REG_0];
+        return uc_read_gpr_with_zero(env->active_tc.gpr, regid - UC_MIPS_REG_0,
+                                     value, size);
     } else if (regid >= UC_MIPS_REG_W0 && regid <= UC_MIPS_REG_W31) {
         /* The low half is the FPR of the same number. */
         const wr_t *w = &env->active_fpu.fpr[regid - UC_MIPS_REG_W0].wr;
@@ -293,8 +294,8 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     uc_err ret = UC_ERR_ARG;
 
     if (regid >= UC_MIPS_REG_0 && regid <= UC_MIPS_REG_31) {
-        CHECK_REG_TYPE(mipsreg_t);
-        env->active_tc.gpr[regid - UC_MIPS_REG_0] = *(mipsreg_t *)value;
+        return uc_write_gpr_with_zero(env->active_tc.gpr, regid - UC_MIPS_REG_0,
+                                      value, size);
     } else if (regid >= UC_MIPS_REG_W0 && regid <= UC_MIPS_REG_W31) {
         wr_t *w = &env->active_fpu.fpr[regid - UC_MIPS_REG_W0].wr;
         CHECK_REG_TYPE(uint64_t[2]);

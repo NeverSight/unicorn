@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-30: hardwired zero registers. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-22: CSR access at any privilege
@@ -181,13 +182,8 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     bool in_context = mode & UC_MODE_CONTEXT_REGS;
 
     if (regid >= UC_RISCV_REG_X0 && regid <= UC_RISCV_REG_X31) {
-#ifdef TARGET_RISCV64
-        CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->gpr[regid - UC_RISCV_REG_X0];
-#else
-        CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = env->gpr[regid - UC_RISCV_REG_X0];
-#endif
+        return uc_read_gpr_with_zero(env->gpr, regid - UC_RISCV_REG_X0,
+                                     value, size);
     } else if (regid >= UC_RISCV_REG_F0 &&
                regid <= UC_RISCV_REG_F31) { // "ft0".."ft31"
         CHECK_REG_TYPE(uint64_t);
@@ -258,13 +254,8 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     bool in_context = mode & UC_MODE_CONTEXT_REGS;
 
     if (regid >= UC_RISCV_REG_X0 && regid <= UC_RISCV_REG_X31) {
-#ifdef TARGET_RISCV64
-        CHECK_REG_TYPE(uint64_t);
-        env->gpr[regid - UC_RISCV_REG_X0] = *(uint64_t *)value;
-#else
-        CHECK_REG_TYPE(uint32_t);
-        env->gpr[regid - UC_RISCV_REG_X0] = *(uint32_t *)value;
-#endif
+        return uc_write_gpr_with_zero(env->gpr, regid - UC_RISCV_REG_X0,
+                                      value, size);
     } else if (regid >= UC_RISCV_REG_F0 &&
                regid <= UC_RISCV_REG_F31) { // "ft0".."ft31"
         CHECK_REG_TYPE(uint64_t);

@@ -2,7 +2,7 @@
  * contributors, 2026-12-25. Licensed under the same terms as the Unicorn unit
  * tests. */
 /* Modified by NeverD contributors, 2026-12-30: partially written batches
- * and native register widths in memory callbacks. */
+ * and native register widths in memory callbacks, zero registers. */
 #include "run_targets.h"
 
 /* A register that a memory callback writes holds for the code behind the
@@ -294,7 +294,83 @@ static void test_partial_batch_redirect(void)
     }
 }
 
-TEST_LIST = {{"test_partial_batch_redirect", test_partial_batch_redirect},
+struct zero_write {
+    int reg;
+    unsigned calls;
+};
+
+static void write_zero_register(uc_engine *uc, uint64_t pc, uint32_t size,
+                                void *data)
+{
+    struct zero_write *w = data;
+    w->calls++;
+    run_target_write(uc, w->reg, UINT64_MAX);
+    TEST_CHECK(run_target_read(uc, w->reg) == 0);
+}
+
+/* Write the zero register in a saved context and again just before an
+ * instruction adds one to it. The API and the instruction must agree. */
+static void test_zero_registers(void)
+{
+    FOREACH_RUN_TARGET(t)
+    {
+        struct zero_write w = {0};
+        const char *add;
+        uc_engine *uc;
+        uc_context *ctx;
+        uc_hook hook;
+        uint64_t ones = UINT64_MAX, got = 0;
+        size_t width = wide_words(t->arch, t->mode) ? 8 : 4;
+        size_t size = width - 1;
+
+        switch (t->arch) {
+        case UC_ARCH_MIPS:
+            w.reg = UC_MIPS_REG_ZERO;
+            add = t->mode & UC_MODE_BIG_ENDIAN ? "\x24\x02\0\1" : "\1\0\2\x24";
+            break;
+        case UC_ARCH_RISCV:
+            w.reg = UC_RISCV_REG_ZERO;
+            add = "\x13\x05\x10\0";
+            break;
+        case UC_ARCH_SPARC:
+            w.reg = UC_SPARC_REG_G0;
+            add = "\x90\0\x20\1";
+            break;
+        default:
+            continue;
+        }
+
+        TEST_CASE(t->name);
+        OK(uc_open(t->arch, t->mode, &uc));
+        OK(uc_mem_map(uc, Code, Size, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, add, t->size));
+        run_target_write(uc, t->reg, Written);
+        uc_assert_err(UC_ERR_OVERFLOW, uc_reg_write2(uc, w.reg, &ones, &size));
+        OK(uc_context_alloc(uc, &ctx));
+        OK(uc_context_save(uc, ctx));
+        size = sizeof(ones);
+        OK(uc_context_reg_write2(ctx, w.reg, &ones, &size));
+        TEST_CHECK(size == width);
+        memset(&got, 0xa5, width);
+        OK(uc_context_reg_read2(ctx, w.reg, &got, &size));
+        TEST_CHECK(size == width && got == 0);
+        OK(uc_context_restore(uc, ctx));
+        OK(uc_context_free(ctx));
+        TEST_CHECK(run_target_read(uc, t->reg) == Written);
+        TEST_CHECK(run_target_read(uc, w.reg) == 0);
+
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, write_zero_register, &w,
+                       Code, Code));
+        OK(uc_emu_start(uc, Code, Code + t->size, 0, 0));
+        TEST_CHECK(w.calls == 1);
+        TEST_CHECK(run_target_read(uc, w.reg) == 0);
+        TEST_CHECK(run_target_read(uc, t->reg) == 1);
+        OK(uc_close(uc));
+    }
+}
+
+TEST_LIST = {{"test_zero_registers", test_zero_registers},
+             {"test_partial_batch_redirect", test_partial_batch_redirect},
              {"test_callback_register_writes", test_callback_register_writes},
              {"test_idle_callback", test_idle_callback},
              {NULL, NULL}};
