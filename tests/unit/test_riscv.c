@@ -1,7 +1,9 @@
+/* Modified by NeverD contributors, 2026-12-30: packed register buffers. */
 /* Modified by NeverD contributors, 2026-12-30: RV32 PC and load widths. */
 /* Modified by NeverD contributors, 2026-12-25: register access in a context;
    the length of illegal encodings. */
 #include "test_guest_values.h"
+#include "test_register_buffer.h"
 #include "test_word.h"
 
 const uint64_t code_start = 0x1000;
@@ -1096,7 +1098,33 @@ static void test_riscv_illegal_encoding_size(void)
     }
 }
 
-TEST_LIST = {{"test_riscv_context_fp_status", test_riscv_context_fp_status},
+static void test_riscv_register_buffers(void)
+{
+    const uint64_t fp = 0x7ff8123456789abcULL;
+    const uint32_t pc32 = 0x1234, flags32 = 0x15;
+    const uint64_t pc64 = 0x100001234ULL, flags64 = 0x15;
+
+    for (unsigned wide = 0; wide < 2; wide++) {
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_RISCV, wide ? UC_MODE_RISCV64 : UC_MODE_RISCV32,
+                   &uc));
+        check_register_buffer(uc, UC_RISCV_REG_FA3, &fp, sizeof(fp));
+        if (wide) {
+            check_register_buffer(uc, UC_RISCV_REG_PC, &pc64, sizeof(pc64));
+            check_register_buffer(uc, UC_RISCV_REG_FFLAGS, &flags64,
+                                  sizeof(flags64));
+        } else {
+            check_register_buffer(uc, UC_RISCV_REG_PC, &pc32, sizeof(pc32));
+            check_register_buffer(uc, UC_RISCV_REG_FFLAGS, &flags32,
+                                  sizeof(flags32));
+        }
+        OK(uc_close(uc));
+    }
+}
+
+TEST_LIST = {{"test_riscv_register_buffers", test_riscv_register_buffers},
+             {"test_riscv_context_fp_status", test_riscv_context_fp_status},
              {"test_riscv_illegal_encoding_size",
               test_riscv_illegal_encoding_size},
              

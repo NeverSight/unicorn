@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-30: packed register buffers. */
 /* Modified by NeverD contributors, 2026-12-30: hardwired zero registers
  * and packed register window buffers. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
@@ -124,40 +125,40 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         CHECK_REG_TYPE(uint32_t);
         /* env->psr holds only the condition codes. The PSR also holds
          * the implementation, the modes and the window pointer. */
-        *(uint32_t *)value = cpu_get_psr(env);
+        stl_he_p(value, cpu_get_psr(env));
     } else if (regid >= UC_SPARC_REG_F0 && regid <= UC_SPARC_REG_F31) {
         /* A single: the even one is the upper half of a double. */
         const int n = regid - UC_SPARC_REG_F0;
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value =
-            (n & 1) ? env->fpr[n / 2].l.lower : env->fpr[n / 2].l.upper;
+        stl_he_p(value, (n & 1) ? env->fpr[n / 2].l.lower
+                                : env->fpr[n / 2].l.upper);
     } else {
         switch (regid) {
         default:
             break;
         case UC_SPARC_REG_PC:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->pc;
+            stl_he_p(value, env->pc);
             break;
         case UC_SPARC_REG_NPC:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->npc;
+            stl_he_p(value, env->npc);
             break;
         case UC_SPARC_REG_Y:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->y;
+            stl_he_p(value, env->y);
             break;
         case UC_SPARC_REG_FSR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->fsr;
+            stl_he_p(value, env->fsr);
             break;
         case UC_SPARC_REG_FCC0:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = (env->fsr >> FSR_FCC0_SHIFT) & 3;
+            stl_he_p(value, (env->fsr >> FSR_FCC0_SHIFT) & 3);
             break;
         case UC_SPARC_REG_ICC:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = (cpu_get_psr(env) & PSR_ICC) >> 20;
+            stl_he_p(value, (cpu_get_psr(env) & PSR_ICC) >> 20);
             break;
         }
     }
@@ -190,15 +191,15 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             (uint32_t)ldl_he_p(value);
     } else if (regid == UC_SPARC_REG_PSR) {
         CHECK_REG_TYPE(uint32_t);
-        env->psr = *(uint32_t *)value;
+        env->psr = ldl_he_p(value);
         cpu_put_psr(env, env->psr);
     } else if (regid >= UC_SPARC_REG_F0 && regid <= UC_SPARC_REG_F31) {
         const int n = regid - UC_SPARC_REG_F0;
         CHECK_REG_TYPE(uint32_t);
         if (n & 1) {
-            env->fpr[n / 2].l.lower = *(uint32_t *)value;
+            env->fpr[n / 2].l.lower = ldl_he_p(value);
         } else {
-            env->fpr[n / 2].l.upper = *(uint32_t *)value;
+            env->fpr[n / 2].l.upper = ldl_he_p(value);
         }
     } else {
         switch (regid) {
@@ -207,31 +208,31 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         case UC_SPARC_REG_PC:
             CHECK_REG_TYPE(uint32_t);
             write_pc(env, mode & UC_MODE_CONTEXT_REGS ? NULL : env->uc,
-                     *(uint32_t *)value);
+                     ldl_he_p(value));
             *setpc = 1;
             break;
         case UC_SPARC_REG_NPC:
             CHECK_REG_TYPE(uint32_t);
-            env->npc = *(uint32_t *)value;
+            env->npc = ldl_he_p(value);
             *setpc = 1;
             break;
         case UC_SPARC_REG_Y:
             CHECK_REG_TYPE(uint32_t);
-            env->y = *(uint32_t *)value;
+            env->y = ldl_he_p(value);
             break;
         case UC_SPARC_REG_FSR:
             CHECK_REG_TYPE(uint32_t);
-            cpu_put_fsr(env, *(uint32_t *)value);
+            cpu_put_fsr(env, ldl_he_p(value));
             break;
         case UC_SPARC_REG_FCC0:
             CHECK_REG_TYPE(uint32_t);
             env->fsr = (env->fsr & ~(3U << FSR_FCC0_SHIFT)) |
-                       ((*(uint32_t *)value & 3) << FSR_FCC0_SHIFT);
+                       ((ldl_he_p(value) & 3) << FSR_FCC0_SHIFT);
             break;
         case UC_SPARC_REG_ICC: {
             uint32_t psr = cpu_get_psr(env);
             CHECK_REG_TYPE(uint32_t);
-            psr = (psr & ~PSR_ICC) | ((*(uint32_t *)value & 0xf) << 20);
+            psr = (psr & ~PSR_ICC) | ((ldl_he_p(value) & 0xf) << 20);
             env->psr = psr;
             cpu_put_psr(env, psr);
             break;

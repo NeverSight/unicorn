@@ -1,8 +1,10 @@
+/* Modified by NeverD contributors, 2026-12-30: packed register buffers. */
 /* Modified by NeverD contributors, 2026-12-30: native register widths. */
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
  * memory callback into a branch delay slot, and from a code callback in
  * one; the branch state code callbacks in a delay slot see and write;
  * MIPS-3D branch condition codes. */
+#include "test_register_buffer.h"
 #include "test_word.h"
 
 const uint64_t code_start = 0x10000000;
@@ -1662,7 +1664,32 @@ static void test_mips_branch_changed_at_page_end(void)
     }
 }
 
+static void test_mips_register_buffers(void)
+{
+    const uint64_t vector[2] = {0x0102030405060708ULL, 0x8192a3b4c5d6e7f8ULL};
+    const uint32_t pair[2] = {0x31415926, 0x87654321};
+    const uint32_t pos = 19;
+
+    for (unsigned i = 0; i < 4; i++) {
+        const int mode = (i & 1 ? UC_MODE_MIPS64 : UC_MODE_MIPS32) |
+                         (i & 2 ? UC_MODE_BIG_ENDIAN : UC_MODE_LITTLE_ENDIAN);
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_MIPS, mode, &uc));
+        check_register_buffer(uc, UC_MIPS_REG_W1, vector, sizeof(vector));
+        check_register_buffer(uc, UC_MIPS_REG_F3, vector, sizeof(vector[0]));
+        check_register_buffer(uc, UC_MIPS_REG_DSPPOS, &pos, sizeof(pos));
+        if (mode & UC_MODE_MIPS64) {
+            check_register_buffer(uc, UC_MIPS_REG_AC2, vector, sizeof(vector));
+        } else {
+            check_register_buffer(uc, UC_MIPS_REG_AC2, pair, sizeof(pair));
+        }
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
+    {"test_mips_register_buffers", test_mips_register_buffers},
     {"test_mips_store_in_delay_slot", test_mips_store_in_delay_slot},
     {"test_mips_context_restore_delay_slot",
      test_mips_context_restore_delay_slot},
