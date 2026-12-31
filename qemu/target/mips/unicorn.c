@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-30: packed register buffers. */
 /* Modified by NeverD contributors, 2026-12-30: hardwired zero registers. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
@@ -16,12 +17,6 @@
 #include "uc_priv.h"
 #include "unicorn.h"
 #include "internal.h"
-
-#ifdef TARGET_MIPS64
-typedef uint64_t mipsreg_t;
-#else
-typedef uint32_t mipsreg_t;
-#endif
 
 /* What says which 64-bit segments there are */
 #define STATUS_SEGMENTS (1 << CP0St_KX | 1 << CP0St_SX | 1 << CP0St_UX)
@@ -51,11 +46,12 @@ static uint64_t mips_get_pc(struct uc_struct *uc)
  * that failed or at its last address, goes on with it. Any other PC starts
  * a new instruction stream, with no branch pending. UC is NULL for a
  * context. */
-static void write_pc(CPUMIPSState *env, struct uc_struct *uc, mipsreg_t value)
+static void write_pc(CPUMIPSState *env, struct uc_struct *uc,
+                     target_ulong value)
 {
     const uint32_t isa_mode = value & 1 ? MIPS_HFLAG_M16 : 0;
     const struct uc_outer_code *outer = uc ? uc_outer_insn(uc) : NULL;
-    const target_ulong pc = value & ~(mipsreg_t)1;
+    const target_ulong pc = value & ~(target_ulong)1;
 
     if (env->active_tc.PC == pc && (env->hflags & MIPS_HFLAG_M16) == isa_mode) {
         return;
@@ -63,7 +59,7 @@ static void write_pc(CPUMIPSState *env, struct uc_struct *uc, mipsreg_t value)
     env->active_tc.PC = pc;
     env->hflags &= ~(MIPS_HFLAG_BMASK | MIPS_HFLAG_M16);
     env->hflags |= isa_mode;
-    if (outer && (mipsreg_t)outer->pc == value) {
+    if (outer && (target_ulong)outer->pc == value) {
         uc_block_state(env, uc->outer.block_state, true);
     }
 }
@@ -173,19 +169,18 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         /* The low half is the FPR of the same number. */
         const wr_t *w = &env->active_fpu.fpr[regid - UC_MIPS_REG_W0].wr;
         CHECK_REG_TYPE(uint64_t[2]);
-        ((uint64_t *)value)[0] = w->d[0];
-        ((uint64_t *)value)[1] = w->d[1];
+        memcpy(value, w->d, sizeof(w->d));
     } else {
         switch (regid) {
         default:
             break;
         case UC_MIPS_REG_HI:
-            CHECK_REG_TYPE(mipsreg_t);
-            *(mipsreg_t *)value = env->active_tc.HI[0];
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, env->active_tc.HI[0]);
             break;
         case UC_MIPS_REG_LO:
-            CHECK_REG_TYPE(mipsreg_t);
-            *(mipsreg_t *)value = env->active_tc.LO[0];
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, env->active_tc.LO[0]);
             break;
         case UC_MIPS_REG_AC0:
         case UC_MIPS_REG_AC1:
@@ -193,9 +188,10 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         case UC_MIPS_REG_AC3: {
             /* A DSP accumulator: its LO, then its HI. */
             int n = regid - UC_MIPS_REG_AC0;
-            CHECK_REG_TYPE(mipsreg_t[2]);
-            ((mipsreg_t *)value)[0] = env->active_tc.LO[n];
-            ((mipsreg_t *)value)[1] = env->active_tc.HI[n];
+            CHECK_REG_TYPE(target_ulong[2]);
+            uc_store_reg_word(value, env->active_tc.LO[n]);
+            uc_store_reg_word((uint8_t *)value + sizeof(target_ulong),
+                              env->active_tc.HI[n]);
             break;
         }
         case UC_MIPS_REG_DSPCCOND:
@@ -212,25 +208,25 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             unsigned shift, width;
             dsp_control_field(regid, &shift, &width);
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value =
-                (env->active_tc.DSPControl >> shift) & ((1u << width) - 1);
+            stl_he_p(value, (env->active_tc.DSPControl >> shift) &
+                                ((1u << width) - 1));
             break;
         }
         case UC_MIPS_REG_PC:
-            CHECK_REG_TYPE(mipsreg_t);
-            *(mipsreg_t *)value = env->active_tc.PC;
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, env->active_tc.PC);
             break;
         case UC_MIPS_REG_CP0_CONFIG3:
-            CHECK_REG_TYPE(mipsreg_t);
-            *(mipsreg_t *)value = env->CP0_Config3;
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, env->CP0_Config3);
             break;
         case UC_MIPS_REG_CP0_STATUS:
-            CHECK_REG_TYPE(mipsreg_t);
-            *(mipsreg_t *)value = env->CP0_Status;
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, env->CP0_Status);
             break;
         case UC_MIPS_REG_CP0_USERLOCAL:
-            CHECK_REG_TYPE(mipsreg_t);
-            *(mipsreg_t *)value = env->active_tc.CP0_UserLocal;
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, env->active_tc.CP0_UserLocal);
             break;
         case UC_MIPS_REG_F0:
         case UC_MIPS_REG_F1:
@@ -265,19 +261,19 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
         case UC_MIPS_REG_F30:
         case UC_MIPS_REG_F31:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->active_fpu.fpr[regid - UC_MIPS_REG_F0].d;
+            stq_he_p(value, env->active_fpu.fpr[regid - UC_MIPS_REG_F0].d);
             break;
         case UC_MIPS_REG_FIR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->active_fpu.fcr0;
+            stl_he_p(value, env->active_fpu.fcr0);
             break;
         case UC_MIPS_REG_FCSR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->active_fpu.fcr31;
+            stl_he_p(value, env->active_fpu.fcr31);
             break;
         case UC_MIPS_REG_MSACSR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->active_tc.msacsr & MSACSR_MASK;
+            stl_he_p(value, env->active_tc.msacsr & MSACSR_MASK);
             break;
         }
     }
@@ -299,28 +295,28 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     } else if (regid >= UC_MIPS_REG_W0 && regid <= UC_MIPS_REG_W31) {
         wr_t *w = &env->active_fpu.fpr[regid - UC_MIPS_REG_W0].wr;
         CHECK_REG_TYPE(uint64_t[2]);
-        w->d[0] = ((const uint64_t *)value)[0];
-        w->d[1] = ((const uint64_t *)value)[1];
+        memcpy(w->d, value, sizeof(w->d));
     } else {
         switch (regid) {
         default:
             break;
         case UC_MIPS_REG_HI:
-            CHECK_REG_TYPE(mipsreg_t);
-            env->active_tc.HI[0] = *(mipsreg_t *)value;
+            CHECK_REG_TYPE(target_ulong);
+            env->active_tc.HI[0] = uc_load_reg_word(value);
             break;
         case UC_MIPS_REG_LO:
-            CHECK_REG_TYPE(mipsreg_t);
-            env->active_tc.LO[0] = *(mipsreg_t *)value;
+            CHECK_REG_TYPE(target_ulong);
+            env->active_tc.LO[0] = uc_load_reg_word(value);
             break;
         case UC_MIPS_REG_AC0:
         case UC_MIPS_REG_AC1:
         case UC_MIPS_REG_AC2:
         case UC_MIPS_REG_AC3: {
             int n = regid - UC_MIPS_REG_AC0;
-            CHECK_REG_TYPE(mipsreg_t[2]);
-            env->active_tc.LO[n] = ((const mipsreg_t *)value)[0];
-            env->active_tc.HI[n] = ((const mipsreg_t *)value)[1];
+            CHECK_REG_TYPE(target_ulong[2]);
+            env->active_tc.LO[n] = uc_load_reg_word(value);
+            env->active_tc.HI[n] =
+                uc_load_reg_word((const uint8_t *)value + sizeof(target_ulong));
             break;
         }
         case UC_MIPS_REG_DSPCCOND:
@@ -342,34 +338,38 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             mask = (target_ulong)((1u << width) - 1) << shift;
             env->active_tc.DSPControl =
                 (env->active_tc.DSPControl & ~mask) |
-                (((target_ulong)*(const uint32_t *)value << shift) & mask);
+                (((target_ulong)ldl_he_p(value) << shift) & mask);
             break;
         }
         case UC_MIPS_REG_PC:
-            CHECK_REG_TYPE(mipsreg_t);
+            CHECK_REG_TYPE(target_ulong);
             write_pc(env, mode & UC_MODE_CONTEXT_REGS ? NULL : env->uc,
-                     *(mipsreg_t *)value);
+                     uc_load_reg_word(value));
             *setpc = 1;
             break;
         case UC_MIPS_REG_CP0_CONFIG3:
-            CHECK_REG_TYPE(mipsreg_t);
-            env->CP0_Config3 = *(mipsreg_t *)value;
+            CHECK_REG_TYPE(target_ulong);
+            env->CP0_Config3 = uc_load_reg_word(value);
             break;
-        case UC_MIPS_REG_CP0_STATUS:
+        case UC_MIPS_REG_CP0_STATUS: {
+            target_ulong status;
+
             // TODO: ALL CP0 REGS
             // https://s3-eu-west-1.amazonaws.com/downloads-mips/documents/MD00090-2B-MIPS32PRA-AFP-06.02.pdf
             // https://s3-eu-west-1.amazonaws.com/downloads-mips/documents/MD00582-2B-microMIPS32-AFP-05.04.pdf
-            CHECK_REG_TYPE(mipsreg_t);
+            CHECK_REG_TYPE(target_ulong);
+            status = uc_load_reg_word(value);
             if (!(mode & UC_MODE_CONTEXT_REGS) &&
-                ((env->CP0_Status ^ *(mipsreg_t *)value) & STATUS_SEGMENTS)) {
+                ((env->CP0_Status ^ status) & STATUS_SEGMENTS)) {
                 tlb_flush(env_cpu(env));
             }
-            env->CP0_Status = *(mipsreg_t *)value;
+            env->CP0_Status = status;
             compute_hflags(env);
             break;
+        }
         case UC_MIPS_REG_CP0_USERLOCAL:
-            CHECK_REG_TYPE(mipsreg_t);
-            env->active_tc.CP0_UserLocal = *(mipsreg_t *)value;
+            CHECK_REG_TYPE(target_ulong);
+            env->active_tc.CP0_UserLocal = uc_load_reg_word(value);
             break;
         case UC_MIPS_REG_F0:
         case UC_MIPS_REG_F1:
@@ -404,11 +404,11 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         case UC_MIPS_REG_F30:
         case UC_MIPS_REG_F31:
             CHECK_REG_TYPE(uint64_t);
-            env->active_fpu.fpr[regid - UC_MIPS_REG_F0].d = *(uint64_t *)value;
+            env->active_fpu.fpr[regid - UC_MIPS_REG_F0].d = ldq_he_p(value);
             break;
         case UC_MIPS_REG_FCSR: {
             CHECK_REG_TYPE(uint32_t);
-            uint32_t arg1 = *(uint32_t *)value;
+            uint32_t arg1 = ldl_he_p(value);
             uint32_t original = env->active_fpu.fcr31;
             env->active_fpu.fcr31 =
                 (arg1 & env->active_fpu.fcr31_rw_bitmask) |
@@ -425,7 +425,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
         }
         case UC_MIPS_REG_MSACSR: {
             CHECK_REG_TYPE(uint32_t);
-            uint32_t msacsr = *(uint32_t *)value & MSACSR_MASK;
+            uint32_t msacsr = ldl_he_p(value) & MSACSR_MASK;
             /* A cause that is enabled, or unimplemented operation, would
              * raise an MSA floating-point exception, as for FCSR. */
             if ((GET_FP_ENABLE(msacsr) | FP_UNIMPLEMENTED) &
