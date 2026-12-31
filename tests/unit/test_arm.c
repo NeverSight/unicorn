@@ -2,6 +2,7 @@
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 /* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
 /* Modified by NeverD contributors, 2026-12-30: packed register buffers. */
+/* Modified by NeverD contributors, 2026-12-31: ARM register batches. */
 #include "unicorn_test.h"
 
 const uint64_t code_start = 0x1000;
@@ -1429,7 +1430,67 @@ static void test_arm_register_buffers(void)
     OK(uc_close(uc));
 }
 
+/* Q7, D14 and S29 overlap. A read can also supply a later register ID. */
+static void test_arm_batch_aliases(void)
+{
+    uc_engine *uc;
+    uint64_t q[2] = {0x0123456789abcdefULL, 0xfedcba9876543210ULL};
+    uint64_t d = 0xbadc0ffe13572468ULL, got[2] = {0};
+    uint32_t s = 0x8090a0b0, next = UC_ARM_REG_S28, word = 0;
+    uint32_t status = 0x60000000, copy = 0;
+    int regs[] = {UC_ARM_REG_Q7, UC_ARM_REG_SPSR, UC_ARM_REG_D14,
+                  UC_ARM_REG_R0, UC_ARM_REG_S29};
+    void *in[] = {q, &status, &d, &next, &s};
+    int reads[] = {UC_ARM_REG_R0, UC_ARM_REG_S29, UC_ARM_REG_SPSR,
+                   UC_ARM_REG_Q7, UC_ARM_REG_R0};
+    void *out[] = {&reads[4], &word, &copy, got, &word};
+
+    OK(uc_open(UC_ARCH_ARM, UC_MODE_ARM, &uc));
+    OK(uc_reg_write_batch(uc, regs, in, 5));
+    OK(uc_reg_read_batch(uc, reads, out, 5));
+    TEST_CHECK(reads[4] == UC_ARM_REG_S28 && word == (uint32_t)d);
+    TEST_CHECK(copy == status);
+    TEST_CHECK(got[0] == ((uint64_t)s << 32 | (uint32_t)d));
+    TEST_CHECK(got[1] == q[1]);
+    OK(uc_close(uc));
+}
+
+static void test_arm_batch_sizes(void)
+{
+    uc_engine *uc;
+    int regs[] = {UC_ARM_REG_R12, UC_ARM_REG_PC, UC_ARM_REG_Q15,
+                  UC_ARM_REG_R12};
+    uint32_t first[2] = {0x87654321}, last[2] = {0xfedcba98};
+    uint32_t pc[2] = {0x1001};
+    uint64_t q[2] = {0x1122334455667788ULL, 0x8899aabbccddeeffULL};
+    uint64_t zero[2] = {0}, got[2] = {0};
+    uint32_t r12[2] = {0}, address[2] = {0}, tail[2] = {0};
+    const void *in[] = {first, pc, q, last};
+    void *out[] = {r12, address, got, tail};
+    size_t src[] = {sizeof(first), sizeof(pc), sizeof(q) - 1, sizeof(last)};
+    size_t dst[] = {sizeof(r12), sizeof(address), sizeof(q) - 1, sizeof(tail)};
+
+    OK(uc_open(UC_ARCH_ARM, UC_MODE_ARM, &uc));
+    OK(uc_reg_write(uc, UC_ARM_REG_Q15, zero));
+    uc_assert_err(UC_ERR_OVERFLOW, uc_reg_write_batch2(uc, regs, in, src, 4));
+    TEST_CHECK(src[0] == 4 && src[1] == 4);
+    TEST_CHECK(src[2] == sizeof(q) - 1 && src[3] == sizeof(last));
+    OK(uc_reg_read(uc, UC_ARM_REG_Q15, got));
+    TEST_CHECK(got[0] == 0 && got[1] == 0);
+
+    got[0] = got[1] = 1;
+    uc_assert_err(UC_ERR_OVERFLOW, uc_reg_read_batch2(uc, regs, out, dst, 4));
+    TEST_CHECK(r12[0] == first[0] && address[0] == (pc[0] & ~1u));
+    TEST_CHECK(r12[1] == 0 && address[1] == 0 && tail[1] == 0);
+    TEST_CHECK(got[0] == 1 && got[1] == 1 && tail[0] == 0);
+    TEST_CHECK(dst[0] == 4 && dst[1] == 4);
+    TEST_CHECK(dst[2] == sizeof(q) - 1 && dst[3] == 8);
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm_context_regs", test_arm_context_regs},
+             {"test_arm_batch_aliases", test_arm_batch_aliases},
+             {"test_arm_batch_sizes", test_arm_batch_sizes},
              {"test_arm_nop", test_arm_nop},
              {"test_arm_thumb_sub", test_arm_thumb_sub},
              {"test_armeb_sub", test_armeb_sub},
