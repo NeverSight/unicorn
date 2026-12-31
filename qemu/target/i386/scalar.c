@@ -4,6 +4,7 @@
  */
 /* Modified by NeverD contributors, 2026-12-28: only code of a flat segment is
    interpreted. */
+/* Modified by NeverD contributors, 2026-12-31: countdown operands. */
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
@@ -3598,88 +3599,138 @@ bool x86_plan_register_link(CPUState *cpu, const TranslationBlock *tb,
     return true;
 }
 
-/* All branches must test the same counter, and no other operation may
- * write it. If the live counter covers the whole run, only the last
- * JNE can fall through. Dword writes zero-extend even for a net zero
- * change, so retain both the write mask and one width per destination. */
-static bool scalar_countdown_step(X86CountdownRun *run,
-                                  const X86ScalarInsn *ops, unsigned n)
+/* Dword writes zero-extend even for a net zero change. Retain the
+ * write mask and reject destinations that change width. */
+static bool scalar_countdown_regs(X86CountdownRegs *regs,
+                                  const X86ScalarInsn *ops, unsigned n,
+                                  const X86ScalarInsn *counter)
 {
-    const X86ScalarInsn *counter = &run->counter;
-    const X86ScalarInsn *latch = &ops[n - 2];
-    unsigned written = run->written, wide = run->wide;
+    unsigned updated = 0, changing;
 
-    if (ops[n - 1].op != SC_JCC ||
-        ops[n - 1].condition != X86_CONDITION_NE ||
-        latch->op != counter->op || latch->dst != counter->dst ||
-        latch->wide != counter->wide ||
-        (latch->op == SC_SUB && (!latch->immediate || latch->value != 1))) {
-        return false;
-    }
-    for (unsigned i = 0; i < n - 2; ++i) {
+    for (unsigned i = 0; i < n; ++i) {
         const X86ScalarInsn *op = &ops[i];
         unsigned mask;
 
-        /* Nothing else is taken, and of some other operations dst is a
-         * constant, not a register to make a mask of. */
+        /* Some other operations use dst for a constant. Check the
+         * operation before using dst as a register number. */
         if (op->op != SC_INC && op->op != SC_DEC && op->op != SC_LEA &&
             op->op != SC_ADD && op->op != SC_SUB) {
             return false;
         }
         mask = 1u << op->dst;
         if (op->dst == counter->dst ||
-            ((written & mask) && !!(wide & mask) != op->wide)) {
+            ((regs->written & mask) && !!(regs->wide & mask) != op->wide)) {
             return false;
         }
-        switch (op->op) {
-        case SC_INC:
-        case SC_DEC:
-            break;
-        case SC_LEA:
-            if (op->indexed || op->dst != op->src) {
-                return false;
-            }
-            break;
-        case SC_ADD:
-        case SC_SUB:
-            /* A wide read of a dword counter could see high bits
-             * that the first decrement then clears. */
-            if (!op->immediate && (op->src != counter->dst ||
-                                  (op->wide && !counter->wide))) {
-                return false;
-            }
-            break;
-        default:
+        if (op->op == SC_LEA && (op->indexed || op->dst != op->src)) {
             return false;
         }
-        written |= mask;
+        if (op->op == SC_ADD && !op->immediate && op->dst == op->src) {
+            /* Any other use of this value needs the intermediate sums. */
+            if (regs->doubled != op->dst &&
+                (regs->doubled >= 0 || (regs->written & mask))) {
+                return false;
+            }
+            regs->doubled = op->dst;
+        } else if (op->dst == regs->doubled) {
+            return false;
+        } else if ((op->op == SC_ADD || op->op == SC_SUB) && !op->immediate) {
+            int prev = regs->source[op->dst];
+
+            if (prev >= 0 && prev != op->src) {
+                return false;
+            }
+            regs->source[op->dst] = op->src;
+            regs->inputs |= 1u << op->src;
+            if (op->wide) {
+                regs->wide_inputs |= 1u << op->src;
+            }
+        }
+        if ((updated & mask) || (op->op != SC_INC && op->op != SC_DEC)) {
+            regs->nonunit |= mask;
+        }
+        updated |= mask;
+        regs->written |= mask;
         if (op->wide) {
-            wide |= mask;
+            regs->wide |= mask;
         }
     }
+    if (regs->doubled >= 0 && (regs->inputs & (1u << regs->doubled))) {
+        return false;
+    }
+
+    /* The backend has room for one sum of a changing source. That
+     * source must itself advance independently of all registers. */
+    changing = regs->inputs & (regs->written | (1u << counter->dst));
+    regs->progression = -1;
+    regs->check_range = false;
+    if (!changing) {
+        return true;
+    }
+    regs->progression = ctz32(changing);
+    if ((changing & (changing - 1)) || regs->source[regs->progression] >= 0) {
+        return false;
+    }
+    if (regs->wide_inputs & changing) {
+        if (regs->progression == counter->dst) {
+            return counter->wide;
+        }
+        if (!(regs->wide & changing)) {
+            /* Prove at entry that no dword update truncates the source
+             * of a wide read. Only unit steps have a range guard. */
+            if (regs->nonunit & changing) {
+                return false;
+            }
+            regs->check_range = true;
+        }
+    }
+    return true;
+}
+
+/* All latches must test the same counter. The caller checks that the
+ * live counter covers a whole pass before applying the combined updates. */
+static bool scalar_countdown_step(X86CountdownRun *run,
+                                  const X86ScalarInsn *ops, unsigned n)
+{
+    const X86ScalarInsn *counter = &run->counter;
+    const X86ScalarInsn *latch = &ops[n - 2];
+    X86CountdownRegs regs = run->regs;
+
+    if (ops[n - 1].op != SC_JCC || ops[n - 1].condition != X86_CONDITION_NE ||
+        latch->op != counter->op || latch->dst != counter->dst ||
+        latch->wide != counter->wide ||
+        (latch->op == SC_SUB && (!latch->immediate || latch->value != 1)) ||
+        !scalar_countdown_regs(&regs, ops, n - 2, counter)) {
+        return false;
+    }
+    run->regs = regs;
     for (unsigned i = 0; i < n - 2; ++i) {
         const X86ScalarInsn *op = &ops[i];
-        target_ulong change = op->op == SC_INC || op->op == SC_DEC
-                                  ? 1 : op->value;
-        if (op->op == SC_ADD || op->op == SC_SUB) {
-            if (!op->immediate) {
-                /* This source has already been decremented once
-                 * per preceding latch of the same pass. */
-                run->uses_counter = true;
-                run->factor[op->dst] += op->op == SC_ADD ? 1 : -1;
-                change = -(target_ulong)run->steps;
-            }
+        target_ulong change =
+            op->op == SC_INC || op->op == SC_DEC ? 1 : op->value;
+        bool carry = op->op == SC_ADD || op->op == SC_SUB;
+
+        if (carry && !op->immediate) {
+            run->factor[op->dst] += op->op == SC_ADD ? 1 : -1;
+            /* Include source advances since the start of this pass. */
+            change = op->src == counter->dst ? -(target_ulong)run->steps
+                                             : run->delta[op->src];
+        }
+        if (op->op == SC_DEC || op->op == SC_SUB) {
+            change = -change;
+        }
+        if (carry) {
             run->carry = *op;
             run->carry_step = run->steps;
             run->after_carry = 0;
+            run->after_source = 0;
         } else if (op->dst == run->carry.dst) {
-            run->after_carry += op->op == SC_DEC ? -change : change;
+            run->after_carry += change;
+        } else if (op->dst == run->carry.src) {
+            run->after_source += change;
         }
-        run->delta[op->dst] += op->op == SC_DEC || op->op == SC_SUB
-                                   ? -change : change;
+        run->delta[op->dst] += change;
     }
-    run->written = written;
-    run->wide = wide;
     ++run->steps;
     run->insns += n;
     return true;
@@ -3700,7 +3751,9 @@ static bool scalar_countdown_run(X86ScalarLoop *loop, unsigned n,
     if (pc > limit - available) {
         return false;
     }
-    *run = (X86CountdownRun){ .counter = ops[n - 2] };
+    *run = (X86CountdownRun){ .counter = ops[n - 2],
+                              .regs = { .doubled = -1 } };
+    memset(run->regs.source, -1, sizeof(run->regs.source));
     while (n >= 2 && n <= TCG_MAX_INSNS - run->insns &&
            scalar_countdown_step(run, ops, n)) {
         target_ulong disp = ops[n - 1].value;

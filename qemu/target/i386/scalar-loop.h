@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Copyright (c) 2026 NeverD contributors
  */
+/* Modified by NeverD contributors, 2026-12-31: countdown operands. */
 #ifndef I386_SCALAR_LOOP_H
 #define I386_SCALAR_LOOP_H
 
@@ -58,21 +59,34 @@ typedef enum X86PackedOp {
     PACKED_PSUBSW, PACKED_PSUBUB, PACKED_PSUBUW,
 } X86PackedOp;
 
+/* Track a common width and at most one source per destination. Keep this
+ * separate from the accumulated changes so a rejected branch cannot
+ * alter the plan for an already accepted prefix. */
+typedef struct X86CountdownRegs {
+    unsigned written, wide;
+    int8_t source[CPU_NB_REGS]; /* -1 for no register addend */
+    unsigned inputs, wide_inputs;
+    unsigned nonunit; /* May advance by more than one per latch */
+    int progression;  /* Source advancing by a constant, if any */
+    int doubled;      /* Independent destination of ADD r,r */
+    bool check_range;
+} X86CountdownRegs;
+
 /* Consecutive JNE latches can test the same decreasing register before
- * reaching a common slow exit. Combine independent register advances
- * only on a path proved to take every branch up to the final latch. */
+ * reaching a common slow exit. Combine the updates only on a path
+ * proved to take every branch up to the final latch. */
 typedef struct X86CountdownRun {
     X86ScalarInsn counter;
-    /* Per-pass update is delta + factor * initial counter. */
+    X86CountdownRegs regs;
+    /* Per pass, add delta + factor * source at entry. For a register
+     * added only to itself, factor counts the doublings instead. */
     target_ulong delta[CPU_NB_REGS];
     int factor[CPU_NB_REGS];
-    bool uses_counter;
     X86ScalarInsn carry;
     unsigned carry_step;
-    target_ulong after_carry;
+    target_ulong after_carry, after_source;
     target_ulong next;
     unsigned steps, insns;
-    unsigned written, wide;
 } X86CountdownRun;
 
 typedef struct X86ScalarLoop {
