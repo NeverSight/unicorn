@@ -4,6 +4,7 @@
 /* Modified by NeverD contributors, 2026-12-30: overlapping batch IDs. */
 /* Modified by NeverD contributors, 2026-12-31: portable scalar inputs. */
 /* Modified by NeverD contributors, 2026-12-31: MMX views and batch ordering. */
+/* Modified by NeverD contributors, 2026-12-31: batch size ordering. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -1651,6 +1652,39 @@ static void test_batch_dword_ids(void)
         TEST_CHECK(full == ((d & ~0xffu) | low));
         OK(uc_close(uc));
     }
+}
+
+/* Each checked transfer consumes its size at the point of use. A read
+ * can replace a later capacity, and a write can read an earlier size. */
+static void test_batch_capacity_order(void)
+{
+    const int acc = sizeof(size_t) == 8 ? UC_X86_REG_RAX : UC_X86_REG_EAX;
+    const int read_ids[] = {acc, UC_X86_REG_BX, UC_X86_REG_CL};
+    const int write_ids[] = {UC_X86_REG_BX, acc, UC_X86_REG_CL};
+    size_t sizes[] = {16, 16, 16};
+    size_t one = 1, out = 0;
+    uint16_t b = 0x1234, read_b = 0xcafe;
+    uint8_t c = 42, read_c = 0xcc;
+    void *dst[] = {&sizes[1], &read_b, &read_c};
+    const void *src[] = {&b, &sizes[0], &c};
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_reg_write(uc, acc, &one));
+    uc_assert_err(UC_ERR_OVERFLOW,
+                  uc_reg_read_batch2(uc, read_ids, dst, sizes, 3));
+    TEST_CHECK(sizes[0] == sizeof(one) && sizes[1] == 1 && sizes[2] == 16);
+    TEST_CHECK(read_b == 0xcafe && read_c == 0xcc);
+
+    sizes[0] = sizes[1] = 16;
+    OK(uc_reg_write_batch2(uc, write_ids, src, sizes, 3));
+    TEST_CHECK(sizes[0] == sizeof(b) && sizes[1] == sizeof(out) &&
+               sizes[2] == sizeof(c));
+    OK(uc_reg_read(uc, acc, &out));
+    OK(uc_reg_read(uc, UC_X86_REG_BX, &read_b));
+    OK(uc_reg_read(uc, UC_X86_REG_CL, &read_c));
+    TEST_CHECK(out == sizeof(b) && read_b == b && read_c == c);
+    OK(uc_close(uc));
 }
 
 /* Checked batches stop at the first small buffer. Unchecked transfers
@@ -6696,6 +6730,7 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"batch_qword_ids", test_batch_qword_ids},
              {"batch_order", test_batch_order},
              {"batch_dword_ids", test_batch_dword_ids},
+             {"batch_capacity_order", test_batch_capacity_order},
              {"register_batches", test_register_batches},
              {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},

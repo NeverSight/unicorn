@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-31: checked x86 batches. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 
@@ -21,6 +22,20 @@ uc_err x86_write_reg(struct uc_struct *uc, unsigned regid, const void *value,
                      int *setpc);
 uc_err x86_write_batch(struct uc_struct *uc, const int *regs,
                        void *const *vals, int count, int *setpc);
+
+#if defined(__GNUC__) && !defined(_WIN32)
+#define X86_REG_INTERNAL __attribute__((visibility("hidden")))
+#else
+#define X86_REG_INTERNAL
+#endif
+X86_REG_INTERNAL
+uc_err x86_read_batch2(struct uc_struct *uc, const int *regs,
+                       void *const *vals, size_t *sizes, int count);
+X86_REG_INTERNAL
+uc_err x86_write_batch2(struct uc_struct *uc, const int *regs,
+                        const void *const *vals, size_t *sizes, int count,
+                        int *setpc);
+#undef X86_REG_INTERNAL
 
 void uc_init_x86_64(struct uc_struct *uc);
 bool x86_resident_scalar(struct uc_struct *uc, uint64_t pc, uint64_t until,

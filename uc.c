@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-31: checked x86 batches. */
 /* Modified by NeverD contributors, 2026-12-31: reuse the first checked
  * interval of a host memory access. */
 /* Modified by NeverD contributors, 2026-12-30: SPARC32 start address and
@@ -779,6 +780,19 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
                           size_t *sizes, int count)
 {
     UC_INIT_READ(uc);
+#ifdef UNICORN_HAS_X86
+    if (uc->arch == UC_ARCH_X86) {
+        uc_err err;
+        if (unlikely(count == 1)) {
+            err = reg_read_x86_64(uc->cpu->env_ptr, uc->mode, *regs, *vals,
+                                  sizes);
+        } else {
+            err = x86_read_batch2(uc, regs, vals, sizes, count);
+        }
+        restore_jit_state(uc);
+        return err;
+    }
+#endif
 #ifdef UNICORN_HAS_ARM
     if (uc->arch == UC_ARCH_ARM) {
         uc_err err = arm_read_batch2(uc, regs, vals, sizes, count);
@@ -817,6 +831,16 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
     uc_err err = UC_ERR_OK;
     int i;
 
+#ifdef UNICORN_HAS_X86
+    if (uc->arch == UC_ARCH_X86) {
+        if (unlikely(count == 1)) {
+            err = reg_write_x86_64(env, mode, *regs, *vals, sizes, &setpc);
+        } else {
+            err = x86_write_batch2(uc, regs, vals, sizes, count, &setpc);
+        }
+        return finish_batch_write(uc, setpc, err);
+    }
+#endif
 #ifdef UNICORN_HAS_ARM64
     if (uc->arch == UC_ARCH_ARM64) {
         err = arm64_write_batch2(uc, regs, vals, sizes, count, &setpc);
