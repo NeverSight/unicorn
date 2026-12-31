@@ -8,6 +8,7 @@
    only; the timers of an engine end with it.
    Modified by NeverD contributors, 2026-12-29: the callbacks of the special
    registers are no part of a context. */
+/* Modified by NeverD contributors, 2026-12-31: unaligned register buffers. */
 
 #include "qemu/osdep.h"
 #include "hw/ppc/ppc.h"
@@ -20,12 +21,6 @@
 #include "mmu-hash64.h"
 #include "exec/helper-proto.h"
 #include "cpu.h"
-
-#ifdef TARGET_PPC64
-typedef uint64_t ppcreg_t;
-#else
-typedef uint32_t ppcreg_t;
-#endif
 
 // Unicorn version to ensure writing MSR without exception
 static inline int uc_ppc_store_msr(CPUPPCState *env, target_ulong value,
@@ -150,6 +145,20 @@ static void reg_reset(struct uc_struct *uc)
     env->nip = 0;
 }
 
+/* The API puts the low doubleword first, in host byte order, for both
+ * AltiVec and VSX. VsrD numbers from the high end. */
+static void read_vector(const ppc_vsr_t *v, void *value)
+{
+    stq_he_p(value, v->VsrD(1));
+    stq_he_p((char *)value + sizeof(uint64_t), v->VsrD(0));
+}
+
+static void write_vector(ppc_vsr_t *v, const void *value)
+{
+    v->VsrD(1) = ldq_he_p(value);
+    v->VsrD(0) = ldq_he_p((const char *)value + sizeof(uint64_t));
+}
+
 // http://www.csit-sun.pub.ro/~cpop/Documentatie_SMP/Motorola_PowerPC/PowerPc/GenInfo/pemch2.pdf
 DEFAULT_VISIBILITY
 uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
@@ -159,38 +168,33 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     uc_err ret = UC_ERR_ARG;
 
     if (regid >= UC_PPC_REG_0 && regid <= UC_PPC_REG_31) {
-        CHECK_REG_TYPE(ppcreg_t);
-        *(ppcreg_t *)value = env->gpr[regid - UC_PPC_REG_0];
+        CHECK_REG_TYPE(target_ulong);
+        uc_store_reg_word(value, env->gpr[regid - UC_PPC_REG_0]);
     } else if (regid >= UC_PPC_REG_FPR0 && regid <= UC_PPC_REG_FPR31) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->vsr[regid - UC_PPC_REG_FPR0].VsrD(0);
+        stq_he_p(value, env->vsr[regid - UC_PPC_REG_FPR0].VsrD(0));
     } else if (regid >= UC_PPC_REG_CR0 && regid <= UC_PPC_REG_CR7) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = env->crf[regid - UC_PPC_REG_CR0];
+        stl_he_p(value, env->crf[regid - UC_PPC_REG_CR0]);
     } else if (regid >= UC_PPC_REG_V0 && regid <= UC_PPC_REG_V31) {
-        /* The least significant doubleword first. */
-        ppc_avr_t *v = cpu_avr_ptr(env, regid - UC_PPC_REG_V0);
         CHECK_REG_TYPE(uint64_t[2]);
-        ((uint64_t *)value)[0] = v->VsrD(1);
-        ((uint64_t *)value)[1] = v->VsrD(0);
+        read_vector(cpu_avr_ptr(env, regid - UC_PPC_REG_V0), value);
     } else if (regid >= UC_PPC_REG_VS0 && regid <= UC_PPC_REG_VS31) {
-        ppc_vsr_t *v = &env->vsr[regid - UC_PPC_REG_VS0];
         CHECK_REG_TYPE(uint64_t[2]);
-        ((uint64_t *)value)[0] = v->VsrD(1);
-        ((uint64_t *)value)[1] = v->VsrD(0);
+        read_vector(&env->vsr[regid - UC_PPC_REG_VS0], value);
     } else if (regid == UC_PPC_REG_VSCR) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = helper_mfvscr(env);
+        stl_he_p(value, helper_mfvscr(env));
     } else if (regid == UC_PPC_REG_VRSAVE) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = (uint32_t)env->spr[SPR_VRSAVE];
+        stl_he_p(value, (uint32_t)env->spr[SPR_VRSAVE]);
     } else {
         switch (regid) {
         default:
             break;
         case UC_PPC_REG_PC:
-            CHECK_REG_TYPE(ppcreg_t);
-            *(ppcreg_t *)value = env->nip;
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, env->nip);
             break;
         case UC_PPC_REG_CR: {
             CHECK_REG_TYPE(uint32_t);
@@ -200,29 +204,29 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
                 val <<= 4;
                 val |= env->crf[i];
             }
-            *(uint32_t *)value = val;
+            stl_he_p(value, val);
             break;
         }
         case UC_PPC_REG_LR:
-            CHECK_REG_TYPE(ppcreg_t);
-            *(ppcreg_t *)value = env->lr;
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, env->lr);
             break;
         case UC_PPC_REG_CTR:
-            CHECK_REG_TYPE(ppcreg_t);
-            *(ppcreg_t *)value = env->ctr;
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, env->ctr);
             break;
         case UC_PPC_REG_MSR:
-            CHECK_REG_TYPE(ppcreg_t);
-            *(ppcreg_t *)value = env->msr;
+            CHECK_REG_TYPE(target_ulong);
+            uc_store_reg_word(value, env->msr);
             break;
         case UC_PPC_REG_XER:
             /* SO, OV and CA (and OV32 and CA32) live apart from env->xer. */
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = cpu_read_xer(env);
+            stl_he_p(value, cpu_read_xer(env));
             break;
         case UC_PPC_REG_FPSCR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->fpscr;
+            stl_he_p(value, env->fpscr);
             break;
         }
     }
@@ -239,44 +243,40 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     uc_err ret = UC_ERR_ARG;
 
     if (regid >= UC_PPC_REG_0 && regid <= UC_PPC_REG_31) {
-        CHECK_REG_TYPE(ppcreg_t);
-        env->gpr[regid - UC_PPC_REG_0] = *(ppcreg_t *)value;
+        CHECK_REG_TYPE(target_ulong);
+        env->gpr[regid - UC_PPC_REG_0] = uc_load_reg_word(value);
     } else if (regid >= UC_PPC_REG_FPR0 && regid <= UC_PPC_REG_FPR31) {
         CHECK_REG_TYPE(uint64_t);
-        env->vsr[regid - UC_PPC_REG_FPR0].VsrD(0) = *(uint64_t *)value;
+        env->vsr[regid - UC_PPC_REG_FPR0].VsrD(0) = ldq_he_p(value);
     } else if (regid >= UC_PPC_REG_CR0 && regid <= UC_PPC_REG_CR7) {
         CHECK_REG_TYPE(uint32_t);
-        env->crf[regid - UC_PPC_REG_CR0] = (*(uint32_t *)value) & 0b1111;
+        env->crf[regid - UC_PPC_REG_CR0] = ldl_he_p(value) & 0xf;
     } else if (regid >= UC_PPC_REG_V0 && regid <= UC_PPC_REG_V31) {
-        ppc_avr_t *v = cpu_avr_ptr(env, regid - UC_PPC_REG_V0);
         CHECK_REG_TYPE(uint64_t[2]);
-        v->VsrD(1) = ((const uint64_t *)value)[0];
-        v->VsrD(0) = ((const uint64_t *)value)[1];
+        write_vector(cpu_avr_ptr(env, regid - UC_PPC_REG_V0), value);
     } else if (regid >= UC_PPC_REG_VS0 && regid <= UC_PPC_REG_VS31) {
-        ppc_vsr_t *v = &env->vsr[regid - UC_PPC_REG_VS0];
         CHECK_REG_TYPE(uint64_t[2]);
-        v->VsrD(1) = ((const uint64_t *)value)[0];
-        v->VsrD(0) = ((const uint64_t *)value)[1];
+        write_vector(&env->vsr[regid - UC_PPC_REG_VS0], value);
     } else if (regid == UC_PPC_REG_VSCR) {
         /* Keeps SAT apart and the NJ bit in the vector float status. */
         CHECK_REG_TYPE(uint32_t);
-        helper_mtvscr(env, *(const uint32_t *)value);
+        helper_mtvscr(env, ldl_he_p(value));
     } else if (regid == UC_PPC_REG_VRSAVE) {
         CHECK_REG_TYPE(uint32_t);
-        env->spr[SPR_VRSAVE] = *(const uint32_t *)value;
+        env->spr[SPR_VRSAVE] = (uint32_t)ldl_he_p(value);
     } else {
         switch (regid) {
         default:
             break;
         case UC_PPC_REG_PC:
-            CHECK_REG_TYPE(ppcreg_t);
-            env->nip = *(ppcreg_t *)value;
+            CHECK_REG_TYPE(target_ulong);
+            env->nip = uc_load_reg_word(value);
             *setpc = 1;
             break;
         case UC_PPC_REG_CR: {
             CHECK_REG_TYPE(uint32_t);
             int i;
-            uint32_t val = *(uint32_t *)value;
+            uint32_t val = ldl_he_p(value);
             for (i = 7; i >= 0; i--) {
                 env->crf[i] = val & 0b1111;
                 val >>= 4;
@@ -284,20 +284,20 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         }
         case UC_PPC_REG_LR:
-            CHECK_REG_TYPE(ppcreg_t);
-            env->lr = *(ppcreg_t *)value;
+            CHECK_REG_TYPE(target_ulong);
+            env->lr = uc_load_reg_word(value);
             break;
         case UC_PPC_REG_CTR:
-            CHECK_REG_TYPE(ppcreg_t);
-            env->ctr = *(ppcreg_t *)value;
+            CHECK_REG_TYPE(target_ulong);
+            env->ctr = uc_load_reg_word(value);
             break;
         case UC_PPC_REG_MSR:
-            CHECK_REG_TYPE(ppcreg_t);
-            uc_ppc_store_msr(env, *(ppcreg_t *)value, 0);
+            CHECK_REG_TYPE(target_ulong);
+            uc_ppc_store_msr(env, uc_load_reg_word(value), 0);
             break;
         case UC_PPC_REG_XER:
             CHECK_REG_TYPE(uint32_t);
-            cpu_write_xer(env, *(uint32_t *)value);
+            cpu_write_xer(env, ldl_he_p(value));
             break;
         case UC_PPC_REG_FPSCR:
             CHECK_REG_TYPE(uint32_t);
@@ -306,7 +306,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             if (mode & UC_MODE_CONTEXT_REGS) {
                 return UC_ERR_ARG;
             }
-            do_store_fpscr(env, *(uint32_t *)value, 0xffffffff);
+            do_store_fpscr(env, ldl_he_p(value), 0xffffffff);
             break;
         }
     }
