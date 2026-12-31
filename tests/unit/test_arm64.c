@@ -3,6 +3,7 @@
 /* Modified by NeverD contributors, 2026-12-28: live and saved batch reads. */
 /* Modified by NeverD contributors, 2026-12-30: packed register buffers and
  * ordered batch transfers, FP control and status, CPACR_EL1 width. */
+/* Modified by NeverD contributors, 2026-12-31: SIMD constants and shifts. */
 #include "acutest.h"
 #include "unicorn/unicorn.h"
 #include "unicorn_test.h"
@@ -1388,8 +1389,64 @@ static void test_arm64_context_regs(void)
     OK(uc_close(uc));
 }
 
+/* Repetition at 16 or 32 bits would change these 32- and 64-bit lanes. */
+static void test_arm64_simd_immediates(void)
+{
+    const char code[] =
+        "\x40\x47\x02\x4f"  // movi v0.4s, #0x5a, lsl #16
+        "\x41\xe5\x02\x6f"  // movi v1.2d, #0x00ff0000ff00ff00
+        "\x22\xe4\x00\x6f"  // movi v2.2d, #0xff
+        "\x03\xe6\x07\x6f"; // movi v3.2d, #0xffffffff00000000
+    const uint64_t expected[] = {
+        UINT64_C(0x005a0000005a0000), UINT64_C(0x00ff0000ff00ff00),
+        UINT64_C(0x00000000000000ff), UINT64_C(0xffffffff00000000),
+    };
+    uc_engine *uc;
+    uint64_t q[2];
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_MAX);
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    for (unsigned i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        OK(uc_reg_read(uc, UC_ARM64_REG_Q0 + i, q));
+        TEST_CHECK(q[0] == expected[i]);
+        TEST_CHECK(q[1] == expected[i]);
+    }
+    OK(uc_close(uc));
+}
+
+static void test_arm64_simd_shift_widths(void)
+{
+    const char code[] =
+        "\x20\x44\xa2\x6e"  // ushl v0.4s, v1.4s, v2.4s
+        "\x23\x44\xe2\x6e"; // ushl v3.2d, v1.2d, v2.2d
+    const uint64_t values[] = {UINT64_C(0x0123456789abcdef),
+                               UINT64_C(0xfedcba9876543210)};
+    /* Only the low byte of each count matters. Each 64-bit shift crosses
+     * the boundary between its two 32-bit halves. */
+    const uint64_t counts[] = {UINT64_C(0xabcd0010ffff0008),
+                               UINT64_C(0xffffffff000000f0)};
+    uc_engine *uc;
+    uint64_t q[2];
+
+    uc_common_setup(&uc, UC_ARCH_ARM64, UC_MODE_ARM, code, sizeof(code) - 1,
+                    UC_CPU_ARM64_MAX);
+    OK(uc_reg_write(uc, UC_ARM64_REG_Q1, values));
+    OK(uc_reg_write(uc, UC_ARM64_REG_Q2, counts));
+    OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
+    OK(uc_reg_read(uc, UC_ARM64_REG_Q0, q));
+    TEST_CHECK(q[0] == UINT64_C(0x45670000abcdef00));
+    TEST_CHECK(q[1] == UINT64_C(0x7f6e5d4c00007654));
+    OK(uc_reg_read(uc, UC_ARM64_REG_Q3, q));
+    TEST_CHECK(q[0] == UINT64_C(0x23456789abcdef00));
+    TEST_CHECK(q[1] == UINT64_C(0x0000fedcba987654));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm64_context_regs", test_arm64_context_regs},
              {"test_arm64_until", test_arm64_until},
+             {"test_arm64_simd_immediates", test_arm64_simd_immediates},
+             {"test_arm64_simd_shift_widths", test_arm64_simd_shift_widths},
 #define UC_ARM64_ATOMIC_TEST(Name) {#Name, Name},
 #include "arm64_atomic_cases.inc"
 #undef UC_ARM64_ATOMIC_TEST
