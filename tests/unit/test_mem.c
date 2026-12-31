@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-31: check both ends of a
+ * wrapping host access and a miss between valid lookups. */
 /* Modified by NeverD contributors, 2026-12-29: select tests by guest ISA. */
 /* Modified by NeverD contributors, 2026-12-23: snapshot restores, unmaps and
    copied regions; split MMIO regions. */
@@ -1045,14 +1047,20 @@ static void test_virtual_write(void)
 static void test_mem_addr_size_wraparound(void)
 {
     uc_engine *uc;
-    uint8_t buf[0x1000];
+    const uint8_t high = 0x47, low = 0x28;
+    uint8_t buf[0x2000];
 
     OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
     OK(uc_mem_map(uc, 0,                     0x1000, UC_PROT_ALL));
     OK(uc_mem_map(uc, 0xFFFFFFFFFFFFF000ULL, 0x1000, UC_PROT_ALL));
 
+    OK(uc_mem_write(uc, UINT64_MAX, &high, 1));
+    OK(uc_mem_write(uc, 0, &low, 1));
+
+    memset(buf, 0xa5, sizeof(buf));
     uc_assert_err(UC_ERR_READ_UNMAPPED,
         uc_mem_read(uc, 0xFFFFFFFFFFFFF000ULL, buf, 0x2000));
+    TEST_CHECK(buf[0xfff] == 0xa5 && buf[0x1000] == 0xa5);
     uc_assert_err(UC_ERR_WRITE_UNMAPPED,
         uc_mem_write(uc, 0xFFFFFFFFFFFFF000ULL, buf, 0x2000));
     uc_assert_err(UC_ERR_NOMEM,
@@ -1062,7 +1070,14 @@ static void test_mem_addr_size_wraparound(void)
 
     // The non-wrapping single-page case must still work for both regions.
     OK(uc_mem_read(uc, 0xFFFFFFFFFFFFF000ULL, buf, 0x1000));
-    OK(uc_mem_read(uc, 0,                     buf, 0x1000));
+    TEST_CHECK(buf[0xfff] == high);
+
+    /* An unmapped lookup between hits must not hide either page. */
+    uc_assert_err(UC_ERR_READ_UNMAPPED, uc_mem_read(uc, 0x1000, buf, 1));
+    OK(uc_mem_read(uc, 0, buf, 0x1000));
+    TEST_CHECK(buf[0] == low);
+    OK(uc_mem_read(uc, UINT64_MAX, buf, 1));
+    TEST_CHECK(buf[0] == high);
 
     OK(uc_close(uc));
 }

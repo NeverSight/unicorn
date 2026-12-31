@@ -15,6 +15,8 @@
  *  snapshot holds.
  *  Modified by NeverD contributors, 2026-12-29: snapshot copies and the
  *  visibility of host edits to running code.
+ *  Modified by NeverD contributors, 2026-12-31: section lookups and
+ *  host writes to RAM.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -266,12 +268,13 @@ void address_space_dispatch_compact(AddressSpaceDispatch *d)
 static inline bool section_covers_addr(const MemoryRegionSection *section,
                                        hwaddr addr)
 {
-    /* Memory topology clips a memory region to [0, 2^64); size.hi > 0 means
-     * the section must cover the entire address space.
-     */
-    return int128_gethi(section->size) ||
-           range_covers_byte(section->offset_within_address_space,
-                             int128_getlo(section->size), addr);
+    /* Sections are clipped to [0, 2^64). Below the start, unsigned
+     * subtraction wraps to an offset at least as large as the section.
+     * A nonzero high word denotes the entire address space. */
+    uint64_t offset = addr - section->offset_within_address_space;
+
+    return offset < int128_getlo(section->size) ||
+           unlikely(int128_gethi(section->size));
 }
 
 static MemoryRegionSection *phys_page_find(AddressSpaceDispatch *d, hwaddr addr)
@@ -319,12 +322,15 @@ static MemoryRegionSection *address_space_lookup_region(AddressSpaceDispatch *d,
     MemoryRegionSection *section = d->mru_section;
     subpage_t *subpage;
 
-    if (!section || section == &d->map.sections[PHYS_SECTION_UNASSIGNED] ||
-        !section_covers_addr(section, addr)) {
+    /* The unassigned section spans every address. Never cache it in
+     * place of the last successful lookup. */
+    if (unlikely(!section || !section_covers_addr(section, addr))) {
         section = phys_page_find(d, addr);
-        d->mru_section = section;
+        if (section != &d->map.sections[PHYS_SECTION_UNASSIGNED]) {
+            d->mru_section = section;
+        }
     }
-    if (resolve_subpage && section->mr->subpage) {
+    if (unlikely(resolve_subpage && section->mr->subpage)) {
         subpage = container_of(section->mr, subpage_t, iomem);
         section = &d->map.sections[subpage->sub_section[SUBPAGE_IDX(addr)]];
     }
@@ -1960,6 +1966,13 @@ static void invalidate_host_write(struct uc_struct *uc, MemoryRegion *mr,
     mmap_unlock();
 }
 
+static inline void write_ram(struct uc_struct *uc, MemoryRegion *mr,
+                             uint8_t *dst, const uint8_t *buf, hwaddr len)
+{
+    memcpy(dst, buf, len);
+    invalidate_host_write(uc, mr, (uintptr_t)dst, len);
+}
+
 /* A device's callback may change the map of memory, so the part of an access
  * that is left goes to what is there then. */
 static MemTxResult
@@ -1988,8 +2001,7 @@ address_space_write_continue(AddressSpace *as, hwaddr addr, MemTxAttrs attrs,
         } else {
             /* RAM case */
             ram_ptr = qemu_ram_ptr_length(uc, mr->ram_block, addr1, &l, false);
-            memcpy(ram_ptr, buf, l);
-            invalidate_host_write(uc, mr, (uintptr_t)ram_ptr, l);
+            write_ram(uc, mr, ram_ptr, buf, l);
         }
 
         if (release_lock) {
@@ -2021,7 +2033,14 @@ static bool write_mapped_memory(AddressSpace *as, MemoryRegion *mr,
     hwaddr offset, l = len;
 
     if (mr->ram && mr->container == as->root && !as->uc->snapshot_level) {
+        uint8_t *dst;
+
         offset = addr - mr->addr;
+        dst = qemu_ram_ptr_length(as->uc, mr->ram_block, offset, &l, false);
+        if (l == len) {
+            write_ram(as->uc, mr, dst, buf, len);
+            return true;
+        }
     } else {
         mr = address_space_translate(as, addr, &offset, &l, true, attrs);
     }
