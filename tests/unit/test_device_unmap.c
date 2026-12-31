@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * validate a full host access and recheck the map after device callbacks. */
 /* Original tests of devices whose callbacks change the map of memory, NeverD
  * contributors, 2026-12-27. Licensed under the same terms as the Unicorn unit
  * tests. */
@@ -464,7 +466,78 @@ static void test_code_of_a_device_goes_away(void)
     }
 }
 
+/* A host access begins on the last byte of the device. Its callback replaces
+ * the next mapping, which may already have been seen by the range check. */
+static uint64_t replace_next(uc_engine *uc, uint64_t offset, unsigned size,
+                             void *user_data)
+{
+    const uint8_t value = 0x42;
+    unsigned *calls = user_data;
+
+    (*calls)++;
+    TEST_CHECK(offset == Size - 1 && size == 1);
+    OK(uc_mem_unmap(uc, Device + Size, Size));
+    if (*calls == 3) {
+        return 0x73;
+    }
+    OK(uc_mem_map(uc, Device + Size, Size, UC_PROT_READ));
+    OK(uc_mem_write(uc, Device + Size, &value, 1));
+    return 0x73;
+}
+
+static void write_and_replace(uc_engine *uc, uint64_t offset, unsigned size,
+                              uint64_t value, void *user_data)
+{
+    TEST_CHECK(value == 0x51);
+    replace_next(uc, offset, size, user_data);
+}
+
+static void test_host_across_device(void)
+{
+    const uint64_t start = Device + Size - 1;
+
+    FOREACH_ACCESS(a)
+    {
+        uint8_t bytes[Size + 2], first;
+        unsigned calls = 0;
+        uc_engine *uc;
+
+        if (a > accesses && a[-1].arch == a->arch) {
+            continue;
+        }
+        uc = open_engine(a);
+        OK(uc_mmio_map(uc, Device, Size, replace_next, &calls,
+                       write_and_replace, &calls));
+        OK(uc_mem_map(uc, Device + Size, Size, UC_PROT_READ));
+
+        /* A hole after both mappings must be detected before any I/O. */
+        memset(bytes, 0x51, sizeof(bytes));
+        uc_assert_err(UC_ERR_READ_UNMAPPED,
+                      uc_mem_read(uc, start, bytes, sizeof(bytes)));
+        TEST_CHECK(calls == 0 && bytes[0] == 0x51 && bytes[1] == 0x51);
+        uc_assert_err(UC_ERR_WRITE_UNMAPPED,
+                      uc_mem_write(uc, start, bytes, sizeof(bytes)));
+        OK(uc_mem_read(uc, Device + Size, &first, 1));
+        TEST_CHECK(calls == 0 && first == 0);
+
+        /* A complete range must use the new mapping after each callback. */
+        OK(uc_mem_read(uc, start, bytes, 2));
+        TEST_CHECK(calls == 1 && bytes[0] == 0x73 && bytes[1] == 0x42);
+        bytes[0] = 0x51;
+        bytes[1] = 0x62;
+        OK(uc_mem_write(uc, start, bytes, 2));
+        OK(uc_mem_read(uc, Device + Size, &first, 1));
+        TEST_CHECK(calls == 2 && first == 0x62);
+
+        /* This time the callback removes the next page without replacing it. */
+        uc_assert_err(UC_ERR_READ_UNMAPPED, uc_mem_read(uc, start, bytes, 2));
+        TEST_CHECK(calls == 3 && bytes[0] == 0x73 && bytes[1] == 0x62);
+        OK(uc_close(uc));
+    }
+}
+
 TEST_LIST = {
+    {"test_host_across_device", test_host_across_device},
     {"test_device_goes_away", test_device_goes_away},
     {"test_device_refuses", test_device_refuses},
     {"test_misaligned_accesses", test_misaligned_accesses},
