@@ -28,7 +28,7 @@
  * Modified by NeverD contributors, 2026-12-29: registers stay over an access;
  * x86_br_same; exits from the middle of a block.
  * Modified by NeverD contributors, 2026-12-30: TCG_TARGET_HAS_x86_lea and
- * unaligned displacements at conditional exits. */
+ * unaligned displacements at conditional exits and x32 host selection. */
 
 #ifndef I386_TCG_TARGET_H
 #define I386_TCG_TARGET_H
@@ -265,8 +265,11 @@ static inline void tb_target_leave_at(uintptr_t at)
 #if TCG_TARGET_REG_BITS == 64
 /* tcg_out_question */
 #define TCG_TARGET_HAS_QUESTIONS
-/* Accesses ask their CPUTLBPlace before the tables. */
+/* The page lookup uses 64-bit loads for the mask and table pointer.
+ * x32 has 64-bit registers but needs the ordinary TLB lookup. */
+#if HOST_LONG_BITS == 64
 #define TCG_TARGET_HAS_RECENT_PAGES
+#endif
 /* The slow path of an access stores and loads the registers of the guest. */
 #define TCG_TARGET_KEEPS_REGISTERS
 /* A block can have exits in its middle. */
@@ -277,9 +280,12 @@ static inline void tb_target_leave_at(uintptr_t at)
 #ifdef TARGET_I386
 /* A comparison with a word of the block, and one jump to where it is linked. */
 #define TCG_TARGET_HAS_x86_br_same 1
+/* The vector slow path uses the same page lookup helpers. */
+#ifdef TCG_TARGET_HAS_RECENT_PAGES
 /* An SSE instruction of an x86 guest is one of the host, in its VEX form. */
 #define TCG_TARGET_HAS_x86_sse          have_avx1
 #define TCG_TARGET_SSE_SLOW_PATH
+#endif
 #endif
 #endif
 #define TCG_TARGET_NEED_POOL_LABELS
