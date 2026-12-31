@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: packed window buffers. */
 /* Original SPARC register access test, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
@@ -98,6 +99,54 @@ static void test_sparc32_regs(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"test_sparc64_regs", test_sparc64_regs},
+/* Give every window slot its own pattern. Keep the register buffers
+ * one byte past an aligned address, including the two stack aliases. */
+static void test_sparc_window_buffers(void)
+{
+    enum { Slots = 24 };
+    const int modes[] = {UC_MODE_SPARC32, UC_MODE_SPARC64};
+    const int groups[] = {UC_SPARC_REG_O0, UC_SPARC_REG_L0, UC_SPARC_REG_I0};
+    union {
+        uint64_t align;
+        uint8_t bytes[sizeof(uint64_t) + 2];
+    } src[Slots], dst[Slots];
+
+    for (unsigned m = 0; m < 2; ++m) {
+        uc_engine *uc;
+        uc_context *ctx;
+        size_t width = m ? sizeof(uint64_t) : sizeof(uint32_t);
+        int ids[Slots];
+        const void *values[Slots];
+        size_t sizes[Slots];
+
+        OK(uc_open(UC_ARCH_SPARC, modes[m] | UC_MODE_BIG_ENDIAN, &uc));
+        memset(src, 0x55, sizeof(src));
+        memset(dst, 0x55, sizeof(dst));
+        for (unsigned i = 0; i < Slots; ++i) {
+            ids[i] = groups[i / 8] + i % 8;
+            sizes[i] = width;
+            values[i] = src[i].bytes + 1;
+            for (unsigned j = 0; j < width; ++j) {
+                src[i].bytes[1 + j] = (uint8_t)(0x81 + 5 * i + 9 * j);
+            }
+        }
+        OK(uc_reg_write_batch2(uc, ids, values, sizes, Slots));
+        OK(uc_context_alloc(uc, &ctx));
+        OK(uc_context_save(uc, ctx));
+        for (unsigned i = 0; i < Slots; ++i) {
+            size_t size = sizeof(dst[i].bytes) - 1;
+
+            OK(uc_context_reg_read2(ctx, ids[i], dst[i].bytes + 1, &size));
+            TEST_CHECK(size == width && sizes[i] == width);
+            TEST_CHECK(!memcmp(dst[i].bytes, src[i].bytes,
+                               sizeof(src[i].bytes)));
+        }
+        OK(uc_context_free(ctx));
+        OK(uc_close(uc));
+    }
+}
+
+TEST_LIST = {{"test_sparc_window_buffers", test_sparc_window_buffers},
+             {"test_sparc64_regs", test_sparc64_regs},
              {"test_sparc32_regs", test_sparc32_regs},
              {NULL, NULL}};

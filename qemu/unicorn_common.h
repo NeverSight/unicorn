@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: hardwired zero registers. */
 /* Modified by NeverD contributors, 2026-12-19: release optional hook metadata. */
 /* Modified by NeverD contributors, 2026-12-24: find_memory_mapping is defined in exec.c. */
 /* Modified by NeverD contributors, 2026-12-25: what a run in a callback gives
@@ -315,6 +316,34 @@ static inline void uc_common_init(struct uc_struct* uc)
     *size = sizeof(type);                     \
     ret = UC_ERR_OK;                          \
 } while(0)
+
+/* Integer register banks with a hardwired zero at index 0. Its backing
+ * slot is not architectural state, even in a saved context. Check the
+ * width before discarding a write, just as for a writable register. */
+static inline uc_err uc_read_gpr_with_zero(const target_ulong *regs,
+                                           unsigned index, void *value,
+                                           size_t *size)
+{
+    uc_err ret;
+    target_ulong word;
+
+    CHECK_REG_TYPE(target_ulong);
+    word = index ? regs[index] : 0;
+    memcpy(value, &word, sizeof(word));
+    return ret;
+}
+
+static inline uc_err uc_write_gpr_with_zero(target_ulong *regs, unsigned index,
+                                            const void *value, size_t *size)
+{
+    uc_err ret;
+
+    CHECK_REG_TYPE(target_ulong);
+    if (index) {
+        memcpy(&regs[index], value, sizeof(regs[index]));
+    }
+    return ret;
+}
 
 #define CHECK_RET_DEPRECATE(ret, regid) do {                                    \
     if (ret == UC_ERR_ARG && !getenv("UC_IGNORE_REG_BREAK")) {                  \

@@ -1,4 +1,6 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-30: hardwired zero registers
+ * and packed register window buffers. */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
 /* Modified by NeverD contributors, 2026-12-22: condition codes at engine
@@ -118,17 +120,17 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
     uc_err ret = UC_ERR_ARG;
 
     if (regid >= UC_SPARC_REG_G0 && regid <= UC_SPARC_REG_G7) {
-        CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->gregs[regid - UC_SPARC_REG_G0];
+        return uc_read_gpr_with_zero(env->gregs, regid - UC_SPARC_REG_G0,
+                                     value, size);
     } else if (regid >= UC_SPARC_REG_O0 && regid <= UC_SPARC_REG_O7) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = sparc_window(env)[regid - UC_SPARC_REG_O0];
+        stq_he_p(value, sparc_window(env)[regid - UC_SPARC_REG_O0]);
     } else if (regid >= UC_SPARC_REG_L0 && regid <= UC_SPARC_REG_L7) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = sparc_window(env)[8 + regid - UC_SPARC_REG_L0];
+        stq_he_p(value, sparc_window(env)[8 + regid - UC_SPARC_REG_L0]);
     } else if (regid >= UC_SPARC_REG_I0 && regid <= UC_SPARC_REG_I7) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = sparc_window(env)[16 + regid - UC_SPARC_REG_I0];
+        stq_he_p(value, sparc_window(env)[16 + regid - UC_SPARC_REG_I0]);
     } else if (regid >= UC_SPARC_REG_F0 && regid <= UC_SPARC_REG_F31) {
         /* A single: the even one is the upper half of a double. */
         const int n = regid - UC_SPARC_REG_F0;
@@ -199,17 +201,17 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
     uc_err ret = UC_ERR_ARG;
 
     if (regid >= UC_SPARC_REG_G0 && regid <= UC_SPARC_REG_G7) {
-        CHECK_REG_TYPE(uint64_t);
-        env->gregs[regid - UC_SPARC_REG_G0] = *(uint64_t *)value;
+        return uc_write_gpr_with_zero(env->gregs, regid - UC_SPARC_REG_G0,
+                                      value, size);
     } else if (regid >= UC_SPARC_REG_O0 && regid <= UC_SPARC_REG_O7) {
         CHECK_REG_TYPE(uint64_t);
-        sparc_window(env)[regid - UC_SPARC_REG_O0] = *(uint64_t *)value;
+        sparc_window(env)[regid - UC_SPARC_REG_O0] = ldq_he_p(value);
     } else if (regid >= UC_SPARC_REG_L0 && regid <= UC_SPARC_REG_L7) {
         CHECK_REG_TYPE(uint64_t);
-        sparc_window(env)[8 + regid - UC_SPARC_REG_L0] = *(uint64_t *)value;
+        sparc_window(env)[8 + regid - UC_SPARC_REG_L0] = ldq_he_p(value);
     } else if (regid >= UC_SPARC_REG_I0 && regid <= UC_SPARC_REG_I7) {
         CHECK_REG_TYPE(uint64_t);
-        sparc_window(env)[16 + regid - UC_SPARC_REG_I0] = *(uint64_t *)value;
+        sparc_window(env)[16 + regid - UC_SPARC_REG_I0] = ldq_he_p(value);
     } else if (regid >= UC_SPARC_REG_F0 && regid <= UC_SPARC_REG_F31) {
         const int n = regid - UC_SPARC_REG_F0;
         CHECK_REG_TYPE(uint32_t);
