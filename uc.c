@@ -1,3 +1,5 @@
+/* Modified by NeverD contributors, 2026-12-31: reuse the first checked
+ * interval of a host memory access. */
 /* Modified by NeverD contributors, 2026-12-30: SPARC32 start address and
  * restoration of replaced memory mappings. */
 /* Modified by NeverD contributors, 2026-12-29: preserve code changes across nested
@@ -903,39 +905,65 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
     return UC_ERR_OK;
 }
 
-static uint64_t memory_region_len(uc_engine *uc, MemoryRegion *mr,
-                                  uint64_t address, uint64_t count)
+static inline uint64_t memory_region_len(uc_engine *uc, MemoryRegion *mr,
+                                         uint64_t address, uint64_t count)
 {
     hwaddr end = mr->end;
-    while (mr->container != uc->system_memory) {
+    while (unlikely(mr->container != uc->system_memory)) {
         mr = mr->container;
         end += mr->addr;
     }
     return (uint64_t)MIN(count, end - address);
 }
 
-/* Validate every interval before copying across boundaries. Keep the
- * first translation for the caller, including the common one-region case.
- * Callers handle empty requests without touching guest memory. */
-static MemoryRegion *check_mem_area(uc_engine *uc, uint64_t address,
-                                    uint64_t size)
+static inline MemoryRegion *mapped_interval(uc_engine *uc, uint64_t address,
+                                            uint64_t size, uint64_t *len)
 {
-    MemoryRegion *first = NULL;
+    MemoryRegion *mr = uc->memory_mapping(uc, address);
 
-    if (size && address + size - 1 < address) {
-        return NULL;
+    if (mr) {
+        *len = memory_region_len(uc, mr, address, size);
     }
-    while (size) {
-        MemoryRegion *mr = uc->memory_mapping(uc, address);
-        if (!mr) {
-            return NULL;
+    return mr;
+}
+
+/* Validate the part of an access beyond the first region. A device may
+ * change the map while it runs, so look those regions up again when
+ * actually transferring the bytes. */
+static inline bool mapped_tail(uc_engine *uc, uint64_t address, uint64_t size)
+{
+    do {
+        uint64_t len;
+
+        if (!mapped_interval(uc, address, size, &len)) {
+            return false;
         }
-        if (!first) {
-            first = mr;
-        }
-        uint64_t len = memory_region_len(uc, mr, address, size);
         address += len;
         size -= len;
+    } while (size);
+    return true;
+}
+
+/* Check the whole range before touching it. Keep the first interval for
+ * the caller, including its length. Empty requests touch no mapping. */
+static inline MemoryRegion *check_mem_area(uc_engine *uc, uint64_t address,
+                                           uint64_t size, uint64_t *first_len)
+{
+    MemoryRegion *first;
+    uint64_t len;
+
+    if (!size || address + size - 1 < address) {
+        return NULL;
+    }
+    first = mapped_interval(uc, address, size, &len);
+    if (!first) {
+        return NULL;
+    }
+    if (unlikely(size > len) && !mapped_tail(uc, address + len, size - len)) {
+        return NULL;
+    }
+    if (first_len) {
+        *first_len = len;
     }
     return first;
 }
@@ -1077,11 +1105,11 @@ uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
 {
     uint8_t *bytes = _bytes;
     MemoryRegion *mr;
+    uint64_t len;
 
     UC_INIT_READ(uc);
-    mr = check_mem_area(uc, address, size);
-    while (size && mr) {
-        uint64_t len = memory_region_len(uc, mr, address, size);
+    mr = check_mem_area(uc, address, size, &len);
+    while (mr) {
         if (mr->ram && mr->container == uc->system_memory &&
             !uc->snapshot_level) {
             memcpy(bytes, mr->ram_block->host + (address - mr->addr), len);
@@ -1090,11 +1118,12 @@ uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
             break;
         }
         size -= len;
+        if (!size) {
+            break;
+        }
         address += len;
         bytes += len;
-        if (size) {
-            mr = uc->memory_mapping(uc, address);
-        }
+        mr = mapped_interval(uc, address, size, &len);
     }
     restore_jit_state(uc);
     return size ? UC_ERR_READ_UNMAPPED : UC_ERR_OK;
@@ -1106,11 +1135,11 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
 {
     const uint8_t *bytes = _bytes;
     MemoryRegion *mr;
+    uint64_t len;
 
     UC_INIT(uc);
-    mr = check_mem_area(uc, address, size);
-    while (size && mr) {
-        uint64_t len = memory_region_len(uc, mr, address, size);
+    mr = check_mem_area(uc, address, size, &len);
+    while (mr) {
         if (uc_snapshot_holds(uc, mr)) {
             uint64_t align = uc->target_page_align;
             mr = uc->memory_cow(uc, mr, address & ~align,
@@ -1125,11 +1154,12 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
             break;
         }
         size -= len;
+        if (!size) {
+            break;
+        }
         address += len;
         bytes += len;
-        if (size) {
-            mr = uc->memory_mapping(uc, address);
-        }
+        mr = mapped_interval(uc, address, size, &len);
     }
     restore_jit_state(uc);
     return size ? UC_ERR_WRITE_UNMAPPED : UC_ERR_OK;
@@ -2378,7 +2408,7 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
     // check that user's entire requested block is mapped
     // TODO check if protected is possible
     // deny after cow
-    if (!check_mem_area(uc, address, size)) {
+    if (!check_mem_area(uc, address, size, NULL)) {
         restore_jit_state(uc);
         return UC_ERR_NOMEM;
     }
@@ -2502,7 +2532,7 @@ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
     }
 
     // check that user's entire requested block is mapped
-    if (!check_mem_area(uc, address, size)) {
+    if (!check_mem_area(uc, address, size, NULL)) {
         restore_jit_state(uc);
         return UC_ERR_NOMEM;
     }
