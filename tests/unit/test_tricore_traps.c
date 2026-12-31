@@ -1,7 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31: TriCore memory byte order. */
 /* TriCore traps and context lists, NeverD contributors, 2026-12-26.
  * Licensed under the same terms as the Unicorn unit tests. Expected values
  * follow the TriCore TC1.6P/E architecture manual, volumes 1 and 2. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 #define CODE_AT 0x80000000u
 #define DATA_AT 0xd0000000u
@@ -28,7 +29,7 @@ static uint32_t csa_link(uint32_t addr)
 
 /* INSNS at PC0, the trap vectors at BTV, eight free context save areas with
  * LCX at the seventh, and the given registers. */
-static uc_engine *prepare_model(int model, const void *insns, size_t len,
+static uc_engine *prepare_model(int model, const uint32_t *insns, size_t len,
                                 const RegValue *regs, size_t nregs)
 {
     const RegValue all[] = {{UC_TRICORE_REG_PSW, PSW0},
@@ -42,11 +43,19 @@ static uc_engine *prepare_model(int model, const void *insns, size_t len,
     OK(uc_ctl_set_cpu_model(uc, model));
     OK(uc_mem_map(uc, CODE_AT, 0x10000, UC_PROT_ALL));
     OK(uc_mem_map(uc, DATA_AT, 0x40000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, PC0, insns, len));
+    if (len == sizeof(uint16_t)) {
+        /* The short form occupies the low half of a table entry. */
+        const uint16_t half = (uint16_t)*insns;
+
+        guest_write_le_halfwords(uc, PC0, &half, 1);
+    } else {
+        TEST_ASSERT(len % sizeof(*insns) == 0);
+        guest_write_le_words(uc, PC0, insns, len / sizeof(*insns));
+    }
     for (int i = 0; i < 7; i++) {
         const uint32_t next = csa_link(CSA + 64 * (i + 1));
 
-        OK(uc_mem_write(uc, CSA + 64 * i, &next, sizeof(next)));
+        guest_write_le32(uc, CSA + 64 * i, next);
     }
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
         OK(uc_reg_write(uc, all[i].reg, &all[i].value));
@@ -57,8 +66,8 @@ static uc_engine *prepare_model(int model, const void *insns, size_t len,
     return uc;
 }
 
-static uc_engine *prepare(const void *insns, size_t len, const RegValue *regs,
-                          size_t nregs)
+static uc_engine *prepare(const uint32_t *insns, size_t len,
+                          const RegValue *regs, size_t nregs)
 {
     return prepare_model(UC_CPU_TRICORE_TC27X, insns, len, regs, nregs);
 }
@@ -155,7 +164,7 @@ static void test_tricore_context_depletion(void)
         uc_engine *uc = prepare(&rows[i].insn, rows[i].len, regs, 3);
         uint32_t a11;
 
-        OK(uc_mem_write(uc, HANDLER(3), &rfe, sizeof(rfe)));
+        guest_write_le32(uc, HANDLER(3), rfe);
         OK(uc_emu_start(uc, PC0, HANDLER(3), 0, 1));
         CHECK_REGS(uc, name, {UC_TRICORE_REG_PC, HANDLER(3)},
                    {UC_TRICORE_REG_D15, 1},
@@ -163,7 +172,7 @@ static void test_tricore_context_depletion(void)
                    {UC_TRICORE_REG_SYSCON, 1}, /* FCDSF */
                    {UC_TRICORE_REG_FCX, csa_link(CSA + 128)});
         /* The second context is that of the place reached. */
-        OK(uc_mem_read(uc, CSA + 64 + 12, &a11, sizeof(a11)));
+        a11 = guest_read_le32(uc, CSA + 64 + 12);
         TEST_CHECK(a11 == rows[i].a11);
         TEST_MSG("%s: A11 is %08x in the second context", name, a11);
 
@@ -200,7 +209,7 @@ static void test_tricore_context_list_end(void)
             {UC_TRICORE_REG_PCXI, rows[i].linked ? 1u << 20 | self : 0}};
         uc_engine *uc = prepare(&call, sizeof(call), regs, 2);
 
-        OK(uc_mem_write(uc, CSA, &next, sizeof(next)));
+        guest_write_le32(uc, CSA, next);
         OK(uc_emu_start(uc, PC0, HANDLER(3), 0, 1));
         CHECK_REGS(uc, rows[i].name, {UC_TRICORE_REG_PC, HANDLER(3)},
                    {UC_TRICORE_REG_D15, rows[i].tin});
@@ -220,7 +229,7 @@ static void test_tricore_trap_mode(void)
                               (PSW0 & ~(3u << 10)) | mode << 10};
         uc_engine *uc = prepare(&syscall, sizeof(syscall), &psw, 1);
 
-        OK(uc_mem_write(uc, HANDLER(6), &rfe, sizeof(rfe)));
+        guest_write_le32(uc, HANDLER(6), rfe);
         OK(uc_emu_start(uc, PC0, HANDLER(6), 0, 1));
         /* The interrupt stack, call depth counting from zero */
         CHECK_REGS(uc, names[mode], {UC_TRICORE_REG_PSW, 0xa80});
@@ -258,11 +267,11 @@ static void test_tricore_call_psw(void)
             prepare_model(rows[i].model, &call, sizeof(call), &psw, 1);
         uint32_t saved;
 
-        OK(uc_mem_write(uc, callee, &ret, sizeof(ret)));
+        guest_write_le32(uc, callee, ret);
         OK(uc_emu_start(uc, PC0, 0, 0, 1));
         CHECK_REGS(uc, name, {UC_TRICORE_REG_PC, callee},
                    {UC_TRICORE_REG_PSW, before | rows[i].called});
-        OK(uc_mem_read(uc, CSA + 4, &saved, sizeof(saved)));
+        saved = guest_read_le32(uc, CSA + 4);
         TEST_CHECK(saved == (before | rows[i].saved));
         TEST_MSG("%s: the saved PSW is %08x", name, saved);
 
@@ -293,7 +302,7 @@ static void test_tricore_ret_context_type(void)
         OK(uc_emu_start(uc, PC0, HANDLER(3), 0, 1));
         CHECK_REGS(uc, "ret", {UC_TRICORE_REG_PC, HANDLER(3)},
                    {UC_TRICORE_REG_D15, 6}, {UC_TRICORE_REG_A11, PC0});
-        OK(uc_mem_read(uc, CSA + 4, &saved, sizeof(saved)));
+        saved = guest_read_le32(uc, CSA + 4);
         TEST_CHECK(saved == psw);
         TEST_MSG("CDE %u: the saved PSW is %08x, not %08x", cde, saved, psw);
         OK(uc_close(uc));
@@ -347,7 +356,8 @@ static void test_tricore_restore_refused(void)
             int writes = 0;
             uc_hook hook;
 
-            OK(uc_mem_write(uc, area, words, sizeof(words)));
+            guest_write_le_words(uc, area, words,
+                                 sizeof(words) / sizeof(*words));
             OK(uc_hook_add(uc, &hook, UC_HOOK_MEM_WRITE, count_write, &writes,
                            1, 0));
             if (refuse) {
@@ -362,7 +372,7 @@ static void test_tricore_restore_refused(void)
             OK(uc_emu_start(uc, PC0, 0, 0, 1));
             TEST_CHECK(writes == 1);
             TEST_MSG("%s: %d writes", name, writes);
-            OK(uc_mem_read(uc, area, &link, sizeof(link)));
+            link = guest_read_le32(uc, area);
             TEST_CHECK(link == csa_link(CSA));
             if (refuse) {
                 check_regs(uc, name, want, N);
@@ -398,7 +408,7 @@ static void test_tricore_rfm(void)
                                  {UC_TRICORE_REG_PCXI, 9u << 22 | 1u << 21}};
         uc_engine *uc = prepare(code, sizeof(code), regs, 5);
 
-        OK(uc_mem_write(uc, dcx, words, 8));
+        guest_write_le_words(uc, dcx, words, 2);
         OK(uc_emu_start(uc, PC0, 0, 0, 2));
         if (!enabled) {
             OK(uc_emu_start(uc, PC0 + 8, 0, 0, 1));
@@ -411,7 +421,7 @@ static void test_tricore_rfm(void)
         CHECK_REGS(uc, "rfm, refused", {UC_TRICORE_REG_PC, PC0 + 8}, regs[2],
                    regs[3], regs[4]);
         OK(uc_mem_map(uc, DATA_AT + 0x40000, 0x4000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, dcx + 8, &words[2], 8));
+        guest_write_le_words(uc, dcx + 8, &words[2], 2);
         OK(uc_emu_start(uc, PC0 + 8, 0, 0, 1));
         CHECK_REGS(
             uc, "rfm", {UC_TRICORE_REG_PC, back},
@@ -472,7 +482,7 @@ static void test_tricore_odd_pair(void)
         CHECK_REGS(uc, rows[i].name, {UC_TRICORE_REG_PC, HANDLER(2)},
                    {UC_TRICORE_REG_D15, 3}, {UC_TRICORE_REG_A11, PC0});
         check_regs(uc, rows[i].name, regs, N);
-        OK(uc_mem_read(uc, DATA_AT + 0x100, &word, sizeof(word)));
+        word = guest_read_le32(uc, DATA_AT + 0x100);
         TEST_CHECK(word == 0);
         OK(uc_close(uc));
     }
@@ -758,7 +768,7 @@ static void test_tricore_privileges(void)
             const uint32_t next = csa_link(CSA + 64);
             uint32_t pc, tin, back, a2, icr;
 
-            OK(uc_mem_write(uc, CSA, &next, sizeof(next)));
+            guest_write_le32(uc, CSA, next);
             for (size_t r = 0; r < sizeof(regs) / sizeof(regs[0]); r++) {
                 OK(uc_reg_write(uc, regs[r].reg, &regs[r].value));
             }
@@ -801,7 +811,8 @@ static void test_tricore_privilege_changes(void)
     OK(uc_close(uc));
 
     uc = prepare(insns, sizeof(insns), regs, 2);
-    OK(uc_mem_write(uc, HANDLER(1), handler, sizeof(handler)));
+    guest_write_le_words(uc, HANDLER(1), handler,
+                         sizeof(handler) / sizeof(*handler));
     OK(uc_emu_start(uc, PC0, PC0 + 12, 0, 6));
     TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == PC0 + 12);
     TEST_CHECK(reg(uc, UC_TRICORE_REG_D4) == (PSW0 & ~0xc00));
@@ -942,7 +953,7 @@ static void test_tricore_peripheral_space(void)
             const uint32_t next = csa_link(CSA + 64);
             uint32_t pc, tin;
 
-            OK(uc_mem_write(uc, CSA, &next, sizeof(next)));
+            guest_write_le32(uc, CSA, next);
             for (size_t r = 0; r < sizeof(regs) / sizeof(regs[0]); r++) {
                 OK(uc_reg_write(uc, regs[r].reg, &regs[r].value));
             }
@@ -974,7 +985,7 @@ static void test_tricore_peripheral_space(void)
         uc_engine *uc = prepare(&enable, sizeof(enable), regs, 3);
 
         OK(uc_mem_map(uc, places[k], 0x4000, UC_PROT_READ | UC_PROT_WRITE));
-        OK(uc_mem_write(uc, places[k], &next, sizeof(next)));
+        guest_write_le32(uc, places[k], next);
         OK(uc_emu_start(uc, PC0, CODE_AT, 0, 1));
         TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == HANDLER(1));
         TEST_CHECK(reg(uc, UC_TRICORE_REG_D15) == 1);
@@ -1042,13 +1053,13 @@ static void test_tricore_no_code_in_peripheral_space(void)
     /* The second half of an instruction is there. The one in front of it is
      * executed. */
     {
-        static const uint8_t code[] = {0x82, 0x72, 0x3b, 0x50}; /* mov d2, 7 */
+        const uint32_t code = 0x503b7282; /* mov d2, 7 and half an instruction */
         const uint32_t end = places[0];
         const RegValue d15 = {UC_TRICORE_REG_D15, 0};
-        uc_engine *uc = prepare(code, sizeof(code), &d15, 1);
+        uc_engine *uc = prepare(&code, sizeof(code), &d15, 1);
 
         OK(uc_mem_map(uc, end - 0x4000, 0x8000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, end - 4, code, sizeof(code)));
+        guest_write_le32(uc, end - 4, code);
         OK(uc_emu_start(uc, end - 4, HANDLER(4), 0, 10));
         CHECK_REGS(uc, "two halves", {UC_TRICORE_REG_PC, HANDLER(4)},
                    {UC_TRICORE_REG_D2, 7}, {UC_TRICORE_REG_D15, 1},
@@ -1074,7 +1085,7 @@ static void test_tricore_no_code_in_peripheral_space(void)
                       uc_ctl_request_cache(uc, places[k & 1], &tb));
         check_regs(uc, "request", regs, 4);
         OK(uc_mem_read(uc, CSA, area, sizeof(area)));
-        TEST_CHECK(area[0] == next && !area[1] && !area[15]);
+        TEST_CHECK(LEINT32(area[0]) == next && !area[1] && !area[15]);
         OK(uc_close(uc));
     }
 }
