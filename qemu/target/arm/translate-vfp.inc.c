@@ -25,7 +25,9 @@
  * round to nearest; the registers that VMRS and VMSR reach on the M
  * profile.
  * Modified by NeverD contributors, 2026-12-28: the stride of short vectors of
- * single precision. */
+ * single precision.
+ * Modified by NeverD contributors, 2026-12-31: VDUP writes whole D
+ * registers on big-endian hosts. */
 
 /*
  * This file is intended to be included from translate.c; it uses
@@ -637,7 +639,7 @@ static bool trans_VDUP(DisasContext *s, arg_VDUP *a)
     }
 
     tmp = load_reg(s, a->rt);
-    tcg_gen_gvec_dup_i32(tcg_ctx, size, neon_reg_offset(a->vn, 0),
+    tcg_gen_gvec_dup_i32(tcg_ctx, size, vfp_reg_offset(true, a->vn),
                          vec_size, vec_size, tmp);
     tcg_temp_free_i32(tcg_ctx, tmp);
 
