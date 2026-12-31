@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * transfer vector lanes in register order. */
 /* Original reciprocal estimate regression, NeverD contributors, 2026-12-21.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 #include <string.h>
 
 #define UC_X86_ESTIMATE_VALUE(Name, Value) static const uint64_t Name = Value;
@@ -54,11 +56,11 @@ static void run_forms(uint64_t Limit)
             OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
             OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
             OK(uc_mem_write(UC, Code, Form->Bytes, Form->Size));
-            OK(uc_reg_write(UC, UC_X86_REG_YMM1, Source));
-            OK(uc_reg_write(UC, UC_X86_REG_YMM0, Marker));
+            OK(WRITE_VECTOR(UC, UC_X86_REG_YMM1, Source));
+            OK(WRITE_VECTOR(UC, UC_X86_REG_YMM0, Marker));
             OK(uc_reg_write(UC, UC_X86_REG_MXCSR, &Mxcsr));
             OK(uc_emu_start(UC, Code, Code + Form->Size, Limit, 0));
-            OK(uc_reg_read(UC, UC_X86_REG_YMM0, Result));
+            OK(READ_VECTOR(UC, UC_X86_REG_YMM0, Result));
             OK(uc_reg_read(UC, UC_X86_REG_MXCSR, &Mxcsr));
             for (int L = 0; L < Form->Lanes; ++L) {
                 const EstimateCase *Case = &Cases[(First + L) % CASE_COUNT];

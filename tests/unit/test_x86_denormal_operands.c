@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * transfer vector lanes in register order. */
 /* Original denormal-operand regression, NeverD contributors, 2026-12-21.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 #include <string.h>
 
 #define UC_X86_DENORMAL_VALUE(Name, Value) static const uint64_t Name = Value;
@@ -42,13 +44,13 @@ static void run_cases(uint64_t Limit)
         OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
         OK(uc_mem_write(UC, Code, Case->Bytes, Case->Size));
         memcpy(Value, Case->In, sizeof(Value));
-        OK(uc_reg_write(UC, UC_X86_REG_XMM0, Value));
+        OK(WRITE_VECTOR(UC, UC_X86_REG_XMM0, Value));
         memcpy(Value, Case->Source, sizeof(Value));
-        OK(uc_reg_write(UC, UC_X86_REG_XMM1, Value));
+        OK(WRITE_VECTOR(UC, UC_X86_REG_XMM1, Value));
         OK(uc_reg_write(UC, UC_X86_REG_MXCSR, &Mxcsr));
         OK(uc_emu_start(UC, Code, Code + Case->Size, Limit, 0));
         OK(uc_reg_read(UC, UC_X86_REG_MXCSR, &Mxcsr));
-        OK(uc_reg_read(UC, UC_X86_REG_XMM0, Value));
+        OK(READ_VECTOR(UC, UC_X86_REG_XMM0, Value));
         TEST_CHECK(Mxcsr == Case->MxcsrOut);
         TEST_MSG("mxcsr %04x", Mxcsr);
         TEST_CHECK(memcmp(Value, Case->Out, sizeof(Value)) == 0);
@@ -86,15 +88,15 @@ static void FusedPriority(void)
         OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
         OK(uc_mem_write(UC, Code, Bytes, sizeof(Bytes)));
         Value[0] = Case->Addend;
-        OK(uc_reg_write(UC, UC_X86_REG_XMM0, Value));
+        OK(WRITE_VECTOR(UC, UC_X86_REG_XMM0, Value));
         Value[0] = Case->Left;
-        OK(uc_reg_write(UC, UC_X86_REG_XMM1, Value));
+        OK(WRITE_VECTOR(UC, UC_X86_REG_XMM1, Value));
         Value[0] = Case->Right;
-        OK(uc_reg_write(UC, UC_X86_REG_XMM2, Value));
+        OK(WRITE_VECTOR(UC, UC_X86_REG_XMM2, Value));
         OK(uc_reg_write(UC, UC_X86_REG_MXCSR, &Mxcsr));
         OK(uc_emu_start(UC, Code, Code + sizeof(Bytes), 0, 0));
         OK(uc_reg_read(UC, UC_X86_REG_MXCSR, &Mxcsr));
-        OK(uc_reg_read(UC, UC_X86_REG_XMM0, Value));
+        OK(READ_VECTOR(UC, UC_X86_REG_XMM0, Value));
         TEST_CHECK(Mxcsr == Case->MxcsrOut);
         TEST_MSG("mxcsr %04x", Mxcsr);
         TEST_CHECK(Value[0] == Case->Result);

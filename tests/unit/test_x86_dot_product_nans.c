@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * transfer vector lanes in register order. */
 /* Original dot-product NaN regression, NeverD contributors, 2026-12-21.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 #include <string.h>
 
 #define UC_X86_DOT_NAN_VALUE(Name, Value) static const uint64_t Name = Value;
@@ -42,11 +44,11 @@ static void run_cases(uint64_t Limit)
         OK(uc_open(UC_ARCH_X86, UC_MODE_64, &UC));
         OK(uc_mem_map(UC, Code, PageBytes, UC_PROT_ALL));
         OK(uc_mem_write(UC, Code, Bytes, sizeof(Bytes)));
-        OK(uc_reg_write(UC, UC_X86_REG_XMM0, Case->Double ? Doubles : Singles));
-        OK(uc_reg_write(UC, UC_X86_REG_XMM1,
+        OK(WRITE_VECTOR(UC, UC_X86_REG_XMM0, Case->Double ? Doubles : Singles));
+        OK(WRITE_VECTOR(UC, UC_X86_REG_XMM1,
                         Case->Double ? DoubleOnes : SingleOnes));
         OK(uc_emu_start(UC, Code, Code + sizeof(Bytes), Limit, 0));
-        OK(uc_reg_read(UC, UC_X86_REG_XMM0, Result));
+        OK(READ_VECTOR(UC, UC_X86_REG_XMM0, Result));
         TEST_CHECK(memcmp(Result, Case->Result, sizeof(Result)) == 0);
         TEST_MSG("xmm0 %08x %08x %08x %08x", Result[0], Result[1], Result[2],
                  Result[3]);
