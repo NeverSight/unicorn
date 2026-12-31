@@ -1,5 +1,6 @@
 # CMake setup for Unicorn 2.
 # Modified by NeverD contributors, 2026-12-22: x86 scalar execution, unit tests, throughput benchmark and libm for every target.
+# Modified by NeverD contributors, 2026-12-30: host ABI selection.
 # By Huitao Chen & Nguyen Anh Quynh, 2019-2020
 
 cmake_minimum_required(VERSION 3.5...3.20)
@@ -178,6 +179,7 @@ if(MSVC)
         string(REGEX REPLACE "[/-]M[TD]d?" "" CMAKE_C_FLAGS ${CMAKE_C_FLAGS})
     endif()
 else()
+    set(UC_HOST_ABI "")
     if(MINGW)
         execute_process(COMMAND ${CMAKE_C_COMPILER} -dumpmachine
             OUTPUT_VARIABLE UC_COMPILER_VERSION)
@@ -211,7 +213,17 @@ else()
             endif()
         endif()
     else()
-        execute_process(COMMAND ${CMAKE_C_COMPILER} -dM -E -
+        # The compiler default can differ from the requested multilib ABI.
+        # Pass the last width option to both probes. Other build flags can
+        # affect preprocessing or linking and do not belong in configure.
+        separate_arguments(UC_HOST_FLAGS UNIX_COMMAND
+            "${CMAKE_C_COMPILER_ARG1} ${CMAKE_C_FLAGS}")
+        foreach(flag IN LISTS UC_HOST_FLAGS)
+            if(flag MATCHES "^-m(32|64|x32)$")
+                set(UC_HOST_ABI "${flag}")
+            endif()
+        endforeach()
+        execute_process(COMMAND ${CMAKE_C_COMPILER} ${UC_HOST_ABI} -dM -E -
             INPUT_FILE /dev/null
             OUTPUT_VARIABLE UC_COMPILER_MACRO)
 
@@ -297,6 +309,9 @@ else()
     endif()
 
     set(EXTRA_CFLAGS "--extra-cflags=")
+    if(UC_HOST_ABI)
+        string(APPEND EXTRA_CFLAGS "${UC_HOST_ABI} ")
+    endif()
     if(UNICORN_HAS_X86)
         set(EXTRA_CFLAGS "${EXTRA_CFLAGS}-DUNICORN_HAS_X86 ")
     endif()
