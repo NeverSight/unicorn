@@ -19,7 +19,8 @@
 /* Modified by NeverD contributors, 2026-12-30: check the live TSC_AUX
    value read by RDPID in both guest modes. */
 /* Modified by NeverD contributors, 2026-12-30: use native register
-   widths and distinguish vector lanes from guest memory bytes. */
+   widths, distinguish vector lanes from guest memory bytes and check
+   zero-extension of EIP. */
 #include "unicorn_test.h"
 #include "test_word.h"
 #include "test_x86_lanes.h"
@@ -12016,6 +12017,31 @@ static void test_x86_msr_api_unknown(void)
     OK(uc_emu_start(uc, code_start, code_start + sizeof(code), 0, 0));
     TEST_CHECK(intno == 13);
     TEST_MSG("interrupt %u", intno);
+    OK(uc_close(uc));
+}
+
+/* An EIP write replaces the instruction pointer with a 32-bit address.
+ * Both a live engine and a saved context must zero-extend it to RIP. */
+static void test_x86_eip_zero_extend(void)
+{
+    uc_engine *uc;
+    uc_context *ctx;
+    uint64_t rip = UINT64_MAX;
+    uint32_t eip = 0x80001234;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_reg_write(uc, UC_X86_REG_RIP, &rip));
+    OK(uc_reg_write(uc, UC_X86_REG_EIP, &eip));
+    OK(uc_reg_read(uc, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(rip == eip);
+
+    OK(uc_context_alloc(uc, &ctx));
+    OK(uc_context_save(uc, ctx));
+    eip = 0xfffffedc;
+    OK(uc_context_reg_write(ctx, UC_X86_REG_EIP, &eip));
+    OK(uc_context_reg_read(ctx, UC_X86_REG_RIP, &rip));
+    TEST_CHECK(rip == eip);
+    OK(uc_context_free(ctx));
     OK(uc_close(uc));
 }
 
@@ -24269,6 +24295,7 @@ TEST_LIST = {
     {"test_x86_16_incorrect_ip", test_x86_16_incorrect_ip},
     {"test_x86_16_exit_high_cs", test_x86_16_exit_high_cs},
     {"test_x86_msr_api_unknown", test_x86_msr_api_unknown},
+    {"test_x86_eip_zero_extend", test_x86_eip_zero_extend},
     {"test_x86_flags_writes", test_x86_flags_writes},
     {"test_x86_context_regs", test_x86_context_regs},
     {"test_x86_context_xinuse", test_x86_context_xinuse},

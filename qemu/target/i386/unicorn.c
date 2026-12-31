@@ -1,5 +1,6 @@
 /* Unicorn Emulator Engine */
-/* Modified by NeverD contributors, 2026-12-30: document vector lane order. */
+/* Modified by NeverD contributors, 2026-12-30: vector lane order and
+ * zero-extension of 32-bit register writes. */
 /* Modified by NeverD contributors, 2026-12-19: register initialization, access and PC reads. */
 /* Modified by NeverD contributors, 2026-12-23: the 16-bit PC from the CS base;
    MSR accesses that fault are an invalid argument; flag writes keep only the
@@ -1249,7 +1250,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_EIP:
             CHECK_REG_TYPE(uint32_t);
-            env->eip = ldl_he_p(value);
+            env->eip = (uint32_t)ldl_he_p(value);
             *setpc = 1;
             break;
         case UC_X86_REG_IP:
@@ -1422,7 +1423,7 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             break;
         case UC_X86_REG_EIP:
             CHECK_REG_TYPE(uint32_t);
-            env->eip = ldl_he_p(value);
+            env->eip = (uint32_t)ldl_he_p(value);
             *setpc = 1;
             break;
         case UC_X86_REG_IP:
@@ -1638,7 +1639,7 @@ static uc_err x86_context_write(CPUX86State *env, int mode, unsigned int regid,
             env->cr[3] = ldq_he_p(value);
         } else {
             CHECK_REG_TYPE(uint32_t);
-            env->cr[3] = ldl_he_p(value);
+            env->cr[3] = (uint32_t)ldl_he_p(value);
         }
         return ret;
     case UC_X86_REG_XCR0:
@@ -1662,7 +1663,8 @@ static uc_err x86_context_write(CPUX86State *env, int mode, unsigned int regid,
         } else {
             CHECK_REG_TYPE(uint32_t);
             env->dr[regid - UC_X86_REG_DR0] =
-                x86_dr_fixed_bits(regid - UC_X86_REG_DR0, ldl_he_p(value));
+                x86_dr_fixed_bits(regid - UC_X86_REG_DR0,
+                                  (uint32_t)ldl_he_p(value));
         }
         return ret;
     case UC_X86_REG_CS:
