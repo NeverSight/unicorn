@@ -19,6 +19,8 @@
 /* Modified by NeverD contributors, 2026-12-22: indexed VCMLA on 64-bit
  * vectors. */
 
+/* Modified by NeverD contributors, 2026-12-31: signed RDM scaling. */
+
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -50,6 +52,10 @@ static void clear_tail(void *vd, uintptr_t opr_sz, uintptr_t max_sz)
     }
 }
 
+/* Scale the accumulator by multiplication in all four RDM helpers.
+ * It can be negative. The scaled value, product and rounding bias fit
+ * together in a signed type twice the lane width. */
+
 /* Signed saturating rounding doubling multiply-accumulate high half, 16-bit */
 static uint16_t inl_qrdmlah_s16(CPUARMState *env, int16_t src1,
                                 int16_t src2, int16_t src3)
@@ -59,7 +65,7 @@ static uint16_t inl_qrdmlah_s16(CPUARMState *env, int16_t src1,
      * = ((a3 << 15) + (e1 * e2) + (1 << 14)) >> 15
      */
     int32_t ret = (int32_t)src1 * src2;
-    ret = ((int32_t)src3 << 15) + ret + (1 << 14);
+    ret = src3 * (INT32_C(1) << 15) + ret + (1 << 14);
     ret >>= 15;
     if (ret != (int16_t)ret) {
         SET_QC();
@@ -101,7 +107,7 @@ static uint16_t inl_qrdmlsh_s16(CPUARMState *env, int16_t src1,
      * = ((a3 << 15) - (e1 * e2) + (1 << 14)) >> 15
      */
     int32_t ret = (int32_t)src1 * src2;
-    ret = ((int32_t)src3 << 15) - ret + (1 << 14);
+    ret = src3 * (INT32_C(1) << 15) - ret + (1 << 14);
     ret >>= 15;
     if (ret != (int16_t)ret) {
         SET_QC();
@@ -140,7 +146,7 @@ uint32_t HELPER(neon_qrdmlah_s32)(CPUARMState *env, int32_t src1,
 {
     /* Simplify similarly to int_qrdmlah_s16 above.  */
     int64_t ret = (int64_t)src1 * src2;
-    ret = ((int64_t)src3 << 31) + ret + (1 << 30);
+    ret = src3 * (INT64_C(1) << 31) + ret + (1 << 30);
     ret >>= 31;
     if (ret != (int32_t)ret) {
         SET_QC();
@@ -171,7 +177,7 @@ uint32_t HELPER(neon_qrdmlsh_s32)(CPUARMState *env, int32_t src1,
 {
     /* Simplify similarly to int_qrdmlsh_s16 above.  */
     int64_t ret = (int64_t)src1 * src2;
-    ret = ((int64_t)src3 << 31) - ret + (1 << 30);
+    ret = src3 * (INT64_C(1) << 31) - ret + (1 << 30);
     ret >>= 31;
     if (ret != (int32_t)ret) {
         SET_QC();
