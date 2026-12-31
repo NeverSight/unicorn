@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * encode and read the x87 memory image in little-endian order. */
 /* Original x87 exception-flag regression, NeverD contributors, 2026-12-21.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 #include <string.h>
 
 #define UC_X86_X87_FLAGS_VALUE(Name, Value) static const uint64_t Name = Value;
@@ -48,15 +50,15 @@ static const uint8_t Epilogue[] = {0xdd, 0x7b, 0x40, 0xdb, 0x7b, 0x50};
 
 static void put_extended(uint8_t *Bytes, Extended Value)
 {
-    memcpy(Bytes, &Value.Significand, 8);
-    memcpy(Bytes + 8, &Value.Exponent, 2);
+    store_x86_le(Bytes, 8, Value.Significand);
+    store_x86_le(Bytes + 8, 2, Value.Exponent);
 }
 
 static Extended get_extended(const uint8_t *Bytes)
 {
     Extended Value;
-    memcpy(&Value.Significand, Bytes, 8);
-    memcpy(&Value.Exponent, Bytes + 8, 2);
+    Value.Significand = load_x86_le(Bytes, 8);
+    Value.Exponent = (uint16_t)load_x86_le(Bytes + 8, 2);
     return Value;
 }
 
@@ -79,7 +81,7 @@ static void run_cases(uint64_t Limit)
         Size += Case->Size;
         memcpy(Program + Size, Epilogue, sizeof(Epilogue));
         Size += sizeof(Epilogue);
-        memcpy(Image, &Case->Control, 2);
+        store_x86_le(Image, 2, Case->Control);
         put_extended(Image + 0x10, Case->Next);
         put_extended(Image + 0x20, Case->Top);
         put_extended(Image + 0x30, Case->Memory);
@@ -91,7 +93,7 @@ static void run_cases(uint64_t Limit)
         OK(uc_reg_write(UC, UC_X86_REG_RBX, &BX));
         OK(uc_emu_start(UC, Code, Code + Size, Limit, 0));
         OK(uc_mem_read(UC, Data, Image, sizeof(Image)));
-        memcpy(&Status, Image + 0x40, 2);
+        Status = (uint16_t)load_x86_le(Image + 0x40, 2);
         Result = get_extended(Image + 0x50);
         After = get_extended(Image + 0x30);
         TEST_CHECK(Status == Case->Status);

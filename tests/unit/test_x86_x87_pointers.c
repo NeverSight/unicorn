@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-31:
+ * transfer each environment field and operand in guest order. */
 /* Original x87 pointer and opcode regression, NeverD contributors,
  * 2026-12-21. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_x86_lanes.h"
 #include <string.h>
 
 /* As both core types of an Intel Core i9-13900H show: every non-control x87
@@ -26,11 +28,11 @@ static uc_engine *run(int Model, uint16_t Control, const uint8_t *Bytes,
     OK(uc_mem_map(UC, Code, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(UC, Data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
     OK(uc_mem_write(UC, Code, Bytes, Size));
-    OK(uc_mem_write(UC, Data + 0x48, &One, sizeof(One)));
+    OK(WRITE_VALUES(UC, Data + 0x48, &One, sizeof(One)));
     OK(uc_reg_write(UC, UC_X86_REG_RBX, &Rbx));
     OK(uc_reg_write(UC, UC_X86_REG_FPCW, &Control));
     OK(uc_emu_start(UC, Code, Code + Size, 0, 0));
-    OK(uc_mem_read(UC, Data, Env, 7 * sizeof(uint32_t)));
+    OK(READ_VALUES(UC, Data, Env, 7 * sizeof(uint32_t)));
     return UC;
 }
 
@@ -113,7 +115,7 @@ static void SavesAndRestoresKeepThem(void)
     uc_engine *UC;
 
     UC = run(UC_CPU_X86_RAPTORLAKE, 0x35f, Code1, sizeof(Code1), Env);
-    OK(uc_mem_read(UC, Data + 0x206, &Fop, sizeof(Fop)));
+    OK(READ_VALUES(UC, Data + 0x206, &Fop, sizeof(Fop)));
     TEST_CHECK(Fop == 0x443);
     TEST_CHECK(Env[3] == Code + 2 && (Env[4] >> 16) == 0x443 &&
                Env[5] == Data + 0x48);
@@ -126,13 +128,13 @@ static void SavesAndRestoresKeepThem(void)
     OK(uc_mem_map(UC, Code, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(UC, Data, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
     OK(uc_mem_write(UC, Code, Code2, sizeof(Code2)));
-    OK(uc_mem_write(UC, Data + 0x100, Image, sizeof(Image)));
+    OK(WRITE_VALUES(UC, Data + 0x100, Image, sizeof(Image)));
     {
         uint64_t Rbx = Data;
         OK(uc_reg_write(UC, UC_X86_REG_RBX, &Rbx));
     }
     OK(uc_emu_start(UC, Code, Code + sizeof(Code2), 0, 0));
-    OK(uc_mem_read(UC, Data, Env, sizeof(Env)));
+    OK(READ_VALUES(UC, Data, Env, sizeof(Env)));
     TEST_CHECK(Env[3] == 0x12345678 && (Env[4] >> 16) == 0x5ab &&
                Env[5] == 0x9abcdef0);
     TEST_MSG("fip %x fcs/fop %x fdp %x", Env[3], Env[4], Env[5]);
