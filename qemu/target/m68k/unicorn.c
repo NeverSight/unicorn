@@ -10,6 +10,7 @@
    tables goes when the registers of a translation change; VBR; CACR has the
    bits of the model; the FPU is in use when one of its registers is
    written. */
+/* Modified by NeverD contributors, 2026-12-31: unaligned register buffers. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -49,10 +50,10 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
 
     if (regid >= UC_M68K_REG_A0 && regid <= UC_M68K_REG_A7) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = env->aregs[regid - UC_M68K_REG_A0];
+        stl_he_p(value, env->aregs[regid - UC_M68K_REG_A0]);
     } else if (regid >= UC_M68K_REG_D0 && regid <= UC_M68K_REG_D7) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = env->dregs[regid - UC_M68K_REG_D0];
+        stl_he_p(value, env->dregs[regid - UC_M68K_REG_D0]);
     } else if (regid >= UC_M68K_REG_FP0 && regid <= UC_M68K_REG_FP7) {
         /* floatx80: the mantissa, then the sign and exponent */
         CHECK_REG_TYPE(char[10]);
@@ -65,83 +66,83 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             break;
         case UC_M68K_REG_PC:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->pc;
+            stl_he_p(value, env->pc);
             break;
         case UC_M68K_REG_SR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = cpu_m68k_get_sr(env);
+            stl_he_p(value, cpu_m68k_get_sr(env));
             break;
         case UC_M68K_REG_CR_SFC:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->sfc;
+            stl_he_p(value, env->sfc);
             break;
         case UC_M68K_REG_CR_DFC:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->dfc;
+            stl_he_p(value, env->dfc);
             break;
         case UC_M68K_REG_CR_VBR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->vbr;
+            stl_he_p(value, env->vbr);
             break;
         case UC_M68K_REG_CR_CACR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->cacr;
+            stl_he_p(value, env->cacr);
             break;
         case UC_M68K_REG_CR_TC:
             CHECK_REG_TYPE(uint16_t);
-            *(uint16_t *)value = env->mmu.tcr;
+            stw_he_p(value, env->mmu.tcr);
             break;
         case UC_M68K_REG_CR_MMUSR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->mmu.mmusr;
+            stl_he_p(value, env->mmu.mmusr);
             break;
         case UC_M68K_REG_CR_SRP:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->mmu.srp;
+            stl_he_p(value, env->mmu.srp);
             break;
         case UC_M68K_REG_CR_USP:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = *m68k_stack_pointer(env, M68K_USP);
+            stl_he_p(value, *m68k_stack_pointer(env, M68K_USP));
             break;
         case UC_M68K_REG_CR_MSP:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = *m68k_stack_pointer(env, M68K_SSP);
+            stl_he_p(value, *m68k_stack_pointer(env, M68K_SSP));
             break;
         case UC_M68K_REG_CR_ISP:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = *m68k_stack_pointer(env, M68K_ISP);
+            stl_he_p(value, *m68k_stack_pointer(env, M68K_ISP));
             break;
         case UC_M68K_REG_CR_URP:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->mmu.urp;
+            stl_he_p(value, env->mmu.urp);
             break;
         case UC_M68K_REG_CR_ITT0:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->mmu.ttr[M68K_ITTR0];
+            stl_he_p(value, env->mmu.ttr[M68K_ITTR0]);
             break;
         case UC_M68K_REG_CR_ITT1:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->mmu.ttr[M68K_ITTR1];
+            stl_he_p(value, env->mmu.ttr[M68K_ITTR1]);
             break;
         case UC_M68K_REG_CR_DTT0:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->mmu.ttr[M68K_DTTR0];
+            stl_he_p(value, env->mmu.ttr[M68K_DTTR0]);
             break;
         case UC_M68K_REG_CR_DTT1:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->mmu.ttr[M68K_DTTR1];
+            stl_he_p(value, env->mmu.ttr[M68K_DTTR1]);
             break;
         case UC_M68K_REG_FPCR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->fpcr;
+            stl_he_p(value, env->fpcr);
             break;
         case UC_M68K_REG_FPSR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = cpu_m68k_get_fpsr(env);
+            stl_he_p(value, cpu_m68k_get_fpsr(env));
             break;
         case UC_M68K_REG_FPIAR:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->fpiar;
+            stl_he_p(value, env->fpiar);
             break;
         }
     }
@@ -167,10 +168,10 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
 
     if (regid >= UC_M68K_REG_A0 && regid <= UC_M68K_REG_A7) {
         CHECK_REG_TYPE(uint32_t);
-        env->aregs[regid - UC_M68K_REG_A0] = *(uint32_t *)value;
+        env->aregs[regid - UC_M68K_REG_A0] = ldl_he_p(value);
     } else if (regid >= UC_M68K_REG_D0 && regid <= UC_M68K_REG_D7) {
         CHECK_REG_TYPE(uint32_t);
-        env->dregs[regid - UC_M68K_REG_D0] = *(uint32_t *)value;
+        env->dregs[regid - UC_M68K_REG_D0] = ldl_he_p(value);
     } else if (regid >= UC_M68K_REG_FP0 && regid <= UC_M68K_REG_FP7) {
         CHECK_REG_TYPE(char[10]);
         memcpy(&env->fregs[regid - UC_M68K_REG_FP0].l.lower, value, 8);
@@ -183,97 +184,97 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_M68K_REG_PC:
             CHECK_REG_TYPE(uint32_t);
-            env->pc = *(uint32_t *)value;
+            env->pc = ldl_he_p(value);
             *setpc = 1;
             break;
         case UC_M68K_REG_SR:
             CHECK_REG_TYPE(uint32_t);
-            cpu_m68k_set_sr(env, *(uint32_t *)value);
+            cpu_m68k_set_sr(env, ldl_he_p(value));
             break;
         case UC_M68K_REG_CR_SFC:
             CHECK_REG_TYPE(uint32_t);
-            env->sfc = (*(uint32_t *)value) & 7;
+            env->sfc = ldl_he_p(value) & 7;
             cpu_m68k_update_tb_flags(env);
             break;
         case UC_M68K_REG_CR_DFC:
             CHECK_REG_TYPE(uint32_t);
-            env->dfc = (*(uint32_t *)value) & 7;
+            env->dfc = ldl_he_p(value) & 7;
             cpu_m68k_update_tb_flags(env);
             break;
         case UC_M68K_REG_CR_VBR:
             CHECK_REG_TYPE(uint32_t);
-            env->vbr = *(uint32_t *)value;
+            env->vbr = ldl_he_p(value);
             break;
         case UC_M68K_REG_CR_CACR:
             CHECK_REG_TYPE(uint32_t);
-            cpu_m68k_set_cacr(env, *(uint32_t *)value);
+            cpu_m68k_set_cacr(env, ldl_he_p(value));
             break;
         case UC_M68K_REG_CR_TC:
             CHECK_REG_TYPE(uint16_t);
             UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.tcr,
-                                     *(uint16_t *)value);
+                                     lduw_he_p(value));
             break;
         case UC_M68K_REG_CR_MMUSR:
             CHECK_REG_TYPE(uint32_t);
-            env->mmu.mmusr = *(uint32_t *)value;
+            env->mmu.mmusr = ldl_he_p(value);
             break;
         case UC_M68K_REG_CR_SRP:
             CHECK_REG_TYPE(uint32_t);
             UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.srp,
-                                     *(uint32_t *)value);
+                                     uc_load_reg_word(value));
             break;
         case UC_M68K_REG_CR_USP:
             CHECK_REG_TYPE(uint32_t);
-            *m68k_stack_pointer(env, M68K_USP) = *(uint32_t *)value;
+            *m68k_stack_pointer(env, M68K_USP) = ldl_he_p(value);
             break;
         case UC_M68K_REG_CR_MSP:
             CHECK_REG_TYPE(uint32_t);
-            *m68k_stack_pointer(env, M68K_SSP) = *(uint32_t *)value;
+            *m68k_stack_pointer(env, M68K_SSP) = ldl_he_p(value);
             break;
         case UC_M68K_REG_CR_ISP:
             CHECK_REG_TYPE(uint32_t);
-            *m68k_stack_pointer(env, M68K_ISP) = *(uint32_t *)value;
+            *m68k_stack_pointer(env, M68K_ISP) = ldl_he_p(value);
             break;
         case UC_M68K_REG_CR_URP:
             CHECK_REG_TYPE(uint32_t);
             UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.urp,
-                                     *(uint32_t *)value);
+                                     uc_load_reg_word(value));
             break;
         case UC_M68K_REG_CR_ITT0:
             CHECK_REG_TYPE(uint32_t);
             UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.ttr[M68K_ITTR0],
-                                     *(uint32_t *)value);
+                                     uc_load_reg_word(value));
             break;
         case UC_M68K_REG_CR_ITT1:
             CHECK_REG_TYPE(uint32_t);
             UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.ttr[M68K_ITTR1],
-                                     *(uint32_t *)value);
+                                     uc_load_reg_word(value));
             break;
         case UC_M68K_REG_CR_DTT0:
             CHECK_REG_TYPE(uint32_t);
             UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.ttr[M68K_DTTR0],
-                                     *(uint32_t *)value);
+                                     uc_load_reg_word(value));
             break;
         case UC_M68K_REG_CR_DTT1:
             CHECK_REG_TYPE(uint32_t);
             UC_WRITE_TRANSLATION_REG(env, mode, env->mmu.ttr[M68K_DTTR1],
-                                     *(uint32_t *)value);
+                                     uc_load_reg_word(value));
             break;
         case UC_M68K_REG_FPCR:
             /* as FMOVE to FPCR: the rounding mode and precision too */
             CHECK_REG_TYPE(uint32_t);
-            cpu_m68k_set_fpcr(env, *(uint32_t *)value);
+            cpu_m68k_set_fpcr(env, ldl_he_p(value));
             env->tb_flags &= ~TB_FLAGS_FPU_NULL;
             break;
         case UC_M68K_REG_FPSR:
             /* as FMOVE to FPSR: the accrued exceptions too */
             CHECK_REG_TYPE(uint32_t);
-            cpu_m68k_set_fpsr(env, *(uint32_t *)value);
+            cpu_m68k_set_fpsr(env, ldl_he_p(value));
             env->tb_flags &= ~TB_FLAGS_FPU_NULL;
             break;
         case UC_M68K_REG_FPIAR:
             CHECK_REG_TYPE(uint32_t);
-            env->fpiar = *(uint32_t *)value;
+            env->fpiar = ldl_he_p(value);
             env->tb_flags &= ~TB_FLAGS_FPU_NULL;
             break;
         }

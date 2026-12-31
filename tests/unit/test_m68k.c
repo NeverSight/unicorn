@@ -1,6 +1,8 @@
 /* Modified by NeverD contributors, 2026-12-23: CACR on ColdFire; register
    access in a context. */
+/* Modified by NeverD contributors, 2026-12-31: unaligned register buffers. */
 #include "unicorn_test.h"
+#include "test_register_buffer.h"
 
 const uint64_t code_start = 0x1000;
 const uint64_t code_len = 0x4000;
@@ -172,7 +174,22 @@ static void test_m68k_context_regs(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"test_m68k_context_regs", test_m68k_context_regs},
+static void test_m68k_register_buffers(void)
+{
+    uc_engine *uc;
+    const uint32_t word = 0x81234567;
+    const uint16_t tc = 0x8123;
+
+    OK(uc_open(UC_ARCH_M68K, UC_MODE_BIG_ENDIAN, &uc));
+    check_register_buffer(uc, UC_M68K_REG_D4, &word, sizeof(word));
+    check_register_buffer(uc, UC_M68K_REG_A7, &word, sizeof(word));
+    check_register_buffer(uc, UC_M68K_REG_CR_TC, &tc, sizeof(tc));
+    check_register_buffer(uc, UC_M68K_REG_FPIAR, &word, sizeof(word));
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"test_m68k_register_buffers", test_m68k_register_buffers},
+             {"test_m68k_context_regs", test_m68k_context_regs},
              {"test_move_to_sr", test_move_to_sr},
              {"test_sr_contains_flags", test_sr_contains_flags},
              {"test_sr_read_preserves_flags", test_sr_read_preserves_flags},
