@@ -1,4 +1,5 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-31: long-mode PC writes. */
 /* Modified by NeverD contributors, 2026-12-31: physical x87 transfers and
  * checked x86 batches. */
 /* Modified by NeverD contributors, 2026-12-31: share x86 register
@@ -1531,11 +1532,6 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
             CHECK_REG_TYPE(uint64_t);
             cpu_x86_write_dr(env, regid - UC_X86_REG_DR0, ldq_he_p(value));
             break;
-        case UC_X86_REG_RIP:
-            CHECK_REG_TYPE(uint64_t);
-            env->eip = ldq_he_p(value);
-            *setpc = 1;
-            break;
         case UC_X86_REG_EIP:
             CHECK_REG_TYPE(uint32_t);
             env->eip = (uint32_t)ldl_he_p(value);
@@ -1665,6 +1661,14 @@ x86_write_value(CPUX86State *env, int mode, unsigned regid, const void *value,
         cpu_load_eflags(env, ldl_he_p(value) & X86_EFLAGS_DEFINED, -1);
         return ret;
 #ifdef TARGET_X86_64
+    case UC_X86_REG_RIP:
+        if (mode == UC_MODE_64) {
+            CHECK_REG_TYPE(uint64_t);
+            env->eip = ldq_he_p(value);
+            *setpc = 1;
+            return ret;
+        }
+        break;
     case UC_X86_REG_RFLAGS:
         if (mode == UC_MODE_64) {
             CHECK_REG_TYPE(uint64_t);
