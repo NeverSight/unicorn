@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: native register transfers. */
 /* Modified by NeverD contributors, 2026-12-30: hardwired zero registers. */
 /* Modified by NeverD contributors, 2026-12-19: release optional hook metadata. */
 /* Modified by NeverD contributors, 2026-12-24: find_memory_mapping is defined in exec.c. */
@@ -317,6 +318,21 @@ static inline void uc_common_init(struct uc_struct* uc)
     ret = UC_ERR_OK;                          \
 } while(0)
 
+/* The API takes byte buffers. Transfer one guest-width integer in host
+ * byte order, without assuming the caller provides a target_ulong object. */
+static inline target_ulong uc_load_reg_word(const void *value)
+{
+    target_ulong word;
+
+    memcpy(&word, value, sizeof(word));
+    return word;
+}
+
+static inline void uc_store_reg_word(void *value, target_ulong word)
+{
+    memcpy(value, &word, sizeof(word));
+}
+
 /* Integer register banks with a hardwired zero at index 0. Its backing
  * slot is not architectural state, even in a saved context. Check the
  * width before discarding a write, just as for a writable register. */
@@ -325,11 +341,9 @@ static inline uc_err uc_read_gpr_with_zero(const target_ulong *regs,
                                            size_t *size)
 {
     uc_err ret;
-    target_ulong word;
 
     CHECK_REG_TYPE(target_ulong);
-    word = index ? regs[index] : 0;
-    memcpy(value, &word, sizeof(word));
+    uc_store_reg_word(value, index ? regs[index] : 0);
     return ret;
 }
 
@@ -340,7 +354,7 @@ static inline uc_err uc_write_gpr_with_zero(target_ulong *regs, unsigned index,
 
     CHECK_REG_TYPE(target_ulong);
     if (index) {
-        memcpy(&regs[index], value, sizeof(regs[index]));
+        regs[index] = uc_load_reg_word(value);
     }
     return ret;
 }
