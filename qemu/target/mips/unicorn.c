@@ -11,6 +11,8 @@
    Modified by NeverD contributors, 2026-12-27: the query of the mode; what
    the TLB has of another address space goes when a context is restored. */
 
+/* Modified by NeverD contributors, 2026-12-31:
+ * skip known-zero thread contexts on repeated copies. */
 #include "sysemu/cpus.h"
 #include "cpu.h"
 #include "unicorn_common.h"
@@ -457,6 +459,31 @@ static int mips_cpus_init(struct uc_struct *uc, const char *cpu_model)
     return 0;
 }
 
+/* On CPUs without MT the inactive TCs can stay zero for the whole run.
+ * Copy them on the first save and whenever either image may contain data.
+ * A context can move between CPUs, so check both images on each copy. */
+static inline void context_copy(CPUMIPSState *to, const CPUMIPSState *from,
+                                size_t size, bool initialized)
+{
+    const size_t before = offsetof(CPUMIPSState, tcs);
+    const size_t after = before + sizeof(from->tcs);
+
+    if (!initialized || !from->tcs_zero || !to->tcs_zero) {
+        memcpy(to, from, size);
+        return;
+    }
+    memmove(to, from, before);
+    memcpy((char *)to + after, (const char *)from + after, size - after);
+}
+
+static uc_err context_save(struct uc_struct *uc, uc_context *context)
+{
+    context_copy((CPUMIPSState *)context->data, uc->cpu->env_ptr,
+                 context->context_size, context->cleared);
+    context->cleared = true;
+    return UC_ERR_OK;
+}
+
 static uc_err context_restore(struct uc_struct *uc, uc_context *context)
 {
     CPUMIPSState *env = uc->cpu->env_ptr;
@@ -473,7 +500,7 @@ static uc_err context_restore(struct uc_struct *uc, uc_context *context)
            UC_SAME_FIELD(env, saved, CP0_SegCtl2) &&
            UC_SAME_FIELD(env, saved, SEGMask) &&
            UC_SAME_FIELD(env, saved, PAMask);
-    memcpy(env, saved, context->context_size);
+    context_copy(env, saved, context->context_size, true);
     if (!same) {
         tlb_flush(uc->cpu);
     }
@@ -492,6 +519,7 @@ void uc_init(struct uc_struct *uc)
     uc->get_pc = mips_get_pc;
     uc->cpus_init = mips_cpus_init;
     uc->cpu_context_size = offsetof(CPUMIPSState, end_reset_fields);
+    uc->context_save = context_save;
     uc->context_restore = context_restore;
     uc_common_init(uc);
 }
