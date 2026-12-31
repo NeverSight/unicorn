@@ -8,6 +8,7 @@
 /* Modified by NeverD contributors, 2026-12-31: ordered vector and dword batches. */
 /* Modified by NeverD contributors, 2026-12-31: mixed GPR batches. */
 /* Modified by NeverD contributors, 2026-12-31: shift dependencies in loops. */
+/* Modified by NeverD contributors, 2026-12-31: live register views. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -1415,7 +1416,8 @@ static void test_fp_views(void)
 static void test_mmx_views(void)
 {
     const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
-    const uint16_t status = 3 << 11, empty = UINT16_MAX;
+    const unsigned top = 3;
+    const uint16_t status = top << 11, empty = UINT16_MAX;
     union {
         uint64_t align;
         uint8_t bytes[sizeof(uint64_t) + 2];
@@ -1457,6 +1459,30 @@ static void test_mmx_views(void)
             OK(uc_reg_read(uc, UC_X86_REG_FP0 + i, fp));
             TEST_CHECK(!memcmp(fp, &changed, sizeof(changed)));
             TEST_CHECK(!memcmp(fp + sizeof(changed), &exponent, sizeof(exponent)));
+
+            /* With TOP at three, ST5 wraps to physical FP0.
+             * MMn always names the physical significand. */
+            int st = UC_X86_REG_ST0 + ((i + 8 - top) & 7);
+            memset(fp, 0, sizeof(fp));
+            OK(uc_reg_read(uc, st, fp));
+            TEST_CHECK(!memcmp(fp, &changed, sizeof(changed)));
+            TEST_CHECK(!memcmp(fp + sizeof(changed), &exponent,
+                               sizeof(exponent)));
+
+            memcpy(fp, &initial, sizeof(initial));
+            OK(uc_reg_write(uc, st, fp));
+            OK(uc_reg_read(uc, id, value));
+            TEST_CHECK(!memcmp(value, &initial, sizeof(initial)));
+            TEST_CHECK(buf.bytes[0] == 0xa5 && value[8] == 0xa5);
+
+            memcpy(value, &changed, sizeof(changed));
+            OK(uc_reg_write(uc, id, value));
+            memset(fp, 0, sizeof(fp));
+            size = sizeof(fp);
+            OK(uc_reg_read2(uc, UC_X86_REG_FP0 + i, fp, &size));
+            TEST_CHECK(!memcmp(fp, &changed, sizeof(changed)));
+            TEST_CHECK(!memcmp(fp + sizeof(changed), &exponent,
+                               sizeof(exponent)));
         }
         OK(uc_reg_read(uc, UC_X86_REG_FPSW, &word));
         TEST_CHECK(word == status);
@@ -1870,6 +1896,107 @@ static void test_register_batches(void)
     }
     OK(uc_context_free(ctx));
     OK(uc_close(uc));
+}
+
+/* A 32-bit general register keeps the upper half in long mode. EIP
+ * clears it. IP preserves the rest of RIP only in long mode. */
+static void test_live_subregisters(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const uint64_t seed = UINT64_C(0x1122334455667788);
+    const uint32_t low = 0x89abcdef;
+    const uint16_t ip = 0x7654;
+    const uint8_t ah = 0x2d;
+    uint64_t packed[2];
+    uint8_t *bytes = (uint8_t *)packed + 1;
+
+    for (unsigned i = 0; i < 3; i++) {
+        bool wide = modes[i] == UC_MODE_64;
+        int reg = wide ? UC_X86_REG_RAX : UC_X86_REG_EAX;
+        int pc = wide ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+        uint64_t upper = wide ? seed & ~UINT64_C(0xffffffff) : 0;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_X86, modes[i], &uc));
+        write_reg(uc, reg, seed, wide);
+        memcpy(bytes, &low, sizeof(low));
+        OK(uc_reg_write(uc, UC_X86_REG_EAX, bytes));
+        OK(uc_reg_write(uc, UC_X86_REG_AH, &ah));
+        TEST_CHECK(read_reg(uc, reg, wide) == (upper | 0x89ab2def));
+
+        memset(packed, 0x5c, sizeof(packed));
+        OK(uc_reg_read(uc, UC_X86_REG_AH, bytes));
+        TEST_CHECK(bytes[-1] == 0x5c && bytes[0] == ah && bytes[1] == 0x5c);
+
+        write_reg(uc, pc, seed, wide);
+        OK(uc_reg_write(uc, UC_X86_REG_IP, &ip));
+        TEST_CHECK(read_reg(uc, pc, wide) ==
+                   (wide ? UINT64_C(0x1122334455667654) : ip));
+        OK(uc_reg_write(uc, UC_X86_REG_EIP, &low));
+        TEST_CHECK(read_reg(uc, pc, wide) == low);
+        OK(uc_close(uc));
+    }
+}
+
+static void test_live_vector_views(void)
+{
+    uint64_t lanes[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const uint64_t ymm[] = {11, 12, 13, 14};
+    const uint64_t xmm[] = {21, 22};
+    uint64_t packed[9];
+    uint8_t *bytes = (uint8_t *)packed + 1;
+    size_t size = sizeof(lanes);
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_reg_write2(uc, UC_X86_REG_ZMM15, lanes, &size));
+    memcpy(bytes, ymm, sizeof(ymm));
+    OK(uc_reg_write(uc, UC_X86_REG_YMM15, bytes));
+    memcpy(bytes, xmm, sizeof(xmm));
+    OK(uc_reg_write(uc, UC_X86_REG_XMM15, bytes));
+    memcpy(lanes, ymm, sizeof(ymm));
+    memcpy(lanes, xmm, sizeof(xmm));
+
+    memset(packed, 0x5c, sizeof(packed));
+    OK(uc_reg_read(uc, UC_X86_REG_YMM15, bytes));
+    TEST_CHECK(!memcmp(lanes, bytes, sizeof(ymm)));
+    TEST_CHECK(bytes[-1] == 0x5c && bytes[sizeof(ymm)] == 0x5c);
+    OK(uc_reg_read2(uc, UC_X86_REG_ZMM15, bytes, &size));
+    TEST_CHECK(!memcmp(lanes, bytes, sizeof(lanes)));
+    OK(uc_close(uc));
+}
+
+static void redirect_by_ip(uc_engine *uc, uint64_t pc, uint32_t size,
+                           void *opaque)
+{
+    const uint16_t next = Code + 2;
+
+    ++*(unsigned *)opaque;
+    OK(uc_reg_write(uc, UC_X86_REG_IP, &next));
+}
+
+static void test_live_ip_redirect(void)
+{
+    const uc_mode modes[] = {UC_MODE_16, UC_MODE_32, UC_MODE_64};
+    const uint8_t code[] = {0xb0, 0x7f, 0xfe, 0xc0}; /* mov al,127; inc al */
+
+    for (unsigned i = 0; i < 3; i++) {
+        unsigned hits = 0;
+        uint8_t al = 0x23;
+        uc_engine *uc;
+        uc_hook hook;
+
+        OK(uc_open(UC_ARCH_X86, modes[i], &uc));
+        OK(uc_reg_write(uc, UC_X86_REG_AL, &al));
+        OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+        OK(uc_mem_write(uc, Code, code, sizeof(code)));
+        OK(uc_hook_add(uc, &hook, UC_HOOK_CODE, redirect_by_ip, &hits, Code,
+                       Code));
+        OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 0));
+        OK(uc_reg_read(uc, UC_X86_REG_AL, &al));
+        TEST_CHECK(hits == 1 && al == 0x24);
+        OK(uc_close(uc));
+    }
 }
 
 static void test_pc_widths(void)
@@ -6957,6 +7084,9 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"batch_dword_ids", test_batch_dword_ids},
              {"batch_capacity_order", test_batch_capacity_order},
              {"register_batches", test_register_batches},
+             {"live_subregisters", test_live_subregisters},
+             {"live_vector_views", test_live_vector_views},
+             {"live_ip_redirect", test_live_ip_redirect},
              {"pc_widths", test_pc_widths},
              {"fallback", test_fallback},
              {"fetch_boundaries", test_fetch_boundaries},
