@@ -1,7 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: native register widths. */
 /* Original tests of SPARC's additions and subtractions with a carry,
  * NeverD contributors, 2026-12-26. Licensed under the same terms as the
  * Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 enum { Code = 0x10000 };
 
@@ -34,8 +35,8 @@ static void test_sparc_carry_behind_none(void)
         const uint32_t code[] = {rows[row].clears, rows[row].insn, 0x92402000};
         const uint32_t result = rows[row].subtracts ? a - b : a + b;
         const uint32_t carry = rows[row].subtracts ? a < b : result < a;
-        uint64_t value;
-        uint32_t o0 = 0, o1 = 0;
+        const bool wide = modes[i % 2] == UC_MODE_SPARC64;
+        uint32_t o0, o1;
         uc_engine *uc;
         uc_err err;
 
@@ -47,22 +48,14 @@ static void test_sparc_carry_behind_none(void)
 
             OK(uc_mem_write(uc, Code + 4 * n, bytes, sizeof(bytes)));
         }
-        value = a;
-        OK(uc_reg_write(uc, UC_SPARC_REG_I0, &value));
-        value = b;
-        OK(uc_reg_write(uc, UC_SPARC_REG_I1, &value));
-        value = 6;
-        OK(uc_reg_write(uc, UC_SPARC_REG_I2, &value));
-        value = 3;
-        OK(uc_reg_write(uc, UC_SPARC_REG_I3, &value));
+        write_word(uc, UC_SPARC_REG_I0, a, wide);
+        write_word(uc, UC_SPARC_REG_I1, b, wide);
+        write_word(uc, UC_SPARC_REG_I2, 6, wide);
+        write_word(uc, UC_SPARC_REG_I3, 3, wide);
 
         err = uc_emu_start(uc, Code, Code + sizeof(code), 0, 0);
-        value = 0;
-        OK(uc_reg_read(uc, UC_SPARC_REG_O0, &value));
-        o0 = (uint32_t)value;
-        value = 0;
-        OK(uc_reg_read(uc, UC_SPARC_REG_O1, &value));
-        o1 = (uint32_t)value;
+        o0 = (uint32_t)read_word(uc, UC_SPARC_REG_O0);
+        o1 = (uint32_t)read_word(uc, UC_SPARC_REG_O1);
         TEST_CHECK(err == UC_ERR_OK && o0 == result && o1 == carry);
         TEST_MSG("SPARC%d %s of %08x and %08x: %s, %08x and carry %u, not "
                  "%08x and %u",
