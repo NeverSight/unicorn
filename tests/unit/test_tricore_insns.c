@@ -1,8 +1,9 @@
+/* Modified by NeverD contributors, 2026-12-31: TriCore memory byte order. */
 /* Original TriCore instruction and state regression, NeverD contributors,
  * 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. Expected values
  * follow the TriCore TC1.6P/E instruction set manual. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 static const uint64_t code = 0x80000000;
 static const uint64_t data = 0xd0000000;
@@ -25,14 +26,11 @@ static uc_engine *open_tricore(void)
     return uc;
 }
 
-/* Loads the instructions at PC0 and sets PSW and the given registers. */
-static uc_engine *prepare(const void *insns, size_t len, const RegValue *regs,
-                          size_t nregs)
+static uc_engine *with_registers(const RegValue *regs, size_t nregs)
 {
     uc_engine *uc = open_tricore();
     uint32_t psw = PSW0;
 
-    OK(uc_mem_write(uc, PC0, insns, len));
     OK(uc_reg_write(uc, UC_TRICORE_REG_PSW, &psw));
     for (size_t i = 0; i < nregs; i++) {
         OK(uc_reg_write(uc, regs[i].reg, &regs[i].value));
@@ -40,8 +38,20 @@ static uc_engine *prepare(const void *insns, size_t len, const RegValue *regs,
     return uc;
 }
 
+/* Numeric instruction words need guest byte order. Byte sequences that
+ * mix 16-bit and 32-bit instructions are written directly by their tests. */
+static uc_engine *prepare(const uint32_t *insns, size_t len,
+                          const RegValue *regs, size_t nregs)
+{
+    uc_engine *uc = with_registers(regs, nregs);
+
+    TEST_ASSERT(len % sizeof(*insns) == 0);
+    guest_write_le_words(uc, PC0, insns, len / sizeof(*insns));
+    return uc;
+}
+
 /* Runs count instructions from PC0. */
-static uc_engine *run(const void *insns, size_t len, const RegValue *regs,
+static uc_engine *run(const uint32_t *insns, size_t len, const RegValue *regs,
                       size_t nregs, size_t count)
 {
     uc_engine *uc = prepare(insns, len, regs, nregs);
@@ -64,8 +74,9 @@ static void test_tricore_ld_h_short_offset(void)
     static const uint8_t insn[] = {0x8c, 0xf1};
     static const uint8_t bytes[] = {0x11, 0x22, 0x33, 0x44};
     RegValue regs[] = {{UC_TRICORE_REG_A15, (uint32_t)data + 0x100}};
-    uc_engine *uc = prepare(insn, sizeof(insn), regs, 1);
+    uc_engine *uc = with_registers(regs, 1);
 
+    OK(uc_mem_write(uc, PC0, insn, sizeof(insn)));
     OK(uc_mem_write(uc, data + 0x100, bytes, sizeof(bytes)));
     OK(uc_emu_start(uc, PC0, code + 0xfffe, 0, 1));
     TEST_CHECK(reg(uc, UC_TRICORE_REG_D15) == 0x4433);
@@ -148,7 +159,7 @@ static void test_tricore_indirect_call_a11(void)
     TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == code + 0x2000);
     TEST_CHECK(reg(uc, UC_TRICORE_REG_A11) == PC0 + 4);
     TEST_CHECK(reg(uc, UC_TRICORE_REG_A10) == data + 0x1000 - 4);
-    OK(uc_mem_read(uc, data + 0x1000 - 4, &saved, sizeof(saved)));
+    saved = guest_read_le32(uc, data + 0x1000 - 4);
     TEST_CHECK(saved == code + 0x2000);
     OK(uc_close(uc));
 }
@@ -190,7 +201,7 @@ static void test_tricore_cpu_model(void)
         OK(uc_open(UC_ARCH_TRICORE, UC_MODE_LITTLE_ENDIAN, &uc));
         OK(uc_ctl_set_cpu_model(uc, model));
         OK(uc_mem_map(uc, code, 0x10000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, PC0, &insn, sizeof(insn)));
+        guest_write_le32(uc, PC0, insn);
         OK(uc_reg_write(uc, UC_TRICORE_REG_A11, &a11));
         OK(uc_emu_start(uc, PC0, code + 0xfffe, 0, 1));
         TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == a11);
@@ -260,10 +271,10 @@ static uint32_t call_pcxi(int model, uint32_t icr)
     OK(uc_ctl_set_cpu_model(uc, model));
     OK(uc_mem_map(uc, code, 0x10000, UC_PROT_ALL));
     OK(uc_mem_map(uc, data, 0x40000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, PC0, &call, sizeof(call)));
+    guest_write_le32(uc, PC0, call);
     for (int i = 0; i < 8; i++) {
         uint32_t next = csa_link(csa + 64 * (i + 1));
-        OK(uc_mem_write(uc, csa + 64 * i, &next, sizeof(next)));
+        guest_write_le32(uc, csa + 64 * i, next);
     }
     OK(uc_reg_write(uc, UC_TRICORE_REG_PSW, &psw));
     OK(uc_reg_write(uc, UC_TRICORE_REG_FCX, &fcx));
@@ -301,8 +312,8 @@ static void test_tricore_enable_disable(void)
         OK(uc_open(UC_ARCH_TRICORE, UC_MODE_LITTLE_ENDIAN, &uc));
         OK(uc_ctl_set_cpu_model(uc, models[i].model));
         OK(uc_mem_map(uc, code, 0x10000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, PC0, &enable, sizeof(enable)));
-        OK(uc_mem_write(uc, PC0 + 4, &disable, sizeof(disable)));
+        guest_write_le32(uc, PC0, enable);
+        guest_write_le32(uc, PC0 + 4, disable);
         OK(uc_reg_write(uc, UC_TRICORE_REG_PSW, &psw));
         OK(uc_reg_write(uc, UC_TRICORE_REG_ICR, &icr));
         OK(uc_emu_start(uc, PC0, code + 0xfffe, 0, 1));
@@ -321,8 +332,9 @@ static void test_tricore_mtcr_icr_in_block(void)
                                     0xe2, 0xff, 0x96, 0xff, 0xcd, 0xcf,
                                     0xe2, 0x0f, 0x0d, 0x00, 0x00, 0x03};
     RegValue regs[] = {{UC_TRICORE_REG_ICR, 0}};
-    uc_engine *uc = prepare(insns, sizeof(insns), regs, 1);
+    uc_engine *uc = with_registers(regs, 1);
 
+    OK(uc_mem_write(uc, PC0, insns, sizeof(insns)));
     OK(uc_emu_start(uc, PC0, PC0 + sizeof(insns), 0, 0));
     TEST_CHECK(reg(uc, UC_TRICORE_REG_ICR) == (1u << 15 | 0xff));
     TEST_MSG("icr 0x%08x", reg(uc, UC_TRICORE_REG_ICR));
@@ -358,15 +370,16 @@ static void fill_circ(uc_engine *uc, uint32_t length)
     for (uint32_t k = 0; k < 64; k++) {
         halves[k] = k < length / 2 ? 0x1000 + k : 0xeeee;
     }
-    OK(uc_mem_write(uc, CIRC_BUF, halves, sizeof(halves)));
+    guest_write_le_halfwords(uc, CIRC_BUF, halves,
+                             sizeof(halves) / sizeof(*halves));
 }
 
 static uint16_t half_at(uc_engine *uc, uint32_t offset)
 {
-    uint16_t value = 0;
+    uint8_t bytes[2];
 
-    OK(uc_mem_read(uc, CIRC_BUF + offset, &value, sizeof(value)));
-    return value;
+    OK(uc_mem_read(uc, CIRC_BUF + offset, bytes, sizeof(bytes)));
+    return bytes[0] | bytes[1] << 8;
 }
 
 /* Runs one circular access of P[2] with the given length and index. */
@@ -510,7 +523,7 @@ static void test_tricore_circular_aln_trap(void)
 
         for (int k = 0; k < 8; k++) {
             uint32_t next = csa_link(csa + 64 * (k + 1));
-            OK(uc_mem_write(uc, csa + 64 * k, &next, sizeof(next)));
+            guest_write_le32(uc, csa + 64 * k, next);
         }
         fill_circ(uc, 64);
         OK(uc_emu_start(uc, PC0, btv + (2 << 5), 0, 0));
@@ -553,12 +566,12 @@ static void test_tricore_syscall(void)
         OK(uc_ctl_set_cpu_model(uc, cases[i].model));
         OK(uc_mem_map(uc, code, 0x10000, UC_PROT_ALL));
         OK(uc_mem_map(uc, data, 0x40000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, PC0, &syscall, sizeof(syscall)));
-        OK(uc_mem_write(uc, handler, &rfe, sizeof(rfe)));
+        guest_write_le32(uc, PC0, syscall);
+        guest_write_le32(uc, handler, rfe);
         for (int k = 0; k < 8; k++) {
             const uint32_t next = csa_link(csa + 64 * (k + 1));
 
-            OK(uc_mem_write(uc, csa + 64 * k, &next, sizeof(next)));
+            guest_write_le32(uc, csa + 64 * k, next);
         }
         OK(uc_reg_write(uc, UC_TRICORE_REG_PSW, &psw));
         OK(uc_reg_write(uc, UC_TRICORE_REG_SYSCON, &cases[i].syscon));
@@ -808,8 +821,10 @@ static void test_tricore_wait(void)
 {
     static const uint8_t insns[] = {0x82, 0x12, 0x0d, 0x00,
                                     0x80, 0x05, 0x82, 0x23};
-    uc_engine *uc = run(insns, sizeof(insns), NULL, 0, 0);
+    uc_engine *uc = with_registers(NULL, 0);
 
+    OK(uc_mem_write(uc, PC0, insns, sizeof(insns)));
+    OK(uc_emu_start(uc, PC0, code + 0xfffe, 0, 0));
     TEST_CHECK(reg(uc, UC_TRICORE_REG_D2) == 1);
     TEST_CHECK(reg(uc, UC_TRICORE_REG_D3) == 0);
     TEST_CHECK(reg(uc, UC_TRICORE_REG_PC) == PC0 + 6);
