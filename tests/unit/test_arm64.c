@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-31: ordered AArch64 batch sizes. */
 /* Modified by NeverD contributors, 2026-12-19: match the public hook ABI. */
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
 /* Modified by NeverD contributors, 2026-12-28: live and saved batch reads. */
@@ -1314,6 +1315,54 @@ static void test_arm64_batch_reads(void)
     OK(uc_close(uc));
 }
 
+/* The W read chooses the next register. Its Q read then sets the
+ * capacities for the following Q and X reads, in host byte order. */
+static void test_arm64_batch_read_sizes(void)
+{
+    uc_engine *uc;
+    uint32_t next = UC_ARM64_REG_Q0;
+    uint64_t q[2] = {0x0102030405060708ULL, 0xffeeddccbbaa9988ULL};
+    uint64_t x = 0x987654321abcdef0ULL, last = 0;
+    uint64_t got[2] = {0};
+    int regs[] = {UC_ARM64_REG_W0, UC_ARM64_REG_X1, UC_ARM64_REG_Q1,
+                  UC_ARM64_REG_X30};
+    size_t limits[sizeof(q) / sizeof(size_t)] = {sizeof(q) - 1, sizeof(x)};
+    size_t sizes[2 + sizeof(q) / sizeof(size_t)] = {
+        sizeof(q), sizeof(q), sizeof(q), sizeof(x) - 1};
+    void *out[] = {&regs[1], &sizes[2], got, &last};
+
+    OK(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    OK(uc_reg_write(uc, UC_ARM64_REG_W0, &next));
+    OK(uc_reg_write(uc, UC_ARM64_REG_Q0, limits));
+    OK(uc_reg_write(uc, UC_ARM64_REG_Q1, q));
+    OK(uc_reg_write(uc, UC_ARM64_REG_X30, &x));
+
+    OK(uc_reg_read_batch2(uc, NULL, NULL, NULL, 0));
+    OK(uc_reg_read_batch2(uc, NULL, NULL, NULL, -1));
+    uc_assert_err(UC_ERR_OVERFLOW,
+                  uc_reg_read_batch2(uc, regs + 3, out + 3, sizes + 3, 1));
+    TEST_CHECK(sizes[3] == sizeof(x) - 1 && last == 0);
+    sizes[3] = sizeof(q);
+    OK(uc_reg_read_batch2(uc, regs + 3, out + 3, sizes + 3, 1));
+    TEST_CHECK(sizes[3] == sizeof(x) && last == x);
+
+    last = 0;
+    sizes[3] = 0;
+    uc_assert_err(UC_ERR_OVERFLOW,
+                  uc_reg_read_batch2(uc, regs, out, sizes, 4));
+    TEST_CHECK(regs[1] == UC_ARM64_REG_Q0);
+    TEST_CHECK(sizes[0] == sizeof(next) && sizes[1] == sizeof(q));
+    TEST_CHECK(sizes[2] == sizeof(q) - 1 && sizes[3] == sizeof(x));
+    TEST_CHECK(got[0] == 0 && got[1] == 0 && last == 0);
+
+    limits[0] = sizeof(q);
+    OK(uc_reg_write(uc, UC_ARM64_REG_Q0, limits));
+    OK(uc_reg_read_batch2(uc, regs, out, sizes, 4));
+    TEST_CHECK(sizes[2] == sizeof(q) && sizes[3] == sizeof(x));
+    TEST_CHECK(!memcmp(got, q, sizeof(q)) && last == x);
+    OK(uc_close(uc));
+}
+
 static void test_arm64_context_cp_reg(void)
 {
     uc_engine *uc;
@@ -1516,6 +1565,7 @@ TEST_LIST = {{"test_arm64_context_regs", test_arm64_context_regs},
              {"test_arm64_cpacr_word", test_arm64_cpacr_word},
              {"test_arm64_register_buffers", test_arm64_register_buffers},
              {"test_arm64_batch_reads", test_arm64_batch_reads},
+             {"test_arm64_batch_read_sizes", test_arm64_batch_read_sizes},
              {"test_arm64_batch_writes", test_arm64_batch_writes},
              {"test_arm64_context_cp_reg", test_arm64_context_cp_reg},
              {"test_arm64_rdm_accumulator", test_arm64_rdm_accumulator},
