@@ -7,6 +7,7 @@
 /* Modified by NeverD contributors, 2026-12-31: batch size ordering. */
 /* Modified by NeverD contributors, 2026-12-31: ordered vector and dword batches. */
 /* Modified by NeverD contributors, 2026-12-31: mixed GPR batches. */
+/* Modified by NeverD contributors, 2026-12-31: shift dependencies in loops. */
 #include "test_x86_lanes.h"
 
 enum { Code = 0x1000, Page = 0x1000, Data = 0x4000, RegisterCount = 16 };
@@ -3347,6 +3348,96 @@ static void test_loop_cmov(void)
         OK(uc_close(engines[0]));
         OK(uc_close(engines[1]));
     }
+}
+
+/* A register copy before a shift can also write CL, narrow the source
+ * or leave an old carry for a zero count. Exercise all three in a loop
+ * with enough trips to enter the host prefix. */
+static void test_loop_shift_copy(void)
+{
+    static const struct {
+        uint8_t body[9];
+        uint8_t len;
+        uint32_t count;
+        bool carry_in;
+        bool carry_out;
+        uint64_t result;
+    } cases[] = {
+        /* mov ecx, ebx / shl ecx, cl / xor esi, ecx */
+        {{0x89, 0xd9, 0xd3, 0xe1, 0x31, 0xce}, 6, 0, false, false, 2},
+        /* mov edx, eax / shl rdx, cl / xor rsi, rdx */
+        {{0x89, 0xc2, 0x48, 0xd3, 0xe2, 0x48, 0x31, 0xd6},
+         8, 1, false, false, UINT64_C(0x100000002)},
+        /* mov edx, eax / shr edx, cl / mov esi, edx */
+        {{0x89, 0xc2, 0xd3, 0xea, 0x89, 0xd6},
+         6, 1, false, true, 0x40000000},
+        {{0x89, 0xc2, 0xd3, 0xea, 0x89, 0xd6},
+         6, 32, true, true, 0x80000001},
+        /* mov ecx, ecx / shl ecx, cl / mov esi, ecx
+         * Counts 1, 2 and 8 shift bit 21 into CF. All later counts are
+         * zero and DEC has to keep that carry. */
+        {{0x89, 0xc9, 0xd3, 0xe1, 0x89, 0xce},
+         6, 0x200001, false, true, 0x800},
+        /* mov rdx, rax / sar rdx, cl / xor rsi, rdx */
+        {{0x48, 0x89, 0xc2, 0x48, 0xd3, 0xfa, 0x48, 0x31, 0xd6},
+         9, 1, false, false, UINT64_C(0xf800000040000000)},
+    };
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        uint8_t code[16] = {0x90};
+        unsigned n = 1 + cases[i].len;
+
+        memcpy(code + 1, cases[i].body, cases[i].len);
+        code[n++] = 0xff; /* dec edi / jnz */
+        code[n++] = 0xcf;
+        code[n++] = 0x75;
+        code[n] = (uint8_t)(0 - n);
+        OK(uc_mem_write(uc, Code, code, n + 1));
+        write_reg(uc, UC_X86_REG_RAX, UINT64_C(0xf000000080000001), true);
+        write_reg(uc, UC_X86_REG_RBX, 1, true);
+        write_reg(uc, UC_X86_REG_RCX, cases[i].count, true);
+        write_reg(uc, UC_X86_REG_RSI, 0, true);
+        write_reg(uc, UC_X86_REG_RDI, 35, true);
+        write_reg(uc, UC_X86_REG_EFLAGS, 2 | cases[i].carry_in, false);
+        OK(uc_emu_start(uc, Code, Code + n + 1, 0, 0));
+        TEST_CHECK(read_reg(uc, UC_X86_REG_RSI, true) == cases[i].result);
+        TEST_MSG("case %u", i);
+        TEST_CHECK((read_reg(uc, UC_X86_REG_EFLAGS, false) & 1) ==
+                   cases[i].carry_out);
+        TEST_MSG("case %u", i);
+    }
+    OK(uc_close(uc));
+}
+
+/* The copy and the shift still consume two guest instructions when
+ * emitted as one host instruction. Stop just before the third JNZ. */
+static void test_loop_shift_budget(void)
+{
+    static const uint8_t code[] = {
+        0x90,       /* nop */
+        0x89, 0xc2, /* mov edx, eax */
+        0xd3, 0xe2, /* shl edx, cl */
+        0x31, 0xd6, /* xor esi, edx */
+        0xff, 0xc9, /* dec ecx */
+        0x75, 0xf6, /* jnz -10 */
+    };
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_X86, UC_MODE_64, &uc));
+    OK(uc_mem_map(uc, Code, Page, UC_PROT_ALL));
+    OK(uc_mem_write(uc, Code, code, sizeof(code)));
+    write_reg(uc, UC_X86_REG_RAX, 1, true);
+    write_reg(uc, UC_X86_REG_RCX, 9, true);
+    write_reg(uc, UC_X86_REG_RSI, 0, true);
+    OK(uc_emu_start(uc, Code, Code + sizeof(code), 0, 15));
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RIP, true) == Code + 9);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RCX, true) == 6);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RDX, true) == 0x80);
+    TEST_CHECK(read_reg(uc, UC_X86_REG_RSI, true) == 0x380);
+    OK(uc_close(uc));
 }
 
 /* Loop bodies with the register operations that the loop planner alone
@@ -6786,6 +6877,8 @@ TEST_LIST = {{"observed_prefix", test_observed_prefix},
              {"scalar64", test_scalar64},
              {"loops32", test_loops32},
              {"loops64", test_loops64},
+             {"loop_shift_copy", test_loop_shift_copy},
+             {"loop_shift_budget", test_loop_shift_budget},
              {"loop_register_forms", test_loop_register_forms},
              {"loop_instruction_latch", test_loop_instruction_latch},
              {"loop_flag_readers", test_loop_flag_readers},
