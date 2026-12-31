@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-31: AArch64 register reads. */
 /* Unicorn Emulator Engine */
 /* By Nguyen Anh Quynh <aquynh@gmail.com>, 2015 */
 /* Modified for Unicorn Engine by Chen Huitao<chenhuitao@hfmrit.com>, 2020 */
@@ -375,10 +376,12 @@ uc_err reg_read(void *env, int mode, unsigned int regid, void *value,
     return arm64_read_value(env, regid, value, size);
 }
 
-/* Only live engines reach this batch. Saved contexts, including batches,
- * go through reg_read above. Keep scalar order and stop at the first error. */
-uc_err arm64_read_batch(struct uc_struct *uc, const int *regs,
-                        void *const *vals, int count)
+/* Only live engines reach these batches. Saved contexts, including
+ * batches, go through reg_read above. A transfer can change the next
+ * register ID or capacity, so fetch both in scalar order. */
+static inline QEMU_ALWAYS_INLINE uc_err
+arm64_read_fields(struct uc_struct *uc, const int *regs, void *const *vals,
+                  size_t *sizes, int count, bool checked)
 {
     CPUARMState *env = uc->cpu->env_ptr;
     int i = 0;
@@ -395,7 +398,8 @@ uc_err arm64_read_batch(struct uc_struct *uc, const int *regs,
 #define READ_NEXT()                                                          \
         do {                                                                 \
             size_t size = SIZE_MAX;                                          \
-            uc_err err = arm64_read_value(env, regid, vals[i], &size);       \
+            size_t *limit = checked ? sizes + i : &size;                     \
+            uc_err err = arm64_read_value(env, regid, vals[i], limit);       \
             if (err) {                                                       \
                 return err;                                                  \
             }                                                                \
@@ -429,6 +433,12 @@ uc_err arm64_read_batch(struct uc_struct *uc, const int *regs,
 #undef READ_RUN
 #undef READ_NEXT
     }
+}
+
+uc_err arm64_read_batch(struct uc_struct *uc, const int *regs,
+                        void *const *vals, int count)
+{
+    return arm64_read_fields(uc, regs, vals, NULL, count, false);
 }
 
 static inline QEMU_ALWAYS_INLINE uc_err
@@ -642,6 +652,19 @@ uc_err arm64_write_reg(struct uc_struct *uc, unsigned int regid,
 
     return arm64_write_value(uc->cpu->env_ptr, uc->mode & ~UC_MODE_CONTEXT_REGS,
                              regid, value, &size, setpc);
+}
+
+uc_err arm64_read_reg(struct uc_struct *uc, unsigned int regid, void *value)
+{
+    size_t size = SIZE_MAX;
+
+    return arm64_read_value(uc->cpu->env_ptr, regid, value, &size);
+}
+
+uc_err arm64_read_batch2(struct uc_struct *uc, const int *regs,
+                         void *const *vals, size_t *sizes, int count)
+{
+    return arm64_read_fields(uc, regs, vals, sizes, count, true);
 }
 
 static int arm64_cpus_init(struct uc_struct *uc, const char *cpu_model)

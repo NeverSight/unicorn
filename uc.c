@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-31: AArch64 register reads. */
 /* Modified by NeverD contributors, 2026-12-31: checked x86 batches. */
 /* Modified by NeverD contributors, 2026-12-31: reuse the first checked
  * interval of a host memory access. */
@@ -793,6 +794,19 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
         return err;
     }
 #endif
+#ifdef UNICORN_HAS_ARM64
+    if (uc->arch == UC_ARCH_ARM64) {
+        uc_err err;
+        if (unlikely(count == 1)) {
+            err = reg_read_aarch64(uc->cpu->env_ptr, uc->mode, *regs, *vals,
+                                   sizes);
+        } else {
+            err = arm64_read_batch2(uc, regs, vals, sizes, count);
+        }
+        restore_jit_state(uc);
+        return err;
+    }
+#endif
 #ifdef UNICORN_HAS_ARM
     if (uc->arch == UC_ARCH_ARM) {
         uc_err err = arm_read_batch2(uc, regs, vals, sizes, count);
@@ -881,6 +895,11 @@ uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
 #ifdef UNICORN_HAS_X86
     if (uc->arch == UC_ARCH_X86) {
         err = x86_read_reg(uc, regid, value);
+    } else
+#endif
+#ifdef UNICORN_HAS_ARM64
+    if (uc->arch == UC_ARCH_ARM64) {
+        err = arm64_read_reg(uc, regid, value);
     } else
 #endif
     {
