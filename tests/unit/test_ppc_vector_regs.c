@@ -1,6 +1,7 @@
+/* Modified by NeverD contributors, 2026-12-31: use the guest MSR width. */
 /* Original PPC vector register regression, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 /* The register API had no AltiVec or VSX registers. A vector register is
  * two uint64_t, the least significant doubleword first, as for x86 XMM
@@ -12,7 +13,7 @@ static uc_engine *open_ppc(uc_mode mode, int model, const char *code,
                            size_t len)
 {
     uc_engine *uc;
-    uint64_t msr = 0;
+    uint64_t msr;
 
     OK(uc_open(UC_ARCH_PPC, mode | UC_MODE_BIG_ENDIAN, &uc));
     if (model >= 0) {
@@ -20,9 +21,9 @@ static uc_engine *open_ppc(uc_mode mode, int model, const char *code,
     }
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
     OK(uc_mem_write(uc, code_start, code, len));
-    OK(uc_reg_read(uc, UC_PPC_REG_MSR, &msr));
+    msr = read_word(uc, UC_PPC_REG_MSR);
     msr |= (1u << 25) | (1u << 23) | (1u << 13); /* VEC, VSX, FP */
-    OK(uc_reg_write(uc, UC_PPC_REG_MSR, &msr));
+    write_word(uc, UC_PPC_REG_MSR, msr, wide_words(UC_ARCH_PPC, mode));
     return uc;
 }
 
