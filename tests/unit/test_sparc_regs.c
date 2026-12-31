@@ -1,7 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: packed register buffers. */
 /* Modified by NeverD contributors, 2026-12-30: packed window buffers. */
 /* Original SPARC register access test, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_register_buffer.h"
 
 static const uint64_t code_start = 0x10000;
 
@@ -146,7 +147,30 @@ static void test_sparc_window_buffers(void)
     }
 }
 
-TEST_LIST = {{"test_sparc_window_buffers", test_sparc_window_buffers},
+static void test_sparc_register_buffers(void)
+{
+    const uint32_t single = 0x89abcdef, cc = 13, pc32 = 0x2340;
+    const uint64_t dbl = 0x123456789abcdef0ULL, pc64 = 0x100002340ULL;
+
+    for (unsigned wide = 0; wide < 2; wide++) {
+        const int mode = wide ? UC_MODE_SPARC64 : UC_MODE_SPARC32;
+        uc_engine *uc;
+
+        OK(uc_open(UC_ARCH_SPARC, mode | UC_MODE_BIG_ENDIAN, &uc));
+        check_register_buffer(uc, UC_SPARC_REG_F1, &single, sizeof(single));
+        check_register_buffer(uc, UC_SPARC_REG_ICC, &cc, sizeof(cc));
+        if (wide) {
+            check_register_buffer(uc, UC_SPARC_REG_F62, &dbl, sizeof(dbl));
+            check_register_buffer(uc, UC_SPARC_REG_PC, &pc64, sizeof(pc64));
+        } else {
+            check_register_buffer(uc, UC_SPARC_REG_PC, &pc32, sizeof(pc32));
+        }
+        OK(uc_close(uc));
+    }
+}
+
+TEST_LIST = {{"test_sparc_register_buffers", test_sparc_register_buffers},
+             {"test_sparc_window_buffers", test_sparc_window_buffers},
              {"test_sparc64_regs", test_sparc64_regs},
              {"test_sparc32_regs", test_sparc32_regs},
              {NULL, NULL}};
