@@ -1,6 +1,7 @@
+/* Modified by NeverD contributors, 2026-12-30: guest byte order. */
 /* Original RISC-V FMIN and FMAX regression, NeverD contributors,
  * 2026-12-23. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 /* From version 2.2 of the F extension, FMIN and FMAX return the number when
  * the other operand is a signaling NaN, raising invalid; they returned the
@@ -25,7 +26,7 @@ static void run(int model, uint32_t insn, uint64_t rs1, uint64_t rs2,
     OK(uc_open(UC_ARCH_RISCV, UC_MODE_RISCV64, &uc));
     OK(uc_ctl_set_cpu_model(uc, model));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, sizeof(insn)));
+    guest_write_le32(uc, code_start, insn);
     /* the FPU on: mstatus.FS = Initial */
     OK(uc_reg_read(uc, UC_RISCV_REG_MSTATUS, &mstatus));
     mstatus |= 1ULL << 13;
@@ -91,7 +92,7 @@ static void test_riscv_sifive_priv_1_10(void)
         OK(uc_ctl_set_cpu_model(uc, i ? UC_CPU_RISCV64_SIFIVE_U54
                                       : UC_CPU_RISCV64_ANY));
         OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, code_start, &csrr_0x321, sizeof(csrr_0x321)));
+        guest_write_le32(uc, code_start, csrr_0x321);
         err = uc_emu_start(uc, code_start, code_start + 4, 0, 0);
         TEST_CHECK(err == (i ? UC_ERR_EXCEPTION : UC_ERR_OK));
         TEST_MSG("model %d: %s", i, uc_strerror(err));

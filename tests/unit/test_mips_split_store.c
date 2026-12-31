@@ -1,7 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: guest byte order. */
 /* Original MIPS page-crossing unaligned store regression, NeverD
  * contributors, 2026-12-23. Licensed under the same terms as the Unicorn
  * unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 static const uint64_t code_start = 0x10000;
 static const uint64_t data_start = 0x20000;
@@ -23,7 +24,7 @@ static uc_engine *open_model(int model, const uint32_t *setup, size_t n)
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(uc, data_start, 0x2000, UC_PROT_ALL));
     if (n) {
-        OK(uc_mem_write(uc, code_start, setup, n * 4));
+        guest_write_le_words(uc, code_start, setup, n);
         OK(uc_emu_start(uc, code_start, code_start + n * 4, 0, 0));
     }
     OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
@@ -33,7 +34,7 @@ static uc_engine *open_model(int model, const uint32_t *setup, size_t n)
 
 static void run(uc_engine *uc, uint32_t insn)
 {
-    OK(uc_mem_write(uc, code_start + 0x100, &insn, sizeof(insn)));
+    guest_write_le32(uc, code_start + 0x100, insn);
     OK(uc_emu_start(uc, code_start + 0x100, code_start + 0x104, 0, 0));
 }
 
@@ -62,7 +63,9 @@ static void test_mips_msa_split_store(void)
     run(uc, 0x78004065); /* st.h $w1, 0($8) */
     TEST_CHECK(hook_count == 0);
     OK(uc_mem_read(uc, addr, mem, sizeof(mem)));
-    TEST_CHECK(!memcmp(mem, w1, sizeof(mem)));
+    for (unsigned i = 0; i < sizeof(mem); i++) {
+        TEST_CHECK(mem[i] == i + 1);
+    }
     OK(uc_close(uc));
 }
 

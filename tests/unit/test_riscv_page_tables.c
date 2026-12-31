@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: register and data widths. */
 /* Original tests of the page table entries of RISC-V, NeverD contributors,
  * 2026-12-27. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
+#include "test_word.h"
 
 enum {
     Code = 0x10000,
@@ -81,9 +83,9 @@ static uc_engine *open_with_tables(const struct scheme *s)
     OK(uc_open(UC_ARCH_RISCV, s->mode, &uc));
     OK(uc_mem_map(uc, Code, PageSize, UC_PROT_ALL));
     OK(uc_mem_map(uc, Tables, 8 * PageSize, UC_PROT_ALL));
-    OK(uc_mem_write(uc, Code, code, sizeof(code)));
-    OK(uc_reg_write(uc, UC_RISCV_REG_SATP, &satp));
-    OK(uc_reg_write(uc, UC_RISCV_REG_PRIV, &mode));
+    guest_write_le_words(uc, Code, code, sizeof(code) / sizeof(*code));
+    write_word(uc, UC_RISCV_REG_SATP, satp, s->mode == UC_MODE_RISCV64);
+    write_word(uc, UC_RISCV_REG_PRIV, mode, s->mode == UC_MODE_RISCV64);
     return uc;
 }
 
@@ -98,12 +100,12 @@ static void test_history(void)
             const uint64_t at = entry_at(s, s->levels - 1, Data);
             const uint64_t entry = places[k] >> 2 | Read | Write | Valid;
             uc_engine *uc = open_with_tables(s);
-            uint64_t address = Data, loaded, stored;
+            uint64_t loaded, stored;
 
             OK(uc_mem_map(uc, places[k], PageSize, UC_PROT_ALL));
             map_page(uc, s, Data, places[k], Read | Write);
             map_page(uc, s, Code, Code, Read | Execute | Accessed | Dirty);
-            OK(uc_reg_write(uc, UC_RISCV_REG_A1, &address));
+            write_word(uc, UC_RISCV_REG_A1, Data, s->mode == UC_MODE_RISCV64);
             OK(uc_emu_start(uc, Code, Code + 4, 0, 0));
             loaded = read_entry(uc, s, at);
             OK(uc_emu_start(uc, Code + 4, Code + 8, 0, 0));
@@ -127,7 +129,7 @@ static void test_largest_pages(void)
         const uint64_t address = 0x2345678;
         const uint32_t expected = 0x600d600d;
         uc_engine *uc = open_with_tables(s);
-        uint64_t a1 = address, a0 = 0;
+        uint64_t a0;
 
         for (uint64_t page = 0; page < 0x3000000;
              page += (uint64_t)1 << (12 + (s->levels - 1) * s->bits)) {
@@ -137,11 +139,11 @@ static void test_largest_pages(void)
         }
         OK(uc_mem_map(uc, address & ~(uint64_t)(PageSize - 1), PageSize,
                       UC_PROT_ALL));
-        OK(uc_mem_write(uc, address, &expected, 4));
-        OK(uc_reg_write(uc, UC_RISCV_REG_A1, &a1));
+        guest_write_le32(uc, address, expected);
+        write_word(uc, UC_RISCV_REG_A1, address, s->mode == UC_MODE_RISCV64);
         OK(uc_emu_start(uc, Code, Code + 4, 0, 0));
-        OK(uc_reg_read(uc, UC_RISCV_REG_A0, &a0));
-        TEST_CHECK((uint32_t)a0 == LEINT32(expected));
+        a0 = read_word(uc, UC_RISCV_REG_A0);
+        TEST_CHECK((uint32_t)a0 == expected);
         TEST_MSG("scheme %u: %x", s->number, (uint32_t)a0);
         OK(uc_close(uc));
     }

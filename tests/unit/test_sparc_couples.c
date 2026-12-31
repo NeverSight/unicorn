@@ -1,6 +1,7 @@
+/* Modified by NeverD contributors, 2026-12-30: native register widths. */
 /* Original tests of SPARC branches in delay slots, NeverD contributors,
  * 2026-12-26. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 /* subcc %i0, 1, %g0; the couple; an instruction per register that counts how
  * often it is executed, from %g1 on. */
@@ -67,16 +68,14 @@ static void write_insn(uc_engine *uc, uint32_t at, uint32_t insn)
 
 static void enable_fpu(uc_engine *uc, int mode)
 {
-    const int reg =
-        mode == UC_MODE_SPARC64 ? UC_SPARC_REG_PSTATE : UC_SPARC_REG_PSR;
-    uint64_t value = 0;
+    const bool wide = mode == UC_MODE_SPARC64;
+    const int reg = wide ? UC_SPARC_REG_PSTATE : UC_SPARC_REG_PSR;
+    uint64_t value = read_word(uc, reg);
 
-    OK(uc_reg_read(uc, reg, &value));
-    value |= mode == UC_MODE_SPARC64 ? 1 << 4 : 1 << 12;
-    OK(uc_reg_write(uc, reg, &value));
-    if (mode == UC_MODE_SPARC64) {
-        value = 4;
-        OK(uc_reg_write(uc, UC_SPARC_REG_FPRS, &value));
+    value |= wide ? 1 << 4 : 1 << 12;
+    write_word(uc, reg, value, wide);
+    if (wide) {
+        write_word(uc, UC_SPARC_REG_FPRS, 4, true);
     }
 }
 
@@ -85,7 +84,7 @@ static void check_couple(int mode, const Branch *first, const Branch *second,
 {
     uint8_t want[Slots] = {0};
     uint32_t pc = 4, npc = 8;
-    uint64_t value = equal;
+    const bool wide = mode == UC_MODE_SPARC64;
     uc_engine *uc;
     uc_err err;
     int wrong = -1;
@@ -113,17 +112,14 @@ static void check_couple(int mode, const Branch *first, const Branch *second,
                    0x80002001 | (i + 1) << 25 | (i + 1) << 14);
     }
     enable_fpu(uc, mode);
-    OK(uc_reg_write(uc, UC_SPARC_REG_I0, &value));
-    value = 0;
+    write_word(uc, UC_SPARC_REG_I0, equal, wide);
     for (int i = 0; i < Slots; i++) {
-        OK(uc_reg_write(uc, counters[i], &value));
+        write_word(uc, counters[i], 0, wide);
     }
 
     err = uc_emu_start(uc, Code, Code + End, 0, 100);
     for (int i = Slots - 1; i >= 0; i--) {
-        value = 0;
-        OK(uc_reg_read(uc, counters[i], &value));
-        if (value != want[i]) {
+        if (read_word(uc, counters[i]) != want[i]) {
             wrong = i;
         }
     }

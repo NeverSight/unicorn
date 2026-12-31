@@ -1,4 +1,5 @@
-#include "unicorn_test.h"
+/* Modified by NeverD contributors, 2026-12-30: native status register width. */
+#include "test_word.h"
 
 /* MIPS64 Volume II 2.50: scalar ABS/NEG are arithmetic and either kind of NaN
  * signals Invalid. R6 ABS2008 is instead a pure sign-bit operation. */
@@ -19,10 +20,10 @@ static void test_scalar_sign(void)
                 OK(uc_ctl_set_cpu_model(uc, wide ?
                     (r6 ? UC_CPU_MIPS64_I6400 : UC_CPU_MIPS64_MIPS64R2_GENERIC) :
                     (r6 ? UC_CPU_MIPS32_MIPS32R6_GENERIC : UC_CPU_MIPS32_74KF)));
-                uint64_t status = 0;
-                OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+                uint64_t status;
+                status = read_word(uc, UC_MIPS_REG_CP0_STATUS);
                 status |= 0x24000000;
-                OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+                write_word(uc, UC_MIPS_REG_CP0_STATUS, status, wide);
                 OK(uc_mem_map(uc, 0x10000, 4096, UC_PROT_ALL));
                 for (unsigned double_fmt = 0; double_fmt < 2; ++double_fmt)
                     for (unsigned negate = 0; negate < 2; ++negate) {
@@ -83,10 +84,10 @@ static void test_paired_sign(void)
                 (big ? UC_MODE_BIG_ENDIAN : UC_MODE_LITTLE_ENDIAN), &uc));
             OK(uc_ctl_set_cpu_model(uc, wide ? UC_CPU_MIPS64_MIPS64R2_GENERIC :
                 UC_CPU_MIPS32_74KF));
-            uint64_t status = 0;
-            OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            uint64_t status;
+            status = read_word(uc, UC_MIPS_REG_CP0_STATUS);
             status |= 0x24000000;
-            OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            write_word(uc, UC_MIPS_REG_CP0_STATUS, status, wide);
             OK(uc_mem_map(uc, 0x10000, 4096, UC_PROT_ALL));
             for (unsigned negate = 0; negate < 2; ++negate) {
                 uint32_t word = 0x46c02085 | (negate << 1);
@@ -173,7 +174,8 @@ static void test_micromips_reciprocal_steps(void)
     for (unsigned m = 0; m < sizeof(models) / sizeof(models[0]); ++m) {
         for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
             const uint64_t before = 0x123456789abcdef0ull;
-            uint64_t status = 0, result = 0;
+            bool wide = models[m].mode & UC_MODE_MIPS64;
+            uint64_t status, result = 0;
             uint32_t raised = 0;
             uint8_t code[4];
             uc_engine *uc;
@@ -188,9 +190,9 @@ static void test_micromips_reciprocal_steps(void)
             OK(uc_ctl_set_cpu_model(uc, models[m].cpu));
             OK(uc_mem_map(uc, 0x10000, 4096, UC_PROT_ALL));
             OK(uc_mem_write(uc, 0x10000, code, sizeof(code)));
-            OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            status = read_word(uc, UC_MIPS_REG_CP0_STATUS);
             status |= 0x24000000; // CU1 and FR=1
-            OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            write_word(uc, UC_MIPS_REG_CP0_STATUS, status, wide);
             OK(uc_reg_write(uc, UC_MIPS_REG_F2, &before));
             OK(uc_reg_write(uc, UC_MIPS_REG_F4, &cases[i].input));
             OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_reserved, &raised, 1,

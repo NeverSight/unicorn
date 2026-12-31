@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: code and register widths. */
 /* Original MIPS DSP register regression, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
+#include "test_word.h"
 
 /* The register API names the DSP accumulators AC0 to AC3 and the fields
  * of DSPControl, but reading or writing them did nothing, with a
@@ -17,7 +19,7 @@ static uc_engine *open_dsp(const uint32_t *code, size_t n)
     OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_LITTLE_ENDIAN, &uc));
     OK(uc_ctl_set_cpu_model(uc, UC_CPU_MIPS32_74KF));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, code, n * 4));
+    guest_write_le_words(uc, code_start, code, n);
     /* Status.MX enables the DSP ASE. */
     OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
     status |= 1u << 24;
@@ -103,7 +105,12 @@ static unsigned run_dsp(int cpu, int mode, uint32_t word, bool *changed)
 {
     static const int accumulators[] = {UC_MIPS_REG_AC0, UC_MIPS_REG_AC1,
                                        UC_MIPS_REG_AC2, UC_MIPS_REG_AC3};
-    uint64_t status = 0, value = 0x1234567;
+    union accumulator {
+        uint64_t d[2];
+        uint32_t w[4];
+    } initial[4] = {0};
+    bool wide = mode & UC_MODE_MIPS64;
+    uint64_t status, value = 0x1234567;
     unsigned reserved = 0;
     uc_engine *uc;
     uc_hook hook;
@@ -111,30 +118,32 @@ static unsigned run_dsp(int cpu, int mode, uint32_t word, bool *changed)
     OK(uc_open(UC_ARCH_MIPS, mode | UC_MODE_LITTLE_ENDIAN, &uc));
     OK(uc_ctl_set_cpu_model(uc, cpu));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &word, 4));
-    OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+    guest_write_le32(uc, code_start, word);
+    status = read_word(uc, UC_MIPS_REG_CP0_STATUS);
     status |= 1u << 24;
-    OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
-    OK(uc_reg_write(uc, UC_MIPS_REG_4, &value));
-    OK(uc_reg_write(uc, UC_MIPS_REG_5, &value));
+    write_word(uc, UC_MIPS_REG_CP0_STATUS, status, wide);
+    write_word(uc, UC_MIPS_REG_4, value, wide);
+    write_word(uc, UC_MIPS_REG_5, value, wide);
     for (unsigned i = 0; i < 4; i++) {
-        uint64_t pair[2] = {0x0102030405060708 * (i + 1), 0x1112131415161718};
+        uint64_t seed = 0x0102030405060708ULL * (i + 1);
 
-        OK(uc_reg_write(uc, accumulators[i], pair));
+        if (wide) {
+            initial[i].d[0] = seed;
+            initial[i].d[1] = 0x1112131415161718ULL;
+        } else {
+            initial[i].w[0] = (uint32_t)seed;
+            initial[i].w[1] = (uint32_t)(seed >> 32);
+        }
+        OK(uc_reg_write(uc, accumulators[i], &initial[i]));
     }
     OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_reserved, &reserved, 1, 0));
     OK(uc_emu_start(uc, code_start, code_start + 4, 0, 0));
     *changed = false;
     for (unsigned i = 0; i < 4; i++) {
-        uint64_t pair[2] = {0x0102030405060708 * (i + 1), 0x1112131415161718};
-        uint64_t now[2] = {0, 0}, expected[2] = {pair[0], pair[1]};
+        union accumulator now = {0};
 
-        if (mode & UC_MODE_MIPS32) {
-            memset(expected, 0, sizeof(expected));
-            memcpy(expected, pair, 8);
-        }
-        OK(uc_reg_read(uc, accumulators[i], now));
-        *changed |= memcmp(now, expected, sizeof(now)) != 0;
+        OK(uc_reg_read(uc, accumulators[i], &now));
+        *changed |= memcmp(&now, &initial[i], sizeof(now)) != 0;
     }
     OK(uc_close(uc));
     return reserved;
@@ -202,7 +211,7 @@ static void test_nanomips_dsp_mthlip(void)
         OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_LITTLE_ENDIAN, &uc));
         OK(uc_ctl_set_cpu_model(uc, UC_CPU_MIPS32_I7200));
         OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-        OK(uc_mem_write(uc, code_start, code, sizeof(code)));
+        guest_write_le_halfwords(uc, code_start, code, 2);
         OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
         status |= 1u << 24;
         OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));

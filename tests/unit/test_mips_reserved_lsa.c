@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: code and register widths. */
 /* Original MIPS reserved LSA and DLSA regression, NeverD contributors,
  * 2026-12-23. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
+#include "test_word.h"
 
 /* SPECIAL function 0x05 is LSA and 0x15 is DLSA in R6, and on earlier
  * processors that implement MSA. Elsewhere both are reserved. 0x05 ran a
@@ -24,31 +26,32 @@ static uint64_t run_one(uc_mode mode, int model, uint32_t insn)
     uc_engine *uc;
     uc_hook hook;
     uint64_t a0 = 0, a1 = 7, v0 = 0x5555;
-    uint64_t pc = 0;
+    uint64_t pc;
+    bool wide = mode == UC_MODE_MIPS64;
 
     OK(uc_open(UC_ARCH_MIPS, mode | UC_MODE_LITTLE_ENDIAN, &uc));
     OK(uc_ctl_set_cpu_model(uc, model));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, 4));
+    guest_write_le32(uc, code_start, insn);
     OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
-    if (mode == UC_MODE_MIPS64) {
+    if (wide) {
         a0 = 0x123456789ULL;
     } else {
         a0 = 0x12345678;
     }
-    OK(uc_reg_write(uc, UC_MIPS_REG_A0, &a0));
-    OK(uc_reg_write(uc, UC_MIPS_REG_A1, &a1));
-    OK(uc_reg_write(uc, UC_MIPS_REG_V0, &v0));
+    write_word(uc, UC_MIPS_REG_A0, a0, wide);
+    write_word(uc, UC_MIPS_REG_A1, a1, wide);
+    write_word(uc, UC_MIPS_REG_V0, v0, wide);
     hook_count = 0;
     hook_intno = 0;
     OK(uc_emu_start(uc, code_start, code_start + 4, 0, 1));
-    OK(uc_reg_read(uc, UC_MIPS_REG_V0, &v0));
-    OK(uc_reg_read(uc, UC_MIPS_REG_PC, &pc));
+    v0 = read_word(uc, UC_MIPS_REG_V0);
+    pc = read_word(uc, UC_MIPS_REG_PC);
     if (hook_count) {
         TEST_CHECK(pc == code_start);
     }
     OK(uc_close(uc));
-    return mode == UC_MODE_MIPS64 ? v0 : (uint32_t)v0;
+    return v0;
 }
 
 #define EXCP_RI 20

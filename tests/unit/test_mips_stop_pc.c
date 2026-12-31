@@ -1,7 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: guest byte order. */
 /* Original MIPS stop PC regression, NeverD contributors, 2026-12-22, and of
  * the mode at a stop, 2026-12-27.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 /* A run that reaches its until address leaves the PC there: at the first
  * instruction that did not run. In a delay slot, which runs together with
@@ -14,7 +15,7 @@ static uc_engine *open_code(const uint32_t *code, size_t size)
 
     OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_LITTLE_ENDIAN, &uc));
     OK(uc_mem_map(uc, CODE, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, CODE, code, size));
+    guest_write_le_words(uc, CODE, code, size / sizeof(*code));
     return uc;
 }
 

@@ -1,6 +1,7 @@
+/* Modified by NeverD contributors, 2026-12-30: native register width. */
 /* Original tests of the all-zero RISC-V halfword, NeverD contributors,
  * 2026-12-25. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 /* 0x0000 is defined to be illegal. A block that begins with it is one of an
  * instruction of 2 bytes: hooks are told of it, and it goes when its code
@@ -62,7 +63,7 @@ static void test_riscv_zero_halfword_replaced(void)
         const uint64_t start = starts[i / 4];
         const bool by_host = i / 2 % 2;
         uint8_t *memory = calloc(2, Size);
-        uint64_t count = 0;
+        uint64_t count;
         uc_engine *uc;
 
         TEST_ASSERT(memory != NULL);
@@ -78,7 +79,7 @@ static void test_riscv_zero_halfword_replaced(void)
             OK(uc_mem_write(uc, start, increment, sizeof(increment)));
         }
         OK(uc_emu_start(uc, start, start + 4, 0, 0));
-        OK(uc_reg_read(uc, UC_RISCV_REG_A0, &count));
+        count = read_word(uc, UC_RISCV_REG_A0);
         TEST_CHECK(count == 1);
         TEST_MSG("riscv%d at %llx, replaced by %s: a0 is %u", i % 2 ? 64 : 32,
                  (unsigned long long)start, by_host ? "the host" : "the API",

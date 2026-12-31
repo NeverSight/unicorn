@@ -1,6 +1,7 @@
+/* Modified by NeverD contributors, 2026-12-30: guest byte order. */
 /* Original MIPS R6 GINVT regression, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 /* No model implements the global invalidates (Config5.GI is 0), so GINVI
  * and GINVT raise a reserved instruction. The translator still emitted
@@ -27,7 +28,7 @@ static void run_ginvt(uint32_t insn, int user, uint64_t *pc_out)
     OK(uc_ctl_set_cpu_model(uc, UC_CPU_MIPS64_I6400));
     OK(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, 4));
+    guest_write_le32(uc, code_start, insn);
     OK(uc_hook_add(uc, &hook, UC_HOOK_INTR, on_interrupt, NULL, 1, 0));
     if (user) {
         /* FR, UX and user mode */

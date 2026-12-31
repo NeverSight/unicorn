@@ -1,8 +1,9 @@
+/* Modified by NeverD contributors, 2026-12-30: native register widths. */
 /* Modified by NeverD contributors, 2026-12-24: a context restored from a
  * memory callback into a branch delay slot, and from a code callback in
  * one; the branch state code callbacks in a delay slot see and write;
  * MIPS-3D branch condition codes. */
-#include "unicorn_test.h"
+#include "test_word.h"
 
 const uint64_t code_start = 0x10000000;
 const uint64_t code_len = 0x4000;
@@ -801,7 +802,7 @@ static void test_micromips_multiple_words(void)
             OK(uc_mem_map(uc, code_start, 4096, UC_PROT_ALL));
             OK(uc_mem_map(uc, 0x20000, 4096, UC_PROT_ALL));
             uint64_t sp = 0x20000;
-            OK(uc_reg_write(uc, UC_MIPS_REG_SP, &sp));
+            write_word(uc, UC_MIPS_REG_SP, sp, wide);
             unsigned site = 0;
             for (unsigned compact = 0; compact < 2; ++compact) {
                 for (unsigned count = 0; count <= (compact ? 4 : 9); ++count) {
@@ -831,7 +832,8 @@ static void test_micromips_multiple_words(void)
                         for (unsigned i = 0; i < 10; ++i) {
                             const uint32_t word = 0x87654321u ^ (0x12345678u * i);
                             values[i] = 0xabcdef1200000000ull | word;
-                            OK(uc_reg_write(uc, UC_MIPS_REG_0 + registers[i], &values[i]));
+                            write_word(uc, UC_MIPS_REG_0 + registers[i],
+                                       values[i], wide);
                             if (i < count || (i == 9 && ra)) {
                                 const unsigned pos = offset + 4 * (i == 9 ? count : i);
                                 for (unsigned k = 0; k < 4; ++k)
@@ -842,13 +844,13 @@ static void test_micromips_multiple_words(void)
                         OK(uc_mem_read(uc, sp, actual, sizeof(actual)));
                         TEST_CHECK(memcmp(actual, expected, sizeof(actual)) == 0);
                         for (unsigned i = 0; i < 10; ++i) {
-                            uint64_t zero = 0;
-                            OK(uc_reg_write(uc, UC_MIPS_REG_0 + registers[i], &zero));
+                            write_word(uc, UC_MIPS_REG_0 + registers[i],
+                                       0, wide);
                         }
                         OK(uc_emu_start(uc, (pc + size) | 1, pc + 2 * size, 0, 1));
                         for (unsigned i = 0; i < 10; ++i) {
-                            uint64_t value = 0;
-                            OK(uc_reg_read(uc, UC_MIPS_REG_0 + registers[i], &value));
+                            uint64_t value =
+                                read_word(uc, UC_MIPS_REG_0 + registers[i]);
                             uint64_t wanted = i < count || (i == 9 && ra)
                                 ? (uint64_t)(int64_t)(int32_t)values[i] : 0;
                             if (!wide)
@@ -889,10 +891,10 @@ static void test_micromips_legacy_fpu(void)
             OK(uc_ctl_set_cpu_model(uc, wide ? UC_CPU_MIPS64_MICROMIPS64R2_GENERIC
                                             : UC_CPU_MIPS32_MICROMIPS32R2_GENERIC));
             OK(uc_mem_map(uc, code_start, 4096, UC_PROT_ALL));
-            uint64_t status = 0;
-            OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            uint64_t status;
+            status = read_word(uc, UC_MIPS_REG_CP0_STATUS);
             status |= 0x24000000; // CU1 and FR=1, legacy NAN/ABS mode
-            OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            write_word(uc, UC_MIPS_REG_CP0_STATUS, status, wide);
             for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
                 uint8_t bytes[4];
                 for (unsigned k = 0; k < 4; ++k) {
@@ -917,7 +919,7 @@ static void test_micromips_legacy_fpu(void)
             // FR=0 doubles span two architectural FPR words in either byte
             // order. The byte order affects fetch, not the register pairing.
             status &= ~0x04000000ull;
-            OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            write_word(uc, UC_MIPS_REG_CP0_STATUS, status, wide);
             uint64_t zero = 0, a_hi = 0x3ff40000, b_hi = 0xbff80000;
             uint64_t lo = 0, hi = 0;
             OK(uc_reg_write(uc, UC_MIPS_REG_F4, &zero));
@@ -956,7 +958,7 @@ static void test_micromips_legacy_fpu(void)
             OK(uc_reg_write(uc, UC_MIPS_REG_F4, &cases[0].a));
             OK(uc_reg_write(uc, UC_MIPS_REG_F6, &cases[0].b));
             status &= ~0x20000000ull;
-            OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+            write_word(uc, UC_MIPS_REG_CP0_STATUS, status, wide);
             TEST_CHECK(uc_emu_start(uc, code_start | 1, code_start + 4, 0, 1) ==
                        UC_ERR_EXCEPTION);
             OK(uc_reg_read(uc, UC_MIPS_REG_F2, &result));
@@ -1195,7 +1197,7 @@ static void check_mips_fp_memory_alignment(bool r6)
                 if ((wide || r6) && !fr)
                     continue;
                 uc_engine *uc;
-                uint64_t status = 0;
+                uint64_t status;
                 OK(uc_open(UC_ARCH_MIPS,
                            (wide ? UC_MODE_MIPS64 : UC_MODE_MIPS32) |
                                (big ? UC_MODE_BIG_ENDIAN : 0),
@@ -1205,10 +1207,10 @@ static void check_mips_fp_memory_alignment(bool r6)
                                    : UC_CPU_MIPS64_MIPS64R2_GENERIC)
                              : (r6 ? UC_CPU_MIPS32_MIPS32R6_GENERIC
                                    : UC_CPU_MIPS32_74KF)));
-                OK(uc_reg_read(uc, UC_MIPS_REG_CP0_STATUS, &status));
+                status = read_word(uc, UC_MIPS_REG_CP0_STATUS);
                 status = (status & ~0x04000000ull) | 0x20000000 |
                          (fr ? 0x04000000 : 0);
-                OK(uc_reg_write(uc, UC_MIPS_REG_CP0_STATUS, &status));
+                write_word(uc, UC_MIPS_REG_CP0_STATUS, status, wide);
                 OK(uc_mem_map(uc, code_start, code_len, UC_PROT_ALL));
                 for (unsigned form = 0; form < (r6 ? 4 : 10); ++form) {
                     if (!fr && forms[form].ignore_low)
@@ -1228,8 +1230,8 @@ static void check_mips_fp_memory_alignment(bool r6)
                         uint64_t high = initial >> 32;
                         uint64_t fcsr = 0x00800004;
                         OK(uc_mem_write(uc, data, before, sizeof(before)));
-                        OK(uc_reg_write(uc, UC_MIPS_REG_A0, &base));
-                        OK(uc_reg_write(uc, UC_MIPS_REG_A1, &index));
+                        write_word(uc, UC_MIPS_REG_A0, base, wide);
+                        write_word(uc, UC_MIPS_REG_A1, index, wide);
                         OK(uc_reg_write(uc, UC_MIPS_REG_F2, &low));
                         if (!fr)
                             OK(uc_reg_write(uc, UC_MIPS_REG_F3, &high));
@@ -1528,7 +1530,7 @@ static void test_micromips_multiple_words_alignment(void)
                     const uint64_t base = Data + 0x200 + off;
                     const uint64_t first = 0x1122334455667788ull;
                     uint8_t code[4], before[16], after[16];
-                    uint64_t value = 0;
+                    uint64_t value;
                     uc_engine *uc;
                     uc_err err;
 
@@ -1549,11 +1551,11 @@ static void test_micromips_multiple_words_alignment(void)
                     OK(uc_mem_write(uc, code_start, code, sizeof(code)));
                     memset(before, 0x5a, sizeof(before));
                     OK(uc_mem_write(uc, Data + 0x200, before, sizeof(before)));
-                    OK(uc_reg_write(uc, UC_MIPS_REG_S0, &first));
-                    OK(uc_reg_write(uc, UC_MIPS_REG_A0, &aligned));
+                    write_word(uc, UC_MIPS_REG_S0, first, wide);
+                    write_word(uc, UC_MIPS_REG_A0, aligned, wide);
                     OK(uc_emu_start(uc, code_start | 1, code_start + 4, 0, 1));
-                    OK(uc_reg_write(uc, UC_MIPS_REG_S0, &first));
-                    OK(uc_reg_write(uc, UC_MIPS_REG_A0, &base));
+                    write_word(uc, UC_MIPS_REG_S0, first, wide);
+                    write_word(uc, UC_MIPS_REG_A0, base, wide);
                     err = uc_emu_start(uc, code_start | 1, code_start + 4, 0,
                                        1);
                     TEST_CHECK(err == (!off    ? UC_ERR_OK
@@ -1561,7 +1563,7 @@ static void test_micromips_multiple_words_alignment(void)
                                                : UC_ERR_READ_UNALIGNED));
                     TEST_MSG("wide %u big %u op %u offset %u: %s", wide, big,
                              op, off, uc_strerror(err));
-                    OK(uc_reg_read(uc, UC_MIPS_REG_S0, &value));
+                    value = read_word(uc, UC_MIPS_REG_S0);
                     OK(uc_mem_read(uc, Data + 0x200, after, sizeof(after)));
                     if (off) {
                         TEST_CHECK(value == (wide ? first : (uint32_t)first));

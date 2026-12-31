@@ -1,9 +1,11 @@
+/* Modified by NeverD contributors, 2026-12-30: register and data widths. */
 /* RISC-V: which accesses the memory protection permits, with the privilege in
  * MPP too, and the exceptions of the others. The rules are those of "The RISC-V
  * Instruction Set Manual, Volume II: Privileged Architecture", chapters
  * "Machine-Level ISA" (Physical Memory Protection, mstatus) and
  * "Supervisor-Level ISA" (Sv32, Sv39). */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
+#include "test_word.h"
 
 enum {
     Code = 0x1000,
@@ -80,15 +82,12 @@ static void open_hart(Hart *h, bool wide)
 
 static void set_reg(Hart *h, int reg, uint64_t value)
 {
-    OK(uc_reg_write(h->uc, reg, &value));
+    write_word(h->uc, reg, value, h->wide);
 }
 
 static uint64_t get_reg(Hart *h, int reg)
 {
-    uint64_t value = 0;
-
-    OK(uc_reg_read(h->uc, reg, &value));
-    return value;
+    return read_word(h->uc, reg);
 }
 
 /* Runs one instruction of the code page with a privilege. Returns the cause of
@@ -96,7 +95,7 @@ static uint64_t get_reg(Hart *h, int reg)
 static int run(Hart *h, uint32_t insn, int priv)
 {
     h->cause = None;
-    OK(uc_mem_write(h->uc, Code, &insn, sizeof(insn)));
+    guest_write_le32(h->uc, Code, insn);
     if (get_reg(h, UC_RISCV_REG_PRIV) != (uint64_t)priv) {
         /* which takes a reservation away */
         set_reg(h, UC_RISCV_REG_PRIV, priv);
@@ -407,6 +406,15 @@ enum {
     MppSupervisor = 1 << 11
 };
 
+static void put_entry(Hart *h, uint64_t at, uint64_t value)
+{
+    if (h->wide) {
+        guest_write_le64(h->uc, at, value);
+    } else {
+        guest_write_le32(h->uc, at, (uint32_t)value);
+    }
+}
+
 /* The address of the entry of the last table that maps the virtual page. */
 static uint64_t map_page(Hart *h, uint64_t entry_bits)
 {
@@ -416,9 +424,9 @@ static uint64_t map_page(Hart *h, uint64_t entry_bits)
      * the first two levels, Sv32 that of the first one. */
     last = Tables + (Virtual >> 12) * (h->wide ? 8 : 4);
     entry = (uint64_t)Tables >> 12 << 10 | Valid;
-    OK(uc_mem_write(h->uc, Tables, &entry, h->wide ? 8 : 4));
+    put_entry(h, Tables, entry);
     entry = (uint64_t)Physical >> 12 << 10 | Valid | entry_bits;
-    OK(uc_mem_write(h->uc, last, &entry, h->wide ? 8 : 4));
+    put_entry(h, last, entry);
     TEST_CHECK(write_csr(h, Satp,
                          (h->wide ? (uint64_t)8 << 60 : (uint64_t)1 << 31) |
                              Tables >> 12) == None);
@@ -427,7 +435,7 @@ static uint64_t map_page(Hart *h, uint64_t entry_bits)
 
 static void put_word(Hart *h, uint64_t address, uint32_t value)
 {
-    OK(uc_mem_write(h->uc, address, &value, 4));
+    guest_write_le32(h->uc, address, value);
 }
 
 /* Loads and stores of M mode with the privilege in MPP, which are translated,
@@ -553,9 +561,9 @@ static void test_page_tables(void)
             uint64_t entry = 0;
 
             /* bits that are reserved, and no part of the address */
-            OK(uc_mem_read(h.uc, last, &entry, 8));
+            entry = guest_read_le64(h.uc, last);
             entry |= (uint64_t)1 << 58;
-            OK(uc_mem_write(h.uc, last, &entry, 8));
+            guest_write_le64(h.uc, last, entry);
             OK(uc_ctl_flush_tlb(h.uc));
             check_kinds(&h, "a reserved bit", Virtual, LoadPage, StorePage, 12);
         }

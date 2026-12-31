@@ -1,3 +1,4 @@
+/* Modified by NeverD contributors, 2026-12-30: native register widths. */
 /* Original tests of the address spaces of SPARC V8, NeverD contributors,
  * 2026-12-26. Licensed under the same terms as the Unicorn unit tests. */
 #include "unicorn_test.h"
@@ -25,7 +26,7 @@ static void test_sparc32_every_asi(void)
         /* with %l0 and [%o0] */
         const uint32_t insn = 0xe0020000 | insns[kind].op3 << 19 | asi << 5;
         const uint8_t code[] = {insn >> 24, insn >> 16, insn >> 8, insn};
-        uint64_t psr = 0, address = Data, from = Data + 0x100;
+        uint32_t psr = 0, address = Data, from = Data + 0x100;
         uc_engine *uc;
         uc_err err;
 

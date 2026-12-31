@@ -1,6 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: RV32 PC and load widths. */
 /* Modified by NeverD contributors, 2026-12-25: register access in a context;
    the length of illegal encodings. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
+#include "test_word.h"
 
 const uint64_t code_start = 0x1000;
 const uint64_t code_len = 0x4000;
@@ -691,13 +693,13 @@ static void test_riscv32_map(void)
     // 1c 4f         c.lw         a5, 0x18(a4)
     //
     char code[] = "\x37\x17\x02\x40\x1c\x4f";
-    uint64_t val = 0xdeadbeef;
+    uint32_t val = 0;
 
     uc_common_setup(&uc, UC_ARCH_RISCV, UC_MODE_RISCV32, code,
                     sizeof(code) - 1);
 
     OK(uc_mem_map(uc, 0x40000000, 0x40000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, 0x40000000 + 0x21018, &val, 8));
+    guest_write_le64(uc, 0x40000000 + 0x21018, 0xdeadbeef);
     OK(uc_emu_start(uc, code_start, code_start + sizeof(code) - 1, 0, 0));
 
     OK(uc_reg_read(uc, UC_RISCV_REG_A5, &val));
@@ -1063,7 +1065,7 @@ static void test_riscv_illegal_encoding_size(void)
     for (size_t i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); ++i) {
         const int hooks = 1 + (int)(i & 1);
         told_size told[2] = {{0, 0}, {0, 0}};
-        uint64_t pc = 0;
+        uint64_t pc;
         uint8_t code[4];
         uc_engine *uc;
         uc_hook hook;
@@ -1081,7 +1083,7 @@ static void test_riscv_illegal_encoding_size(void)
         }
         uc_assert_err(UC_ERR_EXCEPTION,
                       uc_emu_start(uc, code_start, code_start + 4, 0, 0));
-        OK(uc_reg_read(uc, UC_RISCV_REG_PC, &pc));
+        pc = read_word(uc, UC_RISCV_REG_PC);
         TEST_CHECK(pc == code_start);
         for (int h = 0; h < hooks; ++h) {
             TEST_CHECK(told[h].calls == 1 &&

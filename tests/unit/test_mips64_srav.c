@@ -1,6 +1,7 @@
+/* Modified by NeverD contributors, 2026-12-30: guest byte order. */
 /* Original MIPS64 SRAV regression, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 /* SRAV shifts the low word of rt and sign-extends the result, as every
  * 32-bit operation does on MIPS64. It shifted all 64 bits of rt, so an
@@ -18,7 +19,7 @@ static uint64_t srav(uint64_t rt, uint64_t rs)
 
     OK(uc_open(UC_ARCH_MIPS, UC_MODE_MIPS64 | UC_MODE_LITTLE_ENDIAN, &uc));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, 4));
+    guest_write_le32(uc, code_start, insn);
     OK(uc_reg_write(uc, UC_MIPS_REG_A0, &rs));
     OK(uc_reg_write(uc, UC_MIPS_REG_A1, &rt));
     OK(uc_emu_start(uc, code_start, code_start + 4, 0, 1));

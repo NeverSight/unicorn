@@ -1,7 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: guest byte order. */
 /* Original RISC-V Zicond, Zimop, Zcmop, Zicbom, Zicboz, Zcb, Zfa, Zfhmin
  * and Zawrs test, NeverD contributors, 2026-12-23.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 static const uint64_t code_start = 0x10000;
 static const uint64_t data_start = 0x20000;
@@ -19,8 +20,7 @@ static void set(uc_engine *uc, int r, uint64_t v)
     OK(uc_reg_write(uc, r, &v));
 }
 
-static uc_engine *open_rv(uc_mode mode, int model, const void *code,
-                          size_t size)
+static uc_engine *open_hart(uc_mode mode, int model)
 {
     uc_engine *uc;
 
@@ -28,7 +28,15 @@ static uc_engine *open_rv(uc_mode mode, int model, const void *code,
     OK(uc_ctl_set_cpu_model(uc, model));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
     OK(uc_mem_map(uc, data_start, 0x1000, UC_PROT_READ | UC_PROT_WRITE));
-    OK(uc_mem_write(uc, code_start, code, size));
+    return uc;
+}
+
+static uc_engine *open_rv(uc_mode mode, int model, const uint32_t *code,
+                          size_t size)
+{
+    uc_engine *uc = open_hart(mode, model);
+
+    guest_write_le_words(uc, code_start, code, size / sizeof(*code));
     return uc;
 }
 
@@ -145,8 +153,9 @@ static void test_riscv_zcb(void)
     uint8_t after[4];
     uc_engine *uc;
 
-    uc = open_rv(UC_MODE_RISCV64, UC_CPU_RISCV64_ANY, memory_code,
-                 sizeof(memory_code));
+    uc = open_hart(UC_MODE_RISCV64, UC_CPU_RISCV64_ANY);
+    guest_write_le_halfwords(uc, code_start, memory_code,
+                             sizeof(memory_code) / sizeof(*memory_code));
     OK(uc_mem_write(uc, data_start, data, sizeof(data)));
     set(uc, UC_RISCV_REG_A0, data_start);
     set(uc, UC_RISCV_REG_A4, 0x1234567855ULL);
@@ -160,8 +169,9 @@ static void test_riscv_zcb(void)
                after[3] == 0xbe);
     OK(uc_close(uc));
 
-    uc = open_rv(UC_MODE_RISCV64, UC_CPU_RISCV64_ANY, unary_code,
-                 sizeof(unary_code));
+    uc = open_hart(UC_MODE_RISCV64, UC_CPU_RISCV64_ANY);
+    guest_write_le_halfwords(uc, code_start, unary_code,
+                             sizeof(unary_code) / sizeof(*unary_code));
     set(uc, UC_RISCV_REG_A1, 0x123456789abcdef0ULL);
     set(uc, UC_RISCV_REG_A2, 0x80);
     set(uc, UC_RISCV_REG_A3, 0xffff1234);
@@ -265,11 +275,11 @@ static void test_riscv_zawrs(void)
         const uint64_t initial = 0x1122334455667788ULL;
         uint64_t memory = 0;
 
-        OK(uc_mem_write(uc, data_start, &initial, sizeof(initial)));
+        guest_write_le64(uc, data_start, initial);
         set(uc, UC_RISCV_REG_A1, data_start);
         set(uc, UC_RISCV_REG_A3, 0x99);
         OK(uc_emu_start(uc, code_start, code_start + sizeof(with_wrs), 0, 0));
-        OK(uc_mem_read(uc, data_start, &memory, sizeof(memory)));
+        memory = guest_read_le64(uc, data_start);
         TEST_CHECK(reg(uc, UC_RISCV_REG_A0) == initial);
         TEST_CHECK(reg(uc, UC_RISCV_REG_A2) == (wrs ? 1 : 0));
         TEST_CHECK(memory == (wrs ? initial : 0x99));

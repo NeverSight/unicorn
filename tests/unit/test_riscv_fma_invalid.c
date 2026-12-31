@@ -1,7 +1,8 @@
+/* Modified by NeverD contributors, 2026-12-30: guest byte order. */
 /* Original RISC-V fused multiply-add invalid operation regression, NeverD
  * contributors, 2026-12-23. Licensed under the same terms as the Unicorn
  * unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 static const uint64_t code_start = 0x10000;
 
@@ -17,7 +18,7 @@ static void test_riscv_fma_inf_zero_qnan(void)
     OK(uc_open(UC_ARCH_RISCV, UC_MODE_RISCV64, &uc));
     OK(uc_ctl_set_cpu_model(uc, UC_CPU_RISCV64_SIFIVE_U54));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &fmadd, sizeof(fmadd)));
+    guest_write_le32(uc, code_start, fmadd);
     /* Turn the FPU on: mstatus.FS = Initial */
     OK(uc_reg_read(uc, UC_RISCV_REG_MSTATUS, &mstatus));
     mstatus |= 1ULL << 13;

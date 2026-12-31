@@ -1,6 +1,7 @@
+/* Modified by NeverD contributors, 2026-12-30: guest byte order. */
 /* Original RISC-V CSR regression, NeverD contributors, 2026-12-22.
  * Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 /* The register API accessed CSRs with the hart's own privilege. Once the
  * guest had dropped to U-mode, reading an M-mode CSR failed silently: the
@@ -35,8 +36,9 @@ static uc_engine *enter_user(const uint32_t *user, size_t user_len,
 
     OK(uc_open(UC_ARCH_RISCV, UC_MODE_RISCV64, &uc));
     OK(uc_mem_map(uc, mcode, 0x2000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, mcode, to_user, sizeof(to_user)));
-    OK(uc_mem_write(uc, ucode, user, user_len));
+    guest_write_le_words(uc, mcode, to_user,
+                         sizeof(to_user) / sizeof(*to_user));
+    guest_write_le_words(uc, ucode, user, user_len / sizeof(*user));
     reg_write64(uc, UC_RISCV_REG_T0, 0x1234);
     reg_write64(uc, UC_RISCV_REG_T1, mcounteren);
     reg_write64(uc, UC_RISCV_REG_T2, scounteren);
