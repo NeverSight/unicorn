@@ -1,4 +1,6 @@
 /* Unicorn Emulator Engine */
+/* Modified by NeverD contributors, 2026-12-31: share x86 register
+ * transfers between scalar and batch access. */
 /* Modified by NeverD contributors, 2026-12-31: MMX register access. */
 /* Modified by NeverD contributors, 2026-12-30: vector lane order,
  * zero-extension of 32-bit writes, packed register buffers and GPR batches. */
@@ -464,23 +466,15 @@ static inline void write_vector(ZMMReg *reg, const void *value, unsigned lanes)
     }
 }
 
-/* An unsized operation passes NULL internally. Keep its SIZE_MAX
- * placeholder local to each tier so the fast paths neither spill the
- * capacity nor pass its address to the out-of-line special cases. */
-static QEMU_NOINLINE uc_err
-x86_read_special(CPUX86State *env, int mode, unsigned regid,
-                 void *value, size_t *size)
+/* Shared by scalar access and long-mode batches. UC_ERR_ARG means the
+ * caller must handle the ID. Propagate size errors for recognized IDs. */
+static inline QEMU_ALWAYS_INLINE uc_err
+x86_read_state(CPUX86State *env, int mode, unsigned regid,
+               void *value, size_t *size)
 {
-    size_t capacity = SIZE_MAX;
     uc_err ret = UC_ERR_ARG;
 
-    if (!size) {
-        size = &capacity;
-    }
-
     switch (regid) {
-    default:
-        break;
     case UC_X86_REG_FPSW: {
         CHECK_REG_TYPE(uint16_t);
         uint16_t fpus = env->fpus;
@@ -523,6 +517,26 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         stw_he_p(value, fptag);
         return ret;
     }
+    case UC_X86_REG_FIP:
+        CHECK_REG_TYPE(uint64_t);
+        stq_he_p(value, env->fpip);
+        return ret;
+    case UC_X86_REG_FCS:
+        CHECK_REG_TYPE(uint16_t);
+        stw_he_p(value, env->fpcs);
+        return ret;
+    case UC_X86_REG_FDP:
+        CHECK_REG_TYPE(uint64_t);
+        stq_he_p(value, env->fpdp);
+        return ret;
+    case UC_X86_REG_FDS:
+        CHECK_REG_TYPE(uint16_t);
+        stw_he_p(value, env->fpds);
+        return ret;
+    case UC_X86_REG_FOP:
+        CHECK_REG_TYPE(uint16_t);
+        stw_he_p(value, env->fpop);
+        return ret;
     case UC_X86_REG_K0:
     case UC_X86_REG_K1:
     case UC_X86_REG_K2:
@@ -534,6 +548,53 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         CHECK_REG_TYPE(uint64_t);
         stq_he_p(value, env->opmask_regs[regid - UC_X86_REG_K0]);
         return ret;
+    default:
+        break;
+    }
+#ifdef TARGET_X86_64
+    if (mode == UC_MODE_64) {
+        switch (regid) {
+        case UC_X86_REG_MXCSR:
+            CHECK_REG_TYPE(uint32_t);
+            update_mxcsr_from_sse_status(env);
+            stl_he_p(value, env->mxcsr);
+            return ret;
+        case UC_X86_REG_FS_BASE:
+            CHECK_REG_TYPE(uint64_t);
+            stq_he_p(value, env->segs[R_FS].base);
+            return ret;
+        case UC_X86_REG_GS_BASE:
+            CHECK_REG_TYPE(uint64_t);
+            stq_he_p(value, env->segs[R_GS].base);
+            return ret;
+        }
+    }
+#endif
+    return ret;
+}
+
+/* An unsized operation passes NULL internally. Keep its SIZE_MAX
+ * placeholder local to each tier so the fast paths neither spill the
+ * capacity nor pass its address to the out-of-line special cases. */
+static QEMU_NOINLINE uc_err
+x86_read_special(CPUX86State *env, int mode, unsigned regid,
+                 void *value, size_t *size)
+{
+    size_t capacity = SIZE_MAX;
+    uc_err ret;
+
+    if (!size) {
+        size = &capacity;
+    }
+
+    ret = x86_read_state(env, mode, regid, value, size);
+    if (ret != UC_ERR_ARG) {
+        return ret;
+    }
+
+    switch (regid) {
+    default:
+        break;
     case UC_X86_REG_TILECFG:
         CHECK_REG_TYPE(uint8_t[64]);
         memcpy(value, env->xtilecfg, sizeof(env->xtilecfg));
@@ -578,26 +639,6 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
         memcpy(value, &FPST(regid - UC_X86_REG_ST0), X86_FP_BYTES);
         return ret;
     }
-    case UC_X86_REG_FIP:
-        CHECK_REG_TYPE(uint64_t);
-        stq_he_p(value, env->fpip);
-        return ret;
-    case UC_X86_REG_FCS:
-        CHECK_REG_TYPE(uint16_t);
-        stw_he_p(value, env->fpcs);
-        return ret;
-    case UC_X86_REG_FDP:
-        CHECK_REG_TYPE(uint64_t);
-        stq_he_p(value, env->fpdp);
-        return ret;
-    case UC_X86_REG_FDS:
-        CHECK_REG_TYPE(uint16_t);
-        stw_he_p(value, env->fpds);
-        return ret;
-    case UC_X86_REG_FOP:
-        CHECK_REG_TYPE(uint16_t);
-        stw_he_p(value, env->fpop);
-        return ret;
     }
 
 #ifdef TARGET_X86_64
@@ -832,19 +873,6 @@ x86_read_special(CPUX86State *env, int mode, unsigned regid,
             if (!x86_msr_read(env, value)) {
                 return UC_ERR_ARG;
             }
-            break;
-        case UC_X86_REG_MXCSR:
-            CHECK_REG_TYPE(uint32_t);
-            update_mxcsr_from_sse_status(env);
-            stl_he_p(value, env->mxcsr);
-            break;
-        case UC_X86_REG_FS_BASE:
-            CHECK_REG_TYPE(uint64_t);
-            stq_he_p(value, env->segs[R_FS].base);
-            break;
-        case UC_X86_REG_GS_BASE:
-            CHECK_REG_TYPE(uint64_t);
-            stq_he_p(value, env->segs[R_GS].base);
             break;
         case UC_X86_REG_XCR0:
             CHECK_REG_TYPE(uint64_t);
@@ -1083,20 +1111,13 @@ static inline uc_err x86_load_seg_from_api(CPUX86State *env, int seg,
     return ret;
 }
 
-static QEMU_NOINLINE uc_err
-x86_write_special(CPUX86State *env, int mode, unsigned regid,
-                  const void *value, size_t *size, int *setpc)
+static inline QEMU_ALWAYS_INLINE uc_err
+x86_write_state(CPUX86State *env, int mode, unsigned regid,
+                const void *value, size_t *size)
 {
-    size_t capacity = SIZE_MAX;
     uc_err ret = UC_ERR_ARG;
 
-    if (!size) {
-        size = &capacity;
-    }
-
     switch (regid) {
-    default:
-        break;
     case UC_X86_REG_FPSW: {
         CHECK_REG_TYPE(uint16_t);
         uint16_t fpus = lduw_he_p(value);
@@ -1120,6 +1141,26 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
 
         return ret;
     }
+    case UC_X86_REG_FIP:
+        CHECK_REG_TYPE(uint64_t);
+        env->fpip = ldq_he_p(value);
+        return ret;
+    case UC_X86_REG_FCS:
+        CHECK_REG_TYPE(uint16_t);
+        env->fpcs = lduw_he_p(value);
+        return ret;
+    case UC_X86_REG_FDP:
+        CHECK_REG_TYPE(uint64_t);
+        env->fpdp = ldq_he_p(value);
+        return ret;
+    case UC_X86_REG_FDS:
+        CHECK_REG_TYPE(uint16_t);
+        env->fpds = lduw_he_p(value);
+        return ret;
+    case UC_X86_REG_FOP:
+        CHECK_REG_TYPE(uint16_t);
+        env->fpop = lduw_he_p(value);
+        return ret;
     case UC_X86_REG_K0:
     case UC_X86_REG_K1:
     case UC_X86_REG_K2:
@@ -1132,6 +1173,49 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         env->opmask_regs[regid - UC_X86_REG_K0] = ldq_he_p(value);
         env->xstate_bv |= XSTATE_OPMASK_MASK;
         return ret;
+    default:
+        break;
+    }
+#ifdef TARGET_X86_64
+    if (mode == UC_MODE_64) {
+        switch (regid) {
+        case UC_X86_REG_MXCSR:
+            CHECK_REG_TYPE(uint32_t);
+            cpu_set_mxcsr(env, ldl_he_p(value));
+            return ret;
+        case UC_X86_REG_FS_BASE:
+            CHECK_REG_TYPE(uint64_t);
+            env->segs[R_FS].base = ldq_he_p(value);
+            return ret;
+        case UC_X86_REG_GS_BASE:
+            CHECK_REG_TYPE(uint64_t);
+            env->segs[R_GS].base = ldq_he_p(value);
+            return ret;
+        }
+    }
+#endif
+    return ret;
+}
+
+static QEMU_NOINLINE uc_err
+x86_write_special(CPUX86State *env, int mode, unsigned regid,
+                  const void *value, size_t *size, int *setpc)
+{
+    size_t capacity = SIZE_MAX;
+    uc_err ret;
+
+    if (!size) {
+        size = &capacity;
+    }
+
+    ret = x86_write_state(env, mode, regid, value, size);
+    if (ret != UC_ERR_ARG) {
+        return ret;
+    }
+
+    switch (regid) {
+    default:
+        break;
     case UC_X86_REG_TILECFG:
         CHECK_REG_TYPE(uint8_t[64]);
         memcpy(env->xtilecfg, value, sizeof(env->xtilecfg));
@@ -1180,26 +1264,6 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
         memcpy(&FPST(regid - UC_X86_REG_ST0), value, X86_FP_BYTES);
         return ret;
     }
-    case UC_X86_REG_FIP:
-        CHECK_REG_TYPE(uint64_t);
-        env->fpip = ldq_he_p(value);
-        return ret;
-    case UC_X86_REG_FCS:
-        CHECK_REG_TYPE(uint16_t);
-        env->fpcs = lduw_he_p(value);
-        return ret;
-    case UC_X86_REG_FDP:
-        CHECK_REG_TYPE(uint64_t);
-        env->fpdp = ldq_he_p(value);
-        return ret;
-    case UC_X86_REG_FDS:
-        CHECK_REG_TYPE(uint16_t);
-        env->fpds = lduw_he_p(value);
-        return ret;
-    case UC_X86_REG_FOP:
-        CHECK_REG_TYPE(uint16_t);
-        env->fpop = lduw_he_p(value);
-        return ret;
     }
 
 #ifdef TARGET_X86_64
@@ -1518,18 +1582,6 @@ x86_write_special(CPUX86State *env, int mode, unsigned regid,
                 return UC_ERR_ARG;
             }
             break;
-        case UC_X86_REG_MXCSR:
-            CHECK_REG_TYPE(uint32_t);
-            cpu_set_mxcsr(env, ldl_he_p(value));
-            break;
-        case UC_X86_REG_FS_BASE:
-            CHECK_REG_TYPE(uint64_t);
-            env->segs[R_FS].base = ldq_he_p(value);
-            return 0;
-        case UC_X86_REG_GS_BASE:
-            CHECK_REG_TYPE(uint64_t);
-            env->segs[R_GS].base = ldq_he_p(value);
-            return 0;
         case UC_X86_REG_XCR0:
             CHECK_REG_TYPE(uint64_t);
             env->xcr0 = ldq_he_p(value);
