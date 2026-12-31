@@ -14,6 +14,7 @@
  * Modified by NeverD contributors, 2026-12-27: what the TLB has of other
  * tables or regions goes when a context is restored; system registers are
  * looked up by the CPU; the low bits of the stack pointer of the M profile. */
+/* Modified by NeverD contributors, 2026-12-30: coprocessor register buffers. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -310,68 +311,65 @@ static void v7m_write(CPUARMState *env, bool in_context, uint32_t reg,
     }
 }
 
-static uc_err read_cp_reg(CPUARMState *env, uc_arm_cp_reg *cp)
+static const ARMCPRegInfo *lookup_cp_reg(CPUARMState *env,
+                                         const uc_arm_cp_reg *cp)
 {
     ARMCPU *cpu;
     int ns = cp->sec ? 0 : 1;
-    const ARMCPRegInfo *ri;
 
     // A context has no cp_regs to look the register up in.
     if (!env->uc) {
-        return UC_ERR_ARG;
+        return NULL;
     }
 
     cpu = ARM_CPU(env->uc->cpu);
-    ri = get_arm_cp_reginfo(cpu, ENCODE_CP_REG(cp->cp, cp->is64, ns, cp->crn,
-                                               cp->crm, cp->opc1, cp->opc2));
+    return get_arm_cp_reginfo(cpu, ENCODE_CP_REG(cp->cp, cp->is64, ns, cp->crn,
+                                                 cp->crm, cp->opc1, cp->opc2));
+}
 
+/* A descriptor may start at any byte. A read updates only val, leaving
+ * the selector fields and any padding before val alone. */
+static QEMU_NOINLINE uc_err read_cp_reg(CPUARMState *env, void *value)
+{
+    uc_arm_cp_reg cp;
+    const ARMCPRegInfo *ri;
+    uint64_t raw;
+
+    memcpy(&cp, value, offsetof(uc_arm_cp_reg, val));
+    ri = lookup_cp_reg(env, &cp);
     if (!ri || !uc_arm_cp_reg_readable(ri)) {
         return UC_ERR_ARG;
     }
 
-    cp->val = read_raw_cp_reg(env, ri);
-
-    if (!cp->is64) {
-        cp->val = cp->val & 0xFFFFFFFF;
-    }
-
+    raw = read_raw_cp_reg(env, ri);
+    stq_he_p((uint8_t *)value + offsetof(uc_arm_cp_reg, val),
+             cp.is64 ? raw : (uint32_t)raw);
     return UC_ERR_OK;
 }
 
-static uc_err write_cp_reg(CPUARMState *env, uc_arm_cp_reg *cp)
+static QEMU_NOINLINE uc_err write_cp_reg(CPUARMState *env, const void *value)
 {
-    ARMCPU *cpu;
-    int ns = cp->sec ? 0 : 1;
+    uc_arm_cp_reg cp;
     const ARMCPRegInfo *ri;
+    uint64_t mask;
 
-    // A context has no cp_regs to look the register up in.
-    if (!env->uc) {
-        return UC_ERR_ARG;
-    }
-
-    cpu = ARM_CPU(env->uc->cpu);
-    ri = get_arm_cp_reginfo(cpu, ENCODE_CP_REG(cp->cp, cp->is64, ns, cp->crn,
-                                               cp->crm, cp->opc1, cp->opc2));
-
+    memcpy(&cp, value, sizeof(cp));
+    ri = lookup_cp_reg(env, &cp);
     if (!ri) {
         return UC_ERR_ARG;
     }
 
-    if (!cp->is64) {
-        cp->val = cp->val & 0xFFFFFFFF;
-    }
-
-    /* Writing a constant its own value changes nothing; another fails. */
+    /* Truncate the local copy only, even if this write is refused. */
+    mask = cp.is64 ? UINT64_MAX : UINT32_MAX;
+    cp.val &= mask;
     if (ri->type & ARM_CP_CONST) {
-        uint64_t constant = cp->is64 ? ri->resetvalue
-                                     : ri->resetvalue & 0xFFFFFFFF;
-        return cp->val == constant ? UC_ERR_OK : UC_ERR_ARG;
+        return cp.val == (ri->resetvalue & mask) ? UC_ERR_OK : UC_ERR_ARG;
     }
     if (!uc_arm_cp_reg_writable(ri)) {
         return UC_ERR_ARG;
     }
 
-    uc_arm_cp_reg_write(env, ri, cp->val);
+    uc_arm_cp_reg_write(env, ri, cp.val);
     return UC_ERR_OK;
 }
 
@@ -545,7 +543,7 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
             break;
         case UC_ARM_REG_CP_REG:
             CHECK_REG_TYPE(uc_arm_cp_reg);
-            ret = read_cp_reg(env, (uc_arm_cp_reg *)value);
+            ret = read_cp_reg(env, value);
             break;
         case UC_ARM_REG_ESR:
             CHECK_REG_TYPE(uint32_t);
@@ -770,7 +768,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
             break;
         case UC_ARM_REG_CP_REG:
             CHECK_REG_TYPE(uc_arm_cp_reg);
-            ret = write_cp_reg(env, (uc_arm_cp_reg *)value);
+            ret = write_cp_reg(env, value);
             if (ret == UC_ERR_OK) {
                 arm_rebuild_hflags_arm(env);
             }
