@@ -1,6 +1,7 @@
+/* Modified by NeverD contributors, 2026-12-30: guest byte order. */
 /* Original RISC-V compressed decode regression, NeverD contributors,
  * 2026-12-23. Licensed under the same terms as the Unicorn unit tests. */
-#include "unicorn_test.h"
+#include "test_guest_values.h"
 
 /* Compressed encodings with no instruction, such as funct3 100 in
  * quadrant 0 or the reserved forms of the quadrant 1 ALU group, ran as
@@ -18,7 +19,7 @@ static uc_err run_half(uint16_t insn, uint64_t *a1, uint64_t *pc)
     *a1 = 11;
     OK(uc_open(UC_ARCH_RISCV, UC_MODE_RISCV64, &uc));
     OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
-    OK(uc_mem_write(uc, code_start, &insn, sizeof(insn)));
+    guest_write_le_halfwords(uc, code_start, &insn, 1);
     OK(uc_reg_write(uc, UC_RISCV_REG_A1, a1));
     OK(uc_reg_write(uc, UC_RISCV_REG_A2, &a2));
     err = uc_emu_start(uc, code_start, code_start + 2, 0, 1);
