@@ -13,7 +13,7 @@
  * Modified by NeverD contributors, 2026-12-27: system registers are looked up
  * by the CPU.
  * Modified by NeverD contributors, 2026-12-30: packed register values and
- * live AArch64 register writes and reads. */
+ * live AArch64 register writes and reads, including CPACR_EL1 width. */
 
 #include "qemu/typedefs.h"
 #include "unicorn/unicorn.h"
@@ -490,7 +490,7 @@ arm64_write_value(CPUARMState *env, int mode, unsigned int regid,
             break;
         case UC_ARM64_REG_CPACR_EL1:
             CHECK_REG_TYPE(uint32_t);
-            env->cp15.cpacr_el1 = ldl_he_p(value);
+            env->cp15.cpacr_el1 = (uint32_t)ldl_he_p(value);
             /* Whether SVE instructions trap is cached. */
             if (!in_context) {
                 arm_rebuild_hflags(env);
