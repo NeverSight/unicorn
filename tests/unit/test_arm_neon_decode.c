@@ -2,6 +2,7 @@
  * Licensed under the same terms as the Unicorn unit tests. */
 /* Modified by NeverD contributors, 2026-12-30: little-endian guest bytes. */
 /* Modified by NeverD contributors, 2026-12-31: NEON register offsets. */
+/* Modified by NeverD contributors, 2026-12-31: signed RDM lanes. */
 #include "test_arm_values.h"
 
 static const uint64_t code_start = 0x10000;
@@ -112,8 +113,48 @@ static void test_arm_neon_register_offsets(void)
     OK(uc_close(uc));
 }
 
+/* A half-way product rounds toward positive infinity. Starting at -1,
+ * the add reaches zero and the subtract stays at -1. */
+static void test_arm_neon_rdm_rounding(void)
+{
+    static const char code[] =
+        "\x10\x3b\x12\xf3"  // vqrdmlah.s16 d3, d2, d0
+        "\x10\x3c\x12\xf3"  // vqrdmlsh.s16 d3, d2, d0
+        "\x10\x3b\x22\xf3"  // vqrdmlah.s32 d3, d2, d0
+        "\x10\x3c\x22\xf3"; // vqrdmlsh.s32 d3, d2, d0
+    const uint64_t one[] = {UINT64_C(0x0001000100010001),
+                            UINT64_C(0x0000000100000001)};
+    const uint64_t half[] = {UINT64_C(0x4000400040004000),
+                             UINT64_C(0x4000000040000000)};
+    uint32_t cpacr = 0xf << 20, fpexc = 1u << 30;
+    uc_engine *uc;
+
+    OK(uc_open(UC_ARCH_ARM, UC_MODE_ARM, &uc));
+    OK(uc_ctl_set_cpu_model(uc, UC_CPU_ARM_MAX));
+    OK(uc_reg_write(uc, UC_ARM_REG_C1_C0_2, &cpacr));
+    OK(uc_reg_write(uc, UC_ARM_REG_FPEXC, &fpexc));
+    OK(uc_mem_map(uc, code_start, 0x1000, UC_PROT_ALL));
+    OK(uc_mem_write(uc, code_start, code, sizeof(code) - 1));
+    for (unsigned i = 0; i < 4; ++i) {
+        uint64_t pc = code_start + 4 * i, dst = UINT64_MAX;
+        uint32_t fpscr = 0;
+
+        OK(uc_reg_write(uc, UC_ARM_REG_FPSCR, &fpscr));
+        OK(uc_reg_write(uc, UC_ARM_REG_D0, &one[i / 2]));
+        OK(uc_reg_write(uc, UC_ARM_REG_D2, &half[i / 2]));
+        OK(uc_reg_write(uc, UC_ARM_REG_D3, &dst));
+        OK(uc_emu_start(uc, pc, pc + 4, 0, 0));
+        OK(uc_reg_read(uc, UC_ARM_REG_D3, &dst));
+        OK(uc_reg_read(uc, UC_ARM_REG_FPSCR, &fpscr));
+        TEST_CHECK(dst == (i & 1 ? UINT64_MAX : 0));
+        TEST_CHECK(!(fpscr & (1u << 27)));
+    }
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {{"test_arm_neon_vqdmull_u", test_arm_neon_vqdmull_u},
              {"test_arm_neon_vmul_float_op", test_arm_neon_vmul_float_op},
              {"test_arm_neon_register_offsets",
               test_arm_neon_register_offsets},
+             {"test_arm_neon_rdm_rounding", test_arm_neon_rdm_rounding},
              {NULL, NULL}};
