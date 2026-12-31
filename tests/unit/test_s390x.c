@@ -1,5 +1,7 @@
 /* Modified by NeverD contributors, 2026-12-23: register access in a context. */
+/* Modified by NeverD contributors, 2026-12-31: unaligned register buffers. */
 #include "unicorn_test.h"
+#include "test_register_buffer.h"
 
 const uint64_t code_start = 0x1000;
 const uint64_t code_len = 0x4000;
@@ -56,5 +58,20 @@ static void test_s390x_context_regs(void)
     OK(uc_close(uc));
 }
 
-TEST_LIST = {{"test_s390x_context_regs", test_s390x_context_regs},
+static void test_s390x_register_buffers(void)
+{
+    uc_engine *uc;
+    const uint64_t wide = 0x8102030405060708ULL;
+    const uint32_t word = 0x81234567;
+
+    OK(uc_open(UC_ARCH_S390X, UC_MODE_BIG_ENDIAN, &uc));
+    check_register_buffer(uc, UC_S390X_REG_R3, &wide, sizeof(wide));
+    check_register_buffer(uc, UC_S390X_REG_A7, &word, sizeof(word));
+    check_register_buffer(uc, UC_S390X_REG_F2_HI, &wide, sizeof(wide));
+    check_register_buffer(uc, UC_S390X_REG_CR8, &wide, sizeof(wide));
+    OK(uc_close(uc));
+}
+
+TEST_LIST = {{"test_s390x_register_buffers", test_s390x_register_buffers},
+             {"test_s390x_context_regs", test_s390x_context_regs},
              {"test_s390x_lr", test_s390x_lr}, {NULL, NULL}};

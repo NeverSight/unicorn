@@ -6,6 +6,7 @@
  * an EXECUTE.
  * Modified by NeverD contributors, 2026-12-27: what the TLB has of other
  * tables goes when the registers of a translation change. */
+/* Modified by NeverD contributors, 2026-12-31: unaligned register buffers. */
 
 #include "sysemu/cpus.h"
 #include "cpu.h"
@@ -66,34 +67,34 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
 
     if (regid >= UC_S390X_REG_R0 && regid <= UC_S390X_REG_R15) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->regs[regid - UC_S390X_REG_R0];
+        stq_he_p(value, env->regs[regid - UC_S390X_REG_R0]);
     } else if (regid >= UC_S390X_REG_A0 && regid <= UC_S390X_REG_A15) {
         CHECK_REG_TYPE(uint32_t);
-        *(uint32_t *)value = env->aregs[regid - UC_S390X_REG_A0];
+        stl_he_p(value, env->aregs[regid - UC_S390X_REG_A0]);
     } else if (regid >= UC_S390X_REG_F0 && regid <= UC_S390X_REG_F31) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->vregs[regid - UC_S390X_REG_F0][0];
+        stq_he_p(value, env->vregs[regid - UC_S390X_REG_F0][0]);
     } else if (regid >= UC_S390X_REG_F0_HI && regid <= UC_S390X_REG_F31_HI) {
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->vregs[regid - UC_S390X_REG_F0_HI][1];
+        stq_he_p(value, env->vregs[regid - UC_S390X_REG_F0_HI][1]);
     } else if (regid >= UC_S390X_REG_CR0 && regid <= UC_S390X_REG_CR15){
         CHECK_REG_TYPE(uint64_t);
-        *(uint64_t *)value = env->cregs[regid - UC_S390X_REG_CR0];
+        stq_he_p(value, env->cregs[regid - UC_S390X_REG_CR0]);
     } else {
         switch (regid) {
         default:
             break;
         case UC_S390X_REG_FPC:
             CHECK_REG_TYPE(uint32_t);
-            *(uint32_t *)value = env->fpc;
+            stl_he_p(value, env->fpc);
             break;
         case UC_S390X_REG_PC:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = env->psw.addr;
+            stq_he_p(value, env->psw.addr);
             break;
         case UC_S390X_REG_PSWM:
             CHECK_REG_TYPE(uint64_t);
-            *(uint64_t *)value = get_psw_mask(env);
+            stq_he_p(value, get_psw_mask(env));
             break;
         }
     }
@@ -110,21 +111,21 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
 
     if (regid >= UC_S390X_REG_R0 && regid <= UC_S390X_REG_R15) {
         CHECK_REG_TYPE(uint64_t);
-        env->regs[regid - UC_S390X_REG_R0] = *(uint64_t *)value;
+        env->regs[regid - UC_S390X_REG_R0] = ldq_he_p(value);
     } else if (regid >= UC_S390X_REG_A0 && regid <= UC_S390X_REG_A15) {
         CHECK_REG_TYPE(uint32_t);
-        env->aregs[regid - UC_S390X_REG_A0] = *(uint32_t *)value;
+        env->aregs[regid - UC_S390X_REG_A0] = ldl_he_p(value);
     } else if (regid >= UC_S390X_REG_F0 && regid <= UC_S390X_REG_F31) {
         CHECK_REG_TYPE(uint64_t);
-        env->vregs[regid - UC_S390X_REG_F0][0] = *(uint64_t *)value;
+        env->vregs[regid - UC_S390X_REG_F0][0] = ldq_he_p(value);
     } else if (regid >= UC_S390X_REG_F0_HI && regid <= UC_S390X_REG_F31_HI) {
         CHECK_REG_TYPE(uint64_t);
-        env->vregs[regid - UC_S390X_REG_F0_HI][1] = *(uint64_t *)value;
+        env->vregs[regid - UC_S390X_REG_F0_HI][1] = ldq_he_p(value);
     } else if (regid >= UC_S390X_REG_CR0 && regid <= UC_S390X_REG_CR15){
         CHECK_REG_TYPE(uint64_t);
         UC_WRITE_TRANSLATION_REG(env, mode,
                                  env->cregs[regid - UC_S390X_REG_CR0],
-                                 *(uint64_t *)value);
+                                 ldq_he_p(value));
     } else {
         switch (regid) {
         default:
@@ -135,18 +136,18 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
              * Which bits are reserved depends on the CPU model, which a
              * context does not hold. */
             if ((mode & UC_MODE_CONTEXT_REGS) ||
-                !s390_set_fpc(env, *(uint32_t *)value)) {
+                !s390_set_fpc(env, ldl_he_p(value))) {
                 return UC_ERR_ARG;
             }
             break;
         case UC_S390X_REG_PC:
             CHECK_REG_TYPE(uint64_t);
-            set_address(env, *(uint64_t *)value);
+            set_address(env, ldq_he_p(value));
             *setpc = 1;
             break;
         case UC_S390X_REG_PSWM:
             CHECK_REG_TYPE(uint64_t);
-            env->psw.mask = *(uint64_t *)value;
+            env->psw.mask = ldq_he_p(value);
             env->cc_op = (env->psw.mask >> 44) & 3;
             break;
         }
