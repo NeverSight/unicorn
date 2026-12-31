@@ -1,6 +1,8 @@
 /* Original ARM coprocessor register regression, NeverD contributors,
  * 2026-12-22. Licensed under the same terms as the Unicorn unit tests. */
+/* Modified by NeverD contributors, 2026-12-30: packed register buffers. */
 #include "unicorn_test.h"
+#include <stddef.h>
 
 /* A coprocessor register with no storage, such as a cache maintenance
  * operation, was read and written at offset 0 of the CPU state, which
@@ -119,8 +121,58 @@ static void test_arm_ldc_stc(void)
     }
 }
 
+/* Truncation to the coprocessor register width applies to the stored
+ * value. Even a rejected write must leave the input descriptor intact. */
+static void test_arm_cp_reg_input(void)
+{
+    uc_engine *uc;
+    uc_arm_cp_reg cp = {.cp = 15, .crn = 13, .opc2 = 2,
+                        .val = 0x98765432deadbeefULL};
+    uc_arm_cp_reg id = {.cp = 15, .crm = 1};
+    uint64_t before;
+    size_t size;
+    union {
+        uint64_t align;
+        unsigned char bytes[sizeof(cp) + 2];
+    } buf;
+    unsigned char original[sizeof(buf.bytes)];
+    unsigned char *p = buf.bytes + 1;
+
+    OK(uc_open(UC_ARCH_ARM, UC_MODE_ARM, &uc));
+    strict_register_errors();
+    OK(uc_reg_read(uc, UC_ARM_REG_CP_REG, &id));
+    id.val |= 0x8765432100000000ULL;
+    before = id.val;
+    OK(uc_reg_write(uc, UC_ARM_REG_CP_REG, &id));
+    TEST_CHECK(id.val == before);
+    id.val = before ^ 1;
+    uc_assert_err(UC_ERR_ARG, uc_reg_write(uc, UC_ARM_REG_CP_REG, &id));
+    TEST_CHECK(id.val == (before ^ 1));
+
+    memset(buf.bytes, 0x55, sizeof(buf.bytes));
+    memcpy(p, &cp, sizeof(cp));
+    memcpy(original, buf.bytes, sizeof(original));
+    size = sizeof(cp) - 1;
+    uc_assert_err(UC_ERR_OVERFLOW,
+                  uc_reg_write2(uc, UC_ARM_REG_CP_REG, p, &size));
+    TEST_CHECK(!memcmp(buf.bytes, original, sizeof(original)));
+    size = sizeof(cp);
+    OK(uc_reg_write2(uc, UC_ARM_REG_CP_REG, p, &size));
+    TEST_CHECK(size == sizeof(cp));
+    TEST_CHECK(!memcmp(buf.bytes, original, sizeof(original)));
+
+    /* A read replaces just val, including its high word. */
+    cp.val = 0xdeadbeef;
+    memcpy(original + 1 + offsetof(uc_arm_cp_reg, val), &cp.val,
+           sizeof(cp.val));
+    OK(uc_reg_read2(uc, UC_ARM_REG_CP_REG, p, &size));
+    TEST_CHECK(!memcmp(buf.bytes, original, sizeof(original)));
+    OK(uc_close(uc));
+}
+
 TEST_LIST = {
     {"test_arm_cp_reg_operation_refused", test_arm_cp_reg_operation_refused},
     {"test_arm_cp_reg_constant_and_field", test_arm_cp_reg_constant_and_field},
     {"test_arm_ldc_stc", test_arm_ldc_stc},
+    {"test_arm_cp_reg_input", test_arm_cp_reg_input},
     {NULL, NULL}};
