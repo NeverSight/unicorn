@@ -17,7 +17,8 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 /* Modified by NeverD contributors, 2026-12-27: conversions of AArch32 round to
-   nearest; FJCVTZS of a denormal that is flushed. */
+   nearest; FJCVTZS of a denormal that is flushed.
+   Modified by NeverD contributors, 2026-12-30: FPSCR fields and flags. */
 
 #include "qemu/osdep.h"
 #include "cpu.h"
@@ -30,68 +31,15 @@
    Single precision routines have a "s" suffix, double precision a
    "d" suffix.  */
 
-/* Convert host exception flags to vfp form.  */
-static inline int vfp_exceptbits_from_host(int host_bits)
-{
-    int target_bits = 0;
-
-    if (host_bits & float_flag_invalid) {
-        target_bits |= 1;
-    }
-    if (host_bits & float_flag_divbyzero) {
-        target_bits |= 2;
-    }
-    if (host_bits & float_flag_overflow) {
-        target_bits |= 4;
-    }
-    if (host_bits & (float_flag_underflow | float_flag_output_denormal)) {
-        target_bits |= 8;
-    }
-    if (host_bits & float_flag_inexact) {
-        target_bits |= 0x10;
-    }
-    if (host_bits & float_flag_input_denormal) {
-        target_bits |= 0x80;
-    }
-    return target_bits;
-}
-
-/* Convert vfp exception flags to target form.  */
+/* Convert VFP exception flags to host form.  */
 static inline int vfp_exceptbits_to_host(int target_bits)
 {
-    int host_bits = 0;
-
-    if (target_bits & 1) {
-        host_bits |= float_flag_invalid;
-    }
-    if (target_bits & 2) {
-        host_bits |= float_flag_divbyzero;
-    }
-    if (target_bits & 4) {
-        host_bits |= float_flag_overflow;
-    }
-    if (target_bits & 8) {
-        host_bits |= float_flag_underflow;
-    }
-    if (target_bits & 0x10) {
-        host_bits |= float_flag_inexact;
-    }
-    if (target_bits & 0x80) {
-        host_bits |= float_flag_input_denormal;
-    }
-    return host_bits;
-}
-
-static uint32_t vfp_get_fpscr_from_host(CPUARMState *env)
-{
-    uint32_t i;
-
-    i = get_float_exception_flags(&env->vfp.fp_status);
-    i |= get_float_exception_flags(&env->vfp.standard_fp_status);
-    /* FZ16 does not generate an input denormal exception.  */
-    i |= (get_float_exception_flags(&env->vfp.fp_status_f16)
-          & ~float_flag_input_denormal);
-    return vfp_exceptbits_from_host(i);
+    return ((target_bits & 1) ? float_flag_invalid : 0)
+           | ((target_bits & 2) ? float_flag_divbyzero : 0)
+           | ((target_bits & 4) ? float_flag_overflow : 0)
+           | ((target_bits & 8) ? float_flag_underflow : 0)
+           | ((target_bits & 0x10) ? float_flag_inexact : 0)
+           | ((target_bits & 0x80) ? float_flag_input_denormal : 0);
 }
 
 static void vfp_set_fpscr_to_host(CPUARMState *env, uint32_t val)
@@ -148,18 +96,7 @@ static void vfp_set_fpscr_to_host(CPUARMState *env, uint32_t val)
 
 uint32_t HELPER(vfp_get_fpscr)(CPUARMState *env)
 {
-    uint32_t i, fpscr;
-
-    fpscr = env->vfp.xregs[ARM_VFP_FPSCR]
-            | (env->vfp.vec_len << 16)
-            | (env->vfp.vec_stride << 20);
-
-    fpscr |= vfp_get_fpscr_from_host(env);
-
-    i = env->vfp.qc[0] | env->vfp.qc[1] | env->vfp.qc[2] | env->vfp.qc[3];
-    fpscr |= i ? FPCR_QC : 0;
-
-    return fpscr;
+    return vfp_full_fpscr(env);
 }
 
 uint32_t vfp_get_fpscr(CPUARMState *env)
